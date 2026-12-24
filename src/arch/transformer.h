@@ -16,6 +16,7 @@
 #include "runtime/gdn.h"
 #include "runtime/kv_cache.h"
 #include "runtime/lora.h"
+#include "runtime/qwen4_ple.h"
 #include "runtime/sampler.h"
 #include "smoothinfer/hal.h"
 #include "smoothinfer/status.h"
@@ -55,6 +56,7 @@ public:
         const PlacementPlan& plan,
         uint32_t max_seq_len = 0,
         KVDType kv_dtype = KVDType::F32);
+    ~TransformerModel();
 
     const ModelConfig& config() const noexcept { return cfg_; }
     const PlacementPlan& plan() const noexcept { return plan_; }
@@ -149,6 +151,27 @@ private:
         WeightBuf ffn_gate, ffn_up, ffn_down;
     };
 
+    struct HcWeights {
+        WeightBuf norm;
+        WeightBuf down_inject;  // Merged [low_rank + hc, hc*H] (GGUF hc_*_down_inject)
+        WeightBuf down;         // Separate [low_rank, hc*H] (final output_hc_down or HF)
+        WeightBuf up;           // [hc*H, low_rank]
+        WeightBuf inject;       // Separate [hc, hc*H] (HF)
+        bool valid() const noexcept { return norm.buf && up.buf && (down_inject.buf || down.buf); }
+    };
+
+    struct PleLayerWeights {
+        bool active = false;
+        WeightBuf key_proj;     // [hc*H, ple_embed_dim]
+        WeightBuf value_proj;   // [H, ple_embed_dim]
+        std::vector<float> norm_key;    // [hc*H]
+        std::vector<float> norm_query;  // [hc*H]
+        std::vector<float> norm_conv;   // [hc*H]
+        std::vector<float> conv1d;      // [hc*H, conv_width]
+        // On-device GPU PLE weights & rolling conv history (eliminates 5 stream drains/token!)
+        BufferPtr norm_key_dev, norm_query_dev, norm_conv_dev, conv1d_dev, conv_hist_dev;
+    };
+
     struct LayerWeights {
         Device* attn_dev = nullptr;
         Device* ffn_dev = nullptr;
@@ -158,17 +181,31 @@ private:
         WeightBuf attn_norm;
         WeightBuf wq, wk, wv, wo;
         WeightBuf bq, bk, bv;        // Optional Qwen2 biases
-        WeightBuf q_norm, k_norm;    // Optional Qwen3/Gemma3 QK RMSNorm
+        WeightBuf q_norm, k_norm;    // Optional Qwen3/Gemma3/Qwen4 QK RMSNorm
         WeightBuf post_attn_norm;    // Optional Gemma 2/3 post-attention RMSNorm
+        bool attn_has_output_gate = false;
+
+        // Optional Qwen4-Exp Hyper-Connections (replace attn_norm / ffn_norm & residual adds)
+        HcWeights hc_attn;
+        HcWeights hc_ffn;
+
+        // Optional Qwen4-Exp Per-Layer Embedding (PLE) layer weights
+        PleLayerWeights ple;
 
         // Optional DeepSeek Multi-Head Latent Attention (MLA) projections
         WeightBuf wq_a, q_a_norm, wq_b;
         WeightBuf wkv_a, kv_a_norm, wkv_b;
 
-        // Optional Hybrid Gated DeltaNet (GDN / Qwen3.5 / Qwen3-Next) linear-attention layer
+        // Optional Hybrid Gated DeltaNet (GDN / Qwen3.5 / Qwen3-Next / Qwen4-Exp) linear-attention layer
         bool is_gdn = false;
+        bool gdn_a_is_neg_exp = false;
+        WeightBuf gdn_in_qkvz;  // Merged [conv_dim + v_dim, H] (GGUF attn_qkv_gate)
+        WeightBuf gdn_in_ba;    // Merged [2 * n_v_heads, H] (GGUF ssm_beta_alpha)
         WeightBuf gdn_in_qkv, gdn_in_a, gdn_in_b, gdn_in_z, gdn_out;
         std::vector<float> gdn_conv_w, gdn_conv_b, gdn_a_log, gdn_dt_bias, gdn_norm_w;
+        // On-device GPU GDN weights & recurrent state (zero host syncs when backend implements op_gdn_step!)
+        BufferPtr gdn_conv_w_dev, gdn_a_log_dev, gdn_dt_bias_dev, gdn_norm_w_dev;
+        BufferPtr gdn_conv_state_dev, gdn_ssm_state_dev;
         GdnLayerState gdn_state;
 
         WeightBuf ffn_norm;
@@ -177,6 +214,10 @@ private:
         WeightBuf ffn_gate, ffn_up, ffn_down;
         // MoE FFN
         WeightBuf moe_router;
+        // Contiguous stacked expert weights on ffn_dev when all experts co-locate (zero-sync GPU MoE!)
+        WeightBuf moe_gate_exps, moe_up_exps, moe_down_exps;
+        // Optional gated shared expert (Qwen3-Next / Qwen4-Exp)
+        WeightBuf shexp_gate, shexp_up, shexp_down, shexp_gate_inp;
         std::vector<ExpertWeights> experts;
         // Weighted Hetero-TP shards (non-empty when TP is enabled on this layer)
         std::vector<TPShardWeights> tp_shards;
@@ -196,8 +237,21 @@ private:
     StatusOr<std::pair<Device*, BufferPtr>> forward_trunk(std::span<const int32_t> tokens,
                                                           uint32_t pos_offset);
     StatusOr<std::pair<Device*, BufferPtr>> forward_trunk_from_embeddings(
-        Device* cur_dev, BufferPtr h_buf, uint32_t seq_q, uint32_t pos_offset);
-    StatusOr<std::vector<float>> run_lm_head_last(Device* cur_dev, const Buffer& h_buf, uint32_t seq_q);
+        Device* cur_dev, BufferPtr h_buf, uint32_t seq_q, uint32_t pos_offset,
+        std::span<const int32_t> tokens = {});
+    Status run_lm_head_last_device(Device* cur_dev, Buffer& h_buf, uint32_t seq_q,
+                                   Device*& out_ldev, BufferPtr& out_logits_buf);
+    StatusOr<std::vector<float>> finalize_logits_from_device(Device& ldev, const Buffer& logits_buf);
+    StatusOr<std::vector<float>> run_lm_head_last(Device* cur_dev, Buffer& h_buf, uint32_t seq_q);
+    StatusOr<int32_t> forward_decode_greedy_fast(int32_t token, uint32_t pos_offset);
+    void invalidate_decode_graph() noexcept;
+
+    // Hyper-Connection read/write helpers (on-device GPU fast path + automatic CPU fallback).
+    Status run_hc_read(Device& dev, Buffer& h_wide, const HcWeights& hc,
+                       Buffer& x_out, Buffer* inj_out, uint32_t seq_q,
+                       const Buffer* prev_y = nullptr, const Buffer* prev_inj = nullptr);
+    Status run_hc_write(Device& dev, const Buffer& y, const Buffer& inj,
+                        Buffer& h_wide, uint32_t seq_q);
 
     struct MergedWeightBackup {
         WeightBuf* target = nullptr;
@@ -209,9 +263,13 @@ private:
     struct DeviceScratch {
         BufferPtr h_a, h_b;
         BufferPtr norm, proj_out, post_norm;
-        BufferPtr q, k, v, attn_out;
+        BufferPtr qg, q, q_gate, k, v, attn_out;
         BufferPtr gate, up, act, down;
         BufferPtr ids, lm_h, lm_norm, logits;
+        // Hyper-Connection & GDN & MoE & PLE scratch
+        BufferPtr hc_n, hc_lo_inj, hc_lo, hc_inj, hc_inj_b, hc_gate, hc_x, ple_emb;
+        BufferPtr gdn_qkvz, gdn_ba, gdn_out;
+        BufferPtr moe_logits, moe_out, shexp_gate, shexp_up, shexp_act, shexp_out, shexp_sg;
     };
     DeviceScratch& scratch_for(Device& dev) { return scratch_[&dev]; }
     static StatusOr<BufferPtr> ensure_scratch(Device& dev, BufferPtr& slot, std::size_t bytes);
@@ -230,8 +288,24 @@ private:
     std::vector<std::shared_ptr<ControlVector>> cvecs_;
     std::unordered_map<Device*, DeviceScratch> scratch_;
 
+    // Owned host storage for Qwen4 PLE n-gram table (offloaded to RAM, 0 MiB VRAM!) & optional host token_embd.
+    std::vector<MmapFile> host_mmaps_;
+    std::vector<uint8_t> ple_ram_buf_;
+    PleTableView ple_table_{};
+    PleState ple_state_{};
+    PleTableView host_tok_embd_{};  // Non-empty when token_embd is kept zero-copy on host to save VRAM
+
+    // Single-GPU M==1 CUDA Graph decode capture state
+    enum class DecodeGraphState { Cold, Warmed, Captured, Disabled };
+    DecodeGraphState decode_graph_state_ = DecodeGraphState::Cold;
+    Device* decode_graph_dev_ = nullptr;
+    bool pre_uploaded_decode_ = false;
+    uint32_t ple_layer_count_ = 0u;
+    bool single_gpu_graph_eligible_ = false;
+
     WeightBuf token_embd_;
     WeightBuf output_norm_;
+    HcWeights output_hc_;           // Qwen4-Exp final HC collapse (replaces output_norm_)
     WeightBuf lm_head_;
     std::vector<LayerWeights> layers_;
 };

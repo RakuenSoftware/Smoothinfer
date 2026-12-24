@@ -38,7 +38,7 @@ enum class GgufValType : uint32_t {
 
 struct MetaVal {
     std::variant<std::monostate, uint64_t, int64_t, double, bool, std::string,
-                 std::vector<std::string>, std::vector<float>>
+                 std::vector<std::string>, std::vector<float>, std::vector<int64_t>>
         v;
 
     uint64_t as_u64(uint64_t def = 0) const noexcept {
@@ -143,9 +143,14 @@ bool read_meta_value(Cursor& cur, GgufValType t, const std::string& key, MetaVal
             if (!cur.read(elem_type_raw) || !cur.read(count)) return false;
             const auto elem_type = static_cast<GgufValType>(elem_type_raw);
 
-            // Capture tokenizer arrays; skip unrelated large arrays cleanly.
+            // Capture tokenizer arrays and small architecture schedule/PLE metadata arrays; skip unrelated large arrays.
             const bool keep_strings = (key == "tokenizer.ggml.tokens" || key == "tokenizer.ggml.merges");
             const bool keep_floats = (key == "tokenizer.ggml.scores");
+            const bool keep_ints =
+                (count <= 4096) &&
+                (key.find(".ple.") != std::string::npos ||
+                 key.find(".recurrent_layers") != std::string::npos ||
+                 key.find(".compress_ratios") != std::string::npos);
 
             if (keep_strings && elem_type == GgufValType::String) {
                 std::vector<std::string> arr;
@@ -165,6 +170,26 @@ bool read_meta_value(Cursor& cur, GgufValType t, const std::string& key, MetaVal
                     float f = 0.0f;
                     if (!cur.read(f)) return false;
                     arr.push_back(f);
+                }
+                out.v = std::move(arr);
+                return true;
+            }
+            if (keep_ints &&
+                (elem_type == GgufValType::Bool || elem_type == GgufValType::Uint8 ||
+                 elem_type == GgufValType::Int8 || elem_type == GgufValType::Uint16 ||
+                 elem_type == GgufValType::Int16 || elem_type == GgufValType::Uint32 ||
+                 elem_type == GgufValType::Int32 || elem_type == GgufValType::Uint64 ||
+                 elem_type == GgufValType::Int64)) {
+                std::vector<int64_t> arr;
+                arr.reserve(static_cast<std::size_t>(count));
+                for (uint64_t i = 0; i < count; ++i) {
+                    MetaVal elem;
+                    if (!read_meta_value(cur, elem_type, "", elem)) return false;
+                    if (elem_type == GgufValType::Bool) {
+                        arr.push_back(elem.as_bool(false) ? 1 : 0);
+                    } else {
+                        arr.push_back(elem.as_i64(0));
+                    }
                 }
                 out.v = std::move(arr);
                 return true;
@@ -372,7 +397,11 @@ StatusOr<std::unique_ptr<ModelArchive>> load_gguf(const std::string& path) {
     }
 
     const std::string& p = cfg.arch;
-    cfg.num_layers = get_u32(p + ".block_count", 0);
+    const uint32_t raw_blocks = get_u32(p + ".block_count", 0);
+    cfg.nextn_predict_layers = get_u32(p + ".nextn_predict_layers", 0);
+    cfg.num_layers = (cfg.nextn_predict_layers > 0 && raw_blocks > cfg.nextn_predict_layers)
+                         ? (raw_blocks - cfg.nextn_predict_layers)
+                         : raw_blocks;
     cfg.hidden_size = get_u32(p + ".embedding_length", 0);
     cfg.intermediate_size = get_u32(p + ".feed_forward_length", 0);
     cfg.num_heads = get_u32(p + ".attention.head_count", 0);
@@ -383,8 +412,9 @@ StatusOr<std::unique_ptr<ModelArchive>> load_gguf(const std::string& path) {
     cfg.num_experts = get_u32(p + ".expert_count", 0);
     cfg.num_experts_per_tok = get_u32(p + ".expert_used_count", 0);
     cfg.moe_intermediate_size = get_u32(p + ".expert_feed_forward_length", cfg.intermediate_size);
+    cfg.shared_expert_intermediate_size = get_u32(p + ".expert_shared_feed_forward_length", 0);
 
-    // Gemma / Mistral / DeepSeek MLA metadata
+    // Gemma / Mistral / DeepSeek MLA / Qwen4-Exp metadata
     cfg.sliding_window = get_u32(p + ".attention.sliding_window", 0);
     cfg.attn_logit_softcapping = get_f32(p + ".attn_logit_softcapping", 0.0f);
     cfg.final_logit_softcapping = get_f32(p + ".final_logit_softcapping", 0.0f);
@@ -405,6 +435,9 @@ StatusOr<std::unique_ptr<ModelArchive>> load_gguf(const std::string& path) {
     } else if (cfg.num_heads > 0) {
         cfg.head_dim = cfg.hidden_size / cfg.num_heads;
     }
+    if (cfg.qk_rope_head_dim > 0 && cfg.qk_rope_head_dim < cfg.head_dim && !cfg.is_mla()) {
+        cfg.rope_dim = cfg.qk_rope_head_dim;
+    }
     if (cfg.is_mla()) {
         if (cfg.qk_rope_head_dim == 0) cfg.qk_rope_head_dim = cfg.head_dim / 2;
         cfg.qk_nope_head_dim = (cfg.head_dim > cfg.qk_rope_head_dim)
@@ -414,8 +447,92 @@ StatusOr<std::unique_ptr<ModelArchive>> load_gguf(const std::string& path) {
         cfg.num_kv_heads = cfg.num_heads;
     }
 
-    cfg.has_qk_norm = (archive->find_tensor("blk.0.attn_q_norm.weight") != nullptr);
-    cfg.has_qkv_bias = (archive->find_tensor("blk.0.attn_q.bias") != nullptr);
+    // Hybrid GDN / SSM parameters (Qwen3.5 / Qwen3-Next / Qwen4-Exp)
+    const uint32_t ssm_conv = get_u32(p + ".ssm.conv_kernel", 0);
+    const uint32_t ssm_state = get_u32(p + ".ssm.state_size", 0);
+    const uint32_t ssm_groups = get_u32(p + ".ssm.group_count", 0);
+    const uint32_t ssm_rank = get_u32(p + ".ssm.time_step_rank", 0);
+    const uint32_t ssm_inner = get_u32(p + ".ssm.inner_size", 0);
+    if (ssm_state > 0 || ssm_groups > 0 || ssm_rank > 0) {
+        cfg.gdn_conv_kernel = ssm_conv > 0 ? ssm_conv : 4u;
+        cfg.gdn_num_k_heads = ssm_groups;
+        cfg.gdn_num_v_heads = ssm_rank;
+        cfg.gdn_head_k_dim  = ssm_state;
+        cfg.gdn_head_v_dim  = (ssm_rank > 0 && ssm_inner > 0) ? (ssm_inner / ssm_rank) : ssm_state;
+    }
+    if (auto it = meta.find(p + ".attention.recurrent_layers"); it != meta.end()) {
+        if (auto* arr = std::get_if<std::vector<int64_t>>(&it->second.v)) {
+            cfg.layer_is_gdn.resize(cfg.num_layers, 0);
+            for (uint32_t l = 0; l < cfg.num_layers && l < arr->size(); ++l) {
+                cfg.layer_is_gdn[l] = ((*arr)[l] != 0) ? 1u : 0u;
+            }
+        }
+    } else if (const uint32_t full_int = get_u32(p + ".full_attention_interval", 0); full_int > 1) {
+        cfg.layer_is_gdn.resize(cfg.num_layers, 0);
+        for (uint32_t l = 0; l < cfg.num_layers; ++l) {
+            cfg.layer_is_gdn[l] = (((l + 1u) % full_int) != 0u) ? 1u : 0u;
+        }
+    }
+
+    // Qwen4-Exp Hyper-Connections, QSA Indexer & PLE n-gram metadata
+    cfg.hc_count = get_u32(p + ".hyper_connection.count", 0);
+    cfg.hc_low_rank = get_u32(p + ".hyper_connection.low_rank", 0);
+    cfg.indexer_head_count = get_u32(p + ".attention.indexer.head_count", 0);
+    cfg.indexer_head_dim = get_u32(p + ".attention.indexer.key_length", 0);
+    cfg.indexer_top_k = get_u32(p + ".attention.indexer.top_k", 0);
+    if (auto it = meta.find(p + ".attention.compress_ratios"); it != meta.end()) {
+        if (auto* arr = std::get_if<std::vector<int64_t>>(&it->second.v)) {
+            for (int64_t v : *arr) {
+                if (v > 0) { cfg.indexer_compress_ratio = static_cast<uint32_t>(v); break; }
+            }
+        }
+    }
+    cfg.ple_ngram_size = get_u32(p + ".ple.ngram_size", 0);
+    cfg.ple_heads_per_ngram = get_u32(p + ".ple.heads_per_ngram", 0);
+    cfg.ple_conv_kernel = get_u32(p + ".ple.conv_kernel", 0);
+    cfg.ple_embed_dim = get_u32(p + ".embedding_length_per_layer_input", 0);
+    if (auto it = meta.find(p + ".ple.eos_token_id"); it != meta.end()) {
+        cfg.ple_eos_token_id = static_cast<int32_t>(it->second.as_i64(-1));
+    }
+    if (auto it = meta.find(p + ".ple.layers"); it != meta.end()) {
+        if (auto* arr = std::get_if<std::vector<int64_t>>(&it->second.v)) {
+            for (int64_t v : *arr) {
+                if (v >= 0) cfg.ple_layers.push_back(static_cast<uint32_t>(v));
+            }
+        }
+    }
+    if (auto it = meta.find(p + ".ple.layer_multipliers"); it != meta.end()) {
+        if (auto* arr = std::get_if<std::vector<int64_t>>(&it->second.v)) cfg.ple_layer_multipliers = *arr;
+    }
+    if (auto it = meta.find(p + ".ple.head_offsets"); it != meta.end()) {
+        if (auto* arr = std::get_if<std::vector<int64_t>>(&it->second.v)) cfg.ple_head_offsets = *arr;
+    }
+    if (auto it = meta.find(p + ".ple.head_vocab_sizes"); it != meta.end()) {
+        if (auto* arr = std::get_if<std::vector<int64_t>>(&it->second.v)) cfg.ple_head_vocab_sizes = *arr;
+    }
+    if (p == "qwen4exp" || p == "qwen4moe" || p == "qwen4") {
+        cfg.gdn_sigmoid_gate = true;
+        cfg.gdn_tiled_v_heads = true;
+    } else if (p == "qwen35" || p == "qwen35moe" || p == "qwen3next") {
+        cfg.gdn_tiled_v_heads = true;
+    }
+
+    // Check QK-norm, QKV-bias, and gated-Q across trunk layers (layer 0 may be GDN in hybrid models).
+    cfg.has_qk_norm = false;
+    cfg.has_qkv_bias = false;
+    cfg.has_attn_output_gate = false;
+    for (uint32_t l = 0; l < cfg.num_layers; ++l) {
+        const std::string bp = "blk." + std::to_string(l) + ".";
+        if (archive->find_tensor(bp + "attn_q_norm.weight") != nullptr) cfg.has_qk_norm = true;
+        if (archive->find_tensor(bp + "attn_q.bias") != nullptr) cfg.has_qkv_bias = true;
+        if (const auto* wq = archive->find_tensor(bp + "attn_q.weight"); wq && !wq->shape.empty()) {
+            const uint64_t q_dim = static_cast<uint64_t>(cfg.num_heads) * cfg.head_dim;
+            if (q_dim > 0 && static_cast<uint64_t>(wq->shape[0]) == 2u * q_dim) {
+                cfg.has_attn_output_gate = true;
+            }
+        }
+        if (cfg.has_qk_norm || cfg.has_attn_output_gate) break;
+    }
     cfg.tie_word_embeddings = (archive->find_tensor("output.weight") == nullptr);
 
     // GGUF RoPE pairing convention: Llama/Mistral/DeepSeek use interleaved pairs (neox=false);

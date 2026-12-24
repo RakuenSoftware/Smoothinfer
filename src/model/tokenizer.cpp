@@ -66,6 +66,20 @@ Tokenizer::Tokenizer(const TokenizerSpec& spec)
             byte_level_bpe_ = true;
         }
     }
+    // Collect control/chat special tokens (longest first) so chat templates split cleanly before BPE.
+    auto is_special_piece = [](const std::string& p) -> bool {
+        if (p.size() < 3 || p.front() != '<' || p.back() != '>') return false;
+        if (p.size() >= 4 && p[1] == '|' && p[p.size() - 2] == '|') return true;
+        return p == "<s>" || p == "</s>" || p == "<bos>" || p == "<eos>" ||
+               p == "<think>" || p == "</think>" || p == "<start_of_turn>" || p == "<end_of_turn>";
+    };
+    for (std::size_t i = 0; i < vocab_.size(); ++i) {
+        if (is_special_piece(vocab_[i])) {
+            special_tokens_.emplace_back(vocab_[i], static_cast<int32_t>(i));
+        }
+    }
+    std::sort(special_tokens_.begin(), special_tokens_.end(),
+              [](const auto& a, const auto& b) { return a.first.size() > b.first.size(); });
 }
 
 std::vector<int32_t> Tokenizer::encode_bpe(std::string_view text) const {
@@ -194,8 +208,44 @@ std::vector<int32_t> Tokenizer::encode(std::string_view text, bool add_bos) cons
         out.push_back(bos_id_);
     }
     if (text.empty()) return out;
-    auto body = (model_type_ == "unigram") ? encode_unigram(text) : encode_bpe(text);
-    out.insert(out.end(), body.begin(), body.end());
+
+    auto encode_chunk = [&](std::string_view chunk) {
+        if (chunk.empty()) return;
+        auto body = (model_type_ == "unigram") ? encode_unigram(chunk) : encode_bpe(chunk);
+        out.insert(out.end(), body.begin(), body.end());
+    };
+
+    if (special_tokens_.empty() || text.find('<') == std::string_view::npos) {
+        encode_chunk(text);
+        return out;
+    }
+
+    std::size_t pos = 0;
+    while (pos < text.size()) {
+        std::size_t best_pos = std::string_view::npos;
+        std::size_t best_len = 0;
+        int32_t best_id = -1;
+        const std::size_t lt = text.find('<', pos);
+        if (lt != std::string_view::npos) {
+            // Find earliest special token occurrence starting at or after lt.
+            for (const auto& [tok, id] : special_tokens_) {
+                const std::size_t f = text.find(tok, lt);
+                if (f != std::string_view::npos &&
+                    (f < best_pos || (f == best_pos && tok.size() > best_len))) {
+                    best_pos = f;
+                    best_len = tok.size();
+                    best_id = id;
+                }
+            }
+        }
+        if (best_pos == std::string_view::npos) {
+            encode_chunk(text.substr(pos));
+            break;
+        }
+        encode_chunk(text.substr(pos, best_pos - pos));
+        out.push_back(best_id);
+        pos = best_pos + best_len;
+    }
     return out;
 }
 

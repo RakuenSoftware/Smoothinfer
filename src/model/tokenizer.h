@@ -33,6 +33,7 @@ private:
     std::vector<float> scores_;
     std::unordered_map<std::string, int32_t> piece_to_id_;
     std::unordered_map<std::string, uint32_t> merge_rank_;
+    std::vector<std::pair<std::string, int32_t>> special_tokens_;
     int32_t bos_id_ = 1;
     int32_t eos_id_ = 2;
     bool byte_level_bpe_ = false;

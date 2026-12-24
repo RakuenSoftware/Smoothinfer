@@ -73,6 +73,7 @@ add_library(smoothinfer_core STATIC
   src/runtime/kv_cache.cpp
   src/runtime/kv_quant.cpp
   src/runtime/gdn.cpp
+  src/runtime/qwen4_ple.cpp
   src/runtime/lora.cpp
   src/runtime/cvec.cpp
   src/runtime/vision.cpp

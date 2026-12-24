@@ -8,7 +8,11 @@
 #include <stdint.h>
 
 #ifndef RAD_GGML_TABLE_QUAL
-#  if defined(__HIPCC__) || defined(__CUDACC__)
+#  if defined(__CUDACC__)
+     // Use __device__ const (read-only L1/texture cache) instead of __constant__ on CUDA:
+     // __constant__ serializes divergent per-lane lookups across a warp (32x stall on IQ3_XXS / IQ4_XS)!
+#    define RAD_GGML_TABLE_QUAL static __device__ const __attribute__((aligned(16)))
+#  elif defined(__HIPCC__)
 #    define RAD_GGML_TABLE_QUAL static __constant__ __attribute__((aligned(16)))
 #  else
 #    define RAD_GGML_TABLE_QUAL static const

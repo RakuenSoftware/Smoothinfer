@@ -43,8 +43,14 @@ inline void apply_output_gate_norm(float* oh, uint32_t hv, uint32_t t, uint32_t 
     }
     if (in.z_gate) {
         const float* zh = in.z_gate + (static_cast<std::size_t>(t) * n_v_heads + vh) * hv;
-        for (uint32_t iv = 0; iv < hv; ++iv) {
-            oh[iv] *= silu_f32(zh[iv]);
+        if (in.sigmoid_gate) {
+            for (uint32_t iv = 0; iv < hv; ++iv) {
+                oh[iv] *= sigmoid_f32(zh[iv]);
+            }
+        } else {
+            for (uint32_t iv = 0; iv < hv; ++iv) {
+                oh[iv] *= silu_f32(zh[iv]);
+            }
         }
     }
 }
@@ -106,7 +112,7 @@ void gdn_step_sequential_f32(GdnLayerState& st, const GdnStepInputs& in, float* 
         // 3. Per-v-head gated delta-rule recurrent update.
         float* o_t = out + static_cast<std::size_t>(t) * v_dim;
         for (uint32_t vh = 0; vh < st.n_v_heads; ++vh) {
-            const uint32_t kh = vh / kv_repeat;
+            const uint32_t kh = (in.tiled_v_heads && st.n_k_heads > 0) ? (vh % st.n_k_heads) : (vh / kv_repeat);
             const float* qh = q_buf.data() + static_cast<std::size_t>(kh) * st.head_k_dim;
             const float* kh_p = k_buf.data() + static_cast<std::size_t>(kh) * st.head_k_dim;
             const float* vh_p = v_t + static_cast<std::size_t>(vh) * st.head_v_dim;
@@ -115,8 +121,10 @@ void gdn_step_sequential_f32(GdnLayerState& st, const GdnStepInputs& in, float* 
             if (in.alpha) {
                 const float a_val = in.alpha[static_cast<std::size_t>(t) * st.n_v_heads + vh];
                 const float bias_v = in.dt_bias ? in.dt_bias[vh] : 0.0f;
-                const float a_exp = in.a_log ? std::exp(in.a_log[vh]) : 1.0f;
-                const float g = -a_exp * softplus_f32(a_val + bias_v);
+                const float neg_a_exp = in.a_log
+                    ? (in.a_is_neg_exp ? in.a_log[vh] : -std::exp(in.a_log[vh]))
+                    : -1.0f;
+                const float g = neg_a_exp * softplus_f32(a_val + bias_v);
                 decay = std::exp(g);
             }
             const float beta = in.beta_in
@@ -248,9 +256,11 @@ void gdn_prefill_chunked_f32(GdnLayerState& st, const GdnStepInputs& in, float* 
 
         for (std::size_t vh_sz = vh_begin; vh_sz < vh_end; ++vh_sz) {
             const uint32_t vh = static_cast<uint32_t>(vh_sz);
-            const uint32_t kh = vh / kv_repeat;
+            const uint32_t kh = (in.tiled_v_heads && nk > 0u) ? (vh % nk) : (vh / kv_repeat);
             const float bias_v = in.dt_bias ? in.dt_bias[vh] : 0.0f;
-            const float a_exp = in.a_log ? std::exp(in.a_log[vh]) : 1.0f;
+            const float neg_a_exp = in.a_log
+                ? (in.a_is_neg_exp ? in.a_log[vh] : -std::exp(in.a_log[vh]))
+                : -1.0f;
             float* S = st.ssm_state.data() + static_cast<std::size_t>(vh) * hv * hk;
 
             for (uint32_t t0 = 0; t0 < T_len; t0 += chunk_size) {
@@ -262,7 +272,7 @@ void gdn_prefill_chunked_f32(GdnLayerState& st, const GdnStepInputs& in, float* 
                     const uint32_t t = t0 + i;
                     float g_t = 0.0f;
                     if (in.alpha) {
-                        g_t = -a_exp * softplus_f32(in.alpha[static_cast<std::size_t>(t) * nv + vh] + bias_v);
+                        g_t = neg_a_exp * softplus_f32(in.alpha[static_cast<std::size_t>(t) * nv + vh] + bias_v);
                     }
                     g_run += g_t;
                     G[i] = g_run;
