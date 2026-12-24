@@ -50,7 +50,8 @@ int main() {
     si::Device* vk = reg.find_device("vulkan:0");
     si::Device* cuda = reg.find_device("cuda:0");
     si::Device* hip = reg.find_device("hip:0");
-    si::Device* gpu = cuda ? cuda : (hip ? hip : vk);
+    si::Device* xpu = reg.find_device("xpu:1") ? reg.find_device("xpu:1") : reg.find_device("xpu:0");
+    si::Device* gpu = cuda ? cuda : (hip ? hip : (vk ? vk : xpu));
     check(cpu != nullptr, "cpu:0 present");
 
     // 2. Verify PagedKVCache memory savings across F32 / F16 / I8 / I4R.

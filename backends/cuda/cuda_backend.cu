@@ -284,10 +284,12 @@ public:
         info_.supported_ops = OpBit::CoreM0 | OpBit::MoeRoute;
         info_.supported_quants = QuantBit::F32 | QuantBit::F16 | QuantBit::BF16 |
                                  QuantBit::FP8_E4M3 | QuantBit::MXFP4 | QuantBit::AllGgml;
+        has_tensor_cores_ = (prop.major > 7) || (prop.major == 7 && prop.minor >= 5);
 
         char extra[256];
-        std::snprintf(extra, sizeof(extra), "cc=%d.%d sms=%d mem_bus=%dbit",
-                      prop.major, prop.minor, prop.multiProcessorCount, prop.memoryBusWidth);
+        std::snprintf(extra, sizeof(extra), "cc=%d.%d sms=%d mem_bus=%dbit tc_wmma=%d",
+                      prop.major, prop.minor, prop.multiProcessorCount, prop.memoryBusWidth,
+                      has_tensor_cores_ ? 1 : 0);
         info_.extra_info = extra;
         return Status::ok();
     }
@@ -463,7 +465,8 @@ public:
                 p.M, p.N, p.K, p.trans_b ? 1u : 0u, p.alpha, p.beta);
             return check_launch();
         }
-        if (!si::gpu::launch_ggml_gemm(p.b_dtype, stream_->handle(), false,
+        const auto mma = has_tensor_cores_ ? si::gpu::GpuMmaKind::CudaWmma : si::gpu::GpuMmaKind::None;
+        if (!si::gpu::launch_ggml_gemm(p.b_dtype, stream_->handle(), mma,
                                        static_cast<const float*>(a.native_handle()),
                                        static_cast<const uint8_t*>(b.native_handle()),
                                        static_cast<float*>(c.native_handle()),
@@ -591,6 +594,7 @@ public:
 
 private:
     int dev_id_ = 0;
+    bool has_tensor_cores_ = false;
     DeviceInfo info_{};
     std::unique_ptr<CudaStream> stream_;
     BufferPtr splitk_po_;

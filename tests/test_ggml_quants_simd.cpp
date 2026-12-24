@@ -173,6 +173,7 @@ int main() {
     si::Device* vk = reg.find_device("vulkan:0");
     si::Device* cuda = reg.find_device("cuda:0");
     si::Device* hip = reg.find_device("hip:0");
+    si::Device* xpu = reg.find_device("xpu:1") ? reg.find_device("xpu:1") : reg.find_device("xpu:0");
     check(cpu != nullptr, "cpu:0 present");
 
     const si::DType kAllGpuTested[] = {
@@ -291,6 +292,9 @@ int main() {
         }
         if (hip) {
             test_device(hip, "hip:0", 5e-3f, 5e-3f);
+        }
+        if (xpu) {
+            test_device(xpu, xpu->info().id.c_str(), 1e-4f, 1e-4f);
         }
     }
 

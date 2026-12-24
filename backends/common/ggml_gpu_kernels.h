@@ -10,6 +10,10 @@
 #include <cstdint>
 #include <cstring>
 
+#if defined(__CUDACC__)
+#include <mma.h>
+#endif
+
 #if defined(__CUDACC__) || defined(__HIPCC__)
 #define RAD_GG_HD static __device__ __forceinline__
 #endif
@@ -17,6 +21,14 @@
 #include "smoothinfer/tensor.h"
 
 namespace si::gpu {
+
+enum class GpuMmaKind : uint32_t {
+    None      = 0,
+    CudaWmma  = 1,
+    Rdna3Wmma = 2,
+    Rdna4Wmma = 3,
+    CdnaMfma  = 4,
+};
 
 __device__ __forceinline__ float bf16_bits_to_f32(uint16_t b) {
     const uint32_t bits = static_cast<uint32_t>(b) << 16;
@@ -253,6 +265,390 @@ k_ggml_rdna3_wmma_prefill(const float* __restrict__ A, const uint8_t* __restrict
 }
 
 // ============================================================================
+// 2b. RDNA4 Hardware WMMA INT8 Prefill Kernel (gfx1200/gfx1201, RX 9070 XT)
+//     64x64 output tile using __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12!
+// ============================================================================
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1200__) || defined(__gfx1201__))
+#define SI_HIP_HAS_RDNA4_WMMA 1
+#else
+#define SI_HIP_HAS_RDNA4_WMMA 0
+#endif
+
+template <int T>
+__global__ void __launch_bounds__(256)
+k_ggml_rdna4_wmma_prefill(const float* __restrict__ A, const uint8_t* __restrict__ B, float* __restrict__ C,
+                          uint32_t M, uint32_t N, uint32_t K, std::size_t row_bytes, float alpha, float beta) {
+#if SI_HIP_HAS_RDNA4_WMMA
+    using v2int = int __attribute__((ext_vector_type(2)));
+    using v8int = int __attribute__((ext_vector_type(8)));
+
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int r    = lane & 15;
+    const int half = lane >> 4;
+    const int wy   = warp >> 2;
+    const int wx   = warp & 3;
+
+    const uint32_t n0 = blockIdx.x * 64u;
+    const uint32_t m0 = blockIdx.y * 64u;
+    const uint32_t m_lim = (M - m0 < 64u) ? (M - m0) : 64u;
+    const int n_units = static_cast<int>(K >> 5);
+    const uint32_t wn_col = static_cast<uint32_t>(wx * 16 + r);
+
+    __shared__ RadGgmlQ8_1  smem_a[64];
+    __shared__ RadGgmlW32Q8 smem_w[64];
+
+    float acc[2][8];
+    #pragma unroll
+    for (int mt = 0; mt < 2; ++mt)
+        #pragma unroll
+        for (int e = 0; e < 8; ++e) acc[mt][e] = 0.0f;
+
+    for (int u = 0; u < n_units; ++u) {
+        if (tid < 64) {
+            if (static_cast<uint32_t>(tid) < m_lim) {
+                rad_ggml_quantize_q8_1(A + static_cast<std::size_t>(m0 + tid) * K + static_cast<std::size_t>(u) * 32u,
+                                       &smem_a[tid]);
+            } else {
+                smem_a[tid] = RadGgmlQ8_1{};
+            }
+        } else if (tid < 128) {
+            const uint32_t wn = static_cast<uint32_t>(tid - 64);
+            if (n0 + wn < N) {
+                rad_ggml_unpack_w32_q8<T>(B + static_cast<std::size_t>(n0 + wn) * row_bytes, u, &smem_w[wn]);
+            } else {
+                smem_w[wn] = RadGgmlW32Q8{};
+            }
+        }
+        __syncthreads();
+
+        const RadGgmlW32Q8 w_reg = smem_w[wn_col];
+        const v2int b0 = { w_reg.q[half * 2], w_reg.q[half * 2 + 1] };
+        const v2int b1 = { w_reg.q[4 + half * 2], w_reg.q[4 + half * 2 + 1] };
+
+        #pragma unroll
+        for (int mt = 0; mt < 2; ++mt) {
+            const int m_base = wy * 32 + mt * 16;
+            const RadGgmlQ8_1 a_frag = smem_a[m_base + r];
+            const v2int a0 = { a_frag.q[half * 2], a_frag.q[half * 2 + 1] };
+            const v2int a1 = { a_frag.q[4 + half * 2], a_frag.q[4 + half * 2 + 1] };
+            const v8int z8 = { 0, 0, 0, 0, 0, 0, 0, 0 };
+            const v8int d0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a0, true, b0, z8, false);
+            const v8int d1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a1, true, b1, z8, false);
+            #pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                const int mr = m_base + half * 8 + e;
+                const float ad = smem_a[mr].d;
+                acc[mt][e] += (w_reg.d0 * ad) * static_cast<float>(d0[e]) + w_reg.m0 * smem_a[mr].s0 +
+                              (w_reg.d1 * ad) * static_cast<float>(d1[e]) + w_reg.m1 * smem_a[mr].s1;
+            }
+        }
+        __syncthreads();
+    }
+
+    const uint32_t nc = n0 + wn_col;
+    if (nc < N) {
+        #pragma unroll
+        for (int mt = 0; mt < 2; ++mt) {
+            const uint32_t m_base = static_cast<uint32_t>(wy * 32 + mt * 16);
+            #pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                const uint32_t mr = m_base + static_cast<uint32_t>(half * 8 + e);
+                if (mr < m_lim) {
+                    const std::size_t oi = static_cast<std::size_t>(m0 + mr) * N + nc;
+                    float val = alpha * acc[mt][e];
+                    if (beta != 0.0f) val += beta * C[oi];
+                    C[oi] = val;
+                }
+            }
+        }
+    }
+#else
+    (void)A; (void)B; (void)C; (void)M; (void)N; (void)K; (void)row_bytes; (void)alpha; (void)beta;
+#endif
+}
+
+// ============================================================================
+// 2c. AMD CDNA Hardware MFMA INT8 Prefill Kernel (gfx908/gfx90a/gfx942, MI100/MI200/MI300)
+//     Wave64 64x64 output tile using __builtin_amdgcn_mfma_i32_16x16x16i8!
+// ============================================================================
+#if defined(__HIP_DEVICE_COMPILE__) && \
+    (defined(__gfx908__) || defined(__gfx90a__) || defined(__gfx942__))
+#define SI_HIP_HAS_CDNA_MFMA 1
+#else
+#define SI_HIP_HAS_CDNA_MFMA 0
+#endif
+
+template <int T>
+__global__ void __launch_bounds__(256)
+k_ggml_cdna_mfma_prefill(const float* __restrict__ A, const uint8_t* __restrict__ B, float* __restrict__ C,
+                         uint32_t M, uint32_t N, uint32_t K, std::size_t row_bytes, float alpha, float beta) {
+#if SI_HIP_HAS_CDNA_MFMA
+    using v4int = int __attribute__((ext_vector_type(4)));
+
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 6;     // 0..3 (wave64)
+    const int lane = tid & 63;
+    const int r    = lane & 15;    // 0..15
+    const int g    = lane >> 4;    // 0..3
+    const int wy   = warp >> 1;    // 0..1 -> 32 M rows (2x16)
+    const int wx   = warp & 1;     // 0..1 -> 32 N cols (2x16)
+
+    const uint32_t n0 = blockIdx.x * 64u;
+    const uint32_t m0 = blockIdx.y * 64u;
+    const uint32_t m_lim = (M - m0 < 64u) ? (M - m0) : 64u;
+    const int n_units = static_cast<int>(K >> 5);
+
+    __shared__ RadGgmlQ8_1  smem_a[64];
+    __shared__ RadGgmlW32Q8 smem_w[64];
+
+    float acc[2][2][4];
+    #pragma unroll
+    for (int mt = 0; mt < 2; ++mt)
+        #pragma unroll
+        for (int nt = 0; nt < 2; ++nt)
+            #pragma unroll
+            for (int e = 0; e < 4; ++e) acc[mt][nt][e] = 0.0f;
+
+    for (int u = 0; u < n_units; ++u) {
+        if (tid < 64) {
+            if (static_cast<uint32_t>(tid) < m_lim) {
+                rad_ggml_quantize_q8_1(A + static_cast<std::size_t>(m0 + tid) * K + static_cast<std::size_t>(u) * 32u,
+                                       &smem_a[tid]);
+            } else {
+                smem_a[tid] = RadGgmlQ8_1{};
+            }
+        } else if (tid < 128) {
+            const uint32_t wn = static_cast<uint32_t>(tid - 64);
+            if (n0 + wn < N) {
+                rad_ggml_unpack_w32_q8<T>(B + static_cast<std::size_t>(n0 + wn) * row_bytes, u, &smem_w[wn]);
+            } else {
+                smem_w[wn] = RadGgmlW32Q8{};
+            }
+        }
+        __syncthreads();
+
+        const v4int z4 = { 0, 0, 0, 0 };
+        #pragma unroll
+        for (int mt = 0; mt < 2; ++mt) {
+            const int m_base = wy * 32 + mt * 16;
+            const int a0 = smem_a[m_base + r].q[g];
+            const int a1 = smem_a[m_base + r].q[4 + g];
+            #pragma unroll
+            for (int nt = 0; nt < 2; ++nt) {
+                const int wn_col = wx * 32 + nt * 16 + r;
+                const RadGgmlW32Q8 w_reg = smem_w[wn_col];
+                const v4int d0 = __builtin_amdgcn_mfma_i32_16x16x16i8(a0, w_reg.q[g], z4, 0, 0, 0);
+                const v4int d1 = __builtin_amdgcn_mfma_i32_16x16x16i8(a1, w_reg.q[4 + g], z4, 0, 0, 0);
+                #pragma unroll
+                for (int e = 0; e < 4; ++e) {
+                    const int mr = m_base + 4 * g + e;
+                    const float ad = smem_a[mr].d;
+                    acc[mt][nt][e] += (w_reg.d0 * ad) * static_cast<float>(d0[e]) + w_reg.m0 * smem_a[mr].s0 +
+                                      (w_reg.d1 * ad) * static_cast<float>(d1[e]) + w_reg.m1 * smem_a[mr].s1;
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    #pragma unroll
+    for (int nt = 0; nt < 2; ++nt) {
+        const uint32_t nc = n0 + static_cast<uint32_t>(wx * 32 + nt * 16 + r);
+        if (nc < N) {
+            #pragma unroll
+            for (int mt = 0; mt < 2; ++mt) {
+                const uint32_t m_base = static_cast<uint32_t>(wy * 32 + mt * 16);
+                #pragma unroll
+                for (int e = 0; e < 4; ++e) {
+                    const uint32_t mr = m_base + static_cast<uint32_t>(4 * g + e);
+                    if (mr < m_lim) {
+                        const std::size_t oi = static_cast<std::size_t>(m0 + mr) * N + nc;
+                        float val = alpha * acc[mt][nt][e];
+                        if (beta != 0.0f) val += beta * C[oi];
+                        C[oi] = val;
+                    }
+                }
+            }
+        }
+    }
+#else
+    (void)A; (void)B; (void)C; (void)M; (void)N; (void)K; (void)row_bytes; (void)alpha; (void)beta;
+#endif
+}
+
+// ============================================================================
+// 2d. NVIDIA Tensor Core WMMA FP16->FP32 Tiled Prefill (sm_75..sm_120 Blackwell)
+//     128 threads = 4 warps (2x2 grid of 16x16 Tensor Core tiles = 32x32 output tile).
+//     Cooperatively dequantizes ANY of the 19 GGUF formats into FP16 shared memory and
+//     accumulates in FP32 via nvcuda::wmma::mma_sync!
+// ============================================================================
+template <int T>
+__global__ void __launch_bounds__(128)
+k_ggml_cuda_wmma_prefill(const float* __restrict__ A, const uint8_t* __restrict__ B, float* __restrict__ C,
+                         uint32_t M, uint32_t N, uint32_t K, std::size_t row_bytes, float alpha, float beta) {
+#if defined(__CUDACC__) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+    using namespace nvcuda;
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t warp = tid >> 5;   // 0..3
+    const uint32_t wy   = warp >> 1;  // 0..1 -> M tile (16 rows each)
+    const uint32_t wx   = warp & 1u;  // 0..1 -> N tile (16 cols each)
+
+    const uint32_t n0 = blockIdx.x * 32u;
+    const uint32_t m0 = blockIdx.y * 32u;
+    const int n_units = static_cast<int>(K >> 5);
+
+    __shared__ alignas(16) half  s_A[32][32];
+    __shared__ alignas(16) half  s_B[32][32];
+    __shared__ alignas(16) float s_C[32][32];
+
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> c_frag;
+    wmma::fill_fragment(c_frag, 0.0f);
+
+    for (int u = 0; u < n_units; ++u) {
+        // Cooperatively load A[m0..m0+31, u*32..u*32+31] -> s_A[32][32] (1024 elems / 128 threads = 8/thread)
+        #pragma unroll
+        for (uint32_t idx = tid; idx < 1024u; idx += 128u) {
+            const uint32_t r = idx >> 5;
+            const uint32_t c = idx & 31u;
+            const uint32_t gm = m0 + r;
+            s_A[r][c] = (gm < M) ? __float2half(A[static_cast<std::size_t>(gm) * K + static_cast<std::size_t>(u) * 32u + c])
+                                 : __float2half(0.0f);
+        }
+        // Cooperatively dequantize B[n0..n0+31, u*32..u*32+31] -> s_B[32][32]
+        if (tid < 32u) {
+            const uint32_t gn = n0 + tid;
+            if (gn < N) {
+                float wv[32];
+                rad_ggml_decode32<T>(B + static_cast<std::size_t>(gn) * row_bytes, u, wv);
+                #pragma unroll
+                for (uint32_t j = 0; j < 32u; ++j) s_B[tid][j] = __float2half(wv[j]);
+            } else {
+                #pragma unroll
+                for (uint32_t j = 0; j < 32u; ++j) s_B[tid][j] = __float2half(0.0f);
+            }
+        }
+        __syncthreads();
+
+        // 2x Tensor Core 16x16x16 MMAs across K_tile=32 (s_B[n][k] is col_major KxN with ldm=32!)
+        wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> a0, a1;
+        wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::col_major> b0, b1;
+        wmma::load_matrix_sync(a0, &s_A[wy * 16u][0], 32);
+        wmma::load_matrix_sync(b0, &s_B[wx * 16u][0], 32);
+        wmma::mma_sync(c_frag, a0, b0, c_frag);
+        wmma::load_matrix_sync(a1, &s_A[wy * 16u][16], 32);
+        wmma::load_matrix_sync(b1, &s_B[wx * 16u][16], 32);
+        wmma::mma_sync(c_frag, a1, b1, c_frag);
+        __syncthreads();
+    }
+
+    wmma::store_matrix_sync(&s_C[wy * 16u][wx * 16u], c_frag, 32, wmma::mem_row_major);
+    __syncthreads();
+
+    #pragma unroll
+    for (uint32_t idx = tid; idx < 1024u; idx += 128u) {
+        const uint32_t r = idx >> 5;
+        const uint32_t c = idx & 31u;
+        const uint32_t gm = m0 + r;
+        const uint32_t gn = n0 + c;
+        if (gm < M && gn < N) {
+            const std::size_t oi = static_cast<std::size_t>(gm) * N + gn;
+            float val = alpha * s_C[r][c];
+            if (beta != 0.0f) val += beta * C[oi];
+            C[oi] = val;
+        }
+    }
+#else
+    (void)A; (void)B; (void)C; (void)M; (void)N; (void)K; (void)row_bytes; (void)alpha; (void)beta;
+#endif
+}
+
+__global__ void __launch_bounds__(128)
+k_gemm_dense_cuda_wmma(const float* __restrict__ A, const uint8_t* __restrict__ B, float* __restrict__ C,
+                       uint32_t M, uint32_t N, uint32_t K, uint32_t b_dtype, float alpha, float beta) {
+#if defined(__CUDACC__) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+    using namespace nvcuda;
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t warp = tid >> 5;
+    const uint32_t wy   = warp >> 1;
+    const uint32_t wx   = warp & 1u;
+
+    const uint32_t n0 = blockIdx.x * 32u;
+    const uint32_t m0 = blockIdx.y * 32u;
+    const uint32_t n_units = K >> 5;
+
+    __shared__ alignas(16) half  s_A[32][32];
+    __shared__ alignas(16) half  s_B[32][32];
+    __shared__ alignas(16) float s_C[32][32];
+
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> c_frag;
+    wmma::fill_fragment(c_frag, 0.0f);
+
+    for (uint32_t u = 0; u < n_units; ++u) {
+        const uint32_t k0 = u << 5;
+        #pragma unroll
+        for (uint32_t idx = tid; idx < 1024u; idx += 128u) {
+            const uint32_t r = idx >> 5;
+            const uint32_t c = idx & 31u;
+            const uint32_t gm = m0 + r;
+            s_A[r][c] = (gm < M) ? __float2half(A[static_cast<std::size_t>(gm) * K + k0 + c]) : __float2half(0.0f);
+
+            const uint32_t gn = n0 + r;
+            float bv = 0.0f;
+            if (gn < N) {
+                if (b_dtype == 1u) {
+                    bv = rad_ggml_f16_to_f32(reinterpret_cast<const uint16_t*>(B)[static_cast<std::size_t>(gn) * K + k0 + c]);
+                } else if (b_dtype == 2u) {
+                    bv = bf16_bits_to_f32(reinterpret_cast<const uint16_t*>(B)[static_cast<std::size_t>(gn) * K + k0 + c]);
+                } else if (b_dtype == 7u) {
+                    bv = fp8_e4m3_to_f32(B[static_cast<std::size_t>(gn) * K + k0 + c]);
+                } else if (b_dtype == 8u) {
+                    const uint8_t* bp = B + (static_cast<std::size_t>(gn) * n_units + u) * 17u;
+                    const uint32_t ebits = static_cast<uint32_t>(bp[0]) << 23;
+                    float sc;
+                    std::memcpy(&sc, &ebits, sizeof(sc));
+                    const uint8_t pk = bp[1 + (c >> 1)];
+                    bv = fp4_e2m1_to_f32(((c & 1u) == 0u) ? (pk & 0x0Fu) : (pk >> 4)) * sc;
+                }
+            }
+            s_B[r][c] = __float2half(bv);
+        }
+        __syncthreads();
+
+        wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> a0, a1;
+        wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::col_major> b0, b1;
+        wmma::load_matrix_sync(a0, &s_A[wy * 16u][0], 32);
+        wmma::load_matrix_sync(b0, &s_B[wx * 16u][0], 32);
+        wmma::mma_sync(c_frag, a0, b0, c_frag);
+        wmma::load_matrix_sync(a1, &s_A[wy * 16u][16], 32);
+        wmma::load_matrix_sync(b1, &s_B[wx * 16u][16], 32);
+        wmma::mma_sync(c_frag, a1, b1, c_frag);
+        __syncthreads();
+    }
+
+    wmma::store_matrix_sync(&s_C[wy * 16u][wx * 16u], c_frag, 32, wmma::mem_row_major);
+    __syncthreads();
+
+    #pragma unroll
+    for (uint32_t idx = tid; idx < 1024u; idx += 128u) {
+        const uint32_t r = idx >> 5;
+        const uint32_t c = idx & 31u;
+        const uint32_t gm = m0 + r;
+        const uint32_t gn = n0 + c;
+        if (gm < M && gn < N) {
+            const std::size_t oi = static_cast<std::size_t>(gm) * N + gn;
+            float val = alpha * s_C[r][c];
+            if (beta != 0.0f) val += beta * C[oi];
+            C[oi] = val;
+        }
+    }
+#else
+    (void)A; (void)B; (void)C; (void)M; (void)N; (void)K; (void)b_dtype; (void)alpha; (void)beta;
+#endif
+}
+
+// ============================================================================
 // 3. Exact F32 Batched 4-Row GEMV for I-Quant Lattice Formats (IQ1/2/3)
 // ============================================================================
 template <int T>
@@ -447,10 +843,11 @@ __global__ void k_embedding_dense_lowp(const uint8_t* __restrict__ table, const 
 // 6. Portable Launch Helpers (shared by CUDA & HIP backends!)
 // ============================================================================
 template <typename StreamT>
-inline bool launch_ggml_gemm(DType dt, StreamT stream, bool use_rdna3_wmma,
+inline bool launch_ggml_gemm(DType dt, StreamT stream, GpuMmaKind mma_kind,
                              const float* A, const uint8_t* B, float* C,
                              uint32_t M, uint32_t N, uint32_t K, float alpha, float beta) {
     const int rad_ty = dtype_to_rad_ggml(dt);
+    const dim3 cuda_wmma_grd((N + 31u) / 32u, (M + 31u) / 32u, 1u);
     if (rad_ty < 0) {
         uint32_t code = 0xFFFFFFFFu;
         if (dt == DType::F16) code = 1u;
@@ -458,6 +855,10 @@ inline bool launch_ggml_gemm(DType dt, StreamT stream, bool use_rdna3_wmma,
         else if (dt == DType::FP8_E4M3) code = 7u;
         else if (dt == DType::MXFP4) code = 8u;
         else return false;
+        if (mma_kind == GpuMmaKind::CudaWmma && M >= 16u && (K & 31u) == 0u) {
+            k_gemm_dense_cuda_wmma<<<cuda_wmma_grd, 128u, 0, stream>>>(A, B, C, M, N, K, code, alpha, beta);
+            return true;
+        }
         const dim3 grd((N + 7u) / 8u, 1u, 1u);
         k_gemm_dense_lowp<<<grd, 256u, 0, stream>>>(A, B, C, M, N, K, code, alpha, beta);
         return true;
@@ -465,18 +866,29 @@ inline bool launch_ggml_gemm(DType dt, StreamT stream, bool use_rdna3_wmma,
 
     const std::size_t rb = dtype_nbytes(dt, K);
     const dim3 gemv_grd((N + 7u) / 8u, 1u, 1u);
-    const dim3 wmma_grd((N + 63u) / 64u, (M + 63u) / 64u, 1u);
-    const bool do_wmma = use_rdna3_wmma && M >= 16u;
+    const dim3 amd_mma_grd((N + 63u) / 64u, (M + 63u) / 64u, 1u);
+    const bool allow_mma = (M >= 16u && (K & 31u) == 0u);
 
 #define SI_GG_Q8_CASE(ENUM) \
     case ENUM: \
-        if (do_wmma) k_ggml_rdna3_wmma_prefill<ENUM><<<wmma_grd, 256u, 0, stream>>>(A, B, C, M, N, K, rb, alpha, beta); \
-        else         k_ggml_gemv_q8<ENUM><<<gemv_grd, 256u, 0, stream>>>(A, B, C, M, N, K, rb, alpha, beta); \
+        if (allow_mma && mma_kind == GpuMmaKind::CudaWmma) \
+            k_ggml_cuda_wmma_prefill<ENUM><<<cuda_wmma_grd, 128u, 0, stream>>>(A, B, C, M, N, K, rb, alpha, beta); \
+        else if (allow_mma && mma_kind == GpuMmaKind::Rdna3Wmma) \
+            k_ggml_rdna3_wmma_prefill<ENUM><<<amd_mma_grd, 256u, 0, stream>>>(A, B, C, M, N, K, rb, alpha, beta); \
+        else if (allow_mma && mma_kind == GpuMmaKind::Rdna4Wmma) \
+            k_ggml_rdna4_wmma_prefill<ENUM><<<amd_mma_grd, 256u, 0, stream>>>(A, B, C, M, N, K, rb, alpha, beta); \
+        else if (allow_mma && mma_kind == GpuMmaKind::CdnaMfma) \
+            k_ggml_cdna_mfma_prefill<ENUM><<<amd_mma_grd, 256u, 0, stream>>>(A, B, C, M, N, K, rb, alpha, beta); \
+        else \
+            k_ggml_gemv_q8<ENUM><<<gemv_grd, 256u, 0, stream>>>(A, B, C, M, N, K, rb, alpha, beta); \
         return true;
 
 #define SI_GG_IQ_CASE(ENUM) \
     case ENUM: \
-        k_ggml_gemv_f32<ENUM><<<gemv_grd, 256u, 0, stream>>>(A, B, C, M, N, K, rb, alpha, beta); \
+        if (allow_mma && mma_kind == GpuMmaKind::CudaWmma) \
+            k_ggml_cuda_wmma_prefill<ENUM><<<cuda_wmma_grd, 128u, 0, stream>>>(A, B, C, M, N, K, rb, alpha, beta); \
+        else \
+            k_ggml_gemv_f32<ENUM><<<gemv_grd, 256u, 0, stream>>>(A, B, C, M, N, K, rb, alpha, beta); \
         return true;
 
     switch (rad_ty) {
