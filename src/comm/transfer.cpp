@@ -36,6 +36,13 @@ Status TransferEngine::copy(Device& src_dev, const Buffer& src, std::size_t src_
     }
     if (bytes == 0) return Status::ok();
 
+    // Same-device async GPU/device buffer copy (stays inside deferred command stream, zero sync).
+    if (&src_dev == &dst_dev) {
+        Status st = src_dev.copy_buffer(src_dev.default_stream(), src, src_offset, dst, dst_offset, bytes);
+        if (st) return Status::ok();
+        if (st.code() != StatusCode::Unimplemented) return st;
+    }
+
     // Direct same-vendor peer-to-peer DMA when supported (e.g. multi-CUDA or multi-HIP).
     if (&src_dev != &dst_dev && dst_dev.can_access_peer(src_dev)) {
         Status p2p_st = dst_dev.copy_from_peer(dst, dst_offset, src, src_offset, bytes);
@@ -44,6 +51,12 @@ Status TransferEngine::copy(Device& src_dev, const Buffer& src, std::size_t src_
 
     // Fast path: both buffers are directly host-mapped (unified memory / pinned / CPU).
     if (src.host_ptr() && dst.host_ptr()) {
+        Status st = src_dev.synchronize();
+        if (!st) return st;
+        if (&dst_dev != &src_dev) {
+            st = dst_dev.synchronize();
+            if (!st) return st;
+        }
         const auto* s_ptr = static_cast<const uint8_t*>(src.host_ptr()) + src_offset;
         auto* d_ptr = static_cast<uint8_t*>(dst.host_ptr()) + dst_offset;
         if (s_ptr != d_ptr) {

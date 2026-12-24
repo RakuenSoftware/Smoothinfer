@@ -6,6 +6,13 @@
 #include <cstring>
 #include <limits>
 
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#define SI_QUANT_X86_64 1
+#else
+#define SI_QUANT_X86_64 0
+#endif
+
 namespace si {
 
 float f16_to_f32(uint16_t h) noexcept {
@@ -457,7 +464,290 @@ void quantize_row_mxfp4(const float* src, void* dst, uint32_t k) noexcept {
     }
 }
 
+namespace {
+
+#if SI_QUANT_X86_64 && (defined(__GNUC__) || defined(__clang__))
+
+__attribute__((target("avx512f,fma,f16c")))
+float vec_dot_q8_0_avx512(const float* a, const void* b_row, uint32_t k) noexcept {
+    const uint32_t nb = k >> 5;
+    const auto* blks = static_cast<const BlockQ8_0*>(b_row);
+    __m512 total = _mm512_setzero_ps();
+    for (uint32_t b = 0; b < nb; ++b) {
+        const float d = _cvtsh_ss(blks[b].d);
+        const float* ab = a + (b << 5);
+        const int8_t* qs = blks[b].qs;
+        __m512 q0 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(qs))));
+        __m512 q1 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(qs + 16))));
+        __m512 s = _mm512_mul_ps(_mm512_loadu_ps(ab), q0);
+        s = _mm512_fmadd_ps(_mm512_loadu_ps(ab + 16), q1, s);
+        total = _mm512_fmadd_ps(s, _mm512_set1_ps(d), total);
+    }
+    return _mm512_reduce_add_ps(total);
+}
+
+__attribute__((target("avx512f,fma,f16c")))
+float vec_dot_q4_0_avx512(const float* a, const void* b_row, uint32_t k) noexcept {
+    const uint32_t nb = k >> 5;
+    const auto* blks = static_cast<const BlockQ4_0*>(b_row);
+    const __m128i m_lo = _mm_set1_epi8(0x0F);
+    const __m512i v8 = _mm512_set1_epi32(8);
+    __m512 total = _mm512_setzero_ps();
+    for (uint32_t b = 0; b < nb; ++b) {
+        const float d = _cvtsh_ss(blks[b].d);
+        const float* ab = a + (b << 5);
+        const __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(blks[b].qs));
+        const __m128i lo = _mm_and_si128(raw, m_lo);
+        const __m128i hi = _mm_and_si128(_mm_srli_epi16(raw, 4), m_lo);
+        const __m512 q0 = _mm512_cvtepi32_ps(_mm512_sub_epi32(_mm512_cvtepu8_epi32(lo), v8));
+        const __m512 q1 = _mm512_cvtepi32_ps(_mm512_sub_epi32(_mm512_cvtepu8_epi32(hi), v8));
+        __m512 s = _mm512_mul_ps(_mm512_loadu_ps(ab), q0);
+        s = _mm512_fmadd_ps(_mm512_loadu_ps(ab + 16), q1, s);
+        total = _mm512_fmadd_ps(s, _mm512_set1_ps(d), total);
+    }
+    return _mm512_reduce_add_ps(total);
+}
+
+__attribute__((target("avx512f,fma,f16c")))
+float vec_dot_q4_k_avx512(const float* a, const void* b_row, uint32_t k) noexcept {
+    const uint32_t nb = k >> 8;
+    const auto* blks = static_cast<const BlockQ4_K*>(b_row);
+    const __m128i m_lo = _mm_set1_epi8(0x0F);
+    __m512 total = _mm512_setzero_ps();
+    for (uint32_t b = 0; b < nb; ++b) {
+        const float d = _cvtsh_ss(blks[b].d);
+        const float dmin = _cvtsh_ss(blks[b].dmin);
+        const uint8_t* q = blks[b].qs;
+        const float* ab = a + (b << 8);
+        int is = 0;
+        for (int j = 0; j < 256; j += 64) {
+            uint8_t sc1, m1, sc2, m2;
+            get_scale_min_k4(is + 0, blks[b].scales, sc1, m1);
+            get_scale_min_k4(is + 1, blks[b].scales, sc2, m2);
+            const __m512 vd1 = _mm512_set1_ps(d * static_cast<float>(sc1));
+            const __m512 vm1 = _mm512_set1_ps(dmin * static_cast<float>(m1));
+            const __m512 vd2 = _mm512_set1_ps(d * static_cast<float>(sc2));
+            const __m512 vm2 = _mm512_set1_ps(dmin * static_cast<float>(m2));
+
+            const __m128i raw0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(q));
+            const __m128i raw1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(q + 16));
+
+            const __m512 a0 = _mm512_loadu_ps(ab + j);
+            const __m512 a1 = _mm512_loadu_ps(ab + j + 16);
+            const __m512 a2 = _mm512_loadu_ps(ab + j + 32);
+            const __m512 a3 = _mm512_loadu_ps(ab + j + 48);
+
+            const __m512 q0 = _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_and_si128(raw0, m_lo)));
+            const __m512 q1 = _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_and_si128(raw1, m_lo)));
+            const __m512 q2 = _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_and_si128(_mm_srli_epi16(raw0, 4), m_lo)));
+            const __m512 q3 = _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_and_si128(_mm_srli_epi16(raw1, 4), m_lo)));
+
+            const __m512 sq1 = _mm512_fmadd_ps(a1, q1, _mm512_mul_ps(a0, q0));
+            const __m512 sa1 = _mm512_add_ps(a0, a1);
+            const __m512 sq2 = _mm512_fmadd_ps(a3, q3, _mm512_mul_ps(a2, q2));
+            const __m512 sa2 = _mm512_add_ps(a2, a3);
+
+            total = _mm512_fmadd_ps(vd1, sq1, _mm512_fnmadd_ps(vm1, sa1, total));
+            total = _mm512_fmadd_ps(vd2, sq2, _mm512_fnmadd_ps(vm2, sa2, total));
+            q += 32;
+            is += 2;
+        }
+    }
+    return _mm512_reduce_add_ps(total);
+}
+
+__attribute__((target("avx512f,fma,f16c")))
+float vec_dot_q6_k_avx512(const float* a, const void* b_row, uint32_t k) noexcept {
+    const uint32_t nb = k >> 8;
+    const auto* blks = static_cast<const BlockQ6_K*>(b_row);
+    const __m128i m_lo4 = _mm_set1_epi8(0x0F);
+    const __m128i m_hi2 = _mm_set1_epi8(0x03);
+    const __m512i v32 = _mm512_set1_epi32(32);
+    __m512 total = _mm512_setzero_ps();
+    for (uint32_t b = 0; b < nb; ++b) {
+        const float d = _cvtsh_ss(blks[b].d);
+        const uint8_t* ql = blks[b].ql;
+        const uint8_t* qh = blks[b].qh;
+        const int8_t* sc = blks[b].scales;
+        const float* ab = a + (b << 8);
+        for (int n = 0; n < 256; n += 128) {
+            for (int is = 0; is < 2; ++is) {
+                const int l0 = is * 16;
+                const __m128i ql0  = _mm_loadu_si128(reinterpret_cast<const __m128i*>(ql + l0));
+                const __m128i ql32 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(ql + l0 + 32));
+                const __m128i qhv  = _mm_loadu_si128(reinterpret_cast<const __m128i*>(qh + l0));
+
+                const __m512i lo1 = _mm512_cvtepu8_epi32(_mm_and_si128(ql0, m_lo4));
+                const __m512i lo2 = _mm512_cvtepu8_epi32(_mm_and_si128(ql32, m_lo4));
+                const __m512i lo3 = _mm512_cvtepu8_epi32(_mm_and_si128(_mm_srli_epi16(ql0, 4), m_lo4));
+                const __m512i lo4 = _mm512_cvtepu8_epi32(_mm_and_si128(_mm_srli_epi16(ql32, 4), m_lo4));
+
+                const __m512i hi1 = _mm512_slli_epi32(_mm512_cvtepu8_epi32(_mm_and_si128(qhv, m_hi2)), 4);
+                const __m512i hi2 = _mm512_slli_epi32(_mm512_cvtepu8_epi32(_mm_and_si128(_mm_srli_epi16(qhv, 2), m_hi2)), 4);
+                const __m512i hi3 = _mm512_slli_epi32(_mm512_cvtepu8_epi32(_mm_and_si128(_mm_srli_epi16(qhv, 4), m_hi2)), 4);
+                const __m512i hi4 = _mm512_slli_epi32(_mm512_cvtepu8_epi32(_mm_and_si128(_mm_srli_epi16(qhv, 6), m_hi2)), 4);
+
+                const __m512 q1 = _mm512_cvtepi32_ps(_mm512_sub_epi32(_mm512_or_si512(lo1, hi1), v32));
+                const __m512 q2 = _mm512_cvtepi32_ps(_mm512_sub_epi32(_mm512_or_si512(lo2, hi2), v32));
+                const __m512 q3 = _mm512_cvtepi32_ps(_mm512_sub_epi32(_mm512_or_si512(lo3, hi3), v32));
+                const __m512 q4 = _mm512_cvtepi32_ps(_mm512_sub_epi32(_mm512_or_si512(lo4, hi4), v32));
+
+                const float* an = ab + n + l0;
+                total = _mm512_fmadd_ps(_mm512_mul_ps(_mm512_loadu_ps(an +  0), q1), _mm512_set1_ps(d * sc[is + 0]), total);
+                total = _mm512_fmadd_ps(_mm512_mul_ps(_mm512_loadu_ps(an + 32), q2), _mm512_set1_ps(d * sc[is + 2]), total);
+                total = _mm512_fmadd_ps(_mm512_mul_ps(_mm512_loadu_ps(an + 64), q3), _mm512_set1_ps(d * sc[is + 4]), total);
+                total = _mm512_fmadd_ps(_mm512_mul_ps(_mm512_loadu_ps(an + 96), q4), _mm512_set1_ps(d * sc[is + 6]), total);
+            }
+            ql += 64;
+            qh += 32;
+            sc += 8;
+        }
+    }
+    return _mm512_reduce_add_ps(total);
+}
+
+__attribute__((target("avx512f,fma,f16c")))
+float vec_dot_f16_avx512(const float* a, const void* b_row, uint32_t k) noexcept {
+    const auto* b = static_cast<const uint16_t*>(b_row);
+    __m512 acc0 = _mm512_setzero_ps(), acc1 = _mm512_setzero_ps();
+    uint32_t i = 0;
+    for (; i + 32 <= k; i += 32) {
+        __m512 b0 = _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + i)));
+        __m512 b1 = _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + i + 16)));
+        acc0 = _mm512_fmadd_ps(_mm512_loadu_ps(a + i), b0, acc0);
+        acc1 = _mm512_fmadd_ps(_mm512_loadu_ps(a + i + 16), b1, acc1);
+    }
+    acc0 = _mm512_add_ps(acc0, acc1);
+    for (; i + 16 <= k; i += 16) {
+        __m512 b0 = _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + i)));
+        acc0 = _mm512_fmadd_ps(_mm512_loadu_ps(a + i), b0, acc0);
+    }
+    float res = _mm512_reduce_add_ps(acc0);
+    for (; i < k; ++i) res += a[i] * _cvtsh_ss(b[i]);
+    return res;
+}
+
+__attribute__((target("avx512f,fma")))
+float vec_dot_bf16_avx512(const float* a, const void* b_row, uint32_t k) noexcept {
+    const auto* b = static_cast<const uint16_t*>(b_row);
+    __m512 acc0 = _mm512_setzero_ps(), acc1 = _mm512_setzero_ps();
+    uint32_t i = 0;
+    for (; i + 32 <= k; i += 32) {
+        __m512 b0 = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + i))), 16));
+        __m512 b1 = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + i + 16))), 16));
+        acc0 = _mm512_fmadd_ps(_mm512_loadu_ps(a + i), b0, acc0);
+        acc1 = _mm512_fmadd_ps(_mm512_loadu_ps(a + i + 16), b1, acc1);
+    }
+    acc0 = _mm512_add_ps(acc0, acc1);
+    for (; i + 16 <= k; i += 16) {
+        __m512 b0 = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + i))), 16));
+        acc0 = _mm512_fmadd_ps(_mm512_loadu_ps(a + i), b0, acc0);
+    }
+    float res = _mm512_reduce_add_ps(acc0);
+    for (; i < k; ++i) res += a[i] * bf16_to_f32(b[i]);
+    return res;
+}
+
+__attribute__((target("avx2,fma,f16c")))
+inline float hsum256_q(__m256 v) noexcept {
+    __m128 hi = _mm256_extractf128_ps(v, 1);
+    __m128 lo = _mm256_castps256_ps128(v);
+    __m128 s = _mm_add_ps(lo, hi);
+    __m128 sh = _mm_movehdup_ps(s);
+    s = _mm_add_ps(s, sh);
+    sh = _mm_movehl_ps(sh, s);
+    return _mm_cvtss_f32(_mm_add_ss(s, sh));
+}
+
+__attribute__((target("avx2,fma,f16c")))
+float vec_dot_q8_0_avx2(const float* a, const void* b_row, uint32_t k) noexcept {
+    const uint32_t nb = k >> 5;
+    const auto* blks = static_cast<const BlockQ8_0*>(b_row);
+    __m256 total = _mm256_setzero_ps();
+    for (uint32_t b = 0; b < nb; ++b) {
+        const float d = _cvtsh_ss(blks[b].d);
+        const float* ab = a + (b << 5);
+        const int8_t* qs = blks[b].qs;
+        __m256 s = _mm256_setzero_ps();
+        for (int j = 0; j < 32; j += 8) {
+            __m256 qv = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(qs + j))));
+            s = _mm256_fmadd_ps(_mm256_loadu_ps(ab + j), qv, s);
+        }
+        total = _mm256_fmadd_ps(s, _mm256_set1_ps(d), total);
+    }
+    return hsum256_q(total);
+}
+
+__attribute__((target("avx2,fma,f16c")))
+float vec_dot_q4_k_avx2(const float* a, const void* b_row, uint32_t k) noexcept {
+    const uint32_t nb = k >> 8;
+    const auto* blks = static_cast<const BlockQ4_K*>(b_row);
+    const __m128i m_lo = _mm_set1_epi8(0x0F);
+    __m256 total = _mm256_setzero_ps();
+    for (uint32_t b = 0; b < nb; ++b) {
+        const float d = _cvtsh_ss(blks[b].d);
+        const float dmin = _cvtsh_ss(blks[b].dmin);
+        const uint8_t* q = blks[b].qs;
+        const float* ab = a + (b << 8);
+        int is = 0;
+        for (int j = 0; j < 256; j += 64) {
+            uint8_t sc1, m1, sc2, m2;
+            get_scale_min_k4(is + 0, blks[b].scales, sc1, m1);
+            get_scale_min_k4(is + 1, blks[b].scales, sc2, m2);
+            __m256 sq1 = _mm256_setzero_ps(), sa1 = _mm256_setzero_ps();
+            __m256 sq2 = _mm256_setzero_ps(), sa2 = _mm256_setzero_ps();
+            for (int l = 0; l < 32; l += 8) {
+                __m128i raw = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(q + l));
+                __m256 qlo = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_and_si128(raw, m_lo)));
+                __m256 qhi = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_and_si128(_mm_srli_epi16(raw, 4), m_lo)));
+                __m256 xlo = _mm256_loadu_ps(ab + j + l);
+                __m256 xhi = _mm256_loadu_ps(ab + j + l + 32);
+                sq1 = _mm256_fmadd_ps(xlo, qlo, sq1);
+                sa1 = _mm256_add_ps(sa1, xlo);
+                sq2 = _mm256_fmadd_ps(xhi, qhi, sq2);
+                sa2 = _mm256_add_ps(sa2, xhi);
+            }
+            total = _mm256_fmadd_ps(_mm256_set1_ps(d * sc1), sq1, _mm256_fnmadd_ps(_mm256_set1_ps(dmin * m1), sa1, total));
+            total = _mm256_fmadd_ps(_mm256_set1_ps(d * sc2), sq2, _mm256_fnmadd_ps(_mm256_set1_ps(dmin * m2), sa2, total));
+            q += 32;
+            is += 2;
+        }
+    }
+    return hsum256_q(total);
+}
+
+#endif
+
+} // namespace
+
 float vec_dot_quant_f32(DType b_dt, const float* a, const void* b_row, uint32_t k) noexcept {
+#if SI_QUANT_X86_64 && (defined(__GNUC__) || defined(__clang__))
+    static const bool has_avx512 = (__builtin_cpu_init(),
+                                    __builtin_cpu_supports("avx512f") != 0 &&
+                                    __builtin_cpu_supports("fma") != 0 &&
+                                    __builtin_cpu_supports("f16c") != 0);
+    static const bool has_avx2 = (__builtin_cpu_init(),
+                                  __builtin_cpu_supports("avx2") != 0 &&
+                                  __builtin_cpu_supports("fma") != 0 &&
+                                  __builtin_cpu_supports("f16c") != 0);
+    if (has_avx512) {
+        switch (b_dt) {
+            case DType::Q8_0: return vec_dot_q8_0_avx512(a, b_row, k);
+            case DType::Q4_0: return vec_dot_q4_0_avx512(a, b_row, k);
+            case DType::Q4_K: return vec_dot_q4_k_avx512(a, b_row, k);
+            case DType::Q6_K: return vec_dot_q6_k_avx512(a, b_row, k);
+            case DType::F16:  return vec_dot_f16_avx512(a, b_row, k);
+            case DType::BF16: return vec_dot_bf16_avx512(a, b_row, k);
+            default: break;
+        }
+    } else if (has_avx2) {
+        switch (b_dt) {
+            case DType::Q8_0: return vec_dot_q8_0_avx2(a, b_row, k);
+            case DType::Q4_K: return vec_dot_q4_k_avx2(a, b_row, k);
+            default: break;
+        }
+    }
+#endif
     switch (b_dt) {
         case DType::F32: {
             const auto* b = static_cast<const float*>(b_row);
