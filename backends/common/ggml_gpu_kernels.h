@@ -1210,15 +1210,12 @@ k_q8_0_cuda_wmma_64x64(const float* __restrict__ A, const uint8_t* __restrict__ 
             if (gm < M) {
                 const float4 v = *reinterpret_cast<const float4*>(
                     A + static_cast<std::size_t>(gm) * K + k0 + ac);
-                smem.ab.A[ar][ac + 0u] = __float2half(v.x);
-                smem.ab.A[ar][ac + 1u] = __float2half(v.y);
-                smem.ab.A[ar][ac + 2u] = __float2half(v.z);
-                smem.ab.A[ar][ac + 3u] = __float2half(v.w);
+                *reinterpret_cast<half2*>(&smem.ab.A[ar][ac + 0u]) = __floats2half2_rn(v.x, v.y);
+                *reinterpret_cast<half2*>(&smem.ab.A[ar][ac + 2u]) = __floats2half2_rn(v.z, v.w);
             } else {
-                smem.ab.A[ar][ac + 0u] = __float2half(0.0f);
-                smem.ab.A[ar][ac + 1u] = __float2half(0.0f);
-                smem.ab.A[ar][ac + 2u] = __float2half(0.0f);
-                smem.ab.A[ar][ac + 3u] = __float2half(0.0f);
+                const half2 z2 = __floats2half2_rn(0.0f, 0.0f);
+                *reinterpret_cast<half2*>(&smem.ab.A[ar][ac + 0u]) = z2;
+                *reinterpret_cast<half2*>(&smem.ab.A[ar][ac + 2u]) = z2;
             }
         }
 
@@ -1235,15 +1232,16 @@ k_q8_0_cuda_wmma_64x64(const float* __restrict__ A, const uint8_t* __restrict__ 
                                     static_cast<std::size_t>(u0 + bu) * 34u;
                 const float d = rad_ggml_f16_to_f32(rad_ggml_ld_u16(bp));
                 const uint32_t wp = q6k_ld_u32_aligned2(bp + 2u + (g << 2));
-                smem.ab.B[br][col + 0u] = __float2half(d * static_cast<float>(static_cast<int8_t>(wp & 0xFFu)));
-                smem.ab.B[br][col + 1u] = __float2half(d * static_cast<float>(static_cast<int8_t>((wp >> 8) & 0xFFu)));
-                smem.ab.B[br][col + 2u] = __float2half(d * static_cast<float>(static_cast<int8_t>((wp >> 16) & 0xFFu)));
-                smem.ab.B[br][col + 3u] = __float2half(d * static_cast<float>(static_cast<int8_t>(wp >> 24)));
+                *reinterpret_cast<half2*>(&smem.ab.B[br][col + 0u]) = __floats2half2_rn(
+                    d * static_cast<float>(static_cast<int8_t>(wp & 0xFFu)),
+                    d * static_cast<float>(static_cast<int8_t>((wp >> 8) & 0xFFu)));
+                *reinterpret_cast<half2*>(&smem.ab.B[br][col + 2u]) = __floats2half2_rn(
+                    d * static_cast<float>(static_cast<int8_t>((wp >> 16) & 0xFFu)),
+                    d * static_cast<float>(static_cast<int8_t>(wp >> 24)));
             } else {
-                smem.ab.B[br][col + 0u] = __float2half(0.0f);
-                smem.ab.B[br][col + 1u] = __float2half(0.0f);
-                smem.ab.B[br][col + 2u] = __float2half(0.0f);
-                smem.ab.B[br][col + 3u] = __float2half(0.0f);
+                const half2 z2 = __floats2half2_rn(0.0f, 0.0f);
+                *reinterpret_cast<half2*>(&smem.ab.B[br][col + 0u]) = z2;
+                *reinterpret_cast<half2*>(&smem.ab.B[br][col + 2u]) = z2;
             }
         }
         __syncthreads();
@@ -1333,15 +1331,12 @@ k_q8_0_cuda_wmma_32x32(const float* __restrict__ A, const uint8_t* __restrict__ 
             if (gm < M) {
                 const float4 v = *reinterpret_cast<const float4*>(
                     A + static_cast<std::size_t>(gm) * K + k0 + ac);
-                smem.ab.A[ar][ac + 0u] = __float2half(v.x);
-                smem.ab.A[ar][ac + 1u] = __float2half(v.y);
-                smem.ab.A[ar][ac + 2u] = __float2half(v.z);
-                smem.ab.A[ar][ac + 3u] = __float2half(v.w);
+                *reinterpret_cast<half2*>(&smem.ab.A[ar][ac + 0u]) = __floats2half2_rn(v.x, v.y);
+                *reinterpret_cast<half2*>(&smem.ab.A[ar][ac + 2u]) = __floats2half2_rn(v.z, v.w);
             } else {
-                smem.ab.A[ar][ac + 0u] = __float2half(0.0f);
-                smem.ab.A[ar][ac + 1u] = __float2half(0.0f);
-                smem.ab.A[ar][ac + 2u] = __float2half(0.0f);
-                smem.ab.A[ar][ac + 3u] = __float2half(0.0f);
+                const half2 z2 = __floats2half2_rn(0.0f, 0.0f);
+                *reinterpret_cast<half2*>(&smem.ab.A[ar][ac + 0u]) = z2;
+                *reinterpret_cast<half2*>(&smem.ab.A[ar][ac + 2u]) = z2;
             }
         }
 
@@ -1357,15 +1352,16 @@ k_q8_0_cuda_wmma_32x32(const float* __restrict__ A, const uint8_t* __restrict__ 
                                     static_cast<std::size_t>(u0 + bu) * 34u;
                 const float d = rad_ggml_f16_to_f32(rad_ggml_ld_u16(bp));
                 const uint32_t wp = q6k_ld_u32_aligned2(bp + 2u + (g << 2));
-                smem.ab.B[br][col + 0u] = __float2half(d * static_cast<float>(static_cast<int8_t>(wp & 0xFFu)));
-                smem.ab.B[br][col + 1u] = __float2half(d * static_cast<float>(static_cast<int8_t>((wp >> 8) & 0xFFu)));
-                smem.ab.B[br][col + 2u] = __float2half(d * static_cast<float>(static_cast<int8_t>((wp >> 16) & 0xFFu)));
-                smem.ab.B[br][col + 3u] = __float2half(d * static_cast<float>(static_cast<int8_t>(wp >> 24)));
+                *reinterpret_cast<half2*>(&smem.ab.B[br][col + 0u]) = __floats2half2_rn(
+                    d * static_cast<float>(static_cast<int8_t>(wp & 0xFFu)),
+                    d * static_cast<float>(static_cast<int8_t>((wp >> 8) & 0xFFu)));
+                *reinterpret_cast<half2*>(&smem.ab.B[br][col + 2u]) = __floats2half2_rn(
+                    d * static_cast<float>(static_cast<int8_t>((wp >> 16) & 0xFFu)),
+                    d * static_cast<float>(static_cast<int8_t>(wp >> 24)));
             } else {
-                smem.ab.B[br][col + 0u] = __float2half(0.0f);
-                smem.ab.B[br][col + 1u] = __float2half(0.0f);
-                smem.ab.B[br][col + 2u] = __float2half(0.0f);
-                smem.ab.B[br][col + 3u] = __float2half(0.0f);
+                const half2 z2 = __floats2half2_rn(0.0f, 0.0f);
+                *reinterpret_cast<half2*>(&smem.ab.B[br][col + 0u]) = z2;
+                *reinterpret_cast<half2*>(&smem.ab.B[br][col + 2u]) = z2;
             }
         }
         __syncthreads();
@@ -1929,7 +1925,7 @@ inline bool launch_ggml_gemm(DType dt, StreamT stream, GpuMmaKind mma_kind,
 
     // Fast specialized warp-coalesced & Blackwell Tensor Core WMMA kernels for Q4_K, Q5_K, Q6_K!
     if (rad_ty == RAD_GG_Q4_K && (K & 255u) == 0u) {
-        if (allow_mma && mma_kind == GpuMmaKind::CudaWmma) {
+        if (M >= 8u && mma_kind == GpuMmaKind::CudaWmma) {
             k_q4k_cuda_wmma_prefill<<<mma64_grd, 256u, 0, stream>>>(A, B, C, M, N, K, rb, alpha, beta);
             return true;
         }
@@ -1939,7 +1935,7 @@ inline bool launch_ggml_gemm(DType dt, StreamT stream, GpuMmaKind mma_kind,
         }
     }
     if (rad_ty == RAD_GG_Q5_K && (K & 255u) == 0u) {
-        if (allow_mma && mma_kind == GpuMmaKind::CudaWmma) {
+        if (M >= 8u && mma_kind == GpuMmaKind::CudaWmma) {
             k_q5k_cuda_wmma_prefill<<<mma64_grd, 256u, 0, stream>>>(A, B, C, M, N, K, rb, alpha, beta);
             return true;
         }
