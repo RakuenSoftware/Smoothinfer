@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "smoothinfer/hal.h"
+#include "../common/attn_gpu_kernels.h"
 #include "../common/ggml_gpu_kernels.h"
 
 namespace si::cuda {
@@ -179,72 +180,6 @@ __global__ void k_gemm_f32(const float* A, const float* B, float* C,
         float val = alpha * acc;
         if (beta != 0.0f) val += beta * C[out_idx];
         C[out_idx] = val;
-    }
-}
-
-__global__ void k_attention(const float* Q, const float* K, const float* V, float* O,
-                            uint32_t seq_q, uint32_t seq_kv, uint32_t n_heads,
-                            uint32_t n_kv_heads, uint32_t head_dim, uint32_t pos_offset,
-                            float scale, uint32_t causal, uint32_t sliding_window,
-                            float logit_softcap) {
-    const uint32_t work = blockIdx.x;
-    if (work >= seq_q * n_heads) return;
-
-    __shared__ float s_dot[64];
-    const uint32_t tid = threadIdx.x;
-    const uint32_t tq = work / n_heads;
-    const uint32_t h = work % n_heads;
-    const uint32_t kv_h = h / (n_heads / n_kv_heads);
-    const uint32_t q_base = (tq * n_heads + h) * head_dim;
-    const uint32_t max_kv = causal ? min(seq_kv, pos_offset + tq + 1u) : seq_kv;
-    const uint32_t min_kv = (sliding_window > 0u && max_kv > sliding_window) ? (max_kv - sliding_window) : 0u;
-
-    float q_reg[8];
-    float o_acc[8];
-    #pragma unroll
-    for (uint32_t s = 0; s < 8; ++s) {
-        const uint32_t d = tid + s * 64u;
-        q_reg[s] = (d < head_dim) ? Q[q_base + d] : 0.0f;
-        o_acc[s] = 0.0f;
-    }
-
-    float m_run = -3.402823466e+38f;
-    float l_run = 0.0f;
-
-    for (uint32_t tk = min_kv; tk < max_kv; ++tk) {
-        const uint32_t kv_base = (tk * n_kv_heads + kv_h) * head_dim;
-        float partial = 0.0f;
-        #pragma unroll
-        for (uint32_t s = 0; s < 8; ++s) {
-            const uint32_t d = tid + s * 64u;
-            if (d < head_dim) partial = fmaf(q_reg[s], K[kv_base + d], partial);
-        }
-        s_dot[tid] = partial;
-        __syncthreads();
-        for (uint32_t st = 32u; st > 0; st >>= 1) {
-            if (tid < st) s_dot[tid] += s_dot[tid + st];
-            __syncthreads();
-        }
-        float score = s_dot[0] * scale;
-        if (logit_softcap > 0.0f) score = logit_softcap * tanhf(score / logit_softcap);
-        const float m_new = fmaxf(m_run, score);
-        const float alpha = expf(m_run - m_new);
-        const float p = expf(score - m_new);
-        l_run = l_run * alpha + p;
-        #pragma unroll
-        for (uint32_t s = 0; s < 8; ++s) {
-            const uint32_t d = tid + s * 64u;
-            if (d < head_dim) o_acc[s] = fmaf(o_acc[s], alpha, p * V[kv_base + d]);
-        }
-        m_run = m_new;
-        __syncthreads();
-    }
-
-    const float inv_l = l_run > 0.0f ? (1.0f / l_run) : 0.0f;
-    #pragma unroll
-    for (uint32_t s = 0; s < 8; ++s) {
-        const uint32_t d = tid + s * 64u;
-        if (d < head_dim) O[q_base + d] = o_acc[s] * inv_l;
     }
 }
 
@@ -551,20 +486,78 @@ public:
         return check_launch();
     }
 
+    Status op_qk_norm_rope(Stream&, Buffer& q, Buffer& k,
+                           const Buffer* q_norm_w, const Buffer* k_norm_w,
+                           const QkNormRopeParams& p) override {
+        if (p.tokens == 0 || p.head_dim == 0 || (p.n_q_heads + p.n_kv_heads) == 0) return Status::ok();
+        cudaSetDevice(dev_id_);
+        const uint32_t flags = (p.neox_style ? 1u : 0u) | (p.add_one ? 2u : 0u) |
+                               (q_norm_w ? 4u : 0u) | (k_norm_w ? 8u : 0u);
+        dim3 grd(p.tokens, p.n_q_heads + p.n_kv_heads);
+        si::gpu::k_qk_norm_rope<<<grd, 64u, 0, stream_->handle()>>>(
+            static_cast<float*>(q.native_handle()),
+            static_cast<float*>(k.native_handle()),
+            q_norm_w ? static_cast<const float*>(q_norm_w->native_handle()) : nullptr,
+            k_norm_w ? static_cast<const float*>(k_norm_w->native_handle()) : nullptr,
+            p.tokens, p.n_q_heads, p.n_kv_heads, p.head_dim, p.pos_offset, p.theta, p.eps, flags);
+        return check_launch();
+    }
+
     Status op_attention(Stream&, const Buffer& q, const Buffer& k, const Buffer& v,
                         Buffer& out, const AttentionParams& p) override {
         if (p.seq_q == 0 || p.seq_kv == 0 || p.n_heads == 0 || p.n_kv_heads == 0 || p.head_dim == 0) {
             return Status::ok();
         }
         const float scale = (p.scale > 0.0f) ? p.scale : (1.0f / std::sqrt(static_cast<float>(p.head_dim)));
+        const uint32_t kv_dt = static_cast<uint32_t>(p.kv_dtype);
         cudaSetDevice(dev_id_);
-        k_attention<<<p.seq_q * p.n_heads, 64u, 0, stream_->handle()>>>(
+
+        if (p.seq_q == 1) {
+            const uint32_t max_kv = p.causal ? std::min<uint32_t>(p.seq_kv, p.pos_offset + 1u) : p.seq_kv;
+            const uint32_t min_kv = (p.sliding_window > 0u && max_kv > p.sliding_window)
+                                        ? (max_kv - p.sliding_window) : 0u;
+            const uint32_t span = (max_kv > min_kv) ? (max_kv - min_kv) : 0u;
+            if (span >= 256u) {
+                const uint32_t num_splits = std::min<uint32_t>(16u, (span + 127u) / 128u);
+                const std::size_t po_bytes = static_cast<std::size_t>(p.n_heads) * num_splits * p.head_dim * sizeof(float);
+                const std::size_t ml_bytes = static_cast<std::size_t>(p.n_heads) * num_splits * 2u * sizeof(float);
+                if (!splitk_po_ || splitk_po_->size_bytes() < po_bytes) {
+                    auto bo = allocate(po_bytes, MemDomain::DeviceLocal);
+                    if (!bo) return bo.status();
+                    splitk_po_ = std::move(*bo);
+                }
+                if (!splitk_ml_ || splitk_ml_->size_bytes() < ml_bytes) {
+                    auto bm = allocate(ml_bytes, MemDomain::DeviceLocal);
+                    if (!bm) return bm.status();
+                    splitk_ml_ = std::move(*bm);
+                }
+                dim3 grd(p.n_heads, num_splits);
+                si::gpu::k_attention_splitk<<<grd, 64u, 0, stream_->handle()>>>(
+                    static_cast<const float*>(q.native_handle()),
+                    static_cast<const uint32_t*>(k.native_handle()),
+                    static_cast<const uint32_t*>(v.native_handle()),
+                    static_cast<float*>(splitk_po_->native_handle()),
+                    static_cast<float*>(splitk_ml_->native_handle()),
+                    min_kv, max_kv, p.n_heads, p.n_kv_heads, p.head_dim, num_splits,
+                    scale, p.logit_softcap, kv_dt);
+                Status st = check_launch();
+                if (!st) return st;
+                si::gpu::k_attention_reduce<<<p.n_heads, 64u, 0, stream_->handle()>>>(
+                    static_cast<const float*>(splitk_po_->native_handle()),
+                    static_cast<const float*>(splitk_ml_->native_handle()),
+                    static_cast<float*>(out.native_handle()),
+                    p.n_heads, p.head_dim, num_splits, kv_dt);
+                return check_launch();
+            }
+        }
+
+        si::gpu::k_attention_quant<<<p.seq_q * p.n_heads, 64u, 0, stream_->handle()>>>(
             static_cast<const float*>(q.native_handle()),
-            static_cast<const float*>(k.native_handle()),
-            static_cast<const float*>(v.native_handle()),
+            static_cast<const uint32_t*>(k.native_handle()),
+            static_cast<const uint32_t*>(v.native_handle()),
             static_cast<float*>(out.native_handle()),
             p.seq_q, p.seq_kv, p.n_heads, p.n_kv_heads, p.head_dim,
-            p.pos_offset, scale, p.causal ? 1u : 0u, p.sliding_window, p.logit_softcap);
+            p.pos_offset, scale, p.causal ? 1u : 0u, p.sliding_window, p.logit_softcap, kv_dt);
         return check_launch();
     }
 
@@ -572,6 +565,8 @@ private:
     int dev_id_ = 0;
     DeviceInfo info_{};
     std::unique_ptr<CudaStream> stream_;
+    BufferPtr splitk_po_;
+    BufferPtr splitk_ml_;
 };
 
 Device& CudaBuffer::device() const noexcept { return dev_; }

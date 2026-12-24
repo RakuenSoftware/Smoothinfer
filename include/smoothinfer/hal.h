@@ -9,7 +9,7 @@
 #include "smoothinfer/status.h"
 #include "smoothinfer/tensor.h"
 
-#define SI_HAL_ABI_VERSION 3u
+#define SI_HAL_ABI_VERSION 4u
 
 namespace si {
 
@@ -183,9 +183,22 @@ struct SoftmaxParams {
     uint32_t cols = 0;
 };
 
+// Fused in-place per-head Q/K RMSNorm (optional) + RoPE in a single dispatch.
+struct QkNormRopeParams {
+    uint32_t tokens = 0;
+    uint32_t n_q_heads = 0;
+    uint32_t n_kv_heads = 0;
+    uint32_t head_dim = 0;
+    uint32_t pos_offset = 0;
+    float theta = 10000.0f;
+    float eps = 1e-5f;
+    bool neox_style = true;
+    bool add_one = false;
+};
+
 // Scaled dot-product attention (supports GQA: n_heads % n_kv_heads == 0,
-// sliding-window attention, and Gemma-style attention logit softcapping).
-// Q[seq_q, n_heads, head_dim], K[seq_kv, n_kv_heads, head_dim], V[seq_kv, n_kv_heads, head_dim]
+// sliding-window attention, Gemma softcapping, and quantized KV caches F32/F16/I8/I4R).
+// Q[seq_q, n_heads, head_dim], K[seq_kv, n_kv_heads, kv_head_stride], V[seq_kv, n_kv_heads, kv_head_stride]
 // -> Out[seq_q, n_heads, head_dim]
 struct AttentionParams {
     uint32_t seq_q = 0;
@@ -198,6 +211,7 @@ struct AttentionParams {
     bool causal = true;
     uint32_t sliding_window = 0;  // 0 -> full attention; >0 -> attend to last sliding_window keys
     float logit_softcap = 0.0f;   // 0.0 -> disabled; >0 -> cap * tanh(score / cap)
+    KVDType kv_dtype = KVDType::F32;
 };
 
 // Y[i] = A[i] + B[i]
@@ -306,6 +320,54 @@ public:
                                const BiasAddParams& params) {
         (void)stream; (void)bias; (void)y; (void)params;
         return Status::unimplemented(info().id + ": op_bias_add not implemented");
+    }
+
+    // Fused in-place optional Q/K RMSNorm + RoPE (default fallback uses op_rmsnorm + op_rope).
+    virtual Status op_qk_norm_rope(Stream& stream, Buffer& q, Buffer& k,
+                                   const Buffer* q_norm_w, const Buffer* k_norm_w,
+                                   const QkNormRopeParams& p) {
+        Status st;
+        auto q_tmp = allocate(q.size_bytes(), MemDomain::DeviceLocal);
+        if (!q_tmp) return q_tmp.status();
+        auto k_tmp = allocate(k.size_bytes(), MemDomain::DeviceLocal);
+        if (!k_tmp) return k_tmp.status();
+        const Buffer* q_in = &q;
+        const Buffer* k_in = &k;
+        if (q_norm_w) {
+            st = op_rmsnorm(stream, q, *q_norm_w, **q_tmp,
+                            {.rows = p.tokens * p.n_q_heads, .cols = p.head_dim,
+                             .eps = p.eps, .add_one = p.add_one});
+            if (!st) return st;
+            q_in = q_tmp->get();
+        }
+        if (k_norm_w) {
+            st = op_rmsnorm(stream, k, *k_norm_w, **k_tmp,
+                            {.rows = p.tokens * p.n_kv_heads, .cols = p.head_dim,
+                             .eps = p.eps, .add_one = p.add_one});
+            if (!st) return st;
+            k_in = k_tmp->get();
+        }
+        auto q_out = allocate(q.size_bytes(), MemDomain::DeviceLocal);
+        if (!q_out) return q_out.status();
+        auto k_out = allocate(k.size_bytes(), MemDomain::DeviceLocal);
+        if (!k_out) return k_out.status();
+        st = op_rope(stream, *q_in, **q_out,
+                     {.tokens = p.tokens, .n_heads = p.n_q_heads, .head_dim = p.head_dim,
+                      .pos_offset = p.pos_offset, .theta = p.theta, .neox_style = p.neox_style});
+        if (!st) return st;
+        st = op_rope(stream, *k_in, **k_out,
+                     {.tokens = p.tokens, .n_heads = p.n_kv_heads, .head_dim = p.head_dim,
+                      .pos_offset = p.pos_offset, .theta = p.theta, .neox_style = p.neox_style});
+        if (!st) return st;
+        if (copy_buffer(stream, **q_out, 0, q, 0, q.size_bytes()).is_ok() &&
+            copy_buffer(stream, **k_out, 0, k, 0, k.size_bytes()).is_ok()) {
+            return Status::ok();
+        }
+        std::vector<uint8_t> tmp_bytes(std::max(q.size_bytes(), k.size_bytes()));
+        if (!(st = copy_from_device(tmp_bytes.data(), **q_out, 0, q.size_bytes()))) return st;
+        if (!(st = copy_to_device(q, 0, tmp_bytes.data(), q.size_bytes()))) return st;
+        if (!(st = copy_from_device(tmp_bytes.data(), **k_out, 0, k.size_bytes()))) return st;
+        return copy_to_device(k, 0, tmp_bytes.data(), k.size_bytes());
     }
 };
 

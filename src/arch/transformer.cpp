@@ -275,7 +275,8 @@ Status TransformerModel::run_linear(Device& gpu_dev, Device* npu_dev, uint32_t n
 StatusOr<std::unique_ptr<TransformerModel>> TransformerModel::load(
     const ModelArchive& archive,
     const PlacementPlan& plan,
-    uint32_t max_seq_len) {
+    uint32_t max_seq_len,
+    KVDType kv_dtype) {
     const ModelConfig& cfg = archive.config;
     if (cfg.num_layers == 0 || cfg.hidden_size == 0 || cfg.num_heads == 0 || cfg.vocab_size == 0) {
         return Status::invalid_argument("Incomplete ModelConfig in ModelArchive");
@@ -300,7 +301,7 @@ StatusOr<std::unique_ptr<TransformerModel>> TransformerModel::load(
     model->chat_template_ = archive.tokenizer.chat_template;
 
     const uint32_t kv_max = (max_seq_len > 0) ? max_seq_len : std::min<uint32_t>(model->cfg_.max_seq_len, 4096);
-    Status st = model->kv_cache_.init(model->cfg_, plan, kv_max);
+    Status st = model->kv_cache_.init(model->cfg_, plan, kv_max, kv_dtype);
     if (!st) return st;
     if (cfg.is_moe()) {
         model->moe_heat_.init(cfg.num_layers, cfg.num_experts);
@@ -690,8 +691,6 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk(
                 auto q_b = *sdev.allocate(static_cast<std::size_t>(seq_q) * sq_dim * sizeof(float));
                 auto k_b = *sdev.allocate(static_cast<std::size_t>(seq_q) * skv_dim * sizeof(float));
                 auto v_b = *sdev.allocate(static_cast<std::size_t>(seq_q) * skv_dim * sizeof(float));
-                auto q_r = *sdev.allocate(q_b->size_bytes());
-                auto k_r = *sdev.allocate(k_b->size_bytes());
                 auto a_o = *sdev.allocate(q_b->size_bytes());
 
                 Status r;
@@ -707,35 +706,22 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk(
                 if (sw.bq.buf && !(r = sdev.op_bias_add(ss, *sw.bq.buf, *q_b, {.rows = seq_q, .cols = sq_dim}))) return r;
                 if (sw.bk.buf && !(r = sdev.op_bias_add(ss, *sw.bk.buf, *k_b, {.rows = seq_q, .cols = skv_dim}))) return r;
                 if (sw.bv.buf && !(r = sdev.op_bias_add(ss, *sw.bv.buf, *v_b, {.rows = seq_q, .cols = skv_dim}))) return r;
-                if (sw.q_norm.buf) {
-                    auto qn = *sdev.allocate(q_b->size_bytes());
-                    if (!(r = sdev.op_rmsnorm(ss, *q_b, *sw.q_norm.buf, *qn,
-                                              {.rows = seq_q * sw.spec.q_head_count, .cols = cfg_.head_dim,
-                                               .eps = cfg_.rms_norm_eps, .add_one = cfg_.rms_norm_add_one}))) return r;
-                    q_b = std::move(qn);
-                }
-                if (sw.k_norm.buf) {
-                    auto kn = *sdev.allocate(k_b->size_bytes());
-                    if (!(r = sdev.op_rmsnorm(ss, *k_b, *sw.k_norm.buf, *kn,
-                                              {.rows = seq_q * sw.spec.kv_head_count, .cols = cfg_.head_dim,
-                                               .eps = cfg_.rms_norm_eps, .add_one = cfg_.rms_norm_add_one}))) return r;
-                    k_b = std::move(kn);
-                }
-                if (!(r = sdev.op_rope(ss, *q_b, *q_r,
-                                       {.tokens = seq_q, .n_heads = sw.spec.q_head_count, .head_dim = cfg_.head_dim,
-                                        .pos_offset = pos_offset, .theta = cfg_.rope_theta, .neox_style = cfg_.rope_neox}))) return r;
-                if (!(r = sdev.op_rope(ss, *k_b, *k_r,
-                                       {.tokens = seq_q, .n_heads = sw.spec.kv_head_count, .head_dim = cfg_.head_dim,
-                                        .pos_offset = pos_offset, .theta = cfg_.rope_theta, .neox_style = cfg_.rope_neox}))) return r;
-                if (!(r = kv_cache_.append(l, pos_offset, seq_q, *k_r, *v_b, static_cast<uint32_t>(s)))) return r;
-                if (!(r = sdev.op_attention(ss, *q_r, kv_cache_.k_buffer(l, static_cast<uint32_t>(s)),
+                if (!(r = sdev.op_qk_norm_rope(ss, *q_b, *k_b, sw.q_norm.buf.get(), sw.k_norm.buf.get(),
+                                               {.tokens = seq_q, .n_q_heads = sw.spec.q_head_count,
+                                                .n_kv_heads = sw.spec.kv_head_count, .head_dim = cfg_.head_dim,
+                                                .pos_offset = pos_offset, .theta = cfg_.rope_theta,
+                                                .eps = cfg_.rms_norm_eps, .neox_style = cfg_.rope_neox,
+                                                .add_one = cfg_.rms_norm_add_one}))) return r;
+                if (!(r = kv_cache_.append(l, pos_offset, seq_q, *k_b, *v_b, static_cast<uint32_t>(s)))) return r;
+                if (!(r = sdev.op_attention(ss, *q_b, kv_cache_.k_buffer(l, static_cast<uint32_t>(s)),
                                             kv_cache_.v_buffer(l, static_cast<uint32_t>(s)), *a_o,
                                             {.seq_q = seq_q, .seq_kv = seq_kv,
                                              .n_heads = sw.spec.q_head_count, .n_kv_heads = sw.spec.kv_head_count,
                                              .head_dim = cfg_.head_dim, .pos_offset = pos_offset,
                                              .scale = 0.0f, .causal = true,
                                              .sliding_window = layer_sliding_window(l),
-                                             .logit_softcap = cfg_.attn_logit_softcapping}))) return r;
+                                             .logit_softcap = cfg_.attn_logit_softcapping,
+                                             .kv_dtype = kv_cache_.kv_dtype()}))) return r;
                 return sdev.op_gemm(ss, *a_o, *sw.wo.buf, *proj_shards[s],
                                     {.M = seq_q, .N = H, .K = sq_dim, .trans_b = true, .b_dtype = sw.wo.dtype});
             };
@@ -962,7 +948,8 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk(
                                           .head_dim = qk_d, .pos_offset = pos_offset,
                                           .scale = 0.0f, .causal = true,
                                           .sliding_window = layer_sliding_window(l),
-                                          .logit_softcap = cfg_.attn_logit_softcapping}))) return st;
+                                          .logit_softcap = cfg_.attn_logit_softcapping,
+                                          .kv_dtype = kv_cache_.kv_dtype()}))) return st;
 
             if (v_d == qk_d) {
                 if (!(st = run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, *attn_out, lw.wo, *proj_out,
@@ -987,8 +974,6 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk(
             auto q_buf = *adev.allocate(static_cast<std::size_t>(seq_q) * Q_dim * sizeof(float));
             auto k_buf = *adev.allocate(static_cast<std::size_t>(seq_q) * KV_dim * sizeof(float));
             auto v_buf = *adev.allocate(static_cast<std::size_t>(seq_q) * KV_dim * sizeof(float));
-            auto q_rope = *adev.allocate(static_cast<std::size_t>(seq_q) * Q_dim * sizeof(float));
-            auto k_rope = *adev.allocate(static_cast<std::size_t>(seq_q) * KV_dim * sizeof(float));
             auto attn_out = *adev.allocate(static_cast<std::size_t>(seq_q) * Q_dim * sizeof(float));
 
             if (!(st = run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, *norm_buf, lw.wq, *q_buf, seq_q, Q_dim, H))) return st;
@@ -1005,39 +990,25 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk(
                 if (!(st = adev.op_bias_add(as, *lw.bv.buf, *v_buf, {.rows = seq_q, .cols = KV_dim}))) return st;
             }
 
-            // Optional Qwen3 / Gemma3 per-head Q/K RMSNorm
-            if (lw.q_norm.buf) {
-                auto q_normed = *adev.allocate(q_buf->size_bytes());
-                if (!(st = adev.op_rmsnorm(as, *q_buf, *lw.q_norm.buf, *q_normed,
-                                           {.rows = seq_q * cfg_.num_heads, .cols = cfg_.head_dim,
-                                            .eps = cfg_.rms_norm_eps, .add_one = cfg_.rms_norm_add_one}))) return st;
-                q_buf = std::move(q_normed);
-            }
-            if (lw.k_norm.buf) {
-                auto k_normed = *adev.allocate(k_buf->size_bytes());
-                if (!(st = adev.op_rmsnorm(as, *k_buf, *lw.k_norm.buf, *k_normed,
-                                           {.rows = seq_q * cfg_.num_kv_heads, .cols = cfg_.head_dim,
-                                            .eps = cfg_.rms_norm_eps, .add_one = cfg_.rms_norm_add_one}))) return st;
-                k_buf = std::move(k_normed);
-            }
+            // Fused in-place optional Q/K RMSNorm + RoPE (eliminates 4 intermediate buffers & dispatches/layer).
+            if (!(st = adev.op_qk_norm_rope(as, *q_buf, *k_buf, lw.q_norm.buf.get(), lw.k_norm.buf.get(),
+                                            {.tokens = seq_q, .n_q_heads = cfg_.num_heads,
+                                             .n_kv_heads = cfg_.num_kv_heads, .head_dim = cfg_.head_dim,
+                                             .pos_offset = pos_offset, .theta = cfg_.rope_theta,
+                                             .eps = cfg_.rms_norm_eps, .neox_style = cfg_.rope_neox,
+                                             .add_one = cfg_.rms_norm_add_one}))) return st;
 
-            if (!(st = adev.op_rope(as, *q_buf, *q_rope,
-                                    {.tokens = seq_q, .n_heads = cfg_.num_heads, .head_dim = cfg_.head_dim,
-                                     .pos_offset = pos_offset, .theta = cfg_.rope_theta, .neox_style = cfg_.rope_neox}))) return st;
-            if (!(st = adev.op_rope(as, *k_buf, *k_rope,
-                                    {.tokens = seq_q, .n_heads = cfg_.num_kv_heads, .head_dim = cfg_.head_dim,
-                                     .pos_offset = pos_offset, .theta = cfg_.rope_theta, .neox_style = cfg_.rope_neox}))) return st;
-
-            if (!(st = kv_cache_.append(l, pos_offset, seq_q, *k_rope, *v_buf))) return st;
+            if (!(st = kv_cache_.append(l, pos_offset, seq_q, *k_buf, *v_buf))) return st;
 
             const uint32_t seq_kv = pos_offset + seq_q;
-            if (!(st = adev.op_attention(as, *q_rope, kv_cache_.k_buffer(l), kv_cache_.v_buffer(l), *attn_out,
+            if (!(st = adev.op_attention(as, *q_buf, kv_cache_.k_buffer(l), kv_cache_.v_buffer(l), *attn_out,
                                          {.seq_q = seq_q, .seq_kv = seq_kv,
                                           .n_heads = cfg_.num_heads, .n_kv_heads = cfg_.num_kv_heads,
                                           .head_dim = cfg_.head_dim, .pos_offset = pos_offset,
                                           .scale = 0.0f, .causal = true,
                                           .sliding_window = layer_sliding_window(l),
-                                          .logit_softcap = cfg_.attn_logit_softcapping}))) return st;
+                                          .logit_softcap = cfg_.attn_logit_softcapping,
+                                          .kv_dtype = kv_cache_.kv_dtype()}))) return st;
 
             if (!(st = run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, *attn_out, lw.wo, *proj_out, seq_q, H, Q_dim))) return st;
         }

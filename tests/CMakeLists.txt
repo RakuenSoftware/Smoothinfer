@@ -26,6 +26,7 @@ si_add_test(test_npu_hybrid         test_npu_hybrid.cpp)
 si_add_test(test_phase5_runtime     test_phase5_runtime.cpp)
 si_add_test(test_phase5b_arch_api   test_phase5b_arch_api.cpp)
 si_add_test(test_ggml_quants_simd   test_ggml_quants_simd.cpp)
+si_add_test(test_kv_quant_splitk_qknorm test_kv_quant_splitk_qknorm.cpp)
 
 add_test(NAME test_cli_devices
   COMMAND $<TARGET_FILE:smoothinfer> --devices --no-probe

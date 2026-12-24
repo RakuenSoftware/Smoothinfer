@@ -239,9 +239,21 @@ public:
                         Buffer& out, const AttentionParams& p) override {
         cpu::attention_f32(pool_, features_.simd,
                            static_cast<const float*>(q.host_ptr()),
-                           static_cast<const float*>(k.host_ptr()),
-                           static_cast<const float*>(v.host_ptr()),
+                           k.host_ptr(),
+                           v.host_ptr(),
                            static_cast<float*>(out.host_ptr()), p);
+        return Status::ok();
+    }
+
+    Status op_qk_norm_rope(Stream&, Buffer& q, Buffer& k,
+                           const Buffer* q_norm_w, const Buffer* k_norm_w,
+                           const QkNormRopeParams& p) override {
+        cpu::qk_norm_rope_f32(pool_, features_.simd,
+                              static_cast<float*>(q.host_ptr()),
+                              static_cast<float*>(k.host_ptr()),
+                              q_norm_w ? static_cast<const float*>(q_norm_w->host_ptr()) : nullptr,
+                              k_norm_w ? static_cast<const float*>(k_norm_w->host_ptr()) : nullptr,
+                              p);
         return Status::ok();
     }
 

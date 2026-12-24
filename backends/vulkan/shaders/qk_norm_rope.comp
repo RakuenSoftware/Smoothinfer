@@ -1,0 +1,96 @@
+#version 450
+// Fused in-place per-head optional Q/K RMSNorm + RoPE (adapted from Smooth-Radiance r3d_qk_norm_rope.hip).
+// Grid: (tokens, n_q_heads + n_kv_heads, 1), 64 threads per workgroup.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer BufQ { float Q[]; };
+layout(set = 0, binding = 1) buffer BufK { float K[]; };
+layout(set = 0, binding = 2) readonly buffer BufQW { float QW[]; };
+layout(set = 0, binding = 3) readonly buffer BufKW { float KW[]; };
+
+layout(push_constant) uniform Push {
+    uint tokens;
+    uint n_q_heads;
+    uint n_kv_heads;
+    uint head_dim;
+    uint pos_offset;
+    float theta;
+    float eps;
+    uint flags;  // bit0=neox_style, bit1=add_one, bit2=has_q_norm, bit3=has_k_norm
+} pc;
+
+shared float s_head[512];
+shared float s_sum[64];
+
+void main() {
+    uint tok = gl_WorkGroupID.x;
+    uint hh  = gl_WorkGroupID.y;
+    if (tok >= pc.tokens || hh >= (pc.n_q_heads + pc.n_kv_heads)) return;
+
+    uint tid = gl_LocalInvocationID.x;
+    bool is_q = (hh < pc.n_q_heads);
+    uint base = is_q
+        ? ((tok * pc.n_q_heads + hh) * pc.head_dim)
+        : ((tok * pc.n_kv_heads + (hh - pc.n_q_heads)) * pc.head_dim);
+
+    bool do_norm = is_q ? ((pc.flags & 4u) != 0u) : ((pc.flags & 8u) != 0u);
+    bool add_one = (pc.flags & 2u) != 0u;
+    bool neox    = (pc.flags & 1u) != 0u;
+
+    float partial = 0.0;
+    for (uint d = tid; d < pc.head_dim; d += 64u) {
+        float v = is_q ? Q[base + d] : K[base + d];
+        s_head[d] = v;
+        partial = fma(v, v, partial);
+    }
+
+    if (do_norm) {
+        s_sum[tid] = partial;
+        barrier();
+        for (uint stride = 32u; stride > 0u; stride >>= 1u) {
+            if (tid < stride) s_sum[tid] += s_sum[tid + stride];
+            barrier();
+        }
+        float inv_rms = inversesqrt(s_sum[0] / float(pc.head_dim) + pc.eps);
+        for (uint d = tid; d < pc.head_dim; d += 64u) {
+            float w = is_q ? QW[d] : KW[d];
+            if (add_one) w += 1.0;
+            s_head[d] = s_head[d] * inv_rms * w;
+        }
+    }
+    barrier();
+
+    uint half_d = pc.head_dim >> 1u;
+    float pos = float(pc.pos_offset + tok);
+    for (uint i = tid; i < half_d; i += 64u) {
+        float freq = pow(pc.theta, -2.0 * float(i) / float(pc.head_dim));
+        float ang = pos * freq;
+        float cs = cos(ang);
+        float sn = sin(ang);
+        if (neox) {
+            float x0 = s_head[i];
+            float x1 = s_head[i + half_d];
+            float y0 = x0 * cs - x1 * sn;
+            float y1 = x0 * sn + x1 * cs;
+            if (is_q) {
+                Q[base + i] = y0;
+                Q[base + i + half_d] = y1;
+            } else {
+                K[base + i] = y0;
+                K[base + i + half_d] = y1;
+            }
+        } else {
+            float x0 = s_head[2u * i];
+            float x1 = s_head[2u * i + 1u];
+            float y0 = x0 * cs - x1 * sn;
+            float y1 = x0 * sn + x1 * cs;
+            if (is_q) {
+                Q[base + 2u * i] = y0;
+                Q[base + 2u * i + 1u] = y1;
+            } else {
+                K[base + 2u * i] = y0;
+                K[base + 2u * i + 1u] = y1;
+            }
+        }
+    }
+}
