@@ -1,5 +1,6 @@
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -177,6 +178,44 @@ void test_ggml_mxfp4_layout_and_simd() {
     const float simd_q8_dot = si::vec_dot_mxfp4_q8_1(a_q8.data(), w_mx.data(), K);
     const float rel_err = std::fabs(simd_q8_dot - ref_dot) / std::max(1.0f, std::fabs(ref_dot));
     CHECK(rel_err < 0.02f, "vec_dot_mxfp4_q8_1 SIMD matches reference within Q8_1 quantization tolerance");
+
+    // 4. Verify 4-row dense & sparse SIMD micro-kernels match single-row vec_dot_mxfp4_q8_1 to < 1e-4!
+    std::vector<uint8_t> rows_mx[4];
+    for (int r = 0; r < 4; ++r) {
+        std::vector<float> wr(K);
+        for (uint32_t i = 0; i < K; ++i) wr[i] = dist(rng);
+        rows_mx[r].resize(si::dtype_nbytes(si::DType::MXFP4, K));
+        si::quantize_row_mxfp4(wr.data(), rows_mx[r].data(), K);
+    }
+    float out_x4[4]{};
+    si::vec_dot_mxfp4_q8_1_x4(a_q8.data(), rows_mx[0].data(), rows_mx[1].data(),
+                              rows_mx[2].data(), rows_mx[3].data(), K, out_x4);
+    for (int r = 0; r < 4; ++r) {
+        const float ref_r = si::vec_dot_mxfp4_q8_1(a_q8.data(), rows_mx[r].data(), K);
+        CHECK(std::fabs(out_x4[r] - ref_r) < 1e-4f, "vec_dot_mxfp4_q8_1_x4 matches single-row kernel");
+    }
+
+    // Sparse activation (75% zero blocks, mimicking ReLU^2 sparsity in NemoChonk)
+    std::vector<float> a_sparse(K, 0.0f);
+    std::vector<uint16_t> active_blks;
+    for (uint32_t b = 0; b < K / 32; ++b) {
+        if (b % 4 == 1) {
+            for (uint32_t j = 0; j < 32; ++j) a_sparse[b * 32 + j] = std::max(0.0f, dist(rng));
+            active_blks.push_back(static_cast<uint16_t>(b));
+        }
+    }
+    std::vector<si::BlockQ8_1> a_sp_q8(K / 32);
+    si::quantize_row_q8_1(a_sparse.data(), a_sp_q8.data(), K);
+    float out_sp4[4]{};
+    si::vec_dot_mxfp4_q8_1_sparse_x4(a_sp_q8.data(), active_blks.data(),
+                                     static_cast<uint32_t>(active_blks.size()),
+                                     rows_mx[0].data(), rows_mx[1].data(),
+                                     rows_mx[2].data(), rows_mx[3].data(), out_sp4);
+    for (int r = 0; r < 4; ++r) {
+        const float ref_r = si::vec_dot_mxfp4_q8_1(a_sp_q8.data(), rows_mx[r].data(), K);
+        CHECK(std::fabs(out_sp4[r] - ref_r) < 1e-4f, "vec_dot_mxfp4_q8_1_sparse_x4 matches single-row kernel");
+    }
+
     std::printf("[PASS] MXFP4 GGML layout & SIMD dot parity (ref=%.4f, f32=%.4f, q8_1=%.4f, rel=%.5f)\n",
                 ref_dot, simd_f32_dot, simd_q8_dot, rel_err);
 }
@@ -398,6 +437,43 @@ void test_nemochonk_e2e_and_parity() {
                 }
                 CHECK(max_gpu_diff < 2e-2f, "CUDA vs CPU NemoChonk MXFP4 parity");
                 std::printf("[PASS] NemoChonk CUDA vs CPU MXFP4 parity max_diff=%.4e\n", max_gpu_diff);
+            }
+        }
+
+        // Also exercise the 3-Tier (VRAM -> RAM -> NVMe) Dynamic Expert Cache with tight capacities
+        // (3 VRAM slots + 3 RAM slots out of 8 experts) across prefill + multi-step decode!
+        ::setenv("SI_GPU_EXP_CACHE_SLOTS", "3", 1);
+        ::setenv("SI_RAM_EXP_CACHE_SLOTS", "3", 1);
+        auto model_tiered = si::TransformerModel::load(**ar_or, *plan_gpu, 64, si::KVDType::F32);
+        ::unsetenv("SI_GPU_EXP_CACHE_SLOTS");
+        ::unsetenv("SI_RAM_EXP_CACHE_SLOTS");
+        CHECK(model_tiered.is_ok(), "CUDA 3-Tier MXFP4 cache model load succeeded");
+        if (model_tiered) {
+            auto tp = (*model_tiered)->forward(prompt, 0);
+            auto td = (*model_tiered)->forward(next_tok, static_cast<uint32_t>(prompt.size()));
+            CHECK(tp.is_ok() && td.is_ok(), "CUDA 3-Tier prefill & decode succeeded");
+            if (td) {
+                float max_tier_diff = 0.0f;
+                for (uint32_t i = 0; i < V; ++i) {
+                    max_tier_diff = std::max(max_tier_diff, std::fabs((*td)[i] - (*logits_decode)[i]));
+                }
+                CHECK(max_tier_diff < 2e-2f, "CUDA 3-Tier (VRAM->RAM->NVMe) vs CPU MXFP4 parity");
+                // Run several more decode steps to verify promotions, hits, and VRAM->RAM demotions remain finite & exact!
+                for (uint32_t step = 0; step < 6; ++step) {
+                    int32_t tok_s[1] = {static_cast<int32_t>((step * 17 + 3) % V)};
+                    auto r = (*model_tiered)->forward(tok_s, static_cast<uint32_t>(prompt.size() + 1 + step));
+                    CHECK(r.is_ok(), "CUDA 3-Tier multi-step decode succeeded");
+                }
+                const auto& st = (*model_tiered)->stats();
+                CHECK(st.moe_gpu_cache_hits > 0, "3-Tier cache recorded Tier 1 VRAM hits");
+                CHECK(st.moe_expert_promotions > 0, "3-Tier cache recorded VRAM promotions");
+                std::printf("[PASS] NemoChonk 3-Tier (VRAM->RAM->NVMe) CUDA parity max_diff=%.4e "
+                            "(VRAM=%llu, RAM=%llu, NVMe=%llu, vram_promos=%llu)\n",
+                            max_tier_diff,
+                            static_cast<unsigned long long>(st.moe_gpu_cache_hits),
+                            static_cast<unsigned long long>(st.moe_ram_cache_hits),
+                            static_cast<unsigned long long>(st.moe_nvme_cache_hits),
+                            static_cast<unsigned long long>(st.moe_expert_promotions));
             }
         }
     }

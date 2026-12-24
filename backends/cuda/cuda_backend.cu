@@ -1179,8 +1179,11 @@ public:
                             const Buffer* shexp_gate_inp = nullptr,
                             const Buffer* router_bias = nullptr) override {
         if (p.M == 0 || p.H == 0 || p.FF == 0 || p.num_experts == 0 || p.top_k == 0) return Status::ok();
-        if (p.num_experts > 512u) {
+        if (!p.preselected_topk && p.num_experts > 512u) {
             return Status::unimplemented("cuda op_moe_fused_ffn num_experts > 512");
+        }
+        if (p.preselected_topk && router_bias == nullptr) {
+            return Status::invalid_argument("cuda op_moe_fused_ffn preselected_topk requires top_weights in router_bias");
         }
         const bool want_shexp = (shexp_gate != nullptr && shexp_up != nullptr &&
                                  shexp_down != nullptr && p.shexp_ff > 0u);
@@ -1192,42 +1195,51 @@ public:
         }
         cudaSetDevice(dev_id_);
 
-        const std::size_t ids_bytes = static_cast<std::size_t>(p.M) * p.top_k * sizeof(int32_t);
-        const std::size_t w_bytes   = static_cast<std::size_t>(p.M) * p.top_k * sizeof(float);
         const std::size_t act_bytes = static_cast<std::size_t>(p.M) * p.top_k * p.FF * sizeof(float);
-        if (!moe_top_ids_ || moe_top_ids_->size_bytes() < ids_bytes) {
-            auto b = allocate(ids_bytes, MemDomain::DeviceLocal);
-            if (!b) return b.status();
-            moe_top_ids_ = std::move(*b);
-        }
-        if (!moe_top_w_ || moe_top_w_->size_bytes() < w_bytes) {
-            auto b = allocate(w_bytes, MemDomain::DeviceLocal);
-            if (!b) return b.status();
-            moe_top_w_ = std::move(*b);
-        }
         if (!moe_act_ || moe_act_->size_bytes() < act_bytes) {
             auto b = allocate(act_bytes, MemDomain::DeviceLocal);
             if (!b) return b.status();
             moe_act_ = std::move(*b);
         }
-
-        auto* top_ids = static_cast<int32_t*>(moe_top_ids_->native_handle());
-        auto* top_w   = static_cast<float*>(moe_top_w_->native_handle());
         auto* act_ptr = static_cast<float*>(moe_act_->native_handle());
 
-        if (p.sigmoid_gating) {
-            si::gpu::k_moe_topk_sigmoid<<<p.M, 256u, 0, stream_->handle()>>>(
-                static_cast<const float*>(router_logits.native_handle()),
-                router_bias ? static_cast<const float*>(router_bias->native_handle()) : nullptr,
-                top_ids, top_w, p.M, p.num_experts, p.top_k,
-                p.norm_topk_prob ? 1u : 0u, p.router_bias_on_logits ? 1u : 0u, p.weights_scale);
+        const int32_t* top_ids = nullptr;
+        const float* top_w = nullptr;
+        Status st = Status::ok();
+        if (p.preselected_topk) {
+            top_ids = static_cast<const int32_t*>(router_logits.native_handle());
+            top_w   = static_cast<const float*>(router_bias->native_handle());
         } else {
-            si::gpu::k_moe_topk_softmax<<<p.M, 256u, 0, stream_->handle()>>>(
-                static_cast<const float*>(router_logits.native_handle()),
-                top_ids, top_w, p.M, p.num_experts, p.top_k, p.norm_topk_prob ? 1u : 0u);
+            const std::size_t ids_bytes = static_cast<std::size_t>(p.M) * p.top_k * sizeof(int32_t);
+            const std::size_t w_bytes   = static_cast<std::size_t>(p.M) * p.top_k * sizeof(float);
+            if (!moe_top_ids_ || moe_top_ids_->size_bytes() < ids_bytes) {
+                auto b = allocate(ids_bytes, MemDomain::DeviceLocal);
+                if (!b) return b.status();
+                moe_top_ids_ = std::move(*b);
+            }
+            if (!moe_top_w_ || moe_top_w_->size_bytes() < w_bytes) {
+                auto b = allocate(w_bytes, MemDomain::DeviceLocal);
+                if (!b) return b.status();
+                moe_top_w_ = std::move(*b);
+            }
+            auto* tids_mut = static_cast<int32_t*>(moe_top_ids_->native_handle());
+            auto* tw_mut   = static_cast<float*>(moe_top_w_->native_handle());
+            if (p.sigmoid_gating) {
+                si::gpu::k_moe_topk_sigmoid<<<p.M, 256u, 0, stream_->handle()>>>(
+                    static_cast<const float*>(router_logits.native_handle()),
+                    router_bias ? static_cast<const float*>(router_bias->native_handle()) : nullptr,
+                    tids_mut, tw_mut, p.M, p.num_experts, p.top_k,
+                    p.norm_topk_prob ? 1u : 0u, p.router_bias_on_logits ? 1u : 0u, p.weights_scale);
+            } else {
+                si::gpu::k_moe_topk_softmax<<<p.M, 256u, 0, stream_->handle()>>>(
+                    static_cast<const float*>(router_logits.native_handle()),
+                    tids_mut, tw_mut, p.M, p.num_experts, p.top_k, p.norm_topk_prob ? 1u : 0u);
+            }
+            st = check_launch();
+            if (!st) return st;
+            top_ids = tids_mut;
+            top_w   = tw_mut;
         }
-        Status st = check_launch();
-        if (!st) return st;
 
         auto uses_q8_1 = [](DType dt, int rad_ty) {
             return dt == DType::MXFP4 || (rad_ty >= RAD_GG_Q4_0 && rad_ty <= RAD_GG_IQ4_XS) || (rad_ty == RAD_GG_IQ3_XXS);

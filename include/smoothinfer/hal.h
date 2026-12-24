@@ -311,6 +311,9 @@ struct MoeFusedParams {
     bool sigmoid_gating = false;
     bool router_bias_on_logits = false;
     float weights_scale = 1.0f;
+    // When true, router_logits holds preselected int32_t top_ids[M * top_k] (with -1 = skip)
+    // and router_bias holds preselected float top_weights[M * top_k] (used by GPU Hot-Expert Cache).
+    bool preselected_topk = false;
 };
 
 class Device {

@@ -870,6 +870,15 @@ int main(int argc, char** argv) {
               << std::setprecision(1) << prefill_tps << " tok/s), generated="
               << stats.generated_tokens << " tok (" << decode_tps << " tok/s), "
               << "cross_dev_xfers=" << stats.cross_device_transfers
-              << " (" << stats.cross_device_bytes << " B)\n";
+              << " (" << stats.cross_device_bytes << " B)";
+    const uint64_t tier_total = stats.moe_gpu_cache_hits + stats.moe_ram_cache_hits + stats.moe_nvme_cache_hits;
+    if (tier_total > 0) {
+        const double inv = 100.0 / static_cast<double>(tier_total);
+        std::cerr << ", tiers[VRAM=" << stats.moe_gpu_cache_hits << " (" << std::setprecision(1)
+                  << (stats.moe_gpu_cache_hits * inv) << "%), RAM=" << stats.moe_ram_cache_hits
+                  << " (" << (stats.moe_ram_cache_hits * inv) << "%), NVMe=" << stats.moe_nvme_cache_hits
+                  << " (" << (stats.moe_nvme_cache_hits * inv) << "%), vram_promos=" << stats.moe_expert_promotions << "]";
+    }
+    std::cerr << "\n";
     return 0;
 }

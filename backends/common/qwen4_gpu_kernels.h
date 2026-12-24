@@ -1317,6 +1317,10 @@ k_moe_up_relu_sqr_mxfp4(const RadGgmlQ8_1* __restrict__ XQ8,
     if (n >= FF || k >= top_k || m >= M) return;
 
     const int32_t eid = TopIds[static_cast<std::size_t>(m) * top_k + k];
+    if (eid < 0) {
+        if (lane == 0u) Act[(static_cast<std::size_t>(m) * top_k + k) * FF + n] = 0.0f;
+        return;
+    }
     const uint8_t* u_row = UpExps + static_cast<std::size_t>(eid) * exp_bytes + static_cast<std::size_t>(n) * row_bytes;
     const uint32_t n_units = H >> 5u;
     const RadGgmlQ8_1* q8_m = XQ8 + static_cast<std::size_t>(m) * n_units;
@@ -1347,6 +1351,10 @@ k_moe_up_relu_sqr_dense(const float* __restrict__ X,
     if (n >= FF || k >= top_k || m >= M) return;
 
     const int32_t eid = TopIds[static_cast<std::size_t>(m) * top_k + k];
+    if (eid < 0) {
+        if (lane == 0u) Act[(static_cast<std::size_t>(m) * top_k + k) * FF + n] = 0.0f;
+        return;
+    }
     const uint8_t* u_row = UpExps + static_cast<std::size_t>(eid) * exp_bytes + static_cast<std::size_t>(n) * row_bytes;
     const float* x_m = X + static_cast<std::size_t>(m) * H;
     float sum = 0.0f;
@@ -1385,12 +1393,15 @@ k_moe_down_reduce_mxfp4(const RadGgmlQ8_1* __restrict__ ActQ8,
     float total = 0.0f;
     for (uint32_t k = 0u; k < top_k; ++k) {
         const int32_t eid = TopIds[static_cast<std::size_t>(m) * top_k + k];
+        if (eid < 0) continue;
         const float ew = TopWeights[static_cast<std::size_t>(m) * top_k + k];
         const uint8_t* d_row = DownExps + static_cast<std::size_t>(eid) * exp_bytes + static_cast<std::size_t>(n) * row_bytes;
         const RadGgmlQ8_1* q8_mk = ActQ8 + (static_cast<std::size_t>(m) * top_k + k) * n_units;
         float sum = 0.0f;
         for (uint32_t u = lane; u < n_units; u += 32u) {
-            sum += rad_ggml_dot32_mxfp4_q8_1(d_row, u, q8_mk[u]);
+            const RadGgmlQ8_1 qv = q8_mk[u];
+            if (qv.d == 0.0f) continue;
+            sum += rad_ggml_dot32_mxfp4_q8_1(d_row, u, qv);
         }
         const float dot = subwarp32_sum(sum);
         total = fmaf(ew, dot, total);
@@ -1666,6 +1677,7 @@ k_moe_down_reduce_dense(const float* __restrict__ Act,
     float total = 0.0f;
     for (uint32_t k = 0u; k < top_k; ++k) {
         const int32_t eid = TopIds[static_cast<std::size_t>(m) * top_k + k];
+        if (eid < 0) continue;
         const float ew = TopWeights[static_cast<std::size_t>(m) * top_k + k];
         const uint8_t* d_row = DownExps + static_cast<std::size_t>(eid) * exp_bytes + static_cast<std::size_t>(n) * row_bytes;
         const float* act_mk = Act + (static_cast<std::size_t>(m) * top_k + k) * FF;

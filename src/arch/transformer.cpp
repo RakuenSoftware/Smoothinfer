@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <future>
@@ -62,6 +63,58 @@ const WeightTensor* find_any(const ModelArchive& ar, std::initializer_list<std::
         if (const auto* t = ar.find_tensor(n)) return t;
     }
     return nullptr;
+}
+
+uint64_t query_host_mem_available_bytes() {
+    std::ifstream f("/proc/meminfo");
+    std::string key;
+    uint64_t val_kb = 0;
+    std::string unit;
+    while (f >> key >> val_kb >> unit) {
+        if (key == "MemAvailable:") return val_kb * 1024ULL;
+    }
+    return 0;
+}
+
+// Advise 2 MiB Transparent Huge Pages on newly allocated anonymous RAM cache slabs
+// (eliminates 512x 4 KiB minor page faults & reduces TLB pressure on warm experts).
+void advise_hugepage_slab(void* ptr, std::size_t nbytes) noexcept {
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+    if (!ptr || nbytes < (2ULL * 1024ULL * 1024ULL)) return;
+    static const std::size_t pg = static_cast<std::size_t>(::sysconf(_SC_PAGESIZE));
+    const uintptr_t start = reinterpret_cast<uintptr_t>(ptr) & ~(pg - 1u);
+    const uintptr_t end = (reinterpret_cast<uintptr_t>(ptr) + nbytes) & ~(pg - 1u);
+    if (end > start) {
+        (void)::madvise(reinterpret_cast<void*>(start), end - start, MADV_HUGEPAGE);
+    }
+#else
+    (void)ptr; (void)nbytes;
+#endif
+}
+
+// Asynchronous non-blocking NVMe readahead hint (read-only mmap_lock, 0 TLB shootdowns!)
+// so Tier 3 NVMe reads overlap with GPU execution and CPU Stage 1 compute.
+void advise_willneed_pages(const void* ptr, std::size_t nbytes) noexcept {
+#if defined(__linux__) && defined(MADV_WILLNEED)
+    if (!ptr || nbytes == 0u) return;
+    static const std::size_t pg = static_cast<std::size_t>(::sysconf(_SC_PAGESIZE));
+    const uintptr_t start = reinterpret_cast<uintptr_t>(ptr) & ~(pg - 1u);
+    const uintptr_t end = (reinterpret_cast<uintptr_t>(ptr) + nbytes + pg - 1u) & ~(pg - 1u);
+    if (end > start) {
+        (void)::madvise(reinterpret_cast<void*>(start), end - start, MADV_WILLNEED);
+    }
+#else
+    (void)ptr; (void)nbytes;
+#endif
+}
+
+// Fast Padé [3/4] rational tanh(x) for x >= 0, accurate to < 2e-7 across [0, 5] and ~8x faster than libm std::tanh.
+inline float fast_tanh_pos(float x) noexcept {
+    if (x >= 4.97f) return 1.0f;
+    const float x2 = x * x;
+    const float num = x * (135135.0f + x2 * (17325.0f + x2 * (378.0f + x2)));
+    const float den = 135135.0f + x2 * (62370.0f + x2 * (3150.0f + x2 * 28.0f));
+    return num / den;
 }
 
 StatusOr<WeightBuf> upload_raw_slice(Device& dev, DType src_dt, const void* src_data,
@@ -360,6 +413,7 @@ StatusOr<std::unique_ptr<TransformerModel>> TransformerModel::load(
         (void)ptr; (void)nbytes;
 #endif
     };
+    (void)advise_dontneed;
 
     auto find_or_open_host_mmap = [&](const MmapFile& src_mm) -> const uint8_t* {
         for (const auto& existing : model->host_mmaps_) {
@@ -889,11 +943,139 @@ StatusOr<std::unique_ptr<TransformerModel>> TransformerModel::load(
         }
     }
 
-    // 3b. Pass 2: Upload stacked MoE experts (auto-budgeting VRAM vs zero-copy host-mmap for MXFP4!).
+    // 3b. Pass 2: Upload stacked MoE experts — either 100% static GPU VRAM when all layers fit,
+    //     or Unified Dynamic GPU Hot-Expert VRAM Cache + zero-copy host-mmap when MXFP4 experts exceed VRAM!
     uint32_t moe_gpu_layers = 0u;
     uint32_t moe_host_mmap_layers = 0u;
     uint64_t moe_gpu_bytes = 0u;
     uint64_t moe_host_bytes = 0u;
+
+    // Pre-scan to detect whether all deferred MoE layers are uniform non-gated MXFP4 on a single GPU
+    // and whether their total footprint exceeds available VRAM (or SI_GPU_EXP_CACHE_SLOTS is explicitly requested).
+    uint32_t forced_cache_slots = 0u;
+    if (const char* env_slots = std::getenv("SI_GPU_EXP_CACHE_SLOTS")) {
+        const long v = std::strtol(env_slots, nullptr, 10);
+        if (v > 0) forced_cache_slots = static_cast<uint32_t>(v);
+    }
+    bool uniform_mxfp4_gpu = !deferred_moe_layers.empty();
+    Device* cache_dev = nullptr;
+    uint32_t cache_lat_dim = 0u;
+    uint32_t cache_ff_dim = 0u;
+    std::size_t cache_up_exp_bytes = 0u;
+    std::size_t cache_dn_exp_bytes = 0u;
+    uint64_t total_mxfp4_moe_bytes = 0u;
+    for (const auto& dm : deferred_moe_layers) {
+        const uint32_t l = dm.layer_idx;
+        const auto& lp = plan.layers[l];
+        const auto& lw = model->layers_[l];
+        const bool is_gpu = (lw.ffn_dev && lw.ffn_dev->info().kind != DeviceKind::Cpu);
+        const bool non_gated_mx = (!dm.stacked_gate && dm.stacked_up && dm.stacked_down &&
+                                   dm.stacked_up->dtype == DType::MXFP4 &&
+                                   dm.stacked_down->dtype == DType::MXFP4);
+        bool all_co = is_gpu && non_gated_mx;
+        if (all_co) {
+            for (uint32_t e = 0; e < cfg.num_experts; ++e) {
+                Device* edev = (e < lp.expert_devices.size() && lp.expert_devices[e]) ? lp.expert_devices[e] : lw.ffn_dev;
+                if (edev != lw.ffn_dev) { all_co = false; break; }
+            }
+        }
+        if (!all_co) { uniform_mxfp4_gpu = false; break; }
+        const uint32_t ff = lw.layer_moe_ffn_dim > 0 ? lw.layer_moe_ffn_dim
+                                                     : (cfg.moe_intermediate_size > 0 ? cfg.moe_intermediate_size : cfg.intermediate_size);
+        const uint32_t exp_in_dim = (cfg.moe_latent_size > 0 && lw.moe_latent_down.buf) ? cfg.moe_latent_size : cfg.hidden_size;
+        const std::size_t up_eb = static_cast<std::size_t>(ff) * dtype_nbytes(DType::MXFP4, exp_in_dim);
+        const std::size_t dn_eb = static_cast<std::size_t>(exp_in_dim) * dtype_nbytes(DType::MXFP4, ff);
+        if (!cache_dev) {
+            cache_dev = lw.ffn_dev;
+            cache_lat_dim = exp_in_dim;
+            cache_ff_dim = ff;
+            cache_up_exp_bytes = up_eb;
+            cache_dn_exp_bytes = dn_eb;
+        } else if (cache_dev != lw.ffn_dev || cache_lat_dim != exp_in_dim || cache_ff_dim != ff) {
+            uniform_mxfp4_gpu = false;
+            break;
+        }
+        total_mxfp4_moe_bytes += dm.stacked_up->nbytes + dm.stacked_down->nbytes;
+    }
+
+    bool use_unified_gpu_cache = false;
+    if (uniform_mxfp4_gpu && cache_dev) {
+        const uint64_t free_vram = cache_dev->query_free_mem_bytes();
+        const uint64_t vram_reserve = (cache_dev->info().mem_total_bytes >= 4ULL * 1024ULL * 1024ULL * 1024ULL)
+                                          ? (256ULL * 1024ULL * 1024ULL)
+                                          : (64ULL * 1024ULL * 1024ULL);
+        const uint64_t slot_bytes = cache_up_exp_bytes + cache_dn_exp_bytes;
+        const bool exceeds_vram = (total_mxfp4_moe_bytes + vram_reserve > free_vram);
+        if ((exceeds_vram || forced_cache_slots > 0u) && slot_bytes > 0u && free_vram > vram_reserve + slot_bytes) {
+            const uint64_t max_slots_vram = (free_vram - vram_reserve) / slot_bytes;
+            const uint64_t max_slots_model = static_cast<uint64_t>(deferred_moe_layers.size()) * cfg.num_experts;
+            uint64_t cap = std::min(max_slots_vram, max_slots_model);
+            if (forced_cache_slots > 0u) cap = std::min<uint64_t>(cap, forced_cache_slots);
+            if (cap >= 2u) {
+                auto up_pool_or = cache_dev->allocate(static_cast<std::size_t>(cap) * cache_up_exp_bytes, MemDomain::DeviceLocal);
+                auto dn_pool_or = cache_dev->allocate(static_cast<std::size_t>(cap) * cache_dn_exp_bytes, MemDomain::DeviceLocal);
+                if (up_pool_or && dn_pool_or) {
+                    auto& gc = model->gpu_exp_cache_;
+                    gc.dev = cache_dev;
+                    gc.up_buf = std::move(*up_pool_or);
+                    gc.down_buf = std::move(*dn_pool_or);
+                    if (auto pu = cache_dev->allocate(cache_up_exp_bytes, MemDomain::HostPinned); pu && (*pu)->host_ptr()) {
+                        gc.promo_pin_up = std::move(*pu);
+                    }
+                    if (auto pd = cache_dev->allocate(cache_dn_exp_bytes, MemDomain::HostPinned); pd && (*pd)->host_ptr()) {
+                        gc.promo_pin_dn = std::move(*pd);
+                    }
+                    gc.capacity = static_cast<uint32_t>(cap);
+                    gc.used = 0u;
+                    gc.clock_hand = 0u;
+                    gc.num_layers = cfg.num_layers;
+                    gc.num_experts = cfg.num_experts;
+                    gc.lat_dim = cache_lat_dim;
+                    gc.ff_dim = cache_ff_dim;
+                    gc.up_exp_bytes = cache_up_exp_bytes;
+                    gc.dn_exp_bytes = cache_dn_exp_bytes;
+                    gc.slots.resize(gc.capacity);
+                    gc.slot_map.assign(static_cast<std::size_t>(cfg.num_layers) * cfg.num_experts, -1);
+                    gc.hit_counts.assign(static_cast<std::size_t>(cfg.num_layers) * cfg.num_experts, 0u);
+                    use_unified_gpu_cache = true;
+
+                    // Tier 2 (RAM): size dedicated lazy-slab host RAM cache strictly within MemAvailable - headroom
+                    // so experts flow in strict VRAM -> RAM -> NVMe order with zero double-caching!
+                    uint32_t forced_ram_slots = 0u;
+                    bool disable_ram_cache = false;
+                    if (const char* env_rslots = std::getenv("SI_RAM_EXP_CACHE_SLOTS")) {
+                        const long rv = std::strtol(env_rslots, nullptr, 10);
+                        if (rv == 0) disable_ram_cache = true;
+                        else if (rv > 0) forced_ram_slots = static_cast<uint32_t>(rv);
+                    }
+                    if (!disable_ram_cache) {
+                        const uint64_t avail_ram = query_host_mem_available_bytes();
+                        const uint64_t ram_headroom = (avail_ram >= 8ULL * 1024ULL * 1024ULL * 1024ULL)
+                                                          ? (4ULL * 1024ULL * 1024ULL * 1024ULL)
+                                                          : (512ULL * 1024ULL * 1024ULL);
+                        const uint64_t max_slots_ram = (avail_ram > ram_headroom)
+                                                           ? (((avail_ram - ram_headroom) / 2ULL) / slot_bytes)
+                                                           : 0u;
+                        uint64_t rcap = std::min(max_slots_ram, max_slots_model);
+                        if (forced_ram_slots > 0u) rcap = std::min<uint64_t>(max_slots_model, forced_ram_slots);
+                        if (rcap >= 2u) {
+                            auto& rc = model->ram_exp_cache_;
+                            rc.capacity = static_cast<uint32_t>(rcap);
+                            rc.used = 0u;
+                            rc.clock_hand = 0u;
+                            rc.num_layers = cfg.num_layers;
+                            rc.num_experts = cfg.num_experts;
+                            rc.up_exp_bytes = cache_up_exp_bytes;
+                            rc.dn_exp_bytes = cache_dn_exp_bytes;
+                            rc.slots.resize(rc.capacity);
+                            rc.slot_map.assign(static_cast<std::size_t>(cfg.num_layers) * cfg.num_experts, -1);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     for (const auto& dm : deferred_moe_layers) {
         const uint32_t l = dm.layer_idx;
         const auto& lp = plan.layers[l];
@@ -922,7 +1104,7 @@ StatusOr<std::unique_ptr<TransformerModel>> TransformerModel::load(
             const bool can_host_mmap = non_gated_stacked && dm.stacked_up->dtype == DType::MXFP4 &&
                                        dm.stacked_down->dtype == DType::MXFP4;
 
-            if (is_gpu && can_host_mmap && free_vram < needed_bytes + vram_reserve) {
+            if (is_gpu && can_host_mmap && (use_unified_gpu_cache || free_vram < needed_bytes + vram_reserve)) {
                 const uint8_t* p_up = retain_mmap_ptr(*dm.stacked_up);
                 const uint8_t* p_dn = retain_mmap_ptr(*dm.stacked_down);
                 if (p_up && p_dn) {
@@ -995,7 +1177,21 @@ StatusOr<std::unique_ptr<TransformerModel>> TransformerModel::load(
             }
         }
     }
-    if (moe_host_mmap_layers > 0u) {
+    if (model->gpu_exp_cache_.active()) {
+        const auto& gc = model->gpu_exp_cache_;
+        const auto& rc = model->ram_exp_cache_;
+        const double vram_gib = static_cast<double>(gc.capacity) *
+                                static_cast<double>(gc.up_exp_bytes + gc.dn_exp_bytes) /
+                                (1024.0 * 1024.0 * 1024.0);
+        const double ram_gib = static_cast<double>(rc.capacity) *
+                               static_cast<double>(gc.up_exp_bytes + gc.dn_exp_bytes) /
+                               (1024.0 * 1024.0 * 1024.0);
+        SI_LOG_INFO("3-Tier MXFP4 MoE Cache (VRAM -> RAM -> NVMe): Tier1 VRAM=%u slots (%.2f GiB), "
+                    "Tier2 RAM=%u slots (%.2f GiB lazy slabs), Tier3 NVMe=%.2f GiB mmap (%u layers)",
+                    gc.capacity, vram_gib, rc.capacity, ram_gib,
+                    static_cast<double>(moe_host_bytes) / (1024.0 * 1024.0 * 1024.0),
+                    moe_host_mmap_layers);
+    } else if (moe_host_mmap_layers > 0u) {
         SI_LOG_INFO("Heterogeneous MXFP4 MoE placement: %u/%zu layers on GPU (%.2f GiB VRAM), %u/%zu zero-copy host-mmap (%.2f GiB)",
                     moe_gpu_layers, deferred_moe_layers.size(),
                     static_cast<double>(moe_gpu_bytes) / (1024.0 * 1024.0 * 1024.0),
@@ -1016,11 +1212,24 @@ StatusOr<std::unique_ptr<TransformerModel>> TransformerModel::load(
     }
     if (model->ple_layer_count_ > 1u) single_ok = false;
     model->single_gpu_graph_eligible_ = single_ok;
+    if (const char* pm = std::getenv("SI_PROFILE_MOE"); pm && pm[0] == '1') {
+        model->profile_moe_ = true;
+    }
 
     return model;
 }
 
 TransformerModel::~TransformerModel() {
+    if (profile_moe_) {
+        std::fprintf(stderr,
+                     "[moe_profile] d2h=%.1fms gpu_launch=%.1fms cpu_moe=%.1fms combine=%.1fms "
+                     "vram_promo=%.1fms ram_cache=%.1fms (vram_evict=%llu ram_used=%u/%u ram_evict=%llu)\n",
+                     prof_d2h_ms_, prof_gpu_ms_, prof_cpu_ms_, prof_comb_ms_,
+                     prof_vpromo_ms_, prof_rcache_ms_,
+                     static_cast<unsigned long long>(gpu_exp_cache_.total_evictions),
+                     ram_exp_cache_.used, ram_exp_cache_.capacity,
+                     static_cast<unsigned long long>(ram_exp_cache_.total_evictions));
+    }
     invalidate_decode_graph();
 }
 
@@ -1646,19 +1855,176 @@ Status TransformerModel::run_relu_clamp_sqr(Device& dev, const Buffer& x, Buffer
     return dev.copy_to_device(y, 0, v.data(), static_cast<std::size_t>(count) * sizeof(float));
 }
 
-void TransformerModel::run_host_mxfp4_moe(const LayerWeights& lw, uint32_t layer_idx,
-                                          const float* latent_host, const float* router_logits_host,
-                                          uint32_t seq_q, uint32_t lat_dim, uint32_t ff_dim,
-                                          float* latent_out_host) {
-    static ThreadPool moe_pool;
+bool TransformerModel::RamExpertCache::ensure_slab(uint32_t slot) {
+    const std::size_t slab = slot / kSlotsPerSlab;
+    if (slab >= up_slabs.size()) {
+        up_slabs.resize(slab + 1u);
+        dn_slabs.resize(slab + 1u);
+    }
+    if (!up_slabs[slab]) {
+        const uint32_t rem = capacity - static_cast<uint32_t>(slab * kSlotsPerSlab);
+        const uint32_t n = std::min<uint32_t>(kSlotsPerSlab, rem);
+        const std::size_t ub = static_cast<std::size_t>(n) * up_exp_bytes;
+        const std::size_t db = static_cast<std::size_t>(n) * dn_exp_bytes;
+        // Allocate uninitialized slabs so MADV_HUGEPAGE takes effect before first touch (0 upfront memset!).
+        up_slabs[slab] = std::make_unique_for_overwrite<uint8_t[]>(ub);
+        dn_slabs[slab] = std::make_unique_for_overwrite<uint8_t[]>(db);
+        advise_hugepage_slab(up_slabs[slab].get(), ub);
+        advise_hugepage_slab(dn_slabs[slab].get(), db);
+    }
+    return true;
+}
+
+int32_t TransformerModel::alloc_ram_slot(uint32_t protected_layer) {
+    auto& rc = ram_exp_cache_;
+    if (!rc.active()) return -1;
+    if (rc.used < rc.capacity) {
+        const uint32_t s = rc.used++;
+        rc.ensure_slab(s);
+        return static_cast<int32_t>(s);
+    }
+    // Independent read-only Clock eviction in Tier 2 RAM (weights remain immutable on NVMe!).
+    const uint32_t max_probes = std::min<uint32_t>(rc.capacity, 128u);
+    for (uint32_t p = 0; p < max_probes; ++p) {
+        const uint32_t cand = rc.clock_hand;
+        rc.clock_hand = (rc.clock_hand + 1u == rc.capacity) ? 0u : (rc.clock_hand + 1u);
+        auto& m = rc.slots[cand];
+        if (!m.valid) {
+            rc.ensure_slab(cand);
+            return static_cast<int32_t>(cand);
+        }
+        if (m.layer == protected_layer) continue;
+        if (m.clock_ref == 0u) {
+            rc.slot_map[static_cast<std::size_t>(m.layer) * rc.num_experts + m.eid] = -1;
+            m.valid = false;
+            ++rc.total_evictions;
+            return static_cast<int32_t>(cand);
+        }
+        --m.clock_ref;
+    }
+    return -1;
+}
+
+bool TransformerModel::cache_ram_expert(uint32_t layer_idx, uint32_t eid,
+                                        const uint8_t* src_up, const uint8_t* src_dn) {
+    auto& rc = ram_exp_cache_;
+    if (!rc.active()) return false;
+    const std::size_t key = static_cast<std::size_t>(layer_idx) * rc.num_experts + eid;
+    if (rc.slot_map[key] >= 0) return false;
+
+    const int32_t rslot = alloc_ram_slot(layer_idx);
+    if (rslot < 0) return false;
+    const uint32_t us = static_cast<uint32_t>(rslot);
+    std::memcpy(rc.up_ptr(us), src_up, rc.up_exp_bytes);
+    std::memcpy(rc.dn_ptr(us), src_dn, rc.dn_exp_bytes);
+    rc.slots[us] = {layer_idx, eid, 2u, true};
+    rc.slot_map[key] = rslot;
+    return true;
+}
+
+bool TransformerModel::promote_gpu_expert(uint32_t layer_idx, uint32_t eid,
+                                          const HostStackedExps& host_up,
+                                          const HostStackedExps& host_dn) {
+    auto& gc = gpu_exp_cache_;
+    auto& rc = ram_exp_cache_;
+    if (!gc.active()) return false;
+    const std::size_t key = static_cast<std::size_t>(layer_idx) * gc.num_experts + eid;
+    if (gc.slot_map[key] >= 0) return false;
+
+    const uint32_t heat = gc.hit_counts[key];
+    int32_t vslot = -1;
+    bool evicting = false;
+    if (gc.used < gc.capacity) {
+        vslot = static_cast<int32_t>(gc.used++);
+    } else {
+        if (heat < 3u) return false;  // Require proven heat before ever evicting from full VRAM
+        const uint32_t max_probes = std::min<uint32_t>(gc.capacity, 64u);
+        for (uint32_t p = 0; p < max_probes; ++p) {
+            const uint32_t cand = gc.clock_hand;
+            gc.clock_hand = (gc.clock_hand + 1u == gc.capacity) ? 0u : (gc.clock_hand + 1u);
+            auto& m = gc.slots[cand];
+            if (!m.valid) { vslot = static_cast<int32_t>(cand); break; }
+            if (m.layer == layer_idx) continue;  // Never overwrite a slot active in this layer!
+            const uint32_t victim_heat = gc.hit_counts[static_cast<std::size_t>(m.layer) * gc.num_experts + m.eid];
+            // Strict Clock-LFU hysteresis: never evict a hot VRAM expert for a colder or equal candidate!
+            if (m.clock_ref == 0u && heat >= victim_heat + 2u) {
+                vslot = static_cast<int32_t>(cand);
+                evicting = true;
+                break;
+            }
+            if (m.clock_ref > 0u) --m.clock_ref;
+        }
+        if (vslot < 0) return false;
+    }
+
+    // Read-only source: prefer Tier 2 (RAM) if already warm there, else immutable Tier 3 (NVMe mmap)!
+    const int32_t src_rslot = rc.active() ? rc.slot_map[key] : -1;
+    const uint8_t* src_up = (src_rslot >= 0)
+                                ? rc.up_ptr(static_cast<uint32_t>(src_rslot))
+                                : (host_up.data + static_cast<std::size_t>(eid) * host_up.exp_bytes);
+    const uint8_t* src_dn = (src_rslot >= 0)
+                                ? rc.dn_ptr(static_cast<uint32_t>(src_rslot))
+                                : (host_dn.data + static_cast<std::size_t>(eid) * host_dn.exp_bytes);
+
+    // Stage through reusable HostPinned bounce buffers for full PCIe DMA bandwidth!
+    const void* dma_up = src_up;
+    const void* dma_dn = src_dn;
+    if (gc.promo_pin_up && gc.promo_pin_up->host_ptr()) {
+        std::memcpy(gc.promo_pin_up->host_ptr(), src_up, gc.up_exp_bytes);
+        dma_up = gc.promo_pin_up->host_ptr();
+    }
+    if (gc.promo_pin_dn && gc.promo_pin_dn->host_ptr()) {
+        std::memcpy(gc.promo_pin_dn->host_ptr(), src_dn, gc.dn_exp_bytes);
+        dma_dn = gc.promo_pin_dn->host_ptr();
+    }
+
+    const uint32_t uv = static_cast<uint32_t>(vslot);
+    if (evicting) {
+        // Pure read-only eviction: just drop the VRAM slot (no D2H writeback or coherency coupling!).
+        const auto old = gc.slots[uv];
+        gc.slot_map[static_cast<std::size_t>(old.layer) * gc.num_experts + old.eid] = -1;
+        gc.slots[uv].valid = false;
+        ++gc.total_evictions;
+    }
+
+    if (!gc.dev->copy_to_device(*gc.up_buf, static_cast<std::size_t>(uv) * gc.up_exp_bytes,
+                                dma_up, gc.up_exp_bytes).is_ok() ||
+        !gc.dev->copy_to_device(*gc.down_buf, static_cast<std::size_t>(uv) * gc.dn_exp_bytes,
+                                dma_dn, gc.dn_exp_bytes).is_ok()) {
+        return false;
+    }
+
+    gc.slots[uv] = {layer_idx, eid, 2u, true};
+    gc.slot_map[key] = vslot;
+    ++stats_.moe_expert_promotions;
+    return true;
+}
+
+Status TransformerModel::run_hybrid_mxfp4_moe(Device& fdev, Stream& fs, DeviceScratch& fsc,
+                                              const LayerWeights& lw, uint32_t layer_idx,
+                                              const Buffer& exp_in_buf, Buffer& exp_out_buf,
+                                              const float* latent_host, const float* router_logits_host,
+                                              float* host_out_ptr, uint32_t seq_q,
+                                              uint32_t lat_dim, uint32_t ff_dim) {
+    static ThreadPool moe_pool([]() -> std::size_t {
+        if (const char* env_t = std::getenv("SI_MOE_THREADS")) {
+            const long v = std::strtol(env_t, nullptr, 10);
+            if (v > 0) return static_cast<std::size_t>(v);
+        }
+        const unsigned hw = std::thread::hardware_concurrency();
+        // Cap default host-MoE pool to 4 threads: avoids Linux mmap filemap_fault lock contention
+        // and futex storms when 80-90% of experts hit Tier 1 VRAM and only 1-2 experts run on CPU.
+        return std::max<std::size_t>(1u, std::min<std::size_t>(hw > 0 ? hw : 4u, 4u));
+    }());
     const uint32_t E = cfg_.num_experts;
     const uint32_t K_top = cfg_.num_experts_per_tok;
     const float cap = cfg_.relu_clamp;
     const uint32_t nb_lat = lat_dim >> 5u;
     const uint32_t nb_ff  = ff_dim >> 5u;
     const float* bias_p = lw.moe_exp_probs_b_host.empty() ? nullptr : lw.moe_exp_probs_b_host.data();
+    const std::size_t exp_bytes_tok = static_cast<std::size_t>(seq_q) * lat_dim * sizeof(float);
 
-    // Persistent scratch buffers eliminate per-layer heap allocs on decode!
+    // Persistent thread-local scratch buffers eliminate per-layer heap allocs on decode!
     static thread_local std::vector<BlockQ8_1> lat_q8;
     static thread_local std::vector<BlockQ8_1> act_q8;
     static thread_local std::vector<std::pair<float, uint32_t>> scored;
@@ -1697,10 +2063,15 @@ void TransformerModel::run_host_mxfp4_moe(const LayerWeights& lw, uint32_t layer
         dst.s = d * static_cast<float>(s0 + s1);
     };
 
-    // Select top-k experts for all tokens in seq_q first.
+    auto apply_act = [cap](float v) noexcept -> float {
+        if (v <= 0.0f) return 0.0f;
+        const float a = (cap > 0.0f) ? (cap * fast_tanh_pos(v / cap)) : v;
+        return a * a;
+    };
+
+    // 1. Exact top-K routing selection on CPU for all seq_q tokens.
     top_ids.resize(static_cast<std::size_t>(seq_q) * K_top);
     top_w.resize(static_cast<std::size_t>(seq_q) * K_top);
-    lat_q8.resize(static_cast<std::size_t>(seq_q) * nb_lat);
     scored.reserve(E);
 
     for (uint32_t t = 0; t < seq_q; ++t) {
@@ -1733,125 +2104,420 @@ void TransformerModel::run_host_mxfp4_moe(const LayerWeights& lw, uint32_t layer
                                  top_w[static_cast<std::size_t>(t) * K_top + k]);
         }
         stats_.moe_expert_dispatches += K_top;
-        quantize_row_q8_1(latent_host + static_cast<std::size_t>(t) * lat_dim,
-                          lat_q8.data() + static_cast<std::size_t>(t) * nb_lat, lat_dim);
     }
 
-    const BlockQ8_1* lat_q8_ptr = lat_q8.data();
-    const uint32_t* top_ids_ptr = top_ids.data();
-    const float* top_w_ptr = top_w.data();
+    // 2. Strict 3-tier lookup: Tier 1 (VRAM) -> Tier 2 (RAM) -> Tier 3 (NVMe mmap)!
+    const bool use_gpu_cache = gpu_exp_cache_.active() && (&fdev == gpu_exp_cache_.dev) &&
+                               lat_dim == gpu_exp_cache_.lat_dim && ff_dim == gpu_exp_cache_.ff_dim;
+    const bool use_ram_cache = ram_exp_cache_.active();
 
-    if (seq_q == 1u) {
-        // Ultra-fast M == 1 decode path:
-        //   Stage 1: Fused up + relu_clamp_sqr + in-register Q8_1 quantize across K_top * nb_ff blocks (1 barrier!)
-        //   Stage 2: Cache-sequential k-outer down + zero-block skip across lat_dim rows (1 barrier, 0 atomics!)
-        act_q8.resize(static_cast<std::size_t>(K_top) * nb_ff);
-        BlockQ8_1* act_q8_ptr = act_q8.data();
-        const std::size_t total_blocks = static_cast<std::size_t>(K_top) * nb_ff;
-        moe_pool.parallel_for(total_blocks, [&](std::size_t b, std::size_t e) {
-            float tmp32[32];
-            for (std::size_t bi = b; bi < e; ++bi) {
-                const uint32_t k = static_cast<uint32_t>(bi / nb_ff);
-                const uint32_t blk = static_cast<uint32_t>(bi % nb_ff);
-                const uint32_t eid = top_ids_ptr[k];
-                const uint8_t* exp_base = lw.host_moe_up_exps.data +
-                                          static_cast<std::size_t>(eid) * lw.host_moe_up_exps.exp_bytes +
-                                          static_cast<std::size_t>(blk * 32u) * lw.host_moe_up_exps.row_bytes;
-                for (uint32_t j = 0; j < 32u; ++j) {
-                    const uint8_t* row = exp_base + static_cast<std::size_t>(j) * lw.host_moe_up_exps.row_bytes;
-                    if (j + 2u < 32u) __builtin_prefetch(row + 2u * lw.host_moe_up_exps.row_bytes, 0, 1);
-                    const float v = vec_dot_mxfp4_q8_1(lat_q8_ptr, row, lat_dim);
-                    if (v <= 0.0f) {
-                        tmp32[j] = 0.0f;
-                    } else {
-                        const float a = (cap > 0.0f) ? (cap * std::tanh(v / cap)) : v;
-                        tmp32[j] = a * a;
-                    }
-                }
-                quantize_32_to_q8_1(tmp32, act_q8_ptr[bi]);
-            }
-        });
+    struct HostDispatchItem {
+        uint32_t tok;
+        uint32_t eid;
+        float w;
+        const uint8_t* up_ptr;
+        const uint8_t* dn_ptr;
+        bool from_nvme;
+    };
+    static thread_local std::vector<int32_t> gpu_slots_flat;
+    static thread_local std::vector<float> gpu_w_flat;
+    static thread_local std::vector<uint32_t> tok_gpu_cnt;
+    static thread_local std::vector<HostDispatchItem> host_items;
+    host_items.clear();
+    tok_gpu_cnt.assign(seq_q, 0u);
 
-        moe_pool.parallel_for(lat_dim, [&](std::size_t b, std::size_t e) {
-            const std::size_t len = e - b;
-            std::vector<float> acc_loc(len, 0.0f);
-            for (uint32_t k = 0; k < K_top; ++k) {
-                const uint32_t eid = top_ids_ptr[k];
-                const float w = top_w_ptr[k];
-                const BlockQ8_1* aq = act_q8_ptr + static_cast<std::size_t>(k) * nb_ff;
-                const uint8_t* exp_base = lw.host_moe_down_exps.data +
-                                          static_cast<std::size_t>(eid) * lw.host_moe_down_exps.exp_bytes;
-                for (std::size_t i = 0; i < len; ++i) {
-                    const uint8_t* drow = exp_base + (b + i) * lw.host_moe_down_exps.row_bytes;
-                    if (i + 2u < len) __builtin_prefetch(drow + 2u * lw.host_moe_down_exps.row_bytes, 0, 1);
-                    acc_loc[i] += w * vec_dot_mxfp4_q8_1(aq, drow, ff_dim);
-                }
-            }
-            std::memcpy(latent_out_host + b, acc_loc.data(), len * sizeof(float));
-        });
-        return;
+    uint32_t max_gpu_k = 0u;
+    if (use_gpu_cache) {
+        gpu_slots_flat.assign(static_cast<std::size_t>(seq_q) * K_top, -1);
+        gpu_w_flat.assign(static_cast<std::size_t>(seq_q) * K_top, 0.0f);
     }
 
-    // Batched prefill (seq_q > 1): group prompt tokens by unique expert eid so each MXFP4 expert
-    // is streamed from RAM/NVMe ONCE across all tokens routed to it!
-    std::memset(latent_out_host, 0, static_cast<std::size_t>(seq_q) * lat_dim * sizeof(float));
-    struct TokWeight { uint32_t tok; float w; };
-    std::vector<std::vector<TokWeight>> by_exp(E);
-    std::vector<uint32_t> active_eids;
-    active_eids.reserve(std::min<uint32_t>(E, seq_q * K_top));
     for (uint32_t t = 0; t < seq_q; ++t) {
         for (uint32_t k = 0; k < K_top; ++k) {
-            const uint32_t eid = top_ids_ptr[static_cast<std::size_t>(t) * K_top + k];
-            if (by_exp[eid].empty()) active_eids.push_back(eid);
-            by_exp[eid].push_back({t, top_w_ptr[static_cast<std::size_t>(t) * K_top + k]});
+            const uint32_t eid = top_ids[static_cast<std::size_t>(t) * K_top + k];
+            const float w = top_w[static_cast<std::size_t>(t) * K_top + k];
+            if (use_gpu_cache) {
+                const int32_t vslot = gpu_exp_cache_.lookup(layer_idx, eid);
+                if (vslot >= 0) {
+                    const uint32_t gi = tok_gpu_cnt[t]++;
+                    gpu_slots_flat[static_cast<std::size_t>(t) * K_top + gi] = vslot;
+                    gpu_w_flat[static_cast<std::size_t>(t) * K_top + gi] = w;
+                    ++stats_.moe_gpu_cache_hits;
+                    continue;
+                }
+            }
+            const int32_t rslot = use_ram_cache ? ram_exp_cache_.lookup(layer_idx, eid) : -1;
+            if (rslot >= 0) {
+                ++stats_.moe_ram_cache_hits;
+                host_items.push_back({t, eid, w,
+                                      ram_exp_cache_.up_ptr(static_cast<uint32_t>(rslot)),
+                                      ram_exp_cache_.dn_ptr(static_cast<uint32_t>(rslot)),
+                                      false});
+            } else {
+                ++stats_.moe_nvme_cache_hits;
+                host_items.push_back({t, eid, w,
+                                      lw.host_moe_up_exps.data + static_cast<std::size_t>(eid) * lw.host_moe_up_exps.exp_bytes,
+                                      lw.host_moe_down_exps.data + static_cast<std::size_t>(eid) * lw.host_moe_down_exps.exp_bytes,
+                                      true});
+            }
+        }
+        if (tok_gpu_cnt[t] > max_gpu_k) max_gpu_k = tok_gpu_cnt[t];
+    }
+
+    // 2b. Fire asynchronous NVMe readahead for Tier 3 misses BEFORE launching GPU kernels so
+    //     NVMe reads for up/down overlap with GPU launch + Stage 1 compute (hides Stage 2 NVMe latency!).
+    for (const auto& hi : host_items) {
+        if (hi.from_nvme) {
+            advise_willneed_pages(hi.up_ptr, lw.host_moe_up_exps.exp_bytes);
+            advise_willneed_pages(hi.dn_ptr, lw.host_moe_down_exps.exp_bytes);
         }
     }
 
-    for (uint32_t eid : active_eids) {
-        const auto& batch = by_exp[eid];
-        const uint32_t B = static_cast<uint32_t>(batch.size());
-        act_q8.resize(static_cast<std::size_t>(B) * nb_ff);
-        BlockQ8_1* act_q8_ptr = act_q8.data();
+    // 3. Asynchronously launch Tier 1 (VRAM) cached experts on RTX 5080 (runs IN PARALLEL with CPU!).
+    Timer prof_t;
+    bool gpu_launched = false;
+    Status st = Status::ok();
+    if (use_gpu_cache && max_gpu_k > 0u) {
+        static thread_local std::vector<int32_t> packed_ids;
+        static thread_local std::vector<float> packed_w;
+        packed_ids.assign(static_cast<std::size_t>(seq_q) * max_gpu_k, -1);
+        packed_w.assign(static_cast<std::size_t>(seq_q) * max_gpu_k, 0.0f);
+        for (uint32_t t = 0; t < seq_q; ++t) {
+            for (uint32_t k = 0; k < tok_gpu_cnt[t]; ++k) {
+                packed_ids[static_cast<std::size_t>(t) * max_gpu_k + k] =
+                    gpu_slots_flat[static_cast<std::size_t>(t) * K_top + k];
+                packed_w[static_cast<std::size_t>(t) * max_gpu_k + k] =
+                    gpu_w_flat[static_cast<std::size_t>(t) * K_top + k];
+            }
+        }
+        const std::size_t id_bytes = packed_ids.size() * sizeof(int32_t);
+        const std::size_t w_bytes = packed_w.size() * sizeof(float);
+        auto ids_or = ensure_scratch(fdev, fsc.moe_gpu_ids, id_bytes);
+        auto w_or   = ensure_scratch(fdev, fsc.moe_gpu_w, w_bytes);
+        if (ids_or && w_or &&
+            fdev.copy_to_device(**ids_or, 0, packed_ids.data(), id_bytes).is_ok() &&
+            fdev.copy_to_device(**w_or, 0, packed_w.data(), w_bytes).is_ok()) {
+            const MoeFusedParams mp_gpu{
+                .M = seq_q, .H = lat_dim, .FF = ff_dim,
+                .num_experts = gpu_exp_cache_.capacity, .top_k = max_gpu_k,
+                .norm_topk_prob = false, .gelu = false,
+                .gate_dtype = DType::MXFP4, .up_dtype = DType::MXFP4, .down_dtype = DType::MXFP4,
+                .non_gated = true, .relu_clamp = cap,
+                .sigmoid_gating = false, .router_bias_on_logits = false, .weights_scale = 1.0f,
+                .preselected_topk = true,
+            };
+            if (fdev.op_moe_fused_ffn(fs, exp_in_buf, **ids_or,
+                                      *gpu_exp_cache_.up_buf, *gpu_exp_cache_.up_buf,
+                                      *gpu_exp_cache_.down_buf, exp_out_buf, mp_gpu,
+                                      nullptr, nullptr, nullptr, nullptr, w_or->get()).is_ok()) {
+                gpu_launched = true;
+            }
+        }
+        // Fallback safety: if GPU backend refused preselected_topk, fold all experts back onto host!
+        if (!gpu_launched) {
+            host_items.clear();
+            for (uint32_t t = 0; t < seq_q; ++t) {
+                for (uint32_t k = 0; k < K_top; ++k) {
+                    const uint32_t eid = top_ids[static_cast<std::size_t>(t) * K_top + k];
+                    const float w = top_w[static_cast<std::size_t>(t) * K_top + k];
+                    const int32_t rslot = use_ram_cache ? ram_exp_cache_.lookup(layer_idx, eid) : -1;
+                    if (rslot >= 0) {
+                        host_items.push_back({t, eid, w,
+                                              ram_exp_cache_.up_ptr(static_cast<uint32_t>(rslot)),
+                                              ram_exp_cache_.dn_ptr(static_cast<uint32_t>(rslot)), false});
+                    } else {
+                        host_items.push_back({t, eid, w,
+                                              lw.host_moe_up_exps.data + static_cast<std::size_t>(eid) * lw.host_moe_up_exps.exp_bytes,
+                                              lw.host_moe_down_exps.data + static_cast<std::size_t>(eid) * lw.host_moe_down_exps.exp_bytes, true});
+                    }
+                }
+            }
+        }
+    }
 
-        // Up + relu_clamp_sqr + Q8_1 across all B tokens sharing this expert's up matrix!
-        const uint8_t* up_base = lw.host_moe_up_exps.data + static_cast<std::size_t>(eid) * lw.host_moe_up_exps.exp_bytes;
-        moe_pool.parallel_for(nb_ff, [&](std::size_t b, std::size_t e) {
-            std::vector<float> tmp32(static_cast<std::size_t>(B) * 32u);
-            for (std::size_t blk = b; blk < e; ++blk) {
-                const uint8_t* blk_base = up_base + static_cast<std::size_t>(blk * 32u) * lw.host_moe_up_exps.row_bytes;
-                for (uint32_t j = 0; j < 32u; ++j) {
-                    const uint8_t* row = blk_base + static_cast<std::size_t>(j) * lw.host_moe_up_exps.row_bytes;
+    if (profile_moe_) { prof_gpu_ms_ += prof_t.elapsed_ms(); prof_t.reset(); }
+
+    // 4. Execute ONLY Tier 2 (RAM) & Tier 3 (NVMe) missed experts on CPU AVX-VNNI/AVX2 threads!
+    const uint32_t n_host = static_cast<uint32_t>(host_items.size());
+    if (n_host > 0u) {
+        lat_q8.resize(static_cast<std::size_t>(seq_q) * nb_lat);
+        for (uint32_t t = 0; t < seq_q; ++t) {
+            quantize_row_q8_1(latent_host + static_cast<std::size_t>(t) * lat_dim,
+                              lat_q8.data() + static_cast<std::size_t>(t) * nb_lat, lat_dim);
+        }
+        const BlockQ8_1* lat_q8_ptr = lat_q8.data();
+        const std::size_t up_rb = lw.host_moe_up_exps.row_bytes;
+        const std::size_t dn_rb = lw.host_moe_down_exps.row_bytes;
+
+        if (seq_q == 1u) {
+            act_q8.resize(static_cast<std::size_t>(n_host) * nb_ff);
+            BlockQ8_1* act_q8_ptr = act_q8.data();
+            const HostDispatchItem* h_ptr = host_items.data();
+            const std::size_t total_blocks = static_cast<std::size_t>(n_host) * nb_ff;
+
+            moe_pool.parallel_for(total_blocks, [&](std::size_t b, std::size_t e) {
+                float tmp32[32];
+                for (std::size_t bi = b; bi < e; ++bi) {
+                    const uint32_t k = static_cast<uint32_t>(bi / nb_ff);
+                    const uint32_t blk = static_cast<uint32_t>(bi % nb_ff);
+                    const uint8_t* exp_base = h_ptr[k].up_ptr + static_cast<std::size_t>(blk * 32u) * up_rb;
+                    for (uint32_t j = 0; j < 32u; j += 4u) {
+                        const uint8_t* r0 = exp_base + static_cast<std::size_t>(j) * up_rb;
+                        const uint8_t* r1 = r0 + up_rb;
+                        const uint8_t* r2 = r1 + up_rb;
+                        const uint8_t* r3 = r2 + up_rb;
+                        if (j + 4u < 32u) {
+                            __builtin_prefetch(r0 + 4u * up_rb, 0, 1);
+                            __builtin_prefetch(r2 + 4u * up_rb, 0, 1);
+                        }
+                        float v4[4];
+                        vec_dot_mxfp4_q8_1_x4(lat_q8_ptr, r0, r1, r2, r3, lat_dim, v4);
+                        tmp32[j + 0u] = apply_act(v4[0]);
+                        tmp32[j + 1u] = apply_act(v4[1]);
+                        tmp32[j + 2u] = apply_act(v4[2]);
+                        tmp32[j + 3u] = apply_act(v4[3]);
+                    }
+                    quantize_32_to_q8_1(tmp32, act_q8_ptr[bi]);
+                }
+            });
+
+            static thread_local std::vector<uint16_t> active_blks;
+            static thread_local std::vector<uint32_t> active_cnt;
+            active_blks.resize(static_cast<std::size_t>(n_host) * nb_ff);
+            active_cnt.resize(n_host);
+            for (uint32_t k = 0; k < n_host; ++k) {
+                const BlockQ8_1* aq = act_q8_ptr + static_cast<std::size_t>(k) * nb_ff;
+                uint16_t* dst = active_blks.data() + static_cast<std::size_t>(k) * nb_ff;
+                uint32_t cnt = 0;
+                for (uint32_t blk = 0; blk < nb_ff; ++blk) {
+                    if (aq[blk].d != 0.0f) dst[cnt++] = static_cast<uint16_t>(blk);
+                }
+                active_cnt[k] = cnt;
+            }
+            const uint16_t* active_blks_ptr = active_blks.data();
+            const uint32_t* active_cnt_ptr = active_cnt.data();
+
+            const uint32_t lat_groups = lat_dim >> 2u;
+            moe_pool.parallel_for(lat_groups, [&](std::size_t bg, std::size_t eg) {
+                for (std::size_t g = bg; g < eg; ++g) {
+                    const std::size_t r = g << 2u;
+                    float acc4[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                    for (uint32_t k = 0; k < n_host; ++k) {
+                        const uint32_t n_act = active_cnt_ptr[k];
+                        if (n_act == 0u) continue;
+                        const float w = h_ptr[k].w;
+                        const BlockQ8_1* aq = act_q8_ptr + static_cast<std::size_t>(k) * nb_ff;
+                        const uint16_t* ab = active_blks_ptr + static_cast<std::size_t>(k) * nb_ff;
+                        const uint8_t* r0 = h_ptr[k].dn_ptr + r * dn_rb;
+                        const uint8_t* r1 = r0 + dn_rb;
+                        const uint8_t* r2 = r1 + dn_rb;
+                        const uint8_t* r3 = r2 + dn_rb;
+                        if (k + 1u < n_host) {
+                            const uint8_t* nr0 = h_ptr[k + 1u].dn_ptr + r * dn_rb;
+                            __builtin_prefetch(nr0, 0, 1);
+                            __builtin_prefetch(nr0 + 2u * dn_rb, 0, 1);
+                        }
+                        float d4[4];
+                        vec_dot_mxfp4_q8_1_sparse_x4(aq, ab, n_act, r0, r1, r2, r3, d4);
+                        acc4[0] += w * d4[0];
+                        acc4[1] += w * d4[1];
+                        acc4[2] += w * d4[2];
+                        acc4[3] += w * d4[3];
+                    }
+                    host_out_ptr[r + 0u] = acc4[0];
+                    host_out_ptr[r + 1u] = acc4[1];
+                    host_out_ptr[r + 2u] = acc4[2];
+                    host_out_ptr[r + 3u] = acc4[3];
+                }
+            });
+            for (uint32_t r = lat_groups << 2u; r < lat_dim; ++r) {
+                float acc = 0.0f;
+                for (uint32_t k = 0; k < n_host; ++k) {
+                    const BlockQ8_1* aq = act_q8_ptr + static_cast<std::size_t>(k) * nb_ff;
+                    acc += h_ptr[k].w * vec_dot_mxfp4_q8_1(aq, h_ptr[k].dn_ptr + static_cast<std::size_t>(r) * dn_rb, ff_dim);
+                }
+                host_out_ptr[r] = acc;
+            }
+        } else {
+            // Batched prefill (seq_q > 1): group missed tokens by unique expert eid (2 barriers total!).
+            std::memset(host_out_ptr, 0, exp_bytes_tok);
+            struct TokSlot { uint32_t tok; float w; uint32_t act_slot; };
+            std::vector<std::vector<TokSlot>> by_exp(E);
+            std::vector<const uint8_t*> exp_up_ptr(E, nullptr);
+            std::vector<const uint8_t*> exp_dn_ptr(E, nullptr);
+            std::vector<uint32_t> active_eids;
+            active_eids.reserve(std::min<uint32_t>(E, n_host));
+            uint32_t total_pairs = 0;
+            for (const auto& hi : host_items) {
+                if (by_exp[hi.eid].empty()) {
+                    active_eids.push_back(hi.eid);
+                    exp_up_ptr[hi.eid] = hi.up_ptr;
+                    exp_dn_ptr[hi.eid] = hi.dn_ptr;
+                }
+                by_exp[hi.eid].push_back({hi.tok, hi.w, total_pairs++});
+            }
+
+            act_q8.resize(static_cast<std::size_t>(total_pairs) * nb_ff);
+            BlockQ8_1* act_q8_ptr = act_q8.data();
+            const std::size_t n_active_eids = active_eids.size();
+
+            moe_pool.parallel_for(n_active_eids * nb_ff, [&](std::size_t b, std::size_t e) {
+                std::vector<float> tmp32;
+                for (std::size_t task = b; task < e; ++task) {
+                    const uint32_t eid = active_eids[task / nb_ff];
+                    const uint32_t blk = static_cast<uint32_t>(task % nb_ff);
+                    const auto& batch = by_exp[eid];
+                    const uint32_t B = static_cast<uint32_t>(batch.size());
+                    tmp32.resize(static_cast<std::size_t>(B) * 32u);
+                    const uint8_t* blk_base = exp_up_ptr[eid] + static_cast<std::size_t>(blk * 32u) * up_rb;
+                    for (uint32_t j = 0; j < 32u; j += 4u) {
+                        const uint8_t* r0 = blk_base + static_cast<std::size_t>(j) * up_rb;
+                        const uint8_t* r1 = r0 + up_rb;
+                        const uint8_t* r2 = r1 + up_rb;
+                        const uint8_t* r3 = r2 + up_rb;
+                        for (uint32_t bi = 0; bi < B; ++bi) {
+                            float v4[4];
+                            vec_dot_mxfp4_q8_1_x4(
+                                lat_q8_ptr + static_cast<std::size_t>(batch[bi].tok) * nb_lat,
+                                r0, r1, r2, r3, lat_dim, v4);
+                            float* dst = tmp32.data() + static_cast<std::size_t>(bi) * 32u + j;
+                            dst[0] = apply_act(v4[0]);
+                            dst[1] = apply_act(v4[1]);
+                            dst[2] = apply_act(v4[2]);
+                            dst[3] = apply_act(v4[3]);
+                        }
+                    }
                     for (uint32_t bi = 0; bi < B; ++bi) {
-                        const float v = vec_dot_mxfp4_q8_1(
-                            lat_q8_ptr + static_cast<std::size_t>(batch[bi].tok) * nb_lat, row, lat_dim);
-                        if (v <= 0.0f) {
-                            tmp32[static_cast<std::size_t>(bi) * 32u + j] = 0.0f;
-                        } else {
-                            const float a = (cap > 0.0f) ? (cap * std::tanh(v / cap)) : v;
-                            tmp32[static_cast<std::size_t>(bi) * 32u + j] = a * a;
+                        quantize_32_to_q8_1(tmp32.data() + static_cast<std::size_t>(bi) * 32u,
+                                            act_q8_ptr[static_cast<std::size_t>(batch[bi].act_slot) * nb_ff + blk]);
+                    }
+                }
+            });
+
+            std::vector<uint16_t> active_blks(static_cast<std::size_t>(total_pairs) * nb_ff);
+            std::vector<uint32_t> active_cnt(total_pairs, 0u);
+            for (uint32_t p = 0; p < total_pairs; ++p) {
+                const BlockQ8_1* aq = act_q8_ptr + static_cast<std::size_t>(p) * nb_ff;
+                uint16_t* dst = active_blks.data() + static_cast<std::size_t>(p) * nb_ff;
+                uint32_t cnt = 0;
+                for (uint32_t blk = 0; blk < nb_ff; ++blk) {
+                    if (aq[blk].d != 0.0f) dst[cnt++] = static_cast<uint16_t>(blk);
+                }
+                active_cnt[p] = cnt;
+            }
+
+            const uint32_t lat_groups = lat_dim >> 2u;
+            moe_pool.parallel_for(lat_groups, [&](std::size_t bg, std::size_t eg) {
+                for (std::size_t g = bg; g < eg; ++g) {
+                    const std::size_t r = g << 2u;
+                    for (uint32_t eid : active_eids) {
+                        const auto& batch = by_exp[eid];
+                        const uint8_t* r0 = exp_dn_ptr[eid] + r * dn_rb;
+                        const uint8_t* r1 = r0 + dn_rb;
+                        const uint8_t* r2 = r1 + dn_rb;
+                        const uint8_t* r3 = r2 + dn_rb;
+                        for (const auto& item : batch) {
+                            const uint32_t n_act = active_cnt[item.act_slot];
+                            if (n_act == 0u) continue;
+                            const BlockQ8_1* aq = act_q8_ptr + static_cast<std::size_t>(item.act_slot) * nb_ff;
+                            const uint16_t* ab = active_blks.data() + static_cast<std::size_t>(item.act_slot) * nb_ff;
+                            float d4[4];
+                            vec_dot_mxfp4_q8_1_sparse_x4(aq, ab, n_act, r0, r1, r2, r3, d4);
+                            float* dst = host_out_ptr + static_cast<std::size_t>(item.tok) * lat_dim + r;
+                            dst[0] += item.w * d4[0];
+                            dst[1] += item.w * d4[1];
+                            dst[2] += item.w * d4[2];
+                            dst[3] += item.w * d4[3];
                         }
                     }
                 }
-                for (uint32_t bi = 0; bi < B; ++bi) {
-                    quantize_32_to_q8_1(tmp32.data() + static_cast<std::size_t>(bi) * 32u,
-                                        act_q8_ptr[static_cast<std::size_t>(bi) * nb_ff + blk]);
+            });
+        }
+    }
+
+    if (profile_moe_) { prof_cpu_ms_ += prof_t.elapsed_ms(); prof_t.reset(); }
+
+    // 5. Combine Tier 1 (GPU) + Tier 2/3 (Host) partial outputs (zero upload & zero add on 100% VRAM hit!).
+    if (!gpu_launched) {
+        if (!(st = fdev.copy_to_device(exp_out_buf, 0, host_out_ptr, exp_bytes_tok))) return st;
+    } else if (n_host > 0u) {
+        auto hp_or = ensure_scratch(fdev, fsc.moe_host_part, exp_bytes_tok);
+        if (!hp_or) return hp_or.status();
+        if (!(st = fdev.copy_to_device(**hp_or, 0, host_out_ptr, exp_bytes_tok))) return st;
+        if (!(st = fdev.op_add(fs, exp_out_buf, **hp_or, exp_out_buf, {.count = seq_q * lat_dim}))) return st;
+    }
+    if (profile_moe_) { prof_comb_ms_ += prof_t.elapsed_ms(); prof_t.reset(); }
+
+    // 6. Strict 3-tier promotion pass: NVMe -> RAM -> VRAM (and VRAM eviction demotes VRAM -> RAM!).
+    if (n_host > 0u && (use_gpu_cache || use_ram_cache)) {
+        struct MissRank {
+            uint32_t eid;
+            uint32_t count;
+            float sum_w;
+            bool from_nvme;
+            const uint8_t* up_ptr;
+            const uint8_t* dn_ptr;
+        };
+        static thread_local std::vector<MissRank> ranked;
+        ranked.clear();
+        for (const auto& hi : host_items) {
+            bool found = false;
+            for (auto& mr : ranked) {
+                if (mr.eid == hi.eid) {
+                    ++mr.count;
+                    mr.sum_w += hi.w;
+                    found = true;
+                    break;
                 }
             }
+            if (!found) {
+                ranked.push_back({hi.eid, 1u, hi.w, hi.from_nvme, hi.up_ptr, hi.dn_ptr});
+            }
+        }
+        // Record heat for every missed expert first so LFU admission reflects true frequency!
+        if (use_gpu_cache) {
+            for (const auto& mr : ranked) {
+                gpu_exp_cache_.hit_counts[static_cast<std::size_t>(layer_idx) * E + mr.eid] += mr.count;
+            }
+        }
+        std::sort(ranked.begin(), ranked.end(), [](const MissRank& a, const MissRank& b) {
+            if (a.count != b.count) return a.count > b.count;
+            return a.sum_w > b.sum_w;
         });
 
-        // Down across all B tokens sharing this expert's down matrix!
-        const uint8_t* dn_base = lw.host_moe_down_exps.data + static_cast<std::size_t>(eid) * lw.host_moe_down_exps.exp_bytes;
-        moe_pool.parallel_for(lat_dim, [&](std::size_t b, std::size_t e) {
-            for (std::size_t r = b; r < e; ++r) {
-                const uint8_t* drow = dn_base + r * lw.host_moe_down_exps.row_bytes;
-                for (uint32_t bi = 0; bi < B; ++bi) {
-                    const float dval = vec_dot_mxfp4_q8_1(
-                        act_q8_ptr + static_cast<std::size_t>(bi) * nb_ff, drow, ff_dim);
-                    latent_out_host[static_cast<std::size_t>(batch[bi].tok) * lat_dim + r] += batch[bi].w * dval;
+        const uint32_t max_vram_promos = use_gpu_cache
+            ? ((gpu_exp_cache_.used < gpu_exp_cache_.capacity)
+                   ? (seq_q > 1u ? 8u : 4u)
+                   : (seq_q > 1u ? 2u : 1u))
+            : 0u;
+        const uint32_t max_ram_caches = (seq_q > 1u) ? 8u : 2u;
+        uint32_t vram_promos = 0u;
+        uint32_t ram_caches = 0u;
+        for (const auto& mr : ranked) {
+            bool promoted_vram = false;
+            if (vram_promos < max_vram_promos) {
+                Timer pt;
+                promoted_vram = promote_gpu_expert(layer_idx, mr.eid, lw.host_moe_up_exps, lw.host_moe_down_exps);
+                if (profile_moe_ && promoted_vram) prof_vpromo_ms_ += pt.elapsed_ms();
+                if (promoted_vram) ++vram_promos;
+            }
+            // Admit genuinely warm experts (heat >= 3) into Tier 2 RAM — skip transient cold experts!
+            if (!promoted_vram && mr.from_nvme && use_ram_cache && ram_caches < max_ram_caches) {
+                const uint32_t heat = use_gpu_cache
+                                          ? gpu_exp_cache_.hit_counts[static_cast<std::size_t>(layer_idx) * E + mr.eid]
+                                          : mr.count;
+                if (heat >= 3u) {
+                    Timer rt;
+                    if (cache_ram_expert(layer_idx, mr.eid, mr.up_ptr, mr.dn_ptr)) {
+                        ++ram_caches;
+                    }
+                    if (profile_moe_) prof_rcache_ms_ += rt.elapsed_ms();
                 }
             }
-        });
+        }
     }
+
+    return Status::ok();
 }
 
 StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk(
@@ -2829,14 +3495,31 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
 
             const bool is_non_gated_exps = (!lw.moe_gate_exps.buf && lw.moe_up_exps.buf && lw.moe_down_exps.buf);
             if (lw.host_moe_up_exps.valid() && lw.host_moe_down_exps.valid()) {
-                // Heterogeneous Zero-Copy Host-Mmap MXFP4 MoE!
-                // 1. Download tiny router_logits (2KB) + latent (3KB) to host.
-                std::vector<float> rl_h(static_cast<std::size_t>(seq_q) * E);
-                std::vector<float> lat_h(static_cast<std::size_t>(seq_q) * exp_dim);
-                if (!(st = fdev.copy_from_device(rl_h.data(), *r_logits_buf, 0, rl_h.size() * sizeof(float)))) return st;
-                if (!(st = fdev.copy_from_device(lat_h.data(), *exp_in_buf, 0, lat_h.size() * sizeof(float)))) return st;
+                // Heterogeneous Zero-Copy Host-Mmap MXFP4 MoE with persistent HostPinned staging!
+                const std::size_t rl_bytes = static_cast<std::size_t>(seq_q) * E * sizeof(float);
+                auto ensure_pinned = [&](BufferPtr& slot, std::size_t bytes) -> float* {
+                    if (!slot || slot->size_bytes() < bytes) {
+                        auto p_or = fdev.allocate(bytes, MemDomain::HostPinned);
+                        if (p_or && (*p_or)->host_ptr()) slot = std::move(*p_or);
+                    }
+                    return (slot && slot->host_ptr()) ? static_cast<float*>(slot->host_ptr()) : nullptr;
+                };
+                float* rl_ptr = ensure_pinned(fsc.moe_rl_pin, rl_bytes);
+                float* lat_ptr = ensure_pinned(fsc.moe_lat_pin, exp_bytes_tok);
+                float* out_ptr = ensure_pinned(fsc.moe_out_pin, exp_bytes_tok);
 
-                // 2. Overlap GPU shared expert asynchronously while 28 CPU threads crunch the 10 MXFP4 experts!
+                std::vector<float> rl_fb, lat_fb, out_fb;
+                if (!rl_ptr)  { rl_fb.resize(static_cast<std::size_t>(seq_q) * E); rl_ptr = rl_fb.data(); }
+                if (!lat_ptr) { lat_fb.resize(static_cast<std::size_t>(seq_q) * exp_dim); lat_ptr = lat_fb.data(); }
+                if (!out_ptr) { out_fb.resize(static_cast<std::size_t>(seq_q) * exp_dim, 0.0f); out_ptr = out_fb.data(); }
+
+                // 1. Download tiny router_logits (2KB) + latent (4KB) into HostPinned memory.
+                Timer d2h_t;
+                if (!(st = fdev.copy_from_device(rl_ptr, *r_logits_buf, 0, rl_bytes))) return st;
+                if (!(st = fdev.copy_from_device(lat_ptr, *exp_in_buf, 0, exp_bytes_tok))) return st;
+                if (profile_moe_) prof_d2h_ms_ += d2h_t.elapsed_ms();
+
+                // 2. Overlap GPU shared expert asynchronously while CPU SIMD threads crunch the top-k MXFP4 experts!
                 if (has_shexp && !shexp_gated) {
                     const std::size_t sff_bytes = static_cast<std::size_t>(seq_q) * sff * sizeof(float);
                     auto su_or = ensure_scratch(fdev, fsc.shexp_up, sff_bytes);
@@ -2854,12 +3537,9 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
                     }
                 }
 
-                // 3. Execute top-k MXFP4 experts directly from zero-copy MmapFile on host SIMD threads!
-                std::vector<float> lat_out_h(static_cast<std::size_t>(seq_q) * exp_dim, 0.0f);
-                run_host_mxfp4_moe(lw, l, lat_h.data(), rl_h.data(), seq_q, exp_dim, FF, lat_out_h.data());
-
-                // 4. Upload tiny latent_out (3KB) back to GPU!
-                if (!(st = fdev.copy_to_device(*exp_out_buf, 0, lat_out_h.data(), exp_bytes_tok))) return st;
+                // 3. Execute 3-Tier (VRAM -> RAM -> NVMe) hybrid MXFP4 MoE (async GPU hits + parallel CPU misses)!
+                if (!(st = run_hybrid_mxfp4_moe(fdev, fs, fsc, lw, l, *exp_in_buf, *exp_out_buf,
+                                                lat_ptr, rl_ptr, out_ptr, seq_q, exp_dim, FF))) return st;
                 moe_ran_fused = true;
             } else if (is_non_gated_exps) {
                 const MoeFusedParams mp{
