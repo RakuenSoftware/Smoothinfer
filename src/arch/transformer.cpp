@@ -616,6 +616,19 @@ void TransformerModel::reset_kv() noexcept {
     stats_.npu_dmabuf_shared_weights = shared_w;
 }
 
+StatusOr<PagedKVCache> TransformerModel::allocate_kv_cache(uint32_t max_seq_len) const {
+    const uint32_t cap = (max_seq_len > 0) ? max_seq_len : kv_cache_.max_seq_len();
+    PagedKVCache kv;
+    Status st = kv.init(cfg_, plan_, cap, kv_cache_.kv_dtype());
+    if (!st) return st;
+    return kv;
+}
+
+void TransformerModel::swap_kv_cache(PagedKVCache& other) noexcept {
+    std::swap(kv_cache_, other);
+    cached_prefix_tokens_.clear();
+}
+
 void TransformerModel::attach_lora(const std::string& name, std::shared_ptr<LoraAdapter> adapter) {
     loras_[name] = std::move(adapter);
 }

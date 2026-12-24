@@ -77,6 +77,8 @@ add_library(smoothinfer_core STATIC
   src/runtime/kld.cpp
   src/runtime/sampler.cpp
   src/runtime/scheduler.cpp
+  src/runtime/batch_scheduler.cpp
+  src/runtime/disagg.cpp
   src/runtime/speculative.cpp
   src/arch/transformer.cpp
   src/server/http.cpp
