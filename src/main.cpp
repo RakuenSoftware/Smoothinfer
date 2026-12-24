@@ -7,10 +7,13 @@
 #include <string>
 #include <vector>
 
+#include "arch/transformer.h"
 #include "comm/transfer.h"
 #include "core/log.h"
 #include "hal/probe.h"
 #include "hal/registry.h"
+#include "model/model_config.h"
+#include "plan/planner.h"
 #include "smoothinfer/config.h"
 #include "smoothinfer/hal.h"
 
@@ -44,16 +47,43 @@ void print_usage() {
         << "Smoothinfer " << SI_VERSION_STRING << " — Heterogeneous LLM Inference Engine\n\n"
         << "Usage:\n"
         << "  smoothinfer --devices [options]\n"
-        << "  smoothinfer --version\n"
-        << "  smoothinfer --help\n\n"
+        << "  smoothinfer --inspect <model.gguf | hf_dir> [options]\n"
+        << "  smoothinfer --model <model.gguf | hf_dir> --prompt <text> [options]\n"
+        << "  smoothinfer --version | --help\n\n"
         << "Options:\n"
         << "  --devices             Discover and display heterogeneous compute topology\n"
         << "  --json                Output device topology as JSON (with --devices)\n"
         << "  --no-probe            Skip live memory-bandwidth & GEMM calibration probes\n"
+        << "  --inspect <path>      Inspect GGUF/Safetensors model & heterogeneous placement\n"
+        << "  --model <path>        Load GGUF file or HuggingFace Safetensors directory\n"
+        << "  --prompt <text>       Prompt text for inference\n"
+        << "  --max-tokens <N>      Maximum tokens to generate (default: 64)\n"
+        << "  --max-seq-len <N>     Maximum KV cache sequence length (default: 2048)\n"
+        << "  --devices-use <list>  Comma-separated device IDs (e.g. vulkan:0,cpu:0)\n"
+        << "  --split <ratios>      Comma-separated split ratios (e.g. 0.6,0.4)\n"
+        << "  --temp <float>        Sampling temperature (0.0 = greedy, default: 0.0)\n"
+        << "  --top-k <N>           Top-k sampling cutoff (default: 40)\n"
+        << "  --top-p <float>       Nucleus top-p cutoff (default: 0.95)\n"
+        << "  --min-p <float>       Min-p cutoff (default: 0.05)\n"
         << "  --backends-dir <dir>  Additional search directory for libsi_*.so plugins\n"
         << "  --disable <backend>   Disable a backend by name (cpu, vulkan, xdna, ...)\n"
         << "  --allow-cpu-vulkan    Include software Vulkan devices (e.g. llvmpipe)\n"
         << "  -v, --verbose         Enable verbose debug logging\n";
+}
+
+std::vector<std::string> split_csv(const std::string& s) {
+    std::vector<std::string> out;
+    std::size_t start = 0;
+    while (start < s.size()) {
+        auto comma = s.find(',', start);
+        if (comma == std::string::npos) {
+            out.push_back(s.substr(start));
+            break;
+        }
+        out.push_back(s.substr(start, comma - start));
+        start = comma + 1;
+    }
+    return out;
 }
 
 void print_devices_json(const si::DeviceRegistry& reg) {
@@ -202,6 +232,14 @@ int main(int argc, char** argv) {
     bool show_devices = false;
     bool json_output = false;
     bool run_probe = true;
+    std::string inspect_path;
+    std::string model_path;
+    std::string prompt;
+    std::string devices_use_csv;
+    std::string split_csv_str;
+    uint32_t max_tokens = 64;
+    uint32_t max_seq_len = 2048;
+    si::SamplerConfig sampler_cfg{};
     si::EngineConfig config{};
 
     for (int i = 1; i < argc; ++i) {
@@ -229,6 +267,28 @@ int main(int argc, char** argv) {
             config.backend_search_dirs.push_back(argv[++i]);
         } else if (arg == "--disable" && i + 1 < argc) {
             config.disabled_backends.push_back(argv[++i]);
+        } else if (arg == "--inspect" && i + 1 < argc) {
+            inspect_path = argv[++i];
+        } else if (arg == "--model" && i + 1 < argc) {
+            model_path = argv[++i];
+        } else if (arg == "--prompt" && i + 1 < argc) {
+            prompt = argv[++i];
+        } else if (arg == "--devices-use" && i + 1 < argc) {
+            devices_use_csv = argv[++i];
+        } else if (arg == "--split" && i + 1 < argc) {
+            split_csv_str = argv[++i];
+        } else if (arg == "--max-tokens" && i + 1 < argc) {
+            max_tokens = static_cast<uint32_t>(std::stoul(argv[++i]));
+        } else if (arg == "--max-seq-len" && i + 1 < argc) {
+            max_seq_len = static_cast<uint32_t>(std::stoul(argv[++i]));
+        } else if (arg == "--temp" && i + 1 < argc) {
+            sampler_cfg.temperature = std::stof(argv[++i]);
+        } else if (arg == "--top-k" && i + 1 < argc) {
+            sampler_cfg.top_k = static_cast<uint32_t>(std::stoul(argv[++i]));
+        } else if (arg == "--top-p" && i + 1 < argc) {
+            sampler_cfg.top_p = std::stof(argv[++i]);
+        } else if (arg == "--min-p" && i + 1 < argc) {
+            sampler_cfg.min_p = std::stof(argv[++i]);
         } else {
             std::cerr << "Unknown option: " << arg << "\n";
             print_usage();
@@ -236,7 +296,7 @@ int main(int argc, char** argv) {
         }
     }
 
-    if (!show_devices) {
+    if (!show_devices && inspect_path.empty() && model_path.empty()) {
         print_usage();
         return 0;
     }
@@ -248,14 +308,115 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    if (run_probe) {
-        si::probe_all_devices(registry.devices(), config.probe);
+    if (show_devices) {
+        if (run_probe) {
+            si::probe_all_devices(registry.devices(), config.probe);
+        }
+        if (json_output) {
+            print_devices_json(registry);
+        } else {
+            print_devices_table(registry, run_probe);
+        }
+        if (inspect_path.empty() && model_path.empty()) return 0;
     }
 
-    if (json_output) {
-        print_devices_json(registry);
-    } else {
-        print_devices_table(registry, run_probe);
+    auto resolve_candidates_and_opts = [&](std::vector<si::Device*>& cands,
+                                           si::PlacementOptions& popts) -> bool {
+        if (!devices_use_csv.empty()) {
+            popts.preserve_device_order = true;
+            for (const auto& id : split_csv(devices_use_csv)) {
+                si::Device* d = registry.find_device(id);
+                if (!d) {
+                    std::cerr << "Requested device not found: " << id << "\n";
+                    return false;
+                }
+                cands.push_back(d);
+            }
+        } else {
+            cands = registry.devices();
+        }
+        if (!split_csv_str.empty()) {
+            popts.preserve_device_order = true;
+            for (const auto& rs : split_csv(split_csv_str)) {
+                popts.split_ratios.push_back(std::stod(rs));
+            }
+        }
+        return true;
+    };
+
+    const std::string target_path = !model_path.empty() ? model_path : inspect_path;
+    auto archive_or = si::load_model_archive(target_path);
+    if (!archive_or) {
+        std::cerr << "Failed to load model '" << target_path << "': "
+                  << archive_or.status().to_string() << "\n";
+        return 1;
     }
+    const auto& ar = **archive_or;
+    const auto& mc = ar.config;
+
+    std::vector<si::Device*> candidates;
+    si::PlacementOptions popts{};
+    if (!resolve_candidates_and_opts(candidates, popts)) return 1;
+
+    auto plan_or = si::PlacementPlanner::plan(mc, candidates, popts);
+    if (!plan_or) {
+        std::cerr << "Placement planning failed: " << plan_or.status().to_string() << "\n";
+        return 1;
+    }
+
+    if (!inspect_path.empty() || prompt.empty()) {
+        std::cout << "Model: " << (mc.name.empty() ? target_path : mc.name) << "\n"
+                  << "  Format: " << (ar.format == si::ModelFormat::Gguf ? "GGUF" : "Safetensors")
+                  << "  Arch: " << mc.arch << (mc.is_moe() ? " (MoE)" : " (Dense)") << "\n"
+                  << "  Layers: " << mc.num_layers << "  Hidden: " << mc.hidden_size
+                  << "  FFN: " << mc.intermediate_size
+                  << "  Heads: " << mc.num_heads << "/" << mc.num_kv_heads
+                  << " (hd=" << mc.head_dim << ")  Vocab: " << mc.vocab_size << "\n";
+        if (mc.is_moe()) {
+            std::cout << "  MoE: " << mc.num_experts << " experts, top-" << mc.num_experts_per_tok
+                      << ", moe_ffn=" << mc.moe_intermediate_size << "\n";
+        }
+        std::cout << "  Tensors: " << ar.tensors.size()
+                  << "  Total Weights: " << format_bytes_gib(ar.total_weight_bytes()) << "\n\n"
+                  << plan_or->summary();
+        if (model_path.empty() || prompt.empty()) return 0;
+    }
+
+    auto model_or = si::TransformerModel::load(ar, *plan_or, max_seq_len);
+    if (!model_or) {
+        std::cerr << "Model weight load failed: " << model_or.status().to_string() << "\n";
+        return 1;
+    }
+    auto& model = **model_or;
+    const auto prompt_ids = model.tokenizer().encode(prompt, ar.tokenizer.add_bos);
+    if (prompt_ids.empty()) {
+        std::cerr << "Tokenizer produced empty prompt token sequence\n";
+        return 1;
+    }
+
+    std::cout << plan_or->summary() << "\n" << prompt << std::flush;
+    auto gen_or = model.generate(prompt_ids, max_tokens, sampler_cfg, [&](int32_t tok) {
+        if (tok != mc.eos_token_id) {
+            std::cout << model.tokenizer().decode_token(tok) << std::flush;
+        }
+    });
+    std::cout << "\n";
+    if (!gen_or) {
+        std::cerr << "Generation failed: " << gen_or.status().to_string() << "\n";
+        return 1;
+    }
+
+    const auto& stats = model.stats();
+    const double prefill_tps = stats.prefill_ms > 0.0
+                                   ? (stats.prompt_tokens * 1000.0 / stats.prefill_ms)
+                                   : 0.0;
+    const double decode_tps = stats.decode_ms > 0.0
+                                  ? (stats.generated_tokens * 1000.0 / stats.decode_ms)
+                                  : 0.0;
+    std::cerr << "\n[stats] prompt=" << stats.prompt_tokens << " tok (" << std::fixed
+              << std::setprecision(1) << prefill_tps << " tok/s), generated="
+              << stats.generated_tokens << " tok (" << decode_tps << " tok/s), "
+              << "cross_dev_xfers=" << stats.cross_device_transfers
+              << " (" << stats.cross_device_bytes << " B)\n";
     return 0;
 }

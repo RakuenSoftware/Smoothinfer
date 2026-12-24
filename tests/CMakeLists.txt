@@ -14,10 +14,12 @@ function(si_add_test TARGET_NAME SRC_FILE)
   )
 endfunction()
 
-si_add_test(test_hal           test_hal.cpp)
-si_add_test(test_cpu_ops       test_cpu_ops.cpp)
-si_add_test(test_vulkan_parity test_vulkan_parity.cpp)
-si_add_test(test_xdna_dmabuf   test_xdna_dmabuf.cpp)
+si_add_test(test_hal               test_hal.cpp)
+si_add_test(test_cpu_ops           test_cpu_ops.cpp)
+si_add_test(test_vulkan_parity     test_vulkan_parity.cpp)
+si_add_test(test_xdna_dmabuf       test_xdna_dmabuf.cpp)
+si_add_test(test_loaders           test_loaders.cpp)
+si_add_test(test_hetero_transformer test_hetero_transformer.cpp)
 
 add_test(NAME test_cli_devices
   COMMAND $<TARGET_FILE:smoothinfer> --devices --no-probe

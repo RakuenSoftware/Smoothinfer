@@ -1,0 +1,67 @@
+#version 450
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer BufTable { uint Table[]; };
+layout(set = 0, binding = 1) readonly buffer BufIds { int Ids[]; };
+layout(set = 0, binding = 2) writeonly buffer BufOut { float Out[]; };
+
+// weight_dtype: 0 = F32, 1 = F16, 2 = BF16, 3 = Q8_0, 4 = Q4_0
+layout(push_constant) uniform Push {
+    uint tokens;
+    uint hidden_dim;
+    uint vocab_size;
+    uint weight_dtype;
+} pc;
+
+uint read_u8(uint byte_off) {
+    uint w = Table[byte_off >> 2u];
+    return (w >> ((byte_off & 3u) * 8u)) & 0xFFu;
+}
+
+uint read_u16(uint byte_off) {
+    return read_u8(byte_off) | (read_u8(byte_off + 1u) << 8u);
+}
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    uint total = pc.tokens * pc.hidden_dim;
+    if (idx >= total) return;
+
+    uint t = idx / pc.hidden_dim;
+    uint d = idx % pc.hidden_dim;
+    int tid = Ids[t];
+    if (tid < 0 || uint(tid) >= pc.vocab_size) {
+        Out[idx] = 0.0;
+        return;
+    }
+
+    uint utid = uint(tid);
+    float val = 0.0;
+    if (pc.weight_dtype == 0u) {
+        val = uintBitsToFloat(Table[utid * pc.hidden_dim + d]);
+    } else if (pc.weight_dtype == 1u) {
+        uint boff = (utid * pc.hidden_dim + d) * 2u;
+        val = unpackHalf2x16(read_u16(boff)).x;
+    } else if (pc.weight_dtype == 2u) {
+        uint boff = (utid * pc.hidden_dim + d) * 2u;
+        val = uintBitsToFloat(read_u16(boff) << 16u);
+    } else if (pc.weight_dtype == 3u) {
+        uint nb = pc.hidden_dim / 32u;
+        uint blk = d / 32u;
+        uint j = d % 32u;
+        uint boff = (utid * nb + blk) * 34u;
+        float sc = unpackHalf2x16(read_u16(boff)).x;
+        int q = int(read_u8(boff + 2u + j) << 24u) >> 24;
+        val = float(q) * sc;
+    } else if (pc.weight_dtype == 4u) {
+        uint nb = pc.hidden_dim / 32u;
+        uint blk = d / 32u;
+        uint j = d % 32u;
+        uint boff = (utid * nb + blk) * 18u;
+        float sc = unpackHalf2x16(read_u16(boff)).x;
+        uint packed = read_u8(boff + 2u + (j & 15u));
+        int q = (j < 16u) ? (int(packed & 0xFu) - 8) : (int(packed >> 4u) - 8);
+        val = float(q) * sc;
+    }
+    Out[idx] = val;
+}

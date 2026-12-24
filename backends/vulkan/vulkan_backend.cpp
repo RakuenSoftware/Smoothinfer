@@ -19,9 +19,12 @@
 // Embedded SPIR-V shaders generated at build time by glslc + EmbedSpirv.cmake.
 #include "add_spv.hpp"
 #include "attention_spv.hpp"
+#include "embedding_spv.hpp"
+#include "gemm_quant_spv.hpp"
 #include "gemm_spv.hpp"
 #include "rmsnorm_spv.hpp"
 #include "rope_spv.hpp"
+#include "scale_bias_add_spv.hpp"
 #include "silu_mul_spv.hpp"
 #include "softmax_spv.hpp"
 
@@ -155,7 +158,10 @@ public:
             destroy_pipeline(pipe_softmax_);
             destroy_pipeline(pipe_rope_);
             destroy_pipeline(pipe_gemm_);
+            destroy_pipeline(pipe_gemm_quant_);
             destroy_pipeline(pipe_attention_);
+            destroy_pipeline(pipe_embedding_);
+            destroy_pipeline(pipe_scale_bias_add_);
             if (fence_ != VK_NULL_HANDLE) vkDestroyFence(device_, fence_, nullptr);
             if (desc_pool_ != VK_NULL_HANDLE) vkDestroyDescriptorPool(device_, desc_pool_, nullptr);
             if (cmd_pool_ != VK_NULL_HANDLE) vkDestroyCommandPool(device_, cmd_pool_, nullptr);
@@ -293,7 +299,10 @@ public:
         if (!(st = create_pipeline(spirv::softmax_spv, spirv::softmax_spv_words, 2, 8, pipe_softmax_))) return st;
         if (!(st = create_pipeline(spirv::rope_spv, spirv::rope_spv_words, 2, 24, pipe_rope_))) return st;
         if (!(st = create_pipeline(spirv::gemm_spv, spirv::gemm_spv_words, 3, 24, pipe_gemm_))) return st;
+        if (!(st = create_pipeline(spirv::gemm_quant_spv, spirv::gemm_quant_spv_words, 3, 24, pipe_gemm_quant_))) return st;
         if (!(st = create_pipeline(spirv::attention_spv, spirv::attention_spv_words, 4, 32, pipe_attention_))) return st;
+        if (!(st = create_pipeline(spirv::embedding_spv, spirv::embedding_spv_words, 3, 16, pipe_embedding_))) return st;
+        if (!(st = create_pipeline(spirv::scale_bias_add_spv, spirv::scale_bias_add_spv_words, 2, 16, pipe_scale_bias_add_))) return st;
 
         // Populate DeviceInfo.
         info_.id = "vulkan:" + std::to_string(index_);
@@ -330,8 +339,9 @@ public:
         info_.unified_memory = (info_.kind == DeviceKind::IntegratedGpu || info_.kind == DeviceKind::Cpu);
         info_.supports_dmabuf = supports_dmabuf_;
         info_.coherent_host_group_id = info_.unified_memory ? 1u : 0u;
-        info_.supported_ops = OpBit::CoreM0;
-        info_.supported_quants = QuantBit::F32 | QuantBit::F16;
+        info_.supported_ops = OpBit::CoreM0 | OpBit::MoeRoute;
+        info_.supported_quants = QuantBit::F32 | QuantBit::F16 | QuantBit::BF16 |
+                                 QuantBit::Q8_0 | QuantBit::Q4_0;
 
         char extra[640];
         std::snprintf(extra, sizeof(extra), "vk=%u.%u.%u driver=%s (%s) dmabuf=%s",
@@ -351,6 +361,7 @@ public:
 
     StatusOr<BufferPtr> allocate(std::size_t bytes, MemDomain domain) override {
         if (bytes == 0) bytes = 64;
+        const std::size_t vk_alloc_size = ((bytes + 3) / 4) * 4;
         const bool want_dmabuf = (domain == MemDomain::DmaBuf);
         if (want_dmabuf && !supports_dmabuf_) {
             return Status::unimplemented(info_.id + " does not support VK_EXT_external_memory_dma_buf");
@@ -363,7 +374,7 @@ public:
         VkBufferCreateInfo bci{};
         bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
         bci.pNext = want_dmabuf ? &ext_buf_info : nullptr;
-        bci.size = bytes;
+        bci.size = vk_alloc_size;
         bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
                     VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
                     VK_BUFFER_USAGE_TRANSFER_DST_BIT;
@@ -643,23 +654,87 @@ public:
         return dispatch_compute(pipe_rope_, {&x, &y}, &pc, sizeof(pc), gx, 1, 1);
     }
 
+    static uint32_t shader_dtype_code(DType dt) noexcept {
+        switch (dt) {
+            case DType::F32:  return 0u;
+            case DType::F16:  return 1u;
+            case DType::BF16: return 2u;
+            case DType::Q8_0: return 3u;
+            case DType::Q4_0: return 4u;
+            default:          return 0xFFFFFFFFu;
+        }
+    }
+
     Status op_gemm(Stream&, const Buffer& a, const Buffer& b, Buffer& c,
                    const GemmParams& p) override {
         if (p.dtype != DType::F32) {
-            return Status::unimplemented("vulkan op_gemm currently supports F32");
+            return Status::unimplemented("vulkan op_gemm requires F32 activations");
         }
         if (p.M == 0 || p.N == 0 || p.K == 0) return Status::ok();
+        if (p.b_dtype == DType::F32) {
+            struct Push {
+                uint32_t M;
+                uint32_t N;
+                uint32_t K;
+                uint32_t trans_b;
+                float alpha;
+                float beta;
+            } pc{p.M, p.N, p.K, p.trans_b ? 1u : 0u, p.alpha, p.beta};
+            const uint32_t gx = (p.N + 15u) / 16u;
+            const uint32_t gy = (p.M + 15u) / 16u;
+            return dispatch_compute(pipe_gemm_, {&a, &b, &c}, &pc, sizeof(pc), gx, gy, 1);
+        }
+        if (!p.trans_b) {
+            return Status::invalid_argument("vulkan quantized op_gemm requires trans_b=true");
+        }
+        const uint32_t dt_code = shader_dtype_code(p.b_dtype);
+        if (dt_code == 0xFFFFFFFFu) {
+            return Status::unimplemented(std::string("vulkan op_gemm unsupported b_dtype: ") + dtype_name(p.b_dtype));
+        }
         struct Push {
             uint32_t M;
             uint32_t N;
             uint32_t K;
-            uint32_t trans_b;
+            uint32_t b_dtype;
             float alpha;
             float beta;
-        } pc{p.M, p.N, p.K, p.trans_b ? 1u : 0u, p.alpha, p.beta};
-        const uint32_t gx = (p.N + 15u) / 16u;
-        const uint32_t gy = (p.M + 15u) / 16u;
-        return dispatch_compute(pipe_gemm_, {&a, &b, &c}, &pc, sizeof(pc), gx, gy, 1);
+        } pc{p.M, p.N, p.K, dt_code, p.alpha, p.beta};
+        return dispatch_compute(pipe_gemm_quant_, {&a, &b, &c}, &pc, sizeof(pc), p.N, p.M, 1);
+    }
+
+    Status op_embedding(Stream&, const Buffer& table, const Buffer& token_ids,
+                        Buffer& out, const EmbeddingParams& p) override {
+        if (p.tokens == 0 || p.hidden_dim == 0) return Status::ok();
+        const uint32_t dt_code = shader_dtype_code(p.weight_dtype);
+        if (dt_code == 0xFFFFFFFFu) {
+            return Status::unimplemented(std::string("vulkan op_embedding unsupported dtype: ") + dtype_name(p.weight_dtype));
+        }
+        struct Push {
+            uint32_t tokens;
+            uint32_t hidden_dim;
+            uint32_t vocab_size;
+            uint32_t weight_dtype;
+        } pc{p.tokens, p.hidden_dim, p.vocab_size, dt_code};
+        const uint32_t total = p.tokens * p.hidden_dim;
+        const uint32_t gx = (total + 255u) / 256u;
+        return dispatch_compute(pipe_embedding_, {&table, &token_ids, &out}, &pc, sizeof(pc), gx, 1, 1);
+    }
+
+    Status op_scale_add(Stream&, const Buffer& x, Buffer& y,
+                        const ScaleAddParams& p) override {
+        if (p.count == 0) return Status::ok();
+        struct Push { uint32_t count; uint32_t cols; float scale; uint32_t mode; } pc{p.count, 0u, p.scale, 0u};
+        const uint32_t gx = (p.count + 255u) / 256u;
+        return dispatch_compute(pipe_scale_bias_add_, {&x, &y}, &pc, sizeof(pc), gx, 1, 1);
+    }
+
+    Status op_bias_add(Stream&, const Buffer& bias, Buffer& y,
+                       const BiasAddParams& p) override {
+        const uint32_t total = p.rows * p.cols;
+        if (total == 0) return Status::ok();
+        struct Push { uint32_t count; uint32_t cols; float scale; uint32_t mode; } pc{total, p.cols, 1.0f, 1u};
+        const uint32_t gx = (total + 255u) / 256u;
+        return dispatch_compute(pipe_scale_bias_add_, {&bias, &y}, &pc, sizeof(pc), gx, 1, 1);
     }
 
     Status op_attention(Stream&, const Buffer& q, const Buffer& k, const Buffer& v,
@@ -904,7 +979,10 @@ private:
     PipelineBundle pipe_softmax_{};
     PipelineBundle pipe_rope_{};
     PipelineBundle pipe_gemm_{};
+    PipelineBundle pipe_gemm_quant_{};
     PipelineBundle pipe_attention_{};
+    PipelineBundle pipe_embedding_{};
+    PipelineBundle pipe_scale_bias_add_{};
 
     DeviceInfo info_{};
     VulkanStream stream_;

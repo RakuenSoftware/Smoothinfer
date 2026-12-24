@@ -49,4 +49,17 @@ void attention_f32(ThreadPool& pool, SimdLevel simd,
 void add_f32(ThreadPool& pool, SimdLevel simd,
              const float* a, const float* b, float* y, const AddParams& p);
 
+void gemm_quant_f32(ThreadPool& pool, SimdLevel simd,
+                    const float* a, const void* b, float* c, const GemmParams& p);
+
+void embedding_f32(ThreadPool& pool,
+                   const void* table, const int32_t* token_ids, float* out,
+                   const EmbeddingParams& p);
+
+void scale_add_f32(ThreadPool& pool,
+                   const float* x, float* y, const ScaleAddParams& p);
+
+void bias_add_f32(ThreadPool& pool,
+                  const float* bias, float* y, const BiasAddParams& p);
+
 } // namespace si::cpu
