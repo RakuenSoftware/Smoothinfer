@@ -43,8 +43,12 @@ void softmax_f32(ThreadPool& pool, SimdLevel simd,
                  const float* x, float* y, const SoftmaxParams& p);
 
 void attention_f32(ThreadPool& pool, SimdLevel simd,
-                   const float* q, const float* k, const float* v, float* out,
+                   const float* q, const void* k, const void* v, float* out,
                    const AttentionParams& p);
+
+void qk_norm_rope_f32(ThreadPool& pool, SimdLevel simd,
+                      float* q, float* k, const float* q_norm_w, const float* k_norm_w,
+                      const QkNormRopeParams& p);
 
 void add_f32(ThreadPool& pool, SimdLevel simd,
              const float* a, const float* b, float* y, const AddParams& p);

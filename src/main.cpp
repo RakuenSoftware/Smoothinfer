@@ -16,6 +16,7 @@
 #include "hal/registry.h"
 #include "model/model_config.h"
 #include "plan/planner.h"
+#include "runtime/kv_quant.h"
 #include "runtime/scheduler.h"
 #include "runtime/speculative.h"
 #include "server/api.h"
@@ -82,6 +83,7 @@ void print_usage() {
         << "  --prompt <text>       Prompt text for CLI inference\n"
         << "  --max-tokens <N>      Maximum tokens to generate (default: 64)\n"
         << "  --max-seq-len <N>     Maximum KV cache sequence length (default: 2048)\n"
+        << "  --kv-dtype <fmt>      KV cache quantization: f32, f16, i8, i4r (default: f32)\n"
         << "  --devices-use <list>  Comma-separated device IDs (e.g. vulkan:0,cpu:0)\n"
         << "  --split <ratios>      Comma-separated split ratios (e.g. 0.6,0.4)\n"
         << "  --tp                  Use Weighted Heterogeneous Tensor Parallelism (Hetero-TP)\n"
@@ -281,6 +283,7 @@ int main(int argc, char** argv) {
     uint32_t npu_prefill_thresh = 4;
     uint32_t max_tokens = 64;
     uint32_t max_seq_len = 2048;
+    si::KVDType kv_dtype = si::KVDType::F32;
     si::SamplerConfig sampler_cfg{};
     si::EngineConfig config{};
 
@@ -351,6 +354,12 @@ int main(int argc, char** argv) {
             max_tokens = static_cast<uint32_t>(std::stoul(argv[++i]));
         } else if (arg == "--max-seq-len" && i + 1 < argc) {
             max_seq_len = static_cast<uint32_t>(std::stoul(argv[++i]));
+        } else if (arg == "--kv-dtype" && i + 1 < argc) {
+            const std::string kv_s = argv[++i];
+            if (!si::parse_kv_dtype(kv_s, kv_dtype)) {
+                std::cerr << "Invalid --kv-dtype '" << kv_s << "' (expected f32, f16, i8, or i4r)\n";
+                return 2;
+            }
         } else if (arg == "--temp" && i + 1 < argc) {
             sampler_cfg.temperature = std::stof(argv[++i]);
         } else if (arg == "--top-k" && i + 1 < argc) {
@@ -446,7 +455,7 @@ int main(int argc, char** argv) {
         if (!dplan_or) return dplan_or.status();
         std::cout << "Loaded draft model '" << draft_model_path << "' (k=" << draft_k << ")\n"
                   << dplan_or->summary();
-        return si::TransformerModel::load(**dar_or, *dplan_or, max_seq_len);
+        return si::TransformerModel::load(**dar_or, *dplan_or, max_seq_len, kv_dtype);
     };
 
     if (serve_mode) {
@@ -466,7 +475,7 @@ int main(int argc, char** argv) {
                 std::cerr << "Placement planning failed: " << plan_or.status().to_string() << "\n";
                 return 1;
             }
-            auto m_or = si::TransformerModel::load(**ar_or, *plan_or, max_seq_len);
+            auto m_or = si::TransformerModel::load(**ar_or, *plan_or, max_seq_len, kv_dtype);
             if (!m_or) {
                 std::cerr << "Model load failed: " << m_or.status().to_string() << "\n";
                 return 1;
@@ -575,7 +584,7 @@ int main(int argc, char** argv) {
         if (model_path.empty() || prompt.empty()) return 0;
     }
 
-    auto model_or = si::TransformerModel::load(ar, *plan_or, max_seq_len);
+    auto model_or = si::TransformerModel::load(ar, *plan_or, max_seq_len, kv_dtype);
     if (!model_or) {
         std::cerr << "Model weight load failed: " << model_or.status().to_string() << "\n";
         return 1;

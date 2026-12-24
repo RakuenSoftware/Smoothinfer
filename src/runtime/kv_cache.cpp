@@ -4,10 +4,13 @@
 #include <cstring>
 
 #include "comm/transfer.h"
+#include "runtime/kv_quant.h"
 
 namespace si {
 
-Status PagedKVCache::init(const ModelConfig& cfg, const PlacementPlan& plan, uint32_t max_seq_len) {
+Status PagedKVCache::init(const ModelConfig& cfg, const PlacementPlan& plan, uint32_t max_seq_len,
+                          KVDType kv_dtype) {
+    kv_dtype_ = kv_dtype;
     n_kv_heads_ = cfg.num_kv_heads;
     head_dim_ = cfg.head_dim;
     max_seq_len_ = std::max<uint32_t>(kBlockSize, max_seq_len);
@@ -15,15 +18,15 @@ Status PagedKVCache::init(const ModelConfig& cfg, const PlacementPlan& plan, uin
     current_len_ = 0;
     block_table_.clear();
 
+    const std::size_t head_stride = kv_head_stride_bytes(kv_dtype_, head_dim_);
     layers_.resize(cfg.num_layers);
     for (uint32_t l = 0; l < cfg.num_layers; ++l) {
         const auto& lp = plan.layers[l];
         if (!lp.tp_shards.empty()) {
             layers_[l].shards.reserve(lp.tp_shards.size());
             for (const auto& sh : lp.tp_shards) {
-                const std::size_t elems =
-                    static_cast<std::size_t>(max_blocks_) * kBlockSize * sh.kv_head_count * head_dim_;
-                const std::size_t bytes = elems * sizeof(float);
+                const std::size_t bytes =
+                    static_cast<std::size_t>(max_blocks_) * kBlockSize * sh.kv_head_count * head_stride;
                 auto k_or = sh.device->allocate(bytes, MemDomain::DeviceLocal);
                 if (!k_or) return k_or.status();
                 auto v_or = sh.device->allocate(bytes, MemDomain::DeviceLocal);
@@ -40,9 +43,8 @@ Status PagedKVCache::init(const ModelConfig& cfg, const PlacementPlan& plan, uin
             if (!dev) {
                 return Status::invalid_argument("Null attn_device in PlacementPlan at layer " + std::to_string(l));
             }
-            const std::size_t elems =
-                static_cast<std::size_t>(max_blocks_) * kBlockSize * n_kv_heads_ * head_dim_;
-            const std::size_t bytes = elems * sizeof(float);
+            const std::size_t bytes =
+                static_cast<std::size_t>(max_blocks_) * kBlockSize * n_kv_heads_ * head_stride;
             auto k_or = dev->allocate(bytes, MemDomain::DeviceLocal);
             if (!k_or) return k_or.status();
             auto v_or = dev->allocate(bytes, MemDomain::DeviceLocal);
@@ -105,6 +107,48 @@ Status PagedKVCache::append(uint32_t layer, uint32_t pos_offset, uint32_t seq_q,
     if (!st) return st;
 
     auto& lk = layers_[layer].shards[shard_idx];
+    const std::size_t head_stride = kv_head_stride_bytes(kv_dtype_, head_dim_);
+    const std::size_t dst_token_bytes = static_cast<std::size_t>(lk.n_kv_heads) * head_stride;
+
+    if (kv_dtype_ != KVDType::F32) {
+        const std::size_t total_heads = static_cast<std::size_t>(seq_q) * lk.n_kv_heads;
+        const std::size_t src_bytes = total_heads * head_dim_ * sizeof(float);
+        std::vector<float> k_f32(total_heads * head_dim_);
+        std::vector<float> v_f32(total_heads * head_dim_);
+        st = k_new.device().copy_from_device(k_f32.data(), k_new, 0, src_bytes);
+        if (!st) return st;
+        st = v_new.device().copy_from_device(v_f32.data(), v_new, 0, src_bytes);
+        if (!st) return st;
+
+        std::vector<uint8_t> k_enc(total_heads * head_stride);
+        std::vector<uint8_t> v_enc(total_heads * head_stride);
+        kv_encode_heads(kv_dtype_, k_f32.data(), k_enc.data(), static_cast<uint32_t>(total_heads), head_dim_);
+        kv_encode_heads(kv_dtype_, v_f32.data(), v_enc.data(), static_cast<uint32_t>(total_heads), head_dim_);
+
+        uint32_t t = 0;
+        while (t < seq_q) {
+            const uint32_t pos = pos_offset + t;
+            const uint32_t log_blk = pos / kBlockSize;
+            const uint32_t blk_off = pos % kBlockSize;
+            uint32_t phys_blk = 0;
+            {
+                std::lock_guard<std::mutex> lock(block_mu_);
+                phys_blk = block_table_[log_blk];
+            }
+            const uint32_t run = std::min(seq_q - t, kBlockSize - blk_off);
+            const std::size_t dst_byte =
+                (static_cast<std::size_t>(phys_blk) * kBlockSize + blk_off) * dst_token_bytes;
+            const std::size_t src_byte = static_cast<std::size_t>(t) * dst_token_bytes;
+            const std::size_t chunk_bytes = static_cast<std::size_t>(run) * dst_token_bytes;
+            st = lk.device->copy_to_device(*lk.k_pool, dst_byte, k_enc.data() + src_byte, chunk_bytes);
+            if (!st) return st;
+            st = lk.device->copy_to_device(*lk.v_pool, dst_byte, v_enc.data() + src_byte, chunk_bytes);
+            if (!st) return st;
+            t += run;
+        }
+        return Status::ok();
+    }
+
     const std::size_t token_bytes = static_cast<std::size_t>(lk.n_kv_heads) * head_dim_ * sizeof(float);
 
     // Copy each token into its mapped physical block slot (coalesced when contiguous).

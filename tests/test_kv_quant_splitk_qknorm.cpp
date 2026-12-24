@@ -1,0 +1,229 @@
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <vector>
+
+#include "hal/registry.h"
+#include "model/model_config.h"
+#include "plan/planner.h"
+#include "runtime/kv_cache.h"
+#include "runtime/kv_quant.h"
+#include "smoothinfer/hal.h"
+
+namespace {
+
+int g_fail = 0;
+
+void check(bool cond, const char* msg) {
+    if (!cond) {
+        std::fprintf(stderr, "[FAIL] %s\n", msg);
+        ++g_fail;
+    }
+}
+
+float max_abs_diff(const std::vector<float>& a, const std::vector<float>& b) {
+    float md = 0.0f;
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        md = std::max(md, std::fabs(a[i] - b[i]));
+    }
+    return md;
+}
+
+} // namespace
+
+int main() {
+    // 1. Verify FWHT rotate -> unrotate exact invertibility for head_dim = 64, 128, 256.
+    for (uint32_t hd : {64u, 128u, 256u}) {
+        std::vector<float> x(hd);
+        for (uint32_t i = 0; i < hd; ++i) x[i] = std::sin(static_cast<float>(i) * 0.37f) * 2.5f;
+        std::vector<float> y = x;
+        si::kv_fwht_rotate(y.data(), hd);
+        si::kv_fwht_unrotate(y.data(), hd);
+        const float err = max_abs_diff(x, y);
+        std::printf("  [FWHT] hd=%u roundtrip_err=%.7f\n", hd, err);
+        check(err < 1e-5f, "FWHT exact invertibility");
+    }
+
+    si::DeviceRegistry reg;
+    check(reg.discover().is_ok(), "DeviceRegistry::discover");
+    si::Device* cpu = reg.find_device("cpu:0");
+    si::Device* vk = reg.find_device("vulkan:0");
+    check(cpu != nullptr, "cpu:0 present");
+
+    // 2. Verify PagedKVCache memory savings across F32 / F16 / I8 / I4R.
+    si::ModelConfig cfg{};
+    cfg.num_layers = 2;
+    cfg.num_heads = 8;
+    cfg.num_kv_heads = 2;
+    cfg.head_dim = 128;
+    cfg.hidden_size = 1024;
+    cfg.intermediate_size = 2048;
+    cfg.vocab_size = 1024;
+    auto plan_or = si::PlacementPlanner::plan(cfg, {cpu});
+    check(static_cast<bool>(plan_or), "PlacementPlanner::plan");
+
+    uint64_t bytes_f32 = 0, bytes_f16 = 0, bytes_i8 = 0, bytes_i4r = 0;
+    {
+        si::PagedKVCache kv;
+        check(kv.init(cfg, *plan_or, 256, si::KVDType::F32).is_ok(), "kv init f32");
+        bytes_f32 = kv.total_kv_bytes();
+    }
+    {
+        si::PagedKVCache kv;
+        check(kv.init(cfg, *plan_or, 256, si::KVDType::F16).is_ok(), "kv init f16");
+        bytes_f16 = kv.total_kv_bytes();
+    }
+    {
+        si::PagedKVCache kv;
+        check(kv.init(cfg, *plan_or, 256, si::KVDType::I8).is_ok(), "kv init i8");
+        bytes_i8 = kv.total_kv_bytes();
+    }
+    {
+        si::PagedKVCache kv;
+        check(kv.init(cfg, *plan_or, 256, si::KVDType::I4R).is_ok(), "kv init i4r");
+        bytes_i4r = kv.total_kv_bytes();
+    }
+    std::printf("  [KV bytes] f32=%llu f16=%llu (%.2fx) i8=%llu (%.2fx) i4r=%llu (%.2fx)\n",
+                static_cast<unsigned long long>(bytes_f32),
+                static_cast<unsigned long long>(bytes_f16), static_cast<double>(bytes_f32) / bytes_f16,
+                static_cast<unsigned long long>(bytes_i8),  static_cast<double>(bytes_f32) / bytes_i8,
+                static_cast<unsigned long long>(bytes_i4r), static_cast<double>(bytes_f32) / bytes_i4r);
+    check(bytes_f16 == bytes_f32 / 2, "F16 KV is 2x smaller");
+    check(bytes_i8 < bytes_f32 / 3, "I8 KV is >3x smaller");
+    check(bytes_i4r < bytes_f32 / 7, "I4R KV is >7x smaller");
+
+    // 3. Quantized KV Attention + Split-K FlashDecoding (seq_q=1, seq_kv=320 >= 256 triggers Split-K on Vulkan!).
+    constexpr uint32_t seq_kv = 320;
+    constexpr uint32_t n_heads = 8;
+    constexpr uint32_t n_kv_heads = 2;
+    constexpr uint32_t head_dim = 128;
+
+    std::vector<float> q_host(n_heads * head_dim);
+    std::vector<float> k_f32(seq_kv * n_kv_heads * head_dim);
+    std::vector<float> v_f32(seq_kv * n_kv_heads * head_dim);
+    for (std::size_t i = 0; i < q_host.size(); ++i) q_host[i] = std::cos(static_cast<float>(i) * 0.13f);
+    for (std::size_t i = 0; i < k_f32.size(); ++i) k_f32[i] = std::sin(static_cast<float>(i) * 0.07f);
+    for (std::size_t i = 0; i < v_f32.size(); ++i) v_f32[i] = std::cos(static_cast<float>(i) * 0.05f) * 0.8f;
+
+    auto run_attn = [&](si::Device* dev, si::KVDType kv_dt, const std::vector<uint8_t>& k_enc,
+                        const std::vector<uint8_t>& v_enc) -> std::vector<float> {
+        auto qb = *dev->allocate(q_host.size() * sizeof(float));
+        auto kb = *dev->allocate(k_enc.size());
+        auto vb = *dev->allocate(v_enc.size());
+        auto ob = *dev->allocate(q_host.size() * sizeof(float));
+        check(dev->copy_to_device(*qb, 0, q_host.data(), qb->size_bytes()).is_ok(), "copy q");
+        check(dev->copy_to_device(*kb, 0, k_enc.data(), kb->size_bytes()).is_ok(), "copy k");
+        check(dev->copy_to_device(*vb, 0, v_enc.data(), vb->size_bytes()).is_ok(), "copy v");
+        si::AttentionParams ap{};
+        ap.seq_q = 1; ap.seq_kv = seq_kv; ap.n_heads = n_heads; ap.n_kv_heads = n_kv_heads;
+        ap.head_dim = head_dim; ap.pos_offset = seq_kv - 1; ap.causal = true; ap.kv_dtype = kv_dt;
+        check(dev->op_attention(dev->default_stream(), *qb, *kb, *vb, *ob, ap).is_ok(), "op_attention");
+        check(dev->synchronize().is_ok(), "sync attention");
+        std::vector<float> out(q_host.size());
+        check(dev->copy_from_device(out.data(), *ob, 0, ob->size_bytes()).is_ok(), "download o");
+        return out;
+    };
+
+    std::vector<float> ref_f32;
+    for (si::KVDType dt : {si::KVDType::F32, si::KVDType::F16, si::KVDType::I8, si::KVDType::I4R}) {
+        const std::size_t stride = si::kv_head_stride_bytes(dt, head_dim);
+        std::vector<uint8_t> k_enc(seq_kv * n_kv_heads * stride);
+        std::vector<uint8_t> v_enc(seq_kv * n_kv_heads * stride);
+        si::kv_encode_heads(dt, k_f32.data(), k_enc.data(), seq_kv * n_kv_heads, head_dim);
+        si::kv_encode_heads(dt, v_f32.data(), v_enc.data(), seq_kv * n_kv_heads, head_dim);
+
+        auto out_cpu = run_attn(cpu, dt, k_enc, v_enc);
+        if (dt == si::KVDType::F32) ref_f32 = out_cpu;
+
+        const float quant_err = max_abs_diff(ref_f32, out_cpu);
+        float vk_parity = 0.0f;
+        if (vk) {
+            auto out_vk = run_attn(vk, dt, k_enc, v_enc);
+            vk_parity = max_abs_diff(out_cpu, out_vk);
+            check(vk_parity < 1e-4f, "Split-K Vulkan vs CPU quantized KV parity");
+        }
+        std::printf("  [SplitK-KV %-3s] quant_err_vs_f32=%.5f  cpu_vs_vk_diff=%.6f\n",
+                    si::kv_dtype_name(dt), quant_err, vk_parity);
+        const float tol = (dt == si::KVDType::F32) ? 1e-6f :
+                          (dt == si::KVDType::F16) ? 5e-3f :
+                          (dt == si::KVDType::I8)  ? 1e-2f : 0.05f;
+        check(quant_err < tol, "quantized KV attention accuracy");
+    }
+
+    // 4. Fused op_qk_norm_rope: compare fused vs unfused AND CPU vs Vulkan (neox + interleaved + add_one).
+    constexpr uint32_t tokens = 4;
+    std::vector<float> q0(tokens * n_heads * head_dim);
+    std::vector<float> k0(tokens * n_kv_heads * head_dim);
+    std::vector<float> qw(head_dim), kw(head_dim);
+    for (std::size_t i = 0; i < q0.size(); ++i) q0[i] = std::sin(static_cast<float>(i) * 0.19f);
+    for (std::size_t i = 0; i < k0.size(); ++i) k0[i] = std::cos(static_cast<float>(i) * 0.23f);
+    for (uint32_t d = 0; d < head_dim; ++d) {
+        qw[d] = 0.9f + 0.2f * std::sin(static_cast<float>(d));
+        kw[d] = 1.1f + 0.15f * std::cos(static_cast<float>(d));
+    }
+
+    for (bool neox : {true, false}) {
+        for (bool add_one : {false, true}) {
+            auto run_fused = [&](si::Device* dev, std::vector<float>& qo, std::vector<float>& ko) {
+                auto qb = *dev->allocate(q0.size() * sizeof(float));
+                auto kb = *dev->allocate(k0.size() * sizeof(float));
+                auto qwb = *dev->allocate(qw.size() * sizeof(float));
+                auto kwb = *dev->allocate(kw.size() * sizeof(float));
+                check(dev->copy_to_device(*qb, 0, q0.data(), qb->size_bytes()).is_ok(), "up q");
+                check(dev->copy_to_device(*kb, 0, k0.data(), kb->size_bytes()).is_ok(), "up k");
+                check(dev->copy_to_device(*qwb, 0, qw.data(), qwb->size_bytes()).is_ok(), "up qw");
+                check(dev->copy_to_device(*kwb, 0, kw.data(), kwb->size_bytes()).is_ok(), "up kw");
+                si::QkNormRopeParams qp{};
+                qp.tokens = tokens; qp.n_q_heads = n_heads; qp.n_kv_heads = n_kv_heads;
+                qp.head_dim = head_dim; qp.pos_offset = 17; qp.theta = 1000000.0f;
+                qp.eps = 1e-6f; qp.neox_style = neox; qp.add_one = add_one;
+                check(dev->op_qk_norm_rope(dev->default_stream(), *qb, *kb, qwb.get(), kwb.get(), qp).is_ok(),
+                      "op_qk_norm_rope");
+                check(dev->synchronize().is_ok(), "sync qk_norm_rope");
+                qo.resize(q0.size());
+                ko.resize(k0.size());
+                check(dev->copy_from_device(qo.data(), *qb, 0, qb->size_bytes()).is_ok(), "dl q");
+                check(dev->copy_from_device(ko.data(), *kb, 0, kb->size_bytes()).is_ok(), "dl k");
+            };
+
+            // Unfused reference on CPU
+            auto qb_r = *cpu->allocate(q0.size() * sizeof(float));
+            auto qn_r = *cpu->allocate(q0.size() * sizeof(float));
+            auto qr_r = *cpu->allocate(q0.size() * sizeof(float));
+            auto qwb_r = *cpu->allocate(qw.size() * sizeof(float));
+            check(cpu->copy_to_device(*qb_r, 0, q0.data(), qb_r->size_bytes()).is_ok(), "up q ref");
+            check(cpu->copy_to_device(*qwb_r, 0, qw.data(), qwb_r->size_bytes()).is_ok(), "up qw ref");
+            check(cpu->op_rmsnorm(cpu->default_stream(), *qb_r, *qwb_r, *qn_r,
+                                  {.rows = tokens * n_heads, .cols = head_dim, .eps = 1e-6f, .add_one = add_one}).is_ok(),
+                  "ref rmsnorm");
+            check(cpu->op_rope(cpu->default_stream(), *qn_r, *qr_r,
+                               {.tokens = tokens, .n_heads = n_heads, .head_dim = head_dim,
+                                .pos_offset = 17, .theta = 1000000.0f, .neox_style = neox}).is_ok(),
+                  "ref rope");
+            std::vector<float> q_ref(q0.size());
+            check(cpu->copy_from_device(q_ref.data(), *qr_r, 0, qr_r->size_bytes()).is_ok(), "dl q ref");
+
+            std::vector<float> qc, kc;
+            run_fused(cpu, qc, kc);
+            const float diff_ref = max_abs_diff(q_ref, qc);
+            float diff_vk_q = 0.0f, diff_vk_k = 0.0f;
+            if (vk) {
+                std::vector<float> qv, kv;
+                run_fused(vk, qv, kv);
+                diff_vk_q = max_abs_diff(qc, qv);
+                diff_vk_k = max_abs_diff(kc, kv);
+            }
+            std::printf("  [QK-Norm-RoPE neox=%d add1=%d] vs_unfused=%.6f cpu_vs_vk_q=%.6f cpu_vs_vk_k=%.6f\n",
+                        neox ? 1 : 0, add_one ? 1 : 0, diff_ref, diff_vk_q, diff_vk_k);
+            check(diff_ref < 1e-5f, "fused matches unfused");
+            check(diff_vk_q < 1e-4f && diff_vk_k < 1e-4f, "Vulkan QK-Norm-RoPE parity");
+        }
+    }
+
+    if (g_fail == 0) {
+        std::printf("[PASS] test_kv_quant_splitk_qknorm\n");
+        return 0;
+    }
+    std::fprintf(stderr, "[FAIL] test_kv_quant_splitk_qknorm had %d failures\n", g_fail);
+    return 1;
+}

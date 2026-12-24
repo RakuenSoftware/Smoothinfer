@@ -141,6 +141,38 @@ inline constexpr std::size_t dtype_nbytes(DType dt, std::size_t numel) noexcept 
     return ((numel + blk_el - 1) / blk_el) * blk_sz;
 }
 
+// KV-cache storage quantization modes (adapted from Smooth-Radiance r3d_kv_i4r):
+//   F32: 32-bit float (1.0x memory)
+//   F16: IEEE float16 (2.0x savings)
+//   I8:  per-head symmetric int8 with float scale (4 + aligned(head_dim) bytes, ~3.9x savings)
+//   I4R: FWHT-rotated 4-bit per-head with MSE-optimal scale (4 + aligned(head_dim/2) bytes, ~7.5x savings)
+enum class KVDType : uint32_t {
+    F32 = 0,
+    F16 = 1,
+    I8  = 2,
+    I4R = 3,
+};
+
+inline constexpr const char* kv_dtype_name(KVDType dt) noexcept {
+    switch (dt) {
+        case KVDType::F32: return "f32";
+        case KVDType::F16: return "f16";
+        case KVDType::I8:  return "i8";
+        case KVDType::I4R: return "i4r";
+    }
+    return "unknown";
+}
+
+inline constexpr std::size_t kv_head_stride_bytes(KVDType dt, uint32_t head_dim) noexcept {
+    switch (dt) {
+        case KVDType::F32: return static_cast<std::size_t>(head_dim) * 4u;
+        case KVDType::F16: return static_cast<std::size_t>(head_dim) * 2u;
+        case KVDType::I8:  return 4u + ((static_cast<std::size_t>(head_dim) + 3u) & ~std::size_t(3u));
+        case KVDType::I4R: return 4u + ((((static_cast<std::size_t>(head_dim) + 1u) / 2u) + 3u) & ~std::size_t(3u));
+    }
+    return static_cast<std::size_t>(head_dim) * 4u;
+}
+
 // Capability bitmasks advertised per device.
 namespace OpBit {
 inline constexpr uint64_t None      = 0;

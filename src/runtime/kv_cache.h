@@ -17,11 +17,13 @@ class PagedKVCache {
 public:
     static constexpr uint32_t kBlockSize = 16;
 
-    Status init(const ModelConfig& cfg, const PlacementPlan& plan, uint32_t max_seq_len);
+    Status init(const ModelConfig& cfg, const PlacementPlan& plan, uint32_t max_seq_len,
+                KVDType kv_dtype = KVDType::F32);
 
     void reset() noexcept;
     void truncate(uint32_t new_len) noexcept;
 
+    KVDType kv_dtype() const noexcept { return kv_dtype_; }
     uint32_t seq_len() const noexcept { return current_len_; }
     uint32_t max_seq_len() const noexcept { return max_seq_len_; }
     uint32_t num_allocated_blocks() const noexcept { return static_cast<uint32_t>(block_table_.size()); }
@@ -58,6 +60,7 @@ private:
 
     Status ensure_blocks_for(uint32_t required_tokens);
 
+    KVDType kv_dtype_ = KVDType::F32;
     uint32_t n_kv_heads_ = 0;
     uint32_t head_dim_ = 0;
     uint32_t max_seq_len_ = 0;

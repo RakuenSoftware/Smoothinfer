@@ -1,0 +1,105 @@
+#version 450
+// Split-K FlashDecoding Stage 2:
+// Exact log-sum-exp reduction across splits + optional single-pass I4R FWHT un-rotation.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer BufPartialO { float PartialO[]; };
+layout(set = 0, binding = 1) readonly buffer BufPartialML { float PartialML[]; };
+layout(set = 0, binding = 2) writeonly buffer BufO { float O[]; };
+
+layout(push_constant) uniform Push {
+    uint n_heads;
+    uint head_dim;
+    uint num_splits;
+    uint kv_dtype;
+} pc;
+
+const uint kSigns[16] = uint[16](
+    0xa80e5d37u, 0xa09eeca0u, 0x74da0220u, 0x1e739660u,
+    0x63a4ec35u, 0x42061f18u, 0x392919a2u, 0xb850ed2eu,
+    0x9d1c3a5bu, 0x2f48e163u, 0xc7a904d2u, 0x518b6e0fu,
+    0xe432d987u, 0x7b6510acu, 0x0c9fa374u, 0xd8534be1u
+);
+
+shared float s_vec[512];
+
+bool sign_bit(uint d) { return ((kSigns[(d >> 5u) & 15u] >> (d & 31u)) & 1u) != 0u; }
+bool is_pow2(uint n) { return n >= 2u && (n & (n - 1u)) == 0u; }
+
+void fwht_shared(uint tid, uint n) {
+    for (uint stride = 1u; stride < n; stride <<= 1u) {
+        barrier();
+        uint pairs = n >> 1u;
+        for (uint p = tid; p < pairs; p += 64u) {
+            uint block = p / stride;
+            uint j = p % stride;
+            uint i0 = block * (stride << 1u) + j;
+            uint i1 = i0 + stride;
+            float a = s_vec[i0], b = s_vec[i1];
+            s_vec[i0] = a + b;
+            s_vec[i1] = a - b;
+        }
+    }
+    barrier();
+}
+
+void main() {
+    uint h = gl_WorkGroupID.x;
+    if (h >= pc.n_heads) return;
+    uint tid = gl_LocalInvocationID.x;
+
+    float m_global = -3.402823466e+38;
+    for (uint sp = 0u; sp < pc.num_splits; ++sp) {
+        uint slot = h * pc.num_splits + sp;
+        float ls = PartialML[slot * 2u + 1u];
+        if (ls > 0.0) {
+            m_global = max(m_global, PartialML[slot * 2u + 0u]);
+        }
+    }
+
+    float l_global = 0.0;
+    float o_acc[8];
+    for (uint s = 0u; s < 8u; ++s) o_acc[s] = 0.0;
+
+    for (uint sp = 0u; sp < pc.num_splits; ++sp) {
+        uint slot = h * pc.num_splits + sp;
+        float ms = PartialML[slot * 2u + 0u];
+        float ls = PartialML[slot * 2u + 1u];
+        if (ls > 0.0) {
+            float scale_s = exp(ms - m_global);
+            l_global += ls * scale_s;
+            uint po_base = slot * pc.head_dim;
+            for (uint s = 0u; s < 8u; ++s) {
+                uint d = tid + s * 64u;
+                if (d < pc.head_dim) {
+                    o_acc[s] = fma(PartialO[po_base + d], scale_s, o_acc[s]);
+                }
+            }
+        }
+    }
+
+    float inv_l = (l_global > 0.0) ? (1.0 / l_global) : 0.0;
+    uint o_base = h * pc.head_dim;
+    if (pc.kv_dtype == 3u && is_pow2(pc.head_dim)) {
+        for (uint s = 0u; s < 8u; ++s) {
+            uint d = tid + s * 64u;
+            if (d < pc.head_dim) s_vec[d] = o_acc[s] * inv_l;
+        }
+        fwht_shared(tid, pc.head_dim);
+        float inv_sq = inversesqrt(float(pc.head_dim));
+        for (uint s = 0u; s < 8u; ++s) {
+            uint d = tid + s * 64u;
+            if (d < pc.head_dim) {
+                float ov = s_vec[d] * inv_sq;
+                O[o_base + d] = sign_bit(d) ? -ov : ov;
+            }
+        }
+    } else {
+        for (uint s = 0u; s < 8u; ++s) {
+            uint d = tid + s * 64u;
+            if (d < pc.head_dim) {
+                O[o_base + d] = o_acc[s] * inv_l;
+            }
+        }
+    }
+}

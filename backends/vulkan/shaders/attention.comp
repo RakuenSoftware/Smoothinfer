@@ -2,10 +2,11 @@
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) readonly buffer BufQ { float Q[]; };
-layout(set = 0, binding = 1) readonly buffer BufK { float K[]; };
-layout(set = 0, binding = 2) readonly buffer BufV { float V[]; };
+layout(set = 0, binding = 1) readonly buffer BufK { uint K[]; };
+layout(set = 0, binding = 2) readonly buffer BufV { uint V[]; };
 layout(set = 0, binding = 3) writeonly buffer BufO { float O[]; };
 
+// kv_dtype: 0=F32, 1=F16, 2=I8 (scale+i8), 3=I4R (FWHT rotated scale+u4-7.5)
 layout(push_constant) uniform Push {
     uint seq_q;
     uint seq_kv;
@@ -17,9 +18,79 @@ layout(push_constant) uniform Push {
     uint causal;
     uint sliding_window;
     float logit_softcap;
+    uint kv_dtype;
 } pc;
 
+const uint kSigns[16] = uint[16](
+    0xa80e5d37u, 0xa09eeca0u, 0x74da0220u, 0x1e739660u,
+    0x63a4ec35u, 0x42061f18u, 0x392919a2u, 0xb850ed2eu,
+    0x9d1c3a5bu, 0x2f48e163u, 0xc7a904d2u, 0x518b6e0fu,
+    0xe432d987u, 0x7b6510acu, 0x0c9fa374u, 0xd8534be1u
+);
+
 shared float s_dot[64];
+shared float s_vec[512];
+
+bool sign_bit(uint d) {
+    return ((kSigns[(d >> 5u) & 15u] >> (d & 31u)) & 1u) != 0u;
+}
+
+bool is_pow2(uint n) {
+    return n >= 2u && (n & (n - 1u)) == 0u;
+}
+
+void fwht_shared(uint tid, uint n) {
+    for (uint stride = 1u; stride < n; stride <<= 1u) {
+        barrier();
+        uint pairs = n >> 1u;
+        for (uint p = tid; p < pairs; p += 64u) {
+            uint block = p / stride;
+            uint j = p % stride;
+            uint i0 = block * (stride << 1u) + j;
+            uint i1 = i0 + stride;
+            float a = s_vec[i0];
+            float b = s_vec[i1];
+            s_vec[i0] = a + b;
+            s_vec[i1] = a - b;
+        }
+    }
+    barrier();
+}
+
+uint kv_head_words(uint dt, uint hd) {
+    if (dt == 0u) return hd;
+    if (dt == 1u) return hd >> 1u;
+    if (dt == 2u) return 1u + ((hd + 3u) >> 2u);
+    return 1u + (((hd + 1u) >> 1u) + 3u) / 4u;
+}
+
+float load_k_elem(uint base_w, uint d, float sc) {
+    if (pc.kv_dtype == 0u) return uintBitsToFloat(K[base_w + d]);
+    if (pc.kv_dtype == 1u) {
+        vec2 h2 = unpackHalf2x16(K[base_w + (d >> 1u)]);
+        return ((d & 1u) == 0u) ? h2.x : h2.y;
+    }
+    if (pc.kv_dtype == 2u) {
+        int q = bitfieldExtract(int(K[base_w + 1u + (d >> 2u)]), int((d & 3u) * 8u), 8);
+        return float(q) * sc;
+    }
+    uint nib = (K[base_w + 1u + (d >> 3u)] >> ((d & 7u) * 4u)) & 0x0Fu;
+    return (float(nib) - 7.5) * sc;
+}
+
+float load_v_elem(uint base_w, uint d, float sc) {
+    if (pc.kv_dtype == 0u) return uintBitsToFloat(V[base_w + d]);
+    if (pc.kv_dtype == 1u) {
+        vec2 h2 = unpackHalf2x16(V[base_w + (d >> 1u)]);
+        return ((d & 1u) == 0u) ? h2.x : h2.y;
+    }
+    if (pc.kv_dtype == 2u) {
+        int q = bitfieldExtract(int(V[base_w + 1u + (d >> 2u)]), int((d & 3u) * 8u), 8);
+        return float(q) * sc;
+    }
+    uint nib = (V[base_w + 1u + (d >> 3u)] >> ((d & 7u) * 4u)) & 0x0Fu;
+    return (float(nib) - 7.5) * sc;
+}
 
 void main() {
     uint work_idx = gl_WorkGroupID.x;
@@ -42,35 +113,51 @@ void main() {
                       ? (max_kv - pc.sliding_window)
                       : 0u;
 
-    // Supports head_dim up to 64 * 8 = 512.
     float q_reg[8];
     float o_acc[8];
-    for (uint s = 0u; s < 8u; ++s) {
-        uint d = tid + s * 64u;
-        q_reg[s] = (d < pc.head_dim) ? Q[q_base + d] : 0.0;
-        o_acc[s] = 0.0;
+    if (pc.kv_dtype == 3u && is_pow2(pc.head_dim)) {
+        for (uint s = 0u; s < 8u; ++s) {
+            uint d = tid + s * 64u;
+            if (d < pc.head_dim) {
+                float qv = Q[q_base + d];
+                s_vec[d] = sign_bit(d) ? -qv : qv;
+            }
+        }
+        fwht_shared(tid, pc.head_dim);
+        float inv_sq = inversesqrt(float(pc.head_dim));
+        for (uint s = 0u; s < 8u; ++s) {
+            uint d = tid + s * 64u;
+            q_reg[s] = (d < pc.head_dim) ? (s_vec[d] * inv_sq) : 0.0;
+            o_acc[s] = 0.0;
+        }
+    } else {
+        for (uint s = 0u; s < 8u; ++s) {
+            uint d = tid + s * 64u;
+            q_reg[s] = (d < pc.head_dim) ? Q[q_base + d] : 0.0;
+            o_acc[s] = 0.0;
+        }
     }
 
+    uint h_words = kv_head_words(pc.kv_dtype, pc.head_dim);
     float m_run = -3.402823466e+38;
     float l_run = 0.0;
 
     for (uint tk = min_kv; tk < max_kv; ++tk) {
-        uint kv_base = (tk * pc.n_kv_heads + kv_h) * pc.head_dim;
+        uint kv_base_w = (tk * pc.n_kv_heads + kv_h) * h_words;
+        float k_sc = (pc.kv_dtype >= 2u) ? uintBitsToFloat(K[kv_base_w]) : 1.0;
 
         float partial = 0.0;
         for (uint s = 0u; s < 8u; ++s) {
             uint d = tid + s * 64u;
             if (d < pc.head_dim) {
-                partial = fma(q_reg[s], K[kv_base + d], partial);
+                partial = fma(q_reg[s], load_k_elem(kv_base_w, d, k_sc), partial);
             }
         }
         s_dot[tid] = partial;
         barrier();
 
         for (uint stride = 32u; stride > 0u; stride >>= 1u) {
-            if (tid < stride) {
-                s_dot[tid] += s_dot[tid + stride];
-            }
+            if (tid < stride) s_dot[tid] += s_dot[tid + stride];
             barrier();
         }
 
@@ -83,10 +170,11 @@ void main() {
         float p = exp(score - m_new);
 
         l_run = l_run * alpha + p;
+        float v_sc = (pc.kv_dtype >= 2u) ? uintBitsToFloat(V[kv_base_w]) : 1.0;
         for (uint s = 0u; s < 8u; ++s) {
             uint d = tid + s * 64u;
             if (d < pc.head_dim) {
-                o_acc[s] = fma(o_acc[s], alpha, p * V[kv_base + d]);
+                o_acc[s] = fma(o_acc[s], alpha, p * load_v_elem(kv_base_w, d, v_sc));
             }
         }
         m_run = m_new;
@@ -94,10 +182,26 @@ void main() {
     }
 
     float inv_l = (l_run > 0.0) ? (1.0 / l_run) : 0.0;
-    for (uint s = 0u; s < 8u; ++s) {
-        uint d = tid + s * 64u;
-        if (d < pc.head_dim) {
-            O[q_base + d] = o_acc[s] * inv_l;
+    if (pc.kv_dtype == 3u && is_pow2(pc.head_dim)) {
+        for (uint s = 0u; s < 8u; ++s) {
+            uint d = tid + s * 64u;
+            if (d < pc.head_dim) s_vec[d] = o_acc[s] * inv_l;
+        }
+        fwht_shared(tid, pc.head_dim);
+        float inv_sq = inversesqrt(float(pc.head_dim));
+        for (uint s = 0u; s < 8u; ++s) {
+            uint d = tid + s * 64u;
+            if (d < pc.head_dim) {
+                float ov = s_vec[d] * inv_sq;
+                O[q_base + d] = sign_bit(d) ? -ov : ov;
+            }
+        }
+    } else {
+        for (uint s = 0u; s < 8u; ++s) {
+            uint d = tid + s * 64u;
+            if (d < pc.head_dim) {
+                O[q_base + d] = o_acc[s] * inv_l;
+            }
         }
     }
 }

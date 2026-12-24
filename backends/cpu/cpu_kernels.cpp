@@ -1,4 +1,5 @@
 #include "cpu/cpu_kernels.h"
+#include "runtime/kv_quant.h"
 #include "smoothinfer/quant.h"
 
 #include <algorithm>
@@ -428,7 +429,7 @@ void softmax_f32(ThreadPool& pool, SimdLevel /*simd*/,
 }
 
 void attention_f32(ThreadPool& pool, SimdLevel simd,
-                   const float* q, const float* k, const float* v, float* out,
+                   const float* q, const void* k, const void* v, float* out,
                    const AttentionParams& p) {
     if (p.seq_q == 0 || p.seq_kv == 0 || p.n_heads == 0 || p.n_kv_heads == 0 || p.head_dim == 0) {
         return;
@@ -436,15 +437,29 @@ void attention_f32(ThreadPool& pool, SimdLevel simd,
     const float scale = (p.scale > 0.0f) ? p.scale : (1.0f / std::sqrt(static_cast<float>(p.head_dim)));
     const uint32_t gqa_ratio = p.n_heads / p.n_kv_heads;
     const std::size_t total = static_cast<std::size_t>(p.seq_q) * p.n_heads;
+    const std::size_t kv_stride = kv_head_stride_bytes(p.kv_dtype, p.head_dim);
+    const auto* k_bytes = static_cast<const uint8_t*>(k);
+    const auto* v_bytes = static_cast<const uint8_t*>(v);
 
     pool.parallel_for(total, [&](std::size_t begin, std::size_t end) {
         std::vector<float> scores(p.seq_kv);
+        std::vector<float> q_rot;
+        std::vector<float> kv_tmp;
+        if (p.kv_dtype == KVDType::I4R) q_rot.resize(p.head_dim);
+        if (p.kv_dtype != KVDType::F32) kv_tmp.resize(p.head_dim);
+
         for (std::size_t idx = begin; idx < end; ++idx) {
             const uint32_t tq = static_cast<uint32_t>(idx / p.n_heads);
             const uint32_t h = static_cast<uint32_t>(idx % p.n_heads);
             const uint32_t kv_h = h / gqa_ratio;
 
-            const float* q_vec = q + (static_cast<std::size_t>(tq) * p.n_heads + h) * p.head_dim;
+            const float* q_src = q + (static_cast<std::size_t>(tq) * p.n_heads + h) * p.head_dim;
+            const float* q_vec = q_src;
+            if (p.kv_dtype == KVDType::I4R) {
+                std::memcpy(q_rot.data(), q_src, static_cast<std::size_t>(p.head_dim) * sizeof(float));
+                kv_fwht_rotate(q_rot.data(), p.head_dim);
+                q_vec = q_rot.data();
+            }
             float* o_vec = out + (static_cast<std::size_t>(tq) * p.n_heads + h) * p.head_dim;
 
             const uint32_t max_kv = p.causal
@@ -461,7 +476,14 @@ void attention_f32(ThreadPool& pool, SimdLevel simd,
 
             float max_s = -std::numeric_limits<float>::infinity();
             for (uint32_t tk = min_kv; tk < max_kv; ++tk) {
-                const float* k_vec = k + (static_cast<std::size_t>(tk) * p.n_kv_heads + kv_h) * p.head_dim;
+                const uint8_t* kp = k_bytes + (static_cast<std::size_t>(tk) * p.n_kv_heads + kv_h) * kv_stride;
+                const float* k_vec = nullptr;
+                if (p.kv_dtype == KVDType::F32) {
+                    k_vec = reinterpret_cast<const float*>(kp);
+                } else {
+                    kv_decode_head(p.kv_dtype, kp, kv_tmp.data(), p.head_dim, false);
+                    k_vec = kv_tmp.data();
+                }
                 float s = dispatch_dot(simd, q_vec, k_vec, p.head_dim) * scale;
                 if (p.logit_softcap > 0.0f) {
                     s = p.logit_softcap * std::tanh(s / p.logit_softcap);
@@ -481,9 +503,86 @@ void attention_f32(ThreadPool& pool, SimdLevel simd,
             std::fill_n(o_vec, p.head_dim, 0.0f);
             for (uint32_t tk = min_kv; tk < max_kv; ++tk) {
                 const float w = scores[tk] * inv;
-                const float* v_vec = v + (static_cast<std::size_t>(tk) * p.n_kv_heads + kv_h) * p.head_dim;
+                const uint8_t* vp = v_bytes + (static_cast<std::size_t>(tk) * p.n_kv_heads + kv_h) * kv_stride;
+                const float* v_vec = nullptr;
+                if (p.kv_dtype == KVDType::F32) {
+                    v_vec = reinterpret_cast<const float*>(vp);
+                } else {
+                    kv_decode_head(p.kv_dtype, vp, kv_tmp.data(), p.head_dim, false);
+                    v_vec = kv_tmp.data();
+                }
                 for (uint32_t d = 0; d < p.head_dim; ++d) {
                     o_vec[d] += w * v_vec[d];
+                }
+            }
+            if (p.kv_dtype == KVDType::I4R) {
+                kv_fwht_unrotate(o_vec, p.head_dim);
+            }
+        }
+    });
+}
+
+void qk_norm_rope_f32(ThreadPool& pool, SimdLevel simd,
+                      float* q, float* k, const float* q_norm_w, const float* k_norm_w,
+                      const QkNormRopeParams& p) {
+    if (p.tokens == 0 || p.head_dim == 0) return;
+    const uint32_t total_heads_per_tok = p.n_q_heads + p.n_kv_heads;
+    const std::size_t total = static_cast<std::size_t>(p.tokens) * total_heads_per_tok;
+    const uint32_t half = p.head_dim >> 1;
+    const float inv_hd = 1.0f / static_cast<float>(p.head_dim);
+
+    std::vector<float> inv_freq(half);
+    for (uint32_t i = 0; i < half; ++i) {
+        inv_freq[i] = std::pow(p.theta, -2.0f * static_cast<float>(i) / static_cast<float>(p.head_dim));
+    }
+
+    pool.parallel_for(total, [&](std::size_t begin, std::size_t end) {
+        for (std::size_t idx = begin; idx < end; ++idx) {
+            const uint32_t tok = static_cast<uint32_t>(idx / total_heads_per_tok);
+            const uint32_t hh = static_cast<uint32_t>(idx % total_heads_per_tok);
+            const bool is_q = (hh < p.n_q_heads);
+            float* vec = is_q
+                ? (q + (static_cast<std::size_t>(tok) * p.n_q_heads + hh) * p.head_dim)
+                : (k + (static_cast<std::size_t>(tok) * p.n_kv_heads + (hh - p.n_q_heads)) * p.head_dim);
+            const float* nw = is_q ? q_norm_w : k_norm_w;
+
+            if (nw) {
+                float ss = 0.0f;
+#if SI_X86_64
+                if (simd == SimdLevel::Avx512F) ss = sum_sq_avx512(vec, p.head_dim);
+                else if (simd == SimdLevel::Avx2Fma) ss = sum_sq_avx2(vec, p.head_dim);
+                else ss = sum_sq_scalar(vec, p.head_dim);
+#else
+                (void)simd;
+                ss = sum_sq_scalar(vec, p.head_dim);
+#endif
+                const float inv_rms = 1.0f / std::sqrt(ss * inv_hd + p.eps);
+                for (uint32_t d = 0; d < p.head_dim; ++d) {
+                    const float wv = p.add_one ? (1.0f + nw[d]) : nw[d];
+                    vec[d] = vec[d] * inv_rms * wv;
+                }
+            }
+
+            const float pos = static_cast<float>(p.pos_offset + tok);
+            if (p.neox_style) {
+                for (uint32_t i = 0; i < half; ++i) {
+                    const float ang = pos * inv_freq[i];
+                    const float cs = std::cos(ang);
+                    const float sn = std::sin(ang);
+                    const float x0 = vec[i];
+                    const float x1 = vec[i + half];
+                    vec[i]        = x0 * cs - x1 * sn;
+                    vec[i + half] = x0 * sn + x1 * cs;
+                }
+            } else {
+                for (uint32_t i = 0; i < half; ++i) {
+                    const float ang = pos * inv_freq[i];
+                    const float cs = std::cos(ang);
+                    const float sn = std::sin(ang);
+                    const float x0 = vec[2 * i];
+                    const float x1 = vec[2 * i + 1];
+                    vec[2 * i]     = x0 * cs - x1 * sn;
+                    vec[2 * i + 1] = x0 * sn + x1 * cs;
                 }
             }
         }

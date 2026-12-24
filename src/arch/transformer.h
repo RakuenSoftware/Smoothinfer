@@ -49,7 +49,8 @@ public:
     static StatusOr<std::unique_ptr<TransformerModel>> load(
         const ModelArchive& archive,
         const PlacementPlan& plan,
-        uint32_t max_seq_len = 0);
+        uint32_t max_seq_len = 0,
+        KVDType kv_dtype = KVDType::F32);
 
     const ModelConfig& config() const noexcept { return cfg_; }
     const PlacementPlan& plan() const noexcept { return plan_; }

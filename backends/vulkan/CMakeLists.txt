@@ -7,6 +7,9 @@ set(SI_VK_SHADERS
   gemm
   gemm_quant
   attention
+  attention_splitk
+  attention_reduce
+  qk_norm_rope
   embedding
   scale_bias_add
 )
