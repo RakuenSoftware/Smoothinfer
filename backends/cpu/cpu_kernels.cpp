@@ -148,27 +148,31 @@ float sum_sq_avx512(const float* x, uint32_t n) noexcept {
 }
 
 __attribute__((target("avx2,fma")))
-void scale_mul_avx2(const float* x, const float* w, float* y, float inv_rms, uint32_t n) noexcept {
+void scale_mul_avx2(const float* x, const float* w, float* y, float inv_rms, uint32_t n, bool add_one) noexcept {
     __m256 vs = _mm256_set1_ps(inv_rms);
+    __m256 vone = _mm256_set1_ps(1.0f);
     uint32_t i = 0;
     for (; i + 8 <= n; i += 8) {
         __m256 vx = _mm256_loadu_ps(x + i);
         __m256 vw = _mm256_loadu_ps(w + i);
+        if (add_one) vw = _mm256_add_ps(vw, vone);
         _mm256_storeu_ps(y + i, _mm256_mul_ps(_mm256_mul_ps(vx, vs), vw));
     }
-    for (; i < n; ++i) y[i] = x[i] * inv_rms * w[i];
+    for (; i < n; ++i) y[i] = x[i] * inv_rms * (add_one ? (1.0f + w[i]) : w[i]);
 }
 
 __attribute__((target("avx512f,fma")))
-void scale_mul_avx512(const float* x, const float* w, float* y, float inv_rms, uint32_t n) noexcept {
+void scale_mul_avx512(const float* x, const float* w, float* y, float inv_rms, uint32_t n, bool add_one) noexcept {
     __m512 vs = _mm512_set1_ps(inv_rms);
+    __m512 vone = _mm512_set1_ps(1.0f);
     uint32_t i = 0;
     for (; i + 16 <= n; i += 16) {
         __m512 vx = _mm512_loadu_ps(x + i);
         __m512 vw = _mm512_loadu_ps(w + i);
+        if (add_one) vw = _mm512_add_ps(vw, vone);
         _mm512_storeu_ps(y + i, _mm512_mul_ps(_mm512_mul_ps(vx, vs), vw));
     }
-    for (; i < n; ++i) y[i] = x[i] * inv_rms * w[i];
+    for (; i < n; ++i) y[i] = x[i] * inv_rms * (add_one ? (1.0f + w[i]) : w[i]);
 }
 
 __attribute__((target("avx2,fma")))
@@ -318,14 +322,18 @@ void rmsnorm_f32(ThreadPool& pool, SimdLevel simd,
             const float inv_rms = 1.0f / std::sqrt(ss * inv_cols + p.eps);
 #if SI_X86_64
             if (simd == SimdLevel::Avx512F) {
-                scale_mul_avx512(xr, w, yr, inv_rms, p.cols);
+                scale_mul_avx512(xr, w, yr, inv_rms, p.cols, p.add_one);
             } else if (simd == SimdLevel::Avx2Fma) {
-                scale_mul_avx2(xr, w, yr, inv_rms, p.cols);
+                scale_mul_avx2(xr, w, yr, inv_rms, p.cols, p.add_one);
             } else {
-                for (uint32_t c = 0; c < p.cols; ++c) yr[c] = xr[c] * inv_rms * w[c];
+                for (uint32_t c = 0; c < p.cols; ++c) {
+                    yr[c] = xr[c] * inv_rms * (p.add_one ? (1.0f + w[c]) : w[c]);
+                }
             }
 #else
-            for (uint32_t c = 0; c < p.cols; ++c) yr[c] = xr[c] * inv_rms * w[c];
+            for (uint32_t c = 0; c < p.cols; ++c) {
+                yr[c] = xr[c] * inv_rms * (p.add_one ? (1.0f + w[c]) : w[c]);
+            }
 #endif
         }
     });
@@ -375,10 +383,20 @@ void silu_mul_f32(ThreadPool& pool, SimdLevel /*simd*/,
                   const float* gate, const float* up, float* y, const SiluMulParams& p) {
     if (p.count == 0) return;
     pool.parallel_for(p.count, [&](std::size_t begin, std::size_t end) {
-        for (std::size_t i = begin; i < end; ++i) {
-            const float g = gate[i];
-            const float sig = 1.0f / (1.0f + std::exp(-g));
-            y[i] = (g * sig) * up[i];
+        if (p.gelu) {
+            constexpr float kSqrt2OverPi = 0.7978845608028654f;
+            for (std::size_t i = begin; i < end; ++i) {
+                const float g = gate[i];
+                const float inner = kSqrt2OverPi * (g + 0.044715f * g * g * g);
+                const float gelu_v = 0.5f * g * (1.0f + std::tanh(inner));
+                y[i] = gelu_v * up[i];
+            }
+        } else {
+            for (std::size_t i = begin; i < end; ++i) {
+                const float g = gate[i];
+                const float sig = 1.0f / (1.0f + std::exp(-g));
+                y[i] = (g * sig) * up[i];
+            }
         }
     });
 }
@@ -431,22 +449,28 @@ void attention_f32(ThreadPool& pool, SimdLevel simd,
             const uint32_t max_kv = p.causal
                 ? std::min<uint32_t>(p.seq_kv, p.pos_offset + tq + 1)
                 : p.seq_kv;
+            const uint32_t min_kv = (p.sliding_window > 0 && max_kv > p.sliding_window)
+                ? (max_kv - p.sliding_window)
+                : 0u;
 
-            if (max_kv == 0) {
+            if (max_kv <= min_kv) {
                 std::fill_n(o_vec, p.head_dim, 0.0f);
                 continue;
             }
 
             float max_s = -std::numeric_limits<float>::infinity();
-            for (uint32_t tk = 0; tk < max_kv; ++tk) {
+            for (uint32_t tk = min_kv; tk < max_kv; ++tk) {
                 const float* k_vec = k + (static_cast<std::size_t>(tk) * p.n_kv_heads + kv_h) * p.head_dim;
-                const float s = dispatch_dot(simd, q_vec, k_vec, p.head_dim) * scale;
+                float s = dispatch_dot(simd, q_vec, k_vec, p.head_dim) * scale;
+                if (p.logit_softcap > 0.0f) {
+                    s = p.logit_softcap * std::tanh(s / p.logit_softcap);
+                }
                 scores[tk] = s;
                 if (s > max_s) max_s = s;
             }
 
             float sum_exp = 0.0f;
-            for (uint32_t tk = 0; tk < max_kv; ++tk) {
+            for (uint32_t tk = min_kv; tk < max_kv; ++tk) {
                 const float e = std::exp(scores[tk] - max_s);
                 scores[tk] = e;
                 sum_exp += e;
@@ -454,7 +478,7 @@ void attention_f32(ThreadPool& pool, SimdLevel simd,
             const float inv = 1.0f / sum_exp;
 
             std::fill_n(o_vec, p.head_dim, 0.0f);
-            for (uint32_t tk = 0; tk < max_kv; ++tk) {
+            for (uint32_t tk = min_kv; tk < max_kv; ++tk) {
                 const float w = scores[tk] * inv;
                 const float* v_vec = v + (static_cast<std::size_t>(tk) * p.n_kv_heads + kv_h) * p.head_dim;
                 for (uint32_t d = 0; d < p.head_dim; ++d) {
@@ -539,6 +563,11 @@ void embedding_f32(ThreadPool& pool,
             }
             dequantize_row(p.weight_dtype, t_bytes + static_cast<std::size_t>(tid) * row_bytes,
                            dst, p.hidden_dim);
+            if (p.scale != 1.0f) {
+                for (uint32_t d = 0; d < p.hidden_dim; ++d) {
+                    dst[d] *= p.scale;
+                }
+            }
         }
     });
 }

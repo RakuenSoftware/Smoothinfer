@@ -60,8 +60,16 @@ struct FleetModelInfo {
     uint32_t hidden_size = 0;
     uint32_t vocab_size = 0;
     bool is_moe = false;
+    bool has_speculative_draft = false;
     std::vector<std::string> devices;
     uint32_t cross_device_cuts = 0;
+};
+
+struct ModelTemplateInfo {
+    std::string arch = "llama";
+    std::string chat_template;
+    std::string bos_token;
+    std::string eos_token;
 };
 
 struct FleetMetricsSnapshot {
@@ -86,13 +94,16 @@ public:
     FleetScheduler(const FleetScheduler&) = delete;
     FleetScheduler& operator=(const FleetScheduler&) = delete;
 
-    // Registers a loaded TransformerModel into the fleet and starts its scheduler worker.
+    // Registers a loaded TransformerModel (and optional speculative draft model) into the fleet.
     Status add_model(std::string model_id, std::string role,
-                     std::unique_ptr<TransformerModel> model);
+                     std::unique_ptr<TransformerModel> model,
+                     std::unique_ptr<TransformerModel> draft_model = nullptr,
+                     uint32_t draft_k = 4);
 
     void shutdown();
 
     std::vector<FleetModelInfo> list_models() const;
+    ModelTemplateInfo model_template_info(const std::string& requested_id) const;
     bool has_models() const noexcept;
 
     StatusOr<GenerationResult> run_generation(GenerationRequest req);
@@ -113,6 +124,8 @@ private:
         std::string id;
         std::string role;
         std::unique_ptr<TransformerModel> model;
+        std::unique_ptr<TransformerModel> draft_model;
+        uint32_t draft_k = 4;
 
         std::mutex mu;
         std::condition_variable cv;

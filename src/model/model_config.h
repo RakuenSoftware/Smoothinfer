@@ -19,7 +19,7 @@ enum class ModelFormat : uint32_t {
 };
 
 struct ModelConfig {
-    std::string arch = "llama";  // llama, qwen2, qwen3, qwen3moe
+    std::string arch = "llama";  // llama, qwen2, qwen3, qwen3moe, gemma, gemma2, gemma3, mistral, deepseek2
     std::string name;
 
     uint32_t vocab_size = 0;
@@ -38,6 +38,22 @@ struct ModelConfig {
     bool has_qk_norm = false;
     bool has_qkv_bias = false;
 
+    // Gemma / Mistral architecture extensions
+    bool use_gelu = false;                 // GeGLU activation (Gemma 2/3/4)
+    bool rms_norm_add_one = false;         // (1 + w) RMSNorm scaling (HF Gemma)
+    float embedding_scale = 1.0f;          // sqrt(hidden_size) for Gemma
+    uint32_t sliding_window = 0;           // 0 = full causal; >0 = sliding window size
+    uint32_t sliding_window_pattern = 0;   // 0 = all layers use sliding_window; N>0 = every Nth layer is global
+    float attn_logit_softcapping = 0.0f;   // Gemma attention logit softcap
+    float final_logit_softcapping = 0.0f;  // Gemma final LM head logit softcap
+
+    // DeepSeek Multi-Head Latent Attention (MLA) parameters (0 when standard MHA/GQA)
+    uint32_t kv_lora_rank = 0;
+    uint32_t q_lora_rank = 0;
+    uint32_t qk_nope_head_dim = 0;
+    uint32_t qk_rope_head_dim = 0;
+    uint32_t v_head_dim = 0;
+
     // MoE parameters (0 when dense)
     uint32_t num_experts = 0;
     uint32_t num_experts_per_tok = 0;
@@ -48,6 +64,7 @@ struct ModelConfig {
     int32_t eos_token_id = 2;
 
     bool is_moe() const noexcept { return num_experts > 0 && num_experts_per_tok > 0; }
+    bool is_mla() const noexcept { return kv_lora_rank > 0; }
 };
 
 struct WeightTensor {
@@ -63,6 +80,7 @@ struct TokenizerSpec {
     std::vector<std::string> vocab;
     std::vector<float> scores;
     std::vector<std::string> merges;  // "a b" pairs for BPE
+    std::string chat_template;        // Jinja2 chat template from GGUF or tokenizer_config.json
     int32_t bos_id = 1;
     int32_t eos_id = 2;
     bool add_bos = true;

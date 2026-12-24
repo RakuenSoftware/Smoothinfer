@@ -6,6 +6,7 @@
 #include <numeric>
 #include <sstream>
 
+#include "comm/comm_group.h"
 #include "comm/transfer.h"
 
 namespace si {
@@ -36,7 +37,7 @@ double device_score(const Device& d) noexcept {
 
 std::string PlacementPlan::summary() const {
     std::ostringstream ss;
-    ss << "PlacementPlan: " << layers.size() << " layer(s), "
+    ss << "PlacementPlan [" << parallel_mode << "]: " << layers.size() << " layer(s), "
        << active_devices.size() << " active device(s), "
        << cross_device_cuts << " cross-device cut(s)\n";
     if (embed_device) ss << "  embed   -> " << embed_device->info().id << "\n";
@@ -167,8 +168,46 @@ StatusOr<PlacementPlan> PlacementPlanner::plan(const ModelConfig& cfg,
     PlacementPlan plan{};
     plan.layers.resize(cfg.num_layers);
 
+    // Optional cost-based auto decision between Weighted Hetero-TP and Asymmetric PP.
+    bool use_hetero_tp = opts.enable_hetero_tp;
+    if (!use_hetero_tp && opts.auto_parallel_mode && usable.size() >= 2 &&
+        cfg.num_kv_heads >= usable.size() && !cfg.is_moe()) {
+        double ar_us = opts.measured_all_reduce_us;
+        if (ar_us < 0.0) {
+            CommGroup cg(usable);
+            auto probed = cg.probe_all_reduce_us(cfg.hidden_size, 3);
+            ar_us = probed ? *probed : 1e6;
+        }
+        auto eff_bw_gbps = [](const Device& d) -> double {
+            if (d.info().bw_read_gbps > 0.0) return d.info().bw_read_gbps;
+            if (d.info().kind == DeviceKind::DiscreteGpu) return 500.0;
+            if (d.info().kind == DeviceKind::IntegratedGpu) return 60.0;
+            return 30.0;
+        };
+        const double h = static_cast<double>(cfg.hidden_size);
+        const double qd = static_cast<double>(cfg.num_heads * cfg.head_dim);
+        const double kvd = static_cast<double>(cfg.num_kv_heads * cfg.head_dim);
+        const double ff = static_cast<double>(cfg.intermediate_size);
+        // Approximate per-layer quantized weight footprint (~1 byte/param for Q4/Q8 mix).
+        const double layer_bytes = h * (qd + 2.0 * kvd + h) + 3.0 * h * ff;
+
+        // Asymmetric PP decode time (sequential across stages) vs Weighted Hetero-TP (summed BW + 2*L collectives).
+        double pp_us = 0.0;
+        double sum_bw = 0.0;
+        for (std::size_t i = 0; i < usable.size(); ++i) {
+            const double bw = std::max(1.0, eff_bw_gbps(*usable[i]));
+            sum_bw += bw;
+            const double stage_layers = ratios[i] * static_cast<double>(cfg.num_layers);
+            pp_us += stage_layers * (layer_bytes / (bw * 1e3));  // bytes / (GB/s * 1e3) == us
+        }
+        pp_us += static_cast<double>(usable.size() - 1) * (h * 4.0 / 16e3 + 8.0);
+        const double tp_us = static_cast<double>(cfg.num_layers) *
+                             (layer_bytes / (std::max(1.0, sum_bw) * 1e3) + 2.0 * ar_us);
+        use_hetero_tp = (tp_us < pp_us);
+    }
+
     // Weighted Heterogeneous Tensor Parallelism (Hetero-TP) across all selected devices.
-    if (opts.enable_hetero_tp && usable.size() >= 2 && cfg.num_kv_heads >= usable.size() &&
+    if (use_hetero_tp && usable.size() >= 2 && cfg.num_kv_heads >= usable.size() &&
         !cfg.is_moe()) {
         const uint32_t gqa_ratio = cfg.num_heads / std::max<uint32_t>(1, cfg.num_kv_heads);
         std::vector<TPShard> shards;
@@ -233,6 +272,7 @@ StatusOr<PlacementPlan> PlacementPlanner::plan(const ModelConfig& cfg,
         plan.lm_head_device = usable.front();
         for (Device* d : usable) plan.active_devices.push_back(d);
         plan.cross_device_cuts = 0;
+        plan.parallel_mode = "hetero_tp";
         return plan;
     }
 
@@ -324,6 +364,16 @@ StatusOr<PlacementPlan> PlacementPlanner::plan(const ModelConfig& cfg,
         }
     }
     add_active(plan.lm_head_device);
+
+    if (cfg.is_moe() && opts.enable_hybrid_moe && plan.active_devices.size() > 1) {
+        plan.parallel_mode = "hybrid_moe";
+    } else if (!plan.layers.empty() && plan.layers.front().prefill_gemm_device != nullptr) {
+        plan.parallel_mode = "npu_hybrid";
+    } else if (plan.cross_device_cuts > 0) {
+        plan.parallel_mode = "pp";
+    } else {
+        plan.parallel_mode = "single";
+    }
 
     return plan;
 }

@@ -67,6 +67,7 @@ add_library(smoothinfer_core STATIC
   src/model/gguf.cpp
   src/model/safetensors.cpp
   src/model/tokenizer.cpp
+  src/model/chat_template.cpp
   src/plan/planner.cpp
   src/plan/tuner.cpp
   src/runtime/kv_cache.cpp

@@ -19,6 +19,11 @@ struct PlacementOptions {
     // When true and >= 2 compute devices are available, use Weighted Heterogeneous Tensor
     // Parallelism (Hetero-TP) splitting KV heads & FFN width proportionally across devices.
     bool enable_hetero_tp = false;
+    // When true and >= 2 compute devices are available (dense model), automatically choose
+    // between Asymmetric PP and Weighted Hetero-TP using measured all-reduce latency vs BW gain.
+    bool auto_parallel_mode = false;
+    // Optional pre-measured all-reduce latency in microseconds (<0 -> live probe via CommGroup).
+    double measured_all_reduce_us = -1.0;
     // When true and a GEMM-capable NPU shares a coherent DMA-BUF host group with a GPU,
     // offload compute-bound prefill GEMMs (M >= npu_prefill_thresh) to the NPU while
     // keeping attention, KV cache, and low-batch decode on the GPU with zero-copy weights.
@@ -54,6 +59,7 @@ struct PlacementPlan {
     std::vector<LayerPlacement> layers;
     std::vector<Device*> active_devices;
     uint32_t cross_device_cuts = 0;
+    std::string parallel_mode = "single";  // single | pp | hetero_tp | hybrid_moe | npu_hybrid
 
     std::string summary() const;
 };

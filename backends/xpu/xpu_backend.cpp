@@ -147,9 +147,17 @@ public:
         const auto* gp = static_cast<const float*>(gate.native_handle());
         const auto* up_p = static_cast<const float*>(up.native_handle());
         auto* yp = static_cast<float*>(y.native_handle());
+        const bool gelu = p.gelu;
         q_.parallel_for(sycl::range<1>(p.count), [=](sycl::id<1> i) {
             const float g = gp[i];
-            yp[i] = (g / (1.0f + sycl::exp(-g))) * up_p[i];
+            float act;
+            if (gelu) {
+                const float inner = 0.7978845608028654f * (g + 0.044715f * g * g * g);
+                act = 0.5f * g * (1.0f + sycl::tanh(inner));
+            } else {
+                act = g / (1.0f + sycl::exp(-g));
+            }
+            yp[i] = act * up_p[i];
         });
         return Status::ok();
     }
@@ -180,12 +188,15 @@ public:
         auto* yp = static_cast<float*>(y.native_handle());
         const uint32_t cols = p.cols;
         const float eps = p.eps;
+        const bool add_one = p.add_one;
         q_.parallel_for(sycl::range<1>(p.rows), [=](sycl::id<1> r) {
             const std::size_t base = static_cast<std::size_t>(r) * cols;
             float ss = 0.0f;
             for (uint32_t c = 0; c < cols; ++c) ss += xp[base + c] * xp[base + c];
             const float inv = sycl::rsqrt(ss / static_cast<float>(cols) + eps);
-            for (uint32_t c = 0; c < cols; ++c) yp[base + c] = xp[base + c] * inv * wp[c];
+            for (uint32_t c = 0; c < cols; ++c) {
+                yp[base + c] = xp[base + c] * inv * (add_one ? (1.0f + wp[c]) : wp[c]);
+            }
         });
         return Status::ok();
     }
@@ -337,6 +348,7 @@ public:
                 const int qv = (j < 16u) ? (static_cast<int>(pk & 0xFu) - 8) : (static_cast<int>(pk >> 4) - 8);
                 op[idx] = static_cast<float>(qv) * f16_bits_to_f32(dh);
             }
+            op[idx] *= p.scale;
         });
         return Status::ok();
     }
@@ -360,16 +372,18 @@ public:
             const uint32_t kvh = h / gqa;
             const uint32_t q_base = (tq * p.n_heads + h) * p.head_dim;
             const uint32_t max_kv = p.causal ? sycl::min(p.seq_kv, p.pos_offset + tq + 1u) : p.seq_kv;
+            const uint32_t min_kv = (p.sliding_window > 0u && max_kv > p.sliding_window) ? (max_kv - p.sliding_window) : 0u;
 
             float m_run = -3.402823466e+38f;
             float l_run = 0.0f;
             for (uint32_t d = 0; d < p.head_dim; ++d) op[q_base + d] = 0.0f;
 
-            for (uint32_t tk = 0; tk < max_kv; ++tk) {
+            for (uint32_t tk = min_kv; tk < max_kv; ++tk) {
                 const uint32_t kv_base = (tk * p.n_kv_heads + kvh) * p.head_dim;
                 float dot = 0.0f;
                 for (uint32_t d = 0; d < p.head_dim; ++d) dot += qp[q_base + d] * kp[kv_base + d];
-                const float score = dot * scale;
+                float score = dot * scale;
+                if (p.logit_softcap > 0.0f) score = p.logit_softcap * sycl::tanh(score / p.logit_softcap);
                 const float m_new = sycl::fmax(m_run, score);
                 const float alpha = sycl::exp(m_run - m_new);
                 const float pv = sycl::exp(score - m_new);

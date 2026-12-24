@@ -132,12 +132,13 @@ struct GemmParams {
     DType b_dtype = DType::F32;   // Weight matrix B dtype (F32/F16/BF16/Q8_0/Q4_0/Q4_K/Q6_K)
 };
 
-// Out[t, d] = Table[token_ids[t], d]
+// Out[t, d] = Table[token_ids[t], d] * scale
 struct EmbeddingParams {
     uint32_t tokens = 0;
     uint32_t hidden_dim = 0;
     uint32_t vocab_size = 0;
     DType weight_dtype = DType::F32;
+    float scale = 1.0f;
 };
 
 // Y[i] += scale * X[i]
@@ -152,11 +153,12 @@ struct BiasAddParams {
     uint32_t cols = 0;
 };
 
-// Y[row, col] = (X[row, col] / rms(X[row, :])) * W[col]
+// Y[row, col] = (X[row, col] / rms(X[row, :])) * (add_one ? (1 + W[col]) : W[col])
 struct RmsNormParams {
     uint32_t rows = 0;
     uint32_t cols = 0;
     float eps = 1e-5f;
+    bool add_one = false;  // Gemma-style (1 + weight) RMSNorm
 };
 
 // Rotary positional embedding over X[tokens, n_heads, head_dim] -> Y[tokens, n_heads, head_dim]
@@ -169,9 +171,10 @@ struct RopeParams {
     bool neox_style = true;  // true: pair (i, i + head_dim/2); false: interleaved (2i, 2i+1)
 };
 
-// Y[i] = silu(Gate[i]) * Up[i]
+// Y[i] = (gelu ? gelu_tanh(Gate[i]) : silu(Gate[i])) * Up[i]
 struct SiluMulParams {
     uint32_t count = 0;
+    bool gelu = false;  // true -> GeGLU (Gemma); false -> SwiGLU (Llama/Qwen/Mistral)
 };
 
 // Row-wise softmax over X[rows, cols] -> Y[rows, cols]
@@ -180,7 +183,8 @@ struct SoftmaxParams {
     uint32_t cols = 0;
 };
 
-// Scaled dot-product attention (supports GQA: n_heads % n_kv_heads == 0)
+// Scaled dot-product attention (supports GQA: n_heads % n_kv_heads == 0,
+// sliding-window attention, and Gemma-style attention logit softcapping).
 // Q[seq_q, n_heads, head_dim], K[seq_kv, n_kv_heads, head_dim], V[seq_kv, n_kv_heads, head_dim]
 // -> Out[seq_q, n_heads, head_dim]
 struct AttentionParams {
@@ -192,6 +196,8 @@ struct AttentionParams {
     uint32_t pos_offset = 0;  // query[t] attends to key[<= pos_offset + t] when causal == true
     float scale = 0.0f;       // 0.0 -> auto 1/sqrt(head_dim)
     bool causal = true;
+    uint32_t sliding_window = 0;  // 0 -> full attention; >0 -> attend to last sliding_window keys
+    float logit_softcap = 0.0f;   // 0.0 -> disabled; >0 -> cap * tanh(score / cap)
 };
 
 // Y[i] = A[i] + B[i]

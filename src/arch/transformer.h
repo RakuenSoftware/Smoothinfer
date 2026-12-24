@@ -54,6 +54,7 @@ public:
     const ModelConfig& config() const noexcept { return cfg_; }
     const PlacementPlan& plan() const noexcept { return plan_; }
     const Tokenizer& tokenizer() const noexcept { return tokenizer_; }
+    const std::string& chat_template() const noexcept { return chat_template_; }
     const PagedKVCache& kv_cache() const noexcept { return kv_cache_; }
     PagedKVCache& mutable_kv_cache() noexcept { return kv_cache_; }
     const ExecStats& stats() const noexcept { return stats_; }
@@ -122,9 +123,15 @@ private:
         WeightBuf attn_norm;
         WeightBuf wq, wk, wv, wo;
         WeightBuf bq, bk, bv;        // Optional Qwen2 biases
-        WeightBuf q_norm, k_norm;    // Optional Qwen3 QK RMSNorm
+        WeightBuf q_norm, k_norm;    // Optional Qwen3/Gemma3 QK RMSNorm
+        WeightBuf post_attn_norm;    // Optional Gemma 2/3 post-attention RMSNorm
+
+        // Optional DeepSeek Multi-Head Latent Attention (MLA) projections
+        WeightBuf wq_a, q_a_norm, wq_b;
+        WeightBuf wkv_a, kv_a_norm, wkv_b;
 
         WeightBuf ffn_norm;
+        WeightBuf post_ffn_norm;     // Optional Gemma 2/3 post-feedforward RMSNorm
         // Dense FFN
         WeightBuf ffn_gate, ffn_up, ffn_down;
         // MoE FFN
@@ -151,6 +158,7 @@ private:
     ModelConfig cfg_{};
     PlacementPlan plan_{};
     Tokenizer tokenizer_{};
+    std::string chat_template_;
     PagedKVCache kv_cache_{};
     ExecStats stats_{};
     MoeHeatTracker moe_heat_{};
