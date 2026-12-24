@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdio>
 #include <limits>
+#include <queue>
 
 namespace si {
 
@@ -110,21 +111,73 @@ std::vector<int32_t> Tokenizer::encode_bpe(std::string_view text) const {
         i += len;
     }
 
-    // Iteratively apply highest-priority (lowest-rank) BPE merge.
-    while (symbols.size() >= 2) {
-        uint32_t best_rank = std::numeric_limits<uint32_t>::max();
-        std::size_t best_idx = symbols.size();
-        for (std::size_t i = 0; i + 1 < symbols.size(); ++i) {
-            const std::string key = symbols[i] + " " + symbols[i + 1];
-            auto it = merge_rank_.find(key);
-            if (it != merge_rank_.end() && it->second < best_rank) {
-                best_rank = it->second;
-                best_idx = i;
-            }
+    // Iteratively apply highest-priority (lowest-rank, leftmost on tie) BPE merge
+    // in O(N log N) via doubly-linked symbol list + lazy min-heap (bit-identical to O(N^2) scan).
+    const std::size_t n = symbols.size();
+    if (n >= 2 && !merge_rank_.empty()) {
+        std::vector<int32_t> prev(n), next(n);
+        std::vector<uint32_t> ver(n, 0);
+        std::vector<uint8_t> alive(n, 1);
+        for (std::size_t i = 0; i < n; ++i) {
+            prev[i] = static_cast<int32_t>(i) - 1;
+            next[i] = (i + 1 < n) ? static_cast<int32_t>(i + 1) : -1;
         }
-        if (best_idx == symbols.size()) break;
-        symbols[best_idx] += symbols[best_idx + 1];
-        symbols.erase(symbols.begin() + static_cast<std::ptrdiff_t>(best_idx + 1));
+
+        struct MergeCand {
+            uint32_t rank;
+            uint32_t left;
+            uint32_t right;
+            uint32_t lver;
+            uint32_t rver;
+            bool operator>(const MergeCand& o) const noexcept {
+                if (rank != o.rank) return rank > o.rank;
+                return left > o.left;
+            }
+        };
+        std::priority_queue<MergeCand, std::vector<MergeCand>, std::greater<MergeCand>> heap;
+        std::string key;
+        key.reserve(64);
+
+        auto push_pair = [&](int32_t l, int32_t r) {
+            if (l < 0 || r < 0) return;
+            key.assign(symbols[static_cast<std::size_t>(l)]);
+            key.push_back(' ');
+            key.append(symbols[static_cast<std::size_t>(r)]);
+            auto it = merge_rank_.find(key);
+            if (it != merge_rank_.end()) {
+                heap.push(MergeCand{it->second, static_cast<uint32_t>(l), static_cast<uint32_t>(r),
+                                    ver[static_cast<std::size_t>(l)], ver[static_cast<std::size_t>(r)]});
+            }
+        };
+
+        for (std::size_t i = 0; i + 1 < n; ++i) {
+            push_pair(static_cast<int32_t>(i), static_cast<int32_t>(i + 1));
+        }
+
+        while (!heap.empty()) {
+            const MergeCand c = heap.top();
+            heap.pop();
+            if (!alive[c.left] || !alive[c.right] ||
+                next[c.left] != static_cast<int32_t>(c.right) ||
+                ver[c.left] != c.lver || ver[c.right] != c.rver) {
+                continue;
+            }
+            symbols[c.left].append(symbols[c.right]);
+            alive[c.right] = 0;
+            ++ver[c.left];
+            const int32_t rr = next[c.right];
+            next[c.left] = rr;
+            if (rr >= 0) prev[static_cast<std::size_t>(rr)] = static_cast<int32_t>(c.left);
+            push_pair(prev[c.left], static_cast<int32_t>(c.left));
+            push_pair(static_cast<int32_t>(c.left), rr);
+        }
+
+        std::vector<std::string> merged;
+        merged.reserve(n);
+        for (int32_t i = 0; i >= 0; i = next[static_cast<std::size_t>(i)]) {
+            merged.push_back(std::move(symbols[static_cast<std::size_t>(i)]));
+        }
+        symbols = std::move(merged);
     }
 
     std::vector<int32_t> ids;

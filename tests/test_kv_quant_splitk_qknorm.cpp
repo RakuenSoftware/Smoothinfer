@@ -208,7 +208,8 @@ int main() {
             const float diff = max_abs_diff(o_cpu, o_gpu);
             std::printf("  [FlashAttn2-Prefill %-3s] cpu_vs_%s_diff=%.6f\n",
                         si::kv_dtype_name(dt), gpu->info().id.c_str(), diff);
-            check(diff < 1e-4f, "FlashAttention-2 tiled prefill parity");
+            // FP16 Tensor Core FlashAttention-2 (mma.m16n8k16) rounds Q/K/V/P to FP16 (~1.1e-4 vs FP32 CPU).
+            check(diff < 5e-4f, "FlashAttention-2 tiled prefill parity");
         }
     }
 
