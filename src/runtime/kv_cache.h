@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
 #include <vector>
 
 #include "model/model_config.h"
@@ -27,23 +28,32 @@ public:
     uint64_t total_kv_bytes() const noexcept;
 
     // Appends K[seq_q, n_kv_heads, head_dim] and V[seq_q, n_kv_heads, head_dim] at pos_offset.
+    // shard_idx == 0 for non-TP layers; 0..tp_shards.size()-1 for Hetero-TP layers.
     Status append(uint32_t layer, uint32_t pos_offset, uint32_t seq_q,
-                  const Buffer& k_new, const Buffer& v_new);
+                  const Buffer& k_new, const Buffer& v_new, uint32_t shard_idx = 0);
 
     // Ensures current_len_ reflects appended tokens after all layers finish a step.
     void advance(uint32_t seq_q) noexcept { current_len_ += seq_q; }
 
     // Returns device-resident contiguous K and V buffers covering [0..total_len) on layer's device.
-    const Buffer& k_buffer(uint32_t layer) const noexcept { return *layers_[layer].k_pool; }
-    const Buffer& v_buffer(uint32_t layer) const noexcept { return *layers_[layer].v_pool; }
+    const Buffer& k_buffer(uint32_t layer, uint32_t shard_idx = 0) const noexcept {
+        return *layers_[layer].shards[shard_idx].k_pool;
+    }
+    const Buffer& v_buffer(uint32_t layer, uint32_t shard_idx = 0) const noexcept {
+        return *layers_[layer].shards[shard_idx].v_pool;
+    }
 
     const std::vector<uint32_t>& block_table() const noexcept { return block_table_; }
 
 private:
-    struct LayerKV {
+    struct ShardKV {
         Device* device = nullptr;
+        uint32_t n_kv_heads = 0;
         BufferPtr k_pool;  // [num_blocks, kBlockSize, n_kv_heads, head_dim] F32
         BufferPtr v_pool;
+    };
+    struct LayerKV {
+        std::vector<ShardKV> shards;
     };
 
     Status ensure_blocks_for(uint32_t required_tokens);
@@ -53,6 +63,7 @@ private:
     uint32_t max_seq_len_ = 0;
     uint32_t max_blocks_ = 0;
     uint32_t current_len_ = 0;
+    std::mutex block_mu_;
     std::vector<uint32_t> block_table_;
     std::vector<LayerKV> layers_;
 };

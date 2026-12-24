@@ -51,8 +51,19 @@ std::string PlacementPlan::summary() const {
                layers[j].expert_devices == layers[i].expert_devices) {
             ++j;
         }
-        ss << "  layers [" << i << ".." << (j - 1) << "] -> "
-           << layers[i].attn_device->info().id;
+        ss << "  layers [" << i << ".." << (j - 1) << "] -> ";
+        if (!layers[i].tp_shards.empty()) {
+            ss << "Hetero-TP(";
+            for (std::size_t s = 0; s < layers[i].tp_shards.size(); ++s) {
+                const auto& sh = layers[i].tp_shards[s];
+                if (s > 0) ss << " + ";
+                ss << sh.device->info().id << "[kv=" << sh.kv_head_count
+                   << ",ffn=" << sh.ffn_count << "]";
+            }
+            ss << ")";
+        } else {
+            ss << layers[i].attn_device->info().id;
+        }
         if (!layers[i].expert_devices.empty()) {
             std::map<std::string, uint32_t> exp_counts;
             for (Device* ed : layers[i].expert_devices) exp_counts[ed->info().id]++;
@@ -146,6 +157,75 @@ StatusOr<PlacementPlan> PlacementPlanner::plan(const ModelConfig& cfg,
 
     PlacementPlan plan{};
     plan.layers.resize(cfg.num_layers);
+
+    // Weighted Heterogeneous Tensor Parallelism (Hetero-TP) across all selected devices.
+    if (opts.enable_hetero_tp && usable.size() >= 2 && cfg.num_kv_heads >= usable.size() &&
+        !cfg.is_moe()) {
+        const uint32_t gqa_ratio = cfg.num_heads / std::max<uint32_t>(1, cfg.num_kv_heads);
+        std::vector<TPShard> shards;
+        shards.reserve(usable.size());
+
+        // Partition KV heads proportionally (at least 1 KV head per shard).
+        std::vector<uint32_t> kv_counts(usable.size(), 1);
+        uint32_t rem_kv = cfg.num_kv_heads - static_cast<uint32_t>(usable.size());
+        uint32_t kv_assigned = 0;
+        for (std::size_t i = 0; i < usable.size(); ++i) {
+            const uint32_t add = (i + 1 == usable.size())
+                ? (rem_kv - kv_assigned)
+                : std::min<uint32_t>(
+                      static_cast<uint32_t>(std::round(ratios[i] * static_cast<double>(rem_kv))),
+                      rem_kv - kv_assigned);
+            kv_counts[i] += add;
+            kv_assigned += add;
+        }
+
+        // Partition FFN intermediate width proportionally (align to 32 if total is multiple of 32).
+        const uint32_t ffn_align = (cfg.intermediate_size % 32 == 0 &&
+                                    cfg.intermediate_size >= 32 * usable.size())
+                                       ? 32u
+                                       : 1u;
+        const uint32_t ffn_units = cfg.intermediate_size / ffn_align;
+        std::vector<uint32_t> ffn_counts(usable.size(), 0);
+        uint32_t ffn_assigned = 0;
+        for (std::size_t i = 0; i < usable.size(); ++i) {
+            const uint32_t u = (i + 1 == usable.size())
+                ? (ffn_units - ffn_assigned)
+                : std::clamp<uint32_t>(
+                      static_cast<uint32_t>(std::round(ratios[i] * static_cast<double>(ffn_units))),
+                      1u, ffn_units - ffn_assigned - static_cast<uint32_t>(usable.size() - 1 - i));
+            ffn_counts[i] = u * ffn_align;
+            ffn_assigned += u;
+        }
+
+        uint32_t kv_cur = 0;
+        uint32_t ffn_cur = 0;
+        for (std::size_t i = 0; i < usable.size(); ++i) {
+            shards.push_back(TPShard{
+                .device = usable[i],
+                .kv_head_start = kv_cur,
+                .kv_head_count = kv_counts[i],
+                .q_head_start = kv_cur * gqa_ratio,
+                .q_head_count = kv_counts[i] * gqa_ratio,
+                .ffn_start = ffn_cur,
+                .ffn_count = ffn_counts[i],
+            });
+            kv_cur += kv_counts[i];
+            ffn_cur += ffn_counts[i];
+        }
+
+        for (uint32_t l = 0; l < cfg.num_layers; ++l) {
+            auto& lp = plan.layers[l];
+            lp.layer_index = l;
+            lp.attn_device = usable.front();
+            lp.ffn_device = usable.front();
+            lp.tp_shards = shards;
+        }
+        plan.embed_device = usable.front();
+        plan.lm_head_device = usable.front();
+        for (Device* d : usable) plan.active_devices.push_back(d);
+        plan.cross_device_cuts = 0;
+        return plan;
+    }
 
     // Assign contiguous layer ranges proportional to ratios (Asymmetric Pipeline Parallelism).
     std::vector<uint32_t> counts(usable.size(), 0);

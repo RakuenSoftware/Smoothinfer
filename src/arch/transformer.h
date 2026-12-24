@@ -7,6 +7,7 @@
 #include <string>
 #include <vector>
 
+#include "comm/comm_group.h"
 #include "model/model_config.h"
 #include "model/tokenizer.h"
 #include "plan/planner.h"
@@ -26,6 +27,7 @@ struct WeightBuf {
 struct ExecStats {
     uint64_t cross_device_transfers = 0;
     uint64_t cross_device_bytes = 0;
+    uint64_t all_reduce_collectives = 0;
     uint64_t moe_expert_dispatches = 0;
     uint64_t prefix_cache_hits = 0;
     uint64_t prefix_cache_tokens_saved = 0;
@@ -79,6 +81,16 @@ private:
         WeightBuf down;
     };
 
+    struct TPShardWeights {
+        TPShard spec{};
+        WeightBuf attn_norm;
+        WeightBuf wq, wk, wv, wo;
+        WeightBuf bq, bk, bv;
+        WeightBuf q_norm, k_norm;
+        WeightBuf ffn_norm;
+        WeightBuf ffn_gate, ffn_up, ffn_down;
+    };
+
     struct LayerWeights {
         Device* attn_dev = nullptr;
         Device* ffn_dev = nullptr;
@@ -94,6 +106,9 @@ private:
         // MoE FFN
         WeightBuf moe_router;
         std::vector<ExpertWeights> experts;
+        // Weighted Hetero-TP shards (non-empty when TP is enabled on this layer)
+        std::vector<TPShardWeights> tp_shards;
+        std::unique_ptr<CommGroup> tp_comm;
     };
 
     Status transfer_buffer(Device& src_dev, const Buffer& src, std::size_t src_off,

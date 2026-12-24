@@ -9,7 +9,7 @@
 #include "smoothinfer/status.h"
 #include "smoothinfer/tensor.h"
 
-#define SI_HAL_ABI_VERSION 2u
+#define SI_HAL_ABI_VERSION 3u
 
 namespace si {
 
@@ -218,6 +218,19 @@ public:
                                   const void* src, std::size_t bytes) = 0;
     virtual Status copy_from_device(void* dst, const Buffer& src, std::size_t src_offset,
                                     std::size_t bytes) = 0;
+
+    // Optional direct same-vendor P2P DMA (e.g. NVLink/PCIe P2P across CUDA or HIP GPUs).
+    virtual bool can_access_peer(const Device& other) const noexcept {
+        (void)other;
+        return false;
+    }
+
+    virtual Status copy_from_peer(Buffer& dst, std::size_t dst_offset,
+                                  const Buffer& src, std::size_t src_offset,
+                                  std::size_t bytes) {
+        (void)dst; (void)dst_offset; (void)src; (void)src_offset; (void)bytes;
+        return Status::unimplemented(info().id + " does not implement P2P peer copy");
+    }
 
     virtual Stream& default_stream() noexcept = 0;
     virtual Status synchronize() = 0;

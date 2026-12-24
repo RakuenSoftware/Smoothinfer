@@ -16,8 +16,21 @@ struct PlacementOptions {
     std::vector<double> split_ratios;
     // When true and >= 2 compute devices are available, distribute MoE experts across devices.
     bool enable_hybrid_moe = true;
+    // When true and >= 2 compute devices are available, use Weighted Heterogeneous Tensor
+    // Parallelism (Hetero-TP) splitting KV heads & FFN width proportionally across devices.
+    bool enable_hetero_tp = false;
     // When true, preserve candidate device order instead of auto-sorting by speed/kind.
     bool preserve_device_order = false;
+};
+
+struct TPShard {
+    Device* device = nullptr;
+    uint32_t kv_head_start = 0;
+    uint32_t kv_head_count = 0;
+    uint32_t q_head_start = 0;
+    uint32_t q_head_count = 0;
+    uint32_t ffn_start = 0;
+    uint32_t ffn_count = 0;
 };
 
 struct LayerPlacement {
@@ -25,6 +38,7 @@ struct LayerPlacement {
     Device* attn_device = nullptr;
     Device* ffn_device = nullptr;
     std::vector<Device*> expert_devices;  // Size == num_experts for MoE layers
+    std::vector<TPShard> tp_shards;       // Non-empty when Weighted Hetero-TP is active (>1 shard)
 };
 
 struct PlacementPlan {

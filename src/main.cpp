@@ -79,6 +79,7 @@ void print_usage() {
         << "  --max-seq-len <N>     Maximum KV cache sequence length (default: 2048)\n"
         << "  --devices-use <list>  Comma-separated device IDs (e.g. vulkan:0,cpu:0)\n"
         << "  --split <ratios>      Comma-separated split ratios (e.g. 0.6,0.4)\n"
+        << "  --tp                  Use Weighted Heterogeneous Tensor Parallelism (Hetero-TP)\n"
         << "  --temp <float>        Sampling temperature (0.0 = greedy, default: 0.0)\n"
         << "  --top-k <N>           Top-k sampling cutoff (default: 40)\n"
         << "  --top-p <float>       Nucleus top-p cutoff (default: 0.95)\n"
@@ -261,6 +262,7 @@ int main(int argc, char** argv) {
     std::string prompt;
     std::string devices_use_csv;
     std::string split_csv_str;
+    bool enable_hetero_tp = false;
     uint32_t max_tokens = 64;
     uint32_t max_seq_len = 2048;
     si::SamplerConfig sampler_cfg{};
@@ -313,6 +315,8 @@ int main(int argc, char** argv) {
             devices_use_csv = argv[++i];
         } else if (arg == "--split" && i + 1 < argc) {
             split_csv_str = argv[++i];
+        } else if (arg == "--tp") {
+            enable_hetero_tp = true;
         } else if (arg == "--max-tokens" && i + 1 < argc) {
             max_tokens = static_cast<uint32_t>(std::stoul(argv[++i]));
         } else if (arg == "--max-seq-len" && i + 1 < argc) {
@@ -379,6 +383,7 @@ int main(int argc, char** argv) {
                 popts.split_ratios.push_back(std::stod(rs));
             }
         }
+        popts.enable_hetero_tp = enable_hetero_tp;
         return true;
     };
 
