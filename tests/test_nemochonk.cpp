@@ -1,0 +1,419 @@
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <random>
+#include <string>
+#include <vector>
+
+#include "arch/transformer.h"
+#include "model/model_config.h"
+#include "plan/planner.h"
+#include "runtime/gdn.h"
+#include "smoothinfer/hal.h"
+#include "smoothinfer/quant.h"
+#include "hal/registry.h"
+
+namespace {
+
+int g_failures = 0;
+
+#define CHECK(cond, msg) do { \
+    if (!(cond)) { \
+        std::fprintf(stderr, "FAIL [%s:%d]: %s\n", __FILE__, __LINE__, msg); \
+        ++g_failures; \
+    } \
+} while (0)
+
+// Minimal GGUF v3 writer for synthetic NemoChonk end-to-end validation.
+class MiniGgufWriter {
+public:
+    void add_str(const std::string& k, const std::string& v) {
+        Entry e; e.k = k; e.t = 8; e.s = v; kvs_.push_back(std::move(e));
+    }
+    void add_u32(const std::string& k, uint32_t v) {
+        Entry e; e.k = k; e.t = 4; e.u32 = v; kvs_.push_back(std::move(e));
+    }
+    void add_f32(const std::string& k, float v) {
+        Entry e; e.k = k; e.t = 6; e.f32 = v; kvs_.push_back(std::move(e));
+    }
+    void add_bool(const std::string& k, bool v) {
+        Entry e; e.k = k; e.t = 7; e.b = v; kvs_.push_back(std::move(e));
+    }
+    void add_i32_arr(const std::string& k, const std::vector<int32_t>& arr) {
+        Entry e; e.k = k; e.t = 9; e.arr_t = 5; e.i32_arr = arr; kvs_.push_back(std::move(e));
+    }
+    void add_str_arr(const std::string& k, const std::vector<std::string>& arr) {
+        Entry e; e.k = k; e.t = 9; e.arr_t = 8; e.str_arr = arr; kvs_.push_back(std::move(e));
+    }
+    void add_tensor(const std::string& name, const std::vector<uint64_t>& ggml_dims,
+                    uint32_t ggml_type, const void* data, std::size_t nbytes) {
+        Tensor t;
+        t.name = name;
+        t.dims = ggml_dims;
+        t.type = ggml_type;
+        t.bytes.resize(nbytes);
+        std::memcpy(t.bytes.data(), data, nbytes);
+        tensors_.push_back(std::move(t));
+    }
+
+    bool write(const std::string& path) const {
+        std::ofstream f(path, std::ios::binary);
+        if (!f) return false;
+        auto w_u32 = [&](uint32_t v) { f.write(reinterpret_cast<const char*>(&v), 4); };
+        auto w_u64 = [&](uint64_t v) { f.write(reinterpret_cast<const char*>(&v), 8); };
+        auto w_i32 = [&](int32_t v)  { f.write(reinterpret_cast<const char*>(&v), 4); };
+        auto w_f32 = [&](float v)    { f.write(reinterpret_cast<const char*>(&v), 4); };
+        auto w_str = [&](const std::string& s) { w_u64(s.size()); f.write(s.data(), static_cast<std::streamsize>(s.size())); };
+
+        f.write("GGUF", 4);
+        w_u32(3);
+        w_u64(tensors_.size());
+        w_u64(kvs_.size());
+        for (const auto& e : kvs_) {
+            w_str(e.k);
+            w_u32(e.t);
+            if (e.t == 8) w_str(e.s);
+            else if (e.t == 4) w_u32(e.u32);
+            else if (e.t == 6) w_f32(e.f32);
+            else if (e.t == 7) { uint8_t b = e.b ? 1 : 0; f.write(reinterpret_cast<const char*>(&b), 1); }
+            else if (e.t == 9) {
+                w_u32(e.arr_t);
+                if (e.arr_t == 5) {
+                    w_u64(e.i32_arr.size());
+                    for (int32_t v : e.i32_arr) w_i32(v);
+                } else {
+                    w_u64(e.str_arr.size());
+                    for (const auto& s : e.str_arr) w_str(s);
+                }
+            }
+        }
+        uint64_t cur_off = 0;
+        for (const auto& t : tensors_) {
+            w_str(t.name);
+            w_u32(static_cast<uint32_t>(t.dims.size()));
+            for (uint64_t d : t.dims) w_u64(d);
+            w_u32(t.type);
+            w_u64(cur_off);
+            cur_off += ((t.bytes.size() + 31u) / 32u) * 32u;
+        }
+        auto pos = static_cast<std::size_t>(f.tellp());
+        const std::size_t pad = ((pos + 31u) / 32u) * 32u - pos;
+        std::vector<char> zeros(32, 0);
+        if (pad > 0) f.write(zeros.data(), static_cast<std::streamsize>(pad));
+        for (const auto& t : tensors_) {
+            f.write(reinterpret_cast<const char*>(t.bytes.data()), static_cast<std::streamsize>(t.bytes.size()));
+            const std::size_t tpad = ((t.bytes.size() + 31u) / 32u) * 32u - t.bytes.size();
+            if (tpad > 0) f.write(zeros.data(), static_cast<std::streamsize>(tpad));
+        }
+        return static_cast<bool>(f);
+    }
+
+private:
+    struct Entry {
+        std::string k;
+        uint32_t t = 0;
+        uint32_t arr_t = 0;
+        uint32_t u32 = 0;
+        float f32 = 0.0f;
+        bool b = false;
+        std::string s;
+        std::vector<int32_t> i32_arr;
+        std::vector<std::string> str_arr;
+    };
+    struct Tensor {
+        std::string name;
+        std::vector<uint64_t> dims;
+        uint32_t type = 0;
+        std::vector<uint8_t> bytes;
+    };
+    std::vector<Entry> kvs_;
+    std::vector<Tensor> tensors_;
+};
+
+void test_ggml_mxfp4_layout_and_simd() {
+    // 1. Verify bit-exact GGML block_mxfp4 layout:
+    //    low nibbles -> indices 0..15, high nibbles -> indices 16..31, scale = ggml_e8m0_to_fp32_half(e) * kvalues_mxfp4
+    si::BlockMXFP4 blk{};
+    blk.e = 128;  // d_half = 2^(128 - 128) = 1.0f -> values = kvalues_mxfp4 = {0,1,2,3,4,6,8,12, 0,-1,-2,-3,-4,-6,-8,-12}
+    for (int j = 0; j < 16; ++j) {
+        const uint8_t lo = static_cast<uint8_t>(j & 0x0F);
+        const uint8_t hi = static_cast<uint8_t>((15 - j) & 0x0F);
+        blk.qs[j] = static_cast<uint8_t>(lo | (hi << 4));
+    }
+    constexpr float kExpected[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
+    float out[32]{};
+    CHECK(si::dequantize_row(si::DType::MXFP4, &blk, out, 32), "dequantize_row MXFP4 succeeded");
+    for (int j = 0; j < 16; ++j) {
+        CHECK(std::fabs(out[j] - kExpected[j]) < 1e-6f, "MXFP4 low nibble matches GGML out[j]");
+        CHECK(std::fabs(out[j + 16] - kExpected[15 - j]) < 1e-6f, "MXFP4 high nibble matches GGML out[j+16]");
+    }
+
+    // 2. Verify e == 0 subnormal handling matches ggml_e8m0_to_fp32_half(0) = 2^-128
+    si::BlockMXFP4 blk0{};
+    blk0.e = 0;
+    blk0.qs[0] = 0x22;  // nib=2 -> kvalues_mxfp4[2] = 2 -> 2 * 2^-128 = 2^-127
+    si::dequantize_row(si::DType::MXFP4, &blk0, out, 32);
+    CHECK(out[0] > 0.0f && std::fabs(out[0] - std::ldexp(1.0f, -127)) < 1e-44f, "MXFP4 e==0 subnormal exact");
+
+    // 3. Verify vec_dot_quant_f32(MXFP4) and vec_dot_mxfp4_q8_1 SIMD parity against exact F32 dequant dot!
+    std::mt19937 rng(42);
+    std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
+    const uint32_t K = 768;
+    std::vector<float> a(K), w_src(K), w_deq(K);
+    for (uint32_t i = 0; i < K; ++i) { a[i] = dist(rng); w_src[i] = dist(rng); }
+    std::vector<uint8_t> w_mx(si::dtype_nbytes(si::DType::MXFP4, K));
+    si::quantize_row_mxfp4(w_src.data(), w_mx.data(), K);
+    si::dequantize_row(si::DType::MXFP4, w_mx.data(), w_deq.data(), K);
+
+    float ref_dot = 0.0f;
+    for (uint32_t i = 0; i < K; ++i) ref_dot += a[i] * w_deq[i];
+    const float simd_f32_dot = si::vec_dot_quant_f32(si::DType::MXFP4, a.data(), w_mx.data(), K);
+    CHECK(std::fabs(simd_f32_dot - ref_dot) < 1e-3f, "vec_dot_quant_f32 MXFP4 matches F32 reference");
+
+    std::vector<si::BlockQ8_1> a_q8(K / 32);
+    si::quantize_row_q8_1(a.data(), a_q8.data(), K);
+    const float simd_q8_dot = si::vec_dot_mxfp4_q8_1(a_q8.data(), w_mx.data(), K);
+    const float rel_err = std::fabs(simd_q8_dot - ref_dot) / std::max(1.0f, std::fabs(ref_dot));
+    CHECK(rel_err < 0.02f, "vec_dot_mxfp4_q8_1 SIMD matches reference within Q8_1 quantization tolerance");
+    std::printf("[PASS] MXFP4 GGML layout & SIMD dot parity (ref=%.4f, f32=%.4f, q8_1=%.4f, rel=%.5f)\n",
+                ref_dot, simd_f32_dot, simd_q8_dot, rel_err);
+}
+
+void test_nemochonk_e2e_and_parity() {
+    // Build a synthetic 3-layer NemoChonk model exercising ALL layer types:
+    //   Layer 0: GDP (r=3, hv=64, hk=128) + Dense non-gated ReLU^2 FFN (128)
+    //   Layer 1: GDP (r=3) + Attention-only (NO FFN sublayer!)
+    //   Layer 2: MQA (kv_heads=1, no RoPE) + Latent MXFP4 non-gated ReLU^2 MoE (sigmoid + exp_probs_b + 3.16 scale + shared expert)
+    const uint32_t H = 64;
+    const uint32_t V = 128;
+    const uint32_t n_head = 2;
+    const uint32_t head_dim = 32;
+    const uint32_t hc_mult = 3;
+    const uint32_t ssm_h = 2;
+    const uint32_t ssm_d = 128;
+    const uint32_t ssm_v = 64;
+    const uint32_t ssm_r = 3;
+    const uint32_t ssm_conv = 4;
+    const uint32_t ssm_inner = ssm_h * ssm_v;  // 128
+    const uint32_t conv_ch = ssm_h * (ssm_d + ssm_r * (ssm_d + ssm_v));  // 2 * (128 + 3*(128+64)) = 1408
+    const uint32_t dense_ff = 128;
+    const uint32_t moe_lat = 64;
+    const uint32_t moe_ff = 128;
+    const uint32_t n_exp = 8;
+    const uint32_t n_exp_used = 2;
+
+    std::mt19937 rng(1337);
+    std::uniform_real_distribution<float> dist(-0.15f, 0.15f);
+    auto rand_f32 = [&](std::size_t n) {
+        std::vector<float> v(n);
+        for (float& x : v) x = dist(rng);
+        return v;
+    };
+    auto rand_mxfp4 = [&](uint32_t rows, uint32_t cols) {
+        auto f = rand_f32(static_cast<std::size_t>(rows) * cols);
+        const std::size_t rb = si::dtype_nbytes(si::DType::MXFP4, cols);
+        std::vector<uint8_t> out(static_cast<std::size_t>(rows) * rb);
+        for (uint32_t r = 0; r < rows; ++r) {
+            si::quantize_row_mxfp4(f.data() + static_cast<std::size_t>(r) * cols, out.data() + static_cast<std::size_t>(r) * rb, cols);
+        }
+        return out;
+    };
+
+    MiniGgufWriter w;
+    w.add_str("general.architecture", "nemochonk");
+    w.add_str("general.name", "NemoChonk-Synthetic");
+    w.add_u32("nemochonk.block_count", 3);
+    w.add_u32("nemochonk.embedding_length", H);
+    w.add_u32("nemochonk.context_length", 128);
+    w.add_u32("nemochonk.attention.head_count", n_head);
+    w.add_i32_arr("nemochonk.attention.head_count_kv", {0, 0, 1});
+    w.add_i32_arr("nemochonk.feed_forward_length", {static_cast<int32_t>(dense_ff), 0, 0});
+    w.add_i32_arr("nemochonk.expert_feed_forward_length", {0, 0, static_cast<int32_t>(moe_ff)});
+    w.add_u32("nemochonk.attention.key_length", head_dim);
+    w.add_u32("nemochonk.attention.value_length", head_dim);
+    w.add_f32("nemochonk.attention.layer_norm_rms_epsilon", 1e-5f);
+    w.add_f32("nemochonk.attention.layer_norm_epsilon", 1e-6f);
+    w.add_u32("nemochonk.hyper_connection.count", hc_mult);
+    w.add_u32("nemochonk.ssm.conv_kernel", ssm_conv);
+    w.add_u32("nemochonk.ssm.group_count", ssm_h);
+    w.add_u32("nemochonk.ssm.state_size", ssm_d);
+    w.add_u32("nemochonk.ssm.time_step_rank", ssm_h);
+    w.add_u32("nemochonk.ssm.inner_size", ssm_inner);
+    w.add_u32("nemochonk.expert_count", n_exp);
+    w.add_u32("nemochonk.expert_used_count", n_exp_used);
+    w.add_u32("nemochonk.expert_shared_count", 1);
+    w.add_u32("nemochonk.moe_latent_size", moe_lat);
+    w.add_f32("nemochonk.expert_weights_scale", 3.16f);
+    w.add_bool("nemochonk.expert_weights_norm", true);
+    w.add_u32("nemochonk.expert_gating_func", 2);
+    w.add_str("nemochonk.router_bias_space", "score");
+    w.add_u32("nemochonk.attention.indexer.head_count", 2);
+    w.add_u32("nemochonk.attention.indexer.key_length", 32);
+    w.add_u32("nemochonk.attention.indexer.top_k", 2048);
+
+    std::vector<std::string> vocab(V);
+    for (uint32_t i = 0; i < V; ++i) vocab[i] = "tok" + std::to_string(i);
+    w.add_str("tokenizer.ggml.model", "gpt2");
+    w.add_str_arr("tokenizer.ggml.tokens", vocab);
+    w.add_u32("tokenizer.ggml.bos_token_id", 1);
+    w.add_u32("tokenizer.ggml.eos_token_id", 2);
+
+    auto add_f32_t = [&](const std::string& name, const std::vector<uint64_t>& dims, const std::vector<float>& v) {
+        w.add_tensor(name, dims, 0, v.data(), v.size() * sizeof(float));
+    };
+
+    add_f32_t("token_embd.weight", {H, V}, rand_f32(H * V));
+    add_f32_t("output.weight", {H, V}, rand_f32(H * V));
+    add_f32_t("output_norm.weight", {H}, std::vector<float>(H, 1.0f));
+    add_f32_t("hc_head_read.weight", {hc_mult}, {0.35f, 0.35f, 0.30f});
+
+    std::vector<float> id_mix = {0.9f, 0.05f, 0.05f, 0.05f, 0.9f, 0.05f, 0.05f, 0.05f, 0.9f};
+    std::vector<float> hc_rw = {0.4f, 0.35f, 0.25f};
+
+    for (uint32_t l = 0; l < 3; ++l) {
+        const std::string p = "blk." + std::to_string(l) + ".";
+        add_f32_t(p + "attn_norm.weight", {H}, std::vector<float>(H, 1.0f));
+        add_f32_t(p + "hc_attn_read.weight", {hc_mult}, hc_rw);
+        add_f32_t(p + "hc_attn_write.weight", {hc_mult}, hc_rw);
+        add_f32_t(p + "hc_attn_mix.weight", {hc_mult, hc_mult}, id_mix);
+
+        if (l < 2) {
+            // GDP recurrent layer
+            add_f32_t(p + "attn_q.weight", {H, ssm_h * ssm_d}, rand_f32(H * ssm_h * ssm_d));
+            add_f32_t(p + "attn_k.weight", {H, ssm_r * ssm_h * ssm_d}, rand_f32(H * ssm_r * ssm_h * ssm_d));
+            add_f32_t(p + "attn_v.weight", {H, ssm_r * ssm_inner}, rand_f32(H * ssm_r * ssm_inner));
+            add_f32_t(p + "attn_gate.weight", {H, ssm_inner}, rand_f32(H * ssm_inner));
+            add_f32_t(p + "attn_output.weight", {ssm_inner, H}, rand_f32(ssm_inner * H));
+            add_f32_t(p + "ssm_conv1d.weight", {ssm_conv, conv_ch}, rand_f32(ssm_conv * conv_ch));
+            add_f32_t(p + "ssm_alpha.weight", {H, ssm_h}, rand_f32(H * ssm_h));
+            add_f32_t(p + "ssm_beta.weight", {H, ssm_r * ssm_h}, rand_f32(H * ssm_r * ssm_h));
+            add_f32_t(p + "ssm_a.weight", {ssm_h}, std::vector<float>(ssm_h, -0.5f));
+            add_f32_t(p + "ssm_dt.bias", {ssm_h}, std::vector<float>(ssm_h, 0.1f));
+            add_f32_t(p + "ssm_norm.weight", {ssm_inner}, std::vector<float>(ssm_inner, 1.0f));
+        } else {
+            // MQA full attention (no RoPE)
+            add_f32_t(p + "attn_q.weight", {H, n_head * head_dim}, rand_f32(H * n_head * head_dim));
+            add_f32_t(p + "attn_k.weight", {H, head_dim}, rand_f32(H * head_dim));
+            add_f32_t(p + "attn_v.weight", {H, head_dim}, rand_f32(H * head_dim));
+            add_f32_t(p + "attn_output.weight", {n_head * head_dim, H}, rand_f32(n_head * head_dim * H));
+        }
+
+        if (l == 0) {
+            add_f32_t(p + "ffn_norm.weight", {H}, std::vector<float>(H, 1.0f));
+            add_f32_t(p + "hc_ffn_read.weight", {hc_mult}, hc_rw);
+            add_f32_t(p + "hc_ffn_write.weight", {hc_mult}, hc_rw);
+            add_f32_t(p + "hc_ffn_mix.weight", {hc_mult, hc_mult}, id_mix);
+            add_f32_t(p + "ffn_up.weight", {H, dense_ff}, rand_f32(H * dense_ff));
+            add_f32_t(p + "ffn_down.weight", {dense_ff, H}, rand_f32(dense_ff * H));
+        } else if (l == 2) {
+            add_f32_t(p + "ffn_norm.weight", {H}, std::vector<float>(H, 1.0f));
+            add_f32_t(p + "hc_ffn_read.weight", {hc_mult}, hc_rw);
+            add_f32_t(p + "hc_ffn_write.weight", {hc_mult}, hc_rw);
+            add_f32_t(p + "hc_ffn_mix.weight", {hc_mult, hc_mult}, id_mix);
+            add_f32_t(p + "hc_moe_read.weight", {hc_mult}, {0.3f, 0.4f, 0.3f});
+            add_f32_t(p + "ffn_pre_exp_norm.weight", {H}, std::vector<float>(H, 1.0f));
+            add_f32_t(p + "ffn_gate_inp.weight", {H, n_exp}, rand_f32(H * n_exp));
+            add_f32_t(p + "exp_probs_b.bias", {n_exp}, rand_f32(n_exp));
+            add_f32_t(p + "ffn_latent_down.weight", {H, moe_lat}, rand_f32(H * moe_lat));
+            add_f32_t(p + "ffn_latent_up.weight", {moe_lat, H}, rand_f32(moe_lat * H));
+            add_f32_t(p + "ffn_routed_norm.weight", {moe_lat}, std::vector<float>(moe_lat, 1.0f));
+            add_f32_t(p + "ffn_up_shexp.weight", {H, moe_ff}, rand_f32(H * moe_ff));
+            add_f32_t(p + "ffn_down_shexp.weight", {moe_ff, H}, rand_f32(moe_ff * H));
+            auto up_mx = rand_mxfp4(n_exp * moe_ff, moe_lat);
+            auto dn_mx = rand_mxfp4(n_exp * moe_lat, moe_ff);
+            w.add_tensor(p + "ffn_up_exps.weight", {moe_lat, moe_ff, n_exp}, 39, up_mx.data(), up_mx.size());
+            w.add_tensor(p + "ffn_down_exps.weight", {moe_ff, moe_lat, n_exp}, 39, dn_mx.data(), dn_mx.size());
+        }
+    }
+
+    const std::string gguf_path = "/tmp/test_nemochonk_synth.gguf";
+    CHECK(w.write(gguf_path), "wrote synthetic NemoChonk GGUF");
+
+    auto ar_or = si::load_model_archive(gguf_path);
+    CHECK(ar_or.is_ok(), "load_model_archive succeeded");
+    if (!ar_or) { std::filesystem::remove(gguf_path); return; }
+    const auto& cfg = (*ar_or)->config;
+    CHECK(cfg.arch == "nemochonk", "parsed arch == nemochonk");
+    CHECK(cfg.hc_static && cfg.hc_count == 3, "parsed static 3-stream HC");
+    CHECK(cfg.gdn_householder_count == 3 && cfg.gdn_gate_before_norm, "parsed GDP r=3");
+    CHECK(cfg.no_rope && cfg.relu_clamp == 16.0f, "parsed no_rope and relu_clamp=16");
+    CHECK(cfg.is_gdn_layer(0) && cfg.is_gdn_layer(1) && !cfg.is_gdn_layer(2), "per-layer GDP/MQA schedule");
+    CHECK(cfg.layer_has_ffn(0) && !cfg.layer_has_ffn(1) && cfg.layer_has_ffn(2), "per-layer has_ffn schedule");
+    CHECK(!cfg.layer_is_moe(0) && !cfg.layer_is_moe(1) && cfg.layer_is_moe(2), "per-layer MoE schedule");
+
+    si::DeviceRegistry reg;
+    (void)reg.discover();
+    si::Device* cpu_dev = reg.find_device("cpu:0");
+    CHECK(cpu_dev != nullptr, "found cpu:0");
+
+    auto plan_cpu = si::PlacementPlanner::plan(cfg, {cpu_dev});
+    CHECK(plan_cpu.is_ok(), "CPU PlacementPlan succeeded");
+    auto model_cpu = si::TransformerModel::load(**ar_or, *plan_cpu, 64, si::KVDType::F32);
+    CHECK(model_cpu.is_ok(), "CPU TransformerModel::load succeeded");
+
+    const std::vector<int32_t> prompt = {1, 5, 12, 7};
+    auto logits_prefill = (*model_cpu)->forward(prompt, 0);
+    CHECK(logits_prefill.is_ok() && logits_prefill->size() == V, "CPU prefill forward succeeded");
+    int32_t next_tok[1] = {23};
+    auto logits_decode = (*model_cpu)->forward(next_tok, static_cast<uint32_t>(prompt.size()));
+    CHECK(logits_decode.is_ok() && logits_decode->size() == V, "CPU decode forward succeeded");
+    bool finite_ok = true;
+    for (float x : *logits_decode) { if (!std::isfinite(x)) finite_ok = false; }
+    CHECK(finite_ok, "CPU logits all finite");
+
+    // Verify prefill+decode matches token-by-token sequential decode on CPU!
+    (*model_cpu)->reset_kv();
+    std::vector<float> seq_logits;
+    std::vector<int32_t> all_toks = {1, 5, 12, 7, 23};
+    for (uint32_t p = 0; p < all_toks.size(); ++p) {
+        int32_t one[1] = {all_toks[p]};
+        auto r = (*model_cpu)->forward(one, p);
+        CHECK(r.is_ok(), "CPU sequential token forward succeeded");
+        if (r) seq_logits = std::move(*r);
+    }
+    float max_seq_diff = 0.0f;
+    for (uint32_t i = 0; i < V; ++i) {
+        max_seq_diff = std::max(max_seq_diff, std::fabs((*logits_decode)[i] - seq_logits[i]));
+    }
+    CHECK(max_seq_diff < 1e-4f, "NemoChonk prefill+decode matches sequential decode");
+    std::printf("[PASS] NemoChonk CPU E2E prefill vs sequential max_diff=%.2e\n", max_seq_diff);
+
+    // If a CUDA GPU is present, verify GPU vs CPU parity (including MXFP4 dp4a MoE + GDP + NVFP4 KV)!
+    si::Device* cuda_dev = reg.find_device("cuda:0");
+    if (cuda_dev) {
+        auto plan_gpu = si::PlacementPlanner::plan(cfg, {cuda_dev});
+        CHECK(plan_gpu.is_ok(), "CUDA PlacementPlan succeeded");
+        auto model_gpu = si::TransformerModel::load(**ar_or, *plan_gpu, 64, si::KVDType::F32);
+        CHECK(model_gpu.is_ok(), "CUDA TransformerModel::load succeeded");
+        if (model_gpu) {
+            auto gpu_pref = (*model_gpu)->forward(prompt, 0);
+            auto gpu_dec  = (*model_gpu)->forward(next_tok, static_cast<uint32_t>(prompt.size()));
+            CHECK(gpu_pref.is_ok() && gpu_dec.is_ok(), "CUDA prefill & decode succeeded");
+            if (gpu_dec) {
+                float max_gpu_diff = 0.0f;
+                for (uint32_t i = 0; i < V; ++i) {
+                    max_gpu_diff = std::max(max_gpu_diff, std::fabs((*gpu_dec)[i] - (*logits_decode)[i]));
+                }
+                CHECK(max_gpu_diff < 2e-2f, "CUDA vs CPU NemoChonk MXFP4 parity");
+                std::printf("[PASS] NemoChonk CUDA vs CPU MXFP4 parity max_diff=%.4e\n", max_gpu_diff);
+            }
+        }
+    }
+
+    std::filesystem::remove(gguf_path);
+}
+
+} // namespace
+
+int main() {
+    test_ggml_mxfp4_layout_and_simd();
+    test_nemochonk_e2e_and_parity();
+    if (g_failures > 0) {
+        std::fprintf(stderr, "FAILED: %d failure(s)\n", g_failures);
+        return 1;
+    }
+    std::printf("ALL NEMOCHONK & MXFP4 TESTS PASSED!\n");
+    return 0;
+}

@@ -32,11 +32,11 @@ private:
     std::mutex call_mutex_;
     std::mutex mutex_;
     std::condition_variable cv_work_;
-    std::condition_variable cv_done_;
-    bool stop_ = false;
+    std::atomic<bool> stop_{false};
 
-    uint64_t generation_ = 0;
-    std::size_t active_workers_ = 0;
+    std::atomic<uint64_t> generation_{0};
+    std::atomic<std::size_t> remaining_{0};
+    std::atomic<uint32_t> n_sleeping_{0};
     std::size_t current_count_ = 0;
     const std::function<void(std::size_t, std::size_t)>* current_fn_ = nullptr;
 };

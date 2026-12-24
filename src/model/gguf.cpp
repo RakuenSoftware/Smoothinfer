@@ -150,7 +150,10 @@ bool read_meta_value(Cursor& cur, GgufValType t, const std::string& key, MetaVal
                 (count <= 4096) &&
                 (key.find(".ple.") != std::string::npos ||
                  key.find(".recurrent_layers") != std::string::npos ||
-                 key.find(".compress_ratios") != std::string::npos);
+                 key.find(".compress_ratios") != std::string::npos ||
+                 key.find(".head_count_kv") != std::string::npos ||
+                 key.find(".feed_forward_length") != std::string::npos ||
+                 key.find(".expert_feed_forward_length") != std::string::npos);
 
             if (keep_strings && elem_type == GgufValType::String) {
                 std::vector<std::string> arr;
@@ -320,6 +323,10 @@ Status parse_single_gguf(const MmapFile& mm, ModelArchive& archive,
             ggml_dims[d] = static_cast<int64_t>(dim);
             numel *= static_cast<std::size_t>(dim);
         }
+        // Strip GGUF 4D trailing singleton dims (e.g. (3072, 262144, 1, 1) -> (3072, 262144))
+        while (ggml_dims.size() > 1 && ggml_dims.back() == 1) {
+            ggml_dims.pop_back();
+        }
         // Reverse GGML innermost-first dims -> standard row-major [out_dim, in_dim]
         ti.shape.assign(ggml_dims.rbegin(), ggml_dims.rend());
 
@@ -404,15 +411,60 @@ StatusOr<std::unique_ptr<ModelArchive>> load_gguf(const std::string& path) {
                          : raw_blocks;
     cfg.hidden_size = get_u32(p + ".embedding_length", 0);
     cfg.intermediate_size = get_u32(p + ".feed_forward_length", 0);
+    if (auto it = meta.find(p + ".feed_forward_length"); it != meta.end()) {
+        if (auto* arr = std::get_if<std::vector<int64_t>>(&it->second.v)) {
+            cfg.layer_ffn_len.resize(cfg.num_layers, 0);
+            uint32_t mx = 0;
+            for (uint32_t l = 0; l < cfg.num_layers && l < arr->size(); ++l) {
+                cfg.layer_ffn_len[l] = static_cast<uint32_t>(std::max<int64_t>(0, (*arr)[l]));
+                mx = std::max(mx, cfg.layer_ffn_len[l]);
+            }
+            if (cfg.intermediate_size == 0) cfg.intermediate_size = mx;
+        }
+    }
     cfg.num_heads = get_u32(p + ".attention.head_count", 0);
     cfg.num_kv_heads = get_u32(p + ".attention.head_count_kv", cfg.num_heads);
+    if (auto it = meta.find(p + ".attention.head_count_kv"); it != meta.end()) {
+        if (auto* arr = std::get_if<std::vector<int64_t>>(&it->second.v)) {
+            cfg.layer_kv_heads.resize(cfg.num_layers, 0);
+            uint32_t mx = 0;
+            for (uint32_t l = 0; l < cfg.num_layers && l < arr->size(); ++l) {
+                cfg.layer_kv_heads[l] = static_cast<uint32_t>(std::max<int64_t>(0, (*arr)[l]));
+                mx = std::max(mx, cfg.layer_kv_heads[l]);
+            }
+            if (mx > 0) cfg.num_kv_heads = mx;
+        }
+    }
     cfg.max_seq_len = get_u32(p + ".context_length", 4096);
     cfg.rms_norm_eps = get_f32(p + ".attention.layer_norm_rms_epsilon", 1e-5f);
+    cfg.layer_norm_eps = get_f32(p + ".attention.layer_norm_epsilon", 1e-6f);
     cfg.rope_theta = get_f32(p + ".rope.freq_base", 10000.0f);
     cfg.num_experts = get_u32(p + ".expert_count", 0);
     cfg.num_experts_per_tok = get_u32(p + ".expert_used_count", 0);
     cfg.moe_intermediate_size = get_u32(p + ".expert_feed_forward_length", cfg.intermediate_size);
+    if (auto it = meta.find(p + ".expert_feed_forward_length"); it != meta.end()) {
+        if (auto* arr = std::get_if<std::vector<int64_t>>(&it->second.v)) {
+            cfg.layer_moe_ffn_len.resize(cfg.num_layers, 0);
+            uint32_t mx = 0;
+            for (uint32_t l = 0; l < cfg.num_layers && l < arr->size(); ++l) {
+                cfg.layer_moe_ffn_len[l] = static_cast<uint32_t>(std::max<int64_t>(0, (*arr)[l]));
+                mx = std::max(mx, cfg.layer_moe_ffn_len[l]);
+            }
+            if (mx > 0) cfg.moe_intermediate_size = mx;
+        }
+    }
     cfg.shared_expert_intermediate_size = get_u32(p + ".expert_shared_feed_forward_length", 0);
+    cfg.moe_latent_size = get_u32(p + ".moe_latent_size", 0);
+    cfg.expert_weights_scale = get_f32(p + ".expert_weights_scale", 1.0f);
+    if (auto it = meta.find(p + ".expert_weights_norm"); it != meta.end()) {
+        cfg.norm_topk_prob = it->second.as_bool(true);
+    }
+    if (get_u32(p + ".expert_gating_func", 0) == 2u) {
+        cfg.expert_gating_sigmoid = true;
+    }
+    if (auto it = meta.find(p + ".router_bias_space"); it != meta.end()) {
+        cfg.router_bias_on_logits = (it->second.as_str() == "logit");
+    }
 
     // Gemma / Mistral / DeepSeek MLA / Qwen4-Exp metadata
     cfg.sliding_window = get_u32(p + ".attention.sliding_window", 0);
@@ -515,6 +567,21 @@ StatusOr<std::unique_ptr<ModelArchive>> load_gguf(const std::string& path) {
         cfg.gdn_tiled_v_heads = true;
     } else if (p == "qwen35" || p == "qwen35moe" || p == "qwen3next") {
         cfg.gdn_tiled_v_heads = true;
+    } else if (p == "nemochonk") {
+        cfg.hc_static = true;
+        cfg.gdn_householder_count = 3u;
+        cfg.gdn_decay_min = get_f32(p + ".ssm.decay_min", 0.0f);
+        cfg.gdn_gate_before_norm = true;
+        cfg.gdn_sigmoid_gate = false;
+        cfg.gdn_tiled_v_heads = false;
+        cfg.no_rope = true;
+        cfg.relu_clamp = 16.0f;
+        if (!cfg.layer_kv_heads.empty()) {
+            cfg.layer_is_gdn.resize(cfg.num_layers, 0);
+            for (uint32_t l = 0; l < cfg.num_layers; ++l) {
+                cfg.layer_is_gdn[l] = (cfg.layer_kv_heads[l] == 0u) ? 1u : 0u;
+            }
+        }
     }
 
     // Check QK-norm, QKV-bias, and gated-Q across trunk layers (layer 0 may be GDN in hybrid models).

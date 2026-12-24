@@ -60,24 +60,40 @@ struct ModelConfig {
     uint32_t moe_intermediate_size = 0;
     uint32_t shared_expert_intermediate_size = 0;
     bool norm_topk_prob = true;
+    uint32_t moe_latent_size = 0;        // NemoChonk latent MoE bottleneck (e.g. 768)
+    float expert_weights_scale = 1.0f;   // NemoChonk routed weight multiplier (e.g. 3.16)
+    bool expert_gating_sigmoid = false;  // true when expert_gating_func == 2 (sigmoid)
+    bool router_bias_on_logits = false;  // true -> bias on logits; false -> bias on sigmoid score
+    float relu_clamp = 0.0f;             // >0 -> soft-tanh clamped ReLU^2: relu(cap*tanh(x/cap))^2
+    float layer_norm_eps = 1e-6f;        // Standard LayerNorm eps (indexer norms)
 
-    // Partial RoPE & Gated Attention (Qwen3.5 / Qwen4-Exp)
+    // Per-layer heterogeneous schedules (optional; empty -> uniform global value)
+    std::vector<uint32_t> layer_kv_heads;
+    std::vector<uint32_t> layer_ffn_len;
+    std::vector<uint32_t> layer_moe_ffn_len;
+
+    // Partial RoPE & Gated Attention (Qwen3.5 / Qwen4-Exp / NemoChonk)
     uint32_t rope_dim = 0;               // 0 = full head_dim; >0 = rotate only first rope_dim dims
+    bool no_rope = false;                // NemoChonk MQA full attention omits RoPE
     bool has_attn_output_gate = false;   // Q projection emits interleaved [Q, gate] per head
 
-    // Hybrid Linear-Attention / SSM (Gated DeltaNet / Qwen3.5 / Qwen3-Next / Qwen4-Exp)
-    std::vector<uint8_t> layer_is_gdn;   // Empty or size == num_layers (1 = GDN linear-attn layer)
+    // Hybrid Linear-Attention / SSM (Gated DeltaNet / Gated DeltaProduct / Qwen3.5 / Qwen4 / NemoChonk)
+    std::vector<uint8_t> layer_is_gdn;   // Empty or size == num_layers (1 = GDN/GDP linear-attn layer)
     uint32_t gdn_conv_kernel = 4;
     uint32_t gdn_num_k_heads = 0;
     uint32_t gdn_num_v_heads = 0;
     uint32_t gdn_head_k_dim = 0;
     uint32_t gdn_head_v_dim = 0;
-    bool gdn_sigmoid_gate = false;       // Qwen4-Exp uses sigmoid(z); Qwen3.5 uses silu(z)
+    uint32_t gdn_householder_count = 1;  // 1 = standard GDN; 3 = NemoChonk Gated DeltaProduct
+    float gdn_decay_min = 0.0f;          // < 0 clamps log-decay g to [gdn_decay_min, 0]
+    bool gdn_gate_before_norm = false;   // NemoChonk GDP: silu(z) -> RMSNorm -> * ssm_norm[v*h]
+    bool gdn_sigmoid_gate = false;       // Qwen4-Exp uses sigmoid(z); Qwen3.5/NemoChonk use silu(z)
     bool gdn_tiled_v_heads = false;      // GGUF _LinearAttentionVReorderBase stores V heads tiled: kh = vh % nk
 
-    // Qwen4-Exp Hyper-Connections (HC) — wide multi-stream residual (hc_count * hidden_size)
-    uint32_t hc_count = 0;               // 0 or 1 = standard residual; >1 (e.g. 4) = HC streams
-    uint32_t hc_low_rank = 0;            // Low-rank gate waist (e.g. 256)
+    // Hyper-Connections (HC) — wide multi-stream residual (hc_count * hidden_size)
+    uint32_t hc_count = 0;               // 0 or 1 = standard residual; >1 (e.g. 3 or 4) = HC streams
+    uint32_t hc_low_rank = 0;            // Qwen4 dynamic low-rank gate waist (e.g. 256)
+    bool hc_static = false;              // NemoChonk static stream read/write/mix matrices
     uint32_t nextn_predict_layers = 0;   // Trailing MTP draft blocks excluded from trunk
 
     // Qwen4-Exp QSA Sparse Attention Indexer metadata
@@ -113,6 +129,23 @@ struct ModelConfig {
     bool is_hc() const noexcept { return hc_count > 1; }
     bool is_gdn_layer(uint32_t l) const noexcept {
         return l < layer_is_gdn.size() && layer_is_gdn[l] != 0;
+    }
+    uint32_t layer_num_kv_heads(uint32_t l) const noexcept {
+        return (l < layer_kv_heads.size()) ? layer_kv_heads[l] : num_kv_heads;
+    }
+    uint32_t layer_dense_ffn(uint32_t l) const noexcept {
+        return (l < layer_ffn_len.size()) ? layer_ffn_len[l] : intermediate_size;
+    }
+    uint32_t layer_moe_ffn(uint32_t l) const noexcept {
+        return (l < layer_moe_ffn_len.size()) ? layer_moe_ffn_len[l] : moe_intermediate_size;
+    }
+    bool layer_is_moe(uint32_t l) const noexcept {
+        if (!is_moe()) return false;
+        return layer_moe_ffn_len.empty() ? true : (l < layer_moe_ffn_len.size() && layer_moe_ffn_len[l] > 0);
+    }
+    bool layer_has_ffn(uint32_t l) const noexcept {
+        if (layer_ffn_len.empty() && layer_moe_ffn_len.empty()) return true;
+        return layer_dense_ffn(l) > 0 || layer_moe_ffn(l) > 0;
     }
     bool is_ple_layer(uint32_t l) const noexcept {
         for (uint32_t pl : ple_layers) {

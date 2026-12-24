@@ -359,12 +359,13 @@ void main() {
                 }
             }
         } else if (pc.b_dtype == 8u) {
-            // Native OCP MXFP4 (17 bytes per 32 elements)
+            // GGML-compatible OCP MXFP4 (17 bytes per 32 elements: low nibbles 0..15, high nibbles 16..31)
             uint nb = pc.K >> 5u;
             uint b_row_byte = col * nb * 17u;
             for (uint blk = tid; blk < nb; blk += 32u) {
                 uint boff = b_row_byte + blk * 17u;
-                float sc = uintBitsToFloat(read_u8(boff) << 23u);
+                uint e = read_u8(boff);
+                float sc = uintBitsToFloat((e < 2u) ? (0x00400000u << e) : (e << 23u));
                 uint kb = blk << 5u;
                 vec4 s = vec4(0.0);
                 for (uint g = 0u; g < 4u; ++g) {
@@ -373,12 +374,14 @@ void main() {
                         uint pk = (w >> (b * 8u)) & 0xFFu;
                         float q0 = kFp4Lut[pk & 0x0Fu];
                         float q1 = kFp4Lut[pk >> 4u];
-                        uint k = kb + ((g << 2u) + b) * 2u;
+                        uint j = (g << 2u) + b;
+                        uint k0 = kb + j;
+                        uint k1 = kb + j + 16u;
                         if (m_cnt == 1u) {
-                            s.x = fma(A[a0 + k], q0, fma(A[a0 + k + 1u], q1, s.x));
+                            s.x = fma(A[a0 + k0], q0, fma(A[a0 + k1], q1, s.x));
                         } else {
-                            s = fma(vec4(A[a0+k],    A[a1+k],    A[a2+k],    A[a3+k]),    vec4(q0), s);
-                            s = fma(vec4(A[a0+k+1u], A[a1+k+1u], A[a2+k+1u], A[a3+k+1u]), vec4(q1), s);
+                            s = fma(vec4(A[a0+k0], A[a1+k0], A[a2+k0], A[a3+k0]), vec4(q0), s);
+                            s = fma(vec4(A[a0+k1], A[a1+k1], A[a2+k1], A[a3+k1]), vec4(q1), s);
                         }
                     }
                 }
