@@ -242,7 +242,7 @@ int main() {
             return http_request_loopback(port, method, path, req_body, status, resp_body);
         }
         CapturedResponse cap;
-        server.dispatch_local({method, path, {}, req_body}, cap);
+        server.dispatch_local({method, path, {}, req_body, "", false}, cap);
         status = cap.status;
         resp_body = cap.body;
         return true;

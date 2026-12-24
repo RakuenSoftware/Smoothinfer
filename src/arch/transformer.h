@@ -49,6 +49,32 @@ struct ExecStats {
     uint32_t generated_tokens = 0;
 };
 
+// Host-side snapshot of all recurrent layer states (GDN/GDP conv+ssm & Qwen4 PLE rolling history)
+// so multi-session KV caches and continuous batching stay 100% bit-exact on hybrid recurrent models.
+struct RecurrentStateSnapshot {
+    struct GdnLayerSnap {
+        uint32_t layer_idx = 0;
+        std::vector<float> conv_state;
+        std::vector<float> ssm_state;
+    };
+
+    bool has_ple = false;
+    PleState ple_state;
+    std::vector<std::pair<uint32_t, std::vector<float>>> ple_conv_hists;
+    std::vector<GdnLayerSnap> gdn_layers;
+
+    bool empty() const noexcept { return !has_ple && gdn_layers.empty(); }
+    std::size_t memory_bytes() const noexcept {
+        std::size_t b = ple_state.conv_hist.size() * sizeof(float) +
+                        ple_state.tok_hist.size() * sizeof(int32_t);
+        for (const auto& [_, v] : ple_conv_hists) b += v.size() * sizeof(float);
+        for (const auto& g : gdn_layers) {
+            b += (g.conv_state.size() + g.ssm_state.size()) * sizeof(float);
+        }
+        return b;
+    }
+};
+
 class TransformerModel {
 public:
     static StatusOr<std::unique_ptr<TransformerModel>> load(
@@ -69,7 +95,16 @@ public:
     MoeHeatTracker& mutable_moe_heat() noexcept { return moe_heat_; }
 
     void reset_kv() noexcept;
+    void reset_recurrent_state() noexcept;
     void truncate_kv(uint32_t new_len) noexcept;
+
+    // Recurrent-state (GDN/GDP/PLE) snapshot & restore for multi-session caching and prefix forking.
+    bool has_recurrent_state() const noexcept;
+    StatusOr<RecurrentStateSnapshot> snapshot_recurrent_state() const;
+    Status restore_recurrent_state(const RecurrentStateSnapshot& snap);
+
+    const std::vector<int32_t>& cached_prefix_tokens() const noexcept { return cached_prefix_tokens_; }
+    void set_cached_prefix_tokens(std::vector<int32_t> tokens) { cached_prefix_tokens_ = std::move(tokens); }
 
     // Allocates an isolated PagedKVCache matching this model's placement & KVDType (for continuous batching).
     StatusOr<PagedKVCache> allocate_kv_cache(uint32_t max_seq_len = 0) const;

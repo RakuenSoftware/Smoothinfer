@@ -83,9 +83,11 @@ void print_usage() {
         << "  --draft-model <path>  Optional draft model for heterogeneous speculative decoding\n"
         << "  --draft-devices <csv> Target device IDs for the draft model (e.g. cpu:0)\n"
         << "  --draft-k <N>         Draft tokens proposed per verify step (default: 4)\n"
-        << "  --serve               Start OpenAI + Anthropic HTTP/SSE inference server\n"
+        << "  --serve               Start OpenAI + Anthropic + Aimee HTTP/SSE inference server\n"
         << "  --host <addr>         HTTP bind address (default: 0.0.0.0)\n"
-        << "  --port <port>         HTTP listen port (default: 8080)\n"
+        << "  --port <port>         HTTP listen port (default: 8080; 0 disables TCP if --unix-socket set)\n"
+        << "  --unix-socket <path>  Bind a zero-TCP-overhead Unix Domain Socket for local Aimee IPC\n"
+        << "  --max-kv-slots <N>    Multi-session & native-bank KV + recurrent slots (default: 12)\n"
         << "  --prompt <text>       Prompt text for CLI inference\n"
         << "  --max-tokens <N>      Maximum tokens to generate (default: 64)\n"
         << "  --max-seq-len <N>     Maximum KV cache sequence length (default: 2048)\n"
@@ -284,6 +286,11 @@ int main(int argc, char** argv) {
     bool serve_mode = false;
     std::string host = "0.0.0.0";
     uint16_t port = 8080;
+    bool port_explicit = false;
+    std::string unix_socket_path;
+    uint32_t max_kv_slots = 12;
+    uint32_t max_batch_size = 1;
+    uint32_t prefill_chunk = 128;
     std::string inspect_path;
     std::string model_path;
     std::string model_alias;
@@ -296,8 +303,6 @@ int main(int argc, char** argv) {
     std::string devices_use_csv;
     std::string prefill_devices_csv;
     std::string decode_devices_csv;
-    uint32_t max_batch_size = 4;
-    uint32_t prefill_chunk = 128;
     std::string split_csv_str;
     bool enable_hetero_tp = false;
     bool auto_parallel = false;
@@ -341,6 +346,11 @@ int main(int argc, char** argv) {
             host = argv[++i];
         } else if (arg == "--port" && i + 1 < argc) {
             port = static_cast<uint16_t>(std::stoul(argv[++i]));
+            port_explicit = true;
+        } else if (arg == "--unix-socket" && i + 1 < argc) {
+            unix_socket_path = argv[++i];
+        } else if (arg == "--max-kv-slots" && i + 1 < argc) {
+            max_kv_slots = static_cast<uint32_t>(std::stoul(argv[++i]));
         } else if (arg == "--alias" && i + 1 < argc) {
             model_alias = argv[++i];
         } else if (arg == "--embed-model" && i + 1 < argc) {
@@ -517,7 +527,11 @@ int main(int argc, char** argv) {
     };
 
     if (serve_mode) {
-        si::FleetScheduler scheduler;
+        si::FleetSchedulerConfig sched_cfg{};
+        sched_cfg.max_kv_slots = std::max<uint32_t>(1u, max_kv_slots);
+        sched_cfg.max_batch_size = std::max<uint32_t>(1u, max_batch_size);
+        sched_cfg.prefill_chunk_size = std::max<uint32_t>(16u, prefill_chunk);
+        si::FleetScheduler scheduler(sched_cfg);
         if (!model_path.empty()) {
             auto ar_or = si::load_model_archive(model_path);
             if (!ar_or) {
@@ -582,22 +596,42 @@ int main(int argc, char** argv) {
         }
 
         si::ApiRouter router(registry, scheduler);
+        if (!unix_socket_path.empty()) {
+            router.set_unix_socket_path(unix_socket_path);
+        }
         si::HttpServer server;
         server.set_handler([&router](const si::HttpRequest& r, si::HttpResponseWriter& w) {
             router.handle(r, w);
         });
-        st = server.start(host, port);
-        if (!st) {
-            std::cerr << "Failed to start HTTP server: " << st.to_string() << "\n";
-            return 1;
+        const bool start_tcp = unix_socket_path.empty() || !port_explicit || port > 0;
+        if (start_tcp) {
+            st = server.start(host, port);
+            if (!st) {
+                std::cerr << "Failed to start HTTP server: " << st.to_string() << "\n";
+                return 1;
+            }
+        }
+        if (!unix_socket_path.empty()) {
+            st = server.start_unix(unix_socket_path);
+            if (!st) {
+                std::cerr << "Failed to start Unix Domain Socket server: " << st.to_string() << "\n";
+                return 1;
+            }
         }
         g_active_server = &server;
         std::signal(SIGINT, handle_shutdown_signal);
         std::signal(SIGTERM, handle_shutdown_signal);
-        std::cout << "Smoothinfer server listening on http://" << host << ":" << server.bound_port()
-                  << "\n  OpenAI:    /v1/chat/completions, /v1/completions, /v1/embeddings, /v1/models"
-                  << "\n  Anthropic: /v1/messages"
-                  << "\n  Ops:       /health, /metrics, /v1/devices\n" << std::flush;
+        std::cout << "Smoothinfer server listening:";
+        if (start_tcp) {
+            std::cout << " http://" << host << ":" << server.bound_port();
+        }
+        if (!unix_socket_path.empty()) {
+            std::cout << " unix://" << unix_socket_path;
+        }
+        std::cout << "\n  OpenAI:       /v1/chat/completions, /v1/completions, /v1/embeddings, /v1/models"
+                  << "\n  Anthropic:    /v1/messages"
+                  << "\n  Aimee Native: /v1/native/banks, /v1/native/banks/delete (native_bank_id)"
+                  << "\n  Ops:          /health, /metrics, /v1/devices\n" << std::flush;
         server.wait();
         g_active_server = nullptr;
         scheduler.shutdown();

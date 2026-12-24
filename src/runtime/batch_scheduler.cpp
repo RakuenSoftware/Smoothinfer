@@ -119,6 +119,7 @@ void ContinuousBatchScheduler::admit_pending_locked() {
 
         s.occupied = true;
         s.kv_cache.reset();
+        s.recurrent_state = {};
         s.req = std::move(item.req);
         s.promise = std::move(item.promise);
         s.prompt_ids = std::move(prompt_ids);
@@ -142,6 +143,7 @@ void ContinuousBatchScheduler::finish_slot(ActiveSlot& slot, StatusOr<Generation
     slot.promise.set_value(std::move(res));
     slot.occupied = false;
     slot.kv_cache.reset();
+    slot.recurrent_state = {};
     slot.prompt_ids.clear();
     slot.generated_ids.clear();
     slot.full_text.clear();
@@ -172,8 +174,15 @@ void ContinuousBatchScheduler::loop() {
         for (auto& slot : slots_) {
             if (!slot.occupied) continue;
 
-            // Bind this slot's isolated PagedKVCache into the model in O(1)
+            // Bind this slot's isolated PagedKVCache + recurrent state into the model
             model_.swap_kv_cache(slot.kv_cache);
+            if (model_.has_recurrent_state()) {
+                if (slot.prefill_pos == 0) {
+                    model_.reset_recurrent_state();
+                } else {
+                    (void)model_.restore_recurrent_state(slot.recurrent_state);
+                }
+            }
 
             StatusOr<std::vector<float>> logits_or = Status::ok();
             bool produced_token = false;
@@ -205,7 +214,11 @@ void ContinuousBatchScheduler::loop() {
                 if (logits_or) produced_token = true;
             }
 
-            // Restore slot's PagedKVCache before completing or advancing to next slot
+            // Save recurrent state & restore slot's PagedKVCache before advancing
+            if (model_.has_recurrent_state() && logits_or) {
+                auto snap_or = model_.snapshot_recurrent_state();
+                if (snap_or) slot.recurrent_state = std::move(*snap_or);
+            }
             model_.swap_kv_cache(slot.kv_cache);
 
             if (!logits_or) {
@@ -228,7 +241,10 @@ void ContinuousBatchScheduler::loop() {
                 continue;
             }
 
-            const int32_t next_tok = slot.sampler.sample(*logits_or);
+            GrammarConstraint* grammar = slot.req.grammar.get();
+            const int32_t next_tok = grammar
+                                         ? slot.sampler.sample(*logits_or, grammar, cfg.eos_token_id)
+                                         : slot.sampler.sample(*logits_or);
             if (slot.generated_ids.empty()) {
                 slot.ttft_ms = static_cast<double>(now_us() - slot.start_us) / 1000.0;
             }

@@ -12,7 +12,9 @@
 
 #include "comm/transfer.h"
 #include "core/json.h"
+#include "core/timer.h"
 #include "model/chat_template.h"
+#include "runtime/grammar.h"
 
 namespace si {
 
@@ -218,6 +220,168 @@ struct ParsedToolCall {
     std::string arguments_json;  // Valid JSON object string
 };
 
+std::string extract_session_id(const HttpRequest& req, const JsonValue& j) {
+    if (auto it = req.headers.find("x-aimee-session-id"); it != req.headers.end() && !it->second.empty()) {
+        return it->second;
+    }
+    if (const auto* s = j.find("session_id"); s && s->is_string() && !s->as_string().empty()) {
+        return s->as_string();
+    }
+    if (const auto* meta = j.find("metadata"); meta && meta->is_object()) {
+        if (const auto* uid = meta->find("user_id"); uid && uid->is_string() && !uid->as_string().empty()) {
+            return uid->as_string();
+        }
+    }
+    return "";
+}
+
+std::vector<ToolGrammarSpec> extract_tool_specs(const JsonValue* tools_v, bool anthropic_format) {
+    std::vector<ToolGrammarSpec> out;
+    if (!tools_v || !tools_v->is_array()) return out;
+    for (const auto& item : tools_v->as_array()) {
+        if (!item.is_object()) continue;
+        const JsonValue* src = &item;
+        if (!anthropic_format) {
+            if (const auto* fn = item.find("function"); fn && fn->is_object()) {
+                src = fn;
+            }
+        }
+        const auto* name = src->find("name");
+        if (!name || !name->is_string() || name->as_string().empty()) continue;
+        ToolGrammarSpec spec;
+        spec.name = name->as_string();
+        if (const auto* sch = src->find(anthropic_format ? "input_schema" : "parameters")) {
+            spec.parameters_schema = *sch;
+        }
+        out.push_back(std::move(spec));
+    }
+    return out;
+}
+
+void parse_tool_choice(const JsonValue* tc_v, bool anthropic_format,
+                       ToolChoiceMode& mode, std::string& forced_name) {
+    mode = ToolChoiceMode::Auto;
+    forced_name.clear();
+    if (!tc_v) return;
+    if (tc_v->is_string()) {
+        const auto& s = tc_v->as_string();
+        if (s == "none") mode = ToolChoiceMode::None;
+        else if (s == "required" || s == "any") mode = ToolChoiceMode::Required;
+        else mode = ToolChoiceMode::Auto;
+        return;
+    }
+    if (tc_v->is_object()) {
+        const auto* t = tc_v->find("type");
+        const std::string tstr = (t && t->is_string()) ? t->as_string() : "";
+        if (tstr == "none") {
+            mode = ToolChoiceMode::None;
+        } else if (tstr == "any" || tstr == "required") {
+            mode = ToolChoiceMode::Required;
+        } else if (tstr == "tool") {
+            if (const auto* n = tc_v->find("name"); n && n->is_string() && !n->as_string().empty()) {
+                mode = ToolChoiceMode::Forced;
+                forced_name = n->as_string();
+            }
+        } else if (tstr == "function") {
+            if (const auto* fn = tc_v->find("function"); fn && fn->is_object()) {
+                if (const auto* n = fn->find("name"); n && n->is_string() && !n->as_string().empty()) {
+                    mode = ToolChoiceMode::Forced;
+                    forced_name = n->as_string();
+                }
+            } else if (!anthropic_format) {
+                if (const auto* n = tc_v->find("name"); n && n->is_string() && !n->as_string().empty()) {
+                    mode = ToolChoiceMode::Forced;
+                    forced_name = n->as_string();
+                }
+            }
+        }
+    }
+}
+
+bool has_cache_control_marker(const JsonValue* v) {
+    if (!v) return false;
+    if (v->is_object()) {
+        return v->find("cache_control") != nullptr;
+    }
+    if (v->is_array()) {
+        for (const auto& blk : v->as_array()) {
+            if (blk.is_object() && blk.find("cache_control") != nullptr) return true;
+        }
+    }
+    return false;
+}
+
+std::string extract_query_param(std::string_view query, std::string_view key) {
+    std::size_t pos = 0;
+    while (pos < query.size()) {
+        const auto amp = query.find('&', pos);
+        const std::string_view pair = (amp == std::string_view::npos)
+                                          ? query.substr(pos)
+                                          : query.substr(pos, amp - pos);
+        const auto eq = pair.find('=');
+        if (eq != std::string_view::npos && pair.substr(0, eq) == key) {
+            // Minimal percent-decoding for model IDs
+            std::string_view raw = pair.substr(eq + 1);
+            std::string out;
+            out.reserve(raw.size());
+            for (std::size_t i = 0; i < raw.size(); ++i) {
+                if (raw[i] == '%' && i + 2 < raw.size()) {
+                    auto hex_val = [](char c) -> int {
+                        if (c >= '0' && c <= '9') return c - '0';
+                        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+                        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+                        return -1;
+                    };
+                    const int hi = hex_val(raw[i + 1]);
+                    const int lo = hex_val(raw[i + 2]);
+                    if (hi >= 0 && lo >= 0) {
+                        out.push_back(static_cast<char>((hi << 4) | lo));
+                        i += 2;
+                        continue;
+                    }
+                } else if (raw[i] == '+') {
+                    out.push_back(' ');
+                    continue;
+                }
+                out.push_back(raw[i]);
+            }
+            return out;
+        }
+        if (amp == std::string_view::npos) break;
+        pos = amp + 1;
+    }
+    return "";
+}
+
+std::string build_system_checkpoint_prefix(const ModelTemplateInfo& tmpl_info,
+                                           const std::vector<ChatMessage>& msgs) {
+    if (msgs.size() < 2 || msgs[0].role != "system") return "";
+    std::vector<ChatMessage> sys_only = {msgs[0]};
+    return ChatTemplateRenderer::render(
+        tmpl_info.chat_template, tmpl_info.arch, sys_only, false,
+        tmpl_info.bos_token, tmpl_info.eos_token).prompt;
+}
+
+void attach_telemetry_headers(HttpResponseWriter& res, const std::string& session_id,
+                              const GenerationResult& out) {
+    if (!session_id.empty()) {
+        res.set_header("X-Smoothinfer-Session-Id", session_id);
+    }
+    res.set_header("X-Smoothinfer-Session-Slot", std::to_string(out.session_slot));
+    res.set_header("X-Smoothinfer-Cached-Tokens", std::to_string(out.cached_prefix_tokens));
+    {
+        char buf[32];
+        std::snprintf(buf, sizeof(buf), "%.2f", out.ttft_ms);
+        res.set_header("X-Smoothinfer-TTFT-Ms", buf);
+    }
+    if (out.decode_ms > 0.0 && out.completion_tokens > 0) {
+        char buf[32];
+        const double tps = static_cast<double>(out.completion_tokens) * 1000.0 / out.decode_ms;
+        std::snprintf(buf, sizeof(buf), "%.2f", tps);
+        res.set_header("X-Smoothinfer-Decode-TPS", buf);
+    }
+}
+
 bool parse_tool_call_payload(std::string_view payload, const std::string& id, ParsedToolCall& out) {
     // Trim whitespace
     while (!payload.empty() && std::isspace(static_cast<unsigned char>(payload.front()))) payload.remove_prefix(1);
@@ -245,11 +409,12 @@ bool parse_tool_call_payload(std::string_view payload, const std::string& id, Pa
     return true;
 }
 
-// Incremental XML tag parser handling <think>...</think> and <tool_call>...</tool_call>
-// cleanly even when tags are split across arbitrary streaming token boundaries.
+// Incremental tag parser handling <think>...</think>, [THINK]...[/THINK],
+// <tool_call>...</tool_call>, and Mistral [TOOL_CALLS][...] cleanly even when tags
+// are split across arbitrary streaming token boundaries.
 class StreamTagParser {
 public:
-    enum class Mode { Text, Thinking, ToolCall };
+    enum class Mode { Text, ThinkingXml, ThinkingMistral, ToolCallXml, ToolCallMistral };
 
     struct Callbacks {
         std::function<bool(std::string_view)> on_text;
@@ -292,30 +457,72 @@ private:
         return s.empty() || !cb_.on_thinking || cb_.on_thinking(s);
     }
 
+    bool emit_mistral_tool_array(std::string_view json_arr) {
+        auto parsed = parse_json(json_arr);
+        if (!parsed) return false;
+        if (parsed->is_array()) {
+            bool any = false;
+            for (const auto& elem : parsed->as_array()) {
+                ParsedToolCall tc;
+                const std::string tcid = id_prefix_ + "_" + std::to_string(++tool_seq_);
+                if (parse_tool_call_payload(stringify_json(elem), tcid, tc)) {
+                    any = true;
+                    if (cb_.on_tool_call && !cb_.on_tool_call(tc)) return false;
+                }
+            }
+            return any;
+        }
+        if (parsed->is_object()) {
+            ParsedToolCall tc;
+            const std::string tcid = id_prefix_ + "_" + std::to_string(++tool_seq_);
+            if (parse_tool_call_payload(json_arr, tcid, tc)) {
+                return !cb_.on_tool_call || cb_.on_tool_call(tc);
+            }
+        }
+        return false;
+    }
+
     bool process(bool eof) {
-        static constexpr std::string_view kThinkOpen  = "<think>";
-        static constexpr std::string_view kThinkClose = "</think>";
-        static constexpr std::string_view kToolOpen   = "<tool_call>";
-        static constexpr std::string_view kToolClose  = "</tool_call>";
+        static constexpr std::string_view kThinkOpen     = "<think>";
+        static constexpr std::string_view kThinkClose    = "</think>";
+        static constexpr std::string_view kMThinkOpen    = "[THINK]";
+        static constexpr std::string_view kMThinkClose   = "[/THINK]";
+        static constexpr std::string_view kToolOpen      = "<tool_call>";
+        static constexpr std::string_view kToolClose     = "</tool_call>";
+        static constexpr std::string_view kMToolOpen     = "[TOOL_CALLS]";
 
         while (!buf_.empty()) {
             if (mode_ == Mode::Text) {
-                const std::size_t p_think = buf_.find(kThinkOpen);
-                const std::size_t p_tool  = buf_.find(kToolOpen);
-                const std::size_t next = std::min(p_think, p_tool);
+                const std::size_t p_think  = buf_.find(kThinkOpen);
+                const std::size_t p_mthink = buf_.find(kMThinkOpen);
+                const std::size_t p_tool   = buf_.find(kToolOpen);
+                const std::size_t p_mtool  = buf_.find(kMToolOpen);
+                const std::size_t next = std::min({p_think, p_mthink, p_tool, p_mtool});
                 if (next != std::string::npos) {
                     if (next > 0 && !emit_text(std::string_view(buf_).substr(0, next))) return false;
                     if (next == p_think) {
                         buf_.erase(0, next + kThinkOpen.size());
-                        mode_ = Mode::Thinking;
-                    } else {
+                        mode_ = Mode::ThinkingXml;
+                    } else if (next == p_mthink) {
+                        buf_.erase(0, next + kMThinkOpen.size());
+                        mode_ = Mode::ThinkingMistral;
+                    } else if (next == p_tool) {
                         buf_.erase(0, next + kToolOpen.size());
                         tool_buf_.clear();
-                        mode_ = Mode::ToolCall;
+                        mode_ = Mode::ToolCallXml;
+                    } else {
+                        buf_.erase(0, next + kMToolOpen.size());
+                        tool_buf_.clear();
+                        mistral_depth_ = 0;
+                        mistral_in_str_ = false;
+                        mistral_esc_ = false;
+                        mistral_started_ = false;
+                        mode_ = Mode::ToolCallMistral;
                     }
                     continue;
                 }
-                const std::size_t keep = eof ? 0 : partial_tag_suffix_len(buf_, {kThinkOpen, kToolOpen});
+                const std::size_t keep = eof ? 0 : partial_tag_suffix_len(
+                    buf_, {kThinkOpen, kMThinkOpen, kToolOpen, kMToolOpen});
                 const std::size_t flush_len = buf_.size() - keep;
                 if (flush_len > 0) {
                     if (!emit_text(std::string_view(buf_).substr(0, flush_len))) return false;
@@ -324,15 +531,17 @@ private:
                 break;
             }
 
-            if (mode_ == Mode::Thinking) {
-                const std::size_t p_end = buf_.find(kThinkClose);
+            if (mode_ == Mode::ThinkingXml || mode_ == Mode::ThinkingMistral) {
+                const std::string_view close_tag =
+                    (mode_ == Mode::ThinkingXml) ? kThinkClose : kMThinkClose;
+                const std::size_t p_end = buf_.find(close_tag);
                 if (p_end != std::string::npos) {
                     if (p_end > 0 && !emit_thinking(std::string_view(buf_).substr(0, p_end))) return false;
-                    buf_.erase(0, p_end + kThinkClose.size());
+                    buf_.erase(0, p_end + close_tag.size());
                     mode_ = Mode::Text;
                     continue;
                 }
-                const std::size_t keep = eof ? 0 : partial_tag_suffix_len(buf_, {kThinkClose});
+                const std::size_t keep = eof ? 0 : partial_tag_suffix_len(buf_, {close_tag});
                 const std::size_t flush_len = buf_.size() - keep;
                 if (flush_len > 0) {
                     if (!emit_thinking(std::string_view(buf_).substr(0, flush_len))) return false;
@@ -341,7 +550,7 @@ private:
                 break;
             }
 
-            if (mode_ == Mode::ToolCall) {
+            if (mode_ == Mode::ToolCallXml) {
                 const std::size_t p_end = buf_.find(kToolClose);
                 if (p_end != std::string::npos) {
                     tool_buf_.append(buf_, 0, p_end);
@@ -351,7 +560,6 @@ private:
                     if (parse_tool_call_payload(tool_buf_, tcid, tc)) {
                         if (cb_.on_tool_call && !cb_.on_tool_call(tc)) return false;
                     } else {
-                        // Malformed tool call -> emit as raw text so nothing is lost.
                         if (!emit_text("<tool_call>" + tool_buf_ + "</tool_call>")) return false;
                     }
                     tool_buf_.clear();
@@ -374,6 +582,60 @@ private:
                 }
                 break;
             }
+
+            if (mode_ == Mode::ToolCallMistral) {
+                // Consume balanced JSON array/object following [TOOL_CALLS]
+                std::size_t consumed = 0;
+                bool done = false;
+                for (; consumed < buf_.size(); ++consumed) {
+                    const char c = buf_[consumed];
+                    tool_buf_.push_back(c);
+                    if (!mistral_started_) {
+                        if (std::isspace(static_cast<unsigned char>(c))) continue;
+                        if (c == '[' || c == '{') {
+                            mistral_started_ = true;
+                            mistral_depth_ = 1;
+                            continue;
+                        }
+                        // Not JSON; bail back to text.
+                        done = true;
+                        ++consumed;
+                        break;
+                    }
+                    if (mistral_in_str_) {
+                        if (mistral_esc_) {
+                            mistral_esc_ = false;
+                        } else if (c == '\\') {
+                            mistral_esc_ = true;
+                        } else if (c == '"') {
+                            mistral_in_str_ = false;
+                        }
+                    } else {
+                        if (c == '"') {
+                            mistral_in_str_ = true;
+                        } else if (c == '[' || c == '{') {
+                            ++mistral_depth_;
+                        } else if (c == ']' || c == '}') {
+                            if (--mistral_depth_ == 0) {
+                                done = true;
+                                ++consumed;
+                                break;
+                            }
+                        }
+                    }
+                }
+                buf_.erase(0, consumed);
+                if (done || eof) {
+                    if (!emit_mistral_tool_array(tool_buf_)) {
+                        if (!emit_text("[TOOL_CALLS]" + tool_buf_)) return false;
+                    }
+                    tool_buf_.clear();
+                    mode_ = Mode::Text;
+                    if (!done) break;
+                    continue;
+                }
+                break;
+            }
         }
         return true;
     }
@@ -384,6 +646,10 @@ private:
     std::string buf_;
     std::string tool_buf_;
     uint32_t tool_seq_ = 0;
+    int mistral_depth_ = 0;
+    bool mistral_in_str_ = false;
+    bool mistral_esc_ = false;
+    bool mistral_started_ = false;
 };
 
 struct StructuredOutput {
@@ -456,6 +722,14 @@ void ApiRouter::handle(const HttpRequest& req, HttpResponseWriter& res) {
         handle_embeddings(req, res);
     } else if (req.method == "POST" && req.path == "/v1/messages") {
         handle_anthropic_messages(req, res);
+    } else if (req.method == "GET" && req.path == "/v1/native/banks") {
+        handle_native_banks_list(req, res);
+    } else if (req.method == "POST" && req.path == "/v1/native/banks") {
+        handle_native_banks_prepare(req, res);
+    } else if (req.method == "POST" && req.path == "/v1/native/banks/delete") {
+        handle_native_banks_delete(req, res);
+    } else if (req.method == "POST" && req.path == "/tokenize") {
+        handle_tokenize(req, res);
     } else {
         send_json_error(res, 404, "not_found_error", "Unknown endpoint: " + req.method + " " + req.path);
     }
@@ -519,7 +793,8 @@ void ApiRouter::handle_models(HttpResponseWriter& res) {
            << R"(","object":"model","created":)" << now
            << R"(,"owned_by":"smoothinfer","role":")" << json_esc(m.role)
            << R"(","arch":")" << json_esc(m.arch)
-           << R"(","layers":)" << m.num_layers
+           << R"(","max_model_len":)" << m.max_seq_len
+           << R"(,"layers":)" << m.num_layers
            << R"(,"is_moe":)" << (m.is_moe ? "true" : "false")
            << R"(,"speculative":)" << (m.has_speculative_draft ? "true" : "false")
            << R"(,"cross_device_cuts":)" << m.cross_device_cuts
@@ -587,6 +862,29 @@ void ApiRouter::handle_chat_completions(const HttpRequest& req, HttpResponseWrit
 
     GenerationRequest greq;
     if (const auto* m = j.find("model"); m && m->is_string()) greq.model_id = m->as_string();
+    greq.session_id = extract_session_id(req, j);
+
+    // Resolve true 3-slot Aimee Native banks:
+    //   Slot 0 (persona) -> Slot 1 (native tools via parent_bank_id) -> Slot 2 (memory bank or ephemeral out-of-prompt memory)
+    std::string slot0_bank_id;
+    std::string slot1_bank_id;
+    std::string slot2_bank_id;
+    std::string slot2_memory_text;
+    if (const auto* ns = j.find("native_slots"); ns && ns->is_object()) {
+        if (const auto* v = ns->find("slot0_bank_id"); v && v->is_string()) slot0_bank_id = v->as_string();
+        if (const auto* v = ns->find("slot1_bank_id"); v && v->is_string()) slot1_bank_id = v->as_string();
+        if (const auto* v = ns->find("slot2_bank_id"); v && v->is_string()) slot2_bank_id = v->as_string();
+        if (const auto* v = ns->find("slot2_memory"); v && v->is_string()) slot2_memory_text = v->as_string();
+    }
+    if (!slot2_bank_id.empty()) {
+        greq.native_bank_id = slot2_bank_id;
+    } else if (!slot1_bank_id.empty()) {
+        greq.native_bank_id = slot1_bank_id;
+    } else if (!slot0_bank_id.empty()) {
+        greq.native_bank_id = slot0_bank_id;
+    } else if (const auto* nb = j.find("native_bank_id"); nb && nb->is_string()) {
+        greq.native_bank_id = nb->as_string();
+    }
     if (const auto* mt = j.find("max_tokens"); mt && mt->is_number()) {
         greq.max_tokens = static_cast<uint32_t>(mt->as_int(128));
     } else if (const auto* mct = j.find("max_completion_tokens"); mct && mct->is_number()) {
@@ -604,16 +902,88 @@ void ApiRouter::handle_chat_completions(const HttpRequest& req, HttpResponseWrit
     greq.stop_sequences = parse_stop_list(j.find("stop"));
 
     bool want_json = false;
-    std::string extra_sys = build_tools_system_instruction(j.find("tools"), false);
-    extra_sys += build_response_format_instruction(j.find("response_format"), want_json);
+    const auto* tools_v = j.find("tools");
+    const auto* rf_v = j.find("response_format");
+    ToolChoiceMode tc_mode = ToolChoiceMode::Auto;
+    std::string forced_tool;
+    parse_tool_choice(j.find("tool_choice"), false, tc_mode, forced_tool);
+
+    std::string extra_sys;
+    if (tc_mode != ToolChoiceMode::None) {
+        extra_sys = build_tools_system_instruction(tools_v, false);
+    }
+    extra_sys += build_response_format_instruction(rf_v, want_json);
 
     const auto tmpl_info = scheduler_.model_template_info(greq.model_id);
     const auto chat_msgs = extract_chat_messages("", j.find("messages"), extra_sys);
     const auto rendered = ChatTemplateRenderer::render(
         tmpl_info.chat_template, tmpl_info.arch, chat_msgs, true,
         tmpl_info.bos_token, tmpl_info.eos_token);
-    greq.prompt_text = rendered.prompt;
     for (const auto& s : rendered.stop_sequences) greq.stop_sequences.push_back(s);
+
+    if (!slot2_memory_text.empty()) {
+        // Out-of-prompt Slot 2 ephemeral memory: split rendered prompt before the final
+        // assistant generation header so Smoothinfer checkpoints KV + GDN/GDP/PLE right
+        // before Slot 2 without ever mutating client `messages`!
+        const auto rendered_no_gen = ChatTemplateRenderer::render(
+            tmpl_info.chat_template, tmpl_info.arch, chat_msgs, false,
+            tmpl_info.bos_token, tmpl_info.eos_token);
+        std::string gen_suffix;
+        if (rendered.prompt.size() >= rendered_no_gen.prompt.size() &&
+            rendered.prompt.compare(0, rendered_no_gen.prompt.size(), rendered_no_gen.prompt) == 0) {
+            greq.prompt_text = rendered_no_gen.prompt;
+            gen_suffix = rendered.prompt.substr(rendered_no_gen.prompt.size());
+        } else {
+            greq.prompt_text = rendered.prompt;
+        }
+        const std::vector<ChatMessage> s2_msg = {
+            ChatMessage{"system", "<aimee-memory>\n" + slot2_memory_text + "\n</aimee-memory>"}
+        };
+        greq.slot2_memory_prompt = ChatTemplateRenderer::render(
+            tmpl_info.chat_template, tmpl_info.arch, s2_msg, false, "", "").prompt;
+        greq.generation_suffix_prompt = std::move(gen_suffix);
+    } else {
+        greq.prompt_text = rendered.prompt;
+        // Fallback: checkpoint before inline <aimee-memory> if caller injected Slot 2 into messages.
+        if (const auto mem_pos = greq.prompt_text.rfind("<aimee-memory>");
+            mem_pos != std::string::npos && mem_pos > 0) {
+            greq.checkpoint_prefix_text = greq.prompt_text.substr(0, mem_pos);
+        } else if (!greq.session_id.empty() || tools_v != nullptr) {
+            greq.checkpoint_prefix_text = build_system_checkpoint_prefix(tmpl_info, chat_msgs);
+        }
+    }
+
+    // Strict token-level JSON Schema / tool-calling grammar enforcement
+    if (auto vocab = scheduler_.model_vocab_index(greq.model_id)) {
+        const auto tool_specs = (tc_mode != ToolChoiceMode::None)
+                                    ? extract_tool_specs(tools_v, false)
+                                    : std::vector<ToolGrammarSpec>{};
+        if (want_json && rf_v && rf_v->is_object()) {
+            const auto* t = rf_v->find("type");
+            if (t && t->is_string() && t->as_string() == "json_schema") {
+                const JsonValue* js = rf_v->find("json_schema");
+                const JsonValue* sch = (js && js->is_object()) ? js->find("schema") : nullptr;
+                if (sch && sch->is_object()) {
+                    auto g_or = JsonSchemaGrammar::from_json_schema(vocab, *sch);
+                    if (g_or) greq.grammar = std::move(*g_or);
+                } else {
+                    greq.grammar = JsonSchemaGrammar::from_json_object(vocab);
+                }
+            } else {
+                greq.grammar = JsonSchemaGrammar::from_json_object(vocab);
+            }
+        } else if (!tool_specs.empty()) {
+            const bool mistral_fmt = (tmpl_info.arch == "mistral" || tmpl_info.arch == "nemochonk");
+            const bool allow_think = (tc_mode != ToolChoiceMode::Forced);
+            auto g_or = JsonSchemaGrammar::from_tool_specs(
+                vocab, tool_specs, tc_mode, forced_tool, allow_think, mistral_fmt);
+            if (!g_or && tc_mode == ToolChoiceMode::Forced) {
+                send_json_error(res, 400, "invalid_request_error", g_or.status().to_string());
+                return;
+            }
+            if (g_or) greq.grammar = std::move(*g_or);
+        }
+    }
 
     const bool stream = j.find("stream") && j.find("stream")->as_bool(false);
     const std::string cid = next_request_id("chatcmpl");
@@ -676,28 +1046,41 @@ void ApiRouter::handle_chat_completions(const HttpRequest& req, HttpResponseWrit
                   << created << ",\"model\":\"" << json_esc(resolved_model)
                   << "\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"" << fin << "\"}]";
         if (out_or) {
+            const double dec_tps = (out_or->decode_ms > 0.0 && out_or->completion_tokens > 0)
+                                       ? (static_cast<double>(out_or->completion_tokens) * 1000.0 / out_or->decode_ms)
+                                       : 0.0;
             end_chunk << ",\"usage\":{\"prompt_tokens\":" << out_or->prompt_tokens
                       << ",\"completion_tokens\":" << out_or->completion_tokens
                       << ",\"total_tokens\":" << (out_or->prompt_tokens + out_or->completion_tokens)
                       << ",\"prompt_tokens_details\":{\"cached_tokens\":" << out_or->cached_prefix_tokens
-                      << "}}";
+                      << "}},\"timings\":{\"prompt_ms\":" << std::fixed << std::setprecision(2) << out_or->ttft_ms
+                      << ",\"predicted_ms\":" << out_or->decode_ms
+                      << ",\"predicted_per_second\":" << dec_tps
+                      << ",\"slot2_tokens\":" << out_or->slot2_memory_tokens
+                      << ",\"session_slot\":" << out_or->session_slot << "}";
         }
         end_chunk << "}\n\ndata: [DONE]\n\n";
         (void)res.write_sse(end_chunk.str());
+        (void)res.end_sse();
         return;
     }
 
+    const std::string req_session_id = greq.session_id;
     auto out_or = scheduler_.run_generation(std::move(greq));
     if (!out_or) {
         send_json_error(res, 500, "server_error", out_or.status().to_string());
         return;
     }
     const auto& out = *out_or;
+    attach_telemetry_headers(res, req_session_id, out);
     auto structured = parse_structured_output(out.text, "call_" + cid);
     if (want_json && !structured.text.empty()) {
         structured.text = strip_json_code_fence(structured.text);
     }
     const bool has_tools = !structured.tool_calls.empty();
+    const double dec_tps = (out.decode_ms > 0.0 && out.completion_tokens > 0)
+                               ? (static_cast<double>(out.completion_tokens) * 1000.0 / out.decode_ms)
+                               : 0.0;
 
     std::ostringstream ss;
     ss << "{\"id\":\"" << cid << "\",\"object\":\"chat.completion\",\"created\":" << created
@@ -726,7 +1109,12 @@ void ApiRouter::handle_chat_completions(const HttpRequest& req, HttpResponseWrit
        << "\"}],\"usage\":{\"prompt_tokens\":" << out.prompt_tokens
        << ",\"completion_tokens\":" << out.completion_tokens
        << ",\"total_tokens\":" << (out.prompt_tokens + out.completion_tokens)
-       << ",\"prompt_tokens_details\":{\"cached_tokens\":" << out.cached_prefix_tokens << "}}}";
+       << ",\"prompt_tokens_details\":{\"cached_tokens\":" << out.cached_prefix_tokens
+       << "}},\"timings\":{\"prompt_ms\":" << std::fixed << std::setprecision(2) << out.ttft_ms
+       << ",\"predicted_ms\":" << out.decode_ms
+       << ",\"predicted_per_second\":" << dec_tps
+       << ",\"slot2_tokens\":" << out.slot2_memory_tokens
+       << ",\"session_slot\":" << out.session_slot << "}}";
     res.send_response(200, "application/json", ss.str());
 }
 
@@ -740,6 +1128,29 @@ void ApiRouter::handle_completions(const HttpRequest& req, HttpResponseWriter& r
 
     GenerationRequest greq;
     if (const auto* m = j.find("model"); m && m->is_string()) greq.model_id = m->as_string();
+    greq.session_id = extract_session_id(req, j);
+
+    // Resolve true 3-slot Aimee Native banks:
+    //   Slot 0 (persona) -> Slot 1 (native tools via parent_bank_id) -> Slot 2 (memory bank or ephemeral out-of-prompt memory)
+    std::string slot0_bank_id;
+    std::string slot1_bank_id;
+    std::string slot2_bank_id;
+    std::string slot2_memory_text;
+    if (const auto* ns = j.find("native_slots"); ns && ns->is_object()) {
+        if (const auto* v = ns->find("slot0_bank_id"); v && v->is_string()) slot0_bank_id = v->as_string();
+        if (const auto* v = ns->find("slot1_bank_id"); v && v->is_string()) slot1_bank_id = v->as_string();
+        if (const auto* v = ns->find("slot2_bank_id"); v && v->is_string()) slot2_bank_id = v->as_string();
+        if (const auto* v = ns->find("slot2_memory"); v && v->is_string()) slot2_memory_text = v->as_string();
+    }
+    if (!slot2_bank_id.empty()) {
+        greq.native_bank_id = slot2_bank_id;
+    } else if (!slot1_bank_id.empty()) {
+        greq.native_bank_id = slot1_bank_id;
+    } else if (!slot0_bank_id.empty()) {
+        greq.native_bank_id = slot0_bank_id;
+    } else if (const auto* nb = j.find("native_bank_id"); nb && nb->is_string()) {
+        greq.native_bank_id = nb->as_string();
+    }
     if (const auto* p = j.find("prompt"); p && p->is_string()) greq.prompt_text = p->as_string();
     if (const auto* mt = j.find("max_tokens"); mt && mt->is_number()) {
         greq.max_tokens = static_cast<uint32_t>(mt->as_int(64));
@@ -852,6 +1263,29 @@ void ApiRouter::handle_anthropic_messages(const HttpRequest& req, HttpResponseWr
 
     GenerationRequest greq;
     if (const auto* m = j.find("model"); m && m->is_string()) greq.model_id = m->as_string();
+    greq.session_id = extract_session_id(req, j);
+
+    // Resolve true 3-slot Aimee Native banks:
+    //   Slot 0 (persona) -> Slot 1 (native tools via parent_bank_id) -> Slot 2 (memory bank or ephemeral out-of-prompt memory)
+    std::string slot0_bank_id;
+    std::string slot1_bank_id;
+    std::string slot2_bank_id;
+    std::string slot2_memory_text;
+    if (const auto* ns = j.find("native_slots"); ns && ns->is_object()) {
+        if (const auto* v = ns->find("slot0_bank_id"); v && v->is_string()) slot0_bank_id = v->as_string();
+        if (const auto* v = ns->find("slot1_bank_id"); v && v->is_string()) slot1_bank_id = v->as_string();
+        if (const auto* v = ns->find("slot2_bank_id"); v && v->is_string()) slot2_bank_id = v->as_string();
+        if (const auto* v = ns->find("slot2_memory"); v && v->is_string()) slot2_memory_text = v->as_string();
+    }
+    if (!slot2_bank_id.empty()) {
+        greq.native_bank_id = slot2_bank_id;
+    } else if (!slot1_bank_id.empty()) {
+        greq.native_bank_id = slot1_bank_id;
+    } else if (!slot0_bank_id.empty()) {
+        greq.native_bank_id = slot0_bank_id;
+    } else if (const auto* nb = j.find("native_bank_id"); nb && nb->is_string()) {
+        greq.native_bank_id = nb->as_string();
+    }
     if (const auto* mt = j.find("max_tokens"); mt && mt->is_number()) {
         greq.max_tokens = static_cast<uint32_t>(mt->as_int(256));
     } else {
@@ -868,9 +1302,17 @@ void ApiRouter::handle_anthropic_messages(const HttpRequest& req, HttpResponseWr
     }
     greq.stop_sequences = parse_stop_list(j.find("stop_sequences"));
 
+    const auto* sys_v = j.find("system");
+    const auto* tools_v = j.find("tools");
+    ToolChoiceMode tc_mode = ToolChoiceMode::Auto;
+    std::string forced_tool;
+    parse_tool_choice(j.find("tool_choice"), true, tc_mode, forced_tool);
+
     std::string sys_text;
-    if (const auto* sys_v = j.find("system")) sys_text = extract_content_text(*sys_v);
-    const std::string extra_sys = build_tools_system_instruction(j.find("tools"), true);
+    if (sys_v) sys_text = extract_content_text(*sys_v);
+    const std::string extra_sys = (tc_mode != ToolChoiceMode::None)
+                                      ? build_tools_system_instruction(tools_v, true)
+                                      : "";
 
     const auto tmpl_info = scheduler_.model_template_info(greq.model_id);
     const auto chat_msgs = extract_chat_messages(sys_text, j.find("messages"), extra_sys);
@@ -879,6 +1321,29 @@ void ApiRouter::handle_anthropic_messages(const HttpRequest& req, HttpResponseWr
         tmpl_info.bos_token, tmpl_info.eos_token);
     greq.prompt_text = rendered.prompt;
     for (const auto& s : rendered.stop_sequences) greq.stop_sequences.push_back(s);
+
+    // Checkpoint system+tools prefix whenever cache_control is present, tools are provided, or session_id is set.
+    if (has_cache_control_marker(sys_v) || !greq.session_id.empty() || tools_v != nullptr) {
+        greq.checkpoint_prefix_text = build_system_checkpoint_prefix(tmpl_info, chat_msgs);
+    }
+
+    // Strict token-level tool-calling grammar enforcement for Anthropic /v1/messages!
+    if (tc_mode != ToolChoiceMode::None) {
+        if (auto vocab = scheduler_.model_vocab_index(greq.model_id)) {
+            const auto tool_specs = extract_tool_specs(tools_v, true);
+            if (!tool_specs.empty()) {
+                const bool mistral_fmt = (tmpl_info.arch == "mistral" || tmpl_info.arch == "nemochonk");
+                const bool allow_think = (tc_mode != ToolChoiceMode::Forced);
+                auto g_or = JsonSchemaGrammar::from_tool_specs(
+                    vocab, tool_specs, tc_mode, forced_tool, allow_think, mistral_fmt);
+                if (!g_or && tc_mode == ToolChoiceMode::Forced) {
+                    send_json_error(res, 400, "invalid_request_error", g_or.status().to_string());
+                    return;
+                }
+                if (g_or) greq.grammar = std::move(*g_or);
+            }
+        }
+    }
 
     const bool stream = j.find("stream") && j.find("stream")->as_bool(false);
     const std::string mid = next_request_id("msg");
@@ -981,24 +1446,33 @@ void ApiRouter::handle_anthropic_messages(const HttpRequest& req, HttpResponseWr
 
         const std::string sr = out_or ? anthropic_stop_reason(out_or->stop_reason, emitted_tool_calls > 0) : "end_turn";
         const uint32_t out_toks = out_or ? out_or->completion_tokens : 0;
+        const uint32_t in_toks = out_or ? out_or->prompt_tokens : 0;
+        const uint32_t cache_read = out_or ? out_or->cached_prefix_tokens : 0;
+        const uint32_t cache_create = out_or ? out_or->cache_creation_tokens : 0;
 
         // 3. message_delta -> message_stop
         std::ostringstream end_ev;
         end_ev << "event: message_delta\n"
                << "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"" << sr
-               << "\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":" << out_toks << "}}\n\n"
+               << "\",\"stop_sequence\":null},\"usage\":{\"input_tokens\":" << in_toks
+               << ",\"cache_read_input_tokens\":" << cache_read
+               << ",\"cache_creation_input_tokens\":" << cache_create
+               << ",\"output_tokens\":" << out_toks << "}}\n\n"
                << "event: message_stop\n"
                << "data: {\"type\":\"message_stop\"}\n\n";
         (void)res.write_sse(end_ev.str());
+        (void)res.end_sse();
         return;
     }
 
+    const std::string req_session_id = greq.session_id;
     auto out_or = scheduler_.run_generation(std::move(greq));
     if (!out_or) {
         send_json_error(res, 500, "api_error", out_or.status().to_string());
         return;
     }
     const auto& out = *out_or;
+    attach_telemetry_headers(res, req_session_id, out);
     const auto structured = parse_structured_output(out.text, "toolu_" + mid);
     const bool has_tools = !structured.tool_calls.empty();
 
@@ -1031,7 +1505,175 @@ void ApiRouter::handle_anthropic_messages(const HttpRequest& req, HttpResponseWr
     }
     ss << ",\"usage\":{\"input_tokens\":" << out.prompt_tokens
        << ",\"cache_read_input_tokens\":" << out.cached_prefix_tokens
+       << ",\"cache_creation_input_tokens\":" << out.cache_creation_tokens
        << ",\"output_tokens\":" << out.completion_tokens << "}}";
+    res.send_response(200, "application/json", ss.str());
+}
+
+void ApiRouter::handle_native_banks_list(const HttpRequest& req, HttpResponseWriter& res) {
+    const std::string model_filter = extract_query_param(req.query, "model");
+    const auto banks = scheduler_.list_native_banks(model_filter);
+    std::ostringstream ss;
+    ss << R"({"banks":[)";
+    for (std::size_t i = 0; i < banks.size(); ++i) {
+        const auto& [mid, sl] = banks[i];
+        if (i > 0) ss << ",";
+        ss << R"({"id":")" << json_esc(sl.session_id)
+           << R"(","model":")" << json_esc(mid)
+           << R"(","slot":)" << static_cast<uint32_t>(sl.bank_slot)
+           << R"(,"parent_bank_id":")" << json_esc(sl.parent_bank_id)
+           << R"(","revision":")" << json_esc(sl.revision)
+           << R"(","format":")" << json_esc(sl.format)
+           << R"(","n_tokens":)" << sl.cached_tokens
+           << R"(,"parent_tokens":)" << sl.parent_tokens
+           << R"(,"delta_tokens":)" << (sl.cached_tokens >= sl.parent_tokens ? (sl.cached_tokens - sl.parent_tokens) : 0u)
+           << R"(,"pin_qsa":)" << (sl.pin_qsa ? "true" : "false")
+           << R"(,"kv_bytes":)" << sl.kv_bytes
+           << R"(,"recurrent_bytes":)" << sl.recurrent_bytes
+           << R"(,"hits":)" << sl.hits << "}";
+    }
+    ss << "]}";
+    res.send_response(200, "application/json", ss.str());
+}
+
+void ApiRouter::handle_native_banks_prepare(const HttpRequest& req, HttpResponseWriter& res) {
+    auto json_or = parse_json(req.body);
+    if (!json_or || !json_or->is_object()) {
+        send_json_error(res, 400, "invalid_request_error", "Invalid JSON body");
+        return;
+    }
+    const JsonValue& j = *json_or;
+    const std::string model_id = (j.find("model") && j.find("model")->is_string())
+                                     ? j.find("model")->as_string()
+                                     : "";
+    const std::string bank_id = (j.find("id") && j.find("id")->is_string())
+                                    ? j.find("id")->as_string()
+                                    : "";
+    const std::string parent_bank_id = (j.find("parent_bank_id") && j.find("parent_bank_id")->is_string())
+                                           ? j.find("parent_bank_id")->as_string()
+                                           : "";
+    const std::string revision = (j.find("revision") && j.find("revision")->is_string())
+                                     ? j.find("revision")->as_string()
+                                     : "";
+    const std::string text = (j.find("text") && j.find("text")->is_string())
+                                 ? j.find("text")->as_string()
+                                 : "";
+    const bool pin_qsa = j.find("pin_qsa") ? j.find("pin_qsa")->as_bool(false) : false;
+    uint8_t bank_slot = 0;
+    if (const auto* sv = j.find("slot"); sv && sv->is_number()) {
+        bank_slot = static_cast<uint8_t>(std::clamp<int64_t>(sv->as_int(0), 0, 2));
+    }
+
+    if (bank_id.empty() || text.empty()) {
+        send_json_error(res, 400, "invalid_request_error", "POST /v1/native/banks requires non-empty 'id' and 'text'");
+        return;
+    }
+
+    // Format the bank text cleanly as a leading system segment (omitting BOS for child banks
+    // chained via parent_bank_id so Slot 0 -> Slot 1 -> Slot 2 concatenate seamlessly!).
+    const auto tmpl_info = scheduler_.model_template_info(model_id);
+    const std::vector<ChatMessage> bank_msgs = {ChatMessage{"system", text}};
+    const std::string rendered_bank = ChatTemplateRenderer::render(
+        tmpl_info.chat_template, tmpl_info.arch, bank_msgs, false,
+        parent_bank_id.empty() ? tmpl_info.bos_token : "", tmpl_info.eos_token).prompt;
+
+    Timer timer;
+    auto slot_or = scheduler_.prepare_native_bank(
+        model_id, bank_id, revision, rendered_bank, pin_qsa, bank_slot, parent_bank_id);
+    if (!slot_or) {
+        const int code = (slot_or.status().code() == StatusCode::NotFound) ? 404 : 500;
+        send_json_error(res, code, code == 404 ? "not_found_error" : "server_error",
+                        slot_or.status().to_string());
+        return;
+    }
+    const double ms = timer.elapsed_ms();
+    const uint32_t delta_toks = (slot_or->cached_tokens >= slot_or->parent_tokens)
+                                    ? (slot_or->cached_tokens - slot_or->parent_tokens)
+                                    : 0u;
+    std::ostringstream ss;
+    ss << R"({"ok":true,"id":")" << json_esc(slot_or->session_id)
+       << R"(","model":")" << json_esc(model_id)
+       << R"(","slot":)" << static_cast<uint32_t>(slot_or->bank_slot)
+       << R"(,"parent_bank_id":")" << json_esc(slot_or->parent_bank_id)
+       << R"(","revision":")" << json_esc(slot_or->revision)
+       << R"(","format":")" << json_esc(slot_or->format)
+       << R"(","n_tokens":)" << slot_or->cached_tokens
+       << R"(,"parent_tokens":)" << slot_or->parent_tokens
+       << R"(,"delta_tokens":)" << delta_toks
+       << R"(,"pin_qsa":)" << (slot_or->pin_qsa ? "true" : "false")
+       << R"(,"slot_id":)" << slot_or->slot_id
+       << R"(,"prepare_ms":)" << std::fixed << std::setprecision(2) << ms << "}";
+    res.send_response(200, "application/json", ss.str());
+}
+
+void ApiRouter::handle_native_banks_delete(const HttpRequest& req, HttpResponseWriter& res) {
+    auto json_or = parse_json(req.body);
+    if (!json_or || !json_or->is_object()) {
+        send_json_error(res, 400, "invalid_request_error", "Invalid JSON body");
+        return;
+    }
+    const JsonValue& j = *json_or;
+    const std::string model_id = (j.find("model") && j.find("model")->is_string())
+                                     ? j.find("model")->as_string()
+                                     : "";
+    const std::string bank_id = (j.find("id") && j.find("id")->is_string())
+                                    ? j.find("id")->as_string()
+                                    : "";
+    if (bank_id.empty()) {
+        send_json_error(res, 400, "invalid_request_error", "POST /v1/native/banks/delete requires 'id'");
+        return;
+    }
+    auto deleted_or = scheduler_.delete_native_bank(model_id, bank_id);
+    if (!deleted_or) {
+        send_json_error(res, 404, "not_found_error", deleted_or.status().to_string());
+        return;
+    }
+    std::ostringstream ss;
+    ss << R"({"ok":true,"id":")" << json_esc(bank_id)
+       << R"(","deleted":)" << (*deleted_or ? "true" : "false") << "}";
+    res.send_response(200, "application/json", ss.str());
+}
+
+void ApiRouter::handle_tokenize(const HttpRequest& req, HttpResponseWriter& res) {
+    auto json_or = parse_json(req.body);
+    if (!json_or || !json_or->is_object()) {
+        send_json_error(res, 400, "invalid_request_error", "Invalid JSON body");
+        return;
+    }
+    const JsonValue& j = *json_or;
+    const std::string model_id = (j.find("model") && j.find("model")->is_string())
+                                     ? j.find("model")->as_string()
+                                     : "";
+    std::string text;
+    if (const auto* p = j.find("prompt"); p && p->is_string()) {
+        text = p->as_string();
+    } else if (const auto* msgs = j.find("messages"); msgs && msgs->is_array()) {
+        const auto tmpl_info = scheduler_.model_template_info(model_id);
+        const auto extra_sys = build_tools_system_instruction(j.find("tools"), false);
+        const auto chat_msgs = extract_chat_messages("", msgs, extra_sys);
+        text = ChatTemplateRenderer::render(
+            tmpl_info.chat_template, tmpl_info.arch, chat_msgs, true,
+            tmpl_info.bos_token, tmpl_info.eos_token).prompt;
+    } else {
+        send_json_error(res, 400, "invalid_request_error", "POST /tokenize requires 'prompt' or 'messages'");
+        return;
+    }
+
+    auto tok_or = scheduler_.tokenize_for_model(model_id, text);
+    if (!tok_or) {
+        send_json_error(res, 404, "not_found_error", tok_or.status().to_string());
+        return;
+    }
+    const auto& [ids, max_len] = *tok_or;
+    std::ostringstream ss;
+    ss << R"({"count":)" << ids.size()
+       << R"(,"max_model_len":)" << max_len
+       << R"(,"tokens":[)";
+    for (std::size_t i = 0; i < ids.size(); ++i) {
+        if (i > 0) ss << ",";
+        ss << ids[i];
+    }
+    ss << "]}";
     res.send_response(200, "application/json", ss.str());
 }
 

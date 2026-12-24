@@ -1036,9 +1036,7 @@ void TransformerModel::invalidate_decode_graph() noexcept {
     }
 }
 
-void TransformerModel::reset_kv() noexcept {
-    invalidate_decode_graph();
-    kv_cache_.reset();
+void TransformerModel::reset_recurrent_state() noexcept {
     if (ple_table_.valid()) {
         ple_state_.reset();
         for (auto& lw : layers_) {
@@ -1064,6 +1062,99 @@ void TransformerModel::reset_kv() noexcept {
             }
         }
     }
+}
+
+bool TransformerModel::has_recurrent_state() const noexcept {
+    if (ple_table_.valid()) return true;
+    for (const auto& lw : layers_) {
+        if (lw.is_gdn) return true;
+    }
+    return false;
+}
+
+StatusOr<RecurrentStateSnapshot> TransformerModel::snapshot_recurrent_state() const {
+    RecurrentStateSnapshot snap;
+    if (ple_table_.valid()) {
+        snap.has_ple = true;
+        snap.ple_state = ple_state_;
+        for (uint32_t l = 0; l < layers_.size(); ++l) {
+            const auto& lw = layers_[l];
+            if (lw.ple.active && lw.attn_dev && lw.ple.conv_hist_dev && !ple_state_.conv_hist.empty()) {
+                std::vector<float> buf(ple_state_.conv_hist.size());
+                Status st = lw.attn_dev->copy_from_device(buf.data(), *lw.ple.conv_hist_dev, 0,
+                                                          buf.size() * sizeof(float));
+                if (!st) return st;
+                snap.ple_conv_hists.emplace_back(l, std::move(buf));
+            }
+        }
+    }
+    for (uint32_t l = 0; l < layers_.size(); ++l) {
+        const auto& lw = layers_[l];
+        if (!lw.is_gdn) continue;
+        RecurrentStateSnapshot::GdnLayerSnap gs;
+        gs.layer_idx = l;
+        if (lw.attn_dev && lw.gdn_conv_state_dev && lw.gdn_ssm_state_dev) {
+            gs.conv_state.resize(lw.gdn_state.conv_state.size());
+            gs.ssm_state.resize(lw.gdn_state.ssm_state.size());
+            if (!gs.conv_state.empty()) {
+                Status st = lw.attn_dev->copy_from_device(gs.conv_state.data(), *lw.gdn_conv_state_dev,
+                                                          0, gs.conv_state.size() * sizeof(float));
+                if (!st) return st;
+            }
+            if (!gs.ssm_state.empty()) {
+                Status st = lw.attn_dev->copy_from_device(gs.ssm_state.data(), *lw.gdn_ssm_state_dev,
+                                                          0, gs.ssm_state.size() * sizeof(float));
+                if (!st) return st;
+            }
+        } else {
+            gs.conv_state = lw.gdn_state.conv_state;
+            gs.ssm_state = lw.gdn_state.ssm_state;
+        }
+        snap.gdn_layers.push_back(std::move(gs));
+    }
+    return snap;
+}
+
+Status TransformerModel::restore_recurrent_state(const RecurrentStateSnapshot& snap) {
+    if (snap.empty()) {
+        reset_recurrent_state();
+        return Status::ok();
+    }
+    if (snap.has_ple && ple_table_.valid()) {
+        ple_state_ = snap.ple_state;
+        for (const auto& [l, buf] : snap.ple_conv_hists) {
+            if (l < layers_.size() && layers_[l].ple.active && layers_[l].attn_dev &&
+                layers_[l].ple.conv_hist_dev && !buf.empty()) {
+                Status st = layers_[l].attn_dev->copy_to_device(*layers_[l].ple.conv_hist_dev, 0,
+                                                                buf.data(), buf.size() * sizeof(float));
+                if (!st) return st;
+            }
+        }
+    }
+    for (const auto& gs : snap.gdn_layers) {
+        if (gs.layer_idx >= layers_.size()) continue;
+        auto& lw = layers_[gs.layer_idx];
+        if (!lw.is_gdn) continue;
+        lw.gdn_state.conv_state = gs.conv_state;
+        lw.gdn_state.ssm_state = gs.ssm_state;
+        if (lw.attn_dev && lw.gdn_conv_state_dev && !gs.conv_state.empty()) {
+            Status st = lw.attn_dev->copy_to_device(*lw.gdn_conv_state_dev, 0,
+                                                    gs.conv_state.data(), gs.conv_state.size() * sizeof(float));
+            if (!st) return st;
+        }
+        if (lw.attn_dev && lw.gdn_ssm_state_dev && !gs.ssm_state.empty()) {
+            Status st = lw.attn_dev->copy_to_device(*lw.gdn_ssm_state_dev, 0,
+                                                    gs.ssm_state.data(), gs.ssm_state.size() * sizeof(float));
+            if (!st) return st;
+        }
+    }
+    return Status::ok();
+}
+
+void TransformerModel::reset_kv() noexcept {
+    invalidate_decode_graph();
+    kv_cache_.reset();
+    reset_recurrent_state();
     cached_prefix_tokens_.clear();
     const uint64_t shared_w = stats_.npu_dmabuf_shared_weights;
     stats_ = {};
@@ -3371,6 +3462,13 @@ StatusOr<std::vector<float>> TransformerModel::forward_prefill_cached(
     const std::size_t max_lcp = std::min(cached_prefix_tokens_.size(), prompt_tokens.size() - 1);
     while (lcp < max_lcp && cached_prefix_tokens_[lcp] == prompt_tokens[lcp]) {
         ++lcp;
+    }
+
+    // Hybrid recurrent models (GDN/GDP/PLE) cannot rewind recurrent states to an arbitrary
+    // midpoint without a saved checkpoint: reuse only on exact append-only match, else reset.
+    if (has_recurrent_state() && lcp < cached_prefix_tokens_.size()) {
+        lcp = 0;
+        reset_recurrent_state();
     }
 
     kv_cache_.truncate(lcp);
