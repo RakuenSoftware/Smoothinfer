@@ -72,6 +72,9 @@ add_library(smoothinfer_core STATIC
   src/plan/tuner.cpp
   src/runtime/kv_cache.cpp
   src/runtime/kv_quant.cpp
+  src/runtime/gdn.cpp
+  src/runtime/lora.cpp
+  src/runtime/kld.cpp
   src/runtime/sampler.cpp
   src/runtime/scheduler.cpp
   src/runtime/speculative.cpp

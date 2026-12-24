@@ -11,6 +11,7 @@
 #include "core/json.h"
 #include "core/log.h"
 #include "model/gguf.h"
+#include "smoothinfer/quant.h"
 
 namespace si {
 
@@ -146,6 +147,45 @@ void parse_hf_config_json(const JsonValue& root, ModelConfig& cfg) {
     read_u32("qk_rope_head_dim", cfg.qk_rope_head_dim);
     read_u32("v_head_dim", cfg.v_head_dim);
 
+    // Hybrid Gated DeltaNet (GDN / Qwen3.5 / Qwen3-Next) fields
+    read_u32("linear_conv_kernel_dim", cfg.gdn_conv_kernel);
+    read_u32("linear_num_key_heads", cfg.gdn_num_k_heads);
+    read_u32("linear_num_value_heads", cfg.gdn_num_v_heads);
+    read_u32("linear_key_head_dim", cfg.gdn_head_k_dim);
+    read_u32("linear_value_head_dim", cfg.gdn_head_v_dim);
+    if (const auto* lt = root.find("layer_types"); lt && lt->is_array()) {
+        cfg.layer_is_gdn.clear();
+        cfg.layer_is_gdn.reserve(lt->as_array().size());
+        for (const auto& item : lt->as_array()) {
+            const std::string s = item.is_string() ? item.as_string() : "";
+            const bool is_lin = (s.find("linear") != std::string::npos ||
+                                 s.find("gdn") != std::string::npos ||
+                                 s.find("deltanet") != std::string::npos ||
+                                 s.find("ssm") != std::string::npos);
+            cfg.layer_is_gdn.push_back(is_lin ? 1u : 0u);
+        }
+    }
+
+    // HuggingFace quantization_config (AWQ / GPTQ / blockwise FP8)
+    if (const auto* qc = root.find("quantization_config"); qc && qc->is_object()) {
+        if (const auto* qm = qc->find("quant_method"); qm && qm->is_string()) {
+            cfg.quant_method = qm->as_string();
+        }
+        if (const auto* b = qc->find("bits"); b && b->is_number()) {
+            cfg.quant_bits = static_cast<uint32_t>(b->as_int());
+        }
+        if (const auto* g = qc->find("group_size"); g && g->is_number()) {
+            cfg.quant_group_size = static_cast<uint32_t>(g->as_int());
+        }
+        if (const auto* sy = qc->find("sym"); sy && sy->is_bool()) {
+            cfg.quant_sym = sy->as_bool();
+        }
+        if (const auto* wbs = qc->find("weight_block_size"); wbs && wbs->is_array() && wbs->as_array().size() == 2) {
+            cfg.fp8_block_r = static_cast<uint32_t>(wbs->as_array()[0].as_int());
+            cfg.fp8_block_c = static_cast<uint32_t>(wbs->as_array()[1].as_int());
+        }
+    }
+
     if (const auto* act = root.find("hidden_act"); act && act->is_string()) {
         const auto& a = act->as_string();
         if (a.find("gelu") != std::string::npos) cfg.use_gelu = true;
@@ -257,6 +297,158 @@ void parse_hf_tokenizer_json(const JsonValue& root, TokenizerSpec& tok) {
     }
 }
 
+float read_scalar_f32(const WeightTensor& wt, std::size_t idx) noexcept {
+    if (wt.dtype == DType::F32) return static_cast<const float*>(wt.data)[idx];
+    if (wt.dtype == DType::F16) return f16_to_f32(static_cast<const uint16_t*>(wt.data)[idx]);
+    if (wt.dtype == DType::BF16) return bf16_to_f32(static_cast<const uint16_t*>(wt.data)[idx]);
+    return 0.0f;
+}
+
+// Unpacks HuggingFace AWQ, GPTQ, and Blockwise FP8 (weight_scale_inv) tensors in-place
+// into native Smoothinfer weights (Q4_K when K%256==0 for 4-bit AWQ/GPTQ, else F16).
+void unpack_quantized_safetensors(ModelArchive& archive) {
+    const auto& cfg = archive.config;
+    std::vector<std::string> fp8_targets;
+    std::vector<std::string> qweight_targets;
+
+    for (const auto& [name, wt] : archive.tensors) {
+        if (wt.dtype == DType::FP8_E4M3 && name.ends_with(".weight")) {
+            const std::string scale_name = name + "_scale_inv";
+            if (archive.find_tensor(scale_name) != nullptr) {
+                fp8_targets.push_back(name);
+            }
+        } else if (wt.dtype == DType::I32 && name.ends_with(".qweight")) {
+            qweight_targets.push_back(name);
+        }
+    }
+
+    // 1. Blockwise FP8 (DeepSeek-V3 / Qwen3-FP8): W[r, c] = fp8(q[r,c]) * scale_inv[r/br, c/bc]
+    for (const std::string& wname : fp8_targets) {
+        const WeightTensor* w_t = archive.find_tensor(wname);
+        const WeightTensor* s_t = archive.find_tensor(wname + "_scale_inv");
+        if (!w_t || !s_t || w_t->shape.size() != 2) continue;
+        const uint32_t N = static_cast<uint32_t>(w_t->shape[0]);
+        const uint32_t K = static_cast<uint32_t>(w_t->shape[1]);
+        const uint32_t br = std::max<uint32_t>(1u, cfg.fp8_block_r);
+        const uint32_t bc = std::max<uint32_t>(1u, cfg.fp8_block_c);
+        const uint32_t sb_c = (s_t->shape.size() >= 2)
+                                  ? static_cast<uint32_t>(s_t->shape[1])
+                                  : ((K + bc - 1u) / bc);
+
+        std::vector<uint8_t> f16_buf(static_cast<std::size_t>(N) * K * sizeof(uint16_t));
+        auto* dst = reinterpret_cast<uint16_t*>(f16_buf.data());
+        const auto* src = static_cast<const uint8_t*>(w_t->data);
+        for (uint32_t r = 0; r < N; ++r) {
+            const uint32_t sr = r / br;
+            for (uint32_t c = 0; c < K; ++c) {
+                const uint32_t sc = c / bc;
+                const float scale = read_scalar_f32(*s_t, static_cast<std::size_t>(sr) * sb_c + sc);
+                const float val = fp8_e4m3_to_f32(src[static_cast<std::size_t>(r) * K + c]) * scale;
+                dst[static_cast<std::size_t>(r) * K + c] = f32_to_f16(val);
+            }
+        }
+        archive.owned_buffers.push_back(std::move(f16_buf));
+        WeightTensor unpacked;
+        unpacked.name = wname;
+        unpacked.dtype = DType::F16;
+        unpacked.shape = {static_cast<int64_t>(N), static_cast<int64_t>(K)};
+        unpacked.data = archive.owned_buffers.back().data();
+        unpacked.nbytes = archive.owned_buffers.back().size();
+        archive.tensors[wname] = std::move(unpacked);
+        archive.tensors.erase(wname + "_scale_inv");
+    }
+
+    // 2. AWQ & GPTQ INT4: unpack [K, N] packed I32 -> native [N, K] (Q4_K if K%256==0, else F16).
+    // Standard AWQ nibble order within a 32-bit word: [0, 2, 4, 6, 1, 3, 5, 7].
+    static constexpr uint32_t kAwqOrder[8] = {0, 2, 4, 6, 1, 3, 5, 7};
+    const bool is_awq = (cfg.quant_method == "awq" || cfg.quant_method == "AWQ");
+
+    for (const std::string& qw_name : qweight_targets) {
+        const std::string prefix = qw_name.substr(0, qw_name.size() - std::strlen(".qweight"));
+        const WeightTensor* qw = archive.find_tensor(qw_name);
+        const WeightTensor* sc = archive.find_tensor(prefix + ".scales");
+        const WeightTensor* qz = archive.find_tensor(prefix + ".qzeros");
+        const WeightTensor* gidx = archive.find_tensor(prefix + ".g_idx");
+        if (!qw || !sc || qw->shape.size() != 2 || sc->shape.size() != 2) continue;
+
+        const uint32_t n_groups = static_cast<uint32_t>(sc->shape[0]);
+        const uint32_t N = static_cast<uint32_t>(sc->shape[1]);
+        const bool awq_layout = is_awq || (static_cast<uint32_t>(qw->shape[1]) * 8u == N &&
+                                           static_cast<uint32_t>(qw->shape[0]) >= n_groups);
+        const uint32_t K = awq_layout
+            ? static_cast<uint32_t>(qw->shape[0])
+            : (static_cast<uint32_t>(qw->shape[0]) * 8u);
+        const uint32_t group_size = (n_groups > 0 && K >= n_groups) ? (K / n_groups) : cfg.quant_group_size;
+        if (N == 0 || K == 0 || group_size == 0) continue;
+
+        const auto* qw_i32 = static_cast<const uint32_t*>(qw->data);
+        const auto* qz_i32 = qz ? static_cast<const uint32_t*>(qz->data) : nullptr;
+        const auto* gidx_i32 = gidx ? static_cast<const int32_t*>(gidx->data) : nullptr;
+        const uint32_t pack_cols = (N + 7u) / 8u;
+
+        std::vector<float> row_f32(K);
+        const bool pack_q4k = (K % 256u == 0u);
+        const DType out_dt = pack_q4k ? DType::Q4_K : DType::F16;
+        const std::size_t row_bytes = dtype_nbytes(out_dt, K);
+        std::vector<uint8_t> out_buf(static_cast<std::size_t>(N) * row_bytes);
+
+        for (uint32_t n = 0; n < N; ++n) {
+            const uint32_t word_col = n >> 3;
+            const uint32_t sub = n & 7u;
+            const uint32_t awq_shift = kAwqOrder[sub] * 4u;
+
+            for (uint32_t k = 0; k < K; ++k) {
+                const uint32_t g = gidx_i32 ? static_cast<uint32_t>(gidx_i32[k]) : (k / group_size);
+                const float scale = read_scalar_f32(*sc, static_cast<std::size_t>(g) * N + n);
+                uint32_t q_u4 = 0;
+                uint32_t z_u4 = 8;
+                if (awq_layout) {
+                    const uint32_t w = qw_i32[static_cast<std::size_t>(k) * pack_cols + word_col];
+                    q_u4 = (w >> awq_shift) & 0x0Fu;
+                    if (qz_i32) {
+                        const uint32_t zw = qz_i32[static_cast<std::size_t>(g) * pack_cols + word_col];
+                        z_u4 = (zw >> awq_shift) & 0x0Fu;
+                    }
+                } else {
+                    const uint32_t w = qw_i32[static_cast<std::size_t>(k >> 3) * N + n];
+                    q_u4 = (w >> ((k & 7u) * 4u)) & 0x0Fu;
+                    if (qz_i32 && !cfg.quant_sym) {
+                        const uint32_t zw = qz_i32[static_cast<std::size_t>(g) * pack_cols + word_col];
+                        // Standard AutoGPTQ stores qzeros biased by -1.
+                        z_u4 = ((zw >> (sub * 4u)) & 0x0Fu) + 1u;
+                    }
+                }
+                row_f32[k] = (static_cast<float>(static_cast<int>(q_u4) - static_cast<int>(z_u4))) * scale;
+            }
+
+            if (pack_q4k) {
+                quantize_row_q4_k(row_f32.data(), out_buf.data() + static_cast<std::size_t>(n) * row_bytes, K);
+            } else {
+                auto* dst16 = reinterpret_cast<uint16_t*>(out_buf.data() + static_cast<std::size_t>(n) * row_bytes);
+                for (uint32_t k = 0; k < K; ++k) dst16[k] = f32_to_f16(row_f32[k]);
+            }
+        }
+
+        archive.owned_buffers.push_back(std::move(out_buf));
+        WeightTensor unpacked;
+        unpacked.name = prefix + ".weight";
+        unpacked.dtype = out_dt;
+        unpacked.shape = {static_cast<int64_t>(N), static_cast<int64_t>(K)};
+        unpacked.data = archive.owned_buffers.back().data();
+        unpacked.nbytes = archive.owned_buffers.back().size();
+        archive.tensors[unpacked.name] = std::move(unpacked);
+        archive.tensors.erase(qw_name);
+        archive.tensors.erase(prefix + ".scales");
+        archive.tensors.erase(prefix + ".qzeros");
+        archive.tensors.erase(prefix + ".g_idx");
+    }
+
+    if (!fp8_targets.empty() || !qweight_targets.empty()) {
+        SI_LOG_INFO("Unpacked Safetensors quantized weights: %zu blockwise-FP8, %zu %s INT4 tensors",
+                    fp8_targets.size(), qweight_targets.size(), is_awq ? "AWQ" : "GPTQ");
+    }
+}
+
 } // namespace
 
 StatusOr<std::unique_ptr<ModelArchive>> load_safetensors(const std::string& path) {
@@ -318,6 +510,9 @@ StatusOr<std::unique_ptr<ModelArchive>> load_safetensors(const std::string& path
             if (j) parse_hf_config_json(*j, archive->config);
         }
     }
+
+    // Unpack AWQ / GPTQ / Blockwise FP8 tensors if present.
+    unpack_quantized_safetensors(*archive);
 
     // Load tokenizer.json if present.
     if (fs::exists(dir / "tokenizer.json")) {
