@@ -39,6 +39,15 @@ void PagedKVCache::reset() noexcept {
     block_table_.clear();
 }
 
+void PagedKVCache::truncate(uint32_t new_len) noexcept {
+    if (new_len >= current_len_) return;
+    current_len_ = new_len;
+    const uint32_t needed_blocks = (new_len + kBlockSize - 1) / kBlockSize;
+    if (needed_blocks < block_table_.size()) {
+        block_table_.resize(needed_blocks);
+    }
+}
+
 uint64_t PagedKVCache::total_kv_bytes() const noexcept {
     uint64_t total = 0;
     for (const auto& l : layers_) {

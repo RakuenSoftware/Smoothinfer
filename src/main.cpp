@@ -1,5 +1,7 @@
+#include <csignal>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <iomanip>
 #include <iostream>
 #include <map>
@@ -14,10 +16,19 @@
 #include "hal/registry.h"
 #include "model/model_config.h"
 #include "plan/planner.h"
+#include "runtime/scheduler.h"
+#include "server/api.h"
+#include "server/http.h"
 #include "smoothinfer/config.h"
 #include "smoothinfer/hal.h"
 
 namespace {
+
+si::HttpServer* g_active_server = nullptr;
+
+void handle_shutdown_signal(int) {
+    if (g_active_server) g_active_server->stop();
+}
 
 std::string format_bytes_gib(uint64_t bytes) {
     char buf[32];
@@ -49,6 +60,7 @@ void print_usage() {
         << "  smoothinfer --devices [options]\n"
         << "  smoothinfer --inspect <model.gguf | hf_dir> [options]\n"
         << "  smoothinfer --model <model.gguf | hf_dir> --prompt <text> [options]\n"
+        << "  smoothinfer --serve --model <path> [--host 0.0.0.0] [--port 8080] [options]\n"
         << "  smoothinfer --version | --help\n\n"
         << "Options:\n"
         << "  --devices             Discover and display heterogeneous compute topology\n"
@@ -56,7 +68,13 @@ void print_usage() {
         << "  --no-probe            Skip live memory-bandwidth & GEMM calibration probes\n"
         << "  --inspect <path>      Inspect GGUF/Safetensors model & heterogeneous placement\n"
         << "  --model <path>        Load GGUF file or HuggingFace Safetensors directory\n"
-        << "  --prompt <text>       Prompt text for inference\n"
+        << "  --alias <name>        Served model ID alias (with --serve)\n"
+        << "  --embed-model <path>  Optional secondary embedding model for fleet routing\n"
+        << "  --embed-devices <csv> Target device IDs for the embedding model\n"
+        << "  --serve               Start OpenAI + Anthropic HTTP/SSE inference server\n"
+        << "  --host <addr>         HTTP bind address (default: 0.0.0.0)\n"
+        << "  --port <port>         HTTP listen port (default: 8080)\n"
+        << "  --prompt <text>       Prompt text for CLI inference\n"
         << "  --max-tokens <N>      Maximum tokens to generate (default: 64)\n"
         << "  --max-seq-len <N>     Maximum KV cache sequence length (default: 2048)\n"
         << "  --devices-use <list>  Comma-separated device IDs (e.g. vulkan:0,cpu:0)\n"
@@ -232,8 +250,14 @@ int main(int argc, char** argv) {
     bool show_devices = false;
     bool json_output = false;
     bool run_probe = true;
+    bool serve_mode = false;
+    std::string host = "0.0.0.0";
+    uint16_t port = 8080;
     std::string inspect_path;
     std::string model_path;
+    std::string model_alias;
+    std::string embed_model_path;
+    std::string embed_devices_csv;
     std::string prompt;
     std::string devices_use_csv;
     std::string split_csv_str;
@@ -258,6 +282,18 @@ int main(int argc, char** argv) {
             json_output = true;
         } else if (arg == "--no-probe") {
             run_probe = false;
+        } else if (arg == "--serve") {
+            serve_mode = true;
+        } else if (arg == "--host" && i + 1 < argc) {
+            host = argv[++i];
+        } else if (arg == "--port" && i + 1 < argc) {
+            port = static_cast<uint16_t>(std::stoul(argv[++i]));
+        } else if (arg == "--alias" && i + 1 < argc) {
+            model_alias = argv[++i];
+        } else if (arg == "--embed-model" && i + 1 < argc) {
+            embed_model_path = argv[++i];
+        } else if (arg == "--embed-devices" && i + 1 < argc) {
+            embed_devices_csv = argv[++i];
         } else if (arg == "--allow-cpu-vulkan") {
             config.allow_cpu_vulkan = true;
         } else if (arg == "-v" || arg == "--verbose") {
@@ -296,7 +332,7 @@ int main(int argc, char** argv) {
         }
     }
 
-    if (!show_devices && inspect_path.empty() && model_path.empty()) {
+    if (!show_devices && !serve_mode && inspect_path.empty() && model_path.empty()) {
         print_usage();
         return 0;
     }
@@ -317,14 +353,16 @@ int main(int argc, char** argv) {
         } else {
             print_devices_table(registry, run_probe);
         }
-        if (inspect_path.empty() && model_path.empty()) return 0;
+        if (!serve_mode && inspect_path.empty() && model_path.empty()) return 0;
     }
 
-    auto resolve_candidates_and_opts = [&](std::vector<si::Device*>& cands,
+    auto resolve_candidates_and_opts = [&](const std::string& dev_csv,
+                                           const std::string& sp_csv,
+                                           std::vector<si::Device*>& cands,
                                            si::PlacementOptions& popts) -> bool {
-        if (!devices_use_csv.empty()) {
+        if (!dev_csv.empty()) {
             popts.preserve_device_order = true;
-            for (const auto& id : split_csv(devices_use_csv)) {
+            for (const auto& id : split_csv(dev_csv)) {
                 si::Device* d = registry.find_device(id);
                 if (!d) {
                     std::cerr << "Requested device not found: " << id << "\n";
@@ -335,14 +373,97 @@ int main(int argc, char** argv) {
         } else {
             cands = registry.devices();
         }
-        if (!split_csv_str.empty()) {
+        if (!sp_csv.empty()) {
             popts.preserve_device_order = true;
-            for (const auto& rs : split_csv(split_csv_str)) {
+            for (const auto& rs : split_csv(sp_csv)) {
                 popts.split_ratios.push_back(std::stod(rs));
             }
         }
         return true;
     };
+
+    if (serve_mode) {
+        si::FleetScheduler scheduler;
+        if (!model_path.empty()) {
+            auto ar_or = si::load_model_archive(model_path);
+            if (!ar_or) {
+                std::cerr << "Failed to load model '" << model_path << "': "
+                          << ar_or.status().to_string() << "\n";
+                return 1;
+            }
+            std::vector<si::Device*> cands;
+            si::PlacementOptions popts{};
+            if (!resolve_candidates_and_opts(devices_use_csv, split_csv_str, cands, popts)) return 1;
+            auto plan_or = si::PlacementPlanner::plan((*ar_or)->config, cands, popts);
+            if (!plan_or) {
+                std::cerr << "Placement planning failed: " << plan_or.status().to_string() << "\n";
+                return 1;
+            }
+            auto m_or = si::TransformerModel::load(**ar_or, *plan_or, max_seq_len);
+            if (!m_or) {
+                std::cerr << "Model load failed: " << m_or.status().to_string() << "\n";
+                return 1;
+            }
+            const std::string mid = !model_alias.empty()
+                                        ? model_alias
+                                        : std::filesystem::path(model_path).stem().string();
+            std::cout << "Loaded chat model '" << mid << "'\n" << plan_or->summary();
+            st = scheduler.add_model(mid, "chat", std::move(*m_or));
+            if (!st) {
+                std::cerr << st.to_string() << "\n";
+                return 1;
+            }
+        }
+        if (!embed_model_path.empty()) {
+            auto ear_or = si::load_model_archive(embed_model_path);
+            if (!ear_or) {
+                std::cerr << "Failed to load embedding model: " << ear_or.status().to_string() << "\n";
+                return 1;
+            }
+            std::vector<si::Device*> ecands;
+            si::PlacementOptions epopts{};
+            if (!resolve_candidates_and_opts(embed_devices_csv, "", ecands, epopts)) return 1;
+            auto eplan_or = si::PlacementPlanner::plan((*ear_or)->config, ecands, epopts);
+            if (!eplan_or) {
+                std::cerr << "Embedding placement failed: " << eplan_or.status().to_string() << "\n";
+                return 1;
+            }
+            auto em_or = si::TransformerModel::load(**ear_or, *eplan_or, max_seq_len);
+            if (!em_or) {
+                std::cerr << "Embedding load failed: " << em_or.status().to_string() << "\n";
+                return 1;
+            }
+            const std::string eid = std::filesystem::path(embed_model_path).stem().string();
+            std::cout << "Loaded embedding model '" << eid << "'\n" << eplan_or->summary();
+            st = scheduler.add_model(eid, "embeddings", std::move(*em_or));
+            if (!st) {
+                std::cerr << st.to_string() << "\n";
+                return 1;
+            }
+        }
+
+        si::ApiRouter router(registry, scheduler);
+        si::HttpServer server;
+        server.set_handler([&router](const si::HttpRequest& r, si::HttpResponseWriter& w) {
+            router.handle(r, w);
+        });
+        st = server.start(host, port);
+        if (!st) {
+            std::cerr << "Failed to start HTTP server: " << st.to_string() << "\n";
+            return 1;
+        }
+        g_active_server = &server;
+        std::signal(SIGINT, handle_shutdown_signal);
+        std::signal(SIGTERM, handle_shutdown_signal);
+        std::cout << "Smoothinfer server listening on http://" << host << ":" << server.bound_port()
+                  << "\n  OpenAI:    /v1/chat/completions, /v1/completions, /v1/embeddings, /v1/models"
+                  << "\n  Anthropic: /v1/messages"
+                  << "\n  Ops:       /health, /metrics, /v1/devices\n" << std::flush;
+        server.wait();
+        g_active_server = nullptr;
+        scheduler.shutdown();
+        return 0;
+    }
 
     const std::string target_path = !model_path.empty() ? model_path : inspect_path;
     auto archive_or = si::load_model_archive(target_path);
@@ -356,7 +477,7 @@ int main(int argc, char** argv) {
 
     std::vector<si::Device*> candidates;
     si::PlacementOptions popts{};
-    if (!resolve_candidates_and_opts(candidates, popts)) return 1;
+    if (!resolve_candidates_and_opts(devices_use_csv, split_csv_str, candidates, popts)) return 1;
 
     auto plan_or = si::PlacementPlanner::plan(mc, candidates, popts);
     if (!plan_or) {

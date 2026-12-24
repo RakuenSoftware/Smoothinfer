@@ -20,6 +20,7 @@ si_add_test(test_vulkan_parity     test_vulkan_parity.cpp)
 si_add_test(test_xdna_dmabuf       test_xdna_dmabuf.cpp)
 si_add_test(test_loaders           test_loaders.cpp)
 si_add_test(test_hetero_transformer test_hetero_transformer.cpp)
+si_add_test(test_server_api        test_server_api.cpp)
 
 add_test(NAME test_cli_devices
   COMMAND $<TARGET_FILE:smoothinfer> --devices --no-probe
