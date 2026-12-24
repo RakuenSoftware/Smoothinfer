@@ -9,7 +9,7 @@
 #include "smoothinfer/status.h"
 #include "smoothinfer/tensor.h"
 
-#define SI_HAL_ABI_VERSION 1u
+#define SI_HAL_ABI_VERSION 2u
 
 namespace si {
 
@@ -128,7 +128,28 @@ struct GemmParams {
     bool trans_b = true;
     float alpha = 1.0f;
     float beta = 0.0f;
-    DType dtype = DType::F32;
+    DType dtype = DType::F32;     // Activation & output dtype (F32)
+    DType b_dtype = DType::F32;   // Weight matrix B dtype (F32/F16/BF16/Q8_0/Q4_0/Q4_K/Q6_K)
+};
+
+// Out[t, d] = Table[token_ids[t], d]
+struct EmbeddingParams {
+    uint32_t tokens = 0;
+    uint32_t hidden_dim = 0;
+    uint32_t vocab_size = 0;
+    DType weight_dtype = DType::F32;
+};
+
+// Y[i] += scale * X[i]
+struct ScaleAddParams {
+    uint32_t count = 0;
+    float scale = 1.0f;
+};
+
+// Y[r, c] += Bias[c]
+struct BiasAddParams {
+    uint32_t rows = 0;
+    uint32_t cols = 0;
 };
 
 // Y[row, col] = (X[row, col] / rms(X[row, :])) * W[col]
@@ -241,6 +262,24 @@ public:
                           const AddParams& params) {
         (void)stream; (void)a; (void)b; (void)y; (void)params;
         return Status::unimplemented(info().id + ": op_add not implemented");
+    }
+
+    virtual Status op_embedding(Stream& stream, const Buffer& table, const Buffer& token_ids,
+                                Buffer& out, const EmbeddingParams& params) {
+        (void)stream; (void)table; (void)token_ids; (void)out; (void)params;
+        return Status::unimplemented(info().id + ": op_embedding not implemented");
+    }
+
+    virtual Status op_scale_add(Stream& stream, const Buffer& x, Buffer& y,
+                                const ScaleAddParams& params) {
+        (void)stream; (void)x; (void)y; (void)params;
+        return Status::unimplemented(info().id + ": op_scale_add not implemented");
+    }
+
+    virtual Status op_bias_add(Stream& stream, const Buffer& bias, Buffer& y,
+                               const BiasAddParams& params) {
+        (void)stream; (void)bias; (void)y; (void)params;
+        return Status::unimplemented(info().id + ": op_bias_add not implemented");
     }
 };
 

@@ -1,0 +1,103 @@
+#pragma once
+
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <span>
+#include <string>
+#include <vector>
+
+#include "model/model_config.h"
+#include "model/tokenizer.h"
+#include "plan/planner.h"
+#include "runtime/kv_cache.h"
+#include "runtime/sampler.h"
+#include "smoothinfer/hal.h"
+#include "smoothinfer/status.h"
+
+namespace si {
+
+struct WeightBuf {
+    Device* device = nullptr;
+    BufferPtr buf;
+    DType dtype = DType::F32;
+};
+
+struct ExecStats {
+    uint64_t cross_device_transfers = 0;
+    uint64_t cross_device_bytes = 0;
+    uint64_t moe_expert_dispatches = 0;
+    double prefill_ms = 0.0;
+    double decode_ms = 0.0;
+    uint32_t prompt_tokens = 0;
+    uint32_t generated_tokens = 0;
+};
+
+class TransformerModel {
+public:
+    static StatusOr<std::unique_ptr<TransformerModel>> load(
+        const ModelArchive& archive,
+        const PlacementPlan& plan,
+        uint32_t max_seq_len = 0);
+
+    const ModelConfig& config() const noexcept { return cfg_; }
+    const PlacementPlan& plan() const noexcept { return plan_; }
+    const Tokenizer& tokenizer() const noexcept { return tokenizer_; }
+    const PagedKVCache& kv_cache() const noexcept { return kv_cache_; }
+    const ExecStats& stats() const noexcept { return stats_; }
+
+    void reset_kv() noexcept;
+
+    // Runs a prefill or decode step for tokens[0..seq_q-1] starting at pos_offset,
+    // returning F32 logits[vocab_size] for the last token in the batch.
+    StatusOr<std::vector<float>> forward(std::span<const int32_t> tokens, uint32_t pos_offset);
+
+    // Autoregressive generation helper (prefill + decode loop).
+    StatusOr<std::vector<int32_t>> generate(
+        std::span<const int32_t> prompt_tokens,
+        uint32_t max_new_tokens,
+        const SamplerConfig& sampler_cfg = {},
+        const std::function<void(int32_t)>& on_token = nullptr);
+
+private:
+    struct ExpertWeights {
+        Device* device = nullptr;
+        WeightBuf gate;
+        WeightBuf up;
+        WeightBuf down;
+    };
+
+    struct LayerWeights {
+        Device* attn_dev = nullptr;
+        Device* ffn_dev = nullptr;
+
+        WeightBuf attn_norm;
+        WeightBuf wq, wk, wv, wo;
+        WeightBuf bq, bk, bv;        // Optional Qwen2 biases
+        WeightBuf q_norm, k_norm;    // Optional Qwen3 QK RMSNorm
+
+        WeightBuf ffn_norm;
+        // Dense FFN
+        WeightBuf ffn_gate, ffn_up, ffn_down;
+        // MoE FFN
+        WeightBuf moe_router;
+        std::vector<ExpertWeights> experts;
+    };
+
+    Status transfer_buffer(Device& src_dev, const Buffer& src, std::size_t src_off,
+                           Device& dst_dev, Buffer& dst, std::size_t dst_off,
+                           std::size_t bytes);
+
+    ModelConfig cfg_{};
+    PlacementPlan plan_{};
+    Tokenizer tokenizer_{};
+    PagedKVCache kv_cache_{};
+    ExecStats stats_{};
+
+    WeightBuf token_embd_;
+    WeightBuf output_norm_;
+    WeightBuf lm_head_;
+    std::vector<LayerWeights> layers_;
+};
+
+} // namespace si

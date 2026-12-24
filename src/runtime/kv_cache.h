@@ -1,0 +1,59 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <vector>
+
+#include "model/model_config.h"
+#include "plan/planner.h"
+#include "smoothinfer/hal.h"
+#include "smoothinfer/status.h"
+
+namespace si {
+
+// Paged KV cache with per-layer residency on each layer's assigned heterogeneous Device.
+class PagedKVCache {
+public:
+    static constexpr uint32_t kBlockSize = 16;
+
+    Status init(const ModelConfig& cfg, const PlacementPlan& plan, uint32_t max_seq_len);
+
+    void reset() noexcept;
+
+    uint32_t seq_len() const noexcept { return current_len_; }
+    uint32_t max_seq_len() const noexcept { return max_seq_len_; }
+    uint32_t num_allocated_blocks() const noexcept { return static_cast<uint32_t>(block_table_.size()); }
+    uint64_t total_kv_bytes() const noexcept;
+
+    // Appends K[seq_q, n_kv_heads, head_dim] and V[seq_q, n_kv_heads, head_dim] at pos_offset.
+    Status append(uint32_t layer, uint32_t pos_offset, uint32_t seq_q,
+                  const Buffer& k_new, const Buffer& v_new);
+
+    // Ensures current_len_ reflects appended tokens after all layers finish a step.
+    void advance(uint32_t seq_q) noexcept { current_len_ += seq_q; }
+
+    // Returns device-resident contiguous K and V buffers covering [0..total_len) on layer's device.
+    const Buffer& k_buffer(uint32_t layer) const noexcept { return *layers_[layer].k_pool; }
+    const Buffer& v_buffer(uint32_t layer) const noexcept { return *layers_[layer].v_pool; }
+
+    const std::vector<uint32_t>& block_table() const noexcept { return block_table_; }
+
+private:
+    struct LayerKV {
+        Device* device = nullptr;
+        BufferPtr k_pool;  // [num_blocks, kBlockSize, n_kv_heads, head_dim] F32
+        BufferPtr v_pool;
+    };
+
+    Status ensure_blocks_for(uint32_t required_tokens);
+
+    uint32_t n_kv_heads_ = 0;
+    uint32_t head_dim_ = 0;
+    uint32_t max_seq_len_ = 0;
+    uint32_t max_blocks_ = 0;
+    uint32_t current_len_ = 0;
+    std::vector<uint32_t> block_table_;
+    std::vector<LayerKV> layers_;
+};
+
+} // namespace si

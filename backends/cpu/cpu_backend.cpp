@@ -133,8 +133,10 @@ public:
         info_.coherent_host_group_id = 1;  // Host NUMA domain 0
         info_.compute_units = static_cast<uint32_t>(pool_.num_threads());
         info_.clock_mhz = read_cpu_max_mhz();
-        info_.supported_ops = OpBit::CoreM0;
-        info_.supported_quants = QuantBit::F32 | QuantBit::F16 | QuantBit::BF16 | QuantBit::I8;
+        info_.supported_ops = OpBit::CoreM0 | OpBit::MoeRoute;
+        info_.supported_quants = QuantBit::F32 | QuantBit::F16 | QuantBit::BF16 |
+                                 QuantBit::Q4_0 | QuantBit::Q8_0 | QuantBit::Q4_K |
+                                 QuantBit::Q6_K | QuantBit::I8;
         info_.extra_info = "simd=" + features_.flags_summary +
                            " threads=" + std::to_string(pool_.num_threads());
     }
@@ -179,15 +181,25 @@ public:
     Status op_gemm(Stream&, const Buffer& a, const Buffer& b, Buffer& c,
                    const GemmParams& p) override {
         if (p.dtype != DType::F32) {
-            return Status::unimplemented("cpu:0 op_gemm currently supports F32");
+            return Status::unimplemented("cpu:0 op_gemm requires F32 activations");
         }
         if (!a.host_ptr() || !b.host_ptr() || !c.host_ptr()) {
             return Status::invalid_argument("cpu:0 op_gemm null buffer");
         }
-        cpu::gemm_f32(pool_, features_.simd,
-                      static_cast<const float*>(a.host_ptr()),
-                      static_cast<const float*>(b.host_ptr()),
-                      static_cast<float*>(c.host_ptr()), p);
+        if (p.b_dtype == DType::F32) {
+            cpu::gemm_f32(pool_, features_.simd,
+                          static_cast<const float*>(a.host_ptr()),
+                          static_cast<const float*>(b.host_ptr()),
+                          static_cast<float*>(c.host_ptr()), p);
+        } else {
+            if (!p.trans_b) {
+                return Status::invalid_argument("cpu:0 quantized op_gemm requires trans_b=true");
+            }
+            cpu::gemm_quant_f32(pool_, features_.simd,
+                                static_cast<const float*>(a.host_ptr()),
+                                b.host_ptr(),
+                                static_cast<float*>(c.host_ptr()), p);
+        }
         return Status::ok();
     }
 
@@ -239,6 +251,28 @@ public:
                      static_cast<const float*>(a.host_ptr()),
                      static_cast<const float*>(b.host_ptr()),
                      static_cast<float*>(y.host_ptr()), p);
+        return Status::ok();
+    }
+
+    Status op_embedding(Stream&, const Buffer& table, const Buffer& token_ids,
+                        Buffer& out, const EmbeddingParams& p) override {
+        cpu::embedding_f32(pool_, table.host_ptr(),
+                           static_cast<const int32_t*>(token_ids.host_ptr()),
+                           static_cast<float*>(out.host_ptr()), p);
+        return Status::ok();
+    }
+
+    Status op_scale_add(Stream&, const Buffer& x, Buffer& y,
+                        const ScaleAddParams& p) override {
+        cpu::scale_add_f32(pool_, static_cast<const float*>(x.host_ptr()),
+                           static_cast<float*>(y.host_ptr()), p);
+        return Status::ok();
+    }
+
+    Status op_bias_add(Stream&, const Buffer& bias, Buffer& y,
+                       const BiasAddParams& p) override {
+        cpu::bias_add_f32(pool_, static_cast<const float*>(bias.host_ptr()),
+                          static_cast<float*>(y.host_ptr()), p);
         return Status::ok();
     }
 

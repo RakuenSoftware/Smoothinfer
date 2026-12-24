@@ -5,7 +5,10 @@ set(SI_VK_SHADERS
   softmax
   rope
   gemm
+  gemm_quant
   attention
+  embedding
+  scale_bias_add
 )
 
 set(SI_VK_GEN_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated")

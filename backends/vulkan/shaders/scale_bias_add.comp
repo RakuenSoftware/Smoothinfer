@@ -1,0 +1,24 @@
+#version 450
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer BufX { float X[]; };
+layout(set = 0, binding = 1) buffer BufY { float Y[]; };
+
+// mode == 0: Y[i] += scale * X[i]
+// mode == 1: Y[i] += X[i % cols]  (bias add)
+layout(push_constant) uniform Push {
+    uint count;
+    uint cols;
+    float scale;
+    uint mode;
+} pc;
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= pc.count) return;
+    if (pc.mode == 0u) {
+        Y[idx] += pc.scale * X[idx];
+    } else {
+        Y[idx] += X[idx % pc.cols];
+    }
+}

@@ -41,10 +41,20 @@ find_package(Threads REQUIRED)
 # ---------------------------------------------------------------------------
 add_library(smoothinfer_core STATIC
   src/core/log.cpp
+  src/core/json.cpp
   src/core/thread_pool.cpp
   src/hal/registry.cpp
   src/hal/probe.cpp
   src/comm/transfer.cpp
+  src/model/quant.cpp
+  src/model/mmap_file.cpp
+  src/model/gguf.cpp
+  src/model/safetensors.cpp
+  src/model/tokenizer.cpp
+  src/plan/planner.cpp
+  src/runtime/kv_cache.cpp
+  src/runtime/sampler.cpp
+  src/arch/transformer.cpp
   backends/cpu/cpu_backend.cpp
   backends/cpu/cpu_kernels.cpp
 )

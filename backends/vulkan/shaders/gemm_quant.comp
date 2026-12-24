@@ -1,0 +1,115 @@
+#version 450
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer BufA { float A[]; };
+layout(set = 0, binding = 1) readonly buffer BufB { uint B[]; };
+layout(set = 0, binding = 2) buffer BufC { float C[]; };
+
+// b_dtype codes: 1 = F16, 2 = BF16, 3 = Q8_0, 4 = Q4_0
+layout(push_constant) uniform Push {
+    uint M;
+    uint N;
+    uint K;
+    uint b_dtype;
+    float alpha;
+    float beta;
+} pc;
+
+shared float s_sum[64];
+
+uint read_u8(uint byte_off) {
+    uint w = B[byte_off >> 2u];
+    return (w >> ((byte_off & 3u) * 8u)) & 0xFFu;
+}
+
+uint read_u16(uint byte_off) {
+    uint lo = read_u8(byte_off);
+    uint hi = read_u8(byte_off + 1u);
+    return lo | (hi << 8u);
+}
+
+float f16_to_f32(uint h) {
+    return unpackHalf2x16(h).x;
+}
+
+float bf16_to_f32(uint b) {
+    return uintBitsToFloat(b << 16u);
+}
+
+// One workgroup (64 threads) computes C[row, col] = dot(A[row, :], dequant(B[col, :])).
+void main() {
+    uint col = gl_WorkGroupID.x;
+    uint row = gl_WorkGroupID.y;
+    if (row >= pc.M || col >= pc.N) return;
+
+    uint tid = gl_LocalInvocationID.x;
+    uint a_base = row * pc.K;
+    float acc = 0.0;
+
+    if (pc.b_dtype == 1u) {
+        // F16: 2 bytes per element
+        uint row_bytes = pc.K * 2u;
+        uint b_row_byte = col * row_bytes;
+        for (uint k = tid; k < pc.K; k += 64u) {
+            float w = f16_to_f32(read_u16(b_row_byte + k * 2u));
+            acc = fma(A[a_base + k], w, acc);
+        }
+    } else if (pc.b_dtype == 2u) {
+        // BF16: 2 bytes per element
+        uint row_bytes = pc.K * 2u;
+        uint b_row_byte = col * row_bytes;
+        for (uint k = tid; k < pc.K; k += 64u) {
+            float w = bf16_to_f32(read_u16(b_row_byte + k * 2u));
+            acc = fma(A[a_base + k], w, acc);
+        }
+    } else if (pc.b_dtype == 3u) {
+        // Q8_0: 34 bytes per 32 elements (2-byte f16 scale + 32 int8)
+        uint nb = pc.K / 32u;
+        uint row_bytes = nb * 34u;
+        uint b_row_byte = col * row_bytes;
+        for (uint blk = tid; blk < nb; blk += 64u) {
+            uint boff = b_row_byte + blk * 34u;
+            float d = f16_to_f32(read_u16(boff));
+            uint ab = a_base + blk * 32u;
+            float s = 0.0;
+            for (uint j = 0u; j < 32u; ++j) {
+                int q = int(read_u8(boff + 2u + j) << 24u) >> 24;
+                s = fma(A[ab + j], float(q), s);
+            }
+            acc = fma(s, d, acc);
+        }
+    } else if (pc.b_dtype == 4u) {
+        // Q4_0: 18 bytes per 32 elements (2-byte f16 scale + 16 packed nibbles)
+        uint nb = pc.K / 32u;
+        uint row_bytes = nb * 18u;
+        uint b_row_byte = col * row_bytes;
+        for (uint blk = tid; blk < nb; blk += 64u) {
+            uint boff = b_row_byte + blk * 18u;
+            float d = f16_to_f32(read_u16(boff));
+            uint ab = a_base + blk * 32u;
+            float s = 0.0;
+            for (uint j = 0u; j < 16u; ++j) {
+                uint packed = read_u8(boff + 2u + j);
+                float q0 = float(int(packed & 0xFu) - 8);
+                float q1 = float(int(packed >> 4u) - 8);
+                s = fma(A[ab + j], q0, s);
+                s = fma(A[ab + j + 16u], q1, s);
+            }
+            acc = fma(s, d, acc);
+        }
+    }
+
+    s_sum[tid] = acc;
+    barrier();
+    for (uint stride = 32u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) s_sum[tid] += s_sum[tid + stride];
+        barrier();
+    }
+
+    if (tid == 0u) {
+        uint out_idx = row * pc.N + col;
+        float val = pc.alpha * s_sum[0];
+        if (pc.beta != 0.0) val += pc.beta * C[out_idx];
+        C[out_idx] = val;
+    }
+}

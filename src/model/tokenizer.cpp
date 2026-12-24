@@ -1,0 +1,229 @@
+#include "model/tokenizer.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <limits>
+
+namespace si {
+
+namespace {
+
+// SentencePiece space prefix U+2581 ("▁") in UTF-8
+constexpr std::string_view kSpmSpace = "\xE2\x96\x81";
+// GPT-2 byte-level space U+0120 ("Ġ") in UTF-8
+constexpr std::string_view kGpt2Space = "\xC4\xA0";
+// GPT-2 byte-level newline U+010A ("Ċ") in UTF-8
+constexpr std::string_view kGpt2Newline = "\xC4\x8A";
+
+std::size_t utf8_char_len(unsigned char c) noexcept {
+    if ((c & 0x80u) == 0) return 1;
+    if ((c & 0xE0u) == 0xC0u) return 2;
+    if ((c & 0xF0u) == 0xE0u) return 3;
+    if ((c & 0xF8u) == 0xF0u) return 4;
+    return 1;
+}
+
+std::string replace_all(std::string_view in, std::string_view from, std::string_view to) {
+    std::string out;
+    out.reserve(in.size());
+    std::size_t pos = 0;
+    while (pos < in.size()) {
+        const std::size_t found = in.find(from, pos);
+        if (found == std::string_view::npos) {
+            out.append(in.substr(pos));
+            break;
+        }
+        out.append(in.substr(pos, found - pos));
+        out.append(to);
+        pos = found + from.size();
+    }
+    return out;
+}
+
+} // namespace
+
+Tokenizer::Tokenizer(const TokenizerSpec& spec)
+    : model_type_(spec.model_type),
+      vocab_(spec.vocab),
+      scores_(spec.scores),
+      bos_id_(spec.bos_id),
+      eos_id_(spec.eos_id),
+      byte_level_bpe_(spec.byte_level_bpe) {
+    piece_to_id_.reserve(vocab_.size());
+    for (std::size_t i = 0; i < vocab_.size(); ++i) {
+        if (!vocab_[i].empty()) {
+            piece_to_id_.emplace(vocab_[i], static_cast<int32_t>(i));
+        }
+    }
+    merge_rank_.reserve(spec.merges.size());
+    for (std::size_t i = 0; i < spec.merges.size(); ++i) {
+        merge_rank_.emplace(spec.merges[i], static_cast<uint32_t>(i));
+    }
+    // Auto-detect GPT-2 byte-level BPE if "Ġ" tokens appear in vocab.
+    if (!byte_level_bpe_ && model_type_ == "bpe") {
+        if (piece_to_id_.count(std::string(kGpt2Space)) > 0) {
+            byte_level_bpe_ = true;
+        }
+    }
+}
+
+std::vector<int32_t> Tokenizer::encode_bpe(std::string_view text) const {
+    std::string norm;
+    if (byte_level_bpe_) {
+        norm = replace_all(text, " ", kGpt2Space);
+        norm = replace_all(norm, "\n", kGpt2Newline);
+    } else {
+        norm = std::string(text);
+    }
+
+    // Split into initial UTF-8 codepoint symbols.
+    std::vector<std::string> symbols;
+    for (std::size_t i = 0; i < norm.size();) {
+        const std::size_t len = std::min(utf8_char_len(static_cast<unsigned char>(norm[i])),
+                                         norm.size() - i);
+        symbols.emplace_back(norm.substr(i, len));
+        i += len;
+    }
+
+    // Iteratively apply highest-priority (lowest-rank) BPE merge.
+    while (symbols.size() >= 2) {
+        uint32_t best_rank = std::numeric_limits<uint32_t>::max();
+        std::size_t best_idx = symbols.size();
+        for (std::size_t i = 0; i + 1 < symbols.size(); ++i) {
+            const std::string key = symbols[i] + " " + symbols[i + 1];
+            auto it = merge_rank_.find(key);
+            if (it != merge_rank_.end() && it->second < best_rank) {
+                best_rank = it->second;
+                best_idx = i;
+            }
+        }
+        if (best_idx == symbols.size()) break;
+        symbols[best_idx] += symbols[best_idx + 1];
+        symbols.erase(symbols.begin() + static_cast<std::ptrdiff_t>(best_idx + 1));
+    }
+
+    std::vector<int32_t> ids;
+    ids.reserve(symbols.size());
+    for (const auto& sym : symbols) {
+        auto it = piece_to_id_.find(sym);
+        if (it != piece_to_id_.end()) {
+            ids.push_back(it->second);
+        } else {
+            // Byte-level fallback (<0xXX> or raw byte token)
+            for (unsigned char b : sym) {
+                char hex_tok[8];
+                std::snprintf(hex_tok, sizeof(hex_tok), "<0x%02X>", b);
+                auto bt = piece_to_id_.find(hex_tok);
+                if (bt != piece_to_id_.end()) {
+                    ids.push_back(bt->second);
+                } else {
+                    std::string single(1, static_cast<char>(b));
+                    auto st = piece_to_id_.find(single);
+                    if (st != piece_to_id_.end()) ids.push_back(st->second);
+                }
+            }
+        }
+    }
+    return ids;
+}
+
+std::vector<int32_t> Tokenizer::encode_unigram(std::string_view text) const {
+    // SentencePiece-style: prepend "▁" and replace spaces with "▁".
+    std::string norm;
+    if (!text.empty() && text.front() != ' ') {
+        norm.append(kSpmSpace);
+    }
+    norm.append(replace_all(text, " ", kSpmSpace));
+
+    // Greedy/DP highest-score segmentation over vocabulary.
+    const std::size_t n = norm.size();
+    std::vector<float> best_score(n + 1, -std::numeric_limits<float>::infinity());
+    std::vector<int32_t> best_tok(n + 1, -1);
+    std::vector<std::size_t> best_prev(n + 1, 0);
+    best_score[0] = 0.0f;
+
+    for (std::size_t i = 0; i < n; ++i) {
+        if (!std::isfinite(best_score[i])) continue;
+        const std::size_t max_len = std::min<std::size_t>(32, n - i);
+        bool matched_any = false;
+        for (std::size_t len = 1; len <= max_len; ++len) {
+            const std::string sub = norm.substr(i, len);
+            auto it = piece_to_id_.find(sub);
+            if (it != piece_to_id_.end()) {
+                matched_any = true;
+                const int32_t id = it->second;
+                const float sc = (static_cast<std::size_t>(id) < scores_.size()) ? scores_[id] : -1.0f;
+                const float cand = best_score[i] + sc;
+                if (cand > best_score[i + len]) {
+                    best_score[i + len] = cand;
+                    best_tok[i + len] = id;
+                    best_prev[i + len] = i;
+                }
+            }
+        }
+        if (!matched_any) {
+            // Byte fallback
+            const unsigned char b = static_cast<unsigned char>(norm[i]);
+            char hex_tok[8];
+            std::snprintf(hex_tok, sizeof(hex_tok), "<0x%02X>", b);
+            auto bt = piece_to_id_.find(hex_tok);
+            const int32_t id = (bt != piece_to_id_.end()) ? bt->second : 0;
+            const float cand = best_score[i] - 20.0f;
+            if (cand > best_score[i + 1]) {
+                best_score[i + 1] = cand;
+                best_tok[i + 1] = id;
+                best_prev[i + 1] = i;
+            }
+        }
+    }
+
+    std::vector<int32_t> ids;
+    for (std::size_t cur = n; cur > 0;) {
+        if (best_tok[cur] >= 0) ids.push_back(best_tok[cur]);
+        if (best_prev[cur] >= cur) break;
+        cur = best_prev[cur];
+    }
+    std::reverse(ids.begin(), ids.end());
+    return ids;
+}
+
+std::vector<int32_t> Tokenizer::encode(std::string_view text, bool add_bos) const {
+    std::vector<int32_t> out;
+    if (add_bos && bos_id_ >= 0) {
+        out.push_back(bos_id_);
+    }
+    if (text.empty()) return out;
+    auto body = (model_type_ == "unigram") ? encode_unigram(text) : encode_bpe(text);
+    out.insert(out.end(), body.begin(), body.end());
+    return out;
+}
+
+std::string Tokenizer::decode_token(int32_t id) const {
+    if (id < 0 || static_cast<std::size_t>(id) >= vocab_.size()) return "";
+    const std::string& p = vocab_[static_cast<std::size_t>(id)];
+    if (p.size() == 6 && p.starts_with("<0x") && p.back() == '>') {
+        unsigned int byte_val = 0;
+        if (std::sscanf(p.c_str(), "<0x%02X>", &byte_val) == 1) {
+            return std::string(1, static_cast<char>(byte_val));
+        }
+    }
+    std::string s = replace_all(p, kSpmSpace, " ");
+    s = replace_all(s, kGpt2Space, " ");
+    s = replace_all(s, kGpt2Newline, "\n");
+    return s;
+}
+
+std::string Tokenizer::decode(const std::vector<int32_t>& ids) const {
+    std::string out;
+    for (int32_t id : ids) {
+        if (id == bos_id_ || id == eos_id_) continue;
+        out += decode_token(id);
+    }
+    if (model_type_ == "unigram" && !out.empty() && out.front() == ' ') {
+        out.erase(out.begin());
+    }
+    return out;
+}
+
+} // namespace si

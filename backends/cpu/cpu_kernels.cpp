@@ -1,4 +1,5 @@
 #include "cpu/cpu_kernels.h"
+#include "smoothinfer/quant.h"
 
 #include <algorithm>
 #include <cmath>
@@ -486,6 +487,81 @@ void add_f32(ThreadPool& pool, SimdLevel simd,
 #endif
         for (uint32_t i = 0; i < n; ++i) {
             y[start + i] = a[start + i] + b[start + i];
+        }
+    });
+}
+
+void gemm_quant_f32(ThreadPool& pool, SimdLevel simd,
+                    const float* a, const void* b, float* c, const GemmParams& p) {
+    if (p.M == 0 || p.N == 0 || p.K == 0) return;
+    if (p.b_dtype == DType::F32) {
+        gemm_f32(pool, simd, a, static_cast<const float*>(b), c, p);
+        return;
+    }
+    const std::size_t row_bytes = dtype_nbytes(p.b_dtype, p.K);
+    const auto* b_bytes = static_cast<const uint8_t*>(b);
+
+    // Parallelize across M*N output rows/cols (for M=1 decode, parallelize over N!).
+    if (p.M == 1) {
+        pool.parallel_for(p.N, [&](std::size_t n_begin, std::size_t n_end) {
+            for (std::size_t j = n_begin; j < n_end; ++j) {
+                const float prod = p.alpha * vec_dot_quant_f32(p.b_dtype, a, b_bytes + j * row_bytes, p.K);
+                c[j] = (p.beta == 0.0f) ? prod : (prod + p.beta * c[j]);
+            }
+        });
+    } else {
+        pool.parallel_for(p.M, [&](std::size_t m_begin, std::size_t m_end) {
+            for (std::size_t i = m_begin; i < m_end; ++i) {
+                const float* ai = a + i * p.K;
+                float* ci = c + i * p.N;
+                for (uint32_t j = 0; j < p.N; ++j) {
+                    const float prod = p.alpha * vec_dot_quant_f32(p.b_dtype, ai, b_bytes + j * row_bytes, p.K);
+                    ci[j] = (p.beta == 0.0f) ? prod : (prod + p.beta * ci[j]);
+                }
+            }
+        });
+    }
+}
+
+void embedding_f32(ThreadPool& pool,
+                   const void* table, const int32_t* token_ids, float* out,
+                   const EmbeddingParams& p) {
+    if (p.tokens == 0 || p.hidden_dim == 0) return;
+    const std::size_t row_bytes = dtype_nbytes(p.weight_dtype, p.hidden_dim);
+    const auto* t_bytes = static_cast<const uint8_t*>(table);
+    pool.parallel_for(p.tokens, [&](std::size_t begin, std::size_t end) {
+        for (std::size_t t = begin; t < end; ++t) {
+            const int32_t tid = token_ids[t];
+            float* dst = out + t * p.hidden_dim;
+            if (tid < 0 || static_cast<uint32_t>(tid) >= p.vocab_size) {
+                std::fill_n(dst, p.hidden_dim, 0.0f);
+                continue;
+            }
+            dequantize_row(p.weight_dtype, t_bytes + static_cast<std::size_t>(tid) * row_bytes,
+                           dst, p.hidden_dim);
+        }
+    });
+}
+
+void scale_add_f32(ThreadPool& pool,
+                   const float* x, float* y, const ScaleAddParams& p) {
+    if (p.count == 0) return;
+    pool.parallel_for(p.count, [&](std::size_t begin, std::size_t end) {
+        for (std::size_t i = begin; i < end; ++i) {
+            y[i] += p.scale * x[i];
+        }
+    });
+}
+
+void bias_add_f32(ThreadPool& pool,
+                  const float* bias, float* y, const BiasAddParams& p) {
+    if (p.rows == 0 || p.cols == 0) return;
+    pool.parallel_for(p.rows, [&](std::size_t r_begin, std::size_t r_end) {
+        for (std::size_t r = r_begin; r < r_end; ++r) {
+            float* yr = y + r * p.cols;
+            for (uint32_t c = 0; c < p.cols; ++c) {
+                yr[c] += bias[c];
+            }
         }
     });
 }
