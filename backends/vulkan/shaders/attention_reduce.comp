@@ -80,7 +80,7 @@ void main() {
 
     float inv_l = (l_global > 0.0) ? (1.0 / l_global) : 0.0;
     uint o_base = h * pc.head_dim;
-    if (pc.kv_dtype == 3u && is_pow2(pc.head_dim)) {
+    if ((pc.kv_dtype == 3u || pc.kv_dtype == 4u) && is_pow2(pc.head_dim)) {
         for (uint s = 0u; s < 8u; ++s) {
             uint d = tid + s * 64u;
             if (d < pc.head_dim) s_vec[d] = o_acc[s] * inv_l;

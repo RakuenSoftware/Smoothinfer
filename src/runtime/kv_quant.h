@@ -20,7 +20,12 @@ inline bool parse_kv_dtype(std::string_view s, KVDType& out) noexcept {
     if (s == "f16" || s == "F16" || s == "fp16") { out = KVDType::F16; return true; }
     if (s == "i8"  || s == "I8"  || s == "q8" || s == "q8_0") { out = KVDType::I8; return true; }
     if (s == "i4r" || s == "I4R" || s == "q4r") { out = KVDType::I4R; return true; }
+    if (s == "i6r" || s == "I6R" || s == "q6r") { out = KVDType::I6R; return true; }
     return false;
+}
+
+inline constexpr bool kv_dtype_is_rotated(KVDType dt) noexcept {
+    return dt == KVDType::I4R || dt == KVDType::I6R;
 }
 
 // Forward orthogonal rotation R x = H (D x) / sqrt(n) for power-of-2 n (no-op if non-pow2).

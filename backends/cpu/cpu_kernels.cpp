@@ -445,7 +445,8 @@ void attention_f32(ThreadPool& pool, SimdLevel simd,
         std::vector<float> scores(p.seq_kv);
         std::vector<float> q_rot;
         std::vector<float> kv_tmp;
-        if (p.kv_dtype == KVDType::I4R) q_rot.resize(p.head_dim);
+        const bool is_rot = kv_dtype_is_rotated(p.kv_dtype);
+        if (is_rot) q_rot.resize(p.head_dim);
         if (p.kv_dtype != KVDType::F32) kv_tmp.resize(p.head_dim);
 
         for (std::size_t idx = begin; idx < end; ++idx) {
@@ -455,7 +456,7 @@ void attention_f32(ThreadPool& pool, SimdLevel simd,
 
             const float* q_src = q + (static_cast<std::size_t>(tq) * p.n_heads + h) * p.head_dim;
             const float* q_vec = q_src;
-            if (p.kv_dtype == KVDType::I4R) {
+            if (is_rot) {
                 std::memcpy(q_rot.data(), q_src, static_cast<std::size_t>(p.head_dim) * sizeof(float));
                 kv_fwht_rotate(q_rot.data(), p.head_dim);
                 q_vec = q_rot.data();
@@ -515,7 +516,7 @@ void attention_f32(ThreadPool& pool, SimdLevel simd,
                     o_vec[d] += w * v_vec[d];
                 }
             }
-            if (p.kv_dtype == KVDType::I4R) {
+            if (is_rot) {
                 kv_fwht_unrotate(o_vec, p.head_dim);
             }
         }

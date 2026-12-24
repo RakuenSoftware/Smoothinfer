@@ -85,7 +85,7 @@ void print_usage() {
         << "  --prompt <text>       Prompt text for CLI inference\n"
         << "  --max-tokens <N>      Maximum tokens to generate (default: 64)\n"
         << "  --max-seq-len <N>     Maximum KV cache sequence length (default: 2048)\n"
-        << "  --kv-dtype <fmt>      KV cache quantization: f32, f16, i8, i4r (default: f32)\n"
+        << "  --kv-dtype <fmt>      KV cache quantization: f32, f16, i8, i6r, i4r (default: f32)\n"
         << "  --lora <path>         Attach & activate a hot-swappable PEFT LoRA adapter\n"
         << "  --kld                 Evaluate KL-divergence & perplexity vs reference backend\n"
         << "  --ref-devices <list>  Reference devices for --kld (default: cpu:0)\n"
@@ -367,7 +367,7 @@ int main(int argc, char** argv) {
         } else if (arg == "--kv-dtype" && i + 1 < argc) {
             const std::string kv_s = argv[++i];
             if (!si::parse_kv_dtype(kv_s, kv_dtype)) {
-                std::cerr << "Invalid --kv-dtype '" << kv_s << "' (expected f32, f16, i8, or i4r)\n";
+                std::cerr << "Invalid --kv-dtype '" << kv_s << "' (expected f32, f16, i8, i6r, or i4r)\n";
                 return 2;
             }
         } else if (arg == "--lora" && i + 1 < argc) {

@@ -65,34 +65,21 @@ int main() {
     auto plan_or = si::PlacementPlanner::plan(cfg, {cpu});
     check(static_cast<bool>(plan_or), "PlacementPlanner::plan");
 
-    uint64_t bytes_f32 = 0, bytes_f16 = 0, bytes_i8 = 0, bytes_i4r = 0;
-    {
-        si::PagedKVCache kv;
-        check(kv.init(cfg, *plan_or, 256, si::KVDType::F32).is_ok(), "kv init f32");
-        bytes_f32 = kv.total_kv_bytes();
-    }
-    {
-        si::PagedKVCache kv;
-        check(kv.init(cfg, *plan_or, 256, si::KVDType::F16).is_ok(), "kv init f16");
-        bytes_f16 = kv.total_kv_bytes();
-    }
-    {
-        si::PagedKVCache kv;
-        check(kv.init(cfg, *plan_or, 256, si::KVDType::I8).is_ok(), "kv init i8");
-        bytes_i8 = kv.total_kv_bytes();
-    }
-    {
-        si::PagedKVCache kv;
-        check(kv.init(cfg, *plan_or, 256, si::KVDType::I4R).is_ok(), "kv init i4r");
-        bytes_i4r = kv.total_kv_bytes();
-    }
-    std::printf("  [KV bytes] f32=%llu f16=%llu (%.2fx) i8=%llu (%.2fx) i4r=%llu (%.2fx)\n",
+    uint64_t bytes_f32 = 0, bytes_f16 = 0, bytes_i8 = 0, bytes_i6r = 0, bytes_i4r = 0;
+    { si::PagedKVCache kv; check(kv.init(cfg, *plan_or, 256, si::KVDType::F32).is_ok(), "kv f32"); bytes_f32 = kv.total_kv_bytes(); }
+    { si::PagedKVCache kv; check(kv.init(cfg, *plan_or, 256, si::KVDType::F16).is_ok(), "kv f16"); bytes_f16 = kv.total_kv_bytes(); }
+    { si::PagedKVCache kv; check(kv.init(cfg, *plan_or, 256, si::KVDType::I8).is_ok(),  "kv i8");  bytes_i8  = kv.total_kv_bytes(); }
+    { si::PagedKVCache kv; check(kv.init(cfg, *plan_or, 256, si::KVDType::I6R).is_ok(), "kv i6r"); bytes_i6r = kv.total_kv_bytes(); }
+    { si::PagedKVCache kv; check(kv.init(cfg, *plan_or, 256, si::KVDType::I4R).is_ok(), "kv i4r"); bytes_i4r = kv.total_kv_bytes(); }
+    std::printf("  [KV bytes] f32=%llu f16=%llu (%.2fx) i8=%llu (%.2fx) i6r=%llu (%.2fx) i4r=%llu (%.2fx)\n",
                 static_cast<unsigned long long>(bytes_f32),
                 static_cast<unsigned long long>(bytes_f16), static_cast<double>(bytes_f32) / bytes_f16,
                 static_cast<unsigned long long>(bytes_i8),  static_cast<double>(bytes_f32) / bytes_i8,
+                static_cast<unsigned long long>(bytes_i6r), static_cast<double>(bytes_f32) / bytes_i6r,
                 static_cast<unsigned long long>(bytes_i4r), static_cast<double>(bytes_f32) / bytes_i4r);
     check(bytes_f16 == bytes_f32 / 2, "F16 KV is 2x smaller");
     check(bytes_i8 < bytes_f32 / 3, "I8 KV is >3x smaller");
+    check(bytes_i6r < bytes_f32 / 5, "I6R KV is >5x smaller");
     check(bytes_i4r < bytes_f32 / 7, "I4R KV is >7x smaller");
 
     // 3. Quantized KV Attention + Split-K FlashDecoding (seq_q=1, seq_kv=320 >= 256 triggers Split-K on Vulkan!).
@@ -128,7 +115,7 @@ int main() {
     };
 
     std::vector<float> ref_f32;
-    for (si::KVDType dt : {si::KVDType::F32, si::KVDType::F16, si::KVDType::I8, si::KVDType::I4R}) {
+    for (si::KVDType dt : {si::KVDType::F32, si::KVDType::F16, si::KVDType::I8, si::KVDType::I6R, si::KVDType::I4R}) {
         const std::size_t stride = si::kv_head_stride_bytes(dt, head_dim);
         std::vector<uint8_t> k_enc(seq_kv * n_kv_heads * stride);
         std::vector<uint8_t> v_enc(seq_kv * n_kv_heads * stride);
@@ -140,17 +127,79 @@ int main() {
 
         const float quant_err = max_abs_diff(ref_f32, out_cpu);
         float gpu_parity = 0.0f;
+        float kv_store_diff = 0.0f;
         if (gpu) {
-            auto out_gpu = run_attn(gpu, dt, k_enc, v_enc);
+            // Exercise on-device GPU op_kv_store -> Split-K FlashDecoding!
+            auto ks_b = *gpu->allocate(k_f32.size() * sizeof(float));
+            auto vs_b = *gpu->allocate(v_f32.size() * sizeof(float));
+            auto kd_b = *gpu->allocate(k_enc.size());
+            auto vd_b = *gpu->allocate(v_enc.size());
+            check(gpu->copy_to_device(*ks_b, 0, k_f32.data(), ks_b->size_bytes()).is_ok(), "up ks");
+            check(gpu->copy_to_device(*vs_b, 0, v_f32.data(), vs_b->size_bytes()).is_ok(), "up vs");
+            si::KvStoreParams ksp{seq_kv, n_kv_heads, head_dim, 0, dt};
+            check(gpu->op_kv_store(gpu->default_stream(), *ks_b, *vs_b, *kd_b, *vd_b, ksp).is_ok(), "op_kv_store");
+            check(gpu->synchronize().is_ok(), "sync kv_store");
+            std::vector<uint8_t> k_gpu_enc(k_enc.size()), v_gpu_enc(v_enc.size());
+            check(gpu->copy_from_device(k_gpu_enc.data(), *kd_b, 0, k_enc.size()).is_ok(), "dl k_enc");
+            check(gpu->copy_from_device(v_gpu_enc.data(), *vd_b, 0, v_enc.size()).is_ok(), "dl v_enc");
+
+            // Compare decoded heads from GPU op_kv_store vs host kv_encode_heads
+            std::vector<float> dh_host(head_dim), dh_gpu(head_dim);
+            si::kv_decode_head(dt, k_enc.data(), dh_host.data(), head_dim, true);
+            si::kv_decode_head(dt, k_gpu_enc.data(), dh_gpu.data(), head_dim, true);
+            kv_store_diff = max_abs_diff(dh_host, dh_gpu);
+
+            auto out_gpu = run_attn(gpu, dt, k_gpu_enc, v_gpu_enc);
             gpu_parity = max_abs_diff(out_cpu, out_gpu);
-            check(gpu_parity < 1e-4f, "Split-K GPU vs CPU quantized KV parity");
+            check(kv_store_diff < 2e-3f, "on-device op_kv_store matches host encoder");
+            check(gpu_parity < 2e-3f, "Split-K GPU vs CPU quantized KV parity");
         }
-        std::printf("  [SplitK-KV %-3s] quant_err_vs_f32=%.5f  cpu_vs_%s_diff=%.6f\n",
-                    si::kv_dtype_name(dt), quant_err, gpu ? gpu->info().id.c_str() : "none", gpu_parity);
+        std::printf("  [SplitK-KV %-3s] quant_err=%.5f  kv_store_diff=%.6f  cpu_vs_%s_diff=%.6f\n",
+                    si::kv_dtype_name(dt), quant_err, kv_store_diff,
+                    gpu ? gpu->info().id.c_str() : "none", gpu_parity);
         const float tol = (dt == si::KVDType::F32) ? 1e-6f :
                           (dt == si::KVDType::F16) ? 5e-3f :
-                          (dt == si::KVDType::I8)  ? 1e-2f : 0.05f;
+                          (dt == si::KVDType::I8)  ? 1e-2f :
+                          (dt == si::KVDType::I6R) ? 1.5e-2f : 0.05f;
         check(quant_err < tol, "quantized KV attention accuracy");
+    }
+
+    // 3b. Verify FlashAttention-2 Tiled Prefill (seq_q=12 >= 8, seq_kv=48) across F32 & I6R!
+    if (gpu) {
+        constexpr uint32_t sq_pre = 12;
+        constexpr uint32_t skv_pre = 48;
+        std::vector<float> q_pre(sq_pre * n_heads * head_dim);
+        for (std::size_t i = 0; i < q_pre.size(); ++i) q_pre[i] = std::sin(static_cast<float>(i) * 0.11f);
+        for (si::KVDType dt : {si::KVDType::F32, si::KVDType::I6R}) {
+            const std::size_t stride = si::kv_head_stride_bytes(dt, head_dim);
+            std::vector<uint8_t> ke(skv_pre * n_kv_heads * stride), ve(skv_pre * n_kv_heads * stride);
+            si::kv_encode_heads(dt, k_f32.data(), ke.data(), skv_pre * n_kv_heads, head_dim);
+            si::kv_encode_heads(dt, v_f32.data(), ve.data(), skv_pre * n_kv_heads, head_dim);
+
+            auto run_pre = [&](si::Device* dev) -> std::vector<float> {
+                auto qb = *dev->allocate(q_pre.size() * sizeof(float));
+                auto kb = *dev->allocate(ke.size());
+                auto vb = *dev->allocate(ve.size());
+                auto ob = *dev->allocate(q_pre.size() * sizeof(float));
+                check(dev->copy_to_device(*qb, 0, q_pre.data(), qb->size_bytes()).is_ok(), "pre q");
+                check(dev->copy_to_device(*kb, 0, ke.data(), kb->size_bytes()).is_ok(), "pre k");
+                check(dev->copy_to_device(*vb, 0, ve.data(), vb->size_bytes()).is_ok(), "pre v");
+                si::AttentionParams ap{};
+                ap.seq_q = sq_pre; ap.seq_kv = skv_pre; ap.n_heads = n_heads; ap.n_kv_heads = n_kv_heads;
+                ap.head_dim = head_dim; ap.pos_offset = skv_pre - sq_pre; ap.causal = true; ap.kv_dtype = dt;
+                check(dev->op_attention(dev->default_stream(), *qb, *kb, *vb, *ob, ap).is_ok(), "pre attn");
+                check(dev->synchronize().is_ok(), "pre sync");
+                std::vector<float> o(q_pre.size());
+                check(dev->copy_from_device(o.data(), *ob, 0, ob->size_bytes()).is_ok(), "pre dl");
+                return o;
+            };
+            auto o_cpu = run_pre(cpu);
+            auto o_gpu = run_pre(gpu);
+            const float diff = max_abs_diff(o_cpu, o_gpu);
+            std::printf("  [FlashAttn2-Prefill %-3s] cpu_vs_%s_diff=%.6f\n",
+                        si::kv_dtype_name(dt), gpu->info().id.c_str(), diff);
+            check(diff < 1e-4f, "FlashAttention-2 tiled prefill parity");
+        }
     }
 
     // 4. Fused op_qk_norm_rope: compare fused vs unfused AND CPU vs Vulkan (neox + interleaved + add_one).

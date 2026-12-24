@@ -1,0 +1,209 @@
+#version 450
+// On-device GPU KV quantize/rotate/store (F32/F16/I8/I4R/I6R) — zero host round-trips!
+// Grid: (seq_q * n_kv_heads, 2, 1) where gl_WorkGroupID.y == 0 -> K, 1 -> V.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer BufKSrc { float KSrc[]; };
+layout(set = 0, binding = 1) readonly buffer BufVSrc { float VSrc[]; };
+layout(set = 0, binding = 2) writeonly buffer BufKDst { uint KDst[]; };
+layout(set = 0, binding = 3) writeonly buffer BufVDst { uint VDst[]; };
+
+layout(push_constant) uniform Push {
+    uint seq_q;
+    uint n_kv_heads;
+    uint head_dim;
+    uint dst_pos_offset;
+    uint kv_dtype;  // 0=F32, 1=F16, 2=I8, 3=I4R, 4=I6R
+} pc;
+
+const uint kSigns[16] = uint[16](
+    0xa80e5d37u, 0xa09eeca0u, 0x74da0220u, 0x1e739660u,
+    0x63a4ec35u, 0x42061f18u, 0x392919a2u, 0xb850ed2eu,
+    0x9d1c3a5bu, 0x2f48e163u, 0xc7a904d2u, 0x518b6e0fu,
+    0xe432d987u, 0x7b6510acu, 0x0c9fa374u, 0xd8534be1u
+);
+
+shared float s_vec[512];
+shared float s_red[64];
+
+bool sign_bit(uint d) { return ((kSigns[(d >> 5u) & 15u] >> (d & 31u)) & 1u) != 0u; }
+bool is_pow2(uint n) { return n >= 2u && (n & (n - 1u)) == 0u; }
+
+void fwht_shared(uint tid, uint n) {
+    for (uint stride = 1u; stride < n; stride <<= 1u) {
+        barrier();
+        uint pairs = n >> 1u;
+        for (uint p = tid; p < pairs; p += 64u) {
+            uint block = p / stride;
+            uint j = p % stride;
+            uint i0 = block * (stride << 1u) + j;
+            uint i1 = i0 + stride;
+            float a = s_vec[i0], b = s_vec[i1];
+            s_vec[i0] = a + b;
+            s_vec[i1] = a - b;
+        }
+    }
+    barrier();
+}
+
+uint kv_head_words(uint dt, uint hd) {
+    if (dt == 0u) return hd;
+    if (dt == 1u) return hd >> 1u;
+    if (dt == 2u) return 1u + ((hd + 3u) >> 2u);
+    uint lo_w = (((hd + 1u) >> 1u) + 3u) >> 2u;
+    if (dt == 3u) return 1u + lo_w;
+    uint hi_w = (((hd + 3u) >> 2u) + 3u) >> 2u;
+    return 1u + lo_w + hi_w;
+}
+
+void write_dst(uint is_v, uint word_idx, uint val) {
+    if (is_v == 0u) KDst[word_idx] = val;
+    else            VDst[word_idx] = val;
+}
+
+float read_src(uint is_v, uint elem_idx) {
+    return (is_v == 0u) ? KSrc[elem_idx] : VSrc[elem_idx];
+}
+
+void main() {
+    uint head_lin = gl_WorkGroupID.x;
+    uint is_v = gl_WorkGroupID.y;
+    uint total_heads = pc.seq_q * pc.n_kv_heads;
+    if (head_lin >= total_heads || is_v > 1u) return;
+
+    uint tid = gl_LocalInvocationID.x;
+    uint t = head_lin / pc.n_kv_heads;
+    uint h = head_lin % pc.n_kv_heads;
+    uint src_base = head_lin * pc.head_dim;
+    uint h_words = kv_head_words(pc.kv_dtype, pc.head_dim);
+    uint dst_base = ((pc.dst_pos_offset + t) * pc.n_kv_heads + h) * h_words;
+
+    if (pc.kv_dtype == 0u) {
+        for (uint d = tid; d < pc.head_dim; d += 64u) {
+            write_dst(is_v, dst_base + d, floatBitsToUint(read_src(is_v, src_base + d)));
+        }
+        return;
+    }
+
+    if (pc.kv_dtype == 1u) {
+        uint half_d = pc.head_dim >> 1u;
+        for (uint w = tid; w < half_d; w += 64u) {
+            float v0 = read_src(is_v, src_base + (w << 1u));
+            float v1 = read_src(is_v, src_base + (w << 1u) + 1u);
+            write_dst(is_v, dst_base + w, packHalf2x16(vec2(v0, v1)));
+        }
+        return;
+    }
+
+    // Load head into shared memory (applying FWHT sign-flip for I4R/I6R).
+    bool is_rot = (pc.kv_dtype == 3u || pc.kv_dtype == 4u);
+    for (uint d = tid; d < pc.head_dim; d += 64u) {
+        float v = read_src(is_v, src_base + d);
+        if (is_rot && is_pow2(pc.head_dim) && sign_bit(d)) v = -v;
+        s_vec[d] = v;
+    }
+    if (is_rot && is_pow2(pc.head_dim)) {
+        fwht_shared(tid, pc.head_dim);
+        float inv_sq = inversesqrt(float(pc.head_dim));
+        for (uint d = tid; d < pc.head_dim; d += 64u) s_vec[d] *= inv_sq;
+    }
+    barrier();
+
+    // Compute per-head absmax.
+    float am = 0.0;
+    for (uint d = tid; d < pc.head_dim; d += 64u) am = max(am, abs(s_vec[d]));
+    s_red[tid] = am;
+    barrier();
+    for (uint st = 32u; st > 0u; st >>= 1u) {
+        if (tid < st) s_red[tid] = max(s_red[tid], s_red[tid + st]);
+        barrier();
+    }
+    float amax = s_red[0];
+
+    if (pc.kv_dtype == 2u) {
+        // I8: word0 = float scale, then packed 4 x int8 per uint32
+        float scale = amax / 127.0;
+        float inv = (scale > 0.0) ? (1.0 / scale) : 0.0;
+        if (tid == 0u) write_dst(is_v, dst_base, floatBitsToUint(scale));
+        uint n_words = (pc.head_dim + 3u) >> 2u;
+        for (uint w = tid; w < n_words; w += 64u) {
+            uint pk = 0u;
+            for (uint b = 0u; b < 4u; ++b) {
+                uint d = (w << 2u) + b;
+                int q = (d < pc.head_dim) ? clamp(int(round(s_vec[d] * inv)), -127, 127) : 0;
+                pk |= (uint(q) & 0xFFu) << (b * 8u);
+            }
+            write_dst(is_v, dst_base + 1u + w, pk);
+        }
+        return;
+    }
+
+    // I4R (kv_dtype==3) or I6R (kv_dtype==4): 16-candidate MSE-optimal scale search
+    bool is_6bit = (pc.kv_dtype == 4u);
+    float q_min = is_6bit ? -32.0 : -8.0;
+    float q_max = is_6bit ?  31.0 :  7.0;
+    float s_max = is_6bit ? 2048.0 : 8192.0;
+
+    float best_s = 0.0;
+    float best_err = 3.402823466e+38;
+    for (uint c = 0u; c < 16u; ++c) {
+        float mult = is_6bit ? (float(128u - c) / 4032.0) : (float(32u - c) / 240.0);
+        float s = min(amax * mult, s_max);
+        float inv = (s > 0.0) ? (1.0 / s) : 0.0;
+        float err = 0.0;
+        for (uint d = tid; d < pc.head_dim; d += 64u) {
+            float diff = -s_vec[d];
+            if (s > 0.0) {
+                float q = clamp(floor(s_vec[d] * inv), q_min, q_max);
+                diff = fma(q + 0.5, s, -s_vec[d]);
+            }
+            err = fma(diff, diff, err);
+        }
+        s_red[tid] = err;
+        barrier();
+        for (uint st = 32u; st > 0u; st >>= 1u) {
+            if (tid < st) s_red[tid] += s_red[tid + st];
+            barrier();
+        }
+        if (c == 0u || s_red[0] < best_err) {
+            best_err = s_red[0];
+            best_s = s;
+        }
+    }
+
+    if (tid == 0u) write_dst(is_v, dst_base, floatBitsToUint(best_s));
+    float inv = (best_s > 0.0) ? (1.0 / best_s) : 0.0;
+    int bias = is_6bit ? 32 : 8;
+    uint lo_w = (((pc.head_dim + 1u) >> 1u) + 3u) >> 2u;
+
+    for (uint w = tid; w < lo_w; w += 64u) {
+        uint pk = 0u;
+        for (uint j = 0u; j < 8u; ++j) {
+            uint d = (w << 3u) + j;
+            uint u = 0u;
+            if (d < pc.head_dim) {
+                int q = (best_s > 0.0) ? clamp(int(floor(s_vec[d] * inv)), int(q_min), int(q_max)) : 0;
+                u = uint(q + bias);
+            }
+            pk |= (u & 0x0Fu) << (j * 4u);
+        }
+        write_dst(is_v, dst_base + 1u + w, pk);
+    }
+
+    if (is_6bit) {
+        uint hi_w = (((pc.head_dim + 3u) >> 2u) + 3u) >> 2u;
+        for (uint w = tid; w < hi_w; w += 64u) {
+            uint pk = 0u;
+            for (uint j = 0u; j < 16u; ++j) {
+                uint d = (w << 4u) + j;
+                uint u = 0u;
+                if (d < pc.head_dim) {
+                    int q = (best_s > 0.0) ? clamp(int(floor(s_vec[d] * inv)), int(q_min), int(q_max)) : 0;
+                    u = uint(q + bias);
+                }
+                pk |= ((u >> 4u) & 0x03u) << (j * 2u);
+            }
+            write_dst(is_v, dst_base + 1u + lo_w + w, pk);
+        }
+    }
+}

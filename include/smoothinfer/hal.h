@@ -9,7 +9,7 @@
 #include "smoothinfer/status.h"
 #include "smoothinfer/tensor.h"
 
-#define SI_HAL_ABI_VERSION 4u
+#define SI_HAL_ABI_VERSION 5u
 
 namespace si {
 
@@ -214,6 +214,16 @@ struct AttentionParams {
     KVDType kv_dtype = KVDType::F32;
 };
 
+// On-device KV quantize/rotate/store: writes F32 k_src/v_src [seq_q, n_kv_heads, head_dim]
+// into paged KV pools k_dst/v_dst at token offset dst_pos_offset in packed kv_dtype format.
+struct KvStoreParams {
+    uint32_t seq_q = 0;
+    uint32_t n_kv_heads = 0;
+    uint32_t head_dim = 0;
+    uint32_t dst_pos_offset = 0;
+    KVDType kv_dtype = KVDType::F32;
+};
+
 // Y[i] = A[i] + B[i]
 struct AddParams {
     uint32_t count = 0;
@@ -368,6 +378,13 @@ public:
         if (!(st = copy_to_device(q, 0, tmp_bytes.data(), q.size_bytes()))) return st;
         if (!(st = copy_from_device(tmp_bytes.data(), **k_out, 0, k.size_bytes()))) return st;
         return copy_to_device(k, 0, tmp_bytes.data(), k.size_bytes());
+    }
+
+    // On-device KV quantize/rotate/store (returns unimplemented when backend defers to host staging).
+    virtual Status op_kv_store(Stream& stream, const Buffer& k_src, const Buffer& v_src,
+                               Buffer& k_dst, Buffer& v_dst, const KvStoreParams& params) {
+        (void)stream; (void)k_src; (void)v_src; (void)k_dst; (void)v_dst; (void)params;
+        return Status::unimplemented(info().id + ": op_kv_store not implemented");
     }
 };
 

@@ -504,6 +504,20 @@ public:
         return check_launch();
     }
 
+    Status op_kv_store(Stream&, const Buffer& k_src, const Buffer& v_src,
+                       Buffer& k_dst, Buffer& v_dst, const KvStoreParams& p) override {
+        if (p.seq_q == 0 || p.n_kv_heads == 0 || p.head_dim == 0) return Status::ok();
+        cudaSetDevice(dev_id_);
+        dim3 grd(p.seq_q * p.n_kv_heads, 2u);
+        si::gpu::k_kv_store<<<grd, 64u, 0, stream_->handle()>>>(
+            static_cast<const float*>(k_src.native_handle()),
+            static_cast<const float*>(v_src.native_handle()),
+            static_cast<uint32_t*>(k_dst.native_handle()),
+            static_cast<uint32_t*>(v_dst.native_handle()),
+            p.seq_q, p.n_kv_heads, p.head_dim, p.dst_pos_offset, static_cast<uint32_t>(p.kv_dtype));
+        return check_launch();
+    }
+
     Status op_attention(Stream&, const Buffer& q, const Buffer& k, const Buffer& v,
                         Buffer& out, const AttentionParams& p) override {
         if (p.seq_q == 0 || p.seq_kv == 0 || p.n_heads == 0 || p.n_kv_heads == 0 || p.head_dim == 0) {
@@ -550,6 +564,19 @@ public:
                     p.n_heads, p.head_dim, num_splits, kv_dt);
                 return check_launch();
             }
+        }
+
+        if (p.seq_q >= 8u && p.head_dim <= 256u) {
+            dim3 grd((p.seq_q + 3u) / 4u, p.n_heads);
+            dim3 blk(32u, 4u);
+            si::gpu::k_attention_prefill<<<grd, blk, 0, stream_->handle()>>>(
+                static_cast<const float*>(q.native_handle()),
+                static_cast<const uint32_t*>(k.native_handle()),
+                static_cast<const uint32_t*>(v.native_handle()),
+                static_cast<float*>(out.native_handle()),
+                p.seq_q, p.seq_kv, p.n_heads, p.n_kv_heads, p.head_dim,
+                p.pos_offset, scale, p.causal ? 1u : 0u, p.sliding_window, p.logit_softcap, kv_dt);
+            return check_launch();
         }
 
         si::gpu::k_attention_quant<<<p.seq_q * p.n_heads, 64u, 0, stream_->handle()>>>(
