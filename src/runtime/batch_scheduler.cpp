@@ -33,6 +33,7 @@ Status ContinuousBatchScheduler::start() {
 
     slots_.clear();
     slots_.resize(cfg_.max_batch_size);
+    bound_recurrent_slot_ = -1;
     for (uint32_t i = 0; i < cfg_.max_batch_size; ++i) {
         auto kv_or = model_.allocate_kv_cache(cfg_.max_seq_len);
         if (!kv_or) return kv_or.status();
@@ -140,6 +141,10 @@ void ContinuousBatchScheduler::admit_pending_locked() {
 }
 
 void ContinuousBatchScheduler::finish_slot(ActiveSlot& slot, StatusOr<GenerationResult> res) {
+    const int32_t slot_idx = static_cast<int32_t>(&slot - slots_.data());
+    if (bound_recurrent_slot_ == slot_idx) {
+        bound_recurrent_slot_ = -1;
+    }
     slot.occupied = false;
     slot.kv_cache.reset();
     slot.recurrent_state = {};
@@ -173,16 +178,32 @@ void ContinuousBatchScheduler::loop() {
         }
 
         // Round-robin step every active slot once (interleaving chunked prefill & single-token decode!)
-        for (auto& slot : slots_) {
+        for (std::size_t si = 0; si < slots_.size(); ++si) {
+            auto& slot = slots_[si];
             if (!slot.occupied) continue;
+            const int32_t slot_idx = static_cast<int32_t>(si);
 
-            // Bind this slot's isolated PagedKVCache + recurrent state into the model
+            // Bind this slot's isolated PagedKVCache + lazy on-device recurrent state ownership!
+            // Avoids copying 60+ MB of GDN SSM state over PCIe on every chunk/token when the same slot runs!
             model_.swap_kv_cache(slot.kv_cache);
             if (model_.has_recurrent_state()) {
-                if (slot.prefill_pos == 0) {
+                if (bound_recurrent_slot_ != slot_idx) {
+                    if (bound_recurrent_slot_ >= 0 &&
+                        static_cast<std::size_t>(bound_recurrent_slot_) < slots_.size() &&
+                        slots_[static_cast<std::size_t>(bound_recurrent_slot_)].occupied) {
+                        auto snap_or = model_.snapshot_recurrent_state();
+                        if (snap_or) {
+                            slots_[static_cast<std::size_t>(bound_recurrent_slot_)].recurrent_state = std::move(*snap_or);
+                        }
+                    }
+                    if (slot.prefill_pos == 0) {
+                        model_.reset_recurrent_state();
+                    } else {
+                        (void)model_.restore_recurrent_state(slot.recurrent_state);
+                    }
+                    bound_recurrent_slot_ = slot_idx;
+                } else if (slot.prefill_pos == 0) {
                     model_.reset_recurrent_state();
-                } else {
-                    (void)model_.restore_recurrent_state(slot.recurrent_state);
                 }
             }
 
@@ -216,11 +237,7 @@ void ContinuousBatchScheduler::loop() {
                 if (logits_or) produced_token = true;
             }
 
-            // Save recurrent state & restore slot's PagedKVCache before advancing
-            if (model_.has_recurrent_state() && logits_or) {
-                auto snap_or = model_.snapshot_recurrent_state();
-                if (snap_or) slot.recurrent_state = std::move(*snap_or);
-            }
+            // Restore slot's PagedKVCache (recurrent state stays live on GPU until another slot needs it!)
             model_.swap_kv_cache(slot.kv_cache);
 
             if (!logits_or) {

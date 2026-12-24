@@ -299,6 +299,95 @@ k_gemv_f32_tb(const float* __restrict__ A, const float* __restrict__ B, float* _
     }
 }
 
+// Coalesced 32x32 FP32 GEMM (trans_b=true, K%32==0) with float4 loads + optional Split-K (gridDim.z)!
+// Eliminates uncoalesced K-strided B reads in k_gemm_f32 for moe_router (256x2048) & gdn_in_ba (64x2048).
+__global__ void __launch_bounds__(256)
+k_gemm_f32_tb_tiled(const float* __restrict__ A, const float* __restrict__ B, float* __restrict__ C,
+                    uint32_t M, uint32_t N, uint32_t K, float alpha, float beta) {
+    const uint32_t tid = threadIdx.x;
+    const uint32_t ty  = tid >> 4u;    // 0..15 -> 2 M rows per thread (ty, ty+16)
+    const uint32_t tx  = tid & 15u;    // 0..15 -> 2 N cols per thread (tx, tx+16)
+    const uint32_t n0  = blockIdx.x * 32u;
+    const uint32_t m0  = blockIdx.y * 32u;
+
+    const uint32_t total_t = K >> 5u;  // 32-elem K tiles
+    const uint32_t sk = gridDim.z;
+    const uint32_t kz = blockIdx.z;
+    const uint32_t t_beg = (total_t * kz) / sk;
+    const uint32_t t_end = (total_t * (kz + 1u)) / sk;
+
+    __shared__ float As[32][33];
+    __shared__ float Bs[32][33];
+
+    float c00 = 0.0f, c01 = 0.0f, c10 = 0.0f, c11 = 0.0f;
+
+    const uint32_t load_r = tid >> 3u;       // 0..31 row
+    const uint32_t load_c = (tid & 7u) << 2u; // 0..28 col (float4)
+
+    for (uint32_t t = t_beg; t < t_end; ++t) {
+        const uint32_t k0 = t << 5u;
+        const uint32_t gm = m0 + load_r;
+        if (gm < M) {
+            const float4 va = *reinterpret_cast<const float4*>(A + static_cast<std::size_t>(gm) * K + k0 + load_c);
+            As[load_r][load_c + 0u] = va.x;
+            As[load_r][load_c + 1u] = va.y;
+            As[load_r][load_c + 2u] = va.z;
+            As[load_r][load_c + 3u] = va.w;
+        } else {
+            As[load_r][load_c + 0u] = 0.0f;
+            As[load_r][load_c + 1u] = 0.0f;
+            As[load_r][load_c + 2u] = 0.0f;
+            As[load_r][load_c + 3u] = 0.0f;
+        }
+
+        const uint32_t gn = n0 + load_r;
+        if (gn < N) {
+            const float4 vb = *reinterpret_cast<const float4*>(B + static_cast<std::size_t>(gn) * K + k0 + load_c);
+            Bs[load_r][load_c + 0u] = vb.x;
+            Bs[load_r][load_c + 1u] = vb.y;
+            Bs[load_r][load_c + 2u] = vb.z;
+            Bs[load_r][load_c + 3u] = vb.w;
+        } else {
+            Bs[load_r][load_c + 0u] = 0.0f;
+            Bs[load_r][load_c + 1u] = 0.0f;
+            Bs[load_r][load_c + 2u] = 0.0f;
+            Bs[load_r][load_c + 3u] = 0.0f;
+        }
+        __syncthreads();
+
+        #pragma unroll
+        for (uint32_t k = 0u; k < 32u; ++k) {
+            const float a0 = As[ty][k];
+            const float a1 = As[ty + 16u][k];
+            const float b0 = Bs[tx][k];
+            const float b1 = Bs[tx + 16u][k];
+            c00 = fmaf(a0, b0, c00);
+            c01 = fmaf(a0, b1, c01);
+            c10 = fmaf(a1, b0, c10);
+            c11 = fmaf(a1, b1, c11);
+        }
+        __syncthreads();
+    }
+
+    auto store_c = [&](uint32_t r, uint32_t c, float acc) {
+        const uint32_t gm = m0 + r;
+        const uint32_t gn = n0 + c;
+        if (gm < M && gn < N) {
+            const std::size_t oi = static_cast<std::size_t>(gm) * N + gn;
+            const float val = alpha * acc;
+            if (sk > 1u) {
+                atomicAdd(&C[oi], val);
+            } else {
+                C[oi] = (beta != 0.0f) ? (val + beta * C[oi]) : val;
+            }
+        }
+    };
+    store_c(ty,       tx,       c00);
+    store_c(ty,       tx + 16u, c01);
+    store_c(ty + 16u, tx,       c10);
+    store_c(ty + 16u, tx + 16u, c11);
+}
+
 __global__ void k_gemm_f32(const float* A, const float* B, float* C,
                            uint32_t M, uint32_t N, uint32_t K,
                            uint32_t trans_b, float alpha, float beta) {
@@ -676,6 +765,15 @@ public:
     Stream& default_stream() noexcept override { return *stream_; }
     Status synchronize() override { return stream_->synchronize(); }
 
+    Status fill_zero(Stream&, Buffer& dst, std::size_t offset, std::size_t bytes) override {
+        if (bytes == 0) return Status::ok();
+        cudaSetDevice(dev_id_);
+        cudaError_t e = cudaMemsetAsync(
+            static_cast<uint8_t*>(dst.native_handle()) + offset,
+            0, bytes, stream_->handle());
+        return e == cudaSuccess ? Status::ok() : Status::device_error(cuda_err_str(e));
+    }
+
     Status check_launch() {
         cudaError_t e = cudaGetLastError();
         return e == cudaSuccess ? Status::ok() : Status::device_error(cuda_err_str(e));
@@ -760,6 +858,36 @@ public:
                     static_cast<const float*>(b.native_handle()),
                     static_cast<float*>(c.native_handle()),
                     p.N, p.K, p.alpha, p.beta);
+                return check_launch();
+            }
+            if (p.trans_b && p.M < 8u && (p.K & 3u) == 0u) {
+                dim3 grd((p.N + 3u) / 4u, p.M);
+                k_gemv_f32_tb<<<grd, 128u, 0, stream_->handle()>>>(
+                    static_cast<const float*>(a.native_handle()),
+                    static_cast<const float*>(b.native_handle()),
+                    static_cast<float*>(c.native_handle()),
+                    p.M, p.N, p.K, p.alpha, p.beta);
+                return check_launch();
+            }
+            if (p.trans_b && p.M >= 8u && (p.K & 31u) == 0u) {
+                const uint32_t gx = (p.N + 31u) / 32u;
+                const uint32_t gy = (p.M + 31u) / 32u;
+                uint32_t sk = 1u;
+                if (p.beta == 0.0f && (gx * gy) < 42u && p.K >= 1024u) {
+                    const uint32_t max_sk = std::min<uint32_t>(8u, p.K >> 8);
+                    sk = std::min<uint32_t>(max_sk, (64u + gx * gy - 1u) / (gx * gy));
+                    if (sk > 1u) {
+                        cudaMemsetAsync(c.native_handle(), 0,
+                                        static_cast<std::size_t>(p.M) * p.N * sizeof(float),
+                                        stream_->handle());
+                    }
+                }
+                dim3 grd(gx, gy, sk);
+                k_gemm_f32_tb_tiled<<<grd, 256u, 0, stream_->handle()>>>(
+                    static_cast<const float*>(a.native_handle()),
+                    static_cast<const float*>(b.native_handle()),
+                    static_cast<float*>(c.native_handle()),
+                    p.M, p.N, p.K, p.alpha, p.beta);
                 return check_launch();
             }
             if (p.trans_b && p.M < 16u && (p.K & 3u) == 0u) {
@@ -898,7 +1026,7 @@ public:
             }
         }
 
-        if (p.seq_q >= 8u && p.head_dim <= 256u) {
+        if (p.seq_q >= 2u && p.head_dim <= 256u) {
             dim3 grd((p.seq_q + 3u) / 4u, p.n_heads);
             dim3 blk(32u, 4u);
             si::gpu::k_attention_prefill<<<grd, blk, 0, stream_->handle()>>>(
@@ -1149,6 +1277,31 @@ public:
         st = check_launch();
         if (!st) return st;
 
+        if (p.seq_len >= 8u && p.head_k_dim == 128u && (p.head_v_dim == 128u || p.head_v_dim == 64u)) {
+            dim3 vt_grd(p.n_v_heads, p.head_v_dim >> 4u);
+            si::gpu::k_gdn_recurrence_prefill_vtile<<<vt_grd, 128u, 0, stream_->handle()>>>(
+                co_ptr,
+                static_cast<const float*>(ba.native_handle()), p.ba_stride,
+                alpha_sep ? static_cast<const float*>(alpha_sep->native_handle()) : nullptr,
+                a_log ? static_cast<const float*>(a_log->native_handle()) : nullptr,
+                dt_bias ? static_cast<const float*>(dt_bias->native_handle()) : nullptr,
+                static_cast<float*>(ssm_state.native_handle()),
+                static_cast<float*>(out.native_handle()),
+                p.seq_len, p.conv_dim, p.n_k_heads, p.n_v_heads, p.head_v_dim,
+                p.a_is_neg_exp ? 1u : 0u, p.tiled_v_heads ? 1u : 0u, R, p.decay_min);
+            st = check_launch();
+            if (!st) return st;
+
+            si::gpu::k_gdn_rmsnorm_gate<<<p.seq_len * p.n_v_heads, 128u, 0, stream_->handle()>>>(
+                static_cast<float*>(out.native_handle()),
+                static_cast<const float*>(qkvz.native_handle()), p.qkvz_stride,
+                z_sep ? static_cast<const float*>(z_sep->native_handle()) : nullptr,
+                norm_w ? static_cast<const float*>(norm_w->native_handle()) : nullptr,
+                p.seq_len, p.conv_dim, p.n_v_heads, p.head_v_dim,
+                p.norm_eps, p.sigmoid_gate ? 1u : 0u, p.gate_before_norm ? 1u : 0u);
+            return check_launch();
+        }
+
         si::gpu::k_gdn_recurrence<<<p.n_v_heads, 256u, 0, stream_->handle()>>>(
             co_ptr,
             static_cast<const float*>(qkvz.native_handle()), p.qkvz_stride,
@@ -1303,6 +1456,106 @@ public:
                 si::gpu::k_quantize_q8_1<<<(slabs + 3u) / 4u, 128u, 0, stream_->handle()>>>(
                     static_cast<const float*>(x.native_handle()), x_q8_ptr, slabs);
             }
+        }
+
+        const bool can_grouped =
+            (p.M >= 8u) && !want_shexp && (p.num_experts <= 512u) &&
+            ((p.H & 31u) == 0u) && ((p.FF & 31u) == 0u) &&
+            (x_q8_ptr != nullptr) &&
+            (p.non_gated ? (p.up_dtype == DType::MXFP4)
+                         : (si::gpu::moe_dtype_supports_grouped(p.gate_dtype) &&
+                            p.gate_dtype != DType::MXFP4 &&
+                            si::gpu::moe_dtype_supports_grouped(p.up_dtype) &&
+                            p.up_dtype != DType::MXFP4)) &&
+            si::gpu::moe_dtype_supports_grouped(p.down_dtype);
+
+        if (can_grouped) {
+            const uint32_t n_pairs = p.M * p.top_k;
+            const std::size_t off_bytes = static_cast<std::size_t>(p.num_experts + 1u) * sizeof(uint32_t);
+            const std::size_t sp_bytes  = static_cast<std::size_t>(n_pairs) * sizeof(int32_t);
+            if (!moe_exp_off_ || moe_exp_off_->size_bytes() < off_bytes) {
+                auto b = allocate(off_bytes, MemDomain::DeviceLocal);
+                if (!b) return b.status();
+                moe_exp_off_ = std::move(*b);
+            }
+            if (!moe_sorted_pair_ || moe_sorted_pair_->size_bytes() < sp_bytes) {
+                auto b = allocate(sp_bytes, MemDomain::DeviceLocal);
+                if (!b) return b.status();
+                moe_sorted_pair_ = std::move(*b);
+            }
+            auto* exp_off_ptr = static_cast<uint32_t*>(moe_exp_off_->native_handle());
+            auto* sp_ptr      = static_cast<int32_t*>(moe_sorted_pair_->native_handle());
+
+            si::gpu::k_moe_group_by_expert<<<1u, 256u, 0, stream_->handle()>>>(
+                top_ids, exp_off_ptr, sp_ptr, n_pairs, p.num_experts);
+            st = check_launch();
+            if (!st) return st;
+
+            if (p.non_gated) {
+                const std::size_t rb = dtype_nbytes(DType::MXFP4, p.H);
+                const std::size_t eb = static_cast<std::size_t>(p.FF) * rb;
+                dim3 grd((p.FF + 3u) / 4u, p.num_experts, 1u);
+                si::gpu::k_moe_grouped_up_relu_sqr_mxfp4<<<grd, 128u, 0, stream_->handle()>>>(
+                    x_q8_ptr, exp_off_ptr, sp_ptr,
+                    static_cast<const uint8_t*>(up_exps.native_handle()),
+                    act_ptr, p.H, p.FF, p.top_k, rb, eb, p.relu_clamp);
+            } else if (p.gate_dtype == p.up_dtype) {
+                if (!si::gpu::launch_moe_grouped_gate_up_act(
+                        p.gate_dtype, stream_->handle(), x_q8_ptr, exp_off_ptr, sp_ptr,
+                        static_cast<const uint8_t*>(gate_exps.native_handle()),
+                        static_cast<const uint8_t*>(up_exps.native_handle()),
+                        act_ptr, p.num_experts, p.H, p.FF, p.top_k, p.gelu)) {
+                    return Status::unimplemented("cuda grouped MoE unsupported gate/up dtype");
+                }
+            } else {
+                if (!moe_gate_tmp_ || moe_gate_tmp_->size_bytes() < act_bytes) {
+                    auto b = allocate(act_bytes, MemDomain::DeviceLocal);
+                    if (!b) return b.status();
+                    moe_gate_tmp_ = std::move(*b);
+                }
+                auto* g_ptr = static_cast<float*>(moe_gate_tmp_->native_handle());
+                if (!si::gpu::launch_moe_grouped_single_proj(
+                        p.gate_dtype, stream_->handle(), x_q8_ptr, exp_off_ptr, sp_ptr,
+                        static_cast<const uint8_t*>(gate_exps.native_handle()),
+                        g_ptr, nullptr, p.num_experts, p.H, p.FF, p.top_k, false, false)) {
+                    return Status::unimplemented("cuda grouped MoE unsupported gate dtype");
+                }
+                st = check_launch();
+                if (!st) return st;
+                if (!si::gpu::launch_moe_grouped_single_proj(
+                        p.up_dtype, stream_->handle(), x_q8_ptr, exp_off_ptr, sp_ptr,
+                        static_cast<const uint8_t*>(up_exps.native_handle()),
+                        act_ptr, g_ptr, p.num_experts, p.H, p.FF, p.top_k, true, p.gelu)) {
+                    return Status::unimplemented("cuda grouped MoE unsupported up dtype");
+                }
+            }
+            st = check_launch();
+            if (!st) return st;
+
+            const uint32_t slabs = p.M * p.top_k * (p.FF >> 5u);
+            const std::size_t q8_b = static_cast<std::size_t>(slabs) * sizeof(RadGgmlQ8_1);
+            if (!moe_q8_act_ || moe_q8_act_->size_bytes() < q8_b) {
+                auto b = allocate(q8_b, MemDomain::DeviceLocal);
+                if (!b) return b.status();
+                moe_q8_act_ = std::move(*b);
+            }
+            auto* act_q8_ptr = static_cast<RadGgmlQ8_1*>(moe_q8_act_->native_handle());
+            si::gpu::k_quantize_q8_1<<<(slabs + 3u) / 4u, 128u, 0, stream_->handle()>>>(
+                act_ptr, act_q8_ptr, slabs);
+            st = check_launch();
+            if (!st) return st;
+
+            cudaMemsetAsync(out.native_handle(), 0,
+                            static_cast<std::size_t>(p.M) * p.H * sizeof(float),
+                            stream_->handle());
+            if (!si::gpu::launch_moe_grouped_down_scatter(
+                    p.down_dtype, stream_->handle(), act_q8_ptr, exp_off_ptr, sp_ptr, top_w,
+                    static_cast<const uint8_t*>(down_exps.native_handle()),
+                    static_cast<float*>(out.native_handle()),
+                    p.num_experts, p.H, p.FF, p.top_k)) {
+                return Status::unimplemented("cuda grouped MoE unsupported down dtype");
+            }
+            return check_launch();
         }
 
         if (p.non_gated) {
@@ -1523,6 +1776,8 @@ private:
     BufferPtr moe_gate_tmp_;
     BufferPtr moe_act_;
     BufferPtr moe_q8_act_;
+    BufferPtr moe_exp_off_;
+    BufferPtr moe_sorted_pair_;
     BufferPtr hc_n_;
     BufferPtr hc_lo_;
     BufferPtr shexp_act_;

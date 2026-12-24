@@ -366,6 +366,14 @@ public:
     virtual Stream& default_stream() noexcept = 0;
     virtual Status synchronize() = 0;
 
+    // Fast on-device zero-fill (overridden with cudaMemsetAsync / hipMemsetAsync on GPUs to avoid PCIe transfers).
+    virtual Status fill_zero(Stream& stream, Buffer& dst, std::size_t offset, std::size_t bytes) {
+        (void)stream;
+        if (bytes == 0) return Status::ok();
+        std::vector<uint8_t> zeros(bytes, 0);
+        return copy_to_device(dst, offset, zeros.data(), bytes);
+    }
+
     // Core compute primitives (F32 in Milestone 0; quantized/mixed dtypes expand in Milestone 1+).
     virtual Status op_gemm(Stream& stream, const Buffer& a, const Buffer& b, Buffer& c,
                            const GemmParams& params) {
