@@ -17,12 +17,14 @@
 #include "model/model_config.h"
 #include "plan/planner.h"
 #include "runtime/batch_scheduler.h"
+#include "runtime/cvec.h"
 #include "runtime/disagg.h"
 #include "runtime/kld.h"
 #include "runtime/kv_quant.h"
 #include "runtime/lora.h"
 #include "runtime/scheduler.h"
 #include "runtime/speculative.h"
+#include "runtime/vision.h"
 #include "server/api.h"
 #include "server/http.h"
 #include "smoothinfer/config.h"
@@ -89,6 +91,10 @@ void print_usage() {
         << "  --max-seq-len <N>     Maximum KV cache sequence length (default: 2048)\n"
         << "  --kv-dtype <fmt>      KV cache quantization: f32, f16, i8, i6r, i4r (default: f32)\n"
         << "  --lora <path>         Attach & activate a hot-swappable PEFT LoRA adapter\n"
+        << "  --lora-merge          Permanently fold --lora weights into base weights (0 overhead)\n"
+        << "  --cvec <spec>         Attach control vector: <path>[:<scale>[:project|add]]\n"
+        << "  --mmproj <path>       Load multimodal vision projector (CLIP/SigLIP/Qwen-VL mmproj)\n"
+        << "  --image <path>        PPM RGB image to encode with --mmproj and splice before prompt\n"
         << "  --kld                 Evaluate KL-divergence & perplexity vs reference backend\n"
         << "  --ref-devices <list>  Reference devices for --kld (default: cpu:0)\n"
         << "  --ref-kv-dtype <fmt>  Reference KV cache dtype for --kld (default: f32)\n"
@@ -301,6 +307,10 @@ int main(int argc, char** argv) {
     uint32_t max_seq_len = 2048;
     si::KVDType kv_dtype = si::KVDType::F32;
     std::string lora_path;
+    bool lora_merge = false;
+    std::vector<std::string> cvec_specs;
+    std::string mmproj_path;
+    std::string image_path;
     bool run_kld = false;
     std::string ref_devices_csv = "cpu:0";
     si::KVDType ref_kv_dtype = si::KVDType::F32;
@@ -390,6 +400,14 @@ int main(int argc, char** argv) {
             }
         } else if (arg == "--lora" && i + 1 < argc) {
             lora_path = argv[++i];
+        } else if (arg == "--lora-merge") {
+            lora_merge = true;
+        } else if (arg == "--cvec" && i + 1 < argc) {
+            cvec_specs.push_back(argv[++i]);
+        } else if (arg == "--mmproj" && i + 1 < argc) {
+            mmproj_path = argv[++i];
+        } else if (arg == "--image" && i + 1 < argc) {
+            image_path = argv[++i];
         } else if (arg == "--kld") {
             run_kld = true;
         } else if (arg == "--ref-devices" && i + 1 < argc) {
@@ -677,13 +695,71 @@ int main(int argc, char** argv) {
             std::cerr << "LoRA load failed: " << lora_or.status().to_string() << "\n";
             return 1;
         }
-        model.attach_lora((*lora_or)->name(), *lora_or);
-        (void)model.set_active_lora((*lora_or)->name());
+        if (lora_merge) {
+            si::Status mst = model.merge_lora(**lora_or);
+            if (!mst) {
+                std::cerr << "LoRA merge failed: " << mst.to_string() << "\n";
+                return 1;
+            }
+        } else {
+            model.attach_lora((*lora_or)->name(), *lora_or);
+            (void)model.set_active_lora((*lora_or)->name());
+        }
+    }
+    for (const auto& cspec_s : cvec_specs) {
+        auto spec_or = si::parse_cvec_spec(cspec_s);
+        if (!spec_or) {
+            std::cerr << "ControlVector spec error: " << spec_or.status().to_string() << "\n";
+            return 1;
+        }
+        auto cv_or = si::ControlVector::load_gguf(spec_or->path, spec_or->scale, spec_or->mode);
+        if (!cv_or) {
+            std::cerr << "ControlVector load failed: " << cv_or.status().to_string() << "\n";
+            return 1;
+        }
+        model.attach_control_vector(*cv_or);
     }
     const auto prompt_ids = model.tokenizer().encode(prompt, ar.tokenizer.add_bos);
     if (prompt_ids.empty()) {
         std::cerr << "Tokenizer produced empty prompt token sequence\n";
         return 1;
+    }
+
+    if (!mmproj_path.empty() && !image_path.empty()) {
+        si::Device* vdev = plan_or->embed_device ? plan_or->embed_device : candidates.front();
+        auto venc_or = si::VisionEncoder::load(mmproj_path, *vdev);
+        if (!venc_or) { std::cerr << "VisionEncoder load failed: " << venc_or.status().to_string() << "\n"; return 1; }
+        auto img_or = si::RgbImage::load_ppm(image_path);
+        if (!img_or) { std::cerr << "Image load failed: " << img_or.status().to_string() << "\n"; return 1; }
+        uint32_t vis_toks = 0;
+        auto vis_emb = (*venc_or)->encode(*img_or, &vis_toks);
+        if (!vis_emb) { std::cerr << "Vision encode failed: " << vis_emb.status().to_string() << "\n"; return 1; }
+        auto txt_emb = model.lookup_embeddings(prompt_ids);
+        if (!txt_emb) { std::cerr << "Embedding lookup failed: " << txt_emb.status().to_string() << "\n"; return 1; }
+
+        std::vector<float> spliced;
+        spliced.reserve(vis_emb->size() + txt_emb->size());
+        spliced.insert(spliced.end(), vis_emb->begin(), vis_emb->end());
+        spliced.insert(spliced.end(), txt_emb->begin(), txt_emb->end());
+
+        std::cout << "[vision] encoded " << vis_toks << " image tokens on " << vdev->info().id << "\n"
+                  << prompt << std::flush;
+        model.reset_kv();
+        auto logits_or = model.forward_embeddings(spliced, 0);
+        if (!logits_or) { std::cerr << "Multimodal prefill failed: " << logits_or.status().to_string() << "\n"; return 1; }
+        si::Sampler sampler(sampler_cfg);
+        int32_t next_tok = sampler.sample(*logits_or);
+        uint32_t pos = vis_toks + static_cast<uint32_t>(prompt_ids.size());
+        for (uint32_t step = 0; step < max_tokens; ++step) {
+            if (next_tok == mc.eos_token_id) break;
+            std::cout << model.tokenizer().decode_token(next_tok) << std::flush;
+            if (step + 1u >= max_tokens) break;
+            auto sl = model.forward(std::span<const int32_t>(&next_tok, 1), pos++);
+            if (!sl) { std::cerr << "Decode failed: " << sl.status().to_string() << "\n"; return 1; }
+            next_tok = sampler.sample(*sl);
+        }
+        std::cout << "\n";
+        return 0;
     }
 
     if (run_kld) {
