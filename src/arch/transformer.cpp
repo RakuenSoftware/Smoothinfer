@@ -296,11 +296,12 @@ StatusOr<std::unique_ptr<TransformerModel>> TransformerModel::load(
 
 void TransformerModel::reset_kv() noexcept {
     kv_cache_.reset();
+    cached_prefix_tokens_.clear();
     stats_ = {};
 }
 
-StatusOr<std::vector<float>> TransformerModel::forward(std::span<const int32_t> tokens,
-                                                       uint32_t pos_offset) {
+StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk(
+    std::span<const int32_t> tokens, uint32_t pos_offset) {
     if (tokens.empty()) {
         return Status::invalid_argument("forward() called with empty token span");
     }
@@ -530,6 +531,18 @@ StatusOr<std::vector<float>> TransformerModel::forward(std::span<const int32_t> 
     }
 
     kv_cache_.advance(seq_q);
+    return std::make_pair(cur_dev, std::move(h_buf));
+}
+
+StatusOr<std::vector<float>> TransformerModel::forward(std::span<const int32_t> tokens,
+                                                       uint32_t pos_offset) {
+    auto trunk_or = forward_trunk(tokens, pos_offset);
+    if (!trunk_or) return trunk_or.status();
+    Device* cur_dev = trunk_or->first;
+    BufferPtr h_buf = std::move(trunk_or->second);
+
+    const uint32_t seq_q = static_cast<uint32_t>(tokens.size());
+    const uint32_t H = cfg_.hidden_size;
 
     // 3. Final RMSNorm + LM Head on lm_head_device (only for the last token in the batch).
     Device& ldev = *plan_.lm_head_device;
@@ -538,9 +551,8 @@ StatusOr<std::vector<float>> TransformerModel::forward(std::span<const int32_t> 
     const std::size_t last_tok_off = static_cast<std::size_t>(seq_q - 1) * last_tok_bytes;
 
     auto last_h = *ldev.allocate(last_tok_bytes);
-    if (!(st = transfer_buffer(*cur_dev, *h_buf, last_tok_off, ldev, *last_h, 0, last_tok_bytes))) {
-        return st;
-    }
+    Status st = transfer_buffer(*cur_dev, *h_buf, last_tok_off, ldev, *last_h, 0, last_tok_bytes);
+    if (!st) return st;
 
     auto final_norm = *ldev.allocate(last_tok_bytes);
     if (!(st = ldev.op_rmsnorm(ls, *last_h, *output_norm_.buf, *final_norm,
@@ -555,6 +567,91 @@ StatusOr<std::vector<float>> TransformerModel::forward(std::span<const int32_t> 
         return st;
     }
     return logits;
+}
+
+StatusOr<std::vector<float>> TransformerModel::forward_prefill_cached(
+    std::span<const int32_t> prompt_tokens, uint32_t* out_reused_tokens) {
+    if (prompt_tokens.empty()) {
+        return Status::invalid_argument("forward_prefill_cached() requires >= 1 token");
+    }
+
+    // Compute longest common prefix with resident KV cache (leave >= 1 token to emit logits).
+    uint32_t lcp = 0;
+    const std::size_t max_lcp = std::min(cached_prefix_tokens_.size(), prompt_tokens.size() - 1);
+    while (lcp < max_lcp && cached_prefix_tokens_[lcp] == prompt_tokens[lcp]) {
+        ++lcp;
+    }
+
+    kv_cache_.truncate(lcp);
+    cached_prefix_tokens_.resize(lcp);
+
+    if (lcp > 0) {
+        ++stats_.prefix_cache_hits;
+        stats_.prefix_cache_tokens_saved += lcp;
+    }
+    if (out_reused_tokens) *out_reused_tokens = lcp;
+
+    auto suffix = prompt_tokens.subspan(lcp);
+    auto logits_or = forward(suffix, lcp);
+    if (!logits_or) return logits_or;
+
+    cached_prefix_tokens_.insert(cached_prefix_tokens_.end(), suffix.begin(), suffix.end());
+    return logits_or;
+}
+
+StatusOr<std::vector<float>> TransformerModel::forward_decode_step(int32_t token, uint32_t pos) {
+    int32_t one[1] = {token};
+    auto logits_or = forward(one, pos);
+    if (!logits_or) return logits_or;
+    if (cached_prefix_tokens_.size() == pos) {
+        cached_prefix_tokens_.push_back(token);
+    }
+    return logits_or;
+}
+
+StatusOr<std::vector<float>> TransformerModel::embed(std::span<const int32_t> tokens) {
+    if (tokens.empty()) {
+        return Status::invalid_argument("embed() called with empty token span");
+    }
+    // Embeddings run an independent full-sequence pass without mutating conversation prefix state.
+    kv_cache_.reset();
+    cached_prefix_tokens_.clear();
+
+    auto trunk_or = forward_trunk(tokens, 0);
+    if (!trunk_or) return trunk_or.status();
+    Device* cur_dev = trunk_or->first;
+    BufferPtr h_buf = std::move(trunk_or->second);
+
+    const uint32_t seq_q = static_cast<uint32_t>(tokens.size());
+    const uint32_t H = cfg_.hidden_size;
+    const std::size_t all_bytes = static_cast<std::size_t>(seq_q) * H * sizeof(float);
+
+    Device& ldev = *plan_.lm_head_device;
+    auto all_h = *ldev.allocate(all_bytes);
+    Status st = transfer_buffer(*cur_dev, *h_buf, 0, ldev, *all_h, 0, all_bytes);
+    if (!st) return st;
+
+    auto normed = *ldev.allocate(all_bytes);
+    if (!(st = ldev.op_rmsnorm(ldev.default_stream(), *all_h, *output_norm_.buf, *normed,
+                               {.rows = seq_q, .cols = H, .eps = cfg_.rms_norm_eps}))) return st;
+
+    std::vector<float> host_h(static_cast<std::size_t>(seq_q) * H);
+    if (!(st = ldev.copy_from_device(host_h.data(), *normed, 0, all_bytes))) return st;
+
+    // Mean-pool across sequence length + L2-normalize.
+    std::vector<float> emb(H, 0.0f);
+    const float inv_seq = 1.0f / static_cast<float>(seq_q);
+    for (uint32_t t = 0; t < seq_q; ++t) {
+        const float* row = host_h.data() + static_cast<std::size_t>(t) * H;
+        for (uint32_t d = 0; d < H; ++d) emb[d] += row[d] * inv_seq;
+    }
+    double norm_sq = 0.0;
+    for (float v : emb) norm_sq += static_cast<double>(v) * v;
+    const float inv_norm = norm_sq > 1e-12 ? static_cast<float>(1.0 / std::sqrt(norm_sq)) : 1.0f;
+    for (float& v : emb) v *= inv_norm;
+
+    kv_cache_.reset();
+    return emb;
 }
 
 StatusOr<std::vector<int32_t>> TransformerModel::generate(

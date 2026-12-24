@@ -54,7 +54,10 @@ add_library(smoothinfer_core STATIC
   src/plan/planner.cpp
   src/runtime/kv_cache.cpp
   src/runtime/sampler.cpp
+  src/runtime/scheduler.cpp
   src/arch/transformer.cpp
+  src/server/http.cpp
+  src/server/api.cpp
   backends/cpu/cpu_backend.cpp
   backends/cpu/cpu_kernels.cpp
 )

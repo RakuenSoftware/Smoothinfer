@@ -27,6 +27,8 @@ struct ExecStats {
     uint64_t cross_device_transfers = 0;
     uint64_t cross_device_bytes = 0;
     uint64_t moe_expert_dispatches = 0;
+    uint64_t prefix_cache_hits = 0;
+    uint64_t prefix_cache_tokens_saved = 0;
     double prefill_ms = 0.0;
     double decode_ms = 0.0;
     uint32_t prompt_tokens = 0;
@@ -51,6 +53,16 @@ public:
     // Runs a prefill or decode step for tokens[0..seq_q-1] starting at pos_offset,
     // returning F32 logits[vocab_size] for the last token in the batch.
     StatusOr<std::vector<float>> forward(std::span<const int32_t> tokens, uint32_t pos_offset);
+
+    // Prefix-cached prefill: reuses matching KV prefix blocks and only computes the uncached suffix.
+    StatusOr<std::vector<float>> forward_prefill_cached(std::span<const int32_t> prompt_tokens,
+                                                        uint32_t* out_reused_tokens = nullptr);
+
+    // Single-token decode step keeping prefix cache metadata synchronized.
+    StatusOr<std::vector<float>> forward_decode_step(int32_t token, uint32_t pos);
+
+    // Computes an L2-normalized mean-pooled embedding vector [hidden_size] for input tokens.
+    StatusOr<std::vector<float>> embed(std::span<const int32_t> tokens);
 
     // Autoregressive generation helper (prefill + decode loop).
     StatusOr<std::vector<int32_t>> generate(
@@ -88,11 +100,16 @@ private:
                            Device& dst_dev, Buffer& dst, std::size_t dst_off,
                            std::size_t bytes);
 
+    // Runs trunk layers [0..num_layers-1] returning final hidden state buffer on cur_dev.
+    StatusOr<std::pair<Device*, BufferPtr>> forward_trunk(std::span<const int32_t> tokens,
+                                                          uint32_t pos_offset);
+
     ModelConfig cfg_{};
     PlacementPlan plan_{};
     Tokenizer tokenizer_{};
     PagedKVCache kv_cache_{};
     ExecStats stats_{};
+    std::vector<int32_t> cached_prefix_tokens_;
 
     WeightBuf token_embd_;
     WeightBuf output_norm_;

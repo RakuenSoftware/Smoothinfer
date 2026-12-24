@@ -19,6 +19,7 @@ public:
     Status init(const ModelConfig& cfg, const PlacementPlan& plan, uint32_t max_seq_len);
 
     void reset() noexcept;
+    void truncate(uint32_t new_len) noexcept;
 
     uint32_t seq_len() const noexcept { return current_len_; }
     uint32_t max_seq_len() const noexcept { return max_seq_len_; }
