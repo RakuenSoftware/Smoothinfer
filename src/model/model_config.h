@@ -60,11 +60,30 @@ struct ModelConfig {
     uint32_t moe_intermediate_size = 0;
     bool norm_topk_prob = true;
 
+    // Hybrid Linear-Attention / SSM (Gated DeltaNet / Qwen3.5 / Qwen3-Next)
+    std::vector<uint8_t> layer_is_gdn;   // Empty or size == num_layers (1 = GDN linear-attn layer)
+    uint32_t gdn_conv_kernel = 4;
+    uint32_t gdn_num_k_heads = 0;
+    uint32_t gdn_num_v_heads = 0;
+    uint32_t gdn_head_k_dim = 0;
+    uint32_t gdn_head_v_dim = 0;
+
+    // Safetensors quantization metadata (awq / gptq / fp8)
+    std::string quant_method;
+    uint32_t quant_bits = 4;
+    uint32_t quant_group_size = 128;
+    bool quant_sym = false;
+    uint32_t fp8_block_r = 128;
+    uint32_t fp8_block_c = 128;
+
     int32_t bos_token_id = 1;
     int32_t eos_token_id = 2;
 
     bool is_moe() const noexcept { return num_experts > 0 && num_experts_per_tok > 0; }
     bool is_mla() const noexcept { return kv_lora_rank > 0; }
+    bool is_gdn_layer(uint32_t l) const noexcept {
+        return l < layer_is_gdn.size() && layer_is_gdn[l] != 0;
+    }
 };
 
 struct WeightTensor {
@@ -94,6 +113,7 @@ struct ModelArchive {
     TokenizerSpec tokenizer{};
     std::unordered_map<std::string, WeightTensor> tensors;
     std::vector<MmapFile> mapped_files;
+    std::vector<std::vector<uint8_t>> owned_buffers;  // Unpacked AWQ/GPTQ/FP8 weights
 
     const WeightTensor* find_tensor(const std::string& name) const noexcept {
         auto it = tensors.find(name);

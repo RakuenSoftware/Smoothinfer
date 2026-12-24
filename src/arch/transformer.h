@@ -12,7 +12,9 @@
 #include "model/tokenizer.h"
 #include "plan/planner.h"
 #include "plan/tuner.h"
+#include "runtime/gdn.h"
 #include "runtime/kv_cache.h"
+#include "runtime/lora.h"
 #include "runtime/sampler.h"
 #include "smoothinfer/hal.h"
 #include "smoothinfer/status.h"
@@ -26,6 +28,7 @@ struct WeightBuf {
     // Optional zero-copy DMA-BUF peer handle on an NPU co-processor for hybrid prefill GEMM.
     Device* npu_device = nullptr;
     BufferPtr npu_buf;
+    std::string lora_target;  // Canonical LoRA target name (e.g. "layers.0.q_proj")
 };
 
 struct ExecStats {
@@ -64,6 +67,12 @@ public:
 
     void reset_kv() noexcept;
     void truncate_kv(uint32_t new_len) noexcept;
+
+    // Hot-swappable runtime LoRA adapter management (zero base weight mutation).
+    void attach_lora(const std::string& name, std::shared_ptr<LoraAdapter> adapter);
+    Status set_active_lora(const std::string& name);
+    void clear_active_lora() noexcept { active_lora_.reset(); }
+    std::shared_ptr<LoraAdapter> active_lora() const noexcept { return active_lora_; }
 
     // Live-migrates an MoE expert pair between their current resident devices (e.g. CPU -> GPU).
     Status swap_moe_experts(uint32_t layer, uint32_t promote_expert, uint32_t demote_expert);
@@ -131,6 +140,12 @@ private:
         WeightBuf wq_a, q_a_norm, wq_b;
         WeightBuf wkv_a, kv_a_norm, wkv_b;
 
+        // Optional Hybrid Gated DeltaNet (GDN / Qwen3.5 / Qwen3-Next) linear-attention layer
+        bool is_gdn = false;
+        WeightBuf gdn_in_qkv, gdn_in_a, gdn_in_b, gdn_in_z, gdn_out;
+        std::vector<float> gdn_conv_w, gdn_conv_b, gdn_a_log, gdn_dt_bias, gdn_norm_w;
+        GdnLayerState gdn_state;
+
         WeightBuf ffn_norm;
         WeightBuf post_ffn_norm;     // Optional Gemma 2/3 post-feedforward RMSNorm
         // Dense FFN
@@ -164,6 +179,8 @@ private:
     ExecStats stats_{};
     MoeHeatTracker moe_heat_{};
     std::vector<int32_t> cached_prefix_tokens_;
+    std::unordered_map<std::string, std::shared_ptr<LoraAdapter>> loras_;
+    std::shared_ptr<LoraAdapter> active_lora_;
 
     WeightBuf token_embd_;
     WeightBuf output_norm_;

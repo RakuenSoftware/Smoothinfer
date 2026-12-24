@@ -16,7 +16,9 @@
 #include "hal/registry.h"
 #include "model/model_config.h"
 #include "plan/planner.h"
+#include "runtime/kld.h"
 #include "runtime/kv_quant.h"
+#include "runtime/lora.h"
 #include "runtime/scheduler.h"
 #include "runtime/speculative.h"
 #include "server/api.h"
@@ -84,6 +86,10 @@ void print_usage() {
         << "  --max-tokens <N>      Maximum tokens to generate (default: 64)\n"
         << "  --max-seq-len <N>     Maximum KV cache sequence length (default: 2048)\n"
         << "  --kv-dtype <fmt>      KV cache quantization: f32, f16, i8, i4r (default: f32)\n"
+        << "  --lora <path>         Attach & activate a hot-swappable PEFT LoRA adapter\n"
+        << "  --kld                 Evaluate KL-divergence & perplexity vs reference backend\n"
+        << "  --ref-devices <list>  Reference devices for --kld (default: cpu:0)\n"
+        << "  --ref-kv-dtype <fmt>  Reference KV cache dtype for --kld (default: f32)\n"
         << "  --devices-use <list>  Comma-separated device IDs (e.g. vulkan:0,cpu:0)\n"
         << "  --split <ratios>      Comma-separated split ratios (e.g. 0.6,0.4)\n"
         << "  --tp                  Use Weighted Heterogeneous Tensor Parallelism (Hetero-TP)\n"
@@ -284,6 +290,10 @@ int main(int argc, char** argv) {
     uint32_t max_tokens = 64;
     uint32_t max_seq_len = 2048;
     si::KVDType kv_dtype = si::KVDType::F32;
+    std::string lora_path;
+    bool run_kld = false;
+    std::string ref_devices_csv = "cpu:0";
+    si::KVDType ref_kv_dtype = si::KVDType::F32;
     si::SamplerConfig sampler_cfg{};
     si::EngineConfig config{};
 
@@ -358,6 +368,18 @@ int main(int argc, char** argv) {
             const std::string kv_s = argv[++i];
             if (!si::parse_kv_dtype(kv_s, kv_dtype)) {
                 std::cerr << "Invalid --kv-dtype '" << kv_s << "' (expected f32, f16, i8, or i4r)\n";
+                return 2;
+            }
+        } else if (arg == "--lora" && i + 1 < argc) {
+            lora_path = argv[++i];
+        } else if (arg == "--kld") {
+            run_kld = true;
+        } else if (arg == "--ref-devices" && i + 1 < argc) {
+            ref_devices_csv = argv[++i];
+        } else if (arg == "--ref-kv-dtype" && i + 1 < argc) {
+            const std::string kv_s = argv[++i];
+            if (!si::parse_kv_dtype(kv_s, ref_kv_dtype)) {
+                std::cerr << "Invalid --ref-kv-dtype '" << kv_s << "' (expected f32, f16, i8, or i4r)\n";
                 return 2;
             }
         } else if (arg == "--temp" && i + 1 < argc) {
@@ -590,10 +612,44 @@ int main(int argc, char** argv) {
         return 1;
     }
     auto& model = **model_or;
+    if (!lora_path.empty()) {
+        auto lora_or = si::LoraAdapter::load(lora_path);
+        if (!lora_or) {
+            std::cerr << "LoRA load failed: " << lora_or.status().to_string() << "\n";
+            return 1;
+        }
+        model.attach_lora((*lora_or)->name(), *lora_or);
+        (void)model.set_active_lora((*lora_or)->name());
+    }
     const auto prompt_ids = model.tokenizer().encode(prompt, ar.tokenizer.add_bos);
     if (prompt_ids.empty()) {
         std::cerr << "Tokenizer produced empty prompt token sequence\n";
         return 1;
+    }
+
+    if (run_kld) {
+        std::vector<si::Device*> ref_cands;
+        si::PlacementOptions ref_popts{};
+        if (!resolve_candidates_and_opts(ref_devices_csv, "", ref_cands, ref_popts)) return 1;
+        ref_popts.enable_hetero_tp = false;
+        ref_popts.auto_parallel_mode = false;
+        auto ref_plan_or = si::PlacementPlanner::plan(mc, ref_cands, ref_popts);
+        if (!ref_plan_or) {
+            std::cerr << "Reference placement failed: " << ref_plan_or.status().to_string() << "\n";
+            return 1;
+        }
+        auto ref_model_or = si::TransformerModel::load(ar, *ref_plan_or, max_seq_len, ref_kv_dtype);
+        if (!ref_model_or) {
+            std::cerr << "Reference model load failed: " << ref_model_or.status().to_string() << "\n";
+            return 1;
+        }
+        auto kld_or = si::evaluate_model_kld(**ref_model_or, model, prompt_ids);
+        if (!kld_or) {
+            std::cerr << "KLD evaluation failed: " << kld_or.status().to_string() << "\n";
+            return 1;
+        }
+        std::cout << kld_or->format_table();
+        return 0;
     }
 
     std::cout << plan_or->summary() << "\n" << prompt << std::flush;
