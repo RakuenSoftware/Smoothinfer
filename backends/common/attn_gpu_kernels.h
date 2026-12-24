@@ -810,7 +810,6 @@ __global__ void k_attention_prefill(const float* __restrict__ Q, const uint32_t*
     __shared__ float s_K[8][256];
     __shared__ float s_V[8][256];
     __shared__ float s_qrot[4][256];
-    __shared__ float s_dot[4][32];
 
     const uint32_t tq = q0 + ly;
     const bool q_valid = (tq < seq_q);
@@ -883,22 +882,30 @@ __global__ void k_attention_prefill(const float* __restrict__ Q, const uint32_t*
 
         for (uint32_t kt = 0; kt < tile_n; ++kt) {
             const uint32_t tk = t0 + kt;
+            const bool active = q_valid && (tk >= my_min_kv) && (tk < my_max_kv);
             float partial = 0.0f;
-            if (q_valid && tk >= my_min_kv && tk < my_max_kv) {
+            if (active) {
                 #pragma unroll
                 for (uint32_t s = 0; s < 8u; ++s) {
                     const uint32_t d = lane + s * 32u;
                     if (d < head_dim) partial = fmaf(q_reg[s], s_K[kt][d], partial);
                 }
             }
-            s_dot[ly][lane] = partial;
-            __syncthreads();
-            for (uint32_t st = 16u; st > 0; st >>= 1) {
-                if (lane < st) s_dot[ly][lane] += s_dot[ly][lane + st];
-                __syncthreads();
-            }
-            if (q_valid && tk >= my_min_kv && tk < my_max_kv) {
-                float score = s_dot[ly][0] * scale;
+#if defined(__CUDACC__)
+            partial += __shfl_xor_sync(0xFFFFFFFFu, partial, 16);
+            partial += __shfl_xor_sync(0xFFFFFFFFu, partial, 8);
+            partial += __shfl_xor_sync(0xFFFFFFFFu, partial, 4);
+            partial += __shfl_xor_sync(0xFFFFFFFFu, partial, 2);
+            partial += __shfl_xor_sync(0xFFFFFFFFu, partial, 1);
+#elif defined(__HIPCC__)
+            partial += __shfl_xor(partial, 16, 32);
+            partial += __shfl_xor(partial, 8, 32);
+            partial += __shfl_xor(partial, 4, 32);
+            partial += __shfl_xor(partial, 2, 32);
+            partial += __shfl_xor(partial, 1, 32);
+#endif
+            if (active) {
+                float score = partial * scale;
                 if (logit_softcap > 0.0f) score = logit_softcap * tanhf(score / logit_softcap);
                 const float m_new = fmaxf(m_run, score);
                 const float alpha = expf(m_run - m_new);
@@ -911,8 +918,8 @@ __global__ void k_attention_prefill(const float* __restrict__ Q, const uint32_t*
                 }
                 m_run = m_new;
             }
-            __syncthreads();
         }
+        __syncthreads();
     }
 
     const float inv_l = l_run > 0.0f ? (1.0f / l_run) : 0.0f;

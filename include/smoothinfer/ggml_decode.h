@@ -1072,6 +1072,26 @@ RAD_GG_HD void rad_ggml_unpack_w32_q8(const uint8_t* row, int unit, RadGgmlW32Q8
         }
         out->d0 = out->d1 = d * (float)(ls - 32);
         out->m0 = out->m1 = 0.0f;
+    } else if constexpr (T == RAD_GG_IQ3_XXS) {
+        const int blk = unit >> 3, u = unit & 7;
+        const uint8_t* b = row + (size_t)blk * 98u;
+        const float d = rad_ggml_f16_to_f32(rad_ggml_ld_u16(b));
+        const uint8_t* qs = b + 2 + 8 * u;
+        const uint32_t aux = rad_ggml_ld_u32(b + 2 + 64 + 4 * u);
+        const float db = d * (0.5f + (float)(aux >> 28)) * 0.5f;
+        for (int l = 0; l < 4; ++l) {
+            const uint8_t sgn = rad_ggml_ksigns_iq2xs[(aux >> (7 * l)) & 127u];
+            const uint32_t g1 = rad_ggml_iq3xxs_grid[qs[2 * l + 0]];
+            const uint32_t g2 = rad_ggml_iq3xxs_grid[qs[2 * l + 1]];
+            const uint32_t m1 = ((sgn & 1u) ? 0x000000FFu : 0u) | ((sgn & 2u) ? 0x0000FF00u : 0u) |
+                                ((sgn & 4u) ? 0x00FF0000u : 0u) | ((sgn & 8u) ? 0xFF000000u : 0u);
+            const uint32_t m2 = ((sgn & 16u) ? 0x000000FFu : 0u) | ((sgn & 32u) ? 0x0000FF00u : 0u) |
+                                ((sgn & 64u) ? 0x00FF0000u : 0u) | ((sgn & 128u) ? 0xFF000000u : 0u);
+            out->q[2 * l + 0] = (int32_t)((g1 ^ m1) + (m1 & 0x01010101u));
+            out->q[2 * l + 1] = (int32_t)((g2 ^ m2) + (m2 & 0x01010101u));
+        }
+        out->d0 = out->d1 = db;
+        out->m0 = out->m1 = 0.0f;
     } else if constexpr (T == RAD_GG_F32) {
         const float* fp = (const float*)(row + (size_t)unit * 128u);
         RadGgmlQ8_1 qf;

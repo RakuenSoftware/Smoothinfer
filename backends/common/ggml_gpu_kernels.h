@@ -93,6 +93,28 @@ __device__ __forceinline__ float rad_ggml_dot32_mxfp4_q8_1(const uint8_t* w_row,
     return (d * x.d) * static_cast<float>(dp);
 }
 
+// Unpack a 32-element MXFP4 block (17B) into RadGgmlW32Q8 once for multi-token reuse!
+__device__ __forceinline__ void rad_ggml_unpack_w32_mxfp4(const uint8_t* w_row, uint32_t u,
+                                                          RadGgmlW32Q8* out) {
+    const uint8_t* bp = w_row + static_cast<std::size_t>(u) * 17u;
+    const float d = e8m0_to_f32_half_gpu(bp[0]);
+    #pragma unroll
+    for (uint32_t g = 0u; g < 4u; ++g) {
+        const uint8_t b0 = bp[1u + (g << 2u) + 0u];
+        const uint8_t b1 = bp[1u + (g << 2u) + 1u];
+        const uint8_t b2 = bp[1u + (g << 2u) + 2u];
+        const uint8_t b3 = bp[1u + (g << 2u) + 3u];
+        out->q[g] = rad_ggml_pack_i8x4(
+            mxfp4_nib_to_i8(b0 & 0x0Fu), mxfp4_nib_to_i8(b1 & 0x0Fu),
+            mxfp4_nib_to_i8(b2 & 0x0Fu), mxfp4_nib_to_i8(b3 & 0x0Fu));
+        out->q[g + 4u] = rad_ggml_pack_i8x4(
+            mxfp4_nib_to_i8(b0 >> 4u), mxfp4_nib_to_i8(b1 >> 4u),
+            mxfp4_nib_to_i8(b2 >> 4u), mxfp4_nib_to_i8(b3 >> 4u));
+    }
+    out->d0 = out->d1 = d;
+    out->m0 = out->m1 = 0.0f;
+}
+
 // 32-lane sub-warp reduction portable across CUDA warp32, RDNA wave32, and Vega20/CDNA wave64.
 __device__ __forceinline__ float subwarp32_sum(float v) {
 #if defined(__CUDACC__)
@@ -1135,6 +1157,397 @@ k_q4k_cuda_wmma_prefill(const float* __restrict__ A, const uint8_t* __restrict__
 #endif
 }
 
+// ============================================================================
+// 2f. Ultra-Fast Blackwell Tensor Core WMMA Prefill for Q8_0 (K_tile = 64)
+//     - k_q8_0_cuda_wmma_64x64: 256 threads, 64x64 tile (8 threads cooperate per 34B Q8_0 block!)
+//     - k_q8_0_cuda_wmma_32x32: 128 threads, 32x32 tile + optional Split-K (gridDim.z) to saturate
+//       all 84+ SMs on small-M / narrow-N layers (HC down 260x8192, shexp 512x2048, wk/wv 512x2048)!
+// ============================================================================
+__global__ void __launch_bounds__(256)
+k_q8_0_cuda_wmma_64x64(const float* __restrict__ A, const uint8_t* __restrict__ B, float* __restrict__ C,
+                       uint32_t M, uint32_t N, uint32_t K, std::size_t row_bytes, float alpha, float beta) {
+#if defined(__CUDACC__) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+    using namespace nvcuda;
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t warp = tid >> 5;
+    const uint32_t wy   = warp >> 1;   // 0..3 -> 16 M rows
+    const uint32_t wx   = warp & 1u;   // 0..1 -> 32 N cols (2x 16x16 fragments)
+
+    const uint32_t n0 = blockIdx.x * 64u;
+    const uint32_t m0 = blockIdx.y * 64u;
+    const uint32_t total_p = K >> 6;
+    const uint32_t sk = gridDim.z;
+    const uint32_t kz = blockIdx.z;
+    const uint32_t p_beg = (total_p * kz) / sk;
+    const uint32_t p_end = (total_p * (kz + 1u)) / sk;
+
+    union alignas(16) SmemQ8_64 {
+        struct {
+            half A[64][72];
+            half B[64][72];
+        } ab;
+        float C[64][64];
+    };
+    __shared__ SmemQ8_64 smem;
+
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> c_frag[2];
+    wmma::fill_fragment(c_frag[0], 0.0f);
+    wmma::fill_fragment(c_frag[1], 0.0f);
+
+    const uint32_t grp = tid >> 3;   // 0..31 -> 32 Q8_0 blocks in parallel per pass
+    const uint32_t g   = tid & 7u;   // 0..7  -> 4 contiguous int8s per thread (100% coalesced!)
+
+    for (uint32_t p = p_beg; p < p_end; ++p) {
+        const uint32_t k0 = p << 6;
+        const uint32_t u0 = p << 1;
+
+        #pragma unroll
+        for (uint32_t s = 0; s < 4u; ++s) {
+            const uint32_t f4_idx = s * 256u + tid;
+            const uint32_t ar = f4_idx >> 4;
+            const uint32_t ac = (f4_idx & 15u) << 2;
+            const uint32_t gm = m0 + ar;
+            if (gm < M) {
+                const float4 v = *reinterpret_cast<const float4*>(
+                    A + static_cast<std::size_t>(gm) * K + k0 + ac);
+                smem.ab.A[ar][ac + 0u] = __float2half(v.x);
+                smem.ab.A[ar][ac + 1u] = __float2half(v.y);
+                smem.ab.A[ar][ac + 2u] = __float2half(v.z);
+                smem.ab.A[ar][ac + 3u] = __float2half(v.w);
+            } else {
+                smem.ab.A[ar][ac + 0u] = __float2half(0.0f);
+                smem.ab.A[ar][ac + 1u] = __float2half(0.0f);
+                smem.ab.A[ar][ac + 2u] = __float2half(0.0f);
+                smem.ab.A[ar][ac + 3u] = __float2half(0.0f);
+            }
+        }
+
+        // 128 Q8_0 blocks (64 rows x 2 blocks) decoded cooperatively across 4 passes of 32 blocks!
+        #pragma unroll
+        for (uint32_t s = 0; s < 4u; ++s) {
+            const uint32_t bidx = s * 32u + grp;
+            const uint32_t br   = bidx >> 1;
+            const uint32_t bu   = bidx & 1u;
+            const uint32_t col  = (bu << 5) + (g << 2);
+            const uint32_t gn   = n0 + br;
+            if (gn < N) {
+                const uint8_t* bp = B + static_cast<std::size_t>(gn) * row_bytes +
+                                    static_cast<std::size_t>(u0 + bu) * 34u;
+                const float d = rad_ggml_f16_to_f32(rad_ggml_ld_u16(bp));
+                const uint32_t wp = q6k_ld_u32_aligned2(bp + 2u + (g << 2));
+                smem.ab.B[br][col + 0u] = __float2half(d * static_cast<float>(static_cast<int8_t>(wp & 0xFFu)));
+                smem.ab.B[br][col + 1u] = __float2half(d * static_cast<float>(static_cast<int8_t>((wp >> 8) & 0xFFu)));
+                smem.ab.B[br][col + 2u] = __float2half(d * static_cast<float>(static_cast<int8_t>((wp >> 16) & 0xFFu)));
+                smem.ab.B[br][col + 3u] = __float2half(d * static_cast<float>(static_cast<int8_t>(wp >> 24)));
+            } else {
+                smem.ab.B[br][col + 0u] = __float2half(0.0f);
+                smem.ab.B[br][col + 1u] = __float2half(0.0f);
+                smem.ab.B[br][col + 2u] = __float2half(0.0f);
+                smem.ab.B[br][col + 3u] = __float2half(0.0f);
+            }
+        }
+        __syncthreads();
+
+        #pragma unroll
+        for (uint32_t ks = 0; ks < 64u; ks += 16u) {
+            wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> af;
+            wmma::load_matrix_sync(af, &smem.ab.A[wy * 16u][ks], 72);
+            #pragma unroll
+            for (uint32_t nt = 0; nt < 2u; ++nt) {
+                wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::col_major> bf;
+                wmma::load_matrix_sync(bf, &smem.ab.B[wx * 32u + nt * 16u][ks], 72);
+                wmma::mma_sync(c_frag[nt], af, bf, c_frag[nt]);
+            }
+        }
+        __syncthreads();
+    }
+
+    wmma::store_matrix_sync(&smem.C[wy * 16u][wx * 32u],       c_frag[0], 64, wmma::mem_row_major);
+    wmma::store_matrix_sync(&smem.C[wy * 16u][wx * 32u + 16u], c_frag[1], 64, wmma::mem_row_major);
+    __syncthreads();
+
+    #pragma unroll
+    for (uint32_t idx = tid; idx < 4096u; idx += 256u) {
+        const uint32_t r = idx >> 6;
+        const uint32_t c = idx & 63u;
+        const uint32_t gm = m0 + r;
+        const uint32_t gn = n0 + c;
+        if (gm < M && gn < N) {
+            const std::size_t oi = static_cast<std::size_t>(gm) * N + gn;
+            const float val = alpha * smem.C[r][c];
+            if (sk > 1u) {
+                atomicAdd(&C[oi], val);
+            } else {
+                C[oi] = (beta != 0.0f) ? (val + beta * C[oi]) : val;
+            }
+        }
+    }
+#else
+    (void)A; (void)B; (void)C; (void)M; (void)N; (void)K; (void)row_bytes; (void)alpha; (void)beta;
+#endif
+}
+
+__global__ void __launch_bounds__(128)
+k_q8_0_cuda_wmma_32x32(const float* __restrict__ A, const uint8_t* __restrict__ B, float* __restrict__ C,
+                       uint32_t M, uint32_t N, uint32_t K, std::size_t row_bytes, float alpha, float beta) {
+#if defined(__CUDACC__) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+    using namespace nvcuda;
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t warp = tid >> 5;
+    const uint32_t wy   = warp >> 1;   // 0..1 -> 16 M rows
+    const uint32_t wx   = warp & 1u;   // 0..1 -> 16 N cols
+
+    const uint32_t n0 = blockIdx.x * 32u;
+    const uint32_t m0 = blockIdx.y * 32u;
+    const uint32_t total_p = K >> 6;
+    const uint32_t sk = gridDim.z;
+    const uint32_t kz = blockIdx.z;
+    const uint32_t p_beg = (total_p * kz) / sk;
+    const uint32_t p_end = (total_p * (kz + 1u)) / sk;
+
+    union alignas(16) SmemQ8_32 {
+        struct {
+            half A[32][72];
+            half B[32][72];
+        } ab;
+        float C[32][32];
+    };
+    __shared__ SmemQ8_32 smem;
+
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> c_frag;
+    wmma::fill_fragment(c_frag, 0.0f);
+
+    const uint32_t grp = tid >> 3;   // 0..15 -> 16 Q8_0 blocks/pass
+    const uint32_t g   = tid & 7u;   // 0..7  -> 4 contiguous int8s
+
+    for (uint32_t p = p_beg; p < p_end; ++p) {
+        const uint32_t k0 = p << 6;
+        const uint32_t u0 = p << 1;
+
+        #pragma unroll
+        for (uint32_t s = 0; s < 4u; ++s) {
+            const uint32_t f4_idx = s * 128u + tid;  // 0..511 (32 rows * 16 float4s)
+            const uint32_t ar = f4_idx >> 4;
+            const uint32_t ac = (f4_idx & 15u) << 2;
+            const uint32_t gm = m0 + ar;
+            if (gm < M) {
+                const float4 v = *reinterpret_cast<const float4*>(
+                    A + static_cast<std::size_t>(gm) * K + k0 + ac);
+                smem.ab.A[ar][ac + 0u] = __float2half(v.x);
+                smem.ab.A[ar][ac + 1u] = __float2half(v.y);
+                smem.ab.A[ar][ac + 2u] = __float2half(v.z);
+                smem.ab.A[ar][ac + 3u] = __float2half(v.w);
+            } else {
+                smem.ab.A[ar][ac + 0u] = __float2half(0.0f);
+                smem.ab.A[ar][ac + 1u] = __float2half(0.0f);
+                smem.ab.A[ar][ac + 2u] = __float2half(0.0f);
+                smem.ab.A[ar][ac + 3u] = __float2half(0.0f);
+            }
+        }
+
+        #pragma unroll
+        for (uint32_t s = 0; s < 4u; ++s) {
+            const uint32_t bidx = s * 16u + grp;  // 0..63 (32 rows * 2 blocks)
+            const uint32_t br   = bidx >> 1;
+            const uint32_t bu   = bidx & 1u;
+            const uint32_t col  = (bu << 5) + (g << 2);
+            const uint32_t gn   = n0 + br;
+            if (gn < N) {
+                const uint8_t* bp = B + static_cast<std::size_t>(gn) * row_bytes +
+                                    static_cast<std::size_t>(u0 + bu) * 34u;
+                const float d = rad_ggml_f16_to_f32(rad_ggml_ld_u16(bp));
+                const uint32_t wp = q6k_ld_u32_aligned2(bp + 2u + (g << 2));
+                smem.ab.B[br][col + 0u] = __float2half(d * static_cast<float>(static_cast<int8_t>(wp & 0xFFu)));
+                smem.ab.B[br][col + 1u] = __float2half(d * static_cast<float>(static_cast<int8_t>((wp >> 8) & 0xFFu)));
+                smem.ab.B[br][col + 2u] = __float2half(d * static_cast<float>(static_cast<int8_t>((wp >> 16) & 0xFFu)));
+                smem.ab.B[br][col + 3u] = __float2half(d * static_cast<float>(static_cast<int8_t>(wp >> 24)));
+            } else {
+                smem.ab.B[br][col + 0u] = __float2half(0.0f);
+                smem.ab.B[br][col + 1u] = __float2half(0.0f);
+                smem.ab.B[br][col + 2u] = __float2half(0.0f);
+                smem.ab.B[br][col + 3u] = __float2half(0.0f);
+            }
+        }
+        __syncthreads();
+
+        #pragma unroll
+        for (uint32_t ks = 0; ks < 64u; ks += 16u) {
+            wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> af;
+            wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::col_major> bf;
+            wmma::load_matrix_sync(af, &smem.ab.A[wy * 16u][ks], 72);
+            wmma::load_matrix_sync(bf, &smem.ab.B[wx * 16u][ks], 72);
+            wmma::mma_sync(c_frag, af, bf, c_frag);
+        }
+        __syncthreads();
+    }
+
+    wmma::store_matrix_sync(&smem.C[wy * 16u][wx * 16u], c_frag, 32, wmma::mem_row_major);
+    __syncthreads();
+
+    #pragma unroll
+    for (uint32_t idx = tid; idx < 1024u; idx += 128u) {
+        const uint32_t r = idx >> 5;
+        const uint32_t c = idx & 31u;
+        const uint32_t gm = m0 + r;
+        const uint32_t gn = n0 + c;
+        if (gm < M && gn < N) {
+            const std::size_t oi = static_cast<std::size_t>(gm) * N + gn;
+            const float val = alpha * smem.C[r][c];
+            if (sk > 1u) {
+                atomicAdd(&C[oi], val);
+            } else {
+                C[oi] = (beta != 0.0f) ? (val + beta * C[oi]) : val;
+            }
+        }
+    }
+#else
+    (void)A; (void)B; (void)C; (void)M; (void)N; (void)K; (void)row_bytes; (void)alpha; (void)beta;
+#endif
+}
+
+// ============================================================================
+// 2g. Ultra-Fast Blackwell Tensor Core WMMA Prefill for Q5_K (K_tile = 64, 64x64 tile)
+// ============================================================================
+__global__ void __launch_bounds__(256)
+k_q5k_cuda_wmma_prefill(const float* __restrict__ A, const uint8_t* __restrict__ B, float* __restrict__ C,
+                        uint32_t M, uint32_t N, uint32_t K, std::size_t row_bytes, float alpha, float beta) {
+#if defined(__CUDACC__) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+    using namespace nvcuda;
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t warp = tid >> 5;
+    const uint32_t wy   = warp >> 1;
+    const uint32_t wx   = warp & 1u;
+
+    const uint32_t n0 = blockIdx.x * 64u;
+    const uint32_t m0 = blockIdx.y * 64u;
+    const uint32_t n_pairs = K >> 6;
+
+    union alignas(16) SmemQ5K {
+        struct {
+            half A[64][72];
+            half B[64][72];
+        } ab;
+        float C[64][64];
+    };
+    __shared__ SmemQ5K smem;
+
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> c_frag[2];
+    wmma::fill_fragment(c_frag[0], 0.0f);
+    wmma::fill_fragment(c_frag[1], 0.0f);
+
+    const uint32_t br  = tid >> 2;
+    const uint32_t sub = tid & 3u;
+    const uint32_t gn_b = n0 + br;
+    const uint8_t* b_row = (gn_b < N) ? (B + static_cast<std::size_t>(gn_b) * row_bytes) : nullptr;
+
+    for (uint32_t p = 0; p < n_pairs; ++p) {
+        const uint32_t k0   = p << 6;
+        const uint32_t blk  = p >> 2;
+        const uint32_t pair = p & 3u;
+        const uint32_t u0   = pair << 1;
+        const uint32_t u1   = u0 + 1u;
+
+        #pragma unroll
+        for (uint32_t s = 0; s < 4u; ++s) {
+            const uint32_t f4_idx = s * 256u + tid;
+            const uint32_t ar = f4_idx >> 4;
+            const uint32_t ac = (f4_idx & 15u) << 2;
+            const uint32_t gm = m0 + ar;
+            if (gm < M) {
+                const float4 v = *reinterpret_cast<const float4*>(
+                    A + static_cast<std::size_t>(gm) * K + k0 + ac);
+                smem.ab.A[ar][ac + 0u] = __float2half(v.x);
+                smem.ab.A[ar][ac + 1u] = __float2half(v.y);
+                smem.ab.A[ar][ac + 2u] = __float2half(v.z);
+                smem.ab.A[ar][ac + 3u] = __float2half(v.w);
+            } else {
+                smem.ab.A[ar][ac + 0u] = __float2half(0.0f);
+                smem.ab.A[ar][ac + 1u] = __float2half(0.0f);
+                smem.ab.A[ar][ac + 2u] = __float2half(0.0f);
+                smem.ab.A[ar][ac + 3u] = __float2half(0.0f);
+            }
+        }
+
+        if (b_row) {
+            const uint8_t* blk_p = b_row + static_cast<std::size_t>(blk) * 176u;
+            const float d    = rad_ggml_f16_to_f32(rad_ggml_ld_u16(blk_p));
+            const float dmin = rad_ggml_f16_to_f32(rad_ggml_ld_u16(blk_p + 2));
+            uint8_t sc0, mn0, sc1, mn1;
+            rad_ggml_k4_scale_min(static_cast<int>(u0), blk_p + 4, &sc0, &mn0);
+            rad_ggml_k4_scale_min(static_cast<int>(u1), blk_p + 4, &sc1, &mn1);
+            const float d0 = d * static_cast<float>(sc0);
+            const float m0_v = -dmin * static_cast<float>(mn0);
+            const float d1 = d * static_cast<float>(sc1);
+            const float m1_v = -dmin * static_cast<float>(mn1);
+
+            const uint32_t* qsp = reinterpret_cast<const uint32_t*>(blk_p + 48 + pair * 32u + sub * 8u);
+            const uint32_t* qhp = reinterpret_cast<const uint32_t*>(blk_p + 16 + sub * 8u);
+            const uint32_t w0 = qsp[0], w1 = qsp[1];
+            const uint32_t h0 = qhp[0], h1 = qhp[1];
+            const uint32_t c_lo = sub << 3;
+            const uint32_t c_hi = 32u + c_lo;
+            #pragma unroll
+            for (uint32_t j = 0; j < 4u; ++j) {
+                const uint32_t b0 = (w0 >> (j * 8u)) & 0xFFu;
+                const uint32_t b1 = (w1 >> (j * 8u)) & 0xFFu;
+                const uint32_t hb0 = (h0 >> (j * 8u)) & 0xFFu;
+                const uint32_t hb1 = (h1 >> (j * 8u)) & 0xFFu;
+                const uint32_t q0_lo = (b0 & 0x0Fu) | (((hb0 >> u0) & 1u) << 4);
+                const uint32_t q1_lo = (b1 & 0x0Fu) | (((hb1 >> u0) & 1u) << 4);
+                const uint32_t q0_hi = (b0 >> 4)    | (((hb0 >> u1) & 1u) << 4);
+                const uint32_t q1_hi = (b1 >> 4)    | (((hb1 >> u1) & 1u) << 4);
+                smem.ab.B[br][c_lo + j]      = __float2half(fmaf(d0, static_cast<float>(q0_lo), m0_v));
+                smem.ab.B[br][c_lo + 4u + j] = __float2half(fmaf(d0, static_cast<float>(q1_lo), m0_v));
+                smem.ab.B[br][c_hi + j]      = __float2half(fmaf(d1, static_cast<float>(q0_hi), m1_v));
+                smem.ab.B[br][c_hi + 4u + j] = __float2half(fmaf(d1, static_cast<float>(q1_hi), m1_v));
+            }
+        } else {
+            const uint32_t c_lo = sub << 3;
+            const uint32_t c_hi = 32u + c_lo;
+            #pragma unroll
+            for (uint32_t j = 0; j < 8u; ++j) {
+                smem.ab.B[br][c_lo + j] = __float2half(0.0f);
+                smem.ab.B[br][c_hi + j] = __float2half(0.0f);
+            }
+        }
+        __syncthreads();
+
+        #pragma unroll
+        for (uint32_t ks = 0; ks < 64u; ks += 16u) {
+            wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> af;
+            wmma::load_matrix_sync(af, &smem.ab.A[wy * 16u][ks], 72);
+            #pragma unroll
+            for (uint32_t nt = 0; nt < 2u; ++nt) {
+                wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::col_major> bf;
+                wmma::load_matrix_sync(bf, &smem.ab.B[wx * 32u + nt * 16u][ks], 72);
+                wmma::mma_sync(c_frag[nt], af, bf, c_frag[nt]);
+            }
+        }
+        __syncthreads();
+    }
+
+    wmma::store_matrix_sync(&smem.C[wy * 16u][wx * 32u],       c_frag[0], 64, wmma::mem_row_major);
+    wmma::store_matrix_sync(&smem.C[wy * 16u][wx * 32u + 16u], c_frag[1], 64, wmma::mem_row_major);
+    __syncthreads();
+
+    #pragma unroll
+    for (uint32_t idx = tid; idx < 4096u; idx += 256u) {
+        const uint32_t r = idx >> 6;
+        const uint32_t c = idx & 63u;
+        const uint32_t gm = m0 + r;
+        const uint32_t gn = n0 + c;
+        if (gm < M && gn < N) {
+            const std::size_t oi = static_cast<std::size_t>(gm) * N + gn;
+            float val = alpha * smem.C[r][c];
+            if (beta != 0.0f) val += beta * C[oi];
+            C[oi] = val;
+        }
+    }
+#else
+    (void)A; (void)B; (void)C; (void)M; (void)N; (void)K; (void)row_bytes; (void)alpha; (void)beta;
+#endif
+}
+
 __global__ void __launch_bounds__(128)
 k_gemm_dense_cuda_wmma(const float* __restrict__ A, const uint8_t* __restrict__ B, float* __restrict__ C,
                        uint32_t M, uint32_t N, uint32_t K, uint32_t b_dtype, float alpha, float beta) {
@@ -1471,13 +1884,50 @@ inline bool launch_ggml_gemm(DType dt, StreamT stream, GpuMmaKind mma_kind,
     const bool allow_mma = (M >= 16u && (K & 31u) == 0u);
     const bool is_q8_fmt = (rad_ty >= RAD_GG_Q4_0 && rad_ty <= RAD_GG_IQ4_XS) ||
                            (rad_ty == RAD_GG_IQ3_XXS);
+
+    // Fast specialized Blackwell Tensor Core WMMA kernel for Q8_0 (K%64==0, M>=8) — no Q8_1 prequant needed!
+    if (rad_ty == RAD_GG_Q8_0 && mma_kind == GpuMmaKind::CudaWmma && M >= 8u && (K & 63u) == 0u) {
+        if (M < 48u) {
+            const uint32_t gx = (N + 31u) / 32u;
+            const uint32_t gy = (M + 31u) / 32u;
+            uint32_t sk = 1u;
+#if defined(__CUDACC__)
+            if (beta == 0.0f && (gx * gy) < 42u && K >= 1024u) {
+                const uint32_t max_sk = std::min<uint32_t>(8u, K >> 8);
+                sk = std::min<uint32_t>(max_sk, (64u + gx * gy - 1u) / (gx * gy));
+                if (sk > 1u) {
+                    cudaMemsetAsync(C, 0, static_cast<std::size_t>(M) * N * sizeof(float), stream);
+                }
+            }
+#endif
+            const dim3 g32(gx, gy, sk);
+            k_q8_0_cuda_wmma_32x32<<<g32, 128u, 0, stream>>>(A, B, C, M, N, K, rb, alpha, beta);
+            return true;
+        }
+        const uint32_t gx = (N + 63u) / 64u;
+        const uint32_t gy = (M + 63u) / 64u;
+        uint32_t sk = 1u;
+#if defined(__CUDACC__)
+        if (beta == 0.0f && (gx * gy) < 42u && K >= 1024u) {
+            const uint32_t max_sk = std::min<uint32_t>(8u, K >> 8);
+            sk = std::min<uint32_t>(max_sk, (64u + gx * gy - 1u) / (gx * gy));
+            if (sk > 1u) {
+                cudaMemsetAsync(C, 0, static_cast<std::size_t>(M) * N * sizeof(float), stream);
+            }
+        }
+#endif
+        const dim3 g64(gx, gy, sk);
+        k_q8_0_cuda_wmma_64x64<<<g64, 256u, 0, stream>>>(A, B, C, M, N, K, rb, alpha, beta);
+        return true;
+    }
+
     const bool use_preq = (q8_scratch != nullptr && !allow_mma && (K & 31u) == 0u && is_q8_fmt);
     if (use_preq) {
         const uint32_t total_slabs = M * (K >> 5);
         k_quantize_q8_1<<<(total_slabs + 3u) / 4u, 128u, 0, stream>>>(A, q8_scratch, total_slabs);
     }
 
-    // Fast specialized warp-coalesced kernels for Q4_K and Q6_K (99%+ of Q4_K_M models!)
+    // Fast specialized warp-coalesced & Blackwell Tensor Core WMMA kernels for Q4_K, Q5_K, Q6_K!
     if (rad_ty == RAD_GG_Q4_K && (K & 255u) == 0u) {
         if (allow_mma && mma_kind == GpuMmaKind::CudaWmma) {
             k_q4k_cuda_wmma_prefill<<<mma64_grd, 256u, 0, stream>>>(A, B, C, M, N, K, rb, alpha, beta);
@@ -1488,9 +1938,15 @@ inline bool launch_ggml_gemm(DType dt, StreamT stream, GpuMmaKind mma_kind,
             return true;
         }
     }
-    if (rad_ty == RAD_GG_Q5_K && (K & 255u) == 0u && use_preq && M == 1u) {
-        k_gemv_q5_k_m1<<<preq_grd, 128u, 0, stream>>>(q8_scratch, B, C, N, K, rb, alpha, beta);
-        return true;
+    if (rad_ty == RAD_GG_Q5_K && (K & 255u) == 0u) {
+        if (allow_mma && mma_kind == GpuMmaKind::CudaWmma) {
+            k_q5k_cuda_wmma_prefill<<<mma64_grd, 256u, 0, stream>>>(A, B, C, M, N, K, rb, alpha, beta);
+            return true;
+        }
+        if (use_preq && M == 1u) {
+            k_gemv_q5_k_m1<<<preq_grd, 128u, 0, stream>>>(q8_scratch, B, C, N, K, rb, alpha, beta);
+            return true;
+        }
     }
     if (rad_ty == RAD_GG_Q6_K && (K & 255u) == 0u && use_preq && M == 1u) {
         k_gemv_q6_k_m1<<<preq_grd, 128u, 0, stream>>>(q8_scratch, B, C, N, K, rb, alpha, beta);

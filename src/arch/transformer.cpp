@@ -1368,9 +1368,9 @@ void TransformerModel::reset_recurrent_state() noexcept {
         ple_state_.reset();
         for (auto& lw : layers_) {
             if (lw.ple.active && lw.attn_dev && lw.ple.conv_hist_dev && !ple_state_.conv_hist.empty()) {
-                (void)lw.attn_dev->copy_to_device(*lw.ple.conv_hist_dev, 0,
-                                                  ple_state_.conv_hist.data(),
-                                                  ple_state_.conv_hist.size() * sizeof(float));
+                (void)lw.attn_dev->fill_zero(lw.attn_dev->default_stream(),
+                                             *lw.ple.conv_hist_dev, 0,
+                                             ple_state_.conv_hist.size() * sizeof(float));
             }
         }
     }
@@ -1378,14 +1378,14 @@ void TransformerModel::reset_recurrent_state() noexcept {
         if (lw.is_gdn) {
             lw.gdn_state.reset();
             if (lw.attn_dev && lw.gdn_conv_state_dev) {
-                (void)lw.attn_dev->copy_to_device(*lw.gdn_conv_state_dev, 0,
-                                                  lw.gdn_state.conv_state.data(),
-                                                  lw.gdn_state.conv_state.size() * sizeof(float));
+                (void)lw.attn_dev->fill_zero(lw.attn_dev->default_stream(),
+                                             *lw.gdn_conv_state_dev, 0,
+                                             lw.gdn_state.conv_state.size() * sizeof(float));
             }
             if (lw.attn_dev && lw.gdn_ssm_state_dev) {
-                (void)lw.attn_dev->copy_to_device(*lw.gdn_ssm_state_dev, 0,
-                                                  lw.gdn_state.ssm_state.data(),
-                                                  lw.gdn_state.ssm_state.size() * sizeof(float));
+                (void)lw.attn_dev->fill_zero(lw.attn_dev->default_stream(),
+                                             *lw.gdn_ssm_state_dev, 0,
+                                             lw.gdn_state.ssm_state.size() * sizeof(float));
             }
         }
     }
@@ -2976,6 +2976,62 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
         return r;
     };
 
+    static const bool prof_prefill_env = []() {
+        const char* v = std::getenv("SI_PROFILE_PREFILL");
+        return v && v[0] == '1';
+    }();
+    const bool prof_p = prof_prefill_env && (seq_q > 1u);
+    double tp_ple_ms = 0.0, tp_hc_ms = 0.0, tp_gdn_proj_ms = 0.0, tp_gdn_step_ms = 0.0;
+    double tp_gdn_out_ms = 0.0, tp_attn_proj_ms = 0.0, tp_attn_sdpa_ms = 0.0;
+    double tp_moe_rtr_ms = 0.0, tp_moe_ffn_ms = 0.0, tp_shexp_ms = 0.0, tp_dense_ms = 0.0;
+    Timer tp_total, tp_stage;
+    auto tp_mark = [&](Device& d, double& acc) {
+        if (!prof_p) return;
+        (void)d.synchronize();
+        acc += tp_stage.elapsed_ms();
+        tp_stage.reset();
+    };
+    if (prof_p) {
+        (void)cur_dev->synchronize();
+        tp_total.reset();
+        tp_stage.reset();
+        static bool printed_dtypes = false;
+        if (!printed_dtypes && !layers_.empty()) {
+            printed_dtypes = true;
+            const auto& l0 = layers_[0];
+            uint32_t attn_l = 0;
+            for (uint32_t i = 0; i < layers_.size(); ++i) {
+                if (!layers_[i].is_gdn) { attn_l = i; break; }
+            }
+            const auto& la = layers_[attn_l];
+            SI_LOG_INFO("PrefillProfile dtypes: H=%u FF=%u moe_FF=%u E=%u topk=%u layers=%u HC=%u "
+                        "l0(gdn=%d): qkvz=%s qkv=%s ba=%s out=%s hc_dn=%s hc_up=%s "
+                        "moe(g=%s u=%s d=%s host=%d) shexp(g=%s u=%s d=%s) "
+                        "l%u(attn): wq=%s wk=%s wv=%s wo=%s",
+                        H, cfg_.intermediate_size, cfg_.moe_intermediate_size,
+                        cfg_.num_experts, cfg_.num_experts_per_tok, cfg_.num_layers, HC,
+                        l0.is_gdn ? 1 : 0,
+                        l0.gdn_in_qkvz.buf ? dtype_name(l0.gdn_in_qkvz.dtype) : "-",
+                        l0.gdn_in_qkv.buf ? dtype_name(l0.gdn_in_qkv.dtype) : "-",
+                        l0.gdn_in_ba.buf ? dtype_name(l0.gdn_in_ba.dtype) : "-",
+                        l0.gdn_out.buf ? dtype_name(l0.gdn_out.dtype) : "-",
+                        l0.hc_attn.down_inject.buf ? dtype_name(l0.hc_attn.down_inject.dtype) : "-",
+                        l0.hc_attn.up.buf ? dtype_name(l0.hc_attn.up.dtype) : "-",
+                        l0.moe_gate_exps.buf ? dtype_name(l0.moe_gate_exps.dtype) : "-",
+                        l0.moe_up_exps.buf ? dtype_name(l0.moe_up_exps.dtype) : "-",
+                        l0.moe_down_exps.buf ? dtype_name(l0.moe_down_exps.dtype) : "-",
+                        l0.host_moe_up_exps.valid() ? 1 : 0,
+                        l0.shexp_gate.buf ? dtype_name(l0.shexp_gate.dtype) : "-",
+                        l0.shexp_up.buf ? dtype_name(l0.shexp_up.dtype) : "-",
+                        l0.shexp_down.buf ? dtype_name(l0.shexp_down.dtype) : "-",
+                        attn_l,
+                        la.wq.buf ? dtype_name(la.wq.dtype) : "-",
+                        la.wk.buf ? dtype_name(la.wk.dtype) : "-",
+                        la.wv.buf ? dtype_name(la.wv.dtype) : "-",
+                        la.wo.buf ? dtype_name(la.wo.dtype) : "-");
+        }
+    }
+
     // 2. Transformer layers across heterogeneous pipeline stages, Hetero-TP shards & MoE expert pools.
     for (uint32_t l = 0; l < cfg_.num_layers; ++l) {
         auto& lw = layers_[l];
@@ -3197,6 +3253,7 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
                                       cfg_.rms_norm_eps, cfg_.rms_norm_add_one, h_h.data());
                 if (!(st = adev.copy_to_device(*h_buf, 0, h_h.data(), stream_bytes))) return st;
             }
+            tp_mark(adev, tp_ple_ms);
         }
 
         auto norm_buf_or = ensure_scratch(adev, asc.norm, h_bytes);
@@ -3229,6 +3286,7 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
                                        {.rows = seq_q, .cols = H, .eps = cfg_.rms_norm_eps,
                                         .add_one = cfg_.rms_norm_add_one}))) return st;
         }
+        tp_mark(adev, tp_hc_ms);
 
         if (lw.is_gdn) {
             // Hybrid Gated DeltaNet (GDN) / NemoChonk Gated DeltaProduct (GDP) linear-attention layer
@@ -3324,6 +3382,7 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
                 }
             }
 
+            tp_mark(adev, tp_gdn_proj_ms);
             // Try 100% on-device GPU GDN/GDP kernel first (ZERO host syncs!).
             bool ran_on_device = false;
             if (lw.gdn_conv_w_dev && lw.gdn_conv_state_dev && lw.gdn_ssm_state_dev && lw.gdn_conv_b.empty() && ba_buf) {
@@ -3412,8 +3471,10 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
 
                 if (!(st = adev.copy_to_device(**gdn_o_or, 0, gdn_out_h.data(), gdn_out_h.size() * sizeof(float)))) return st;
             }
+            tp_mark(adev, tp_gdn_step_ms);
             if (!(st = run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, **gdn_o_or, lw.gdn_out, *proj_out,
                                   seq_q, H, v_dim))) return st;
+            tp_mark(adev, tp_gdn_out_ms);
         } else if (lw.wkv_a.buf) {
             // DeepSeek Multi-Head Latent Attention (MLA):
             // Compressed KV latent -> kv_a_layernorm -> kv_b_proj expansion + decoupled RoPE.
@@ -3629,6 +3690,7 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
             }
 
             if (!(st = kv_cache_.append(l, pos_offset, seq_q, *k_buf, *v_buf))) return st;
+            tp_mark(adev, tp_attn_proj_ms);
 
             const uint32_t seq_kv = pos_offset + seq_q;
             if (!(st = adev.op_attention(as, *q_buf, kv_cache_.k_buffer(l), kv_cache_.v_buffer(l), *attn_out,
@@ -3639,6 +3701,7 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
                                           .sliding_window = layer_sliding_window(l),
                                           .logit_softcap = cfg_.attn_logit_softcapping,
                                           .kv_dtype = kv_cache_.kv_dtype()}))) return st;
+            tp_mark(adev, tp_attn_sdpa_ms);
 
             if (q_gate_buf) {
                 const SigmoidMulParams smp{.rows = seq_q, .cols = Q_dim, .scalar_gate = false};
@@ -3653,6 +3716,7 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
             }
 
             if (!(st = run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, *attn_out, lw.wo, *proj_out, seq_q, H, Q_dim))) return st;
+            tp_mark(adev, tp_attn_proj_ms);
         }
 
         // Optional Gemma 2/3 post-attention RMSNorm before residual add
@@ -3731,6 +3795,7 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
                                        {.rows = seq_q, .cols = H, .eps = cfg_.rms_norm_eps,
                                         .add_one = cfg_.rms_norm_add_one}))) return st;
         }
+        tp_mark(fdev, tp_hc_ms);
 
         if (!lw.is_moe_layer) {
             const uint32_t FF = lw.layer_ffn_dim > 0 ? lw.layer_ffn_dim : cfg_.intermediate_size;
@@ -3757,6 +3822,7 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
                 if (!(st = run_relu_clamp_sqr(fdev, *up_buf, *act_buf, seq_q * FF))) return st;
             }
             if (!(st = run_linear(fdev, lw.prefill_npu_dev, lw.npu_prefill_thresh, *act_buf, lw.ffn_down, *down_buf, seq_q, H, FF))) return st;
+            tp_mark(fdev, tp_dense_ms);
 
             if (lw.post_ffn_norm.buf) {
                 auto pfn_or = ensure_scratch(fdev, fsc.post_norm, h_bytes);
@@ -3817,6 +3883,7 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
                 exp_in_buf = lat_in_ptr.get();
                 exp_out_buf = lat_out_ptr.get();
             }
+            tp_mark(fdev, tp_moe_rtr_ms);
 
             bool moe_ran_fused = false;
             bool shexp_ran_fused = false;
@@ -4044,6 +4111,7 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
             }
 
             // Latent MoE up-projection: ffn_latent_up @ RMSNorm(latent_out, ffn_routed_norm) -> moe_out_buf
+            tp_mark(fdev, tp_moe_ffn_ms);
             if (is_latent_moe) {
                 auto ln_or = ensure_scratch(fdev, fsc.moe_latent_norm, exp_bytes_tok);
                 if (!ln_or) return ln_or.status();
@@ -4103,6 +4171,7 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
                     }
                     if (!(st = fdev.op_add(fs, *moe_out_buf, **so_or, *moe_out_buf, {.count = seq_q * H}))) return st;
                 }
+                tp_mark(fdev, tp_shexp_ms);
             }
 
             if (cfg_.is_hc() && cfg_.hc_static) {
@@ -4124,9 +4193,21 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
         }
 
         if (!(st = apply_layer_cvecs(l))) return st;
+        tp_mark(*cur_dev, tp_hc_ms);
     }
 
     if (!(st = flush_pending_hc())) return st;
+    if (prof_p) {
+        (void)cur_dev->synchronize();
+        const double tot = tp_total.elapsed_ms();
+        const double tps = tot > 0.0 ? (1000.0 * static_cast<double>(seq_q) / tot) : 0.0;
+        SI_LOG_INFO("PrefillProfile M=%u total=%.1fms (%.1f tok/s) | "
+                    "ple=%.1f hc=%.1f gdn_proj=%.1f gdn_step=%.1f gdn_out=%.1f "
+                    "attn_proj=%.1f attn_sdpa=%.1f moe_rtr=%.1f moe_ffn=%.1f shexp=%.1f dense=%.1f",
+                    seq_q, tot, tps,
+                    tp_ple_ms, tp_hc_ms, tp_gdn_proj_ms, tp_gdn_step_ms, tp_gdn_out_ms,
+                    tp_attn_proj_ms, tp_attn_sdpa_ms, tp_moe_rtr_ms, tp_moe_ffn_ms, tp_shexp_ms, tp_dense_ms);
+    }
     kv_cache_.advance(seq_q);
     return std::make_pair(cur_dev, std::move(h_buf));
 }
@@ -4316,6 +4397,28 @@ StatusOr<std::vector<float>> TransformerModel::forward(std::span<const int32_t> 
             decode_graph_state_ = DecodeGraphState::Warmed;
         }
         return logits_or;
+    }
+
+    // Auto-chunk large prefill prompts (> 256 tokens) so tight-VRAM GPUs (e.g. 16 GB RTX 5080
+    // running 35B MoE in Regime 1) never OOM on activation scratch while keeping peak throughput!
+    constexpr uint32_t kMaxPrefillChunk = 256u;
+    if (tokens.size() > kMaxPrefillChunk) {
+        Device* last_dev = nullptr;
+        BufferPtr last_h;
+        uint32_t last_len = 0u;
+        std::size_t off = 0u;
+        while (off < tokens.size()) {
+            const uint32_t chunk = static_cast<uint32_t>(
+                std::min<std::size_t>(kMaxPrefillChunk, tokens.size() - off));
+            auto trunk_or = forward_trunk(tokens.subspan(off, chunk),
+                                          pos_offset + static_cast<uint32_t>(off));
+            if (!trunk_or) return trunk_or.status();
+            last_dev = trunk_or->first;
+            last_h = std::move(trunk_or->second);
+            last_len = chunk;
+            off += chunk;
+        }
+        return run_lm_head_last(last_dev, *last_h, last_len);
     }
 
     auto trunk_or = forward_trunk(tokens, pos_offset);

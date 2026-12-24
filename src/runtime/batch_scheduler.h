@@ -86,6 +86,7 @@ private:
     TransformerModel& model_;
     ContinuousBatchConfig cfg_{};
     std::vector<ActiveSlot> slots_;
+    int32_t bound_recurrent_slot_ = -1;  // Slot index currently owning live on-device recurrent state
 
     mutable std::mutex mu_;
     std::condition_variable cv_;
