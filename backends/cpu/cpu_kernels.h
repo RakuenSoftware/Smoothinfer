@@ -1,0 +1,52 @@
+#pragma once
+
+#include <cstdint>
+#include <string>
+
+#include "core/thread_pool.h"
+#include "smoothinfer/hal.h"
+
+namespace si::cpu {
+
+enum class SimdLevel : uint32_t {
+    Scalar = 0,
+    Avx2Fma,
+    Avx512F,
+};
+
+struct CpuFeatures {
+    SimdLevel simd = SimdLevel::Scalar;
+    bool has_avx2 = false;
+    bool has_fma = false;
+    bool has_avx512f = false;
+    bool has_avx512_bf16 = false;
+    bool has_avx512_vnni = false;
+    std::string arch_name;
+    std::string flags_summary;
+};
+
+CpuFeatures detect_cpu_features();
+
+void gemm_f32(ThreadPool& pool, SimdLevel simd,
+              const float* a, const float* b, float* c, const GemmParams& p);
+
+void rmsnorm_f32(ThreadPool& pool, SimdLevel simd,
+                 const float* x, const float* w, float* y, const RmsNormParams& p);
+
+void rope_f32(ThreadPool& pool, SimdLevel simd,
+              const float* x, float* y, const RopeParams& p);
+
+void silu_mul_f32(ThreadPool& pool, SimdLevel simd,
+                  const float* gate, const float* up, float* y, const SiluMulParams& p);
+
+void softmax_f32(ThreadPool& pool, SimdLevel simd,
+                 const float* x, float* y, const SoftmaxParams& p);
+
+void attention_f32(ThreadPool& pool, SimdLevel simd,
+                   const float* q, const float* k, const float* v, float* out,
+                   const AttentionParams& p);
+
+void add_f32(ThreadPool& pool, SimdLevel simd,
+             const float* a, const float* b, float* y, const AddParams& p);
+
+} // namespace si::cpu

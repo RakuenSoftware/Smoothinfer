@@ -1,0 +1,27 @@
+function(si_add_test TARGET_NAME SRC_FILE)
+  add_executable(${TARGET_NAME} ${SRC_FILE})
+  target_include_directories(${TARGET_NAME} PRIVATE
+    "${CMAKE_SOURCE_DIR}/src"
+    "${CMAKE_SOURCE_DIR}/backends"
+  )
+  target_link_libraries(${TARGET_NAME} PRIVATE
+    smoothinfer_core
+    si_warnings
+  )
+  add_test(NAME ${TARGET_NAME} COMMAND ${TARGET_NAME})
+  set_tests_properties(${TARGET_NAME} PROPERTIES
+    ENVIRONMENT "SMOOTHINFER_BACKENDS_DIR=${SI_BACKENDS_OUTPUT_DIR}"
+  )
+endfunction()
+
+si_add_test(test_hal           test_hal.cpp)
+si_add_test(test_cpu_ops       test_cpu_ops.cpp)
+si_add_test(test_vulkan_parity test_vulkan_parity.cpp)
+si_add_test(test_xdna_dmabuf   test_xdna_dmabuf.cpp)
+
+add_test(NAME test_cli_devices
+  COMMAND $<TARGET_FILE:smoothinfer> --devices --no-probe
+)
+set_tests_properties(test_cli_devices PROPERTIES
+  ENVIRONMENT "SMOOTHINFER_BACKENDS_DIR=${SI_BACKENDS_OUTPUT_DIR}"
+)

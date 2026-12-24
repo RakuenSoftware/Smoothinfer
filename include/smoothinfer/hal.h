@@ -1,0 +1,263 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "smoothinfer/status.h"
+#include "smoothinfer/tensor.h"
+
+#define SI_HAL_ABI_VERSION 1u
+
+namespace si {
+
+class Device;
+
+enum class DeviceKind : uint32_t {
+    Cpu = 0,
+    IntegratedGpu,
+    DiscreteGpu,
+    Npu,
+};
+
+inline const char* device_kind_name(DeviceKind kind) noexcept {
+    switch (kind) {
+        case DeviceKind::Cpu: return "CPU";
+        case DeviceKind::IntegratedGpu: return "iGPU";
+        case DeviceKind::DiscreteGpu: return "dGPU";
+        case DeviceKind::Npu: return "NPU";
+    }
+    return "Unknown";
+}
+
+enum class MemDomain : uint32_t {
+    DeviceLocal = 0,
+    UnifiedShared,
+    HostPinned,
+    DmaBuf,
+};
+
+inline const char* mem_domain_name(MemDomain domain) noexcept {
+    switch (domain) {
+        case MemDomain::DeviceLocal: return "DeviceLocal";
+        case MemDomain::UnifiedShared: return "UnifiedShared";
+        case MemDomain::HostPinned: return "HostPinned";
+        case MemDomain::DmaBuf: return "DmaBuf";
+    }
+    return "Unknown";
+}
+
+struct DeviceInfo {
+    std::string id;            // e.g. "cpu:0", "vulkan:0", "xdna:0"
+    std::string backend_name;  // e.g. "cpu", "vulkan", "xdna"
+    std::string name;          // Human-readable hardware name
+    std::string vendor;        // e.g. "AMD", "Intel", "NVIDIA"
+    std::string arch;          // e.g. "x86_avx512", "gfx1103", "xdna1", "sm_120"
+    DeviceKind kind = DeviceKind::Cpu;
+    uint32_t device_index = 0;
+
+    uint64_t mem_total_bytes = 0;
+    uint64_t mem_avail_bytes = 0;
+    bool unified_memory = false;
+    bool supports_dmabuf = false;
+    // Devices sharing the same non-zero coherent_host_group_id share one physical unified RAM
+    // domain (e.g. CPU + 780M iGPU + XDNA1 NPU on an APU), enabling zero-copy handoffs.
+    uint32_t coherent_host_group_id = 0;
+
+    uint32_t compute_units = 0;  // CPU threads, GPU CUs/SMs, or NPU AIE tiles
+    uint32_t clock_mhz = 0;
+
+    // Calibrated / hardware-reported performance profile.
+    double bw_read_gbps = 0.0;
+    double bw_write_gbps = 0.0;
+    double tflops_f32 = 0.0;
+    double tflops_bf16 = 0.0;
+    double tflops_fp8 = 0.0;
+    double tflops_int8 = 0.0;
+    double tflops_w4 = 0.0;
+
+    uint64_t supported_ops = OpBit::None;
+    uint64_t supported_quants = QuantBit::None;
+
+    std::string extra_info;  // Driver/firmware/SIMD telemetry string
+};
+
+// Opaque handle representing a memory allocation owned by a Device.
+class Buffer {
+public:
+    virtual ~Buffer() = default;
+
+    virtual Device& device() const noexcept = 0;
+    virtual std::size_t size_bytes() const noexcept = 0;
+    virtual MemDomain domain() const noexcept = 0;
+
+    // Non-null when host-mappable / unified / pinned.
+    virtual void* host_ptr() const noexcept = 0;
+
+    // Returns a duplicated Linux DMA-BUF file descriptor (caller owns fd and must close it),
+    // or a negative error code if not exportable.
+    virtual int export_dmabuf_fd() const noexcept { return -1; }
+
+    // Backend-internal handle (VkBuffer, CUdeviceptr, DRM handle, etc.).
+    virtual void* native_handle() const noexcept { return nullptr; }
+};
+
+using BufferPtr = std::shared_ptr<Buffer>;
+
+// Execution queue / stream abstraction per device.
+class Stream {
+public:
+    virtual ~Stream() = default;
+    virtual Device& device() const noexcept = 0;
+    virtual Status synchronize() = 0;
+};
+
+// ---------------------------------------------------------------------------
+// Core compute operation parameter descriptors (Milestone 0)
+// ---------------------------------------------------------------------------
+
+// C[M, N] = alpha * op(A) * op(B) + beta * C
+// When trans_b == false: A[M, K], B[K, N], C[M, N]
+// When trans_b == true:  A[M, K], B[N, K], C[M, N] (standard LLM linear projection)
+struct GemmParams {
+    uint32_t M = 0;
+    uint32_t N = 0;
+    uint32_t K = 0;
+    bool trans_b = true;
+    float alpha = 1.0f;
+    float beta = 0.0f;
+    DType dtype = DType::F32;
+};
+
+// Y[row, col] = (X[row, col] / rms(X[row, :])) * W[col]
+struct RmsNormParams {
+    uint32_t rows = 0;
+    uint32_t cols = 0;
+    float eps = 1e-5f;
+};
+
+// Rotary positional embedding over X[tokens, n_heads, head_dim] -> Y[tokens, n_heads, head_dim]
+struct RopeParams {
+    uint32_t tokens = 0;
+    uint32_t n_heads = 0;
+    uint32_t head_dim = 0;
+    uint32_t pos_offset = 0;
+    float theta = 10000.0f;
+    bool neox_style = true;  // true: pair (i, i + head_dim/2); false: interleaved (2i, 2i+1)
+};
+
+// Y[i] = silu(Gate[i]) * Up[i]
+struct SiluMulParams {
+    uint32_t count = 0;
+};
+
+// Row-wise softmax over X[rows, cols] -> Y[rows, cols]
+struct SoftmaxParams {
+    uint32_t rows = 0;
+    uint32_t cols = 0;
+};
+
+// Scaled dot-product attention (supports GQA: n_heads % n_kv_heads == 0)
+// Q[seq_q, n_heads, head_dim], K[seq_kv, n_kv_heads, head_dim], V[seq_kv, n_kv_heads, head_dim]
+// -> Out[seq_q, n_heads, head_dim]
+struct AttentionParams {
+    uint32_t seq_q = 0;
+    uint32_t seq_kv = 0;
+    uint32_t n_heads = 0;
+    uint32_t n_kv_heads = 0;
+    uint32_t head_dim = 0;
+    uint32_t pos_offset = 0;  // query[t] attends to key[<= pos_offset + t] when causal == true
+    float scale = 0.0f;       // 0.0 -> auto 1/sqrt(head_dim)
+    bool causal = true;
+};
+
+// Y[i] = A[i] + B[i]
+struct AddParams {
+    uint32_t count = 0;
+};
+
+class Device {
+public:
+    virtual ~Device() = default;
+
+    virtual const DeviceInfo& info() const noexcept = 0;
+    virtual DeviceInfo& mutable_info() noexcept = 0;
+
+    virtual StatusOr<BufferPtr> allocate(std::size_t bytes, MemDomain domain = MemDomain::DeviceLocal) = 0;
+
+    virtual StatusOr<BufferPtr> import_dmabuf(int dmabuf_fd, std::size_t bytes) {
+        (void)dmabuf_fd;
+        (void)bytes;
+        return Status::unimplemented(info().id + " does not implement DMA-BUF import");
+    }
+
+    virtual Status copy_to_device(Buffer& dst, std::size_t dst_offset,
+                                  const void* src, std::size_t bytes) = 0;
+    virtual Status copy_from_device(void* dst, const Buffer& src, std::size_t src_offset,
+                                    std::size_t bytes) = 0;
+
+    virtual Stream& default_stream() noexcept = 0;
+    virtual Status synchronize() = 0;
+
+    // Core compute primitives (F32 in Milestone 0; quantized/mixed dtypes expand in Milestone 1+).
+    virtual Status op_gemm(Stream& stream, const Buffer& a, const Buffer& b, Buffer& c,
+                           const GemmParams& params) {
+        (void)stream; (void)a; (void)b; (void)c; (void)params;
+        return Status::unimplemented(info().id + ": op_gemm not implemented");
+    }
+
+    virtual Status op_rmsnorm(Stream& stream, const Buffer& x, const Buffer& w, Buffer& y,
+                              const RmsNormParams& params) {
+        (void)stream; (void)x; (void)w; (void)y; (void)params;
+        return Status::unimplemented(info().id + ": op_rmsnorm not implemented");
+    }
+
+    virtual Status op_rope(Stream& stream, const Buffer& x, Buffer& y, const RopeParams& params) {
+        (void)stream; (void)x; (void)y; (void)params;
+        return Status::unimplemented(info().id + ": op_rope not implemented");
+    }
+
+    virtual Status op_silu_mul(Stream& stream, const Buffer& gate, const Buffer& up, Buffer& y,
+                               const SiluMulParams& params) {
+        (void)stream; (void)gate; (void)up; (void)y; (void)params;
+        return Status::unimplemented(info().id + ": op_silu_mul not implemented");
+    }
+
+    virtual Status op_softmax(Stream& stream, const Buffer& x, Buffer& y,
+                              const SoftmaxParams& params) {
+        (void)stream; (void)x; (void)y; (void)params;
+        return Status::unimplemented(info().id + ": op_softmax not implemented");
+    }
+
+    virtual Status op_attention(Stream& stream, const Buffer& q, const Buffer& k, const Buffer& v,
+                                Buffer& out, const AttentionParams& params) {
+        (void)stream; (void)q; (void)k; (void)v; (void)out; (void)params;
+        return Status::unimplemented(info().id + ": op_attention not implemented");
+    }
+
+    virtual Status op_add(Stream& stream, const Buffer& a, const Buffer& b, Buffer& y,
+                          const AddParams& params) {
+        (void)stream; (void)a; (void)b; (void)y; (void)params;
+        return Status::unimplemented(info().id + ": op_add not implemented");
+    }
+};
+
+class Backend {
+public:
+    virtual ~Backend() = default;
+
+    virtual std::string name() const = 0;
+    virtual std::string version() const = 0;
+    virtual Status initialize() = 0;
+    virtual std::vector<Device*> devices() = 0;
+};
+
+} // namespace si
+
+// Dynamic plugin ABI exported by libsi_<backend>.so
+extern "C" {
+using si_create_backend_fn = si::Backend* (*)(uint32_t* out_abi_version);
+using si_destroy_backend_fn = void (*)(si::Backend* backend);
+}

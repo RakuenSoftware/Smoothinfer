@@ -1,0 +1,1007 @@
+#include <vulkan/vulkan.h>
+
+#include <fcntl.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <unordered_set>
+#include <vector>
+
+#include "smoothinfer/hal.h"
+
+// Embedded SPIR-V shaders generated at build time by glslc + EmbedSpirv.cmake.
+#include "add_spv.hpp"
+#include "attention_spv.hpp"
+#include "gemm_spv.hpp"
+#include "rmsnorm_spv.hpp"
+#include "rope_spv.hpp"
+#include "silu_mul_spv.hpp"
+#include "softmax_spv.hpp"
+
+namespace si::vk {
+
+namespace {
+
+std::string vendor_name_from_id(uint32_t vendor_id) {
+    switch (vendor_id) {
+        case 0x1002: return "AMD";
+        case 0x8086: return "Intel";
+        case 0x10DE: return "NVIDIA";
+        case 0x13B5: return "ARM";
+        case 0x5143: return "Qualcomm";
+        case 0x10005: return "Mesa";
+        default: {
+            char buf[32];
+            std::snprintf(buf, sizeof(buf), "0x%04x", vendor_id);
+            return buf;
+        }
+    }
+}
+
+std::string infer_vk_arch(uint32_t vendor_id, uint32_t device_id, const char* dev_name) {
+    if (vendor_id == 0x1002) {
+        if (device_id == 0x15bf || (dev_name && std::strstr(dev_name, "PHOENIX"))) return "gfx1103";
+        if (device_id == 0x150e || (dev_name && std::strstr(dev_name, "STRIX"))) return "gfx1150";
+        if (device_id == 0x744c) return "gfx1100";
+        if (device_id == 0x66a1 || device_id == 0x66af) return "gfx906";
+    }
+    char buf[48];
+    std::snprintf(buf, sizeof(buf), "vk_%04x_%04x", vendor_id, device_id);
+    return buf;
+}
+
+std::string vk_result_str(VkResult r) {
+    return "VkResult(" + std::to_string(static_cast<int>(r)) + ")";
+}
+
+struct PipelineBundle {
+    VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
+    VkPipelineLayout layout = VK_NULL_HANDLE;
+    VkPipeline pipeline = VK_NULL_HANDLE;
+    uint32_t num_bindings = 0;
+    uint32_t push_size = 0;
+};
+
+class VulkanDevice;
+
+class VulkanBuffer final : public Buffer {
+public:
+    VulkanBuffer(VulkanDevice& dev, VkDevice vk_dev, VkBuffer buf, VkDeviceMemory mem,
+                 std::size_t size, MemDomain domain, void* mapped, bool dmabuf_exportable,
+                 PFN_vkGetMemoryFdKHR get_fd_fn)
+        : dev_(dev),
+          vk_dev_(vk_dev),
+          buf_(buf),
+          mem_(mem),
+          size_(size),
+          domain_(domain),
+          mapped_(mapped),
+          dmabuf_exportable_(dmabuf_exportable),
+          get_fd_fn_(get_fd_fn) {}
+
+    ~VulkanBuffer() override {
+        if (mapped_) {
+            vkUnmapMemory(vk_dev_, mem_);
+            mapped_ = nullptr;
+        }
+        if (buf_ != VK_NULL_HANDLE) {
+            vkDestroyBuffer(vk_dev_, buf_, nullptr);
+        }
+        if (mem_ != VK_NULL_HANDLE) {
+            vkFreeMemory(vk_dev_, mem_, nullptr);
+        }
+    }
+
+    Device& device() const noexcept override;
+    std::size_t size_bytes() const noexcept override { return size_; }
+    MemDomain domain() const noexcept override { return domain_; }
+    void* host_ptr() const noexcept override { return mapped_; }
+    void* native_handle() const noexcept override { return reinterpret_cast<void*>(buf_); }
+    VkBuffer vk_buffer() const noexcept { return buf_; }
+
+    int export_dmabuf_fd() const noexcept override {
+        if (!dmabuf_exportable_ || !get_fd_fn_) return -1;
+        VkMemoryGetFdInfoKHR info{};
+        info.sType = VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR;
+        info.memory = mem_;
+        info.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+        int fd = -1;
+        if (get_fd_fn_(vk_dev_, &info, &fd) != VK_SUCCESS) {
+            return -1;
+        }
+        return fd;
+    }
+
+private:
+    VulkanDevice& dev_;
+    VkDevice vk_dev_ = VK_NULL_HANDLE;
+    VkBuffer buf_ = VK_NULL_HANDLE;
+    VkDeviceMemory mem_ = VK_NULL_HANDLE;
+    std::size_t size_ = 0;
+    MemDomain domain_ = MemDomain::DeviceLocal;
+    void* mapped_ = nullptr;
+    bool dmabuf_exportable_ = false;
+    PFN_vkGetMemoryFdKHR get_fd_fn_ = nullptr;
+};
+
+class VulkanStream final : public Stream {
+public:
+    explicit VulkanStream(VulkanDevice& dev) : dev_(dev) {}
+    Device& device() const noexcept override;
+    Status synchronize() override;
+
+private:
+    VulkanDevice& dev_;
+};
+
+class VulkanDevice final : public Device {
+public:
+    VulkanDevice(VkPhysicalDevice phys, uint32_t index)
+        : phys_(phys), index_(index), stream_(*this) {}
+
+    ~VulkanDevice() override {
+        if (device_ != VK_NULL_HANDLE) {
+            vkDeviceWaitIdle(device_);
+            destroy_pipeline(pipe_add_);
+            destroy_pipeline(pipe_silu_mul_);
+            destroy_pipeline(pipe_rmsnorm_);
+            destroy_pipeline(pipe_softmax_);
+            destroy_pipeline(pipe_rope_);
+            destroy_pipeline(pipe_gemm_);
+            destroy_pipeline(pipe_attention_);
+            if (fence_ != VK_NULL_HANDLE) vkDestroyFence(device_, fence_, nullptr);
+            if (desc_pool_ != VK_NULL_HANDLE) vkDestroyDescriptorPool(device_, desc_pool_, nullptr);
+            if (cmd_pool_ != VK_NULL_HANDLE) vkDestroyCommandPool(device_, cmd_pool_, nullptr);
+            vkDestroyDevice(device_, nullptr);
+        }
+    }
+
+    Status init() {
+        VkPhysicalDeviceDriverProperties driver_props{};
+        driver_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES;
+        VkPhysicalDeviceProperties2 props2{};
+        props2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+        props2.pNext = &driver_props;
+        vkGetPhysicalDeviceProperties2(phys_, &props2);
+        const VkPhysicalDeviceProperties& props = props2.properties;
+
+        vkGetPhysicalDeviceMemoryProperties(phys_, &mem_props_);
+
+        // Find a compute-capable queue family (prefer dedicated compute if available, else any).
+        uint32_t qf_count = 0;
+        vkGetPhysicalDeviceQueueFamilyProperties(phys_, &qf_count, nullptr);
+        std::vector<VkQueueFamilyProperties> qfs(qf_count);
+        vkGetPhysicalDeviceQueueFamilyProperties(phys_, &qf_count, qfs.data());
+
+        queue_family_ = UINT32_MAX;
+        for (uint32_t i = 0; i < qf_count; ++i) {
+            if ((qfs[i].queueFlags & VK_QUEUE_COMPUTE_BIT) &&
+                !(qfs[i].queueFlags & VK_QUEUE_GRAPHICS_BIT)) {
+                queue_family_ = i;
+                break;
+            }
+        }
+        if (queue_family_ == UINT32_MAX) {
+            for (uint32_t i = 0; i < qf_count; ++i) {
+                if (qfs[i].queueFlags & VK_QUEUE_COMPUTE_BIT) {
+                    queue_family_ = i;
+                    break;
+                }
+            }
+        }
+        if (queue_family_ == UINT32_MAX) {
+            return Status::device_error("Vulkan physical device has no compute queue family");
+        }
+
+        // Enumerate extensions for DMA-BUF support.
+        uint32_t ext_count = 0;
+        vkEnumerateDeviceExtensionProperties(phys_, nullptr, &ext_count, nullptr);
+        std::vector<VkExtensionProperties> exts(ext_count);
+        vkEnumerateDeviceExtensionProperties(phys_, nullptr, &ext_count, exts.data());
+        std::unordered_set<std::string> avail_exts;
+        for (const auto& e : exts) avail_exts.insert(e.extensionName);
+
+        std::vector<const char*> enabled_exts;
+        const bool has_ext_mem_fd = avail_exts.count(VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME) > 0;
+        const bool has_dmabuf = avail_exts.count(VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME) > 0;
+        if (has_ext_mem_fd) enabled_exts.push_back(VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME);
+        if (has_dmabuf) enabled_exts.push_back(VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME);
+        supports_dmabuf_ = has_ext_mem_fd && has_dmabuf;
+
+        float priority = 1.0f;
+        VkDeviceQueueCreateInfo qci{};
+        qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+        qci.queueFamilyIndex = queue_family_;
+        qci.queueCount = 1;
+        qci.pQueuePriorities = &priority;
+
+        VkDeviceCreateInfo dci{};
+        dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+        dci.queueCreateInfoCount = 1;
+        dci.pQueueCreateInfos = &qci;
+        dci.enabledExtensionCount = static_cast<uint32_t>(enabled_exts.size());
+        dci.ppEnabledExtensionNames = enabled_exts.data();
+
+        VkResult r = vkCreateDevice(phys_, &dci, nullptr, &device_);
+        if (r != VK_SUCCESS) {
+            return Status::device_error("vkCreateDevice failed: " + vk_result_str(r));
+        }
+
+        vkGetDeviceQueue(device_, queue_family_, 0, &queue_);
+
+        if (supports_dmabuf_) {
+            get_memory_fd_fn_ = reinterpret_cast<PFN_vkGetMemoryFdKHR>(
+                vkGetDeviceProcAddr(device_, "vkGetMemoryFdKHR"));
+            get_memory_fd_props_fn_ = reinterpret_cast<PFN_vkGetMemoryFdPropertiesKHR>(
+                vkGetDeviceProcAddr(device_, "vkGetMemoryFdPropertiesKHR"));
+            if (!get_memory_fd_fn_ || !get_memory_fd_props_fn_) {
+                supports_dmabuf_ = false;
+            }
+        }
+
+        // Command pool + primary command buffer + fence.
+        VkCommandPoolCreateInfo cpci{};
+        cpci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+        cpci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+        cpci.queueFamilyIndex = queue_family_;
+        if ((r = vkCreateCommandPool(device_, &cpci, nullptr, &cmd_pool_)) != VK_SUCCESS) {
+            return Status::device_error("vkCreateCommandPool failed: " + vk_result_str(r));
+        }
+
+        VkCommandBufferAllocateInfo cbai{};
+        cbai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+        cbai.commandPool = cmd_pool_;
+        cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        cbai.commandBufferCount = 1;
+        if ((r = vkAllocateCommandBuffers(device_, &cbai, &cmd_buf_)) != VK_SUCCESS) {
+            return Status::device_error("vkAllocateCommandBuffers failed: " + vk_result_str(r));
+        }
+
+        VkFenceCreateInfo fci{};
+        fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+        if ((r = vkCreateFence(device_, &fci, nullptr, &fence_)) != VK_SUCCESS) {
+            return Status::device_error("vkCreateFence failed: " + vk_result_str(r));
+        }
+
+        // Descriptor pool supporting up to 64 storage buffers across transient dispatches.
+        VkDescriptorPoolSize pool_size{};
+        pool_size.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        pool_size.descriptorCount = 64;
+
+        VkDescriptorPoolCreateInfo dpci{};
+        dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+        dpci.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
+        dpci.maxSets = 16;
+        dpci.poolSizeCount = 1;
+        dpci.pPoolSizes = &pool_size;
+        if ((r = vkCreateDescriptorPool(device_, &dpci, nullptr, &desc_pool_)) != VK_SUCCESS) {
+            return Status::device_error("vkCreateDescriptorPool failed: " + vk_result_str(r));
+        }
+
+        // Build all 7 Milestone 0 compute pipelines.
+        Status st;
+        if (!(st = create_pipeline(spirv::add_spv, spirv::add_spv_words, 3, 4, pipe_add_))) return st;
+        if (!(st = create_pipeline(spirv::silu_mul_spv, spirv::silu_mul_spv_words, 3, 4, pipe_silu_mul_))) return st;
+        if (!(st = create_pipeline(spirv::rmsnorm_spv, spirv::rmsnorm_spv_words, 3, 12, pipe_rmsnorm_))) return st;
+        if (!(st = create_pipeline(spirv::softmax_spv, spirv::softmax_spv_words, 2, 8, pipe_softmax_))) return st;
+        if (!(st = create_pipeline(spirv::rope_spv, spirv::rope_spv_words, 2, 24, pipe_rope_))) return st;
+        if (!(st = create_pipeline(spirv::gemm_spv, spirv::gemm_spv_words, 3, 24, pipe_gemm_))) return st;
+        if (!(st = create_pipeline(spirv::attention_spv, spirv::attention_spv_words, 4, 32, pipe_attention_))) return st;
+
+        // Populate DeviceInfo.
+        info_.id = "vulkan:" + std::to_string(index_);
+        info_.backend_name = "vulkan";
+        info_.name = props.deviceName;
+        info_.vendor = vendor_name_from_id(props.vendorID);
+        info_.arch = infer_vk_arch(props.vendorID, props.deviceID, props.deviceName);
+        info_.device_index = index_;
+
+        if (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) {
+            info_.kind = DeviceKind::DiscreteGpu;
+        } else if (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) {
+            info_.kind = DeviceKind::IntegratedGpu;
+        } else {
+            info_.kind = DeviceKind::Cpu;
+        }
+
+        // Sum device-local heaps (on APUs, also consider shared host-visible heap if larger).
+        uint64_t dev_local_mem = 0;
+        uint64_t max_heap = 0;
+        for (uint32_t i = 0; i < mem_props_.memoryHeapCount; ++i) {
+            max_heap = std::max<uint64_t>(max_heap, mem_props_.memoryHeaps[i].size);
+            if (mem_props_.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) {
+                dev_local_mem += mem_props_.memoryHeaps[i].size;
+            }
+        }
+        if (info_.kind == DeviceKind::IntegratedGpu) {
+            info_.mem_total_bytes = std::max(dev_local_mem, max_heap);
+        } else {
+            info_.mem_total_bytes = dev_local_mem > 0 ? dev_local_mem : max_heap;
+        }
+        info_.mem_avail_bytes = info_.mem_total_bytes;
+
+        info_.unified_memory = (info_.kind == DeviceKind::IntegratedGpu || info_.kind == DeviceKind::Cpu);
+        info_.supports_dmabuf = supports_dmabuf_;
+        info_.coherent_host_group_id = info_.unified_memory ? 1u : 0u;
+        info_.supported_ops = OpBit::CoreM0;
+        info_.supported_quants = QuantBit::F32 | QuantBit::F16;
+
+        char extra[640];
+        std::snprintf(extra, sizeof(extra), "vk=%u.%u.%u driver=%s (%s) dmabuf=%s",
+                      VK_API_VERSION_MAJOR(props.apiVersion),
+                      VK_API_VERSION_MINOR(props.apiVersion),
+                      VK_API_VERSION_PATCH(props.apiVersion),
+                      driver_props.driverName,
+                      driver_props.driverInfo,
+                      supports_dmabuf_ ? "yes" : "no");
+        info_.extra_info = extra;
+
+        return Status::ok();
+    }
+
+    const DeviceInfo& info() const noexcept override { return info_; }
+    DeviceInfo& mutable_info() noexcept override { return info_; }
+
+    StatusOr<BufferPtr> allocate(std::size_t bytes, MemDomain domain) override {
+        if (bytes == 0) bytes = 64;
+        const bool want_dmabuf = (domain == MemDomain::DmaBuf);
+        if (want_dmabuf && !supports_dmabuf_) {
+            return Status::unimplemented(info_.id + " does not support VK_EXT_external_memory_dma_buf");
+        }
+
+        VkExternalMemoryBufferCreateInfo ext_buf_info{};
+        ext_buf_info.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO;
+        ext_buf_info.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+
+        VkBufferCreateInfo bci{};
+        bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        bci.pNext = want_dmabuf ? &ext_buf_info : nullptr;
+        bci.size = bytes;
+        bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                    VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                    VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+
+        VkBuffer buf = VK_NULL_HANDLE;
+        VkResult r = vkCreateBuffer(device_, &bci, nullptr, &buf);
+        if (r != VK_SUCCESS) {
+            return Status::out_of_memory("vkCreateBuffer failed: " + vk_result_str(r));
+        }
+
+        VkMemoryRequirements req{};
+        vkGetBufferMemoryRequirements(device_, buf, &req);
+
+        uint32_t mem_type = UINT32_MAX;
+        bool map_memory = false;
+
+        if (want_dmabuf || domain == MemDomain::UnifiedShared || domain == MemDomain::HostPinned ||
+            info_.unified_memory) {
+            // Prefer DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT (zero-copy APU / ReBAR).
+            mem_type = find_memory_type(
+                req.memoryTypeBits,
+                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                    VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+            if (mem_type == UINT32_MAX) {
+                mem_type = find_memory_type(
+                    req.memoryTypeBits,
+                    VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+            }
+            if (mem_type != UINT32_MAX) {
+                map_memory = true;
+            }
+        }
+        if (mem_type == UINT32_MAX) {
+            mem_type = find_memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        }
+        if (mem_type == UINT32_MAX) {
+            vkDestroyBuffer(device_, buf, nullptr);
+            return Status::out_of_memory("No suitable Vulkan memory type");
+        }
+
+        VkExportMemoryAllocateInfo export_info{};
+        export_info.sType = VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO;
+        export_info.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+
+        VkMemoryDedicatedAllocateInfo dedicated_info{};
+        dedicated_info.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO;
+        dedicated_info.buffer = buf;
+
+        VkMemoryAllocateInfo mai{};
+        mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        mai.allocationSize = req.size;
+        mai.memoryTypeIndex = mem_type;
+        if (want_dmabuf) {
+            export_info.pNext = &dedicated_info;
+            mai.pNext = &export_info;
+        }
+
+        VkDeviceMemory mem = VK_NULL_HANDLE;
+        r = vkAllocateMemory(device_, &mai, nullptr, &mem);
+        if (r != VK_SUCCESS) {
+            vkDestroyBuffer(device_, buf, nullptr);
+            return Status::out_of_memory("vkAllocateMemory failed: " + vk_result_str(r));
+        }
+
+        r = vkBindBufferMemory(device_, buf, mem, 0);
+        if (r != VK_SUCCESS) {
+            vkFreeMemory(device_, mem, nullptr);
+            vkDestroyBuffer(device_, buf, nullptr);
+            return Status::device_error("vkBindBufferMemory failed: " + vk_result_str(r));
+        }
+
+        void* mapped = nullptr;
+        if (map_memory) {
+            if (vkMapMemory(device_, mem, 0, bytes, 0, &mapped) != VK_SUCCESS) {
+                mapped = nullptr;
+            }
+        }
+
+        return BufferPtr(std::make_shared<VulkanBuffer>(
+            *this, device_, buf, mem, bytes, domain, mapped, want_dmabuf, get_memory_fd_fn_));
+    }
+
+    StatusOr<BufferPtr> import_dmabuf(int dmabuf_fd, std::size_t bytes) override {
+        if (!supports_dmabuf_ || !get_memory_fd_props_fn_) {
+            return Status::unimplemented(info_.id + " does not support DMA-BUF import");
+        }
+        if (dmabuf_fd < 0 || bytes == 0) {
+            return Status::invalid_argument("Invalid DMA-BUF fd or size");
+        }
+
+        // Vulkan takes ownership of the fd passed to VkImportMemoryFdInfoKHR on success,
+        // so duplicate the caller's fd first.
+        int dup_fd = ::dup(dmabuf_fd);
+        if (dup_fd < 0) {
+            return Status::io_error("dup(dmabuf_fd) failed");
+        }
+
+        VkMemoryFdPropertiesKHR fd_props{};
+        fd_props.sType = VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR;
+        VkResult r = get_memory_fd_props_fn_(
+            device_, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, dup_fd, &fd_props);
+        if (r != VK_SUCCESS) {
+            ::close(dup_fd);
+            return Status::device_error("vkGetMemoryFdPropertiesKHR failed: " + vk_result_str(r));
+        }
+
+        VkExternalMemoryBufferCreateInfo ext_buf_info{};
+        ext_buf_info.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO;
+        ext_buf_info.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+
+        VkBufferCreateInfo bci{};
+        bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        bci.pNext = &ext_buf_info;
+        bci.size = bytes;
+        bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                    VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                    VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+
+        VkBuffer buf = VK_NULL_HANDLE;
+        r = vkCreateBuffer(device_, &bci, nullptr, &buf);
+        if (r != VK_SUCCESS) {
+            ::close(dup_fd);
+            return Status::device_error("vkCreateBuffer (import_dmabuf) failed: " + vk_result_str(r));
+        }
+
+        VkMemoryRequirements req{};
+        vkGetBufferMemoryRequirements(device_, buf, &req);
+
+        const uint32_t valid_bits = req.memoryTypeBits & fd_props.memoryTypeBits;
+        uint32_t mem_type = find_memory_type(
+            valid_bits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        if (mem_type == UINT32_MAX) {
+            mem_type = find_memory_type(valid_bits, 0);
+        }
+        if (mem_type == UINT32_MAX) {
+            vkDestroyBuffer(device_, buf, nullptr);
+            ::close(dup_fd);
+            return Status::device_error("No compatible Vulkan memory type for imported DMA-BUF");
+        }
+
+        VkImportMemoryFdInfoKHR import_info{};
+        import_info.sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR;
+        import_info.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+        import_info.fd = dup_fd;
+
+        VkMemoryDedicatedAllocateInfo dedicated_info{};
+        dedicated_info.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO;
+        dedicated_info.buffer = buf;
+        import_info.pNext = &dedicated_info;
+
+        VkMemoryAllocateInfo mai{};
+        mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        mai.pNext = &import_info;
+        mai.allocationSize = std::max<VkDeviceSize>(req.size, bytes);
+        mai.memoryTypeIndex = mem_type;
+
+        VkDeviceMemory mem = VK_NULL_HANDLE;
+        r = vkAllocateMemory(device_, &mai, nullptr, &mem);
+        if (r != VK_SUCCESS) {
+            vkDestroyBuffer(device_, buf, nullptr);
+            ::close(dup_fd);
+            return Status::device_error("vkAllocateMemory (import_dmabuf) failed: " + vk_result_str(r));
+        }
+        // On success, Vulkan owns dup_fd.
+
+        r = vkBindBufferMemory(device_, buf, mem, 0);
+        if (r != VK_SUCCESS) {
+            vkFreeMemory(device_, mem, nullptr);
+            vkDestroyBuffer(device_, buf, nullptr);
+            return Status::device_error("vkBindBufferMemory (import_dmabuf) failed: " + vk_result_str(r));
+        }
+
+        void* mapped = nullptr;
+        if (mem_props_.memoryTypes[mem_type].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) {
+            if (vkMapMemory(device_, mem, 0, bytes, 0, &mapped) != VK_SUCCESS) {
+                mapped = nullptr;
+            }
+        }
+
+        return BufferPtr(std::make_shared<VulkanBuffer>(
+            *this, device_, buf, mem, bytes, MemDomain::DmaBuf, mapped, false, get_memory_fd_fn_));
+    }
+
+    Status copy_to_device(Buffer& dst, std::size_t dst_offset,
+                          const void* src, std::size_t bytes) override {
+        if (dst_offset + bytes > dst.size_bytes()) {
+            return Status::invalid_argument("vulkan copy_to_device out of range");
+        }
+        if (bytes == 0) return Status::ok();
+        if (dst.host_ptr()) {
+            std::memcpy(static_cast<uint8_t*>(dst.host_ptr()) + dst_offset, src, bytes);
+            return Status::ok();
+        }
+        // Staging path for non-host-visible discrete VRAM.
+        auto stage_or = allocate(bytes, MemDomain::HostPinned);
+        if (!stage_or) return stage_or.status();
+        std::memcpy((*stage_or)->host_ptr(), src, bytes);
+        return copy_buffer_cmd(static_cast<const VulkanBuffer&>(**stage_or), 0,
+                               static_cast<const VulkanBuffer&>(dst), dst_offset, bytes);
+    }
+
+    Status copy_from_device(void* dst, const Buffer& src, std::size_t src_offset,
+                            std::size_t bytes) override {
+        if (src_offset + bytes > src.size_bytes()) {
+            return Status::invalid_argument("vulkan copy_from_device out of range");
+        }
+        if (bytes == 0) return Status::ok();
+        if (src.host_ptr()) {
+            std::memcpy(dst, static_cast<const uint8_t*>(src.host_ptr()) + src_offset, bytes);
+            return Status::ok();
+        }
+        auto stage_or = allocate(bytes, MemDomain::HostPinned);
+        if (!stage_or) return stage_or.status();
+        Status st = copy_buffer_cmd(static_cast<const VulkanBuffer&>(src), src_offset,
+                                    static_cast<const VulkanBuffer&>(**stage_or), 0, bytes);
+        if (!st) return st;
+        std::memcpy(dst, (*stage_or)->host_ptr(), bytes);
+        return Status::ok();
+    }
+
+    Stream& default_stream() noexcept override { return stream_; }
+
+    Status synchronize() override {
+        std::lock_guard<std::mutex> lock(queue_mutex_);
+        VkResult r = vkQueueWaitIdle(queue_);
+        return r == VK_SUCCESS ? Status::ok() : Status::device_error("vkQueueWaitIdle failed");
+    }
+
+    // -----------------------------------------------------------------------
+    // Core compute op dispatches
+    // -----------------------------------------------------------------------
+
+    Status op_add(Stream&, const Buffer& a, const Buffer& b, Buffer& y,
+                  const AddParams& p) override {
+        if (p.count == 0) return Status::ok();
+        struct Push { uint32_t count; } pc{p.count};
+        const uint32_t gx = (p.count + 255u) / 256u;
+        return dispatch_compute(pipe_add_, {&a, &b, &y}, &pc, sizeof(pc), gx, 1, 1);
+    }
+
+    Status op_silu_mul(Stream&, const Buffer& gate, const Buffer& up, Buffer& y,
+                       const SiluMulParams& p) override {
+        if (p.count == 0) return Status::ok();
+        struct Push { uint32_t count; } pc{p.count};
+        const uint32_t gx = (p.count + 255u) / 256u;
+        return dispatch_compute(pipe_silu_mul_, {&gate, &up, &y}, &pc, sizeof(pc), gx, 1, 1);
+    }
+
+    Status op_rmsnorm(Stream&, const Buffer& x, const Buffer& w, Buffer& y,
+                      const RmsNormParams& p) override {
+        if (p.rows == 0 || p.cols == 0) return Status::ok();
+        struct Push { uint32_t rows; uint32_t cols; float eps; } pc{p.rows, p.cols, p.eps};
+        return dispatch_compute(pipe_rmsnorm_, {&x, &w, &y}, &pc, sizeof(pc), p.rows, 1, 1);
+    }
+
+    Status op_softmax(Stream&, const Buffer& x, Buffer& y,
+                      const SoftmaxParams& p) override {
+        if (p.rows == 0 || p.cols == 0) return Status::ok();
+        struct Push { uint32_t rows; uint32_t cols; } pc{p.rows, p.cols};
+        return dispatch_compute(pipe_softmax_, {&x, &y}, &pc, sizeof(pc), p.rows, 1, 1);
+    }
+
+    Status op_rope(Stream&, const Buffer& x, Buffer& y, const RopeParams& p) override {
+        if (p.tokens == 0 || p.n_heads == 0 || p.head_dim == 0) return Status::ok();
+        struct Push {
+            uint32_t tokens;
+            uint32_t n_heads;
+            uint32_t head_dim;
+            uint32_t pos_offset;
+            float theta;
+            uint32_t neox_style;
+        } pc{p.tokens, p.n_heads, p.head_dim, p.pos_offset, p.theta, p.neox_style ? 1u : 0u};
+        const uint32_t total_pairs = p.tokens * p.n_heads * (p.head_dim / 2u);
+        const uint32_t gx = (total_pairs + 255u) / 256u;
+        return dispatch_compute(pipe_rope_, {&x, &y}, &pc, sizeof(pc), gx, 1, 1);
+    }
+
+    Status op_gemm(Stream&, const Buffer& a, const Buffer& b, Buffer& c,
+                   const GemmParams& p) override {
+        if (p.dtype != DType::F32) {
+            return Status::unimplemented("vulkan op_gemm currently supports F32");
+        }
+        if (p.M == 0 || p.N == 0 || p.K == 0) return Status::ok();
+        struct Push {
+            uint32_t M;
+            uint32_t N;
+            uint32_t K;
+            uint32_t trans_b;
+            float alpha;
+            float beta;
+        } pc{p.M, p.N, p.K, p.trans_b ? 1u : 0u, p.alpha, p.beta};
+        const uint32_t gx = (p.N + 15u) / 16u;
+        const uint32_t gy = (p.M + 15u) / 16u;
+        return dispatch_compute(pipe_gemm_, {&a, &b, &c}, &pc, sizeof(pc), gx, gy, 1);
+    }
+
+    Status op_attention(Stream&, const Buffer& q, const Buffer& k, const Buffer& v,
+                        Buffer& out, const AttentionParams& p) override {
+        if (p.seq_q == 0 || p.seq_kv == 0 || p.n_heads == 0 || p.n_kv_heads == 0 || p.head_dim == 0) {
+            return Status::ok();
+        }
+        if (p.head_dim > 512) {
+            return Status::invalid_argument("vulkan op_attention supports head_dim <= 512");
+        }
+        const float scale = (p.scale > 0.0f) ? p.scale : (1.0f / std::sqrt(static_cast<float>(p.head_dim)));
+        struct Push {
+            uint32_t seq_q;
+            uint32_t seq_kv;
+            uint32_t n_heads;
+            uint32_t n_kv_heads;
+            uint32_t head_dim;
+            uint32_t pos_offset;
+            float scale;
+            uint32_t causal;
+        } pc{p.seq_q, p.seq_kv, p.n_heads, p.n_kv_heads, p.head_dim, p.pos_offset, scale,
+             p.causal ? 1u : 0u};
+        const uint32_t gx = p.seq_q * p.n_heads;
+        return dispatch_compute(pipe_attention_, {&q, &k, &v, &out}, &pc, sizeof(pc), gx, 1, 1);
+    }
+
+private:
+    uint32_t find_memory_type(uint32_t type_filter, VkMemoryPropertyFlags required) const noexcept {
+        for (uint32_t i = 0; i < mem_props_.memoryTypeCount; ++i) {
+            if ((type_filter & (1u << i)) &&
+                (mem_props_.memoryTypes[i].propertyFlags & required) == required) {
+                return i;
+            }
+        }
+        return UINT32_MAX;
+    }
+
+    Status create_pipeline(const uint32_t* code, std::size_t words,
+                           uint32_t num_bindings, uint32_t push_size,
+                           PipelineBundle& out) {
+        out.num_bindings = num_bindings;
+        out.push_size = push_size;
+
+        std::vector<VkDescriptorSetLayoutBinding> bindings(num_bindings);
+        for (uint32_t i = 0; i < num_bindings; ++i) {
+            bindings[i].binding = i;
+            bindings[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            bindings[i].descriptorCount = 1;
+            bindings[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+        }
+
+        VkDescriptorSetLayoutCreateInfo dslci{};
+        dslci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+        dslci.bindingCount = num_bindings;
+        dslci.pBindings = bindings.data();
+        VkResult r = vkCreateDescriptorSetLayout(device_, &dslci, nullptr, &out.dsl);
+        if (r != VK_SUCCESS) {
+            return Status::device_error("vkCreateDescriptorSetLayout failed: " + vk_result_str(r));
+        }
+
+        VkPushConstantRange pcr{};
+        pcr.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+        pcr.offset = 0;
+        pcr.size = push_size;
+
+        VkPipelineLayoutCreateInfo plci{};
+        plci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+        plci.setLayoutCount = 1;
+        plci.pSetLayouts = &out.dsl;
+        plci.pushConstantRangeCount = push_size > 0 ? 1u : 0u;
+        plci.pPushConstantRanges = push_size > 0 ? &pcr : nullptr;
+        r = vkCreatePipelineLayout(device_, &plci, nullptr, &out.layout);
+        if (r != VK_SUCCESS) {
+            return Status::device_error("vkCreatePipelineLayout failed: " + vk_result_str(r));
+        }
+
+        VkShaderModuleCreateInfo smci{};
+        smci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+        smci.codeSize = words * sizeof(uint32_t);
+        smci.pCode = code;
+        VkShaderModule mod = VK_NULL_HANDLE;
+        r = vkCreateShaderModule(device_, &smci, nullptr, &mod);
+        if (r != VK_SUCCESS) {
+            return Status::device_error("vkCreateShaderModule failed: " + vk_result_str(r));
+        }
+
+        VkComputePipelineCreateInfo cpci{};
+        cpci.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+        cpci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        cpci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+        cpci.stage.module = mod;
+        cpci.stage.pName = "main";
+        cpci.layout = out.layout;
+
+        r = vkCreateComputePipelines(device_, VK_NULL_HANDLE, 1, &cpci, nullptr, &out.pipeline);
+        vkDestroyShaderModule(device_, mod, nullptr);
+        if (r != VK_SUCCESS) {
+            return Status::device_error("vkCreateComputePipelines failed: " + vk_result_str(r));
+        }
+        return Status::ok();
+    }
+
+    void destroy_pipeline(PipelineBundle& p) {
+        if (p.pipeline != VK_NULL_HANDLE) vkDestroyPipeline(device_, p.pipeline, nullptr);
+        if (p.layout != VK_NULL_HANDLE) vkDestroyPipelineLayout(device_, p.layout, nullptr);
+        if (p.dsl != VK_NULL_HANDLE) vkDestroyDescriptorSetLayout(device_, p.dsl, nullptr);
+        p = {};
+    }
+
+    Status copy_buffer_cmd(const VulkanBuffer& src, std::size_t src_off,
+                           const VulkanBuffer& dst, std::size_t dst_off, std::size_t bytes) {
+        std::lock_guard<std::mutex> lock(queue_mutex_);
+        vkResetCommandBuffer(cmd_buf_, 0);
+
+        VkCommandBufferBeginInfo bi{};
+        bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        vkBeginCommandBuffer(cmd_buf_, &bi);
+
+        VkBufferCopy region{};
+        region.srcOffset = src_off;
+        region.dstOffset = dst_off;
+        region.size = bytes;
+        vkCmdCopyBuffer(cmd_buf_, src.vk_buffer(), dst.vk_buffer(), 1, &region);
+        vkEndCommandBuffer(cmd_buf_);
+
+        vkResetFences(device_, 1, &fence_);
+        VkSubmitInfo si{};
+        si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        si.commandBufferCount = 1;
+        si.pCommandBuffers = &cmd_buf_;
+        VkResult r = vkQueueSubmit(queue_, 1, &si, fence_);
+        if (r != VK_SUCCESS) {
+            return Status::device_error("vkQueueSubmit (copy) failed: " + vk_result_str(r));
+        }
+        r = vkWaitForFences(device_, 1, &fence_, VK_TRUE, UINT64_MAX);
+        return r == VK_SUCCESS ? Status::ok() : Status::device_error("vkWaitForFences (copy) failed");
+    }
+
+    Status dispatch_compute(const PipelineBundle& pipe,
+                            const std::vector<const Buffer*>& buffers,
+                            const void* push_data, uint32_t push_size,
+                            uint32_t gx, uint32_t gy, uint32_t gz) {
+        if (buffers.size() != pipe.num_bindings) {
+            return Status::invalid_argument("Vulkan dispatch binding count mismatch");
+        }
+
+        std::lock_guard<std::mutex> lock(queue_mutex_);
+
+        VkDescriptorSetAllocateInfo dsai{};
+        dsai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+        dsai.descriptorPool = desc_pool_;
+        dsai.descriptorSetCount = 1;
+        dsai.pSetLayouts = &pipe.dsl;
+        VkDescriptorSet dset = VK_NULL_HANDLE;
+        VkResult r = vkAllocateDescriptorSets(device_, &dsai, &dset);
+        if (r != VK_SUCCESS) {
+            return Status::device_error("vkAllocateDescriptorSets failed: " + vk_result_str(r));
+        }
+
+        std::vector<VkDescriptorBufferInfo> buf_infos(buffers.size());
+        std::vector<VkWriteDescriptorSet> writes(buffers.size());
+        for (std::size_t i = 0; i < buffers.size(); ++i) {
+            const auto* vb = dynamic_cast<const VulkanBuffer*>(buffers[i]);
+            if (!vb) {
+                vkFreeDescriptorSets(device_, desc_pool_, 1, &dset);
+                return Status::invalid_argument("Non-Vulkan buffer passed to VulkanDevice");
+            }
+            buf_infos[i].buffer = vb->vk_buffer();
+            buf_infos[i].offset = 0;
+            buf_infos[i].range = VK_WHOLE_SIZE;
+
+            writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            writes[i].dstSet = dset;
+            writes[i].dstBinding = static_cast<uint32_t>(i);
+            writes[i].descriptorCount = 1;
+            writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            writes[i].pBufferInfo = &buf_infos[i];
+        }
+        vkUpdateDescriptorSets(device_, static_cast<uint32_t>(writes.size()), writes.data(), 0, nullptr);
+
+        vkResetCommandBuffer(cmd_buf_, 0);
+        VkCommandBufferBeginInfo bi{};
+        bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        vkBeginCommandBuffer(cmd_buf_, &bi);
+
+        vkCmdBindPipeline(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, pipe.pipeline);
+        vkCmdBindDescriptorSets(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, pipe.layout,
+                                0, 1, &dset, 0, nullptr);
+        if (push_data && push_size > 0) {
+            vkCmdPushConstants(cmd_buf_, pipe.layout, VK_SHADER_STAGE_COMPUTE_BIT,
+                               0, push_size, push_data);
+        }
+        vkCmdDispatch(cmd_buf_, gx, gy, gz);
+
+        // Ensure shader writes are visible to subsequent host reads on coherent memory.
+        VkMemoryBarrier mb{};
+        mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+        mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT;
+        vkCmdPipelineBarrier(cmd_buf_,
+                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                             VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+                                 VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             0, 1, &mb, 0, nullptr, 0, nullptr);
+
+        vkEndCommandBuffer(cmd_buf_);
+
+        vkResetFences(device_, 1, &fence_);
+        VkSubmitInfo si{};
+        si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        si.commandBufferCount = 1;
+        si.pCommandBuffers = &cmd_buf_;
+        r = vkQueueSubmit(queue_, 1, &si, fence_);
+        if (r == VK_SUCCESS) {
+            r = vkWaitForFences(device_, 1, &fence_, VK_TRUE, UINT64_MAX);
+        }
+        vkFreeDescriptorSets(device_, desc_pool_, 1, &dset);
+
+        return r == VK_SUCCESS ? Status::ok() : Status::device_error("Vulkan compute dispatch failed: " + vk_result_str(r));
+    }
+
+    VkPhysicalDevice phys_ = VK_NULL_HANDLE;
+    uint32_t index_ = 0;
+    VkDevice device_ = VK_NULL_HANDLE;
+    VkQueue queue_ = VK_NULL_HANDLE;
+    uint32_t queue_family_ = 0;
+    VkCommandPool cmd_pool_ = VK_NULL_HANDLE;
+    VkCommandBuffer cmd_buf_ = VK_NULL_HANDLE;
+    VkDescriptorPool desc_pool_ = VK_NULL_HANDLE;
+    VkFence fence_ = VK_NULL_HANDLE;
+    VkPhysicalDeviceMemoryProperties mem_props_{};
+
+    bool supports_dmabuf_ = false;
+    PFN_vkGetMemoryFdKHR get_memory_fd_fn_ = nullptr;
+    PFN_vkGetMemoryFdPropertiesKHR get_memory_fd_props_fn_ = nullptr;
+
+    PipelineBundle pipe_add_{};
+    PipelineBundle pipe_silu_mul_{};
+    PipelineBundle pipe_rmsnorm_{};
+    PipelineBundle pipe_softmax_{};
+    PipelineBundle pipe_rope_{};
+    PipelineBundle pipe_gemm_{};
+    PipelineBundle pipe_attention_{};
+
+    DeviceInfo info_{};
+    VulkanStream stream_;
+    std::mutex queue_mutex_;
+};
+
+Device& VulkanBuffer::device() const noexcept { return dev_; }
+Device& VulkanStream::device() const noexcept { return dev_; }
+Status VulkanStream::synchronize() { return dev_.synchronize(); }
+
+class VulkanBackend final : public Backend {
+public:
+    ~VulkanBackend() override {
+        devices_.clear();
+        if (instance_ != VK_NULL_HANDLE) {
+            vkDestroyInstance(instance_, nullptr);
+        }
+    }
+
+    std::string name() const override { return "vulkan"; }
+    std::string version() const override { return SI_VERSION_STRING; }
+
+    Status initialize() override {
+        VkApplicationInfo app{};
+        app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+        app.pApplicationName = "Smoothinfer";
+        app.applicationVersion = VK_MAKE_VERSION(0, 1, 0);
+        app.pEngineName = "Smoothinfer";
+        app.engineVersion = VK_MAKE_VERSION(0, 1, 0);
+        app.apiVersion = VK_API_VERSION_1_2;
+
+        VkInstanceCreateInfo ici{};
+        ici.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+        ici.pApplicationInfo = &app;
+
+        VkResult r = vkCreateInstance(&ici, nullptr, &instance_);
+        if (r != VK_SUCCESS) {
+            return Status::device_error("vkCreateInstance failed: " + vk_result_str(r));
+        }
+
+        uint32_t count = 0;
+        r = vkEnumeratePhysicalDevices(instance_, &count, nullptr);
+        if (r != VK_SUCCESS || count == 0) {
+            return Status::not_found("No Vulkan physical devices found");
+        }
+
+        std::vector<VkPhysicalDevice> phys_devs(count);
+        vkEnumeratePhysicalDevices(instance_, &count, phys_devs.data());
+
+        const char* allow_cpu_env = std::getenv("SMOOTHINFER_VK_ALLOW_CPU");
+        const bool allow_cpu = allow_cpu_env && std::strcmp(allow_cpu_env, "1") == 0;
+
+        uint32_t dev_idx = 0;
+        for (VkPhysicalDevice phys : phys_devs) {
+            VkPhysicalDeviceProperties props{};
+            vkGetPhysicalDeviceProperties(phys, &props);
+            if (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU && !allow_cpu) {
+                continue;
+            }
+            auto dev = std::make_unique<VulkanDevice>(phys, dev_idx);
+            if (dev->init()) {
+                devices_.push_back(std::move(dev));
+                ++dev_idx;
+            }
+        }
+
+        if (devices_.empty()) {
+            return Status::not_found("No usable Vulkan GPU devices found");
+        }
+        return Status::ok();
+    }
+
+    std::vector<Device*> devices() override {
+        std::vector<Device*> out;
+        out.reserve(devices_.size());
+        for (auto& d : devices_) out.push_back(d.get());
+        return out;
+    }
+
+private:
+    VkInstance instance_ = VK_NULL_HANDLE;
+    std::vector<std::unique_ptr<VulkanDevice>> devices_;
+};
+
+} // namespace
+
+} // namespace si::vk
+
+extern "C" {
+
+si::Backend* si_create_backend(uint32_t* out_abi_version) {
+    if (out_abi_version) *out_abi_version = SI_HAL_ABI_VERSION;
+    return new si::vk::VulkanBackend();
+}
+
+void si_destroy_backend(si::Backend* backend) {
+    delete backend;
+}
+
+} // extern "C"

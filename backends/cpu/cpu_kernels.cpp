@@ -1,0 +1,493 @@
+#include "cpu/cpu_kernels.h"
+
+#include <algorithm>
+#include <cmath>
+#include <limits>
+#include <vector>
+
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#define SI_X86_64 1
+#else
+#define SI_X86_64 0
+#endif
+
+namespace si::cpu {
+
+CpuFeatures detect_cpu_features() {
+    CpuFeatures f{};
+#if SI_X86_64 && (defined(__GNUC__) || defined(__clang__))
+    __builtin_cpu_init();
+    f.has_avx2 = __builtin_cpu_supports("avx2") != 0;
+    f.has_fma = __builtin_cpu_supports("fma") != 0;
+    f.has_avx512f = __builtin_cpu_supports("avx512f") != 0;
+    f.has_avx512_bf16 = __builtin_cpu_supports("avx512bf16") != 0;
+    f.has_avx512_vnni = __builtin_cpu_supports("avx512vnni") != 0;
+
+    if (f.has_avx512f && f.has_fma) {
+        f.simd = SimdLevel::Avx512F;
+        f.arch_name = "x86_avx512";
+    } else if (f.has_avx2 && f.has_fma) {
+        f.simd = SimdLevel::Avx2Fma;
+        f.arch_name = "x86_avx2";
+    } else {
+        f.simd = SimdLevel::Scalar;
+        f.arch_name = "x86_scalar";
+    }
+
+    auto append = [&](const char* s) {
+        if (!f.flags_summary.empty()) f.flags_summary += ",";
+        f.flags_summary += s;
+    };
+    if (f.has_avx512f) append("avx512f");
+    if (f.has_avx512_bf16) append("avx512_bf16");
+    if (f.has_avx512_vnni) append("avx512_vnni");
+    if (f.has_avx2) append("avx2");
+    if (f.has_fma) append("fma");
+    if (f.flags_summary.empty()) f.flags_summary = "scalar";
+#else
+    f.simd = SimdLevel::Scalar;
+    f.arch_name = "generic_scalar";
+    f.flags_summary = "scalar";
+#endif
+    return f;
+}
+
+namespace {
+
+inline float dot_scalar(const float* a, const float* b, uint32_t n) noexcept {
+    float acc = 0.0f;
+    for (uint32_t i = 0; i < n; ++i) {
+        acc += a[i] * b[i];
+    }
+    return acc;
+}
+
+inline float sum_sq_scalar(const float* x, uint32_t n) noexcept {
+    float acc = 0.0f;
+    for (uint32_t i = 0; i < n; ++i) {
+        acc += x[i] * x[i];
+    }
+    return acc;
+}
+
+#if SI_X86_64
+__attribute__((target("avx2,fma")))
+inline float hsum256_ps(__m256 v) noexcept {
+    __m128 hi = _mm256_extractf128_ps(v, 1);
+    __m128 lo = _mm256_castps256_ps128(v);
+    __m128 sum = _mm_add_ps(lo, hi);
+    __m128 shuf = _mm_movehdup_ps(sum);
+    __m128 sums = _mm_add_ps(sum, shuf);
+    shuf = _mm_movehl_ps(shuf, sums);
+    sums = _mm_add_ss(sums, shuf);
+    return _mm_cvtss_f32(sums);
+}
+
+__attribute__((target("avx2,fma")))
+float dot_avx2(const float* a, const float* b, uint32_t n) noexcept {
+    __m256 acc0 = _mm256_setzero_ps();
+    __m256 acc1 = _mm256_setzero_ps();
+    uint32_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i), acc0);
+        acc1 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i + 8), _mm256_loadu_ps(b + i + 8), acc1);
+    }
+    acc0 = _mm256_add_ps(acc0, acc1);
+    for (; i + 8 <= n; i += 8) {
+        acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i), acc0);
+    }
+    float res = hsum256_ps(acc0);
+    for (; i < n; ++i) res += a[i] * b[i];
+    return res;
+}
+
+__attribute__((target("avx512f,fma")))
+float dot_avx512(const float* a, const float* b, uint32_t n) noexcept {
+    __m512 acc0 = _mm512_setzero_ps();
+    __m512 acc1 = _mm512_setzero_ps();
+    uint32_t i = 0;
+    for (; i + 32 <= n; i += 32) {
+        acc0 = _mm512_fmadd_ps(_mm512_loadu_ps(a + i), _mm512_loadu_ps(b + i), acc0);
+        acc1 = _mm512_fmadd_ps(_mm512_loadu_ps(a + i + 16), _mm512_loadu_ps(b + i + 16), acc1);
+    }
+    acc0 = _mm512_add_ps(acc0, acc1);
+    for (; i + 16 <= n; i += 16) {
+        acc0 = _mm512_fmadd_ps(_mm512_loadu_ps(a + i), _mm512_loadu_ps(b + i), acc0);
+    }
+    float res = _mm512_reduce_add_ps(acc0);
+    for (; i < n; ++i) res += a[i] * b[i];
+    return res;
+}
+
+__attribute__((target("avx2,fma")))
+float sum_sq_avx2(const float* x, uint32_t n) noexcept {
+    __m256 acc = _mm256_setzero_ps();
+    uint32_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        __m256 v = _mm256_loadu_ps(x + i);
+        acc = _mm256_fmadd_ps(v, v, acc);
+    }
+    float res = hsum256_ps(acc);
+    for (; i < n; ++i) res += x[i] * x[i];
+    return res;
+}
+
+__attribute__((target("avx512f,fma")))
+float sum_sq_avx512(const float* x, uint32_t n) noexcept {
+    __m512 acc = _mm512_setzero_ps();
+    uint32_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        __m512 v = _mm512_loadu_ps(x + i);
+        acc = _mm512_fmadd_ps(v, v, acc);
+    }
+    float res = _mm512_reduce_add_ps(acc);
+    for (; i < n; ++i) res += x[i] * x[i];
+    return res;
+}
+
+__attribute__((target("avx2,fma")))
+void scale_mul_avx2(const float* x, const float* w, float* y, float inv_rms, uint32_t n) noexcept {
+    __m256 vs = _mm256_set1_ps(inv_rms);
+    uint32_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        __m256 vx = _mm256_loadu_ps(x + i);
+        __m256 vw = _mm256_loadu_ps(w + i);
+        _mm256_storeu_ps(y + i, _mm256_mul_ps(_mm256_mul_ps(vx, vs), vw));
+    }
+    for (; i < n; ++i) y[i] = x[i] * inv_rms * w[i];
+}
+
+__attribute__((target("avx512f,fma")))
+void scale_mul_avx512(const float* x, const float* w, float* y, float inv_rms, uint32_t n) noexcept {
+    __m512 vs = _mm512_set1_ps(inv_rms);
+    uint32_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        __m512 vx = _mm512_loadu_ps(x + i);
+        __m512 vw = _mm512_loadu_ps(w + i);
+        _mm512_storeu_ps(y + i, _mm512_mul_ps(_mm512_mul_ps(vx, vs), vw));
+    }
+    for (; i < n; ++i) y[i] = x[i] * inv_rms * w[i];
+}
+
+__attribute__((target("avx2,fma")))
+void add_avx2(const float* a, const float* b, float* y, uint32_t n) noexcept {
+    uint32_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        _mm256_storeu_ps(y + i, _mm256_add_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i)));
+    }
+    for (; i < n; ++i) y[i] = a[i] + b[i];
+}
+
+__attribute__((target("avx512f,fma")))
+void add_avx512(const float* a, const float* b, float* y, uint32_t n) noexcept {
+    uint32_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        _mm512_storeu_ps(y + i, _mm512_add_ps(_mm512_loadu_ps(a + i), _mm512_loadu_ps(b + i)));
+    }
+    for (; i < n; ++i) y[i] = a[i] + b[i];
+}
+
+__attribute__((target("avx512f,fma")))
+void gemm_notrans_row_avx512(const float* a_row, const float* b, float* c_row,
+                             uint32_t N, uint32_t K, float alpha, float beta) noexcept {
+    if (beta == 0.0f) {
+        std::fill_n(c_row, N, 0.0f);
+    } else if (beta != 1.0f) {
+        for (uint32_t j = 0; j < N; ++j) c_row[j] *= beta;
+    }
+    for (uint32_t k = 0; k < K; ++k) {
+        const float aik = alpha * a_row[k];
+        const float* bk = b + static_cast<std::size_t>(k) * N;
+        __m512 va = _mm512_set1_ps(aik);
+        uint32_t j = 0;
+        for (; j + 16 <= N; j += 16) {
+            __m512 vc = _mm512_loadu_ps(c_row + j);
+            __m512 vb = _mm512_loadu_ps(bk + j);
+            _mm512_storeu_ps(c_row + j, _mm512_fmadd_ps(va, vb, vc));
+        }
+        for (; j < N; ++j) c_row[j] += aik * bk[j];
+    }
+}
+
+__attribute__((target("avx2,fma")))
+void gemm_notrans_row_avx2(const float* a_row, const float* b, float* c_row,
+                           uint32_t N, uint32_t K, float alpha, float beta) noexcept {
+    if (beta == 0.0f) {
+        std::fill_n(c_row, N, 0.0f);
+    } else if (beta != 1.0f) {
+        for (uint32_t j = 0; j < N; ++j) c_row[j] *= beta;
+    }
+    for (uint32_t k = 0; k < K; ++k) {
+        const float aik = alpha * a_row[k];
+        const float* bk = b + static_cast<std::size_t>(k) * N;
+        __m256 va = _mm256_set1_ps(aik);
+        uint32_t j = 0;
+        for (; j + 8 <= N; j += 8) {
+            __m256 vc = _mm256_loadu_ps(c_row + j);
+            __m256 vb = _mm256_loadu_ps(bk + j);
+            _mm256_storeu_ps(c_row + j, _mm256_fmadd_ps(va, vb, vc));
+        }
+        for (; j < N; ++j) c_row[j] += aik * bk[j];
+    }
+}
+#endif
+
+inline float dispatch_dot(SimdLevel simd, const float* a, const float* b, uint32_t n) noexcept {
+#if SI_X86_64
+    if (simd == SimdLevel::Avx512F) return dot_avx512(a, b, n);
+    if (simd == SimdLevel::Avx2Fma) return dot_avx2(a, b, n);
+#else
+    (void)simd;
+#endif
+    return dot_scalar(a, b, n);
+}
+
+} // namespace
+
+void gemm_f32(ThreadPool& pool, SimdLevel simd,
+              const float* a, const float* b, float* c, const GemmParams& p) {
+    if (p.M == 0 || p.N == 0 || p.K == 0) return;
+
+    if (p.trans_b) {
+        // C[i, j] = alpha * dot(A[i, :], B[j, :]) + beta * C[i, j]
+        pool.parallel_for(p.M, [&](std::size_t m_begin, std::size_t m_end) {
+            for (std::size_t i = m_begin; i < m_end; ++i) {
+                const float* ai = a + i * p.K;
+                float* ci = c + i * p.N;
+                for (uint32_t j = 0; j < p.N; ++j) {
+                    const float* bj = b + static_cast<std::size_t>(j) * p.K;
+                    const float prod = p.alpha * dispatch_dot(simd, ai, bj, p.K);
+                    ci[j] = (p.beta == 0.0f) ? prod : (prod + p.beta * ci[j]);
+                }
+            }
+        });
+    } else {
+        // C[i, j] = alpha * sum_k A[i, k] * B[k, j] + beta * C[i, j]
+        pool.parallel_for(p.M, [&](std::size_t m_begin, std::size_t m_end) {
+            for (std::size_t i = m_begin; i < m_end; ++i) {
+                const float* ai = a + i * p.K;
+                float* ci = c + i * p.N;
+#if SI_X86_64
+                if (simd == SimdLevel::Avx512F) {
+                    gemm_notrans_row_avx512(ai, b, ci, p.N, p.K, p.alpha, p.beta);
+                    continue;
+                }
+                if (simd == SimdLevel::Avx2Fma) {
+                    gemm_notrans_row_avx2(ai, b, ci, p.N, p.K, p.alpha, p.beta);
+                    continue;
+                }
+#endif
+                if (p.beta == 0.0f) {
+                    std::fill_n(ci, p.N, 0.0f);
+                } else if (p.beta != 1.0f) {
+                    for (uint32_t j = 0; j < p.N; ++j) ci[j] *= p.beta;
+                }
+                for (uint32_t k = 0; k < p.K; ++k) {
+                    const float aik = p.alpha * ai[k];
+                    const float* bk = b + static_cast<std::size_t>(k) * p.N;
+                    for (uint32_t j = 0; j < p.N; ++j) ci[j] += aik * bk[j];
+                }
+            }
+        });
+    }
+}
+
+void rmsnorm_f32(ThreadPool& pool, SimdLevel simd,
+                 const float* x, const float* w, float* y, const RmsNormParams& p) {
+    if (p.rows == 0 || p.cols == 0) return;
+    const float inv_cols = 1.0f / static_cast<float>(p.cols);
+
+    pool.parallel_for(p.rows, [&](std::size_t r_begin, std::size_t r_end) {
+        for (std::size_t r = r_begin; r < r_end; ++r) {
+            const float* xr = x + r * p.cols;
+            float* yr = y + r * p.cols;
+            float ss = 0.0f;
+#if SI_X86_64
+            if (simd == SimdLevel::Avx512F) {
+                ss = sum_sq_avx512(xr, p.cols);
+            } else if (simd == SimdLevel::Avx2Fma) {
+                ss = sum_sq_avx2(xr, p.cols);
+            } else {
+                ss = sum_sq_scalar(xr, p.cols);
+            }
+#else
+            ss = sum_sq_scalar(xr, p.cols);
+#endif
+            const float inv_rms = 1.0f / std::sqrt(ss * inv_cols + p.eps);
+#if SI_X86_64
+            if (simd == SimdLevel::Avx512F) {
+                scale_mul_avx512(xr, w, yr, inv_rms, p.cols);
+            } else if (simd == SimdLevel::Avx2Fma) {
+                scale_mul_avx2(xr, w, yr, inv_rms, p.cols);
+            } else {
+                for (uint32_t c = 0; c < p.cols; ++c) yr[c] = xr[c] * inv_rms * w[c];
+            }
+#else
+            for (uint32_t c = 0; c < p.cols; ++c) yr[c] = xr[c] * inv_rms * w[c];
+#endif
+        }
+    });
+}
+
+void rope_f32(ThreadPool& pool, SimdLevel /*simd*/,
+              const float* x, float* y, const RopeParams& p) {
+    if (p.tokens == 0 || p.n_heads == 0 || p.head_dim == 0) return;
+    const uint32_t half = p.head_dim / 2;
+    const std::size_t total_heads = static_cast<std::size_t>(p.tokens) * p.n_heads;
+
+    pool.parallel_for(total_heads, [&](std::size_t h_begin, std::size_t h_end) {
+        for (std::size_t idx = h_begin; idx < h_end; ++idx) {
+            const uint32_t t = static_cast<uint32_t>(idx / p.n_heads);
+            const float pos = static_cast<float>(p.pos_offset + t);
+            const float* xh = x + idx * p.head_dim;
+            float* yh = y + idx * p.head_dim;
+
+            if (p.neox_style) {
+                for (uint32_t i = 0; i < half; ++i) {
+                    const float freq = std::pow(p.theta, -2.0f * static_cast<float>(i) / static_cast<float>(p.head_dim));
+                    const float angle = pos * freq;
+                    const float c = std::cos(angle);
+                    const float s = std::sin(angle);
+                    const float x0 = xh[i];
+                    const float x1 = xh[i + half];
+                    yh[i] = x0 * c - x1 * s;
+                    yh[i + half] = x0 * s + x1 * c;
+                }
+            } else {
+                for (uint32_t i = 0; i < half; ++i) {
+                    const float freq = std::pow(p.theta, -2.0f * static_cast<float>(i) / static_cast<float>(p.head_dim));
+                    const float angle = pos * freq;
+                    const float c = std::cos(angle);
+                    const float s = std::sin(angle);
+                    const float x0 = xh[2 * i];
+                    const float x1 = xh[2 * i + 1];
+                    yh[2 * i] = x0 * c - x1 * s;
+                    yh[2 * i + 1] = x0 * s + x1 * c;
+                }
+            }
+        }
+    });
+}
+
+void silu_mul_f32(ThreadPool& pool, SimdLevel /*simd*/,
+                  const float* gate, const float* up, float* y, const SiluMulParams& p) {
+    if (p.count == 0) return;
+    pool.parallel_for(p.count, [&](std::size_t begin, std::size_t end) {
+        for (std::size_t i = begin; i < end; ++i) {
+            const float g = gate[i];
+            const float sig = 1.0f / (1.0f + std::exp(-g));
+            y[i] = (g * sig) * up[i];
+        }
+    });
+}
+
+void softmax_f32(ThreadPool& pool, SimdLevel /*simd*/,
+                 const float* x, float* y, const SoftmaxParams& p) {
+    if (p.rows == 0 || p.cols == 0) return;
+    pool.parallel_for(p.rows, [&](std::size_t r_begin, std::size_t r_end) {
+        for (std::size_t r = r_begin; r < r_end; ++r) {
+            const float* xr = x + r * p.cols;
+            float* yr = y + r * p.cols;
+            float max_v = -std::numeric_limits<float>::infinity();
+            for (uint32_t c = 0; c < p.cols; ++c) {
+                if (xr[c] > max_v) max_v = xr[c];
+            }
+            float sum = 0.0f;
+            for (uint32_t c = 0; c < p.cols; ++c) {
+                const float e = std::exp(xr[c] - max_v);
+                yr[c] = e;
+                sum += e;
+            }
+            const float inv = 1.0f / sum;
+            for (uint32_t c = 0; c < p.cols; ++c) {
+                yr[c] *= inv;
+            }
+        }
+    });
+}
+
+void attention_f32(ThreadPool& pool, SimdLevel simd,
+                   const float* q, const float* k, const float* v, float* out,
+                   const AttentionParams& p) {
+    if (p.seq_q == 0 || p.seq_kv == 0 || p.n_heads == 0 || p.n_kv_heads == 0 || p.head_dim == 0) {
+        return;
+    }
+    const float scale = (p.scale > 0.0f) ? p.scale : (1.0f / std::sqrt(static_cast<float>(p.head_dim)));
+    const uint32_t gqa_ratio = p.n_heads / p.n_kv_heads;
+    const std::size_t total = static_cast<std::size_t>(p.seq_q) * p.n_heads;
+
+    pool.parallel_for(total, [&](std::size_t begin, std::size_t end) {
+        std::vector<float> scores(p.seq_kv);
+        for (std::size_t idx = begin; idx < end; ++idx) {
+            const uint32_t tq = static_cast<uint32_t>(idx / p.n_heads);
+            const uint32_t h = static_cast<uint32_t>(idx % p.n_heads);
+            const uint32_t kv_h = h / gqa_ratio;
+
+            const float* q_vec = q + (static_cast<std::size_t>(tq) * p.n_heads + h) * p.head_dim;
+            float* o_vec = out + (static_cast<std::size_t>(tq) * p.n_heads + h) * p.head_dim;
+
+            const uint32_t max_kv = p.causal
+                ? std::min<uint32_t>(p.seq_kv, p.pos_offset + tq + 1)
+                : p.seq_kv;
+
+            if (max_kv == 0) {
+                std::fill_n(o_vec, p.head_dim, 0.0f);
+                continue;
+            }
+
+            float max_s = -std::numeric_limits<float>::infinity();
+            for (uint32_t tk = 0; tk < max_kv; ++tk) {
+                const float* k_vec = k + (static_cast<std::size_t>(tk) * p.n_kv_heads + kv_h) * p.head_dim;
+                const float s = dispatch_dot(simd, q_vec, k_vec, p.head_dim) * scale;
+                scores[tk] = s;
+                if (s > max_s) max_s = s;
+            }
+
+            float sum_exp = 0.0f;
+            for (uint32_t tk = 0; tk < max_kv; ++tk) {
+                const float e = std::exp(scores[tk] - max_s);
+                scores[tk] = e;
+                sum_exp += e;
+            }
+            const float inv = 1.0f / sum_exp;
+
+            std::fill_n(o_vec, p.head_dim, 0.0f);
+            for (uint32_t tk = 0; tk < max_kv; ++tk) {
+                const float w = scores[tk] * inv;
+                const float* v_vec = v + (static_cast<std::size_t>(tk) * p.n_kv_heads + kv_h) * p.head_dim;
+                for (uint32_t d = 0; d < p.head_dim; ++d) {
+                    o_vec[d] += w * v_vec[d];
+                }
+            }
+        }
+    });
+}
+
+void add_f32(ThreadPool& pool, SimdLevel simd,
+             const float* a, const float* b, float* y, const AddParams& p) {
+    if (p.count == 0) return;
+    // Partition in 64-byte aligned chunks (16 floats) for SIMD cleanliness.
+    const std::size_t blocks = (p.count + 15) / 16;
+    pool.parallel_for(blocks, [&](std::size_t b_begin, std::size_t b_end) {
+        const std::size_t start = b_begin * 16;
+        const std::size_t stop = std::min<std::size_t>(p.count, b_end * 16);
+        if (start >= stop) return;
+        const uint32_t n = static_cast<uint32_t>(stop - start);
+#if SI_X86_64
+        if (simd == SimdLevel::Avx512F) {
+            add_avx512(a + start, b + start, y + start, n);
+            return;
+        }
+        if (simd == SimdLevel::Avx2Fma) {
+            add_avx2(a + start, b + start, y + start, n);
+            return;
+        }
+#endif
+        for (uint32_t i = 0; i < n; ++i) {
+            y[start + i] = a[start + i] + b[start + i];
+        }
+    });
+}
+
+} // namespace si::cpu

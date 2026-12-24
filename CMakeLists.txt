@@ -1,0 +1,137 @@
+cmake_minimum_required(VERSION 3.25)
+project(Smoothinfer VERSION 0.1.0 LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 23)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+if(NOT CMAKE_BUILD_TYPE)
+  set(CMAKE_BUILD_TYPE RelWithDebInfo)
+endif()
+
+set(SI_WITH_VULKAN "AUTO" CACHE STRING "ON | OFF | AUTO -- build Vulkan compute backend plugin")
+set_property(CACHE SI_WITH_VULKAN PROPERTY STRINGS ON OFF AUTO)
+
+set(SI_WITH_XDNA "AUTO" CACHE STRING "ON | OFF | AUTO -- build AMD XDNA NPU backend plugin")
+set_property(CACHE SI_WITH_XDNA PROPERTY STRINGS ON OFF AUTO)
+
+option(SI_BUILD_TESTS "Build the Smoothinfer test suite" ON)
+option(SI_ASAN "Build with AddressSanitizer + UndefinedBehaviorSanitizer" OFF)
+
+if(SI_ASAN)
+  add_compile_options(-fsanitize=address,undefined -fno-omit-frame-pointer)
+  add_link_options(-fsanitize=address,undefined)
+endif()
+
+set(SI_BACKENDS_OUTPUT_DIR "${CMAKE_BINARY_DIR}/backends")
+file(MAKE_DIRECTORY "${SI_BACKENDS_OUTPUT_DIR}")
+
+# Common warning flags for Smoothinfer targets
+add_library(si_warnings INTERFACE)
+target_compile_options(si_warnings INTERFACE
+  -Wall -Wextra -Wpedantic -Wno-unused-parameter
+)
+
+find_package(Threads REQUIRED)
+
+# ---------------------------------------------------------------------------
+# Vendor-neutral core library (zero GPU/NPU link dependencies)
+# ---------------------------------------------------------------------------
+add_library(smoothinfer_core STATIC
+  src/core/log.cpp
+  src/core/thread_pool.cpp
+  src/hal/registry.cpp
+  src/hal/probe.cpp
+  src/comm/transfer.cpp
+  backends/cpu/cpu_backend.cpp
+  backends/cpu/cpu_kernels.cpp
+)
+
+target_include_directories(smoothinfer_core
+  PUBLIC
+    "${CMAKE_CURRENT_SOURCE_DIR}/include"
+  PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    "${CMAKE_CURRENT_SOURCE_DIR}/backends"
+)
+
+target_link_libraries(smoothinfer_core
+  PUBLIC
+    Threads::Threads
+    ${CMAKE_DL_LIBS}
+  PRIVATE
+    si_warnings
+)
+
+target_compile_definitions(smoothinfer_core
+  PUBLIC
+    SI_VERSION_STRING="${PROJECT_VERSION}"
+    SI_DEFAULT_BACKENDS_DIR="${SI_BACKENDS_OUTPUT_DIR}"
+)
+
+# ---------------------------------------------------------------------------
+# Main CLI binary
+# ---------------------------------------------------------------------------
+add_executable(smoothinfer
+  src/main.cpp
+)
+
+target_include_directories(smoothinfer PRIVATE
+  "${CMAKE_CURRENT_SOURCE_DIR}/src"
+)
+
+target_link_libraries(smoothinfer PRIVATE
+  smoothinfer_core
+  si_warnings
+)
+
+# ---------------------------------------------------------------------------
+# Optional Backend Plugin: Vulkan Compute (libsi_vulkan.so)
+# ---------------------------------------------------------------------------
+set(SI_HAVE_VULKAN FALSE)
+if(NOT SI_WITH_VULKAN STREQUAL "OFF")
+  find_package(Vulkan QUIET)
+  find_program(GLSLC_EXECUTABLE glslc)
+  if(Vulkan_FOUND AND GLSLC_EXECUTABLE)
+    set(SI_HAVE_VULKAN TRUE)
+  elseif(SI_WITH_VULKAN STREQUAL "ON")
+    message(FATAL_ERROR "SI_WITH_VULKAN=ON requested, but Vulkan (${Vulkan_FOUND}) or glslc (${GLSLC_EXECUTABLE}) not found")
+  else()
+    message(STATUS "Smoothinfer: Vulkan backend disabled (Vulkan_FOUND=${Vulkan_FOUND}, glslc=${GLSLC_EXECUTABLE})")
+  endif()
+endif()
+
+if(SI_HAVE_VULKAN)
+  message(STATUS "Smoothinfer: Building Vulkan compute backend plugin (glslc: ${GLSLC_EXECUTABLE})")
+  add_subdirectory(backends/vulkan)
+endif()
+
+# ---------------------------------------------------------------------------
+# Optional Backend Plugin: AMD XDNA NPU (libsi_xdna.so)
+# ---------------------------------------------------------------------------
+set(SI_HAVE_XDNA FALSE)
+if(NOT SI_WITH_XDNA STREQUAL "OFF")
+  find_path(SI_AMDXDNA_INCLUDE_DIR NAMES drm/amdxdna_accel.h)
+  if(SI_AMDXDNA_INCLUDE_DIR)
+    set(SI_HAVE_XDNA TRUE)
+  elseif(SI_WITH_XDNA STREQUAL "ON")
+    message(FATAL_ERROR "SI_WITH_XDNA=ON requested, but <drm/amdxdna_accel.h> not found")
+  else()
+    message(STATUS "Smoothinfer: AMD XDNA backend disabled (<drm/amdxdna_accel.h> not found)")
+  endif()
+endif()
+
+if(SI_HAVE_XDNA)
+  message(STATUS "Smoothinfer: Building AMD XDNA NPU backend plugin")
+  add_subdirectory(backends/xdna)
+endif()
+
+# ---------------------------------------------------------------------------
+# Tests
+# ---------------------------------------------------------------------------
+if(SI_BUILD_TESTS)
+  enable_testing()
+  add_subdirectory(tests)
+endif()

@@ -1,0 +1,66 @@
+#version 450
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer BufA { float A[]; };
+layout(set = 0, binding = 1) readonly buffer BufB { float B[]; };
+layout(set = 0, binding = 2) buffer BufC { float C[]; };
+
+layout(push_constant) uniform Push {
+    uint M;
+    uint N;
+    uint K;
+    uint trans_b;
+    float alpha;
+    float beta;
+} pc;
+
+shared float As[16][16];
+shared float Bs[16][16];
+
+void main() {
+    uint row = gl_WorkGroupID.y * 16u + gl_LocalInvocationID.y;
+    uint col = gl_WorkGroupID.x * 16u + gl_LocalInvocationID.x;
+
+    uint ly = gl_LocalInvocationID.y;
+    uint lx = gl_LocalInvocationID.x;
+
+    float acc = 0.0;
+    uint num_tiles = (pc.K + 15u) / 16u;
+
+    for (uint t = 0u; t < num_tiles; ++t) {
+        uint k_a = t * 16u + lx;
+        if (row < pc.M && k_a < pc.K) {
+            As[ly][lx] = A[row * pc.K + k_a];
+        } else {
+            As[ly][lx] = 0.0;
+        }
+
+        uint k_b = t * 16u + ly;
+        if (col < pc.N && k_b < pc.K) {
+            if (pc.trans_b != 0u) {
+                Bs[ly][lx] = B[col * pc.K + k_b];
+            } else {
+                Bs[ly][lx] = B[k_b * pc.N + col];
+            }
+        } else {
+            Bs[ly][lx] = 0.0;
+        }
+
+        barrier();
+
+        for (uint k = 0u; k < 16u; ++k) {
+            acc = fma(As[ly][k], Bs[k][lx], acc);
+        }
+
+        barrier();
+    }
+
+    if (row < pc.M && col < pc.N) {
+        uint out_idx = row * pc.N + col;
+        float val = pc.alpha * acc;
+        if (pc.beta != 0.0) {
+            val += pc.beta * C[out_idx];
+        }
+        C[out_idx] = val;
+    }
+}
