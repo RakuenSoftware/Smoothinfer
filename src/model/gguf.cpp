@@ -418,6 +418,14 @@ StatusOr<std::unique_ptr<ModelArchive>> load_gguf(const std::string& path) {
     cfg.has_qkv_bias = (archive->find_tensor("blk.0.attn_q.bias") != nullptr);
     cfg.tie_word_embeddings = (archive->find_tensor("output.weight") == nullptr);
 
+    // GGUF RoPE pairing convention: Llama/Mistral/DeepSeek use interleaved pairs (neox=false);
+    // Qwen2/Qwen3/Gemma/Phi3/GPT-NeoX/StableLM/StarCoder2 use split-half pairs (neox=true).
+    if (p == "llama" || p == "mistral" || p == "deepseek2" || p == "baichuan" || p == "internlm2") {
+        cfg.rope_neox = false;
+    } else {
+        cfg.rope_neox = true;
+    }
+
     // Tokenizer metadata
     TokenizerSpec& tok = archive->tokenizer;
     if (auto it = meta.find("tokenizer.ggml.model"); it != meta.end()) {

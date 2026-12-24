@@ -812,6 +812,51 @@ void run_panel_48_bf16_avx512(const uint32_t* A_pairs, uint32_t M, uint32_t lda_
         default: break;
     }
 }
+template <int MR>
+__attribute__((target("avx2,fma")))
+void microkernel_16_avx2(const float* A, uint32_t lda, const float* P, uint32_t kc, float* C) noexcept {
+    constexpr uint32_t NR = 16;
+    __m256 acc[MR][2];
+    for (int i = 0; i < MR; ++i) {
+        acc[i][0] = _mm256_loadu_ps(C + i * NR + 0);
+        acc[i][1] = _mm256_loadu_ps(C + i * NR + 8);
+    }
+    for (uint32_t k = 0; k < kc; ++k) {
+        const float* pk = P + static_cast<std::size_t>(k) * NR;
+        const __m256 b0 = _mm256_loadu_ps(pk + 0);
+        const __m256 b1 = _mm256_loadu_ps(pk + 8);
+        for (int i = 0; i < MR; ++i) {
+            const __m256 va = _mm256_set1_ps(A[static_cast<std::size_t>(i) * lda + k]);
+            acc[i][0] = _mm256_fmadd_ps(va, b0, acc[i][0]);
+            acc[i][1] = _mm256_fmadd_ps(va, b1, acc[i][1]);
+        }
+    }
+    for (int i = 0; i < MR; ++i) {
+        _mm256_storeu_ps(C + i * NR + 0, acc[i][0]);
+        _mm256_storeu_ps(C + i * NR + 8, acc[i][1]);
+    }
+}
+
+__attribute__((target("avx2,fma")))
+void run_panel_16_avx2(const float* A, uint32_t M, uint32_t lda,
+                       const float* P, uint32_t kc, float* C_tile) noexcept {
+    constexpr uint32_t NR = 16;
+    uint32_t m = 0;
+    for (; m + 6 <= M; m += 6) {
+        microkernel_16_avx2<6>(A + static_cast<std::size_t>(m) * lda, lda, P, kc, C_tile + static_cast<std::size_t>(m) * NR);
+    }
+    const uint32_t rem = M - m;
+    const float* Am = A + static_cast<std::size_t>(m) * lda;
+    float* Cm = C_tile + static_cast<std::size_t>(m) * NR;
+    switch (rem) {
+        case 5: microkernel_16_avx2<5>(Am, lda, P, kc, Cm); break;
+        case 4: microkernel_16_avx2<4>(Am, lda, P, kc, Cm); break;
+        case 3: microkernel_16_avx2<3>(Am, lda, P, kc, Cm); break;
+        case 2: microkernel_16_avx2<2>(Am, lda, P, kc, Cm); break;
+        case 1: microkernel_16_avx2<1>(Am, lda, P, kc, Cm); break;
+        default: break;
+    }
+}
 #endif
 
 void gemm_quant_f32(ThreadPool& pool, const CpuFeatures& features,
@@ -825,6 +870,58 @@ void gemm_quant_f32(ThreadPool& pool, const CpuFeatures& features,
     const auto* b_bytes = static_cast<const uint8_t*>(b);
 
 #if SI_X86_64
+    // Smooth-Radiance libavx 6x16 AVX2+FMA outer-product tiled prefill driver (Intel i7-14700K etc.)
+    if (features.simd == SimdLevel::Avx2Fma && p.M >= 4 && p.K >= 256) {
+        constexpr uint32_t NR = 16;
+        const uint32_t blk_el = static_cast<uint32_t>(dtype_block_elements(p.b_dtype));
+        const uint32_t blk_sz = static_cast<uint32_t>(dtype_block_bytes(p.b_dtype));
+        const uint32_t kc_base = std::max<uint32_t>(blk_el, (512u / blk_el) * blk_el);
+        const uint32_t n_panels = (p.N + NR - 1u) / NR;
+
+        pool.parallel_for(n_panels, [&](std::size_t p_begin, std::size_t p_end) {
+            std::vector<float> tmp_rows(static_cast<std::size_t>(NR) * kc_base);
+            std::vector<float> packed(static_cast<std::size_t>(kc_base) * NR);
+            std::vector<float> c_tile(static_cast<std::size_t>(p.M) * NR);
+
+            for (std::size_t pi = p_begin; pi < p_end; ++pi) {
+                const uint32_t n0 = static_cast<uint32_t>(pi) * NR;
+                const uint32_t cols = std::min<uint32_t>(NR, p.N - n0);
+                std::fill(c_tile.begin(), c_tile.end(), 0.0f);
+
+                for (uint32_t k0 = 0; k0 < p.K; k0 += kc_base) {
+                    const uint32_t kc = std::min<uint32_t>(kc_base, p.K - k0);
+                    const std::size_t byte_off = (k0 / blk_el) * blk_sz;
+                    for (uint32_t cc = 0; cc < cols; ++cc) {
+                        dequantize_row(p.b_dtype,
+                                       b_bytes + (n0 + cc) * row_bytes + byte_off,
+                                       tmp_rows.data() + static_cast<std::size_t>(cc) * kc,
+                                       kc);
+                    }
+                    for (uint32_t cc = cols; cc < NR; ++cc) {
+                        std::fill_n(tmp_rows.data() + static_cast<std::size_t>(cc) * kc, kc, 0.0f);
+                    }
+                    for (uint32_t k = 0; k < kc; ++k) {
+                        for (uint32_t cc = 0; cc < NR; ++cc) {
+                            packed[static_cast<std::size_t>(k) * NR + cc] = tmp_rows[static_cast<std::size_t>(cc) * kc + k];
+                        }
+                    }
+                    run_panel_16_avx2(a + k0, p.M, p.K, packed.data(), kc, c_tile.data());
+                }
+
+                for (uint32_t m = 0; m < p.M; ++m) {
+                    float* dst_row = c + static_cast<std::size_t>(m) * p.N + n0;
+                    const float* src_row = c_tile.data() + static_cast<std::size_t>(m) * NR;
+                    if (p.beta == 0.0f) {
+                        for (uint32_t cc = 0; cc < cols; ++cc) dst_row[cc] = p.alpha * src_row[cc];
+                    } else {
+                        for (uint32_t cc = 0; cc < cols; ++cc) dst_row[cc] = p.alpha * src_row[cc] + p.beta * dst_row[cc];
+                    }
+                }
+            }
+        });
+        return;
+    }
+
     // Smooth-Radiance libavx 8x48 outer-product tiled prefill driver:
     // - Uses AVX-512_BF16 (_mm512_dpbf16_ps, 32 MACs/cycle!) when available (Zen 4 / Sapphire Rapids+)
     // - Falls back to AVX-512F FMA (16 MACs/cycle) otherwise.
