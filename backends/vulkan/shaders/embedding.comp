@@ -6,7 +6,8 @@ layout(set = 0, binding = 1) readonly buffer BufIds { int Ids[]; };
 layout(set = 0, binding = 2) writeonly buffer BufOut { float Out[]; };
 
 // weight_dtype:
-// 0 = F32, 1 = F16, 2 = BF16, 3 = Q8_0, 4 = Q4_0, 5 = Q4_K, 6 = Q6_K, 7 = FP8_E4M3, 8 = MXFP4
+// 0 = F32, 1 = F16, 2 = BF16, 3 = Q8_0, 4 = Q4_0, 5 = Q4_K, 6 = Q6_K, 7 = FP8_E4M3, 8 = MXFP4,
+// 9 = Q5_K, 10 = Q4_1, 11 = Q5_0, 12 = Q5_1, 13 = Q2_K, 14 = Q3_K, 15 = IQ4_NL, 16 = IQ4_XS
 layout(push_constant) uniform Push {
     uint tokens;
     uint hidden_dim;
@@ -20,6 +21,11 @@ const float kFp4Lut[16] = float[16](
    -0.0,-0.5,-1.0,-1.5,-2.0,-3.0,-4.0,-6.0
 );
 
+const float kIq4NlLut[16] = float[16](
+    -127.0, -104.0, -83.0, -65.0, -49.0, -35.0, -22.0, -10.0,
+       1.0,   13.0,  25.0,  38.0,  53.0,  69.0,  89.0, 113.0
+);
+
 uint read_u8(uint byte_off) {
     uint w = Table[byte_off >> 2u];
     return (w >> ((byte_off & 3u) * 8u)) & 0xFFu;
@@ -27,6 +33,10 @@ uint read_u8(uint byte_off) {
 
 uint read_u16(uint byte_off) {
     return read_u8(byte_off) | (read_u8(byte_off + 1u) << 8u);
+}
+
+uint read_u32(uint byte_off) {
+    return read_u16(byte_off) | (read_u16(byte_off + 2u) << 16u);
 }
 
 float fp8_e4m3_to_f32(uint v) {
@@ -142,6 +152,100 @@ void main() {
         uint pk = read_u8(boff + 1u + (j >> 1u));
         uint nib = ((j & 1u) == 0u) ? (pk & 0x0Fu) : (pk >> 4u);
         val = kFp4Lut[nib] * sc;
+    } else if (pc.weight_dtype == 9u) {
+        // Native Q5_K (176B / 256)
+        uint nb = pc.hidden_dim / 256u;
+        uint blk = d / 256u, off = d % 256u;
+        uint boff = (utid * nb + blk) * 176u;
+        float bd = unpackHalf2x16(read_u16(boff)).x;
+        float dmin = unpackHalf2x16(read_u16(boff + 2u)).x;
+        uint u = off / 32u, l = off % 32u;
+        uint sc, mn;
+        get_scale_min_k4(u, boff + 4u, sc, mn);
+        uint qb = read_u8(boff + 48u + (u >> 1u) * 32u + l);
+        uint lo = ((u & 1u) == 0u) ? (qb & 0x0Fu) : (qb >> 4u);
+        uint hi = ((read_u8(boff + 16u + l) & (1u << u)) != 0u) ? 16u : 0u;
+        val = bd * float(sc) * float(lo + hi) - dmin * float(mn);
+    } else if (pc.weight_dtype == 10u) {
+        // Native Q4_1 (20B / 32)
+        uint nb = pc.hidden_dim / 32u;
+        uint blk = d / 32u, j = d % 32u;
+        uint boff = (utid * nb + blk) * 20u;
+        float bd = unpackHalf2x16(read_u16(boff)).x;
+        float bm = unpackHalf2x16(read_u16(boff + 2u)).x;
+        uint pk = read_u8(boff + 4u + (j & 15u));
+        uint q = (j < 16u) ? (pk & 0x0Fu) : (pk >> 4u);
+        val = bd * float(q) + bm;
+    } else if (pc.weight_dtype == 11u) {
+        // Native Q5_0 (22B / 32)
+        uint nb = pc.hidden_dim / 32u;
+        uint blk = d / 32u, j = d % 32u;
+        uint boff = (utid * nb + blk) * 22u;
+        float bd = unpackHalf2x16(read_u16(boff)).x;
+        uint qh = read_u32(boff + 2u);
+        uint pk = read_u8(boff + 6u + (j & 15u));
+        uint lo = (j < 16u) ? (pk & 0x0Fu) : (pk >> 4u);
+        int q = int(lo | (((qh >> j) & 1u) << 4u)) - 16;
+        val = bd * float(q);
+    } else if (pc.weight_dtype == 12u) {
+        // Native Q5_1 (24B / 32)
+        uint nb = pc.hidden_dim / 32u;
+        uint blk = d / 32u, j = d % 32u;
+        uint boff = (utid * nb + blk) * 24u;
+        float bd = unpackHalf2x16(read_u16(boff)).x;
+        float bm = unpackHalf2x16(read_u16(boff + 2u)).x;
+        uint qh = read_u32(boff + 4u);
+        uint pk = read_u8(boff + 8u + (j & 15u));
+        uint lo = (j < 16u) ? (pk & 0x0Fu) : (pk >> 4u);
+        uint q = lo | (((qh >> j) & 1u) << 4u);
+        val = bd * float(q) + bm;
+    } else if (pc.weight_dtype == 13u) {
+        // Native Q2_K (84B / 256)
+        uint nb = pc.hidden_dim / 256u;
+        uint blk = d / 256u, off = d % 256u;
+        uint boff = (utid * nb + blk) * 84u;
+        float bd = unpackHalf2x16(read_u16(boff + 80u)).x;
+        float dmin = unpackHalf2x16(read_u16(boff + 82u)).x;
+        uint u = off / 32u, r = off % 32u;
+        uint sc = read_u8(boff + 2u * u + (r >= 16u ? 1u : 0u));
+        uint q = (read_u8(boff + 16u + 32u * (u >> 2u) + r) >> (2u * (u & 3u))) & 3u;
+        val = bd * float(sc & 0x0Fu) * float(q) - dmin * float(sc >> 4u);
+    } else if (pc.weight_dtype == 14u) {
+        // Native Q3_K (110B / 256)
+        uint nb = pc.hidden_dim / 256u;
+        uint blk = d / 256u, off = d % 256u;
+        uint boff = (utid * nb + blk) * 110u;
+        float bd = unpackHalf2x16(read_u16(boff + 108u)).x;
+        uint u = off / 32u, r = off % 32u;
+        uint j = 2u * u + (r >= 16u ? 1u : 0u);
+        uint sc_base = boff + 96u;
+        uint lo = (j < 8u) ? (read_u8(sc_base + j) & 0x0Fu) : (read_u8(sc_base + j - 8u) >> 4u);
+        int sc = int(lo | (((read_u8(sc_base + 8u + (j & 3u)) >> (2u * (j >> 2u))) & 3u) << 4u)) - 32;
+        uint q2 = (read_u8(boff + 32u + 32u * (u >> 2u) + r) >> (2u * (u & 3u))) & 3u;
+        int q3 = int(q2) - (((read_u8(boff + r) & (1u << u)) != 0u) ? 0 : 4);
+        val = bd * float(sc) * float(q3);
+    } else if (pc.weight_dtype == 15u) {
+        // Native IQ4_NL (18B / 32)
+        uint nb = pc.hidden_dim / 32u;
+        uint blk = d / 32u, j = d % 32u;
+        uint boff = (utid * nb + blk) * 18u;
+        float bd = unpackHalf2x16(read_u16(boff)).x;
+        uint pk = read_u8(boff + 2u + (j & 15u));
+        uint nib = (j < 16u) ? (pk & 0x0Fu) : (pk >> 4u);
+        val = bd * kIq4NlLut[nib];
+    } else if (pc.weight_dtype == 16u) {
+        // Native IQ4_XS (136B / 256)
+        uint nb = pc.hidden_dim / 256u;
+        uint blk = d / 256u, off = d % 256u;
+        uint boff = (utid * nb + blk) * 136u;
+        float bd = unpackHalf2x16(read_u16(boff)).x;
+        uint u = off / 32u, j = off % 32u;
+        uint sh = read_u16(boff + 2u);
+        uint sl = read_u8(boff + 4u + (u >> 1u));
+        int ls = int(((sl >> (4u * (u & 1u))) & 0x0Fu) | (((sh >> (2u * u)) & 3u) << 4u)) - 32;
+        uint pk = read_u8(boff + 8u + 16u * u + (j & 15u));
+        uint nib = (j < 16u) ? (pk & 0x0Fu) : (pk >> 4u);
+        val = bd * float(ls) * kIq4NlLut[nib];
     }
     Out[idx] = val * pc.scale;
 }

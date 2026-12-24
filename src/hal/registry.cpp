@@ -47,11 +47,6 @@ std::string format_quants_bitmask(uint64_t quants) {
         {QuantBit::BF16, "bf16"},
         {QuantBit::FP8_E4M3, "fp8"},
         {QuantBit::I8, "i8"},
-        {QuantBit::Q4_0, "q4_0"},
-        {QuantBit::Q4_K, "q4_k"},
-        {QuantBit::Q5_K, "q5_k"},
-        {QuantBit::Q6_K, "q6_k"},
-        {QuantBit::Q8_0, "q8_0"},
         {QuantBit::MXFP4, "mxfp4"},
     };
     std::string out;
@@ -59,6 +54,25 @@ std::string format_quants_bitmask(uint64_t quants) {
         if ((quants & e.bit) != 0) {
             if (!out.empty()) out += ",";
             out += e.name;
+        }
+    }
+    if ((quants & QuantBit::AllGgml) == QuantBit::AllGgml) {
+        if (!out.empty()) out += ",";
+        out += "ggml_all(19)";
+    } else {
+        static constexpr Entry kGgml[] = {
+            {QuantBit::Q4_0, "q4_0"}, {QuantBit::Q4_1, "q4_1"},
+            {QuantBit::Q5_0, "q5_0"}, {QuantBit::Q5_1, "q5_1"},
+            {QuantBit::Q8_0, "q8_0"}, {QuantBit::Q2_K, "q2_k"},
+            {QuantBit::Q3_K, "q3_k"}, {QuantBit::Q4_K, "q4_k"},
+            {QuantBit::Q5_K, "q5_k"}, {QuantBit::Q6_K, "q6_k"},
+            {QuantBit::IQ4_NL, "iq4_nl"}, {QuantBit::IQ4_XS, "iq4_xs"},
+        };
+        for (const auto& e : kGgml) {
+            if ((quants & e.bit) != 0) {
+                if (!out.empty()) out += ",";
+                out += e.name;
+            }
         }
     }
     return out.empty() ? "none" : out;

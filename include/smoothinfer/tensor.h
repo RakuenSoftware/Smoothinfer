@@ -15,27 +15,55 @@ enum class DType : uint32_t {
     I32,
     FP8_E4M3,
     Q4_0,
+    Q4_1,
+    Q5_0,
+    Q5_1,
+    Q8_0,
+    Q2_K,
+    Q3_K,
     Q4_K,
     Q5_K,
     Q6_K,
-    Q8_0,
+    IQ4_NL,
+    IQ4_XS,
+    IQ2_XXS,
+    IQ2_XS,
+    IQ2_S,
+    IQ3_XXS,
+    IQ3_S,
+    IQ1_S,
+    IQ1_M,
     MXFP4,
 };
 
 inline const char* dtype_name(DType dt) noexcept {
     switch (dt) {
-        case DType::F32: return "f32";
-        case DType::F16: return "f16";
-        case DType::BF16: return "bf16";
-        case DType::I8: return "i8";
-        case DType::I32: return "i32";
+        case DType::F32:      return "f32";
+        case DType::F16:      return "f16";
+        case DType::BF16:     return "bf16";
+        case DType::I8:       return "i8";
+        case DType::I32:      return "i32";
         case DType::FP8_E4M3: return "fp8_e4m3";
-        case DType::Q4_0: return "q4_0";
-        case DType::Q4_K: return "q4_k";
-        case DType::Q5_K: return "q5_k";
-        case DType::Q6_K: return "q6_k";
-        case DType::Q8_0: return "q8_0";
-        case DType::MXFP4: return "mxfp4";
+        case DType::Q4_0:     return "q4_0";
+        case DType::Q4_1:     return "q4_1";
+        case DType::Q5_0:     return "q5_0";
+        case DType::Q5_1:     return "q5_1";
+        case DType::Q8_0:     return "q8_0";
+        case DType::Q2_K:     return "q2_k";
+        case DType::Q3_K:     return "q3_k";
+        case DType::Q4_K:     return "q4_k";
+        case DType::Q5_K:     return "q5_k";
+        case DType::Q6_K:     return "q6_k";
+        case DType::IQ4_NL:   return "iq4_nl";
+        case DType::IQ4_XS:   return "iq4_xs";
+        case DType::IQ2_XXS:  return "iq2_xxs";
+        case DType::IQ2_XS:   return "iq2_xs";
+        case DType::IQ2_S:    return "iq2_s";
+        case DType::IQ3_XXS:  return "iq3_xxs";
+        case DType::IQ3_S:    return "iq3_s";
+        case DType::IQ1_S:    return "iq1_s";
+        case DType::IQ1_M:    return "iq1_m";
+        case DType::MXFP4:    return "mxfp4";
     }
     return "unknown";
 }
@@ -50,12 +78,26 @@ inline constexpr std::size_t dtype_block_elements(DType dt) noexcept {
         case DType::FP8_E4M3:
             return 1;
         case DType::Q4_0:
+        case DType::Q4_1:
+        case DType::Q5_0:
+        case DType::Q5_1:
         case DType::Q8_0:
+        case DType::IQ4_NL:
         case DType::MXFP4:
             return 32;
+        case DType::Q2_K:
+        case DType::Q3_K:
         case DType::Q4_K:
         case DType::Q5_K:
         case DType::Q6_K:
+        case DType::IQ4_XS:
+        case DType::IQ2_XXS:
+        case DType::IQ2_XS:
+        case DType::IQ2_S:
+        case DType::IQ3_XXS:
+        case DType::IQ3_S:
+        case DType::IQ1_S:
+        case DType::IQ1_M:
             return 256;
     }
     return 1;
@@ -63,18 +105,32 @@ inline constexpr std::size_t dtype_block_elements(DType dt) noexcept {
 
 inline constexpr std::size_t dtype_block_bytes(DType dt) noexcept {
     switch (dt) {
-        case DType::F32: return 4;
-        case DType::F16: return 2;
-        case DType::BF16: return 2;
-        case DType::I8: return 1;
-        case DType::I32: return 4;
+        case DType::F32:      return 4;
+        case DType::F16:      return 2;
+        case DType::BF16:     return 2;
+        case DType::I8:       return 1;
+        case DType::I32:      return 4;
         case DType::FP8_E4M3: return 1;
-        case DType::Q4_0: return 18;
-        case DType::Q8_0: return 34;
-        case DType::MXFP4: return 17;
-        case DType::Q4_K: return 144;
-        case DType::Q5_K: return 176;
-        case DType::Q6_K: return 210;
+        case DType::Q4_0:     return 18;
+        case DType::Q4_1:     return 20;
+        case DType::Q5_0:     return 22;
+        case DType::Q5_1:     return 24;
+        case DType::Q8_0:     return 34;
+        case DType::IQ4_NL:   return 18;
+        case DType::MXFP4:    return 17;
+        case DType::Q2_K:     return 84;
+        case DType::Q3_K:     return 110;
+        case DType::Q4_K:     return 144;
+        case DType::Q5_K:     return 176;
+        case DType::Q6_K:     return 210;
+        case DType::IQ4_XS:   return 136;
+        case DType::IQ2_XXS:  return 66;
+        case DType::IQ2_XS:   return 74;
+        case DType::IQ2_S:    return 82;
+        case DType::IQ3_XXS:  return 98;
+        case DType::IQ3_S:    return 110;
+        case DType::IQ1_S:    return 50;
+        case DType::IQ1_M:    return 56;
     }
     return 0;
 }
@@ -115,6 +171,24 @@ inline constexpr uint64_t Q5_K     = 1ull << 7;
 inline constexpr uint64_t Q6_K     = 1ull << 8;
 inline constexpr uint64_t Q8_0     = 1ull << 9;
 inline constexpr uint64_t MXFP4    = 1ull << 10;
+inline constexpr uint64_t Q4_1     = 1ull << 11;
+inline constexpr uint64_t Q5_0     = 1ull << 12;
+inline constexpr uint64_t Q5_1     = 1ull << 13;
+inline constexpr uint64_t Q2_K     = 1ull << 14;
+inline constexpr uint64_t Q3_K     = 1ull << 15;
+inline constexpr uint64_t IQ4_NL   = 1ull << 16;
+inline constexpr uint64_t IQ4_XS   = 1ull << 17;
+inline constexpr uint64_t IQ2_XXS  = 1ull << 18;
+inline constexpr uint64_t IQ2_XS   = 1ull << 19;
+inline constexpr uint64_t IQ2_S    = 1ull << 20;
+inline constexpr uint64_t IQ3_XXS  = 1ull << 21;
+inline constexpr uint64_t IQ3_S    = 1ull << 22;
+inline constexpr uint64_t IQ1_S    = 1ull << 23;
+inline constexpr uint64_t IQ1_M    = 1ull << 24;
+
+inline constexpr uint64_t AllGgml =
+    Q4_0 | Q4_1 | Q5_0 | Q5_1 | Q8_0 | Q2_K | Q3_K | Q4_K | Q5_K | Q6_K |
+    IQ4_NL | IQ4_XS | IQ2_XXS | IQ2_XS | IQ2_S | IQ3_XXS | IQ3_S | IQ1_S | IQ1_M;
 } // namespace QuantBit
 
 struct Shape {

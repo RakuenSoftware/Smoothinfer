@@ -135,9 +135,8 @@ public:
         info_.clock_mhz = read_cpu_max_mhz();
         info_.supported_ops = OpBit::CoreM0 | OpBit::MoeRoute;
         info_.supported_quants = QuantBit::F32 | QuantBit::F16 | QuantBit::BF16 |
-                                 QuantBit::FP8_E4M3 | QuantBit::Q4_0 | QuantBit::Q8_0 |
-                                 QuantBit::Q4_K | QuantBit::Q5_K | QuantBit::Q6_K |
-                                 QuantBit::MXFP4 | QuantBit::I8;
+                                 QuantBit::FP8_E4M3 | QuantBit::I8 | QuantBit::MXFP4 |
+                                 QuantBit::AllGgml;
         info_.extra_info = "simd=" + features_.flags_summary +
                            " threads=" + std::to_string(pool_.num_threads());
     }
@@ -196,7 +195,7 @@ public:
             if (!p.trans_b) {
                 return Status::invalid_argument("cpu:0 quantized op_gemm requires trans_b=true");
             }
-            cpu::gemm_quant_f32(pool_, features_.simd,
+            cpu::gemm_quant_f32(pool_, features_,
                                 static_cast<const float*>(a.host_ptr()),
                                 b.host_ptr(),
                                 static_cast<float*>(c.host_ptr()), p);

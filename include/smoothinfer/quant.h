@@ -62,12 +62,23 @@ struct BlockMXFP4 {
 static_assert(sizeof(BlockMXFP4) == 17);
 #pragma pack(pop)
 
+// Activation Q8_1 block (32 signed int8 values + float scale + precomputed half sums)
+// used by AVX-512_VNNI (_mm512_dpbusd_epi32) quantized GEMV decode kernels.
+struct BlockQ8_1 {
+    float d;
+    int32_t sum_q0;  // sum(qs[0..15])
+    int32_t sum_q1;  // sum(qs[16..31])
+    float s;         // d * (sum_q0 + sum_q1)
+    int8_t qs[32];
+};
+
 // Dequantize one row of k elements from dtype into dst[0..k-1].
 // Returns false if dtype is unsupported.
 bool dequantize_row(DType dt, const void* src, float* dst, uint32_t k) noexcept;
 
 // Quantize one row of k F32 elements into packed blocks (for tests / conversion).
 void quantize_row_q8_0(const float* src, void* dst, uint32_t k) noexcept;
+void quantize_row_q8_1(const float* src, BlockQ8_1* dst, uint32_t k) noexcept;
 void quantize_row_q4_0(const float* src, void* dst, uint32_t k) noexcept;
 void quantize_row_q4_k(const float* src, void* dst, uint32_t k) noexcept;
 void quantize_row_q6_k(const float* src, void* dst, uint32_t k) noexcept;
@@ -75,5 +86,8 @@ void quantize_row_mxfp4(const float* src, void* dst, uint32_t k) noexcept;
 
 // Fused dot product: dot(a_f32[0..k-1], dequant(b_row[0..k-1])).
 float vec_dot_quant_f32(DType b_dt, const float* a, const void* b_row, uint32_t k) noexcept;
+
+// AVX-512_VNNI accelerated Q8_1 activation x quantized weight dot product (returns false if dtype unsupported).
+bool vec_dot_q8_1_quant_vnni(DType b_dt, const BlockQ8_1* a_q8, const void* b_row, uint32_t k, float& out) noexcept;
 
 } // namespace si
