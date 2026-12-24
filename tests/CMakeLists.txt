@@ -23,6 +23,7 @@ si_add_test(test_hetero_transformer test_hetero_transformer.cpp)
 si_add_test(test_server_api         test_server_api.cpp)
 si_add_test(test_comm_tp            test_comm_tp.cpp)
 si_add_test(test_npu_hybrid         test_npu_hybrid.cpp)
+si_add_test(test_phase5_runtime     test_phase5_runtime.cpp)
 
 add_test(NAME test_cli_devices
   COMMAND $<TARGET_FILE:smoothinfer> --devices --no-probe

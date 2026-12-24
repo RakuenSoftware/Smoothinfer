@@ -278,6 +278,9 @@ StatusOr<std::unique_ptr<TransformerModel>> TransformerModel::load(
     const uint32_t kv_max = (max_seq_len > 0) ? max_seq_len : std::min<uint32_t>(cfg.max_seq_len, 4096);
     Status st = model->kv_cache_.init(cfg, plan, kv_max);
     if (!st) return st;
+    if (cfg.is_moe()) {
+        model->moe_heat_.init(cfg.num_layers, cfg.num_experts);
+    }
 
     // 1. Token embeddings
     const WeightTensor* emb_wt = find_any(archive, {"token_embd.weight", "model.embed_tokens.weight"});
@@ -490,6 +493,71 @@ void TransformerModel::reset_kv() noexcept {
     const uint64_t shared_w = stats_.npu_dmabuf_shared_weights;
     stats_ = {};
     stats_.npu_dmabuf_shared_weights = shared_w;
+}
+
+void TransformerModel::truncate_kv(uint32_t new_len) noexcept {
+    kv_cache_.truncate(new_len);
+    if (new_len < cached_prefix_tokens_.size()) {
+        cached_prefix_tokens_.resize(new_len);
+    }
+}
+
+Status TransformerModel::swap_moe_experts(uint32_t layer, uint32_t promote_expert,
+                                          uint32_t demote_expert) {
+    if (layer >= layers_.size()) return Status::invalid_argument("layer out of range");
+    auto& lw = layers_[layer];
+    if (promote_expert >= lw.experts.size() || demote_expert >= lw.experts.size() ||
+        promote_expert == demote_expert) {
+        return Status::invalid_argument("invalid expert indices for swap");
+    }
+    auto& ep = lw.experts[promote_expert];
+    auto& ed = lw.experts[demote_expert];
+    Device* fast_dev = ed.device;
+    Device* slow_dev = ep.device;
+    if (!fast_dev || !slow_dev || fast_dev == slow_dev) return Status::ok();
+
+    auto move_weight = [&](WeightBuf& wb, Device& dst_dev) -> Status {
+        if (!wb.buf || wb.device == &dst_dev) return Status::ok();
+        auto nb_or = dst_dev.allocate(wb.buf->size_bytes(), MemDomain::DeviceLocal);
+        if (!nb_or) return nb_or.status();
+        Status st = transfer_buffer(*wb.device, *wb.buf, 0, dst_dev, **nb_or, 0, wb.buf->size_bytes());
+        if (!st) return st;
+        wb.device = &dst_dev;
+        wb.buf = std::move(*nb_or);
+        return Status::ok();
+    };
+
+    Status st;
+    if (!(st = move_weight(ep.gate, *fast_dev))) return st;
+    if (!(st = move_weight(ep.up,   *fast_dev))) return st;
+    if (!(st = move_weight(ep.down, *fast_dev))) return st;
+    ep.device = fast_dev;
+
+    if (!(st = move_weight(ed.gate, *slow_dev))) return st;
+    if (!(st = move_weight(ed.up,   *slow_dev))) return st;
+    if (!(st = move_weight(ed.down, *slow_dev))) return st;
+    ed.device = slow_dev;
+
+    if (layer < plan_.layers.size() && promote_expert < plan_.layers[layer].expert_devices.size()) {
+        plan_.layers[layer].expert_devices[promote_expert] = fast_dev;
+        plan_.layers[layer].expert_devices[demote_expert] = slow_dev;
+    }
+    ++stats_.moe_expert_promotions;
+    return Status::ok();
+}
+
+StatusOr<uint32_t> TransformerModel::promote_hot_experts(Device* fast_device, float hysteresis) {
+    if (!cfg_.is_moe() || !fast_device) return 0u;
+    uint32_t swaps = 0;
+    for (uint32_t l = 0; l < cfg_.num_layers; ++l) {
+        auto rec = moe_heat_.recommend_swap(l, plan_.layers[l].expert_devices, fast_device, hysteresis);
+        if (rec) {
+            Status st = swap_moe_experts(l, rec->promote_expert, rec->demote_expert);
+            if (!st) return st;
+            ++swaps;
+        }
+    }
+    return swaps;
 }
 
 StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk(
@@ -834,6 +902,7 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk(
                 for (uint32_t k = 0; k < K_top; ++k) {
                     const uint32_t eid = scored[k].second;
                     const float eweight = scored[k].first * w_norm;
+                    moe_heat_.record_hit(l, eid, eweight);
                     const auto& ew = lw.experts[eid];
                     Device& edev = *ew.device;
                     Stream& es = edev.default_stream();
@@ -910,6 +979,45 @@ StatusOr<std::vector<float>> TransformerModel::forward(std::span<const int32_t> 
         return st;
     }
     return logits;
+}
+
+StatusOr<std::vector<std::vector<float>>> TransformerModel::forward_logits_batch(
+    std::span<const int32_t> tokens, uint32_t pos_offset) {
+    auto trunk_or = forward_trunk(tokens, pos_offset);
+    if (!trunk_or) return trunk_or.status();
+    Device* cur_dev = trunk_or->first;
+    BufferPtr h_buf = std::move(trunk_or->second);
+
+    const uint32_t seq_q = static_cast<uint32_t>(tokens.size());
+    const uint32_t H = cfg_.hidden_size;
+    const std::size_t all_h_bytes = static_cast<std::size_t>(seq_q) * H * sizeof(float);
+
+    Device& ldev = *plan_.lm_head_device;
+    Stream& ls = ldev.default_stream();
+    auto all_h = *ldev.allocate(all_h_bytes);
+    Status st = transfer_buffer(*cur_dev, *h_buf, 0, ldev, *all_h, 0, all_h_bytes);
+    if (!st) return st;
+
+    auto final_norm = *ldev.allocate(all_h_bytes);
+    if (!(st = ldev.op_rmsnorm(ls, *all_h, *output_norm_.buf, *final_norm,
+                               {.rows = seq_q, .cols = H, .eps = cfg_.rms_norm_eps}))) return st;
+
+    const std::size_t total_logits = static_cast<std::size_t>(seq_q) * cfg_.vocab_size;
+    auto logits_buf = *ldev.allocate(total_logits * sizeof(float));
+    if (!(st = ldev.op_gemm(ls, *final_norm, *lm_head_.buf, *logits_buf,
+                            {.M = seq_q, .N = cfg_.vocab_size, .K = H, .trans_b = true, .b_dtype = lm_head_.dtype}))) return st;
+
+    std::vector<float> flat(total_logits);
+    if (!(st = ldev.copy_from_device(flat.data(), *logits_buf, 0, total_logits * sizeof(float)))) {
+        return st;
+    }
+
+    std::vector<std::vector<float>> out(seq_q, std::vector<float>(cfg_.vocab_size));
+    for (uint32_t t = 0; t < seq_q; ++t) {
+        std::memcpy(out[t].data(), flat.data() + static_cast<std::size_t>(t) * cfg_.vocab_size,
+                    cfg_.vocab_size * sizeof(float));
+    }
+    return out;
 }
 
 StatusOr<std::vector<float>> TransformerModel::forward_prefill_cached(

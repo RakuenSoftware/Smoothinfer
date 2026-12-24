@@ -11,6 +11,7 @@
 #include "model/model_config.h"
 #include "model/tokenizer.h"
 #include "plan/planner.h"
+#include "plan/tuner.h"
 #include "runtime/kv_cache.h"
 #include "runtime/sampler.h"
 #include "smoothinfer/hal.h"
@@ -32,6 +33,7 @@ struct ExecStats {
     uint64_t cross_device_bytes = 0;
     uint64_t all_reduce_collectives = 0;
     uint64_t moe_expert_dispatches = 0;
+    uint64_t moe_expert_promotions = 0;
     uint64_t npu_gemm_dispatches = 0;
     uint64_t npu_dmabuf_shared_weights = 0;
     uint64_t prefix_cache_hits = 0;
@@ -53,13 +55,28 @@ public:
     const PlacementPlan& plan() const noexcept { return plan_; }
     const Tokenizer& tokenizer() const noexcept { return tokenizer_; }
     const PagedKVCache& kv_cache() const noexcept { return kv_cache_; }
+    PagedKVCache& mutable_kv_cache() noexcept { return kv_cache_; }
     const ExecStats& stats() const noexcept { return stats_; }
+    const MoeHeatTracker& moe_heat() const noexcept { return moe_heat_; }
+    MoeHeatTracker& mutable_moe_heat() noexcept { return moe_heat_; }
 
     void reset_kv() noexcept;
+    void truncate_kv(uint32_t new_len) noexcept;
+
+    // Live-migrates an MoE expert pair between their current resident devices (e.g. CPU -> GPU).
+    Status swap_moe_experts(uint32_t layer, uint32_t promote_expert, uint32_t demote_expert);
+
+    // Checks MoeHeatTracker across all MoE layers and promotes hot experts onto fast_device.
+    StatusOr<uint32_t> promote_hot_experts(Device* fast_device, float hysteresis = 1.25f);
 
     // Runs a prefill or decode step for tokens[0..seq_q-1] starting at pos_offset,
     // returning F32 logits[vocab_size] for the last token in the batch.
     StatusOr<std::vector<float>> forward(std::span<const int32_t> tokens, uint32_t pos_offset);
+
+    // Runs a batch forward pass returning F32 logits[seq_q][vocab_size] for EVERY token
+    // in the batch (used by parallel speculative decoding verification).
+    StatusOr<std::vector<std::vector<float>>> forward_logits_batch(
+        std::span<const int32_t> tokens, uint32_t pos_offset);
 
     // Prefix-cached prefill: reuses matching KV prefix blocks and only computes the uncached suffix.
     StatusOr<std::vector<float>> forward_prefill_cached(std::span<const int32_t> prompt_tokens,
@@ -136,6 +153,7 @@ private:
     Tokenizer tokenizer_{};
     PagedKVCache kv_cache_{};
     ExecStats stats_{};
+    MoeHeatTracker moe_heat_{};
     std::vector<int32_t> cached_prefix_tokens_;
 
     WeightBuf token_embd_;

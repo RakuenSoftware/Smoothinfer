@@ -341,7 +341,8 @@ public:
         info_.coherent_host_group_id = info_.unified_memory ? 1u : 0u;
         info_.supported_ops = OpBit::CoreM0 | OpBit::MoeRoute;
         info_.supported_quants = QuantBit::F32 | QuantBit::F16 | QuantBit::BF16 |
-                                 QuantBit::Q8_0 | QuantBit::Q4_0;
+                                 QuantBit::FP8_E4M3 | QuantBit::Q8_0 | QuantBit::Q4_0 |
+                                 QuantBit::Q4_K | QuantBit::Q6_K | QuantBit::MXFP4;
 
         char extra[640];
         std::snprintf(extra, sizeof(extra), "vk=%u.%u.%u driver=%s (%s) dmabuf=%s",
@@ -656,12 +657,16 @@ public:
 
     static uint32_t shader_dtype_code(DType dt) noexcept {
         switch (dt) {
-            case DType::F32:  return 0u;
-            case DType::F16:  return 1u;
-            case DType::BF16: return 2u;
-            case DType::Q8_0: return 3u;
-            case DType::Q4_0: return 4u;
-            default:          return 0xFFFFFFFFu;
+            case DType::F32:      return 0u;
+            case DType::F16:      return 1u;
+            case DType::BF16:     return 2u;
+            case DType::Q8_0:     return 3u;
+            case DType::Q4_0:     return 4u;
+            case DType::Q4_K:     return 5u;
+            case DType::Q6_K:     return 6u;
+            case DType::FP8_E4M3: return 7u;
+            case DType::MXFP4:    return 8u;
+            default:              return 0xFFFFFFFFu;
         }
     }
 
