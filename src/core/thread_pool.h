@@ -38,6 +38,8 @@ private:
     std::atomic<std::size_t> remaining_{0};
     std::atomic<uint32_t> n_sleeping_{0};
     std::size_t current_count_ = 0;
+    std::size_t current_tile_ = 1;
+    std::atomic<std::size_t> next_item_{0};
     const std::function<void(std::size_t, std::size_t)>* current_fn_ = nullptr;
 };
 

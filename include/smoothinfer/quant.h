@@ -90,7 +90,20 @@ float vec_dot_quant_f32(DType b_dt, const float* a, const void* b_row, uint32_t 
 // AVX-512_VNNI accelerated Q8_1 activation x quantized weight dot product (returns false if dtype unsupported).
 bool vec_dot_q8_1_quant_vnni(DType b_dt, const BlockQ8_1* a_q8, const void* b_row, uint32_t k, float& out) noexcept;
 
-// High-bandwidth Q8_1 activation x GGML MXFP4 weight dot product (AVX-512 VNNI / AVX2 maddubs / scalar).
+// High-bandwidth Q8_1 activation x GGML MXFP4 weight dot product (AVX-512 VNNI / AVX-VNNI / AVX2 / scalar).
 float vec_dot_mxfp4_q8_1(const BlockQ8_1* a_q8, const void* b_row, uint32_t k) noexcept;
+
+// 4-row SIMD micro-kernel: computes dot(a_q8, row[0..3]) sharing activation loads & 4-way horizontal SIMD reduce.
+void vec_dot_mxfp4_q8_1_x4(const BlockQ8_1* a_q8,
+                           const void* row0, const void* row1,
+                           const void* row2, const void* row3,
+                           uint32_t k, float out[4]) noexcept;
+
+// Sparse 4-row SIMD micro-kernel: iterates only over non-zero active_blks[0..n_active-1] (zero branches!).
+void vec_dot_mxfp4_q8_1_sparse_x4(const BlockQ8_1* a_q8,
+                                  const uint16_t* active_blks, uint32_t n_active,
+                                  const void* row0, const void* row1,
+                                  const void* row2, const void* row3,
+                                  float out[4]) noexcept;
 
 } // namespace si

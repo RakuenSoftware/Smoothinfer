@@ -57,6 +57,10 @@ void ThreadPool::parallel_for(std::size_t count,
 
     std::lock_guard<std::mutex> call_lock(call_mutex_);
     current_count_ = count;
+    // Dynamic work-stealing tile size: ~4 tiles per thread keeps hybrid P-cores/E-cores
+    // perfectly load-balanced and hides page-fault stalls without atomic contention.
+    current_tile_ = std::max<std::size_t>(1u, count / (participants * 4u));
+    next_item_.store(0, std::memory_order_relaxed);
     current_fn_ = &fn;
     remaining_.store(workers_.size(), std::memory_order_release);
     // seq_cst release pairs with workers' seq_cst n_sleeping_ increment before condvar check.
@@ -66,11 +70,12 @@ void ThreadPool::parallel_for(std::size_t count,
         cv_work_.notify_all();
     }
 
-    // Calling thread executes slice 0.
-    const std::size_t chunk = (count + num_threads_ - 1) / num_threads_;
-    const std::size_t begin = 0;
-    const std::size_t end = std::min(count, chunk);
-    if (begin < end) {
+    // Calling thread steals tiles alongside workers until all items are claimed.
+    const std::size_t tile = current_tile_;
+    while (true) {
+        const std::size_t begin = next_item_.fetch_add(tile, std::memory_order_relaxed);
+        if (begin >= count) break;
+        const std::size_t end = std::min(count, begin + tile);
         fn(begin, end);
     }
 
@@ -85,10 +90,11 @@ void ThreadPool::parallel_for(std::size_t count,
     current_fn_ = nullptr;
 }
 
-void ThreadPool::worker_loop(std::size_t worker_idx) {
+void ThreadPool::worker_loop(std::size_t /*worker_idx*/) {
     uint64_t seen_gen = 0;
     while (true) {
-        // Hybrid spin-then-sleep: ~150 us active spin eliminates futex storms between MoE layers!
+        // Hybrid spin-then-sleep: brief active spin bridges Stage 1 -> Stage 2 barriers
+        // without burning CPU cycles during GPU execution or page faults.
         uint64_t cur_gen = generation_.load(std::memory_order_acquire);
         uint32_t spins = 0;
         while (cur_gen == seen_gen && !stop_.load(std::memory_order_acquire) && spins < 12000u) {
@@ -113,11 +119,12 @@ void ThreadPool::worker_loop(std::size_t worker_idx) {
 
         const auto* fn = current_fn_;
         const std::size_t count = current_count_;
+        const std::size_t tile = current_tile_;
         if (fn && count > 0) {
-            const std::size_t chunk = (count + num_threads_ - 1) / num_threads_;
-            const std::size_t begin = worker_idx * chunk;
-            const std::size_t end = std::min(count, begin + chunk);
-            if (begin < end) {
+            while (true) {
+                const std::size_t begin = next_item_.fetch_add(tile, std::memory_order_relaxed);
+                if (begin >= count) break;
+                const std::size_t end = std::min(count, begin + tile);
                 (*fn)(begin, end);
             }
         }

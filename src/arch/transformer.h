@@ -39,6 +39,9 @@ struct ExecStats {
     uint64_t all_reduce_collectives = 0;
     uint64_t moe_expert_dispatches = 0;
     uint64_t moe_expert_promotions = 0;
+    uint64_t moe_gpu_cache_hits = 0;
+    uint64_t moe_ram_cache_hits = 0;
+    uint64_t moe_nvme_cache_hits = 0;
     uint64_t npu_gemm_dispatches = 0;
     uint64_t npu_dmabuf_shared_weights = 0;
     uint64_t prefix_cache_hits = 0;
@@ -328,15 +331,112 @@ private:
                                const Buffer& mix_w, const Buffer& w_write,
                                const Buffer& y, uint32_t seq_q);
     Status run_relu_clamp_sqr(Device& dev, const Buffer& x, Buffer& y, uint32_t count);
-    void run_host_mxfp4_moe(const LayerWeights& lw, uint32_t layer_idx,
-                            const float* latent_host, const float* router_logits_host,
-                            uint32_t seq_q, uint32_t lat_dim, uint32_t ff_dim,
-                            float* latent_out_host);
+    struct DeviceScratch;
+    Status run_hybrid_mxfp4_moe(Device& fdev, Stream& fs, DeviceScratch& fsc,
+                                const LayerWeights& lw, uint32_t layer_idx,
+                                const Buffer& exp_in_buf, Buffer& exp_out_buf,
+                                const float* latent_host, const float* router_logits_host,
+                                float* host_out_ptr, uint32_t seq_q,
+                                uint32_t lat_dim, uint32_t ff_dim);
+    bool promote_gpu_expert(uint32_t layer_idx, uint32_t eid,
+                            const HostStackedExps& host_up, const HostStackedExps& host_dn);
+    bool cache_ram_expert(uint32_t layer_idx, uint32_t eid,
+                          const uint8_t* src_up, const uint8_t* src_dn);
+    int32_t alloc_ram_slot(uint32_t protected_layer);
 
     struct MergedWeightBackup {
         WeightBuf* target = nullptr;
         BufferPtr orig_buf;
         DType orig_dtype = DType::F32;
+    };
+
+    // Tier 1: Unified Dynamic GPU Hot-Expert VRAM Cache shared across all host-mmap MXFP4 MoE layers.
+    struct GpuExpertCache {
+        struct SlotMeta {
+            uint32_t layer = 0;
+            uint32_t eid = 0;
+            uint8_t clock_ref = 0;
+            bool valid = false;
+        };
+        Device* dev = nullptr;
+        BufferPtr up_buf;       // [capacity, ff_dim, up_row_bytes] MXFP4
+        BufferPtr down_buf;     // [capacity, lat_dim, dn_row_bytes] MXFP4
+        BufferPtr promo_pin_up; // Reusable HostPinned staging for full-speed PCIe DMA
+        BufferPtr promo_pin_dn;
+        uint32_t capacity = 0;
+        uint32_t used = 0;
+        uint32_t clock_hand = 0;
+        uint32_t num_layers = 0;
+        uint32_t num_experts = 0;
+        uint32_t lat_dim = 0;
+        uint32_t ff_dim = 0;
+        std::size_t up_exp_bytes = 0;
+        std::size_t dn_exp_bytes = 0;
+        std::vector<SlotMeta> slots;
+        std::vector<int32_t> slot_map;      // [num_layers * num_experts] -> slot idx or -1
+        std::vector<uint32_t> hit_counts;   // [num_layers * num_experts] -> LFU heat counter (all tiers!)
+        uint64_t total_evictions = 0;
+
+        bool active() const noexcept { return dev != nullptr && capacity > 0 && up_buf && down_buf; }
+        int32_t lookup(uint32_t layer, uint32_t eid) noexcept {
+            const std::size_t key = static_cast<std::size_t>(layer) * num_experts + eid;
+            const int32_t s = slot_map[key];
+            if (s >= 0) {
+                slots[static_cast<std::size_t>(s)].clock_ref = 2u;
+                ++hit_counts[key];
+            }
+            return s;
+        }
+    };
+
+    // Tier 2: Independent read-only Host RAM Expert Cache (warmer experts, lazy slabs up to MemAvailable - headroom).
+    // Strictly backed by immutable Tier 3 (NVMe mmap); zero cross-tier coherency or D2H demotions needed.
+    struct RamExpertCache {
+        struct SlotMeta {
+            uint32_t layer = 0;
+            uint32_t eid = 0;
+            uint8_t clock_ref = 0;
+            bool valid = false;
+        };
+        static constexpr uint32_t kSlotsPerSlab = 64u;
+        uint32_t capacity = 0;
+        uint32_t used = 0;
+        uint32_t clock_hand = 0;
+        uint32_t num_layers = 0;
+        uint32_t num_experts = 0;
+        std::size_t up_exp_bytes = 0;
+        std::size_t dn_exp_bytes = 0;
+        std::vector<std::unique_ptr<uint8_t[]>> up_slabs;
+        std::vector<std::unique_ptr<uint8_t[]>> dn_slabs;
+        std::vector<SlotMeta> slots;
+        std::vector<int32_t> slot_map;     // [num_layers * num_experts] -> ram slot or -1
+        uint64_t total_evictions = 0;
+
+        bool active() const noexcept { return capacity > 0; }
+        int32_t lookup(uint32_t layer, uint32_t eid) noexcept {
+            const int32_t s = slot_map[static_cast<std::size_t>(layer) * num_experts + eid];
+            if (s >= 0) {
+                slots[static_cast<std::size_t>(s)].clock_ref = 2u;
+            }
+            return s;
+        }
+        uint8_t* up_ptr(uint32_t slot) noexcept {
+            return up_slabs[slot / kSlotsPerSlab].get() +
+                   static_cast<std::size_t>(slot % kSlotsPerSlab) * up_exp_bytes;
+        }
+        uint8_t* dn_ptr(uint32_t slot) noexcept {
+            return dn_slabs[slot / kSlotsPerSlab].get() +
+                   static_cast<std::size_t>(slot % kSlotsPerSlab) * dn_exp_bytes;
+        }
+        const uint8_t* up_ptr(uint32_t slot) const noexcept {
+            return up_slabs[slot / kSlotsPerSlab].get() +
+                   static_cast<std::size_t>(slot % kSlotsPerSlab) * up_exp_bytes;
+        }
+        const uint8_t* dn_ptr(uint32_t slot) const noexcept {
+            return dn_slabs[slot / kSlotsPerSlab].get() +
+                   static_cast<std::size_t>(slot % kSlotsPerSlab) * dn_exp_bytes;
+        }
+        bool ensure_slab(uint32_t slot);
     };
 
     // Persistent per-device activation scratch arena (eliminates ~420 allocations/token!).
@@ -351,6 +451,9 @@ private:
         BufferPtr gdn_qkvz, gdn_ba, gdn_out;
         BufferPtr moe_logits, moe_out, shexp_gate, shexp_up, shexp_act, shexp_out, shexp_sg;
         BufferPtr moe_shortcut, moe_latent, moe_latent_out, moe_latent_norm;
+        // Persistent HostPinned staging & GPU cache dispatch buffers for hybrid MXFP4 MoE
+        BufferPtr moe_rl_pin, moe_lat_pin, moe_out_pin;
+        BufferPtr moe_gpu_ids, moe_gpu_w, moe_host_part;
     };
     DeviceScratch& scratch_for(Device& dev) { return scratch_[&dev]; }
     static StatusOr<BufferPtr> ensure_scratch(Device& dev, BufferPtr& slot, std::size_t bytes);
@@ -368,6 +471,17 @@ private:
     std::vector<MergedWeightBackup> merged_lora_backups_;
     std::vector<std::shared_ptr<ControlVector>> cvecs_;
     std::unordered_map<Device*, DeviceScratch> scratch_;
+    GpuExpertCache gpu_exp_cache_{};
+    RamExpertCache ram_exp_cache_{};
+
+    // Optional fine-grained MoE timing breakdown (enabled only when SI_PROFILE_MOE=1)
+    bool profile_moe_ = false;
+    double prof_d2h_ms_ = 0.0;
+    double prof_gpu_ms_ = 0.0;
+    double prof_cpu_ms_ = 0.0;
+    double prof_comb_ms_ = 0.0;
+    double prof_vpromo_ms_ = 0.0;
+    double prof_rcache_ms_ = 0.0;
 
     // Owned host storage for Qwen4 PLE n-gram table (offloaded to RAM, 0 MiB VRAM!) & optional host token_embd.
     std::vector<MmapFile> host_mmaps_;
