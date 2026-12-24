@@ -19,6 +19,11 @@ struct PlacementOptions {
     // When true and >= 2 compute devices are available, use Weighted Heterogeneous Tensor
     // Parallelism (Hetero-TP) splitting KV heads & FFN width proportionally across devices.
     bool enable_hetero_tp = false;
+    // When true and a GEMM-capable NPU shares a coherent DMA-BUF host group with a GPU,
+    // offload compute-bound prefill GEMMs (M >= npu_prefill_thresh) to the NPU while
+    // keeping attention, KV cache, and low-batch decode on the GPU with zero-copy weights.
+    bool enable_npu_hybrid = false;
+    uint32_t npu_prefill_thresh = 4;
     // When true, preserve candidate device order instead of auto-sorting by speed/kind.
     bool preserve_device_order = false;
 };
@@ -37,8 +42,10 @@ struct LayerPlacement {
     uint32_t layer_index = 0;
     Device* attn_device = nullptr;
     Device* ffn_device = nullptr;
-    std::vector<Device*> expert_devices;  // Size == num_experts for MoE layers
-    std::vector<TPShard> tp_shards;       // Non-empty when Weighted Hetero-TP is active (>1 shard)
+    Device* prefill_gemm_device = nullptr;  // Optional NPU co-processor for prefill GEMMs
+    uint32_t npu_prefill_thresh = 4;
+    std::vector<Device*> expert_devices;    // Size == num_experts for MoE layers
+    std::vector<TPShard> tp_shards;         // Non-empty when Weighted Hetero-TP is active (>1 shard)
 };
 
 struct PlacementPlan {

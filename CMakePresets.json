@@ -12,7 +12,33 @@
         "SI_WITH_VULKAN": "AUTO",
         "SI_WITH_XDNA": "AUTO",
         "SI_WITH_CUDA": "AUTO",
+        "SI_WITH_HIP": "AUTO",
+        "SI_WITH_XPU": "AUTO",
+        "SI_WITH_INTEL_NPU": "AUTO",
         "SI_BUILD_TESTS": "ON"
+      }
+    },
+    {
+      "name": "hip-mi50-7900xtx",
+      "displayName": "Release with AMD HIP for mixed-ISA MI50 (gfx906) + RX 7900 XTX (gfx1100)",
+      "inherits": "default",
+      "binaryDir": "${sourceDir}/build-hip",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "SI_WITH_HIP": "ON",
+        "SI_HIP_TARGETS": "gfx906;gfx1100;gfx1103"
+      }
+    },
+    {
+      "name": "xpu-intel",
+      "displayName": "Release with Intel oneAPI SYCL/XPU (icpx) + Intel NPU + Vulkan",
+      "inherits": "default",
+      "binaryDir": "${sourceDir}/build-xpu",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_CXX_COMPILER": "icpx",
+        "SI_WITH_XPU": "ON",
+        "SI_WITH_INTEL_NPU": "AUTO"
       }
     },
     {
@@ -55,13 +81,18 @@
         "SI_ASAN": "ON",
         "SI_WITH_VULKAN": "OFF",
         "SI_WITH_XDNA": "OFF",
-        "SI_WITH_CUDA": "OFF"
+        "SI_WITH_CUDA": "OFF",
+        "SI_WITH_HIP": "OFF",
+        "SI_WITH_XPU": "OFF",
+        "SI_WITH_INTEL_NPU": "OFF"
       }
     }
   ],
   "buildPresets": [
     { "name": "default", "configurePreset": "default" },
     { "name": "cuda-blackwell", "configurePreset": "cuda-blackwell" },
+    { "name": "hip-mi50-7900xtx", "configurePreset": "hip-mi50-7900xtx" },
+    { "name": "xpu-intel", "configurePreset": "xpu-intel" },
     { "name": "debug", "configurePreset": "debug" },
     { "name": "release", "configurePreset": "release" },
     { "name": "asan", "configurePreset": "asan" }

@@ -63,7 +63,7 @@ StatusOr<WeightBuf> upload_raw_slice(Device& dev, DType src_dt, const void* src_
         if (!buf_or) return buf_or.status();
         Status st = dev.copy_to_device(**buf_or, 0, tmp.data(), tmp.size() * sizeof(float));
         if (!st) return st;
-        return WeightBuf{.device = &dev, .buf = std::move(*buf_or), .dtype = DType::F32};
+        return WeightBuf{.device = &dev, .buf = std::move(*buf_or), .dtype = DType::F32, .npu_device = nullptr, .npu_buf = nullptr};
     }
 
     // Keep native compressed/quantized format if target device supports it natively!
@@ -74,7 +74,7 @@ StatusOr<WeightBuf> upload_raw_slice(Device& dev, DType src_dt, const void* src_
         if (!buf_or) return buf_or.status();
         Status st = dev.copy_to_device(**buf_or, 0, src_data, nbytes);
         if (!st) return st;
-        return WeightBuf{.device = &dev, .buf = std::move(*buf_or), .dtype = src_dt};
+        return WeightBuf{.device = &dev, .buf = std::move(*buf_or), .dtype = src_dt, .npu_device = nullptr, .npu_buf = nullptr};
     }
 
     // Fallback: dequantize row-by-row into F16 (if supported) or F32 for devices without native K-quant shaders.
@@ -97,7 +97,7 @@ StatusOr<WeightBuf> upload_raw_slice(Device& dev, DType src_dt, const void* src_
         if (!buf_or) return buf_or.status();
         Status st = dev.copy_to_device(**buf_or, 0, out_f16.data(), out_f16.size() * sizeof(uint16_t));
         if (!st) return st;
-        return WeightBuf{.device = &dev, .buf = std::move(*buf_or), .dtype = DType::F16};
+        return WeightBuf{.device = &dev, .buf = std::move(*buf_or), .dtype = DType::F16, .npu_device = nullptr, .npu_buf = nullptr};
     } else {
         std::vector<float> out_f32(static_cast<std::size_t>(numel));
         for (uint64_t r = 0; r < rows; ++r) {
@@ -110,7 +110,7 @@ StatusOr<WeightBuf> upload_raw_slice(Device& dev, DType src_dt, const void* src_
         if (!buf_or) return buf_or.status();
         Status st = dev.copy_to_device(**buf_or, 0, out_f32.data(), out_f32.size() * sizeof(float));
         if (!st) return st;
-        return WeightBuf{.device = &dev, .buf = std::move(*buf_or), .dtype = DType::F32};
+        return WeightBuf{.device = &dev, .buf = std::move(*buf_or), .dtype = DType::F32, .npu_device = nullptr, .npu_buf = nullptr};
     }
 }
 
@@ -178,6 +178,50 @@ StatusOr<WeightBuf> upload_col_slice(Device& dev, const WeightTensor& wt,
     return upload_raw_slice(dev, DType::F32, sliced.data(), rows, col_count, false);
 }
 
+StatusOr<WeightBuf> upload_tensor_with_npu_dmabuf(Device& gpu_dev, Device* npu_dev,
+                                                  const WeightTensor& wt,
+                                                  uint64_t& shared_counter) {
+    if (!npu_dev || npu_dev == &gpu_dev) {
+        return upload_tensor(gpu_dev, wt, false);
+    }
+
+    // Allocate the weight ONCE on the NPU as AMDXDNA_BO_SHMEM DMA-BUF, then zero-copy import
+    // onto the GPU (e.g. Radeon 780M Vulkan) so both accelerators read the exact same DDR5 pages!
+    const bool native_ok =
+        ((gpu_dev.info().supported_quants & dtype_to_quant_bit(wt.dtype)) != 0) &&
+        ((npu_dev->info().supported_quants & dtype_to_quant_bit(wt.dtype)) != 0);
+
+    if (native_ok && npu_dev->info().supports_dmabuf && gpu_dev.info().supports_dmabuf) {
+        auto npu_bo_or = npu_dev->allocate(wt.nbytes, MemDomain::DmaBuf);
+        if (npu_bo_or) {
+            Status st = npu_dev->copy_to_device(**npu_bo_or, 0, wt.data, wt.nbytes);
+            if (st) {
+                auto gpu_imp = TransferEngine::share_dmabuf(**npu_bo_or, gpu_dev);
+                if (gpu_imp) {
+                    ++shared_counter;
+                    return WeightBuf{
+                        .device = &gpu_dev,
+                        .buf = std::move(*gpu_imp),
+                        .dtype = wt.dtype,
+                        .npu_device = npu_dev,
+                        .npu_buf = std::move(*npu_bo_or),
+                    };
+                }
+            }
+        }
+    }
+
+    // Fallback if DMA-BUF import is unavailable on this driver: upload separate handles.
+    auto gpu_w = upload_tensor(gpu_dev, wt, false);
+    if (!gpu_w) return gpu_w;
+    auto npu_w = upload_tensor(*npu_dev, wt, false);
+    if (npu_w) {
+        gpu_w->npu_device = npu_dev;
+        gpu_w->npu_buf = std::move(npu_w->buf);
+    }
+    return gpu_w;
+}
+
 } // namespace
 
 Status TransformerModel::transfer_buffer(Device& src_dev, const Buffer& src, std::size_t src_off,
@@ -188,6 +232,30 @@ Status TransformerModel::transfer_buffer(Device& src_dev, const Buffer& src, std
         stats_.cross_device_bytes += bytes;
     }
     return TransferEngine::copy(src_dev, src, src_off, dst_dev, dst, dst_off, bytes);
+}
+
+Status TransformerModel::run_linear(Device& gpu_dev, Device* npu_dev, uint32_t npu_thresh,
+                                    const Buffer& a, const WeightBuf& w, Buffer& c,
+                                    uint32_t M, uint32_t N, uint32_t K) {
+    if (npu_dev && w.npu_buf && M >= npu_thresh) {
+        // Hybrid NPU-Prefill path: stage activation into NPU SHMEM/DMA-BUF (zero-copy memcpy on UMA),
+        // execute tiled GEMM on NPU, and hand result back to GPU!
+        const std::size_t a_bytes = static_cast<std::size_t>(M) * K * sizeof(float);
+        const std::size_t c_bytes = static_cast<std::size_t>(M) * N * sizeof(float);
+        auto npu_a = npu_dev->allocate(a_bytes, MemDomain::DmaBuf);
+        auto npu_c = npu_dev->allocate(c_bytes, MemDomain::DmaBuf);
+        if (npu_a && npu_c) {
+            Status st = transfer_buffer(gpu_dev, a, 0, *npu_dev, **npu_a, 0, a_bytes);
+            if (!st) return st;
+            st = npu_dev->op_gemm(npu_dev->default_stream(), **npu_a, *w.npu_buf, **npu_c,
+                                  {.M = M, .N = N, .K = K, .trans_b = true, .b_dtype = w.dtype});
+            if (!st) return st;
+            ++stats_.npu_gemm_dispatches;
+            return transfer_buffer(*npu_dev, **npu_c, 0, gpu_dev, c, 0, c_bytes);
+        }
+    }
+    return gpu_dev.op_gemm(gpu_dev.default_stream(), a, *w.buf, c,
+                           {.M = M, .N = N, .K = K, .trans_b = true, .b_dtype = w.dtype});
 }
 
 StatusOr<std::unique_ptr<TransformerModel>> TransformerModel::load(
@@ -249,6 +317,8 @@ StatusOr<std::unique_ptr<TransformerModel>> TransformerModel::load(
         auto& lw = model->layers_[l];
         lw.attn_dev = lp.attn_device;
         lw.ffn_dev = lp.ffn_device;
+        lw.prefill_npu_dev = lp.prefill_gemm_device;
+        lw.npu_prefill_thresh = lp.npu_prefill_thresh;
 
         const std::string g_pre = "blk." + std::to_string(l) + ".";
         const std::string h_pre = "model.layers." + std::to_string(l) + ".";
@@ -332,11 +402,26 @@ StatusOr<std::unique_ptr<TransformerModel>> TransformerModel::load(
             continue;
         }
 
+        auto load_linear = [&](Device& dev, Device* npu_dev,
+                               std::initializer_list<std::string> names,
+                               WeightBuf& dst) -> Status {
+            const WeightTensor* wt = find_any(archive, names);
+            if (!wt) {
+                return Status::not_found("Missing tensor for layer " + std::to_string(l) +
+                                         " (e.g. " + *names.begin() + ")");
+            }
+            auto up = upload_tensor_with_npu_dmabuf(dev, npu_dev, *wt,
+                                                    model->stats_.npu_dmabuf_shared_weights);
+            if (!up) return up.status();
+            dst = std::move(*up);
+            return Status::ok();
+        };
+
         if (!(st = load_req(*lw.attn_dev, {g_pre + "attn_norm.weight", h_pre + "input_layernorm.weight"}, true, lw.attn_norm))) return st;
-        if (!(st = load_req(*lw.attn_dev, {g_pre + "attn_q.weight", h_pre + "self_attn.q_proj.weight"}, false, lw.wq))) return st;
-        if (!(st = load_req(*lw.attn_dev, {g_pre + "attn_k.weight", h_pre + "self_attn.k_proj.weight"}, false, lw.wk))) return st;
-        if (!(st = load_req(*lw.attn_dev, {g_pre + "attn_v.weight", h_pre + "self_attn.v_proj.weight"}, false, lw.wv))) return st;
-        if (!(st = load_req(*lw.attn_dev, {g_pre + "attn_output.weight", h_pre + "self_attn.o_proj.weight"}, false, lw.wo))) return st;
+        if (!(st = load_linear(*lw.attn_dev, lw.prefill_npu_dev, {g_pre + "attn_q.weight", h_pre + "self_attn.q_proj.weight"}, lw.wq))) return st;
+        if (!(st = load_linear(*lw.attn_dev, lw.prefill_npu_dev, {g_pre + "attn_k.weight", h_pre + "self_attn.k_proj.weight"}, lw.wk))) return st;
+        if (!(st = load_linear(*lw.attn_dev, lw.prefill_npu_dev, {g_pre + "attn_v.weight", h_pre + "self_attn.v_proj.weight"}, lw.wv))) return st;
+        if (!(st = load_linear(*lw.attn_dev, lw.prefill_npu_dev, {g_pre + "attn_output.weight", h_pre + "self_attn.o_proj.weight"}, lw.wo))) return st;
 
         if (!(st = load_opt(*lw.attn_dev, {g_pre + "attn_q.bias", h_pre + "self_attn.q_proj.bias"}, true, lw.bq))) return st;
         if (!(st = load_opt(*lw.attn_dev, {g_pre + "attn_k.bias", h_pre + "self_attn.k_proj.bias"}, true, lw.bk))) return st;
@@ -347,9 +432,9 @@ StatusOr<std::unique_ptr<TransformerModel>> TransformerModel::load(
         if (!(st = load_req(*lw.ffn_dev, {g_pre + "ffn_norm.weight", h_pre + "post_attention_layernorm.weight"}, true, lw.ffn_norm))) return st;
 
         if (!cfg.is_moe()) {
-            if (!(st = load_req(*lw.ffn_dev, {g_pre + "ffn_gate.weight", h_pre + "mlp.gate_proj.weight"}, false, lw.ffn_gate))) return st;
-            if (!(st = load_req(*lw.ffn_dev, {g_pre + "ffn_up.weight", h_pre + "mlp.up_proj.weight"}, false, lw.ffn_up))) return st;
-            if (!(st = load_req(*lw.ffn_dev, {g_pre + "ffn_down.weight", h_pre + "mlp.down_proj.weight"}, false, lw.ffn_down))) return st;
+            if (!(st = load_linear(*lw.ffn_dev, lw.prefill_npu_dev, {g_pre + "ffn_gate.weight", h_pre + "mlp.gate_proj.weight"}, lw.ffn_gate))) return st;
+            if (!(st = load_linear(*lw.ffn_dev, lw.prefill_npu_dev, {g_pre + "ffn_up.weight", h_pre + "mlp.up_proj.weight"}, lw.ffn_up))) return st;
+            if (!(st = load_linear(*lw.ffn_dev, lw.prefill_npu_dev, {g_pre + "ffn_down.weight", h_pre + "mlp.down_proj.weight"}, lw.ffn_down))) return st;
         } else {
             if (!(st = load_req(*lw.ffn_dev, {g_pre + "ffn_gate_inp.weight", h_pre + "mlp.gate.weight"}, false, lw.moe_router))) return st;
 
@@ -402,7 +487,9 @@ StatusOr<std::unique_ptr<TransformerModel>> TransformerModel::load(
 void TransformerModel::reset_kv() noexcept {
     kv_cache_.reset();
     cached_prefix_tokens_.clear();
+    const uint64_t shared_w = stats_.npu_dmabuf_shared_weights;
     stats_ = {};
+    stats_.npu_dmabuf_shared_weights = shared_w;
 }
 
 StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk(
@@ -623,12 +710,9 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk(
         if (!(st = adev.op_rmsnorm(as, *h_buf, *lw.attn_norm.buf, *norm_buf,
                                    {.rows = seq_q, .cols = H, .eps = cfg_.rms_norm_eps}))) return st;
 
-        if (!(st = adev.op_gemm(as, *norm_buf, *lw.wq.buf, *q_buf,
-                                {.M = seq_q, .N = Q_dim, .K = H, .trans_b = true, .b_dtype = lw.wq.dtype}))) return st;
-        if (!(st = adev.op_gemm(as, *norm_buf, *lw.wk.buf, *k_buf,
-                                {.M = seq_q, .N = KV_dim, .K = H, .trans_b = true, .b_dtype = lw.wk.dtype}))) return st;
-        if (!(st = adev.op_gemm(as, *norm_buf, *lw.wv.buf, *v_buf,
-                                {.M = seq_q, .N = KV_dim, .K = H, .trans_b = true, .b_dtype = lw.wv.dtype}))) return st;
+        if (!(st = run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, *norm_buf, lw.wq, *q_buf, seq_q, Q_dim, H))) return st;
+        if (!(st = run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, *norm_buf, lw.wk, *k_buf, seq_q, KV_dim, H))) return st;
+        if (!(st = run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, *norm_buf, lw.wv, *v_buf, seq_q, KV_dim, H))) return st;
 
         if (lw.bq.buf) {
             if (!(st = adev.op_bias_add(as, *lw.bq.buf, *q_buf, {.rows = seq_q, .cols = Q_dim}))) return st;
@@ -670,8 +754,7 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk(
                                       .head_dim = cfg_.head_dim, .pos_offset = pos_offset,
                                       .scale = 0.0f, .causal = true}))) return st;
 
-        if (!(st = adev.op_gemm(as, *attn_out, *lw.wo.buf, *proj_out,
-                                {.M = seq_q, .N = H, .K = Q_dim, .trans_b = true, .b_dtype = lw.wo.dtype}))) return st;
+        if (!(st = run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, *attn_out, lw.wo, *proj_out, seq_q, H, Q_dim))) return st;
 
         // Residual add: h = h + proj_out
         auto h_after_attn = *adev.allocate(h_bytes);
@@ -702,13 +785,10 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk(
             auto act_buf = *fdev.allocate(ff_bytes);
             auto down_buf = *fdev.allocate(h_bytes);
 
-            if (!(st = fdev.op_gemm(fs, *ffn_norm_out, *lw.ffn_gate.buf, *gate_buf,
-                                    {.M = seq_q, .N = FF, .K = H, .trans_b = true, .b_dtype = lw.ffn_gate.dtype}))) return st;
-            if (!(st = fdev.op_gemm(fs, *ffn_norm_out, *lw.ffn_up.buf, *up_buf,
-                                    {.M = seq_q, .N = FF, .K = H, .trans_b = true, .b_dtype = lw.ffn_up.dtype}))) return st;
+            if (!(st = run_linear(fdev, lw.prefill_npu_dev, lw.npu_prefill_thresh, *ffn_norm_out, lw.ffn_gate, *gate_buf, seq_q, FF, H))) return st;
+            if (!(st = run_linear(fdev, lw.prefill_npu_dev, lw.npu_prefill_thresh, *ffn_norm_out, lw.ffn_up, *up_buf, seq_q, FF, H))) return st;
             if (!(st = fdev.op_silu_mul(fs, *gate_buf, *up_buf, *act_buf, {.count = seq_q * FF}))) return st;
-            if (!(st = fdev.op_gemm(fs, *act_buf, *lw.ffn_down.buf, *down_buf,
-                                    {.M = seq_q, .N = H, .K = FF, .trans_b = true, .b_dtype = lw.ffn_down.dtype}))) return st;
+            if (!(st = run_linear(fdev, lw.prefill_npu_dev, lw.npu_prefill_thresh, *act_buf, lw.ffn_down, *down_buf, seq_q, H, FF))) return st;
 
             auto h_next = *fdev.allocate(h_bytes);
             if (!(st = fdev.op_add(fs, *h_buf, *down_buf, *h_next, {.count = seq_q * H}))) return st;

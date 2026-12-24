@@ -80,6 +80,8 @@ void print_usage() {
         << "  --devices-use <list>  Comma-separated device IDs (e.g. vulkan:0,cpu:0)\n"
         << "  --split <ratios>      Comma-separated split ratios (e.g. 0.6,0.4)\n"
         << "  --tp                  Use Weighted Heterogeneous Tensor Parallelism (Hetero-TP)\n"
+        << "  --npu-hybrid          Offload prefill GEMMs to coherent NPU via zero-copy DMA-BUF\n"
+        << "  --npu-prefill-thresh  Minimum prompt batch M for NPU prefill offload (default: 4)\n"
         << "  --temp <float>        Sampling temperature (0.0 = greedy, default: 0.0)\n"
         << "  --top-k <N>           Top-k sampling cutoff (default: 40)\n"
         << "  --top-p <float>       Nucleus top-p cutoff (default: 0.95)\n"
@@ -178,7 +180,9 @@ void print_devices_table(const si::DeviceRegistry& reg, bool probed) {
         }
 
         std::ostringstream comp_ss;
-        if (d.tflops_f32 > 0.0) {
+        if (d.kind == si::DeviceKind::Npu && d.tflops_int8 > 0.0) {
+            comp_ss << std::fixed << std::setprecision(1) << d.tflops_int8 << " TOPS";
+        } else if (d.tflops_f32 > 0.0) {
             comp_ss << std::fixed << std::setprecision(2) << d.tflops_f32 << " TF32";
         } else if (d.tflops_int8 > 0.0) {
             comp_ss << std::fixed << std::setprecision(1) << d.tflops_int8 << " TOPS";
@@ -263,6 +267,8 @@ int main(int argc, char** argv) {
     std::string devices_use_csv;
     std::string split_csv_str;
     bool enable_hetero_tp = false;
+    bool enable_npu_hybrid = false;
+    uint32_t npu_prefill_thresh = 4;
     uint32_t max_tokens = 64;
     uint32_t max_seq_len = 2048;
     si::SamplerConfig sampler_cfg{};
@@ -317,6 +323,10 @@ int main(int argc, char** argv) {
             split_csv_str = argv[++i];
         } else if (arg == "--tp") {
             enable_hetero_tp = true;
+        } else if (arg == "--npu-hybrid") {
+            enable_npu_hybrid = true;
+        } else if (arg == "--npu-prefill-thresh" && i + 1 < argc) {
+            npu_prefill_thresh = static_cast<uint32_t>(std::stoul(argv[++i]));
         } else if (arg == "--max-tokens" && i + 1 < argc) {
             max_tokens = static_cast<uint32_t>(std::stoul(argv[++i]));
         } else if (arg == "--max-seq-len" && i + 1 < argc) {
@@ -384,6 +394,8 @@ int main(int argc, char** argv) {
             }
         }
         popts.enable_hetero_tp = enable_hetero_tp;
+        popts.enable_npu_hybrid = enable_npu_hybrid;
+        popts.npu_prefill_thresh = npu_prefill_thresh;
         return true;
     };
 
