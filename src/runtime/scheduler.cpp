@@ -4,9 +4,14 @@
 
 #include "core/log.h"
 #include "core/timer.h"
+#include "runtime/batch_scheduler.h"
 #include "runtime/speculative.h"
 
 namespace si {
+
+FleetScheduler::ModelSlot::~ModelSlot() = default;
+
+FleetScheduler::FleetScheduler(FleetSchedulerConfig cfg) : cfg_(cfg) {}
 
 FleetScheduler::~FleetScheduler() { shutdown(); }
 
@@ -25,6 +30,28 @@ Status FleetScheduler::add_model(std::string model_id, std::string role,
     slot->draft_model = std::move(draft_model);
     slot->draft_k = std::max<uint32_t>(1u, draft_k);
 
+    if (slot->model->tokenizer().valid()) {
+        slot->vocab_index = std::make_shared<VocabIndex>(
+            slot->model->tokenizer(), slot->model->config().vocab_size);
+    }
+
+    if (slot->role == "chat") {
+        slot->session_cache = std::make_unique<SessionCache>(std::max<uint32_t>(1u, cfg_.max_kv_slots));
+        slot->last_session_stats = slot->session_cache->stats(*slot->model);
+        if (cfg_.max_batch_size > 1u && !slot->draft_model) {
+            ContinuousBatchConfig bcfg;
+            bcfg.max_batch_size = cfg_.max_batch_size;
+            bcfg.prefill_chunk_size = cfg_.prefill_chunk_size;
+            slot->batch_scheduler = std::make_unique<ContinuousBatchScheduler>(*slot->model, bcfg);
+            Status bst = slot->batch_scheduler->start();
+            if (!bst) {
+                SI_LOG_WARN("ContinuousBatchScheduler failed to start for '%s' (%s); falling back to SessionCache",
+                            slot->id.c_str(), bst.to_string().c_str());
+                slot->batch_scheduler.reset();
+            }
+        }
+    }
+
     ModelSlot* raw = slot.get();
     {
         std::lock_guard<std::mutex> lock(fleet_mu_);
@@ -37,8 +64,10 @@ Status FleetScheduler::add_model(std::string model_id, std::string role,
         slots_.push_back(std::move(slot));
     }
 
-    SI_LOG_INFO("FleetScheduler registered model '%s' (role=%s, devices=%zu)",
-                raw->id.c_str(), raw->role.c_str(), raw->model->plan().active_devices.size());
+    SI_LOG_INFO("FleetScheduler registered model '%s' (role=%s, devices=%zu, kv_slots=%u, batch=%u)",
+                raw->id.c_str(), raw->role.c_str(), raw->model->plan().active_devices.size(),
+                raw->session_cache ? cfg_.max_kv_slots : 1u,
+                raw->batch_scheduler ? cfg_.max_batch_size : 1u);
     return Status::ok();
 }
 
@@ -49,6 +78,9 @@ void FleetScheduler::shutdown() {
         to_stop = std::move(slots_);
     }
     for (auto& slot : to_stop) {
+        if (slot->batch_scheduler) {
+            slot->batch_scheduler->shutdown();
+        }
         {
             std::lock_guard<std::mutex> lock(slot->mu);
             slot->stop = true;
@@ -79,6 +111,9 @@ std::vector<FleetModelInfo> FleetScheduler::list_models() const {
         info.vocab_size = cfg.vocab_size;
         info.is_moe = cfg.is_moe();
         info.has_speculative_draft = (s->draft_model != nullptr);
+        info.has_recurrent_state = s->model->has_recurrent_state();
+        info.max_seq_len = s->model->kv_cache().max_seq_len();
+        info.max_kv_slots = s->session_cache ? cfg_.max_kv_slots : 1u;
         info.cross_device_cuts = plan.cross_device_cuts;
         for (const Device* d : plan.active_devices) {
             info.devices.push_back(d->info().id);
@@ -102,6 +137,24 @@ ModelTemplateInfo FleetScheduler::model_template_info(const std::string& request
     return info;
 }
 
+std::shared_ptr<const VocabIndex> FleetScheduler::model_vocab_index(const std::string& requested_id) const {
+    ModelSlot* slot = resolve_slot(requested_id, "chat");
+    return slot ? slot->vocab_index : nullptr;
+}
+
+StatusOr<std::pair<std::vector<int32_t>, uint32_t>> FleetScheduler::tokenize_for_model(
+    const std::string& requested_id, const std::string& text) const {
+    ModelSlot* slot = resolve_slot(requested_id, "chat");
+    if (!slot || !slot->model) {
+        return Status::not_found("No chat model loaded");
+    }
+    std::vector<int32_t> ids;
+    if (slot->model->tokenizer().valid()) {
+        ids = slot->model->tokenizer().encode(text, true);
+    }
+    return std::make_pair(std::move(ids), slot->model->kv_cache().max_seq_len());
+}
+
 FleetScheduler::ModelSlot* FleetScheduler::resolve_slot(
     const std::string& requested_id, const std::string& preferred_role) const {
     std::lock_guard<std::mutex> lock(fleet_mu_);
@@ -123,8 +176,26 @@ StatusOr<GenerationResult> FleetScheduler::run_generation(GenerationRequest req)
         return Status::not_found("No model loaded in Smoothinfer fleet");
     }
 
+    // Continuous batching fast path when enabled (--max-batch-size > 1) and no pinned session_id
+    // requires persistent multi-turn SessionCache retention.
+    if (slot->batch_scheduler && req.session_id.empty()) {
+        requests_total_.fetch_add(1, std::memory_order_relaxed);
+        requests_active_.fetch_add(1, std::memory_order_relaxed);
+        req.model_id = slot->id;
+        auto res_or = slot->batch_scheduler->run_generation(std::move(req));
+        requests_active_.fetch_sub(1, std::memory_order_relaxed);
+        if (res_or) {
+            prompt_tokens_total_.fetch_add(res_or->prompt_tokens, std::memory_order_relaxed);
+            generated_tokens_total_.fetch_add(res_or->completion_tokens, std::memory_order_relaxed);
+            std::lock_guard<std::mutex> lock(ttft_mu_);
+            ttft_ms_sum_ += res_or->ttft_ms;
+            ++ttft_ms_count_;
+        }
+        return res_or;
+    }
+
     auto task = std::make_unique<PendingTask>();
-    task->is_embedding = false;
+    task->kind = TaskKind::Generation;
     task->gen_req = std::move(req);
     auto fut = task->gen_promise.get_future();
 
@@ -144,7 +215,7 @@ StatusOr<EmbeddingResult> FleetScheduler::run_embedding(EmbeddingRequest req) {
     }
 
     auto task = std::make_unique<PendingTask>();
-    task->is_embedding = true;
+    task->kind = TaskKind::Embedding;
     task->emb_req = std::move(req);
     auto fut = task->emb_promise.get_future();
 
@@ -155,6 +226,92 @@ StatusOr<EmbeddingResult> FleetScheduler::run_embedding(EmbeddingRequest req) {
     }
     slot->cv.notify_one();
     return fut.get();
+}
+
+StatusOr<SessionSlotInfo> FleetScheduler::prepare_native_bank(const std::string& model_id,
+                                                              const std::string& bank_id,
+                                                              const std::string& revision,
+                                                              const std::string& bank_text,
+                                                              bool pin_qsa,
+                                                              uint8_t bank_slot,
+                                                              const std::string& parent_bank_id) {
+    ModelSlot* slot = resolve_slot(model_id, "chat");
+    if (!slot || !slot->session_cache) {
+        return Status::not_found("No chat model loaded for /v1/native/banks");
+    }
+
+    auto task = std::make_unique<PendingTask>();
+    task->kind = TaskKind::Warmup;
+    task->session_id = bank_id;
+    task->parent_bank_id = parent_bank_id;
+    task->revision = revision;
+    task->prefix_text = bank_text;
+    task->bank_slot = bank_slot;
+    task->pin_flag = true;
+    task->pin_qsa = pin_qsa;
+    auto fut = task->warmup_promise.get_future();
+
+    {
+        std::lock_guard<std::mutex> lock(slot->mu);
+        if (slot->stop) return Status::internal("Model scheduler is shutting down");
+        slot->queue.push_back(std::move(task));
+    }
+    slot->cv.notify_one();
+    return fut.get();
+}
+
+StatusOr<bool> FleetScheduler::delete_native_bank(const std::string& model_id,
+                                                  const std::string& bank_id) {
+    ModelSlot* slot = resolve_slot(model_id, "chat");
+    if (!slot || !slot->session_cache) {
+        return Status::not_found("No chat model loaded");
+    }
+
+    auto task = std::make_unique<PendingTask>();
+    task->kind = TaskKind::EvictSession;
+    task->session_id = bank_id;
+    auto fut = task->bool_promise.get_future();
+
+    {
+        std::lock_guard<std::mutex> lock(slot->mu);
+        if (slot->stop) return Status::internal("Model scheduler is shutting down");
+        slot->queue.push_back(std::move(task));
+    }
+    slot->cv.notify_one();
+    return fut.get();
+}
+
+std::vector<std::pair<std::string, SessionSlotInfo>> FleetScheduler::list_native_banks(
+    const std::string& model_id_filter) const {
+    std::lock_guard<std::mutex> lock(fleet_mu_);
+    std::vector<std::pair<std::string, SessionSlotInfo>> out;
+    for (const auto& s : slots_) {
+        if (!s->session_cache) continue;
+        if (!model_id_filter.empty() && s->id != model_id_filter) continue;
+        std::lock_guard<std::mutex> slock(s->mu);
+        for (const auto& sl : s->last_session_stats.slots) {
+            if (sl.pinned && !sl.session_id.empty()) {
+                out.emplace_back(s->id, sl);
+            }
+        }
+    }
+    return out;
+}
+
+std::vector<ModelSessionStatus> FleetScheduler::session_status() const {
+    std::lock_guard<std::mutex> lock(fleet_mu_);
+    std::vector<ModelSessionStatus> out;
+    for (const auto& s : slots_) {
+        if (!s->session_cache) continue;
+        std::lock_guard<std::mutex> slock(s->mu);
+        ModelSessionStatus ms;
+        ms.model_id = s->id;
+        ms.arch = s->model->config().arch;
+        ms.has_recurrent_state = s->model->has_recurrent_state();
+        ms.cache = s->last_session_stats;
+        out.push_back(std::move(ms));
+    }
+    return out;
 }
 
 void FleetScheduler::worker_loop(ModelSlot* slot) {
@@ -168,15 +325,70 @@ void FleetScheduler::worker_loop(ModelSlot* slot) {
             slot->queue.pop_front();
         }
 
-        requests_total_.fetch_add(1, std::memory_order_relaxed);
-        requests_active_.fetch_add(1, std::memory_order_relaxed);
-        if (task->is_embedding) {
-            task->emb_promise.set_value(execute_embedding(*slot, task->emb_req));
-        } else {
-            task->gen_promise.set_value(execute_generation(*slot, task->gen_req));
+        auto publish_stats = [&] {
+            if (slot->session_cache) {
+                auto snap = slot->session_cache->stats(*slot->model);
+                std::lock_guard<std::mutex> lock(slot->mu);
+                slot->last_session_stats = std::move(snap);
+            }
+        };
+
+        switch (task->kind) {
+            case TaskKind::Generation:
+                requests_total_.fetch_add(1, std::memory_order_relaxed);
+                requests_active_.fetch_add(1, std::memory_order_relaxed);
+                task->gen_promise.set_value(execute_generation(*slot, task->gen_req));
+                publish_stats();
+                requests_active_.fetch_sub(1, std::memory_order_relaxed);
+                break;
+            case TaskKind::Embedding:
+                requests_total_.fetch_add(1, std::memory_order_relaxed);
+                requests_active_.fetch_add(1, std::memory_order_relaxed);
+                task->emb_promise.set_value(execute_embedding(*slot, task->emb_req));
+                requests_active_.fetch_sub(1, std::memory_order_relaxed);
+                break;
+            case TaskKind::Warmup:
+                task->warmup_promise.set_value(
+                    execute_warmup(*slot, task->session_id, task->revision,
+                                   task->prefix_text, task->pin_flag, task->pin_qsa,
+                                   task->bank_slot, task->parent_bank_id));
+                publish_stats();
+                break;
+            case TaskKind::PinSession:
+                task->status_promise.set_value(
+                    slot->session_cache->pin_session(task->session_id, task->pin_flag));
+                publish_stats();
+                break;
+            case TaskKind::EvictSession:
+                task->bool_promise.set_value(
+                    slot->session_cache->evict_session(*slot->model, task->session_id));
+                publish_stats();
+                break;
         }
-        requests_active_.fetch_sub(1, std::memory_order_relaxed);
     }
+}
+
+StatusOr<SessionSlotInfo> FleetScheduler::execute_warmup(ModelSlot& slot,
+                                                         const std::string& bank_id,
+                                                         const std::string& revision,
+                                                         const std::string& prefix_text,
+                                                         bool pin,
+                                                         bool pin_qsa,
+                                                         uint8_t bank_slot,
+                                                         const std::string& parent_bank_id) {
+    TransformerModel& model = *slot.model;
+    const auto& cfg = model.config();
+    std::vector<int32_t> ids;
+    if (model.tokenizer().valid()) {
+        // Only add BOS for root banks (no parent_bank_id); child banks continue seamlessly!
+        ids = model.tokenizer().encode(prefix_text, parent_bank_id.empty());
+    }
+    if (ids.empty()) {
+        ids.push_back(std::clamp<int32_t>(cfg.bos_token_id, 0,
+                                          static_cast<int32_t>(cfg.vocab_size - 1)));
+    }
+    return slot.session_cache->warmup_prefix(model, bank_id, ids, pin, revision, pin_qsa,
+                                             bank_slot, parent_bank_id);
 }
 
 StatusOr<GenerationResult> FleetScheduler::execute_generation(ModelSlot& slot,
@@ -184,10 +396,15 @@ StatusOr<GenerationResult> FleetScheduler::execute_generation(ModelSlot& slot,
     TransformerModel& model = *slot.model;
     const auto& cfg = model.config();
 
+    std::vector<int32_t> bank_tokens;
+    const bool has_bank = !req.native_bank_id.empty() && slot.session_cache &&
+                          slot.session_cache->get_bank_tokens(model, req.native_bank_id, bank_tokens);
+
     std::vector<int32_t> prompt_ids = req.prompt_tokens;
     if (prompt_ids.empty()) {
         if (model.tokenizer().valid()) {
-            prompt_ids = model.tokenizer().encode(req.prompt_text, true);
+            // When prepending a warm native bank (which already includes BOS), tokenize messages without BOS.
+            prompt_ids = model.tokenizer().encode(req.prompt_text, !has_bank);
         }
         if (prompt_ids.empty()) {
             // Deterministic fallback token when synthetic test model has empty vocab.
@@ -195,12 +412,52 @@ StatusOr<GenerationResult> FleetScheduler::execute_generation(ModelSlot& slot,
                                                      static_cast<int32_t>(cfg.vocab_size - 1)));
         }
     }
+    if (has_bank) {
+        std::vector<int32_t> combined;
+        combined.reserve(bank_tokens.size() + prompt_ids.size());
+        combined.insert(combined.end(), bank_tokens.begin(), bank_tokens.end());
+        combined.insert(combined.end(), prompt_ids.begin(), prompt_ids.end());
+        prompt_ids = std::move(combined);
+    }
+
+    uint32_t ckpt_len = req.checkpoint_prefix_tokens;
+    uint32_t slot2_toks = 0;
+
+    // Out-of-prompt Slot 2 ephemeral memory channel:
+    // prompt_ids currently holds [Slot 0 -> Slot 1 bank] + [conversation history + current user].
+    // Save an EXACT KV + GDN/GDP/PLE checkpoint right here (`ckpt_len = prompt_ids.size()`),
+    // then append Slot 2 memory + assistant generation header so Turn N+1 reuses 100% of
+    // Slot 0 + Slot 1 + conversation history without ever mutating client messages!
+    if (!req.slot2_memory_prompt.empty() && model.tokenizer().valid()) {
+        ckpt_len = static_cast<uint32_t>(prompt_ids.size());
+        const auto s2_ids = model.tokenizer().encode(req.slot2_memory_prompt, false);
+        slot2_toks = static_cast<uint32_t>(s2_ids.size());
+        prompt_ids.insert(prompt_ids.end(), s2_ids.begin(), s2_ids.end());
+        if (!req.generation_suffix_prompt.empty()) {
+            const auto gen_ids = model.tokenizer().encode(req.generation_suffix_prompt, false);
+            prompt_ids.insert(prompt_ids.end(), gen_ids.begin(), gen_ids.end());
+        }
+    } else if (ckpt_len == 0 && !req.checkpoint_prefix_text.empty() && model.tokenizer().valid()) {
+        const auto pfx_msg = model.tokenizer().encode(req.checkpoint_prefix_text, !has_bank);
+        std::vector<int32_t> pfx;
+        if (has_bank) {
+            pfx.reserve(bank_tokens.size() + pfx_msg.size());
+            pfx.insert(pfx.end(), bank_tokens.begin(), bank_tokens.end());
+            pfx.insert(pfx.end(), pfx_msg.begin(), pfx_msg.end());
+        } else {
+            pfx = pfx_msg;
+        }
+        uint32_t match = 0;
+        const std::size_t lim = std::min(pfx.size(), prompt_ids.size() > 1 ? prompt_ids.size() - 1 : 0);
+        while (match < lim && pfx[match] == prompt_ids[match]) ++match;
+        if (match > 0) ckpt_len = match;
+    }
 
     Timer total_timer;
     const uint32_t max_toks = std::max<uint32_t>(1, req.max_tokens);
 
-    // Heterogeneous speculative decoding path when slot has a draft model & greedy sampling.
-    if (slot.draft_model && req.sampler.temperature <= 0.0f) {
+    // Heterogeneous speculative decoding path when slot has a draft model, greedy sampling, and no grammar.
+    if (slot.draft_model && req.sampler.temperature <= 0.0f && !req.grammar) {
         SpeculativeDecoder spec(model, *slot.draft_model, slot.draft_k);
         GenerationResult res;
         res.model_id = slot.id;
@@ -247,12 +504,29 @@ StatusOr<GenerationResult> FleetScheduler::execute_generation(ModelSlot& slot,
         });
         if (!gen_or) return gen_or.status();
         res.total_ms = total_timer.elapsed_ms();
+        res.decode_ms = std::max(0.0, res.total_ms - res.ttft_ms);
         return res;
     }
 
     uint32_t reused = 0;
-    auto logits_or = model.forward_prefill_cached(prompt_ids, &reused);
-    if (!logits_or) return logits_or.status();
+    uint32_t active_slot_id = 0;
+    bool forked_prefix = false;
+    bool ckpt_saved = false;
+    std::vector<float> cur_logits;
+
+    if (slot.session_cache) {
+        auto pref_or = slot.session_cache->prefill_session(model, req.session_id, prompt_ids, ckpt_len);
+        if (!pref_or) return pref_or.status();
+        cur_logits = std::move(pref_or->logits);
+        active_slot_id = pref_or->slot_id;
+        reused = pref_or->reused_tokens;
+        forked_prefix = pref_or->forked_prefix;
+        ckpt_saved = pref_or->checkpoint_saved;
+    } else {
+        auto logits_or = model.forward_prefill_cached(prompt_ids, &reused);
+        if (!logits_or) return logits_or.status();
+        cur_logits = std::move(*logits_or);
+    }
 
     const double ttft_ms = total_timer.elapsed_ms();
     {
@@ -267,18 +541,28 @@ StatusOr<GenerationResult> FleetScheduler::execute_generation(ModelSlot& slot,
         prefix_cache_tokens_saved_.fetch_add(reused, std::memory_order_relaxed);
     }
 
+    Timer decode_timer;
     Sampler sampler(req.sampler);
+    GrammarConstraint* grammar = req.grammar.get();
+
     GenerationResult res;
     res.model_id = slot.id;
     res.prompt_tokens = static_cast<uint32_t>(prompt_ids.size());
     res.cached_prefix_tokens = reused;
+    res.cache_creation_tokens = ckpt_saved ? (ckpt_len - std::min(ckpt_len, reused))
+                                           : (static_cast<uint32_t>(prompt_ids.size()) - reused);
+    res.slot2_memory_tokens = slot2_toks;
+    res.session_slot = active_slot_id;
+    res.forked_prefix = forked_prefix;
     res.ttft_ms = ttft_ms;
     res.stop_reason = "length";
 
     uint32_t pos = static_cast<uint32_t>(prompt_ids.size());
 
     for (uint32_t step = 0; step < max_toks; ++step) {
-        const int32_t next_tok = sampler.sample(*logits_or);
+        const int32_t next_tok = grammar
+                                     ? sampler.sample(cur_logits, grammar, cfg.eos_token_id)
+                                     : sampler.sample(cur_logits);
         if (next_tok == cfg.eos_token_id) {
             res.stop_reason = "stop";
             break;
@@ -291,16 +575,18 @@ StatusOr<GenerationResult> FleetScheduler::execute_generation(ModelSlot& slot,
         ++res.completion_tokens;
         generated_tokens_total_.fetch_add(1, std::memory_order_relaxed);
 
-        // Check stop sequences
+        // Check stop sequences (skip when grammar is actively constraining inside JSON payload)
         bool hit_stop = false;
-        for (const auto& stop : req.stop_sequences) {
-            if (!stop.empty() && res.text.size() >= stop.size() &&
-                res.text.compare(res.text.size() - stop.size(), stop.size(), stop) == 0) {
-                res.text.resize(res.text.size() - stop.size());
-                res.stop_reason = "stop_sequence";
-                res.matched_stop_sequence = stop;
-                hit_stop = true;
-                break;
+        if (!grammar || grammar->is_complete() || grammar->is_unconstrained()) {
+            for (const auto& stop : req.stop_sequences) {
+                if (!stop.empty() && res.text.size() >= stop.size() &&
+                    res.text.compare(res.text.size() - stop.size(), stop.size(), stop) == 0) {
+                    res.text.resize(res.text.size() - stop.size());
+                    res.stop_reason = "stop_sequence";
+                    res.matched_stop_sequence = stop;
+                    hit_stop = true;
+                    break;
+                }
             }
         }
         if (hit_stop) break;
@@ -312,16 +598,23 @@ StatusOr<GenerationResult> FleetScheduler::execute_generation(ModelSlot& slot,
             }
         }
 
+        // If a strict RawJson grammar has completed and next token would be EOS, stop immediately!
         if (step + 1 >= max_toks) {
             res.stop_reason = "length";
             break;
         }
 
-        logits_or = model.forward_decode_step(next_tok, pos);
+        auto logits_or = model.forward_decode_step(next_tok, pos);
         if (!logits_or) return logits_or.status();
+        cur_logits = std::move(*logits_or);
         ++pos;
     }
 
+    if (slot.session_cache) {
+        slot.session_cache->sync_after_decode(model, active_slot_id);
+    }
+
+    res.decode_ms = decode_timer.elapsed_ms();
     res.total_ms = total_timer.elapsed_ms();
     return res;
 }

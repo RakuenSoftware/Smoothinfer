@@ -59,6 +59,7 @@ private:
     struct ActiveSlot {
         bool occupied = false;
         PagedKVCache kv_cache;
+        RecurrentStateSnapshot recurrent_state;
         GenerationRequest req;
         std::promise<StatusOr<GenerationResult>> promise;
 

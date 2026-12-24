@@ -78,7 +78,9 @@ add_library(smoothinfer_core STATIC
   src/runtime/cvec.cpp
   src/runtime/vision.cpp
   src/runtime/kld.cpp
+  src/runtime/grammar.cpp
   src/runtime/sampler.cpp
+  src/runtime/session_cache.cpp
   src/runtime/scheduler.cpp
   src/runtime/batch_scheduler.cpp
   src/runtime/disagg.cpp

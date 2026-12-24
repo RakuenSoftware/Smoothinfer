@@ -5,6 +5,8 @@
 #include <limits>
 #include <vector>
 
+#include "runtime/grammar.h"
+
 namespace si {
 
 int32_t Sampler::sample(std::span<const float> logits) {
@@ -33,15 +35,21 @@ int32_t Sampler::sample(std::span<const float> logits) {
     for (float v : logits) {
         if (v > max_l) max_l = v;
     }
+    if (!std::isfinite(max_l)) return 0;
 
     std::vector<Cand> cands;
     cands.reserve(logits.size());
     float sum = 0.0f;
     for (std::size_t i = 0; i < logits.size(); ++i) {
+        if (!std::isfinite(logits[i])) continue;
         const float e = std::exp((logits[i] - max_l) * inv_t);
-        cands.push_back({static_cast<int32_t>(i), e});
-        sum += e;
+        if (e > 0.0f) {
+            cands.push_back({static_cast<int32_t>(i), e});
+            sum += e;
+        }
     }
+    if (cands.empty() || sum <= 0.0f) return 0;
+
     const float inv_sum = 1.0f / sum;
     for (auto& c : cands) c.prob *= inv_sum;
 
@@ -84,6 +92,43 @@ int32_t Sampler::sample(std::span<const float> logits) {
         if (r <= acc) return c.id;
     }
     return cands.front().id;
+}
+
+int32_t Sampler::sample(std::span<const float> logits, GrammarConstraint* grammar, int32_t eos_id) {
+    if (!grammar || logits.empty()) {
+        return sample(logits);
+    }
+
+    // Zero-overhead pass-through when grammar is currently unconstrained (e.g. AutoWatch free text).
+    if (grammar->is_unconstrained()) {
+        const int32_t tok = sample(logits);
+        grammar->commit_token(tok, eos_id);
+        return tok;
+    }
+
+    // Ultra-fast greedy speculative path: check argmax first (~1 us, zero vocab scan!).
+    if (cfg_.temperature <= 1e-6f) {
+        std::size_t best_i = 0;
+        float best_v = -std::numeric_limits<float>::infinity();
+        for (std::size_t i = 0; i < logits.size(); ++i) {
+            if (logits[i] > best_v) {
+                best_v = logits[i];
+                best_i = i;
+            }
+        }
+        const int32_t top1 = static_cast<int32_t>(best_i);
+        if (grammar->accepts_token(top1, eos_id)) {
+            grammar->commit_token(top1, eos_id);
+            return top1;
+        }
+    }
+
+    // Full first-byte-indexed grammar logit masking.
+    std::vector<float> masked(logits.begin(), logits.end());
+    grammar->mask_logits(masked, eos_id);
+    const int32_t chosen = sample(masked);
+    grammar->commit_token(chosen, eos_id);
+    return chosen;
 }
 
 } // namespace si

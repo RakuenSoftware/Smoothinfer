@@ -50,23 +50,34 @@ ChatRenderResult render_preset(const std::string& arch,
         return res;
     }
 
-    if (arch == "mistral") {
+    if (arch == "mistral" || arch == "nemochonk") {
         std::string sys;
         bool first_user = true;
-        ss << (bos_token.empty() ? "<s>" : bos_token);
+        if (!bos_token.empty()) ss << bos_token;
+        else if (arch == "mistral") ss << "<s>";
         for (const auto& m : messages) {
             if (m.role == "system") {
                 if (!sys.empty()) sys += "\n\n";
                 sys += m.content;
-            } else if (m.role == "user") {
-                ss << "[INST] ";
+            }
+        }
+        if (arch == "nemochonk" && !sys.empty()) {
+            ss << "[SYSTEM_PROMPT]" << sys << "[/SYSTEM_PROMPT]";
+            sys.clear();
+        }
+        for (const auto& m : messages) {
+            if (m.role == "system") continue;
+            if (m.role == "user") {
+                ss << "[INST]";
                 if (first_user && !sys.empty()) {
-                    ss << sys << "\n\n";
+                    ss << " " << sys << "\n\n";
                     first_user = false;
+                } else if (arch == "mistral") {
+                    ss << " ";
                 }
-                ss << m.content << " [/INST]";
+                ss << m.content << (arch == "mistral" ? " [/INST]" : "[/INST]");
             } else if (m.role == "assistant") {
-                ss << " " << m.content << "</s>";
+                ss << (arch == "mistral" ? " " : "") << m.content << "</s>";
             }
         }
         res.prompt = ss.str();
@@ -668,6 +679,26 @@ ChatRenderResult ChatTemplateRenderer::render(const std::string& template_str,
     ChatRenderResult res;
     exec_chunks(chunks, 0, chunks.size(), env, res.prompt);
     res.stop_sequences = infer_stops_from_template(template_str);
+
+    // Sanity check: modern HF Jinja2 templates (e.g. Qwen3/Qwen4/Mistral v15) often use
+    // macros, `namespace(...)`, `is string`, or slice expressions unsupported by the minimal
+    // evaluator above. If any non-empty message content was dropped, fall back cleanly to
+    // the architecture's exact native preset (ChatML / Mistral Tekken / Gemma / Llama3).
+    bool dropped_content = false;
+    for (const auto& m : messages) {
+        const std::string trimmed = trim_ws(m.content);
+        if (!trimmed.empty() && res.prompt.find(trimmed) == std::string::npos) {
+            dropped_content = true;
+            break;
+        }
+    }
+    if (dropped_content || res.prompt.empty()) {
+        auto fallback = render_preset(arch, messages, add_generation_prompt, bos_token);
+        if (fallback.stop_sequences.empty()) {
+            fallback.stop_sequences = std::move(res.stop_sequences);
+        }
+        return fallback;
+    }
     return res;
 }
 

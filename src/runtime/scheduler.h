@@ -13,18 +13,33 @@
 #include <vector>
 
 #include "arch/transformer.h"
+#include "runtime/grammar.h"
 #include "runtime/sampler.h"
+#include "runtime/session_cache.h"
 #include "smoothinfer/status.h"
 
 namespace si {
 
+class ContinuousBatchScheduler;
+
 struct GenerationRequest {
-    std::string model_id;  // Empty -> default chat model
+    std::string model_id;       // Empty -> default chat model
+    std::string session_id;     // Optional session ID for isolated KV slot
+    std::string native_bank_id; // Active leading native bank ID (Slot 2 -> Slot 1 -> Slot 0)
+    // Optional out-of-prompt Slot 2 ephemeral memory suffix (appended after conversation
+    // messages and immediately before the assistant turn header, with an automatic
+    // KV + GDN/GDP/PLE checkpoint right before Slot 2 so Turn N+1 never re-prefills!).
+    std::string slot2_memory_prompt;
+    std::string generation_suffix_prompt;
     std::string prompt_text;
     std::vector<int32_t> prompt_tokens;  // If empty, tokenized from prompt_text
+    // Optional shared prefix text or token count to checkpoint KV + recurrent state.
+    std::string checkpoint_prefix_text;
+    uint32_t checkpoint_prefix_tokens = 0;
     uint32_t max_tokens = 128;
     SamplerConfig sampler{};
     std::vector<std::string> stop_sequences;
+    std::shared_ptr<GrammarConstraint> grammar;
     // Streaming callback called for every emitted text piece; return false to cancel early.
     std::function<bool(const std::string& delta_text, int32_t token_id)> on_delta;
 };
@@ -37,7 +52,12 @@ struct GenerationResult {
     uint32_t prompt_tokens = 0;
     uint32_t completion_tokens = 0;
     uint32_t cached_prefix_tokens = 0;
+    uint32_t cache_creation_tokens = 0;
+    uint32_t slot2_memory_tokens = 0;
+    uint32_t session_slot = 0;
+    bool forked_prefix = false;
     double ttft_ms = 0.0;
+    double decode_ms = 0.0;
     double total_ms = 0.0;
 };
 
@@ -61,6 +81,9 @@ struct FleetModelInfo {
     uint32_t vocab_size = 0;
     bool is_moe = false;
     bool has_speculative_draft = false;
+    bool has_recurrent_state = false;
+    uint32_t max_seq_len = 0;
+    uint32_t max_kv_slots = 1;
     std::vector<std::string> devices;
     uint32_t cross_device_cuts = 0;
 };
@@ -70,6 +93,13 @@ struct ModelTemplateInfo {
     std::string chat_template;
     std::string bos_token;
     std::string eos_token;
+};
+
+struct ModelSessionStatus {
+    std::string model_id;
+    std::string arch;
+    bool has_recurrent_state = false;
+    SessionCacheStats cache;
 };
 
 struct FleetMetricsSnapshot {
@@ -85,10 +115,17 @@ struct FleetMetricsSnapshot {
     uint64_t ttft_ms_count = 0;
 };
 
-// Multi-model heterogeneous fleet scheduler with per-model worker queues & prefix caching.
+struct FleetSchedulerConfig {
+    uint32_t max_kv_slots = 12;       // Holds up to 8 warm Aimee Native banks + active working slots
+    uint32_t max_batch_size = 1;      // >1 enables ContinuousBatchScheduler chunked prefill+decode
+    uint32_t prefill_chunk_size = 128;
+};
+
+// Multi-model heterogeneous fleet scheduler with per-model worker queues, multi-session
+// radix/prefix KV + recurrent-state caching, and optional continuous batching.
 class FleetScheduler {
 public:
-    FleetScheduler() = default;
+    explicit FleetScheduler(FleetSchedulerConfig cfg = {});
     ~FleetScheduler();
 
     FleetScheduler(const FleetScheduler&) = delete;
@@ -104,32 +141,72 @@ public:
 
     std::vector<FleetModelInfo> list_models() const;
     ModelTemplateInfo model_template_info(const std::string& requested_id) const;
+    std::shared_ptr<const VocabIndex> model_vocab_index(const std::string& requested_id) const;
+    StatusOr<std::pair<std::vector<int32_t>, uint32_t>> tokenize_for_model(
+        const std::string& requested_id, const std::string& text) const;
     bool has_models() const noexcept;
 
     StatusOr<GenerationResult> run_generation(GenerationRequest req);
     StatusOr<EmbeddingResult> run_embedding(EmbeddingRequest req);
 
+    // Aimee Native named bank API (/v1/native/banks, /v1/native/banks/delete).
+    // Supports true chained 3-slot banks: Slot 0 (persona) -> Slot 1 (native tools via parent_bank_id)
+    // -> Slot 2 (memory bank or out-of-prompt ephemeral Slot 2).
+    StatusOr<SessionSlotInfo> prepare_native_bank(const std::string& model_id,
+                                                  const std::string& bank_id,
+                                                  const std::string& revision,
+                                                  const std::string& bank_text,
+                                                  bool pin_qsa = false,
+                                                  uint8_t bank_slot = 0,
+                                                  const std::string& parent_bank_id = "");
+    StatusOr<bool> delete_native_bank(const std::string& model_id, const std::string& bank_id);
+    std::vector<std::pair<std::string, SessionSlotInfo>> list_native_banks(
+        const std::string& model_id_filter = "") const;
+
+    std::vector<ModelSessionStatus> session_status() const;
+
     FleetMetricsSnapshot metrics() const;
 
 private:
+    enum class TaskKind : uint8_t { Generation = 0, Embedding, Warmup, PinSession, EvictSession };
+
     struct PendingTask {
-        bool is_embedding = false;
+        TaskKind kind = TaskKind::Generation;
         GenerationRequest gen_req;
         std::promise<StatusOr<GenerationResult>> gen_promise;
         EmbeddingRequest emb_req;
         std::promise<StatusOr<EmbeddingResult>> emb_promise;
+
+        // Native bank control fields
+        std::string session_id;
+        std::string parent_bank_id;
+        std::string revision;
+        std::string prefix_text;
+        uint8_t bank_slot = 0;
+        bool pin_flag = true;
+        bool pin_qsa = false;
+        std::promise<StatusOr<SessionSlotInfo>> warmup_promise;
+        std::promise<Status> status_promise;
+        std::promise<StatusOr<bool>> bool_promise;
     };
 
     struct ModelSlot {
+        ModelSlot() = default;
+        ~ModelSlot();
+
         std::string id;
         std::string role;
         std::unique_ptr<TransformerModel> model;
         std::unique_ptr<TransformerModel> draft_model;
         uint32_t draft_k = 4;
+        std::shared_ptr<const VocabIndex> vocab_index;
+        std::unique_ptr<SessionCache> session_cache;
+        std::unique_ptr<ContinuousBatchScheduler> batch_scheduler;
 
-        std::mutex mu;
+        mutable std::mutex mu;
         std::condition_variable cv;
         std::deque<std::unique_ptr<PendingTask>> queue;
+        SessionCacheStats last_session_stats;
         bool stop = false;
         std::thread worker;
     };
@@ -138,7 +215,14 @@ private:
     void worker_loop(ModelSlot* slot);
     StatusOr<GenerationResult> execute_generation(ModelSlot& slot, GenerationRequest& req);
     StatusOr<EmbeddingResult> execute_embedding(ModelSlot& slot, EmbeddingRequest& req);
+    StatusOr<SessionSlotInfo> execute_warmup(ModelSlot& slot, const std::string& bank_id,
+                                             const std::string& revision,
+                                             const std::string& prefix_text,
+                                             bool pin, bool pin_qsa,
+                                             uint8_t bank_slot,
+                                             const std::string& parent_bank_id);
 
+    FleetSchedulerConfig cfg_{};
     mutable std::mutex fleet_mu_;
     std::vector<std::unique_ptr<ModelSlot>> slots_;
 
