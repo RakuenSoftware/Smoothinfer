@@ -496,8 +496,10 @@ public:
         if (stream_) (void)stream_->synchronize();
         for (uint32_t i = 0; i < kH2DRingSlots; ++i) {
             if (h2d_ev_[i]) cudaEventDestroy(h2d_ev_[i]);
+            if (large_h2d_ev_[i]) cudaEventDestroy(large_h2d_ev_[i]);
         }
         if (pinned_h2d_) cudaFreeHost(pinned_h2d_);
+        if (large_pinned_h2d_) cudaFreeHost(large_pinned_h2d_);
         if (pinned_d2h_) cudaFreeHost(pinned_d2h_);
         if (d_pos_) cudaFree(d_pos_);
         if (h_pos_pinned_) cudaFreeHost(h_pos_pinned_);
@@ -572,6 +574,46 @@ public:
         }
         cudaError_t e = cudaMemcpyAsync(dst_ptr, src, bytes, cudaMemcpyHostToDevice, stream_->handle());
         if (e != cudaSuccess) return Status::device_error(cuda_err_str(e));
+        return stream_->synchronize();
+    }
+
+    Status copy_to_device_async(Stream&, Buffer& dst, std::size_t dst_offset,
+                                const void* src, std::size_t bytes) override {
+        if (dst_offset + bytes > dst.size_bytes()) return Status::invalid_argument("cuda copy_to_device_async OOB");
+        if (bytes == 0) return Status::ok();
+        if (bytes <= kPinnedH2DBytes) {
+            return copy_to_device(dst, dst_offset, src, bytes);
+        }
+        if (bytes > kLargePinnedH2DBytes) {
+            return copy_to_device(dst, dst_offset, src, bytes);
+        }
+        cudaSetDevice(dev_id_);
+        if (!large_pinned_h2d_) {
+            if (cudaMallocHost(&large_pinned_h2d_, static_cast<std::size_t>(kH2DRingSlots) * kLargePinnedH2DBytes) != cudaSuccess) {
+                large_pinned_h2d_ = nullptr;
+                return copy_to_device(dst, dst_offset, src, bytes);
+            }
+            for (uint32_t i = 0; i < kH2DRingSlots; ++i) {
+                if (cudaEventCreateWithFlags(&large_h2d_ev_[i], cudaEventDisableTiming) != cudaSuccess) {
+                    large_h2d_ev_[i] = nullptr;
+                }
+                large_h2d_in_flight_[i] = false;
+            }
+        }
+        const uint32_t slot = large_h2d_slot_++ & (kH2DRingSlots - 1u);
+        if (large_h2d_in_flight_[slot] && large_h2d_ev_[slot]) {
+            (void)cudaEventSynchronize(large_h2d_ev_[slot]);
+        }
+        auto* slot_ptr = static_cast<uint8_t*>(large_pinned_h2d_) + static_cast<std::size_t>(slot) * kLargePinnedH2DBytes;
+        std::memcpy(slot_ptr, src, bytes);
+        auto* dst_ptr = static_cast<uint8_t*>(dst.native_handle()) + dst_offset;
+        cudaError_t e = cudaMemcpyAsync(dst_ptr, slot_ptr, bytes, cudaMemcpyHostToDevice, stream_->handle());
+        if (e != cudaSuccess) return Status::device_error(cuda_err_str(e));
+        if (large_h2d_ev_[slot]) {
+            (void)cudaEventRecord(large_h2d_ev_[slot], stream_->handle());
+            large_h2d_in_flight_[slot] = true;
+            return Status::ok();
+        }
         return stream_->synchronize();
     }
 
@@ -1455,6 +1497,7 @@ public:
 
 private:
     static constexpr std::size_t kPinnedH2DBytes = 64u * 1024u;
+    static constexpr std::size_t kLargePinnedH2DBytes = 2u * 1024u * 1024u;
     static constexpr uint32_t kH2DRingSlots = 8u;
     static constexpr std::size_t kPinnedD2HBytes = 1024u * 1024u;
     int dev_id_ = 0;
@@ -1464,6 +1507,10 @@ private:
     cudaEvent_t h2d_ev_[kH2DRingSlots]{};
     bool h2d_in_flight_[kH2DRingSlots]{};
     uint32_t h2d_slot_ = 0u;
+    void* large_pinned_h2d_ = nullptr;
+    cudaEvent_t large_h2d_ev_[kH2DRingSlots]{};
+    bool large_h2d_in_flight_[kH2DRingSlots]{};
+    uint32_t large_h2d_slot_ = 0u;
     void* pinned_d2h_ = nullptr;
     DeviceInfo info_{};
     std::unique_ptr<CudaStream> stream_;

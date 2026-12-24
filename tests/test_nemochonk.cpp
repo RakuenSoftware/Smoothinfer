@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "arch/transformer.h"
+#include "model/chat_template.h"
 #include "model/model_config.h"
 #include "plan/planner.h"
 #include "runtime/gdn.h"
@@ -440,8 +441,34 @@ void test_nemochonk_e2e_and_parity() {
             }
         }
 
-        // Also exercise the 3-Tier (VRAM -> RAM -> NVMe) Dynamic Expert Cache with tight capacities
-        // (3 VRAM slots + 3 RAM slots out of 8 experts) across prefill + multi-step decode!
+        // Regime 2: Full-RAM + Hot-VRAM (VRAM=3 slots, 100% of remaining experts preloaded in RAM -> 0 NVMe hits!)
+        ::setenv("SI_GPU_EXP_CACHE_SLOTS", "3", 1);
+        auto model_reg2 = si::TransformerModel::load(**ar_or, *plan_gpu, 64, si::KVDType::F32);
+        ::unsetenv("SI_GPU_EXP_CACHE_SLOTS");
+        CHECK(model_reg2.is_ok(), "CUDA Regime 2 (Full-RAM + Hot-VRAM) model load succeeded");
+        if (model_reg2) {
+            auto r2p = (*model_reg2)->forward(prompt, 0);
+            auto r2d = (*model_reg2)->forward(next_tok, static_cast<uint32_t>(prompt.size()));
+            CHECK(r2p.is_ok() && r2d.is_ok(), "CUDA Regime 2 prefill & decode succeeded");
+            if (r2d) {
+                float max_r2_diff = 0.0f;
+                for (uint32_t i = 0; i < V; ++i) {
+                    max_r2_diff = std::max(max_r2_diff, std::fabs((*r2d)[i] - (*logits_decode)[i]));
+                }
+                const auto& st2 = (*model_reg2)->stats();
+                CHECK(max_r2_diff < 2e-2f, "CUDA Regime 2 vs CPU parity");
+                CHECK(st2.moe_nvme_cache_hits == 0, "Regime 2 (Full-RAM) has ZERO NVMe hits");
+                CHECK(st2.moe_ram_cache_hits > 0 && st2.moe_gpu_cache_hits > 0, "Regime 2 uses both VRAM and RAM");
+                std::printf("[PASS] NemoChonk Regime 2 (Full-RAM + Hot-VRAM) CUDA parity max_diff=%.4e "
+                            "(VRAM=%llu, RAM=%llu, NVMe=%llu)\n",
+                            max_r2_diff,
+                            static_cast<unsigned long long>(st2.moe_gpu_cache_hits),
+                            static_cast<unsigned long long>(st2.moe_ram_cache_hits),
+                            static_cast<unsigned long long>(st2.moe_nvme_cache_hits));
+            }
+        }
+
+        // Regime 3: NVMe + Async RAM & VRAM Caches (3 VRAM slots + 3 RAM slots out of 8 experts)
         ::setenv("SI_GPU_EXP_CACHE_SLOTS", "3", 1);
         ::setenv("SI_RAM_EXP_CACHE_SLOTS", "3", 1);
         auto model_tiered = si::TransformerModel::load(**ar_or, *plan_gpu, 64, si::KVDType::F32);
@@ -481,10 +508,46 @@ void test_nemochonk_e2e_and_parity() {
     std::filesystem::remove(gguf_path);
 }
 
+void test_nemochonk_chat_template_slot2() {
+    const std::vector<si::ChatMessage> msgs = {
+        {"user", "What is the codename?"}
+    };
+    const auto with_gen = si::ChatTemplateRenderer::render("", "nemochonk", msgs, true, "", "</s>");
+    const auto no_gen   = si::ChatTemplateRenderer::render("", "nemochonk", msgs, false, "", "</s>");
+    CHECK(with_gen.prompt == "[INST]What is the codename?[/INST]",
+          "nemochonk with_gen wraps user in [INST]...[/INST] without duplicate BOS");
+    CHECK(no_gen.prompt == "[INST]What is the codename?",
+          "nemochonk no_gen defers [/INST] so out-of-prompt Slot 2 lands before [/INST]");
+    const std::string suffix = with_gen.prompt.substr(no_gen.prompt.size());
+    CHECK(suffix == "[/INST]", "nemochonk generation suffix is [/INST]");
+    bool has_eos = false, has_inst = false;
+    for (const auto& s : with_gen.stop_sequences) {
+        if (s == "</s>") has_eos = true;
+        if (s == "[INST]") has_inst = true;
+    }
+    CHECK(has_eos && has_inst, "nemochonk stop sequences include both </s> and [INST]");
+
+    // Verify Tekken/Mistral bracket special tokens ([SYSTEM_PROMPT], [INST], [/INST], [THINK])
+    // encode to their exact single special token IDs instead of literal BPE character splits!
+    si::TokenizerSpec spec;
+    spec.model_type = "bpe";
+    spec.bos_id = 1;
+    spec.eos_id = 2;
+    spec.vocab = {"<unk>", "<s>", "</s>", "[INST]", "[/INST]", "[SYSTEM_PROMPT]", "[/SYSTEM_PROMPT]", "h", "i", "hi"};
+    spec.merges = {"h i"};
+    si::Tokenizer tok(spec);
+    const auto ids = tok.encode("[SYSTEM_PROMPT]hi[/SYSTEM_PROMPT][INST]hi[/INST]", true);
+    const std::vector<int32_t> expected = {1, 5, 9, 6, 3, 9, 4};
+    CHECK(ids == expected, "Tekken bracket special tokens encode as single special token IDs");
+
+    std::printf("[PASS] NemoChonk chat template Slot-2 split, stop sequences & Tekken special tokens\n");
+}
+
 } // namespace
 
 int main() {
     test_ggml_mxfp4_layout_and_simd();
+    test_nemochonk_chat_template_slot2();
     test_nemochonk_e2e_and_parity();
     if (g_failures > 0) {
         std::fprintf(stderr, "FAILED: %d failure(s)\n", g_failures);

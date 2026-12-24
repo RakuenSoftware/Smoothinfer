@@ -65,8 +65,10 @@ ChatRenderResult render_preset(const std::string& arch,
             ss << "[SYSTEM_PROMPT]" << sys << "[/SYSTEM_PROMPT]";
             sys.clear();
         }
-        for (const auto& m : messages) {
+        for (std::size_t i = 0; i < messages.size(); ++i) {
+            const auto& m = messages[i];
             if (m.role == "system") continue;
+            const bool is_last = (i + 1 == messages.size());
             if (m.role == "user") {
                 ss << "[INST]";
                 if (first_user && !sys.empty()) {
@@ -75,13 +77,18 @@ ChatRenderResult render_preset(const std::string& arch,
                 } else if (arch == "mistral") {
                     ss << " ";
                 }
-                ss << m.content << (arch == "mistral" ? " [/INST]" : "[/INST]");
+                ss << m.content;
+                // When add_generation_prompt is false on the final user turn (used by out-of-prompt
+                // Slot 2 memory splicing), defer closing [/INST] so Slot 2 lands inside the turn!
+                if (!is_last || add_generation_prompt) {
+                    ss << (arch == "mistral" ? " [/INST]" : "[/INST]");
+                }
             } else if (m.role == "assistant") {
                 ss << (arch == "mistral" ? " " : "") << m.content << "</s>";
             }
         }
         res.prompt = ss.str();
-        res.stop_sequences = {"</s>"};
+        res.stop_sequences = {"</s>", "[INST]"};
         return res;
     }
 

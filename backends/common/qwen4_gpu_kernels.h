@@ -1473,6 +1473,10 @@ k_moe_gate_up_act_ggml(const float* __restrict__ X,
     if (n >= FF || k >= top_k || m >= M) return;
 
     const int32_t eid = TopIds[static_cast<std::size_t>(m) * top_k + k];
+    if (eid < 0) {
+        if (lane == 0u) Act[(static_cast<std::size_t>(m) * top_k + k) * FF + n] = 0.0f;
+        return;
+    }
     const uint8_t* g_row = GateExps + static_cast<std::size_t>(eid) * exp_bytes + static_cast<std::size_t>(n) * row_bytes;
     const uint8_t* u_row = UpExps   + static_cast<std::size_t>(eid) * exp_bytes + static_cast<std::size_t>(n) * row_bytes;
     const float* x_m = X + static_cast<std::size_t>(m) * H;
@@ -1509,6 +1513,10 @@ k_moe_gate_up_act_dense(const float* __restrict__ X,
     if (n >= FF || k >= top_k || m >= M) return;
 
     const int32_t eid = TopIds[static_cast<std::size_t>(m) * top_k + k];
+    if (eid < 0) {
+        if (lane == 0u) Act[(static_cast<std::size_t>(m) * top_k + k) * FF + n] = 0.0f;
+        return;
+    }
     const uint8_t* g_row = GateExps + static_cast<std::size_t>(eid) * exp_bytes + static_cast<std::size_t>(n) * row_bytes;
     const uint8_t* u_row = UpExps   + static_cast<std::size_t>(eid) * exp_bytes + static_cast<std::size_t>(n) * row_bytes;
     const float* x_m = X + static_cast<std::size_t>(m) * H;
@@ -1547,6 +1555,10 @@ k_moe_single_proj_ggml(const float* __restrict__ X,
     if (n >= FF || k >= top_k || m >= M) return;
 
     const int32_t eid = TopIds[static_cast<std::size_t>(m) * top_k + k];
+    if (eid < 0) {
+        if (lane == 0u) OutBuf[(static_cast<std::size_t>(m) * top_k + k) * FF + n] = 0.0f;
+        return;
+    }
     const uint8_t* w_row = Exps + static_cast<std::size_t>(eid) * exp_bytes + static_cast<std::size_t>(n) * row_bytes;
     const float* x_m = X + static_cast<std::size_t>(m) * H;
     const RadGgmlQ8_1* q8_m = XQ8 ? (XQ8 + static_cast<std::size_t>(m) * (H >> 5u)) : nullptr;
@@ -1587,6 +1599,10 @@ k_moe_single_proj_dense(const float* __restrict__ X,
     if (n >= FF || k >= top_k || m >= M) return;
 
     const int32_t eid = TopIds[static_cast<std::size_t>(m) * top_k + k];
+    if (eid < 0) {
+        if (lane == 0u) OutBuf[(static_cast<std::size_t>(m) * top_k + k) * FF + n] = 0.0f;
+        return;
+    }
     const uint8_t* w_row = Exps + static_cast<std::size_t>(eid) * exp_bytes + static_cast<std::size_t>(n) * row_bytes;
     const float* x_m = X + static_cast<std::size_t>(m) * H;
     const float v = moe_dot_row_dense(w_row, x_m, H, dense_code, lane);
@@ -1635,6 +1651,7 @@ k_moe_down_reduce_ggml(const float* __restrict__ Act,
         float local_weighted = 0.0f;
         for (uint32_t k = half_id; k < top_k; k += 2u) {
             const int32_t eid = TopIds[static_cast<std::size_t>(m) * top_k + k];
+            if (eid < 0) continue;
             const float ew = TopWeights[static_cast<std::size_t>(m) * top_k + k];
             const uint8_t* d_row = DownExps + static_cast<std::size_t>(eid) * exp_bytes + static_cast<std::size_t>(n) * row_bytes;
             const float* act_mk = Act + (static_cast<std::size_t>(m) * top_k + k) * FF;
@@ -1650,6 +1667,7 @@ k_moe_down_reduce_ggml(const float* __restrict__ Act,
     float total = 0.0f;
     for (uint32_t k = 0u; k < top_k; ++k) {
         const int32_t eid = TopIds[static_cast<std::size_t>(m) * top_k + k];
+        if (eid < 0) continue;
         const float ew = TopWeights[static_cast<std::size_t>(m) * top_k + k];
         const uint8_t* d_row = DownExps + static_cast<std::size_t>(eid) * exp_bytes + static_cast<std::size_t>(n) * row_bytes;
         const float* act_mk = Act + (static_cast<std::size_t>(m) * top_k + k) * FF;

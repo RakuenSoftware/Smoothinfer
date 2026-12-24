@@ -140,15 +140,17 @@ void ContinuousBatchScheduler::admit_pending_locked() {
 }
 
 void ContinuousBatchScheduler::finish_slot(ActiveSlot& slot, StatusOr<GenerationResult> res) {
-    slot.promise.set_value(std::move(res));
     slot.occupied = false;
     slot.kv_cache.reset();
     slot.recurrent_state = {};
     slot.prompt_ids.clear();
     slot.generated_ids.clear();
     slot.full_text.clear();
-    std::lock_guard<std::mutex> lock(mu_);
-    stats_.total_completed++;
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        stats_.total_completed++;
+    }
+    slot.promise.set_value(std::move(res));
 }
 
 void ContinuousBatchScheduler::loop() {

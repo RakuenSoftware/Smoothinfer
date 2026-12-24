@@ -334,6 +334,12 @@ public:
 
     virtual Status copy_to_device(Buffer& dst, std::size_t dst_offset,
                                   const void* src, std::size_t bytes) = 0;
+    // Non-blocking H2D copy queued on stream (event-synchronized pinned ring on CUDA; falls back to copy_to_device).
+    virtual Status copy_to_device_async(Stream& stream, Buffer& dst, std::size_t dst_offset,
+                                        const void* src, std::size_t bytes) {
+        (void)stream;
+        return copy_to_device(dst, dst_offset, src, bytes);
+    }
     virtual Status copy_from_device(void* dst, const Buffer& src, std::size_t src_offset,
                                     std::size_t bytes) = 0;
 

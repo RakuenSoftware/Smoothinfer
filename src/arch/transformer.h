@@ -1,10 +1,16 @@
 #pragma once
 
+#include <array>
+#include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <memory>
+#include <mutex>
+#include <shared_mutex>
 #include <span>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "comm/comm_group.h"
@@ -206,10 +212,11 @@ private:
     };
 
     struct HostStackedExps {
-        const uint8_t* data = nullptr;  // Zero-copy pointer into host_mmaps_
+        const uint8_t* data = nullptr;  // Pointer into ram_full_bufs_ (Regime 2) or host_mmaps_ (Regime 3)
         DType dtype = DType::MXFP4;
         std::size_t row_bytes = 0;
         std::size_t exp_bytes = 0;
+        bool is_ram_resident = false;   // true = Regime 2 (preloaded in RAM, 0 NVMe I/O); false = Regime 3 (NVMe mmap)
         bool valid() const noexcept { return data != nullptr; }
     };
 
@@ -286,8 +293,8 @@ private:
         WeightBuf moe_routed_norm;    // Optional latent MoE RMSNorm [moe_latent_size]
         // Contiguous stacked expert weights on ffn_dev when all experts co-locate (zero-sync GPU MoE!)
         WeightBuf moe_gate_exps, moe_up_exps, moe_down_exps;
-        // Zero-copy host-mmap stacked MXFP4 experts when VRAM budget is full (0 extra RAM!)
-        HostStackedExps host_moe_up_exps, host_moe_down_exps;
+        // Host-backed stacked experts (Regime 2 preloaded RAM or Regime 3 NVMe mmap, gated or non-gated, any dtype!)
+        HostStackedExps host_moe_gate_exps, host_moe_up_exps, host_moe_down_exps;
         // Optional gated or non-gated shared expert (Qwen3-Next / Qwen4-Exp / NemoChonk)
         WeightBuf shexp_gate, shexp_up, shexp_down, shexp_gate_inp;
         std::vector<ExpertWeights> experts;
@@ -332,17 +339,22 @@ private:
                                const Buffer& y, uint32_t seq_q);
     Status run_relu_clamp_sqr(Device& dev, const Buffer& x, Buffer& y, uint32_t count);
     struct DeviceScratch;
-    Status run_hybrid_mxfp4_moe(Device& fdev, Stream& fs, DeviceScratch& fsc,
-                                const LayerWeights& lw, uint32_t layer_idx,
-                                const Buffer& exp_in_buf, Buffer& exp_out_buf,
-                                const float* latent_host, const float* router_logits_host,
-                                float* host_out_ptr, uint32_t seq_q,
-                                uint32_t lat_dim, uint32_t ff_dim);
+    Status run_hybrid_moe(Device& fdev, Stream& fs, DeviceScratch& fsc,
+                          const LayerWeights& lw, uint32_t layer_idx,
+                          const Buffer& exp_in_buf, Buffer& exp_out_buf,
+                          const float* latent_host, const float* router_logits_host,
+                          float* host_out_ptr, uint32_t seq_q,
+                          uint32_t lat_dim, uint32_t ff_dim);
     bool promote_gpu_expert(uint32_t layer_idx, uint32_t eid,
-                            const HostStackedExps& host_up, const HostStackedExps& host_dn);
-    bool cache_ram_expert(uint32_t layer_idx, uint32_t eid,
-                          const uint8_t* src_up, const uint8_t* src_dn);
-    int32_t alloc_ram_slot(uint32_t protected_layer);
+                            const HostStackedExps& host_gate,
+                            const HostStackedExps& host_up,
+                            const HostStackedExps& host_dn);
+    void enqueue_ram_expert(uint32_t layer_idx, uint32_t eid,
+                            const uint8_t* src_gate,
+                            const uint8_t* src_up,
+                            const uint8_t* src_dn);
+    void ram_cache_worker_loop();
+    int32_t alloc_ram_slot_locked(uint32_t protected_layer);
 
     struct MergedWeightBackup {
         WeightBuf* target = nullptr;
@@ -350,7 +362,8 @@ private:
         DType orig_dtype = DType::F32;
     };
 
-    // Tier 1: Unified Dynamic GPU Hot-Expert VRAM Cache shared across all host-mmap MXFP4 MoE layers.
+    // Tier 1: Unified Dynamic GPU Hot-Expert VRAM Cache shared across all host-backed MoE layers
+    // (supports ALL gated & non-gated MoE models and ALL GGML/MXFP4/FP16/BF16/F32 dtypes!).
     struct GpuExpertCache {
         struct SlotMeta {
             uint32_t layer = 0;
@@ -359,10 +372,13 @@ private:
             bool valid = false;
         };
         Device* dev = nullptr;
-        BufferPtr up_buf;       // [capacity, ff_dim, up_row_bytes] MXFP4
-        BufferPtr down_buf;     // [capacity, lat_dim, dn_row_bytes] MXFP4
-        BufferPtr promo_pin_up; // Reusable HostPinned staging for full-speed PCIe DMA
-        BufferPtr promo_pin_dn;
+        BufferPtr gate_buf;     // Optional [capacity, ff_dim, gate_row_bytes] when is_gated == true
+        BufferPtr up_buf;       // [capacity, ff_dim, up_row_bytes]
+        BufferPtr down_buf;     // [capacity, lat_dim, dn_row_bytes]
+        bool is_gated = false;
+        DType gate_dtype = DType::MXFP4;
+        DType up_dtype = DType::MXFP4;
+        DType down_dtype = DType::MXFP4;
         uint32_t capacity = 0;
         uint32_t used = 0;
         uint32_t clock_hand = 0;
@@ -370,6 +386,7 @@ private:
         uint32_t num_experts = 0;
         uint32_t lat_dim = 0;
         uint32_t ff_dim = 0;
+        std::size_t gate_exp_bytes = 0;
         std::size_t up_exp_bytes = 0;
         std::size_t dn_exp_bytes = 0;
         std::vector<SlotMeta> slots;
@@ -377,7 +394,9 @@ private:
         std::vector<uint32_t> hit_counts;   // [num_layers * num_experts] -> LFU heat counter (all tiers!)
         uint64_t total_evictions = 0;
 
-        bool active() const noexcept { return dev != nullptr && capacity > 0 && up_buf && down_buf; }
+        bool active() const noexcept {
+            return dev != nullptr && capacity > 0 && up_buf && down_buf && (!is_gated || gate_buf);
+        }
         int32_t lookup(uint32_t layer, uint32_t eid) noexcept {
             const std::size_t key = static_cast<std::size_t>(layer) * num_experts + eid;
             const int32_t s = slot_map[key];
@@ -389,8 +408,8 @@ private:
         }
     };
 
-    // Tier 2: Independent read-only Host RAM Expert Cache (warmer experts, lazy slabs up to MemAvailable - headroom).
-    // Strictly backed by immutable Tier 3 (NVMe mmap); zero cross-tier coherency or D2H demotions needed.
+    // Tier 2: Independent asynchronous read-only Host RAM Expert Cache (Regime 3: warmer experts, lazy 4 KiB slabs).
+    // Strictly backed by immutable Tier 3 (NVMe mmap); zero cross-tier coherency or critical-path memcpy stalls.
     struct RamExpertCache {
         struct SlotMeta {
             uint32_t layer = 0;
@@ -398,27 +417,50 @@ private:
             uint8_t clock_ref = 0;
             bool valid = false;
         };
+        struct PendingCopy {
+            uint32_t layer = 0;
+            uint32_t eid = 0;
+            const uint8_t* src_gate = nullptr;
+            const uint8_t* src_up = nullptr;
+            const uint8_t* src_dn = nullptr;
+        };
         static constexpr uint32_t kSlotsPerSlab = 64u;
+        bool is_gated = false;
         uint32_t capacity = 0;
         uint32_t used = 0;
         uint32_t clock_hand = 0;
         uint32_t num_layers = 0;
         uint32_t num_experts = 0;
+        std::size_t gate_exp_bytes = 0;
         std::size_t up_exp_bytes = 0;
         std::size_t dn_exp_bytes = 0;
+        std::vector<std::unique_ptr<uint8_t[]>> gate_slabs;
         std::vector<std::unique_ptr<uint8_t[]>> up_slabs;
         std::vector<std::unique_ptr<uint8_t[]>> dn_slabs;
         std::vector<SlotMeta> slots;
         std::vector<int32_t> slot_map;     // [num_layers * num_experts] -> ram slot or -1
         uint64_t total_evictions = 0;
 
+        // Async background worker state (shared_lock during CPU reads; unique_lock only for ~20ns slot publish/evict)
+        mutable std::shared_mutex mu;
+        std::mutex q_mu;
+        std::condition_variable q_cv;
+        std::deque<PendingCopy> copy_queue;
+        std::thread worker;
+        bool stop_worker = false;
+
         bool active() const noexcept { return capacity > 0; }
-        int32_t lookup(uint32_t layer, uint32_t eid) noexcept {
+        int32_t lookup_locked(uint32_t layer, uint32_t eid) noexcept {
             const int32_t s = slot_map[static_cast<std::size_t>(layer) * num_experts + eid];
             if (s >= 0) {
                 slots[static_cast<std::size_t>(s)].clock_ref = 2u;
             }
             return s;
+        }
+        uint8_t* gate_ptr(uint32_t slot) noexcept {
+            return is_gated ? (gate_slabs[slot / kSlotsPerSlab].get() +
+                               static_cast<std::size_t>(slot % kSlotsPerSlab) * gate_exp_bytes)
+                            : nullptr;
         }
         uint8_t* up_ptr(uint32_t slot) noexcept {
             return up_slabs[slot / kSlotsPerSlab].get() +
@@ -427,6 +469,11 @@ private:
         uint8_t* dn_ptr(uint32_t slot) noexcept {
             return dn_slabs[slot / kSlotsPerSlab].get() +
                    static_cast<std::size_t>(slot % kSlotsPerSlab) * dn_exp_bytes;
+        }
+        const uint8_t* gate_ptr(uint32_t slot) const noexcept {
+            return is_gated ? (gate_slabs[slot / kSlotsPerSlab].get() +
+                               static_cast<std::size_t>(slot % kSlotsPerSlab) * gate_exp_bytes)
+                            : nullptr;
         }
         const uint8_t* up_ptr(uint32_t slot) const noexcept {
             return up_slabs[slot / kSlotsPerSlab].get() +
@@ -437,6 +484,14 @@ private:
                    static_cast<std::size_t>(slot % kSlotsPerSlab) * dn_exp_bytes;
         }
         bool ensure_slab(uint32_t slot);
+        void stop() {
+            {
+                std::lock_guard<std::mutex> lock(q_mu);
+                stop_worker = true;
+            }
+            q_cv.notify_all();
+            if (worker.joinable()) worker.join();
+        }
     };
 
     // Persistent per-device activation scratch arena (eliminates ~420 allocations/token!).
@@ -473,6 +528,9 @@ private:
     std::unordered_map<Device*, DeviceScratch> scratch_;
     GpuExpertCache gpu_exp_cache_{};
     RamExpertCache ram_exp_cache_{};
+    // Speculative next-MoE-layer NVMe lookahead prefetch table (hides cold NVMe majflt!)
+    std::vector<int32_t> next_moe_layer_;
+    std::vector<std::array<int32_t, 4>> layer_nvme_prefetch_;
 
     // Optional fine-grained MoE timing breakdown (enabled only when SI_PROFILE_MOE=1)
     bool profile_moe_ = false;
@@ -483,8 +541,9 @@ private:
     double prof_vpromo_ms_ = 0.0;
     double prof_rcache_ms_ = 0.0;
 
-    // Owned host storage for Qwen4 PLE n-gram table (offloaded to RAM, 0 MiB VRAM!) & optional host token_embd.
+    // Owned host storage for Regime 2 preloaded RAM tensors, Qwen4 PLE n-gram table, and Regime 3 NVMe mmaps.
     std::vector<MmapFile> host_mmaps_;
+    std::vector<std::unique_ptr<uint8_t[]>> ram_full_bufs_;
     std::vector<uint8_t> ple_ram_buf_;
     PleTableView ple_table_{};
     PleState ple_state_{};
