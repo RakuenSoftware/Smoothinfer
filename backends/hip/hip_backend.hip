@@ -291,11 +291,20 @@ public:
         info_.supported_ops = OpBit::CoreM0 | OpBit::MoeRoute;
         info_.supported_quants = QuantBit::F32 | QuantBit::F16 | QuantBit::BF16 |
                                  QuantBit::FP8_E4M3 | QuantBit::MXFP4 | QuantBit::AllGgml;
-        is_rdna3_ = (info_.arch.rfind("gfx11", 0) == 0);
+        if (info_.arch.rfind("gfx12", 0) == 0) {
+            mma_kind_ = si::gpu::GpuMmaKind::Rdna4Wmma;
+        } else if (info_.arch.rfind("gfx11", 0) == 0) {
+            mma_kind_ = si::gpu::GpuMmaKind::Rdna3Wmma;
+        } else if (info_.arch == "gfx908" || info_.arch == "gfx90a" || info_.arch == "gfx942") {
+            mma_kind_ = si::gpu::GpuMmaKind::CdnaMfma;
+        } else {
+            mma_kind_ = si::gpu::GpuMmaKind::None;
+        }
 
         char extra[256];
-        std::snprintf(extra, sizeof(extra), "gcn=%s wave=%d cus=%d integrated=%d",
-                      prop.gcnArchName, prop.warpSize, prop.multiProcessorCount, prop.integrated);
+        std::snprintf(extra, sizeof(extra), "gcn=%s wave=%d cus=%d integrated=%d mma=%u",
+                      prop.gcnArchName, prop.warpSize, prop.multiProcessorCount, prop.integrated,
+                      static_cast<unsigned>(mma_kind_));
         info_.extra_info = extra;
         return Status::ok();
     }
@@ -471,7 +480,7 @@ public:
                                p.M, p.N, p.K, p.trans_b ? 1u : 0u, p.alpha, p.beta);
             return check_launch();
         }
-        if (!si::gpu::launch_ggml_gemm(p.b_dtype, stream_->handle(), is_rdna3_,
+        if (!si::gpu::launch_ggml_gemm(p.b_dtype, stream_->handle(), mma_kind_,
                                        static_cast<const float*>(a.native_handle()),
                                        static_cast<const uint8_t*>(b.native_handle()),
                                        static_cast<float*>(c.native_handle()),
@@ -602,7 +611,7 @@ public:
 
 private:
     int dev_id_ = 0;
-    bool is_rdna3_ = false;
+    si::gpu::GpuMmaKind mma_kind_ = si::gpu::GpuMmaKind::None;
     DeviceInfo info_{};
     std::unique_ptr<HipStream> stream_;
     BufferPtr splitk_po_;
