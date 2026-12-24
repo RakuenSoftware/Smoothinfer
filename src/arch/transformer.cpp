@@ -1702,8 +1702,8 @@ Status TransformerModel::run_hc_read(Device& dev, Buffer& h_wide, const HcWeight
     auto& sc = scratch_for(dev);
     Stream& s = dev.default_stream();
 
-    // Ultra-fast fused M==1 HC path (optional prev hc_write + norm + down_inject + split + up + mix in 3 launches!).
-    if (seq_q == 1u && hc.down_inject.buf && hc.up.buf && inj_out) {
+    // Ultra-fast fused HC path (optional prev hc_write + norm + down_inject + split + up + mix!).
+    if (hc.down_inject.buf && hc.up.buf && inj_out) {
         const HcParams hp_fused{
             .tokens = seq_q, .hidden_dim = H, .hc_count = HC, .low_rank = LR,
             .eps = cfg_.rms_norm_eps, .add_one = cfg_.rms_norm_add_one,
@@ -3733,7 +3733,7 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
         if (cfg_.is_hc() && cfg_.hc_static) {
             if (!(st = run_static_hc_write(adev, *h_buf, *lw.shc_attn.mix.buf, *lw.shc_attn.write.buf, *proj_out, seq_q))) return st;
         } else if (cfg_.is_hc()) {
-            if (cur_dev == lw.ffn_dev && seq_q == 1u) {
+            if (cur_dev == lw.ffn_dev) {
                 pending_hc_y = proj_out;
                 pending_hc_inj = attn_hc_inj;
             } else {
@@ -4177,7 +4177,7 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
             if (cfg_.is_hc() && cfg_.hc_static) {
                 if (!(st = run_static_hc_write(fdev, *h_buf, *lw.shc_ffn.mix.buf, *lw.shc_ffn.write.buf, *moe_out_buf, seq_q))) return st;
             } else if (cfg_.is_hc()) {
-                if (seq_q == 1u && l + 1u < cfg_.num_layers && cvecs_.empty()) {
+                if (l + 1u < cfg_.num_layers && cvecs_.empty()) {
                     pending_hc_y = moe_out_buf;
                     pending_hc_inj = ffn_hc_inj;
                 } else {
@@ -4399,9 +4399,9 @@ StatusOr<std::vector<float>> TransformerModel::forward(std::span<const int32_t> 
         return logits_or;
     }
 
-    // Auto-chunk large prefill prompts (> 256 tokens) so tight-VRAM GPUs (e.g. 16 GB RTX 5080
-    // running 35B MoE in Regime 1) never OOM on activation scratch while keeping peak throughput!
-    constexpr uint32_t kMaxPrefillChunk = 256u;
+    // Auto-chunk large prefill prompts (> 512 tokens) so tight-VRAM GPUs (e.g. 16 GB RTX 5080
+    // running 35B MoE in Regime 1) never OOM on activation scratch while maximizing MoE weight reuse!
+    constexpr uint32_t kMaxPrefillChunk = 512u;
     if (tokens.size() > kMaxPrefillChunk) {
         Device* last_dev = nullptr;
         BufferPtr last_h;

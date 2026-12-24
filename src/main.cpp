@@ -104,7 +104,7 @@ void print_usage() {
         << "  --prefill-devices <l> Disaggregated prefill device list (requires --decode-devices)\n"
         << "  --decode-devices <l>  Disaggregated decode device list (requires --prefill-devices)\n"
         << "  --max-batch-size <N>  Continuous batching max concurrent slots (default: 4)\n"
-        << "  --prefill-chunk <N>   Continuous batching prefill chunk size (default: 128)\n"
+        << "  --prefill-chunk <N>   Continuous batching prefill chunk size (default: 512)\n"
         << "  --split <ratios>      Comma-separated split ratios (e.g. 0.6,0.4)\n"
         << "  --tp                  Use Weighted Heterogeneous Tensor Parallelism (Hetero-TP)\n"
         << "  --auto-parallel       Auto-select Hetero-TP vs Asymmetric PP via live all-reduce probe\n"
@@ -290,7 +290,7 @@ int main(int argc, char** argv) {
     std::string unix_socket_path;
     uint32_t max_kv_slots = 12;
     uint32_t max_batch_size = 1;
-    uint32_t prefill_chunk = 128;
+    uint32_t prefill_chunk = 512;
     std::string inspect_path;
     std::string model_path;
     std::string model_alias;

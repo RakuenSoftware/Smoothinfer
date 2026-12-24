@@ -149,6 +149,9 @@ RAD_GG_HD float rad_ggml_f16_to_f32(uint16_t h) {
 }
 
 RAD_GG_HD uint16_t rad_ggml_ld_u16(const uint8_t* p) {
+#if defined(__CUDA_ARCH__)
+    if (((uintptr_t)p & 1u) == 0u) return *reinterpret_cast<const uint16_t*>(p);
+#endif
     return (uint16_t)((uint32_t)p[0] | ((uint32_t)p[1] << 8));
 }
 
@@ -1058,17 +1061,21 @@ RAD_GG_HD void rad_ggml_unpack_w32_q8(const uint8_t* row, int unit, RadGgmlW32Q8
         const int ls = ((sl[u >> 1] >> (4 * (u & 1))) & 0xFu) | (((sh >> (2 * u)) & 3u) << 4);
         const uint8_t* qs = b + 8 + 16 * u;
         for (int g = 0; g < 4; ++g) {
-            const int j0 = 4 * g;
+            const uint32_t q4 = rad_ggml_ld_u32(qs + 4 * g);
+            const uint32_t b0 = q4 & 0xFFu;
+            const uint32_t b1 = (q4 >> 8) & 0xFFu;
+            const uint32_t b2 = (q4 >> 16) & 0xFFu;
+            const uint32_t b3 = q4 >> 24;
             out->q[g] = rad_ggml_pack_i8x4(
-                rad_ggml_kvalues_iq4nl[qs[j0 + 0] & 0xFu],
-                rad_ggml_kvalues_iq4nl[qs[j0 + 1] & 0xFu],
-                rad_ggml_kvalues_iq4nl[qs[j0 + 2] & 0xFu],
-                rad_ggml_kvalues_iq4nl[qs[j0 + 3] & 0xFu]);
+                rad_ggml_kvalues_iq4nl[b0 & 0xFu],
+                rad_ggml_kvalues_iq4nl[b1 & 0xFu],
+                rad_ggml_kvalues_iq4nl[b2 & 0xFu],
+                rad_ggml_kvalues_iq4nl[b3 & 0xFu]);
             out->q[g + 4] = rad_ggml_pack_i8x4(
-                rad_ggml_kvalues_iq4nl[qs[j0 + 0] >> 4],
-                rad_ggml_kvalues_iq4nl[qs[j0 + 1] >> 4],
-                rad_ggml_kvalues_iq4nl[qs[j0 + 2] >> 4],
-                rad_ggml_kvalues_iq4nl[qs[j0 + 3] >> 4]);
+                rad_ggml_kvalues_iq4nl[b0 >> 4],
+                rad_ggml_kvalues_iq4nl[b1 >> 4],
+                rad_ggml_kvalues_iq4nl[b2 >> 4],
+                rad_ggml_kvalues_iq4nl[b3 >> 4]);
         }
         out->d0 = out->d1 = d * (float)(ls - 32);
         out->m0 = out->m1 = 0.0f;
@@ -1077,12 +1084,14 @@ RAD_GG_HD void rad_ggml_unpack_w32_q8(const uint8_t* row, int unit, RadGgmlW32Q8
         const uint8_t* b = row + (size_t)blk * 98u;
         const float d = rad_ggml_f16_to_f32(rad_ggml_ld_u16(b));
         const uint8_t* qs = b + 2 + 8 * u;
-        const uint32_t aux = rad_ggml_ld_u32(b + 2 + 64 + 4 * u);
+        const uint32_t aux = (uint32_t)rad_ggml_ld_u16(b + 66 + 4 * u) |
+                             ((uint32_t)rad_ggml_ld_u16(b + 68 + 4 * u) << 16);
         const float db = d * (0.5f + (float)(aux >> 28)) * 0.5f;
         for (int l = 0; l < 4; ++l) {
             const uint8_t sgn = rad_ggml_ksigns_iq2xs[(aux >> (7 * l)) & 127u];
-            const uint32_t g1 = rad_ggml_iq3xxs_grid[qs[2 * l + 0]];
-            const uint32_t g2 = rad_ggml_iq3xxs_grid[qs[2 * l + 1]];
+            const uint16_t qp = rad_ggml_ld_u16(qs + 2 * l);
+            const uint32_t g1 = rad_ggml_iq3xxs_grid[qp & 0xFFu];
+            const uint32_t g2 = rad_ggml_iq3xxs_grid[qp >> 8];
             const uint32_t m1 = ((sgn & 1u) ? 0x000000FFu : 0u) | ((sgn & 2u) ? 0x0000FF00u : 0u) |
                                 ((sgn & 4u) ? 0x00FF0000u : 0u) | ((sgn & 8u) ? 0xFF000000u : 0u);
             const uint32_t m2 = ((sgn & 16u) ? 0x000000FFu : 0u) | ((sgn & 32u) ? 0x0000FF00u : 0u) |

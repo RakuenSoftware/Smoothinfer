@@ -1100,8 +1100,36 @@ k_attention_prefill_wmma(const float* __restrict__ Q, const uint32_t* __restrict
                 const uint32_t kv_base_w = ((t0 + kt) * n_kv_heads + kv_h) * h_words;
                 *reinterpret_cast<uint32_t*>(&s_KV[kt][p << 1u]) = Src[kv_base_w + p];
             }
+        } else if (kv_dtype == 5u) {
+            // Fast vectorized NVFP4 KV load: 1 uint32 (8 FP4 E2M1 nibbles) -> 4 half2 stores (8x fewer loads!)
+            constexpr uint32_t kWordsPerRow = HD >> 3u;
+            constexpr uint32_t kScW = (((HD + 15u) >> 4u) + 3u) >> 2u;
+            const uint32_t total_w = tile_n * kWordsPerRow;
+            for (uint32_t idx = tid; idx < total_w; idx += 128u) {
+                const uint32_t kt = idx / kWordsPerRow;
+                const uint32_t w  = idx % kWordsPerRow;
+                const uint32_t kv_base_w = ((t0 + kt) * n_kv_heads + kv_h) * h_words;
+                const float sc = __uint_as_float(Src[kv_base_w]);
+                const uint32_t blk = w >> 1u;
+                const uint32_t fp8 = (Src[kv_base_w + 1u + (blk >> 2u)] >> ((blk & 3u) * 8u)) & 0xFFu;
+                const float eff_s  = sc * kv_fp8_e4m3_pos_to_f32(fp8);
+                const uint32_t pk  = Src[kv_base_w + 1u + kScW + w];
+                const uint32_t d0  = w << 3u;
+                *reinterpret_cast<half2*>(&s_KV[kt][d0 + 0u]) = __floats2half2_rn(
+                    kv_fp4_e2m1_to_f32(pk & 0x0Fu) * eff_s,
+                    kv_fp4_e2m1_to_f32((pk >> 4u) & 0x0Fu) * eff_s);
+                *reinterpret_cast<half2*>(&s_KV[kt][d0 + 2u]) = __floats2half2_rn(
+                    kv_fp4_e2m1_to_f32((pk >> 8u) & 0x0Fu) * eff_s,
+                    kv_fp4_e2m1_to_f32((pk >> 12u) & 0x0Fu) * eff_s);
+                *reinterpret_cast<half2*>(&s_KV[kt][d0 + 4u]) = __floats2half2_rn(
+                    kv_fp4_e2m1_to_f32((pk >> 16u) & 0x0Fu) * eff_s,
+                    kv_fp4_e2m1_to_f32((pk >> 20u) & 0x0Fu) * eff_s);
+                *reinterpret_cast<half2*>(&s_KV[kt][d0 + 6u]) = __floats2half2_rn(
+                    kv_fp4_e2m1_to_f32((pk >> 24u) & 0x0Fu) * eff_s,
+                    kv_fp4_e2m1_to_f32((pk >> 28u) & 0x0Fu) * eff_s);
+            }
         } else {
-            // NVFP4 (kv_dtype == 5) or general fallback
+            // General fallback
             const uint32_t total_e = tile_n * HD;
             for (uint32_t idx = tid; idx < total_e; idx += 128u) {
                 const uint32_t kt = idx / HD;

@@ -1,8 +1,12 @@
 enable_language(CUDA)
 
 if(NOT SI_CUDA_ARCHITECTURES)
-  # Cover Turing (75), Ampere (80/86), Ada (89), Hopper (90), and Blackwell RTX 5080 (120).
-  set(SI_CUDA_ARCHITECTURES "75;80;86;89;90;120")
+  # Cover Turing (75), Ampere (80/86), Ada (89), Hopper (90), and Blackwell RTX 5080 (120a on CUDA 12.8+).
+  if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL "12.8")
+    set(SI_CUDA_ARCHITECTURES "75;80;86;89;90;120a")
+  else()
+    set(SI_CUDA_ARCHITECTURES "75;80;86;89;90")
+  endif()
 endif()
 
 add_library(si_cuda MODULE
@@ -25,6 +29,8 @@ target_include_directories(si_cuda PRIVATE
 
 target_link_libraries(si_cuda PRIVATE
   CUDA::cudart
+  CUDA::cublas
+  CUDA::cublasLt
   Threads::Threads
 )
 
