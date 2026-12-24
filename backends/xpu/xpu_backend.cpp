@@ -849,7 +849,8 @@ public:
                 const uint8_t* br = bp + static_cast<std::size_t>(col) * nb * 17u;
                 for (uint32_t blk = lid; blk < nb; blk += kWg) {
                     const uint8_t* pblk = br + blk * 17u;
-                    const uint32_t ebits = static_cast<uint32_t>(pblk[0]) << 23;
+                    const uint8_t e = pblk[0];
+                    const uint32_t ebits = (e < 2u) ? (0x00400000u << e) : (static_cast<uint32_t>(e) << 23);
                     float sc = 0.0f;
                     std::memcpy(&sc, &ebits, sizeof(sc));
                     float s[kRowsPass] = {0.0f, 0.0f, 0.0f, 0.0f};
@@ -857,10 +858,11 @@ public:
                         const uint8_t pk = pblk[1u + j];
                         const float q0 = fp4_e2m1_to_f32(pk & 0x0Fu);
                         const float q1 = fp4_e2m1_to_f32(pk >> 4);
-                        const uint32_t k0 = (blk << 5) + 2u * j;
+                        const uint32_t k0 = (blk << 5) + j;
+                        const uint32_t k1 = k0 + 16u;
                         for (uint32_t r = 0; r < mp; ++r) {
                             const float* ar = ap + static_cast<std::size_t>(m0 + r) * K;
-                            s[r] += ar[k0] * q0 + ar[k0 + 1u] * q1;
+                            s[r] += ar[k0] * q0 + ar[k1] * q1;
                         }
                     }
                     for (uint32_t r = 0; r < mp; ++r) acc[r] += s[r] * sc;
@@ -954,12 +956,13 @@ public:
             } else if (p.weight_dtype == DType::MXFP4) {
                 const uint32_t nb = p.hidden_dim >> 5;
                 const uint8_t* bp = tp + (static_cast<std::size_t>(ut) * nb + (d >> 5)) * 17u;
-                const uint32_t ebits = static_cast<uint32_t>(bp[0]) << 23;
+                const uint8_t e = bp[0];
+                const uint32_t ebits = (e < 2u) ? (0x00400000u << e) : (static_cast<uint32_t>(e) << 23);
                 float sc = 0.0f;
                 std::memcpy(&sc, &ebits, sizeof(sc));
                 const uint32_t j = d & 31u;
-                const uint8_t pk = bp[1u + (j >> 1)];
-                val = fp4_e2m1_to_f32(((j & 1u) == 0u) ? (pk & 0x0Fu) : (pk >> 4)) * sc;
+                const uint8_t pk = bp[1u + (j & 15u)];
+                val = fp4_e2m1_to_f32((j < 16u) ? (pk & 0x0Fu) : (pk >> 4)) * sc;
             }
             op[idx] = val * p.scale;
         });

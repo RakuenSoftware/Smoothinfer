@@ -33,6 +33,22 @@ inline void l2_norm_inplace(float* v, uint32_t n, float eps = 1e-6f) noexcept {
 
 inline void apply_output_gate_norm(float* oh, uint32_t hv, uint32_t t, uint32_t vh,
                                    uint32_t n_v_heads, const GdnStepInputs& in) noexcept {
+    if (in.gate_before_norm) {
+        if (in.z_gate) {
+            const float* zh = in.z_gate + (static_cast<std::size_t>(t) * n_v_heads + vh) * hv;
+            for (uint32_t iv = 0; iv < hv; ++iv) {
+                oh[iv] *= in.sigmoid_gate ? sigmoid_f32(zh[iv]) : silu_f32(zh[iv]);
+            }
+        }
+        float ss = 0.0f;
+        for (uint32_t iv = 0; iv < hv; ++iv) ss += oh[iv] * oh[iv];
+        const float inv_rms = 1.0f / std::sqrt(ss / static_cast<float>(hv) + in.norm_eps);
+        const float* nw = in.norm_weight ? (in.norm_weight + static_cast<std::size_t>(vh) * hv) : nullptr;
+        for (uint32_t iv = 0; iv < hv; ++iv) {
+            oh[iv] = oh[iv] * inv_rms * (nw ? nw[iv] : 1.0f);
+        }
+        return;
+    }
     if (in.norm_weight) {
         float ss = 0.0f;
         for (uint32_t iv = 0; iv < hv; ++iv) ss += oh[iv] * oh[iv];
@@ -60,8 +76,9 @@ inline void apply_output_gate_norm(float* oh, uint32_t hv, uint32_t t, uint32_t 
 void gdn_step_sequential_f32(GdnLayerState& st, const GdnStepInputs& in, float* out) noexcept {
     if (in.seq_len == 0 || st.n_v_heads == 0 || st.head_k_dim == 0 || st.head_v_dim == 0) return;
 
+    const uint32_t R = std::max<uint32_t>(1u, in.householder_count);
     const uint32_t q_dim = st.n_k_heads * st.head_k_dim;
-    const uint32_t k_dim = q_dim;
+    const uint32_t k_dim = R * q_dim;
     const uint32_t v_dim = st.n_v_heads * st.head_v_dim;
     const uint32_t W = st.conv_kernel;
     const uint32_t hist_len = (W > 1u) ? (W - 1u) : 1u;
@@ -96,66 +113,74 @@ void gdn_step_sequential_f32(GdnLayerState& st, const GdnStepInputs& in, float* 
             for (uint32_t c = 0; c < st.conv_dim; ++c) conv_out[c] = silu_f32(x_t[c]);
         }
 
-        // 2. Split Q, K, V and L2-normalize Q and K per head.
+        // 2. Split Q, K[R], V[R] and L2-normalize Q and each K[step] per head.
         std::memcpy(q_buf.data(), conv_out.data(), q_dim * sizeof(float));
         std::memcpy(k_buf.data(), conv_out.data() + q_dim, k_dim * sizeof(float));
         const float* v_t = conv_out.data() + q_dim + k_dim;
 
         for (uint32_t kh = 0; kh < st.n_k_heads; ++kh) {
             float* qh = q_buf.data() + static_cast<std::size_t>(kh) * st.head_k_dim;
-            float* kh_p = k_buf.data() + static_cast<std::size_t>(kh) * st.head_k_dim;
             l2_norm_inplace(qh, st.head_k_dim, 1e-6f);
-            l2_norm_inplace(kh_p, st.head_k_dim, 1e-6f);
             for (uint32_t d = 0; d < st.head_k_dim; ++d) qh[d] *= q_scale;
+            for (uint32_t step = 0; step < R; ++step) {
+                float* kh_p = k_buf.data() + (static_cast<std::size_t>(step) * st.n_k_heads + kh) * st.head_k_dim;
+                l2_norm_inplace(kh_p, st.head_k_dim, 1e-6f);
+            }
         }
 
-        // 3. Per-v-head gated delta-rule recurrent update.
+        // 3. Per-v-head gated delta-rule / Householder DeltaProduct recurrent update.
         float* o_t = out + static_cast<std::size_t>(t) * v_dim;
         for (uint32_t vh = 0; vh < st.n_v_heads; ++vh) {
             const uint32_t kh = (in.tiled_v_heads && st.n_k_heads > 0) ? (vh % st.n_k_heads) : (vh / kv_repeat);
             const float* qh = q_buf.data() + static_cast<std::size_t>(kh) * st.head_k_dim;
-            const float* kh_p = k_buf.data() + static_cast<std::size_t>(kh) * st.head_k_dim;
-            const float* vh_p = v_t + static_cast<std::size_t>(vh) * st.head_v_dim;
 
-            float decay = 1.0f;
+            float decay0 = 1.0f;
             if (in.alpha) {
                 const float a_val = in.alpha[static_cast<std::size_t>(t) * st.n_v_heads + vh];
                 const float bias_v = in.dt_bias ? in.dt_bias[vh] : 0.0f;
                 const float neg_a_exp = in.a_log
                     ? (in.a_is_neg_exp ? in.a_log[vh] : -std::exp(in.a_log[vh]))
                     : -1.0f;
-                const float g = neg_a_exp * softplus_f32(a_val + bias_v);
-                decay = std::exp(g);
+                float g = neg_a_exp * softplus_f32(a_val + bias_v);
+                if (in.decay_min < 0.0f) g = std::clamp(g, in.decay_min, 0.0f);
+                decay0 = std::exp(g);
             }
-            const float beta = in.beta_in
-                ? sigmoid_f32(in.beta_in[static_cast<std::size_t>(t) * st.n_v_heads + vh])
-                : 1.0f;
 
             float* S = st.ssm_state.data() +
                        static_cast<std::size_t>(vh) * st.head_v_dim * st.head_k_dim;
-
-            for (uint32_t iv = 0; iv < st.head_v_dim; ++iv) {
-                float* s_row = S + static_cast<std::size_t>(iv) * st.head_k_dim;
-                float pred = 0.0f;
-                for (uint32_t ik = 0; ik < st.head_k_dim; ++ik) {
-                    const float decayed = s_row[ik] * decay;
-                    s_row[ik] = decayed;
-                    pred += decayed * kh_p[ik];
-                }
-                v_pred[iv] = pred;
-            }
-
             float* oh = o_t + static_cast<std::size_t>(vh) * st.head_v_dim;
-            for (uint32_t iv = 0; iv < st.head_v_dim; ++iv) {
-                float* s_row = S + static_cast<std::size_t>(iv) * st.head_k_dim;
-                const float delta = beta * (vh_p[iv] - v_pred[iv]);
-                float acc = 0.0f;
-                for (uint32_t ik = 0; ik < st.head_k_dim; ++ik) {
-                    const float updated = s_row[ik] + delta * kh_p[ik];
-                    s_row[ik] = updated;
-                    acc += updated * qh[ik];
+
+            for (uint32_t step = 0; step < R; ++step) {
+                const float decay = (step == 0u) ? decay0 : 1.0f;
+                const float* kh_p = k_buf.data() + (static_cast<std::size_t>(step) * st.n_k_heads + kh) * st.head_k_dim;
+                const float* vh_p = v_t + (static_cast<std::size_t>(step) * st.n_v_heads + vh) * st.head_v_dim;
+                const float beta = in.beta_in
+                    ? sigmoid_f32(in.beta_in[(static_cast<std::size_t>(t) * R + step) * st.n_v_heads + vh])
+                    : 1.0f;
+
+                for (uint32_t iv = 0; iv < st.head_v_dim; ++iv) {
+                    float* s_row = S + static_cast<std::size_t>(iv) * st.head_k_dim;
+                    float pred = 0.0f;
+                    for (uint32_t ik = 0; ik < st.head_k_dim; ++ik) {
+                        const float decayed = s_row[ik] * decay;
+                        s_row[ik] = decayed;
+                        pred += decayed * kh_p[ik];
+                    }
+                    v_pred[iv] = pred;
                 }
-                oh[iv] = acc;
+
+                const bool is_last = (step + 1u == R);
+                for (uint32_t iv = 0; iv < st.head_v_dim; ++iv) {
+                    float* s_row = S + static_cast<std::size_t>(iv) * st.head_k_dim;
+                    const float delta = beta * (vh_p[iv] - v_pred[iv]);
+                    float acc = 0.0f;
+                    for (uint32_t ik = 0; ik < st.head_k_dim; ++ik) {
+                        const float updated = s_row[ik] + delta * kh_p[ik];
+                        s_row[ik] = updated;
+                        if (is_last) acc += updated * qh[ik];
+                    }
+                    if (is_last) oh[iv] = acc;
+                }
             }
 
             if (in.norm_weight || in.z_gate) {
@@ -404,7 +429,7 @@ void gdn_prefill_chunked_f32(GdnLayerState& st, const GdnStepInputs& in, float* 
 }
 
 void gdn_step_f32(GdnLayerState& st, const GdnStepInputs& in, float* out) noexcept {
-    if (in.seq_len >= 16u) {
+    if (in.seq_len >= 16u && in.householder_count <= 1u && !in.gate_before_norm && in.decay_min == 0.0f) {
         gdn_prefill_chunked_f32(st, in, out, 64u);
     } else {
         gdn_step_sequential_f32(st, in, out);

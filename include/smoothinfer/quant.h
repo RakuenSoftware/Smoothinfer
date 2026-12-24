@@ -54,10 +54,10 @@ struct BlockQ6_K {
 };
 static_assert(sizeof(BlockQ6_K) == 210);
 
-// OCP Microscaling FP4 (E2M1) with shared E8M0 exponent scale (17 bytes per 32 elements).
+// GGML-compatible OCP Microscaling FP4 (E2M1) with shared E8M0 exponent scale (17 bytes / 32 elems).
 struct BlockMXFP4 {
-    uint8_t e;       // E8M0 shared exponent: scale = 2^(e - 127)
-    uint8_t qs[16];  // 32x FP4 E2M1 packed nibbles (even=low, odd=high)
+    uint8_t e;       // E8M0 shared exponent: d_half = ggml_e8m0_to_fp32_half(e)
+    uint8_t qs[16];  // 32x FP4 E2M1 packed nibbles (low nibbles = 0..15, high nibbles = 16..31)
 };
 static_assert(sizeof(BlockMXFP4) == 17);
 #pragma pack(pop)
@@ -89,5 +89,8 @@ float vec_dot_quant_f32(DType b_dt, const float* a, const void* b_row, uint32_t 
 
 // AVX-512_VNNI accelerated Q8_1 activation x quantized weight dot product (returns false if dtype unsupported).
 bool vec_dot_q8_1_quant_vnni(DType b_dt, const BlockQ8_1* a_q8, const void* b_row, uint32_t k, float& out) noexcept;
+
+// High-bandwidth Q8_1 activation x GGML MXFP4 weight dot product (AVX-512 VNNI / AVX2 maddubs / scalar).
+float vec_dot_mxfp4_q8_1(const BlockQ8_1* a_q8, const void* b_row, uint32_t k) noexcept;
 
 } // namespace si

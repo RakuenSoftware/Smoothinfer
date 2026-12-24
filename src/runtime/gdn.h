@@ -62,6 +62,13 @@ struct GdnStepInputs {
     bool sigmoid_gate = false;
     // When true, V heads are in GGUF tiled order (kh = vh % n_k_heads) instead of HF grouped order (vh / kv_repeat).
     bool tiled_v_heads = false;
+    // NemoChonk Gated DeltaProduct (GDP) extensions:
+    //   householder_count > 1: r Householder updates per token (decay on step 0, read after step r-1)
+    //   decay_min < 0: clamps log-decay g to [decay_min, 0]
+    //   gate_before_norm: silu(z) applied BEFORE per-head RMSNorm, then multiplied by full norm_weight[nv * hv]
+    uint32_t householder_count = 1;
+    float decay_min = 0.0f;
+    bool gate_before_norm = false;
 };
 
 // Exact token-by-token sequential GDN recurrence (decode path & reference oracle).

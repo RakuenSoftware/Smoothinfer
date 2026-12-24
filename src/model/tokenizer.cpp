@@ -68,10 +68,20 @@ Tokenizer::Tokenizer(const TokenizerSpec& spec)
     }
     // Collect control/chat special tokens (longest first) so chat templates split cleanly before BPE.
     auto is_special_piece = [](const std::string& p) -> bool {
-        if (p.size() < 3 || p.front() != '<' || p.back() != '>') return false;
-        if (p.size() >= 4 && p[1] == '|' && p[p.size() - 2] == '|') return true;
-        return p == "<s>" || p == "</s>" || p == "<bos>" || p == "<eos>" ||
-               p == "<think>" || p == "</think>" || p == "<start_of_turn>" || p == "<end_of_turn>";
+        if (p.size() < 3) return false;
+        if (p.front() == '<' && p.back() == '>') {
+            if (p.size() >= 4 && p[1] == '|' && p[p.size() - 2] == '|') return true;
+            return p == "<s>" || p == "</s>" || p == "<bos>" || p == "<eos>" ||
+                   p == "<think>" || p == "</think>" || p == "<start_of_turn>" || p == "<end_of_turn>";
+        }
+        if (p.front() == '[' && p.back() == ']') {
+            return p == "[INST]" || p == "[/INST]" ||
+                   p == "[SYSTEM_PROMPT]" || p == "[/SYSTEM_PROMPT]" ||
+                   p == "[THINK]" || p == "[/THINK]" ||
+                   p == "[AVAILABLE_TOOLS]" || p == "[/AVAILABLE_TOOLS]" ||
+                   p == "[TOOL_CALLS]" || p == "[TOOL_RESULTS]" || p == "[/TOOL_RESULTS]";
+        }
+        return false;
     };
     for (std::size_t i = 0; i < vocab_.size(); ++i) {
         if (is_special_piece(vocab_[i])) {

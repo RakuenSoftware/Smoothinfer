@@ -259,7 +259,7 @@ struct SigmoidMulParams {
     bool scalar_gate = false;
 };
 
-// On-device Gated DeltaNet (GDN) step.
+// On-device Gated DeltaNet (GDN) / Gated DeltaProduct (GDP) step.
 struct GdnGpuParams {
     uint32_t seq_len = 0;
     uint32_t conv_dim = 0;
@@ -274,6 +274,9 @@ struct GdnGpuParams {
     bool a_is_neg_exp = true;
     bool sigmoid_gate = true;
     bool tiled_v_heads = false;
+    uint32_t householder_count = 1;  // 1 = standard GDN; 3 = NemoChonk GDP
+    float decay_min = 0.0f;          // < 0 clamps log-decay g to [decay_min, 0]
+    bool gate_before_norm = false;   // NemoChonk GDP: silu(z) -> RMSNorm -> * ssm_norm[vh*hv+d]
 };
 
 // On-device Qwen4-Exp Per-Layer Embedding (PLE) gate + dilated causal conv1d + residual add.
@@ -302,6 +305,12 @@ struct MoeFusedParams {
     // Optional fused gated shared expert (0 when absent)
     uint32_t shexp_ff = 0;
     DType shexp_dtype = DType::F32;
+    // NemoChonk extensions: non-gated ReLU-clamp-sqr, sigmoid router + bias + weights scale
+    bool non_gated = false;
+    float relu_clamp = 0.0f;
+    bool sigmoid_gating = false;
+    bool router_bias_on_logits = false;
+    float weights_scale = 1.0f;
 };
 
 class Device {
@@ -310,6 +319,7 @@ public:
 
     virtual const DeviceInfo& info() const noexcept = 0;
     virtual DeviceInfo& mutable_info() noexcept = 0;
+    virtual uint64_t query_free_mem_bytes() const noexcept { return info().mem_avail_bytes; }
 
     virtual StatusOr<BufferPtr> allocate(std::size_t bytes, MemDomain domain = MemDomain::DeviceLocal) = 0;
 
@@ -533,11 +543,31 @@ public:
                                     const Buffer* shexp_gate = nullptr,
                                     const Buffer* shexp_up = nullptr,
                                     const Buffer* shexp_down = nullptr,
-                                    const Buffer* shexp_gate_inp = nullptr) {
+                                    const Buffer* shexp_gate_inp = nullptr,
+                                    const Buffer* router_bias = nullptr) {
         (void)stream; (void)x; (void)router_logits; (void)gate_exps;
         (void)up_exps; (void)down_exps; (void)out; (void)p;
-        (void)shexp_gate; (void)shexp_up; (void)shexp_down; (void)shexp_gate_inp;
+        (void)shexp_gate; (void)shexp_up; (void)shexp_down; (void)shexp_gate_inp; (void)router_bias;
         return Status::unimplemented(info().id + ": op_moe_fused_ffn not implemented");
+    }
+
+    // Optional NemoChonk static multi-stream Hyper-Connection read/write & soft-clamped ReLU^2.
+    virtual Status op_hc_static_read(Stream& stream, const Buffer& h_streams,
+                                     const Buffer& w_read, const Buffer& norm_w,
+                                     Buffer& x_out, const HcParams& p) {
+        (void)stream; (void)h_streams; (void)w_read; (void)norm_w; (void)x_out; (void)p;
+        return Status::unimplemented(info().id + ": op_hc_static_read not implemented");
+    }
+    virtual Status op_hc_static_write(Stream& stream, Buffer& h_streams,
+                                      const Buffer& mix_w, const Buffer& w_write,
+                                      const Buffer& y, const HcParams& p) {
+        (void)stream; (void)h_streams; (void)mix_w; (void)w_write; (void)y; (void)p;
+        return Status::unimplemented(info().id + ": op_hc_static_write not implemented");
+    }
+    virtual Status op_relu_clamp_sqr(Stream& stream, const Buffer& x, Buffer& y,
+                                     uint32_t count, float cap) {
+        (void)stream; (void)x; (void)y; (void)count; (void)cap;
+        return Status::unimplemented(info().id + ": op_relu_clamp_sqr not implemented");
     }
 
     // Optional single-token (M==1) CUDA/HIP Graph capture & replay to eliminate host launch overhead.

@@ -24,7 +24,8 @@ Status PagedKVCache::init(const ModelConfig& cfg, const PlacementPlan& plan, uin
     layers_.resize(cfg.num_layers);
     for (uint32_t l = 0; l < cfg.num_layers; ++l) {
         // Hybrid GDN / SSM linear-attention layers maintain fixed-size recurrent state, not token KV pools.
-        if (cfg.is_gdn_layer(l)) continue;
+        if (cfg.is_gdn_layer(l) || cfg.layer_num_kv_heads(l) == 0u) continue;
+        const uint32_t layer_kvh = cfg.layer_num_kv_heads(l);
         const auto& lp = plan.layers[l];
         if (!lp.tp_shards.empty()) {
             layers_[l].shards.reserve(lp.tp_shards.size());
@@ -48,14 +49,14 @@ Status PagedKVCache::init(const ModelConfig& cfg, const PlacementPlan& plan, uin
                 return Status::invalid_argument("Null attn_device in PlacementPlan at layer " + std::to_string(l));
             }
             const std::size_t bytes =
-                static_cast<std::size_t>(max_blocks_) * kBlockSize * n_kv_heads_ * head_stride;
+                static_cast<std::size_t>(max_blocks_) * kBlockSize * layer_kvh * head_stride;
             auto k_or = dev->allocate(bytes, MemDomain::DeviceLocal);
             if (!k_or) return k_or.status();
             auto v_or = dev->allocate(bytes, MemDomain::DeviceLocal);
             if (!v_or) return v_or.status();
             layers_[l].shards.push_back(ShardKV{
                 .device = dev,
-                .n_kv_heads = n_kv_heads_,
+                .n_kv_heads = layer_kvh,
                 .k_pool = std::move(*k_or),
                 .v_pool = std::move(*v_or),
             });

@@ -160,6 +160,21 @@ private:
         bool valid() const noexcept { return norm.buf && up.buf && (down_inject.buf || down.buf); }
     };
 
+    struct StaticHcWeights {
+        WeightBuf read;   // [hc_count] F32
+        WeightBuf write;  // [hc_count] F32
+        WeightBuf mix;    // [hc_count, hc_count] F32
+        bool valid() const noexcept { return read.buf && write.buf && mix.buf; }
+    };
+
+    struct HostStackedExps {
+        const uint8_t* data = nullptr;  // Zero-copy pointer into host_mmaps_
+        DType dtype = DType::MXFP4;
+        std::size_t row_bytes = 0;
+        std::size_t exp_bytes = 0;
+        bool valid() const noexcept { return data != nullptr; }
+    };
+
     struct PleLayerWeights {
         bool active = false;
         WeightBuf key_proj;     // [hc*H, ple_embed_dim]
@@ -189,6 +204,18 @@ private:
         HcWeights hc_attn;
         HcWeights hc_ffn;
 
+        // Optional NemoChonk static multi-stream Hyper-Connections
+        StaticHcWeights shc_attn;
+        StaticHcWeights shc_ffn;
+        WeightBuf shc_moe_read;       // [hc_count] F32 shortcut read before attn
+        WeightBuf ffn_pre_exp_norm;   // [H] F32 shortcut RMSNorm
+
+        // Per-layer FFN / MoE schedule flags
+        bool has_ffn = true;
+        bool is_moe_layer = false;
+        uint32_t layer_ffn_dim = 0;
+        uint32_t layer_moe_ffn_dim = 0;
+
         // Optional Qwen4-Exp Per-Layer Embedding (PLE) layer weights
         PleLayerWeights ple;
 
@@ -214,9 +241,16 @@ private:
         WeightBuf ffn_gate, ffn_up, ffn_down;
         // MoE FFN
         WeightBuf moe_router;
+        WeightBuf moe_exp_probs_b;    // Optional router selection bias [E] F32 (NemoChonk)
+        std::vector<float> moe_exp_probs_b_host;
+        WeightBuf moe_latent_down;    // Optional latent MoE projection [moe_latent_size, H]
+        WeightBuf moe_latent_up;      // Optional latent MoE projection [H, moe_latent_size]
+        WeightBuf moe_routed_norm;    // Optional latent MoE RMSNorm [moe_latent_size]
         // Contiguous stacked expert weights on ffn_dev when all experts co-locate (zero-sync GPU MoE!)
         WeightBuf moe_gate_exps, moe_up_exps, moe_down_exps;
-        // Optional gated shared expert (Qwen3-Next / Qwen4-Exp)
+        // Zero-copy host-mmap stacked MXFP4 experts when VRAM budget is full (0 extra RAM!)
+        HostStackedExps host_moe_up_exps, host_moe_down_exps;
+        // Optional gated or non-gated shared expert (Qwen3-Next / Qwen4-Exp / NemoChonk)
         WeightBuf shexp_gate, shexp_up, shexp_down, shexp_gate_inp;
         std::vector<ExpertWeights> experts;
         // Weighted Hetero-TP shards (non-empty when TP is enabled on this layer)
@@ -252,6 +286,17 @@ private:
                        const Buffer* prev_y = nullptr, const Buffer* prev_inj = nullptr);
     Status run_hc_write(Device& dev, const Buffer& y, const Buffer& inj,
                         Buffer& h_wide, uint32_t seq_q);
+    Status run_static_hc_read(Device& dev, const Buffer& h_streams,
+                              const Buffer& w_read, const Buffer& norm_w,
+                              Buffer& x_out, uint32_t seq_q);
+    Status run_static_hc_write(Device& dev, Buffer& h_streams,
+                               const Buffer& mix_w, const Buffer& w_write,
+                               const Buffer& y, uint32_t seq_q);
+    Status run_relu_clamp_sqr(Device& dev, const Buffer& x, Buffer& y, uint32_t count);
+    void run_host_mxfp4_moe(const LayerWeights& lw, uint32_t layer_idx,
+                            const float* latent_host, const float* router_logits_host,
+                            uint32_t seq_q, uint32_t lat_dim, uint32_t ff_dim,
+                            float* latent_out_host);
 
     struct MergedWeightBackup {
         WeightBuf* target = nullptr;
@@ -270,6 +315,7 @@ private:
         BufferPtr hc_n, hc_lo_inj, hc_lo, hc_inj, hc_inj_b, hc_gate, hc_x, ple_emb;
         BufferPtr gdn_qkvz, gdn_ba, gdn_out;
         BufferPtr moe_logits, moe_out, shexp_gate, shexp_up, shexp_act, shexp_out, shexp_sg;
+        BufferPtr moe_shortcut, moe_latent, moe_latent_out, moe_latent_norm;
     };
     DeviceScratch& scratch_for(Device& dev) { return scratch_[&dev]; }
     static StatusOr<BufferPtr> ensure_scratch(Device& dev, BufferPtr& slot, std::size_t bytes);
@@ -305,6 +351,7 @@ private:
 
     WeightBuf token_embd_;
     WeightBuf output_norm_;
+    WeightBuf hc_head_read_;        // NemoChonk static HC head read [hc_count]
     HcWeights output_hc_;           // Qwen4-Exp final HC collapse (replaces output_norm_)
     WeightBuf lm_head_;
     std::vector<LayerWeights> layers_;

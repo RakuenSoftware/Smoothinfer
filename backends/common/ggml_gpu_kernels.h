@@ -55,6 +55,44 @@ __device__ __forceinline__ float fp4_e2m1_to_f32(uint32_t nib) {
     return kLut[nib & 0x0Fu];
 }
 
+__device__ __forceinline__ float e8m0_to_f32_half_gpu(uint8_t e) {
+    const uint32_t bits = (e < 2u) ? (0x00200000u << e) : (static_cast<uint32_t>(e - 1u) << 23u);
+    float f;
+    std::memcpy(&f, &bits, sizeof(f));
+    return f;
+}
+
+__device__ __forceinline__ int8_t mxfp4_nib_to_i8(uint32_t nib) {
+    const uint32_t mag = nib & 7u;
+    const int32_t v = (mag < 5u) ? static_cast<int32_t>(mag)
+                                 : ((mag == 5u) ? 6 : ((mag == 6u) ? 8 : 12));
+    return static_cast<int8_t>((nib & 8u) ? -v : v);
+}
+
+// High-throughput GGML MXFP4 block (17B / 32 elems) dot Q8_1 using hardware dp4a/sdot4.
+__device__ __forceinline__ float rad_ggml_dot32_mxfp4_q8_1(const uint8_t* w_row, uint32_t u,
+                                                           const RadGgmlQ8_1& x) {
+    const uint8_t* bp = w_row + static_cast<std::size_t>(u) * 17u;
+    const float d = e8m0_to_f32_half_gpu(bp[0]);
+    int32_t dp = 0;
+    #pragma unroll
+    for (uint32_t g = 0u; g < 4u; ++g) {
+        const uint8_t b0 = bp[1u + (g << 2u) + 0u];
+        const uint8_t b1 = bp[1u + (g << 2u) + 1u];
+        const uint8_t b2 = bp[1u + (g << 2u) + 2u];
+        const uint8_t b3 = bp[1u + (g << 2u) + 3u];
+        const int32_t q_lo = rad_ggml_pack_i8x4(
+            mxfp4_nib_to_i8(b0 & 0x0Fu), mxfp4_nib_to_i8(b1 & 0x0Fu),
+            mxfp4_nib_to_i8(b2 & 0x0Fu), mxfp4_nib_to_i8(b3 & 0x0Fu));
+        const int32_t q_hi = rad_ggml_pack_i8x4(
+            mxfp4_nib_to_i8(b0 >> 4u), mxfp4_nib_to_i8(b1 >> 4u),
+            mxfp4_nib_to_i8(b2 >> 4u), mxfp4_nib_to_i8(b3 >> 4u));
+        dp = rad_ggml_sdot4(q_lo, x.q[g], dp);
+        dp = rad_ggml_sdot4(q_hi, x.q[g + 4u], dp);
+    }
+    return (d * x.d) * static_cast<float>(dp);
+}
+
 // 32-lane sub-warp reduction portable across CUDA warp32, RDNA wave32, and Vega20/CDNA wave64.
 __device__ __forceinline__ float subwarp32_sum(float v) {
 #if defined(__CUDACC__)
@@ -1138,11 +1176,10 @@ k_gemm_dense_cuda_wmma(const float* __restrict__ A, const uint8_t* __restrict__ 
                     bv = fp8_e4m3_to_f32(B[static_cast<std::size_t>(gn) * K + k0 + c]);
                 } else if (b_dtype == 8u) {
                     const uint8_t* bp = B + (static_cast<std::size_t>(gn) * n_units + u) * 17u;
-                    const uint32_t ebits = static_cast<uint32_t>(bp[0]) << 23;
-                    float sc;
-                    std::memcpy(&sc, &ebits, sizeof(sc));
-                    const uint8_t pk = bp[1 + (c >> 1)];
-                    bv = fp4_e2m1_to_f32(((c & 1u) == 0u) ? (pk & 0x0Fu) : (pk >> 4)) * sc;
+                    const float d = e8m0_to_f32_half_gpu(bp[0]);
+                    const uint8_t pk = bp[1u + (c & 15u)];
+                    const int8_t qv = mxfp4_nib_to_i8((c < 16u) ? (pk & 0x0Fu) : (pk >> 4u));
+                    bv = static_cast<float>(qv) * d;
                 }
             }
             s_B[r][c] = __float2half(bv);
@@ -1281,22 +1318,21 @@ k_gemm_dense_lowp(const float* __restrict__ A, const uint8_t* __restrict__ B, fl
             const uint8_t* brow = B + static_cast<std::size_t>(col) * nb * 17u;
             for (uint32_t blk = static_cast<uint32_t>(lane); blk < nb; blk += 32u) {
                 const uint8_t* bp = brow + blk * 17u;
-                const uint32_t ebits = static_cast<uint32_t>(bp[0]) << 23;
-                float sc;
-                std::memcpy(&sc, &ebits, sizeof(sc));
+                const float d = e8m0_to_f32_half_gpu(bp[0]);
                 float s[kRowsPass] = {0.0f, 0.0f, 0.0f, 0.0f};
                 #pragma unroll
-                for (int j = 0; j < 16; ++j) {
-                    const uint8_t pk = bp[1 + j];
-                    const float q0 = fp4_e2m1_to_f32(pk & 0x0Fu);
-                    const float q1 = fp4_e2m1_to_f32(pk >> 4);
-                    const uint32_t k0 = (blk << 5) + 2 * j;
+                for (uint32_t j = 0u; j < 16u; ++j) {
+                    const uint8_t pk = bp[1u + j];
+                    const float q0 = static_cast<float>(mxfp4_nib_to_i8(pk & 0x0Fu));
+                    const float q1 = static_cast<float>(mxfp4_nib_to_i8(pk >> 4u));
+                    const uint32_t k0 = (blk << 5u) + j;
+                    const uint32_t k1 = k0 + 16u;
                     for (int r = 0; r < mp; ++r) {
                         const float* ar = A + static_cast<std::size_t>(m0 + r) * K;
-                        s[r] = fmaf(ar[k0], q0, fmaf(ar[k0 + 1], q1, s[r]));
+                        s[r] = fmaf(ar[k0], q0, fmaf(ar[k1], q1, s[r]));
                     }
                 }
-                for (int r = 0; r < mp; ++r) acc[r] = fmaf(s[r], sc, acc[r]);
+                for (int r = 0; r < mp; ++r) acc[r] = fmaf(s[r], d, acc[r]);
             }
         }
 
@@ -1309,6 +1345,31 @@ k_gemm_dense_lowp(const float* __restrict__ A, const uint8_t* __restrict__ B, fl
                 C[oi] = val;
             }
         }
+    }
+}
+
+// 4b. High-Bandwidth Pre-Quantized Q8_1 x MXFP4 Decode GEMV (M == 1, hardware dp4a!)
+__global__ void __launch_bounds__(128)
+k_gemv_mxfp4_m1(const RadGgmlQ8_1* __restrict__ q8_a, const uint8_t* __restrict__ B,
+                float* __restrict__ C, uint32_t N, uint32_t K, std::size_t row_bytes,
+                float alpha, float beta) {
+    const uint32_t tid   = threadIdx.x;
+    const uint32_t warp  = tid >> 5u;
+    const uint32_t lane  = tid & 31u;
+    const uint32_t n_col = blockIdx.x * 4u + warp;
+    if (n_col >= N) return;
+
+    const uint32_t n_units = K >> 5u;
+    const uint8_t* w_row = B + static_cast<std::size_t>(n_col) * row_bytes;
+    float acc = 0.0f;
+    for (uint32_t u = lane; u < n_units; u += 32u) {
+        acc += rad_ggml_dot32_mxfp4_q8_1(w_row, u, q8_a[u]);
+    }
+    const float sum = subwarp32_sum(acc);
+    if (lane == 0u) {
+        float val = alpha * sum;
+        if (beta != 0.0f) val += beta * C[n_col];
+        C[n_col] = val;
     }
 }
 
@@ -1362,12 +1423,10 @@ __global__ void k_embedding_dense_lowp(const uint8_t* __restrict__ table, const 
     } else if (w_dtype == 8u) {
         const uint32_t nb = hidden_dim >> 5;
         const uint8_t* bp = table + (static_cast<std::size_t>(ut) * nb + (d >> 5)) * 17u;
-        const uint32_t ebits = static_cast<uint32_t>(bp[0]) << 23;
-        float sc;
-        std::memcpy(&sc, &ebits, sizeof(sc));
+        const float sc = e8m0_to_f32_half_gpu(bp[0]);
         const uint32_t j = d & 31u;
-        const uint8_t pk = bp[1 + (j >> 1)];
-        val = fp4_e2m1_to_f32(((j & 1u) == 0u) ? (pk & 0x0Fu) : (pk >> 4)) * sc;
+        const uint8_t pk = bp[1u + (j & 15u)];
+        val = static_cast<float>(mxfp4_nib_to_i8((j < 16u) ? (pk & 0x0Fu) : (pk >> 4u))) * sc;
     }
     out[idx] = val * scale;
 }
@@ -1391,6 +1450,13 @@ inline bool launch_ggml_gemm(DType dt, StreamT stream, GpuMmaKind mma_kind,
         else return false;
         if (mma_kind == GpuMmaKind::CudaWmma && M >= 16u && (K & 31u) == 0u) {
             k_gemm_dense_cuda_wmma<<<dense_wmma_grd, 128u, 0, stream>>>(A, B, C, M, N, K, code, alpha, beta);
+            return true;
+        }
+        if (dt == DType::MXFP4 && M == 1u && q8_scratch != nullptr && (K & 31u) == 0u) {
+            const uint32_t total_slabs = K >> 5u;
+            k_quantize_q8_1<<<(total_slabs + 3u) / 4u, 128u, 0, stream>>>(A, q8_scratch, total_slabs);
+            const std::size_t rb_mx = dtype_nbytes(DType::MXFP4, K);
+            k_gemv_mxfp4_m1<<<(N + 3u) / 4u, 128u, 0, stream>>>(q8_scratch, B, C, N, K, rb_mx, alpha, beta);
             return true;
         }
         const dim3 grd((N + 7u) / 8u, 1u, 1u);

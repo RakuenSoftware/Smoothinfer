@@ -143,14 +143,15 @@ void main() {
         // Native FP8 E4M3FN
         val = fp8_e4m3_to_f32(read_u8(utid * pc.hidden_dim + d));
     } else if (pc.weight_dtype == 8u) {
-        // Native OCP MXFP4 (17 bytes per 32 elements)
+        // GGML-compatible OCP MXFP4 (17 bytes per 32 elements: low nibbles 0..15, high nibbles 16..31)
         uint nb = pc.hidden_dim / 32u;
         uint blk = d / 32u;
         uint j = d % 32u;
         uint boff = (utid * nb + blk) * 17u;
-        float sc = uintBitsToFloat(read_u8(boff) << 23u);
-        uint pk = read_u8(boff + 1u + (j >> 1u));
-        uint nib = ((j & 1u) == 0u) ? (pk & 0x0Fu) : (pk >> 4u);
+        uint e = read_u8(boff);
+        float sc = uintBitsToFloat((e < 2u) ? (0x00400000u << e) : (e << 23u));
+        uint pk = read_u8(boff + 1u + (j & 15u));
+        uint nib = (j < 16u) ? (pk & 0x0Fu) : (pk >> 4u);
         val = kFp4Lut[nib] * sc;
     } else if (pc.weight_dtype == 9u) {
         // Native Q5_K (176B / 256)

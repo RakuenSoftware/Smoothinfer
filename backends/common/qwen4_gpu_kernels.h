@@ -121,6 +121,94 @@ __global__ void k_hc_write(const float* __restrict__ Y, const float* __restrict_
                   Y[static_cast<std::size_t>(t) * hidden_dim + d], H[idx]);
 }
 
+// NemoChonk static multi-stream HC read + fused RMSNorm:
+//   sum[t, d] = sum_{c=0..hc-1} W_read[c] * H[t, c*H + d]
+//   X_out[t, d] = sum[t, d] * rsqrt(mean(sum^2) + eps) * NormW[d]
+// Grid = (tokens), block = 256.
+__global__ void __launch_bounds__(256)
+k_hc_static_read(const float* __restrict__ H,
+                 const float* __restrict__ W_read,
+                 const float* __restrict__ NormW,
+                 float* __restrict__ X_out,
+                 uint32_t tokens, uint32_t hidden_dim, uint32_t hc_count, float eps) {
+    const uint32_t t = blockIdx.x;
+    if (t >= tokens) return;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t hn = hc_count * hidden_dim;
+    const std::size_t t_base = static_cast<std::size_t>(t) * hn;
+    float* out_t = X_out + static_cast<std::size_t>(t) * hidden_dim;
+
+    float w_loc[8];
+    for (uint32_t c = 0u; c < hc_count && c < 8u; ++c) w_loc[c] = W_read[c];
+
+    __shared__ float s_sum[256];
+    float local_ss = 0.0f;
+    for (uint32_t d = tid; d < hidden_dim; d += 256u) {
+        float acc = 0.0f;
+        for (uint32_t c = 0u; c < hc_count && c < 8u; ++c) {
+            acc = fmaf(w_loc[c], H[t_base + static_cast<std::size_t>(c) * hidden_dim + d], acc);
+        }
+        out_t[d] = acc;
+        local_ss = fmaf(acc, acc, local_ss);
+    }
+    s_sum[tid] = local_ss;
+    __syncthreads();
+    for (uint32_t st = 128u; st > 0u; st >>= 1u) {
+        if (tid < st) s_sum[tid] += s_sum[tid + st];
+        __syncthreads();
+    }
+    const float inv_rms = rsqrtf(s_sum[0] / static_cast<float>(hidden_dim) + eps);
+    for (uint32_t d = tid; d < hidden_dim; d += 256u) {
+        out_t[d] = out_t[d] * inv_rms * NormW[d];
+    }
+}
+
+// NemoChonk static multi-stream HC in-place write + stream mix:
+//   S_new[t, co, d] = sum_{ci=0..hc-1} Mix[co*hc + ci] * S[t, ci, d] + W_write[co] * Y[t, d]
+// Grid = ((tokens * hidden_dim + 255) / 256), block = 256.
+__global__ void __launch_bounds__(256)
+k_hc_static_write(float* __restrict__ H,
+                  const float* __restrict__ Mix,
+                  const float* __restrict__ W_write,
+                  const float* __restrict__ Y,
+                  uint32_t tokens, uint32_t hidden_dim, uint32_t hc_count) {
+    const uint32_t idx = blockIdx.x * 256u + threadIdx.x;
+    const uint32_t total = tokens * hidden_dim;
+    if (idx >= total) return;
+    const uint32_t t = idx / hidden_dim;
+    const uint32_t d = idx % hidden_dim;
+    const uint32_t hn = hc_count * hidden_dim;
+    const std::size_t t_base = static_cast<std::size_t>(t) * hn + d;
+
+    float s_old[8];
+    for (uint32_t c = 0u; c < hc_count && c < 8u; ++c) {
+        s_old[c] = H[t_base + static_cast<std::size_t>(c) * hidden_dim];
+    }
+    const float yv = Y[idx];
+    for (uint32_t co = 0u; co < hc_count && co < 8u; ++co) {
+        float acc = W_write[co] * yv;
+        for (uint32_t ci = 0u; ci < hc_count && ci < 8u; ++ci) {
+            acc = fmaf(Mix[co * hc_count + ci], s_old[ci], acc);
+        }
+        H[t_base + static_cast<std::size_t>(co) * hidden_dim] = acc;
+    }
+}
+
+// Soft-tanh clamped ReLU^2 activation (NemoChonk):
+//   a = (cap > 0) ? cap * tanh(x / cap) : x; y = max(a, 0); out = y * y;
+__device__ __forceinline__ float relu_clamp_sqr_f32(float x, float cap) {
+    const float a = (cap > 0.0f) ? (cap * tanhf(x / cap)) : x;
+    const float y = (a > 0.0f) ? a : 0.0f;
+    return y * y;
+}
+
+__global__ void __launch_bounds__(256)
+k_relu_clamp_sqr(const float* __restrict__ X, float* __restrict__ Y, uint32_t count, float cap) {
+    const uint32_t idx = blockIdx.x * 256u + threadIdx.x;
+    if (idx >= count) return;
+    Y[idx] = relu_clamp_sqr_f32(X[idx], cap);
+}
+
 // ----------------------------------------------------------------------------
 // 1b. Ultra-Fast Fused M == 1 Hyper-Connection Kernels (7 launches -> 3 launches!)
 //     Fuses optional prev hc_write + grouped RMSNorm + Q8_1 quantize in 1 kernel,
@@ -720,18 +808,19 @@ __global__ void k_gdn_conv1d(const float* __restrict__ QKVZ, uint32_t qkvz_strid
     if (W > 3u) ch_hist[2] = h2;
 }
 
-// L2-normalizes Q and K heads inside ConvOut[seq_len, conv_dim] in place, scaling Q by 1/sqrt(head_k).
-// Grid = (seq_len, 2 * n_k_heads), block = 64.
+// L2-normalizes Q and K[0..R-1] heads inside ConvOut[seq_len, conv_dim] in place, scaling Q by 1/sqrt(head_k).
+// Grid = (seq_len, (1 + R) * n_k_heads), block = 64.
 __global__ void k_gdn_l2norm_qk(float* __restrict__ ConvOut,
                                 uint32_t seq_len, uint32_t conv_dim,
-                                uint32_t n_k_heads, uint32_t head_k_dim) {
+                                uint32_t n_k_heads, uint32_t head_k_dim,
+                                uint32_t householder_count = 1u) {
     const uint32_t t = blockIdx.x;
     const uint32_t hh = blockIdx.y;
-    if (t >= seq_len || hh >= 2u * n_k_heads) return;
+    const uint32_t R = (householder_count > 0u) ? householder_count : 1u;
+    if (t >= seq_len || hh >= (1u + R) * n_k_heads) return;
     const bool is_q = (hh < n_k_heads);
-    const uint32_t kh = is_q ? hh : (hh - n_k_heads);
     float* vec = ConvOut + static_cast<std::size_t>(t) * conv_dim +
-                 (is_q ? 0u : n_k_heads * head_k_dim) + kh * head_k_dim;
+                 static_cast<std::size_t>(hh) * head_k_dim;
 
     __shared__ float s_sum[64];
     float local = 0.0f;
@@ -752,9 +841,9 @@ __global__ void k_gdn_l2norm_qk(float* __restrict__ ConvOut,
     }
 }
 
-// Per-V-head GDN recurrent state update + gated RMSNorm output.
-// Grid = (n_v_heads), block = 128 (or head_v_dim <= 256).
-// Keeps S[vh, iv, 0..hk-1] in fast L1/registers across all tokens in seq_len!
+// Per-V-head GDN / Gated DeltaProduct (GDP, R=3) recurrent state update + gated RMSNorm output.
+// Grid = (n_v_heads), block = 256.
+// Keeps S[vh, iv, 0..hk-1] in fast registers across all tokens in seq_len for both 128x128 & 64x128!
 __global__ void __launch_bounds__(256)
 k_gdn_recurrence(const float* __restrict__ ConvOut,
                  const float* __restrict__ QKVZ, uint32_t qkvz_stride,
@@ -770,10 +859,12 @@ k_gdn_recurrence(const float* __restrict__ ConvOut,
                  uint32_t n_k_heads, uint32_t n_v_heads,
                  uint32_t head_k_dim, uint32_t head_v_dim,
                  float norm_eps, uint32_t a_is_neg_exp, uint32_t sigmoid_gate,
-                 uint32_t tiled_v_heads) {
+                 uint32_t tiled_v_heads, uint32_t householder_count = 1u,
+                 float decay_min = 0.0f, uint32_t gate_before_norm = 0u) {
     const uint32_t vh = blockIdx.x;
     if (vh >= n_v_heads) return;
     const uint32_t tid = threadIdx.x;
+    const uint32_t R = (householder_count > 0u) ? householder_count : 1u;
 
     const uint32_t kv_repeat = (n_k_heads > 0u) ? (n_v_heads / n_k_heads) : 1u;
     const uint32_t kh = (tiled_v_heads && n_k_heads > 0u) ? (vh % n_k_heads)
@@ -789,15 +880,31 @@ k_gdn_recurrence(const float* __restrict__ ConvOut,
 
     float* S_head = SsmState + static_cast<std::size_t>(vh) * head_v_dim * head_k_dim;
 
-    // Fast path for head_v_dim == 128 && head_k_dim == 128 with 256 threads (2 threads/row, 64 floats/thread in registers!).
+    // Fast register-resident paths:
+    //   fast_128: hv==128, hk==128 (Qwen4 GDN, 2 threads/row, 64 floats/thread)
+    //   fast_64:  hv==64,  hk==128 (NemoChonk GDP, 4 threads/row, 32 floats/thread)
     const bool fast_128 = (head_v_dim == 128u && head_k_dim == 128u && blockDim.x == 256u);
+    const bool fast_64  = (head_v_dim == 64u  && head_k_dim == 128u && blockDim.x == 256u);
     float s_reg[64];
-    const uint32_t iv_f = tid >> 1u;
-    const uint32_t half_f = (tid & 1u) * 64u;
+    const uint32_t iv_128   = tid >> 1u;
+    const uint32_t off_128  = (tid & 1u) * 64u;
+    const uint32_t iv_64    = tid >> 2u;
+    const uint32_t off_64   = (tid & 3u) * 32u;
+
     if (fast_128) {
-        const float4* s4 = reinterpret_cast<const float4*>(S_head + iv_f * 128u + half_f);
+        const float4* s4 = reinterpret_cast<const float4*>(S_head + iv_128 * 128u + off_128);
         #pragma unroll
         for (uint32_t j = 0u; j < 16u; ++j) {
+            const float4 v4 = s4[j];
+            s_reg[j * 4u + 0u] = v4.x;
+            s_reg[j * 4u + 1u] = v4.y;
+            s_reg[j * 4u + 2u] = v4.z;
+            s_reg[j * 4u + 3u] = v4.w;
+        }
+    } else if (fast_64) {
+        const float4* s4 = reinterpret_cast<const float4*>(S_head + iv_64 * 128u + off_64);
+        #pragma unroll
+        for (uint32_t j = 0u; j < 8u; ++j) {
             const float4 v4 = s4[j];
             s_reg[j * 4u + 0u] = v4.x;
             s_reg[j * 4u + 1u] = v4.y;
@@ -809,78 +916,140 @@ k_gdn_recurrence(const float* __restrict__ ConvOut,
     for (uint32_t t = 0u; t < seq_len; ++t) {
         const float* c_row = ConvOut + static_cast<std::size_t>(t) * conv_dim;
         const float* q_src = c_row + kh * head_k_dim;
-        const float* k_src = c_row + q_dim + kh * head_k_dim;
-        const float* v_src = c_row + 2u * q_dim + vh * head_v_dim;
 
         for (uint32_t d = tid; d < head_k_dim; d += blockDim.x) {
             s_q[d] = q_src[d];
-            s_k[d] = k_src[d];
         }
-        __syncthreads();
 
-        // Decay & beta for (t, vh)
-        float decay = 1.0f;
-        float beta = 1.0f;
-        if (BA) {
-            const float b_raw = BA[static_cast<std::size_t>(t) * ba_stride + vh];
-            beta = 1.0f / (1.0f + expf(-b_raw));
+        // Decay for step 0 of (t, vh)
+        float decay0 = 1.0f;
+        if (AlphaSep || (BA && R == 1u && ba_stride >= 2u * n_v_heads)) {
             const float a_raw = AlphaSep
                 ? AlphaSep[static_cast<std::size_t>(t) * n_v_heads + vh]
                 : BA[static_cast<std::size_t>(t) * ba_stride + n_v_heads + vh];
             const float x_sp = a_raw + bias_v;
             const float sp = (x_sp > 20.0f) ? x_sp : (x_sp > 0.0f ? (x_sp + log1pf(expf(-x_sp))) : log1pf(expf(x_sp)));
-            decay = expf(neg_a_exp * sp);
+            float g = neg_a_exp * sp;
+            if (decay_min < 0.0f) g = fmaxf(decay_min, fminf(0.0f, g));
+            decay0 = expf(g);
         }
 
-        if (fast_128) {
-            float pred_part = 0.0f;
-            #pragma unroll
-            for (uint32_t i = 0u; i < 64u; ++i) {
-                s_reg[i] *= decay;
-                pred_part = fmaf(s_reg[i], s_k[half_f + i], pred_part);
-            }
-#if defined(__CUDACC__)
-            const float pred = pred_part + __shfl_xor_sync(0xffffffffu, pred_part, 1);
-#else
-            const float pred = pred_part + __shfl_xor(pred_part, 1);
-#endif
-            const float delta = beta * (v_src[iv_f] - pred);
-            float out_part = 0.0f;
-            #pragma unroll
-            for (uint32_t i = 0u; i < 64u; ++i) {
-                s_reg[i] = fmaf(delta, s_k[half_f + i], s_reg[i]);
-                out_part = fmaf(s_reg[i], s_q[half_f + i], out_part);
-            }
-#if defined(__CUDACC__)
-            const float oh_val = out_part + __shfl_xor_sync(0xffffffffu, out_part, 1);
-#else
-            const float oh_val = out_part + __shfl_xor(out_part, 1);
-#endif
-            if ((tid & 1u) == 0u) s_oh[iv_f] = oh_val;
-        } else {
-            for (uint32_t iv = tid; iv < head_v_dim; iv += blockDim.x) {
-                float* s_row = S_head + static_cast<std::size_t>(iv) * head_k_dim;
-                float pred = 0.0f;
-                for (uint32_t ik = 0u; ik < head_k_dim; ++ik) {
-                    const float dec = s_row[ik] * decay;
-                    s_row[ik] = dec;
-                    pred = fmaf(dec, s_k[ik], pred);
-                }
-                const float delta = beta * (v_src[iv] - pred);
-                float acc = 0.0f;
-                for (uint32_t ik = 0u; ik < head_k_dim; ++ik) {
-                    const float upd = fmaf(delta, s_k[ik], s_row[ik]);
-                    s_row[ik] = upd;
-                    acc = fmaf(upd, s_q[ik], acc);
-                }
-                s_oh[iv] = acc;
-            }
-        }
-        __syncthreads();
+        for (uint32_t step = 0u; step < R; ++step) {
+            const float decay = (step == 0u) ? decay0 : 1.0f;
+            const float* k_src = c_row + q_dim + (step * n_k_heads + kh) * head_k_dim;
+            const float* v_src = c_row + (1u + R) * q_dim + (step * n_v_heads + vh) * head_v_dim;
+            const bool is_last = (step + 1u == R);
 
-        // Gated RMSNorm over s_oh[0..head_v_dim-1]
+            for (uint32_t d = tid; d < head_k_dim; d += blockDim.x) {
+                s_k[d] = k_src[d];
+            }
+            __syncthreads();
+
+            float beta = 1.0f;
+            if (BA) {
+                const float b_raw = BA[static_cast<std::size_t>(t) * ba_stride + step * n_v_heads + vh];
+                beta = 1.0f / (1.0f + expf(-b_raw));
+            }
+
+            if (fast_128) {
+                float pred_part = 0.0f;
+                #pragma unroll
+                for (uint32_t i = 0u; i < 64u; ++i) {
+                    s_reg[i] *= decay;
+                    pred_part = fmaf(s_reg[i], s_k[off_128 + i], pred_part);
+                }
+#if defined(__CUDACC__)
+                const float pred = pred_part + __shfl_xor_sync(0xffffffffu, pred_part, 1);
+#else
+                const float pred = pred_part + __shfl_xor(pred_part, 1);
+#endif
+                const float delta = beta * (v_src[iv_128] - pred);
+                float out_part = 0.0f;
+                #pragma unroll
+                for (uint32_t i = 0u; i < 64u; ++i) {
+                    s_reg[i] = fmaf(delta, s_k[off_128 + i], s_reg[i]);
+                    if (is_last) out_part = fmaf(s_reg[i], s_q[off_128 + i], out_part);
+                }
+                if (is_last) {
+#if defined(__CUDACC__)
+                    const float oh_val = out_part + __shfl_xor_sync(0xffffffffu, out_part, 1);
+#else
+                    const float oh_val = out_part + __shfl_xor(out_part, 1);
+#endif
+                    if ((tid & 1u) == 0u) s_oh[iv_128] = oh_val;
+                }
+            } else if (fast_64) {
+                float pred_part = 0.0f;
+                #pragma unroll
+                for (uint32_t i = 0u; i < 32u; ++i) {
+                    s_reg[i] *= decay;
+                    pred_part = fmaf(s_reg[i], s_k[off_64 + i], pred_part);
+                }
+#if defined(__CUDACC__)
+                pred_part += __shfl_xor_sync(0xffffffffu, pred_part, 1);
+                const float pred = pred_part + __shfl_xor_sync(0xffffffffu, pred_part, 2);
+#else
+                pred_part += __shfl_xor(pred_part, 1);
+                const float pred = pred_part + __shfl_xor(pred_part, 2);
+#endif
+                const float delta = beta * (v_src[iv_64] - pred);
+                float out_part = 0.0f;
+                #pragma unroll
+                for (uint32_t i = 0u; i < 32u; ++i) {
+                    s_reg[i] = fmaf(delta, s_k[off_64 + i], s_reg[i]);
+                    if (is_last) out_part = fmaf(s_reg[i], s_q[off_64 + i], out_part);
+                }
+                if (is_last) {
+#if defined(__CUDACC__)
+                    out_part += __shfl_xor_sync(0xffffffffu, out_part, 1);
+                    const float oh_val = out_part + __shfl_xor_sync(0xffffffffu, out_part, 2);
+#else
+                    out_part += __shfl_xor(out_part, 1);
+                    const float oh_val = out_part + __shfl_xor(out_part, 2);
+#endif
+                    if ((tid & 3u) == 0u) s_oh[iv_64] = oh_val;
+                }
+            } else {
+                for (uint32_t iv = tid; iv < head_v_dim; iv += blockDim.x) {
+                    float* s_row = S_head + static_cast<std::size_t>(iv) * head_k_dim;
+                    float pred = 0.0f;
+                    for (uint32_t ik = 0u; ik < head_k_dim; ++ik) {
+                        const float dec = s_row[ik] * decay;
+                        s_row[ik] = dec;
+                        pred = fmaf(dec, s_k[ik], pred);
+                    }
+                    const float delta = beta * (v_src[iv] - pred);
+                    float acc = 0.0f;
+                    for (uint32_t ik = 0u; ik < head_k_dim; ++ik) {
+                        const float upd = fmaf(delta, s_k[ik], s_row[ik]);
+                        s_row[ik] = upd;
+                        if (is_last) acc = fmaf(upd, s_q[ik], acc);
+                    }
+                    if (is_last) s_oh[iv] = acc;
+                }
+            }
+            __syncthreads();
+        }
+
+        const float* z_row = ZSep
+            ? (ZSep + (static_cast<std::size_t>(t) * n_v_heads + vh) * head_v_dim)
+            : ((qkvz_stride > conv_dim)
+                   ? (QKVZ + static_cast<std::size_t>(t) * qkvz_stride + conv_dim + vh * head_v_dim)
+                   : nullptr);
+
+        // NemoChonk GDP applies silu(z) BEFORE per-head RMSNorm, then multiplies by full ssm_norm[vh*hv+d]!
+        if (gate_before_norm && z_row) {
+            for (uint32_t d = tid; d < head_v_dim; d += blockDim.x) {
+                const float zv = z_row[d];
+                const float sig = 1.0f / (1.0f + expf(-zv));
+                s_oh[d] *= (sigmoid_gate ? sig : (zv * sig));
+            }
+            __syncthreads();
+        }
+
+        // Per-head RMSNorm over s_oh[0..head_v_dim-1]
         float inv_rms = 1.0f;
-        if (NormW) {
+        if (NormW || gate_before_norm) {
             float ss = 0.0f;
             for (uint32_t d = tid; d < head_v_dim; d += blockDim.x) {
                 const float v = s_oh[d];
@@ -895,17 +1064,13 @@ k_gdn_recurrence(const float* __restrict__ ConvOut,
             inv_rms = rsqrtf(s_red[0] / static_cast<float>(head_v_dim) + norm_eps);
         }
 
-        const float* z_row = ZSep
-            ? (ZSep + (static_cast<std::size_t>(t) * n_v_heads + vh) * head_v_dim)
-            : ((qkvz_stride > conv_dim)
-                   ? (QKVZ + static_cast<std::size_t>(t) * qkvz_stride + conv_dim + vh * head_v_dim)
-                   : nullptr);
-
+        const float* nw_head = NormW ? (gate_before_norm ? (NormW + static_cast<std::size_t>(vh) * head_v_dim) : NormW) : nullptr;
         float* o_dst = Out + (static_cast<std::size_t>(t) * n_v_heads + vh) * head_v_dim;
         for (uint32_t d = tid; d < head_v_dim; d += blockDim.x) {
             float val = s_oh[d];
-            if (NormW) val = val * inv_rms * NormW[d];
-            if (z_row) {
+            if (nw_head) val = val * inv_rms * nw_head[d];
+            else if (gate_before_norm) val *= inv_rms;
+            if (!gate_before_norm && z_row) {
                 const float zv = z_row[d];
                 const float sig = 1.0f / (1.0f + expf(-zv));
                 val *= (sigmoid_gate ? sig : (zv * sig));
@@ -916,9 +1081,16 @@ k_gdn_recurrence(const float* __restrict__ ConvOut,
     }
 
     if (fast_128) {
-        float4* s4 = reinterpret_cast<float4*>(S_head + iv_f * 128u + half_f);
+        float4* s4 = reinterpret_cast<float4*>(S_head + iv_128 * 128u + off_128);
         #pragma unroll
         for (uint32_t j = 0u; j < 16u; ++j) {
+            s4[j] = make_float4(s_reg[j * 4u + 0u], s_reg[j * 4u + 1u],
+                                s_reg[j * 4u + 2u], s_reg[j * 4u + 3u]);
+        }
+    } else if (fast_64) {
+        float4* s4 = reinterpret_cast<float4*>(S_head + iv_64 * 128u + off_64);
+        #pragma unroll
+        for (uint32_t j = 0u; j < 8u; ++j) {
             s4[j] = make_float4(s_reg[j * 4u + 0u], s_reg[j * 4u + 1u],
                                 s_reg[j * 4u + 2u], s_reg[j * 4u + 3u]);
         }
@@ -1038,6 +1210,192 @@ k_moe_topk_softmax(const float* __restrict__ Logits,
             TopWeights[base + k] *= inv_w;
         }
     }
+}
+
+// NemoChonk parallel 256-thread Sigmoid + optional RouterBias top-k selector (E <= 512):
+//   probs[e] = sigmoid(logits[e])
+//   sel[e]   = (bias_on_logits ? logits[e] : probs[e]) + (Bias ? Bias[e] : 0)
+//   gather unbiased probs[eid], normalize by max(sum, 2^-14), scale by weights_scale!
+__global__ void __launch_bounds__(256)
+k_moe_topk_sigmoid(const float* __restrict__ Logits,
+                   const float* __restrict__ Bias,
+                   int32_t* __restrict__ TopIds,
+                   float* __restrict__ TopWeights,
+                   uint32_t M, uint32_t E, uint32_t top_k,
+                   uint32_t norm_topk, uint32_t bias_on_logits, float weights_scale) {
+    const uint32_t m = blockIdx.x;
+    if (m >= M) return;
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t warp = tid >> 5u;
+    const uint32_t lane = tid & 31u;
+    const float* row = Logits + static_cast<std::size_t>(m) * E;
+
+    const float l0 = (tid < E) ? row[tid] : -3.402823466e+38f;
+    const float l1 = (tid + 256u < E) ? row[tid + 256u] : -3.402823466e+38f;
+    const float p0 = (tid < E) ? (1.0f / (1.0f + expf(-l0))) : 0.0f;
+    const float p1 = (tid + 256u < E) ? (1.0f / (1.0f + expf(-l1))) : 0.0f;
+    const float b0 = (Bias && tid < E) ? Bias[tid] : 0.0f;
+    const float b1 = (Bias && tid + 256u < E) ? Bias[tid + 256u] : 0.0f;
+
+    float s0 = (tid < E) ? ((bias_on_logits ? l0 : p0) + b0) : -3.402823466e+38f;
+    float s1 = (tid + 256u < E) ? ((bias_on_logits ? l1 : p1) + b1) : -3.402823466e+38f;
+
+    __shared__ float s_wv[8];
+    __shared__ int32_t s_wi[8];
+    __shared__ int32_t s_chosen_id;
+    float w_sum = 0.0f;
+    const std::size_t base = static_cast<std::size_t>(m) * top_k;
+
+    for (uint32_t k = 0u; k < top_k; ++k) {
+        float bv = s0;
+        int32_t bi = static_cast<int32_t>(tid);
+        if (s1 > bv) {
+            bv = s1;
+            bi = static_cast<int32_t>(tid + 256u);
+        }
+        #pragma unroll
+        for (int sh = 16; sh > 0; sh >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, bv, sh);
+            const int32_t oi = __shfl_xor_sync(0xffffffffu, bi, sh);
+            if (ov > bv || (ov == bv && oi < bi)) {
+                bv = ov;
+                bi = oi;
+            }
+        }
+        if (lane == 0u) {
+            s_wv[warp] = bv;
+            s_wi[warp] = bi;
+        }
+        __syncthreads();
+        if (tid == 0u) {
+            float gv = s_wv[0];
+            int32_t gi = s_wi[0];
+            #pragma unroll
+            for (uint32_t w = 1u; w < 8u; ++w) {
+                const float ov = s_wv[w];
+                const int32_t oi = s_wi[w];
+                if (ov > gv || (ov == gv && oi < gi)) {
+                    gv = ov;
+                    gi = oi;
+                }
+            }
+            const float raw_l = row[gi];
+            const float prob = 1.0f / (1.0f + expf(-raw_l));
+            TopIds[base + k] = gi;
+            TopWeights[base + k] = prob;
+            w_sum += prob;
+            s_chosen_id = gi;
+        }
+        __syncthreads();
+        const int32_t picked = s_chosen_id;
+        if (static_cast<int32_t>(tid) == picked) s0 = -3.402823466e+38f;
+        else if (static_cast<int32_t>(tid + 256u) == picked) s1 = -3.402823466e+38f;
+    }
+
+    if (tid == 0u) {
+        const float denom = norm_topk ? fmaxf(w_sum, 6.103515625e-5f) : 1.0f;
+        const float mult = weights_scale / denom;
+        for (uint32_t k = 0u; k < top_k; ++k) {
+            TopWeights[base + k] *= mult;
+        }
+    }
+}
+
+// High-bandwidth GPU MXFP4 stacked-expert non-gated up + soft-clamped ReLU^2 (hardware dp4a!).
+__global__ void __launch_bounds__(128)
+k_moe_up_relu_sqr_mxfp4(const RadGgmlQ8_1* __restrict__ XQ8,
+                        const int32_t* __restrict__ TopIds,
+                        const uint8_t* __restrict__ UpExps,
+                        float* __restrict__ Act,
+                        uint32_t M, uint32_t H, uint32_t FF, uint32_t top_k,
+                        std::size_t row_bytes, std::size_t exp_bytes, float cap) {
+    const uint32_t warp = threadIdx.x >> 5u;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t n = blockIdx.x * 4u + warp;
+    const uint32_t k = blockIdx.y;
+    const uint32_t m = blockIdx.z;
+    if (n >= FF || k >= top_k || m >= M) return;
+
+    const int32_t eid = TopIds[static_cast<std::size_t>(m) * top_k + k];
+    const uint8_t* u_row = UpExps + static_cast<std::size_t>(eid) * exp_bytes + static_cast<std::size_t>(n) * row_bytes;
+    const uint32_t n_units = H >> 5u;
+    const RadGgmlQ8_1* q8_m = XQ8 + static_cast<std::size_t>(m) * n_units;
+
+    float sum = 0.0f;
+    for (uint32_t u = lane; u < n_units; u += 32u) {
+        sum += rad_ggml_dot32_mxfp4_q8_1(u_row, u, q8_m[u]);
+    }
+    const float v = subwarp32_sum(sum);
+    if (lane == 0u) {
+        Act[(static_cast<std::size_t>(m) * top_k + k) * FF + n] = relu_clamp_sqr_f32(v, cap);
+    }
+}
+
+__global__ void __launch_bounds__(128)
+k_moe_up_relu_sqr_dense(const float* __restrict__ X,
+                        const int32_t* __restrict__ TopIds,
+                        const uint8_t* __restrict__ UpExps,
+                        float* __restrict__ Act,
+                        uint32_t M, uint32_t H, uint32_t FF, uint32_t top_k,
+                        std::size_t row_bytes, std::size_t exp_bytes,
+                        uint32_t dense_code, float cap) {
+    const uint32_t warp = threadIdx.x >> 5u;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t n = blockIdx.x * 4u + warp;
+    const uint32_t k = blockIdx.y;
+    const uint32_t m = blockIdx.z;
+    if (n >= FF || k >= top_k || m >= M) return;
+
+    const int32_t eid = TopIds[static_cast<std::size_t>(m) * top_k + k];
+    const uint8_t* u_row = UpExps + static_cast<std::size_t>(eid) * exp_bytes + static_cast<std::size_t>(n) * row_bytes;
+    const float* x_m = X + static_cast<std::size_t>(m) * H;
+    float sum = 0.0f;
+    if (dense_code == 0u) {
+        const float* wp = reinterpret_cast<const float*>(u_row);
+        for (uint32_t j = lane; j < H; j += 32u) sum = fmaf(wp[j], x_m[j], sum);
+    } else if (dense_code == 1u) {
+        const uint16_t* wp = reinterpret_cast<const uint16_t*>(u_row);
+        for (uint32_t j = lane; j < H; j += 32u) sum = fmaf(rad_ggml_f16_to_f32(wp[j]), x_m[j], sum);
+    } else {
+        const uint16_t* wp = reinterpret_cast<const uint16_t*>(u_row);
+        for (uint32_t j = lane; j < H; j += 32u) sum = fmaf(__uint_as_float(static_cast<uint32_t>(wp[j]) << 16u), x_m[j], sum);
+    }
+    const float v = subwarp32_sum(sum);
+    if (lane == 0u) {
+        Act[(static_cast<std::size_t>(m) * top_k + k) * FF + n] = relu_clamp_sqr_f32(v, cap);
+    }
+}
+
+// High-bandwidth GPU MXFP4 stacked-expert down projection + weighted reduction (hardware dp4a!).
+__global__ void __launch_bounds__(128)
+k_moe_down_reduce_mxfp4(const RadGgmlQ8_1* __restrict__ ActQ8,
+                        const int32_t* __restrict__ TopIds,
+                        const float* __restrict__ TopWeights,
+                        const uint8_t* __restrict__ DownExps,
+                        float* __restrict__ Out,
+                        uint32_t M, uint32_t H, uint32_t FF, uint32_t top_k,
+                        std::size_t row_bytes, std::size_t exp_bytes) {
+    const uint32_t warp = threadIdx.x >> 5u;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t n = blockIdx.x * 4u + warp;
+    const uint32_t m = blockIdx.y;
+    if (n >= H || m >= M) return;
+
+    const uint32_t n_units = FF >> 5u;
+    float total = 0.0f;
+    for (uint32_t k = 0u; k < top_k; ++k) {
+        const int32_t eid = TopIds[static_cast<std::size_t>(m) * top_k + k];
+        const float ew = TopWeights[static_cast<std::size_t>(m) * top_k + k];
+        const uint8_t* d_row = DownExps + static_cast<std::size_t>(eid) * exp_bytes + static_cast<std::size_t>(n) * row_bytes;
+        const RadGgmlQ8_1* q8_mk = ActQ8 + (static_cast<std::size_t>(m) * top_k + k) * n_units;
+        float sum = 0.0f;
+        for (uint32_t u = lane; u < n_units; u += 32u) {
+            sum += rad_ggml_dot32_mxfp4_q8_1(d_row, u, q8_mk[u]);
+        }
+        const float dot = subwarp32_sum(sum);
+        total = fmaf(ew, dot, total);
+    }
+    if (lane == 0u) Out[static_cast<std::size_t>(m) * H + n] = total;
 }
 
 // Generic warp-per-row dot product helper for any GGML or dense dtype (F32/F16/BF16).
@@ -1429,6 +1787,30 @@ inline bool launch_moe_single_proj(DType dt, StreamT stream,
 }
 
 template <typename StreamT>
+inline bool launch_moe_up_relu_sqr(DType dt, StreamT stream,
+                                   const float* X, const RadGgmlQ8_1* XQ8,
+                                   const int32_t* TopIds, const uint8_t* UpExps,
+                                   float* Act, uint32_t M, uint32_t H, uint32_t FF, uint32_t top_k,
+                                   float cap) {
+    const std::size_t rb = dtype_nbytes(dt, H);
+    const std::size_t eb = static_cast<std::size_t>(FF) * rb;
+    const dim3 grd((FF + 3u) / 4u, top_k, M);
+    if (dt == DType::MXFP4 && XQ8 != nullptr && (H & 31u) == 0u) {
+        k_moe_up_relu_sqr_mxfp4<<<grd, 128u, 0, stream>>>(
+            XQ8, TopIds, UpExps, Act, M, H, FF, top_k, rb, eb, cap);
+        return true;
+    }
+    uint32_t code = 0xFFFFFFFFu;
+    if (dt == DType::F32) code = 0u;
+    else if (dt == DType::F16) code = 1u;
+    else if (dt == DType::BF16) code = 2u;
+    else return false;
+    k_moe_up_relu_sqr_dense<<<grd, 128u, 0, stream>>>(
+        X, TopIds, UpExps, Act, M, H, FF, top_k, rb, eb, code, cap);
+    return true;
+}
+
+template <typename StreamT>
 inline bool launch_moe_down_reduce(DType dt, StreamT stream,
                                    const float* Act, const RadGgmlQ8_1* ActQ8,
                                    const int32_t* TopIds, const float* TopWeights,
@@ -1437,6 +1819,12 @@ inline bool launch_moe_down_reduce(DType dt, StreamT stream,
     const std::size_t rb = dtype_nbytes(dt, FF);
     const std::size_t eb = static_cast<std::size_t>(H) * rb;
     const dim3 grd((H + 3u) / 4u, M, 1u);
+
+    if (dt == DType::MXFP4 && ActQ8 != nullptr && (FF & 31u) == 0u) {
+        k_moe_down_reduce_mxfp4<<<grd, 128u, 0, stream>>>(
+            ActQ8, TopIds, TopWeights, DownExps, Out, M, H, FF, top_k, rb, eb);
+        return true;
+    }
 
     const int rad_ty = dtype_to_rad_ggml(dt);
     if (rad_ty < 0) {

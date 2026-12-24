@@ -1013,6 +1013,32 @@ void gemm_quant_f32(ThreadPool& pool, const CpuFeatures& features,
         return;
     }
 
+    // High-bandwidth Q8_1 x MXFP4 streaming decode path (AVX-512 VNNI or AVX2 maddubs!).
+    if (p.b_dtype == DType::MXFP4 && (p.K & 31u) == 0u && p.K >= 256u && p.N >= 32u) {
+        const uint32_t nb_q8 = p.K >> 5;
+        std::vector<BlockQ8_1> a_q8(static_cast<std::size_t>(p.M) * nb_q8);
+        for (uint32_t i = 0; i < p.M; ++i) {
+            quantize_row_q8_1(a + static_cast<std::size_t>(i) * p.K,
+                              a_q8.data() + static_cast<std::size_t>(i) * nb_q8, p.K);
+        }
+        pool.parallel_for(p.N, [&](std::size_t n_begin, std::size_t n_end) {
+            for (std::size_t j = n_begin; j < n_end; ++j) {
+                if (j + 2 < n_end) {
+                    __builtin_prefetch(b_bytes + (j + 2) * row_bytes, 0, 1);
+                }
+                const uint8_t* brow = b_bytes + j * row_bytes;
+                for (uint32_t i = 0; i < p.M; ++i) {
+                    const float dot_val = vec_dot_mxfp4_q8_1(
+                        a_q8.data() + static_cast<std::size_t>(i) * nb_q8, brow, p.K);
+                    const float prod = p.alpha * dot_val;
+                    float& dst = c[static_cast<std::size_t>(i) * p.N + j];
+                    dst = (p.beta == 0.0f) ? prod : (prod + p.beta * dst);
+                }
+            }
+        });
+        return;
+    }
+
     // AVX-512_VNNI decode path: quantize activation row(s) ONCE to Q8_1, then run
     // integer _mm512_dpbusd_epi32 (64 MACs/instruction!) across all N output rows.
     const bool vnni_dtype = (p.b_dtype == DType::Q8_0 || p.b_dtype == DType::Q4_0 ||
