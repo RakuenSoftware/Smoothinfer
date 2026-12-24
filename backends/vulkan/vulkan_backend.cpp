@@ -349,8 +349,11 @@ public:
         info_.coherent_host_group_id = info_.unified_memory ? 1u : 0u;
         info_.supported_ops = OpBit::CoreM0 | OpBit::MoeRoute;
         info_.supported_quants = QuantBit::F32 | QuantBit::F16 | QuantBit::BF16 |
-                                 QuantBit::FP8_E4M3 | QuantBit::Q8_0 | QuantBit::Q4_0 |
-                                 QuantBit::Q4_K | QuantBit::Q6_K | QuantBit::MXFP4;
+                                 QuantBit::FP8_E4M3 | QuantBit::MXFP4 |
+                                 QuantBit::Q8_0 | QuantBit::Q4_0 | QuantBit::Q4_1 |
+                                 QuantBit::Q5_0 | QuantBit::Q5_1 | QuantBit::Q2_K |
+                                 QuantBit::Q3_K | QuantBit::Q4_K | QuantBit::Q5_K |
+                                 QuantBit::Q6_K | QuantBit::IQ4_NL | QuantBit::IQ4_XS;
 
         char extra[640];
         std::snprintf(extra, sizeof(extra), "vk=%u.%u.%u driver=%s (%s) dmabuf=%s",
@@ -734,6 +737,14 @@ public:
             case DType::Q6_K:     return 6u;
             case DType::FP8_E4M3: return 7u;
             case DType::MXFP4:    return 8u;
+            case DType::Q5_K:     return 9u;
+            case DType::Q4_1:     return 10u;
+            case DType::Q5_0:     return 11u;
+            case DType::Q5_1:     return 12u;
+            case DType::Q2_K:     return 13u;
+            case DType::Q3_K:     return 14u;
+            case DType::IQ4_NL:   return 15u;
+            case DType::IQ4_XS:   return 16u;
             default:              return 0xFFFFFFFFu;
         }
     }

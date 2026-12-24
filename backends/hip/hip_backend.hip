@@ -33,17 +33,6 @@ std::string clean_gcn_arch(const char* raw) {
 // Wave32/Wave64-agnostic AMD HIP Kernels (gfx906 MI50, gfx1100 7900XTX, gfx1103 780M, gfx120x)
 // ============================================================================
 
-__device__ __forceinline__ float dev_f16_to_f32(uint16_t h) {
-    __half hv;
-    std::memcpy(&hv, &h, sizeof(hv));
-    return __half2float(hv);
-}
-
-__device__ __forceinline__ float dev_bf16_to_f32(uint16_t b) {
-    uint32_t bits = static_cast<uint32_t>(b) << 16;
-    return __uint_as_float(bits);
-}
-
 __global__ void k_add(const float* a, const float* b, float* y, uint32_t count) {
     const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < count) y[i] = a[i] + b[i];
@@ -200,114 +189,6 @@ __global__ void k_gemm_f32(const float* A, const float* B, float* C,
         if (beta != 0.0f) val += beta * C[out_idx];
         C[out_idx] = val;
     }
-}
-
-// b_dtype: 1=F16, 2=BF16, 3=Q8_0, 4=Q4_0
-__global__ void k_gemm_quant(const float* A, const uint8_t* B, float* C,
-                             uint32_t M, uint32_t N, uint32_t K,
-                             uint32_t b_dtype, float alpha, float beta) {
-    const uint32_t col = blockIdx.x;
-    const uint32_t row = blockIdx.y;
-    if (row >= M || col >= N) return;
-
-    __shared__ float s_sum[64];
-    const uint32_t tid = threadIdx.x;
-    const float* a_row = A + static_cast<std::size_t>(row) * K;
-    float acc = 0.0f;
-
-    if (b_dtype == 1u) {
-        const auto* b_row = reinterpret_cast<const uint16_t*>(B) + static_cast<std::size_t>(col) * K;
-        for (uint32_t k = tid; k < K; k += blockDim.x) {
-            acc = fmaf(a_row[k], dev_f16_to_f32(b_row[k]), acc);
-        }
-    } else if (b_dtype == 2u) {
-        const auto* b_row = reinterpret_cast<const uint16_t*>(B) + static_cast<std::size_t>(col) * K;
-        for (uint32_t k = tid; k < K; k += blockDim.x) {
-            acc = fmaf(a_row[k], dev_bf16_to_f32(b_row[k]), acc);
-        }
-    } else if (b_dtype == 3u) {
-        const uint32_t nb = K / 32u;
-        const uint8_t* b_row = B + static_cast<std::size_t>(col) * nb * 34u;
-        for (uint32_t blk = tid; blk < nb; blk += blockDim.x) {
-            const uint8_t* bp = b_row + blk * 34u;
-            const uint16_t dh = static_cast<uint16_t>(bp[0]) | (static_cast<uint16_t>(bp[1]) << 8);
-            const float d = dev_f16_to_f32(dh);
-            const int8_t* qs = reinterpret_cast<const int8_t*>(bp + 2);
-            const float* ab = a_row + blk * 32u;
-            float s = 0.0f;
-            #pragma unroll
-            for (int j = 0; j < 32; ++j) s = fmaf(ab[j], static_cast<float>(qs[j]), s);
-            acc = fmaf(s, d, acc);
-        }
-    } else if (b_dtype == 4u) {
-        const uint32_t nb = K / 32u;
-        const uint8_t* b_row = B + static_cast<std::size_t>(col) * nb * 18u;
-        for (uint32_t blk = tid; blk < nb; blk += blockDim.x) {
-            const uint8_t* bp = b_row + blk * 18u;
-            const uint16_t dh = static_cast<uint16_t>(bp[0]) | (static_cast<uint16_t>(bp[1]) << 8);
-            const float d = dev_f16_to_f32(dh);
-            const uint8_t* qs = bp + 2;
-            const float* ab = a_row + blk * 32u;
-            float s = 0.0f;
-            #pragma unroll
-            for (int j = 0; j < 16; ++j) {
-                const uint8_t v = qs[j];
-                s = fmaf(ab[j], static_cast<float>(static_cast<int>(v & 0xFu) - 8), s);
-                s = fmaf(ab[j + 16], static_cast<float>(static_cast<int>(v >> 4) - 8), s);
-            }
-            acc = fmaf(s, d, acc);
-        }
-    }
-
-    s_sum[tid] = acc;
-    __syncthreads();
-    for (uint32_t s = blockDim.x >> 1; s > 0; s >>= 1) {
-        if (tid < s) s_sum[tid] += s_sum[tid + s];
-        __syncthreads();
-    }
-    if (tid == 0) {
-        const uint32_t out_idx = row * N + col;
-        float val = alpha * s_sum[0];
-        if (beta != 0.0f) val += beta * C[out_idx];
-        C[out_idx] = val;
-    }
-}
-
-__global__ void k_embedding(const uint8_t* table, const int32_t* ids, float* out,
-                            uint32_t tokens, uint32_t hidden_dim, uint32_t vocab_size,
-                            uint32_t w_dtype, float scale) {
-    const uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= tokens * hidden_dim) return;
-    const uint32_t t = idx / hidden_dim;
-    const uint32_t d = idx % hidden_dim;
-    const int32_t tid = ids[t];
-    if (tid < 0 || static_cast<uint32_t>(tid) >= vocab_size) {
-        out[idx] = 0.0f;
-        return;
-    }
-    const uint32_t ut = static_cast<uint32_t>(tid);
-    float val = 0.0f;
-    if (w_dtype == 0u) {
-        val = reinterpret_cast<const float*>(table)[ut * hidden_dim + d];
-    } else if (w_dtype == 1u) {
-        val = dev_f16_to_f32(reinterpret_cast<const uint16_t*>(table)[ut * hidden_dim + d]);
-    } else if (w_dtype == 2u) {
-        val = dev_bf16_to_f32(reinterpret_cast<const uint16_t*>(table)[ut * hidden_dim + d]);
-    } else if (w_dtype == 3u) {
-        const uint32_t nb = hidden_dim / 32u;
-        const uint8_t* bp = table + (static_cast<std::size_t>(ut) * nb + (d / 32u)) * 34u;
-        const uint16_t dh = static_cast<uint16_t>(bp[0]) | (static_cast<uint16_t>(bp[1]) << 8);
-        val = static_cast<float>(reinterpret_cast<const int8_t*>(bp + 2)[d % 32u]) * dev_f16_to_f32(dh);
-    } else if (w_dtype == 4u) {
-        const uint32_t nb = hidden_dim / 32u;
-        const uint8_t* bp = table + (static_cast<std::size_t>(ut) * nb + (d / 32u)) * 18u;
-        const uint16_t dh = static_cast<uint16_t>(bp[0]) | (static_cast<uint16_t>(bp[1]) << 8);
-        const uint32_t j = d % 32u;
-        const uint8_t packed = bp[2 + (j & 15u)];
-        const int q = (j < 16u) ? (static_cast<int>(packed & 0xFu) - 8) : (static_cast<int>(packed >> 4) - 8);
-        val = static_cast<float>(q) * dev_f16_to_f32(dh);
-    }
-    out[idx] = val * scale;
 }
 
 __global__ void k_attention(const float* Q, const float* K, const float* V, float* O,
@@ -474,9 +355,8 @@ public:
         info_.clock_mhz = static_cast<uint32_t>(prop.clockRate / 1000);
         info_.supported_ops = OpBit::CoreM0 | OpBit::MoeRoute;
         info_.supported_quants = QuantBit::F32 | QuantBit::F16 | QuantBit::BF16 |
-                                 QuantBit::FP8_E4M3 | QuantBit::Q8_0 | QuantBit::Q4_0 |
-                                 QuantBit::Q4_K | QuantBit::Q5_K | QuantBit::Q6_K |
-                                 QuantBit::MXFP4;
+                                 QuantBit::FP8_E4M3 | QuantBit::MXFP4 | QuantBit::AllGgml;
+        is_rdna3_ = (info_.arch.rfind("gfx11", 0) == 0);
 
         char extra[256];
         std::snprintf(extra, sizeof(extra), "gcn=%s wave=%d cus=%d integrated=%d",
@@ -569,22 +449,6 @@ public:
     Stream& default_stream() noexcept override { return *stream_; }
     Status synchronize() override { return stream_->synchronize(); }
 
-    static uint32_t dtype_code(DType dt) noexcept {
-        switch (dt) {
-            case DType::F32:      return 0u;
-            case DType::F16:      return 1u;
-            case DType::BF16:     return 2u;
-            case DType::Q8_0:     return 3u;
-            case DType::Q4_0:     return 4u;
-            case DType::Q4_K:     return 5u;
-            case DType::Q6_K:     return 6u;
-            case DType::FP8_E4M3: return 7u;
-            case DType::MXFP4:    return 8u;
-            case DType::Q5_K:     return 9u;
-            default:              return 0xFFFFFFFFu;
-        }
-    }
-
     Status check_launch() {
         hipError_t e = hipGetLastError();
         return e == hipSuccess ? Status::ok() : Status::device_error(hip_err_str(e));
@@ -672,32 +536,27 @@ public:
                                p.M, p.N, p.K, p.trans_b ? 1u : 0u, p.alpha, p.beta);
             return check_launch();
         }
-        const uint32_t code = dtype_code(p.b_dtype);
-        if (code == 0xFFFFFFFFu) {
+        if (!si::gpu::launch_ggml_gemm(p.b_dtype, stream_->handle(), is_rdna3_,
+                                       static_cast<const float*>(a.native_handle()),
+                                       static_cast<const uint8_t*>(b.native_handle()),
+                                       static_cast<float*>(c.native_handle()),
+                                       p.M, p.N, p.K, p.alpha, p.beta)) {
             return Status::unimplemented(std::string("hip op_gemm unsupported b_dtype: ") + dtype_name(p.b_dtype));
         }
-        hipLaunchKernelGGL(si::gpu::k_gemm_quant_sr, dim3(p.N, p.M), dim3(64u), 0, stream_->handle(),
-                           static_cast<const float*>(a.native_handle()),
-                           static_cast<const uint8_t*>(b.native_handle()),
-                           static_cast<float*>(c.native_handle()),
-                           p.M, p.N, p.K, code, p.alpha, p.beta);
         return check_launch();
     }
 
     Status op_embedding(Stream&, const Buffer& table, const Buffer& token_ids,
                         Buffer& out, const EmbeddingParams& p) override {
-        const uint32_t total = p.tokens * p.hidden_dim;
-        if (total == 0) return Status::ok();
-        const uint32_t code = dtype_code(p.weight_dtype);
-        if (code == 0xFFFFFFFFu) {
+        if (p.tokens == 0 || p.hidden_dim == 0) return Status::ok();
+        (void)hipSetDevice(dev_id_);
+        if (!si::gpu::launch_ggml_embedding(p.weight_dtype, stream_->handle(),
+                                            static_cast<const uint8_t*>(table.native_handle()),
+                                            static_cast<const int32_t*>(token_ids.native_handle()),
+                                            static_cast<float*>(out.native_handle()),
+                                            p.tokens, p.hidden_dim, p.vocab_size, p.scale)) {
             return Status::unimplemented(std::string("hip op_embedding unsupported dtype: ") + dtype_name(p.weight_dtype));
         }
-        (void)hipSetDevice(dev_id_);
-        hipLaunchKernelGGL(si::gpu::k_embedding_sr, dim3((total + 255u) / 256u), dim3(256u), 0, stream_->handle(),
-                           static_cast<const uint8_t*>(table.native_handle()),
-                           static_cast<const int32_t*>(token_ids.native_handle()),
-                           static_cast<float*>(out.native_handle()),
-                           p.tokens, p.hidden_dim, p.vocab_size, code, p.scale);
         return check_launch();
     }
 
@@ -720,6 +579,7 @@ public:
 
 private:
     int dev_id_ = 0;
+    bool is_rdna3_ = false;
     DeviceInfo info_{};
     std::unique_ptr<HipStream> stream_;
 };

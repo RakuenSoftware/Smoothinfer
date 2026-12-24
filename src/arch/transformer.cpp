@@ -26,10 +26,24 @@ uint64_t dtype_to_quant_bit(DType dt) noexcept {
         case DType::FP8_E4M3: return QuantBit::FP8_E4M3;
         case DType::I8:       return QuantBit::I8;
         case DType::Q4_0:     return QuantBit::Q4_0;
+        case DType::Q4_1:     return QuantBit::Q4_1;
+        case DType::Q5_0:     return QuantBit::Q5_0;
+        case DType::Q5_1:     return QuantBit::Q5_1;
+        case DType::Q8_0:     return QuantBit::Q8_0;
+        case DType::Q2_K:     return QuantBit::Q2_K;
+        case DType::Q3_K:     return QuantBit::Q3_K;
         case DType::Q4_K:     return QuantBit::Q4_K;
         case DType::Q5_K:     return QuantBit::Q5_K;
         case DType::Q6_K:     return QuantBit::Q6_K;
-        case DType::Q8_0:     return QuantBit::Q8_0;
+        case DType::IQ4_NL:   return QuantBit::IQ4_NL;
+        case DType::IQ4_XS:   return QuantBit::IQ4_XS;
+        case DType::IQ2_XXS:  return QuantBit::IQ2_XXS;
+        case DType::IQ2_XS:   return QuantBit::IQ2_XS;
+        case DType::IQ2_S:    return QuantBit::IQ2_S;
+        case DType::IQ3_XXS:  return QuantBit::IQ3_XXS;
+        case DType::IQ3_S:    return QuantBit::IQ3_S;
+        case DType::IQ1_S:    return QuantBit::IQ1_S;
+        case DType::IQ1_M:    return QuantBit::IQ1_M;
         case DType::MXFP4:    return QuantBit::MXFP4;
         default:              return QuantBit::None;
     }

@@ -1,0 +1,289 @@
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <vector>
+
+#include "cpu/cpu_kernels.h"
+#include "hal/registry.h"
+#include "smoothinfer/hal.h"
+#include "smoothinfer/quant.h"
+#include "smoothinfer/tensor.h"
+
+namespace {
+
+int g_fail = 0;
+
+void check(bool cond, const char* msg) {
+    if (!cond) {
+        std::fprintf(stderr, "[FAIL] %s\n", msg);
+        ++g_fail;
+    }
+}
+
+void write_u16_le(uint8_t* p, uint16_t v) {
+    p[0] = static_cast<uint8_t>(v & 0xFFu);
+    p[1] = static_cast<uint8_t>(v >> 8);
+}
+
+// Fill deterministic valid packed blocks for any of the 19 GGML quant formats
+// (ensuring every embedded FP16 scale/min is finite and non-zero).
+std::vector<uint8_t> make_valid_ggml_matrix(si::DType dt, uint32_t rows, uint32_t cols) {
+    const std::size_t blk_el = si::dtype_block_elements(dt);
+    const std::size_t blk_bytes = si::dtype_block_bytes(dt);
+    const std::size_t nb_row = cols / blk_el;
+    std::vector<uint8_t> buf(static_cast<std::size_t>(rows) * nb_row * blk_bytes);
+
+    uint32_t rng = 0x12345678u + static_cast<uint32_t>(dt) * 997u;
+    auto next_byte = [&]() -> uint8_t {
+        rng = rng * 1664525u + 1013904223u;
+        return static_cast<uint8_t>(rng >> 24);
+    };
+
+    const uint16_t h_scale = si::f32_to_f16(0.025f);
+    const uint16_t h_min   = si::f32_to_f16(0.015f);
+
+    for (std::size_t r = 0; r < rows; ++r) {
+        for (std::size_t b = 0; b < nb_row; ++b) {
+            uint8_t* blk = buf.data() + (r * nb_row + b) * blk_bytes;
+            for (std::size_t i = 0; i < blk_bytes; ++i) blk[i] = next_byte();
+
+            switch (dt) {
+                case si::DType::Q4_0:
+                case si::DType::Q5_0:
+                case si::DType::Q8_0:
+                case si::DType::IQ4_NL:
+                case si::DType::IQ4_XS:
+                case si::DType::IQ2_XXS:
+                case si::DType::IQ2_XS:
+                case si::DType::IQ2_S:
+                case si::DType::IQ3_XXS:
+                case si::DType::IQ3_S:
+                case si::DType::IQ1_S:
+                    write_u16_le(blk + 0, h_scale);
+                    break;
+                case si::DType::Q4_1:
+                case si::DType::Q5_1:
+                case si::DType::Q4_K:
+                case si::DType::Q5_K:
+                    write_u16_le(blk + 0, h_scale);
+                    write_u16_le(blk + 2, h_min);
+                    break;
+                case si::DType::Q2_K:
+                    write_u16_le(blk + 80, h_scale);
+                    write_u16_le(blk + 82, h_min);
+                    break;
+                case si::DType::Q3_K:
+                    write_u16_le(blk + 108, h_scale);
+                    break;
+                case si::DType::Q6_K:
+                    write_u16_le(blk + 208, h_scale);
+                    break;
+                case si::DType::IQ1_M:
+                    // IQ1_M packs 16-bit FP16 scale d across the top 4 bits of scales[1,3,5,7].
+                    // 0x2666 (~0.025): nibble3=0x2, nibble2=0x6, nibble1=0x6, nibble0=0x6.
+                    blk[48 + 1] = static_cast<uint8_t>((blk[48 + 1] & 0x0Fu) | 0x60u);
+                    blk[48 + 3] = static_cast<uint8_t>((blk[48 + 3] & 0x0Fu) | 0x60u);
+                    blk[48 + 5] = static_cast<uint8_t>((blk[48 + 5] & 0x0Fu) | 0x60u);
+                    blk[48 + 7] = static_cast<uint8_t>((blk[48 + 7] & 0x0Fu) | 0x20u);
+                    break;
+                default:
+                    break;
+            }
+        }
+    }
+    return buf;
+}
+
+float ref_dot_f32(const float* a, const float* b, uint32_t k) {
+    double acc = 0.0;
+    for (uint32_t i = 0; i < k; ++i) {
+        acc += static_cast<double>(a[i]) * static_cast<double>(b[i]);
+    }
+    return static_cast<float>(acc);
+}
+
+} // namespace
+
+int main() {
+    constexpr uint32_t K = 512;
+    constexpr uint32_t N = 64;
+    constexpr uint32_t M_prefill = 16;
+
+    std::vector<float> act(static_cast<std::size_t>(M_prefill) * K);
+    for (std::size_t i = 0; i < act.size(); ++i) {
+        act[i] = std::sin(static_cast<float>(i) * 0.073f) * 0.75f;
+    }
+
+    // 1. Verify ALL 19 GGML quantization formats: dequantize_row vs vec_dot_quant_f32!
+    const si::DType kAll19[] = {
+        si::DType::Q4_0, si::DType::Q4_1, si::DType::Q5_0, si::DType::Q5_1,
+        si::DType::Q8_0, si::DType::IQ4_NL, si::DType::Q2_K, si::DType::Q3_K,
+        si::DType::Q4_K, si::DType::Q5_K, si::DType::Q6_K, si::DType::IQ4_XS,
+        si::DType::IQ2_XXS, si::DType::IQ2_XS, si::DType::IQ2_S,
+        si::DType::IQ3_XXS, si::DType::IQ3_S, si::DType::IQ1_S, si::DType::IQ1_M,
+    };
+
+    for (si::DType dt : kAll19) {
+        auto weights = make_valid_ggml_matrix(dt, 4, K);
+        const std::size_t row_bytes = si::dtype_nbytes(dt, K);
+        std::vector<float> deq(K);
+        float max_diff = 0.0f;
+        for (uint32_t r = 0; r < 4; ++r) {
+            const bool ok = si::dequantize_row(dt, weights.data() + r * row_bytes, deq.data(), K);
+            check(ok, "dequantize_row returned true");
+            for (float v : deq) check(std::isfinite(v), "dequantized value is finite");
+            const float ref = ref_dot_f32(act.data(), deq.data(), K);
+            const float got = si::vec_dot_quant_f32(dt, act.data(), weights.data() + r * row_bytes, K);
+            check(std::isfinite(got), "vec_dot_quant_f32 is finite");
+            max_diff = std::max(max_diff, std::fabs(ref - got));
+        }
+        std::printf("  [CPU 19-GGML] %-8s max_diff=%.6f\n", si::dtype_name(dt), max_diff);
+        check(max_diff < 1e-3f, "dequantize vs vec_dot_quant_f32 parity");
+    }
+
+    // 2. Verify AVX-512_VNNI Q8_1 dot product accuracy (when supported by host CPU).
+    const auto cpu_feat = si::cpu::detect_cpu_features();
+    if (cpu_feat.has_avx512_vnni) {
+        std::vector<si::BlockQ8_1> act_q8(K / 32);
+        si::quantize_row_q8_1(act.data(), act_q8.data(), K);
+        const si::DType kVnni[] = { si::DType::Q8_0, si::DType::Q4_0, si::DType::Q4_K, si::DType::Q6_K };
+        for (si::DType dt : kVnni) {
+            auto weights = make_valid_ggml_matrix(dt, 4, K);
+            const std::size_t row_bytes = si::dtype_nbytes(dt, K);
+            float max_rel = 0.0f;
+            for (uint32_t r = 0; r < 4; ++r) {
+                const float ref = si::vec_dot_quant_f32(dt, act.data(), weights.data() + r * row_bytes, K);
+                float got = 0.0f;
+                check(si::vec_dot_q8_1_quant_vnni(dt, act_q8.data(), weights.data() + r * row_bytes, K, got),
+                      "vec_dot_q8_1_quant_vnni succeeded");
+                const float denom = std::max(1.0f, std::fabs(ref));
+                max_rel = std::max(max_rel, std::fabs(ref - got) / denom);
+            }
+            std::printf("  [AVX512-VNNI] %-8s max_rel_err=%.6f\n", si::dtype_name(dt), max_rel);
+            check(max_rel < 0.02f, "AVX-512 VNNI Q8_1 dot accuracy within 2%");
+        }
+    }
+
+    // 3. Verify CPU HAL (AVX-512_BF16 prefill + AVX-512_VNNI decode) and Vulkan HAL parity
+    //    for all 12 Vulkan-native GGML formats (GEMM decode M=1, GEMM prefill M=6, Embedding).
+    si::DeviceRegistry reg;
+    check(reg.discover().is_ok(), "DeviceRegistry::discover");
+    si::Device* cpu = reg.find_device("cpu:0");
+    si::Device* vk = reg.find_device("vulkan:0");
+    check(cpu != nullptr, "cpu:0 available");
+
+    const si::DType kVkNative[] = {
+        si::DType::Q8_0, si::DType::Q4_0, si::DType::Q4_1, si::DType::Q5_0,
+        si::DType::Q5_1, si::DType::Q2_K, si::DType::Q3_K, si::DType::Q4_K,
+        si::DType::Q5_K, si::DType::Q6_K, si::DType::IQ4_NL, si::DType::IQ4_XS,
+    };
+
+    for (si::DType dt : kVkNative) {
+        auto w_bytes = make_valid_ggml_matrix(dt, N, K);
+        const std::size_t row_bytes = si::dtype_nbytes(dt, K);
+
+        // Compute exact F64 reference C[M_prefill, N] and row norms for scale-invariant error checks.
+        std::vector<float> w_f32(static_cast<std::size_t>(N) * K);
+        std::vector<float> w_norm(N, 0.0f);
+        for (uint32_t j = 0; j < N; ++j) {
+            si::dequantize_row(dt, w_bytes.data() + j * row_bytes, w_f32.data() + j * K, K);
+            double ns = 0.0;
+            for (uint32_t k = 0; k < K; ++k) {
+                const double v = w_f32[j * K + k];
+                ns += v * v;
+            }
+            w_norm[j] = static_cast<float>(std::sqrt(ns));
+        }
+        std::vector<float> a_norm(M_prefill, 0.0f);
+        for (uint32_t m = 0; m < M_prefill; ++m) {
+            double ns = 0.0;
+            for (uint32_t k = 0; k < K; ++k) {
+                const double v = act[m * K + k];
+                ns += v * v;
+            }
+            a_norm[m] = static_cast<float>(std::sqrt(ns));
+        }
+        std::vector<float> ref_c(static_cast<std::size_t>(M_prefill) * N);
+        for (uint32_t m = 0; m < M_prefill; ++m) {
+            for (uint32_t j = 0; j < N; ++j) {
+                ref_c[m * N + j] = ref_dot_f32(act.data() + m * K, w_f32.data() + j * K, K);
+            }
+        }
+
+        auto test_device = [&](si::Device* dev, const char* label, float tol_prefill, float tol_decode) {
+            auto a_buf = dev->allocate(act.size() * sizeof(float));
+            auto b_buf = dev->allocate(w_bytes.size());
+            auto c_buf = dev->allocate(ref_c.size() * sizeof(float));
+            check(a_buf && b_buf && c_buf, "allocate test buffers");
+            check(static_cast<bool>(dev->copy_to_device(**a_buf, 0, act.data(), act.size() * sizeof(float))), "upload A");
+            check(static_cast<bool>(dev->copy_to_device(**b_buf, 0, w_bytes.data(), w_bytes.size())), "upload B");
+
+            // Prefill (M=16 -> exercises AVX-512_BF16 on CPU & 4-row tiled Wave32 on Vulkan)
+            si::GemmParams gp{};
+            gp.M = M_prefill; gp.N = N; gp.K = K;
+            gp.trans_b = true; gp.b_dtype = dt;
+            check(static_cast<bool>(dev->op_gemm(dev->default_stream(), **a_buf, **b_buf, **c_buf, gp)), "op_gemm prefill");
+            check(static_cast<bool>(dev->synchronize()), "sync prefill");
+            std::vector<float> out(ref_c.size());
+            check(static_cast<bool>(dev->copy_from_device(out.data(), **c_buf, 0, out.size() * sizeof(float))), "download C prefill");
+            float max_rel_pre = 0.0f;
+            for (uint32_t m = 0; m < M_prefill; ++m) {
+                for (uint32_t j = 0; j < N; ++j) {
+                    const float denom = std::max(1e-3f, a_norm[m] * w_norm[j]);
+                    max_rel_pre = std::max(max_rel_pre, std::fabs(ref_c[m * N + j] - out[m * N + j]) / denom);
+                }
+            }
+
+            // Decode (M=1 -> exercises AVX-512_VNNI on CPU & Wave32 fast path on Vulkan)
+            gp.M = 1;
+            check(static_cast<bool>(dev->op_gemm(dev->default_stream(), **a_buf, **b_buf, **c_buf, gp)), "op_gemm decode");
+            check(static_cast<bool>(dev->synchronize()), "sync decode");
+            std::vector<float> out1(N);
+            check(static_cast<bool>(dev->copy_from_device(out1.data(), **c_buf, 0, N * sizeof(float))), "download C decode");
+            float max_rel_dec = 0.0f;
+            for (uint32_t j = 0; j < N; ++j) {
+                const float denom = std::max(1e-3f, a_norm[0] * w_norm[j]);
+                max_rel_dec = std::max(max_rel_dec, std::fabs(ref_c[j] - out1[j]) / denom);
+            }
+
+            // Embedding lookup (tokens = 3)
+            const int32_t ids[3] = {0, 17, static_cast<int32_t>(N - 1)};
+            auto id_buf = dev->allocate(sizeof(ids));
+            auto emb_buf = dev->allocate(3 * K * sizeof(float));
+            check(id_buf && emb_buf, "allocate emb buffers");
+            check(static_cast<bool>(dev->copy_to_device(**id_buf, 0, ids, sizeof(ids))), "upload ids");
+            si::EmbeddingParams ep{};
+            ep.tokens = 3; ep.hidden_dim = K; ep.vocab_size = N; ep.weight_dtype = dt; ep.scale = 1.5f;
+            check(static_cast<bool>(dev->op_embedding(dev->default_stream(), **b_buf, **id_buf, **emb_buf, ep)), "op_embedding");
+            check(static_cast<bool>(dev->synchronize()), "sync emb");
+            std::vector<float> emb_out(3 * K);
+            check(static_cast<bool>(dev->copy_from_device(emb_out.data(), **emb_buf, 0, emb_out.size() * sizeof(float))), "download emb");
+            float max_emb_diff = 0.0f;
+            for (int t = 0; t < 3; ++t) {
+                for (uint32_t d = 0; d < K; ++d) {
+                    const float ref_v = w_f32[static_cast<std::size_t>(ids[t]) * K + d] * 1.5f;
+                    max_emb_diff = std::max(max_emb_diff, std::fabs(ref_v - emb_out[t * K + d]));
+                }
+            }
+
+            std::printf("  [%-6s] %-8s prefill_rel=%.5f decode_rel=%.5f emb_diff=%.6f\n",
+                        label, si::dtype_name(dt), max_rel_pre, max_rel_dec, max_emb_diff);
+            check(max_rel_pre < tol_prefill, "prefill parity");
+            check(max_rel_dec < tol_decode, "decode parity");
+            check(max_emb_diff < 1e-4f, "embedding parity");
+        };
+
+        test_device(cpu, "cpu:0", 5e-3f, 5e-3f);
+        if (vk) {
+            test_device(vk, "vk:0", 1e-4f, 1e-4f);
+        }
+    }
+
+    if (g_fail == 0) {
+        std::printf("[PASS] test_ggml_quants_simd (19 GGUF formats + AVX-512 VNNI/BF16 + Vulkan)\n");
+        return 0;
+    }
+    std::fprintf(stderr, "[FAIL] test_ggml_quants_simd had %d failures\n", g_fail);
+    return 1;
+}

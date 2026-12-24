@@ -49,7 +49,7 @@ void attention_f32(ThreadPool& pool, SimdLevel simd,
 void add_f32(ThreadPool& pool, SimdLevel simd,
              const float* a, const float* b, float* y, const AddParams& p);
 
-void gemm_quant_f32(ThreadPool& pool, SimdLevel simd,
+void gemm_quant_f32(ThreadPool& pool, const CpuFeatures& features,
                     const float* a, const void* b, float* c, const GemmParams& p);
 
 void embedding_f32(ThreadPool& pool,

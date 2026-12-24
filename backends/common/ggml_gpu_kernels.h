@@ -1,54 +1,19 @@
-// Portable CUDA + HIP quantized GPU decoders & hardware dp4a/sudot4/sdot4 kernels
-// adapted from Smooth-Radiance kernelcommon/rad_ggml_decode.h + libgeneric/gen_ggml.hip.
-// Supports F16, BF16, Q8_0, Q4_0, Q4_K, Q5_K, Q6_K, FP8_E4M3, and OCP MXFP4 across
-// NVIDIA sm_75..sm_120 (__dp4a), AMD RDNA3/4 (__builtin_amdgcn_sudot4), and MI50/CDNA (__builtin_amdgcn_sdot4).
+// Portable CUDA + HIP quantized GPU kernels adapted directly from Smooth-Radiance:
+//   - kernelcommon/rad_ggml_decode.h (all 19 GGUF formats + hardware dp4a/sudot4/sdot4)
+//   - libgeneric/gen_ggml.hip (8-row batched Q8_1 GEMV + 4-row I-quant GEMV)
+//   - libr3d/r3d_ggml_wmma.hip (RDNA3 hardware wmma_i8 64x64 prefill tile)
+// Works across NVIDIA sm_75..sm_120 (RTX 5080 Blackwell), AMD RDNA3/4 (7900 XTX / 780M),
+// and AMD Vega20 / CDNA (MI50 gfx906).
 #pragma once
 
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 
+#include "smoothinfer/ggml_decode.h"
+#include "smoothinfer/tensor.h"
+
 namespace si::gpu {
-
-__device__ __forceinline__ uint16_t ld_u16(const uint8_t* p) {
-    return static_cast<uint16_t>(static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8));
-}
-
-__device__ __forceinline__ uint32_t ld_u32(const uint8_t* p) {
-    return static_cast<uint32_t>(p[0]) |
-           (static_cast<uint32_t>(p[1]) << 8) |
-           (static_cast<uint32_t>(p[2]) << 16) |
-           (static_cast<uint32_t>(p[3]) << 24);
-}
-
-__device__ __forceinline__ int32_t pack_i8x4(int a, int b, int c, int d) {
-    return static_cast<int32_t>(
-        (static_cast<uint32_t>(static_cast<uint8_t>(a))) |
-        (static_cast<uint32_t>(static_cast<uint8_t>(b)) << 8) |
-        (static_cast<uint32_t>(static_cast<uint8_t>(c)) << 16) |
-        (static_cast<uint32_t>(static_cast<uint8_t>(d)) << 24));
-}
-
-__device__ __forceinline__ float f16_bits_to_f32(uint16_t h) {
-    const uint32_t s = static_cast<uint32_t>(h & 0x8000u) << 16;
-    uint32_t e = (h >> 10) & 0x1Fu;
-    uint32_t m = h & 0x3FFu;
-    uint32_t bits;
-    if (e == 0x1Fu) {
-        bits = s | 0x7F800000u | (m << 13);
-    } else if (e != 0u) {
-        bits = s | ((e + 112u) << 23) | (m << 13);
-    } else if (m == 0u) {
-        bits = s;
-    } else {
-        e = 113u;
-        while (!(m & 0x400u)) { m <<= 1; --e; }
-        bits = s | (e << 23) | ((m & 0x3FFu) << 13);
-    }
-    float f;
-    std::memcpy(&f, &bits, sizeof(f));
-    return f;
-}
 
 __device__ __forceinline__ float bf16_bits_to_f32(uint16_t b) {
     const uint32_t bits = static_cast<uint32_t>(b) << 16;
@@ -75,270 +40,374 @@ __device__ __forceinline__ float fp4_e2m1_to_f32(uint32_t nib) {
     return kLut[nib & 0x0Fu];
 }
 
-__device__ __forceinline__ void get_scale_min_k4(int j, const uint8_t* q, uint8_t& d, uint8_t& m) {
-    if (j < 4) {
-        d = q[j] & 63u;
-        m = q[j + 4] & 63u;
-    } else {
-        d = static_cast<uint8_t>((q[j + 4] & 0x0Fu) | ((q[j - 4] >> 6) << 4));
-        m = static_cast<uint8_t>((q[j + 4] >> 4)   | ((q[j] >> 6) << 4));
-    }
-}
-
-// Hardware 4x int8 dot-product accumulate (Smooth-Radiance rad_ggml_sdot4).
-__device__ __forceinline__ int32_t sdot4(int32_t a, int32_t b, int32_t c) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610
-    return __dp4a(a, b, c);
-#elif defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN__)
-#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
-    defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__)
-    return __builtin_amdgcn_sudot4(true, a, true, b, c, false);
-#elif defined(__gfx906__) || defined(__gfx908__) || defined(__gfx90a__) || defined(__gfx942__) || \
-      defined(__gfx1012__) || defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__)
-    return __builtin_amdgcn_sdot4(a, b, c, false);
+// 32-lane sub-warp reduction portable across CUDA warp32, RDNA wave32, and Vega20/CDNA wave64.
+__device__ __forceinline__ float subwarp32_sum(float v) {
+#if defined(__CUDACC__)
+    v += __shfl_down_sync(0xFFFFFFFFu, v, 16);
+    v += __shfl_down_sync(0xFFFFFFFFu, v, 8);
+    v += __shfl_down_sync(0xFFFFFFFFu, v, 4);
+    v += __shfl_down_sync(0xFFFFFFFFu, v, 2);
+    v += __shfl_down_sync(0xFFFFFFFFu, v, 1);
+    return v;
+#elif defined(__HIPCC__)
+    v += __shfl_down(v, 16, 32);
+    v += __shfl_down(v, 8, 32);
+    v += __shfl_down(v, 4, 32);
+    v += __shfl_down(v, 2, 32);
+    v += __shfl_down(v, 1, 32);
+    return v;
 #else
-    const int32_t a0 = static_cast<int8_t>(a & 0xFF), a1 = static_cast<int8_t>((a >> 8) & 0xFF),
-                  a2 = static_cast<int8_t>((a >> 16) & 0xFF), a3 = static_cast<int8_t>((a >> 24) & 0xFF);
-    const int32_t b0 = static_cast<int8_t>(b & 0xFF), b1 = static_cast<int8_t>((b >> 8) & 0xFF),
-                  b2 = static_cast<int8_t>((b >> 16) & 0xFF), b3 = static_cast<int8_t>((b >> 24) & 0xFF);
-    return c + a0 * b0 + a1 * b1 + a2 * b2 + a3 * b3;
-#endif
-#else
-    const int32_t a0 = static_cast<int8_t>(a & 0xFF), a1 = static_cast<int8_t>((a >> 8) & 0xFF),
-                  a2 = static_cast<int8_t>((a >> 16) & 0xFF), a3 = static_cast<int8_t>((a >> 24) & 0xFF);
-    const int32_t b0 = static_cast<int8_t>(b & 0xFF), b1 = static_cast<int8_t>((b >> 8) & 0xFF),
-                  b2 = static_cast<int8_t>((b >> 16) & 0xFF), b3 = static_cast<int8_t>((b >> 24) & 0xFF);
-    return c + a0 * b0 + a1 * b1 + a2 * b2 + a3 * b3;
+    return v;
 #endif
 }
 
-struct Q8_1Slab {
-    int32_t q[8];
-    float d;
-    float s0;
-    float s1;
-};
-
-__device__ __forceinline__ void quantize_q8_1_slab(const float* x, Q8_1Slab& out) {
-    float amax = 0.0f;
-    #pragma unroll
-    for (int i = 0; i < 32; ++i) {
-        const float ax = fabsf(x[i]);
-        if (ax > amax) amax = ax;
+inline int dtype_to_rad_ggml(DType dt) noexcept {
+    switch (dt) {
+        case DType::Q4_0:    return RAD_GG_Q4_0;
+        case DType::Q4_1:    return RAD_GG_Q4_1;
+        case DType::Q5_0:    return RAD_GG_Q5_0;
+        case DType::Q5_1:    return RAD_GG_Q5_1;
+        case DType::Q8_0:    return RAD_GG_Q8_0;
+        case DType::IQ4_NL:  return RAD_GG_IQ4_NL;
+        case DType::Q2_K:    return RAD_GG_Q2_K;
+        case DType::Q3_K:    return RAD_GG_Q3_K;
+        case DType::Q4_K:    return RAD_GG_Q4_K;
+        case DType::Q5_K:    return RAD_GG_Q5_K;
+        case DType::Q6_K:    return RAD_GG_Q6_K;
+        case DType::IQ4_XS:  return RAD_GG_IQ4_XS;
+        case DType::IQ2_XXS: return RAD_GG_IQ2_XXS;
+        case DType::IQ2_XS:  return RAD_GG_IQ2_XS;
+        case DType::IQ2_S:   return RAD_GG_IQ2_S;
+        case DType::IQ3_XXS: return RAD_GG_IQ3_XXS;
+        case DType::IQ3_S:   return RAD_GG_IQ3_S;
+        case DType::IQ1_S:   return RAD_GG_IQ1_S;
+        case DType::IQ1_M:   return RAD_GG_IQ1_M;
+        default:             return -1;
     }
-    const float d = amax / 127.0f;
-    const float id = amax > 0.0f ? (127.0f / amax) : 0.0f;
-    int32_t sum0 = 0, sum1 = 0;
-    #pragma unroll
-    for (int g = 0; g < 8; ++g) {
-        int qv[4];
+}
+
+// ============================================================================
+// 1. Batched 8-Row Q8_1 Hardware dp4a/sudot4/sdot4 GEMV (Smooth-Radiance gen_gg_gemv_q8_kernel)
+//    256 threads = 8 sub-warps of 32 lanes -> 8 output columns sharing quantized Q8_1 LDS.
+// ============================================================================
+template <int T>
+__global__ void __launch_bounds__(256)
+k_ggml_gemv_q8(const float* __restrict__ A, const uint8_t* __restrict__ B, float* __restrict__ C,
+               uint32_t M, uint32_t N, uint32_t K, std::size_t row_bytes, float alpha, float beta) {
+    constexpr int kRowsPass = 8;
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const uint32_t n_col = blockIdx.x * 8u + static_cast<uint32_t>(warp);
+    const int n_units = static_cast<int>(K >> 5);
+    const uint8_t* w_row = (n_col < N) ? (B + static_cast<std::size_t>(n_col) * row_bytes) : nullptr;
+
+    __shared__ RadGgmlQ8_1 smem_q8[kRowsPass][32];
+
+    for (uint32_t m0 = 0; m0 < M; m0 += kRowsPass) {
+        const int mp = static_cast<int>((M - m0 < kRowsPass) ? (M - m0) : kRowsPass);
+        float acc[kRowsPass];
         #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const float v = x[4 * g + j] * id;
-            int qi = static_cast<int>(v >= 0.0f ? (v + 0.5f) : (v - 0.5f));
-            if (qi > 127) qi = 127;
-            if (qi < -127) qi = -127;
-            qv[j] = qi;
-            if (g < 4) sum0 += qi;
-            else       sum1 += qi;
+        for (int r = 0; r < kRowsPass; ++r) acc[r] = 0.0f;
+
+        for (int u0 = 0; u0 < n_units; u0 += 32) {
+            const int qr = tid >> 5;
+            const int qu = tid & 31;
+            if (qr < mp && (u0 + qu) < n_units) {
+                const float* ap = A + static_cast<std::size_t>(m0 + qr) * K + static_cast<std::size_t>(u0 + qu) * 32u;
+                rad_ggml_quantize_q8_1(ap, &smem_q8[qr][qu]);
+            }
+            __syncthreads();
+
+            if (w_row && (u0 + lane) < n_units) {
+                const int u = u0 + lane;
+                for (int r = 0; r < mp; ++r) {
+                    acc[r] += rad_ggml_dot32_q8_1<T>(w_row, u, smem_q8[r][lane]);
+                }
+            }
+            __syncthreads();
         }
-        out.q[g] = pack_i8x4(qv[0], qv[1], qv[2], qv[3]);
+
+        if (n_col < N) {
+            for (int r = 0; r < mp; ++r) {
+                const float sum = subwarp32_sum(acc[r]);
+                if (lane == 0) {
+                    const std::size_t oi = static_cast<std::size_t>(m0 + r) * N + n_col;
+                    float val = alpha * sum;
+                    if (beta != 0.0f) val += beta * C[oi];
+                    C[oi] = val;
+                }
+            }
+        }
     }
-    out.d = d;
-    out.s0 = d * static_cast<float>(sum0);
-    out.s1 = d * static_cast<float>(sum1);
 }
 
-// b_dtype codes:
-// 1=F16, 2=BF16, 3=Q8_0, 4=Q4_0, 5=Q4_K, 6=Q6_K, 7=FP8_E4M3, 8=MXFP4, 9=Q5_K
-__global__ void k_gemm_quant_sr(const float* A, const uint8_t* B, float* C,
-                                uint32_t M, uint32_t N, uint32_t K,
-                                uint32_t b_dtype, float alpha, float beta) {
-    const uint32_t col = blockIdx.x;
-    const uint32_t row = blockIdx.y;
-    if (row >= M || col >= N) return;
+// ============================================================================
+// 2. RDNA3 Hardware WMMA INT8 Prefill Kernel (adapted from Smooth-Radiance r3d_ggml_wmma.hip)
+//    64x64 output tile using __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32 on gfx11xx!
+// ============================================================================
+#if defined(__HIP_DEVICE_COMPILE__) && \
+    (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+     defined(__gfx1150__) || defined(__gfx1151__))
+#define SI_HIP_HAS_RDNA3_WMMA 1
+#else
+#define SI_HIP_HAS_RDNA3_WMMA 0
+#endif
 
-    __shared__ float s_sum[64];
-    const uint32_t tid = threadIdx.x;
-    const float* a_row = A + static_cast<std::size_t>(row) * K;
-    float acc = 0.0f;
+template <int T>
+__global__ void __launch_bounds__(256)
+k_ggml_rdna3_wmma_prefill(const float* __restrict__ A, const uint8_t* __restrict__ B, float* __restrict__ C,
+                          uint32_t M, uint32_t N, uint32_t K, std::size_t row_bytes, float alpha, float beta) {
+#if SI_HIP_HAS_RDNA3_WMMA
+    using v4int = int __attribute__((ext_vector_type(4)));
+    using v8int = int __attribute__((ext_vector_type(8)));
 
-    if (b_dtype == 1u) {
-        const auto* b_row = reinterpret_cast<const uint16_t*>(B) + static_cast<std::size_t>(col) * K;
-        for (uint32_t k = tid; k < K; k += blockDim.x) {
-            acc = fmaf(a_row[k], f16_bits_to_f32(b_row[k]), acc);
-        }
-    } else if (b_dtype == 2u) {
-        const auto* b_row = reinterpret_cast<const uint16_t*>(B) + static_cast<std::size_t>(col) * K;
-        for (uint32_t k = tid; k < K; k += blockDim.x) {
-            acc = fmaf(a_row[k], bf16_bits_to_f32(b_row[k]), acc);
-        }
-    } else if (b_dtype == 3u) {
-        // Q8_0 via hardware dp4a / sudot4 / sdot4
-        const uint32_t nb = K >> 5;
-        const uint8_t* b_row = B + static_cast<std::size_t>(col) * nb * 34u;
-        for (uint32_t blk = tid; blk < nb; blk += blockDim.x) {
-            const uint8_t* bp = b_row + blk * 34u;
-            const float d = f16_bits_to_f32(ld_u16(bp));
-            Q8_1Slab aq;
-            quantize_q8_1_slab(a_row + (blk << 5), aq);
-            int32_t isum = 0;
-            #pragma unroll
-            for (int g = 0; g < 8; ++g) {
-                isum = sdot4(static_cast<int32_t>(ld_u32(bp + 2 + 4 * g)), aq.q[g], isum);
-            }
-            acc = fmaf(d * aq.d, static_cast<float>(isum), acc);
-        }
-    } else if (b_dtype == 4u) {
-        // Q4_0 via hardware dp4a / sudot4 / sdot4
-        const uint32_t nb = K >> 5;
-        const uint8_t* b_row = B + static_cast<std::size_t>(col) * nb * 18u;
-        for (uint32_t blk = tid; blk < nb; blk += blockDim.x) {
-            const uint8_t* bp = b_row + blk * 18u;
-            const float d = f16_bits_to_f32(ld_u16(bp));
-            Q8_1Slab aq;
-            quantize_q8_1_slab(a_row + (blk << 5), aq);
-            int32_t isum = 0;
-            #pragma unroll
-            for (int g = 0; g < 4; ++g) {
-                const uint32_t raw = ld_u32(bp + 2 + 4 * g);
-                isum = sdot4(static_cast<int32_t>(raw & 0x0F0F0F0Fu), aq.q[g], isum);
-                isum = sdot4(static_cast<int32_t>((raw >> 4) & 0x0F0F0F0Fu), aq.q[g + 4], isum);
-            }
-            acc += (d * aq.d) * static_cast<float>(isum) - (8.0f * d) * (aq.s0 + aq.s1);
-        }
-    } else if (b_dtype == 5u) {
-        // Q4_K via hardware dp4a / sudot4 / sdot4 (Smooth-Radiance rad_ggml_dot32_q8_1)
-        const uint32_t n_units = K >> 5;
-        const uint32_t nb = K >> 8;
-        const uint8_t* b_row = B + static_cast<std::size_t>(col) * nb * 144u;
-        for (uint32_t unit = tid; unit < n_units; unit += blockDim.x) {
-            const uint32_t blk = unit >> 3;
-            const int u = static_cast<int>(unit & 7u);
-            const uint8_t* bp = b_row + blk * 144u;
-            const float d = f16_bits_to_f32(ld_u16(bp));
-            const float dmin = f16_bits_to_f32(ld_u16(bp + 2));
-            uint8_t sc, mn;
-            get_scale_min_k4(u, bp + 4, sc, mn);
-            const uint8_t* q = bp + 16 + 32 * (u >> 1);
-            Q8_1Slab aq;
-            quantize_q8_1_slab(a_row + (unit << 5), aq);
-            int32_t isum = 0;
-            if ((u & 1) == 0) {
-                #pragma unroll
-                for (int g = 0; g < 8; ++g) isum = sdot4(static_cast<int32_t>(ld_u32(q + 4 * g) & 0x0F0F0F0Fu), aq.q[g], isum);
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;    // 0..7
+    const int lane = tid & 31;
+    const int r    = lane & 15;   // 0..15
+    const int half = lane >> 4;   // 0..1
+    const int wy   = warp >> 2;   // 0..1 -> 32 M rows (2x16)
+    const int wx   = warp & 3;    // 0..3 -> 16 N cols
+
+    const uint32_t n0 = blockIdx.x * 64u;
+    const uint32_t m0 = blockIdx.y * 64u;
+    const uint32_t m_lim = (M - m0 < 64u) ? (M - m0) : 64u;
+    const int n_units = static_cast<int>(K >> 5);
+    const uint32_t wn_col = static_cast<uint32_t>(wx * 16 + r);
+
+    __shared__ RadGgmlQ8_1  smem_a[64];
+    __shared__ RadGgmlW32Q8 smem_w[64];
+
+    float acc[2][8];
+    #pragma unroll
+    for (int mt = 0; mt < 2; ++mt)
+        #pragma unroll
+        for (int e = 0; e < 8; ++e) acc[mt][e] = 0.0f;
+
+    for (int u = 0; u < n_units; ++u) {
+        if (tid < 64) {
+            if (static_cast<uint32_t>(tid) < m_lim) {
+                rad_ggml_quantize_q8_1(A + static_cast<std::size_t>(m0 + tid) * K + static_cast<std::size_t>(u) * 32u,
+                                       &smem_a[tid]);
             } else {
-                #pragma unroll
-                for (int g = 0; g < 8; ++g) isum = sdot4(static_cast<int32_t>((ld_u32(q + 4 * g) >> 4) & 0x0F0F0F0Fu), aq.q[g], isum);
+                smem_a[tid] = RadGgmlQ8_1{};
             }
-            acc += (d * static_cast<float>(sc)) * (aq.d * static_cast<float>(isum))
-                 - (dmin * static_cast<float>(mn)) * (aq.s0 + aq.s1);
-        }
-    } else if (b_dtype == 6u) {
-        // Q6_K via hardware dp4a / sudot4 / sdot4 (Smooth-Radiance rad_ggml_dot32_q8_1)
-        const uint32_t n_units = K >> 5;
-        const uint32_t nb = K >> 8;
-        const uint8_t* b_row = B + static_cast<std::size_t>(col) * nb * 210u;
-        for (uint32_t unit = tid; unit < n_units; unit += blockDim.x) {
-            const uint32_t blk = unit >> 3;
-            const int u = static_cast<int>(unit & 7u);
-            const uint8_t* bp = b_row + blk * 210u;
-            const int8_t* sc = reinterpret_cast<const int8_t*>(bp + 192);
-            const float d = f16_bits_to_f32(ld_u16(bp + 208));
-            const int n = u >> 2, t = u & 3;
-            const uint8_t* ql_p = bp + 64 * n + 32 * (t & 1);
-            const uint8_t* qh_p = bp + 128 + 32 * n;
-            const int qh_sh = 2 * t;
-            Q8_1Slab aq;
-            quantize_q8_1_slab(a_row + (unit << 5), aq);
-            int32_t acc0 = 0, acc1 = 0;
-            #pragma unroll
-            for (int g = 0; g < 8; ++g) {
-                const uint32_t lo = (t < 2) ? (ld_u32(ql_p + 4 * g) & 0x0F0F0F0Fu)
-                                            : ((ld_u32(ql_p + 4 * g) >> 4) & 0x0F0F0F0Fu);
-                const uint32_t hi = ((ld_u32(qh_p + 4 * g) >> qh_sh) & 0x03030303u) << 4;
-                const uint32_t q6 = lo | hi;
-                const int32_t w4 = pack_i8x4(
-                    static_cast<int>(q6 & 0xFFu) - 32, static_cast<int>((q6 >> 8) & 0xFFu) - 32,
-                    static_cast<int>((q6 >> 16) & 0xFFu) - 32, static_cast<int>((q6 >> 24) & 0xFFu) - 32);
-                if (g < 4) acc0 = sdot4(w4, aq.q[g], acc0);
-                else       acc1 = sdot4(w4, aq.q[g], acc1);
+        } else if (tid < 128) {
+            const uint32_t wn = static_cast<uint32_t>(tid - 64);
+            if (n0 + wn < N) {
+                rad_ggml_unpack_w32_q8<T>(B + static_cast<std::size_t>(n0 + wn) * row_bytes, u, &smem_w[wn]);
+            } else {
+                smem_w[wn] = RadGgmlW32Q8{};
             }
-            acc += (d * aq.d) * static_cast<float>(static_cast<int>(sc[8 * n + 2 * t + 0]) * acc0 +
-                                                   static_cast<int>(sc[8 * n + 2 * t + 1]) * acc1);
         }
-    } else if (b_dtype == 7u) {
-        // FP8 E4M3FN
-        const uint8_t* b_row = B + static_cast<std::size_t>(col) * K;
-        for (uint32_t k = tid; k < K; k += blockDim.x) {
-            acc = fmaf(a_row[k], fp8_e4m3_to_f32(b_row[k]), acc);
-        }
-    } else if (b_dtype == 8u) {
-        // OCP MXFP4 (17 bytes per 32 elements)
-        const uint32_t nb = K >> 5;
-        const uint8_t* b_row = B + static_cast<std::size_t>(col) * nb * 17u;
-        for (uint32_t blk = tid; blk < nb; blk += blockDim.x) {
-            const uint8_t* bp = b_row + blk * 17u;
-            const uint32_t ebits = static_cast<uint32_t>(bp[0]) << 23;
-            float sc;
-            std::memcpy(&sc, &ebits, sizeof(sc));
-            const float* ab = a_row + (blk << 5);
-            float s = 0.0f;
-            #pragma unroll
-            for (int j = 0; j < 16; ++j) {
-                const uint8_t pk = bp[1 + j];
-                s = fmaf(ab[2 * j],     fp4_e2m1_to_f32(pk & 0x0Fu), s);
-                s = fmaf(ab[2 * j + 1], fp4_e2m1_to_f32(pk >> 4), s);
-            }
-            acc = fmaf(s, sc, acc);
-        }
-    } else if (b_dtype == 9u) {
-        // Q5_K via hardware dp4a / sudot4 / sdot4
-        const uint32_t n_units = K >> 5;
-        const uint32_t nb = K >> 8;
-        const uint8_t* b_row = B + static_cast<std::size_t>(col) * nb * 176u;
-        for (uint32_t unit = tid; unit < n_units; unit += blockDim.x) {
-            const uint32_t blk = unit >> 3;
-            const int u = static_cast<int>(unit & 7u);
-            const uint8_t* bp = b_row + blk * 176u;
-            const float d = f16_bits_to_f32(ld_u16(bp));
-            const float dmin = f16_bits_to_f32(ld_u16(bp + 2));
-            uint8_t sc, mn;
-            get_scale_min_k4(u, bp + 4, sc, mn);
-            const uint8_t* qh = bp + 16;
-            const uint8_t* ql = bp + 48 + 32 * (u >> 1);
-            Q8_1Slab aq;
-            quantize_q8_1_slab(a_row + (unit << 5), aq);
-            int32_t isum = 0;
-            #pragma unroll
-            for (int g = 0; g < 8; ++g) {
-                const uint32_t lo = ((u & 1) == 0) ? (ld_u32(ql + 4 * g) & 0x0F0F0F0Fu)
-                                                   : ((ld_u32(ql + 4 * g) >> 4) & 0x0F0F0F0Fu);
-                const uint32_t hi = ((ld_u32(qh + 4 * g) >> u) & 0x01010101u) << 4;
-                isum = sdot4(static_cast<int32_t>(lo | hi), aq.q[g], isum);
-            }
-            acc += (d * static_cast<float>(sc)) * (aq.d * static_cast<float>(isum))
-                 - (dmin * static_cast<float>(mn)) * (aq.s0 + aq.s1);
-        }
-    }
+        __syncthreads();
 
-    s_sum[tid] = acc;
-    __syncthreads();
-    for (uint32_t s = blockDim.x >> 1; s > 0; s >>= 1) {
-        if (tid < s) s_sum[tid] += s_sum[tid + s];
+        const RadGgmlW32Q8 w_reg = smem_w[wn_col];
+        const v4int b0 = { w_reg.q[0], w_reg.q[1], w_reg.q[2], w_reg.q[3] };
+        const v4int b1 = { w_reg.q[4], w_reg.q[5], w_reg.q[6], w_reg.q[7] };
+
+        #pragma unroll
+        for (int mt = 0; mt < 2; ++mt) {
+            const int m_base = wy * 32 + mt * 16;
+            const RadGgmlQ8_1 a_frag = smem_a[m_base + r];
+            const v4int a0 = { a_frag.q[0], a_frag.q[1], a_frag.q[2], a_frag.q[3] };
+            const v4int a1 = { a_frag.q[4], a_frag.q[5], a_frag.q[6], a_frag.q[7] };
+            const v8int z8 = { 0, 0, 0, 0, 0, 0, 0, 0 };
+            const v8int d0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a0, true, b0, z8, false);
+            const v8int d1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a1, true, b1, z8, false);
+            #pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                const int mr = m_base + 2 * e + half;
+                const float ad = smem_a[mr].d;
+                acc[mt][e] += (w_reg.d0 * ad) * static_cast<float>(d0[e]) + w_reg.m0 * smem_a[mr].s0 +
+                              (w_reg.d1 * ad) * static_cast<float>(d1[e]) + w_reg.m1 * smem_a[mr].s1;
+            }
+        }
         __syncthreads();
     }
-    if (tid == 0) {
-        const uint32_t out_idx = row * N + col;
-        float val = alpha * s_sum[0];
-        if (beta != 0.0f) val += beta * C[out_idx];
-        C[out_idx] = val;
+
+    const uint32_t nc = n0 + wn_col;
+    if (nc < N) {
+        #pragma unroll
+        for (int mt = 0; mt < 2; ++mt) {
+            const uint32_t m_base = static_cast<uint32_t>(wy * 32 + mt * 16);
+            #pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                const uint32_t mr = m_base + static_cast<uint32_t>(2 * e + half);
+                if (mr < m_lim) {
+                    const std::size_t oi = static_cast<std::size_t>(m0 + mr) * N + nc;
+                    float val = alpha * acc[mt][e];
+                    if (beta != 0.0f) val += beta * C[oi];
+                    C[oi] = val;
+                }
+            }
+        }
+    }
+#else
+    (void)A; (void)B; (void)C; (void)M; (void)N; (void)K; (void)row_bytes; (void)alpha; (void)beta;
+#endif
+}
+
+// ============================================================================
+// 3. Exact F32 Batched 4-Row GEMV for I-Quant Lattice Formats (IQ1/2/3)
+// ============================================================================
+template <int T>
+__global__ void __launch_bounds__(256)
+k_ggml_gemv_f32(const float* __restrict__ A, const uint8_t* __restrict__ B, float* __restrict__ C,
+                uint32_t M, uint32_t N, uint32_t K, std::size_t row_bytes, float alpha, float beta) {
+    constexpr int kRowsPass = 4;
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const uint32_t n_col = blockIdx.x * 8u + static_cast<uint32_t>(warp);
+    const int n_units = static_cast<int>(K >> 5);
+    const uint8_t* w_row = (n_col < N) ? (B + static_cast<std::size_t>(n_col) * row_bytes) : nullptr;
+
+    __shared__ float smem_x[kRowsPass][32 * 32];
+
+    for (uint32_t m0 = 0; m0 < M; m0 += kRowsPass) {
+        const int mp = static_cast<int>((M - m0 < kRowsPass) ? (M - m0) : kRowsPass);
+        float acc[kRowsPass];
+        #pragma unroll
+        for (int r = 0; r < kRowsPass; ++r) acc[r] = 0.0f;
+
+        for (int u0 = 0; u0 < n_units; u0 += 32) {
+            const int chunk_elems = ((n_units - u0 < 32) ? (n_units - u0) : 32) * 32;
+            for (int r = 0; r < mp; ++r) {
+                const float* ap = A + static_cast<std::size_t>(m0 + r) * K + static_cast<std::size_t>(u0) * 32u;
+                for (int k = tid; k < chunk_elems; k += 256) smem_x[r][k] = ap[k];
+            }
+            __syncthreads();
+
+            if (w_row && (u0 + lane) < n_units) {
+                float wv[32];
+                rad_ggml_decode32<T>(w_row, u0 + lane, wv);
+                for (int r = 0; r < mp; ++r) {
+                    const float* xp = &smem_x[r][lane * 32];
+                    float s = 0.0f;
+                    #pragma unroll
+                    for (int j = 0; j < 32; ++j) s = fmaf(wv[j], xp[j], s);
+                    acc[r] += s;
+                }
+            }
+            __syncthreads();
+        }
+
+        if (n_col < N) {
+            for (int r = 0; r < mp; ++r) {
+                const float sum = subwarp32_sum(acc[r]);
+                if (lane == 0) {
+                    const std::size_t oi = static_cast<std::size_t>(m0 + r) * N + n_col;
+                    float val = alpha * sum;
+                    if (beta != 0.0f) val += beta * C[oi];
+                    C[oi] = val;
+                }
+            }
+        }
     }
 }
 
-__global__ void k_embedding_sr(const uint8_t* table, const int32_t* ids, float* out,
-                               uint32_t tokens, uint32_t hidden_dim, uint32_t vocab_size,
-                               uint32_t w_dtype, float scale) {
+// ============================================================================
+// 4. F16 / BF16 / FP8_E4M3 / MXFP4 Non-GGML Quantized GEMM (4-row batched)
+//    b_dtype: 1=F16, 2=BF16, 7=FP8_E4M3, 8=MXFP4
+// ============================================================================
+__global__ void __launch_bounds__(256)
+k_gemm_dense_lowp(const float* __restrict__ A, const uint8_t* __restrict__ B, float* __restrict__ C,
+                  uint32_t M, uint32_t N, uint32_t K, uint32_t b_dtype, float alpha, float beta) {
+    constexpr int kRowsPass = 4;
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const uint32_t col = blockIdx.x * 8u + static_cast<uint32_t>(warp);
+    if (col >= N) return;
+
+    for (uint32_t m0 = 0; m0 < M; m0 += kRowsPass) {
+        const int mp = static_cast<int>((M - m0 < kRowsPass) ? (M - m0) : kRowsPass);
+        float acc[kRowsPass] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+        if (b_dtype == 1u) {
+            const auto* brow = reinterpret_cast<const uint16_t*>(B) + static_cast<std::size_t>(col) * K;
+            for (uint32_t k = static_cast<uint32_t>(lane); k < K; k += 32u) {
+                const float bv = rad_ggml_f16_to_f32(brow[k]);
+                for (int r = 0; r < mp; ++r) acc[r] = fmaf(A[static_cast<std::size_t>(m0 + r) * K + k], bv, acc[r]);
+            }
+        } else if (b_dtype == 2u) {
+            const auto* brow = reinterpret_cast<const uint16_t*>(B) + static_cast<std::size_t>(col) * K;
+            for (uint32_t k = static_cast<uint32_t>(lane); k < K; k += 32u) {
+                const float bv = bf16_bits_to_f32(brow[k]);
+                for (int r = 0; r < mp; ++r) acc[r] = fmaf(A[static_cast<std::size_t>(m0 + r) * K + k], bv, acc[r]);
+            }
+        } else if (b_dtype == 7u) {
+            const uint8_t* brow = B + static_cast<std::size_t>(col) * K;
+            for (uint32_t k = static_cast<uint32_t>(lane); k < K; k += 32u) {
+                const float bv = fp8_e4m3_to_f32(brow[k]);
+                for (int r = 0; r < mp; ++r) acc[r] = fmaf(A[static_cast<std::size_t>(m0 + r) * K + k], bv, acc[r]);
+            }
+        } else if (b_dtype == 8u) {
+            const uint32_t nb = K >> 5;
+            const uint8_t* brow = B + static_cast<std::size_t>(col) * nb * 17u;
+            for (uint32_t blk = static_cast<uint32_t>(lane); blk < nb; blk += 32u) {
+                const uint8_t* bp = brow + blk * 17u;
+                const uint32_t ebits = static_cast<uint32_t>(bp[0]) << 23;
+                float sc;
+                std::memcpy(&sc, &ebits, sizeof(sc));
+                float s[kRowsPass] = {0.0f, 0.0f, 0.0f, 0.0f};
+                #pragma unroll
+                for (int j = 0; j < 16; ++j) {
+                    const uint8_t pk = bp[1 + j];
+                    const float q0 = fp4_e2m1_to_f32(pk & 0x0Fu);
+                    const float q1 = fp4_e2m1_to_f32(pk >> 4);
+                    const uint32_t k0 = (blk << 5) + 2 * j;
+                    for (int r = 0; r < mp; ++r) {
+                        const float* ar = A + static_cast<std::size_t>(m0 + r) * K;
+                        s[r] = fmaf(ar[k0], q0, fmaf(ar[k0 + 1], q1, s[r]));
+                    }
+                }
+                for (int r = 0; r < mp; ++r) acc[r] = fmaf(s[r], sc, acc[r]);
+            }
+        }
+
+        for (int r = 0; r < mp; ++r) {
+            const float sum = subwarp32_sum(acc[r]);
+            if (lane == 0) {
+                const std::size_t oi = static_cast<std::size_t>(m0 + r) * N + col;
+                float val = alpha * sum;
+                if (beta != 0.0f) val += beta * C[oi];
+                C[oi] = val;
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 5. Universal Embedding Lookup (F32/F16/BF16/FP8/MXFP4 + ALL 19 GGUF Formats)
+// ============================================================================
+template <int T>
+__global__ void k_embedding_ggml(const uint8_t* __restrict__ table, const int32_t* __restrict__ ids,
+                                 float* __restrict__ out, uint32_t tokens, uint32_t hidden_dim,
+                                 uint32_t vocab_size, std::size_t row_bytes, float scale) {
+    const uint32_t unit_idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t units_per_tok = hidden_dim >> 5;
+    if (unit_idx >= tokens * units_per_tok) return;
+    const uint32_t t = unit_idx / units_per_tok;
+    const uint32_t u = unit_idx % units_per_tok;
+    const int32_t tid = ids[t];
+    float* dst = out + (static_cast<std::size_t>(t) * hidden_dim + (u << 5));
+    if (tid < 0 || static_cast<uint32_t>(tid) >= vocab_size) {
+        #pragma unroll
+        for (int j = 0; j < 32; ++j) dst[j] = 0.0f;
+        return;
+    }
+    float tmp[32];
+    rad_ggml_decode32<T>(table + static_cast<std::size_t>(tid) * row_bytes, static_cast<int>(u), tmp);
+    #pragma unroll
+    for (int j = 0; j < 32; ++j) dst[j] = tmp[j] * scale;
+}
+
+__global__ void k_embedding_dense_lowp(const uint8_t* __restrict__ table, const int32_t* __restrict__ ids,
+                                       float* __restrict__ out, uint32_t tokens, uint32_t hidden_dim,
+                                       uint32_t vocab_size, uint32_t w_dtype, float scale) {
     const uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= tokens * hidden_dim) return;
     const uint32_t t = idx / hidden_dim;
@@ -353,44 +422,9 @@ __global__ void k_embedding_sr(const uint8_t* table, const int32_t* ids, float* 
     if (w_dtype == 0u) {
         val = reinterpret_cast<const float*>(table)[static_cast<std::size_t>(ut) * hidden_dim + d];
     } else if (w_dtype == 1u) {
-        val = f16_bits_to_f32(reinterpret_cast<const uint16_t*>(table)[static_cast<std::size_t>(ut) * hidden_dim + d]);
+        val = rad_ggml_f16_to_f32(reinterpret_cast<const uint16_t*>(table)[static_cast<std::size_t>(ut) * hidden_dim + d]);
     } else if (w_dtype == 2u) {
         val = bf16_bits_to_f32(reinterpret_cast<const uint16_t*>(table)[static_cast<std::size_t>(ut) * hidden_dim + d]);
-    } else if (w_dtype == 3u) {
-        const uint32_t nb = hidden_dim >> 5;
-        const uint8_t* bp = table + (static_cast<std::size_t>(ut) * nb + (d >> 5)) * 34u;
-        val = static_cast<float>(reinterpret_cast<const int8_t*>(bp + 2)[d & 31u]) * f16_bits_to_f32(ld_u16(bp));
-    } else if (w_dtype == 4u) {
-        const uint32_t nb = hidden_dim >> 5;
-        const uint8_t* bp = table + (static_cast<std::size_t>(ut) * nb + (d >> 5)) * 18u;
-        const uint32_t j = d & 31u;
-        const uint8_t pk = bp[2 + (j & 15u)];
-        const int q = (j < 16u) ? (static_cast<int>(pk & 0xFu) - 8) : (static_cast<int>(pk >> 4) - 8);
-        val = static_cast<float>(q) * f16_bits_to_f32(ld_u16(bp));
-    } else if (w_dtype == 5u) {
-        const uint32_t nb = hidden_dim >> 8;
-        const uint8_t* bp = table + (static_cast<std::size_t>(ut) * nb + (d >> 8)) * 144u;
-        const uint32_t off = d & 255u;
-        const uint32_t grp = off >> 6, in_grp = off & 63u;
-        const int sub = static_cast<int>(grp * 2u + (in_grp >= 32u ? 1u : 0u));
-        uint8_t sc, mn;
-        get_scale_min_k4(sub, bp + 4, sc, mn);
-        const uint8_t qb = bp[16 + grp * 32u + (in_grp & 31u)];
-        const uint32_t q = (in_grp < 32u) ? (qb & 0x0Fu) : (qb >> 4);
-        val = f16_bits_to_f32(ld_u16(bp)) * static_cast<float>(sc) * static_cast<float>(q)
-            - f16_bits_to_f32(ld_u16(bp + 2)) * static_cast<float>(mn);
-    } else if (w_dtype == 6u) {
-        const uint32_t nb = hidden_dim >> 8;
-        const uint8_t* bp = table + (static_cast<std::size_t>(ut) * nb + (d >> 8)) * 210u;
-        const uint32_t off = d & 255u;
-        const uint32_t half_idx = off >> 7, in_half = off & 127u;
-        const uint32_t quad = in_half >> 5, l = in_half & 31u;
-        const uint8_t ql_b = bp[half_idx * 64u + ((quad & 1u) * 32u) + l];
-        const uint32_t q_lo = (quad < 2u) ? (ql_b & 0x0Fu) : (ql_b >> 4);
-        const uint32_t q_hi = (bp[128u + half_idx * 32u + l] >> (quad * 2u)) & 3u;
-        const int q = static_cast<int>(q_lo | (q_hi << 4)) - 32;
-        const int sc = static_cast<int>(reinterpret_cast<const int8_t*>(bp + 192u + half_idx * 8u)[(l >> 4) + quad * 2u]);
-        val = f16_bits_to_f32(ld_u16(bp + 208)) * static_cast<float>(sc * q);
     } else if (w_dtype == 7u) {
         val = fp8_e4m3_to_f32(table[static_cast<std::size_t>(ut) * hidden_dim + d]);
     } else if (w_dtype == 8u) {
@@ -402,22 +436,123 @@ __global__ void k_embedding_sr(const uint8_t* table, const int32_t* ids, float* 
         const uint32_t j = d & 31u;
         const uint8_t pk = bp[1 + (j >> 1)];
         val = fp4_e2m1_to_f32(((j & 1u) == 0u) ? (pk & 0x0Fu) : (pk >> 4)) * sc;
-    } else if (w_dtype == 9u) {
-        const uint32_t nb = hidden_dim >> 8;
-        const uint8_t* bp = table + (static_cast<std::size_t>(ut) * nb + (d >> 8)) * 176u;
-        const uint32_t off = d & 255u;
-        const uint32_t grp = off >> 6, in_grp = off & 63u;
-        const int sub = static_cast<int>(grp * 2u + (in_grp >= 32u ? 1u : 0u));
-        uint8_t sc, mn;
-        get_scale_min_k4(sub, bp + 4, sc, mn);
-        const uint32_t l = in_grp & 31u;
-        const uint8_t qb = bp[48 + grp * 32u + l];
-        const uint32_t q_lo = (in_grp < 32u) ? (qb & 0x0Fu) : (qb >> 4);
-        const uint32_t q_hi = ((bp[16 + l] >> sub) & 1u) << 4;
-        val = f16_bits_to_f32(ld_u16(bp)) * static_cast<float>(sc) * static_cast<float>(q_lo | q_hi)
-            - f16_bits_to_f32(ld_u16(bp + 2)) * static_cast<float>(mn);
     }
     out[idx] = val * scale;
+}
+
+// ============================================================================
+// 6. Portable Launch Helpers (shared by CUDA & HIP backends!)
+// ============================================================================
+template <typename StreamT>
+inline bool launch_ggml_gemm(DType dt, StreamT stream, bool use_rdna3_wmma,
+                             const float* A, const uint8_t* B, float* C,
+                             uint32_t M, uint32_t N, uint32_t K, float alpha, float beta) {
+    const int rad_ty = dtype_to_rad_ggml(dt);
+    if (rad_ty < 0) {
+        uint32_t code = 0xFFFFFFFFu;
+        if (dt == DType::F16) code = 1u;
+        else if (dt == DType::BF16) code = 2u;
+        else if (dt == DType::FP8_E4M3) code = 7u;
+        else if (dt == DType::MXFP4) code = 8u;
+        else return false;
+        const dim3 grd((N + 7u) / 8u, 1u, 1u);
+        k_gemm_dense_lowp<<<grd, 256u, 0, stream>>>(A, B, C, M, N, K, code, alpha, beta);
+        return true;
+    }
+
+    const std::size_t rb = dtype_nbytes(dt, K);
+    const dim3 gemv_grd((N + 7u) / 8u, 1u, 1u);
+    const dim3 wmma_grd((N + 63u) / 64u, (M + 63u) / 64u, 1u);
+    const bool do_wmma = use_rdna3_wmma && M >= 16u;
+
+#define SI_GG_Q8_CASE(ENUM) \
+    case ENUM: \
+        if (do_wmma) k_ggml_rdna3_wmma_prefill<ENUM><<<wmma_grd, 256u, 0, stream>>>(A, B, C, M, N, K, rb, alpha, beta); \
+        else         k_ggml_gemv_q8<ENUM><<<gemv_grd, 256u, 0, stream>>>(A, B, C, M, N, K, rb, alpha, beta); \
+        return true;
+
+#define SI_GG_IQ_CASE(ENUM) \
+    case ENUM: \
+        k_ggml_gemv_f32<ENUM><<<gemv_grd, 256u, 0, stream>>>(A, B, C, M, N, K, rb, alpha, beta); \
+        return true;
+
+    switch (rad_ty) {
+        SI_GG_Q8_CASE(RAD_GG_Q4_0)
+        SI_GG_Q8_CASE(RAD_GG_Q4_1)
+        SI_GG_Q8_CASE(RAD_GG_Q5_0)
+        SI_GG_Q8_CASE(RAD_GG_Q5_1)
+        SI_GG_Q8_CASE(RAD_GG_Q8_0)
+        SI_GG_Q8_CASE(RAD_GG_IQ4_NL)
+        SI_GG_Q8_CASE(RAD_GG_Q2_K)
+        SI_GG_Q8_CASE(RAD_GG_Q3_K)
+        SI_GG_Q8_CASE(RAD_GG_Q4_K)
+        SI_GG_Q8_CASE(RAD_GG_Q5_K)
+        SI_GG_Q8_CASE(RAD_GG_Q6_K)
+        SI_GG_Q8_CASE(RAD_GG_IQ4_XS)
+        SI_GG_IQ_CASE(RAD_GG_IQ2_XXS)
+        SI_GG_IQ_CASE(RAD_GG_IQ2_XS)
+        SI_GG_IQ_CASE(RAD_GG_IQ2_S)
+        SI_GG_IQ_CASE(RAD_GG_IQ3_XXS)
+        SI_GG_IQ_CASE(RAD_GG_IQ3_S)
+        SI_GG_IQ_CASE(RAD_GG_IQ1_S)
+        SI_GG_IQ_CASE(RAD_GG_IQ1_M)
+        default: return false;
+    }
+#undef SI_GG_Q8_CASE
+#undef SI_GG_IQ_CASE
+}
+
+template <typename StreamT>
+inline bool launch_ggml_embedding(DType dt, StreamT stream,
+                                  const uint8_t* table, const int32_t* ids, float* out,
+                                  uint32_t tokens, uint32_t hidden_dim, uint32_t vocab_size, float scale) {
+    const int rad_ty = dtype_to_rad_ggml(dt);
+    if (rad_ty < 0) {
+        uint32_t code = 0xFFFFFFFFu;
+        if (dt == DType::F32) code = 0u;
+        else if (dt == DType::F16) code = 1u;
+        else if (dt == DType::BF16) code = 2u;
+        else if (dt == DType::FP8_E4M3) code = 7u;
+        else if (dt == DType::MXFP4) code = 8u;
+        else return false;
+        const uint32_t total = tokens * hidden_dim;
+        k_embedding_dense_lowp<<<(total + 255u) / 256u, 256u, 0, stream>>>(
+            table, ids, out, tokens, hidden_dim, vocab_size, code, scale);
+        return true;
+    }
+
+    const std::size_t rb = dtype_nbytes(dt, hidden_dim);
+    const uint32_t total_units = tokens * (hidden_dim >> 5);
+    const uint32_t grd = (total_units + 255u) / 256u;
+
+#define SI_EMB_CASE(ENUM) \
+    case ENUM: \
+        k_embedding_ggml<ENUM><<<grd, 256u, 0, stream>>>(table, ids, out, tokens, hidden_dim, vocab_size, rb, scale); \
+        return true;
+
+    switch (rad_ty) {
+        SI_EMB_CASE(RAD_GG_Q4_0)
+        SI_EMB_CASE(RAD_GG_Q4_1)
+        SI_EMB_CASE(RAD_GG_Q5_0)
+        SI_EMB_CASE(RAD_GG_Q5_1)
+        SI_EMB_CASE(RAD_GG_Q8_0)
+        SI_EMB_CASE(RAD_GG_IQ4_NL)
+        SI_EMB_CASE(RAD_GG_Q2_K)
+        SI_EMB_CASE(RAD_GG_Q3_K)
+        SI_EMB_CASE(RAD_GG_Q4_K)
+        SI_EMB_CASE(RAD_GG_Q5_K)
+        SI_EMB_CASE(RAD_GG_Q6_K)
+        SI_EMB_CASE(RAD_GG_IQ4_XS)
+        SI_EMB_CASE(RAD_GG_IQ2_XXS)
+        SI_EMB_CASE(RAD_GG_IQ2_XS)
+        SI_EMB_CASE(RAD_GG_IQ2_S)
+        SI_EMB_CASE(RAD_GG_IQ3_XXS)
+        SI_EMB_CASE(RAD_GG_IQ3_S)
+        SI_EMB_CASE(RAD_GG_IQ1_S)
+        SI_EMB_CASE(RAD_GG_IQ1_M)
+        default: return false;
+    }
+#undef SI_EMB_CASE
 }
 
 } // namespace si::gpu
