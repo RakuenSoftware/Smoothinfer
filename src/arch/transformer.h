@@ -68,6 +68,12 @@ public:
     void reset_kv() noexcept;
     void truncate_kv(uint32_t new_len) noexcept;
 
+    // Allocates an isolated PagedKVCache matching this model's placement & KVDType (for continuous batching).
+    StatusOr<PagedKVCache> allocate_kv_cache(uint32_t max_seq_len = 0) const;
+
+    // O(1) swap of the active PagedKVCache (clears single-stream prefix cache metadata).
+    void swap_kv_cache(PagedKVCache& other) noexcept;
+
     // Hot-swappable runtime LoRA adapter management (zero base weight mutation).
     void attach_lora(const std::string& name, std::shared_ptr<LoraAdapter> adapter);
     Status set_active_lora(const std::string& name);

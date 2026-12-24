@@ -16,6 +16,8 @@
 #include "hal/registry.h"
 #include "model/model_config.h"
 #include "plan/planner.h"
+#include "runtime/batch_scheduler.h"
+#include "runtime/disagg.h"
 #include "runtime/kld.h"
 #include "runtime/kv_quant.h"
 #include "runtime/lora.h"
@@ -91,6 +93,10 @@ void print_usage() {
         << "  --ref-devices <list>  Reference devices for --kld (default: cpu:0)\n"
         << "  --ref-kv-dtype <fmt>  Reference KV cache dtype for --kld (default: f32)\n"
         << "  --devices-use <list>  Comma-separated device IDs (e.g. vulkan:0,cpu:0)\n"
+        << "  --prefill-devices <l> Disaggregated prefill device list (requires --decode-devices)\n"
+        << "  --decode-devices <l>  Disaggregated decode device list (requires --prefill-devices)\n"
+        << "  --max-batch-size <N>  Continuous batching max concurrent slots (default: 4)\n"
+        << "  --prefill-chunk <N>   Continuous batching prefill chunk size (default: 128)\n"
         << "  --split <ratios>      Comma-separated split ratios (e.g. 0.6,0.4)\n"
         << "  --tp                  Use Weighted Heterogeneous Tensor Parallelism (Hetero-TP)\n"
         << "  --auto-parallel       Auto-select Hetero-TP vs Asymmetric PP via live all-reduce probe\n"
@@ -282,6 +288,10 @@ int main(int argc, char** argv) {
     uint32_t draft_k = 4;
     std::string prompt;
     std::string devices_use_csv;
+    std::string prefill_devices_csv;
+    std::string decode_devices_csv;
+    uint32_t max_batch_size = 4;
+    uint32_t prefill_chunk = 128;
     std::string split_csv_str;
     bool enable_hetero_tp = false;
     bool auto_parallel = false;
@@ -350,6 +360,14 @@ int main(int argc, char** argv) {
             prompt = argv[++i];
         } else if (arg == "--devices-use" && i + 1 < argc) {
             devices_use_csv = argv[++i];
+        } else if (arg == "--prefill-devices" && i + 1 < argc) {
+            prefill_devices_csv = argv[++i];
+        } else if (arg == "--decode-devices" && i + 1 < argc) {
+            decode_devices_csv = argv[++i];
+        } else if (arg == "--max-batch-size" && i + 1 < argc) {
+            max_batch_size = static_cast<uint32_t>(std::stoul(argv[++i]));
+        } else if (arg == "--prefill-chunk" && i + 1 < argc) {
+            prefill_chunk = static_cast<uint32_t>(std::stoul(argv[++i]));
         } else if (arg == "--split" && i + 1 < argc) {
             split_csv_str = argv[++i];
         } else if (arg == "--tp") {
@@ -605,6 +623,47 @@ int main(int argc, char** argv) {
                   << plan_or->summary();
         if (model_path.empty() || prompt.empty()) return 0;
     }
+
+    // Disaggregated Prefill / Decode execution mode (--prefill-devices + --decode-devices)
+    if (!prefill_devices_csv.empty() && !decode_devices_csv.empty() && !prompt.empty()) {
+        std::vector<si::Device*> pre_cands, dec_cands;
+        si::PlacementOptions pre_popts{}, dec_popts{};
+        if (!resolve_candidates_and_opts(prefill_devices_csv, "", pre_cands, pre_popts)) return 1;
+        if (!resolve_candidates_and_opts(decode_devices_csv, "", dec_cands, dec_popts)) return 1;
+        auto pre_plan = si::PlacementPlanner::plan(mc, pre_cands, pre_popts);
+        auto dec_plan = si::PlacementPlanner::plan(mc, dec_cands, dec_popts);
+        if (!pre_plan) { std::cerr << "Prefill placement failed: " << pre_plan.status().to_string() << "\n"; return 1; }
+        if (!dec_plan) { std::cerr << "Decode placement failed: " << dec_plan.status().to_string() << "\n"; return 1; }
+        auto pre_model = si::TransformerModel::load(ar, *pre_plan, max_seq_len, kv_dtype);
+        auto dec_model = si::TransformerModel::load(ar, *dec_plan, max_seq_len, kv_dtype);
+        if (!pre_model) { std::cerr << "Prefill model load failed: " << pre_model.status().to_string() << "\n"; return 1; }
+        if (!dec_model) { std::cerr << "Decode model load failed: " << dec_model.status().to_string() << "\n"; return 1; }
+        const auto p_ids = (*pre_model)->tokenizer().encode(prompt, ar.tokenizer.add_bos);
+        if (p_ids.empty()) { std::cerr << "Empty prompt\n"; return 1; }
+
+        std::cout << "[disagg] prefill=" << prefill_devices_csv
+                  << " decode=" << decode_devices_csv
+                  << " kv_dtype=" << si::kv_dtype_name(kv_dtype) << "\n"
+                  << prompt << std::flush;
+        si::DisaggregatedEngine disagg(**pre_model, **dec_model);
+        auto gen_or = disagg.generate(p_ids, max_tokens, sampler_cfg, [&](int32_t tok) {
+            if (tok != mc.eos_token_id) {
+                std::cout << (*dec_model)->tokenizer().decode_token(tok) << std::flush;
+            }
+        });
+        std::cout << "\n";
+        if (!gen_or) { std::cerr << "Disaggregated generation failed: " << gen_or.status().to_string() << "\n"; return 1; }
+        const auto& ds = disagg.stats();
+        const double pre_tps = ds.prefill_ms > 0.0 ? (ds.prompt_tokens * 1000.0 / ds.prefill_ms) : 0.0;
+        const double dec_tps = ds.decode_ms > 0.0 ? (ds.generated_tokens * 1000.0 / ds.decode_ms) : 0.0;
+        std::cerr << "\n[disagg stats] prefill=" << ds.prompt_tokens << " tok ("
+                  << std::fixed << std::setprecision(1) << pre_tps << " tok/s), "
+                  << "kv_xfer=" << ds.kv_transfer_bytes << " B (" << std::setprecision(2) << ds.kv_transfer_ms << " ms), "
+                  << "decode=" << ds.generated_tokens << " tok (" << std::setprecision(1) << dec_tps << " tok/s)\n";
+        return 0;
+    }
+    (void)max_batch_size;
+    (void)prefill_chunk;
 
     auto model_or = si::TransformerModel::load(ar, *plan_or, max_seq_len, kv_dtype);
     if (!model_or) {

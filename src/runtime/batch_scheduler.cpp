@@ -1,0 +1,288 @@
+#include "runtime/batch_scheduler.h"
+
+#include <algorithm>
+#include <chrono>
+
+#include "core/log.h"
+
+namespace si {
+
+namespace {
+
+uint64_t now_us() noexcept {
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+}
+
+} // namespace
+
+ContinuousBatchScheduler::ContinuousBatchScheduler(TransformerModel& model, ContinuousBatchConfig cfg)
+    : model_(model), cfg_(cfg) {
+    if (cfg_.max_batch_size == 0) cfg_.max_batch_size = 1;
+    if (cfg_.prefill_chunk_size == 0) cfg_.prefill_chunk_size = 128;
+    if (cfg_.max_seq_len == 0) cfg_.max_seq_len = model_.kv_cache().max_seq_len();
+}
+
+ContinuousBatchScheduler::~ContinuousBatchScheduler() { shutdown(); }
+
+Status ContinuousBatchScheduler::start() {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (running_) return Status::ok();
+
+    slots_.clear();
+    slots_.resize(cfg_.max_batch_size);
+    for (uint32_t i = 0; i < cfg_.max_batch_size; ++i) {
+        auto kv_or = model_.allocate_kv_cache(cfg_.max_seq_len);
+        if (!kv_or) return kv_or.status();
+        slots_[i].kv_cache = std::move(*kv_or);
+        slots_[i].occupied = false;
+    }
+
+    stop_ = false;
+    running_ = true;
+    worker_ = std::thread([this] { loop(); });
+    return Status::ok();
+}
+
+void ContinuousBatchScheduler::shutdown() {
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (!running_) return;
+        stop_ = true;
+    }
+    cv_.notify_all();
+    if (worker_.joinable()) worker_.join();
+    std::lock_guard<std::mutex> lock(mu_);
+    running_ = false;
+    while (!queue_.empty()) {
+        auto item = std::move(queue_.front());
+        queue_.pop_front();
+        item.promise.set_value(Status::internal("ContinuousBatchScheduler shutting down"));
+    }
+    for (auto& s : slots_) {
+        if (s.occupied) {
+            s.promise.set_value(Status::internal("ContinuousBatchScheduler shutting down"));
+            s.occupied = false;
+        }
+    }
+}
+
+std::future<StatusOr<GenerationResult>> ContinuousBatchScheduler::submit(GenerationRequest req) {
+    PendingItem item;
+    item.req = std::move(req);
+    auto fut = item.promise.get_future();
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (!running_ || stop_) {
+            item.promise.set_value(Status::internal("ContinuousBatchScheduler is not running"));
+            return fut;
+        }
+        queue_.push_back(std::move(item));
+        stats_.total_submitted++;
+    }
+    cv_.notify_one();
+    return fut;
+}
+
+StatusOr<GenerationResult> ContinuousBatchScheduler::run_generation(GenerationRequest req) {
+    return submit(std::move(req)).get();
+}
+
+ContinuousBatchStats ContinuousBatchScheduler::stats() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    return stats_;
+}
+
+void ContinuousBatchScheduler::admit_pending_locked() {
+    uint32_t active = 0;
+    for (const auto& s : slots_) {
+        if (s.occupied) active++;
+    }
+
+    for (auto& s : slots_) {
+        if (s.occupied) continue;
+        if (queue_.empty()) break;
+
+        PendingItem item = std::move(queue_.front());
+        queue_.pop_front();
+
+        std::vector<int32_t> prompt_ids = item.req.prompt_tokens;
+        if (prompt_ids.empty() && !item.req.prompt_text.empty()) {
+            prompt_ids = model_.tokenizer().encode(item.req.prompt_text, true);
+        }
+        if (prompt_ids.empty()) {
+            item.promise.set_value(Status::invalid_argument("ContinuousBatchScheduler received empty prompt"));
+            continue;
+        }
+
+        s.occupied = true;
+        s.kv_cache.reset();
+        s.req = std::move(item.req);
+        s.promise = std::move(item.promise);
+        s.prompt_ids = std::move(prompt_ids);
+        s.generated_ids.clear();
+        s.prefill_pos = 0;
+        s.pending_token = -1;
+        s.in_decode = false;
+        s.full_text.clear();
+        s.start_us = now_us();
+        s.ttft_ms = 0.0;
+        s.sampler = Sampler(s.req.sampler);
+        active++;
+    }
+
+    if (active > stats_.peak_active_slots) {
+        stats_.peak_active_slots = active;
+    }
+}
+
+void ContinuousBatchScheduler::finish_slot(ActiveSlot& slot, StatusOr<GenerationResult> res) {
+    slot.promise.set_value(std::move(res));
+    slot.occupied = false;
+    slot.kv_cache.reset();
+    slot.prompt_ids.clear();
+    slot.generated_ids.clear();
+    slot.full_text.clear();
+    std::lock_guard<std::mutex> lock(mu_);
+    stats_.total_completed++;
+}
+
+void ContinuousBatchScheduler::loop() {
+    const auto& cfg = model_.config();
+
+    while (true) {
+        uint32_t active_count = 0;
+        {
+            std::unique_lock<std::mutex> lock(mu_);
+            admit_pending_locked();
+            for (const auto& s : slots_) {
+                if (s.occupied) active_count++;
+            }
+            if (active_count == 0) {
+                if (stop_) return;
+                cv_.wait(lock, [&] { return stop_ || !queue_.empty(); });
+                continue;
+            }
+            stats_.total_iterations++;
+        }
+
+        // Round-robin step every active slot once (interleaving chunked prefill & single-token decode!)
+        for (auto& slot : slots_) {
+            if (!slot.occupied) continue;
+
+            // Bind this slot's isolated PagedKVCache into the model in O(1)
+            model_.swap_kv_cache(slot.kv_cache);
+
+            StatusOr<std::vector<float>> logits_or = Status::ok();
+            bool produced_token = false;
+
+            if (!slot.in_decode) {
+                const uint32_t remaining = static_cast<uint32_t>(slot.prompt_ids.size()) - slot.prefill_pos;
+                const uint32_t chunk = std::min<uint32_t>(cfg_.prefill_chunk_size, remaining);
+                std::span<const int32_t> chunk_span(slot.prompt_ids.data() + slot.prefill_pos, chunk);
+
+                logits_or = model_.forward(chunk_span, slot.prefill_pos);
+                slot.prefill_pos += chunk;
+                {
+                    std::lock_guard<std::mutex> lock(mu_);
+                    stats_.total_prefill_chunks++;
+                }
+
+                if (logits_or && slot.prefill_pos >= slot.prompt_ids.size()) {
+                    slot.in_decode = true;
+                    produced_token = true;
+                }
+            } else {
+                const uint32_t pos = static_cast<uint32_t>(slot.prompt_ids.size() + slot.generated_ids.size() - 1u);
+                int32_t tok = slot.pending_token;
+                logits_or = model_.forward(std::span<const int32_t>(&tok, 1), pos);
+                {
+                    std::lock_guard<std::mutex> lock(mu_);
+                    stats_.total_decode_steps++;
+                }
+                if (logits_or) produced_token = true;
+            }
+
+            // Restore slot's PagedKVCache before completing or advancing to next slot
+            model_.swap_kv_cache(slot.kv_cache);
+
+            if (!logits_or) {
+                finish_slot(slot, logits_or.status());
+                continue;
+            }
+
+            if (!produced_token) {
+                // Still completing chunked prefill; yield to other slots in this iteration!
+                continue;
+            }
+
+            if (slot.req.max_tokens == 0) {
+                GenerationResult r;
+                r.model_id = slot.req.model_id;
+                r.stop_reason = "length";
+                r.prompt_tokens = static_cast<uint32_t>(slot.prompt_ids.size());
+                r.total_ms = static_cast<double>(now_us() - slot.start_us) / 1000.0;
+                finish_slot(slot, std::move(r));
+                continue;
+            }
+
+            const int32_t next_tok = slot.sampler.sample(*logits_or);
+            if (slot.generated_ids.empty()) {
+                slot.ttft_ms = static_cast<double>(now_us() - slot.start_us) / 1000.0;
+            }
+
+            std::string stop_reason;
+            std::string matched_stop;
+            if (next_tok == cfg.eos_token_id) {
+                stop_reason = "stop";
+            } else {
+                slot.generated_ids.push_back(next_tok);
+                slot.pending_token = next_tok;
+                const std::string piece = model_.tokenizer().valid()
+                    ? model_.tokenizer().decode_token(next_tok)
+                    : std::string();
+                slot.full_text += piece;
+
+                // Check stop sequences
+                for (const auto& seq : slot.req.stop_sequences) {
+                    if (!seq.empty()) {
+                        auto pos_s = slot.full_text.find(seq);
+                        if (pos_s != std::string::npos) {
+                            slot.full_text.resize(pos_s);
+                            stop_reason = "stop_sequence";
+                            matched_stop = seq;
+                            break;
+                        }
+                    }
+                }
+
+                if (stop_reason.empty() && slot.req.on_delta) {
+                    if (!slot.req.on_delta(piece, next_tok)) {
+                        stop_reason = "cancelled";
+                    }
+                }
+
+                if (stop_reason.empty() && slot.generated_ids.size() >= slot.req.max_tokens) {
+                    stop_reason = "length";
+                }
+            }
+
+            if (!stop_reason.empty()) {
+                GenerationResult r;
+                r.model_id = slot.req.model_id;
+                r.text = slot.full_text;
+                r.stop_reason = stop_reason;
+                r.matched_stop_sequence = matched_stop;
+                r.prompt_tokens = static_cast<uint32_t>(slot.prompt_ids.size());
+                r.completion_tokens = static_cast<uint32_t>(slot.generated_ids.size());
+                r.ttft_ms = slot.ttft_ms;
+                r.total_ms = static_cast<double>(now_us() - slot.start_us) / 1000.0;
+                finish_slot(slot, std::move(r));
+            }
+        }
+    }
+}
+
+} // namespace si

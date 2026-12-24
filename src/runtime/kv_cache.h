@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <vector>
 
@@ -13,9 +14,16 @@
 namespace si {
 
 // Paged KV cache with per-layer residency on each layer's assigned heterogeneous Device.
+// Movable/swappable so ContinuousBatchScheduler can bind per-request KV pools in O(1).
 class PagedKVCache {
 public:
     static constexpr uint32_t kBlockSize = 16;
+
+    PagedKVCache() : block_mu_(std::make_unique<std::mutex>()) {}
+    PagedKVCache(PagedKVCache&&) noexcept = default;
+    PagedKVCache& operator=(PagedKVCache&&) noexcept = default;
+    PagedKVCache(const PagedKVCache&) = delete;
+    PagedKVCache& operator=(const PagedKVCache&) = delete;
 
     Status init(const ModelConfig& cfg, const PlacementPlan& plan, uint32_t max_seq_len,
                 KVDType kv_dtype = KVDType::F32);
@@ -26,6 +34,14 @@ public:
     KVDType kv_dtype() const noexcept { return kv_dtype_; }
     uint32_t seq_len() const noexcept { return current_len_; }
     uint32_t max_seq_len() const noexcept { return max_seq_len_; }
+    uint32_t num_layers() const noexcept { return static_cast<uint32_t>(layers_.size()); }
+    uint32_t num_shards(uint32_t layer) const noexcept {
+        return layer < layers_.size() ? static_cast<uint32_t>(layers_[layer].shards.size()) : 0u;
+    }
+    Device* shard_device(uint32_t layer, uint32_t shard_idx = 0) const noexcept {
+        if (layer >= layers_.size() || shard_idx >= layers_[layer].shards.size()) return nullptr;
+        return layers_[layer].shards[shard_idx].device;
+    }
     uint32_t num_allocated_blocks() const noexcept { return static_cast<uint32_t>(block_table_.size()); }
     uint64_t total_kv_bytes() const noexcept;
 
@@ -36,6 +52,13 @@ public:
 
     // Ensures current_len_ reflects appended tokens after all layers finish a step.
     void advance(uint32_t seq_q) noexcept { current_len_ += seq_q; }
+    void set_seq_len(uint32_t new_len) noexcept { current_len_ = new_len; }
+
+    // Transfers populated KV cache [0..num_tokens) from another PagedKVCache (possibly on
+    // completely different heterogeneous devices and/or different KVDType — used by
+    // DisaggregatedEngine for prefill -> decode handoff!).
+    Status copy_from(const PagedKVCache& src, uint32_t num_tokens,
+                     uint64_t* out_transferred_bytes = nullptr);
 
     // Returns device-resident contiguous K and V buffers covering [0..total_len) on layer's device.
     const Buffer& k_buffer(uint32_t layer, uint32_t shard_idx = 0) const noexcept {
@@ -51,7 +74,7 @@ private:
     struct ShardKV {
         Device* device = nullptr;
         uint32_t n_kv_heads = 0;
-        BufferPtr k_pool;  // [num_blocks, kBlockSize, n_kv_heads, head_dim] F32
+        BufferPtr k_pool;  // [num_blocks, kBlockSize, n_kv_heads, head_stride]
         BufferPtr v_pool;
     };
     struct LayerKV {
@@ -66,7 +89,7 @@ private:
     uint32_t max_seq_len_ = 0;
     uint32_t max_blocks_ = 0;
     uint32_t current_len_ = 0;
-    std::mutex block_mu_;
+    std::unique_ptr<std::mutex> block_mu_;
     std::vector<uint32_t> block_table_;
     std::vector<LayerKV> layers_;
 };

@@ -6,7 +6,8 @@
 namespace si {
 
 // Recurrent state for one Hybrid Linear-Attention / Gated DeltaNet (GDN) layer
-// (adapted from Smooth-Radiance libavx/avx_gdn.cpp for Qwen3.5 / Qwen3-Next / LFM2).
+// (adapted from Smooth-Radiance libavx/avx_gdn.cpp + libcdna/cdna_gdn_chunk.hip
+//  for Qwen3.5 / Qwen3-Next / LFM2).
 struct GdnLayerState {
     uint32_t conv_dim = 0;
     uint32_t conv_kernel = 4;
@@ -57,8 +58,17 @@ struct GdnStepInputs {
     float norm_eps = 1e-6f;
 };
 
-// Executes sequential Gated DeltaNet (causal conv1d + SiLU + L2-norm + gated delta rule + optional gated norm).
-// Writes output [seq_len, n_v_heads * head_v_dim] into out and updates state in-place.
+// Exact token-by-token sequential GDN recurrence (decode path & reference oracle).
+void gdn_step_sequential_f32(GdnLayerState& state, const GdnStepInputs& in, float* out) noexcept;
+
+// Chunked WY-representation parallel GDN prefill scan (chunk_size <= 64, head-parallel via ThreadPool).
+// Exact algebraic identity with gdn_step_sequential_f32: solves (I + A) T = I lower-triangular system
+// per chunk to compute U_tilde = T U, W_tilde = T W, Delta = U_tilde - W_tilde S^T, causal intra-chunk
+// attention + inter-chunk state update.
+void gdn_prefill_chunked_f32(GdnLayerState& state, const GdnStepInputs& in, float* out,
+                             uint32_t chunk_size = 64) noexcept;
+
+// Auto-dispatching entry point: uses chunked WY parallel prefill for seq_len >= 16 and sequential for decode.
 void gdn_step_f32(GdnLayerState& state, const GdnStepInputs& in, float* out) noexcept;
 
 } // namespace si
