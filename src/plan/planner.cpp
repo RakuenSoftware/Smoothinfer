@@ -64,6 +64,10 @@ std::string PlacementPlan::summary() const {
         } else {
             ss << layers[i].attn_device->info().id;
         }
+        if (layers[i].prefill_gemm_device) {
+            ss << " (NPU prefill GEMM: " << layers[i].prefill_gemm_device->info().id
+               << ", M>=" << layers[i].npu_prefill_thresh << ")";
+        }
         if (!layers[i].expert_devices.empty()) {
             std::map<std::string, uint32_t> exp_counts;
             for (Device* ed : layers[i].expert_devices) exp_counts[ed->info().id]++;
@@ -88,10 +92,15 @@ std::string PlacementPlan::summary() const {
 StatusOr<PlacementPlan> PlacementPlanner::plan(const ModelConfig& cfg,
                                                const std::vector<Device*>& candidates,
                                                const PlacementOptions& opts) {
-    // Filter to devices supporting Milestone 0/1 core compute ops.
+    // Filter to devices supporting Milestone 0/1 core compute ops, and separately note GEMM-capable NPUs.
     std::vector<Device*> usable;
+    Device* gemm_npu = nullptr;
     for (Device* d : candidates) {
-        if (d && (d->info().supported_ops & OpBit::CoreM0) == OpBit::CoreM0) {
+        if (!d) continue;
+        if (d->info().kind == DeviceKind::Npu && (d->info().supported_ops & OpBit::Gemm) != 0) {
+            if (!gemm_npu) gemm_npu = d;
+        }
+        if ((d->info().supported_ops & OpBit::CoreM0) == OpBit::CoreM0) {
             usable.push_back(d);
         }
     }
@@ -283,6 +292,18 @@ StatusOr<PlacementPlan> PlacementPlanner::plan(const ModelConfig& cfg,
         }
     }
 
+    // Role-specialized Hybrid NPU-Prefill + iGPU-Decode attachment (e.g. Phoenix 780M + XDNA1).
+    if (opts.enable_npu_hybrid && gemm_npu && !cfg.is_moe()) {
+        for (auto& lp : plan.layers) {
+            if (lp.attn_device &&
+                lp.attn_device->info().coherent_host_group_id != 0 &&
+                lp.attn_device->info().coherent_host_group_id == gemm_npu->info().coherent_host_group_id) {
+                lp.prefill_gemm_device = gemm_npu;
+                lp.npu_prefill_thresh = std::max<uint32_t>(1u, opts.npu_prefill_thresh);
+            }
+        }
+    }
+
     plan.embed_device = plan.layers.empty() ? usable.front() : plan.layers.front().attn_device;
     plan.lm_head_device = plan.layers.empty() ? usable.back() : plan.layers.back().attn_device;
 
@@ -296,6 +317,7 @@ StatusOr<PlacementPlan> PlacementPlanner::plan(const ModelConfig& cfg,
     for (std::size_t l = 0; l < plan.layers.size(); ++l) {
         add_active(plan.layers[l].attn_device);
         add_active(plan.layers[l].ffn_device);
+        add_active(plan.layers[l].prefill_gemm_device);
         for (Device* ed : plan.layers[l].expert_devices) add_active(ed);
         if (l > 0 && plan.layers[l].attn_device != plan.layers[l - 1].attn_device) {
             ++plan.cross_device_cuts;

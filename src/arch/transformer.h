@@ -22,6 +22,9 @@ struct WeightBuf {
     Device* device = nullptr;
     BufferPtr buf;
     DType dtype = DType::F32;
+    // Optional zero-copy DMA-BUF peer handle on an NPU co-processor for hybrid prefill GEMM.
+    Device* npu_device = nullptr;
+    BufferPtr npu_buf;
 };
 
 struct ExecStats {
@@ -29,6 +32,8 @@ struct ExecStats {
     uint64_t cross_device_bytes = 0;
     uint64_t all_reduce_collectives = 0;
     uint64_t moe_expert_dispatches = 0;
+    uint64_t npu_gemm_dispatches = 0;
+    uint64_t npu_dmabuf_shared_weights = 0;
     uint64_t prefix_cache_hits = 0;
     uint64_t prefix_cache_tokens_saved = 0;
     double prefill_ms = 0.0;
@@ -94,6 +99,8 @@ private:
     struct LayerWeights {
         Device* attn_dev = nullptr;
         Device* ffn_dev = nullptr;
+        Device* prefill_npu_dev = nullptr;
+        uint32_t npu_prefill_thresh = 4;
 
         WeightBuf attn_norm;
         WeightBuf wq, wk, wv, wo;
@@ -114,6 +121,11 @@ private:
     Status transfer_buffer(Device& src_dev, const Buffer& src, std::size_t src_off,
                            Device& dst_dev, Buffer& dst, std::size_t dst_off,
                            std::size_t bytes);
+
+    // Runs linear projection C = A @ W^T, dispatching to NPU when M >= thresh and NPU weight is bound.
+    Status run_linear(Device& gpu_dev, Device* npu_dev, uint32_t npu_thresh,
+                      const Buffer& a, const WeightBuf& w, Buffer& c,
+                      uint32_t M, uint32_t N, uint32_t K);
 
     // Runs trunk layers [0..num_layers-1] returning final hidden state buffer on cur_dev.
     StatusOr<std::pair<Device*, BufferPtr>> forward_trunk(std::span<const int32_t> tokens,

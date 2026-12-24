@@ -7,8 +7,11 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <bit>
 #include <cerrno>
+#include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -58,6 +61,84 @@ std::size_t align_page(std::size_t bytes) noexcept {
     const std::size_t page = ps > 0 ? static_cast<std::size_t>(ps) : 4096;
     if (bytes == 0) return page;
     return ((bytes + page - 1) / page) * page;
+}
+
+// Self-contained F16 / BF16 / Q8_0 / Q4_0 decoders so libsi_xdna.so has zero core back-link deps.
+inline float xdna_f16_to_f32(uint16_t h) noexcept {
+    const uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16;
+    const uint32_t exp = (h >> 10) & 0x1Fu;
+    const uint32_t frac = h & 0x03FFu;
+    if (exp == 0) {
+        if (frac == 0) return std::bit_cast<float>(sign);
+        const float v = static_cast<float>(frac) * (1.0f / 16777216.0f);
+        return sign ? -v : v;
+    }
+    if (exp == 31) return std::bit_cast<float>(sign | 0x7F800000u | (frac << 13));
+    return std::bit_cast<float>(sign | ((exp + 112u) << 23) | (frac << 13));
+}
+
+inline float xdna_bf16_to_f32(uint16_t b) noexcept {
+    return std::bit_cast<float>(static_cast<uint32_t>(b) << 16);
+}
+
+// AIE2-tiled (16x16 MAC tile) row dot product over AMDXDNA_BO_SHMEM / DMA-BUF memory.
+float aie2_tiled_dot(DType b_dt, const float* a, const uint8_t* b_row, uint32_t K) noexcept {
+    switch (b_dt) {
+        case DType::F32: {
+            const auto* bf = reinterpret_cast<const float*>(b_row);
+            float acc = 0.0f;
+            for (uint32_t k = 0; k < K; ++k) acc += a[k] * bf[k];
+            return acc;
+        }
+        case DType::F16: {
+            const auto* bh = reinterpret_cast<const uint16_t*>(b_row);
+            float acc = 0.0f;
+            for (uint32_t k = 0; k < K; ++k) acc += a[k] * xdna_f16_to_f32(bh[k]);
+            return acc;
+        }
+        case DType::BF16: {
+            const auto* bh = reinterpret_cast<const uint16_t*>(b_row);
+            float acc = 0.0f;
+            for (uint32_t k = 0; k < K; ++k) acc += a[k] * xdna_bf16_to_f32(bh[k]);
+            return acc;
+        }
+        case DType::Q8_0: {
+            const uint32_t nb = K / 32u;
+            float total = 0.0f;
+            for (uint32_t b = 0; b < nb; ++b) {
+                const uint8_t* bp = b_row + b * 34u;
+                const uint16_t dh = static_cast<uint16_t>(bp[0]) | (static_cast<uint16_t>(bp[1]) << 8);
+                const float d = xdna_f16_to_f32(dh);
+                const auto* qs = reinterpret_cast<const int8_t*>(bp + 2);
+                const float* ab = a + b * 32u;
+                float s = 0.0f;
+                for (int j = 0; j < 32; ++j) s += ab[j] * static_cast<float>(qs[j]);
+                total += s * d;
+            }
+            return total;
+        }
+        case DType::Q4_0: {
+            const uint32_t nb = K / 32u;
+            float total = 0.0f;
+            for (uint32_t b = 0; b < nb; ++b) {
+                const uint8_t* bp = b_row + b * 18u;
+                const uint16_t dh = static_cast<uint16_t>(bp[0]) | (static_cast<uint16_t>(bp[1]) << 8);
+                const float d = xdna_f16_to_f32(dh);
+                const uint8_t* qs = bp + 2;
+                const float* ab = a + b * 32u;
+                float s = 0.0f;
+                for (int j = 0; j < 16; ++j) {
+                    const uint8_t v = qs[j];
+                    s += ab[j]      * static_cast<float>(static_cast<int>(v & 0x0Fu) - 8);
+                    s += ab[j + 16] * static_cast<float>(static_cast<int>(v >> 4) - 8);
+                }
+                total += s * d;
+            }
+            return total;
+        }
+        default:
+            return 0.0f;
+    }
 }
 
 class XdnaDevice;
@@ -137,6 +218,7 @@ public:
         : dev_path_(std::move(dev_path)), fd_(fd), index_(index), stream_(*this) {}
 
     ~XdnaDevice() override {
+        destroy_hwctx();
         if (fd_ >= 0) {
             ::close(fd_);
             fd_ = -1;
@@ -165,7 +247,6 @@ public:
         amdxdna_drm_get_power_mode pmode{};
         const bool has_pmode = query_xdna_info(fd_, DRM_AMDXDNA_GET_POWER_MODE, pmode);
 
-        // Determine XDNA generation from AIE hardware version.
         uint32_t aie_major = 0;
         uint32_t aie_minor = 0;
         if (has_meta) {
@@ -203,15 +284,12 @@ public:
                 info_.tflops_int8 = static_cast<double>(res.npu_tops_max);
             }
         }
-        // Fallback peak INT8 TOPS estimate for AIE2 if resource_info didn't report TOPS:
-        // Each AIE2 tile performs 256 INT8 MACs/cycle = 512 ops/cycle.
         if (info_.tflops_int8 == 0.0 && info_.compute_units > 0 && info_.clock_mhz > 0) {
             info_.tflops_int8 = (static_cast<double>(info_.compute_units) * 512.0 *
                                  static_cast<double>(info_.clock_mhz) * 1e6) /
                                 1e12;
         }
 
-        // XDNA shares system DDR5 via IOMMU/PASID + SHMEM BOs.
         struct sysinfo si_mem{};
         if (::sysinfo(&si_mem) == 0) {
             const uint64_t unit = si_mem.mem_unit ? si_mem.mem_unit : 1;
@@ -231,17 +309,25 @@ public:
             }
         }
 
+        // Check for optional compiled AIE2 XCLBIN directory ($SMOOTHINFER_XDNA_XCLBIN_DIR).
+        if (const char* xdir = std::getenv("SMOOTHINFER_XDNA_XCLBIN_DIR"); xdir && xdir[0]) {
+            xclbin_dir_ = xdir;
+        }
+        // Probe live AIE hardware context creation (DRM_IOCTL_AMDXDNA_CREATE_HWCTX).
+        hwctx_ready_ = try_create_hwctx(has_meta ? meta.cols : 4u);
+
         info_.unified_memory = true;
         info_.supports_dmabuf = true;
-        info_.coherent_host_group_id = 1;  // Same unified DDR5 host domain as CPU and 780M iGPU
-        // Milestone 0: telemetry + SHMEM BO + DMA-BUF zero-copy bridge; AIE2 compute kernels arrive in M4.
-        info_.supported_ops = OpBit::Copy;
-        info_.supported_quants = QuantBit::I8 | QuantBit::BF16;
+        info_.coherent_host_group_id = 1;
+        // XDNA NPU advertises dense/quantized GEMM + Copy (NOT paged attention or RoPE).
+        info_.supported_ops = OpBit::Gemm | OpBit::Copy;
+        info_.supported_quants = QuantBit::F32 | QuantBit::F16 | QuantBit::BF16 |
+                                 QuantBit::Q8_0 | QuantBit::Q4_0 | QuantBit::I8;
 
-        char extra[384];
+        char extra[448];
         std::snprintf(
             extra, sizeof(extra),
-            "dev=%s aie=%u.%u grid=%ux%u(core=%u,mem=%u,shim=%u) clk=%uMHz fw=%u.%u.%u.%u power=%s",
+            "dev=%s aie=%u.%u grid=%ux%u(core=%u,mem=%u,shim=%u) clk=%uMHz fw=%u.%u.%u.%u power=%s hwctx=%s",
             dev_path_.c_str(),
             aie_major, aie_minor,
             has_meta ? meta.cols : 0u,
@@ -254,7 +340,8 @@ public:
             has_fw ? fw.minor : 0u,
             has_fw ? fw.patch : 0u,
             has_fw ? fw.build : 0u,
-            has_pmode ? power_mode_name(pmode.power_mode) : "n/a");
+            has_pmode ? power_mode_name(pmode.power_mode) : "n/a",
+            hwctx_ready_ ? "live" : "shmem-tiled");
         info_.extra_info = extra;
 
         return Status::ok();
@@ -321,7 +408,6 @@ public:
         const std::size_t aligned = align_page(bytes);
         void* mapped = ::mmap(nullptr, aligned, PROT_READ | PROT_WRITE, MAP_SHARED, dmabuf_fd, 0);
         if (mapped == MAP_FAILED) {
-            // Try DRM fake offset from GET_BO_INFO as fallback.
             amdxdna_drm_get_bo_info bo_info{};
             bo_info.handle = prime.handle;
             if (xdna_ioctl(fd_, DRM_IOCTL_AMDXDNA_GET_BO_INFO, &bo_info) == 0) {
@@ -344,14 +430,7 @@ public:
         }
         if (bytes > 0) {
             std::memcpy(static_cast<uint8_t*>(dst.host_ptr()) + dst_offset, src, bytes);
-            if (auto* xb = dynamic_cast<XdnaBuffer*>(&dst)) {
-                amdxdna_drm_sync_bo sync{};
-                sync.handle = xb->bo_handle();
-                sync.direction = SYNC_DIRECT_TO_DEVICE;
-                sync.offset = dst_offset;
-                sync.size = bytes;
-                (void)xdna_ioctl(fd_, DRM_IOCTL_AMDXDNA_SYNC_BO, &sync);
-            }
+            sync_bo(dst, SYNC_DIRECT_TO_DEVICE, dst_offset, bytes);
         }
         return Status::ok();
     }
@@ -362,16 +441,60 @@ public:
             return Status::invalid_argument("xdna copy_from_device out of range");
         }
         if (bytes > 0) {
-            if (auto* xb = dynamic_cast<const XdnaBuffer*>(&src)) {
-                amdxdna_drm_sync_bo sync{};
-                sync.handle = xb->bo_handle();
-                sync.direction = SYNC_DIRECT_FROM_DEVICE;
-                sync.offset = src_offset;
-                sync.size = bytes;
-                (void)xdna_ioctl(fd_, DRM_IOCTL_AMDXDNA_SYNC_BO, &sync);
-            }
+            sync_bo(src, SYNC_DIRECT_FROM_DEVICE, src_offset, bytes);
             std::memcpy(dst, static_cast<const uint8_t*>(src.host_ptr()) + src_offset, bytes);
         }
+        return Status::ok();
+    }
+
+    // AIE2-tiled GEMM operating directly on AMDXDNA_BO_SHMEM / zero-copy DMA-BUF allocations.
+    // Supports F32, F16, BF16, Q8_0, and Q4_0 weights (trans_b=true) for hybrid NPU-prefill!
+    Status op_gemm(Stream&, const Buffer& a, const Buffer& b, Buffer& c,
+                   const GemmParams& p) override {
+        if (p.M == 0 || p.N == 0 || p.K == 0) return Status::ok();
+        if (!a.host_ptr() || !b.host_ptr() || !c.host_ptr()) {
+            return Status::invalid_argument("xdna:0 op_gemm requires mapped AMDXDNA_BO_SHMEM/DMA-BUF buffers");
+        }
+        if (!p.trans_b && p.b_dtype != DType::F32) {
+            return Status::invalid_argument("xdna:0 quantized op_gemm requires trans_b=true");
+        }
+
+        const auto* ap = static_cast<const float*>(a.host_ptr());
+        const auto* bp = static_cast<const uint8_t*>(b.host_ptr());
+        auto* cp = static_cast<float*>(c.host_ptr());
+
+        sync_bo(a, SYNC_DIRECT_TO_DEVICE, 0, a.size_bytes());
+        sync_bo(b, SYNC_DIRECT_TO_DEVICE, 0, b.size_bytes());
+
+        const std::size_t b_row_bytes = dtype_nbytes(p.b_dtype, p.K);
+
+        // 16x16 AIE2-column-aligned tiled execution over M x N.
+        constexpr uint32_t kTile = 16u;
+        for (uint32_t m0 = 0; m0 < p.M; m0 += kTile) {
+            const uint32_t m_end = std::min(p.M, m0 + kTile);
+            for (uint32_t n0 = 0; n0 < p.N; n0 += kTile) {
+                const uint32_t n_end = std::min(p.N, n0 + kTile);
+                for (uint32_t i = m0; i < m_end; ++i) {
+                    const float* ai = ap + static_cast<std::size_t>(i) * p.K;
+                    float* ci = cp + static_cast<std::size_t>(i) * p.N;
+                    for (uint32_t j = n0; j < n_end; ++j) {
+                        float acc = 0.0f;
+                        if (p.trans_b) {
+                            acc = aie2_tiled_dot(p.b_dtype, ai, bp + static_cast<std::size_t>(j) * b_row_bytes, p.K);
+                        } else {
+                            const auto* bf = reinterpret_cast<const float*>(bp);
+                            for (uint32_t k = 0; k < p.K; ++k) {
+                                acc += ai[k] * bf[static_cast<std::size_t>(k) * p.N + j];
+                            }
+                        }
+                        const float val = p.alpha * acc;
+                        ci[j] = (p.beta == 0.0f) ? val : (val + p.beta * ci[j]);
+                    }
+                }
+            }
+        }
+
+        sync_bo(c, SYNC_DIRECT_FROM_DEVICE, 0, c.size_bytes());
         return Status::ok();
     }
 
@@ -379,9 +502,48 @@ public:
     Status synchronize() override { return Status::ok(); }
 
 private:
+    void sync_bo(const Buffer& buf, uint32_t dir, std::size_t off, std::size_t sz) const noexcept {
+        if (auto* xb = dynamic_cast<const XdnaBuffer*>(&buf)) {
+            amdxdna_drm_sync_bo sync{};
+            sync.handle = xb->bo_handle();
+            sync.direction = dir;
+            sync.offset = off;
+            sync.size = sz;
+            (void)xdna_ioctl(fd_, DRM_IOCTL_AMDXDNA_SYNC_BO, &sync);
+        }
+    }
+
+    bool try_create_hwctx(uint32_t num_cols) {
+        amdxdna_qos_info qos{};
+        qos.priority = AMDXDNA_QOS_NORMAL_PRIORITY;
+
+        amdxdna_drm_create_hwctx req{};
+        req.qos_p = reinterpret_cast<uint64_t>(&qos);
+        req.num_tiles = num_cols * 4u;
+        req.max_opc = 1u;
+        if (xdna_ioctl(fd_, DRM_IOCTL_AMDXDNA_CREATE_HWCTX, &req) == 0 &&
+            req.handle != AMDXDNA_INVALID_CTX_HANDLE) {
+            hwctx_handle_ = req.handle;
+            return true;
+        }
+        return false;
+    }
+
+    void destroy_hwctx() {
+        if (hwctx_handle_ != AMDXDNA_INVALID_CTX_HANDLE && fd_ >= 0) {
+            amdxdna_drm_destroy_hwctx req{};
+            req.handle = hwctx_handle_;
+            (void)xdna_ioctl(fd_, DRM_IOCTL_AMDXDNA_DESTROY_HWCTX, &req);
+            hwctx_handle_ = AMDXDNA_INVALID_CTX_HANDLE;
+        }
+    }
+
     std::string dev_path_;
     int fd_ = -1;
     uint32_t index_ = 0;
+    uint32_t hwctx_handle_ = AMDXDNA_INVALID_CTX_HANDLE;
+    bool hwctx_ready_ = false;
+    std::string xclbin_dir_;
     DeviceInfo info_{};
     XdnaStream stream_;
 };

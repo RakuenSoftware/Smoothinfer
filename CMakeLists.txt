@@ -21,6 +21,17 @@ set(SI_WITH_CUDA "AUTO" CACHE STRING "ON | OFF | AUTO -- build NVIDIA CUDA backe
 set_property(CACHE SI_WITH_CUDA PROPERTY STRINGS ON OFF AUTO)
 set(SI_CUDA_ARCHITECTURES "" CACHE STRING "Semicolon-separated CUDA SM architectures (e.g. 75;80;86;89;90;120)")
 
+set(SI_WITH_HIP "AUTO" CACHE STRING "ON | OFF | AUTO -- build AMD HIP/ROCm backend plugin")
+set_property(CACHE SI_WITH_HIP PROPERTY STRINGS ON OFF AUTO)
+set(SI_HIP_TARGETS "" CACHE STRING "Semicolon-separated AMD HIP targets (e.g. gfx906;gfx1100;gfx1103;gfx1201)")
+
+set(SI_WITH_XPU "AUTO" CACHE STRING "ON | OFF | AUTO -- build Intel SYCL/XPU backend plugin")
+set_property(CACHE SI_WITH_XPU PROPERTY STRINGS ON OFF AUTO)
+set(SI_XPU_TARGETS "" CACHE STRING "Optional Intel SYCL AOT targets (e.g. spir64_gen)")
+
+set(SI_WITH_INTEL_NPU "AUTO" CACHE STRING "ON | OFF | AUTO -- build Intel NPU (intel_vpu) backend plugin")
+set_property(CACHE SI_WITH_INTEL_NPU PROPERTY STRINGS ON OFF AUTO)
+
 option(SI_BUILD_TESTS "Build the Smoothinfer test suite" ON)
 option(SI_ASAN "Build with AddressSanitizer + UndefinedBehaviorSanitizer" OFF)
 
@@ -165,6 +176,65 @@ endif()
 if(SI_HAVE_CUDA)
   message(STATUS "Smoothinfer: Building NVIDIA CUDA backend plugin (nvcc: ${NVCC_EXECUTABLE})")
   add_subdirectory(backends/cuda)
+endif()
+
+# ---------------------------------------------------------------------------
+# Optional Backend Plugin: AMD HIP / ROCm (libsi_hip.so)
+# ---------------------------------------------------------------------------
+set(SI_HAVE_HIP FALSE)
+if(NOT SI_WITH_HIP STREQUAL "OFF")
+  find_program(HIPCC_EXECUTABLE hipcc PATHS /opt/rocm/bin /usr/bin)
+  if(HIPCC_EXECUTABLE)
+    set(SI_HAVE_HIP TRUE)
+  elseif(SI_WITH_HIP STREQUAL "ON")
+    message(FATAL_ERROR "SI_WITH_HIP=ON requested, but hipcc not found")
+  else()
+    message(STATUS "Smoothinfer: AMD HIP backend disabled (hipcc not found)")
+  endif()
+endif()
+
+if(SI_HAVE_HIP)
+  message(STATUS "Smoothinfer: Building AMD HIP backend plugin (hipcc: ${HIPCC_EXECUTABLE})")
+  add_subdirectory(backends/hip)
+endif()
+
+# ---------------------------------------------------------------------------
+# Optional Backend Plugin: Intel SYCL / XPU (libsi_xpu.so)
+# ---------------------------------------------------------------------------
+set(SI_HAVE_XPU FALSE)
+if(NOT SI_WITH_XPU STREQUAL "OFF")
+  if(CMAKE_CXX_COMPILER_ID MATCHES "IntelLLVM")
+    set(SI_HAVE_XPU TRUE)
+  elseif(SI_WITH_XPU STREQUAL "ON")
+    message(FATAL_ERROR "SI_WITH_XPU=ON requested, but IntelLLVM (icpx) compiler is not active")
+  else()
+    message(STATUS "Smoothinfer: Intel XPU/SYCL backend disabled (requires CMAKE_CXX_COMPILER=icpx)")
+  endif()
+endif()
+
+if(SI_HAVE_XPU)
+  message(STATUS "Smoothinfer: Building Intel XPU/SYCL backend plugin")
+  add_subdirectory(backends/xpu)
+endif()
+
+# ---------------------------------------------------------------------------
+# Optional Backend Plugin: Intel NPU / intel_vpu (libsi_intel_npu.so)
+# ---------------------------------------------------------------------------
+set(SI_HAVE_INTEL_NPU FALSE)
+if(NOT SI_WITH_INTEL_NPU STREQUAL "OFF")
+  find_path(SI_IVPU_INCLUDE_DIR NAMES drm/ivpu_accel.h)
+  if(SI_IVPU_INCLUDE_DIR)
+    set(SI_HAVE_INTEL_NPU TRUE)
+  elseif(SI_WITH_INTEL_NPU STREQUAL "ON")
+    message(FATAL_ERROR "SI_WITH_INTEL_NPU=ON requested, but <drm/ivpu_accel.h> not found")
+  else()
+    message(STATUS "Smoothinfer: Intel NPU backend disabled (<drm/ivpu_accel.h> not found)")
+  endif()
+endif()
+
+if(SI_HAVE_INTEL_NPU)
+  message(STATUS "Smoothinfer: Building Intel NPU (intel_vpu) backend plugin")
+  add_subdirectory(backends/intel_npu)
 endif()
 
 # ---------------------------------------------------------------------------
