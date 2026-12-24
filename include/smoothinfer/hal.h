@@ -225,6 +225,13 @@ public:
     virtual Status copy_from_device(void* dst, const Buffer& src, std::size_t src_offset,
                                     std::size_t bytes) = 0;
 
+    // Optional asynchronous device-to-device copy on the same Device (recorded on stream).
+    virtual Status copy_buffer(Stream& stream, const Buffer& src, std::size_t src_offset,
+                               Buffer& dst, std::size_t dst_offset, std::size_t bytes) {
+        (void)stream; (void)src; (void)src_offset; (void)dst; (void)dst_offset; (void)bytes;
+        return Status::unimplemented(info().id + " does not implement async copy_buffer");
+    }
+
     // Optional direct same-vendor P2P DMA (e.g. NVLink/PCIe P2P across CUDA or HIP GPUs).
     virtual bool can_access_peer(const Device& other) const noexcept {
         (void)other;

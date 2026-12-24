@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "smoothinfer/hal.h"
+#include "../common/ggml_gpu_kernels.h"
 
 namespace si::cuda {
 
@@ -465,7 +466,9 @@ public:
         info_.clock_mhz = static_cast<uint32_t>(prop.clockRate / 1000);
         info_.supported_ops = OpBit::CoreM0 | OpBit::MoeRoute;
         info_.supported_quants = QuantBit::F32 | QuantBit::F16 | QuantBit::BF16 |
-                                 QuantBit::Q8_0 | QuantBit::Q4_0;
+                                 QuantBit::FP8_E4M3 | QuantBit::Q8_0 | QuantBit::Q4_0 |
+                                 QuantBit::Q4_K | QuantBit::Q5_K | QuantBit::Q6_K |
+                                 QuantBit::MXFP4;
 
         char extra[256];
         std::snprintf(extra, sizeof(extra), "cc=%d.%d sms=%d mem_bus=%dbit",
@@ -542,17 +545,36 @@ public:
         return stream_->synchronize();
     }
 
+    Status copy_buffer(Stream&, const Buffer& src, std::size_t src_offset,
+                       Buffer& dst, std::size_t dst_offset, std::size_t bytes) override {
+        if (src_offset + bytes > src.size_bytes() || dst_offset + bytes > dst.size_bytes()) {
+            return Status::invalid_argument("cuda copy_buffer OOB");
+        }
+        if (bytes == 0) return Status::ok();
+        cudaSetDevice(dev_id_);
+        cudaError_t e = cudaMemcpyAsync(
+            static_cast<uint8_t*>(dst.native_handle()) + dst_offset,
+            static_cast<const uint8_t*>(src.native_handle()) + src_offset,
+            bytes, cudaMemcpyDeviceToDevice, stream_->handle());
+        return e == cudaSuccess ? Status::ok() : Status::device_error(cuda_err_str(e));
+    }
+
     Stream& default_stream() noexcept override { return *stream_; }
     Status synchronize() override { return stream_->synchronize(); }
 
     static uint32_t dtype_code(DType dt) noexcept {
         switch (dt) {
-            case DType::F32:  return 0u;
-            case DType::F16:  return 1u;
-            case DType::BF16: return 2u;
-            case DType::Q8_0: return 3u;
-            case DType::Q4_0: return 4u;
-            default:          return 0xFFFFFFFFu;
+            case DType::F32:      return 0u;
+            case DType::F16:      return 1u;
+            case DType::BF16:     return 2u;
+            case DType::Q8_0:     return 3u;
+            case DType::Q4_0:     return 4u;
+            case DType::Q4_K:     return 5u;
+            case DType::Q6_K:     return 6u;
+            case DType::FP8_E4M3: return 7u;
+            case DType::MXFP4:    return 8u;
+            case DType::Q5_K:     return 9u;
+            default:              return 0xFFFFFFFFu;
         }
     }
 
@@ -648,7 +670,7 @@ public:
             return Status::unimplemented(std::string("cuda op_gemm unsupported b_dtype: ") + dtype_name(p.b_dtype));
         }
         dim3 grd(p.N, p.M);
-        k_gemm_quant<<<grd, 64u, 0, stream_->handle()>>>(
+        si::gpu::k_gemm_quant_sr<<<grd, 64u, 0, stream_->handle()>>>(
             static_cast<const float*>(a.native_handle()),
             static_cast<const uint8_t*>(b.native_handle()),
             static_cast<float*>(c.native_handle()),
@@ -665,7 +687,7 @@ public:
             return Status::unimplemented(std::string("cuda op_embedding unsupported dtype: ") + dtype_name(p.weight_dtype));
         }
         cudaSetDevice(dev_id_);
-        k_embedding<<<(total + 255u) / 256u, 256u, 0, stream_->handle()>>>(
+        si::gpu::k_embedding_sr<<<(total + 255u) / 256u, 256u, 0, stream_->handle()>>>(
             static_cast<const uint8_t*>(table.native_handle()),
             static_cast<const int32_t*>(token_ids.native_handle()),
             static_cast<float*>(out.native_handle()),

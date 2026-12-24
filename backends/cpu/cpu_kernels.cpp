@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <limits>
 #include <vector>
 
@@ -515,6 +516,109 @@ void add_f32(ThreadPool& pool, SimdLevel simd,
     });
 }
 
+#if SI_X86_64
+// Adapted from Smooth-Radiance libavx/avx_gemm_tile.cpp:
+// 16x16 in-register AVX-512 transpose + 8x48 outer-product FMA microkernel (24 ZMM accumulators,
+// zero horizontal reductions) for quantized prefill weight reuse!
+__attribute__((target("avx512f,fma")))
+inline void tr16_avx512(__m512i r[16]) noexcept {
+    __m512i t[16], u[16], v[16];
+    for (int i = 0; i < 8; ++i) {
+        t[2 * i]     = _mm512_unpacklo_epi32(r[2 * i], r[2 * i + 1]);
+        t[2 * i + 1] = _mm512_unpackhi_epi32(r[2 * i], r[2 * i + 1]);
+    }
+    for (int q = 0; q < 4; ++q) {
+        u[4 * q + 0] = _mm512_unpacklo_epi64(t[4 * q],     t[4 * q + 2]);
+        u[4 * q + 1] = _mm512_unpackhi_epi64(t[4 * q],     t[4 * q + 2]);
+        u[4 * q + 2] = _mm512_unpacklo_epi64(t[4 * q + 1], t[4 * q + 3]);
+        u[4 * q + 3] = _mm512_unpackhi_epi64(t[4 * q + 1], t[4 * q + 3]);
+    }
+    for (int c = 0; c < 4; ++c) {
+        v[c]      = _mm512_shuffle_i32x4(u[c],     u[4 + c],  0x88);
+        v[4 + c]  = _mm512_shuffle_i32x4(u[c],     u[4 + c],  0xdd);
+        v[8 + c]  = _mm512_shuffle_i32x4(u[8 + c], u[12 + c], 0x88);
+        v[12 + c] = _mm512_shuffle_i32x4(u[8 + c], u[12 + c], 0xdd);
+    }
+    for (int c = 0; c < 4; ++c) {
+        r[c]      = _mm512_shuffle_i32x4(v[c],     v[8 + c],  0x88);
+        r[8 + c]  = _mm512_shuffle_i32x4(v[c],     v[8 + c],  0xdd);
+        r[4 + c]  = _mm512_shuffle_i32x4(v[4 + c], v[12 + c], 0x88);
+        r[12 + c] = _mm512_shuffle_i32x4(v[4 + c], v[12 + c], 0xdd);
+    }
+}
+
+__attribute__((target("avx512f,fma")))
+void pack_panel_48_avx512(const float* src, uint32_t ld, uint32_t kc, float* dst) noexcept {
+    constexpr uint32_t NR = 48;
+    uint32_t k = 0;
+    for (; k + 16 <= kc; k += 16) {
+        for (uint32_t c0 = 0; c0 < NR; c0 += 16) {
+            __m512i r[16];
+            for (int i = 0; i < 16; ++i) {
+                r[i] = _mm512_castps_si512(_mm512_loadu_ps(src + (c0 + i) * ld + k));
+            }
+            tr16_avx512(r);
+            for (int j = 0; j < 16; ++j) {
+                _mm512_storeu_ps(dst + (k + j) * NR + c0, _mm512_castsi512_ps(r[j]));
+            }
+        }
+    }
+    for (; k < kc; ++k) {
+        for (uint32_t c = 0; c < NR; ++c) dst[k * NR + c] = src[c * ld + k];
+    }
+}
+
+template <int MR>
+__attribute__((target("avx512f,fma")))
+void microkernel_48_avx512(const float* A, uint32_t lda, const float* P, uint32_t kc, float* C) noexcept {
+    constexpr uint32_t NR = 48;
+    __m512 acc[MR][3];
+    for (int i = 0; i < MR; ++i) {
+        acc[i][0] = _mm512_loadu_ps(C + i * NR +  0);
+        acc[i][1] = _mm512_loadu_ps(C + i * NR + 16);
+        acc[i][2] = _mm512_loadu_ps(C + i * NR + 32);
+    }
+    for (uint32_t k = 0; k < kc; ++k) {
+        const float* pk = P + static_cast<std::size_t>(k) * NR;
+        const __m512 b0 = _mm512_loadu_ps(pk +  0);
+        const __m512 b1 = _mm512_loadu_ps(pk + 16);
+        const __m512 b2 = _mm512_loadu_ps(pk + 32);
+        for (int i = 0; i < MR; ++i) {
+            const __m512 va = _mm512_set1_ps(A[static_cast<std::size_t>(i) * lda + k]);
+            acc[i][0] = _mm512_fmadd_ps(va, b0, acc[i][0]);
+            acc[i][1] = _mm512_fmadd_ps(va, b1, acc[i][1]);
+            acc[i][2] = _mm512_fmadd_ps(va, b2, acc[i][2]);
+        }
+    }
+    for (int i = 0; i < MR; ++i) {
+        _mm512_storeu_ps(C + i * NR +  0, acc[i][0]);
+        _mm512_storeu_ps(C + i * NR + 16, acc[i][1]);
+        _mm512_storeu_ps(C + i * NR + 32, acc[i][2]);
+    }
+}
+
+__attribute__((target("avx512f,fma")))
+void run_panel_48_avx512(const float* A, uint32_t M, uint32_t lda,
+                         const float* P, uint32_t kc, float* C_tile) noexcept {
+    constexpr uint32_t NR = 48;
+    uint32_t m = 0;
+    for (; m + 8 <= M; m += 8) microkernel_48_avx512<8>(A + static_cast<std::size_t>(m) * lda, lda, P, kc, C_tile + static_cast<std::size_t>(m) * NR);
+    const uint32_t rem = M - m;
+    const float* Am = A + static_cast<std::size_t>(m) * lda;
+    float* Cm = C_tile + static_cast<std::size_t>(m) * NR;
+    switch (rem) {
+        case 7: microkernel_48_avx512<7>(Am, lda, P, kc, Cm); break;
+        case 6: microkernel_48_avx512<6>(Am, lda, P, kc, Cm); break;
+        case 5: microkernel_48_avx512<5>(Am, lda, P, kc, Cm); break;
+        case 4: microkernel_48_avx512<4>(Am, lda, P, kc, Cm); break;
+        case 3: microkernel_48_avx512<3>(Am, lda, P, kc, Cm); break;
+        case 2: microkernel_48_avx512<2>(Am, lda, P, kc, Cm); break;
+        case 1: microkernel_48_avx512<1>(Am, lda, P, kc, Cm); break;
+        default: break;
+    }
+}
+#endif
+
 void gemm_quant_f32(ThreadPool& pool, SimdLevel simd,
                     const float* a, const void* b, float* c, const GemmParams& p) {
     if (p.M == 0 || p.N == 0 || p.K == 0) return;
@@ -525,26 +629,77 @@ void gemm_quant_f32(ThreadPool& pool, SimdLevel simd,
     const std::size_t row_bytes = dtype_nbytes(p.b_dtype, p.K);
     const auto* b_bytes = static_cast<const uint8_t*>(b);
 
-    // Parallelize across M*N output rows/cols (for M=1 decode, parallelize over N!).
-    if (p.M == 1) {
-        pool.parallel_for(p.N, [&](std::size_t n_begin, std::size_t n_end) {
-            for (std::size_t j = n_begin; j < n_end; ++j) {
-                const float prod = p.alpha * vec_dot_quant_f32(p.b_dtype, a, b_bytes + j * row_bytes, p.K);
-                c[j] = (p.beta == 0.0f) ? prod : (prod + p.beta * c[j]);
-            }
-        });
-    } else {
-        pool.parallel_for(p.M, [&](std::size_t m_begin, std::size_t m_end) {
-            for (std::size_t i = m_begin; i < m_end; ++i) {
-                const float* ai = a + i * p.K;
-                float* ci = c + i * p.N;
-                for (uint32_t j = 0; j < p.N; ++j) {
-                    const float prod = p.alpha * vec_dot_quant_f32(p.b_dtype, ai, b_bytes + j * row_bytes, p.K);
-                    ci[j] = (p.beta == 0.0f) ? prod : (prod + p.beta * ci[j]);
+#if SI_X86_64
+    // Smooth-Radiance libavx 8x48 AVX-512F outer-product tiled prefill driver:
+    // dequantizes each quantized weight row ONCE per K-chunk across all M activation rows!
+    if (simd == SimdLevel::Avx512F && p.M >= 4 && p.K >= 256) {
+        constexpr uint32_t NR = 48;
+        const uint32_t blk_el = static_cast<uint32_t>(dtype_block_elements(p.b_dtype));
+        const uint32_t blk_sz = static_cast<uint32_t>(dtype_block_bytes(p.b_dtype));
+        const uint32_t kc_base = std::max<uint32_t>(blk_el, (512u / blk_el) * blk_el);
+        const uint32_t n_panels = (p.N + NR - 1u) / NR;
+
+        pool.parallel_for(n_panels, [&](std::size_t p_begin, std::size_t p_end) {
+            std::vector<float> tmp_rows(static_cast<std::size_t>(NR) * kc_base);
+            std::vector<float> packed(static_cast<std::size_t>(kc_base) * NR);
+            std::vector<float> c_tile(static_cast<std::size_t>(p.M) * NR);
+
+            for (std::size_t pi = p_begin; pi < p_end; ++pi) {
+                const uint32_t n0 = static_cast<uint32_t>(pi) * NR;
+                const uint32_t cols = std::min<uint32_t>(NR, p.N - n0);
+                std::fill(c_tile.begin(), c_tile.end(), 0.0f);
+
+                for (uint32_t k0 = 0; k0 < p.K; k0 += kc_base) {
+                    const uint32_t kc = std::min<uint32_t>(kc_base, p.K - k0);
+                    const std::size_t byte_off = (k0 / blk_el) * blk_sz;
+                    for (uint32_t cc = 0; cc < cols; ++cc) {
+                        dequantize_row(p.b_dtype,
+                                       b_bytes + (n0 + cc) * row_bytes + byte_off,
+                                       tmp_rows.data() + static_cast<std::size_t>(cc) * kc,
+                                       kc);
+                    }
+                    for (uint32_t cc = cols; cc < NR; ++cc) {
+                        std::fill_n(tmp_rows.data() + static_cast<std::size_t>(cc) * kc, kc, 0.0f);
+                    }
+                    pack_panel_48_avx512(tmp_rows.data(), kc, kc, packed.data());
+                    run_panel_48_avx512(a + k0, p.M, p.K, packed.data(), kc, c_tile.data());
+                }
+
+                for (uint32_t m = 0; m < p.M; ++m) {
+                    float* dst_row = c + static_cast<std::size_t>(m) * p.N + n0;
+                    const float* src_row = c_tile.data() + static_cast<std::size_t>(m) * NR;
+                    if (p.beta == 0.0f) {
+                        if (p.alpha == 1.0f) {
+                            std::memcpy(dst_row, src_row, cols * sizeof(float));
+                        } else {
+                            for (uint32_t cc = 0; cc < cols; ++cc) dst_row[cc] = p.alpha * src_row[cc];
+                        }
+                    } else {
+                        for (uint32_t cc = 0; cc < cols; ++cc) {
+                            dst_row[cc] = p.alpha * src_row[cc] + p.beta * dst_row[cc];
+                        }
+                    }
                 }
             }
         });
+        return;
     }
+#endif
+
+    // Decode / low-M streaming path: parallelize across N with software prefetch ahead!
+    pool.parallel_for(p.N, [&](std::size_t n_begin, std::size_t n_end) {
+        for (std::size_t j = n_begin; j < n_end; ++j) {
+            if (j + 2 < n_end) {
+                __builtin_prefetch(b_bytes + (j + 2) * row_bytes, 0, 1);
+            }
+            const uint8_t* brow = b_bytes + j * row_bytes;
+            for (uint32_t i = 0; i < p.M; ++i) {
+                const float prod = p.alpha * vec_dot_quant_f32(p.b_dtype, a + static_cast<std::size_t>(i) * p.K, brow, p.K);
+                float& dst = c[static_cast<std::size_t>(i) * p.N + j];
+                dst = (p.beta == 0.0f) ? prod : (prod + p.beta * dst);
+            }
+        }
+    });
 }
 
 void embedding_f32(ThreadPool& pool,
