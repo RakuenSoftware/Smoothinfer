@@ -10,6 +10,9 @@
 #include <cstdint>
 #include <cstring>
 
+#if defined(__CUDACC__) || defined(__HIPCC__)
+#define RAD_GG_HD static __device__ __forceinline__
+#endif
 #include "smoothinfer/ggml_decode.h"
 #include "smoothinfer/tensor.h"
 

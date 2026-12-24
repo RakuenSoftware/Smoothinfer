@@ -278,7 +278,9 @@ public:
         info_.supports_dmabuf = false;
         info_.coherent_host_group_id = info_.unified_memory ? 1u : 0u;
         info_.compute_units = static_cast<uint32_t>(prop.multiProcessorCount);
-        info_.clock_mhz = static_cast<uint32_t>(prop.clockRate / 1000);
+        int clock_khz = 0;
+        (void)cudaDeviceGetAttribute(&clock_khz, cudaDevAttrClockRate, dev_id_);
+        info_.clock_mhz = clock_khz > 0 ? static_cast<uint32_t>(clock_khz / 1000) : 0u;
         info_.supported_ops = OpBit::CoreM0 | OpBit::MoeRoute;
         info_.supported_quants = QuantBit::F32 | QuantBit::F16 | QuantBit::BF16 |
                                  QuantBit::FP8_E4M3 | QuantBit::MXFP4 | QuantBit::AllGgml;
@@ -290,7 +292,6 @@ public:
         return Status::ok();
     }
 
-    int cuda_dev_id() const noexcept { return dev_id_; }
     const DeviceInfo& info() const noexcept override { return info_; }
     DeviceInfo& mutable_info() noexcept override { return info_; }
 

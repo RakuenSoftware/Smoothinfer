@@ -48,6 +48,9 @@ int main() {
     check(reg.discover().is_ok(), "DeviceRegistry::discover");
     si::Device* cpu = reg.find_device("cpu:0");
     si::Device* vk = reg.find_device("vulkan:0");
+    si::Device* cuda = reg.find_device("cuda:0");
+    si::Device* hip = reg.find_device("hip:0");
+    si::Device* gpu = cuda ? cuda : (hip ? hip : vk);
     check(cpu != nullptr, "cpu:0 present");
 
     // 2. Verify PagedKVCache memory savings across F32 / F16 / I8 / I4R.
@@ -136,14 +139,14 @@ int main() {
         if (dt == si::KVDType::F32) ref_f32 = out_cpu;
 
         const float quant_err = max_abs_diff(ref_f32, out_cpu);
-        float vk_parity = 0.0f;
-        if (vk) {
-            auto out_vk = run_attn(vk, dt, k_enc, v_enc);
-            vk_parity = max_abs_diff(out_cpu, out_vk);
-            check(vk_parity < 1e-4f, "Split-K Vulkan vs CPU quantized KV parity");
+        float gpu_parity = 0.0f;
+        if (gpu) {
+            auto out_gpu = run_attn(gpu, dt, k_enc, v_enc);
+            gpu_parity = max_abs_diff(out_cpu, out_gpu);
+            check(gpu_parity < 1e-4f, "Split-K GPU vs CPU quantized KV parity");
         }
-        std::printf("  [SplitK-KV %-3s] quant_err_vs_f32=%.5f  cpu_vs_vk_diff=%.6f\n",
-                    si::kv_dtype_name(dt), quant_err, vk_parity);
+        std::printf("  [SplitK-KV %-3s] quant_err_vs_f32=%.5f  cpu_vs_%s_diff=%.6f\n",
+                    si::kv_dtype_name(dt), quant_err, gpu ? gpu->info().id.c_str() : "none", gpu_parity);
         const float tol = (dt == si::KVDType::F32) ? 1e-6f :
                           (dt == si::KVDType::F16) ? 5e-3f :
                           (dt == si::KVDType::I8)  ? 1e-2f : 0.05f;
@@ -206,17 +209,19 @@ int main() {
             std::vector<float> qc, kc;
             run_fused(cpu, qc, kc);
             const float diff_ref = max_abs_diff(q_ref, qc);
-            float diff_vk_q = 0.0f, diff_vk_k = 0.0f;
-            if (vk) {
-                std::vector<float> qv, kv;
-                run_fused(vk, qv, kv);
-                diff_vk_q = max_abs_diff(qc, qv);
-                diff_vk_k = max_abs_diff(kc, kv);
+            float diff_gpu_q = 0.0f, diff_gpu_k = 0.0f;
+            if (gpu) {
+                std::vector<float> qg, kg;
+                run_fused(gpu, qg, kg);
+                diff_gpu_q = max_abs_diff(qc, qg);
+                diff_gpu_k = max_abs_diff(kc, kg);
             }
-            std::printf("  [QK-Norm-RoPE neox=%d add1=%d] vs_unfused=%.6f cpu_vs_vk_q=%.6f cpu_vs_vk_k=%.6f\n",
-                        neox ? 1 : 0, add_one ? 1 : 0, diff_ref, diff_vk_q, diff_vk_k);
+            std::printf("  [QK-Norm-RoPE neox=%d add1=%d] vs_unfused=%.6f cpu_vs_%s_q=%.6f cpu_vs_%s_k=%.6f\n",
+                        neox ? 1 : 0, add_one ? 1 : 0, diff_ref,
+                        gpu ? gpu->info().id.c_str() : "none", diff_gpu_q,
+                        gpu ? gpu->info().id.c_str() : "none", diff_gpu_k);
             check(diff_ref < 1e-5f, "fused matches unfused");
-            check(diff_vk_q < 1e-4f && diff_vk_k < 1e-4f, "Vulkan QK-Norm-RoPE parity");
+            check(diff_gpu_q < 1e-4f && diff_gpu_k < 1e-4f, "GPU QK-Norm-RoPE parity");
         }
     }
 

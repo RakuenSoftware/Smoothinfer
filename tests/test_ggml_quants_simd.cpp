@@ -171,15 +171,23 @@ int main() {
     check(reg.discover().is_ok(), "DeviceRegistry::discover");
     si::Device* cpu = reg.find_device("cpu:0");
     si::Device* vk = reg.find_device("vulkan:0");
-    check(cpu != nullptr, "cpu:0 available");
+    si::Device* cuda = reg.find_device("cuda:0");
+    si::Device* hip = reg.find_device("hip:0");
+    check(cpu != nullptr, "cpu:0 present");
 
-    const si::DType kVkNative[] = {
-        si::DType::Q8_0, si::DType::Q4_0, si::DType::Q4_1, si::DType::Q5_0,
-        si::DType::Q5_1, si::DType::Q2_K, si::DType::Q3_K, si::DType::Q4_K,
-        si::DType::Q5_K, si::DType::Q6_K, si::DType::IQ4_NL, si::DType::IQ4_XS,
+    const si::DType kAllGpuTested[] = {
+        si::DType::Q4_0, si::DType::Q4_1, si::DType::Q5_0, si::DType::Q5_1,
+        si::DType::Q8_0, si::DType::IQ4_NL, si::DType::Q2_K, si::DType::Q3_K,
+        si::DType::Q4_K, si::DType::Q5_K, si::DType::Q6_K, si::DType::IQ4_XS,
+        si::DType::IQ2_XXS, si::DType::IQ2_XS, si::DType::IQ2_S,
+        si::DType::IQ3_XXS, si::DType::IQ3_S, si::DType::IQ1_S, si::DType::IQ1_M,
     };
 
-    for (si::DType dt : kVkNative) {
+    for (si::DType dt : kAllGpuTested) {
+        const bool vk_supports = (dt != si::DType::IQ2_XXS && dt != si::DType::IQ2_XS &&
+                                  dt != si::DType::IQ2_S && dt != si::DType::IQ3_XXS &&
+                                  dt != si::DType::IQ3_S && dt != si::DType::IQ1_S &&
+                                  dt != si::DType::IQ1_M);
         auto w_bytes = make_valid_ggml_matrix(dt, N, K);
         const std::size_t row_bytes = si::dtype_nbytes(dt, K);
 
@@ -275,8 +283,14 @@ int main() {
         };
 
         test_device(cpu, "cpu:0", 5e-3f, 5e-3f);
-        if (vk) {
+        if (vk && vk_supports) {
             test_device(vk, "vk:0", 1e-4f, 1e-4f);
+        }
+        if (cuda) {
+            test_device(cuda, "cuda:0", 5e-3f, 5e-3f);
+        }
+        if (hip) {
+            test_device(hip, "hip:0", 5e-3f, 5e-3f);
         }
     }
 

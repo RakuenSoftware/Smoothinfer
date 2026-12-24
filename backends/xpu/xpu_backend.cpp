@@ -72,7 +72,7 @@ public:
         : sdev_(sdev), q_(sdev, sycl::property::queue::in_order{}), stream_(*this, q_) {
         const std::string dname = sdev.get_info<sycl::info::device::name>();
         const bool is_unified = sdev.has(sycl::aspect::usm_host_allocations) &&
-                                sdev.get_info<sycl::info::device::host_unified_memory>();
+                                sdev.has(sycl::aspect::usm_shared_allocations);
 
         info_.id = "xpu:" + std::to_string(index);
         info_.backend_name = "xpu";
