@@ -45,6 +45,9 @@ public:
     uint32_t num_allocated_blocks() const noexcept { return static_cast<uint32_t>(block_table_.size()); }
     uint64_t total_kv_bytes() const noexcept;
 
+    // Ensures physical block table covers at least required_tokens (OOB check & graph-capture pre-size).
+    Status ensure_blocks_for(uint32_t required_tokens);
+
     // Appends K[seq_q, n_kv_heads, head_dim] and V[seq_q, n_kv_heads, head_dim] at pos_offset.
     // shard_idx == 0 for non-TP layers; 0..tp_shards.size()-1 for Hetero-TP layers.
     Status append(uint32_t layer, uint32_t pos_offset, uint32_t seq_q,
@@ -80,8 +83,6 @@ private:
     struct LayerKV {
         std::vector<ShardKV> shards;
     };
-
-    Status ensure_blocks_for(uint32_t required_tokens);
 
     KVDType kv_dtype_ = KVDType::F32;
     uint32_t n_kv_heads_ = 0;

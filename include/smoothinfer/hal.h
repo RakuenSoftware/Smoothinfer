@@ -9,7 +9,7 @@
 #include "smoothinfer/status.h"
 #include "smoothinfer/tensor.h"
 
-#define SI_HAL_ABI_VERSION 5u
+#define SI_HAL_ABI_VERSION 6u
 
 namespace si {
 
@@ -168,7 +168,8 @@ struct RopeParams {
     uint32_t head_dim = 0;
     uint32_t pos_offset = 0;
     float theta = 10000.0f;
-    bool neox_style = true;  // true: pair (i, i + head_dim/2); false: interleaved (2i, 2i+1)
+    bool neox_style = true;  // true: pair (i, i + rot/2); false: interleaved (2i, 2i+1)
+    uint32_t rope_dim = 0;   // 0 = full head_dim; >0 = rotate only first rope_dim dims
 };
 
 // Y[i] = (gelu ? gelu_tanh(Gate[i]) : silu(Gate[i])) * Up[i]
@@ -194,6 +195,7 @@ struct QkNormRopeParams {
     float eps = 1e-5f;
     bool neox_style = true;
     bool add_one = false;
+    uint32_t rope_dim = 0;   // 0 = full head_dim; >0 = partial rotary dim
 };
 
 // Scaled dot-product attention (supports GQA: n_heads % n_kv_heads == 0,
@@ -227,6 +229,79 @@ struct KvStoreParams {
 // Y[i] = A[i] + B[i]
 struct AddParams {
     uint32_t count = 0;
+};
+
+// Hyper-Connection (HC) multi-stream residual ops (Qwen4-Exp).
+struct HcParams {
+    uint32_t tokens = 0;
+    uint32_t hidden_dim = 0;
+    uint32_t hc_count = 4;
+    uint32_t low_rank = 0;
+    float eps = 1e-6f;
+    bool add_one = false;
+    DType down_inj_dtype = DType::F32;
+    DType up_dtype = DType::F32;
+};
+
+// De-interleaves gated Q projection qg[tokens, n_heads, 2*head_dim] -> q & gate [tokens, n_heads, head_dim].
+struct QGateSplitParams {
+    uint32_t tokens = 0;
+    uint32_t n_heads = 0;
+    uint32_t head_dim = 0;
+};
+
+// Elementwise or per-row scalar sigmoid gating:
+//   scalar_gate == false: y[i] *= sigmoid(gate[i])
+//   scalar_gate == true:  y[r, c] *= sigmoid(gate[r])
+struct SigmoidMulParams {
+    uint32_t rows = 0;
+    uint32_t cols = 0;
+    bool scalar_gate = false;
+};
+
+// On-device Gated DeltaNet (GDN) step.
+struct GdnGpuParams {
+    uint32_t seq_len = 0;
+    uint32_t conv_dim = 0;
+    uint32_t conv_kernel = 4;
+    uint32_t n_k_heads = 0;
+    uint32_t n_v_heads = 0;
+    uint32_t head_k_dim = 0;
+    uint32_t head_v_dim = 0;
+    uint32_t qkvz_stride = 0;
+    uint32_t ba_stride = 0;
+    float norm_eps = 1e-6f;
+    bool a_is_neg_exp = true;
+    bool sigmoid_gate = true;
+    bool tiled_v_heads = false;
+};
+
+// On-device Qwen4-Exp Per-Layer Embedding (PLE) gate + dilated causal conv1d + residual add.
+struct PleGpuParams {
+    uint32_t seq_len = 0;
+    uint32_t hidden_dim = 0;
+    uint32_t hc_count = 4;
+    uint32_t conv_width = 4;
+    uint32_t dilation = 3;
+    float rms_eps = 1e-6f;
+    bool add_one = false;
+};
+
+// On-device fused stacked-expert MoE FFN (+ optional fused gated shared expert!).
+struct MoeFusedParams {
+    uint32_t M = 0;
+    uint32_t H = 0;
+    uint32_t FF = 0;
+    uint32_t num_experts = 0;
+    uint32_t top_k = 0;
+    bool norm_topk_prob = true;
+    bool gelu = false;
+    DType gate_dtype = DType::F32;
+    DType up_dtype = DType::F32;
+    DType down_dtype = DType::F32;
+    // Optional fused gated shared expert (0 when absent)
+    uint32_t shexp_ff = 0;
+    DType shexp_dtype = DType::F32;
 };
 
 class Device {
@@ -363,11 +438,13 @@ public:
         if (!k_out) return k_out.status();
         st = op_rope(stream, *q_in, **q_out,
                      {.tokens = p.tokens, .n_heads = p.n_q_heads, .head_dim = p.head_dim,
-                      .pos_offset = p.pos_offset, .theta = p.theta, .neox_style = p.neox_style});
+                      .pos_offset = p.pos_offset, .theta = p.theta, .neox_style = p.neox_style,
+                      .rope_dim = p.rope_dim});
         if (!st) return st;
         st = op_rope(stream, *k_in, **k_out,
                      {.tokens = p.tokens, .n_heads = p.n_kv_heads, .head_dim = p.head_dim,
-                      .pos_offset = p.pos_offset, .theta = p.theta, .neox_style = p.neox_style});
+                      .pos_offset = p.pos_offset, .theta = p.theta, .neox_style = p.neox_style,
+                      .rope_dim = p.rope_dim});
         if (!st) return st;
         if (copy_buffer(stream, **q_out, 0, q, 0, q.size_bytes()).is_ok() &&
             copy_buffer(stream, **k_out, 0, k, 0, k.size_bytes()).is_ok()) {
@@ -385,6 +462,103 @@ public:
                                Buffer& k_dst, Buffer& v_dst, const KvStoreParams& params) {
         (void)stream; (void)k_src; (void)v_src; (void)k_dst; (void)v_dst; (void)params;
         return Status::unimplemented(info().id + ": op_kv_store not implemented");
+    }
+
+    // Optional Qwen4-Exp Hyper-Connection, Gated Attention, GDN, and Fused Stacked-Expert MoE ops.
+    virtual Status op_hc_enter(Stream& stream, const Buffer& x, Buffer& h, const HcParams& p) {
+        (void)stream; (void)x; (void)h; (void)p;
+        return Status::unimplemented(info().id + ": op_hc_enter not implemented");
+    }
+    virtual Status op_hc_norm(Stream& stream, const Buffer& h, const Buffer& w, Buffer& n_out, const HcParams& p) {
+        (void)stream; (void)h; (void)w; (void)n_out; (void)p;
+        return Status::unimplemented(info().id + ": op_hc_norm not implemented");
+    }
+    virtual Status op_hc_split_gate(Stream& stream, const Buffer& lo_inj, Buffer& lo, Buffer* inj, const HcParams& p) {
+        (void)stream; (void)lo_inj; (void)lo; (void)inj; (void)p;
+        return Status::unimplemented(info().id + ": op_hc_split_gate not implemented");
+    }
+    virtual Status op_hc_mix(Stream& stream, const Buffer& n_in, const Buffer& gate, Buffer& x_out, const HcParams& p) {
+        (void)stream; (void)n_in; (void)gate; (void)x_out; (void)p;
+        return Status::unimplemented(info().id + ": op_hc_mix not implemented");
+    }
+    virtual Status op_hc_write(Stream& stream, const Buffer& y, const Buffer& inj, Buffer& h, const HcParams& p) {
+        (void)stream; (void)y; (void)inj; (void)h; (void)p;
+        return Status::unimplemented(info().id + ": op_hc_write not implemented");
+    }
+    // Optional fused HC (prev_write +) norm + down_inject + split + up + mix in 3 launches!
+    virtual Status op_hc_read_fused(Stream& stream, Buffer& h,
+                                    const Buffer* prev_y, const Buffer* prev_inj,
+                                    const Buffer& w_norm, const Buffer& w_down_inj, const Buffer& w_up,
+                                    Buffer& x_out, Buffer& inj_out, const HcParams& p) {
+        (void)stream; (void)h; (void)prev_y; (void)prev_inj; (void)w_norm;
+        (void)w_down_inj; (void)w_up; (void)x_out; (void)inj_out; (void)p;
+        return Status::unimplemented(info().id + ": op_hc_read_fused not implemented");
+    }
+    virtual Status op_q_gate_split(Stream& stream, const Buffer& qg, Buffer& q, Buffer& gate,
+                                   const QGateSplitParams& p) {
+        (void)stream; (void)qg; (void)q; (void)gate; (void)p;
+        return Status::unimplemented(info().id + ": op_q_gate_split not implemented");
+    }
+    virtual Status op_sigmoid_mul(Stream& stream, const Buffer& gate, Buffer& y, const SigmoidMulParams& p) {
+        (void)stream; (void)gate; (void)y; (void)p;
+        return Status::unimplemented(info().id + ": op_sigmoid_mul not implemented");
+    }
+    virtual Status op_gdn_step(Stream& stream,
+                               const Buffer& qkvz, const Buffer* z_sep,
+                               const Buffer& ba, const Buffer* alpha_sep,
+                               const Buffer& conv_w, const Buffer* a_log,
+                               const Buffer* dt_bias, const Buffer* norm_w,
+                               Buffer& conv_state, Buffer& ssm_state,
+                               Buffer& out, const GdnGpuParams& p) {
+        (void)stream; (void)qkvz; (void)z_sep; (void)ba; (void)alpha_sep;
+        (void)conv_w; (void)a_log; (void)dt_bias; (void)norm_w;
+        (void)conv_state; (void)ssm_state; (void)out; (void)p;
+        return Status::unimplemented(info().id + ": op_gdn_step not implemented");
+    }
+    virtual Status op_ple_gate_conv_add(Stream& stream,
+                                        const Buffer& k_proj, const Buffer& v_proj,
+                                        const Buffer& w_norm_key, const Buffer& w_norm_query,
+                                        const Buffer& w_norm_conv, const Buffer& w_conv1d,
+                                        Buffer& conv_hist, Buffer& h_stream,
+                                        const PleGpuParams& p) {
+        (void)stream; (void)k_proj; (void)v_proj; (void)w_norm_key; (void)w_norm_query;
+        (void)w_norm_conv; (void)w_conv1d; (void)conv_hist; (void)h_stream; (void)p;
+        return Status::unimplemented(info().id + ": op_ple_gate_conv_add not implemented");
+    }
+    virtual Status op_moe_fused_ffn(Stream& stream,
+                                    const Buffer& x, const Buffer& router_logits,
+                                    const Buffer& gate_exps, const Buffer& up_exps,
+                                    const Buffer& down_exps, Buffer& out,
+                                    const MoeFusedParams& p,
+                                    const Buffer* shexp_gate = nullptr,
+                                    const Buffer* shexp_up = nullptr,
+                                    const Buffer* shexp_down = nullptr,
+                                    const Buffer* shexp_gate_inp = nullptr) {
+        (void)stream; (void)x; (void)router_logits; (void)gate_exps;
+        (void)up_exps; (void)down_exps; (void)out; (void)p;
+        (void)shexp_gate; (void)shexp_up; (void)shexp_down; (void)shexp_gate_inp;
+        return Status::unimplemented(info().id + ": op_moe_fused_ffn not implemented");
+    }
+
+    // Optional single-token (M==1) CUDA/HIP Graph capture & replay to eliminate host launch overhead.
+    virtual bool supports_decode_graph() const noexcept { return false; }
+    virtual Status begin_decode_graph_capture(uint32_t pos_offset) {
+        (void)pos_offset;
+        return Status::unimplemented(info().id + ": decode graph capture not supported");
+    }
+    virtual Status end_decode_graph_capture() {
+        return Status::unimplemented(info().id + ": decode graph capture not supported");
+    }
+    virtual Status launch_decode_graph(uint32_t pos_offset) {
+        (void)pos_offset;
+        return Status::unimplemented(info().id + ": decode graph launch not supported");
+    }
+    virtual void invalidate_decode_graph() noexcept {}
+
+    // Optional on-device F32 argmax (returns winning index via 4-byte D2H instead of 1MB logits copy!).
+    virtual StatusOr<int32_t> op_argmax(Stream& stream, const Buffer& x, uint32_t count) {
+        (void)stream; (void)x; (void)count;
+        return Status::unimplemented(info().id + ": op_argmax not implemented");
     }
 };
 

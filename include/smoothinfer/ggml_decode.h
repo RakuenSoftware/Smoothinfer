@@ -806,6 +806,28 @@ RAD_GG_HD float rad_ggml_dot32_q8_1(const uint8_t* row, int unit, const RadGgmlQ
             acc = rad_ggml_sdot4(hi, x.q[g + 4], acc);
         }
         return (d * (float)(ls - 32)) * (x.d * (float)acc);
+    } else if constexpr (T == RAD_GG_IQ3_XXS) {
+        const int blk = unit >> 3, u = unit & 7;
+        const uint8_t* b = row + (size_t)blk * 98u;
+        const float d = rad_ggml_f16_to_f32(rad_ggml_ld_u16(b));
+        const uint8_t* qs = b + 2 + 8 * u;
+        const uint32_t aux = rad_ggml_ld_u32(b + 2 + 64 + 4 * u);
+        const float db = d * (0.5f + (float)(aux >> 28)) * 0.5f;
+        int32_t acc = 0;
+        for (int l = 0; l < 4; ++l) {
+            const uint8_t sgn = rad_ggml_ksigns_iq2xs[(aux >> (7 * l)) & 127u];
+            const uint32_t g1 = rad_ggml_iq3xxs_grid[qs[2 * l + 0]];
+            const uint32_t g2 = rad_ggml_iq3xxs_grid[qs[2 * l + 1]];
+            const uint32_t m1 = ((sgn & 1u) ? 0x000000FFu : 0u) | ((sgn & 2u) ? 0x0000FF00u : 0u) |
+                                ((sgn & 4u) ? 0x00FF0000u : 0u) | ((sgn & 8u) ? 0xFF000000u : 0u);
+            const uint32_t m2 = ((sgn & 16u) ? 0x000000FFu : 0u) | ((sgn & 32u) ? 0x0000FF00u : 0u) |
+                                ((sgn & 64u) ? 0x00FF0000u : 0u) | ((sgn & 128u) ? 0xFF000000u : 0u);
+            const int32_t w1 = (int32_t)((g1 ^ m1) + (m1 & 0x01010101u));
+            const int32_t w2 = (int32_t)((g2 ^ m2) + (m2 & 0x01010101u));
+            acc = rad_ggml_sdot4(w1, x.q[2 * l + 0], acc);
+            acc = rad_ggml_sdot4(w2, x.q[2 * l + 1], acc);
+        }
+        return (db * x.d) * (float)acc;
     } else {
         /* Fallback for I-quant codebook types / F32 (should call dot32_f32 instead). */
         return 0.0f;

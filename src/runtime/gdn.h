@@ -56,6 +56,12 @@ struct GdnStepInputs {
     const float* z_gate = nullptr;
     const float* norm_weight = nullptr;
     float norm_eps = 1e-6f;
+    // When true, a_log already stores -exp(A_log) (GGUF blk.L.ssm_a convention) instead of raw A_log.
+    bool a_is_neg_exp = false;
+    // When true, output gate applies sigmoid(z) (Qwen4-Exp); otherwise silu(z) (Qwen3.5/Qwen3-Next).
+    bool sigmoid_gate = false;
+    // When true, V heads are in GGUF tiled order (kh = vh % n_k_heads) instead of HF grouped order (vh / kv_repeat).
+    bool tiled_v_heads = false;
 };
 
 // Exact token-by-token sequential GDN recurrence (decode path & reference oracle).

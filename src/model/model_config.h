@@ -58,15 +58,44 @@ struct ModelConfig {
     uint32_t num_experts = 0;
     uint32_t num_experts_per_tok = 0;
     uint32_t moe_intermediate_size = 0;
+    uint32_t shared_expert_intermediate_size = 0;
     bool norm_topk_prob = true;
 
-    // Hybrid Linear-Attention / SSM (Gated DeltaNet / Qwen3.5 / Qwen3-Next)
+    // Partial RoPE & Gated Attention (Qwen3.5 / Qwen4-Exp)
+    uint32_t rope_dim = 0;               // 0 = full head_dim; >0 = rotate only first rope_dim dims
+    bool has_attn_output_gate = false;   // Q projection emits interleaved [Q, gate] per head
+
+    // Hybrid Linear-Attention / SSM (Gated DeltaNet / Qwen3.5 / Qwen3-Next / Qwen4-Exp)
     std::vector<uint8_t> layer_is_gdn;   // Empty or size == num_layers (1 = GDN linear-attn layer)
     uint32_t gdn_conv_kernel = 4;
     uint32_t gdn_num_k_heads = 0;
     uint32_t gdn_num_v_heads = 0;
     uint32_t gdn_head_k_dim = 0;
     uint32_t gdn_head_v_dim = 0;
+    bool gdn_sigmoid_gate = false;       // Qwen4-Exp uses sigmoid(z); Qwen3.5 uses silu(z)
+    bool gdn_tiled_v_heads = false;      // GGUF _LinearAttentionVReorderBase stores V heads tiled: kh = vh % nk
+
+    // Qwen4-Exp Hyper-Connections (HC) — wide multi-stream residual (hc_count * hidden_size)
+    uint32_t hc_count = 0;               // 0 or 1 = standard residual; >1 (e.g. 4) = HC streams
+    uint32_t hc_low_rank = 0;            // Low-rank gate waist (e.g. 256)
+    uint32_t nextn_predict_layers = 0;   // Trailing MTP draft blocks excluded from trunk
+
+    // Qwen4-Exp QSA Sparse Attention Indexer metadata
+    uint32_t indexer_head_count = 0;
+    uint32_t indexer_head_dim = 0;
+    uint32_t indexer_top_k = 0;
+    uint32_t indexer_compress_ratio = 0;
+
+    // Qwen4-Exp Per-Layer Embeddings (PLE) n-gram hash table metadata
+    std::vector<uint32_t> ple_layers;
+    uint32_t ple_ngram_size = 0;
+    uint32_t ple_heads_per_ngram = 0;
+    uint32_t ple_conv_kernel = 0;
+    uint32_t ple_embed_dim = 0;
+    int32_t ple_eos_token_id = -1;
+    std::vector<int64_t> ple_layer_multipliers;
+    std::vector<int64_t> ple_head_offsets;
+    std::vector<int64_t> ple_head_vocab_sizes;
 
     // Safetensors quantization metadata (awq / gptq / fp8)
     std::string quant_method;
@@ -81,8 +110,15 @@ struct ModelConfig {
 
     bool is_moe() const noexcept { return num_experts > 0 && num_experts_per_tok > 0; }
     bool is_mla() const noexcept { return kv_lora_rank > 0; }
+    bool is_hc() const noexcept { return hc_count > 1; }
     bool is_gdn_layer(uint32_t l) const noexcept {
         return l < layer_is_gdn.size() && layer_is_gdn[l] != 0;
+    }
+    bool is_ple_layer(uint32_t l) const noexcept {
+        for (uint32_t pl : ple_layers) {
+            if (pl == l) return true;
+        }
+        return false;
     }
 };
 

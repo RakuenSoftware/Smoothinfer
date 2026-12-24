@@ -243,10 +243,17 @@ __global__ void k_attention_splitk(const float* __restrict__ Q, const uint32_t* 
                                    float* __restrict__ PartialML,
                                    uint32_t min_kv, uint32_t max_kv, uint32_t n_heads,
                                    uint32_t n_kv_heads, uint32_t head_dim, uint32_t num_splits,
-                                   float scale, float logit_softcap, uint32_t kv_dtype) {
+                                   float scale, float logit_softcap, uint32_t kv_dtype,
+                                   uint32_t sliding_window = 0u,
+                                   const uint32_t* __restrict__ d_pos = nullptr) {
     const uint32_t h  = blockIdx.x;
     const uint32_t sp = blockIdx.y;
     if (h >= n_heads || sp >= num_splits) return;
+
+    if (d_pos != nullptr) {
+        max_kv = (*d_pos) + 1u;
+        min_kv = (sliding_window > 0u && max_kv > sliding_window) ? (max_kv - sliding_window) : 0u;
+    }
 
     __shared__ float s_w[2][2];
     __shared__ float s_vec[512];
@@ -398,7 +405,8 @@ __global__ void k_qk_norm_rope(float* __restrict__ Q, float* __restrict__ K,
                                const float* __restrict__ QW, const float* __restrict__ KW,
                                uint32_t tokens, uint32_t n_q_heads, uint32_t n_kv_heads,
                                uint32_t head_dim, uint32_t pos_offset,
-                               float theta, float eps, uint32_t flags) {
+                               float theta, float eps, uint32_t flags, uint32_t rope_dim = 0u,
+                               const uint32_t* __restrict__ d_pos = nullptr) {
     const uint32_t tok = blockIdx.x;
     const uint32_t hh  = blockIdx.y;
     if (tok >= tokens || hh >= (n_q_heads + n_kv_heads)) return;
@@ -440,10 +448,12 @@ __global__ void k_qk_norm_rope(float* __restrict__ Q, float* __restrict__ K,
     }
     __syncthreads();
 
-    const uint32_t half_d = head_dim >> 1u;
-    const float pos = static_cast<float>(pos_offset + tok);
+    const uint32_t rot = (rope_dim > 0u && rope_dim <= head_dim) ? rope_dim : head_dim;
+    const uint32_t half_d = rot >> 1u;
+    const uint32_t base_pos = d_pos ? *d_pos : pos_offset;
+    const float pos = static_cast<float>(base_pos + tok);
     for (uint32_t i = tid; i < half_d; i += 64u) {
-        const float freq = powf(theta, -2.0f * static_cast<float>(i) / static_cast<float>(head_dim));
+        const float freq = powf(theta, -2.0f * static_cast<float>(i) / static_cast<float>(rot));
         float sn, cs;
         sincosf(pos * freq, &sn, &cs);
         if (neox) {
@@ -458,6 +468,11 @@ __global__ void k_qk_norm_rope(float* __restrict__ Q, float* __restrict__ K,
             ptr[2u * i + 1u] = x0 * sn + x1 * cs;
         }
     }
+    if (rot < head_dim) {
+        for (uint32_t d = rot + tid; d < head_dim; d += 64u) {
+            ptr[d] = s_head[d];
+        }
+    }
 }
 
 // 5. On-device GPU KV quantize/rotate/store (F32/F16/I8/I4R/I6R) — zero host round-trips!
@@ -465,7 +480,8 @@ __global__ void k_qk_norm_rope(float* __restrict__ Q, float* __restrict__ K,
 __global__ void k_kv_store(const float* __restrict__ KSrc, const float* __restrict__ VSrc,
                            uint32_t* __restrict__ KDst, uint32_t* __restrict__ VDst,
                            uint32_t seq_q, uint32_t n_kv_heads, uint32_t head_dim,
-                           uint32_t dst_pos_offset, uint32_t kv_dtype) {
+                           uint32_t dst_pos_offset, uint32_t kv_dtype,
+                           const uint32_t* __restrict__ d_pos = nullptr) {
     const uint32_t head_lin = blockIdx.x;
     const uint32_t is_v = blockIdx.y;
     if (head_lin >= seq_q * n_kv_heads || is_v > 1u) return;
@@ -478,7 +494,8 @@ __global__ void k_kv_store(const float* __restrict__ KSrc, const float* __restri
     const uint32_t t = head_lin / n_kv_heads;
     const uint32_t h = head_lin % n_kv_heads;
     const uint32_t h_words = kv_head_words_dev(kv_dtype, head_dim);
-    uint32_t* dst = (is_v == 0u ? KDst : VDst) + static_cast<std::size_t>((dst_pos_offset + t) * n_kv_heads + h) * h_words;
+    const uint32_t base_pos = d_pos ? *d_pos : dst_pos_offset;
+    uint32_t* dst = (is_v == 0u ? KDst : VDst) + static_cast<std::size_t>((base_pos + t) * n_kv_heads + h) * h_words;
 
     if (kv_dtype == 0u) {
         for (uint32_t d = tid; d < head_dim; d += 64u) dst[d] = __float_as_uint(src[d]);
