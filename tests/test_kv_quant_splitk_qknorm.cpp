@@ -66,22 +66,30 @@ int main() {
     auto plan_or = si::PlacementPlanner::plan(cfg, {cpu});
     check(static_cast<bool>(plan_or), "PlacementPlanner::plan");
 
-    uint64_t bytes_f32 = 0, bytes_f16 = 0, bytes_i8 = 0, bytes_i6r = 0, bytes_i4r = 0;
-    { si::PagedKVCache kv; check(kv.init(cfg, *plan_or, 256, si::KVDType::F32).is_ok(), "kv f32"); bytes_f32 = kv.total_kv_bytes(); }
-    { si::PagedKVCache kv; check(kv.init(cfg, *plan_or, 256, si::KVDType::F16).is_ok(), "kv f16"); bytes_f16 = kv.total_kv_bytes(); }
-    { si::PagedKVCache kv; check(kv.init(cfg, *plan_or, 256, si::KVDType::I8).is_ok(),  "kv i8");  bytes_i8  = kv.total_kv_bytes(); }
-    { si::PagedKVCache kv; check(kv.init(cfg, *plan_or, 256, si::KVDType::I6R).is_ok(), "kv i6r"); bytes_i6r = kv.total_kv_bytes(); }
-    { si::PagedKVCache kv; check(kv.init(cfg, *plan_or, 256, si::KVDType::I4R).is_ok(), "kv i4r"); bytes_i4r = kv.total_kv_bytes(); }
-    std::printf("  [KV bytes] f32=%llu f16=%llu (%.2fx) i8=%llu (%.2fx) i6r=%llu (%.2fx) i4r=%llu (%.2fx)\n",
+    uint64_t bytes_f32 = 0, bytes_f16 = 0, bytes_i8 = 0, bytes_i6r = 0, bytes_i4r = 0, bytes_nvfp4 = 0;
+    { si::PagedKVCache kv; check(kv.init(cfg, *plan_or, 256, si::KVDType::F32).is_ok(),   "kv f32");   bytes_f32   = kv.total_kv_bytes(); }
+    { si::PagedKVCache kv; check(kv.init(cfg, *plan_or, 256, si::KVDType::F16).is_ok(),   "kv f16");   bytes_f16   = kv.total_kv_bytes(); }
+    { si::PagedKVCache kv; check(kv.init(cfg, *plan_or, 256, si::KVDType::I8).is_ok(),    "kv i8");    bytes_i8    = kv.total_kv_bytes(); }
+    { si::PagedKVCache kv; check(kv.init(cfg, *plan_or, 256, si::KVDType::I6R).is_ok(),   "kv i6r");   bytes_i6r   = kv.total_kv_bytes(); }
+    { si::PagedKVCache kv; check(kv.init(cfg, *plan_or, 256, si::KVDType::I4R).is_ok(),   "kv i4r");   bytes_i4r   = kv.total_kv_bytes(); }
+    { si::PagedKVCache kv; check(kv.init(cfg, *plan_or, 256, si::KVDType::NVFP4).is_ok(), "kv nvfp4"); bytes_nvfp4 = kv.total_kv_bytes(); }
+    std::printf("  [KV bytes] f32=%llu f16=%llu (%.2fx) i8=%llu (%.2fx) i6r=%llu (%.2fx) i4r=%llu (%.2fx) nvfp4=%llu (%.2fx)\n",
                 static_cast<unsigned long long>(bytes_f32),
-                static_cast<unsigned long long>(bytes_f16), static_cast<double>(bytes_f32) / bytes_f16,
-                static_cast<unsigned long long>(bytes_i8),  static_cast<double>(bytes_f32) / bytes_i8,
-                static_cast<unsigned long long>(bytes_i6r), static_cast<double>(bytes_f32) / bytes_i6r,
-                static_cast<unsigned long long>(bytes_i4r), static_cast<double>(bytes_f32) / bytes_i4r);
+                static_cast<unsigned long long>(bytes_f16),   static_cast<double>(bytes_f32) / bytes_f16,
+                static_cast<unsigned long long>(bytes_i8),    static_cast<double>(bytes_f32) / bytes_i8,
+                static_cast<unsigned long long>(bytes_i6r),   static_cast<double>(bytes_f32) / bytes_i6r,
+                static_cast<unsigned long long>(bytes_i4r),   static_cast<double>(bytes_f32) / bytes_i4r,
+                static_cast<unsigned long long>(bytes_nvfp4), static_cast<double>(bytes_f32) / bytes_nvfp4);
     check(bytes_f16 == bytes_f32 / 2, "F16 KV is 2x smaller");
     check(bytes_i8 < bytes_f32 / 3, "I8 KV is >3x smaller");
     check(bytes_i6r < bytes_f32 / 5, "I6R KV is >5x smaller");
     check(bytes_i4r < bytes_f32 / 7, "I4R KV is >7x smaller");
+    check(bytes_nvfp4 < bytes_f32 / 6, "NVFP4 KV is >6.5x smaller");
+    {
+        si::KVDType parsed = si::KVDType::F32;
+        check(si::parse_kv_dtype("nvfp4", parsed) && parsed == si::KVDType::NVFP4, "parse_kv_dtype(nvfp4)");
+        check(si::parse_kv_dtype("fp4", parsed) && parsed == si::KVDType::NVFP4, "parse_kv_dtype(fp4)");
+    }
 
     // 3. Quantized KV Attention + Split-K FlashDecoding (seq_q=1, seq_kv=320 >= 256 triggers Split-K on Vulkan!).
     constexpr uint32_t seq_kv = 320;
@@ -116,7 +124,7 @@ int main() {
     };
 
     std::vector<float> ref_f32;
-    for (si::KVDType dt : {si::KVDType::F32, si::KVDType::F16, si::KVDType::I8, si::KVDType::I6R, si::KVDType::I4R}) {
+    for (si::KVDType dt : {si::KVDType::F32, si::KVDType::F16, si::KVDType::I8, si::KVDType::I6R, si::KVDType::I4R, si::KVDType::NVFP4}) {
         const std::size_t stride = si::kv_head_stride_bytes(dt, head_dim);
         std::vector<uint8_t> k_enc(seq_kv * n_kv_heads * stride);
         std::vector<uint8_t> v_enc(seq_kv * n_kv_heads * stride);
@@ -152,11 +160,11 @@ int main() {
 
             auto out_gpu = run_attn(gpu, dt, k_gpu_enc, v_gpu_enc);
             gpu_parity = max_abs_diff(out_cpu, out_gpu);
-            const float tol = (dt == si::KVDType::I4R) ? 5e-3f : 2e-3f;
+            const float tol = (dt == si::KVDType::I4R || dt == si::KVDType::NVFP4) ? 5e-3f : 2e-3f;
             check(kv_store_diff < 2e-3f, "on-device op_kv_store matches host encoder");
             check(gpu_parity < tol, "Split-K GPU vs CPU quantized KV parity");
         }
-        std::printf("  [SplitK-KV %-3s] quant_err=%.5f  kv_store_diff=%.6f  cpu_vs_%s_diff=%.6f\n",
+        std::printf("  [SplitK-KV %-5s] quant_err=%.5f  kv_store_diff=%.6f  cpu_vs_%s_diff=%.6f\n",
                     si::kv_dtype_name(dt), quant_err, kv_store_diff,
                     gpu ? gpu->info().id.c_str() : "none", gpu_parity);
         const float tol = (dt == si::KVDType::F32) ? 1e-6f :
@@ -166,13 +174,13 @@ int main() {
         check(quant_err < tol, "quantized KV attention accuracy");
     }
 
-    // 3b. Verify FlashAttention-2 Tiled Prefill (seq_q=12 >= 8, seq_kv=48) across F32 & I6R!
+    // 3b. Verify FlashAttention-2 Tiled Prefill (seq_q=12 >= 8, seq_kv=48) across F32, I6R, & NVFP4!
     if (gpu) {
         constexpr uint32_t sq_pre = 12;
         constexpr uint32_t skv_pre = 48;
         std::vector<float> q_pre(sq_pre * n_heads * head_dim);
         for (std::size_t i = 0; i < q_pre.size(); ++i) q_pre[i] = std::sin(static_cast<float>(i) * 0.11f);
-        for (si::KVDType dt : {si::KVDType::F32, si::KVDType::I6R}) {
+        for (si::KVDType dt : {si::KVDType::F32, si::KVDType::I6R, si::KVDType::NVFP4}) {
             const std::size_t stride = si::kv_head_stride_bytes(dt, head_dim);
             std::vector<uint8_t> ke(skv_pre * n_kv_heads * stride), ve(skv_pre * n_kv_heads * stride);
             si::kv_encode_heads(dt, k_f32.data(), ke.data(), skv_pre * n_kv_heads, head_dim);

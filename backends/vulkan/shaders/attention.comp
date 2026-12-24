@@ -57,12 +57,38 @@ void fwht_shared(uint tid, uint n) {
     barrier();
 }
 
+float fp8_e4m3_pos_to_f32(uint u) {
+    uint v = u & 0x7Fu;
+    uint e = (v >> 3u) & 0xFu;
+    uint m = v & 7u;
+    if (e == 0u) return float(m) * (1.0 / 512.0);
+    return uintBitsToFloat(((e + 120u) << 23u) | (m << 20u));
+}
+
+float fp4_e2m1_to_f32(uint nib) {
+    uint mag = nib & 7u;
+    float v;
+    if      (mag == 0u) v = 0.0;
+    else if (mag == 1u) v = 0.5;
+    else if (mag == 2u) v = 1.0;
+    else if (mag == 3u) v = 1.5;
+    else if (mag == 4u) v = 2.0;
+    else if (mag == 5u) v = 3.0;
+    else if (mag == 6u) v = 4.0;
+    else                v = 6.0;
+    return ((nib & 8u) != 0u) ? -v : v;
+}
+
 uint kv_head_words(uint dt, uint hd) {
     if (dt == 0u) return hd;
     if (dt == 1u) return hd >> 1u;
     if (dt == 2u) return 1u + ((hd + 3u) >> 2u);
     uint lo_w = (((hd + 1u) >> 1u) + 3u) >> 2u;
     if (dt == 3u) return 1u + lo_w;
+    if (dt == 5u) {
+        uint sc_w = (((hd + 15u) >> 4u) + 3u) >> 2u;
+        return 1u + sc_w + lo_w;
+    }
     uint hi_w = (((hd + 3u) >> 2u) + 3u) >> 2u;
     return 1u + lo_w + hi_w;
 }
@@ -76,6 +102,13 @@ float load_k_elem(uint base_w, uint d, float sc) {
     if (pc.kv_dtype == 2u) {
         int q = bitfieldExtract(int(K[base_w + 1u + (d >> 2u)]), int((d & 3u) * 8u), 8);
         return float(q) * sc;
+    }
+    if (pc.kv_dtype == 5u) {
+        uint blk  = d >> 4u;
+        uint sc_w = (((pc.head_dim + 15u) >> 4u) + 3u) >> 2u;
+        uint fp8  = (K[base_w + 1u + (blk >> 2u)] >> ((blk & 3u) * 8u)) & 0xFFu;
+        uint nib  = (K[base_w + 1u + sc_w + (d >> 3u)] >> ((d & 7u) * 4u)) & 0x0Fu;
+        return fp4_e2m1_to_f32(nib) * (sc * fp8_e4m3_pos_to_f32(fp8));
     }
     uint nib = (K[base_w + 1u + (d >> 3u)] >> ((d & 7u) * 4u)) & 0x0Fu;
     if (pc.kv_dtype == 3u) return (float(nib) - 7.5) * sc;
@@ -93,6 +126,13 @@ float load_v_elem(uint base_w, uint d, float sc) {
     if (pc.kv_dtype == 2u) {
         int q = bitfieldExtract(int(V[base_w + 1u + (d >> 2u)]), int((d & 3u) * 8u), 8);
         return float(q) * sc;
+    }
+    if (pc.kv_dtype == 5u) {
+        uint blk  = d >> 4u;
+        uint sc_w = (((pc.head_dim + 15u) >> 4u) + 3u) >> 2u;
+        uint fp8  = (V[base_w + 1u + (blk >> 2u)] >> ((blk & 3u) * 8u)) & 0xFFu;
+        uint nib  = (V[base_w + 1u + sc_w + (d >> 3u)] >> ((d & 7u) * 4u)) & 0x0Fu;
+        return fp4_e2m1_to_f32(nib) * (sc * fp8_e4m3_pos_to_f32(fp8));
     }
     uint nib = (V[base_w + 1u + (d >> 3u)] >> ((d & 7u) * 4u)) & 0x0Fu;
     if (pc.kv_dtype == 3u) return (float(nib) - 7.5) * sc;

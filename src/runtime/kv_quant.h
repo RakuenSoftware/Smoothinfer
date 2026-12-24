@@ -21,6 +21,7 @@ inline bool parse_kv_dtype(std::string_view s, KVDType& out) noexcept {
     if (s == "i8"  || s == "I8"  || s == "q8" || s == "q8_0") { out = KVDType::I8; return true; }
     if (s == "i4r" || s == "I4R" || s == "q4r") { out = KVDType::I4R; return true; }
     if (s == "i6r" || s == "I6R" || s == "q6r") { out = KVDType::I6R; return true; }
+    if (s == "nvfp4" || s == "NVFP4" || s == "fp4" || s == "FP4") { out = KVDType::NVFP4; return true; }
     return false;
 }
 
