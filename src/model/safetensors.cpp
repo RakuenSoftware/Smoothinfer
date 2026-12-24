@@ -1,6 +1,7 @@
 #include "model/safetensors.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -97,6 +98,11 @@ void parse_hf_config_json(const JsonValue& root, ModelConfig& cfg) {
         if (m == "qwen3_moe") cfg.arch = "qwen3moe";
         else if (m == "qwen3") cfg.arch = "qwen3";
         else if (m == "qwen2") cfg.arch = "qwen2";
+        else if (m == "gemma3_text" || m == "gemma3") cfg.arch = "gemma3";
+        else if (m == "gemma2") cfg.arch = "gemma2";
+        else if (m == "gemma") cfg.arch = "gemma";
+        else if (m == "mistral") cfg.arch = "mistral";
+        else if (m == "deepseek_v2" || m == "deepseek_v3") cfg.arch = "deepseek2";
         else cfg.arch = m;
     }
 
@@ -124,8 +130,50 @@ void parse_hf_config_json(const JsonValue& root, ModelConfig& cfg) {
 
     read_u32("num_experts", cfg.num_experts);
     read_u32("num_local_experts", cfg.num_experts);
+    read_u32("n_routed_experts", cfg.num_experts);
     read_u32("num_experts_per_tok", cfg.num_experts_per_tok);
     read_u32("moe_intermediate_size", cfg.moe_intermediate_size);
+
+    read_u32("sliding_window", cfg.sliding_window);
+    read_u32("sliding_window_pattern", cfg.sliding_window_pattern);
+    read_f32("attn_logit_softcapping", cfg.attn_logit_softcapping);
+    read_f32("final_logit_softcapping", cfg.final_logit_softcapping);
+
+    // DeepSeek MLA fields
+    read_u32("kv_lora_rank", cfg.kv_lora_rank);
+    read_u32("q_lora_rank", cfg.q_lora_rank);
+    read_u32("qk_nope_head_dim", cfg.qk_nope_head_dim);
+    read_u32("qk_rope_head_dim", cfg.qk_rope_head_dim);
+    read_u32("v_head_dim", cfg.v_head_dim);
+
+    if (const auto* act = root.find("hidden_act"); act && act->is_string()) {
+        const auto& a = act->as_string();
+        if (a.find("gelu") != std::string::npos) cfg.use_gelu = true;
+    }
+    if (const auto* act = root.find("hidden_activation"); act && act->is_string()) {
+        const auto& a = act->as_string();
+        if (a.find("gelu") != std::string::npos) cfg.use_gelu = true;
+    }
+
+    if (cfg.arch.rfind("gemma", 0) == 0) {
+        cfg.use_gelu = true;
+        cfg.rms_norm_add_one = true;
+        if (cfg.hidden_size > 0) cfg.embedding_scale = std::sqrt(static_cast<float>(cfg.hidden_size));
+        if (cfg.arch == "gemma2" && cfg.sliding_window > 0 && cfg.sliding_window_pattern == 0) {
+            cfg.sliding_window_pattern = 2;
+        } else if ((cfg.arch == "gemma3" || cfg.arch == "gemma4") && cfg.sliding_window > 0 &&
+                   cfg.sliding_window_pattern == 0) {
+            cfg.sliding_window_pattern = 6;
+        }
+    }
+
+    if (cfg.is_mla()) {
+        if (cfg.qk_nope_head_dim > 0 && cfg.qk_rope_head_dim > 0) {
+            cfg.head_dim = cfg.qk_nope_head_dim + cfg.qk_rope_head_dim;
+        }
+        if (cfg.v_head_dim == 0) cfg.v_head_dim = cfg.head_dim;
+        cfg.num_kv_heads = cfg.num_heads;
+    }
 
     if (const auto* v = root.find("tie_word_embeddings"); v && v->is_bool()) {
         cfg.tie_word_embeddings = v->as_bool();
@@ -277,6 +325,18 @@ StatusOr<std::unique_ptr<ModelArchive>> load_safetensors(const std::string& path
         if (txt) {
             auto j = parse_json(*txt);
             if (j) parse_hf_tokenizer_json(*j, archive->tokenizer);
+        }
+    }
+    // Load chat_template from tokenizer_config.json if present.
+    if (fs::exists(dir / "tokenizer_config.json")) {
+        auto txt = read_text_file(dir / "tokenizer_config.json");
+        if (txt) {
+            auto j = parse_json(*txt);
+            if (j && j->is_object()) {
+                if (const auto* ct = j->find("chat_template"); ct && ct->is_string()) {
+                    archive->tokenizer.chat_template = ct->as_string();
+                }
+            }
         }
     }
     archive->tokenizer.bos_id = archive->config.bos_token_id;

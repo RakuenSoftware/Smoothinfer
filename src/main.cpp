@@ -17,6 +17,7 @@
 #include "model/model_config.h"
 #include "plan/planner.h"
 #include "runtime/scheduler.h"
+#include "runtime/speculative.h"
 #include "server/api.h"
 #include "server/http.h"
 #include "smoothinfer/config.h"
@@ -72,6 +73,9 @@ void print_usage() {
         << "  --alias <name>        Served model ID alias (with --serve)\n"
         << "  --embed-model <path>  Optional secondary embedding model for fleet routing\n"
         << "  --embed-devices <csv> Target device IDs for the embedding model\n"
+        << "  --draft-model <path>  Optional draft model for heterogeneous speculative decoding\n"
+        << "  --draft-devices <csv> Target device IDs for the draft model (e.g. cpu:0)\n"
+        << "  --draft-k <N>         Draft tokens proposed per verify step (default: 4)\n"
         << "  --serve               Start OpenAI + Anthropic HTTP/SSE inference server\n"
         << "  --host <addr>         HTTP bind address (default: 0.0.0.0)\n"
         << "  --port <port>         HTTP listen port (default: 8080)\n"
@@ -81,6 +85,7 @@ void print_usage() {
         << "  --devices-use <list>  Comma-separated device IDs (e.g. vulkan:0,cpu:0)\n"
         << "  --split <ratios>      Comma-separated split ratios (e.g. 0.6,0.4)\n"
         << "  --tp                  Use Weighted Heterogeneous Tensor Parallelism (Hetero-TP)\n"
+        << "  --auto-parallel       Auto-select Hetero-TP vs Asymmetric PP via live all-reduce probe\n"
         << "  --npu-hybrid          Offload prefill GEMMs to coherent NPU via zero-copy DMA-BUF\n"
         << "  --npu-prefill-thresh  Minimum prompt batch M for NPU prefill offload (default: 4)\n"
         << "  --temp <float>        Sampling temperature (0.0 = greedy, default: 0.0)\n"
@@ -264,10 +269,14 @@ int main(int argc, char** argv) {
     std::string model_alias;
     std::string embed_model_path;
     std::string embed_devices_csv;
+    std::string draft_model_path;
+    std::string draft_devices_csv;
+    uint32_t draft_k = 4;
     std::string prompt;
     std::string devices_use_csv;
     std::string split_csv_str;
     bool enable_hetero_tp = false;
+    bool auto_parallel = false;
     bool enable_npu_hybrid = false;
     uint32_t npu_prefill_thresh = 4;
     uint32_t max_tokens = 64;
@@ -305,6 +314,12 @@ int main(int argc, char** argv) {
             embed_model_path = argv[++i];
         } else if (arg == "--embed-devices" && i + 1 < argc) {
             embed_devices_csv = argv[++i];
+        } else if (arg == "--draft-model" && i + 1 < argc) {
+            draft_model_path = argv[++i];
+        } else if (arg == "--draft-devices" && i + 1 < argc) {
+            draft_devices_csv = argv[++i];
+        } else if (arg == "--draft-k" && i + 1 < argc) {
+            draft_k = static_cast<uint32_t>(std::stoul(argv[++i]));
         } else if (arg == "--allow-cpu-vulkan") {
             config.allow_cpu_vulkan = true;
         } else if (arg == "-v" || arg == "--verbose") {
@@ -326,6 +341,8 @@ int main(int argc, char** argv) {
             split_csv_str = argv[++i];
         } else if (arg == "--tp") {
             enable_hetero_tp = true;
+        } else if (arg == "--auto-parallel") {
+            auto_parallel = true;
         } else if (arg == "--npu-hybrid") {
             enable_npu_hybrid = true;
         } else if (arg == "--npu-prefill-thresh" && i + 1 < argc) {
@@ -397,9 +414,39 @@ int main(int argc, char** argv) {
             }
         }
         popts.enable_hetero_tp = enable_hetero_tp;
+        popts.auto_parallel_mode = auto_parallel;
         popts.enable_npu_hybrid = enable_npu_hybrid;
         popts.npu_prefill_thresh = npu_prefill_thresh;
         return true;
+    };
+
+    auto load_draft_model_if_requested = [&]() -> si::StatusOr<std::unique_ptr<si::TransformerModel>> {
+        if (draft_model_path.empty()) return std::unique_ptr<si::TransformerModel>{};
+        auto dar_or = si::load_model_archive(draft_model_path);
+        if (!dar_or) return dar_or.status();
+        std::vector<si::Device*> dcands;
+        si::PlacementOptions dpopts{};
+        if (!draft_devices_csv.empty()) {
+            if (!resolve_candidates_and_opts(draft_devices_csv, "", dcands, dpopts)) {
+                return si::Status::not_found("Requested draft device not found");
+            }
+        } else {
+            // Default draft placement: prefer CPU auxiliary device if present, else registry default.
+            if (si::Device* cpu = registry.find_device("cpu:0")) {
+                dcands = {cpu};
+                dpopts.preserve_device_order = true;
+            } else {
+                dcands = registry.devices();
+            }
+        }
+        dpopts.enable_hetero_tp = false;
+        dpopts.auto_parallel_mode = false;
+        dpopts.enable_npu_hybrid = false;
+        auto dplan_or = si::PlacementPlanner::plan((*dar_or)->config, dcands, dpopts);
+        if (!dplan_or) return dplan_or.status();
+        std::cout << "Loaded draft model '" << draft_model_path << "' (k=" << draft_k << ")\n"
+                  << dplan_or->summary();
+        return si::TransformerModel::load(**dar_or, *dplan_or, max_seq_len);
     };
 
     if (serve_mode) {
@@ -424,11 +471,16 @@ int main(int argc, char** argv) {
                 std::cerr << "Model load failed: " << m_or.status().to_string() << "\n";
                 return 1;
             }
+            auto draft_or = load_draft_model_if_requested();
+            if (!draft_or) {
+                std::cerr << "Draft model load failed: " << draft_or.status().to_string() << "\n";
+                return 1;
+            }
             const std::string mid = !model_alias.empty()
                                         ? model_alias
                                         : std::filesystem::path(model_path).stem().string();
             std::cout << "Loaded chat model '" << mid << "'\n" << plan_or->summary();
-            st = scheduler.add_model(mid, "chat", std::move(*m_or));
+            st = scheduler.add_model(mid, "chat", std::move(*m_or), std::move(*draft_or), draft_k);
             if (!st) {
                 std::cerr << st.to_string() << "\n";
                 return 1;
@@ -536,6 +588,32 @@ int main(int argc, char** argv) {
     }
 
     std::cout << plan_or->summary() << "\n" << prompt << std::flush;
+    if (!draft_model_path.empty()) {
+        auto draft_or = load_draft_model_if_requested();
+        if (!draft_or) {
+            std::cerr << "Draft model load failed: " << draft_or.status().to_string() << "\n";
+            return 1;
+        }
+        si::SpeculativeDecoder spec(model, **draft_or, draft_k);
+        auto gen_or = spec.generate(prompt_ids, max_tokens, [&](int32_t tok) {
+            if (tok != mc.eos_token_id) {
+                std::cout << model.tokenizer().decode_token(tok) << std::flush;
+            }
+        });
+        std::cout << "\n";
+        if (!gen_or) {
+            std::cerr << "Speculative generation failed: " << gen_or.status().to_string() << "\n";
+            return 1;
+        }
+        const auto& ss = spec.stats();
+        std::cerr << "\n[speculative] generated=" << ss.total_generated
+                  << " rounds=" << ss.verify_rounds
+                  << " accepted=" << ss.draft_accepted << "/" << ss.draft_proposed
+                  << " (" << std::fixed << std::setprecision(1) << (ss.acceptance_rate() * 100.0)
+                  << "%) bonus=" << ss.bonus_tokens << "\n";
+        return 0;
+    }
+
     auto gen_or = model.generate(prompt_ids, max_tokens, sampler_cfg, [&](int32_t tok) {
         if (tok != mc.eos_token_id) {
             std::cout << model.tokenizer().decode_token(tok) << std::flush;

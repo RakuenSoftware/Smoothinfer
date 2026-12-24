@@ -1,6 +1,7 @@
 #include "model/gguf.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -368,11 +369,34 @@ StatusOr<std::unique_ptr<ModelArchive>> load_gguf(const std::string& path) {
     cfg.num_experts_per_tok = get_u32(p + ".expert_used_count", 0);
     cfg.moe_intermediate_size = get_u32(p + ".expert_feed_forward_length", cfg.intermediate_size);
 
+    // Gemma / Mistral / DeepSeek MLA metadata
+    cfg.sliding_window = get_u32(p + ".attention.sliding_window", 0);
+    cfg.attn_logit_softcapping = get_f32(p + ".attn_logit_softcapping", 0.0f);
+    cfg.final_logit_softcapping = get_f32(p + ".final_logit_softcapping", 0.0f);
+    cfg.kv_lora_rank = get_u32(p + ".attention.kv_lora_rank", 0);
+    cfg.q_lora_rank = get_u32(p + ".attention.q_lora_rank", 0);
+    cfg.qk_rope_head_dim = get_u32(p + ".rope.dimension_count", 0);
+    const uint32_t val_len = get_u32(p + ".attention.value_length", 0);
+    if (p.rfind("gemma", 0) == 0) {
+        cfg.use_gelu = true;
+        if (cfg.hidden_size > 0) cfg.embedding_scale = std::sqrt(static_cast<float>(cfg.hidden_size));
+        if (p == "gemma2" && cfg.sliding_window > 0) cfg.sliding_window_pattern = 2;
+        else if ((p == "gemma3" || p == "gemma4") && cfg.sliding_window > 0) cfg.sliding_window_pattern = 6;
+    }
+
     const uint32_t key_len = get_u32(p + ".attention.key_length", 0);
     if (key_len > 0) {
         cfg.head_dim = key_len;
     } else if (cfg.num_heads > 0) {
         cfg.head_dim = cfg.hidden_size / cfg.num_heads;
+    }
+    if (cfg.is_mla()) {
+        if (cfg.qk_rope_head_dim == 0) cfg.qk_rope_head_dim = cfg.head_dim / 2;
+        cfg.qk_nope_head_dim = (cfg.head_dim > cfg.qk_rope_head_dim)
+                                   ? (cfg.head_dim - cfg.qk_rope_head_dim)
+                                   : cfg.head_dim;
+        cfg.v_head_dim = val_len > 0 ? val_len : cfg.head_dim;
+        cfg.num_kv_heads = cfg.num_heads;
     }
 
     cfg.has_qk_norm = (archive->find_tensor("blk.0.attn_q_norm.weight") != nullptr);
@@ -400,6 +424,9 @@ StatusOr<std::unique_ptr<ModelArchive>> load_gguf(const std::string& path) {
         if (auto* arr = std::get_if<std::vector<std::string>>(&it->second.v)) {
             tok.merges = *arr;
         }
+    }
+    if (auto it = meta.find("tokenizer.chat_template"); it != meta.end()) {
+        tok.chat_template = it->second.as_str();
     }
     tok.bos_id = static_cast<int32_t>(get_u32("tokenizer.ggml.bos_token_id", 1));
     tok.eos_id = static_cast<int32_t>(get_u32("tokenizer.ggml.eos_token_id", 2));

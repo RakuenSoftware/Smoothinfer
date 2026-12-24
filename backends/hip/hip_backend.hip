@@ -48,11 +48,18 @@ __global__ void k_add(const float* a, const float* b, float* y, uint32_t count) 
     if (i < count) y[i] = a[i] + b[i];
 }
 
-__global__ void k_silu_mul(const float* gate, const float* up, float* y, uint32_t count) {
+__global__ void k_silu_mul(const float* gate, const float* up, float* y, uint32_t count, uint32_t use_gelu) {
     const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < count) {
         const float g = gate[i];
-        y[i] = (g / (1.0f + expf(-g))) * up[i];
+        float act;
+        if (use_gelu) {
+            const float inner = 0.7978845608028654f * (g + 0.044715f * g * g * g);
+            act = 0.5f * g * (1.0f + tanhf(inner));
+        } else {
+            act = g / (1.0f + expf(-g));
+        }
+        y[i] = act * up[i];
     }
 }
 
@@ -67,7 +74,7 @@ __global__ void k_bias_add(const float* bias, float* y, uint32_t total, uint32_t
 }
 
 __global__ void k_rmsnorm(const float* x, const float* w, float* y,
-                          uint32_t rows, uint32_t cols, float eps) {
+                          uint32_t rows, uint32_t cols, float eps, uint32_t add_one) {
     const uint32_t row = blockIdx.x;
     if (row >= rows) return;
     __shared__ float s_sum[256];
@@ -87,7 +94,8 @@ __global__ void k_rmsnorm(const float* x, const float* w, float* y,
     }
     const float inv_rms = rsqrtf(s_sum[0] / static_cast<float>(cols) + eps);
     for (uint32_t c = tid; c < cols; c += blockDim.x) {
-        y[base + c] = x[base + c] * inv_rms * w[c];
+        const float weight = add_one ? (1.0f + w[c]) : w[c];
+        y[base + c] = x[base + c] * inv_rms * weight;
     }
 }
 
@@ -266,7 +274,7 @@ __global__ void k_gemm_quant(const float* A, const uint8_t* B, float* C,
 
 __global__ void k_embedding(const uint8_t* table, const int32_t* ids, float* out,
                             uint32_t tokens, uint32_t hidden_dim, uint32_t vocab_size,
-                            uint32_t w_dtype) {
+                            uint32_t w_dtype, float scale) {
     const uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= tokens * hidden_dim) return;
     const uint32_t t = idx / hidden_dim;
@@ -298,13 +306,14 @@ __global__ void k_embedding(const uint8_t* table, const int32_t* ids, float* out
         const int q = (j < 16u) ? (static_cast<int>(packed & 0xFu) - 8) : (static_cast<int>(packed >> 4) - 8);
         val = static_cast<float>(q) * dev_f16_to_f32(dh);
     }
-    out[idx] = val;
+    out[idx] = val * scale;
 }
 
 __global__ void k_attention(const float* Q, const float* K, const float* V, float* O,
                             uint32_t seq_q, uint32_t seq_kv, uint32_t n_heads,
                             uint32_t n_kv_heads, uint32_t head_dim, uint32_t pos_offset,
-                            float scale, uint32_t causal) {
+                            float scale, uint32_t causal, uint32_t sliding_window,
+                            float logit_softcap) {
     const uint32_t work = blockIdx.x;
     if (work >= seq_q * n_heads) return;
 
@@ -315,6 +324,7 @@ __global__ void k_attention(const float* Q, const float* K, const float* V, floa
     const uint32_t kv_h = h / (n_heads / n_kv_heads);
     const uint32_t q_base = (tq * n_heads + h) * head_dim;
     const uint32_t max_kv = causal ? min(seq_kv, pos_offset + tq + 1u) : seq_kv;
+    const uint32_t min_kv = (sliding_window > 0u && max_kv > sliding_window) ? (max_kv - sliding_window) : 0u;
 
     float q_reg[8];
     float o_acc[8];
@@ -328,7 +338,7 @@ __global__ void k_attention(const float* Q, const float* K, const float* V, floa
     float m_run = -3.402823466e+38f;
     float l_run = 0.0f;
 
-    for (uint32_t tk = 0; tk < max_kv; ++tk) {
+    for (uint32_t tk = min_kv; tk < max_kv; ++tk) {
         const uint32_t kv_base = (tk * n_kv_heads + kv_h) * head_dim;
         float partial = 0.0f;
         #pragma unroll
@@ -342,7 +352,8 @@ __global__ void k_attention(const float* Q, const float* K, const float* V, floa
             if (tid < st) s_dot[tid] += s_dot[tid + st];
             __syncthreads();
         }
-        const float score = s_dot[0] * scale;
+        float score = s_dot[0] * scale;
+        if (logit_softcap > 0.0f) score = logit_softcap * tanhf(score / logit_softcap);
         const float m_new = fmaxf(m_run, score);
         const float alpha = expf(m_run - m_new);
         const float p = expf(score - m_new);
@@ -573,7 +584,7 @@ public:
         hipLaunchKernelGGL(k_silu_mul, dim3((p.count + 255u) / 256u), dim3(256u), 0, stream_->handle(),
                            static_cast<const float*>(gate.native_handle()),
                            static_cast<const float*>(up.native_handle()),
-                           static_cast<float*>(y.native_handle()), p.count);
+                           static_cast<float*>(y.native_handle()), p.count, p.gelu ? 1u : 0u);
         return check_launch();
     }
 
@@ -602,7 +613,7 @@ public:
         hipLaunchKernelGGL(k_rmsnorm, dim3(p.rows), dim3(256u), 0, stream_->handle(),
                            static_cast<const float*>(x.native_handle()),
                            static_cast<const float*>(w.native_handle()),
-                           static_cast<float*>(y.native_handle()), p.rows, p.cols, p.eps);
+                           static_cast<float*>(y.native_handle()), p.rows, p.cols, p.eps, p.add_one ? 1u : 0u);
         return check_launch();
     }
 
@@ -664,7 +675,7 @@ public:
                            static_cast<const uint8_t*>(table.native_handle()),
                            static_cast<const int32_t*>(token_ids.native_handle()),
                            static_cast<float*>(out.native_handle()),
-                           p.tokens, p.hidden_dim, p.vocab_size, code);
+                           p.tokens, p.hidden_dim, p.vocab_size, code, p.scale);
         return check_launch();
     }
 
@@ -681,7 +692,7 @@ public:
                            static_cast<const float*>(v.native_handle()),
                            static_cast<float*>(out.native_handle()),
                            p.seq_q, p.seq_kv, p.n_heads, p.n_kv_heads, p.head_dim,
-                           p.pos_offset, scale, p.causal ? 1u : 0u);
+                           p.pos_offset, scale, p.causal ? 1u : 0u, p.sliding_window, p.logit_softcap);
         return check_launch();
     }
 

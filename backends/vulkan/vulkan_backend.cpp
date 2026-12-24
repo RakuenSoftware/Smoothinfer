@@ -294,14 +294,14 @@ public:
         // Build all 7 Milestone 0 compute pipelines.
         Status st;
         if (!(st = create_pipeline(spirv::add_spv, spirv::add_spv_words, 3, 4, pipe_add_))) return st;
-        if (!(st = create_pipeline(spirv::silu_mul_spv, spirv::silu_mul_spv_words, 3, 4, pipe_silu_mul_))) return st;
-        if (!(st = create_pipeline(spirv::rmsnorm_spv, spirv::rmsnorm_spv_words, 3, 12, pipe_rmsnorm_))) return st;
+        if (!(st = create_pipeline(spirv::silu_mul_spv, spirv::silu_mul_spv_words, 3, 8, pipe_silu_mul_))) return st;
+        if (!(st = create_pipeline(spirv::rmsnorm_spv, spirv::rmsnorm_spv_words, 3, 16, pipe_rmsnorm_))) return st;
         if (!(st = create_pipeline(spirv::softmax_spv, spirv::softmax_spv_words, 2, 8, pipe_softmax_))) return st;
         if (!(st = create_pipeline(spirv::rope_spv, spirv::rope_spv_words, 2, 24, pipe_rope_))) return st;
         if (!(st = create_pipeline(spirv::gemm_spv, spirv::gemm_spv_words, 3, 24, pipe_gemm_))) return st;
         if (!(st = create_pipeline(spirv::gemm_quant_spv, spirv::gemm_quant_spv_words, 3, 24, pipe_gemm_quant_))) return st;
-        if (!(st = create_pipeline(spirv::attention_spv, spirv::attention_spv_words, 4, 32, pipe_attention_))) return st;
-        if (!(st = create_pipeline(spirv::embedding_spv, spirv::embedding_spv_words, 3, 16, pipe_embedding_))) return st;
+        if (!(st = create_pipeline(spirv::attention_spv, spirv::attention_spv_words, 4, 40, pipe_attention_))) return st;
+        if (!(st = create_pipeline(spirv::embedding_spv, spirv::embedding_spv_words, 3, 20, pipe_embedding_))) return st;
         if (!(st = create_pipeline(spirv::scale_bias_add_spv, spirv::scale_bias_add_spv_words, 2, 16, pipe_scale_bias_add_))) return st;
 
         // Populate DeviceInfo.
@@ -621,7 +621,7 @@ public:
     Status op_silu_mul(Stream&, const Buffer& gate, const Buffer& up, Buffer& y,
                        const SiluMulParams& p) override {
         if (p.count == 0) return Status::ok();
-        struct Push { uint32_t count; } pc{p.count};
+        struct Push { uint32_t count; uint32_t use_gelu; } pc{p.count, p.gelu ? 1u : 0u};
         const uint32_t gx = (p.count + 255u) / 256u;
         return dispatch_compute(pipe_silu_mul_, {&gate, &up, &y}, &pc, sizeof(pc), gx, 1, 1);
     }
@@ -629,7 +629,8 @@ public:
     Status op_rmsnorm(Stream&, const Buffer& x, const Buffer& w, Buffer& y,
                       const RmsNormParams& p) override {
         if (p.rows == 0 || p.cols == 0) return Status::ok();
-        struct Push { uint32_t rows; uint32_t cols; float eps; } pc{p.rows, p.cols, p.eps};
+        struct Push { uint32_t rows; uint32_t cols; float eps; uint32_t add_one; } pc{
+            p.rows, p.cols, p.eps, p.add_one ? 1u : 0u};
         return dispatch_compute(pipe_rmsnorm_, {&x, &w, &y}, &pc, sizeof(pc), p.rows, 1, 1);
     }
 
@@ -719,7 +720,8 @@ public:
             uint32_t hidden_dim;
             uint32_t vocab_size;
             uint32_t weight_dtype;
-        } pc{p.tokens, p.hidden_dim, p.vocab_size, dt_code};
+            float scale;
+        } pc{p.tokens, p.hidden_dim, p.vocab_size, dt_code, p.scale};
         const uint32_t total = p.tokens * p.hidden_dim;
         const uint32_t gx = (total + 255u) / 256u;
         return dispatch_compute(pipe_embedding_, {&table, &token_ids, &out}, &pc, sizeof(pc), gx, 1, 1);
@@ -760,8 +762,10 @@ public:
             uint32_t pos_offset;
             float scale;
             uint32_t causal;
+            uint32_t sliding_window;
+            float logit_softcap;
         } pc{p.seq_q, p.seq_kv, p.n_heads, p.n_kv_heads, p.head_dim, p.pos_offset, scale,
-             p.causal ? 1u : 0u};
+             p.causal ? 1u : 0u, p.sliding_window, p.logit_softcap};
         const uint32_t gx = p.seq_q * p.n_heads;
         return dispatch_compute(pipe_attention_, {&q, &k, &v, &out}, &pc, sizeof(pc), gx, 1, 1);
     }

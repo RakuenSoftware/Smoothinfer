@@ -11,6 +11,7 @@ layout(push_constant) uniform Push {
     uint hidden_dim;
     uint vocab_size;
     uint weight_dtype;
+    float scale;
 } pc;
 
 uint read_u8(uint byte_off) {
@@ -63,5 +64,5 @@ void main() {
         int q = (j < 16u) ? (int(packed & 0xFu) - 8) : (int(packed >> 4u) - 8);
         val = float(q) * sc;
     }
-    Out[idx] = val;
+    Out[idx] = val * pc.scale;
 }

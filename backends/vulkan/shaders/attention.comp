@@ -15,6 +15,8 @@ layout(push_constant) uniform Push {
     uint pos_offset;
     float scale;
     uint causal;
+    uint sliding_window;
+    float logit_softcap;
 } pc;
 
 shared float s_dot[64];
@@ -36,6 +38,9 @@ void main() {
     if (pc.causal != 0u) {
         max_kv = min(pc.seq_kv, pc.pos_offset + tq + 1u);
     }
+    uint min_kv = (pc.sliding_window > 0u && max_kv > pc.sliding_window)
+                      ? (max_kv - pc.sliding_window)
+                      : 0u;
 
     // Supports head_dim up to 64 * 8 = 512.
     float q_reg[8];
@@ -49,7 +54,7 @@ void main() {
     float m_run = -3.402823466e+38;
     float l_run = 0.0;
 
-    for (uint tk = 0u; tk < max_kv; ++tk) {
+    for (uint tk = min_kv; tk < max_kv; ++tk) {
         uint kv_base = (tk * pc.n_kv_heads + kv_h) * pc.head_dim;
 
         float partial = 0.0;
@@ -70,6 +75,9 @@ void main() {
         }
 
         float score = s_dot[0] * pc.scale;
+        if (pc.logit_softcap > 0.0) {
+            score = pc.logit_softcap * tanh(score / pc.logit_softcap);
+        }
         float m_new = max(m_run, score);
         float alpha = exp(m_run - m_new);
         float p = exp(score - m_new);

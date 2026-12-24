@@ -1,7 +1,9 @@
 #include "core/json.h"
 
 #include <cctype>
+#include <cstdio>
 #include <cstdlib>
+#include <sstream>
 #include <string>
 
 namespace si {
@@ -230,6 +232,76 @@ private:
 StatusOr<JsonValue> parse_json(std::string_view text) {
     Parser p(text);
     return p.parse();
+}
+
+namespace {
+
+void write_escaped_json_str(std::string& out, std::string_view s) {
+    out.push_back('"');
+    for (unsigned char c : s) {
+        switch (c) {
+            case '\\': out += "\\\\"; break;
+            case '"':  out += "\\\""; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            case '\b': out += "\\b"; break;
+            case '\f': out += "\\f"; break;
+            default:
+                if (c < 0x20) {
+                    char buf[8];
+                    std::snprintf(buf, sizeof(buf), "\\u%04x", c);
+                    out += buf;
+                } else {
+                    out.push_back(static_cast<char>(c));
+                }
+                break;
+        }
+    }
+    out.push_back('"');
+}
+
+void write_json_value(std::string& out, const JsonValue& v) {
+    if (v.is_null()) {
+        out += "null";
+    } else if (v.is_bool()) {
+        out += v.as_bool() ? "true" : "false";
+    } else if (v.is_int()) {
+        out += std::to_string(v.as_int());
+    } else if (v.is_double()) {
+        std::ostringstream ss;
+        ss << v.as_double();
+        out += ss.str();
+    } else if (v.is_string()) {
+        write_escaped_json_str(out, v.as_string());
+    } else if (v.is_array()) {
+        out.push_back('[');
+        const auto& arr = v.as_array();
+        for (std::size_t i = 0; i < arr.size(); ++i) {
+            if (i > 0) out.push_back(',');
+            write_json_value(out, arr[i]);
+        }
+        out.push_back(']');
+    } else if (v.is_object()) {
+        out.push_back('{');
+        bool first = true;
+        for (const auto& [k, val] : v.as_object()) {
+            if (!first) out.push_back(',');
+            first = false;
+            write_escaped_json_str(out, k);
+            out.push_back(':');
+            write_json_value(out, val);
+        }
+        out.push_back('}');
+    }
+}
+
+} // namespace
+
+std::string stringify_json(const JsonValue& val) {
+    std::string out;
+    write_json_value(out, val);
+    return out;
 }
 
 } // namespace si

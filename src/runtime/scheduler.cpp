@@ -4,13 +4,16 @@
 
 #include "core/log.h"
 #include "core/timer.h"
+#include "runtime/speculative.h"
 
 namespace si {
 
 FleetScheduler::~FleetScheduler() { shutdown(); }
 
 Status FleetScheduler::add_model(std::string model_id, std::string role,
-                                 std::unique_ptr<TransformerModel> model) {
+                                 std::unique_ptr<TransformerModel> model,
+                                 std::unique_ptr<TransformerModel> draft_model,
+                                 uint32_t draft_k) {
     if (model_id.empty() || !model) {
         return Status::invalid_argument("FleetScheduler::add_model requires non-empty id and model");
     }
@@ -19,6 +22,8 @@ Status FleetScheduler::add_model(std::string model_id, std::string role,
     slot->id = std::move(model_id);
     slot->role = role.empty() ? "chat" : std::move(role);
     slot->model = std::move(model);
+    slot->draft_model = std::move(draft_model);
+    slot->draft_k = std::max<uint32_t>(1u, draft_k);
 
     ModelSlot* raw = slot.get();
     {
@@ -73,6 +78,7 @@ std::vector<FleetModelInfo> FleetScheduler::list_models() const {
         info.hidden_size = cfg.hidden_size;
         info.vocab_size = cfg.vocab_size;
         info.is_moe = cfg.is_moe();
+        info.has_speculative_draft = (s->draft_model != nullptr);
         info.cross_device_cuts = plan.cross_device_cuts;
         for (const Device* d : plan.active_devices) {
             info.devices.push_back(d->info().id);
@@ -80,6 +86,20 @@ std::vector<FleetModelInfo> FleetScheduler::list_models() const {
         out.push_back(std::move(info));
     }
     return out;
+}
+
+ModelTemplateInfo FleetScheduler::model_template_info(const std::string& requested_id) const {
+    ModelTemplateInfo info{};
+    ModelSlot* slot = resolve_slot(requested_id, "chat");
+    if (!slot || !slot->model) return info;
+    const auto& cfg = slot->model->config();
+    info.arch = cfg.arch;
+    info.chat_template = slot->model->chat_template();
+    if (slot->model->tokenizer().valid()) {
+        info.bos_token = slot->model->tokenizer().decode_token(cfg.bos_token_id);
+        info.eos_token = slot->model->tokenizer().decode_token(cfg.eos_token_id);
+    }
+    return info;
 }
 
 FleetScheduler::ModelSlot* FleetScheduler::resolve_slot(
@@ -177,6 +197,59 @@ StatusOr<GenerationResult> FleetScheduler::execute_generation(ModelSlot& slot,
     }
 
     Timer total_timer;
+    const uint32_t max_toks = std::max<uint32_t>(1, req.max_tokens);
+
+    // Heterogeneous speculative decoding path when slot has a draft model & greedy sampling.
+    if (slot.draft_model && req.sampler.temperature <= 0.0f) {
+        SpeculativeDecoder spec(model, *slot.draft_model, slot.draft_k);
+        GenerationResult res;
+        res.model_id = slot.id;
+        res.prompt_tokens = static_cast<uint32_t>(prompt_ids.size());
+        res.stop_reason = "length";
+        prompt_tokens_total_.fetch_add(prompt_ids.size(), std::memory_order_relaxed);
+
+        bool first_tok = true;
+        bool stopped = false;
+        auto gen_or = spec.generate(prompt_ids, max_toks, [&](int32_t tok) {
+            if (stopped) return;
+            if (first_tok) {
+                res.ttft_ms = total_timer.elapsed_ms();
+                std::lock_guard<std::mutex> lock(ttft_mu_);
+                ttft_ms_sum_ += res.ttft_ms;
+                ++ttft_ms_count_;
+                first_tok = false;
+            }
+            if (tok == cfg.eos_token_id) {
+                res.stop_reason = "stop";
+                stopped = true;
+                return;
+            }
+            const std::string piece = model.tokenizer().valid()
+                                          ? model.tokenizer().decode_token(tok)
+                                          : ("<" + std::to_string(tok) + ">");
+            res.text += piece;
+            ++res.completion_tokens;
+            generated_tokens_total_.fetch_add(1, std::memory_order_relaxed);
+            for (const auto& stop : req.stop_sequences) {
+                if (!stop.empty() && res.text.size() >= stop.size() &&
+                    res.text.compare(res.text.size() - stop.size(), stop.size(), stop) == 0) {
+                    res.text.resize(res.text.size() - stop.size());
+                    res.stop_reason = "stop_sequence";
+                    res.matched_stop_sequence = stop;
+                    stopped = true;
+                    return;
+                }
+            }
+            if (req.on_delta && !req.on_delta(piece, tok)) {
+                res.stop_reason = "cancelled";
+                stopped = true;
+            }
+        });
+        if (!gen_or) return gen_or.status();
+        res.total_ms = total_timer.elapsed_ms();
+        return res;
+    }
+
     uint32_t reused = 0;
     auto logits_or = model.forward_prefill_cached(prompt_ids, &reused);
     if (!logits_or) return logits_or.status();
@@ -202,7 +275,6 @@ StatusOr<GenerationResult> FleetScheduler::execute_generation(ModelSlot& slot,
     res.ttft_ms = ttft_ms;
     res.stop_reason = "length";
 
-    const uint32_t max_toks = std::max<uint32_t>(1, req.max_tokens);
     uint32_t pos = static_cast<uint32_t>(prompt_ids.size());
 
     for (uint32_t step = 0; step < max_toks; ++step) {

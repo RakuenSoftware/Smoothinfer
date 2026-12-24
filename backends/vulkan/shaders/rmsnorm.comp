@@ -9,6 +9,7 @@ layout(push_constant) uniform Push {
     uint rows;
     uint cols;
     float eps;
+    uint add_one;
 } pc;
 
 shared float s_sum[256];
@@ -37,6 +38,7 @@ void main() {
 
     float inv_rms = inversesqrt(s_sum[0] / float(pc.cols) + pc.eps);
     for (uint c = tid; c < pc.cols; c += 256u) {
-        Y[base + c] = X[base + c] * inv_rms * W[c];
+        float weight = (pc.add_one != 0u) ? (1.0 + W[c]) : W[c];
+        Y[base + c] = X[base + c] * inv_rms * weight;
     }
 }

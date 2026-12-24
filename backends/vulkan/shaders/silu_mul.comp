@@ -7,13 +7,20 @@ layout(set = 0, binding = 2) writeonly buffer BufY { float Y[]; };
 
 layout(push_constant) uniform Push {
     uint count;
+    uint use_gelu;
 } pc;
 
 void main() {
     uint idx = gl_GlobalInvocationID.x;
     if (idx < pc.count) {
         float g = Gate[idx];
-        float sig = 1.0 / (1.0 + exp(-g));
-        Y[idx] = (g * sig) * Up[idx];
+        float act;
+        if (pc.use_gelu != 0u) {
+            float inner = 0.7978845608028654 * (g + 0.044715 * g * g * g);
+            act = 0.5 * g * (1.0 + tanh(inner));
+        } else {
+            act = g / (1.0 + exp(-g));
+        }
+        Y[idx] = act * Up[idx];
     }
 }

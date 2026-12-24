@@ -72,5 +72,6 @@ private:
 };
 
 StatusOr<JsonValue> parse_json(std::string_view text);
+std::string stringify_json(const JsonValue& val);
 
 } // namespace si
