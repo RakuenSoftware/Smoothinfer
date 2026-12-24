@@ -188,7 +188,24 @@ int main() {
                 float md = 0.0f;
                 for (std::size_t i = 0; i < oc.size(); ++i) md = std::max(md, std::fabs(oc[i] - ov[i]));
                 SI_CHECK(md < 1e-4f);
-                std::cout << "  [native GPU quant parity OK] " << tc.name << " (max_diff=" << md << ")\n";
+                std::cout << "  [native GPU quant parity OK] " << tc.name << " gemm(max_diff=" << md << ")";
+
+                // Also verify native quantized op_embedding parity (CPU vs Vulkan)!
+                const std::vector<int32_t> tids = {0, 3, 7};
+                auto c_ids = *cpu->allocate(tids.size() * 4), c_emb = *cpu->allocate(tids.size() * K * 4);
+                auto v_ids = *vk->allocate(tids.size() * 4),  v_emb = *vk->allocate(tids.size() * K * 4);
+                SI_CHECK(cpu->copy_to_device(*c_ids, 0, tids.data(), tids.size() * 4).is_ok());
+                SI_CHECK(vk->copy_to_device(*v_ids, 0, tids.data(), tids.size() * 4).is_ok());
+                si::EmbeddingParams ep{.tokens = 3, .hidden_dim = K, .vocab_size = N, .weight_dtype = tc.dt};
+                SI_CHECK(cpu->op_embedding(cpu->default_stream(), *cb, *c_ids, *c_emb, ep).is_ok());
+                SI_CHECK(vk->op_embedding(vk->default_stream(), *vb, *v_ids, *v_emb, ep).is_ok());
+                std::vector<float> ec(tids.size() * K), ev(tids.size() * K);
+                SI_CHECK(cpu->copy_from_device(ec.data(), *c_emb, 0, ec.size() * 4).is_ok());
+                SI_CHECK(vk->copy_from_device(ev.data(), *v_emb, 0, ev.size() * 4).is_ok());
+                float emd = 0.0f;
+                for (std::size_t i = 0; i < ec.size(); ++i) emd = std::max(emd, std::fabs(ec[i] - ev[i]));
+                SI_CHECK(emd < 1e-4f);
+                std::cout << " emb(max_diff=" << emd << ")\n";
             }
         }
     }

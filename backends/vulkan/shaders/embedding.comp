@@ -5,7 +5,8 @@ layout(set = 0, binding = 0) readonly buffer BufTable { uint Table[]; };
 layout(set = 0, binding = 1) readonly buffer BufIds { int Ids[]; };
 layout(set = 0, binding = 2) writeonly buffer BufOut { float Out[]; };
 
-// weight_dtype: 0 = F32, 1 = F16, 2 = BF16, 3 = Q8_0, 4 = Q4_0
+// weight_dtype:
+// 0 = F32, 1 = F16, 2 = BF16, 3 = Q8_0, 4 = Q4_0, 5 = Q4_K, 6 = Q6_K, 7 = FP8_E4M3, 8 = MXFP4
 layout(push_constant) uniform Push {
     uint tokens;
     uint hidden_dim;
@@ -14,6 +15,11 @@ layout(push_constant) uniform Push {
     float scale;
 } pc;
 
+const float kFp4Lut[16] = float[16](
+    0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
+   -0.0,-0.5,-1.0,-1.5,-2.0,-3.0,-4.0,-6.0
+);
+
 uint read_u8(uint byte_off) {
     uint w = Table[byte_off >> 2u];
     return (w >> ((byte_off & 3u) * 8u)) & 0xFFu;
@@ -21,6 +27,27 @@ uint read_u8(uint byte_off) {
 
 uint read_u16(uint byte_off) {
     return read_u8(byte_off) | (read_u8(byte_off + 1u) << 8u);
+}
+
+float fp8_e4m3_to_f32(uint v) {
+    bool neg = (v & 0x80u) != 0u;
+    uint e = (v >> 3u) & 0x0Fu;
+    uint m = v & 0x07u;
+    float val = (e == 0u)
+        ? (float(m) * (1.0 / 512.0))
+        : ((1.0 + float(m) * 0.125) * exp2(float(int(e) - 7)));
+    return neg ? -val : val;
+}
+
+void get_scale_min_k4(uint j, uint sc_base, out uint d, out uint m) {
+    if (j < 4u) {
+        d = read_u8(sc_base + j) & 63u;
+        m = read_u8(sc_base + j + 4u) & 63u;
+    } else {
+        uint b8 = read_u8(sc_base + j + 4u);
+        d = (b8 & 0x0Fu) | ((read_u8(sc_base + j - 4u) >> 6u) << 4u);
+        m = (b8 >> 4u)   | ((read_u8(sc_base + j)      >> 6u) << 4u);
+    }
 }
 
 void main() {
@@ -63,6 +90,58 @@ void main() {
         uint packed = read_u8(boff + 2u + (j & 15u));
         int q = (j < 16u) ? (int(packed & 0xFu) - 8) : (int(packed >> 4u) - 8);
         val = float(q) * sc;
+    } else if (pc.weight_dtype == 5u) {
+        // Native Q4_K (144 bytes per 256 elements)
+        uint nb = pc.hidden_dim / 256u;
+        uint blk = d / 256u;
+        uint off = d % 256u;
+        uint boff = (utid * nb + blk) * 144u;
+        float bd = unpackHalf2x16(read_u16(boff)).x;
+        float dmin = unpackHalf2x16(read_u16(boff + 2u)).x;
+        uint sc_base = boff + 4u;
+        uint group = off / 64u;       // 0..3
+        uint in_grp = off % 64u;      // 0..63
+        uint sub = group * 2u + (in_grp >= 32u ? 1u : 0u);
+        uint sc, mn;
+        get_scale_min_k4(sub, sc_base, sc, mn);
+        uint qbyte = read_u8(boff + 16u + group * 32u + (in_grp & 31u));
+        uint q = (in_grp < 32u) ? (qbyte & 0x0Fu) : (qbyte >> 4u);
+        val = bd * float(sc) * float(q) - dmin * float(mn);
+    } else if (pc.weight_dtype == 6u) {
+        // Native Q6_K (210 bytes per 256 elements)
+        uint nb = pc.hidden_dim / 256u;
+        uint blk = d / 256u;
+        uint off = d % 256u;
+        uint boff = (utid * nb + blk) * 210u;
+        float bd = unpackHalf2x16(read_u16(boff + 208u)).x;
+        uint half_idx = off / 128u;   // 0..1
+        uint in_half = off % 128u;    // 0..127
+        uint quad = in_half / 32u;    // 0..3
+        uint l = in_half % 32u;       // 0..31
+        uint ql_base = boff + half_idx * 64u;
+        uint qh_base = boff + 128u + half_idx * 32u;
+        uint sc_base = boff + 192u + half_idx * 8u;
+        uint is = l / 16u;
+        uint ql_byte = read_u8(ql_base + ((quad & 1u) * 32u) + l);
+        uint q_lo = (quad < 2u) ? (ql_byte & 0x0Fu) : (ql_byte >> 4u);
+        uint qh_byte = read_u8(qh_base + l);
+        uint q_hi = (qh_byte >> (quad * 2u)) & 3u;
+        int q = int(q_lo | (q_hi << 4u)) - 32;
+        int sc = int(read_u8(sc_base + is + quad * 2u) << 24u) >> 24;
+        val = bd * float(sc * q);
+    } else if (pc.weight_dtype == 7u) {
+        // Native FP8 E4M3FN
+        val = fp8_e4m3_to_f32(read_u8(utid * pc.hidden_dim + d));
+    } else if (pc.weight_dtype == 8u) {
+        // Native OCP MXFP4 (17 bytes per 32 elements)
+        uint nb = pc.hidden_dim / 32u;
+        uint blk = d / 32u;
+        uint j = d % 32u;
+        uint boff = (utid * nb + blk) * 17u;
+        float sc = uintBitsToFloat(read_u8(boff) << 23u);
+        uint pk = read_u8(boff + 1u + (j >> 1u));
+        uint nib = ((j & 1u) == 0u) ? (pk & 0x0Fu) : (pk >> 4u);
+        val = kFp4Lut[nib] * sc;
     }
     Out[idx] = val * pc.scale;
 }
