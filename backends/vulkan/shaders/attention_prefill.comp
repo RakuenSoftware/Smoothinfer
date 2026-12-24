@@ -1,0 +1,222 @@
+#version 450
+// FlashAttention-2 Tiled Prefill (Br=4 query rows per WG x Bc=8 KV tokens in shared memory):
+// Cuts KV DRAM reads by 4x during prefill while supporting F32/F16/I8/I4R/I6R KV caches!
+// Grid: ((seq_q + 3) / 4, n_heads, 1), local_size = (32, 4, 1) (1 Wave32 per query token).
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer BufQ { float Q[]; };
+layout(set = 0, binding = 1) readonly buffer BufK { uint K[]; };
+layout(set = 0, binding = 2) readonly buffer BufV { uint V[]; };
+layout(set = 0, binding = 3) writeonly buffer BufO { float O[]; };
+
+layout(push_constant) uniform Push {
+    uint seq_q;
+    uint seq_kv;
+    uint n_heads;
+    uint n_kv_heads;
+    uint head_dim;
+    uint pos_offset;
+    float scale;
+    uint causal;
+    uint sliding_window;
+    float logit_softcap;
+    uint kv_dtype;
+} pc;
+
+const uint kSigns[16] = uint[16](
+    0xa80e5d37u, 0xa09eeca0u, 0x74da0220u, 0x1e739660u,
+    0x63a4ec35u, 0x42061f18u, 0x392919a2u, 0xb850ed2eu,
+    0x9d1c3a5bu, 0x2f48e163u, 0xc7a904d2u, 0x518b6e0fu,
+    0xe432d987u, 0x7b6510acu, 0x0c9fa374u, 0xd8534be1u
+);
+
+// 16 KiB shared KV tiles (Bc=8, head_dim<=256) + 4 KiB per-query FWHT scratch + 512B reductions.
+shared float s_K[8][256];
+shared float s_V[8][256];
+shared float s_qrot[4][256];
+shared float s_dot[4][32];
+
+bool sign_bit(uint d) { return ((kSigns[(d >> 5u) & 15u] >> (d & 31u)) & 1u) != 0u; }
+bool is_pow2(uint n) { return n >= 2u && (n & (n - 1u)) == 0u; }
+
+void fwht_row(uint ly, uint lane, uint n) {
+    for (uint stride = 1u; stride < n; stride <<= 1u) {
+        barrier();
+        uint pairs = n >> 1u;
+        for (uint p = lane; p < pairs; p += 32u) {
+            uint block = p / stride;
+            uint j = p % stride;
+            uint i0 = block * (stride << 1u) + j;
+            uint i1 = i0 + stride;
+            float a = s_qrot[ly][i0], b = s_qrot[ly][i1];
+            s_qrot[ly][i0] = a + b;
+            s_qrot[ly][i1] = a - b;
+        }
+    }
+    barrier();
+}
+
+uint kv_head_words(uint dt, uint hd) {
+    if (dt == 0u) return hd;
+    if (dt == 1u) return hd >> 1u;
+    if (dt == 2u) return 1u + ((hd + 3u) >> 2u);
+    uint lo_w = (((hd + 1u) >> 1u) + 3u) >> 2u;
+    if (dt == 3u) return 1u + lo_w;
+    uint hi_w = (((hd + 3u) >> 2u) + 3u) >> 2u;
+    return 1u + lo_w + hi_w;
+}
+
+float load_k_elem(uint base_w, uint d, float sc) {
+    if (pc.kv_dtype == 0u) return uintBitsToFloat(K[base_w + d]);
+    if (pc.kv_dtype == 1u) {
+        vec2 h2 = unpackHalf2x16(K[base_w + (d >> 1u)]);
+        return ((d & 1u) == 0u) ? h2.x : h2.y;
+    }
+    if (pc.kv_dtype == 2u) {
+        return float(bitfieldExtract(int(K[base_w + 1u + (d >> 2u)]), int((d & 3u) * 8u), 8)) * sc;
+    }
+    uint lo4 = (K[base_w + 1u + (d >> 3u)] >> ((d & 7u) * 4u)) & 0x0Fu;
+    if (pc.kv_dtype == 3u) return (float(lo4) - 7.5) * sc;
+    uint lo_w = (((pc.head_dim + 1u) >> 1u) + 3u) >> 2u;
+    uint hi2 = (K[base_w + 1u + lo_w + (d >> 4u)] >> ((d & 15u) * 2u)) & 0x03u;
+    return (float(lo4 | (hi2 << 4u)) - 31.5) * sc;
+}
+
+float load_v_elem(uint base_w, uint d, float sc) {
+    if (pc.kv_dtype == 0u) return uintBitsToFloat(V[base_w + d]);
+    if (pc.kv_dtype == 1u) {
+        vec2 h2 = unpackHalf2x16(V[base_w + (d >> 1u)]);
+        return ((d & 1u) == 0u) ? h2.x : h2.y;
+    }
+    if (pc.kv_dtype == 2u) {
+        return float(bitfieldExtract(int(V[base_w + 1u + (d >> 2u)]), int((d & 3u) * 8u), 8)) * sc;
+    }
+    uint lo4 = (V[base_w + 1u + (d >> 3u)] >> ((d & 7u) * 4u)) & 0x0Fu;
+    if (pc.kv_dtype == 3u) return (float(lo4) - 7.5) * sc;
+    uint lo_w = (((pc.head_dim + 1u) >> 1u) + 3u) >> 2u;
+    uint hi2 = (V[base_w + 1u + lo_w + (d >> 4u)] >> ((d & 15u) * 2u)) & 0x03u;
+    return (float(lo4 | (hi2 << 4u)) - 31.5) * sc;
+}
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;  // 0..31
+    uint ly   = gl_LocalInvocationID.y;  // 0..3
+    uint tid  = ly * 32u + lane;         // 0..127
+    uint q0   = gl_WorkGroupID.x * 4u;
+    uint h    = gl_WorkGroupID.y;
+    if (q0 >= pc.seq_q || h >= pc.n_heads) return;
+
+    uint tq = q0 + ly;
+    bool q_valid = (tq < pc.seq_q);
+    uint kv_h = h / (pc.n_heads / pc.n_kv_heads);
+    uint q_base = (tq * pc.n_heads + h) * pc.head_dim;
+
+    bool is_rot = (pc.kv_dtype == 3u || pc.kv_dtype == 4u) && is_pow2(pc.head_dim);
+    float q_reg[8];
+    float o_acc[8];
+    for (uint s = 0u; s < 8u; ++s) o_acc[s] = 0.0;
+
+    if (is_rot) {
+        for (uint s = 0u; s < 8u; ++s) {
+            uint d = lane + s * 32u;
+            if (d < pc.head_dim) {
+                float qv = q_valid ? Q[q_base + d] : 0.0;
+                s_qrot[ly][d] = sign_bit(d) ? -qv : qv;
+            }
+        }
+        fwht_row(ly, lane, pc.head_dim);
+        float inv_sq = inversesqrt(float(pc.head_dim));
+        for (uint s = 0u; s < 8u; ++s) {
+            uint d = lane + s * 32u;
+            q_reg[s] = (q_valid && d < pc.head_dim) ? (s_qrot[ly][d] * inv_sq) : 0.0;
+        }
+    } else {
+        for (uint s = 0u; s < 8u; ++s) {
+            uint d = lane + s * 32u;
+            q_reg[s] = (q_valid && d < pc.head_dim) ? Q[q_base + d] : 0.0;
+        }
+    }
+
+    uint q_last = min(pc.seq_q - 1u, q0 + 3u);
+    uint wg_max_kv = (pc.causal != 0u) ? min(pc.seq_kv, pc.pos_offset + q_last + 1u) : pc.seq_kv;
+    uint my_max_kv = (pc.causal != 0u) ? min(pc.seq_kv, pc.pos_offset + tq + 1u) : pc.seq_kv;
+    uint my_min_kv = (pc.sliding_window > 0u && my_max_kv > pc.sliding_window)
+                         ? (my_max_kv - pc.sliding_window) : 0u;
+    uint wg_min_kv = (pc.sliding_window > 0u && (pc.causal != 0u ? min(pc.seq_kv, pc.pos_offset + q0 + 1u) : pc.seq_kv) > pc.sliding_window)
+                         ? ((pc.causal != 0u ? min(pc.seq_kv, pc.pos_offset + q0 + 1u) : pc.seq_kv) - pc.sliding_window) : 0u;
+
+    uint h_words = kv_head_words(pc.kv_dtype, pc.head_dim);
+    float m_run = -3.402823466e+38;
+    float l_run = 0.0;
+
+    for (uint t0 = wg_min_kv; t0 < wg_max_kv; t0 += 8u) {
+        uint tile_n = min(8u, wg_max_kv - t0);
+        // Cooperatively dequantize tile_n KV heads into shared memory ONCE for all 4 query rows!
+        uint total_elems = tile_n * pc.head_dim;
+        for (uint idx = tid; idx < total_elems; idx += 128u) {
+            uint kt = idx / pc.head_dim;
+            uint d  = idx % pc.head_dim;
+            uint kv_base_w = ((t0 + kt) * pc.n_kv_heads + kv_h) * h_words;
+            float k_sc = (pc.kv_dtype >= 2u) ? uintBitsToFloat(K[kv_base_w]) : 1.0;
+            float v_sc = (pc.kv_dtype >= 2u) ? uintBitsToFloat(V[kv_base_w]) : 1.0;
+            s_K[kt][d] = load_k_elem(kv_base_w, d, k_sc);
+            s_V[kt][d] = load_v_elem(kv_base_w, d, v_sc);
+        }
+        barrier();
+
+        for (uint kt = 0u; kt < tile_n; ++kt) {
+            uint tk = t0 + kt;
+            float partial = 0.0;
+            if (q_valid && tk >= my_min_kv && tk < my_max_kv) {
+                for (uint s = 0u; s < 8u; ++s) {
+                    uint d = lane + s * 32u;
+                    if (d < pc.head_dim) partial = fma(q_reg[s], s_K[kt][d], partial);
+                }
+            }
+            s_dot[ly][lane] = partial;
+            barrier();
+            for (uint st = 16u; st > 0u; st >>= 1u) {
+                if (lane < st) s_dot[ly][lane] += s_dot[ly][lane + st];
+                barrier();
+            }
+            if (q_valid && tk >= my_min_kv && tk < my_max_kv) {
+                float score = s_dot[ly][0] * pc.scale;
+                if (pc.logit_softcap > 0.0) score = pc.logit_softcap * tanh(score / pc.logit_softcap);
+                float m_new = max(m_run, score);
+                float alpha = exp(m_run - m_new);
+                float p = exp(score - m_new);
+                l_run = l_run * alpha + p;
+                for (uint s = 0u; s < 8u; ++s) {
+                    uint d = lane + s * 32u;
+                    if (d < pc.head_dim) o_acc[s] = fma(o_acc[s], alpha, p * s_V[kt][d]);
+                }
+                m_run = m_new;
+            }
+            barrier();
+        }
+    }
+
+    float inv_l = (l_run > 0.0) ? (1.0 / l_run) : 0.0;
+    if (is_rot) {
+        for (uint s = 0u; s < 8u; ++s) {
+            uint d = lane + s * 32u;
+            if (d < pc.head_dim) s_qrot[ly][d] = q_valid ? (o_acc[s] * inv_l) : 0.0;
+        }
+        fwht_row(ly, lane, pc.head_dim);
+        float inv_sq = inversesqrt(float(pc.head_dim));
+        if (q_valid) {
+            for (uint s = 0u; s < 8u; ++s) {
+                uint d = lane + s * 32u;
+                if (d < pc.head_dim) {
+                    float ov = s_qrot[ly][d] * inv_sq;
+                    O[q_base + d] = sign_bit(d) ? -ov : ov;
+                }
+            }
+        }
+    } else if (q_valid) {
+        for (uint s = 0u; s < 8u; ++s) {
+            uint d = lane + s * 32u;
+            if (d < pc.head_dim) O[q_base + d] = o_acc[s] * inv_l;
+        }
+    }
+}

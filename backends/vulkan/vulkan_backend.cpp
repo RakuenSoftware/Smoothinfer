@@ -19,12 +19,14 @@
 
 // Embedded SPIR-V shaders generated at build time by glslc + EmbedSpirv.cmake.
 #include "add_spv.hpp"
+#include "attention_prefill_spv.hpp"
 #include "attention_reduce_spv.hpp"
 #include "attention_splitk_spv.hpp"
 #include "attention_spv.hpp"
 #include "embedding_spv.hpp"
 #include "gemm_quant_spv.hpp"
 #include "gemm_spv.hpp"
+#include "kv_store_spv.hpp"
 #include "qk_norm_rope_spv.hpp"
 #include "rmsnorm_spv.hpp"
 #include "rope_spv.hpp"
@@ -171,8 +173,10 @@ public:
             destroy_pipeline(pipe_gemm_);
             destroy_pipeline(pipe_gemm_quant_);
             destroy_pipeline(pipe_attention_);
+            destroy_pipeline(pipe_attention_prefill_);
             destroy_pipeline(pipe_attention_splitk_);
             destroy_pipeline(pipe_attention_reduce_);
+            destroy_pipeline(pipe_kv_store_);
             destroy_pipeline(pipe_qk_norm_rope_);
             destroy_pipeline(pipe_embedding_);
             destroy_pipeline(pipe_scale_bias_add_);
@@ -315,8 +319,10 @@ public:
         if (!(st = create_pipeline(spirv::gemm_spv, spirv::gemm_spv_words, 3, 24, pipe_gemm_))) return st;
         if (!(st = create_pipeline(spirv::gemm_quant_spv, spirv::gemm_quant_spv_words, 3, 24, pipe_gemm_quant_))) return st;
         if (!(st = create_pipeline(spirv::attention_spv, spirv::attention_spv_words, 4, 44, pipe_attention_))) return st;
+        if (!(st = create_pipeline(spirv::attention_prefill_spv, spirv::attention_prefill_spv_words, 4, 44, pipe_attention_prefill_))) return st;
         if (!(st = create_pipeline(spirv::attention_splitk_spv, spirv::attention_splitk_spv_words, 5, 36, pipe_attention_splitk_))) return st;
         if (!(st = create_pipeline(spirv::attention_reduce_spv, spirv::attention_reduce_spv_words, 3, 16, pipe_attention_reduce_))) return st;
+        if (!(st = create_pipeline(spirv::kv_store_spv, spirv::kv_store_spv_words, 4, 20, pipe_kv_store_))) return st;
         if (!(st = create_pipeline(spirv::qk_norm_rope_spv, spirv::qk_norm_rope_spv_words, 4, 32, pipe_qk_norm_rope_))) return st;
         if (!(st = create_pipeline(spirv::embedding_spv, spirv::embedding_spv_words, 3, 20, pipe_embedding_))) return st;
         if (!(st = create_pipeline(spirv::scale_bias_add_spv, spirv::scale_bias_add_spv_words, 2, 16, pipe_scale_bias_add_))) return st;
@@ -858,6 +864,23 @@ public:
                                 p.tokens, p.n_q_heads + p.n_kv_heads, 1);
     }
 
+    Status op_kv_store(Stream&, const Buffer& k_src, const Buffer& v_src,
+                       Buffer& k_dst, Buffer& v_dst, const KvStoreParams& p) override {
+        if (p.seq_q == 0 || p.n_kv_heads == 0 || p.head_dim == 0) return Status::ok();
+        if (p.head_dim > 512) {
+            return Status::invalid_argument("vulkan op_kv_store supports head_dim <= 512");
+        }
+        struct Push {
+            uint32_t seq_q;
+            uint32_t n_kv_heads;
+            uint32_t head_dim;
+            uint32_t dst_pos_offset;
+            uint32_t kv_dtype;
+        } pc{p.seq_q, p.n_kv_heads, p.head_dim, p.dst_pos_offset, static_cast<uint32_t>(p.kv_dtype)};
+        return dispatch_compute(pipe_kv_store_, {&k_src, &v_src, &k_dst, &v_dst},
+                                &pc, sizeof(pc), p.seq_q * p.n_kv_heads, 2, 1);
+    }
+
     Status op_attention(Stream&, const Buffer& q, const Buffer& k, const Buffer& v,
                         Buffer& out, const AttentionParams& p) override {
         if (p.seq_q == 0 || p.seq_kv == 0 || p.n_heads == 0 || p.n_kv_heads == 0 || p.head_dim == 0) {
@@ -915,6 +938,11 @@ public:
             uint32_t kv_dtype;
         } pc{p.seq_q, p.seq_kv, p.n_heads, p.n_kv_heads, p.head_dim, p.pos_offset, scale,
              p.causal ? 1u : 0u, p.sliding_window, p.logit_softcap, kv_dt};
+        // FlashAttention-2 tiled prefill (Br=4 x Bc=8 shared KV tiles) for multi-token prefill.
+        if (p.seq_q >= 8u && p.head_dim <= 256u) {
+            const uint32_t gx = (p.seq_q + 3u) / 4u;
+            return dispatch_compute(pipe_attention_prefill_, {&q, &k, &v, &out}, &pc, sizeof(pc), gx, p.n_heads, 1);
+        }
         const uint32_t gx = p.seq_q * p.n_heads;
         return dispatch_compute(pipe_attention_, {&q, &k, &v, &out}, &pc, sizeof(pc), gx, 1, 1);
     }
@@ -1232,8 +1260,10 @@ private:
     PipelineBundle pipe_gemm_{};
     PipelineBundle pipe_gemm_quant_{};
     PipelineBundle pipe_attention_{};
+    PipelineBundle pipe_attention_prefill_{};
     PipelineBundle pipe_attention_splitk_{};
     PipelineBundle pipe_attention_reduce_{};
+    PipelineBundle pipe_kv_store_{};
     PipelineBundle pipe_qk_norm_rope_{};
     PipelineBundle pipe_embedding_{};
     PipelineBundle pipe_scale_bias_add_{};

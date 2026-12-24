@@ -61,7 +61,10 @@ uint kv_head_words(uint dt, uint hd) {
     if (dt == 0u) return hd;
     if (dt == 1u) return hd >> 1u;
     if (dt == 2u) return 1u + ((hd + 3u) >> 2u);
-    return 1u + (((hd + 1u) >> 1u) + 3u) / 4u;
+    uint lo_w = (((hd + 1u) >> 1u) + 3u) >> 2u;
+    if (dt == 3u) return 1u + lo_w;
+    uint hi_w = (((hd + 3u) >> 2u) + 3u) >> 2u;
+    return 1u + lo_w + hi_w;
 }
 
 float load_k_elem(uint base_w, uint d, float sc) {
@@ -75,7 +78,10 @@ float load_k_elem(uint base_w, uint d, float sc) {
         return float(q) * sc;
     }
     uint nib = (K[base_w + 1u + (d >> 3u)] >> ((d & 7u) * 4u)) & 0x0Fu;
-    return (float(nib) - 7.5) * sc;
+    if (pc.kv_dtype == 3u) return (float(nib) - 7.5) * sc;
+    uint lo_w = (((pc.head_dim + 1u) >> 1u) + 3u) >> 2u;
+    uint hi2 = (K[base_w + 1u + lo_w + (d >> 4u)] >> ((d & 15u) * 2u)) & 0x03u;
+    return (float(nib | (hi2 << 4u)) - 31.5) * sc;
 }
 
 float load_v_elem(uint base_w, uint d, float sc) {
@@ -89,7 +95,10 @@ float load_v_elem(uint base_w, uint d, float sc) {
         return float(q) * sc;
     }
     uint nib = (V[base_w + 1u + (d >> 3u)] >> ((d & 7u) * 4u)) & 0x0Fu;
-    return (float(nib) - 7.5) * sc;
+    if (pc.kv_dtype == 3u) return (float(nib) - 7.5) * sc;
+    uint lo_w = (((pc.head_dim + 1u) >> 1u) + 3u) >> 2u;
+    uint hi2 = (V[base_w + 1u + lo_w + (d >> 4u)] >> ((d & 15u) * 2u)) & 0x03u;
+    return (float(nib | (hi2 << 4u)) - 31.5) * sc;
 }
 
 void main() {
@@ -115,7 +124,7 @@ void main() {
 
     float q_reg[8];
     float o_acc[8];
-    if (pc.kv_dtype == 3u && is_pow2(pc.head_dim)) {
+    if ((pc.kv_dtype == 3u || pc.kv_dtype == 4u) && is_pow2(pc.head_dim)) {
         for (uint s = 0u; s < 8u; ++s) {
             uint d = tid + s * 64u;
             if (d < pc.head_dim) {
@@ -182,7 +191,7 @@ void main() {
     }
 
     float inv_l = (l_run > 0.0) ? (1.0 / l_run) : 0.0;
-    if (pc.kv_dtype == 3u && is_pow2(pc.head_dim)) {
+    if ((pc.kv_dtype == 3u || pc.kv_dtype == 4u) && is_pow2(pc.head_dim)) {
         for (uint s = 0u; s < 8u; ++s) {
             uint d = tid + s * 64u;
             if (d < pc.head_dim) s_vec[d] = o_acc[s] * inv_l;

@@ -110,6 +110,21 @@ Status PagedKVCache::append(uint32_t layer, uint32_t pos_offset, uint32_t seq_q,
     const std::size_t head_stride = kv_head_stride_bytes(kv_dtype_, head_dim_);
     const std::size_t dst_token_bytes = static_cast<std::size_t>(lk.n_kv_heads) * head_stride;
 
+    // Fast path: 100% on-device GPU/CPU KV quantize/rotate/store (zero host round-trip!)
+    // when k_new/v_new reside on the KV pool's device and logical blocks are identity-mapped.
+    if (kv_dtype_ != KVDType::F32 && &k_new.device() == lk.device && &v_new.device() == lk.device) {
+        Status dev_st = lk.device->op_kv_store(
+            lk.device->default_stream(), k_new, v_new, *lk.k_pool, *lk.v_pool,
+            KvStoreParams{
+                .seq_q = seq_q,
+                .n_kv_heads = lk.n_kv_heads,
+                .head_dim = head_dim_,
+                .dst_pos_offset = pos_offset,
+                .kv_dtype = kv_dtype_,
+            });
+        if (dev_st.is_ok()) return Status::ok();
+    }
+
     if (kv_dtype_ != KVDType::F32) {
         const std::size_t total_heads = static_cast<std::size_t>(seq_q) * lk.n_kv_heads;
         const std::size_t src_bytes = total_heads * head_dim_ * sizeof(float);

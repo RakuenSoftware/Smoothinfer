@@ -146,11 +146,13 @@ inline constexpr std::size_t dtype_nbytes(DType dt, std::size_t numel) noexcept 
 //   F16: IEEE float16 (2.0x savings)
 //   I8:  per-head symmetric int8 with float scale (4 + aligned(head_dim) bytes, ~3.9x savings)
 //   I4R: FWHT-rotated 4-bit per-head with MSE-optimal scale (4 + aligned(head_dim/2) bytes, ~7.5x savings)
+//   I6R: FWHT-rotated 6-bit per-head with MSE-optimal scale (4 + aligned(hd/2) + aligned(hd/4), ~5.1x savings)
 enum class KVDType : uint32_t {
     F32 = 0,
     F16 = 1,
     I8  = 2,
     I4R = 3,
+    I6R = 4,
 };
 
 inline constexpr const char* kv_dtype_name(KVDType dt) noexcept {
@@ -159,6 +161,7 @@ inline constexpr const char* kv_dtype_name(KVDType dt) noexcept {
         case KVDType::F16: return "f16";
         case KVDType::I8:  return "i8";
         case KVDType::I4R: return "i4r";
+        case KVDType::I6R: return "i6r";
     }
     return "unknown";
 }
@@ -169,6 +172,11 @@ inline constexpr std::size_t kv_head_stride_bytes(KVDType dt, uint32_t head_dim)
         case KVDType::F16: return static_cast<std::size_t>(head_dim) * 2u;
         case KVDType::I8:  return 4u + ((static_cast<std::size_t>(head_dim) + 3u) & ~std::size_t(3u));
         case KVDType::I4R: return 4u + ((((static_cast<std::size_t>(head_dim) + 1u) / 2u) + 3u) & ~std::size_t(3u));
+        case KVDType::I6R: {
+            const std::size_t lo = ((((static_cast<std::size_t>(head_dim) + 1u) / 2u) + 3u) & ~std::size_t(3u));
+            const std::size_t hi = ((((static_cast<std::size_t>(head_dim) + 3u) / 4u) + 3u) & ~std::size_t(3u));
+            return 4u + lo + hi;
+        }
     }
     return static_cast<std::size_t>(head_dim) * 4u;
 }

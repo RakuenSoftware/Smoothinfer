@@ -9,6 +9,7 @@
 #include <string>
 
 #include "cpu/cpu_kernels.h"
+#include "runtime/kv_quant.h"
 
 namespace si {
 
@@ -254,6 +255,20 @@ public:
                               q_norm_w ? static_cast<const float*>(q_norm_w->host_ptr()) : nullptr,
                               k_norm_w ? static_cast<const float*>(k_norm_w->host_ptr()) : nullptr,
                               p);
+        return Status::ok();
+    }
+
+    Status op_kv_store(Stream&, const Buffer& k_src, const Buffer& v_src,
+                       Buffer& k_dst, Buffer& v_dst, const KvStoreParams& p) override {
+        if (p.seq_q == 0 || p.n_kv_heads == 0 || p.head_dim == 0) return Status::ok();
+        const std::size_t head_stride = kv_head_stride_bytes(p.kv_dtype, p.head_dim);
+        const std::size_t tok_stride = static_cast<std::size_t>(p.n_kv_heads) * head_stride;
+        const std::size_t dst_off = static_cast<std::size_t>(p.dst_pos_offset) * tok_stride;
+        const uint32_t total_heads = p.seq_q * p.n_kv_heads;
+        kv_encode_heads(p.kv_dtype, static_cast<const float*>(k_src.host_ptr()),
+                        static_cast<uint8_t*>(k_dst.host_ptr()) + dst_off, total_heads, p.head_dim);
+        kv_encode_heads(p.kv_dtype, static_cast<const float*>(v_src.host_ptr()),
+                        static_cast<uint8_t*>(v_dst.host_ptr()) + dst_off, total_heads, p.head_dim);
         return Status::ok();
     }
 
