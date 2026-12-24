@@ -11,12 +11,19 @@
 #include <stdint.h>
 #include <string.h>
 
-#if defined(__HIPCC__) || defined(__CUDACC__)
-#  define RAD_GG_HD __host__ __device__ __forceinline__
-#  define RAD_GG_D  __device__ __forceinline__
-#else
-#  define RAD_GG_HD static inline
-#  define RAD_GG_D  static inline
+#ifndef RAD_GG_HD
+#  if defined(__HIPCC__) || defined(__CUDACC__)
+#    define RAD_GG_HD __host__ __device__ __forceinline__
+#  else
+#    define RAD_GG_HD static inline
+#  endif
+#endif
+#ifndef RAD_GG_D
+#  if defined(__HIPCC__) || defined(__CUDACC__)
+#    define RAD_GG_D  __device__ __forceinline__
+#  else
+#    define RAD_GG_D  static inline
+#  endif
 #endif
 
 enum RadGgmlType : int {
