@@ -22,6 +22,9 @@ TransferPath TransferEngine::select_path(const Device& src, const Device& dst) n
         }
         return TransferPath::ZeroCopyUnified;
     }
+    if (dst.can_access_peer(src)) {
+        return TransferPath::PeerToPeer;
+    }
     return TransferPath::PinnedHostStaged;
 }
 
@@ -32,6 +35,12 @@ Status TransferEngine::copy(Device& src_dev, const Buffer& src, std::size_t src_
         return Status::invalid_argument("TransferEngine::copy range exceeds buffer size");
     }
     if (bytes == 0) return Status::ok();
+
+    // Direct same-vendor peer-to-peer DMA when supported (e.g. multi-CUDA or multi-HIP).
+    if (&src_dev != &dst_dev && dst_dev.can_access_peer(src_dev)) {
+        Status p2p_st = dst_dev.copy_from_peer(dst, dst_offset, src, src_offset, bytes);
+        if (p2p_st) return p2p_st;
+    }
 
     // Fast path: both buffers are directly host-mapped (unified memory / pinned / CPU).
     if (src.host_ptr() && dst.host_ptr()) {

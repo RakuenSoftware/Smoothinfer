@@ -17,6 +17,10 @@ set_property(CACHE SI_WITH_VULKAN PROPERTY STRINGS ON OFF AUTO)
 set(SI_WITH_XDNA "AUTO" CACHE STRING "ON | OFF | AUTO -- build AMD XDNA NPU backend plugin")
 set_property(CACHE SI_WITH_XDNA PROPERTY STRINGS ON OFF AUTO)
 
+set(SI_WITH_CUDA "AUTO" CACHE STRING "ON | OFF | AUTO -- build NVIDIA CUDA backend plugin")
+set_property(CACHE SI_WITH_CUDA PROPERTY STRINGS ON OFF AUTO)
+set(SI_CUDA_ARCHITECTURES "" CACHE STRING "Semicolon-separated CUDA SM architectures (e.g. 75;80;86;89;90;120)")
+
 option(SI_BUILD_TESTS "Build the Smoothinfer test suite" ON)
 option(SI_ASAN "Build with AddressSanitizer + UndefinedBehaviorSanitizer" OFF)
 
@@ -46,6 +50,7 @@ add_library(smoothinfer_core STATIC
   src/hal/registry.cpp
   src/hal/probe.cpp
   src/comm/transfer.cpp
+  src/comm/comm_group.cpp
   src/model/quant.cpp
   src/model/mmap_file.cpp
   src/model/gguf.cpp
@@ -139,6 +144,27 @@ endif()
 if(SI_HAVE_XDNA)
   message(STATUS "Smoothinfer: Building AMD XDNA NPU backend plugin")
   add_subdirectory(backends/xdna)
+endif()
+
+# ---------------------------------------------------------------------------
+# Optional Backend Plugin: NVIDIA CUDA (libsi_cuda.so)
+# ---------------------------------------------------------------------------
+set(SI_HAVE_CUDA FALSE)
+if(NOT SI_WITH_CUDA STREQUAL "OFF")
+  find_package(CUDAToolkit QUIET)
+  find_program(NVCC_EXECUTABLE nvcc)
+  if(CUDAToolkit_FOUND AND NVCC_EXECUTABLE)
+    set(SI_HAVE_CUDA TRUE)
+  elseif(SI_WITH_CUDA STREQUAL "ON")
+    message(FATAL_ERROR "SI_WITH_CUDA=ON requested, but CUDAToolkit (${CUDAToolkit_FOUND}) or nvcc (${NVCC_EXECUTABLE}) not found")
+  else()
+    message(STATUS "Smoothinfer: NVIDIA CUDA backend disabled (CUDAToolkit_FOUND=${CUDAToolkit_FOUND}, nvcc=${NVCC_EXECUTABLE})")
+  endif()
+endif()
+
+if(SI_HAVE_CUDA)
+  message(STATUS "Smoothinfer: Building NVIDIA CUDA backend plugin (nvcc: ${NVCC_EXECUTABLE})")
+  add_subdirectory(backends/cuda)
 endif()
 
 # ---------------------------------------------------------------------------

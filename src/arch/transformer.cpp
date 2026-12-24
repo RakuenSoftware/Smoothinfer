@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <future>
 #include <limits>
 #include <numeric>
 #include <string>
@@ -129,6 +130,54 @@ StatusOr<WeightBuf> upload_tensor(Device& dev, const WeightTensor& wt, bool forc
     return upload_raw_slice(dev, wt.dtype, wt.data, rows, cols, force_f32);
 }
 
+// Slices rows [row_start .. row_start + row_count) from a 2D [total_rows, cols] tensor.
+StatusOr<WeightBuf> upload_row_slice(Device& dev, const WeightTensor& wt,
+                                     uint64_t row_start, uint64_t row_count, bool force_f32) {
+    const uint64_t cols = (wt.shape.size() >= 2) ? static_cast<uint64_t>(wt.shape.back()) : 1;
+    const std::size_t row_bytes = dtype_nbytes(wt.dtype, static_cast<std::size_t>(cols));
+    const auto* base = static_cast<const uint8_t*>(wt.data) + row_start * row_bytes;
+    return upload_raw_slice(dev, wt.dtype, base, row_count, cols, force_f32);
+}
+
+// Slices columns [col_start .. col_start + col_count) from a 2D [rows, total_cols] tensor.
+StatusOr<WeightBuf> upload_col_slice(Device& dev, const WeightTensor& wt,
+                                     uint64_t col_start, uint64_t col_count) {
+    const uint64_t rows = (wt.shape.size() >= 2) ? static_cast<uint64_t>(wt.shape[0]) : 1;
+    const uint64_t total_cols = (wt.shape.size() >= 2) ? static_cast<uint64_t>(wt.shape[1])
+                                                       : static_cast<uint64_t>(wt.shape[0]);
+    const std::size_t blk_el = dtype_block_elements(wt.dtype);
+    const std::size_t blk_sz = dtype_block_bytes(wt.dtype);
+
+    // Zero-dequant raw packed slice when column boundaries align to quantization block size!
+    if ((col_start % blk_el) == 0 && (col_count % blk_el) == 0) {
+        const std::size_t src_row_bytes = dtype_nbytes(wt.dtype, static_cast<std::size_t>(total_cols));
+        const std::size_t dst_row_bytes = dtype_nbytes(wt.dtype, static_cast<std::size_t>(col_count));
+        const std::size_t col_byte_off = (col_start / blk_el) * blk_sz;
+        std::vector<uint8_t> packed(static_cast<std::size_t>(rows) * dst_row_bytes);
+        const auto* src_bytes = static_cast<const uint8_t*>(wt.data);
+        for (uint64_t r = 0; r < rows; ++r) {
+            std::memcpy(packed.data() + r * dst_row_bytes,
+                        src_bytes + r * src_row_bytes + col_byte_off, dst_row_bytes);
+        }
+        return upload_raw_slice(dev, wt.dtype, packed.data(), rows, col_count, false);
+    }
+
+    // Sub-block fallback: dequantize each row and extract exact [col_start..col_start+col_count).
+    const std::size_t src_row_bytes = dtype_nbytes(wt.dtype, static_cast<std::size_t>(total_cols));
+    const auto* src_bytes = static_cast<const uint8_t*>(wt.data);
+    std::vector<float> full_row(static_cast<std::size_t>(total_cols));
+    std::vector<float> sliced(static_cast<std::size_t>(rows * col_count));
+    for (uint64_t r = 0; r < rows; ++r) {
+        if (!dequantize_row(wt.dtype, src_bytes + r * src_row_bytes,
+                            full_row.data(), static_cast<uint32_t>(total_cols))) {
+            return Status::unimplemented(std::string("Cannot col-slice dtype ") + dtype_name(wt.dtype));
+        }
+        std::memcpy(sliced.data() + r * col_count, full_row.data() + col_start,
+                    static_cast<std::size_t>(col_count) * sizeof(float));
+    }
+    return upload_raw_slice(dev, DType::F32, sliced.data(), rows, col_count, false);
+}
+
 } // namespace
 
 Status TransformerModel::transfer_buffer(Device& src_dev, const Buffer& src, std::size_t src_off,
@@ -226,6 +275,62 @@ StatusOr<std::unique_ptr<TransformerModel>> TransformerModel::load(
             dst = std::move(*up);
             return Status::ok();
         };
+
+        // Weighted Heterogeneous Tensor Parallelism shard upload path
+        if (!lp.tp_shards.empty()) {
+            std::vector<Device*> tp_devs;
+            tp_devs.reserve(lp.tp_shards.size());
+            lw.tp_shards.resize(lp.tp_shards.size());
+
+            const WeightTensor* t_anorm = find_any(archive, {g_pre + "attn_norm.weight", h_pre + "input_layernorm.weight"});
+            const WeightTensor* t_wq    = find_any(archive, {g_pre + "attn_q.weight", h_pre + "self_attn.q_proj.weight"});
+            const WeightTensor* t_wk    = find_any(archive, {g_pre + "attn_k.weight", h_pre + "self_attn.k_proj.weight"});
+            const WeightTensor* t_wv    = find_any(archive, {g_pre + "attn_v.weight", h_pre + "self_attn.v_proj.weight"});
+            const WeightTensor* t_wo    = find_any(archive, {g_pre + "attn_output.weight", h_pre + "self_attn.o_proj.weight"});
+            const WeightTensor* t_bq    = find_any(archive, {g_pre + "attn_q.bias", h_pre + "self_attn.q_proj.bias"});
+            const WeightTensor* t_bk    = find_any(archive, {g_pre + "attn_k.bias", h_pre + "self_attn.k_proj.bias"});
+            const WeightTensor* t_bv    = find_any(archive, {g_pre + "attn_v.bias", h_pre + "self_attn.v_proj.bias"});
+            const WeightTensor* t_qn    = find_any(archive, {g_pre + "attn_q_norm.weight", h_pre + "self_attn.q_norm.weight"});
+            const WeightTensor* t_kn    = find_any(archive, {g_pre + "attn_k_norm.weight", h_pre + "self_attn.k_norm.weight"});
+            const WeightTensor* t_fnorm = find_any(archive, {g_pre + "ffn_norm.weight", h_pre + "post_attention_layernorm.weight"});
+            const WeightTensor* t_gate  = find_any(archive, {g_pre + "ffn_gate.weight", h_pre + "mlp.gate_proj.weight"});
+            const WeightTensor* t_up    = find_any(archive, {g_pre + "ffn_up.weight", h_pre + "mlp.up_proj.weight"});
+            const WeightTensor* t_down  = find_any(archive, {g_pre + "ffn_down.weight", h_pre + "mlp.down_proj.weight"});
+            if (!t_anorm || !t_wq || !t_wk || !t_wv || !t_wo || !t_fnorm || !t_gate || !t_up || !t_down) {
+                return Status::not_found("Missing required weight tensor for TP layer " + std::to_string(l));
+            }
+
+            for (std::size_t s = 0; s < lp.tp_shards.size(); ++s) {
+                const auto& sh = lp.tp_shards[s];
+                Device& sdev = *sh.device;
+                tp_devs.push_back(&sdev);
+                auto& sw = lw.tp_shards[s];
+                sw.spec = sh;
+
+                const uint64_t q_off = static_cast<uint64_t>(sh.q_head_start) * cfg.head_dim;
+                const uint64_t q_cnt = static_cast<uint64_t>(sh.q_head_count) * cfg.head_dim;
+                const uint64_t kv_off = static_cast<uint64_t>(sh.kv_head_start) * cfg.head_dim;
+                const uint64_t kv_cnt = static_cast<uint64_t>(sh.kv_head_count) * cfg.head_dim;
+
+                auto u_an = upload_tensor(sdev, *t_anorm, true);           if (!u_an) return u_an.status(); sw.attn_norm = std::move(*u_an);
+                auto u_wq = upload_row_slice(sdev, *t_wq, q_off, q_cnt, false);   if (!u_wq) return u_wq.status(); sw.wq = std::move(*u_wq);
+                auto u_wk = upload_row_slice(sdev, *t_wk, kv_off, kv_cnt, false); if (!u_wk) return u_wk.status(); sw.wk = std::move(*u_wk);
+                auto u_wv = upload_row_slice(sdev, *t_wv, kv_off, kv_cnt, false); if (!u_wv) return u_wv.status(); sw.wv = std::move(*u_wv);
+                auto u_wo = upload_col_slice(sdev, *t_wo, q_off, q_cnt);          if (!u_wo) return u_wo.status(); sw.wo = std::move(*u_wo);
+                if (t_bq) { auto u = upload_col_slice(sdev, *t_bq, q_off, q_cnt);   if (!u) return u.status(); sw.bq = std::move(*u); }
+                if (t_bk) { auto u = upload_col_slice(sdev, *t_bk, kv_off, kv_cnt); if (!u) return u.status(); sw.bk = std::move(*u); }
+                if (t_bv) { auto u = upload_col_slice(sdev, *t_bv, kv_off, kv_cnt); if (!u) return u.status(); sw.bv = std::move(*u); }
+                if (t_qn) { auto u = upload_tensor(sdev, *t_qn, true);              if (!u) return u.status(); sw.q_norm = std::move(*u); }
+                if (t_kn) { auto u = upload_tensor(sdev, *t_kn, true);              if (!u) return u.status(); sw.k_norm = std::move(*u); }
+
+                auto u_fn = upload_tensor(sdev, *t_fnorm, true);           if (!u_fn) return u_fn.status(); sw.ffn_norm = std::move(*u_fn);
+                auto u_gt = upload_row_slice(sdev, *t_gate, sh.ffn_start, sh.ffn_count, false); if (!u_gt) return u_gt.status(); sw.ffn_gate = std::move(*u_gt);
+                auto u_up = upload_row_slice(sdev, *t_up, sh.ffn_start, sh.ffn_count, false);   if (!u_up) return u_up.status(); sw.ffn_up = std::move(*u_up);
+                auto u_dn = upload_col_slice(sdev, *t_down, sh.ffn_start, sh.ffn_count);        if (!u_dn) return u_dn.status(); sw.ffn_down = std::move(*u_dn);
+            }
+            lw.tp_comm = std::make_unique<CommGroup>(std::move(tp_devs));
+            continue;
+        }
 
         if (!(st = load_req(*lw.attn_dev, {g_pre + "attn_norm.weight", h_pre + "input_layernorm.weight"}, true, lw.attn_norm))) return st;
         if (!(st = load_req(*lw.attn_dev, {g_pre + "attn_q.weight", h_pre + "self_attn.q_proj.weight"}, false, lw.wq))) return st;
@@ -331,9 +436,167 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk(
                                });
     if (!st) return st;
 
-    // 2. Transformer layers across heterogeneous pipeline stages & MoE expert pools.
+    // 2. Transformer layers across heterogeneous pipeline stages, Hetero-TP shards & MoE expert pools.
     for (uint32_t l = 0; l < cfg_.num_layers; ++l) {
         const auto& lw = layers_[l];
+
+        // ---- Weighted Heterogeneous Tensor Parallelism (Hetero-TP) path ----
+        if (!lw.tp_shards.empty()) {
+            const std::size_t W = lw.tp_shards.size();
+            std::vector<BufferPtr> h_shards(W);
+            std::vector<BufferPtr> proj_shards(W);
+            std::vector<Buffer*> proj_ptrs(W);
+
+            // Replicate current hidden state onto each TP shard device.
+            for (std::size_t s = 0; s < W; ++s) {
+                Device& sdev = *lw.tp_shards[s].spec.device;
+                if (&sdev == cur_dev) {
+                    h_shards[s] = h_buf;
+                } else {
+                    auto dst = sdev.allocate(h_bytes, MemDomain::DeviceLocal);
+                    if (!dst) return dst.status();
+                    st = transfer_buffer(*cur_dev, *h_buf, 0, sdev, **dst, 0, h_bytes);
+                    if (!st) return st;
+                    h_shards[s] = std::move(*dst);
+                }
+                auto po = sdev.allocate(h_bytes, MemDomain::DeviceLocal);
+                if (!po) return po.status();
+                proj_shards[s] = std::move(*po);
+                proj_ptrs[s] = proj_shards[s].get();
+            }
+
+            // Concurrent Attention shard execution across heterogeneous devices!
+            const uint32_t seq_kv = pos_offset + seq_q;
+            auto run_attn_shard = [&](std::size_t s) -> Status {
+                const auto& sw = lw.tp_shards[s];
+                Device& sdev = *sw.spec.device;
+                Stream& ss = sdev.default_stream();
+                const uint32_t sq_dim = sw.spec.q_head_count * cfg_.head_dim;
+                const uint32_t skv_dim = sw.spec.kv_head_count * cfg_.head_dim;
+
+                auto norm_b = *sdev.allocate(h_bytes);
+                auto q_b = *sdev.allocate(static_cast<std::size_t>(seq_q) * sq_dim * sizeof(float));
+                auto k_b = *sdev.allocate(static_cast<std::size_t>(seq_q) * skv_dim * sizeof(float));
+                auto v_b = *sdev.allocate(static_cast<std::size_t>(seq_q) * skv_dim * sizeof(float));
+                auto q_r = *sdev.allocate(q_b->size_bytes());
+                auto k_r = *sdev.allocate(k_b->size_bytes());
+                auto a_o = *sdev.allocate(q_b->size_bytes());
+
+                Status r;
+                if (!(r = sdev.op_rmsnorm(ss, *h_shards[s], *sw.attn_norm.buf, *norm_b,
+                                          {.rows = seq_q, .cols = H, .eps = cfg_.rms_norm_eps}))) return r;
+                if (!(r = sdev.op_gemm(ss, *norm_b, *sw.wq.buf, *q_b,
+                                       {.M = seq_q, .N = sq_dim, .K = H, .trans_b = true, .b_dtype = sw.wq.dtype}))) return r;
+                if (!(r = sdev.op_gemm(ss, *norm_b, *sw.wk.buf, *k_b,
+                                       {.M = seq_q, .N = skv_dim, .K = H, .trans_b = true, .b_dtype = sw.wk.dtype}))) return r;
+                if (!(r = sdev.op_gemm(ss, *norm_b, *sw.wv.buf, *v_b,
+                                       {.M = seq_q, .N = skv_dim, .K = H, .trans_b = true, .b_dtype = sw.wv.dtype}))) return r;
+                if (sw.bq.buf && !(r = sdev.op_bias_add(ss, *sw.bq.buf, *q_b, {.rows = seq_q, .cols = sq_dim}))) return r;
+                if (sw.bk.buf && !(r = sdev.op_bias_add(ss, *sw.bk.buf, *k_b, {.rows = seq_q, .cols = skv_dim}))) return r;
+                if (sw.bv.buf && !(r = sdev.op_bias_add(ss, *sw.bv.buf, *v_b, {.rows = seq_q, .cols = skv_dim}))) return r;
+                if (sw.q_norm.buf) {
+                    auto qn = *sdev.allocate(q_b->size_bytes());
+                    if (!(r = sdev.op_rmsnorm(ss, *q_b, *sw.q_norm.buf, *qn,
+                                              {.rows = seq_q * sw.spec.q_head_count, .cols = cfg_.head_dim, .eps = cfg_.rms_norm_eps}))) return r;
+                    q_b = std::move(qn);
+                }
+                if (sw.k_norm.buf) {
+                    auto kn = *sdev.allocate(k_b->size_bytes());
+                    if (!(r = sdev.op_rmsnorm(ss, *k_b, *sw.k_norm.buf, *kn,
+                                              {.rows = seq_q * sw.spec.kv_head_count, .cols = cfg_.head_dim, .eps = cfg_.rms_norm_eps}))) return r;
+                    k_b = std::move(kn);
+                }
+                if (!(r = sdev.op_rope(ss, *q_b, *q_r,
+                                       {.tokens = seq_q, .n_heads = sw.spec.q_head_count, .head_dim = cfg_.head_dim,
+                                        .pos_offset = pos_offset, .theta = cfg_.rope_theta, .neox_style = cfg_.rope_neox}))) return r;
+                if (!(r = sdev.op_rope(ss, *k_b, *k_r,
+                                       {.tokens = seq_q, .n_heads = sw.spec.kv_head_count, .head_dim = cfg_.head_dim,
+                                        .pos_offset = pos_offset, .theta = cfg_.rope_theta, .neox_style = cfg_.rope_neox}))) return r;
+                if (!(r = kv_cache_.append(l, pos_offset, seq_q, *k_r, *v_b, static_cast<uint32_t>(s)))) return r;
+                if (!(r = sdev.op_attention(ss, *q_r, kv_cache_.k_buffer(l, static_cast<uint32_t>(s)),
+                                            kv_cache_.v_buffer(l, static_cast<uint32_t>(s)), *a_o,
+                                            {.seq_q = seq_q, .seq_kv = seq_kv,
+                                             .n_heads = sw.spec.q_head_count, .n_kv_heads = sw.spec.kv_head_count,
+                                             .head_dim = cfg_.head_dim, .pos_offset = pos_offset,
+                                             .scale = 0.0f, .causal = true}))) return r;
+                return sdev.op_gemm(ss, *a_o, *sw.wo.buf, *proj_shards[s],
+                                    {.M = seq_q, .N = H, .K = sq_dim, .trans_b = true, .b_dtype = sw.wo.dtype});
+            };
+
+            // Pre-size block_table safely before concurrent shard append.
+            std::vector<std::future<Status>> futs;
+            for (std::size_t s = 1; s < W; ++s) {
+                futs.push_back(std::async(std::launch::async, run_attn_shard, s));
+            }
+            if (!(st = run_attn_shard(0))) return st;
+            for (auto& f : futs) {
+                if (!(st = f.get())) return st;
+            }
+
+            // Cross-vendor All-Reduce Sum across attention projections!
+            if (!(st = lw.tp_comm->all_reduce_sum(proj_ptrs, seq_q * H))) return st;
+            ++stats_.all_reduce_collectives;
+            stats_.cross_device_bytes += h_bytes * W;
+
+            // Residual add + concurrent FFN shards across heterogeneous devices!
+            std::vector<BufferPtr> down_shards(W);
+            std::vector<Buffer*> down_ptrs(W);
+            for (std::size_t s = 0; s < W; ++s) {
+                Device& sdev = *lw.tp_shards[s].spec.device;
+                auto dn = sdev.allocate(h_bytes, MemDomain::DeviceLocal);
+                if (!dn) return dn.status();
+                down_shards[s] = std::move(*dn);
+                down_ptrs[s] = down_shards[s].get();
+            }
+
+            auto run_ffn_shard = [&](std::size_t s) -> Status {
+                const auto& sw = lw.tp_shards[s];
+                Device& sdev = *sw.spec.device;
+                Stream& ss = sdev.default_stream();
+                const uint32_t sff = sw.spec.ffn_count;
+                const std::size_t sff_bytes = static_cast<std::size_t>(seq_q) * sff * sizeof(float);
+
+                auto h_mid = *sdev.allocate(h_bytes);
+                Status r;
+                if (!(r = sdev.op_add(ss, *h_shards[s], *proj_shards[s], *h_mid, {.count = seq_q * H}))) return r;
+                h_shards[s] = std::move(h_mid);
+
+                auto fn_b = *sdev.allocate(h_bytes);
+                auto g_b  = *sdev.allocate(sff_bytes);
+                auto u_b  = *sdev.allocate(sff_bytes);
+                auto act_b = *sdev.allocate(sff_bytes);
+                if (!(r = sdev.op_rmsnorm(ss, *h_shards[s], *sw.ffn_norm.buf, *fn_b,
+                                          {.rows = seq_q, .cols = H, .eps = cfg_.rms_norm_eps}))) return r;
+                if (!(r = sdev.op_gemm(ss, *fn_b, *sw.ffn_gate.buf, *g_b,
+                                       {.M = seq_q, .N = sff, .K = H, .trans_b = true, .b_dtype = sw.ffn_gate.dtype}))) return r;
+                if (!(r = sdev.op_gemm(ss, *fn_b, *sw.ffn_up.buf, *u_b,
+                                       {.M = seq_q, .N = sff, .K = H, .trans_b = true, .b_dtype = sw.ffn_up.dtype}))) return r;
+                if (!(r = sdev.op_silu_mul(ss, *g_b, *u_b, *act_b, {.count = seq_q * sff}))) return r;
+                return sdev.op_gemm(ss, *act_b, *sw.ffn_down.buf, *down_shards[s],
+                                    {.M = seq_q, .N = H, .K = sff, .trans_b = true, .b_dtype = sw.ffn_down.dtype});
+            };
+
+            futs.clear();
+            for (std::size_t s = 1; s < W; ++s) {
+                futs.push_back(std::async(std::launch::async, run_ffn_shard, s));
+            }
+            if (!(st = run_ffn_shard(0))) return st;
+            for (auto& f : futs) {
+                if (!(st = f.get())) return st;
+            }
+
+            if (!(st = lw.tp_comm->all_reduce_sum(down_ptrs, seq_q * H))) return st;
+            ++stats_.all_reduce_collectives;
+            stats_.cross_device_bytes += h_bytes * W;
+
+            // Update rank-0 hidden state with final FFN residual.
+            Device& dev0 = *lw.tp_shards[0].spec.device;
+            auto h_next = *dev0.allocate(h_bytes);
+            if (!(st = dev0.op_add(dev0.default_stream(), *h_shards[0], *down_shards[0], *h_next, {.count = seq_q * H}))) return st;
+            h_buf = std::move(h_next);
+            cur_dev = &dev0;
+            continue;
+        }
 
         // Cross-device pipeline handoff if layer's attention device differs from current resident device.
         if (cur_dev != lw.attn_dev) {

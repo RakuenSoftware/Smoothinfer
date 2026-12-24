@@ -11,7 +11,20 @@
         "CMAKE_BUILD_TYPE": "RelWithDebInfo",
         "SI_WITH_VULKAN": "AUTO",
         "SI_WITH_XDNA": "AUTO",
+        "SI_WITH_CUDA": "AUTO",
         "SI_BUILD_TESTS": "ON"
+      }
+    },
+    {
+      "name": "cuda-blackwell",
+      "displayName": "Release with NVIDIA CUDA Blackwell (RTX 5080 sm_120) + Vulkan",
+      "inherits": "default",
+      "binaryDir": "${sourceDir}/build-cuda",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "SI_WITH_CUDA": "ON",
+        "SI_CUDA_ARCHITECTURES": "89;90;120",
+        "SI_WITH_VULKAN": "AUTO"
       }
     },
     {
@@ -41,12 +54,14 @@
         "CMAKE_BUILD_TYPE": "Debug",
         "SI_ASAN": "ON",
         "SI_WITH_VULKAN": "OFF",
-        "SI_WITH_XDNA": "OFF"
+        "SI_WITH_XDNA": "OFF",
+        "SI_WITH_CUDA": "OFF"
       }
     }
   ],
   "buildPresets": [
     { "name": "default", "configurePreset": "default" },
+    { "name": "cuda-blackwell", "configurePreset": "cuda-blackwell" },
     { "name": "debug", "configurePreset": "debug" },
     { "name": "release", "configurePreset": "release" },
     { "name": "asan", "configurePreset": "asan" }
