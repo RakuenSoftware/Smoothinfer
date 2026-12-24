@@ -66,6 +66,7 @@ void print_usage() {
         << "  --devices             Discover and display heterogeneous compute topology\n"
         << "  --json                Output device topology as JSON (with --devices)\n"
         << "  --no-probe            Skip live memory-bandwidth & GEMM calibration probes\n"
+        << "  --reprobe             Force re-calibration and overwrite cached device profiles\n"
         << "  --inspect <path>      Inspect GGUF/Safetensors model & heterogeneous placement\n"
         << "  --model <path>        Load GGUF file or HuggingFace Safetensors directory\n"
         << "  --alias <name>        Served model ID alias (with --serve)\n"
@@ -290,6 +291,8 @@ int main(int argc, char** argv) {
             json_output = true;
         } else if (arg == "--no-probe") {
             run_probe = false;
+        } else if (arg == "--reprobe") {
+            config.probe.force_reprobe = true;
         } else if (arg == "--serve") {
             serve_mode = true;
         } else if (arg == "--host" && i + 1 < argc) {

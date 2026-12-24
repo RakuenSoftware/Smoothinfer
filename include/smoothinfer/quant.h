@@ -7,11 +7,13 @@
 
 namespace si {
 
-// IEEE 754 float16 and bfloat16 conversion helpers.
+// IEEE 754 float16, bfloat16, and OCP FP8 E4M3FN conversion helpers.
 float f16_to_f32(uint16_t h) noexcept;
 uint16_t f32_to_f16(float f) noexcept;
 float bf16_to_f32(uint16_t b) noexcept;
 uint16_t f32_to_bf16(float f) noexcept;
+float fp8_e4m3_to_f32(uint8_t v) noexcept;
+uint8_t f32_to_fp8_e4m3(float f) noexcept;
 
 // GGML-compatible packed quantization block structures.
 #pragma pack(push, 1)
@@ -35,6 +37,15 @@ struct BlockQ4_K {
 };
 static_assert(sizeof(BlockQ4_K) == 144);
 
+struct BlockQ5_K {
+    uint16_t d;           // super-block scale (fp16)
+    uint16_t dmin;        // super-block min (fp16)
+    uint8_t scales[12];   // 8x 6-bit scales & mins packed
+    uint8_t qh[32];       // 256x high 5th bit
+    uint8_t qs[128];      // 256x low 4 bits
+};
+static_assert(sizeof(BlockQ5_K) == 176);
+
 struct BlockQ6_K {
     uint8_t ql[128];   // lower 4 bits of quants
     uint8_t qh[64];    // upper 2 bits of quants
@@ -42,6 +53,13 @@ struct BlockQ6_K {
     uint16_t d;        // super-block scale (fp16)
 };
 static_assert(sizeof(BlockQ6_K) == 210);
+
+// OCP Microscaling FP4 (E2M1) with shared E8M0 exponent scale (17 bytes per 32 elements).
+struct BlockMXFP4 {
+    uint8_t e;       // E8M0 shared exponent: scale = 2^(e - 127)
+    uint8_t qs[16];  // 32x FP4 E2M1 packed nibbles (even=low, odd=high)
+};
+static_assert(sizeof(BlockMXFP4) == 17);
 #pragma pack(pop)
 
 // Dequantize one row of k elements from dtype into dst[0..k-1].
@@ -51,6 +69,9 @@ bool dequantize_row(DType dt, const void* src, float* dst, uint32_t k) noexcept;
 // Quantize one row of k F32 elements into packed blocks (for tests / conversion).
 void quantize_row_q8_0(const float* src, void* dst, uint32_t k) noexcept;
 void quantize_row_q4_0(const float* src, void* dst, uint32_t k) noexcept;
+void quantize_row_q4_k(const float* src, void* dst, uint32_t k) noexcept;
+void quantize_row_q6_k(const float* src, void* dst, uint32_t k) noexcept;
+void quantize_row_mxfp4(const float* src, void* dst, uint32_t k) noexcept;
 
 // Fused dot product: dot(a_f32[0..k-1], dequant(b_row[0..k-1])).
 float vec_dot_quant_f32(DType b_dt, const float* a, const void* b_row, uint32_t k) noexcept;
