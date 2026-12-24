@@ -48,6 +48,12 @@ public:
     // Returns nullptr if this adapter does not modify canonical_target.
     StatusOr<const DevicePair*> get_for_device(Device& dev, const std::string& canonical_target);
 
+    // Returns host-side (A, B) pair for permanent weight merging (nullptr if target not adapted).
+    const HostPair* find_host_pair(const std::string& canonical_target) const noexcept {
+        auto it = host_pairs_.find(canonical_target);
+        return it != host_pairs_.end() ? &it->second : nullptr;
+    }
+
 private:
     std::string name_;
     float default_scale_ = 1.0f;

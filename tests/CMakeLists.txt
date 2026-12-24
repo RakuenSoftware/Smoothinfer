@@ -29,6 +29,7 @@ si_add_test(test_ggml_quants_simd   test_ggml_quants_simd.cpp)
 si_add_test(test_kv_quant_splitk_qknorm test_kv_quant_splitk_qknorm.cpp)
 si_add_test(test_tier23_awq_gdn_lora_kld test_tier23_awq_gdn_lora_kld.cpp)
 si_add_test(test_gdn_batch_disagg       test_gdn_batch_disagg.cpp)
+si_add_test(test_vision_cvec_loramerge  test_vision_cvec_loramerge.cpp)
 
 add_test(NAME test_cli_devices
   COMMAND $<TARGET_FILE:smoothinfer> --devices --no-probe

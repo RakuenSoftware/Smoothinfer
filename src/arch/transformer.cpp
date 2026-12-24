@@ -633,6 +633,101 @@ void TransformerModel::attach_lora(const std::string& name, std::shared_ptr<Lora
     loras_[name] = std::move(adapter);
 }
 
+void TransformerModel::attach_control_vector(std::shared_ptr<ControlVector> cvec) {
+    if (cvec) cvecs_.push_back(std::move(cvec));
+}
+
+Status TransformerModel::merge_lora(const LoraAdapter& adapter) {
+    if (!merged_lora_backups_.empty()) {
+        Status st = unmerge_lora();
+        if (!st) return st;
+    }
+
+    const uint32_t H = cfg_.hidden_size;
+    const uint32_t Q_dim = cfg_.num_heads * cfg_.head_dim;
+    const uint32_t KV_dim = cfg_.num_kv_heads * cfg_.head_dim;
+    const uint32_t FF = cfg_.intermediate_size;
+
+    auto merge_one = [&](WeightBuf& wb, uint32_t N, uint32_t K) -> Status {
+        if (!wb.buf || !wb.device || wb.lora_target.empty()) return Status::ok();
+        const LoraAdapter::HostPair* hp = adapter.find_host_pair(wb.lora_target);
+        if (!hp) return Status::ok();
+        if (hp->out_dim != N || hp->in_dim != K) {
+            return Status::invalid_argument("LoRA merge shape mismatch for " + wb.lora_target);
+        }
+
+        // Download & dequantize base weight W[N, K] into F32
+        const std::size_t row_bytes = dtype_nbytes(wb.dtype, K);
+        std::vector<uint8_t> raw(static_cast<std::size_t>(N) * row_bytes);
+        Status st = wb.device->copy_from_device(raw.data(), *wb.buf, 0, raw.size());
+        if (!st) return st;
+
+        std::vector<float> w_f32(static_cast<std::size_t>(N) * K);
+        for (uint32_t r = 0; r < N; ++r) {
+            dequantize_row(wb.dtype, raw.data() + static_cast<std::size_t>(r) * row_bytes,
+                           w_f32.data() + static_cast<std::size_t>(r) * K, K);
+        }
+
+        // Fold W'[n, k] += scale * sum_{r=0..rank-1} B[n, r] * A[r, k]
+        const uint32_t R = hp->rank;
+        const float sc = hp->scale;
+        for (uint32_t n = 0; n < N; ++n) {
+            float* wrow = w_f32.data() + static_cast<std::size_t>(n) * K;
+            const float* brow = hp->b_f32.data() + static_cast<std::size_t>(n) * R;
+            for (uint32_t r = 0; r < R; ++r) {
+                const float br = sc * brow[r];
+                const float* arow = hp->a_f32.data() + static_cast<std::size_t>(r) * K;
+                for (uint32_t k = 0; k < K; ++k) {
+                    wrow[k] += br * arow[k];
+                }
+            }
+        }
+
+        auto merged_buf = wb.device->allocate(w_f32.size() * sizeof(float), MemDomain::DeviceLocal);
+        if (!merged_buf) return merged_buf.status();
+        st = wb.device->copy_to_device(**merged_buf, 0, w_f32.data(), (*merged_buf)->size_bytes());
+        if (!st) return st;
+
+        merged_lora_backups_.push_back(MergedWeightBackup{
+            .target = &wb,
+            .orig_buf = std::move(wb.buf),
+            .orig_dtype = wb.dtype,
+        });
+        wb.buf = std::move(*merged_buf);
+        wb.dtype = DType::F32;
+        return Status::ok();
+    };
+
+    for (auto& lw : layers_) {
+        Status st;
+        if (!(st = merge_one(lw.wq, Q_dim, H))) return st;
+        if (!(st = merge_one(lw.wk, KV_dim, H))) return st;
+        if (!(st = merge_one(lw.wv, KV_dim, H))) return st;
+        if (!(st = merge_one(lw.wo, H, Q_dim))) return st;
+        if (!cfg_.is_moe()) {
+            if (!(st = merge_one(lw.ffn_gate, FF, H))) return st;
+            if (!(st = merge_one(lw.ffn_up, FF, H))) return st;
+            if (!(st = merge_one(lw.ffn_down, H, FF))) return st;
+        }
+    }
+
+    active_lora_.reset();
+    SI_LOG_INFO("Permanently merged LoRA '%s' into %zu weight tensors (0 runtime overhead)",
+                adapter.name().c_str(), merged_lora_backups_.size());
+    return Status::ok();
+}
+
+Status TransformerModel::unmerge_lora() {
+    for (auto& bk : merged_lora_backups_) {
+        if (bk.target) {
+            bk.target->buf = std::move(bk.orig_buf);
+            bk.target->dtype = bk.orig_dtype;
+        }
+    }
+    merged_lora_backups_.clear();
+    return Status::ok();
+}
+
 Status TransformerModel::set_active_lora(const std::string& name) {
     if (name.empty()) {
         active_lora_.reset();
@@ -718,8 +813,6 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk(
     }
     const uint32_t seq_q = static_cast<uint32_t>(tokens.size());
     const uint32_t H = cfg_.hidden_size;
-    const uint32_t Q_dim = cfg_.num_heads * cfg_.head_dim;
-    const uint32_t KV_dim = cfg_.num_kv_heads * cfg_.head_dim;
     const std::size_t h_bytes = static_cast<std::size_t>(seq_q) * H * sizeof(float);
 
     // 1. Token embedding on embed_device.
@@ -742,6 +835,36 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk(
                                    .scale = cfg_.embedding_scale,
                                });
     if (!st) return st;
+
+    return forward_trunk_from_embeddings(cur_dev, std::move(h_buf), seq_q, pos_offset);
+}
+
+StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_embeddings(
+    Device* cur_dev, BufferPtr h_buf, uint32_t seq_q, uint32_t pos_offset) {
+    if (seq_q == 0 || !cur_dev || !h_buf) {
+        return Status::invalid_argument("forward_trunk_from_embeddings() requires non-empty hidden state");
+    }
+    const uint32_t H = cfg_.hidden_size;
+    const uint32_t Q_dim = cfg_.num_heads * cfg_.head_dim;
+    const uint32_t KV_dim = cfg_.num_kv_heads * cfg_.head_dim;
+    const std::size_t h_bytes = static_cast<std::size_t>(seq_q) * H * sizeof(float);
+    Status st = Status::ok();
+
+    auto apply_layer_cvecs = [&](uint32_t layer_idx) -> Status {
+        if (cvecs_.empty()) return Status::ok();
+        bool any = false;
+        for (const auto& cv : cvecs_) {
+            if (cv && cv->has_layer(layer_idx)) { any = true; break; }
+        }
+        if (!any) return Status::ok();
+        std::vector<float> h_host(static_cast<std::size_t>(seq_q) * H);
+        Status r = cur_dev->copy_from_device(h_host.data(), *h_buf, 0, h_bytes);
+        if (!r) return r;
+        for (const auto& cv : cvecs_) {
+            if (cv) cv->apply_inplace(layer_idx, h_host.data(), seq_q);
+        }
+        return cur_dev->copy_to_device(*h_buf, 0, h_host.data(), h_bytes);
+    };
 
     auto layer_sliding_window = [&](uint32_t layer_idx) -> uint32_t {
         if (cfg_.sliding_window == 0) return 0;
@@ -899,6 +1022,7 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk(
             if (!(st = dev0.op_add(dev0.default_stream(), *h_shards[0], *down_shards[0], *h_next, {.count = seq_q * H}))) return st;
             h_buf = std::move(h_next);
             cur_dev = &dev0;
+            if (!(st = apply_layer_cvecs(l))) return st;
             continue;
         }
 
@@ -1298,30 +1422,25 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk(
             if (!(st = fdev.op_add(fs, *h_buf, *moe_accum_dev, *h_next, {.count = seq_q * H}))) return st;
             h_buf = std::move(h_next);
         }
+
+        if (!(st = apply_layer_cvecs(l))) return st;
     }
 
     kv_cache_.advance(seq_q);
     return std::make_pair(cur_dev, std::move(h_buf));
 }
 
-StatusOr<std::vector<float>> TransformerModel::forward(std::span<const int32_t> tokens,
-                                                       uint32_t pos_offset) {
-    auto trunk_or = forward_trunk(tokens, pos_offset);
-    if (!trunk_or) return trunk_or.status();
-    Device* cur_dev = trunk_or->first;
-    BufferPtr h_buf = std::move(trunk_or->second);
-
-    const uint32_t seq_q = static_cast<uint32_t>(tokens.size());
+StatusOr<std::vector<float>> TransformerModel::run_lm_head_last(
+    Device* cur_dev, const Buffer& h_buf, uint32_t seq_q) {
     const uint32_t H = cfg_.hidden_size;
 
-    // 3. Final RMSNorm + LM Head on lm_head_device (only for the last token in the batch).
     Device& ldev = *plan_.lm_head_device;
     Stream& ls = ldev.default_stream();
     const std::size_t last_tok_bytes = static_cast<std::size_t>(H) * sizeof(float);
     const std::size_t last_tok_off = static_cast<std::size_t>(seq_q - 1) * last_tok_bytes;
 
     auto last_h = *ldev.allocate(last_tok_bytes);
-    Status st = transfer_buffer(*cur_dev, *h_buf, last_tok_off, ldev, *last_h, 0, last_tok_bytes);
+    Status st = transfer_buffer(*cur_dev, h_buf, last_tok_off, ldev, *last_h, 0, last_tok_bytes);
     if (!st) return st;
 
     auto final_norm = *ldev.allocate(last_tok_bytes);
@@ -1342,6 +1461,55 @@ StatusOr<std::vector<float>> TransformerModel::forward(std::span<const int32_t> 
         for (float& v : logits) v = cap * std::tanh(v / cap);
     }
     return logits;
+}
+
+StatusOr<std::vector<float>> TransformerModel::forward(std::span<const int32_t> tokens,
+                                                       uint32_t pos_offset) {
+    auto trunk_or = forward_trunk(tokens, pos_offset);
+    if (!trunk_or) return trunk_or.status();
+    return run_lm_head_last(trunk_or->first, *trunk_or->second, static_cast<uint32_t>(tokens.size()));
+}
+
+StatusOr<std::vector<float>> TransformerModel::lookup_embeddings(std::span<const int32_t> tokens) {
+    if (tokens.empty()) return std::vector<float>{};
+    const uint32_t seq_q = static_cast<uint32_t>(tokens.size());
+    const uint32_t H = cfg_.hidden_size;
+    Device* dev = plan_.embed_device;
+    auto ids_or = dev->allocate(tokens.size() * sizeof(int32_t), MemDomain::DeviceLocal);
+    if (!ids_or) return ids_or.status();
+    Status st = dev->copy_to_device(**ids_or, 0, tokens.data(), tokens.size() * sizeof(int32_t));
+    if (!st) return st;
+
+    auto h_or = dev->allocate(static_cast<std::size_t>(seq_q) * H * sizeof(float), MemDomain::DeviceLocal);
+    if (!h_or) return h_or.status();
+    st = dev->op_embedding(dev->default_stream(), *token_embd_.buf, **ids_or, **h_or,
+                           EmbeddingParams{
+                               .tokens = seq_q, .hidden_dim = H, .vocab_size = cfg_.vocab_size,
+                               .weight_dtype = token_embd_.dtype, .scale = cfg_.embedding_scale,
+                           });
+    if (!st) return st;
+    std::vector<float> out(static_cast<std::size_t>(seq_q) * H);
+    st = dev->copy_from_device(out.data(), **h_or, 0, out.size() * sizeof(float));
+    if (!st) return st;
+    return out;
+}
+
+StatusOr<std::vector<float>> TransformerModel::forward_embeddings(
+    std::span<const float> embeddings, uint32_t pos_offset) {
+    const uint32_t H = cfg_.hidden_size;
+    if (embeddings.empty() || H == 0 || (embeddings.size() % H) != 0) {
+        return Status::invalid_argument("forward_embeddings() requires non-empty multiple of hidden_size");
+    }
+    const uint32_t seq_q = static_cast<uint32_t>(embeddings.size() / H);
+    Device* cur_dev = plan_.embed_device;
+    auto h_or = cur_dev->allocate(embeddings.size() * sizeof(float), MemDomain::DeviceLocal);
+    if (!h_or) return h_or.status();
+    Status st = cur_dev->copy_to_device(**h_or, 0, embeddings.data(), (*h_or)->size_bytes());
+    if (!st) return st;
+
+    auto trunk_or = forward_trunk_from_embeddings(cur_dev, std::move(*h_or), seq_q, pos_offset);
+    if (!trunk_or) return trunk_or.status();
+    return run_lm_head_last(trunk_or->first, *trunk_or->second, seq_q);
 }
 
 StatusOr<std::vector<std::vector<float>>> TransformerModel::forward_logits_batch(

@@ -74,6 +74,9 @@ std::string extract_content_text(const JsonValue& content) {
                 } else if (btype && btype->is_string() && btype->as_string() == "tool_result") {
                     const auto* c = block.find("content");
                     out += "<tool_response>" + (c ? extract_content_text(*c) : "") + "</tool_response>";
+                } else if (btype && btype->is_string() &&
+                           (btype->as_string() == "image_url" || btype->as_string() == "image")) {
+                    out += "<image>";
                 } else if (const auto* t = block.find("text"); t && t->is_string()) {
                     out += t->as_string();
                 } else if (const auto* c = block.find("content"); c && c->is_string()) {

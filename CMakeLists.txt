@@ -74,6 +74,8 @@ add_library(smoothinfer_core STATIC
   src/runtime/kv_quant.cpp
   src/runtime/gdn.cpp
   src/runtime/lora.cpp
+  src/runtime/cvec.cpp
+  src/runtime/vision.cpp
   src/runtime/kld.cpp
   src/runtime/sampler.cpp
   src/runtime/scheduler.cpp

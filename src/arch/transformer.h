@@ -12,6 +12,7 @@
 #include "model/tokenizer.h"
 #include "plan/planner.h"
 #include "plan/tuner.h"
+#include "runtime/cvec.h"
 #include "runtime/gdn.h"
 #include "runtime/kv_cache.h"
 #include "runtime/lora.h"
@@ -80,6 +81,17 @@ public:
     void clear_active_lora() noexcept { active_lora_.reset(); }
     std::shared_ptr<LoraAdapter> active_lora() const noexcept { return active_lora_; }
 
+    // Permanent LoRA weight merging: folds W' = W + scale * (B @ A) directly into weights
+    // for zero runtime LoRA overhead, keeping pristine backups for O(1) unmerge_lora().
+    Status merge_lora(const LoraAdapter& adapter);
+    Status unmerge_lora();
+    bool has_merged_lora() const noexcept { return !merged_lora_backups_.empty(); }
+
+    // Layer-wise Control Vector steering (Project / Add modes, adapted from Smooth-Radiance).
+    void attach_control_vector(std::shared_ptr<ControlVector> cvec);
+    void clear_control_vectors() noexcept { cvecs_.clear(); }
+    const std::vector<std::shared_ptr<ControlVector>>& control_vectors() const noexcept { return cvecs_; }
+
     // Live-migrates an MoE expert pair between their current resident devices (e.g. CPU -> GPU).
     Status swap_moe_experts(uint32_t layer, uint32_t promote_expert, uint32_t demote_expert);
 
@@ -89,6 +101,13 @@ public:
     // Runs a prefill or decode step for tokens[0..seq_q-1] starting at pos_offset,
     // returning F32 logits[vocab_size] for the last token in the batch.
     StatusOr<std::vector<float>> forward(std::span<const int32_t> tokens, uint32_t pos_offset);
+
+    // Looks up token embeddings [tokens.size(), hidden_size] in F32 (for multimodal splicing).
+    StatusOr<std::vector<float>> lookup_embeddings(std::span<const int32_t> tokens);
+
+    // Runs prefill/decode directly on F32 input embeddings [seq_q * hidden_size] (e.g. spliced
+    // text + VisionEncoder visual patch tokens), returning F32 logits[vocab_size] for the last token.
+    StatusOr<std::vector<float>> forward_embeddings(std::span<const float> embeddings, uint32_t pos_offset);
 
     // Runs a batch forward pass returning F32 logits[seq_q][vocab_size] for EVERY token
     // in the batch (used by parallel speculative decoding verification).
@@ -176,6 +195,15 @@ private:
     // Runs trunk layers [0..num_layers-1] returning final hidden state buffer on cur_dev.
     StatusOr<std::pair<Device*, BufferPtr>> forward_trunk(std::span<const int32_t> tokens,
                                                           uint32_t pos_offset);
+    StatusOr<std::pair<Device*, BufferPtr>> forward_trunk_from_embeddings(
+        Device* cur_dev, BufferPtr h_buf, uint32_t seq_q, uint32_t pos_offset);
+    StatusOr<std::vector<float>> run_lm_head_last(Device* cur_dev, const Buffer& h_buf, uint32_t seq_q);
+
+    struct MergedWeightBackup {
+        WeightBuf* target = nullptr;
+        BufferPtr orig_buf;
+        DType orig_dtype = DType::F32;
+    };
 
     ModelConfig cfg_{};
     PlacementPlan plan_{};
@@ -187,6 +215,8 @@ private:
     std::vector<int32_t> cached_prefix_tokens_;
     std::unordered_map<std::string, std::shared_ptr<LoraAdapter>> loras_;
     std::shared_ptr<LoraAdapter> active_lora_;
+    std::vector<MergedWeightBackup> merged_lora_backups_;
+    std::vector<std::shared_ptr<ControlVector>> cvecs_;
 
     WeightBuf token_embd_;
     WeightBuf output_norm_;
