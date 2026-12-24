@@ -114,7 +114,9 @@ Status PagedKVCache::append(uint32_t layer, uint32_t pos_offset, uint32_t seq_q,
     const std::size_t dst_token_bytes = static_cast<std::size_t>(lk.n_kv_heads) * head_stride;
 
     // Fast path: 100% on-device GPU/CPU KV quantize/rotate/store (zero host round-trip!)
-    if (kv_dtype_ != KVDType::F32 && &k_new.device() == lk.device && &v_new.device() == lk.device) {
+    // Also accelerates single-token F32 appends by replacing 2 D2D memcpys with 1 kernel launch!
+    if ((kv_dtype_ != KVDType::F32 || seq_q <= 16u) &&
+        &k_new.device() == lk.device && &v_new.device() == lk.device) {
         Status dev_st = lk.device->op_kv_store(
             lk.device->default_stream(), k_new, v_new, *lk.k_pool, *lk.v_pool,
             KvStoreParams{
@@ -168,18 +170,28 @@ Status PagedKVCache::append(uint32_t layer, uint32_t pos_offset, uint32_t seq_q,
 
     const std::size_t token_bytes = static_cast<std::size_t>(lk.n_kv_heads) * head_dim_ * sizeof(float);
 
+    // Coalesce contiguous physical blocks into a single async D2D copy!
     uint32_t t = 0;
     while (t < seq_q) {
         const uint32_t pos = pos_offset + t;
         const uint32_t log_blk = pos / kBlockSize;
         const uint32_t blk_off = pos % kBlockSize;
         uint32_t phys_blk = 0;
+        uint32_t run = 0;
         {
             std::lock_guard<std::mutex> lock(*block_mu_);
             phys_blk = block_table_[log_blk];
+            run = std::min(seq_q - t, kBlockSize - blk_off);
+            uint32_t cur_log = log_blk;
+            uint32_t cur_phys = phys_blk;
+            while (t + run < seq_q && (cur_log + 1u) < block_table_.size() &&
+                   block_table_[cur_log + 1u] == cur_phys + 1u) {
+                ++cur_log;
+                ++cur_phys;
+                run += std::min(seq_q - (t + run), kBlockSize);
+            }
         }
 
-        const uint32_t run = std::min(seq_q - t, kBlockSize - blk_off);
         const std::size_t dst_byte =
             (static_cast<std::size_t>(phys_blk) * kBlockSize + blk_off) * token_bytes;
         const std::size_t src_byte = static_cast<std::size_t>(t) * token_bytes;

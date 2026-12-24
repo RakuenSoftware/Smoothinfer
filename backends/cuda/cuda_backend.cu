@@ -59,8 +59,10 @@ __global__ void k_rmsnorm(const float* x, const float* w, float* y,
                           uint32_t rows, uint32_t cols, float eps, uint32_t add_one) {
     const uint32_t row = blockIdx.x;
     if (row >= rows) return;
-    __shared__ float s_sum[256];
-    const uint32_t tid = threadIdx.x;
+    __shared__ float s_warp[8];
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t warp = tid >> 5;
+    const uint32_t lane = tid & 31u;
     const uint32_t base = row * cols;
 
     float partial = 0.0f;
@@ -68,13 +70,22 @@ __global__ void k_rmsnorm(const float* x, const float* w, float* y,
         const float v = x[base + c];
         partial = fmaf(v, v, partial);
     }
-    s_sum[tid] = partial;
+    partial += __shfl_down_sync(0xFFFFFFFFu, partial, 16);
+    partial += __shfl_down_sync(0xFFFFFFFFu, partial, 8);
+    partial += __shfl_down_sync(0xFFFFFFFFu, partial, 4);
+    partial += __shfl_down_sync(0xFFFFFFFFu, partial, 2);
+    partial += __shfl_down_sync(0xFFFFFFFFu, partial, 1);
+    if (lane == 0u) s_warp[warp] = partial;
     __syncthreads();
-    for (uint32_t s = blockDim.x >> 1; s > 0; s >>= 1) {
-        if (tid < s) s_sum[tid] += s_sum[tid + s];
-        __syncthreads();
+    float tot = (tid < 8u) ? s_warp[tid] : 0.0f;
+    if (warp == 0u) {
+        tot += __shfl_down_sync(0xFFFFFFFFu, tot, 4);
+        tot += __shfl_down_sync(0xFFFFFFFFu, tot, 2);
+        tot += __shfl_down_sync(0xFFFFFFFFu, tot, 1);
+        if (lane == 0u) s_warp[0] = rsqrtf(tot / static_cast<float>(cols) + eps);
     }
-    const float inv_rms = rsqrtf(s_sum[0] / static_cast<float>(cols) + eps);
+    __syncthreads();
+    const float inv_rms = s_warp[0];
     for (uint32_t c = tid; c < cols; c += blockDim.x) {
         const float weight = add_one ? (1.0f + w[c]) : w[c];
         y[base + c] = x[base + c] * inv_rms * weight;
@@ -191,14 +202,18 @@ class CudaDevice;
 
 class CudaBuffer final : public Buffer {
 public:
-    CudaBuffer(CudaDevice& dev, int dev_id, void* ptr, std::size_t size, MemDomain dom, bool host_visible)
-        : dev_(dev), dev_id_(dev_id), ptr_(ptr), size_(size), domain_(dom), host_visible_(host_visible) {}
+    CudaBuffer(CudaDevice& dev, int dev_id, void* ptr, std::size_t size, MemDomain dom,
+               bool host_visible, bool async_alloc = false, cudaStream_t free_stream = nullptr)
+        : dev_(dev), dev_id_(dev_id), ptr_(ptr), size_(size), domain_(dom),
+          host_visible_(host_visible), async_alloc_(async_alloc), free_stream_(free_stream) {}
 
     ~CudaBuffer() override {
         if (!ptr_) return;
         cudaSetDevice(dev_id_);
         if (domain_ == MemDomain::HostPinned) {
             cudaFreeHost(ptr_);
+        } else if (async_alloc_) {
+            (void)cudaFreeAsync(ptr_, free_stream_);
         } else {
             cudaFree(ptr_);
         }
@@ -218,6 +233,8 @@ private:
     std::size_t size_ = 0;
     MemDomain domain_ = MemDomain::DeviceLocal;
     bool host_visible_ = false;
+    bool async_alloc_ = false;
+    cudaStream_t free_stream_ = nullptr;
 };
 
 class CudaStream final : public Stream {
@@ -285,6 +302,18 @@ public:
         info_.supported_quants = QuantBit::F32 | QuantBit::F16 | QuantBit::BF16 |
                                  QuantBit::FP8_E4M3 | QuantBit::MXFP4 | QuantBit::AllGgml;
         has_tensor_cores_ = (prop.major > 7) || (prop.major == 7 && prop.minor >= 5);
+        int mem_pools = 0;
+        (void)cudaDeviceGetAttribute(&mem_pools, cudaDevAttrMemoryPoolsSupported, dev_id_);
+        use_mem_pool_ = (mem_pools != 0);
+        if (use_mem_pool_) {
+            cudaMemPool_t pool = nullptr;
+            if (cudaDeviceGetDefaultMemPool(&pool, dev_id_) == cudaSuccess && pool) {
+                uint64_t thresh = UINT64_MAX;
+                (void)cudaMemPoolSetAttribute(pool, cudaMemPoolAttrReleaseThreshold, &thresh);
+            }
+        }
+        (void)cudaMallocHost(&pinned_h2d_, kPinnedH2DBytes);
+        (void)cudaMallocHost(&pinned_d2h_, kPinnedD2HBytes);
 
         char extra[256];
         std::snprintf(extra, sizeof(extra), "cc=%d.%d sms=%d mem_bus=%dbit tc_wmma=%d",
@@ -292,6 +321,16 @@ public:
                       has_tensor_cores_ ? 1 : 0);
         info_.extra_info = extra;
         return Status::ok();
+    }
+
+    ~CudaDevice() override {
+        cudaSetDevice(dev_id_);
+        q8_act_.reset();
+        splitk_po_.reset();
+        splitk_ml_.reset();
+        if (stream_) (void)stream_->synchronize();
+        if (pinned_h2d_) cudaFreeHost(pinned_h2d_);
+        if (pinned_d2h_) cudaFreeHost(pinned_d2h_);
     }
 
     const DeviceInfo& info() const noexcept override { return info_; }
@@ -302,6 +341,7 @@ public:
         cudaSetDevice(dev_id_);
         void* ptr = nullptr;
         bool host_vis = false;
+        bool async_alloc = false;
         cudaError_t e = cudaSuccess;
         if (domain == MemDomain::HostPinned) {
             e = cudaMallocHost(&ptr, bytes);
@@ -309,11 +349,18 @@ public:
         } else if (domain == MemDomain::UnifiedShared) {
             e = cudaMallocManaged(&ptr, bytes);
             host_vis = true;
+        } else if (use_mem_pool_) {
+            e = cudaMallocAsync(&ptr, bytes, stream_->handle());
+            async_alloc = (e == cudaSuccess);
+            if (!async_alloc) {
+                e = cudaMalloc(&ptr, bytes);
+            }
         } else {
             e = cudaMalloc(&ptr, bytes);
         }
         if (e != cudaSuccess) return Status::out_of_memory(cuda_err_str(e));
-        return BufferPtr(std::make_shared<CudaBuffer>(*this, dev_id_, ptr, bytes, domain, host_vis));
+        return BufferPtr(std::make_shared<CudaBuffer>(*this, dev_id_, ptr, bytes, domain, host_vis,
+                                                      async_alloc, stream_->handle()));
     }
 
     Status copy_to_device(Buffer& dst, std::size_t dst_offset,
@@ -322,6 +369,12 @@ public:
         if (bytes == 0) return Status::ok();
         cudaSetDevice(dev_id_);
         auto* dst_ptr = static_cast<uint8_t*>(dst.native_handle()) + dst_offset;
+        if (pinned_h2d_ && bytes <= kPinnedH2DBytes) {
+            std::memcpy(pinned_h2d_, src, bytes);
+            cudaError_t e = cudaMemcpyAsync(dst_ptr, pinned_h2d_, bytes, cudaMemcpyHostToDevice, stream_->handle());
+            if (e != cudaSuccess) return Status::device_error(cuda_err_str(e));
+            return stream_->synchronize();
+        }
         cudaError_t e = cudaMemcpyAsync(dst_ptr, src, bytes, cudaMemcpyHostToDevice, stream_->handle());
         if (e != cudaSuccess) return Status::device_error(cuda_err_str(e));
         return stream_->synchronize();
@@ -333,6 +386,14 @@ public:
         if (bytes == 0) return Status::ok();
         cudaSetDevice(dev_id_);
         const auto* src_ptr = static_cast<const uint8_t*>(src.native_handle()) + src_offset;
+        if (pinned_d2h_ && bytes <= kPinnedD2HBytes) {
+            cudaError_t e = cudaMemcpyAsync(pinned_d2h_, src_ptr, bytes, cudaMemcpyDeviceToHost, stream_->handle());
+            if (e != cudaSuccess) return Status::device_error(cuda_err_str(e));
+            Status st = stream_->synchronize();
+            if (!st) return st;
+            std::memcpy(dst, pinned_d2h_, bytes);
+            return Status::ok();
+        }
         cudaError_t e = cudaMemcpyAsync(dst, src_ptr, bytes, cudaMemcpyDeviceToHost, stream_->handle());
         if (e != cudaSuccess) return Status::device_error(cuda_err_str(e));
         return stream_->synchronize();
@@ -466,11 +527,20 @@ public:
             return check_launch();
         }
         const auto mma = has_tensor_cores_ ? si::gpu::GpuMmaKind::CudaWmma : si::gpu::GpuMmaKind::None;
+        RadGgmlQ8_1* q8_ptr = nullptr;
+        if (p.M < 16u && (p.K & 31u) == 0u) {
+            const std::size_t q8_bytes = static_cast<std::size_t>(p.M) * (p.K >> 5) * sizeof(RadGgmlQ8_1);
+            if (!q8_act_ || q8_act_->size_bytes() < q8_bytes) {
+                auto qb = allocate(q8_bytes, MemDomain::DeviceLocal);
+                if (qb) q8_act_ = std::move(*qb);
+            }
+            if (q8_act_) q8_ptr = static_cast<RadGgmlQ8_1*>(q8_act_->native_handle());
+        }
         if (!si::gpu::launch_ggml_gemm(p.b_dtype, stream_->handle(), mma,
                                        static_cast<const float*>(a.native_handle()),
                                        static_cast<const uint8_t*>(b.native_handle()),
                                        static_cast<float*>(c.native_handle()),
-                                       p.M, p.N, p.K, p.alpha, p.beta)) {
+                                       p.M, p.N, p.K, p.alpha, p.beta, q8_ptr)) {
             return Status::unimplemented(std::string("cuda op_gemm unsupported b_dtype: ") + dtype_name(p.b_dtype));
         }
         return check_launch();
@@ -535,8 +605,8 @@ public:
             const uint32_t min_kv = (p.sliding_window > 0u && max_kv > p.sliding_window)
                                         ? (max_kv - p.sliding_window) : 0u;
             const uint32_t span = (max_kv > min_kv) ? (max_kv - min_kv) : 0u;
-            if (span >= 256u) {
-                const uint32_t num_splits = std::min<uint32_t>(16u, (span + 127u) / 128u);
+            if (span >= 64u) {
+                const uint32_t num_splits = std::min<uint32_t>(16u, (span + 31u) / 32u);
                 const std::size_t po_bytes = static_cast<std::size_t>(p.n_heads) * num_splits * p.head_dim * sizeof(float);
                 const std::size_t ml_bytes = static_cast<std::size_t>(p.n_heads) * num_splits * 2u * sizeof(float);
                 if (!splitk_po_ || splitk_po_->size_bytes() < po_bytes) {
@@ -593,10 +663,16 @@ public:
     }
 
 private:
+    static constexpr std::size_t kPinnedH2DBytes = 64u * 1024u;
+    static constexpr std::size_t kPinnedD2HBytes = 1024u * 1024u;
     int dev_id_ = 0;
     bool has_tensor_cores_ = false;
+    bool use_mem_pool_ = false;
+    void* pinned_h2d_ = nullptr;
+    void* pinned_d2h_ = nullptr;
     DeviceInfo info_{};
     std::unique_ptr<CudaStream> stream_;
+    BufferPtr q8_act_;
     BufferPtr splitk_po_;
     BufferPtr splitk_ml_;
 };

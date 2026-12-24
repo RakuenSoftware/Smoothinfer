@@ -44,6 +44,9 @@ __device__ __forceinline__ void kv_fwht_shared(float* s_vec, uint32_t tid, uint3
 }
 
 __device__ __forceinline__ float kv_f16_to_f32(uint16_t h) {
+#if defined(__CUDA_ARCH__)
+    return __half2float(__ushort_as_half(h));
+#else
     const uint32_t s = static_cast<uint32_t>(h & 0x8000u) << 16;
     uint32_t e = (h >> 10) & 0x1Fu;
     uint32_t m = h & 0x3FFu;
@@ -60,9 +63,13 @@ __device__ __forceinline__ float kv_f16_to_f32(uint16_t h) {
         bits = s | (e << 23) | ((m & 0x3FFu) << 13);
     }
     return __uint_as_float(bits);
+#endif
 }
 
 __device__ __forceinline__ uint16_t kv_f32_to_f16(float f) {
+#if defined(__CUDA_ARCH__)
+    return __half_as_ushort(__float2half(f));
+#else
     const uint32_t x = __float_as_uint(f);
     const uint32_t sign = (x >> 16) & 0x8000u;
     const int32_t exp = static_cast<int32_t>((x >> 23) & 0xFFu) - 127 + 15;
@@ -75,6 +82,27 @@ __device__ __forceinline__ uint16_t kv_f32_to_f16(float f) {
     }
     if (exp >= 31) return static_cast<uint16_t>(sign | 0x7BFFu);
     return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10) | ((mant + 0x1000u) >> 13));
+#endif
+}
+
+// Fast 1-barrier 64-thread reduction (replaces 8 __syncthreads() per KV token!).
+__device__ __forceinline__ float attn_reduce64_sum(float v, float s_w[2][2], uint32_t tid, uint32_t parity) {
+#if defined(__CUDACC__)
+    v += __shfl_down_sync(0xFFFFFFFFu, v, 16);
+    v += __shfl_down_sync(0xFFFFFFFFu, v, 8);
+    v += __shfl_down_sync(0xFFFFFFFFu, v, 4);
+    v += __shfl_down_sync(0xFFFFFFFFu, v, 2);
+    v += __shfl_down_sync(0xFFFFFFFFu, v, 1);
+#elif defined(__HIPCC__)
+    v += __shfl_down(v, 16, 32);
+    v += __shfl_down(v, 8, 32);
+    v += __shfl_down(v, 4, 32);
+    v += __shfl_down(v, 2, 32);
+    v += __shfl_down(v, 1, 32);
+#endif
+    if ((tid & 31u) == 0u) s_w[parity][tid >> 5] = v;
+    __syncthreads();
+    return s_w[parity][0] + s_w[parity][1];
 }
 
 __device__ __forceinline__ uint32_t kv_head_words_dev(uint32_t dt, uint32_t hd) {
@@ -119,7 +147,7 @@ __global__ void k_attention_quant(const float* __restrict__ Q, const uint32_t* _
     const uint32_t work = blockIdx.x;
     if (work >= seq_q * n_heads) return;
 
-    __shared__ float s_dot[64];
+    __shared__ float s_w[2][2];
     __shared__ float s_vec[512];
 
     const uint32_t tid = threadIdx.x;
@@ -169,13 +197,8 @@ __global__ void k_attention_quant(const float* __restrict__ Q, const uint32_t* _
             const uint32_t d = tid + s * 64u;
             if (d < head_dim) partial = fmaf(q_reg[s], kv_load_elem(K, kv_base_w, d, head_dim, kv_dtype, k_sc), partial);
         }
-        s_dot[tid] = partial;
-        __syncthreads();
-        for (uint32_t st = 32u; st > 0; st >>= 1) {
-            if (tid < st) s_dot[tid] += s_dot[tid + st];
-            __syncthreads();
-        }
-        float score = s_dot[0] * scale;
+        const float dot = attn_reduce64_sum(partial, s_w, tid, tk & 1u);
+        float score = dot * scale;
         if (logit_softcap > 0.0f) score = logit_softcap * tanhf(score / logit_softcap);
         const float m_new = fmaxf(m_run, score);
         const float alpha = expf(m_run - m_new);
@@ -188,7 +211,6 @@ __global__ void k_attention_quant(const float* __restrict__ Q, const uint32_t* _
             if (d < head_dim) o_acc[s] = fmaf(o_acc[s], alpha, p * kv_load_elem(V, kv_base_w, d, head_dim, kv_dtype, v_sc));
         }
         m_run = m_new;
-        __syncthreads();
     }
 
     const float inv_l = l_run > 0.0f ? (1.0f / l_run) : 0.0f;
@@ -226,7 +248,7 @@ __global__ void k_attention_splitk(const float* __restrict__ Q, const uint32_t* 
     const uint32_t sp = blockIdx.y;
     if (h >= n_heads || sp >= num_splits) return;
 
-    __shared__ float s_dot[64];
+    __shared__ float s_w[2][2];
     __shared__ float s_vec[512];
 
     const uint32_t tid = threadIdx.x;
@@ -277,13 +299,8 @@ __global__ void k_attention_splitk(const float* __restrict__ Q, const uint32_t* 
             const uint32_t d = tid + s * 64u;
             if (d < head_dim) partial = fmaf(q_reg[s], kv_load_elem(K, kv_base_w, d, head_dim, kv_dtype, k_sc), partial);
         }
-        s_dot[tid] = partial;
-        __syncthreads();
-        for (uint32_t st = 32u; st > 0; st >>= 1) {
-            if (tid < st) s_dot[tid] += s_dot[tid + st];
-            __syncthreads();
-        }
-        float score = s_dot[0] * scale;
+        const float dot = attn_reduce64_sum(partial, s_w, tid, tk & 1u);
+        float score = dot * scale;
         if (logit_softcap > 0.0f) score = logit_softcap * tanhf(score / logit_softcap);
         const float m_new = fmaxf(m_run, score);
         const float alpha = expf(m_run - m_new);
@@ -296,7 +313,6 @@ __global__ void k_attention_splitk(const float* __restrict__ Q, const uint32_t* 
             if (d < head_dim) o_acc[s] = fmaf(o_acc[s], alpha, p * kv_load_elem(V, kv_base_w, d, head_dim, kv_dtype, v_sc));
         }
         m_run = m_new;
-        __syncthreads();
     }
 
     const uint32_t slot = h * num_splits + sp;

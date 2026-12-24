@@ -480,11 +480,20 @@ public:
                                p.M, p.N, p.K, p.trans_b ? 1u : 0u, p.alpha, p.beta);
             return check_launch();
         }
+        RadGgmlQ8_1* q8_ptr = nullptr;
+        if (p.M < 16u && (p.K & 31u) == 0u) {
+            const std::size_t q8_bytes = static_cast<std::size_t>(p.M) * (p.K >> 5) * sizeof(RadGgmlQ8_1);
+            if (!q8_act_ || q8_act_->size_bytes() < q8_bytes) {
+                auto qb = allocate(q8_bytes, MemDomain::DeviceLocal);
+                if (qb) q8_act_ = std::move(*qb);
+            }
+            if (q8_act_) q8_ptr = static_cast<RadGgmlQ8_1*>(q8_act_->native_handle());
+        }
         if (!si::gpu::launch_ggml_gemm(p.b_dtype, stream_->handle(), mma_kind_,
                                        static_cast<const float*>(a.native_handle()),
                                        static_cast<const uint8_t*>(b.native_handle()),
                                        static_cast<float*>(c.native_handle()),
-                                       p.M, p.N, p.K, p.alpha, p.beta)) {
+                                       p.M, p.N, p.K, p.alpha, p.beta, q8_ptr)) {
             return Status::unimplemented(std::string("hip op_gemm unsupported b_dtype: ") + dtype_name(p.b_dtype));
         }
         return check_launch();
@@ -614,6 +623,7 @@ private:
     si::gpu::GpuMmaKind mma_kind_ = si::gpu::GpuMmaKind::None;
     DeviceInfo info_{};
     std::unique_ptr<HipStream> stream_;
+    BufferPtr q8_act_;
     BufferPtr splitk_po_;
     BufferPtr splitk_ml_;
 };

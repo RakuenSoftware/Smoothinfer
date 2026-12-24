@@ -205,6 +205,17 @@ private:
         DType orig_dtype = DType::F32;
     };
 
+    // Persistent per-device activation scratch arena (eliminates ~420 allocations/token!).
+    struct DeviceScratch {
+        BufferPtr h_a, h_b;
+        BufferPtr norm, proj_out, post_norm;
+        BufferPtr q, k, v, attn_out;
+        BufferPtr gate, up, act, down;
+        BufferPtr ids, lm_h, lm_norm, logits;
+    };
+    DeviceScratch& scratch_for(Device& dev) { return scratch_[&dev]; }
+    static StatusOr<BufferPtr> ensure_scratch(Device& dev, BufferPtr& slot, std::size_t bytes);
+
     ModelConfig cfg_{};
     PlacementPlan plan_{};
     Tokenizer tokenizer_{};
@@ -217,6 +228,7 @@ private:
     std::shared_ptr<LoraAdapter> active_lora_;
     std::vector<MergedWeightBackup> merged_lora_backups_;
     std::vector<std::shared_ptr<ControlVector>> cvecs_;
+    std::unordered_map<Device*, DeviceScratch> scratch_;
 
     WeightBuf token_embd_;
     WeightBuf output_norm_;

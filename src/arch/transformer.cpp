@@ -806,6 +806,16 @@ StatusOr<uint32_t> TransformerModel::promote_hot_experts(Device* fast_device, fl
     return swaps;
 }
 
+StatusOr<BufferPtr> TransformerModel::ensure_scratch(Device& dev, BufferPtr& slot, std::size_t bytes) {
+    if (bytes == 0) bytes = 64;
+    if (!slot || slot->size_bytes() < bytes) {
+        auto b_or = dev.allocate(bytes, MemDomain::DeviceLocal);
+        if (!b_or) return b_or.status();
+        slot = std::move(*b_or);
+    }
+    return slot;
+}
+
 StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk(
     std::span<const int32_t> tokens, uint32_t pos_offset) {
     if (tokens.empty()) {
@@ -815,16 +825,17 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk(
     const uint32_t H = cfg_.hidden_size;
     const std::size_t h_bytes = static_cast<std::size_t>(seq_q) * H * sizeof(float);
 
-    // 1. Token embedding on embed_device.
+    // 1. Token embedding on embed_device (using persistent scratch arena — zero per-step malloc!).
     Device* cur_dev = plan_.embed_device;
-    auto ids_or = cur_dev->allocate(tokens.size() * sizeof(int32_t), MemDomain::DeviceLocal);
+    auto& esc = scratch_for(*cur_dev);
+    auto ids_or = ensure_scratch(*cur_dev, esc.ids, tokens.size() * sizeof(int32_t));
     if (!ids_or) return ids_or.status();
     Status st = cur_dev->copy_to_device(**ids_or, 0, tokens.data(), tokens.size() * sizeof(int32_t));
     if (!st) return st;
 
-    auto h_or = cur_dev->allocate(h_bytes, MemDomain::DeviceLocal);
+    auto h_or = ensure_scratch(*cur_dev, esc.h_a, h_bytes);
     if (!h_or) return h_or.status();
-    BufferPtr h_buf = std::move(*h_or);
+    BufferPtr h_buf = *h_or;
 
     st = cur_dev->op_embedding(cur_dev->default_stream(), *token_embd_.buf, **ids_or, *h_buf,
                                EmbeddingParams{
@@ -1028,19 +1039,25 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
 
         // Cross-device pipeline handoff if layer's attention device differs from current resident device.
         if (cur_dev != lw.attn_dev) {
-            auto next_h = lw.attn_dev->allocate(h_bytes, MemDomain::DeviceLocal);
+            auto& nsc = scratch_for(*lw.attn_dev);
+            auto next_h = ensure_scratch(*lw.attn_dev, nsc.h_a, h_bytes);
             if (!next_h) return next_h.status();
             st = transfer_buffer(*cur_dev, *h_buf, 0, *lw.attn_dev, **next_h, 0, h_bytes);
             if (!st) return st;
-            h_buf = std::move(*next_h);
+            h_buf = *next_h;
             cur_dev = lw.attn_dev;
         }
 
         Device& adev = *lw.attn_dev;
         Stream& as = adev.default_stream();
+        auto& asc = scratch_for(adev);
 
-        auto norm_buf = *adev.allocate(h_bytes);
-        auto proj_out = *adev.allocate(h_bytes);
+        auto norm_buf_or = ensure_scratch(adev, asc.norm, h_bytes);
+        if (!norm_buf_or) return norm_buf_or.status();
+        BufferPtr norm_buf = *norm_buf_or;
+        auto proj_out_or = ensure_scratch(adev, asc.proj_out, h_bytes);
+        if (!proj_out_or) return proj_out_or.status();
+        BufferPtr proj_out = *proj_out_or;
 
         if (!(st = adev.op_rmsnorm(as, *h_buf, *lw.attn_norm.buf, *norm_buf,
                                    {.rows = seq_q, .cols = H, .eps = cfg_.rms_norm_eps,
@@ -1246,10 +1263,17 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
                                       seq_q, H, cfg_.num_heads * v_d))) return st;
             }
         } else {
-            auto q_buf = *adev.allocate(static_cast<std::size_t>(seq_q) * Q_dim * sizeof(float));
-            auto k_buf = *adev.allocate(static_cast<std::size_t>(seq_q) * KV_dim * sizeof(float));
-            auto v_buf = *adev.allocate(static_cast<std::size_t>(seq_q) * KV_dim * sizeof(float));
-            auto attn_out = *adev.allocate(static_cast<std::size_t>(seq_q) * Q_dim * sizeof(float));
+            auto q_buf_or = ensure_scratch(adev, asc.q, static_cast<std::size_t>(seq_q) * Q_dim * sizeof(float));
+            auto k_buf_or = ensure_scratch(adev, asc.k, static_cast<std::size_t>(seq_q) * KV_dim * sizeof(float));
+            auto v_buf_or = ensure_scratch(adev, asc.v, static_cast<std::size_t>(seq_q) * KV_dim * sizeof(float));
+            auto attn_out_or = ensure_scratch(adev, asc.attn_out, static_cast<std::size_t>(seq_q) * Q_dim * sizeof(float));
+            if (!q_buf_or || !k_buf_or || !v_buf_or || !attn_out_or) {
+                return Status::out_of_memory("attention scratch allocation failed");
+            }
+            BufferPtr q_buf = *q_buf_or;
+            BufferPtr k_buf = *k_buf_or;
+            BufferPtr v_buf = *v_buf_or;
+            BufferPtr attn_out = *attn_out_or;
 
             if (!(st = run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, *norm_buf, lw.wq, *q_buf, seq_q, Q_dim, H))) return st;
             if (!(st = run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, *norm_buf, lw.wk, *k_buf, seq_q, KV_dim, H))) return st;
@@ -1290,31 +1314,38 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
 
         // Optional Gemma 2/3 post-attention RMSNorm before residual add
         if (lw.post_attn_norm.buf) {
-            auto pn = *adev.allocate(h_bytes);
-            if (!(st = adev.op_rmsnorm(as, *proj_out, *lw.post_attn_norm.buf, *pn,
+            auto pn_or = ensure_scratch(adev, asc.post_norm, h_bytes);
+            if (!pn_or) return pn_or.status();
+            if (!(st = adev.op_rmsnorm(as, *proj_out, *lw.post_attn_norm.buf, **pn_or,
                                        {.rows = seq_q, .cols = H, .eps = cfg_.rms_norm_eps,
                                         .add_one = cfg_.rms_norm_add_one}))) return st;
-            proj_out = std::move(pn);
+            proj_out = *pn_or;
         }
 
-        // Residual add: h = h + proj_out
-        auto h_after_attn = *adev.allocate(h_bytes);
-        if (!(st = adev.op_add(as, *h_buf, *proj_out, *h_after_attn, {.count = seq_q * H}))) return st;
-        h_buf = std::move(h_after_attn);
+        // Residual add: h = h + proj_out (ping-pong between asc.h_a and asc.h_b, zero alloc!)
+        BufferPtr& alt_attn_slot = (h_buf.get() == asc.h_a.get()) ? asc.h_b : asc.h_a;
+        auto h_after_attn_or = ensure_scratch(adev, alt_attn_slot, h_bytes);
+        if (!h_after_attn_or) return h_after_attn_or.status();
+        if (!(st = adev.op_add(as, *h_buf, *proj_out, **h_after_attn_or, {.count = seq_q * H}))) return st;
+        h_buf = *h_after_attn_or;
 
         // Move to ffn_dev if attention and FFN are split across devices.
         if (cur_dev != lw.ffn_dev) {
-            auto next_h = lw.ffn_dev->allocate(h_bytes, MemDomain::DeviceLocal);
+            auto& nsc = scratch_for(*lw.ffn_dev);
+            auto next_h = ensure_scratch(*lw.ffn_dev, nsc.h_a, h_bytes);
             if (!next_h) return next_h.status();
             st = transfer_buffer(*cur_dev, *h_buf, 0, *lw.ffn_dev, **next_h, 0, h_bytes);
             if (!st) return st;
-            h_buf = std::move(*next_h);
+            h_buf = *next_h;
             cur_dev = lw.ffn_dev;
         }
 
         Device& fdev = *lw.ffn_dev;
         Stream& fs = fdev.default_stream();
-        auto ffn_norm_out = *fdev.allocate(h_bytes);
+        auto& fsc = scratch_for(fdev);
+        auto ffn_norm_out_or = ensure_scratch(fdev, fsc.norm, h_bytes);
+        if (!ffn_norm_out_or) return ffn_norm_out_or.status();
+        BufferPtr ffn_norm_out = *ffn_norm_out_or;
         if (!(st = fdev.op_rmsnorm(fs, *h_buf, *lw.ffn_norm.buf, *ffn_norm_out,
                                    {.rows = seq_q, .cols = H, .eps = cfg_.rms_norm_eps,
                                     .add_one = cfg_.rms_norm_add_one}))) return st;
@@ -1322,10 +1353,17 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
         if (!cfg_.is_moe()) {
             const uint32_t FF = cfg_.intermediate_size;
             const std::size_t ff_bytes = static_cast<std::size_t>(seq_q) * FF * sizeof(float);
-            auto gate_buf = *fdev.allocate(ff_bytes);
-            auto up_buf = *fdev.allocate(ff_bytes);
-            auto act_buf = *fdev.allocate(ff_bytes);
-            auto down_buf = *fdev.allocate(h_bytes);
+            auto gate_buf_or = ensure_scratch(fdev, fsc.gate, ff_bytes);
+            auto up_buf_or   = ensure_scratch(fdev, fsc.up, ff_bytes);
+            auto act_buf_or  = ensure_scratch(fdev, fsc.act, ff_bytes);
+            auto down_buf_or = ensure_scratch(fdev, fsc.down, h_bytes);
+            if (!gate_buf_or || !up_buf_or || !act_buf_or || !down_buf_or) {
+                return Status::out_of_memory("FFN scratch allocation failed");
+            }
+            BufferPtr gate_buf = *gate_buf_or;
+            BufferPtr up_buf   = *up_buf_or;
+            BufferPtr act_buf  = *act_buf_or;
+            BufferPtr down_buf = *down_buf_or;
 
             if (!(st = run_linear(fdev, lw.prefill_npu_dev, lw.npu_prefill_thresh, *ffn_norm_out, lw.ffn_gate, *gate_buf, seq_q, FF, H))) return st;
             if (!(st = run_linear(fdev, lw.prefill_npu_dev, lw.npu_prefill_thresh, *ffn_norm_out, lw.ffn_up, *up_buf, seq_q, FF, H))) return st;
@@ -1333,16 +1371,19 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
             if (!(st = run_linear(fdev, lw.prefill_npu_dev, lw.npu_prefill_thresh, *act_buf, lw.ffn_down, *down_buf, seq_q, H, FF))) return st;
 
             if (lw.post_ffn_norm.buf) {
-                auto pfn = *fdev.allocate(h_bytes);
-                if (!(st = fdev.op_rmsnorm(fs, *down_buf, *lw.post_ffn_norm.buf, *pfn,
+                auto pfn_or = ensure_scratch(fdev, fsc.post_norm, h_bytes);
+                if (!pfn_or) return pfn_or.status();
+                if (!(st = fdev.op_rmsnorm(fs, *down_buf, *lw.post_ffn_norm.buf, **pfn_or,
                                            {.rows = seq_q, .cols = H, .eps = cfg_.rms_norm_eps,
                                             .add_one = cfg_.rms_norm_add_one}))) return st;
-                down_buf = std::move(pfn);
+                down_buf = *pfn_or;
             }
 
-            auto h_next = *fdev.allocate(h_bytes);
-            if (!(st = fdev.op_add(fs, *h_buf, *down_buf, *h_next, {.count = seq_q * H}))) return st;
-            h_buf = std::move(h_next);
+            BufferPtr& alt_ffn_slot = (h_buf.get() == fsc.h_a.get()) ? fsc.h_b : fsc.h_a;
+            auto h_next_or = ensure_scratch(fdev, alt_ffn_slot, h_bytes);
+            if (!h_next_or) return h_next_or.status();
+            if (!(st = fdev.op_add(fs, *h_buf, *down_buf, **h_next_or, {.count = seq_q * H}))) return st;
+            h_buf = *h_next_or;
         } else {
             // Heterogeneous Per-Expert MoE Execution: each expert runs natively on its assigned device!
             const uint32_t E = cfg_.num_experts;
@@ -1436,24 +1477,34 @@ StatusOr<std::vector<float>> TransformerModel::run_lm_head_last(
 
     Device& ldev = *plan_.lm_head_device;
     Stream& ls = ldev.default_stream();
+    auto& lsc = scratch_for(ldev);
     const std::size_t last_tok_bytes = static_cast<std::size_t>(H) * sizeof(float);
     const std::size_t last_tok_off = static_cast<std::size_t>(seq_q - 1) * last_tok_bytes;
 
-    auto last_h = *ldev.allocate(last_tok_bytes);
-    Status st = transfer_buffer(*cur_dev, h_buf, last_tok_off, ldev, *last_h, 0, last_tok_bytes);
-    if (!st) return st;
+    const Buffer* norm_in = &h_buf;
+    Status st = Status::ok();
+    if (cur_dev != &ldev || seq_q > 1) {
+        auto last_h_or = ensure_scratch(ldev, lsc.lm_h, last_tok_bytes);
+        if (!last_h_or) return last_h_or.status();
+        st = transfer_buffer(*cur_dev, h_buf, last_tok_off, ldev, **last_h_or, 0, last_tok_bytes);
+        if (!st) return st;
+        norm_in = last_h_or->get();
+    }
 
-    auto final_norm = *ldev.allocate(last_tok_bytes);
-    if (!(st = ldev.op_rmsnorm(ls, *last_h, *output_norm_.buf, *final_norm,
+    auto final_norm_or = ensure_scratch(ldev, lsc.lm_norm, last_tok_bytes);
+    if (!final_norm_or) return final_norm_or.status();
+    if (!(st = ldev.op_rmsnorm(ls, *norm_in, *output_norm_.buf, **final_norm_or,
                                {.rows = 1, .cols = H, .eps = cfg_.rms_norm_eps,
                                 .add_one = cfg_.rms_norm_add_one}))) return st;
 
-    auto logits_buf = *ldev.allocate(static_cast<std::size_t>(cfg_.vocab_size) * sizeof(float));
-    if (!(st = ldev.op_gemm(ls, *final_norm, *lm_head_.buf, *logits_buf,
+    const std::size_t logits_bytes = static_cast<std::size_t>(cfg_.vocab_size) * sizeof(float);
+    auto logits_buf_or = ensure_scratch(ldev, lsc.logits, logits_bytes);
+    if (!logits_buf_or) return logits_buf_or.status();
+    if (!(st = ldev.op_gemm(ls, **final_norm_or, *lm_head_.buf, **logits_buf_or,
                             {.M = 1, .N = cfg_.vocab_size, .K = H, .trans_b = true, .b_dtype = lm_head_.dtype}))) return st;
 
     std::vector<float> logits(cfg_.vocab_size);
-    if (!(st = ldev.copy_from_device(logits.data(), *logits_buf, 0, logits.size() * sizeof(float)))) {
+    if (!(st = ldev.copy_from_device(logits.data(), **logits_buf_or, 0, logits_bytes))) {
         return st;
     }
     if (cfg_.final_logit_softcapping > 0.0f) {
