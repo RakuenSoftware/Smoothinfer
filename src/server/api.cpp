@@ -916,9 +916,10 @@ void ApiRouter::handle_chat_completions(const HttpRequest& req, HttpResponseWrit
 
     const auto tmpl_info = scheduler_.model_template_info(greq.model_id);
     const auto chat_msgs = extract_chat_messages("", j.find("messages"), extra_sys);
+    const std::string effective_bos = greq.native_bank_id.empty() ? tmpl_info.bos_token : std::string{};
     const auto rendered = ChatTemplateRenderer::render(
         tmpl_info.chat_template, tmpl_info.arch, chat_msgs, true,
-        tmpl_info.bos_token, tmpl_info.eos_token);
+        effective_bos, tmpl_info.eos_token);
     for (const auto& s : rendered.stop_sequences) greq.stop_sequences.push_back(s);
 
     if (!slot2_memory_text.empty()) {
@@ -927,7 +928,7 @@ void ApiRouter::handle_chat_completions(const HttpRequest& req, HttpResponseWrit
         // before Slot 2 without ever mutating client `messages`!
         const auto rendered_no_gen = ChatTemplateRenderer::render(
             tmpl_info.chat_template, tmpl_info.arch, chat_msgs, false,
-            tmpl_info.bos_token, tmpl_info.eos_token);
+            effective_bos, tmpl_info.eos_token);
         std::string gen_suffix;
         if (rendered.prompt.size() >= rendered_no_gen.prompt.size() &&
             rendered.prompt.compare(0, rendered_no_gen.prompt.size(), rendered_no_gen.prompt) == 0) {
@@ -936,11 +937,16 @@ void ApiRouter::handle_chat_completions(const HttpRequest& req, HttpResponseWrit
         } else {
             greq.prompt_text = rendered.prompt;
         }
-        const std::vector<ChatMessage> s2_msg = {
-            ChatMessage{"system", "<aimee-memory>\n" + slot2_memory_text + "\n</aimee-memory>"}
-        };
-        greq.slot2_memory_prompt = ChatTemplateRenderer::render(
-            tmpl_info.chat_template, tmpl_info.arch, s2_msg, false, "", "").prompt;
+        if (tmpl_info.arch == "nemochonk" || tmpl_info.arch == "mistral") {
+            // Splice Slot 2 cleanly inside the open [INST] turn BEFORE the closing [/INST] suffix!
+            greq.slot2_memory_prompt = "\n\n<aimee-memory>\n" + slot2_memory_text + "\n</aimee-memory>";
+        } else {
+            const std::vector<ChatMessage> s2_msg = {
+                ChatMessage{"system", "<aimee-memory>\n" + slot2_memory_text + "\n</aimee-memory>"}
+            };
+            greq.slot2_memory_prompt = ChatTemplateRenderer::render(
+                tmpl_info.chat_template, tmpl_info.arch, s2_msg, false, "", "").prompt;
+        }
         greq.generation_suffix_prompt = std::move(gen_suffix);
     } else {
         greq.prompt_text = rendered.prompt;

@@ -1,5 +1,6 @@
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -414,6 +415,49 @@ void test_synthetic_qwen4exp_end_to_end() {
             }
             std::printf("Qwen4Exp %s vs CPU max logit diff: %.6f\n", dev->info().id.c_str(), gpu_diff);
             CHECK(gpu_diff < 5e-4f, "Qwen4Exp GPU vs CPU exact parity");
+        }
+        // Verify universal Regime 2 (Full-RAM + Hot-VRAM) and Regime 3 (VRAM -> RAM -> NVMe) on gated MoE!
+        if (dev->info().id.rfind("cuda:", 0) == 0) {
+            ::setenv("SI_GPU_EXP_CACHE_SLOTS", "2", 1);
+            auto m_r2 = si::TransformerModel::load(**ar_or, *plan_gpu, 64);
+            ::unsetenv("SI_GPU_EXP_CACHE_SLOTS");
+            CHECK(m_r2.is_ok(), "Qwen4Exp gated MoE Regime 2 load ok");
+            if (m_r2) {
+                auto p2 = (*m_r2)->forward(prompt, 0);
+                auto d2 = (*m_r2)->forward(tok4, 3);
+                CHECK(p2.is_ok() && d2.is_ok(), "Qwen4Exp gated MoE Regime 2 forward ok");
+                if (d2) {
+                    float diff2 = 0.0f;
+                    for (uint32_t i = 0; i < V; ++i) diff2 = std::max(diff2, std::fabs((*d2)[i] - (*log_d)[i]));
+                    CHECK(diff2 < 5e-4f, "Qwen4Exp gated MoE Regime 2 vs CPU exact parity");
+                    CHECK((*m_r2)->stats().moe_nvme_cache_hits == 0, "Qwen4Exp Regime 2 has 0 NVMe hits");
+                    std::printf("Qwen4Exp gated MoE Regime 2 (Full-RAM+VRAM) max diff: %.6f (VRAM=%llu, RAM=%llu)\n",
+                                diff2,
+                                static_cast<unsigned long long>((*m_r2)->stats().moe_gpu_cache_hits),
+                                static_cast<unsigned long long>((*m_r2)->stats().moe_ram_cache_hits));
+                }
+            }
+            ::setenv("SI_GPU_EXP_CACHE_SLOTS", "2", 1);
+            ::setenv("SI_RAM_EXP_CACHE_SLOTS", "2", 1);
+            auto m_r3 = si::TransformerModel::load(**ar_or, *plan_gpu, 64);
+            ::unsetenv("SI_GPU_EXP_CACHE_SLOTS");
+            ::unsetenv("SI_RAM_EXP_CACHE_SLOTS");
+            CHECK(m_r3.is_ok(), "Qwen4Exp gated MoE Regime 3 load ok");
+            if (m_r3) {
+                auto p3 = (*m_r3)->forward(prompt, 0);
+                auto d3 = (*m_r3)->forward(tok4, 3);
+                CHECK(p3.is_ok() && d3.is_ok(), "Qwen4Exp gated MoE Regime 3 forward ok");
+                if (d3) {
+                    float diff3 = 0.0f;
+                    for (uint32_t i = 0; i < V; ++i) diff3 = std::max(diff3, std::fabs((*d3)[i] - (*log_d)[i]));
+                    CHECK(diff3 < 5e-4f, "Qwen4Exp gated MoE Regime 3 vs CPU exact parity");
+                    std::printf("Qwen4Exp gated MoE Regime 3 (VRAM->RAM->NVMe) max diff: %.6f (VRAM=%llu, RAM=%llu, NVMe=%llu)\n",
+                                diff3,
+                                static_cast<unsigned long long>((*m_r3)->stats().moe_gpu_cache_hits),
+                                static_cast<unsigned long long>((*m_r3)->stats().moe_ram_cache_hits),
+                                static_cast<unsigned long long>((*m_r3)->stats().moe_nvme_cache_hits));
+                }
+            }
         }
     }
 

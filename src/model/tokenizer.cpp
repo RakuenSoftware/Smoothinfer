@@ -225,7 +225,7 @@ std::vector<int32_t> Tokenizer::encode(std::string_view text, bool add_bos) cons
         out.insert(out.end(), body.begin(), body.end());
     };
 
-    if (special_tokens_.empty() || text.find('<') == std::string_view::npos) {
+    if (special_tokens_.empty() || text.find_first_of("<[") == std::string_view::npos) {
         encode_chunk(text);
         return out;
     }
@@ -235,11 +235,11 @@ std::vector<int32_t> Tokenizer::encode(std::string_view text, bool add_bos) cons
         std::size_t best_pos = std::string_view::npos;
         std::size_t best_len = 0;
         int32_t best_id = -1;
-        const std::size_t lt = text.find('<', pos);
-        if (lt != std::string_view::npos) {
-            // Find earliest special token occurrence starting at or after lt.
+        const std::size_t delim = text.find_first_of("<[", pos);
+        if (delim != std::string_view::npos) {
+            // Find earliest special token occurrence starting at or after delim (supports both <...> and [...]).
             for (const auto& [tok, id] : special_tokens_) {
-                const std::size_t f = text.find(tok, lt);
+                const std::size_t f = text.find(tok, delim);
                 if (f != std::string_view::npos &&
                     (f < best_pos || (f == best_pos && tok.size() > best_len))) {
                     best_pos = f;

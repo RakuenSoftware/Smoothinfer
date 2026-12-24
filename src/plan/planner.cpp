@@ -147,9 +147,35 @@ StatusOr<PlacementPlan> PlacementPlanner::plan(const ModelConfig& cfg,
             ratios.reserve(usable.size());
             for (const Device* d : usable) ratios.push_back(device_score(*d));
         } else {
-            // Single GPU + CPU: keep primary GPU for single-device default unless caller passes split_ratios.
-            usable.resize(1);
-            ratios = {1.0};
+            // Single GPU + CPU:
+            //   - Regime 1 (All-in-VRAM): if GPU fits the model (or MoE, which uses our 3-tier
+            //     VRAM -> RAM -> NVMe expert hierarchy on the GPU), keep everything on the primary GPU.
+            //   - Regime 2/3 for oversized dense models: spill overflow dense layers from VRAM -> RAM (CPU).
+            Device* gpu = usable[0];
+            Device* cpu = nullptr;
+            for (std::size_t i = 1; i < usable.size(); ++i) {
+                if (usable[i]->info().kind == DeviceKind::Cpu) { cpu = usable[i]; break; }
+            }
+            const bool is_gpu = (gpu->info().kind == DeviceKind::DiscreteGpu ||
+                                 gpu->info().kind == DeviceKind::IntegratedGpu);
+            const uint64_t gpu_avail = is_gpu ? gpu->query_free_mem_bytes() : 0u;
+            const double h = static_cast<double>(cfg.hidden_size);
+            const double qd = static_cast<double>(cfg.num_heads * cfg.head_dim);
+            const double kvd = static_cast<double>(cfg.num_kv_heads * cfg.head_dim);
+            const double ff = static_cast<double>(cfg.intermediate_size);
+            // Conservative quantized weight estimate (~0.75 B/param) + embeddings + headroom
+            const double est_dense_bytes =
+                (static_cast<double>(cfg.num_layers) * (h * (qd + 2.0 * kvd + h) + 3.0 * h * ff) +
+                 2.0 * static_cast<double>(cfg.vocab_size) * h) * 0.75;
+            if (is_gpu && cpu && !cfg.is_moe() && gpu_avail > 0u &&
+                est_dense_bytes > static_cast<double>(gpu_avail) * 0.85) {
+                const double gpu_frac = std::clamp((static_cast<double>(gpu_avail) * 0.80) / est_dense_bytes, 0.1, 0.9);
+                usable = {gpu, cpu};
+                ratios = {gpu_frac, 1.0 - gpu_frac};
+            } else {
+                usable = {gpu};
+                ratios = {1.0};
+            }
         }
     }
 
