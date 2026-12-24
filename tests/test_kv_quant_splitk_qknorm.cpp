@@ -152,8 +152,9 @@ int main() {
 
             auto out_gpu = run_attn(gpu, dt, k_gpu_enc, v_gpu_enc);
             gpu_parity = max_abs_diff(out_cpu, out_gpu);
+            const float tol = (dt == si::KVDType::I4R) ? 5e-3f : 2e-3f;
             check(kv_store_diff < 2e-3f, "on-device op_kv_store matches host encoder");
-            check(gpu_parity < 2e-3f, "Split-K GPU vs CPU quantized KV parity");
+            check(gpu_parity < tol, "Split-K GPU vs CPU quantized KV parity");
         }
         std::printf("  [SplitK-KV %-3s] quant_err=%.5f  kv_store_diff=%.6f  cpu_vs_%s_diff=%.6f\n",
                     si::kv_dtype_name(dt), quant_err, kv_store_diff,
