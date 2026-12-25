@@ -479,7 +479,7 @@ public:
             }
         }
         if (!(st = create_pipeline(spirv::attention_reduce_spv, spirv::attention_reduce_spv_words, 3, 16, pipe_attention_reduce_))) return st;
-        if (!(st = create_pipeline(spirv::kv_store_spv, spirv::kv_store_spv_words, 4, 20, pipe_kv_store_))) return st;
+        if (!(st = create_pipeline(spirv::kv_store_spv, spirv::kv_store_spv_words, 4, 20, pipe_kv_store_, w32))) return st;
         if (!(st = create_pipeline(spirv::qk_norm_rope_spv, spirv::qk_norm_rope_spv_words, 4, 32, pipe_qk_norm_rope_, w32))) return st;
         if (!(st = create_pipeline(spirv::embedding_spv, spirv::embedding_spv_words, 3, 20, pipe_embedding_))) return st;
         if (!(st = create_pipeline(spirv::scale_bias_add_spv, spirv::scale_bias_add_spv_words, 2, 16, pipe_scale_bias_add_))) return st;
@@ -1268,9 +1268,9 @@ public:
             uint32_t kv_dtype;
         } pc{p.seq_q, p.seq_kv, p.n_heads, p.n_kv_heads, p.head_dim, p.pos_offset, scale,
              p.causal ? 1u : 0u, p.sliding_window, p.logit_softcap, kv_dt};
-        // Hardware RDNA3 WMMA FlashAttention-2 prefill (Br=64 x Bc=32) for F32/F16 KV!
+        // Hardware RDNA3 WMMA FlashAttention-2 prefill (Br=64 x Bc=32) for F32/F16/I8 KV!
         if (has_attn_wmma_ && p.seq_q >= 16u && (p.head_dim == 64u || p.head_dim == 128u) &&
-            (kv_dt == 0u || kv_dt == 1u) && p.logit_softcap == 0.0f) {
+            kv_dt <= 2u && p.logit_softcap == 0.0f) {
             const uint32_t gx = (p.seq_q + 63u) / 64u;
             const uint32_t pi = (p.head_dim == 64u) ? 0u : 1u;
             return dispatch_compute(pipe_attention_prefill_wmma_[pi], {&q, &k, &v, &out},

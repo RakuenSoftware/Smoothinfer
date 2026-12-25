@@ -11,7 +11,7 @@
 // - Tile: Br=64 query rows (4 Wave32 subgroups x 16 rows) x Bc=32 KV tokens!
 // - 16x fewer KV DRAM reads vs Br=4 scalar FA2, hardware WMMA tensor cores for Q@K^T and P@V,
 //   online softmax ONCE per 32 KV tokens (skipped completely when all row alphas == 1.0!).
-// - Supports F32 (kv_dtype=0) and F16 (kv_dtype=1) KV caches, HD specialized to 64 or 128.
+// - Supports F32 (kv_dtype=0), F16 (kv_dtype=1), and I8 (kv_dtype=2) KV caches, HD specialized to 64 or 128.
 // - Grid: ((seq_q + 63) / 64, n_heads, 1), local_size = (32, 4, 1).
 layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
 
@@ -58,6 +58,14 @@ uint load_kv_pair_f16(bool is_v, uint base_w, uint pair_idx) {
     if (pc.kv_dtype == 1u) {
         return is_v ? V[base_w + pair_idx] : K[base_w + pair_idx];
     }
+    if (pc.kv_dtype == 2u) {
+        float sc = uintBitsToFloat(is_v ? V[base_w] : K[base_w]);
+        uint w = is_v ? V[base_w + 1u + (pair_idx >> 1u)] : K[base_w + 1u + (pair_idx >> 1u)];
+        int sh = int((pair_idx & 1u) * 16u);
+        float a = float(bitfieldExtract(int(w), sh,      8)) * sc;
+        float b = float(bitfieldExtract(int(w), sh + 8,  8)) * sc;
+        return pack_f16_rte(vec2(a, b));
+    }
     uint d = pair_idx << 1u;
     float a = is_v ? uintBitsToFloat(V[base_w + d])      : uintBitsToFloat(K[base_w + d]);
     float b = is_v ? uintBitsToFloat(V[base_w + d + 1u]) : uintBitsToFloat(K[base_w + d + 1u]);
@@ -74,7 +82,7 @@ void main() {
     if (q_wg >= pc.seq_q || h >= pc.n_heads) return;
 
     uint kv_h    = h / (pc.n_heads / pc.n_kv_heads);
-    uint h_words = (pc.kv_dtype == 1u) ? HD_U32 : HD;
+    uint h_words = (pc.kv_dtype == 0u) ? HD : ((pc.kv_dtype == 1u) ? HD_U32 : (1u + (HD >> 2u)));
 
     // 1. Cooperatively load Q[q_wg..q_wg+63][0..HD-1] -> packed FP16 in sQ
     uint total_q_pairs = 64u * HD_U32;

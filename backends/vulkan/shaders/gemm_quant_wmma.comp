@@ -30,10 +30,11 @@ layout(push_constant) uniform Push {
 } pc;
 
 // 16 uint32s = 32 float16_t elements + 4 uint32 bank-conflict padding = 20 uint32/row.
+uint pack_h2(f16vec2 h) {
+    return uint(float16BitsToUint16(h.x)) | (uint(float16BitsToUint16(h.y)) << 16u);
+}
 uint pack_f16_rte(vec2 v) {
-    uint lo = uint(float16BitsToUint16(float16_t(v.x)));
-    uint hi = uint(float16BitsToUint16(float16_t(v.y)));
-    return lo | (hi << 16u);
+    return pack_h2(f16vec2(v));
 }
 
 const uint SA_STRIDE_U32 = 20u;
@@ -222,35 +223,35 @@ void main() {
             vec2 dd = unpackHalf2x16(q4_h0);
             uint sc, mn;
             get_scale_min_k4_words(u, q4_h1, q4_h2, q4_h3, sc, mn);
-            vec2 vds = vec2(dd.x * float(sc));
-            vec2 vdm = vec2(-dd.y * float(mn));
+            f16vec2 hds = f16vec2(float16_t(dd.x * float(sc)));
+            f16vec2 hdm = f16vec2(float16_t(-dd.y * float(mn)));
             uint sh = (u & 1u) * 4u;
 
             uint pk;
             pk = q4_q0 >> sh;
-            sB[sb_dst +  0u] = pack_f16_rte(fma(vec2(float(pk & 0x0Fu), float((pk >>  8u) & 0x0Fu)), vds, vdm));
-            sB[sb_dst +  1u] = pack_f16_rte(fma(vec2(float((pk >> 16u) & 0x0Fu), float((pk >> 24u) & 0x0Fu)), vds, vdm));
+            sB[sb_dst +  0u] = pack_h2(fma(f16vec2(float16_t(pk & 0x0Fu), float16_t((pk >>  8u) & 0x0Fu)), hds, hdm));
+            sB[sb_dst +  1u] = pack_h2(fma(f16vec2(float16_t((pk >> 16u) & 0x0Fu), float16_t((pk >> 24u) & 0x0Fu)), hds, hdm));
             pk = q4_q1 >> sh;
-            sB[sb_dst +  2u] = pack_f16_rte(fma(vec2(float(pk & 0x0Fu), float((pk >>  8u) & 0x0Fu)), vds, vdm));
-            sB[sb_dst +  3u] = pack_f16_rte(fma(vec2(float((pk >> 16u) & 0x0Fu), float((pk >> 24u) & 0x0Fu)), vds, vdm));
+            sB[sb_dst +  2u] = pack_h2(fma(f16vec2(float16_t(pk & 0x0Fu), float16_t((pk >>  8u) & 0x0Fu)), hds, hdm));
+            sB[sb_dst +  3u] = pack_h2(fma(f16vec2(float16_t((pk >> 16u) & 0x0Fu), float16_t((pk >> 24u) & 0x0Fu)), hds, hdm));
             pk = q4_q2 >> sh;
-            sB[sb_dst +  4u] = pack_f16_rte(fma(vec2(float(pk & 0x0Fu), float((pk >>  8u) & 0x0Fu)), vds, vdm));
-            sB[sb_dst +  5u] = pack_f16_rte(fma(vec2(float((pk >> 16u) & 0x0Fu), float((pk >> 24u) & 0x0Fu)), vds, vdm));
+            sB[sb_dst +  4u] = pack_h2(fma(f16vec2(float16_t(pk & 0x0Fu), float16_t((pk >>  8u) & 0x0Fu)), hds, hdm));
+            sB[sb_dst +  5u] = pack_h2(fma(f16vec2(float16_t((pk >> 16u) & 0x0Fu), float16_t((pk >> 24u) & 0x0Fu)), hds, hdm));
             pk = q4_q3 >> sh;
-            sB[sb_dst +  6u] = pack_f16_rte(fma(vec2(float(pk & 0x0Fu), float((pk >>  8u) & 0x0Fu)), vds, vdm));
-            sB[sb_dst +  7u] = pack_f16_rte(fma(vec2(float((pk >> 16u) & 0x0Fu), float((pk >> 24u) & 0x0Fu)), vds, vdm));
+            sB[sb_dst +  6u] = pack_h2(fma(f16vec2(float16_t(pk & 0x0Fu), float16_t((pk >>  8u) & 0x0Fu)), hds, hdm));
+            sB[sb_dst +  7u] = pack_h2(fma(f16vec2(float16_t((pk >> 16u) & 0x0Fu), float16_t((pk >> 24u) & 0x0Fu)), hds, hdm));
             pk = q4_q4 >> sh;
-            sB[sb_dst +  8u] = pack_f16_rte(fma(vec2(float(pk & 0x0Fu), float((pk >>  8u) & 0x0Fu)), vds, vdm));
-            sB[sb_dst +  9u] = pack_f16_rte(fma(vec2(float((pk >> 16u) & 0x0Fu), float((pk >> 24u) & 0x0Fu)), vds, vdm));
+            sB[sb_dst +  8u] = pack_h2(fma(f16vec2(float16_t(pk & 0x0Fu), float16_t((pk >>  8u) & 0x0Fu)), hds, hdm));
+            sB[sb_dst +  9u] = pack_h2(fma(f16vec2(float16_t((pk >> 16u) & 0x0Fu), float16_t((pk >> 24u) & 0x0Fu)), hds, hdm));
             pk = q4_q5 >> sh;
-            sB[sb_dst + 10u] = pack_f16_rte(fma(vec2(float(pk & 0x0Fu), float((pk >>  8u) & 0x0Fu)), vds, vdm));
-            sB[sb_dst + 11u] = pack_f16_rte(fma(vec2(float((pk >> 16u) & 0x0Fu), float((pk >> 24u) & 0x0Fu)), vds, vdm));
+            sB[sb_dst + 10u] = pack_h2(fma(f16vec2(float16_t(pk & 0x0Fu), float16_t((pk >>  8u) & 0x0Fu)), hds, hdm));
+            sB[sb_dst + 11u] = pack_h2(fma(f16vec2(float16_t((pk >> 16u) & 0x0Fu), float16_t((pk >> 24u) & 0x0Fu)), hds, hdm));
             pk = q4_q6 >> sh;
-            sB[sb_dst + 12u] = pack_f16_rte(fma(vec2(float(pk & 0x0Fu), float((pk >>  8u) & 0x0Fu)), vds, vdm));
-            sB[sb_dst + 13u] = pack_f16_rte(fma(vec2(float((pk >> 16u) & 0x0Fu), float((pk >> 24u) & 0x0Fu)), vds, vdm));
+            sB[sb_dst + 12u] = pack_h2(fma(f16vec2(float16_t(pk & 0x0Fu), float16_t((pk >>  8u) & 0x0Fu)), hds, hdm));
+            sB[sb_dst + 13u] = pack_h2(fma(f16vec2(float16_t((pk >> 16u) & 0x0Fu), float16_t((pk >> 24u) & 0x0Fu)), hds, hdm));
             pk = q4_q7 >> sh;
-            sB[sb_dst + 14u] = pack_f16_rte(fma(vec2(float(pk & 0x0Fu), float((pk >>  8u) & 0x0Fu)), vds, vdm));
-            sB[sb_dst + 15u] = pack_f16_rte(fma(vec2(float((pk >> 16u) & 0x0Fu), float((pk >> 24u) & 0x0Fu)), vds, vdm));
+            sB[sb_dst + 14u] = pack_h2(fma(f16vec2(float16_t(pk & 0x0Fu), float16_t((pk >>  8u) & 0x0Fu)), hds, hdm));
+            sB[sb_dst + 15u] = pack_h2(fma(f16vec2(float16_t((pk >> 16u) & 0x0Fu), float16_t((pk >> 24u) & 0x0Fu)), hds, hdm));
         } else if (B_DTYPE == 3u) {
             // Q8_0 (34 bytes per 32 elems) — ZERO-BRANCH sliding word loads + packHalf2x16!
             uint blk  = k0 >> 5u;
@@ -258,15 +259,13 @@ void main() {
             bool unal = (boff & 2u) != 0u;
             uint wi   = boff >> 2u;
             uint prev = B[wi];
-            float d   = unal ? unpackHalf2x16(prev).y : unpackHalf2x16(prev).x;
+            f16vec2 hd = f16vec2(float16_t(unal ? unpackHalf2x16(prev).y : unpackHalf2x16(prev).x));
             for (uint g = 0u; g < 8u; ++g) {
                 uint next = B[wi + 1u + g];
                 int w = int(unal ? next : ((prev >> 16u) | (next << 16u)));
                 prev = next;
-                vec2 p0 = vec2(float(bitfieldExtract(w,  0, 8)), float(bitfieldExtract(w,  8, 8))) * d;
-                vec2 p1 = vec2(float(bitfieldExtract(w, 16, 8)), float(bitfieldExtract(w, 24, 8))) * d;
-                sB[sb_dst + (g << 1u) + 0u] = pack_f16_rte(p0);
-                sB[sb_dst + (g << 1u) + 1u] = pack_f16_rte(p1);
+                sB[sb_dst + (g << 1u) + 0u] = pack_h2(f16vec2(float16_t(bitfieldExtract(w,  0, 8)), float16_t(bitfieldExtract(w,  8, 8))) * hd);
+                sB[sb_dst + (g << 1u) + 1u] = pack_h2(f16vec2(float16_t(bitfieldExtract(w, 16, 8)), float16_t(bitfieldExtract(w, 24, 8))) * hd);
             }
         } else if (B_DTYPE == 6u) {
             // Q6_K (210 bytes per 256 elems) — cached d + all 16 scales across u=0..7 + branchless sliding loads!
@@ -290,8 +289,8 @@ void main() {
             // Select the 2-byte scale pair for (n, t): scale index = u*2 and u*2+1
             uint spair_w = (u < 2u) ? q6_s0 : ((u < 4u) ? q6_s1 : ((u < 6u) ? q6_s2 : q6_s3));
             uint spair   = spair_w >> ((u & 1u) * 16u);
-            float ds0 = q6_d * float(bitfieldExtract(int(spair), 0, 8));
-            float ds1 = q6_d * float(bitfieldExtract(int(spair), 8, 8));
+            f16vec2 hds0 = f16vec2(float16_t(q6_d * float(bitfieldExtract(int(spair), 0, 8))));
+            f16vec2 hds1 = f16vec2(float16_t(q6_d * float(bitfieldExtract(int(spair), 8, 8))));
 
             uint ql_wi = (boff + n * 64u + (t & 1u) * 32u) >> 2u;
             uint qh_wi = (boff + 128u + n * 32u) >> 2u;
@@ -306,8 +305,8 @@ void main() {
                 uint qh4 = unal ? ((qh_c >> 16u) | (qh_n << 16u)) : qh_c;
                 ql_c = ql_n; qh_c = qh_n;
                 uint q6 = ((ql4 >> lo_sh) & 0x0F0F0F0Fu) | (((qh4 >> qh_sh) & 0x03030303u) << 4u);
-                sB[sb_dst + (g << 1u) + 0u] = pack_f16_rte(vec2(float(int(q6 & 0xFFu) - 32), float(int((q6 >>  8u) & 0xFFu) - 32)) * ds0);
-                sB[sb_dst + (g << 1u) + 1u] = pack_f16_rte(vec2(float(int((q6 >> 16u) & 0xFFu) - 32), float(int((q6 >> 24u) & 0xFFu) - 32)) * ds0);
+                sB[sb_dst + (g << 1u) + 0u] = pack_h2(f16vec2(float16_t(int(q6 & 0xFFu) - 32), float16_t(int((q6 >>  8u) & 0xFFu) - 32)) * hds0);
+                sB[sb_dst + (g << 1u) + 1u] = pack_h2(f16vec2(float16_t(int((q6 >> 16u) & 0xFFu) - 32), float16_t(int((q6 >> 24u) & 0xFFu) - 32)) * hds0);
             }
             for (uint g = 4u; g < 8u; ++g) {
                 uint ql_n = B[ql_wi + g + 1u];
@@ -316,8 +315,8 @@ void main() {
                 uint qh4 = unal ? ((qh_c >> 16u) | (qh_n << 16u)) : qh_c;
                 ql_c = ql_n; qh_c = qh_n;
                 uint q6 = ((ql4 >> lo_sh) & 0x0F0F0F0Fu) | (((qh4 >> qh_sh) & 0x03030303u) << 4u);
-                sB[sb_dst + (g << 1u) + 0u] = pack_f16_rte(vec2(float(int(q6 & 0xFFu) - 32), float(int((q6 >>  8u) & 0xFFu) - 32)) * ds1);
-                sB[sb_dst + (g << 1u) + 1u] = pack_f16_rte(vec2(float(int((q6 >> 16u) & 0xFFu) - 32), float(int((q6 >> 24u) & 0xFFu) - 32)) * ds1);
+                sB[sb_dst + (g << 1u) + 0u] = pack_h2(f16vec2(float16_t(int(q6 & 0xFFu) - 32), float16_t(int((q6 >>  8u) & 0xFFu) - 32)) * hds1);
+                sB[sb_dst + (g << 1u) + 1u] = pack_h2(f16vec2(float16_t(int((q6 >> 16u) & 0xFFu) - 32), float16_t(int((q6 >> 24u) & 0xFFu) - 32)) * hds1);
             }
         } else if (B_DTYPE == 4u) {
             // Q4_0 (18 bytes per 32 elems)
