@@ -1704,9 +1704,34 @@ public:
             }
             return stream_->synchronize();
         }
-        hipError_t e = hipMemcpyAsync(dst_ptr, src, bytes, hipMemcpyHostToDevice, stream_->handle());
-        if (e != hipSuccess) return Status::device_error(hip_err_str(e));
-        return stream_->synchronize();
+        // Always stage large H2D copies through pinned host memory in chunks so ROCm's
+        // SDMA engine never faults on pageable [heap] pointers.
+        if (pinned_h2d_) {
+            const auto* src_b = static_cast<const uint8_t*>(src);
+            std::size_t off = 0;
+            while (off < bytes) {
+                const std::size_t chunk = std::min<std::size_t>(kPinnedH2DBytes, bytes - off);
+                const uint32_t slot = h2d_slot_++ & (kH2DRingSlots - 1u);
+                if (h2d_in_flight_[slot] && h2d_ev_[slot]) {
+                    (void)hipEventSynchronize(h2d_ev_[slot]);
+                }
+                auto* slot_ptr = static_cast<uint8_t*>(pinned_h2d_) + static_cast<std::size_t>(slot) * kPinnedH2DBytes;
+                std::memcpy(slot_ptr, src_b + off, chunk);
+                hipError_t e = hipMemcpyAsync(dst_ptr + off, slot_ptr, chunk, hipMemcpyHostToDevice, stream_->handle());
+                if (e != hipSuccess) return Status::device_error(hip_err_str(e));
+                if (h2d_ev_[slot]) {
+                    (void)hipEventRecord(h2d_ev_[slot], stream_->handle());
+                    h2d_in_flight_[slot] = true;
+                } else {
+                    Status st = stream_->synchronize();
+                    if (!st) return st;
+                }
+                off += chunk;
+            }
+            return stream_->synchronize();
+        }
+        hipError_t e = hipMemcpy(dst_ptr, src, bytes, hipMemcpyHostToDevice);
+        return e == hipSuccess ? Status::ok() : Status::device_error(hip_err_str(e));
     }
 
     Status copy_to_device_async(Stream&, Buffer& dst, std::size_t dst_offset,
@@ -1811,17 +1836,24 @@ public:
         if (bytes == 0) return Status::ok();
         (void)hipSetDevice(dev_id_);
         const auto* src_ptr = static_cast<const uint8_t*>(src.native_handle()) + src_offset;
-        if (pinned_d2h_ && bytes <= kPinnedD2HBytes) {
-            hipError_t e = hipMemcpyAsync(pinned_d2h_, src_ptr, bytes, hipMemcpyDeviceToHost, stream_->handle());
-            if (e != hipSuccess) return Status::device_error(hip_err_str(e));
-            Status st = stream_->synchronize();
-            if (!st) return st;
-            std::memcpy(dst, pinned_d2h_, bytes);
+        if (pinned_d2h_) {
+            auto* dst_b = static_cast<uint8_t*>(dst);
+            std::size_t off = 0;
+            while (off < bytes) {
+                const std::size_t chunk = std::min<std::size_t>(kPinnedD2HBytes, bytes - off);
+                hipError_t e = hipMemcpyAsync(pinned_d2h_, src_ptr + off, chunk, hipMemcpyDeviceToHost, stream_->handle());
+                if (e != hipSuccess) return Status::device_error(hip_err_str(e));
+                Status st = stream_->synchronize();
+                if (!st) return st;
+                std::memcpy(dst_b + off, pinned_d2h_, chunk);
+                off += chunk;
+            }
             return Status::ok();
         }
-        hipError_t e = hipMemcpyAsync(dst, src_ptr, bytes, hipMemcpyDeviceToHost, stream_->handle());
-        if (e != hipSuccess) return Status::device_error(hip_err_str(e));
-        return stream_->synchronize();
+        Status st = stream_->synchronize();
+        if (!st) return st;
+        hipError_t e = hipMemcpy(dst, src_ptr, bytes, hipMemcpyDeviceToHost);
+        return e == hipSuccess ? Status::ok() : Status::device_error(hip_err_str(e));
     }
 
     bool can_access_peer(const Device& other) const noexcept override {
