@@ -4,6 +4,7 @@ set(SI_VK_SHADERS
   argmax
   f32_to_f16
   silu_mul
+  silu_mul_f16
   rmsnorm
   softmax
   rope
@@ -18,6 +19,7 @@ set(SI_VK_SHADERS
   attention_prefill
   attention_prefill_wmma
   attention_splitk
+  attention_splitk_gqa
   attention_reduce
   kv_store
   qk_norm_rope
