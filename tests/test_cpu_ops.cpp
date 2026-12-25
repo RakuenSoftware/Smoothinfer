@@ -5,6 +5,7 @@
 #include <vector>
 
 #include "hal/registry.h"
+#include "runtime/kv_quant.h"
 
 #define SI_CHECK(cond)                                                              \
     do {                                                                            \
@@ -208,6 +209,58 @@ int main() {
         SI_CHECK(cpu->op_attention(stream, *dq, *dk, *dv, *dout, ap).is_ok());
         SI_CHECK(cpu->copy_from_device(got.data(), *dout, 0, got.size() * sizeof(float)).is_ok());
         for (float v : got) SI_CHECK(std::isfinite(v));
+    }
+
+    // 8. GQA Causal Attention with F16 and I8 KV cache (exercises AVX-512 F16/I8 fast paths on hd=128 and hd=64)
+    for (uint32_t hd : {128u, 64u}) {
+        for (si::KVDType kv_dt : {si::KVDType::F16, si::KVDType::I8}) {
+            const uint32_t seq_q = 12, seq_kv = 29, nh = 8, nkvh = 2, pos_off = 17;
+            auto hq = make_random(seq_q * nh * hd, 70 + hd);
+            auto hk_f32 = make_random(seq_kv * nkvh * hd, 71 + hd);
+            auto hv_f32 = make_random(seq_kv * nkvh * hd, 72 + hd);
+
+            const std::size_t stride = si::kv_head_stride_bytes(kv_dt, hd);
+            std::vector<uint8_t> hk_q(static_cast<std::size_t>(seq_kv) * nkvh * stride);
+            std::vector<uint8_t> hv_q(static_cast<std::size_t>(seq_kv) * nkvh * stride);
+            std::vector<float> hk_dec(hk_f32.size()), hv_dec(hv_f32.size());
+            for (std::size_t i = 0; i < static_cast<std::size_t>(seq_kv) * nkvh; ++i) {
+                si::kv_encode_heads(kv_dt, hk_f32.data() + i * hd, hk_q.data() + i * stride, 1, hd);
+                si::kv_encode_heads(kv_dt, hv_f32.data() + i * hd, hv_q.data() + i * stride, 1, hd);
+                si::kv_decode_head(kv_dt, hk_q.data() + i * stride, hk_dec.data() + i * hd, hd, false);
+                si::kv_decode_head(kv_dt, hv_q.data() + i * stride, hv_dec.data() + i * hd, hd, false);
+            }
+
+            auto dq = *cpu->allocate(hq.size() * sizeof(float));
+            auto dk_q = *cpu->allocate(hk_q.size());
+            auto dv_q = *cpu->allocate(hv_q.size());
+            auto dk_ref = *cpu->allocate(hk_dec.size() * sizeof(float));
+            auto dv_ref = *cpu->allocate(hv_dec.size() * sizeof(float));
+            auto dout_q = *cpu->allocate(hq.size() * sizeof(float));
+            auto dout_ref = *cpu->allocate(hq.size() * sizeof(float));
+
+            SI_CHECK(cpu->copy_to_device(*dq, 0, hq.data(), hq.size() * sizeof(float)).is_ok());
+            SI_CHECK(cpu->copy_to_device(*dk_q, 0, hk_q.data(), hk_q.size()).is_ok());
+            SI_CHECK(cpu->copy_to_device(*dv_q, 0, hv_q.data(), hv_q.size()).is_ok());
+            SI_CHECK(cpu->copy_to_device(*dk_ref, 0, hk_dec.data(), hk_dec.size() * sizeof(float)).is_ok());
+            SI_CHECK(cpu->copy_to_device(*dv_ref, 0, hv_dec.data(), hv_dec.size() * sizeof(float)).is_ok());
+
+            for (float softcap : {0.0f, 30.0f}) {
+                si::AttentionParams ap_q{.seq_q = seq_q, .seq_kv = seq_kv, .n_heads = nh, .n_kv_heads = nkvh,
+                                         .head_dim = hd, .pos_offset = pos_off, .scale = 0.0f, .causal = true,
+                                         .logit_softcap = softcap, .kv_dtype = kv_dt};
+                si::AttentionParams ap_ref = ap_q;
+                ap_ref.kv_dtype = si::KVDType::F32;
+
+                SI_CHECK(cpu->op_attention(stream, *dq, *dk_q, *dv_q, *dout_q, ap_q).is_ok());
+                SI_CHECK(cpu->op_attention(stream, *dq, *dk_ref, *dv_ref, *dout_ref, ap_ref).is_ok());
+
+                std::vector<float> got(hq.size()), ref(hq.size());
+                SI_CHECK(cpu->copy_from_device(got.data(), *dout_q, 0, got.size() * sizeof(float)).is_ok());
+                SI_CHECK(cpu->copy_from_device(ref.data(), *dout_ref, 0, ref.size() * sizeof(float)).is_ok());
+                SI_CHECK(approx_equal(got, ref, 1e-5f,
+                                      kv_dt == si::KVDType::F16 ? "cpu_attn_f16" : "cpu_attn_i8"));
+            }
+        }
     }
 
     std::cout << "PASS test_cpu_ops\n";

@@ -61,12 +61,9 @@ int main() {
     if (vk && vk->info().supports_dmabuf) {
         SI_CHECK(si::TransferEngine::select_path(*xdna, *vk) == si::TransferPath::ZeroCopyDmaBuf);
 
-        // Try XDNA -> Vulkan DMA-BUF import, and if RADV rejects shmem dmabuf, also test
-        // Vulkan -> XDNA DMA-BUF import so we verify live zero-copy interop on Phoenix!
         auto vk_imp = si::TransferEngine::share_dmabuf(*bo, *vk);
         if (vk_imp.is_ok()) {
             std::cout << "  [OK] Zero-copy DMA-BUF XDNA -> Vulkan import succeeded!\n";
-            // Run a Vulkan compute op reading directly from the XDNA-backed DMA-BUF!
             auto vk_ones = *vk->allocate(bytes);
             auto vk_out = *vk->allocate(bytes);
             std::vector<float> ones(count, 2.0f);
@@ -85,7 +82,6 @@ int main() {
                       << vk_imp.status().to_string() << "\n";
         }
 
-        // Also test Vulkan-exported DMA-BUF -> XDNA import.
         auto vk_dma_or = vk->allocate(bytes, si::MemDomain::DmaBuf);
         if (vk_dma_or.is_ok()) {
             SI_CHECK(vk->copy_to_device(**vk_dma_or, 0, pattern.data(), bytes).is_ok());
@@ -107,41 +103,147 @@ int main() {
         }
     }
 
-
-    // 4. Verify XDNA tiled prefill GEMM (M=20, N=64, K=256) parity on F32 and Q8_0 against CPU oracle.
+    // 4. Verify XDNA tiled prefill GEMM (M=20, N=64, K=256) and native 16-core AIE2 HW GEMMs
+    //    (exact tile 128x512x512 and edge-padded multi-tile 137x600x1280 with alpha/beta) vs CPU oracle.
     if (si::Device* cpu = reg.find_device("cpu:0")) {
-        const uint32_t M = 20, N = 64, K = 256;
-        std::vector<float> a_h(static_cast<std::size_t>(M) * K);
-        std::vector<float> b_h(static_cast<std::size_t>(N) * K);
-        for (std::size_t i = 0; i < a_h.size(); ++i) a_h[i] = std::sin(static_cast<float>(i) * 0.017f) * 0.5f;
-        for (std::size_t i = 0; i < b_h.size(); ++i) b_h[i] = std::cos(static_cast<float>(i) * 0.011f) * 0.5f;
+        auto verify_gemm = [&](const char* label, uint32_t M, uint32_t N, uint32_t K,
+                               float alpha, float beta, float tol) -> int {
+            std::vector<float> a_h(static_cast<std::size_t>(M) * K);
+            std::vector<float> b_h(static_cast<std::size_t>(N) * K);
+            std::vector<float> c_init(static_cast<std::size_t>(M) * N);
+            for (std::size_t i = 0; i < a_h.size(); ++i) a_h[i] = std::sin(static_cast<float>(i) * 0.017f) * 0.25f;
+            for (std::size_t i = 0; i < b_h.size(); ++i) b_h[i] = std::cos(static_cast<float>(i) * 0.011f) * 0.25f;
+            for (std::size_t i = 0; i < c_init.size(); ++i) c_init[i] = std::sin(static_cast<float>(i) * 0.007f);
 
-        auto xa = *xdna->allocate(a_h.size() * sizeof(float), si::MemDomain::DmaBuf);
-        auto xb = *xdna->allocate(b_h.size() * sizeof(float), si::MemDomain::DmaBuf);
-        auto xc = *xdna->allocate(static_cast<std::size_t>(M) * N * sizeof(float), si::MemDomain::DmaBuf);
-        SI_CHECK(xdna->copy_to_device(*xa, 0, a_h.data(), a_h.size() * sizeof(float)).is_ok());
-        SI_CHECK(xdna->copy_to_device(*xb, 0, b_h.data(), b_h.size() * sizeof(float)).is_ok());
-        SI_CHECK(xdna->op_gemm(xdna->default_stream(), *xa, *xb, *xc,
-                               {.M = M, .N = N, .K = K, .trans_b = true, .b_dtype = si::DType::F32}).is_ok());
-        std::vector<float> x_out(static_cast<std::size_t>(M) * N, 0.0f);
-        SI_CHECK(xdna->copy_from_device(x_out.data(), *xc, 0, x_out.size() * sizeof(float)).is_ok());
+            auto xa = *xdna->allocate(a_h.size() * sizeof(float), si::MemDomain::DmaBuf);
+            auto xb = *xdna->allocate(b_h.size() * sizeof(float), si::MemDomain::DmaBuf);
+            auto xc = *xdna->allocate(c_init.size() * sizeof(float), si::MemDomain::DmaBuf);
+            SI_CHECK(xdna->copy_to_device(*xa, 0, a_h.data(), a_h.size() * sizeof(float)).is_ok());
+            SI_CHECK(xdna->copy_to_device(*xb, 0, b_h.data(), b_h.size() * sizeof(float)).is_ok());
+            SI_CHECK(xdna->copy_to_device(*xc, 0, c_init.data(), c_init.size() * sizeof(float)).is_ok());
+            SI_CHECK(xdna->op_gemm(xdna->default_stream(), *xa, *xb, *xc,
+                                   {.M = M, .N = N, .K = K, .trans_b = true, .alpha = alpha, .beta = beta, .b_dtype = si::DType::F32}).is_ok());
+            std::vector<float> x_out(c_init.size(), 0.0f);
+            SI_CHECK(xdna->copy_from_device(x_out.data(), *xc, 0, x_out.size() * sizeof(float)).is_ok());
 
-        auto ca = *cpu->allocate(a_h.size() * sizeof(float));
-        auto cb = *cpu->allocate(b_h.size() * sizeof(float));
-        auto cc = *cpu->allocate(static_cast<std::size_t>(M) * N * sizeof(float));
-        SI_CHECK(cpu->copy_to_device(*ca, 0, a_h.data(), a_h.size() * sizeof(float)).is_ok());
-        SI_CHECK(cpu->copy_to_device(*cb, 0, b_h.data(), b_h.size() * sizeof(float)).is_ok());
-        SI_CHECK(cpu->op_gemm(cpu->default_stream(), *ca, *cb, *cc,
-                              {.M = M, .N = N, .K = K, .trans_b = true, .b_dtype = si::DType::F32}).is_ok());
-        std::vector<float> c_out(static_cast<std::size_t>(M) * N, 0.0f);
-        SI_CHECK(cpu->copy_from_device(c_out.data(), *cc, 0, c_out.size() * sizeof(float)).is_ok());
+            auto ca = *cpu->allocate(a_h.size() * sizeof(float));
+            auto cb = *cpu->allocate(b_h.size() * sizeof(float));
+            auto cc = *cpu->allocate(c_init.size() * sizeof(float));
+            SI_CHECK(cpu->copy_to_device(*ca, 0, a_h.data(), a_h.size() * sizeof(float)).is_ok());
+            SI_CHECK(cpu->copy_to_device(*cb, 0, b_h.data(), b_h.size() * sizeof(float)).is_ok());
+            SI_CHECK(cpu->copy_to_device(*cc, 0, c_init.data(), c_init.size() * sizeof(float)).is_ok());
+            SI_CHECK(cpu->op_gemm(cpu->default_stream(), *ca, *cb, *cc,
+                                  {.M = M, .N = N, .K = K, .trans_b = true, .alpha = alpha, .beta = beta, .b_dtype = si::DType::F32}).is_ok());
+            std::vector<float> c_out(c_init.size(), 0.0f);
+            SI_CHECK(cpu->copy_from_device(c_out.data(), *cc, 0, c_out.size() * sizeof(float)).is_ok());
 
-        float max_diff = 0.0f;
-        for (std::size_t i = 0; i < x_out.size(); ++i) {
-            max_diff = std::max(max_diff, std::fabs(x_out[i] - c_out[i]));
+            float max_diff = 0.0f;
+            for (std::size_t i = 0; i < x_out.size(); ++i) {
+                max_diff = std::max(max_diff, std::fabs(x_out[i] - c_out[i]));
+            }
+            std::cout << "  [OK] xdna:0 " << label << " (" << M << "x" << N << "x" << K
+                      << ") parity vs cpu:0 max_diff=" << max_diff << "\n";
+            SI_CHECK(max_diff < tol);
+            return 0;
+        };
+
+        if (verify_gemm("M=20 tiled prefill", 20, 64, 256, 1.0f, 0.0f, 0.05f) != 0) return 1;
+        if (verify_gemm("AIE2-HW exact 128x512x512", 128, 512, 512, 1.0f, 0.0f, 0.08f) != 0) return 1;
+        if (verify_gemm("AIE2-HW multi-tile edge-pad+beta", 137, 600, 1280, 0.5f, 0.25f, 0.12f) != 0) return 1;
+        if (verify_gemm("AIE2-HW 64x64x64 CU + rem_m tail", 260, 1040, 1024, 1.0f, 0.0f, 0.12f) != 0) return 1;
+
+        // 5. Verify native AIE2-HW quantized Q8_0 GEMM (M=132, N=520, K=1024) parity vs cpu:0.
+        {
+            const uint32_t M = 132, N = 520, K = 1024;
+            const uint32_t nb = K / 32u;
+            std::vector<float> a_h(static_cast<std::size_t>(M) * K);
+            for (std::size_t i = 0; i < a_h.size(); ++i) a_h[i] = std::sin(static_cast<float>(i) * 0.013f) * 0.25f;
+            std::vector<uint8_t> b_q8(static_cast<std::size_t>(N) * nb * 34u, 0);
+            for (uint32_t r = 0; r < N; ++r) {
+                for (uint32_t b = 0; b < nb; ++b) {
+                    uint8_t* blk = b_q8.data() + (static_cast<std::size_t>(r) * nb + b) * 34u;
+                    // f16 0x2900 ~= 0.0390625
+                    blk[0] = 0x00; blk[1] = 0x29;
+                    for (uint32_t j = 0; j < 32u; ++j) {
+                        const int v = static_cast<int>(((r * 7u + b * 13u + j * 5u) % 19u)) - 9;
+                        blk[2 + j] = static_cast<uint8_t>(static_cast<int8_t>(v));
+                    }
+                }
+            }
+            auto xa = *xdna->allocate(a_h.size() * sizeof(float), si::MemDomain::DmaBuf);
+            auto xb = *xdna->allocate(b_q8.size(), si::MemDomain::DmaBuf);
+            auto xc = *xdna->allocate(static_cast<std::size_t>(M) * N * sizeof(float), si::MemDomain::DmaBuf);
+            SI_CHECK(xdna->copy_to_device(*xa, 0, a_h.data(), a_h.size() * sizeof(float)).is_ok());
+            SI_CHECK(xdna->copy_to_device(*xb, 0, b_q8.data(), b_q8.size()).is_ok());
+            SI_CHECK(xdna->op_gemm(xdna->default_stream(), *xa, *xb, *xc,
+                                   {.M = M, .N = N, .K = K, .trans_b = true, .b_dtype = si::DType::Q8_0}).is_ok());
+            std::vector<float> x_out(static_cast<std::size_t>(M) * N, 0.0f);
+            SI_CHECK(xdna->copy_from_device(x_out.data(), *xc, 0, x_out.size() * sizeof(float)).is_ok());
+
+            auto ca = *cpu->allocate(a_h.size() * sizeof(float));
+            auto cb = *cpu->allocate(b_q8.size());
+            auto cc = *cpu->allocate(static_cast<std::size_t>(M) * N * sizeof(float));
+            SI_CHECK(cpu->copy_to_device(*ca, 0, a_h.data(), a_h.size() * sizeof(float)).is_ok());
+            SI_CHECK(cpu->copy_to_device(*cb, 0, b_q8.data(), b_q8.size()).is_ok());
+            SI_CHECK(cpu->op_gemm(cpu->default_stream(), *ca, *cb, *cc,
+                                  {.M = M, .N = N, .K = K, .trans_b = true, .b_dtype = si::DType::Q8_0}).is_ok());
+            std::vector<float> c_out(static_cast<std::size_t>(M) * N, 0.0f);
+            SI_CHECK(cpu->copy_from_device(c_out.data(), *cc, 0, c_out.size() * sizeof(float)).is_ok());
+
+            float max_diff = 0.0f;
+            for (std::size_t i = 0; i < x_out.size(); ++i) {
+                max_diff = std::max(max_diff, std::fabs(x_out[i] - c_out[i]));
+            }
+            std::cout << "  [OK] xdna:0 AIE2-HW quantized Q8_0 (132x520x1024) parity vs cpu:0 max_diff=" << max_diff << "\n";
+            SI_CHECK(max_diff < 0.15f);
         }
-        std::cout << "  [OK] xdna:0 M=20 tiled prefill parity vs cpu:0 max_diff=" << max_diff << "\n";
-        SI_CHECK(max_diff < 0.05f);
+
+        // Also verify quantized Q8_0 weights through AIE2 HW bulk (512 rows) + AVX-512 tail (1 row).
+        {
+            const uint32_t M = 513, N = 512, K = 512;
+            const uint32_t nb = K / 32u;
+            std::vector<float> a_h(static_cast<std::size_t>(M) * K);
+            for (std::size_t i = 0; i < a_h.size(); ++i) a_h[i] = std::sin(static_cast<float>(i) * 0.013f) * 0.25f;
+            std::vector<uint8_t> b_q8(static_cast<std::size_t>(N) * nb * 34u, 0);
+            const uint16_t d_half = 0x2948u; // ~0.00825 in FP16
+            for (uint32_t n = 0; n < N; ++n) {
+                for (uint32_t blk = 0; blk < nb; ++blk) {
+                    uint8_t* dst = b_q8.data() + (static_cast<std::size_t>(n) * nb + blk) * 34u;
+                    dst[0] = static_cast<uint8_t>(d_half & 0xFFu);
+                    dst[1] = static_cast<uint8_t>(d_half >> 8);
+                    for (uint32_t j = 0; j < 32u; ++j) {
+                        const int v = static_cast<int>(((n * 17u + blk * 31u + j * 7u) % 121u)) - 60;
+                        dst[2 + j] = static_cast<uint8_t>(static_cast<int8_t>(v));
+                    }
+                }
+            }
+            auto xa = *xdna->allocate(a_h.size() * sizeof(float), si::MemDomain::DmaBuf);
+            auto xb = *xdna->allocate(b_q8.size(), si::MemDomain::DmaBuf);
+            auto xc = *xdna->allocate(static_cast<std::size_t>(M) * N * sizeof(float), si::MemDomain::DmaBuf);
+            SI_CHECK(xdna->copy_to_device(*xa, 0, a_h.data(), a_h.size() * sizeof(float)).is_ok());
+            SI_CHECK(xdna->copy_to_device(*xb, 0, b_q8.data(), b_q8.size()).is_ok());
+            SI_CHECK(xdna->op_gemm(xdna->default_stream(), *xa, *xb, *xc,
+                                   {.M = M, .N = N, .K = K, .trans_b = true, .b_dtype = si::DType::Q8_0}).is_ok());
+            std::vector<float> x_out(static_cast<std::size_t>(M) * N, 0.0f);
+            SI_CHECK(xdna->copy_from_device(x_out.data(), *xc, 0, x_out.size() * sizeof(float)).is_ok());
+
+            auto ca = *cpu->allocate(a_h.size() * sizeof(float));
+            auto cb = *cpu->allocate(b_q8.size());
+            auto cc = *cpu->allocate(static_cast<std::size_t>(M) * N * sizeof(float));
+            SI_CHECK(cpu->copy_to_device(*ca, 0, a_h.data(), a_h.size() * sizeof(float)).is_ok());
+            SI_CHECK(cpu->copy_to_device(*cb, 0, b_q8.data(), b_q8.size()).is_ok());
+            SI_CHECK(cpu->op_gemm(cpu->default_stream(), *ca, *cb, *cc,
+                                  {.M = M, .N = N, .K = K, .trans_b = true, .b_dtype = si::DType::Q8_0}).is_ok());
+            std::vector<float> c_out(static_cast<std::size_t>(M) * N, 0.0f);
+            SI_CHECK(cpu->copy_from_device(c_out.data(), *cc, 0, c_out.size() * sizeof(float)).is_ok());
+
+            float max_diff = 0.0f;
+            for (std::size_t i = 0; i < x_out.size(); ++i) {
+                max_diff = std::max(max_diff, std::fabs(x_out[i] - c_out[i]));
+            }
+            std::cout << "  [OK] xdna:0 AIE2-HW Q8_0 M=513 (512+1 tail) parity vs cpu:0 max_diff=" << max_diff << "\n";
+            SI_CHECK(max_diff < 0.08f);
+        }
     }
 
     std::cout << "PASS test_xdna_dmabuf\n";
