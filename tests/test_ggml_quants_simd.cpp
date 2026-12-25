@@ -468,6 +468,68 @@ int main() {
         }
     }
 
+    // Optional ROCm HIP (hip:0) Q4_K 2-row decode GEMV (N>=1024) & RDNA3 WMMA prefill (M=72) parity vs exact F32
+    {
+        si::DeviceRegistry reg;
+        if (reg.discover().is_ok()) {
+            if (si::Device* hip = reg.find_device("hip:0"); hip != nullptr) {
+                const uint32_t K = 512;
+                const std::size_t rb = si::dtype_nbytes(si::DType::Q4_K, K);
+                for (auto [M, N] : std::vector<std::pair<uint32_t, uint32_t>>{{1u, 1088u}, {72u, 192u}}) {
+                    std::vector<float> ha(static_cast<std::size_t>(M) * K);
+                    for (std::size_t i = 0; i < ha.size(); ++i)
+                        ha[i] = static_cast<float>(static_cast<int>((i * 17 + 3) % 21) - 10) * 0.04f;
+                    std::vector<uint8_t> hb(static_cast<std::size_t>(N) * rb);
+                    for (uint32_t r = 0; r < N; ++r) {
+                        for (uint32_t blk = 0; blk < K / 256u; ++blk) {
+                            uint8_t* pb = hb.data() + static_cast<std::size_t>(r) * rb + blk * 144u;
+                            pb[0] = 0x00; pb[1] = 0x30; // d = 0.125
+                            pb[2] = 0x00; pb[3] = 0x2C; // dmin = 0.0625
+                            for (uint32_t s_i = 0; s_i < 12u; ++s_i) pb[4 + s_i] = static_cast<uint8_t>((r + blk + s_i * 5) & 0x3Fu);
+                            for (uint32_t q_i = 0; q_i < 128u; ++q_i) pb[16 + q_i] = static_cast<uint8_t>((r * 3 + q_i * 7) & 0xFFu);
+                        }
+                    }
+                    std::vector<float> b_f32(static_cast<std::size_t>(N) * K);
+                    for (uint32_t r = 0; r < N; ++r) {
+                        si::dequantize_row(si::DType::Q4_K, hb.data() + static_cast<std::size_t>(r) * rb,
+                                           b_f32.data() + static_cast<std::size_t>(r) * K, K);
+                    }
+                    std::vector<float> ref(static_cast<std::size_t>(M) * N, 0.0f);
+                    for (uint32_t m = 0; m < M; ++m) {
+                        for (uint32_t n = 0; n < N; ++n) {
+                            double acc = 0.0;
+                            for (uint32_t k = 0; k < K; ++k) {
+                                acc += static_cast<double>(ha[static_cast<std::size_t>(m) * K + k]) *
+                                       static_cast<double>(b_f32[static_cast<std::size_t>(n) * K + k]);
+                            }
+                            ref[static_cast<std::size_t>(m) * N + n] = static_cast<float>(acc);
+                        }
+                    }
+
+                    auto da_h = *hip->allocate(ha.size() * sizeof(float));
+                    auto db_h = *hip->allocate(hb.size());
+                    auto dc_h = *hip->allocate(static_cast<std::size_t>(M) * N * sizeof(float));
+                    check(hip->copy_to_device(*da_h, 0, ha.data(), ha.size() * sizeof(float)).is_ok(), "hip q4k a");
+                    check(hip->copy_to_device(*db_h, 0, hb.data(), hb.size()).is_ok(), "hip q4k b");
+                    check(hip->op_gemm(hip->default_stream(), *da_h, *db_h, *dc_h,
+                                       {.M = M, .N = N, .K = K, .trans_b = true, .b_dtype = si::DType::Q4_K}).is_ok(), "hip q4k gemm");
+                    check(hip->synchronize().is_ok(), "hip q4k sync");
+
+                    std::vector<float> got(static_cast<std::size_t>(M) * N);
+                    check(hip->copy_from_device(got.data(), *dc_h, 0, got.size() * sizeof(float)).is_ok(), "hip q4k d2h");
+                    float max_diff = 0.0f, max_ref = 1e-6f;
+                    for (std::size_t i = 0; i < got.size(); ++i) {
+                        max_diff = std::max(max_diff, std::fabs(got[i] - ref[i]));
+                        max_ref = std::max(max_ref, std::fabs(ref[i]));
+                    }
+                    const float rel = max_diff / max_ref;
+                    std::printf("  [hip:0 Q4K] %ux%ux%u exact_f32_rel=%.6f (max_diff=%.6f)\n", M, N, K, rel, max_diff);
+                    check(rel < 0.005f, "hip:0 Q4_K parity vs exact F32");
+                }
+            }
+        }
+    }
+
     if (g_fail == 0) {
         std::printf("[PASS] test_ggml_quants_simd (19 GGUF formats + AVX-512 VNNI/BF16 + Vulkan)\n");
         return 0;

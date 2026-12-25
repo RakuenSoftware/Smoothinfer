@@ -482,9 +482,9 @@ public:
         if (has_wmma_f16_) {
             for (uint32_t dt = 0u; dt < 10u; ++dt) {
                 if (!create_pipeline(spirv::gemm_quant_wmma_spv, spirv::gemm_quant_wmma_spv_words,
-                                     3, 24, pipe_gemm_quant_wmma_[dt], 32u, true, dt) ||
+                                     3, 28, pipe_gemm_quant_wmma_[dt], 32u, true, dt) ||
                     !create_pipeline(spirv::gemm_quant_wmma_m16_spv, spirv::gemm_quant_wmma_m16_spv_words,
-                                     3, 24, pipe_gemm_quant_wmma_m16_[dt], 32u, true, dt)) {
+                                     3, 28, pipe_gemm_quant_wmma_m16_[dt], 32u, true, dt)) {
                     has_wmma_f16_ = false;
                     break;
                 }
@@ -628,8 +628,25 @@ public:
         uint32_t mem_type = UINT32_MAX;
         bool map_memory = false;
 
-        if (want_dmabuf || domain == MemDomain::UnifiedShared || domain == MemDomain::HostPinned ||
-            info_.unified_memory) {
+        uint32_t fallback_mem_type = UINT32_MAX;
+        if (domain == MemDomain::UnifiedShared && !want_dmabuf) {
+            // Prefer HOST_CACHED GTT (WB-cached on CPU -> 42 GB/s CPU + 75 GB/s GPU on APUs!)
+            // instead of uncached WC BAR (150 MB/s CPU reads), falling back to DEVICE_LOCAL if GTT is full.
+            mem_type = find_memory_type(
+                req.memoryTypeBits,
+                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+                    VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+            fallback_mem_type = find_memory_type(
+                req.memoryTypeBits,
+                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                    VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+            if (mem_type != UINT32_MAX) {
+                map_memory = true;
+            }
+        }
+        if (mem_type == UINT32_MAX &&
+            (want_dmabuf || domain == MemDomain::UnifiedShared || domain == MemDomain::HostPinned ||
+             info_.unified_memory)) {
             // Prefer DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT (zero-copy APU / ReBAR).
             mem_type = find_memory_type(
                 req.memoryTypeBits,
@@ -671,6 +688,10 @@ public:
 
         VkDeviceMemory mem = VK_NULL_HANDLE;
         r = vkAllocateMemory(device_, &mai, nullptr, &mem);
+        if (r != VK_SUCCESS && fallback_mem_type != UINT32_MAX && fallback_mem_type != mem_type) {
+            mai.memoryTypeIndex = fallback_mem_type;
+            r = vkAllocateMemory(device_, &mai, nullptr, &mem);
+        }
         if (r != VK_SUCCESS) {
             vkDestroyBuffer(device_, buf, nullptr);
             return Status::out_of_memory("vkAllocateMemory failed: " + vk_result_str(r));
@@ -1097,7 +1118,7 @@ public:
         //    - M = 2..8 (Q4_K/Q8_0/Q6_K): packed-FP16 Wave32 coalesced multi-row GEMV (~80 GB/s DDR5, 16 waves/SIMD!)
         //    - M = 4..16 (other dtypes) & M = 9..16: RDNA3 WMMA 16x64x64
         //    - M > 16: Software-pipelined double-buffered RDNA3 WMMA 64x128x32
-        const bool mrow_ok = has_subgroup_size_32_ && has_wmma_f16_ && p.trans_b &&
+        const bool mrow_ok = has_subgroup_size_32_ && has_wmma_f16_ && p.trans_b && p.ldc == 0u &&
                              p.M >= 4u && p.M <= 8u && p.K >= 256u &&
                              ((p.b_dtype == DType::Q4_K && (p.K & 255u) == 0u) ||
                               (p.b_dtype == DType::Q8_0 && (p.K & 63u) == 0u) ||
@@ -1154,15 +1175,20 @@ public:
                     return dispatch_compute(pipe_gemm_quant_q6_k_mrow_[mi], {a_f16_buf_.get(), &b, &c},
                                             &pc, sizeof(pc), gx8, 1, 1, 1u << 2, work);
                 }
+                struct WmmaPush {
+                    uint32_t M, N, K, b_dtype;
+                    float alpha, beta;
+                    uint32_t ldc;
+                } wpc{p.M, p.N, p.K, dt_code, p.alpha, p.beta, p.ldc};
                 if (p.M <= 16u && (p.K & 63u) == 0u) {
                     const uint32_t gx16 = (p.N + 63u) / 64u;
                     return dispatch_compute(pipe_gemm_quant_wmma_m16_[dt_code], {a_f16_buf_.get(), &b, &c},
-                                            &pc, sizeof(pc), gx16, 1, 1, 1u << 2, work);
+                                            &wpc, sizeof(wpc), gx16, 1, 1, 1u << 2, work);
                 }
                 const uint32_t gx = (p.N + 127u) / 128u;
                 const uint32_t gy = (p.M + 63u) / 64u;
                 return dispatch_compute(pipe_gemm_quant_wmma_[dt_code], {a_f16_buf_.get(), &b, &c},
-                                        &pc, sizeof(pc), gx, gy, 1, 1u << 2, work);
+                                        &wpc, sizeof(wpc), gx, gy, 1, 1u << 2, work);
             }
         }
 

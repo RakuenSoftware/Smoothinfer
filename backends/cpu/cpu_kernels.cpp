@@ -258,10 +258,11 @@ void gemm_f32(ThreadPool& pool, SimdLevel simd,
 
     if (p.trans_b) {
         // C[i, j] = alpha * dot(A[i, :], B[j, :]) + beta * C[i, j]
-        pool.parallel_for(p.M, [&](std::size_t m_begin, std::size_t m_end) {
+        const std::size_t out_ldc = (p.ldc > 0u) ? p.ldc : p.N;
+        pool.parallel_for_capped(p.M, p.max_threads, [&](std::size_t m_begin, std::size_t m_end) {
             for (std::size_t i = m_begin; i < m_end; ++i) {
                 const float* ai = a + i * p.K;
-                float* ci = c + i * p.N;
+                float* ci = c + i * out_ldc + p.c_col_offset;
                 for (uint32_t j = 0; j < p.N; ++j) {
                     const float* bj = b + static_cast<std::size_t>(j) * p.K;
                     const float prod = p.alpha * dispatch_dot(simd, ai, bj, p.K);
@@ -1217,6 +1218,7 @@ void gemm_quant_f32(ThreadPool& pool, const CpuFeatures& features,
     }
     const std::size_t row_bytes = dtype_nbytes(p.b_dtype, p.K);
     const auto* b_bytes = static_cast<const uint8_t*>(b);
+    const std::size_t out_ldc = (p.ldc > 0u) ? p.ldc : p.N;
 
 #if SI_X86_64
     // Smooth-Radiance libavx 6x16 AVX2+FMA outer-product tiled prefill driver (Intel i7-14700K etc.)
@@ -1258,7 +1260,7 @@ void gemm_quant_f32(ThreadPool& pool, const CpuFeatures& features,
                 }
 
                 for (uint32_t m = 0; m < p.M; ++m) {
-                    float* dst_row = c + static_cast<std::size_t>(m) * p.N + n0;
+                    float* dst_row = c + static_cast<std::size_t>(m) * out_ldc + p.c_col_offset + n0;
                     const float* src_row = c_tile.data() + static_cast<std::size_t>(m) * NR;
                     if (p.beta == 0.0f) {
                         for (uint32_t cc = 0; cc < cols; ++cc) dst_row[cc] = p.alpha * src_row[cc];
@@ -1292,7 +1294,7 @@ void gemm_quant_f32(ThreadPool& pool, const CpuFeatures& features,
             if (a_bf16.size() < need_a) a_bf16.resize(need_a);
             uint32_t* const dst_bf16 = a_bf16.data();
             if (static_cast<std::size_t>(p.M) * p.K >= 262144u) {
-                pool.parallel_for(p.M, [&](std::size_t m_b, std::size_t m_e) {
+                pool.parallel_for_capped(p.M, p.max_threads, [&](std::size_t m_b, std::size_t m_e) {
                     for (std::size_t m = m_b; m < m_e; ++m) {
                         f32_to_bf16_pairs_avx512(a + m * p.K, dst_bf16 + m * k_pairs, p.K);
                     }
@@ -1306,7 +1308,7 @@ void gemm_quant_f32(ThreadPool& pool, const CpuFeatures& features,
         }
 
         const uint32_t* const a_bf16_ptr = use_bf16 ? a_bf16.data() : nullptr;
-        pool.parallel_for(n_panels, [&](std::size_t p_begin, std::size_t p_end) {
+        pool.parallel_for_capped(n_panels, p.max_threads, [&](std::size_t p_begin, std::size_t p_end) {
             thread_local std::vector<float> tmp_rows;
             thread_local std::vector<float> packed_f32;
             thread_local std::vector<uint32_t> packed_bf16;
@@ -1367,7 +1369,7 @@ void gemm_quant_f32(ThreadPool& pool, const CpuFeatures& features,
                 }
 
                 for (uint32_t m = 0; m < p.M; ++m) {
-                    float* dst_row = c + static_cast<std::size_t>(m) * p.N + n0;
+                    float* dst_row = c + static_cast<std::size_t>(m) * out_ldc + p.c_col_offset + n0;
                     const float* src_row = c_tile.data() + static_cast<std::size_t>(m) * NR;
                     if (p.beta == 0.0f) {
                         if (p.alpha == 1.0f) {
@@ -1404,7 +1406,7 @@ void gemm_quant_f32(ThreadPool& pool, const CpuFeatures& features,
                     const float dot_val = vec_dot_mxfp4_q8_1(
                         a_q8.data() + static_cast<std::size_t>(i) * nb_q8, brow, p.K);
                     const float prod = p.alpha * dot_val;
-                    float& dst = c[static_cast<std::size_t>(i) * p.N + j];
+                    float& dst = c[static_cast<std::size_t>(i) * out_ldc + p.c_col_offset + j];
                     dst = (p.beta == 0.0f) ? prod : (prod + p.beta * dst);
                 }
             }
@@ -1477,7 +1479,7 @@ void gemm_quant_f32(ThreadPool& pool, const CpuFeatures& features,
                                                   a_q8_ptr + static_cast<std::size_t>(i) * nb_q8,
                                                   brow, p.K, dot_val);
                     const float prod = p.alpha * dot_val;
-                    float& dst = c[static_cast<std::size_t>(i) * p.N + j];
+                    float& dst = c[static_cast<std::size_t>(i) * out_ldc + p.c_col_offset + j];
                     dst = (p.beta == 0.0f) ? prod : (prod + p.beta * dst);
                 }
             }
@@ -1495,7 +1497,7 @@ void gemm_quant_f32(ThreadPool& pool, const CpuFeatures& features,
             const uint8_t* brow = b_bytes + j * row_bytes;
             for (uint32_t i = 0; i < p.M; ++i) {
                 const float prod = p.alpha * vec_dot_quant_f32(p.b_dtype, a + static_cast<std::size_t>(i) * p.K, brow, p.K);
-                float& dst = c[static_cast<std::size_t>(i) * p.N + j];
+                float& dst = c[static_cast<std::size_t>(i) * out_ldc + p.c_col_offset + j];
                 dst = (p.beta == 0.0f) ? prod : (prod + p.beta * dst);
             }
         }

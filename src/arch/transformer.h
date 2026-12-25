@@ -615,7 +615,7 @@ private:
         BufferPtr moe_stream_pin_meta;
     };
     DeviceScratch& scratch_for(Device& dev) { return scratch_[&dev]; }
-    static StatusOr<BufferPtr> ensure_scratch(Device& dev, BufferPtr& slot, std::size_t bytes);
+    StatusOr<BufferPtr> ensure_scratch(Device& dev, BufferPtr& slot, std::size_t bytes);
 
     ModelConfig cfg_{};
     PlacementPlan plan_{};
@@ -870,6 +870,66 @@ private:
     std::vector<LayerWeights> layers_;
     Device* co_prefill_dev_ = nullptr;
     float co_prefill_cpu_frac_ = 0.22f;
+    bool has_npu_prefill_ = false;
+
+    // Persistent zero-spin event-driven helper threads for concurrent 2-way/3-way prefill
+    // (eliminates per-GEMM pthread_create/join overhead without busy-spinning).
+    struct CoSlot {
+        std::thread thr;
+        std::mutex mu;
+        std::condition_variable cv_start;
+        std::condition_variable cv_done;
+        std::function<Status()> task;
+        Status result = Status::ok();
+        bool has_work = false;
+        bool stop = false;
+        void ensure_started() {
+            if (thr.joinable()) return;
+            thr = std::thread([this] {
+                for (;;) {
+                    std::function<Status()> fn;
+                    {
+                        std::unique_lock<std::mutex> lk(mu);
+                        cv_start.wait(lk, [&] { return has_work || stop; });
+                        if (stop) return;
+                        fn = std::move(task);
+                    }
+                    Status r = fn ? fn() : Status::ok();
+                    {
+                        std::lock_guard<std::mutex> lk(mu);
+                        result = std::move(r);
+                        has_work = false;
+                    }
+                    cv_done.notify_one();
+                }
+            });
+        }
+        void submit(std::function<Status()> fn) {
+            ensure_started();
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                task = std::move(fn);
+                has_work = true;
+            }
+            cv_start.notify_one();
+        }
+        Status wait() {
+            std::unique_lock<std::mutex> lk(mu);
+            cv_done.wait(lk, [&] { return !has_work; });
+            return result;
+        }
+        ~CoSlot() {
+            if (!thr.joinable()) return;
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                stop = true;
+            }
+            cv_start.notify_one();
+            thr.join();
+        }
+    };
+    mutable CoSlot co_gpu_slot_;
+    mutable CoSlot co_npu_slot_;
 };
 
 } // namespace si

@@ -111,7 +111,7 @@ public:
         if (n_threads_ > 1) {
             workers_.reserve(n_threads_ - 1);
             for (std::size_t i = 1; i < n_threads_; ++i) {
-                workers_.emplace_back([this] { loop(); });
+                workers_.emplace_back([this, i] { loop(i); });
             }
         }
     }
@@ -127,15 +127,24 @@ public:
 
     template <typename Fn>
     void parallel_for(std::size_t count, const Fn& fn) {
+        parallel_for_capped(count, 0u, fn);
+    }
+
+    template <typename Fn>
+    void parallel_for_capped(std::size_t count, uint32_t max_threads, const Fn& fn) {
         if (count == 0) return;
-        if (n_threads_ <= 1 || count == 1) {
+        const std::size_t eff = (max_threads > 0u && max_threads < n_threads_)
+                                    ? static_cast<std::size_t>(max_threads)
+                                    : n_threads_;
+        if (eff <= 1 || count == 1) {
             fn(0, count);
             return;
         }
         std::function<void(std::size_t, std::size_t)> wrapped = fn;
         std::lock_guard<std::mutex> lock(call_mu_);
         cur_count_ = count;
-        cur_tile_ = std::max<std::size_t>(1u, count / (std::min(n_threads_, count) * 4u));
+        active_cap_ = eff - 1u;
+        cur_tile_ = std::max<std::size_t>(1u, count / (std::min(eff, count) * 4u));
         next_.store(0, std::memory_order_relaxed);
         cur_fn_ = &wrapped;
         rem_.store(static_cast<uint32_t>(workers_.size()), std::memory_order_release);
@@ -158,7 +167,7 @@ public:
     }
 
 private:
-    void loop() {
+    void loop(std::size_t worker_idx) {
         uint32_t seen = 0;
         while (true) {
             gen_.wait(seen, std::memory_order_acquire);
@@ -168,7 +177,7 @@ private:
             const auto* fn = cur_fn_;
             const std::size_t count = cur_count_;
             const std::size_t tile = cur_tile_;
-            if (fn && count > 0) {
+            if (fn && count > 0 && worker_idx <= active_cap_) {
                 while (true) {
                     const std::size_t b = next_.fetch_add(tile, std::memory_order_relaxed);
                     if (b >= count) break;
@@ -190,6 +199,7 @@ private:
     alignas(64) std::atomic<bool> stop_{false};
     std::size_t cur_count_ = 0;
     std::size_t cur_tile_ = 1;
+    std::size_t active_cap_ = 0;
     const std::function<void(std::size_t, std::size_t)>* cur_fn_ = nullptr;
 };
 
@@ -1240,6 +1250,7 @@ public:
         const auto* ap = static_cast<const float*>(a.host_ptr());
         const auto* bp = static_cast<const uint8_t*>(b.host_ptr());
         auto* cp = static_cast<float*>(c.host_ptr());
+        const std::size_t out_ldc = (p.ldc > 0u) ? p.ldc : p.N;
         const std::size_t b_row_bytes = dtype_nbytes(p.b_dtype, p.K);
 
         // Primary path: native 16-core Phoenix AIE2 NPU silicon execution via amdxdna DRM ioctls!
@@ -1251,7 +1262,7 @@ public:
                 if (m_done >= p.M) return Status::ok();
                 // Advance pointers and reduce M to just the remaining tail rows (< 64)
                 ap += static_cast<std::size_t>(m_done) * p.K;
-                cp += static_cast<std::size_t>(m_done) * p.N;
+                cp += static_cast<std::size_t>(m_done) * out_ldc;
             }
         }
         const uint32_t eff_M = p.M - m_done;
@@ -1320,7 +1331,7 @@ public:
                                                       packed_bf16.data(), kc >> 1, c_tile.data());
                     }
                     for (uint32_t m = 0; m < eff_M; ++m) {
-                        float* dst_row = cp + static_cast<std::size_t>(m) * p.N + n0;
+                        float* dst_row = cp + static_cast<std::size_t>(m) * out_ldc + p.c_col_offset + n0;
                         const float* src_row = c_tile.data() + static_cast<std::size_t>(m) * NR;
                         if (p.beta == 0.0f) {
                             if (p.alpha == 1.0f) {
@@ -1369,7 +1380,7 @@ public:
                             default: break;
                         }
                         const float val = p.alpha * acc;
-                        float& dst = cp[static_cast<std::size_t>(i) * p.N + j];
+                        float& dst = cp[static_cast<std::size_t>(i) * out_ldc + p.c_col_offset + j];
                         dst = (p.beta == 0.0f) ? val : (val + p.beta * dst);
                     }
                 }
@@ -1403,7 +1414,7 @@ public:
                         }
                     }
                     const float val = p.alpha * acc;
-                    float& dst = cp[static_cast<std::size_t>(i) * p.N + j];
+                    float& dst = cp[static_cast<std::size_t>(i) * out_ldc + p.c_col_offset + j];
                     dst = (p.beta == 0.0f) ? val : (val + p.beta * dst);
                 }
             }
@@ -1854,9 +1865,9 @@ void flush_shmem_range(const void* ptr, std::size_t bytes) const noexcept {
                           uint32_t n0, uint32_t n_valid, uint32_t N_blk,
                           uint32_t k0, uint32_t k_valid, uint32_t K_blk,
                           uint32_t blk_el, uint32_t blk_sz,
-                          uint16_t* dst_bf16) {
+                          uint16_t* dst_bf16, uint32_t max_threads = 0u) {
         const std::size_t byte_off = (k0 / blk_el) * blk_sz;
-        pool_.parallel_for(n_valid, [&](std::size_t r_begin, std::size_t r_end) {
+        pool_.parallel_for_capped(n_valid, max_threads, [&](std::size_t r_begin, std::size_t r_end) {
             thread_local std::vector<float> tmp_f32;
             const bool need_deq = (b_dt != DType::BF16 && b_dt != DType::F16 && b_dt != DType::F32);
             if (need_deq && tmp_f32.size() < k_valid) tmp_f32.resize(k_valid);
@@ -1900,12 +1911,13 @@ void flush_shmem_range(const void* ptr, std::size_t bytes) const noexcept {
 
     void scatter_c_tile(const float* src_c, float* cp,
                         uint32_t m0, uint32_t m_valid,
-                        uint32_t n0, uint32_t n_valid, uint32_t N_blk, uint32_t N_total,
+                        uint32_t n0, uint32_t n_valid, uint32_t N_blk, uint32_t N_stride,
+                        uint32_t c_col_offset, uint32_t max_threads,
                         float alpha, float beta, bool first_k) {
         auto do_rows = [&](std::size_t r_begin, std::size_t r_end) {
             for (std::size_t r = r_begin; r < r_end; ++r) {
                 const float* sr = src_c + r * N_blk;
-                float* dr = cp + static_cast<std::size_t>(m0 + r) * N_total + n0;
+                float* dr = cp + static_cast<std::size_t>(m0 + r) * N_stride + c_col_offset + n0;
 #if SI_XDNA_X86_64 && (defined(__GNUC__) || defined(__clang__))
                 if (has_avx512_vnni_) {
                     xdna_accum_row_avx512(sr, dr, n_valid, alpha, beta, first_k);
@@ -1924,7 +1936,7 @@ void flush_shmem_range(const void* ptr, std::size_t bytes) const noexcept {
             }
         };
         if (m_valid >= 64u) {
-            pool_.parallel_for(m_valid, do_rows);
+            pool_.parallel_for_capped(m_valid, max_threads, do_rows);
         } else {
             do_rows(0, m_valid);
         }
@@ -1965,7 +1977,7 @@ void flush_shmem_range(const void* ptr, std::size_t bytes) const noexcept {
 
                 // Convert A[m0..m0+m_valid, k0..k0+k_valid] -> scratch_a_bo_ once per (m0, k0)
                 auto* a_dst = static_cast<uint16_t*>(scratch_a_bo_.mapped);
-                pool_.parallel_for(m_valid, [&](std::size_t r_begin, std::size_t r_end) {
+                pool_.parallel_for_capped(m_valid, p.max_threads, [&](std::size_t r_begin, std::size_t r_end) {
                     for (std::size_t r = r_begin; r < r_end; ++r) {
                         const float* row_src = ap + static_cast<std::size_t>(m0 + r) * p.K + k0;
                         uint16_t* row_dst = a_dst + r * K.K;
@@ -2006,7 +2018,7 @@ void flush_shmem_range(const void* ptr, std::size_t bytes) const noexcept {
                     const uint32_t n_valid0 = std::min(K.N, p.N);
                     pack_b_tile_bf16(p.b_dtype, bp, b_row_bytes, 0u, n_valid0, K.N,
                                      k0, k_valid, K.K, blk_el, blk_sz,
-                                     static_cast<uint16_t*>(scratch_b_bo_[0].mapped));
+                                     static_cast<uint16_t*>(scratch_b_bo_[0].mapped), p.max_threads);
                     sync_bo_handle(scratch_b_bo_[0].handle, SYNC_DIRECT_TO_DEVICE, 0, b_sync_sz);
                 }
 
@@ -2023,7 +2035,7 @@ void flush_shmem_range(const void* ptr, std::size_t bytes) const noexcept {
                     // Overlapped with NPU computing tile ti-1:
                     pack_b_tile_bf16(p.b_dtype, bp, b_row_bytes, n0_cur, n_valid_cur, K.N,
                                      k0, k_valid, K.K, blk_el, blk_sz,
-                                     static_cast<uint16_t*>(scratch_b_bo_[cur].mapped));
+                                     static_cast<uint16_t*>(scratch_b_bo_[cur].mapped), p.max_threads);
                     sync_bo_handle(scratch_b_bo_[cur].handle, SYNC_DIRECT_TO_DEVICE, 0, b_sync_sz);
 
                     sync_bo_handle(scratch_c_bo_[cur].handle, SYNC_DIRECT_TO_DEVICE, 0, c_sync_sz);
@@ -2038,7 +2050,7 @@ void flush_shmem_range(const void* ptr, std::size_t bytes) const noexcept {
                     const uint32_t n0_prev = (ti - 1u) * K.N;
                     const uint32_t n_valid_prev = std::min(K.N, p.N - n0_prev);
                     scatter_c_tile(static_cast<const float*>(scratch_c_bo_[prev].mapped), cp,
-                                   m0, m_valid, n0_prev, n_valid_prev, K.N, p.N,
+                                   m0, m_valid, n0_prev, n_valid_prev, K.N, (p.ldc > 0u ? p.ldc : p.N), p.c_col_offset, p.max_threads,
                                    p.alpha, p.beta, first_k);
                 }
 
@@ -2051,7 +2063,7 @@ void flush_shmem_range(const void* ptr, std::size_t bytes) const noexcept {
                 const uint32_t n0_last = (num_nt - 1u) * K.N;
                 const uint32_t n_valid_last = std::min(K.N, p.N - n0_last);
                 scatter_c_tile(static_cast<const float*>(scratch_c_bo_[last].mapped), cp,
-                               m0, m_valid, n0_last, n_valid_last, K.N, p.N,
+                               m0, m_valid, n0_last, n_valid_last, K.N, (p.ldc > 0u ? p.ldc : p.N), p.c_col_offset, p.max_threads,
                                p.alpha, p.beta, first_k);
 
                 k0 += k_valid;

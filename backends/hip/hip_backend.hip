@@ -1536,14 +1536,14 @@ class HipDevice;
 class HipBuffer final : public Buffer {
 public:
     HipBuffer(HipDevice& dev, int dev_id, void* ptr, std::size_t size, MemDomain dom, bool host_visible,
-              void* dev_ptr = nullptr)
+              void* dev_ptr = nullptr, bool is_host_alloc = false)
         : dev_(dev), dev_id_(dev_id), ptr_(ptr), dev_ptr_(dev_ptr ? dev_ptr : ptr),
-          size_(size), domain_(dom), host_visible_(host_visible) {}
+          size_(size), domain_(dom), host_visible_(host_visible), is_host_alloc_(is_host_alloc) {}
 
     ~HipBuffer() override {
         if (!ptr_) return;
         (void)hipSetDevice(dev_id_);
-        if (domain_ == MemDomain::HostPinned) {
+        if (domain_ == MemDomain::HostPinned || is_host_alloc_) {
             (void)hipHostFree(ptr_);
         } else {
             (void)hipFree(ptr_);
@@ -1565,6 +1565,7 @@ private:
     std::size_t size_ = 0;
     MemDomain domain_ = MemDomain::DeviceLocal;
     bool host_visible_ = false;
+    bool is_host_alloc_ = false;
 };
 
 class HipStream final : public Stream {
@@ -1770,22 +1771,35 @@ public:
         void* ptr = nullptr;
         void* dev_ptr = nullptr;
         bool host_vis = false;
+        bool is_host_alloc = false;
         hipError_t e = hipSuccess;
         if (domain == MemDomain::HostPinned) {
-            e = hipHostMalloc(&ptr, bytes, hipHostMallocMapped);
+            e = hipHostMalloc(&ptr, bytes, hipHostMallocMapped | hipHostMallocNonCoherent);
             if (e == hipSuccess) {
                 void* dp = nullptr;
                 if (hipHostGetDevicePointer(&dp, ptr, 0) == hipSuccess && dp) dev_ptr = dp;
+                is_host_alloc = true;
             }
             host_vis = true;
-        } else if (domain == MemDomain::UnifiedShared || info_.unified_memory) {
-            e = hipMallocManaged(&ptr, bytes);
-            host_vis = true;
+        } else if (domain == MemDomain::UnifiedShared) {
+            // On APUs (e.g. Radeon 780M with 512MB VRAM carveout + 15.3GiB GTT), coarse-grained
+            // (hipHostMallocNonCoherent) mapped GTT memory avoids both uncached fine-grained SVM
+            // (hipMallocManaged) and VRAM-carveout eviction thrashing (hipMalloc on >512MB models),
+            // while giving full GPU L2 caching (MTYPE_RW) + WB-cached zero-copy CPU/NPU access!
+            e = hipHostMalloc(&ptr, bytes, hipHostMallocMapped | hipHostMallocNonCoherent);
+            if (e == hipSuccess) {
+                void* dp = nullptr;
+                if (hipHostGetDevicePointer(&dp, ptr, 0) == hipSuccess && dp) dev_ptr = dp;
+                is_host_alloc = true;
+                host_vis = true;
+            } else {
+                e = hipMalloc(&ptr, bytes);
+            }
         } else {
             e = hipMalloc(&ptr, bytes);
         }
         if (e != hipSuccess) return Status::out_of_memory(std::string(hip_err_str(e)) + " (dev=" + std::to_string(dev_id_) + " req=" + std::to_string(bytes) + "B)");
-        return BufferPtr(std::make_shared<HipBuffer>(*this, dev_id_, ptr, bytes, domain, host_vis, dev_ptr));
+        return BufferPtr(std::make_shared<HipBuffer>(*this, dev_id_, ptr, bytes, domain, host_vis, dev_ptr, is_host_alloc));
     }
 
     Status copy_to_device(Buffer& dst, std::size_t dst_offset,
@@ -2444,6 +2458,7 @@ public:
                     const bool is_q8 = (rty >= RAD_GG_Q4_0 && rty <= RAD_GG_IQ4_XS) || (rty == RAD_GG_IQ3_XXS);
                     const bool wmma_skip = (mma_kind_ == si::gpu::GpuMmaKind::Rdna3Wmma && p.M >= 8u &&
                                             ((rty == RAD_GG_Q8_0 && (p.K & 63u) == 0u) ||
+                                             (rty == RAD_GG_Q4_K && (p.K & 255u) == 0u) ||
                                              (rty == RAD_GG_Q6_K && (p.K & 255u) == 0u)));
                     if (is_q8 && !wmma_skip) preq_kind = 1u; // Q8_1
                 }

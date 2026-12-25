@@ -462,7 +462,8 @@ StatusOr<PlacementPlan> PlacementPlanner::plan(const ModelConfig& cfg,
     }
 
     // Role-specialized Hybrid NPU-Prefill + iGPU-Decode attachment (e.g. Phoenix 780M + XDNA1).
-    if (opts.enable_npu_hybrid && gemm_npu && !cfg.is_moe()) {
+    // Also auto-attach coherent XDNA NPU when --apu-hybrid is enabled alongside xdna:0 for 3-way iGPU+NPU+CPU!
+    if ((opts.enable_npu_hybrid || opts.enable_apu_hybrid) && gemm_npu && !cfg.is_moe()) {
         for (auto& lp : plan.layers) {
             if (lp.attn_device &&
                 lp.attn_device->info().coherent_host_group_id != 0 &&
@@ -519,6 +520,9 @@ StatusOr<PlacementPlan> PlacementPlanner::plan(const ModelConfig& cfg,
 
     if (cfg.is_moe() && opts.enable_hybrid_moe && plan.active_devices.size() > 1) {
         plan.parallel_mode = "hybrid_moe";
+    } else if (!plan.layers.empty() && plan.layers.front().co_prefill_device != nullptr &&
+               plan.layers.front().prefill_gemm_device != nullptr) {
+        plan.parallel_mode = "apu_3way";
     } else if (!plan.layers.empty() && plan.layers.front().co_prefill_device != nullptr) {
         plan.parallel_mode = "apu_hybrid";
     } else if (!plan.layers.empty() && plan.layers.front().prefill_gemm_device != nullptr) {

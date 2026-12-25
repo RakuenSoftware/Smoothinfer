@@ -103,7 +103,8 @@ inline float fast_tanh_pos(float x) noexcept {
 }
 
 StatusOr<WeightBuf> upload_raw_slice(Device& dev, DType src_dt, const void* src_data,
-                                     uint64_t rows, uint64_t cols, bool force_f32) {
+                                     uint64_t rows, uint64_t cols, bool force_f32,
+                                     MemDomain pref_domain = MemDomain::DeviceLocal) {
     const uint64_t numel = rows * cols;
     if (force_f32) {
         std::vector<float> tmp(static_cast<std::size_t>(numel));
@@ -130,7 +131,7 @@ StatusOr<WeightBuf> upload_raw_slice(Device& dev, DType src_dt, const void* src_
     if ((dev.info().supported_quants & dtype_to_quant_bit(src_dt)) != 0) {
         const std::size_t nbytes = static_cast<std::size_t>(rows) *
                                    dtype_nbytes(src_dt, static_cast<std::size_t>(cols));
-        auto buf_or = dev.allocate(nbytes, MemDomain::DeviceLocal);
+        auto buf_or = dev.allocate(nbytes, pref_domain);
         if (!buf_or) return buf_or.status();
         Status st = dev.copy_to_device(**buf_or, 0, src_data, nbytes);
         if (!st) return st;
@@ -174,7 +175,7 @@ StatusOr<WeightBuf> upload_raw_slice(Device& dev, DType src_dt, const void* src_
     }
 }
 
-StatusOr<WeightBuf> upload_tensor(Device& dev, const WeightTensor& wt, bool force_f32) {
+StatusOr<WeightBuf> upload_tensor(Device& dev, const WeightTensor& wt, bool force_f32, MemDomain pref_domain = MemDomain::DeviceLocal) {
     uint64_t rows = 1;
     uint64_t cols = 1;
     if (wt.shape.size() == 1) {
@@ -187,7 +188,7 @@ StatusOr<WeightBuf> upload_tensor(Device& dev, const WeightTensor& wt, bool forc
             rows *= static_cast<uint64_t>(wt.shape[i]);
         }
     }
-    return upload_raw_slice(dev, wt.dtype, wt.data, rows, cols, force_f32);
+    return upload_raw_slice(dev, wt.dtype, wt.data, rows, cols, force_f32, pref_domain);
 }
 
 // Slices rows [row_start .. row_start + row_count) from a 2D [total_rows, cols] tensor.
@@ -240,9 +241,11 @@ StatusOr<WeightBuf> upload_col_slice(Device& dev, const WeightTensor& wt,
 
 StatusOr<WeightBuf> upload_tensor_with_npu_dmabuf(Device& gpu_dev, Device* npu_dev,
                                                   const WeightTensor& wt,
-                                                  uint64_t& shared_counter) {
+                                                  uint64_t& shared_counter,
+                                                  bool prefer_cached_shared = false) {
     if (!npu_dev || npu_dev == &gpu_dev) {
-        return upload_tensor(gpu_dev, wt, false);
+        return upload_tensor(gpu_dev, wt, false,
+                             prefer_cached_shared ? MemDomain::UnifiedShared : MemDomain::DeviceLocal);
     }
 
     // Allocate the weight ONCE on the NPU as AMDXDNA_BO_SHMEM DMA-BUF, then zero-copy import
@@ -321,54 +324,33 @@ Status TransformerModel::run_linear(Device& gpu_dev, Device* npu_dev, uint32_t n
                                     const Buffer& a, const WeightBuf& w, Buffer& c,
                                     uint32_t M, uint32_t N, uint32_t K) {
     Status st;
-    if (npu_dev && w.npu_buf && M >= npu_thresh) {
-        // Hybrid NPU-Prefill path: reuse persistent NPU SHMEM/DMA-BUF scratch (zero per-GEMM ioctls!).
+    const bool has_npu_w = (npu_dev != nullptr && w.npu_buf != nullptr);
+    const bool has_co_cpu = (co_prefill_dev_ != nullptr && &gpu_dev != co_prefill_dev_);
+    if (has_npu_w && !has_co_cpu && M >= npu_thresh && M < 128u) {
+        // Small-M NPU-hybrid offload path (zero-copy via WB-cached activation buffer or DMA-BUF).
         const std::size_t a_bytes = static_cast<std::size_t>(M) * K * sizeof(float);
         const std::size_t c_bytes = static_cast<std::size_t>(M) * N * sizeof(float);
-        auto& nsc = scratch_for(*npu_dev);
-        const bool dmabuf_peer = (TransferEngine::select_path(*npu_dev, gpu_dev) == TransferPath::ZeroCopyDmaBuf);
-        if (!nsc.npu_a || nsc.npu_a->size_bytes() < a_bytes) {
-            auto b_or = npu_dev->allocate(a_bytes, MemDomain::DmaBuf);
-            if (b_or) {
-                nsc.npu_a = std::move(*b_or);
-                nsc.npu_a_gpu.reset();
+        if (a.host_ptr() != nullptr && c.host_ptr() != nullptr &&
+            gpu_dev.info().coherent_host_group_id != 0 &&
+            gpu_dev.info().coherent_host_group_id == npu_dev->info().coherent_host_group_id) {
+            st = gpu_dev.synchronize();
+            if (!st) return st;
+            HostViewBuffer a_v(*npu_dev, a.host_ptr(), a_bytes);
+            HostViewBuffer c_v(*npu_dev, c.host_ptr(), c_bytes);
+            st = npu_dev->op_gemm(npu_dev->default_stream(), a_v, *w.npu_buf, c_v,
+                                  {.M = M, .N = N, .K = K, .trans_b = true, .b_dtype = w.dtype});
+            if (st) ++stats_.npu_gemm_dispatches;
+        } else {
+            auto& nsc = scratch_for(*npu_dev);
+            if (!nsc.npu_a || nsc.npu_a->size_bytes() < a_bytes) {
+                auto b_or = npu_dev->allocate(a_bytes, MemDomain::DmaBuf);
+                if (b_or) nsc.npu_a = std::move(*b_or);
             }
-        }
-        if (!nsc.npu_c || nsc.npu_c->size_bytes() < c_bytes) {
-            auto b_or = npu_dev->allocate(c_bytes, MemDomain::DmaBuf);
-            if (b_or) {
-                nsc.npu_c = std::move(*b_or);
-                nsc.npu_c_gpu.reset();
+            if (!nsc.npu_c || nsc.npu_c->size_bytes() < c_bytes) {
+                auto b_or = npu_dev->allocate(c_bytes, MemDomain::DmaBuf);
+                if (b_or) nsc.npu_c = std::move(*b_or);
             }
-        }
-        if (dmabuf_peer && nsc.npu_a && nsc.npu_c) {
-            if (nsc.npu_peer_gpu != &gpu_dev) {
-                nsc.npu_a_gpu.reset();
-                nsc.npu_c_gpu.reset();
-                nsc.npu_peer_gpu = &gpu_dev;
-            }
-            if (!nsc.npu_a_gpu) {
-                auto imp = TransferEngine::share_dmabuf(*nsc.npu_a, gpu_dev);
-                if (imp) nsc.npu_a_gpu = std::move(*imp);
-            }
-            if (!nsc.npu_c_gpu) {
-                auto imp = TransferEngine::share_dmabuf(*nsc.npu_c, gpu_dev);
-                if (imp) nsc.npu_c_gpu = std::move(*imp);
-            }
-        }
-        if (nsc.npu_a && nsc.npu_c && nsc.npu_a->size_bytes() >= a_bytes && nsc.npu_c->size_bytes() >= c_bytes) {
-            if (nsc.npu_a_gpu && nsc.npu_c_gpu) {
-                // Zero-copy DMA-BUF GPU copy (avoids slow CPU reads from uncached WC Vulkan BAR!).
-                st = gpu_dev.copy_buffer(gpu_dev.default_stream(), a, 0, *nsc.npu_a_gpu, 0, a_bytes);
-                if (!st) return st;
-                st = gpu_dev.synchronize();
-                if (!st) return st;
-                st = npu_dev->op_gemm(npu_dev->default_stream(), *nsc.npu_a, *w.npu_buf, *nsc.npu_c,
-                                      {.M = M, .N = N, .K = K, .trans_b = true, .b_dtype = w.dtype});
-                if (!st) return st;
-                ++stats_.npu_gemm_dispatches;
-                st = gpu_dev.copy_buffer(gpu_dev.default_stream(), *nsc.npu_c_gpu, 0, c, 0, c_bytes);
-            } else {
+            if (nsc.npu_a && nsc.npu_c) {
                 st = transfer_buffer(gpu_dev, a, 0, *npu_dev, *nsc.npu_a, 0, a_bytes);
                 if (!st) return st;
                 st = npu_dev->op_gemm(npu_dev->default_stream(), *nsc.npu_a, *w.npu_buf, *nsc.npu_c,
@@ -376,61 +358,11 @@ Status TransformerModel::run_linear(Device& gpu_dev, Device* npu_dev, uint32_t n
                 if (!st) return st;
                 ++stats_.npu_gemm_dispatches;
                 st = transfer_buffer(*npu_dev, *nsc.npu_c, 0, gpu_dev, c, 0, c_bytes);
-            }
-        } else {
-            const std::size_t a_bytes = static_cast<std::size_t>(M) * K * sizeof(float);
-            const std::size_t c_bytes = static_cast<std::size_t>(M) * N * sizeof(float);
-            auto npu_a = npu_dev->allocate(a_bytes, MemDomain::DmaBuf);
-            auto npu_c = npu_dev->allocate(c_bytes, MemDomain::DmaBuf);
-            if (npu_a && npu_c) {
-                st = transfer_buffer(gpu_dev, a, 0, *npu_dev, **npu_a, 0, a_bytes);
-                if (!st) return st;
-                st = npu_dev->op_gemm(npu_dev->default_stream(), **npu_a, *w.npu_buf, **npu_c,
-                                      {.M = M, .N = N, .K = K, .trans_b = true, .b_dtype = w.dtype});
-                if (!st) return st;
-                ++stats_.npu_gemm_dispatches;
-                st = transfer_buffer(*npu_dev, **npu_c, 0, gpu_dev, c, 0, c_bytes);
             } else {
                 st = gpu_dev.op_gemm(gpu_dev.default_stream(), a, *w.buf, c,
                                      {.M = M, .N = N, .K = K, .trans_b = true, .b_dtype = w.dtype});
             }
         }
-    } else if (co_prefill_dev_ && &gpu_dev != co_prefill_dev_ &&
-               M >= 32u && N >= 1024u && K >= 1024u &&
-               a.host_ptr() != nullptr && w.buf->host_ptr() != nullptr && c.host_ptr() != nullptr &&
-               gpu_dev.info().coherent_host_group_id != 0 &&
-               gpu_dev.info().coherent_host_group_id == co_prefill_dev_->info().coherent_host_group_id) {
-        // Zero-copy Unified-G1 Collaborative APU Prefill:
-        // Run iGPU (e.g. Radeon 780M WMMA) on rows [0 .. M_gpu) and CPU (Zen4 AVX-512)
-        // concurrently on rows [M_gpu .. M) sharing the exact same weight & activation pages!
-        uint32_t m_cpu = static_cast<uint32_t>(std::lround(static_cast<double>(M) * co_prefill_cpu_frac_));
-        m_cpu = std::clamp<uint32_t>(m_cpu, 8u, M - 16u);
-        uint32_t m_gpu = ((M - m_cpu) / 16u) * 16u;
-        if (m_gpu < 16u) m_gpu = 16u;
-        m_cpu = M - m_gpu;
-
-        st = gpu_dev.synchronize();
-        if (!st) return st;
-
-        Status gpu_st = Status::ok();
-        std::thread gpu_thr([&] {
-            gpu_st = gpu_dev.op_gemm(gpu_dev.default_stream(), a, *w.buf, c,
-                                     {.M = m_gpu, .N = N, .K = K, .trans_b = true, .b_dtype = w.dtype});
-            if (gpu_st) gpu_st = gpu_dev.synchronize();
-        });
-
-        HostViewBuffer a_view(*co_prefill_dev_,
-                              static_cast<float*>(a.host_ptr()) + static_cast<std::size_t>(m_gpu) * K,
-                              static_cast<std::size_t>(m_cpu) * K * sizeof(float));
-        HostViewBuffer b_view(*co_prefill_dev_, w.buf->host_ptr(), w.buf->size_bytes());
-        HostViewBuffer c_view(*co_prefill_dev_,
-                              static_cast<float*>(c.host_ptr()) + static_cast<std::size_t>(m_gpu) * N,
-                              static_cast<std::size_t>(m_cpu) * N * sizeof(float));
-        Status cpu_st = co_prefill_dev_->op_gemm(
-            co_prefill_dev_->default_stream(), a_view, b_view, c_view,
-            {.M = m_cpu, .N = N, .K = K, .trans_b = true, .b_dtype = w.dtype});
-        gpu_thr.join();
-        st = !gpu_st ? gpu_st : cpu_st;
     } else {
         st = gpu_dev.op_gemm(gpu_dev.default_stream(), a, *w.buf, c,
                              {.M = M, .N = N, .K = K, .trans_b = true, .b_dtype = w.dtype});
@@ -765,6 +697,9 @@ StatusOr<std::unique_ptr<TransformerModel>> TransformerModel::load(
         lw.npu_prefill_thresh = lp.npu_prefill_thresh;
         lw.co_prefill_dev = lp.co_prefill_device;
         lw.co_prefill_cpu_frac = lp.co_prefill_cpu_frac;
+        if (lp.prefill_gemm_device) {
+            model->has_npu_prefill_ = true;
+        }
         if (lp.co_prefill_device && !model->co_prefill_dev_) {
             model->co_prefill_dev_ = lp.co_prefill_device;
             model->co_prefill_cpu_frac_ = lp.co_prefill_cpu_frac;
@@ -864,8 +799,14 @@ StatusOr<std::unique_ptr<TransformerModel>> TransformerModel::load(
                 return Status::not_found("Missing tensor for layer " + std::to_string(l) +
                                          " (e.g. " + *names.begin() + ")");
             }
+            const bool need_cpu_cached =
+                (lp.co_prefill_device != nullptr) &&
+                (wt->name.find("attn_k") != std::string::npos || wt->name.find("k_proj") != std::string::npos ||
+                 wt->name.find("attn_v") != std::string::npos || wt->name.find("v_proj") != std::string::npos ||
+                 wt->name.find("ffn_up") != std::string::npos || wt->name.find("up_proj") != std::string::npos);
             auto up = upload_tensor_with_npu_dmabuf(dev, npu_dev, *wt,
-                                                    model->stats_.npu_dmabuf_shared_weights);
+                                                    model->stats_.npu_dmabuf_shared_weights,
+                                                    need_cpu_cached);
             if (!up) return up.status();
             dst = std::move(*up);
             dst.lora_target = LoraAdapter::canonical_target_name(wt->name);
@@ -2050,7 +1991,10 @@ StatusOr<uint32_t> TransformerModel::promote_hot_experts(Device* fast_device, fl
 StatusOr<BufferPtr> TransformerModel::ensure_scratch(Device& dev, BufferPtr& slot, std::size_t bytes) {
     if (bytes == 0) bytes = 64;
     if (!slot || slot->size_bytes() < bytes) {
-        auto b_or = dev.allocate(bytes, MemDomain::DeviceLocal);
+        const bool use_cached_shared =
+            (co_prefill_dev_ != nullptr || has_npu_prefill_) &&
+            dev.info().unified_memory && dev.info().kind == DeviceKind::IntegratedGpu;
+        auto b_or = dev.allocate(bytes, use_cached_shared ? MemDomain::UnifiedShared : MemDomain::DeviceLocal);
         if (!b_or) return b_or.status();
         slot = std::move(*b_or);
     }
@@ -4667,9 +4611,85 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
                     if (fq.is_ok()) fused_qkv_done = true;
                 }
                 if (!fused_qkv_done) {
-                    if (!(st = run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, *norm_buf, lw.wq, *q_buf, seq_q, Q_dim, H))) return st;
-                    if (!(st = run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, *norm_buf, lw.wk, *k_buf, seq_q, layer_kv_dim, H))) return st;
-                    if (!(st = run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, *norm_buf, lw.wv, *v_buf, seq_q, layer_kv_dim, H))) return st;
+                    const bool qkv_coh = (adev.info().id.rfind("vulkan:", 0) == 0) &&
+                                         seq_q >= 128u && Q_dim >= 2048u && H >= 1024u && !active_lora_ &&
+                                         norm_buf->host_ptr() && k_buf->host_ptr() && v_buf->host_ptr();
+                    const bool qkv_npu = qkv_coh && lw.prefill_npu_dev && lw.wk.npu_buf && seq_q >= lw.npu_prefill_thresh;
+                    const bool qkv_cpu = qkv_coh && co_prefill_dev_ && &adev != co_prefill_dev_ &&
+                                         (lw.wv.npu_buf ? lw.wv.npu_buf->host_ptr() : lw.wv.buf->host_ptr()) != nullptr;
+                    if (qkv_npu && qkv_cpu) {
+                        // 3-way concurrent QKV: Q on 780M || K on 16-core Phoenix AIE2 NPU || V on Zen 4 AVX-512 CPU!
+                        if (!(st = adev.synchronize())) return st;
+                        if (!co_gpu_slot_.thr.joinable()) co_gpu_slot_.ensure_started();
+                        if (!co_npu_slot_.thr.joinable()) co_npu_slot_.ensure_started();
+                        co_gpu_slot_.submit([&]() -> Status {
+                            Status gst = adev.op_gemm(as, *norm_buf, *lw.wq.buf, *q_buf,
+                                                      {.M = seq_q, .N = Q_dim, .K = H, .trans_b = true, .b_dtype = lw.wq.dtype});
+                            if (gst) gst = adev.synchronize();
+                            return gst;
+                        });
+                        co_npu_slot_.submit([&]() -> Status {
+                            HostViewBuffer av(*lw.prefill_npu_dev, norm_buf->host_ptr(), static_cast<std::size_t>(seq_q) * H * sizeof(float));
+                            HostViewBuffer kv(*lw.prefill_npu_dev, k_buf->host_ptr(), static_cast<std::size_t>(seq_q) * layer_kv_dim * sizeof(float));
+                            return lw.prefill_npu_dev->op_gemm(lw.prefill_npu_dev->default_stream(), av, *lw.wk.npu_buf, kv,
+                                                               {.M = seq_q, .N = layer_kv_dim, .K = H, .trans_b = true, .b_dtype = lw.wk.dtype,
+                                                                .max_threads = 2u});
+                        });
+                        void* wv_h = lw.wv.npu_buf ? lw.wv.npu_buf->host_ptr() : lw.wv.buf->host_ptr();
+                        HostViewBuffer av_c(*co_prefill_dev_, norm_buf->host_ptr(), static_cast<std::size_t>(seq_q) * H * sizeof(float));
+                        HostViewBuffer bv_c(*co_prefill_dev_, wv_h, static_cast<std::size_t>(layer_kv_dim) * dtype_nbytes(lw.wv.dtype, H));
+                        HostViewBuffer vv_c(*co_prefill_dev_, v_buf->host_ptr(), static_cast<std::size_t>(seq_q) * layer_kv_dim * sizeof(float));
+                        Status cst = co_prefill_dev_->op_gemm(co_prefill_dev_->default_stream(), av_c, bv_c, vv_c,
+                                                              {.M = seq_q, .N = layer_kv_dim, .K = H, .trans_b = true, .b_dtype = lw.wv.dtype,
+                                                               .max_threads = 3u});
+                        Status nst = co_npu_slot_.wait();
+                        if (nst) ++stats_.npu_gemm_dispatches;
+                        Status gst = co_gpu_slot_.wait();
+                        if (!(st = (!gst ? gst : (!nst ? nst : cst)))) return st;
+                    } else if (qkv_cpu) {
+                        // 2-way concurrent QKV: Q+K on 780M (single batch) || V on Zen 4 AVX-512 CPU!
+                        if (!(st = adev.synchronize())) return st;
+                        co_gpu_slot_.submit([&]() -> Status {
+                            Status gst = adev.op_gemm(as, *norm_buf, *lw.wq.buf, *q_buf,
+                                                      {.M = seq_q, .N = Q_dim, .K = H, .trans_b = true, .b_dtype = lw.wq.dtype});
+                            if (gst) gst = adev.op_gemm(as, *norm_buf, *lw.wk.buf, *k_buf,
+                                                        {.M = seq_q, .N = layer_kv_dim, .K = H, .trans_b = true, .b_dtype = lw.wk.dtype});
+                            if (gst) gst = adev.synchronize();
+                            return gst;
+                        });
+                        void* wv_h = lw.wv.npu_buf ? lw.wv.npu_buf->host_ptr() : lw.wv.buf->host_ptr();
+                        HostViewBuffer av_c(*co_prefill_dev_, norm_buf->host_ptr(), static_cast<std::size_t>(seq_q) * H * sizeof(float));
+                        HostViewBuffer bv_c(*co_prefill_dev_, wv_h, static_cast<std::size_t>(layer_kv_dim) * dtype_nbytes(lw.wv.dtype, H));
+                        HostViewBuffer vv_c(*co_prefill_dev_, v_buf->host_ptr(), static_cast<std::size_t>(seq_q) * layer_kv_dim * sizeof(float));
+                        Status cst = co_prefill_dev_->op_gemm(co_prefill_dev_->default_stream(), av_c, bv_c, vv_c,
+                                                              {.M = seq_q, .N = layer_kv_dim, .K = H, .trans_b = true, .b_dtype = lw.wv.dtype,
+                                                               .max_threads = 4u});
+                        Status gst = co_gpu_slot_.wait();
+                        if (!(st = (!gst ? gst : cst))) return st;
+                    } else if (qkv_npu) {
+                        // 2-way concurrent QKV: Q+V on 780M (single batch) || K on 16-core Phoenix AIE2 NPU!
+                        if (!(st = adev.synchronize())) return st;
+                        co_gpu_slot_.submit([&]() -> Status {
+                            Status gst = adev.op_gemm(as, *norm_buf, *lw.wq.buf, *q_buf,
+                                                      {.M = seq_q, .N = Q_dim, .K = H, .trans_b = true, .b_dtype = lw.wq.dtype});
+                            if (gst) gst = adev.op_gemm(as, *norm_buf, *lw.wv.buf, *v_buf,
+                                                        {.M = seq_q, .N = layer_kv_dim, .K = H, .trans_b = true, .b_dtype = lw.wv.dtype});
+                            if (gst) gst = adev.synchronize();
+                            return gst;
+                        });
+                        HostViewBuffer av(*lw.prefill_npu_dev, norm_buf->host_ptr(), static_cast<std::size_t>(seq_q) * H * sizeof(float));
+                        HostViewBuffer kv(*lw.prefill_npu_dev, k_buf->host_ptr(), static_cast<std::size_t>(seq_q) * layer_kv_dim * sizeof(float));
+                        Status nst = lw.prefill_npu_dev->op_gemm(lw.prefill_npu_dev->default_stream(), av, *lw.wk.npu_buf, kv,
+                                                                 {.M = seq_q, .N = layer_kv_dim, .K = H, .trans_b = true, .b_dtype = lw.wk.dtype,
+                                                                  .max_threads = 2u});
+                        if (nst) ++stats_.npu_gemm_dispatches;
+                        Status gst = co_gpu_slot_.wait();
+                        if (!(st = (!gst ? gst : nst))) return st;
+                    } else {
+                        if (!(st = run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, *norm_buf, lw.wq, *q_buf, seq_q, Q_dim, H))) return st;
+                        if (!(st = run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, *norm_buf, lw.wk, *k_buf, seq_q, layer_kv_dim, H))) return st;
+                        if (!(st = run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, *norm_buf, lw.wv, *v_buf, seq_q, layer_kv_dim, H))) return st;
+                    }
                 }
             }
             if (lw.attn_has_output_gate) {
@@ -4851,8 +4871,94 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
                     if (!up_buf_or || !gate_buf_or) {
                         return Status::out_of_memory("FFN scratch allocation failed");
                     }
-                    if (!(st = run_linear(fdev, lw.prefill_npu_dev, lw.npu_prefill_thresh, *ffn_norm_out, lw.ffn_gate, **gate_buf_or, seq_q, FF, H))) return st;
-                    if (!(st = run_linear(fdev, lw.prefill_npu_dev, lw.npu_prefill_thresh, *ffn_norm_out, lw.ffn_up, **up_buf_or, seq_q, FF, H))) return st;
+                    void* up_host = lw.ffn_up.npu_buf ? lw.ffn_up.npu_buf->host_ptr() : lw.ffn_up.buf->host_ptr();
+                    const bool ffn_coh = (fdev.info().id.rfind("vulkan:", 0) == 0) &&
+                                         seq_q >= 128u && FF >= 4096u && H >= 1024u && ((H & 255u) == 0u) && ((FF & 63u) == 0u) &&
+                                         !active_lora_ && ffn_norm_out->host_ptr() && (*up_buf_or)->host_ptr() && up_host;
+                    const bool ffn_npu = ffn_coh && lw.prefill_npu_dev && lw.ffn_up.npu_buf && seq_q >= lw.npu_prefill_thresh;
+                    const bool ffn_cpu = ffn_coh && co_prefill_dev_ && &fdev != co_prefill_dev_;
+                    if (ffn_npu || ffn_cpu) {
+                        // Single GPU sync before BOTH gate & up! 780M runs gate + up[0..n_gpu) back-to-back
+                        // while NPU (~5W) and/or capped Zen 4 AVX-512 CPU compute disjoint up columns concurrently!
+                        const std::size_t up_rb = dtype_nbytes(lw.ffn_up.dtype, H);
+                        uint32_t n_npu = 0u, n_cpu = 0u;
+                        if (ffn_npu && ffn_cpu) {
+                            // Exact 1024-col AIE2 CU tile (~5W, 100% hidden inside GPU's gate+up window)
+                            // + balanced CPU fraction (3 threads) so neither NPU nor CPU ever stalls the 780M!
+                            n_npu = 1024u;
+                            const double cfrac = (seq_q > 512u) ? 0.10 : std::min<double>(co_prefill_cpu_frac_ * 0.65, 0.14);
+                            uint32_t rc = static_cast<uint32_t>(std::lround(static_cast<double>(2u * FF) * cfrac));
+                            n_cpu = std::clamp<uint32_t>(((rc + 32u) / 64u) * 64u, 512u, (FF - n_npu - 1024u) & ~63u);
+                        } else if (ffn_cpu) {
+                            const double cfrac = (seq_q > 512u) ? 0.12 : std::min<double>(co_prefill_cpu_frac_ * 0.80, 0.18);
+                            uint32_t rc = static_cast<uint32_t>(std::lround(static_cast<double>(2u * FF) * cfrac));
+                            n_cpu = std::clamp<uint32_t>(((rc + 32u) / 64u) * 64u, 512u, (FF / 2u) & ~63u);
+                        } else {
+                            n_npu = (FF >= 8192u) ? 2048u : 1024u;
+                        }
+                        const uint32_t n_gpu = FF - n_npu - n_cpu;
+
+                        if (!(st = fdev.synchronize())) return st;
+                        co_gpu_slot_.submit([&]() -> Status {
+                            Status gst = fdev.op_gemm(fs, *ffn_norm_out, *lw.ffn_gate.buf, **gate_buf_or,
+                                                      {.M = seq_q, .N = FF, .K = H, .trans_b = true, .b_dtype = lw.ffn_gate.dtype});
+                            if (gst && n_gpu > 0u) {
+                                gst = fdev.op_gemm(fs, *ffn_norm_out, *lw.ffn_up.buf, **up_buf_or,
+                                                   {.M = seq_q, .N = n_gpu, .K = H, .trans_b = true,
+                                                    .b_dtype = lw.ffn_up.dtype, .ldc = FF});
+                            }
+                            if (gst) gst = fdev.synchronize();
+                            return gst;
+                        });
+                        Status nst = Status::ok();
+                        Status cst = Status::ok();
+                        if (n_npu > 0u && n_cpu > 0u) {
+                            co_npu_slot_.submit([&]() -> Status {
+                                HostViewBuffer av(*lw.prefill_npu_dev, ffn_norm_out->host_ptr(), static_cast<std::size_t>(seq_q) * H * sizeof(float));
+                                HostViewBuffer bv(*lw.prefill_npu_dev,
+                                                  static_cast<uint8_t*>(up_host) + static_cast<std::size_t>(n_gpu) * up_rb,
+                                                  static_cast<std::size_t>(n_npu) * up_rb);
+                                HostViewBuffer cv(*lw.prefill_npu_dev, (*up_buf_or)->host_ptr(), static_cast<std::size_t>(seq_q) * FF * sizeof(float));
+                                return lw.prefill_npu_dev->op_gemm(lw.prefill_npu_dev->default_stream(), av, bv, cv,
+                                                                   {.M = seq_q, .N = n_npu, .K = H, .trans_b = true, .b_dtype = lw.ffn_up.dtype,
+                                                                    .ldc = FF, .c_col_offset = n_gpu, .max_threads = 2u});
+                            });
+                            HostViewBuffer av_c(*co_prefill_dev_, ffn_norm_out->host_ptr(), static_cast<std::size_t>(seq_q) * H * sizeof(float));
+                            HostViewBuffer bv_c(*co_prefill_dev_,
+                                                static_cast<uint8_t*>(up_host) + static_cast<std::size_t>(n_gpu + n_npu) * up_rb,
+                                                static_cast<std::size_t>(n_cpu) * up_rb);
+                            HostViewBuffer cv_c(*co_prefill_dev_, (*up_buf_or)->host_ptr(), static_cast<std::size_t>(seq_q) * FF * sizeof(float));
+                            cst = co_prefill_dev_->op_gemm(co_prefill_dev_->default_stream(), av_c, bv_c, cv_c,
+                                                           {.M = seq_q, .N = n_cpu, .K = H, .trans_b = true, .b_dtype = lw.ffn_up.dtype,
+                                                            .ldc = FF, .c_col_offset = n_gpu + n_npu, .max_threads = 3u});
+                            nst = co_npu_slot_.wait();
+                            if (nst) ++stats_.npu_gemm_dispatches;
+                        } else if (n_cpu > 0u) {
+                            HostViewBuffer av_c(*co_prefill_dev_, ffn_norm_out->host_ptr(), static_cast<std::size_t>(seq_q) * H * sizeof(float));
+                            HostViewBuffer bv_c(*co_prefill_dev_,
+                                                static_cast<uint8_t*>(up_host) + static_cast<std::size_t>(n_gpu) * up_rb,
+                                                static_cast<std::size_t>(n_cpu) * up_rb);
+                            HostViewBuffer cv_c(*co_prefill_dev_, (*up_buf_or)->host_ptr(), static_cast<std::size_t>(seq_q) * FF * sizeof(float));
+                            cst = co_prefill_dev_->op_gemm(co_prefill_dev_->default_stream(), av_c, bv_c, cv_c,
+                                                           {.M = seq_q, .N = n_cpu, .K = H, .trans_b = true, .b_dtype = lw.ffn_up.dtype,
+                                                            .ldc = FF, .c_col_offset = n_gpu, .max_threads = 4u});
+                        } else {
+                            HostViewBuffer av(*lw.prefill_npu_dev, ffn_norm_out->host_ptr(), static_cast<std::size_t>(seq_q) * H * sizeof(float));
+                            HostViewBuffer bv(*lw.prefill_npu_dev,
+                                              static_cast<uint8_t*>(up_host) + static_cast<std::size_t>(n_gpu) * up_rb,
+                                              static_cast<std::size_t>(n_npu) * up_rb);
+                            HostViewBuffer cv(*lw.prefill_npu_dev, (*up_buf_or)->host_ptr(), static_cast<std::size_t>(seq_q) * FF * sizeof(float));
+                            nst = lw.prefill_npu_dev->op_gemm(lw.prefill_npu_dev->default_stream(), av, bv, cv,
+                                                              {.M = seq_q, .N = n_npu, .K = H, .trans_b = true, .b_dtype = lw.ffn_up.dtype,
+                                                               .ldc = FF, .c_col_offset = n_gpu, .max_threads = 2u});
+                            if (nst) ++stats_.npu_gemm_dispatches;
+                        }
+                        Status gst = co_gpu_slot_.wait();
+                        if (!(st = (!gst ? gst : (!nst ? nst : cst)))) return st;
+                    } else {
+                        if (!(st = run_linear(fdev, lw.prefill_npu_dev, lw.npu_prefill_thresh, *ffn_norm_out, lw.ffn_gate, **gate_buf_or, seq_q, FF, H))) return st;
+                        if (!(st = run_linear(fdev, lw.prefill_npu_dev, lw.npu_prefill_thresh, *ffn_norm_out, lw.ffn_up, **up_buf_or, seq_q, FF, H))) return st;
+                    }
                     if (!(st = fdev.op_silu_mul(fs, **gate_buf_or, **up_buf_or, **act_buf_or, {.count = seq_q * FF, .gelu = cfg_.use_gelu}))) return st;
                 }
                 if (!(st = run_linear(fdev, lw.prefill_npu_dev, lw.npu_prefill_thresh, **act_buf_or, lw.ffn_down, *down_buf, seq_q, H, FF))) return st;
