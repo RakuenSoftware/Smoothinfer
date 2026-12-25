@@ -102,6 +102,7 @@ public:
     const ExecStats& stats() const noexcept { return stats_; }
     const MoeHeatTracker& moe_heat() const noexcept { return moe_heat_; }
     MoeHeatTracker& mutable_moe_heat() noexcept { return moe_heat_; }
+    StatusOr<int32_t> forward_decode_greedy_fast(int32_t token, uint32_t pos_offset);
 
     void reset_kv() noexcept;
     void reset_recurrent_state() noexcept;
@@ -322,7 +323,6 @@ private:
                                    Device*& out_ldev, BufferPtr& out_logits_buf);
     StatusOr<std::vector<float>> finalize_logits_from_device(Device& ldev, const Buffer& logits_buf);
     StatusOr<std::vector<float>> run_lm_head_last(Device* cur_dev, Buffer& h_buf, uint32_t seq_q);
-    StatusOr<int32_t> forward_decode_greedy_fast(int32_t token, uint32_t pos_offset);
     void invalidate_decode_graph() noexcept;
 
     // Hyper-Connection read/write helpers (on-device GPU fast path + automatic CPU fallback).

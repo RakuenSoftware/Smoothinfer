@@ -992,7 +992,7 @@ __device__ __forceinline__ void fa2_mma_m16n8k16(float& d0, float& d1, float& d2
 #endif
 
 template <uint32_t HD>
-__global__ void __launch_bounds__(128)
+__global__ void __launch_bounds__(256)
 k_attention_prefill_wmma(const float* __restrict__ Q, const uint32_t* __restrict__ K,
                          const uint32_t* __restrict__ V, float* __restrict__ O,
                          uint32_t seq_q, uint32_t seq_kv, uint32_t n_heads,
@@ -1000,17 +1000,17 @@ k_attention_prefill_wmma(const float* __restrict__ Q, const uint32_t* __restrict
                          float scale, uint32_t causal, uint32_t sliding_window,
                          float logit_softcap, uint32_t kv_dtype) {
 #if defined(__CUDACC__) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    constexpr uint32_t kLdm = HD + 8u;
-    constexpr uint32_t kHalfD = HD >> 1u;
-    constexpr uint32_t kNTiles = kHalfD >> 3u;  // number of m16n8 tiles per warp for O (4/8/16)
+    constexpr uint32_t kLdm      = HD + 8u;
+    constexpr uint32_t kQuarterD = HD >> 2u;       // 16 / 32 / 64 cols per wx warp
+    constexpr uint32_t kNTiles   = kQuarterD >> 3u; // 2 / 4 / 8 m16n8 tiles per warp (half the regs!)
 
-    const uint32_t tid     = threadIdx.x;
-    const uint32_t warp    = tid >> 5u;         // 0..3
+    const uint32_t tid     = threadIdx.x;       // 0..255 (8 warps!)
+    const uint32_t warp    = tid >> 5u;         // 0..7
     const uint32_t lane    = tid & 31u;         // 0..31
     const uint32_t groupID = lane >> 2u;        // 0..7
     const uint32_t tid4    = lane & 3u;         // 0..3
-    const uint32_t wy      = warp >> 1u;        // 0..1 -> 16 Q rows
-    const uint32_t wx      = warp & 1u;         // 0..1 -> 16 K cols / HD/2 V cols
+    const uint32_t wy      = warp >> 2u;        // 0..1 -> 16 Q rows
+    const uint32_t wx      = warp & 3u;         // 0..3 -> 8 K cols / HD/4 V cols
 
     const uint32_t q0 = blockIdx.x * 32u;
     const uint32_t h  = blockIdx.y;
@@ -1026,11 +1026,16 @@ k_attention_prefill_wmma(const float* __restrict__ Q, const uint32_t* __restrict
     __shared__ float s_m[32];
     __shared__ float s_l[32];
     __shared__ float s_alpha[32];
+    __shared__ float s_fp4[16];
 
-    // 1. Load Q[q0..q0+31, 0..HD-1] -> s_Q[32][kLdm] using vectorized half2 stores!
+    if (tid < 16u) {
+        s_fp4[tid] = kv_fp4_e2m1_to_f32(tid);
+    }
+
+    // 1. Load Q[q0..q0+31, 0..HD-1] -> s_Q[32][kLdm] using 256 threads + vectorized half2 stores!
     {
         constexpr uint32_t kPairs = 32u * (HD >> 1u);
-        for (uint32_t idx = tid; idx < kPairs; idx += 128u) {
+        for (uint32_t idx = tid; idx < kPairs; idx += 256u) {
             const uint32_t r = idx / (HD >> 1u);
             const uint32_t d = (idx % (HD >> 1u)) << 1u;
             const uint32_t tq = q0 + r;
@@ -1064,10 +1069,9 @@ k_attention_prefill_wmma(const float* __restrict__ Q, const uint32_t* __restrict
 
     auto load_kv_tile = [&](const uint32_t* Src, uint32_t t0, uint32_t tile_n) {
         if (kv_dtype == 2u) {
-            // Fast vectorized I8 KV load: 1 uint32 (4 int8s) -> 2 half2 stores!
             constexpr uint32_t kWordsPerRow = HD >> 2u;
             const uint32_t total_w = tile_n * kWordsPerRow;
-            for (uint32_t idx = tid; idx < total_w; idx += 128u) {
+            for (uint32_t idx = tid; idx < total_w; idx += 256u) {
                 const uint32_t kt = idx / kWordsPerRow;
                 const uint32_t w  = idx % kWordsPerRow;
                 const uint32_t kv_base_w = ((t0 + kt) * n_kv_heads + kv_h) * h_words;
@@ -1083,7 +1087,7 @@ k_attention_prefill_wmma(const float* __restrict__ Q, const uint32_t* __restrict
         } else if (kv_dtype == 0u) {
             constexpr uint32_t kPairsPerRow = HD >> 1u;
             const uint32_t total_p = tile_n * kPairsPerRow;
-            for (uint32_t idx = tid; idx < total_p; idx += 128u) {
+            for (uint32_t idx = tid; idx < total_p; idx += 256u) {
                 const uint32_t kt = idx / kPairsPerRow;
                 const uint32_t p  = idx % kPairsPerRow;
                 const uint32_t kv_base_w = ((t0 + kt) * n_kv_heads + kv_h) * h_words;
@@ -1094,18 +1098,18 @@ k_attention_prefill_wmma(const float* __restrict__ Q, const uint32_t* __restrict
         } else if (kv_dtype == 1u) {
             constexpr uint32_t kPairsPerRow = HD >> 1u;
             const uint32_t total_p = tile_n * kPairsPerRow;
-            for (uint32_t idx = tid; idx < total_p; idx += 128u) {
+            for (uint32_t idx = tid; idx < total_p; idx += 256u) {
                 const uint32_t kt = idx / kPairsPerRow;
                 const uint32_t p  = idx % kPairsPerRow;
                 const uint32_t kv_base_w = ((t0 + kt) * n_kv_heads + kv_h) * h_words;
                 *reinterpret_cast<uint32_t*>(&s_KV[kt][p << 1u]) = Src[kv_base_w + p];
             }
         } else if (kv_dtype == 5u) {
-            // Fast vectorized NVFP4 KV load: 1 uint32 (8 FP4 E2M1 nibbles) -> 4 half2 stores (8x fewer loads!)
+            // Fast 256-thread NVFP4 KV load using 1-cycle s_fp4[16] smem LUT!
             constexpr uint32_t kWordsPerRow = HD >> 3u;
             constexpr uint32_t kScW = (((HD + 15u) >> 4u) + 3u) >> 2u;
             const uint32_t total_w = tile_n * kWordsPerRow;
-            for (uint32_t idx = tid; idx < total_w; idx += 128u) {
+            for (uint32_t idx = tid; idx < total_w; idx += 256u) {
                 const uint32_t kt = idx / kWordsPerRow;
                 const uint32_t w  = idx % kWordsPerRow;
                 const uint32_t kv_base_w = ((t0 + kt) * n_kv_heads + kv_h) * h_words;
@@ -1116,22 +1120,17 @@ k_attention_prefill_wmma(const float* __restrict__ Q, const uint32_t* __restrict
                 const uint32_t pk  = Src[kv_base_w + 1u + kScW + w];
                 const uint32_t d0  = w << 3u;
                 *reinterpret_cast<half2*>(&s_KV[kt][d0 + 0u]) = __floats2half2_rn(
-                    kv_fp4_e2m1_to_f32(pk & 0x0Fu) * eff_s,
-                    kv_fp4_e2m1_to_f32((pk >> 4u) & 0x0Fu) * eff_s);
+                    s_fp4[pk & 0x0Fu] * eff_s, s_fp4[(pk >> 4u) & 0x0Fu] * eff_s);
                 *reinterpret_cast<half2*>(&s_KV[kt][d0 + 2u]) = __floats2half2_rn(
-                    kv_fp4_e2m1_to_f32((pk >> 8u) & 0x0Fu) * eff_s,
-                    kv_fp4_e2m1_to_f32((pk >> 12u) & 0x0Fu) * eff_s);
+                    s_fp4[(pk >> 8u) & 0x0Fu] * eff_s, s_fp4[(pk >> 12u) & 0x0Fu] * eff_s);
                 *reinterpret_cast<half2*>(&s_KV[kt][d0 + 4u]) = __floats2half2_rn(
-                    kv_fp4_e2m1_to_f32((pk >> 16u) & 0x0Fu) * eff_s,
-                    kv_fp4_e2m1_to_f32((pk >> 20u) & 0x0Fu) * eff_s);
+                    s_fp4[(pk >> 16u) & 0x0Fu] * eff_s, s_fp4[(pk >> 20u) & 0x0Fu] * eff_s);
                 *reinterpret_cast<half2*>(&s_KV[kt][d0 + 6u]) = __floats2half2_rn(
-                    kv_fp4_e2m1_to_f32((pk >> 24u) & 0x0Fu) * eff_s,
-                    kv_fp4_e2m1_to_f32((pk >> 28u) & 0x0Fu) * eff_s);
+                    s_fp4[(pk >> 24u) & 0x0Fu] * eff_s, s_fp4[(pk >> 28u) & 0x0Fu] * eff_s);
             }
         } else {
-            // General fallback
             const uint32_t total_e = tile_n * HD;
-            for (uint32_t idx = tid; idx < total_e; idx += 128u) {
+            for (uint32_t idx = tid; idx < total_e; idx += 256u) {
                 const uint32_t kt = idx / HD;
                 const uint32_t d  = idx % HD;
                 const uint32_t kv_base_w = ((t0 + kt) * n_kv_heads + kv_h) * h_words;
@@ -1139,12 +1138,11 @@ k_attention_prefill_wmma(const float* __restrict__ Q, const uint32_t* __restrict
                 s_KV[kt][d] = __float2half(kv_load_elem(Src, kv_base_w, d, HD, kv_dtype, sc));
             }
         }
-        // Zero-pad tail rows when tile_n < 32
         if (tile_n < 32u) {
             constexpr uint32_t kPairsPerRow = HD >> 1u;
             const uint32_t pad_p = (32u - tile_n) * kPairsPerRow;
             const half2 z2 = __floats2half2_rn(0.0f, 0.0f);
-            for (uint32_t idx = tid; idx < pad_p; idx += 128u) {
+            for (uint32_t idx = tid; idx < pad_p; idx += 256u) {
                 const uint32_t kt = tile_n + (idx / kPairsPerRow);
                 const uint32_t p  = idx % kPairsPerRow;
                 *reinterpret_cast<half2*>(&s_KV[kt][p << 1u]) = z2;
@@ -1163,11 +1161,9 @@ k_attention_prefill_wmma(const float* __restrict__ Q, const uint32_t* __restrict
         load_kv_tile(K, t0, tile_n);
         __syncthreads();
 
-        // 3. Tensor Core S[32][32] = Q[32][HD] @ K[32][HD]^T (each warp computes 16x16 quadrant = 2 m16n8 tiles)
+        // 3. Tensor Core S[32][32] = Q[32][HD] @ K[32][HD]^T (8 warps = 1 m16n8 tile per warp!)
         float s00 = 0.0f, s01 = 0.0f, s02 = 0.0f, s03 = 0.0f;
-        float s10 = 0.0f, s11 = 0.0f, s12 = 0.0f, s13 = 0.0f;
-        const uint32_t k_col0 = wx * 16u + groupID;
-        const uint32_t k_col1 = k_col0 + 8u;
+        const uint32_t k_col = wx * 8u + groupID;
 
         #pragma unroll
         for (uint32_t kk = 0u; kk < HD; kk += 16u) {
@@ -1178,30 +1174,22 @@ k_attention_prefill_wmma(const float* __restrict__ Q, const uint32_t* __restrict
             const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&s_Q[r0_w][c_hi]);
             const uint32_t a3 = *reinterpret_cast<const uint32_t*>(&s_Q[r1_w][c_hi]);
 
-            const uint32_t b00 = *reinterpret_cast<const uint32_t*>(&s_KV[k_col0][c_lo]);
-            const uint32_t b01 = *reinterpret_cast<const uint32_t*>(&s_KV[k_col0][c_hi]);
+            const uint32_t b00 = *reinterpret_cast<const uint32_t*>(&s_KV[k_col][c_lo]);
+            const uint32_t b01 = *reinterpret_cast<const uint32_t*>(&s_KV[k_col][c_hi]);
             fa2_mma_m16n8k16(s00, s01, s02, s03, a0, a1, a2, a3, b00, b01);
-
-            const uint32_t b10 = *reinterpret_cast<const uint32_t*>(&s_KV[k_col1][c_lo]);
-            const uint32_t b11 = *reinterpret_cast<const uint32_t*>(&s_KV[k_col1][c_hi]);
-            fa2_mma_m16n8k16(s10, s11, s12, s13, a0, a1, a2, a3, b10, b11);
         }
 
-        const uint32_t sc0 = wx * 16u + (tid4 << 1u);
+        const uint32_t sc0 = wx * 8u + (tid4 << 1u);
         s_S[r0_w][sc0 + 0u] = s00;
         s_S[r0_w][sc0 + 1u] = s01;
         s_S[r1_w][sc0 + 0u] = s02;
         s_S[r1_w][sc0 + 1u] = s03;
-        s_S[r0_w][sc0 + 8u] = s10;
-        s_S[r0_w][sc0 + 9u] = s11;
-        s_S[r1_w][sc0 + 8u] = s12;
-        s_S[r1_w][sc0 + 9u] = s13;
         __syncthreads();
 
-        // 4. Online Softmax over s_S[32][32]: each warp handles 8 rows, 32 lanes = all 32 KV columns!
+        // 4. Online Softmax over s_S[32][32]: 8 warps x 4 rows/warp!
         #pragma unroll
-        for (uint32_t i = 0u; i < 8u; ++i) {
-            const uint32_t r  = warp * 8u + i;
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            const uint32_t r  = warp * 4u + i;
             const uint32_t tq = q0 + r;
             const uint32_t tk = t0 + lane;
             const uint32_t my_max = causal ? min(seq_kv, pos_offset + tq + 1u) : seq_kv;
@@ -1261,7 +1249,7 @@ k_attention_prefill_wmma(const float* __restrict__ Q, const uint32_t* __restrict
         __syncthreads();
 
         // 6. Tensor Core O[32][HD] += P[32][32] @ V[32][HD]
-        //    Warp (wy, wx) owns 16 Q rows (wy*16) and HD/2 D cols (wx*kHalfD = kNTiles m16n8 tiles)!
+        //    Warp (wy, wx) owns 16 Q rows (wy*16) and HD/4 D cols (wx*kQuarterD = kNTiles m16n8 tiles)!
         #pragma unroll
         for (uint32_t kk = 0u; kk < 32u; kk += 16u) {
             const uint32_t p_lo = kk + (tid4 << 1u);
@@ -1273,7 +1261,7 @@ k_attention_prefill_wmma(const float* __restrict__ Q, const uint32_t* __restrict
 
             #pragma unroll
             for (uint32_t nt = 0u; nt < kNTiles; ++nt) {
-                const uint32_t d_col = wx * kHalfD + nt * 8u + groupID;
+                const uint32_t d_col = wx * kQuarterD + nt * 8u + groupID;
                 const uint32_t b0 = fa2_pack_h2(s_KV[p_lo][d_col], s_KV[p_lo + 1u][d_col]);
                 const uint32_t b1 = fa2_pack_h2(s_KV[p_hi][d_col], s_KV[p_hi + 1u][d_col]);
                 fa2_mma_m16n8k16(o_acc[nt][0], o_acc[nt][1], o_acc[nt][2], o_acc[nt][3],
@@ -1283,7 +1271,7 @@ k_attention_prefill_wmma(const float* __restrict__ Q, const uint32_t* __restrict
         __syncthreads();
     }
 
-    // 7. Normalize O_acc by s_l[r] and write directly to global O!
+    // 7. Normalize O_acc by s_l[r] and write directly to global O (vectorized float2)!
     const uint32_t tq0 = q0 + r0_w;
     const uint32_t tq1 = q0 + r1_w;
     const float inv_l0 = (s_l[r0_w] > 0.0f) ? (1.0f / s_l[r0_w]) : 0.0f;
@@ -1293,18 +1281,16 @@ k_attention_prefill_wmma(const float* __restrict__ Q, const uint32_t* __restrict
         float* o_dst0 = O + (static_cast<std::size_t>(tq0) * n_heads + h) * HD;
         #pragma unroll
         for (uint32_t nt = 0u; nt < kNTiles; ++nt) {
-            const uint32_t dc = wx * kHalfD + nt * 8u + (tid4 << 1u);
-            o_dst0[dc + 0u] = o_acc[nt][0] * inv_l0;
-            o_dst0[dc + 1u] = o_acc[nt][1] * inv_l0;
+            const uint32_t dc = wx * kQuarterD + nt * 8u + (tid4 << 1u);
+            *reinterpret_cast<float2*>(o_dst0 + dc) = make_float2(o_acc[nt][0] * inv_l0, o_acc[nt][1] * inv_l0);
         }
     }
     if (tq1 < seq_q) {
         float* o_dst1 = O + (static_cast<std::size_t>(tq1) * n_heads + h) * HD;
         #pragma unroll
         for (uint32_t nt = 0u; nt < kNTiles; ++nt) {
-            const uint32_t dc = wx * kHalfD + nt * 8u + (tid4 << 1u);
-            o_dst1[dc + 0u] = o_acc[nt][2] * inv_l1;
-            o_dst1[dc + 1u] = o_acc[nt][3] * inv_l1;
+            const uint32_t dc = wx * kQuarterD + nt * 8u + (tid4 << 1u);
+            *reinterpret_cast<float2*>(o_dst1 + dc) = make_float2(o_acc[nt][2] * inv_l1, o_acc[nt][3] * inv_l1);
         }
     }
 #else

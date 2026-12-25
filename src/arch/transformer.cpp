@@ -1327,6 +1327,11 @@ StatusOr<std::unique_ptr<TransformerModel>> TransformerModel::load(
         }
     }
 
+    static const bool prof_decode_env = []() {
+        const char* v = std::getenv("SI_PROFILE_DECODE");
+        return v && v[0] == '1';
+    }();
+    if (prof_decode_env) single_ok = false;
     model->single_gpu_graph_eligible_ = single_ok;
     if (const char* pm = std::getenv("SI_PROFILE_MOE"); pm && pm[0] == '1') {
         model->profile_moe_ = true;
@@ -2980,7 +2985,11 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
         const char* v = std::getenv("SI_PROFILE_PREFILL");
         return v && v[0] == '1';
     }();
-    const bool prof_p = prof_prefill_env && (seq_q > 1u);
+    static const bool prof_decode_env = []() {
+        const char* v = std::getenv("SI_PROFILE_DECODE");
+        return v && v[0] == '1';
+    }();
+    const bool prof_p = (prof_prefill_env && (seq_q > 1u)) || (prof_decode_env && (seq_q == 1u));
     double tp_ple_ms = 0.0, tp_hc_ms = 0.0, tp_gdn_proj_ms = 0.0, tp_gdn_step_ms = 0.0;
     double tp_gdn_out_ms = 0.0, tp_attn_proj_ms = 0.0, tp_attn_sdpa_ms = 0.0;
     double tp_moe_rtr_ms = 0.0, tp_moe_ffn_ms = 0.0, tp_shexp_ms = 0.0, tp_dense_ms = 0.0;
@@ -4250,8 +4259,22 @@ Status TransformerModel::run_lm_head_last_device(
     const std::size_t logits_bytes = static_cast<std::size_t>(cfg_.vocab_size) * sizeof(float);
     auto logits_buf_or = ensure_scratch(ldev, lsc.logits, logits_bytes);
     if (!logits_buf_or) return logits_buf_or.status();
-    if (!(st = ldev.op_gemm(ls, **final_norm_or, *lm_head_.buf, **logits_buf_or,
-                            {.M = 1, .N = cfg_.vocab_size, .K = H, .trans_b = true, .b_dtype = lm_head_.dtype}))) return st;
+    static const bool prof_decode_env = []() {
+        const char* v = std::getenv("SI_PROFILE_DECODE");
+        return v && v[0] == '1';
+    }();
+    if (prof_decode_env && seq_q == 1u) {
+        (void)ldev.synchronize();
+        Timer lm_t;
+        if (!(st = ldev.op_gemm(ls, **final_norm_or, *lm_head_.buf, **logits_buf_or,
+                                {.M = 1, .N = cfg_.vocab_size, .K = H, .trans_b = true, .b_dtype = lm_head_.dtype}))) return st;
+        (void)ldev.synchronize();
+        SI_LOG_INFO("DecodeProfile lm_head(%s N=%u K=%u): %.2fms",
+                    dtype_name(lm_head_.dtype), cfg_.vocab_size, H, lm_t.elapsed_ms());
+    } else {
+        if (!(st = ldev.op_gemm(ls, **final_norm_or, *lm_head_.buf, **logits_buf_or,
+                                {.M = 1, .N = cfg_.vocab_size, .K = H, .trans_b = true, .b_dtype = lm_head_.dtype}))) return st;
+    }
 
     out_ldev = &ldev;
     out_logits_buf = *logits_buf_or;
@@ -4361,6 +4384,8 @@ StatusOr<std::vector<float>> TransformerModel::forward(std::span<const int32_t> 
                 if (cap_st.is_ok() && end_st.is_ok()) {
                     decode_graph_state_ = DecodeGraphState::Captured;
                     decode_graph_dev_ = &dev;
+                    SI_LOG_INFO("Decode CUDA graph captured (pos=%u, free_vram=%.2f GiB)",
+                                pos_offset, static_cast<double>(dev.query_free_mem_bytes()) / (1024.0 * 1024.0 * 1024.0));
                     if (!(st = dev.launch_decode_graph(pos_offset))) return st;
                     return finalize_logits_from_device(*ldev, *logits_buf);
                 }
@@ -4399,17 +4424,21 @@ StatusOr<std::vector<float>> TransformerModel::forward(std::span<const int32_t> 
         return logits_or;
     }
 
-    // Auto-chunk large prefill prompts (> 512 tokens) so tight-VRAM GPUs (e.g. 16 GB RTX 5080
-    // running 35B MoE in Regime 1) never OOM on activation scratch while maximizing MoE weight reuse!
-    constexpr uint32_t kMaxPrefillChunk = 512u;
-    if (tokens.size() > kMaxPrefillChunk) {
+    // Auto-chunk large prefill prompts: use 1024 tokens on GPUs with >= 1.5 GiB free VRAM
+    // (halving MoE weight reads per token) and 512 on tighter-VRAM 16 GB setups to prevent OOM.
+    uint32_t max_prefill_chunk = 512u;
+    if (plan_.embed_device &&
+        plan_.embed_device->query_free_mem_bytes() >= (1536ULL * 1024ULL * 1024ULL)) {
+        max_prefill_chunk = 1024u;
+    }
+    if (tokens.size() > max_prefill_chunk) {
         Device* last_dev = nullptr;
         BufferPtr last_h;
         uint32_t last_len = 0u;
         std::size_t off = 0u;
         while (off < tokens.size()) {
             const uint32_t chunk = static_cast<uint32_t>(
-                std::min<std::size_t>(kMaxPrefillChunk, tokens.size() - off));
+                std::min<std::size_t>(max_prefill_chunk, tokens.size() - off));
             auto trunk_or = forward_trunk(tokens.subspan(off, chunk),
                                           pos_offset + static_cast<uint32_t>(off));
             if (!trunk_or) return trunk_or.status();
@@ -4467,6 +4496,9 @@ StatusOr<int32_t> TransformerModel::forward_decode_greedy_fast(int32_t token, ui
     if (!(st = kv_cache_.ensure_blocks_for(pos_offset + 1u))) return st;
     if (!(st = dev.launch_decode_graph(pos_offset))) return st;
     kv_cache_.advance(1u);
+    if (cached_prefix_tokens_.size() == pos_offset) {
+        cached_prefix_tokens_.push_back(token);
+    }
     if (cfg_.is_moe()) {
         stats_.moe_expert_dispatches += static_cast<uint64_t>(cfg_.num_layers) * cfg_.num_experts_per_tok;
     }

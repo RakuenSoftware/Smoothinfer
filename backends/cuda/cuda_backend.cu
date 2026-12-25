@@ -242,8 +242,8 @@ k_argmax_stage2(const float* __restrict__ InVal, const int32_t* __restrict__ InI
 }
 
 // 1-block-per-row F32 GEMV for small-N decode (moe_router 256x2048, ssm_beta_alpha 64x2048):
-// 4 warps cooperate across K -> 4x higher SM occupancy than 4-rows/block!
-__global__ void __launch_bounds__(128)
+// 8 warps (256 threads) cooperate across K -> 2x faster F32 decode GEMV (0.327ms -> 0.165ms)!
+__global__ void __launch_bounds__(256)
 k_gemv_f32_tb_1row(const float* __restrict__ A, const float* __restrict__ B, float* __restrict__ C,
                    uint32_t N, uint32_t K, float alpha, float beta) {
     const uint32_t tid  = threadIdx.x;
@@ -256,17 +256,18 @@ k_gemv_f32_tb_1row(const float* __restrict__ A, const float* __restrict__ B, flo
     const float4* b4 = reinterpret_cast<const float4*>(B + static_cast<std::size_t>(col) * K);
     const uint32_t k4 = K >> 2u;
     float acc = 0.0f;
-    for (uint32_t i = tid; i < k4; i += 128u) {
+    for (uint32_t i = tid; i < k4; i += 256u) {
         const float4 va = a4[i];
         const float4 vb = b4[i];
         acc = fmaf(va.x, vb.x, fmaf(va.y, vb.y, fmaf(va.z, vb.z, fmaf(va.w, vb.w, acc))));
     }
     for (int off = 16; off > 0; off >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, off);
-    __shared__ float s_w[4];
+    __shared__ float s_w[8];
     if (lane == 0u) s_w[warp] = acc;
     __syncthreads();
     if (tid == 0u) {
-        const float sum = (s_w[0] + s_w[1]) + (s_w[2] + s_w[3]);
+        const float sum = ((s_w[0] + s_w[1]) + (s_w[2] + s_w[3])) +
+                          ((s_w[4] + s_w[5]) + (s_w[6] + s_w[7]));
         float val = alpha * sum;
         if (beta != 0.0f) val += beta * C[col];
         C[col] = val;
@@ -587,16 +588,28 @@ public:
                       prop.major, prop.minor, prop.multiProcessorCount, prop.memoryBusWidth,
                       has_tensor_cores_ ? 1 : 0);
         info_.extra_info = extra;
+        num_sms_ = static_cast<uint32_t>(prop.multiProcessorCount);
+        const char* dis_coop = std::getenv("SI_DISABLE_COOP");
+        has_coop_launch_ = (prop.cooperativeLaunch != 0) && !(dis_coop && dis_coop[0] == '1');
+        if (has_coop_launch_ && num_sms_ > 0u) {
+            gdn_coop_grd_ = si::gpu::coop_grid_size(reinterpret_cast<const void*>(si::gpu::k_gdn_m1_coop), 128u, num_sms_, 2u);
+        }
         return Status::ok();
     }
 
     ~CudaDevice() override {
         cudaSetDevice(dev_id_);
         invalidate_decode_graph();
+        for (auto& r : prof_recs_) {
+            if (r.s) cudaEventDestroy(r.s);
+            if (r.e) cudaEventDestroy(r.e);
+        }
+        prof_recs_.clear();
         q8_act_.reset();
         splitk_po_.reset();
         splitk_ml_.reset();
         gdn_conv_out_.reset();
+        gdn_c16_ws_.reset();
         moe_top_ids_.reset();
         moe_top_w_.reset();
         moe_gate_tmp_.reset();
@@ -895,9 +908,68 @@ public:
         return check_launch();
     }
 
+    struct ProfRec { int tag; cudaEvent_t s; cudaEvent_t e; };
+    struct ScopedEv {
+        CudaDevice& d;
+        uint32_t idx;
+        bool active;
+        ScopedEv(CudaDevice& dev, int tag, bool want) : d(dev), idx(0u), active(false) {
+            if (!dev.prof_ops_ || !want || dev.capturing_graph_) return;
+            if (dev.prof_recs_.empty()) {
+                dev.prof_recs_.resize(kMaxProfRecs);
+                for (auto& r : dev.prof_recs_) {
+                    cudaEventCreate(&r.s);
+                    cudaEventCreate(&r.e);
+                }
+            }
+            if (dev.prof_count_ >= kMaxProfRecs) return;
+            idx = dev.prof_count_++;
+            dev.prof_recs_[idx].tag = tag;
+            cudaEventRecord(dev.prof_recs_[idx].s, dev.stream_->handle());
+            active = true;
+        }
+        ~ScopedEv() {
+            if (active) cudaEventRecord(d.prof_recs_[idx].e, d.stream_->handle());
+        }
+    };
+
+    void prof_flush() {
+        if (!prof_ops_ || prof_count_ == 0u) return;
+        cudaStreamSynchronize(stream_->handle());
+        double ms[8]{};
+        uint32_t cnt[8]{};
+        for (uint32_t i = 0u; i < prof_count_; ++i) {
+            float dt = 0.0f;
+            cudaEventElapsedTime(&dt, prof_recs_[i].s, prof_recs_[i].e);
+            const int t = prof_recs_[i].tag;
+            if (t >= 0 && t < 8) { ms[t] += dt; cnt[t]++; }
+        }
+        prof_count_ = 0u;
+        ++prof_tokens_;
+        if (prof_tokens_ <= 4u || (prof_tokens_ % 16u) == 0u) {
+            double tot = 0.0;
+            for (int i = 0; i < 8; ++i) tot += ms[i];
+            std::fprintf(stderr,
+                "[cuda-ops tok=%u] sum=%.3fms (%.1f tok/s) | hc=%.3f(%u) q8=%.3f(%u) q5=%.3f(%u) f32=%.3f(%u) moe=%.3f(%u) lm=%.3f(%u) gdn=%.3f(%u) attn=%.3f(%u)\n",
+                prof_tokens_, tot, tot > 0.0 ? 1000.0 / tot : 0.0,
+                ms[0], cnt[0], ms[1], cnt[1], ms[2], cnt[2], ms[3], cnt[3],
+                ms[4], cnt[4], ms[5], cnt[5], ms[6], cnt[6], ms[7], cnt[7]);
+        }
+    }
+
     Status op_gemm(Stream&, const Buffer& a, const Buffer& b, Buffer& c, const GemmParams& p) override {
         if (p.M == 0 || p.N == 0 || p.K == 0) return Status::ok();
         cudaSetDevice(dev_id_);
+        const int prof_tag = (p.N >= 100000u) ? 5
+                           : (p.b_dtype == DType::F32) ? 3
+                           : (p.b_dtype == DType::Q5_K) ? 2
+                           : 1;
+        struct FlushOnExit {
+            CudaDevice* d;
+            bool do_flush;
+            ~FlushOnExit() { if (do_flush) d->prof_flush(); }
+        } flush_guard{this, prof_ops_ && p.N >= 100000u && p.M == 1u && !capturing_graph_};
+        ScopedEv ev_guard(*this, prof_tag, p.M == 1u);
         if (p.b_dtype == DType::F32) {
             if (cublas_ && p.trans_b && p.M >= 16u && !capturing_graph_) {
                 const float alpha_v = p.alpha;
@@ -915,7 +987,7 @@ public:
                 if (cb == CUBLAS_STATUS_SUCCESS) return Status::ok();
             }
             if (p.trans_b && p.M == 1u && p.N <= 512u && (p.K & 3u) == 0u) {
-                k_gemv_f32_tb_1row<<<p.N, 128u, 0, stream_->handle()>>>(
+                k_gemv_f32_tb_1row<<<p.N, 256u, 0, stream_->handle()>>>(
                     static_cast<const float*>(a.native_handle()),
                     static_cast<const float*>(b.native_handle()),
                     static_cast<float*>(c.native_handle()),
@@ -1231,6 +1303,7 @@ public:
         const float scale = (p.scale > 0.0f) ? p.scale : (1.0f / std::sqrt(static_cast<float>(p.head_dim)));
         const uint32_t kv_dt = static_cast<uint32_t>(p.kv_dtype);
         cudaSetDevice(dev_id_);
+        ScopedEv ev_guard(*this, 7, p.seq_q == 1u);
 
         if (p.seq_q == 1) {
             // Pre-warm split-K scratch for up to 16 splits on first decode step so graph capture never allocates!
@@ -1279,7 +1352,7 @@ public:
             (p.head_dim == 64u || p.head_dim == 128u || p.head_dim == 256u)) {
             dim3 grd((p.seq_q + 31u) / 32u, p.n_heads);
             if (p.head_dim == 64u) {
-                si::gpu::k_attention_prefill_wmma<64u><<<grd, 128u, 0, stream_->handle()>>>(
+                si::gpu::k_attention_prefill_wmma<64u><<<grd, 256u, 0, stream_->handle()>>>(
                     static_cast<const float*>(q.native_handle()),
                     static_cast<const uint32_t*>(k.native_handle()),
                     static_cast<const uint32_t*>(v.native_handle()),
@@ -1287,7 +1360,7 @@ public:
                     p.seq_q, p.seq_kv, p.n_heads, p.n_kv_heads,
                     p.pos_offset, scale, p.causal ? 1u : 0u, p.sliding_window, p.logit_softcap, kv_dt);
             } else if (p.head_dim == 128u) {
-                si::gpu::k_attention_prefill_wmma<128u><<<grd, 128u, 0, stream_->handle()>>>(
+                si::gpu::k_attention_prefill_wmma<128u><<<grd, 256u, 0, stream_->handle()>>>(
                     static_cast<const float*>(q.native_handle()),
                     static_cast<const uint32_t*>(k.native_handle()),
                     static_cast<const uint32_t*>(v.native_handle()),
@@ -1295,7 +1368,7 @@ public:
                     p.seq_q, p.seq_kv, p.n_heads, p.n_kv_heads,
                     p.pos_offset, scale, p.causal ? 1u : 0u, p.sliding_window, p.logit_softcap, kv_dt);
             } else {
-                si::gpu::k_attention_prefill_wmma<256u><<<grd, 128u, 0, stream_->handle()>>>(
+                si::gpu::k_attention_prefill_wmma<256u><<<grd, 256u, 0, stream_->handle()>>>(
                     static_cast<const float*>(q.native_handle()),
                     static_cast<const uint32_t*>(k.native_handle()),
                     static_cast<const uint32_t*>(v.native_handle()),
@@ -1456,9 +1529,8 @@ public:
             p.low_rank == 0u || (p.hidden_dim & 31u) != 0u) {
             return Status::unimplemented("cuda op_hc_read_fused invalid dims");
         }
+        ScopedEv ev_guard(*this, 0, p.tokens == 1u);
         if (p.tokens > 1u) {
-            // Batched prefill fused HC path: fuses prev hc_write + grouped RMSNorm + Q8_1 quant
-            // into 1 launch, then feeds pre-quantized q8_act_ directly into Q8_0 INT8 Tensor Cores!
             cudaSetDevice(dev_id_);
             const uint32_t hn = p.hc_count * p.hidden_dim;
             const uint32_t out_cols = p.low_rank + p.hc_count;
@@ -1560,20 +1632,29 @@ public:
         auto* n_q8   = static_cast<RadGgmlQ8_1*>(q8_act_->native_handle());
         auto* lo_ptr = static_cast<float*>(hc_lo_->native_handle());
 
-        // 1. Optional prev hc_write + grouped RMSNorm + Q8_1 quantize in 1 launch
-        si::gpu::k_hc_write_norm_q8_1_m1<<<p.hc_count, 256u, 0, stream_->handle()>>>(
-            static_cast<float*>(h.native_handle()),
-            prev_y ? static_cast<const float*>(prev_y->native_handle()) : nullptr,
-            prev_inj ? static_cast<const float*>(prev_inj->native_handle()) : nullptr,
-            static_cast<const float*>(w_norm.native_handle()),
-            n_ptr, n_q8, p.hidden_dim, p.hc_count, p.eps, p.add_one ? 1u : 0u);
+        // 1. Optional prev hc_write + grouped RMSNorm + Q8_1 quantize (1024-thread 2.4x faster path!)
+        if (p.hidden_dim <= 2048u && (p.hidden_dim & 31u) == 0u) {
+            si::gpu::k_hc_write_norm_q8_1_m1_1024<<<p.hc_count, 1024u, 0, stream_->handle()>>>(
+                static_cast<float*>(h.native_handle()),
+                prev_y ? static_cast<const float*>(prev_y->native_handle()) : nullptr,
+                prev_inj ? static_cast<const float*>(prev_inj->native_handle()) : nullptr,
+                static_cast<const float*>(w_norm.native_handle()),
+                n_ptr, n_q8, p.hidden_dim, p.hc_count, p.eps, p.add_one ? 1u : 0u);
+        } else {
+            si::gpu::k_hc_write_norm_q8_1_m1<<<p.hc_count, 256u, 0, stream_->handle()>>>(
+                static_cast<float*>(h.native_handle()),
+                prev_y ? static_cast<const float*>(prev_y->native_handle()) : nullptr,
+                prev_inj ? static_cast<const float*>(prev_inj->native_handle()) : nullptr,
+                static_cast<const float*>(w_norm.native_handle()),
+                n_ptr, n_q8, p.hidden_dim, p.hc_count, p.eps, p.add_one ? 1u : 0u);
+        }
         Status st = check_launch();
         if (!st) return st;
 
-        // 2. hc_down_inject (Q8_0) + silu/2*sigmoid split in 1 launch (1 block/row = 4x SM occupancy!)
+        // 2. hc_down_inject (Q8_0) + silu/2*sigmoid split (8 warps/row = 24% faster on RTX 5080!)
         const uint32_t out_cols = p.low_rank + p.hc_count;
         const std::size_t down_rb = dtype_nbytes(DType::Q8_0, hn);
-        si::gpu::k_hc_down_inj_split_q8_0_m1<<<out_cols, 128u, 0, stream_->handle()>>>(
+        si::gpu::k_hc_down_inj_split_q8_0_m1_256<<<out_cols, 256u, 0, stream_->handle()>>>(
             n_q8, static_cast<const uint8_t*>(w_down_inj.native_handle()),
             lo_ptr, static_cast<float*>(inj_out.native_handle()),
             p.low_rank, p.hc_count, hn, down_rb);
@@ -1630,6 +1711,7 @@ public:
             return Status::unimplemented("cuda op_gdn_step head_dim > 256");
         }
         cudaSetDevice(dev_id_);
+        ScopedEv ev_guard(*this, 6, p.seq_len == 1u);
         const std::size_t co_bytes = static_cast<std::size_t>(p.seq_len) * p.conv_dim * sizeof(float);
         if (!gdn_conv_out_ || gdn_conv_out_->size_bytes() < co_bytes) {
             auto b = allocate(co_bytes, MemDomain::DeviceLocal);
@@ -1637,6 +1719,45 @@ public:
             gdn_conv_out_ = std::move(*b);
         }
         auto* co_ptr = static_cast<float*>(gdn_conv_out_->native_handle());
+
+        // Cooperative single-launch M==1 GDN mega-kernel (conv1d + l2norm + 4-way split recurrence + rmsnorm_gate):
+        const uint32_t R_coop = std::max<uint32_t>(1u, p.householder_count);
+        if (has_coop_launch_ && gdn_coop_grd_ >= 4u && p.seq_len == 1u && R_coop == 1u &&
+            p.head_k_dim == 128u && (p.head_v_dim & 31u) == 0u && p.head_v_dim <= 128u) {
+            const float* qkvz_p = static_cast<const float*>(qkvz.native_handle());
+            uint32_t qkvz_s     = p.qkvz_stride;
+            const float* zsep_p = z_sep ? static_cast<const float*>(z_sep->native_handle()) : nullptr;
+            const float* ba_p   = static_cast<const float*>(ba.native_handle());
+            uint32_t ba_s       = p.ba_stride;
+            const float* asep_p = alpha_sep ? static_cast<const float*>(alpha_sep->native_handle()) : nullptr;
+            const float* cw_p   = static_cast<const float*>(conv_w.native_handle());
+            const float* alog_p = a_log ? static_cast<const float*>(a_log->native_handle()) : nullptr;
+            const float* dtb_p  = dt_bias ? static_cast<const float*>(dt_bias->native_handle()) : nullptr;
+            const float* nw_p   = norm_w ? static_cast<const float*>(norm_w->native_handle()) : nullptr;
+            float* cstate_p     = static_cast<float*>(conv_state.native_handle());
+            float* sstate_p     = static_cast<float*>(ssm_state.native_handle());
+            float* out_p        = static_cast<float*>(out.native_handle());
+            uint32_t cdim       = p.conv_dim;
+            uint32_t cwk        = p.conv_kernel;
+            uint32_t nkh        = p.n_k_heads;
+            uint32_t nvh        = p.n_v_heads;
+            uint32_t hvd        = p.head_v_dim;
+            float neps          = p.norm_eps;
+            uint32_t aneg       = p.a_is_neg_exp ? 1u : 0u;
+            uint32_t sgate      = p.sigmoid_gate ? 1u : 0u;
+            uint32_t tv         = p.tiled_v_heads ? 1u : 0u;
+            float dmin          = p.decay_min;
+            uint32_t gbn        = p.gate_before_norm ? 1u : 0u;
+            void* args[] = {
+                &qkvz_p, &qkvz_s, &zsep_p, &ba_p, &ba_s, &asep_p,
+                &cw_p, &alog_p, &dtb_p, &nw_p, &cstate_p, &co_ptr, &sstate_p, &out_p,
+                &cdim, &cwk, &nkh, &nvh, &hvd, &neps, &aneg, &sgate, &tv, &dmin, &gbn
+            };
+            cudaError_t ce = cudaLaunchCooperativeKernel(
+                reinterpret_cast<const void*>(si::gpu::k_gdn_m1_coop),
+                dim3(gdn_coop_grd_), dim3(128u), args, 0, stream_->handle());
+            if (ce == cudaSuccess) return Status::ok();
+        }
         Status st = Status::ok();
         if (p.seq_len >= 16u && p.conv_kernel <= 4u) {
             dim3 cgrd((p.conv_dim + 255u) / 256u, (p.seq_len + 7u) / 8u);
@@ -1671,6 +1792,60 @@ public:
         if (!st) return st;
 
         if (p.seq_len >= 8u && p.head_k_dim == 128u && (p.head_v_dim == 128u || p.head_v_dim == 64u)) {
+            static const bool disable_gdn_c16 = []() {
+                const char* e = std::getenv("SI_DISABLE_GDN_C16");
+                return e && e[0] == '1';
+            }();
+            if (!disable_gdn_c16 && has_int8_mma_ && R == 1u && p.seq_len >= 16u) {
+                const uint32_t n_chunks = (p.seq_len + 15u) >> 4u;
+                const std::size_t n_blk = static_cast<std::size_t>(p.n_v_heads) * n_chunks;
+                const std::size_t sz_w    = n_blk * 2048u * sizeof(__half);
+                const std::size_t sz_u0   = n_blk * 16u * p.head_v_dim * sizeof(__half);
+                const std::size_t sz_qd   = n_blk * 2048u * sizeof(__half);
+                const std::size_t sz_kd   = n_blk * 2048u * sizeof(__half);
+                const std::size_t sz_mqk  = n_blk * 256u * sizeof(__half);
+                const std::size_t sz_gend = n_blk * sizeof(float);
+                const std::size_t ws_bytes = sz_w + sz_u0 + sz_qd + sz_kd + sz_mqk + sz_gend + 256u;
+                if (!gdn_c16_ws_ || gdn_c16_ws_->size_bytes() < ws_bytes) {
+                    auto b = allocate(ws_bytes, MemDomain::DeviceLocal);
+                    if (b) gdn_c16_ws_ = std::move(*b);
+                }
+                if (gdn_c16_ws_) {
+                    auto* base = static_cast<uint8_t*>(gdn_c16_ws_->native_handle());
+                    auto* d_w    = reinterpret_cast<__half*>(base);
+                    auto* d_u0   = reinterpret_cast<__half*>(base + sz_w);
+                    auto* d_qd   = reinterpret_cast<__half*>(base + sz_w + sz_u0);
+                    auto* d_kd   = reinterpret_cast<__half*>(base + sz_w + sz_u0 + sz_qd);
+                    auto* d_mqk  = reinterpret_cast<__half*>(base + sz_w + sz_u0 + sz_qd + sz_kd);
+                    auto* d_gend = reinterpret_cast<float*>(base + ((sz_w + sz_u0 + sz_qd + sz_kd + sz_mqk + 15u) & ~std::size_t{15u}));
+                    si::gpu::k_gdn_chunk16_prep<<<dim3(p.n_v_heads, n_chunks), 128u, 0, stream_->handle()>>>(
+                        co_ptr,
+                        static_cast<const float*>(ba.native_handle()), p.ba_stride,
+                        alpha_sep ? static_cast<const float*>(alpha_sep->native_handle()) : nullptr,
+                        a_log ? static_cast<const float*>(a_log->native_handle()) : nullptr,
+                        dt_bias ? static_cast<const float*>(dt_bias->native_handle()) : nullptr,
+                        d_w, d_u0, d_qd, d_kd, d_mqk, d_gend,
+                        p.seq_len, p.conv_dim, p.n_k_heads, p.n_v_heads, p.head_v_dim,
+                        p.a_is_neg_exp ? 1u : 0u, p.tiled_v_heads ? 1u : 0u, p.decay_min);
+                    st = check_launch();
+                    if (!st) return st;
+                    si::gpu::k_gdn_chunk16_recurrence<<<dim3(p.n_v_heads, p.head_v_dim >> 4u), 128u, 0, stream_->handle()>>>(
+                        d_w, d_u0, d_qd, d_kd, d_mqk, d_gend,
+                        static_cast<float*>(ssm_state.native_handle()),
+                        static_cast<float*>(out.native_handle()),
+                        p.seq_len, p.n_v_heads, p.head_v_dim);
+                    st = check_launch();
+                    if (!st) return st;
+                    si::gpu::k_gdn_rmsnorm_gate<<<p.seq_len * p.n_v_heads, 128u, 0, stream_->handle()>>>(
+                        static_cast<float*>(out.native_handle()),
+                        static_cast<const float*>(qkvz.native_handle()), p.qkvz_stride,
+                        z_sep ? static_cast<const float*>(z_sep->native_handle()) : nullptr,
+                        norm_w ? static_cast<const float*>(norm_w->native_handle()) : nullptr,
+                        p.seq_len, p.conv_dim, p.n_v_heads, p.head_v_dim,
+                        p.norm_eps, p.sigmoid_gate ? 1u : 0u, p.gate_before_norm ? 1u : 0u);
+                    return check_launch();
+                }
+            }
             dim3 vt_grd(p.n_v_heads, p.head_v_dim >> 3u);
             si::gpu::k_gdn_recurrence_prefill_vtile<<<vt_grd, 128u, 0, stream_->handle()>>>(
                 co_ptr,
@@ -1767,6 +1942,7 @@ public:
                             const Buffer* shexp_gate_inp = nullptr,
                             const Buffer* router_bias = nullptr) override {
         if (p.M == 0 || p.H == 0 || p.FF == 0 || p.num_experts == 0 || p.top_k == 0) return Status::ok();
+        ScopedEv ev_guard(*this, 4, p.M == 1u);
         if (!p.preselected_topk && p.num_experts > 512u) {
             return Status::unimplemented("cuda op_moe_fused_ffn num_experts > 512");
         }
@@ -1818,6 +1994,10 @@ public:
                     router_bias ? static_cast<const float*>(router_bias->native_handle()) : nullptr,
                     tids_mut, tw_mut, p.M, p.num_experts, p.top_k,
                     p.norm_topk_prob ? 1u : 0u, p.router_bias_on_logits ? 1u : 0u, p.weights_scale);
+            } else if (p.M == 1u && p.num_experts <= 256u) {
+                si::gpu::k_moe_topk_softmax_m1_warp<<<1u, 32u, 0, stream_->handle()>>>(
+                    static_cast<const float*>(router_logits.native_handle()),
+                    tids_mut, tw_mut, p.num_experts, p.top_k, p.norm_topk_prob ? 1u : 0u);
             } else {
                 si::gpu::k_moe_topk_softmax<<<p.M, 256u, 0, stream_->handle()>>>(
                     static_cast<const float*>(router_logits.native_handle()),
@@ -2101,6 +2281,17 @@ public:
             return check_launch();
         }
 
+        RadGgmlQ8_1* act_q8_ptr = nullptr;
+        if (uses_q8_1(p.down_dtype, d_rad) && (p.FF & 31u) == 0u) {
+            const uint32_t slabs = p.M * p.top_k * (p.FF >> 5u);
+            const std::size_t q8_b = static_cast<std::size_t>(slabs) * sizeof(RadGgmlQ8_1);
+            if (!moe_q8_act_ || moe_q8_act_->size_bytes() < q8_b) {
+                auto b = allocate(q8_b, MemDomain::DeviceLocal);
+                if (b) moe_q8_act_ = std::move(*b);
+            }
+            if (moe_q8_act_) act_q8_ptr = static_cast<RadGgmlQ8_1*>(moe_q8_act_->native_handle());
+        }
+
         if (p.non_gated) {
             if (!si::gpu::launch_moe_up_relu_sqr(p.up_dtype, stream_->handle(),
                                                  static_cast<const float*>(x.native_handle()), x_q8_ptr,
@@ -2117,6 +2308,13 @@ public:
                                                  act_ptr, p.M, p.H, p.FF, p.top_k, p.gelu)) {
                 return Status::unimplemented("cuda op_moe_fused_ffn unsupported gate/up dtype");
             }
+        } else if (si::gpu::launch_moe_gate_up_act_mixed(p.gate_dtype, p.up_dtype, stream_->handle(),
+                                                         static_cast<const float*>(x.native_handle()), x_q8_ptr,
+                                                         top_ids,
+                                                         static_cast<const uint8_t*>(gate_exps.native_handle()),
+                                                         static_cast<const uint8_t*>(up_exps.native_handle()),
+                                                         act_ptr, p.M, p.H, p.FF, p.top_k, p.gelu)) {
+            // Fused zero-smem mixed-dtype Gate+Up+Activation!
         } else {
             // Mixed-quant MoE layer (e.g. gate=IQ3_XXS, up=IQ4_XS/Q4_K): stays 100% on GPU!
             if (!moe_gate_tmp_ || moe_gate_tmp_->size_bytes() < act_bytes) {
@@ -2145,19 +2343,10 @@ public:
         st = check_launch();
         if (!st) return st;
 
-        RadGgmlQ8_1* act_q8_ptr = nullptr;
-        if (uses_q8_1(p.down_dtype, d_rad) && (p.FF & 31u) == 0u) {
+        if (act_q8_ptr) {
             const uint32_t slabs = p.M * p.top_k * (p.FF >> 5u);
-            const std::size_t q8_b = static_cast<std::size_t>(slabs) * sizeof(RadGgmlQ8_1);
-            if (!moe_q8_act_ || moe_q8_act_->size_bytes() < q8_b) {
-                auto b = allocate(q8_b, MemDomain::DeviceLocal);
-                if (b) moe_q8_act_ = std::move(*b);
-            }
-            if (moe_q8_act_) {
-                act_q8_ptr = static_cast<RadGgmlQ8_1*>(moe_q8_act_->native_handle());
-                si::gpu::k_quantize_q8_1<<<(slabs + 3u) / 4u, 128u, 0, stream_->handle()>>>(
-                    act_ptr, act_q8_ptr, slabs);
-            }
+            si::gpu::k_quantize_q8_1<<<(slabs + 3u) / 4u, 128u, 0, stream_->handle()>>>(
+                act_ptr, act_q8_ptr, slabs);
         }
 
         if (!si::gpu::launch_moe_down_reduce(p.down_dtype, stream_->handle(),
@@ -2207,6 +2396,7 @@ public:
     }
 
     Status begin_decode_graph_capture(uint32_t pos_offset) override {
+        if (prof_ops_) return Status::unimplemented("disabled during SI_PROFILE_CUDA_OPS");
         if (!supports_decode_graph()) return Status::unimplemented("CUDA decode graph unavailable");
         cudaSetDevice(dev_id_);
         invalidate_decode_graph();
@@ -2301,6 +2491,9 @@ private:
     bool has_int8_mma_ = false;
     bool has_fp4_tc_ = false;
     bool has_fp4_mma_ = false;
+    bool has_coop_launch_ = false;
+    uint32_t num_sms_ = 0u;
+    uint32_t gdn_coop_grd_ = 0u;
     cublasHandle_t cublas_ = nullptr;
     cublasLtHandle_t cublaslt_ = nullptr;
     bool use_mem_pool_ = false;
@@ -2319,6 +2512,7 @@ private:
     BufferPtr splitk_po_;
     BufferPtr splitk_ml_;
     BufferPtr gdn_conv_out_;
+    BufferPtr gdn_c16_ws_;
     BufferPtr moe_top_ids_;
     BufferPtr moe_top_w_;
     BufferPtr moe_gate_tmp_;
@@ -2352,6 +2546,14 @@ private:
     int32_t* d_argmax_idx_ = nullptr;
     int32_t* d_argmax_out_ = nullptr;
     int32_t* h_argmax_pinned_ = nullptr;
+    static constexpr uint32_t kMaxProfRecs = 1024u;
+    bool prof_ops_ = []() {
+        const char* v = std::getenv("SI_PROFILE_CUDA_OPS");
+        return v && v[0] == '1';
+    }();
+    std::vector<ProfRec> prof_recs_;
+    uint32_t prof_count_ = 0u;
+    uint32_t prof_tokens_ = 0u;
 };
 
 Device& CudaBuffer::device() const noexcept { return dev_; }

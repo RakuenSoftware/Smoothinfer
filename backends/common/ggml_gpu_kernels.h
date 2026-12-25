@@ -159,8 +159,6 @@ k_quantize_q8_1(const float* __restrict__ A, RadGgmlQ8_1* __restrict__ q8_out, u
     const uint32_t slab = blockIdx.x * 4u + warp;
     if (slab >= total_slabs) return;
 
-    __shared__ int8_t sq[4][32];
-
     const float v = A[static_cast<std::size_t>(slab) * 32u + lane];
     float am = fabsf(v);
     am = fmaxf(am, subwarp32_xor(am, 16));
@@ -174,7 +172,6 @@ k_quantize_q8_1(const float* __restrict__ A, RadGgmlQ8_1* __restrict__ q8_out, u
     int qv = static_cast<int>(rintf(v * inv));
     if (qv > 127) qv = 127;
     if (qv < -127) qv = -127;
-    sq[warp][lane] = static_cast<int8_t>(qv);
 
     // Half-warp sums for s0 (lanes 0..15) and s1 (lanes 16..31)
     float qf = static_cast<float>(qv);
@@ -183,16 +180,24 @@ k_quantize_q8_1(const float* __restrict__ A, RadGgmlQ8_1* __restrict__ q8_out, u
     qf += subwarp32_xor(qf, 2);
     qf += subwarp32_xor(qf, 1);
 
-#if defined(__CUDACC__)
-    __syncwarp();
-#endif
-
     RadGgmlQ8_1& dst = q8_out[slab];
+#if defined(__CUDACC__)
+    const uint32_t qu = static_cast<uint32_t>(qv & 0xFF);
+    const uint32_t b1 = __shfl_down_sync(0xffffffffu, qu, 1);
+    const uint32_t b2 = __shfl_down_sync(0xffffffffu, qu, 2);
+    const uint32_t b3 = __shfl_down_sync(0xffffffffu, qu, 3);
+    if ((lane & 3u) == 0u) {
+        dst.q[lane >> 2u] = static_cast<int32_t>(qu | (b1 << 8u) | (b2 << 16u) | (b3 << 24u));
+    }
+#else
+    __shared__ int8_t sq[4][32];
+    sq[warp][lane] = static_cast<int8_t>(qv);
     if ((lane & 3u) == 0u) {
         const uint32_t g = lane >> 2;
         dst.q[g] = rad_ggml_pack_i8x4(sq[warp][lane + 0u], sq[warp][lane + 1u],
                                       sq[warp][lane + 2u], sq[warp][lane + 3u]);
     }
+#endif
     if (lane == 0u) {
         dst.d  = d;
         dst.s0 = d * qf;
