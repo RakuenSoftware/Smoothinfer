@@ -1774,7 +1774,9 @@ public:
         bool is_host_alloc = false;
         hipError_t e = hipSuccess;
         if (domain == MemDomain::HostPinned) {
-            e = hipHostMalloc(&ptr, bytes, hipHostMallocMapped | hipHostMallocNonCoherent);
+            // HostPinned MUST remain coherent (fine-grained) so CPU<->GPU system-scope atomics
+            // (e.g. cputail_ring_buf_ req_seq/done_seq) are visible without stale GPU L2 caching.
+            e = hipHostMalloc(&ptr, bytes, hipHostMallocMapped);
             if (e == hipSuccess) {
                 void* dp = nullptr;
                 if (hipHostGetDevicePointer(&dp, ptr, 0) == hipSuccess && dp) dev_ptr = dp;
