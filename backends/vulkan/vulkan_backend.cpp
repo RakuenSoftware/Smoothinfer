@@ -1192,6 +1192,10 @@ public:
             }
         }
 
+        if (p.ldc != 0u && p.ldc != p.N) {
+            return Status::unimplemented("vulkan op_gemm ldc unsupported for this dtype/shape");
+        }
+
         if (p.b_dtype == DType::F32) {
             struct Push {
                 uint32_t M;

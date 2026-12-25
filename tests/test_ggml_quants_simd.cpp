@@ -526,6 +526,280 @@ int main() {
                     std::printf("  [hip:0 Q4K] %ux%ux%u exact_f32_rel=%.6f (max_diff=%.6f)\n", M, N, K, rel, max_diff);
                     check(rel < 0.005f, "hip:0 Q4_K parity vs exact F32");
                 }
+
+                // hip:0 double-buffered RDNA3 WMMA (Q8_0 & Q6_K) parity vs exact F32
+                for (si::DType dt : {si::DType::Q8_0, si::DType::Q6_K}) {
+                    const uint32_t M = 68, N = 192;
+                    const std::size_t rb_dt = si::dtype_nbytes(dt, K);
+                    std::vector<float> ha(static_cast<std::size_t>(M) * K);
+                    for (std::size_t i = 0; i < ha.size(); ++i)
+                        ha[i] = static_cast<float>(static_cast<int>((i * 13 + 7) % 19) - 9) * 0.03f;
+                    std::vector<uint8_t> hb(static_cast<std::size_t>(N) * rb_dt);
+                    for (uint32_t r = 0; r < N; ++r) {
+                        if (dt == si::DType::Q8_0) {
+                            for (uint32_t blk = 0; blk < K / 32u; ++blk) {
+                                uint8_t* pb = hb.data() + static_cast<std::size_t>(r) * rb_dt + blk * 34u;
+                                pb[0] = 0x00; pb[1] = 0x30; // 0.125
+                                for (uint32_t j = 0; j < 32u; ++j)
+                                    pb[2 + j] = static_cast<uint8_t>(static_cast<int8_t>(((r * 5 + blk * 11 + j * 3) % 23) - 11));
+                            }
+                        } else {
+                            for (uint32_t blk = 0; blk < K / 256u; ++blk) {
+                                uint8_t* pb = hb.data() + static_cast<std::size_t>(r) * rb_dt + blk * 210u;
+                                for (uint32_t j = 0; j < 128u; ++j) pb[j] = static_cast<uint8_t>((r * 3 + j * 7 + blk) & 0xFFu);
+                                for (uint32_t j = 0; j < 64u; ++j)  pb[128 + j] = static_cast<uint8_t>((r * 5 + j * 11 + blk) & 0xFFu);
+                                for (uint32_t j = 0; j < 16u; ++j)  pb[192 + j] = static_cast<uint8_t>(static_cast<int8_t>(((r + j * 3 + blk) % 15) - 7));
+                                pb[208] = 0x00; pb[209] = 0x2C; // 0.0625
+                            }
+                        }
+                    }
+                    std::vector<float> b_f32(static_cast<std::size_t>(N) * K);
+                    for (uint32_t r = 0; r < N; ++r)
+                        si::dequantize_row(dt, hb.data() + static_cast<std::size_t>(r) * rb_dt, b_f32.data() + static_cast<std::size_t>(r) * K, K);
+                    std::vector<float> ref(static_cast<std::size_t>(M) * N, 0.0f);
+                    for (uint32_t m = 0; m < M; ++m)
+                        for (uint32_t n = 0; n < N; ++n) {
+                            double acc = 0.0;
+                            for (uint32_t k = 0; k < K; ++k)
+                                acc += static_cast<double>(ha[static_cast<std::size_t>(m) * K + k]) * b_f32[static_cast<std::size_t>(n) * K + k];
+                            ref[static_cast<std::size_t>(m) * N + n] = static_cast<float>(acc);
+                        }
+                    auto da_h = *hip->allocate(ha.size() * sizeof(float));
+                    auto db_h = *hip->allocate(hb.size());
+                    auto dc_h = *hip->allocate(ref.size() * sizeof(float));
+                    check(hip->copy_to_device(*da_h, 0, ha.data(), ha.size() * sizeof(float)).is_ok(), "hip wmma a");
+                    check(hip->copy_to_device(*db_h, 0, hb.data(), hb.size()).is_ok(), "hip wmma b");
+                    check(hip->op_gemm(hip->default_stream(), *da_h, *db_h, *dc_h,
+                                       {.M = M, .N = N, .K = K, .trans_b = true, .b_dtype = dt}).is_ok(), "hip wmma gemm");
+                    check(hip->synchronize().is_ok(), "hip wmma sync");
+                    std::vector<float> got(ref.size());
+                    check(hip->copy_from_device(got.data(), *dc_h, 0, got.size() * sizeof(float)).is_ok(), "hip wmma d2h");
+                    float max_diff = 0.0f, max_ref = 1e-6f;
+                    for (std::size_t i = 0; i < got.size(); ++i) {
+                        max_diff = std::max(max_diff, std::fabs(got[i] - ref[i]));
+                        max_ref = std::max(max_ref, std::fabs(ref[i]));
+                    }
+                    const float rel = max_diff / max_ref;
+                    std::printf("  [hip:0 %-4s] %ux%ux%u exact_f32_rel=%.6f\n", si::dtype_name(dt), M, N, K, rel);
+                    check(rel < 0.005f, "hip:0 Q8_0/Q6_K WMMA parity vs exact F32");
+                }
+
+                // hip:0 op_add_rmsnorm parity vs exact F32
+                {
+                    const uint32_t R = 4, C = 512;
+                    std::vector<float> ha(R * C), hb(R * C), hw(C);
+                    for (uint32_t i = 0; i < R * C; ++i) {
+                        ha[i] = static_cast<float>(static_cast<int>((i * 11 + 3) % 17) - 8) * 0.05f;
+                        hb[i] = static_cast<float>(static_cast<int>((i * 7 + 5) % 13) - 6) * 0.04f;
+                    }
+                    for (uint32_t c = 0; c < C; ++c) hw[c] = 0.5f + 0.01f * static_cast<float>(c % 29u);
+                    auto da = *hip->allocate(ha.size() * sizeof(float));
+                    auto db = *hip->allocate(hb.size() * sizeof(float));
+                    auto dw = *hip->allocate(hw.size() * sizeof(float));
+                    auto dh = *hip->allocate(ha.size() * sizeof(float));
+                    auto dy = *hip->allocate(ha.size() * sizeof(float));
+                    check(hip->copy_to_device(*da, 0, ha.data(), ha.size() * sizeof(float)).is_ok(), "add_rms a");
+                    check(hip->copy_to_device(*db, 0, hb.data(), hb.size() * sizeof(float)).is_ok(), "add_rms b");
+                    check(hip->copy_to_device(*dw, 0, hw.data(), hw.size() * sizeof(float)).is_ok(), "add_rms w");
+                    check(hip->op_add_rmsnorm(hip->default_stream(), *da, *db, *dw, *dh, *dy,
+                                              {.rows = R, .cols = C, .eps = 1e-6f, .add_one = false}).is_ok(), "hip op_add_rmsnorm");
+                    check(hip->synchronize().is_ok(), "add_rms sync");
+                    std::vector<float> gh(R * C), gy(R * C);
+                    check(hip->copy_from_device(gh.data(), *dh, 0, gh.size() * sizeof(float)).is_ok(), "add_rms dh");
+                    check(hip->copy_from_device(gy.data(), *dy, 0, gy.size() * sizeof(float)).is_ok(), "add_rms dy");
+                    float md_h = 0.0f, md_y = 0.0f;
+                    for (uint32_t r = 0; r < R; ++r) {
+                        double ss = 0.0;
+                        for (uint32_t c = 0; c < C; ++c) {
+                            const float h = ha[r * C + c] + hb[r * C + c];
+                            md_h = std::max(md_h, std::fabs(gh[r * C + c] - h));
+                            ss += static_cast<double>(h) * h;
+                        }
+                        const float inv = 1.0f / std::sqrt(static_cast<float>(ss / C) + 1e-6f);
+                        for (uint32_t c = 0; c < C; ++c) {
+                            const float ref_y = (ha[r * C + c] + hb[r * C + c]) * inv * hw[c];
+                            md_y = std::max(md_y, std::fabs(gy[r * C + c] - ref_y));
+                        }
+                    }
+                    std::printf("  [hip:0 ARMS] max_h_diff=%.6f max_y_diff=%.6f\n", md_h, md_y);
+                    check(md_h < 1e-5f && md_y < 1e-4f, "hip:0 op_add_rmsnorm parity");
+                }
+
+                // hip:0 op_fused_gate_up_silu (Q4_K & Q8_0) + op_fused_qkv (Q4_K+Q6_K & Q8_0) parity
+                {
+                    const uint32_t H = 512, FF = 128, Qd = 128, KVd = 64;
+                    std::vector<float> hx(H);
+                    for (uint32_t i = 0; i < H; ++i) hx[i] = static_cast<float>(static_cast<int>((i * 19 + 1) % 23) - 11) * 0.03f;
+                    auto dx = *hip->allocate(hx.size() * sizeof(float));
+                    check(hip->copy_to_device(*dx, 0, hx.data(), hx.size() * sizeof(float)).is_ok(), "hip fused x");
+
+                    auto make_q = [&](si::DType dt, uint32_t rows, uint32_t seed) {
+                        const std::size_t rbytes = si::dtype_nbytes(dt, H);
+                        std::vector<uint8_t> buf(static_cast<std::size_t>(rows) * rbytes);
+                        for (uint32_t r = 0; r < rows; ++r) {
+                            if (dt == si::DType::Q4_K) {
+                                for (uint32_t blk = 0; blk < H / 256u; ++blk) {
+                                    uint8_t* pb = buf.data() + static_cast<std::size_t>(r) * rbytes + blk * 144u;
+                                    pb[0] = 0x00; pb[1] = 0x30; pb[2] = 0x00; pb[3] = 0x2C;
+                                    for (uint32_t i = 0; i < 12u; ++i) pb[4 + i] = static_cast<uint8_t>((r + blk + seed + i * 3) & 0x3Fu);
+                                    for (uint32_t i = 0; i < 128u; ++i) pb[16 + i] = static_cast<uint8_t>((r * 5 + i * 7 + seed) & 0xFFu);
+                                }
+                            } else if (dt == si::DType::Q8_0) {
+                                for (uint32_t blk = 0; blk < H / 32u; ++blk) {
+                                    uint8_t* pb = buf.data() + static_cast<std::size_t>(r) * rbytes + blk * 34u;
+                                    pb[0] = 0x00; pb[1] = 0x30;
+                                    for (uint32_t i = 0; i < 32u; ++i)
+                                        pb[2 + i] = static_cast<uint8_t>(static_cast<int8_t>(((r * 3 + blk * 7 + i * 5 + seed) % 21) - 10));
+                                }
+                            } else {
+                                for (uint32_t blk = 0; blk < H / 256u; ++blk) {
+                                    uint8_t* pb = buf.data() + static_cast<std::size_t>(r) * rbytes + blk * 210u;
+                                    for (uint32_t i = 0; i < 128u; ++i) pb[i] = static_cast<uint8_t>((r * 3 + i * 5 + seed) & 0xFFu);
+                                    for (uint32_t i = 0; i < 64u; ++i)  pb[128 + i] = static_cast<uint8_t>((r * 7 + i * 3 + seed) & 0xFFu);
+                                    for (uint32_t i = 0; i < 16u; ++i)  pb[192 + i] = static_cast<uint8_t>(static_cast<int8_t>(((r + i * 3 + seed) % 13) - 6));
+                                    pb[208] = 0x00; pb[209] = 0x2C;
+                                }
+                            }
+                        }
+                        return buf;
+                    };
+                    auto dot_rows = [&](si::DType dt, const std::vector<uint8_t>& w, uint32_t rows) {
+                        const std::size_t rbytes = si::dtype_nbytes(dt, H);
+                        std::vector<float> out(rows), wf(H);
+                        for (uint32_t r = 0; r < rows; ++r) {
+                            si::dequantize_row(dt, w.data() + static_cast<std::size_t>(r) * rbytes, wf.data(), H);
+                            double acc = 0.0;
+                            for (uint32_t k = 0; k < H; ++k) acc += static_cast<double>(hx[k]) * wf[k];
+                            out[r] = static_cast<float>(acc);
+                        }
+                        return out;
+                    };
+
+                    for (si::DType dt : {si::DType::Q4_K, si::DType::Q8_0}) {
+                        auto wg = make_q(dt, FF, 11u), wu = make_q(dt, FF, 29u);
+                        auto dwg = *hip->allocate(wg.size()), dwu = *hip->allocate(wu.size());
+                        auto dact = *hip->allocate(FF * sizeof(float));
+                        auto dref_g = *hip->allocate(FF * sizeof(float)), dref_u = *hip->allocate(FF * sizeof(float));
+                        check(hip->copy_to_device(*dwg, 0, wg.data(), wg.size()).is_ok(), "hip fgu wg");
+                        check(hip->copy_to_device(*dwu, 0, wu.data(), wu.size()).is_ok(), "hip fgu wu");
+                        check(hip->op_fused_gate_up_silu(hip->default_stream(), *dx, *dwg, *dwu, *dact, 1u, FF, H, dt, dt, false).is_ok(), "hip fgu");
+                        // Unfused reference on hip:0 (matches Q8_1 activation quant exactly for Q8_0!)
+                        check(hip->op_gemm(hip->default_stream(), *dx, *dwg, *dref_g, {.M = 1u, .N = FF, .K = H, .trans_b = true, .b_dtype = dt}).is_ok(), "hip fgu ref g");
+                        check(hip->op_gemm(hip->default_stream(), *dx, *dwu, *dref_u, {.M = 1u, .N = FF, .K = H, .trans_b = true, .b_dtype = dt}).is_ok(), "hip fgu ref u");
+                        check(hip->synchronize().is_ok(), "hip fgu sync");
+                        std::vector<float> got(FF), ug(FF), uu(FF);
+                        check(hip->copy_from_device(got.data(), *dact, 0, FF * sizeof(float)).is_ok(), "hip fgu d2h");
+                        check(hip->copy_from_device(ug.data(), *dref_g, 0, FF * sizeof(float)).is_ok(), "hip fgu rg");
+                        check(hip->copy_from_device(uu.data(), *dref_u, 0, FF * sizeof(float)).is_ok(), "hip fgu ru");
+                        float md_unfused = 0.0f, mr = 1e-6f;
+                        for (uint32_t i = 0; i < FF; ++i) {
+                            const float ref_v = (ug[i] / (1.0f + std::exp(-ug[i]))) * uu[i];
+                            md_unfused = std::max(md_unfused, std::fabs(got[i] - ref_v));
+                            mr = std::max(mr, std::fabs(ref_v));
+                        }
+                        // Also check Q4_K against exact F32 (direct float4 kernel has zero activation quant noise)
+                        float rel_f32 = 0.0f;
+                        if (dt == si::DType::Q4_K) {
+                            auto rg = dot_rows(dt, wg, FF), ru = dot_rows(dt, wu, FF);
+                            float md = 0.0f;
+                            for (uint32_t i = 0; i < FF; ++i) {
+                                const float ref_v = (rg[i] / (1.0f + std::exp(-rg[i]))) * ru[i];
+                                md = std::max(md, std::fabs(got[i] - ref_v));
+                            }
+                            rel_f32 = md / mr;
+                        }
+                        std::printf("  [hip:0 FGU ] %-4s vs_unfused_rel=%.6f vs_f32_rel=%.6f\n", si::dtype_name(dt), md_unfused / mr, rel_f32);
+                        check((md_unfused / mr) < 1e-4f && rel_f32 < 1e-4f, "hip:0 op_fused_gate_up_silu parity");
+                    }
+
+                    struct QkvCase { si::DType qdt, kdt, vdt; const char* tag; };
+                    for (QkvCase tc : std::vector<QkvCase>{
+                             {si::DType::Q4_K, si::DType::Q4_K, si::DType::Q6_K, "Q4K+Q6K"},
+                             {si::DType::Q8_0, si::DType::Q8_0, si::DType::Q8_0, "Q8_0"}}) {
+                        auto wq = make_q(tc.qdt, Qd, 3u), wk = make_q(tc.kdt, KVd, 17u), wv = make_q(tc.vdt, KVd, 41u);
+                        auto dwq = *hip->allocate(wq.size()), dwk = *hip->allocate(wk.size()), dwv = *hip->allocate(wv.size());
+                        auto dq = *hip->allocate(Qd * sizeof(float)), dk = *hip->allocate(KVd * sizeof(float)), dv = *hip->allocate(KVd * sizeof(float));
+                        auto drq = *hip->allocate(Qd * sizeof(float)), drk = *hip->allocate(KVd * sizeof(float)), drv = *hip->allocate(KVd * sizeof(float));
+                        check(hip->copy_to_device(*dwq, 0, wq.data(), wq.size()).is_ok(), "hip qkv wq");
+                        check(hip->copy_to_device(*dwk, 0, wk.data(), wk.size()).is_ok(), "hip qkv wk");
+                        check(hip->copy_to_device(*dwv, 0, wv.data(), wv.size()).is_ok(), "hip qkv wv");
+                        check(hip->op_fused_qkv(hip->default_stream(), *dx, *dwq, *dwk, *dwv, *dq, *dk, *dv,
+                                                1u, Qd, KVd, H, tc.qdt, tc.kdt, tc.vdt).is_ok(), "hip fqkv");
+                        check(hip->op_gemm(hip->default_stream(), *dx, *dwq, *drq, {.M = 1u, .N = Qd, .K = H, .trans_b = true, .b_dtype = tc.qdt}).is_ok(), "hip qkv rq");
+                        check(hip->op_gemm(hip->default_stream(), *dx, *dwk, *drk, {.M = 1u, .N = KVd, .K = H, .trans_b = true, .b_dtype = tc.kdt}).is_ok(), "hip qkv rk");
+                        check(hip->op_gemm(hip->default_stream(), *dx, *dwv, *drv, {.M = 1u, .N = KVd, .K = H, .trans_b = true, .b_dtype = tc.vdt}).is_ok(), "hip qkv rv");
+                        check(hip->synchronize().is_ok(), "hip fqkv sync");
+                        std::vector<float> gq(Qd), gk(KVd), gv(KVd), rq_v(Qd), rk_v(KVd), rv_v(KVd);
+                        check(hip->copy_from_device(gq.data(), *dq, 0, gq.size() * sizeof(float)).is_ok(), "hip qkv dq");
+                        check(hip->copy_from_device(gk.data(), *dk, 0, gk.size() * sizeof(float)).is_ok(), "hip qkv dk");
+                        check(hip->copy_from_device(gv.data(), *dv, 0, gv.size() * sizeof(float)).is_ok(), "hip qkv dv");
+                        check(hip->copy_from_device(rq_v.data(), *drq, 0, rq_v.size() * sizeof(float)).is_ok(), "hip qkv drq");
+                        check(hip->copy_from_device(rk_v.data(), *drk, 0, rk_v.size() * sizeof(float)).is_ok(), "hip qkv drk");
+                        check(hip->copy_from_device(rv_v.data(), *drv, 0, rv_v.size() * sizeof(float)).is_ok(), "hip qkv drv");
+                        auto rel_err = [&](const std::vector<float>& g, const std::vector<float>& r) {
+                            float md = 0.0f, mr = 1e-6f;
+                            for (std::size_t i = 0; i < g.size(); ++i) {
+                                md = std::max(md, std::fabs(g[i] - r[i]));
+                                mr = std::max(mr, std::fabs(r[i]));
+                            }
+                            return md / mr;
+                        };
+                        const float rq = rel_err(gq, tc.qdt == si::DType::Q4_K ? dot_rows(tc.qdt, wq, Qd) : rq_v);
+                        const float rk = rel_err(gk, tc.kdt == si::DType::Q4_K ? dot_rows(tc.kdt, wk, KVd) : rk_v);
+                        const float rv = rel_err(gv, tc.vdt == si::DType::Q6_K ? dot_rows(tc.vdt, wv, KVd) : rv_v);
+                        std::printf("  [hip:0 QKV ] %-7s q=%.6f k=%.6f v=%.6f\n", tc.tag, rq, rk, rv);
+                        check(rq < 1e-4f && rk < 1e-4f && rv < 1e-4f, "hip:0 op_fused_qkv parity");
+                    }
+                }
+
+                // hip:0 op_attention parity (k_attention_splitk_gqa decode + k_attention_prefill_wmma prefill vs cpu:0)
+                if (si::Device* cpu = reg.find_device("cpu:0"); cpu != nullptr) {
+                    const uint32_t NH = 16, NKV = 4, HD = 128;
+                    for (auto [sq, skv, pos] : std::vector<std::tuple<uint32_t, uint32_t, uint32_t>>{
+                             {1u, 72u, 71u}, {64u, 64u, 0u}}) {
+                        std::vector<float> qh(static_cast<std::size_t>(sq) * NH * HD);
+                        std::vector<float> kh(static_cast<std::size_t>(skv) * NKV * HD);
+                        std::vector<float> vh(static_cast<std::size_t>(skv) * NKV * HD);
+                        for (std::size_t i = 0; i < qh.size(); ++i) qh[i] = static_cast<float>(static_cast<int>((i * 13 + 3) % 19) - 9) * 0.04f;
+                        for (std::size_t i = 0; i < kh.size(); ++i) kh[i] = static_cast<float>(static_cast<int>((i * 17 + 7) % 21) - 10) * 0.03f;
+                        for (std::size_t i = 0; i < vh.size(); ++i) vh[i] = static_cast<float>(static_cast<int>((i * 23 + 5) % 17) - 8) * 0.03f;
+
+                        auto cq = *cpu->allocate(qh.size() * sizeof(float)), ck = *cpu->allocate(kh.size() * sizeof(float)),
+                             cv = *cpu->allocate(vh.size() * sizeof(float)), co = *cpu->allocate(qh.size() * sizeof(float));
+                        check(cpu->copy_to_device(*cq, 0, qh.data(), qh.size() * sizeof(float)).is_ok(), "attn cq");
+                        check(cpu->copy_to_device(*ck, 0, kh.data(), kh.size() * sizeof(float)).is_ok(), "attn ck");
+                        check(cpu->copy_to_device(*cv, 0, vh.data(), vh.size() * sizeof(float)).is_ok(), "attn cv");
+                        const si::AttentionParams ap{.seq_q = sq, .seq_kv = skv, .n_heads = NH, .n_kv_heads = NKV,
+                                                     .head_dim = HD, .pos_offset = pos, .causal = true, .kv_dtype = si::KVDType::F32};
+                        check(cpu->op_attention(cpu->default_stream(), *cq, *ck, *cv, *co, ap).is_ok(), "attn cpu");
+                        std::vector<float> ref(qh.size());
+                        check(cpu->copy_from_device(ref.data(), *co, 0, ref.size() * sizeof(float)).is_ok(), "attn cpu out");
+
+                        auto hq = *hip->allocate(qh.size() * sizeof(float)), hk = *hip->allocate(kh.size() * sizeof(float)),
+                             hv = *hip->allocate(vh.size() * sizeof(float)), ho = *hip->allocate(qh.size() * sizeof(float));
+                        check(hip->copy_to_device(*hq, 0, qh.data(), qh.size() * sizeof(float)).is_ok(), "attn hq");
+                        check(hip->copy_to_device(*hk, 0, kh.data(), kh.size() * sizeof(float)).is_ok(), "attn hk");
+                        check(hip->copy_to_device(*hv, 0, vh.data(), vh.size() * sizeof(float)).is_ok(), "attn hv");
+                        check(hip->op_attention(hip->default_stream(), *hq, *hk, *hv, *ho, ap).is_ok(), "attn hip");
+                        check(hip->synchronize().is_ok(), "attn hip sync");
+                        std::vector<float> got(qh.size());
+                        check(hip->copy_from_device(got.data(), *ho, 0, got.size() * sizeof(float)).is_ok(), "attn hip out");
+                        float md = 0.0f;
+                        for (std::size_t i = 0; i < got.size(); ++i) md = std::max(md, std::fabs(got[i] - ref[i]));
+                        std::printf("  [hip:0 ATTN] sq=%u skv=%u max_diff=%.6f\n", sq, skv, md);
+                        check(md < 0.005f, "hip:0 op_attention parity vs cpu:0");
+                    }
+                }
+
+                // hip:0 ldc rejection for unsupported F32 dtype (never silently ignore ldc!)
+                {
+                    auto da = *hip->allocate(32u * 64u * sizeof(float));
+                    auto db = *hip->allocate(64u * 64u * sizeof(float));
+                    auto dc = *hip->allocate(32u * 128u * sizeof(float));
+                    auto st = hip->op_gemm(hip->default_stream(), *da, *db, *dc,
+                                           {.M = 32u, .N = 64u, .K = 64u, .trans_b = true, .b_dtype = si::DType::F32, .ldc = 128u});
+                    check(!st.is_ok(), "hip:0 op_gemm rejects unsupported F32 ldc");
+                }
             }
         }
     }
