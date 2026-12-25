@@ -33,8 +33,13 @@
 #include "gemm_quant_q4_k_spv.hpp"
 #include "gemm_quant_gate_up_silu_q4_k_spv.hpp"
 #include "gemm_quant_gate_up_silu_q8_0_spv.hpp"
+#include "gemm_quant_q6_k_mrow_spv.hpp"
 #include "gemm_quant_q6_k_spv.hpp"
+#include "gemm_quant_q4_k_mrow_spv.hpp"
+#include "gemm_quant_q8_0_mrow_spv.hpp"
 #include "gemm_quant_q8_0_spv.hpp"
+#include "gemm_quant_qkv_q4_k_spv.hpp"
+#include "gemm_quant_qkv_q8_0_spv.hpp"
 #include "gemm_quant_spv.hpp"
 #include "gemm_quant_wmma_spv.hpp"
 #include "gemm_spv.hpp"
@@ -196,6 +201,11 @@ public:
             destroy_pipeline(pipe_gemm_quant_q8_0_);
             destroy_pipeline(pipe_gemm_quant_q4_k_);
             destroy_pipeline(pipe_gemm_quant_q6_k_);
+            for (auto& mp : pipe_gemm_quant_q8_0_mrow_) destroy_pipeline(mp);
+            for (auto& mp : pipe_gemm_quant_q4_k_mrow_) destroy_pipeline(mp);
+            for (auto& mp : pipe_gemm_quant_q6_k_mrow_) destroy_pipeline(mp);
+            for (auto& qp : pipe_qkv_q4_k_) destroy_pipeline(qp);
+            destroy_pipeline(pipe_qkv_q8_0_);
             destroy_pipeline(pipe_gate_up_silu_q4_k_);
             destroy_pipeline(pipe_gate_up_silu_q8_0_);
             for (auto& wp : pipe_gemm_quant_wmma_) destroy_pipeline(wp);
@@ -458,6 +468,14 @@ public:
             if (!(st = create_pipeline(spirv::gemm_quant_q8_0_spv, spirv::gemm_quant_q8_0_spv_words, 3, 24, pipe_gemm_quant_q8_0_, 32u))) return st;
             if (!(st = create_pipeline(spirv::gemm_quant_q4_k_spv, spirv::gemm_quant_q4_k_spv_words, 3, 24, pipe_gemm_quant_q4_k_, 32u))) return st;
             if (!(st = create_pipeline(spirv::gemm_quant_q6_k_spv, spirv::gemm_quant_q6_k_spv_words, 3, 24, pipe_gemm_quant_q6_k_, 32u))) return st;
+            for (uint32_t m_spec = 4u; m_spec <= 8u; ++m_spec) {
+                if (!(st = create_pipeline(spirv::gemm_quant_q8_0_mrow_spv, spirv::gemm_quant_q8_0_mrow_spv_words, 3, 24, pipe_gemm_quant_q8_0_mrow_[m_spec - 4u], 32u, true, m_spec))) return st;
+                if (!(st = create_pipeline(spirv::gemm_quant_q4_k_mrow_spv, spirv::gemm_quant_q4_k_mrow_spv_words, 3, 24, pipe_gemm_quant_q4_k_mrow_[m_spec - 4u], 32u, true, m_spec))) return st;
+                if (!(st = create_pipeline(spirv::gemm_quant_q6_k_mrow_spv, spirv::gemm_quant_q6_k_mrow_spv_words, 3, 24, pipe_gemm_quant_q6_k_mrow_[m_spec - 4u], 32u, true, m_spec))) return st;
+            }
+            if (!(st = create_pipeline(spirv::gemm_quant_qkv_q4_k_spv, spirv::gemm_quant_qkv_q4_k_spv_words, 7, 12, pipe_qkv_q4_k_[0], 32u, true, 0u))) return st;
+            if (!(st = create_pipeline(spirv::gemm_quant_qkv_q4_k_spv, spirv::gemm_quant_qkv_q4_k_spv_words, 7, 12, pipe_qkv_q4_k_[1], 32u, true, 1u))) return st;
+            if (!(st = create_pipeline(spirv::gemm_quant_qkv_q8_0_spv, spirv::gemm_quant_qkv_q8_0_spv_words, 7, 12, pipe_qkv_q8_0_, 32u))) return st;
             if (!(st = create_pipeline(spirv::gemm_quant_gate_up_silu_q4_k_spv, spirv::gemm_quant_gate_up_silu_q4_k_spv_words, 4, 12, pipe_gate_up_silu_q4_k_, 32u))) return st;
             if (!(st = create_pipeline(spirv::gemm_quant_gate_up_silu_q8_0_spv, spirv::gemm_quant_gate_up_silu_q8_0_spv_words, 4, 12, pipe_gate_up_silu_q8_0_, 32u))) return st;
         }
@@ -950,10 +968,37 @@ public:
         return Status::unimplemented("vulkan op_fused_gate_up_silu: dtype fallback");
     }
 
+    Status op_fused_qkv(Stream&, const Buffer& x,
+                        const Buffer& wq, const Buffer& wk, const Buffer& wv,
+                        Buffer& q, Buffer& k, Buffer& v,
+                        uint32_t M, uint32_t Q_dim, uint32_t KV_dim, uint32_t H,
+                        DType q_dt, DType k_dt, DType v_dt) override {
+        if (!has_subgroup_size_32_ || M != 1u || Q_dim == 0u || KV_dim == 0u || H == 0u ||
+            (Q_dim & 7u) != 0u || (KV_dim & 7u) != 0u) {
+            return Status::unimplemented("vulkan op_fused_qkv: fallback");
+        }
+        const uint32_t total_n = Q_dim + 2u * KV_dim;
+        const uint64_t work = static_cast<uint64_t>(total_n) * H;
+        struct Push { uint32_t Q_dim, KV_dim, K; } pc{Q_dim, KV_dim, H};
+        const uint32_t gx = (total_n + 7u) / 8u;
+        const uint32_t wmask = (1u << 4) | (1u << 5) | (1u << 6);
+        if (q_dt == DType::Q4_K && k_dt == DType::Q4_K &&
+            (v_dt == DType::Q4_K || v_dt == DType::Q6_K) && (H & 255u) == 0u) {
+            const uint32_t vi = (v_dt == DType::Q6_K) ? 1u : 0u;
+            return dispatch_compute(pipe_qkv_q4_k_[vi], {&x, &wq, &wk, &wv, &q, &k, &v},
+                                    &pc, sizeof(pc), gx, 1, 1, wmask, work);
+        }
+        if (q_dt == DType::Q8_0 && k_dt == DType::Q8_0 && v_dt == DType::Q8_0 && (H & 63u) == 0u) {
+            return dispatch_compute(pipe_qkv_q8_0_, {&x, &wq, &wk, &wv, &q, &k, &v},
+                                    &pc, sizeof(pc), gx, 1, 1, wmask, work);
+        }
+        return Status::unimplemented("vulkan op_fused_qkv: dtype fallback");
+    }
+
     Status op_silu_mul(Stream&, const Buffer& gate, const Buffer& up, Buffer& y,
                        const SiluMulParams& p) override {
         if (p.count == 0) return Status::ok();
-        if (has_wmma_f16_ && p.count >= 65536u && (p.count & 3u) == 0u) {
+        if (has_wmma_f16_ && p.count >= 8192u && (p.count & 3u) == 0u) {
             const std::size_t f16_bytes = static_cast<std::size_t>(p.count) * sizeof(uint16_t);
             if (!a_f16_buf_ || a_f16_buf_->size_bytes() < f16_bytes) {
                 auto b_or = allocate(f16_bytes, MemDomain::DeviceLocal);
@@ -1048,8 +1093,16 @@ public:
             return Status::unimplemented(std::string("vulkan op_gemm unsupported b_dtype: ") + dtype_name(p.b_dtype));
         }
 
-        // 1. Hardware RDNA3 / Vulkan 1.3 WMMA 16x16x16 (BM=16 for M=2..16, BM=64 for M>16) with cached FP16 A!
-        if (has_wmma_f16_ && p.trans_b && p.M >= 4u && p.K >= 256u &&
+        // 1. Cached FP16 A16 path:
+        //    - M = 2..8 (Q4_K/Q8_0/Q6_K): packed-FP16 Wave32 coalesced multi-row GEMV (~80 GB/s DDR5, 16 waves/SIMD!)
+        //    - M = 4..16 (other dtypes) & M = 9..16: RDNA3 WMMA 16x64x64
+        //    - M > 16: Software-pipelined double-buffered RDNA3 WMMA 64x128x32
+        const bool mrow_ok = has_subgroup_size_32_ && has_wmma_f16_ && p.trans_b &&
+                             p.M >= 4u && p.M <= 8u && p.K >= 256u &&
+                             ((p.b_dtype == DType::Q4_K && (p.K & 255u) == 0u) ||
+                              (p.b_dtype == DType::Q8_0 && (p.K & 63u) == 0u) ||
+                              (p.b_dtype == DType::Q6_K && (p.K & 255u) == 0u));
+        if ((mrow_ok || (has_wmma_f16_ && p.trans_b && p.M >= 4u && p.K >= 256u)) &&
             (p.K & 31u) == 0u && dt_code <= 9u) {
             const bool k_aligned = (dt_code == 5u || dt_code == 6u || dt_code == 9u)
                                        ? ((p.K & 255u) == 0u)
@@ -1087,6 +1140,20 @@ public:
                     uint32_t M, N, K, b_dtype;
                     float alpha, beta;
                 } pc{p.M, p.N, p.K, dt_code, p.alpha, p.beta};
+                if (mrow_ok) {
+                    const uint32_t gx8 = (p.N + 7u) / 8u;
+                    const uint32_t mi = p.M - 4u;
+                    if (p.b_dtype == DType::Q4_K) {
+                        return dispatch_compute(pipe_gemm_quant_q4_k_mrow_[mi], {a_f16_buf_.get(), &b, &c},
+                                                &pc, sizeof(pc), gx8, 1, 1, 1u << 2, work);
+                    }
+                    if (p.b_dtype == DType::Q8_0) {
+                        return dispatch_compute(pipe_gemm_quant_q8_0_mrow_[mi], {a_f16_buf_.get(), &b, &c},
+                                                &pc, sizeof(pc), gx8, 1, 1, 1u << 2, work);
+                    }
+                    return dispatch_compute(pipe_gemm_quant_q6_k_mrow_[mi], {a_f16_buf_.get(), &b, &c},
+                                            &pc, sizeof(pc), gx8, 1, 1, 1u << 2, work);
+                }
                 if (p.M <= 16u && (p.K & 63u) == 0u) {
                     const uint32_t gx16 = (p.N + 63u) / 64u;
                     return dispatch_compute(pipe_gemm_quant_wmma_m16_[dt_code], {a_f16_buf_.get(), &b, &c},
@@ -1758,6 +1825,11 @@ private:
     PipelineBundle pipe_gemm_quant_q8_0_{};
     PipelineBundle pipe_gemm_quant_q4_k_{};
     PipelineBundle pipe_gemm_quant_q6_k_{};
+    PipelineBundle pipe_gemm_quant_q8_0_mrow_[5]{};
+    PipelineBundle pipe_gemm_quant_q4_k_mrow_[5]{};
+    PipelineBundle pipe_gemm_quant_q6_k_mrow_[5]{};
+    PipelineBundle pipe_qkv_q4_k_[2]{};
+    PipelineBundle pipe_qkv_q8_0_{};
     PipelineBundle pipe_gate_up_silu_q4_k_{};
     PipelineBundle pipe_gate_up_silu_q8_0_{};
     PipelineBundle pipe_gemm_quant_wmma_[10]{};

@@ -13,6 +13,11 @@ set(SI_VK_SHADERS
   gemm_quant_q8_0
   gemm_quant_q4_k
   gemm_quant_q6_k
+  gemm_quant_q8_0_mrow
+  gemm_quant_q4_k_mrow
+  gemm_quant_q6_k_mrow
+  gemm_quant_qkv_q4_k
+  gemm_quant_qkv_q8_0
   gemm_quant_gate_up_silu_q4_k
   gemm_quant_gate_up_silu_q8_0
   gemm_quant_wmma_m16
