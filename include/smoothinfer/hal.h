@@ -409,6 +409,10 @@ public:
         (void)event_slot;
         return Status::ok();
     }
+    virtual Status wait_compute_event_host(uint32_t event_slot) {
+        (void)event_slot;
+        return default_stream().synchronize();
+    }
     // Returns only after the H2D DMA completes on the background stream so the caller can safely publish the slot.
     virtual Status copy_to_device_bg(Buffer& dst, std::size_t dst_offset,
                                      const void* src, std::size_t bytes,
@@ -497,11 +501,30 @@ public:
         return copy_to_device(dst, offset, zeros.data(), bytes);
     }
 
+    struct GemmMultiOut {
+        const Buffer* b{nullptr};
+        Buffer* c{nullptr};
+        uint32_t N{0};
+        uint32_t c_col_offset{0};
+        uint32_t c_row_stride{0}; // 0 -> defaults to N
+        DType b_dtype{DType::F32};
+        float alpha{1.0f};
+        float beta{0.0f};
+    };
+
     // Core compute primitives (F32 in Milestone 0; quantized/mixed dtypes expand in Milestone 1+).
     virtual Status op_gemm(Stream& stream, const Buffer& a, const Buffer& b, Buffer& c,
                            const GemmParams& params) {
         (void)stream; (void)a; (void)b; (void)c; (void)params;
         return Status::unimplemented(info().id + ": op_gemm not implemented");
+    }
+
+    // Optional fused multi-output GEMM sharing input A [M, K] (quantizes A once, 1 launch, optional strided packing).
+    virtual Status op_gemm_multi(Stream& stream, const Buffer& a,
+                                 const GemmMultiOut* outs, uint32_t count,
+                                 uint32_t M, uint32_t K) {
+        (void)stream; (void)a; (void)outs; (void)count; (void)M; (void)K;
+        return Status::unimplemented(info().id + ": op_gemm_multi not implemented");
     }
 
     virtual Status op_rmsnorm(Stream& stream, const Buffer& x, const Buffer& w, Buffer& y,

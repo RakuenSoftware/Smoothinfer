@@ -2971,9 +2971,9 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_tp2(
                     }
                     return (slot && slot->host_ptr()) ? static_cast<float*>(slot->host_ptr()) : nullptr;
                 };
-                float* rl_ptr  = ensure_pin(sc0.moe_rl_pin, rl_bytes);
-                float* lat_ptr = ensure_pin(sc0.moe_lat_pin, exp_bytes_tok);
-                float* out_ptr = ensure_pin(sc0.moe_out_pin, exp_bytes_tok);
+                float* rl_ptr  = ensure_pin(sc0.moe_rl_pin[0], rl_bytes);
+                float* lat_ptr = ensure_pin(sc0.moe_lat_pin[0], exp_bytes_tok);
+                float* out_ptr = ensure_pin(sc0.moe_out_pin[0], exp_bytes_tok);
                 std::vector<float> rl_fb, lat_fb, out_fb;
                 if (!rl_ptr)  { rl_fb.resize(static_cast<std::size_t>(seq_q) * E); rl_ptr = rl_fb.data(); }
                 if (!lat_ptr) { lat_fb.resize(static_cast<std::size_t>(seq_q) * exp_dim); lat_ptr = lat_fb.data(); }

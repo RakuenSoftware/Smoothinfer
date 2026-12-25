@@ -610,8 +610,8 @@ private:
         BufferPtr moe_logits, moe_out, shexp_gate, shexp_up, shexp_act, shexp_out, shexp_sg;
         BufferPtr moe_shortcut, moe_latent, moe_latent_out, moe_latent_norm;
         // Persistent HostPinned staging & GPU cache dispatch buffers for hybrid MXFP4 MoE
-        BufferPtr moe_rl_pin, moe_lat_pin, moe_out_pin;
-        BufferPtr moe_gpu_ids, moe_gpu_w, moe_gpu_slot_map, moe_host_part;
+        BufferPtr moe_rl_pin[2], moe_lat_pin[2], moe_out_pin[2];
+        BufferPtr moe_gpu_ids, moe_gpu_w, moe_gpu_slot_map, moe_gpu_meta_pin, moe_host_part;
         // Double-buffered PCIe 5.0 streaming GPU MXFP4 prefill tile buffers (2 x 16 experts)
         BufferPtr moe_stream_up[2], moe_stream_dn[2];
         BufferPtr moe_stream_pin_up[2], moe_stream_pin_dn[2];
@@ -798,9 +798,13 @@ private:
         // slot 1 = M=K+1 verify, slot 2 = blk.40 draft Part 1 (pre-MoE + shexp), slot 3 = blk.40 draft Part 2 (post-MoE + 2-bit head)
         uint32_t verify_graph_m = 0u;
         int verify_graph_state = 0;
+        uint32_t verify1_graph_m = 0u;
+        int verify1_graph_state = 0;
         uint32_t suf_graph_m = 0u;
         int suf_graph_state = 0;
         int draft_graph_state = 0;
+        int kvref_graph_state[2] = {0, 0};
+        int rb_graph_state[2] = {0, 0};
         bool verify_has_batched_argmax = false;
 
         // Persistent scratch buffers
@@ -810,6 +814,7 @@ private:
         BufferPtr verify_logits;    // [max_M, vocab] F32
         BufferPtr verify_norm;      // [max_M, H] F32
         BufferPtr rtr_pin, x_pin, out_pin, emb_pin;
+        BufferPtr verify_emb_pin, verify_ple_pin;
         BufferPtr shexp_out_b;      // [H] F32 persistent for draft CUDA Graph
 
         // GDN + PLE rollback snapshots (allocated lazily on first MTP decode step)

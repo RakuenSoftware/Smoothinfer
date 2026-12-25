@@ -1473,36 +1473,93 @@ StatusOr<std::unique_ptr<TransformerModel>> TransformerModel::load(
         if (use_full_ram_regime) {
             // Pre-populate Tier 1 VRAM evenly across all Regime-2 MoE layers at load time via fast pinned DMA!
             // Gives immediate ~20% VRAM hit rate on Chunk 1 of prefill AND eliminates cold-start decode misses.
-            if (moe_host_layers > 0u && gc.used == 0u && gc.capacity > 0u) {
-                const uint32_t per_layer = std::min<uint32_t>(cfg.num_experts, gc.capacity / moe_host_layers);
+            if (moe_host_layers > 0u && gc.used == 0u && gc.capacity > 0u && !std::getenv("SI_NO_PREPOP_VRAM_CACHE")) {
+                const uint32_t base_per_layer = gc.capacity / moe_host_layers;
+                const uint32_t rem_slots      = gc.capacity % moe_host_layers;
+                const bool use_bias_sort      = !std::getenv("SI_NO_BIAS_SORT_PREPOP");
+                std::vector<uint32_t> order(cfg.num_experts);
                 uint32_t slot = 0u;
+                uint32_t host_li = 0u;
+                bool sorted_by_bias = false;
                 for (const auto& dm : deferred_moe_layers) {
                     const uint32_t l = dm.layer_idx;
                     const auto& lw = model->layers_[l];
                     if (!lw.host_moe_up_exps.valid() || !lw.host_moe_down_exps.valid()) continue;
-                    const uint32_t cnt = std::min<uint32_t>(per_layer, gc.capacity - slot);
+                    const uint32_t want = std::min<uint32_t>(
+                        cfg.num_experts, base_per_layer + (host_li < rem_slots ? 1u : 0u));
+                    ++host_li;
+                    const uint32_t cnt = std::min<uint32_t>(want, gc.capacity - slot);
                     if (cnt == 0u) break;
-                    const bool ok_g = (!gc.is_gated || !lw.host_moe_gate_exps.valid()) ||
-                        gc.dev->copy_to_device_bg(*gc.gate_buf, static_cast<std::size_t>(slot) * gc.gate_exp_bytes,
-                                                  lw.host_moe_gate_exps.data, static_cast<std::size_t>(cnt) * gc.gate_exp_bytes,
-                                                  model->ram_full_pinned_).is_ok();
-                    const bool ok_u = ok_g &&
-                        gc.dev->copy_to_device_bg(*gc.up_buf, static_cast<std::size_t>(slot) * gc.up_exp_bytes,
-                                                  lw.host_moe_up_exps.data, static_cast<std::size_t>(cnt) * gc.up_exp_bytes,
-                                                  model->ram_full_pinned_).is_ok();
-                    const bool ok_d = ok_u &&
-                        gc.dev->copy_to_device_bg(*gc.down_buf, static_cast<std::size_t>(slot) * gc.dn_exp_bytes,
-                                                  lw.host_moe_down_exps.data, static_cast<std::size_t>(cnt) * gc.dn_exp_bytes,
-                                                  model->ram_full_pinned_).is_ok();
-                    if (!ok_d) break;
-                    for (uint32_t e = 0u; e < cnt; ++e) {
-                        const uint32_t s_idx = slot + e;
-                        gc.slots[s_idx] = {l, e, 0u, true, 0u};
-                        gc.slot_map[static_cast<std::size_t>(l) * gc.num_experts + e] = static_cast<int32_t>(s_idx);
+                    for (uint32_t e = 0u; e < cfg.num_experts; ++e) order[e] = e;
+                    const bool layer_bias_sorted =
+                        use_bias_sort && lw.moe_exp_probs_b_host.size() >= cfg.num_experts;
+                    if (layer_bias_sorted) {
+                        const float* bp = lw.moe_exp_probs_b_host.data();
+                        std::sort(order.begin(), order.end(), [bp](uint32_t a, uint32_t b) {
+                            if (bp[a] != bp[b]) return bp[a] > bp[b];
+                            return a < b;
+                        });
+                        sorted_by_bias = true;
+                    }
+                    bool ok_all = true;
+                    if (!layer_bias_sorted) {
+                        ok_all =
+                            ((!gc.is_gated || !lw.host_moe_gate_exps.valid()) ||
+                             gc.dev->copy_to_device_bg(*gc.gate_buf, static_cast<std::size_t>(slot) * gc.gate_exp_bytes,
+                                                       lw.host_moe_gate_exps.data, static_cast<std::size_t>(cnt) * gc.gate_exp_bytes,
+                                                       model->ram_full_pinned_).is_ok()) &&
+                            gc.dev->copy_to_device_bg(*gc.up_buf, static_cast<std::size_t>(slot) * gc.up_exp_bytes,
+                                                      lw.host_moe_up_exps.data, static_cast<std::size_t>(cnt) * gc.up_exp_bytes,
+                                                      model->ram_full_pinned_).is_ok() &&
+                            gc.dev->copy_to_device_bg(*gc.down_buf, static_cast<std::size_t>(slot) * gc.dn_exp_bytes,
+                                                      lw.host_moe_down_exps.data, static_cast<std::size_t>(cnt) * gc.dn_exp_bytes,
+                                                      model->ram_full_pinned_).is_ok();
+                    } else {
+                        // Pipeline async pinned DMA for all bias-sorted top experts in this layer, sync once at end!
+                        for (uint32_t i = 0u; i < cnt && ok_all; ++i) {
+                            const uint32_t eid = order[i];
+                            const uint32_t s_idx = slot + i;
+                            const bool last = (i + 1u == cnt);
+                            if (gc.is_gated && lw.host_moe_gate_exps.valid()) {
+                                ok_all = gc.dev->copy_to_device_bg_async(
+                                    *gc.gate_buf, static_cast<std::size_t>(s_idx) * gc.gate_exp_bytes,
+                                    lw.host_moe_gate_exps.data + static_cast<std::size_t>(eid) * lw.host_moe_gate_exps.exp_bytes,
+                                    gc.gate_exp_bytes, 0u, model->ram_full_pinned_).is_ok();
+                            }
+                            if (ok_all) {
+                                ok_all = gc.dev->copy_to_device_bg_async(
+                                    *gc.up_buf, static_cast<std::size_t>(s_idx) * gc.up_exp_bytes,
+                                    lw.host_moe_up_exps.data + static_cast<std::size_t>(eid) * lw.host_moe_up_exps.exp_bytes,
+                                    gc.up_exp_bytes, 0u, model->ram_full_pinned_).is_ok();
+                            }
+                            if (ok_all) {
+                                if (last) {
+                                    ok_all = gc.dev->copy_to_device_bg(
+                                        *gc.down_buf, static_cast<std::size_t>(s_idx) * gc.dn_exp_bytes,
+                                        lw.host_moe_down_exps.data + static_cast<std::size_t>(eid) * lw.host_moe_down_exps.exp_bytes,
+                                        gc.dn_exp_bytes, model->ram_full_pinned_).is_ok();
+                                } else {
+                                    ok_all = gc.dev->copy_to_device_bg_async(
+                                        *gc.down_buf, static_cast<std::size_t>(s_idx) * gc.dn_exp_bytes,
+                                        lw.host_moe_down_exps.data + static_cast<std::size_t>(eid) * lw.host_moe_down_exps.exp_bytes,
+                                        gc.dn_exp_bytes, 0u, model->ram_full_pinned_).is_ok();
+                                }
+                            }
+                        }
+                    }
+                    if (!ok_all) break;
+                    for (uint32_t i = 0u; i < cnt; ++i) {
+                        const uint32_t eid = order[i];
+                        const uint32_t s_idx = slot + i;
+                        gc.slots[s_idx] = {l, eid, 0u, true, 0u};
+                        gc.slot_map[static_cast<std::size_t>(l) * gc.num_experts + eid] = static_cast<int32_t>(s_idx);
                     }
                     slot += cnt;
                 }
                 gc.used = slot;
+                if (sorted_by_bias) {
+                    SI_LOG_INFO("Pre-warmed %u/%u VRAM expert slots sorted by descending router bias", gc.used, gc.capacity);
+                }
             }
             SI_LOG_INFO("Memory Regime 2 (Full-RAM + Hot-VRAM): Tier1 VRAM=%u/%u pre-warmed slots (%.2f GiB), "
                         "Full RAM=%.2f GiB preloaded across %u MoE layers (0 NVMe I/O)",
@@ -1590,7 +1647,7 @@ TransformerModel::~TransformerModel() {
                      "vram_promo=%.1fms ram_cache=%.1fms (vram_evict=%llu ram_used=%u/%u ram_evict=%llu)\n",
                      prof_d2h_ms_, prof_gpu_ms_, prof_cpu_ms_, prof_comb_ms_,
                      prof_vpromo_ms_, prof_rcache_ms_,
-                     static_cast<unsigned long long>([&]{ uint64_t ev = 0; for (const auto& [_, gc] : gpu_exp_caches_) ev += gc.total_evictions; return ev; }()),
+                     static_cast<unsigned long long>([&]{ uint64_t ev = gpu_exp_cache_.total_evictions; for (const auto& [_, gc] : gpu_exp_caches_) ev += gc.total_evictions; return ev; }()),
                      ram_exp_cache_.used, ram_exp_cache_.capacity,
                      static_cast<unsigned long long>(ram_exp_cache_.total_evictions));
     }
@@ -1616,9 +1673,15 @@ void TransformerModel::invalidate_decode_graph() noexcept {
     }
     qwen4_mtp_.verify_graph_state = 0;
     qwen4_mtp_.verify_graph_m = 0u;
+    qwen4_mtp_.verify1_graph_state = 0;
+    qwen4_mtp_.verify1_graph_m = 0u;
     qwen4_mtp_.suf_graph_state = 0;
     qwen4_mtp_.suf_graph_m = 0u;
     qwen4_mtp_.draft_graph_state = 0;
+    qwen4_mtp_.kvref_graph_state[0] = 0;
+    qwen4_mtp_.kvref_graph_state[1] = 0;
+    qwen4_mtp_.rb_graph_state[0] = 0;
+    qwen4_mtp_.rb_graph_state[1] = 0;
 }
 
 void TransformerModel::reset_recurrent_state() noexcept {
@@ -2014,6 +2077,15 @@ StatusOr<uint32_t> TransformerModel::promote_hot_experts(Device* fast_device, fl
 StatusOr<BufferPtr> TransformerModel::ensure_scratch(Device& dev, BufferPtr& slot, std::size_t bytes) {
     if (bytes == 0) bytes = 64;
     if (!slot || slot->size_bytes() < bytes) {
+        // Reallocating an existing scratch buffer frees the old device address; invalidate any
+        // captured CUDA graphs first so replaying another slot can never dereference a freed pointer.
+        if (slot && (decode_graph_dev_ == &dev ||
+                     qwen4_mtp_.verify_graph_state == 2 || qwen4_mtp_.verify1_graph_state == 2 ||
+                     qwen4_mtp_.suf_graph_state == 2 || qwen4_mtp_.draft_graph_state == 2 ||
+                     qwen4_mtp_.kvref_graph_state[0] == 2 || qwen4_mtp_.kvref_graph_state[1] == 2 ||
+                     qwen4_mtp_.rb_graph_state[0] == 2 || qwen4_mtp_.rb_graph_state[1] == 2)) {
+            invalidate_decode_graph();
+        }
         // Keep GPU-only scratch in full-speed DeviceLocal (~79.4 GB/s) when using selective hybrid N-split
         // (hip:0 or --apu-hybrid); preserve full UnifiedShared only for pure Vulkan small-M --npu-hybrid.
         const bool pure_vk_npu = (has_npu_prefill_ && co_prefill_dev_ == nullptr &&
@@ -2028,6 +2100,13 @@ StatusOr<BufferPtr> TransformerModel::ensure_scratch(Device& dev, BufferPtr& slo
 StatusOr<BufferPtr> TransformerModel::ensure_scratch_shared(Device& dev, BufferPtr& slot, std::size_t bytes) {
     if (bytes == 0) bytes = 64;
     if (!slot || slot->size_bytes() < bytes) {
+        if (slot && (decode_graph_dev_ == &dev ||
+                     qwen4_mtp_.verify_graph_state == 2 || qwen4_mtp_.verify1_graph_state == 2 ||
+                     qwen4_mtp_.suf_graph_state == 2 || qwen4_mtp_.draft_graph_state == 2 ||
+                     qwen4_mtp_.kvref_graph_state[0] == 2 || qwen4_mtp_.kvref_graph_state[1] == 2 ||
+                     qwen4_mtp_.rb_graph_state[0] == 2 || qwen4_mtp_.rb_graph_state[1] == 2)) {
+            invalidate_decode_graph();
+        }
         const bool use_shared =
             (co_prefill_dev_ != nullptr || has_npu_prefill_) &&
             dev.info().unified_memory && dev.info().kind == DeviceKind::IntegratedGpu;
@@ -2433,6 +2512,11 @@ void TransformerModel::enqueue_gpu_expert(uint32_t layer_idx, uint32_t eid,
                                           const uint8_t* src_gate,
                                           const uint8_t* src_up,
                                           const uint8_t* src_dn) {
+    static const bool disable_promo = []() {
+        const char* v = std::getenv("SI_DISABLE_VRAM_PROMO");
+        return v && v[0] == '1';
+    }();
+    if (disable_promo) return;
     auto& gc = gpu_exp_cache_;
     if (!gc.active() || !src_up || !src_dn) return;
     {
@@ -2672,7 +2756,10 @@ Status TransformerModel::run_hybrid_moe(Device& fdev, Stream& fs, DeviceScratch&
         }
 #endif
         // On 20-28 thread hybrid Intel CPUs (i7-14700K = 8 P + 12 E = 20 physical cores), 20 threads hits peak DDR5!
+        // On 8-16 vCPU containers/hosts, leave 2 vCPUs for main thread + async GPU promo/driver to prevent quota thrash!
         if (hw >= 24u) return 20u;
+        if (hw >= 10u && hw <= 14u) return 8u;
+        if (hw >= 8u && hw <= 16u) return hw - 2u;
         return std::max<std::size_t>(4u, std::min<std::size_t>(hw > 0 ? hw : 16u, 20u));
     }());
     static ThreadPool moe_pool_nvme([]() -> std::size_t {
@@ -2931,11 +3018,26 @@ Status TransformerModel::run_hybrid_moe(Device& fdev, Stream& fs, DeviceScratch&
             }
             const std::size_t id_bytes = packed_ids.size() * sizeof(int32_t);
             const std::size_t w_bytes = packed_w.size() * sizeof(float);
+            const std::size_t id_aligned = (id_bytes + 63u) & ~std::size_t{63u};
+            const std::size_t meta_need = id_aligned + w_bytes;
+            if (!fsc.moe_gpu_meta_pin || fsc.moe_gpu_meta_pin->size_bytes() < meta_need) {
+                auto pm = fdev.allocate(std::max<std::size_t>(meta_need, 65536u), MemDomain::HostPinned);
+                if (pm && (*pm)->host_ptr()) fsc.moe_gpu_meta_pin = std::move(*pm);
+            }
+            const void* ids_src = packed_ids.data();
+            const void* w_src   = packed_w.data();
+            if (fsc.moe_gpu_meta_pin && fsc.moe_gpu_meta_pin->size_bytes() >= meta_need && fsc.moe_gpu_meta_pin->host_ptr()) {
+                auto* pm_base = static_cast<uint8_t*>(fsc.moe_gpu_meta_pin->host_ptr());
+                std::memcpy(pm_base, packed_ids.data(), id_bytes);
+                std::memcpy(pm_base + id_aligned, packed_w.data(), w_bytes);
+                ids_src = pm_base;
+                w_src   = pm_base + id_aligned;
+            }
             auto ids_or = ensure_scratch(fdev, fsc.moe_gpu_ids, id_bytes);
             auto w_or   = ensure_scratch(fdev, fsc.moe_gpu_w, w_bytes);
             if (!ids_or || !w_or ||
-                !fdev.copy_to_device_async(fs, **ids_or, 0, packed_ids.data(), id_bytes).is_ok() ||
-                !fdev.copy_to_device_async(fs, **w_or, 0, packed_w.data(), w_bytes).is_ok()) {
+                !fdev.copy_to_device_async(fs, **ids_or, 0, ids_src, id_bytes).is_ok() ||
+                !fdev.copy_to_device_async(fs, **w_or, 0, w_src, w_bytes).is_ok()) {
                 all_k_ok = false;
                 break;
             }
@@ -3072,7 +3174,7 @@ Status TransformerModel::run_hybrid_moe(Device& fdev, Stream& fs, DeviceScratch&
                     const int p = std::atoi(v);
                     return std::max(0, std::min(60, p));
                 }
-                return 25;
+                return (std::thread::hardware_concurrency() >= 10u) ? 35 : 25;
             }();
             std::vector<uint32_t> cpu_eids;
             std::vector<uint32_t> gpu_eids;
@@ -3139,10 +3241,18 @@ Status TransformerModel::run_hybrid_moe(Device& fdev, Stream& fs, DeviceScratch&
                                     }
                                 }
                             }
+                            std::vector<uint16_t> act_nz_blks(nt * nb_ff);
+                            std::vector<uint32_t> act_nz_cnt(nt, 0u);
                             for (std::size_t ti_k = 0u; ti_k < nt; ++ti_k) {
                                 const float* arow = act_f32.data() + ti_k * ff_dim;
                                 BlockQ8_1* aqrow = act_q8.data() + ti_k * ff_q8_blocks;
-                                for (uint32_t u = 0u; u < nb_ff; ++u) quantize_32_to_q8_1(arow + u * 32u, aqrow[u]);
+                                uint16_t* nzb = act_nz_blks.data() + ti_k * nb_ff;
+                                uint32_t cnt = 0u;
+                                for (uint32_t u = 0u; u < nb_ff; ++u) {
+                                    quantize_32_to_q8_1(arow + u * 32u, aqrow[u]);
+                                    if (aqrow[u].d != 0.0f) nzb[cnt++] = static_cast<uint16_t>(u);
+                                }
+                                act_nz_cnt[ti_k] = cnt;
                             }
                             for (uint32_t d = 0u; d < lat_dim; d += 4u) {
                                 const uint8_t* r0 = dn_base + static_cast<std::size_t>(d + 0u) * dn_rb;
@@ -3150,11 +3260,17 @@ Status TransformerModel::run_hybrid_moe(Device& fdev, Stream& fs, DeviceScratch&
                                 const uint8_t* r2 = dn_base + static_cast<std::size_t>(d + 2u) * dn_rb;
                                 const uint8_t* r3 = dn_base + static_cast<std::size_t>(d + 3u) * dn_rb;
                                 for (std::size_t ti_k = 0u; ti_k < nt; ++ti_k) {
-                                    float o4[4];
-                                    vec_dot_mxfp4_q8_1_x4(act_q8.data() + ti_k * ff_q8_blocks,
-                                                          r0, r1, r2, r3, ff_dim, o4);
-                                    const float w = toks[ti_k].w;
+                                    const uint32_t n_act = act_nz_cnt[ti_k];
                                     float* dst = local_o.data() + ti_k * lat_dim + d;
+                                    if (n_act == 0u) {
+                                        dst[0] = dst[1] = dst[2] = dst[3] = 0.0f;
+                                        continue;
+                                    }
+                                    float o4[4];
+                                    vec_dot_mxfp4_q8_1_sparse_x4(act_q8.data() + ti_k * ff_q8_blocks,
+                                                                 act_nz_blks.data() + ti_k * nb_ff,
+                                                                 n_act, r0, r1, r2, r3, o4);
+                                    const float w = toks[ti_k].w;
                                     dst[0] = o4[0] * w; dst[1] = o4[1] * w;
                                     dst[2] = o4[2] * w; dst[3] = o4[3] * w;
                                 }
@@ -4164,7 +4280,7 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
             const std::size_t ple_bytes = static_cast<std::size_t>(seq_q) * ple_ed * sizeof(float);
             auto pe_dev = ensure_scratch(adev, asc.ple_emb, ple_bytes);
             auto pk_dev = ensure_scratch(adev, asc.gdn_qkvz, stream_bytes);
-            auto pv_dev = ensure_scratch(adev, asc.post_norm, h_bytes);
+            auto pv_dev = ensure_scratch(adev, asc.gdn_out, h_bytes);
             if (!pe_dev || !pk_dev || !pv_dev) return Status::out_of_memory("PLE scratch allocation failed");
             if (!pre_uploaded_decode_) {
                 std::vector<float> ple_emb_h(static_cast<std::size_t>(seq_q) * ple_ed, 0.0f);
@@ -4224,15 +4340,69 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
         BufferPtr proj_out = *proj_out_or;
         BufferPtr attn_hc_inj;
         BufferPtr shortcut_buf;
+        bool moe_hoisted = false;
+        BufferPtr hoisted_r_logits, hoisted_lat_in;
+        float* hoisted_rl_ptr = nullptr;
+        float* hoisted_lat_ptr = nullptr;
+        const uint32_t moe_pin_slot = l & 1u;
 
         if (cfg_.is_hc() && cfg_.hc_static) {
-            if (!(st = run_static_hc_read(adev, *h_buf, *lw.shc_attn.read.buf, *lw.attn_norm.buf, *norm_buf, seq_q))) return st;
             if (lw.shc_moe_read.buf && lw.ffn_pre_exp_norm.buf) {
                 auto sc_or = ensure_scratch(adev, asc.moe_shortcut, h_bytes);
                 if (!sc_or) return sc_or.status();
                 shortcut_buf = *sc_or;
                 if (!(st = run_static_hc_read(adev, *h_buf, *lw.shc_moe_read.buf, *lw.ffn_pre_exp_norm.buf, *shortcut_buf, seq_q))) return st;
+
+                static const bool disable_moe_hoist = []() {
+                    const char* v = std::getenv("SI_DISABLE_MOE_HOIST");
+                    return v && v[0] == '1';
+                }();
+                if (!disable_moe_hoist && !prof_p &&
+                    lw.has_ffn && lw.attn_dev == lw.ffn_dev &&
+                    lw.moe_router.buf && lw.host_moe_up_exps.valid() && lw.host_moe_down_exps.valid()) {
+                    const uint32_t E = cfg_.num_experts;
+                    const bool is_lat = (cfg_.moe_latent_size > 0 && lw.moe_latent_down.buf && lw.moe_latent_up.buf);
+                    const uint32_t exp_d = is_lat ? cfg_.moe_latent_size : H;
+                    const std::size_t rl_b = static_cast<std::size_t>(seq_q) * E * sizeof(float);
+                    const std::size_t exp_b = static_cast<std::size_t>(seq_q) * exp_d * sizeof(float);
+                    auto rl_or = ensure_scratch(adev, asc.moe_logits, rl_b);
+                    auto ensure_pin_hoist = [&](BufferPtr& slot, std::size_t bytes) -> float* {
+                        if (!slot || slot->size_bytes() < bytes) {
+                            auto p_or = adev.allocate(bytes, MemDomain::HostPinned);
+                            if (p_or && (*p_or)->host_ptr()) slot = std::move(*p_or);
+                        }
+                        return (slot && slot->host_ptr()) ? static_cast<float*>(slot->host_ptr()) : nullptr;
+                    };
+                    float* rlp = ensure_pin_hoist(asc.moe_rl_pin[moe_pin_slot], rl_b);
+                    float* ltp = ensure_pin_hoist(asc.moe_lat_pin[moe_pin_slot], exp_b);
+                    BufferPtr li_ptr;
+                    bool lat_ok = true;
+                    if (is_lat) {
+                        auto li_or = ensure_scratch(adev, asc.moe_latent, exp_b);
+                        if (li_or) li_ptr = *li_or;
+                        else lat_ok = false;
+                    }
+                    if (rl_or && rlp && ltp && lat_ok) {
+                        hoisted_r_logits = *rl_or;
+                        hoisted_lat_in = li_ptr;
+                        if (!(st = adev.op_gemm(as, *shortcut_buf, *lw.moe_router.buf, *hoisted_r_logits,
+                                                {.M = seq_q, .N = E, .K = H, .trans_b = true, .b_dtype = lw.moe_router.dtype}))) return st;
+                        const Buffer& exp_src = is_lat ? *hoisted_lat_in : *shortcut_buf;
+                        if (is_lat) {
+                            if (!(st = adev.op_gemm(as, *shortcut_buf, *lw.moe_latent_down.buf, *hoisted_lat_in,
+                                                    {.M = seq_q, .N = exp_d, .K = H, .trans_b = true, .b_dtype = lw.moe_latent_down.dtype}))) return st;
+                        }
+                        if (adev.copy_from_device_async(as, rlp, *hoisted_r_logits, 0, rl_b).is_ok() &&
+                            adev.copy_from_device_async(as, ltp, exp_src, 0, exp_b).is_ok() &&
+                            adev.record_compute_event(as, 2u).is_ok()) {
+                            hoisted_rl_ptr = rlp;
+                            hoisted_lat_ptr = ltp;
+                            moe_hoisted = true;
+                        }
+                    }
+                }
             }
+            if (!(st = run_static_hc_read(adev, *h_buf, *lw.shc_attn.read.buf, *lw.attn_norm.buf, *norm_buf, seq_q))) return st;
         } else if (cfg_.is_hc()) {
             auto inj_or = ensure_scratch(adev, asc.hc_inj, static_cast<std::size_t>(seq_q) * HC * sizeof(float));
             if (!inj_or) return inj_or.status();
@@ -4270,77 +4440,177 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
             auto gdn_o_or = ensure_scratch(adev, asc.gdn_out, static_cast<std::size_t>(seq_q) * v_dim * sizeof(float));
             if (!qkvz_or || !gdn_o_or) return Status::out_of_memory("GDN scratch allocation failed");
 
-            if (has_merged_qkvz) {
-                if (!(st = run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, *norm_buf, lw.gdn_in_qkvz, **qkvz_or,
-                                      seq_q, qkvz_cols, H))) return st;
-            } else if (has_merged_qkv) {
-                if (!(st = run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, *norm_buf, lw.gdn_in_qkv, **qkvz_or,
-                                      seq_q, conv_d, H))) return st;
-            } else {
-                // NemoChonk GDP: separate attn_q [nk*hk], attn_k [R*nk*hk], attn_v [R*nv*hv] -> pack into qkvz_or[seq_q, conv_d]
+            BufferPtr z_sep_buf, ba_buf, a_sep_buf;
+            bool gdp_multi_done = false;
+            static const bool disable_multi_gemm = []() {
+                const char* v = std::getenv("SI_DISABLE_MULTI_GEMM");
+                return v && v[0] == '1';
+            }();
+            if (!disable_multi_gemm && has_merged_qkvz && !has_merged_ba &&
+                seq_q >= 1u && seq_q <= 12u && !lw.prefill_npu_dev &&
+                lw.gdn_in_qkvz.dtype == DType::Q8_0 &&
+                lw.gdn_in_b.buf && lw.gdn_in_b.dtype == DType::Q8_0 &&
+                lw.gdn_in_a.buf && lw.gdn_in_a.dtype == DType::Q8_0) {
+                auto bb = ensure_scratch(adev, asc.gdn_ba, static_cast<std::size_t>(seq_q) * (R * nv) * sizeof(float));
+                auto ab = ensure_scratch(adev, asc.attn_out, static_cast<std::size_t>(seq_q) * nv * sizeof(float));
+                if (!bb || !ab) return Status::out_of_memory("GDP ba scratch failed");
+                const Device::GemmMultiOut mouts[3] = {
+                    {lw.gdn_in_qkvz.buf.get(), qkvz_or->get(), qkvz_cols, 0u, qkvz_cols, lw.gdn_in_qkvz.dtype, 1.0f, 0.0f},
+                    {lw.gdn_in_b.buf.get(), bb->get(), R * nv, 0u, R * nv, lw.gdn_in_b.dtype, 1.0f, 0.0f},
+                    {lw.gdn_in_a.buf.get(), ab->get(), nv, 0u, nv, lw.gdn_in_a.dtype, 1.0f, 0.0f},
+                };
+                if (adev.op_gemm_multi(as, *norm_buf, mouts, 3u, seq_q, H).is_ok()) {
+                    ba_buf = *bb;
+                    a_sep_buf = *ab;
+                    gdp_multi_done = true;
+                }
+            }
+            if (!gdp_multi_done && !disable_multi_gemm && !has_merged_qkvz && !has_merged_qkv &&
+                seq_q >= 1u && seq_q <= 12u && !lw.prefill_npu_dev &&
+                lw.wq.buf && lw.wk.buf && lw.wv.buf &&
+                lw.wq.dtype == DType::Q8_0 && lw.wk.dtype == DType::Q8_0 && lw.wv.dtype == DType::Q8_0) {
                 const uint32_t d_q = nk * hk;
                 const uint32_t d_k = R * nk * hk;
                 const uint32_t d_v = R * nv * hv;
-                auto qb = ensure_scratch(adev, asc.q, static_cast<std::size_t>(seq_q) * d_q * sizeof(float));
-                auto kb = ensure_scratch(adev, asc.k, static_cast<std::size_t>(seq_q) * d_k * sizeof(float));
-                auto vb = ensure_scratch(adev, asc.v, static_cast<std::size_t>(seq_q) * d_v * sizeof(float));
-                if (!qb || !kb || !vb) return Status::out_of_memory("GDP QKV scratch failed");
-                if (!(st = run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, *norm_buf, lw.wq, **qb, seq_q, d_q, H))) return st;
-                if (!(st = run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, *norm_buf, lw.wk, **kb, seq_q, d_k, H))) return st;
-                if (!(st = run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, *norm_buf, lw.wv, **vb, seq_q, d_v, H))) return st;
-
-                bool packed_on_dev = true;
-                for (uint32_t t = 0; t < seq_q; ++t) {
-                    const std::size_t row_off = static_cast<std::size_t>(t) * conv_d * sizeof(float);
-                    if (!adev.copy_buffer(as, **qb, static_cast<std::size_t>(t) * d_q * sizeof(float), **qkvz_or, row_off, d_q * sizeof(float)).is_ok() ||
-                        !adev.copy_buffer(as, **kb, static_cast<std::size_t>(t) * d_k * sizeof(float), **qkvz_or, row_off + d_q * sizeof(float), d_k * sizeof(float)).is_ok() ||
-                        !adev.copy_buffer(as, **vb, static_cast<std::size_t>(t) * d_v * sizeof(float), **qkvz_or, row_off + (d_q + d_k) * sizeof(float), d_v * sizeof(float)).is_ok()) {
-                        packed_on_dev = false;
-                        break;
+                Device::GemmMultiOut mouts[6];
+                uint32_t mcnt = 0u;
+                mouts[mcnt++] = {lw.wq.buf.get(), qkvz_or->get(), d_q, 0u, conv_d, lw.wq.dtype, 1.0f, 0.0f};
+                mouts[mcnt++] = {lw.wk.buf.get(), qkvz_or->get(), d_k, d_q, conv_d, lw.wk.dtype, 1.0f, 0.0f};
+                mouts[mcnt++] = {lw.wv.buf.get(), qkvz_or->get(), d_v, d_q + d_k, conv_d, lw.wv.dtype, 1.0f, 0.0f};
+                bool z_fused = false, ba_fused = false, a_fused = false;
+                if (lw.gdn_in_z.buf && lw.gdn_in_z.dtype == DType::Q8_0) {
+                    auto zb = ensure_scratch(adev, asc.q_gate, static_cast<std::size_t>(seq_q) * v_dim * sizeof(float));
+                    if (!zb) return zb.status();
+                    z_sep_buf = *zb;
+                    mouts[mcnt++] = {lw.gdn_in_z.buf.get(), z_sep_buf.get(), v_dim, 0u, v_dim, lw.gdn_in_z.dtype, 1.0f, 0.0f};
+                    z_fused = true;
+                }
+                if (has_merged_ba && lw.gdn_in_ba.buf && lw.gdn_in_ba.dtype == DType::Q8_0 && mcnt < 6u) {
+                    auto bab = ensure_scratch(adev, asc.gdn_ba, static_cast<std::size_t>(seq_q) * ba_cols * sizeof(float));
+                    if (!bab) return bab.status();
+                    ba_buf = *bab;
+                    mouts[mcnt++] = {lw.gdn_in_ba.buf.get(), ba_buf.get(), ba_cols, 0u, ba_cols, lw.gdn_in_ba.dtype, 1.0f, 0.0f};
+                    ba_fused = true;
+                } else if (!has_merged_ba) {
+                    if (lw.gdn_in_b.buf && lw.gdn_in_b.dtype == DType::Q8_0 && mcnt < 6u) {
+                        auto bb = ensure_scratch(adev, asc.gdn_ba, static_cast<std::size_t>(seq_q) * (R * nv) * sizeof(float));
+                        if (!bb) return bb.status();
+                        ba_buf = *bb;
+                        mouts[mcnt++] = {lw.gdn_in_b.buf.get(), ba_buf.get(), R * nv, 0u, R * nv, lw.gdn_in_b.dtype, 1.0f, 0.0f};
+                        ba_fused = true;
+                    }
+                    if (lw.gdn_in_a.buf && lw.gdn_in_a.dtype == DType::Q8_0 && mcnt < 6u) {
+                        auto ab = ensure_scratch(adev, asc.attn_out, static_cast<std::size_t>(seq_q) * nv * sizeof(float));
+                        if (!ab) return ab.status();
+                        a_sep_buf = *ab;
+                        mouts[mcnt++] = {lw.gdn_in_a.buf.get(), a_sep_buf.get(), nv, 0u, nv, lw.gdn_in_a.dtype, 1.0f, 0.0f};
+                        a_fused = true;
                     }
                 }
-                if (!packed_on_dev) {
-                    std::vector<float> qh(static_cast<std::size_t>(seq_q) * d_q);
-                    std::vector<float> kh(static_cast<std::size_t>(seq_q) * d_k);
-                    std::vector<float> vh(static_cast<std::size_t>(seq_q) * d_v);
-                    if (!(st = adev.copy_from_device(qh.data(), **qb, 0, qh.size() * sizeof(float)))) return st;
-                    if (!(st = adev.copy_from_device(kh.data(), **kb, 0, kh.size() * sizeof(float)))) return st;
-                    if (!(st = adev.copy_from_device(vh.data(), **vb, 0, vh.size() * sizeof(float)))) return st;
-                    std::vector<float> packed(static_cast<std::size_t>(seq_q) * conv_d);
+                if (adev.op_gemm_multi(as, *norm_buf, mouts, mcnt, seq_q, H).is_ok()) {
+                    gdp_multi_done = true;
+                    if (!z_fused && lw.gdn_in_z.buf) {
+                        auto zb = ensure_scratch(adev, asc.q_gate, static_cast<std::size_t>(seq_q) * v_dim * sizeof(float));
+                        if (!zb) return zb.status();
+                        if (!(st = run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, *norm_buf, lw.gdn_in_z, **zb, seq_q, v_dim, H))) return st;
+                        z_sep_buf = *zb;
+                    }
+                    if (!ba_fused) {
+                        if (has_merged_ba) {
+                            auto bab = ensure_scratch(adev, asc.gdn_ba, static_cast<std::size_t>(seq_q) * ba_cols * sizeof(float));
+                            if (!bab) return bab.status();
+                            if (!(st = run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, *norm_buf, lw.gdn_in_ba, **bab, seq_q, ba_cols, H))) return st;
+                            ba_buf = *bab;
+                        } else if (lw.gdn_in_b.buf) {
+                            auto bb = ensure_scratch(adev, asc.gdn_ba, static_cast<std::size_t>(seq_q) * (R * nv) * sizeof(float));
+                            if (!bb) return bb.status();
+                            if (!(st = run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, *norm_buf, lw.gdn_in_b, **bb, seq_q, R * nv, H))) return st;
+                            ba_buf = *bb;
+                        }
+                    }
+                    if (!has_merged_ba && !a_fused && lw.gdn_in_a.buf) {
+                        auto ab = ensure_scratch(adev, asc.attn_out, static_cast<std::size_t>(seq_q) * nv * sizeof(float));
+                        if (!ab) return ab.status();
+                        if (!(st = run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, *norm_buf, lw.gdn_in_a, **ab, seq_q, nv, H))) return st;
+                        a_sep_buf = *ab;
+                    }
+                } else {
+                    z_sep_buf.reset(); ba_buf.reset(); a_sep_buf.reset();
+                }
+            }
+
+            if (!gdp_multi_done) {
+                if (has_merged_qkvz) {
+                    if (!(st = run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, *norm_buf, lw.gdn_in_qkvz, **qkvz_or,
+                                          seq_q, qkvz_cols, H))) return st;
+                } else if (has_merged_qkv) {
+                    if (!(st = run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, *norm_buf, lw.gdn_in_qkv, **qkvz_or,
+                                          seq_q, conv_d, H))) return st;
+                } else {
+                    // NemoChonk GDP: separate attn_q [nk*hk], attn_k [R*nk*hk], attn_v [R*nv*hv] -> pack into qkvz_or[seq_q, conv_d]
+                    const uint32_t d_q = nk * hk;
+                    const uint32_t d_k = R * nk * hk;
+                    const uint32_t d_v = R * nv * hv;
+                    auto qb = ensure_scratch(adev, asc.q, static_cast<std::size_t>(seq_q) * d_q * sizeof(float));
+                    auto kb = ensure_scratch(adev, asc.k, static_cast<std::size_t>(seq_q) * d_k * sizeof(float));
+                    auto vb = ensure_scratch(adev, asc.v, static_cast<std::size_t>(seq_q) * d_v * sizeof(float));
+                    if (!qb || !kb || !vb) return Status::out_of_memory("GDP QKV scratch failed");
+                    if (!(st = run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, *norm_buf, lw.wq, **qb, seq_q, d_q, H))) return st;
+                    if (!(st = run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, *norm_buf, lw.wk, **kb, seq_q, d_k, H))) return st;
+                    if (!(st = run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, *norm_buf, lw.wv, **vb, seq_q, d_v, H))) return st;
+
+                    bool packed_on_dev = true;
                     for (uint32_t t = 0; t < seq_q; ++t) {
-                        float* dst = packed.data() + static_cast<std::size_t>(t) * conv_d;
-                        std::memcpy(dst, qh.data() + static_cast<std::size_t>(t) * d_q, d_q * sizeof(float));
-                        std::memcpy(dst + d_q, kh.data() + static_cast<std::size_t>(t) * d_k, d_k * sizeof(float));
-                        std::memcpy(dst + d_q + d_k, vh.data() + static_cast<std::size_t>(t) * d_v, d_v * sizeof(float));
+                        const std::size_t row_off = static_cast<std::size_t>(t) * conv_d * sizeof(float);
+                        if (!adev.copy_buffer(as, **qb, static_cast<std::size_t>(t) * d_q * sizeof(float), **qkvz_or, row_off, d_q * sizeof(float)).is_ok() ||
+                            !adev.copy_buffer(as, **kb, static_cast<std::size_t>(t) * d_k * sizeof(float), **qkvz_or, row_off + d_q * sizeof(float), d_k * sizeof(float)).is_ok() ||
+                            !adev.copy_buffer(as, **vb, static_cast<std::size_t>(t) * d_v * sizeof(float), **qkvz_or, row_off + (d_q + d_k) * sizeof(float), d_v * sizeof(float)).is_ok()) {
+                            packed_on_dev = false;
+                            break;
+                        }
                     }
-                    if (!(st = adev.copy_to_device(**qkvz_or, 0, packed.data(), packed.size() * sizeof(float)))) return st;
+                    if (!packed_on_dev) {
+                        std::vector<float> qh(static_cast<std::size_t>(seq_q) * d_q);
+                        std::vector<float> kh(static_cast<std::size_t>(seq_q) * d_k);
+                        std::vector<float> vh(static_cast<std::size_t>(seq_q) * d_v);
+                        if (!(st = adev.copy_from_device(qh.data(), **qb, 0, qh.size() * sizeof(float)))) return st;
+                        if (!(st = adev.copy_from_device(kh.data(), **kb, 0, kh.size() * sizeof(float)))) return st;
+                        if (!(st = adev.copy_from_device(vh.data(), **vb, 0, vh.size() * sizeof(float)))) return st;
+                        std::vector<float> packed(static_cast<std::size_t>(seq_q) * conv_d);
+                        for (uint32_t t = 0; t < seq_q; ++t) {
+                            float* dst = packed.data() + static_cast<std::size_t>(t) * conv_d;
+                            std::memcpy(dst, qh.data() + static_cast<std::size_t>(t) * d_q, d_q * sizeof(float));
+                            std::memcpy(dst + d_q, kh.data() + static_cast<std::size_t>(t) * d_k, d_k * sizeof(float));
+                            std::memcpy(dst + d_q + d_k, vh.data() + static_cast<std::size_t>(t) * d_v, d_v * sizeof(float));
+                        }
+                        if (!(st = adev.copy_to_device(**qkvz_or, 0, packed.data(), packed.size() * sizeof(float)))) return st;
+                    }
                 }
-            }
 
-            BufferPtr z_sep_buf, ba_buf, a_sep_buf;
-            if (!has_merged_qkvz && lw.gdn_in_z.buf) {
-                auto zb = ensure_scratch(adev, asc.q_gate, static_cast<std::size_t>(seq_q) * v_dim * sizeof(float));
-                if (!zb) return zb.status();
-                if (!(st = run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, *norm_buf, lw.gdn_in_z, **zb, seq_q, v_dim, H))) return st;
-                z_sep_buf = *zb;
-            }
-            if (has_merged_ba) {
-                auto bab = ensure_scratch(adev, asc.gdn_ba, static_cast<std::size_t>(seq_q) * ba_cols * sizeof(float));
-                if (!bab) return bab.status();
-                if (!(st = run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, *norm_buf, lw.gdn_in_ba, **bab, seq_q, ba_cols, H))) return st;
-                ba_buf = *bab;
-            } else {
-                if (lw.gdn_in_b.buf) {
-                    auto bb = ensure_scratch(adev, asc.gdn_ba, static_cast<std::size_t>(seq_q) * (R * nv) * sizeof(float));
-                    if (!bb) return bb.status();
-                    if (!(st = run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, *norm_buf, lw.gdn_in_b, **bb, seq_q, R * nv, H))) return st;
-                    ba_buf = *bb;
+                if (!has_merged_qkvz && lw.gdn_in_z.buf) {
+                    auto zb = ensure_scratch(adev, asc.q_gate, static_cast<std::size_t>(seq_q) * v_dim * sizeof(float));
+                    if (!zb) return zb.status();
+                    if (!(st = run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, *norm_buf, lw.gdn_in_z, **zb, seq_q, v_dim, H))) return st;
+                    z_sep_buf = *zb;
                 }
-                if (lw.gdn_in_a.buf) {
-                    auto ab = ensure_scratch(adev, asc.attn_out, static_cast<std::size_t>(seq_q) * nv * sizeof(float));
-                    if (!ab) return ab.status();
-                    if (!(st = run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, *norm_buf, lw.gdn_in_a, **ab, seq_q, nv, H))) return st;
-                    a_sep_buf = *ab;
+                if (has_merged_ba) {
+                    auto bab = ensure_scratch(adev, asc.gdn_ba, static_cast<std::size_t>(seq_q) * ba_cols * sizeof(float));
+                    if (!bab) return bab.status();
+                    if (!(st = run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, *norm_buf, lw.gdn_in_ba, **bab, seq_q, ba_cols, H))) return st;
+                    ba_buf = *bab;
+                } else {
+                    if (lw.gdn_in_b.buf) {
+                        auto bb = ensure_scratch(adev, asc.gdn_ba, static_cast<std::size_t>(seq_q) * (R * nv) * sizeof(float));
+                        if (!bb) return bb.status();
+                        if (!(st = run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, *norm_buf, lw.gdn_in_b, **bb, seq_q, R * nv, H))) return st;
+                        ba_buf = *bb;
+                    }
+                    if (lw.gdn_in_a.buf) {
+                        auto ab = ensure_scratch(adev, asc.attn_out, static_cast<std::size_t>(seq_q) * nv * sizeof(float));
+                        if (!ab) return ab.status();
+                        if (!(st = run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, *norm_buf, lw.gdn_in_a, **ab, seq_q, nv, H))) return st;
+                        a_sep_buf = *ab;
+                    }
                 }
             }
 
@@ -4599,12 +4869,18 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
         } else {
             const uint32_t layer_kvh = cfg_.layer_num_kv_heads(l);
             const uint32_t layer_kv_dim = layer_kvh * cfg_.head_dim;
-            // On non-gated attention (e.g. NemoChonk), alias q into dead asc.gdn_qkvz (saves ~69 MiB at M=4402!)
+            // Alias attention scratch into dead GDN buffers (saves 25-69 MiB VRAM on hybrid GDN/Attn models!):
+            // - Non-gated (NemoChonk): q -> asc.gdn_qkvz, attn_out -> asc.gdn_out
+            // - Gated (Qwen4): qg -> asc.gdn_qkvz, split -> (q=asc.q, gate=asc.gdn_out), then attn_out -> asc.gdn_qkvz!
             auto& q_slot = lw.attn_has_output_gate ? asc.q : asc.gdn_qkvz;
             auto q_buf_or = ensure_scratch(adev, q_slot, static_cast<std::size_t>(seq_q) * Q_dim * sizeof(float));
             auto k_buf_or = ensure_scratch(adev, asc.k, static_cast<std::size_t>(seq_q) * layer_kv_dim * sizeof(float));
             auto v_buf_or = ensure_scratch(adev, asc.v, static_cast<std::size_t>(seq_q) * layer_kv_dim * sizeof(float));
-            auto attn_out_or = ensure_scratch(adev, asc.gdn_out, static_cast<std::size_t>(seq_q) * Q_dim * sizeof(float));
+            auto& ao_slot = lw.attn_has_output_gate ? asc.gdn_qkvz : asc.gdn_out;
+            const std::size_t ao_need = lw.attn_has_output_gate
+                ? (static_cast<std::size_t>(seq_q) * 2u * Q_dim * sizeof(float))
+                : (static_cast<std::size_t>(seq_q) * Q_dim * sizeof(float));
+            auto attn_out_or = ensure_scratch(adev, ao_slot, ao_need);
             if (!q_buf_or || !k_buf_or || !v_buf_or || !attn_out_or) {
                 return Status::out_of_memory("attention scratch allocation failed");
             }
@@ -4616,7 +4892,7 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
 
             if (lw.attn_has_output_gate) {
                 auto qg_or = ensure_scratch(adev, asc.gdn_qkvz, static_cast<std::size_t>(seq_q) * 2u * Q_dim * sizeof(float));
-                auto g_or  = ensure_scratch(adev, asc.q_gate, static_cast<std::size_t>(seq_q) * Q_dim * sizeof(float));
+                auto g_or  = ensure_scratch(adev, asc.gdn_out, static_cast<std::size_t>(seq_q) * Q_dim * sizeof(float));
                 if (!qg_or || !g_or) return Status::out_of_memory("gated attention scratch failed");
                 q_gate_buf = *g_or;
                 if (!(st = run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, *norm_buf, lw.wq, **qg_or, seq_q, 2u * Q_dim, H))) return st;
@@ -4641,11 +4917,26 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
                 const bool use_npu_qkv = lw.prefill_npu_dev && (seq_q >= lw.npu_prefill_thresh) &&
                                          (lw.wq.npu_buf || lw.wk.npu_buf || lw.wv.npu_buf);
                 bool fused_qkv_done = false;
+                static const bool disable_multi_qkv = []() {
+                    const char* v = std::getenv("SI_DISABLE_MULTI_GEMM");
+                    return v && v[0] == '1';
+                }();
                 if (!use_npu_qkv) {
-                    Status fq = adev.op_fused_qkv(as, *norm_buf, *lw.wq.buf, *lw.wk.buf, *lw.wv.buf,
-                                                  *q_buf, *k_buf, *v_buf, seq_q, Q_dim, layer_kv_dim, H,
-                                                  lw.wq.dtype, lw.wk.dtype, lw.wv.dtype);
-                    if (fq.is_ok()) fused_qkv_done = true;
+                    if (!disable_multi_qkv && seq_q >= 1u && seq_q <= 12u &&
+                        lw.wq.dtype == DType::Q8_0 && lw.wk.dtype == DType::Q8_0 && lw.wv.dtype == DType::Q8_0) {
+                        const Device::GemmMultiOut mouts[3] = {
+                            {lw.wq.buf.get(), q_buf.get(), Q_dim, 0u, Q_dim, lw.wq.dtype, 1.0f, 0.0f},
+                            {lw.wk.buf.get(), k_buf.get(), layer_kv_dim, 0u, layer_kv_dim, lw.wk.dtype, 1.0f, 0.0f},
+                            {lw.wv.buf.get(), v_buf.get(), layer_kv_dim, 0u, layer_kv_dim, lw.wv.dtype, 1.0f, 0.0f},
+                        };
+                        if (adev.op_gemm_multi(as, *norm_buf, mouts, 3u, seq_q, H).is_ok()) fused_qkv_done = true;
+                    }
+                    if (!fused_qkv_done) {
+                        Status fq = adev.op_fused_qkv(as, *norm_buf, *lw.wq.buf, *lw.wk.buf, *lw.wv.buf,
+                                                      *q_buf, *k_buf, *v_buf, seq_q, Q_dim, layer_kv_dim, H,
+                                                      lw.wq.dtype, lw.wk.dtype, lw.wv.dtype);
+                        if (fq.is_ok()) fused_qkv_done = true;
+                    }
                 }
                 if (!fused_qkv_done) {
                     // Keep QKV 100% on GPU (~0.9-4.2ms on 780M WMMA; offloading stalls GPU);
@@ -4656,8 +4947,23 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
                 }
             }
             if (lw.attn_has_output_gate) {
-                if (!(st = run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, *norm_buf, lw.wk, *k_buf, seq_q, layer_kv_dim, H))) return st;
-                if (!(st = run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, *norm_buf, lw.wv, *v_buf, seq_q, layer_kv_dim, H))) return st;
+                static const bool disable_multi_kv = []() {
+                    const char* v = std::getenv("SI_DISABLE_MULTI_GEMM");
+                    return v && v[0] == '1';
+                }();
+                bool kv_fused = false;
+                if (!disable_multi_kv && !lw.prefill_npu_dev && seq_q >= 1u && seq_q <= 12u &&
+                    lw.wk.dtype == DType::Q8_0 && lw.wv.dtype == DType::Q8_0) {
+                    const Device::GemmMultiOut mouts[2] = {
+                        {lw.wk.buf.get(), k_buf.get(), layer_kv_dim, 0u, layer_kv_dim, lw.wk.dtype, 1.0f, 0.0f},
+                        {lw.wv.buf.get(), v_buf.get(), layer_kv_dim, 0u, layer_kv_dim, lw.wv.dtype, 1.0f, 0.0f},
+                    };
+                    if (adev.op_gemm_multi(as, *norm_buf, mouts, 2u, seq_q, H).is_ok()) kv_fused = true;
+                }
+                if (!kv_fused) {
+                    if (!(st = run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, *norm_buf, lw.wk, *k_buf, seq_q, layer_kv_dim, H))) return st;
+                    if (!(st = run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, *norm_buf, lw.wv, *v_buf, seq_q, layer_kv_dim, H))) return st;
+                }
             }
 
             if (lw.bq.buf) {
@@ -5042,28 +5348,43 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
             const std::size_t exp_bytes_tok = static_cast<std::size_t>(seq_q) * exp_dim * sizeof(float);
             Buffer& routed_in = shortcut_buf ? *shortcut_buf : *ffn_norm_out;
 
-            auto r_logits_or = ensure_scratch(fdev, fsc.moe_logits, static_cast<std::size_t>(seq_q) * E * sizeof(float));
-            auto moe_out_or  = ensure_scratch(fdev, fsc.moe_out, h_bytes);
-            if (!r_logits_or || !moe_out_or) return Status::out_of_memory("MoE scratch allocation failed");
-            BufferPtr r_logits_buf = *r_logits_or;
-            BufferPtr moe_out_buf  = *moe_out_or;
-
-            if (!(st = fdev.op_gemm(fs, routed_in, *lw.moe_router.buf, *r_logits_buf,
-                                    {.M = seq_q, .N = E, .K = H, .trans_b = true, .b_dtype = lw.moe_router.dtype}))) return st;
-
+            auto moe_out_or = ensure_scratch(fdev, fsc.proj_out, h_bytes);
+            if (!moe_out_or) return Status::out_of_memory("MoE scratch allocation failed");
+            BufferPtr moe_out_buf = *moe_out_or;
+            BufferPtr r_logits_buf;
             Buffer* exp_in_buf = &routed_in;
             Buffer* exp_out_buf = moe_out_buf.get();
             BufferPtr lat_in_ptr, lat_out_ptr;
-            if (is_latent_moe) {
-                auto li = ensure_scratch(fdev, fsc.moe_latent, exp_bytes_tok);
-                auto lo = ensure_scratch(fdev, fsc.moe_latent_out, exp_bytes_tok);
-                if (!li || !lo) return Status::out_of_memory("Latent MoE scratch failed");
-                lat_in_ptr = *li;
-                lat_out_ptr = *lo;
-                if (!(st = fdev.op_gemm(fs, routed_in, *lw.moe_latent_down.buf, *lat_in_ptr,
-                                        {.M = seq_q, .N = exp_dim, .K = H, .trans_b = true, .b_dtype = lw.moe_latent_down.dtype}))) return st;
-                exp_in_buf = lat_in_ptr.get();
-                exp_out_buf = lat_out_ptr.get();
+
+            if (moe_hoisted) {
+                r_logits_buf = hoisted_r_logits;
+                if (is_latent_moe) {
+                    auto lo = ensure_scratch(fdev, fsc.moe_latent_out, exp_bytes_tok);
+                    if (!lo) return Status::out_of_memory("Latent MoE scratch failed");
+                    lat_in_ptr = hoisted_lat_in;
+                    lat_out_ptr = *lo;
+                    exp_in_buf = lat_in_ptr.get();
+                    exp_out_buf = lat_out_ptr.get();
+                }
+            } else {
+                auto r_logits_or = ensure_scratch(fdev, fsc.moe_logits, static_cast<std::size_t>(seq_q) * E * sizeof(float));
+                if (!r_logits_or) return Status::out_of_memory("MoE scratch allocation failed");
+                r_logits_buf = *r_logits_or;
+
+                if (!(st = fdev.op_gemm(fs, routed_in, *lw.moe_router.buf, *r_logits_buf,
+                                        {.M = seq_q, .N = E, .K = H, .trans_b = true, .b_dtype = lw.moe_router.dtype}))) return st;
+
+                if (is_latent_moe) {
+                    auto li = ensure_scratch(fdev, fsc.moe_latent, exp_bytes_tok);
+                    auto lo = ensure_scratch(fdev, fsc.moe_latent_out, exp_bytes_tok);
+                    if (!li || !lo) return Status::out_of_memory("Latent MoE scratch failed");
+                    lat_in_ptr = *li;
+                    lat_out_ptr = *lo;
+                    if (!(st = fdev.op_gemm(fs, routed_in, *lw.moe_latent_down.buf, *lat_in_ptr,
+                                            {.M = seq_q, .N = exp_dim, .K = H, .trans_b = true, .b_dtype = lw.moe_latent_down.dtype}))) return st;
+                    exp_in_buf = lat_in_ptr.get();
+                    exp_out_buf = lat_out_ptr.get();
+                }
             }
             tp_mark(fdev, tp_moe_rtr_ms);
 
@@ -5077,7 +5398,7 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
 
             const bool is_non_gated_exps = (!lw.moe_gate_exps.buf && lw.moe_up_exps.buf && lw.moe_down_exps.buf);
             if (lw.host_moe_up_exps.valid() && lw.host_moe_down_exps.valid()) {
-                // Heterogeneous Zero-Copy Host-Mmap MXFP4 MoE with persistent HostPinned staging!
+                // Heterogeneous Zero-Copy Host-Mmap MXFP4 MoE with persistent double-buffered HostPinned staging!
                 const std::size_t rl_bytes = static_cast<std::size_t>(seq_q) * E * sizeof(float);
                 auto ensure_pinned = [&](BufferPtr& slot, std::size_t bytes) -> float* {
                     if (!slot || slot->size_bytes() < bytes) {
@@ -5086,43 +5407,56 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
                     }
                     return (slot && slot->host_ptr()) ? static_cast<float*>(slot->host_ptr()) : nullptr;
                 };
-                float* rl_ptr = ensure_pinned(fsc.moe_rl_pin, rl_bytes);
-                float* lat_ptr = ensure_pinned(fsc.moe_lat_pin, exp_bytes_tok);
-                float* out_ptr = ensure_pinned(fsc.moe_out_pin, exp_bytes_tok);
-
-                std::vector<float> rl_fb, lat_fb, out_fb;
-                if (!rl_ptr)  { rl_fb.resize(static_cast<std::size_t>(seq_q) * E); rl_ptr = rl_fb.data(); }
-                if (!lat_ptr) { lat_fb.resize(static_cast<std::size_t>(seq_q) * exp_dim); lat_ptr = lat_fb.data(); }
-                if (!out_ptr) { out_fb.resize(static_cast<std::size_t>(seq_q) * exp_dim, 0.0f); out_ptr = out_fb.data(); }
-
-                // 1. Download tiny router_logits (2KB) + latent (3KB) into HostPinned memory with ONE single sync!
-                Timer d2h_t;
-                if (fsc.moe_rl_pin && fsc.moe_lat_pin) {
-                    if (!(st = fdev.copy_from_device_async(fs, rl_ptr, *r_logits_buf, 0, rl_bytes))) return st;
-                    if (!(st = fdev.copy_from_device_async(fs, lat_ptr, *exp_in_buf, 0, exp_bytes_tok))) return st;
-                    if (!(st = fs.synchronize())) return st;
-                } else {
-                    if (!(st = fdev.copy_from_device(rl_ptr, *r_logits_buf, 0, rl_bytes))) return st;
-                    if (!(st = fdev.copy_from_device(lat_ptr, *exp_in_buf, 0, exp_bytes_tok))) return st;
-                }
-                if (profile_moe_) prof_d2h_ms_ += d2h_t.elapsed_ms();
-
-                // 2. Overlap GPU shared expert asynchronously while CPU SIMD threads crunch the top-k MXFP4 experts!
-                if (has_shexp && !shexp_gated) {
-                    const std::size_t sff_bytes = static_cast<std::size_t>(seq_q) * sff * sizeof(float);
-                    BufferPtr& su_slot = (seq_q > 1u) ? fsc.gdn_qkvz : fsc.shexp_up;
-                    auto su_or = ensure_scratch(fdev, su_slot, sff_bytes);
-                    auto so_or = ensure_scratch(fdev, fsc.shexp_out, h_bytes);
-                    if (su_or && so_or) {
-                        if (fdev.op_gemm(fs, *ffn_norm_out, *lw.shexp_up.buf, **su_or,
-                                         {.M = seq_q, .N = sff, .K = H, .trans_b = true, .b_dtype = lw.shexp_up.dtype}).is_ok() &&
-                            fdev.op_relu_clamp_sqr(fs, **su_or, **su_or, seq_q * sff, cfg_.relu_clamp).is_ok() &&
-                            fdev.op_gemm(fs, **su_or, *lw.shexp_down.buf, **so_or,
-                                         {.M = seq_q, .N = H, .K = sff, .trans_b = true, .b_dtype = lw.shexp_down.dtype}).is_ok()) {
-                            async_shexp_out = *so_or;
-                            shexp_launched_async = true;
+                auto launch_async_shexp = [&]() {
+                    if (has_shexp && !shexp_gated) {
+                        const std::size_t sff_bytes = static_cast<std::size_t>(seq_q) * sff * sizeof(float);
+                        BufferPtr& su_slot = (seq_q > 1u) ? fsc.gdn_qkvz : fsc.shexp_up;
+                        auto su_or = ensure_scratch(fdev, su_slot, sff_bytes);
+                        auto so_or = ensure_scratch(fdev, fsc.shexp_out, h_bytes);
+                        if (su_or && so_or) {
+                            if (fdev.op_gemm(fs, *ffn_norm_out, *lw.shexp_up.buf, **su_or,
+                                             {.M = seq_q, .N = sff, .K = H, .trans_b = true, .b_dtype = lw.shexp_up.dtype}).is_ok() &&
+                                fdev.op_relu_clamp_sqr(fs, **su_or, **su_or, seq_q * sff, cfg_.relu_clamp).is_ok() &&
+                                fdev.op_gemm(fs, **su_or, *lw.shexp_down.buf, **so_or,
+                                             {.M = seq_q, .N = H, .K = sff, .trans_b = true, .b_dtype = lw.shexp_down.dtype}).is_ok()) {
+                                async_shexp_out = *so_or;
+                                shexp_launched_async = true;
+                            }
                         }
                     }
+                };
+
+                float* out_ptr = ensure_pinned(fsc.moe_out_pin[moe_pin_slot], exp_bytes_tok);
+                std::vector<float> rl_fb, lat_fb, out_fb;
+                if (!out_ptr) { out_fb.resize(static_cast<std::size_t>(seq_q) * exp_dim, 0.0f); out_ptr = out_fb.data(); }
+                float* rl_ptr = nullptr;
+                float* lat_ptr = nullptr;
+
+                if (moe_hoisted) {
+                    // Enqueue shared expert onto GPU BEFORE waiting on hoisted router+latent D2H event (slot 2),
+                    // so the GPU continuously executes GDP/Attn + shexp while CPU runs top-k & cpu_moe!
+                    launch_async_shexp();
+                    Timer d2h_t;
+                    if (!(st = fdev.wait_compute_event_host(2u))) return st;
+                    if (profile_moe_) prof_d2h_ms_ += d2h_t.elapsed_ms();
+                    rl_ptr = hoisted_rl_ptr;
+                    lat_ptr = hoisted_lat_ptr;
+                } else {
+                    rl_ptr = ensure_pinned(fsc.moe_rl_pin[moe_pin_slot], rl_bytes);
+                    lat_ptr = ensure_pinned(fsc.moe_lat_pin[moe_pin_slot], exp_bytes_tok);
+                    if (!rl_ptr)  { rl_fb.resize(static_cast<std::size_t>(seq_q) * E); rl_ptr = rl_fb.data(); }
+                    if (!lat_ptr) { lat_fb.resize(static_cast<std::size_t>(seq_q) * exp_dim); lat_ptr = lat_fb.data(); }
+                    Timer d2h_t;
+                    if (fsc.moe_rl_pin[moe_pin_slot] && fsc.moe_lat_pin[moe_pin_slot]) {
+                        if (!(st = fdev.copy_from_device_async(fs, rl_ptr, *r_logits_buf, 0, rl_bytes))) return st;
+                        if (!(st = fdev.copy_from_device_async(fs, lat_ptr, *exp_in_buf, 0, exp_bytes_tok))) return st;
+                        if (!(st = fs.synchronize())) return st;
+                    } else {
+                        if (!(st = fdev.copy_from_device(rl_ptr, *r_logits_buf, 0, rl_bytes))) return st;
+                        if (!(st = fdev.copy_from_device(lat_ptr, *exp_in_buf, 0, exp_bytes_tok))) return st;
+                    }
+                    if (profile_moe_) prof_d2h_ms_ += d2h_t.elapsed_ms();
+                    launch_async_shexp();
                 }
 
                 // 3. Execute universal 3-Regime (VRAM -> RAM -> NVMe) hybrid MoE (async GPU hits + parallel CPU misses)!
@@ -5200,7 +5534,9 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
                         router_probs[i] = 1.0f / (1.0f + std::exp(-router_logits_h[i]));
                     }
                 } else {
-                    auto r_probs_buf = *fdev.allocate(static_cast<std::size_t>(seq_q) * E * sizeof(float));
+                    auto r_probs_or = fdev.allocate(static_cast<std::size_t>(seq_q) * E * sizeof(float));
+                if (!r_probs_or) return r_probs_or.status();
+                auto r_probs_buf = std::move(*r_probs_or);
                     if (!(st = fdev.op_softmax(fs, *r_logits_buf, *r_probs_buf, {.rows = seq_q, .cols = E}))) return st;
                     if (!(st = fdev.copy_from_device(router_probs.data(), *r_probs_buf, 0,
                                                      router_probs.size() * sizeof(float)))) return st;
@@ -5248,18 +5584,30 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
                         ++stats_.moe_expert_dispatches;
 
                         if (use_stacked_fallback) {
-                            auto e_in = *fdev.allocate(tok_in_bytes);
+                            auto e_in_or  = fdev.allocate(tok_in_bytes);
+                            auto u_b_or   = fdev.allocate(u_eb);
+                            auto d_b_or   = fdev.allocate(d_eb);
+                            auto e_up_or  = fdev.allocate(tok_ff_bytes);
+                            auto e_act_or = fdev.allocate(tok_ff_bytes);
+                            auto e_out_or = fdev.allocate(tok_in_bytes);
+                            if (!e_in_or || !u_b_or || !d_b_or || !e_up_or || !e_act_or || !e_out_or) {
+                                return Status::out_of_memory("MoE fallback scratch allocation failed");
+                            }
+                            auto e_in = std::move(*e_in_or);
+                            auto u_b  = std::move(*u_b_or);
+                            auto d_b  = std::move(*d_b_or);
+                            auto e_up = std::move(*e_up_or);
+                            auto e_act = std::move(*e_act_or);
+                            auto e_out = std::move(*e_out_or);
                             if (!(st = transfer_buffer(fdev, *exp_in_buf, t * tok_in_bytes, fdev, *e_in, 0, tok_in_bytes))) return st;
-                            auto u_b = *fdev.allocate(u_eb);
-                            auto d_b = *fdev.allocate(d_eb);
                             if (!(st = transfer_buffer(fdev, *lw.moe_up_exps.buf,   eid * u_eb, fdev, *u_b, 0, u_eb))) return st;
                             if (!(st = transfer_buffer(fdev, *lw.moe_down_exps.buf, eid * d_eb, fdev, *d_b, 0, d_eb))) return st;
-                            auto e_up   = *fdev.allocate(tok_ff_bytes);
-                            auto e_act  = *fdev.allocate(tok_ff_bytes);
-                            auto e_out  = *fdev.allocate(tok_in_bytes);
                             if (lw.moe_gate_exps.buf) {
-                                auto g_b = *fdev.allocate(g_eb);
-                                auto e_gate = *fdev.allocate(tok_ff_bytes);
+                                auto g_b_or = fdev.allocate(g_eb);
+                                auto e_gate_or = fdev.allocate(tok_ff_bytes);
+                                if (!g_b_or || !e_gate_or) return Status::out_of_memory("MoE fallback gate allocation failed");
+                                auto g_b = std::move(*g_b_or);
+                                auto e_gate = std::move(*e_gate_or);
                                 if (!(st = transfer_buffer(fdev, *lw.moe_gate_exps.buf, eid * g_eb, fdev, *g_b, 0, g_eb))) return st;
                                 if (!(st = fdev.op_gemm(fs, *e_in, *g_b, *e_gate, {.M = 1, .N = FF, .K = exp_dim, .trans_b = true, .b_dtype = lw.moe_gate_exps.dtype}))) return st;
                                 if (!(st = fdev.op_gemm(fs, *e_in, *u_b, *e_up,   {.M = 1, .N = FF, .K = exp_dim, .trans_b = true, .b_dtype = lw.moe_up_exps.dtype}))) return st;
@@ -5321,12 +5669,12 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
                     if (!(st = fdev.op_add(fs, *moe_out_buf, *async_shexp_out, *moe_out_buf, {.count = seq_q * H}))) return st;
                 } else {
                     const std::size_t sff_bytes = static_cast<std::size_t>(seq_q) * sff * sizeof(float);
-                    auto su_or = ensure_scratch(fdev, fsc.shexp_up, sff_bytes);
-                    auto sa_or = ensure_scratch(fdev, fsc.shexp_act, sff_bytes);
-                    auto so_or = ensure_scratch(fdev, fsc.shexp_out, h_bytes);
+                    auto su_or = ensure_scratch(fdev, fsc.gdn_out, sff_bytes);
+                    auto sa_or = ensure_scratch(fdev, fsc.k, sff_bytes);
+                    auto so_or = ensure_scratch(fdev, fsc.gdn_qkvz, h_bytes);
                     if (!su_or || !sa_or || !so_or) return Status::out_of_memory("shared expert scratch failed");
                     if (shexp_gated) {
-                        auto sg_or = ensure_scratch(fdev, fsc.shexp_gate, sff_bytes);
+                        auto sg_or = ensure_scratch(fdev, fsc.q, sff_bytes);
                         if (!sg_or) return sg_or.status();
                         if (!(st = fdev.op_gemm(fs, *ffn_norm_out, *lw.shexp_gate.buf, **sg_or,
                                                 {.M = seq_q, .N = sff, .K = H, .trans_b = true, .b_dtype = lw.shexp_gate.dtype}))) return st;
@@ -5634,10 +5982,10 @@ StatusOr<std::vector<float>> TransformerModel::forward(std::span<const int32_t> 
             max_prefill_chunk = 4608u;
         } else if (fv >= (1536ULL * 1024ULL * 1024ULL)) {
             max_prefill_chunk = 2048u;
-        } else if (fv >= (400ULL * 1024ULL * 1024ULL)) {
+        } else if (fv >= (420ULL * 1024ULL * 1024ULL)) {
             max_prefill_chunk = 1536u;
         } else if (fv >= (310ULL * 1024ULL * 1024ULL)) {
-            max_prefill_chunk = 1280u;
+            max_prefill_chunk = 1344u;
         } else if (fv >= (256ULL * 1024ULL * 1024ULL)) {
             max_prefill_chunk = 1024u;
         } else if (fv >= (140ULL * 1024ULL * 1024ULL)) {

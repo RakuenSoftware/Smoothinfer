@@ -173,6 +173,71 @@ __device__ __forceinline__ float rad_ggml_dot32_mxfp4_q8_1(const uint8_t* w_row,
     return (d * x.d) * static_cast<float>(dp);
 }
 
+__device__ __forceinline__ int32_t mxfp4_nib4_to_i8x4_gpu(uint32_t nibs) {
+#if defined(__CUDACC__)
+    // Pack 4 x 3-bit magnitudes (0..7) into 16-bit byte_perm selector [s3:s2:s1:s0].
+    uint32_t sel = (nibs & 0x00070007u) | ((nibs >> 4u) & 0x00700070u);
+    sel = (sel & 0x00FFu) | (sel >> 8u);
+    const uint32_t pos = __byte_perm(0x03020100u, 0x0C080604u, sel);
+    const uint32_t neg = __byte_perm(0xFDFEFF00u, 0xF4F8FAFCu, sel);
+    const uint32_t sgn = ((nibs & 0x08080808u) >> 3u) * 0xFFu;
+    return static_cast<int32_t>((pos & ~sgn) | (neg & sgn));
+#else
+    return rad_ggml_pack_i8x4(
+        mxfp4_nib_to_i8(nibs & 0x0Fu),
+        mxfp4_nib_to_i8((nibs >> 8u) & 0x0Fu),
+        mxfp4_nib_to_i8((nibs >> 16u) & 0x0Fu),
+        mxfp4_nib_to_i8((nibs >> 24u) & 0x0Fu));
+#endif
+}
+
+__device__ __forceinline__ float rad_ggml_dot32_mxfp4_q8_1_words(uint8_t e,
+                                                                 uint32_t q0, uint32_t q1,
+                                                                 uint32_t q2, uint32_t q3,
+                                                                 const RadGgmlQ8_1& x) {
+    const float d = e8m0_to_f32_half_gpu(e);
+    int32_t dp = 0;
+    dp = rad_ggml_sdot4(mxfp4_nib4_to_i8x4_gpu(q0 & 0x0F0F0F0Fu), x.q[0], dp);
+    dp = rad_ggml_sdot4(mxfp4_nib4_to_i8x4_gpu((q0 >> 4u) & 0x0F0F0F0Fu), x.q[4], dp);
+    dp = rad_ggml_sdot4(mxfp4_nib4_to_i8x4_gpu(q1 & 0x0F0F0F0Fu), x.q[1], dp);
+    dp = rad_ggml_sdot4(mxfp4_nib4_to_i8x4_gpu((q1 >> 4u) & 0x0F0F0F0Fu), x.q[5], dp);
+    dp = rad_ggml_sdot4(mxfp4_nib4_to_i8x4_gpu(q2 & 0x0F0F0F0Fu), x.q[2], dp);
+    dp = rad_ggml_sdot4(mxfp4_nib4_to_i8x4_gpu((q2 >> 4u) & 0x0F0F0F0Fu), x.q[6], dp);
+    dp = rad_ggml_sdot4(mxfp4_nib4_to_i8x4_gpu(q3 & 0x0F0F0F0Fu), x.q[3], dp);
+    dp = rad_ggml_sdot4(mxfp4_nib4_to_i8x4_gpu((q3 >> 4u) & 0x0F0F0F0Fu), x.q[7], dp);
+    return (d * x.d) * static_cast<float>(dp);
+}
+
+__device__ __forceinline__ float rad_ggml_dot32_mxfp4_q8_1_fast(const uint8_t* w_row, uint32_t u,
+                                                                uint32_t n_units, const RadGgmlQ8_1& x) {
+#if defined(__CUDACC__)
+    if (((n_units & 3u) == 0u) && ((reinterpret_cast<uintptr_t>(w_row) & 3u) == 0u)) {
+        const uint8_t* bp = w_row + static_cast<std::size_t>(u) * 17u;
+        const uintptr_t addr = reinterpret_cast<uintptr_t>(bp);
+        const uint32_t rem = static_cast<uint32_t>(addr & 3u);
+        const uint32_t* p4 = reinterpret_cast<const uint32_t*>(addr & ~uintptr_t{3u});
+        const uint32_t w0 = __ldg(p4 + 0);
+        const uint32_t w1 = __ldg(p4 + 1);
+        const uint32_t w2 = __ldg(p4 + 2);
+        const uint32_t w3 = __ldg(p4 + 3);
+        const uint32_t w4 = __ldg(p4 + 4);
+        const uint8_t e = static_cast<uint8_t>((w0 >> (rem << 3u)) & 0xFFu);
+        uint32_t q0, q1, q2, q3;
+        if (rem == 3u) {
+            q0 = w1; q1 = w2; q2 = w3; q3 = w4;
+        } else {
+            const uint32_t sh = (rem + 1u) << 3u;
+            q0 = __funnelshift_r(w0, w1, sh);
+            q1 = __funnelshift_r(w1, w2, sh);
+            q2 = __funnelshift_r(w2, w3, sh);
+            q3 = __funnelshift_r(w3, w4, sh);
+        }
+        return rad_ggml_dot32_mxfp4_q8_1_words(e, q0, q1, q2, q3, x);
+    }
+#endif
+    return rad_ggml_dot32_mxfp4_q8_1(w_row, u, x);
+}
+
 // Unpack a 32-element MXFP4 block (17B) into RadGgmlW32Q8 once for multi-token reuse!
 __device__ __forceinline__ void rad_ggml_unpack_w32_mxfp4(const uint8_t* w_row, uint32_t u,
                                                           RadGgmlW32Q8* out) {
@@ -2030,6 +2095,121 @@ k_gemv_q8_0_mb(const RadGgmlQ8_1* __restrict__ q8_a, const uint8_t* __restrict__
     }
 }
 
+// ============================================================================
+// 1e-multi. Fused Multi-Output Q8_0 GEMV (up to 6 outputs sharing ONE Q8_1 A!)
+//           Eliminates redundant Q8_1 quantizes, tiny-N grid launches (e.g. N=24/72),
+//           and D2D Q/K/V packing copies on NemoChonk GDP & standard Attention layers.
+// ============================================================================
+struct Q8MultiDesc {
+    static constexpr uint32_t kMaxOut = 6u;
+    const uint8_t* B[kMaxOut];
+    float*         C[kMaxOut];
+    uint32_t       prefix[kMaxOut + 1u]; // prefix[0]=0, prefix[count]=total_N
+    uint32_t       c_col_off[kMaxOut];
+    uint32_t       c_stride[kMaxOut];
+    float          alpha[kMaxOut];
+    float          beta[kMaxOut];
+    uint32_t       count;
+};
+
+__global__ void __launch_bounds__(128)
+k_gemv_q8_0_multi_m1(const RadGgmlQ8_1* __restrict__ q8_a, Q8MultiDesc desc,
+                     uint32_t K, std::size_t row_bytes) {
+    const uint32_t tid   = threadIdx.x;
+    const uint32_t warp  = tid >> 5;
+    const uint32_t lane  = tid & 31u;
+    const uint32_t g_col = blockIdx.x * 4u + warp;
+    const uint32_t total_N = desc.prefix[desc.count];
+    if (g_col >= total_N) return;
+
+    uint32_t o = 0u;
+    #pragma unroll
+    for (uint32_t i = 1u; i < Q8MultiDesc::kMaxOut; ++i) {
+        if (i < desc.count && g_col >= desc.prefix[i]) o = i;
+    }
+    const uint32_t local_col = g_col - desc.prefix[o];
+    const uint8_t* w_row = desc.B[o] + static_cast<std::size_t>(local_col) * row_bytes;
+
+    const uint32_t sub = lane >> 3;
+    const uint32_t g   = lane & 7u;
+    const uint32_t n_u = K >> 5;
+
+    float acc = 0.0f;
+    for (uint32_t u = sub; u < n_u; u += 4u) {
+        const uint8_t* b = w_row + static_cast<std::size_t>(u) * 34u;
+        const float d = rad_ggml_f16_to_f32(rad_ggml_ld_u16(b));
+        const uint32_t wp = q6k_ld_u32_aligned2(b + 2u + (g << 2));
+        const RadGgmlQ8_1& x = q8_a[u];
+        const int32_t dp = rad_ggml_sdot4(static_cast<int32_t>(wp), x.q[g], 0);
+        acc = fmaf(d * x.d, static_cast<float>(dp), acc);
+    }
+
+    const float sum = subwarp32_sum(acc);
+    if (lane == 0u) {
+        float* c_dst = desc.C[o];
+        const std::size_t idx = static_cast<std::size_t>(desc.c_col_off[o]) + local_col;
+        float val = desc.alpha[o] * sum;
+        if (desc.beta[o] != 0.0f) val += desc.beta[o] * c_dst[idx];
+        c_dst[idx] = val;
+    }
+}
+
+template <uint32_t MB>
+__global__ void __launch_bounds__(128)
+k_gemv_q8_0_multi_mb(const RadGgmlQ8_1* __restrict__ q8_a, Q8MultiDesc desc,
+                     uint32_t K, std::size_t row_bytes) {
+    const uint32_t tid   = threadIdx.x;
+    const uint32_t warp  = tid >> 5;
+    const uint32_t lane  = tid & 31u;
+    const uint32_t g_col = blockIdx.x * 4u + warp;
+    const uint32_t total_N = desc.prefix[desc.count];
+    if (g_col >= total_N) return;
+
+    uint32_t o = 0u;
+    #pragma unroll
+    for (uint32_t i = 1u; i < Q8MultiDesc::kMaxOut; ++i) {
+        if (i < desc.count && g_col >= desc.prefix[i]) o = i;
+    }
+    const uint32_t local_col = g_col - desc.prefix[o];
+    const uint8_t* w_row = desc.B[o] + static_cast<std::size_t>(local_col) * row_bytes;
+
+    const uint32_t sub = lane >> 3;
+    const uint32_t g   = lane & 7u;
+    const uint32_t n_u = K >> 5;
+
+    float acc[MB];
+    #pragma unroll
+    for (uint32_t m = 0u; m < MB; ++m) acc[m] = 0.0f;
+
+    for (uint32_t u = sub; u < n_u; u += 4u) {
+        const uint8_t* b = w_row + static_cast<std::size_t>(u) * 34u;
+        const float d = rad_ggml_f16_to_f32(rad_ggml_ld_u16(b));
+        const int32_t wp = static_cast<int32_t>(q6k_ld_u32_aligned2(b + 2u + (g << 2)));
+        #pragma unroll
+        for (uint32_t m = 0u; m < MB; ++m) {
+            const RadGgmlQ8_1& x = q8_a[static_cast<std::size_t>(m) * n_u + u];
+            const int32_t dp = rad_ggml_sdot4(wp, x.q[g], 0);
+            acc[m] = fmaf(d * x.d, static_cast<float>(dp), acc[m]);
+        }
+    }
+
+    float* c_dst = desc.C[o];
+    const uint32_t stride = desc.c_stride[o];
+    const uint32_t col_off = desc.c_col_off[o] + local_col;
+    const float alpha_v = desc.alpha[o];
+    const float beta_v  = desc.beta[o];
+    #pragma unroll
+    for (uint32_t m = 0u; m < MB; ++m) {
+        const float sum = subwarp32_sum(acc[m]);
+        if (lane == 0u) {
+            const std::size_t idx = static_cast<std::size_t>(m) * stride + col_off;
+            float val = alpha_v * sum;
+            if (beta_v != 0.0f) val += beta_v * c_dst[idx];
+            c_dst[idx] = val;
+        }
+    }
+}
+
 // Multi-token (2 <= M <= 8) Warp-Coalesced Q5_K GEMV for Speculative Decoding Verify (1x weight reads!)
 template <uint32_t MB>
 __global__ void __launch_bounds__(128)
@@ -2056,22 +2236,16 @@ k_gemv_q5_k_mb(const RadGgmlQ8_1* __restrict__ q8_a, const uint8_t* __restrict__
 
     for (uint32_t blk = 0; blk < n_blks; ++blk) {
         const uint8_t* b = w_row + static_cast<std::size_t>(blk) * 176u;
-        float d_sc0 = 0.0f, d_sc1 = 0.0f, n_mn0 = 0.0f, n_mn1 = 0.0f;
-        if (g == 0u) {
-            const uint32_t dm = __ldg(reinterpret_cast<const uint32_t*>(b));
-            const float d    = rad_ggml_f16_to_f32(static_cast<uint16_t>(dm & 0xFFFFu));
-            const float dmin = rad_ggml_f16_to_f32(static_cast<uint16_t>(dm >> 16u));
-            uint8_t sc0, mn0, sc1, mn1;
-            rad_ggml_k4_scale_min(static_cast<int>(u0), b + 4, &sc0, &mn0);
-            rad_ggml_k4_scale_min(static_cast<int>(u1), b + 4, &sc1, &mn1);
-            d_sc0 = d * static_cast<float>(sc0);
-            d_sc1 = d * static_cast<float>(sc1);
-            n_mn0 = -dmin * static_cast<float>(mn0);
-            n_mn1 = -dmin * static_cast<float>(mn1);
-        }
-        const int src_l = static_cast<int>(pair << 3u);
-        d_sc0 = subwarp32_idx( d_sc0, src_l);
-        d_sc1 = subwarp32_idx( d_sc1, src_l);
+        const uint32_t dm = __ldg(reinterpret_cast<const uint32_t*>(b));
+        const float d     = rad_ggml_f16_to_f32(static_cast<uint16_t>(dm & 0xFFFFu));
+        const float dmin  = rad_ggml_f16_to_f32(static_cast<uint16_t>(dm >> 16u));
+        uint8_t sc0, mn0, sc1, mn1;
+        rad_ggml_k4_scale_min(static_cast<int>(u0), b + 4, &sc0, &mn0);
+        rad_ggml_k4_scale_min(static_cast<int>(u1), b + 4, &sc1, &mn1);
+        const float d_sc0 = d * static_cast<float>(sc0);
+        const float d_sc1 = d * static_cast<float>(sc1);
+        const float n_mn0 = -dmin * static_cast<float>(mn0);
+        const float n_mn1 = -dmin * static_cast<float>(mn1);
 
         const uint32_t ql_w = __ldg(reinterpret_cast<const uint32_t*>(b + 48 + (lane << 2)));
         const uint32_t qh_w = __ldg(reinterpret_cast<const uint32_t*>(b + 16 + (g << 2)));
@@ -7826,6 +8000,39 @@ inline bool launch_ggml_gemm(DType dt, StreamT stream, GpuMmaKind mma_kind,
     }
 #undef SI_GG_Q8_CASE
 #undef SI_GG_IQ_CASE
+}
+
+template <typename StreamT>
+inline bool launch_ggml_q8_0_multi(StreamT stream, const float* A,
+                                   const Q8MultiDesc& desc,
+                                   uint32_t M, uint32_t K,
+                                   RadGgmlQ8_1* q8_scratch) {
+    if (!q8_scratch || desc.count == 0u || desc.count > Q8MultiDesc::kMaxOut ||
+        M == 0u || M > 12u || K == 0u || (K & 31u) != 0u) {
+        return false;
+    }
+    const uint32_t total_N = desc.prefix[desc.count];
+    if (total_N == 0u) return true;
+    const uint32_t n_u = K >> 5;
+    const uint32_t total_slabs = M * n_u;
+    k_quantize_q8_1<<<(total_slabs + 3u) / 4u, 128u, 0, stream>>>(A, q8_scratch, total_slabs);
+    const std::size_t rb = static_cast<std::size_t>(n_u) * 34u;
+    const uint32_t grd = (total_N + 3u) / 4u;
+    switch (M) {
+        case 1u:  k_gemv_q8_0_multi_m1<<<grd, 128u, 0, stream>>>(q8_scratch, desc, K, rb); return true;
+        case 2u:  k_gemv_q8_0_multi_mb<2u><<<grd, 128u, 0, stream>>>(q8_scratch, desc, K, rb); return true;
+        case 3u:  k_gemv_q8_0_multi_mb<3u><<<grd, 128u, 0, stream>>>(q8_scratch, desc, K, rb); return true;
+        case 4u:  k_gemv_q8_0_multi_mb<4u><<<grd, 128u, 0, stream>>>(q8_scratch, desc, K, rb); return true;
+        case 5u:  k_gemv_q8_0_multi_mb<5u><<<grd, 128u, 0, stream>>>(q8_scratch, desc, K, rb); return true;
+        case 6u:  k_gemv_q8_0_multi_mb<6u><<<grd, 128u, 0, stream>>>(q8_scratch, desc, K, rb); return true;
+        case 7u:  k_gemv_q8_0_multi_mb<7u><<<grd, 128u, 0, stream>>>(q8_scratch, desc, K, rb); return true;
+        case 8u:  k_gemv_q8_0_multi_mb<8u><<<grd, 128u, 0, stream>>>(q8_scratch, desc, K, rb); return true;
+        case 9u:  k_gemv_q8_0_multi_mb<9u><<<grd, 128u, 0, stream>>>(q8_scratch, desc, K, rb); return true;
+        case 10u: k_gemv_q8_0_multi_mb<10u><<<grd, 128u, 0, stream>>>(q8_scratch, desc, K, rb); return true;
+        case 11u: k_gemv_q8_0_multi_mb<11u><<<grd, 128u, 0, stream>>>(q8_scratch, desc, K, rb); return true;
+        case 12u: k_gemv_q8_0_multi_mb<12u><<<grd, 128u, 0, stream>>>(q8_scratch, desc, K, rb); return true;
+        default:  return false;
+    }
 }
 
 template <typename StreamT>
