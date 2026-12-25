@@ -738,6 +738,10 @@ public:
                           std::size_t bytes) override {
         const auto* src_cb = dynamic_cast<const CudaBuffer*>(&src);
         if (!src_cb) return Status::invalid_argument("Non-CUDA source buffer in copy_from_peer");
+        if (&src.device() != this) {
+            Status st = src.device().synchronize();
+            if (!st) return st;
+        }
         cudaSetDevice(dev_id_);
         (void)cudaDeviceEnablePeerAccess(src_cb->cuda_dev_id(), 0);
         cudaError_t e = cudaMemcpyPeerAsync(
@@ -1299,7 +1303,9 @@ public:
                        const Buffer& conv_w, const Buffer* a_log,
                        const Buffer* dt_bias, const Buffer* norm_w,
                        Buffer& conv_state, Buffer& ssm_state,
-                       Buffer& out, const GdnGpuParams& p) override {
+                       Buffer& out, const GdnGpuParams& p,
+                       Buffer* snap_conv = nullptr, Buffer* snap_ssm = nullptr) override {
+        (void)snap_conv; (void)snap_ssm;
         if (p.seq_len == 0 || p.n_v_heads == 0 || p.conv_dim == 0) return Status::ok();
         if (p.head_k_dim > 256u || p.head_v_dim > 256u) {
             return Status::unimplemented("cuda op_gdn_step head_dim > 256");
@@ -1440,7 +1446,15 @@ public:
                             const Buffer* shexp_up = nullptr,
                             const Buffer* shexp_down = nullptr,
                             const Buffer* shexp_gate_inp = nullptr,
-                            const Buffer* router_bias = nullptr) override {
+                            const Buffer* router_bias = nullptr,
+                            const Buffer* expert_slot_map = nullptr,
+                            const Buffer* host_up_exps = nullptr,
+                            const Buffer* host_down_exps = nullptr,
+                            void* cputail_slot_dev = nullptr,
+                            uint32_t* cputail_dseq = nullptr,
+                            uint32_t* cputail_hits = nullptr) override {
+        (void)cputail_slot_dev; (void)cputail_dseq; (void)cputail_hits;
+        (void)host_up_exps; (void)host_down_exps;
         if (p.M == 0 || p.H == 0 || p.FF == 0 || p.num_experts == 0 || p.top_k == 0) return Status::ok();
         if (!p.preselected_topk && p.num_experts > 512u) {
             return Status::unimplemented("cuda op_moe_fused_ffn num_experts > 512");
@@ -1563,10 +1577,33 @@ public:
                 const std::size_t rb = dtype_nbytes(DType::MXFP4, p.H);
                 const std::size_t eb = static_cast<std::size_t>(p.FF) * rb;
                 dim3 grd((p.FF + 3u) / 4u, p.num_experts, 1u);
+                const int32_t* sm_ptr = expert_slot_map ? static_cast<const int32_t*>(expert_slot_map->native_handle()) : nullptr;
                 si::gpu::k_moe_grouped_up_relu_sqr_mxfp4<<<grd, 128u, 0, stream_->handle()>>>(
                     x_q8_ptr, exp_off_ptr, sp_ptr,
                     static_cast<const uint8_t*>(up_exps.native_handle()),
-                    act_ptr, p.H, p.FF, p.top_k, rb, eb, p.relu_clamp);
+                    act_ptr, p.H, p.FF, p.top_k, rb, eb, p.relu_clamp, sm_ptr);
+            } else if (p.H == 2048u && p.gate_dtype == DType::Q8_0 && p.up_dtype == DType::Q8_0) {
+                const std::size_t g_rb = dtype_nbytes(DType::Q8_0, 2048u);
+                const std::size_t g_eb = static_cast<std::size_t>(p.FF) * g_rb;
+                dim3 grd((p.FF + 7u) / 8u, p.num_experts, 1u);
+                si::gpu::k_moe_grouped_gate_up_mixed_h2048<RAD_GG_Q8_0, RAD_GG_Q8_0>
+                    <<<grd, 256u, 0, stream_->handle()>>>(
+                        x_q8_ptr, exp_off_ptr, sp_ptr,
+                        static_cast<const uint8_t*>(gate_exps.native_handle()),
+                        static_cast<const uint8_t*>(up_exps.native_handle()),
+                        act_ptr, p.FF, p.top_k, g_rb, g_eb, g_rb, g_eb, p.gelu ? 1u : 0u);
+            } else if (p.H == 2048u && p.gate_dtype == DType::Q6_K && p.up_dtype == DType::Q8_0) {
+                const std::size_t g_rb = dtype_nbytes(DType::Q6_K, 2048u);
+                const std::size_t g_eb = static_cast<std::size_t>(p.FF) * g_rb;
+                const std::size_t u_rb = dtype_nbytes(DType::Q8_0, 2048u);
+                const std::size_t u_eb = static_cast<std::size_t>(p.FF) * u_rb;
+                dim3 grd((p.FF + 7u) / 8u, p.num_experts, 1u);
+                si::gpu::k_moe_grouped_gate_up_mixed_h2048<RAD_GG_Q6_K, RAD_GG_Q8_0>
+                    <<<grd, 256u, 0, stream_->handle()>>>(
+                        x_q8_ptr, exp_off_ptr, sp_ptr,
+                        static_cast<const uint8_t*>(gate_exps.native_handle()),
+                        static_cast<const uint8_t*>(up_exps.native_handle()),
+                        act_ptr, p.FF, p.top_k, g_rb, g_eb, u_rb, u_eb, p.gelu ? 1u : 0u);
             } else if (p.gate_dtype == p.up_dtype) {
                 if (!si::gpu::launch_moe_grouped_gate_up_act(
                         p.gate_dtype, stream_->handle(), x_q8_ptr, exp_off_ptr, sp_ptr,
@@ -1632,7 +1669,8 @@ public:
                     p.down_dtype, stream_->handle(), act_q8_ptr, exp_off_ptr, sp_ptr, top_w,
                     static_cast<const uint8_t*>(down_exps.native_handle()),
                     static_cast<float*>(out.native_handle()),
-                    p.num_experts, p.H, p.FF, p.top_k)) {
+                    p.num_experts, p.H, p.FF, p.top_k,
+                    expert_slot_map ? static_cast<const int32_t*>(expert_slot_map->native_handle()) : nullptr)) {
                 return Status::unimplemented("cuda grouped MoE unsupported down dtype");
             }
             return check_launch();
@@ -1743,7 +1781,7 @@ public:
         return d_pos_ != nullptr && h_pos_pinned_ != nullptr;
     }
 
-    Status begin_decode_graph_capture(uint32_t pos_offset) override {
+    Status begin_decode_graph_capture(uint32_t pos_offset, uint32_t = 0u) override {
         if (!supports_decode_graph()) return Status::unimplemented("CUDA decode graph unavailable");
         cudaSetDevice(dev_id_);
         invalidate_decode_graph();
@@ -1761,7 +1799,7 @@ public:
         return Status::ok();
     }
 
-    Status end_decode_graph_capture() override {
+    Status end_decode_graph_capture(uint32_t = 0u) override {
         if (!capturing_graph_) return Status::invalid_argument("not capturing decode graph");
         cudaSetDevice(dev_id_);
         capturing_graph_ = false;
@@ -1780,7 +1818,7 @@ public:
         return Status::ok();
     }
 
-    Status launch_decode_graph(uint32_t pos_offset) override {
+    Status launch_decode_graph(uint32_t pos_offset, uint32_t = 0u) override {
         if (!decode_graph_exec_) return Status::invalid_argument("no captured decode graph");
         cudaSetDevice(dev_id_);
         const uint32_t slot = pos_slot_++ & (kH2DRingSlots - 1u);
@@ -1792,7 +1830,7 @@ public:
         return e == cudaSuccess ? Status::ok() : Status::device_error(cuda_err_str(e));
     }
 
-    void invalidate_decode_graph() noexcept override {
+    void invalidate_decode_graph(uint32_t = 0xFFFFFFFFu) noexcept override {
         if (capturing_graph_) {
             cudaSetDevice(dev_id_);
             cudaGraph_t g = nullptr;

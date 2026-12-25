@@ -58,8 +58,12 @@ std::string PlacementPlan::summary() const {
             for (std::size_t s = 0; s < layers[i].tp_shards.size(); ++s) {
                 const auto& sh = layers[i].tp_shards[s];
                 if (s > 0) ss << " + ";
-                ss << sh.device->info().id << "[kv=" << sh.kv_head_count
-                   << ",ffn=" << sh.ffn_count << "]";
+                ss << sh.device->info().id << "[q=" << sh.q_head_count
+                   << ",kv=" << sh.kv_head_count;
+                if (sh.gdn_v_head_count > 0) ss << ",gdn_v=" << sh.gdn_v_head_count;
+                if (sh.ffn_count > 0) ss << ",ffn=" << sh.ffn_count;
+                if (sh.moe_ffn_count > 0) ss << ",moe=" << sh.moe_ffn_count;
+                ss << "]";
             }
             ss << ")";
         } else {
@@ -86,7 +90,16 @@ std::string PlacementPlan::summary() const {
         i = j;
     }
 
-    if (lm_head_device) ss << "  lm_head -> " << lm_head_device->info().id << "\n";
+    if (!tp_lm_head_shards.empty()) {
+        ss << "  lm_head -> TP(";
+        for (std::size_t s = 0; s < tp_lm_head_shards.size(); ++s) {
+            if (s > 0) ss << " + ";
+            ss << tp_lm_head_shards[s].device->info().id << "[v=" << tp_lm_head_shards[s].vocab_count << "]";
+        }
+        ss << ")\n";
+    } else if (lm_head_device) {
+        ss << "  lm_head -> " << lm_head_device->info().id << "\n";
+    }
     return ss.str();
 }
 
@@ -196,7 +209,15 @@ StatusOr<PlacementPlan> PlacementPlanner::plan(const ModelConfig& cfg,
 
     // Optional cost-based auto decision between Weighted Hetero-TP and Asymmetric PP.
     bool use_hetero_tp = opts.enable_hetero_tp;
-    if (!use_hetero_tp && opts.auto_parallel_mode && usable.size() >= 2 &&
+    const bool dual_p2p_moe_tp_ok =
+        usable.size() == 2 && (cfg.is_moe() || cfg.is_hc() || (!cfg.layer_is_gdn.empty())) &&
+        cfg.num_heads >= 2 && (cfg.num_kv_heads == 1 || cfg.num_kv_heads >= 2) &&
+        (!(!cfg.layer_is_gdn.empty()) || (cfg.gdn_num_k_heads >= 2 && (cfg.gdn_num_k_heads % 2 == 0) &&
+                            cfg.gdn_num_v_heads >= 2 && (cfg.gdn_num_v_heads % 2 == 0)));
+    if (!use_hetero_tp && opts.auto_parallel_mode && dual_p2p_moe_tp_ok &&
+        usable[0]->can_access_peer(*usable[1])) {
+        use_hetero_tp = true;
+    } else if (!use_hetero_tp && opts.auto_parallel_mode && usable.size() >= 2 &&
         cfg.num_kv_heads >= usable.size() && !cfg.is_moe()) {
         double ar_us = opts.measured_all_reduce_us;
         if (ar_us < 0.0) {
@@ -230,6 +251,88 @@ StatusOr<PlacementPlan> PlacementPlanner::plan(const ModelConfig& cfg,
         const double tp_us = static_cast<double>(cfg.num_layers) *
                              (layer_bytes / (std::max(1.0, sum_bw) * 1e3) + 2.0 * ar_us);
         use_hetero_tp = (tp_us < pp_us);
+    }
+
+    // Dual-GPU P2P Tensor Parallelism (TP=2) for MoE / Hyper-Connection / GDN / GDP / MQA models!
+    if (use_hetero_tp && dual_p2p_moe_tp_ok) {
+        auto split_2 = [](uint32_t total, uint32_t align) -> std::pair<uint32_t, uint32_t> {
+            if (total == 0) return {0u, 0u};
+            const uint32_t eff_align = (align > 1u && (total % align) == 0u && total >= 2u * align) ? align : 1u;
+            const uint32_t units = total / eff_align;
+            const uint32_t u0 = units / 2u;
+            const uint32_t u1 = units - u0;
+            return {u0 * eff_align, u1 * eff_align};
+        };
+
+        const uint32_t gqa_ratio = cfg.num_heads / std::max<uint32_t>(1u, cfg.num_kv_heads);
+        uint32_t q_cnt[2], q_off[2], kv_cnt[2], kv_off[2];
+        if (cfg.num_kv_heads >= 2u) {
+            auto [k0, k1] = split_2(cfg.num_kv_heads, 1u);
+            kv_cnt[0] = k0; kv_cnt[1] = k1;
+            kv_off[0] = 0u; kv_off[1] = k0;
+            q_cnt[0] = k0 * gqa_ratio; q_cnt[1] = k1 * gqa_ratio;
+            q_off[0] = 0u; q_off[1] = q_cnt[0];
+        } else {
+            // MQA (num_kv_heads == 1, e.g. NemoChonk): replicate the single KV head, split Q heads 50/50!
+            auto [q0, q1] = split_2(cfg.num_heads, 1u);
+            q_cnt[0] = q0; q_cnt[1] = q1;
+            q_off[0] = 0u; q_off[1] = q0;
+            kv_cnt[0] = 1u; kv_cnt[1] = 1u;
+            kv_off[0] = 0u; kv_off[1] = 0u;
+        }
+
+        auto [gk0, gk1] = split_2(cfg.gdn_num_k_heads, 1u);
+        auto [gv0, gv1] = split_2(cfg.gdn_num_v_heads, 1u);
+        uint32_t dense_ff_total = cfg.intermediate_size;
+        for (uint32_t v : cfg.layer_ffn_len) dense_ff_total = std::max(dense_ff_total, v);
+        uint32_t moe_ff_total = cfg.moe_intermediate_size;
+        for (uint32_t v : cfg.layer_moe_ffn_len) moe_ff_total = std::max(moe_ff_total, v);
+        if (moe_ff_total == 0u) moe_ff_total = dense_ff_total;
+        auto [ff0, ff1] = split_2(dense_ff_total, (dense_ff_total % 256u == 0u) ? 256u : 32u);
+        auto [mf0, mf1] = split_2(moe_ff_total, (moe_ff_total % 256u == 0u) ? 256u : 32u);
+        const uint32_t shexp_ff_total = cfg.shared_expert_intermediate_size > 0u ? cfg.shared_expert_intermediate_size : moe_ff_total;
+        auto [sf0, sf1] = split_2(shexp_ff_total,
+                                  (shexp_ff_total % 256u == 0u) ? 256u : 32u);
+        auto [v0, v1]   = split_2(cfg.vocab_size, 64u);
+
+        std::vector<TPShard> shards(2);
+        for (std::size_t s = 0; s < 2; ++s) {
+            shards[s] = TPShard{
+                .device = usable[s],
+                .kv_head_start = kv_off[s],
+                .kv_head_count = kv_cnt[s],
+                .q_head_start = q_off[s],
+                .q_head_count = q_cnt[s],
+                .ffn_start = (s == 0 ? 0u : ff0),
+                .ffn_count = (s == 0 ? ff0 : ff1),
+                .gdn_k_head_start = (s == 0 ? 0u : gk0),
+                .gdn_k_head_count = (s == 0 ? gk0 : gk1),
+                .gdn_v_head_start = (s == 0 ? 0u : gv0),
+                .gdn_v_head_count = (s == 0 ? gv0 : gv1),
+                .moe_ffn_start = (s == 0 ? 0u : mf0),
+                .moe_ffn_count = (s == 0 ? mf0 : mf1),
+                .shexp_ffn_start = (s == 0 ? 0u : sf0),
+                .shexp_ffn_count = (s == 0 ? sf0 : sf1),
+            };
+        }
+
+        for (uint32_t l = 0; l < cfg.num_layers; ++l) {
+            auto& lp = plan.layers[l];
+            lp.layer_index = l;
+            lp.attn_device = usable[0];
+            lp.ffn_device = usable[0];
+            lp.tp_shards = shards;
+        }
+        plan.embed_device = usable[0];
+        plan.lm_head_device = usable[0];
+        plan.tp_lm_head_shards = {
+            TPLmHeadShard{usable[0], 0u, v0},
+            TPLmHeadShard{usable[1], v0, v1},
+        };
+        plan.active_devices = {usable[0], usable[1]};
+        plan.cross_device_cuts = 0;
+        plan.parallel_mode = "hetero_tp";
+        return plan;
     }
 
     // Weighted Heterogeneous Tensor Parallelism (Hetero-TP) across all selected devices.
@@ -370,6 +473,28 @@ StatusOr<PlacementPlan> PlacementPlanner::plan(const ModelConfig& cfg,
         }
     }
 
+    // Zero-copy Unified-G1 Collaborative APU Prefill (e.g. Radeon 780M WMMA + Zen4 AVX-512 CPU).
+    if (opts.enable_apu_hybrid) {
+        Device* coherent_cpu = nullptr;
+        for (Device* d : candidates) {
+            if (d && d->info().kind == DeviceKind::Cpu && d->info().coherent_host_group_id != 0) {
+                coherent_cpu = d;
+                break;
+            }
+        }
+        if (coherent_cpu) {
+            for (auto& lp : plan.layers) {
+                if (lp.attn_device &&
+                    lp.attn_device != coherent_cpu &&
+                    lp.attn_device->info().unified_memory &&
+                    lp.attn_device->info().coherent_host_group_id == coherent_cpu->info().coherent_host_group_id) {
+                    lp.co_prefill_device = coherent_cpu;
+                    lp.co_prefill_cpu_frac = std::clamp(opts.apu_cpu_prefill_frac, 0.05f, 0.50f);
+                }
+            }
+        }
+    }
+
     plan.embed_device = plan.layers.empty() ? usable.front() : plan.layers.front().attn_device;
     plan.lm_head_device = plan.layers.empty() ? usable.back() : plan.layers.back().attn_device;
 
@@ -384,6 +509,7 @@ StatusOr<PlacementPlan> PlacementPlanner::plan(const ModelConfig& cfg,
         add_active(plan.layers[l].attn_device);
         add_active(plan.layers[l].ffn_device);
         add_active(plan.layers[l].prefill_gemm_device);
+        add_active(plan.layers[l].co_prefill_device);
         for (Device* ed : plan.layers[l].expert_devices) add_active(ed);
         if (l > 0 && plan.layers[l].attn_device != plan.layers[l - 1].attn_device) {
             ++plan.cross_device_cuts;
@@ -393,6 +519,8 @@ StatusOr<PlacementPlan> PlacementPlanner::plan(const ModelConfig& cfg,
 
     if (cfg.is_moe() && opts.enable_hybrid_moe && plan.active_devices.size() > 1) {
         plan.parallel_mode = "hybrid_moe";
+    } else if (!plan.layers.empty() && plan.layers.front().co_prefill_device != nullptr) {
+        plan.parallel_mode = "apu_hybrid";
     } else if (!plan.layers.empty() && plan.layers.front().prefill_gemm_device != nullptr) {
         plan.parallel_mode = "npu_hybrid";
     } else if (plan.cross_device_cuts > 0) {

@@ -75,6 +75,16 @@ Status CommGroup::all_reduce_sum(const std::vector<Buffer*>& bufs, uint32_t coun
         }
     }
 
+    // Ultra-fast hardware P2P 2-GPU path (zero host sync, zero PCIe bounce through CPU RAM!).
+    if (devices_.size() == 2u && devices_[0]->can_access_peer(*devices_[1])) {
+        Status p2p_st = devices_[0]->op_allreduce_peer_pair(*devices_[1], *bufs[0], *bufs[1], count);
+        if (p2p_st.is_ok()) {
+            ++total_collectives_;
+            total_bytes_reduced_ += total_bytes * 2u;
+            return Status::ok();
+        }
+    }
+
     // Ensure all producing devices have completed prior kernels before reading.
     for (Device* d : devices_) {
         Status st = d->synchronize();

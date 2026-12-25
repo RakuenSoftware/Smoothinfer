@@ -44,7 +44,7 @@ __device__ __forceinline__ void kv_fwht_shared(float* s_vec, uint32_t tid, uint3
 }
 
 __device__ __forceinline__ float kv_f16_to_f32(uint16_t h) {
-#if defined(__CUDA_ARCH__)
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
     return __half2float(__ushort_as_half(h));
 #else
     const uint32_t s = static_cast<uint32_t>(h & 0x8000u) << 16;
@@ -67,7 +67,7 @@ __device__ __forceinline__ float kv_f16_to_f32(uint16_t h) {
 }
 
 __device__ __forceinline__ uint16_t kv_f32_to_f16(float f) {
-#if defined(__CUDA_ARCH__)
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
     return __half_as_ushort(__float2half(f));
 #else
     const uint32_t x = __float_as_uint(f);
@@ -325,13 +325,20 @@ __global__ void k_attention_splitk(const float* __restrict__ Q, const uint32_t* 
                                    uint32_t n_kv_heads, uint32_t head_dim, uint32_t num_splits,
                                    float scale, float logit_softcap, uint32_t kv_dtype,
                                    uint32_t sliding_window = 0u,
-                                   const uint32_t* __restrict__ d_pos = nullptr) {
+                                   const uint32_t* __restrict__ d_pos = nullptr,
+                                   uint32_t seq_kv_cap = 0u,
+                                   uint32_t causal_flag = 1u) {
     const uint32_t h  = blockIdx.x;
     const uint32_t sp = blockIdx.y;
+    const uint32_t t  = blockIdx.z;
     if (h >= n_heads || sp >= num_splits) return;
 
     if (d_pos != nullptr) {
-        max_kv = (*d_pos) + 1u;
+        max_kv = (*d_pos) + 1u + t;
+        min_kv = (sliding_window > 0u && max_kv > sliding_window) ? (max_kv - sliding_window) : 0u;
+    } else if (t > 0u && causal_flag != 0u) {
+        max_kv += t;
+        if (seq_kv_cap > 0u && max_kv > seq_kv_cap) max_kv = seq_kv_cap;
         min_kv = (sliding_window > 0u && max_kv > sliding_window) ? (max_kv - sliding_window) : 0u;
     }
 
@@ -340,7 +347,7 @@ __global__ void k_attention_splitk(const float* __restrict__ Q, const uint32_t* 
 
     const uint32_t tid = threadIdx.x;
     const uint32_t kv_h = h / (n_heads / n_kv_heads);
-    const uint32_t q_base = h * head_dim;
+    const uint32_t q_base = (t * n_heads + h) * head_dim;
 
     const uint32_t span = (max_kv > min_kv) ? (max_kv - min_kv) : 0u;
     const uint32_t chunk = (span + num_splits - 1u) / num_splits;
@@ -442,7 +449,7 @@ __global__ void k_attention_splitk(const float* __restrict__ Q, const uint32_t* 
         }
     }
 
-    const uint32_t slot = h * num_splits + sp;
+    const uint32_t slot = (t * n_heads + h) * num_splits + sp;
     if (tid == 0) {
         PartialML[slot * 2u + 0u] = m_run;
         PartialML[slot * 2u + 1u] = l_run;
@@ -462,13 +469,15 @@ __global__ void k_attention_reduce(const float* __restrict__ PartialO,
                                    uint32_t n_heads, uint32_t head_dim,
                                    uint32_t num_splits, uint32_t kv_dtype) {
     const uint32_t h = blockIdx.x;
+    const uint32_t t = blockIdx.y;
     if (h >= n_heads) return;
     __shared__ float s_vec[512];
     const uint32_t tid = threadIdx.x;
+    const uint32_t row_h = t * n_heads + h;
 
     float m_global = -3.402823466e+38f;
     for (uint32_t sp = 0; sp < num_splits; ++sp) {
-        const uint32_t slot = h * num_splits + sp;
+        const uint32_t slot = row_h * num_splits + sp;
         if (PartialML[slot * 2u + 1u] > 0.0f) {
             m_global = fmaxf(m_global, PartialML[slot * 2u + 0u]);
         }
@@ -480,7 +489,7 @@ __global__ void k_attention_reduce(const float* __restrict__ PartialO,
     for (uint32_t s = 0; s < 8u; ++s) o_acc[s] = 0.0f;
 
     for (uint32_t sp = 0; sp < num_splits; ++sp) {
-        const uint32_t slot = h * num_splits + sp;
+        const uint32_t slot = row_h * num_splits + sp;
         const float ms = PartialML[slot * 2u + 0u];
         const float ls = PartialML[slot * 2u + 1u];
         if (ls > 0.0f) {
@@ -496,7 +505,7 @@ __global__ void k_attention_reduce(const float* __restrict__ PartialO,
     }
 
     const float inv_l = l_global > 0.0f ? (1.0f / l_global) : 0.0f;
-    const uint32_t o_base = h * head_dim;
+    const uint32_t o_base = row_h * head_dim;
     if ((kv_dtype == 3u || kv_dtype == 4u) && kv_is_pow2(head_dim)) {
         for (uint32_t s = 0; s < 8u; ++s) {
             const uint32_t d = tid + s * 64u;
@@ -1277,6 +1286,262 @@ k_attention_prefill_wmma(const float* __restrict__ Q, const uint32_t* __restrict
             const uint32_t dc = wx * kHalfD + nt * 8u + (tid4 << 1u);
             o_dst1[dc + 0u] = o_acc[nt][2] * inv_l1;
             o_dst1[dc + 1u] = o_acc[nt][3] * inv_l1;
+        }
+    }
+#elif defined(__HIP_DEVICE_COMPILE__) && \
+    (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+     defined(__gfx1150__) || defined(__gfx1151__))
+    // RDNA3 Wave32 Hardware WMMA FlashAttention-2 (Br=32 x Bc=32, 128 threads = 4 Wave32s).
+    // Exact gfx1100 WMMA layout:
+    //   A: lane l holds row (l & 15), k = 0..15 (lanes 16..31 replicate)
+    //   B: lane l holds col (l & 15), k = 0..15 (lanes 16..31 replicate)
+    //   D: lane l, elem e (0..7) -> D[2*e + (l >> 4)][l & 15]
+    using v16hf = __fp16 __attribute__((ext_vector_type(16)));
+    using v8f   = float  __attribute__((ext_vector_type(8)));
+
+    constexpr uint32_t kLdm    = HD + 8u;
+    constexpr uint32_t kHalfD  = HD >> 1u;
+    constexpr uint32_t kNTiles = kHalfD >> 4u;  // 16-col tiles per warp for O (2/4/8 for HD=64/128/256)
+
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t warp = tid >> 5u;            // 0..3
+    const uint32_t lane = tid & 31u;            // 0..31
+    const uint32_t r16  = lane & 15u;           // 0..15
+    const uint32_t half_w = lane >> 4u;         // 0..1
+    const uint32_t wy   = warp >> 1u;           // 0..1 -> 16 Q rows
+    const uint32_t wx   = warp & 1u;            // 0..1 -> 16 K cols / HD/2 V cols
+
+    const uint32_t q0 = blockIdx.x * 32u;
+    const uint32_t h  = blockIdx.y;
+    if (q0 >= seq_q || h >= n_heads) return;
+
+    const uint32_t kv_h    = h / (n_heads / n_kv_heads);
+    const uint32_t h_words = kv_head_words_dev(kv_dtype, HD);
+
+    __shared__ alignas(16) __fp16 s_Q[32][kLdm];
+    __shared__ alignas(16) __fp16 s_KV[32][kLdm];
+    __shared__ alignas(16) float  s_S[32][36];
+    __shared__ alignas(16) __fp16 s_P[32][40];
+    __shared__ float s_m[32];
+    __shared__ float s_l[32];
+    __shared__ float s_alpha[32];
+
+    auto pack_f16_pair = [](float a, float b) -> uint32_t {
+        using v2hf = __fp16 __attribute__((ext_vector_type(2)));
+        union { v2hf h; uint32_t u; } q;
+        q.h = __builtin_amdgcn_cvt_pkrtz(a, b);
+        return q.u;
+    };
+
+    // 1. Load Q[q0..q0+31, 0..HD-1] -> s_Q[32][kLdm]
+    {
+        constexpr uint32_t kPairs = 32u * (HD >> 1u);
+        for (uint32_t idx = tid; idx < kPairs; idx += 128u) {
+            const uint32_t r = idx / (HD >> 1u);
+            const uint32_t d = (idx % (HD >> 1u)) << 1u;
+            const uint32_t tq = q0 + r;
+            uint32_t pk = 0u;
+            if (tq < seq_q) {
+                const float* qp = Q + (static_cast<std::size_t>(tq) * n_heads + h) * HD + d;
+                pk = pack_f16_pair(qp[0], qp[1]);
+            }
+            *reinterpret_cast<uint32_t*>(&s_Q[r][d]) = pk;
+        }
+    }
+    if (tid < 32u) {
+        s_m[tid] = -3.402823466e+38f;
+        s_l[tid] = 0.0f;
+    }
+    __syncthreads();
+
+    v8f o_acc[kNTiles];
+    #pragma unroll
+    for (uint32_t nt = 0u; nt < kNTiles; ++nt) {
+        o_acc[nt] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    }
+
+    const uint32_t q_last    = min(seq_q - 1u, q0 + 31u);
+    const uint32_t wg_max_kv = causal ? min(seq_kv, pos_offset + q_last + 1u) : seq_kv;
+    const uint32_t q0_max    = causal ? min(seq_kv, pos_offset + q0 + 1u) : seq_kv;
+    const uint32_t wg_min_kv = (sliding_window > 0u && q0_max > sliding_window) ? (q0_max - sliding_window) : 0u;
+
+    auto load_kv_tile = [&](const uint32_t* Src, uint32_t t0, uint32_t tile_n) {
+        if (kv_dtype == 2u) {
+            constexpr uint32_t kWordsPerRow = HD >> 2u;
+            const uint32_t total_w = tile_n * kWordsPerRow;
+            for (uint32_t idx = tid; idx < total_w; idx += 128u) {
+                const uint32_t kt = idx / kWordsPerRow;
+                const uint32_t w  = idx % kWordsPerRow;
+                const uint32_t kv_base_w = ((t0 + kt) * n_kv_heads + kv_h) * h_words;
+                const float sc = __uint_as_float(Src[kv_base_w]);
+                const uint32_t pk = Src[kv_base_w + 1u + w];
+                const float v0 = static_cast<float>(static_cast<int8_t>(pk & 0xFFu)) * sc;
+                const float v1 = static_cast<float>(static_cast<int8_t>((pk >> 8u) & 0xFFu)) * sc;
+                const float v2 = static_cast<float>(static_cast<int8_t>((pk >> 16u) & 0xFFu)) * sc;
+                const float v3 = static_cast<float>(static_cast<int8_t>(pk >> 24u)) * sc;
+                *reinterpret_cast<uint32_t*>(&s_KV[kt][(w << 2u) + 0u]) = pack_f16_pair(v0, v1);
+                *reinterpret_cast<uint32_t*>(&s_KV[kt][(w << 2u) + 2u]) = pack_f16_pair(v2, v3);
+            }
+        } else if (kv_dtype == 0u) {
+            constexpr uint32_t kPairsPerRow = HD >> 1u;
+            const uint32_t total_p = tile_n * kPairsPerRow;
+            for (uint32_t idx = tid; idx < total_p; idx += 128u) {
+                const uint32_t kt = idx / kPairsPerRow;
+                const uint32_t p  = idx % kPairsPerRow;
+                const uint32_t kv_base_w = ((t0 + kt) * n_kv_heads + kv_h) * h_words;
+                const float v0 = __uint_as_float(Src[kv_base_w + (p << 1u)]);
+                const float v1 = __uint_as_float(Src[kv_base_w + (p << 1u) + 1u]);
+                *reinterpret_cast<uint32_t*>(&s_KV[kt][p << 1u]) = pack_f16_pair(v0, v1);
+            }
+        } else if (kv_dtype == 1u) {
+            constexpr uint32_t kPairsPerRow = HD >> 1u;
+            const uint32_t total_p = tile_n * kPairsPerRow;
+            for (uint32_t idx = tid; idx < total_p; idx += 128u) {
+                const uint32_t kt = idx / kPairsPerRow;
+                const uint32_t p  = idx % kPairsPerRow;
+                const uint32_t kv_base_w = ((t0 + kt) * n_kv_heads + kv_h) * h_words;
+                *reinterpret_cast<uint32_t*>(&s_KV[kt][p << 1u]) = Src[kv_base_w + p];
+            }
+        } else {
+            const uint32_t total_e = tile_n * HD;
+            for (uint32_t idx = tid; idx < total_e; idx += 128u) {
+                const uint32_t kt = idx / HD;
+                const uint32_t d  = idx % HD;
+                const uint32_t kv_base_w = ((t0 + kt) * n_kv_heads + kv_h) * h_words;
+                const float sc = __uint_as_float(Src[kv_base_w]);
+                s_KV[kt][d] = static_cast<__fp16>(kv_load_elem(Src, kv_base_w, d, HD, kv_dtype, sc));
+            }
+        }
+        if (tile_n < 32u) {
+            constexpr uint32_t kPairsPerRow = HD >> 1u;
+            const uint32_t pad_p = (32u - tile_n) * kPairsPerRow;
+            for (uint32_t idx = tid; idx < pad_p; idx += 128u) {
+                const uint32_t kt = tile_n + (idx / kPairsPerRow);
+                const uint32_t p  = idx % kPairsPerRow;
+                *reinterpret_cast<uint32_t*>(&s_KV[kt][p << 1u]) = 0u;
+            }
+        }
+    };
+
+    const uint32_t q_row = wy * 16u + r16;
+    const uint32_t k_row = wx * 16u + r16;
+
+    for (uint32_t t0 = wg_min_kv; t0 < wg_max_kv; t0 += 32u) {
+        const uint32_t tile_n = min(32u, wg_max_kv - t0);
+
+        // 2. Load K tile into s_KV[32][kLdm]
+        load_kv_tile(K, t0, tile_n);
+        __syncthreads();
+
+        // 3. RDNA3 WMMA S[32][32] = Q[32][HD] @ K[32][HD]^T (1 single 16x16x16 WMMA per kk step!)
+        v8f s_acc = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        #pragma unroll
+        for (uint32_t kk = 0u; kk < HD; kk += 16u) {
+            union { uint4 v[2]; v16hf f; } aq, bk;
+            const uint4* qp = reinterpret_cast<const uint4*>(&s_Q[q_row][kk]);
+            const uint4* kp = reinterpret_cast<const uint4*>(&s_KV[k_row][kk]);
+            aq.v[0] = qp[0]; aq.v[1] = qp[1];
+            bk.v[0] = kp[0]; bk.v[1] = kp[1];
+            s_acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(aq.f, bk.f, s_acc);
+        }
+        #pragma unroll
+        for (uint32_t e = 0u; e < 8u; ++e) {
+            s_S[wy * 16u + 2u * e + half_w][wx * 16u + r16] = s_acc[e];
+        }
+        __syncthreads();
+
+        // 4. Online Softmax over s_S[32][32]
+        #pragma unroll
+        for (uint32_t i = 0u; i < 8u; ++i) {
+            const uint32_t r  = warp * 8u + i;
+            const uint32_t tq = q0 + r;
+            const uint32_t tk = t0 + lane;
+            const uint32_t my_max = causal ? min(seq_kv, pos_offset + tq + 1u) : seq_kv;
+            const uint32_t my_min = (sliding_window > 0u && my_max > sliding_window) ? (my_max - sliding_window) : 0u;
+            const bool active = (tq < seq_q) && (lane < tile_n) && (tk >= my_min) && (tk < my_max);
+
+            float score = -3.402823466e+38f;
+            if (active) {
+                score = s_S[r][lane] * scale;
+                if (logit_softcap > 0.0f) score = logit_softcap * tanhf(score / logit_softcap);
+            }
+            float rmax = score;
+            rmax = fmaxf(rmax, __shfl_xor(rmax, 16, 32));
+            rmax = fmaxf(rmax, __shfl_xor(rmax, 8, 32));
+            rmax = fmaxf(rmax, __shfl_xor(rmax, 4, 32));
+            rmax = fmaxf(rmax, __shfl_xor(rmax, 2, 32));
+            rmax = fmaxf(rmax, __shfl_xor(rmax, 1, 32));
+
+            if (rmax > -1.0e30f) {
+                const float m_old = s_m[r];
+                const float m_new = fmaxf(m_old, rmax);
+                const float alpha = (m_old > -1.0e30f) ? expf(m_old - m_new) : 0.0f;
+                const float p = active ? expf(score - m_new) : 0.0f;
+                float rsum = p;
+                rsum += __shfl_xor(rsum, 16, 32);
+                rsum += __shfl_xor(rsum, 8, 32);
+                rsum += __shfl_xor(rsum, 4, 32);
+                rsum += __shfl_xor(rsum, 2, 32);
+                rsum += __shfl_xor(rsum, 1, 32);
+                s_P[r][lane] = static_cast<__fp16>(p);
+                if (lane == 0u) {
+                    s_m[r]     = m_new;
+                    s_l[r]     = s_l[r] * alpha + rsum;
+                    s_alpha[r] = alpha;
+                }
+            } else {
+                s_P[r][lane] = static_cast<__fp16>(0.0f);
+                if (lane == 0u) s_alpha[r] = 1.0f;
+            }
+        }
+        __syncthreads();
+
+        // 5. Rescale O_acc in registers + load V tile into s_KV[32][kLdm]
+        #pragma unroll
+        for (uint32_t e = 0u; e < 8u; ++e) {
+            const float a_sc = s_alpha[wy * 16u + 2u * e + half_w];
+            #pragma unroll
+            for (uint32_t nt = 0u; nt < kNTiles; ++nt) {
+                o_acc[nt][e] *= a_sc;
+            }
+        }
+        load_kv_tile(V, t0, tile_n);
+        __syncthreads();
+
+        // 6. RDNA3 WMMA O[32][HD] += P[32][32] @ V[32][HD]
+        #pragma unroll
+        for (uint32_t kk = 0u; kk < 32u; kk += 16u) {
+            union { uint4 v[2]; v16hf f; } ap;
+            const uint4* pp = reinterpret_cast<const uint4*>(&s_P[q_row][kk]);
+            ap.v[0] = pp[0]; ap.v[1] = pp[1];
+
+            #pragma unroll
+            for (uint32_t nt = 0u; nt < kNTiles; ++nt) {
+                const uint32_t d_col = wx * kHalfD + nt * 16u + r16;
+                v16hf bv;
+                #pragma unroll
+                for (uint32_t j = 0u; j < 16u; ++j) {
+                    bv[j] = s_KV[kk + j][d_col];
+                }
+                o_acc[nt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(ap.f, bv, o_acc[nt]);
+            }
+        }
+        __syncthreads();
+    }
+
+    // 7. Normalize O_acc by s_l[r] and write directly to global O!
+    #pragma unroll
+    for (uint32_t e = 0u; e < 8u; ++e) {
+        const uint32_t r  = wy * 16u + 2u * e + half_w;
+        const uint32_t tq = q0 + r;
+        if (tq < seq_q) {
+            const float inv_l = (s_l[r] > 0.0f) ? (1.0f / s_l[r]) : 0.0f;
+            float* o_dst = O + (static_cast<std::size_t>(tq) * n_heads + h) * HD;
+            #pragma unroll
+            for (uint32_t nt = 0u; nt < kNTiles; ++nt) {
+                const uint32_t d_col = wx * kHalfD + nt * 16u + r16;
+                o_dst[d_col] = o_acc[nt][e] * inv_l;
+            }
         }
     }
 #else

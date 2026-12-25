@@ -65,12 +65,16 @@ Status TransferEngine::copy(Device& src_dev, const Buffer& src, std::size_t src_
         return Status::ok();
     }
 
-    // One side is host-mapped: single direct copy.
+    // One side is host-mapped: single direct copy (ordered after producer/consumer streams).
     if (src.host_ptr()) {
+        Status st = src_dev.synchronize();
+        if (!st) return st;
         return dst_dev.copy_to_device(
             dst, dst_offset, static_cast<const uint8_t*>(src.host_ptr()) + src_offset, bytes);
     }
     if (dst.host_ptr()) {
+        Status st = dst_dev.synchronize();
+        if (!st) return st;
         return src_dev.copy_from_device(
             static_cast<uint8_t*>(dst.host_ptr()) + dst_offset, src, src_offset, bytes);
     }

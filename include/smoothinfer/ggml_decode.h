@@ -126,7 +126,7 @@ RAD_GG_HD bool rad_ggml_uses_q8_1(int ty) {
 
 /* Portable exact IEEE-754 half -> float (1-cycle hardware cvt on CUDA, bit-exact fallback elsewhere). */
 RAD_GG_HD float rad_ggml_f16_to_f32(uint16_t h) {
-#if defined(__CUDA_ARCH__)
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
     return __half2float(__ushort_as_half(h));
 #else
     const uint32_t s = (uint32_t)(h & 0x8000u) << 16;
@@ -149,11 +149,21 @@ RAD_GG_HD float rad_ggml_f16_to_f32(uint16_t h) {
 }
 
 RAD_GG_HD uint16_t rad_ggml_ld_u16(const uint8_t* p) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    uint16_t v;
+    memcpy(&v, p, sizeof(v));
+    return v;
+#else
     return (uint16_t)((uint32_t)p[0] | ((uint32_t)p[1] << 8));
+#endif
 }
 
 RAD_GG_HD uint32_t rad_ggml_ld_u32(const uint8_t* p) {
-#if defined(__CUDA_ARCH__)
+#if defined(__HIP_DEVICE_COMPILE__)
+    uint32_t v;
+    memcpy(&v, p, sizeof(v));
+    return v;
+#elif defined(__CUDA_ARCH__)
     if (((uintptr_t)p & 3u) == 0u) return *reinterpret_cast<const uint32_t*>(p);
 #endif
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) |

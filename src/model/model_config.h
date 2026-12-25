@@ -182,7 +182,7 @@ struct ModelArchive {
     TokenizerSpec tokenizer{};
     std::unordered_map<std::string, WeightTensor> tensors;
     std::vector<MmapFile> mapped_files;
-    std::vector<std::vector<uint8_t>> owned_buffers;  // Unpacked AWQ/GPTQ/FP8 weights
+    std::vector<std::shared_ptr<std::vector<uint8_t>>> owned_buffers;  // Unpacked AWQ/GPTQ/FP8/MXFP4 weights
 
     const WeightTensor* find_tensor(const std::string& name) const noexcept {
         auto it = tensors.find(name);

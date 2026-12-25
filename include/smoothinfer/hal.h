@@ -130,6 +130,7 @@ struct GemmParams {
     float beta = 0.0f;
     DType dtype = DType::F32;     // Activation & output dtype (F32)
     DType b_dtype = DType::F32;   // Weight matrix B dtype (F32/F16/BF16/Q8_0/Q4_0/Q4_K/Q6_K)
+    bool reuse_a_preq = false;    // Caller guarantees A unchanged since preceding op_gemm on stream
 };
 
 // Out[t, d] = Table[token_ids[t], d] * scale
@@ -159,6 +160,8 @@ struct RmsNormParams {
     uint32_t cols = 0;
     float eps = 1e-5f;
     bool add_one = false;  // Gemma-style (1 + weight) RMSNorm
+    uint32_t slice_offset = 0; // Optional contiguous output slice offset (0 = full row)
+    uint32_t slice_cols = 0;   // Optional output slice width (0 = full cols)
 };
 
 // Rotary positional embedding over X[tokens, n_heads, head_dim] -> Y[tokens, n_heads, head_dim]
@@ -229,6 +232,9 @@ struct KvStoreParams {
 // Y[i] = A[i] + B[i]
 struct AddParams {
     uint32_t count = 0;
+    uint32_t dst_stride = 0;
+    uint32_t src_stride = 0;
+    uint32_t dst_col_off = 0;
 };
 
 // Hyper-Connection (HC) multi-stream residual ops (Qwen4-Exp).
@@ -314,6 +320,23 @@ struct MoeFusedParams {
     // When true, router_logits holds preselected int32_t top_ids[M * top_k] (with -1 = skip)
     // and router_bias holds preselected float top_weights[M * top_k] (used by GPU Hot-Expert Cache).
     bool preselected_topk = false;
+    // When true, negative entries in expert_slot_map are skipped by GPU (dispatched to async CPU tail!).
+    bool skip_neg_slots = false;
+    // When true, MXFP4 VRAM experts use 2-plane split layout ([N*(K/2) E2M1] + [N*(K/32) E8M0]) for uint4 loads!
+    bool split_mxfp4 = false;
+};
+
+// Zero-Sync GPU-Driven CPU Tail Mailbox Slot (allocated in GPU-mapped HostPinned memory on rank 0).
+struct alignas(64) CpuTailLayerSlot {
+    uint32_t req_seq;
+    uint32_t done_seq;
+    uint32_t seq_q;
+    uint32_t n_miss;
+    uint32_t miss_tok[64];
+    uint32_t miss_eid[64];
+    float    miss_w[64];
+    float    lat_in[8 * 1024];
+    float    lat_out[8 * 1024];
 };
 
 class Device {
@@ -342,6 +365,11 @@ public:
     }
     virtual Status copy_from_device(void* dst, const Buffer& src, std::size_t src_offset,
                                     std::size_t bytes) = 0;
+    virtual Status copy_from_device_async(Stream& stream, void* dst, const Buffer& src,
+                                          std::size_t src_offset, std::size_t bytes) {
+        (void)stream;
+        return copy_from_device(dst, src, src_offset, bytes);
+    }
 
     // Optional asynchronous device-to-device copy on the same Device (recorded on stream).
     virtual Status copy_buffer(Stream& stream, const Buffer& src, std::size_t src_offset,
@@ -361,6 +389,26 @@ public:
                                   std::size_t bytes) {
         (void)dst; (void)dst_offset; (void)src; (void)src_offset; (void)bytes;
         return Status::unimplemented(info().id + " does not implement P2P peer copy");
+    }
+
+    // Optional hardware P2P in-place sum allreduce across a 2-GPU peer pair (buf0 on *this, buf1 on peer).
+    // Synchronizes via on-GPU events and writes buf0[i] = buf1[i] = buf0[i] + buf1[i] with zero host staging!
+    virtual Status op_allreduce_peer_pair(Device& peer, Buffer& buf0, Buffer& buf1, uint32_t count) {
+        (void)peer; (void)buf0; (void)buf1; (void)count;
+        return Status::unimplemented(info().id + " does not implement direct P2P allreduce");
+    }
+    // Fused 2-GPU P2P BF16 AllReduce + NemoChonk Static Hyper-Connection Write (eliminates 80 launches/step!).
+    virtual Status op_allreduce_static_hc_write_peer_pair(
+        Device& peer,
+        Buffer& y0, Buffer& y1,
+        Buffer& h0, Buffer& h1,
+        const Buffer& mix0, const Buffer& mix1,
+        const Buffer& w0, const Buffer& w1,
+        uint32_t tokens, uint32_t hidden_dim, uint32_t hc_count) {
+        (void)peer; (void)y0; (void)y1; (void)h0; (void)h1;
+        (void)mix0; (void)mix1; (void)w0; (void)w1;
+        (void)tokens; (void)hidden_dim; (void)hc_count;
+        return Status::unimplemented(info().id + ": op_allreduce_static_hc_write_peer_pair not implemented");
     }
 
     virtual Stream& default_stream() noexcept = 0;
@@ -536,10 +584,12 @@ public:
                                const Buffer& conv_w, const Buffer* a_log,
                                const Buffer* dt_bias, const Buffer* norm_w,
                                Buffer& conv_state, Buffer& ssm_state,
-                               Buffer& out, const GdnGpuParams& p) {
+                               Buffer& out, const GdnGpuParams& p,
+                               Buffer* snap_conv = nullptr, Buffer* snap_ssm = nullptr) {
         (void)stream; (void)qkvz; (void)z_sep; (void)ba; (void)alpha_sep;
         (void)conv_w; (void)a_log; (void)dt_bias; (void)norm_w;
         (void)conv_state; (void)ssm_state; (void)out; (void)p;
+        (void)snap_conv; (void)snap_ssm;
         return Status::unimplemented(info().id + ": op_gdn_step not implemented");
     }
     virtual Status op_ple_gate_conv_add(Stream& stream,
@@ -561,11 +611,25 @@ public:
                                     const Buffer* shexp_up = nullptr,
                                     const Buffer* shexp_down = nullptr,
                                     const Buffer* shexp_gate_inp = nullptr,
-                                    const Buffer* router_bias = nullptr) {
+                                    const Buffer* router_bias = nullptr,
+                                    const Buffer* expert_slot_map = nullptr,
+                                    const Buffer* host_up_exps = nullptr,
+                                    const Buffer* host_down_exps = nullptr,
+                                    void* cputail_slot_dev = nullptr,
+                                    uint32_t* cputail_dseq = nullptr,
+                                    uint32_t* cputail_hits = nullptr) {
         (void)stream; (void)x; (void)router_logits; (void)gate_exps;
         (void)up_exps; (void)down_exps; (void)out; (void)p;
-        (void)shexp_gate; (void)shexp_up; (void)shexp_down; (void)shexp_gate_inp; (void)router_bias;
+        (void)shexp_gate; (void)shexp_up; (void)shexp_down; (void)shexp_gate_inp;
+        (void)router_bias; (void)expert_slot_map;
+        (void)host_up_exps; (void)host_down_exps;
+        (void)cputail_slot_dev; (void)cputail_dseq; (void)cputail_hits;
         return Status::unimplemented(info().id + ": op_moe_fused_ffn not implemented");
+    }
+    virtual Status op_cputail_merge_add(Stream& stream, void* cputail_slot_dev,
+                                        uint32_t* cputail_dseq, Buffer& out, uint32_t count) {
+        (void)stream; (void)cputail_slot_dev; (void)cputail_dseq; (void)out; (void)count;
+        return Status::unimplemented(info().id + ": op_cputail_merge_add not implemented");
     }
 
     // Optional NemoChonk static multi-stream Hyper-Connection read/write & soft-clamped ReLU^2.
@@ -587,25 +651,72 @@ public:
         return Status::unimplemented(info().id + ": op_relu_clamp_sqr not implemented");
     }
 
-    // Optional single-token (M==1) CUDA/HIP Graph capture & replay to eliminate host launch overhead.
+    // Optional multi-slot CUDA/HIP Graph capture & replay (slot 0 = trunk, slots 1..3 = MTP draft).
     virtual bool supports_decode_graph() const noexcept { return false; }
-    virtual Status begin_decode_graph_capture(uint32_t pos_offset) {
-        (void)pos_offset;
+    virtual Status begin_decode_graph_capture(uint32_t pos_offset, uint32_t slot = 0u) {
+        (void)pos_offset; (void)slot;
         return Status::unimplemented(info().id + ": decode graph capture not supported");
     }
-    virtual Status end_decode_graph_capture() {
+    virtual Status end_decode_graph_capture(uint32_t slot = 0u) {
+        (void)slot;
         return Status::unimplemented(info().id + ": decode graph capture not supported");
     }
-    virtual Status launch_decode_graph(uint32_t pos_offset) {
-        (void)pos_offset;
+    virtual Status launch_decode_graph(uint32_t pos_offset, uint32_t slot = 0u) {
+        (void)pos_offset; (void)slot;
         return Status::unimplemented(info().id + ": decode graph launch not supported");
     }
-    virtual void invalidate_decode_graph() noexcept {}
+    virtual void invalidate_decode_graph(uint32_t slot = 0xFFFFFFFFu) noexcept { (void)slot; }
 
     // Optional on-device F32 argmax (returns winning index via 4-byte D2H instead of 1MB logits copy!).
     virtual StatusOr<int32_t> op_argmax(Stream& stream, const Buffer& x, uint32_t count) {
         (void)stream; (void)x; (void)count;
         return Status::unimplemented(info().id + ": op_argmax not implemented");
+    }
+    // Optional graph-capturable batched F32 argmax over [rows, cols] -> out_ids[rows], out_vals[rows].
+    virtual Status op_argmax_batch_launch(Stream& stream, const Buffer& x, uint32_t rows, uint32_t cols) {
+        (void)stream; (void)x; (void)rows; (void)cols;
+        return Status::unimplemented(info().id + ": op_argmax_batch not implemented");
+    }
+    virtual Status op_argmax_batch_read(Stream& stream, uint32_t rows, int32_t* out_ids, float* out_vals) {
+        (void)stream; (void)rows; (void)out_ids; (void)out_vals;
+        return Status::unimplemented(info().id + ": op_argmax_batch not implemented");
+    }
+
+    // Quantizes an on-device weight matrix [N, K] into compact 2-bit asymmetric group-64 format
+    // (U2G64: [N*(K/4) bytes packed codes] + [N*(K/64)*4 bytes half2(scale, min)]) for MTP draft lm_head.
+    virtual Status op_quantize_u2g64(Stream& stream, const Buffer& src, Buffer& dst,
+                                     uint32_t N, uint32_t K, DType src_dtype) {
+        (void)stream; (void)src; (void)dst; (void)N; (void)K; (void)src_dtype;
+        return Status::unimplemented(info().id + ": op_quantize_u2g64 not implemented");
+    }
+    // Ultra-fast M=1 GEMV against U2G64 quantized weights: C[N] = A[K] @ B_u2g64[N, K]^T.
+    virtual Status op_gemv_u2g64_m1(Stream& stream, const Buffer& a, const Buffer& b_u2g64, Buffer& c,
+                                    uint32_t N, uint32_t K) {
+        (void)stream; (void)a; (void)b_u2g64; (void)c; (void)N; (void)K;
+        return Status::unimplemented(info().id + ": op_gemv_u2g64_m1 not implemented");
+    }
+    // Fused U2G64 M=1 coarse scan + Top-16 EXACT full-precision rerank -> populates argmax_batch[0].
+    virtual Status op_gemv_u2g64_rerank_argmax_launch(Stream& stream, const Buffer& a,
+                                                      const Buffer& b_u2g64, const Buffer& b_full,
+                                                      DType full_dtype, Buffer& logits_scratch,
+                                                      uint32_t N, uint32_t K) {
+        (void)stream; (void)a; (void)b_u2g64; (void)b_full; (void)full_dtype; (void)logits_scratch;
+        (void)N; (void)K;
+        return Status::unimplemented(info().id + ": op_gemv_u2g64_rerank_argmax_launch not implemented");
+    }
+    // 4-bit asymmetric group-64 (U4G64: 4.5 bits/w) quantize & rerank-argmax for zero-loss Qwen4 drafting!
+    virtual Status op_quantize_u4g64(Stream& stream, const Buffer& src, Buffer& dst,
+                                     uint32_t N, uint32_t K, DType src_dtype) {
+        (void)stream; (void)src; (void)dst; (void)N; (void)K; (void)src_dtype;
+        return Status::unimplemented(info().id + ": op_quantize_u4g64 not implemented");
+    }
+    virtual Status op_gemv_u4g64_rerank_argmax_launch(Stream& stream, const Buffer& a,
+                                                      const Buffer& b_u4g64, const Buffer& b_full,
+                                                      DType full_dtype, Buffer& logits_scratch,
+                                                      uint32_t N, uint32_t K) {
+        (void)stream; (void)a; (void)b_u4g64; (void)b_full; (void)full_dtype; (void)logits_scratch;
+        (void)N; (void)K;
+        return Status::unimplemented(info().id + ": op_gemv_u4g64_rerank_argmax_launch not implemented");
     }
 };
 

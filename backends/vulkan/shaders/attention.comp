@@ -1,12 +1,16 @@
 #version 450
-layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+// Wave32 FlashDecoding / single-query attention:
+// - Uses 1 Wave32 (32 threads) + subgroupAdd() -> ZERO workgroup barriers in the KV loop!
+// - Unrolled head_dim==128 fast path + F32/F16 direct load paths.
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) readonly buffer BufQ { float Q[]; };
 layout(set = 0, binding = 1) readonly buffer BufK { uint K[]; };
 layout(set = 0, binding = 2) readonly buffer BufV { uint V[]; };
 layout(set = 0, binding = 3) writeonly buffer BufO { float O[]; };
 
-// kv_dtype: 0=F32, 1=F16, 2=I8 (scale+i8), 3=I4R (FWHT rotated scale+u4-7.5)
+// kv_dtype: 0=F32, 1=F16, 2=I8 (scale+i8), 3=I4R (FWHT rotated), 4=I6R, 5=NVFP4
 layout(push_constant) uniform Push {
     uint seq_q;
     uint seq_kv;
@@ -28,22 +32,17 @@ const uint kSigns[16] = uint[16](
     0xe432d987u, 0x7b6510acu, 0x0c9fa374u, 0xd8534be1u
 );
 
-shared float s_dot[64];
+shared float s_dot[32];
 shared float s_vec[512];
 
-bool sign_bit(uint d) {
-    return ((kSigns[(d >> 5u) & 15u] >> (d & 31u)) & 1u) != 0u;
-}
-
-bool is_pow2(uint n) {
-    return n >= 2u && (n & (n - 1u)) == 0u;
-}
+bool sign_bit(uint d) { return ((kSigns[(d >> 5u) & 15u] >> (d & 31u)) & 1u) != 0u; }
+bool is_pow2(uint n) { return n >= 2u && (n & (n - 1u)) == 0u; }
 
 void fwht_shared(uint tid, uint n) {
     for (uint stride = 1u; stride < n; stride <<= 1u) {
         barrier();
         uint pairs = n >> 1u;
-        for (uint p = tid; p < pairs; p += 64u) {
+        for (uint p = tid; p < pairs; p += 32u) {
             uint block = p / stride;
             uint j = p % stride;
             uint i0 = block * (stride << 1u) + j;
@@ -141,6 +140,19 @@ float load_v_elem(uint base_w, uint d, float sc) {
     return (float(nib | (hi2 << 4u)) - 31.5) * sc;
 }
 
+float reduce32(uint tid, float v) {
+    if (gl_SubgroupSize == 32u) return subgroupAdd(v);
+    s_dot[tid] = v;
+    barrier();
+    for (uint stride = 16u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) s_dot[tid] += s_dot[tid + stride];
+        barrier();
+    }
+    float r = s_dot[0];
+    barrier();
+    return r;
+}
+
 void main() {
     uint work_idx = gl_WorkGroupID.x;
     uint total_work = pc.seq_q * pc.n_heads;
@@ -152,105 +164,175 @@ void main() {
     uint gqa_ratio = pc.n_heads / pc.n_kv_heads;
     uint kv_h = h / gqa_ratio;
 
-    uint q_base = (tq * pc.n_heads + h) * pc.head_dim;
+    uint hd = pc.head_dim;
+    uint q_base = (tq * pc.n_heads + h) * hd;
 
-    uint max_kv = pc.seq_kv;
-    if (pc.causal != 0u) {
-        max_kv = min(pc.seq_kv, pc.pos_offset + tq + 1u);
-    }
+    uint max_kv = (pc.causal != 0u) ? min(pc.seq_kv, pc.pos_offset + tq + 1u) : pc.seq_kv;
     uint min_kv = (pc.sliding_window > 0u && max_kv > pc.sliding_window)
-                      ? (max_kv - pc.sliding_window)
-                      : 0u;
+                      ? (max_kv - pc.sliding_window) : 0u;
 
-    float q_reg[8];
-    float o_acc[8];
-    if ((pc.kv_dtype == 3u || pc.kv_dtype == 4u) && is_pow2(pc.head_dim)) {
-        for (uint s = 0u; s < 8u; ++s) {
-            uint d = tid + s * 64u;
-            if (d < pc.head_dim) {
+    uint h_words = kv_head_words(pc.kv_dtype, hd);
+    bool is_rot = (pc.kv_dtype == 3u || pc.kv_dtype == 4u) && is_pow2(hd);
+
+    // Register-light fast path for head_dim == 128 (zero bounds branches, 4 regs/lane!).
+    if (hd == 128u && !is_rot) {
+        float q0 = Q[q_base + tid +  0u];
+        float q1 = Q[q_base + tid + 32u];
+        float q2 = Q[q_base + tid + 64u];
+        float q3 = Q[q_base + tid + 96u];
+        float o0 = 0.0, o1 = 0.0, o2 = 0.0, o3 = 0.0;
+        float m_run = -3.402823466e+38;
+        float l_run = 0.0;
+
+        if (pc.kv_dtype == 0u) {
+            for (uint tk = min_kv; tk < max_kv; ++tk) {
+                uint kb = (tk * pc.n_kv_heads + kv_h) * 128u;
+                float partial = fma(q0, uintBitsToFloat(K[kb + tid +  0u]),
+                                fma(q1, uintBitsToFloat(K[kb + tid + 32u]),
+                                fma(q2, uintBitsToFloat(K[kb + tid + 64u]),
+                                    q3 * uintBitsToFloat(K[kb + tid + 96u]))));
+                float score = reduce32(tid, partial) * pc.scale;
+                if (pc.logit_softcap > 0.0) score = pc.logit_softcap * tanh(score / pc.logit_softcap);
+                float m_new = max(m_run, score);
+                float alpha = exp(m_run - m_new);
+                float p = exp(score - m_new);
+                l_run = l_run * alpha + p;
+                o0 = fma(o0, alpha, p * uintBitsToFloat(V[kb + tid +  0u]));
+                o1 = fma(o1, alpha, p * uintBitsToFloat(V[kb + tid + 32u]));
+                o2 = fma(o2, alpha, p * uintBitsToFloat(V[kb + tid + 64u]));
+                o3 = fma(o3, alpha, p * uintBitsToFloat(V[kb + tid + 96u]));
+                m_run = m_new;
+            }
+        } else if (pc.kv_dtype == 1u) {
+            // Coalesced 2-element F16 pairs (each lane reads 2 uint32 words = 4 F16 elems!)
+            float qa0 = Q[q_base + tid * 2u +  0u], qa1 = Q[q_base + tid * 2u +  1u];
+            float qb0 = Q[q_base + tid * 2u + 64u], qb1 = Q[q_base + tid * 2u + 65u];
+            for (uint tk = min_kv; tk < max_kv; ++tk) {
+                uint kb = (tk * pc.n_kv_heads + kv_h) * 64u;
+                vec2 ka = unpackHalf2x16(K[kb + tid]);
+                vec2 kbv = unpackHalf2x16(K[kb + tid + 32u]);
+                float partial = fma(qa0, ka.x, fma(qa1, ka.y, fma(qb0, kbv.x, qb1 * kbv.y)));
+                float score = reduce32(tid, partial) * pc.scale;
+                if (pc.logit_softcap > 0.0) score = pc.logit_softcap * tanh(score / pc.logit_softcap);
+                float m_new = max(m_run, score);
+                float alpha = exp(m_run - m_new);
+                float p = exp(score - m_new);
+                l_run = l_run * alpha + p;
+                vec2 va = unpackHalf2x16(V[kb + tid]);
+                vec2 vb = unpackHalf2x16(V[kb + tid + 32u]);
+                o0 = fma(o0, alpha, p * va.x);
+                o1 = fma(o1, alpha, p * va.y);
+                o2 = fma(o2, alpha, p * vb.x);
+                o3 = fma(o3, alpha, p * vb.y);
+                m_run = m_new;
+            }
+            float inv_l = (l_run > 0.0) ? (1.0 / l_run) : 0.0;
+            O[q_base + tid * 2u +  0u] = o0 * inv_l;
+            O[q_base + tid * 2u +  1u] = o1 * inv_l;
+            O[q_base + tid * 2u + 64u] = o2 * inv_l;
+            O[q_base + tid * 2u + 65u] = o3 * inv_l;
+            return;
+        } else {
+            for (uint tk = min_kv; tk < max_kv; ++tk) {
+                uint kb = (tk * pc.n_kv_heads + kv_h) * h_words;
+                float k_sc = uintBitsToFloat(K[kb]);
+                float partial = fma(q0, load_k_elem(kb, tid +  0u, k_sc),
+                                fma(q1, load_k_elem(kb, tid + 32u, k_sc),
+                                fma(q2, load_k_elem(kb, tid + 64u, k_sc),
+                                    q3 * load_k_elem(kb, tid + 96u, k_sc))));
+                float score = reduce32(tid, partial) * pc.scale;
+                if (pc.logit_softcap > 0.0) score = pc.logit_softcap * tanh(score / pc.logit_softcap);
+                float m_new = max(m_run, score);
+                float alpha = exp(m_run - m_new);
+                float p = exp(score - m_new);
+                l_run = l_run * alpha + p;
+                float v_sc = uintBitsToFloat(V[kb]);
+                o0 = fma(o0, alpha, p * load_v_elem(kb, tid +  0u, v_sc));
+                o1 = fma(o1, alpha, p * load_v_elem(kb, tid + 32u, v_sc));
+                o2 = fma(o2, alpha, p * load_v_elem(kb, tid + 64u, v_sc));
+                o3 = fma(o3, alpha, p * load_v_elem(kb, tid + 96u, v_sc));
+                m_run = m_new;
+            }
+        }
+        float inv_l = (l_run > 0.0) ? (1.0 / l_run) : 0.0;
+        O[q_base + tid +  0u] = o0 * inv_l;
+        O[q_base + tid + 32u] = o1 * inv_l;
+        O[q_base + tid + 64u] = o2 * inv_l;
+        O[q_base + tid + 96u] = o3 * inv_l;
+        return;
+    }
+
+    // General path for arbitrary head_dim <= 512 and rotated KV formats.
+    float q_reg[16];
+    float o_acc[16];
+    uint n_steps = (hd + 31u) >> 5u;
+    if (is_rot) {
+        for (uint s = 0u; s < n_steps; ++s) {
+            uint d = tid + s * 32u;
+            if (d < hd) {
                 float qv = Q[q_base + d];
                 s_vec[d] = sign_bit(d) ? -qv : qv;
             }
         }
-        fwht_shared(tid, pc.head_dim);
-        float inv_sq = inversesqrt(float(pc.head_dim));
-        for (uint s = 0u; s < 8u; ++s) {
-            uint d = tid + s * 64u;
-            q_reg[s] = (d < pc.head_dim) ? (s_vec[d] * inv_sq) : 0.0;
+        fwht_shared(tid, hd);
+        float inv_sq = inversesqrt(float(hd));
+        for (uint s = 0u; s < n_steps; ++s) {
+            uint d = tid + s * 32u;
+            q_reg[s] = (d < hd) ? (s_vec[d] * inv_sq) : 0.0;
             o_acc[s] = 0.0;
         }
     } else {
-        for (uint s = 0u; s < 8u; ++s) {
-            uint d = tid + s * 64u;
-            q_reg[s] = (d < pc.head_dim) ? Q[q_base + d] : 0.0;
+        for (uint s = 0u; s < n_steps; ++s) {
+            uint d = tid + s * 32u;
+            q_reg[s] = (d < hd) ? Q[q_base + d] : 0.0;
             o_acc[s] = 0.0;
         }
     }
 
-    uint h_words = kv_head_words(pc.kv_dtype, pc.head_dim);
     float m_run = -3.402823466e+38;
     float l_run = 0.0;
-
     for (uint tk = min_kv; tk < max_kv; ++tk) {
         uint kv_base_w = (tk * pc.n_kv_heads + kv_h) * h_words;
         float k_sc = (pc.kv_dtype >= 2u) ? uintBitsToFloat(K[kv_base_w]) : 1.0;
 
         float partial = 0.0;
-        for (uint s = 0u; s < 8u; ++s) {
-            uint d = tid + s * 64u;
-            if (d < pc.head_dim) {
-                partial = fma(q_reg[s], load_k_elem(kv_base_w, d, k_sc), partial);
-            }
+        for (uint s = 0u; s < n_steps; ++s) {
+            uint d = tid + s * 32u;
+            if (d < hd) partial = fma(q_reg[s], load_k_elem(kv_base_w, d, k_sc), partial);
         }
-        s_dot[tid] = partial;
-        barrier();
-
-        for (uint stride = 32u; stride > 0u; stride >>= 1u) {
-            if (tid < stride) s_dot[tid] += s_dot[tid + stride];
-            barrier();
-        }
-
-        float score = s_dot[0] * pc.scale;
-        if (pc.logit_softcap > 0.0) {
-            score = pc.logit_softcap * tanh(score / pc.logit_softcap);
-        }
+        float score = reduce32(tid, partial) * pc.scale;
+        if (pc.logit_softcap > 0.0) score = pc.logit_softcap * tanh(score / pc.logit_softcap);
         float m_new = max(m_run, score);
         float alpha = exp(m_run - m_new);
         float p = exp(score - m_new);
-
         l_run = l_run * alpha + p;
         float v_sc = (pc.kv_dtype >= 2u) ? uintBitsToFloat(V[kv_base_w]) : 1.0;
-        for (uint s = 0u; s < 8u; ++s) {
-            uint d = tid + s * 64u;
-            if (d < pc.head_dim) {
-                o_acc[s] = fma(o_acc[s], alpha, p * load_v_elem(kv_base_w, d, v_sc));
-            }
+        for (uint s = 0u; s < n_steps; ++s) {
+            uint d = tid + s * 32u;
+            if (d < hd) o_acc[s] = fma(o_acc[s], alpha, p * load_v_elem(kv_base_w, d, v_sc));
         }
         m_run = m_new;
-        barrier();
     }
 
     float inv_l = (l_run > 0.0) ? (1.0 / l_run) : 0.0;
-    if ((pc.kv_dtype == 3u || pc.kv_dtype == 4u) && is_pow2(pc.head_dim)) {
-        for (uint s = 0u; s < 8u; ++s) {
-            uint d = tid + s * 64u;
-            if (d < pc.head_dim) s_vec[d] = o_acc[s] * inv_l;
+    if (is_rot) {
+        for (uint s = 0u; s < n_steps; ++s) {
+            uint d = tid + s * 32u;
+            if (d < hd) s_vec[d] = o_acc[s] * inv_l;
         }
-        fwht_shared(tid, pc.head_dim);
-        float inv_sq = inversesqrt(float(pc.head_dim));
-        for (uint s = 0u; s < 8u; ++s) {
-            uint d = tid + s * 64u;
-            if (d < pc.head_dim) {
+        fwht_shared(tid, hd);
+        float inv_sq = inversesqrt(float(hd));
+        for (uint s = 0u; s < n_steps; ++s) {
+            uint d = tid + s * 32u;
+            if (d < hd) {
                 float ov = s_vec[d] * inv_sq;
                 O[q_base + d] = sign_bit(d) ? -ov : ov;
             }
         }
     } else {
-        for (uint s = 0u; s < 8u; ++s) {
-            uint d = tid + s * 64u;
-            if (d < pc.head_dim) {
-                O[q_base + d] = o_acc[s] * inv_l;
-            }
+        for (uint s = 0u; s < n_steps; ++s) {
+            uint d = tid + s * 32u;
+            if (d < hd) O[q_base + d] = o_acc[s] * inv_l;
         }
     }
 }

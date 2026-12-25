@@ -71,6 +71,8 @@ struct RecurrentStateSnapshot {
     PleState ple_state;
     std::vector<std::pair<uint32_t, std::vector<float>>> ple_conv_hists;
     std::vector<GdnLayerSnap> gdn_layers;
+    std::vector<std::pair<uint32_t, std::vector<float>>> tp_peer_ple_conv_hists;
+    std::vector<GdnLayerSnap> tp_peer_gdn_layers;
 
     bool empty() const noexcept { return !has_ple && gdn_layers.empty(); }
     std::size_t memory_bytes() const noexcept {
@@ -143,6 +145,26 @@ public:
 
     // Checks MoeHeatTracker across all MoE layers and promotes hot experts onto fast_device.
     StatusOr<uint32_t> promote_hot_experts(Device* fast_device, float hysteresis = 1.25f);
+
+    // Native Multi-Token Prediction (MTP) speculative decoding for Qwen4-35B & NemoChonk-Nano-95B.
+    struct MtpStats {
+        uint64_t verify_steps = 0;
+        uint64_t tokens_drafted = 0;
+        uint64_t tokens_accepted = 0;
+        uint64_t bonus_tokens = 0;
+        double acceptance_rate() const noexcept {
+            return tokens_drafted > 0 ? static_cast<double>(tokens_accepted) / static_cast<double>(tokens_drafted) : 0.0;
+        }
+        double avg_tokens_per_step() const noexcept {
+            return verify_steps > 0 ? static_cast<double>(tokens_accepted + bonus_tokens) / static_cast<double>(verify_steps) : 0.0;
+        }
+    };
+    Status load_mtp_model(const std::string& mtp_gguf_path, uint32_t depth = 3);
+    void set_mtp_depth(uint32_t depth) noexcept;
+    bool has_mtp() const noexcept;
+    uint32_t mtp_depth() const noexcept;
+    const MtpStats& mtp_stats() const noexcept { return mtp_.stats; }
+    void reset_mtp_stats() noexcept { mtp_.stats = {}; }
 
     // Runs a prefill or decode step for tokens[0..seq_q-1] starting at pos_offset,
     // returning F32 logits[vocab_size] for the last token in the batch.
@@ -237,6 +259,8 @@ private:
         Device* ffn_dev = nullptr;
         Device* prefill_npu_dev = nullptr;
         uint32_t npu_prefill_thresh = 4;
+        Device* co_prefill_dev = nullptr;
+        float co_prefill_cpu_frac = 0.22f;
 
         WeightBuf attn_norm;
         WeightBuf wq, wk, wv, wo;
@@ -260,6 +284,11 @@ private:
         bool is_moe_layer = false;
         uint32_t layer_ffn_dim = 0;
         uint32_t layer_moe_ffn_dim = 0;
+        uint32_t tp_num_q_heads = 0;
+        uint32_t tp_num_kv_heads = 0;
+        uint32_t tp_shexp_ffn_dim = 0;
+        uint32_t moe_layer_ordinal = 0;
+        BufferPtr zc_moe_slot_map;  // DeviceLocal int32_t[E]: >=0 VRAM slot, <0 (~host_slot or -1 CPU tail)
 
         // Optional Qwen4-Exp Per-Layer Embedding (PLE) layer weights
         PleLayerWeights ple;
@@ -325,6 +354,26 @@ private:
     StatusOr<int32_t> forward_decode_greedy_fast(int32_t token, uint32_t pos_offset);
     void invalidate_decode_graph() noexcept;
 
+    // Dual-GPU P2P Tensor Parallelism (TP=2) for MoE / Qwen4 / NemoChonk (implemented in transformer_tp2.cpp)
+    Status load_tp2_model(const ModelArchive& archive);
+    StatusOr<std::pair<Device*, BufferPtr>> forward_trunk_tp2(
+        BufferPtr h_buf0, uint32_t seq_q, uint32_t pos_offset, std::span<const int32_t> tokens);
+    Status run_hybrid_moe_tp2(uint32_t layer_idx,
+                              const Buffer& exp_in0, const Buffer& exp_in1,
+                              Buffer& exp_out0, Buffer& exp_out1,
+                              const float* latent_host, const float* router_logits_host,
+                              float* host_out_ptr, uint32_t seq_q,
+                              uint32_t lat_dim, uint32_t total_ff);
+    bool promote_gpu_expert_tp2(uint32_t layer_idx, uint32_t eid,
+                                const HostStackedExps& host_gate,
+                                const HostStackedExps& host_up,
+                                const HostStackedExps& host_dn);
+    StatusOr<std::vector<float>> run_lm_head_last_tp2(Buffer& h0, Buffer& h1, uint32_t seq_q);
+    StatusOr<int32_t> run_lm_head_greedy_tp2(Buffer& h0, Buffer& h1, uint32_t seq_q);
+    StatusOr<int32_t> forward_decode_greedy_tp2(int32_t token, uint32_t pos_offset);
+    StatusOr<std::vector<std::vector<float>>> forward_logits_batch_tp2(
+        std::span<const int32_t> tokens, uint32_t pos_offset);
+
     // Hyper-Connection read/write helpers (on-device GPU fast path + automatic CPU fallback).
     Status run_hc_read(Device& dev, Buffer& h_wide, const HcWeights& hc,
                        Buffer& x_out, Buffer* inj_out, uint32_t seq_q,
@@ -345,7 +394,7 @@ private:
                           const float* latent_host, const float* router_logits_host,
                           float* host_out_ptr, uint32_t seq_q,
                           uint32_t lat_dim, uint32_t ff_dim);
-    bool promote_gpu_expert(uint32_t layer_idx, uint32_t eid,
+    bool promote_gpu_expert(Device& dev, uint32_t layer_idx, uint32_t eid,
                             const HostStackedExps& host_gate,
                             const HostStackedExps& host_up,
                             const HostStackedExps& host_dn);
@@ -376,6 +425,7 @@ private:
         BufferPtr up_buf;       // [capacity, ff_dim, up_row_bytes]
         BufferPtr down_buf;     // [capacity, lat_dim, dn_row_bytes]
         bool is_gated = false;
+        bool split_mxfp4 = false;
         DType gate_dtype = DType::MXFP4;
         DType up_dtype = DType::MXFP4;
         DType down_dtype = DType::MXFP4;
@@ -508,7 +558,7 @@ private:
         BufferPtr moe_shortcut, moe_latent, moe_latent_out, moe_latent_norm;
         // Persistent HostPinned staging & GPU cache dispatch buffers for hybrid MXFP4 MoE
         BufferPtr moe_rl_pin, moe_lat_pin, moe_out_pin;
-        BufferPtr moe_gpu_ids, moe_gpu_w, moe_host_part;
+        BufferPtr moe_gpu_ids, moe_gpu_w, moe_gpu_slot_map, moe_host_part;
     };
     DeviceScratch& scratch_for(Device& dev) { return scratch_[&dev]; }
     static StatusOr<BufferPtr> ensure_scratch(Device& dev, BufferPtr& slot, std::size_t bytes);
@@ -526,7 +576,11 @@ private:
     std::vector<MergedWeightBackup> merged_lora_backups_;
     std::vector<std::shared_ptr<ControlVector>> cvecs_;
     std::unordered_map<Device*, DeviceScratch> scratch_;
-    GpuExpertCache gpu_exp_cache_{};
+    std::unordered_map<Device*, GpuExpertCache> gpu_exp_caches_{};
+    GpuExpertCache* gpu_cache_for(Device* d) noexcept {
+        auto it = gpu_exp_caches_.find(d);
+        return (it != gpu_exp_caches_.end() && it->second.active()) ? &it->second : nullptr;
+    }
     RamExpertCache ram_exp_cache_{};
     // Speculative next-MoE-layer NVMe lookahead prefetch table (hides cold NVMe majflt!)
     std::vector<int32_t> next_moe_layer_;
@@ -541,9 +595,117 @@ private:
     double prof_vpromo_ms_ = 0.0;
     double prof_rcache_ms_ = 0.0;
 
+    // Dual-GPU P2P TP=2 peer state (Rank 1 mirror of layers_ and LM head)
+    bool tp_full_active_ = false;
+    Device* tp_peer_dev_ = nullptr;
+    std::vector<LayerWeights> tp_peer_layers_;
+    std::unique_ptr<CommGroup> tp_full_comm_;
+    WeightBuf tp_peer_token_embd_, tp_peer_output_norm_, tp_peer_hc_head_read_, tp_peer_lm_head_;
+    HcWeights tp_peer_output_hc_;
+    uint32_t tp_vocab_starts_[2] = {0, 0};
+    uint32_t tp_vocab_counts_[2] = {0, 0};
+    uint32_t tp_moe_ff_starts_[2] = {0, 0};
+    uint32_t tp_moe_ff_counts_[2] = {0, 0};
+    uint32_t tp_shexp_ff_starts_[2] = {0, 0};
+    uint32_t tp_shexp_ff_counts_[2] = {0, 0};
+    BufferPtr tp_last_h0_;
+    BufferPtr tp_last_h1_;
+    bool tp_zc_moe_active_ = false;
+    BufferPtr zc_host_up_buf_[2];
+    BufferPtr zc_host_down_buf_[2];
+
+    // Zero-Sync GPU-Driven CPU Tail for TP=2 Regime 2 (inside M<=8 HIP Graph, 0 d2h syncs!)
+    bool tp_cputail_active_ = false;
+    bool cputail_armed_ = false;
+    std::vector<uint32_t> cputail_moe_layers_;
+    BufferPtr cputail_ring_buf_;    // HostPinned (GPU-mapped) CpuTailLayerSlot[n_moe_layers] on dev0
+    BufferPtr cputail_dseq_buf_;    // DeviceLocal uint32_t[n_moe_layers * 2] on dev0
+    BufferPtr cputail_hits_buf_;    // HostPinned (GPU-mapped) uint32_t[num_layers * E] on dev0
+    uint32_t cputail_lat_dim_ = 0u;
+    uint32_t cputail_total_ff_ = 0u;
+    uint32_t cputail_step_seq_ = 0u;
+    uint64_t cputail_total_misses_ = 0u;
+    std::vector<uint32_t> cputail_last_hits_;
+    std::vector<uint32_t> cputail_cpu_miss_hits_;
+    uint32_t cputail_hits_sync_step_ = 0u;
+    std::thread cputail_worker_;
+    std::mutex cputail_mu_;
+    std::condition_variable cputail_cv_;
+    bool cputail_stop_ = false;
+    std::atomic<bool> cputail_abort_{false};
+    bool cputail_busy_ = false;
+    uint32_t cputail_target_seq_ = 0u;
+    void cputail_begin_step(uint32_t seq_q);
+    void cputail_end_step(bool abort = false);
+    void cputail_stop_worker();
+    void cputail_promote_hot_experts_tp2(uint32_t max_promos);
+    // Persistent HostPinned staging ring for zero-stall async hot-expert promotions (TP=2 Regime 2)
+    static constexpr uint32_t kPromoRingSlots = 8u;
+    BufferPtr promo_up_pin_[2];
+    BufferPtr promo_dn_pin_[2];
+    BufferPtr promo_slot_pin_[2];
+    uint32_t  promo_ring_idx_ = 0u;
+    uint32_t  promo_ring_epoch_used_ = 0u;
+
+    // Native MTP (Multi-Token Prediction) state for Dual-GPU TP=2 (Qwen4 HC & NemoChonk ML5)
+    enum class MtpKind : uint8_t { None = 0, Qwen4Hc = 1, NemoChonkMl5 = 2 };
+    struct MtpState {
+        MtpKind kind = MtpKind::None;
+        uint32_t depth = 0u;
+        uint32_t kv_len = 0u;
+        uint32_t max_seq_len = 0u;
+        bool swap_eh = false;
+        WeightBuf enorm[2];
+        WeightBuf hnorm[2];
+        WeightBuf fc_e[2];
+        WeightBuf fc_h[2];
+        WeightBuf out_norm[2];
+        HcWeights head_hc[2];
+        LayerWeights layer[2];
+        BufferPtr kv_k[2];
+        BufferPtr kv_v[2];
+        BufferPtr carry_h[2];
+        BufferPtr draft_lm_head[2];   // Compact U2G64 (NemoChonk) or U4G64 (Qwen4) draft-only lm_head!
+        bool draft_lm_head_is_u4 = false;
+        BufferPtr scratch_a[2], scratch_b[2], scratch_c[2], scratch_d[2], scratch_e[2];
+        // Per-token on-GPU recurrent state snapshots for zero-recompute MTP rollback (slots 0..kMaxSnaps-1).
+        static constexpr uint32_t kMaxSnaps = 8u;
+        bool snap_active = false;
+        std::vector<std::array<BufferPtr, 2>> snap_conv[kMaxSnaps];
+        std::vector<std::array<BufferPtr, 2>> snap_ssm[kMaxSnaps];
+        std::vector<std::array<BufferPtr, 2>> snap_conv_slab;
+        std::vector<std::array<BufferPtr, 2>> snap_ssm_slab;
+        std::array<BufferPtr, 2> snap_ple[kMaxSnaps];
+        BufferPtr gdn_1_qkvz[2], gdn_1_z[2], gdn_1_ba[2], gdn_1_a[2], gdn_1_out[2];
+        BufferPtr ple_1_pk[2], ple_1_pv[2], ple_1_h[2];
+        MtpStats stats{};
+    };
+    MtpState mtp_{};
+
+    Status load_mtp_nemochonk_tp2(const ModelArchive& archive);
+    void build_mtp_draft_lm_head_tp2();
+    Status ensure_mtp_snaps_tp2(uint32_t max_slots);
+    Status restore_mtp_snap_tp2(uint32_t snap_idx);
+    Status mtp_run_block_tp2(std::span<const int32_t> next_tokens,
+                             const Buffer& h0_in, const Buffer& h1_in,
+                             uint32_t kv_pos, bool compute_last_logits,
+                             BufferPtr& out_h0, BufferPtr& out_h1,
+                             int32_t* out_argmax_tok = nullptr,
+                             bool pre_uploaded_emb = false,
+                             bool skip_argmax_read = false);
+    StatusOr<std::vector<int32_t>> generate_mtp_tp2(
+        std::span<const int32_t> prompt_tokens,
+        uint32_t max_new_tokens,
+        const SamplerConfig& sampler_cfg,
+        const std::function<void(int32_t)>& on_token);
+    StatusOr<std::vector<int32_t>> run_lm_head_argmax_batch_tp2(
+        Buffer& h0, Buffer& h1, uint32_t seq_q,
+        BufferPtr* out_normed0 = nullptr, BufferPtr* out_normed1 = nullptr);
+
     // Owned host storage for Regime 2 preloaded RAM tensors, Qwen4 PLE n-gram table, and Regime 3 NVMe mmaps.
     std::vector<MmapFile> host_mmaps_;
     std::vector<std::unique_ptr<uint8_t[]>> ram_full_bufs_;
+    std::vector<std::shared_ptr<std::vector<uint8_t>>> ram_shared_bufs_;
     std::vector<uint8_t> ple_ram_buf_;
     PleTableView ple_table_{};
     PleState ple_state_{};
@@ -552,6 +714,8 @@ private:
     // Single-GPU M==1 CUDA Graph decode capture state
     enum class DecodeGraphState { Cold, Warmed, Captured, Disabled };
     DecodeGraphState decode_graph_state_ = DecodeGraphState::Cold;
+    DecodeGraphState tp2_graph_state_ = DecodeGraphState::Cold;
+    bool tp2_graph_eligible_ = false;
     Device* decode_graph_dev_ = nullptr;
     bool pre_uploaded_decode_ = false;
     uint32_t ple_layer_count_ = 0u;
@@ -563,6 +727,8 @@ private:
     HcWeights output_hc_;           // Qwen4-Exp final HC collapse (replaces output_norm_)
     WeightBuf lm_head_;
     std::vector<LayerWeights> layers_;
+    Device* co_prefill_dev_ = nullptr;
+    float co_prefill_cpu_frac_ = 0.22f;
 };
 
 } // namespace si

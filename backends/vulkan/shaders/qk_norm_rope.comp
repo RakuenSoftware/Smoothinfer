@@ -1,7 +1,8 @@
 #version 450
-// Fused in-place per-head optional Q/K RMSNorm + RoPE (adapted from Smooth-Radiance r3d_qk_norm_rope.hip).
-// Grid: (tokens, n_q_heads + n_kv_heads, 1), 64 threads per workgroup.
-layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+// Fused in-place per-head optional Q/K RMSNorm + RoPE (Wave32 zero-LDS / zero-barrier!).
+// Grid: (tokens, n_q_heads + n_kv_heads, 1), 32 threads (1 Wave32) per workgroup.
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) buffer BufQ { float Q[]; };
 layout(set = 0, binding = 1) buffer BufK { float K[]; };
@@ -19,8 +20,7 @@ layout(push_constant) uniform Push {
     uint flags;  // bit0=neox_style, bit1=add_one, bit2=has_q_norm, bit3=has_k_norm
 } pc;
 
-shared float s_head[512];
-shared float s_sum[64];
+shared float s_sum[32];
 
 void main() {
     uint tok = gl_WorkGroupID.x;
@@ -37,60 +37,55 @@ void main() {
     bool add_one = (pc.flags & 2u) != 0u;
     bool neox    = (pc.flags & 1u) != 0u;
 
-    float partial = 0.0;
-    for (uint d = tid; d < pc.head_dim; d += 64u) {
-        float v = is_q ? Q[base + d] : K[base + d];
-        s_head[d] = v;
-        partial = fma(v, v, partial);
-    }
-
-    if (do_norm) {
-        s_sum[tid] = partial;
-        barrier();
-        for (uint stride = 32u; stride > 0u; stride >>= 1u) {
-            if (tid < stride) s_sum[tid] += s_sum[tid + stride];
-            barrier();
-        }
-        float inv_rms = inversesqrt(s_sum[0] / float(pc.head_dim) + pc.eps);
-        for (uint d = tid; d < pc.head_dim; d += 64u) {
-            float w = is_q ? QW[d] : KW[d];
-            if (add_one) w += 1.0;
-            s_head[d] = s_head[d] * inv_rms * w;
-        }
-    }
-    barrier();
-
     uint half_d = pc.head_dim >> 1u;
+
+    float inv_rms = 1.0;
+    if (do_norm) {
+        float partial = 0.0;
+        for (uint d = tid; d < pc.head_dim; d += 32u) {
+            float v = is_q ? Q[base + d] : K[base + d];
+            partial = fma(v, v, partial);
+        }
+        float sq_sum;
+        if (gl_SubgroupSize == 32u) {
+            sq_sum = subgroupAdd(partial);
+        } else {
+            s_sum[tid] = partial;
+            barrier();
+            for (uint stride = 16u; stride > 0u; stride >>= 1u) {
+                if (tid < stride) s_sum[tid] += s_sum[tid + stride];
+                barrier();
+            }
+            sq_sum = s_sum[0];
+        }
+        inv_rms = inversesqrt(sq_sum / float(pc.head_dim) + pc.eps);
+    }
+
     float pos = float(pc.pos_offset + tok);
-    for (uint i = tid; i < half_d; i += 64u) {
-        float freq = pow(pc.theta, -2.0 * float(i) / float(pc.head_dim));
-        float ang = pos * freq;
+    float neg_step = -2.0 * log2(pc.theta) / float(pc.head_dim);
+    for (uint i = tid; i < half_d; i += 32u) {
+        uint idx0 = neox ? i : (2u * i);
+        uint idx1 = neox ? (i + half_d) : (2u * i + 1u);
+        float x0 = is_q ? Q[base + idx0] : K[base + idx0];
+        float x1 = is_q ? Q[base + idx1] : K[base + idx1];
+        if (do_norm) {
+            float w0 = is_q ? QW[idx0] : KW[idx0];
+            float w1 = is_q ? QW[idx1] : KW[idx1];
+            if (add_one) { w0 += 1.0; w1 += 1.0; }
+            x0 *= inv_rms * w0;
+            x1 *= inv_rms * w1;
+        }
+        float ang = pos * exp2(float(i) * neg_step);
         float cs = cos(ang);
         float sn = sin(ang);
-        if (neox) {
-            float x0 = s_head[i];
-            float x1 = s_head[i + half_d];
-            float y0 = x0 * cs - x1 * sn;
-            float y1 = x0 * sn + x1 * cs;
-            if (is_q) {
-                Q[base + i] = y0;
-                Q[base + i + half_d] = y1;
-            } else {
-                K[base + i] = y0;
-                K[base + i + half_d] = y1;
-            }
+        float y0 = fma(x0, cs, -x1 * sn);
+        float y1 = fma(x0, sn,  x1 * cs);
+        if (is_q) {
+            Q[base + idx0] = y0;
+            Q[base + idx1] = y1;
         } else {
-            float x0 = s_head[2u * i];
-            float x1 = s_head[2u * i + 1u];
-            float y0 = x0 * cs - x1 * sn;
-            float y1 = x0 * sn + x1 * cs;
-            if (is_q) {
-                Q[base + 2u * i] = y0;
-                Q[base + 2u * i + 1u] = y1;
-            } else {
-                K[base + 2u * i] = y0;
-                K[base + 2u * i + 1u] = y1;
-            }
+            K[base + idx0] = y0;
+            K[base + idx1] = y1;
         }
     }
 }

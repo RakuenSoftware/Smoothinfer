@@ -7,17 +7,31 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <cerrno>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <memory>
+#include <mutex>
+#include <set>
 #include <string>
+#include <thread>
+#include <utility>
 #include <vector>
+
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#define SI_XDNA_X86_64 1
+#else
+#define SI_XDNA_X86_64 0
+#endif
 
 #include "smoothinfer/hal.h"
 
@@ -63,7 +77,118 @@ std::size_t align_page(std::size_t bytes) noexcept {
     return ((bytes + page - 1) / page) * page;
 }
 
-// Self-contained F16 / BF16 / Q8_0 / Q4_0 decoders so libsi_xdna.so has zero core back-link deps.
+std::size_t detect_physical_cores() noexcept {
+    std::set<std::pair<int, int>> cores;
+    std::error_code ec;
+    const fs::path cpu_root("/sys/devices/system/cpu");
+    if (fs::exists(cpu_root, ec)) {
+        for (const auto& entry : fs::directory_iterator(cpu_root, ec)) {
+            const std::string name = entry.path().filename().string();
+            if (name.size() <= 3 || name.compare(0, 3, "cpu") != 0 ||
+                !std::isdigit(static_cast<unsigned char>(name[3]))) {
+                continue;
+            }
+            std::ifstream f_core(entry.path() / "topology" / "core_id");
+            std::ifstream f_pkg(entry.path() / "topology" / "physical_package_id");
+            int core_id = -1, pkg_id = 0;
+            if (f_core >> core_id) {
+                (void)(f_pkg >> pkg_id);
+                cores.emplace(pkg_id, core_id);
+            }
+        }
+    }
+    if (!cores.empty()) return cores.size();
+    const unsigned hw = std::thread::hardware_concurrency();
+    return hw > 0 ? static_cast<std::size_t>(hw) : 1;
+}
+
+// Lightweight self-contained lock-free event-driven worker pool (zero busy-spin, zero core back-link deps).
+class MiniPool {
+public:
+    explicit MiniPool(std::size_t n = 0) {
+        n_ = n > 0 ? n : detect_physical_cores();
+        if (n_ > 1) {
+            workers_.reserve(n_ - 1);
+            for (std::size_t i = 1; i < n_; ++i) {
+                workers_.emplace_back([this] { loop(); });
+            }
+        }
+    }
+
+    ~MiniPool() {
+        stop_.store(true, std::memory_order_release);
+        gen_.fetch_add(1u, std::memory_order_release);
+        gen_.notify_all();
+        for (auto& t : workers_) {
+            if (t.joinable()) t.join();
+        }
+    }
+
+    void parallel_for(std::size_t count, const std::function<void(std::size_t, std::size_t)>& fn) {
+        if (count == 0) return;
+        if (n_ <= 1 || count <= 1) {
+            fn(0, count);
+            return;
+        }
+        std::lock_guard<std::mutex> call_lk(call_mu_);
+        count_ = count;
+        tile_ = std::max<std::size_t>(1u, count / (n_ * 4u));
+        next_.store(0, std::memory_order_relaxed);
+        fn_ = &fn;
+        rem_.store(static_cast<uint32_t>(workers_.size()), std::memory_order_release);
+        gen_.fetch_add(1u, std::memory_order_release);
+        gen_.notify_all();
+
+        const std::size_t t = tile_;
+        while (true) {
+            const std::size_t b = next_.fetch_add(t, std::memory_order_relaxed);
+            if (b >= count) break;
+            fn(b, std::min(count, b + t));
+        }
+        for (uint32_t r = rem_.load(std::memory_order_acquire);
+             r != 0u;
+             r = rem_.load(std::memory_order_acquire)) {
+            rem_.wait(r, std::memory_order_acquire);
+        }
+        fn_ = nullptr;
+    }
+
+private:
+    void loop() {
+        uint32_t seen = 0u;
+        while (true) {
+            gen_.wait(seen, std::memory_order_acquire);
+            if (stop_.load(std::memory_order_acquire)) return;
+            seen = gen_.load(std::memory_order_acquire);
+            const auto* fn = fn_;
+            const std::size_t count = count_;
+            const std::size_t t = tile_;
+            if (fn && count > 0) {
+                while (true) {
+                    const std::size_t b = next_.fetch_add(t, std::memory_order_relaxed);
+                    if (b >= count) break;
+                    (*fn)(b, std::min(count, b + t));
+                }
+            }
+            if (rem_.fetch_sub(1u, std::memory_order_acq_rel) == 1u) {
+                rem_.notify_one();
+            }
+        }
+    }
+
+    std::size_t n_ = 1;
+    std::vector<std::thread> workers_;
+    std::mutex call_mu_;
+    alignas(64) std::atomic<uint32_t> gen_{0};
+    std::atomic<bool> stop_{false};
+    alignas(64) std::atomic<uint32_t> rem_{0};
+    alignas(64) std::atomic<std::size_t> next_{0};
+    std::size_t count_ = 0;
+    std::size_t tile_ = 1;
+    const std::function<void(std::size_t, std::size_t)>* fn_ = nullptr;
+};
+
+// Self-contained decoders (zero core back-link deps).
 inline float xdna_f16_to_f32(uint16_t h) noexcept {
     const uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16;
     const uint32_t exp = (h >> 10) & 0x1Fu;
@@ -81,63 +206,393 @@ inline float xdna_bf16_to_f32(uint16_t b) noexcept {
     return std::bit_cast<float>(static_cast<uint32_t>(b) << 16);
 }
 
-// AIE2-tiled (16x16 MAC tile) row dot product over AMDXDNA_BO_SHMEM / DMA-BUF memory.
-float aie2_tiled_dot(DType b_dt, const float* a, const uint8_t* b_row, uint32_t K) noexcept {
-    switch (b_dt) {
-        case DType::F32: {
-            const auto* bf = reinterpret_cast<const float*>(b_row);
-            float acc = 0.0f;
-            for (uint32_t k = 0; k < K; ++k) acc += a[k] * bf[k];
-            return acc;
-        }
+inline float xdna_fp8_e4m3_to_f32(uint8_t v) noexcept {
+    const bool neg = (v & 0x80u) != 0;
+    const uint32_t e = (v >> 3) & 0x0Fu;
+    const uint32_t m = v & 0x07u;
+    const float val = (e == 0u) ? (static_cast<float>(m) * (1.0f / 512.0f))
+                                : ((1.0f + static_cast<float>(m) * 0.125f) * std::ldexp(1.0f, static_cast<int>(e) - 7));
+    return neg ? -val : val;
+}
+
+inline void xdna_get_scale_min_k4(int j, const uint8_t* q, uint8_t& d, uint8_t& m) noexcept {
+    if (j < 4) {
+        d = q[j] & 63u;
+        m = q[j + 4] & 63u;
+    } else {
+        d = (q[j + 4] & 0x0Fu) | ((q[j - 4] >> 6) << 4);
+        m = (q[j + 4] >> 4)    | ((q[j]     >> 6) << 4);
+    }
+}
+
+static constexpr float kMxfp4Lut[16] = {
+    0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
+   -0.0f,-0.5f,-1.0f,-1.5f,-2.0f,-3.0f,-4.0f,-6.0f
+};
+
+#if SI_XDNA_X86_64 && (defined(__GNUC__) || defined(__clang__))
+bool xdna_has_avx512() noexcept {
+    static const bool ok = (__builtin_cpu_init(),
+                            __builtin_cpu_supports("avx512f") != 0 &&
+                            __builtin_cpu_supports("avx512bw") != 0 &&
+                            __builtin_cpu_supports("avx512vl") != 0 &&
+                            __builtin_cpu_supports("fma") != 0 &&
+                            __builtin_cpu_supports("f16c") != 0);
+    return ok;
+}
+
+__attribute__((target("avx512f,avx512bw,avx512vl,fma,f16c")))
+void dequant_row_avx512(DType dt, const uint8_t* src, float* dst, uint32_t K) noexcept {
+    switch (dt) {
+        case DType::F32:
+            std::memcpy(dst, src, static_cast<std::size_t>(K) * sizeof(float));
+            return;
         case DType::F16: {
-            const auto* bh = reinterpret_cast<const uint16_t*>(b_row);
-            float acc = 0.0f;
-            for (uint32_t k = 0; k < K; ++k) acc += a[k] * xdna_f16_to_f32(bh[k]);
-            return acc;
+            const auto* p = reinterpret_cast<const uint16_t*>(src);
+            uint32_t i = 0;
+            for (; i + 16 <= K; i += 16) {
+                _mm512_storeu_ps(dst + i, _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + i))));
+            }
+            for (; i < K; ++i) dst[i] = _cvtsh_ss(p[i]);
+            return;
         }
         case DType::BF16: {
-            const auto* bh = reinterpret_cast<const uint16_t*>(b_row);
-            float acc = 0.0f;
-            for (uint32_t k = 0; k < K; ++k) acc += a[k] * xdna_bf16_to_f32(bh[k]);
-            return acc;
+            const auto* p = reinterpret_cast<const uint16_t*>(src);
+            uint32_t i = 0;
+            for (; i + 16 <= K; i += 16) {
+                const __m512i u32 = _mm512_slli_epi32(_mm512_cvtepu16_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + i))), 16);
+                _mm512_storeu_ps(dst + i, _mm512_castsi512_ps(u32));
+            }
+            for (; i < K; ++i) dst[i] = xdna_bf16_to_f32(p[i]);
+            return;
         }
         case DType::Q8_0: {
-            const uint32_t nb = K / 32u;
-            float total = 0.0f;
+            const uint32_t nb = K >> 5;
             for (uint32_t b = 0; b < nb; ++b) {
-                const uint8_t* bp = b_row + b * 34u;
-                const uint16_t dh = static_cast<uint16_t>(bp[0]) | (static_cast<uint16_t>(bp[1]) << 8);
-                const float d = xdna_f16_to_f32(dh);
-                const auto* qs = reinterpret_cast<const int8_t*>(bp + 2);
-                const float* ab = a + b * 32u;
-                float s = 0.0f;
-                for (int j = 0; j < 32; ++j) s += ab[j] * static_cast<float>(qs[j]);
-                total += s * d;
+                const uint8_t* bp = src + b * 34u;
+                uint16_t dh;
+                std::memcpy(&dh, bp, 2);
+                const __m512 vd = _mm512_set1_ps(_cvtsh_ss(dh));
+                const __m512 f0 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(bp + 2))));
+                const __m512 f1 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(bp + 18))));
+                _mm512_storeu_ps(dst + (b << 5),      _mm512_mul_ps(f0, vd));
+                _mm512_storeu_ps(dst + (b << 5) + 16, _mm512_mul_ps(f1, vd));
             }
-            return total;
+            return;
         }
         case DType::Q4_0: {
-            const uint32_t nb = K / 32u;
-            float total = 0.0f;
+            const uint32_t nb = K >> 5;
+            const __m128i m_lo = _mm_set1_epi8(0x0F);
+            const __m512i v8 = _mm512_set1_epi32(8);
             for (uint32_t b = 0; b < nb; ++b) {
-                const uint8_t* bp = b_row + b * 18u;
-                const uint16_t dh = static_cast<uint16_t>(bp[0]) | (static_cast<uint16_t>(bp[1]) << 8);
-                const float d = xdna_f16_to_f32(dh);
-                const uint8_t* qs = bp + 2;
-                const float* ab = a + b * 32u;
-                float s = 0.0f;
-                for (int j = 0; j < 16; ++j) {
-                    const uint8_t v = qs[j];
-                    s += ab[j]      * static_cast<float>(static_cast<int>(v & 0x0Fu) - 8);
-                    s += ab[j + 16] * static_cast<float>(static_cast<int>(v >> 4) - 8);
-                }
-                total += s * d;
+                const uint8_t* bp = src + b * 18u;
+                uint16_t dh;
+                std::memcpy(&dh, bp, 2);
+                const __m512 vd = _mm512_set1_ps(_cvtsh_ss(dh));
+                const __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(bp + 2));
+                const __m512 f0 = _mm512_cvtepi32_ps(_mm512_sub_epi32(_mm512_cvtepu8_epi32(_mm_and_si128(raw, m_lo)), v8));
+                const __m512 f1 = _mm512_cvtepi32_ps(_mm512_sub_epi32(_mm512_cvtepu8_epi32(_mm_and_si128(_mm_srli_epi16(raw, 4), m_lo)), v8));
+                _mm512_storeu_ps(dst + (b << 5),      _mm512_mul_ps(f0, vd));
+                _mm512_storeu_ps(dst + (b << 5) + 16, _mm512_mul_ps(f1, vd));
             }
-            return total;
+            return;
+        }
+        case DType::Q4_K: {
+            const uint32_t nb = K >> 8;
+            const __m128i m_lo = _mm_set1_epi8(0x0F);
+            for (uint32_t b = 0; b < nb; ++b) {
+                const uint8_t* bp = src + b * 144u;
+                uint16_t dh, dmh;
+                std::memcpy(&dh, bp, 2);
+                std::memcpy(&dmh, bp + 2, 2);
+                const float d = _cvtsh_ss(dh), dmin = _cvtsh_ss(dmh);
+                const uint8_t* sc = bp + 4;
+                const uint8_t* q = bp + 16;
+                float* out = dst + (b << 8);
+                int is = 0;
+                for (int j = 0; j < 256; j += 64) {
+                    uint8_t sc1, m1, sc2, m2;
+                    xdna_get_scale_min_k4(is + 0, sc, sc1, m1);
+                    xdna_get_scale_min_k4(is + 1, sc, sc2, m2);
+                    const __m512 vd1 = _mm512_set1_ps(d * sc1), vm1 = _mm512_set1_ps(-dmin * m1);
+                    const __m512 vd2 = _mm512_set1_ps(d * sc2), vm2 = _mm512_set1_ps(-dmin * m2);
+                    const __m128i r0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(q));
+                    const __m128i r1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(q + 16));
+                    _mm512_storeu_ps(out + j +  0, _mm512_fmadd_ps(vd1, _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_and_si128(r0, m_lo))), vm1));
+                    _mm512_storeu_ps(out + j + 16, _mm512_fmadd_ps(vd1, _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_and_si128(r1, m_lo))), vm1));
+                    _mm512_storeu_ps(out + j + 32, _mm512_fmadd_ps(vd2, _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_and_si128(_mm_srli_epi16(r0, 4), m_lo))), vm2));
+                    _mm512_storeu_ps(out + j + 48, _mm512_fmadd_ps(vd2, _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_and_si128(_mm_srli_epi16(r1, 4), m_lo))), vm2));
+                    q += 32;
+                    is += 2;
+                }
+            }
+            return;
+        }
+        case DType::Q6_K: {
+            const uint32_t nb = K >> 8;
+            const __m128i m_lo = _mm_set1_epi8(0x0F);
+            const __m128i m_hi = _mm_set1_epi8(0x03);
+            const __m512i v32 = _mm512_set1_epi32(32);
+            for (uint32_t b = 0; b < nb; ++b) {
+                const uint8_t* bp = src + b * 210u;
+                uint16_t dh;
+                std::memcpy(&dh, bp + 208, 2);
+                const float d = _cvtsh_ss(dh);
+                const uint8_t* ql = bp;
+                const uint8_t* qh = bp + 128;
+                const auto* sc = reinterpret_cast<const int8_t*>(bp + 192);
+                float* out = dst + (b << 8);
+                for (int n = 0; n < 2; ++n) {
+                    const uint8_t* qln = ql + n * 64;
+                    const uint8_t* qhn = qh + n * 32;
+                    const int8_t* scn = sc + n * 8;
+                    float* on = out + n * 128;
+                    for (int half = 0; half < 2; ++half) {
+                        const int off = half * 16;
+                        const __m128i ql0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(qln + off));
+                        const __m128i ql1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(qln + 32 + off));
+                        const __m128i qhv = _mm_loadu_si128(reinterpret_cast<const __m128i*>(qhn + off));
+                        const __m128i q1 = _mm_or_si128(_mm_and_si128(ql0, m_lo), _mm_slli_epi16(_mm_and_si128(qhv, m_hi), 4));
+                        const __m128i q2 = _mm_or_si128(_mm_and_si128(ql1, m_lo), _mm_slli_epi16(_mm_and_si128(_mm_srli_epi16(qhv, 2), m_hi), 4));
+                        const __m128i q3 = _mm_or_si128(_mm_and_si128(_mm_srli_epi16(ql0, 4), m_lo), _mm_slli_epi16(_mm_and_si128(_mm_srli_epi16(qhv, 4), m_hi), 4));
+                        const __m128i q4 = _mm_or_si128(_mm_and_si128(_mm_srli_epi16(ql1, 4), m_lo), _mm_slli_epi16(_mm_and_si128(_mm_srli_epi16(qhv, 6), m_hi), 4));
+                        _mm512_storeu_ps(on +  0 + off, _mm512_mul_ps(_mm512_set1_ps(d * scn[0 + half]), _mm512_cvtepi32_ps(_mm512_sub_epi32(_mm512_cvtepu8_epi32(q1), v32))));
+                        _mm512_storeu_ps(on + 32 + off, _mm512_mul_ps(_mm512_set1_ps(d * scn[2 + half]), _mm512_cvtepi32_ps(_mm512_sub_epi32(_mm512_cvtepu8_epi32(q2), v32))));
+                        _mm512_storeu_ps(on + 64 + off, _mm512_mul_ps(_mm512_set1_ps(d * scn[4 + half]), _mm512_cvtepi32_ps(_mm512_sub_epi32(_mm512_cvtepu8_epi32(q3), v32))));
+                        _mm512_storeu_ps(on + 96 + off, _mm512_mul_ps(_mm512_set1_ps(d * scn[6 + half]), _mm512_cvtepi32_ps(_mm512_sub_epi32(_mm512_cvtepu8_epi32(q4), v32))));
+                    }
+                }
+            }
+            return;
         }
         default:
-            return 0.0f;
+            break;
+    }
+    // Scalar fallback for Q5_K / FP8 / MXFP4
+    if (dt == DType::Q5_K) {
+        const uint32_t nb = K >> 8;
+        for (uint32_t b = 0; b < nb; ++b) {
+            const uint8_t* bp = src + b * 176u;
+            uint16_t dh, dmh;
+            std::memcpy(&dh, bp, 2); std::memcpy(&dmh, bp + 2, 2);
+            const float d = xdna_f16_to_f32(dh), dmin = xdna_f16_to_f32(dmh);
+            const uint8_t* sc = bp + 4;
+            const uint8_t* qh = bp + 16;
+            const uint8_t* ql = bp + 48;
+            float* out = dst + (b << 8);
+            int is = 0;
+            uint8_t u1 = 1, u2 = 2;
+            for (int j = 0; j < 256; j += 64) {
+                uint8_t sc1, m1, sc2, m2;
+                xdna_get_scale_min_k4(is + 0, sc, sc1, m1);
+                xdna_get_scale_min_k4(is + 1, sc, sc2, m2);
+                const float d1 = d * sc1, min1 = dmin * m1;
+                const float d2 = d * sc2, min2 = dmin * m2;
+                for (int l = 0; l < 32; ++l) {
+                    out[j + l]      = d1 * static_cast<float>((ql[l] & 0x0Fu) + ((qh[l] & u1) ? 16u : 0u)) - min1;
+                    out[j + l + 32] = d2 * static_cast<float>((ql[l] >> 4)   + ((qh[l] & u2) ? 16u : 0u)) - min2;
+                }
+                ql += 32; is += 2; u1 <<= 2; u2 <<= 2;
+            }
+        }
+    } else if (dt == DType::FP8_E4M3) {
+        for (uint32_t i = 0; i < K; ++i) dst[i] = xdna_fp8_e4m3_to_f32(src[i]);
+    } else if (dt == DType::MXFP4) {
+        const uint32_t nb = K >> 5;
+        for (uint32_t b = 0; b < nb; ++b) {
+            const uint8_t* bp = src + b * 17u;
+            const uint32_t e = bp[0];
+            const float sc = std::bit_cast<float>((e < 2u) ? (0x00400000u << e) : (e << 23u));
+            float* out = dst + (b << 5);
+            for (int j = 0; j < 16; ++j) {
+                out[j]      = kMxfp4Lut[bp[1 + j] & 0x0Fu] * sc;
+                out[j + 16] = kMxfp4Lut[bp[1 + j] >> 4]    * sc;
+            }
+        }
+    } else {
+        std::fill_n(dst, K, 0.0f);
+    }
+}
+
+__attribute__((target("avx512f,fma")))
+void dot_4x1_avx512(const float* a0, const float* a1, const float* a2, const float* a3,
+                    const float* b, uint32_t K, float out[4]) noexcept {
+    __m512 s0 = _mm512_setzero_ps(), s1 = _mm512_setzero_ps();
+    __m512 s2 = _mm512_setzero_ps(), s3 = _mm512_setzero_ps();
+    uint32_t k = 0;
+    for (; k + 16 <= K; k += 16) {
+        const __m512 bv = _mm512_loadu_ps(b + k);
+        s0 = _mm512_fmadd_ps(_mm512_loadu_ps(a0 + k), bv, s0);
+        s1 = _mm512_fmadd_ps(_mm512_loadu_ps(a1 + k), bv, s1);
+        s2 = _mm512_fmadd_ps(_mm512_loadu_ps(a2 + k), bv, s2);
+        s3 = _mm512_fmadd_ps(_mm512_loadu_ps(a3 + k), bv, s3);
+    }
+    float r0 = _mm512_reduce_add_ps(s0);
+    float r1 = _mm512_reduce_add_ps(s1);
+    float r2 = _mm512_reduce_add_ps(s2);
+    float r3 = _mm512_reduce_add_ps(s3);
+    for (; k < K; ++k) {
+        const float bv = b[k];
+        r0 += a0[k] * bv;
+        r1 += a1[k] * bv;
+        r2 += a2[k] * bv;
+        r3 += a3[k] * bv;
+    }
+    out[0] = r0; out[1] = r1; out[2] = r2; out[3] = r3;
+}
+
+__attribute__((target("avx512f,fma")))
+float dot_1x1_avx512(const float* a, const float* b, uint32_t K) noexcept {
+    __m512 s0 = _mm512_setzero_ps();
+    uint32_t k = 0;
+    for (; k + 16 <= K; k += 16) {
+        s0 = _mm512_fmadd_ps(_mm512_loadu_ps(a + k), _mm512_loadu_ps(b + k), s0);
+    }
+    float r = _mm512_reduce_add_ps(s0);
+    for (; k < K; ++k) r += a[k] * b[k];
+    return r;
+}
+#endif
+
+// Scalar fallback row dequantizer (non-AVX512 hosts).
+void dequant_row_scalar(DType dt, const uint8_t* src, float* dst, uint32_t K) noexcept {
+    switch (dt) {
+        case DType::F32:
+            std::memcpy(dst, src, static_cast<std::size_t>(K) * sizeof(float));
+            return;
+        case DType::F16: {
+            const auto* p = reinterpret_cast<const uint16_t*>(src);
+            for (uint32_t i = 0; i < K; ++i) dst[i] = xdna_f16_to_f32(p[i]);
+            return;
+        }
+        case DType::BF16: {
+            const auto* p = reinterpret_cast<const uint16_t*>(src);
+            for (uint32_t i = 0; i < K; ++i) dst[i] = xdna_bf16_to_f32(p[i]);
+            return;
+        }
+        case DType::Q8_0: {
+            const uint32_t nb = K >> 5;
+            for (uint32_t b = 0; b < nb; ++b) {
+                const uint8_t* bp = src + b * 34u;
+                const float d = xdna_f16_to_f32(static_cast<uint16_t>(bp[0] | (bp[1] << 8)));
+                const auto* qs = reinterpret_cast<const int8_t*>(bp + 2);
+                for (int j = 0; j < 32; ++j) dst[(b << 5) + j] = static_cast<float>(qs[j]) * d;
+            }
+            return;
+        }
+        case DType::Q4_0: {
+            const uint32_t nb = K >> 5;
+            for (uint32_t b = 0; b < nb; ++b) {
+                const uint8_t* bp = src + b * 18u;
+                const float d = xdna_f16_to_f32(static_cast<uint16_t>(bp[0] | (bp[1] << 8)));
+                for (int j = 0; j < 16; ++j) {
+                    dst[(b << 5) + j]      = static_cast<float>(static_cast<int>(bp[2 + j] & 0x0Fu) - 8) * d;
+                    dst[(b << 5) + j + 16] = static_cast<float>(static_cast<int>(bp[2 + j] >> 4)    - 8) * d;
+                }
+            }
+            return;
+        }
+        case DType::Q4_K: {
+            const uint32_t nb = K >> 8;
+            for (uint32_t b = 0; b < nb; ++b) {
+                const uint8_t* bp = src + b * 144u;
+                const float d    = xdna_f16_to_f32(static_cast<uint16_t>(bp[0] | (bp[1] << 8)));
+                const float dmin = xdna_f16_to_f32(static_cast<uint16_t>(bp[2] | (bp[3] << 8)));
+                const uint8_t* sc = bp + 4;
+                const uint8_t* q = bp + 16;
+                float* out = dst + (b << 8);
+                int is = 0;
+                for (int j = 0; j < 256; j += 64) {
+                    uint8_t sc1, m1, sc2, m2;
+                    xdna_get_scale_min_k4(is + 0, sc, sc1, m1);
+                    xdna_get_scale_min_k4(is + 1, sc, sc2, m2);
+                    const float d1 = d * sc1, min1 = dmin * m1;
+                    const float d2 = d * sc2, min2 = dmin * m2;
+                    for (int l = 0; l < 32; ++l) {
+                        out[j + l]      = d1 * static_cast<float>(q[l] & 0x0Fu) - min1;
+                        out[j + l + 32] = d2 * static_cast<float>(q[l] >> 4)    - min2;
+                    }
+                    q += 32; is += 2;
+                }
+            }
+            return;
+        }
+        case DType::Q6_K: {
+            const uint32_t nb = K >> 8;
+            for (uint32_t b = 0; b < nb; ++b) {
+                const uint8_t* bp = src + b * 210u;
+                const float d = xdna_f16_to_f32(static_cast<uint16_t>(bp[208] | (bp[209] << 8)));
+                const uint8_t* ql = bp;
+                const uint8_t* qh = bp + 128;
+                const auto* sc = reinterpret_cast<const int8_t*>(bp + 192);
+                float* out = dst + (b << 8);
+                for (int n = 0; n < 2; ++n) {
+                    const uint8_t* qln = ql + n * 64;
+                    const uint8_t* qhn = qh + n * 32;
+                    const int8_t* scn = sc + n * 8;
+                    float* on = out + n * 128;
+                    for (int l = 0; l < 32; ++l) {
+                        const int is = l / 16;
+                        const int q1 = static_cast<int>((qln[l] & 0x0Fu) | ((qhn[l] & 3u) << 4)) - 32;
+                        const int q2 = static_cast<int>((qln[l + 32] & 0x0Fu) | (((qhn[l] >> 2) & 3u) << 4)) - 32;
+                        const int q3 = static_cast<int>((qln[l] >> 4) | (((qhn[l] >> 4) & 3u) << 4)) - 32;
+                        const int q4 = static_cast<int>((qln[l + 32] >> 4) | (((qhn[l] >> 6) & 3u) << 4)) - 32;
+                        on[l +  0] = d * scn[is + 0] * q1;
+                        on[l + 32] = d * scn[is + 2] * q2;
+                        on[l + 64] = d * scn[is + 4] * q3;
+                        on[l + 96] = d * scn[is + 6] * q4;
+                    }
+                }
+            }
+            return;
+        }
+        case DType::Q5_K: {
+            const uint32_t nb = K >> 8;
+            for (uint32_t b = 0; b < nb; ++b) {
+                const uint8_t* bp = src + b * 176u;
+                const float d    = xdna_f16_to_f32(static_cast<uint16_t>(bp[0] | (bp[1] << 8)));
+                const float dmin = xdna_f16_to_f32(static_cast<uint16_t>(bp[2] | (bp[3] << 8)));
+                const uint8_t* sc = bp + 4;
+                const uint8_t* qh = bp + 16;
+                const uint8_t* ql = bp + 48;
+                float* out = dst + (b << 8);
+                int is = 0;
+                uint8_t u1 = 1, u2 = 2;
+                for (int j = 0; j < 256; j += 64) {
+                    uint8_t sc1, m1, sc2, m2;
+                    xdna_get_scale_min_k4(is + 0, sc, sc1, m1);
+                    xdna_get_scale_min_k4(is + 1, sc, sc2, m2);
+                    const float d1 = d * sc1, min1 = dmin * m1;
+                    const float d2 = d * sc2, min2 = dmin * m2;
+                    for (int l = 0; l < 32; ++l) {
+                        out[j + l]      = d1 * static_cast<float>((ql[l] & 0x0Fu) + ((qh[l] & u1) ? 16u : 0u)) - min1;
+                        out[j + l + 32] = d2 * static_cast<float>((ql[l] >> 4)   + ((qh[l] & u2) ? 16u : 0u)) - min2;
+                    }
+                    ql += 32; is += 2; u1 <<= 2; u2 <<= 2;
+                }
+            }
+            return;
+        }
+        case DType::FP8_E4M3:
+            for (uint32_t i = 0; i < K; ++i) dst[i] = xdna_fp8_e4m3_to_f32(src[i]);
+            return;
+        case DType::MXFP4: {
+            const uint32_t nb = K >> 5;
+            for (uint32_t b = 0; b < nb; ++b) {
+                const uint8_t* bp = src + b * 17u;
+                const uint32_t e = bp[0];
+                const float sc = std::bit_cast<float>((e < 2u) ? (0x00400000u << e) : (e << 23u));
+                float* out = dst + (b << 5);
+                for (int j = 0; j < 16; ++j) {
+                    out[j]      = kMxfp4Lut[bp[1 + j] & 0x0Fu] * sc;
+                    out[j + 16] = kMxfp4Lut[bp[1 + j] >> 4]    * sc;
+                }
+            }
+            return;
+        }
+        default:
+            std::fill_n(dst, K, 0.0f);
+            return;
     }
 }
 
@@ -309,25 +764,33 @@ public:
             }
         }
 
-        // Check for optional compiled AIE2 XCLBIN directory ($SMOOTHINFER_XDNA_XCLBIN_DIR).
         if (const char* xdir = std::getenv("SMOOTHINFER_XDNA_XCLBIN_DIR"); xdir && xdir[0]) {
             xclbin_dir_ = xdir;
         }
-        // Probe live AIE hardware context creation (DRM_IOCTL_AMDXDNA_CREATE_HWCTX).
         hwctx_ready_ = try_create_hwctx(has_meta ? meta.cols : 4u);
 
         info_.unified_memory = true;
         info_.supports_dmabuf = true;
         info_.coherent_host_group_id = 1;
-        // XDNA NPU advertises dense/quantized GEMM + Copy (NOT paged attention or RoPE).
         info_.supported_ops = OpBit::Gemm | OpBit::Copy;
         info_.supported_quants = QuantBit::F32 | QuantBit::F16 | QuantBit::BF16 |
-                                 QuantBit::Q8_0 | QuantBit::Q4_0 | QuantBit::I8;
+                                 QuantBit::FP8_E4M3 | QuantBit::MXFP4 |
+                                 QuantBit::Q8_0 | QuantBit::Q4_0 |
+                                 QuantBit::Q4_K | QuantBit::Q5_K | QuantBit::Q6_K | QuantBit::I8;
 
-        char extra[448];
+        const char* exec_mode = hwctx_ready_
+            ? "live-hwctx"
+            :
+#if SI_XDNA_X86_64
+              (xdna_has_avx512() ? "shmem-avx512-fallback(no-xclbin)" : "shmem-cpu-fallback(no-xclbin)");
+#else
+              "shmem-cpu-fallback(no-xclbin)";
+#endif
+
+        char extra[480];
         std::snprintf(
             extra, sizeof(extra),
-            "dev=%s aie=%u.%u grid=%ux%u(core=%u,mem=%u,shim=%u) clk=%uMHz fw=%u.%u.%u.%u power=%s hwctx=%s",
+            "dev=%s aie=%u.%u grid=%ux%u(core=%u,mem=%u,shim=%u) clk=%uMHz fw=%u.%u.%u.%u power=%s exec=%s",
             dev_path_.c_str(),
             aie_major, aie_minor,
             has_meta ? meta.cols : 0u,
@@ -341,7 +804,7 @@ public:
             has_fw ? fw.patch : 0u,
             has_fw ? fw.build : 0u,
             has_pmode ? power_mode_name(pmode.power_mode) : "n/a",
-            hwctx_ready_ ? "live" : "shmem-tiled");
+            exec_mode);
         info_.extra_info = extra;
 
         return Status::ok();
@@ -370,7 +833,7 @@ public:
         if (xdna_ioctl(fd_, DRM_IOCTL_AMDXDNA_GET_BO_INFO, &bo_info) != 0) {
             drm_gem_close close_req{};
             close_req.handle = create_req.handle;
-            (void)xdna_ioctl(fd_, DRM_IOCTL_GEM_CLOSE, &close_req);
+            (void)xdna_ioctl(drm_fd_or_fd(), DRM_IOCTL_GEM_CLOSE, &close_req);
             return Status::device_error(
                 "DRM_IOCTL_AMDXDNA_GET_BO_INFO failed: " + std::string(std::strerror(errno)));
         }
@@ -447,8 +910,9 @@ public:
         return Status::ok();
     }
 
-    // AIE2-tiled GEMM operating directly on AMDXDNA_BO_SHMEM / zero-copy DMA-BUF allocations.
-    // Supports F32, F16, BF16, Q8_0, and Q4_0 weights (trans_b=true) for hybrid NPU-prefill!
+    // Multi-threaded SIMD GEMM operating directly on AMDXDNA_BO_SHMEM / zero-copy DMA-BUF memory
+    // (fallback when no compiled AIE2 XCLBIN is loaded). Supports F32, F16, BF16, FP8, MXFP4,
+    // Q8_0, Q4_0, Q4_K, Q5_K, Q6_K!
     Status op_gemm(Stream&, const Buffer& a, const Buffer& b, Buffer& c,
                    const GemmParams& p) override {
         if (p.M == 0 || p.N == 0 || p.K == 0) return Status::ok();
@@ -468,31 +932,95 @@ public:
 
         const std::size_t b_row_bytes = dtype_nbytes(p.b_dtype, p.K);
 
-        // 16x16 AIE2-column-aligned tiled execution over M x N.
-        constexpr uint32_t kTile = 16u;
-        for (uint32_t m0 = 0; m0 < p.M; m0 += kTile) {
-            const uint32_t m_end = std::min(p.M, m0 + kTile);
-            for (uint32_t n0 = 0; n0 < p.N; n0 += kTile) {
-                const uint32_t n_end = std::min(p.N, n0 + kTile);
-                for (uint32_t i = m0; i < m_end; ++i) {
-                    const float* ai = ap + static_cast<std::size_t>(i) * p.K;
-                    float* ci = cp + static_cast<std::size_t>(i) * p.N;
-                    for (uint32_t j = n0; j < n_end; ++j) {
-                        float acc = 0.0f;
-                        if (p.trans_b) {
-                            acc = aie2_tiled_dot(p.b_dtype, ai, bp + static_cast<std::size_t>(j) * b_row_bytes, p.K);
-                        } else {
-                            const auto* bf = reinterpret_cast<const float*>(bp);
-                            for (uint32_t k = 0; k < p.K; ++k) {
-                                acc += ai[k] * bf[static_cast<std::size_t>(k) * p.N + j];
-                            }
-                        }
-                        const float val = p.alpha * acc;
-                        ci[j] = (p.beta == 0.0f) ? val : (val + p.beta * ci[j]);
+        if (!p.trans_b) {
+            const auto* bf = reinterpret_cast<const float*>(bp);
+            pool_.parallel_for(p.M, [&](std::size_t m0, std::size_t m1) {
+                for (std::size_t i = m0; i < m1; ++i) {
+                    const float* ai = ap + i * p.K;
+                    float* ci = cp + i * p.N;
+                    if (p.beta == 0.0f) {
+                        std::fill_n(ci, p.N, 0.0f);
+                    } else if (p.beta != 1.0f) {
+                        for (uint32_t j = 0; j < p.N; ++j) ci[j] *= p.beta;
+                    }
+                    for (uint32_t k = 0; k < p.K; ++k) {
+                        const float av = p.alpha * ai[k];
+                        const float* bk = bf + static_cast<std::size_t>(k) * p.N;
+                        for (uint32_t j = 0; j < p.N; ++j) ci[j] += av * bk[j];
                     }
                 }
-            }
+            });
+            sync_bo(c, SYNC_DIRECT_FROM_DEVICE, 0, c.size_bytes());
+            return Status::ok();
         }
+
+#if SI_XDNA_X86_64
+        const bool use_avx512 = xdna_has_avx512();
+#else
+        const bool use_avx512 = false;
+#endif
+
+        // Parallelize across output columns N; each worker dequantizes a weight row ONCE
+        // and computes dot products across all M prompt tokens (4 rows at a time in AVX-512!).
+        pool_.parallel_for(p.N, [&](std::size_t n0, std::size_t n1) {
+            thread_local std::vector<float> w_row;
+            if (w_row.size() < p.K) w_row.resize(p.K);
+            float* wp = w_row.data();
+
+            for (std::size_t j = n0; j < n1; ++j) {
+                const uint8_t* brow = bp + j * b_row_bytes;
+                const float* w_use = nullptr;
+                if (p.b_dtype == DType::F32) {
+                    w_use = reinterpret_cast<const float*>(brow);
+                } else {
+#if SI_XDNA_X86_64
+                    if (use_avx512) {
+                        dequant_row_avx512(p.b_dtype, brow, wp, p.K);
+                    } else {
+                        dequant_row_scalar(p.b_dtype, brow, wp, p.K);
+                    }
+#else
+                    dequant_row_scalar(p.b_dtype, brow, wp, p.K);
+#endif
+                    w_use = wp;
+                }
+
+                uint32_t i = 0;
+#if SI_XDNA_X86_64
+                if (use_avx512) {
+                    for (; i + 4 <= p.M; i += 4) {
+                        float dots[4];
+                        dot_4x1_avx512(
+                            ap + static_cast<std::size_t>(i + 0) * p.K,
+                            ap + static_cast<std::size_t>(i + 1) * p.K,
+                            ap + static_cast<std::size_t>(i + 2) * p.K,
+                            ap + static_cast<std::size_t>(i + 3) * p.K,
+                            w_use, p.K, dots);
+                        for (uint32_t r = 0; r < 4; ++r) {
+                            float& dst = cp[static_cast<std::size_t>(i + r) * p.N + j];
+                            const float v = p.alpha * dots[r];
+                            dst = (p.beta == 0.0f) ? v : (v + p.beta * dst);
+                        }
+                    }
+                    for (; i < p.M; ++i) {
+                        const float d = dot_1x1_avx512(ap + static_cast<std::size_t>(i) * p.K, w_use, p.K);
+                        float& dst = cp[static_cast<std::size_t>(i) * p.N + j];
+                        const float v = p.alpha * d;
+                        dst = (p.beta == 0.0f) ? v : (v + p.beta * dst);
+                    }
+                    continue;
+                }
+#endif
+                for (; i < p.M; ++i) {
+                    const float* ai = ap + static_cast<std::size_t>(i) * p.K;
+                    float acc = 0.0f;
+                    for (uint32_t k = 0; k < p.K; ++k) acc += ai[k] * w_use[k];
+                    float& dst = cp[static_cast<std::size_t>(i) * p.N + j];
+                    const float v = p.alpha * acc;
+                    dst = (p.beta == 0.0f) ? v : (v + p.beta * dst);
+                }
+            }
+        });
 
         sync_bo(c, SYNC_DIRECT_FROM_DEVICE, 0, c.size_bytes());
         return Status::ok();
@@ -502,6 +1030,8 @@ public:
     Status synchronize() override { return Status::ok(); }
 
 private:
+    int drm_fd_or_fd() const noexcept { return fd_; }
+
     void sync_bo(const Buffer& buf, uint32_t dir, std::size_t off, std::size_t sz) const noexcept {
         if (auto* xb = dynamic_cast<const XdnaBuffer*>(&buf)) {
             amdxdna_drm_sync_bo sync{};
@@ -546,6 +1076,7 @@ private:
     std::string xclbin_dir_;
     DeviceInfo info_{};
     XdnaStream stream_;
+    MiniPool pool_;
 };
 
 Device& XdnaBuffer::device() const noexcept { return dev_; }

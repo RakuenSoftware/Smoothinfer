@@ -89,6 +89,11 @@ float vec_dot_quant_f32(DType b_dt, const float* a, const void* b_row, uint32_t 
 
 // AVX-512_VNNI accelerated Q8_1 activation x quantized weight dot product (returns false if dtype unsupported).
 bool vec_dot_q8_1_quant_vnni(DType b_dt, const BlockQ8_1* a_q8, const void* b_row, uint32_t k, float& out) noexcept;
+// 4-row simultaneous AVX-512_VNNI micro-kernel (shares Q8_1 activation loads across 4 weight rows).
+bool vec_dot_q8_1_quant_vnni_x4(DType b_dt, const BlockQ8_1* a_q8,
+                                const void* row0, const void* row1,
+                                const void* row2, const void* row3,
+                                uint32_t k, float out[4]) noexcept;
 
 // High-bandwidth Q8_1 activation x GGML MXFP4 weight dot product (AVX-512 VNNI / AVX-VNNI / AVX2 / scalar).
 float vec_dot_mxfp4_q8_1(const BlockQ8_1* a_q8, const void* b_row, uint32_t k) noexcept;

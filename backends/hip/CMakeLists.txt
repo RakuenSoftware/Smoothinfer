@@ -44,3 +44,7 @@ endif()
 target_compile_definitions(si_hip PRIVATE
   SI_VERSION_STRING="${PROJECT_VERSION}"
 )
+
+target_compile_options(si_hip PRIVATE
+  $<$<COMPILE_LANGUAGE:HIP>:-munsafe-fp-atomics>
+)

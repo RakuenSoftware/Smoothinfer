@@ -25,6 +25,7 @@
 #include "attention_spv.hpp"
 #include "embedding_spv.hpp"
 #include "gemm_quant_spv.hpp"
+#include "gemm_quant_wmma_spv.hpp"
 #include "gemm_spv.hpp"
 #include "kv_store_spv.hpp"
 #include "qk_norm_rope_spv.hpp"
@@ -154,8 +155,8 @@ private:
 
 class VulkanDevice final : public Device {
 public:
-    VulkanDevice(VkPhysicalDevice phys, uint32_t index)
-        : phys_(phys), index_(index), stream_(*this) {}
+    VulkanDevice(VkInstance instance, VkPhysicalDevice phys, uint32_t index)
+        : instance_(instance), phys_(phys), index_(index), stream_(*this) {}
 
     ~VulkanDevice() override {
         if (device_ != VK_NULL_HANDLE) {
@@ -172,6 +173,11 @@ public:
             destroy_pipeline(pipe_rope_);
             destroy_pipeline(pipe_gemm_);
             destroy_pipeline(pipe_gemm_quant_);
+            destroy_pipeline(pipe_gemm_quant_wmma_);
+            for (auto& pb : pipe_gemm_quant_m1_) destroy_pipeline(pb);
+            for (auto& pb : pipe_gemm_quant_gen_) destroy_pipeline(pb);
+            for (auto& pb : pipe_gemm_wmma_64_) destroy_pipeline(pb);
+            for (auto& pb : pipe_gemm_wmma_128_) destroy_pipeline(pb);
             destroy_pipeline(pipe_attention_);
             destroy_pipeline(pipe_attention_prefill_);
             destroy_pipeline(pipe_attention_splitk_);
@@ -190,6 +196,9 @@ public:
     Status init() {
         VkPhysicalDeviceDriverProperties driver_props{};
         driver_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES;
+        VkPhysicalDeviceSubgroupSizeControlProperties sg_props{};
+        sg_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES;
+        driver_props.pNext = &sg_props;
         VkPhysicalDeviceProperties2 props2{};
         props2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
         props2.pNext = &driver_props;
@@ -235,9 +244,92 @@ public:
         std::vector<const char*> enabled_exts;
         const bool has_ext_mem_fd = avail_exts.count(VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME) > 0;
         const bool has_dmabuf = avail_exts.count(VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME) > 0;
+        const bool has_push_desc = avail_exts.count(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME) > 0;
+        const bool has_coop_ext = avail_exts.count(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME) > 0;
         if (has_ext_mem_fd) enabled_exts.push_back(VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME);
         if (has_dmabuf) enabled_exts.push_back(VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME);
+        if (has_push_desc) enabled_exts.push_back(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
         supports_dmabuf_ = has_ext_mem_fd && has_dmabuf;
+
+        // Query Vulkan 1.2/1.3 & cooperative matrix capabilities before enabling them.
+        const bool dev_vk13 = (props.apiVersion >= VK_API_VERSION_1_3);
+        VkPhysicalDeviceVulkan12Features q_vk12{};
+        q_vk12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+        VkPhysicalDeviceVulkan13Features q_vk13{};
+        q_vk13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
+        VkPhysicalDeviceCooperativeMatrixFeaturesKHR q_coop{};
+        q_coop.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR;
+
+        VkPhysicalDeviceFeatures2 q_feats2{};
+        q_feats2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        void** fnext = &q_feats2.pNext;
+        *fnext = &q_vk12; fnext = &q_vk12.pNext;
+        if (dev_vk13) { *fnext = &q_vk13; fnext = &q_vk13.pNext; }
+        if (has_coop_ext) { *fnext = &q_coop; fnext = &q_coop.pNext; }
+        vkGetPhysicalDeviceFeatures2(phys_, &q_feats2);
+
+        const bool can_wave32 = dev_vk13 &&
+                                q_vk13.subgroupSizeControl == VK_TRUE &&
+                                q_vk13.computeFullSubgroups == VK_TRUE &&
+                                (sg_props.requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT) != 0 &&
+                                sg_props.minSubgroupSize <= 32u &&
+                                sg_props.maxSubgroupSize >= 32u;
+        supports_wave32_ = can_wave32;
+
+        bool can_coop_f16_f32_16x16x16 = false;
+        if (dev_vk13 && has_coop_ext && q_coop.cooperativeMatrix == VK_TRUE &&
+            q_vk12.shaderFloat16 == VK_TRUE && q_vk12.vulkanMemoryModel == VK_TRUE &&
+            q_vk12.vulkanMemoryModelDeviceScope == VK_TRUE && can_wave32) {
+            auto get_coop_props = reinterpret_cast<PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR>(
+                vkGetInstanceProcAddr(instance_, "vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR"));
+            if (get_coop_props) {
+                uint32_t cm_cnt = 0;
+                if (get_coop_props(phys_, &cm_cnt, nullptr) == VK_SUCCESS && cm_cnt > 0) {
+                    std::vector<VkCooperativeMatrixPropertiesKHR> cm_props(
+                        cm_cnt, VkCooperativeMatrixPropertiesKHR{
+                                    VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR, nullptr,
+                                    0, 0, 0, VK_COMPONENT_TYPE_FLOAT16_KHR, VK_COMPONENT_TYPE_FLOAT16_KHR,
+                                    VK_COMPONENT_TYPE_FLOAT16_KHR, VK_COMPONENT_TYPE_FLOAT16_KHR,
+                                    VK_FALSE, VK_SCOPE_SUBGROUP_KHR});
+                    if (get_coop_props(phys_, &cm_cnt, cm_props.data()) == VK_SUCCESS) {
+                        for (const auto& cm : cm_props) {
+                            if (cm.MSize == 16u && cm.NSize == 16u && cm.KSize == 16u &&
+                                cm.AType == VK_COMPONENT_TYPE_FLOAT16_KHR &&
+                                cm.BType == VK_COMPONENT_TYPE_FLOAT16_KHR &&
+                                cm.CType == VK_COMPONENT_TYPE_FLOAT32_KHR &&
+                                cm.ResultType == VK_COMPONENT_TYPE_FLOAT32_KHR &&
+                                cm.scope == VK_SCOPE_SUBGROUP_KHR) {
+                                can_coop_f16_f32_16x16x16 = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (const char* no_wmma = std::getenv("SMOOTHINFER_VK_NO_WMMA"); no_wmma && std::strcmp(no_wmma, "1") == 0) {
+            can_coop_f16_f32_16x16x16 = false;
+        }
+        if (can_coop_f16_f32_16x16x16) {
+            enabled_exts.push_back(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
+        }
+
+        VkPhysicalDeviceVulkan12Features en_vk12{};
+        en_vk12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+        if (q_vk12.shaderFloat16) en_vk12.shaderFloat16 = VK_TRUE;
+        if (q_vk12.vulkanMemoryModel) en_vk12.vulkanMemoryModel = VK_TRUE;
+        if (q_vk12.vulkanMemoryModelDeviceScope) en_vk12.vulkanMemoryModelDeviceScope = VK_TRUE;
+
+        VkPhysicalDeviceVulkan13Features en_vk13{};
+        en_vk13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
+        if (can_wave32) {
+            en_vk13.subgroupSizeControl = VK_TRUE;
+            en_vk13.computeFullSubgroups = VK_TRUE;
+        }
+
+        VkPhysicalDeviceCooperativeMatrixFeaturesKHR en_coop{};
+        en_coop.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR;
+        en_coop.cooperativeMatrix = can_coop_f16_f32_16x16x16 ? VK_TRUE : VK_FALSE;
 
         float priority = 1.0f;
         VkDeviceQueueCreateInfo qci{};
@@ -252,6 +344,10 @@ public:
         dci.pQueueCreateInfos = &qci;
         dci.enabledExtensionCount = static_cast<uint32_t>(enabled_exts.size());
         dci.ppEnabledExtensionNames = enabled_exts.data();
+        dci.pNext = &en_vk12;
+        void** dnext = &en_vk12.pNext;
+        if (dev_vk13) { *dnext = &en_vk13; dnext = &en_vk13.pNext; }
+        if (can_coop_f16_f32_16x16x16) { *dnext = &en_coop; dnext = &en_coop.pNext; }
 
         VkResult r = vkCreateDevice(phys_, &dci, nullptr, &device_);
         if (r != VK_SUCCESS) {
@@ -259,6 +355,13 @@ public:
         }
 
         vkGetDeviceQueue(device_, queue_family_, 0, &queue_);
+
+        if (has_push_desc) {
+            cmd_push_descriptor_set_fn_ = reinterpret_cast<PFN_vkCmdPushDescriptorSetKHR>(
+                vkGetDeviceProcAddr(device_, "vkCmdPushDescriptorSetKHR"));
+            supports_push_desc_ = (cmd_push_descriptor_set_fn_ != nullptr);
+        }
+        supports_coop_mat_ = can_coop_f16_f32_16x16x16;
 
         if (supports_dmabuf_) {
             get_memory_fd_fn_ = reinterpret_cast<PFN_vkGetMemoryFdKHR>(
@@ -313,17 +416,30 @@ public:
         Status st;
         if (!(st = create_pipeline(spirv::add_spv, spirv::add_spv_words, 3, 4, pipe_add_))) return st;
         if (!(st = create_pipeline(spirv::silu_mul_spv, spirv::silu_mul_spv_words, 3, 8, pipe_silu_mul_))) return st;
-        if (!(st = create_pipeline(spirv::rmsnorm_spv, spirv::rmsnorm_spv_words, 3, 16, pipe_rmsnorm_))) return st;
+        if (!(st = create_pipeline(spirv::rmsnorm_spv, spirv::rmsnorm_spv_words, 3, 16, pipe_rmsnorm_, supports_wave32_ ? 32u : 0u))) return st;
         if (!(st = create_pipeline(spirv::softmax_spv, spirv::softmax_spv_words, 2, 8, pipe_softmax_))) return st;
         if (!(st = create_pipeline(spirv::rope_spv, spirv::rope_spv_words, 2, 24, pipe_rope_))) return st;
         if (!(st = create_pipeline(spirv::gemm_spv, spirv::gemm_spv_words, 3, 24, pipe_gemm_))) return st;
-        if (!(st = create_pipeline(spirv::gemm_quant_spv, spirv::gemm_quant_spv_words, 3, 24, pipe_gemm_quant_))) return st;
-        if (!(st = create_pipeline(spirv::attention_spv, spirv::attention_spv_words, 4, 44, pipe_attention_))) return st;
-        if (!(st = create_pipeline(spirv::attention_prefill_spv, spirv::attention_prefill_spv_words, 4, 44, pipe_attention_prefill_))) return st;
-        if (!(st = create_pipeline(spirv::attention_splitk_spv, spirv::attention_splitk_spv_words, 5, 36, pipe_attention_splitk_))) return st;
+        if (!(st = create_pipeline(spirv::gemm_quant_spv, spirv::gemm_quant_spv_words, 3, 24, pipe_gemm_quant_,
+                                   supports_wave32_ ? 32u : 0u))) return st;
+        if (supports_coop_mat_) {
+            Status wst = create_pipeline(spirv::gemm_quant_wmma_spv, spirv::gemm_quant_wmma_spv_words,
+                                         3, 24, pipe_gemm_quant_wmma_, 32u);
+            if (!wst) {
+                destroy_pipeline(pipe_gemm_quant_wmma_);
+                supports_coop_mat_ = false;
+            }
+        }
+        if (const char* wm_env = std::getenv("SMOOTHINFER_VK_WMMA_MIN_M"); wm_env && wm_env[0]) {
+            const int v = std::atoi(wm_env);
+            if (v >= 1) wmma_min_m_ = static_cast<uint32_t>(v);
+        }
+        if (!(st = create_pipeline(spirv::attention_spv, spirv::attention_spv_words, 4, 44, pipe_attention_, supports_wave32_ ? 32u : 0u))) return st;
+        if (!(st = create_pipeline(spirv::attention_prefill_spv, spirv::attention_prefill_spv_words, 4, 44, pipe_attention_prefill_, supports_wave32_ ? 32u : 0u))) return st;
+        if (!(st = create_pipeline(spirv::attention_splitk_spv, spirv::attention_splitk_spv_words, 5, 36, pipe_attention_splitk_, supports_wave32_ ? 32u : 0u))) return st;
         if (!(st = create_pipeline(spirv::attention_reduce_spv, spirv::attention_reduce_spv_words, 3, 16, pipe_attention_reduce_))) return st;
         if (!(st = create_pipeline(spirv::kv_store_spv, spirv::kv_store_spv_words, 4, 20, pipe_kv_store_))) return st;
-        if (!(st = create_pipeline(spirv::qk_norm_rope_spv, spirv::qk_norm_rope_spv_words, 4, 32, pipe_qk_norm_rope_))) return st;
+        if (!(st = create_pipeline(spirv::qk_norm_rope_spv, spirv::qk_norm_rope_spv_words, 4, 32, pipe_qk_norm_rope_, supports_wave32_ ? 32u : 0u))) return st;
         if (!(st = create_pipeline(spirv::embedding_spv, spirv::embedding_spv_words, 3, 20, pipe_embedding_))) return st;
         if (!(st = create_pipeline(spirv::scale_bias_add_spv, spirv::scale_bias_add_spv_words, 2, 16, pipe_scale_bias_add_))) return st;
 
@@ -353,7 +469,11 @@ public:
             }
         }
         if (info_.kind == DeviceKind::IntegratedGpu) {
-            info_.mem_total_bytes = std::max(dev_local_mem, max_heap);
+            uint64_t total_heaps = 0;
+            for (uint32_t i = 0; i < mem_props_.memoryHeapCount; ++i) {
+                total_heaps += mem_props_.memoryHeaps[i].size;
+            }
+            info_.mem_total_bytes = std::max({dev_local_mem, max_heap, total_heaps});
         } else {
             info_.mem_total_bytes = dev_local_mem > 0 ? dev_local_mem : max_heap;
         }
@@ -371,13 +491,16 @@ public:
                                  QuantBit::Q6_K | QuantBit::IQ4_NL | QuantBit::IQ4_XS;
 
         char extra[640];
-        std::snprintf(extra, sizeof(extra), "vk=%u.%u.%u driver=%s (%s) dmabuf=%s",
+        std::snprintf(extra, sizeof(extra), "vk=%u.%u.%u driver=%s (%s) dmabuf=%s wmma=%s wave32=%s push_desc=%s",
                       VK_API_VERSION_MAJOR(props.apiVersion),
                       VK_API_VERSION_MINOR(props.apiVersion),
                       VK_API_VERSION_PATCH(props.apiVersion),
                       driver_props.driverName,
                       driver_props.driverInfo,
-                      supports_dmabuf_ ? "yes" : "no");
+                      supports_dmabuf_ ? "yes" : "no",
+                      supports_coop_mat_ ? "16x16x16" : "no",
+                      supports_wave32_ ? "yes" : "no",
+                      supports_push_desc_ ? "yes" : "no");
         info_.extra_info = extra;
 
         return Status::ok();
@@ -478,6 +601,18 @@ public:
 
         VkDeviceMemory mem = VK_NULL_HANDLE;
         r = vkAllocateMemory(device_, &mai, nullptr, &mem);
+        if (r != VK_SUCCESS && info_.unified_memory && !want_dmabuf) {
+            // On APUs (e.g. Radeon 780M), fall back from carveout VRAM heap to GTT host-coherent heap.
+            const uint32_t gtt_mask = req.memoryTypeBits & ~(1u << mem_type);
+            const uint32_t fallback_mt = find_memory_type(
+                gtt_mask, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+            if (fallback_mt != UINT32_MAX) {
+                mai.memoryTypeIndex = fallback_mt;
+                mem_type = fallback_mt;
+                map_memory = true;
+                r = vkAllocateMemory(device_, &mai, nullptr, &mem);
+            }
+        }
         if (r != VK_SUCCESS) {
             vkDestroyBuffer(device_, buf, nullptr);
             return Status::out_of_memory("vkAllocateMemory failed: " + vk_result_str(r));
@@ -770,6 +905,7 @@ public:
             return Status::unimplemented("vulkan op_gemm requires F32 activations");
         }
         if (p.M == 0 || p.N == 0 || p.K == 0) return Status::ok();
+        const double flops = 2.0 * static_cast<double>(p.M) * static_cast<double>(p.N) * static_cast<double>(p.K);
         if (p.b_dtype == DType::F32) {
             struct Push {
                 uint32_t M;
@@ -779,9 +915,9 @@ public:
                 float alpha;
                 float beta;
             } pc{p.M, p.N, p.K, p.trans_b ? 1u : 0u, p.alpha, p.beta};
-            const uint32_t gx = (p.N + 15u) / 16u;
-            const uint32_t gy = (p.M + 15u) / 16u;
-            return dispatch_compute(pipe_gemm_, {&a, &b, &c}, &pc, sizeof(pc), gx, gy, 1);
+            const uint32_t gx = (p.N + 63u) / 64u;
+            const uint32_t gy = (p.M + 63u) / 64u;
+            return dispatch_compute(pipe_gemm_, {&a, &b, &c}, &pc, sizeof(pc), gx, gy, 1, flops);
         }
         if (!p.trans_b) {
             return Status::invalid_argument("vulkan quantized op_gemm requires trans_b=true");
@@ -798,9 +934,34 @@ public:
             float alpha;
             float beta;
         } pc{p.M, p.N, p.K, dt_code, p.alpha, p.beta};
+        if (supports_coop_mat_ && p.M >= wmma_min_m_) {
+            const bool big_m = (p.M >= 96u);
+            const uint32_t bm = big_m ? 128u : 64u;
+            const PipelineBundle* pipe = get_specialized_wmma_pipeline(dt_code, big_m);
+            if (!pipe) {
+                pipe = &pipe_gemm_quant_wmma_;
+                const uint32_t gx = (p.N + 63u) / 64u;
+                const uint32_t gy = (p.M + 63u) / 64u;
+                return dispatch_compute(*pipe, {&a, &b, &c}, &pc, sizeof(pc), gx, gy, 1, flops);
+            }
+            const uint32_t gx = (p.N + 63u) / 64u;
+            const uint32_t gy = (p.M + bm - 1u) / bm;
+            return dispatch_compute(*pipe, {&a, &b, &c}, &pc, sizeof(pc), gx, gy, 1, flops);
+        }
+        if (p.M == 1u) {
+            const bool fast_2col = (dt_code == 3u || dt_code == 5u || dt_code == 6u);
+            const PipelineBundle* pipe = get_specialized_quant_pipeline(dt_code, fast_2col ? 2u : 1u);
+            if (pipe) {
+                const uint32_t gx = fast_2col ? ((p.N + 7u) / 8u) : ((p.N + 3u) / 4u);
+                return dispatch_compute(*pipe, {&a, &b, &c}, &pc, sizeof(pc), gx, 1u, 1u, flops);
+            }
+        }
+        const PipelineBundle* gpipe = get_specialized_quant_pipeline(dt_code, 0u);
         const uint32_t gx = (p.N + 3u) / 4u;
         const uint32_t gy = (p.M + 3u) / 4u;
-        return dispatch_compute(pipe_gemm_quant_, {&a, &b, &c}, &pc, sizeof(pc), gx, gy, 1);
+        // Penalize non-WMMA multi-row quant GEMM in batch budget so slow GPUs also avoid TDR timeouts.
+        const double eff_flops = (p.M >= 4u) ? (flops * 4.0) : flops;
+        return dispatch_compute(gpipe ? *gpipe : pipe_gemm_quant_, {&a, &b, &c}, &pc, sizeof(pc), gx, gy, 1, eff_flops);
     }
 
     Status op_embedding(Stream&, const Buffer& table, const Buffer& token_ids,
@@ -938,9 +1099,10 @@ public:
             uint32_t kv_dtype;
         } pc{p.seq_q, p.seq_kv, p.n_heads, p.n_kv_heads, p.head_dim, p.pos_offset, scale,
              p.causal ? 1u : 0u, p.sliding_window, p.logit_softcap, kv_dt};
-        // FlashAttention-2 tiled prefill (Br=4 x Bc=8 shared KV tiles) for multi-token prefill.
+        // FlashAttention-2 tiled prefill (Wave32 Br=8 x Bc=12 for head_dim<=128, Br=4 x Bc=6 for <=256).
         if (p.seq_q >= 8u && p.head_dim <= 256u) {
-            const uint32_t gx = (p.seq_q + 3u) / 4u;
+            const uint32_t br = (p.head_dim <= 128u) ? 8u : 4u;
+            const uint32_t gx = (p.seq_q + br - 1u) / br;
             return dispatch_compute(pipe_attention_prefill_, {&q, &k, &v, &out}, &pc, sizeof(pc), gx, p.n_heads, 1);
         }
         const uint32_t gx = p.seq_q * p.n_heads;
@@ -960,7 +1122,8 @@ private:
 
     Status create_pipeline(const uint32_t* code, std::size_t words,
                            uint32_t num_bindings, uint32_t push_size,
-                           PipelineBundle& out) {
+                           PipelineBundle& out, uint32_t required_subgroup_size = 0,
+                           const uint32_t* spec_vals = nullptr, uint32_t spec_count = 0) {
         out.num_bindings = num_bindings;
         out.push_size = push_size;
 
@@ -974,6 +1137,9 @@ private:
 
         VkDescriptorSetLayoutCreateInfo dslci{};
         dslci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+        if (supports_push_desc_) {
+            dslci.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR;
+        }
         dslci.bindingCount = num_bindings;
         dslci.pBindings = bindings.data();
         VkResult r = vkCreateDescriptorSetLayout(device_, &dslci, nullptr, &out.dsl);
@@ -1007,12 +1173,37 @@ private:
             return Status::device_error("vkCreateShaderModule failed: " + vk_result_str(r));
         }
 
+        VkPipelineShaderStageRequiredSubgroupSizeCreateInfo sg_req{};
+        sg_req.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO;
+        sg_req.requiredSubgroupSize = required_subgroup_size;
+
+        VkSpecializationMapEntry spec_entries[4]{};
+        VkSpecializationInfo spec_info{};
+        if (spec_vals && spec_count > 0u && spec_count <= 4u) {
+            for (uint32_t i = 0u; i < spec_count; ++i) {
+                spec_entries[i].constantID = i;
+                spec_entries[i].offset = i * static_cast<uint32_t>(sizeof(uint32_t));
+                spec_entries[i].size = sizeof(uint32_t);
+            }
+            spec_info.mapEntryCount = spec_count;
+            spec_info.pMapEntries = spec_entries;
+            spec_info.dataSize = spec_count * sizeof(uint32_t);
+            spec_info.pData = spec_vals;
+        }
+
         VkComputePipelineCreateInfo cpci{};
         cpci.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
         cpci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
         cpci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
         cpci.stage.module = mod;
         cpci.stage.pName = "main";
+        if (spec_vals && spec_count > 0u && spec_count <= 4u) {
+            cpci.stage.pSpecializationInfo = &spec_info;
+        }
+        if (required_subgroup_size > 0u && supports_wave32_) {
+            cpci.stage.flags = VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT;
+            cpci.stage.pNext = &sg_req;
+        }
         cpci.layout = out.layout;
 
         r = vkCreateComputePipelines(device_, VK_NULL_HANDLE, 1, &cpci, nullptr, &out.pipeline);
@@ -1021,6 +1212,34 @@ private:
             return Status::device_error("vkCreateComputePipelines failed: " + vk_result_str(r));
         }
         return Status::ok();
+    }
+
+    const PipelineBundle* get_specialized_quant_pipeline(uint32_t dt_code, uint32_t spec_m1) {
+        if (dt_code == 0u || dt_code >= 17u) return nullptr;
+        std::lock_guard<std::mutex> lock(pipe_cache_mutex_);
+        PipelineBundle& slot = (spec_m1 > 0u) ? pipe_gemm_quant_m1_[dt_code] : pipe_gemm_quant_gen_[dt_code];
+        if (slot.pipeline != VK_NULL_HANDLE) return &slot;
+        const uint32_t spec[2] = {dt_code, spec_m1};
+        if (!create_pipeline(spirv::gemm_quant_spv, spirv::gemm_quant_spv_words, 3, 24, slot,
+                             supports_wave32_ ? 32u : 0u, spec, 2u)) {
+            destroy_pipeline(slot);
+            return nullptr;
+        }
+        return &slot;
+    }
+
+    const PipelineBundle* get_specialized_wmma_pipeline(uint32_t dt_code, bool big_m) {
+        if (!supports_coop_mat_ || dt_code == 0u || dt_code >= 17u) return nullptr;
+        std::lock_guard<std::mutex> lock(pipe_cache_mutex_);
+        PipelineBundle& slot = big_m ? pipe_gemm_wmma_128_[dt_code] : pipe_gemm_wmma_64_[dt_code];
+        if (slot.pipeline != VK_NULL_HANDLE) return &slot;
+        const uint32_t spec[2] = {dt_code, big_m ? 128u : 64u};
+        if (!create_pipeline(spirv::gemm_quant_wmma_spv, spirv::gemm_quant_wmma_spv_words, 3, 24, slot,
+                             32u, spec, 2u)) {
+            destroy_pipeline(slot);
+            return nullptr;
+        }
+        return &slot;
     }
 
     void destroy_pipeline(PipelineBundle& p) {
@@ -1072,6 +1291,7 @@ private:
         }
         recording_ = true;
         recorded_ops_ = 0;
+        recorded_work_flops_ = 0.0;
         return Status::ok();
     }
 
@@ -1092,8 +1312,9 @@ private:
         VkResult r = vkEndCommandBuffer(cmd_buf_);
         recording_ = false;
         recorded_ops_ = 0;
+        recorded_work_flops_ = 0.0;
         if (r != VK_SUCCESS) {
-            vkResetDescriptorPool(device_, desc_pool_, 0);
+            if (!supports_push_desc_) vkResetDescriptorPool(device_, desc_pool_, 0);
             for (const auto& h : pending_retire_) recycle_or_destroy_locked(h);
             pending_retire_.clear();
             pending_retire_bytes_ = 0;
@@ -1111,7 +1332,7 @@ private:
         }
 
         // Bulk-reset all transient descriptor sets in O(1) and recycle retired buffers!
-        vkResetDescriptorPool(device_, desc_pool_, 0);
+        if (!supports_push_desc_) vkResetDescriptorPool(device_, desc_pool_, 0);
         for (const auto& h : pending_retire_) {
             recycle_or_destroy_locked(h);
         }
@@ -1154,30 +1375,23 @@ private:
     Status dispatch_compute(const PipelineBundle& pipe,
                             const std::vector<const Buffer*>& buffers,
                             const void* push_data, uint32_t push_size,
-                            uint32_t gx, uint32_t gy, uint32_t gz) {
+                            uint32_t gx, uint32_t gy, uint32_t gz,
+                            double work_flops = 0.0) {
         if (buffers.size() != pipe.num_bindings) {
             return Status::invalid_argument("Vulkan dispatch binding count mismatch");
         }
 
         std::lock_guard<std::mutex> lock(queue_mutex_);
 
-        if (recording_ && (recorded_ops_ >= kMaxBatchedOps || pending_retire_bytes_ >= kMaxPendingRetireBytes)) {
+        if (recording_ &&
+            (recorded_ops_ >= kMaxBatchedOps ||
+             pending_retire_bytes_ >= kMaxPendingRetireBytes ||
+             (recorded_ops_ > 0 && recorded_work_flops_ + work_flops > (supports_coop_mat_ ? kMaxBatchedFlopsWmma : kMaxBatchedFlops)))) {
             Status st = flush_batch_locked();
             if (!st) return st;
         }
         Status st = begin_batch_locked();
         if (!st) return st;
-
-        VkDescriptorSetAllocateInfo dsai{};
-        dsai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
-        dsai.descriptorPool = desc_pool_;
-        dsai.descriptorSetCount = 1;
-        dsai.pSetLayouts = &pipe.dsl;
-        VkDescriptorSet dset = VK_NULL_HANDLE;
-        VkResult r = vkAllocateDescriptorSets(device_, &dsai, &dset);
-        if (r != VK_SUCCESS) {
-            return Status::device_error("vkAllocateDescriptorSets failed: " + vk_result_str(r));
-        }
 
         VkDescriptorBufferInfo buf_infos[8];
         VkWriteDescriptorSet writes[8];
@@ -1193,17 +1407,33 @@ private:
 
             writes[i] = {};
             writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-            writes[i].dstSet = dset;
             writes[i].dstBinding = static_cast<uint32_t>(i);
             writes[i].descriptorCount = 1;
             writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
             writes[i].pBufferInfo = &buf_infos[i];
         }
-        vkUpdateDescriptorSets(device_, static_cast<uint32_t>(buffers.size()), writes, 0, nullptr);
 
         vkCmdBindPipeline(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, pipe.pipeline);
-        vkCmdBindDescriptorSets(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, pipe.layout,
-                                0, 1, &dset, 0, nullptr);
+        if (supports_push_desc_) {
+            cmd_push_descriptor_set_fn_(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, pipe.layout, 0,
+                                        static_cast<uint32_t>(buffers.size()), writes);
+        } else {
+            VkDescriptorSetAllocateInfo dsai{};
+            dsai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+            dsai.descriptorPool = desc_pool_;
+            dsai.descriptorSetCount = 1;
+            dsai.pSetLayouts = &pipe.dsl;
+            VkDescriptorSet dset = VK_NULL_HANDLE;
+            VkResult r = vkAllocateDescriptorSets(device_, &dsai, &dset);
+            if (r != VK_SUCCESS) {
+                return Status::device_error("vkAllocateDescriptorSets failed: " + vk_result_str(r));
+            }
+            for (std::size_t i = 0; i < buffers.size(); ++i) writes[i].dstSet = dset;
+            vkUpdateDescriptorSets(device_, static_cast<uint32_t>(buffers.size()), writes, 0, nullptr);
+            vkCmdBindDescriptorSets(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, pipe.layout,
+                                    0, 1, &dset, 0, nullptr);
+        }
+
         if (push_data && push_size > 0) {
             vkCmdPushConstants(cmd_buf_, pipe.layout, VK_SHADER_STAGE_COMPUTE_BIT,
                                0, push_size, push_data);
@@ -1222,21 +1452,26 @@ private:
                              0, 1, &mb, 0, nullptr, 0, nullptr);
 
         ++recorded_ops_;
+        recorded_work_flops_ += work_flops;
         return Status::ok();
     }
 
     static constexpr uint32_t kMaxBatchedOps = 1536;
+    static constexpr double kMaxBatchedFlops = 120.0e9;      // Safe budget for non-WMMA GPUs
+    static constexpr double kMaxBatchedFlopsWmma = 600.0e9;  // ~150ms budget for WMMA prefill
     static constexpr std::size_t kMaxPoolableBufBytes = 16ull * 1024ull * 1024ull;
     static constexpr std::size_t kMaxFreePoolBytes = 64ull * 1024ull * 1024ull;
     static constexpr std::size_t kMaxPendingRetireBytes = 64ull * 1024ull * 1024ull;
 
     bool recording_ = false;
     uint32_t recorded_ops_ = 0;
+    double recorded_work_flops_ = 0.0;
     std::unordered_map<uint64_t, std::vector<VkAllocHandle>> free_pool_;
     std::size_t free_pool_bytes_ = 0;
     std::vector<VkAllocHandle> pending_retire_;
     std::size_t pending_retire_bytes_ = 0;
 
+    VkInstance instance_ = VK_NULL_HANDLE;
     VkPhysicalDevice phys_ = VK_NULL_HANDLE;
     uint32_t index_ = 0;
     VkDevice device_ = VK_NULL_HANDLE;
@@ -1249,8 +1484,13 @@ private:
     VkPhysicalDeviceMemoryProperties mem_props_{};
 
     bool supports_dmabuf_ = false;
+    bool supports_push_desc_ = false;
+    bool supports_wave32_ = false;
+    bool supports_coop_mat_ = false;
+    uint32_t wmma_min_m_ = 16u;
     PFN_vkGetMemoryFdKHR get_memory_fd_fn_ = nullptr;
     PFN_vkGetMemoryFdPropertiesKHR get_memory_fd_props_fn_ = nullptr;
+    PFN_vkCmdPushDescriptorSetKHR cmd_push_descriptor_set_fn_ = nullptr;
 
     PipelineBundle pipe_add_{};
     PipelineBundle pipe_silu_mul_{};
@@ -1259,6 +1499,12 @@ private:
     PipelineBundle pipe_rope_{};
     PipelineBundle pipe_gemm_{};
     PipelineBundle pipe_gemm_quant_{};
+    PipelineBundle pipe_gemm_quant_wmma_{};
+    PipelineBundle pipe_gemm_quant_m1_[17]{};
+    PipelineBundle pipe_gemm_quant_gen_[17]{};
+    PipelineBundle pipe_gemm_wmma_64_[17]{};
+    PipelineBundle pipe_gemm_wmma_128_[17]{};
+    std::mutex pipe_cache_mutex_;
     PipelineBundle pipe_attention_{};
     PipelineBundle pipe_attention_prefill_{};
     PipelineBundle pipe_attention_splitk_{};
@@ -1312,7 +1558,12 @@ public:
         app.applicationVersion = VK_MAKE_VERSION(0, 1, 0);
         app.pEngineName = "Smoothinfer";
         app.engineVersion = VK_MAKE_VERSION(0, 1, 0);
-        app.apiVersion = VK_API_VERSION_1_2;
+        uint32_t loader_ver = VK_API_VERSION_1_2;
+        if (vkEnumerateInstanceVersion(&loader_ver) == VK_SUCCESS && loader_ver >= VK_API_VERSION_1_3) {
+            app.apiVersion = VK_API_VERSION_1_3;
+        } else {
+            app.apiVersion = VK_API_VERSION_1_2;
+        }
 
         VkInstanceCreateInfo ici{};
         ici.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
@@ -1342,7 +1593,7 @@ public:
             if (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU && !allow_cpu) {
                 continue;
             }
-            auto dev = std::make_unique<VulkanDevice>(phys, dev_idx);
+            auto dev = std::make_unique<VulkanDevice>(instance_, phys, dev_idx);
             if (dev->init()) {
                 devices_.push_back(std::move(dev));
                 ++dev_idx;

@@ -210,7 +210,7 @@ __global__ void k_hc_write(const float* __restrict__ Y, const float* __restrict_
 //   sum[t, d] = sum_{c=0..hc-1} W_read[c] * H[t, c*H + d]
 //   X_out[t, d] = sum[t, d] * rsqrt(mean(sum^2) + eps) * NormW[d]
 // Grid = (tokens), block = 256.
-__global__ void __launch_bounds__(256)
+__global__ void __launch_bounds__(1024)
 k_hc_static_read(const float* __restrict__ H,
                  const float* __restrict__ W_read,
                  const float* __restrict__ NormW,
@@ -218,17 +218,63 @@ k_hc_static_read(const float* __restrict__ H,
                  uint32_t tokens, uint32_t hidden_dim, uint32_t hc_count, float eps) {
     const uint32_t t = blockIdx.x;
     if (t >= tokens) return;
-    const uint32_t tid = threadIdx.x;
-    const uint32_t hn = hc_count * hidden_dim;
+    const uint32_t tid     = threadIdx.x;
+    const uint32_t n_thr   = blockDim.x;
+    const uint32_t n_warps = n_thr >> 5u;
+    const uint32_t warp    = tid >> 5u;
+    const uint32_t lane    = tid & 31u;
+    const uint32_t hn      = hc_count * hidden_dim;
     const std::size_t t_base = static_cast<std::size_t>(t) * hn;
     float* out_t = X_out + static_cast<std::size_t>(t) * hidden_dim;
 
     float w_loc[8];
-    for (uint32_t c = 0u; c < hc_count && c < 8u; ++c) w_loc[c] = W_read[c];
+    #pragma unroll
+    for (uint32_t c = 0u; c < 8u; ++c) w_loc[c] = (c < hc_count) ? W_read[c] : 0.0f;
 
-    __shared__ float s_sum[256];
+    __shared__ float s_w[32];
     float local_ss = 0.0f;
-    for (uint32_t d = tid; d < hidden_dim; d += 256u) {
+
+    if ((hidden_dim & 3u) == 0u) {
+        const uint32_t h4 = hidden_dim >> 2u;
+        float4 reg[4];
+        uint32_t ridx = 0u;
+        for (uint32_t d4 = tid; d4 < h4; d4 += n_thr) {
+            float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            for (uint32_t c = 0u; c < hc_count && c < 8u; ++c) {
+                const float4 hv = reinterpret_cast<const float4*>(H + t_base + static_cast<std::size_t>(c) * hidden_dim)[d4];
+                const float wc = w_loc[c];
+                acc.x = fmaf(wc, hv.x, acc.x);
+                acc.y = fmaf(wc, hv.y, acc.y);
+                acc.z = fmaf(wc, hv.z, acc.z);
+                acc.w = fmaf(wc, hv.w, acc.w);
+            }
+            if (ridx < 4u) reg[ridx] = acc;
+            else           reinterpret_cast<float4*>(out_t)[d4] = acc;
+            ++ridx;
+            local_ss = fmaf(acc.x, acc.x, fmaf(acc.y, acc.y, fmaf(acc.z, acc.z, fmaf(acc.w, acc.w, local_ss))));
+        }
+        #pragma unroll
+        for (int sh = 16; sh > 0; sh >>= 1) local_ss += subwarp32_xor(local_ss, sh);
+        if (lane == 0u) s_w[warp] = local_ss;
+        __syncthreads();
+        float tot = (lane < n_warps) ? s_w[lane] : 0.0f;
+        #pragma unroll
+        for (int sh = 16; sh > 0; sh >>= 1) tot += subwarp32_xor(tot, sh);
+        const float inv_rms = rsqrtf(tot / static_cast<float>(hidden_dim) + eps);
+        const float4* nw4 = reinterpret_cast<const float4*>(NormW);
+        float4* out4 = reinterpret_cast<float4*>(out_t);
+        ridx = 0u;
+        for (uint32_t d4 = tid; d4 < h4; d4 += n_thr) {
+            const float4 acc = (ridx < 4u) ? reg[ridx] : out4[d4];
+            ++ridx;
+            const float4 nw = nw4[d4];
+            out4[d4] = make_float4(acc.x * inv_rms * nw.x, acc.y * inv_rms * nw.y,
+                                   acc.z * inv_rms * nw.z, acc.w * inv_rms * nw.w);
+        }
+        return;
+    }
+
+    for (uint32_t d = tid; d < hidden_dim; d += n_thr) {
         float acc = 0.0f;
         for (uint32_t c = 0u; c < hc_count && c < 8u; ++c) {
             acc = fmaf(w_loc[c], H[t_base + static_cast<std::size_t>(c) * hidden_dim + d], acc);
@@ -236,14 +282,15 @@ k_hc_static_read(const float* __restrict__ H,
         out_t[d] = acc;
         local_ss = fmaf(acc, acc, local_ss);
     }
-    s_sum[tid] = local_ss;
+    #pragma unroll
+    for (int sh = 16; sh > 0; sh >>= 1) local_ss += subwarp32_xor(local_ss, sh);
+    if (lane == 0u) s_w[warp] = local_ss;
     __syncthreads();
-    for (uint32_t st = 128u; st > 0u; st >>= 1u) {
-        if (tid < st) s_sum[tid] += s_sum[tid + st];
-        __syncthreads();
-    }
-    const float inv_rms = rsqrtf(s_sum[0] / static_cast<float>(hidden_dim) + eps);
-    for (uint32_t d = tid; d < hidden_dim; d += 256u) {
+    float tot = (lane < n_warps) ? s_w[lane] : 0.0f;
+    #pragma unroll
+    for (int sh = 16; sh > 0; sh >>= 1) tot += subwarp32_xor(tot, sh);
+    const float inv_rms = rsqrtf(tot / static_cast<float>(hidden_dim) + eps);
+    for (uint32_t d = tid; d < hidden_dim; d += n_thr) {
         out_t[d] = out_t[d] * inv_rms * NormW[d];
     }
 }
@@ -302,7 +349,7 @@ k_relu_clamp_sqr(const float* __restrict__ X, float* __restrict__ Y, uint32_t co
 
 // Grid = (hc_count), block = 256. Each block owns 1 stream c of hidden_dim (multiple of 32).
 // Keeps H in registers across pass 1 -> pass 2 and uses 1-barrier warp reduction (~2.5x faster!).
-__global__ void __launch_bounds__(256)
+__global__ void __launch_bounds__(1024)
 k_hc_write_norm_q8_1_m1(float* __restrict__ H,
                         const float* __restrict__ PrevY,
                         const float* __restrict__ PrevInj,
@@ -312,77 +359,80 @@ k_hc_write_norm_q8_1_m1(float* __restrict__ H,
                         uint32_t hidden_dim, uint32_t hc_count,
                         float eps, uint32_t add_one) {
     const uint32_t c = blockIdx.x;
+    const uint32_t m = blockIdx.y;
     if (c >= hc_count) return;
-    const uint32_t tid  = threadIdx.x;
-    const uint32_t warp = tid >> 5u;
-    const uint32_t lane = tid & 31u;
-    const uint32_t off  = c * hidden_dim;
+    const uint32_t tid      = threadIdx.x;
+    const uint32_t n_warps  = blockDim.x >> 5u;
+    const uint32_t warp     = tid >> 5u;
+    const uint32_t lane     = tid & 31u;
+    const uint32_t hn       = hc_count * hidden_dim;
+    const std::size_t m_hn  = static_cast<std::size_t>(m) * hn;
+    const uint32_t off      = c * hidden_dim;
+    float* H_m              = H + m_hn;
+    float* N_m              = N_out + m_hn;
+    const float* PrevY_m    = PrevY ? (PrevY + static_cast<std::size_t>(m) * hidden_dim) : nullptr;
+    const float* PrevInj_m  = PrevInj ? (PrevInj + static_cast<std::size_t>(m) * hc_count) : nullptr;
 
-    const float p_gain = (PrevY && PrevInj) ? PrevInj[c] : 0.0f;
-    const bool do_prev = (PrevY != nullptr && PrevInj != nullptr);
+    const float p_gain = (PrevY_m && PrevInj_m) ? PrevInj_m[c] : 0.0f;
+    const bool do_prev = (PrevY_m != nullptr && PrevInj_m != nullptr);
     const uint32_t n_slabs = hidden_dim >> 5u;
+    RadGgmlQ8_1* N_q8_m = N_q8 + static_cast<std::size_t>(m) * (hn >> 5u);
 
-    // Pass 1: read H once (updating in-place if do_prev), cache in registers, accumulate sum-of-squares.
-    float reg_h[16];
+    float reg_h[8];
     float local_ss = 0.0f;
     uint32_t idx = 0u;
-    for (uint32_t s = warp; s < n_slabs; s += 8u) {
+    for (uint32_t s = warp; s < n_slabs; s += n_warps) {
         const uint32_t d = (s << 5u) + lane;
-        float hv = H[off + d];
+        float hv = H_m[off + d];
         if (do_prev) {
-            hv = fmaf(p_gain, PrevY[d], hv);
-            H[off + d] = hv;
+            hv = fmaf(p_gain, PrevY_m[d], hv);
+            H_m[off + d] = hv;
         }
-        if (idx < 16u) reg_h[idx] = hv;
+        if (idx < 8u) reg_h[idx] = hv;
         ++idx;
         local_ss = fmaf(hv, hv, local_ss);
     }
 
-    // 1-barrier warp+block reduction (replaces 8 __syncthreads()!)
     #pragma unroll
-    for (int sh = 16; sh > 0; sh >>= 1) local_ss += __shfl_xor_sync(0xffffffffu, local_ss, sh);
-    __shared__ float s_w[8];
+    for (int sh = 16; sh > 0; sh >>= 1) local_ss += subwarp32_xor(local_ss, sh);
+    __shared__ float s_w[32];
+    __shared__ int8_t s_q[32][32];
     if (lane == 0u) s_w[warp] = local_ss;
     __syncthreads();
-    float tot = (lane < 8u) ? s_w[lane] : 0.0f;
-    tot += __shfl_xor_sync(0xffffffffu, tot, 4);
-    tot += __shfl_xor_sync(0xffffffffu, tot, 2);
-    tot += __shfl_xor_sync(0xffffffffu, tot, 1);
-    tot = __shfl_sync(0xffffffffu, tot, 0);
+    float tot = (lane < n_warps) ? s_w[lane] : 0.0f;
+    #pragma unroll
+    for (int sh = 16; sh > 0; sh >>= 1) tot += subwarp32_xor(tot, sh);
     const float inv_rms = rsqrtf(tot / static_cast<float>(hidden_dim) + eps);
 
-    // Pass 2: normalize straight from registers into N_out AND quantize each 32-element slab into N_q8!
     const uint32_t slab_base = c * n_slabs;
     idx = 0u;
-    for (uint32_t s = warp; s < n_slabs; s += 8u) {
+    for (uint32_t s = warp; s < n_slabs; s += n_warps) {
         const uint32_t d = (s << 5u) + lane;
-        const float hv = (idx < 16u) ? reg_h[idx] : H[off + d];
+        const float hv = (idx < 8u) ? reg_h[idx] : H_m[off + d];
         ++idx;
         const float wv = add_one ? (1.0f + W[off + d]) : W[off + d];
         const float nv = hv * inv_rms * wv;
-        N_out[off + d] = nv;
+        N_m[off + d] = nv;
 
-        // Cooperative warp Q8_1 quantization of 32 floats
         float am = fabsf(nv);
         #pragma unroll
-        for (int sh = 16; sh > 0; sh >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, sh));
-        const float d_sc = am / 127.0f;
-        const float inv_d = (d_sc > 0.0f) ? (1.0f / d_sc) : 0.0f;
-        const int32_t q = (d_sc > 0.0f) ? max(-127, min(127, __float2int_rn(nv * inv_d))) : 0;
-
-        const uint32_t q_u8 = static_cast<uint32_t>(q & 0xFF);
-        const uint32_t b1 = __shfl_down_sync(0xffffffffu, q_u8, 1);
-        const uint32_t b2 = __shfl_down_sync(0xffffffffu, q_u8, 2);
-        const uint32_t b3 = __shfl_down_sync(0xffffffffu, q_u8, 3);
-        RadGgmlQ8_1& dst = N_q8[slab_base + s];
+        for (int sh = 16; sh > 0; sh >>= 1) am = fmaxf(am, subwarp32_xor(am, sh));
+        const float d_sc = am * (1.0f / 127.0f);
+        const float inv_d = (am > 0.0f) ? (127.0f / am) : 0.0f;
+        const int32_t q = (am > 0.0f) ? max(-127, min(127, __float2int_rn(nv * inv_d))) : 0;
+        s_q[warp][lane] = static_cast<int8_t>(q);
+#if defined(__CUDACC__)
+        __syncwarp();
+#elif defined(__HIP_DEVICE_COMPILE__)
+        __builtin_amdgcn_wave_barrier();
+#endif
+        RadGgmlQ8_1& dst = N_q8_m[slab_base + s];
         if ((lane & 3u) == 0u) {
-            dst.q[lane >> 2u] = static_cast<int32_t>(q_u8 | (b1 << 8) | (b2 << 16) | (b3 << 24));
+            const uint32_t g = lane >> 2u;
+            dst.q[g] = rad_ggml_pack_i8x4(s_q[warp][lane + 0u], s_q[warp][lane + 1u],
+                                          s_q[warp][lane + 2u], s_q[warp][lane + 3u]);
         }
-        float qf = static_cast<float>(q);
-        #pragma unroll
-        for (int sh = 8; sh > 0; sh >>= 1) qf += __shfl_xor_sync(0xffffffffu, qf, sh);
-        if (lane == 0u) { dst.d = d_sc; dst.s0 = d_sc * qf; }
-        else if (lane == 16u) { dst.s1 = d_sc * qf; }
+        if (lane == 0u) { dst.d = d_sc; dst.s0 = 0.0f; dst.s1 = 0.0f; }
     }
 }
 
@@ -403,12 +453,28 @@ k_hc_down_inj_split_q8_0_m1(const RadGgmlQ8_1* __restrict__ N_q8,
     const uint32_t row = blockIdx.x;
     if (row >= n_out) return;
 
-    const uint32_t sub = lane >> 3u;  // 0..3
-    const uint32_t g   = lane & 7u;   // 0..7
     const uint32_t n_u = hn >> 5u;
     const uint8_t* w_row = W_down_inj + static_cast<std::size_t>(row) * row_bytes;
 
     float acc = 0.0f;
+#if defined(__HIP_DEVICE_COMPILE__)
+    const uint32_t sub  = lane >> 1u;  // 0..15
+    const uint32_t half = lane & 1u;   // 0..1
+    for (uint32_t u = (warp << 4u) + sub; u < n_u; u += 64u) {
+        const uint8_t* b = w_row + static_cast<std::size_t>(u) * 34u;
+        const float d = rad_ggml_f16_to_f32(rad_ggml_ld_u16(b));
+        const uint4 w4 = q8_ld_u32x4(b + 2u + (half << 4u));
+        const RadGgmlQ8_1& x = N_q8[u];
+        const uint32_t g0 = half << 2u;
+        int32_t dp = rad_ggml_sdot4(static_cast<int32_t>(w4.x), x.q[g0 + 0u], 0);
+        dp = rad_ggml_sdot4(static_cast<int32_t>(w4.y), x.q[g0 + 1u], dp);
+        dp = rad_ggml_sdot4(static_cast<int32_t>(w4.z), x.q[g0 + 2u], dp);
+        dp = rad_ggml_sdot4(static_cast<int32_t>(w4.w), x.q[g0 + 3u], dp);
+        acc = fmaf(d * x.d, static_cast<float>(dp), acc);
+    }
+#else
+    const uint32_t sub = lane >> 3u;  // 0..3
+    const uint32_t g   = lane & 7u;   // 0..7
     for (uint32_t u = (warp << 2u) + sub; u < n_u; u += 16u) {
         const uint8_t* b = w_row + static_cast<std::size_t>(u) * 34u;
         const float d = rad_ggml_f16_to_f32(rad_ggml_ld_u16(b));
@@ -417,6 +483,7 @@ k_hc_down_inj_split_q8_0_m1(const RadGgmlQ8_1* __restrict__ N_q8,
         const int32_t dp = rad_ggml_sdot4(static_cast<int32_t>(wp), x.q[g], 0);
         acc = fmaf(d * x.d, static_cast<float>(dp), acc);
     }
+#endif
     const float wsum = subwarp32_sum(acc);
     __shared__ float s_w[4];
     if (lane == 0u) s_w[warp] = wsum;
@@ -430,6 +497,209 @@ k_hc_down_inj_split_q8_0_m1(const RadGgmlQ8_1* __restrict__ N_q8,
     }
 }
 
+// Weight-reusing small-M HC down+inject split (2 <= M <= 8): loads W_down_inj ONCE across all M tokens!
+__global__ void __launch_bounds__(128)
+k_hc_down_inj_split_q8_0_msmall(const RadGgmlQ8_1* __restrict__ N_q8,
+                                const uint8_t* __restrict__ W_down_inj,
+                                float* __restrict__ Lo,
+                                float* __restrict__ Inj,
+                                uint32_t M, uint32_t low_rank, uint32_t hc_count, uint32_t hn,
+                                std::size_t row_bytes) {
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t warp = tid >> 5u;
+    const uint32_t lane = tid & 31u;
+    const uint32_t n_out = low_rank + hc_count;
+    const uint32_t row = blockIdx.x;
+    if (row >= n_out) return;
+
+    const uint32_t n_u = hn >> 5u;
+    const uint8_t* w_row = W_down_inj + static_cast<std::size_t>(row) * row_bytes;
+    float acc[8];
+    #pragma unroll
+    for (uint32_t m = 0u; m < 8u; ++m) acc[m] = 0.0f;
+
+#if defined(__HIP_DEVICE_COMPILE__)
+    const uint32_t sub  = lane >> 1u;
+    const uint32_t half = lane & 1u;
+    const uint32_t g0   = half << 2u;
+    for (uint32_t u = (warp << 4u) + sub; u < n_u; u += 64u) {
+        const uint8_t* b = w_row + static_cast<std::size_t>(u) * 34u;
+        const float d = rad_ggml_f16_to_f32(rad_ggml_ld_u16(b));
+        const uint4 w4 = q8_ld_u32x4(b + 2u + (half << 4u));
+        const int32_t wx = static_cast<int32_t>(w4.x);
+        const int32_t wy = static_cast<int32_t>(w4.y);
+        const int32_t wz = static_cast<int32_t>(w4.z);
+        const int32_t ww = static_cast<int32_t>(w4.w);
+        for (uint32_t m = 0u; m < M; ++m) {
+            const RadGgmlQ8_1& x = N_q8[static_cast<std::size_t>(m) * n_u + u];
+            int32_t dp = rad_ggml_sdot4(wx, x.q[g0 + 0u], 0);
+            dp = rad_ggml_sdot4(wy, x.q[g0 + 1u], dp);
+            dp = rad_ggml_sdot4(wz, x.q[g0 + 2u], dp);
+            dp = rad_ggml_sdot4(ww, x.q[g0 + 3u], dp);
+            acc[m] = fmaf(d * x.d, static_cast<float>(dp), acc[m]);
+        }
+    }
+#else
+    const uint32_t sub = lane >> 3u;
+    const uint32_t g   = lane & 7u;
+    for (uint32_t u = (warp << 2u) + sub; u < n_u; u += 16u) {
+        const uint8_t* b = w_row + static_cast<std::size_t>(u) * 34u;
+        const float d = rad_ggml_f16_to_f32(rad_ggml_ld_u16(b));
+        const int32_t wp = static_cast<int32_t>(q6k_ld_u32_aligned2(b + 2u + (g << 2u)));
+        for (uint32_t m = 0u; m < M; ++m) {
+            const RadGgmlQ8_1& x = N_q8[static_cast<std::size_t>(m) * n_u + u];
+            const int32_t dp = rad_ggml_sdot4(wp, x.q[g], 0);
+            acc[m] = fmaf(d * x.d, static_cast<float>(dp), acc[m]);
+        }
+    }
+#endif
+    __shared__ float s_w[8][4];
+    for (uint32_t m = 0u; m < M; ++m) {
+        const float wsum = subwarp32_sum(acc[m]);
+        if (lane == 0u) s_w[m][warp] = wsum;
+    }
+    __syncthreads();
+    if (tid < M) {
+        const uint32_t m = tid;
+        const float sum = (s_w[m][0] + s_w[m][1]) + (s_w[m][2] + s_w[m][3]);
+        const float v = sum / static_cast<float>(hc_count);
+        const float sig = 1.0f / (1.0f + expf(-v));
+        if (row < low_rank) Lo[static_cast<std::size_t>(m) * low_rank + row] = v * sig;
+        else                Inj[static_cast<std::size_t>(m) * hc_count + (row - low_rank)] = 2.0f * sig;
+    }
+}
+
+#if defined(__HIPCC__)
+// Compile-time M-unrolled 8-warp (256-thread) HC down+inject split: 0 scratch spills, 2x warp occupancy!
+template <uint32_t M_FIXED>
+__global__ void __launch_bounds__(256)
+k_hc_down_inj_split_q8_0_msmall_fast(const RadGgmlQ8_1* __restrict__ N_q8,
+                                     const uint8_t* __restrict__ W_down_inj,
+                                     float* __restrict__ Lo,
+                                     float* __restrict__ Inj,
+                                     uint32_t low_rank, uint32_t hc_count, uint32_t hn,
+                                     std::size_t row_bytes) {
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t warp = tid >> 5u;
+    const uint32_t lane = tid & 31u;
+    const uint32_t n_out = low_rank + hc_count;
+    const uint32_t row = blockIdx.x;
+    if (row >= n_out) return;
+
+    const uint32_t n_u = hn >> 5u;
+    const uint8_t* w_row = W_down_inj + static_cast<std::size_t>(row) * row_bytes;
+    float acc[M_FIXED];
+    #pragma unroll
+    for (uint32_t m = 0u; m < M_FIXED; ++m) acc[m] = 0.0f;
+
+    const uint32_t sub  = lane >> 1u;
+    const uint32_t half = lane & 1u;
+    const uint32_t g0   = half << 2u;
+    for (uint32_t u = (warp << 4u) + sub; u < n_u; u += 128u) {
+        const uint8_t* b = w_row + static_cast<std::size_t>(u) * 34u;
+        const float d = rad_ggml_f16_to_f32(rad_ggml_ld_u16(b));
+        const uint4 w4 = q8_ld_u32x4(b + 2u + (half << 4u));
+        const int32_t wx = static_cast<int32_t>(w4.x), wy = static_cast<int32_t>(w4.y);
+        const int32_t wz = static_cast<int32_t>(w4.z), ww = static_cast<int32_t>(w4.w);
+        #pragma unroll
+        for (uint32_t m = 0u; m < M_FIXED; ++m) {
+            const RadGgmlQ8_1& x = N_q8[static_cast<std::size_t>(m) * n_u + u];
+            int32_t dp = rad_ggml_sdot4(wx, x.q[g0 + 0u], 0);
+            dp = rad_ggml_sdot4(wy, x.q[g0 + 1u], dp);
+            dp = rad_ggml_sdot4(wz, x.q[g0 + 2u], dp);
+            dp = rad_ggml_sdot4(ww, x.q[g0 + 3u], dp);
+            acc[m] = fmaf(d * x.d, static_cast<float>(dp), acc[m]);
+        }
+    }
+    __shared__ float s_w[M_FIXED][8];
+    #pragma unroll
+    for (uint32_t m = 0u; m < M_FIXED; ++m) {
+        const float wsum = subwarp32_sum(acc[m]);
+        if (lane == 0u) s_w[m][warp] = wsum;
+    }
+    __syncthreads();
+    if (tid < M_FIXED) {
+        const float sum = ((s_w[tid][0] + s_w[tid][1]) + (s_w[tid][2] + s_w[tid][3])) +
+                          ((s_w[tid][4] + s_w[tid][5]) + (s_w[tid][6] + s_w[tid][7]));
+        const float v = sum / static_cast<float>(hc_count);
+        const float sig = 1.0f / (1.0f + expf(-v));
+        if (row < low_rank) Lo[static_cast<std::size_t>(tid) * low_rank + row] = v * sig;
+        else                Inj[static_cast<std::size_t>(tid) * hc_count + (row - low_rank)] = 2.0f * sig;
+    }
+}
+
+// Compile-time M-unrolled HC up+mix for hc_count==4, low_rank==256!
+template <uint32_t M_FIXED>
+__global__ void __launch_bounds__(256)
+k_hc_up_mix_q8_0_msmall_hc4_lr256_fast(const float* __restrict__ Lo,
+                                       const float* __restrict__ N_in,
+                                       const uint8_t* __restrict__ W_up,
+                                       float* __restrict__ X_out,
+                                       uint32_t hidden_dim) {
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t warp = tid >> 5u;
+    const uint32_t lane = tid & 31u;
+
+    __shared__ RadGgmlQ8_1 s_lo[M_FIXED][8];
+    #pragma unroll
+    for (uint32_t m = 0u; m < M_FIXED; ++m) {
+        const float v = Lo[static_cast<std::size_t>(m) * 256u + (warp << 5u) + lane];
+        float am = fabsf(v);
+        #pragma unroll
+        for (int sh = 16; sh > 0; sh >>= 1) am = fmaxf(am, subwarp32_xor(am, sh));
+        const float d_sc = am * (1.0f / 127.0f);
+        const float inv_d = (am > 0.0f) ? (127.0f / am) : 0.0f;
+        const int32_t q = (am > 0.0f) ? max(-127, min(127, __float2int_rn(v * inv_d))) : 0;
+        const uint32_t q_u8 = static_cast<uint32_t>(q & 0xFF);
+        const uint32_t b1 = subwarp32_down(q_u8, 1);
+        const uint32_t b2 = subwarp32_down(q_u8, 2);
+        const uint32_t b3 = subwarp32_down(q_u8, 3);
+        if ((lane & 3u) == 0u) {
+            s_lo[m][warp].q[lane >> 2u] = static_cast<int32_t>(q_u8 | (b1 << 8) | (b2 << 16) | (b3 << 24));
+        }
+        if (lane == 0u) s_lo[m][warp].d = d_sc;
+    }
+    __syncthreads();
+
+    const uint32_t d_col = blockIdx.x * 8u + warp;
+    if (d_col >= hidden_dim) return;
+
+    const uint32_t c = lane >> 3u;
+    const uint32_t u = lane & 7u;
+    const uint32_t row = c * hidden_dim + d_col;
+    const uint8_t* b = W_up + static_cast<std::size_t>(row) * 272u + static_cast<std::size_t>(u) * 34u;
+    const float d = rad_ggml_f16_to_f32(rad_ggml_ld_u16(b));
+    const uint4 w0 = q8_ld_u32x4(b + 2u);
+    const uint4 w1 = q8_ld_u32x4(b + 18u);
+    const int32_t w0x = static_cast<int32_t>(w0.x), w0y = static_cast<int32_t>(w0.y);
+    const int32_t w0z = static_cast<int32_t>(w0.z), w0w = static_cast<int32_t>(w0.w);
+    const int32_t w1x = static_cast<int32_t>(w1.x), w1y = static_cast<int32_t>(w1.y);
+    const int32_t w1z = static_cast<int32_t>(w1.z), w1w = static_cast<int32_t>(w1.w);
+
+    #pragma unroll
+    for (uint32_t m = 0u; m < M_FIXED; ++m) {
+        const RadGgmlQ8_1& lo = s_lo[m][u];
+        int32_t dp = rad_ggml_sdot4(w0x, lo.q[0], 0);
+        dp = rad_ggml_sdot4(w0y, lo.q[1], dp);
+        dp = rad_ggml_sdot4(w0z, lo.q[2], dp);
+        dp = rad_ggml_sdot4(w0w, lo.q[3], dp);
+        dp = rad_ggml_sdot4(w1x, lo.q[4], dp);
+        dp = rad_ggml_sdot4(w1y, lo.q[5], dp);
+        dp = rad_ggml_sdot4(w1z, lo.q[6], dp);
+        dp = rad_ggml_sdot4(w1w, lo.q[7], dp);
+        float gv = (d * lo.d) * static_cast<float>(dp);
+        gv += subwarp32_xor(gv, 4);
+        gv += subwarp32_xor(gv, 2);
+        gv += subwarp32_xor(gv, 1);
+        const float* N_m = N_in + static_cast<std::size_t>(m) * (4u * hidden_dim);
+        float contrib = (1.0f / (1.0f + expf(-gv))) * N_m[row];
+        contrib += subwarp32_xor(contrib, 8);
+        contrib += subwarp32_xor(contrib, 16);
+        if (lane == 0u) X_out[static_cast<std::size_t>(m) * hidden_dim + d_col] = contrib * 0.25f;
+    }
+}
+#endif
+
 // Fast specialized kernel for hc_count == 4 && low_rank == 256 (n_u == 8):
 // Grid = ((H + 7)/8), block = 256 (8 warps = 8 output columns/block!).
 // Each warp computes ALL 4 streams (c = lane>>3) x ALL 8 Q8_0 blocks (u = lane&7) in ONE parallel pass!
@@ -442,21 +712,25 @@ k_hc_up_mix_q8_0_m1_hc4_lr256(const float* __restrict__ Lo,
     const uint32_t tid  = threadIdx.x;
     const uint32_t warp = tid >> 5u;  // 0..7
     const uint32_t lane = tid & 31u;
+    const uint32_t m    = blockIdx.y;
+    const float* Lo_m   = Lo + static_cast<std::size_t>(m) * 256u;
+    const float* N_m    = N_in + static_cast<std::size_t>(m) * (4u * hidden_dim);
+    float* X_m          = X_out + static_cast<std::size_t>(m) * hidden_dim;
 
     // All 8 warps quantize Lo[256] into s_lo[8] in 1 wave (0 loops!)
     __shared__ RadGgmlQ8_1 s_lo[8];
     {
-        const float v = Lo[(warp << 5u) + lane];
+        const float v = Lo_m[(warp << 5u) + lane];
         float am = fabsf(v);
         #pragma unroll
-        for (int sh = 16; sh > 0; sh >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, sh));
+        for (int sh = 16; sh > 0; sh >>= 1) am = fmaxf(am, subwarp32_xor(am, sh));
         const float d_sc = am / 127.0f;
         const float inv_d = (d_sc > 0.0f) ? (1.0f / d_sc) : 0.0f;
         const int32_t q = (d_sc > 0.0f) ? max(-127, min(127, __float2int_rn(v * inv_d))) : 0;
         const uint32_t q_u8 = static_cast<uint32_t>(q & 0xFF);
-        const uint32_t b1 = __shfl_down_sync(0xffffffffu, q_u8, 1);
-        const uint32_t b2 = __shfl_down_sync(0xffffffffu, q_u8, 2);
-        const uint32_t b3 = __shfl_down_sync(0xffffffffu, q_u8, 3);
+        const uint32_t b1 = subwarp32_down(q_u8, 1);
+        const uint32_t b2 = subwarp32_down(q_u8, 2);
+        const uint32_t b3 = subwarp32_down(q_u8, 3);
         if ((lane & 3u) == 0u) {
             s_lo[warp].q[lane >> 2u] = static_cast<int32_t>(q_u8 | (b1 << 8) | (b2 << 16) | (b3 << 24));
         }
@@ -473,24 +747,98 @@ k_hc_up_mix_q8_0_m1_hc4_lr256(const float* __restrict__ Lo,
     const uint8_t* b = W_up + static_cast<std::size_t>(row) * 272u + static_cast<std::size_t>(u) * 34u;
     const float d = rad_ggml_f16_to_f32(rad_ggml_ld_u16(b));
     const RadGgmlQ8_1& lo = s_lo[u];
-    int32_t dp = 0;
-    #pragma unroll
-    for (uint32_t g = 0u; g < 8u; ++g) {
-        const uint32_t wp = q6k_ld_u32_aligned2(b + 2u + (g << 2u));
-        dp = rad_ggml_sdot4(static_cast<int32_t>(wp), lo.q[g], dp);
-    }
+    const uint4 w0 = q8_ld_u32x4(b + 2u);
+    const uint4 w1 = q8_ld_u32x4(b + 18u);
+    int32_t dp = rad_ggml_sdot4(static_cast<int32_t>(w0.x), lo.q[0], 0);
+    dp = rad_ggml_sdot4(static_cast<int32_t>(w0.y), lo.q[1], dp);
+    dp = rad_ggml_sdot4(static_cast<int32_t>(w0.z), lo.q[2], dp);
+    dp = rad_ggml_sdot4(static_cast<int32_t>(w0.w), lo.q[3], dp);
+    dp = rad_ggml_sdot4(static_cast<int32_t>(w1.x), lo.q[4], dp);
+    dp = rad_ggml_sdot4(static_cast<int32_t>(w1.y), lo.q[5], dp);
+    dp = rad_ggml_sdot4(static_cast<int32_t>(w1.z), lo.q[6], dp);
+    dp = rad_ggml_sdot4(static_cast<int32_t>(w1.w), lo.q[7], dp);
     float gv = (d * lo.d) * static_cast<float>(dp);
     // 8-lane intra-stream reduction
-    gv += __shfl_xor_sync(0xffffffffu, gv, 4);
-    gv += __shfl_xor_sync(0xffffffffu, gv, 2);
-    gv += __shfl_xor_sync(0xffffffffu, gv, 1);
+    gv += subwarp32_xor(gv, 4);
+    gv += subwarp32_xor(gv, 2);
+    gv += subwarp32_xor(gv, 1);
 
     // Lanes 0, 8, 16, 24 now hold gv for streams 0, 1, 2, 3!
-    float contrib = (1.0f / (1.0f + expf(-gv))) * N_in[row];
+    float contrib = (1.0f / (1.0f + expf(-gv))) * N_m[row];
     // 4-way cross-stream reduction across lanes 0, 8, 16, 24
-    contrib += __shfl_xor_sync(0xffffffffu, contrib, 8);
-    contrib += __shfl_xor_sync(0xffffffffu, contrib, 16);
-    if (lane == 0u) X_out[d_col] = contrib * 0.25f;
+    contrib += subwarp32_xor(contrib, 8);
+    contrib += subwarp32_xor(contrib, 16);
+    if (lane == 0u) X_m[d_col] = contrib * 0.25f;
+}
+
+// Weight-reusing small-M HC up+mix for hc_count==4, low_rank==256 (2 <= M <= 8):
+// Loads W_up ONCE across all M tokens (4x less VRAM read traffic on M=4 MTP verify!).
+__global__ void __launch_bounds__(256)
+k_hc_up_mix_q8_0_msmall_hc4_lr256(const float* __restrict__ Lo,
+                                  const float* __restrict__ N_in,
+                                  const uint8_t* __restrict__ W_up,
+                                  float* __restrict__ X_out,
+                                  uint32_t M, uint32_t hidden_dim) {
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t warp = tid >> 5u;  // 0..7
+    const uint32_t lane = tid & 31u;
+
+    __shared__ RadGgmlQ8_1 s_lo[8][8];  // M<=8 x 8 slabs (2.8 KB LDS)
+    for (uint32_t m = 0u; m < M; ++m) {
+        const float v = Lo[static_cast<std::size_t>(m) * 256u + (warp << 5u) + lane];
+        float am = fabsf(v);
+        #pragma unroll
+        for (int sh = 16; sh > 0; sh >>= 1) am = fmaxf(am, subwarp32_xor(am, sh));
+        const float d_sc = am * (1.0f / 127.0f);
+        const float inv_d = (am > 0.0f) ? (127.0f / am) : 0.0f;
+        const int32_t q = (am > 0.0f) ? max(-127, min(127, __float2int_rn(v * inv_d))) : 0;
+        const uint32_t q_u8 = static_cast<uint32_t>(q & 0xFF);
+        const uint32_t b1 = subwarp32_down(q_u8, 1);
+        const uint32_t b2 = subwarp32_down(q_u8, 2);
+        const uint32_t b3 = subwarp32_down(q_u8, 3);
+        if ((lane & 3u) == 0u) {
+            s_lo[m][warp].q[lane >> 2u] = static_cast<int32_t>(q_u8 | (b1 << 8) | (b2 << 16) | (b3 << 24));
+        }
+        if (lane == 0u) s_lo[m][warp].d = d_sc;
+    }
+    __syncthreads();
+
+    const uint32_t d_col = blockIdx.x * 8u + warp;
+    if (d_col >= hidden_dim) return;
+
+    const uint32_t c = lane >> 3u;  // 0..3 stream
+    const uint32_t u = lane & 7u;   // 0..7 Q8_0 block
+    const uint32_t row = c * hidden_dim + d_col;
+    const uint8_t* b = W_up + static_cast<std::size_t>(row) * 272u + static_cast<std::size_t>(u) * 34u;
+    const float d = rad_ggml_f16_to_f32(rad_ggml_ld_u16(b));
+    const uint4 w0 = q8_ld_u32x4(b + 2u);
+    const uint4 w1 = q8_ld_u32x4(b + 18u);
+    const int32_t w0x = static_cast<int32_t>(w0.x), w0y = static_cast<int32_t>(w0.y);
+    const int32_t w0z = static_cast<int32_t>(w0.z), w0w = static_cast<int32_t>(w0.w);
+    const int32_t w1x = static_cast<int32_t>(w1.x), w1y = static_cast<int32_t>(w1.y);
+    const int32_t w1z = static_cast<int32_t>(w1.z), w1w = static_cast<int32_t>(w1.w);
+
+    for (uint32_t m = 0u; m < M; ++m) {
+        const RadGgmlQ8_1& lo = s_lo[m][u];
+        int32_t dp = rad_ggml_sdot4(w0x, lo.q[0], 0);
+        dp = rad_ggml_sdot4(w0y, lo.q[1], dp);
+        dp = rad_ggml_sdot4(w0z, lo.q[2], dp);
+        dp = rad_ggml_sdot4(w0w, lo.q[3], dp);
+        dp = rad_ggml_sdot4(w1x, lo.q[4], dp);
+        dp = rad_ggml_sdot4(w1y, lo.q[5], dp);
+        dp = rad_ggml_sdot4(w1z, lo.q[6], dp);
+        dp = rad_ggml_sdot4(w1w, lo.q[7], dp);
+        float gv = (d * lo.d) * static_cast<float>(dp);
+        gv += subwarp32_xor(gv, 4);
+        gv += subwarp32_xor(gv, 2);
+        gv += subwarp32_xor(gv, 1);
+
+        const float* N_m = N_in + static_cast<std::size_t>(m) * (4u * hidden_dim);
+        float contrib = (1.0f / (1.0f + expf(-gv))) * N_m[row];
+        contrib += subwarp32_xor(contrib, 8);
+        contrib += subwarp32_xor(contrib, 16);
+        if (lane == 0u) X_out[static_cast<std::size_t>(m) * hidden_dim + d_col] = contrib * 0.25f;
+    }
 }
 
 // Grid = ((H + 3)/4), block = 128.
@@ -514,14 +862,14 @@ k_hc_up_mix_q8_0_m1(const float* __restrict__ Lo,
         const float v = Lo[(s << 5u) + lane];
         float am = fabsf(v);
         #pragma unroll
-        for (int sh = 16; sh > 0; sh >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, sh));
+        for (int sh = 16; sh > 0; sh >>= 1) am = fmaxf(am, subwarp32_xor(am, sh));
         const float d_sc = am / 127.0f;
         const float inv_d = (d_sc > 0.0f) ? (1.0f / d_sc) : 0.0f;
         const int32_t q = (d_sc > 0.0f) ? max(-127, min(127, __float2int_rn(v * inv_d))) : 0;
         const uint32_t q_u8 = static_cast<uint32_t>(q & 0xFF);
-        const uint32_t b1 = __shfl_down_sync(0xffffffffu, q_u8, 1);
-        const uint32_t b2 = __shfl_down_sync(0xffffffffu, q_u8, 2);
-        const uint32_t b3 = __shfl_down_sync(0xffffffffu, q_u8, 3);
+        const uint32_t b1 = subwarp32_down(q_u8, 1);
+        const uint32_t b2 = subwarp32_down(q_u8, 2);
+        const uint32_t b3 = subwarp32_down(q_u8, 3);
         if ((lane & 3u) == 0u) {
             s_lo[s].q[lane >> 2u] = static_cast<int32_t>(q_u8 | (b1 << 8) | (b2 << 16) | (b3 << 24));
         }
@@ -570,13 +918,15 @@ k_shexp_gu_silu_sg_q8_0_m1(const RadGgmlQ8_1* __restrict__ X_q8,
                            uint32_t H, uint32_t sff, std::size_t row_bytes, uint32_t gelu) {
     const uint32_t warp = threadIdx.x >> 5u;
     const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t m    = blockIdx.y;
+    const uint32_t n_u  = H >> 5u;
     const uint32_t n_blocks_ff = (sff + 1u) >> 1u;
 
     if (blockIdx.x == n_blocks_ff) {
         if (warp == 0u) {
             float acc = 0.0f;
             if (ShGateInp) {
-                const float4* a4 = reinterpret_cast<const float4*>(X_f32);
+                const float4* a4 = reinterpret_cast<const float4*>(X_f32 + static_cast<std::size_t>(m) * H);
                 const float4* b4 = reinterpret_cast<const float4*>(ShGateInp);
                 const uint32_t k4 = H >> 2u;
                 for (uint32_t i = lane; i < k4; i += 32u) {
@@ -584,9 +934,9 @@ k_shexp_gu_silu_sg_q8_0_m1(const RadGgmlQ8_1* __restrict__ X_q8,
                     acc = fmaf(va.x, vb.x, fmaf(va.y, vb.y, fmaf(va.z, vb.z, fmaf(va.w, vb.w, acc))));
                 }
                 const float sum = subwarp32_sum(acc);
-                if (lane == 0u) *ShScale = 1.0f / (1.0f + expf(-sum));
+                if (lane == 0u) ShScale[m] = 1.0f / (1.0f + expf(-sum));
             } else if (lane == 0u) {
-                *ShScale = 1.0f;
+                ShScale[m] = 1.0f;
             }
         }
         return;
@@ -595,13 +945,37 @@ k_shexp_gu_silu_sg_q8_0_m1(const RadGgmlQ8_1* __restrict__ X_q8,
     const uint32_t n = blockIdx.x * 2u + warp;
     if (n >= sff) return;
 
-    const uint32_t sub = lane >> 3u;
-    const uint32_t g   = lane & 7u;
-    const uint32_t n_u = H >> 5u;
+    const RadGgmlQ8_1* X_q8_m = X_q8 + static_cast<std::size_t>(m) * n_u;
     const uint8_t* g_row = ShGate + static_cast<std::size_t>(n) * row_bytes;
     const uint8_t* u_row = ShUp   + static_cast<std::size_t>(n) * row_bytes;
 
     float acc_g = 0.0f, acc_u = 0.0f;
+#if defined(__HIP_DEVICE_COMPILE__)
+    const uint32_t sub  = lane >> 1u;
+    const uint32_t half = lane & 1u;
+    const uint32_t g0   = half << 2u;
+    for (uint32_t u = sub; u < n_u; u += 16u) {
+        const uint8_t* bg = g_row + static_cast<std::size_t>(u) * 34u;
+        const uint8_t* bu = u_row + static_cast<std::size_t>(u) * 34u;
+        const float dg = rad_ggml_f16_to_f32(rad_ggml_ld_u16(bg));
+        const float du = rad_ggml_f16_to_f32(rad_ggml_ld_u16(bu));
+        const uint4 wg = q8_ld_u32x4(bg + 2u + (half << 4u));
+        const uint4 wu = q8_ld_u32x4(bu + 2u + (half << 4u));
+        const RadGgmlQ8_1& x = X_q8_m[u];
+        int32_t dpg = rad_ggml_sdot4(static_cast<int32_t>(wg.x), x.q[g0 + 0u], 0);
+        dpg = rad_ggml_sdot4(static_cast<int32_t>(wg.y), x.q[g0 + 1u], dpg);
+        dpg = rad_ggml_sdot4(static_cast<int32_t>(wg.z), x.q[g0 + 2u], dpg);
+        dpg = rad_ggml_sdot4(static_cast<int32_t>(wg.w), x.q[g0 + 3u], dpg);
+        int32_t dpu = rad_ggml_sdot4(static_cast<int32_t>(wu.x), x.q[g0 + 0u], 0);
+        dpu = rad_ggml_sdot4(static_cast<int32_t>(wu.y), x.q[g0 + 1u], dpu);
+        dpu = rad_ggml_sdot4(static_cast<int32_t>(wu.z), x.q[g0 + 2u], dpu);
+        dpu = rad_ggml_sdot4(static_cast<int32_t>(wu.w), x.q[g0 + 3u], dpu);
+        acc_g = fmaf(dg * x.d, static_cast<float>(dpg), acc_g);
+        acc_u = fmaf(du * x.d, static_cast<float>(dpu), acc_u);
+    }
+#else
+    const uint32_t sub = lane >> 3u;
+    const uint32_t g   = lane & 7u;
     for (uint32_t u = sub; u < n_u; u += 4u) {
         const uint8_t* bg = g_row + static_cast<std::size_t>(u) * 34u;
         const uint8_t* bu = u_row + static_cast<std::size_t>(u) * 34u;
@@ -609,12 +983,13 @@ k_shexp_gu_silu_sg_q8_0_m1(const RadGgmlQ8_1* __restrict__ X_q8,
         const float du = rad_ggml_f16_to_f32(rad_ggml_ld_u16(bu));
         const uint32_t wpg = q6k_ld_u32_aligned2(bg + 2u + (g << 2u));
         const uint32_t wpu = q6k_ld_u32_aligned2(bu + 2u + (g << 2u));
-        const RadGgmlQ8_1& x = X_q8[u];
+        const RadGgmlQ8_1& x = X_q8_m[u];
         const int32_t dpg = rad_ggml_sdot4(static_cast<int32_t>(wpg), x.q[g], 0);
         const int32_t dpu = rad_ggml_sdot4(static_cast<int32_t>(wpu), x.q[g], 0);
         acc_g = fmaf(dg * x.d, static_cast<float>(dpg), acc_g);
         acc_u = fmaf(du * x.d, static_cast<float>(dpu), acc_u);
     }
+#endif
     const float gv = subwarp32_sum(acc_g);
     const float uv = subwarp32_sum(acc_u);
     if (lane == 0u) {
@@ -625,7 +1000,7 @@ k_shexp_gu_silu_sg_q8_0_m1(const RadGgmlQ8_1* __restrict__ X_q8,
         } else {
             act_v = (gv / (1.0f + expf(-gv))) * uv;
         }
-        ShAct[n] = act_v;
+        ShAct[static_cast<std::size_t>(m) * sff + n] = act_v;
     }
 }
 
@@ -640,22 +1015,24 @@ k_shexp_down_add_q8_0_m1(const float* __restrict__ ShAct,
     const uint32_t tid  = threadIdx.x;
     const uint32_t warp = tid >> 5u;
     const uint32_t lane = tid & 31u;
+    const uint32_t m    = blockIdx.y;
     const uint32_t d_col = blockIdx.x * 8u + warp;
+    const float* ShAct_m = ShAct + static_cast<std::size_t>(m) * sff;
 
     __shared__ RadGgmlQ8_1 s_act[32];  // up to sff = 1024
     const uint32_t n_u = sff >> 5u;
     for (uint32_t s = warp; s < n_u; s += 8u) {
-        const float v = ShAct[(s << 5u) + lane];
+        const float v = ShAct_m[(s << 5u) + lane];
         float am = fabsf(v);
         #pragma unroll
-        for (int sh = 16; sh > 0; sh >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, sh));
+        for (int sh = 16; sh > 0; sh >>= 1) am = fmaxf(am, subwarp32_xor(am, sh));
         const float d_sc = am / 127.0f;
         const float inv_d = (d_sc > 0.0f) ? (1.0f / d_sc) : 0.0f;
         const int32_t q = (d_sc > 0.0f) ? max(-127, min(127, __float2int_rn(v * inv_d))) : 0;
         const uint32_t q_u8 = static_cast<uint32_t>(q & 0xFF);
-        const uint32_t b1 = __shfl_down_sync(0xffffffffu, q_u8, 1);
-        const uint32_t b2 = __shfl_down_sync(0xffffffffu, q_u8, 2);
-        const uint32_t b3 = __shfl_down_sync(0xffffffffu, q_u8, 3);
+        const uint32_t b1 = subwarp32_down(q_u8, 1);
+        const uint32_t b2 = subwarp32_down(q_u8, 2);
+        const uint32_t b3 = subwarp32_down(q_u8, 3);
         if ((lane & 3u) == 0u) {
             s_act[s].q[lane >> 2u] = static_cast<int32_t>(q_u8 | (b1 << 8) | (b2 << 16) | (b3 << 24));
         }
@@ -664,10 +1041,25 @@ k_shexp_down_add_q8_0_m1(const float* __restrict__ ShAct,
     __syncthreads();
     if (d_col >= H) return;
 
-    const uint32_t sub = lane >> 3u;
-    const uint32_t g   = lane & 7u;
     const uint8_t* w_row = ShDown + static_cast<std::size_t>(d_col) * row_bytes;
     float acc = 0.0f;
+#if defined(__HIP_DEVICE_COMPILE__)
+    const uint32_t sub  = lane >> 1u;
+    const uint32_t half = lane & 1u;
+    const uint32_t g0   = half << 2u;
+    for (uint32_t u = sub; u < n_u; u += 16u) {
+        const uint8_t* b = w_row + static_cast<std::size_t>(u) * 34u;
+        const float d = rad_ggml_f16_to_f32(rad_ggml_ld_u16(b));
+        const uint4 w4 = q8_ld_u32x4(b + 2u + (half << 4u));
+        int32_t dp = rad_ggml_sdot4(static_cast<int32_t>(w4.x), s_act[u].q[g0 + 0u], 0);
+        dp = rad_ggml_sdot4(static_cast<int32_t>(w4.y), s_act[u].q[g0 + 1u], dp);
+        dp = rad_ggml_sdot4(static_cast<int32_t>(w4.z), s_act[u].q[g0 + 2u], dp);
+        dp = rad_ggml_sdot4(static_cast<int32_t>(w4.w), s_act[u].q[g0 + 3u], dp);
+        acc = fmaf(d * s_act[u].d, static_cast<float>(dp), acc);
+    }
+#else
+    const uint32_t sub = lane >> 3u;
+    const uint32_t g   = lane & 7u;
     for (uint32_t u = sub; u < n_u; u += 4u) {
         const uint8_t* b = w_row + static_cast<std::size_t>(u) * 34u;
         const float d = rad_ggml_f16_to_f32(rad_ggml_ld_u16(b));
@@ -675,11 +1067,327 @@ k_shexp_down_add_q8_0_m1(const float* __restrict__ ShAct,
         const int32_t dp = rad_ggml_sdot4(static_cast<int32_t>(wp), s_act[u].q[g], 0);
         acc = fmaf(d * s_act[u].d, static_cast<float>(dp), acc);
     }
+#endif
     const float sum = subwarp32_sum(acc);
-    if (lane == 0u) MoeOut[d_col] = fmaf(*ShScale, sum, MoeOut[d_col]);
+    if (lane == 0u) {
+        const std::size_t oi = static_cast<std::size_t>(m) * H + d_col;
+        MoeOut[oi] = fmaf(ShScale[m], sum, MoeOut[oi]);
+    }
 }
 
 // ----------------------------------------------------------------------------
+// Weight-reusing small-M Shared Expert Gate+Up+SiLU + Scalar Gate (2 <= M <= 8):
+// Loads ShGate, ShUp, and ShGateInp ONCE across all M tokens!
+__global__ void __launch_bounds__(64)
+k_shexp_gu_silu_sg_q8_0_msmall(const RadGgmlQ8_1* __restrict__ X_q8,
+                               const float* __restrict__ X_f32,
+                               const uint8_t* __restrict__ ShGate,
+                               const uint8_t* __restrict__ ShUp,
+                               const float* __restrict__ ShGateInp,
+                               float* __restrict__ ShAct,
+                               float* __restrict__ ShScale,
+                               uint32_t M, uint32_t H, uint32_t sff, std::size_t row_bytes, uint32_t gelu) {
+    const uint32_t warp = threadIdx.x >> 5u;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t n_u  = H >> 5u;
+    const uint32_t n_blocks_ff = (sff + 1u) >> 1u;
+
+    if (blockIdx.x == n_blocks_ff) {
+        if (warp == 0u) {
+            if (ShGateInp) {
+                float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+                const float4* b4 = reinterpret_cast<const float4*>(ShGateInp);
+                const uint32_t k4 = H >> 2u;
+                for (uint32_t i = lane; i < k4; i += 32u) {
+                    const float4 vb = b4[i];
+                    for (uint32_t m = 0u; m < M; ++m) {
+                        const float4 va = reinterpret_cast<const float4*>(X_f32 + static_cast<std::size_t>(m) * H)[i];
+                        acc[m] = fmaf(va.x, vb.x, fmaf(va.y, vb.y, fmaf(va.z, vb.z, fmaf(va.w, vb.w, acc[m]))));
+                    }
+                }
+                for (uint32_t m = 0u; m < M; ++m) {
+                    const float sum = subwarp32_sum(acc[m]);
+                    if (lane == 0u) ShScale[m] = 1.0f / (1.0f + expf(-sum));
+                }
+            } else if (lane < M) {
+                ShScale[lane] = 1.0f;
+            }
+        }
+        return;
+    }
+
+    const uint32_t n = blockIdx.x * 2u + warp;
+    if (n >= sff) return;
+
+    const uint8_t* g_row = ShGate + static_cast<std::size_t>(n) * row_bytes;
+    const uint8_t* u_row = ShUp   + static_cast<std::size_t>(n) * row_bytes;
+    float acc_g[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    float acc_u[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+#if defined(__HIP_DEVICE_COMPILE__)
+    const uint32_t sub  = lane >> 1u;
+    const uint32_t half = lane & 1u;
+    const uint32_t g0   = half << 2u;
+    for (uint32_t u = sub; u < n_u; u += 16u) {
+        const uint8_t* bg = g_row + static_cast<std::size_t>(u) * 34u;
+        const uint8_t* bu = u_row + static_cast<std::size_t>(u) * 34u;
+        const float dg = rad_ggml_f16_to_f32(rad_ggml_ld_u16(bg));
+        const float du = rad_ggml_f16_to_f32(rad_ggml_ld_u16(bu));
+        const uint4 wg = q8_ld_u32x4(bg + 2u + (half << 4u));
+        const uint4 wu = q8_ld_u32x4(bu + 2u + (half << 4u));
+        const int32_t wgx = static_cast<int32_t>(wg.x), wgy = static_cast<int32_t>(wg.y);
+        const int32_t wgz = static_cast<int32_t>(wg.z), wgw = static_cast<int32_t>(wg.w);
+        const int32_t wux = static_cast<int32_t>(wu.x), wuy = static_cast<int32_t>(wu.y);
+        const int32_t wuz = static_cast<int32_t>(wu.z), wuw = static_cast<int32_t>(wu.w);
+        for (uint32_t m = 0u; m < M; ++m) {
+            const RadGgmlQ8_1& x = X_q8[static_cast<std::size_t>(m) * n_u + u];
+            int32_t dpg = rad_ggml_sdot4(wgx, x.q[g0 + 0u], 0);
+            dpg = rad_ggml_sdot4(wgy, x.q[g0 + 1u], dpg);
+            dpg = rad_ggml_sdot4(wgz, x.q[g0 + 2u], dpg);
+            dpg = rad_ggml_sdot4(wgw, x.q[g0 + 3u], dpg);
+            int32_t dpu = rad_ggml_sdot4(wux, x.q[g0 + 0u], 0);
+            dpu = rad_ggml_sdot4(wuy, x.q[g0 + 1u], dpu);
+            dpu = rad_ggml_sdot4(wuz, x.q[g0 + 2u], dpu);
+            dpu = rad_ggml_sdot4(wuw, x.q[g0 + 3u], dpu);
+            acc_g[m] = fmaf(dg * x.d, static_cast<float>(dpg), acc_g[m]);
+            acc_u[m] = fmaf(du * x.d, static_cast<float>(dpu), acc_u[m]);
+        }
+    }
+#else
+    const uint32_t sub = lane >> 3u;
+    const uint32_t g   = lane & 7u;
+    for (uint32_t u = sub; u < n_u; u += 4u) {
+        const uint8_t* bg = g_row + static_cast<std::size_t>(u) * 34u;
+        const uint8_t* bu = u_row + static_cast<std::size_t>(u) * 34u;
+        const float dg = rad_ggml_f16_to_f32(rad_ggml_ld_u16(bg));
+        const float du = rad_ggml_f16_to_f32(rad_ggml_ld_u16(bu));
+        const int32_t wpg = static_cast<int32_t>(q6k_ld_u32_aligned2(bg + 2u + (g << 2u)));
+        const int32_t wpu = static_cast<int32_t>(q6k_ld_u32_aligned2(bu + 2u + (g << 2u)));
+        for (uint32_t m = 0u; m < M; ++m) {
+            const RadGgmlQ8_1& x = X_q8[static_cast<std::size_t>(m) * n_u + u];
+            acc_g[m] = fmaf(dg * x.d, static_cast<float>(rad_ggml_sdot4(wpg, x.q[g], 0)), acc_g[m]);
+            acc_u[m] = fmaf(du * x.d, static_cast<float>(rad_ggml_sdot4(wpu, x.q[g], 0)), acc_u[m]);
+        }
+    }
+#endif
+    for (uint32_t m = 0u; m < M; ++m) {
+        const float gv = subwarp32_sum(acc_g[m]);
+        const float uv = subwarp32_sum(acc_u[m]);
+        if (lane == 0u) {
+            float act_v;
+            if (gelu) {
+                constexpr float kSqrt2OverPi = 0.7978845608028654f;
+                act_v = 0.5f * gv * (1.0f + tanhf(kSqrt2OverPi * (gv + 0.044715f * gv * gv * gv))) * uv;
+            } else {
+                act_v = (gv / (1.0f + expf(-gv))) * uv;
+            }
+            ShAct[static_cast<std::size_t>(m) * sff + n] = act_v;
+        }
+    }
+}
+
+// High-occupancy 4-warp-per-row (128 threads, Split-K across 4 warps) Shared Expert Gate+Up+SiLU + Scalar Gate:
+// Launches sff+1 blocks (257 blocks x 4 warps = 1,028 warps on 96-CU RDNA3!) while reading ShGate/ShUp ONCE!
+template <uint32_t M_FIXED>
+__global__ void __launch_bounds__(128)
+k_shexp_gu_silu_sg_q8_0_msmall_4w(const RadGgmlQ8_1* __restrict__ X_q8,
+                                  const float* __restrict__ X_f32,
+                                  const uint8_t* __restrict__ ShGate,
+                                  const uint8_t* __restrict__ ShUp,
+                                  const float* __restrict__ ShGateInp,
+                                  float* __restrict__ ShAct,
+                                  float* __restrict__ ShScale,
+                                  uint32_t H, uint32_t sff, std::size_t row_bytes, uint32_t gelu) {
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t warp = tid >> 5u;
+    const uint32_t lane = tid & 31u;
+    const uint32_t n    = blockIdx.x;
+
+    if (n == sff) {
+        if (warp == 0u) {
+            if (ShGateInp) {
+                float acc[M_FIXED];
+                #pragma unroll
+                for (uint32_t m = 0u; m < M_FIXED; ++m) acc[m] = 0.0f;
+                const float4* b4 = reinterpret_cast<const float4*>(ShGateInp);
+                const uint32_t k4 = H >> 2u;
+                for (uint32_t i = lane; i < k4; i += 32u) {
+                    const float4 vb = b4[i];
+                    #pragma unroll
+                    for (uint32_t m = 0u; m < M_FIXED; ++m) {
+                        const float4 va = reinterpret_cast<const float4*>(X_f32 + static_cast<std::size_t>(m) * H)[i];
+                        acc[m] = fmaf(va.x, vb.x, fmaf(va.y, vb.y, fmaf(va.z, vb.z, fmaf(va.w, vb.w, acc[m]))));
+                    }
+                }
+                #pragma unroll
+                for (uint32_t m = 0u; m < M_FIXED; ++m) {
+                    const float sum = subwarp32_sum(acc[m]);
+                    if (lane == 0u) ShScale[m] = 1.0f / (1.0f + expf(-sum));
+                }
+            } else if (lane < M_FIXED) {
+                ShScale[lane] = 1.0f;
+            }
+        }
+        return;
+    }
+    if (n >= sff) return;
+
+    const uint32_t n_u   = H >> 5u;
+    const uint8_t* g_row = ShGate + static_cast<std::size_t>(n) * row_bytes;
+    const uint8_t* u_row = ShUp   + static_cast<std::size_t>(n) * row_bytes;
+    float acc_g[M_FIXED], acc_u[M_FIXED];
+    #pragma unroll
+    for (uint32_t m = 0u; m < M_FIXED; ++m) { acc_g[m] = 0.0f; acc_u[m] = 0.0f; }
+
+#if defined(__HIP_DEVICE_COMPILE__)
+    const uint32_t sub  = tid >> 1u;  // 0..63 across 128 threads -> 64 Q8_0 blocks = 2048 elems in 1 iter!
+    const uint32_t half = tid & 1u;
+    const uint32_t g0   = half << 2u;
+    for (uint32_t u = sub; u < n_u; u += 64u) {
+        const uint8_t* bg = g_row + static_cast<std::size_t>(u) * 34u;
+        const uint8_t* bu = u_row + static_cast<std::size_t>(u) * 34u;
+        const float dg = rad_ggml_f16_to_f32(rad_ggml_ld_u16(bg));
+        const float du = rad_ggml_f16_to_f32(rad_ggml_ld_u16(bu));
+        const uint4 wg = q8_ld_u32x4(bg + 2u + (half << 4u));
+        const uint4 wu = q8_ld_u32x4(bu + 2u + (half << 4u));
+        const int32_t wgx = static_cast<int32_t>(wg.x), wgy = static_cast<int32_t>(wg.y);
+        const int32_t wgz = static_cast<int32_t>(wg.z), wgw = static_cast<int32_t>(wg.w);
+        const int32_t wux = static_cast<int32_t>(wu.x), wuy = static_cast<int32_t>(wu.y);
+        const int32_t wuz = static_cast<int32_t>(wu.z), wuw = static_cast<int32_t>(wu.w);
+        #pragma unroll
+        for (uint32_t m = 0u; m < M_FIXED; ++m) {
+            const RadGgmlQ8_1& x = X_q8[static_cast<std::size_t>(m) * n_u + u];
+            int32_t dpg = rad_ggml_sdot4(wgx, x.q[g0 + 0u], 0);
+            dpg = rad_ggml_sdot4(wgy, x.q[g0 + 1u], dpg);
+            dpg = rad_ggml_sdot4(wgz, x.q[g0 + 2u], dpg);
+            dpg = rad_ggml_sdot4(wgw, x.q[g0 + 3u], dpg);
+            int32_t dpu = rad_ggml_sdot4(wux, x.q[g0 + 0u], 0);
+            dpu = rad_ggml_sdot4(wuy, x.q[g0 + 1u], dpu);
+            dpu = rad_ggml_sdot4(wuz, x.q[g0 + 2u], dpu);
+            dpu = rad_ggml_sdot4(wuw, x.q[g0 + 3u], dpu);
+            acc_g[m] = fmaf(dg * x.d, static_cast<float>(dpg), acc_g[m]);
+            acc_u[m] = fmaf(du * x.d, static_cast<float>(dpu), acc_u[m]);
+        }
+    }
+#else
+    const uint32_t sub = tid >> 3u;
+    const uint32_t g   = tid & 7u;
+    for (uint32_t u = sub; u < n_u; u += 16u) {
+        const uint8_t* bg = g_row + static_cast<std::size_t>(u) * 34u;
+        const uint8_t* bu = u_row + static_cast<std::size_t>(u) * 34u;
+        const float dg = rad_ggml_f16_to_f32(rad_ggml_ld_u16(bg));
+        const float du = rad_ggml_f16_to_f32(rad_ggml_ld_u16(bu));
+        const int32_t wpg = static_cast<int32_t>(q6k_ld_u32_aligned2(bg + 2u + (g << 2u)));
+        const int32_t wpu = static_cast<int32_t>(q6k_ld_u32_aligned2(bu + 2u + (g << 2u)));
+        #pragma unroll
+        for (uint32_t m = 0u; m < M_FIXED; ++m) {
+            const RadGgmlQ8_1& x = X_q8[static_cast<std::size_t>(m) * n_u + u];
+            acc_g[m] = fmaf(dg * x.d, static_cast<float>(rad_ggml_sdot4(wpg, x.q[g], 0)), acc_g[m]);
+            acc_u[m] = fmaf(du * x.d, static_cast<float>(rad_ggml_sdot4(wpu, x.q[g], 0)), acc_u[m]);
+        }
+    }
+#endif
+    __shared__ float s_g[M_FIXED][4];
+    __shared__ float s_u[M_FIXED][4];
+    #pragma unroll
+    for (uint32_t m = 0u; m < M_FIXED; ++m) {
+        const float wg = subwarp32_sum(acc_g[m]);
+        const float wu = subwarp32_sum(acc_u[m]);
+        if (lane == 0u) { s_g[m][warp] = wg; s_u[m][warp] = wu; }
+    }
+    __syncthreads();
+    if (tid < M_FIXED) {
+        const float gv = (s_g[tid][0] + s_g[tid][1]) + (s_g[tid][2] + s_g[tid][3]);
+        const float uv = (s_u[tid][0] + s_u[tid][1]) + (s_u[tid][2] + s_u[tid][3]);
+        float act_v;
+        if (gelu) {
+            constexpr float kSqrt2OverPi = 0.7978845608028654f;
+            act_v = 0.5f * gv * (1.0f + tanhf(kSqrt2OverPi * (gv + 0.044715f * gv * gv * gv))) * uv;
+        } else {
+            act_v = (gv / (1.0f + expf(-gv))) * uv;
+        }
+        ShAct[static_cast<std::size_t>(tid) * sff + n] = act_v;
+    }
+}
+
+// Weight-reusing small-M Shared Expert Down + Residual Add (2 <= M <= 8, sff <= 512):
+// Quantizes ShAct[0..M-1] into LDS (<=5.6 KB) and loads ShDown ONCE across all M tokens!
+__global__ void __launch_bounds__(256)
+k_shexp_down_add_q8_0_msmall(const float* __restrict__ ShAct,
+                             const float* __restrict__ ShScale,
+                             const uint8_t* __restrict__ ShDown,
+                             float* __restrict__ MoeOut,
+                             uint32_t M, uint32_t H, uint32_t sff, std::size_t row_bytes) {
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t warp = tid >> 5u;
+    const uint32_t lane = tid & 31u;
+    const uint32_t d_col = blockIdx.x * 8u + warp;
+
+    __shared__ RadGgmlQ8_1 s_act[8][16];  // M<=8 x sff<=512 (n_u<=16)
+    const uint32_t n_u = sff >> 5u;
+    for (uint32_t m = 0u; m < M; ++m) {
+        const float* ShAct_m = ShAct + static_cast<std::size_t>(m) * sff;
+        for (uint32_t s = warp; s < n_u; s += 8u) {
+            const float v = ShAct_m[(s << 5u) + lane];
+            float am = fabsf(v);
+            #pragma unroll
+            for (int sh = 16; sh > 0; sh >>= 1) am = fmaxf(am, subwarp32_xor(am, sh));
+            const float d_sc = am * (1.0f / 127.0f);
+            const float inv_d = (am > 0.0f) ? (127.0f / am) : 0.0f;
+            const int32_t q = (am > 0.0f) ? max(-127, min(127, __float2int_rn(v * inv_d))) : 0;
+            const uint32_t q_u8 = static_cast<uint32_t>(q & 0xFF);
+            const uint32_t b1 = subwarp32_down(q_u8, 1);
+            const uint32_t b2 = subwarp32_down(q_u8, 2);
+            const uint32_t b3 = subwarp32_down(q_u8, 3);
+            if ((lane & 3u) == 0u) {
+                s_act[m][s].q[lane >> 2u] = static_cast<int32_t>(q_u8 | (b1 << 8) | (b2 << 16) | (b3 << 24));
+            }
+            if (lane == 0u) s_act[m][s].d = d_sc;
+        }
+    }
+    __syncthreads();
+    if (d_col >= H) return;
+
+    const uint8_t* w_row = ShDown + static_cast<std::size_t>(d_col) * row_bytes;
+    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+#if defined(__HIP_DEVICE_COMPILE__)
+    const uint32_t sub  = lane >> 1u;
+    const uint32_t half = lane & 1u;
+    const uint32_t g0   = half << 2u;
+    for (uint32_t u = sub; u < n_u; u += 16u) {
+        const uint8_t* b = w_row + static_cast<std::size_t>(u) * 34u;
+        const float d = rad_ggml_f16_to_f32(rad_ggml_ld_u16(b));
+        const uint4 w4 = q8_ld_u32x4(b + 2u + (half << 4u));
+        const int32_t wx = static_cast<int32_t>(w4.x), wy = static_cast<int32_t>(w4.y);
+        const int32_t wz = static_cast<int32_t>(w4.z), ww = static_cast<int32_t>(w4.w);
+        for (uint32_t m = 0u; m < M; ++m) {
+            int32_t dp = rad_ggml_sdot4(wx, s_act[m][u].q[g0 + 0u], 0);
+            dp = rad_ggml_sdot4(wy, s_act[m][u].q[g0 + 1u], dp);
+            dp = rad_ggml_sdot4(wz, s_act[m][u].q[g0 + 2u], dp);
+            dp = rad_ggml_sdot4(ww, s_act[m][u].q[g0 + 3u], dp);
+            acc[m] = fmaf(d * s_act[m][u].d, static_cast<float>(dp), acc[m]);
+        }
+    }
+#else
+    const uint32_t sub = lane >> 3u;
+    const uint32_t g   = lane & 7u;
+    for (uint32_t u = sub; u < n_u; u += 4u) {
+        const uint8_t* b = w_row + static_cast<std::size_t>(u) * 34u;
+        const float d = rad_ggml_f16_to_f32(rad_ggml_ld_u16(b));
+        const int32_t wp = static_cast<int32_t>(q6k_ld_u32_aligned2(b + 2u + (g << 2u)));
+        for (uint32_t m = 0u; m < M; ++m) {
+            acc[m] = fmaf(d * s_act[m][u].d, static_cast<float>(rad_ggml_sdot4(wp, s_act[m][u].q[g], 0)), acc[m]);
+        }
+    }
+#endif
+    for (uint32_t m = 0u; m < M; ++m) {
+        const float sum = subwarp32_sum(acc[m]);
+        if (lane == 0u) {
+            const std::size_t oi = static_cast<std::size_t>(m) * H + d_col;
+            MoeOut[oi] = fmaf(ShScale[m], sum, MoeOut[oi]);
+        }
+    }
+}
+
 // 1d. On-Device GPU Per-Layer Embedding (PLE) Gate + Dilated Causal Conv1d + Residual Add
 //     Eliminates all 5 PCIe stream drains in layer 1 and unblocks full-trunk CUDA Graph capture!
 // ----------------------------------------------------------------------------
@@ -854,7 +1562,9 @@ __global__ void k_gdn_conv1d(const float* __restrict__ QKVZ, uint32_t qkvz_strid
                              const float* __restrict__ ConvW,
                              float* __restrict__ ConvState,
                              float* __restrict__ ConvOut,
-                             uint32_t seq_len, uint32_t conv_dim, uint32_t W) {
+                             uint32_t seq_len, uint32_t conv_dim, uint32_t W,
+                             float* __restrict__ SnapConv = nullptr,
+                             std::size_t snap_conv_stride = 0u) {
     const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= conv_dim) return;
     const uint32_t hist_len = (W > 1u) ? (W - 1u) : 1u;
@@ -886,6 +1596,12 @@ __global__ void k_gdn_conv1d(const float* __restrict__ QKVZ, uint32_t qkvz_strid
         }
         const float silu = acc / (1.0f + expf(-acc));
         ConvOut[static_cast<std::size_t>(t) * conv_dim + c] = silu;
+        if (SnapConv && t + 1u < seq_len) {
+            float* sc = SnapConv + static_cast<std::size_t>(t) * snap_conv_stride + static_cast<std::size_t>(c) * hist_len;
+            if (W > 1u) sc[0] = h0;
+            if (W > 2u) sc[1] = h1;
+            if (W > 3u) sc[2] = h2;
+        }
     }
 
     if (W > 1u) ch_hist[0] = h0;
@@ -1111,7 +1827,7 @@ k_gdn_recurrence(const float* __restrict__ ConvOut,
                     pred_part = fmaf(s_reg[i], s_k[off_128 + i], pred_part);
                 }
 #if defined(__CUDACC__)
-                const float pred = pred_part + __shfl_xor_sync(0xffffffffu, pred_part, 1);
+                const float pred = pred_part + subwarp32_xor(pred_part, 1);
 #else
                 const float pred = pred_part + __shfl_xor(pred_part, 1);
 #endif
@@ -1124,7 +1840,7 @@ k_gdn_recurrence(const float* __restrict__ ConvOut,
                 }
                 if (is_last) {
 #if defined(__CUDACC__)
-                    const float oh_val = out_part + __shfl_xor_sync(0xffffffffu, out_part, 1);
+                    const float oh_val = out_part + subwarp32_xor(out_part, 1);
 #else
                     const float oh_val = out_part + __shfl_xor(out_part, 1);
 #endif
@@ -1138,8 +1854,8 @@ k_gdn_recurrence(const float* __restrict__ ConvOut,
                     pred_part = fmaf(s_reg[i], s_k[off_64 + i], pred_part);
                 }
 #if defined(__CUDACC__)
-                pred_part += __shfl_xor_sync(0xffffffffu, pred_part, 1);
-                const float pred = pred_part + __shfl_xor_sync(0xffffffffu, pred_part, 2);
+                pred_part += subwarp32_xor(pred_part, 1);
+                const float pred = pred_part + subwarp32_xor(pred_part, 2);
 #else
                 pred_part += __shfl_xor(pred_part, 1);
                 const float pred = pred_part + __shfl_xor(pred_part, 2);
@@ -1153,8 +1869,8 @@ k_gdn_recurrence(const float* __restrict__ ConvOut,
                 }
                 if (is_last) {
 #if defined(__CUDACC__)
-                    out_part += __shfl_xor_sync(0xffffffffu, out_part, 1);
-                    const float oh_val = out_part + __shfl_xor_sync(0xffffffffu, out_part, 2);
+                    out_part += subwarp32_xor(out_part, 1);
+                    const float oh_val = out_part + subwarp32_xor(out_part, 2);
 #else
                     out_part += __shfl_xor(out_part, 1);
                     const float oh_val = out_part + __shfl_xor(out_part, 2);
@@ -1269,7 +1985,9 @@ k_gdn_recurrence_prefill_vtile(const float* __restrict__ ConvOut,
                                uint32_t n_k_heads, uint32_t n_v_heads,
                                uint32_t head_v_dim,
                                uint32_t a_is_neg_exp, uint32_t tiled_v_heads,
-                               uint32_t householder_count, float decay_min) {
+                               uint32_t householder_count, float decay_min,
+                               float* __restrict__ SnapSsm = nullptr,
+                               std::size_t snap_ssm_stride = 0u) {
     const uint32_t vh = blockIdx.x;
     const uint32_t v_base = blockIdx.y * 8u;
     if (vh >= n_v_heads || v_base >= head_v_dim) return;
@@ -1357,10 +2075,10 @@ k_gdn_recurrence_prefill_vtile(const float* __restrict__ ConvOut,
                 float pred_p = fmaf(s_reg[0], k0.x, fmaf(s_reg[1], k0.y, fmaf(s_reg[2], k0.z, fmaf(s_reg[3], k0.w,
                                fmaf(s_reg[4], k1.x, fmaf(s_reg[5], k1.y, fmaf(s_reg[6], k1.z, s_reg[7] * k1.w)))))));
 #if defined(__CUDACC__)
-                pred_p += __shfl_xor_sync(0xffffffffu, pred_p, 8);
-                pred_p += __shfl_xor_sync(0xffffffffu, pred_p, 4);
-                pred_p += __shfl_xor_sync(0xffffffffu, pred_p, 2);
-                const float pred = pred_p + __shfl_xor_sync(0xffffffffu, pred_p, 1);
+                pred_p += subwarp32_xor(pred_p, 8);
+                pred_p += subwarp32_xor(pred_p, 4);
+                pred_p += subwarp32_xor(pred_p, 2);
+                const float pred = pred_p + subwarp32_xor(pred_p, 1);
 #else
                 pred_p += __shfl_xor(pred_p, 8);
                 pred_p += __shfl_xor(pred_p, 4);
@@ -1380,10 +2098,10 @@ k_gdn_recurrence_prefill_vtile(const float* __restrict__ ConvOut,
                 float out_p = fmaf(s_reg[0], q0.x, fmaf(s_reg[1], q0.y, fmaf(s_reg[2], q0.z, fmaf(s_reg[3], q0.w,
                               fmaf(s_reg[4], q1.x, fmaf(s_reg[5], q1.y, fmaf(s_reg[6], q1.z, s_reg[7] * q1.w)))))));
 #if defined(__CUDACC__)
-                out_p += __shfl_xor_sync(0xffffffffu, out_p, 8);
-                out_p += __shfl_xor_sync(0xffffffffu, out_p, 4);
-                out_p += __shfl_xor_sync(0xffffffffu, out_p, 2);
-                const float oh_val = out_p + __shfl_xor_sync(0xffffffffu, out_p, 1);
+                out_p += subwarp32_xor(out_p, 8);
+                out_p += subwarp32_xor(out_p, 4);
+                out_p += subwarp32_xor(out_p, 2);
+                const float oh_val = out_p + subwarp32_xor(out_p, 1);
 #else
                 out_p += __shfl_xor(out_p, 8);
                 out_p += __shfl_xor(out_p, 4);
@@ -1392,6 +2110,14 @@ k_gdn_recurrence_prefill_vtile(const float* __restrict__ ConvOut,
 #endif
                 if (lane16 == 0u) {
                     OutRaw[(static_cast<std::size_t>(t0 + b) * n_v_heads + vh) * head_v_dim + iv] = oh_val;
+                }
+                if (SnapSsm && (t0 + b + 1u) < seq_len) {
+                    float4* dst4 = reinterpret_cast<float4*>(
+                        SnapSsm + static_cast<std::size_t>(t0 + b) * snap_ssm_stride +
+                        static_cast<std::size_t>(vh) * head_v_dim * 128u +
+                        static_cast<std::size_t>(iv) * 128u + k_off);
+                    dst4[0] = make_float4(s_reg[0], s_reg[1], s_reg[2], s_reg[3]);
+                    dst4[1] = make_float4(s_reg[4], s_reg[5], s_reg[6], s_reg[7]);
                 }
             }
             __syncthreads();
@@ -1434,10 +2160,10 @@ k_gdn_recurrence_prefill_vtile(const float* __restrict__ ConvOut,
                 float pred_p = fmaf(s_reg[0], k0.x, fmaf(s_reg[1], k0.y, fmaf(s_reg[2], k0.z, fmaf(s_reg[3], k0.w,
                                fmaf(s_reg[4], k1.x, fmaf(s_reg[5], k1.y, fmaf(s_reg[6], k1.z, s_reg[7] * k1.w)))))));
 #if defined(__CUDACC__)
-                pred_p += __shfl_xor_sync(0xffffffffu, pred_p, 8);
-                pred_p += __shfl_xor_sync(0xffffffffu, pred_p, 4);
-                pred_p += __shfl_xor_sync(0xffffffffu, pred_p, 2);
-                const float pred = pred_p + __shfl_xor_sync(0xffffffffu, pred_p, 1);
+                pred_p += subwarp32_xor(pred_p, 8);
+                pred_p += subwarp32_xor(pred_p, 4);
+                pred_p += subwarp32_xor(pred_p, 2);
+                const float pred = pred_p + subwarp32_xor(pred_p, 1);
 #else
                 pred_p += __shfl_xor(pred_p, 8);
                 pred_p += __shfl_xor(pred_p, 4);
@@ -1459,10 +2185,10 @@ k_gdn_recurrence_prefill_vtile(const float* __restrict__ ConvOut,
                     float out_p = fmaf(s_reg[0], q0.x, fmaf(s_reg[1], q0.y, fmaf(s_reg[2], q0.z, fmaf(s_reg[3], q0.w,
                                   fmaf(s_reg[4], q1.x, fmaf(s_reg[5], q1.y, fmaf(s_reg[6], q1.z, s_reg[7] * q1.w)))))));
 #if defined(__CUDACC__)
-                    out_p += __shfl_xor_sync(0xffffffffu, out_p, 8);
-                    out_p += __shfl_xor_sync(0xffffffffu, out_p, 4);
-                    out_p += __shfl_xor_sync(0xffffffffu, out_p, 2);
-                    const float oh_val = out_p + __shfl_xor_sync(0xffffffffu, out_p, 1);
+                    out_p += subwarp32_xor(out_p, 8);
+                    out_p += subwarp32_xor(out_p, 4);
+                    out_p += subwarp32_xor(out_p, 2);
+                    const float oh_val = out_p + subwarp32_xor(out_p, 1);
 #else
                     out_p += __shfl_xor(out_p, 8);
                     out_p += __shfl_xor(out_p, 4);
@@ -1471,6 +2197,14 @@ k_gdn_recurrence_prefill_vtile(const float* __restrict__ ConvOut,
 #endif
                     if (lane16 == 0u) {
                         OutRaw[(static_cast<std::size_t>(t) * n_v_heads + vh) * head_v_dim + iv] = oh_val;
+                    }
+                    if (SnapSsm && (t + 1u) < seq_len) {
+                        float4* dst4 = reinterpret_cast<float4*>(
+                            SnapSsm + static_cast<std::size_t>(t) * snap_ssm_stride +
+                            static_cast<std::size_t>(vh) * head_v_dim * 128u +
+                            static_cast<std::size_t>(iv) * 128u + k_off);
+                        dst4[0] = make_float4(s_reg[0], s_reg[1], s_reg[2], s_reg[3]);
+                        dst4[1] = make_float4(s_reg[4], s_reg[5], s_reg[6], s_reg[7]);
                     }
                 }
                 __syncthreads();
@@ -1565,16 +2299,16 @@ k_moe_topk_softmax(const float* __restrict__ Logits,
 
     float lmax = fmaxf(v0, v1);
     #pragma unroll
-    for (int sh = 16; sh > 0; sh >>= 1) lmax = fmaxf(lmax, __shfl_xor_sync(0xffffffffu, lmax, sh));
+    for (int sh = 16; sh > 0; sh >>= 1) lmax = fmaxf(lmax, subwarp32_xor(lmax, sh));
     __shared__ float s_wv[8];
     __shared__ int32_t s_wi[8];
     if (lane == 0u) s_wv[warp] = lmax;
     __syncthreads();
     if (warp == 0u) {
         float w = (lane < 8u) ? s_wv[lane] : -3.402823466e+38f;
-        w = fmaxf(w, __shfl_xor_sync(0xffffffffu, w, 4));
-        w = fmaxf(w, __shfl_xor_sync(0xffffffffu, w, 2));
-        w = fmaxf(w, __shfl_xor_sync(0xffffffffu, w, 1));
+        w = fmaxf(w, subwarp32_xor(w, 4));
+        w = fmaxf(w, subwarp32_xor(w, 2));
+        w = fmaxf(w, subwarp32_xor(w, 1));
         if (lane == 0u) s_wv[0] = w;
     }
     __syncthreads();
@@ -1585,14 +2319,14 @@ k_moe_topk_softmax(const float* __restrict__ Logits,
 
     float lsum = ((tid < E) ? p0 : 0.0f) + ((tid + 256u < E) ? p1 : 0.0f);
     #pragma unroll
-    for (int sh = 16; sh > 0; sh >>= 1) lsum += __shfl_xor_sync(0xffffffffu, lsum, sh);
+    for (int sh = 16; sh > 0; sh >>= 1) lsum += subwarp32_xor(lsum, sh);
     if (lane == 0u) s_wv[warp] = lsum;
     __syncthreads();
     if (warp == 0u) {
         float w = (lane < 8u) ? s_wv[lane] : 0.0f;
-        w += __shfl_xor_sync(0xffffffffu, w, 4);
-        w += __shfl_xor_sync(0xffffffffu, w, 2);
-        w += __shfl_xor_sync(0xffffffffu, w, 1);
+        w += subwarp32_xor(w, 4);
+        w += subwarp32_xor(w, 2);
+        w += subwarp32_xor(w, 1);
         if (lane == 0u) s_wv[0] = w;
     }
     __syncthreads();
@@ -1614,8 +2348,8 @@ k_moe_topk_softmax(const float* __restrict__ Logits,
         }
         #pragma unroll
         for (int sh = 16; sh > 0; sh >>= 1) {
-            const float ov = __shfl_xor_sync(0xffffffffu, bv, sh);
-            const int32_t oi = __shfl_xor_sync(0xffffffffu, bi, sh);
+            const float ov = subwarp32_xor(bv, sh);
+            const int32_t oi = subwarp32_xor(bi, sh);
             if (ov > bv || (ov == bv && oi < bi)) {
                 bv = ov;
                 bi = oi;
@@ -1653,6 +2387,156 @@ k_moe_topk_softmax(const float* __restrict__ Logits,
         const float inv_w = 1.0f / w_sum;
         for (uint32_t k = 0u; k < top_k; ++k) {
             TopWeights[base + k] *= inv_w;
+        }
+    }
+}
+
+// Single-Wave32 zero-barrier Top-K Softmax for E <= 256 (8 regs/lane, 0 __syncthreads(), ~10x faster on RDNA3!).
+__global__ void __launch_bounds__(32)
+k_moe_topk_softmax_w32(const float* __restrict__ Logits,
+                       int32_t* __restrict__ TopIds,
+                       float* __restrict__ TopWeights,
+                       uint32_t M, uint32_t E, uint32_t top_k, uint32_t norm_topk) {
+    const uint32_t m = blockIdx.x;
+    if (m >= M) return;
+    const uint32_t lane = threadIdx.x & 31u;
+    const float* row = Logits + static_cast<std::size_t>(m) * E;
+
+    float v[8];
+    float lmax = -3.402823466e+38f;
+    #pragma unroll
+    for (uint32_t i = 0u; i < 8u; ++i) {
+        const uint32_t idx = lane + (i << 5u);
+        v[i] = (idx < E) ? row[idx] : -3.402823466e+38f;
+        lmax = fmaxf(lmax, v[i]);
+    }
+    #pragma unroll
+    for (int sh = 16; sh > 0; sh >>= 1) lmax = fmaxf(lmax, subwarp32_xor(lmax, sh));
+
+    float p[8];
+    float lsum = 0.0f;
+    #pragma unroll
+    for (uint32_t i = 0u; i < 8u; ++i) {
+        const uint32_t idx = lane + (i << 5u);
+        if (idx < E) {
+            p[i] = expf(v[i] - lmax);
+            lsum += p[i];
+        } else {
+            p[i] = -2.0f;
+        }
+    }
+    #pragma unroll
+    for (int sh = 16; sh > 0; sh >>= 1) lsum += subwarp32_xor(lsum, sh);
+    const float inv_sum = (lsum > 0.0f) ? (1.0f / lsum) : 0.0f;
+    #pragma unroll
+    for (uint32_t i = 0u; i < 8u; ++i) {
+        if (lane + (i << 5u) < E) p[i] *= inv_sum;
+    }
+
+    const std::size_t base = static_cast<std::size_t>(m) * top_k;
+    float w_sum = 0.0f;
+    for (uint32_t k = 0u; k < top_k; ++k) {
+        float bv = p[0];
+        int32_t bi = static_cast<int32_t>(lane);
+        #pragma unroll
+        for (uint32_t i = 1u; i < 8u; ++i) {
+            if (p[i] > bv) {
+                bv = p[i];
+                bi = static_cast<int32_t>(lane + (i << 5u));
+            }
+        }
+        #pragma unroll
+        for (int sh = 16; sh > 0; sh >>= 1) {
+            const float ov = subwarp32_xor(bv, sh);
+            const int32_t oi = subwarp32_xor(bi, sh);
+            if (ov > bv || (ov == bv && oi < bi)) {
+                bv = ov;
+                bi = oi;
+            }
+        }
+        if (lane == 0u) {
+            TopIds[base + k] = bi;
+            TopWeights[base + k] = bv;
+            w_sum += bv;
+        }
+        if ((static_cast<uint32_t>(bi) & 31u) == lane) {
+            p[static_cast<uint32_t>(bi) >> 5u] = -2.0f;
+        }
+    }
+    if (lane == 0u && norm_topk && w_sum > 0.0f) {
+        const float inv_w = 1.0f / w_sum;
+        for (uint32_t k = 0u; k < top_k; ++k) TopWeights[base + k] *= inv_w;
+    }
+}
+
+// Single-Wave32 zero-barrier Top-K Sigmoid for E <= 512 (16 regs/lane, 0 __syncthreads()!).
+__global__ void __launch_bounds__(32)
+k_moe_topk_sigmoid_w32(const float* __restrict__ Logits,
+                       const float* __restrict__ RouterBias,
+                       int32_t* __restrict__ TopIds,
+                       float* __restrict__ TopWeights,
+                       uint32_t M, uint32_t E, uint32_t top_k,
+                       uint32_t norm_topk, uint32_t bias_on_logits, float weights_scale) {
+    const uint32_t m = blockIdx.x;
+    if (m >= M) return;
+    const uint32_t lane = threadIdx.x & 31u;
+    const float* row = Logits + static_cast<std::size_t>(m) * E;
+
+    float s[16];
+    float p[16];
+    #pragma unroll
+    for (uint32_t i = 0u; i < 16u; ++i) {
+        const uint32_t idx = lane + (i << 5u);
+        if (idx < E) {
+            const float lg = row[idx];
+            const float b  = RouterBias ? RouterBias[idx] : 0.0f;
+            const float pv = 1.0f / (1.0f + expf(-lg));
+            p[i] = pv;
+            s[i] = (bias_on_logits ? lg : pv) + b;
+        } else {
+            p[i] = 0.0f;
+            s[i] = -3.402823466e+38f;
+        }
+    }
+
+    const std::size_t base = static_cast<std::size_t>(m) * top_k;
+    float w_sum = 0.0f;
+    for (uint32_t k = 0u; k < top_k; ++k) {
+        float bs = s[0];
+        float bp = p[0];
+        int32_t bi = static_cast<int32_t>(lane);
+        #pragma unroll
+        for (uint32_t i = 1u; i < 16u; ++i) {
+            if (s[i] > bs) {
+                bs = s[i];
+                bp = p[i];
+                bi = static_cast<int32_t>(lane + (i << 5u));
+            }
+        }
+        #pragma unroll
+        for (int sh = 16; sh > 0; sh >>= 1) {
+            const float os = subwarp32_xor(bs, sh);
+            const float op = subwarp32_xor(bp, sh);
+            const int32_t oi = subwarp32_xor(bi, sh);
+            if (os > bs || (os == bs && oi < bi)) {
+                bs = os;
+                bp = op;
+                bi = oi;
+            }
+        }
+        if (lane == 0u) {
+            TopIds[base + k] = bi;
+            TopWeights[base + k] = bp;
+            w_sum += bp;
+        }
+        if ((static_cast<uint32_t>(bi) & 31u) == lane) {
+            s[static_cast<uint32_t>(bi) >> 5u] = -3.402823466e+38f;
+        }
+    }
+    if (lane == 0u) {
+        const float scale = norm_topk ? (weights_scale / fmaxf(w_sum, 6.103515625e-5f)) : weights_scale;
+        if (scale != 1.0f) {
+            for (uint32_t k = 0u; k < top_k; ++k) TopWeights[base + k] *= scale;
         }
     }
 }
@@ -1700,8 +2584,8 @@ k_moe_topk_sigmoid(const float* __restrict__ Logits,
         }
         #pragma unroll
         for (int sh = 16; sh > 0; sh >>= 1) {
-            const float ov = __shfl_xor_sync(0xffffffffu, bv, sh);
-            const int32_t oi = __shfl_xor_sync(0xffffffffu, bi, sh);
+            const float ov = subwarp32_xor(bv, sh);
+            const int32_t oi = subwarp32_xor(bi, sh);
             if (ov > bv || (ov == bv && oi < bi)) {
                 bv = ov;
                 bi = oi;
@@ -1744,6 +2628,122 @@ k_moe_topk_sigmoid(const float* __restrict__ Logits,
             TopWeights[base + k] *= mult;
         }
     }
+}
+
+// RDNA3 Ultra-Fast MXFP4 Up + ReLU^2 using LDS-staged FP16x2 + Caldera 1-perm E2M1->FP16x2 + v_dot2_f32_f16!
+__global__ void __launch_bounds__(128)
+k_moe_up_relu_sqr_mxfp4_rdna3(const float* __restrict__ X,
+                              const int32_t* __restrict__ TopIds,
+                              const uint8_t* __restrict__ UpExps,
+                              float* __restrict__ Act,
+                              uint32_t M, uint32_t H, uint32_t FF, uint32_t top_k,
+                              std::size_t row_bytes, std::size_t exp_bytes, float cap,
+                              const int32_t* __restrict__ SlotMap = nullptr,
+                              const uint8_t* __restrict__ HostUpExps = nullptr) {
+#if SI_HIP_HAS_RDNA3_FDOT2
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t warp = tid >> 5u;
+    const uint32_t lane = tid & 31u;
+    const uint32_t n = blockIdx.x * 4u + warp;
+    const uint32_t k = blockIdx.y;
+    const uint32_t m = blockIdx.z;
+    if (k >= top_k || m >= M) return;
+
+    __shared__ uint32_t s_x[2048];
+    const uint32_t h_pairs = H >> 1u;
+    const float* x_m = X + static_cast<std::size_t>(m) * H;
+    for (uint32_t p = tid; p < h_pairs; p += 128u) {
+        const half2 hv = __floats2half2_rn(x_m[p << 1u], x_m[(p << 1u) + 1u]);
+        s_x[p] = *reinterpret_cast<const uint32_t*>(&hv);
+    }
+    __syncthreads();
+    if (n >= FF) return;
+
+    const int32_t eid = TopIds[static_cast<std::size_t>(m) * top_k + k];
+    if (eid < 0) {
+        if (lane == 0u) Act[(static_cast<std::size_t>(m) * top_k + k) * FF + n] = 0.0f;
+        return;
+    }
+    const int32_t raw_slot = SlotMap ? SlotMap[eid] : eid;
+    if (raw_slot < 0 && !HostUpExps) {
+        if (lane == 0u) Act[(static_cast<std::size_t>(m) * top_k + k) * FF + n] = 0.0f;
+        return;
+    }
+    const uint8_t* exp_base = (raw_slot >= 0)
+        ? (UpExps + static_cast<std::size_t>(raw_slot) * exp_bytes)
+        : (HostUpExps + static_cast<std::size_t>(~raw_slot) * exp_bytes);
+    const uint8_t* u_row = exp_base + static_cast<std::size_t>(n) * row_bytes;
+    const uint32_t n_units = H >> 5u;
+    float sum = 0.0f;
+    for (uint32_t u = lane; u < n_units; u += 32u) {
+        sum += rdna3_dot32_mxfp4_f16x2(u_row, u, s_x + (u << 4u));
+    }
+    const float v = subwarp32_sum(sum);
+    if (lane == 0u) {
+        Act[(static_cast<std::size_t>(m) * top_k + k) * FF + n] = relu_clamp_sqr_f32(v, cap);
+    }
+#else
+    (void)X; (void)TopIds; (void)UpExps; (void)Act; (void)M; (void)H; (void)FF; (void)top_k;
+    (void)row_bytes; (void)exp_bytes; (void)cap;
+#endif
+}
+
+// RDNA3 Ultra-Fast MXFP4 Down + Weighted Reduce using LDS-staged FP16x2 + Caldera 1-perm E2M1->FP16x2 + v_dot2_f32_f16!
+__global__ void __launch_bounds__(128)
+k_moe_down_reduce_mxfp4_rdna3(const float* __restrict__ Act,
+                              const int32_t* __restrict__ TopIds,
+                              const float* __restrict__ TopWeights,
+                              const uint8_t* __restrict__ DownExps,
+                              float* __restrict__ Out,
+                              uint32_t M, uint32_t H, uint32_t FF, uint32_t top_k,
+                              std::size_t row_bytes, std::size_t exp_bytes,
+                              const int32_t* __restrict__ SlotMap = nullptr,
+                              const uint8_t* __restrict__ HostDownExps = nullptr) {
+#if SI_HIP_HAS_RDNA3_FDOT2
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t warp = tid >> 5u;
+    const uint32_t lane = tid & 31u;
+    const uint32_t n = blockIdx.x * 4u + warp;
+    const uint32_t m = blockIdx.y;
+    if (m >= M) return;
+
+    __shared__ uint32_t s_a[2048];
+    const uint32_t ff_pairs = FF >> 1u;
+    const uint32_t n_units  = FF >> 5u;
+    float total = 0.0f;
+
+    for (uint32_t k = 0u; k < top_k; ++k) {
+        const int32_t eid = TopIds[static_cast<std::size_t>(m) * top_k + k];
+        if (eid < 0) continue;
+        const float* act_mk = Act + (static_cast<std::size_t>(m) * top_k + k) * FF;
+        for (uint32_t p = tid; p < ff_pairs; p += 128u) {
+            const half2 hv = __floats2half2_rn(act_mk[p << 1u], act_mk[(p << 1u) + 1u]);
+            s_a[p] = *reinterpret_cast<const uint32_t*>(&hv);
+        }
+        __syncthreads();
+        if (n < H) {
+            const int32_t raw_slot = SlotMap ? SlotMap[eid] : eid;
+            if (raw_slot >= 0 || HostDownExps) {
+                const float ew = TopWeights[static_cast<std::size_t>(m) * top_k + k];
+                const uint8_t* exp_base = (raw_slot >= 0)
+                    ? (DownExps + static_cast<std::size_t>(raw_slot) * exp_bytes)
+                    : (HostDownExps + static_cast<std::size_t>(~raw_slot) * exp_bytes);
+                const uint8_t* d_row = exp_base + static_cast<std::size_t>(n) * row_bytes;
+                float sum = 0.0f;
+                for (uint32_t u = lane; u < n_units; u += 32u) {
+                    sum += rdna3_dot32_mxfp4_f16x2(d_row, u, s_a + (u << 4u));
+                }
+                const float dot = subwarp32_sum(sum);
+                total = fmaf(ew, dot, total);
+            }
+        }
+        __syncthreads();
+    }
+    if (n < H && lane == 0u) Out[static_cast<std::size_t>(m) * H + n] = total;
+#else
+    (void)Act; (void)TopIds; (void)TopWeights; (void)DownExps; (void)Out;
+    (void)M; (void)H; (void)FF; (void)top_k; (void)row_bytes; (void)exp_bytes;
+#endif
 }
 
 // High-bandwidth GPU MXFP4 stacked-expert non-gated up + soft-clamped ReLU^2 (hardware dp4a!).
@@ -1863,6 +2863,85 @@ __device__ __forceinline__ float moe_dot_row_ggml(const uint8_t* row_ptr,
                                                   uint32_t stride = 32u) {
     const uint32_t n_units = K >> 5u;
     float sum = 0.0f;
+    if constexpr (T == RAD_GG_Q8_0) {
+        if (x_q8) {
+#if defined(__HIP_DEVICE_COMPILE__)
+            if (stride == 32u) {
+                const uint32_t sub  = lane >> 1u;
+                const uint32_t half = lane & 1u;
+                for (uint32_t u = sub; u < n_units; u += 16u) {
+                    const uint8_t* b = row_ptr + static_cast<std::size_t>(u) * 34u;
+                    const float d = rad_ggml_f16_to_f32(rad_ggml_ld_u16(b));
+                    const uint4 w4 = q8_ld_u32x4(b + 2u + (half << 4u));
+                    const RadGgmlQ8_1& x = x_q8[u];
+                    const uint32_t g0 = half << 2u;
+                    int32_t dp = rad_ggml_sdot4(static_cast<int32_t>(w4.x), x.q[g0 + 0u], 0);
+                    dp = rad_ggml_sdot4(static_cast<int32_t>(w4.y), x.q[g0 + 1u], dp);
+                    dp = rad_ggml_sdot4(static_cast<int32_t>(w4.z), x.q[g0 + 2u], dp);
+                    dp = rad_ggml_sdot4(static_cast<int32_t>(w4.w), x.q[g0 + 3u], dp);
+                    sum = fmaf(d * x.d, static_cast<float>(dp), sum);
+                }
+                return subwarp32_sum(sum);
+            } else {
+                for (uint32_t u = lane; u < n_units; u += stride) {
+                    const uint8_t* b = row_ptr + static_cast<std::size_t>(u) * 34u;
+                    const float d = rad_ggml_f16_to_f32(rad_ggml_ld_u16(b));
+                    const uint4 w0 = q8_ld_u32x4(b + 2u);
+                    const uint4 w1 = q8_ld_u32x4(b + 18u);
+                    const RadGgmlQ8_1& x = x_q8[u];
+                    int32_t dp = rad_ggml_sdot4(static_cast<int32_t>(w0.x), x.q[0], 0);
+                    dp = rad_ggml_sdot4(static_cast<int32_t>(w0.y), x.q[1], dp);
+                    dp = rad_ggml_sdot4(static_cast<int32_t>(w0.z), x.q[2], dp);
+                    dp = rad_ggml_sdot4(static_cast<int32_t>(w0.w), x.q[3], dp);
+                    dp = rad_ggml_sdot4(static_cast<int32_t>(w1.x), x.q[4], dp);
+                    dp = rad_ggml_sdot4(static_cast<int32_t>(w1.y), x.q[5], dp);
+                    dp = rad_ggml_sdot4(static_cast<int32_t>(w1.z), x.q[6], dp);
+                    dp = rad_ggml_sdot4(static_cast<int32_t>(w1.w), x.q[7], dp);
+                    sum = fmaf(d * x.d, static_cast<float>(dp), sum);
+                }
+                return sum;
+            }
+#endif
+        }
+    }
+    if constexpr (T == RAD_GG_Q6_K) {
+        if (x_q8 && stride == 32u && (K & 255u) == 0u) {
+            // Warp-coalesced 32 lanes per 210B Q6_K superblock + direct sdot4!
+            const uint32_t n     = lane >> 4u;
+            const uint32_t is_hi = (lane >> 3u) & 1u;
+            const uint32_t g     = lane & 7u;
+            const uint32_t t0    = is_hi;
+            const uint32_t t1    = is_hi + 2u;
+            const uint32_t n_blks = K >> 8u;
+            for (uint32_t blk = 0u; blk < n_blks; ++blk) {
+                const uint8_t* b = row_ptr + static_cast<std::size_t>(blk) * 210u;
+                const uint32_t ql_w = q6k_ld_u32_aligned2(b + (lane << 2u));
+                const uint32_t qh_w = q6k_ld_u32_aligned2(b + 128u + (n << 5u) + (g << 2u));
+                const int8_t* sc    = reinterpret_cast<const int8_t*>(b + 192u);
+                const float d       = rad_ggml_f16_to_f32(rad_ggml_ld_u16(b + 208u));
+
+                const uint32_t q6_0 = (ql_w & 0x0F0F0F0Fu) | (((qh_w >> (2u * t0)) & 0x03030303u) << 4u);
+                const uint32_t q6_1 = ((ql_w >> 4u) & 0x0F0F0F0Fu) | (((qh_w >> (2u * t1)) & 0x03030303u) << 4u);
+
+                const RadGgmlQ8_1& x0 = x_q8[blk * 8u + 4u * n + t0];
+                const RadGgmlQ8_1& x1 = x_q8[blk * 8u + 4u * n + t1];
+                const int32_t dp0 = rad_ggml_sdot4(static_cast<int32_t>(q6_0), x0.q[g], 0);
+                const int32_t dp1 = rad_ggml_sdot4(static_cast<int32_t>(q6_1), x1.q[g], 0);
+
+                const int s0 = static_cast<int>(sc[8u * n + 2u * t0 + (g >> 2u)]);
+                const int s1 = static_cast<int>(sc[8u * n + 2u * t1 + (g >> 2u)]);
+                sum = fmaf(d * x0.d, static_cast<float>(s0 * dp0), sum);
+                sum = fmaf(d * x1.d, static_cast<float>(s1 * dp1), sum);
+                if ((g & 3u) == 0u) {
+                    const float xs0 = (g == 0u) ? x0.s0 : x0.s1;
+                    const float xs1 = (g == 0u) ? x1.s0 : x1.s1;
+                    sum = fmaf(-32.0f * d * static_cast<float>(s0), xs0, sum);
+                    sum = fmaf(-32.0f * d * static_cast<float>(s1), xs1, sum);
+                }
+            }
+            return subwarp32_sum(sum);
+        }
+    }
     if constexpr ((T >= RAD_GG_Q4_0 && T <= RAD_GG_IQ4_XS) || T == RAD_GG_IQ3_XXS) {
         if (x_q8) {
             for (uint32_t u = lane; u < n_units; u += stride) {
@@ -1896,6 +2975,49 @@ __device__ __forceinline__ float moe_dot_row_dense(const uint8_t* row_ptr,
         for (uint32_t k = lane; k < K; k += 32u) sum = fmaf(__uint_as_float(static_cast<uint32_t>(wp[k]) << 16u), x_f32[k], sum);
     }
     return subwarp32_sum(sum);
+}
+
+// Fused mixed-dtype gate (TG) + up (TU) + activation across all top_k experts (e.g. Qwen4 Q6_K gate + Q8_0 up!).
+template <int TG, int TU>
+__global__ void __launch_bounds__(128)
+k_moe_gate_up_act_mixed_ggml(const float* __restrict__ X,
+                             const RadGgmlQ8_1* __restrict__ XQ8,
+                             const int32_t* __restrict__ TopIds,
+                             const uint8_t* __restrict__ GateExps,
+                             const uint8_t* __restrict__ UpExps,
+                             float* __restrict__ Act,
+                             uint32_t M, uint32_t H, uint32_t FF, uint32_t top_k,
+                             std::size_t g_rb, std::size_t g_eb,
+                             std::size_t u_rb, std::size_t u_eb, uint32_t gelu) {
+    const uint32_t warp = threadIdx.x >> 5u;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t n = blockIdx.x * 4u + warp;
+    const uint32_t k = blockIdx.y;
+    const uint32_t m = blockIdx.z;
+    if (n >= FF || k >= top_k || m >= M) return;
+
+    const int32_t eid = TopIds[static_cast<std::size_t>(m) * top_k + k];
+    if (eid < 0) {
+        if (lane == 0u) Act[(static_cast<std::size_t>(m) * top_k + k) * FF + n] = 0.0f;
+        return;
+    }
+    const uint8_t* g_row = GateExps + static_cast<std::size_t>(eid) * g_eb + static_cast<std::size_t>(n) * g_rb;
+    const uint8_t* u_row = UpExps   + static_cast<std::size_t>(eid) * u_eb + static_cast<std::size_t>(n) * u_rb;
+    const float* x_m = X + static_cast<std::size_t>(m) * H;
+    const RadGgmlQ8_1* q8_m = XQ8 ? (XQ8 + static_cast<std::size_t>(m) * (H >> 5u)) : nullptr;
+
+    const float g = moe_dot_row_ggml<TG>(g_row, x_m, q8_m, H, lane);
+    const float u = moe_dot_row_ggml<TU>(u_row, x_m, q8_m, H, lane);
+    if (lane == 0u) {
+        float act_v;
+        if (gelu) {
+            constexpr float kSqrt2OverPi = 0.7978845608028654f;
+            act_v = 0.5f * g * (1.0f + tanhf(kSqrt2OverPi * (g + 0.044715f * g * g * g))) * u;
+        } else {
+            act_v = (g / (1.0f + expf(-g))) * u;
+        }
+        Act[(static_cast<std::size_t>(m) * top_k + k) * FF + n] = act_v;
+    }
 }
 
 // Fused gate + up + activation across all top_k experts!
@@ -2089,6 +3211,25 @@ k_moe_down_reduce_ggml(const float* __restrict__ Act,
     if (n >= H || m >= M) return;
 
     const uint32_t n_units = FF >> 5u;
+    if (n_units <= 8u) {
+        // Four 8-lane quarter-warps handle 4 experts simultaneously -> 4x lane utilization on TP=2 (FF=256)!
+        const uint32_t q_id  = lane >> 3u;  // 0..3
+        const uint32_t sub_l = lane & 7u;   // 0..7
+        float local_weighted = 0.0f;
+        for (uint32_t k = q_id; k < top_k; k += 4u) {
+            const int32_t eid = TopIds[static_cast<std::size_t>(m) * top_k + k];
+            if (eid < 0) continue;
+            const float ew = TopWeights[static_cast<std::size_t>(m) * top_k + k];
+            const uint8_t* d_row = DownExps + static_cast<std::size_t>(eid) * exp_bytes + static_cast<std::size_t>(n) * row_bytes;
+            const float* act_mk = Act + (static_cast<std::size_t>(m) * top_k + k) * FF;
+            const RadGgmlQ8_1* q8_mk = ActQ8 ? (ActQ8 + (static_cast<std::size_t>(m) * top_k + k) * n_units) : nullptr;
+            const float part = moe_dot_row_ggml<T>(d_row, act_mk, q8_mk, FF, sub_l, 8u);
+            local_weighted = fmaf(ew, part, local_weighted);
+        }
+        const float total = subwarp32_sum(local_weighted);
+        if (lane == 0u) Out[static_cast<std::size_t>(m) * H + n] = total;
+        return;
+    }
     if (n_units <= 16u) {
         // Two 16-lane half-warps handle even/odd experts simultaneously -> 2x throughput!
         const uint32_t half_id = lane >> 4u;  // 0 or 1
@@ -2266,14 +3407,25 @@ inline bool launch_moe_up_relu_sqr(DType dt, StreamT stream,
                                    const float* X, const RadGgmlQ8_1* XQ8,
                                    const int32_t* TopIds, const uint8_t* UpExps,
                                    float* Act, uint32_t M, uint32_t H, uint32_t FF, uint32_t top_k,
-                                   float cap) {
+                                   float cap,
+                                   const int32_t* SlotMap = nullptr,
+                                   const uint8_t* HostUpExps = nullptr) {
     const std::size_t rb = dtype_nbytes(dt, H);
     const std::size_t eb = static_cast<std::size_t>(FF) * rb;
     const dim3 grd((FF + 3u) / 4u, top_k, M);
-    if (dt == DType::MXFP4 && XQ8 != nullptr && (H & 31u) == 0u) {
-        k_moe_up_relu_sqr_mxfp4<<<grd, 128u, 0, stream>>>(
-            XQ8, TopIds, UpExps, Act, M, H, FF, top_k, rb, eb, cap);
-        return true;
+    if (dt == DType::MXFP4 && (H & 31u) == 0u) {
+#if defined(__HIPCC__)
+        if (H <= 4096u) {
+            k_moe_up_relu_sqr_mxfp4_rdna3<<<grd, 128u, 0, stream>>>(
+                X, TopIds, UpExps, Act, M, H, FF, top_k, rb, eb, cap, SlotMap, HostUpExps);
+            return true;
+        }
+#endif
+        if (XQ8 != nullptr) {
+            k_moe_up_relu_sqr_mxfp4<<<grd, 128u, 0, stream>>>(
+                XQ8, TopIds, UpExps, Act, M, H, FF, top_k, rb, eb, cap);
+            return true;
+        }
     }
     uint32_t code = 0xFFFFFFFFu;
     if (dt == DType::F32) code = 0u;
@@ -2290,15 +3442,26 @@ inline bool launch_moe_down_reduce(DType dt, StreamT stream,
                                    const float* Act, const RadGgmlQ8_1* ActQ8,
                                    const int32_t* TopIds, const float* TopWeights,
                                    const uint8_t* DownExps, float* Out,
-                                   uint32_t M, uint32_t H, uint32_t FF, uint32_t top_k) {
+                                   uint32_t M, uint32_t H, uint32_t FF, uint32_t top_k,
+                                   const int32_t* SlotMap = nullptr,
+                                   const uint8_t* HostDownExps = nullptr) {
     const std::size_t rb = dtype_nbytes(dt, FF);
     const std::size_t eb = static_cast<std::size_t>(H) * rb;
     const dim3 grd((H + 3u) / 4u, M, 1u);
 
-    if (dt == DType::MXFP4 && ActQ8 != nullptr && (FF & 31u) == 0u) {
-        k_moe_down_reduce_mxfp4<<<grd, 128u, 0, stream>>>(
-            ActQ8, TopIds, TopWeights, DownExps, Out, M, H, FF, top_k, rb, eb);
-        return true;
+    if (dt == DType::MXFP4 && (FF & 31u) == 0u) {
+#if defined(__HIPCC__)
+        if (FF <= 4096u) {
+            k_moe_down_reduce_mxfp4_rdna3<<<grd, 128u, 0, stream>>>(
+                Act, TopIds, TopWeights, DownExps, Out, M, H, FF, top_k, rb, eb, SlotMap, HostDownExps);
+            return true;
+        }
+#endif
+        if (ActQ8 != nullptr) {
+            k_moe_down_reduce_mxfp4<<<grd, 128u, 0, stream>>>(
+                ActQ8, TopIds, TopWeights, DownExps, Out, M, H, FF, top_k, rb, eb);
+            return true;
+        }
     }
 
     const int rad_ty = dtype_to_rad_ggml(dt);
@@ -2351,15 +3514,91 @@ inline bool launch_moe_down_reduce(DType dt, StreamT stream,
 //    ONCE for up to 8 (or all!) tokens routed to that expert!
 // ----------------------------------------------------------------------------
 
-// Single-block 256-thread on-device counting sort: TopIds[0..N_pairs-1] -> ExpOff[E+1], SortedPair[N_pairs].
+__device__ __forceinline__ uint32_t warp32_scan_inc(uint32_t v, uint32_t lane) {
+    #pragma unroll
+    for (uint32_t off = 1u; off < 32u; off <<= 1u) {
+        const uint32_t n = subwarp32_up(v, off);
+        if (lane >= off) v += n;
+    }
+    return v;
+}
+
+// Parallel 256-thread exclusive prefix sum over s_cnt[0..E-1] (E <= 512), writing ExpOff[0..E] and ActiveExps.
+__device__ __forceinline__ void moe_parallel_prefix_compact(
+    const uint32_t* s_cnt, uint32_t* s_off, uint32_t* ExpOff,
+    int32_t* ActiveExps, uint32_t E, uint32_t max_active,
+    uint32_t* s_wcnt, uint32_t* s_wact, uint32_t* s_nact) {
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t warp = tid >> 5u;
+    const uint32_t lane = tid & 31u;
+
+    const uint32_t e0 = tid * 2u;
+    const uint32_t e1 = e0 + 1u;
+    const uint32_t c0 = (e0 < E) ? s_cnt[e0] : 0u;
+    const uint32_t c1 = (e1 < E) ? s_cnt[e1] : 0u;
+    const uint32_t a0 = (c0 > 0u) ? 1u : 0u;
+    const uint32_t a1 = (c1 > 0u) ? 1u : 0u;
+
+    const uint32_t c_inc = warp32_scan_inc(c0 + c1, lane);
+    const uint32_t a_inc = warp32_scan_inc(a0 + a1, lane);
+    if (lane == 31u) {
+        s_wcnt[warp] = c_inc;
+        s_wact[warp] = a_inc;
+    }
+    __syncthreads();
+
+    if (warp == 0u) {
+        const uint32_t wc = (lane < 8u) ? s_wcnt[lane] : 0u;
+        const uint32_t wa = (lane < 8u) ? s_wact[lane] : 0u;
+        const uint32_t wc_inc = warp32_scan_inc(wc, lane);
+        const uint32_t wa_inc = warp32_scan_inc(wa, lane);
+        if (lane < 8u) {
+            s_wcnt[lane] = wc_inc - wc;
+            s_wact[lane] = wa_inc - wa;
+        }
+        if (lane == 7u) {
+            ExpOff[E] = wc_inc;
+            s_off[E]  = wc_inc;
+            *s_nact   = wa_inc;
+        }
+    }
+    __syncthreads();
+
+    const uint32_t base_c = s_wcnt[warp] + (c_inc - (c0 + c1));
+    const uint32_t base_a = s_wact[warp] + (a_inc - (a0 + a1));
+    if (e0 < E) {
+        s_off[e0]  = base_c;
+        ExpOff[e0] = base_c;
+        if (ActiveExps && a0 && base_a < max_active) ActiveExps[base_a] = static_cast<int32_t>(e0);
+    }
+    if (e1 < E) {
+        s_off[e1]  = base_c + c0;
+        ExpOff[e1] = base_c + c0;
+        if (ActiveExps && a1 && (base_a + a0) < max_active) ActiveExps[base_a + a0] = static_cast<int32_t>(e1);
+    }
+    __syncthreads();
+    if (ActiveExps) {
+        const uint32_t na = *s_nact;
+        for (uint32_t k = na + tid; k < max_active; k += 256u) {
+            ActiveExps[k] = -1;
+        }
+    }
+}
+
+// Single-block 256-thread on-device parallel counting sort: TopIds[0..N_pairs-1] -> ExpOff[E+1], SortedPair[N_pairs].
 __global__ void __launch_bounds__(256)
 k_moe_group_by_expert(const int32_t* __restrict__ TopIds,
                       uint32_t* __restrict__ ExpOff,
                       int32_t* __restrict__ SortedPair,
-                      uint32_t N_pairs, uint32_t E) {
+                      uint32_t N_pairs, uint32_t E,
+                      int32_t* __restrict__ ActiveExps = nullptr,
+                      uint32_t max_active = 0u) {
     const uint32_t tid = threadIdx.x;
     __shared__ uint32_t s_cnt[512];
     __shared__ uint32_t s_off[513];
+    __shared__ uint32_t s_wcnt[8];
+    __shared__ uint32_t s_wact[8];
+    __shared__ uint32_t s_nact;
 
     s_cnt[tid] = 0u;
     s_cnt[tid + 256u] = 0u;
@@ -2373,16 +3612,7 @@ k_moe_group_by_expert(const int32_t* __restrict__ TopIds,
     }
     __syncthreads();
 
-    if (tid == 0u) {
-        uint32_t acc = 0u;
-        for (uint32_t e = 0u; e < E; ++e) {
-            s_off[e] = acc;
-            ExpOff[e] = acc;
-            acc += s_cnt[e];
-        }
-        s_off[E] = acc;
-        ExpOff[E] = acc;
-    }
+    moe_parallel_prefix_compact(s_cnt, s_off, ExpOff, ActiveExps, E, max_active, s_wcnt, s_wact, &s_nact);
     __syncthreads();
 
     for (uint32_t i = tid; i < N_pairs; i += 256u) {
@@ -2393,6 +3623,463 @@ k_moe_group_by_expert(const int32_t* __restrict__ TopIds,
         }
     }
 }
+
+// Fused Single-Block Top-K (Softmax or Sigmoid) + Parallel Prefix-Sum Expert Grouping for M <= 8, E <= 512, top_k <= 16.
+// Eliminates separate topk launch + serial 256-iter global write loop (~30us -> ~3.5us per layer on RDNA3!).
+__global__ void __launch_bounds__(256)
+k_moe_topk_group_msmall(const float* __restrict__ Logits,
+                        const float* __restrict__ RouterBias,
+                        int32_t* __restrict__ TopIds,
+                        float* __restrict__ TopWeights,
+                        uint32_t* __restrict__ ExpOff,
+                        int32_t* __restrict__ SortedPair,
+                        int32_t* __restrict__ ActiveExps,
+                        uint32_t M, uint32_t E, uint32_t top_k, uint32_t max_active,
+                        uint32_t sigmoid_gating, uint32_t norm_topk,
+                        uint32_t bias_on_logits, float weights_scale,
+                        float* __restrict__ OutZero = nullptr, uint32_t out_zero_n = 0u) {
+    const uint32_t tid  = threadIdx.x;
+    if (OutZero) {
+        const uint32_t n4 = out_zero_n >> 2u;
+        float4* oz4 = reinterpret_cast<float4*>(OutZero);
+        for (uint32_t i = tid; i < n4; i += 256u) oz4[i] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        for (uint32_t i = (n4 << 2u) + tid; i < out_zero_n; i += 256u) OutZero[i] = 0.0f;
+    }
+    const uint32_t warp = tid >> 5u;
+    const uint32_t lane = tid & 31u;
+
+    __shared__ uint32_t s_cnt[512];
+    __shared__ uint32_t s_off[513];
+    __shared__ int32_t  s_ids[128];  // M<=8 * top_k<=16
+    __shared__ uint32_t s_wcnt[8];
+    __shared__ uint32_t s_wact[8];
+    __shared__ uint32_t s_nact;
+
+    s_cnt[tid] = 0u;
+    s_cnt[tid + 256u] = 0u;
+
+    if (warp < M) {
+        const float* row = Logits + static_cast<std::size_t>(warp) * E;
+        const uint32_t base = warp * top_k;
+        if (!sigmoid_gating) {
+            if (E <= 256u) {
+                float v[8];
+                float lmax = -3.402823466e+38f;
+                #pragma unroll
+                for (uint32_t i = 0u; i < 8u; ++i) {
+                    const uint32_t idx = lane + (i << 5u);
+                    v[i] = (idx < E) ? row[idx] : -3.402823466e+38f;
+                    lmax = fmaxf(lmax, v[i]);
+                }
+                #pragma unroll
+                for (int sh = 16; sh > 0; sh >>= 1) lmax = fmaxf(lmax, subwarp32_xor(lmax, sh));
+                float p[8];
+                float lsum = 0.0f;
+                #pragma unroll
+                for (uint32_t i = 0u; i < 8u; ++i) {
+                    const uint32_t idx = lane + (i << 5u);
+                    if (idx < E) { p[i] = expf(v[i] - lmax); lsum += p[i]; }
+                    else p[i] = -2.0f;
+                }
+                #pragma unroll
+                for (int sh = 16; sh > 0; sh >>= 1) lsum += subwarp32_xor(lsum, sh);
+                const float inv_sum = (lsum > 0.0f) ? (1.0f / lsum) : 0.0f;
+                #pragma unroll
+                for (uint32_t i = 0u; i < 8u; ++i) {
+                    if (lane + (i << 5u) < E) p[i] *= inv_sum;
+                }
+                float w_sum = 0.0f;
+                for (uint32_t k = 0u; k < top_k; ++k) {
+                    float bv = p[0];
+                    int32_t bi = static_cast<int32_t>(lane);
+                    #pragma unroll
+                    for (uint32_t i = 1u; i < 8u; ++i) {
+                        if (p[i] > bv) { bv = p[i]; bi = static_cast<int32_t>(lane + (i << 5u)); }
+                    }
+                    #pragma unroll
+                    for (int sh = 16; sh > 0; sh >>= 1) {
+                        const float ov = subwarp32_xor(bv, sh);
+                        const int32_t oi = subwarp32_xor(bi, sh);
+                        if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+                    }
+                    if (lane == 0u) {
+                        s_ids[base + k] = bi;
+                        TopIds[base + k] = bi;
+                        TopWeights[base + k] = bv;
+                        w_sum += bv;
+                    }
+                    if ((static_cast<uint32_t>(bi) & 31u) == lane) {
+                        p[static_cast<uint32_t>(bi) >> 5u] = -2.0f;
+                    }
+                }
+                if (lane == 0u && norm_topk && w_sum > 0.0f) {
+                    const float inv_w = 1.0f / w_sum;
+                    for (uint32_t k = 0u; k < top_k; ++k) TopWeights[base + k] *= inv_w;
+                }
+            } else {
+                float v[16];
+                float lmax = -3.402823466e+38f;
+                #pragma unroll
+                for (uint32_t i = 0u; i < 16u; ++i) {
+                    const uint32_t idx = lane + (i << 5u);
+                    v[i] = (idx < E) ? row[idx] : -3.402823466e+38f;
+                    lmax = fmaxf(lmax, v[i]);
+                }
+                #pragma unroll
+                for (int sh = 16; sh > 0; sh >>= 1) lmax = fmaxf(lmax, subwarp32_xor(lmax, sh));
+                float p[16];
+                float lsum = 0.0f;
+                #pragma unroll
+                for (uint32_t i = 0u; i < 16u; ++i) {
+                    const uint32_t idx = lane + (i << 5u);
+                    if (idx < E) { p[i] = expf(v[i] - lmax); lsum += p[i]; }
+                    else p[i] = -2.0f;
+                }
+                #pragma unroll
+                for (int sh = 16; sh > 0; sh >>= 1) lsum += subwarp32_xor(lsum, sh);
+                const float inv_sum = (lsum > 0.0f) ? (1.0f / lsum) : 0.0f;
+                #pragma unroll
+                for (uint32_t i = 0u; i < 16u; ++i) {
+                    if (lane + (i << 5u) < E) p[i] *= inv_sum;
+                }
+                float w_sum = 0.0f;
+                for (uint32_t k = 0u; k < top_k; ++k) {
+                    float bv = p[0];
+                    int32_t bi = static_cast<int32_t>(lane);
+                    #pragma unroll
+                    for (uint32_t i = 1u; i < 16u; ++i) {
+                        if (p[i] > bv) { bv = p[i]; bi = static_cast<int32_t>(lane + (i << 5u)); }
+                    }
+                    #pragma unroll
+                    for (int sh = 16; sh > 0; sh >>= 1) {
+                        const float ov = subwarp32_xor(bv, sh);
+                        const int32_t oi = subwarp32_xor(bi, sh);
+                        if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+                    }
+                    if (lane == 0u) {
+                        s_ids[base + k] = bi;
+                        TopIds[base + k] = bi;
+                        TopWeights[base + k] = bv;
+                        w_sum += bv;
+                    }
+                    if ((static_cast<uint32_t>(bi) & 31u) == lane) {
+                        p[static_cast<uint32_t>(bi) >> 5u] = -2.0f;
+                    }
+                }
+                if (lane == 0u && norm_topk && w_sum > 0.0f) {
+                    const float inv_w = 1.0f / w_sum;
+                    for (uint32_t k = 0u; k < top_k; ++k) TopWeights[base + k] *= inv_w;
+                }
+            }
+        } else {
+            float s[16];
+            float p[16];
+            #pragma unroll
+            for (uint32_t i = 0u; i < 16u; ++i) {
+                const uint32_t idx = lane + (i << 5u);
+                if (idx < E) {
+                    const float lg = row[idx];
+                    const float b  = RouterBias ? RouterBias[idx] : 0.0f;
+                    const float pv = 1.0f / (1.0f + expf(-lg));
+                    p[i] = pv;
+                    s[i] = (bias_on_logits ? lg : pv) + b;
+                } else {
+                    p[i] = 0.0f;
+                    s[i] = -3.402823466e+38f;
+                }
+            }
+            float w_sum = 0.0f;
+            for (uint32_t k = 0u; k < top_k; ++k) {
+                float bs = s[0];
+                float bp = p[0];
+                int32_t bi = static_cast<int32_t>(lane);
+                #pragma unroll
+                for (uint32_t i = 1u; i < 16u; ++i) {
+                    if (s[i] > bs) { bs = s[i]; bp = p[i]; bi = static_cast<int32_t>(lane + (i << 5u)); }
+                }
+                #pragma unroll
+                for (int sh = 16; sh > 0; sh >>= 1) {
+                    const float os = subwarp32_xor(bs, sh);
+                    const float op = subwarp32_xor(bp, sh);
+                    const int32_t oi = subwarp32_xor(bi, sh);
+                    if (os > bs || (os == bs && oi < bi)) { bs = os; bp = op; bi = oi; }
+                }
+                if (lane == 0u) {
+                    s_ids[base + k] = bi;
+                    TopIds[base + k] = bi;
+                    TopWeights[base + k] = bp;
+                    w_sum += bp;
+                }
+                if ((static_cast<uint32_t>(bi) & 31u) == lane) {
+                    s[static_cast<uint32_t>(bi) >> 5u] = -3.402823466e+38f;
+                }
+            }
+            if (lane == 0u) {
+                const float scale = norm_topk ? (weights_scale / fmaxf(w_sum, 6.103515625e-5f)) : weights_scale;
+                if (scale != 1.0f) {
+                    for (uint32_t k = 0u; k < top_k; ++k) TopWeights[base + k] *= scale;
+                }
+            }
+        }
+    }
+    __syncthreads();
+
+    const uint32_t n_pairs = M * top_k;
+    if (tid < n_pairs) {
+        const int32_t e = s_ids[tid];
+        if (e >= 0 && static_cast<uint32_t>(e) < E) {
+            atomicAdd(&s_cnt[static_cast<uint32_t>(e)], 1u);
+        }
+    }
+    __syncthreads();
+
+    moe_parallel_prefix_compact(s_cnt, s_off, ExpOff, ActiveExps, E, max_active, s_wcnt, s_wact, &s_nact);
+    __syncthreads();
+
+    if (tid < n_pairs) {
+        const int32_t e = s_ids[tid];
+        if (e >= 0 && static_cast<uint32_t>(e) < E) {
+            const uint32_t pos = atomicAdd(&s_off[static_cast<uint32_t>(e)], 1u);
+            SortedPair[pos] = static_cast<int32_t>(tid);
+        }
+    }
+}
+
+#if defined(__HIPCC__)
+// Zero-Sync GPU-Driven CPU Tail Routing + Grouping + Doorbell Release (inside M<=8 HIP Graph!):
+// - Splits top-k experts into VRAM hits (SlotMap[e] >= 0 -> GPU grouped MXFP4) and misses (SlotMap[e] < 0 -> CPU tail!)
+// - On GPU0 (Slot != nullptr): writes miss list + copies X -> Slot->lat_in (only if n_miss > 0), updates DSeq & releases req_seq!
+// - Also zeroes Out (M * H floats) and increments DevHitCounts[e] for live LFU promotion!
+__global__ void __launch_bounds__(256)
+k_moe_topk_group_cputail_msmall(const float* __restrict__ Logits,
+                                const float* __restrict__ RouterBias,
+                                const float* __restrict__ X,
+                                const int32_t* __restrict__ SlotMap,
+                                int32_t* __restrict__ TopIds,
+                                float* __restrict__ TopWeights,
+                                uint32_t* __restrict__ ExpOff,
+                                int32_t* __restrict__ SortedPair,
+                                int32_t* __restrict__ ActiveExps,
+                                float* __restrict__ OutZero,
+                                si::CpuTailLayerSlot* Slot,
+                                uint32_t* DSeq,
+                                uint32_t* DevHitCounts,
+                                uint32_t M, uint32_t H, uint32_t E, uint32_t top_k, uint32_t max_active,
+                                uint32_t sigmoid_gating, uint32_t norm_topk,
+                                uint32_t bias_on_logits, float weights_scale) {
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t warp = tid >> 5u;
+    const uint32_t lane = tid & 31u;
+
+    if (OutZero) {
+        const uint32_t out_n = M * H;
+        const uint32_t n4 = out_n >> 2u;
+        float4* oz4 = reinterpret_cast<float4*>(OutZero);
+        for (uint32_t i = tid; i < n4; i += 256u) oz4[i] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        for (uint32_t i = (n4 << 2u) + tid; i < out_n; i += 256u) OutZero[i] = 0.0f;
+    }
+
+    __shared__ uint32_t s_cnt[512];
+    __shared__ uint32_t s_off[513];
+    __shared__ int32_t  s_ids[128];
+    __shared__ uint32_t s_wcnt[8];
+    __shared__ uint32_t s_wact[8];
+    __shared__ uint32_t s_nact;
+    __shared__ uint32_t s_nmiss;
+
+    s_cnt[tid] = 0u;
+    s_cnt[tid + 256u] = 0u;
+    if (tid == 0u) s_nmiss = 0u;
+
+    if (warp < M) {
+        const float* row = Logits + static_cast<std::size_t>(warp) * E;
+        const uint32_t base = warp * top_k;
+        if (!sigmoid_gating) {
+            float v[16];
+            float lmax = -3.402823466e+38f;
+            #pragma unroll
+            for (uint32_t i = 0u; i < 16u; ++i) {
+                const uint32_t idx = lane + (i << 5u);
+                v[i] = (idx < E) ? row[idx] : -3.402823466e+38f;
+                lmax = fmaxf(lmax, v[i]);
+            }
+            #pragma unroll
+            for (int sh = 16; sh > 0; sh >>= 1) lmax = fmaxf(lmax, subwarp32_xor(lmax, sh));
+            float p[16];
+            float lsum = 0.0f;
+            #pragma unroll
+            for (uint32_t i = 0u; i < 16u; ++i) {
+                const uint32_t idx = lane + (i << 5u);
+                if (idx < E) { p[i] = expf(v[i] - lmax); lsum += p[i]; }
+                else p[i] = -2.0f;
+            }
+            #pragma unroll
+            for (int sh = 16; sh > 0; sh >>= 1) lsum += subwarp32_xor(lsum, sh);
+            const float inv_sum = (lsum > 0.0f) ? (1.0f / lsum) : 0.0f;
+            #pragma unroll
+            for (uint32_t i = 0u; i < 16u; ++i) {
+                if (lane + (i << 5u) < E) p[i] *= inv_sum;
+            }
+            float w_sum = 0.0f;
+            for (uint32_t k = 0u; k < top_k; ++k) {
+                float bv = p[0];
+                int32_t bi = static_cast<int32_t>(lane);
+                #pragma unroll
+                for (uint32_t i = 1u; i < 16u; ++i) {
+                    if (p[i] > bv) { bv = p[i]; bi = static_cast<int32_t>(lane + (i << 5u)); }
+                }
+                #pragma unroll
+                for (int sh = 16; sh > 0; sh >>= 1) {
+                    const float ov = subwarp32_xor(bv, sh);
+                    const int32_t oi = subwarp32_xor(bi, sh);
+                    if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+                }
+                if (lane == 0u) {
+                    s_ids[base + k] = bi;
+                    TopIds[base + k] = bi;
+                    TopWeights[base + k] = bv;
+                    w_sum += bv;
+                }
+                if ((static_cast<uint32_t>(bi) & 31u) == lane) p[static_cast<uint32_t>(bi) >> 5u] = -2.0f;
+            }
+            if (lane == 0u) {
+                const float scale = norm_topk ? (weights_scale / fmaxf(w_sum, 1e-6f)) : weights_scale;
+                if (scale != 1.0f) {
+                    for (uint32_t k = 0u; k < top_k; ++k) TopWeights[base + k] *= scale;
+                }
+            }
+        } else {
+            float s[16], p[16];
+            #pragma unroll
+            for (uint32_t i = 0u; i < 16u; ++i) {
+                const uint32_t idx = lane + (i << 5u);
+                if (idx < E) {
+                    const float lg = row[idx];
+                    const float b  = RouterBias ? RouterBias[idx] : 0.0f;
+                    const float pv = 1.0f / (1.0f + expf(-lg));
+                    p[i] = pv;
+                    s[i] = (bias_on_logits ? lg : pv) + b;
+                } else {
+                    p[i] = 0.0f;
+                    s[i] = -3.402823466e+38f;
+                }
+            }
+            float w_sum = 0.0f;
+            for (uint32_t k = 0u; k < top_k; ++k) {
+                float bs = s[0], bp = p[0];
+                int32_t bi = static_cast<int32_t>(lane);
+                #pragma unroll
+                for (uint32_t i = 1u; i < 16u; ++i) {
+                    if (s[i] > bs) { bs = s[i]; bp = p[i]; bi = static_cast<int32_t>(lane + (i << 5u)); }
+                }
+                #pragma unroll
+                for (int sh = 16; sh > 0; sh >>= 1) {
+                    const float os = subwarp32_xor(bs, sh);
+                    const float op = subwarp32_xor(bp, sh);
+                    const int32_t oi = subwarp32_xor(bi, sh);
+                    if (os > bs || (os == bs && oi < bi)) { bs = os; bp = op; bi = oi; }
+                }
+                if (lane == 0u) {
+                    s_ids[base + k] = bi;
+                    TopIds[base + k] = bi;
+                    TopWeights[base + k] = bp;
+                    w_sum += bp;
+                }
+                if ((static_cast<uint32_t>(bi) & 31u) == lane) s[static_cast<uint32_t>(bi) >> 5u] = -3.402823466e+38f;
+            }
+            if (lane == 0u) {
+                const float scale = norm_topk ? (weights_scale / fmaxf(w_sum, 6.103515625e-5f)) : weights_scale;
+                if (scale != 1.0f) {
+                    for (uint32_t k = 0u; k < top_k; ++k) TopWeights[base + k] *= scale;
+                }
+            }
+        }
+    }
+    __syncthreads();
+
+    const uint32_t n_pairs = M * top_k;
+    if (tid < n_pairs) {
+        const int32_t e = s_ids[tid];
+        if (e >= 0 && static_cast<uint32_t>(e) < E) {
+            if (DevHitCounts) atomicAdd(&DevHitCounts[static_cast<uint32_t>(e)], 1u);
+            const int32_t vslot = SlotMap[static_cast<uint32_t>(e)];
+            if (vslot >= 0) {
+                atomicAdd(&s_cnt[static_cast<uint32_t>(e)], 1u);
+            } else {
+                s_ids[tid] = -1;
+                if (Slot) {
+                    const uint32_t mi = atomicAdd(&s_nmiss, 1u);
+                    if (mi < 64u) {
+                        Slot->miss_tok[mi] = tid / top_k;
+                        Slot->miss_eid[mi] = static_cast<uint32_t>(e);
+                        Slot->miss_w[mi]   = TopWeights[tid];
+                    }
+                }
+            }
+        }
+    }
+    __syncthreads();
+
+    // GPU0: if there are CPU misses, copy lat_in (M * H floats) over PCIe posted writes and ring CPU doorbell!
+    if (Slot && DSeq) {
+        const uint32_t nm = s_nmiss;
+        if (nm > 0u) {
+            const uint32_t mh4 = (M * H) >> 2u;
+            const float4* x4 = reinterpret_cast<const float4*>(X);
+            float4* d4 = reinterpret_cast<float4*>(Slot->lat_in);
+            for (uint32_t i = tid; i < mh4; i += 256u) d4[i] = x4[i];
+            __syncthreads();
+        }
+        if (tid == 0u) {
+            const uint32_t next_seq = DSeq[0] + 1u;
+            DSeq[0] = next_seq;
+            DSeq[1] = nm;
+            Slot->seq_q  = M;
+            Slot->n_miss = nm;
+            __threadfence_system();
+            __hip_atomic_store(&Slot->req_seq, next_seq, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+        }
+    }
+
+    moe_parallel_prefix_compact(s_cnt, s_off, ExpOff, ActiveExps, E, max_active, s_wcnt, s_wact, &s_nact);
+    __syncthreads();
+
+    if (tid < n_pairs) {
+        const int32_t e = s_ids[tid];
+        if (e >= 0 && static_cast<uint32_t>(e) < E) {
+            const uint32_t pos = atomicAdd(&s_off[static_cast<uint32_t>(e)], 1u);
+            SortedPair[pos] = static_cast<int32_t>(tid);
+        }
+    }
+}
+
+// Zero-Sync GPU0 Merge Kernel: waits on CPU tail done_seq ONLY if DSeq[1] (n_miss) > 0, then adds Slot->lat_out into Out!
+__global__ void __launch_bounds__(256)
+k_cputail_merge_add(const si::CpuTailLayerSlot* Slot, const uint32_t* __restrict__ DSeq,
+                    float* __restrict__ Out, uint32_t count) {
+    const uint32_t tid = threadIdx.x;
+    __shared__ uint32_t s_nm;
+    if (tid == 0u) {
+        const uint32_t nm = DSeq[1];
+        s_nm = nm;
+        if (nm > 0u) {
+            const uint32_t want = DSeq[0];
+            const unsigned long long t0 = wall_clock64();
+            while (static_cast<int32_t>(__hip_atomic_load(&Slot->done_seq, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) - want) < 0) {
+                if (wall_clock64() - t0 > 500000000ull) break; // ~5s safety watchdog
+                __builtin_amdgcn_s_sleep(1);
+            }
+        }
+    }
+    __syncthreads();
+    if (s_nm == 0u) return;
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
+    const volatile float* src = reinterpret_cast<const volatile float*>(Slot->lat_out);
+    for (uint32_t i = tid; i < count; i += 256u) {
+        Out[i] += src[i];
+    }
+}
+#endif
 
 __device__ __forceinline__ float moe_w32_dot_q8_1(const RadGgmlW32Q8& w, const RadGgmlQ8_1& x) {
     int32_t dp0 = 0, dp1 = 0;
@@ -2417,6 +4104,82 @@ __device__ __forceinline__ float moe_w32_dot_q8_1_fast(const RadGgmlW32Q8& w, co
     }
 }
 
+// Zero-LDS Zero-Barrier L0-Cached Grouped Gate+Up+Act for M <= 8, H == 2048:
+// Processes gate then up sequentially per warp (halves live VGPRs vs holding 4 W32 structs at once!),
+// 0 bytes LDS -> max wave occupancy on RDNA3, reads 9.2 KB XQ8 straight from 32 KB L0 cache!
+template <int TG, int TU>
+__global__ void __launch_bounds__(128)
+k_moe_grouped_gate_up_h2048_msmall(const RadGgmlQ8_1* __restrict__ XQ8,
+                                   const uint32_t* __restrict__ ExpOff,
+                                   const int32_t* __restrict__ SortedPair,
+                                   const uint8_t* __restrict__ GateExps,
+                                   const uint8_t* __restrict__ UpExps,
+                                   float* __restrict__ Act,
+                                   uint32_t FF, uint32_t top_k,
+                                   std::size_t g_rb, std::size_t g_eb,
+                                   std::size_t u_rb, std::size_t u_eb, uint32_t gelu,
+                                   const int32_t* __restrict__ ActiveExps = nullptr) {
+    const uint32_t warp = threadIdx.x >> 5u;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t n    = blockIdx.x * 4u + warp;
+    const int32_t raw_eid = ActiveExps ? ActiveExps[blockIdx.y] : static_cast<int32_t>(blockIdx.y);
+    if (n >= FF || raw_eid < 0) return;
+    const uint32_t eid  = static_cast<uint32_t>(raw_eid);
+
+    const uint32_t p_beg = ExpOff[eid];
+    const uint32_t p_end = ExpOff[eid + 1u];
+    if (p_beg == p_end) return;
+
+    const uint32_t cnt = (p_end - p_beg < 8u) ? (p_end - p_beg) : 8u;
+    int32_t pairs[8];
+    uint32_t toks[8];
+    float gv_arr[8];
+    for (uint32_t t = 0u; t < cnt; ++t) {
+        const int32_t pr = SortedPair[p_beg + t];
+        pairs[t] = pr;
+        toks[t]  = static_cast<uint32_t>(pr) / top_k;
+    }
+
+    // Pass 1: Gate projection (only gw0 + gw1 live in VGPRs!)
+    {
+        RadGgmlW32Q8 gw0{}, gw1{};
+        const uint8_t* g_row = GateExps + static_cast<std::size_t>(eid) * g_eb + static_cast<std::size_t>(n) * g_rb;
+        rad_ggml_unpack_w32_q8<TG>(g_row, static_cast<int>(lane), &gw0);
+        rad_ggml_unpack_w32_q8<TG>(g_row, static_cast<int>(lane + 32u), &gw1);
+        for (uint32_t t = 0u; t < cnt; ++t) {
+            const RadGgmlQ8_1* xm = XQ8 + static_cast<std::size_t>(toks[t]) * 64u;
+            gv_arr[t] = subwarp32_sum(
+                moe_w32_dot_q8_1_fast<TG>(gw0, xm[lane]) +
+                moe_w32_dot_q8_1_fast<TG>(gw1, xm[lane + 32u]));
+        }
+    }
+
+    // Pass 2: Up projection + fused activation + store (reuses VGPRs!)
+    {
+        RadGgmlW32Q8 uw0{}, uw1{};
+        const uint8_t* u_row = UpExps + static_cast<std::size_t>(eid) * u_eb + static_cast<std::size_t>(n) * u_rb;
+        rad_ggml_unpack_w32_q8<TU>(u_row, static_cast<int>(lane), &uw0);
+        rad_ggml_unpack_w32_q8<TU>(u_row, static_cast<int>(lane + 32u), &uw1);
+        for (uint32_t t = 0u; t < cnt; ++t) {
+            const RadGgmlQ8_1* xm = XQ8 + static_cast<std::size_t>(toks[t]) * 64u;
+            const float uv = subwarp32_sum(
+                moe_w32_dot_q8_1_fast<TU>(uw0, xm[lane]) +
+                moe_w32_dot_q8_1_fast<TU>(uw1, xm[lane + 32u]));
+            if (lane == 0u) {
+                const float gv = gv_arr[t];
+                float act_v;
+                if (gelu) {
+                    constexpr float kSqrt2OverPi = 0.7978845608028654f;
+                    act_v = 0.5f * gv * (1.0f + tanhf(kSqrt2OverPi * (gv + 0.044715f * gv * gv * gv))) * uv;
+                } else {
+                    act_v = (gv / (1.0f + expf(-gv))) * uv;
+                }
+                Act[static_cast<std::size_t>(pairs[t]) * FF + n] = act_v;
+            }
+        }
+    }
+}
+
 // Fused mixed-quant grouped gate+up+activation prefill (e.g. Qwen4 gate=IQ3_XXS, up=IQ4_XS, H=2048):
 // Unpacks gate + up weights ONCE per expert outside the token loop (1.00x GDDR7 weight reads even for
 // hot experts!), shares s_x[8][64] (18 KB) in 1-cycle smem across 8 output rows & BOTH gate+up in a
@@ -2431,13 +4194,16 @@ k_moe_grouped_gate_up_mixed_h2048(const RadGgmlQ8_1* __restrict__ XQ8,
                                   float* __restrict__ Act,
                                   uint32_t FF, uint32_t top_k,
                                   std::size_t g_rb, std::size_t g_eb,
-                                  std::size_t u_rb, std::size_t u_eb, uint32_t gelu) {
+                                  std::size_t u_rb, std::size_t u_eb, uint32_t gelu,
+                                  const int32_t* __restrict__ ActiveExps = nullptr) {
     const uint32_t tid  = threadIdx.x;
     const uint32_t warp = tid >> 5u;
     const uint32_t lane = tid & 31u;
     const uint32_t n0   = blockIdx.x * 8u;
     const uint32_t n    = n0 + warp;
-    const uint32_t eid  = blockIdx.y;
+    const int32_t raw_eid = ActiveExps ? ActiveExps[blockIdx.y] : static_cast<int32_t>(blockIdx.y);
+    if (raw_eid < 0) return;
+    const uint32_t eid  = static_cast<uint32_t>(raw_eid);
 
     const uint32_t p_beg = ExpOff[eid];
     const uint32_t p_end = ExpOff[eid + 1u];
@@ -2714,6 +4480,7 @@ k_moe_grouped_gate_up_act_ggml(const RadGgmlQ8_1* __restrict__ XQ8,
 }
 
 // Grouped MXFP4 non-gated up + soft-clamped ReLU^2 prefill (NemoChonk VRAM hits!).
+// Supports optional SlotMap[eid] -> physical VRAM cache slot AND hoists weight unpack outside the token loop when H <= 1024!
 __global__ void __launch_bounds__(128)
 k_moe_grouped_up_relu_sqr_mxfp4(const RadGgmlQ8_1* __restrict__ XQ8,
                                 const uint32_t* __restrict__ ExpOff,
@@ -2721,7 +4488,8 @@ k_moe_grouped_up_relu_sqr_mxfp4(const RadGgmlQ8_1* __restrict__ XQ8,
                                 const uint8_t* __restrict__ UpExps,
                                 float* __restrict__ Act,
                                 uint32_t H, uint32_t FF, uint32_t top_k,
-                                std::size_t row_bytes, std::size_t exp_bytes, float cap) {
+                                std::size_t row_bytes, std::size_t exp_bytes, float cap,
+                                const int32_t* __restrict__ SlotMap = nullptr) {
     const uint32_t warp = threadIdx.x >> 5u;
     const uint32_t lane = threadIdx.x & 31u;
     const uint32_t n    = blockIdx.x * 4u + warp;
@@ -2732,8 +4500,32 @@ k_moe_grouped_up_relu_sqr_mxfp4(const RadGgmlQ8_1* __restrict__ XQ8,
     const uint32_t p_end = ExpOff[eid + 1u];
     if (p_beg == p_end) return;
 
-    const uint8_t* u_row = UpExps + static_cast<std::size_t>(eid) * exp_bytes + static_cast<std::size_t>(n) * row_bytes;
+    const uint32_t w_eid = SlotMap ? static_cast<uint32_t>(SlotMap[eid]) : eid;
+    const uint8_t* u_row = UpExps + static_cast<std::size_t>(w_eid) * exp_bytes + static_cast<std::size_t>(n) * row_bytes;
     const uint32_t n_units = H >> 5u;
+
+    if (n_units <= 32u) {
+        RadGgmlW32Q8 wu{};
+        if (lane < n_units) rad_ggml_unpack_w32_mxfp4(u_row, lane, &wu);
+        for (uint32_t p = p_beg; p < p_end; ++p) {
+            const int32_t pr = SortedPair[p];
+            const uint32_t tok_m = static_cast<uint32_t>(pr) / top_k;
+            float acc = 0.0f;
+            if (lane < n_units) {
+                const RadGgmlQ8_1& xq = XQ8[static_cast<std::size_t>(tok_m) * n_units + lane];
+                int32_t dp = 0;
+                #pragma unroll
+                for (int g = 0; g < 8; ++g) dp = rad_ggml_sdot4(wu.q[g], xq.q[g], dp);
+                acc = (wu.d0 * xq.d) * static_cast<float>(dp);
+            }
+            const float v = subwarp32_sum(acc);
+            if (lane == 0u) {
+                Act[static_cast<std::size_t>(pr) * FF + n] = relu_clamp_sqr_f32(v, cap);
+            }
+        }
+        return;
+    }
+
     constexpr uint32_t kTileT = 8u;
     for (uint32_t pb = p_beg; pb < p_end; pb += kTileT) {
         const uint32_t cnt = (p_end - pb < kTileT) ? (p_end - pb) : kTileT;
@@ -2770,6 +4562,102 @@ k_moe_grouped_up_relu_sqr_mxfp4(const RadGgmlQ8_1* __restrict__ XQ8,
     }
 }
 
+// Grouped down-projection + weighted scatter-add (quarter-warp fast path for FF <= 256, e.g. Qwen4 TP=2:
+// 32 output rows/block, 8 lanes/row, 100% lane utilization, 32x shared-mem ActQ8 reuse!).
+template <int T>
+__global__ void __launch_bounds__(256)
+k_moe_grouped_down_ggml_qw(const RadGgmlQ8_1* __restrict__ ActQ8,
+                           const uint32_t* __restrict__ ExpOff,
+                           const int32_t* __restrict__ SortedPair,
+                           const float* __restrict__ TopWeights,
+                           const uint8_t* __restrict__ DownExps,
+                           float* __restrict__ Out,
+                           uint32_t H, uint32_t FF, uint32_t top_k,
+                           std::size_t row_bytes, std::size_t exp_bytes,
+                           const int32_t* __restrict__ ActiveExps = nullptr) {
+    const uint32_t tid   = threadIdx.x;
+    const uint32_t qwarp = tid >> 3u;  // 0..31 -> 32 output rows/block
+    const uint32_t qlane = tid & 7u;   // 0..7  -> 1 unit/lane for FF <= 256
+    const uint32_t n0    = blockIdx.x * 32u;
+    const uint32_t n     = n0 + qwarp;
+    const int32_t raw_eid = ActiveExps ? ActiveExps[blockIdx.y] : static_cast<int32_t>(blockIdx.y);
+    if (raw_eid < 0) return;
+    const uint32_t eid   = static_cast<uint32_t>(raw_eid);
+
+    const uint32_t p_beg = ExpOff[eid];
+    const uint32_t p_end = ExpOff[eid + 1u];
+    if (p_beg == p_end) return;
+
+    const uint32_t n_units = FF >> 5u;
+    RadGgmlW32Q8 w{};
+    if (n < H && qlane < n_units) {
+        const uint8_t* d_row = DownExps + static_cast<std::size_t>(eid) * exp_bytes + static_cast<std::size_t>(n) * row_bytes;
+        rad_ggml_unpack_w32_q8<T>(d_row, static_cast<int>(qlane), &w);
+    }
+
+    // Zero-barrier fast path for 1-token experts (~75% of active experts at M=4!):
+    if (p_end == p_beg + 1u) {
+        if (n < H) {
+            const int32_t pr = SortedPair[p_beg];
+            float s = (qlane < n_units) ? moe_w32_dot_q8_1_fast<T>(w, ActQ8[static_cast<std::size_t>(pr) * n_units + qlane]) : 0.0f;
+            s += subwarp32_xor(s, 4);
+            s += subwarp32_xor(s, 2);
+            s += subwarp32_xor(s, 1);
+            if (qlane == 0u) {
+                const uint32_t tokm = static_cast<uint32_t>(pr) / top_k;
+                atomicAdd(&Out[static_cast<std::size_t>(tokm) * H + n], TopWeights[pr] * s);
+            }
+        }
+        return;
+    }
+
+    __shared__ RadGgmlQ8_1 s_act[8][8];
+    __shared__ uint32_t s_tokm[8];
+    __shared__ float s_tw[8];
+    __shared__ float s_out[8][32];
+
+    for (uint32_t pb = p_beg; pb < p_end; pb += 8u) {
+        const uint32_t cnt = (p_end - pb < 8u) ? (p_end - pb) : 8u;
+        if (tid < cnt) {
+            const int32_t pr = SortedPair[pb + tid];
+            s_tokm[tid] = static_cast<uint32_t>(pr) / top_k;
+            s_tw[tid]   = TopWeights[pr];
+        }
+        if (tid < cnt * 8u) {
+            const uint32_t t_ld = tid >> 3u;
+            const uint32_t u_ld = tid & 7u;
+            if (u_ld < n_units) {
+                const int32_t pr = SortedPair[pb + t_ld];
+                s_act[t_ld][u_ld] = ActQ8[static_cast<std::size_t>(pr) * n_units + u_ld];
+            }
+        }
+        __syncthreads();
+
+        if (n < H) {
+            #pragma unroll
+            for (uint32_t t = 0u; t < 8u; ++t) {
+                if (t < cnt) {
+                    float s = (qlane < n_units) ? moe_w32_dot_q8_1_fast<T>(w, s_act[t][qlane]) : 0.0f;
+                    s += subwarp32_xor(s, 4);
+                    s += subwarp32_xor(s, 2);
+                    s += subwarp32_xor(s, 1);
+                    if (qlane == 0u) s_out[t][qwarp] = s_tw[t] * s;
+                }
+            }
+        }
+        __syncthreads();
+
+        if (tid < cnt * 32u) {
+            const uint32_t t   = tid >> 5u;
+            const uint32_t col = tid & 31u;
+            if (n0 + col < H) {
+                atomicAdd(&Out[static_cast<std::size_t>(s_tokm[t]) * H + n0 + col], s_out[t][col]);
+            }
+        }
+        __syncthreads();
+    }
+}
+
 // Grouped down-projection + weighted scatter-add (half-warp fast path for FF <= 512:
 // unpacks weight ONCE per entire expert into registers, 16 output rows/block sharing s_act[8][16] smem!).
 template <int T>
@@ -2781,12 +4669,15 @@ k_moe_grouped_down_ggml_hw(const RadGgmlQ8_1* __restrict__ ActQ8,
                            const uint8_t* __restrict__ DownExps,
                            float* __restrict__ Out,
                            uint32_t H, uint32_t FF, uint32_t top_k,
-                           std::size_t row_bytes, std::size_t exp_bytes) {
+                           std::size_t row_bytes, std::size_t exp_bytes,
+                           const int32_t* __restrict__ ActiveExps = nullptr) {
     const uint32_t tid   = threadIdx.x;
     const uint32_t hwarp = tid >> 4u;  // 0..15 -> 16 output rows/block
     const uint32_t hlane = tid & 15u;  // 0..15 -> 1 unit/lane for FF <= 512
     const uint32_t n     = blockIdx.x * 16u + hwarp;
-    const uint32_t eid   = blockIdx.y;
+    const int32_t raw_eid = ActiveExps ? ActiveExps[blockIdx.y] : static_cast<int32_t>(blockIdx.y);
+    if (raw_eid < 0) return;
+    const uint32_t eid   = static_cast<uint32_t>(raw_eid);
 
     const uint32_t p_beg = ExpOff[eid];
     const uint32_t p_end = ExpOff[eid + 1u];
@@ -2860,12 +4751,14 @@ k_moe_grouped_down_ggml(const RadGgmlQ8_1* __restrict__ ActQ8,
                         const uint8_t* __restrict__ DownExps,
                         float* __restrict__ Out,
                         uint32_t H, uint32_t FF, uint32_t top_k,
-                        std::size_t row_bytes, std::size_t exp_bytes) {
+                        std::size_t row_bytes, std::size_t exp_bytes,
+                        const int32_t* __restrict__ ActiveExps = nullptr) {
     const uint32_t warp = threadIdx.x >> 5u;
     const uint32_t lane = threadIdx.x & 31u;
     const uint32_t n    = blockIdx.x * 4u + warp;
-    const uint32_t eid  = blockIdx.y;
-    if (n >= H) return;
+    const int32_t raw_eid = ActiveExps ? ActiveExps[blockIdx.y] : static_cast<int32_t>(blockIdx.y);
+    if (n >= H || raw_eid < 0) return;
+    const uint32_t eid  = static_cast<uint32_t>(raw_eid);
 
     const uint32_t p_beg = ExpOff[eid];
     const uint32_t p_end = ExpOff[eid + 1u];
@@ -2914,7 +4807,8 @@ k_moe_grouped_down_mxfp4(const RadGgmlQ8_1* __restrict__ ActQ8,
                          const uint8_t* __restrict__ DownExps,
                          float* __restrict__ Out,
                          uint32_t H, uint32_t FF, uint32_t top_k,
-                         std::size_t row_bytes, std::size_t exp_bytes) {
+                         std::size_t row_bytes, std::size_t exp_bytes,
+                         const int32_t* __restrict__ SlotMap = nullptr) {
     const uint32_t warp = threadIdx.x >> 5u;
     const uint32_t lane = threadIdx.x & 31u;
     const uint32_t n    = blockIdx.x * 4u + warp;
@@ -2925,8 +4819,9 @@ k_moe_grouped_down_mxfp4(const RadGgmlQ8_1* __restrict__ ActQ8,
     const uint32_t p_end = ExpOff[eid + 1u];
     if (p_beg == p_end) return;
 
+    const uint32_t w_eid = SlotMap ? static_cast<uint32_t>(SlotMap[eid]) : eid;
     const uint32_t n_units = FF >> 5u;
-    const uint8_t* d_row = DownExps + static_cast<std::size_t>(eid) * exp_bytes + static_cast<std::size_t>(n) * row_bytes;
+    const uint8_t* d_row = DownExps + static_cast<std::size_t>(w_eid) * exp_bytes + static_cast<std::size_t>(n) * row_bytes;
     constexpr uint32_t kTileT = 8u;
     for (uint32_t pb = p_beg; pb < p_end; pb += kTileT) {
         const uint32_t cnt = (p_end - pb < kTileT) ? (p_end - pb) : kTileT;
@@ -2959,6 +4854,536 @@ k_moe_grouped_down_mxfp4(const RadGgmlQ8_1* __restrict__ ActQ8,
             }
         }
     }
+}
+
+// RDNA3 1-perm E2M1->FP16x2 + v_dot2_f32_f16 Grouped MXFP4 Up + ReLU^2 (FP32 input, 0 Q8_1 quantize!).
+__global__ void __launch_bounds__(128)
+k_moe_grouped_up_relu_sqr_mxfp4_rdna3(const float* __restrict__ X,
+                                      const uint32_t* __restrict__ ExpOff,
+                                      const int32_t* __restrict__ SortedPair,
+                                      const uint8_t* __restrict__ UpExps,
+                                      float* __restrict__ Act,
+                                      uint32_t H, uint32_t FF, uint32_t top_k,
+                                      std::size_t row_bytes, std::size_t exp_bytes, float cap,
+                                      const int32_t* __restrict__ SlotMap = nullptr,
+                                      const int32_t* __restrict__ ActiveExps = nullptr,
+                                      const uint8_t* __restrict__ HostUpExps = nullptr) {
+#if SI_HIP_HAS_RDNA3_FDOT2
+    const uint32_t warp = threadIdx.x >> 5u;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t n    = blockIdx.x * 4u + warp;
+    const int32_t raw_eid = ActiveExps ? ActiveExps[blockIdx.y] : static_cast<int32_t>(blockIdx.y);
+    if (n >= FF || raw_eid < 0) return;
+    const uint32_t eid  = static_cast<uint32_t>(raw_eid);
+
+    const uint32_t p_beg = ExpOff[eid];
+    const uint32_t p_end = ExpOff[eid + 1u];
+    if (p_beg == p_end) return;
+
+    const int32_t raw_slot = SlotMap ? SlotMap[eid] : static_cast<int32_t>(eid);
+    if (raw_slot < 0 && !HostUpExps) return;
+    const uint8_t* exp_base = (raw_slot >= 0)
+        ? (UpExps + static_cast<std::size_t>(raw_slot) * exp_bytes)
+        : (HostUpExps + static_cast<std::size_t>(~raw_slot) * exp_bytes);
+    const uint8_t* u_row = exp_base + static_cast<std::size_t>(n) * row_bytes;
+    const uint32_t n_units = H >> 5u;
+
+    if (n_units <= 32u) {
+        // Coalesced aligned 32-bit nontemporal row load into tiny 2.2 KB LDS -> eliminates 17-byte unaligned loads!
+        __shared__ uint32_t s_row[4][138]; // 32*17=544B = 136 dwords per warp
+        const uint32_t row_dw = static_cast<uint32_t>((row_bytes + 3u) >> 2u);
+        const uint32_t* u_dw = reinterpret_cast<const uint32_t*>(u_row);
+        for (uint32_t i = lane; i < row_dw; i += 32u) {
+            s_row[warp][i] = __builtin_nontemporal_load(u_dw + i);
+        }
+        __atomic_signal_fence(__ATOMIC_ACQ_REL);
+        float w_scale = 0.0f;
+        uint32_t w_lo[8], w_hi[8];
+        if (lane < n_units) {
+            const uint32_t boff = lane * 17u;
+            const uint32_t dw_i = boff >> 2u;
+            const uint32_t sh   = (boff & 3u) << 3u;
+            const uint32_t d0 = s_row[warp][dw_i + 0u];
+            const uint32_t d1 = s_row[warp][dw_i + 1u];
+            const uint32_t d2 = s_row[warp][dw_i + 2u];
+            const uint32_t d3 = s_row[warp][dw_i + 3u];
+            const uint32_t d4 = s_row[warp][dw_i + 4u];
+            const uint8_t sc_b = static_cast<uint8_t>((d0 >> sh) & 0xFFu);
+            w_scale = e8m0_to_f32_full_gpu(sc_b);
+            const uint32_t boff1 = boff + 1u;
+            const uint32_t dw1   = boff1 >> 2u;
+            const uint32_t sh1   = (boff1 & 3u) << 3u;
+            uint32_t w4_arr[4];
+            if (sh1 == 0u) {
+                w4_arr[0] = s_row[warp][dw1 + 0u]; w4_arr[1] = s_row[warp][dw1 + 1u];
+                w4_arr[2] = s_row[warp][dw1 + 2u]; w4_arr[3] = s_row[warp][dw1 + 3u];
+            } else {
+                const uint32_t p0 = (dw1 == dw_i) ? d0 : d1;
+                const uint32_t p1 = (dw1 == dw_i) ? d1 : d2;
+                const uint32_t p2 = (dw1 == dw_i) ? d2 : d3;
+                const uint32_t p3 = (dw1 == dw_i) ? d3 : d4;
+                const uint32_t p4 = (dw1 == dw_i) ? d4 : s_row[warp][dw1 + 4u];
+                w4_arr[0] = __builtin_amdgcn_alignbit(p1, p0, sh1);
+                w4_arr[1] = __builtin_amdgcn_alignbit(p2, p1, sh1);
+                w4_arr[2] = __builtin_amdgcn_alignbit(p3, p2, sh1);
+                w4_arr[3] = __builtin_amdgcn_alignbit(p4, p3, sh1);
+            }
+            #pragma unroll
+            for (uint32_t g = 0u; g < 4u; ++g) {
+                const uint32_t w4 = w4_arr[g];
+                const uint32_t n0 =  w4        & 15u, n1 = (w4 >>  8u) & 15u;
+                const uint32_t n2 = (w4 >> 16u) & 15u, n3 = (w4 >> 24u) & 15u;
+                const uint32_t h0 = (w4 >>  4u) & 15u, h1 = (w4 >> 12u) & 15u;
+                const uint32_t h2 = (w4 >> 20u) & 15u, h3 = (w4 >> 28u) & 15u;
+                w_lo[g * 2u + 0u] = rdna3_e2m1_pair_to_f16x2(n0, n1);
+                w_lo[g * 2u + 1u] = rdna3_e2m1_pair_to_f16x2(n2, n3);
+                w_hi[g * 2u + 0u] = rdna3_e2m1_pair_to_f16x2(h0, h1);
+                w_hi[g * 2u + 1u] = rdna3_e2m1_pair_to_f16x2(h2, h3);
+            }
+        }
+        for (uint32_t p = p_beg; p < p_end; ++p) {
+            const int32_t pr = SortedPair[p];
+            const uint32_t tok_m = static_cast<uint32_t>(pr) / top_k;
+            float acc = 0.0f;
+            if (lane < n_units) {
+                const float4* x4 = reinterpret_cast<const float4*>(X + static_cast<std::size_t>(tok_m) * H + (lane << 5u));
+                float d0 = 0.0f;
+                #pragma unroll
+                for (uint32_t i = 0u; i < 4u; ++i) {
+                    const float4 xv = x4[i];
+                    const half2 h0 = __floats2half2_rn(xv.x, xv.y);
+                    const half2 h1 = __floats2half2_rn(xv.z, xv.w);
+                    d0 = rdna3_fdot2_u32(w_lo[i * 2u + 0u], *reinterpret_cast<const uint32_t*>(&h0), d0);
+                    d0 = rdna3_fdot2_u32(w_lo[i * 2u + 1u], *reinterpret_cast<const uint32_t*>(&h1), d0);
+                }
+                #pragma unroll
+                for (uint32_t i = 0u; i < 4u; ++i) {
+                    const float4 xv = x4[4u + i];
+                    const half2 h0 = __floats2half2_rn(xv.x, xv.y);
+                    const half2 h1 = __floats2half2_rn(xv.z, xv.w);
+                    d0 = rdna3_fdot2_u32(w_hi[i * 2u + 0u], *reinterpret_cast<const uint32_t*>(&h0), d0);
+                    d0 = rdna3_fdot2_u32(w_hi[i * 2u + 1u], *reinterpret_cast<const uint32_t*>(&h1), d0);
+                }
+                acc = w_scale * d0;
+            }
+            const float v = subwarp32_sum(acc);
+            if (lane == 0u) {
+                Act[static_cast<std::size_t>(pr) * FF + n] = relu_clamp_sqr_f32(v, cap);
+            }
+        }
+        return;
+    }
+    for (uint32_t p = p_beg; p < p_end; ++p) {
+        const int32_t pr = SortedPair[p];
+        const uint32_t tok_m = static_cast<uint32_t>(pr) / top_k;
+        const float* x_m = X + static_cast<std::size_t>(tok_m) * H;
+        float acc = 0.0f;
+        for (uint32_t u = lane; u < n_units; u += 32u) {
+            uint32_t x16[16];
+            const float* xp = x_m + (u << 5u);
+            #pragma unroll
+            for (uint32_t i = 0u; i < 16u; ++i) {
+                const half2 hv = __floats2half2_rn(xp[i * 2u], xp[i * 2u + 1u]);
+                x16[i] = *reinterpret_cast<const uint32_t*>(&hv);
+            }
+            acc += rdna3_dot32_mxfp4_f16x2(u_row, u, x16);
+        }
+        const float v = subwarp32_sum(acc);
+        if (lane == 0u) Act[static_cast<std::size_t>(pr) * FF + n] = relu_clamp_sqr_f32(v, cap);
+    }
+#else
+    (void)X; (void)ExpOff; (void)SortedPair; (void)UpExps; (void)Act;
+    (void)H; (void)FF; (void)top_k; (void)row_bytes; (void)exp_bytes; (void)cap; (void)SlotMap; (void)ActiveExps;
+#endif
+}
+
+// RDNA3 1-perm E2M1->FP16x2 + v_dot2_f32_f16 Grouped MXFP4 Down + Weighted Scatter-Add!
+__global__ void __launch_bounds__(128)
+k_moe_grouped_down_mxfp4_rdna3(const float* __restrict__ Act,
+                               const uint32_t* __restrict__ ExpOff,
+                               const int32_t* __restrict__ SortedPair,
+                               const float* __restrict__ TopWeights,
+                               const uint8_t* __restrict__ DownExps,
+                               float* __restrict__ Out,
+                               uint32_t H, uint32_t FF, uint32_t top_k,
+                               std::size_t row_bytes, std::size_t exp_bytes,
+                               const int32_t* __restrict__ SlotMap = nullptr,
+                               const int32_t* __restrict__ ActiveExps = nullptr,
+                               const uint8_t* __restrict__ HostDownExps = nullptr) {
+#if SI_HIP_HAS_RDNA3_FDOT2
+    const uint32_t warp = threadIdx.x >> 5u;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t n    = blockIdx.x * 4u + warp;
+    const int32_t raw_eid = ActiveExps ? ActiveExps[blockIdx.y] : static_cast<int32_t>(blockIdx.y);
+    if (n >= H || raw_eid < 0) return;
+    const uint32_t eid  = static_cast<uint32_t>(raw_eid);
+
+    const uint32_t p_beg = ExpOff[eid];
+    const uint32_t p_end = ExpOff[eid + 1u];
+    if (p_beg == p_end) return;
+
+    const int32_t raw_slot = SlotMap ? SlotMap[eid] : static_cast<int32_t>(eid);
+    if (raw_slot < 0 && !HostDownExps) return;
+    const uint32_t n_units = FF >> 5u;
+    const uint8_t* exp_base = (raw_slot >= 0)
+        ? (DownExps + static_cast<std::size_t>(raw_slot) * exp_bytes)
+        : (HostDownExps + static_cast<std::size_t>(~raw_slot) * exp_bytes);
+    const uint8_t* d_row = exp_base + static_cast<std::size_t>(n) * row_bytes;
+    __shared__ uint32_t s_row[4][138]; // 32*17=544B = 136 dwords per warp (wave32 lockstep -> 0 barriers!)
+    constexpr uint32_t kTileT = 8u;
+    for (uint32_t pb = p_beg; pb < p_end; pb += kTileT) {
+        const uint32_t cnt = (p_end - pb < kTileT) ? (p_end - pb) : kTileT;
+        int32_t pairs[kTileT];
+        float acc[kTileT];
+        #pragma unroll
+        for (uint32_t t = 0u; t < kTileT; ++t) {
+            acc[t] = 0.0f;
+            if (t < cnt) pairs[t] = SortedPair[pb + t];
+        }
+        for (uint32_t u0 = 0u; u0 < n_units; u0 += 32u) {
+            const uint32_t u = u0 + lane;
+            uint32_t nz_mask = 0u;
+            if (u < n_units) {
+                for (uint32_t t = 0u; t < cnt; ++t) {
+                    const float4* a4 = reinterpret_cast<const float4*>(Act + static_cast<std::size_t>(pairs[t]) * FF + (u << 5u));
+                    float s_or = 0.0f;
+                    #pragma unroll
+                    for (uint32_t i = 0u; i < 8u; ++i) {
+                        const float4 av = a4[i];
+                        s_or += (av.x + av.y) + (av.z + av.w);
+                    }
+                    if (s_or != 0.0f) nz_mask |= (1u << t);
+                }
+            }
+            if (__ballot(nz_mask != 0u) == 0u) continue;
+
+            // Coalesced aligned 32-bit nontemporal load of 32-unit chunk (544B = 136 dwords) into warp-private LDS!
+            const uint32_t chunk_u = min(32u, n_units - u0);
+            const uint32_t chunk_dw = (chunk_u * 17u + 3u) >> 2u;
+            const uint32_t* c_dw = reinterpret_cast<const uint32_t*>(d_row + static_cast<std::size_t>(u0) * 17u);
+            for (uint32_t i = lane; i < chunk_dw; i += 32u) {
+                s_row[warp][i] = __builtin_nontemporal_load(c_dw + i);
+            }
+            __atomic_signal_fence(__ATOMIC_ACQ_REL);
+            if (nz_mask == 0u) continue;
+
+            const uint32_t boff = lane * 17u;
+            const uint32_t dw_i = boff >> 2u;
+            const uint32_t sh   = (boff & 3u) << 3u;
+            const uint32_t d0 = s_row[warp][dw_i + 0u];
+            const uint32_t d1 = s_row[warp][dw_i + 1u];
+            const uint32_t d2 = s_row[warp][dw_i + 2u];
+            const uint32_t d3 = s_row[warp][dw_i + 3u];
+            const uint32_t d4 = s_row[warp][dw_i + 4u];
+            const float w_scale = e8m0_to_f32_full_gpu(static_cast<uint8_t>((d0 >> sh) & 0xFFu));
+            const uint32_t boff1 = boff + 1u;
+            const uint32_t dw1   = boff1 >> 2u;
+            const uint32_t sh1   = (boff1 & 3u) << 3u;
+            uint32_t w4_arr[4];
+            if (sh1 == 0u) {
+                w4_arr[0] = s_row[warp][dw1 + 0u]; w4_arr[1] = s_row[warp][dw1 + 1u];
+                w4_arr[2] = s_row[warp][dw1 + 2u]; w4_arr[3] = s_row[warp][dw1 + 3u];
+            } else {
+                const uint32_t p0 = (dw1 == dw_i) ? d0 : d1;
+                const uint32_t p1 = (dw1 == dw_i) ? d1 : d2;
+                const uint32_t p2 = (dw1 == dw_i) ? d2 : d3;
+                const uint32_t p3 = (dw1 == dw_i) ? d3 : d4;
+                const uint32_t p4 = (dw1 == dw_i) ? d4 : s_row[warp][dw1 + 4u];
+                w4_arr[0] = __builtin_amdgcn_alignbit(p1, p0, sh1);
+                w4_arr[1] = __builtin_amdgcn_alignbit(p2, p1, sh1);
+                w4_arr[2] = __builtin_amdgcn_alignbit(p3, p2, sh1);
+                w4_arr[3] = __builtin_amdgcn_alignbit(p4, p3, sh1);
+            }
+            uint32_t w_lo[8], w_hi[8];
+            #pragma unroll
+            for (uint32_t g = 0u; g < 4u; ++g) {
+                const uint32_t w4 = w4_arr[g];
+                const uint32_t n0 =  w4        & 15u, n1 = (w4 >>  8u) & 15u;
+                const uint32_t n2 = (w4 >> 16u) & 15u, n3 = (w4 >> 24u) & 15u;
+                const uint32_t h0 = (w4 >>  4u) & 15u, h1 = (w4 >> 12u) & 15u;
+                const uint32_t h2 = (w4 >> 20u) & 15u, h3 = (w4 >> 28u) & 15u;
+                w_lo[g * 2u + 0u] = rdna3_e2m1_pair_to_f16x2(n0, n1);
+                w_lo[g * 2u + 1u] = rdna3_e2m1_pair_to_f16x2(n2, n3);
+                w_hi[g * 2u + 0u] = rdna3_e2m1_pair_to_f16x2(h0, h1);
+                w_hi[g * 2u + 1u] = rdna3_e2m1_pair_to_f16x2(h2, h3);
+            }
+            #pragma unroll
+            for (uint32_t t = 0u; t < kTileT; ++t) {
+                if ((nz_mask & (1u << t)) != 0u) {
+                    const float4* a4 = reinterpret_cast<const float4*>(Act + static_cast<std::size_t>(pairs[t]) * FF + (u << 5u));
+                    float d0 = 0.0f;
+                    #pragma unroll
+                    for (uint32_t i = 0u; i < 4u; ++i) {
+                        const float4 av = a4[i];
+                        const half2 h0 = __floats2half2_rn(av.x, av.y);
+                        const half2 h1 = __floats2half2_rn(av.z, av.w);
+                        d0 = rdna3_fdot2_u32(w_lo[i * 2u + 0u], *reinterpret_cast<const uint32_t*>(&h0), d0);
+                        d0 = rdna3_fdot2_u32(w_lo[i * 2u + 1u], *reinterpret_cast<const uint32_t*>(&h1), d0);
+                    }
+                    #pragma unroll
+                    for (uint32_t i = 0u; i < 4u; ++i) {
+                        const float4 av = a4[4u + i];
+                        const half2 h0 = __floats2half2_rn(av.x, av.y);
+                        const half2 h1 = __floats2half2_rn(av.z, av.w);
+                        d0 = rdna3_fdot2_u32(w_hi[i * 2u + 0u], *reinterpret_cast<const uint32_t*>(&h0), d0);
+                        d0 = rdna3_fdot2_u32(w_hi[i * 2u + 1u], *reinterpret_cast<const uint32_t*>(&h1), d0);
+                    }
+                    acc[t] = fmaf(w_scale, d0, acc[t]);
+                }
+            }
+        }
+        #pragma unroll
+        for (uint32_t t = 0u; t < kTileT; ++t) {
+            if (t < cnt) {
+                const float dot = subwarp32_sum(acc[t]);
+                if (lane == 0u) {
+                    const uint32_t tok_m = static_cast<uint32_t>(pairs[t]) / top_k;
+                    atomicAdd(&Out[static_cast<std::size_t>(tok_m) * H + n], TopWeights[pairs[t]] * dot);
+                }
+            }
+        }
+    }
+#else
+    (void)Act; (void)ExpOff; (void)SortedPair; (void)TopWeights; (void)DownExps; (void)Out;
+    (void)H; (void)FF; (void)top_k; (void)row_bytes; (void)exp_bytes; (void)SlotMap; (void)ActiveExps;
+#endif
+}
+
+// ============================================================================
+// RDNA3 Split-Plane MXFP4 Grouped MoE Kernels (Zero LDS Weight Staging, 100% uint4 Coalesced!)
+// Weight layout per expert [N, K]:
+//   Plane 0 [0 .. N*(K/2)):                 16B-aligned E2M1 nibbles (uint4 per 32 weights)
+//   Plane 1 [N*(K/2) .. N*(K/2)+N*(K/32)):  E8M0 scale bytes (1B per 32 weights)
+// Up writes ActHalf [M*top_k, FF] in FP16 (2x smaller!) + ActMask [M*top_k] uint64_t active 32-block mask!
+// Down skips zero 32-blocks in 1 cycle BEFORE touching HBM weights or ActHalf!
+// ============================================================================
+__global__ void __launch_bounds__(256)
+k_f32_to_f16_vec2(const float* __restrict__ X, uint32_t* __restrict__ X_f16x2, uint32_t n_pairs) {
+    const uint32_t i = blockIdx.x * 256u + threadIdx.x;
+    if (i < n_pairs) {
+        const float2 fv = reinterpret_cast<const float2*>(X)[i];
+        const half2 hv = __floats2half2_rn(fv.x, fv.y);
+        X_f16x2[i] = *reinterpret_cast<const uint32_t*>(&hv);
+    }
+}
+
+// Fast 1-row/warp Zero-LDS Split-Plane MXFP4 Up + ReLU^2 + FP16 Act + 64-bit ActMask!
+// Grid = ((FF + 7) / 8, gy_exps), Block = 256 (8 warps = 8 rows/block -> 4x higher CU saturation!).
+// Reads pre-converted X_f16x2 (8 KB) straight from RDNA3 32 KB L0 cache with ZERO LDS and ZERO loop barriers!
+__global__ void __launch_bounds__(256)
+k_moe_grouped_up_relu_sqr_mxfp4_split_rdna3(const uint32_t* __restrict__ X_f16x2,
+                                            const uint32_t* __restrict__ ExpOff,
+                                            const int32_t* __restrict__ SortedPair,
+                                            const uint8_t* __restrict__ UpExps,
+                                            uint16_t* __restrict__ ActHalf,
+                                            uint64_t* __restrict__ ActMask,
+                                            uint32_t H, uint32_t FF, uint32_t top_k,
+                                            std::size_t exp_bytes, float cap,
+                                            const int32_t* __restrict__ SlotMap,
+                                            const int32_t* __restrict__ ActiveExps) {
+#if SI_HIP_HAS_RDNA3_FDOT2
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t warp = tid >> 5u;
+    const uint32_t lane = tid & 31u;
+    const uint32_t n    = blockIdx.x * 8u + warp;
+    const int32_t raw_eid = ActiveExps ? ActiveExps[blockIdx.y] : static_cast<int32_t>(blockIdx.y);
+    if (n >= FF || raw_eid < 0) return;
+    const uint32_t eid = static_cast<uint32_t>(raw_eid);
+    const uint32_t p_beg = ExpOff[eid];
+    const uint32_t p_end = ExpOff[eid + 1u];
+    if (p_beg == p_end) return;
+
+    const int32_t raw_slot = SlotMap ? SlotMap[eid] : static_cast<int32_t>(eid);
+    if (raw_slot < 0) return;
+
+    const uint32_t n_units = H >> 5u; // 32 for H=1024
+    const uint32_t h_pairs = H >> 1u; // 512 uint32_t (half2) per token
+    const uint8_t* exp_base = UpExps + static_cast<std::size_t>(raw_slot) * exp_bytes;
+    const uint4*   nib_row  = reinterpret_cast<const uint4*>(exp_base) + static_cast<std::size_t>(n) * n_units;
+    const uint8_t* sc_row   = exp_base + static_cast<std::size_t>(FF) * (H >> 1u) + static_cast<std::size_t>(n) * n_units;
+    const uint32_t blk_ff   = n >> 5u;
+
+    // Fast path for single-token expert (80%+ of M=4 MoE dispatches!): minimal VGPRs (stream 1 u32 at a time!)
+    if (p_end - p_beg == 1u) {
+        const int32_t pr = SortedPair[p_beg];
+        const uint32_t tok_m = static_cast<uint32_t>(pr) / top_k;
+        float acc = 0.0f;
+        if (lane < n_units) {
+            const uint4 w4 = rdna3_ld_u4_nt(nib_row + lane);
+            const float w_scale = e8m0_to_f32_full_gpu(__builtin_nontemporal_load(sc_row + lane));
+            const uint4* x4 = reinterpret_cast<const uint4*>(X_f16x2 + static_cast<std::size_t>(tok_m) * h_pairs + (lane << 4u));
+            const uint4 x0 = x4[0], x1 = x4[1], x2 = x4[2], x3 = x4[3];
+            float d0 = 0.0f;
+            d0 = rdna3_fdot2_u32(rdna3_e2m1_pair_to_f16x2( w4.x        & 15u, (w4.x >>  8u) & 15u), x0.x, d0);
+            d0 = rdna3_fdot2_u32(rdna3_e2m1_pair_to_f16x2((w4.x >> 16u) & 15u, (w4.x >> 24u) & 15u), x0.y, d0);
+            d0 = rdna3_fdot2_u32(rdna3_e2m1_pair_to_f16x2( w4.y        & 15u, (w4.y >>  8u) & 15u), x0.z, d0);
+            d0 = rdna3_fdot2_u32(rdna3_e2m1_pair_to_f16x2((w4.y >> 16u) & 15u, (w4.y >> 24u) & 15u), x0.w, d0);
+            d0 = rdna3_fdot2_u32(rdna3_e2m1_pair_to_f16x2( w4.z        & 15u, (w4.z >>  8u) & 15u), x1.x, d0);
+            d0 = rdna3_fdot2_u32(rdna3_e2m1_pair_to_f16x2((w4.z >> 16u) & 15u, (w4.z >> 24u) & 15u), x1.y, d0);
+            d0 = rdna3_fdot2_u32(rdna3_e2m1_pair_to_f16x2( w4.w        & 15u, (w4.w >>  8u) & 15u), x1.z, d0);
+            d0 = rdna3_fdot2_u32(rdna3_e2m1_pair_to_f16x2((w4.w >> 16u) & 15u, (w4.w >> 24u) & 15u), x1.w, d0);
+
+            d0 = rdna3_fdot2_u32(rdna3_e2m1_pair_to_f16x2((w4.x >>  4u) & 15u, (w4.x >> 12u) & 15u), x2.x, d0);
+            d0 = rdna3_fdot2_u32(rdna3_e2m1_pair_to_f16x2((w4.x >> 20u) & 15u, (w4.x >> 28u) & 15u), x2.y, d0);
+            d0 = rdna3_fdot2_u32(rdna3_e2m1_pair_to_f16x2((w4.y >>  4u) & 15u, (w4.y >> 12u) & 15u), x2.z, d0);
+            d0 = rdna3_fdot2_u32(rdna3_e2m1_pair_to_f16x2((w4.y >> 20u) & 15u, (w4.y >> 28u) & 15u), x2.w, d0);
+            d0 = rdna3_fdot2_u32(rdna3_e2m1_pair_to_f16x2((w4.z >>  4u) & 15u, (w4.z >> 12u) & 15u), x3.x, d0);
+            d0 = rdna3_fdot2_u32(rdna3_e2m1_pair_to_f16x2((w4.z >> 20u) & 15u, (w4.z >> 28u) & 15u), x3.y, d0);
+            d0 = rdna3_fdot2_u32(rdna3_e2m1_pair_to_f16x2((w4.w >>  4u) & 15u, (w4.w >> 12u) & 15u), x3.z, d0);
+            d0 = rdna3_fdot2_u32(rdna3_e2m1_pair_to_f16x2((w4.w >> 20u) & 15u, (w4.w >> 28u) & 15u), x3.w, d0);
+            acc = w_scale * d0;
+        }
+        const float v = subwarp32_sum(acc);
+        if (lane == 0u) {
+            const float out_v = relu_clamp_sqr_f32(v, cap);
+            const __half hv = __float2half(out_v);
+            ActHalf[static_cast<std::size_t>(pr) * FF + n] = *reinterpret_cast<const uint16_t*>(&hv);
+            if (out_v > 0.0f && blk_ff < 64u) {
+                atomicOr(reinterpret_cast<unsigned long long*>(&ActMask[pr]), 1ULL << blk_ff);
+            }
+        }
+        return;
+    }
+
+    // Multi-token expert: unpack weights once into registers and reuse across all tokens p in [p_beg, p_end)!
+    float w_scale = 0.0f;
+    uint32_t w_lo[8], w_hi[8];
+    if (lane < n_units) {
+        const uint4 w4 = rdna3_ld_u4_nt(nib_row + lane);
+        w_scale = e8m0_to_f32_full_gpu(__builtin_nontemporal_load(sc_row + lane));
+        const uint32_t w_arr[4] = {w4.x, w4.y, w4.z, w4.w};
+        #pragma unroll
+        for (uint32_t g = 0u; g < 4u; ++g) {
+            const uint32_t wv = w_arr[g];
+            w_lo[g * 2u + 0u] = rdna3_e2m1_pair_to_f16x2( wv        & 15u, (wv >>  8u) & 15u);
+            w_lo[g * 2u + 1u] = rdna3_e2m1_pair_to_f16x2((wv >> 16u) & 15u, (wv >> 24u) & 15u);
+            w_hi[g * 2u + 0u] = rdna3_e2m1_pair_to_f16x2((wv >>  4u) & 15u, (wv >> 12u) & 15u);
+            w_hi[g * 2u + 1u] = rdna3_e2m1_pair_to_f16x2((wv >> 20u) & 15u, (wv >> 28u) & 15u);
+        }
+    }
+    for (uint32_t p = p_beg; p < p_end; ++p) {
+        const int32_t pr = SortedPair[p];
+        const uint32_t tok_m = static_cast<uint32_t>(pr) / top_k;
+        float acc = 0.0f;
+        if (lane < n_units) {
+            const uint4* x4 = reinterpret_cast<const uint4*>(X_f16x2 + static_cast<std::size_t>(tok_m) * h_pairs + (lane << 4u));
+            const uint4 x0 = x4[0], x1 = x4[1], x2 = x4[2], x3 = x4[3];
+            float d0 = 0.0f;
+            d0 = rdna3_fdot2_u32(w_lo[0], x0.x, d0); d0 = rdna3_fdot2_u32(w_lo[1], x0.y, d0);
+            d0 = rdna3_fdot2_u32(w_lo[2], x0.z, d0); d0 = rdna3_fdot2_u32(w_lo[3], x0.w, d0);
+            d0 = rdna3_fdot2_u32(w_lo[4], x1.x, d0); d0 = rdna3_fdot2_u32(w_lo[5], x1.y, d0);
+            d0 = rdna3_fdot2_u32(w_lo[6], x1.z, d0); d0 = rdna3_fdot2_u32(w_lo[7], x1.w, d0);
+            d0 = rdna3_fdot2_u32(w_hi[0], x2.x, d0); d0 = rdna3_fdot2_u32(w_hi[1], x2.y, d0);
+            d0 = rdna3_fdot2_u32(w_hi[2], x2.z, d0); d0 = rdna3_fdot2_u32(w_hi[3], x2.w, d0);
+            d0 = rdna3_fdot2_u32(w_hi[4], x3.x, d0); d0 = rdna3_fdot2_u32(w_hi[5], x3.y, d0);
+            d0 = rdna3_fdot2_u32(w_hi[6], x3.z, d0); d0 = rdna3_fdot2_u32(w_hi[7], x3.w, d0);
+            acc = w_scale * d0;
+        }
+        const float v = subwarp32_sum(acc);
+        if (lane == 0u) {
+            const float out_v = relu_clamp_sqr_f32(v, cap);
+            const __half hv = __float2half(out_v);
+            ActHalf[static_cast<std::size_t>(pr) * FF + n] = *reinterpret_cast<const uint16_t*>(&hv);
+            if (out_v > 0.0f && blk_ff < 64u) {
+                atomicOr(reinterpret_cast<unsigned long long*>(&ActMask[pr]), 1ULL << blk_ff);
+            }
+        }
+    }
+#else
+    (void)X_f16x2; (void)ExpOff; (void)SortedPair; (void)UpExps; (void)ActHalf; (void)ActMask;
+    (void)H; (void)FF; (void)top_k; (void)exp_bytes; (void)cap; (void)SlotMap; (void)ActiveExps;
+#endif
+}
+
+__global__ void __launch_bounds__(256)
+k_moe_grouped_down_mxfp4_split_rdna3(const uint16_t* __restrict__ ActHalf,
+                                     const uint64_t* __restrict__ ActMask,
+                                     const uint32_t* __restrict__ ExpOff,
+                                     const int32_t* __restrict__ SortedPair,
+                                     const float* __restrict__ TopWeights,
+                                     const uint8_t* __restrict__ DownExps,
+                                     float* __restrict__ Out,
+                                     uint32_t H, uint32_t FF, uint32_t top_k,
+                                     std::size_t exp_bytes,
+                                     const int32_t* __restrict__ SlotMap,
+                                     const int32_t* __restrict__ ActiveExps) {
+#if SI_HIP_HAS_RDNA3_FDOT2
+    const uint32_t warp = threadIdx.x >> 5u;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t n    = blockIdx.x * 8u + warp;
+    const int32_t raw_eid = ActiveExps ? ActiveExps[blockIdx.y] : static_cast<int32_t>(blockIdx.y);
+    if (n >= H || raw_eid < 0) return;
+    const uint32_t eid = static_cast<uint32_t>(raw_eid);
+    const uint32_t p_beg = ExpOff[eid];
+    const uint32_t p_end = ExpOff[eid + 1u];
+    if (p_beg == p_end) return;
+
+    const int32_t raw_slot = SlotMap ? SlotMap[eid] : static_cast<int32_t>(eid);
+    if (raw_slot < 0) return;
+
+    const uint32_t n_units = FF >> 5u; // 64 for FF=2048
+    const uint8_t* exp_base = DownExps + static_cast<std::size_t>(raw_slot) * exp_bytes;
+    const uint4*   nib_row  = reinterpret_cast<const uint4*>(exp_base) + static_cast<std::size_t>(n) * n_units;
+    const uint8_t* sc_row   = exp_base + static_cast<std::size_t>(H) * (FF >> 1u) + static_cast<std::size_t>(n) * n_units;
+
+    for (uint32_t pb = p_beg; pb < p_end; pb += 4u) {
+        const uint32_t cnt = min(4u, p_end - pb);
+        int32_t  pairs[4];
+        uint64_t masks[4];
+        float    acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        uint64_t union_mask = 0ULL;
+        for (uint32_t t = 0u; t < cnt; ++t) {
+            pairs[t] = SortedPair[pb + t];
+            masks[t] = ActMask[pairs[t]];
+            union_mask |= masks[t];
+        }
+        if (union_mask == 0ULL && n_units <= 64u) continue;
+
+        for (uint32_t u0 = 0u; u0 < n_units; u0 += 32u) {
+            const uint32_t u = u0 + lane;
+            const bool active_u = (u < n_units) && ((u >= 64u) || ((union_mask >> u) & 1ULL) != 0ULL);
+            if (!active_u) continue;
+
+            const uint4 w4 = rdna3_ld_u4_nt(nib_row + u);
+            const float w_scale = e8m0_to_f32_full_gpu(__builtin_nontemporal_load(sc_row + u));
+            const uint32_t w_arr[4] = {w4.x, w4.y, w4.z, w4.w};
+            uint32_t w_lo[8], w_hi[8];
+            #pragma unroll
+            for (uint32_t g = 0u; g < 4u; ++g) {
+                const uint32_t wv = w_arr[g];
+                w_lo[g * 2u + 0u] = rdna3_e2m1_pair_to_f16x2( wv        & 15u, (wv >>  8u) & 15u);
+                w_lo[g * 2u + 1u] = rdna3_e2m1_pair_to_f16x2((wv >> 16u) & 15u, (wv >> 24u) & 15u);
+                w_hi[g * 2u + 0u] = rdna3_e2m1_pair_to_f16x2((wv >>  4u) & 15u, (wv >> 12u) & 15u);
+                w_hi[g * 2u + 1u] = rdna3_e2m1_pair_to_f16x2((wv >> 20u) & 15u, (wv >> 28u) & 15u);
+            }
+            for (uint32_t t = 0u; t < cnt; ++t) {
+                if (u < 64u && ((masks[t] >> u) & 1ULL) == 0ULL) continue;
+                const uint4* a4 = reinterpret_cast<const uint4*>(ActHalf + static_cast<std::size_t>(pairs[t]) * FF + (u << 5u));
+                const uint4 a0 = a4[0], a1 = a4[1], a2 = a4[2], a3 = a4[3];
+                float d0 = 0.0f;
+                d0 = rdna3_fdot2_u32(w_lo[0], a0.x, d0); d0 = rdna3_fdot2_u32(w_lo[1], a0.y, d0);
+                d0 = rdna3_fdot2_u32(w_lo[2], a0.z, d0); d0 = rdna3_fdot2_u32(w_lo[3], a0.w, d0);
+                d0 = rdna3_fdot2_u32(w_lo[4], a1.x, d0); d0 = rdna3_fdot2_u32(w_lo[5], a1.y, d0);
+                d0 = rdna3_fdot2_u32(w_lo[6], a1.z, d0); d0 = rdna3_fdot2_u32(w_lo[7], a1.w, d0);
+                d0 = rdna3_fdot2_u32(w_hi[0], a2.x, d0); d0 = rdna3_fdot2_u32(w_hi[1], a2.y, d0);
+                d0 = rdna3_fdot2_u32(w_hi[2], a2.z, d0); d0 = rdna3_fdot2_u32(w_hi[3], a2.w, d0);
+                d0 = rdna3_fdot2_u32(w_hi[4], a3.x, d0); d0 = rdna3_fdot2_u32(w_hi[5], a3.y, d0);
+                d0 = rdna3_fdot2_u32(w_hi[6], a3.z, d0); d0 = rdna3_fdot2_u32(w_hi[7], a3.w, d0);
+                acc[t] = fmaf(w_scale, d0, acc[t]);
+            }
+        }
+        for (uint32_t t = 0u; t < cnt; ++t) {
+            const float dot = subwarp32_sum(acc[t]);
+            if (lane == 0u) {
+                const uint32_t tok_m = static_cast<uint32_t>(pairs[t]) / top_k;
+                atomicAdd(&Out[static_cast<std::size_t>(tok_m) * H + n], TopWeights[pairs[t]] * dot);
+            }
+        }
+    }
+#else
+    (void)ActHalf; (void)ActMask; (void)ExpOff; (void)SortedPair; (void)TopWeights; (void)DownExps; (void)Out;
+    (void)H; (void)FF; (void)top_k; (void)exp_bytes; (void)SlotMap; (void)ActiveExps;
+#endif
 }
 
 inline bool moe_dtype_supports_grouped(DType dt) noexcept {
@@ -3052,28 +5477,36 @@ inline bool launch_moe_grouped_down_scatter(DType dt, StreamT stream,
                                             const uint32_t* ExpOff, const int32_t* SortedPair,
                                             const float* TopWeights,
                                             const uint8_t* DownExps, float* Out,
-                                            uint32_t E, uint32_t H, uint32_t FF, uint32_t top_k) {
+                                            uint32_t E, uint32_t H, uint32_t FF, uint32_t top_k,
+                                            const int32_t* SlotMap = nullptr,
+                                            const int32_t* ActiveExps = nullptr,
+                                            uint32_t grid_y_exps = 0u) {
     const std::size_t rb = dtype_nbytes(dt, FF);
     const std::size_t eb = static_cast<std::size_t>(H) * rb;
+    const uint32_t gy = (ActiveExps && grid_y_exps > 0u) ? grid_y_exps : E;
     if (dt == DType::MXFP4) {
         const dim3 grd((H + 3u) / 4u, E, 1u);
         k_moe_grouped_down_mxfp4<<<grd, 128u, 0, stream>>>(
-            ActQ8, ExpOff, SortedPair, TopWeights, DownExps, Out, H, FF, top_k, rb, eb);
+            ActQ8, ExpOff, SortedPair, TopWeights, DownExps, Out, H, FF, top_k, rb, eb, SlotMap);
         return true;
     }
 
     const int rad_ty = dtype_to_rad_ggml(dt);
-    const bool use_hw = ((FF >> 5u) <= 16u);
-    const dim3 grd(use_hw ? ((H + 15u) / 16u) : ((H + 3u) / 4u), E, 1u);
+    const bool use_qw = ((FF >> 5u) <= 8u);
+    const bool use_hw = !use_qw && ((FF >> 5u) <= 16u);
+    const dim3 grd(use_qw ? ((H + 31u) / 32u) : (use_hw ? ((H + 15u) / 16u) : ((H + 3u) / 4u)), gy, 1u);
 
 #define SI_MOE_GDN_CASE(ENUM) \
     case ENUM: \
-        if (use_hw) { \
+        if (use_qw) { \
+            k_moe_grouped_down_ggml_qw<ENUM><<<grd, 256u, 0, stream>>>( \
+                ActQ8, ExpOff, SortedPair, TopWeights, DownExps, Out, H, FF, top_k, rb, eb, ActiveExps); \
+        } else if (use_hw) { \
             k_moe_grouped_down_ggml_hw<ENUM><<<grd, 256u, 0, stream>>>( \
-                ActQ8, ExpOff, SortedPair, TopWeights, DownExps, Out, H, FF, top_k, rb, eb); \
+                ActQ8, ExpOff, SortedPair, TopWeights, DownExps, Out, H, FF, top_k, rb, eb, ActiveExps); \
         } else { \
             k_moe_grouped_down_ggml<ENUM><<<grd, 128u, 0, stream>>>( \
-                ActQ8, ExpOff, SortedPair, TopWeights, DownExps, Out, H, FF, top_k, rb, eb); \
+                ActQ8, ExpOff, SortedPair, TopWeights, DownExps, Out, H, FF, top_k, rb, eb, ActiveExps); \
         } \
         return true;
 
