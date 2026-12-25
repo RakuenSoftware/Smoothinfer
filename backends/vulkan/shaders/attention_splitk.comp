@@ -1,7 +1,12 @@
 #version 450
-#extension GL_KHR_shader_subgroup_arithmetic : enable
-// Split-K FlashDecoding Stage 1 (seq_q == 1), Wave32 subgroupAdd (zero barriers in KV loop!).
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Zero-Barrier Wave32 Split-K FlashDecoding Stage 1 (seq_q == 1):
+// - 1 Wave32 per (head, split) -> hardware subgroupAdd() eliminates ALL 7 KV-loop barriers + s_dot!
+// - MAX_STEPS specialization constant: 8 for head_dim<=256 (low VGPRs), 16 for head_dim<=512.
 layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint MAX_STEPS = 8u;
 
 layout(set = 0, binding = 0) readonly buffer BufQ { float Q[]; };
 layout(set = 0, binding = 1) readonly buffer BufK { uint K[]; };
@@ -28,7 +33,6 @@ const uint kSigns[16] = uint[16](
     0xe432d987u, 0x7b6510acu, 0x0c9fa374u, 0xd8534be1u
 );
 
-shared float s_dot[32];
 shared float s_vec[512];
 
 bool sign_bit(uint d) { return ((kSigns[(d >> 5u) & 15u] >> (d & 31u)) & 1u) != 0u; }
@@ -36,7 +40,8 @@ bool is_pow2(uint n) { return n >= 2u && (n & (n - 1u)) == 0u; }
 
 void fwht_shared(uint tid, uint n) {
     for (uint stride = 1u; stride < n; stride <<= 1u) {
-        barrier();
+        subgroupMemoryBarrierShared();
+        subgroupBarrier();
         uint pairs = n >> 1u;
         for (uint p = tid; p < pairs; p += 32u) {
             uint block = p / stride;
@@ -48,7 +53,8 @@ void fwht_shared(uint tid, uint n) {
             s_vec[i1] = a - b;
         }
     }
-    barrier();
+    subgroupMemoryBarrierShared();
+    subgroupBarrier();
 }
 
 float fp8_e4m3_pos_to_f32(uint u) {
@@ -135,19 +141,6 @@ float load_v_elem(uint base_w, uint d, float sc) {
     return (float(nib | (hi2 << 4u)) - 31.5) * sc;
 }
 
-float reduce32(uint tid, float v) {
-    if (gl_SubgroupSize == 32u) return subgroupAdd(v);
-    s_dot[tid] = v;
-    barrier();
-    for (uint stride = 16u; stride > 0u; stride >>= 1u) {
-        if (tid < stride) s_dot[tid] += s_dot[tid + stride];
-        barrier();
-    }
-    float r = s_dot[0];
-    barrier();
-    return r;
-}
-
 void main() {
     uint h  = gl_WorkGroupID.x;
     uint sp = gl_WorkGroupID.y;
@@ -155,41 +148,43 @@ void main() {
 
     uint tid = gl_LocalInvocationID.x;
     uint kv_h = h / (pc.n_heads / pc.n_kv_heads);
-    uint hd = pc.head_dim;
-    uint q_base = h * hd;
+    uint q_base = h * pc.head_dim;
 
     uint span = (pc.max_kv > pc.min_kv) ? (pc.max_kv - pc.min_kv) : 0u;
     uint chunk = (span + pc.num_splits - 1u) / pc.num_splits;
     uint k_start = pc.min_kv + sp * chunk;
     uint k_end   = min(pc.max_kv, k_start + chunk);
 
-    uint n_steps = (hd + 31u) >> 5u;
-    float q_reg[16];
-    float o_acc[16];
-    if ((pc.kv_dtype == 3u || pc.kv_dtype == 4u) && is_pow2(hd)) {
+    uint n_steps = (pc.head_dim + 31u) >> 5u;
+    float q_reg[MAX_STEPS];
+    float o_acc[MAX_STEPS];
+    for (uint s = 0u; s < MAX_STEPS; ++s) {
+        q_reg[s] = 0.0;
+        o_acc[s] = 0.0;
+    }
+
+    if ((pc.kv_dtype == 3u || pc.kv_dtype == 4u) && is_pow2(pc.head_dim)) {
         for (uint s = 0u; s < n_steps; ++s) {
             uint d = tid + s * 32u;
-            if (d < hd) {
+            if (d < pc.head_dim) {
                 float qv = Q[q_base + d];
                 s_vec[d] = sign_bit(d) ? -qv : qv;
             }
         }
-        fwht_shared(tid, hd);
-        float inv_sq = inversesqrt(float(hd));
+        fwht_shared(tid, pc.head_dim);
+        float inv_sq = inversesqrt(float(pc.head_dim));
         for (uint s = 0u; s < n_steps; ++s) {
             uint d = tid + s * 32u;
-            q_reg[s] = (d < hd) ? (s_vec[d] * inv_sq) : 0.0;
-            o_acc[s] = 0.0;
+            if (d < pc.head_dim) q_reg[s] = s_vec[d] * inv_sq;
         }
     } else {
         for (uint s = 0u; s < n_steps; ++s) {
             uint d = tid + s * 32u;
-            q_reg[s] = (d < hd) ? Q[q_base + d] : 0.0;
-            o_acc[s] = 0.0;
+            if (d < pc.head_dim) q_reg[s] = Q[q_base + d];
         }
     }
 
-    uint h_words = kv_head_words(pc.kv_dtype, hd);
+    uint h_words = kv_head_words(pc.kv_dtype, pc.head_dim);
     float m_run = -3.402823466e+38;
     float l_run = 0.0;
 
@@ -200,19 +195,27 @@ void main() {
         float partial = 0.0;
         for (uint s = 0u; s < n_steps; ++s) {
             uint d = tid + s * 32u;
-            if (d < hd) partial = fma(q_reg[s], load_k_elem(kv_base_w, d, k_sc), partial);
+            if (d < pc.head_dim) {
+                partial = fma(q_reg[s], load_k_elem(kv_base_w, d, k_sc), partial);
+            }
         }
-        float score = reduce32(tid, partial) * pc.scale;
-        if (pc.logit_softcap > 0.0) score = pc.logit_softcap * tanh(score / pc.logit_softcap);
+
+        // Single Wave32 -> hardware subgroupAdd with ZERO barriers!
+        float score = subgroupAdd(partial) * pc.scale;
+        if (pc.logit_softcap > 0.0) {
+            score = pc.logit_softcap * tanh(score / pc.logit_softcap);
+        }
         float m_new = max(m_run, score);
         float alpha = exp(m_run - m_new);
         float p = exp(score - m_new);
 
-        l_run = l_run * alpha + p;
+        l_run = fma(l_run, alpha, p);
         float v_sc = (pc.kv_dtype >= 2u) ? uintBitsToFloat(V[kv_base_w]) : 1.0;
         for (uint s = 0u; s < n_steps; ++s) {
             uint d = tid + s * 32u;
-            if (d < hd) o_acc[s] = fma(o_acc[s], alpha, p * load_v_elem(kv_base_w, d, v_sc));
+            if (d < pc.head_dim) {
+                o_acc[s] = fma(o_acc[s], alpha, p * load_v_elem(kv_base_w, d, v_sc));
+            }
         }
         m_run = m_new;
     }
@@ -222,9 +225,11 @@ void main() {
         PartialML[slot * 2u + 0u] = m_run;
         PartialML[slot * 2u + 1u] = l_run;
     }
-    uint po_base = slot * hd;
+    uint po_base = slot * pc.head_dim;
     for (uint s = 0u; s < n_steps; ++s) {
         uint d = tid + s * 32u;
-        if (d < hd) PartialO[po_base + d] = o_acc[s];
+        if (d < pc.head_dim) {
+            PartialO[po_base + d] = o_acc[s];
+        }
     }
 }

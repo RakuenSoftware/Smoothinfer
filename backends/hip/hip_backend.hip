@@ -2351,7 +2351,7 @@ public:
                                        static_cast<const float*>(a_ptr),
                                        static_cast<const uint8_t*>(b.native_handle()),
                                        static_cast<float*>(c.native_handle()),
-                                       p.M, p.N, p.K, p.alpha, p.beta, q8_ptr, skip_preq)) {
+                                       p.M, p.N, p.K, p.alpha, p.beta, q8_ptr, false, skip_preq)) {
             last_preq_kind_ = 0u;
             return Status::unimplemented(std::string("hip op_gemm unsupported b_dtype: ") + dtype_name(p.b_dtype));
         }

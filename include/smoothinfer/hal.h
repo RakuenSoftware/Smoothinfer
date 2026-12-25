@@ -501,6 +501,36 @@ public:
         return Status::unimplemented(info().id + ": op_add not implemented");
     }
 
+    // Optional fused Gate + Up + SiLU/GELU*Mul: act = act_fn(x @ W_gate^T) * (x @ W_up^T).
+    virtual Status op_fused_gate_up_silu(Stream& stream, const Buffer& x,
+                                         const Buffer& w_gate, const Buffer& w_up, Buffer& act,
+                                         uint32_t M, uint32_t FF, uint32_t H,
+                                         DType gate_dt, DType up_dt, bool gelu) {
+        (void)stream; (void)x; (void)w_gate; (void)w_up; (void)act;
+        (void)M; (void)FF; (void)H; (void)gate_dt; (void)up_dt; (void)gelu;
+        return Status::unimplemented(info().id + ": op_fused_gate_up_silu not implemented");
+    }
+
+    // Optional fused Q + K + V projections sharing one input quantization & parallel barrier.
+    virtual Status op_fused_qkv(Stream& stream, const Buffer& x,
+                                const Buffer& wq, const Buffer& wk, const Buffer& wv,
+                                Buffer& q, Buffer& k, Buffer& v,
+                                uint32_t M, uint32_t Q_dim, uint32_t KV_dim, uint32_t H,
+                                DType q_dt, DType k_dt, DType v_dt) {
+        (void)stream; (void)x; (void)wq; (void)wk; (void)wv; (void)q; (void)k; (void)v;
+        (void)M; (void)Q_dim; (void)KV_dim; (void)H; (void)q_dt; (void)k_dt; (void)v_dt;
+        return Status::unimplemented(info().id + ": op_fused_qkv not implemented");
+    }
+
+    // Fused residual add + RMSNorm: h_out = a + b; y_norm = rmsnorm(h_out, w).
+    virtual Status op_add_rmsnorm(Stream& stream, const Buffer& a, const Buffer& b,
+                                  const Buffer& w, Buffer& h_out, Buffer& y_norm,
+                                  const RmsNormParams& params) {
+        Status st = op_add(stream, a, b, h_out, {.count = params.rows * params.cols});
+        if (!st) return st;
+        return op_rmsnorm(stream, h_out, w, y_norm, params);
+    }
+
     virtual Status op_embedding(Stream& stream, const Buffer& table, const Buffer& token_ids,
                                 Buffer& out, const EmbeddingParams& params) {
         (void)stream; (void)table; (void)token_ids; (void)out; (void)params;
@@ -709,6 +739,13 @@ public:
         (void)stream; (void)x; (void)count;
         return Status::unimplemented(info().id + ": op_argmax not implemented");
     }
+    // Optional on-device batched F32 argmax over `rows` rows of `cols` elements (4 bytes/row D2H!).
+    virtual StatusOr<std::vector<int32_t>> op_argmax_rows(Stream& stream, const Buffer& x,
+                                                          uint32_t rows, uint32_t cols) {
+        (void)stream; (void)x; (void)rows; (void)cols;
+        return Status::unimplemented(info().id + ": op_argmax_rows not implemented");
+    }
+
     // Optional graph-capturable batched F32 argmax over [rows, cols] -> out_ids[rows], out_vals[rows].
     virtual Status op_argmax_batch_launch(Stream& stream, const Buffer& x, uint32_t rows, uint32_t cols) {
         (void)stream; (void)x; (void)rows; (void)cols;

@@ -33,11 +33,12 @@ Status ContinuousBatchScheduler::start() {
 
     slots_.clear();
     slots_.resize(cfg_.max_batch_size);
+    // Adopt model_.kv_cache() directly into slot 0 (0 extra VRAM + keeps CUDA Graph hot across steps!).
+    // Slots 1..N-1 allocate their own isolated PagedKVCache lazily only when concurrent requests arrive.
+    bound_kv_slot_ = 0;
     bound_recurrent_slot_ = -1;
+    slots_[0].kv_allocated = true;
     for (uint32_t i = 0; i < cfg_.max_batch_size; ++i) {
-        auto kv_or = model_.allocate_kv_cache(cfg_.max_seq_len);
-        if (!kv_or) return kv_or.status();
-        slots_[i].kv_cache = std::move(*kv_or);
         slots_[i].occupied = false;
     }
 
@@ -68,6 +69,32 @@ void ContinuousBatchScheduler::shutdown() {
             s.occupied = false;
         }
     }
+    if (bound_kv_slot_ > 0 && static_cast<std::size_t>(bound_kv_slot_) < slots_.size()) {
+        // Restore slot 0's original PagedKVCache back into model_ before releasing slots.
+        model_.swap_kv_cache(slots_[static_cast<std::size_t>(bound_kv_slot_)].kv_cache);
+        model_.swap_kv_cache(slots_[0].kv_cache);
+    }
+    bound_kv_slot_ = -1;
+    slots_.clear();
+}
+
+Status ContinuousBatchScheduler::bind_slot_kv(int32_t slot_idx) {
+    if (bound_kv_slot_ == slot_idx) return Status::ok();
+    auto& target = slots_[static_cast<std::size_t>(slot_idx)];
+    if (!target.kv_allocated) {
+        auto kv_or = model_.allocate_kv_cache(cfg_.max_seq_len);
+        if (!kv_or) return kv_or.status();
+        target.kv_cache = std::move(*kv_or);
+        target.kv_allocated = true;
+    }
+    if (bound_kv_slot_ >= 0 && static_cast<std::size_t>(bound_kv_slot_) < slots_.size()) {
+        // Park outgoing slot's KV cache from model_ into its slot struct.
+        model_.swap_kv_cache(slots_[static_cast<std::size_t>(bound_kv_slot_)].kv_cache);
+    }
+    // Load incoming slot's KV cache into model_.
+    model_.swap_kv_cache(target.kv_cache);
+    bound_kv_slot_ = slot_idx;
+    return Status::ok();
 }
 
 std::future<StatusOr<GenerationResult>> ContinuousBatchScheduler::submit(GenerationRequest req) {
@@ -118,8 +145,13 @@ void ContinuousBatchScheduler::admit_pending_locked() {
             continue;
         }
 
+        const int32_t s_idx = static_cast<int32_t>(&s - slots_.data());
         s.occupied = true;
-        s.kv_cache.reset();
+        if (bound_kv_slot_ == s_idx) {
+            model_.mutable_kv_cache().reset();
+        } else if (s.kv_allocated) {
+            s.kv_cache.reset();
+        }
         s.recurrent_state = {};
         s.req = std::move(item.req);
         s.promise = std::move(item.promise);
@@ -146,7 +178,11 @@ void ContinuousBatchScheduler::finish_slot(ActiveSlot& slot, StatusOr<Generation
         bound_recurrent_slot_ = -1;
     }
     slot.occupied = false;
-    slot.kv_cache.reset();
+    if (bound_kv_slot_ == slot_idx) {
+        model_.mutable_kv_cache().reset();
+    } else if (slot.kv_allocated) {
+        slot.kv_cache.reset();
+    }
     slot.recurrent_state = {};
     slot.prompt_ids.clear();
     slot.generated_ids.clear();
@@ -183,9 +219,12 @@ void ContinuousBatchScheduler::loop() {
             if (!slot.occupied) continue;
             const int32_t slot_idx = static_cast<int32_t>(si);
 
-            // Bind this slot's isolated PagedKVCache + lazy on-device recurrent state ownership!
-            // Avoids copying 60+ MB of GDN SSM state over PCIe on every chunk/token when the same slot runs!
-            model_.swap_kv_cache(slot.kv_cache);
+            // Lazily bind this slot's isolated PagedKVCache + on-device recurrent state ownership!
+            // Keeping the same slot bound across consecutive decode steps avoids invalidating the CUDA Graph!
+            if (Status bst = bind_slot_kv(slot_idx); !bst) {
+                finish_slot(slot, bst);
+                continue;
+            }
             if (model_.has_recurrent_state()) {
                 if (bound_recurrent_slot_ != slot_idx) {
                     if (bound_recurrent_slot_ >= 0 &&
@@ -209,6 +248,8 @@ void ContinuousBatchScheduler::loop() {
 
             StatusOr<std::vector<float>> logits_or = Status::ok();
             bool produced_token = false;
+            bool has_fast_tok = false;
+            int32_t fast_tok = -1;
 
             if (!slot.in_decode) {
                 const uint32_t remaining = static_cast<uint32_t>(slot.prompt_ids.size()) - slot.prefill_pos;
@@ -229,18 +270,31 @@ void ContinuousBatchScheduler::loop() {
             } else {
                 const uint32_t pos = static_cast<uint32_t>(slot.prompt_ids.size() + slot.generated_ids.size() - 1u);
                 int32_t tok = slot.pending_token;
-                logits_or = model_.forward(std::span<const int32_t>(&tok, 1), pos);
-                {
-                    std::lock_guard<std::mutex> lock(mu_);
-                    stats_.total_decode_steps++;
+                const bool can_greedy_fast =
+                    !slot.req.grammar &&
+                    slot.req.sampler.temperature <= 0.0f &&
+                    cfg.final_logit_softcapping <= 0.0f;
+                if (can_greedy_fast) {
+                    auto fast_or = model_.forward_decode_greedy_fast(tok, pos);
+                    if (fast_or) {
+                        fast_tok = *fast_or;
+                        has_fast_tok = true;
+                        produced_token = true;
+                        std::lock_guard<std::mutex> lock(mu_);
+                        stats_.total_decode_steps++;
+                    }
                 }
-                if (logits_or) produced_token = true;
+                if (!has_fast_tok) {
+                    logits_or = model_.forward(std::span<const int32_t>(&tok, 1), pos);
+                    {
+                        std::lock_guard<std::mutex> lock(mu_);
+                        stats_.total_decode_steps++;
+                    }
+                    if (logits_or) produced_token = true;
+                }
             }
 
-            // Restore slot's PagedKVCache (recurrent state stays live on GPU until another slot needs it!)
-            model_.swap_kv_cache(slot.kv_cache);
-
-            if (!logits_or) {
+            if (!has_fast_tok && !logits_or) {
                 finish_slot(slot, logits_or.status());
                 continue;
             }
@@ -261,9 +315,11 @@ void ContinuousBatchScheduler::loop() {
             }
 
             GrammarConstraint* grammar = slot.req.grammar.get();
-            const int32_t next_tok = grammar
-                                         ? slot.sampler.sample(*logits_or, grammar, cfg.eos_token_id)
-                                         : slot.sampler.sample(*logits_or);
+            const int32_t next_tok = has_fast_tok
+                                         ? fast_tok
+                                         : (grammar
+                                                ? slot.sampler.sample(*logits_or, grammar, cfg.eos_token_id)
+                                                : slot.sampler.sample(*logits_or));
             if (slot.generated_ids.empty()) {
                 slot.ttft_ms = static_cast<double>(now_us() - slot.start_us) / 1000.0;
             }

@@ -33,6 +33,10 @@ void gemm_f32(ThreadPool& pool, SimdLevel simd,
 void rmsnorm_f32(ThreadPool& pool, SimdLevel simd,
                  const float* x, const float* w, float* y, const RmsNormParams& p);
 
+void add_rmsnorm_f32(ThreadPool& pool, SimdLevel simd,
+                     const float* a, const float* b, const float* w,
+                     float* h_out, float* y, const RmsNormParams& p);
+
 void rope_f32(ThreadPool& pool, SimdLevel simd,
               const float* x, float* y, const RopeParams& p);
 
@@ -55,6 +59,17 @@ void add_f32(ThreadPool& pool, SimdLevel simd,
 
 void gemm_quant_f32(ThreadPool& pool, const CpuFeatures& features,
                     const float* a, const void* b, float* c, const GemmParams& p);
+
+bool gemm_fused_gate_up_silu_f32(ThreadPool& pool, const CpuFeatures& features,
+                                 const float* x, const void* w_gate, const void* w_up, float* act,
+                                 uint32_t M, uint32_t FF, uint32_t H,
+                                 DType gate_dt, DType up_dt, bool gelu);
+
+bool gemm_fused_qkv_f32(ThreadPool& pool, const CpuFeatures& features,
+                        const float* x, const void* wq, const void* wk, const void* wv,
+                        float* q, float* k, float* v,
+                        uint32_t M, uint32_t Q_dim, uint32_t KV_dim, uint32_t H,
+                        DType q_dt, DType k_dt, DType v_dt);
 
 void embedding_f32(ThreadPool& pool,
                    const void* table, const int32_t* token_ids, float* out,

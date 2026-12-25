@@ -1,5 +1,6 @@
 #version 450
-#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) readonly buffer BufX { float X[]; };
@@ -13,13 +14,13 @@ layout(push_constant) uniform Push {
     uint add_one;
 } pc;
 
-shared float s_sum[256];
+shared float s_sg[16];
 
 void main() {
     uint row = gl_WorkGroupID.x;
     if (row >= pc.rows) return;
 
-    uint tid = gl_LocalInvocationID.x;
+    uint tid  = gl_LocalInvocationID.x;
     uint base = row * pc.cols;
 
     float partial = 0.0;
@@ -28,29 +29,18 @@ void main() {
         partial = fma(v, v, partial);
     }
 
-    float total_sq = 0.0;
-    if (gl_SubgroupSize == 32u) {
-        float sg_sum = subgroupAdd(partial);
-        if ((tid & 31u) == 0u) s_sum[tid >> 5u] = sg_sum;
-        barrier();
-        if (tid < 32u) {
-            float v = (tid < 8u) ? s_sum[tid] : 0.0;
-            float sum = subgroupAdd(v);
-            if (tid == 0u) s_sum[0] = sum;
-        }
-        barrier();
-        total_sq = s_sum[0];
-    } else {
-        s_sum[tid] = partial;
-        barrier();
-        for (uint stride = 128u; stride > 0u; stride >>= 1u) {
-            if (tid < stride) s_sum[tid] += s_sum[tid + stride];
-            barrier();
-        }
-        total_sq = s_sum[0];
+    float sg_sum = subgroupAdd(partial);
+    if (gl_SubgroupInvocationID == 0u) {
+        s_sg[gl_SubgroupID] = sg_sum;
+    }
+    barrier();
+
+    float total = 0.0;
+    for (uint i = 0u; i < gl_NumSubgroups; ++i) {
+        total += s_sg[i];
     }
 
-    float inv_rms = inversesqrt(total_sq / float(pc.cols) + pc.eps);
+    float inv_rms = inversesqrt(total / float(pc.cols) + pc.eps);
     for (uint c = tid; c < pc.cols; c += 256u) {
         float weight = (pc.add_one != 0u) ? (1.0 + W[c]) : W[c];
         Y[base + c] = X[base + c] * inv_rms * weight;

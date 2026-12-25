@@ -6,56 +6,63 @@
 #include <filesystem>
 #include <fstream>
 #include <set>
+#include <string>
 #include <utility>
 
 namespace si {
 
-namespace {
-
-std::size_t detect_physical_cores() noexcept {
-    // Allow explicit override via SMOOTHINFER_CPU_THREADS.
-    if (const char* env = std::getenv("SMOOTHINFER_CPU_THREADS"); env && env[0]) {
-        const int v = std::atoi(env);
-        if (v > 0) return static_cast<std::size_t>(v);
+std::size_t ThreadPool::physical_core_count() noexcept {
+    if (const char* env = std::getenv("SI_CPU_THREADS"); env && env[0]) {
+        const long val = std::strtol(env, nullptr, 10);
+        if (val > 0 && val <= 1024) {
+            return static_cast<std::size_t>(val);
+        }
     }
+    if (const char* env = std::getenv("SMOOTHINFER_CPU_THREADS"); env && env[0]) {
+        const long val = std::strtol(env, nullptr, 10);
+        if (val > 0 && val <= 1024) {
+            return static_cast<std::size_t>(val);
+        }
+    }
+
 #if defined(__linux__)
-    // Count unique (physical_package_id, core_id) pairs so AVX-512 / VNNI workloads
-    // run 1 thread per physical core without SMT execution-port or L1/L2 thrashing.
-    std::set<std::pair<int, int>> cores;
+    namespace fs = std::filesystem;
     std::error_code ec;
-    const std::filesystem::path cpu_root("/sys/devices/system/cpu");
-    if (std::filesystem::exists(cpu_root, ec)) {
-        for (const auto& entry : std::filesystem::directory_iterator(cpu_root, ec)) {
+    const fs::path cpu_root("/sys/devices/system/cpu");
+    if (fs::exists(cpu_root, ec) && fs::is_directory(cpu_root, ec)) {
+        std::set<std::pair<int, int>> unique_cores;
+        for (const auto& entry : fs::directory_iterator(cpu_root, ec)) {
             const std::string name = entry.path().filename().string();
             if (name.size() <= 3 || name.compare(0, 3, "cpu") != 0 ||
                 !std::isdigit(static_cast<unsigned char>(name[3]))) {
                 continue;
             }
-            const auto topo = entry.path() / "topology";
-            std::ifstream f_core(topo / "core_id");
+            const fs::path topo = entry.path() / "topology";
             std::ifstream f_pkg(topo / "physical_package_id");
-            int core_id = -1, pkg_id = 0;
-            if (f_core >> core_id) {
-                (void)(f_pkg >> pkg_id);
-                cores.emplace(pkg_id, core_id);
+            std::ifstream f_core(topo / "core_id");
+            int pkg = 0;
+            int core = -1;
+            if ((f_core >> core) && core >= 0) {
+                (void)(f_pkg >> pkg);
+                unique_cores.emplace(pkg, core);
             }
         }
+        if (!unique_cores.empty()) {
+            return unique_cores.size();
+        }
     }
-    if (!cores.empty()) return cores.size();
 #endif
-    const unsigned hw = std::thread::hardware_concurrency();
-    return hw > 0 ? static_cast<std::size_t>(hw) : 1;
-}
 
-} // namespace
+    const unsigned hw = std::thread::hardware_concurrency();
+    return hw > 0 ? static_cast<std::size_t>(hw) : 1u;
+}
 
 ThreadPool::ThreadPool(std::size_t num_threads) {
     if (num_threads == 0) {
-        num_threads_ = detect_physical_cores();
+        num_threads_ = physical_core_count();
     } else {
         num_threads_ = num_threads;
     }
-
     if (num_threads_ > 1) {
         workers_.reserve(num_threads_ - 1);
         for (std::size_t i = 1; i < num_threads_; ++i) {
@@ -71,7 +78,7 @@ void ThreadPool::set_active_spin(bool /*on*/) noexcept {
 
 ThreadPool::~ThreadPool() {
     stop_.store(true, std::memory_order_release);
-    generation_.fetch_add(1u, std::memory_order_release);
+    generation_.fetch_add(1u, std::memory_order_acq_rel);
     generation_.notify_all();
     for (auto& w : workers_) {
         if (w.joinable()) w.join();
@@ -81,13 +88,8 @@ ThreadPool::~ThreadPool() {
 void ThreadPool::parallel_for(std::size_t count,
                               const std::function<void(std::size_t, std::size_t)>& fn) {
     if (count == 0) return;
-    if (num_threads_ <= 1 || count == 1) {
-        fn(0, count);
-        return;
-    }
-
-    const std::size_t participants = std::min(num_threads_, count);
-    if (participants <= 1) {
+    const std::size_t participants = num_threads_;
+    if (participants <= 1 || count == 1) {
         fn(0, count);
         return;
     }
@@ -95,29 +97,30 @@ void ThreadPool::parallel_for(std::size_t count,
     std::lock_guard<std::mutex> call_lock(call_mutex_);
     current_count_ = count;
     current_static_ = false;
-    // Dynamic work-stealing tile size: ~4 tiles per thread keeps hybrid P-cores/E-cores
-    // balanced and hides page-fault stalls without atomic contention.
+    // Dynamic work-stealing tile size: ~4 tiles per participating core balances
+    // memory/compute latency without excessive atomic fetch_add contention.
     current_tile_ = std::max<std::size_t>(1u, count / (participants * 4u));
     next_item_.store(0, std::memory_order_relaxed);
     current_fn_ = &fn;
     remaining_.store(static_cast<uint32_t>(workers_.size()), std::memory_order_release);
-    generation_.fetch_add(1u, std::memory_order_release);
+
+    // Lock-free event wake via C++20 atomic::notify_all (Linux futex, zero busy-spin).
+    generation_.fetch_add(1u, std::memory_order_acq_rel);
     generation_.notify_all();
 
     // Calling thread steals tiles alongside workers until all items are claimed.
-    const std::size_t tile = current_tile_;
     while (true) {
-        const std::size_t begin = next_item_.fetch_add(tile, std::memory_order_relaxed);
+        const std::size_t begin = next_item_.fetch_add(current_tile_, std::memory_order_relaxed);
         if (begin >= count) break;
-        const std::size_t end = std::min(count, begin + tile);
+        const std::size_t end = std::min(count, begin + current_tile_);
         fn(begin, end);
     }
 
-    // Event-driven wait on completion (zero busy-spin; fast-paths without syscall if already 0).
-    for (uint32_t rem = remaining_.load(std::memory_order_acquire);
-         rem != 0u;
-         rem = remaining_.load(std::memory_order_acquire)) {
+    // Event-driven join: if workers already finished, zero syscalls; otherwise futex-wait (0W).
+    uint32_t rem = remaining_.load(std::memory_order_acquire);
+    while (rem != 0u) {
         remaining_.wait(rem, std::memory_order_acquire);
+        rem = remaining_.load(std::memory_order_acquire);
     }
     current_fn_ = nullptr;
 }
@@ -134,7 +137,7 @@ void ThreadPool::parallel_for_static(std::size_t count,
     current_static_ = true;
     current_fn_ = &fn;
     remaining_.store(static_cast<uint32_t>(workers_.size()), std::memory_order_release);
-    generation_.fetch_add(1u, std::memory_order_release);
+    generation_.fetch_add(1u, std::memory_order_acq_rel);
     generation_.notify_all();
 
     // Thread 0 owns chunk 0.
@@ -142,10 +145,10 @@ void ThreadPool::parallel_for_static(std::size_t count,
     const std::size_t e0 = count / num_threads_;
     if (b0 < e0) fn(b0, e0);
 
-    for (uint32_t rem = remaining_.load(std::memory_order_acquire);
-         rem != 0u;
-         rem = remaining_.load(std::memory_order_acquire)) {
+    uint32_t rem = remaining_.load(std::memory_order_acquire);
+    while (rem != 0u) {
         remaining_.wait(rem, std::memory_order_acquire);
+        rem = remaining_.load(std::memory_order_acquire);
     }
     current_fn_ = nullptr;
 }
@@ -154,8 +157,9 @@ void ThreadPool::worker_loop(std::size_t worker_idx) {
     uint32_t seen_gen = 0u;
     while (true) {
         generation_.wait(seen_gen, std::memory_order_acquire);
+        const uint32_t cur_gen = generation_.load(std::memory_order_acquire);
         if (stop_.load(std::memory_order_acquire)) return;
-        seen_gen = generation_.load(std::memory_order_acquire);
+        seen_gen = cur_gen;
 
         const auto* fn = current_fn_;
         const std::size_t count = current_count_;
@@ -178,6 +182,11 @@ void ThreadPool::worker_loop(std::size_t worker_idx) {
             remaining_.notify_one();
         }
     }
+}
+
+ThreadPool& global_thread_pool() {
+    static ThreadPool pool(0);
+    return pool;
 }
 
 } // namespace si

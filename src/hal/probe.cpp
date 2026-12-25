@@ -146,19 +146,26 @@ Status probe_device(Device& device, const ProbeOptions& options) {
         }
     }
 
-    // 2. FP32 GEMM throughput probe.
+    // 2. GEMM throughput probe (uses F16 weights on GPU/NPU when supported to reflect WMMA/Tensor Core peak).
     if (options.run_compute_probe && (info.supported_ops & OpBit::Gemm) != 0) {
         const uint32_t dim = std::max<uint32_t>(64, options.gemm_probe_dim);
         const std::size_t elems = static_cast<std::size_t>(dim) * dim;
         const std::size_t bytes = elems * sizeof(float);
+        const bool probe_f16_b = (info.kind != DeviceKind::Cpu) && ((info.supported_quants & QuantBit::F16) != 0);
+        const std::size_t b_bytes = probe_f16_b ? (elems * sizeof(uint16_t)) : bytes;
 
         auto a_or = device.allocate(bytes, MemDomain::DeviceLocal);
-        auto b_or = device.allocate(bytes, MemDomain::DeviceLocal);
+        auto b_or = device.allocate(b_bytes, MemDomain::DeviceLocal);
         auto c_or = device.allocate(bytes, MemDomain::DeviceLocal);
         if (a_or && b_or && c_or) {
             std::vector<float> init(elems, 0.01f);
             (void)device.copy_to_device(**a_or, 0, init.data(), bytes);
-            (void)device.copy_to_device(**b_or, 0, init.data(), bytes);
+            if (probe_f16_b) {
+                std::vector<uint16_t> init_f16(elems, 0x211Fu); // ~0.01f in FP16
+                (void)device.copy_to_device(**b_or, 0, init_f16.data(), b_bytes);
+            } else {
+                (void)device.copy_to_device(**b_or, 0, init.data(), bytes);
+            }
 
             GemmParams params{
                 .M = dim,
@@ -168,6 +175,7 @@ Status probe_device(Device& device, const ProbeOptions& options) {
                 .alpha = 1.0f,
                 .beta = 0.0f,
                 .dtype = DType::F32,
+                .b_dtype = probe_f16_b ? DType::F16 : DType::F32,
             };
 
             Status st = device.op_gemm(device.default_stream(), **a_or, **b_or, **c_or, params);

@@ -1,7 +1,6 @@
 #include "runtime/speculative.h"
 
 #include <algorithm>
-#include <chrono>
 #include <future>
 #include <limits>
 
@@ -40,32 +39,22 @@ StatusOr<std::vector<int32_t>> SpeculativeDecoder::generate(
     generated.reserve(max_new_tokens);
     if (max_new_tokens == 0) return generated;
 
-    stats_.prompt_tokens = static_cast<uint32_t>(prompt_tokens.size());
-    const auto t_prefill_start = std::chrono::steady_clock::now();
-
-    // 1. Prefill target and draft models (concurrently when on distinct primary devices!).
-    const bool distinct_devs =
-        (target_.plan().embed_device != nullptr && draft_.plan().embed_device != nullptr &&
-         target_.plan().embed_device != draft_.plan().embed_device);
+    // 1. Prefill both target and draft models (concurrently when on disjoint devices!).
+    const bool disjoint_devs =
+        (target_.plan().embed_device != draft_.plan().embed_device) &&
+        (target_.plan().lm_head_device != draft_.plan().lm_head_device);
     StatusOr<std::vector<float>> t_logits_or = Status::ok();
     StatusOr<std::vector<float>> d_logits_or = Status::ok();
-    if (distinct_devs) {
-        auto fut = std::async(std::launch::async, [&] { return draft_.forward(prompt_tokens, 0); });
+    if (disjoint_devs) {
+        auto d_fut = std::async(std::launch::async, [&] { return draft_.forward(prompt_tokens, 0); });
         t_logits_or = target_.forward(prompt_tokens, 0);
-        d_logits_or = fut.get();
+        d_logits_or = d_fut.get();
     } else {
         t_logits_or = target_.forward(prompt_tokens, 0);
-        d_logits_or = draft_.forward(prompt_tokens, 0);
+        if (t_logits_or) d_logits_or = draft_.forward(prompt_tokens, 0);
     }
     if (!t_logits_or) return t_logits_or.status();
     if (!d_logits_or) return d_logits_or.status();
-
-    const auto t_decode_start = std::chrono::steady_clock::now();
-    stats_.prefill_ms = std::chrono::duration<double, std::milli>(t_decode_start - t_prefill_start).count();
-    auto finish_timing = [&] {
-        stats_.decode_ms = std::chrono::duration<double, std::milli>(
-                               std::chrono::steady_clock::now() - t_decode_start).count();
-    };
 
     int32_t last_tok = argmax_token(*t_logits_or);
     generated.push_back(last_tok);
@@ -88,11 +77,16 @@ StatusOr<std::vector<int32_t>> SpeculativeDecoder::generate(
         int32_t cur = last_tok;
         uint32_t dpos = pos;
         for (uint32_t i = 0; i < k_steps; ++i) {
-            int32_t one[1] = {cur};
-            auto dl = draft_.forward(one, dpos);
-            if (!dl) return dl.status();
+            auto tok_or = draft_.forward_decode_greedy_fast(cur, dpos);
+            if (tok_or) {
+                cur = *tok_or;
+            } else {
+                int32_t one[1] = {cur};
+                auto dl = draft_.forward(one, dpos);
+                if (!dl) return dl.status();
+                cur = argmax_token(*dl);
+            }
             ++dpos;
-            cur = argmax_token(*dl);
             draft_toks.push_back(cur);
             if (cur == eos_id) break;
         }
@@ -106,20 +100,19 @@ StatusOr<std::vector<int32_t>> SpeculativeDecoder::generate(
         verify_in.push_back(last_tok);
         verify_in.insert(verify_in.end(), draft_toks.begin(), draft_toks.end());
 
-        auto batch_or = target_.forward_logits_batch(verify_in, pos);
+        auto batch_or = target_.forward_greedy_batch(verify_in, pos);
         if (!batch_or) return batch_or.status();
-        const auto& target_batch = *batch_or;  // size == actual_k + 1
+        const auto& target_ids = *batch_or;  // size == actual_k + 1
 
         bool mismatch = false;
         for (uint32_t i = 0; i < actual_k; ++i) {
-            const int32_t t_tok = argmax_token(target_batch[i]);
+            const int32_t t_tok = target_ids[i];
             if (t_tok == draft_toks[i]) {
                 generated.push_back(t_tok);
                 ++stats_.draft_accepted;
                 ++stats_.total_generated;
                 if (on_token) on_token(t_tok);
                 if (t_tok == eos_id || generated.size() >= max_new_tokens) {
-                    finish_timing();
                     return generated;
                 }
             } else {
@@ -138,7 +131,7 @@ StatusOr<std::vector<int32_t>> SpeculativeDecoder::generate(
 
         if (!mismatch) {
             // All actual_k draft tokens matched! Emit free bonus token from target_batch[actual_k].
-            const int32_t bonus = argmax_token(target_batch[actual_k]);
+            const int32_t bonus = target_ids[actual_k];
             generated.push_back(bonus);
             ++stats_.bonus_tokens;
             ++stats_.total_generated;
@@ -147,15 +140,17 @@ StatusOr<std::vector<int32_t>> SpeculativeDecoder::generate(
 
             // Advance draft KV by the final accepted draft token so both KV caches align at pos + actual_k + 1.
             if (bonus != eos_id && generated.size() < max_new_tokens) {
-                int32_t last_d[1] = {draft_toks.back()};
-                auto sync_d = draft_.forward(last_d, pos + actual_k);
-                if (!sync_d) return sync_d.status();
+                auto sync_fast = draft_.forward_decode_greedy_fast(draft_toks.back(), pos + actual_k);
+                if (!sync_fast) {
+                    int32_t last_d[1] = {draft_toks.back()};
+                    auto sync_d = draft_.forward(last_d, pos + actual_k);
+                    if (!sync_d) return sync_d.status();
+                }
             }
             pos = pos + actual_k + 1;
         }
     }
 
-    finish_timing();
     return generated;
 }
 

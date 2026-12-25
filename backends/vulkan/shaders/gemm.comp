@@ -1,6 +1,4 @@
 #version 450
-// Register-tiled 64x64x16 FP32 GEMM (4x4 micro-tile per thread, 16x16 workgroup = 256 threads).
-// Cuts global memory traffic and LDS reads by 4x vs naive 16x16 while keeping exact FP32 math.
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) readonly buffer BufA { float A[]; };
@@ -16,98 +14,53 @@ layout(push_constant) uniform Push {
     float beta;
 } pc;
 
-shared float As[64][17];
-shared float Bs[16][65];
+shared float As[16][16];
+shared float Bs[16][16];
 
 void main() {
-    uint lx = gl_LocalInvocationID.x;  // 0..15
-    uint ly = gl_LocalInvocationID.y;  // 0..15
-    uint tid = ly * 16u + lx;          // 0..255
+    uint row = gl_WorkGroupID.y * 16u + gl_LocalInvocationID.y;
+    uint col = gl_WorkGroupID.x * 16u + gl_LocalInvocationID.x;
 
-    uint m_base = gl_WorkGroupID.y * 64u;
-    uint n_base = gl_WorkGroupID.x * 64u;
+    uint ly = gl_LocalInvocationID.y;
+    uint lx = gl_LocalInvocationID.x;
 
-    float acc[4][4];
-    for (uint i = 0u; i < 4u; ++i) {
-        for (uint j = 0u; j < 4u; ++j) {
-            acc[i][j] = 0.0;
-        }
-    }
-
+    float acc = 0.0;
     uint num_tiles = (pc.K + 15u) / 16u;
-    for (uint t = 0u; t < num_tiles; ++t) {
-        uint k_base = t * 16u;
 
-        // Cooperatively load As[64][16] (1024 floats = 4 floats/thread)
-        for (uint e = 0u; e < 4u; ++e) {
-            uint idx = tid + e * 256u;
-            uint r = idx >> 4u;   // 0..63
-            uint c = idx & 15u;   // 0..15
-            uint gr = m_base + r;
-            uint gk = k_base + c;
-            As[r][c] = (gr < pc.M && gk < pc.K) ? A[gr * pc.K + gk] : 0.0;
+    for (uint t = 0u; t < num_tiles; ++t) {
+        uint k_a = t * 16u + lx;
+        if (row < pc.M && k_a < pc.K) {
+            As[ly][lx] = A[row * pc.K + k_a];
+        } else {
+            As[ly][lx] = 0.0;
         }
 
-        // Cooperatively load Bs[16][64] (1024 floats = 4 floats/thread)
-        for (uint e = 0u; e < 4u; ++e) {
-            uint idx = tid + e * 256u;
-            uint r = idx >> 6u;   // 0..15 (K dim)
-            uint c = idx & 63u;   // 0..63 (N dim)
-            uint gk = k_base + r;
-            uint gc = n_base + c;
-            if (gk < pc.K && gc < pc.N) {
-                Bs[r][c] = (pc.trans_b != 0u) ? B[gc * pc.K + gk] : B[gk * pc.N + gc];
+        uint k_b = t * 16u + ly;
+        if (col < pc.N && k_b < pc.K) {
+            if (pc.trans_b != 0u) {
+                Bs[ly][lx] = B[col * pc.K + k_b];
             } else {
-                Bs[r][c] = 0.0;
+                Bs[ly][lx] = B[k_b * pc.N + col];
             }
+        } else {
+            Bs[ly][lx] = 0.0;
         }
 
         barrier();
 
         for (uint k = 0u; k < 16u; ++k) {
-            float a0 = As[ly * 4u + 0u][k];
-            float a1 = As[ly * 4u + 1u][k];
-            float a2 = As[ly * 4u + 2u][k];
-            float a3 = As[ly * 4u + 3u][k];
-
-            float b0 = Bs[k][lx * 4u + 0u];
-            float b1 = Bs[k][lx * 4u + 1u];
-            float b2 = Bs[k][lx * 4u + 2u];
-            float b3 = Bs[k][lx * 4u + 3u];
-
-            acc[0][0] = fma(a0, b0, acc[0][0]);
-            acc[0][1] = fma(a0, b1, acc[0][1]);
-            acc[0][2] = fma(a0, b2, acc[0][2]);
-            acc[0][3] = fma(a0, b3, acc[0][3]);
-
-            acc[1][0] = fma(a1, b0, acc[1][0]);
-            acc[1][1] = fma(a1, b1, acc[1][1]);
-            acc[1][2] = fma(a1, b2, acc[1][2]);
-            acc[1][3] = fma(a1, b3, acc[1][3]);
-
-            acc[2][0] = fma(a2, b0, acc[2][0]);
-            acc[2][1] = fma(a2, b1, acc[2][1]);
-            acc[2][2] = fma(a2, b2, acc[2][2]);
-            acc[2][3] = fma(a2, b3, acc[2][3]);
-
-            acc[3][0] = fma(a3, b0, acc[3][0]);
-            acc[3][1] = fma(a3, b1, acc[3][1]);
-            acc[3][2] = fma(a3, b2, acc[3][2]);
-            acc[3][3] = fma(a3, b3, acc[3][3]);
+            acc = fma(As[ly][k], Bs[k][lx], acc);
         }
 
         barrier();
     }
 
-    for (uint i = 0u; i < 4u; ++i) {
-        uint gr = m_base + ly * 4u + i;
-        if (gr >= pc.M) continue;
-        for (uint j = 0u; j < 4u; ++j) {
-            uint gc = n_base + lx * 4u + j;
-            if (gc >= pc.N) continue;
-            uint oi = gr * pc.N + gc;
-            float val = pc.alpha * acc[i][j];
-            C[oi] = (pc.beta == 0.0) ? val : (val + pc.beta * C[oi]);
+    if (row < pc.M && col < pc.N) {
+        uint out_idx = row * pc.N + col;
+        float val = pc.alpha * acc;
+        if (pc.beta != 0.0) {
+            val += pc.beta * C[out_idx];
         }
+        C[out_idx] = val;
     }
 }

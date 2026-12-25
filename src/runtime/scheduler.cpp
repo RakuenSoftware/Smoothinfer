@@ -613,11 +613,20 @@ StatusOr<GenerationResult> FleetScheduler::execute_generation(ModelSlot& slot,
     res.stop_reason = "length";
 
     uint32_t pos = static_cast<uint32_t>(prompt_ids.size());
+    const bool can_greedy_fast =
+        !grammar &&
+        req.sampler.temperature <= 0.0f &&
+        cfg.final_logit_softcapping <= 0.0f;
+    bool has_fast_tok = false;
+    int32_t fast_tok = -1;
 
     for (uint32_t step = 0; step < max_toks; ++step) {
-        const int32_t next_tok = grammar
-                                     ? sampler.sample(cur_logits, grammar, cfg.eos_token_id)
-                                     : sampler.sample(cur_logits);
+        const int32_t next_tok = has_fast_tok
+                                     ? fast_tok
+                                     : (grammar
+                                            ? sampler.sample(cur_logits, grammar, cfg.eos_token_id)
+                                            : sampler.sample(cur_logits));
+        has_fast_tok = false;
         if (next_tok == cfg.eos_token_id) {
             res.stop_reason = "stop";
             break;
@@ -657,6 +666,16 @@ StatusOr<GenerationResult> FleetScheduler::execute_generation(ModelSlot& slot,
         if (step + 1 >= max_toks) {
             res.stop_reason = "length";
             break;
+        }
+
+        if (can_greedy_fast) {
+            auto fast_or = model.forward_decode_greedy_fast(next_tok, pos);
+            if (fast_or) {
+                fast_tok = *fast_or;
+                has_fast_tok = true;
+                ++pos;
+                continue;
+            }
         }
 
         auto logits_or = model.forward_decode_step(next_tok, pos);

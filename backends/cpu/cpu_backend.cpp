@@ -204,12 +204,54 @@ public:
         return Status::ok();
     }
 
+    Status op_fused_gate_up_silu(Stream&, const Buffer& x,
+                                 const Buffer& w_gate, const Buffer& w_up, Buffer& act,
+                                 uint32_t M, uint32_t FF, uint32_t H,
+                                 DType gate_dt, DType up_dt, bool gelu) override {
+        if (cpu::gemm_fused_gate_up_silu_f32(pool_, features_,
+                                             static_cast<const float*>(x.host_ptr()),
+                                             w_gate.host_ptr(), w_up.host_ptr(),
+                                             static_cast<float*>(act.host_ptr()),
+                                             M, FF, H, gate_dt, up_dt, gelu)) {
+            return Status::ok();
+        }
+        return Status::unimplemented("cpu op_fused_gate_up_silu: fallback");
+    }
+
+    Status op_fused_qkv(Stream&, const Buffer& x,
+                        const Buffer& wq, const Buffer& wk, const Buffer& wv,
+                        Buffer& q, Buffer& k, Buffer& v,
+                        uint32_t M, uint32_t Q_dim, uint32_t KV_dim, uint32_t H,
+                        DType q_dt, DType k_dt, DType v_dt) override {
+        if (cpu::gemm_fused_qkv_f32(pool_, features_,
+                                    static_cast<const float*>(x.host_ptr()),
+                                    wq.host_ptr(), wk.host_ptr(), wv.host_ptr(),
+                                    static_cast<float*>(q.host_ptr()),
+                                    static_cast<float*>(k.host_ptr()),
+                                    static_cast<float*>(v.host_ptr()),
+                                    M, Q_dim, KV_dim, H, q_dt, k_dt, v_dt)) {
+            return Status::ok();
+        }
+        return Status::unimplemented("cpu op_fused_qkv: fallback");
+    }
+
     Status op_rmsnorm(Stream&, const Buffer& x, const Buffer& w, Buffer& y,
                       const RmsNormParams& p) override {
         cpu::rmsnorm_f32(pool_, features_.simd,
                          static_cast<const float*>(x.host_ptr()),
                          static_cast<const float*>(w.host_ptr()),
                          static_cast<float*>(y.host_ptr()), p);
+        return Status::ok();
+    }
+
+    Status op_add_rmsnorm(Stream&, const Buffer& a, const Buffer& b, const Buffer& w,
+                          Buffer& h_out, Buffer& y, const RmsNormParams& p) override {
+        cpu::add_rmsnorm_f32(pool_, features_.simd,
+                             static_cast<const float*>(a.host_ptr()),
+                             static_cast<const float*>(b.host_ptr()),
+                             static_cast<const float*>(w.host_ptr()),
+                             static_cast<float*>(h_out.host_ptr()),
+                             static_cast<float*>(y.host_ptr()), p);
         return Status::ok();
     }
 

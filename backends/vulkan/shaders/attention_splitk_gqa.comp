@@ -1,0 +1,188 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// GQA-Grouped Zero-Barrier Wave32 Split-K FlashDecoding Stage 1 (seq_q == 1, head_dim <= 128):
+// - 1 Wave32 handles ALL GQA query heads sharing one KV head (kv_h) simultaneously in registers!
+// - Reads K and V cache from DRAM EXACTLY ONCE per KV head instead of GQA times
+//   (4x less KV DRAM bandwidth on Qwen3-8B / Llama-3-8B, 2x less on Qwen3-1.7B!).
+// - ZERO shared memory, ZERO barriers (hardware subgroupAdd per head).
+// - Grid: (n_kv_heads, num_splits, 1), local_size = (32, 1, 1).
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint GQA = 4u;
+
+layout(set = 0, binding = 0) readonly buffer BufQ { float Q[]; };
+layout(set = 0, binding = 1) readonly buffer BufK { uint K[]; };
+layout(set = 0, binding = 2) readonly buffer BufV { uint V[]; };
+layout(set = 0, binding = 3) writeonly buffer BufPartialO { float PartialO[]; };
+layout(set = 0, binding = 4) writeonly buffer BufPartialML { float PartialML[]; };
+
+layout(push_constant) uniform Push {
+    uint min_kv;
+    uint max_kv;
+    uint n_heads;
+    uint n_kv_heads;
+    uint head_dim;
+    uint num_splits;
+    float scale;
+    float logit_softcap;
+    uint kv_dtype;
+} pc;
+
+float fp8_e4m3_pos_to_f32(uint u) {
+    uint v = u & 0x7Fu;
+    uint e = (v >> 3u) & 0xFu;
+    uint m = v & 7u;
+    if (e == 0u) return float(m) * (1.0 / 512.0);
+    return uintBitsToFloat(((e + 120u) << 23u) | (m << 20u));
+}
+
+float fp4_e2m1_to_f32(uint nib) {
+    uint mag = nib & 7u;
+    float v;
+    if      (mag == 0u) v = 0.0;
+    else if (mag == 1u) v = 0.5;
+    else if (mag == 2u) v = 1.0;
+    else if (mag == 3u) v = 1.5;
+    else if (mag == 4u) v = 2.0;
+    else if (mag == 5u) v = 3.0;
+    else if (mag == 6u) v = 4.0;
+    else                v = 6.0;
+    return ((nib & 8u) != 0u) ? -v : v;
+}
+
+uint kv_head_words(uint dt, uint hd) {
+    if (dt == 0u) return hd;
+    if (dt == 1u) return hd >> 1u;
+    if (dt == 2u) return 1u + ((hd + 3u) >> 2u);
+    uint lo_w = (((hd + 1u) >> 1u) + 3u) >> 2u;
+    if (dt == 3u) return 1u + lo_w;
+    if (dt == 5u) {
+        uint sc_w = (((hd + 15u) >> 4u) + 3u) >> 2u;
+        return 1u + sc_w + lo_w;
+    }
+    uint hi_w = (((hd + 3u) >> 2u) + 3u) >> 2u;
+    return 1u + lo_w + hi_w;
+}
+
+float load_k_elem(uint base_w, uint d, float sc) {
+    if (pc.kv_dtype == 0u) return uintBitsToFloat(K[base_w + d]);
+    if (pc.kv_dtype == 1u) {
+        vec2 h2 = unpackHalf2x16(K[base_w + (d >> 1u)]);
+        return ((d & 1u) == 0u) ? h2.x : h2.y;
+    }
+    if (pc.kv_dtype == 2u) {
+        int q = bitfieldExtract(int(K[base_w + 1u + (d >> 2u)]), int((d & 3u) * 8u), 8);
+        return float(q) * sc;
+    }
+    uint blk  = d >> 4u;
+    uint sc_w = (((pc.head_dim + 15u) >> 4u) + 3u) >> 2u;
+    uint fp8  = (K[base_w + 1u + (blk >> 2u)] >> ((blk & 3u) * 8u)) & 0xFFu;
+    uint nib  = (K[base_w + 1u + sc_w + (d >> 3u)] >> ((d & 7u) * 4u)) & 0x0Fu;
+    return fp4_e2m1_to_f32(nib) * (sc * fp8_e4m3_pos_to_f32(fp8));
+}
+
+float load_v_elem(uint base_w, uint d, float sc) {
+    if (pc.kv_dtype == 0u) return uintBitsToFloat(V[base_w + d]);
+    if (pc.kv_dtype == 1u) {
+        vec2 h2 = unpackHalf2x16(V[base_w + (d >> 1u)]);
+        return ((d & 1u) == 0u) ? h2.x : h2.y;
+    }
+    if (pc.kv_dtype == 2u) {
+        int q = bitfieldExtract(int(V[base_w + 1u + (d >> 2u)]), int((d & 3u) * 8u), 8);
+        return float(q) * sc;
+    }
+    uint blk  = d >> 4u;
+    uint sc_w = (((pc.head_dim + 15u) >> 4u) + 3u) >> 2u;
+    uint fp8  = (V[base_w + 1u + (blk >> 2u)] >> ((blk & 3u) * 8u)) & 0xFFu;
+    uint nib  = (V[base_w + 1u + sc_w + (d >> 3u)] >> ((d & 7u) * 4u)) & 0x0Fu;
+    return fp4_e2m1_to_f32(nib) * (sc * fp8_e4m3_pos_to_f32(fp8));
+}
+
+void main() {
+    uint kv_h = gl_WorkGroupID.x;
+    uint sp   = gl_WorkGroupID.y;
+    if (kv_h >= pc.n_kv_heads || sp >= pc.num_splits) return;
+
+    uint tid = gl_LocalInvocationID.x;
+    uint h0  = kv_h * GQA;
+
+    uint span    = (pc.max_kv > pc.min_kv) ? (pc.max_kv - pc.min_kv) : 0u;
+    uint chunk   = (span + pc.num_splits - 1u) / pc.num_splits;
+    uint k_start = pc.min_kv + sp * chunk;
+    uint k_end   = min(pc.max_kv, k_start + chunk);
+
+    uint n_steps = (pc.head_dim + 31u) >> 5u; // <= 4 for head_dim <= 128
+    float q_reg[GQA][4];
+    float o_acc[GQA][4];
+    float m_run[GQA];
+    float l_run[GQA];
+
+    for (uint g = 0u; g < GQA; ++g) {
+        uint q_base = (h0 + g) * pc.head_dim;
+        m_run[g] = -3.402823466e+38;
+        l_run[g] = 0.0;
+        for (uint s = 0u; s < 4u; ++s) {
+            uint d = tid + s * 32u;
+            q_reg[g][s] = (d < pc.head_dim) ? Q[q_base + d] : 0.0;
+            o_acc[g][s] = 0.0;
+        }
+    }
+
+    uint h_words = kv_head_words(pc.kv_dtype, pc.head_dim);
+
+    for (uint tk = k_start; tk < k_end; ++tk) {
+        uint kv_base_w = (tk * pc.n_kv_heads + kv_h) * h_words;
+
+        // 1. Load K ONCE for all GQA query heads!
+        float k_sc = (pc.kv_dtype >= 2u) ? uintBitsToFloat(K[kv_base_w]) : 1.0;
+        float kv[4];
+        for (uint s = 0u; s < 4u; ++s) {
+            uint d = tid + s * 32u;
+            kv[s] = (d < pc.head_dim) ? load_k_elem(kv_base_w, d, k_sc) : 0.0;
+        }
+
+        // 2. Load V ONCE for all GQA query heads!
+        float v_sc = (pc.kv_dtype >= 2u) ? uintBitsToFloat(V[kv_base_w]) : 1.0;
+        float vv[4];
+        for (uint s = 0u; s < 4u; ++s) {
+            uint d = tid + s * 32u;
+            vv[s] = (d < pc.head_dim) ? load_v_elem(kv_base_w, d, v_sc) : 0.0;
+        }
+
+        // 3. Update all GQA heads in registers with ZERO extra DRAM loads!
+        for (uint g = 0u; g < GQA; ++g) {
+            float partial = fma(q_reg[g][0], kv[0],
+                            fma(q_reg[g][1], kv[1],
+                            fma(q_reg[g][2], kv[2],
+                                q_reg[g][3] * kv[3])));
+            float score = subgroupAdd(partial) * pc.scale;
+            if (pc.logit_softcap > 0.0) {
+                score = pc.logit_softcap * tanh(score / pc.logit_softcap);
+            }
+            float m_new = max(m_run[g], score);
+            float alpha = exp(m_run[g] - m_new);
+            float p     = exp(score - m_new);
+            l_run[g] = fma(l_run[g], alpha, p);
+            m_run[g] = m_new;
+            for (uint s = 0u; s < 4u; ++s) {
+                o_acc[g][s] = fma(o_acc[g][s], alpha, p * vv[s]);
+            }
+        }
+    }
+
+    for (uint g = 0u; g < GQA; ++g) {
+        uint slot = (h0 + g) * pc.num_splits + sp;
+        if (tid == 0u) {
+            PartialML[slot * 2u + 0u] = m_run[g];
+            PartialML[slot * 2u + 1u] = l_run[g];
+        }
+        uint po_base = slot * pc.head_dim;
+        for (uint s = 0u; s < n_steps; ++s) {
+            uint d = tid + s * 32u;
+            if (d < pc.head_dim) {
+                PartialO[po_base + d] = o_acc[g][s];
+            }
+        }
+    }
+}

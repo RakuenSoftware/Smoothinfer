@@ -12,6 +12,7 @@
 #include "arch/transformer.h"
 #include "comm/transfer.h"
 #include "core/log.h"
+#include "core/timer.h"
 #include "hal/probe.h"
 #include "hal/registry.h"
 #include "model/model_config.h"
@@ -104,7 +105,7 @@ void print_usage() {
         << "  --prefill-devices <l> Disaggregated prefill device list (requires --decode-devices)\n"
         << "  --decode-devices <l>  Disaggregated decode device list (requires --prefill-devices)\n"
         << "  --max-batch-size <N>  Continuous batching max concurrent slots (default: 4)\n"
-        << "  --prefill-chunk <N>   Continuous batching prefill chunk size (default: 128)\n"
+        << "  --prefill-chunk <N>   Continuous batching prefill chunk size (default: 512)\n"
         << "  --split <ratios>      Comma-separated split ratios (e.g. 0.6,0.4)\n"
         << "  --tp                  Use Weighted Heterogeneous Tensor Parallelism (Hetero-TP)\n"
         << "  --auto-parallel       Auto-select Hetero-TP vs Asymmetric PP via live all-reduce probe\n"
@@ -292,7 +293,7 @@ int main(int argc, char** argv) {
     std::string unix_socket_path;
     uint32_t max_kv_slots = 12;
     uint32_t max_batch_size = 1;
-    uint32_t prefill_chunk = 128;
+    uint32_t prefill_chunk = 512;
     std::string inspect_path;
     std::string model_path;
     std::string model_alias;
@@ -866,6 +867,7 @@ int main(int argc, char** argv) {
             return 1;
         }
         si::SpeculativeDecoder spec(model, **draft_or, draft_k);
+        si::Timer spec_timer;
         auto gen_or = spec.generate(prompt_ids, max_tokens, [&](int32_t tok) {
             if (tok != mc.eos_token_id) {
                 std::cout << model.tokenizer().decode_token(tok) << std::flush;
@@ -876,12 +878,12 @@ int main(int argc, char** argv) {
             std::cerr << "Speculative generation failed: " << gen_or.status().to_string() << "\n";
             return 1;
         }
+        const double spec_s = spec_timer.elapsed_ms() / 1000.0;
         const auto& ss = spec.stats();
-        const double sp_pp = ss.prefill_ms > 0.0 ? (ss.prompt_tokens * 1000.0 / ss.prefill_ms) : 0.0;
-        const double sp_tg = ss.decode_ms > 0.0 ? (ss.total_generated * 1000.0 / ss.decode_ms) : 0.0;
-        std::cerr << "\n[speculative] prompt=" << ss.prompt_tokens << " tok (" << std::fixed
-                  << std::setprecision(1) << sp_pp << " tok/s), generated=" << ss.total_generated
-                  << " tok (" << sp_tg << " tok/s), rounds=" << ss.verify_rounds
+        const double spec_tps = spec_s > 0.0 ? (static_cast<double>(ss.total_generated) / spec_s) : 0.0;
+        std::cerr << "\n[speculative] generated=" << ss.total_generated
+                  << " (" << std::fixed << std::setprecision(1) << spec_tps << " tok/s)"
+                  << " rounds=" << ss.verify_rounds
                   << " accepted=" << ss.draft_accepted << "/" << ss.draft_proposed
                   << " (" << (ss.acceptance_rate() * 100.0)
                   << "%) bonus=" << ss.bonus_tokens << "\n";

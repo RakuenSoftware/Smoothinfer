@@ -1,23 +1,32 @@
 set(SI_VK_SHADERS
   add
+  add_rmsnorm
+  argmax
+  f32_to_f16
   silu_mul
+  silu_mul_f16
   rmsnorm
   softmax
   rope
   gemm
   gemm_quant
+  gemm_quant_q8_0
+  gemm_quant_q4_k
+  gemm_quant_q6_k
+  gemm_quant_gate_up_silu_q4_k
+  gemm_quant_gate_up_silu_q8_0
+  gemm_quant_wmma_m16
+  gemm_quant_wmma
   attention
   attention_prefill
+  attention_prefill_wmma
   attention_splitk
+  attention_splitk_gqa
   attention_reduce
   kv_store
   qk_norm_rope
   embedding
   scale_bias_add
-)
-
-set(SI_VK_SHADERS_13
-  gemm_quant_wmma
 )
 
 set(SI_VK_GEN_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated")
@@ -31,37 +40,9 @@ foreach(SHADER ${SI_VK_SHADERS})
 
   add_custom_command(
     OUTPUT "${OUT_SPV}"
-    COMMAND "${GLSLC_EXECUTABLE}" -O --target-env=vulkan1.2 "${SRC_COMP}" -o "${OUT_SPV}"
-    DEPENDS "${SRC_COMP}"
-    COMMENT "Compiling Vulkan shader ${SHADER}.comp -> ${SHADER}.spv"
-    VERBATIM
-  )
-
-  add_custom_command(
-    OUTPUT "${OUT_HPP}"
-    COMMAND "${CMAKE_COMMAND}"
-            "-DINPUT_SPV=${OUT_SPV}"
-            "-DOUTPUT_HPP=${OUT_HPP}"
-            "-DSYMBOL_NAME=${SHADER}_spv"
-            -P "${CMAKE_SOURCE_DIR}/cmake/EmbedSpirv.cmake"
-    DEPENDS "${OUT_SPV}" "${CMAKE_SOURCE_DIR}/cmake/EmbedSpirv.cmake"
-    COMMENT "Embedding SPIR-V header ${SHADER}_spv.hpp"
-    VERBATIM
-  )
-
-  list(APPEND SI_VK_GENERATED_HEADERS "${OUT_HPP}")
-endforeach()
-
-foreach(SHADER ${SI_VK_SHADERS_13})
-  set(SRC_COMP "${CMAKE_CURRENT_SOURCE_DIR}/shaders/${SHADER}.comp")
-  set(OUT_SPV  "${SI_VK_GEN_DIR}/${SHADER}.spv")
-  set(OUT_HPP  "${SI_VK_GEN_DIR}/${SHADER}_spv.hpp")
-
-  add_custom_command(
-    OUTPUT "${OUT_SPV}"
     COMMAND "${GLSLC_EXECUTABLE}" -O --target-env=vulkan1.3 "${SRC_COMP}" -o "${OUT_SPV}"
     DEPENDS "${SRC_COMP}"
-    COMMENT "Compiling Vulkan 1.3 shader ${SHADER}.comp -> ${SHADER}.spv"
+    COMMENT "Compiling Vulkan shader ${SHADER}.comp -> ${SHADER}.spv"
     VERBATIM
   )
 

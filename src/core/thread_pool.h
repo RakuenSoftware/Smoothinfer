@@ -18,6 +18,10 @@ public:
     ThreadPool(const ThreadPool&) = delete;
     ThreadPool& operator=(const ThreadPool&) = delete;
 
+    // Detects physical CPU cores (avoiding SMT contention on AVX-512/VNNI pipelines),
+    // overridable via SI_CPU_THREADS.
+    static std::size_t physical_core_count() noexcept;
+
     std::size_t num_threads() const noexcept { return num_threads_; }
     // Retained for ABI/caller compatibility; pool uses lock-free event waits (no busy-spin).
     void set_active_spin(bool on) noexcept;
@@ -34,11 +38,12 @@ private:
     std::vector<std::thread> workers_;
 
     std::mutex call_mutex_;
+    // Cache-line isolated lock-free event-driven state (C++20 std::atomic::wait -> Linux futex,
+    // zero busy-spin so idle CPU threads draw 0W and preserve shared APU power budget).
     alignas(64) std::atomic<uint32_t> generation_{0};
-    std::atomic<bool> stop_{false};
-
     alignas(64) std::atomic<uint32_t> remaining_{0};
     alignas(64) std::atomic<std::size_t> next_item_{0};
+    alignas(64) std::atomic<bool> stop_{false};
 
     std::size_t current_count_ = 0;
     std::size_t current_tile_ = 1;

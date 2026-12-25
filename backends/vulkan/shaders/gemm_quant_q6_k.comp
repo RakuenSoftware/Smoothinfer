@@ -1,0 +1,149 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Specialized Wave32 Q6_K decode GEMV (210 bytes per 256 elems):
+// - Zero-divergence branchless sliding aligned uint32 loads (eliminates 50% Wave32 serialization!).
+// - Unrolled s0 (w=0..3) and s1 (w=4..7) halves (zero inner-loop branches).
+// - 2 output columns per Wave32 (8 cols/WG) reusing vec4 activation loads.
+// - Zero shared memory, zero workgroup barriers (uses hardware subgroupAdd).
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer BufA { vec4 A4[]; };
+layout(set = 0, binding = 1) readonly buffer BufB { uint B[]; };
+layout(set = 0, binding = 2) buffer BufC { float C[]; };
+
+layout(push_constant) uniform Push {
+    uint M;
+    uint N;
+    uint K;
+    uint b_dtype;
+    float alpha;
+    float beta;
+} pc;
+
+float dot_q6_4(vec4 xv, uint ql4, uint qh4, uint lo_sh, uint qh_sh) {
+    uint lo4 = (ql4 >> lo_sh) & 0x0F0F0F0Fu;
+    uint hi4 = ((qh4 >> qh_sh) & 0x03030303u) << 4u;
+    uint q6  = lo4 | hi4;
+    return fma(xv.x, float(int(q6 & 0xFFu) - 32),
+           fma(xv.y, float(int((q6 >>  8u) & 0xFFu) - 32),
+           fma(xv.z, float(int((q6 >> 16u) & 0xFFu) - 32),
+               xv.w * float(int((q6 >> 24u) & 0xFFu) - 32))));
+}
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint ly   = gl_LocalInvocationID.y;
+    uint row  = gl_WorkGroupID.y;
+    if (row >= pc.M) return;
+
+    uint col0 = (gl_WorkGroupID.x * 4u + ly) * 2u;
+    if (col0 >= pc.N) return;
+    bool has1 = (col0 + 1u < pc.N);
+
+    uint n_units   = pc.K >> 5u;
+    uint nb        = pc.K >> 8u;
+    uint row_bytes = nb * 210u;
+    uint base0     = col0 * row_bytes;
+    uint base1     = has1 ? (base0 + row_bytes) : base0;
+    uint a4_row    = (row * pc.K) >> 2u;
+
+    float acc0 = 0.0;
+    float acc1 = 0.0;
+
+    for (uint unit = lane; unit < n_units; unit += 32u) {
+        uint blk   = unit >> 3u;
+        uint u     = unit & 7u;
+        uint n     = u >> 2u;
+        uint t     = u & 3u;
+        uint lo_sh = (t >= 2u) ? 4u : 0u;
+        uint qh_sh = t * 2u;
+        uint ql_off = n * 64u + (t & 1u) * 32u;
+        uint qh_off = 128u + n * 32u;
+        uint sc_off = 192u + n * 8u + t * 2u;
+
+        uint bo0 = base0 + blk * 210u;
+        uint bo1 = base1 + blk * 210u;
+        bool u0  = (bo0 & 2u) != 0u;
+        bool u1  = (bo1 & 2u) != 0u;
+
+        // Read d (2-byte aligned) and 2 consecutive int8 scales (2-byte aligned!) in 1 word each!
+        uint dw0 = B[(bo0 + 208u) >> 2u];
+        uint dw1 = B[(bo1 + 208u) >> 2u];
+        float d_a = u0 ? unpackHalf2x16(dw0).y : unpackHalf2x16(dw0).x;
+        float d_b = u1 ? unpackHalf2x16(dw1).y : unpackHalf2x16(dw1).x;
+
+        uint sw0 = B[(bo0 + sc_off) >> 2u] >> (((bo0 + sc_off) & 2u) * 8u);
+        uint sw1 = B[(bo1 + sc_off) >> 2u] >> (((bo1 + sc_off) & 2u) * 8u);
+        float d0_a = d_a * float(bitfieldExtract(int(sw0), 0, 8));
+        float d1_a = d_a * float(bitfieldExtract(int(sw0), 8, 8));
+        float d0_b = d_b * float(bitfieldExtract(int(sw1), 0, 8));
+        float d1_b = d_b * float(bitfieldExtract(int(sw1), 8, 8));
+
+        // Note: ql_off <= 96 and qh_off <= 160, while block is 210 bytes, so +8 words is ALWAYS in-bounds!
+        uint ql0_wi = (bo0 + ql_off) >> 2u;
+        uint qh0_wi = (bo0 + qh_off) >> 2u;
+        uint ql1_wi = (bo1 + ql_off) >> 2u;
+        uint qh1_wi = (bo1 + qh_off) >> 2u;
+
+        uint ql0_c = B[ql0_wi];
+        uint qh0_c = B[qh0_wi];
+        uint ql1_c = B[ql1_wi];
+        uint qh1_c = B[qh1_wi];
+
+        uint a4b = a4_row + (unit << 3u);
+        float s0_a = 0.0, s1_a = 0.0;
+        float s0_b = 0.0, s1_b = 0.0;
+
+        // First 16 elements (w = 0..3) -> scale d0
+        for (uint w = 0u; w < 4u; ++w) {
+            vec4 xv = A4[a4b + w];
+            uint nql0 = B[ql0_wi + w + 1u];
+            uint nqh0 = B[qh0_wi + w + 1u];
+            uint nql1 = B[ql1_wi + w + 1u];
+            uint nqh1 = B[qh1_wi + w + 1u];
+            uint ql0 = u0 ? ((ql0_c >> 16u) | (nql0 << 16u)) : ql0_c;
+            uint qh0 = u0 ? ((qh0_c >> 16u) | (nqh0 << 16u)) : qh0_c;
+            uint ql1 = u1 ? ((ql1_c >> 16u) | (nql1 << 16u)) : ql1_c;
+            uint qh1 = u1 ? ((qh1_c >> 16u) | (nqh1 << 16u)) : qh1_c;
+            ql0_c = nql0; qh0_c = nqh0;
+            ql1_c = nql1; qh1_c = nqh1;
+            s0_a += dot_q6_4(xv, ql0, qh0, lo_sh, qh_sh);
+            s0_b += dot_q6_4(xv, ql1, qh1, lo_sh, qh_sh);
+        }
+
+        // Second 16 elements (w = 4..7) -> scale d1
+        for (uint w = 4u; w < 8u; ++w) {
+            vec4 xv = A4[a4b + w];
+            uint nql0 = B[ql0_wi + w + 1u];
+            uint nqh0 = B[qh0_wi + w + 1u];
+            uint nql1 = B[ql1_wi + w + 1u];
+            uint nqh1 = B[qh1_wi + w + 1u];
+            uint ql0 = u0 ? ((ql0_c >> 16u) | (nql0 << 16u)) : ql0_c;
+            uint qh0 = u0 ? ((qh0_c >> 16u) | (nqh0 << 16u)) : qh0_c;
+            uint ql1 = u1 ? ((ql1_c >> 16u) | (nql1 << 16u)) : ql1_c;
+            uint qh1 = u1 ? ((qh1_c >> 16u) | (nqh1 << 16u)) : qh1_c;
+            ql0_c = nql0; qh0_c = nqh0;
+            ql1_c = nql1; qh1_c = nqh1;
+            s1_a += dot_q6_4(xv, ql0, qh0, lo_sh, qh_sh);
+            s1_b += dot_q6_4(xv, ql1, qh1, lo_sh, qh_sh);
+        }
+
+        acc0 = fma(s0_a, d0_a, fma(s1_a, d1_a, acc0));
+        acc1 = fma(s0_b, d0_b, fma(s1_b, d1_b, acc1));
+    }
+
+    float sum0 = subgroupAdd(acc0);
+    float sum1 = subgroupAdd(acc1);
+
+    if (lane == 0u) {
+        uint idx0 = row * pc.N + col0;
+        float r0 = pc.alpha * sum0;
+        C[idx0] = (pc.beta == 0.0) ? r0 : fma(pc.beta, C[idx0], r0);
+        if (has1) {
+            uint idx1 = idx0 + 1u;
+            float r1 = pc.alpha * sum1;
+            C[idx1] = (pc.beta == 0.0) ? r1 : fma(pc.beta, C[idx1], r1);
+        }
+    }
+}
