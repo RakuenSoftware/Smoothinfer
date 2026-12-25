@@ -26,8 +26,29 @@ namespace {
 }
 
 StatusOr<WeightBuf> mtp_upload_raw(Device& dev, DType dt, const void* data,
-                                   uint64_t rows, uint64_t cols, bool force_f32) {
+                                   uint64_t rows, uint64_t cols, bool force_f32,
+                                   bool quantize_bf16_q8_0 = false) {
     WeightBuf wb;
+    if (!force_f32 && quantize_bf16_q8_0 && dt == DType::BF16 &&
+        rows > 0 && cols >= 32u && (cols & 31u) == 0u &&
+        (dev.info().supported_quants & QuantBit::Q8_0) != 0) {
+        const std::size_t dst_rb = dtype_nbytes(DType::Q8_0, static_cast<std::size_t>(cols));
+        const std::size_t dst_bytes = static_cast<std::size_t>(rows) * dst_rb;
+        std::vector<uint8_t> q8(dst_bytes);
+        const auto* src16 = static_cast<const uint16_t*>(data);
+        for (uint64_t r = 0; r < rows; ++r) {
+            quantize_bf16_row_to_q8_0(src16 + static_cast<std::size_t>(r) * static_cast<std::size_t>(cols),
+                                      q8.data() + static_cast<std::size_t>(r) * dst_rb,
+                                      static_cast<uint32_t>(cols));
+        }
+        auto b = dev.allocate(dst_bytes, MemDomain::DeviceLocal);
+        if (!b) return b.status();
+        Status st = dev.copy_to_device(**b, 0, q8.data(), dst_bytes);
+        if (!st) return st;
+        wb.dtype = DType::Q8_0;
+        wb.buf = std::move(*b);
+        return wb;
+    }
     const std::size_t src_rb = dtype_nbytes(dt, cols);
     if (force_f32 && dt != DType::F32) {
         wb.dtype = DType::F32;
@@ -56,7 +77,8 @@ StatusOr<WeightBuf> mtp_upload_raw(Device& dev, DType dt, const void* data,
     return wb;
 }
 
-StatusOr<WeightBuf> mtp_upload_tensor(Device& dev, const WeightTensor& wt, bool force_f32) {
+StatusOr<WeightBuf> mtp_upload_tensor(Device& dev, const WeightTensor& wt, bool force_f32,
+                                      bool quantize_bf16_q8_0 = false) {
     uint64_t rows = 1, cols = 1;
     if (wt.shape.size() == 1) {
         cols = static_cast<uint64_t>(wt.shape[0]);
@@ -64,19 +86,21 @@ StatusOr<WeightBuf> mtp_upload_tensor(Device& dev, const WeightTensor& wt, bool 
         cols = static_cast<uint64_t>(wt.shape.back());
         for (std::size_t i = 0; i + 1 < wt.shape.size(); ++i) rows *= static_cast<uint64_t>(wt.shape[i]);
     }
-    return mtp_upload_raw(dev, wt.dtype, wt.data, rows, cols, force_f32);
+    return mtp_upload_raw(dev, wt.dtype, wt.data, rows, cols, force_f32, quantize_bf16_q8_0);
 }
 
 StatusOr<WeightBuf> mtp_upload_row_slice(Device& dev, const WeightTensor& wt,
-                                         uint64_t row_start, uint64_t row_count, bool force_f32) {
+                                         uint64_t row_start, uint64_t row_count, bool force_f32,
+                                         bool quantize_bf16_q8_0 = false) {
     const uint64_t cols = wt.shape.empty() ? 0 : static_cast<uint64_t>(wt.shape.back());
     const std::size_t rb = dtype_nbytes(wt.dtype, cols);
     const auto* src = static_cast<const uint8_t*>(wt.data) + static_cast<std::size_t>(row_start) * rb;
-    return mtp_upload_raw(dev, wt.dtype, src, row_count, cols, force_f32);
+    return mtp_upload_raw(dev, wt.dtype, src, row_count, cols, force_f32, quantize_bf16_q8_0);
 }
 
 StatusOr<WeightBuf> mtp_upload_col_slice(Device& dev, const WeightTensor& wt,
-                                         uint64_t col_start, uint64_t col_count) {
+                                         uint64_t col_start, uint64_t col_count,
+                                         bool quantize_bf16_q8_0 = false) {
     const uint64_t total_cols = static_cast<uint64_t>(wt.shape.back());
     uint64_t rows = 1;
     for (std::size_t i = 0; i + 1 < wt.shape.size(); ++i) rows *= static_cast<uint64_t>(wt.shape[i]);
@@ -94,7 +118,7 @@ StatusOr<WeightBuf> mtp_upload_col_slice(Device& dev, const WeightTensor& wt,
         std::memcpy(packed.data() + static_cast<std::size_t>(r) * dst_rb,
                     src + static_cast<std::size_t>(r) * src_rb + col_off, dst_rb);
     }
-    return mtp_upload_raw(dev, wt.dtype, packed.data(), rows, col_count, false);
+    return mtp_upload_raw(dev, wt.dtype, packed.data(), rows, col_count, false, quantize_bf16_q8_0);
 }
 
 StatusOr<WeightBuf> mtp_upload_stacked_exps_ff(Device& dev, const WeightTensor& wt,
@@ -145,11 +169,12 @@ StatusOr<WeightBuf> mtp_upload_stacked_exps_ff(Device& dev, const WeightTensor& 
 // Helper: upload a gated-Q (interleaved [Q_h, G_h] per head) or plain Q tensor sliced across Q heads.
 StatusOr<WeightBuf> mtp_upload_q_heads(Device& dev, const WeightTensor& wt,
                                        uint32_t head_start, uint32_t head_count,
-                                       uint32_t head_dim, bool has_gate) {
+                                       uint32_t head_dim, bool has_gate,
+                                       bool quantize_bf16_q8_0 = false) {
     const uint64_t rows_per_head = has_gate ? (2u * head_dim) : head_dim;
     return mtp_upload_row_slice(dev, wt,
                                 static_cast<uint64_t>(head_start) * rows_per_head,
-                                static_cast<uint64_t>(head_count) * rows_per_head, false);
+                                static_cast<uint64_t>(head_count) * rows_per_head, false, quantize_bf16_q8_0);
 }
 
 } // namespace
@@ -489,10 +514,13 @@ Status TransformerModel::load_mtp_nemochonk_tp2(const ModelArchive& ar) {
     const uint32_t sf_starts[2] = {sh0.shexp_ffn_start, sh1.shexp_ffn_start};
     const uint32_t sf_counts[2] = {sh0.shexp_ffn_count, sh1.shexp_ffn_count};
 
+    const bool q8_dense = !std::getenv("SI_NO_Q8_DENSE");
+    const bool q8_router = q8_dense && (std::getenv("SI_Q8_ROUTER") != nullptr);
+
     // Split mtp_linear [H, 2H] across K: GPU0 gets fc_e [H, H] (cols 0..H-1), GPU1 gets fc_h [H, H] (cols H..2H-1)!
     {
-        auto u_fe0 = mtp_upload_col_slice(*devs[0], *t_eh, 0u, H); if (!u_fe0) return u_fe0.status();
-        auto u_fh1 = mtp_upload_col_slice(*devs[1], *t_eh, H, H);  if (!u_fh1) return u_fh1.status();
+        auto u_fe0 = mtp_upload_col_slice(*devs[0], *t_eh, 0u, H, q8_dense); if (!u_fe0) return u_fe0.status();
+        auto u_fh1 = mtp_upload_col_slice(*devs[1], *t_eh, H, H, q8_dense);  if (!u_fh1) return u_fh1.status();
         mtp_.fc_e[0] = std::move(*u_fe0);
         mtp_.fc_h[1] = std::move(*u_fh1);
     }
@@ -526,25 +554,25 @@ Status TransformerModel::load_mtp_nemochonk_tp2(const ModelArchive& ar) {
         lw.ffn_norm  = std::move(*fn);
         lw.ffn_pre_exp_norm = std::move(*sn);
 
-        auto wq = mtp_upload_q_heads(d, *t_wq, q_starts[r], q_counts[r], hd, false); if (!wq) return wq.status();
+        auto wq = mtp_upload_q_heads(d, *t_wq, q_starts[r], q_counts[r], hd, false, q8_dense); if (!wq) return wq.status();
         auto wk = mtp_upload_row_slice(d, *t_wk, static_cast<uint64_t>(kv_starts[r]) * hd,
-                                       static_cast<uint64_t>(kv_counts[r]) * hd, false); if (!wk) return wk.status();
+                                       static_cast<uint64_t>(kv_counts[r]) * hd, false, q8_dense); if (!wk) return wk.status();
         auto wv = mtp_upload_row_slice(d, *t_wv, static_cast<uint64_t>(kv_starts[r]) * hd,
-                                       static_cast<uint64_t>(kv_counts[r]) * hd, false); if (!wv) return wv.status();
+                                       static_cast<uint64_t>(kv_counts[r]) * hd, false, q8_dense); if (!wv) return wv.status();
         auto wo = mtp_upload_col_slice(d, *t_wo, static_cast<uint64_t>(q_starts[r]) * hd,
-                                       static_cast<uint64_t>(q_counts[r]) * hd); if (!wo) return wo.status();
+                                       static_cast<uint64_t>(q_counts[r]) * hd, q8_dense); if (!wo) return wo.status();
         lw.wq = std::move(*wq); lw.wk = std::move(*wk); lw.wv = std::move(*wv); lw.wo = std::move(*wo);
 
-        auto rtr = mtp_upload_tensor(d, *t_rtr, false); if (!rtr) return rtr.status();
+        auto rtr = mtp_upload_tensor(d, *t_rtr, false, q8_router); if (!rtr) return rtr.status();
         lw.moe_router = std::move(*rtr);
         if (t_rbias) {
             auto rb = mtp_upload_tensor(d, *t_rbias, true); if (!rb) return rb.status();
             lw.moe_exp_probs_b = std::move(*rb);
         }
-        auto ldn = mtp_upload_tensor(d, *t_ldn, false); if (!ldn) return ldn.status();
+        auto ldn = mtp_upload_tensor(d, *t_ldn, false, q8_dense); if (!ldn) return ldn.status();
         lw.moe_latent_down = std::move(*ldn);
         if (r == 0) {
-            auto lup = mtp_upload_tensor(d, *t_lup, false); if (!lup) return lup.status();
+            auto lup = mtp_upload_tensor(d, *t_lup, false, q8_dense); if (!lup) return lup.status();
             lw.moe_latent_up = std::move(*lup);
             if (t_lrn) {
                 auto lrn = mtp_upload_tensor(d, *t_lrn, true); if (!lrn) return lrn.status();
@@ -552,8 +580,8 @@ Status TransformerModel::load_mtp_nemochonk_tp2(const ModelArchive& ar) {
             }
         }
 
-        auto su = mtp_upload_row_slice(d, *t_su, sf_starts[r], sf_counts[r], false); if (!su) return su.status();
-        auto sd = mtp_upload_col_slice(d, *t_sd, sf_starts[r], sf_counts[r]);        if (!sd) return sd.status();
+        auto su = mtp_upload_row_slice(d, *t_su, sf_starts[r], sf_counts[r], false, q8_dense); if (!su) return su.status();
+        auto sd = mtp_upload_col_slice(d, *t_sd, sf_starts[r], sf_counts[r], q8_dense);        if (!sd) return sd.status();
         lw.shexp_up   = std::move(*su);
         lw.shexp_down = std::move(*sd);
 
@@ -943,9 +971,9 @@ Status TransformerModel::mtp_run_block_tp2(std::span<const int32_t> next_tokens,
                                         {.M = seq_q, .N = sq_dim, .K = H, .trans_b = true, .b_dtype = lw.wq.dtype}))) return st;
         }
         if (!(st = devs[r]->op_gemm(*streams[r], *norm_b[r], *lw.wk.buf, **kb,
-                                    {.M = seq_q, .N = skv_dim, .K = H, .trans_b = true, .b_dtype = lw.wk.dtype}))) return st;
+                                    {.M = seq_q, .N = skv_dim, .K = H, .trans_b = true, .b_dtype = lw.wk.dtype, .reuse_a_preq = true}))) return st;
         if (!(st = devs[r]->op_gemm(*streams[r], *norm_b[r], *lw.wv.buf, **vb,
-                                    {.M = seq_q, .N = skv_dim, .K = H, .trans_b = true, .b_dtype = lw.wv.dtype}))) return st;
+                                    {.M = seq_q, .N = skv_dim, .K = H, .trans_b = true, .b_dtype = lw.wv.dtype, .reuse_a_preq = true}))) return st;
 
         if (mtp_.kind == MtpKind::Qwen4Hc) {
             if (!(st = devs[r]->op_qk_norm_rope(*streams[r], **qb, **kb, lw.q_norm.buf.get(), lw.k_norm.buf.get(),
@@ -1062,7 +1090,8 @@ Status TransformerModel::mtp_run_block_tp2(std::span<const int32_t> next_tokens,
             if (!li || !lo) return Status::out_of_memory("MTP latent scratch failed");
             lat_out[r] = *lo;
             if (!(st = devs[r]->op_gemm(*streams[r], routed_in, *lw.moe_latent_down.buf, **li,
-                                        {.M = post_m, .N = exp_dim, .K = H, .trans_b = true, .b_dtype = lw.moe_latent_down.dtype}))) return st;
+                                        {.M = post_m, .N = exp_dim, .K = H, .trans_b = true, .b_dtype = lw.moe_latent_down.dtype,
+                                         .reuse_a_preq = (lw.moe_router.dtype == lw.moe_latent_down.dtype)}))) return st;
 
             const MoeFusedParams mp{
                 .M = post_m, .H = exp_dim, .FF = lw.layer_moe_ffn_dim, .num_experts = E, .top_k = K_top,

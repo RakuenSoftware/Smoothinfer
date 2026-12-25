@@ -217,6 +217,36 @@ void test_ggml_mxfp4_layout_and_simd() {
         CHECK(std::fabs(out_sp4[r] - ref_r) < 1e-4f, "vec_dot_mxfp4_q8_1_sparse_x4 matches single-row kernel");
     }
 
+    // 5. Verify quantize_bf16_row_to_q8_0 matches F32 quantize_row_q8_0 and handles zero blocks cleanly
+    {
+        const uint32_t Kq = 256;
+        std::vector<uint16_t> bf16_row(Kq, 0);
+        std::vector<float> f32_row(Kq, 0.0f);
+        for (uint32_t i = 32; i < Kq; ++i) {
+            float v = dist(rng);
+            uint32_t u = 0;
+            std::memcpy(&u, &v, sizeof(float));
+            const uint16_t b16 = static_cast<uint16_t>(u >> 16u);
+            bf16_row[i] = b16;
+            const uint32_t u2 = static_cast<uint32_t>(b16) << 16u;
+            std::memcpy(&f32_row[i], &u2, sizeof(float));
+        }
+        std::vector<uint8_t> q8_bf16(si::dtype_nbytes(si::DType::Q8_0, Kq));
+        std::vector<uint8_t> q8_ref(si::dtype_nbytes(si::DType::Q8_0, Kq));
+        si::quantize_bf16_row_to_q8_0(bf16_row.data(), q8_bf16.data(), Kq);
+        si::quantize_row_q8_0(f32_row.data(), q8_ref.data(), Kq);
+        std::vector<float> dq_bf16(Kq), dq_ref(Kq);
+        si::dequantize_row(si::DType::Q8_0, q8_bf16.data(), dq_bf16.data(), Kq);
+        si::dequantize_row(si::DType::Q8_0, q8_ref.data(), dq_ref.data(), Kq);
+        for (uint32_t i = 0; i < 32; ++i) {
+            CHECK(dq_bf16[i] == 0.0f, "quantize_bf16_row_to_q8_0 zero block stays exact zero");
+        }
+        for (uint32_t i = 32; i < Kq; ++i) {
+            CHECK(std::fabs(dq_bf16[i] - dq_ref[i]) < 1e-4f, "quantize_bf16_row_to_q8_0 matches quantize_row_q8_0");
+            CHECK(std::fabs(dq_bf16[i] - f32_row[i]) < 0.02f, "quantize_bf16_row_to_q8_0 roundtrip accurate");
+        }
+    }
+
     std::printf("[PASS] MXFP4 GGML layout & SIMD dot parity (ref=%.4f, f32=%.4f, q8_1=%.4f, rel=%.5f)\n",
                 ref_dot, simd_f32_dot, simd_q8_dot, rel_err);
 }

@@ -78,6 +78,7 @@ bool dequantize_row(DType dt, const void* src, float* dst, uint32_t k) noexcept;
 
 // Quantize one row of k F32 elements into packed blocks (for tests / conversion).
 void quantize_row_q8_0(const float* src, void* dst, uint32_t k) noexcept;
+void quantize_bf16_row_to_q8_0(const uint16_t* src, void* dst, uint32_t k) noexcept;
 void quantize_row_q8_1(const float* src, BlockQ8_1* dst, uint32_t k) noexcept;
 void quantize_row_q4_0(const float* src, void* dst, uint32_t k) noexcept;
 void quantize_row_q4_k(const float* src, void* dst, uint32_t k) noexcept;

@@ -76,8 +76,48 @@ const WeightTensor* tp2_find_any(const ModelArchive& archive, std::initializer_l
     return nullptr;
 }
 
-StatusOr<WeightBuf> tp2_upload_raw(Device& dev, DType dt, const void* raw_data,
-                                   uint64_t rows, uint64_t cols, bool force_f32) {
+enum class Tp2UploadMode : uint8_t {
+    KeepNative = 0,
+    ForceF32 = 1,
+    QuantizeBf16ToQ8_0 = 2,
+};
+
+StatusOr<WeightBuf> tp2_upload_raw_mode(Device& dev, DType dt, const void* raw_data,
+                                        uint64_t rows, uint64_t cols, Tp2UploadMode mode,
+                                        uint64_t* saved_bytes = nullptr) {
+    if (mode == Tp2UploadMode::QuantizeBf16ToQ8_0 && dt == DType::BF16 &&
+        rows > 0 && cols >= 32u && (cols & 31u) == 0u &&
+        (dev.info().supported_quants & QuantBit::Q8_0) != 0) {
+        const std::size_t dst_rb = dtype_nbytes(DType::Q8_0, static_cast<std::size_t>(cols));
+        const std::size_t dst_bytes = static_cast<std::size_t>(rows) * dst_rb;
+        const std::size_t src_bytes = static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols) * sizeof(uint16_t);
+        std::vector<uint8_t> q8(dst_bytes);
+        const auto* src16 = static_cast<const uint16_t*>(raw_data);
+        if (rows >= 256u) {
+            static ThreadPool q8_pool;
+            q8_pool.parallel_for(static_cast<std::size_t>(rows), [&](std::size_t rb_i, std::size_t re_i) {
+                for (std::size_t r = rb_i; r < re_i; ++r) {
+                    quantize_bf16_row_to_q8_0(src16 + r * static_cast<std::size_t>(cols),
+                                              q8.data() + r * dst_rb,
+                                              static_cast<uint32_t>(cols));
+                }
+            });
+        } else {
+            for (uint64_t r = 0; r < rows; ++r) {
+                quantize_bf16_row_to_q8_0(src16 + static_cast<std::size_t>(r) * static_cast<std::size_t>(cols),
+                                          q8.data() + static_cast<std::size_t>(r) * dst_rb,
+                                          static_cast<uint32_t>(cols));
+            }
+        }
+        auto buf_or = dev.allocate(dst_bytes, MemDomain::DeviceLocal);
+        if (!buf_or) return buf_or.status();
+        Status st = dev.copy_to_device(**buf_or, 0, q8.data(), dst_bytes);
+        if (!st) return st;
+        if (saved_bytes && src_bytes > dst_bytes) *saved_bytes += (src_bytes - dst_bytes);
+        return WeightBuf{.device = &dev, .buf = std::move(*buf_or), .dtype = DType::Q8_0, .npu_device = nullptr, .npu_buf = nullptr, .lora_target = {}};
+    }
+
+    const bool force_f32 = (mode == Tp2UploadMode::ForceF32);
     const bool keep_native =
         !force_f32 && ((dev.info().supported_quants & tp2_dtype_to_quant_bit(dt)) != 0);
 
@@ -112,7 +152,15 @@ StatusOr<WeightBuf> tp2_upload_raw(Device& dev, DType dt, const void* raw_data,
     return WeightBuf{.device = &dev, .buf = std::move(*buf_or), .dtype = DType::F32, .npu_device = nullptr, .npu_buf = nullptr, .lora_target = {}};
 }
 
-StatusOr<WeightBuf> tp2_upload_tensor(Device& dev, const WeightTensor& wt, bool force_f32) {
+StatusOr<WeightBuf> tp2_upload_raw(Device& dev, DType dt, const void* raw_data,
+                                   uint64_t rows, uint64_t cols, bool force_f32) {
+    return tp2_upload_raw_mode(dev, dt, raw_data, rows, cols,
+                               force_f32 ? Tp2UploadMode::ForceF32 : Tp2UploadMode::KeepNative);
+}
+
+StatusOr<WeightBuf> tp2_upload_tensor(Device& dev, const WeightTensor& wt, bool force_f32,
+                                      Tp2UploadMode mode_override = Tp2UploadMode::KeepNative,
+                                      uint64_t* saved_bytes = nullptr) {
     uint64_t rows = 1, cols = 1;
     if (wt.shape.size() >= 2) {
         cols = static_cast<uint64_t>(wt.shape.back());
@@ -120,20 +168,24 @@ StatusOr<WeightBuf> tp2_upload_tensor(Device& dev, const WeightTensor& wt, bool 
     } else if (wt.shape.size() == 1) {
         cols = static_cast<uint64_t>(wt.shape[0]);
     }
-    return tp2_upload_raw(dev, wt.dtype, wt.data, rows, cols, force_f32);
+    const Tp2UploadMode mode = force_f32 ? Tp2UploadMode::ForceF32 : mode_override;
+    return tp2_upload_raw_mode(dev, wt.dtype, wt.data, rows, cols, mode, saved_bytes);
 }
 
 // Concatenates one or more [row_start, row_count) slices from a 2D [rows, cols] tensor (zero dequant!).
 StatusOr<WeightBuf> tp2_upload_row_ranges(Device& dev, const WeightTensor& wt,
                                           const std::vector<std::pair<uint64_t, uint64_t>>& ranges,
-                                          bool force_f32) {
+                                          bool force_f32,
+                                          Tp2UploadMode mode_override = Tp2UploadMode::KeepNative,
+                                          uint64_t* saved_bytes = nullptr) {
     const uint64_t cols = (wt.shape.size() >= 2) ? static_cast<uint64_t>(wt.shape.back()) : 1u;
     const std::size_t rb = dtype_nbytes(wt.dtype, static_cast<std::size_t>(cols));
+    const Tp2UploadMode mode = force_f32 ? Tp2UploadMode::ForceF32 : mode_override;
     uint64_t total_rows = 0;
     for (const auto& [rs, rc] : ranges) total_rows += rc;
     if (ranges.size() == 1) {
         const auto* base = static_cast<const uint8_t*>(wt.data) + ranges[0].first * rb;
-        return tp2_upload_raw(dev, wt.dtype, base, total_rows, cols, force_f32);
+        return tp2_upload_raw_mode(dev, wt.dtype, base, total_rows, cols, mode, saved_bytes);
     }
     std::vector<uint8_t> packed(static_cast<std::size_t>(total_rows) * rb);
     const auto* src = static_cast<const uint8_t*>(wt.data);
@@ -143,13 +195,15 @@ StatusOr<WeightBuf> tp2_upload_row_ranges(Device& dev, const WeightTensor& wt,
         std::memcpy(packed.data() + dst_off, src + rs * rb, bytes);
         dst_off += bytes;
     }
-    return tp2_upload_raw(dev, wt.dtype, packed.data(), total_rows, cols, force_f32);
+    return tp2_upload_raw_mode(dev, wt.dtype, packed.data(), total_rows, cols, mode, saved_bytes);
 }
 
 // Concatenates one or more [col_start, col_count) slices from a 2D [rows, total_cols] tensor
 // (zero-dequant raw packed slicing when every range boundary aligns to dtype_block_elements!).
 StatusOr<WeightBuf> tp2_upload_col_ranges(Device& dev, const WeightTensor& wt,
-                                          const std::vector<std::pair<uint64_t, uint64_t>>& ranges) {
+                                          const std::vector<std::pair<uint64_t, uint64_t>>& ranges,
+                                          Tp2UploadMode mode = Tp2UploadMode::KeepNative,
+                                          uint64_t* saved_bytes = nullptr) {
     const uint64_t rows = (wt.shape.size() >= 2) ? static_cast<uint64_t>(wt.shape[0]) : 1u;
     const uint64_t total_cols = (wt.shape.size() >= 2) ? static_cast<uint64_t>(wt.shape[1])
                                                        : static_cast<uint64_t>(wt.shape[0]);
@@ -180,7 +234,7 @@ StatusOr<WeightBuf> tp2_upload_col_ranges(Device& dev, const WeightTensor& wt,
                 off += c_len;
             }
         }
-        return tp2_upload_raw(dev, wt.dtype, packed.data(), rows, out_cols, false);
+        return tp2_upload_raw_mode(dev, wt.dtype, packed.data(), rows, out_cols, mode, saved_bytes);
     }
 
     std::vector<float> full_row(static_cast<std::size_t>(total_cols));
@@ -364,11 +418,22 @@ Status TransformerModel::load_tp2_model(const ModelArchive& archive) {
         tp_vocab_starts_[1] = tp_vocab_counts_[0];
         tp_vocab_counts_[1] = cfg_.vocab_size - tp_vocab_counts_[0];
     }
+    // NemoChonk dense projections are trained with block-32 FP8 E4M3 fake-quant (params.json),
+    // so load-time Q8_0 (block-32 int8 + FP16 scale) preserves accuracy while cutting dense GEMV
+    // bandwidth ~1.88x and freeing ~1.8 GiB/GPU (~1,150 extra VRAM MoE expert slots!).
+    const bool q8_dense_enabled = (cfg_.arch == "nemochonk") && !std::getenv("SI_NO_Q8_DENSE");
+    const Tp2UploadMode dense_mode = q8_dense_enabled ? Tp2UploadMode::QuantizeBf16ToQ8_0 : Tp2UploadMode::KeepNative;
+    const Tp2UploadMode lm_mode = (q8_dense_enabled && !std::getenv("SI_BF16_LM_HEAD"))
+                                ? Tp2UploadMode::QuantizeBf16ToQ8_0 : Tp2UploadMode::KeepNative;
+    const Tp2UploadMode router_mode = (q8_dense_enabled && std::getenv("SI_Q8_ROUTER"))
+                                    ? Tp2UploadMode::QuantizeBf16ToQ8_0 : Tp2UploadMode::KeepNative;
+    uint64_t q8_saved_bytes[2] = {0, 0};
+
     {
-        auto h0 = tp2_upload_row_ranges(*dev0, *head_wt, {{tp_vocab_starts_[0], tp_vocab_counts_[0]}}, false);
+        auto h0 = tp2_upload_row_ranges(*dev0, *head_wt, {{tp_vocab_starts_[0], tp_vocab_counts_[0]}}, false, lm_mode, &q8_saved_bytes[0]);
         if (!h0) return h0.status();
         lm_head_ = std::move(*h0);
-        auto h1 = tp2_upload_row_ranges(*dev1, *head_wt, {{tp_vocab_starts_[1], tp_vocab_counts_[1]}}, false);
+        auto h1 = tp2_upload_row_ranges(*dev1, *head_wt, {{tp_vocab_starts_[1], tp_vocab_counts_[1]}}, false, lm_mode, &q8_saved_bytes[1]);
         if (!h1) return h1.status();
         tp_peer_lm_head_ = std::move(*h1);
     }
@@ -543,7 +608,7 @@ Status TransformerModel::load_tp2_model(const ModelArchive& archive) {
                     for (const auto& [vs, vcnt] : v_head_ranges) {
                         rows.emplace_back(z_base + vs * hv, vcnt * hv);
                     }
-                    auto up = tp2_upload_row_ranges(rdev, *qkvz_wt, rows, false);
+                    auto up = tp2_upload_row_ranges(rdev, *qkvz_wt, rows, false, dense_mode, &q8_saved_bytes[r]);
                     if (!up) return up.status();
                     lw.gdn_in_qkvz = std::move(*up);
                 } else if (const WeightTensor* qkv_wt = tp2_find_any(archive, {g_pre + "attn_qkv.weight", h_pre + "linear_attn.in_proj_qkv.weight", g_pre + "ssm_in.weight"})) {
@@ -559,11 +624,11 @@ Status TransformerModel::load_tp2_model(const ModelArchive& archive) {
                             rows.emplace_back(v_base + (static_cast<uint64_t>(step) * nv + vs) * hv, vcnt * hv);
                         }
                     }
-                    auto up = tp2_upload_row_ranges(rdev, *qkv_wt, rows, false);
+                    auto up = tp2_upload_row_ranges(rdev, *qkv_wt, rows, false, dense_mode, &q8_saved_bytes[r]);
                     if (!up) return up.status();
                     lw.gdn_in_qkv = std::move(*up);
                     if (const WeightTensor* z_wt = tp2_find_any(archive, {g_pre + "attn_gate.weight", h_pre + "linear_attn.in_proj_z.weight"})) {
-                        auto uz = tp2_upload_row_ranges(rdev, *z_wt, scaled_ranges(v_head_ranges, 0, hv), false);
+                        auto uz = tp2_upload_row_ranges(rdev, *z_wt, scaled_ranges(v_head_ranges, 0, hv), false, dense_mode, &q8_saved_bytes[r]);
                         if (!uz) return uz.status();
                         lw.gdn_in_z = std::move(*uz);
                     }
@@ -600,11 +665,11 @@ Status TransformerModel::load_tp2_model(const ModelArchive& archive) {
                             dst_off += bytes;
                         }
                     }
-                    auto up = tp2_upload_raw(rdev, tq->dtype, merged.data(), loc_q + loc_k + loc_v, H, false);
+                    auto up = tp2_upload_raw_mode(rdev, tq->dtype, merged.data(), loc_q + loc_k + loc_v, H, dense_mode, &q8_saved_bytes[r]);
                     if (!up) return up.status();
                     lw.gdn_in_qkv = std::move(*up);
                     if (const WeightTensor* z_wt = archive.find_tensor(g_pre + "attn_gate.weight")) {
-                        auto uz = tp2_upload_row_ranges(rdev, *z_wt, scaled_ranges(v_head_ranges, 0, hv), false);
+                        auto uz = tp2_upload_row_ranges(rdev, *z_wt, scaled_ranges(v_head_ranges, 0, hv), false, dense_mode, &q8_saved_bytes[r]);
                         if (!uz) return uz.status();
                         lw.gdn_in_z = std::move(*uz);
                     }
@@ -615,12 +680,12 @@ Status TransformerModel::load_tp2_model(const ModelArchive& archive) {
                     std::vector<std::pair<uint64_t, uint64_t>> rows;
                     for (const auto& [vs, vcnt] : v_head_ranges) rows.emplace_back(vs, vcnt);
                     for (const auto& [vs, vcnt] : v_head_ranges) rows.emplace_back(nv + vs, vcnt);
-                    auto up = tp2_upload_row_ranges(rdev, *ba_wt, rows, false);
+                    auto up = tp2_upload_row_ranges(rdev, *ba_wt, rows, false, dense_mode, &q8_saved_bytes[r]);
                     if (!up) return up.status();
                     lw.gdn_in_ba = std::move(*up);
                 } else {
                     if (const WeightTensor* a_wt = tp2_find_any(archive, {g_pre + "ssm_alpha.weight", h_pre + "linear_attn.in_proj_a.weight"})) {
-                        auto ua = tp2_upload_row_ranges(rdev, *a_wt, v_head_ranges, false);
+                        auto ua = tp2_upload_row_ranges(rdev, *a_wt, v_head_ranges, false, dense_mode, &q8_saved_bytes[r]);
                         if (!ua) return ua.status();
                         lw.gdn_in_a = std::move(*ua);
                     }
@@ -631,7 +696,7 @@ Status TransformerModel::load_tp2_model(const ModelArchive& archive) {
                                 b_rows.emplace_back(static_cast<uint64_t>(step) * nv + vs, vcnt);
                             }
                         }
-                        auto ub = tp2_upload_row_ranges(rdev, *b_wt, b_rows, false);
+                        auto ub = tp2_upload_row_ranges(rdev, *b_wt, b_rows, false, dense_mode, &q8_saved_bytes[r]);
                         if (!ub) return ub.status();
                         lw.gdn_in_b = std::move(*ub);
                     }
@@ -640,7 +705,7 @@ Status TransformerModel::load_tp2_model(const ModelArchive& archive) {
                 // Output projection (column-sliced by V-heads!)
                 const WeightTensor* out_wt = tp2_find_any(archive, {h_pre + "linear_attn.out_proj.weight", g_pre + "ssm_out.weight", g_pre + "attn_output.weight"});
                 if (!out_wt) return Status::not_found("TP=2 missing GDN output weight");
-                auto uo = tp2_upload_col_ranges(rdev, *out_wt, scaled_ranges(v_head_ranges, 0, hv));
+                auto uo = tp2_upload_col_ranges(rdev, *out_wt, scaled_ranges(v_head_ranges, 0, hv), dense_mode, &q8_saved_bytes[r]);
                 if (!uo) return uo.status();
                 lw.gdn_out = std::move(*uo);
 
@@ -720,10 +785,10 @@ Status TransformerModel::load_tp2_model(const ModelArchive& archive) {
                 const uint64_t kv_off = static_cast<uint64_t>(sh.kv_head_start) * cfg_.head_dim;
                 const uint64_t kv_cnt = static_cast<uint64_t>(sh.kv_head_count) * cfg_.head_dim;
 
-                auto uq = tp2_upload_row_ranges(rdev, *wq_wt, {{q_off * q_mult, q_cnt * q_mult}}, false); if (!uq) return uq.status(); lw.wq = std::move(*uq);
-                auto uk = tp2_upload_row_ranges(rdev, *wk_wt, {{kv_off, kv_cnt}}, false);                 if (!uk) return uk.status(); lw.wk = std::move(*uk);
-                auto uv = tp2_upload_row_ranges(rdev, *wv_wt, {{kv_off, kv_cnt}}, false);                 if (!uv) return uv.status(); lw.wv = std::move(*uv);
-                auto uo = tp2_upload_col_ranges(rdev, *wo_wt, {{q_off, q_cnt}});                          if (!uo) return uo.status(); lw.wo = std::move(*uo);
+                auto uq = tp2_upload_row_ranges(rdev, *wq_wt, {{q_off * q_mult, q_cnt * q_mult}}, false, dense_mode, &q8_saved_bytes[r]); if (!uq) return uq.status(); lw.wq = std::move(*uq);
+                auto uk = tp2_upload_row_ranges(rdev, *wk_wt, {{kv_off, kv_cnt}}, false, dense_mode, &q8_saved_bytes[r]);                 if (!uk) return uk.status(); lw.wk = std::move(*uk);
+                auto uv = tp2_upload_row_ranges(rdev, *wv_wt, {{kv_off, kv_cnt}}, false, dense_mode, &q8_saved_bytes[r]);                 if (!uv) return uv.status(); lw.wv = std::move(*uv);
+                auto uo = tp2_upload_col_ranges(rdev, *wo_wt, {{q_off, q_cnt}}, dense_mode, &q8_saved_bytes[r]);                          if (!uo) return uo.status(); lw.wo = std::move(*uo);
 
                 if (const WeightTensor* bq = tp2_find_any(archive, {g_pre + "attn_q.bias", h_pre + "self_attn.q_proj.bias"})) {
                     auto u = tp2_upload_col_ranges(rdev, *bq, {{q_off * q_mult, q_cnt * q_mult}}); if (!u) return u.status(); lw.bq = std::move(*u);
@@ -767,22 +832,32 @@ Status TransformerModel::load_tp2_model(const ModelArchive& archive) {
                 const WeightTensor* up = tp2_find_any(archive, {g_pre + "ffn_up.weight", h_pre + "mlp.up_proj.weight"});
                 const WeightTensor* dn = tp2_find_any(archive, {g_pre + "ffn_down.weight", h_pre + "mlp.down_proj.weight"});
                 if (!up || !dn) return Status::not_found("TP=2 missing dense FFN weights L" + std::to_string(l));
-                if (gt) { auto u = tp2_upload_row_ranges(rdev, *gt, {{sh.ffn_start, sh.ffn_count}}, false); if (!u) return u.status(); lw.ffn_gate = std::move(*u); }
-                { auto u = tp2_upload_row_ranges(rdev, *up, {{sh.ffn_start, sh.ffn_count}}, false); if (!u) return u.status(); lw.ffn_up = std::move(*u); }
-                { auto u = tp2_upload_col_ranges(rdev, *dn, {{sh.ffn_start, sh.ffn_count}});        if (!u) return u.status(); lw.ffn_down = std::move(*u); }
+                if (gt) { auto u = tp2_upload_row_ranges(rdev, *gt, {{sh.ffn_start, sh.ffn_count}}, false, dense_mode, &q8_saved_bytes[r]); if (!u) return u.status(); lw.ffn_gate = std::move(*u); }
+                { auto u = tp2_upload_row_ranges(rdev, *up, {{sh.ffn_start, sh.ffn_count}}, false, dense_mode, &q8_saved_bytes[r]); if (!u) return u.status(); lw.ffn_up = std::move(*u); }
+                { auto u = tp2_upload_col_ranges(rdev, *dn, {{sh.ffn_start, sh.ffn_count}}, dense_mode, &q8_saved_bytes[r]);        if (!u) return u.status(); lw.ffn_down = std::move(*u); }
             } else {
                 // MoE trunk: router, latent projections, and FF-split shared expert!
-                if (!(st = load_req({g_pre + "ffn_gate_inp.weight", h_pre + "mlp.gate.weight"}, false, lw.moe_router))) return st;
+                {
+                    const WeightTensor* rwt = tp2_find_any(archive, {g_pre + "ffn_gate_inp.weight", h_pre + "mlp.gate.weight"});
+                    if (!rwt) return Status::not_found("TP=2 missing router L" + std::to_string(l));
+                    auto ur = tp2_upload_tensor(rdev, *rwt, false, router_mode, &q8_saved_bytes[r]);
+                    if (!ur) return ur.status();
+                    lw.moe_router = std::move(*ur);
+                }
                 if (archive.find_tensor(g_pre + "exp_probs_b.bias") != nullptr) {
                     if (!(st = load_req({g_pre + "exp_probs_b.bias"}, true, lw.moe_exp_probs_b))) return st;
                     load_host_f32({g_pre + "exp_probs_b.bias"}, lw.moe_exp_probs_b_host);
                 }
-                if (!(st = load_opt({g_pre + "ffn_latent_down.weight"}, false, lw.moe_latent_down))) return st;
+                if (const WeightTensor* ld = archive.find_tensor(g_pre + "ffn_latent_down.weight")) {
+                    auto u = tp2_upload_tensor(rdev, *ld, false, dense_mode, &q8_saved_bytes[r]);
+                    if (!u) return u.status();
+                    lw.moe_latent_down = std::move(*u);
+                }
                 if (const WeightTensor* lu = archive.find_tensor(g_pre + "ffn_latent_up.weight")) {
                     const uint32_t h0 = H / 2u;
                     const uint32_t lu_start = (r == 0) ? 0u : h0;
                     const uint32_t lu_cnt   = (r == 0) ? h0 : (H - h0);
-                    auto u = tp2_upload_row_ranges(rdev, *lu, {{lu_start, lu_cnt}}, false);
+                    auto u = tp2_upload_row_ranges(rdev, *lu, {{lu_start, lu_cnt}}, false, dense_mode, &q8_saved_bytes[r]);
                     if (!u) return u.status();
                     lw.moe_latent_up = std::move(*u);
                 }
@@ -795,9 +870,9 @@ Status TransformerModel::load_tp2_model(const ModelArchive& archive) {
                     if (!sd) return Status::not_found("TP=2 missing shexp down L" + std::to_string(l));
                     const uint32_t s_start = sh.shexp_ffn_start;
                     const uint32_t s_cnt   = sh.shexp_ffn_count;
-                    if (sg) { auto u = tp2_upload_row_ranges(rdev, *sg, {{s_start, s_cnt}}, false); if (!u) return u.status(); lw.shexp_gate = std::move(*u); }
-                    { auto u = tp2_upload_row_ranges(rdev, *su, {{s_start, s_cnt}}, false); if (!u) return u.status(); lw.shexp_up = std::move(*u); }
-                    { auto u = tp2_upload_col_ranges(rdev, *sd, {{s_start, s_cnt}});        if (!u) return u.status(); lw.shexp_down = std::move(*u); }
+                    if (sg) { auto u = tp2_upload_row_ranges(rdev, *sg, {{s_start, s_cnt}}, false, dense_mode, &q8_saved_bytes[r]); if (!u) return u.status(); lw.shexp_gate = std::move(*u); }
+                    { auto u = tp2_upload_row_ranges(rdev, *su, {{s_start, s_cnt}}, false, dense_mode, &q8_saved_bytes[r]); if (!u) return u.status(); lw.shexp_up = std::move(*u); }
+                    { auto u = tp2_upload_col_ranges(rdev, *sd, {{s_start, s_cnt}}, dense_mode, &q8_saved_bytes[r]);        if (!u) return u.status(); lw.shexp_down = std::move(*u); }
                     if (!(st = load_opt({g_pre + "ffn_gate_inp_shexp.weight"}, false, lw.shexp_gate_inp))) return st;
                 }
 
@@ -814,6 +889,17 @@ Status TransformerModel::load_tp2_model(const ModelArchive& archive) {
                 }
             }
         }
+    }
+
+    if (q8_saved_bytes[0] > 0 || q8_saved_bytes[1] > 0) {
+        const char* rtr_dt = "n/a";
+        for (const auto& lw : layers_) {
+            if (lw.moe_router.buf) { rtr_dt = dtype_name(lw.moe_router.dtype); break; }
+        }
+        SI_LOG_INFO("TP=2 load-time Q8_0 dense quantization freed %.2f + %.2f GiB VRAM (lm_head=%s, router=%s)",
+                    static_cast<double>(q8_saved_bytes[0]) / 1073741824.0,
+                    static_cast<double>(q8_saved_bytes[1]) / 1073741824.0,
+                    dtype_name(lm_head_.dtype), rtr_dt);
     }
 
     // 3. Pass 2: Dual-GPU TP=2 MoE Stacked Experts (Regime 1 All-in-VRAM OR Regime 2 Synchronized 2-GPU Hot-VRAM!)
@@ -2518,9 +2604,9 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_tp2(
                                                 {.M = seq_q, .N = sq_dim, .K = H, .trans_b = true, .b_dtype = lw.wq.dtype}))) return st;
                 }
                 if (!(st = devs[r]->op_gemm(*streams[r], *norm_b[r], *lw.wk.buf, **kb,
-                                            {.M = seq_q, .N = skv_dim, .K = H, .trans_b = true, .b_dtype = lw.wk.dtype}))) return st;
+                                            {.M = seq_q, .N = skv_dim, .K = H, .trans_b = true, .b_dtype = lw.wk.dtype, .reuse_a_preq = true}))) return st;
                 if (!(st = devs[r]->op_gemm(*streams[r], *norm_b[r], *lw.wv.buf, **vb,
-                                            {.M = seq_q, .N = skv_dim, .K = H, .trans_b = true, .b_dtype = lw.wv.dtype}))) return st;
+                                            {.M = seq_q, .N = skv_dim, .K = H, .trans_b = true, .b_dtype = lw.wv.dtype, .reuse_a_preq = true}))) return st;
                 if (lw.bq.buf && !(st = devs[r]->op_bias_add(*streams[r], *lw.bq.buf, **qb, {.rows = seq_q, .cols = sq_dim}))) return st;
                 if (lw.bk.buf && !(st = devs[r]->op_bias_add(*streams[r], *lw.bk.buf, **kb, {.rows = seq_q, .cols = skv_dim}))) return st;
                 if (lw.bv.buf && !(st = devs[r]->op_bias_add(*streams[r], *lw.bv.buf, **vb, {.rows = seq_q, .cols = skv_dim}))) return st;
@@ -2711,8 +2797,9 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_tp2(
                     if (!li || !lo) return Status::out_of_memory("TP=2 latent MoE scratch failed");
                     lat_in[r] = *li;
                     lat_out[r] = *lo;
+                    const bool can_reuse_rtr = (r == 0 || !use_host_moe) && (lw.moe_router.dtype == lw.moe_latent_down.dtype);
                     if (!(st = devs[r]->op_gemm(*streams[r], routed_in, *lw.moe_latent_down.buf, *lat_in[r],
-                                                {.M = seq_q, .N = exp_dim, .K = H, .trans_b = true, .b_dtype = lw.moe_latent_down.dtype, .reuse_a_preq = true}))) return st;
+                                                {.M = seq_q, .N = exp_dim, .K = H, .trans_b = true, .b_dtype = lw.moe_latent_down.dtype, .reuse_a_preq = can_reuse_rtr}))) return st;
                 }
             }
             tp_mark(tp_moe_rtr_ms);
@@ -2944,7 +3031,7 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_tp2(
                             if (!(st = devs[r]->op_gemm(*streams[r], *ffn_norm_b[r], *lw.shexp_gate.buf, **sg,
                                                         {.M = seq_q, .N = sff, .K = H, .trans_b = true, .b_dtype = lw.shexp_gate.dtype}))) return st;
                             if (!(st = devs[r]->op_gemm(*streams[r], *ffn_norm_b[r], *lw.shexp_up.buf, **su,
-                                                        {.M = seq_q, .N = sff, .K = H, .trans_b = true, .b_dtype = lw.shexp_up.dtype}))) return st;
+                                                        {.M = seq_q, .N = sff, .K = H, .trans_b = true, .b_dtype = lw.shexp_up.dtype, .reuse_a_preq = true}))) return st;
                             if (!(st = devs[r]->op_silu_mul(*streams[r], **sg, **su, **sa, {.count = seq_q * sff, .gelu = cfg_.use_gelu}))) return st;
                         } else {
                             if (!(st = devs[r]->op_gemm(*streams[r], *ffn_norm_b[r], *lw.shexp_up.buf, **su,

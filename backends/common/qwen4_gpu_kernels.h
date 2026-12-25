@@ -227,12 +227,43 @@ k_hc_static_read(const float* __restrict__ H,
     const std::size_t t_base = static_cast<std::size_t>(t) * hn;
     float* out_t = X_out + static_cast<std::size_t>(t) * hidden_dim;
 
+    __shared__ float s_w[32];
+    float local_ss = 0.0f;
+
+    if (hc_count == 3u && (hidden_dim & 3u) == 0u && (hidden_dim >> 2u) <= n_thr) {
+        const uint32_t h4 = hidden_dim >> 2u;
+        const float w0 = W_read[0], w1 = W_read[1], w2 = W_read[2];
+        float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (tid < h4) {
+            const float4 h0 = reinterpret_cast<const float4*>(H + t_base)[tid];
+            const float4 h1 = reinterpret_cast<const float4*>(H + t_base + hidden_dim)[tid];
+            const float4 h2 = reinterpret_cast<const float4*>(H + t_base + 2u * hidden_dim)[tid];
+            acc.x = fmaf(w2, h2.x, fmaf(w1, h1.x, w0 * h0.x));
+            acc.y = fmaf(w2, h2.y, fmaf(w1, h1.y, w0 * h0.y));
+            acc.z = fmaf(w2, h2.z, fmaf(w1, h1.z, w0 * h0.z));
+            acc.w = fmaf(w2, h2.w, fmaf(w1, h1.w, w0 * h0.w));
+            local_ss = fmaf(acc.x, acc.x, fmaf(acc.y, acc.y, fmaf(acc.z, acc.z, acc.w * acc.w)));
+        }
+        #pragma unroll
+        for (int sh = 16; sh > 0; sh >>= 1) local_ss += subwarp32_xor(local_ss, sh);
+        if (lane == 0u) s_w[warp] = local_ss;
+        __syncthreads();
+        float tot = (lane < n_warps) ? s_w[lane] : 0.0f;
+        #pragma unroll
+        for (int sh = 16; sh > 0; sh >>= 1) tot += subwarp32_xor(tot, sh);
+        const float inv_rms = rsqrtf(tot / static_cast<float>(hidden_dim) + eps);
+        if (tid < h4) {
+            const float4 nw = reinterpret_cast<const float4*>(NormW)[tid];
+            reinterpret_cast<float4*>(out_t)[tid] = make_float4(
+                acc.x * inv_rms * nw.x, acc.y * inv_rms * nw.y,
+                acc.z * inv_rms * nw.z, acc.w * inv_rms * nw.w);
+        }
+        return;
+    }
+
     float w_loc[8];
     #pragma unroll
     for (uint32_t c = 0u; c < 8u; ++c) w_loc[c] = (c < hc_count) ? W_read[c] : 0.0f;
-
-    __shared__ float s_w[32];
-    float local_ss = 0.0f;
 
     if ((hidden_dim & 3u) == 0u) {
         const uint32_t h4 = hidden_dim >> 2u;
@@ -378,38 +409,12 @@ k_hc_write_norm_q8_1_m1(float* __restrict__ H,
     const uint32_t n_slabs = hidden_dim >> 5u;
     RadGgmlQ8_1* N_q8_m = N_q8 + static_cast<std::size_t>(m) * (hn >> 5u);
 
-    float reg_h[8];
-    float local_ss = 0.0f;
-    uint32_t idx = 0u;
-    for (uint32_t s = warp; s < n_slabs; s += n_warps) {
-        const uint32_t d = (s << 5u) + lane;
-        float hv = H_m[off + d];
-        if (do_prev) {
-            hv = fmaf(p_gain, PrevY_m[d], hv);
-            H_m[off + d] = hv;
-        }
-        if (idx < 8u) reg_h[idx] = hv;
-        ++idx;
-        local_ss = fmaf(hv, hv, local_ss);
-    }
-
-    #pragma unroll
-    for (int sh = 16; sh > 0; sh >>= 1) local_ss += subwarp32_xor(local_ss, sh);
     __shared__ float s_w[32];
     __shared__ int8_t s_q[32][32];
-    if (lane == 0u) s_w[warp] = local_ss;
-    __syncthreads();
-    float tot = (lane < n_warps) ? s_w[lane] : 0.0f;
-    #pragma unroll
-    for (int sh = 16; sh > 0; sh >>= 1) tot += subwarp32_xor(tot, sh);
-    const float inv_rms = rsqrtf(tot / static_cast<float>(hidden_dim) + eps);
-
     const uint32_t slab_base = c * n_slabs;
-    idx = 0u;
-    for (uint32_t s = warp; s < n_slabs; s += n_warps) {
+
+    auto emit_slab = [&](uint32_t s, float hv, float inv_rms) {
         const uint32_t d = (s << 5u) + lane;
-        const float hv = (idx < 8u) ? reg_h[idx] : H_m[off + d];
-        ++idx;
         const float wv = add_one ? (1.0f + W[off + d]) : W[off + d];
         const float nv = hv * inv_rms * wv;
         N_m[off + d] = nv;
@@ -433,6 +438,59 @@ k_hc_write_norm_q8_1_m1(float* __restrict__ H,
                                           s_q[warp][lane + 2u], s_q[warp][lane + 3u]);
         }
         if (lane == 0u) { dst.d = d_sc; dst.s0 = 0.0f; dst.s1 = 0.0f; }
+    };
+
+    if (n_slabs <= 2u * n_warps) {
+        float h0 = 0.0f, h1 = 0.0f;
+        float local_ss = 0.0f;
+        const uint32_t s0 = warp;
+        const uint32_t s1 = warp + n_warps;
+        if (s0 < n_slabs) {
+            const uint32_t d0 = (s0 << 5u) + lane;
+            h0 = H_m[off + d0];
+            if (do_prev) { h0 = fmaf(p_gain, PrevY_m[d0], h0); H_m[off + d0] = h0; }
+            local_ss = fmaf(h0, h0, local_ss);
+        }
+        if (s1 < n_slabs) {
+            const uint32_t d1 = (s1 << 5u) + lane;
+            h1 = H_m[off + d1];
+            if (do_prev) { h1 = fmaf(p_gain, PrevY_m[d1], h1); H_m[off + d1] = h1; }
+            local_ss = fmaf(h1, h1, local_ss);
+        }
+        #pragma unroll
+        for (int sh = 16; sh > 0; sh >>= 1) local_ss += subwarp32_xor(local_ss, sh);
+        if (lane == 0u) s_w[warp] = local_ss;
+        __syncthreads();
+        float tot = (lane < n_warps) ? s_w[lane] : 0.0f;
+        #pragma unroll
+        for (int sh = 16; sh > 0; sh >>= 1) tot += subwarp32_xor(tot, sh);
+        const float inv_rms = rsqrtf(tot / static_cast<float>(hidden_dim) + eps);
+        if (s0 < n_slabs) emit_slab(s0, h0, inv_rms);
+        if (s1 < n_slabs) emit_slab(s1, h1, inv_rms);
+        return;
+    }
+
+    float local_ss = 0.0f;
+    for (uint32_t s = warp; s < n_slabs; s += n_warps) {
+        const uint32_t d = (s << 5u) + lane;
+        float hv = H_m[off + d];
+        if (do_prev) {
+            hv = fmaf(p_gain, PrevY_m[d], hv);
+            H_m[off + d] = hv;
+        }
+        local_ss = fmaf(hv, hv, local_ss);
+    }
+    #pragma unroll
+    for (int sh = 16; sh > 0; sh >>= 1) local_ss += subwarp32_xor(local_ss, sh);
+    if (lane == 0u) s_w[warp] = local_ss;
+    __syncthreads();
+    float tot = (lane < n_warps) ? s_w[lane] : 0.0f;
+    #pragma unroll
+    for (int sh = 16; sh > 0; sh >>= 1) tot += subwarp32_xor(tot, sh);
+    const float inv_rms = rsqrtf(tot / static_cast<float>(hidden_dim) + eps);
+    for (uint32_t s = warp; s < n_slabs; s += n_warps) {
+        const uint32_t d = (s << 5u) + lane;
+        emit_slab(s, H_m[off + d], inv_rms);
     }
 }
 
@@ -3780,7 +3838,7 @@ k_moe_topk_group_msmall(const float* __restrict__ Logits,
                 if (idx < E) {
                     const float lg = row[idx];
                     const float b  = RouterBias ? RouterBias[idx] : 0.0f;
-                    const float pv = 1.0f / (1.0f + expf(-lg));
+                    const float pv = __frcp_rn(1.0f + __expf(-lg));
                     p[i] = pv;
                     s[i] = (bias_on_logits ? lg : pv) + b;
                 } else {
@@ -3956,7 +4014,7 @@ k_moe_topk_group_cputail_msmall(const float* __restrict__ Logits,
                 if (idx < E) {
                     const float lg = row[idx];
                     const float b  = RouterBias ? RouterBias[idx] : 0.0f;
-                    const float pv = 1.0f / (1.0f + expf(-lg));
+                    const float pv = __frcp_rn(1.0f + __expf(-lg));
                     p[i] = pv;
                     s[i] = (bias_on_logits ? lg : pv) + b;
                 } else {
@@ -4036,7 +4094,7 @@ k_moe_topk_group_cputail_msmall(const float* __restrict__ Logits,
             DSeq[1] = nm;
             Slot->seq_q  = M;
             Slot->n_miss = nm;
-            __threadfence_system();
+            if (nm > 0u) __threadfence_system();
             __hip_atomic_store(&Slot->req_seq, next_seq, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
         }
     }
@@ -5196,14 +5254,14 @@ k_moe_grouped_up_relu_sqr_mxfp4_split_rdna3(const uint32_t* __restrict__ X_f16x2
     const int32_t raw_slot = SlotMap ? SlotMap[eid] : static_cast<int32_t>(eid);
     if (raw_slot < 0) return;
 
-    const uint32_t n_units = H >> 5u; // 32 for H=1024
-    const uint32_t h_pairs = H >> 1u; // 512 uint32_t (half2) per token
+    const uint32_t n_units = H >> 5u; // 24 for H=768, 32 for H=1024
+    const uint32_t h_pairs = H >> 1u;
     const uint8_t* exp_base = UpExps + static_cast<std::size_t>(raw_slot) * exp_bytes;
     const uint4*   nib_row  = reinterpret_cast<const uint4*>(exp_base) + static_cast<std::size_t>(n) * n_units;
     const uint8_t* sc_row   = exp_base + static_cast<std::size_t>(FF) * (H >> 1u) + static_cast<std::size_t>(n) * n_units;
     const uint32_t blk_ff   = n >> 5u;
 
-    // Fast path for single-token expert (80%+ of M=4 MoE dispatches!): minimal VGPRs (stream 1 u32 at a time!)
+    // Fast path for single-token expert (80%+ of M=4 MoE dispatches!): minimal VGPRs, zero LDS, zero barriers!
     if (p_end - p_beg == 1u) {
         const int32_t pr = SortedPair[p_beg];
         const uint32_t tok_m = static_cast<uint32_t>(pr) / top_k;
@@ -5325,6 +5383,48 @@ k_moe_grouped_down_mxfp4_split_rdna3(const uint16_t* __restrict__ ActHalf,
     const uint8_t* exp_base = DownExps + static_cast<std::size_t>(raw_slot) * exp_bytes;
     const uint4*   nib_row  = reinterpret_cast<const uint4*>(exp_base) + static_cast<std::size_t>(n) * n_units;
     const uint8_t* sc_row   = exp_base + static_cast<std::size_t>(H) * (FF >> 1u) + static_cast<std::size_t>(n) * n_units;
+
+    // Lean single-token fast path (80%+ of M=4 MoE dispatches!): stream 1 u32 at a time with minimal VGPRs!
+    if (p_end - p_beg == 1u) {
+        const int32_t pr = SortedPair[p_beg];
+        const uint64_t mask = ActMask[pr];
+        if (mask == 0ULL && n_units <= 64u) return;
+        const uint16_t* act_row = ActHalf + static_cast<std::size_t>(pr) * FF;
+        float acc = 0.0f;
+        for (uint32_t u0 = 0u; u0 < n_units; u0 += 32u) {
+            const uint32_t u = u0 + lane;
+            if (u >= n_units || (u < 64u && ((mask >> u) & 1ULL) == 0ULL)) continue;
+            const uint4 w4 = rdna3_ld_u4_nt(nib_row + u);
+            const float w_scale = e8m0_to_f32_full_gpu(__builtin_nontemporal_load(sc_row + u));
+            const uint4* a4 = reinterpret_cast<const uint4*>(act_row + (u << 5u));
+            const uint4 a0 = a4[0], a1 = a4[1], a2 = a4[2], a3 = a4[3];
+            float d0 = 0.0f;
+            d0 = rdna3_fdot2_u32(rdna3_e2m1_pair_to_f16x2( w4.x        & 15u, (w4.x >>  8u) & 15u), a0.x, d0);
+            d0 = rdna3_fdot2_u32(rdna3_e2m1_pair_to_f16x2((w4.x >> 16u) & 15u, (w4.x >> 24u) & 15u), a0.y, d0);
+            d0 = rdna3_fdot2_u32(rdna3_e2m1_pair_to_f16x2( w4.y        & 15u, (w4.y >>  8u) & 15u), a0.z, d0);
+            d0 = rdna3_fdot2_u32(rdna3_e2m1_pair_to_f16x2((w4.y >> 16u) & 15u, (w4.y >> 24u) & 15u), a0.w, d0);
+            d0 = rdna3_fdot2_u32(rdna3_e2m1_pair_to_f16x2( w4.z        & 15u, (w4.z >>  8u) & 15u), a1.x, d0);
+            d0 = rdna3_fdot2_u32(rdna3_e2m1_pair_to_f16x2((w4.z >> 16u) & 15u, (w4.z >> 24u) & 15u), a1.y, d0);
+            d0 = rdna3_fdot2_u32(rdna3_e2m1_pair_to_f16x2( w4.w        & 15u, (w4.w >>  8u) & 15u), a1.z, d0);
+            d0 = rdna3_fdot2_u32(rdna3_e2m1_pair_to_f16x2((w4.w >> 16u) & 15u, (w4.w >> 24u) & 15u), a1.w, d0);
+
+            d0 = rdna3_fdot2_u32(rdna3_e2m1_pair_to_f16x2((w4.x >>  4u) & 15u, (w4.x >> 12u) & 15u), a2.x, d0);
+            d0 = rdna3_fdot2_u32(rdna3_e2m1_pair_to_f16x2((w4.x >> 20u) & 15u, (w4.x >> 28u) & 15u), a2.y, d0);
+            d0 = rdna3_fdot2_u32(rdna3_e2m1_pair_to_f16x2((w4.y >>  4u) & 15u, (w4.y >> 12u) & 15u), a2.z, d0);
+            d0 = rdna3_fdot2_u32(rdna3_e2m1_pair_to_f16x2((w4.y >> 20u) & 15u, (w4.y >> 28u) & 15u), a2.w, d0);
+            d0 = rdna3_fdot2_u32(rdna3_e2m1_pair_to_f16x2((w4.z >>  4u) & 15u, (w4.z >> 12u) & 15u), a3.x, d0);
+            d0 = rdna3_fdot2_u32(rdna3_e2m1_pair_to_f16x2((w4.z >> 20u) & 15u, (w4.z >> 28u) & 15u), a3.y, d0);
+            d0 = rdna3_fdot2_u32(rdna3_e2m1_pair_to_f16x2((w4.w >>  4u) & 15u, (w4.w >> 12u) & 15u), a3.z, d0);
+            d0 = rdna3_fdot2_u32(rdna3_e2m1_pair_to_f16x2((w4.w >> 20u) & 15u, (w4.w >> 28u) & 15u), a3.w, d0);
+            acc = fmaf(w_scale, d0, acc);
+        }
+        const float dot = subwarp32_sum(acc);
+        if (lane == 0u) {
+            const uint32_t tok_m = static_cast<uint32_t>(pr) / top_k;
+            atomicAdd(&Out[static_cast<std::size_t>(tok_m) * H + n], TopWeights[pr] * dot);
+        }
+        return;
+    }
 
     for (uint32_t pb = p_beg; pb < p_end; pb += 4u) {
         const uint32_t cnt = min(4u, p_end - pb);

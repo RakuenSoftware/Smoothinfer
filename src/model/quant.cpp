@@ -551,6 +551,36 @@ void quantize_row_q8_0(const float* src, void* dst, uint32_t k) noexcept {
     }
 }
 
+void quantize_bf16_row_to_q8_0(const uint16_t* src, void* dst, uint32_t k) noexcept {
+    const uint32_t nb = k / 32u;
+    auto* blks = static_cast<BlockQ8_0*>(dst);
+    float tmp[32];
+    for (uint32_t b = 0u; b < nb; ++b) {
+        const uint16_t* s = src + static_cast<std::size_t>(b) * 32u;
+        float amax = 0.0f;
+        for (int j = 0; j < 32; ++j) {
+            const uint32_t u = static_cast<uint32_t>(s[j]) << 16u;
+            float f = 0.0f;
+            std::memcpy(&f, &u, sizeof(float));
+            tmp[j] = f;
+            const float af = std::fabs(f);
+            if (af > amax) amax = af;
+        }
+        if (amax <= 0.0f) {
+            blks[b].d = 0;
+            std::memset(blks[b].qs, 0, 32);
+            continue;
+        }
+        const float d = amax * (1.0f / 127.0f);
+        const float id = 127.0f / amax;
+        blks[b].d = f32_to_f16(d);
+        for (int j = 0; j < 32; ++j) {
+            const int v = static_cast<int>(std::lround(tmp[j] * id));
+            blks[b].qs[j] = static_cast<int8_t>(std::clamp(v, -127, 127));
+        }
+    }
+}
+
 void quantize_row_q4_0(const float* src, void* dst, uint32_t k) noexcept {
     const uint32_t nb = k / 32;
     auto* blks = static_cast<BlockQ4_0*>(dst);

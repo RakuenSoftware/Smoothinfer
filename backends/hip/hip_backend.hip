@@ -349,6 +349,7 @@ k_p2p_ar_2rank_bf16(float* __restrict__ my_buf,
 // Fused 2-GPU P2P BF16 AllReduce + Static HC Write (NemoChonk):
 // Exchanges Y[tokens, hidden_dim] over P2P in BF16, sums in registers, and updates H[tokens, hc, hidden_dim]
 // directly without writing/reading Y back through VRAM (eliminates 80 kernel launches/step!).
+template <uint32_t HC_FIXED>
 __global__ void __launch_bounds__(256)
 k_p2p_ar_static_hc_write_2rank_bf16(const float* __restrict__ my_y,
                                     float* __restrict__ H,
@@ -467,26 +468,54 @@ k_p2p_ar_static_hc_write_2rank_bf16(const float* __restrict__ my_y,
     }
     p2p_lds_barrier();
 
-    const uint32_t hn = hc_count * hidden_dim;
+    const uint32_t hn = ((HC_FIXED > 0u) ? HC_FIXED : hc_count) * hidden_dim;
     auto apply_shc_f4 = [&](uint32_t base_e, float4 yv) {
         const uint32_t t = base_e / hidden_dim;
         const uint32_t d = base_e - t * hidden_dim;
         const std::size_t t_base = static_cast<std::size_t>(t) * hn + d;
-        float4 s_old[8];
-        for (uint32_t c = 0u; c < hc_count && c < 8u; ++c) {
-            s_old[c] = *reinterpret_cast<const float4*>(H + t_base + static_cast<std::size_t>(c) * hidden_dim);
-        }
-        for (uint32_t co = 0u; co < hc_count && co < 8u; ++co) {
-            const float ww = s_ww[co];
-            float4 acc = make_float4(ww * yv.x, ww * yv.y, ww * yv.z, ww * yv.w);
-            for (uint32_t ci = 0u; ci < hc_count && ci < 8u; ++ci) {
-                const float mv = s_mix[co * hc_count + ci];
-                acc.x = fmaf(mv, s_old[ci].x, acc.x);
-                acc.y = fmaf(mv, s_old[ci].y, acc.y);
-                acc.z = fmaf(mv, s_old[ci].z, acc.z);
-                acc.w = fmaf(mv, s_old[ci].w, acc.w);
+        if constexpr (HC_FIXED == 3u) {
+            float4* p0 = reinterpret_cast<float4*>(H + t_base);
+            float4* p1 = reinterpret_cast<float4*>(H + t_base + hidden_dim);
+            float4* p2 = reinterpret_cast<float4*>(H + t_base + 2u * hidden_dim);
+            const float4 h0 = *p0;
+            const float4 h1 = *p1;
+            const float4 h2 = *p2;
+            const float w0 = s_ww[0], w1 = s_ww[1], w2 = s_ww[2];
+            const float m00 = s_mix[0], m01 = s_mix[1], m02 = s_mix[2];
+            const float m10 = s_mix[3], m11 = s_mix[4], m12 = s_mix[5];
+            const float m20 = s_mix[6], m21 = s_mix[7], m22 = s_mix[8];
+            *p0 = make_float4(
+                fmaf(m02, h2.x, fmaf(m01, h1.x, fmaf(m00, h0.x, w0 * yv.x))),
+                fmaf(m02, h2.y, fmaf(m01, h1.y, fmaf(m00, h0.y, w0 * yv.y))),
+                fmaf(m02, h2.z, fmaf(m01, h1.z, fmaf(m00, h0.z, w0 * yv.z))),
+                fmaf(m02, h2.w, fmaf(m01, h1.w, fmaf(m00, h0.w, w0 * yv.w))));
+            *p1 = make_float4(
+                fmaf(m12, h2.x, fmaf(m11, h1.x, fmaf(m10, h0.x, w1 * yv.x))),
+                fmaf(m12, h2.y, fmaf(m11, h1.y, fmaf(m10, h0.y, w1 * yv.y))),
+                fmaf(m12, h2.z, fmaf(m11, h1.z, fmaf(m10, h0.z, w1 * yv.z))),
+                fmaf(m12, h2.w, fmaf(m11, h1.w, fmaf(m10, h0.w, w1 * yv.w))));
+            *p2 = make_float4(
+                fmaf(m22, h2.x, fmaf(m21, h1.x, fmaf(m20, h0.x, w2 * yv.x))),
+                fmaf(m22, h2.y, fmaf(m21, h1.y, fmaf(m20, h0.y, w2 * yv.y))),
+                fmaf(m22, h2.z, fmaf(m21, h1.z, fmaf(m20, h0.z, w2 * yv.z))),
+                fmaf(m22, h2.w, fmaf(m21, h1.w, fmaf(m20, h0.w, w2 * yv.w))));
+        } else {
+            float4 s_old[8];
+            for (uint32_t c = 0u; c < hc_count && c < 8u; ++c) {
+                s_old[c] = *reinterpret_cast<const float4*>(H + t_base + static_cast<std::size_t>(c) * hidden_dim);
             }
-            *reinterpret_cast<float4*>(H + t_base + static_cast<std::size_t>(co) * hidden_dim) = acc;
+            for (uint32_t co = 0u; co < hc_count && co < 8u; ++co) {
+                const float ww = s_ww[co];
+                float4 acc = make_float4(ww * yv.x, ww * yv.y, ww * yv.z, ww * yv.w);
+                for (uint32_t ci = 0u; ci < hc_count && ci < 8u; ++ci) {
+                    const float mv = s_mix[co * hc_count + ci];
+                    acc.x = fmaf(mv, s_old[ci].x, acc.x);
+                    acc.y = fmaf(mv, s_old[ci].y, acc.y);
+                    acc.z = fmaf(mv, s_old[ci].z, acc.z);
+                    acc.w = fmaf(mv, s_old[ci].w, acc.w);
+                }
+                *reinterpret_cast<float4*>(H + t_base + static_cast<std::size_t>(co) * hidden_dim) = acc;
+            }
         }
     };
 
@@ -1660,26 +1689,29 @@ public:
         }
         if (count == 0u) return Status::ok();
         const uint32_t blocks = std::min<uint32_t>(kP2pMaxBlocks, std::max<uint32_t>(1u, (count + 2047u) / 2048u));
-        (void)hipSetDevice(dev_id_);
-        hipLaunchKernelGGL(k_p2p_ar_static_hc_write_2rank_bf16, dim3(blocks), dim3(256u), 0, stream_->handle(),
-                           static_cast<const float*>(y0.native_handle()),
-                           static_cast<float*>(h0.native_handle()),
-                           static_cast<const float*>(mix0.native_handle()),
-                           static_cast<const float*>(w0.native_handle()),
-                           p2p_rx_bf16_, peer->p2p_rx_bf16_,
-                           p2p_flags_, peer->p2p_flags_, p2p_ctrs_,
-                           tokens, hidden_dim, hc_count, kP2pSlotStrideU32);
+        auto launch_shc = [&](int did, hipStream_t strm, const float* y, float* h, const float* mix, const float* w,
+                              uint32_t* my_rx, uint32_t* pr_rx, uint32_t* my_fl, uint32_t* pr_fl, uint32_t* ctrs) {
+            (void)hipSetDevice(did);
+            if (hc_count == 3u) {
+                hipLaunchKernelGGL(k_p2p_ar_static_hc_write_2rank_bf16<3u>, dim3(blocks), dim3(256u), 0, strm,
+                                   y, h, mix, w, my_rx, pr_rx, my_fl, pr_fl, ctrs,
+                                   tokens, hidden_dim, 3u, kP2pSlotStrideU32);
+            } else {
+                hipLaunchKernelGGL(k_p2p_ar_static_hc_write_2rank_bf16<0u>, dim3(blocks), dim3(256u), 0, strm,
+                                   y, h, mix, w, my_rx, pr_rx, my_fl, pr_fl, ctrs,
+                                   tokens, hidden_dim, hc_count, kP2pSlotStrideU32);
+            }
+        };
+        launch_shc(dev_id_, stream_->handle(),
+                   static_cast<const float*>(y0.native_handle()), static_cast<float*>(h0.native_handle()),
+                   static_cast<const float*>(mix0.native_handle()), static_cast<const float*>(w0.native_handle()),
+                   p2p_rx_bf16_, peer->p2p_rx_bf16_, p2p_flags_, peer->p2p_flags_, p2p_ctrs_);
         Status st = check_launch();
         if (!st) return st;
-        (void)hipSetDevice(peer->dev_id_);
-        hipLaunchKernelGGL(k_p2p_ar_static_hc_write_2rank_bf16, dim3(blocks), dim3(256u), 0, peer->stream_->handle(),
-                           static_cast<const float*>(y1.native_handle()),
-                           static_cast<float*>(h1.native_handle()),
-                           static_cast<const float*>(mix1.native_handle()),
-                           static_cast<const float*>(w1.native_handle()),
-                           peer->p2p_rx_bf16_, p2p_rx_bf16_,
-                           peer->p2p_flags_, p2p_flags_, peer->p2p_ctrs_,
-                           tokens, hidden_dim, hc_count, kP2pSlotStrideU32);
+        launch_shc(peer->dev_id_, peer->stream_->handle(),
+                   static_cast<const float*>(y1.native_handle()), static_cast<float*>(h1.native_handle()),
+                   static_cast<const float*>(mix1.native_handle()), static_cast<const float*>(w1.native_handle()),
+                   peer->p2p_rx_bf16_, p2p_rx_bf16_, peer->p2p_flags_, p2p_flags_, peer->p2p_ctrs_);
         st = peer->check_launch();
         (void)hipSetDevice(dev_id_);
         return st;
