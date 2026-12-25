@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <span>
 #include <vector>
 
 #include "smoothinfer/status.h"
@@ -363,6 +364,13 @@ public:
         (void)stream;
         return copy_to_device(dst, dst_offset, src, bytes);
     }
+
+    // Optional background H2D copy on an independent non-blocking DMA stream (thread-safe vs default_stream compute).
+    virtual Status copy_to_device_bg(Buffer& dst, std::size_t dst_offset,
+                                     const void* src, std::size_t bytes) {
+        return copy_to_device_async(default_stream(), dst, dst_offset, src, bytes);
+    }
+    virtual Status sync_bg_copies_on_default() { return Status::ok(); }
     virtual Status copy_from_device(void* dst, const Buffer& src, std::size_t src_offset,
                                     std::size_t bytes) = 0;
     virtual Status copy_from_device_async(Stream& stream, void* dst, const Buffer& src,
@@ -376,6 +384,22 @@ public:
                                Buffer& dst, std::size_t dst_offset, std::size_t bytes) {
         (void)stream; (void)src; (void)src_offset; (void)dst; (void)dst_offset; (void)bytes;
         return Status::unimplemented(info().id + " does not implement async copy_buffer");
+    }
+
+    struct BufferCopyOp {
+        const Buffer* src = nullptr;
+        std::size_t src_offset = 0;
+        Buffer* dst = nullptr;
+        std::size_t dst_offset = 0;
+        std::size_t bytes = 0;
+    };
+    virtual Status copy_buffers_batch(Stream& stream, std::span<const BufferCopyOp> ops) {
+        for (const auto& op : ops) {
+            if (!op.src || !op.dst || op.bytes == 0) continue;
+            Status st = copy_buffer(stream, *op.src, op.src_offset, *op.dst, op.dst_offset, op.bytes);
+            if (!st) return st;
+        }
+        return Status::ok();
     }
 
     // Optional direct same-vendor P2P DMA (e.g. NVLink/PCIe P2P across CUDA or HIP GPUs).
@@ -409,6 +433,19 @@ public:
         (void)mix0; (void)mix1; (void)w0; (void)w1;
         (void)tokens; (void)hidden_dim; (void)hc_count;
         return Status::unimplemented(info().id + ": op_allreduce_static_hc_write_peer_pair not implemented");
+    }
+    // Fused 2-GPU P2P BF16 AllReduce + Dynamic HC Write + Grouped RMSNorm + Q8_1 (Qwen4: eliminates 80 launches/step!).
+    virtual Status op_allreduce_hc_write_norm_q8_peer_pair(
+        Device& peer,
+        Buffer& y0, Buffer& y1,
+        Buffer& h0, Buffer& h1,
+        const Buffer& inj0, const Buffer& inj1,
+        const Buffer& wnorm0, const Buffer& wnorm1,
+        uint32_t tokens, uint32_t hidden_dim, uint32_t hc_count, float eps, bool add_one) {
+        (void)peer; (void)y0; (void)y1; (void)h0; (void)h1;
+        (void)inj0; (void)inj1; (void)wnorm0; (void)wnorm1;
+        (void)tokens; (void)hidden_dim; (void)hc_count; (void)eps; (void)add_one;
+        return Status::unimplemented(info().id + ": op_allreduce_hc_write_norm_q8_peer_pair not implemented");
     }
 
     virtual Stream& default_stream() noexcept = 0;

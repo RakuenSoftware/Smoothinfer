@@ -1077,61 +1077,112 @@ Status TransformerModel::load_tp2_model(const ModelArchive& archive) {
                 ram_bytes += dm.up->nbytes + dm.down->nbytes;
             }
 
-            // Pre-populate synchronized 2-GPU VRAM caches evenly across all MoE layers!
+            // Pre-populate synchronized 2-GPU VRAM caches sorted by router bias (hottest experts in VRAM on Token #1!)
+            // with multi-threaded MXFP4 split packing!
+            extern ThreadPool& tp2_moe_ram_pool_ref();
             GpuExpertCache* gc0 = gpu_cache_for(dev0);
             GpuExpertCache* gc1 = gpu_cache_for(dev1);
             if (gc0 && gc1 && !std::getenv("SI_NO_PREPOP_VRAM_CACHE")) {
-                const uint32_t per_layer = std::min<uint32_t>(E, gc0->capacity / static_cast<uint32_t>(deferred_moe.size()));
+                const uint32_t n_dm = static_cast<uint32_t>(deferred_moe.size());
+                const uint32_t base_per_layer = gc0->capacity / n_dm;
+                const uint32_t rem_slots      = gc0->capacity % n_dm;
                 Stream& s0 = dev0->default_stream();
                 Stream& s1 = dev1->default_stream();
-                std::vector<uint8_t> up_tmp0(gc0->up_exp_bytes), up_tmp1(gc1->up_exp_bytes);
-                std::vector<uint8_t> dn_tmp0(gc0->dn_exp_bytes), dn_tmp1(gc1->dn_exp_bytes);
                 const std::size_t up_src_rb = dtype_nbytes(DType::MXFP4, gc0->lat_dim);
                 const std::size_t dn_src_rb = dtype_nbytes(DType::MXFP4, d0.total_ff);
-                for (const auto& dm : deferred_moe) {
+                constexpr uint32_t kBatch = 32u;
+                std::vector<uint8_t> up_b0(static_cast<std::size_t>(kBatch) * gc0->up_exp_bytes);
+                std::vector<uint8_t> up_b1(static_cast<std::size_t>(kBatch) * gc1->up_exp_bytes);
+                std::vector<uint8_t> dn_b0(static_cast<std::size_t>(kBatch) * gc0->dn_exp_bytes);
+                std::vector<uint8_t> dn_b1(static_cast<std::size_t>(kBatch) * gc1->dn_exp_bytes);
+                std::vector<uint32_t> order(E);
+                bool sorted_by_bias = false;
+                for (uint32_t dmi = 0u; dmi < n_dm; ++dmi) {
+                    const auto& dm = deferred_moe[dmi];
                     const auto& lw0 = layers_[dm.layer_idx];
-                    for (uint32_t e = 0; e < per_layer && gc0->used < gc0->capacity; ++e) {
-                        const uint32_t slot = gc0->used++;
-                        gc1->used = gc0->used;
-                        const uint8_t* up_e = lw0.host_moe_up_exps.data + static_cast<std::size_t>(e) * lw0.host_moe_up_exps.exp_bytes;
-                        const uint8_t* dn_e = lw0.host_moe_down_exps.data + static_cast<std::size_t>(e) * lw0.host_moe_down_exps.exp_bytes;
-                        if (gc0->is_gated && lw0.host_moe_gate_exps.valid()) {
-                            const uint8_t* gt_e = lw0.host_moe_gate_exps.data + static_cast<std::size_t>(e) * lw0.host_moe_gate_exps.exp_bytes;
-                            (void)dev0->copy_to_device_async(s0, *gc0->gate_buf, static_cast<std::size_t>(slot) * gc0->gate_exp_bytes,
-                                                             gt_e, gc0->gate_exp_bytes);
-                            (void)dev1->copy_to_device_async(s1, *gc1->gate_buf, static_cast<std::size_t>(slot) * gc1->gate_exp_bytes,
-                                                             gt_e + gc0->gate_exp_bytes, gc1->gate_exp_bytes);
-                        }
+                    const uint32_t per_layer = std::min<uint32_t>(E, base_per_layer + (dmi < rem_slots ? 1u : 0u));
+                    for (uint32_t e = 0u; e < E; ++e) order[e] = e;
+                    if (lw0.moe_exp_probs_b_host.size() >= E && !std::getenv("SI_NO_BIAS_SORT_PREPOP")) {
+                        const float* bp = lw0.moe_exp_probs_b_host.data();
+                        std::sort(order.begin(), order.end(), [bp](uint32_t a, uint32_t b) {
+                            return bp[a] > bp[b];
+                        });
+                        sorted_by_bias = true;
+                    }
+                    uint32_t idx = 0u;
+                    while (idx < per_layer && gc0->used < gc0->capacity) {
+                        const uint32_t cnt = std::min<uint32_t>({kBatch, per_layer - idx, gc0->capacity - gc0->used});
+                        const uint32_t slot0 = gc0->used;
                         if (gc0->split_mxfp4) {
-                            tp2_pack_mxfp4_split(up_e, mf0, gc0->lat_dim, up_src_rb, 0u, up_tmp0.data());
-                            tp2_pack_mxfp4_split(up_e + gc0->up_exp_bytes, mf1, gc1->lat_dim, up_src_rb, 0u, up_tmp1.data());
-                            tp2_pack_mxfp4_split(dn_e, gc0->lat_dim, mf0, dn_src_rb, sh0.moe_ffn_start >> 5u, dn_tmp0.data());
-                            tp2_pack_mxfp4_split(dn_e, gc1->lat_dim, mf1, dn_src_rb, sh1.moe_ffn_start >> 5u, dn_tmp1.data());
-                            (void)dev0->copy_to_device_async(s0, *gc0->up_buf, static_cast<std::size_t>(slot) * gc0->up_exp_bytes,
-                                                             up_tmp0.data(), gc0->up_exp_bytes);
-                            (void)dev1->copy_to_device_async(s1, *gc1->up_buf, static_cast<std::size_t>(slot) * gc1->up_exp_bytes,
-                                                             up_tmp1.data(), gc1->up_exp_bytes);
+                            tp2_moe_ram_pool_ref().parallel_for_static(cnt, [&](std::size_t bi, std::size_t ei) {
+                                for (std::size_t j = bi; j < ei; ++j) {
+                                    const uint32_t e = order[idx + static_cast<uint32_t>(j)];
+                                    const uint8_t* up_e = lw0.host_moe_up_exps.data + static_cast<std::size_t>(e) * lw0.host_moe_up_exps.exp_bytes;
+                                    const uint8_t* dn_e = lw0.host_moe_down_exps.data + static_cast<std::size_t>(e) * lw0.host_moe_down_exps.exp_bytes;
+                                    tp2_pack_mxfp4_split(up_e, mf0, gc0->lat_dim, up_src_rb, 0u, up_b0.data() + j * gc0->up_exp_bytes);
+                                    tp2_pack_mxfp4_split(up_e + gc0->up_exp_bytes, mf1, gc1->lat_dim, up_src_rb, 0u, up_b1.data() + j * gc1->up_exp_bytes);
+                                    tp2_pack_mxfp4_split(dn_e, gc0->lat_dim, mf0, dn_src_rb, sh0.moe_ffn_start >> 5u, dn_b0.data() + j * gc0->dn_exp_bytes);
+                                    tp2_pack_mxfp4_split(dn_e, gc1->lat_dim, mf1, dn_src_rb, sh1.moe_ffn_start >> 5u, dn_b1.data() + j * gc1->dn_exp_bytes);
+                                }
+                            });
+                            (void)dev0->copy_to_device_async(s0, *gc0->up_buf, static_cast<std::size_t>(slot0) * gc0->up_exp_bytes,
+                                                             up_b0.data(), static_cast<std::size_t>(cnt) * gc0->up_exp_bytes);
+                            (void)dev1->copy_to_device_async(s1, *gc1->up_buf, static_cast<std::size_t>(slot0) * gc1->up_exp_bytes,
+                                                             up_b1.data(), static_cast<std::size_t>(cnt) * gc1->up_exp_bytes);
+                            (void)dev0->copy_to_device_async(s0, *gc0->down_buf, static_cast<std::size_t>(slot0) * gc0->dn_exp_bytes,
+                                                             dn_b0.data(), static_cast<std::size_t>(cnt) * gc0->dn_exp_bytes);
+                            (void)dev1->copy_to_device_async(s1, *gc1->down_buf, static_cast<std::size_t>(slot0) * gc1->dn_exp_bytes,
+                                                             dn_b1.data(), static_cast<std::size_t>(cnt) * gc1->dn_exp_bytes);
+                            (void)dev0->synchronize();
+                            (void)dev1->synchronize();
+                            for (uint32_t j = 0u; j < cnt; ++j) {
+                                const uint32_t e = order[idx + j];
+                                const uint32_t slot = slot0 + j;
+                                gc0->slots[slot] = {dm.layer_idx, e, 0u, true};
+                                gc1->slots[slot] = {dm.layer_idx, e, 0u, true};
+                                const std::size_t key = static_cast<std::size_t>(dm.layer_idx) * E + e;
+                                gc0->slot_map[key] = static_cast<int32_t>(slot);
+                                gc1->slot_map[key] = static_cast<int32_t>(slot);
+                            }
+                            gc0->used += cnt;
+                            gc1->used = gc0->used;
                         } else {
-                            (void)dev0->copy_to_device_async(s0, *gc0->up_buf, static_cast<std::size_t>(slot) * gc0->up_exp_bytes,
-                                                             up_e, gc0->up_exp_bytes);
-                            (void)dev1->copy_to_device_async(s1, *gc1->up_buf, static_cast<std::size_t>(slot) * gc1->up_exp_bytes,
-                                                             up_e + gc0->up_exp_bytes, gc1->up_exp_bytes);
-                            tp2_pack_single_down_slice(dn_e, gc0->down_dtype, gc0->lat_dim, dm.total_ff, sh0.moe_ffn_start, mf0, dn_tmp0.data());
-                            tp2_pack_single_down_slice(dn_e, gc1->down_dtype, gc1->lat_dim, dm.total_ff, sh1.moe_ffn_start, mf1, dn_tmp1.data());
+                            for (uint32_t j = 0u; j < cnt; ++j) {
+                                const uint32_t e = order[idx + j];
+                                const uint32_t slot = gc0->used++;
+                                gc1->used = gc0->used;
+                                const uint8_t* up_e = lw0.host_moe_up_exps.data + static_cast<std::size_t>(e) * lw0.host_moe_up_exps.exp_bytes;
+                                const uint8_t* dn_e = lw0.host_moe_down_exps.data + static_cast<std::size_t>(e) * lw0.host_moe_down_exps.exp_bytes;
+                                if (gc0->is_gated && lw0.host_moe_gate_exps.valid()) {
+                                    const uint8_t* gt_e = lw0.host_moe_gate_exps.data + static_cast<std::size_t>(e) * lw0.host_moe_gate_exps.exp_bytes;
+                                    (void)dev0->copy_to_device_async(s0, *gc0->gate_buf, static_cast<std::size_t>(slot) * gc0->gate_exp_bytes,
+                                                                     gt_e, gc0->gate_exp_bytes);
+                                    (void)dev1->copy_to_device_async(s1, *gc1->gate_buf, static_cast<std::size_t>(slot) * gc1->gate_exp_bytes,
+                                                                     gt_e + gc0->gate_exp_bytes, gc1->gate_exp_bytes);
+                                }
+                                (void)dev0->copy_to_device_async(s0, *gc0->up_buf, static_cast<std::size_t>(slot) * gc0->up_exp_bytes,
+                                                                 up_e, gc0->up_exp_bytes);
+                                (void)dev1->copy_to_device_async(s1, *gc1->up_buf, static_cast<std::size_t>(slot) * gc1->up_exp_bytes,
+                                                                 up_e + gc0->up_exp_bytes, gc1->up_exp_bytes);
+                                tp2_pack_single_down_slice(dn_e, gc0->down_dtype, gc0->lat_dim, dm.total_ff, sh0.moe_ffn_start, mf0, dn_b0.data());
+                                tp2_pack_single_down_slice(dn_e, gc1->down_dtype, gc1->lat_dim, dm.total_ff, sh1.moe_ffn_start, mf1, dn_b1.data());
+                                (void)dev0->copy_to_device_async(s0, *gc0->down_buf, static_cast<std::size_t>(slot) * gc0->dn_exp_bytes,
+                                                                 dn_b0.data(), gc0->dn_exp_bytes);
+                                (void)dev1->copy_to_device_async(s1, *gc1->down_buf, static_cast<std::size_t>(slot) * gc1->dn_exp_bytes,
+                                                                 dn_b1.data(), gc1->dn_exp_bytes);
+                                gc0->slots[slot] = {dm.layer_idx, e, 0u, true};
+                                gc1->slots[slot] = {dm.layer_idx, e, 0u, true};
+                                const std::size_t key = static_cast<std::size_t>(dm.layer_idx) * E + e;
+                                gc0->slot_map[key] = static_cast<int32_t>(slot);
+                                gc1->slot_map[key] = static_cast<int32_t>(slot);
+                            }
                         }
-                        (void)dev0->copy_to_device_async(s0, *gc0->down_buf, static_cast<std::size_t>(slot) * gc0->dn_exp_bytes,
-                                                         dn_tmp0.data(), gc0->dn_exp_bytes);
-                        (void)dev1->copy_to_device_async(s1, *gc1->down_buf, static_cast<std::size_t>(slot) * gc1->dn_exp_bytes,
-                                                         dn_tmp1.data(), gc1->dn_exp_bytes);
-                        gc0->slots[slot] = {dm.layer_idx, e, 0u, true};
-                        gc1->slots[slot] = {dm.layer_idx, e, 0u, true};
-                        const std::size_t key = static_cast<std::size_t>(dm.layer_idx) * E + e;
-                        gc0->slot_map[key] = static_cast<int32_t>(slot);
-                        gc1->slot_map[key] = static_cast<int32_t>(slot);
+                        idx += cnt;
                     }
                 }
                 (void)dev0->synchronize();
                 (void)dev1->synchronize();
+                if (sorted_by_bias) SI_LOG_INFO("TP=2 VRAM prepop sorted by router bias (moe_exp_probs_b)");
                 const double vram_gib = static_cast<double>(gc0->capacity) * static_cast<double>(slot0_b + slot1_b) / (1024.0 * 1024.0 * 1024.0);
                 SI_LOG_INFO("TP=2 Memory Regime 2 (Full-RAM + Synchronized 2-GPU Hot-VRAM): Tier1 VRAM=%u/%u paired half-slots across 2 GPUs (%.2f GiB), Full RAM=%.2f GiB across %zu MoE layers (0 NVMe I/O)",
                             gc0->used, gc0->capacity, vram_gib,
@@ -1297,7 +1348,8 @@ static ThreadPool& tp2_moe_ram_pool();
 bool TransformerModel::promote_gpu_expert_tp2(uint32_t layer_idx, uint32_t eid,
                                               const HostStackedExps& host_gate,
                                               const HostStackedExps& host_up,
-                                              const HostStackedExps& host_dn) {
+                                              const HostStackedExps& host_dn,
+                                              bool use_bg_stream) {
     Device* dev0 = plan_.layers[0].tp_shards[0].device;
     Device* dev1 = tp_peer_dev_;
     GpuExpertCache* gc0 = gpu_cache_for(dev0);
@@ -1357,16 +1409,12 @@ bool TransformerModel::promote_gpu_expert_tp2(uint32_t layer_idx, uint32_t eid,
             if (p0 && p1) { promo_slot_pin_[0] = std::move(*p0); promo_slot_pin_[1] = std::move(*p1); }
         }
         if (tp_cputail_active_ && layers_[vlayer].zc_moe_slot_map && tp_peer_layers_[vlayer].zc_moe_slot_map) {
-            const uint32_t ridx = promo_ring_idx_ % kPromoRingSlots;
             const std::size_t voff = static_cast<std::size_t>(veid) * sizeof(int32_t);
-            if (promo_slot_pin_[0] && promo_slot_pin_[0]->host_ptr() && promo_slot_pin_[1] && promo_slot_pin_[1]->host_ptr()) {
-                auto* sp0 = static_cast<int32_t*>(promo_slot_pin_[0]->host_ptr()) + ridx * 2u;
-                auto* sp1 = static_cast<int32_t*>(promo_slot_pin_[1]->host_ptr()) + ridx * 2u;
-                sp0[0] = -1; sp1[0] = -1;
-                (void)dev0->copy_to_device_async(dev0->default_stream(), *layers_[vlayer].zc_moe_slot_map, voff, &sp0[0], sizeof(int32_t));
-                (void)dev1->copy_to_device_async(dev1->default_stream(), *tp_peer_layers_[vlayer].zc_moe_slot_map, voff, &sp1[0], sizeof(int32_t));
+            const int32_t neg1 = -1;
+            if (use_bg_stream) {
+                (void)dev0->copy_to_device_bg(*layers_[vlayer].zc_moe_slot_map, voff, &neg1, sizeof(int32_t));
+                (void)dev1->copy_to_device_bg(*tp_peer_layers_[vlayer].zc_moe_slot_map, voff, &neg1, sizeof(int32_t));
             } else {
-                const int32_t neg1 = -1;
                 (void)dev0->copy_to_device_async(dev0->default_stream(), *layers_[vlayer].zc_moe_slot_map, voff, &neg1, sizeof(int32_t));
                 (void)dev1->copy_to_device_async(dev1->default_stream(), *tp_peer_layers_[vlayer].zc_moe_slot_map, voff, &neg1, sizeof(int32_t));
             }
@@ -1375,39 +1423,26 @@ bool TransformerModel::promote_gpu_expert_tp2(uint32_t layer_idx, uint32_t eid,
 
     Stream& s0 = dev0->default_stream();
     Stream& s1 = dev1->default_stream();
-    if (promo_ring_epoch_used_ >= kPromoRingSlots) {
+    if (!use_bg_stream && promo_ring_epoch_used_ >= kPromoRingSlots) {
         (void)s0.synchronize();
         (void)s1.synchronize();
         promo_ring_epoch_used_ = 0u;
     }
     const uint32_t ridx = promo_ring_idx_++ % kPromoRingSlots;
     ++promo_ring_epoch_used_;
-
-    if (!promo_slot_pin_[0]) {
-        auto p0 = dev0->allocate(static_cast<std::size_t>(kPromoRingSlots) * 2u * sizeof(int32_t), MemDomain::HostPinned);
-        auto p1 = dev1->allocate(static_cast<std::size_t>(kPromoRingSlots) * 2u * sizeof(int32_t), MemDomain::HostPinned);
-        if (p0 && p1) { promo_slot_pin_[0] = std::move(*p0); promo_slot_pin_[1] = std::move(*p1); }
-    }
-    if (!promo_up_pin_[0] && gc0->up_exp_bytes > 0u && gc1->up_exp_bytes > 0u) {
-        auto u0 = dev0->allocate(static_cast<std::size_t>(kPromoRingSlots) * gc0->up_exp_bytes, MemDomain::HostPinned);
-        auto u1 = dev1->allocate(static_cast<std::size_t>(kPromoRingSlots) * gc1->up_exp_bytes, MemDomain::HostPinned);
-        if (u0 && u1) { promo_up_pin_[0] = std::move(*u0); promo_up_pin_[1] = std::move(*u1); }
-    }
-    if (!promo_dn_pin_[0] && gc0->dn_exp_bytes > 0u && gc1->dn_exp_bytes > 0u) {
-        auto d0 = dev0->allocate(static_cast<std::size_t>(kPromoRingSlots) * gc0->dn_exp_bytes, MemDomain::HostPinned);
-        auto d1 = dev1->allocate(static_cast<std::size_t>(kPromoRingSlots) * gc1->dn_exp_bytes, MemDomain::HostPinned);
-        if (d0 && d1) { promo_dn_pin_[0] = std::move(*d0); promo_dn_pin_[1] = std::move(*d1); }
-    }
+    (void)ridx;
 
     const uint8_t* up_e = host_up.data + static_cast<std::size_t>(eid) * host_up.exp_bytes;
     const uint8_t* dn_e = host_dn.data + static_cast<std::size_t>(eid) * host_dn.exp_bytes;
+    auto h2d = [&](Device* d, Stream& s, Buffer& dst, std::size_t off, const void* src, std::size_t bytes) -> bool {
+        return use_bg_stream ? d->copy_to_device_bg(dst, off, src, bytes).is_ok()
+                             : d->copy_to_device_async(s, dst, off, src, bytes).is_ok();
+    };
 
     if (gc0->is_gated && host_gate.valid()) {
         const uint8_t* gt_e = host_gate.data + static_cast<std::size_t>(eid) * host_gate.exp_bytes;
-        if (!dev0->copy_to_device_async(s0, *gc0->gate_buf, static_cast<std::size_t>(slot) * gc0->gate_exp_bytes,
-                                        gt_e, gc0->gate_exp_bytes).is_ok() ||
-            !dev1->copy_to_device_async(s1, *gc1->gate_buf, static_cast<std::size_t>(slot) * gc1->gate_exp_bytes,
-                                        gt_e + gc0->gate_exp_bytes, gc1->gate_exp_bytes).is_ok()) {
+        if (!h2d(dev0, s0, *gc0->gate_buf, static_cast<std::size_t>(slot) * gc0->gate_exp_bytes, gt_e, gc0->gate_exp_bytes) ||
+            !h2d(dev1, s1, *gc1->gate_buf, static_cast<std::size_t>(slot) * gc1->gate_exp_bytes, gt_e + gc0->gate_exp_bytes, gc1->gate_exp_bytes)) {
             return false;
         }
     }
@@ -1472,26 +1507,10 @@ bool TransformerModel::promote_gpu_expert_tp2(uint32_t layer_idx, uint32_t eid,
             tp2_pack_single_down_slice(dn_e, gc0->down_dtype, gc0->lat_dim, total_ff, sh0.moe_ffn_start, sh0.moe_ffn_count, dn_tmp0.data());
             tp2_pack_single_down_slice(dn_e, gc1->down_dtype, gc1->lat_dim, total_ff, sh1.moe_ffn_start, sh1.moe_ffn_count, dn_tmp1.data());
         }
-        if (!dev0->copy_to_device_async(s0, *gc0->up_buf, static_cast<std::size_t>(slot) * gc0->up_exp_bytes,
-                                        up0_src, gc0->up_exp_bytes).is_ok() ||
-            !dev1->copy_to_device_async(s1, *gc1->up_buf, static_cast<std::size_t>(slot) * gc1->up_exp_bytes,
-                                        up1_src, gc1->up_exp_bytes).is_ok() ||
-            !dev0->copy_to_device_async(s0, *gc0->down_buf, static_cast<std::size_t>(slot) * gc0->dn_exp_bytes,
-                                        dn_tmp0.data(), gc0->dn_exp_bytes).is_ok() ||
-            !dev1->copy_to_device_async(s1, *gc1->down_buf, static_cast<std::size_t>(slot) * gc1->dn_exp_bytes,
-                                        dn_tmp1.data(), gc1->dn_exp_bytes).is_ok()) {
-            return false;
-        }
-    } else {
-        static thread_local std::vector<uint8_t> dn_tmp0, dn_tmp1;
-        dn_tmp0.resize(gc0->dn_exp_bytes);
-        dn_tmp1.resize(gc1->dn_exp_bytes);
-        tp2_pack_single_down_slice(dn_e, gc0->down_dtype, gc0->lat_dim, total_ff, sh0.moe_ffn_start, sh0.moe_ffn_count, dn_tmp0.data());
-        tp2_pack_single_down_slice(dn_e, gc1->down_dtype, gc1->lat_dim, total_ff, sh1.moe_ffn_start, sh1.moe_ffn_count, dn_tmp1.data());
-        if (!dev0->copy_to_device(*gc0->up_buf, static_cast<std::size_t>(slot) * gc0->up_exp_bytes, up_e, gc0->up_exp_bytes).is_ok() ||
-            !dev1->copy_to_device(*gc1->up_buf, static_cast<std::size_t>(slot) * gc1->up_exp_bytes, up_e + gc0->up_exp_bytes, gc1->up_exp_bytes).is_ok() ||
-            !dev0->copy_to_device(*gc0->down_buf, static_cast<std::size_t>(slot) * gc0->dn_exp_bytes, dn_tmp0.data(), gc0->dn_exp_bytes).is_ok() ||
-            !dev1->copy_to_device(*gc1->down_buf, static_cast<std::size_t>(slot) * gc1->dn_exp_bytes, dn_tmp1.data(), gc1->dn_exp_bytes).is_ok()) {
+        if (!h2d(dev0, s0, *gc0->up_buf, static_cast<std::size_t>(slot) * gc0->up_exp_bytes, up0_src, gc0->up_exp_bytes) ||
+            !h2d(dev1, s1, *gc1->up_buf, static_cast<std::size_t>(slot) * gc1->up_exp_bytes, up1_src, gc1->up_exp_bytes) ||
+            !h2d(dev0, s0, *gc0->down_buf, static_cast<std::size_t>(slot) * gc0->dn_exp_bytes, dn_tmp0.data(), gc0->dn_exp_bytes) ||
+            !h2d(dev1, s1, *gc1->down_buf, static_cast<std::size_t>(slot) * gc1->dn_exp_bytes, dn_tmp1.data(), gc1->dn_exp_bytes)) {
             return false;
         }
     }
@@ -1502,23 +1521,16 @@ bool TransformerModel::promote_gpu_expert_tp2(uint32_t layer_idx, uint32_t eid,
     gc1->slot_map[key] = static_cast<int32_t>(slot);
     if (tp_cputail_active_ && layers_[layer_idx].zc_moe_slot_map && tp_peer_layers_[layer_idx].zc_moe_slot_map) {
         const std::size_t eoff = static_cast<std::size_t>(eid) * sizeof(int32_t);
-        if (promo_slot_pin_[0] && promo_slot_pin_[0]->host_ptr() && promo_slot_pin_[1] && promo_slot_pin_[1]->host_ptr()) {
-            auto* sp0 = static_cast<int32_t*>(promo_slot_pin_[0]->host_ptr()) + ridx * 2u;
-            auto* sp1 = static_cast<int32_t*>(promo_slot_pin_[1]->host_ptr()) + ridx * 2u;
-            sp0[1] = static_cast<int32_t>(slot);
-            sp1[1] = static_cast<int32_t>(slot);
-            (void)dev0->copy_to_device_async(s0, *layers_[layer_idx].zc_moe_slot_map, eoff, &sp0[1], sizeof(int32_t));
-            (void)dev1->copy_to_device_async(s1, *tp_peer_layers_[layer_idx].zc_moe_slot_map, eoff, &sp1[1], sizeof(int32_t));
-        } else {
-            const int32_t s32 = static_cast<int32_t>(slot);
-            (void)dev0->copy_to_device_async(s0, *layers_[layer_idx].zc_moe_slot_map, eoff, &s32, sizeof(int32_t));
-            (void)dev1->copy_to_device_async(s1, *tp_peer_layers_[layer_idx].zc_moe_slot_map, eoff, &s32, sizeof(int32_t));
-        }
+        const int32_t s32 = static_cast<int32_t>(slot);
+        (void)h2d(dev0, s0, *layers_[layer_idx].zc_moe_slot_map, eoff, &s32, sizeof(int32_t));
+        (void)h2d(dev1, s1, *tp_peer_layers_[layer_idx].zc_moe_slot_map, eoff, &s32, sizeof(int32_t));
     }
     ++stats_.moe_expert_promotions;
     return true;
 }
 
+static ThreadPool& tp2_moe_ram_pool();
+ThreadPool& tp2_moe_ram_pool_ref() { return tp2_moe_ram_pool(); }
 static ThreadPool& tp2_moe_ram_pool() {
     static ThreadPool pool([]() -> std::size_t {
         if (const char* env_t = std::getenv("SI_MOE_THREADS")) {
@@ -1559,6 +1571,7 @@ static void tp2_wc_copy(void* dst, const void* src, std::size_t bytes) noexcept 
 }
 
 void TransformerModel::cputail_stop_worker() {
+    cputail_finish_async_promote_tp2();
     tp2_moe_ram_pool().set_active_spin(false);
     if (!cputail_worker_.joinable()) return;
     cputail_abort_.store(true, std::memory_order_release);
@@ -1784,16 +1797,20 @@ void TransformerModel::cputail_begin_step(uint32_t /*seq_q*/) {
     cputail_cv_.notify_all();
 }
 
-void TransformerModel::cputail_end_step(bool abort) {
+void TransformerModel::cputail_end_step(bool abort, bool keep_spin) {
     cputail_armed_ = false;
     if (!tp_cputail_active_ || !cputail_worker_.joinable()) return;
     if (abort) cputail_abort_.store(true, std::memory_order_release);
     std::unique_lock<std::mutex> lk(cputail_mu_);
     cputail_cv_.wait(lk, [&]() { return !cputail_busy_; });
-    tp2_moe_ram_pool().set_active_spin(false);
+    if (!keep_spin || abort) tp2_moe_ram_pool().set_active_spin(false);
 }
 
-void TransformerModel::cputail_promote_hot_experts_tp2(uint32_t max_promos) {
+void TransformerModel::cputail_release_spin() {
+    if (tp_cputail_active_) tp2_moe_ram_pool().set_active_spin(false);
+}
+
+void TransformerModel::cputail_promote_hot_experts_tp2(uint32_t max_promos, bool use_bg_stream) {
     if (!tp_cputail_active_ || !cputail_hits_buf_ || max_promos == 0u) return;
     promo_ring_epoch_used_ = 0u;
     Device* dev0 = plan_.layers[0].tp_shards[0].device;
@@ -1832,7 +1849,7 @@ void TransformerModel::cputail_promote_hot_experts_tp2(uint32_t max_promos) {
         }
     }
 
-    const uint32_t min_h = (cputail_step_seq_ <= 25u) ? 2u : (cputail_step_seq_ <= 60u ? 4u : 6u);
+    const uint32_t min_h = (cputail_step_seq_ <= 20u) ? 2u : (cputail_step_seq_ <= 60u ? 4u : 6u);
     for (uint32_t li : cputail_moe_layers_) {
         const std::size_t base = static_cast<std::size_t>(li) * E;
         for (uint32_t e = 0u; e < E; ++e) {
@@ -1855,7 +1872,31 @@ void TransformerModel::cputail_promote_hot_experts_tp2(uint32_t max_promos) {
     for (std::size_t i = 0; i < k; ++i) {
         const auto& lw0 = layers_[cands[i].li];
         (void)promote_gpu_expert_tp2(cands[i].li, cands[i].eid,
-                                     lw0.host_moe_gate_exps, lw0.host_moe_up_exps, lw0.host_moe_down_exps);
+                                     lw0.host_moe_gate_exps, lw0.host_moe_up_exps, lw0.host_moe_down_exps,
+                                     use_bg_stream);
+    }
+}
+
+void TransformerModel::cputail_start_async_promote_tp2(uint32_t max_promos) {
+    cputail_finish_async_promote_tp2();
+    if (!tp_cputail_active_ || !cputail_hits_buf_ || max_promos == 0u) {
+        cputail_release_spin();
+        return;
+    }
+    promo_bg_thread_ = std::thread([this, max_promos]() {
+        cputail_promote_hot_experts_tp2(max_promos, true);
+        cputail_release_spin();
+    });
+}
+
+void TransformerModel::cputail_finish_async_promote_tp2() {
+    if (promo_bg_thread_.joinable()) {
+        promo_bg_thread_.join();
+        if (tp_peer_dev_ && !plan_.layers.empty() && !plan_.layers[0].tp_shards.empty()) {
+            Device* dev0 = plan_.layers[0].tp_shards[0].device;
+            (void)dev0->sync_bg_copies_on_default();
+            (void)tp_peer_dev_->sync_bg_copies_on_default();
+        }
     }
 }
 
@@ -2448,13 +2489,13 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_tp2(
             norm_b[r] = *nb;
             proj_out[r] = *po;
             if (cfg_.is_hc() && cfg_.hc_static) {
-                if (!(st = run_static_hc_read(*devs[r], *hs[r], *lws[r]->shc_attn.read.buf, *lws[r]->attn_norm.buf, *norm_b[r], seq_q))) return st;
                 if (lws[r]->shc_moe_read.buf && lws[r]->ffn_pre_exp_norm.buf) {
                     auto sb = ensure_scratch(*devs[r], scs[r]->moe_shortcut, h_bytes);
                     if (!sb) return sb.status();
                     shortcut_b[r] = *sb;
                     if (!(st = run_static_hc_read(*devs[r], *hs[r], *lws[r]->shc_moe_read.buf, *lws[r]->ffn_pre_exp_norm.buf, *shortcut_b[r], seq_q))) return st;
                 }
+                if (!(st = run_static_hc_read(*devs[r], *hs[r], *lws[r]->shc_attn.read.buf, *lws[r]->attn_norm.buf, *norm_b[r], seq_q))) return st;
             } else if (cfg_.is_hc()) {
                 auto inj = ensure_scratch(*devs[r], scs[r]->hc_inj, static_cast<std::size_t>(seq_q) * HC * sizeof(float));
                 if (!inj) return inj.status();
@@ -2490,10 +2531,10 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_tp2(
 
                 if (has_qkvz) {
                     if (!(st = devs[r]->op_gemm(*streams[r], *norm_b[r], *lw.gdn_in_qkvz.buf, **qkvz_or,
-                                                {.M = seq_q, .N = qkvz_cols, .K = H, .trans_b = true, .b_dtype = lw.gdn_in_qkvz.dtype}))) return st;
+                                                {.M = seq_q, .N = qkvz_cols, .K = H, .trans_b = true, .b_dtype = lw.gdn_in_qkvz.dtype, .reuse_a_preq = true}))) return st;
                 } else {
                     if (!(st = devs[r]->op_gemm(*streams[r], *norm_b[r], *lw.gdn_in_qkv.buf, **qkvz_or,
-                                                {.M = seq_q, .N = conv_d, .K = H, .trans_b = true, .b_dtype = lw.gdn_in_qkv.dtype}))) return st;
+                                                {.M = seq_q, .N = conv_d, .K = H, .trans_b = true, .b_dtype = lw.gdn_in_qkv.dtype, .reuse_a_preq = true}))) return st;
                 }
                 BufferPtr z_sep, ba_b, a_sep;
                 if (!has_qkvz && lw.gdn_in_z.buf) {
@@ -2568,10 +2609,12 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_tp2(
                 auto& lw = *lws[r];
                 const uint32_t v_dim = lw.gdn_state.n_v_heads * lw.gdn_state.head_v_dim;
                 if (!(st = devs[r]->op_gemm(*streams[r], *scs[r]->gdn_out, *lw.gdn_out.buf, *proj_out[r],
-                                            {.M = seq_q, .N = H, .K = v_dim, .trans_b = true, .b_dtype = lw.gdn_out.dtype}))) return st;
+                                            {.M = seq_q, .N = H, .K = v_dim, .trans_b = true, .b_dtype = lw.gdn_out.dtype, .reuse_a_preq = true}))) return st;
             }
             const bool fuse_attn_shc = (cfg_.is_hc() && cfg_.hc_static && !lws[0]->post_attn_norm.buf);
-            if (!fuse_attn_shc) {
+            const bool fuse_attn_dhc = (cfg_.is_hc() && !cfg_.hc_static && !lws[0]->post_attn_norm.buf &&
+                                        seq_q <= 8u && lws[0]->has_ffn && lws[0]->hc_ffn.norm.buf != nullptr);
+            if (!fuse_attn_shc && !fuse_attn_dhc) {
                 std::vector<Buffer*> ar_ptrs = {proj_out[0].get(), proj_out[1].get()};
                 if (!(st = tp_full_comm_->all_reduce_sum(ar_ptrs, seq_q * H))) return st;
                 ++stats_.all_reduce_collectives;
@@ -2596,12 +2639,12 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_tp2(
                     auto qgate = ensure_scratch(*devs[r], scs[r]->q_gate, static_cast<std::size_t>(seq_q) * sq_dim * sizeof(float));
                     if (!qgb || !qgate) return Status::out_of_memory("TP=2 Q-gate scratch failed");
                     if (!(st = devs[r]->op_gemm(*streams[r], *norm_b[r], *lw.wq.buf, **qgb,
-                                                {.M = seq_q, .N = 2u * sq_dim, .K = H, .trans_b = true, .b_dtype = lw.wq.dtype}))) return st;
+                                                {.M = seq_q, .N = 2u * sq_dim, .K = H, .trans_b = true, .b_dtype = lw.wq.dtype, .reuse_a_preq = true}))) return st;
                     if (!(st = devs[r]->op_q_gate_split(*streams[r], **qgb, **qb, **qgate,
                                                         {.tokens = seq_q, .n_heads = sq_h, .head_dim = cfg_.head_dim}))) return st;
                 } else {
                     if (!(st = devs[r]->op_gemm(*streams[r], *norm_b[r], *lw.wq.buf, **qb,
-                                                {.M = seq_q, .N = sq_dim, .K = H, .trans_b = true, .b_dtype = lw.wq.dtype}))) return st;
+                                                {.M = seq_q, .N = sq_dim, .K = H, .trans_b = true, .b_dtype = lw.wq.dtype, .reuse_a_preq = true}))) return st;
                 }
                 if (!(st = devs[r]->op_gemm(*streams[r], *norm_b[r], *lw.wk.buf, **kb,
                                             {.M = seq_q, .N = skv_dim, .K = H, .trans_b = true, .b_dtype = lw.wk.dtype, .reuse_a_preq = true}))) return st;
@@ -2652,7 +2695,9 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_tp2(
                                             {.M = seq_q, .N = H, .K = sq_dim, .trans_b = true, .b_dtype = lw.wo.dtype}))) return st;
             }
             const bool fuse_attn_shc = (cfg_.is_hc() && cfg_.hc_static && !lws[0]->post_attn_norm.buf);
-            if (!fuse_attn_shc) {
+            const bool fuse_attn_dhc = (cfg_.is_hc() && !cfg_.hc_static && !lws[0]->post_attn_norm.buf &&
+                                        seq_q <= 8u && lws[0]->has_ffn && lws[0]->hc_ffn.norm.buf != nullptr);
+            if (!fuse_attn_shc && !fuse_attn_dhc) {
                 std::vector<Buffer*> ar_ptrs = {proj_out[0].get(), proj_out[1].get()};
                 if (!(st = tp_full_comm_->all_reduce_sum(ar_ptrs, seq_q * H))) return st;
                 ++stats_.all_reduce_collectives;
@@ -2678,6 +2723,26 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_tp2(
                 stats_.cross_device_bytes += h_bytes * 2u;
                 for (int r = 0; r < 2; ++r) {
                     if (!(st = run_static_hc_write(*devs[r], *hs[r], *lws[r]->shc_attn.mix.buf, *lws[r]->shc_attn.write.buf, *proj_out[r], seq_q))) return st;
+                }
+            }
+        } else if (cfg_.is_hc() && !cfg_.hc_static && !lws[0]->post_attn_norm.buf &&
+                   seq_q <= 8u && lws[0]->has_ffn && lws[0]->hc_ffn.norm.buf != nullptr) {
+            Status fst = dev0.op_allreduce_hc_write_norm_q8_peer_pair(
+                dev1, *proj_out[0], *proj_out[1], *hs[0], *hs[1],
+                *attn_hc_inj[0], *attn_hc_inj[1],
+                *lws[0]->hc_ffn.norm.buf, *lws[1]->hc_ffn.norm.buf,
+                seq_q, H, cfg_.hc_count, cfg_.rms_norm_eps, cfg_.rms_norm_add_one);
+            if (fst) {
+                ++stats_.all_reduce_collectives;
+                stats_.cross_device_bytes += h_bytes * 2u;
+            } else {
+                std::vector<Buffer*> ar_ptrs = {proj_out[0].get(), proj_out[1].get()};
+                if (!(st = tp_full_comm_->all_reduce_sum(ar_ptrs, seq_q * H))) return st;
+                ++stats_.all_reduce_collectives;
+                stats_.cross_device_bytes += h_bytes * 2u;
+                for (int r = 0; r < 2; ++r) {
+                    pending_hc_y[r] = proj_out[r];
+                    pending_hc_inj[r] = attn_hc_inj[r];
                 }
             }
         } else for (int r = 0; r < 2; ++r) {
@@ -2753,11 +2818,11 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_tp2(
                     if (!(st = devs[r]->op_silu_mul(*streams[r], **gb, **ub, **ab, {.count = seq_q * ff, .gelu = cfg_.use_gelu}))) return st;
                 } else {
                     if (!(st = devs[r]->op_gemm(*streams[r], *ffn_norm_b[r], *lw.ffn_up.buf, **ub,
-                                                {.M = seq_q, .N = ff, .K = H, .trans_b = true, .b_dtype = lw.ffn_up.dtype}))) return st;
+                                                {.M = seq_q, .N = ff, .K = H, .trans_b = true, .b_dtype = lw.ffn_up.dtype, .reuse_a_preq = true}))) return st;
                     if (!(st = run_relu_clamp_sqr(*devs[r], **ub, **ab, seq_q * ff))) return st;
                 }
                 if (!(st = devs[r]->op_gemm(*streams[r], **ab, *lw.ffn_down.buf, *down_b[r],
-                                            {.M = seq_q, .N = H, .K = ff, .trans_b = true, .b_dtype = lw.ffn_down.dtype}))) return st;
+                                            {.M = seq_q, .N = H, .K = ff, .trans_b = true, .b_dtype = lw.ffn_down.dtype, .reuse_a_preq = true}))) return st;
             }
             const bool fuse_ffn_shc = (cfg_.is_hc() && cfg_.hc_static && !lws[0]->post_ffn_norm.buf);
             if (!fuse_ffn_shc) {
@@ -2926,7 +2991,7 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_tp2(
                                                         {.M = seq_q, .N = sff, .K = H, .trans_b = true, .b_dtype = lw.shexp_up.dtype}))) return st;
                             if (!(st = run_relu_clamp_sqr(*devs[r], **su, **sa, seq_q * sff))) return st;
                             if (!(st = devs[r]->op_gemm(*streams[r], **sa, *lw.shexp_down.buf, *shexp_out[r],
-                                                        {.M = seq_q, .N = H, .K = sff, .trans_b = true, .b_dtype = lw.shexp_down.dtype}))) return st;
+                                                        {.M = seq_q, .N = H, .K = sff, .trans_b = true, .b_dtype = lw.shexp_down.dtype, .reuse_a_preq = true}))) return st;
                             if (r == 1) shexp_async = true;
                         }
                     } else {
@@ -2991,7 +3056,7 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_tp2(
                     }
                     if (has_shexp && shexp_async) {
                         if (!(st = devs[r]->op_gemm(*streams[r], *lu_in, *lw.moe_latent_up.buf, *moe_out[r],
-                                                    {.M = seq_q, .N = h_cnts[r], .K = exp_dim, .trans_b = true, .b_dtype = lw.moe_latent_up.dtype}))) return st;
+                                                    {.M = seq_q, .N = h_cnts[r], .K = exp_dim, .trans_b = true, .b_dtype = lw.moe_latent_up.dtype, .reuse_a_preq = (lw.moe_routed_norm.buf != nullptr)}))) return st;
                         if (!(st = devs[r]->op_add(*streams[r], *shexp_out[r], *moe_out[r], *shexp_out[r],
                                                    {.count = seq_q * h_cnts[r], .dst_stride = H, .src_stride = h_cnts[r], .dst_col_off = h_offs[r]}))) return st;
                         moe_out[r] = shexp_out[r];
@@ -3050,10 +3115,15 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_tp2(
                         if (!(st = devs[r]->op_add(*streams[r], *moe_out[r], **so, *moe_out[r], {.count = seq_q * H}))) return st;
                     }
                 }
-                std::vector<Buffer*> out_ar = {moe_out[0].get(), moe_out[1].get()};
-                if (!(st = tp_full_comm_->all_reduce_sum(out_ar, seq_q * H))) return st;
-                ++stats_.all_reduce_collectives;
-                stats_.cross_device_bytes += h_bytes * 2u;
+                const bool fuse_ffn_dhc = (cfg_.is_hc() && !cfg_.hc_static && !lws[0]->post_ffn_norm.buf &&
+                                           seq_q <= 8u && l + 1u < cfg_.num_layers &&
+                                           !layers_[l + 1u].ple.active && layers_[l + 1u].hc_attn.norm.buf != nullptr);
+                if (!fuse_ffn_dhc) {
+                    std::vector<Buffer*> out_ar = {moe_out[0].get(), moe_out[1].get()};
+                    if (!(st = tp_full_comm_->all_reduce_sum(out_ar, seq_q * H))) return st;
+                    ++stats_.all_reduce_collectives;
+                    stats_.cross_device_bytes += h_bytes * 2u;
+                }
                 down_b[0] = moe_out[0];
                 down_b[1] = moe_out[1];
             }
@@ -3077,6 +3147,28 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_tp2(
                 stats_.cross_device_bytes += h_bytes * 2u;
                 for (int r = 0; r < 2; ++r) {
                     if (!(st = run_static_hc_write(*devs[r], *hs[r], *lws[r]->shc_ffn.mix.buf, *lws[r]->shc_ffn.write.buf, *down_b[r], seq_q))) return st;
+                }
+            }
+        } else if (cfg_.is_hc() && !cfg_.hc_static && !lws[0]->post_ffn_norm.buf &&
+                   seq_q <= 8u && l + 1u < cfg_.num_layers && lws[0]->is_moe_layer &&
+                   !lws[0]->moe_latent_down.buf &&
+                   !layers_[l + 1u].ple.active && layers_[l + 1u].hc_attn.norm.buf != nullptr) {
+            Status fst = dev0.op_allreduce_hc_write_norm_q8_peer_pair(
+                dev1, *down_b[0], *down_b[1], *hs[0], *hs[1],
+                *ffn_hc_inj[0], *ffn_hc_inj[1],
+                *layers_[l + 1u].hc_attn.norm.buf, *tp_peer_layers_[l + 1u].hc_attn.norm.buf,
+                seq_q, H, cfg_.hc_count, cfg_.rms_norm_eps, cfg_.rms_norm_add_one);
+            if (fst) {
+                ++stats_.all_reduce_collectives;
+                stats_.cross_device_bytes += h_bytes * 2u;
+            } else {
+                std::vector<Buffer*> out_ar = {down_b[0].get(), down_b[1].get()};
+                if (!(st = tp_full_comm_->all_reduce_sum(out_ar, seq_q * H))) return st;
+                ++stats_.all_reduce_collectives;
+                stats_.cross_device_bytes += h_bytes * 2u;
+                for (int r = 0; r < 2; ++r) {
+                    pending_hc_y[r] = down_b[r];
+                    pending_hc_inj[r] = ffn_hc_inj[r];
                 }
             }
         } else for (int r = 0; r < 2; ++r) {
@@ -3171,7 +3263,7 @@ StatusOr<std::vector<float>> TransformerModel::run_lm_head_last_tp2(
         if (!lb) return lb.status();
         logits_b[r] = *lb;
         if (!(st = d.op_gemm(ds, **fn, *lmh.buf, *logits_b[r],
-                             {.M = 1u, .N = vc, .K = H, .trans_b = true, .b_dtype = lmh.dtype}))) return st;
+                             {.M = 1u, .N = vc, .K = H, .trans_b = true, .b_dtype = lmh.dtype, .reuse_a_preq = true}))) return st;
     }
 
     std::vector<float> logits(cfg_.vocab_size);
@@ -3233,7 +3325,7 @@ StatusOr<int32_t> TransformerModel::forward_decode_greedy_tp2(int32_t token, uin
             auto lb = ensure_scratch(d, sc.logits, static_cast<std::size_t>(vc) * sizeof(float));
             if (!lb) return lb.status();
             if (!(st = d.op_gemm(ds, **fn, *lmh.buf, **lb,
-                                 {.M = 1u, .N = vc, .K = H, .trans_b = true, .b_dtype = lmh.dtype}))) return st;
+                                 {.M = 1u, .N = vc, .K = H, .trans_b = true, .b_dtype = lmh.dtype, .reuse_a_preq = true}))) return st;
         }
         return Status::ok();
     };

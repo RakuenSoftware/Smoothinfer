@@ -1304,6 +1304,13 @@ void vec_dot_mxfp4_q8_1_x4_avx2(const BlockQ8_1* a,
 
     for (uint32_t idx = 0; idx < n_iter; ++idx) {
         const uint32_t b = active_blks ? static_cast<uint32_t>(active_blks[idx]) : idx;
+        if (active_blks && idx + 2u < n_iter) {
+            const uint32_t bp = static_cast<uint32_t>(active_blks[idx + 2u]);
+            _mm_prefetch(reinterpret_cast<const char*>(&b0[bp]), _MM_HINT_T0);
+            _mm_prefetch(reinterpret_cast<const char*>(&b1[bp]), _MM_HINT_T0);
+            _mm_prefetch(reinterpret_cast<const char*>(&b2[bp]), _MM_HINT_T0);
+            _mm_prefetch(reinterpret_cast<const char*>(&b3[bp]), _MM_HINT_T0);
+        }
         const float da = a[b].d;
         if (!active_blks && da == 0.0f) continue;
 

@@ -367,7 +367,8 @@ private:
     bool promote_gpu_expert_tp2(uint32_t layer_idx, uint32_t eid,
                                 const HostStackedExps& host_gate,
                                 const HostStackedExps& host_up,
-                                const HostStackedExps& host_dn);
+                                const HostStackedExps& host_dn,
+                                bool use_bg_stream = false);
     StatusOr<std::vector<float>> run_lm_head_last_tp2(Buffer& h0, Buffer& h1, uint32_t seq_q);
     StatusOr<int32_t> run_lm_head_greedy_tp2(Buffer& h0, Buffer& h1, uint32_t seq_q);
     StatusOr<int32_t> forward_decode_greedy_tp2(int32_t token, uint32_t pos_offset);
@@ -629,6 +630,7 @@ private:
     std::vector<uint32_t> cputail_cpu_miss_hits_;
     uint32_t cputail_hits_sync_step_ = 0u;
     std::thread cputail_worker_;
+    std::thread promo_bg_thread_;
     std::mutex cputail_mu_;
     std::condition_variable cputail_cv_;
     bool cputail_stop_ = false;
@@ -636,9 +638,12 @@ private:
     bool cputail_busy_ = false;
     uint32_t cputail_target_seq_ = 0u;
     void cputail_begin_step(uint32_t seq_q);
-    void cputail_end_step(bool abort = false);
+    void cputail_end_step(bool abort = false, bool keep_spin = false);
+    void cputail_release_spin();
     void cputail_stop_worker();
-    void cputail_promote_hot_experts_tp2(uint32_t max_promos);
+    void cputail_promote_hot_experts_tp2(uint32_t max_promos, bool use_bg_stream = false);
+    void cputail_start_async_promote_tp2(uint32_t max_promos);
+    void cputail_finish_async_promote_tp2();
     // Persistent HostPinned staging ring for zero-stall async hot-expert promotions (TP=2 Regime 2)
     static constexpr uint32_t kPromoRingSlots = 8u;
     BufferPtr promo_up_pin_[2];

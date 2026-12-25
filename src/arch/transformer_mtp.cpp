@@ -663,33 +663,39 @@ Status TransformerModel::restore_mtp_snap_tp2(uint32_t snap_idx) {
     if (snap_idx >= MtpState::kMaxSnaps) return Status::invalid_argument("MTP snap index out of range");
     Device* devs[2] = {plan_.layers[0].tp_shards[0].device, tp_peer_dev_};
     Stream* streams[2] = {&devs[0]->default_stream(), &devs[1]->default_stream()};
-    Status st = Status::ok();
+    std::vector<Device::BufferCopyOp> ops[2];
+    ops[0].reserve(72u);
+    ops[1].reserve(72u);
     for (uint32_t l = 0u; l < cfg_.num_layers; ++l) {
         LayerWeights* lws[2] = {&layers_[l], &tp_peer_layers_[l]};
         if (lws[0]->is_gdn && l < mtp_.snap_ssm_slab.size()) {
             for (int r = 0; r < 2; ++r) {
                 if (mtp_.snap_conv_slab[l][r] && lws[r]->gdn_conv_state_dev) {
                     const std::size_t cb = lws[r]->gdn_conv_state_dev->size_bytes();
-                    if (!(st = devs[r]->copy_buffer(*streams[r], *mtp_.snap_conv_slab[l][r],
-                                                    static_cast<std::size_t>(snap_idx) * cb,
-                                                    *lws[r]->gdn_conv_state_dev, 0, cb))) return st;
+                    ops[r].push_back({mtp_.snap_conv_slab[l][r].get(), static_cast<std::size_t>(snap_idx) * cb,
+                                      lws[r]->gdn_conv_state_dev.get(), 0, cb});
                 }
                 if (mtp_.snap_ssm_slab[l][r] && lws[r]->gdn_ssm_state_dev) {
                     const std::size_t sb = lws[r]->gdn_ssm_state_dev->size_bytes();
-                    if (!(st = devs[r]->copy_buffer(*streams[r], *mtp_.snap_ssm_slab[l][r],
-                                                    static_cast<std::size_t>(snap_idx) * sb,
-                                                    *lws[r]->gdn_ssm_state_dev, 0, sb))) return st;
+                    ops[r].push_back({mtp_.snap_ssm_slab[l][r].get(), static_cast<std::size_t>(snap_idx) * sb,
+                                      lws[r]->gdn_ssm_state_dev.get(), 0, sb});
                 }
             }
         }
         if (lws[0]->ple.active) {
             for (int r = 0; r < 2; ++r) {
                 if (mtp_.snap_ple[snap_idx][r] && lws[r]->ple.conv_hist_dev) {
-                    if (!(st = devs[r]->copy_buffer(*streams[r], *mtp_.snap_ple[snap_idx][r], 0,
-                                                    *lws[r]->ple.conv_hist_dev, 0,
-                                                    lws[r]->ple.conv_hist_dev->size_bytes()))) return st;
+                    ops[r].push_back({mtp_.snap_ple[snap_idx][r].get(), 0,
+                                      lws[r]->ple.conv_hist_dev.get(), 0,
+                                      lws[r]->ple.conv_hist_dev->size_bytes()});
                 }
             }
+        }
+    }
+    for (int r = 0; r < 2; ++r) {
+        if (!ops[r].empty()) {
+            Status st = devs[r]->copy_buffers_batch(*streams[r], ops[r]);
+            if (!st) return st;
         }
     }
     return Status::ok();
@@ -1695,6 +1701,7 @@ StatusOr<std::vector<int32_t>> TransformerModel::generate_mtp_tp2(
         BufferPtr normed0, normed1;
         std::vector<int32_t> preds;
 
+        cputail_finish_async_promote_tp2();
         if (can_verify_graph && !verify_graph_failed && verify_graph_M == vm) {
             // Fast path: Replay captured Dual-GPU TP=2 M=K+1 Verify + LM-Head HIP Graph!
             if (!(st = prep_verify_inputs(verify_toks))) return st;
@@ -1707,9 +1714,11 @@ StatusOr<std::vector<int32_t>> TransformerModel::generate_mtp_tp2(
             if (prof_mtp) { (void)streams[0]->synchronize(); (void)streams[1]->synchronize(); prof_trunk_ms += t_p1.elapsed_ms(); }
             Timer t_p2;
             auto preds_or = argmax_logits_batch_tp2(vm);
-            cputail_end_step(!preds_or.is_ok());
+            const uint32_t promo_budget = cputail_step_seq_ <= 30u ? 6u : (cputail_step_seq_ <= 100u ? 2u : 1u);
+            cputail_end_step(!preds_or.is_ok(), promo_budget > 0u);
             if (!preds_or) return preds_or.status();
-            cputail_promote_hot_experts_tp2(cputail_step_seq_ <= 20u ? 4u : (cputail_step_seq_ <= 60u ? 2u : ((cputail_step_seq_ & 1u) == 0u ? 1u : 0u)));
+            // Overlap CPU MXFP4 split-pack + independent SDMA H2D promotion with the ~2ms MTP draft window!
+            cputail_start_async_promote_tp2(promo_budget);
             preds = std::move(*preds_or);
             if (mtp_.kind == MtpKind::NemoChonkMl5) {
                 normed0 = scratch_for(*devs[0]).lm_norm;
@@ -1913,6 +1922,7 @@ StatusOr<std::vector<int32_t>> TransformerModel::generate_mtp_tp2(
         pos += acc + 1u;
     }
 
+    cputail_finish_async_promote_tp2();
     if (verify_graph_M > 0u) { devs[0]->invalidate_decode_graph(); devs[1]->invalidate_decode_graph(); }
     stats_.decode_ms = t_decode.elapsed_ms();
     if (prof_mtp && mtp_.stats.verify_steps > 0) {

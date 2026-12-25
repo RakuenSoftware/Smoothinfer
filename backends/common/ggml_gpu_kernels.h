@@ -910,6 +910,60 @@ k_gemv_q8_0_msmall_1row(const RadGgmlQ8_1* __restrict__ q8_a, const uint8_t* __r
         C[idx] = v;
     }
 }
+
+// RDNA3 1-Row-Per-Block 3-Warp (96 threads) Q8_0 Small-M GEMM for N <= 1024, K == 3072 (n_u == 96, 0 idle warps!)
+template <uint32_t M_FIXED>
+__global__ void __launch_bounds__(96)
+k_gemv_q8_0_msmall_1row_3w(const RadGgmlQ8_1* __restrict__ q8_a, const uint8_t* __restrict__ B,
+                           float* __restrict__ C, uint32_t N, uint32_t K, std::size_t row_bytes,
+                           float alpha, float beta) {
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t warp = tid >> 5u;
+    const uint32_t lane = tid & 31u;
+    const uint32_t col  = blockIdx.x;
+    if (col >= N) return;
+
+    const uint32_t n_u  = K >> 5u;
+    const uint32_t sub  = lane >> 1u;
+    const uint32_t half = lane & 1u;
+    const uint32_t g0   = half << 2u;
+    const uint8_t* w_row = B + static_cast<std::size_t>(col) * row_bytes;
+
+    float acc[M_FIXED];
+    #pragma unroll
+    for (uint32_t m = 0u; m < M_FIXED; ++m) acc[m] = 0.0f;
+
+    for (uint32_t u = (warp << 4u) + sub; u < n_u; u += 48u) {
+        const uint8_t* b0 = w_row + static_cast<std::size_t>(u) * 34u;
+        const float d0 = rad_ggml_f16_to_f32(rad_ggml_ld_u16(b0));
+        const uint4 w4_0 = q8_ld_u32x4(b0 + 2u + (half << 4u));
+        const int32_t w0x = static_cast<int32_t>(w4_0.x), w0y = static_cast<int32_t>(w4_0.y);
+        const int32_t w0z = static_cast<int32_t>(w4_0.z), w0w = static_cast<int32_t>(w4_0.w);
+        #pragma unroll
+        for (uint32_t m = 0u; m < M_FIXED; ++m) {
+            const RadGgmlQ8_1& x = q8_a[static_cast<std::size_t>(m) * n_u + u];
+            int32_t dp0 = rad_ggml_sdot4(w0x, x.q[g0 + 0u], 0);
+            dp0 = rad_ggml_sdot4(w0y, x.q[g0 + 1u], dp0);
+            dp0 = rad_ggml_sdot4(w0z, x.q[g0 + 2u], dp0);
+            dp0 = rad_ggml_sdot4(w0w, x.q[g0 + 3u], dp0);
+            acc[m] = fmaf(d0 * x.d, static_cast<float>(dp0), acc[m]);
+        }
+    }
+    __shared__ float s_w[M_FIXED][3];
+    #pragma unroll
+    for (uint32_t m = 0u; m < M_FIXED; ++m) {
+        const float wsum = subwarp32_sum(acc[m]);
+        if (lane == 0u) s_w[m][warp] = wsum;
+    }
+    __syncthreads();
+    if (tid < M_FIXED) {
+        const float sum = s_w[tid][0] + s_w[tid][1] + s_w[tid][2];
+        const std::size_t idx = static_cast<std::size_t>(tid) * N + col;
+        float v = alpha * sum;
+        if (beta != 0.0f) v += beta * C[idx];
+        C[idx] = v;
+    }
+}
 #endif
 
 __global__ void __launch_bounds__(128)
@@ -4561,11 +4615,13 @@ inline bool launch_ggml_gemm(DType dt, StreamT stream, GpuMmaKind mma_kind,
 #if defined(__HIPCC__)
             if (M >= 2u && M <= 6u) {
                 auto launch_q8_fast = [&]<uint32_t MF>() {
-                    if (N <= 1024u && K >= 1024u) {
+                    if (N <= 1024u && K == 3072u) {
+                        k_gemv_q8_0_msmall_1row_3w<MF><<<N, 96u, 0, stream>>>(q8_scratch, B, C, N, K, rb, alpha, beta);
+                    } else if (N <= 1024u && K >= 1024u) {
                         k_gemv_q8_0_msmall_1row<MF><<<N, 128u, 0, stream>>>(q8_scratch, B, C, N, K, rb, alpha, beta);
                     } else if (N <= 3072u && K >= 2048u) {
                         k_gemv_q8_0_msmall_sk2<MF><<<(N + 1u) / 2u, 128u, 0, stream>>>(q8_scratch, B, C, N, K, rb, alpha, beta);
-                    } else if (N >= 32768u) {
+                    } else if (N >= 5120u) {
                         k_gemv_q8_0_msmall_fast<MF, true><<<(N + 7u) / 8u, 128u, 0, stream>>>(q8_scratch, B, C, N, K, rb, alpha, beta);
                     } else {
                         k_gemv_q8_0_msmall_fast<MF, false><<<(N + 3u) / 4u, 128u, 0, stream>>>(q8_scratch, B, C, N, K, rb, alpha, beta);

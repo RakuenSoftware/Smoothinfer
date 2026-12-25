@@ -327,7 +327,8 @@ __global__ void k_attention_splitk(const float* __restrict__ Q, const uint32_t* 
                                    uint32_t sliding_window = 0u,
                                    const uint32_t* __restrict__ d_pos = nullptr,
                                    uint32_t seq_kv_cap = 0u,
-                                   uint32_t causal_flag = 1u) {
+                                   uint32_t causal_flag = 1u,
+                                   float* __restrict__ DirectOut = nullptr) {
     const uint32_t h  = blockIdx.x;
     const uint32_t sp = blockIdx.y;
     const uint32_t t  = blockIdx.z;
@@ -342,15 +343,25 @@ __global__ void k_attention_splitk(const float* __restrict__ Q, const uint32_t* 
         min_kv = (sliding_window > 0u && max_kv > sliding_window) ? (max_kv - sliding_window) : 0u;
     }
 
+    const uint32_t tid = threadIdx.x;
+    const uint32_t span = (max_kv > min_kv) ? (max_kv - min_kv) : 0u;
+    const uint32_t eff_splits = (span <= 16u) ? 1u : num_splits;
+    const uint32_t slot = (t * n_heads + h) * num_splits + sp;
+    if (sp >= eff_splits) {
+        if (tid == 0u) {
+            PartialML[slot * 2u + 0u] = -3.402823466e+38f;
+            PartialML[slot * 2u + 1u] = 0.0f;
+        }
+        return;
+    }
+
     __shared__ float s_w[2][2];
     __shared__ float s_vec[512];
 
-    const uint32_t tid = threadIdx.x;
     const uint32_t kv_h = h / (n_heads / n_kv_heads);
     const uint32_t q_base = (t * n_heads + h) * head_dim;
 
-    const uint32_t span = (max_kv > min_kv) ? (max_kv - min_kv) : 0u;
-    const uint32_t chunk = (span + num_splits - 1u) / num_splits;
+    const uint32_t chunk = (span + eff_splits - 1u) / eff_splits;
     const uint32_t k_start = min_kv + sp * chunk;
     const uint32_t k_end = min(max_kv, k_start + chunk);
 
@@ -407,8 +418,8 @@ __global__ void k_attention_splitk(const float* __restrict__ Q, const uint32_t* 
             float score = dot * scale;
             if (logit_softcap > 0.0f) score = logit_softcap * tanhf(score / logit_softcap);
             const float m_new = fmaxf(m_run, score);
-            const float alpha = expf(m_run - m_new);
-            const float p = expf(score - m_new);
+            const float alpha = __expf(m_run - m_new);
+            const float p = __expf(score - m_new);
             l_run = l_run * alpha + p;
             const float v_sc = __uint_as_float(V[kv_base_w]);
             #pragma unroll
@@ -419,6 +430,73 @@ __global__ void k_attention_splitk(const float* __restrict__ Q, const uint32_t* 
                     const uint32_t nib = (V[kv_base_w + 1u + sc_w + (s << 3u) + d_w_off] >> d_sh) & 0x0Fu;
                     o_acc[s] = fmaf(o_acc[s], alpha, p * kv_fp4_e2m1_to_f32(nib) * (v_sc * kv_fp8_e4m3_pos_to_f32(fp8)));
                 }
+            }
+            m_run = m_new;
+        }
+    } else if (kv_dtype == 1u && (head_dim == 128u || head_dim == 256u)) {
+        const __half* Kh = reinterpret_cast<const __half*>(K);
+        const __half* Vh = reinterpret_cast<const __half*>(V);
+        const uint32_t S = head_dim >> 6u;
+        for (uint32_t tk = k_start; tk < k_end; ++tk) {
+            const uint32_t kv_base = (tk * n_kv_heads + kv_h) * head_dim;
+            float partial = 0.0f;
+            if (S == 2u) {
+                partial = fmaf(q_reg[0], __half2float(Kh[kv_base + tid]),
+                               q_reg[1] * __half2float(Kh[kv_base + tid + 64u]));
+            } else {
+                partial = fmaf(q_reg[0], __half2float(Kh[kv_base + tid]),
+                          fmaf(q_reg[1], __half2float(Kh[kv_base + tid + 64u]),
+                          fmaf(q_reg[2], __half2float(Kh[kv_base + tid + 128u]),
+                               q_reg[3] * __half2float(Kh[kv_base + tid + 192u]))));
+            }
+            const float dot = attn_reduce64_sum(partial, s_w, tid, tk & 1u);
+            float score = dot * scale;
+            if (logit_softcap > 0.0f) score = logit_softcap * tanhf(score / logit_softcap);
+            const float m_new = fmaxf(m_run, score);
+            const float alpha = __expf(m_run - m_new);
+            const float p = __expf(score - m_new);
+            l_run = l_run * alpha + p;
+            if (S == 2u) {
+                o_acc[0] = fmaf(o_acc[0], alpha, p * __half2float(Vh[kv_base + tid]));
+                o_acc[1] = fmaf(o_acc[1], alpha, p * __half2float(Vh[kv_base + tid + 64u]));
+            } else {
+                o_acc[0] = fmaf(o_acc[0], alpha, p * __half2float(Vh[kv_base + tid]));
+                o_acc[1] = fmaf(o_acc[1], alpha, p * __half2float(Vh[kv_base + tid + 64u]));
+                o_acc[2] = fmaf(o_acc[2], alpha, p * __half2float(Vh[kv_base + tid + 128u]));
+                o_acc[3] = fmaf(o_acc[3], alpha, p * __half2float(Vh[kv_base + tid + 192u]));
+            }
+            m_run = m_new;
+        }
+    } else if (kv_dtype == 0u && (head_dim == 128u || head_dim == 256u)) {
+        const float* Kf = reinterpret_cast<const float*>(K);
+        const float* Vf = reinterpret_cast<const float*>(V);
+        const uint32_t S = head_dim >> 6u;
+        for (uint32_t tk = k_start; tk < k_end; ++tk) {
+            const uint32_t kv_base = (tk * n_kv_heads + kv_h) * head_dim;
+            float partial = 0.0f;
+            if (S == 2u) {
+                partial = fmaf(q_reg[0], Kf[kv_base + tid], q_reg[1] * Kf[kv_base + tid + 64u]);
+            } else {
+                partial = fmaf(q_reg[0], Kf[kv_base + tid],
+                          fmaf(q_reg[1], Kf[kv_base + tid + 64u],
+                          fmaf(q_reg[2], Kf[kv_base + tid + 128u],
+                               q_reg[3] * Kf[kv_base + tid + 192u])));
+            }
+            const float dot = attn_reduce64_sum(partial, s_w, tid, tk & 1u);
+            float score = dot * scale;
+            if (logit_softcap > 0.0f) score = logit_softcap * tanhf(score / logit_softcap);
+            const float m_new = fmaxf(m_run, score);
+            const float alpha = __expf(m_run - m_new);
+            const float p = __expf(score - m_new);
+            l_run = l_run * alpha + p;
+            if (S == 2u) {
+                o_acc[0] = fmaf(o_acc[0], alpha, p * Vf[kv_base + tid]);
+                o_acc[1] = fmaf(o_acc[1], alpha, p * Vf[kv_base + tid + 64u]);
+            } else {
+                o_acc[0] = fmaf(o_acc[0], alpha, p * Vf[kv_base + tid]);
+                o_acc[1] = fmaf(o_acc[1], alpha, p * Vf[kv_base + tid + 64u]);
+                o_acc[2] = fmaf(o_acc[2], alpha, p * Vf[kv_base + tid + 128u]);
+                o_acc[3] = fmaf(o_acc[3], alpha, p * Vf[kv_base + tid + 192u]);
             }
             m_run = m_new;
         }
@@ -436,8 +514,8 @@ __global__ void k_attention_splitk(const float* __restrict__ Q, const uint32_t* 
             float score = dot * scale;
             if (logit_softcap > 0.0f) score = logit_softcap * tanhf(score / logit_softcap);
             const float m_new = fmaxf(m_run, score);
-            const float alpha = expf(m_run - m_new);
-            const float p = expf(score - m_new);
+            const float alpha = __expf(m_run - m_new);
+            const float p = __expf(score - m_new);
             l_run = l_run * alpha + p;
             const float v_sc = (kv_dtype >= 2u) ? __uint_as_float(V[kv_base_w]) : 1.0f;
             #pragma unroll
@@ -449,7 +527,21 @@ __global__ void k_attention_splitk(const float* __restrict__ Q, const uint32_t* 
         }
     }
 
-    const uint32_t slot = (t * n_heads + h) * num_splits + sp;
+    if (eff_splits == 1u && DirectOut != nullptr && kv_dtype != 3u && kv_dtype != 4u) {
+        const float inv_l = (l_run > 0.0f) ? __frcp_rn(l_run) : 0.0f;
+        const uint32_t o_base = (t * n_heads + h) * head_dim;
+        #pragma unroll
+        for (uint32_t s = 0; s < 8u; ++s) {
+            const uint32_t d = tid + s * 64u;
+            if (d < head_dim) DirectOut[o_base + d] = o_acc[s] * inv_l;
+        }
+        if (tid == 0u) {
+            PartialML[slot * 2u + 0u] = m_run;
+            PartialML[slot * 2u + 1u] = -1.0f;
+        }
+        return;
+    }
+
     if (tid == 0) {
         PartialML[slot * 2u + 0u] = m_run;
         PartialML[slot * 2u + 1u] = l_run;
@@ -474,6 +566,7 @@ __global__ void k_attention_reduce(const float* __restrict__ PartialO,
     __shared__ float s_vec[512];
     const uint32_t tid = threadIdx.x;
     const uint32_t row_h = t * n_heads + h;
+    if (PartialML[(row_h * num_splits) * 2u + 1u] < 0.0f) return;
 
     float m_global = -3.402823466e+38f;
     for (uint32_t sp = 0; sp < num_splits; ++sp) {
@@ -493,7 +586,7 @@ __global__ void k_attention_reduce(const float* __restrict__ PartialO,
         const float ms = PartialML[slot * 2u + 0u];
         const float ls = PartialML[slot * 2u + 1u];
         if (ls > 0.0f) {
-            const float scale_s = expf(ms - m_global);
+            const float scale_s = __expf(ms - m_global);
             l_global += ls * scale_s;
             const uint32_t po_base = slot * head_dim;
             #pragma unroll
