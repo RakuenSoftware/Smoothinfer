@@ -1,0 +1,57 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Wave32 subgroup argmax over rows of F32 logits: X[row * count + 0..count-1].
+// Grid: (1, rows, 1). Writes winning index per row to Out[row] (4 bytes/row!).
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer BufX { float X[]; };
+layout(set = 0, binding = 1) writeonly buffer BufOut { int Out[]; };
+
+layout(push_constant) uniform Push {
+    uint count;
+} pc;
+
+shared float s_val[16];
+shared uint  s_idx[16];
+
+void main() {
+    uint tid  = gl_LocalInvocationID.x;
+    uint row  = gl_WorkGroupID.y;
+    uint base = row * pc.count;
+
+    float best_v = -3.402823466e+38;
+    uint  best_i = 0u;
+
+    for (uint i = tid; i < pc.count; i += 256u) {
+        float v = X[base + i];
+        if (v > best_v) {
+            best_v = v;
+            best_i = i;
+        }
+    }
+
+    float sg_max = subgroupMax(best_v);
+    uint  cand_i = (best_v == sg_max) ? best_i : 0xFFFFFFFFu;
+    uint  sg_idx = subgroupMin(cand_i);
+
+    if (gl_SubgroupInvocationID == 0u) {
+        s_val[gl_SubgroupID] = sg_max;
+        s_idx[gl_SubgroupID] = sg_idx;
+    }
+    barrier();
+
+    if (tid == 0u) {
+        float final_v = s_val[0];
+        uint  final_i = s_idx[0];
+        for (uint s = 1u; s < gl_NumSubgroups; ++s) {
+            float sv = s_val[s];
+            uint  si = s_idx[s];
+            if (sv > final_v || (sv == final_v && si < final_i)) {
+                final_v = sv;
+                final_i = si;
+            }
+        }
+        Out[row] = int(final_i);
+    }
+}

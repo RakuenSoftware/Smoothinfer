@@ -1,0 +1,54 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Fused residual add + RMSNorm (safe for in-place H_out == A):
+//   H_out[r, c] = A[r, c] + B[r, c]
+//   Y[r, c]     = H_out[r, c] * rsqrt(mean(H_out[r]^2) + eps) * (add_one ? 1 + W[c] : W[c])
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer BufA { float A[]; };
+layout(set = 0, binding = 1) readonly buffer BufB { float B[]; };
+layout(set = 0, binding = 2) readonly buffer BufW { float W[]; };
+layout(set = 0, binding = 3) buffer BufH { float H_out[]; };
+layout(set = 0, binding = 4) writeonly buffer BufY { float Y[]; };
+
+layout(push_constant) uniform Push {
+    uint rows;
+    uint cols;
+    float eps;
+    uint add_one;
+} pc;
+
+shared float s_sg[16];
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    if (row >= pc.rows) return;
+
+    uint tid  = gl_LocalInvocationID.x;
+    uint base = row * pc.cols;
+
+    float partial = 0.0;
+    for (uint c = tid; c < pc.cols; c += 256u) {
+        float h = A[base + c] + B[base + c];
+        H_out[base + c] = h;
+        partial = fma(h, h, partial);
+    }
+
+    float sg_sum = subgroupAdd(partial);
+    if (gl_SubgroupInvocationID == 0u) {
+        s_sg[gl_SubgroupID] = sg_sum;
+    }
+    barrier();
+
+    float total = 0.0;
+    for (uint i = 0u; i < gl_NumSubgroups; ++i) {
+        total += s_sg[i];
+    }
+
+    float inv_rms = inversesqrt(total / float(pc.cols) + pc.eps);
+    for (uint c = tid; c < pc.cols; c += 256u) {
+        float weight = (pc.add_one != 0u) ? (1.0 + W[c]) : W[c];
+        Y[base + c] = H_out[base + c] * inv_rms * weight;
+    }
+}

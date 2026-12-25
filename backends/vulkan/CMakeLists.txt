@@ -1,11 +1,17 @@
 set(SI_VK_SHADERS
   add
+  add_rmsnorm
+  argmax
   silu_mul
   rmsnorm
   softmax
   rope
   gemm
   gemm_quant
+  gemm_quant_q8_0
+  gemm_quant_q4_k
+  gemm_quant_q6_k
+  gemm_quant_wmma
   attention
   attention_prefill
   attention_splitk
@@ -27,7 +33,7 @@ foreach(SHADER ${SI_VK_SHADERS})
 
   add_custom_command(
     OUTPUT "${OUT_SPV}"
-    COMMAND "${GLSLC_EXECUTABLE}" -O --target-env=vulkan1.2 "${SRC_COMP}" -o "${OUT_SPV}"
+    COMMAND "${GLSLC_EXECUTABLE}" -O --target-env=vulkan1.3 "${SRC_COMP}" -o "${OUT_SPV}"
     DEPENDS "${SRC_COMP}"
     COMMENT "Compiling Vulkan shader ${SHADER}.comp -> ${SHADER}.spv"
     VERBATIM

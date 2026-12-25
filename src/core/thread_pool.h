@@ -1,8 +1,8 @@
 #pragma once
 
 #include <atomic>
-#include <condition_variable>
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <mutex>
 #include <thread>
@@ -18,6 +18,10 @@ public:
     ThreadPool(const ThreadPool&) = delete;
     ThreadPool& operator=(const ThreadPool&) = delete;
 
+    // Detects physical CPU cores (avoiding SMT contention on AVX-512/VNNI pipelines),
+    // overridable via SI_CPU_THREADS.
+    static std::size_t physical_core_count() noexcept;
+
     std::size_t num_threads() const noexcept { return num_threads_; }
 
     // Executes fn(begin, end) across parallel chunks covering [0, count).
@@ -30,16 +34,16 @@ private:
     std::vector<std::thread> workers_;
 
     std::mutex call_mutex_;
-    std::mutex mutex_;
-    std::condition_variable cv_work_;
-    std::atomic<bool> stop_{false};
 
-    std::atomic<uint64_t> generation_{0};
-    std::atomic<std::size_t> remaining_{0};
-    std::atomic<uint32_t> n_sleeping_{0};
+    // Cache-line isolated lock-free event-driven state (C++20 std::atomic::wait -> Linux futex,
+    // zero busy-spin so idle CPU threads draw 0W and preserve shared APU power budget).
+    alignas(64) std::atomic<uint32_t> generation_{0};
+    alignas(64) std::atomic<uint32_t> remaining_{0};
+    alignas(64) std::atomic<std::size_t> next_item_{0};
+    alignas(64) std::atomic<bool> stop_{false};
+
     std::size_t current_count_ = 0;
     std::size_t current_tile_ = 1;
-    std::atomic<std::size_t> next_item_{0};
     const std::function<void(std::size_t, std::size_t)>* current_fn_ = nullptr;
 };
 

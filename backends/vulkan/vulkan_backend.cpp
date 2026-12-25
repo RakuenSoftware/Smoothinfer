@@ -18,13 +18,19 @@
 #include "smoothinfer/hal.h"
 
 // Embedded SPIR-V shaders generated at build time by glslc + EmbedSpirv.cmake.
+#include "add_rmsnorm_spv.hpp"
 #include "add_spv.hpp"
+#include "argmax_spv.hpp"
 #include "attention_prefill_spv.hpp"
 #include "attention_reduce_spv.hpp"
 #include "attention_splitk_spv.hpp"
 #include "attention_spv.hpp"
 #include "embedding_spv.hpp"
+#include "gemm_quant_q4_k_spv.hpp"
+#include "gemm_quant_q6_k_spv.hpp"
+#include "gemm_quant_q8_0_spv.hpp"
 #include "gemm_quant_spv.hpp"
+#include "gemm_quant_wmma_spv.hpp"
 #include "gemm_spv.hpp"
 #include "kv_store_spv.hpp"
 #include "qk_norm_rope_spv.hpp"
@@ -154,8 +160,8 @@ private:
 
 class VulkanDevice final : public Device {
 public:
-    VulkanDevice(VkPhysicalDevice phys, uint32_t index)
-        : phys_(phys), index_(index), stream_(*this) {}
+    VulkanDevice(VkInstance instance, VkPhysicalDevice phys, uint32_t index)
+        : instance_(instance), phys_(phys), index_(index), stream_(*this) {}
 
     ~VulkanDevice() override {
         if (device_ != VK_NULL_HANDLE) {
@@ -164,15 +170,23 @@ public:
                 (void)flush_batch_locked();
                 destroy_pooled_buffers_locked();
             }
+            argmax_buf_.reset();
             vkDeviceWaitIdle(device_);
             destroy_pipeline(pipe_add_);
+            destroy_pipeline(pipe_add_rmsnorm_);
+            destroy_pipeline(pipe_argmax_);
             destroy_pipeline(pipe_silu_mul_);
             destroy_pipeline(pipe_rmsnorm_);
             destroy_pipeline(pipe_softmax_);
             destroy_pipeline(pipe_rope_);
             destroy_pipeline(pipe_gemm_);
             destroy_pipeline(pipe_gemm_quant_);
+            destroy_pipeline(pipe_gemm_quant_q8_0_);
+            destroy_pipeline(pipe_gemm_quant_q4_k_);
+            destroy_pipeline(pipe_gemm_quant_q6_k_);
+            for (auto& wp : pipe_gemm_quant_wmma_) destroy_pipeline(wp);
             destroy_pipeline(pipe_attention_);
+            destroy_pipeline(pipe_attention_512_);
             destroy_pipeline(pipe_attention_prefill_);
             destroy_pipeline(pipe_attention_splitk_);
             destroy_pipeline(pipe_attention_reduce_);
@@ -224,7 +238,7 @@ public:
             return Status::device_error("Vulkan physical device has no compute queue family");
         }
 
-        // Enumerate extensions for DMA-BUF support.
+        // Enumerate extensions for DMA-BUF and Cooperative Matrix (WMMA) support.
         uint32_t ext_count = 0;
         vkEnumerateDeviceExtensionProperties(phys_, nullptr, &ext_count, nullptr);
         std::vector<VkExtensionProperties> exts(ext_count);
@@ -239,6 +253,94 @@ public:
         if (has_dmabuf) enabled_exts.push_back(VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME);
         supports_dmabuf_ = has_ext_mem_fd && has_dmabuf;
 
+        const bool dev_vk13 = (props.apiVersion >= VK_API_VERSION_1_3);
+        const bool has_coop_ext = dev_vk13 && (avail_exts.count(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME) > 0);
+
+        // Query Vulkan 1.1 / 1.2 / 1.3 + Cooperative Matrix features and Subgroup Size Control properties.
+        VkPhysicalDeviceSubgroupSizeControlProperties sg_ctrl_props{};
+        sg_ctrl_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES;
+        VkPhysicalDeviceProperties2 sg_props2{};
+        sg_props2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+        sg_props2.pNext = dev_vk13 ? &sg_ctrl_props : nullptr;
+        vkGetPhysicalDeviceProperties2(phys_, &sg_props2);
+
+        VkPhysicalDeviceCooperativeMatrixFeaturesKHR coop_feat_q{};
+        coop_feat_q.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR;
+        VkPhysicalDeviceVulkan13Features vk13_q{};
+        vk13_q.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
+        vk13_q.pNext = has_coop_ext ? &coop_feat_q : nullptr;
+        VkPhysicalDeviceVulkan12Features vk12_q{};
+        vk12_q.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+        vk12_q.pNext = dev_vk13 ? static_cast<void*>(&vk13_q) : nullptr;
+        VkPhysicalDeviceVulkan11Features vk11_q{};
+        vk11_q.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
+        vk11_q.pNext = &vk12_q;
+        VkPhysicalDeviceFeatures2 feat2_q{};
+        feat2_q.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        feat2_q.pNext = &vk11_q;
+        vkGetPhysicalDeviceFeatures2(phys_, &feat2_q);
+
+        has_subgroup_size_32_ = dev_vk13 &&
+                                (vk13_q.subgroupSizeControl == VK_TRUE) &&
+                                (vk13_q.computeFullSubgroups == VK_TRUE) &&
+                                (sg_ctrl_props.minSubgroupSize <= 32u) &&
+                                (sg_ctrl_props.maxSubgroupSize >= 32u) &&
+                                ((sg_ctrl_props.requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT) != 0u);
+
+        bool enable_coop = false;
+        if (has_coop_ext && coop_feat_q.cooperativeMatrix == VK_TRUE &&
+            vk12_q.shaderFloat16 == VK_TRUE && vk11_q.storageBuffer16BitAccess == VK_TRUE &&
+            vk12_q.vulkanMemoryModel == VK_TRUE && has_subgroup_size_32_) {
+            auto get_cm_props = reinterpret_cast<PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR>(
+                vkGetInstanceProcAddr(instance_, "vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR"));
+            if (get_cm_props) {
+                uint32_t cm_cnt = 0;
+                if (get_cm_props(phys_, &cm_cnt, nullptr) == VK_SUCCESS && cm_cnt > 0) {
+                    std::vector<VkCooperativeMatrixPropertiesKHR> cm_props(cm_cnt);
+                    for (auto& p : cm_props) p.sType = VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR;
+                    if (get_cm_props(phys_, &cm_cnt, cm_props.data()) == VK_SUCCESS) {
+                        for (const auto& p : cm_props) {
+                            if (p.MSize == 16u && p.NSize == 16u && p.KSize == 16u &&
+                                p.AType == VK_COMPONENT_TYPE_FLOAT16_KHR &&
+                                p.BType == VK_COMPONENT_TYPE_FLOAT16_KHR &&
+                                p.CType == VK_COMPONENT_TYPE_FLOAT32_KHR &&
+                                p.ResultType == VK_COMPONENT_TYPE_FLOAT32_KHR &&
+                                p.scope == VK_SCOPE_SUBGROUP_KHR) {
+                                enable_coop = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (enable_coop) {
+            enabled_exts.push_back(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
+        }
+        has_wmma_f16_ = enable_coop;
+
+        VkPhysicalDeviceCooperativeMatrixFeaturesKHR coop_feat_en{};
+        coop_feat_en.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR;
+        coop_feat_en.cooperativeMatrix = enable_coop ? VK_TRUE : VK_FALSE;
+
+        VkPhysicalDeviceVulkan13Features vk13_en{};
+        vk13_en.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
+        vk13_en.subgroupSizeControl = has_subgroup_size_32_ ? VK_TRUE : VK_FALSE;
+        vk13_en.computeFullSubgroups = has_subgroup_size_32_ ? VK_TRUE : VK_FALSE;
+        vk13_en.pNext = enable_coop ? &coop_feat_en : nullptr;
+
+        VkPhysicalDeviceVulkan12Features vk12_en{};
+        vk12_en.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+        vk12_en.shaderFloat16 = vk12_q.shaderFloat16;
+        vk12_en.vulkanMemoryModel = vk12_q.vulkanMemoryModel;
+        vk12_en.vulkanMemoryModelDeviceScope = vk12_q.vulkanMemoryModelDeviceScope;
+        vk12_en.pNext = dev_vk13 ? static_cast<void*>(&vk13_en) : nullptr;
+
+        VkPhysicalDeviceVulkan11Features vk11_en{};
+        vk11_en.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
+        vk11_en.storageBuffer16BitAccess = vk11_q.storageBuffer16BitAccess;
+        vk11_en.pNext = &vk12_en;
+
         float priority = 1.0f;
         VkDeviceQueueCreateInfo qci{};
         qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
@@ -248,6 +350,7 @@ public:
 
         VkDeviceCreateInfo dci{};
         dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+        dci.pNext = &vk11_en;
         dci.queueCreateInfoCount = 1;
         dci.pQueueCreateInfos = &qci;
         dci.enabledExtensionCount = static_cast<uint32_t>(enabled_exts.size());
@@ -309,18 +412,36 @@ public:
             return Status::device_error("vkCreateDescriptorPool failed: " + vk_result_str(r));
         }
 
-        // Build all 7 Milestone 0 compute pipelines.
+        // Build compute pipelines (using Wave32 subgroupSizeControl & WMMA where supported).
+        const uint32_t w32 = has_subgroup_size_32_ ? 32u : 0u;
         Status st;
         if (!(st = create_pipeline(spirv::add_spv, spirv::add_spv_words, 3, 4, pipe_add_))) return st;
+        if (!(st = create_pipeline(spirv::add_rmsnorm_spv, spirv::add_rmsnorm_spv_words, 5, 16, pipe_add_rmsnorm_, w32))) return st;
+        if (!(st = create_pipeline(spirv::argmax_spv, spirv::argmax_spv_words, 2, 4, pipe_argmax_, w32))) return st;
         if (!(st = create_pipeline(spirv::silu_mul_spv, spirv::silu_mul_spv_words, 3, 8, pipe_silu_mul_))) return st;
-        if (!(st = create_pipeline(spirv::rmsnorm_spv, spirv::rmsnorm_spv_words, 3, 16, pipe_rmsnorm_))) return st;
+        if (!(st = create_pipeline(spirv::rmsnorm_spv, spirv::rmsnorm_spv_words, 3, 16, pipe_rmsnorm_, w32))) return st;
         if (!(st = create_pipeline(spirv::softmax_spv, spirv::softmax_spv_words, 2, 8, pipe_softmax_))) return st;
         if (!(st = create_pipeline(spirv::rope_spv, spirv::rope_spv_words, 2, 24, pipe_rope_))) return st;
         if (!(st = create_pipeline(spirv::gemm_spv, spirv::gemm_spv_words, 3, 24, pipe_gemm_))) return st;
-        if (!(st = create_pipeline(spirv::gemm_quant_spv, spirv::gemm_quant_spv_words, 3, 24, pipe_gemm_quant_))) return st;
-        if (!(st = create_pipeline(spirv::attention_spv, spirv::attention_spv_words, 4, 44, pipe_attention_))) return st;
-        if (!(st = create_pipeline(spirv::attention_prefill_spv, spirv::attention_prefill_spv_words, 4, 44, pipe_attention_prefill_))) return st;
-        if (!(st = create_pipeline(spirv::attention_splitk_spv, spirv::attention_splitk_spv_words, 5, 36, pipe_attention_splitk_))) return st;
+        if (!(st = create_pipeline(spirv::gemm_quant_spv, spirv::gemm_quant_spv_words, 3, 24, pipe_gemm_quant_, w32))) return st;
+        if (has_subgroup_size_32_) {
+            if (!(st = create_pipeline(spirv::gemm_quant_q8_0_spv, spirv::gemm_quant_q8_0_spv_words, 3, 24, pipe_gemm_quant_q8_0_, 32u))) return st;
+            if (!(st = create_pipeline(spirv::gemm_quant_q4_k_spv, spirv::gemm_quant_q4_k_spv_words, 3, 24, pipe_gemm_quant_q4_k_, 32u))) return st;
+            if (!(st = create_pipeline(spirv::gemm_quant_q6_k_spv, spirv::gemm_quant_q6_k_spv_words, 3, 24, pipe_gemm_quant_q6_k_, 32u))) return st;
+        }
+        if (has_wmma_f16_) {
+            for (uint32_t dt = 0u; dt < 10u; ++dt) {
+                if (!create_pipeline(spirv::gemm_quant_wmma_spv, spirv::gemm_quant_wmma_spv_words,
+                                     3, 24, pipe_gemm_quant_wmma_[dt], 32u, true, dt)) {
+                    has_wmma_f16_ = false;
+                    break;
+                }
+            }
+        }
+        if (!(st = create_pipeline(spirv::attention_spv, spirv::attention_spv_words, 4, 44, pipe_attention_, w32, true, 8u))) return st;
+        if (!(st = create_pipeline(spirv::attention_spv, spirv::attention_spv_words, 4, 44, pipe_attention_512_, w32, true, 16u))) return st;
+        if (!(st = create_pipeline(spirv::attention_prefill_spv, spirv::attention_prefill_spv_words, 4, 44, pipe_attention_prefill_, w32))) return st;
+        if (!(st = create_pipeline(spirv::attention_splitk_spv, spirv::attention_splitk_spv_words, 5, 36, pipe_attention_splitk_, w32))) return st;
         if (!(st = create_pipeline(spirv::attention_reduce_spv, spirv::attention_reduce_spv_words, 3, 16, pipe_attention_reduce_))) return st;
         if (!(st = create_pipeline(spirv::kv_store_spv, spirv::kv_store_spv_words, 4, 20, pipe_kv_store_))) return st;
         if (!(st = create_pipeline(spirv::qk_norm_rope_spv, spirv::qk_norm_rope_spv_words, 4, 32, pipe_qk_norm_rope_))) return st;
@@ -371,13 +492,15 @@ public:
                                  QuantBit::Q6_K | QuantBit::IQ4_NL | QuantBit::IQ4_XS;
 
         char extra[640];
-        std::snprintf(extra, sizeof(extra), "vk=%u.%u.%u driver=%s (%s) dmabuf=%s",
+        std::snprintf(extra, sizeof(extra), "vk=%u.%u.%u driver=%s (%s) dmabuf=%s wmma=%s wave32=%s",
                       VK_API_VERSION_MAJOR(props.apiVersion),
                       VK_API_VERSION_MINOR(props.apiVersion),
                       VK_API_VERSION_PATCH(props.apiVersion),
                       driver_props.driverName,
                       driver_props.driverInfo,
-                      supports_dmabuf_ ? "yes" : "no");
+                      supports_dmabuf_ ? "yes" : "no",
+                      has_wmma_f16_ ? "f16" : "no",
+                      has_subgroup_size_32_ ? "yes" : "no");
         info_.extra_info = extra;
 
         return Status::ok();
@@ -700,7 +823,52 @@ public:
         if (p.count == 0) return Status::ok();
         struct Push { uint32_t count; } pc{p.count};
         const uint32_t gx = (p.count + 255u) / 256u;
-        return dispatch_compute(pipe_add_, {&a, &b, &y}, &pc, sizeof(pc), gx, 1, 1);
+        return dispatch_compute(pipe_add_, {&a, &b, &y}, &pc, sizeof(pc), gx, 1, 1, 1u << 2);
+    }
+
+    Status op_add_rmsnorm(Stream&, const Buffer& a, const Buffer& b, const Buffer& w,
+                          Buffer& h_out, Buffer& y_norm, const RmsNormParams& p) override {
+        if (p.rows == 0 || p.cols == 0) return Status::ok();
+        struct Push { uint32_t rows; uint32_t cols; float eps; uint32_t add_one; } pc{
+            p.rows, p.cols, p.eps, p.add_one ? 1u : 0u};
+        return dispatch_compute(pipe_add_rmsnorm_, {&a, &b, &w, &h_out, &y_norm},
+                                &pc, sizeof(pc), p.rows, 1, 1, (1u << 3) | (1u << 4));
+    }
+
+    StatusOr<int32_t> op_argmax(Stream&, const Buffer& x, uint32_t count) override {
+        if (count == 0) return 0;
+        if (!argmax_buf_) {
+            auto b_or = allocate(64, MemDomain::HostPinned);
+            if (!b_or) return b_or.status();
+            argmax_buf_ = std::move(*b_or);
+        }
+        struct Push { uint32_t count; } pc{count};
+        Status st = dispatch_compute(pipe_argmax_, {&x, argmax_buf_.get()},
+                                     &pc, sizeof(pc), 1, 1, 1, 1u << 1);
+        if (!st) return st;
+        int32_t best = 0;
+        st = copy_from_device(&best, *argmax_buf_, 0, sizeof(int32_t));
+        if (!st) return st;
+        return best;
+    }
+
+    StatusOr<std::vector<int32_t>> op_argmax_rows(Stream&, const Buffer& x,
+                                                  uint32_t rows, uint32_t cols) override {
+        std::vector<int32_t> out(rows, 0);
+        if (rows == 0 || cols == 0) return out;
+        const std::size_t need = static_cast<std::size_t>(rows) * sizeof(int32_t);
+        if (!argmax_buf_ || argmax_buf_->size_bytes() < need) {
+            auto b_or = allocate(std::max<std::size_t>(64, need), MemDomain::HostPinned);
+            if (!b_or) return b_or.status();
+            argmax_buf_ = std::move(*b_or);
+        }
+        struct Push { uint32_t count; } pc{cols};
+        Status st = dispatch_compute(pipe_argmax_, {&x, argmax_buf_.get()},
+                                     &pc, sizeof(pc), 1, rows, 1, 1u << 1);
+        if (!st) return st;
+        st = copy_from_device(out.data(), *argmax_buf_, 0, need);
+        if (!st) return st;
+        return out;
     }
 
     Status op_silu_mul(Stream&, const Buffer& gate, const Buffer& up, Buffer& y,
@@ -708,7 +876,7 @@ public:
         if (p.count == 0) return Status::ok();
         struct Push { uint32_t count; uint32_t use_gelu; } pc{p.count, p.gelu ? 1u : 0u};
         const uint32_t gx = (p.count + 255u) / 256u;
-        return dispatch_compute(pipe_silu_mul_, {&gate, &up, &y}, &pc, sizeof(pc), gx, 1, 1);
+        return dispatch_compute(pipe_silu_mul_, {&gate, &up, &y}, &pc, sizeof(pc), gx, 1, 1, 1u << 2);
     }
 
     Status op_rmsnorm(Stream&, const Buffer& x, const Buffer& w, Buffer& y,
@@ -716,14 +884,14 @@ public:
         if (p.rows == 0 || p.cols == 0) return Status::ok();
         struct Push { uint32_t rows; uint32_t cols; float eps; uint32_t add_one; } pc{
             p.rows, p.cols, p.eps, p.add_one ? 1u : 0u};
-        return dispatch_compute(pipe_rmsnorm_, {&x, &w, &y}, &pc, sizeof(pc), p.rows, 1, 1);
+        return dispatch_compute(pipe_rmsnorm_, {&x, &w, &y}, &pc, sizeof(pc), p.rows, 1, 1, 1u << 2);
     }
 
     Status op_softmax(Stream&, const Buffer& x, Buffer& y,
                       const SoftmaxParams& p) override {
         if (p.rows == 0 || p.cols == 0) return Status::ok();
         struct Push { uint32_t rows; uint32_t cols; } pc{p.rows, p.cols};
-        return dispatch_compute(pipe_softmax_, {&x, &y}, &pc, sizeof(pc), p.rows, 1, 1);
+        return dispatch_compute(pipe_softmax_, {&x, &y}, &pc, sizeof(pc), p.rows, 1, 1, 1u << 1);
     }
 
     Status op_rope(Stream&, const Buffer& x, Buffer& y, const RopeParams& p) override {
@@ -738,7 +906,7 @@ public:
         } pc{p.tokens, p.n_heads, p.head_dim, p.pos_offset, p.theta, p.neox_style ? 1u : 0u};
         const uint32_t total_pairs = p.tokens * p.n_heads * (p.head_dim / 2u);
         const uint32_t gx = (total_pairs + 255u) / 256u;
-        return dispatch_compute(pipe_rope_, {&x, &y}, &pc, sizeof(pc), gx, 1, 1);
+        return dispatch_compute(pipe_rope_, {&x, &y}, &pc, sizeof(pc), gx, 1, 1, 1u << 1);
     }
 
     static uint32_t shader_dtype_code(DType dt) noexcept {
@@ -770,6 +938,30 @@ public:
             return Status::unimplemented("vulkan op_gemm requires F32 activations");
         }
         if (p.M == 0 || p.N == 0 || p.K == 0) return Status::ok();
+        const uint64_t work = static_cast<uint64_t>(p.M) * p.N * p.K;
+        const uint32_t dt_code = shader_dtype_code(p.b_dtype);
+        if (dt_code == 0xFFFFFFFFu) {
+            return Status::unimplemented(std::string("vulkan op_gemm unsupported b_dtype: ") + dtype_name(p.b_dtype));
+        }
+
+        // 1. Hardware RDNA3 / Vulkan 1.3 WMMA 16x16x16 cooperative matrix prefill path!
+        if (has_wmma_f16_ && p.trans_b && p.M >= 4u && p.K >= 256u &&
+            (p.K & 31u) == 0u && dt_code <= 9u) {
+            const bool k_aligned = (dt_code == 5u || dt_code == 6u || dt_code == 9u)
+                                       ? ((p.K & 255u) == 0u)
+                                       : true;
+            if (k_aligned) {
+                struct Push {
+                    uint32_t M, N, K, b_dtype;
+                    float alpha, beta;
+                } pc{p.M, p.N, p.K, dt_code, p.alpha, p.beta};
+                const uint32_t gx = (p.N + 63u) / 64u;
+                const uint32_t gy = (p.M + 63u) / 64u;
+                return dispatch_compute(pipe_gemm_quant_wmma_[dt_code], {&a, &b, &c},
+                                        &pc, sizeof(pc), gx, gy, 1, 1u << 2, work);
+            }
+        }
+
         if (p.b_dtype == DType::F32) {
             struct Push {
                 uint32_t M;
@@ -781,15 +973,12 @@ public:
             } pc{p.M, p.N, p.K, p.trans_b ? 1u : 0u, p.alpha, p.beta};
             const uint32_t gx = (p.N + 15u) / 16u;
             const uint32_t gy = (p.M + 15u) / 16u;
-            return dispatch_compute(pipe_gemm_, {&a, &b, &c}, &pc, sizeof(pc), gx, gy, 1);
+            return dispatch_compute(pipe_gemm_, {&a, &b, &c}, &pc, sizeof(pc), gx, gy, 1, 1u << 2, work);
         }
         if (!p.trans_b) {
             return Status::invalid_argument("vulkan quantized op_gemm requires trans_b=true");
         }
-        const uint32_t dt_code = shader_dtype_code(p.b_dtype);
-        if (dt_code == 0xFFFFFFFFu) {
-            return Status::unimplemented(std::string("vulkan op_gemm unsupported b_dtype: ") + dtype_name(p.b_dtype));
-        }
+
         struct Push {
             uint32_t M;
             uint32_t N;
@@ -798,9 +987,29 @@ public:
             float alpha;
             float beta;
         } pc{p.M, p.N, p.K, dt_code, p.alpha, p.beta};
+
+        // 2. Specialized zero-divergence Wave32 subgroup decode GEMV kernels (2 cols/wave, 8 cols/WG).
+        if (has_subgroup_size_32_ && p.M <= 8u) {
+            if (p.b_dtype == DType::Q8_0 && (p.K & 63u) == 0u) {
+                const uint32_t gx = (p.N + 7u) / 8u;
+                return dispatch_compute(pipe_gemm_quant_q8_0_, {&a, &b, &c},
+                                        &pc, sizeof(pc), gx, p.M, 1, 1u << 2, work);
+            }
+            if (p.b_dtype == DType::Q4_K && (p.K & 255u) == 0u) {
+                const uint32_t gx = (p.N + 7u) / 8u;
+                return dispatch_compute(pipe_gemm_quant_q4_k_, {&a, &b, &c},
+                                        &pc, sizeof(pc), gx, p.M, 1, 1u << 2, work);
+            }
+            if (p.b_dtype == DType::Q6_K && (p.K & 255u) == 0u) {
+                const uint32_t gx = (p.N + 7u) / 8u;
+                return dispatch_compute(pipe_gemm_quant_q6_k_, {&a, &b, &c},
+                                        &pc, sizeof(pc), gx, p.M, 1, 1u << 2, work);
+            }
+        }
+
         const uint32_t gx = (p.N + 3u) / 4u;
         const uint32_t gy = (p.M + 3u) / 4u;
-        return dispatch_compute(pipe_gemm_quant_, {&a, &b, &c}, &pc, sizeof(pc), gx, gy, 1);
+        return dispatch_compute(pipe_gemm_quant_, {&a, &b, &c}, &pc, sizeof(pc), gx, gy, 1, 1u << 2, work);
     }
 
     Status op_embedding(Stream&, const Buffer& table, const Buffer& token_ids,
@@ -819,7 +1028,7 @@ public:
         } pc{p.tokens, p.hidden_dim, p.vocab_size, dt_code, p.scale};
         const uint32_t total = p.tokens * p.hidden_dim;
         const uint32_t gx = (total + 255u) / 256u;
-        return dispatch_compute(pipe_embedding_, {&table, &token_ids, &out}, &pc, sizeof(pc), gx, 1, 1);
+        return dispatch_compute(pipe_embedding_, {&table, &token_ids, &out}, &pc, sizeof(pc), gx, 1, 1, 1u << 2);
     }
 
     Status op_scale_add(Stream&, const Buffer& x, Buffer& y,
@@ -827,7 +1036,7 @@ public:
         if (p.count == 0) return Status::ok();
         struct Push { uint32_t count; uint32_t cols; float scale; uint32_t mode; } pc{p.count, 0u, p.scale, 0u};
         const uint32_t gx = (p.count + 255u) / 256u;
-        return dispatch_compute(pipe_scale_bias_add_, {&x, &y}, &pc, sizeof(pc), gx, 1, 1);
+        return dispatch_compute(pipe_scale_bias_add_, {&x, &y}, &pc, sizeof(pc), gx, 1, 1, 1u << 1);
     }
 
     Status op_bias_add(Stream&, const Buffer& bias, Buffer& y,
@@ -836,7 +1045,7 @@ public:
         if (total == 0) return Status::ok();
         struct Push { uint32_t count; uint32_t cols; float scale; uint32_t mode; } pc{total, p.cols, 1.0f, 1u};
         const uint32_t gx = (total + 255u) / 256u;
-        return dispatch_compute(pipe_scale_bias_add_, {&bias, &y}, &pc, sizeof(pc), gx, 1, 1);
+        return dispatch_compute(pipe_scale_bias_add_, {&bias, &y}, &pc, sizeof(pc), gx, 1, 1, 1u << 1);
     }
 
     Status op_qk_norm_rope(Stream&, Buffer& q, Buffer& k,
@@ -861,7 +1070,7 @@ public:
         const Buffer* qw_bind = q_norm_w ? q_norm_w : &q;
         const Buffer* kw_bind = k_norm_w ? k_norm_w : &k;
         return dispatch_compute(pipe_qk_norm_rope_, {&q, &k, qw_bind, kw_bind}, &pc, sizeof(pc),
-                                p.tokens, p.n_q_heads + p.n_kv_heads, 1);
+                                p.tokens, p.n_q_heads + p.n_kv_heads, 1, (1u << 0) | (1u << 1));
     }
 
     Status op_kv_store(Stream&, const Buffer& k_src, const Buffer& v_src,
@@ -878,7 +1087,7 @@ public:
             uint32_t kv_dtype;
         } pc{p.seq_q, p.n_kv_heads, p.head_dim, p.dst_pos_offset, static_cast<uint32_t>(p.kv_dtype)};
         return dispatch_compute(pipe_kv_store_, {&k_src, &v_src, &k_dst, &v_dst},
-                                &pc, sizeof(pc), p.seq_q * p.n_kv_heads, 2, 1);
+                                &pc, sizeof(pc), p.seq_q * p.n_kv_heads, 2, 1, (1u << 2) | (1u << 3));
     }
 
     Status op_attention(Stream&, const Buffer& q, const Buffer& k, const Buffer& v,
@@ -913,14 +1122,14 @@ public:
                     uint32_t kv_dtype;
                 } spc{min_kv, max_kv, p.n_heads, p.n_kv_heads, p.head_dim, num_splits, scale, p.logit_softcap, kv_dt};
                 Status st = dispatch_compute(pipe_attention_splitk_, {&q, &k, &v, po_or->get(), ml_or->get()},
-                                             &spc, sizeof(spc), p.n_heads, num_splits, 1);
+                                             &spc, sizeof(spc), p.n_heads, num_splits, 1, (1u << 3) | (1u << 4));
                 if (!st) return st;
 
                 struct ReducePush {
                     uint32_t n_heads, head_dim, num_splits, kv_dtype;
                 } rpc{p.n_heads, p.head_dim, num_splits, kv_dt};
                 return dispatch_compute(pipe_attention_reduce_, {po_or->get(), ml_or->get(), &out},
-                                        &rpc, sizeof(rpc), p.n_heads, 1, 1);
+                                        &rpc, sizeof(rpc), p.n_heads, 1, 1, 1u << 2);
             }
         }
 
@@ -941,10 +1150,10 @@ public:
         // FlashAttention-2 tiled prefill (Br=4 x Bc=8 shared KV tiles) for multi-token prefill.
         if (p.seq_q >= 8u && p.head_dim <= 256u) {
             const uint32_t gx = (p.seq_q + 3u) / 4u;
-            return dispatch_compute(pipe_attention_prefill_, {&q, &k, &v, &out}, &pc, sizeof(pc), gx, p.n_heads, 1);
+            return dispatch_compute(pipe_attention_prefill_, {&q, &k, &v, &out}, &pc, sizeof(pc), gx, p.n_heads, 1, 1u << 3);
         }
         const uint32_t gx = p.seq_q * p.n_heads;
-        return dispatch_compute(pipe_attention_, {&q, &k, &v, &out}, &pc, sizeof(pc), gx, 1, 1);
+        return dispatch_compute(p.head_dim <= 256u ? pipe_attention_ : pipe_attention_512_, {&q, &k, &v, &out}, &pc, sizeof(pc), gx, 1, 1, 1u << 3);
     }
 
 private:
@@ -960,7 +1169,8 @@ private:
 
     Status create_pipeline(const uint32_t* code, std::size_t words,
                            uint32_t num_bindings, uint32_t push_size,
-                           PipelineBundle& out) {
+                           PipelineBundle& out, uint32_t req_subgroup_size = 0,
+                           bool has_spec_const = false, uint32_t spec_val = 0) {
         out.num_bindings = num_bindings;
         out.push_size = push_size;
 
@@ -1007,12 +1217,33 @@ private:
             return Status::device_error("vkCreateShaderModule failed: " + vk_result_str(r));
         }
 
+        VkPipelineShaderStageRequiredSubgroupSizeCreateInfo sg_info{};
+        sg_info.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO;
+        sg_info.requiredSubgroupSize = req_subgroup_size;
+
+        VkSpecializationMapEntry spec_entry{};
+        spec_entry.constantID = 0;
+        spec_entry.offset = 0;
+        spec_entry.size = sizeof(uint32_t);
+        VkSpecializationInfo spec_info{};
+        spec_info.mapEntryCount = 1;
+        spec_info.pMapEntries = &spec_entry;
+        spec_info.dataSize = sizeof(uint32_t);
+        spec_info.pData = &spec_val;
+
         VkComputePipelineCreateInfo cpci{};
         cpci.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
         cpci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
         cpci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
         cpci.stage.module = mod;
         cpci.stage.pName = "main";
+        if (has_spec_const) {
+            cpci.stage.pSpecializationInfo = &spec_info;
+        }
+        if (req_subgroup_size > 0u) {
+            cpci.stage.flags = VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT;
+            cpci.stage.pNext = &sg_info;
+        }
         cpci.layout = out.layout;
 
         r = vkCreateComputePipelines(device_, VK_NULL_HANDLE, 1, &cpci, nullptr, &out.pipeline);
@@ -1072,6 +1303,9 @@ private:
         }
         recording_ = true;
         recorded_ops_ = 0;
+        batch_work_units_ = 0;
+        dirty_write_bufs_.clear();
+        pending_read_bufs_.clear();
         return Status::ok();
     }
 
@@ -1092,6 +1326,9 @@ private:
         VkResult r = vkEndCommandBuffer(cmd_buf_);
         recording_ = false;
         recorded_ops_ = 0;
+        batch_work_units_ = 0;
+        dirty_write_bufs_.clear();
+        pending_read_bufs_.clear();
         if (r != VK_SUCCESS) {
             vkResetDescriptorPool(device_, desc_pool_, 0);
             for (const auto& h : pending_retire_) recycle_or_destroy_locked(h);
@@ -1129,6 +1366,20 @@ private:
         Status st = begin_batch_locked();
         if (!st) return st;
 
+        // Barrier before transfer if any prior compute writes could alias src/dst.
+        if (!dirty_write_bufs_.empty() || !pending_read_bufs_.empty()) {
+            VkMemoryBarrier pre_mb{};
+            pre_mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+            pre_mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+            pre_mb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+            vkCmdPipelineBarrier(cmd_buf_,
+                                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                 VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                 0, 1, &pre_mb, 0, nullptr, 0, nullptr);
+            dirty_write_bufs_.clear();
+            pending_read_bufs_.clear();
+        }
+
         VkBufferCopy region{};
         region.srcOffset = src_off;
         region.dstOffset = dst_off;
@@ -1151,17 +1402,28 @@ private:
         return Status::ok();
     }
 
+    static bool contains_buf(const std::vector<VkBuffer>& v, VkBuffer b) noexcept {
+        for (VkBuffer x : v) {
+            if (x == b) return true;
+        }
+        return false;
+    }
+
     Status dispatch_compute(const PipelineBundle& pipe,
                             const std::vector<const Buffer*>& buffers,
                             const void* push_data, uint32_t push_size,
-                            uint32_t gx, uint32_t gy, uint32_t gz) {
+                            uint32_t gx, uint32_t gy, uint32_t gz,
+                            uint32_t write_mask = 0xFFFFFFFFu,
+                            uint64_t work_units = 0) {
         if (buffers.size() != pipe.num_bindings) {
             return Status::invalid_argument("Vulkan dispatch binding count mismatch");
         }
 
         std::lock_guard<std::mutex> lock(queue_mutex_);
 
-        if (recording_ && (recorded_ops_ >= kMaxBatchedOps || pending_retire_bytes_ >= kMaxPendingRetireBytes)) {
+        if (recording_ && (recorded_ops_ >= kMaxBatchedOps ||
+                           pending_retire_bytes_ >= kMaxPendingRetireBytes ||
+                           (batch_work_units_ > 0 && batch_work_units_ + work_units > kMaxBatchWorkUnits))) {
             Status st = flush_batch_locked();
             if (!st) return st;
         }
@@ -1181,13 +1443,20 @@ private:
 
         VkDescriptorBufferInfo buf_infos[8];
         VkWriteDescriptorSet writes[8];
+        bool need_barrier = false;
         for (std::size_t i = 0; i < buffers.size(); ++i) {
             const auto* vb = dynamic_cast<const VulkanBuffer*>(buffers[i]);
             if (!vb) {
                 return Status::invalid_argument("Non-Vulkan buffer passed to VulkanDevice");
             }
+            const VkBuffer vk_b = vb->vk_buffer();
+            const bool is_write = ((write_mask >> i) & 1u) != 0u;
+            // RAW/WAW hazard if vk_b was written since last barrier; WAR hazard if writing a pending-read buffer.
+            if (contains_buf(dirty_write_bufs_, vk_b) || (is_write && contains_buf(pending_read_bufs_, vk_b))) {
+                need_barrier = true;
+            }
             buf_infos[i] = {};
-            buf_infos[i].buffer = vb->vk_buffer();
+            buf_infos[i].buffer = vk_b;
             buf_infos[i].offset = 0;
             buf_infos[i].range = VK_WHOLE_SIZE;
 
@@ -1201,6 +1470,20 @@ private:
         }
         vkUpdateDescriptorSets(device_, static_cast<uint32_t>(buffers.size()), writes, 0, nullptr);
 
+        // Emit compute barrier ONLY on actual RAW/WAW/WAR buffer hazards so independent Q/K/V and gate/up GEMMs overlap!
+        if (need_barrier) {
+            VkMemoryBarrier mb{};
+            mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+            mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+            mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+            vkCmdPipelineBarrier(cmd_buf_,
+                                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                 0, 1, &mb, 0, nullptr, 0, nullptr);
+            dirty_write_bufs_.clear();
+            pending_read_bufs_.clear();
+        }
+
         vkCmdBindPipeline(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, pipe.pipeline);
         vkCmdBindDescriptorSets(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, pipe.layout,
                                 0, 1, &dset, 0, nullptr);
@@ -1210,33 +1493,37 @@ private:
         }
         vkCmdDispatch(cmd_buf_, gx, gy, gz);
 
-        // GPU-only execution/memory barrier between dependent compute/transfer ops (zero CPU stall!).
-        VkMemoryBarrier mb{};
-        mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
-        mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-        mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
-                           VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
-        vkCmdPipelineBarrier(cmd_buf_,
-                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
-                             0, 1, &mb, 0, nullptr, 0, nullptr);
+        for (std::size_t i = 0; i < buffers.size(); ++i) {
+            const VkBuffer vk_b = buf_infos[i].buffer;
+            if (((write_mask >> i) & 1u) != 0u) {
+                if (!contains_buf(dirty_write_bufs_, vk_b)) dirty_write_bufs_.push_back(vk_b);
+            } else {
+                if (!contains_buf(pending_read_bufs_, vk_b)) pending_read_bufs_.push_back(vk_b);
+            }
+        }
 
         ++recorded_ops_;
+        batch_work_units_ += work_units;
         return Status::ok();
     }
 
     static constexpr uint32_t kMaxBatchedOps = 1536;
+    static constexpr uint64_t kMaxBatchWorkUnits = 80000000000ull; // 16 G-MACs: 1-batch decode, TDR-safe prefill
     static constexpr std::size_t kMaxPoolableBufBytes = 16ull * 1024ull * 1024ull;
     static constexpr std::size_t kMaxFreePoolBytes = 64ull * 1024ull * 1024ull;
     static constexpr std::size_t kMaxPendingRetireBytes = 64ull * 1024ull * 1024ull;
 
     bool recording_ = false;
     uint32_t recorded_ops_ = 0;
+    uint64_t batch_work_units_ = 0;
+    std::vector<VkBuffer> dirty_write_bufs_;
+    std::vector<VkBuffer> pending_read_bufs_;
     std::unordered_map<uint64_t, std::vector<VkAllocHandle>> free_pool_;
     std::size_t free_pool_bytes_ = 0;
     std::vector<VkAllocHandle> pending_retire_;
     std::size_t pending_retire_bytes_ = 0;
 
+    VkInstance instance_ = VK_NULL_HANDLE;
     VkPhysicalDevice phys_ = VK_NULL_HANDLE;
     uint32_t index_ = 0;
     VkDevice device_ = VK_NULL_HANDLE;
@@ -1249,16 +1536,27 @@ private:
     VkPhysicalDeviceMemoryProperties mem_props_{};
 
     bool supports_dmabuf_ = false;
+    bool has_subgroup_size_32_ = false;
+    bool has_wmma_f16_ = false;
     PFN_vkGetMemoryFdKHR get_memory_fd_fn_ = nullptr;
     PFN_vkGetMemoryFdPropertiesKHR get_memory_fd_props_fn_ = nullptr;
 
+    BufferPtr argmax_buf_;
+
     PipelineBundle pipe_add_{};
+    PipelineBundle pipe_add_rmsnorm_{};
+    PipelineBundle pipe_argmax_{};
     PipelineBundle pipe_silu_mul_{};
     PipelineBundle pipe_rmsnorm_{};
     PipelineBundle pipe_softmax_{};
     PipelineBundle pipe_rope_{};
     PipelineBundle pipe_gemm_{};
     PipelineBundle pipe_gemm_quant_{};
+    PipelineBundle pipe_gemm_quant_q8_0_{};
+    PipelineBundle pipe_gemm_quant_q4_k_{};
+    PipelineBundle pipe_gemm_quant_q6_k_{};
+    PipelineBundle pipe_gemm_quant_wmma_[10]{};
+    PipelineBundle pipe_attention_512_{};
     PipelineBundle pipe_attention_{};
     PipelineBundle pipe_attention_prefill_{};
     PipelineBundle pipe_attention_splitk_{};
@@ -1312,7 +1610,15 @@ public:
         app.applicationVersion = VK_MAKE_VERSION(0, 1, 0);
         app.pEngineName = "Smoothinfer";
         app.engineVersion = VK_MAKE_VERSION(0, 1, 0);
-        app.apiVersion = VK_API_VERSION_1_2;
+        uint32_t inst_ver = VK_API_VERSION_1_2;
+        if (auto enum_ver = reinterpret_cast<PFN_vkEnumerateInstanceVersion>(
+                vkGetInstanceProcAddr(nullptr, "vkEnumerateInstanceVersion"))) {
+            uint32_t v = 0;
+            if (enum_ver(&v) == VK_SUCCESS && v >= VK_API_VERSION_1_3) {
+                inst_ver = VK_API_VERSION_1_3;
+            }
+        }
+        app.apiVersion = inst_ver;
 
         VkInstanceCreateInfo ici{};
         ici.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
@@ -1342,7 +1648,7 @@ public:
             if (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU && !allow_cpu) {
                 continue;
             }
-            auto dev = std::make_unique<VulkanDevice>(phys, dev_idx);
+            auto dev = std::make_unique<VulkanDevice>(instance_, phys, dev_idx);
             if (dev->init()) {
                 devices_.push_back(std::move(dev));
                 ++dev_idx;

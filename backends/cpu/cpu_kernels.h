@@ -33,6 +33,10 @@ void gemm_f32(ThreadPool& pool, SimdLevel simd,
 void rmsnorm_f32(ThreadPool& pool, SimdLevel simd,
                  const float* x, const float* w, float* y, const RmsNormParams& p);
 
+void add_rmsnorm_f32(ThreadPool& pool, SimdLevel simd,
+                     const float* a, const float* b, const float* w,
+                     float* h_out, float* y, const RmsNormParams& p);
+
 void rope_f32(ThreadPool& pool, SimdLevel simd,
               const float* x, float* y, const RopeParams& p);
 

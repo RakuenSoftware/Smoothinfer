@@ -213,6 +213,17 @@ public:
         return Status::ok();
     }
 
+    Status op_add_rmsnorm(Stream&, const Buffer& a, const Buffer& b, const Buffer& w,
+                          Buffer& h_out, Buffer& y, const RmsNormParams& p) override {
+        cpu::add_rmsnorm_f32(pool_, features_.simd,
+                             static_cast<const float*>(a.host_ptr()),
+                             static_cast<const float*>(b.host_ptr()),
+                             static_cast<const float*>(w.host_ptr()),
+                             static_cast<float*>(h_out.host_ptr()),
+                             static_cast<float*>(y.host_ptr()), p);
+        return Status::ok();
+    }
+
     Status op_rope(Stream&, const Buffer& x, Buffer& y, const RopeParams& p) override {
         cpu::rope_f32(pool_, features_.simd,
                       static_cast<const float*>(x.host_ptr()),
