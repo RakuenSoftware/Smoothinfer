@@ -4896,40 +4896,54 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
                         // Single GPU sync before BOTH gate & up! 780M runs gate + up[0..n_gpu) back-to-back
                         // while NPU (~5W) and/or capped Zen 4 AVX-512 CPU compute disjoint up columns concurrently!
                         uint32_t n_npu = 0u, n_cpu = 0u;
-                        const uint32_t max_offload = (FF / 2u) & ~63u;
+                        const uint32_t max_offload = (FF / 2u) & ~127u;
                         if (ffn_npu && ffn_cpu) {
-                            // Silicon-calibrated on 780M+Phoenix AIE2+Zen4 (M=878 Q4_K: GPU 21.5ms,
-                            // NPU 1024 cols/2T = 16.4ms, CPU 1536 cols/3T = 17.8ms -> both finish early!).
-                            n_npu = (FF >= 12288u && seq_q >= 512u) ? 1024u : 512u;
-                            const double cfrac = std::min<double>(co_prefill_cpu_frac_ * 0.30, 0.065);
+                            // Silicon-calibrated 128-col-aligned 3-way split: n_gpu stays an exact 128-col WMMA multiple!
+                            // 8B (FF=12288): n_npu=512 (16ms/2T) + n_cpu=1280 (12ms/4T) -> n_gpu=10496 (82x128 tiles).
+                            n_npu = 512u;
+                            const double cfrac = std::min<double>(co_prefill_cpu_frac_ * 0.25, 0.055);
                             uint32_t rc = static_cast<uint32_t>(std::lround(static_cast<double>(2u * FF) * cfrac));
-                            n_cpu = std::clamp<uint32_t>(((rc + 32u) / 64u) * 64u, 512u,
+                            n_cpu = std::clamp<uint32_t>(((rc + 64u) / 128u) * 128u, 512u,
                                                          (max_offload > n_npu) ? (max_offload - n_npu) : 512u);
                         } else if (ffn_cpu) {
-                            // 3 Zen 4 AVX-512 threads (~8.5% of 2*FF -> 2048 cols on 8B: 20.4ms vs 23.6ms GPU)
-                            const double cfrac = std::min<double>(co_prefill_cpu_frac_ * 0.40, 0.085);
+                            // Silicon-calibrated 128-col-aligned 2-way GPU+CPU (4 Zen 4 AVX-512 threads):
+                            // 8B (FF=12288): n_cpu=1792 (19.7ms/4T) -> n_gpu=10496 (82x128), +9.0% over 1w-vk!
+                            const double cfrac = std::min<double>(co_prefill_cpu_frac_ * 0.34, 0.075);
                             uint32_t rc = static_cast<uint32_t>(std::lround(static_cast<double>(2u * FF) * cfrac));
-                            n_cpu = std::clamp<uint32_t>(((rc + 32u) / 64u) * 64u, 512u, max_offload);
+                            n_cpu = std::clamp<uint32_t>(((rc + 64u) / 128u) * 128u, 512u, max_offload);
                         } else {
-                            // Pure GPU+NPU (~5W NPU, 2 feed threads): 1024 cols on 8B (16.4ms vs 23.6ms GPU)!
-                            n_npu = (FF >= 12288u && seq_q >= 512u) ? 1024u : 512u;
+                            // Pure GPU+NPU (~5W NPU, 2 feed threads): 768 cols on 8B (20.3ms vs 24ms GPU, 0 stall!).
+                            n_npu = (FF >= 12288u && seq_q >= 512u) ? 768u : 512u;
                         }
                         const uint32_t n_gpu = FF - n_npu - n_cpu;
 
                         if (!(st = fdev.synchronize())) return st;
-                        if (!co_gpu_slot_.thr.joinable()) co_gpu_slot_.ensure_started();
-                        if (n_npu > 0u && n_cpu > 0u && !co_npu_slot_.thr.joinable()) co_npu_slot_.ensure_started();
-                        co_gpu_slot_.submit([&]() -> Status {
-                            Status gst = fdev.op_gemm(fs, *ffn_norm_out, *lw.ffn_gate.buf, **gate_buf_or,
-                                                      {.M = seq_q, .N = FF, .K = H, .trans_b = true, .b_dtype = lw.ffn_gate.dtype});
+                        Status gst = Status::ok();
+                        if (fdev_is_hip) {
+                            // HIP stream launches execute asynchronously immediately on 780M!
+                            // No co_gpu_slot_ wakeup and NO second fdev.synchronize() after gate+up!
+                            gst = fdev.op_gemm(fs, *ffn_norm_out, *lw.ffn_gate.buf, **gate_buf_or,
+                                               {.M = seq_q, .N = FF, .K = H, .trans_b = true, .b_dtype = lw.ffn_gate.dtype});
                             if (gst && n_gpu > 0u) {
                                 gst = fdev.op_gemm(fs, *ffn_norm_out, *lw.ffn_up.buf, **up_buf_or,
                                                    {.M = seq_q, .N = n_gpu, .K = H, .trans_b = true,
                                                     .b_dtype = lw.ffn_up.dtype, .reuse_a_preq = true, .ldc = FF});
                             }
-                            if (gst) gst = fdev.synchronize();
-                            return gst;
-                        });
+                        } else {
+                            if (!co_gpu_slot_.thr.joinable()) co_gpu_slot_.ensure_started();
+                            co_gpu_slot_.submit([&]() -> Status {
+                                Status s0 = fdev.op_gemm(fs, *ffn_norm_out, *lw.ffn_gate.buf, **gate_buf_or,
+                                                         {.M = seq_q, .N = FF, .K = H, .trans_b = true, .b_dtype = lw.ffn_gate.dtype});
+                                if (s0 && n_gpu > 0u) {
+                                    s0 = fdev.op_gemm(fs, *ffn_norm_out, *lw.ffn_up.buf, **up_buf_or,
+                                                      {.M = seq_q, .N = n_gpu, .K = H, .trans_b = true,
+                                                       .b_dtype = lw.ffn_up.dtype, .reuse_a_preq = true, .ldc = FF});
+                                }
+                                if (s0) s0 = fdev.synchronize();
+                                return s0;
+                            });
+                        }
+                        if (n_npu > 0u && n_cpu > 0u && !co_npu_slot_.thr.joinable()) co_npu_slot_.ensure_started();
                         Status nst = Status::ok();
                         Status cst = Status::ok();
                         if (n_npu > 0u && n_cpu > 0u) {
@@ -4938,9 +4952,10 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
                                 HostViewBuffer bv(*lw.prefill_npu_dev, row_host_ptr(lw.ffn_up, n_gpu, up_rb),
                                                   static_cast<std::size_t>(n_npu) * up_rb);
                                 HostViewBuffer cv(*lw.prefill_npu_dev, (*up_buf_or)->host_ptr(), static_cast<std::size_t>(seq_q) * FF * sizeof(float));
-                                return lw.prefill_npu_dev->op_gemm(lw.prefill_npu_dev->default_stream(), av, bv, cv,
-                                                                   {.M = seq_q, .N = n_npu, .K = H, .trans_b = true, .b_dtype = lw.ffn_up.dtype,
-                                                                    .ldc = FF, .c_col_offset = n_gpu, .max_threads = 2u});
+                                Status r = lw.prefill_npu_dev->op_gemm(lw.prefill_npu_dev->default_stream(), av, bv, cv,
+                                                                       {.M = seq_q, .N = n_npu, .K = H, .trans_b = true, .b_dtype = lw.ffn_up.dtype,
+                                                                        .ldc = FF, .c_col_offset = n_gpu, .max_threads = 2u});
+                                return r;
                             });
                             HostViewBuffer av_c(*co_prefill_dev_, ffn_norm_out->host_ptr(), static_cast<std::size_t>(seq_q) * H * sizeof(float));
                             HostViewBuffer bv_c(*co_prefill_dev_, row_host_ptr(lw.ffn_up, n_gpu + n_npu, up_rb),
@@ -4948,7 +4963,7 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
                             HostViewBuffer cv_c(*co_prefill_dev_, (*up_buf_or)->host_ptr(), static_cast<std::size_t>(seq_q) * FF * sizeof(float));
                             cst = co_prefill_dev_->op_gemm(co_prefill_dev_->default_stream(), av_c, bv_c, cv_c,
                                                            {.M = seq_q, .N = n_cpu, .K = H, .trans_b = true, .b_dtype = lw.ffn_up.dtype,
-                                                            .ldc = FF, .c_col_offset = n_gpu + n_npu, .max_threads = 3u});
+                                                            .ldc = FF, .c_col_offset = n_gpu + n_npu, .max_threads = 4u});
                             nst = co_npu_slot_.wait();
                             if (nst) ++stats_.npu_gemm_dispatches;
                         } else if (n_cpu > 0u) {
@@ -4958,7 +4973,7 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
                             HostViewBuffer cv_c(*co_prefill_dev_, (*up_buf_or)->host_ptr(), static_cast<std::size_t>(seq_q) * FF * sizeof(float));
                             cst = co_prefill_dev_->op_gemm(co_prefill_dev_->default_stream(), av_c, bv_c, cv_c,
                                                            {.M = seq_q, .N = n_cpu, .K = H, .trans_b = true, .b_dtype = lw.ffn_up.dtype,
-                                                            .ldc = FF, .c_col_offset = n_gpu, .max_threads = 3u});
+                                                            .ldc = FF, .c_col_offset = n_gpu, .max_threads = 4u});
                         } else {
                             HostViewBuffer av(*lw.prefill_npu_dev, ffn_norm_out->host_ptr(), static_cast<std::size_t>(seq_q) * H * sizeof(float));
                             HostViewBuffer bv(*lw.prefill_npu_dev, row_host_ptr(lw.ffn_up, n_gpu, up_rb),
@@ -4969,7 +4984,12 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
                                                                .ldc = FF, .c_col_offset = n_gpu, .max_threads = 2u});
                             if (nst) ++stats_.npu_gemm_dispatches;
                         }
-                        Status gst = co_gpu_slot_.wait();
+                        if (fdev_is_hip) {
+                            std::atomic_thread_fence(std::memory_order_seq_cst);
+                        } else {
+                            gst = co_gpu_slot_.wait();
+                        }
+
                         if (!(st = (!gst ? gst : (!nst ? nst : cst)))) return st;
                     } else {
                         if (!(st = run_linear(fdev, lw.prefill_npu_dev, lw.npu_prefill_thresh, *ffn_norm_out, lw.ffn_gate, **gate_buf_or, seq_q, FF, H))) return st;
