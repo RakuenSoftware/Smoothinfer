@@ -457,7 +457,8 @@ StatusOr<GenerationResult> FleetScheduler::execute_generation(ModelSlot& slot,
     const uint32_t max_toks = std::max<uint32_t>(1, req.max_tokens);
 
     // Native built-in MTP speculative decoding path (Qwen4-35B & NemoChonk-Nano-95B on TP=2)!
-    if (model.has_mtp() && req.sampler.temperature <= 0.0f && !req.grammar) {
+    // Supports both exact greedy (temperature == 0) and exact lossless speculative rejection sampling (temperature > 0).
+    if (model.has_mtp() && !req.grammar) {
         if (slot.session_cache) {
             Status pst = slot.session_cache->prepare_for_untracked_generate(model);
             if (!pst) return pst;

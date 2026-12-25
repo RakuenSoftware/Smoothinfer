@@ -5235,7 +5235,7 @@ StatusOr<std::vector<int32_t>> TransformerModel::generate(
         return Status::invalid_argument("generate() requires at least 1 prompt token");
     }
     if (tp_full_active_ && has_mtp() && mtp_depth() > 0u &&
-        sampler_cfg.temperature <= 0.0f && cvecs_.empty() && active_lora_ == nullptr) {
+        cvecs_.empty() && active_lora_ == nullptr) {
         return generate_mtp_tp2(prompt_tokens, max_new_tokens, sampler_cfg, on_token);
     }
 

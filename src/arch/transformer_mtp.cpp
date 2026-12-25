@@ -1298,8 +1298,12 @@ Status TransformerModel::mtp_run_block_tp2(std::span<const int32_t> next_tokens,
 StatusOr<std::vector<int32_t>> TransformerModel::generate_mtp_tp2(
     std::span<const int32_t> prompt_tokens,
     uint32_t max_new_tokens,
-    const SamplerConfig& /*sampler_cfg*/,
+    const SamplerConfig& sampler_cfg,
     const std::function<void(int32_t)>& on_token) {
+    const bool is_greedy = (sampler_cfg.temperature <= 1e-6f);
+    Sampler sampler(sampler_cfg);
+    std::vector<float> sample_row_logits;
+    if (!is_greedy) sample_row_logits.resize(cfg_.vocab_size);
     if (prompt_tokens.empty()) return Status::invalid_argument("generate_mtp_tp2 requires >= 1 prompt token");
     if (mtp_.kind == MtpKind::None || mtp_.depth == 0u) {
         return Status::invalid_argument("MTP not enabled");
@@ -1379,9 +1383,15 @@ StatusOr<std::vector<int32_t>> TransformerModel::generate_mtp_tp2(
                                             **l0, 0, full_row_b))) return st;
             if (!(st = devs[1]->copy_buffer(*streams[1], *tp_last_h1_, static_cast<std::size_t>(chunk - 1u) * full_row_b,
                                             **l1, 0, full_row_b))) return st;
-            auto preds_or = run_lm_head_argmax_batch_tp2(**l0, **l1, 1u);
-            if (!preds_or) return preds_or.status();
-            cur_tok = (*preds_or)[0];
+            if (is_greedy) {
+                auto preds_or = run_lm_head_argmax_batch_tp2(**l0, **l1, 1u);
+                if (!preds_or) return preds_or.status();
+                cur_tok = (*preds_or)[0];
+            } else {
+                auto logits_or = run_lm_head_last_tp2(**l0, **l1, 1u);
+                if (!logits_or) return logits_or.status();
+                cur_tok = sampler.sample(*logits_or);
+            }
         }
         off += chunk;
     }
@@ -1601,13 +1611,41 @@ StatusOr<std::vector<int32_t>> TransformerModel::generate_mtp_tp2(
             auto lb = ensure_scratch(d, sc.logits, static_cast<std::size_t>(vm) * vc * sizeof(float));
             if (!lb) return lb.status();
             if (!(lst = d.op_gemm(ds, **fn, *lmh.buf, **lb,
-                                  {.M = vm, .N = vc, .K = H, .trans_b = true, .b_dtype = lmh.dtype}))) return lst;
+                                  {.M = vm, .N = vc, .K = H, .trans_b = true, .b_dtype = lmh.dtype, .reuse_a_preq = true}))) return lst;
             (void)d.op_argmax_batch_launch(ds, **lb, vm, vc);
         }
         return Status::ok();
     };
 
-    auto argmax_logits_batch_tp2 = [&](uint32_t vm) -> StatusOr<std::vector<int32_t>> {
+    auto verify_logits_batch_tp2 = [&](uint32_t vm, std::span<const int32_t> cur_drafts) -> StatusOr<std::vector<int32_t>> {
+        if (!is_greedy) {
+            // Exact lossless delta-draft speculative rejection sampling (on-demand row D2H: stops at first rejection!).
+            std::vector<int32_t> out(vm, 0);
+            const uint32_t k_cnt = static_cast<uint32_t>(cur_drafts.size());
+            const float softcap = cfg_.final_logit_softcapping;
+            for (uint32_t j = 0u; j < vm; ++j) {
+                for (int r = 0; r < 2; ++r) {
+                    Device& d = *devs[r];
+                    auto& sc = scratch_for(d);
+                    const uint32_t vc = tp_vocab_counts_[r];
+                    const std::size_t row_off = static_cast<std::size_t>(j) * vc * sizeof(float);
+                    Status cst = d.copy_from_device(sample_row_logits.data() + tp_vocab_starts_[r],
+                                                    *sc.logits, row_off, static_cast<std::size_t>(vc) * sizeof(float));
+                    if (!cst) return cst;
+                }
+                if (softcap > 0.0f) {
+                    for (float& v : sample_row_logits) v = softcap * std::tanh(v / softcap);
+                }
+                if (j < k_cnt) {
+                    auto [accepted, tok] = sampler.verify_speculative_token(sample_row_logits, cur_drafts[j]);
+                    out[j] = tok;
+                    if (!accepted) break;  // Stop copying remaining rows after first rejection!
+                } else {
+                    out[j] = sampler.sample(sample_row_logits);
+                }
+            }
+            return out;
+        }
         std::vector<int32_t> out(vm, 0);
         if (vm <= 16u) {
             int32_t ids0[16], ids1[16];
@@ -1662,9 +1700,16 @@ StatusOr<std::vector<int32_t>> TransformerModel::generate_mtp_tp2(
         if (K == 0u) {
             // Final single token — no drafting needed (invalidate M=K+1 verify graph first!)
             if (verify_graph_M > 0u) { devs[0]->invalidate_decode_graph(); devs[1]->invalidate_decode_graph(); verify_graph_M = 0u; }
-            auto tok_or = forward_decode_greedy_tp2(cur_tok, pos);
-            if (!tok_or) return tok_or.status();
-            cur_tok = *tok_or;
+            if (is_greedy) {
+                auto tok_or = forward_decode_greedy_tp2(cur_tok, pos);
+                if (!tok_or) return tok_or.status();
+                cur_tok = *tok_or;
+            } else {
+                int32_t one_tok[1] = {cur_tok};
+                auto logits_or = forward(one_tok, pos);
+                if (!logits_or) return logits_or.status();
+                cur_tok = sampler.sample(*logits_or);
+            }
             ++pos;
             generated.push_back(cur_tok);
             ++stats_.generated_tokens;
@@ -1713,7 +1758,7 @@ StatusOr<std::vector<int32_t>> TransformerModel::generate_mtp_tp2(
             if (cfg_.is_moe()) stats_.moe_expert_dispatches += static_cast<uint64_t>(vm) * cfg_.num_layers * cfg_.num_experts_per_tok;
             if (prof_mtp) { (void)streams[0]->synchronize(); (void)streams[1]->synchronize(); prof_trunk_ms += t_p1.elapsed_ms(); }
             Timer t_p2;
-            auto preds_or = argmax_logits_batch_tp2(vm);
+            auto preds_or = verify_logits_batch_tp2(vm, drafts);
             const uint32_t promo_budget = cputail_step_seq_ <= 30u ? 6u : (cputail_step_seq_ <= 100u ? 2u : 1u);
             cputail_end_step(!preds_or.is_ok(), promo_budget > 0u);
             if (!preds_or) return preds_or.status();
@@ -1753,7 +1798,7 @@ StatusOr<std::vector<int32_t>> TransformerModel::generate_mtp_tp2(
                     SI_LOG_INFO("Captured Dual-GPU TP=2 MTP M=%u verify+lm_head HIP Graph across hip:0 + hip:1", vm);
                     if (prof_mtp) { (void)streams[0]->synchronize(); (void)streams[1]->synchronize(); prof_trunk_ms += t_p1.elapsed_ms(); }
                     Timer t_p2;
-                    auto preds_or = argmax_logits_batch_tp2(vm);
+                    auto preds_or = verify_logits_batch_tp2(vm, drafts);
                     cputail_end_step(!preds_or.is_ok());
                     if (!preds_or) return preds_or.status();
                     cputail_promote_hot_experts_tp2(cputail_step_seq_ <= 25u ? 6u : (cputail_step_seq_ <= 60u ? 2u : 1u));
@@ -1827,7 +1872,7 @@ StatusOr<std::vector<int32_t>> TransformerModel::generate_mtp_tp2(
             if (prof_mtp) { (void)streams[0]->synchronize(); (void)streams[1]->synchronize(); prof_trunk_ms += t_p1.elapsed_ms(); }
             Timer t_p2;
             if (warm_for_graph) {
-                auto preds_or = argmax_logits_batch_tp2(vm);
+                auto preds_or = verify_logits_batch_tp2(vm, drafts);
                 if (vm <= 8u) cputail_end_step(!preds_or.is_ok());
                 if (!preds_or) return preds_or.status();
                 cputail_promote_hot_experts_tp2(cputail_step_seq_ <= 25u ? 6u : (cputail_step_seq_ <= 60u ? 2u : 1u));
@@ -1837,6 +1882,17 @@ StatusOr<std::vector<int32_t>> TransformerModel::generate_mtp_tp2(
                     normed1 = scratch_for(*devs[1]).lm_norm;
                 }
                 verify_graph_warmed = true;
+            } else if (!is_greedy) {
+                Status lst = run_lm_gemm_only_tp2(vm);
+                auto preds_or = lst ? verify_logits_batch_tp2(vm, drafts) : StatusOr<std::vector<int32_t>>(lst);
+                if (vm <= 8u) cputail_end_step(!preds_or.is_ok());
+                if (!preds_or) return preds_or.status();
+                cputail_promote_hot_experts_tp2(cputail_step_seq_ <= 25u ? 6u : (cputail_step_seq_ <= 60u ? 2u : 1u));
+                preds = std::move(*preds_or);
+                if (mtp_.kind == MtpKind::NemoChonkMl5) {
+                    normed0 = scratch_for(*devs[0]).lm_norm;
+                    normed1 = scratch_for(*devs[1]).lm_norm;
+                }
             } else {
                 auto preds_or = run_lm_head_argmax_batch_tp2(
                     *tp_last_h0_, *tp_last_h1_, vm,
@@ -1923,6 +1979,7 @@ StatusOr<std::vector<int32_t>> TransformerModel::generate_mtp_tp2(
     }
 
     cputail_finish_async_promote_tp2();
+    cputail_release_spin();
     if (verify_graph_M > 0u) { devs[0]->invalidate_decode_graph(); devs[1]->invalidate_decode_graph(); }
     stats_.decode_ms = t_decode.elapsed_ms();
     if (prof_mtp && mtp_.stats.verify_steps > 0) {

@@ -10,6 +10,7 @@
 
 #include "arch/transformer.h"
 #include "model/chat_template.h"
+#include "runtime/sampler.h"
 #include "model/model_config.h"
 #include "plan/planner.h"
 #include "runtime/gdn.h"
@@ -588,8 +589,56 @@ void test_nemochonk_chat_template_slot2() {
 
 } // namespace
 
+void test_exact_speculative_rejection_sampling() {
+    // Verify Sampler::verify_speculative_token preserves the EXACT target marginal distribution
+    // p(x) regardless of whether the delta draft token has high probability, low probability,
+    // or zero probability (outside top_k/top_p).
+    const std::vector<float> logits = {2.0f, 1.5f, 0.8f, -0.5f, -5.0f};
+    si::SamplerConfig sc;
+    sc.temperature = 0.8f;
+    sc.top_k = 4;
+    sc.top_p = 0.95f;
+    sc.min_p = 0.0f;
+    sc.seed = 12345;
+
+    constexpr int kTrials = 40000;
+    std::vector<int> ref_cnt(logits.size(), 0);
+    {
+        si::Sampler s(sc);
+        for (int i = 0; i < kTrials; ++i) ++ref_cnt[s.sample(logits)];
+    }
+    for (int32_t draft_tok : {0, 2, 4}) {
+        std::vector<int> spec_cnt(logits.size(), 0);
+        si::Sampler s(sc);
+        for (int i = 0; i < kTrials; ++i) {
+            auto [acc, tok] = s.verify_speculative_token(logits, draft_tok);
+            if (acc) CHECK(tok == draft_tok, "accepted speculative token must match draft_tok");
+            else CHECK(tok != draft_tok || ref_cnt[draft_tok] == kTrials, "rejected token must differ from draft");
+            ++spec_cnt[tok];
+        }
+        for (std::size_t c = 0; c < logits.size(); ++c) {
+            const double p_ref = static_cast<double>(ref_cnt[c]) / kTrials;
+            const double p_spec = static_cast<double>(spec_cnt[c]) / kTrials;
+            CHECK(std::fabs(p_ref - p_spec) < 0.015,
+                  "speculative rejection sampling marginal matches exact target distribution");
+        }
+    }
+    // Greedy mode (temperature == 0) must accept iff draft_tok == argmax.
+    {
+        si::SamplerConfig gc;
+        gc.temperature = 0.0f;
+        si::Sampler gs(gc);
+        auto [a0, t0] = gs.verify_speculative_token(logits, 0);
+        auto [a1, t1] = gs.verify_speculative_token(logits, 1);
+        CHECK(a0 && t0 == 0, "greedy speculative verify accepts argmax");
+        CHECK(!a1 && t1 == 0, "greedy speculative verify rejects non-argmax and returns argmax");
+    }
+    std::printf("[PASS] Exact lossless speculative rejection sampling distribution & greedy parity\n");
+}
+
 int main() {
     test_ggml_mxfp4_layout_and_simd();
+    test_exact_speculative_rejection_sampling();
     test_nemochonk_chat_template_slot2();
     test_nemochonk_e2e_and_parity();
     if (g_failures > 0) {

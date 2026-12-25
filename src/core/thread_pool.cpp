@@ -8,6 +8,9 @@
 #include <set>
 #include <string>
 #include <utility>
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__)
+#include <immintrin.h>
+#endif
 
 namespace si {
 
@@ -71,9 +74,18 @@ ThreadPool::ThreadPool(std::size_t num_threads) {
     }
 }
 
-void ThreadPool::set_active_spin(bool /*on*/) noexcept {
-    // Event-driven futex wait (std::atomic::wait) avoids busy-spinning so CPU threads
-    // never burn shared APU TDP/thermal headroom while idle or while iGPU/NPU runs.
+static inline void thread_pool_pause() noexcept {
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__)
+    _mm_pause();
+#elif defined(__aarch64__)
+    __asm__ __volatile__("yield");
+#endif
+}
+
+void ThreadPool::set_active_spin(bool on) noexcept {
+    // Opt-in bounded active-spin used ONLY by discrete-GPU CPU-tail pools during active
+    // decode steps (cleared immediately on step end so idle CPU usage stays 0%).
+    active_spin_.store(on, std::memory_order_release);
 }
 
 ThreadPool::~ThreadPool() {
@@ -146,6 +158,12 @@ void ThreadPool::parallel_for_static(std::size_t count,
     if (b0 < e0) fn(b0, e0);
 
     uint32_t rem = remaining_.load(std::memory_order_acquire);
+    if (rem != 0u && active_spin_.load(std::memory_order_relaxed)) {
+        for (uint32_t sp = 0u; sp < 16384u && rem != 0u; ++sp) {
+            thread_pool_pause();
+            rem = remaining_.load(std::memory_order_acquire);
+        }
+    }
     while (rem != 0u) {
         remaining_.wait(rem, std::memory_order_acquire);
         rem = remaining_.load(std::memory_order_acquire);
@@ -156,8 +174,20 @@ void ThreadPool::parallel_for_static(std::size_t count,
 void ThreadPool::worker_loop(std::size_t worker_idx) {
     uint32_t seen_gen = 0u;
     while (true) {
-        generation_.wait(seen_gen, std::memory_order_acquire);
-        const uint32_t cur_gen = generation_.load(std::memory_order_acquire);
+        uint32_t cur_gen = generation_.load(std::memory_order_acquire);
+        if (cur_gen == seen_gen && active_spin_.load(std::memory_order_relaxed)) {
+            // Bounded ~1-2ms spin window while GPU-driven CPU tail is active across MoE layers,
+            // eliminating 50-100 us Linux futex wake latency per layer while never hanging if idle.
+            for (uint32_t sp = 0u; sp < 131072u; ++sp) {
+                thread_pool_pause();
+                cur_gen = generation_.load(std::memory_order_acquire);
+                if (cur_gen != seen_gen || !active_spin_.load(std::memory_order_relaxed)) break;
+            }
+        }
+        if (cur_gen == seen_gen) {
+            generation_.wait(seen_gen, std::memory_order_acquire);
+            cur_gen = generation_.load(std::memory_order_acquire);
+        }
         if (stop_.load(std::memory_order_acquire)) return;
         seen_gen = cur_gen;
 

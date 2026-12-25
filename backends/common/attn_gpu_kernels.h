@@ -345,7 +345,7 @@ __global__ void k_attention_splitk(const float* __restrict__ Q, const uint32_t* 
 
     const uint32_t tid = threadIdx.x;
     const uint32_t span = (max_kv > min_kv) ? (max_kv - min_kv) : 0u;
-    const uint32_t eff_splits = (span <= 16u) ? 1u : num_splits;
+    const uint32_t eff_splits = (span <= 32u) ? 1u : min(num_splits, (span + 31u) >> 5u);
     const uint32_t slot = (t * n_heads + h) * num_splits + sp;
     if (sp >= eff_splits) {
         if (tid == 0u) {
@@ -564,31 +564,92 @@ __global__ void k_attention_reduce(const float* __restrict__ PartialO,
     const uint32_t t = blockIdx.y;
     if (h >= n_heads) return;
     __shared__ float s_vec[512];
+    __shared__ float s_m[32];
+    __shared__ float s_l[32];
+    __shared__ float s_scale[32];
+    __shared__ float s_inv_l;
+    __shared__ uint32_t s_direct_skip;
     const uint32_t tid = threadIdx.x;
     const uint32_t row_h = t * n_heads + h;
-    if (PartialML[(row_h * num_splits) * 2u + 1u] < 0.0f) return;
+    const uint32_t base_slot = row_h * num_splits;
 
-    float m_global = -3.402823466e+38f;
-    for (uint32_t sp = 0; sp < num_splits; ++sp) {
-        const uint32_t slot = row_h * num_splits + sp;
-        if (PartialML[slot * 2u + 1u] > 0.0f) {
-            m_global = fmaxf(m_global, PartialML[slot * 2u + 0u]);
+    // Single coalesced load of PartialML[0..num_splits-1] into LDS (vs 32 serial global loads/thread!).
+    if (tid < num_splits && tid < 32u) {
+        const float2 ml = reinterpret_cast<const float2*>(PartialML)[base_slot + tid];
+        s_m[tid] = ml.x;
+        s_l[tid] = ml.y;
+        if (tid == 0u) s_direct_skip = (ml.y < 0.0f) ? 1u : 0u;
+    }
+    __syncthreads();
+    if (s_direct_skip) return;
+
+    if (tid == 0u) {
+        float mg = -3.402823466e+38f;
+        for (uint32_t sp = 0u; sp < num_splits; ++sp) {
+            if (s_l[sp] > 0.0f) mg = fmaxf(mg, s_m[sp]);
         }
+        float lg = 0.0f;
+        for (uint32_t sp = 0u; sp < num_splits; ++sp) {
+            const float ls = s_l[sp];
+            if (ls > 0.0f) {
+                const float sc = __expf(s_m[sp] - mg);
+                s_scale[sp] = sc;
+                lg += ls * sc;
+            } else {
+                s_scale[sp] = 0.0f;
+            }
+        }
+        s_inv_l = (lg > 0.0f) ? __frcp_rn(lg) : 0.0f;
+    }
+    __syncthreads();
+
+    const float inv_l = s_inv_l;
+    const uint32_t o_base = row_h * head_dim;
+
+    // Fast vectorized float4 path for standard KV formats (f32, f16, q8_0, nvfp4) with head_dim % 4 == 0:
+    // For head_dim == 256, 64 threads cover the entire head in ONE float4 load per active split!
+    if (kv_dtype != 3u && kv_dtype != 4u && (head_dim & 3u) == 0u && head_dim <= 512u) {
+        const uint32_t hd4 = head_dim >> 2u;
+        const float4* po4 = reinterpret_cast<const float4*>(PartialO);
+        float4* o4 = reinterpret_cast<float4*>(O + o_base);
+        if (tid < hd4) {
+            float4 acc0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            float4 acc1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            const bool has1 = (tid + 64u) < hd4;
+            for (uint32_t sp = 0u; sp < num_splits; ++sp) {
+                const float sc = s_scale[sp];
+                if (sc > 0.0f) {
+                    const uint32_t p4_base = (base_slot + sp) * hd4;
+                    const float4 v0 = po4[p4_base + tid];
+                    acc0.x = fmaf(v0.x, sc, acc0.x);
+                    acc0.y = fmaf(v0.y, sc, acc0.y);
+                    acc0.z = fmaf(v0.z, sc, acc0.z);
+                    acc0.w = fmaf(v0.w, sc, acc0.w);
+                    if (has1) {
+                        const float4 v1 = po4[p4_base + tid + 64u];
+                        acc1.x = fmaf(v1.x, sc, acc1.x);
+                        acc1.y = fmaf(v1.y, sc, acc1.y);
+                        acc1.z = fmaf(v1.z, sc, acc1.z);
+                        acc1.w = fmaf(v1.w, sc, acc1.w);
+                    }
+                }
+            }
+            o4[tid] = make_float4(acc0.x * inv_l, acc0.y * inv_l, acc0.z * inv_l, acc0.w * inv_l);
+            if (has1) {
+                o4[tid + 64u] = make_float4(acc1.x * inv_l, acc1.y * inv_l, acc1.z * inv_l, acc1.w * inv_l);
+            }
+        }
+        return;
     }
 
-    float l_global = 0.0f;
     float o_acc[8];
     #pragma unroll
     for (uint32_t s = 0; s < 8u; ++s) o_acc[s] = 0.0f;
 
     for (uint32_t sp = 0; sp < num_splits; ++sp) {
-        const uint32_t slot = row_h * num_splits + sp;
-        const float ms = PartialML[slot * 2u + 0u];
-        const float ls = PartialML[slot * 2u + 1u];
-        if (ls > 0.0f) {
-            const float scale_s = __expf(ms - m_global);
-            l_global += ls * scale_s;
-            const uint32_t po_base = slot * head_dim;
+        const float scale_s = s_scale[sp];
+        if (scale_s > 0.0f) {
+            const uint32_t po_base = (base_slot + sp) * head_dim;
             #pragma unroll
             for (uint32_t s = 0; s < 8u; ++s) {
                 const uint32_t d = tid + s * 64u;
@@ -597,8 +658,6 @@ __global__ void k_attention_reduce(const float* __restrict__ PartialO,
         }
     }
 
-    const float inv_l = l_global > 0.0f ? (1.0f / l_global) : 0.0f;
-    const uint32_t o_base = row_h * head_dim;
     if ((kv_dtype == 3u || kv_dtype == 4u) && kv_is_pow2(head_dim)) {
         for (uint32_t s = 0; s < 8u; ++s) {
             const uint32_t d = tid + s * 64u;
