@@ -12,6 +12,7 @@
 #include <vector>
 
 #if defined(__linux__)
+#include <sched.h>
 #include <sys/mman.h>
 #include <unistd.h>
 #endif
@@ -818,12 +819,59 @@ StatusOr<std::unique_ptr<TransformerModel>> TransformerModel::load(
                     if (!(st = load_linear(*lw.attn_dev, lw.prefill_npu_dev, {g_pre + "attn_gate.weight", h_pre + "linear_attn.in_proj_z.weight"}, lw.gdn_in_z))) return st;
                 }
             } else {
-                // NemoChonk GDP: separate attn_q, attn_k, attn_v, attn_gate projections
-                if (!(st = load_linear(*lw.attn_dev, lw.prefill_npu_dev, {g_pre + "attn_q.weight"}, lw.wq))) return st;
-                if (!(st = load_linear(*lw.attn_dev, lw.prefill_npu_dev, {g_pre + "attn_k.weight"}, lw.wk))) return st;
-                if (!(st = load_linear(*lw.attn_dev, lw.prefill_npu_dev, {g_pre + "attn_v.weight"}, lw.wv))) return st;
-                if (archive.find_tensor(g_pre + "attn_gate.weight")) {
-                    if (!(st = load_linear(*lw.attn_dev, lw.prefill_npu_dev, {g_pre + "attn_gate.weight"}, lw.gdn_in_z))) return st;
+                // NemoChonk GDP: separate attn_q, attn_k, attn_v, attn_gate projections.
+                // Fuse attn_q + attn_k + attn_v (+ attn_gate!) into ONE contiguous lw.gdn_in_qkvz buffer!
+                const WeightTensor* tq = archive.find_tensor(g_pre + "attn_q.weight");
+                const WeightTensor* tk = archive.find_tensor(g_pre + "attn_k.weight");
+                const WeightTensor* tv = archive.find_tensor(g_pre + "attn_v.weight");
+                const WeightTensor* tz = archive.find_tensor(g_pre + "attn_gate.weight");
+                const uint64_t sq_bits = lw.attn_dev->info().supported_quants;
+                const bool can_fuse_qkvz = (tq && tk && tv && tz && !lw.prefill_npu_dev &&
+                                            tq->dtype == tk->dtype && tq->dtype == tv->dtype && tq->dtype == tz->dtype &&
+                                            (sq_bits & dtype_to_quant_bit(tq->dtype)) != 0u);
+                const bool can_fuse_qkv = (!can_fuse_qkvz && tq && tk && tv && !lw.prefill_npu_dev &&
+                                           tq->dtype == tk->dtype && tq->dtype == tv->dtype &&
+                                           (sq_bits & dtype_to_quant_bit(tq->dtype)) != 0u);
+                if (can_fuse_qkvz) {
+                    const std::size_t tot_b = tq->nbytes + tk->nbytes + tv->nbytes + tz->nbytes;
+                    auto buf_or = lw.attn_dev->allocate(tot_b, MemDomain::DeviceLocal);
+                    if (!buf_or) return buf_or.status();
+                    if (!(st = lw.attn_dev->copy_to_device(**buf_or, 0, tq->data, tq->nbytes))) return st;
+                    if (!(st = lw.attn_dev->copy_to_device(**buf_or, tq->nbytes, tk->data, tk->nbytes))) return st;
+                    if (!(st = lw.attn_dev->copy_to_device(**buf_or, tq->nbytes + tk->nbytes, tv->data, tv->nbytes))) return st;
+                    if (!(st = lw.attn_dev->copy_to_device(**buf_or, tq->nbytes + tk->nbytes + tv->nbytes, tz->data, tz->nbytes))) return st;
+                    lw.gdn_in_qkvz.buf = std::move(*buf_or);
+                    lw.gdn_in_qkvz.dtype = tq->dtype;
+                    if (lw.attn_dev->info().kind != DeviceKind::Cpu) {
+                        advise_dontneed(tq->data, tq->nbytes);
+                        advise_dontneed(tk->data, tk->nbytes);
+                        advise_dontneed(tv->data, tv->nbytes);
+                        advise_dontneed(tz->data, tz->nbytes);
+                    }
+                } else if (can_fuse_qkv) {
+                    const std::size_t tot_b = tq->nbytes + tk->nbytes + tv->nbytes;
+                    auto buf_or = lw.attn_dev->allocate(tot_b, MemDomain::DeviceLocal);
+                    if (!buf_or) return buf_or.status();
+                    if (!(st = lw.attn_dev->copy_to_device(**buf_or, 0, tq->data, tq->nbytes))) return st;
+                    if (!(st = lw.attn_dev->copy_to_device(**buf_or, tq->nbytes, tk->data, tk->nbytes))) return st;
+                    if (!(st = lw.attn_dev->copy_to_device(**buf_or, tq->nbytes + tk->nbytes, tv->data, tv->nbytes))) return st;
+                    lw.gdn_in_qkv.buf = std::move(*buf_or);
+                    lw.gdn_in_qkv.dtype = tq->dtype;
+                    if (lw.attn_dev->info().kind != DeviceKind::Cpu) {
+                        advise_dontneed(tq->data, tq->nbytes);
+                        advise_dontneed(tk->data, tk->nbytes);
+                        advise_dontneed(tv->data, tv->nbytes);
+                    }
+                    if (tz) {
+                        if (!(st = load_linear(*lw.attn_dev, lw.prefill_npu_dev, {g_pre + "attn_gate.weight"}, lw.gdn_in_z))) return st;
+                    }
+                } else {
+                    if (!(st = load_linear(*lw.attn_dev, lw.prefill_npu_dev, {g_pre + "attn_q.weight"}, lw.wq))) return st;
+                    if (!(st = load_linear(*lw.attn_dev, lw.prefill_npu_dev, {g_pre + "attn_k.weight"}, lw.wk))) return st;
+                    if (!(st = load_linear(*lw.attn_dev, lw.prefill_npu_dev, {g_pre + "attn_v.weight"}, lw.wv))) return st;
+                    if (tz) {
+                        if (!(st = load_linear(*lw.attn_dev, lw.prefill_npu_dev, {g_pre + "attn_gate.weight"}, lw.gdn_in_z))) return st;
+                    }
                 }
             }
             if (archive.find_tensor(g_pre + "ssm_beta_alpha.weight")) {
@@ -1061,9 +1109,16 @@ StatusOr<std::unique_ptr<TransformerModel>> TransformerModel::load(
     bool use_full_ram_regime = false;
     if (uniform_gpu_moe && cache_dev) {
         const uint64_t free_vram = cache_dev->query_free_mem_bytes();
-        const uint64_t vram_reserve = (cache_dev->info().mem_total_bytes >= 4ULL * 1024ULL * 1024ULL * 1024ULL)
-                                          ? (256ULL * 1024ULL * 1024ULL)
-                                          : (64ULL * 1024ULL * 1024ULL);
+        // Reserve 1.5 GiB on >= 12 GiB GPUs for very large host-backed MoE models (> 20 GiB, e.g. NemoChonk-95B)
+        // so M=2048 prefill chunks + tail chunks + PCIe streaming tiles fit with zero OOM while keeping ~2,950 hot VRAM slots!
+        const uint64_t vram_reserve = (cache_dev->info().mem_total_bytes >= 12ULL * 1024ULL * 1024ULL * 1024ULL &&
+                                       total_moe_bytes >= 20ULL * 1024ULL * 1024ULL * 1024ULL)
+                                          ? (1472ULL * 1024ULL * 1024ULL)
+                                          : (cache_dev->info().mem_total_bytes >= 8ULL * 1024ULL * 1024ULL * 1024ULL)
+                                                ? (896ULL * 1024ULL * 1024ULL)
+                                                : (cache_dev->info().mem_total_bytes >= 4ULL * 1024ULL * 1024ULL * 1024ULL)
+                                                      ? (256ULL * 1024ULL * 1024ULL)
+                                                      : (64ULL * 1024ULL * 1024ULL);
         const uint64_t slot_bytes = cache_gate_exp_bytes + cache_up_exp_bytes + cache_dn_exp_bytes;
         const bool exceeds_vram = (total_moe_bytes + vram_reserve > free_vram);
         if ((exceeds_vram || forced_cache_slots > 0u) && slot_bytes > 0u && free_vram > vram_reserve + slot_bytes) {
@@ -1101,6 +1156,7 @@ StatusOr<std::unique_ptr<TransformerModel>> TransformerModel::load(
                     gc.slots.resize(gc.capacity);
                     gc.slot_map.assign(static_cast<std::size_t>(cfg.num_layers) * cfg.num_experts, -1);
                     gc.hit_counts.assign(static_cast<std::size_t>(cfg.num_layers) * cfg.num_experts, 0u);
+                    gc.worker = std::thread([m = model.get()] { m->gpu_promo_worker_loop(); });
                     use_unified_gpu_cache = true;
 
                     // Choose Regime 2 (Full-RAM + Hot-VRAM) vs Regime 3 (NVMe + Async RAM & VRAM Caches)!
@@ -1158,9 +1214,17 @@ StatusOr<std::unique_ptr<TransformerModel>> TransformerModel::load(
             std::memcpy(buf.get(), wt.data, wt.nbytes);
         }
         const uint8_t* p = buf.get();
+        if (cache_dev && cache_dev->info().kind != DeviceKind::Cpu) {
+            if (cache_dev->register_host_memory(buf.get(), wt.nbytes)) {
+                model->pinned_ram_regs_.emplace_back(cache_dev, buf.get());
+            } else {
+                model->ram_full_pinned_ = false;
+            }
+        }
         model->ram_full_bufs_.push_back(std::move(buf));
         return p;
     };
+    model->ram_full_pinned_ = (use_full_ram_regime && cache_dev && cache_dev->info().kind != DeviceKind::Cpu);
 
     for (const auto& dm : deferred_moe_layers) {
         const uint32_t l = dm.layer_idx;
@@ -1280,15 +1344,48 @@ StatusOr<std::unique_ptr<TransformerModel>> TransformerModel::load(
         }
     }
     if (model->gpu_exp_cache_.active()) {
-        const auto& gc = model->gpu_exp_cache_;
+        auto& gc = model->gpu_exp_cache_;
         const auto& rc = model->ram_exp_cache_;
         const double slot_gib = static_cast<double>(gc.gate_exp_bytes + gc.up_exp_bytes + gc.dn_exp_bytes) /
                                 (1024.0 * 1024.0 * 1024.0);
         const double vram_gib = static_cast<double>(gc.capacity) * slot_gib;
         if (use_full_ram_regime) {
-            SI_LOG_INFO("Memory Regime 2 (Full-RAM + Hot-VRAM): Tier1 VRAM=%u hot slots (%.2f GiB), "
+            // Pre-populate Tier 1 VRAM evenly across all Regime-2 MoE layers at load time via fast pinned DMA!
+            // Gives immediate ~20% VRAM hit rate on Chunk 1 of prefill AND eliminates cold-start decode misses.
+            if (moe_host_layers > 0u && gc.used == 0u && gc.capacity > 0u) {
+                const uint32_t per_layer = std::min<uint32_t>(cfg.num_experts, gc.capacity / moe_host_layers);
+                uint32_t slot = 0u;
+                for (const auto& dm : deferred_moe_layers) {
+                    const uint32_t l = dm.layer_idx;
+                    const auto& lw = model->layers_[l];
+                    if (!lw.host_moe_up_exps.valid() || !lw.host_moe_down_exps.valid()) continue;
+                    const uint32_t cnt = std::min<uint32_t>(per_layer, gc.capacity - slot);
+                    if (cnt == 0u) break;
+                    const bool ok_g = (!gc.is_gated || !lw.host_moe_gate_exps.valid()) ||
+                        gc.dev->copy_to_device_bg(*gc.gate_buf, static_cast<std::size_t>(slot) * gc.gate_exp_bytes,
+                                                  lw.host_moe_gate_exps.data, static_cast<std::size_t>(cnt) * gc.gate_exp_bytes,
+                                                  model->ram_full_pinned_).is_ok();
+                    const bool ok_u = ok_g &&
+                        gc.dev->copy_to_device_bg(*gc.up_buf, static_cast<std::size_t>(slot) * gc.up_exp_bytes,
+                                                  lw.host_moe_up_exps.data, static_cast<std::size_t>(cnt) * gc.up_exp_bytes,
+                                                  model->ram_full_pinned_).is_ok();
+                    const bool ok_d = ok_u &&
+                        gc.dev->copy_to_device_bg(*gc.down_buf, static_cast<std::size_t>(slot) * gc.dn_exp_bytes,
+                                                  lw.host_moe_down_exps.data, static_cast<std::size_t>(cnt) * gc.dn_exp_bytes,
+                                                  model->ram_full_pinned_).is_ok();
+                    if (!ok_d) break;
+                    for (uint32_t e = 0u; e < cnt; ++e) {
+                        const uint32_t s_idx = slot + e;
+                        gc.slots[s_idx] = {l, e, 0u, true, 0u};
+                        gc.slot_map[static_cast<std::size_t>(l) * gc.num_experts + e] = static_cast<int32_t>(s_idx);
+                    }
+                    slot += cnt;
+                }
+                gc.used = slot;
+            }
+            SI_LOG_INFO("Memory Regime 2 (Full-RAM + Hot-VRAM): Tier1 VRAM=%u/%u pre-warmed slots (%.2f GiB), "
                         "Full RAM=%.2f GiB preloaded across %u MoE layers (0 NVMe I/O)",
-                        gc.capacity, vram_gib,
+                        gc.used, gc.capacity, vram_gib,
                         static_cast<double>(moe_host_bytes) / (1024.0 * 1024.0 * 1024.0),
                         moe_host_layers);
         } else {
@@ -1343,12 +1440,25 @@ StatusOr<std::unique_ptr<TransformerModel>> TransformerModel::load(
         model->profile_moe_ = true;
     }
 
+    // Load native Qwen4 blk.40 MTP speculative decoding head if present in the archive!
+    if (plan.lm_head_device && plan.embed_device == plan.lm_head_device && moe_host_layers == 0u) {
+        Status mtp_st = model->load_qwen4_mtp(archive, *plan.lm_head_device, max_seq_len, kv_dtype);
+        if (!mtp_st) {
+            SI_LOG_WARN("Qwen4 MTP load skipped: %s", mtp_st.message().c_str());
+        }
+    }
+
     return model;
 }
 
 TransformerModel::~TransformerModel() {
-    // Stop Tier 2 RAM background worker FIRST while host_mmaps_ are still mapped!
+    // Stop Tier 1 GPU promo & Tier 2 RAM background workers FIRST while host_mmaps_ & VRAM pools are still valid!
+    gpu_exp_cache_.stop();
     ram_exp_cache_.stop();
+    for (auto& [dev, ptr] : pinned_ram_regs_) {
+        if (dev && ptr) dev->unregister_host_memory(ptr);
+    }
+    pinned_ram_regs_.clear();
     if (profile_moe_) {
         std::fprintf(stderr,
                      "[moe_profile] d2h=%.1fms gpu_launch=%.1fms cpu_moe=%.1fms combine=%.1fms "
@@ -1372,6 +1482,11 @@ void TransformerModel::invalidate_decode_graph() noexcept {
     if (decode_graph_state_ != DecodeGraphState::Disabled) {
         decode_graph_state_ = DecodeGraphState::Cold;
     }
+    mtp_.verify_graph_state = 0;
+    mtp_.verify_graph_m = 0u;
+    mtp_.suf_graph_state = 0;
+    mtp_.suf_graph_m = 0u;
+    mtp_.draft_graph_state = 0;
 }
 
 void TransformerModel::reset_recurrent_state() noexcept {
@@ -1399,6 +1514,11 @@ void TransformerModel::reset_recurrent_state() noexcept {
                                              lw.gdn_state.ssm_state.size() * sizeof(float));
             }
         }
+    }
+    // Exponential LFU aging across turns/requests so new prompt domains smoothly claim hot VRAM slots!
+    if (gpu_exp_cache_.active()) {
+        std::unique_lock<std::shared_mutex> wlock(gpu_exp_cache_.mu);
+        for (auto& h : gpu_exp_cache_.hit_counts) h >>= 2u;
     }
 }
 
@@ -2094,6 +2214,137 @@ void TransformerModel::ram_cache_worker_loop() {
     }
 }
 
+void TransformerModel::enqueue_gpu_expert(uint32_t layer_idx, uint32_t eid,
+                                          const uint8_t* src_gate,
+                                          const uint8_t* src_up,
+                                          const uint8_t* src_dn) {
+    auto& gc = gpu_exp_cache_;
+    if (!gc.active() || !src_up || !src_dn) return;
+    {
+        std::lock_guard<std::mutex> lk(gc.q_mu);
+        if (gc.promo_queue.size() >= 2048u) return;
+        for (const auto& item : gc.promo_queue) {
+            if (item.layer == layer_idx && item.eid == eid) return;
+        }
+        gc.promo_queue.push_back({layer_idx, eid, src_gate, src_up, src_dn});
+    }
+    gc.q_cv.notify_one();
+}
+
+void TransformerModel::gpu_promo_worker_loop() {
+    auto& gc = gpu_exp_cache_;
+    auto& rc = ram_exp_cache_;
+    while (true) {
+        GpuExpertCache::PendingPromo item{};
+        {
+            std::unique_lock<std::mutex> qlock(gc.q_mu);
+            gc.q_cv.wait(qlock, [&] { return gc.stop_worker || !gc.promo_queue.empty(); });
+            if (gc.stop_worker) return;
+            // Heat-prioritized dequeue: always promote the hottest queued expert first!
+            auto best_it = gc.promo_queue.begin();
+            uint32_t best_heat = gc.hit_counts[static_cast<std::size_t>(best_it->layer) * gc.num_experts + best_it->eid];
+            for (auto it = std::next(best_it); it != gc.promo_queue.end(); ++it) {
+                const uint32_t h = gc.hit_counts[static_cast<std::size_t>(it->layer) * gc.num_experts + it->eid];
+                if (h > best_heat) {
+                    best_heat = h;
+                    best_it = it;
+                }
+            }
+            item = *best_it;
+            gc.promo_queue.erase(best_it);
+        }
+        const std::size_t key = static_cast<std::size_t>(item.layer) * gc.num_experts + item.eid;
+        const uint64_t cur_epoch = gc.epoch.load(std::memory_order_acquire);
+
+        int32_t vslot = -1;
+        {
+            std::unique_lock<std::shared_mutex> wlock(gc.mu);
+            if (gc.slot_map[key] >= 0) continue;
+            const uint32_t heat = gc.hit_counts[key];
+            if (gc.used < gc.capacity) {
+                vslot = static_cast<int32_t>(gc.used++);
+            } else {
+                // Full-table Global Min-LFU victim selection (~2us for 2,800 slots!):
+                // Immediately replaces cold vh==0 pre-warmed slots with real active experts,
+                // then enforces strict 2*min_vheat+4 hysteresis so the hot working set NEVER thrashes!
+                int32_t best_cand = -1;
+                uint32_t min_vheat = UINT32_MAX;
+                for (uint32_t p = 0u; p < gc.capacity; ++p) {
+                    const uint32_t cand = (gc.clock_hand + p) % gc.capacity;
+                    auto& m = gc.slots[cand];
+                    if (!m.valid) { best_cand = static_cast<int32_t>(cand); min_vheat = 0u; break; }
+                    if (m.layer == item.layer) continue;
+                    if (m.last_used_epoch + 8u >= cur_epoch) continue;
+                    const uint32_t vh = gc.hit_counts[static_cast<std::size_t>(m.layer) * gc.num_experts + m.eid];
+                    if (vh < min_vheat) {
+                        min_vheat = vh;
+                        best_cand = static_cast<int32_t>(cand);
+                        if (vh == 0u) break;
+                    }
+                }
+                gc.clock_hand = (gc.clock_hand + 1u) % gc.capacity;
+                const bool allow_replace =
+                    (best_cand >= 0) &&
+                    ((min_vheat == 0u && heat >= 2u) ||
+                     (min_vheat > 0u && heat >= 4u && heat >= min_vheat + 3u));
+                if (allow_replace) {
+                    vslot = best_cand;
+                    auto& vm = gc.slots[static_cast<std::size_t>(best_cand)];
+                    if (vm.valid) {
+                        gc.slot_map[static_cast<std::size_t>(vm.layer) * gc.num_experts + vm.eid] = -1;
+                        vm.valid = false;
+                        ++gc.total_evictions;
+                    }
+                }
+            }
+        }
+        if (vslot < 0) continue;
+
+        const uint32_t uv = static_cast<uint32_t>(vslot);
+        // Prefer Tier 2 RAM copy if resident so background H2D DMA runs at ~50 GB/s PCIe 5.0 with zero NVMe I/O!
+        std::shared_lock<std::shared_mutex> rlock(rc.mu, std::defer_lock);
+        const uint8_t* sg = item.src_gate;
+        const uint8_t* su = item.src_up;
+        const uint8_t* sd = item.src_dn;
+        bool is_pin = ram_full_pinned_;
+        if (rc.active()) {
+            rlock.lock();
+            const int32_t rslot = rc.slot_map[key];
+            if (rslot >= 0) {
+                const uint32_t ur = static_cast<uint32_t>(rslot);
+                if (gc.is_gated) sg = rc.gate_ptr(ur);
+                su = rc.up_ptr(ur);
+                sd = rc.dn_ptr(ur);
+                is_pin = false;
+            } else {
+                rlock.unlock();
+            }
+        }
+
+        bool ok = true;
+        if (gc.is_gated && sg) {
+            ok = gc.dev->copy_to_device_bg(*gc.gate_buf, static_cast<std::size_t>(uv) * gc.gate_exp_bytes,
+                                           sg, gc.gate_exp_bytes, is_pin).is_ok();
+        }
+        if (ok) {
+            ok = gc.dev->copy_to_device_bg(*gc.up_buf, static_cast<std::size_t>(uv) * gc.up_exp_bytes,
+                                           su, gc.up_exp_bytes, is_pin).is_ok();
+        }
+        if (ok) {
+            ok = gc.dev->copy_to_device_bg(*gc.down_buf, static_cast<std::size_t>(uv) * gc.dn_exp_bytes,
+                                           sd, gc.dn_exp_bytes, is_pin).is_ok();
+        }
+        if (rlock.owns_lock()) rlock.unlock();
+
+        if (ok) {
+            std::unique_lock<std::shared_mutex> wlock(gc.mu);
+            gc.slots[uv] = {item.layer, item.eid, 2u, true, cur_epoch};
+            gc.slot_map[key] = vslot;
+            ++stats_.moe_expert_promotions;
+        }
+    }
+}
+
 bool TransformerModel::promote_gpu_expert(uint32_t layer_idx, uint32_t eid,
                                           const HostStackedExps& host_gate,
                                           const HostStackedExps& host_up,
@@ -2186,21 +2437,40 @@ Status TransformerModel::run_hybrid_moe(Device& fdev, Stream& fs, DeviceScratch&
                                         const float* latent_host, const float* router_logits_host,
                                         float* host_out_ptr, uint32_t seq_q,
                                         uint32_t lat_dim, uint32_t ff_dim) {
-    static ThreadPool moe_pool([]() -> std::size_t {
+    const bool host_is_full_ram = lw.host_moe_up_exps.is_ram_resident;
+    // Regime 2 (Full-RAM, 0 mmap): saturate DDR5 bandwidth across physical P+E cores (e.g. 16 threads on i7-14700K)!
+    // Regime 3 (NVMe mmap): cap at 4 threads to avoid Linux filemap_fault lock contention!
+    static ThreadPool moe_pool_ram([]() -> std::size_t {
+        if (const char* env_t = std::getenv("SI_MOE_THREADS")) {
+            const long v = std::strtol(env_t, nullptr, 10);
+            if (v > 0) return static_cast<std::size_t>(v);
+        }
+        std::size_t hw = std::thread::hardware_concurrency();
+#if defined(__linux__)
+        cpu_set_t cpuset;
+        CPU_ZERO(&cpuset);
+        if (sched_getaffinity(0, sizeof(cpuset), &cpuset) == 0) {
+            const int cnt = CPU_COUNT(&cpuset);
+            if (cnt > 0 && static_cast<std::size_t>(cnt) > hw) hw = static_cast<std::size_t>(cnt);
+        }
+#endif
+        // On 20-28 thread hybrid Intel CPUs (i7-14700K = 8 P + 12 E = 20 physical cores), 20 threads hits peak DDR5!
+        if (hw >= 24u) return 20u;
+        return std::max<std::size_t>(4u, std::min<std::size_t>(hw > 0 ? hw : 16u, 20u));
+    }());
+    static ThreadPool moe_pool_nvme([]() -> std::size_t {
         if (const char* env_t = std::getenv("SI_MOE_THREADS")) {
             const long v = std::strtol(env_t, nullptr, 10);
             if (v > 0) return static_cast<std::size_t>(v);
         }
         const unsigned hw = std::thread::hardware_concurrency();
-        // Cap default host-MoE pool to 4 threads: avoids Linux mmap filemap_fault lock contention
-        // and futex storms when 80-90% of experts hit Tier 1 VRAM and only 1-2 experts run on CPU.
         return std::max<std::size_t>(1u, std::min<std::size_t>(hw > 0 ? hw : 4u, 4u));
     }());
+    ThreadPool& moe_pool = host_is_full_ram ? moe_pool_ram : moe_pool_nvme;
     const uint32_t E = cfg_.num_experts;
     const uint32_t K_top = cfg_.num_experts_per_tok;
     const float cap = cfg_.relu_clamp;
     const bool is_gated = lw.host_moe_gate_exps.valid();
-    const bool host_is_full_ram = lw.host_moe_up_exps.is_ram_resident;
     const bool mxfp4_fast_path = (!is_gated &&
                                   lw.host_moe_up_exps.dtype == DType::MXFP4 &&
                                   lw.host_moe_down_exps.dtype == DType::MXFP4 &&
@@ -2234,12 +2504,14 @@ Status TransformerModel::run_hybrid_moe(Device& fdev, Stream& fs, DeviceScratch&
         const float id = 127.0f / amax;
         int32_t s0 = 0, s1 = 0;
         for (int j = 0; j < 16; ++j) {
-            const int q = std::clamp<int>(static_cast<int>(std::lround(x[j] * id)), -127, 127);
+            const float v = x[j] * id;
+            const int q = std::clamp<int>(static_cast<int>(v + (v >= 0.0f ? 0.5f : -0.5f)), -127, 127);
             dst.qs[j] = static_cast<int8_t>(q);
             s0 += q;
         }
         for (int j = 16; j < 32; ++j) {
-            const int q = std::clamp<int>(static_cast<int>(std::lround(x[j] * id)), -127, 127);
+            const float v = x[j] * id;
+            const int q = std::clamp<int>(static_cast<int>(v + (v >= 0.0f ? 0.5f : -0.5f)), -127, 127);
             dst.qs[j] = static_cast<int8_t>(q);
             s1 += q;
         }
@@ -2349,7 +2621,9 @@ Status TransformerModel::run_hybrid_moe(Device& fdev, Stream& fs, DeviceScratch&
         gpu_w_flat.assign(static_cast<std::size_t>(seq_q) * K_top, 0.0f);
     }
 
-    // Hold shared_lock across Tier 2 RAM lookup & CPU MoE reads so async background RamCacheWorker never races!
+    // Hold shared_lock across Tier 1 GPU lookup and Tier 2 RAM lookup/reads so background workers never race!
+    std::shared_lock<std::shared_mutex> gpu_read_lock(gpu_exp_cache_.mu, std::defer_lock);
+    if (use_gpu_cache) gpu_read_lock.lock();
     std::shared_lock<std::shared_mutex> ram_read_lock(ram_exp_cache_.mu, std::defer_lock);
     if (use_ram_cache) ram_read_lock.lock();
 
@@ -2400,54 +2674,56 @@ Status TransformerModel::run_hybrid_moe(Device& fdev, Stream& fs, DeviceScratch&
         if (tok_gpu_cnt[t] > max_gpu_k) max_gpu_k = tok_gpu_cnt[t];
     }
 
-    // 2b. Fire deduplicated asynchronous NVMe readahead for Tier 3 misses BEFORE launching GPU kernels,
-    //     and schedule Tier 2 RAM hits ahead of Tier 3 NVMe misses on decode so NVMe has maximum lead time!
-    if (!host_is_full_ram) {
-        static thread_local std::vector<uint8_t> seen_willneed;
-        if (seq_q > 1u) seen_willneed.assign(E, 0u);
-        for (const auto& hi : host_items) {
-            if (!hi.from_nvme) continue;
-            if (seq_q > 1u) {
-                if (seen_willneed[hi.eid]) continue;
-                seen_willneed[hi.eid] = 1u;
-            }
-            if (is_gated && hi.gate_ptr) advise_willneed_pages(hi.gate_ptr, lw.host_moe_gate_exps.exp_bytes);
-            advise_willneed_pages(hi.up_ptr, lw.host_moe_up_exps.exp_bytes);
-            advise_willneed_pages(hi.dn_ptr, lw.host_moe_down_exps.exp_bytes);
-        }
-        if (seq_q == 1u && host_items.size() > 1u) {
-            std::stable_partition(host_items.begin(), host_items.end(),
-                                  [](const HostDispatchItem& x) { return !x.from_nvme; });
-        }
+    if (gpu_read_lock.owns_lock()) gpu_read_lock.unlock();
+
+    // 2b. Schedule Tier 2 RAM hits ahead of Tier 3 NVMe misses on decode.
+    if (!host_is_full_ram && seq_q == 1u && host_items.size() > 1u) {
+        std::stable_partition(host_items.begin(), host_items.end(),
+                              [](const HostDispatchItem& x) { return !x.from_nvme; });
     }
 
-    // 3. Asynchronously launch Tier 1 (VRAM) cached experts on GPU (runs IN PARALLEL with CPU!).
+    // 3. Asynchronously launch Tier 1 (VRAM) cached experts on GPU FIRST (runs IN PARALLEL with NVMe readahead & CPU!).
     Timer prof_t;
     bool gpu_launched = false;
     Status st = Status::ok();
     if (use_gpu_cache && max_gpu_k > 0u) {
         static thread_local std::vector<int32_t> packed_ids;
         static thread_local std::vector<float> packed_w;
-        packed_ids.assign(static_cast<std::size_t>(seq_q) * max_gpu_k, -1);
-        packed_w.assign(static_cast<std::size_t>(seq_q) * max_gpu_k, 0.0f);
-        for (uint32_t t = 0; t < seq_q; ++t) {
-            for (uint32_t k = 0; k < tok_gpu_cnt[t]; ++k) {
-                packed_ids[static_cast<std::size_t>(t) * max_gpu_k + k] =
-                    gpu_slots_flat[static_cast<std::size_t>(t) * K_top + k];
-                packed_w[static_cast<std::size_t>(t) * max_gpu_k + k] =
-                    gpu_w_flat[static_cast<std::size_t>(t) * K_top + k];
-            }
+        uint32_t k_slice = max_gpu_k;
+        if (seq_q >= 64u) {
+            const std::size_t per_k_bytes = static_cast<std::size_t>(seq_q) * ff_dim * sizeof(float);
+            constexpr std::size_t kMaxActBytes = 64ull * 1024ull * 1024ull;
+            k_slice = std::max<uint32_t>(1u, static_cast<uint32_t>(kMaxActBytes / std::max<std::size_t>(per_k_bytes, 1u)));
+            k_slice = std::min<uint32_t>(k_slice, max_gpu_k);
         }
-        const std::size_t id_bytes = packed_ids.size() * sizeof(int32_t);
-        const std::size_t w_bytes = packed_w.size() * sizeof(float);
-        auto ids_or = ensure_scratch(fdev, fsc.moe_gpu_ids, id_bytes);
-        auto w_or   = ensure_scratch(fdev, fsc.moe_gpu_w, w_bytes);
-        if (ids_or && w_or &&
-            fdev.copy_to_device(**ids_or, 0, packed_ids.data(), id_bytes).is_ok() &&
-            fdev.copy_to_device(**w_or, 0, packed_w.data(), w_bytes).is_ok()) {
+        bool all_k_ok = true;
+        const Buffer& gbuf = gpu_exp_cache_.is_gated ? *gpu_exp_cache_.gate_buf : *gpu_exp_cache_.up_buf;
+        for (uint32_t k_off = 0u; k_off < max_gpu_k; k_off += k_slice) {
+            const uint32_t k_take = std::min<uint32_t>(k_slice, max_gpu_k - k_off);
+            packed_ids.assign(static_cast<std::size_t>(seq_q) * k_take, -1);
+            packed_w.assign(static_cast<std::size_t>(seq_q) * k_take, 0.0f);
+            for (uint32_t t = 0; t < seq_q; ++t) {
+                const uint32_t cnt = tok_gpu_cnt[t];
+                for (uint32_t j = 0; j < k_take && (k_off + j) < cnt; ++j) {
+                    packed_ids[static_cast<std::size_t>(t) * k_take + j] =
+                        gpu_slots_flat[static_cast<std::size_t>(t) * K_top + k_off + j];
+                    packed_w[static_cast<std::size_t>(t) * k_take + j] =
+                        gpu_w_flat[static_cast<std::size_t>(t) * K_top + k_off + j];
+                }
+            }
+            const std::size_t id_bytes = packed_ids.size() * sizeof(int32_t);
+            const std::size_t w_bytes = packed_w.size() * sizeof(float);
+            auto ids_or = ensure_scratch(fdev, fsc.moe_gpu_ids, id_bytes);
+            auto w_or   = ensure_scratch(fdev, fsc.moe_gpu_w, w_bytes);
+            if (!ids_or || !w_or ||
+                !fdev.copy_to_device_async(fs, **ids_or, 0, packed_ids.data(), id_bytes).is_ok() ||
+                !fdev.copy_to_device_async(fs, **w_or, 0, packed_w.data(), w_bytes).is_ok()) {
+                all_k_ok = false;
+                break;
+            }
             const MoeFusedParams mp_gpu{
                 .M = seq_q, .H = lat_dim, .FF = ff_dim,
-                .num_experts = gpu_exp_cache_.capacity, .top_k = max_gpu_k,
+                .num_experts = gpu_exp_cache_.capacity, .top_k = k_take,
                 .norm_topk_prob = false, .gelu = cfg_.use_gelu,
                 .gate_dtype = gpu_exp_cache_.gate_dtype,
                 .up_dtype = gpu_exp_cache_.up_dtype,
@@ -2455,15 +2731,17 @@ Status TransformerModel::run_hybrid_moe(Device& fdev, Stream& fs, DeviceScratch&
                 .non_gated = !gpu_exp_cache_.is_gated, .relu_clamp = cap,
                 .sigmoid_gating = false, .router_bias_on_logits = false, .weights_scale = 1.0f,
                 .preselected_topk = true,
+                .accumulate_out = (k_off > 0u),
             };
-            const Buffer& gbuf = gpu_exp_cache_.is_gated ? *gpu_exp_cache_.gate_buf : *gpu_exp_cache_.up_buf;
-            if (fdev.op_moe_fused_ffn(fs, exp_in_buf, **ids_or,
-                                      gbuf, *gpu_exp_cache_.up_buf,
-                                      *gpu_exp_cache_.down_buf, exp_out_buf, mp_gpu,
-                                      nullptr, nullptr, nullptr, nullptr, w_or->get()).is_ok()) {
-                gpu_launched = true;
+            if (!fdev.op_moe_fused_ffn(fs, exp_in_buf, **ids_or,
+                                       gbuf, *gpu_exp_cache_.up_buf,
+                                       *gpu_exp_cache_.down_buf, exp_out_buf, mp_gpu,
+                                       nullptr, nullptr, nullptr, nullptr, w_or->get()).is_ok()) {
+                all_k_ok = false;
+                break;
             }
         }
+        gpu_launched = all_k_ok;
         // Fallback safety: if GPU backend refused preselected_topk, fold all experts back onto host!
         if (!gpu_launched) {
             host_items.clear();
@@ -2499,9 +2777,278 @@ Status TransformerModel::run_hybrid_moe(Device& fdev, Stream& fs, DeviceScratch&
 
     if (profile_moe_) { prof_gpu_ms_ += prof_t.elapsed_ms(); prof_t.reset(); }
 
-    // 4. Execute ONLY Tier 2 (RAM) & Tier 3 (NVMe) missed experts on CPU AVX-VNNI/AVX2/AVX-512 threads!
+    // 3b. In Regime 3 (NVMe), fire deduplicated async NVMe readahead AFTER GPU Tier 1 launch so GPU overlaps!
+    if (!host_is_full_ram && !host_items.empty()) {
+        static const bool disable_willneed = []() {
+            const char* v = std::getenv("SI_DISABLE_WILLNEED");
+            return v && v[0] == '1';
+        }();
+        if (!disable_willneed) {
+            static thread_local std::vector<uint8_t> seen_willneed;
+            if (seq_q > 1u) seen_willneed.assign(E, 0u);
+            for (const auto& hi : host_items) {
+                if (!hi.from_nvme) continue;
+                if (seq_q > 1u) {
+                    if (seen_willneed[hi.eid]) continue;
+                    seen_willneed[hi.eid] = 1u;
+                }
+                if (is_gated && hi.gate_ptr) advise_willneed_pages(hi.gate_ptr, lw.host_moe_gate_exps.exp_bytes);
+                advise_willneed_pages(hi.up_ptr, lw.host_moe_up_exps.exp_bytes);
+                advise_willneed_pages(hi.dn_ptr, lw.host_moe_down_exps.exp_bytes);
+            }
+        }
+    }
+
+    // 4. Execute Tier 2 (RAM) & Tier 3 (NVMe) missed experts:
+    //    4a. For large prefill (seq_q >= 64) on non-gated MXFP4 (NemoChonk), stream missed experts in
+    //        double-buffered 16-expert tiles over PCIe 5.0 x16 directly onto Blackwell MXFP4 Tensor Cores!
     const uint32_t n_host = static_cast<uint32_t>(host_items.size());
-    if (n_host > 0u && !mxfp4_fast_path) {
+    bool host_ran_on_gpu = false;
+    static const bool disable_stream_prefill = []() {
+        const char* v = std::getenv("SI_DISABLE_STREAM_MOE_PREFILL");
+        return v && v[0] == '1';
+    }();
+    if (n_host > 0u && seq_q >= 64u && mxfp4_fast_path && !is_gated && !disable_stream_prefill &&
+        fdev.info().kind != DeviceKind::Cpu && (lat_dim & 255u) == 0u && (ff_dim & 127u) == 0u) {
+        constexpr uint32_t kTileExps = 16u;
+        const std::size_t up_eb = lw.host_moe_up_exps.exp_bytes;
+        const std::size_t dn_eb = lw.host_moe_down_exps.exp_bytes;
+        const std::size_t tile_up_bytes = static_cast<std::size_t>(kTileExps) * up_eb;
+        const std::size_t tile_dn_bytes = static_cast<std::size_t>(kTileExps) * dn_eb;
+        bool alloc_ok = true;
+        for (int b = 0; b < 2; ++b) {
+            if (!ensure_scratch(fdev, fsc.moe_stream_up[b], tile_up_bytes) ||
+                !ensure_scratch(fdev, fsc.moe_stream_dn[b], tile_dn_bytes)) {
+                alloc_ok = false;
+                break;
+            }
+            if (!(host_is_full_ram && ram_full_pinned_)) {
+                if (!fsc.moe_stream_pin_up[b] || fsc.moe_stream_pin_up[b]->size_bytes() < tile_up_bytes) {
+                    auto pu = fdev.allocate(tile_up_bytes, MemDomain::HostPinned);
+                    if (!pu || !(*pu)->host_ptr()) { alloc_ok = false; break; }
+                    fsc.moe_stream_pin_up[b] = std::move(*pu);
+                }
+                if (!fsc.moe_stream_pin_dn[b] || fsc.moe_stream_pin_dn[b]->size_bytes() < tile_dn_bytes) {
+                    auto pd = fdev.allocate(tile_dn_bytes, MemDomain::HostPinned);
+                    if (!pd || !(*pd)->host_ptr()) { alloc_ok = false; break; }
+                    fsc.moe_stream_pin_dn[b] = std::move(*pd);
+                }
+            }
+        }
+        if (alloc_ok && host_is_full_ram && ram_full_pinned_) {
+            // Ultra-fast Zero-Copy Missed-Only PCIe Streaming Pipeline (Regime 2 pinned RAM!):
+            // Streams ONLY missed experts (skipping all Tier-1 VRAM hits!) directly from cudaHostRegister-pinned
+            // ram_full_bufs_ via bg_h2d_stream_ with ZERO CPU memcpy and hardware cudaEvent overlap!
+            struct TokW { uint32_t tok; float w; };
+            std::vector<std::vector<TokW>> by_exp(E);
+            std::vector<uint32_t> active_eids;
+            active_eids.reserve(std::min<uint32_t>(E, n_host));
+            for (const auto& hi : host_items) {
+                if (by_exp[hi.eid].empty()) active_eids.push_back(hi.eid);
+                by_exp[hi.eid].push_back({hi.tok, hi.w});
+            }
+            std::sort(active_eids.begin(), active_eids.end());
+
+            std::vector<uint32_t> tok_cnt(seq_q, 0u);
+            std::vector<int32_t> tile_ids;
+            std::vector<float> tile_w;
+            bool all_tiles_ok = true;
+            const std::size_t n_tiles = (active_eids.size() + kTileExps - 1u) / kTileExps;
+            for (std::size_t ti = 0u; ti < n_tiles; ++ti) {
+                const int bank = static_cast<int>(ti & 1u);
+                const std::size_t e_beg = ti * kTileExps;
+                const uint32_t cnt = static_cast<uint32_t>(std::min<std::size_t>(kTileExps, active_eids.size() - e_beg));
+
+                std::fill(tok_cnt.begin(), tok_cnt.end(), 0u);
+                uint32_t tile_max_k = 0u;
+                for (uint32_t li = 0u; li < cnt; ++li) {
+                    for (const auto& tw : by_exp[active_eids[e_beg + li]]) {
+                        const uint32_t c = ++tok_cnt[tw.tok];
+                        if (c > tile_max_k) tile_max_k = c;
+                    }
+                }
+                if (tile_max_k == 0u) continue;
+                tile_ids.assign(static_cast<std::size_t>(seq_q) * tile_max_k, -1);
+                tile_w.assign(static_cast<std::size_t>(seq_q) * tile_max_k, 0.0f);
+                std::fill(tok_cnt.begin(), tok_cnt.end(), 0u);
+                for (uint32_t li = 0u; li < cnt; ++li) {
+                    for (const auto& tw : by_exp[active_eids[e_beg + li]]) {
+                        const uint32_t slot = tok_cnt[tw.tok]++;
+                        tile_ids[static_cast<std::size_t>(tw.tok) * tile_max_k + slot] = static_cast<int32_t>(li);
+                        tile_w[static_cast<std::size_t>(tw.tok) * tile_max_k + slot] = tw.w;
+                    }
+                }
+                // Hardware GPU-side event dependency: bg_h2d_stream_ waits ONLY until compute finishes reading `bank` (ZERO CPU stall!)
+                if (ti >= 2u) {
+                    if (!fdev.wait_compute_event_on_bg(static_cast<uint32_t>(bank)).is_ok()) {
+                        all_tiles_ok = false;
+                        break;
+                    }
+                }
+                // Issue coalesced runs of contiguous missed experts directly from pinned RAM via bg_h2d_stream_!
+                for (uint32_t li = 0u; li < cnt; ) {
+                    uint32_t run = 1u;
+                    while (li + run < cnt && active_eids[e_beg + li + run] == active_eids[e_beg + li] + run) {
+                        ++run;
+                    }
+                    const uint32_t eid0 = active_eids[e_beg + li];
+                    if (!fdev.copy_to_device_bg_async(*fsc.moe_stream_up[bank], static_cast<std::size_t>(li) * up_eb,
+                                                      lw.host_moe_up_exps.data + static_cast<std::size_t>(eid0) * up_eb,
+                                                      static_cast<std::size_t>(run) * up_eb, static_cast<uint32_t>(bank), true).is_ok() ||
+                        !fdev.copy_to_device_bg_async(*fsc.moe_stream_dn[bank], static_cast<std::size_t>(li) * dn_eb,
+                                                      lw.host_moe_down_exps.data + static_cast<std::size_t>(eid0) * dn_eb,
+                                                      static_cast<std::size_t>(run) * dn_eb, static_cast<uint32_t>(bank), true).is_ok()) {
+                        all_tiles_ok = false;
+                        break;
+                    }
+                    li += run;
+                }
+                const std::size_t id_b = tile_ids.size() * sizeof(int32_t);
+                const std::size_t w_b  = tile_w.size() * sizeof(float);
+                auto ids_or = ensure_scratch(fdev, fsc.moe_stream_ids[bank], id_b);
+                auto w_or   = ensure_scratch(fdev, fsc.moe_stream_w[bank], w_b);
+                if (!all_tiles_ok || !ids_or || !w_or ||
+                    !fdev.copy_to_device_async(fs, **ids_or, 0, tile_ids.data(), id_b).is_ok() ||
+                    !fdev.copy_to_device_async(fs, **w_or, 0, tile_w.data(), w_b).is_ok() ||
+                    !fdev.wait_bg_copy_on_stream(fs, static_cast<uint32_t>(bank)).is_ok()) {
+                    all_tiles_ok = false;
+                    break;
+                }
+                const MoeFusedParams mp_tile{
+                    .M = seq_q, .H = lat_dim, .FF = ff_dim,
+                    .num_experts = cnt, .top_k = tile_max_k,
+                    .norm_topk_prob = false, .gelu = false,
+                    .gate_dtype = DType::MXFP4, .up_dtype = DType::MXFP4, .down_dtype = DType::MXFP4,
+                    .non_gated = true, .relu_clamp = cap,
+                    .sigmoid_gating = false, .router_bias_on_logits = false, .weights_scale = 1.0f,
+                    .preselected_topk = true,
+                    .accumulate_out = (gpu_launched || ti > 0u),
+                };
+                if (!fdev.op_moe_fused_ffn(fs, exp_in_buf, **ids_or,
+                                           *fsc.moe_stream_up[bank], *fsc.moe_stream_up[bank],
+                                           *fsc.moe_stream_dn[bank], exp_out_buf, mp_tile,
+                                           nullptr, nullptr, nullptr, nullptr, w_or->get()).is_ok() ||
+                    !fdev.record_compute_event(fs, static_cast<uint32_t>(bank)).is_ok()) {
+                    all_tiles_ok = false;
+                    break;
+                }
+            }
+            if (all_tiles_ok) {
+                if (!(st = fs.synchronize())) return st;
+                gpu_launched = true;
+                host_ran_on_gpu = true;
+            }
+        } else if (alloc_ok) {
+            struct TokW { uint32_t tok; float w; };
+            std::vector<std::vector<TokW>> by_exp(E);
+            std::vector<const uint8_t*> exp_up_p(E, nullptr);
+            std::vector<const uint8_t*> exp_dn_p(E, nullptr);
+            std::vector<uint32_t> active_eids;
+            active_eids.reserve(std::min<uint32_t>(E, n_host));
+            for (const auto& hi : host_items) {
+                if (by_exp[hi.eid].empty()) {
+                    active_eids.push_back(hi.eid);
+                    exp_up_p[hi.eid] = hi.up_ptr;
+                    exp_dn_p[hi.eid] = hi.dn_ptr;
+                }
+                by_exp[hi.eid].push_back({hi.tok, hi.w});
+            }
+
+            std::vector<uint32_t> tok_cnt(seq_q, 0u);
+            std::vector<int32_t> tile_ids;
+            std::vector<float> tile_w;
+            bool all_tiles_ok = true;
+            const std::size_t n_tiles = (active_eids.size() + kTileExps - 1u) / kTileExps;
+            for (std::size_t ti = 0u; ti < n_tiles; ++ti) {
+                const int bank = static_cast<int>(ti & 1u);
+                const std::size_t e_beg = ti * kTileExps;
+                const uint32_t cnt = static_cast<uint32_t>(std::min<std::size_t>(kTileExps, active_eids.size() - e_beg));
+
+                // 1. Parallel CPU gather of tile experts into pinned host staging (overlaps with GPU tile ti-1!).
+                auto* pin_up = static_cast<uint8_t*>(fsc.moe_stream_pin_up[bank]->host_ptr());
+                auto* pin_dn = static_cast<uint8_t*>(fsc.moe_stream_pin_dn[bank]->host_ptr());
+                moe_pool.parallel_for(cnt * 2u, [&](std::size_t b, std::size_t e) {
+                    for (std::size_t idx = b; idx < e; ++idx) {
+                        const uint32_t li = static_cast<uint32_t>(idx >> 1u);
+                        const uint32_t eid = active_eids[e_beg + li];
+                        if ((idx & 1u) == 0u) {
+                            std::memcpy(pin_up + static_cast<std::size_t>(li) * up_eb, exp_up_p[eid], up_eb);
+                        } else {
+                            std::memcpy(pin_dn + static_cast<std::size_t>(li) * dn_eb, exp_dn_p[eid], dn_eb);
+                        }
+                    }
+                });
+
+                // 2. Build compact per-token routing table for this tile's local experts [0..cnt-1].
+                std::fill(tok_cnt.begin(), tok_cnt.end(), 0u);
+                uint32_t tile_max_k = 0u;
+                for (uint32_t li = 0u; li < cnt; ++li) {
+                    for (const auto& tw : by_exp[active_eids[e_beg + li]]) {
+                        const uint32_t c = ++tok_cnt[tw.tok];
+                        if (c > tile_max_k) tile_max_k = c;
+                    }
+                }
+                if (tile_max_k == 0u) continue;
+                tile_ids.assign(static_cast<std::size_t>(seq_q) * tile_max_k, -1);
+                tile_w.assign(static_cast<std::size_t>(seq_q) * tile_max_k, 0.0f);
+                std::fill(tok_cnt.begin(), tok_cnt.end(), 0u);
+                for (uint32_t li = 0u; li < cnt; ++li) {
+                    for (const auto& tw : by_exp[active_eids[e_beg + li]]) {
+                        const uint32_t slot = tok_cnt[tw.tok]++;
+                        tile_ids[static_cast<std::size_t>(tw.tok) * tile_max_k + slot] = static_cast<int32_t>(li);
+                        tile_w[static_cast<std::size_t>(tw.tok) * tile_max_k + slot] = tw.w;
+                    }
+                }
+
+                // 3. Before overwriting GPU bank `bank`, wait for tile `ti-2` on compute stream to finish reading it!
+                if (ti >= 2u) {
+                    if (!(st = fs.synchronize())) { all_tiles_ok = false; break; }
+                }
+                // 4. Pinned H2D DMA on dedicated background DMA stream (50 GB/s PCIe 5.0, overlaps with tile ti-1!).
+                if (!fdev.copy_to_device_bg(*fsc.moe_stream_up[bank], 0, pin_up, static_cast<std::size_t>(cnt) * up_eb, true).is_ok() ||
+                    !fdev.copy_to_device_bg(*fsc.moe_stream_dn[bank], 0, pin_dn, static_cast<std::size_t>(cnt) * dn_eb, true).is_ok()) {
+                    all_tiles_ok = false;
+                    break;
+                }
+
+                const std::size_t id_b = tile_ids.size() * sizeof(int32_t);
+                const std::size_t w_b  = tile_w.size() * sizeof(float);
+                auto ids_or = ensure_scratch(fdev, fsc.moe_stream_ids[bank], id_b);
+                auto w_or   = ensure_scratch(fdev, fsc.moe_stream_w[bank], w_b);
+                if (!ids_or || !w_or ||
+                    !fdev.copy_to_device(**ids_or, 0, tile_ids.data(), id_b).is_ok() ||
+                    !fdev.copy_to_device(**w_or, 0, tile_w.data(), w_b).is_ok()) {
+                    all_tiles_ok = false;
+                    break;
+                }
+
+                const MoeFusedParams mp_tile{
+                    .M = seq_q, .H = lat_dim, .FF = ff_dim,
+                    .num_experts = cnt, .top_k = tile_max_k,
+                    .norm_topk_prob = false, .gelu = false,
+                    .gate_dtype = DType::MXFP4, .up_dtype = DType::MXFP4, .down_dtype = DType::MXFP4,
+                    .non_gated = true, .relu_clamp = cap,
+                    .sigmoid_gating = false, .router_bias_on_logits = false, .weights_scale = 1.0f,
+                    .preselected_topk = true,
+                    .accumulate_out = (gpu_launched || ti > 0u),
+                };
+                if (!fdev.op_moe_fused_ffn(fs, exp_in_buf, **ids_or,
+                                           *fsc.moe_stream_up[bank], *fsc.moe_stream_up[bank],
+                                           *fsc.moe_stream_dn[bank], exp_out_buf, mp_tile,
+                                           nullptr, nullptr, nullptr, nullptr, w_or->get()).is_ok()) {
+                    all_tiles_ok = false;
+                    break;
+                }
+            }
+            if (all_tiles_ok) {
+                if (!(st = fs.synchronize())) return st;
+                gpu_launched = true;
+                host_ran_on_gpu = true;
+            }
+        }
+    }
+
+    if (n_host > 0u && !host_ran_on_gpu && !mxfp4_fast_path) {
         // Generic SIMD path for ALL gated & non-gated MoE dtypes (Q4_K, Q6_K, Q8_0, IQ4_XS, IQ3_XXS, F16, BF16, F32, ...)!
         const DType gt_dt = lw.host_moe_gate_exps.dtype;
         const DType up_dt = lw.host_moe_up_exps.dtype;
@@ -2552,7 +3099,7 @@ Status TransformerModel::run_hybrid_moe(Device& fdev, Stream& fs, DeviceScratch&
                 }
             }
         });
-    } else if (n_host > 0u) {
+    } else if (n_host > 0u && !host_ran_on_gpu) {
         lat_q8.resize(static_cast<std::size_t>(seq_q) * nb_lat);
         for (uint32_t t = 0; t < seq_q; ++t) {
             quantize_row_q8_1(latent_host + static_cast<std::size_t>(t) * lat_dim,
@@ -2751,18 +3298,21 @@ Status TransformerModel::run_hybrid_moe(Device& fdev, Stream& fs, DeviceScratch&
     if (ram_read_lock.owns_lock()) ram_read_lock.unlock();
     if (profile_moe_) { prof_cpu_ms_ += prof_t.elapsed_ms(); prof_t.reset(); }
 
-    // 5. Combine Tier 1 (GPU) + Tier 2/3 (Host) partial outputs (zero upload & zero add on 100% VRAM hit!).
-    if (!gpu_launched) {
-        if (!(st = fdev.copy_to_device(exp_out_buf, 0, host_out_ptr, exp_bytes_tok))) return st;
-    } else if (n_host > 0u) {
-        auto hp_or = ensure_scratch(fdev, fsc.moe_host_part, exp_bytes_tok);
-        if (!hp_or) return hp_or.status();
-        if (!(st = fdev.copy_to_device(**hp_or, 0, host_out_ptr, exp_bytes_tok))) return st;
-        if (!(st = fdev.op_add(fs, exp_out_buf, **hp_or, exp_out_buf, {.count = seq_q * lat_dim}))) return st;
+    // 5. Combine Tier 1 (GPU) + Tier 2/3 (Host) partial outputs (zero upload & zero add on 100% VRAM hit or GPU-streamed prefill!).
+    if (!host_ran_on_gpu) {
+        if (!gpu_launched) {
+            if (!(st = fdev.copy_to_device(exp_out_buf, 0, host_out_ptr, exp_bytes_tok))) return st;
+        } else if (n_host > 0u) {
+            auto hp_or = ensure_scratch(fdev, fsc.moe_host_part, exp_bytes_tok);
+            if (!hp_or) return hp_or.status();
+            if (!(st = fdev.copy_to_device(**hp_or, 0, host_out_ptr, exp_bytes_tok))) return st;
+            if (!(st = fdev.op_add(fs, exp_out_buf, **hp_or, exp_out_buf, {.count = seq_q * lat_dim}))) return st;
+        }
     }
     if (profile_moe_) { prof_comb_ms_ += prof_t.elapsed_ms(); prof_t.reset(); }
 
-    // 6. Strict 3-tier promotion pass: NVMe -> RAM -> VRAM (for Regime 2 & Regime 3!).
+    // 6. Strict 3-tier promotion pass: always record LFU heat (even during GPU-streamed prefill!),
+    //    and enqueue background promotions on decode (skipping bg DMA contention during large streamed prefill!).
     if (n_host > 0u && (use_gpu_cache || use_ram_cache)) {
         struct MissRank {
             uint32_t eid;
@@ -2789,73 +3339,47 @@ Status TransformerModel::run_hybrid_moe(Device& fdev, Stream& fs, DeviceScratch&
                 ranked.push_back({hi.eid, 1u, hi.w, hi.from_nvme, hi.gate_ptr, hi.up_ptr, hi.dn_ptr});
             }
         }
-        // Record heat for every missed expert first so LFU admission reflects true frequency!
         if (use_gpu_cache) {
             for (const auto& mr : ranked) {
                 gpu_exp_cache_.hit_counts[static_cast<std::size_t>(layer_idx) * E + mr.eid] += mr.count;
             }
         }
-        std::sort(ranked.begin(), ranked.end(), [](const MissRank& a, const MissRank& b) {
-            if (a.count != b.count) return a.count > b.count;
-            return a.sum_w > b.sum_w;
-        });
+        if (!host_ran_on_gpu) {
+            std::sort(ranked.begin(), ranked.end(), [](const MissRank& a, const MissRank& b) {
+                if (a.count != b.count) return a.count > b.count;
+                return a.sum_w > b.sum_w;
+            });
 
-        const uint32_t max_vram_promos = use_gpu_cache
-            ? ((gpu_exp_cache_.used < gpu_exp_cache_.capacity)
-                   ? (seq_q > 1u ? 8u : 4u)
-                   : (seq_q > 1u ? 2u : 1u))
-            : 0u;
-        const uint32_t max_ram_caches = (seq_q > 1u) ? 8u : 2u;
-        uint32_t vram_promos = 0u;
-        uint32_t ram_caches = 0u;
-        uint32_t nvme_rec = 0u;
-        for (const auto& mr : ranked) {
-            bool promoted_vram = false;
-            if (vram_promos < max_vram_promos) {
-                Timer pt;
-                promoted_vram = promote_gpu_expert(layer_idx, mr.eid,
-                                                   lw.host_moe_gate_exps,
-                                                   lw.host_moe_up_exps,
-                                                   lw.host_moe_down_exps);
-                if (profile_moe_ && promoted_vram) prof_vpromo_ms_ += pt.elapsed_ms();
-                if (promoted_vram) ++vram_promos;
-            }
-            // Enqueue genuinely warm experts (heat >= 3) onto async Tier 2 RAM worker (0 critical-path stall!).
-            if (!promoted_vram && mr.from_nvme && use_ram_cache && ram_caches < max_ram_caches) {
-                const uint32_t heat = use_gpu_cache
-                                          ? gpu_exp_cache_.hit_counts[static_cast<std::size_t>(layer_idx) * E + mr.eid]
-                                          : mr.count;
-                if (heat >= 3u) {
-                    Timer rt;
-                    enqueue_ram_expert(layer_idx, mr.eid, mr.gate_ptr, mr.up_ptr, mr.dn_ptr);
-                    ++ram_caches;
-                    if (profile_moe_) prof_rcache_ms_ += rt.elapsed_ms();
+            const uint32_t max_vram_promos = use_gpu_cache
+                ? ((gpu_exp_cache_.used < gpu_exp_cache_.capacity)
+                       ? (seq_q > 1u ? 12u : 4u)
+                       : (seq_q > 1u ? 8u : 2u))
+                : 0u;
+            const uint32_t max_ram_caches = (seq_q > 1u) ? 16u : 4u;
+            uint32_t vram_promos = 0u;
+            uint32_t ram_caches = 0u;
+            for (const auto& mr : ranked) {
+                bool queued_vram = false;
+                if (vram_promos < max_vram_promos && (seq_q == 1u || mr.count >= 4u)) {
+                    Timer pt;
+                    enqueue_gpu_expert(layer_idx, mr.eid,
+                                       is_gated ? (lw.host_moe_gate_exps.data + static_cast<std::size_t>(mr.eid) * lw.host_moe_gate_exps.exp_bytes) : nullptr,
+                                       lw.host_moe_up_exps.data + static_cast<std::size_t>(mr.eid) * lw.host_moe_up_exps.exp_bytes,
+                                       lw.host_moe_down_exps.data + static_cast<std::size_t>(mr.eid) * lw.host_moe_down_exps.exp_bytes);
+                    if (profile_moe_) prof_vpromo_ms_ += pt.elapsed_ms();
+                    queued_vram = true;
+                    ++vram_promos;
                 }
-            }
-            if (!promoted_vram && mr.from_nvme && nvme_rec < 4u && layer_idx < layer_nvme_prefetch_.size()) {
-                layer_nvme_prefetch_[layer_idx][nvme_rec++] = static_cast<int32_t>(mr.eid);
-            }
-        }
-    }
-
-    // 7. Speculative next-MoE-layer NVMe lookahead prefetch (Regime 3 only): gives NVMe ~1 ms head start!
-    if (!host_is_full_ram && seq_q == 1u && layer_idx < next_moe_layer_.size()) {
-        const int32_t nl = next_moe_layer_[layer_idx];
-        if (nl >= 0 && static_cast<std::size_t>(nl) < layers_.size()) {
-            const auto& nlw = layers_[static_cast<std::size_t>(nl)];
-            if (nlw.host_moe_up_exps.valid() && nlw.host_moe_down_exps.valid() && !nlw.host_moe_up_exps.is_ram_resident) {
-                for (int32_t peid : layer_nvme_prefetch_[static_cast<std::size_t>(nl)]) {
-                    if (peid < 0) continue;
-                    const uint32_t ue = static_cast<uint32_t>(peid);
-                    if (use_gpu_cache && gpu_exp_cache_.slot_map[static_cast<std::size_t>(nl) * E + ue] >= 0) continue;
-                    if (nlw.host_moe_gate_exps.valid()) {
-                        advise_willneed_pages(nlw.host_moe_gate_exps.data + static_cast<std::size_t>(ue) * nlw.host_moe_gate_exps.exp_bytes,
-                                              nlw.host_moe_gate_exps.exp_bytes);
+                if (!queued_vram && mr.from_nvme && use_ram_cache && ram_caches < max_ram_caches) {
+                    const uint32_t heat = use_gpu_cache
+                                              ? gpu_exp_cache_.hit_counts[static_cast<std::size_t>(layer_idx) * E + mr.eid]
+                                              : mr.count;
+                    if (heat >= 2u) {
+                        Timer rt;
+                        enqueue_ram_expert(layer_idx, mr.eid, mr.gate_ptr, mr.up_ptr, mr.dn_ptr);
+                        ++ram_caches;
+                        if (profile_moe_) prof_rcache_ms_ += rt.elapsed_ms();
                     }
-                    advise_willneed_pages(nlw.host_moe_up_exps.data + static_cast<std::size_t>(ue) * nlw.host_moe_up_exps.exp_bytes,
-                                          nlw.host_moe_up_exps.exp_bytes);
-                    advise_willneed_pages(nlw.host_moe_down_exps.data + static_cast<std::size_t>(ue) * nlw.host_moe_down_exps.exp_bytes,
-                                          nlw.host_moe_down_exps.exp_bytes);
                 }
             }
         }
@@ -2975,6 +3499,14 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
         if (cfg_.sliding_window_pattern == 0) return cfg_.sliding_window;
         return ((layer_idx + 1u) % cfg_.sliding_window_pattern == 0u) ? 0u : cfg_.sliding_window;
     };
+
+    if (gpu_exp_cache_.active()) {
+        const uint64_t ep = gpu_exp_cache_.epoch.fetch_add(1u, std::memory_order_release) + 1u;
+        if ((ep & 255u) == 0u) {
+            std::unique_lock<std::shared_mutex> wlock(gpu_exp_cache_.mu);
+            for (auto& h : gpu_exp_cache_.hit_counts) h >>= 1u;
+        }
+    }
 
     // Deferred HC write state: folded into the next sublayer's fused op_hc_read_fused when on same device!
     BufferPtr pending_hc_y;
@@ -3223,7 +3755,7 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
             const uint32_t ple_ed = ple_state_.embed_dim();
             const std::size_t ple_bytes = static_cast<std::size_t>(seq_q) * ple_ed * sizeof(float);
             auto pe_dev = ensure_scratch(adev, asc.ple_emb, ple_bytes);
-            auto pk_dev = ensure_scratch(adev, asc.hc_gate, stream_bytes);
+            auto pk_dev = ensure_scratch(adev, asc.gdn_qkvz, stream_bytes);
             auto pv_dev = ensure_scratch(adev, asc.post_norm, h_bytes);
             if (!pe_dev || !pk_dev || !pv_dev) return Status::out_of_memory("PLE scratch allocation failed");
             if (!pre_uploaded_decode_) {
@@ -3242,6 +3774,11 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
             bool ple_on_dev = false;
             if (lw.ple.norm_key_dev && lw.ple.norm_query_dev && lw.ple.norm_conv_dev &&
                 lw.ple.conv1d_dev && lw.ple.conv_hist_dev) {
+                if (mtp_saving_gdn_inputs_ && mtp_.ple_save_pk && mtp_.ple_save_pv && mtp_.ple_save_h_in) {
+                    (void)adev.copy_buffer(as, **pk_dev, 0, *mtp_.ple_save_pk, 0, stream_bytes);
+                    (void)adev.copy_buffer(as, **pv_dev, 0, *mtp_.ple_save_pv, 0, h_bytes);
+                    (void)adev.copy_buffer(as, *h_buf,   0, *mtp_.ple_save_h_in, 0, stream_bytes);
+                }
                 const PleGpuParams pp{
                     .seq_len = seq_q, .hidden_dim = H, .hc_count = HC,
                     .conv_width = ple_state_.conv_width, .dilation = ple_state_.dilation,
@@ -3403,6 +3940,17 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
             // Try 100% on-device GPU GDN/GDP kernel first (ZERO host syncs!).
             bool ran_on_device = false;
             if (lw.gdn_conv_w_dev && lw.gdn_conv_state_dev && lw.gdn_ssm_state_dev && lw.gdn_conv_b.empty() && ba_buf) {
+                if (mtp_saving_gdn_inputs_ && l < mtp_.gdn_save_qkvz.size() &&
+                    mtp_.gdn_save_qkvz[l] && mtp_.gdn_save_ba[l]) {
+                    (void)adev.copy_buffer(as, **qkvz_or, 0, *mtp_.gdn_save_qkvz[l], 0,
+                                           static_cast<std::size_t>(seq_q) * qkvz_cols * sizeof(float));
+                    (void)adev.copy_buffer(as, *ba_buf, 0, *mtp_.gdn_save_ba[l], 0,
+                                           static_cast<std::size_t>(seq_q) * ba_cols * sizeof(float));
+                    if (a_sep_buf && l < mtp_.gdn_save_a.size() && mtp_.gdn_save_a[l]) {
+                        (void)adev.copy_buffer(as, *a_sep_buf, 0, *mtp_.gdn_save_a[l], 0,
+                                               static_cast<std::size_t>(seq_q) * nv * sizeof(float));
+                    }
+                }
                 const GdnGpuParams gp{
                     .seq_len = seq_q, .conv_dim = conv_d, .conv_kernel = lw.gdn_state.conv_kernel,
                     .n_k_heads = nk, .n_v_heads = nv, .head_k_dim = hk, .head_v_dim = hv,
@@ -3646,7 +4194,7 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
             auto q_buf_or = ensure_scratch(adev, asc.q, static_cast<std::size_t>(seq_q) * Q_dim * sizeof(float));
             auto k_buf_or = ensure_scratch(adev, asc.k, static_cast<std::size_t>(seq_q) * layer_kv_dim * sizeof(float));
             auto v_buf_or = ensure_scratch(adev, asc.v, static_cast<std::size_t>(seq_q) * layer_kv_dim * sizeof(float));
-            auto attn_out_or = ensure_scratch(adev, asc.attn_out, static_cast<std::size_t>(seq_q) * Q_dim * sizeof(float));
+            auto attn_out_or = ensure_scratch(adev, asc.gdn_out, static_cast<std::size_t>(seq_q) * Q_dim * sizeof(float));
             if (!q_buf_or || !k_buf_or || !v_buf_or || !attn_out_or) {
                 return Status::out_of_memory("attention scratch allocation failed");
             }
@@ -3657,7 +4205,7 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
             BufferPtr q_gate_buf;
 
             if (lw.attn_has_output_gate) {
-                auto qg_or = ensure_scratch(adev, asc.qg, static_cast<std::size_t>(seq_q) * 2u * Q_dim * sizeof(float));
+                auto qg_or = ensure_scratch(adev, asc.gdn_qkvz, static_cast<std::size_t>(seq_q) * 2u * Q_dim * sizeof(float));
                 auto g_or  = ensure_scratch(adev, asc.q_gate, static_cast<std::size_t>(seq_q) * Q_dim * sizeof(float));
                 if (!qg_or || !g_or) return Status::out_of_memory("gated attention scratch failed");
                 q_gate_buf = *g_or;
@@ -3850,39 +4398,44 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
         if (!lw.is_moe_layer) {
             const uint32_t FF = lw.layer_ffn_dim > 0 ? lw.layer_ffn_dim : cfg_.intermediate_size;
             const std::size_t ff_bytes = static_cast<std::size_t>(seq_q) * FF * sizeof(float);
-            auto up_buf_or   = ensure_scratch(fdev, fsc.up, ff_bytes);
-            auto act_buf_or  = ensure_scratch(fdev, fsc.act, ff_bytes);
             auto down_buf_or = ensure_scratch(fdev, fsc.down, h_bytes);
-            if (!up_buf_or || !act_buf_or || !down_buf_or) {
-                return Status::out_of_memory("FFN scratch allocation failed");
-            }
-            BufferPtr up_buf   = *up_buf_or;
-            BufferPtr act_buf  = *act_buf_or;
+            if (!down_buf_or) return Status::out_of_memory("FFN scratch allocation failed");
             BufferPtr down_buf = *down_buf_or;
 
             if (lw.ffn_gate.buf) {
+                auto act_buf_or = ensure_scratch(fdev, fsc.act, ff_bytes);
+                if (!act_buf_or) {
+                    return Status::out_of_memory("FFN scratch allocation failed");
+                }
                 const bool use_npu_ffn = lw.prefill_npu_dev && (seq_q >= lw.npu_prefill_thresh) &&
                                          (lw.ffn_gate.npu_buf || lw.ffn_up.npu_buf);
                 bool fused_ffn_done = false;
                 if (!use_npu_ffn) {
                     Status fg = fdev.op_fused_gate_up_silu(fs, *ffn_norm_out, *lw.ffn_gate.buf, *lw.ffn_up.buf,
-                                                           *act_buf, seq_q, FF, H,
+                                                           **act_buf_or, seq_q, FF, H,
                                                            lw.ffn_gate.dtype, lw.ffn_up.dtype, cfg_.use_gelu);
                     if (fg.is_ok()) fused_ffn_done = true;
                 }
                 if (!fused_ffn_done) {
+                    auto up_buf_or   = ensure_scratch(fdev, fsc.up, ff_bytes);
                     auto gate_buf_or = ensure_scratch(fdev, fsc.gate, ff_bytes);
-                    if (!gate_buf_or) return gate_buf_or.status();
+                    if (!up_buf_or || !gate_buf_or) {
+                        return Status::out_of_memory("FFN scratch allocation failed");
+                    }
                     if (!(st = run_linear(fdev, lw.prefill_npu_dev, lw.npu_prefill_thresh, *ffn_norm_out, lw.ffn_gate, **gate_buf_or, seq_q, FF, H))) return st;
-                    if (!(st = run_linear(fdev, lw.prefill_npu_dev, lw.npu_prefill_thresh, *ffn_norm_out, lw.ffn_up, *up_buf, seq_q, FF, H))) return st;
-                    if (!(st = fdev.op_silu_mul(fs, **gate_buf_or, *up_buf, *act_buf, {.count = seq_q * FF, .gelu = cfg_.use_gelu}))) return st;
+                    if (!(st = run_linear(fdev, lw.prefill_npu_dev, lw.npu_prefill_thresh, *ffn_norm_out, lw.ffn_up, **up_buf_or, seq_q, FF, H))) return st;
+                    if (!(st = fdev.op_silu_mul(fs, **gate_buf_or, **up_buf_or, **act_buf_or, {.count = seq_q * FF, .gelu = cfg_.use_gelu}))) return st;
                 }
+                if (!(st = run_linear(fdev, lw.prefill_npu_dev, lw.npu_prefill_thresh, **act_buf_or, lw.ffn_down, *down_buf, seq_q, H, FF))) return st;
             } else {
-                // Non-gated dense FFN (NemoChonk): ffn_down @ relu_clamp_sqr(ffn_up @ cur)
-                if (!(st = run_linear(fdev, lw.prefill_npu_dev, lw.npu_prefill_thresh, *ffn_norm_out, lw.ffn_up, *up_buf, seq_q, FF, H))) return st;
-                if (!(st = run_relu_clamp_sqr(fdev, *up_buf, *act_buf, seq_q * FF))) return st;
+                // Non-gated dense FFN (NemoChonk): alias fsc.gdn_qkvz (dead after GDN!) + in-place relu_clamp_sqr!
+                // Saves ~432 MiB VRAM at M=4402 so single-pass 4K prefill fits cleanly on 16GB RTX 5080!
+                auto up_buf_or = ensure_scratch(fdev, fsc.gdn_qkvz, ff_bytes);
+                if (!up_buf_or) return Status::out_of_memory("FFN scratch allocation failed");
+                if (!(st = run_linear(fdev, lw.prefill_npu_dev, lw.npu_prefill_thresh, *ffn_norm_out, lw.ffn_up, **up_buf_or, seq_q, FF, H))) return st;
+                if (!(st = run_relu_clamp_sqr(fdev, **up_buf_or, **up_buf_or, seq_q * FF))) return st;
+                if (!(st = run_linear(fdev, lw.prefill_npu_dev, lw.npu_prefill_thresh, **up_buf_or, lw.ffn_down, *down_buf, seq_q, H, FF))) return st;
             }
-            if (!(st = run_linear(fdev, lw.prefill_npu_dev, lw.npu_prefill_thresh, *act_buf, lw.ffn_down, *down_buf, seq_q, H, FF))) return st;
             tp_mark(fdev, tp_dense_ms);
 
             if (lw.post_ffn_norm.buf) {
@@ -3991,23 +4544,29 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
                 if (!lat_ptr) { lat_fb.resize(static_cast<std::size_t>(seq_q) * exp_dim); lat_ptr = lat_fb.data(); }
                 if (!out_ptr) { out_fb.resize(static_cast<std::size_t>(seq_q) * exp_dim, 0.0f); out_ptr = out_fb.data(); }
 
-                // 1. Download tiny router_logits (2KB) + latent (4KB) into HostPinned memory.
+                // 1. Download tiny router_logits (2KB) + latent (3KB) into HostPinned memory with ONE single sync!
                 Timer d2h_t;
-                if (!(st = fdev.copy_from_device(rl_ptr, *r_logits_buf, 0, rl_bytes))) return st;
-                if (!(st = fdev.copy_from_device(lat_ptr, *exp_in_buf, 0, exp_bytes_tok))) return st;
+                if (fsc.moe_rl_pin && fsc.moe_lat_pin) {
+                    if (!(st = fdev.copy_from_device_async(fs, rl_ptr, *r_logits_buf, 0, rl_bytes))) return st;
+                    if (!(st = fdev.copy_from_device_async(fs, lat_ptr, *exp_in_buf, 0, exp_bytes_tok))) return st;
+                    if (!(st = fs.synchronize())) return st;
+                } else {
+                    if (!(st = fdev.copy_from_device(rl_ptr, *r_logits_buf, 0, rl_bytes))) return st;
+                    if (!(st = fdev.copy_from_device(lat_ptr, *exp_in_buf, 0, exp_bytes_tok))) return st;
+                }
                 if (profile_moe_) prof_d2h_ms_ += d2h_t.elapsed_ms();
 
                 // 2. Overlap GPU shared expert asynchronously while CPU SIMD threads crunch the top-k MXFP4 experts!
                 if (has_shexp && !shexp_gated) {
                     const std::size_t sff_bytes = static_cast<std::size_t>(seq_q) * sff * sizeof(float);
-                    auto su_or = ensure_scratch(fdev, fsc.shexp_up, sff_bytes);
-                    auto sa_or = ensure_scratch(fdev, fsc.shexp_act, sff_bytes);
+                    BufferPtr& su_slot = (seq_q > 1u) ? fsc.gdn_qkvz : fsc.shexp_up;
+                    auto su_or = ensure_scratch(fdev, su_slot, sff_bytes);
                     auto so_or = ensure_scratch(fdev, fsc.shexp_out, h_bytes);
-                    if (su_or && sa_or && so_or) {
+                    if (su_or && so_or) {
                         if (fdev.op_gemm(fs, *ffn_norm_out, *lw.shexp_up.buf, **su_or,
                                          {.M = seq_q, .N = sff, .K = H, .trans_b = true, .b_dtype = lw.shexp_up.dtype}).is_ok() &&
-                            fdev.op_relu_clamp_sqr(fs, **su_or, **sa_or, seq_q * sff, cfg_.relu_clamp).is_ok() &&
-                            fdev.op_gemm(fs, **sa_or, *lw.shexp_down.buf, **so_or,
+                            fdev.op_relu_clamp_sqr(fs, **su_or, **su_or, seq_q * sff, cfg_.relu_clamp).is_ok() &&
+                            fdev.op_gemm(fs, **su_or, *lw.shexp_down.buf, **so_or,
                                          {.M = seq_q, .N = H, .K = sff, .trans_b = true, .b_dtype = lw.shexp_down.dtype}).is_ok()) {
                             async_shexp_out = *so_or;
                             shexp_launched_async = true;
@@ -4040,7 +4599,7 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
                     moe_ran_fused = true;
                 }
             } else if (lw.moe_gate_exps.buf && lw.moe_up_exps.buf && lw.moe_down_exps.buf) {
-                const bool can_fuse_shexp = has_shexp && shexp_gated && seq_q == 1u && !is_latent_moe &&
+                const bool can_fuse_shexp = has_shexp && shexp_gated && seq_q >= 1u && seq_q <= 12u && !is_latent_moe &&
                     lw.shexp_gate.dtype == DType::Q8_0 && lw.shexp_up.dtype == DType::Q8_0 &&
                     lw.shexp_down.dtype == DType::Q8_0 &&
                     (!lw.shexp_gate_inp.buf || lw.shexp_gate_inp.dtype == DType::F32);
@@ -4510,21 +5069,42 @@ StatusOr<std::vector<float>> TransformerModel::forward(std::span<const int32_t> 
         return logits_or;
     }
 
-    // Auto-chunk large prefill prompts: use 1024 tokens on GPUs with >= 1.5 GiB free VRAM
-    // (halving MoE weight reads per token) and 512 on tighter-VRAM 16 GB setups to prevent OOM.
+    // Auto-chunk large prefill prompts: larger balanced chunks amortize MoE/dense weight reads across more tokens!
+    // On 16 GB RTX 5080 (Qwen4-35B leaves ~450-516 MiB free VRAM), 1536 fits cleanly with phase-scratch aliasing!
     uint32_t max_prefill_chunk = 512u;
-    if (plan_.embed_device &&
-        plan_.embed_device->query_free_mem_bytes() >= (1536ULL * 1024ULL * 1024ULL)) {
-        max_prefill_chunk = 1024u;
+    if (plan_.embed_device) {
+        const uint64_t fv = plan_.embed_device->query_free_mem_bytes();
+        if (ram_full_pinned_ && fv >= (1280ULL * 1024ULL * 1024ULL)) {
+            max_prefill_chunk = 2240u;
+        } else if (fv >= (1536ULL * 1024ULL * 1024ULL)) {
+            max_prefill_chunk = 2048u;
+        } else if (fv >= (400ULL * 1024ULL * 1024ULL)) {
+            max_prefill_chunk = 1536u;
+        } else if (fv >= (256ULL * 1024ULL * 1024ULL)) {
+            max_prefill_chunk = 1024u;
+        } else if (fv >= (140ULL * 1024ULL * 1024ULL)) {
+            max_prefill_chunk = 256u;
+        } else {
+            max_prefill_chunk = 128u;
+        }
+    }
+    if (const char* env_chunk = std::getenv("SI_PREFILL_CHUNK")) {
+        const int v = std::atoi(env_chunk);
+        if (v >= 64 && v <= 8192) max_prefill_chunk = static_cast<uint32_t>(v);
     }
     if (tokens.size() > max_prefill_chunk) {
+        // Balanced chunking (rounded up to multiple of 16): eliminates slow tiny tail chunks & cuts MoE sweeps!
+        const std::size_t n_chunks = (tokens.size() + max_prefill_chunk - 1u) / max_prefill_chunk;
+        std::size_t balanced_chunk = (tokens.size() + n_chunks - 1u) / n_chunks;
+        balanced_chunk = (balanced_chunk + 15u) & ~std::size_t{15u};
+        const uint32_t step_chunk = static_cast<uint32_t>(std::min<std::size_t>(max_prefill_chunk, balanced_chunk));
         Device* last_dev = nullptr;
         BufferPtr last_h;
         uint32_t last_len = 0u;
         std::size_t off = 0u;
         while (off < tokens.size()) {
             const uint32_t chunk = static_cast<uint32_t>(
-                std::min<std::size_t>(max_prefill_chunk, tokens.size() - off));
+                std::min<std::size_t>(step_chunk, tokens.size() - off));
             auto trunk_or = forward_trunk(tokens.subspan(off, chunk),
                                           pos_offset + static_cast<uint32_t>(off));
             if (!trunk_or) return trunk_or.status();
@@ -4532,6 +5112,37 @@ StatusOr<std::vector<float>> TransformerModel::forward(std::span<const int32_t> 
             last_h = std::move(trunk_or->second);
             last_len = chunk;
             off += chunk;
+        }
+        // After large prefill on host-backed MoE (e.g. NemoChonk), asynchronously pre-seed Tier 1 VRAM
+        // with the hottest experts observed during the prompt so decode starts at 85-90% VRAM hit rate!
+        if (gpu_exp_cache_.active() && gpu_exp_cache_.used < gpu_exp_cache_.capacity) {
+            const uint32_t E = gpu_exp_cache_.num_experts;
+            struct Cand { uint32_t heat; uint32_t l; uint32_t e; };
+            std::vector<Cand> cands;
+            cands.reserve(2048u);
+            for (uint32_t l = 0u; l < layers_.size(); ++l) {
+                const auto& lw = layers_[l];
+                if (!lw.host_moe_up_exps.valid()) continue;
+                for (uint32_t e = 0u; e < E; ++e) {
+                    const uint32_t h = gpu_exp_cache_.hit_counts[static_cast<std::size_t>(l) * E + e];
+                    if (h >= 2u && gpu_exp_cache_.slot_map[static_cast<std::size_t>(l) * E + e] < 0) {
+                        cands.push_back({h, l, e});
+                    }
+                }
+            }
+            const std::size_t want = std::min<std::size_t>(cands.size(), 256u);
+            if (want > 0u) {
+                std::partial_sort(cands.begin(), cands.begin() + want, cands.end(),
+                                  [](const Cand& a, const Cand& b) { return a.heat > b.heat; });
+                for (std::size_t i = 0u; i < want; ++i) {
+                    const auto& c = cands[i];
+                    const auto& lw = layers_[c.l];
+                    enqueue_gpu_expert(c.l, c.e,
+                                       gpu_exp_cache_.is_gated ? (lw.host_moe_gate_exps.data + static_cast<std::size_t>(c.e) * lw.host_moe_gate_exps.exp_bytes) : nullptr,
+                                       lw.host_moe_up_exps.data + static_cast<std::size_t>(c.e) * lw.host_moe_up_exps.exp_bytes,
+                                       lw.host_moe_down_exps.data + static_cast<std::size_t>(c.e) * lw.host_moe_down_exps.exp_bytes);
+                }
+            }
         }
         return run_lm_head_last(last_dev, *last_h, last_len);
     }
@@ -4866,6 +5477,21 @@ StatusOr<std::vector<int32_t>> TransformerModel::generate(
     const std::function<void(int32_t)>& on_token) {
     if (prompt_tokens.empty()) {
         return Status::invalid_argument("generate() requires at least 1 prompt token");
+    }
+
+    if (mtp_.active && mtp_draft_k_ > 0u && sampler_cfg.temperature <= 0.0f &&
+        cvecs_.empty() && active_lora_ == nullptr && max_new_tokens > 1u) {
+        return generate_qwen4_mtp(prompt_tokens, max_new_tokens, sampler_cfg, on_token);
+    }
+    static const bool disable_suf_spec = []() {
+        const char* v = std::getenv("SI_DISABLE_SUFFIX_SPEC");
+        return v && v[0] == '1';
+    }();
+    if (!disable_suf_spec && !mtp_.active && sampler_cfg.temperature <= 0.0f &&
+        cvecs_.empty() && active_lora_ == nullptr && max_new_tokens > 4u &&
+        gpu_exp_cache_.active() && plan_.embed_device == plan_.lm_head_device &&
+        plan_.embed_device && plan_.embed_device->info().kind != DeviceKind::Cpu) {
+        return generate_suffix_spec(prompt_tokens, max_new_tokens, sampler_cfg, on_token);
     }
 
     reset_kv();

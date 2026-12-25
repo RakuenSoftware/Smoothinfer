@@ -213,6 +213,93 @@ void ContinuousBatchScheduler::loop() {
             stats_.total_iterations++;
         }
 
+        // Single-slot speculative fast path: when only 1 request is active with no queued peers or grammar,
+        // delegate to model_.generate() so --serve gets full Qwen4 GPU-MTP + Hybrid Suffix and NemoChonk
+        // Lossless Suffix Speculative Verify with zero 1 MB/tok D2H logits copies!
+        if (active_count == 1u) {
+            bool queue_empty = false;
+            { std::lock_guard<std::mutex> lock(mu_); queue_empty = queue_.empty(); }
+            if (queue_empty) {
+                int32_t solo_idx = -1;
+                for (std::size_t si = 0; si < slots_.size(); ++si) {
+                    if (slots_[si].occupied) { solo_idx = static_cast<int32_t>(si); break; }
+                }
+                if (solo_idx >= 0) {
+                    auto& slot = slots_[static_cast<std::size_t>(solo_idx)];
+                    const bool want_spec_fast =
+                        !slot.in_decode && slot.prefill_pos == 0u &&
+                        !slot.req.grammar && slot.req.max_tokens > 0u &&
+                        slot.req.sampler.temperature <= 0.0f &&
+                        cfg.final_logit_softcapping <= 0.0f &&
+                        ((model_.has_native_mtp() && model_.mtp_draft_k() > 0u) ||
+                         model_.has_gpu_expert_cache());
+                    if (want_spec_fast) {
+                        if (Status bst = bind_slot_kv(solo_idx); !bst) {
+                            finish_slot(slot, bst);
+                            continue;
+                        }
+                        bound_recurrent_slot_ = solo_idx;
+                        std::atomic<bool> cancel_flag{false};
+                        std::string stop_reason;
+                        std::string matched_stop;
+                        model_.set_generate_cancel(&cancel_flag);
+                        auto gen_or = model_.generate(
+                            slot.prompt_ids, slot.req.max_tokens, slot.req.sampler,
+                            [&](int32_t tok) {
+                                if (cancel_flag.load(std::memory_order_relaxed)) return;
+                                if (slot.generated_ids.empty()) {
+                                    slot.ttft_ms = static_cast<double>(now_us() - slot.start_us) / 1000.0;
+                                }
+                                if (tok == cfg.eos_token_id) {
+                                    stop_reason = "stop";
+                                    cancel_flag.store(true, std::memory_order_relaxed);
+                                    return;
+                                }
+                                slot.generated_ids.push_back(tok);
+                                const std::string piece = model_.tokenizer().valid()
+                                    ? model_.tokenizer().decode_token(tok)
+                                    : std::string();
+                                slot.full_text += piece;
+                                for (const auto& seq : slot.req.stop_sequences) {
+                                    if (!seq.empty()) {
+                                        auto pos_s = slot.full_text.find(seq);
+                                        if (pos_s != std::string::npos) {
+                                            slot.full_text.resize(pos_s);
+                                            stop_reason = "stop_sequence";
+                                            matched_stop = seq;
+                                            cancel_flag.store(true, std::memory_order_relaxed);
+                                            return;
+                                        }
+                                    }
+                                }
+                                if (slot.req.on_delta && !slot.req.on_delta(piece, tok)) {
+                                    stop_reason = "cancelled";
+                                    cancel_flag.store(true, std::memory_order_relaxed);
+                                }
+                            });
+                        model_.set_generate_cancel(nullptr);
+                        if (!gen_or) {
+                            finish_slot(slot, gen_or.status());
+                            continue;
+                        }
+                        if (stop_reason.empty()) stop_reason = "length";
+                        { std::lock_guard<std::mutex> lock(mu_); stats_.total_decode_steps += slot.generated_ids.size(); }
+                        GenerationResult r;
+                        r.model_id = slot.req.model_id;
+                        r.text = slot.full_text;
+                        r.stop_reason = stop_reason;
+                        r.matched_stop_sequence = matched_stop;
+                        r.prompt_tokens = static_cast<uint32_t>(slot.prompt_ids.size());
+                        r.completion_tokens = static_cast<uint32_t>(slot.generated_ids.size());
+                        r.ttft_ms = slot.ttft_ms;
+                        r.total_ms = static_cast<double>(now_us() - slot.start_us) / 1000.0;
+                        finish_slot(slot, std::move(r));
+                        continue;
+                    }
+                }
+            }
+        }
+
         // Round-robin step every active slot once (interleaving chunked prefill & single-token decode!)
         for (std::size_t si = 0; si < slots_.size(); ++si) {
             auto& slot = slots_[si];

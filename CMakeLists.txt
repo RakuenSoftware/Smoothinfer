@@ -86,6 +86,7 @@ add_library(smoothinfer_core STATIC
   src/runtime/disagg.cpp
   src/runtime/speculative.cpp
   src/arch/transformer.cpp
+  src/arch/mtp_qwen4.cpp
   src/server/http.cpp
   src/server/api.cpp
   backends/cpu/cpu_backend.cpp
