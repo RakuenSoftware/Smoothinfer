@@ -665,10 +665,68 @@ static void test_thread_pool_active_spin_dekker() {
     std::printf("[PASS] ThreadPool Dekker active-spin & zero-lost-wakeup stress test\n");
 }
 
+
+static void test_filtered_candidate_sampler_exact_parity() {
+    // Verify two-shard GPU logit-filter math matches full-vocab Sampler bit-for-bit across
+    // min_p > 0, min_p == 0 + top_k > 0, and top_p < 1.0.
+    std::vector<float> logits(2048, -25.0f);
+    logits[17]   = 12.4f;
+    logits[102]  = 11.9f;
+    logits[500]  = 11.1f;
+    logits[1024] = 12.1f; // shard 1
+    logits[1555] = 10.7f; // shard 1
+    logits[1999] = 9.5f;  // shard 1
+
+    const std::vector<si::SamplerConfig> cfgs = {
+        si::SamplerConfig{0.7f, 40u, 0.95f, 0.05f, 777u},
+        si::SamplerConfig{0.8f, 4u,  0.90f, 0.0f,  888u},
+        si::SamplerConfig{1.0f, 0u,  0.95f, 0.02f, 999u},
+    };
+    for (const auto& sc : cfgs) {
+        si::Sampler s_full(sc), s_cand(sc);
+        const float inv_t = 1.0f / sc.temperature;
+        const float tail_delta = 16.5f * sc.temperature;
+        const float keep_delta = (sc.min_p > 0.0f)
+                                     ? std::min(tail_delta, -sc.temperature * std::log(sc.min_p) + 1e-3f)
+                                     : std::min(tail_delta, 8.0f * sc.temperature);
+
+        // Simulate 2 independent TP shards extracting (max_r, sum_exp_r, survivors_r)
+        float max_r[2] = {-3.4e38f, -3.4e38f};
+        float sum_r[2] = {0.0f, 0.0f};
+        std::vector<std::pair<int32_t, float>> merged;
+        for (int r = 0; r < 2; ++r) {
+            const std::size_t lo = r * 1024u, hi = lo + 1024u;
+            for (std::size_t i = lo; i < hi; ++i) max_r[r] = std::max(max_r[r], logits[i]);
+            for (std::size_t i = lo; i < hi; ++i) {
+                if (logits[i] >= max_r[r] - tail_delta) sum_r[r] += std::exp((logits[i] - max_r[r]) * inv_t);
+                if (logits[i] >= max_r[r] - keep_delta) merged.emplace_back(static_cast<int32_t>(i), logits[i]);
+            }
+        }
+        const float gmax = std::max(max_r[0], max_r[1]);
+        const float z_sum = sum_r[0] * std::exp((max_r[0] - gmax) * inv_t) +
+                            sum_r[1] * std::exp((max_r[1] - gmax) * inv_t);
+
+        for (int i = 0; i < 200; ++i) {
+            const int32_t t_full = s_full.sample(logits);
+            const int32_t t_cand = s_cand.sample_from_candidates(merged, gmax, z_sum);
+            CHECK(t_full == t_cand, "sample_from_candidates must match full-vocab sample bit-for-bit");
+        }
+        for (int32_t draft_tok : {17, 1024, 500, 1999}) {
+            for (int i = 0; i < 100; ++i) {
+                const auto r_full = s_full.verify_speculative_token(logits, draft_tok);
+                const auto r_cand = s_cand.verify_speculative_from_candidates(merged, gmax, z_sum, draft_tok);
+                CHECK(r_full == r_cand, "verify_speculative_from_candidates must match full-vocab bit-for-bit");
+            }
+        }
+    }
+    std::printf("[PASS] Filtered-candidate two-shard GPU sampler exact bit-for-bit parity\n");
+}
+
 int main() {
     test_ggml_mxfp4_layout_and_simd();
     test_thread_pool_active_spin_dekker();
     test_exact_speculative_rejection_sampling();
+    test_filtered_candidate_sampler_exact_parity();
     test_nemochonk_chat_template_slot2();
     test_nemochonk_e2e_and_parity();
     if (g_failures > 0) {

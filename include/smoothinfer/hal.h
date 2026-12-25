@@ -756,6 +756,28 @@ public:
         return Status::unimplemented(info().id + ": op_argmax_batch not implemented");
     }
 
+    // Compact per-row survivor set extracted on GPU for exact lossless temperature > 0 sampling
+    // without downloading full [rows, vocab] float32 logit matrices over PCIe.
+    struct LogitFilterRow {
+        static constexpr uint32_t kCap = 256u;
+        float max_val = -3.402823466e+38f;
+        float sum_exp = 0.0f;
+        uint32_t count = 0u;
+        uint32_t pad = 0u;
+        int32_t ids[kCap];
+        float vals[kCap];
+    };
+    virtual Status op_logit_filter_batch_launch(Stream& stream, const Buffer& x, uint32_t rows, uint32_t cols,
+                                                float inv_temp, float keep_delta, float tail_delta, float softcap) {
+        (void)stream; (void)x; (void)rows; (void)cols;
+        (void)inv_temp; (void)keep_delta; (void)tail_delta; (void)softcap;
+        return Status::unimplemented(info().id + ": op_logit_filter_batch not implemented");
+    }
+    virtual Status op_logit_filter_batch_read(Stream& stream, uint32_t rows, LogitFilterRow* out_rows) {
+        (void)stream; (void)rows; (void)out_rows;
+        return Status::unimplemented(info().id + ": op_logit_filter_batch not implemented");
+    }
+
     // Quantizes an on-device weight matrix [N, K] into compact 2-bit asymmetric group-64 format
     // (U2G64: [N*(K/4) bytes packed codes] + [N*(K/64)*4 bytes half2(scale, min)]) for MTP draft lm_head.
     virtual Status op_quantize_u2g64(Stream& stream, const Buffer& src, Buffer& dst,

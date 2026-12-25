@@ -1204,6 +1204,108 @@ k_argmax_batch_stage2(const float* __restrict__ InVal, const int32_t* __restrict
     }
 }
 
+__global__ void __launch_bounds__(256)
+k_logit_filter_stage1(const float* __restrict__ X, float* __restrict__ TmpVal,
+                      si::Device::LogitFilterRow* __restrict__ OutRows,
+                      uint32_t cols, float softcap) {
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t warp = tid >> 5u;
+    const uint32_t lane = tid & 31u;
+    const uint32_t row  = blockIdx.y;
+    const uint32_t stride = gridDim.x * 256u;
+    const float* Xr = X + static_cast<std::size_t>(row) * cols;
+
+    float bv = -3.402823466e+38f;
+    for (uint32_t i = blockIdx.x * 256u + tid; i < cols; i += stride) {
+        float v = Xr[i];
+        if (softcap > 0.0f) v = softcap * tanhf(v / softcap);
+        if (isfinite(v) && v > bv) bv = v;
+    }
+    #pragma unroll
+    for (int sh = 16; sh > 0; sh >>= 1) {
+        const float ov = si::gpu::subwarp32_xor(bv, sh);
+        if (ov > bv) bv = ov;
+    }
+    __shared__ float s_v[8];
+    if (lane == 0u) s_v[warp] = bv;
+    __syncthreads();
+    if (tid == 0u) {
+        float gv = s_v[0];
+        #pragma unroll
+        for (uint32_t w = 1u; w < 8u; ++w) {
+            if (s_v[w] > gv) gv = s_v[w];
+        }
+        TmpVal[row * gridDim.x + blockIdx.x] = gv;
+        if (blockIdx.x == 0u) {
+            OutRows[row].sum_exp = 0.0f;
+            OutRows[row].count   = 0u;
+        }
+    }
+}
+
+__global__ void __launch_bounds__(256)
+k_logit_filter_stage2(const float* __restrict__ X, const float* __restrict__ TmpVal,
+                      si::Device::LogitFilterRow* __restrict__ OutRows,
+                      uint32_t cols, uint32_t n_blocks,
+                      float inv_temp, float keep_delta, float tail_delta, float softcap) {
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t warp = tid >> 5u;
+    const uint32_t lane = tid & 31u;
+    const uint32_t row  = blockIdx.y;
+
+    __shared__ float s_v[8];
+    __shared__ float s_row_max;
+    float mv = (tid < n_blocks) ? TmpVal[row * n_blocks + tid] : -3.402823466e+38f;
+    #pragma unroll
+    for (int sh = 16; sh > 0; sh >>= 1) {
+        const float ov = si::gpu::subwarp32_xor(mv, sh);
+        if (ov > mv) mv = ov;
+    }
+    if (lane == 0u) s_v[warp] = mv;
+    __syncthreads();
+    if (tid == 0u) {
+        float gv = s_v[0];
+        #pragma unroll
+        for (uint32_t w = 1u; w < 8u; ++w) {
+            if (s_v[w] > gv) gv = s_v[w];
+        }
+        s_row_max = gv;
+        if (blockIdx.x == 0u) OutRows[row].max_val = gv;
+    }
+    __syncthreads();
+
+    const float rmax = s_row_max;
+    if (!isfinite(rmax) || rmax <= -3.0e+38f) return;
+    const float keep_cut = rmax - keep_delta;
+    const float tail_cut = rmax - tail_delta;
+    const uint32_t stride = gridDim.x * 256u;
+    const float* Xr = X + static_cast<std::size_t>(row) * cols;
+
+    float local_sum = 0.0f;
+    for (uint32_t i = blockIdx.x * 256u + tid; i < cols; i += stride) {
+        float v = Xr[i];
+        if (softcap > 0.0f) v = softcap * tanhf(v / softcap);
+        if (!isfinite(v)) continue;
+        if (v >= tail_cut) local_sum += __expf((v - rmax) * inv_temp);
+        if (v >= keep_cut) {
+            const uint32_t pos = atomicAdd(&OutRows[row].count, 1u);
+            if (pos < si::Device::LogitFilterRow::kCap) {
+                OutRows[row].ids[pos]  = static_cast<int32_t>(i);
+                OutRows[row].vals[pos] = v;
+            }
+        }
+    }
+    local_sum = si::gpu::subwarp32_sum(local_sum);
+    if (lane == 0u) s_v[warp] = local_sum;
+    __syncthreads();
+    if (tid == 0u) {
+        float bsum = s_v[0];
+        #pragma unroll
+        for (uint32_t w = 1u; w < 8u; ++w) bsum += s_v[w];
+        if (bsum > 0.0f) atomicAdd(&OutRows[row].sum_exp, bsum);
+    }
+}
+
 __global__ void __launch_bounds__(128)
 k_gemv_f32_tb_1row(const float* __restrict__ A, const float* __restrict__ B, float* __restrict__ C,
                    uint32_t N, uint32_t K, float alpha, float beta) {
@@ -1551,6 +1653,8 @@ public:
         (void)hipMalloc(&d_argmax_out_val_, kMaxArgmaxBatch * sizeof(float));
         (void)hipHostMalloc(&h_argmax_pinned_, kMaxArgmaxBatch * sizeof(int32_t));
         (void)hipHostMalloc(&h_argmax_val_pinned_, kMaxArgmaxBatch * sizeof(float));
+        (void)hipMalloc(&d_lf_rows_, kMaxArgmaxBatch * sizeof(LogitFilterRow));
+        (void)hipHostMalloc(&h_lf_rows_pinned_, kMaxArgmaxBatch * sizeof(LogitFilterRow));
         (void)hipStreamCreateWithFlags(&bg_copy_stream_, hipStreamNonBlocking);
         (void)hipEventCreateWithFlags(&bg_copy_ev_, hipEventDisableTiming);
         (void)hipEventCreateWithFlags(&p2p_ev_, hipEventDisableTiming);
@@ -1642,6 +1746,8 @@ public:
         if (d_argmax_out_val_) (void)hipFree(d_argmax_out_val_);
         if (h_argmax_pinned_) (void)hipHostFree(h_argmax_pinned_);
         if (h_argmax_val_pinned_) (void)hipHostFree(h_argmax_val_pinned_);
+        if (d_lf_rows_) (void)hipFree(d_lf_rows_);
+        if (h_lf_rows_pinned_) (void)hipHostFree(h_lf_rows_pinned_);
     }
 
     const DeviceInfo& info() const noexcept override { return info_; }
@@ -3875,6 +3981,39 @@ public:
         return Status::ok();
     }
 
+    Status op_logit_filter_batch_launch(Stream&, const Buffer& x, uint32_t rows, uint32_t cols,
+                                        float inv_temp, float keep_delta, float tail_delta,
+                                        float softcap) override {
+        if (rows == 0 || cols == 0 || rows > kMaxArgmaxBatch || !d_argmax_val_ || !d_lf_rows_) {
+            return Status::unimplemented("hip op_logit_filter_batch unavailable");
+        }
+        (void)hipSetDevice(dev_id_);
+        const uint32_t blocks = std::min<uint32_t>(64u, (cols + 255u) / 256u);
+        hipLaunchKernelGGL(k_logit_filter_stage1, dim3(blocks, rows), dim3(256u), 0, stream_->handle(),
+                           static_cast<const float*>(x.native_handle()), d_argmax_val_, d_lf_rows_, cols, softcap);
+        Status st = check_launch();
+        if (!st) return st;
+        hipLaunchKernelGGL(k_logit_filter_stage2, dim3(blocks, rows), dim3(256u), 0, stream_->handle(),
+                           static_cast<const float*>(x.native_handle()), d_argmax_val_, d_lf_rows_,
+                           cols, blocks, inv_temp, keep_delta, tail_delta, softcap);
+        return check_launch();
+    }
+
+    Status op_logit_filter_batch_read(Stream&, uint32_t rows, LogitFilterRow* out_rows) override {
+        if (rows == 0 || rows > kMaxArgmaxBatch || !d_lf_rows_ || !h_lf_rows_pinned_ || !out_rows) {
+            return Status::invalid_argument("hip op_logit_filter_batch_read invalid rows");
+        }
+        (void)hipSetDevice(dev_id_);
+        const std::size_t bytes = static_cast<std::size_t>(rows) * sizeof(LogitFilterRow);
+        hipError_t e = hipMemcpyAsync(h_lf_rows_pinned_, d_lf_rows_, bytes,
+                                      hipMemcpyDeviceToHost, stream_->handle());
+        if (e != hipSuccess) return Status::device_error(hip_err_str(e));
+        Status st = stream_->synchronize();
+        if (!st) return st;
+        std::memcpy(out_rows, h_lf_rows_pinned_, bytes);
+        return Status::ok();
+    }
+
 private:
     static constexpr std::size_t kPinnedH2DBytes = 64u * 1024u;
     static constexpr std::size_t kLargePinnedH2DBytes = 2u * 1024u * 1024u;
@@ -3942,6 +4081,8 @@ private:
     float* d_argmax_out_val_ = nullptr;
     int32_t* h_argmax_pinned_ = nullptr;
     float* h_argmax_val_pinned_ = nullptr;
+    LogitFilterRow* d_lf_rows_ = nullptr;
+    LogitFilterRow* h_lf_rows_pinned_ = nullptr;
     const void* hc_norm_ready_h_ = nullptr;
     const void* hc_norm_ready_wn_ = nullptr;
     uint32_t hc_norm_ready_tokens_ = 0u;

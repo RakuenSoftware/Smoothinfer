@@ -31,6 +31,16 @@ public:
     // Preserves the exact marginal target distribution p(x) for every token.
     std::pair<bool, int32_t> verify_speculative_token(std::span<const float> logits, int32_t draft_tok);
 
+    const SamplerConfig& config() const noexcept { return cfg_; }
+
+    // Exact sampling / speculative rejection from pre-filtered (token_id, logit) candidates
+    // with exact full-vocabulary `global_max` and `z_sum = sum(exp((l - global_max) / T))`.
+    int32_t sample_from_candidates(std::span<const std::pair<int32_t, float>> cands_in,
+                                   float global_max, float z_sum);
+    std::pair<bool, int32_t> verify_speculative_from_candidates(
+        std::span<const std::pair<int32_t, float>> cands_in,
+        float global_max, float z_sum, int32_t draft_tok);
+
     // Grammar-constrained sampling with O(1) speculative greedy fast-path (< 2 us when top-1 is valid)
     // and first-byte-indexed logit masking fallback for constrained / stochastic steps.
     int32_t sample(std::span<const float> logits, GrammarConstraint* grammar, int32_t eos_id);

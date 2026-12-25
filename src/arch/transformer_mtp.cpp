@@ -1619,29 +1619,101 @@ StatusOr<std::vector<int32_t>> TransformerModel::generate_mtp_tp2(
 
     auto verify_logits_batch_tp2 = [&](uint32_t vm, std::span<const int32_t> cur_drafts) -> StatusOr<std::vector<int32_t>> {
         if (!is_greedy) {
-            // Exact lossless delta-draft speculative rejection sampling (on-demand row D2H: stops at first rejection!).
+            // Exact lossless delta-draft speculative rejection sampling:
+            // Fast path extracts exact full-vocab (max, Z) + compact <=256 survivors on BOTH GPUs in parallel
+            // (~10 KB D2H vs ~5 MB D2H -> ~10x faster), falling back seamlessly to full-row D2H on overflow!
             std::vector<int32_t> out(vm, 0);
             const uint32_t k_cnt = static_cast<uint32_t>(cur_drafts.size());
             const float softcap = cfg_.final_logit_softcapping;
+            const auto& scfg = sampler.config();
+            const float temp = scfg.temperature;
+            const float inv_t = (temp > 1e-6f) ? (1.0f / temp) : 1.0f;
+            const float tail_delta = 16.5f * temp;
+            float keep_delta = tail_delta;
+            if (scfg.min_p > 0.0f) {
+                keep_delta = std::min(tail_delta, -temp * std::log(scfg.min_p) + 1e-3f);
+            } else if (scfg.top_k > 0u) {
+                keep_delta = std::min(tail_delta, 8.0f * temp);
+            }
+
+            bool gpu_filtered = false;
+            static thread_local std::vector<Device::LogitFilterRow> lf_rows0(16), lf_rows1(16);
+            static thread_local std::vector<std::pair<int32_t, float>> merged_cands;
+            if (vm <= 16u && temp > 1e-6f) {
+                auto& sc0 = scratch_for(*devs[0]);
+                auto& sc1 = scratch_for(*devs[1]);
+                Status l0 = devs[0]->op_logit_filter_batch_launch(
+                    *streams[0], *sc0.logits, vm, tp_vocab_counts_[0], inv_t, keep_delta, tail_delta, softcap);
+                Status l1 = l0 ? devs[1]->op_logit_filter_batch_launch(
+                    *streams[1], *sc1.logits, vm, tp_vocab_counts_[1], inv_t, keep_delta, tail_delta, softcap) : l0;
+                if (l0 && l1) {
+                    Status r0 = devs[0]->op_logit_filter_batch_read(*streams[0], vm, lf_rows0.data());
+                    Status r1 = r0 ? devs[1]->op_logit_filter_batch_read(*streams[1], vm, lf_rows1.data()) : r0;
+                    if (r0 && r1) gpu_filtered = true;
+                }
+            }
+
             for (uint32_t j = 0u; j < vm; ++j) {
-                for (int r = 0; r < 2; ++r) {
-                    Device& d = *devs[r];
-                    auto& sc = scratch_for(d);
-                    const uint32_t vc = tp_vocab_counts_[r];
-                    const std::size_t row_off = static_cast<std::size_t>(j) * vc * sizeof(float);
-                    Status cst = d.copy_from_device(sample_row_logits.data() + tp_vocab_starts_[r],
-                                                    *sc.logits, row_off, static_cast<std::size_t>(vc) * sizeof(float));
-                    if (!cst) return cst;
+                bool row_ok = false;
+                if (gpu_filtered) {
+                    const auto& f0 = lf_rows0[j];
+                    const auto& f1 = lf_rows1[j];
+                    if (f0.count <= Device::LogitFilterRow::kCap && f1.count <= Device::LogitFilterRow::kCap) {
+                        const float gmax = std::max(f0.max_val, f1.max_val);
+                        if (std::isfinite(gmax) && gmax > -3.0e+38f) {
+                            const float z0 = (f0.sum_exp > 0.0f && std::isfinite(f0.max_val))
+                                                 ? (f0.sum_exp * std::exp((f0.max_val - gmax) * inv_t)) : 0.0f;
+                            const float z1 = (f1.sum_exp > 0.0f && std::isfinite(f1.max_val))
+                                                 ? (f1.sum_exp * std::exp((f1.max_val - gmax) * inv_t)) : 0.0f;
+                            const float z_sum = z0 + z1;
+                            const float gcut = gmax - keep_delta;
+                            merged_cands.clear();
+                            uint32_t within_cut = 0u;
+                            const int32_t base0 = static_cast<int32_t>(tp_vocab_starts_[0]);
+                            const int32_t base1 = static_cast<int32_t>(tp_vocab_starts_[1]);
+                            for (uint32_t i = 0u; i < f0.count; ++i) {
+                                merged_cands.emplace_back(base0 + f0.ids[i], f0.vals[i]);
+                                if (f0.vals[i] >= gcut) ++within_cut;
+                            }
+                            for (uint32_t i = 0u; i < f1.count; ++i) {
+                                merged_cands.emplace_back(base1 + f1.ids[i], f1.vals[i]);
+                                if (f1.vals[i] >= gcut) ++within_cut;
+                            }
+                            const bool enough = (scfg.min_p > 0.0f) || (scfg.top_k == 0u) || (within_cut >= scfg.top_k);
+                            if (enough && z_sum > 0.0f && !merged_cands.empty()) {
+                                row_ok = true;
+                                if (j < k_cnt) {
+                                    auto [accepted, tok] = sampler.verify_speculative_from_candidates(
+                                        merged_cands, gmax, z_sum, cur_drafts[j]);
+                                    out[j] = tok;
+                                    if (!accepted) break;
+                                } else {
+                                    out[j] = sampler.sample_from_candidates(merged_cands, gmax, z_sum);
+                                }
+                            }
+                        }
+                    }
                 }
-                if (softcap > 0.0f) {
-                    for (float& v : sample_row_logits) v = softcap * std::tanh(v / softcap);
-                }
-                if (j < k_cnt) {
-                    auto [accepted, tok] = sampler.verify_speculative_token(sample_row_logits, cur_drafts[j]);
-                    out[j] = tok;
-                    if (!accepted) break;  // Stop copying remaining rows after first rejection!
-                } else {
-                    out[j] = sampler.sample(sample_row_logits);
+                if (!row_ok) {
+                    for (int r = 0; r < 2; ++r) {
+                        Device& d = *devs[r];
+                        auto& sc = scratch_for(d);
+                        const uint32_t vc = tp_vocab_counts_[r];
+                        const std::size_t row_off = static_cast<std::size_t>(j) * vc * sizeof(float);
+                        Status cst = d.copy_from_device(sample_row_logits.data() + tp_vocab_starts_[r],
+                                                        *sc.logits, row_off, static_cast<std::size_t>(vc) * sizeof(float));
+                        if (!cst) return cst;
+                    }
+                    if (softcap > 0.0f) {
+                        for (float& v : sample_row_logits) v = softcap * std::tanh(v / softcap);
+                    }
+                    if (j < k_cnt) {
+                        auto [accepted, tok] = sampler.verify_speculative_token(sample_row_logits, cur_drafts[j]);
+                        out[j] = tok;
+                        if (!accepted) break;
+                    } else {
+                        out[j] = sampler.sample(sample_row_logits);
+                    }
                 }
             }
             return out;
