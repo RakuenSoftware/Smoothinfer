@@ -1647,7 +1647,7 @@ TransformerModel::~TransformerModel() {
                      "vram_promo=%.1fms ram_cache=%.1fms (vram_evict=%llu ram_used=%u/%u ram_evict=%llu)\n",
                      prof_d2h_ms_, prof_gpu_ms_, prof_cpu_ms_, prof_comb_ms_,
                      prof_vpromo_ms_, prof_rcache_ms_,
-                     static_cast<unsigned long long>([&]{ uint64_t ev = 0; for (const auto& [_, gc] : gpu_exp_caches_) ev += gc.total_evictions; return ev; }()),
+                     static_cast<unsigned long long>([&]{ uint64_t ev = gpu_exp_cache_.total_evictions; for (const auto& [_, gc] : gpu_exp_caches_) ev += gc.total_evictions; return ev; }()),
                      ram_exp_cache_.used, ram_exp_cache_.capacity,
                      static_cast<unsigned long long>(ram_exp_cache_.total_evictions));
     }
