@@ -2201,6 +2201,25 @@ void vec_dot_q4_0_q8_1_x4(const BlockQ8_1* a_q8,
     }
 }
 
+void pack_mxfp4_split(const uint8_t* src, uint32_t N, uint32_t K,
+                      std::size_t src_row_bytes, uint32_t col_blk_start,
+                      uint8_t* dst) noexcept {
+    const uint32_t nb = K >> 5u;
+    const std::size_t nib_rb = static_cast<std::size_t>(K >> 1u);
+    uint8_t* dst_nib = dst;
+    uint8_t* dst_sc  = dst + static_cast<std::size_t>(N) * nib_rb;
+    for (uint32_t r = 0u; r < N; ++r) {
+        const uint8_t* s = src + static_cast<std::size_t>(r) * src_row_bytes
+                         + static_cast<std::size_t>(col_blk_start) * 17u;
+        uint8_t* dn = dst_nib + static_cast<std::size_t>(r) * nib_rb;
+        uint8_t* ds = dst_sc  + static_cast<std::size_t>(r) * nb;
+        for (uint32_t b = 0u; b < nb; ++b) {
+            ds[b] = s[b * 17u];
+            std::memcpy(dn + b * 16u, s + b * 17u + 1u, 16u);
+        }
+    }
+}
+
 void vec_dot_mxfp4_q8_1_x4(const BlockQ8_1* a_q8,
                            const void* row0, const void* row1,
                            const void* row2, const void* row3,

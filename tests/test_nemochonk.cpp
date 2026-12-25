@@ -848,12 +848,45 @@ static void test_mxfp4_q8_1_x4_transpose_lut_parity() {
     std::printf("[PASS] MXFP4 Q8_1 x4/sparse_x4 AVX2 transpose-add + E8M0 LUT parity\n");
 }
 
+static void test_pack_mxfp4_split_layout() {
+    using namespace si;
+    constexpr uint32_t N = 6u;
+    constexpr uint32_t total_K = 128u;
+    constexpr uint32_t slice_K = 64u;
+    constexpr uint32_t col_blk_start = 2u; // slice columns [64..127]
+    const std::size_t src_rb = dtype_nbytes(DType::MXFP4, total_K);
+    std::vector<uint8_t> src(N * src_rb);
+    for (std::size_t i = 0; i < src.size(); ++i) {
+        src[i] = static_cast<uint8_t>((i * 37u + 13u) & 0xFFu);
+    }
+    const std::size_t dst_bytes = N * dtype_nbytes(DType::MXFP4, slice_K);
+    std::vector<uint8_t> dst(dst_bytes, 0u);
+    pack_mxfp4_split(src.data(), N, slice_K, src_rb, col_blk_start, dst.data());
+
+    const uint32_t nb = slice_K >> 5u;
+    const std::size_t nib_rb = slice_K >> 1u;
+    const uint8_t* dst_nib = dst.data();
+    const uint8_t* dst_sc  = dst.data() + N * nib_rb;
+    for (uint32_t r = 0; r < N; ++r) {
+        const uint8_t* srow = src.data() + r * src_rb + col_blk_start * 17u;
+        for (uint32_t b = 0; b < nb; ++b) {
+            CHECK(dst_sc[r * nb + b] == srow[b * 17u], "split_mxfp4 scale byte mismatch");
+            for (uint32_t j = 0; j < 16u; ++j) {
+                CHECK(dst_nib[r * nib_rb + b * 16u + j] == srow[b * 17u + 1u + j],
+                      "split_mxfp4 nibble byte mismatch");
+            }
+        }
+    }
+    std::printf("[PASS] Shared pack_mxfp4_split [nibbles|scales] layout & col-slice parity\n");
+}
+
 int main() {
     test_ggml_mxfp4_layout_and_simd();
     test_thread_pool_active_spin_dekker();
     test_exact_speculative_rejection_sampling();
     test_filtered_candidate_sampler_exact_parity();
     test_mxfp4_q8_1_x4_transpose_lut_parity();
+    test_pack_mxfp4_split_layout();
     test_nemochonk_chat_template_slot2();
     test_gdp_r3_multichunk_parity();
     test_nemochonk_e2e_and_parity();

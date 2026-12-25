@@ -123,7 +123,8 @@ StatusOr<WeightBuf> mtp_upload_col_slice(Device& dev, const WeightTensor& wt,
 
 StatusOr<WeightBuf> mtp_upload_stacked_exps_ff(Device& dev, const WeightTensor& wt,
                                                uint32_t E, uint32_t total_ff, uint32_t in_dim,
-                                               uint32_t ff_start, uint32_t ff_count, bool is_down) {
+                                               uint32_t ff_start, uint32_t ff_count, bool is_down,
+                                               bool split_mxfp4 = false) {
     const DType dt = wt.dtype;
     const auto* src_base = static_cast<const uint8_t*>(wt.data);
     static ThreadPool mtp_slice_pool;
@@ -136,7 +137,12 @@ StatusOr<WeightBuf> mtp_upload_stacked_exps_ff(Device& dev, const WeightTensor& 
         std::vector<uint8_t> packed(static_cast<std::size_t>(E) * dst_eb);
         mtp_slice_pool.parallel_for(E, [&](std::size_t b, std::size_t e) {
             for (std::size_t ei = b; ei < e; ++ei) {
-                std::memcpy(packed.data() + ei * dst_eb, src_base + ei * src_eb + row_off, dst_eb);
+                if (split_mxfp4) {
+                    pack_mxfp4_split(src_base + ei * src_eb + row_off, ff_count, in_dim, rb, 0u,
+                                     packed.data() + ei * dst_eb);
+                } else {
+                    std::memcpy(packed.data() + ei * dst_eb, src_base + ei * src_eb + row_off, dst_eb);
+                }
             }
         });
         return mtp_upload_raw(dev, dt, packed.data(), static_cast<uint64_t>(E) * ff_count, in_dim, false);
@@ -152,14 +158,20 @@ StatusOr<WeightBuf> mtp_upload_stacked_exps_ff(Device& dev, const WeightTensor& 
     const std::size_t src_eb = static_cast<std::size_t>(in_dim) * src_rb;
     const std::size_t dst_eb = static_cast<std::size_t>(in_dim) * dst_rb;
     const std::size_t col_off = (ff_start / blk_el) * blk_sz;
+    const uint32_t col_blk_start = static_cast<uint32_t>(ff_start / blk_el);
     std::vector<uint8_t> packed(static_cast<std::size_t>(E) * dst_eb);
     mtp_slice_pool.parallel_for(E, [&](std::size_t b, std::size_t e) {
         for (std::size_t ei = b; ei < e; ++ei) {
-            const uint8_t* s_exp = src_base + ei * src_eb + col_off;
-            uint8_t* d_exp = packed.data() + ei * dst_eb;
-            for (uint32_t r = 0; r < in_dim; ++r) {
-                std::memcpy(d_exp + static_cast<std::size_t>(r) * dst_rb,
-                            s_exp + static_cast<std::size_t>(r) * src_rb, dst_rb);
+            if (split_mxfp4) {
+                pack_mxfp4_split(src_base + ei * src_eb, in_dim, ff_count, src_rb, col_blk_start,
+                                 packed.data() + ei * dst_eb);
+            } else {
+                const uint8_t* s_exp = src_base + ei * src_eb + col_off;
+                uint8_t* d_exp = packed.data() + ei * dst_eb;
+                for (uint32_t r = 0; r < in_dim; ++r) {
+                    std::memcpy(d_exp + static_cast<std::size_t>(r) * dst_rb,
+                                s_exp + static_cast<std::size_t>(r) * src_rb, dst_rb);
+                }
             }
         }
     });
@@ -586,12 +598,17 @@ Status TransformerModel::load_mtp_nemochonk_tp2(const ModelArchive& ar) {
         lw.shexp_down = std::move(*sd);
 
         // Upload ALL 512 MXFP4 experts FF-split into VRAM (~0.80 GiB/GPU -> 0 CPU misses during MTP draft!)
-        auto ue = mtp_upload_stacked_exps_ff(d, *t_ue, E, total_ff, lat, mf_starts[r], mf_counts[r], false);
+        const bool use_split = (t_ue->dtype == DType::MXFP4 && t_de->dtype == DType::MXFP4 &&
+                                !std::getenv("SI_NO_SPLIT_MXFP4") && !std::getenv("SI_ZC_MOE") &&
+                                lat <= 1024u && mf_counts[r] <= 2048u &&
+                                (lat & 31u) == 0u && (mf_counts[r] & 31u) == 0u);
+        auto ue = mtp_upload_stacked_exps_ff(d, *t_ue, E, total_ff, lat, mf_starts[r], mf_counts[r], false, use_split);
         if (!ue) return ue.status();
-        auto de = mtp_upload_stacked_exps_ff(d, *t_de, E, total_ff, lat, mf_starts[r], mf_counts[r], true);
+        auto de = mtp_upload_stacked_exps_ff(d, *t_de, E, total_ff, lat, mf_starts[r], mf_counts[r], true, use_split);
         if (!de) return de.status();
-        lw.moe_up_exps   = std::move(*ue);
-        lw.moe_down_exps = std::move(*de);
+        lw.moe_up_exps     = std::move(*ue);
+        lw.moe_down_exps   = std::move(*de);
+        lw.moe_split_mxfp4 = use_split;
 
         const std::size_t kv_bytes = static_cast<std::size_t>(mtp_.max_seq_len) * kv_counts[r] * kv_head_stride;
         auto kk = d.allocate(kv_bytes, MemDomain::DeviceLocal); if (!kk) return kk.status();
@@ -1107,6 +1124,7 @@ Status TransformerModel::mtp_run_block_tp2(std::span<const int32_t> next_tokens,
                 .sigmoid_gating = cfg_.expert_gating_sigmoid,
                 .router_bias_on_logits = cfg_.router_bias_on_logits,
                 .weights_scale = cfg_.expert_weights_scale,
+                .split_mxfp4 = lw.moe_split_mxfp4,
             };
             if (!(st = devs[r]->op_moe_fused_ffn(*streams[r], **li, **rl,
                                                  *lw.moe_up_exps.buf, *lw.moe_up_exps.buf,

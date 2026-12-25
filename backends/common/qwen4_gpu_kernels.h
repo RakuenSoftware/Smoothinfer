@@ -5972,7 +5972,7 @@ k_moe_topk_group_msmall(const float* __restrict__ Logits,
                     s[i] = -3.402823466e+38f;
                 }
             }
-            float w_sum = 0.0f;
+            int32_t my_bi = 0;
             for (uint32_t k = 0u; k < top_k; ++k) {
                 float bs = s[0];
                 int32_t bi = static_cast<int32_t>(lane);
@@ -5986,12 +5986,10 @@ k_moe_topk_group_msmall(const float* __restrict__ Logits,
                     const int32_t oi = subwarp32_xor(bi, sh);
                     if (os > bs || (os == bs && oi < bi)) { bs = os; bi = oi; }
                 }
-                if (lane == 0u) {
-                    const float bp = __frcp_rn(1.0f + __expf(-row[bi]));
+                if (lane == k) {
                     s_ids[base + k] = bi;
                     TopIds[base + k] = bi;
-                    TopWeights[base + k] = bp;
-                    w_sum += bp;
+                    my_bi = bi;
                 }
                 const uint32_t wi = static_cast<uint32_t>(bi) >> 5u;
                 if ((static_cast<uint32_t>(bi) & 31u) == lane) {
@@ -5999,11 +5997,13 @@ k_moe_topk_group_msmall(const float* __restrict__ Logits,
                     for (uint32_t i = 0u; i < 16u; ++i) { if (i == wi) s[i] = -3.402823466e+38f; }
                 }
             }
-            if (lane == 0u) {
+            const float bp = (lane < top_k) ? __frcp_rn(1.0f + __expf(-row[my_bi])) : 0.0f;
+            float w_sum = bp;
+            #pragma unroll
+            for (int sh = 8; sh > 0; sh >>= 1) w_sum += subwarp32_xor(w_sum, sh);
+            if (lane < top_k) {
                 const float scale = norm_topk ? (weights_scale / fmaxf(w_sum, 6.103515625e-5f)) : weights_scale;
-                if (scale != 1.0f) {
-                    for (uint32_t k = 0u; k < top_k; ++k) TopWeights[base + k] *= scale;
-                }
+                TopWeights[base + lane] = bp * scale;
             }
         }
     } else if (overlap_zero) {

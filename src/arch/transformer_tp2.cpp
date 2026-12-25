@@ -326,25 +326,11 @@ void tp2_pack_single_down_slice(const uint8_t* src_exp, DType dt,
     }
 }
 
-// Packs one MXFP4 expert matrix [N, K] (K % 32 == 0) from interleaved 17B BlockMXFP4 into
-// Split-Plane MXFP4: [N * (K/2) bytes 16B-aligned E2M1 nibbles] + [N * (K/32) bytes E8M0 scales].
-void tp2_pack_mxfp4_split(const uint8_t* src, uint32_t N, uint32_t K,
-                          std::size_t src_row_bytes, uint32_t col_blk_start,
-                          uint8_t* dst) noexcept {
-    const uint32_t nb = K >> 5u;
-    const std::size_t nib_rb = static_cast<std::size_t>(K >> 1u);
-    uint8_t* dst_nib = dst;
-    uint8_t* dst_sc  = dst + static_cast<std::size_t>(N) * nib_rb;
-    for (uint32_t r = 0u; r < N; ++r) {
-        const uint8_t* s = src + static_cast<std::size_t>(r) * src_row_bytes
-                         + static_cast<std::size_t>(col_blk_start) * 17u;
-        uint8_t* dn = dst_nib + static_cast<std::size_t>(r) * nib_rb;
-        uint8_t* ds = dst_sc  + static_cast<std::size_t>(r) * nb;
-        for (uint32_t b = 0u; b < nb; ++b) {
-            ds[b] = s[b * 17u];
-            std::memcpy(dn + b * 16u, s + b * 17u + 1u, 16u);
-        }
-    }
+// Reuse shared si::pack_mxfp4_split from quant.h
+inline void tp2_pack_mxfp4_split(const uint8_t* src, uint32_t N, uint32_t K,
+                                 std::size_t src_row_bytes, uint32_t col_blk_start,
+                                 uint8_t* dst) noexcept {
+    pack_mxfp4_split(src, N, K, src_row_bytes, col_blk_start, dst);
 }
 
 } // namespace

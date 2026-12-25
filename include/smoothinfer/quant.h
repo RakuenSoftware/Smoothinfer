@@ -118,6 +118,12 @@ void vec_dot_mxfp4_q8_1_x4(const BlockQ8_1* a_q8,
                            uint32_t k, float out[4]) noexcept;
 
 // Sparse 4-row SIMD micro-kernel: iterates only over non-zero active_blks[0..n_active-1] (zero branches!).
+// Packs one MXFP4 expert matrix [N, K] (K % 32 == 0) from interleaved 17B BlockMXFP4 into
+// Split-Plane MXFP4: [N * (K/2) bytes 16B-aligned E2M1 nibbles] + [N * (K/32) bytes E8M0 scales].
+void pack_mxfp4_split(const uint8_t* src, uint32_t N, uint32_t K,
+                      std::size_t src_row_bytes, uint32_t col_blk_start,
+                      uint8_t* dst) noexcept;
+
 void vec_dot_mxfp4_q8_1_sparse_x4(const BlockQ8_1* a_q8,
                                   const uint16_t* active_blks, uint32_t n_active,
                                   const void* row0, const void* row1,

@@ -334,6 +334,7 @@ private:
         WeightBuf moe_routed_norm;    // Optional latent MoE RMSNorm [moe_latent_size]
         // Contiguous stacked expert weights on ffn_dev when all experts co-locate (zero-sync GPU MoE!)
         WeightBuf moe_gate_exps, moe_up_exps, moe_down_exps;
+        bool moe_split_mxfp4 = false;
         // Host-backed stacked experts (Regime 2 preloaded RAM or Regime 3 NVMe mmap, gated or non-gated, any dtype!)
         HostStackedExps host_moe_gate_exps, host_moe_up_exps, host_moe_down_exps;
         // Optional gated or non-gated shared expert (Qwen3-Next / Qwen4-Exp / NemoChonk)
