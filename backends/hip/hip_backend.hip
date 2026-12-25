@@ -2682,8 +2682,8 @@ public:
              ((rty == RAD_GG_Q8_0 && (p.K & 31u) == 0u) ||
               (rty == RAD_GG_Q4_K && (p.K & 255u) == 0u) ||
               (rty == RAD_GG_Q6_K && (p.K & 255u) == 0u) ||
-              (p.b_dtype == DType::NVFP4 && (p.K & 63u) == 0u)) &&
-             (p.M >= 32u || (p.M >= 8u && p.ldc > 0u)));
+              (p.b_dtype == DType::NVFP4 && (p.K & 63u) == 0u && p.M >= 9u)) &&
+             (p.M >= 8u));
         if (rdna3_wmma_a16) {
             const std::size_t a16_bytes = static_cast<std::size_t>(p.M) * p.K * sizeof(uint16_t);
             if (!q8_act_ || q8_act_->size_bytes() < a16_bytes) {
@@ -2947,9 +2947,18 @@ public:
         if (mma_kind_ == si::gpu::GpuMmaKind::Rdna3Wmma && p.seq_q >= 4u &&
             (kv_dt == 0u || kv_dt == 1u || kv_dt == 2u || kv_dt == 5u) &&
             (p.head_dim == 64u || p.head_dim == 128u || p.head_dim == 256u)) {
-            dim3 grd((p.seq_q + 31u) / 32u, p.n_heads);
+            const uint32_t q_tile = (p.head_dim <= 128u) ? 64u : 32u;
+            dim3 grd((p.seq_q + q_tile - 1u) / q_tile, p.n_heads);
             if (p.head_dim == 64u) {
                 si::gpu::k_attention_prefill_wmma<64u><<<grd, 128u, 0, stream_->handle()>>>(
+                    static_cast<const float*>(q.native_handle()),
+                    static_cast<const uint32_t*>(k.native_handle()),
+                    static_cast<const uint32_t*>(v.native_handle()),
+                    static_cast<float*>(out.native_handle()),
+                    p.seq_q, p.seq_kv, p.n_heads, p.n_kv_heads,
+                    p.pos_offset, scale, p.causal ? 1u : 0u, p.sliding_window, p.logit_softcap, kv_dt);
+            } else if (p.head_dim == 128u && kv_dt == 1u) {
+                si::gpu::k_attention_prefill_wmma<128u, 1u><<<grd, 128u, 0, stream_->handle()>>>(
                     static_cast<const float*>(q.native_handle()),
                     static_cast<const uint32_t*>(k.native_handle()),
                     static_cast<const uint32_t*>(v.native_handle()),

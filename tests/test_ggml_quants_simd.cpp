@@ -1214,6 +1214,96 @@ int main() {
                 }
                 std::printf("  [hip:0    A16-CACHE] silu_reuse_rel=%.6f inv_rel=%.6f\n", md1 / mr1, md2 / mr2);
                 check((md1 / mr1) < 0.005f && (md2 / mr2) < 0.005f, "HIP silu_mul->gemm A16 cache reuse + invalidation");
+
+                // (4) HIP k_rdna3_wmma_16x64_db (M=16, Q8_0/Q4_K/Q6_K/NVFP4, including ldc=192 strided output)
+                for (si::DType dt : {si::DType::Q8_0, si::DType::Q4_K, si::DType::Q6_K, si::DType::NVFP4}) {
+                    const uint32_t M16 = 16u, N16 = 128u, K16 = 512u, LDC16 = 192u;
+                    const std::size_t rb16 = si::dtype_nbytes(dt, K16);
+                    std::vector<float> ha16(static_cast<std::size_t>(M16) * K16);
+                    for (std::size_t i = 0; i < ha16.size(); ++i) {
+                        ha16[i] = static_cast<float>(static_cast<int>((i * 19 + 5) % 23) - 11) * 0.09f;
+                    }
+                    std::vector<uint8_t> wb16;
+                    if (dt == si::DType::NVFP4) {
+                        wb16.resize(static_cast<std::size_t>(N16) * rb16);
+                        for (uint32_t r = 0; r < N16; ++r) {
+                            std::vector<float> rw(K16);
+                            for (uint32_t c = 0; c < K16; ++c) rw[c] = static_cast<float>(static_cast<int>((r * 29 + c * 11 + 3) % 19) - 9) * 0.02f;
+                            si::quantize_row_nvfp4(rw.data(), wb16.data() + static_cast<std::size_t>(r) * rb16, K16);
+                        }
+                    } else {
+                        wb16 = make_valid_ggml_matrix(dt, N16, K16);
+                    }
+                    auto da16 = *dev->allocate(ha16.size() * sizeof(float));
+                    auto db16 = *dev->allocate(wb16.size());
+                    auto dc16 = *dev->allocate(static_cast<std::size_t>(M16) * LDC16 * sizeof(float));
+                    std::vector<float> c_init(static_cast<std::size_t>(M16) * LDC16, -7.25f);
+                    check(dev->copy_to_device(*da16, 0, ha16.data(), ha16.size() * sizeof(float)).is_ok(), "m16 a");
+                    check(dev->copy_to_device(*db16, 0, wb16.data(), wb16.size()).is_ok(), "m16 b");
+                    check(dev->copy_to_device(*dc16, 0, c_init.data(), c_init.size() * sizeof(float)).is_ok(), "m16 cinit");
+                    check(dev->op_gemm(dev->default_stream(), *da16, *db16, *dc16,
+                                       {.M = M16, .N = N16, .K = K16, .trans_b = true, .b_dtype = dt, .ldc = LDC16}).is_ok(), "m16 gemm");
+                    check(dev->synchronize().is_ok(), "m16 sync");
+                    std::vector<float> g16(c_init.size());
+                    check(dev->copy_from_device(g16.data(), *dc16, 0, g16.size() * sizeof(float)).is_ok(), "m16 d2h");
+                    float md16 = 0.0f, mr16 = 1e-6f;
+                    bool tail_ok = true;
+                    for (uint32_t m = 0; m < M16; ++m) {
+                        for (uint32_t n = 0; n < N16; ++n) {
+                            const float r = si::vec_dot_quant_f32(dt, ha16.data() + static_cast<std::size_t>(m) * K16,
+                                                                  wb16.data() + static_cast<std::size_t>(n) * rb16, K16);
+                            md16 = std::max(md16, std::fabs(g16[static_cast<std::size_t>(m) * LDC16 + n] - r));
+                            mr16 = std::max(mr16, std::fabs(r));
+                        }
+                        for (uint32_t n = N16; n < LDC16; ++n) {
+                            if (g16[static_cast<std::size_t>(m) * LDC16 + n] != -7.25f) tail_ok = false;
+                        }
+                    }
+                    std::printf("  [hip:0    M16-WMMA %-5s] rel=%.6f ldc_guard=%d\n", si::dtype_name(dt), md16 / mr16, tail_ok ? 1 : 0);
+                    check(tail_ok && (md16 / mr16) < 0.005f, "HIP 16x64x32 WMMA + ldc parity");
+                }
+
+                // (5) HIP Br=64 F16-specialized k_attention_prefill_wmma<128, 1> parity vs cpu:0 (sq=96 crosses Br=64 boundary!)
+                if (si::Device* cpu_ref = reg.find_device("cpu:0"); cpu_ref != nullptr) {
+                    const uint32_t sq = 96u, NH = 8u, NKV = 2u, HD = 128u;
+                    const std::size_t kv_stride = si::kv_head_stride_bytes(si::KVDType::F16, HD);
+                    std::vector<float> qh(static_cast<std::size_t>(sq) * NH * HD);
+                    std::vector<float> kh(static_cast<std::size_t>(sq) * NKV * HD);
+                    std::vector<float> vh(static_cast<std::size_t>(sq) * NKV * HD);
+                    for (std::size_t i = 0; i < qh.size(); ++i) qh[i] = static_cast<float>(static_cast<int>((i * 13 + 7) % 21) - 10) * 0.04f;
+                    for (std::size_t i = 0; i < kh.size(); ++i) kh[i] = static_cast<float>(static_cast<int>((i * 17 + 3) % 19) - 9) * 0.03f;
+                    for (std::size_t i = 0; i < vh.size(); ++i) vh[i] = static_cast<float>(static_cast<int>((i * 23 + 5) % 17) - 8) * 0.03f;
+                    auto dq = *dev->allocate(qh.size() * sizeof(float));
+                    auto dks = *dev->allocate(kh.size() * sizeof(float)), dvs = *dev->allocate(vh.size() * sizeof(float));
+                    auto dkkv = *dev->allocate(static_cast<std::size_t>(sq) * NKV * kv_stride);
+                    auto dvkv = *dev->allocate(static_cast<std::size_t>(sq) * NKV * kv_stride);
+                    auto dob = *dev->allocate(qh.size() * sizeof(float));
+                    check(dev->copy_to_device(*dq, 0, qh.data(), qh.size() * sizeof(float)).is_ok(), "br64 q");
+                    check(dev->copy_to_device(*dks, 0, kh.data(), kh.size() * sizeof(float)).is_ok(), "br64 ks");
+                    check(dev->copy_to_device(*dvs, 0, vh.data(), vh.size() * sizeof(float)).is_ok(), "br64 vs");
+                    check(dev->op_kv_store(dev->default_stream(), *dks, *dvs, *dkkv, *dvkv,
+                                           {.seq_q = sq, .n_kv_heads = NKV, .head_dim = HD, .dst_pos_offset = 0u, .kv_dtype = si::KVDType::F16}).is_ok(), "br64 kvs");
+                    const si::AttentionParams ap{.seq_q = sq, .seq_kv = sq, .n_heads = NH, .n_kv_heads = NKV,
+                                                 .head_dim = HD, .pos_offset = 0u, .causal = true, .kv_dtype = si::KVDType::F16};
+                    check(dev->op_attention(dev->default_stream(), *dq, *dkkv, *dvkv, *dob, ap).is_ok(), "br64 attn");
+                    check(dev->synchronize().is_ok(), "br64 sync");
+                    std::vector<uint8_t> ke(dkkv->size_bytes()), ve(dvkv->size_bytes());
+                    std::vector<float> got(qh.size()), ref(qh.size());
+                    check(dev->copy_from_device(ke.data(), *dkkv, 0, ke.size()).is_ok(), "br64 ke");
+                    check(dev->copy_from_device(ve.data(), *dvkv, 0, ve.size()).is_ok(), "br64 ve");
+                    check(dev->copy_from_device(got.data(), *dob, 0, got.size() * sizeof(float)).is_ok(), "br64 out");
+                    auto cq = *cpu_ref->allocate(qh.size() * sizeof(float)), ck = *cpu_ref->allocate(ke.size()),
+                         cv = *cpu_ref->allocate(ve.size()), co = *cpu_ref->allocate(qh.size() * sizeof(float));
+                    check(cpu_ref->copy_to_device(*cq, 0, qh.data(), qh.size() * sizeof(float)).is_ok(), "br64 cq");
+                    check(cpu_ref->copy_to_device(*ck, 0, ke.data(), ke.size()).is_ok(), "br64 ck");
+                    check(cpu_ref->copy_to_device(*cv, 0, ve.data(), ve.size()).is_ok(), "br64 cv");
+                    check(cpu_ref->op_attention(cpu_ref->default_stream(), *cq, *ck, *cv, *co, ap).is_ok(), "br64 cpu");
+                    check(cpu_ref->copy_from_device(ref.data(), *co, 0, ref.size() * sizeof(float)).is_ok(), "br64 ref");
+                    float md = 0.0f;
+                    for (std::size_t i = 0; i < got.size(); ++i) md = std::max(md, std::fabs(got[i] - ref[i]));
+                    std::printf("  [hip:0    BR64-ATTN] sq=%u HD=%u F16 max_diff=%.6f\n", sq, HD, md);
+                    check(md < 0.002f, "HIP Br=64 F16 WMMA attention parity vs cpu:0");
+                }
             }
         }
     }
