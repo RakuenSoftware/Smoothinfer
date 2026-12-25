@@ -132,6 +132,9 @@ struct GemmParams {
     DType dtype = DType::F32;     // Activation & output dtype (F32)
     DType b_dtype = DType::F32;   // Weight matrix B dtype (F32/F16/BF16/Q8_0/Q4_0/Q4_K/Q6_K)
     bool reuse_a_preq = false;    // Caller guarantees A unchanged since preceding op_gemm on stream
+    uint32_t ldc = 0;             // Output C row stride in floats (0 => N) for zero-copy N-split
+    uint32_t c_col_offset = 0;    // Output C column offset in floats for N-split slice
+    uint32_t max_threads = 0;     // Optional CPU thread cap (0 => default) for APU wattage-aware co-execution
 };
 
 // Out[t, d] = Table[token_ids[t], d] * scale

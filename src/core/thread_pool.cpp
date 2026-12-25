@@ -99,8 +99,15 @@ ThreadPool::~ThreadPool() {
 
 void ThreadPool::parallel_for(std::size_t count,
                               const std::function<void(std::size_t, std::size_t)>& fn) {
+    parallel_for_capped(count, 0u, fn);
+}
+
+void ThreadPool::parallel_for_capped(std::size_t count, uint32_t max_threads,
+                                     const std::function<void(std::size_t, std::size_t)>& fn) {
     if (count == 0) return;
-    const std::size_t participants = num_threads_;
+    const std::size_t participants = (max_threads > 0u && max_threads < num_threads_)
+                                         ? static_cast<std::size_t>(max_threads)
+                                         : num_threads_;
     if (participants <= 1 || count == 1) {
         fn(0, count);
         return;
@@ -109,6 +116,7 @@ void ThreadPool::parallel_for(std::size_t count,
     std::lock_guard<std::mutex> call_lock(call_mutex_);
     current_count_ = count;
     current_static_ = false;
+    active_worker_cap_ = participants - 1u;
     // Dynamic work-stealing tile size: ~4 tiles per participating core balances
     // memory/compute latency without excessive atomic fetch_add contention.
     current_tile_ = std::max<std::size_t>(1u, count / (participants * 4u));
@@ -154,6 +162,7 @@ void ThreadPool::parallel_for_static(std::size_t count,
     std::lock_guard<std::mutex> call_lock(call_mutex_);
     current_count_ = count;
     current_static_ = true;
+    active_worker_cap_ = workers_.size();
     current_fn_ = &fn;
     remaining_.store(static_cast<uint32_t>(workers_.size()), std::memory_order_release);
     generation_.fetch_add(1u, std::memory_order_seq_cst);
@@ -219,7 +228,7 @@ void ThreadPool::worker_loop(std::size_t worker_idx) {
                 const std::size_t begin = (count * worker_idx) / num_threads_;
                 const std::size_t end   = (count * (worker_idx + 1u)) / num_threads_;
                 if (begin < end) (*fn)(begin, end);
-            } else {
+            } else if (worker_idx <= active_worker_cap_) {
                 while (true) {
                     const std::size_t begin = next_item_.fetch_add(tile, std::memory_order_relaxed);
                     if (begin >= count) break;

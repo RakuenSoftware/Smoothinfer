@@ -28,6 +28,7 @@ layout(push_constant) uniform Push {
     uint b_dtype;
     float alpha;
     float beta;
+    uint ldc;
 } pc;
 
 uint pack_h2(f16vec2 h) {
@@ -101,8 +102,9 @@ void get_scale_min_k4_words(uint u, uint w0, uint w1, uint w2, out uint sc, out 
 void store_tile(coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> mC,
                 uint m_base, uint n_base, uint sg, uint lane) {
     if (m_base >= pc.M || n_base >= pc.N) return;
+    uint out_stride = (pc.ldc > 0u) ? pc.ldc : pc.N;
     if (m_base + 16u <= pc.M && n_base + 16u <= pc.N && pc.beta == 0.0 && pc.alpha == 1.0) {
-        coopMatStore(mC, C, m_base * pc.N + n_base, pc.N, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatStore(mC, C, m_base * out_stride + n_base, out_stride, gl_CooperativeMatrixLayoutRowMajor);
         return;
     }
     uint c_off = sg * 256u;
@@ -116,7 +118,7 @@ void store_tile(coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator
         uint gn = n_base + c;
         if (gm < pc.M && gn < pc.N) {
             float v = pc.alpha * sC[c_off + idx];
-            uint out_idx = gm * pc.N + gn;
+            uint out_idx = gm * out_stride + gn;
             C[out_idx] = (pc.beta == 0.0) ? v : fma(pc.beta, C[out_idx], v);
         }
     }
