@@ -11,6 +11,8 @@
 #include "arch/transformer.h"
 #include "model/chat_template.h"
 #include "runtime/sampler.h"
+#include "core/thread_pool.h"
+#include <atomic>
 #include "model/model_config.h"
 #include "plan/planner.h"
 #include "runtime/gdn.h"
@@ -636,8 +638,36 @@ void test_exact_speculative_rejection_sampling() {
     std::printf("[PASS] Exact lossless speculative rejection sampling distribution & greedy parity\n");
 }
 
+
+static void test_thread_pool_active_spin_dekker() {
+    si::ThreadPool pool(8);
+    constexpr std::size_t kN = 1024;
+    for (int iter = 0; iter < 500; ++iter) {
+        if (iter % 25 == 0) pool.set_active_spin((iter / 25) % 2 == 0);
+        std::atomic<std::size_t> sum{0};
+        if (iter % 2 == 0) {
+            pool.parallel_for_static(kN, [&](std::size_t b, std::size_t e) {
+                std::size_t local = 0;
+                for (std::size_t i = b; i < e; ++i) local += i;
+                sum.fetch_add(local, std::memory_order_relaxed);
+            });
+        } else {
+            pool.parallel_for(kN, [&](std::size_t b, std::size_t e) {
+                std::size_t local = 0;
+                for (std::size_t i = b; i < e; ++i) local += i;
+                sum.fetch_add(local, std::memory_order_relaxed);
+            });
+        }
+        CHECK(sum.load(std::memory_order_relaxed) == (kN * (kN - 1)) / 2,
+              "ThreadPool Dekker spin/sleep transition must compute exact sum without lost wakeups");
+    }
+    pool.set_active_spin(false);
+    std::printf("[PASS] ThreadPool Dekker active-spin & zero-lost-wakeup stress test\n");
+}
+
 int main() {
     test_ggml_mxfp4_layout_and_simd();
+    test_thread_pool_active_spin_dekker();
     test_exact_speculative_rejection_sampling();
     test_nemochonk_chat_template_slot2();
     test_nemochonk_e2e_and_parity();

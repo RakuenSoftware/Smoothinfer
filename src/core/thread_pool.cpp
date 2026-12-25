@@ -116,9 +116,11 @@ void ThreadPool::parallel_for(std::size_t count,
     current_fn_ = &fn;
     remaining_.store(static_cast<uint32_t>(workers_.size()), std::memory_order_release);
 
-    // Lock-free event wake via C++20 atomic::notify_all (Linux futex, zero busy-spin).
-    generation_.fetch_add(1u, std::memory_order_acq_rel);
-    generation_.notify_all();
+    // Dekker seq_cst wake: only invoke futex_wake if any worker actually entered wait.
+    generation_.fetch_add(1u, std::memory_order_seq_cst);
+    if (sleeping_workers_.load(std::memory_order_seq_cst) > 0u) {
+        generation_.notify_all();
+    }
 
     // Calling thread steals tiles alongside workers until all items are claimed.
     while (true) {
@@ -128,11 +130,16 @@ void ThreadPool::parallel_for(std::size_t count,
         fn(begin, end);
     }
 
-    // Event-driven join: if workers already finished, zero syscalls; otherwise futex-wait (0W).
+    // Event-driven join with Dekker seq_cst guard to skip remaining_.notify_one() when spinning.
     uint32_t rem = remaining_.load(std::memory_order_acquire);
-    while (rem != 0u) {
-        remaining_.wait(rem, std::memory_order_acquire);
-        rem = remaining_.load(std::memory_order_acquire);
+    if (rem != 0u) {
+        caller_waiting_.store(true, std::memory_order_seq_cst);
+        rem = remaining_.load(std::memory_order_seq_cst);
+        while (rem != 0u) {
+            remaining_.wait(rem, std::memory_order_acquire);
+            rem = remaining_.load(std::memory_order_acquire);
+        }
+        caller_waiting_.store(false, std::memory_order_relaxed);
     }
     current_fn_ = nullptr;
 }
@@ -149,8 +156,10 @@ void ThreadPool::parallel_for_static(std::size_t count,
     current_static_ = true;
     current_fn_ = &fn;
     remaining_.store(static_cast<uint32_t>(workers_.size()), std::memory_order_release);
-    generation_.fetch_add(1u, std::memory_order_acq_rel);
-    generation_.notify_all();
+    generation_.fetch_add(1u, std::memory_order_seq_cst);
+    if (sleeping_workers_.load(std::memory_order_seq_cst) > 0u) {
+        generation_.notify_all();
+    }
 
     // Thread 0 owns chunk 0.
     const std::size_t b0 = 0;
@@ -159,14 +168,19 @@ void ThreadPool::parallel_for_static(std::size_t count,
 
     uint32_t rem = remaining_.load(std::memory_order_acquire);
     if (rem != 0u && active_spin_.load(std::memory_order_relaxed)) {
-        for (uint32_t sp = 0u; sp < 16384u && rem != 0u; ++sp) {
+        for (uint32_t sp = 0u; sp < 65536u && rem != 0u; ++sp) {
             thread_pool_pause();
             rem = remaining_.load(std::memory_order_acquire);
         }
     }
-    while (rem != 0u) {
-        remaining_.wait(rem, std::memory_order_acquire);
-        rem = remaining_.load(std::memory_order_acquire);
+    if (rem != 0u) {
+        caller_waiting_.store(true, std::memory_order_seq_cst);
+        rem = remaining_.load(std::memory_order_seq_cst);
+        while (rem != 0u) {
+            remaining_.wait(rem, std::memory_order_acquire);
+            rem = remaining_.load(std::memory_order_acquire);
+        }
+        caller_waiting_.store(false, std::memory_order_relaxed);
     }
     current_fn_ = nullptr;
 }
@@ -176,17 +190,23 @@ void ThreadPool::worker_loop(std::size_t worker_idx) {
     while (true) {
         uint32_t cur_gen = generation_.load(std::memory_order_acquire);
         if (cur_gen == seen_gen && active_spin_.load(std::memory_order_relaxed)) {
-            // Bounded ~1-2ms spin window while GPU-driven CPU tail is active across MoE layers,
-            // eliminating 50-100 us Linux futex wake latency per layer while never hanging if idle.
-            for (uint32_t sp = 0u; sp < 131072u; ++sp) {
+            // Bounded ~8-10ms spin window while GPU-driven CPU tail is active across MoE layers
+            // (covers ~2.3ms MTP draft + consecutive VRAM-hit streaks so workers never fall back
+            // into Linux futex sleep mid-decode, yet immediately drop to 0% CPU when cleared).
+            for (uint32_t sp = 0u; sp < 524288u; ++sp) {
                 thread_pool_pause();
                 cur_gen = generation_.load(std::memory_order_acquire);
                 if (cur_gen != seen_gen || !active_spin_.load(std::memory_order_relaxed)) break;
             }
         }
         if (cur_gen == seen_gen) {
-            generation_.wait(seen_gen, std::memory_order_acquire);
-            cur_gen = generation_.load(std::memory_order_acquire);
+            sleeping_workers_.fetch_add(1u, std::memory_order_seq_cst);
+            cur_gen = generation_.load(std::memory_order_seq_cst);
+            if (cur_gen == seen_gen) {
+                generation_.wait(seen_gen, std::memory_order_acquire);
+                cur_gen = generation_.load(std::memory_order_acquire);
+            }
+            sleeping_workers_.fetch_sub(1u, std::memory_order_relaxed);
         }
         if (stop_.load(std::memory_order_acquire)) return;
         seen_gen = cur_gen;
@@ -208,8 +228,10 @@ void ThreadPool::worker_loop(std::size_t worker_idx) {
                 }
             }
         }
-        if (remaining_.fetch_sub(1u, std::memory_order_acq_rel) == 1u) {
-            remaining_.notify_one();
+        if (remaining_.fetch_sub(1u, std::memory_order_seq_cst) == 1u) {
+            if (caller_waiting_.load(std::memory_order_seq_cst)) {
+                remaining_.notify_one();
+            }
         }
     }
 }

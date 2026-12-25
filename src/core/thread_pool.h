@@ -45,6 +45,8 @@ private:
     alignas(64) std::atomic<std::size_t> next_item_{0};
     alignas(64) std::atomic<bool> stop_{false};
     alignas(64) std::atomic<bool> active_spin_{false};
+    alignas(64) std::atomic<uint32_t> sleeping_workers_{0};
+    alignas(64) std::atomic<bool> caller_waiting_{false};
 
     std::size_t current_count_ = 0;
     std::size_t current_tile_ = 1;

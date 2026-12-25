@@ -317,6 +317,168 @@ __global__ void k_attention_quant(const float* __restrict__ Q, const uint32_t* _
     }
 }
 
+// 2a. Specialized Single-Wave32 F16 Split-K FlashDecoding (head_dim == 128 or 256):
+// Zero LDS, zero __syncthreads(), 100% coalesced uint4/uint2 loads (16B/8B per lane),
+// and V-fetch overlapped behind warp-shuffle dot-product + expf softmax!
+__device__ __forceinline__ float attn_warp32_sum(float v) {
+#if defined(__HIPCC__)
+    #pragma unroll
+    for (int sh = 16; sh > 0; sh >>= 1) v += __shfl_xor(v, sh, 32);
+#else
+    #pragma unroll
+    for (int sh = 16; sh > 0; sh >>= 1) v += __shfl_xor_sync(0xffffffffu, v, sh, 32);
+#endif
+    return v;
+}
+
+template <uint32_t HEAD_DIM>
+__global__ void __launch_bounds__(32)
+k_attention_splitk_f16(const float* __restrict__ Q, const uint32_t* __restrict__ K,
+                       const uint32_t* __restrict__ V, float* __restrict__ PartialO,
+                       float* __restrict__ PartialML,
+                       uint32_t min_kv, uint32_t max_kv, uint32_t n_heads,
+                       uint32_t n_kv_heads, uint32_t num_splits,
+                       float scale, float logit_softcap,
+                       uint32_t sliding_window = 0u,
+                       const uint32_t* __restrict__ d_pos = nullptr,
+                       uint32_t seq_kv_cap = 0u,
+                       uint32_t causal_flag = 1u,
+                       float* __restrict__ DirectOut = nullptr) {
+    const uint32_t h  = blockIdx.x;
+    const uint32_t sp = blockIdx.y;
+    const uint32_t t  = blockIdx.z;
+    if (h >= n_heads || sp >= num_splits) return;
+
+    if (d_pos != nullptr) {
+        max_kv = (*d_pos) + 1u + t;
+        min_kv = (sliding_window > 0u && max_kv > sliding_window) ? (max_kv - sliding_window) : 0u;
+    } else if (t > 0u && causal_flag != 0u) {
+        max_kv += t;
+        if (seq_kv_cap > 0u && max_kv > seq_kv_cap) max_kv = seq_kv_cap;
+        min_kv = (sliding_window > 0u && max_kv > sliding_window) ? (max_kv - sliding_window) : 0u;
+    }
+
+    const uint32_t tid = threadIdx.x; // 0..31 (single wave32)
+    const uint32_t span = (max_kv > min_kv) ? (max_kv - min_kv) : 0u;
+    const uint32_t eff_splits = (span <= 16u) ? 1u : min(num_splits, (span + 15u) >> 4u);
+    const uint32_t slot = (t * n_heads + h) * num_splits + sp;
+    if (sp >= eff_splits) {
+        if (tid == 0u) {
+            PartialML[slot * 2u + 0u] = -3.402823466e+38f;
+            PartialML[slot * 2u + 1u] = 0.0f;
+        }
+        return;
+    }
+
+    const uint32_t kv_h = h / (n_heads / n_kv_heads);
+    const uint32_t chunk = (span + eff_splits - 1u) / eff_splits;
+    const uint32_t k_start = min_kv + sp * chunk;
+    const uint32_t k_end = min(max_kv, k_start + chunk);
+
+    const __half* Kh = reinterpret_cast<const __half*>(K);
+    const __half* Vh = reinterpret_cast<const __half*>(V);
+    float m_run = -3.402823466e+38f;
+    float l_run = 0.0f;
+
+    if constexpr (HEAD_DIM == 256u) {
+        const float* q_ptr = Q + static_cast<std::size_t>(t * n_heads + h) * 256u + (tid << 3u);
+        const float4 qa = reinterpret_cast<const float4*>(q_ptr)[0];
+        const float4 qb = reinterpret_cast<const float4*>(q_ptr)[1];
+        float4 oa = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        float4 ob = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+
+        for (uint32_t tk = k_start; tk < k_end; ++tk) {
+            const std::size_t kv_off = static_cast<std::size_t>(tk * n_kv_heads + kv_h) * 256u + (tid << 3u);
+            const uint4 kw = *reinterpret_cast<const uint4*>(Kh + kv_off);
+            const uint4 vw = *reinterpret_cast<const uint4*>(Vh + kv_off);
+            const float2 k0 = __half22float2(*reinterpret_cast<const __half2*>(&kw.x));
+            const float2 k1 = __half22float2(*reinterpret_cast<const __half2*>(&kw.y));
+            const float2 k2 = __half22float2(*reinterpret_cast<const __half2*>(&kw.z));
+            const float2 k3 = __half22float2(*reinterpret_cast<const __half2*>(&kw.w));
+            float dot = fmaf(qa.x, k0.x, fmaf(qa.y, k0.y, fmaf(qa.z, k1.x, qa.w * k1.y)));
+            dot = fmaf(qb.x, k2.x, fmaf(qb.y, k2.y, fmaf(qb.z, k3.x, fmaf(qb.w, k3.y, dot))));
+            dot = attn_warp32_sum(dot);
+            float score = dot * scale;
+            if (logit_softcap > 0.0f) score = logit_softcap * tanhf(score / logit_softcap);
+            const float m_new = fmaxf(m_run, score);
+            const float alpha = __expf(m_run - m_new);
+            const float p = __expf(score - m_new);
+            l_run = fmaf(l_run, alpha, p);
+            const float2 v0 = __half22float2(*reinterpret_cast<const __half2*>(&vw.x));
+            const float2 v1 = __half22float2(*reinterpret_cast<const __half2*>(&vw.y));
+            const float2 v2 = __half22float2(*reinterpret_cast<const __half2*>(&vw.z));
+            const float2 v3 = __half22float2(*reinterpret_cast<const __half2*>(&vw.w));
+            oa.x = fmaf(oa.x, alpha, p * v0.x); oa.y = fmaf(oa.y, alpha, p * v0.y);
+            oa.z = fmaf(oa.z, alpha, p * v1.x); oa.w = fmaf(oa.w, alpha, p * v1.y);
+            ob.x = fmaf(ob.x, alpha, p * v2.x); ob.y = fmaf(ob.y, alpha, p * v2.y);
+            ob.z = fmaf(ob.z, alpha, p * v3.x); ob.w = fmaf(ob.w, alpha, p * v3.y);
+            m_run = m_new;
+        }
+
+        if (eff_splits == 1u && DirectOut != nullptr) {
+            const float inv_l = (l_run > 0.0f) ? __frcp_rn(l_run) : 0.0f;
+            float* o_ptr = DirectOut + static_cast<std::size_t>(t * n_heads + h) * 256u + (tid << 3u);
+            reinterpret_cast<float4*>(o_ptr)[0] = make_float4(oa.x * inv_l, oa.y * inv_l, oa.z * inv_l, oa.w * inv_l);
+            reinterpret_cast<float4*>(o_ptr)[1] = make_float4(ob.x * inv_l, ob.y * inv_l, ob.z * inv_l, ob.w * inv_l);
+            if (tid == 0u) {
+                PartialML[slot * 2u + 0u] = m_run;
+                PartialML[slot * 2u + 1u] = -1.0f;
+            }
+            return;
+        }
+        if (tid == 0u) {
+            PartialML[slot * 2u + 0u] = m_run;
+            PartialML[slot * 2u + 1u] = l_run;
+        }
+        float* po_ptr = PartialO + static_cast<std::size_t>(slot) * 256u + (tid << 3u);
+        reinterpret_cast<float4*>(po_ptr)[0] = oa;
+        reinterpret_cast<float4*>(po_ptr)[1] = ob;
+    } else {
+        // HEAD_DIM == 128u (4 halfs = uint2 = 8 bytes per lane)
+        const float* q_ptr = Q + static_cast<std::size_t>(t * n_heads + h) * 128u + (tid << 2u);
+        const float4 qa = *reinterpret_cast<const float4*>(q_ptr);
+        float4 oa = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+
+        for (uint32_t tk = k_start; tk < k_end; ++tk) {
+            const std::size_t kv_off = static_cast<std::size_t>(tk * n_kv_heads + kv_h) * 128u + (tid << 2u);
+            const uint2 kw = *reinterpret_cast<const uint2*>(Kh + kv_off);
+            const uint2 vw = *reinterpret_cast<const uint2*>(Vh + kv_off);
+            const float2 k0 = __half22float2(*reinterpret_cast<const __half2*>(&kw.x));
+            const float2 k1 = __half22float2(*reinterpret_cast<const __half2*>(&kw.y));
+            float dot = fmaf(qa.x, k0.x, fmaf(qa.y, k0.y, fmaf(qa.z, k1.x, qa.w * k1.y)));
+            dot = attn_warp32_sum(dot);
+            float score = dot * scale;
+            if (logit_softcap > 0.0f) score = logit_softcap * tanhf(score / logit_softcap);
+            const float m_new = fmaxf(m_run, score);
+            const float alpha = __expf(m_run - m_new);
+            const float p = __expf(score - m_new);
+            l_run = fmaf(l_run, alpha, p);
+            const float2 v0 = __half22float2(*reinterpret_cast<const __half2*>(&vw.x));
+            const float2 v1 = __half22float2(*reinterpret_cast<const __half2*>(&vw.y));
+            oa.x = fmaf(oa.x, alpha, p * v0.x); oa.y = fmaf(oa.y, alpha, p * v0.y);
+            oa.z = fmaf(oa.z, alpha, p * v1.x); oa.w = fmaf(oa.w, alpha, p * v1.y);
+            m_run = m_new;
+        }
+
+        if (eff_splits == 1u && DirectOut != nullptr) {
+            const float inv_l = (l_run > 0.0f) ? __frcp_rn(l_run) : 0.0f;
+            float* o_ptr = DirectOut + static_cast<std::size_t>(t * n_heads + h) * 128u + (tid << 2u);
+            *reinterpret_cast<float4*>(o_ptr) = make_float4(oa.x * inv_l, oa.y * inv_l, oa.z * inv_l, oa.w * inv_l);
+            if (tid == 0u) {
+                PartialML[slot * 2u + 0u] = m_run;
+                PartialML[slot * 2u + 1u] = -1.0f;
+            }
+            return;
+        }
+        if (tid == 0u) {
+            PartialML[slot * 2u + 0u] = m_run;
+            PartialML[slot * 2u + 1u] = l_run;
+        }
+        float* po_ptr = PartialO + static_cast<std::size_t>(slot) * 128u + (tid << 2u);
+        *reinterpret_cast<float4*>(po_ptr) = oa;
+    }
+}
+
 // 2. Split-K FlashDecoding Stage 1 (seq_q == 1): grid = (n_heads, num_splits)
 __global__ void k_attention_splitk(const float* __restrict__ Q, const uint32_t* __restrict__ K,
                                    const uint32_t* __restrict__ V, float* __restrict__ PartialO,

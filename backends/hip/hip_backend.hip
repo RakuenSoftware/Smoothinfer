@@ -2444,18 +2444,44 @@ public:
             const uint32_t span = (span_max > min_kv) ? (span_max - min_kv) : 0u;
             if (capturing_graph_ || span >= 1u) {
                 const uint32_t num_splits = capturing_graph_ ? 16u : std::max<uint32_t>(1u, std::min<uint32_t>(16u, (span + 15u) / 16u));
-                hipLaunchKernelGGL(si::gpu::k_attention_splitk,
-                                   dim3(p.n_heads, num_splits, p.seq_q), dim3(64u), 0, stream_->handle(),
-                                   static_cast<const float*>(q.native_handle()),
-                                   static_cast<const uint32_t*>(k.native_handle()),
-                                   static_cast<const uint32_t*>(v.native_handle()),
-                                   static_cast<float*>(splitk_po_->native_handle()),
-                                   static_cast<float*>(splitk_ml_->native_handle()),
-                                   min_kv, max_kv, p.n_heads, p.n_kv_heads, p.head_dim, num_splits,
-                                   scale, p.logit_softcap, kv_dt, p.sliding_window,
-                                   capturing_graph_ ? d_pos_ : nullptr,
-                                   p.seq_kv, p.causal ? 1u : 0u,
-                                   static_cast<float*>(out.native_handle()));
+                if (kv_dt == 1u && p.head_dim == 256u) {
+                    si::gpu::k_attention_splitk_f16<256u><<<dim3(p.n_heads, num_splits, p.seq_q), dim3(32u), 0, stream_->handle()>>>(
+                        static_cast<const float*>(q.native_handle()),
+                        static_cast<const uint32_t*>(k.native_handle()),
+                        static_cast<const uint32_t*>(v.native_handle()),
+                        static_cast<float*>(splitk_po_->native_handle()),
+                        static_cast<float*>(splitk_ml_->native_handle()),
+                        min_kv, max_kv, p.n_heads, p.n_kv_heads, num_splits,
+                        scale, p.logit_softcap, p.sliding_window,
+                        capturing_graph_ ? d_pos_ : nullptr,
+                        p.seq_kv, p.causal ? 1u : 0u,
+                        static_cast<float*>(out.native_handle()));
+                } else if (kv_dt == 1u && p.head_dim == 128u) {
+                    si::gpu::k_attention_splitk_f16<128u><<<dim3(p.n_heads, num_splits, p.seq_q), dim3(32u), 0, stream_->handle()>>>(
+                        static_cast<const float*>(q.native_handle()),
+                        static_cast<const uint32_t*>(k.native_handle()),
+                        static_cast<const uint32_t*>(v.native_handle()),
+                        static_cast<float*>(splitk_po_->native_handle()),
+                        static_cast<float*>(splitk_ml_->native_handle()),
+                        min_kv, max_kv, p.n_heads, p.n_kv_heads, num_splits,
+                        scale, p.logit_softcap, p.sliding_window,
+                        capturing_graph_ ? d_pos_ : nullptr,
+                        p.seq_kv, p.causal ? 1u : 0u,
+                        static_cast<float*>(out.native_handle()));
+                } else {
+                    hipLaunchKernelGGL(si::gpu::k_attention_splitk,
+                                       dim3(p.n_heads, num_splits, p.seq_q), dim3(64u), 0, stream_->handle(),
+                                       static_cast<const float*>(q.native_handle()),
+                                       static_cast<const uint32_t*>(k.native_handle()),
+                                       static_cast<const uint32_t*>(v.native_handle()),
+                                       static_cast<float*>(splitk_po_->native_handle()),
+                                       static_cast<float*>(splitk_ml_->native_handle()),
+                                       min_kv, max_kv, p.n_heads, p.n_kv_heads, p.head_dim, num_splits,
+                                       scale, p.logit_softcap, kv_dt, p.sliding_window,
+                                       capturing_graph_ ? d_pos_ : nullptr,
+                                       p.seq_kv, p.causal ? 1u : 0u,
+                                       static_cast<float*>(out.native_handle()));
+                }
                 Status st = check_launch();
                 if (!st) return st;
                 hipLaunchKernelGGL(si::gpu::k_attention_reduce,
@@ -2776,16 +2802,10 @@ public:
         if (p.hc_count == 4u && p.low_rank == 256u) {
             if (p.tokens >= 2u && p.tokens <= 6u && (p.hidden_dim & 31u) == 0u) {
                 RadGgmlQ8_1* x_q8_out = n_q8; // q8_act_ already sized for hc_count*hidden_dim >= hidden_dim and k_hc_down finished!
-                auto launch_hcup = [&]<uint32_t MF>() {
-                    si::gpu::k_hc_up_mix_q8_0_msmall_hc4_lr256_fast<MF><<<dim3(p.hidden_dim >> 5u), dim3(1024u), 0, stream_->handle()>>>(
-                        lo_ptr, n_ptr, static_cast<const uint8_t*>(w_up.native_handle()),
-                        static_cast<float*>(x_out.native_handle()), x_q8_out, p.hidden_dim);
-                };
-                if (p.tokens == 2u) launch_hcup.template operator()<2u>();
-                else if (p.tokens == 3u) launch_hcup.template operator()<3u>();
-                else if (p.tokens == 4u) launch_hcup.template operator()<4u>();
-                else if (p.tokens == 5u) launch_hcup.template operator()<5u>();
-                else launch_hcup.template operator()<6u>();
+                hipLaunchKernelGGL(si::gpu::k_hc_up_mix_q8_0_msmall_hc4_lr256_fast,
+                                   dim3(p.tokens, p.hidden_dim >> 5u), dim3(256u), 0, stream_->handle(),
+                                   lo_ptr, n_ptr, static_cast<const uint8_t*>(w_up.native_handle()),
+                                   static_cast<float*>(x_out.native_handle()), x_q8_out, p.hidden_dim);
                 last_preq_a_    = x_out.native_handle();
                 last_preq_m_    = p.tokens;
                 last_preq_k_    = p.hidden_dim;
