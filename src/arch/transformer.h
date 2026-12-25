@@ -37,6 +37,10 @@ struct WeightBuf {
     Device* npu_device = nullptr;
     BufferPtr npu_buf;
     std::string lora_target;  // Canonical LoRA target name (e.g. "layers.0.q_proj")
+    // Optional compact WB-cached host tail copy of rows [co_tail_row_start .. rows) so
+    // NPU/CPU run concurrent N-split while 100% of GPU weights stay in full-speed DeviceLocal!
+    std::vector<uint8_t> co_tail_host = {};
+    uint32_t co_tail_row_start = 0;
 };
 
 struct ExecStats {
@@ -616,6 +620,7 @@ private:
     };
     DeviceScratch& scratch_for(Device& dev) { return scratch_[&dev]; }
     StatusOr<BufferPtr> ensure_scratch(Device& dev, BufferPtr& slot, std::size_t bytes);
+    StatusOr<BufferPtr> ensure_scratch_shared(Device& dev, BufferPtr& slot, std::size_t bytes);
 
     ModelConfig cfg_{};
     PlacementPlan plan_{};
