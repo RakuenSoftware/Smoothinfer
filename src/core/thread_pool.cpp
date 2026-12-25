@@ -1,17 +1,27 @@
 #include "core/thread_pool.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <set>
 #include <string>
 #include <utility>
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__)
+#include <immintrin.h>
+#endif
 
 namespace si {
 
 std::size_t ThreadPool::physical_core_count() noexcept {
     if (const char* env = std::getenv("SI_CPU_THREADS"); env && env[0]) {
+        const long val = std::strtol(env, nullptr, 10);
+        if (val > 0 && val <= 1024) {
+            return static_cast<std::size_t>(val);
+        }
+    }
+    if (const char* env = std::getenv("SMOOTHINFER_CPU_THREADS"); env && env[0]) {
         const long val = std::strtol(env, nullptr, 10);
         if (val > 0 && val <= 1024) {
             return static_cast<std::size_t>(val);
@@ -27,7 +37,7 @@ std::size_t ThreadPool::physical_core_count() noexcept {
         for (const auto& entry : fs::directory_iterator(cpu_root, ec)) {
             const std::string name = entry.path().filename().string();
             if (name.size() <= 3 || name.compare(0, 3, "cpu") != 0 ||
-                name[3] < '0' || name[3] > '9') {
+                !std::isdigit(static_cast<unsigned char>(name[3]))) {
                 continue;
             }
             const fs::path topo = entry.path() / "topology";
@@ -35,7 +45,8 @@ std::size_t ThreadPool::physical_core_count() noexcept {
             std::ifstream f_core(topo / "core_id");
             int pkg = 0;
             int core = -1;
-            if ((f_pkg >> pkg) && (f_core >> core) && core >= 0) {
+            if ((f_core >> core) && core >= 0) {
+                (void)(f_pkg >> pkg);
                 unique_cores.emplace(pkg, core);
             }
         }
@@ -55,13 +66,26 @@ ThreadPool::ThreadPool(std::size_t num_threads) {
     } else {
         num_threads_ = num_threads;
     }
-
     if (num_threads_ > 1) {
         workers_.reserve(num_threads_ - 1);
         for (std::size_t i = 1; i < num_threads_; ++i) {
             workers_.emplace_back([this, i] { worker_loop(i); });
         }
     }
+}
+
+static inline void thread_pool_pause() noexcept {
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__)
+    _mm_pause();
+#elif defined(__aarch64__)
+    __asm__ __volatile__("yield");
+#endif
+}
+
+void ThreadPool::set_active_spin(bool on) noexcept {
+    // Opt-in bounded active-spin used ONLY by discrete-GPU CPU-tail pools during active
+    // decode steps (cleared immediately on step end so idle CPU usage stays 0%).
+    active_spin_.store(on, std::memory_order_release);
 }
 
 ThreadPool::~ThreadPool() {
@@ -75,20 +99,24 @@ ThreadPool::~ThreadPool() {
 
 void ThreadPool::parallel_for(std::size_t count,
                               const std::function<void(std::size_t, std::size_t)>& fn) {
-    if (count == 0) return;
-    if (num_threads_ <= 1 || count == 1) {
-        fn(0, count);
-        return;
-    }
+    parallel_for_capped(count, 0u, fn);
+}
 
-    const std::size_t participants = std::min(num_threads_, count);
-    if (participants <= 1) {
+void ThreadPool::parallel_for_capped(std::size_t count, uint32_t max_threads,
+                                     const std::function<void(std::size_t, std::size_t)>& fn) {
+    if (count == 0) return;
+    const std::size_t participants = (max_threads > 0u && max_threads < num_threads_)
+                                         ? static_cast<std::size_t>(max_threads)
+                                         : num_threads_;
+    if (participants <= 1 || count == 1) {
         fn(0, count);
         return;
     }
 
     std::lock_guard<std::mutex> call_lock(call_mutex_);
     current_count_ = count;
+    current_static_ = false;
+    active_worker_cap_ = participants - 1u;
     // Dynamic work-stealing tile size: ~4 tiles per participating core balances
     // memory/compute latency without excessive atomic fetch_add contention.
     current_tile_ = std::max<std::size_t>(1u, count / (participants * 4u));
@@ -96,33 +124,99 @@ void ThreadPool::parallel_for(std::size_t count,
     current_fn_ = &fn;
     remaining_.store(static_cast<uint32_t>(workers_.size()), std::memory_order_release);
 
-    // Lock-free event wake via C++20 atomic::notify_all (Linux futex, zero busy-spin).
-    generation_.fetch_add(1u, std::memory_order_acq_rel);
-    generation_.notify_all();
+    // Dekker seq_cst wake: only invoke futex_wake if any worker actually entered wait.
+    generation_.fetch_add(1u, std::memory_order_seq_cst);
+    if (sleeping_workers_.load(std::memory_order_seq_cst) > 0u) {
+        generation_.notify_all();
+    }
 
     // Calling thread steals tiles alongside workers until all items are claimed.
-    const std::size_t tile = current_tile_;
     while (true) {
-        const std::size_t begin = next_item_.fetch_add(tile, std::memory_order_relaxed);
+        const std::size_t begin = next_item_.fetch_add(current_tile_, std::memory_order_relaxed);
         if (begin >= count) break;
-        const std::size_t end = std::min(count, begin + tile);
+        const std::size_t end = std::min(count, begin + current_tile_);
         fn(begin, end);
     }
 
-    // Event-driven join: if workers already finished, zero syscalls; otherwise futex-wait (0W).
+    // Event-driven join with Dekker seq_cst guard to skip remaining_.notify_one() when spinning.
     uint32_t rem = remaining_.load(std::memory_order_acquire);
-    while (rem != 0u) {
-        remaining_.wait(rem, std::memory_order_acquire);
-        rem = remaining_.load(std::memory_order_acquire);
+    if (rem != 0u) {
+        caller_waiting_.store(true, std::memory_order_seq_cst);
+        rem = remaining_.load(std::memory_order_seq_cst);
+        while (rem != 0u) {
+            remaining_.wait(rem, std::memory_order_acquire);
+            rem = remaining_.load(std::memory_order_acquire);
+        }
+        caller_waiting_.store(false, std::memory_order_relaxed);
     }
     current_fn_ = nullptr;
 }
 
-void ThreadPool::worker_loop(std::size_t /*worker_idx*/) {
-    uint32_t seen_gen = 0;
+void ThreadPool::parallel_for_static(std::size_t count,
+                                     const std::function<void(std::size_t, std::size_t)>& fn) {
+    if (count == 0) return;
+    if (num_threads_ <= 1 || count == 1) {
+        fn(0, count);
+        return;
+    }
+    std::lock_guard<std::mutex> call_lock(call_mutex_);
+    current_count_ = count;
+    current_static_ = true;
+    active_worker_cap_ = workers_.size();
+    current_fn_ = &fn;
+    remaining_.store(static_cast<uint32_t>(workers_.size()), std::memory_order_release);
+    generation_.fetch_add(1u, std::memory_order_seq_cst);
+    if (sleeping_workers_.load(std::memory_order_seq_cst) > 0u) {
+        generation_.notify_all();
+    }
+
+    // Thread 0 owns chunk 0.
+    const std::size_t b0 = 0;
+    const std::size_t e0 = count / num_threads_;
+    if (b0 < e0) fn(b0, e0);
+
+    uint32_t rem = remaining_.load(std::memory_order_acquire);
+    if (rem != 0u && active_spin_.load(std::memory_order_relaxed)) {
+        for (uint32_t sp = 0u; sp < 65536u && rem != 0u; ++sp) {
+            thread_pool_pause();
+            rem = remaining_.load(std::memory_order_acquire);
+        }
+    }
+    if (rem != 0u) {
+        caller_waiting_.store(true, std::memory_order_seq_cst);
+        rem = remaining_.load(std::memory_order_seq_cst);
+        while (rem != 0u) {
+            remaining_.wait(rem, std::memory_order_acquire);
+            rem = remaining_.load(std::memory_order_acquire);
+        }
+        caller_waiting_.store(false, std::memory_order_relaxed);
+    }
+    current_fn_ = nullptr;
+}
+
+void ThreadPool::worker_loop(std::size_t worker_idx) {
+    uint32_t seen_gen = 0u;
     while (true) {
-        generation_.wait(seen_gen, std::memory_order_acquire);
-        const uint32_t cur_gen = generation_.load(std::memory_order_acquire);
+        uint32_t cur_gen = generation_.load(std::memory_order_acquire);
+        if (cur_gen == seen_gen && active_spin_.load(std::memory_order_relaxed)) {
+            // Bounded ~8-10ms spin window while GPU-driven CPU tail is active across MoE layers
+            // (covers ~2.3ms MTP draft + consecutive VRAM-hit streaks so workers never fall back
+            // into Linux futex sleep mid-decode, yet immediately drop to 0% CPU when cleared).
+            for (uint32_t sp = 0u; sp < 524288u; ++sp) {
+                thread_pool_pause();
+                cur_gen = generation_.load(std::memory_order_acquire);
+                if (cur_gen != seen_gen || !active_spin_.load(std::memory_order_relaxed)) break;
+            }
+        }
+        if (cur_gen == seen_gen) {
+            sleeping_workers_.fetch_add(1u, std::memory_order_seq_cst);
+            cur_gen = generation_.load(std::memory_order_seq_cst);
+            if (cur_gen == seen_gen) {
+                generation_.wait(seen_gen, std::memory_order_acquire);
+                cur_gen = generation_.load(std::memory_order_acquire);
+            }
+            sleeping_workers_.fetch_sub(1u, std::memory_order_relaxed);
+        }
         if (stop_.load(std::memory_order_acquire)) return;
         seen_gen = cur_gen;
 
@@ -130,17 +224,30 @@ void ThreadPool::worker_loop(std::size_t /*worker_idx*/) {
         const std::size_t count = current_count_;
         const std::size_t tile = current_tile_;
         if (fn && count > 0) {
-            while (true) {
-                const std::size_t begin = next_item_.fetch_add(tile, std::memory_order_relaxed);
-                if (begin >= count) break;
-                const std::size_t end = std::min(count, begin + tile);
-                (*fn)(begin, end);
+            if (current_static_) {
+                const std::size_t begin = (count * worker_idx) / num_threads_;
+                const std::size_t end   = (count * (worker_idx + 1u)) / num_threads_;
+                if (begin < end) (*fn)(begin, end);
+            } else if (worker_idx <= active_worker_cap_) {
+                while (true) {
+                    const std::size_t begin = next_item_.fetch_add(tile, std::memory_order_relaxed);
+                    if (begin >= count) break;
+                    const std::size_t end = std::min(count, begin + tile);
+                    (*fn)(begin, end);
+                }
             }
         }
-        if (remaining_.fetch_sub(1u, std::memory_order_acq_rel) == 1u) {
-            remaining_.notify_one();
+        if (remaining_.fetch_sub(1u, std::memory_order_seq_cst) == 1u) {
+            if (caller_waiting_.load(std::memory_order_seq_cst)) {
+                remaining_.notify_one();
+            }
         }
     }
+}
+
+ThreadPool& global_thread_pool() {
+    static ThreadPool pool(0);
+    return pool;
 }
 
 } // namespace si

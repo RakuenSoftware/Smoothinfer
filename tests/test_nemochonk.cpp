@@ -10,6 +10,9 @@
 
 #include "arch/transformer.h"
 #include "model/chat_template.h"
+#include "runtime/sampler.h"
+#include "core/thread_pool.h"
+#include <atomic>
 #include "model/model_config.h"
 #include "plan/planner.h"
 #include "runtime/gdn.h"
@@ -215,6 +218,36 @@ void test_ggml_mxfp4_layout_and_simd() {
     for (int r = 0; r < 4; ++r) {
         const float ref_r = si::vec_dot_mxfp4_q8_1(a_sp_q8.data(), rows_mx[r].data(), K);
         CHECK(std::fabs(out_sp4[r] - ref_r) < 1e-4f, "vec_dot_mxfp4_q8_1_sparse_x4 matches single-row kernel");
+    }
+
+    // 5. Verify quantize_bf16_row_to_q8_0 matches F32 quantize_row_q8_0 and handles zero blocks cleanly
+    {
+        const uint32_t Kq = 256;
+        std::vector<uint16_t> bf16_row(Kq, 0);
+        std::vector<float> f32_row(Kq, 0.0f);
+        for (uint32_t i = 32; i < Kq; ++i) {
+            float v = dist(rng);
+            uint32_t u = 0;
+            std::memcpy(&u, &v, sizeof(float));
+            const uint16_t b16 = static_cast<uint16_t>(u >> 16u);
+            bf16_row[i] = b16;
+            const uint32_t u2 = static_cast<uint32_t>(b16) << 16u;
+            std::memcpy(&f32_row[i], &u2, sizeof(float));
+        }
+        std::vector<uint8_t> q8_bf16(si::dtype_nbytes(si::DType::Q8_0, Kq));
+        std::vector<uint8_t> q8_ref(si::dtype_nbytes(si::DType::Q8_0, Kq));
+        si::quantize_bf16_row_to_q8_0(bf16_row.data(), q8_bf16.data(), Kq);
+        si::quantize_row_q8_0(f32_row.data(), q8_ref.data(), Kq);
+        std::vector<float> dq_bf16(Kq), dq_ref(Kq);
+        si::dequantize_row(si::DType::Q8_0, q8_bf16.data(), dq_bf16.data(), Kq);
+        si::dequantize_row(si::DType::Q8_0, q8_ref.data(), dq_ref.data(), Kq);
+        for (uint32_t i = 0; i < 32; ++i) {
+            CHECK(dq_bf16[i] == 0.0f, "quantize_bf16_row_to_q8_0 zero block stays exact zero");
+        }
+        for (uint32_t i = 32; i < Kq; ++i) {
+            CHECK(std::fabs(dq_bf16[i] - dq_ref[i]) < 1e-4f, "quantize_bf16_row_to_q8_0 matches quantize_row_q8_0");
+            CHECK(std::fabs(dq_bf16[i] - f32_row[i]) < 0.02f, "quantize_bf16_row_to_q8_0 roundtrip accurate");
+        }
     }
 
     std::printf("[PASS] MXFP4 GGML layout & SIMD dot parity (ref=%.4f, f32=%.4f, q8_1=%.4f, rel=%.5f)\n",
@@ -540,6 +573,19 @@ void test_nemochonk_chat_template_slot2() {
     const std::vector<int32_t> expected = {1, 5, 9, 6, 3, 9, 4};
     CHECK(ids == expected, "Tekken bracket special tokens encode as single special token IDs");
 
+    // Verify complex Mistral Tekken v15 Jinja template containing dict literals inside lists
+    // (`messages + [{'role': '__end__'}]`), macros, and `namespace(...)` terminates immediately
+    // and falls back cleanly to the native nemochonk preset without hanging.
+    const std::string v15_jinja =
+        "{%- macro render_content(c) -%}{{- c -}}{%- endmacro -%}"
+        "{%- set ns = namespace(role=none) -%}"
+        "{%- for message in messages + [{'role': '__end__'}] -%}"
+        "{%- if message['role'] == 'user' -%}[INST]{{- render_content(message['content']) -}}[/INST]{%- endif -%}"
+        "{%- endfor -%}";
+    const auto v15_res = si::ChatTemplateRenderer::render(v15_jinja, "nemochonk", msgs, true, "<s>", "</s>");
+    CHECK(v15_res.prompt == "<s>[INST]What is the codename?[/INST]",
+          "Mistral v15 Jinja with dict-in-list and macros renders cleanly without hanging");
+
     std::printf("[PASS] NemoChonk chat template Slot-2 split, stop sequences & Tekken special tokens\n");
 }
 
@@ -620,8 +666,227 @@ void test_gdp_r3_multichunk_parity() {
 
 } // namespace
 
+void test_exact_speculative_rejection_sampling() {
+    // Verify Sampler::verify_speculative_token preserves the EXACT target marginal distribution
+    // p(x) regardless of whether the delta draft token has high probability, low probability,
+    // or zero probability (outside top_k/top_p).
+    const std::vector<float> logits = {2.0f, 1.5f, 0.8f, -0.5f, -5.0f};
+    si::SamplerConfig sc;
+    sc.temperature = 0.8f;
+    sc.top_k = 4;
+    sc.top_p = 0.95f;
+    sc.min_p = 0.0f;
+    sc.seed = 12345;
+
+    constexpr int kTrials = 40000;
+    std::vector<int> ref_cnt(logits.size(), 0);
+    {
+        si::Sampler s(sc);
+        for (int i = 0; i < kTrials; ++i) ++ref_cnt[s.sample(logits)];
+    }
+    for (int32_t draft_tok : {0, 2, 4}) {
+        std::vector<int> spec_cnt(logits.size(), 0);
+        si::Sampler s(sc);
+        for (int i = 0; i < kTrials; ++i) {
+            auto [acc, tok] = s.verify_speculative_token(logits, draft_tok);
+            if (acc) CHECK(tok == draft_tok, "accepted speculative token must match draft_tok");
+            else CHECK(tok != draft_tok || ref_cnt[draft_tok] == kTrials, "rejected token must differ from draft");
+            ++spec_cnt[tok];
+        }
+        for (std::size_t c = 0; c < logits.size(); ++c) {
+            const double p_ref = static_cast<double>(ref_cnt[c]) / kTrials;
+            const double p_spec = static_cast<double>(spec_cnt[c]) / kTrials;
+            CHECK(std::fabs(p_ref - p_spec) < 0.015,
+                  "speculative rejection sampling marginal matches exact target distribution");
+        }
+    }
+    // Greedy mode (temperature == 0) must accept iff draft_tok == argmax.
+    {
+        si::SamplerConfig gc;
+        gc.temperature = 0.0f;
+        si::Sampler gs(gc);
+        auto [a0, t0] = gs.verify_speculative_token(logits, 0);
+        auto [a1, t1] = gs.verify_speculative_token(logits, 1);
+        CHECK(a0 && t0 == 0, "greedy speculative verify accepts argmax");
+        CHECK(!a1 && t1 == 0, "greedy speculative verify rejects non-argmax and returns argmax");
+    }
+    std::printf("[PASS] Exact lossless speculative rejection sampling distribution & greedy parity\n");
+}
+
+
+static void test_thread_pool_active_spin_dekker() {
+    si::ThreadPool pool(8);
+    constexpr std::size_t kN = 1024;
+    for (int iter = 0; iter < 500; ++iter) {
+        if (iter % 25 == 0) pool.set_active_spin((iter / 25) % 2 == 0);
+        std::atomic<std::size_t> sum{0};
+        if (iter % 2 == 0) {
+            pool.parallel_for_static(kN, [&](std::size_t b, std::size_t e) {
+                std::size_t local = 0;
+                for (std::size_t i = b; i < e; ++i) local += i;
+                sum.fetch_add(local, std::memory_order_relaxed);
+            });
+        } else {
+            pool.parallel_for(kN, [&](std::size_t b, std::size_t e) {
+                std::size_t local = 0;
+                for (std::size_t i = b; i < e; ++i) local += i;
+                sum.fetch_add(local, std::memory_order_relaxed);
+            });
+        }
+        CHECK(sum.load(std::memory_order_relaxed) == (kN * (kN - 1)) / 2,
+              "ThreadPool Dekker spin/sleep transition must compute exact sum without lost wakeups");
+    }
+    pool.set_active_spin(false);
+    std::printf("[PASS] ThreadPool Dekker active-spin & zero-lost-wakeup stress test\n");
+}
+
+
+static void test_filtered_candidate_sampler_exact_parity() {
+    // Verify two-shard GPU logit-filter math matches full-vocab Sampler bit-for-bit across
+    // min_p > 0, min_p == 0 + top_k > 0, and top_p < 1.0.
+    std::vector<float> logits(2048, -25.0f);
+    logits[17]   = 12.4f;
+    logits[102]  = 11.9f;
+    logits[500]  = 11.1f;
+    logits[1024] = 12.1f; // shard 1
+    logits[1555] = 10.7f; // shard 1
+    logits[1999] = 9.5f;  // shard 1
+
+    const std::vector<si::SamplerConfig> cfgs = {
+        si::SamplerConfig{0.7f, 40u, 0.95f, 0.05f, 777u},
+        si::SamplerConfig{0.8f, 4u,  0.90f, 0.0f,  888u},
+        si::SamplerConfig{1.0f, 0u,  0.95f, 0.02f, 999u},
+    };
+    for (const auto& sc : cfgs) {
+        si::Sampler s_full(sc), s_cand(sc);
+        const float inv_t = 1.0f / sc.temperature;
+        const float tail_delta = 16.5f * sc.temperature;
+        const float keep_delta = (sc.min_p > 0.0f)
+                                     ? std::min(tail_delta, -sc.temperature * std::log(sc.min_p) + 1e-3f)
+                                     : std::min(tail_delta, 8.0f * sc.temperature);
+
+        // Simulate 2 independent TP shards extracting (max_r, sum_exp_r, survivors_r)
+        float max_r[2] = {-3.4e38f, -3.4e38f};
+        float sum_r[2] = {0.0f, 0.0f};
+        std::vector<std::pair<int32_t, float>> merged;
+        for (int r = 0; r < 2; ++r) {
+            const std::size_t lo = r * 1024u, hi = lo + 1024u;
+            for (std::size_t i = lo; i < hi; ++i) max_r[r] = std::max(max_r[r], logits[i]);
+            for (std::size_t i = lo; i < hi; ++i) {
+                if (logits[i] >= max_r[r] - tail_delta) sum_r[r] += std::exp((logits[i] - max_r[r]) * inv_t);
+                if (logits[i] >= max_r[r] - keep_delta) merged.emplace_back(static_cast<int32_t>(i), logits[i]);
+            }
+        }
+        const float gmax = std::max(max_r[0], max_r[1]);
+        const float z_sum = sum_r[0] * std::exp((max_r[0] - gmax) * inv_t) +
+                            sum_r[1] * std::exp((max_r[1] - gmax) * inv_t);
+
+        for (int i = 0; i < 200; ++i) {
+            const int32_t t_full = s_full.sample(logits);
+            const int32_t t_cand = s_cand.sample_from_candidates(merged, gmax, z_sum);
+            CHECK(t_full == t_cand, "sample_from_candidates must match full-vocab sample bit-for-bit");
+        }
+        for (int32_t draft_tok : {17, 1024, 500, 1999}) {
+            for (int i = 0; i < 100; ++i) {
+                const auto r_full = s_full.verify_speculative_token(logits, draft_tok);
+                const auto r_cand = s_cand.verify_speculative_from_candidates(merged, gmax, z_sum, draft_tok);
+                CHECK(r_full == r_cand, "verify_speculative_from_candidates must match full-vocab bit-for-bit");
+            }
+        }
+    }
+    std::printf("[PASS] Filtered-candidate two-shard GPU sampler exact bit-for-bit parity\n");
+}
+
+static void test_mxfp4_q8_1_x4_transpose_lut_parity() {
+    using namespace si;
+    // Regression test for Wave 13 AVX2 4x4 transpose-add + 1KB E8M0 LUT in vec_dot_mxfp4_q8_1_x4/sparse_x4.
+    constexpr uint32_t kBlocks = 64u;
+    constexpr uint32_t K = kBlocks * 32u;
+    std::vector<float> act(K);
+    std::vector<BlockQ8_1> q8(kBlocks);
+    std::mt19937 rng(20261225u);
+    std::uniform_real_distribution<float> dist(-2.5f, 2.5f);
+    for (uint32_t i = 0; i < K; ++i) act[i] = dist(rng);
+    // Zero out a few blocks to exercise sparse skipping too.
+    for (uint32_t i = 3 * 32u; i < 4 * 32u; ++i) act[i] = 0.0f;
+    for (uint32_t i = 19 * 32u; i < 20 * 32u; ++i) act[i] = 0.0f;
+    quantize_row_q8_1(act.data(), q8.data(), K);
+
+    std::vector<BlockMXFP4> rows[4];
+    for (int r = 0; r < 4; ++r) {
+        rows[r].resize(kBlocks);
+        for (uint32_t b = 0; b < kBlocks; ++b) {
+            // Cover subnormal e=0,1 and normal e in [115..135]
+            rows[r][b].e = (b < 2u) ? static_cast<uint8_t>(b) : static_cast<uint8_t>(118u + ((b * 7u + r * 3u) % 18u));
+            for (int j = 0; j < 16; ++j) {
+                const uint8_t lo = static_cast<uint8_t>((b + j + r * 5u) & 0x0Fu);
+                const uint8_t hi = static_cast<uint8_t>((b * 3u + j * 5u + r) & 0x0Fu);
+                rows[r][b].qs[j] = static_cast<uint8_t>(lo | (hi << 4));
+            }
+        }
+    }
+
+    float out_x4[4] = {};
+    vec_dot_mxfp4_q8_1_x4(q8.data(), rows[0].data(), rows[1].data(), rows[2].data(), rows[3].data(), K, out_x4);
+    for (int r = 0; r < 4; ++r) {
+        const float ref = vec_dot_mxfp4_q8_1(q8.data(), rows[r].data(), K);
+        CHECK(std::fabs(out_x4[r] - ref) <= 1e-4f * std::max(1.0f, std::fabs(ref)),
+              "vec_dot_mxfp4_q8_1_x4 must match scalar vec_dot_mxfp4_q8_1");
+    }
+
+    std::vector<uint16_t> active;
+    for (uint32_t b = 0; b < kBlocks; ++b) {
+        if (q8[b].d != 0.0f) active.push_back(static_cast<uint16_t>(b));
+    }
+    float out_sp[4] = {};
+    vec_dot_mxfp4_q8_1_sparse_x4(q8.data(), active.data(), static_cast<uint32_t>(active.size()),
+                                 rows[0].data(), rows[1].data(), rows[2].data(), rows[3].data(), out_sp);
+    for (int r = 0; r < 4; ++r) {
+        CHECK(std::fabs(out_sp[r] - out_x4[r]) <= 1e-5f * std::max(1.0f, std::fabs(out_x4[r])),
+              "vec_dot_mxfp4_q8_1_sparse_x4 must match dense x4 exactly");
+    }
+    std::printf("[PASS] MXFP4 Q8_1 x4/sparse_x4 AVX2 transpose-add + E8M0 LUT parity\n");
+}
+
+static void test_pack_mxfp4_split_layout() {
+    using namespace si;
+    constexpr uint32_t N = 6u;
+    constexpr uint32_t total_K = 128u;
+    constexpr uint32_t slice_K = 64u;
+    constexpr uint32_t col_blk_start = 2u; // slice columns [64..127]
+    const std::size_t src_rb = dtype_nbytes(DType::MXFP4, total_K);
+    std::vector<uint8_t> src(N * src_rb);
+    for (std::size_t i = 0; i < src.size(); ++i) {
+        src[i] = static_cast<uint8_t>((i * 37u + 13u) & 0xFFu);
+    }
+    const std::size_t dst_bytes = N * dtype_nbytes(DType::MXFP4, slice_K);
+    std::vector<uint8_t> dst(dst_bytes, 0u);
+    pack_mxfp4_split(src.data(), N, slice_K, src_rb, col_blk_start, dst.data());
+
+    const uint32_t nb = slice_K >> 5u;
+    const std::size_t nib_rb = slice_K >> 1u;
+    const uint8_t* dst_nib = dst.data();
+    const uint8_t* dst_sc  = dst.data() + N * nib_rb;
+    for (uint32_t r = 0; r < N; ++r) {
+        const uint8_t* srow = src.data() + r * src_rb + col_blk_start * 17u;
+        for (uint32_t b = 0; b < nb; ++b) {
+            CHECK(dst_sc[r * nb + b] == srow[b * 17u], "split_mxfp4 scale byte mismatch");
+            for (uint32_t j = 0; j < 16u; ++j) {
+                CHECK(dst_nib[r * nib_rb + b * 16u + j] == srow[b * 17u + 1u + j],
+                      "split_mxfp4 nibble byte mismatch");
+            }
+        }
+    }
+    std::printf("[PASS] Shared pack_mxfp4_split [nibbles|scales] layout & col-slice parity\n");
+}
+
 int main() {
     test_ggml_mxfp4_layout_and_simd();
+    test_thread_pool_active_spin_dekker();
+    test_exact_speculative_rejection_sampling();
+    test_filtered_candidate_sampler_exact_parity();
+    test_mxfp4_q8_1_x4_transpose_lut_parity();
+    test_pack_mxfp4_split_layout();
     test_nemochonk_chat_template_slot2();
     test_gdp_r3_multichunk_parity();
     test_nemochonk_e2e_and_parity();

@@ -46,6 +46,7 @@ uint64_t mtp_dtype_to_quant_bit(DType dt) noexcept {
         case DType::IQ4_NL:   return QuantBit::IQ4_NL;
         case DType::IQ4_XS:   return QuantBit::IQ4_XS;
         case DType::MXFP4:    return QuantBit::MXFP4;
+        case DType::NVFP4:    return QuantBit::NVFP4;
         default:              return 0;
     }
 }
@@ -217,8 +218,8 @@ Status TransformerModel::load_qwen4_mtp(const ModelArchive& archive, Device& dev
     };
 
     Status st = Status::ok();
-    if (!(st = load_w(pre + "nextn.enorm.weight", true, mtp_.enorm))) return st;
-    if (!(st = load_w(pre + "nextn.hnorm.weight", true, mtp_.hnorm))) return st;
+    if (!(st = load_w(pre + "nextn.enorm.weight", true, qwen4_mtp_.enorm))) return st;
+    if (!(st = load_w(pre + "nextn.hnorm.weight", true, qwen4_mtp_.hnorm))) return st;
 
     // Split eh_proj [H, 2*H] along K=2*H into eh_proj_e [H, H] (cols 0..H-1) and eh_proj_h [H, H] (cols H..2H-1)!
     {
@@ -240,36 +241,36 @@ Status TransformerModel::load_qwen4_mtp(const ModelArchive& archive, Device& dev
         WeightTensor wt_h; wt_h.name = "eh_h"; wt_h.dtype = t_eh->dtype; wt_h.shape = {H, H}; wt_h.data = buf_h.data(); wt_h.nbytes = buf_h.size();
         auto ue = mtp_upload_tensor(dev, wt_e, false); if (!ue) return ue.status();
         auto uh = mtp_upload_tensor(dev, wt_h, false); if (!uh) return uh.status();
-        mtp_.eh_proj_e = std::move(*ue);
-        mtp_.eh_proj_h = std::move(*uh);
+        qwen4_mtp_.eh_proj_e = std::move(*ue);
+        qwen4_mtp_.eh_proj_h = std::move(*uh);
     }
 
-    if (!(st = load_w(pre + "nextn.hc_head_norm.weight", true, mtp_.hc_head.norm))) return st;
-    if (!(st = load_w(pre + "nextn.hc_head_down.weight", false, mtp_.hc_head.down))) return st;
-    if (!(st = load_w(pre + "nextn.hc_head_up.weight", false, mtp_.hc_head.up))) return st;
+    if (!(st = load_w(pre + "nextn.hc_head_norm.weight", true, qwen4_mtp_.hc_head.norm))) return st;
+    if (!(st = load_w(pre + "nextn.hc_head_down.weight", false, qwen4_mtp_.hc_head.down))) return st;
+    if (!(st = load_w(pre + "nextn.hc_head_up.weight", false, qwen4_mtp_.hc_head.up))) return st;
 
-    if (!(st = load_w(pre + "hc_attn_norm.weight", true, mtp_.hc_attn.norm))) return st;
-    if (!(st = load_w(pre + "hc_attn_down_inject.weight", false, mtp_.hc_attn.down_inject))) return st;
-    if (!(st = load_w(pre + "hc_attn_up.weight", false, mtp_.hc_attn.up))) return st;
+    if (!(st = load_w(pre + "hc_attn_norm.weight", true, qwen4_mtp_.hc_attn.norm))) return st;
+    if (!(st = load_w(pre + "hc_attn_down_inject.weight", false, qwen4_mtp_.hc_attn.down_inject))) return st;
+    if (!(st = load_w(pre + "hc_attn_up.weight", false, qwen4_mtp_.hc_attn.up))) return st;
 
-    if (!(st = load_w(pre + "attn_q.weight", false, mtp_.wq))) return st;
-    if (!(st = load_w(pre + "attn_k.weight", false, mtp_.wk))) return st;
-    if (!(st = load_w(pre + "attn_v.weight", false, mtp_.wv))) return st;
-    if (!(st = load_w(pre + "attn_output.weight", false, mtp_.wo))) return st;
-    if (!(st = load_w(pre + "attn_q_norm.weight", true, mtp_.q_norm))) return st;
-    if (!(st = load_w(pre + "attn_k_norm.weight", true, mtp_.k_norm))) return st;
+    if (!(st = load_w(pre + "attn_q.weight", false, qwen4_mtp_.wq))) return st;
+    if (!(st = load_w(pre + "attn_k.weight", false, qwen4_mtp_.wk))) return st;
+    if (!(st = load_w(pre + "attn_v.weight", false, qwen4_mtp_.wv))) return st;
+    if (!(st = load_w(pre + "attn_output.weight", false, qwen4_mtp_.wo))) return st;
+    if (!(st = load_w(pre + "attn_q_norm.weight", true, qwen4_mtp_.q_norm))) return st;
+    if (!(st = load_w(pre + "attn_k_norm.weight", true, qwen4_mtp_.k_norm))) return st;
 
-    if (!(st = load_w(pre + "hc_ffn_norm.weight", true, mtp_.hc_ffn.norm))) return st;
-    if (!(st = load_w(pre + "hc_ffn_down_inject.weight", false, mtp_.hc_ffn.down_inject))) return st;
-    if (!(st = load_w(pre + "hc_ffn_up.weight", false, mtp_.hc_ffn.up))) return st;
+    if (!(st = load_w(pre + "hc_ffn_norm.weight", true, qwen4_mtp_.hc_ffn.norm))) return st;
+    if (!(st = load_w(pre + "hc_ffn_down_inject.weight", false, qwen4_mtp_.hc_ffn.down_inject))) return st;
+    if (!(st = load_w(pre + "hc_ffn_up.weight", false, qwen4_mtp_.hc_ffn.up))) return st;
 
-    if (!(st = load_w(pre + "ffn_gate_inp.weight", true, mtp_.moe_router))) return st;
+    if (!(st = load_w(pre + "ffn_gate_inp.weight", true, qwen4_mtp_.moe_router))) return st;
     if (archive.find_tensor(pre + "ffn_gate_shexp.weight")) {
-        if (!(st = load_w(pre + "ffn_gate_shexp.weight", false, mtp_.shexp_gate))) return st;
-        if (!(st = load_w(pre + "ffn_up_shexp.weight", false, mtp_.shexp_up))) return st;
-        if (!(st = load_w(pre + "ffn_down_shexp.weight", false, mtp_.shexp_down))) return st;
+        if (!(st = load_w(pre + "ffn_gate_shexp.weight", false, qwen4_mtp_.shexp_gate))) return st;
+        if (!(st = load_w(pre + "ffn_up_shexp.weight", false, qwen4_mtp_.shexp_up))) return st;
+        if (!(st = load_w(pre + "ffn_down_shexp.weight", false, qwen4_mtp_.shexp_down))) return st;
         if (archive.find_tensor(pre + "ffn_gate_inp_shexp.weight")) {
-            if (!(st = load_w(pre + "ffn_gate_inp_shexp.weight", true, mtp_.shexp_gate_inp))) return st;
+            if (!(st = load_w(pre + "ffn_gate_inp_shexp.weight", true, qwen4_mtp_.shexp_gate_inp))) return st;
         }
     }
 
@@ -277,15 +278,15 @@ Status TransformerModel::load_qwen4_mtp(const ModelArchive& archive, Device& dev
     auto kk = dev.allocate(kv_bytes, MemDomain::DeviceLocal);
     auto kv = dev.allocate(kv_bytes, MemDomain::DeviceLocal);
     if (!kk || !kv) return Status::out_of_memory("MTP KV cache allocation failed");
-    mtp_.kv_k = std::move(*kk);
-    mtp_.kv_v = std::move(*kv);
-    mtp_.kv_max_seq = max_seq_len;
-    mtp_.kv_dtype = kv_dtype;
-    mtp_.dev = &dev;
+    qwen4_mtp_.kv_k = std::move(*kk);
+    qwen4_mtp_.kv_v = std::move(*kv);
+    qwen4_mtp_.kv_max_seq = max_seq_len;
+    qwen4_mtp_.kv_dtype = kv_dtype;
+    qwen4_mtp_.dev = &dev;
 
     // Pinned host staging for token embedding + optional CPU MoE fallback
     if (auto p = dev.allocate(static_cast<std::size_t>(H) * sizeof(float), MemDomain::HostPinned); p && (*p)->host_ptr()) {
-        mtp_.emb_pin = std::move(*p);
+        qwen4_mtp_.emb_pin = std::move(*p);
     }
 
     // Try placing blk.40 MoE experts 100% IN VRAM (0 CPU sync, 1 single CUDA Graph per draft step!):
@@ -317,9 +318,9 @@ Status TransformerModel::load_qwen4_mtp(const ModelArchive& archive, Device& dev
             auto uu = mtp_upload_tensor(dev, *t_u_exp, false);
             auto ud = mtp_upload_tensor(dev, *t_d_exp, false);
             if (ug && uu && ud) {
-                mtp_.gpu_gate_exps = std::move(*ug);
-                mtp_.gpu_up_exps   = std::move(*uu);
-                mtp_.gpu_down_exps = std::move(*ud);
+                qwen4_mtp_.gpu_gate_exps = std::move(*ug);
+                qwen4_mtp_.gpu_up_exps   = std::move(*uu);
+                qwen4_mtp_.gpu_down_exps = std::move(*ud);
                 loaded_gpu_exps = true;
                 exp_loc_desc = "VRAM Q4_0 " + std::to_string(static_cast<int>(raw_exp_bytes / (1024 * 1024))) + " MiB";
             }
@@ -334,9 +335,9 @@ Status TransformerModel::load_qwen4_mtp(const ModelArchive& archive, Device& dev
             auto uu = mtp_upload_tensor(dev, wu, false);
             auto ud = mtp_upload_tensor(dev, wd, false);
             if (ug && uu && ud) {
-                mtp_.gpu_gate_exps = std::move(*ug);
-                mtp_.gpu_up_exps   = std::move(*uu);
-                mtp_.gpu_down_exps = std::move(*ud);
+                qwen4_mtp_.gpu_gate_exps = std::move(*ug);
+                qwen4_mtp_.gpu_up_exps   = std::move(*uu);
+                qwen4_mtp_.gpu_down_exps = std::move(*ud);
                 loaded_gpu_exps = true;
                 exp_loc_desc = "VRAM Q2_K " + std::to_string(static_cast<int>(q2k_exp_bytes / (1024 * 1024))) + " MiB";
             }
@@ -347,23 +348,23 @@ Status TransformerModel::load_qwen4_mtp(const ModelArchive& archive, Device& dev
             auto buf = std::make_unique_for_overwrite<uint8_t[]>(wt.nbytes);
             std::memcpy(buf.get(), wt.data, wt.nbytes);
             const uint8_t* p = buf.get();
-            mtp_.ram_bufs.push_back(std::move(buf));
+            qwen4_mtp_.ram_bufs.push_back(std::move(buf));
             return p;
         };
         const std::size_t g_rb = dtype_nbytes(t_g_exp->dtype, H);
         const std::size_t u_rb = dtype_nbytes(t_u_exp->dtype, H);
         const std::size_t d_rb = dtype_nbytes(t_d_exp->dtype, FF);
-        mtp_.host_gate_exps = {preload_ram(*t_g_exp), t_g_exp->dtype, g_rb, static_cast<std::size_t>(FF) * g_rb, true};
-        mtp_.host_up_exps   = {preload_ram(*t_u_exp), t_u_exp->dtype, u_rb, static_cast<std::size_t>(FF) * u_rb, true};
-        mtp_.host_down_exps = {preload_ram(*t_d_exp), t_d_exp->dtype, d_rb, static_cast<std::size_t>(H) * d_rb, true};
+        qwen4_mtp_.host_gate_exps = {preload_ram(*t_g_exp), t_g_exp->dtype, g_rb, static_cast<std::size_t>(FF) * g_rb, true};
+        qwen4_mtp_.host_up_exps   = {preload_ram(*t_u_exp), t_u_exp->dtype, u_rb, static_cast<std::size_t>(FF) * u_rb, true};
+        qwen4_mtp_.host_down_exps = {preload_ram(*t_d_exp), t_d_exp->dtype, d_rb, static_cast<std::size_t>(H) * d_rb, true};
         if (auto p = dev.allocate(static_cast<std::size_t>(cfg_.num_experts) * sizeof(float), MemDomain::HostPinned); p && (*p)->host_ptr()) {
-            mtp_.rtr_pin = std::move(*p);
+            qwen4_mtp_.rtr_pin = std::move(*p);
         }
         if (auto p = dev.allocate(static_cast<std::size_t>(H) * sizeof(float), MemDomain::HostPinned); p && (*p)->host_ptr()) {
-            mtp_.x_pin = std::move(*p);
+            qwen4_mtp_.x_pin = std::move(*p);
         }
         if (auto p = dev.allocate(static_cast<std::size_t>(H) * sizeof(float), MemDomain::HostPinned); p && (*p)->host_ptr()) {
-            mtp_.out_pin = std::move(*p);
+            qwen4_mtp_.out_pin = std::move(*p);
         }
         exp_loc_desc = "Host RAM Q4_0 " + std::to_string(static_cast<int>(raw_exp_bytes / (1024 * 1024))) + " MiB";
     }
@@ -403,10 +404,10 @@ Status TransformerModel::load_qwen4_mtp(const ModelArchive& archive, Device& dev
             auto bc = dev.allocate(sc_b, MemDomain::DeviceLocal);
             if (bs && bc && dev.op_build_draft_head_1bit(dev.default_stream(), *lm_head_.buf, lm_head_.dtype,
                                                          v_draft, H, **bs, **bc).is_ok()) {
-                mtp_.dhead_signs = std::move(*bs);
-                mtp_.dhead_scales = std::move(*bc);
-                mtp_.dhead_vocab = v_draft;
-                mtp_.dhead_1bit_ready = true;
+                qwen4_mtp_.dhead_signs = std::move(*bs);
+                qwen4_mtp_.dhead_scales = std::move(*bc);
+                qwen4_mtp_.dhead_vocab = v_draft;
+                qwen4_mtp_.dhead_1bit_ready = true;
                 SI_LOG_INFO("Built 2-bit top-128 exact-reranked MTP draft head (vocab=%u/%u, %.1f MiB VRAM)",
                             v_draft, cfg_.vocab_size,
                             static_cast<double>(code_b + sc_b) / (1024.0 * 1024.0));
@@ -414,7 +415,7 @@ Status TransformerModel::load_qwen4_mtp(const ModelArchive& archive, Device& dev
         }
     }
 
-    mtp_.active = true;
+    qwen4_mtp_.active = true;
     SI_LOG_INFO("Loaded native Qwen4 MTP blk.%u (draft_k=%u, dense=VRAM, 256 experts=%s, KV=%.1f MiB, free_after=%.1f MiB)",
                 cfg_.num_layers, mtp_draft_k_, exp_loc_desc.c_str(),
                 static_cast<double>(2u * kv_bytes) / (1024.0 * 1024.0),
@@ -423,34 +424,34 @@ Status TransformerModel::load_qwen4_mtp(const ModelArchive& archive, Device& dev
 }
 
 Status TransformerModel::mtp_ensure_gdn_snaps(uint32_t max_m) {
-    if (!mtp_.dev) return Status::ok();
-    Device& dev = *mtp_.dev;
+    if (!qwen4_mtp_.dev) return Status::ok();
+    Device& dev = *qwen4_mtp_.dev;
     const uint32_t H = cfg_.hidden_size;
     const uint32_t HC = cfg_.hc_count;
     const uint32_t stream_dim = HC * H;
 
-    if (!mtp_.gdn_snaps_ready) {
-        mtp_.gdn_snap_conv.resize(layers_.size());
-        mtp_.gdn_snap_ssm.resize(layers_.size());
-        mtp_.gdn_save_qkvz.resize(layers_.size());
-        mtp_.gdn_save_ba.resize(layers_.size());
-        mtp_.gdn_save_a.resize(layers_.size());
+    if (!qwen4_mtp_.gdn_snaps_ready) {
+        qwen4_mtp_.gdn_snap_conv.resize(layers_.size());
+        qwen4_mtp_.gdn_snap_ssm.resize(layers_.size());
+        qwen4_mtp_.gdn_save_qkvz.resize(layers_.size());
+        qwen4_mtp_.gdn_save_ba.resize(layers_.size());
+        qwen4_mtp_.gdn_save_a.resize(layers_.size());
         for (uint32_t l = 0; l < layers_.size(); ++l) {
             const auto& lw = layers_[l];
             if (lw.is_gdn && lw.gdn_conv_state_dev && lw.gdn_ssm_state_dev) {
                 auto sc = dev.allocate(lw.gdn_conv_state_dev->size_bytes(), MemDomain::DeviceLocal);
                 auto ss = dev.allocate(lw.gdn_ssm_state_dev->size_bytes(), MemDomain::DeviceLocal);
                 if (!sc || !ss) return Status::out_of_memory("MTP GDN state snapshot allocation failed");
-                mtp_.gdn_snap_conv[l] = std::move(*sc);
-                mtp_.gdn_snap_ssm[l]  = std::move(*ss);
+                qwen4_mtp_.gdn_snap_conv[l] = std::move(*sc);
+                qwen4_mtp_.gdn_snap_ssm[l]  = std::move(*ss);
             }
-            if (lw.ple.active && lw.ple.conv_hist_dev && !mtp_.ple_snap_conv_hist) {
+            if (lw.ple.active && lw.ple.conv_hist_dev && !qwen4_mtp_.ple_snap_conv_hist) {
                 auto sp = dev.allocate(lw.ple.conv_hist_dev->size_bytes(), MemDomain::DeviceLocal);
                 if (!sp) return Status::out_of_memory("MTP PLE conv_hist snapshot allocation failed");
-                mtp_.ple_snap_conv_hist = std::move(*sp);
+                qwen4_mtp_.ple_snap_conv_hist = std::move(*sp);
             }
         }
-        mtp_.gdn_snaps_ready = true;
+        qwen4_mtp_.gdn_snaps_ready = true;
     }
 
     for (uint32_t l = 0; l < layers_.size(); ++l) {
@@ -462,22 +463,22 @@ Status TransformerModel::mtp_ensure_gdn_snaps(uint32_t max_m) {
             const uint32_t R = std::max<uint32_t>(1u, cfg_.gdn_householder_count);
             const uint32_t qkvz_cols = lw.gdn_in_qkvz.buf ? (conv_d + nv * hv) : conv_d;
             const uint32_t ba_cols = lw.gdn_in_ba.buf ? (2u * nv) : (R * nv);
-            if (!ensure_scratch(dev, mtp_.gdn_save_qkvz[l], static_cast<std::size_t>(max_m) * qkvz_cols * sizeof(float))) {
+            if (!ensure_scratch(dev, qwen4_mtp_.gdn_save_qkvz[l], static_cast<std::size_t>(max_m) * qkvz_cols * sizeof(float))) {
                 return Status::out_of_memory("MTP GDN save qkvz failed");
             }
-            if (!ensure_scratch(dev, mtp_.gdn_save_ba[l], static_cast<std::size_t>(max_m) * ba_cols * sizeof(float))) {
+            if (!ensure_scratch(dev, qwen4_mtp_.gdn_save_ba[l], static_cast<std::size_t>(max_m) * ba_cols * sizeof(float))) {
                 return Status::out_of_memory("MTP GDN save ba failed");
             }
             if (!lw.gdn_in_ba.buf && lw.gdn_in_a.buf) {
-                if (!ensure_scratch(dev, mtp_.gdn_save_a[l], static_cast<std::size_t>(max_m) * nv * sizeof(float))) {
+                if (!ensure_scratch(dev, qwen4_mtp_.gdn_save_a[l], static_cast<std::size_t>(max_m) * nv * sizeof(float))) {
                     return Status::out_of_memory("MTP GDN save a failed");
                 }
             }
         }
         if (lw.ple.active) {
-            if (!ensure_scratch(dev, mtp_.ple_save_pk, static_cast<std::size_t>(max_m) * stream_dim * sizeof(float)) ||
-                !ensure_scratch(dev, mtp_.ple_save_pv, static_cast<std::size_t>(max_m) * H * sizeof(float)) ||
-                !ensure_scratch(dev, mtp_.ple_save_h_in, static_cast<std::size_t>(max_m) * stream_dim * sizeof(float))) {
+            if (!ensure_scratch(dev, qwen4_mtp_.ple_save_pk, static_cast<std::size_t>(max_m) * stream_dim * sizeof(float)) ||
+                !ensure_scratch(dev, qwen4_mtp_.ple_save_pv, static_cast<std::size_t>(max_m) * H * sizeof(float)) ||
+                !ensure_scratch(dev, qwen4_mtp_.ple_save_h_in, static_cast<std::size_t>(max_m) * stream_dim * sizeof(float))) {
                 return Status::out_of_memory("MTP PLE save scratch failed");
             }
         }
@@ -486,21 +487,21 @@ Status TransformerModel::mtp_ensure_gdn_snaps(uint32_t max_m) {
 }
 
 Status TransformerModel::mtp_snapshot_gdn() {
-    if (!mtp_.dev) return Status::ok();
-    Device& dev = *mtp_.dev;
+    if (!qwen4_mtp_.dev) return Status::ok();
+    Device& dev = *qwen4_mtp_.dev;
     Stream& s = dev.default_stream();
     Status st = Status::ok();
     for (uint32_t l = 0; l < layers_.size(); ++l) {
         const auto& lw = layers_[l];
-        if (lw.is_gdn && lw.gdn_conv_state_dev && mtp_.gdn_snap_conv[l]) {
-            if (!(st = dev.copy_buffer(s, *lw.gdn_conv_state_dev, 0, *mtp_.gdn_snap_conv[l], 0,
+        if (lw.is_gdn && lw.gdn_conv_state_dev && qwen4_mtp_.gdn_snap_conv[l]) {
+            if (!(st = dev.copy_buffer(s, *lw.gdn_conv_state_dev, 0, *qwen4_mtp_.gdn_snap_conv[l], 0,
                                        lw.gdn_conv_state_dev->size_bytes()))) return st;
-            if (!(st = dev.copy_buffer(s, *lw.gdn_ssm_state_dev, 0, *mtp_.gdn_snap_ssm[l], 0,
+            if (!(st = dev.copy_buffer(s, *lw.gdn_ssm_state_dev, 0, *qwen4_mtp_.gdn_snap_ssm[l], 0,
                                        lw.gdn_ssm_state_dev->size_bytes()))) return st;
         }
-        if (lw.ple.active && lw.ple.conv_hist_dev && mtp_.ple_snap_conv_hist) {
-            if (!pre_uploaded_decode_) mtp_.ple_snap_state = ple_state_;
-            if (!(st = dev.copy_buffer(s, *lw.ple.conv_hist_dev, 0, *mtp_.ple_snap_conv_hist, 0,
+        if (lw.ple.active && lw.ple.conv_hist_dev && qwen4_mtp_.ple_snap_conv_hist) {
+            if (!pre_uploaded_decode_) qwen4_mtp_.ple_snap_state = ple_state_;
+            if (!(st = dev.copy_buffer(s, *lw.ple.conv_hist_dev, 0, *qwen4_mtp_.ple_snap_conv_hist, 0,
                                        lw.ple.conv_hist_dev->size_bytes()))) return st;
         }
     }
@@ -508,8 +509,8 @@ Status TransformerModel::mtp_snapshot_gdn() {
 }
 
 Status TransformerModel::mtp_rollback_gdn(uint32_t accepted_tokens) {
-    if (!mtp_.dev) return Status::ok();
-    Device& dev = *mtp_.dev;
+    if (!qwen4_mtp_.dev) return Status::ok();
+    Device& dev = *qwen4_mtp_.dev;
     Stream& s = dev.default_stream();
     auto& sc = scratch_for(dev);
     const uint32_t H = cfg_.hidden_size;
@@ -520,8 +521,8 @@ Status TransformerModel::mtp_rollback_gdn(uint32_t accepted_tokens) {
     std::size_t max_v_dim = 0u;
     for (uint32_t l = 0; l < layers_.size(); ++l) {
         const auto& lw = layers_[l];
-        if (lw.ple.active && lw.ple.conv_hist_dev && mtp_.ple_snap_conv_hist) {
-            ple_state_ = mtp_.ple_snap_state;
+        if (lw.ple.active && lw.ple.conv_hist_dev && qwen4_mtp_.ple_snap_conv_hist) {
+            ple_state_ = qwen4_mtp_.ple_snap_state;
         }
         if (lw.is_gdn) {
             max_v_dim = std::max<std::size_t>(max_v_dim, static_cast<std::size_t>(lw.gdn_state.n_v_heads) * lw.gdn_state.head_v_dim);
@@ -536,27 +537,27 @@ Status TransformerModel::mtp_rollback_gdn(uint32_t accepted_tokens) {
         Status rst = Status::ok();
         for (uint32_t l = 0; l < layers_.size(); ++l) {
             auto& lw = layers_[l];
-            if (lw.ple.active && lw.ple.conv_hist_dev && mtp_.ple_snap_conv_hist) {
-                if (!(rst = dev.copy_buffer(s, *mtp_.ple_snap_conv_hist, 0, *lw.ple.conv_hist_dev, 0,
+            if (lw.ple.active && lw.ple.conv_hist_dev && qwen4_mtp_.ple_snap_conv_hist) {
+                if (!(rst = dev.copy_buffer(s, *qwen4_mtp_.ple_snap_conv_hist, 0, *lw.ple.conv_hist_dev, 0,
                                             lw.ple.conv_hist_dev->size_bytes()))) return rst;
-                if (accepted_tokens > 0u && mtp_.ple_save_pk && mtp_.ple_save_pv && mtp_.ple_save_h_in) {
+                if (accepted_tokens > 0u && qwen4_mtp_.ple_save_pk && qwen4_mtp_.ple_save_pv && qwen4_mtp_.ple_save_h_in) {
                     const PleGpuParams pp{
                         .seq_len = accepted_tokens, .hidden_dim = H, .hc_count = HC,
                         .conv_width = ple_state_.conv_width, .dilation = ple_state_.dilation,
                         .rms_eps = cfg_.rms_norm_eps, .add_one = cfg_.rms_norm_add_one,
                     };
-                    if (!(rst = dev.op_ple_gate_conv_add(s, *mtp_.ple_save_pk, *mtp_.ple_save_pv,
+                    if (!(rst = dev.op_ple_gate_conv_add(s, *qwen4_mtp_.ple_save_pk, *qwen4_mtp_.ple_save_pv,
                                                          *lw.ple.norm_key_dev, *lw.ple.norm_query_dev,
                                                          *lw.ple.norm_conv_dev, *lw.ple.conv1d_dev,
-                                                         *lw.ple.conv_hist_dev, *mtp_.ple_save_h_in, pp))) return rst;
+                                                         *lw.ple.conv_hist_dev, *qwen4_mtp_.ple_save_h_in, pp))) return rst;
                 }
             }
-            if (lw.is_gdn && lw.gdn_conv_state_dev && mtp_.gdn_snap_conv[l]) {
-                if (!(rst = dev.copy_buffer(s, *mtp_.gdn_snap_conv[l], 0, *lw.gdn_conv_state_dev, 0,
+            if (lw.is_gdn && lw.gdn_conv_state_dev && qwen4_mtp_.gdn_snap_conv[l]) {
+                if (!(rst = dev.copy_buffer(s, *qwen4_mtp_.gdn_snap_conv[l], 0, *lw.gdn_conv_state_dev, 0,
                                             lw.gdn_conv_state_dev->size_bytes()))) return rst;
-                if (!(rst = dev.copy_buffer(s, *mtp_.gdn_snap_ssm[l], 0, *lw.gdn_ssm_state_dev, 0,
+                if (!(rst = dev.copy_buffer(s, *qwen4_mtp_.gdn_snap_ssm[l], 0, *lw.gdn_ssm_state_dev, 0,
                                             lw.gdn_ssm_state_dev->size_bytes()))) return rst;
-                if (accepted_tokens > 0u && mtp_.gdn_save_qkvz[l] && mtp_.gdn_save_ba[l]) {
+                if (accepted_tokens > 0u && qwen4_mtp_.gdn_save_qkvz[l] && qwen4_mtp_.gdn_save_ba[l]) {
                     const uint32_t R = std::max<uint32_t>(1u, cfg_.gdn_householder_count);
                     const uint32_t conv_d = lw.gdn_state.conv_dim;
                     const uint32_t nk = lw.gdn_state.n_k_heads;
@@ -575,8 +576,8 @@ Status TransformerModel::mtp_rollback_gdn(uint32_t accepted_tokens) {
                         .householder_count = R, .decay_min = cfg_.gdn_decay_min,
                         .gate_before_norm = cfg_.gdn_gate_before_norm,
                     };
-                    const Buffer* a_sep = (l < mtp_.gdn_save_a.size() && mtp_.gdn_save_a[l]) ? mtp_.gdn_save_a[l].get() : nullptr;
-                    if (!(rst = dev.op_gdn_step(s, *mtp_.gdn_save_qkvz[l], nullptr, *mtp_.gdn_save_ba[l], a_sep,
+                    const Buffer* a_sep = (l < qwen4_mtp_.gdn_save_a.size() && qwen4_mtp_.gdn_save_a[l]) ? qwen4_mtp_.gdn_save_a[l].get() : nullptr;
+                    if (!(rst = dev.op_gdn_step(s, *qwen4_mtp_.gdn_save_qkvz[l], nullptr, *qwen4_mtp_.gdn_save_ba[l], a_sep,
                                                 *lw.gdn_conv_w_dev, lw.gdn_a_log_dev.get(),
                                                 lw.gdn_dt_bias_dev.get(), lw.gdn_norm_w_dev.get(),
                                                 *lw.gdn_conv_state_dev, *lw.gdn_ssm_state_dev,
@@ -589,10 +590,10 @@ Status TransformerModel::mtp_rollback_gdn(uint32_t accepted_tokens) {
 
     // CUDA-graph 30-layer GDN + PLE rollback (slots 10/11 for accepted=1,2 -> 1 launch instead of 92!)
     if ((accepted_tokens == 1u || accepted_tokens == 2u) &&
-        single_gpu_graph_eligible_ && dev.supports_decode_graph() && mtp_.active) {
+        single_gpu_graph_eligible_ && dev.supports_decode_graph() && qwen4_mtp_.active) {
         const uint32_t idx = accepted_tokens - 1u;
         const uint32_t rb_slot = 10u + idx;
-        int& rgs = mtp_.rb_graph_state[idx];
+        int& rgs = qwen4_mtp_.rb_graph_state[idx];
         if (rgs == 2) {
             return dev.launch_decode_graph(0u, rb_slot);
         }
@@ -618,8 +619,8 @@ Status TransformerModel::mtp_rollback_gdn(uint32_t accepted_tokens) {
 
 Status TransformerModel::mtp_kv_prefill(const Buffer& h_wide, std::span<const int32_t> next_tokens,
                                         uint32_t mtp_pos_offset) {
-    if (!mtp_.active || !mtp_.dev || next_tokens.empty()) return Status::ok();
-    Device& dev = *mtp_.dev;
+    if (!qwen4_mtp_.active || !qwen4_mtp_.dev || next_tokens.empty()) return Status::ok();
+    Device& dev = *qwen4_mtp_.dev;
     Stream& s = dev.default_stream();
     auto& sc = scratch_for(dev);
     const uint32_t H = cfg_.hidden_size;
@@ -637,12 +638,12 @@ Status TransformerModel::mtp_kv_prefill(const Buffer& h_wide, std::span<const in
         const std::size_t h_bytes = static_cast<std::size_t>(n) * H * sizeof(float);
         const std::size_t st_bytes = static_cast<std::size_t>(n) * stream_dim * sizeof(float);
 
-        auto hn_or = ensure_scratch(dev, mtp_.h_norm_b, st_bytes);
-        auto er_or = ensure_scratch(dev, mtp_.e_raw_b, h_bytes);
-        auto en_or = ensure_scratch(dev, mtp_.e_norm_b, h_bytes);
-        auto ep_or = ensure_scratch(dev, mtp_.e_proj_b, h_bytes);
-        auto ew_or = ensure_scratch(dev, mtp_.e_wide_b, st_bytes);
-        auto rh_or = ensure_scratch(dev, mtp_.res_hc_b, st_bytes);
+        auto hn_or = ensure_scratch(dev, qwen4_mtp_.h_norm_b, st_bytes);
+        auto er_or = ensure_scratch(dev, qwen4_mtp_.e_raw_b, h_bytes);
+        auto en_or = ensure_scratch(dev, qwen4_mtp_.e_norm_b, h_bytes);
+        auto ep_or = ensure_scratch(dev, qwen4_mtp_.e_proj_b, h_bytes);
+        auto ew_or = ensure_scratch(dev, qwen4_mtp_.e_wide_b, st_bytes);
+        auto rh_or = ensure_scratch(dev, qwen4_mtp_.res_hc_b, st_bytes);
         if (!hn_or || !er_or || !en_or || !ep_or || !ew_or || !rh_or) {
             return Status::out_of_memory("MTP kv_prefill scratch failed");
         }
@@ -656,13 +657,13 @@ Status TransformerModel::mtp_kv_prefill(const Buffer& h_wide, std::span<const in
 
         // 1. Upload embeddings for next_tokens[off..off+n-1] -> e_raw_b (zero-alloc pinned async when fits!)
         const bool can_graph_kvref =
-            (off == 0u) && (n == 1u || n == 2u) && (&h_wide == mtp_.last_trunk_h.get()) &&
+            (off == 0u) && (n == 1u || n == 2u) && (&h_wide == qwen4_mtp_.last_trunk_h.get()) &&
             single_gpu_graph_eligible_ && dev.supports_decode_graph() && (stats_.mtp_verify_steps >= 2u);
         if (host_tok_embd_.valid()) {
-            const bool use_pin = (mtp_.verify_emb_pin && mtp_.verify_emb_pin->host_ptr() &&
-                                  mtp_.verify_emb_pin->size_bytes() >= h_bytes);
+            const bool use_pin = (qwen4_mtp_.verify_emb_pin && qwen4_mtp_.verify_emb_pin->host_ptr() &&
+                                  qwen4_mtp_.verify_emb_pin->size_bytes() >= h_bytes);
             std::vector<float> emb_fb;
-            float* ep = use_pin ? static_cast<float*>(mtp_.verify_emb_pin->host_ptr())
+            float* ep = use_pin ? static_cast<float*>(qwen4_mtp_.verify_emb_pin->host_ptr())
                                 : (emb_fb.assign(static_cast<std::size_t>(n) * H, 0.0f), emb_fb.data());
             const auto* tb = static_cast<const uint8_t*>(host_tok_embd_.data);
             for (uint32_t t = 0u; t < n; ++t) {
@@ -705,45 +706,45 @@ Status TransformerModel::mtp_kv_prefill(const Buffer& h_wide, std::span<const in
         auto run_kvref_gpu = [&]() -> Status {
             Status kst = Status::ok();
             if (grouped_hnorm) {
-                if (!(kst = dev.op_hc_norm(s, *h_src, *mtp_.hnorm.buf, **hn_or,
+                if (!(kst = dev.op_hc_norm(s, *h_src, *qwen4_mtp_.hnorm.buf, **hn_or,
                                            {.tokens = n, .hidden_dim = H, .hc_count = HC,
                                             .eps = cfg_.rms_norm_eps, .add_one = cfg_.rms_norm_add_one}))) return kst;
             } else {
-                if (!(kst = dev.op_rmsnorm(s, *h_src, *mtp_.hnorm.buf, **hn_or,
+                if (!(kst = dev.op_rmsnorm(s, *h_src, *qwen4_mtp_.hnorm.buf, **hn_or,
                                            {.rows = n, .cols = stream_dim, .eps = cfg_.rms_norm_eps,
                                             .add_one = cfg_.rms_norm_add_one}))) return kst;
             }
-            if (!(kst = dev.op_rmsnorm(s, **er_or, *mtp_.enorm.buf, **en_or,
+            if (!(kst = dev.op_rmsnorm(s, **er_or, *qwen4_mtp_.enorm.buf, **en_or,
                                        {.rows = n, .cols = H, .eps = cfg_.rms_norm_eps,
                                         .add_one = cfg_.rms_norm_add_one}))) return kst;
-            if (!(kst = dev.op_gemm(s, **en_or, *mtp_.eh_proj_e.buf, **ep_or,
-                                    {.M = n, .N = H, .K = H, .trans_b = true, .b_dtype = mtp_.eh_proj_e.dtype}))) return kst;
+            if (!(kst = dev.op_gemm(s, **en_or, *qwen4_mtp_.eh_proj_e.buf, **ep_or,
+                                    {.M = n, .N = H, .K = H, .trans_b = true, .b_dtype = qwen4_mtp_.eh_proj_e.dtype}))) return kst;
             if (!(kst = dev.op_hc_enter(s, **ep_or, **ew_or, {.tokens = n, .hidden_dim = H, .hc_count = HC}))) return kst;
-            if (!(kst = dev.op_gemm(s, **hn_or, *mtp_.eh_proj_h.buf, **rh_or,
-                                    {.M = n * HC, .N = H, .K = H, .trans_b = true, .b_dtype = mtp_.eh_proj_h.dtype}))) return kst;
+            if (!(kst = dev.op_gemm(s, **hn_or, *qwen4_mtp_.eh_proj_h.buf, **rh_or,
+                                    {.M = n * HC, .N = H, .K = H, .trans_b = true, .b_dtype = qwen4_mtp_.eh_proj_h.dtype}))) return kst;
             if (!(kst = dev.op_add(s, **rh_or, **ew_or, **rh_or, {.count = n * stream_dim}))) return kst;
-            if (!(kst = run_hc_read(dev, **rh_or, mtp_.hc_attn, **x_or, inj_or->get(), n))) return kst;
-            if (!(kst = dev.op_gemm(s, **x_or, *mtp_.wk.buf, **kb_or,
-                                    {.M = n, .N = kv_dim, .K = H, .trans_b = true, .b_dtype = mtp_.wk.dtype}))) return kst;
-            if (!(kst = dev.op_gemm(s, **x_or, *mtp_.wv.buf, **vb_or,
-                                    {.M = n, .N = kv_dim, .K = H, .trans_b = true, .b_dtype = mtp_.wv.dtype}))) return kst;
+            if (!(kst = run_hc_read(dev, **rh_or, qwen4_mtp_.hc_attn, **x_or, inj_or->get(), n))) return kst;
+            if (!(kst = dev.op_gemm(s, **x_or, *qwen4_mtp_.wk.buf, **kb_or,
+                                    {.M = n, .N = kv_dim, .K = H, .trans_b = true, .b_dtype = qwen4_mtp_.wk.dtype}))) return kst;
+            if (!(kst = dev.op_gemm(s, **x_or, *qwen4_mtp_.wv.buf, **vb_or,
+                                    {.M = n, .N = kv_dim, .K = H, .trans_b = true, .b_dtype = qwen4_mtp_.wv.dtype}))) return kst;
             const QkNormRopeParams rp{
                 .tokens = n, .n_q_heads = 0u, .n_kv_heads = n_kvh, .head_dim = hd,
                 .pos_offset = mtp_pos_offset + off, .theta = cfg_.rope_theta, .eps = cfg_.rms_norm_eps,
                 .neox_style = cfg_.rope_neox, .add_one = cfg_.rms_norm_add_one, .rope_dim = cfg_.rope_dim,
             };
-            if (!(kst = dev.op_qk_norm_rope(s, **kb_or, **kb_or, nullptr, mtp_.k_norm.buf.get(), rp))) return kst;
+            if (!(kst = dev.op_qk_norm_rope(s, **kb_or, **kb_or, nullptr, qwen4_mtp_.k_norm.buf.get(), rp))) return kst;
             const KvStoreParams ksp{
                 .seq_q = n, .n_kv_heads = n_kvh, .head_dim = hd,
-                .dst_pos_offset = mtp_pos_offset + off, .kv_dtype = mtp_.kv_dtype,
+                .dst_pos_offset = mtp_pos_offset + off, .kv_dtype = qwen4_mtp_.kv_dtype,
             };
-            return dev.op_kv_store(s, **kb_or, **vb_or, *mtp_.kv_k, *mtp_.kv_v, ksp);
+            return dev.op_kv_store(s, **kb_or, **vb_or, *qwen4_mtp_.kv_k, *qwen4_mtp_.kv_v, ksp);
         };
 
         if (can_graph_kvref) {
             const uint32_t kidx = n - 1u;
             const uint32_t kv_slot = 8u + kidx;
-            int& kgs = mtp_.kvref_graph_state[kidx];
+            int& kgs = qwen4_mtp_.kvref_graph_state[kidx];
             if (kgs == 2) {
                 if (!(st = dev.launch_decode_graph(mtp_pos_offset + off, kv_slot))) return st;
                 continue;
@@ -773,7 +774,7 @@ Status TransformerModel::mtp_kv_prefill(const Buffer& h_wide, std::span<const in
 
 StatusOr<int32_t> TransformerModel::mtp_draft_step(const Buffer& h_in, int32_t tok_id,
                                                    uint32_t mtp_pos, Buffer& h_out) {
-    Device& dev = *mtp_.dev;
+    Device& dev = *qwen4_mtp_.dev;
     Stream& s = dev.default_stream();
     auto& sc = scratch_for(dev);
     const uint32_t H = cfg_.hidden_size;
@@ -790,12 +791,12 @@ StatusOr<int32_t> TransformerModel::mtp_draft_step(const Buffer& h_in, int32_t t
     const std::size_t h_bytes = static_cast<std::size_t>(H) * sizeof(float);
     const std::size_t st_bytes = static_cast<std::size_t>(stream_dim) * sizeof(float);
 
-    auto hn_or = ensure_scratch(dev, mtp_.h_norm_b, st_bytes);
-    auto er_or = ensure_scratch(dev, mtp_.e_raw_b, h_bytes);
-    auto en_or = ensure_scratch(dev, mtp_.e_norm_b, h_bytes);
-    auto ep_or = ensure_scratch(dev, mtp_.e_proj_b, h_bytes);
-    auto ew_or = ensure_scratch(dev, mtp_.e_wide_b, st_bytes);
-    auto rh_or = ensure_scratch(dev, mtp_.res_hc_b, st_bytes);
+    auto hn_or = ensure_scratch(dev, qwen4_mtp_.h_norm_b, st_bytes);
+    auto er_or = ensure_scratch(dev, qwen4_mtp_.e_raw_b, h_bytes);
+    auto en_or = ensure_scratch(dev, qwen4_mtp_.e_norm_b, h_bytes);
+    auto ep_or = ensure_scratch(dev, qwen4_mtp_.e_proj_b, h_bytes);
+    auto ew_or = ensure_scratch(dev, qwen4_mtp_.e_wide_b, st_bytes);
+    auto rh_or = ensure_scratch(dev, qwen4_mtp_.res_hc_b, st_bytes);
     auto x_or = ensure_scratch(dev, sc.norm, h_bytes);
     auto inj_or = ensure_scratch(dev, sc.hc_inj, static_cast<std::size_t>(HC) * sizeof(float));
     auto qg_or = ensure_scratch(dev, sc.gdn_qkvz, static_cast<std::size_t>(2u * Q_dim) * sizeof(float));
@@ -807,36 +808,36 @@ StatusOr<int32_t> TransformerModel::mtp_draft_step(const Buffer& h_in, int32_t t
     auto po_or = ensure_scratch(dev, sc.proj_out, h_bytes);
     auto rl_or = ensure_scratch(dev, sc.moe_logits, static_cast<std::size_t>(E) * sizeof(float));
     auto mo_or = ensure_scratch(dev, sc.moe_out, h_bytes);
-    auto vn_or = ensure_scratch(dev, mtp_.verify_norm, h_bytes);
+    auto vn_or = ensure_scratch(dev, qwen4_mtp_.verify_norm, h_bytes);
     if (!hn_or || !er_or || !en_or || !ep_or || !ew_or || !rh_or ||
         !x_or || !inj_or || !qg_or || !qb_or || !qgb_or || !kb_or || !vb_or ||
         !ao_or || !po_or || !rl_or || !mo_or || !vn_or) {
         return Status::out_of_memory("MTP draft_step scratch failed");
     }
 
-    const bool has_shexp = (mtp_.shexp_gate.buf && mtp_.shexp_up.buf && mtp_.shexp_down.buf);
+    const bool has_shexp = (qwen4_mtp_.shexp_gate.buf && qwen4_mtp_.shexp_up.buf && qwen4_mtp_.shexp_down.buf);
     if (has_shexp) {
         const std::size_t sff_b = static_cast<std::size_t>(sff) * sizeof(float);
         if (!ensure_scratch(dev, sc.shexp_gate, sff_b) ||
             !ensure_scratch(dev, sc.shexp_up, sff_b) ||
             !ensure_scratch(dev, sc.shexp_act, sff_b) ||
-            !ensure_scratch(dev, mtp_.shexp_out_b, h_bytes) ||
-            (mtp_.shexp_gate_inp.buf && !ensure_scratch(dev, sc.shexp_sg, sizeof(float)))) {
+            !ensure_scratch(dev, qwen4_mtp_.shexp_out_b, h_bytes) ||
+            (qwen4_mtp_.shexp_gate_inp.buf && !ensure_scratch(dev, sc.shexp_sg, sizeof(float)))) {
             return Status::out_of_memory("MTP draft_step shexp scratch failed");
         }
     }
 
     Status st = Status::ok();
     // Always stage input into h_carry when caller passes a different buffer so CUDA Graph Slot 2 has a fixed pointer!
-    if (&h_in != mtp_.h_carry.get()) {
-        if (!(st = dev.copy_buffer(s, h_in, 0, *mtp_.h_carry, 0, st_bytes))) return st;
+    if (&h_in != qwen4_mtp_.h_carry.get()) {
+        if (!(st = dev.copy_buffer(s, h_in, 0, *qwen4_mtp_.h_carry, 0, st_bytes))) return st;
     }
 
     // Upload token embedding into e_raw_b via zero-alloc pinned host staging!
     if (host_tok_embd_.valid()) {
         std::vector<float> emb_fb;
-        float* ep = (mtp_.emb_pin && mtp_.emb_pin->host_ptr())
-                        ? static_cast<float*>(mtp_.emb_pin->host_ptr())
+        float* ep = (qwen4_mtp_.emb_pin && qwen4_mtp_.emb_pin->host_ptr())
+                        ? static_cast<float*>(qwen4_mtp_.emb_pin->host_ptr())
                         : (emb_fb.resize(H), emb_fb.data());
         if (tok_id >= 0 && static_cast<uint64_t>(tok_id) < host_tok_embd_.num_rows) {
             const auto* tb = static_cast<const uint8_t*>(host_tok_embd_.data);
@@ -858,12 +859,12 @@ StatusOr<int32_t> TransformerModel::mtp_draft_step(const Buffer& h_in, int32_t t
     }
 
     std::vector<float> rl_fb, x_fb, out_fb;
-    const bool have_pins = (mtp_.rtr_pin && mtp_.rtr_pin->host_ptr() &&
-                            mtp_.x_pin && mtp_.x_pin->host_ptr() &&
-                            mtp_.out_pin && mtp_.out_pin->host_ptr());
-    float* rl_p  = have_pins ? static_cast<float*>(mtp_.rtr_pin->host_ptr()) : (rl_fb.resize(E), rl_fb.data());
-    float* x_p   = have_pins ? static_cast<float*>(mtp_.x_pin->host_ptr())   : (x_fb.resize(H), x_fb.data());
-    float* out_p = have_pins ? static_cast<float*>(mtp_.out_pin->host_ptr()) : (out_fb.resize(H), out_fb.data());
+    const bool have_pins = (qwen4_mtp_.rtr_pin && qwen4_mtp_.rtr_pin->host_ptr() &&
+                            qwen4_mtp_.x_pin && qwen4_mtp_.x_pin->host_ptr() &&
+                            qwen4_mtp_.out_pin && qwen4_mtp_.out_pin->host_ptr());
+    float* rl_p  = have_pins ? static_cast<float*>(qwen4_mtp_.rtr_pin->host_ptr()) : (rl_fb.resize(E), rl_fb.data());
+    float* x_p   = have_pins ? static_cast<float*>(qwen4_mtp_.x_pin->host_ptr())   : (x_fb.resize(H), x_fb.data());
+    float* out_p = have_pins ? static_cast<float*>(qwen4_mtp_.out_pin->host_ptr()) : (out_fb.resize(H), out_fb.data());
 
     const bool grouped_hnorm = []() {
         const char* v = std::getenv("SI_MTP_HNORM_GROUPED");
@@ -873,55 +874,55 @@ StatusOr<int32_t> TransformerModel::mtp_draft_step(const Buffer& h_in, int32_t t
     auto run_part1 = [&]() -> Status {
         Status s1 = Status::ok();
         if (grouped_hnorm) {
-            if (!(s1 = dev.op_hc_norm(s, *mtp_.h_carry, *mtp_.hnorm.buf, **hn_or,
+            if (!(s1 = dev.op_hc_norm(s, *qwen4_mtp_.h_carry, *qwen4_mtp_.hnorm.buf, **hn_or,
                                       {.tokens = 1u, .hidden_dim = H, .hc_count = HC,
                                        .eps = cfg_.rms_norm_eps, .add_one = cfg_.rms_norm_add_one}))) return s1;
         } else {
-            if (!(s1 = dev.op_rmsnorm(s, *mtp_.h_carry, *mtp_.hnorm.buf, **hn_or,
+            if (!(s1 = dev.op_rmsnorm(s, *qwen4_mtp_.h_carry, *qwen4_mtp_.hnorm.buf, **hn_or,
                                       {.rows = 1u, .cols = stream_dim, .eps = cfg_.rms_norm_eps,
                                        .add_one = cfg_.rms_norm_add_one}))) return s1;
         }
-        if (!(s1 = dev.op_rmsnorm(s, **er_or, *mtp_.enorm.buf, **en_or,
+        if (!(s1 = dev.op_rmsnorm(s, **er_or, *qwen4_mtp_.enorm.buf, **en_or,
                                   {.rows = 1u, .cols = H, .eps = cfg_.rms_norm_eps,
                                    .add_one = cfg_.rms_norm_add_one}))) return s1;
-        if (!(s1 = dev.op_gemm(s, **en_or, *mtp_.eh_proj_e.buf, **ep_or,
-                               {.M = 1u, .N = H, .K = H, .trans_b = true, .b_dtype = mtp_.eh_proj_e.dtype}))) return s1;
+        if (!(s1 = dev.op_gemm(s, **en_or, *qwen4_mtp_.eh_proj_e.buf, **ep_or,
+                               {.M = 1u, .N = H, .K = H, .trans_b = true, .b_dtype = qwen4_mtp_.eh_proj_e.dtype}))) return s1;
         if (!(s1 = dev.op_hc_enter(s, **ep_or, **ew_or, {.tokens = 1u, .hidden_dim = H, .hc_count = HC}))) return s1;
-        if (!(s1 = dev.op_gemm(s, **hn_or, *mtp_.eh_proj_h.buf, **rh_or,
-                               {.M = HC, .N = H, .K = H, .trans_b = true, .b_dtype = mtp_.eh_proj_h.dtype}))) return s1;
+        if (!(s1 = dev.op_gemm(s, **hn_or, *qwen4_mtp_.eh_proj_h.buf, **rh_or,
+                               {.M = HC, .N = H, .K = H, .trans_b = true, .b_dtype = qwen4_mtp_.eh_proj_h.dtype}))) return s1;
         if (!(s1 = dev.op_add(s, **rh_or, **ew_or, **rh_or, {.count = stream_dim}))) return s1;
 
-        if (!(s1 = run_hc_read(dev, **rh_or, mtp_.hc_attn, **x_or, inj_or->get(), 1u))) return s1;
-        if (!(s1 = dev.op_gemm(s, **x_or, *mtp_.wq.buf, **qg_or,
-                               {.M = 1u, .N = 2u * Q_dim, .K = H, .trans_b = true, .b_dtype = mtp_.wq.dtype}))) return s1;
+        if (!(s1 = run_hc_read(dev, **rh_or, qwen4_mtp_.hc_attn, **x_or, inj_or->get(), 1u))) return s1;
+        if (!(s1 = dev.op_gemm(s, **x_or, *qwen4_mtp_.wq.buf, **qg_or,
+                               {.M = 1u, .N = 2u * Q_dim, .K = H, .trans_b = true, .b_dtype = qwen4_mtp_.wq.dtype}))) return s1;
         if (!(s1 = dev.op_q_gate_split(s, **qg_or, **qb_or, **qgb_or,
                                        {.tokens = 1u, .n_heads = cfg_.num_heads, .head_dim = hd}))) return s1;
-        if (!(s1 = dev.op_gemm(s, **x_or, *mtp_.wk.buf, **kb_or,
-                               {.M = 1u, .N = kv_dim, .K = H, .trans_b = true, .b_dtype = mtp_.wk.dtype}))) return s1;
-        if (!(s1 = dev.op_gemm(s, **x_or, *mtp_.wv.buf, **vb_or,
-                               {.M = 1u, .N = kv_dim, .K = H, .trans_b = true, .b_dtype = mtp_.wv.dtype}))) return s1;
-        if (!(s1 = dev.op_qk_norm_rope(s, **qb_or, **kb_or, mtp_.q_norm.buf.get(), mtp_.k_norm.buf.get(),
+        if (!(s1 = dev.op_gemm(s, **x_or, *qwen4_mtp_.wk.buf, **kb_or,
+                               {.M = 1u, .N = kv_dim, .K = H, .trans_b = true, .b_dtype = qwen4_mtp_.wk.dtype}))) return s1;
+        if (!(s1 = dev.op_gemm(s, **x_or, *qwen4_mtp_.wv.buf, **vb_or,
+                               {.M = 1u, .N = kv_dim, .K = H, .trans_b = true, .b_dtype = qwen4_mtp_.wv.dtype}))) return s1;
+        if (!(s1 = dev.op_qk_norm_rope(s, **qb_or, **kb_or, qwen4_mtp_.q_norm.buf.get(), qwen4_mtp_.k_norm.buf.get(),
                                        {.tokens = 1u, .n_q_heads = cfg_.num_heads, .n_kv_heads = n_kvh,
                                         .head_dim = hd, .pos_offset = mtp_pos, .theta = cfg_.rope_theta,
                                         .eps = cfg_.rms_norm_eps, .neox_style = cfg_.rope_neox,
                                         .add_one = cfg_.rms_norm_add_one, .rope_dim = cfg_.rope_dim}))) return s1;
-        if (!(s1 = dev.op_kv_store(s, **kb_or, **vb_or, *mtp_.kv_k, *mtp_.kv_v,
+        if (!(s1 = dev.op_kv_store(s, **kb_or, **vb_or, *qwen4_mtp_.kv_k, *qwen4_mtp_.kv_v,
                                    {.seq_q = 1u, .n_kv_heads = n_kvh, .head_dim = hd,
-                                    .dst_pos_offset = mtp_pos, .kv_dtype = mtp_.kv_dtype}))) return s1;
-        if (!(s1 = dev.op_attention(s, **qb_or, *mtp_.kv_k, *mtp_.kv_v, **ao_or,
+                                    .dst_pos_offset = mtp_pos, .kv_dtype = qwen4_mtp_.kv_dtype}))) return s1;
+        if (!(s1 = dev.op_attention(s, **qb_or, *qwen4_mtp_.kv_k, *qwen4_mtp_.kv_v, **ao_or,
                                     {.seq_q = 1u, .seq_kv = mtp_pos + 1u,
                                      .n_heads = cfg_.num_heads, .n_kv_heads = n_kvh, .head_dim = hd,
                                      .pos_offset = mtp_pos, .scale = 0.0f, .causal = true,
                                      .sliding_window = 0u, .logit_softcap = cfg_.attn_logit_softcapping,
-                                     .kv_dtype = mtp_.kv_dtype}))) return s1;
+                                     .kv_dtype = qwen4_mtp_.kv_dtype}))) return s1;
         if (!(s1 = dev.op_sigmoid_mul(s, **qgb_or, **ao_or, {.rows = 1u, .cols = Q_dim, .scalar_gate = false}))) return s1;
-        if (!(s1 = dev.op_gemm(s, **ao_or, *mtp_.wo.buf, **po_or,
-                               {.M = 1u, .N = H, .K = Q_dim, .trans_b = true, .b_dtype = mtp_.wo.dtype}))) return s1;
+        if (!(s1 = dev.op_gemm(s, **ao_or, *qwen4_mtp_.wo.buf, **po_or,
+                               {.M = 1u, .N = H, .K = Q_dim, .trans_b = true, .b_dtype = qwen4_mtp_.wo.dtype}))) return s1;
         if (!(s1 = run_hc_write(dev, **po_or, **inj_or, **rh_or, 1u))) return s1;
 
-        if (!(s1 = run_hc_read(dev, **rh_or, mtp_.hc_ffn, **x_or, inj_or->get(), 1u))) return s1;
-        if (!(s1 = dev.op_gemm(s, **x_or, *mtp_.moe_router.buf, **rl_or,
-                               {.M = 1u, .N = E, .K = H, .trans_b = true, .b_dtype = mtp_.moe_router.dtype}))) return s1;
+        if (!(s1 = run_hc_read(dev, **rh_or, qwen4_mtp_.hc_ffn, **x_or, inj_or->get(), 1u))) return s1;
+        if (!(s1 = dev.op_gemm(s, **x_or, *qwen4_mtp_.moe_router.buf, **rl_or,
+                               {.M = 1u, .N = E, .K = H, .trans_b = true, .b_dtype = qwen4_mtp_.moe_router.dtype}))) return s1;
         if (have_pins) {
             if (!(s1 = dev.copy_from_device_async(s, rl_p, **rl_or, 0, static_cast<std::size_t>(E) * sizeof(float)))) return s1;
             if (!(s1 = dev.copy_from_device_async(s, x_p, **x_or, 0, h_bytes))) return s1;
@@ -932,18 +933,18 @@ StatusOr<int32_t> TransformerModel::mtp_draft_step(const Buffer& h_in, int32_t t
     auto run_shexp_async = [&]() -> Status {
         if (!has_shexp) return Status::ok();
         Status s1 = Status::ok();
-        if (!(s1 = dev.op_gemm(s, **x_or, *mtp_.shexp_gate.buf, *sc.shexp_gate,
-                               {.M = 1u, .N = sff, .K = H, .trans_b = true, .b_dtype = mtp_.shexp_gate.dtype}))) return s1;
-        if (!(s1 = dev.op_gemm(s, **x_or, *mtp_.shexp_up.buf, *sc.shexp_up,
-                               {.M = 1u, .N = sff, .K = H, .trans_b = true, .b_dtype = mtp_.shexp_up.dtype}))) return s1;
+        if (!(s1 = dev.op_gemm(s, **x_or, *qwen4_mtp_.shexp_gate.buf, *sc.shexp_gate,
+                               {.M = 1u, .N = sff, .K = H, .trans_b = true, .b_dtype = qwen4_mtp_.shexp_gate.dtype}))) return s1;
+        if (!(s1 = dev.op_gemm(s, **x_or, *qwen4_mtp_.shexp_up.buf, *sc.shexp_up,
+                               {.M = 1u, .N = sff, .K = H, .trans_b = true, .b_dtype = qwen4_mtp_.shexp_up.dtype}))) return s1;
         if (!(s1 = dev.op_silu_mul(s, *sc.shexp_gate, *sc.shexp_up, *sc.shexp_act,
                                    {.count = sff, .gelu = cfg_.use_gelu}))) return s1;
-        if (!(s1 = dev.op_gemm(s, *sc.shexp_act, *mtp_.shexp_down.buf, *mtp_.shexp_out_b,
-                               {.M = 1u, .N = H, .K = sff, .trans_b = true, .b_dtype = mtp_.shexp_down.dtype}))) return s1;
-        if (mtp_.shexp_gate_inp.buf) {
-            if (!(s1 = dev.op_gemm(s, **x_or, *mtp_.shexp_gate_inp.buf, *sc.shexp_sg,
-                                   {.M = 1u, .N = 1u, .K = H, .trans_b = true, .b_dtype = mtp_.shexp_gate_inp.dtype}))) return s1;
-            if (!(s1 = dev.op_sigmoid_mul(s, *sc.shexp_sg, *mtp_.shexp_out_b,
+        if (!(s1 = dev.op_gemm(s, *sc.shexp_act, *qwen4_mtp_.shexp_down.buf, *qwen4_mtp_.shexp_out_b,
+                               {.M = 1u, .N = H, .K = sff, .trans_b = true, .b_dtype = qwen4_mtp_.shexp_down.dtype}))) return s1;
+        if (qwen4_mtp_.shexp_gate_inp.buf) {
+            if (!(s1 = dev.op_gemm(s, **x_or, *qwen4_mtp_.shexp_gate_inp.buf, *sc.shexp_sg,
+                                   {.M = 1u, .N = 1u, .K = H, .trans_b = true, .b_dtype = qwen4_mtp_.shexp_gate_inp.dtype}))) return s1;
+            if (!(s1 = dev.op_sigmoid_mul(s, *sc.shexp_sg, *qwen4_mtp_.shexp_out_b,
                                           {.rows = 1u, .cols = H, .scalar_gate = true}))) return s1;
         }
         return Status::ok();
@@ -952,16 +953,16 @@ StatusOr<int32_t> TransformerModel::mtp_draft_step(const Buffer& h_in, int32_t t
     auto run_part2 = [&]() -> Status {
         Status s1 = Status::ok();
         if (has_shexp) {
-            if (!(s1 = dev.op_add(s, **mo_or, *mtp_.shexp_out_b, **mo_or, {.count = H}))) return s1;
+            if (!(s1 = dev.op_add(s, **mo_or, *qwen4_mtp_.shexp_out_b, **mo_or, {.count = H}))) return s1;
         }
         if (!(s1 = run_hc_write(dev, **mo_or, **inj_or, **rh_or, 1u))) return s1;
-        if (!(s1 = dev.copy_buffer(s, **rh_or, 0, *mtp_.h_carry, 0, st_bytes))) return s1;
-        if (!(s1 = run_hc_read(dev, **rh_or, mtp_.hc_head, **vn_or, nullptr, 1u))) return s1;
-        if (mtp_.dhead_1bit_ready) {
-            return dev.op_draft_head_1bit_argmax_launch(s, **vn_or, *mtp_.dhead_signs, *mtp_.dhead_scales,
-                                                        *lm_head_.buf, lm_head_.dtype, mtp_.dhead_vocab, H);
+        if (!(s1 = dev.copy_buffer(s, **rh_or, 0, *qwen4_mtp_.h_carry, 0, st_bytes))) return s1;
+        if (!(s1 = run_hc_read(dev, **rh_or, qwen4_mtp_.hc_head, **vn_or, nullptr, 1u))) return s1;
+        if (qwen4_mtp_.dhead_1bit_ready) {
+            return dev.op_draft_head_1bit_argmax_launch(s, **vn_or, *qwen4_mtp_.dhead_signs, *qwen4_mtp_.dhead_scales,
+                                                        *lm_head_.buf, lm_head_.dtype, qwen4_mtp_.dhead_vocab, H);
         }
-        auto vl_or = ensure_scratch(dev, mtp_.verify_logits, static_cast<std::size_t>(cfg_.vocab_size) * sizeof(float));
+        auto vl_or = ensure_scratch(dev, qwen4_mtp_.verify_logits, static_cast<std::size_t>(cfg_.vocab_size) * sizeof(float));
         if (!vl_or) return Status::out_of_memory("MTP draft_step logits scratch failed");
         if (!(s1 = dev.op_gemm(s, **vn_or, *lm_head_.buf, **vl_or,
                                {.M = 1u, .N = cfg_.vocab_size, .K = H, .trans_b = true, .b_dtype = lm_head_.dtype}))) return s1;
@@ -969,112 +970,112 @@ StatusOr<int32_t> TransformerModel::mtp_draft_step(const Buffer& h_in, int32_t t
     };
 
     // Ultra-fast 100%-GPU Single-CUDA-Graph Draft Path (ZERO D2H sync, ZERO CPU MoE, ~0.16ms/draft!)
-    if (mtp_.gpu_gate_exps.buf && mtp_.gpu_up_exps.buf && mtp_.gpu_down_exps.buf) {
+    if (qwen4_mtp_.gpu_gate_exps.buf && qwen4_mtp_.gpu_up_exps.buf && qwen4_mtp_.gpu_down_exps.buf) {
         auto run_full_gpu_draft = [&]() -> Status {
             Status s1 = Status::ok();
             if (grouped_hnorm) {
-                if (!(s1 = dev.op_hc_norm(s, *mtp_.h_carry, *mtp_.hnorm.buf, **hn_or,
+                if (!(s1 = dev.op_hc_norm(s, *qwen4_mtp_.h_carry, *qwen4_mtp_.hnorm.buf, **hn_or,
                                           {.tokens = 1u, .hidden_dim = H, .hc_count = HC,
                                            .eps = cfg_.rms_norm_eps, .add_one = cfg_.rms_norm_add_one}))) return s1;
             } else {
-                if (!(s1 = dev.op_rmsnorm(s, *mtp_.h_carry, *mtp_.hnorm.buf, **hn_or,
+                if (!(s1 = dev.op_rmsnorm(s, *qwen4_mtp_.h_carry, *qwen4_mtp_.hnorm.buf, **hn_or,
                                           {.rows = 1u, .cols = stream_dim, .eps = cfg_.rms_norm_eps,
                                            .add_one = cfg_.rms_norm_add_one}))) return s1;
             }
-            if (!(s1 = dev.op_rmsnorm(s, **er_or, *mtp_.enorm.buf, **en_or,
+            if (!(s1 = dev.op_rmsnorm(s, **er_or, *qwen4_mtp_.enorm.buf, **en_or,
                                       {.rows = 1u, .cols = H, .eps = cfg_.rms_norm_eps,
                                        .add_one = cfg_.rms_norm_add_one}))) return s1;
-            if (!(s1 = dev.op_gemm(s, **en_or, *mtp_.eh_proj_e.buf, **ep_or,
-                                   {.M = 1u, .N = H, .K = H, .trans_b = true, .b_dtype = mtp_.eh_proj_e.dtype}))) return s1;
+            if (!(s1 = dev.op_gemm(s, **en_or, *qwen4_mtp_.eh_proj_e.buf, **ep_or,
+                                   {.M = 1u, .N = H, .K = H, .trans_b = true, .b_dtype = qwen4_mtp_.eh_proj_e.dtype}))) return s1;
             if (!(s1 = dev.op_hc_enter(s, **ep_or, **ew_or, {.tokens = 1u, .hidden_dim = H, .hc_count = HC}))) return s1;
-            if (!(s1 = dev.op_gemm(s, **hn_or, *mtp_.eh_proj_h.buf, **rh_or,
-                                   {.M = HC, .N = H, .K = H, .trans_b = true, .b_dtype = mtp_.eh_proj_h.dtype}))) return s1;
+            if (!(s1 = dev.op_gemm(s, **hn_or, *qwen4_mtp_.eh_proj_h.buf, **rh_or,
+                                   {.M = HC, .N = H, .K = H, .trans_b = true, .b_dtype = qwen4_mtp_.eh_proj_h.dtype}))) return s1;
             if (!(s1 = dev.op_add(s, **rh_or, **ew_or, **rh_or, {.count = stream_dim}))) return s1;
 
-            if (!(s1 = run_hc_read(dev, **rh_or, mtp_.hc_attn, **x_or, inj_or->get(), 1u))) return s1;
-            if (!(s1 = dev.op_gemm(s, **x_or, *mtp_.wq.buf, **qg_or,
-                                   {.M = 1u, .N = 2u * Q_dim, .K = H, .trans_b = true, .b_dtype = mtp_.wq.dtype}))) return s1;
+            if (!(s1 = run_hc_read(dev, **rh_or, qwen4_mtp_.hc_attn, **x_or, inj_or->get(), 1u))) return s1;
+            if (!(s1 = dev.op_gemm(s, **x_or, *qwen4_mtp_.wq.buf, **qg_or,
+                                   {.M = 1u, .N = 2u * Q_dim, .K = H, .trans_b = true, .b_dtype = qwen4_mtp_.wq.dtype}))) return s1;
             if (!(s1 = dev.op_q_gate_split(s, **qg_or, **qb_or, **qgb_or,
                                            {.tokens = 1u, .n_heads = cfg_.num_heads, .head_dim = hd}))) return s1;
-            if (!(s1 = dev.op_gemm(s, **x_or, *mtp_.wk.buf, **kb_or,
-                                   {.M = 1u, .N = kv_dim, .K = H, .trans_b = true, .b_dtype = mtp_.wk.dtype}))) return s1;
-            if (!(s1 = dev.op_gemm(s, **x_or, *mtp_.wv.buf, **vb_or,
-                                   {.M = 1u, .N = kv_dim, .K = H, .trans_b = true, .b_dtype = mtp_.wv.dtype}))) return s1;
-            if (!(s1 = dev.op_qk_norm_rope(s, **qb_or, **kb_or, mtp_.q_norm.buf.get(), mtp_.k_norm.buf.get(),
+            if (!(s1 = dev.op_gemm(s, **x_or, *qwen4_mtp_.wk.buf, **kb_or,
+                                   {.M = 1u, .N = kv_dim, .K = H, .trans_b = true, .b_dtype = qwen4_mtp_.wk.dtype}))) return s1;
+            if (!(s1 = dev.op_gemm(s, **x_or, *qwen4_mtp_.wv.buf, **vb_or,
+                                   {.M = 1u, .N = kv_dim, .K = H, .trans_b = true, .b_dtype = qwen4_mtp_.wv.dtype}))) return s1;
+            if (!(s1 = dev.op_qk_norm_rope(s, **qb_or, **kb_or, qwen4_mtp_.q_norm.buf.get(), qwen4_mtp_.k_norm.buf.get(),
                                            {.tokens = 1u, .n_q_heads = cfg_.num_heads, .n_kv_heads = n_kvh,
                                             .head_dim = hd, .pos_offset = mtp_pos, .theta = cfg_.rope_theta,
                                             .eps = cfg_.rms_norm_eps, .neox_style = cfg_.rope_neox,
                                             .add_one = cfg_.rms_norm_add_one, .rope_dim = cfg_.rope_dim}))) return s1;
-            if (!(s1 = dev.op_kv_store(s, **kb_or, **vb_or, *mtp_.kv_k, *mtp_.kv_v,
+            if (!(s1 = dev.op_kv_store(s, **kb_or, **vb_or, *qwen4_mtp_.kv_k, *qwen4_mtp_.kv_v,
                                        {.seq_q = 1u, .n_kv_heads = n_kvh, .head_dim = hd,
-                                        .dst_pos_offset = mtp_pos, .kv_dtype = mtp_.kv_dtype}))) return s1;
-            if (!(s1 = dev.op_attention(s, **qb_or, *mtp_.kv_k, *mtp_.kv_v, **ao_or,
+                                        .dst_pos_offset = mtp_pos, .kv_dtype = qwen4_mtp_.kv_dtype}))) return s1;
+            if (!(s1 = dev.op_attention(s, **qb_or, *qwen4_mtp_.kv_k, *qwen4_mtp_.kv_v, **ao_or,
                                         {.seq_q = 1u, .seq_kv = mtp_pos + 1u,
                                          .n_heads = cfg_.num_heads, .n_kv_heads = n_kvh, .head_dim = hd,
                                          .pos_offset = mtp_pos, .scale = 0.0f, .causal = true,
                                          .sliding_window = 0u, .logit_softcap = cfg_.attn_logit_softcapping,
-                                         .kv_dtype = mtp_.kv_dtype}))) return s1;
+                                         .kv_dtype = qwen4_mtp_.kv_dtype}))) return s1;
             if (!(s1 = dev.op_sigmoid_mul(s, **qgb_or, **ao_or, {.rows = 1u, .cols = Q_dim, .scalar_gate = false}))) return s1;
-            if (!(s1 = dev.op_gemm(s, **ao_or, *mtp_.wo.buf, **po_or,
-                                   {.M = 1u, .N = H, .K = Q_dim, .trans_b = true, .b_dtype = mtp_.wo.dtype}))) return s1;
+            if (!(s1 = dev.op_gemm(s, **ao_or, *qwen4_mtp_.wo.buf, **po_or,
+                                   {.M = 1u, .N = H, .K = Q_dim, .trans_b = true, .b_dtype = qwen4_mtp_.wo.dtype}))) return s1;
             if (!(s1 = run_hc_write(dev, **po_or, **inj_or, **rh_or, 1u))) return s1;
 
-            if (!(s1 = run_hc_read(dev, **rh_or, mtp_.hc_ffn, **x_or, inj_or->get(), 1u))) return s1;
-            if (!(s1 = dev.op_gemm(s, **x_or, *mtp_.moe_router.buf, **rl_or,
-                                   {.M = 1u, .N = E, .K = H, .trans_b = true, .b_dtype = mtp_.moe_router.dtype}))) return s1;
+            if (!(s1 = run_hc_read(dev, **rh_or, qwen4_mtp_.hc_ffn, **x_or, inj_or->get(), 1u))) return s1;
+            if (!(s1 = dev.op_gemm(s, **x_or, *qwen4_mtp_.moe_router.buf, **rl_or,
+                                   {.M = 1u, .N = E, .K = H, .trans_b = true, .b_dtype = qwen4_mtp_.moe_router.dtype}))) return s1;
             const MoeFusedParams mp_d{
                 .M = 1u, .H = H, .FF = FF, .num_experts = E, .top_k = K_top,
                 .norm_topk_prob = cfg_.norm_topk_prob, .gelu = cfg_.use_gelu,
-                .gate_dtype = mtp_.gpu_gate_exps.dtype,
-                .up_dtype   = mtp_.gpu_up_exps.dtype,
-                .down_dtype = mtp_.gpu_down_exps.dtype,
+                .gate_dtype = qwen4_mtp_.gpu_gate_exps.dtype,
+                .up_dtype   = qwen4_mtp_.gpu_up_exps.dtype,
+                .down_dtype = qwen4_mtp_.gpu_down_exps.dtype,
             };
             if (!(s1 = dev.op_moe_fused_ffn(s, **x_or, **rl_or,
-                                            *mtp_.gpu_gate_exps.buf, *mtp_.gpu_up_exps.buf,
-                                            *mtp_.gpu_down_exps.buf, **mo_or, mp_d))) return s1;
+                                            *qwen4_mtp_.gpu_gate_exps.buf, *qwen4_mtp_.gpu_up_exps.buf,
+                                            *qwen4_mtp_.gpu_down_exps.buf, **mo_or, mp_d))) return s1;
             if (!(s1 = run_shexp_async())) return s1;
             return run_part2();
         };
 
         const bool can_g = dev.supports_decode_graph() && (stats_.mtp_verify_steps >= 2u);
         bool ran_g = false;
-        if (can_g && mtp_.draft_graph_state == 2) {
+        if (can_g && qwen4_mtp_.draft_graph_state == 2) {
             if (!(st = dev.launch_decode_graph(mtp_pos, 2u))) return st;
             ran_g = true;
-        } else if (can_g && mtp_.draft_graph_state == 1) {
+        } else if (can_g && qwen4_mtp_.draft_graph_state == 1) {
             if (dev.begin_decode_graph_capture(mtp_pos, 2u).is_ok()) {
                 Status cg = run_full_gpu_draft();
                 Status eg = dev.end_decode_graph_capture(2u);
                 if (cg.is_ok() && eg.is_ok()) {
-                    mtp_.draft_graph_state = 2;
+                    qwen4_mtp_.draft_graph_state = 2;
                     SI_LOG_INFO("MTP Full-GPU Draft CUDA graph captured (single slot 2, 0 CPU sync!)");
                     if (!(st = dev.launch_decode_graph(mtp_pos, 2u))) return st;
                     ran_g = true;
                 } else {
-                    mtp_.draft_graph_state = 3;
+                    qwen4_mtp_.draft_graph_state = 3;
                 }
             } else {
-                mtp_.draft_graph_state = 3;
+                qwen4_mtp_.draft_graph_state = 3;
             }
         }
         if (!ran_g) {
             if (!(st = run_full_gpu_draft())) return st;
-            if (can_g && mtp_.draft_graph_state == 0) mtp_.draft_graph_state = 1;
+            if (can_g && qwen4_mtp_.draft_graph_state == 0) qwen4_mtp_.draft_graph_state = 1;
         }
         int32_t best_tok = 0;
         if (!(st = dev.read_argmax_results(s, &best_tok, 1u))) return st;
-        if (&h_out != mtp_.h_carry.get()) {
-            if (!(st = dev.copy_buffer(s, *mtp_.h_carry, 0, h_out, 0, st_bytes))) return st;
+        if (&h_out != qwen4_mtp_.h_carry.get()) {
+            if (!(st = dev.copy_buffer(s, *qwen4_mtp_.h_carry, 0, h_out, 0, st_bytes))) return st;
         }
         return best_tok;
     }
 
-    const bool can_graph_draft = have_pins && dev.supports_decode_graph() && mtp_.dhead_1bit_ready && (stats_.mtp_verify_steps >= 2u);
+    const bool can_graph_draft = have_pins && dev.supports_decode_graph() && qwen4_mtp_.dhead_1bit_ready && (stats_.mtp_verify_steps >= 2u);
     bool ran_p1_graph = false;
-    if (can_graph_draft && mtp_.draft_graph_state == 2) {
+    if (can_graph_draft && qwen4_mtp_.draft_graph_state == 2) {
         if (!(st = dev.launch_decode_graph(mtp_pos, 2u))) return st;
         ran_p1_graph = true;
-    } else if (can_graph_draft && mtp_.draft_graph_state == 1) {
+    } else if (can_graph_draft && qwen4_mtp_.draft_graph_state == 1) {
         if (dev.begin_decode_graph_capture(mtp_pos, 2u).is_ok()) {
             Status c1 = run_part1();
             Status e1 = dev.end_decode_graph_capture(2u);
@@ -1082,10 +1083,10 @@ StatusOr<int32_t> TransformerModel::mtp_draft_step(const Buffer& h_in, int32_t t
                 if (!(st = dev.launch_decode_graph(mtp_pos, 2u))) return st;
                 ran_p1_graph = true;
             } else {
-                mtp_.draft_graph_state = 3;
+                qwen4_mtp_.draft_graph_state = 3;
             }
         } else {
-            mtp_.draft_graph_state = 3;
+            qwen4_mtp_.draft_graph_state = 3;
         }
     }
     if (!ran_p1_graph) {
@@ -1101,20 +1102,20 @@ StatusOr<int32_t> TransformerModel::mtp_draft_step(const Buffer& h_in, int32_t t
 
     // Launch GPU shared expert (slot 4 graph when captured!) asynchronously while 14700K crunches top-8 Q4_0 experts!
     if (has_shexp) {
-        if (can_graph_draft && mtp_.draft_graph_state == 2) {
+        if (can_graph_draft && qwen4_mtp_.draft_graph_state == 2) {
             if (!(st = dev.launch_decode_graph(mtp_pos, 4u))) return st;
-        } else if (can_graph_draft && mtp_.draft_graph_state == 1 && ran_p1_graph) {
+        } else if (can_graph_draft && qwen4_mtp_.draft_graph_state == 1 && ran_p1_graph) {
             if (dev.begin_decode_graph_capture(mtp_pos, 4u).is_ok()) {
                 Status c4 = run_shexp_async();
                 Status e4 = dev.end_decode_graph_capture(4u);
                 if (c4.is_ok() && e4.is_ok()) {
                     if (!(st = dev.launch_decode_graph(mtp_pos, 4u))) return st;
                 } else {
-                    mtp_.draft_graph_state = 3;
+                    qwen4_mtp_.draft_graph_state = 3;
                     if (!(st = run_shexp_async())) return st;
                 }
             } else {
-                mtp_.draft_graph_state = 3;
+                qwen4_mtp_.draft_graph_state = 3;
                 if (!(st = run_shexp_async())) return st;
             }
         } else {
@@ -1168,18 +1169,18 @@ StatusOr<int32_t> TransformerModel::mtp_draft_step(const Buffer& h_in, int32_t t
             if (hw >= 24u) return 20u;
             return std::max<std::size_t>(4u, std::min<std::size_t>(hw > 0 ? hw : 16u, 20u));
         }());
-        const DType gt_dt = mtp_.host_gate_exps.dtype;
-        const DType up_dt = mtp_.host_up_exps.dtype;
-        const DType dn_dt = mtp_.host_down_exps.dtype;
-        const std::size_t gt_rb = mtp_.host_gate_exps.row_bytes;
-        const std::size_t up_rb = mtp_.host_up_exps.row_bytes;
-        const std::size_t dn_rb = mtp_.host_down_exps.row_bytes;
-        const std::size_t gt_eb = mtp_.host_gate_exps.exp_bytes;
-        const std::size_t up_eb = mtp_.host_up_exps.exp_bytes;
-        const std::size_t dn_eb = mtp_.host_down_exps.exp_bytes;
-        const uint8_t* gt_base = mtp_.host_gate_exps.data;
-        const uint8_t* up_base = mtp_.host_up_exps.data;
-        const uint8_t* dn_base = mtp_.host_down_exps.data;
+        const DType gt_dt = qwen4_mtp_.host_gate_exps.dtype;
+        const DType up_dt = qwen4_mtp_.host_up_exps.dtype;
+        const DType dn_dt = qwen4_mtp_.host_down_exps.dtype;
+        const std::size_t gt_rb = qwen4_mtp_.host_gate_exps.row_bytes;
+        const std::size_t up_rb = qwen4_mtp_.host_up_exps.row_bytes;
+        const std::size_t dn_rb = qwen4_mtp_.host_down_exps.row_bytes;
+        const std::size_t gt_eb = qwen4_mtp_.host_gate_exps.exp_bytes;
+        const std::size_t up_eb = qwen4_mtp_.host_up_exps.exp_bytes;
+        const std::size_t dn_eb = qwen4_mtp_.host_down_exps.exp_bytes;
+        const uint8_t* gt_base = qwen4_mtp_.host_gate_exps.data;
+        const uint8_t* up_base = qwen4_mtp_.host_up_exps.data;
+        const uint8_t* dn_base = qwen4_mtp_.host_down_exps.data;
         const bool use_gelu = cfg_.use_gelu;
 
         if (gt_dt == DType::Q4_0 && up_dt == DType::Q4_0 && dn_dt == DType::Q4_0 &&
@@ -1285,36 +1286,36 @@ StatusOr<int32_t> TransformerModel::mtp_draft_step(const Buffer& h_in, int32_t t
     if (!(st = dev.copy_to_device(**mo_or, 0, out_p, h_bytes))) return st;
 
     bool ran_p2_graph = false;
-    if (can_graph_draft && mtp_.draft_graph_state == 2) {
+    if (can_graph_draft && qwen4_mtp_.draft_graph_state == 2) {
         if (!(st = dev.launch_decode_graph(mtp_pos, 3u))) return st;
         ran_p2_graph = true;
-    } else if (can_graph_draft && mtp_.draft_graph_state == 1 && ran_p1_graph) {
+    } else if (can_graph_draft && qwen4_mtp_.draft_graph_state == 1 && ran_p1_graph) {
         if (dev.begin_decode_graph_capture(mtp_pos, 3u).is_ok()) {
             Status c2 = run_part2();
             Status e2 = dev.end_decode_graph_capture(3u);
             if (c2.is_ok() && e2.is_ok()) {
-                mtp_.draft_graph_state = 2;
+                qwen4_mtp_.draft_graph_state = 2;
                 SI_LOG_INFO("MTP Draft CUDA graphs captured (slots 2/3/4)");
                 if (!(st = dev.launch_decode_graph(mtp_pos, 3u))) return st;
                 ran_p2_graph = true;
             } else {
-                mtp_.draft_graph_state = 3;
+                qwen4_mtp_.draft_graph_state = 3;
             }
         } else {
-            mtp_.draft_graph_state = 3;
+            qwen4_mtp_.draft_graph_state = 3;
         }
     }
     if (!ran_p2_graph) {
         if (!(st = run_part2())) return st;
-        if (can_graph_draft && mtp_.draft_graph_state == 0) {
-            mtp_.draft_graph_state = 1;
+        if (can_graph_draft && qwen4_mtp_.draft_graph_state == 0) {
+            qwen4_mtp_.draft_graph_state = 1;
         }
     }
 
     int32_t best_tok = 0;
     if (!(st = dev.read_argmax_results(s, &best_tok, 1u))) return st;
-    if (&h_out != mtp_.h_carry.get()) {
-        if (!(st = dev.copy_buffer(s, *mtp_.h_carry, 0, h_out, 0, st_bytes))) return st;
+    if (&h_out != qwen4_mtp_.h_carry.get()) {
+        if (!(st = dev.copy_buffer(s, *qwen4_mtp_.h_carry, 0, h_out, 0, st_bytes))) return st;
     }
     return best_tok;
 }
@@ -1324,7 +1325,7 @@ StatusOr<std::vector<int32_t>> TransformerModel::generate_qwen4_mtp(
     uint32_t max_new_tokens,
     const SamplerConfig& sampler_cfg,
     const std::function<void(int32_t)>& on_token) {
-    Device& dev = *mtp_.dev;
+    Device& dev = *qwen4_mtp_.dev;
     Stream& s = dev.default_stream();
     const uint32_t H = cfg_.hidden_size;
     const uint32_t HC = cfg_.hc_count;
@@ -1367,8 +1368,8 @@ StatusOr<std::vector<int32_t>> TransformerModel::generate_qwen4_mtp(
         const int v = std::atoi(env_chunk);
         if (v >= 64 && v <= 8192) max_prefill_chunk = static_cast<uint32_t>(v);
     }
-    auto last_h_or = ensure_scratch(dev, mtp_.last_trunk_h, static_cast<std::size_t>(max_m) * row_bytes);
-    auto carry_or  = ensure_scratch(dev, mtp_.h_carry, row_bytes);
+    auto last_h_or = ensure_scratch(dev, qwen4_mtp_.last_trunk_h, static_cast<std::size_t>(max_m) * row_bytes);
+    auto carry_or  = ensure_scratch(dev, qwen4_mtp_.h_carry, row_bytes);
     if (!last_h_or || !carry_or) return Status::out_of_memory("MTP carry scratch failed");
 
     const std::size_t L = prompt_tokens.size();
@@ -1391,9 +1392,9 @@ StatusOr<std::vector<int32_t>> TransformerModel::generate_qwen4_mtp(
         }
         off += chunk;
     }
-    // Save final prompt trunk hidden state h_trunk[L-1] into mtp_.last_trunk_h[0]!
+    // Save final prompt trunk hidden state h_trunk[L-1] into qwen4_mtp_.last_trunk_h[0]!
     if (!(st = dev.copy_buffer(s, *last_chunk_h, static_cast<std::size_t>(last_chunk_len - 1u) * row_bytes,
-                               *mtp_.last_trunk_h, 0, row_bytes))) return st;
+                               *qwen4_mtp_.last_trunk_h, 0, row_bytes))) return st;
     auto logits_or = run_lm_head_last(last_dev, *last_chunk_h, last_chunk_len);
     if (!logits_or) return logits_or.status();
     stats_.prefill_ms = t_prefill.elapsed_ms();
@@ -1424,13 +1425,13 @@ StatusOr<std::vector<int32_t>> TransformerModel::generate_qwen4_mtp(
         esc.moe_logits.reset(); esc.moe_out.reset(); esc.ple_emb.reset();
         esc.hc_inj.reset(); esc.hc_inj_b.reset(); esc.gate.reset(); esc.up.reset(); esc.act.reset();
         esc.shexp_gate.reset(); esc.shexp_up.reset(); esc.shexp_act.reset(); esc.shexp_out.reset();
-        mtp_.h_norm_b.reset(); mtp_.e_raw_b.reset(); mtp_.e_norm_b.reset();
-        mtp_.e_proj_b.reset(); mtp_.e_wide_b.reset(); mtp_.res_hc_b.reset();
+        qwen4_mtp_.h_norm_b.reset(); qwen4_mtp_.e_raw_b.reset(); qwen4_mtp_.e_norm_b.reset();
+        qwen4_mtp_.e_proj_b.reset(); qwen4_mtp_.e_wide_b.reset(); qwen4_mtp_.res_hc_b.reset();
     }
     dev.trim_prefill_scratch();
     if (!(st = mtp_ensure_gdn_snaps(max_m))) return st;
-    auto vn_or = ensure_scratch(dev, mtp_.verify_norm, static_cast<std::size_t>(max_m) * H * sizeof(float));
-    auto vl_or = ensure_scratch(dev, mtp_.verify_logits, static_cast<std::size_t>(max_m) * cfg_.vocab_size * sizeof(float));
+    auto vn_or = ensure_scratch(dev, qwen4_mtp_.verify_norm, static_cast<std::size_t>(max_m) * H * sizeof(float));
+    auto vl_or = ensure_scratch(dev, qwen4_mtp_.verify_logits, static_cast<std::size_t>(max_m) * cfg_.vocab_size * sizeof(float));
     if (!vn_or || !vl_or) return Status::out_of_memory("MTP verify logits scratch failed");
     // Pre-size decode/verify/kvref scratch to max_m once so multi-slot CUDA graphs (slots 1, 5, 6, 8, 9, 10, 11) never reallocate!
     {
@@ -1440,9 +1441,9 @@ StatusOr<std::vector<int32_t>> TransformerModel::generate_qwen4_mtp(
         const std::size_t max_kv_b = static_cast<std::size_t>(max_m) * cfg_.num_kv_heads * cfg_.head_dim * sizeof(float);
         if (host_tok_embd_.valid()) {
             (void)ensure_scratch(dev, esc.h_a, max_st_b);
-            if (!mtp_.verify_emb_pin || mtp_.verify_emb_pin->size_bytes() < max_h_b) {
+            if (!qwen4_mtp_.verify_emb_pin || qwen4_mtp_.verify_emb_pin->size_bytes() < max_h_b) {
                 if (auto p = dev.allocate(max_h_b, MemDomain::HostPinned); p && (*p)->host_ptr()) {
-                    mtp_.verify_emb_pin = std::move(*p);
+                    qwen4_mtp_.verify_emb_pin = std::move(*p);
                 }
             }
         } else {
@@ -1451,9 +1452,9 @@ StatusOr<std::vector<int32_t>> TransformerModel::generate_qwen4_mtp(
         if (ple_layer_count_ == 1u && ple_table_.valid()) {
             const std::size_t max_ple_b = static_cast<std::size_t>(max_m) * ple_state_.embed_dim() * sizeof(float);
             (void)ensure_scratch(dev, esc.ple_emb, max_ple_b);
-            if (!mtp_.verify_ple_pin || mtp_.verify_ple_pin->size_bytes() < max_ple_b) {
+            if (!qwen4_mtp_.verify_ple_pin || qwen4_mtp_.verify_ple_pin->size_bytes() < max_ple_b) {
                 if (auto p = dev.allocate(max_ple_b, MemDomain::HostPinned); p && (*p)->host_ptr()) {
-                    mtp_.verify_ple_pin = std::move(*p);
+                    qwen4_mtp_.verify_ple_pin = std::move(*p);
                 }
             }
         }
@@ -1495,22 +1496,22 @@ StatusOr<std::vector<int32_t>> TransformerModel::generate_qwen4_mtp(
             !ensure_scratch(dev, esc.moe_logits, max_mlog_b) ||
             !ensure_scratch(dev, esc.moe_out, max_h_b) ||
             !ensure_scratch(dev, esc.h_a, max_st_b) ||
-            !ensure_scratch(dev, mtp_.h_norm_b, max_st_b) ||
-            !ensure_scratch(dev, mtp_.e_raw_b, max_h_b) ||
-            !ensure_scratch(dev, mtp_.e_norm_b, max_h_b) ||
-            !ensure_scratch(dev, mtp_.e_proj_b, max_h_b) ||
-            !ensure_scratch(dev, mtp_.e_wide_b, max_st_b) ||
-            !ensure_scratch(dev, mtp_.res_hc_b, max_st_b)) {
+            !ensure_scratch(dev, qwen4_mtp_.h_norm_b, max_st_b) ||
+            !ensure_scratch(dev, qwen4_mtp_.e_raw_b, max_h_b) ||
+            !ensure_scratch(dev, qwen4_mtp_.e_norm_b, max_h_b) ||
+            !ensure_scratch(dev, qwen4_mtp_.e_proj_b, max_h_b) ||
+            !ensure_scratch(dev, qwen4_mtp_.e_wide_b, max_st_b) ||
+            !ensure_scratch(dev, qwen4_mtp_.res_hc_b, max_st_b)) {
             return Status::out_of_memory("MTP decode scratch pre-sizing failed");
         }
         const uint32_t sff = (cfg_.shared_expert_intermediate_size > 0u) ? cfg_.shared_expert_intermediate_size : cfg_.moe_intermediate_size;
-        if (sff > 0u && mtp_.shexp_gate.buf) {
+        if (sff > 0u && qwen4_mtp_.shexp_gate.buf) {
             const std::size_t max_sff_b = static_cast<std::size_t>(max_m) * sff * sizeof(float);
             if (!ensure_scratch(dev, esc.shexp_gate, max_sff_b) ||
                 !ensure_scratch(dev, esc.shexp_up, max_sff_b) ||
                 !ensure_scratch(dev, esc.shexp_act, max_sff_b) ||
                 !ensure_scratch(dev, esc.shexp_out, max_h_b) ||
-                !ensure_scratch(dev, mtp_.shexp_out_b, max_h_b) ||
+                !ensure_scratch(dev, qwen4_mtp_.shexp_out_b, max_h_b) ||
                 !ensure_scratch(dev, esc.shexp_sg, static_cast<std::size_t>(max_m) * sizeof(float))) {
                 return Status::out_of_memory("MTP decode shexp scratch pre-sizing failed");
             }
@@ -1585,7 +1586,7 @@ StatusOr<std::vector<int32_t>> TransformerModel::generate_qwen4_mtp(
     while (generated.size() < max_new_tokens) {
         const uint32_t rem = max_new_tokens - static_cast<uint32_t>(generated.size());
         const uint32_t cap_rem = rem > 0u ? (rem - 1u) : 0u;
-        const uint32_t cap_kv  = (pos + 2u < mtp_.kv_max_seq) ? (mtp_.kv_max_seq - pos - 2u) : 0u;
+        const uint32_t cap_kv  = (pos + 2u < qwen4_mtp_.kv_max_seq) ? (qwen4_mtp_.kv_max_seq - pos - 2u) : 0u;
         const uint32_t max_allowed_k = std::min<uint32_t>(cap_rem, cap_kv);
         if (max_allowed_k == 0u) {
             int32_t one[1] = {anchor};
@@ -1607,7 +1608,7 @@ StatusOr<std::vector<int32_t>> TransformerModel::generate_qwen4_mtp(
         if (suf_cap >= 2u && find_suffix_draft(suf_cap, batch_toks)) {
             used_suffix = true;
             // Save h_trunk[pos-1] into h_carry before verify overwrites last_trunk_h so MTP KV stays 100% synced!
-            if (!(st = dev.copy_buffer(s, *mtp_.last_trunk_h, 0, *mtp_.h_carry, 0, row_bytes))) return st;
+            if (!(st = dev.copy_buffer(s, *qwen4_mtp_.last_trunk_h, 0, *qwen4_mtp_.h_carry, 0, row_bytes))) return st;
             ++suf_steps;
         } else {
             uint32_t desired_k = max_k;
@@ -1621,8 +1622,8 @@ StatusOr<std::vector<int32_t>> TransformerModel::generate_qwen4_mtp(
             }
             const uint32_t k_mtp = std::min<uint32_t>(desired_k, max_allowed_k);
             for (uint32_t r = 0u; r < k_mtp; ++r) {
-                const Buffer& h_src = (r == 0u) ? *mtp_.last_trunk_h : *mtp_.h_carry;
-                auto d_or = mtp_draft_step(h_src, batch_toks[r], pos - 1u + r, *mtp_.h_carry);
+                const Buffer& h_src = (r == 0u) ? *qwen4_mtp_.last_trunk_h : *qwen4_mtp_.h_carry;
+                auto d_or = mtp_draft_step(h_src, batch_toks[r], pos - 1u + r, *qwen4_mtp_.h_carry);
                 if (!d_or) return d_or.status();
                 batch_toks.push_back(*d_or);
             }
@@ -1642,8 +1643,8 @@ StatusOr<std::vector<int32_t>> TransformerModel::generate_qwen4_mtp(
         const bool is_slot6 = (!is_slot1 && max_k >= 2u && M == 2u);
         const bool is_slot5 = (!is_slot1 && !is_slot6 && suf_graph_target_m > 0u && M == suf_graph_target_m);
         const uint32_t v_slot = is_slot5 ? 5u : (is_slot6 ? 6u : 1u);
-        int& vg_state = is_slot5 ? mtp_.suf_graph_state : (is_slot6 ? mtp_.verify1_graph_state : mtp_.verify_graph_state);
-        uint32_t& vg_m = is_slot5 ? mtp_.suf_graph_m : (is_slot6 ? mtp_.verify1_graph_m : mtp_.verify_graph_m);
+        int& vg_state = is_slot5 ? qwen4_mtp_.suf_graph_state : (is_slot6 ? qwen4_mtp_.verify1_graph_state : qwen4_mtp_.verify_graph_state);
+        uint32_t& vg_m = is_slot5 ? qwen4_mtp_.suf_graph_m : (is_slot6 ? qwen4_mtp_.verify1_graph_m : qwen4_mtp_.verify_graph_m);
         const uint64_t s5_min_vram = (M <= 6u) ? (64ULL * 1024ULL * 1024ULL) : (160ULL * 1024ULL * 1024ULL);
         const bool slot5_ok = is_slot5 && (vg_state == 2 || dev.query_free_mem_bytes() >= s5_min_vram);
         const bool can_graph_verify =
@@ -1656,10 +1657,10 @@ StatusOr<std::vector<int32_t>> TransformerModel::generate_qwen4_mtp(
             if (host_tok_embd_.valid()) {
                 auto ha_or = ensure_scratch(dev, esc.h_a, in_h_bytes);
                 if (!ha_or) return ha_or.status();
-                const bool use_ep = (mtp_.verify_emb_pin && mtp_.verify_emb_pin->host_ptr() &&
-                                     mtp_.verify_emb_pin->size_bytes() >= in_h_bytes);
+                const bool use_ep = (qwen4_mtp_.verify_emb_pin && qwen4_mtp_.verify_emb_pin->host_ptr() &&
+                                     qwen4_mtp_.verify_emb_pin->size_bytes() >= in_h_bytes);
                 std::vector<float> emb_fb;
-                float* ep = use_ep ? static_cast<float*>(mtp_.verify_emb_pin->host_ptr())
+                float* ep = use_ep ? static_cast<float*>(qwen4_mtp_.verify_emb_pin->host_ptr())
                                    : (emb_fb.assign(static_cast<std::size_t>(M) * H, 0.0f), emb_fb.data());
                 const auto* tb = static_cast<const uint8_t*>(host_tok_embd_.data);
                 for (uint32_t m = 0u; m < M; ++m) {
@@ -1689,10 +1690,10 @@ StatusOr<std::vector<int32_t>> TransformerModel::generate_qwen4_mtp(
                 const std::size_t ple_bytes = static_cast<std::size_t>(M) * ple_ed * sizeof(float);
                 auto pe_or = ensure_scratch(dev, esc.ple_emb, ple_bytes);
                 if (!pe_or) return pe_or.status();
-                const bool use_pp = (mtp_.verify_ple_pin && mtp_.verify_ple_pin->host_ptr() &&
-                                     mtp_.verify_ple_pin->size_bytes() >= ple_bytes);
+                const bool use_pp = (qwen4_mtp_.verify_ple_pin && qwen4_mtp_.verify_ple_pin->host_ptr() &&
+                                     qwen4_mtp_.verify_ple_pin->size_bytes() >= ple_bytes);
                 std::vector<float> ple_fb;
-                float* pp = use_pp ? static_cast<float*>(mtp_.verify_ple_pin->host_ptr())
+                float* pp = use_pp ? static_cast<float*>(qwen4_mtp_.verify_ple_pin->host_ptr())
                                    : (ple_fb.assign(static_cast<std::size_t>(M) * ple_ed, 0.0f), ple_fb.data());
                 ple_hash_and_gather_f32(ple_state_, ple_table_, std::span<const int32_t>(batch_toks.data(), M),
                                         cfg_.ple_layer_multipliers, cfg_.ple_head_vocab_sizes,
@@ -1715,23 +1716,23 @@ StatusOr<std::vector<int32_t>> TransformerModel::generate_qwen4_mtp(
             auto vtr_or = forward_trunk(std::span<const int32_t>(batch_toks.data(), M), pos);
             mtp_saving_gdn_inputs_ = false;
             if (!vtr_or) return vtr_or.status();
-            if (!(st = dev.copy_buffer(s, *vtr_or->second, 0, *mtp_.last_trunk_h, 0,
+            if (!(st = dev.copy_buffer(s, *vtr_or->second, 0, *qwen4_mtp_.last_trunk_h, 0,
                                        static_cast<std::size_t>(M) * row_bytes))) return st;
             if (prof_mtp && !is_capturing_verify) { (void)dev.synchronize(); t_vtrunk += tm.elapsed_ms(); tm.reset(); }
-            if (!(st = run_hc_read(dev, *vtr_or->second, output_hc_, *mtp_.verify_norm, nullptr, M))) return st;
-            if (!(st = dev.op_gemm(s, *mtp_.verify_norm, *lm_head_.buf, *mtp_.verify_logits,
+            if (!(st = run_hc_read(dev, *vtr_or->second, output_hc_, *qwen4_mtp_.verify_norm, nullptr, M))) return st;
+            if (!(st = dev.op_gemm(s, *qwen4_mtp_.verify_norm, *lm_head_.buf, *qwen4_mtp_.verify_logits,
                                    {.M = M, .N = cfg_.vocab_size, .K = H, .trans_b = true, .b_dtype = lm_head_.dtype}))) return st;
-            if (dev.op_argmax_batch_launch(s, *mtp_.verify_logits, M, cfg_.vocab_size).is_ok()) {
-                mtp_.verify_has_batched_argmax = true;
+            if (dev.op_argmax_batch_launch(s, *qwen4_mtp_.verify_logits, M, cfg_.vocab_size).is_ok()) {
+                qwen4_mtp_.verify_has_batched_argmax = true;
             } else {
-                mtp_.verify_has_batched_argmax = false;
+                qwen4_mtp_.verify_has_batched_argmax = false;
             }
             return Status::ok();
         };
 
         bool ran_verify_graph = false;
         if (can_graph_verify && vg_state == 2 && vg_m == M) {
-            mtp_.ple_snap_state = ple_state_;
+            qwen4_mtp_.ple_snap_state = ple_state_;
             if (!(st = kv_cache_.ensure_blocks_for(pos + M))) return st;
             if (!(st = pre_upload_verify_inputs())) return st;
             if (!(st = dev.launch_decode_graph(pos, v_slot))) return st;
@@ -1739,7 +1740,7 @@ StatusOr<std::vector<int32_t>> TransformerModel::generate_qwen4_mtp(
             if (prof_mtp) { (void)dev.synchronize(); t_vtrunk += tm.elapsed_ms(); tm.reset(); }
             ran_verify_graph = true;
         } else if (can_graph_verify && vg_state == 1) {
-            mtp_.ple_snap_state = ple_state_;
+            qwen4_mtp_.ple_snap_state = ple_state_;
             if (!(st = kv_cache_.ensure_blocks_for(pos + M))) return st;
             if (!(st = pre_upload_verify_inputs())) return st;
             if (dev.begin_decode_graph_capture(pos, v_slot).is_ok()) {
@@ -1766,7 +1767,7 @@ StatusOr<std::vector<int32_t>> TransformerModel::generate_qwen4_mtp(
         }
         if (!ran_verify_graph) {
             if (can_graph_verify && vg_state == 0) {
-                mtp_.ple_snap_state = ple_state_;
+                qwen4_mtp_.ple_snap_state = ple_state_;
                 if (!(st = pre_upload_verify_inputs())) return st;
                 pre_uploaded_decode_ = true;
                 st = run_verify_body();
@@ -1778,11 +1779,11 @@ StatusOr<std::vector<int32_t>> TransformerModel::generate_qwen4_mtp(
             }
         }
 
-        if (mtp_.verify_has_batched_argmax) {
+        if (qwen4_mtp_.verify_has_batched_argmax) {
             if (!(st = dev.read_argmax_results(s, target_toks.data(), M))) return st;
         } else {
             for (uint32_t m = 0u; m < M; ++m) {
-                auto a_or = dev.op_argmax_offset(s, *mtp_.verify_logits,
+                auto a_or = dev.op_argmax_offset(s, *qwen4_mtp_.verify_logits,
                                                  static_cast<std::size_t>(m) * cfg_.vocab_size, cfg_.vocab_size);
                 if (!a_or) return a_or.status();
                 target_toks[m] = *a_or;
@@ -1858,16 +1859,16 @@ StatusOr<std::vector<int32_t>> TransformerModel::generate_qwen4_mtp(
         // 7. Refresh MTP KV for accepted trunk positions (including pos-1 when suffix draft skipped blk.40!)
         if (used_suffix) {
             int32_t anc_arr[1] = {anchor};
-            if (!(st = mtp_kv_prefill(*mtp_.h_carry, std::span<const int32_t>(anc_arr, 1u), pos - 1u))) return st;
+            if (!(st = mtp_kv_prefill(*qwen4_mtp_.h_carry, std::span<const int32_t>(anc_arr, 1u), pos - 1u))) return st;
         }
         if (n_accept > 0u) {
-            if (!(st = mtp_kv_prefill(*mtp_.last_trunk_h,
+            if (!(st = mtp_kv_prefill(*qwen4_mtp_.last_trunk_h,
                                       std::span<const int32_t>(target_toks.data(), n_accept), pos))) return st;
         }
-        // Move h_trunk[pos + n_accept] (row n_accept) to row 0 of mtp_.last_trunk_h for next step's draft round 0!
+        // Move h_trunk[pos + n_accept] (row n_accept) to row 0 of qwen4_mtp_.last_trunk_h for next step's draft round 0!
         if (n_accept > 0u) {
-            if (!(st = dev.copy_buffer(s, *mtp_.last_trunk_h, static_cast<std::size_t>(n_accept) * row_bytes,
-                                       *mtp_.last_trunk_h, 0, row_bytes))) return st;
+            if (!(st = dev.copy_buffer(s, *qwen4_mtp_.last_trunk_h, static_cast<std::size_t>(n_accept) * row_bytes,
+                                       *qwen4_mtp_.last_trunk_h, 0, row_bytes))) return st;
         }
         if (prof_mtp) { (void)dev.synchronize(); t_kvref += tm.elapsed_ms(); }
         anchor = target_toks[n_accept];
@@ -1915,7 +1916,7 @@ StatusOr<std::vector<int32_t>> TransformerModel::generate_suffix_spec(
     stats_.prefill_ms = t_prefill.elapsed_ms();
 
     dev.trim_prefill_scratch();
-    mtp_.dev = &dev;
+    qwen4_mtp_.dev = &dev;
     Status st = Status::ok();
     bool snaps_inited = false;
 
@@ -1997,8 +1998,8 @@ StatusOr<std::vector<int32_t>> TransformerModel::generate_suffix_spec(
 
         if (!snaps_inited) {
             if (!(st = mtp_ensure_gdn_snaps(max_m))) return st;
-            auto vn_or = ensure_scratch(dev, mtp_.verify_norm, static_cast<std::size_t>(max_m) * H * sizeof(float));
-            auto vl_or = ensure_scratch(dev, mtp_.verify_logits, static_cast<std::size_t>(max_m) * cfg_.vocab_size * sizeof(float));
+            auto vn_or = ensure_scratch(dev, qwen4_mtp_.verify_norm, static_cast<std::size_t>(max_m) * H * sizeof(float));
+            auto vl_or = ensure_scratch(dev, qwen4_mtp_.verify_logits, static_cast<std::size_t>(max_m) * cfg_.vocab_size * sizeof(float));
             if (!vn_or || !vl_or) return Status::out_of_memory("Suffix spec verify scratch failed");
             snaps_inited = true;
         }
@@ -2015,21 +2016,21 @@ StatusOr<std::vector<int32_t>> TransformerModel::generate_suffix_spec(
         if (!vtr_or) return vtr_or.status();
 
         if (cfg_.is_hc() && cfg_.hc_static) {
-            if (!(st = run_static_hc_read(dev, *vtr_or->second, *hc_head_read_.buf, *output_norm_.buf, *mtp_.verify_norm, M))) return st;
+            if (!(st = run_static_hc_read(dev, *vtr_or->second, *hc_head_read_.buf, *output_norm_.buf, *qwen4_mtp_.verify_norm, M))) return st;
         } else if (cfg_.is_hc()) {
-            if (!(st = run_hc_read(dev, *vtr_or->second, output_hc_, *mtp_.verify_norm, nullptr, M))) return st;
+            if (!(st = run_hc_read(dev, *vtr_or->second, output_hc_, *qwen4_mtp_.verify_norm, nullptr, M))) return st;
         } else {
-            if (!(st = dev.op_rmsnorm(s, *vtr_or->second, *output_norm_.buf, *mtp_.verify_norm,
+            if (!(st = dev.op_rmsnorm(s, *vtr_or->second, *output_norm_.buf, *qwen4_mtp_.verify_norm,
                                       {.rows = M, .cols = H, .eps = cfg_.rms_norm_eps,
                                        .add_one = cfg_.rms_norm_add_one}))) return st;
         }
-        if (!(st = dev.op_gemm(s, *mtp_.verify_norm, *lm_head_.buf, *mtp_.verify_logits,
+        if (!(st = dev.op_gemm(s, *qwen4_mtp_.verify_norm, *lm_head_.buf, *qwen4_mtp_.verify_logits,
                                {.M = M, .N = cfg_.vocab_size, .K = H, .trans_b = true, .b_dtype = lm_head_.dtype}))) return st;
-        if (dev.op_argmax_batch_launch(s, *mtp_.verify_logits, M, cfg_.vocab_size).is_ok()) {
+        if (dev.op_argmax_batch_launch(s, *qwen4_mtp_.verify_logits, M, cfg_.vocab_size).is_ok()) {
             if (!(st = dev.read_argmax_results(s, target_toks.data(), M))) return st;
         } else {
             for (uint32_t mi = 0u; mi < M; ++mi) {
-                auto a_or = dev.op_argmax_offset(s, *mtp_.verify_logits,
+                auto a_or = dev.op_argmax_offset(s, *qwen4_mtp_.verify_logits,
                                                  static_cast<std::size_t>(mi) * cfg_.vocab_size, cfg_.vocab_size);
                 if (!a_or) return a_or.status();
                 target_toks[mi] = *a_or;

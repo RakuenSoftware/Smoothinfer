@@ -586,6 +586,31 @@ std::vector<SessionSlotInfo> SessionCache::list_banks(const TransformerModel& mo
     return out;
 }
 
+Status SessionCache::prepare_for_untracked_generate(TransformerModel& model) {
+    if (active_slot_ < 0) return Status::ok();
+    const uint32_t cur = static_cast<uint32_t>(active_slot_);
+    if (slots_[cur].pinned && slots_.size() > 1u) {
+        auto vic_or = acquire_victim_slot(model, active_slot_);
+        if (!vic_or) return vic_or.status();
+        Status st = switch_active_slot(model, *vic_or);
+        if (!st) return st;
+        auto& dst = slots_[*vic_or];
+        dst.session_id.clear();
+        dst.token_ids.clear();
+        dst.checkpoint_len = 0;
+        dst.checkpoint_recurrent = {};
+        dst.last_used_seq = ++lru_clock_;
+        return Status::ok();
+    }
+    if (!slots_[cur].pinned) {
+        slots_[cur].session_id.clear();
+        slots_[cur].token_ids.clear();
+        slots_[cur].checkpoint_len = 0;
+        slots_[cur].checkpoint_recurrent = {};
+    }
+    return Status::ok();
+}
+
 void SessionCache::sync_after_decode(const TransformerModel& model, uint32_t slot_id) {
     if (slot_id >= slots_.size()) return;
     if (static_cast<int32_t>(slot_id) == active_slot_) {

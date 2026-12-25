@@ -1,3 +1,4 @@
+#include <dlfcn.h>
 #include <drm/amdxdna_accel.h>
 #include <drm/drm.h>
 #include <fcntl.h>
@@ -13,6 +14,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <ctime>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -109,7 +111,7 @@ public:
         if (n_threads_ > 1) {
             workers_.reserve(n_threads_ - 1);
             for (std::size_t i = 1; i < n_threads_; ++i) {
-                workers_.emplace_back([this] { loop(); });
+                workers_.emplace_back([this, i] { loop(i); });
             }
         }
     }
@@ -125,15 +127,24 @@ public:
 
     template <typename Fn>
     void parallel_for(std::size_t count, const Fn& fn) {
+        parallel_for_capped(count, 0u, fn);
+    }
+
+    template <typename Fn>
+    void parallel_for_capped(std::size_t count, uint32_t max_threads, const Fn& fn) {
         if (count == 0) return;
-        if (n_threads_ <= 1 || count == 1) {
+        const std::size_t eff = (max_threads > 0u && max_threads < n_threads_)
+                                    ? static_cast<std::size_t>(max_threads)
+                                    : n_threads_;
+        if (eff <= 1 || count == 1) {
             fn(0, count);
             return;
         }
         std::function<void(std::size_t, std::size_t)> wrapped = fn;
         std::lock_guard<std::mutex> lock(call_mu_);
         cur_count_ = count;
-        cur_tile_ = std::max<std::size_t>(1u, count / (std::min(n_threads_, count) * 4u));
+        active_cap_ = eff - 1u;
+        cur_tile_ = std::max<std::size_t>(1u, count / (std::min(eff, count) * 4u));
         next_.store(0, std::memory_order_relaxed);
         cur_fn_ = &wrapped;
         rem_.store(static_cast<uint32_t>(workers_.size()), std::memory_order_release);
@@ -156,7 +167,7 @@ public:
     }
 
 private:
-    void loop() {
+    void loop(std::size_t worker_idx) {
         uint32_t seen = 0;
         while (true) {
             gen_.wait(seen, std::memory_order_acquire);
@@ -166,7 +177,7 @@ private:
             const auto* fn = cur_fn_;
             const std::size_t count = cur_count_;
             const std::size_t tile = cur_tile_;
-            if (fn && count > 0) {
+            if (fn && count > 0 && worker_idx <= active_cap_) {
                 while (true) {
                     const std::size_t b = next_.fetch_add(tile, std::memory_order_relaxed);
                     if (b >= count) break;
@@ -188,6 +199,7 @@ private:
     alignas(64) std::atomic<bool> stop_{false};
     std::size_t cur_count_ = 0;
     std::size_t cur_tile_ = 1;
+    std::size_t active_cap_ = 0;
     const std::function<void(std::size_t, std::size_t)>* cur_fn_ = nullptr;
 };
 
@@ -706,6 +718,81 @@ void xdna_dequantize_row_avx512(DType dt, const uint8_t* src, float* dst, uint32
             return;
     }
 }
+
+__attribute__((target("avx512f,avx512bw,avx512vl,avx512bf16,f16c")))
+void xdna_f32_to_bf16_u16_avx512(const float* src, uint16_t* dst, uint32_t n) noexcept {
+    uint32_t i = 0;
+    for (; i + 32 <= n; i += 32) {
+        const __m512 lo = _mm512_loadu_ps(src + i);
+        const __m512 hi = _mm512_loadu_ps(src + i + 16);
+        const __m512bh bh = _mm512_cvtne2ps_pbh(hi, lo);
+        _mm512_storeu_si512(dst + i, reinterpret_cast<__m512i>(bh));
+    }
+    for (; i < n; ++i) {
+        uint32_t bits;
+        std::memcpy(&bits, src + i, 4);
+        bits += 0x7FFFu + ((bits >> 16) & 1u);
+        dst[i] = static_cast<uint16_t>(bits >> 16);
+    }
+}
+
+__attribute__((target("avx512f,avx512bw,avx512vl,avx512bf16,f16c")))
+void xdna_f16_to_bf16_u16_avx512(const uint16_t* src, uint16_t* dst, uint32_t n) noexcept {
+    uint32_t i = 0;
+    for (; i + 32 <= n; i += 32) {
+        const __m512 lo = _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i)));
+        const __m512 hi = _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i + 16)));
+        const __m512bh bh = _mm512_cvtne2ps_pbh(hi, lo);
+        _mm512_storeu_si512(dst + i, reinterpret_cast<__m512i>(bh));
+    }
+    for (; i < n; ++i) {
+        const float f = xdna_f16_to_f32(src[i]);
+        uint32_t bits;
+        std::memcpy(&bits, &f, 4);
+        bits += 0x7FFFu + ((bits >> 16) & 1u);
+        dst[i] = static_cast<uint16_t>(bits >> 16);
+    }
+}
+
+__attribute__((target("avx512f,fma")))
+void xdna_accum_row_avx512(const float* src, float* dst, uint32_t n,
+                           float alpha, float beta, bool first_k) noexcept {
+    if (first_k) {
+        if (beta == 0.0f && alpha == 1.0f) {
+            std::memcpy(dst, src, static_cast<std::size_t>(n) * sizeof(float));
+            return;
+        }
+        uint32_t i = 0;
+        const __m512 va = _mm512_set1_ps(alpha);
+        if (beta == 0.0f) {
+            for (; i + 16 <= n; i += 16) {
+                _mm512_storeu_ps(dst + i, _mm512_mul_ps(_mm512_loadu_ps(src + i), va));
+            }
+            for (; i < n; ++i) dst[i] = alpha * src[i];
+        } else {
+            const __m512 vb = _mm512_set1_ps(beta);
+            for (; i + 16 <= n; i += 16) {
+                _mm512_storeu_ps(dst + i, _mm512_fmadd_ps(_mm512_loadu_ps(src + i), va,
+                                                          _mm512_mul_ps(_mm512_loadu_ps(dst + i), vb)));
+            }
+            for (; i < n; ++i) dst[i] = alpha * src[i] + beta * dst[i];
+        }
+    } else {
+        uint32_t i = 0;
+        if (alpha == 1.0f) {
+            for (; i + 16 <= n; i += 16) {
+                _mm512_storeu_ps(dst + i, _mm512_add_ps(_mm512_loadu_ps(dst + i), _mm512_loadu_ps(src + i)));
+            }
+            for (; i < n; ++i) dst[i] += src[i];
+        } else {
+            const __m512 va = _mm512_set1_ps(alpha);
+            for (; i + 16 <= n; i += 16) {
+                _mm512_storeu_ps(dst + i, _mm512_fmadd_ps(_mm512_loadu_ps(src + i), va, _mm512_loadu_ps(dst + i)));
+            }
+            for (; i < n; ++i) dst[i] += alpha * src[i];
+        }
+    }
+}
 #endif
 
 // Scalar fallback dot product over AMDXDNA_BO_SHMEM / DMA-BUF memory.
@@ -994,7 +1081,10 @@ public:
         if (const char* xdir = std::getenv("SMOOTHINFER_XDNA_XCLBIN_DIR"); xdir && xdir[0]) {
             xclbin_dir_ = xdir;
         }
-        hwctx_ready_ = try_create_hwctx(has_meta ? meta.cols : 4u);
+        hwctx_ready_ = init_aie2_hw(aie_major, has_meta ? meta.cols : 4u);
+        if (hwctx_ready_ && query_xdna_info(fd_, DRM_AMDXDNA_QUERY_CLOCK_METADATA, clocks)) {
+            if (clocks.h_clock.freq_mhz > 0) info_.clock_mhz = clocks.h_clock.freq_mhz;
+        }
 
 #if SI_XDNA_X86_64 && (defined(__GNUC__) || defined(__clang__))
         __builtin_cpu_init();
@@ -1005,6 +1095,7 @@ public:
                             __builtin_cpu_supports("fma") != 0 &&
                             __builtin_cpu_supports("f16c") != 0);
         has_avx512_bf16_ = (has_avx512_vnni_ && __builtin_cpu_supports("avx512bf16") != 0);
+        has_clflushopt_ = (__builtin_cpu_supports("clflushopt") != 0);
 #endif
 
         info_.unified_memory = true;
@@ -1015,6 +1106,14 @@ public:
                                  QuantBit::Q8_0 | QuantBit::Q4_0 | QuantBit::Q4_K |
                                  QuantBit::Q6_K | QuantBit::I8;
 
+        char hwctx_desc[64];
+        if (aie2_ready_) {
+            std::snprintf(hwctx_desc, sizeof(hwctx_desc), "live(16cores,%zucus)", aie2_kernels_.size());
+        } else if (hwctx_ready_) {
+            std::snprintf(hwctx_desc, sizeof(hwctx_desc), "live(no-kernels)");
+        } else {
+            std::snprintf(hwctx_desc, sizeof(hwctx_desc), "shmem-tiled");
+        }
         char extra[448];
         std::snprintf(
             extra, sizeof(extra),
@@ -1032,7 +1131,7 @@ public:
             has_fw ? fw.patch : 0u,
             has_fw ? fw.build : 0u,
             has_pmode ? power_mode_name(pmode.power_mode) : "n/a",
-            hwctx_ready_ ? "live" : "shmem-tiled");
+            hwctx_desc);
         info_.extra_info = extra;
 
         return Status::ok();
@@ -1151,7 +1250,22 @@ public:
         const auto* ap = static_cast<const float*>(a.host_ptr());
         const auto* bp = static_cast<const uint8_t*>(b.host_ptr());
         auto* cp = static_cast<float*>(c.host_ptr());
+        const std::size_t out_ldc = (p.ldc > 0u) ? p.ldc : p.N;
         const std::size_t b_row_bytes = dtype_nbytes(p.b_dtype, p.K);
+
+        // Primary path: native 16-core Phoenix AIE2 NPU silicon execution via amdxdna DRM ioctls!
+        // Process bulk rows in AIE2 tiles while rem_m >= 64; any small tail (e.g. M=513 -> 1 row)
+        // falls through directly to the AVX-512 VNNI/BF16 tail path instead of padding 1 row to 128!
+        uint32_t m_done = 0u;
+        if (aie2_ready_ && p.trans_b && p.M >= 64u && p.N >= 256u && p.K >= 256u) {
+            if (try_op_gemm_aie2_hw(ap, bp, cp, b_row_bytes, p, m_done)) {
+                if (m_done >= p.M) return Status::ok();
+                // Advance pointers and reduce M to just the remaining tail rows (< 64)
+                ap += static_cast<std::size_t>(m_done) * p.K;
+                cp += static_cast<std::size_t>(m_done) * out_ldc;
+            }
+        }
+        const uint32_t eff_M = p.M - m_done;
 
 #if SI_XDNA_X86_64 && (defined(__GNUC__) || defined(__clang__))
         // High-throughput AVX-512_BF16 8x48 outer-product tiled prefill over AMDXDNA_BO_SHMEM / DMA-BUF!
@@ -1161,24 +1275,24 @@ public:
                                  p.b_dtype == DType::Q6_K);
         const uint32_t blk_el = static_cast<uint32_t>(dtype_block_elements(p.b_dtype));
         const uint32_t blk_sz = static_cast<uint32_t>(dtype_block_bytes(p.b_dtype));
-        if (has_avx512_bf16_ && p.trans_b && bf16_dt_ok && p.M >= 16u && p.K >= 256u &&
+        if (has_avx512_bf16_ && p.trans_b && bf16_dt_ok && eff_M >= 16u && p.K >= 256u &&
             (p.K % 32u == 0u) && (p.K % blk_el == 0u)) {
             constexpr uint32_t NR = 48u;
             const uint32_t kc_base = std::max<uint32_t>(blk_el, (512u / blk_el) * blk_el);
             const uint32_t n_panels = (p.N + NR - 1u) / NR;
             const uint32_t k_pairs = p.K >> 1;
             thread_local std::vector<uint32_t> a_bf16;
-            const std::size_t need_a = static_cast<std::size_t>(p.M) * k_pairs;
+            const std::size_t need_a = static_cast<std::size_t>(eff_M) * k_pairs;
             if (a_bf16.size() < need_a) a_bf16.resize(need_a);
             uint32_t* const dst_bf16 = a_bf16.data();
-            if (static_cast<std::size_t>(p.M) * p.K >= 262144u) {
-                pool_.parallel_for(p.M, [&](std::size_t m_b, std::size_t m_e) {
+            if (static_cast<std::size_t>(eff_M) * p.K >= 262144u) {
+                pool_.parallel_for(eff_M, [&](std::size_t m_b, std::size_t m_e) {
                     for (std::size_t m = m_b; m < m_e; ++m) {
                         xdna_f32_to_bf16_pairs_avx512(ap + m * p.K, dst_bf16 + m * k_pairs, p.K);
                     }
                 });
             } else {
-                for (uint32_t m = 0; m < p.M; ++m) {
+                for (uint32_t m = 0; m < eff_M; ++m) {
                     xdna_f32_to_bf16_pairs_avx512(ap + static_cast<std::size_t>(m) * p.K,
                                                   dst_bf16 + static_cast<std::size_t>(m) * k_pairs, p.K);
                 }
@@ -1190,7 +1304,7 @@ public:
                 thread_local std::vector<float> c_tile;
                 const std::size_t need_t = 16ull * kc_base;
                 const std::size_t need_pb = static_cast<std::size_t>(kc_base >> 1) * NR;
-                const std::size_t need_ct = static_cast<std::size_t>(p.M) * NR;
+                const std::size_t need_ct = static_cast<std::size_t>(eff_M) * NR;
                 if (tmp16.size() < need_t) tmp16.resize(need_t);
                 if (packed_bf16.size() < need_pb) packed_bf16.resize(need_pb);
                 if (c_tile.size() < need_ct) c_tile.resize(need_ct);
@@ -1213,11 +1327,11 @@ public:
                             }
                             xdna_pack_subpanel_16_bf16_avx512(tmp16.data(), kc, kc, c0, packed_bf16.data());
                         }
-                        xdna_run_panel_48_bf16_avx512(a_bf16_ptr + (k0 >> 1), p.M, k_pairs,
+                        xdna_run_panel_48_bf16_avx512(a_bf16_ptr + (k0 >> 1), eff_M, k_pairs,
                                                       packed_bf16.data(), kc >> 1, c_tile.data());
                     }
-                    for (uint32_t m = 0; m < p.M; ++m) {
-                        float* dst_row = cp + static_cast<std::size_t>(m) * p.N + n0;
+                    for (uint32_t m = 0; m < eff_M; ++m) {
+                        float* dst_row = cp + static_cast<std::size_t>(m) * out_ldc + p.c_col_offset + n0;
                         const float* src_row = c_tile.data() + static_cast<std::size_t>(m) * NR;
                         if (p.beta == 0.0f) {
                             if (p.alpha == 1.0f) {
@@ -1244,9 +1358,9 @@ public:
         if (q_vnni_ok) {
             const uint32_t nb = p.K >> 5;
             thread_local std::vector<XdnaQ8_1> a_q8;
-            const std::size_t need = static_cast<std::size_t>(p.M) * nb;
+            const std::size_t need = static_cast<std::size_t>(eff_M) * nb;
             if (a_q8.size() < need) a_q8.resize(need);
-            for (uint32_t m = 0; m < p.M; ++m) {
+            for (uint32_t m = 0; m < eff_M; ++m) {
                 xdna_quantize_q8_1(ap + static_cast<std::size_t>(m) * p.K,
                                    a_q8.data() + static_cast<std::size_t>(m) * nb, p.K);
             }
@@ -1255,7 +1369,7 @@ public:
                 for (std::size_t j = n_begin; j < n_end; ++j) {
                     if (j + 2 < n_end) __builtin_prefetch(bp + (j + 2) * b_row_bytes, 0, 1);
                     const uint8_t* brow = bp + j * b_row_bytes;
-                    for (uint32_t i = 0; i < p.M; ++i) {
+                    for (uint32_t i = 0; i < eff_M; ++i) {
                         const XdnaQ8_1* ai = a_q8_ptr + static_cast<std::size_t>(i) * nb;
                         float acc = 0.0f;
                         switch (p.b_dtype) {
@@ -1266,7 +1380,7 @@ public:
                             default: break;
                         }
                         const float val = p.alpha * acc;
-                        float& dst = cp[static_cast<std::size_t>(i) * p.N + j];
+                        float& dst = cp[static_cast<std::size_t>(i) * out_ldc + p.c_col_offset + j];
                         dst = (p.beta == 0.0f) ? val : (val + p.beta * dst);
                     }
                 }
@@ -1278,7 +1392,7 @@ public:
         pool_.parallel_for(p.N, [&](std::size_t n_begin, std::size_t n_end) {
             for (std::size_t j = n_begin; j < n_end; ++j) {
                 const uint8_t* brow = bp + j * b_row_bytes;
-                for (uint32_t i = 0; i < p.M; ++i) {
+                for (uint32_t i = 0; i < eff_M; ++i) {
                     const float* ai = ap + static_cast<std::size_t>(i) * p.K;
                     float acc = 0.0f;
                     if (p.trans_b) {
@@ -1300,7 +1414,7 @@ public:
                         }
                     }
                     const float val = p.alpha * acc;
-                    float& dst = cp[static_cast<std::size_t>(i) * p.N + j];
+                    float& dst = cp[static_cast<std::size_t>(i) * out_ldc + p.c_col_offset + j];
                     dst = (p.beta == 0.0f) ? val : (val + p.beta * dst);
                 }
             }
@@ -1314,50 +1428,674 @@ public:
 private:
     int drm_fd_or_fd() const noexcept { return fd_; }
 
+    struct RawBo {
+        uint32_t handle = AMDXDNA_INVALID_BO_HANDLE;
+        std::size_t size = 0;
+        void* mapped = nullptr;
+        uint64_t xdna_addr = 0;
+        bool own_mmap = false;
+    };
+
+    struct Aie2Kernel {
+        uint32_t cu_idx = 0;
+        uint32_t M = 0;
+        uint32_t K = 0;
+        uint32_t N = 0;
+        RawBo pdi_bo{};
+        RawBo insts_bo{};
+        uint32_t insts_words = 0;
+    };
+
+    void sync_bo_handle(uint32_t handle, uint32_t dir, std::size_t off, std::size_t sz) const noexcept {
+        if (handle == AMDXDNA_INVALID_BO_HANDLE || sz == 0 || fd_ < 0) return;
+        amdxdna_drm_sync_bo sync{};
+        sync.handle = handle;
+        sync.direction = dir;
+        sync.offset = off;
+        sync.size = sz;
+        (void)xdna_ioctl(fd_, DRM_IOCTL_AMDXDNA_SYNC_BO, &sync);
+    }
+
     void sync_bo(const Buffer& buf, uint32_t dir, std::size_t off, std::size_t sz) const noexcept {
         if (auto* xb = dynamic_cast<const XdnaBuffer*>(&buf)) {
-            amdxdna_drm_sync_bo sync{};
-            sync.handle = xb->bo_handle();
-            sync.direction = dir;
-            sync.offset = off;
-            sync.size = sz;
-            (void)xdna_ioctl(fd_, DRM_IOCTL_AMDXDNA_SYNC_BO, &sync);
+            sync_bo_handle(xb->bo_handle(), dir, off, align_page(sz));
         }
     }
 
-    bool try_create_hwctx(uint32_t num_cols) {
-        amdxdna_qos_info qos{};
-        qos.priority = AMDXDNA_QOS_NORMAL_PRIORITY;
+    bool create_raw_bo(std::size_t bytes, uint32_t bo_type, RawBo& out) {
+        out = {};
+        const std::size_t aligned = align_page(bytes);
+        amdxdna_drm_create_bo req{};
+        req.size = aligned;
+        req.type = bo_type;
+        req.handle = AMDXDNA_INVALID_BO_HANDLE;
+        if (xdna_ioctl(fd_, DRM_IOCTL_AMDXDNA_CREATE_BO, &req) != 0 ||
+            req.handle == AMDXDNA_INVALID_BO_HANDLE) {
+            return false;
+        }
+        amdxdna_drm_get_bo_info info{};
+        info.handle = req.handle;
+        if (xdna_ioctl(fd_, DRM_IOCTL_AMDXDNA_GET_BO_INFO, &info) != 0) {
+            drm_gem_close cl{};
+            cl.handle = req.handle;
+            (void)xdna_ioctl(fd_, DRM_IOCTL_GEM_CLOSE, &cl);
+            return false;
+        }
+        out.handle = req.handle;
+        out.size = aligned;
+        out.xdna_addr = info.xdna_addr;
+        if (bo_type == AMDXDNA_BO_DEV) {
+            // DEV BO lives inside the 64 MiB-aligned DEV_HEAP mapping.
+            if (!dev_heap_mapped_ || info.xdna_addr < dev_heap_xdna_addr_) {
+                free_raw_bo(out);
+                return false;
+            }
+            out.mapped = static_cast<uint8_t*>(dev_heap_mapped_) + (info.xdna_addr - dev_heap_xdna_addr_);
+            out.own_mmap = false;
+        } else {
+            void* ptr = ::mmap(nullptr, aligned, PROT_READ | PROT_WRITE, MAP_SHARED,
+                               fd_, static_cast<off_t>(info.map_offset));
+            if (ptr == MAP_FAILED) {
+                free_raw_bo(out);
+                return false;
+            }
+            out.mapped = ptr;
+            out.own_mmap = true;
+        }
+        return true;
+    }
 
-        amdxdna_drm_create_hwctx req{};
-        req.qos_p = reinterpret_cast<uint64_t>(&qos);
-        req.num_tiles = num_cols * 4u;
-        req.max_opc = 1u;
-        if (xdna_ioctl(fd_, DRM_IOCTL_AMDXDNA_CREATE_HWCTX, &req) == 0 &&
-            req.handle != AMDXDNA_INVALID_CTX_HANDLE) {
-            hwctx_handle_ = req.handle;
+    void free_raw_bo(RawBo& bo) noexcept {
+        if (bo.own_mmap && bo.mapped && bo.mapped != MAP_FAILED) {
+            ::munmap(bo.mapped, bo.size);
+        }
+        bo.mapped = nullptr;
+        bo.own_mmap = false;
+        if (bo.handle != AMDXDNA_INVALID_BO_HANDLE && fd_ >= 0) {
+            drm_gem_close cl{};
+            cl.handle = bo.handle;
+            (void)xdna_ioctl(fd_, DRM_IOCTL_GEM_CLOSE, &cl);
+            bo.handle = AMDXDNA_INVALID_BO_HANDLE;
+        }
+        bo.size = 0;
+        bo.xdna_addr = 0;
+    }
+
+    static bool read_binary_file(const fs::path& path, std::vector<uint8_t>& out) {
+        std::ifstream ifs(path, std::ios::binary | std::ios::ate);
+        if (!ifs) return false;
+        const auto sz = ifs.tellg();
+        if (sz <= 0) return false;
+        out.resize(static_cast<std::size_t>(sz));
+        ifs.seekg(0, std::ios::beg);
+        return static_cast<bool>(ifs.read(reinterpret_cast<char*>(out.data()), sz));
+    }
+
+    std::vector<fs::path> candidate_kernel_dirs() const {
+        std::vector<fs::path> dirs;
+        if (!xclbin_dir_.empty()) dirs.emplace_back(xclbin_dir_);
+        Dl_info dli{};
+        if (::dladdr(reinterpret_cast<const void*>(&xdna_ioctl), &dli) != 0 && dli.dli_fname) {
+            std::error_code ec;
+            fs::path so_dir = fs::weakly_canonical(fs::path(dli.dli_fname), ec).parent_path();
+            if (!so_dir.empty()) {
+                dirs.push_back(so_dir / "xdna_kernels" / "npu1");
+                dirs.push_back(so_dir / "xdna_kernels");
+            }
+        }
+#ifdef SI_XDNA_DEFAULT_KERNEL_DIR
+        dirs.emplace_back(SI_XDNA_DEFAULT_KERNEL_DIR);
+#endif
+        return dirs;
+    }
+
+    bool init_aie2_hw(uint32_t aie_major, uint32_t num_cols) {
+        if (const char* dis = std::getenv("SI_XDNA_DISABLE_AIE2"); dis && dis[0] == '1') {
+            return false;
+        }
+        if (aie_major != 1u || num_cols < 4u) return false;
+
+        // 1. Allocate 64 MiB AMDXDNA_BO_DEV_HEAP and map it at a 64 MiB-aligned virtual address
+        //    (required by Phoenix AIE2 firmware aie2_send_host_buf_msgs).
+        constexpr std::size_t kHeapSize = 64ull * 1024ull * 1024ull;
+        amdxdna_drm_create_bo heap_req{};
+        heap_req.size = kHeapSize;
+        heap_req.type = AMDXDNA_BO_DEV_HEAP;
+        heap_req.handle = AMDXDNA_INVALID_BO_HANDLE;
+        if (xdna_ioctl(fd_, DRM_IOCTL_AMDXDNA_CREATE_BO, &heap_req) != 0 ||
+            heap_req.handle == AMDXDNA_INVALID_BO_HANDLE) {
+            return false;
+        }
+        amdxdna_drm_get_bo_info heap_info{};
+        heap_info.handle = heap_req.handle;
+        if (xdna_ioctl(fd_, DRM_IOCTL_AMDXDNA_GET_BO_INFO, &heap_info) != 0) {
+            drm_gem_close cl{};
+            cl.handle = heap_req.handle;
+            (void)xdna_ioctl(fd_, DRM_IOCTL_GEM_CLOSE, &cl);
+            return false;
+        }
+        void* reserve = ::mmap(nullptr, kHeapSize * 2u, PROT_NONE,
+                               MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (reserve == MAP_FAILED) {
+            drm_gem_close cl{};
+            cl.handle = heap_req.handle;
+            (void)xdna_ioctl(fd_, DRM_IOCTL_GEM_CLOSE, &cl);
+            return false;
+        }
+        const uintptr_t aligned_addr =
+            (reinterpret_cast<uintptr_t>(reserve) + kHeapSize - 1u) & ~(kHeapSize - 1u);
+        void* mapped = ::mmap(reinterpret_cast<void*>(aligned_addr), kHeapSize,
+                              PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED,
+                              fd_, static_cast<off_t>(heap_info.map_offset));
+        if (mapped == MAP_FAILED) {
+            ::munmap(reserve, kHeapSize * 2u);
+            drm_gem_close cl{};
+            cl.handle = heap_req.handle;
+            (void)xdna_ioctl(fd_, DRM_IOCTL_GEM_CLOSE, &cl);
+            return false;
+        }
+        dev_heap_handle_ = heap_req.handle;
+        dev_heap_reserve_ = reserve;
+        dev_heap_reserve_size_ = kHeapSize * 2u;
+        dev_heap_mapped_ = mapped;
+        dev_heap_xdna_addr_ = heap_info.xdna_addr;
+
+        // 2. Create live 16-core (4x4 column) hardware context + timeline syncobj.
+        amdxdna_qos_info qos{};
+        qos.gops = 10000u;
+        qos.dma_bandwidth = 30u;
+        qos.priority = AMDXDNA_QOS_HIGH_PRIORITY;
+
+        amdxdna_drm_create_hwctx hreq{};
+        hreq.qos_p = reinterpret_cast<uint64_t>(&qos);
+        hreq.num_tiles = 16u;
+        hreq.max_opc = 8192u;
+        if (xdna_ioctl(fd_, DRM_IOCTL_AMDXDNA_CREATE_HWCTX, &hreq) != 0 ||
+            hreq.handle == AMDXDNA_INVALID_CTX_HANDLE) {
+            destroy_hwctx();
+            return false;
+        }
+        hwctx_handle_ = hreq.handle;
+        syncobj_handle_ = hreq.syncobj_handle;
+
+        // 3. Discover and load prebuilt 16-core Phoenix AIE2 BF16->FP32 GEMM PDIs + insts.
+        struct Spec { const char* tag; uint32_t M; uint32_t K; uint32_t N; };
+        static constexpr Spec kSpecs[] = {
+            {"bf16_f32_128x512x512",   128u,  512u,  512u},
+            {"bf16_f32_128x1024x512",  128u, 1024u,  512u},
+            {"bf16_f32_256x1024x1024", 256u, 1024u, 1024u},
+            {"bf16_f32_512x512x512",   512u,  512u,  512u},
+            {"bf16_f32_512x1024x1024", 512u, 1024u, 1024u},
+        };
+
+        fs::path kdir;
+        for (const auto& cand : candidate_kernel_dirs()) {
+            std::error_code ec;
+            if (fs::exists(cand / "bf16_f32_128x512x512.pdi", ec)) {
+                kdir = cand;
+                break;
+            }
+        }
+        if (kdir.empty()) {
+            return true; // hwctx is live, but no prebuilt kernels found
+        }
+
+        std::vector<uint8_t> pdi_bytes, insts_bytes;
+        uint32_t max_a_bytes = 0, max_b_bytes = 0, max_c_bytes = 0;
+        for (const auto& s : kSpecs) {
+            if (!read_binary_file(kdir / (std::string(s.tag) + ".pdi"), pdi_bytes) ||
+                !read_binary_file(kdir / (std::string(s.tag) + ".insts.bin"), insts_bytes) ||
+                (insts_bytes.size() % 4u) != 0u) {
+                continue;
+            }
+            Aie2Kernel k{};
+            k.cu_idx = static_cast<uint32_t>(aie2_kernels_.size());
+            k.M = s.M;
+            k.K = s.K;
+            k.N = s.N;
+            k.insts_words = static_cast<uint32_t>(insts_bytes.size() / 4u);
+            if (!create_raw_bo(pdi_bytes.size(), AMDXDNA_BO_DEV, k.pdi_bo) ||
+                !create_raw_bo(insts_bytes.size(), AMDXDNA_BO_DEV, k.insts_bo)) {
+                free_raw_bo(k.pdi_bo);
+                free_raw_bo(k.insts_bo);
+                continue;
+            }
+            std::memcpy(k.pdi_bo.mapped, pdi_bytes.data(), pdi_bytes.size());
+            std::memcpy(k.insts_bo.mapped, insts_bytes.data(), insts_bytes.size());
+            sync_bo_handle(k.pdi_bo.handle, SYNC_DIRECT_TO_DEVICE, 0, k.pdi_bo.size);
+            sync_bo_handle(k.insts_bo.handle, SYNC_DIRECT_TO_DEVICE, 0, k.insts_bo.size);
+
+            max_a_bytes = std::max(max_a_bytes, s.M * s.K * 2u);
+            max_b_bytes = std::max(max_b_bytes, s.N * s.K * 2u);
+            max_c_bytes = std::max(max_c_bytes, s.M * s.N * 4u);
+            aie2_kernels_.push_back(k);
+        }
+
+        if (aie2_kernels_.empty()) return true;
+
+        // 4. Register all loaded PDIs as CUs in the single Phoenix hardware context.
+        const std::size_t cfg_bytes =
+            sizeof(amdxdna_hwctx_param_config_cu) +
+            aie2_kernels_.size() * sizeof(amdxdna_cu_config);
+        std::vector<uint8_t> cfg_buf(cfg_bytes, 0);
+        auto* cfg = reinterpret_cast<amdxdna_hwctx_param_config_cu*>(cfg_buf.data());
+        cfg->num_cus = static_cast<uint16_t>(aie2_kernels_.size());
+        for (std::size_t i = 0; i < aie2_kernels_.size(); ++i) {
+            cfg->cu_configs[i].cu_bo = aie2_kernels_[i].pdi_bo.handle;
+            cfg->cu_configs[i].cu_func = 0;
+        }
+        amdxdna_drm_config_hwctx creq{};
+        creq.handle = hwctx_handle_;
+        creq.param_type = DRM_AMDXDNA_HWCTX_CONFIG_CU;
+        creq.param_val = reinterpret_cast<uint64_t>(cfg_buf.data());
+        creq.param_val_size = static_cast<uint32_t>(cfg_bytes);
+        if (xdna_ioctl(fd_, DRM_IOCTL_AMDXDNA_CONFIG_HWCTX, &creq) != 0) {
+            free_aie2_resources();
             return true;
         }
-        return false;
+
+        // 5. Allocate persistent double-buffered SHMEM & CMD scratch BOs (zero per-GEMM allocs!).
+        bool scratch_ok = create_raw_bo(max_a_bytes, AMDXDNA_BO_SHMEM, scratch_a_bo_);
+        for (int s = 0; s < 2 && scratch_ok; ++s) {
+            scratch_ok = create_raw_bo(max_b_bytes, AMDXDNA_BO_SHMEM, scratch_b_bo_[s]) &&
+                         create_raw_bo(max_c_bytes, AMDXDNA_BO_SHMEM, scratch_c_bo_[s]) &&
+                         create_raw_bo(4096u, AMDXDNA_BO_CMD, scratch_cmd_bo_[s]);
+        }
+        if (!scratch_ok) {
+            free_aie2_resources();
+            return true;
+        }
+
+        aie2_ready_ = true;
+        return true;
     }
 
-    void destroy_hwctx() {
+    void free_aie2_resources() noexcept {
+        aie2_ready_ = false;
+        free_raw_bo(scratch_a_bo_);
+        for (int s = 0; s < 2; ++s) {
+            free_raw_bo(scratch_b_bo_[s]);
+            free_raw_bo(scratch_c_bo_[s]);
+            free_raw_bo(scratch_cmd_bo_[s]);
+        }
+        for (auto& k : aie2_kernels_) {
+            free_raw_bo(k.pdi_bo);
+            free_raw_bo(k.insts_bo);
+        }
+        aie2_kernels_.clear();
+    }
+
+    void destroy_hwctx() noexcept {
+        free_aie2_resources();
         if (hwctx_handle_ != AMDXDNA_INVALID_CTX_HANDLE && fd_ >= 0) {
             amdxdna_drm_destroy_hwctx req{};
             req.handle = hwctx_handle_;
             (void)xdna_ioctl(fd_, DRM_IOCTL_AMDXDNA_DESTROY_HWCTX, &req);
             hwctx_handle_ = AMDXDNA_INVALID_CTX_HANDLE;
+            syncobj_handle_ = AMDXDNA_INVALID_FENCE_HANDLE;
         }
+        if (dev_heap_reserve_ && dev_heap_reserve_ != MAP_FAILED) {
+            ::munmap(dev_heap_reserve_, dev_heap_reserve_size_);
+            dev_heap_reserve_ = nullptr;
+            dev_heap_mapped_ = nullptr;
+            dev_heap_reserve_size_ = 0;
+        }
+        if (dev_heap_handle_ != AMDXDNA_INVALID_BO_HANDLE && fd_ >= 0) {
+            drm_gem_close cl{};
+            cl.handle = dev_heap_handle_;
+            (void)xdna_ioctl(fd_, DRM_IOCTL_GEM_CLOSE, &cl);
+            dev_heap_handle_ = AMDXDNA_INVALID_BO_HANDLE;
+        }
+        dev_heap_xdna_addr_ = 0;
+    }
+
+    const Aie2Kernel* select_aie2_kernel(uint32_t rem_m, uint32_t rem_k, uint32_t total_n) const noexcept {
+        const uint32_t target_k = (rem_k >= 768u) ? 1024u : 512u;
+        const uint32_t target_n = (total_n >= 768u) ? 1024u : 512u;
+        const uint32_t target_m = (rem_m >= 385u) ? 512u : (rem_m >= 193u ? 256u : 128u);
+        const Aie2Kernel* best = nullptr;
+        int best_score = 1 << 30;
+        for (const auto& k : aie2_kernels_) {
+            const int dm = std::abs(static_cast<int>(k.M) - static_cast<int>(target_m));
+            const int dk = std::abs(static_cast<int>(k.K) - static_cast<int>(target_k));
+            const int dn = std::abs(static_cast<int>(k.N) - static_cast<int>(target_n));
+            const int score = dm * 8 + dn * 2 + dk;
+            if (score < best_score) {
+                best_score = score;
+                best = &k;
+            }
+        }
+        return best;
+    }
+
+    bool submit_aie2_tile(int slot, const Aie2Kernel& k, uint64_t& out_seq) noexcept {
+        // ERT_START_CU (opcode=0, type=ERT_CU=1, state=NEW=1, count=12 u32 words):
+        //   cu_mask(u32), op=3(u64), inst_xdna(u64), ninstr_words(u32), a_va(u64), b_va(u64), c_va(u64)
+        struct __attribute__((packed)) StartCuTxnPkt {
+            uint32_t header;
+            uint32_t cu_mask;
+            uint64_t txn_opcode;
+            uint64_t inst_addr;
+            uint32_t inst_words;
+            uint64_t a_addr;
+            uint64_t b_addr;
+            uint64_t c_addr;
+        };
+        static_assert(sizeof(StartCuTxnPkt) == 52u);
+
+        StartCuTxnPkt pkt{};
+        pkt.header = (1u & 0xFu) | (1u << 5) | ((12u & 0x7FFu) << 12) | ((0u & 0x1Fu) << 23);
+        pkt.cu_mask = 1u << k.cu_idx;
+        pkt.txn_opcode = 3ull;
+        pkt.inst_addr = k.insts_bo.xdna_addr;
+        pkt.inst_words = k.insts_words;
+        pkt.a_addr = reinterpret_cast<uint64_t>(scratch_a_bo_.mapped);
+        pkt.b_addr = reinterpret_cast<uint64_t>(scratch_b_bo_[slot].mapped);
+        pkt.c_addr = reinterpret_cast<uint64_t>(scratch_c_bo_[slot].mapped);
+        std::memcpy(scratch_cmd_bo_[slot].mapped, &pkt, sizeof(pkt));
+
+        uint32_t arg_handles[4] = {
+            k.insts_bo.handle,
+            scratch_a_bo_.handle,
+            scratch_b_bo_[slot].handle,
+            scratch_c_bo_[slot].handle,
+        };
+        amdxdna_drm_exec_cmd ecmd{};
+        ecmd.hwctx = hwctx_handle_;
+        ecmd.type = AMDXDNA_CMD_SUBMIT_EXEC_BUF;
+        ecmd.cmd_handles = scratch_cmd_bo_[slot].handle;
+        ecmd.args = reinterpret_cast<uint64_t>(arg_handles);
+        ecmd.cmd_count = 1u;
+        ecmd.arg_count = 4u;
+        if (xdna_ioctl(fd_, DRM_IOCTL_AMDXDNA_EXEC_CMD, &ecmd) != 0) {
+            return false;
+        }
+        out_seq = ecmd.seq;
+        return true;
+    }
+
+
+#if SI_XDNA_X86_64 && (defined(__GNUC__) || defined(__clang__))
+__attribute__((target("clflushopt")))
+static void xdna_clflushopt_range(const void* ptr, std::size_t bytes) noexcept {
+    const auto* p = static_cast<const uint8_t*>(ptr);
+    _mm_mfence();
+    for (std::size_t off = 0; off < bytes; off += 64u) {
+        _mm_clflushopt(const_cast<void*>(static_cast<const void*>(p + off)));
+    }
+    _mm_sfence();
+}
+
+void flush_shmem_range(const void* ptr, std::size_t bytes) const noexcept {
+    if (has_clflushopt_) {
+        xdna_clflushopt_range(ptr, bytes);
+        return;
+    }
+    const auto* p = static_cast<const uint8_t*>(ptr);
+    _mm_mfence();
+    for (std::size_t off = 0; off < bytes; off += 64u) {
+        _mm_clflush(p + off);
+    }
+    _mm_mfence();
+}
+#endif
+
+    bool wait_aie2_tile(int slot, uint64_t seq) noexcept {
+        struct timespec ts{};
+        ::clock_gettime(CLOCK_MONOTONIC, &ts);
+        const int64_t timeout_ns =
+            static_cast<int64_t>(ts.tv_sec + 5) * 1000000000LL + static_cast<int64_t>(ts.tv_nsec);
+
+        uint32_t handle = syncobj_handle_;
+        uint64_t point = seq;
+        drm_syncobj_timeline_wait wreq{};
+        wreq.handles = reinterpret_cast<uint64_t>(&handle);
+        wreq.points = reinterpret_cast<uint64_t>(&point);
+        wreq.timeout_nsec = timeout_ns;
+        wreq.count_handles = 1u;
+        wreq.flags = DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL;
+        if (xdna_ioctl(fd_, DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT, &wreq) != 0) {
+            return false;
+        }
+        const uint32_t hdr = *static_cast<const volatile uint32_t*>(scratch_cmd_bo_[slot].mapped);
+        return (hdr & 0xFu) == 4u; // ERT_CMD_STATE_COMPLETED
+    }
+
+    void pack_b_tile_bf16(DType b_dt, const uint8_t* bp, std::size_t b_row_bytes,
+                          uint32_t n0, uint32_t n_valid, uint32_t N_blk,
+                          uint32_t k0, uint32_t k_valid, uint32_t K_blk,
+                          uint32_t blk_el, uint32_t blk_sz,
+                          uint16_t* dst_bf16, uint32_t max_threads = 0u) {
+        const std::size_t byte_off = (k0 / blk_el) * blk_sz;
+        pool_.parallel_for_capped(n_valid, max_threads, [&](std::size_t r_begin, std::size_t r_end) {
+            thread_local std::vector<float> tmp_f32;
+            const bool need_deq = (b_dt != DType::BF16 && b_dt != DType::F16 && b_dt != DType::F32);
+            if (need_deq && tmp_f32.size() < k_valid) tmp_f32.resize(k_valid);
+            for (std::size_t r = r_begin; r < r_end; ++r) {
+                const uint8_t* row_src = bp + (n0 + r) * b_row_bytes + byte_off;
+                uint16_t* row_dst = dst_bf16 + r * K_blk;
+                if (b_dt == DType::BF16) {
+                    std::memcpy(row_dst, row_src, static_cast<std::size_t>(k_valid) * sizeof(uint16_t));
+                }
+#if SI_XDNA_X86_64 && (defined(__GNUC__) || defined(__clang__))
+                else if (has_avx512_bf16_ && b_dt == DType::F16) {
+                    xdna_f16_to_bf16_u16_avx512(reinterpret_cast<const uint16_t*>(row_src), row_dst, k_valid);
+                } else if (has_avx512_bf16_ && b_dt == DType::F32) {
+                    xdna_f32_to_bf16_u16_avx512(reinterpret_cast<const float*>(row_src), row_dst, k_valid);
+                } else if (has_avx512_bf16_) {
+                    xdna_dequantize_row_avx512(b_dt, row_src, tmp_f32.data(), k_valid);
+                    xdna_f32_to_bf16_u16_avx512(tmp_f32.data(), row_dst, k_valid);
+                }
+#endif
+                else {
+                    // Scalar fallback conversion
+                    for (uint32_t j = 0; j < k_valid; ++j) {
+                        float v = 0.0f;
+                        if (b_dt == DType::F32) v = reinterpret_cast<const float*>(row_src)[j];
+                        else if (b_dt == DType::F16) v = xdna_f16_to_f32(reinterpret_cast<const uint16_t*>(row_src)[j]);
+                        uint32_t bits; std::memcpy(&bits, &v, 4);
+                        bits += 0x7FFFu + ((bits >> 16) & 1u);
+                        row_dst[j] = static_cast<uint16_t>(bits >> 16);
+                    }
+                }
+                if (k_valid < K_blk) {
+                    std::memset(row_dst + k_valid, 0, static_cast<std::size_t>(K_blk - k_valid) * sizeof(uint16_t));
+                }
+            }
+        });
+        if (n_valid < N_blk) {
+            std::memset(dst_bf16 + static_cast<std::size_t>(n_valid) * K_blk, 0,
+                        static_cast<std::size_t>(N_blk - n_valid) * K_blk * sizeof(uint16_t));
+        }
+    }
+
+    void scatter_c_tile(const float* src_c, float* cp,
+                        uint32_t m0, uint32_t m_valid,
+                        uint32_t n0, uint32_t n_valid, uint32_t N_blk, uint32_t N_stride,
+                        uint32_t c_col_offset, uint32_t max_threads,
+                        float alpha, float beta, bool first_k) {
+        auto do_rows = [&](std::size_t r_begin, std::size_t r_end) {
+            for (std::size_t r = r_begin; r < r_end; ++r) {
+                const float* sr = src_c + r * N_blk;
+                float* dr = cp + static_cast<std::size_t>(m0 + r) * N_stride + c_col_offset + n0;
+#if SI_XDNA_X86_64 && (defined(__GNUC__) || defined(__clang__))
+                if (has_avx512_vnni_) {
+                    xdna_accum_row_avx512(sr, dr, n_valid, alpha, beta, first_k);
+                    continue;
+                }
+#endif
+                if (first_k) {
+                    if (beta == 0.0f) {
+                        for (uint32_t j = 0; j < n_valid; ++j) dr[j] = alpha * sr[j];
+                    } else {
+                        for (uint32_t j = 0; j < n_valid; ++j) dr[j] = alpha * sr[j] + beta * dr[j];
+                    }
+                } else {
+                    for (uint32_t j = 0; j < n_valid; ++j) dr[j] += alpha * sr[j];
+                }
+            }
+        };
+        if (m_valid >= 64u) {
+            pool_.parallel_for_capped(m_valid, max_threads, do_rows);
+        } else {
+            do_rows(0, m_valid);
+        }
+    }
+
+    bool try_op_gemm_aie2_hw(const float* ap, const uint8_t* bp, float* cp,
+                             std::size_t b_row_bytes, const GemmParams& p,
+                             uint32_t& out_m_done) {
+        out_m_done = 0u;
+        const bool dt_ok = (p.b_dtype == DType::F32 || p.b_dtype == DType::F16 ||
+                            p.b_dtype == DType::BF16 || p.b_dtype == DType::Q8_0 ||
+                            p.b_dtype == DType::Q4_0 || p.b_dtype == DType::Q4_K ||
+                            p.b_dtype == DType::Q6_K);
+        if (!dt_ok) return false;
+        const uint32_t blk_el = static_cast<uint32_t>(dtype_block_elements(p.b_dtype));
+        const uint32_t blk_sz = static_cast<uint32_t>(dtype_block_bytes(p.b_dtype));
+        if ((p.K % blk_el) != 0u) return false;
+        if (blk_el > 512u || (512u % blk_el) != 0u) return false;
+        if (!has_avx512_bf16_ && p.b_dtype != DType::F32 && p.b_dtype != DType::F16 && p.b_dtype != DType::BF16) {
+            return false;
+        }
+
+        std::lock_guard<std::mutex> lock(hw_mu_);
+        uint32_t m0 = 0;
+        for (; m0 < p.M; ) {
+            const uint32_t rem_m = p.M - m0;
+            if (rem_m < 64u) break;
+            uint32_t m_step = 0;
+            for (uint32_t k0 = 0; k0 < p.K; ) {
+                const uint32_t rem_k = p.K - k0;
+                const Aie2Kernel* kptr = select_aie2_kernel(rem_m, rem_k, p.N);
+                if (!kptr) return false;
+                const Aie2Kernel& K = *kptr;
+                const uint32_t m_valid = std::min(rem_m, K.M);
+                const uint32_t k_valid = std::min(rem_k, K.K);
+                if (m_step == 0) m_step = m_valid;
+                else if (m_valid < m_step) return false; // shouldn't happen since target_m depends only on rem_m
+
+                // Convert A[m0..m0+m_valid, k0..k0+k_valid] -> scratch_a_bo_ once per (m0, k0)
+                auto* a_dst = static_cast<uint16_t*>(scratch_a_bo_.mapped);
+                pool_.parallel_for_capped(m_valid, p.max_threads, [&](std::size_t r_begin, std::size_t r_end) {
+                    for (std::size_t r = r_begin; r < r_end; ++r) {
+                        const float* row_src = ap + static_cast<std::size_t>(m0 + r) * p.K + k0;
+                        uint16_t* row_dst = a_dst + r * K.K;
+#if SI_XDNA_X86_64 && (defined(__GNUC__) || defined(__clang__))
+                        if (has_avx512_bf16_) {
+                            xdna_f32_to_bf16_u16_avx512(row_src, row_dst, k_valid);
+                        } else
+#endif
+                        {
+                            for (uint32_t j = 0; j < k_valid; ++j) {
+                                uint32_t bits; std::memcpy(&bits, row_src + j, 4);
+                                bits += 0x7FFFu + ((bits >> 16) & 1u);
+                                row_dst[j] = static_cast<uint16_t>(bits >> 16);
+                            }
+                        }
+                        if (k_valid < K.K) {
+                            std::memset(row_dst + k_valid, 0,
+                                        static_cast<std::size_t>(K.K - k_valid) * sizeof(uint16_t));
+                        }
+                    }
+                });
+                if (m_valid < K.M) {
+                    std::memset(a_dst + static_cast<std::size_t>(m_valid) * K.K, 0,
+                                static_cast<std::size_t>(K.M - m_valid) * K.K * sizeof(uint16_t));
+                }
+                sync_bo_handle(scratch_a_bo_.handle, SYNC_DIRECT_TO_DEVICE, 0,
+                               align_page(static_cast<std::size_t>(K.M) * K.K * sizeof(uint16_t)));
+
+                // Double-buffered overlapped sweep over N tiles:
+                // CPU converts B[t] while Phoenix AIE2 NPU computes tile t-1!
+                const uint32_t num_nt = (p.N + K.N - 1u) / K.N;
+                const std::size_t b_sync_sz = align_page(static_cast<std::size_t>(K.N) * K.K * sizeof(uint16_t));
+                const std::size_t c_sync_sz = align_page(static_cast<std::size_t>(K.M) * K.N * sizeof(float));
+                const bool first_k = (k0 == 0u);
+
+                // Prime tile 0
+                {
+                    const uint32_t n_valid0 = std::min(K.N, p.N);
+                    pack_b_tile_bf16(p.b_dtype, bp, b_row_bytes, 0u, n_valid0, K.N,
+                                     k0, k_valid, K.K, blk_el, blk_sz,
+                                     static_cast<uint16_t*>(scratch_b_bo_[0].mapped), p.max_threads);
+                    sync_bo_handle(scratch_b_bo_[0].handle, SYNC_DIRECT_TO_DEVICE, 0, b_sync_sz);
+                }
+
+                sync_bo_handle(scratch_c_bo_[0].handle, SYNC_DIRECT_TO_DEVICE, 0, c_sync_sz);
+                uint64_t inflight_seq = 0;
+                if (!submit_aie2_tile(0, K, inflight_seq)) return false;
+
+                for (uint32_t ti = 1u; ti < num_nt; ++ti) {
+                    const int cur = static_cast<int>(ti & 1u);
+                    const int prev = cur ^ 1;
+                    const uint32_t n0_cur = ti * K.N;
+                    const uint32_t n_valid_cur = std::min(K.N, p.N - n0_cur);
+
+                    // Overlapped with NPU computing tile ti-1:
+                    pack_b_tile_bf16(p.b_dtype, bp, b_row_bytes, n0_cur, n_valid_cur, K.N,
+                                     k0, k_valid, K.K, blk_el, blk_sz,
+                                     static_cast<uint16_t*>(scratch_b_bo_[cur].mapped), p.max_threads);
+                    sync_bo_handle(scratch_b_bo_[cur].handle, SYNC_DIRECT_TO_DEVICE, 0, b_sync_sz);
+
+                    sync_bo_handle(scratch_c_bo_[cur].handle, SYNC_DIRECT_TO_DEVICE, 0, c_sync_sz);
+                    // Event-driven futex wait for tile ti-1, then immediately launch tile ti!
+                    if (!wait_aie2_tile(prev, inflight_seq)) return false;
+                    if (!submit_aie2_tile(cur, K, inflight_seq)) return false;
+
+                    // Overlapped with NPU computing tile ti: scatter/accumulate tile ti-1 output!
+#if SI_XDNA_X86_64 && (defined(__GNUC__) || defined(__clang__))
+                    flush_shmem_range(scratch_c_bo_[prev].mapped, static_cast<std::size_t>(m_valid) * K.N * sizeof(float));
+#endif
+                    const uint32_t n0_prev = (ti - 1u) * K.N;
+                    const uint32_t n_valid_prev = std::min(K.N, p.N - n0_prev);
+                    scatter_c_tile(static_cast<const float*>(scratch_c_bo_[prev].mapped), cp,
+                                   m0, m_valid, n0_prev, n_valid_prev, K.N, (p.ldc > 0u ? p.ldc : p.N), p.c_col_offset, p.max_threads,
+                                   p.alpha, p.beta, first_k);
+                }
+
+                // Wait for and scatter the final N tile
+                const int last = static_cast<int>((num_nt - 1u) & 1u);
+                if (!wait_aie2_tile(last, inflight_seq)) return false;
+#if SI_XDNA_X86_64 && (defined(__GNUC__) || defined(__clang__))
+                flush_shmem_range(scratch_c_bo_[last].mapped, static_cast<std::size_t>(m_valid) * K.N * sizeof(float));
+#endif
+                const uint32_t n0_last = (num_nt - 1u) * K.N;
+                const uint32_t n_valid_last = std::min(K.N, p.N - n0_last);
+                scatter_c_tile(static_cast<const float*>(scratch_c_bo_[last].mapped), cp,
+                               m0, m_valid, n0_last, n_valid_last, K.N, (p.ldc > 0u ? p.ldc : p.N), p.c_col_offset, p.max_threads,
+                               p.alpha, p.beta, first_k);
+
+                k0 += k_valid;
+            }
+            m0 += m_step;
+        }
+        out_m_done = m0;
+        return m0 > 0u;
     }
 
     std::string dev_path_;
     int fd_ = -1;
     uint32_t index_ = 0;
+    uint32_t dev_heap_handle_ = AMDXDNA_INVALID_BO_HANDLE;
+    void* dev_heap_reserve_ = nullptr;
+    std::size_t dev_heap_reserve_size_ = 0;
+    void* dev_heap_mapped_ = nullptr;
+    uint64_t dev_heap_xdna_addr_ = 0;
     uint32_t hwctx_handle_ = AMDXDNA_INVALID_CTX_HANDLE;
+    uint32_t syncobj_handle_ = AMDXDNA_INVALID_FENCE_HANDLE;
     bool hwctx_ready_ = false;
+    bool aie2_ready_ = false;
     bool has_avx512_vnni_ = false;
     bool has_avx512_bf16_ = false;
+    bool has_clflushopt_ = false;
     std::string xclbin_dir_;
+    std::vector<Aie2Kernel> aie2_kernels_;
+    RawBo scratch_a_bo_{};
+    RawBo scratch_b_bo_[2]{};
+    RawBo scratch_c_bo_[2]{};
+    RawBo scratch_cmd_bo_[2]{};
+    std::mutex hw_mu_;
     DeviceInfo info_{};
     XdnaStream stream_;
     XdnaPool pool_{0};

@@ -247,6 +247,16 @@ void main() {
         uint pk = read_u8(boff + 8u + 16u * u + (j & 15u));
         uint nib = (j < 16u) ? (pk & 0x0Fu) : (pk >> 4u);
         val = bd * float(ls) * kIq4NlLut[nib];
+    } else if (pc.weight_dtype == 17u) {
+        // Native NVFP4 (40B / 64 elems)
+        uint nb = pc.hidden_dim >> 6u;
+        uint bw = (utid * nb + (d >> 6u)) * 10u;
+        float d_blk = uintBitsToFloat(Table[bw + 0u]);
+        uint j  = d & 63u;
+        uint sb = j >> 4u;
+        float sc = d_blk * fp8_e4m3_to_f32((Table[bw + 1u] >> (sb * 8u)) & 0x7Fu);
+        uint w  = Table[bw + 2u + (j >> 3u)];
+        val = kFp4Lut[(w >> ((j & 7u) * 4u)) & 0x0Fu] * sc;
     }
     Out[idx] = val * pc.scale;
 }

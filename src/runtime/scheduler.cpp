@@ -38,7 +38,7 @@ Status FleetScheduler::add_model(std::string model_id, std::string role,
     if (slot->role == "chat") {
         slot->session_cache = std::make_unique<SessionCache>(std::max<uint32_t>(1u, cfg_.max_kv_slots));
         slot->last_session_stats = slot->session_cache->stats(*slot->model);
-        if (cfg_.max_batch_size > 1u && !slot->draft_model) {
+        if (cfg_.max_batch_size > 1u && !slot->draft_model && !slot->model->has_mtp()) {
             ContinuousBatchConfig bcfg;
             bcfg.max_batch_size = cfg_.max_batch_size;
             bcfg.prefill_chunk_size = cfg_.prefill_chunk_size;
@@ -455,6 +455,62 @@ StatusOr<GenerationResult> FleetScheduler::execute_generation(ModelSlot& slot,
 
     Timer total_timer;
     const uint32_t max_toks = std::max<uint32_t>(1, req.max_tokens);
+
+    // Native built-in MTP speculative decoding path (Qwen4-35B & NemoChonk-Nano-95B on TP=2)!
+    // Supports both exact greedy (temperature == 0) and exact lossless speculative rejection sampling (temperature > 0).
+    if (model.has_mtp() && !req.grammar) {
+        if (slot.session_cache) {
+            Status pst = slot.session_cache->prepare_for_untracked_generate(model);
+            if (!pst) return pst;
+        }
+        GenerationResult res;
+        res.model_id = slot.id;
+        res.prompt_tokens = static_cast<uint32_t>(prompt_ids.size());
+        res.stop_reason = "length";
+        prompt_tokens_total_.fetch_add(prompt_ids.size(), std::memory_order_relaxed);
+
+        bool first_tok = true;
+        bool stopped = false;
+        auto gen_or = model.generate(prompt_ids, max_toks, req.sampler, [&](int32_t tok) {
+            if (stopped) return;
+            if (first_tok) {
+                res.ttft_ms = total_timer.elapsed_ms();
+                std::lock_guard<std::mutex> lock(ttft_mu_);
+                ttft_ms_sum_ += res.ttft_ms;
+                ++ttft_ms_count_;
+                first_tok = false;
+            }
+            if (tok == cfg.eos_token_id) {
+                res.stop_reason = "stop";
+                stopped = true;
+                return;
+            }
+            const std::string piece = model.tokenizer().valid()
+                                          ? model.tokenizer().decode_token(tok)
+                                          : ("<" + std::to_string(tok) + ">");
+            res.text += piece;
+            ++res.completion_tokens;
+            generated_tokens_total_.fetch_add(1, std::memory_order_relaxed);
+            for (const auto& stop : req.stop_sequences) {
+                if (!stop.empty() && res.text.size() >= stop.size() &&
+                    res.text.compare(res.text.size() - stop.size(), stop.size(), stop) == 0) {
+                    res.text.resize(res.text.size() - stop.size());
+                    res.stop_reason = "stop_sequence";
+                    res.matched_stop_sequence = stop;
+                    stopped = true;
+                    return;
+                }
+            }
+            if (req.on_delta && !req.on_delta(piece, tok)) {
+                res.stop_reason = "cancelled";
+                stopped = true;
+            }
+        });
+        if (!gen_or) return gen_or.status();
+        res.total_ms = total_timer.elapsed_ms();
+        res.decode_ms = std::max(0.0, res.total_ms - res.ttft_ms);
+        return res;
+    }
 
     // Heterogeneous speculative decoding path when slot has a draft model, greedy sampling, and no grammar.
     if (slot.draft_model && req.sampler.temperature <= 0.0f && !req.grammar) {

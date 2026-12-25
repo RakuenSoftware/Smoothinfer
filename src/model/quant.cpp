@@ -388,6 +388,26 @@ bool dequantize_row(DType dt, const void* src, float* dst, uint32_t k) noexcept 
             return true;
         }
 
+        case DType::NVFP4: {
+            const uint32_t nb = k / 64;
+            const auto* blks = static_cast<const BlockNVFP4*>(src);
+            for (uint32_t b = 0; b < nb; ++b) {
+                const float d_blk = blks[b].d;
+                float* out = dst + b * 64;
+                for (int sb = 0; sb < 4; ++sb) {
+                    const float eff = d_blk * fp8_e4m3_to_f32(blks[b].sc[sb] & 0x7Fu);
+                    const uint8_t* qp = blks[b].qs + sb * 8;
+                    float* o = out + sb * 16;
+                    for (int j = 0; j < 8; ++j) {
+                        const uint8_t pk = qp[j];
+                        o[2 * j + 0] = kFp4E2M1[pk & 0x0Fu] * eff;
+                        o[2 * j + 1] = kFp4E2M1[pk >> 4]    * eff;
+                    }
+                }
+            }
+            return true;
+        }
+
         case DType::Q6_K: {
             const uint32_t nb = k / 256;
             const auto* blks = static_cast<const BlockQ6_K*>(src);
@@ -478,6 +498,36 @@ void quantize_row_q8_0(const float* src, void* dst, uint32_t k) noexcept {
         blks[b].d = f32_to_f16(d);
         for (int j = 0; j < 32; ++j) {
             const int v = static_cast<int>(std::lround(x[j] * id));
+            blks[b].qs[j] = static_cast<int8_t>(std::clamp(v, -127, 127));
+        }
+    }
+}
+
+void quantize_bf16_row_to_q8_0(const uint16_t* src, void* dst, uint32_t k) noexcept {
+    const uint32_t nb = k / 32u;
+    auto* blks = static_cast<BlockQ8_0*>(dst);
+    float tmp[32];
+    for (uint32_t b = 0u; b < nb; ++b) {
+        const uint16_t* s = src + static_cast<std::size_t>(b) * 32u;
+        float amax = 0.0f;
+        for (int j = 0; j < 32; ++j) {
+            const uint32_t u = static_cast<uint32_t>(s[j]) << 16u;
+            float f = 0.0f;
+            std::memcpy(&f, &u, sizeof(float));
+            tmp[j] = f;
+            const float af = std::fabs(f);
+            if (af > amax) amax = af;
+        }
+        if (amax <= 0.0f) {
+            blks[b].d = 0;
+            std::memset(blks[b].qs, 0, 32);
+            continue;
+        }
+        const float d = amax * (1.0f / 127.0f);
+        const float id = 127.0f / amax;
+        blks[b].d = f32_to_f16(d);
+        for (int j = 0; j < 32; ++j) {
+            const int v = static_cast<int>(std::lround(tmp[j] * id));
             blks[b].qs[j] = static_cast<int8_t>(std::clamp(v, -127, 127));
         }
     }
@@ -628,6 +678,52 @@ void quantize_row_mxfp4(const float* src, void* dst, uint32_t k) noexcept {
             const uint8_t q0 = nearest_fp4_e2m1(x[j] * inv_sc);
             const uint8_t q1 = nearest_fp4_e2m1(x[j + 16] * inv_sc);
             blks[b].qs[j] = static_cast<uint8_t>((q0 & 0x0Fu) | ((q1 & 0x0Fu) << 4));
+        }
+    }
+}
+
+void quantize_row_nvfp4(const float* src, void* dst, uint32_t k) noexcept {
+    const uint32_t nb = k / 64;
+    auto* blks = static_cast<BlockNVFP4*>(dst);
+    for (uint32_t b = 0; b < nb; ++b) {
+        const float* x = src + b * 64;
+        float amax64 = 0.0f;
+        for (int j = 0; j < 64; ++j) amax64 = std::max(amax64, std::fabs(x[j]));
+        const float d_blk = (amax64 > 0.0f) ? (amax64 / (6.0f * 448.0f)) : 0.0f;
+        blks[b].d = d_blk;
+        const float inv_d6 = (d_blk > 0.0f) ? (1.0f / (6.0f * d_blk)) : 0.0f;
+        for (int sb = 0; sb < 4; ++sb) {
+            const float* xs = x + sb * 16;
+            float bam = 0.0f;
+            for (int j = 0; j < 16; ++j) bam = std::max(bam, std::fabs(xs[j]));
+            const uint8_t sc_u8 = (d_blk > 0.0f) ? (f32_to_fp8_e4m3(bam * inv_d6) & 0x7Fu) : 0u;
+            blks[b].sc[sb] = sc_u8;
+            const float eff = d_blk * fp8_e4m3_to_f32(sc_u8);
+            const float inv = (eff > 0.0f) ? (1.0f / eff) : 0.0f;
+            uint8_t* qp = blks[b].qs + sb * 8;
+            for (int j = 0; j < 8; ++j) {
+                const uint8_t q0 = nearest_fp4_e2m1(xs[2 * j + 0] * inv);
+                const uint8_t q1 = nearest_fp4_e2m1(xs[2 * j + 1] * inv);
+                qp[j] = static_cast<uint8_t>((q0 & 0x0Fu) | ((q1 & 0x0Fu) << 4));
+            }
+        }
+    }
+}
+
+void pack_modelopt_nvfp4(const uint8_t* src_q, const uint8_t* src_s, float weight_scale_2,
+                         uint8_t* dst, uint32_t N, uint32_t K) noexcept {
+    const uint32_t nb = K / 64u;
+    const std::size_t q_row = K / 2u;
+    const std::size_t s_row = K / 16u;
+    auto* out = reinterpret_cast<BlockNVFP4*>(dst);
+    for (uint32_t r = 0; r < N; ++r) {
+        const uint8_t* qr = src_q + static_cast<std::size_t>(r) * q_row;
+        const uint8_t* sr = src_s + static_cast<std::size_t>(r) * s_row;
+        BlockNVFP4* br = out + static_cast<std::size_t>(r) * nb;
+        for (uint32_t b = 0; b < nb; ++b) {
+            br[b].d = weight_scale_2;
+            std::memcpy(br[b].sc, sr + b * 4u, 4);
+            std::memcpy(br[b].qs, qr + b * 32u, 32);
         }
     }
 }
@@ -1198,6 +1294,17 @@ void vec_dot_mxfp4_q8_1_x4_avxvnni(const BlockQ8_1* a,
 }
 #endif
 
+static const std::array<float, 256>& e8m0_half_lut() noexcept {
+    static const std::array<float, 256> kLut = []() {
+        std::array<float, 256> t{};
+        for (uint32_t e = 0u; e < 256u; ++e) {
+            t[e] = e8m0_to_f32_half(static_cast<uint8_t>(e));
+        }
+        return t;
+    }();
+    return kLut;
+}
+
 __attribute__((target("avx2,fma")))
 void vec_dot_mxfp4_q8_1_x4_avx2(const BlockQ8_1* a,
                                 const uint16_t* active_blks, uint32_t n_iter,
@@ -1208,6 +1315,7 @@ void vec_dot_mxfp4_q8_1_x4_avx2(const BlockQ8_1* a,
     const auto* b1 = static_cast<const BlockMXFP4*>(r1);
     const auto* b2 = static_cast<const BlockMXFP4*>(r2);
     const auto* b3 = static_cast<const BlockMXFP4*>(r3);
+    const float* e_lut = e8m0_half_lut().data();
     const __m128i lut_u8 = _mm_setr_epi8(12, 13, 14, 15, 16, 18, 20, 24, 12, 11, 10, 9, 8, 6, 4, 0);
     const __m128i m_lo = _mm_set1_epi8(0x0F);
     const __m256i ones16 = _mm256_set1_epi16(1);
@@ -1234,13 +1342,19 @@ void vec_dot_mxfp4_q8_1_x4_avx2(const BlockQ8_1* a,
         SI_MXFP4_DP_ROW_AVX2(s3, b3[b]);
 #undef SI_MXFP4_DP_ROW_AVX2
 
-        const __m128i h01 = _mm_hadd_epi32(s0, s1);
-        const __m128i h23 = _mm_hadd_epi32(s2, s3);
-        const __m128i dots = _mm_sub_epi32(_mm_hadd_epi32(h01, h23),
-                                           _mm_set1_epi32(12 * (a[b].sum_q0 + a[b].sum_q1)));
+        // Fast 4x4 transpose-add (avoids 3x microcoded _mm_hadd_epi32 on AMD Zen 2) + 1KB L1-hot E8M0 LUT!
+        const __m128i t0    = _mm_unpacklo_epi32(s0, s1);
+        const __m128i t1    = _mm_unpackhi_epi32(s0, s1);
+        const __m128i t2    = _mm_unpacklo_epi32(s2, s3);
+        const __m128i t3    = _mm_unpackhi_epi32(s2, s3);
+        const __m128i sum01 = _mm_add_epi32(t0, t1);
+        const __m128i sum23 = _mm_add_epi32(t2, t3);
+        const __m128i lo64  = _mm_unpacklo_epi64(sum01, sum23);
+        const __m128i hi64  = _mm_unpackhi_epi64(sum01, sum23);
+        const __m128i dots  = _mm_sub_epi32(_mm_add_epi32(lo64, hi64),
+                                            _mm_set1_epi32(12 * (a[b].sum_q0 + a[b].sum_q1)));
         const __m128 scales = _mm_mul_ps(
-            _mm_set_ps(e8m0_to_f32_half(b3[b].e), e8m0_to_f32_half(b2[b].e),
-                       e8m0_to_f32_half(b1[b].e), e8m0_to_f32_half(b0[b].e)),
+            _mm_set_ps(e_lut[b3[b].e], e_lut[b2[b].e], e_lut[b1[b].e], e_lut[b0[b].e]),
             _mm_set1_ps(da));
         acc = _mm_fmadd_ps(scales, _mm_cvtepi32_ps(dots), acc);
     }
@@ -1410,6 +1524,30 @@ float vec_dot_quant_f32(DType b_dt, const float* a, const void* b_row, uint32_t 
                     s += ab[j + 16] * static_cast<float>(kValuesMxfp4[pk >> 4]);
                 }
                 total += s * d;
+            }
+            return total;
+        }
+        case DType::NVFP4: {
+            const uint32_t nb = k / 64;
+            const auto* blks = static_cast<const BlockNVFP4*>(b_row);
+            float total = 0.0f;
+            for (uint32_t b = 0; b < nb; ++b) {
+                const float d_blk = blks[b].d;
+                const float* ab = a + b * 64;
+                float blk_sum = 0.0f;
+                for (int sb = 0; sb < 4; ++sb) {
+                    const float sc = fp8_e4m3_to_f32(blks[b].sc[sb] & 0x7Fu);
+                    const uint8_t* qp = blks[b].qs + sb * 8;
+                    const float* as = ab + sb * 16;
+                    float s = 0.0f;
+                    for (int j = 0; j < 8; ++j) {
+                        const uint8_t pk = qp[j];
+                        s += as[2 * j + 0] * kFp4E2M1[pk & 0x0Fu];
+                        s += as[2 * j + 1] * kFp4E2M1[pk >> 4];
+                    }
+                    blk_sum += s * sc;
+                }
+                total += blk_sum * d_blk;
             }
             return total;
         }
@@ -2150,6 +2288,25 @@ void vec_dot_q4_0_q8_1_x4(const BlockQ8_1* a_q8,
             tot += f16_to_f32(rows[i][b].d) * a_q8[b].d * static_cast<float>(dot);
         }
         out[i] = tot;
+    }
+}
+
+void pack_mxfp4_split(const uint8_t* src, uint32_t N, uint32_t K,
+                      std::size_t src_row_bytes, uint32_t col_blk_start,
+                      uint8_t* dst) noexcept {
+    const uint32_t nb = K >> 5u;
+    const std::size_t nib_rb = static_cast<std::size_t>(K >> 1u);
+    uint8_t* dst_nib = dst;
+    uint8_t* dst_sc  = dst + static_cast<std::size_t>(N) * nib_rb;
+    for (uint32_t r = 0u; r < N; ++r) {
+        const uint8_t* s = src + static_cast<std::size_t>(r) * src_row_bytes
+                         + static_cast<std::size_t>(col_blk_start) * 17u;
+        uint8_t* dn = dst_nib + static_cast<std::size_t>(r) * nib_rb;
+        uint8_t* ds = dst_sc  + static_cast<std::size_t>(r) * nb;
+        for (uint32_t b = 0u; b < nb; ++b) {
+            ds[b] = s[b * 17u];
+            std::memcpy(dn + b * 16u, s + b * 17u + 1u, 16u);
+        }
     }
 }
 

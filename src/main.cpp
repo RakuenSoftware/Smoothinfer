@@ -112,6 +112,8 @@ void print_usage() {
         << "  --auto-parallel       Auto-select Hetero-TP vs Asymmetric PP via live all-reduce probe\n"
         << "  --npu-hybrid          Offload prefill GEMMs to coherent NPU via zero-copy DMA-BUF\n"
         << "  --npu-prefill-thresh  Minimum prompt batch M for NPU prefill offload (default: 4)\n"
+        << "  --apu-hybrid          Zero-copy Unified-G1 collaborative iGPU+CPU prefill + iGPU decode\n"
+        << "  --apu-cpu-frac <f>    CPU row fraction for --apu-hybrid prefill (default: 0.22)\n"
         << "  --temp <float>        Sampling temperature (0.0 = greedy, default: 0.0)\n"
         << "  --top-k <N>           Top-k sampling cutoff (default: 40)\n"
         << "  --top-p <float>       Nucleus top-p cutoff (default: 0.95)\n"
@@ -301,6 +303,8 @@ int main(int argc, char** argv) {
     std::string draft_model_path;
     std::string draft_devices_csv;
     uint32_t draft_k = 4;
+    std::string mtp_model_path;
+    int32_t mtp_depth = -1;
     std::string prompt;
     std::string devices_use_csv;
     std::string prefill_devices_csv;
@@ -310,6 +314,8 @@ int main(int argc, char** argv) {
     bool auto_parallel = false;
     bool enable_npu_hybrid = false;
     uint32_t npu_prefill_thresh = 4;
+    bool enable_apu_hybrid = false;
+    float apu_cpu_frac = 0.22f;
     uint32_t max_tokens = 64;
     uint32_t max_seq_len = 2048;
     si::KVDType kv_dtype = si::KVDType::F32;
@@ -365,6 +371,10 @@ int main(int argc, char** argv) {
             draft_devices_csv = argv[++i];
         } else if (arg == "--draft-k" && i + 1 < argc) {
             draft_k = static_cast<uint32_t>(std::stoul(argv[++i]));
+        } else if (arg == "--mtp-model" && i + 1 < argc) {
+            mtp_model_path = argv[++i];
+        } else if (arg == "--mtp-depth" && i + 1 < argc) {
+            mtp_depth = static_cast<int32_t>(std::stol(argv[++i]));
         } else if (arg == "--mtp" && i + 1 < argc) {
             setenv("SI_MTP_DRAFT", argv[++i], 1);
         } else if (arg == "--allow-cpu-vulkan") {
@@ -402,6 +412,10 @@ int main(int argc, char** argv) {
             enable_npu_hybrid = true;
         } else if (arg == "--npu-prefill-thresh" && i + 1 < argc) {
             npu_prefill_thresh = static_cast<uint32_t>(std::stoul(argv[++i]));
+        } else if (arg == "--apu-hybrid") {
+            enable_apu_hybrid = true;
+        } else if (arg == "--apu-cpu-frac" && i + 1 < argc) {
+            apu_cpu_frac = std::stof(argv[++i]);
         } else if (arg == "--max-tokens" && i + 1 < argc) {
             max_tokens = static_cast<uint32_t>(std::stoul(argv[++i]));
         } else if (arg == "--max-seq-len" && i + 1 < argc) {
@@ -498,6 +512,8 @@ int main(int argc, char** argv) {
         popts.auto_parallel_mode = auto_parallel;
         popts.enable_npu_hybrid = enable_npu_hybrid;
         popts.npu_prefill_thresh = npu_prefill_thresh;
+        popts.enable_apu_hybrid = enable_apu_hybrid;
+        popts.apu_cpu_prefill_frac = apu_cpu_frac;
         return true;
     };
 
@@ -555,6 +571,16 @@ int main(int argc, char** argv) {
             if (!m_or) {
                 std::cerr << "Model load failed: " << m_or.status().to_string() << "\n";
                 return 1;
+            }
+            if (!mtp_model_path.empty()) {
+                const uint32_t d = (mtp_depth >= 0) ? static_cast<uint32_t>(mtp_depth) : 3u;
+                si::Status mst = (*m_or)->load_mtp_model(mtp_model_path, d);
+                if (!mst) {
+                    std::cerr << "MTP model load failed: " << mst.to_string() << "\n";
+                    return 1;
+                }
+            } else if (mtp_depth >= 0) {
+                (*m_or)->set_mtp_depth(static_cast<uint32_t>(mtp_depth));
             }
             auto draft_or = load_draft_model_if_requested();
             if (!draft_or) {
@@ -825,6 +851,17 @@ int main(int argc, char** argv) {
         return 0;
     }
 
+    if (!mtp_model_path.empty()) {
+        const uint32_t d = (mtp_depth >= 0) ? static_cast<uint32_t>(mtp_depth) : 3u;
+        si::Status mst = model.load_mtp_model(mtp_model_path, d);
+        if (!mst) {
+            std::cerr << "MTP model load failed: " << mst.to_string() << "\n";
+            return 1;
+        }
+    } else if (mtp_depth >= 0) {
+        model.set_mtp_depth(static_cast<uint32_t>(mtp_depth));
+    }
+
     std::cout << plan_or->summary() << "\n" << prompt << std::flush;
     if (!draft_model_path.empty()) {
         auto draft_or = load_draft_model_if_requested();
@@ -851,7 +888,7 @@ int main(int argc, char** argv) {
                   << " (" << std::fixed << std::setprecision(1) << spec_tps << " tok/s)"
                   << " rounds=" << ss.verify_rounds
                   << " accepted=" << ss.draft_accepted << "/" << ss.draft_proposed
-                  << " (" << std::fixed << std::setprecision(1) << (ss.acceptance_rate() * 100.0)
+                  << " (" << (ss.acceptance_rate() * 100.0)
                   << "%) bonus=" << ss.bonus_tokens << "\n";
         return 0;
     }
@@ -887,7 +924,12 @@ int main(int argc, char** argv) {
                   << " (" << (stats.moe_ram_cache_hits * inv) << "%), NVMe=" << stats.moe_nvme_cache_hits
                   << " (" << (stats.moe_nvme_cache_hits * inv) << "%), vram_promos=" << stats.moe_expert_promotions << "]";
     }
-    if (stats.mtp_drafted_tokens > 0) {
+    if (model.mtp_stats().verify_steps > 0) {
+        const auto& ms = model.mtp_stats();
+        std::cerr << ", mtp[acc=" << ms.tokens_accepted << "/" << ms.tokens_drafted
+                  << " (" << std::setprecision(1) << (ms.acceptance_rate() * 100.0)
+                  << "%), tok/step=" << std::setprecision(2) << ms.avg_tokens_per_step() << "]";
+    } else if (stats.mtp_drafted_tokens > 0) {
         const double acc_pct = 100.0 * static_cast<double>(stats.mtp_accepted_tokens) /
                                static_cast<double>(stats.mtp_drafted_tokens);
         const double avg_step = stats.mtp_verify_steps > 0

@@ -54,6 +54,19 @@ uint pack_f16_rte(vec2 v) {
     return lo | (hi << 16u);
 }
 
+const float kFp4Lut[16] = float[16](
+    0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
+   -0.0,-0.5,-1.0,-1.5,-2.0,-3.0,-4.0,-6.0
+);
+
+float fp8_e4m3_pos_to_f32(uint u) {
+    uint v = u & 0x7Fu;
+    uint e = (v >> 3u) & 0x0Fu;
+    uint m = v & 0x07u;
+    if (e == 0u) return float(m) * (1.0 / 512.0);
+    return uintBitsToFloat(((e + 120u) << 23u) | (m << 20u));
+}
+
 uint load_kv_pair_f16(bool is_v, uint base_w, uint pair_idx) {
     if (pc.kv_dtype == 1u) {
         return is_v ? V[base_w + pair_idx] : K[base_w + pair_idx];
@@ -64,6 +77,18 @@ uint load_kv_pair_f16(bool is_v, uint base_w, uint pair_idx) {
         int sh = int((pair_idx & 1u) * 16u);
         float a = float(bitfieldExtract(int(w), sh,      8)) * sc;
         float b = float(bitfieldExtract(int(w), sh + 8,  8)) * sc;
+        return pack_f16_rte(vec2(a, b));
+    }
+    if (pc.kv_dtype == 5u) {
+        uint sc_w = (((HD + 15u) >> 4u) + 3u) >> 2u;
+        uint blk  = pair_idx >> 3u;
+        float hsc = uintBitsToFloat(is_v ? V[base_w] : K[base_w]);
+        uint fp8  = ((is_v ? V[base_w + 1u + (blk >> 2u)] : K[base_w + 1u + (blk >> 2u)]) >> ((blk & 3u) * 8u)) & 0xFFu;
+        float sc  = hsc * fp8_e4m3_pos_to_f32(fp8);
+        uint w    = is_v ? V[base_w + 1u + sc_w + (pair_idx >> 2u)] : K[base_w + 1u + sc_w + (pair_idx >> 2u)];
+        uint sh   = (pair_idx & 3u) * 8u;
+        float a   = kFp4Lut[(w >> sh) & 0x0Fu] * sc;
+        float b   = kFp4Lut[(w >> (sh + 4u)) & 0x0Fu] * sc;
         return pack_f16_rte(vec2(a, b));
     }
     uint d = pair_idx << 1u;
@@ -82,7 +107,7 @@ void main() {
     if (q_wg >= pc.seq_q || h >= pc.n_heads) return;
 
     uint kv_h    = h / (pc.n_heads / pc.n_kv_heads);
-    uint h_words = (pc.kv_dtype == 0u) ? HD : ((pc.kv_dtype == 1u) ? HD_U32 : (1u + (HD >> 2u)));
+    uint h_words = (pc.kv_dtype == 0u) ? HD : ((pc.kv_dtype == 1u) ? HD_U32 : ((pc.kv_dtype == 2u) ? (1u + (HD >> 2u)) : (1u + ((((HD + 15u) >> 4u) + 3u) >> 2u) + ((((HD + 1u) >> 1u) + 3u) >> 2u))));
 
     // 1. Stage Q[q_wg..q_wg+63] into subgroup registers mQ[HD_TILES] in two 32-row halves via sKV!
     coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> mQ[HD_TILES];

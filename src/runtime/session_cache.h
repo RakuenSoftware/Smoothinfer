@@ -94,6 +94,9 @@ public:
     // Synchronizes the active slot's cached token sequence after autoregressive decode completes.
     void sync_after_decode(const TransformerModel& model, uint32_t slot_id);
 
+    // Ensures a direct model.generate() call (e.g. native MTP) does not clobber a pinned bank.
+    Status prepare_for_untracked_generate(TransformerModel& model);
+
     // Explicit Aimee session lifecycle control.
     Status pin_session(const std::string& session_id, bool pinned);
     bool evict_session(TransformerModel& model, const std::string& session_id);

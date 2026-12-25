@@ -637,6 +637,35 @@ void main() {
                 }
                 acc = fma(sq, vec4(dl), acc);
             }
+        } else if (pc.b_dtype == 17u) {
+            // Native NVFP4 (BlockNVFP4: 40B / 64 elems = FP32 d + 4x FP8 E4M3 + 32B packed E2M1)
+            uint nb64 = pc.K >> 6u;
+            uint row_w = col * nb64 * 10u;
+            for (uint blk = tid; blk < nb64; blk += 32u) {
+                uint bw = row_w + blk * 10u;
+                float d_blk = uintBitsToFloat(B[bw + 0u]);
+                uint sp = B[bw + 1u];
+                vec4 bsum = vec4(0.0);
+                for (uint sb = 0u; sb < 4u; ++sb) {
+                    float sc = fp8_e4m3_to_f32((sp >> (sb * 8u)) & 0x7Fu);
+                    uint kb = (blk << 6u) + (sb << 4u);
+                    vec4 s = vec4(0.0);
+                    for (uint g = 0u; g < 2u; ++g) {
+                        uint w = B[bw + 2u + (sb << 1u) + g];
+                        for (uint j = 0u; j < 8u; ++j) {
+                            float qv = kFp4Lut[(w >> (j * 4u)) & 0x0Fu];
+                            uint kk = kb + (g << 3u) + j;
+                            if (m_cnt == 1u) {
+                                s.x = fma(A[a0 + kk], qv, s.x);
+                            } else {
+                                s = fma(vec4(A[a0 + kk], A[a1 + kk], A[a2 + kk], A[a3 + kk]), vec4(qv), s);
+                            }
+                        }
+                    }
+                    bsum = fma(s, vec4(sc), bsum);
+                }
+                acc = fma(bsum, vec4(d_blk), acc);
+            }
         }
     }
 

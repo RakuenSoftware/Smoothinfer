@@ -10,6 +10,7 @@
 
 #include "core/json.h"
 #include "core/log.h"
+#include "core/thread_pool.h"
 #include "model/gguf.h"
 #include "smoothinfer/quant.h"
 
@@ -31,7 +32,7 @@ StatusOr<DType> safetensors_dtype(const std::string& s) {
     if (s == "F32")   return DType::F32;
     if (s == "F16")   return DType::F16;
     if (s == "BF16")  return DType::BF16;
-    if (s == "I8")    return DType::I8;
+    if (s == "I8" || s == "U8") return DType::I8;
     if (s == "I32")   return DType::I32;
     if (s == "F8_E4M3" || s == "FP8_E4M3") return DType::FP8_E4M3;
     return Status::unimplemented("Unsupported safetensors dtype: " + s);
@@ -309,6 +310,7 @@ float read_scalar_f32(const WeightTensor& wt, std::size_t idx) noexcept {
 void unpack_quantized_safetensors(ModelArchive& archive) {
     const auto& cfg = archive.config;
     std::vector<std::string> fp8_targets;
+    std::vector<std::string> nvfp4_targets;
     std::vector<std::string> qweight_targets;
 
     for (const auto& [name, wt] : archive.tensors) {
@@ -317,9 +319,50 @@ void unpack_quantized_safetensors(ModelArchive& archive) {
             if (archive.find_tensor(scale_name) != nullptr) {
                 fp8_targets.push_back(name);
             }
+        } else if (wt.dtype == DType::I8 && name.ends_with(".weight") && wt.shape.size() == 2) {
+            const WeightTensor* st = archive.find_tensor(name + "_scale");
+            if (st && st->dtype == DType::FP8_E4M3 && st->shape.size() == 2 &&
+                st->shape[0] == wt.shape[0] &&
+                st->shape[1] * 16 == wt.shape[1] * 2 &&
+                ((wt.shape[1] * 2) % 64) == 0) {
+                nvfp4_targets.push_back(name);
+            }
         } else if (wt.dtype == DType::I32 && name.ends_with(".qweight")) {
             qweight_targets.push_back(name);
         }
+    }
+
+    // 0. HuggingFace / NVIDIA ModelOpt NVFP4: U8 [N, K/2] + FP8_E4M3 weight_scale [N, K/16] + optional F32 weight_scale_2
+    //    Packed directly in parallel into contiguous DType::NVFP4 (BlockNVFP4, 40B/64 elems, zero F32 blowup!).
+    for (const std::string& wname : nvfp4_targets) {
+        const WeightTensor* w_t = archive.find_tensor(wname);
+        const WeightTensor* s_t = archive.find_tensor(wname + "_scale");
+        const WeightTensor* s2_t = archive.find_tensor(wname + "_scale_2");
+        if (!w_t || !s_t) continue;
+        const uint32_t N = static_cast<uint32_t>(w_t->shape[0]);
+        const uint32_t K = static_cast<uint32_t>(w_t->shape[1] * 2);
+        const float scale2 = (s2_t && s2_t->data) ? read_scalar_f32(*s2_t, 0) : 1.0f;
+        const std::size_t out_bytes = static_cast<std::size_t>(N) * dtype_nbytes(DType::NVFP4, K);
+        auto sp = std::make_shared<std::vector<uint8_t>>(out_bytes);
+        pack_modelopt_nvfp4(static_cast<const uint8_t*>(w_t->data),
+                            static_cast<const uint8_t*>(s_t->data),
+                            scale2, sp->data(), N, K);
+        archive.owned_buffers.push_back(sp);
+        WeightTensor packed;
+        packed.name = wname;
+        packed.dtype = DType::NVFP4;
+        packed.shape = {static_cast<int64_t>(N), static_cast<int64_t>(K)};
+        packed.data = sp->data();
+        packed.nbytes = sp->size();
+        archive.tensors[wname] = std::move(packed);
+        archive.tensors.erase(wname + "_scale");
+        archive.tensors.erase(wname + "_scale_2");
+        const std::string prefix = wname.substr(0, wname.size() - std::strlen(".weight"));
+        archive.tensors.erase(prefix + ".input_scale");
+    }
+    if (!nvfp4_targets.empty()) {
+        SI_LOG_INFO("Packed %zu ModelOpt NVFP4 Safetensors tensors directly into native DType::NVFP4",
+                    nvfp4_targets.size());
     }
 
     // 1. Blockwise FP8 (DeepSeek-V3 / Qwen3-FP8): W[r, c] = fp8(q[r,c]) * scale_inv[r/br, c/bc]
@@ -347,13 +390,14 @@ void unpack_quantized_safetensors(ModelArchive& archive) {
                 dst[static_cast<std::size_t>(r) * K + c] = f32_to_f16(val);
             }
         }
-        archive.owned_buffers.push_back(std::move(f16_buf));
+        auto sp = std::make_shared<std::vector<uint8_t>>(std::move(f16_buf));
+        archive.owned_buffers.push_back(sp);
         WeightTensor unpacked;
         unpacked.name = wname;
         unpacked.dtype = DType::F16;
         unpacked.shape = {static_cast<int64_t>(N), static_cast<int64_t>(K)};
-        unpacked.data = archive.owned_buffers.back().data();
-        unpacked.nbytes = archive.owned_buffers.back().size();
+        unpacked.data = sp->data();
+        unpacked.nbytes = sp->size();
         archive.tensors[wname] = std::move(unpacked);
         archive.tensors.erase(wname + "_scale_inv");
     }
@@ -429,13 +473,14 @@ void unpack_quantized_safetensors(ModelArchive& archive) {
             }
         }
 
-        archive.owned_buffers.push_back(std::move(out_buf));
+        auto sp = std::make_shared<std::vector<uint8_t>>(std::move(out_buf));
+        archive.owned_buffers.push_back(sp);
         WeightTensor unpacked;
         unpacked.name = prefix + ".weight";
         unpacked.dtype = out_dt;
         unpacked.shape = {static_cast<int64_t>(N), static_cast<int64_t>(K)};
-        unpacked.data = archive.owned_buffers.back().data();
-        unpacked.nbytes = archive.owned_buffers.back().size();
+        unpacked.data = sp->data();
+        unpacked.nbytes = sp->size();
         archive.tensors[unpacked.name] = std::move(unpacked);
         archive.tensors.erase(qw_name);
         archive.tensors.erase(prefix + ".scales");
@@ -447,6 +492,534 @@ void unpack_quantized_safetensors(ModelArchive& archive) {
         SI_LOG_INFO("Unpacked Safetensors quantized weights: %zu blockwise-FP8, %zu %s INT4 tensors",
                     fp8_targets.size(), qweight_targets.size(), is_awq ? "AWQ" : "GPTQ");
     }
+}
+
+
+// Native Mistral Large 5 / NemoChonk-Nano-95B Safetensors loader (params.json + consolidated-*.safetensors).
+// Maps Mistral sublayer schedule (`hybrid_layer_pattern`) directly into Smoothinfer's `blk.B.*` graph:
+//   - Wide-residual logits -> sigmoid/retention static HC weights
+//   - GDP head-major [H, R, D] -> Householder-major [R, H, D] + concatenated [q;k;v]_conv1d + -exp(A_log)
+//   - Parallel OCP-MXFP4 (2j, 2j+1 nibbles + UE8M0) -> GGML BlockMXFP4 (j, j+16 nibbles + UE8M0)
+bool load_nemochonk_params_and_map(const JsonValue& root, ModelArchive& archive) {
+    if (!root.is_object()) return false;
+    const auto* pat_v = root.find("hybrid_layer_pattern");
+    const auto* gdp_v = root.find("gdp");
+    const auto* moe_v = root.find("moe");
+    if (!pat_v || !pat_v->is_string() || !gdp_v || !gdp_v->is_object() || !moe_v || !moe_v->is_object()) {
+        return false;
+    }
+
+    struct NcBlock {
+        char mixer = 'M';
+        char ffn = 0;
+        int mix = 0;
+        int ffn_at = -1;
+    };
+    const std::string pattern = pat_v->as_string();
+    std::vector<NcBlock> blocks;
+    for (std::size_t i = 0; i < pattern.size(); ++i) {
+        const char c = pattern[i];
+        if (c == 'M' || c == '*') {
+            blocks.push_back(NcBlock{c, 0, static_cast<int>(i), -1});
+        } else if (c == '-' || c == 'E') {
+            if (blocks.empty() || blocks.back().ffn != 0) return false;
+            blocks.back().ffn = c;
+            blocks.back().ffn_at = (c == 'E') ? blocks.back().mix : static_cast<int>(i);
+        } else {
+            return false;
+        }
+    }
+    if (blocks.empty()) return false;
+
+    auto read_u32 = [](const JsonValue& obj, const char* k, uint32_t& dst) {
+        if (const auto* v = obj.find(k); v && v->is_number()) dst = static_cast<uint32_t>(v->as_int());
+    };
+    auto read_f32 = [](const JsonValue& obj, const char* k, float& dst) {
+        if (const auto* v = obj.find(k); v && v->is_number()) dst = static_cast<float>(v->as_double());
+    };
+
+    auto& cfg = archive.config;
+    cfg.arch = "nemochonk";
+    cfg.num_layers = static_cast<uint32_t>(blocks.size());
+    read_u32(root, "dim", cfg.hidden_size);
+    read_u32(root, "hidden_dim", cfg.intermediate_size);
+    read_u32(root, "n_heads", cfg.num_heads);
+    read_u32(root, "n_kv_heads", cfg.num_kv_heads);
+    read_u32(root, "head_dim", cfg.head_dim);
+    read_u32(root, "vocab_size", cfg.vocab_size);
+    read_u32(root, "max_position_embeddings", cfg.max_seq_len);
+    read_f32(root, "norm_eps", cfg.rms_norm_eps);
+    read_f32(root, "rope_theta", cfg.rope_theta);
+    read_f32(root, "squared_relu_tanh_clamp_scale", cfg.relu_clamp);
+    if (cfg.relu_clamp <= 0.0f) cfg.relu_clamp = 16.0f;
+
+    cfg.no_rope = true;
+    cfg.tie_word_embeddings = false;
+    cfg.hc_static = true;
+    cfg.hc_count = 3u;
+    float max_forget = 0.1f;
+    if (const auto* res = root.find("residual"); res && res->is_object()) {
+        if (const auto* wr = res->find("wide_residual"); wr && wr->is_object()) {
+            read_u32(*wr, "num_residuals", cfg.hc_count);
+            if (const auto* ret = wr->find("retention"); ret && ret->is_object()) {
+                read_f32(*ret, "max_forget", max_forget);
+            }
+        }
+    }
+
+    read_u32(*gdp_v, "n_qk_heads", cfg.gdn_num_k_heads);
+    read_u32(*gdp_v, "n_v_heads", cfg.gdn_num_v_heads);
+    read_u32(*gdp_v, "qk_head_dim", cfg.gdn_head_k_dim);
+    read_u32(*gdp_v, "v_head_dim", cfg.gdn_head_v_dim);
+    read_u32(*gdp_v, "conv_kernel_size", cfg.gdn_conv_kernel);
+    read_u32(*gdp_v, "num_householder", cfg.gdn_householder_count);
+    if (cfg.gdn_householder_count == 0u) cfg.gdn_householder_count = 3u;
+    cfg.gdn_gate_before_norm = true;
+    cfg.gdn_sigmoid_gate = false;
+    cfg.gdn_tiled_v_heads = false;
+
+    read_u32(*moe_v, "num_experts", cfg.num_experts);
+    read_u32(*moe_v, "num_experts_per_tok", cfg.num_experts_per_tok);
+    read_u32(*moe_v, "expert_hidden_dim", cfg.moe_intermediate_size);
+    read_u32(*moe_v, "expert_latent_dim", cfg.moe_latent_size);
+    read_f32(*moe_v, "routed_scale", cfg.expert_weights_scale);
+    cfg.expert_gating_sigmoid = true;
+    cfg.norm_topk_prob = true;
+    cfg.router_bias_on_logits = false;
+    if (const auto* rbs = moe_v->find("router_bias_space"); rbs && rbs->is_string()) {
+        cfg.router_bias_on_logits = (rbs->as_string() == "logit" || rbs->as_string() == "logits");
+    }
+    if (const auto* nse = moe_v->find("num_shared_experts"); nse && nse->is_number() && nse->as_int() > 0) {
+        cfg.shared_expert_intermediate_size = cfg.moe_intermediate_size;
+    }
+
+    cfg.layer_kv_heads.assign(cfg.num_layers, 0u);
+    cfg.layer_is_gdn.assign(cfg.num_layers, 0u);
+    cfg.layer_ffn_len.assign(cfg.num_layers, 0u);
+    cfg.layer_moe_ffn_len.assign(cfg.num_layers, 0u);
+    for (uint32_t b = 0; b < cfg.num_layers; ++b) {
+        const bool is_gdp = (blocks[b].mixer == 'M');
+        cfg.layer_is_gdn[b] = is_gdp ? 1u : 0u;
+        cfg.layer_kv_heads[b] = is_gdp ? 0u : cfg.num_kv_heads;
+        cfg.layer_ffn_len[b] = (blocks[b].ffn == '-') ? cfg.intermediate_size : 0u;
+        cfg.layer_moe_ffn_len[b] = (blocks[b].ffn == 'E') ? cfg.moe_intermediate_size : 0u;
+    }
+
+    auto make_owned = [&](const std::string& name, DType dt, std::vector<int64_t> shape,
+                          std::vector<uint8_t>&& bytes) {
+        auto sp = std::make_shared<std::vector<uint8_t>>(std::move(bytes));
+        archive.owned_buffers.push_back(sp);
+        WeightTensor wt;
+        wt.name = name;
+        wt.dtype = dt;
+        wt.shape = std::move(shape);
+        wt.data = sp->data();
+        wt.nbytes = sp->size();
+        archive.tensors[name] = std::move(wt);
+    };
+
+    auto make_owned_f32 = [&](const std::string& name, std::vector<int64_t> shape, const std::vector<float>& vals) {
+        std::vector<uint8_t> bytes(vals.size() * sizeof(float));
+        std::memcpy(bytes.data(), vals.data(), bytes.size());
+        make_owned(name, DType::F32, std::move(shape), std::move(bytes));
+    };
+
+    auto alias_tensor = [&](const std::string& dst, const std::string& src) -> bool {
+        const WeightTensor* wt = archive.find_tensor(src);
+        if (!wt) return false;
+        WeightTensor copy = *wt;
+        copy.name = dst;
+        archive.tensors[dst] = std::move(copy);
+        return true;
+    };
+
+    auto read_vec_f32 = [&](const std::string& name) -> std::vector<float> {
+        const WeightTensor* wt = archive.find_tensor(name);
+        if (!wt) return {};
+        std::size_t n = 1;
+        for (int64_t d : wt->shape) n *= static_cast<std::size_t>(d);
+        std::vector<float> out(n, 0.0f);
+        for (std::size_t i = 0; i < n; ++i) out[i] = read_scalar_f32(*wt, i);
+        return out;
+    };
+
+    auto sigmoid_f32 = [](float x) noexcept -> float {
+        return 1.0f / (1.0f + std::exp(-x));
+    };
+
+    auto add_read_weights = [&](const std::string& dst, const std::string& src_logit) {
+        auto logits = read_vec_f32(src_logit);
+        if (logits.size() != cfg.hc_count) return;
+        for (float& v : logits) v = sigmoid_f32(v);
+        make_owned_f32(dst, {static_cast<int64_t>(cfg.hc_count)}, logits);
+    };
+
+    auto add_conn_weights = [&](const std::string& dst_prefix, const std::string& src_prefix) {
+        add_read_weights(dst_prefix + "_read.weight", src_prefix + ".reader.read_logit");
+        auto w_logits = read_vec_f32(src_prefix + ".writer.write_logit");
+        if (w_logits.size() == cfg.hc_count) {
+            for (float& v : w_logits) v = 2.0f * sigmoid_f32(v);
+            make_owned_f32(dst_prefix + "_write.weight", {static_cast<int64_t>(cfg.hc_count)}, w_logits);
+        }
+        auto r_logits = read_vec_f32(src_prefix + ".writer.discount.retention_logit");
+        if (r_logits.size() == cfg.hc_count) {
+            std::vector<float> mix(static_cast<std::size_t>(cfg.hc_count) * cfg.hc_count, 0.0f);
+            for (uint32_t c = 0; c < cfg.hc_count; ++c) {
+                mix[static_cast<std::size_t>(c) * cfg.hc_count + c] = 1.0f - max_forget * sigmoid_f32(-r_logits[c]);
+            }
+            make_owned_f32(dst_prefix + "_mix.weight",
+                           {static_cast<int64_t>(cfg.hc_count), static_cast<int64_t>(cfg.hc_count)}, mix);
+        }
+    };
+
+    // Permute rows of a 2D tensor from head-major [H, R, D, cols] -> Householder-major [R, H, D, cols]
+    auto permute_hr_to_rh = [&](const std::string& dst, const std::string& src,
+                                uint32_t H_cnt, uint32_t R_cnt, uint32_t D_blk) {
+        const WeightTensor* wt = archive.find_tensor(src);
+        if (!wt || wt->shape.size() != 2) return;
+        const std::size_t total_rows = static_cast<std::size_t>(wt->shape[0]);
+        if (total_rows != static_cast<std::size_t>(H_cnt) * R_cnt * D_blk) return;
+        const std::size_t row_bytes = wt->nbytes / total_rows;
+        const std::size_t blk_bytes = static_cast<std::size_t>(D_blk) * row_bytes;
+        std::vector<uint8_t> out(wt->nbytes);
+        const auto* src_p = static_cast<const uint8_t*>(wt->data);
+        for (uint32_t h = 0; h < H_cnt; ++h) {
+            for (uint32_t r = 0; r < R_cnt; ++r) {
+                const std::size_t src_off = (static_cast<std::size_t>(h) * R_cnt + r) * blk_bytes;
+                const std::size_t dst_off = (static_cast<std::size_t>(r) * H_cnt + h) * blk_bytes;
+                std::memcpy(out.data() + dst_off, src_p + src_off, blk_bytes);
+            }
+        }
+        make_owned(dst, wt->dtype, wt->shape, std::move(out));
+    };
+
+    // Global tensors
+    alias_tensor("token_embd.weight", "tok_embeddings.weight");
+    alias_tensor("output_norm.weight", "norm.weight");
+    alias_tensor("output.weight", "output.weight");
+    add_read_weights("hc_head_read.weight", "wide_residual_readout.read_logit");
+
+    struct MoePackJob {
+        uint32_t blk_idx;
+        int sub_idx;
+        uint32_t rows_up;
+        uint32_t cols_up;
+        uint32_t rows_dn;
+        uint32_t cols_dn;
+        std::shared_ptr<std::vector<uint8_t>> up_buf;
+        std::shared_ptr<std::vector<uint8_t>> dn_buf;
+    };
+    std::vector<MoePackJob> moe_jobs;
+
+    const uint32_t R = cfg.gdn_householder_count;
+    const uint32_t nk = cfg.gdn_num_k_heads;
+    const uint32_t nv = cfg.gdn_num_v_heads;
+    const uint32_t hk = cfg.gdn_head_k_dim;
+    const uint32_t hv = cfg.gdn_head_v_dim;
+
+    for (uint32_t b = 0; b < cfg.num_layers; ++b) {
+        const auto& bl = blocks[b];
+        const std::string gp = "blk." + std::to_string(b) + ".";
+        const std::string mp = "layers." + std::to_string(bl.mix) + ".";
+
+        alias_tensor(gp + "attn_norm.weight", mp + "attention_norm.weight");
+        add_conn_weights(gp + "hc_attn", mp + "attention_connection");
+
+        if (bl.mixer == 'M') {
+            const WeightTensor* t_wq = archive.find_tensor(mp + "attention.wq.weight");
+            const WeightTensor* t_wk = archive.find_tensor(mp + "attention.wk.weight");
+            const WeightTensor* t_wv = archive.find_tensor(mp + "attention.wv.weight");
+            if (t_wq && t_wk && t_wv && t_wq->dtype == t_wk->dtype && t_wq->dtype == t_wv->dtype &&
+                t_wq->shape.size() == 2 && t_wk->shape.size() == 2 && t_wv->shape.size() == 2 &&
+                t_wq->shape[1] == t_wk->shape[1] && t_wq->shape[1] == t_wv->shape[1]) {
+                const uint64_t cols = static_cast<uint64_t>(t_wq->shape[1]);
+                const std::size_t rb = dtype_nbytes(t_wq->dtype, static_cast<std::size_t>(cols));
+                const uint64_t rq = static_cast<uint64_t>(t_wq->shape[0]);
+                const uint64_t rk = static_cast<uint64_t>(t_wk->shape[0]);
+                const uint64_t rv = static_cast<uint64_t>(t_wv->shape[0]);
+                std::vector<uint8_t> qkv_buf(static_cast<std::size_t>(rq + rk + rv) * rb);
+                // Q rows (already [nk*hk, H])
+                std::memcpy(qkv_buf.data(), t_wq->data, static_cast<std::size_t>(rq) * rb);
+                // K rows permuted [nk, R, hk] -> [R, nk, hk]
+                const auto* sk = static_cast<const uint8_t*>(t_wk->data);
+                uint8_t* dk = qkv_buf.data() + static_cast<std::size_t>(rq) * rb;
+                for (uint32_t r = 0; r < R; ++r) {
+                    for (uint32_t h = 0; h < nk; ++h) {
+                        const uint64_t src_row = (static_cast<uint64_t>(h) * R + r) * hk;
+                        const uint64_t dst_row = (static_cast<uint64_t>(r) * nk + h) * hk;
+                        std::memcpy(dk + dst_row * rb, sk + src_row * rb, static_cast<std::size_t>(hk) * rb);
+                    }
+                }
+                // V rows permuted [nv, R, hv] -> [R, nv, hv]
+                const auto* sv = static_cast<const uint8_t*>(t_wv->data);
+                uint8_t* dv = dk + static_cast<std::size_t>(rk) * rb;
+                for (uint32_t r = 0; r < R; ++r) {
+                    for (uint32_t h = 0; h < nv; ++h) {
+                        const uint64_t src_row = (static_cast<uint64_t>(h) * R + r) * hv;
+                        const uint64_t dst_row = (static_cast<uint64_t>(r) * nv + h) * hv;
+                        std::memcpy(dv + dst_row * rb, sv + src_row * rb, static_cast<std::size_t>(hv) * rb);
+                    }
+                }
+                make_owned(gp + "attn_qkv.weight", t_wq->dtype,
+                           {static_cast<int64_t>(rq + rk + rv), static_cast<int64_t>(cols)}, std::move(qkv_buf));
+            } else {
+                alias_tensor(gp + "attn_q.weight", mp + "attention.wq.weight");
+                permute_hr_to_rh(gp + "attn_k.weight", mp + "attention.wk.weight", nk, R, hk);
+                permute_hr_to_rh(gp + "attn_v.weight", mp + "attention.wv.weight", nv, R, hv);
+            }
+            alias_tensor(gp + "attn_gate.weight", mp + "attention.wo_gate.weight");
+            alias_tensor(gp + "attn_output.weight", mp + "attention.wo.weight");
+            alias_tensor(gp + "ssm_alpha.weight", mp + "attention.w_decay.weight");
+            permute_hr_to_rh(gp + "ssm_beta.weight", mp + "attention.w_beta.weight", nv, R, 1u);
+            alias_tensor(gp + "ssm_dt.bias", mp + "attention.decay.dt_bias");
+            alias_tensor(gp + "ssm_norm.weight", mp + "attention.o_norm.weight");
+
+            // Convert A_log -> ssm_a = -exp(A_log)
+            auto a_log = read_vec_f32(mp + "attention.decay.A_log");
+            for (float& v : a_log) v = -std::exp(v);
+            make_owned_f32(gp + "ssm_a.weight", {static_cast<int64_t>(a_log.size())}, a_log);
+
+            // Concatenate [q_conv1d; perm(k_conv1d); perm(v_conv1d)] -> ssm_conv1d.weight [conv_dim, W]
+            auto qc = read_vec_f32(mp + "attention.q_conv1d.weight");
+            auto kc_raw = read_vec_f32(mp + "attention.k_conv1d.weight");
+            auto vc_raw = read_vec_f32(mp + "attention.v_conv1d.weight");
+            const uint32_t W = cfg.gdn_conv_kernel;
+            std::vector<float> conv_all;
+            conv_all.reserve(qc.size() + kc_raw.size() + vc_raw.size());
+            conv_all.insert(conv_all.end(), qc.begin(), qc.end());
+            const std::size_t k_blk = static_cast<std::size_t>(hk) * W;
+            for (uint32_t r = 0; r < R; ++r) {
+                for (uint32_t h = 0; h < nk; ++h) {
+                    const std::size_t off = (static_cast<std::size_t>(h) * R + r) * k_blk;
+                    if (off + k_blk <= kc_raw.size()) {
+                        conv_all.insert(conv_all.end(), kc_raw.begin() + static_cast<std::ptrdiff_t>(off),
+                                        kc_raw.begin() + static_cast<std::ptrdiff_t>(off + k_blk));
+                    }
+                }
+            }
+            const std::size_t v_blk = static_cast<std::size_t>(hv) * W;
+            for (uint32_t r = 0; r < R; ++r) {
+                for (uint32_t h = 0; h < nv; ++h) {
+                    const std::size_t off = (static_cast<std::size_t>(h) * R + r) * v_blk;
+                    if (off + v_blk <= vc_raw.size()) {
+                        conv_all.insert(conv_all.end(), vc_raw.begin() + static_cast<std::ptrdiff_t>(off),
+                                        vc_raw.begin() + static_cast<std::ptrdiff_t>(off + v_blk));
+                    }
+                }
+            }
+            const int64_t conv_ch = static_cast<int64_t>(conv_all.size() / std::max<uint32_t>(1u, W));
+            make_owned_f32(gp + "ssm_conv1d.weight", {conv_ch, static_cast<int64_t>(W)}, conv_all);
+        } else {
+            alias_tensor(gp + "attn_q.weight", mp + "attention.wq.weight");
+            alias_tensor(gp + "attn_k.weight", mp + "attention.wk.weight");
+            alias_tensor(gp + "attn_v.weight", mp + "attention.wv.weight");
+            alias_tensor(gp + "attn_output.weight", mp + "attention.wo.weight");
+        }
+
+        if (bl.ffn == '-') {
+            const std::string fp = "layers." + std::to_string(bl.ffn_at) + ".";
+            alias_tensor(gp + "ffn_norm.weight", fp + "ffn_norm.weight");
+            add_conn_weights(gp + "hc_ffn", fp + "ffn_connection");
+            alias_tensor(gp + "ffn_up.weight", fp + "ffn.ffn.w1.weight");
+            alias_tensor(gp + "ffn_down.weight", fp + "ffn.ffn.w2.weight");
+        } else if (bl.ffn == 'E') {
+            add_read_weights(gp + "hc_moe_read.weight", mp + "shortcut_moe_reader.read_logit");
+            alias_tensor(gp + "ffn_pre_exp_norm.weight", mp + "shortcut_moe_pre_norm.weight");
+            alias_tensor(gp + "ffn_norm.weight", mp + "ffn_norm.weight");
+            add_conn_weights(gp + "hc_ffn", mp + "ffn_connection");
+            alias_tensor(gp + "ffn_gate_inp.weight", mp + "gate.weight");
+            alias_tensor(gp + "exp_probs_b.bias", mp + "router_biases");
+            alias_tensor(gp + "ffn_latent_down.weight", mp + "routed_expert_down_proj.weight");
+            alias_tensor(gp + "ffn_latent_up.weight", mp + "routed_expert_up_proj.weight");
+            alias_tensor(gp + "ffn_routed_norm.weight", mp + "routed_expert_norm.weight");
+            alias_tensor(gp + "ffn_up_shexp.weight", mp + "shared_experts.w1.weight");
+            alias_tensor(gp + "ffn_down_shexp.weight", mp + "shared_experts.w2.weight");
+
+            const uint32_t ff = cfg.moe_intermediate_size;
+            const uint32_t lat = cfg.moe_latent_size > 0 ? cfg.moe_latent_size : cfg.hidden_size;
+            const std::size_t up_bytes = static_cast<std::size_t>(cfg.num_experts) * ff * dtype_nbytes(DType::MXFP4, lat);
+            const std::size_t dn_bytes = static_cast<std::size_t>(cfg.num_experts) * lat * dtype_nbytes(DType::MXFP4, ff);
+            auto up_buf = std::make_shared<std::vector<uint8_t>>(up_bytes);
+            auto dn_buf = std::make_shared<std::vector<uint8_t>>(dn_bytes);
+            archive.owned_buffers.push_back(up_buf);
+            archive.owned_buffers.push_back(dn_buf);
+            moe_jobs.push_back(MoePackJob{b, bl.mix, ff, lat, lat, ff, up_buf, dn_buf});
+        }
+    }
+
+    // Parallel repack of all routed OCP-MXFP4 experts -> contiguous GGML BlockMXFP4 stacked tensors!
+    if (!moe_jobs.empty()) {
+        const uint32_t E = cfg.num_experts;
+        const std::size_t total_tasks = moe_jobs.size() * E;
+        auto pack_ocp_to_ggml_mxfp4 = [](const uint8_t* src_q, const uint8_t* src_s,
+                                         uint8_t* dst, uint32_t rows, uint32_t cols) {
+            const uint32_t nb = cols >> 5u;
+            const std::size_t src_q_stride = cols >> 1u;
+            const std::size_t dst_stride = static_cast<std::size_t>(nb) * 17u;
+            for (uint32_t r = 0; r < rows; ++r) {
+                const uint8_t* rq = src_q + static_cast<std::size_t>(r) * src_q_stride;
+                const uint8_t* rs = src_s + static_cast<std::size_t>(r) * nb;
+                uint8_t* rd = dst + static_cast<std::size_t>(r) * dst_stride;
+                for (uint32_t blk = 0; blk < nb; ++blk) {
+                    uint8_t* db = rd + static_cast<std::size_t>(blk) * 17u;
+                    db[0] = rs[blk];
+                    const uint8_t* sq = rq + static_cast<std::size_t>(blk) * 16u;
+                    // OCP-MXFP4 byte j holds (2j in lo, 2j+1 in hi); GGML MXFP4 byte k holds (k in lo, k+16 in hi).
+                    for (uint32_t j = 0; j < 8u; ++j) {
+                        const uint8_t a = sq[j];
+                        const uint8_t b = sq[8u + j];
+                        db[1u + 2u * j + 0u] = static_cast<uint8_t>((a & 0x0Fu) | ((b & 0x0Fu) << 4u));
+                        db[1u + 2u * j + 1u] = static_cast<uint8_t>((a >> 4u) | (b & 0xF0u));
+                    }
+                }
+            }
+        };
+
+        // Pre-resolve pointers on main thread so worker threads touch zero unordered_maps!
+        struct ExpTask {
+            uint32_t job_idx;
+            uint32_t eid;
+            const uint8_t* w1_q;
+            const uint8_t* w1_s;
+            const uint8_t* w2_q;
+            const uint8_t* w2_s;
+        };
+        std::vector<ExpTask> tasks;
+        tasks.reserve(total_tasks);
+        for (uint32_t ji = 0; ji < moe_jobs.size(); ++ji) {
+            const std::string mp = "layers." + std::to_string(moe_jobs[ji].sub_idx) + ".experts.";
+            for (uint32_t e = 0; e < E; ++e) {
+                const std::string ep = mp + std::to_string(e) + ".";
+                const auto* w1q = archive.find_tensor(ep + "w1.weight");
+                const auto* w1s = archive.find_tensor(ep + "w1.weight_scale");
+                const auto* w2q = archive.find_tensor(ep + "w2.weight");
+                const auto* w2s = archive.find_tensor(ep + "w2.weight_scale");
+                if (w1q && w1s && w2q && w2s) {
+                    tasks.push_back(ExpTask{
+                        ji, e,
+                        static_cast<const uint8_t*>(w1q->data), static_cast<const uint8_t*>(w1s->data),
+                        static_cast<const uint8_t*>(w2q->data), static_cast<const uint8_t*>(w2s->data),
+                    });
+                }
+            }
+        }
+        static ThreadPool pack_pool;
+        pack_pool.parallel_for(tasks.size(), [&](std::size_t b_idx, std::size_t e_idx) {
+            for (std::size_t ti = b_idx; ti < e_idx; ++ti) {
+                const auto& t = tasks[ti];
+                const auto& job = moe_jobs[t.job_idx];
+                const std::size_t up_eb = static_cast<std::size_t>(job.rows_up) * dtype_nbytes(DType::MXFP4, job.cols_up);
+                const std::size_t dn_eb = static_cast<std::size_t>(job.rows_dn) * dtype_nbytes(DType::MXFP4, job.cols_dn);
+                pack_ocp_to_ggml_mxfp4(t.w1_q, t.w1_s, job.up_buf->data() + t.eid * up_eb, job.rows_up, job.cols_up);
+                pack_ocp_to_ggml_mxfp4(t.w2_q, t.w2_s, job.dn_buf->data() + t.eid * dn_eb, job.rows_dn, job.cols_dn);
+            }
+        });
+
+        for (const auto& job : moe_jobs) {
+            const std::string gp = "blk." + std::to_string(job.blk_idx) + ".";
+            WeightTensor wt_up;
+            wt_up.name = gp + "ffn_up_exps.weight";
+            wt_up.dtype = DType::MXFP4;
+            wt_up.shape = {static_cast<int64_t>(E), static_cast<int64_t>(job.rows_up), static_cast<int64_t>(job.cols_up)};
+            wt_up.data = job.up_buf->data();
+            wt_up.nbytes = job.up_buf->size();
+            archive.tensors[wt_up.name] = std::move(wt_up);
+
+            WeightTensor wt_dn;
+            wt_dn.name = gp + "ffn_down_exps.weight";
+            wt_dn.dtype = DType::MXFP4;
+            wt_dn.shape = {static_cast<int64_t>(E), static_cast<int64_t>(job.rows_dn), static_cast<int64_t>(job.cols_dn)};
+            wt_dn.data = job.dn_buf->data();
+            wt_dn.nbytes = job.dn_buf->size();
+            archive.tensors[wt_dn.name] = std::move(wt_dn);
+        }
+        SI_LOG_INFO("Mapped NemoChonk Safetensors: %u blocks (%zu MoE layers x %u MXFP4 experts packed in parallel)",
+                    cfg.num_layers, moe_jobs.size(), E);
+
+        // Also preserve & parallel-pack built-in NemoChonk MTP block (mtp_* / mtp_layers.0.*) when present!
+        if (archive.find_tensor("mtp_linear.weight") && archive.find_tensor("mtp_layers.0.attention.wq.weight")) {
+            alias_tensor("mtp.enorm.weight", "mtp_norm_e.weight");
+            alias_tensor("mtp.hnorm.weight", "mtp_norm_h.weight");
+            alias_tensor("mtp.eh_proj.weight", "mtp_linear.weight");
+            alias_tensor("mtp.out_norm.weight", "mtp_norm.weight");
+            alias_tensor("mtp.attn_norm.weight", "mtp_layers.0.attention_norm.weight");
+            alias_tensor("mtp.attn_q.weight", "mtp_layers.0.attention.wq.weight");
+            alias_tensor("mtp.attn_k.weight", "mtp_layers.0.attention.wk.weight");
+            alias_tensor("mtp.attn_v.weight", "mtp_layers.0.attention.wv.weight");
+            alias_tensor("mtp.attn_output.weight", "mtp_layers.0.attention.wo.weight");
+            alias_tensor("mtp.ffn_norm.weight", "mtp_layers.0.ffn_norm.weight");
+            alias_tensor("mtp.ffn_pre_exp_norm.weight", "mtp_layers.0.shortcut_moe_pre_norm.weight");
+            alias_tensor("mtp.ffn_gate_inp.weight", "mtp_layers.0.gate.weight");
+            alias_tensor("mtp.exp_probs_b.bias", "mtp_layers.0.router_biases");
+            alias_tensor("mtp.ffn_latent_down.weight", "mtp_layers.0.routed_expert_down_proj.weight");
+            alias_tensor("mtp.ffn_latent_up.weight", "mtp_layers.0.routed_expert_up_proj.weight");
+            alias_tensor("mtp.ffn_routed_norm.weight", "mtp_layers.0.routed_expert_norm.weight");
+            alias_tensor("mtp.ffn_up_shexp.weight", "mtp_layers.0.shared_experts.w1.weight");
+            alias_tensor("mtp.ffn_down_shexp.weight", "mtp_layers.0.shared_experts.w2.weight");
+
+            const uint32_t ff = cfg.moe_intermediate_size;
+            const uint32_t lat = cfg.moe_latent_size > 0 ? cfg.moe_latent_size : cfg.hidden_size;
+            const std::size_t up_eb = static_cast<std::size_t>(ff) * dtype_nbytes(DType::MXFP4, lat);
+            const std::size_t dn_eb = static_cast<std::size_t>(lat) * dtype_nbytes(DType::MXFP4, ff);
+            auto mtp_up_buf = std::make_shared<std::vector<uint8_t>>(static_cast<std::size_t>(E) * up_eb);
+            auto mtp_dn_buf = std::make_shared<std::vector<uint8_t>>(static_cast<std::size_t>(E) * dn_eb);
+            std::vector<ExpTask> mtp_tasks;
+            mtp_tasks.reserve(E);
+            for (uint32_t e = 0; e < E; ++e) {
+                const std::string ep = "mtp_layers.0.experts." + std::to_string(e) + ".";
+                const auto* w1q = archive.find_tensor(ep + "w1.weight");
+                const auto* w1s = archive.find_tensor(ep + "w1.weight_scale");
+                const auto* w2q = archive.find_tensor(ep + "w2.weight");
+                const auto* w2s = archive.find_tensor(ep + "w2.weight_scale");
+                if (w1q && w1s && w2q && w2s) {
+                    mtp_tasks.push_back(ExpTask{
+                        0u, e,
+                        static_cast<const uint8_t*>(w1q->data), static_cast<const uint8_t*>(w1s->data),
+                        static_cast<const uint8_t*>(w2q->data), static_cast<const uint8_t*>(w2s->data),
+                    });
+                }
+            }
+            if (mtp_tasks.size() == E) {
+                archive.owned_buffers.push_back(mtp_up_buf);
+                archive.owned_buffers.push_back(mtp_dn_buf);
+                pack_pool.parallel_for(mtp_tasks.size(), [&](std::size_t b_idx, std::size_t e_idx) {
+                    for (std::size_t ti = b_idx; ti < e_idx; ++ti) {
+                        const auto& t = mtp_tasks[ti];
+                        pack_ocp_to_ggml_mxfp4(t.w1_q, t.w1_s, mtp_up_buf->data() + t.eid * up_eb, ff, lat);
+                        pack_ocp_to_ggml_mxfp4(t.w2_q, t.w2_s, mtp_dn_buf->data() + t.eid * dn_eb, lat, ff);
+                    }
+                });
+                WeightTensor wt_up;
+                wt_up.name = "mtp.ffn_up_exps.weight";
+                wt_up.dtype = DType::MXFP4;
+                wt_up.shape = {static_cast<int64_t>(E), static_cast<int64_t>(ff), static_cast<int64_t>(lat)};
+                wt_up.data = mtp_up_buf->data();
+                wt_up.nbytes = mtp_up_buf->size();
+                archive.tensors[wt_up.name] = std::move(wt_up);
+
+                WeightTensor wt_dn;
+                wt_dn.name = "mtp.ffn_down_exps.weight";
+                wt_dn.dtype = DType::MXFP4;
+                wt_dn.shape = {static_cast<int64_t>(E), static_cast<int64_t>(lat), static_cast<int64_t>(ff)};
+                wt_dn.data = mtp_dn_buf->data();
+                wt_dn.nbytes = mtp_dn_buf->size();
+                archive.tensors[wt_dn.name] = std::move(wt_dn);
+                SI_LOG_INFO("Mapped NemoChonk built-in MTP head (mtp_layers.0: %u MXFP4 experts packed)", E);
+            }
+        }
+    }
+
+    // Remove raw source/vision/qscale entries so archive.tensors holds only canonical Smoothinfer + mtp.* tensors
+    for (auto it = archive.tensors.begin(); it != archive.tensors.end(); ) {
+        const std::string& k = it->first;
+        const bool keep = (k.rfind("blk.", 0) == 0 || k.rfind("mtp.", 0) == 0 ||
+                           k == "token_embd.weight" || k == "output_norm.weight" ||
+                           k == "output.weight" || k == "hc_head_read.weight");
+        if (!keep) it = archive.tensors.erase(it);
+        else ++it;
+    }
+
+    return true;
 }
 
 } // namespace
@@ -463,6 +1036,9 @@ StatusOr<std::unique_ptr<ModelArchive>> load_safetensors(const std::string& path
     if (fs::is_directory(p)) {
         dir = p;
         fs::path index_path = dir / "model.safetensors.index.json";
+        if (!fs::exists(index_path) && fs::exists(dir / "consolidated.safetensors.index.json")) {
+            index_path = dir / "consolidated.safetensors.index.json";
+        }
         if (fs::exists(index_path)) {
             auto txt = read_text_file(index_path);
             if (!txt) return txt.status();
@@ -502,12 +1078,19 @@ StatusOr<std::unique_ptr<ModelArchive>> load_safetensors(const std::string& path
         if (!st) return st;
     }
 
-    // Load config.json if present.
+    // Load config.json or Mistral params.json if present.
+    bool mapped_nemochonk = false;
     if (fs::exists(dir / "config.json")) {
         auto txt = read_text_file(dir / "config.json");
         if (txt) {
             auto j = parse_json(*txt);
             if (j) parse_hf_config_json(*j, archive->config);
+        }
+    } else if (fs::exists(dir / "params.json")) {
+        auto txt = read_text_file(dir / "params.json");
+        if (txt) {
+            auto j = parse_json(*txt);
+            if (j) mapped_nemochonk = load_nemochonk_params_and_map(*j, *archive);
         }
     }
 
@@ -531,6 +1114,25 @@ StatusOr<std::unique_ptr<ModelArchive>> load_safetensors(const std::string& path
                 if (const auto* ct = j->find("chat_template"); ct && ct->is_string()) {
                     archive->tokenizer.chat_template = ct->as_string();
                 }
+                auto resolve_tok_id = [&](const char* key, int32_t& dst) {
+                    if (const auto* tv = j->find(key)) {
+                        std::string tok_s;
+                        if (tv->is_string()) tok_s = tv->as_string();
+                        else if (tv->is_object()) {
+                            if (const auto* c = tv->find("content"); c && c->is_string()) tok_s = c->as_string();
+                        }
+                        if (!tok_s.empty()) {
+                            for (std::size_t idx = 0; idx < archive->tokenizer.vocab.size(); ++idx) {
+                                if (archive->tokenizer.vocab[idx] == tok_s) {
+                                    dst = static_cast<int32_t>(idx);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                };
+                resolve_tok_id("bos_token", archive->config.bos_token_id);
+                resolve_tok_id("eos_token", archive->config.eos_token_id);
             }
         }
     }
@@ -541,8 +1143,12 @@ StatusOr<std::unique_ptr<ModelArchive>> load_safetensors(const std::string& path
         (archive->find_tensor("model.layers.0.self_attn.q_norm.weight") != nullptr);
     archive->config.has_qkv_bias =
         (archive->find_tensor("model.layers.0.self_attn.q_proj.bias") != nullptr);
-    if (archive->find_tensor("lm_head.weight") == nullptr) {
+    if (!mapped_nemochonk && archive->find_tensor("lm_head.weight") == nullptr &&
+        archive->find_tensor("output.weight") == nullptr) {
         archive->config.tie_word_embeddings = true;
+    }
+    if (mapped_nemochonk) {
+        archive->tokenizer.byte_level_bpe = true;
     }
     if (archive->config.name.empty()) {
         archive->config.name = dir.filename().string();
