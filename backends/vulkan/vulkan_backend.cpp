@@ -22,10 +22,13 @@
 #include "add_spv.hpp"
 #include "argmax_spv.hpp"
 #include "attention_prefill_spv.hpp"
+#include "attention_prefill_wmma_spv.hpp"
 #include "attention_reduce_spv.hpp"
 #include "attention_splitk_spv.hpp"
 #include "attention_spv.hpp"
 #include "embedding_spv.hpp"
+#include "f32_to_f16_spv.hpp"
+#include "gemm_quant_wmma_m16_spv.hpp"
 #include "gemm_quant_q4_k_spv.hpp"
 #include "gemm_quant_q6_k_spv.hpp"
 #include "gemm_quant_q8_0_spv.hpp"
@@ -171,10 +174,14 @@ public:
                 destroy_pooled_buffers_locked();
             }
             argmax_buf_.reset();
+            a_f16_buf_.reset();
+            attn_po_buf_.reset();
+            attn_ml_buf_.reset();
             vkDeviceWaitIdle(device_);
             destroy_pipeline(pipe_add_);
             destroy_pipeline(pipe_add_rmsnorm_);
             destroy_pipeline(pipe_argmax_);
+            destroy_pipeline(pipe_f32_to_f16_);
             destroy_pipeline(pipe_silu_mul_);
             destroy_pipeline(pipe_rmsnorm_);
             destroy_pipeline(pipe_softmax_);
@@ -185,10 +192,13 @@ public:
             destroy_pipeline(pipe_gemm_quant_q4_k_);
             destroy_pipeline(pipe_gemm_quant_q6_k_);
             for (auto& wp : pipe_gemm_quant_wmma_) destroy_pipeline(wp);
+            for (auto& wp : pipe_gemm_quant_wmma_m16_) destroy_pipeline(wp);
             destroy_pipeline(pipe_attention_);
             destroy_pipeline(pipe_attention_512_);
             destroy_pipeline(pipe_attention_prefill_);
+            for (auto& ap : pipe_attention_prefill_wmma_) destroy_pipeline(ap);
             destroy_pipeline(pipe_attention_splitk_);
+            destroy_pipeline(pipe_attention_splitk_512_);
             destroy_pipeline(pipe_attention_reduce_);
             destroy_pipeline(pipe_kv_store_);
             destroy_pipeline(pipe_qk_norm_rope_);
@@ -418,6 +428,7 @@ public:
         if (!(st = create_pipeline(spirv::add_spv, spirv::add_spv_words, 3, 4, pipe_add_))) return st;
         if (!(st = create_pipeline(spirv::add_rmsnorm_spv, spirv::add_rmsnorm_spv_words, 5, 16, pipe_add_rmsnorm_, w32))) return st;
         if (!(st = create_pipeline(spirv::argmax_spv, spirv::argmax_spv_words, 2, 4, pipe_argmax_, w32))) return st;
+        if (!(st = create_pipeline(spirv::f32_to_f16_spv, spirv::f32_to_f16_spv_words, 2, 4, pipe_f32_to_f16_))) return st;
         if (!(st = create_pipeline(spirv::silu_mul_spv, spirv::silu_mul_spv_words, 3, 8, pipe_silu_mul_))) return st;
         if (!(st = create_pipeline(spirv::rmsnorm_spv, spirv::rmsnorm_spv_words, 3, 16, pipe_rmsnorm_, w32))) return st;
         if (!(st = create_pipeline(spirv::softmax_spv, spirv::softmax_spv_words, 2, 8, pipe_softmax_))) return st;
@@ -432,19 +443,28 @@ public:
         if (has_wmma_f16_) {
             for (uint32_t dt = 0u; dt < 10u; ++dt) {
                 if (!create_pipeline(spirv::gemm_quant_wmma_spv, spirv::gemm_quant_wmma_spv_words,
-                                     3, 24, pipe_gemm_quant_wmma_[dt], 32u, true, dt)) {
+                                     3, 24, pipe_gemm_quant_wmma_[dt], 32u, true, dt) ||
+                    !create_pipeline(spirv::gemm_quant_wmma_m16_spv, spirv::gemm_quant_wmma_m16_spv_words,
+                                     3, 24, pipe_gemm_quant_wmma_m16_[dt], 32u, true, dt)) {
                     has_wmma_f16_ = false;
                     break;
                 }
             }
         }
+        if (has_wmma_f16_) {
+            has_attn_wmma_ = create_pipeline(spirv::attention_prefill_wmma_spv, spirv::attention_prefill_wmma_spv_words,
+                                             4, 44, pipe_attention_prefill_wmma_[0], 32u, true, 64u).is_ok() &&
+                             create_pipeline(spirv::attention_prefill_wmma_spv, spirv::attention_prefill_wmma_spv_words,
+                                             4, 44, pipe_attention_prefill_wmma_[1], 32u, true, 128u).is_ok();
+        }
         if (!(st = create_pipeline(spirv::attention_spv, spirv::attention_spv_words, 4, 44, pipe_attention_, w32, true, 8u))) return st;
         if (!(st = create_pipeline(spirv::attention_spv, spirv::attention_spv_words, 4, 44, pipe_attention_512_, w32, true, 16u))) return st;
         if (!(st = create_pipeline(spirv::attention_prefill_spv, spirv::attention_prefill_spv_words, 4, 44, pipe_attention_prefill_, w32))) return st;
-        if (!(st = create_pipeline(spirv::attention_splitk_spv, spirv::attention_splitk_spv_words, 5, 36, pipe_attention_splitk_, w32))) return st;
+        if (!(st = create_pipeline(spirv::attention_splitk_spv, spirv::attention_splitk_spv_words, 5, 36, pipe_attention_splitk_, w32, true, 8u))) return st;
+        if (!(st = create_pipeline(spirv::attention_splitk_spv, spirv::attention_splitk_spv_words, 5, 36, pipe_attention_splitk_512_, w32, true, 16u))) return st;
         if (!(st = create_pipeline(spirv::attention_reduce_spv, spirv::attention_reduce_spv_words, 3, 16, pipe_attention_reduce_))) return st;
         if (!(st = create_pipeline(spirv::kv_store_spv, spirv::kv_store_spv_words, 4, 20, pipe_kv_store_))) return st;
-        if (!(st = create_pipeline(spirv::qk_norm_rope_spv, spirv::qk_norm_rope_spv_words, 4, 32, pipe_qk_norm_rope_))) return st;
+        if (!(st = create_pipeline(spirv::qk_norm_rope_spv, spirv::qk_norm_rope_spv_words, 4, 32, pipe_qk_norm_rope_, w32))) return st;
         if (!(st = create_pipeline(spirv::embedding_spv, spirv::embedding_spv_words, 3, 20, pipe_embedding_))) return st;
         if (!(st = create_pipeline(spirv::scale_bias_add_spv, spirv::scale_bias_add_spv_words, 2, 16, pipe_scale_bias_add_))) return st;
 
@@ -730,6 +750,10 @@ public:
 
     void release_buffer(VkAllocHandle h) noexcept {
         std::lock_guard<std::mutex> lock(queue_mutex_);
+        if (h.buf == cached_a_f16_src_) {
+            cached_a_f16_src_ = VK_NULL_HANDLE;
+            cached_a_f16_elems_ = 0;
+        }
         if (recording_) {
             // Defer destruction/recycling until the open command buffer finishes executing!
             pending_retire_bytes_ += h.alloc_size;
@@ -748,6 +772,8 @@ public:
         if (dst.host_ptr()) {
             {
                 std::lock_guard<std::mutex> lock(queue_mutex_);
+                cached_a_f16_src_ = VK_NULL_HANDLE;
+                cached_a_f16_elems_ = 0;
                 if (recording_) {
                     Status st = flush_batch_locked();
                     if (!st) return st;
@@ -944,20 +970,53 @@ public:
             return Status::unimplemented(std::string("vulkan op_gemm unsupported b_dtype: ") + dtype_name(p.b_dtype));
         }
 
-        // 1. Hardware RDNA3 / Vulkan 1.3 WMMA 16x16x16 cooperative matrix prefill path!
+        // 1. Hardware RDNA3 / Vulkan 1.3 WMMA 16x16x16 (BM=16 for M=2..16, BM=64 for M>16) with cached FP16 A!
         if (has_wmma_f16_ && p.trans_b && p.M >= 4u && p.K >= 256u &&
             (p.K & 31u) == 0u && dt_code <= 9u) {
             const bool k_aligned = (dt_code == 5u || dt_code == 6u || dt_code == 9u)
                                        ? ((p.K & 255u) == 0u)
                                        : true;
             if (k_aligned) {
+                const std::size_t elems = static_cast<std::size_t>(p.M) * p.K;
+                const std::size_t f16_bytes = elems * sizeof(uint16_t);
+                if (!a_f16_buf_ || a_f16_buf_->size_bytes() < f16_bytes) {
+                    auto b_or = allocate(f16_bytes, MemDomain::DeviceLocal);
+                    if (!b_or) return b_or.status();
+                    a_f16_buf_ = std::move(*b_or);
+                    cached_a_f16_src_ = VK_NULL_HANDLE;
+                    cached_a_f16_elems_ = 0;
+                }
+                const auto* av = dynamic_cast<const VulkanBuffer*>(&a);
+                const VkBuffer vk_a = av ? av->vk_buffer() : VK_NULL_HANDLE;
+                bool need_conv = true;
+                {
+                    std::lock_guard<std::mutex> lock(queue_mutex_);
+                    if (vk_a != VK_NULL_HANDLE && cached_a_f16_src_ == vk_a && cached_a_f16_elems_ == elems) {
+                        need_conv = false;
+                    }
+                }
+                if (need_conv) {
+                    struct ConvPush { uint32_t count4; } cpc{static_cast<uint32_t>(elems >> 2u)};
+                    const uint32_t cgx = (cpc.count4 + 255u) / 256u;
+                    Status cst = dispatch_compute(pipe_f32_to_f16_, {&a, a_f16_buf_.get()},
+                                                  &cpc, sizeof(cpc), cgx, 1, 1, 1u << 1);
+                    if (!cst) return cst;
+                    std::lock_guard<std::mutex> lock(queue_mutex_);
+                    cached_a_f16_src_ = vk_a;
+                    cached_a_f16_elems_ = elems;
+                }
                 struct Push {
                     uint32_t M, N, K, b_dtype;
                     float alpha, beta;
                 } pc{p.M, p.N, p.K, dt_code, p.alpha, p.beta};
-                const uint32_t gx = (p.N + 63u) / 64u;
+                if (p.M <= 16u && (p.K & 63u) == 0u) {
+                    const uint32_t gx16 = (p.N + 63u) / 64u;
+                    return dispatch_compute(pipe_gemm_quant_wmma_m16_[dt_code], {a_f16_buf_.get(), &b, &c},
+                                            &pc, sizeof(pc), gx16, 1, 1, 1u << 2, work);
+                }
+                const uint32_t gx = (p.N + 127u) / 128u;
                 const uint32_t gy = (p.M + 63u) / 64u;
-                return dispatch_compute(pipe_gemm_quant_wmma_[dt_code], {&a, &b, &c},
+                return dispatch_compute(pipe_gemm_quant_wmma_[dt_code], {a_f16_buf_.get(), &b, &c},
                                         &pc, sizeof(pc), gx, gy, 1, 1u << 2, work);
             }
         }
@@ -1107,28 +1166,35 @@ public:
             const uint32_t min_kv = (p.sliding_window > 0u && max_kv > p.sliding_window)
                                         ? (max_kv - p.sliding_window) : 0u;
             const uint32_t span = (max_kv > min_kv) ? (max_kv - min_kv) : 0u;
-            if (span >= 256u) {
-                const uint32_t num_splits = std::min<uint32_t>(16u, (span + 127u) / 128u);
+            if (span >= 64u) {
+                const uint32_t num_splits = std::min<uint32_t>(16u, (span + 31u) / 32u);
                 const std::size_t po_bytes = static_cast<std::size_t>(p.n_heads) * num_splits * p.head_dim * sizeof(float);
                 const std::size_t ml_bytes = static_cast<std::size_t>(p.n_heads) * num_splits * 2u * sizeof(float);
-                auto po_or = allocate(po_bytes, MemDomain::DeviceLocal);
-                if (!po_or) return po_or.status();
-                auto ml_or = allocate(ml_bytes, MemDomain::DeviceLocal);
-                if (!ml_or) return ml_or.status();
+                if (!attn_po_buf_ || attn_po_buf_->size_bytes() < po_bytes) {
+                    auto po_or = allocate(po_bytes, MemDomain::DeviceLocal);
+                    if (!po_or) return po_or.status();
+                    attn_po_buf_ = std::move(*po_or);
+                }
+                if (!attn_ml_buf_ || attn_ml_buf_->size_bytes() < ml_bytes) {
+                    auto ml_or = allocate(ml_bytes, MemDomain::DeviceLocal);
+                    if (!ml_or) return ml_or.status();
+                    attn_ml_buf_ = std::move(*ml_or);
+                }
 
                 struct SplitPush {
                     uint32_t min_kv, max_kv, n_heads, n_kv_heads, head_dim, num_splits;
                     float scale, logit_softcap;
                     uint32_t kv_dtype;
                 } spc{min_kv, max_kv, p.n_heads, p.n_kv_heads, p.head_dim, num_splits, scale, p.logit_softcap, kv_dt};
-                Status st = dispatch_compute(pipe_attention_splitk_, {&q, &k, &v, po_or->get(), ml_or->get()},
+                const auto& sp_pipe = (p.head_dim <= 256u) ? pipe_attention_splitk_ : pipe_attention_splitk_512_;
+                Status st = dispatch_compute(sp_pipe, {&q, &k, &v, attn_po_buf_.get(), attn_ml_buf_.get()},
                                              &spc, sizeof(spc), p.n_heads, num_splits, 1, (1u << 3) | (1u << 4));
                 if (!st) return st;
 
                 struct ReducePush {
                     uint32_t n_heads, head_dim, num_splits, kv_dtype;
                 } rpc{p.n_heads, p.head_dim, num_splits, kv_dt};
-                return dispatch_compute(pipe_attention_reduce_, {po_or->get(), ml_or->get(), &out},
+                return dispatch_compute(pipe_attention_reduce_, {attn_po_buf_.get(), attn_ml_buf_.get(), &out},
                                         &rpc, sizeof(rpc), p.n_heads, 1, 1, 1u << 2);
             }
         }
@@ -1147,6 +1213,14 @@ public:
             uint32_t kv_dtype;
         } pc{p.seq_q, p.seq_kv, p.n_heads, p.n_kv_heads, p.head_dim, p.pos_offset, scale,
              p.causal ? 1u : 0u, p.sliding_window, p.logit_softcap, kv_dt};
+        // Hardware RDNA3 WMMA FlashAttention-2 prefill (Br=64 x Bc=32) for F32/F16 KV!
+        if (has_attn_wmma_ && p.seq_q >= 16u && (p.head_dim == 64u || p.head_dim == 128u) &&
+            (kv_dt == 0u || kv_dt == 1u) && p.logit_softcap == 0.0f) {
+            const uint32_t gx = (p.seq_q + 63u) / 64u;
+            const uint32_t pi = (p.head_dim == 64u) ? 0u : 1u;
+            return dispatch_compute(pipe_attention_prefill_wmma_[pi], {&q, &k, &v, &out},
+                                    &pc, sizeof(pc), gx, p.n_heads, 1, 1u << 3);
+        }
         // FlashAttention-2 tiled prefill (Br=4 x Bc=8 shared KV tiles) for multi-token prefill.
         if (p.seq_q >= 8u && p.head_dim <= 256u) {
             const uint32_t gx = (p.seq_q + 3u) / 4u;
@@ -1170,7 +1244,8 @@ private:
     Status create_pipeline(const uint32_t* code, std::size_t words,
                            uint32_t num_bindings, uint32_t push_size,
                            PipelineBundle& out, uint32_t req_subgroup_size = 0,
-                           bool has_spec_const = false, uint32_t spec_val = 0) {
+                           bool has_spec_const = false, uint32_t spec_val = 0,
+                           bool has_spec_const1 = false, uint32_t spec_val1 = 0) {
         out.num_bindings = num_bindings;
         out.push_size = push_size;
 
@@ -1221,15 +1296,15 @@ private:
         sg_info.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO;
         sg_info.requiredSubgroupSize = req_subgroup_size;
 
-        VkSpecializationMapEntry spec_entry{};
-        spec_entry.constantID = 0;
-        spec_entry.offset = 0;
-        spec_entry.size = sizeof(uint32_t);
+        uint32_t spec_vals[2] = {spec_val, spec_val1};
+        VkSpecializationMapEntry spec_entries[2]{};
+        spec_entries[0] = {0u, 0u, sizeof(uint32_t)};
+        spec_entries[1] = {1u, sizeof(uint32_t), sizeof(uint32_t)};
         VkSpecializationInfo spec_info{};
-        spec_info.mapEntryCount = 1;
-        spec_info.pMapEntries = &spec_entry;
-        spec_info.dataSize = sizeof(uint32_t);
-        spec_info.pData = &spec_val;
+        spec_info.mapEntryCount = has_spec_const1 ? 2u : 1u;
+        spec_info.pMapEntries = spec_entries;
+        spec_info.dataSize = has_spec_const1 ? (2u * sizeof(uint32_t)) : sizeof(uint32_t);
+        spec_info.pData = spec_vals;
 
         VkComputePipelineCreateInfo cpci{};
         cpci.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
@@ -1329,6 +1404,8 @@ private:
         batch_work_units_ = 0;
         dirty_write_bufs_.clear();
         pending_read_bufs_.clear();
+        cached_a_f16_src_ = VK_NULL_HANDLE;
+        cached_a_f16_elems_ = 0;
         if (r != VK_SUCCESS) {
             vkResetDescriptorPool(device_, desc_pool_, 0);
             for (const auto& h : pending_retire_) recycle_or_destroy_locked(h);
@@ -1380,6 +1457,10 @@ private:
             pending_read_bufs_.clear();
         }
 
+        if (dst.vk_buffer() == cached_a_f16_src_) {
+            cached_a_f16_src_ = VK_NULL_HANDLE;
+            cached_a_f16_elems_ = 0;
+        }
         VkBufferCopy region{};
         region.srcOffset = src_off;
         region.dstOffset = dst_off;
@@ -1496,6 +1577,10 @@ private:
         for (std::size_t i = 0; i < buffers.size(); ++i) {
             const VkBuffer vk_b = buf_infos[i].buffer;
             if (((write_mask >> i) & 1u) != 0u) {
+                if (vk_b == cached_a_f16_src_) {
+                    cached_a_f16_src_ = VK_NULL_HANDLE;
+                    cached_a_f16_elems_ = 0;
+                }
                 if (!contains_buf(dirty_write_bufs_, vk_b)) dirty_write_bufs_.push_back(vk_b);
             } else {
                 if (!contains_buf(pending_read_bufs_, vk_b)) pending_read_bufs_.push_back(vk_b);
@@ -1538,14 +1623,21 @@ private:
     bool supports_dmabuf_ = false;
     bool has_subgroup_size_32_ = false;
     bool has_wmma_f16_ = false;
+    bool has_attn_wmma_ = false;
     PFN_vkGetMemoryFdKHR get_memory_fd_fn_ = nullptr;
     PFN_vkGetMemoryFdPropertiesKHR get_memory_fd_props_fn_ = nullptr;
 
     BufferPtr argmax_buf_;
+    BufferPtr a_f16_buf_;
+    BufferPtr attn_po_buf_;
+    BufferPtr attn_ml_buf_;
+    VkBuffer cached_a_f16_src_ = VK_NULL_HANDLE;
+    std::size_t cached_a_f16_elems_ = 0;
 
     PipelineBundle pipe_add_{};
     PipelineBundle pipe_add_rmsnorm_{};
     PipelineBundle pipe_argmax_{};
+    PipelineBundle pipe_f32_to_f16_{};
     PipelineBundle pipe_silu_mul_{};
     PipelineBundle pipe_rmsnorm_{};
     PipelineBundle pipe_softmax_{};
@@ -1556,10 +1648,13 @@ private:
     PipelineBundle pipe_gemm_quant_q4_k_{};
     PipelineBundle pipe_gemm_quant_q6_k_{};
     PipelineBundle pipe_gemm_quant_wmma_[10]{};
+    PipelineBundle pipe_gemm_quant_wmma_m16_[10]{};
     PipelineBundle pipe_attention_512_{};
     PipelineBundle pipe_attention_{};
     PipelineBundle pipe_attention_prefill_{};
+    PipelineBundle pipe_attention_prefill_wmma_[2]{};
     PipelineBundle pipe_attention_splitk_{};
+    PipelineBundle pipe_attention_splitk_512_{};
     PipelineBundle pipe_attention_reduce_{};
     PipelineBundle pipe_kv_store_{};
     PipelineBundle pipe_qk_norm_rope_{};

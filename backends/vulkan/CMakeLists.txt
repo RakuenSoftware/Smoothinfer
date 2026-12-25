@@ -2,6 +2,7 @@ set(SI_VK_SHADERS
   add
   add_rmsnorm
   argmax
+  f32_to_f16
   silu_mul
   rmsnorm
   softmax
@@ -11,9 +12,11 @@ set(SI_VK_SHADERS
   gemm_quant_q8_0
   gemm_quant_q4_k
   gemm_quant_q6_k
+  gemm_quant_wmma_m16
   gemm_quant_wmma
   attention
   attention_prefill
+  attention_prefill_wmma
   attention_splitk
   attention_reduce
   kv_store
