@@ -1089,7 +1089,7 @@ void gemm_quant_f32(ThreadPool& pool, const CpuFeatures& features,
         }
         const BlockQ8_1* const a_q8_ptr = a_q8.data();
         const bool has_x4 = (p.b_dtype == DType::Q8_0 || p.b_dtype == DType::Q4_0 ||
-                             p.b_dtype == DType::Q4_K);
+                             p.b_dtype == DType::Q4_K || p.b_dtype == DType::Q6_K);
         const std::size_t n_groups = (p.N + 3u) >> 2;
         pool.parallel_for(n_groups, [&](std::size_t g_begin, std::size_t g_end) {
             const std::size_t n_begin = g_begin << 2;

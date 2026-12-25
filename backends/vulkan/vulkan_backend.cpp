@@ -24,6 +24,7 @@
 #include "attention_prefill_spv.hpp"
 #include "attention_prefill_wmma_spv.hpp"
 #include "attention_reduce_spv.hpp"
+#include "attention_splitk_gqa_spv.hpp"
 #include "attention_splitk_spv.hpp"
 #include "attention_spv.hpp"
 #include "embedding_spv.hpp"
@@ -40,6 +41,7 @@
 #include "rmsnorm_spv.hpp"
 #include "rope_spv.hpp"
 #include "scale_bias_add_spv.hpp"
+#include "silu_mul_f16_spv.hpp"
 #include "silu_mul_spv.hpp"
 #include "softmax_spv.hpp"
 
@@ -183,6 +185,7 @@ public:
             destroy_pipeline(pipe_argmax_);
             destroy_pipeline(pipe_f32_to_f16_);
             destroy_pipeline(pipe_silu_mul_);
+            destroy_pipeline(pipe_silu_mul_f16_);
             destroy_pipeline(pipe_rmsnorm_);
             destroy_pipeline(pipe_softmax_);
             destroy_pipeline(pipe_rope_);
@@ -199,6 +202,7 @@ public:
             for (auto& ap : pipe_attention_prefill_wmma_) destroy_pipeline(ap);
             destroy_pipeline(pipe_attention_splitk_);
             destroy_pipeline(pipe_attention_splitk_512_);
+            for (auto& gp : pipe_attention_splitk_gqa_) destroy_pipeline(gp);
             destroy_pipeline(pipe_attention_reduce_);
             destroy_pipeline(pipe_kv_store_);
             destroy_pipeline(pipe_qk_norm_rope_);
@@ -430,6 +434,7 @@ public:
         if (!(st = create_pipeline(spirv::argmax_spv, spirv::argmax_spv_words, 2, 4, pipe_argmax_, w32))) return st;
         if (!(st = create_pipeline(spirv::f32_to_f16_spv, spirv::f32_to_f16_spv_words, 2, 4, pipe_f32_to_f16_))) return st;
         if (!(st = create_pipeline(spirv::silu_mul_spv, spirv::silu_mul_spv_words, 3, 8, pipe_silu_mul_))) return st;
+        if (!(st = create_pipeline(spirv::silu_mul_f16_spv, spirv::silu_mul_f16_spv_words, 4, 8, pipe_silu_mul_f16_))) return st;
         if (!(st = create_pipeline(spirv::rmsnorm_spv, spirv::rmsnorm_spv_words, 3, 16, pipe_rmsnorm_, w32))) return st;
         if (!(st = create_pipeline(spirv::softmax_spv, spirv::softmax_spv_words, 2, 8, pipe_softmax_))) return st;
         if (!(st = create_pipeline(spirv::rope_spv, spirv::rope_spv_words, 2, 24, pipe_rope_))) return st;
@@ -462,6 +467,17 @@ public:
         if (!(st = create_pipeline(spirv::attention_prefill_spv, spirv::attention_prefill_spv_words, 4, 44, pipe_attention_prefill_, w32))) return st;
         if (!(st = create_pipeline(spirv::attention_splitk_spv, spirv::attention_splitk_spv_words, 5, 36, pipe_attention_splitk_, w32, true, 8u))) return st;
         if (!(st = create_pipeline(spirv::attention_splitk_spv, spirv::attention_splitk_spv_words, 5, 36, pipe_attention_splitk_512_, w32, true, 16u))) return st;
+        if (has_subgroup_size_32_) {
+            static constexpr uint32_t kGqaVals[3] = {2u, 4u, 8u};
+            has_splitk_gqa_ = true;
+            for (uint32_t gi = 0u; gi < 3u; ++gi) {
+                if (!create_pipeline(spirv::attention_splitk_gqa_spv, spirv::attention_splitk_gqa_spv_words,
+                                     5, 36, pipe_attention_splitk_gqa_[gi], 32u, true, kGqaVals[gi])) {
+                    has_splitk_gqa_ = false;
+                    break;
+                }
+            }
+        }
         if (!(st = create_pipeline(spirv::attention_reduce_spv, spirv::attention_reduce_spv_words, 3, 16, pipe_attention_reduce_))) return st;
         if (!(st = create_pipeline(spirv::kv_store_spv, spirv::kv_store_spv_words, 4, 20, pipe_kv_store_))) return st;
         if (!(st = create_pipeline(spirv::qk_norm_rope_spv, spirv::qk_norm_rope_spv_words, 4, 32, pipe_qk_norm_rope_, w32))) return st;
@@ -900,6 +916,31 @@ public:
     Status op_silu_mul(Stream&, const Buffer& gate, const Buffer& up, Buffer& y,
                        const SiluMulParams& p) override {
         if (p.count == 0) return Status::ok();
+        if (has_wmma_f16_ && p.count >= 65536u && (p.count & 3u) == 0u) {
+            const std::size_t f16_bytes = static_cast<std::size_t>(p.count) * sizeof(uint16_t);
+            if (!a_f16_buf_ || a_f16_buf_->size_bytes() < f16_bytes) {
+                auto b_or = allocate(f16_bytes, MemDomain::DeviceLocal);
+                if (b_or) {
+                    a_f16_buf_ = std::move(*b_or);
+                    cached_a_f16_src_ = VK_NULL_HANDLE;
+                    cached_a_f16_elems_ = 0;
+                }
+            }
+            if (a_f16_buf_ && a_f16_buf_->size_bytes() >= f16_bytes) {
+                struct Push4 { uint32_t count4; uint32_t use_gelu; } pc{p.count >> 2u, p.gelu ? 1u : 0u};
+                const uint32_t gx = (pc.count4 + 255u) / 256u;
+                Status st = dispatch_compute(pipe_silu_mul_f16_, {&gate, &up, &y, a_f16_buf_.get()},
+                                             &pc, sizeof(pc), gx, 1, 1, (1u << 2) | (1u << 3));
+                if (!st) return st;
+                const auto* yv = dynamic_cast<const VulkanBuffer*>(&y);
+                if (yv) {
+                    std::lock_guard<std::mutex> lock(queue_mutex_);
+                    cached_a_f16_src_ = yv->vk_buffer();
+                    cached_a_f16_elems_ = p.count;
+                }
+                return Status::ok();
+            }
+        }
         struct Push { uint32_t count; uint32_t use_gelu; } pc{p.count, p.gelu ? 1u : 0u};
         const uint32_t gx = (p.count + 255u) / 256u;
         return dispatch_compute(pipe_silu_mul_, {&gate, &up, &y}, &pc, sizeof(pc), gx, 1, 1, 1u << 2);
@@ -1186,9 +1227,23 @@ public:
                     float scale, logit_softcap;
                     uint32_t kv_dtype;
                 } spc{min_kv, max_kv, p.n_heads, p.n_kv_heads, p.head_dim, num_splits, scale, p.logit_softcap, kv_dt};
-                const auto& sp_pipe = (p.head_dim <= 256u) ? pipe_attention_splitk_ : pipe_attention_splitk_512_;
-                Status st = dispatch_compute(sp_pipe, {&q, &k, &v, attn_po_buf_.get(), attn_ml_buf_.get()},
-                                             &spc, sizeof(spc), p.n_heads, num_splits, 1, (1u << 3) | (1u << 4));
+                const uint32_t gqa_ratio = (p.n_kv_heads > 0u && (p.n_heads % p.n_kv_heads) == 0u)
+                                               ? (p.n_heads / p.n_kv_heads) : 1u;
+                int gqa_idx = -1;
+                if (has_splitk_gqa_ && p.head_dim <= 128u && kv_dt != 3u && kv_dt != 4u) {
+                    if (gqa_ratio == 2u) gqa_idx = 0;
+                    else if (gqa_ratio == 4u) gqa_idx = 1;
+                    else if (gqa_ratio == 8u) gqa_idx = 2;
+                }
+                Status st;
+                if (gqa_idx >= 0) {
+                    st = dispatch_compute(pipe_attention_splitk_gqa_[gqa_idx], {&q, &k, &v, attn_po_buf_.get(), attn_ml_buf_.get()},
+                                          &spc, sizeof(spc), p.n_kv_heads, num_splits, 1, (1u << 3) | (1u << 4));
+                } else {
+                    const auto& sp_pipe = (p.head_dim <= 256u) ? pipe_attention_splitk_ : pipe_attention_splitk_512_;
+                    st = dispatch_compute(sp_pipe, {&q, &k, &v, attn_po_buf_.get(), attn_ml_buf_.get()},
+                                          &spc, sizeof(spc), p.n_heads, num_splits, 1, (1u << 3) | (1u << 4));
+                }
                 if (!st) return st;
 
                 struct ReducePush {
@@ -1624,6 +1679,7 @@ private:
     bool has_subgroup_size_32_ = false;
     bool has_wmma_f16_ = false;
     bool has_attn_wmma_ = false;
+    bool has_splitk_gqa_ = false;
     PFN_vkGetMemoryFdKHR get_memory_fd_fn_ = nullptr;
     PFN_vkGetMemoryFdPropertiesKHR get_memory_fd_props_fn_ = nullptr;
 
@@ -1639,6 +1695,7 @@ private:
     PipelineBundle pipe_argmax_{};
     PipelineBundle pipe_f32_to_f16_{};
     PipelineBundle pipe_silu_mul_{};
+    PipelineBundle pipe_silu_mul_f16_{};
     PipelineBundle pipe_rmsnorm_{};
     PipelineBundle pipe_softmax_{};
     PipelineBundle pipe_rope_{};
@@ -1655,6 +1712,7 @@ private:
     PipelineBundle pipe_attention_prefill_wmma_[2]{};
     PipelineBundle pipe_attention_splitk_{};
     PipelineBundle pipe_attention_splitk_512_{};
+    PipelineBundle pipe_attention_splitk_gqa_[3]{};
     PipelineBundle pipe_attention_reduce_{};
     PipelineBundle pipe_kv_store_{};
     PipelineBundle pipe_qk_norm_rope_{};
