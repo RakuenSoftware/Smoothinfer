@@ -3,11 +3,12 @@
 
 // Specialized Wave32 Q8_0 decode GEMV (M==1, K % 64 == 0):
 // - 2 Q8_0 blocks = 68 bytes = 17 EXACTLY 4-byte-aligned uint32 words (zero misalignment branches!).
+// - 128-bit vec4 A4[] activation loads (4x fewer load instructions for A).
 // - 2 output columns per Wave32 (8 cols/WG) reusing activation A in registers.
 // - Zero shared memory, zero workgroup barriers (uses hardware subgroupAdd).
 layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
 
-layout(set = 0, binding = 0) readonly buffer BufA { float A[]; };
+layout(set = 0, binding = 0) readonly buffer BufA { vec4 A4[]; };
 layout(set = 0, binding = 1) readonly buffer BufB { uint B[]; };
 layout(set = 0, binding = 2) buffer BufC { float C[]; };
 
@@ -28,6 +29,14 @@ float dot_u32_i8(uint w, float a0, float a1, float a2, float a3) {
                a3 * float(bitfieldExtract(iw, 24, 8)))));
 }
 
+float dot_u32_i8_v4(uint w, vec4 v) {
+    int iw = int(w);
+    return fma(v.x, float(bitfieldExtract(iw,  0, 8)),
+           fma(v.y, float(bitfieldExtract(iw,  8, 8)),
+           fma(v.z, float(bitfieldExtract(iw, 16, 8)),
+               v.w * float(bitfieldExtract(iw, 24, 8)))));
+}
+
 void main() {
     uint lane = gl_LocalInvocationID.x;
     uint ly   = gl_LocalInvocationID.y;
@@ -42,13 +51,13 @@ void main() {
     uint row_words = nb_pairs * 17u;
     uint base0     = col0 * row_words;
     uint base1     = has1 ? (base0 + row_words) : base0;
-    uint a_row     = row * pc.K;
+    uint a4_row    = (row * pc.K) >> 2u;
 
     float acc0 = 0.0;
     float acc1 = 0.0;
 
     for (uint p = lane; p < nb_pairs; p += 32u) {
-        uint ab  = a_row + (p << 6u);
+        uint ab4 = a4_row + (p << 4u); // p * 16 vec4s = p * 64 floats
         uint wp0 = base0 + p * 17u;
         uint wp1 = base1 + p * 17u;
 
@@ -59,24 +68,22 @@ void main() {
         float d0_a = unpackHalf2x16(x0).x;
         float d1_a = unpackHalf2x16(y0).x;
 
-        float a0 = A[ab + 0u];
-        float a1 = A[ab + 1u];
-        float s0 = fma(a0, float(bitfieldExtract(int(x0), 16, 8)), a1 * float(bitfieldExtract(int(x0), 24, 8)));
-        float s1 = fma(a0, float(bitfieldExtract(int(y0), 16, 8)), a1 * float(bitfieldExtract(int(y0), 24, 8)));
+        vec4 v0 = A4[ab4 + 0u];
+        float s0 = fma(v0.x, float(bitfieldExtract(int(x0), 16, 8)), v0.y * float(bitfieldExtract(int(x0), 24, 8)));
+        float s1 = fma(v0.x, float(bitfieldExtract(int(y0), 16, 8)), v0.y * float(bitfieldExtract(int(y0), 24, 8)));
 
+        vec4 prev = v0;
         for (uint g = 1u; g <= 7u; ++g) {
-            uint k = ab + (g << 2u) - 2u;
-            float v0 = A[k + 0u], v1 = A[k + 1u], v2 = A[k + 2u], v3 = A[k + 3u];
-            s0 += dot_u32_i8(B[wp0 + g], v0, v1, v2, v3);
-            s1 += dot_u32_i8(B[wp1 + g], v0, v1, v2, v3);
+            vec4 cur = A4[ab4 + g];
+            s0 += dot_u32_i8(B[wp0 + g], prev.z, prev.w, cur.x, cur.y);
+            s1 += dot_u32_i8(B[wp1 + g], prev.z, prev.w, cur.x, cur.y);
+            prev = cur;
         }
 
         uint x8 = B[wp0 + 8u];
         uint y8 = B[wp1 + 8u];
-        float a30 = A[ab + 30u];
-        float a31 = A[ab + 31u];
-        s0 = fma(a30, float(bitfieldExtract(int(x8), 0, 8)), fma(a31, float(bitfieldExtract(int(x8), 8, 8)), s0));
-        s1 = fma(a30, float(bitfieldExtract(int(y8), 0, 8)), fma(a31, float(bitfieldExtract(int(y8), 8, 8)), s1));
+        s0 = fma(prev.z, float(bitfieldExtract(int(x8), 0, 8)), fma(prev.w, float(bitfieldExtract(int(x8), 8, 8)), s0));
+        s1 = fma(prev.z, float(bitfieldExtract(int(y8), 0, 8)), fma(prev.w, float(bitfieldExtract(int(y8), 8, 8)), s1));
 
         acc0 = fma(s0, d0_a, acc0);
         acc1 = fma(s1, d1_a, acc1);
@@ -87,10 +94,9 @@ void main() {
         float t0 = 0.0;
         float t1 = 0.0;
         for (uint g = 0u; g < 8u; ++g) {
-            uint k = ab + 32u + (g << 2u);
-            float v0 = A[k + 0u], v1 = A[k + 1u], v2 = A[k + 2u], v3 = A[k + 3u];
-            t0 += dot_u32_i8(B[wp0 + 9u + g], v0, v1, v2, v3);
-            t1 += dot_u32_i8(B[wp1 + 9u + g], v0, v1, v2, v3);
+            vec4 v = A4[ab4 + 8u + g];
+            t0 += dot_u32_i8_v4(B[wp0 + 9u + g], v);
+            t1 += dot_u32_i8_v4(B[wp1 + 9u + g], v);
         }
         acc0 = fma(t0, d0_b, acc0);
         acc1 = fma(t1, d1_b, acc1);

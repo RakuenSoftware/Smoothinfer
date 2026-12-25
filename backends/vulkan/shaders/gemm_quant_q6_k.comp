@@ -2,7 +2,8 @@
 #extension GL_KHR_shader_subgroup_arithmetic : require
 
 // Specialized Wave32 Q6_K decode GEMV (210 bytes per 256 elems):
-// - Sliding aligned uint32 loads cut global memory reads by ~2x on odd-indexed blocks!
+// - Zero-divergence branchless sliding aligned uint32 loads (eliminates 50% Wave32 serialization!).
+// - Unrolled s0 (w=0..3) and s1 (w=4..7) halves (zero inner-loop branches).
 // - 2 output columns per Wave32 (8 cols/WG) reusing vec4 activation loads.
 // - Zero shared memory, zero workgroup barriers (uses hardware subgroupAdd).
 layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
@@ -79,47 +80,53 @@ void main() {
         float d0_b = d_b * float(bitfieldExtract(int(sw1), 0, 8));
         float d1_b = d_b * float(bitfieldExtract(int(sw1), 8, 8));
 
+        // Note: ql_off <= 96 and qh_off <= 160, while block is 210 bytes, so +8 words is ALWAYS in-bounds!
         uint ql0_wi = (bo0 + ql_off) >> 2u;
         uint qh0_wi = (bo0 + qh_off) >> 2u;
         uint ql1_wi = (bo1 + ql_off) >> 2u;
         uint qh1_wi = (bo1 + qh_off) >> 2u;
 
-        uint ql0_p = u0 ? B[ql0_wi] : 0u;
-        uint qh0_p = u0 ? B[qh0_wi] : 0u;
-        uint ql1_p = u1 ? B[ql1_wi] : 0u;
-        uint qh1_p = u1 ? B[qh1_wi] : 0u;
+        uint ql0_c = B[ql0_wi];
+        uint qh0_c = B[qh0_wi];
+        uint ql1_c = B[ql1_wi];
+        uint qh1_c = B[qh1_wi];
 
         uint a4b = a4_row + (unit << 3u);
         float s0_a = 0.0, s1_a = 0.0;
         float s0_b = 0.0, s1_b = 0.0;
 
-        for (uint w = 0u; w < 8u; ++w) {
+        // First 16 elements (w = 0..3) -> scale d0
+        for (uint w = 0u; w < 4u; ++w) {
             vec4 xv = A4[a4b + w];
-            uint ql0, qh0, ql1, qh1;
-            if (!u0) {
-                ql0 = B[ql0_wi + w];
-                qh0 = B[qh0_wi + w];
-            } else {
-                uint nql = B[ql0_wi + w + 1u];
-                uint nqh = B[qh0_wi + w + 1u];
-                ql0 = (ql0_p >> 16u) | (nql << 16u);
-                qh0 = (qh0_p >> 16u) | (nqh << 16u);
-                ql0_p = nql; qh0_p = nqh;
-            }
-            if (!u1) {
-                ql1 = B[ql1_wi + w];
-                qh1 = B[qh1_wi + w];
-            } else {
-                uint nql = B[ql1_wi + w + 1u];
-                uint nqh = B[qh1_wi + w + 1u];
-                ql1 = (ql1_p >> 16u) | (nql << 16u);
-                qh1 = (qh1_p >> 16u) | (nqh << 16u);
-                ql1_p = nql; qh1_p = nqh;
-            }
-            float va = dot_q6_4(xv, ql0, qh0, lo_sh, qh_sh);
-            float vb = dot_q6_4(xv, ql1, qh1, lo_sh, qh_sh);
-            if (w < 4u) { s0_a += va; s0_b += vb; }
-            else        { s1_a += va; s1_b += vb; }
+            uint nql0 = B[ql0_wi + w + 1u];
+            uint nqh0 = B[qh0_wi + w + 1u];
+            uint nql1 = B[ql1_wi + w + 1u];
+            uint nqh1 = B[qh1_wi + w + 1u];
+            uint ql0 = u0 ? ((ql0_c >> 16u) | (nql0 << 16u)) : ql0_c;
+            uint qh0 = u0 ? ((qh0_c >> 16u) | (nqh0 << 16u)) : qh0_c;
+            uint ql1 = u1 ? ((ql1_c >> 16u) | (nql1 << 16u)) : ql1_c;
+            uint qh1 = u1 ? ((qh1_c >> 16u) | (nqh1 << 16u)) : qh1_c;
+            ql0_c = nql0; qh0_c = nqh0;
+            ql1_c = nql1; qh1_c = nqh1;
+            s0_a += dot_q6_4(xv, ql0, qh0, lo_sh, qh_sh);
+            s0_b += dot_q6_4(xv, ql1, qh1, lo_sh, qh_sh);
+        }
+
+        // Second 16 elements (w = 4..7) -> scale d1
+        for (uint w = 4u; w < 8u; ++w) {
+            vec4 xv = A4[a4b + w];
+            uint nql0 = B[ql0_wi + w + 1u];
+            uint nqh0 = B[qh0_wi + w + 1u];
+            uint nql1 = B[ql1_wi + w + 1u];
+            uint nqh1 = B[qh1_wi + w + 1u];
+            uint ql0 = u0 ? ((ql0_c >> 16u) | (nql0 << 16u)) : ql0_c;
+            uint qh0 = u0 ? ((qh0_c >> 16u) | (nqh0 << 16u)) : qh0_c;
+            uint ql1 = u1 ? ((ql1_c >> 16u) | (nql1 << 16u)) : ql1_c;
+            uint qh1 = u1 ? ((qh1_c >> 16u) | (nqh1 << 16u)) : qh1_c;
+            ql0_c = nql0; qh0_c = nqh0;
+            ql1_c = nql1; qh1_c = nqh1;
+            s1_a += dot_q6_4(xv, ql0, qh0, lo_sh, qh_sh);
+            s1_b += dot_q6_4(xv, ql1, qh1, lo_sh, qh_sh);
         }
 
         acc0 = fma(s0_a, d0_a, fma(s1_a, d1_a, acc0));

@@ -3048,6 +3048,7 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
     }
 
     // 2. Transformer layers across heterogeneous pipeline stages, Hetero-TP shards & MoE expert pools.
+    BufferPtr precomputed_attn_norm;
     for (uint32_t l = 0; l < cfg_.num_layers; ++l) {
         auto& lw = layers_[l];
 
@@ -3295,6 +3296,8 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
                                    pending_hc_y.get(), pending_hc_inj.get()))) return st;
             pending_hc_y.reset();
             pending_hc_inj.reset();
+        } else if (precomputed_attn_norm) {
+            norm_buf = std::move(precomputed_attn_norm);
         } else {
             if (!(st = adev.op_rmsnorm(as, *h_buf, *lw.attn_norm.buf, *norm_buf,
                                        {.rows = seq_q, .cols = H, .eps = cfg_.rms_norm_eps,
@@ -3875,11 +3878,28 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
                     if (!(st = run_hc_write(fdev, *down_buf, *ffn_hc_inj, *h_buf, seq_q))) return st;
                 }
             } else {
+                const bool can_fuse_next_attn_norm =
+                    cvecs_.empty() && (l + 1u < cfg_.num_layers) &&
+                    layers_[l + 1u].tp_shards.empty() &&
+                    (layers_[l + 1u].attn_dev == &fdev) &&
+                    !layers_[l + 1u].ple.active &&
+                    (layers_[l + 1u].attn_norm.buf != nullptr);
                 BufferPtr& alt_ffn_slot = (h_buf.get() == fsc.h_a.get()) ? fsc.h_b : fsc.h_a;
                 auto h_next_or = ensure_scratch(fdev, alt_ffn_slot, h_bytes);
                 if (!h_next_or) return h_next_or.status();
-                if (!(st = fdev.op_add(fs, *h_buf, *down_buf, **h_next_or, {.count = seq_q * H}))) return st;
-                h_buf = *h_next_or;
+                if (can_fuse_next_attn_norm) {
+                    auto next_norm_or = ensure_scratch(fdev, fsc.norm, h_bytes);
+                    if (!next_norm_or) return next_norm_or.status();
+                    if (!(st = fdev.op_add_rmsnorm(fs, *h_buf, *down_buf, *layers_[l + 1u].attn_norm.buf,
+                                                   **h_next_or, **next_norm_or,
+                                                   {.rows = seq_q, .cols = H, .eps = cfg_.rms_norm_eps,
+                                                    .add_one = cfg_.rms_norm_add_one}))) return st;
+                    h_buf = *h_next_or;
+                    precomputed_attn_norm = *next_norm_or;
+                } else {
+                    if (!(st = fdev.op_add(fs, *h_buf, *down_buf, **h_next_or, {.count = seq_q * H}))) return st;
+                    h_buf = *h_next_or;
+                }
             }
         } else {
             // MoE Execution: zero-sync GPU fused stacked-expert OR zero-copy host-mmap MXFP4 OR multi-device pool!
@@ -4216,11 +4236,28 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
                     if (!(st = run_hc_write(fdev, *moe_out_buf, *ffn_hc_inj, *h_buf, seq_q))) return st;
                 }
             } else {
+                const bool can_fuse_next_attn_norm =
+                    cvecs_.empty() && (l + 1u < cfg_.num_layers) &&
+                    layers_[l + 1u].tp_shards.empty() &&
+                    (layers_[l + 1u].attn_dev == &fdev) &&
+                    !layers_[l + 1u].ple.active &&
+                    (layers_[l + 1u].attn_norm.buf != nullptr);
                 BufferPtr& alt_ffn_slot = (h_buf.get() == fsc.h_a.get()) ? fsc.h_b : fsc.h_a;
                 auto h_next_or = ensure_scratch(fdev, alt_ffn_slot, h_bytes);
                 if (!h_next_or) return h_next_or.status();
-                if (!(st = fdev.op_add(fs, *h_buf, *moe_out_buf, **h_next_or, {.count = seq_q * H}))) return st;
-                h_buf = *h_next_or;
+                if (can_fuse_next_attn_norm) {
+                    auto next_norm_or = ensure_scratch(fdev, fsc.norm, h_bytes);
+                    if (!next_norm_or) return next_norm_or.status();
+                    if (!(st = fdev.op_add_rmsnorm(fs, *h_buf, *moe_out_buf, *layers_[l + 1u].attn_norm.buf,
+                                                   **h_next_or, **next_norm_or,
+                                                   {.rows = seq_q, .cols = H, .eps = cfg_.rms_norm_eps,
+                                                    .add_one = cfg_.rms_norm_add_one}))) return st;
+                    h_buf = *h_next_or;
+                    precomputed_attn_norm = *next_norm_or;
+                } else {
+                    if (!(st = fdev.op_add(fs, *h_buf, *moe_out_buf, **h_next_or, {.count = seq_q * H}))) return st;
+                    h_buf = *h_next_or;
+                }
             }
         }
 
