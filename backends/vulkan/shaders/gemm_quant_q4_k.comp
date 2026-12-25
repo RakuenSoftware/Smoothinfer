@@ -1,0 +1,118 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Specialized Wave32 Q4_K decode GEMV with 128-bit uvec4 weight loads:
+// - 144 bytes = EXACTLY 9 x uvec4 (16-byte aligned!):
+//   * B4[base + 0] loads (d, dmin) + ALL 12 scale bytes in ONE 128-bit instruction!
+//   * B4[base + 1 + (u>>1)*2 + 0..1] loads ALL 32 nibbles in TWO 128-bit instructions!
+// - 2 output columns per Wave32 (8 cols/WG) sharing vec4 activation loads & sub-block sum sa.
+// - Zero shared memory, zero workgroup barriers (uses hardware subgroupAdd).
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer BufA { vec4 A4[]; };
+layout(set = 0, binding = 1) readonly buffer BufB { uvec4 B4[]; };
+layout(set = 0, binding = 2) buffer BufC { float C[]; };
+
+layout(push_constant) uniform Push {
+    uint M;
+    uint N;
+    uint K;
+    uint b_dtype;
+    float alpha;
+    float beta;
+} pc;
+
+void get_scale_min_k4_words(uint u, uint w0, uint w1, uint w2, out uint sc, out uint mn) {
+    if (u < 4u) {
+        sc = (w0 >> (u * 8u)) & 63u;
+        mn = (w1 >> (u * 8u)) & 63u;
+    } else {
+        uint j = u - 4u;
+        uint b8 = (w2 >> (j * 8u)) & 0xFFu;
+        uint b0 = (w0 >> (j * 8u)) & 0xFFu;
+        uint b4 = (w1 >> (j * 8u)) & 0xFFu;
+        sc = (b8 & 0x0Fu) | ((b0 >> 6u) << 4u);
+        mn = (b8 >> 4u)   | ((b4 >> 6u) << 4u);
+    }
+}
+
+float dot4_nib(vec4 xv, uint pk) {
+    return fma(xv.x, float(pk & 0x0Fu),
+           fma(xv.y, float((pk >>  8u) & 0x0Fu),
+           fma(xv.z, float((pk >> 16u) & 0x0Fu),
+               xv.w * float((pk >> 24u) & 0x0Fu))));
+}
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint ly   = gl_LocalInvocationID.y;
+    uint row  = gl_WorkGroupID.y;
+    if (row >= pc.M) return;
+
+    uint col0 = (gl_WorkGroupID.x * 4u + ly) * 2u;
+    if (col0 >= pc.N) return;
+    bool has1 = (col0 + 1u < pc.N);
+
+    uint n_units = pc.K >> 5u;       // K / 32
+    uint nb      = pc.K >> 8u;       // K / 256
+    uint row_v4  = nb * 9u;          // 9 x uvec4 per block
+    uint base0   = col0 * row_v4;
+    uint base1   = has1 ? (base0 + row_v4) : base0;
+    uint a4_row  = (row * pc.K) >> 2u;
+
+    float acc0 = 0.0;
+    float acc1 = 0.0;
+
+    for (uint unit = lane; unit < n_units; unit += 32u) {
+        uint blk = unit >> 3u;
+        uint u   = unit & 7u;
+        uint sh  = (u & 1u) * 4u;
+        uint b0  = base0 + blk * 9u;
+        uint b1  = base1 + blk * 9u;
+
+        // 1x 128-bit load gets header (d, dmin) + all 12 scale bytes!
+        uvec4 h0 = B4[b0];
+        uvec4 h1 = B4[b1];
+        vec2 dd0 = unpackHalf2x16(h0.x);
+        vec2 dd1 = unpackHalf2x16(h1.x);
+        uint sc0, mn0, sc1, mn1;
+        get_scale_min_k4_words(u, h0.y, h0.z, h0.w, sc0, mn0);
+        get_scale_min_k4_words(u, h1.y, h1.z, h1.w, sc1, mn1);
+
+        // 2x 128-bit loads get all 32 nibbles for each row!
+        uint q_off = 1u + (u >> 1u) * 2u;
+        uvec4 q0a = B4[b0 + q_off + 0u] >> sh;
+        uvec4 q0b = B4[b0 + q_off + 1u] >> sh;
+        uvec4 q1a = B4[b1 + q_off + 0u] >> sh;
+        uvec4 q1b = B4[b1 + q_off + 1u] >> sh;
+
+        uint a4b = a4_row + (unit << 3u);
+        vec4 x0 = A4[a4b + 0u], x1 = A4[a4b + 1u], x2 = A4[a4b + 2u], x3 = A4[a4b + 3u];
+        vec4 x4 = A4[a4b + 4u], x5 = A4[a4b + 5u], x6 = A4[a4b + 6u], x7 = A4[a4b + 7u];
+
+        vec4 xsum4 = (x0 + x1) + (x2 + x3) + (x4 + x5) + (x6 + x7);
+        float sa   = (xsum4.x + xsum4.y) + (xsum4.z + xsum4.w);
+
+        float sq0 = dot4_nib(x0, q0a.x) + dot4_nib(x1, q0a.y) + dot4_nib(x2, q0a.z) + dot4_nib(x3, q0a.w)
+                  + dot4_nib(x4, q0b.x) + dot4_nib(x5, q0b.y) + dot4_nib(x6, q0b.z) + dot4_nib(x7, q0b.w);
+        float sq1 = dot4_nib(x0, q1a.x) + dot4_nib(x1, q1a.y) + dot4_nib(x2, q1a.z) + dot4_nib(x3, q1a.w)
+                  + dot4_nib(x4, q1b.x) + dot4_nib(x5, q1b.y) + dot4_nib(x6, q1b.z) + dot4_nib(x7, q1b.w);
+
+        acc0 = fma(dd0.x * float(sc0), sq0, fma(-dd0.y * float(mn0), sa, acc0));
+        acc1 = fma(dd1.x * float(sc1), sq1, fma(-dd1.y * float(mn1), sa, acc1));
+    }
+
+    float sum0 = subgroupAdd(acc0);
+    float sum1 = subgroupAdd(acc1);
+
+    if (lane == 0u) {
+        uint idx0 = row * pc.N + col0;
+        float r0 = pc.alpha * sum0;
+        C[idx0] = (pc.beta == 0.0) ? r0 : fma(pc.beta, C[idx0], r0);
+        if (has1) {
+            uint idx1 = idx0 + 1u;
+            float r1 = pc.alpha * sum1;
+            C[idx1] = (pc.beta == 0.0) ? r1 : fma(pc.beta, C[idx1], r1);
+        }
+    }
+}

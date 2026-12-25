@@ -12,6 +12,7 @@
 #include "arch/transformer.h"
 #include "comm/transfer.h"
 #include "core/log.h"
+#include "core/timer.h"
 #include "hal/probe.h"
 #include "hal/registry.h"
 #include "model/model_config.h"
@@ -829,6 +830,7 @@ int main(int argc, char** argv) {
             return 1;
         }
         si::SpeculativeDecoder spec(model, **draft_or, draft_k);
+        si::Timer spec_timer;
         auto gen_or = spec.generate(prompt_ids, max_tokens, [&](int32_t tok) {
             if (tok != mc.eos_token_id) {
                 std::cout << model.tokenizer().decode_token(tok) << std::flush;
@@ -839,8 +841,11 @@ int main(int argc, char** argv) {
             std::cerr << "Speculative generation failed: " << gen_or.status().to_string() << "\n";
             return 1;
         }
+        const double spec_s = spec_timer.elapsed_ms() / 1000.0;
         const auto& ss = spec.stats();
+        const double spec_tps = spec_s > 0.0 ? (static_cast<double>(ss.total_generated) / spec_s) : 0.0;
         std::cerr << "\n[speculative] generated=" << ss.total_generated
+                  << " (" << std::fixed << std::setprecision(1) << spec_tps << " tok/s)"
                   << " rounds=" << ss.verify_rounds
                   << " accepted=" << ss.draft_accepted << "/" << ss.draft_proposed
                   << " (" << std::fixed << std::setprecision(1) << (ss.acceptance_rate() * 100.0)

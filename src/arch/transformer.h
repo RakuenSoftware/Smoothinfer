@@ -158,6 +158,7 @@ public:
 
     // Runs a batch forward pass returning F32 logits[seq_q][vocab_size] for EVERY token
     // in the batch (used by parallel speculative decoding verification).
+    StatusOr<std::vector<int32_t>> forward_greedy_batch(std::span<const int32_t> tokens, uint32_t pos_offset);
     StatusOr<std::vector<std::vector<float>>> forward_logits_batch(
         std::span<const int32_t> tokens, uint32_t pos_offset);
 
@@ -501,6 +502,7 @@ private:
         BufferPtr qg, q, q_gate, k, v, attn_out;
         BufferPtr gate, up, act, down;
         BufferPtr ids, lm_h, lm_norm, logits;
+        BufferPtr npu_a, npu_c;
         // Hyper-Connection & GDN & MoE & PLE scratch
         BufferPtr hc_n, hc_lo_inj, hc_lo, hc_inj, hc_inj_b, hc_gate, hc_x, ple_emb;
         BufferPtr gdn_qkvz, gdn_ba, gdn_out;

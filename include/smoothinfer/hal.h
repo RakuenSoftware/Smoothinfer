@@ -416,6 +416,15 @@ public:
         return Status::unimplemented(info().id + ": op_add not implemented");
     }
 
+    // Fused residual add + RMSNorm: h_out = a + b; y_norm = rmsnorm(h_out, w).
+    virtual Status op_add_rmsnorm(Stream& stream, const Buffer& a, const Buffer& b,
+                                  const Buffer& w, Buffer& h_out, Buffer& y_norm,
+                                  const RmsNormParams& params) {
+        Status st = op_add(stream, a, b, h_out, {.count = params.rows * params.cols});
+        if (!st) return st;
+        return op_rmsnorm(stream, h_out, w, y_norm, params);
+    }
+
     virtual Status op_embedding(Stream& stream, const Buffer& table, const Buffer& token_ids,
                                 Buffer& out, const EmbeddingParams& params) {
         (void)stream; (void)table; (void)token_ids; (void)out; (void)params;
@@ -606,6 +615,13 @@ public:
     virtual StatusOr<int32_t> op_argmax(Stream& stream, const Buffer& x, uint32_t count) {
         (void)stream; (void)x; (void)count;
         return Status::unimplemented(info().id + ": op_argmax not implemented");
+    }
+
+    // Optional on-device batched F32 argmax over `rows` rows of `cols` elements (4 bytes/row D2H!).
+    virtual StatusOr<std::vector<int32_t>> op_argmax_rows(Stream& stream, const Buffer& x,
+                                                          uint32_t rows, uint32_t cols) {
+        (void)stream; (void)x; (void)rows; (void)cols;
+        return Status::unimplemented(info().id + ": op_argmax_rows not implemented");
     }
 };
 

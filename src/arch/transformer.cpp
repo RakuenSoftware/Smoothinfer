@@ -299,20 +299,26 @@ Status TransformerModel::run_linear(Device& gpu_dev, Device* npu_dev, uint32_t n
                                     uint32_t M, uint32_t N, uint32_t K) {
     Status st;
     if (npu_dev && w.npu_buf && M >= npu_thresh) {
-        // Hybrid NPU-Prefill path: stage activation into NPU SHMEM/DMA-BUF (zero-copy memcpy on UMA),
-        // execute tiled GEMM on NPU, and hand result back to GPU!
+        // Hybrid NPU-Prefill path: reuse persistent NPU SHMEM/DMA-BUF scratch (zero per-GEMM ioctls!).
         const std::size_t a_bytes = static_cast<std::size_t>(M) * K * sizeof(float);
         const std::size_t c_bytes = static_cast<std::size_t>(M) * N * sizeof(float);
-        auto npu_a = npu_dev->allocate(a_bytes, MemDomain::DmaBuf);
-        auto npu_c = npu_dev->allocate(c_bytes, MemDomain::DmaBuf);
-        if (npu_a && npu_c) {
-            st = transfer_buffer(gpu_dev, a, 0, *npu_dev, **npu_a, 0, a_bytes);
+        auto& nsc = scratch_for(*npu_dev);
+        if (!nsc.npu_a || nsc.npu_a->size_bytes() < a_bytes) {
+            auto b_or = npu_dev->allocate(a_bytes, MemDomain::DmaBuf);
+            if (b_or) nsc.npu_a = std::move(*b_or);
+        }
+        if (!nsc.npu_c || nsc.npu_c->size_bytes() < c_bytes) {
+            auto b_or = npu_dev->allocate(c_bytes, MemDomain::DmaBuf);
+            if (b_or) nsc.npu_c = std::move(*b_or);
+        }
+        if (nsc.npu_a && nsc.npu_c && nsc.npu_a->size_bytes() >= a_bytes && nsc.npu_c->size_bytes() >= c_bytes) {
+            st = transfer_buffer(gpu_dev, a, 0, *npu_dev, *nsc.npu_a, 0, a_bytes);
             if (!st) return st;
-            st = npu_dev->op_gemm(npu_dev->default_stream(), **npu_a, *w.npu_buf, **npu_c,
+            st = npu_dev->op_gemm(npu_dev->default_stream(), *nsc.npu_a, *w.npu_buf, *nsc.npu_c,
                                   {.M = M, .N = N, .K = K, .trans_b = true, .b_dtype = w.dtype});
             if (!st) return st;
             ++stats_.npu_gemm_dispatches;
-            st = transfer_buffer(*npu_dev, **npu_c, 0, gpu_dev, c, 0, c_bytes);
+            st = transfer_buffer(*npu_dev, *nsc.npu_c, 0, gpu_dev, c, 0, c_bytes);
         } else {
             st = gpu_dev.op_gemm(gpu_dev.default_stream(), a, *w.buf, c,
                                  {.M = M, .N = N, .K = K, .trans_b = true, .b_dtype = w.dtype});
@@ -3152,17 +3158,16 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
                 const std::size_t sff_bytes = static_cast<std::size_t>(seq_q) * sff * sizeof(float);
 
                 auto h_mid = *sdev.allocate(h_bytes);
-                Status r;
-                if (!(r = sdev.op_add(ss, *h_shards[s], *proj_shards[s], *h_mid, {.count = seq_q * H}))) return r;
-                h_shards[s] = std::move(h_mid);
-
                 auto fn_b = *sdev.allocate(h_bytes);
                 auto g_b  = *sdev.allocate(sff_bytes);
                 auto u_b  = *sdev.allocate(sff_bytes);
                 auto act_b = *sdev.allocate(sff_bytes);
-                if (!(r = sdev.op_rmsnorm(ss, *h_shards[s], *sw.ffn_norm.buf, *fn_b,
-                                          {.rows = seq_q, .cols = H, .eps = cfg_.rms_norm_eps,
-                                           .add_one = cfg_.rms_norm_add_one}))) return r;
+                Status r;
+                if (!(r = sdev.op_add_rmsnorm(ss, *h_shards[s], *proj_shards[s], *sw.ffn_norm.buf,
+                                              *h_mid, *fn_b,
+                                              {.rows = seq_q, .cols = H, .eps = cfg_.rms_norm_eps,
+                                               .add_one = cfg_.rms_norm_add_one}))) return r;
+                h_shards[s] = std::move(h_mid);
                 if (!(r = sdev.op_gemm(ss, *fn_b, *sw.ffn_gate.buf, *g_b,
                                        {.M = seq_q, .N = sff, .K = H, .trans_b = true, .b_dtype = sw.ffn_gate.dtype}))) return r;
                 if (!(r = sdev.op_gemm(ss, *fn_b, *sw.ffn_up.buf, *u_b,
@@ -3738,8 +3743,24 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
             proj_out = *pn_or;
         }
 
-        // Residual update: static HC mix+write, dynamic HC deferred write, or standard residual add!
-        if (cfg_.is_hc() && cfg_.hc_static) {
+        const bool can_fuse_attn_add_norm =
+            !cfg_.is_hc() && lw.has_ffn && (cur_dev == lw.ffn_dev) && (lw.ffn_norm.buf != nullptr);
+
+        BufferPtr ffn_norm_out;
+        if (can_fuse_attn_add_norm) {
+            BufferPtr& alt_attn_slot = (h_buf.get() == asc.h_a.get()) ? asc.h_b : asc.h_a;
+            auto h_after_attn_or = ensure_scratch(adev, alt_attn_slot, h_bytes);
+            auto ffn_norm_out_or = ensure_scratch(adev, asc.norm, h_bytes);
+            if (!h_after_attn_or || !ffn_norm_out_or) {
+                return Status::out_of_memory("fused add_rmsnorm scratch allocation failed");
+            }
+            if (!(st = adev.op_add_rmsnorm(as, *h_buf, *proj_out, *lw.ffn_norm.buf,
+                                           **h_after_attn_or, **ffn_norm_out_or,
+                                           {.rows = seq_q, .cols = H, .eps = cfg_.rms_norm_eps,
+                                            .add_one = cfg_.rms_norm_add_one}))) return st;
+            h_buf = *h_after_attn_or;
+            ffn_norm_out = *ffn_norm_out_or;
+        } else if (cfg_.is_hc() && cfg_.hc_static) {
             if (!(st = run_static_hc_write(adev, *h_buf, *lw.shc_attn.mix.buf, *lw.shc_attn.write.buf, *proj_out, seq_q))) return st;
         } else if (cfg_.is_hc()) {
             if (cur_dev == lw.ffn_dev) {
@@ -3784,25 +3805,27 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
         Device& fdev = *lw.ffn_dev;
         Stream& fs = fdev.default_stream();
         auto& fsc = scratch_for(fdev);
-        auto ffn_norm_out_or = ensure_scratch(fdev, fsc.norm, h_bytes);
-        if (!ffn_norm_out_or) return ffn_norm_out_or.status();
-        BufferPtr ffn_norm_out = *ffn_norm_out_or;
         BufferPtr ffn_hc_inj;
+        if (!can_fuse_attn_add_norm) {
+            auto ffn_norm_out_or = ensure_scratch(fdev, fsc.norm, h_bytes);
+            if (!ffn_norm_out_or) return ffn_norm_out_or.status();
+            ffn_norm_out = *ffn_norm_out_or;
 
-        if (cfg_.is_hc() && cfg_.hc_static) {
-            if (!(st = run_static_hc_read(fdev, *h_buf, *lw.shc_ffn.read.buf, *lw.ffn_norm.buf, *ffn_norm_out, seq_q))) return st;
-        } else if (cfg_.is_hc()) {
-            auto inj_or = ensure_scratch(fdev, fsc.hc_inj_b, static_cast<std::size_t>(seq_q) * HC * sizeof(float));
-            if (!inj_or) return inj_or.status();
-            ffn_hc_inj = *inj_or;
-            if (!(st = run_hc_read(fdev, *h_buf, lw.hc_ffn, *ffn_norm_out, ffn_hc_inj.get(), seq_q,
-                                   pending_hc_y.get(), pending_hc_inj.get()))) return st;
-            pending_hc_y.reset();
-            pending_hc_inj.reset();
-        } else {
-            if (!(st = fdev.op_rmsnorm(fs, *h_buf, *lw.ffn_norm.buf, *ffn_norm_out,
-                                       {.rows = seq_q, .cols = H, .eps = cfg_.rms_norm_eps,
-                                        .add_one = cfg_.rms_norm_add_one}))) return st;
+            if (cfg_.is_hc() && cfg_.hc_static) {
+                if (!(st = run_static_hc_read(fdev, *h_buf, *lw.shc_ffn.read.buf, *lw.ffn_norm.buf, *ffn_norm_out, seq_q))) return st;
+            } else if (cfg_.is_hc()) {
+                auto inj_or = ensure_scratch(fdev, fsc.hc_inj_b, static_cast<std::size_t>(seq_q) * HC * sizeof(float));
+                if (!inj_or) return inj_or.status();
+                ffn_hc_inj = *inj_or;
+                if (!(st = run_hc_read(fdev, *h_buf, lw.hc_ffn, *ffn_norm_out, ffn_hc_inj.get(), seq_q,
+                                       pending_hc_y.get(), pending_hc_inj.get()))) return st;
+                pending_hc_y.reset();
+                pending_hc_inj.reset();
+            } else {
+                if (!(st = fdev.op_rmsnorm(fs, *h_buf, *lw.ffn_norm.buf, *ffn_norm_out,
+                                           {.rows = seq_q, .cols = H, .eps = cfg_.rms_norm_eps,
+                                            .add_one = cfg_.rms_norm_add_one}))) return st;
+            }
         }
         tp_mark(fdev, tp_hc_ms);
 
@@ -4545,6 +4568,79 @@ StatusOr<std::vector<float>> TransformerModel::forward_embeddings(
     auto trunk_or = forward_trunk_from_embeddings(cur_dev, std::move(*h_or), seq_q, pos_offset);
     if (!trunk_or) return trunk_or.status();
     return run_lm_head_last(trunk_or->first, *trunk_or->second, seq_q);
+}
+
+StatusOr<std::vector<int32_t>> TransformerModel::forward_greedy_batch(
+    std::span<const int32_t> tokens, uint32_t pos_offset) {
+    auto trunk_or = forward_trunk(tokens, pos_offset);
+    if (!trunk_or) return trunk_or.status();
+    Device* cur_dev = trunk_or->first;
+    BufferPtr h_buf = std::move(trunk_or->second);
+
+    const uint32_t seq_q = static_cast<uint32_t>(tokens.size());
+    const uint32_t H = cfg_.hidden_size;
+    const uint32_t stream_dim = cfg_.is_hc() ? (cfg_.hc_count * H) : H;
+    const std::size_t all_in_bytes = static_cast<std::size_t>(seq_q) * stream_dim * sizeof(float);
+    const std::size_t all_h_bytes = static_cast<std::size_t>(seq_q) * H * sizeof(float);
+
+    Device& ldev = *plan_.lm_head_device;
+    Stream& ls = ldev.default_stream();
+    auto& lsc = scratch_for(ldev);
+
+    Buffer* norm_in = h_buf.get();
+    Status st = Status::ok();
+    if (cur_dev != &ldev) {
+        auto all_h_or = ensure_scratch(ldev, lsc.lm_h, all_in_bytes);
+        if (!all_h_or) return all_h_or.status();
+        st = transfer_buffer(*cur_dev, *h_buf, 0, ldev, **all_h_or, 0, all_in_bytes);
+        if (!st) return st;
+        norm_in = all_h_or->get();
+    }
+
+    auto final_norm_or = ensure_scratch(ldev, lsc.lm_norm, all_h_bytes);
+    if (!final_norm_or) return final_norm_or.status();
+    if (cfg_.is_hc() && cfg_.hc_static) {
+        if (!(st = run_static_hc_read(ldev, *norm_in, *hc_head_read_.buf, *output_norm_.buf, **final_norm_or, seq_q))) return st;
+    } else if (cfg_.is_hc()) {
+        if (!(st = run_hc_read(ldev, *norm_in, output_hc_, **final_norm_or, nullptr, seq_q))) return st;
+    } else {
+        if (!(st = ldev.op_rmsnorm(ls, *norm_in, *output_norm_.buf, **final_norm_or,
+                                   {.rows = seq_q, .cols = H, .eps = cfg_.rms_norm_eps,
+                                    .add_one = cfg_.rms_norm_add_one}))) return st;
+    }
+
+    const std::size_t total_logits = static_cast<std::size_t>(seq_q) * cfg_.vocab_size;
+    auto logits_buf_or = ensure_scratch(ldev, lsc.logits, total_logits * sizeof(float));
+    if (!logits_buf_or) return logits_buf_or.status();
+    if (!(st = ldev.op_gemm(ls, **final_norm_or, *lm_head_.buf, **logits_buf_or,
+                            {.M = seq_q, .N = cfg_.vocab_size, .K = H, .trans_b = true, .b_dtype = lm_head_.dtype}))) return st;
+
+    // Fast path: on-device batched argmax (returns 4 bytes/row instead of MBs of logits!).
+    // Note: tanh softcapping is strictly monotonic, so argmax is invariant under softcapping.
+    auto fast_ids = ldev.op_argmax_rows(ls, **logits_buf_or, seq_q, cfg_.vocab_size);
+    if (fast_ids) return fast_ids;
+
+    // Fallback for backends without op_argmax_rows (e.g. CPU -> already zero-copy host_ptr!).
+    const float* lptr = static_cast<const float*>((*logits_buf_or)->host_ptr());
+    std::vector<float> flat;
+    if (!lptr) {
+        flat.resize(total_logits);
+        if (!(st = ldev.copy_from_device(flat.data(), **logits_buf_or, 0, total_logits * sizeof(float)))) return st;
+        lptr = flat.data();
+    } else {
+        if (!(st = ldev.synchronize())) return st;
+    }
+    std::vector<int32_t> ids(seq_q, 0);
+    for (uint32_t t = 0; t < seq_q; ++t) {
+        const float* row = lptr + static_cast<std::size_t>(t) * cfg_.vocab_size;
+        int32_t best_i = 0;
+        float best_v = -std::numeric_limits<float>::infinity();
+        for (uint32_t v = 0; v < cfg_.vocab_size; ++v) {
+            if (row[v] > best_v) { best_v = row[v]; best_i = static_cast<int32_t>(v); }
+        }
+        ids[t] = best_i;
+    }
+    return ids;
 }
 
 StatusOr<std::vector<std::vector<float>>> TransformerModel::forward_logits_batch(
