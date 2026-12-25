@@ -1,3 +1,4 @@
+#include "smoothinfer/ggml_decode.h"
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -453,6 +454,17 @@ int main() {
             const float rv = check_mat(tc.vdt, wv_b, vh, KVd);
             std::printf("  [vk:0 QKV ] %-8s q_rel=%.5f k_rel=%.5f v_rel=%.5f\n", tc.name, rq, rk, rv);
             check(rq < 1e-4f && rk < 1e-4f && rv < 1e-4f, "fused QKV parity");
+        }
+    }
+
+    // Regression test: verify register-constant IQ4_NL LUT matches canonical table for all 16 indices.
+    {
+        static constexpr int8_t kRefIq4Nl[16] = {
+            -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
+        };
+        for (uint32_t i = 0; i < 16u; ++i) {
+            const int8_t got = static_cast<int8_t>(rad_ggml_iq4nl_lut_u8(i));
+            check(got == kRefIq4Nl[i], "rad_ggml_iq4nl_lut_u8 exact match");
         }
     }
 

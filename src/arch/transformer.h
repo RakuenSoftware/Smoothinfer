@@ -558,6 +558,7 @@ private:
         BufferPtr moe_stream_up[2], moe_stream_dn[2];
         BufferPtr moe_stream_pin_up[2], moe_stream_pin_dn[2];
         BufferPtr moe_stream_ids[2], moe_stream_w[2];
+        BufferPtr moe_stream_pin_meta;
     };
     DeviceScratch& scratch_for(Device& dev) { return scratch_[&dev]; }
     static StatusOr<BufferPtr> ensure_scratch(Device& dev, BufferPtr& slot, std::size_t bytes);

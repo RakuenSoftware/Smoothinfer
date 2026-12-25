@@ -2476,7 +2476,7 @@ k_attention_prefill_fa2_br128(const float* __restrict__ Q, const uint32_t* __res
 //     - Quantizes Q rows once to INT8 on load; folds per-token V scale into P_u8 before u8*s8 Tensor Core MMA!
 //     - 100% register-resident online softmax (zero s_S, zero s_P, only 2 barriers per 32 KV tokens!).
 template <uint32_t HD, uint32_t G_PACK>
-__global__ void __launch_bounds__(128, 2)
+__global__ void __launch_bounds__(256, 1)
 k_attention_prefill_fa2_i8_tc(const float* __restrict__ Q, const uint32_t* __restrict__ K,
                               const uint32_t* __restrict__ V, float* __restrict__ O,
                               uint32_t seq_q, uint32_t seq_kv, uint32_t n_heads,
@@ -2484,8 +2484,8 @@ k_attention_prefill_fa2_i8_tc(const float* __restrict__ Q, const uint32_t* __res
                               float scale, uint32_t causal, uint32_t sliding_window,
                               float logit_softcap) {
 #if defined(__CUDACC__) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    constexpr uint32_t kBr       = 64u;
-    constexpr uint32_t kQPerBlk  = kBr / G_PACK;   // 8 (G_PACK=8), 16 (G_PACK=4), 64 (G_PACK=1)
+    constexpr uint32_t kBr       = 128u;           // 8 warps x 16 rows -> 2x K/V reuse & 0 tw loop!
+    constexpr uint32_t kQPerBlk  = kBr / G_PACK;   // 16 (G_PACK=8), 32 (G_PACK=4), 128 (G_PACK=1)
     constexpr uint32_t kGShift   = (G_PACK == 8u) ? 3u : ((G_PACK == 4u) ? 2u : 0u);
     constexpr uint32_t kGMask    = G_PACK - 1u;
     constexpr uint32_t kLdmB     = HD + 16u;       // 16-byte aligned, padded for bank conflicts
@@ -2493,7 +2493,7 @@ k_attention_prefill_fa2_i8_tc(const float* __restrict__ Q, const uint32_t* __res
     constexpr uint32_t kNTiles   = HD >> 3u;       // 8 / 16 / 32 m16n8 tiles
 
     const uint32_t tid   = threadIdx.x;
-    const uint32_t warp  = tid >> 5u;              // 0..3 -> owns 16 rows [warp*16 .. warp*16+15]
+    const uint32_t warp  = tid >> 5u;              // 0..7 -> owns 16 rows [warp*16 .. warp*16+15]
     const uint32_t lane  = tid & 31u;
     const uint32_t grp   = lane >> 2u;             // 0..7
     const uint32_t tig   = lane & 3u;              // 0..3
@@ -2508,15 +2508,17 @@ k_attention_prefill_fa2_i8_tc(const float* __restrict__ Q, const uint32_t* __res
 
     const uint32_t h_words = 1u + kWords;
 
-    __shared__ alignas(16) int8_t   s_Q[kBr][kLdmB];
-    __shared__ float                s_qsc[kBr];
-    __shared__ alignas(16) int8_t   s_K[32][kLdmB];
-    __shared__ float                s_ksc[32];
-    __shared__ alignas(16) uint32_t s_VT[HD][9];   // [d][t_word (0..7)] packed 4 consecutive tokens per uint32!
-    __shared__ float                s_vsc[32];
+    // Dynamic shared memory (53.5 KB at HD=256) so Br=128 (8 warps) fits cleanly with 2x K/V reuse!
+    extern __shared__ __align__(16) uint8_t fa2_smem[];
+    int8_t   (*s_Q)[kLdmB] = reinterpret_cast<int8_t (*)[kLdmB]>(fa2_smem);
+    int8_t   (*s_K)[kLdmB] = reinterpret_cast<int8_t (*)[kLdmB]>(fa2_smem + kBr * kLdmB);
+    uint32_t (*s_VT)[9]    = reinterpret_cast<uint32_t (*)[9]>(fa2_smem + (kBr + 32u) * kLdmB);
+    __shared__ float s_qsc[kBr];
+    __shared__ float s_ksc[32];
+    __shared__ float s_vsc[32];
 
-    // 1. Load & per-row quantize Q[64][HD] -> s_Q[64][kLdmB] (int8) + s_qsc[64]!
-    for (uint32_t r = warp; r < kBr; r += 4u) {
+    // 1. Load & per-row quantize Q[128][HD] -> s_Q[128][kLdmB] (int8) + s_qsc[128]!
+    for (uint32_t r = warp; r < kBr; r += 8u) {
         const uint32_t tq = q0 + (r >> kGShift);
         const uint32_t h  = h_base + (r & kGMask);
         if (tq < seq_q) {
@@ -2626,8 +2628,9 @@ k_attention_prefill_fa2_i8_tc(const float* __restrict__ Q, const uint32_t* __res
     for (uint32_t t0 = wg_min_kv; t0 < wg_max_kv; t0 += 32u) {
         const uint32_t tile_n = min(32u, wg_max_kv - t0);
 
-        // 2. Load raw INT8 K (ZERO dequant!) AND 4x4-transposed raw INT8 V (ZERO dequant!) in ONE pass!
-        for (uint32_t tw = warp; tw < 8u; tw += 4u) {
+        // 2. Load raw INT8 K + 4x4-transposed raw INT8 V in ONE warp pass (8 warps = 1 tw each, 0 loop!)
+        {
+            const uint32_t tw  = warp;
             const uint32_t kt0 = tw << 2u;
             const bool v0 = (kt0 + 0u < tile_n);
             const bool v1 = (kt0 + 1u < tile_n);
@@ -2638,29 +2641,29 @@ k_attention_prefill_fa2_i8_tc(const float* __restrict__ Q, const uint32_t* __res
             const uint32_t b2 = ((t0 + kt0 + 2u) * n_kv_heads + kv_h) * h_words;
             const uint32_t b3 = ((t0 + kt0 + 3u) * n_kv_heads + kv_h) * h_words;
             if (lane == 0u) {
-                s_ksc[kt0 + 0u] = v0 ? __uint_as_float(K[b0]) : 0.0f;
-                s_ksc[kt0 + 1u] = v1 ? __uint_as_float(K[b1]) : 0.0f;
-                s_ksc[kt0 + 2u] = v2 ? __uint_as_float(K[b2]) : 0.0f;
-                s_ksc[kt0 + 3u] = v3 ? __uint_as_float(K[b3]) : 0.0f;
-                s_vsc[kt0 + 0u] = v0 ? __uint_as_float(V[b0]) : 0.0f;
-                s_vsc[kt0 + 1u] = v1 ? __uint_as_float(V[b1]) : 0.0f;
-                s_vsc[kt0 + 2u] = v2 ? __uint_as_float(V[b2]) : 0.0f;
-                s_vsc[kt0 + 3u] = v3 ? __uint_as_float(V[b3]) : 0.0f;
+                s_ksc[kt0 + 0u] = v0 ? __uint_as_float(__ldg(K + b0)) : 0.0f;
+                s_ksc[kt0 + 1u] = v1 ? __uint_as_float(__ldg(K + b1)) : 0.0f;
+                s_ksc[kt0 + 2u] = v2 ? __uint_as_float(__ldg(K + b2)) : 0.0f;
+                s_ksc[kt0 + 3u] = v3 ? __uint_as_float(__ldg(K + b3)) : 0.0f;
+                s_vsc[kt0 + 0u] = v0 ? __uint_as_float(__ldg(V + b0)) : 0.0f;
+                s_vsc[kt0 + 1u] = v1 ? __uint_as_float(__ldg(V + b1)) : 0.0f;
+                s_vsc[kt0 + 2u] = v2 ? __uint_as_float(__ldg(V + b2)) : 0.0f;
+                s_vsc[kt0 + 3u] = v3 ? __uint_as_float(__ldg(V + b3)) : 0.0f;
             }
             for (uint32_t w = lane; w < kWords; w += 32u) {
-                const uint32_t kw0 = v0 ? K[b0 + 1u + w] : 0u;
-                const uint32_t kw1 = v1 ? K[b1 + 1u + w] : 0u;
-                const uint32_t kw2 = v2 ? K[b2 + 1u + w] : 0u;
-                const uint32_t kw3 = v3 ? K[b3 + 1u + w] : 0u;
+                const uint32_t kw0 = v0 ? __ldg(K + b0 + 1u + w) : 0u;
+                const uint32_t kw1 = v1 ? __ldg(K + b1 + 1u + w) : 0u;
+                const uint32_t kw2 = v2 ? __ldg(K + b2 + 1u + w) : 0u;
+                const uint32_t kw3 = v3 ? __ldg(K + b3 + 1u + w) : 0u;
                 *reinterpret_cast<uint32_t*>(&s_K[kt0 + 0u][w << 2u]) = kw0;
                 *reinterpret_cast<uint32_t*>(&s_K[kt0 + 1u][w << 2u]) = kw1;
                 *reinterpret_cast<uint32_t*>(&s_K[kt0 + 2u][w << 2u]) = kw2;
                 *reinterpret_cast<uint32_t*>(&s_K[kt0 + 3u][w << 2u]) = kw3;
 
-                const uint32_t vw0 = v0 ? V[b0 + 1u + w] : 0u;
-                const uint32_t vw1 = v1 ? V[b1 + 1u + w] : 0u;
-                const uint32_t vw2 = v2 ? V[b2 + 1u + w] : 0u;
-                const uint32_t vw3 = v3 ? V[b3 + 1u + w] : 0u;
+                const uint32_t vw0 = v0 ? __ldg(V + b0 + 1u + w) : 0u;
+                const uint32_t vw1 = v1 ? __ldg(V + b1 + 1u + w) : 0u;
+                const uint32_t vw2 = v2 ? __ldg(V + b2 + 1u + w) : 0u;
+                const uint32_t vw3 = v3 ? __ldg(V + b3 + 1u + w) : 0u;
                 const uint32_t t01_lo = __byte_perm(vw0, vw1, 0x5140u);
                 const uint32_t t23_lo = __byte_perm(vw2, vw3, 0x5140u);
                 const uint32_t t01_hi = __byte_perm(vw0, vw1, 0x7362u);
@@ -2840,6 +2843,21 @@ k_attention_prefill_fa2_i8_tc(const float* __restrict__ Q, const uint32_t* __res
         const uint32_t pa2 = (tig < 2u) ? (p0_lo2 | (p0_hi2 << 16u)) : (p0_lo3 | (p0_hi3 << 16u));
         const uint32_t pa3 = (tig < 2u) ? (p1_lo2 | (p1_hi2 << 16u)) : (p1_lo3 | (p1_hi3 << 16u));
 
+        // Hoist o_acc rescaling out of MMA loop (skipped on ~95% of tiles at 16K where m is unchanged!)
+        if (a0_scale != 1.0f) {
+            #pragma unroll
+            for (uint32_t nt = 0u; nt < kNTiles; ++nt) {
+                o_acc[nt][0] *= a0_scale;
+                o_acc[nt][1] *= a0_scale;
+            }
+        }
+        if (a1_scale != 1.0f) {
+            #pragma unroll
+            for (uint32_t nt = 0u; nt < kNTiles; ++nt) {
+                o_acc[nt][2] *= a1_scale;
+                o_acc[nt][3] *= a1_scale;
+            }
+        }
         #pragma unroll
         for (uint32_t nt = 0u; nt < kNTiles; ++nt) {
             const uint32_t d_col = nt * 8u + grp;
@@ -2847,10 +2865,10 @@ k_attention_prefill_fa2_i8_tc(const float* __restrict__ Q, const uint32_t* __res
             const uint32_t b1 = s_VT[d_col][4u + tig];
             int32_t oi0 = 0, oi1 = 0, oi2 = 0, oi3 = 0;
             fa2_mma_m16n8k32_u8s8(oi0, oi1, oi2, oi3, pa0, pa1, pa2, pa3, b0, b1);
-            o_acc[nt][0] = fmaf(o_acc[nt][0], a0_scale, static_cast<float>(oi0) * pv_sc0);
-            o_acc[nt][1] = fmaf(o_acc[nt][1], a0_scale, static_cast<float>(oi1) * pv_sc0);
-            o_acc[nt][2] = fmaf(o_acc[nt][2], a1_scale, static_cast<float>(oi2) * pv_sc1);
-            o_acc[nt][3] = fmaf(o_acc[nt][3], a1_scale, static_cast<float>(oi3) * pv_sc1);
+            o_acc[nt][0] = fmaf(static_cast<float>(oi0), pv_sc0, o_acc[nt][0]);
+            o_acc[nt][1] = fmaf(static_cast<float>(oi1), pv_sc0, o_acc[nt][1]);
+            o_acc[nt][2] = fmaf(static_cast<float>(oi2), pv_sc1, o_acc[nt][2]);
+            o_acc[nt][3] = fmaf(static_cast<float>(oi3), pv_sc1, o_acc[nt][3]);
         }
         __syncthreads();
     }

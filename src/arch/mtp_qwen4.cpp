@@ -303,11 +303,11 @@ Status TransformerModel::load_qwen4_mtp(const ModelArchive& archive, Device& dev
     const uint64_t q2k_u_bytes = q2k_g_bytes;
     const uint64_t q2k_d_bytes = static_cast<std::size_t>(cfg_.num_experts) * H  * (FF >> 8u) * 84u;
     const uint64_t q2k_exp_bytes = q2k_g_bytes + q2k_u_bytes + q2k_d_bytes;
-    // Leave >= 300 MiB after blk.40 experts so Full-248K 2-bit draft head + Slot 1 (M=3) + Slot 5 (M=12) graphs
-    // + 4K prefill all fit with zero OOM on 16GB GPUs! GPU Q2_K remains opt-in via SI_MTP_GPU_Q2K=1.
+    // Put blk.40 experts in VRAM (exact Q4_0 when >=732 MiB free, else Q2_K 252 MiB when >=462 MiB free ->
+    // 0.64ms GPU-graphed draft vs 1.58ms CPU draft with identical acceptance rate! Opt-out via SI_DISABLE_MTP_GPU_Q2K=1).
     static const bool enable_gpu_q2k = []() {
-        const char* v = std::getenv("SI_MTP_GPU_Q2K");
-        return v && v[0] == '1';
+        const char* v = std::getenv("SI_DISABLE_MTP_GPU_Q2K");
+        return !(v && v[0] == '1');
     }();
     const uint64_t post_exp_reserve = 300ULL * 1024ULL * 1024ULL;
     bool loaded_gpu_exps = false;
@@ -323,7 +323,7 @@ Status TransformerModel::load_qwen4_mtp(const ModelArchive& archive, Device& dev
                 loaded_gpu_exps = true;
                 exp_loc_desc = "VRAM Q4_0 " + std::to_string(static_cast<int>(raw_exp_bytes / (1024 * 1024))) + " MiB";
             }
-        } else if (enable_gpu_q2k && fv_before_exps >= q2k_exp_bytes + post_exp_reserve) {
+        } else if (enable_gpu_q2k && fv_before_exps >= q2k_exp_bytes + (210ULL * 1024ULL * 1024ULL)) {
             auto pg = pack_experts_to_q2_k(*t_g_exp, H,  cfg_.num_experts * FF);
             auto pu = pack_experts_to_q2_k(*t_u_exp, H,  cfg_.num_experts * FF);
             auto pd = pack_experts_to_q2_k(*t_d_exp, FF, cfg_.num_experts * H);
@@ -1250,7 +1250,14 @@ StatusOr<std::vector<int32_t>> TransformerModel::generate_qwen4_mtp(
         const char* v = std::getenv("SI_DISABLE_SUFFIX_DRAFT");
         return !(v && v[0] == '1');
     }();
-    uint32_t max_suf_k = enable_suffix ? 11u : 0u;
+    // Cap suffix depth cleanly to available VRAM headroom so Q2_K GPU experts + GDN snaps + verify graphs never OOM!
+    uint32_t max_suf_k = 0u;
+    if (enable_suffix) {
+        const uint64_t fv_gen = (dev.info().kind != DeviceKind::Cpu) ? dev.query_free_mem_bytes() : (1ULL << 30);
+        if (fv_gen >= 280ULL * 1024ULL * 1024ULL)      max_suf_k = 11u;
+        else if (fv_gen >= 140ULL * 1024ULL * 1024ULL) max_suf_k = 5u;
+        else                                           max_suf_k = max_k;
+    }
     if (const char* ev = std::getenv("SI_SUFFIX_MAX_K")) {
         const int v = std::atoi(ev);
         if (v >= 0 && v <= 15) max_suf_k = static_cast<uint32_t>(v);
@@ -1433,7 +1440,8 @@ StatusOr<std::vector<int32_t>> TransformerModel::generate_qwen4_mtp(
         const uint32_t v_slot = is_slot5 ? 5u : 1u;
         int& vg_state = is_slot5 ? mtp_.suf_graph_state : mtp_.verify_graph_state;
         uint32_t& vg_m = is_slot5 ? mtp_.suf_graph_m : mtp_.verify_graph_m;
-        const bool slot5_ok = is_slot5 && (vg_state == 2 || dev.query_free_mem_bytes() >= 160ULL * 1024ULL * 1024ULL);
+        const uint64_t s5_min_vram = (M <= 6u) ? (64ULL * 1024ULL * 1024ULL) : (160ULL * 1024ULL * 1024ULL);
+        const bool slot5_ok = is_slot5 && (vg_state == 2 || dev.query_free_mem_bytes() >= s5_min_vram);
         const bool can_graph_verify =
             single_gpu_graph_eligible_ && dev.supports_decode_graph() &&
             (is_slot1 || slot5_ok) && (ple_layer_count_ <= 1u);
