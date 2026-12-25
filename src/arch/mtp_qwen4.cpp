@@ -516,61 +516,104 @@ Status TransformerModel::mtp_rollback_gdn(uint32_t accepted_tokens) {
     const uint32_t HC = cfg_.hc_count;
     Status st = Status::ok();
 
+    // Always restore host-side PLE state outside any CUDA graph!
+    std::size_t max_v_dim = 0u;
     for (uint32_t l = 0; l < layers_.size(); ++l) {
-        auto& lw = layers_[l];
+        const auto& lw = layers_[l];
         if (lw.ple.active && lw.ple.conv_hist_dev && mtp_.ple_snap_conv_hist) {
             ple_state_ = mtp_.ple_snap_state;
-            if (!(st = dev.copy_buffer(s, *mtp_.ple_snap_conv_hist, 0, *lw.ple.conv_hist_dev, 0,
-                                       lw.ple.conv_hist_dev->size_bytes()))) return st;
-            if (accepted_tokens > 0u && mtp_.ple_save_pk && mtp_.ple_save_pv && mtp_.ple_save_h_in) {
-                // Replay ONLY accepted tokens through PLE conv_hist (note: ple_state_.tok_hist updated separately).
-                const PleGpuParams pp{
-                    .seq_len = accepted_tokens, .hidden_dim = H, .hc_count = HC,
-                    .conv_width = ple_state_.conv_width, .dilation = ple_state_.dilation,
-                    .rms_eps = cfg_.rms_norm_eps, .add_one = cfg_.rms_norm_add_one,
-                };
-                if (!(st = dev.op_ple_gate_conv_add(s, *mtp_.ple_save_pk, *mtp_.ple_save_pv,
-                                                    *lw.ple.norm_key_dev, *lw.ple.norm_query_dev,
-                                                    *lw.ple.norm_conv_dev, *lw.ple.conv1d_dev,
-                                                    *lw.ple.conv_hist_dev, *mtp_.ple_save_h_in, pp))) return st;
-            }
         }
-        if (lw.is_gdn && lw.gdn_conv_state_dev && mtp_.gdn_snap_conv[l]) {
-            if (!(st = dev.copy_buffer(s, *mtp_.gdn_snap_conv[l], 0, *lw.gdn_conv_state_dev, 0,
-                                       lw.gdn_conv_state_dev->size_bytes()))) return st;
-            if (!(st = dev.copy_buffer(s, *mtp_.gdn_snap_ssm[l], 0, *lw.gdn_ssm_state_dev, 0,
-                                       lw.gdn_ssm_state_dev->size_bytes()))) return st;
-            if (accepted_tokens > 0u && mtp_.gdn_save_qkvz[l] && mtp_.gdn_save_ba[l]) {
-                const uint32_t R = std::max<uint32_t>(1u, cfg_.gdn_householder_count);
-                const uint32_t conv_d = lw.gdn_state.conv_dim;
-                const uint32_t nk = lw.gdn_state.n_k_heads;
-                const uint32_t nv = lw.gdn_state.n_v_heads;
-                const uint32_t hk = lw.gdn_state.head_k_dim;
-                const uint32_t hv = lw.gdn_state.head_v_dim;
-                const uint32_t v_dim = nv * hv;
-                const uint32_t qkvz_cols = lw.gdn_in_qkvz.buf ? (conv_d + v_dim) : conv_d;
-                const uint32_t ba_cols = lw.gdn_in_ba.buf ? (2u * nv) : (R * nv);
-                auto dummy_o = ensure_scratch(dev, sc.gdn_out, static_cast<std::size_t>(accepted_tokens) * v_dim * sizeof(float));
-                if (!dummy_o) return dummy_o.status();
-                const GdnGpuParams gp{
-                    .seq_len = accepted_tokens, .conv_dim = conv_d, .conv_kernel = lw.gdn_state.conv_kernel,
-                    .n_k_heads = nk, .n_v_heads = nv, .head_k_dim = hk, .head_v_dim = hv,
-                    .qkvz_stride = qkvz_cols, .ba_stride = ba_cols,
-                    .norm_eps = cfg_.rms_norm_eps, .a_is_neg_exp = lw.gdn_a_is_neg_exp,
-                    .sigmoid_gate = cfg_.gdn_sigmoid_gate, .tiled_v_heads = cfg_.gdn_tiled_v_heads,
-                    .householder_count = R, .decay_min = cfg_.gdn_decay_min,
-                    .gate_before_norm = cfg_.gdn_gate_before_norm,
-                };
-                const Buffer* a_sep = (l < mtp_.gdn_save_a.size() && mtp_.gdn_save_a[l]) ? mtp_.gdn_save_a[l].get() : nullptr;
-                if (!(st = dev.op_gdn_step(s, *mtp_.gdn_save_qkvz[l], nullptr, *mtp_.gdn_save_ba[l], a_sep,
-                                           *lw.gdn_conv_w_dev, lw.gdn_a_log_dev.get(),
-                                           lw.gdn_dt_bias_dev.get(), lw.gdn_norm_w_dev.get(),
-                                           *lw.gdn_conv_state_dev, *lw.gdn_ssm_state_dev,
-                                           **dummy_o, gp))) return st;
-            }
+        if (lw.is_gdn) {
+            max_v_dim = std::max<std::size_t>(max_v_dim, static_cast<std::size_t>(lw.gdn_state.n_v_heads) * lw.gdn_state.head_v_dim);
         }
     }
-    return Status::ok();
+    if (accepted_tokens > 0u && max_v_dim > 0u) {
+        auto dummy_o = ensure_scratch(dev, sc.gdn_out, static_cast<std::size_t>(std::max<uint32_t>(accepted_tokens, 12u)) * max_v_dim * sizeof(float));
+        if (!dummy_o) return dummy_o.status();
+    }
+
+    auto run_rb_gpu = [&]() -> Status {
+        Status rst = Status::ok();
+        for (uint32_t l = 0; l < layers_.size(); ++l) {
+            auto& lw = layers_[l];
+            if (lw.ple.active && lw.ple.conv_hist_dev && mtp_.ple_snap_conv_hist) {
+                if (!(rst = dev.copy_buffer(s, *mtp_.ple_snap_conv_hist, 0, *lw.ple.conv_hist_dev, 0,
+                                            lw.ple.conv_hist_dev->size_bytes()))) return rst;
+                if (accepted_tokens > 0u && mtp_.ple_save_pk && mtp_.ple_save_pv && mtp_.ple_save_h_in) {
+                    const PleGpuParams pp{
+                        .seq_len = accepted_tokens, .hidden_dim = H, .hc_count = HC,
+                        .conv_width = ple_state_.conv_width, .dilation = ple_state_.dilation,
+                        .rms_eps = cfg_.rms_norm_eps, .add_one = cfg_.rms_norm_add_one,
+                    };
+                    if (!(rst = dev.op_ple_gate_conv_add(s, *mtp_.ple_save_pk, *mtp_.ple_save_pv,
+                                                         *lw.ple.norm_key_dev, *lw.ple.norm_query_dev,
+                                                         *lw.ple.norm_conv_dev, *lw.ple.conv1d_dev,
+                                                         *lw.ple.conv_hist_dev, *mtp_.ple_save_h_in, pp))) return rst;
+                }
+            }
+            if (lw.is_gdn && lw.gdn_conv_state_dev && mtp_.gdn_snap_conv[l]) {
+                if (!(rst = dev.copy_buffer(s, *mtp_.gdn_snap_conv[l], 0, *lw.gdn_conv_state_dev, 0,
+                                            lw.gdn_conv_state_dev->size_bytes()))) return rst;
+                if (!(rst = dev.copy_buffer(s, *mtp_.gdn_snap_ssm[l], 0, *lw.gdn_ssm_state_dev, 0,
+                                            lw.gdn_ssm_state_dev->size_bytes()))) return rst;
+                if (accepted_tokens > 0u && mtp_.gdn_save_qkvz[l] && mtp_.gdn_save_ba[l]) {
+                    const uint32_t R = std::max<uint32_t>(1u, cfg_.gdn_householder_count);
+                    const uint32_t conv_d = lw.gdn_state.conv_dim;
+                    const uint32_t nk = lw.gdn_state.n_k_heads;
+                    const uint32_t nv = lw.gdn_state.n_v_heads;
+                    const uint32_t hk = lw.gdn_state.head_k_dim;
+                    const uint32_t hv = lw.gdn_state.head_v_dim;
+                    const uint32_t v_dim = nv * hv;
+                    const uint32_t qkvz_cols = lw.gdn_in_qkvz.buf ? (conv_d + v_dim) : conv_d;
+                    const uint32_t ba_cols = lw.gdn_in_ba.buf ? (2u * nv) : (R * nv);
+                    const GdnGpuParams gp{
+                        .seq_len = accepted_tokens, .conv_dim = conv_d, .conv_kernel = lw.gdn_state.conv_kernel,
+                        .n_k_heads = nk, .n_v_heads = nv, .head_k_dim = hk, .head_v_dim = hv,
+                        .qkvz_stride = qkvz_cols, .ba_stride = ba_cols,
+                        .norm_eps = cfg_.rms_norm_eps, .a_is_neg_exp = lw.gdn_a_is_neg_exp,
+                        .sigmoid_gate = cfg_.gdn_sigmoid_gate, .tiled_v_heads = cfg_.gdn_tiled_v_heads,
+                        .householder_count = R, .decay_min = cfg_.gdn_decay_min,
+                        .gate_before_norm = cfg_.gdn_gate_before_norm,
+                    };
+                    const Buffer* a_sep = (l < mtp_.gdn_save_a.size() && mtp_.gdn_save_a[l]) ? mtp_.gdn_save_a[l].get() : nullptr;
+                    if (!(rst = dev.op_gdn_step(s, *mtp_.gdn_save_qkvz[l], nullptr, *mtp_.gdn_save_ba[l], a_sep,
+                                                *lw.gdn_conv_w_dev, lw.gdn_a_log_dev.get(),
+                                                lw.gdn_dt_bias_dev.get(), lw.gdn_norm_w_dev.get(),
+                                                *lw.gdn_conv_state_dev, *lw.gdn_ssm_state_dev,
+                                                *sc.gdn_out, gp))) return rst;
+                }
+            }
+        }
+        return Status::ok();
+    };
+
+    // CUDA-graph 30-layer GDN + PLE rollback (slots 10/11 for accepted=1,2 -> 1 launch instead of 92!)
+    if ((accepted_tokens == 1u || accepted_tokens == 2u) &&
+        single_gpu_graph_eligible_ && dev.supports_decode_graph() && mtp_.active) {
+        const uint32_t idx = accepted_tokens - 1u;
+        const uint32_t rb_slot = 10u + idx;
+        int& rgs = mtp_.rb_graph_state[idx];
+        if (rgs == 2) {
+            return dev.launch_decode_graph(0u, rb_slot);
+        }
+        if (rgs == 1) {
+            if (dev.begin_decode_graph_capture(0u, rb_slot).is_ok()) {
+                Status cg = run_rb_gpu();
+                Status eg = dev.end_decode_graph_capture(rb_slot);
+                if (cg.is_ok() && eg.is_ok()) {
+                    rgs = 2;
+                    return dev.launch_decode_graph(0u, rb_slot);
+                }
+                rgs = 3;
+            } else {
+                rgs = 3;
+            }
+        }
+        if (!(st = run_rb_gpu())) return st;
+        if (rgs == 0) rgs = 1;
+        return Status::ok();
+    }
+    return run_rb_gpu();
 }
 
 Status TransformerModel::mtp_kv_prefill(const Buffer& h_wide, std::span<const int32_t> next_tokens,
@@ -604,42 +647,41 @@ Status TransformerModel::mtp_kv_prefill(const Buffer& h_wide, std::span<const in
             return Status::out_of_memory("MTP kv_prefill scratch failed");
         }
 
-        // 1. Slice h_wide[off..off+n-1] into res_hc_b if off > 0, then flat RMSNorm -> h_norm_b
-        const Buffer* h_src = &h_wide;
-        if (off > 0u) {
-            if (!(st = dev.copy_buffer(s, h_wide, static_cast<std::size_t>(off) * stream_dim * sizeof(float),
-                                       **rh_or, 0, st_bytes))) return st;
-            h_src = rh_or->get();
-        }
-        const bool grouped_hnorm = []() {
-            const char* v = std::getenv("SI_MTP_HNORM_GROUPED");
-            return v && v[0] == '1';
-        }();
-        if (grouped_hnorm) {
-            if (!(st = dev.op_hc_norm(s, *h_src, *mtp_.hnorm.buf, **hn_or,
-                                      {.tokens = n, .hidden_dim = H, .hc_count = HC,
-                                       .eps = cfg_.rms_norm_eps, .add_one = cfg_.rms_norm_add_one}))) return st;
-        } else {
-            if (!(st = dev.op_rmsnorm(s, *h_src, *mtp_.hnorm.buf, **hn_or,
-                                      {.rows = n, .cols = stream_dim, .eps = cfg_.rms_norm_eps,
-                                       .add_one = cfg_.rms_norm_add_one}))) return st;
-        }
+        // Pre-ensure attn scratch before any CUDA graph capture
+        auto x_or = ensure_scratch(dev, sc.norm, h_bytes);
+        auto inj_or = ensure_scratch(dev, sc.hc_inj, static_cast<std::size_t>(n) * HC * sizeof(float));
+        auto kb_or = ensure_scratch(dev, sc.k, static_cast<std::size_t>(n) * kv_dim * sizeof(float));
+        auto vb_or = ensure_scratch(dev, sc.v, static_cast<std::size_t>(n) * kv_dim * sizeof(float));
+        if (!x_or || !inj_or || !kb_or || !vb_or) return Status::out_of_memory("MTP kv_prefill attn scratch failed");
 
-        // 2. Lookup embeddings for next_tokens[off..off+n-1] -> e_raw_b -> enorm -> e_norm_b
+        // 1. Upload embeddings for next_tokens[off..off+n-1] -> e_raw_b (zero-alloc pinned async when fits!)
+        const bool can_graph_kvref =
+            (off == 0u) && (n == 1u || n == 2u) && (&h_wide == mtp_.last_trunk_h.get()) &&
+            single_gpu_graph_eligible_ && dev.supports_decode_graph() && (stats_.mtp_verify_steps >= 2u);
         if (host_tok_embd_.valid()) {
-            std::vector<float> emb_h(static_cast<std::size_t>(n) * H, 0.0f);
+            const bool use_pin = (mtp_.verify_emb_pin && mtp_.verify_emb_pin->host_ptr() &&
+                                  mtp_.verify_emb_pin->size_bytes() >= h_bytes);
+            std::vector<float> emb_fb;
+            float* ep = use_pin ? static_cast<float*>(mtp_.verify_emb_pin->host_ptr())
+                                : (emb_fb.assign(static_cast<std::size_t>(n) * H, 0.0f), emb_fb.data());
             const auto* tb = static_cast<const uint8_t*>(host_tok_embd_.data);
             for (uint32_t t = 0u; t < n; ++t) {
                 const int32_t tid = next_tokens[off + t];
                 if (tid >= 0 && static_cast<uint64_t>(tid) < host_tok_embd_.num_rows) {
                     dequantize_row(host_tok_embd_.dtype, tb + static_cast<uint64_t>(tid) * host_tok_embd_.row_bytes,
-                                   emb_h.data() + static_cast<std::size_t>(t) * H, H);
+                                   ep + static_cast<std::size_t>(t) * H, H);
                     if (cfg_.embedding_scale != 1.0f) {
-                        for (uint32_t d = 0u; d < H; ++d) emb_h[static_cast<std::size_t>(t) * H + d] *= cfg_.embedding_scale;
+                        for (uint32_t d = 0u; d < H; ++d) ep[static_cast<std::size_t>(t) * H + d] *= cfg_.embedding_scale;
                     }
+                } else if (use_pin) {
+                    std::memset(ep + static_cast<std::size_t>(t) * H, 0, static_cast<std::size_t>(H) * sizeof(float));
                 }
             }
-            if (!(st = dev.copy_to_device(**er_or, 0, emb_h.data(), h_bytes))) return st;
+            if (use_pin) {
+                if (!(st = dev.copy_to_device_async(s, **er_or, 0, ep, h_bytes))) return st;
+            } else {
+                if (!(st = dev.copy_to_device(**er_or, 0, ep, h_bytes))) return st;
+            }
         } else {
             auto ids_or = ensure_scratch(dev, sc.ids, static_cast<std::size_t>(n) * sizeof(int32_t));
             if (!ids_or) return ids_or.status();
@@ -648,40 +690,83 @@ Status TransformerModel::mtp_kv_prefill(const Buffer& h_wide, std::span<const in
                                         {.tokens = n, .hidden_dim = H, .vocab_size = cfg_.vocab_size,
                                          .weight_dtype = token_embd_.dtype, .scale = cfg_.embedding_scale}))) return st;
         }
-        if (!(st = dev.op_rmsnorm(s, **er_or, *mtp_.enorm.buf, **en_or,
-                                  {.rows = n, .cols = H, .eps = cfg_.rms_norm_eps,
-                                   .add_one = cfg_.rms_norm_add_one}))) return st;
 
-        // 3. Split eh_proj: res_hc = eh_proj_h(h_norm[n*HC, H]) + broadcast_hc(eh_proj_e(e_norm[n, H]))
-        if (!(st = dev.op_gemm(s, **en_or, *mtp_.eh_proj_e.buf, **ep_or,
-                               {.M = n, .N = H, .K = H, .trans_b = true, .b_dtype = mtp_.eh_proj_e.dtype}))) return st;
-        if (!(st = dev.op_hc_enter(s, **ep_or, **ew_or, {.tokens = n, .hidden_dim = H, .hc_count = HC}))) return st;
-        if (!(st = dev.op_gemm(s, **hn_or, *mtp_.eh_proj_h.buf, **rh_or,
-                               {.M = n * HC, .N = H, .K = H, .trans_b = true, .b_dtype = mtp_.eh_proj_h.dtype}))) return st;
-        if (!(st = dev.op_add(s, **rh_or, **ew_or, **rh_or, {.count = n * stream_dim}))) return st;
+        const Buffer* h_src = &h_wide;
+        if (off > 0u) {
+            if (!(st = dev.copy_buffer(s, h_wide, static_cast<std::size_t>(off) * stream_dim * sizeof(float),
+                                       **rh_or, 0, st_bytes))) return st;
+            h_src = rh_or->get();
+        }
+        static const bool grouped_hnorm = []() {
+            const char* v = std::getenv("SI_MTP_HNORM_GROUPED");
+            return v && v[0] == '1';
+        }();
 
-        // 4. hc_attn read -> wk, wv -> k_norm + RoPE -> kv_store into mtp_.kv_k / mtp_.kv_v!
-        auto x_or = ensure_scratch(dev, sc.norm, h_bytes);
-        auto inj_or = ensure_scratch(dev, sc.hc_inj, static_cast<std::size_t>(n) * HC * sizeof(float));
-        auto kb_or = ensure_scratch(dev, sc.k, static_cast<std::size_t>(n) * kv_dim * sizeof(float));
-        auto vb_or = ensure_scratch(dev, sc.v, static_cast<std::size_t>(n) * kv_dim * sizeof(float));
-        if (!x_or || !inj_or || !kb_or || !vb_or) return Status::out_of_memory("MTP kv_prefill attn scratch failed");
-        if (!(st = run_hc_read(dev, **rh_or, mtp_.hc_attn, **x_or, inj_or->get(), n))) return st;
-        if (!(st = dev.op_gemm(s, **x_or, *mtp_.wk.buf, **kb_or,
-                               {.M = n, .N = kv_dim, .K = H, .trans_b = true, .b_dtype = mtp_.wk.dtype}))) return st;
-        if (!(st = dev.op_gemm(s, **x_or, *mtp_.wv.buf, **vb_or,
-                               {.M = n, .N = kv_dim, .K = H, .trans_b = true, .b_dtype = mtp_.wv.dtype}))) return st;
-        const QkNormRopeParams rp{
-            .tokens = n, .n_q_heads = 0u, .n_kv_heads = n_kvh, .head_dim = hd,
-            .pos_offset = mtp_pos_offset + off, .theta = cfg_.rope_theta, .eps = cfg_.rms_norm_eps,
-            .neox_style = cfg_.rope_neox, .add_one = cfg_.rms_norm_add_one, .rope_dim = cfg_.rope_dim,
+        auto run_kvref_gpu = [&]() -> Status {
+            Status kst = Status::ok();
+            if (grouped_hnorm) {
+                if (!(kst = dev.op_hc_norm(s, *h_src, *mtp_.hnorm.buf, **hn_or,
+                                           {.tokens = n, .hidden_dim = H, .hc_count = HC,
+                                            .eps = cfg_.rms_norm_eps, .add_one = cfg_.rms_norm_add_one}))) return kst;
+            } else {
+                if (!(kst = dev.op_rmsnorm(s, *h_src, *mtp_.hnorm.buf, **hn_or,
+                                           {.rows = n, .cols = stream_dim, .eps = cfg_.rms_norm_eps,
+                                            .add_one = cfg_.rms_norm_add_one}))) return kst;
+            }
+            if (!(kst = dev.op_rmsnorm(s, **er_or, *mtp_.enorm.buf, **en_or,
+                                       {.rows = n, .cols = H, .eps = cfg_.rms_norm_eps,
+                                        .add_one = cfg_.rms_norm_add_one}))) return kst;
+            if (!(kst = dev.op_gemm(s, **en_or, *mtp_.eh_proj_e.buf, **ep_or,
+                                    {.M = n, .N = H, .K = H, .trans_b = true, .b_dtype = mtp_.eh_proj_e.dtype}))) return kst;
+            if (!(kst = dev.op_hc_enter(s, **ep_or, **ew_or, {.tokens = n, .hidden_dim = H, .hc_count = HC}))) return kst;
+            if (!(kst = dev.op_gemm(s, **hn_or, *mtp_.eh_proj_h.buf, **rh_or,
+                                    {.M = n * HC, .N = H, .K = H, .trans_b = true, .b_dtype = mtp_.eh_proj_h.dtype}))) return kst;
+            if (!(kst = dev.op_add(s, **rh_or, **ew_or, **rh_or, {.count = n * stream_dim}))) return kst;
+            if (!(kst = run_hc_read(dev, **rh_or, mtp_.hc_attn, **x_or, inj_or->get(), n))) return kst;
+            if (!(kst = dev.op_gemm(s, **x_or, *mtp_.wk.buf, **kb_or,
+                                    {.M = n, .N = kv_dim, .K = H, .trans_b = true, .b_dtype = mtp_.wk.dtype}))) return kst;
+            if (!(kst = dev.op_gemm(s, **x_or, *mtp_.wv.buf, **vb_or,
+                                    {.M = n, .N = kv_dim, .K = H, .trans_b = true, .b_dtype = mtp_.wv.dtype}))) return kst;
+            const QkNormRopeParams rp{
+                .tokens = n, .n_q_heads = 0u, .n_kv_heads = n_kvh, .head_dim = hd,
+                .pos_offset = mtp_pos_offset + off, .theta = cfg_.rope_theta, .eps = cfg_.rms_norm_eps,
+                .neox_style = cfg_.rope_neox, .add_one = cfg_.rms_norm_add_one, .rope_dim = cfg_.rope_dim,
+            };
+            if (!(kst = dev.op_qk_norm_rope(s, **kb_or, **kb_or, nullptr, mtp_.k_norm.buf.get(), rp))) return kst;
+            const KvStoreParams ksp{
+                .seq_q = n, .n_kv_heads = n_kvh, .head_dim = hd,
+                .dst_pos_offset = mtp_pos_offset + off, .kv_dtype = mtp_.kv_dtype,
+            };
+            return dev.op_kv_store(s, **kb_or, **vb_or, *mtp_.kv_k, *mtp_.kv_v, ksp);
         };
-        if (!(st = dev.op_qk_norm_rope(s, **kb_or, **kb_or, nullptr, mtp_.k_norm.buf.get(), rp))) return st;
-        const KvStoreParams ksp{
-            .seq_q = n, .n_kv_heads = n_kvh, .head_dim = hd,
-            .dst_pos_offset = mtp_pos_offset + off, .kv_dtype = mtp_.kv_dtype,
-        };
-        if (!(st = dev.op_kv_store(s, **kb_or, **vb_or, *mtp_.kv_k, *mtp_.kv_v, ksp))) return st;
+
+        if (can_graph_kvref) {
+            const uint32_t kidx = n - 1u;
+            const uint32_t kv_slot = 8u + kidx;
+            int& kgs = mtp_.kvref_graph_state[kidx];
+            if (kgs == 2) {
+                if (!(st = dev.launch_decode_graph(mtp_pos_offset + off, kv_slot))) return st;
+                continue;
+            }
+            if (kgs == 1) {
+                if (dev.begin_decode_graph_capture(mtp_pos_offset + off, kv_slot).is_ok()) {
+                    Status cg = run_kvref_gpu();
+                    Status eg = dev.end_decode_graph_capture(kv_slot);
+                    if (cg.is_ok() && eg.is_ok()) {
+                        kgs = 2;
+                        if (!(st = dev.launch_decode_graph(mtp_pos_offset + off, kv_slot))) return st;
+                        continue;
+                    }
+                    kgs = 3;
+                } else {
+                    kgs = 3;
+                }
+            }
+            if (!(st = run_kvref_gpu())) return st;
+            if (kgs == 0) kgs = 1;
+            continue;
+        }
+        if (!(st = run_kvref_gpu())) return st;
     }
     return Status::ok();
 }
@@ -1328,11 +1413,109 @@ StatusOr<std::vector<int32_t>> TransformerModel::generate_qwen4_mtp(
         return generated;
     }
 
+    // Release prefill-sized DeviceScratch & MTP scratch (can be 60-250 MiB on 256-4K prompts!)
+    // BEFORE trim_prefill_scratch() calls cudaMemPoolTrimTo(pool, 0) so VRAM is returned before GDN snaps & graphs!
+    last_chunk_h.reset();
+    {
+        auto& esc = scratch_for(dev);
+        esc.h_a.reset(); esc.h_b.reset(); esc.norm.reset(); esc.post_norm.reset();
+        esc.qg.reset(); esc.q.reset(); esc.q_gate.reset(); esc.k.reset(); esc.v.reset(); esc.attn_out.reset();
+        esc.gdn_qkvz.reset(); esc.gdn_ba.reset(); esc.gdn_out.reset(); esc.proj_out.reset();
+        esc.moe_logits.reset(); esc.moe_out.reset(); esc.ple_emb.reset();
+        esc.hc_inj.reset(); esc.hc_inj_b.reset(); esc.gate.reset(); esc.up.reset(); esc.act.reset();
+        esc.shexp_gate.reset(); esc.shexp_up.reset(); esc.shexp_act.reset(); esc.shexp_out.reset();
+        mtp_.h_norm_b.reset(); mtp_.e_raw_b.reset(); mtp_.e_norm_b.reset();
+        mtp_.e_proj_b.reset(); mtp_.e_wide_b.reset(); mtp_.res_hc_b.reset();
+    }
     dev.trim_prefill_scratch();
     if (!(st = mtp_ensure_gdn_snaps(max_m))) return st;
     auto vn_or = ensure_scratch(dev, mtp_.verify_norm, static_cast<std::size_t>(max_m) * H * sizeof(float));
     auto vl_or = ensure_scratch(dev, mtp_.verify_logits, static_cast<std::size_t>(max_m) * cfg_.vocab_size * sizeof(float));
     if (!vn_or || !vl_or) return Status::out_of_memory("MTP verify logits scratch failed");
+    // Pre-size decode/verify/kvref scratch to max_m once so multi-slot CUDA graphs (slots 1, 5, 6, 8, 9, 10, 11) never reallocate!
+    {
+        auto& esc = scratch_for(dev);
+        const std::size_t max_h_b  = static_cast<std::size_t>(max_m) * H * sizeof(float);
+        const std::size_t max_st_b = static_cast<std::size_t>(max_m) * row_bytes;
+        const std::size_t max_kv_b = static_cast<std::size_t>(max_m) * cfg_.num_kv_heads * cfg_.head_dim * sizeof(float);
+        if (host_tok_embd_.valid()) {
+            (void)ensure_scratch(dev, esc.h_a, max_st_b);
+            if (!mtp_.verify_emb_pin || mtp_.verify_emb_pin->size_bytes() < max_h_b) {
+                if (auto p = dev.allocate(max_h_b, MemDomain::HostPinned); p && (*p)->host_ptr()) {
+                    mtp_.verify_emb_pin = std::move(*p);
+                }
+            }
+        } else {
+            (void)ensure_scratch(dev, esc.ids, static_cast<std::size_t>(max_m) * sizeof(int32_t));
+        }
+        if (ple_layer_count_ == 1u && ple_table_.valid()) {
+            const std::size_t max_ple_b = static_cast<std::size_t>(max_m) * ple_state_.embed_dim() * sizeof(float);
+            (void)ensure_scratch(dev, esc.ple_emb, max_ple_b);
+            if (!mtp_.verify_ple_pin || mtp_.verify_ple_pin->size_bytes() < max_ple_b) {
+                if (auto p = dev.allocate(max_ple_b, MemDomain::HostPinned); p && (*p)->host_ptr()) {
+                    mtp_.verify_ple_pin = std::move(*p);
+                }
+            }
+        }
+        std::size_t max_q_dim = static_cast<std::size_t>(cfg_.num_heads) * cfg_.head_dim;
+        std::size_t max_qkvz_cols = static_cast<std::size_t>(stream_dim);
+        std::size_t max_v_dim = max_q_dim;
+        std::size_t max_ba_cols = 64u;
+        for (const auto& lw : layers_) {
+            if (lw.is_gdn) {
+                const std::size_t vd = static_cast<std::size_t>(lw.gdn_state.n_v_heads) * lw.gdn_state.head_v_dim;
+                const std::size_t qcols = lw.gdn_in_qkvz.buf ? (lw.gdn_state.conv_dim + vd) : lw.gdn_state.conv_dim;
+                const std::size_t bacols = std::max<std::size_t>(2u * lw.gdn_state.n_v_heads,
+                    static_cast<std::size_t>(std::max<uint32_t>(1u, cfg_.gdn_householder_count)) * lw.gdn_state.n_v_heads);
+                max_qkvz_cols = std::max(max_qkvz_cols, qcols);
+                max_v_dim = std::max(max_v_dim, vd);
+                max_ba_cols = std::max(max_ba_cols, bacols);
+            }
+        }
+        const std::size_t max_q_b = static_cast<std::size_t>(max_m) * max_q_dim * sizeof(float);
+        const std::size_t max_qkvz_b = static_cast<std::size_t>(max_m) * max_qkvz_cols * sizeof(float);
+        const std::size_t max_ba_b = static_cast<std::size_t>(max_m) * max_ba_cols * sizeof(float);
+        const std::size_t max_v_b = static_cast<std::size_t>(std::max<uint32_t>(max_m, 12u)) * std::max<std::size_t>(max_v_dim, H) * sizeof(float);
+        const std::size_t max_mlog_b = static_cast<std::size_t>(max_m) * std::max<uint32_t>(1u, cfg_.num_experts) * sizeof(float);
+        if (!ensure_scratch(dev, esc.h_b, max_st_b) ||
+            !ensure_scratch(dev, esc.norm, max_h_b) ||
+            !ensure_scratch(dev, esc.post_norm, max_h_b) ||
+            !ensure_scratch(dev, esc.hc_inj, static_cast<std::size_t>(max_m) * HC * sizeof(float)) ||
+            !ensure_scratch(dev, esc.hc_inj_b, static_cast<std::size_t>(max_m) * HC * sizeof(float)) ||
+            !ensure_scratch(dev, esc.qg, 2u * max_q_b) ||
+            !ensure_scratch(dev, esc.q, max_q_b) ||
+            !ensure_scratch(dev, esc.q_gate, std::max(max_q_b, max_v_b)) ||
+            !ensure_scratch(dev, esc.k, max_kv_b) ||
+            !ensure_scratch(dev, esc.v, max_kv_b) ||
+            !ensure_scratch(dev, esc.attn_out, max_q_b) ||
+            !ensure_scratch(dev, esc.gdn_qkvz, max_qkvz_b) ||
+            !ensure_scratch(dev, esc.gdn_ba, max_ba_b) ||
+            !ensure_scratch(dev, esc.gdn_out, max_v_b) ||
+            !ensure_scratch(dev, esc.proj_out, max_h_b) ||
+            !ensure_scratch(dev, esc.moe_logits, max_mlog_b) ||
+            !ensure_scratch(dev, esc.moe_out, max_h_b) ||
+            !ensure_scratch(dev, esc.h_a, max_st_b) ||
+            !ensure_scratch(dev, mtp_.h_norm_b, max_st_b) ||
+            !ensure_scratch(dev, mtp_.e_raw_b, max_h_b) ||
+            !ensure_scratch(dev, mtp_.e_norm_b, max_h_b) ||
+            !ensure_scratch(dev, mtp_.e_proj_b, max_h_b) ||
+            !ensure_scratch(dev, mtp_.e_wide_b, max_st_b) ||
+            !ensure_scratch(dev, mtp_.res_hc_b, max_st_b)) {
+            return Status::out_of_memory("MTP decode scratch pre-sizing failed");
+        }
+        const uint32_t sff = (cfg_.shared_expert_intermediate_size > 0u) ? cfg_.shared_expert_intermediate_size : cfg_.moe_intermediate_size;
+        if (sff > 0u && mtp_.shexp_gate.buf) {
+            const std::size_t max_sff_b = static_cast<std::size_t>(max_m) * sff * sizeof(float);
+            if (!ensure_scratch(dev, esc.shexp_gate, max_sff_b) ||
+                !ensure_scratch(dev, esc.shexp_up, max_sff_b) ||
+                !ensure_scratch(dev, esc.shexp_act, max_sff_b) ||
+                !ensure_scratch(dev, esc.shexp_out, max_h_b) ||
+                !ensure_scratch(dev, mtp_.shexp_out_b, max_h_b) ||
+                !ensure_scratch(dev, esc.shexp_sg, static_cast<std::size_t>(max_m) * sizeof(float))) {
+                return Status::out_of_memory("MTP decode shexp scratch pre-sizing failed");
+            }
+        }
+    }
 
     std::vector<int32_t> batch_toks;
     batch_toks.reserve(max_m);
@@ -1387,6 +1570,17 @@ StatusOr<std::vector<int32_t>> TransformerModel::generate_qwen4_mtp(
     }();
     double t_draft = 0.0, t_snap = 0.0, t_vtrunk = 0.0, t_vlm = 0.0, t_rb = 0.0, t_kvref = 0.0;
     uint64_t suf_steps = 0u, suf_acc = 0u, suf_drafted = 0u;
+    // Adaptive K=1/2 MTP selector (when --mtp 2): uses Slot 6 (M=2, ~6.4ms) when r1 acceptance is low
+    // (Prose) and Slot 1 (M=3, ~8.1ms) when r1 acceptance is high (Code/JSON), with periodic probing!
+    const bool enable_adaptive_k = (max_k == 2u) && []() {
+        const char* v = std::getenv("SI_DISABLE_ADAPTIVE_MTP");
+        return !(v && v[0] == '1');
+    }();
+    float p0_ema = 0.70f;
+    float p01_ema = 0.45f;
+    uint32_t mtp_k_cur = max_k;
+    uint32_t mtp_non_suf_steps = 0u;
+    uint32_t mtp_k1_streak = 0u;
 
     while (generated.size() < max_new_tokens) {
         const uint32_t rem = max_new_tokens - static_cast<uint32_t>(generated.size());
@@ -1416,7 +1610,16 @@ StatusOr<std::vector<int32_t>> TransformerModel::generate_qwen4_mtp(
             if (!(st = dev.copy_buffer(s, *mtp_.last_trunk_h, 0, *mtp_.h_carry, 0, row_bytes))) return st;
             ++suf_steps;
         } else {
-            const uint32_t k_mtp = std::min<uint32_t>(max_k, max_allowed_k);
+            uint32_t desired_k = max_k;
+            if (enable_adaptive_k && mtp_non_suf_steps >= 4u) {
+                if (mtp_k_cur == 1u && mtp_k1_streak >= 16u) {
+                    desired_k = 2u; // Periodic probe in case generation shifts from prose -> code/JSON
+                    mtp_k1_streak = 0u;
+                } else {
+                    desired_k = mtp_k_cur;
+                }
+            }
+            const uint32_t k_mtp = std::min<uint32_t>(desired_k, max_allowed_k);
             for (uint32_t r = 0u; r < k_mtp; ++r) {
                 const Buffer& h_src = (r == 0u) ? *mtp_.last_trunk_h : *mtp_.h_carry;
                 auto d_or = mtp_draft_step(h_src, batch_toks[r], pos - 1u + r, *mtp_.h_carry);
@@ -1431,20 +1634,21 @@ StatusOr<std::vector<int32_t>> TransformerModel::generate_qwen4_mtp(
         ++stats_.mtp_verify_steps;
 
         // 3. Snapshot GDN + PLE state, run ONE batched trunk verify pass on [anchor, d_1..d_K]!
-        //    Uses Multi-Slot CUDA Graph: slot 1 for M == max_k+1 (MTP), slot 5 for M == max_suf_k+1 (Suffix)!
+        //    Uses Multi-Slot CUDA Graph: slot 1 for M == max_k+1 (MTP), slot 6 for M == 2 (Adaptive K=1), slot 5 for Suffix!
         const uint32_t M = k_draft + 1u;
         const uint32_t mtp_graph_target_m = max_k + 1u;
         const uint32_t suf_graph_target_m = (max_suf_k >= 2u) ? (max_suf_k + 1u) : 0u;
         const bool is_slot1 = (M == mtp_graph_target_m);
-        const bool is_slot5 = (!is_slot1 && suf_graph_target_m > 0u && M == suf_graph_target_m);
-        const uint32_t v_slot = is_slot5 ? 5u : 1u;
-        int& vg_state = is_slot5 ? mtp_.suf_graph_state : mtp_.verify_graph_state;
-        uint32_t& vg_m = is_slot5 ? mtp_.suf_graph_m : mtp_.verify_graph_m;
+        const bool is_slot6 = (!is_slot1 && max_k >= 2u && M == 2u);
+        const bool is_slot5 = (!is_slot1 && !is_slot6 && suf_graph_target_m > 0u && M == suf_graph_target_m);
+        const uint32_t v_slot = is_slot5 ? 5u : (is_slot6 ? 6u : 1u);
+        int& vg_state = is_slot5 ? mtp_.suf_graph_state : (is_slot6 ? mtp_.verify1_graph_state : mtp_.verify_graph_state);
+        uint32_t& vg_m = is_slot5 ? mtp_.suf_graph_m : (is_slot6 ? mtp_.verify1_graph_m : mtp_.verify_graph_m);
         const uint64_t s5_min_vram = (M <= 6u) ? (64ULL * 1024ULL * 1024ULL) : (160ULL * 1024ULL * 1024ULL);
         const bool slot5_ok = is_slot5 && (vg_state == 2 || dev.query_free_mem_bytes() >= s5_min_vram);
         const bool can_graph_verify =
             single_gpu_graph_eligible_ && dev.supports_decode_graph() &&
-            (is_slot1 || slot5_ok) && (ple_layer_count_ <= 1u);
+            (is_slot1 || is_slot6 || slot5_ok) && (ple_layer_count_ <= 1u);
 
         auto pre_upload_verify_inputs = [&]() -> Status {
             auto& esc = scratch_for(dev);
@@ -1452,19 +1656,29 @@ StatusOr<std::vector<int32_t>> TransformerModel::generate_qwen4_mtp(
             if (host_tok_embd_.valid()) {
                 auto ha_or = ensure_scratch(dev, esc.h_a, in_h_bytes);
                 if (!ha_or) return ha_or.status();
-                std::vector<float> emb_h(static_cast<std::size_t>(M) * H, 0.0f);
+                const bool use_ep = (mtp_.verify_emb_pin && mtp_.verify_emb_pin->host_ptr() &&
+                                     mtp_.verify_emb_pin->size_bytes() >= in_h_bytes);
+                std::vector<float> emb_fb;
+                float* ep = use_ep ? static_cast<float*>(mtp_.verify_emb_pin->host_ptr())
+                                   : (emb_fb.assign(static_cast<std::size_t>(M) * H, 0.0f), emb_fb.data());
                 const auto* tb = static_cast<const uint8_t*>(host_tok_embd_.data);
                 for (uint32_t m = 0u; m < M; ++m) {
                     const int32_t tid = batch_toks[m];
                     if (tid >= 0 && static_cast<uint64_t>(tid) < host_tok_embd_.num_rows) {
                         dequantize_row(host_tok_embd_.dtype, tb + static_cast<uint64_t>(tid) * host_tok_embd_.row_bytes,
-                                       emb_h.data() + static_cast<std::size_t>(m) * H, H);
+                                       ep + static_cast<std::size_t>(m) * H, H);
                         if (cfg_.embedding_scale != 1.0f) {
-                            for (uint32_t d = 0u; d < H; ++d) emb_h[static_cast<std::size_t>(m) * H + d] *= cfg_.embedding_scale;
+                            for (uint32_t d = 0u; d < H; ++d) ep[static_cast<std::size_t>(m) * H + d] *= cfg_.embedding_scale;
                         }
+                    } else if (use_ep) {
+                        std::memset(ep + static_cast<std::size_t>(m) * H, 0, static_cast<std::size_t>(H) * sizeof(float));
                     }
                 }
-                if (!(st = dev.copy_to_device(**ha_or, 0, emb_h.data(), in_h_bytes))) return st;
+                if (use_ep) {
+                    if (!(st = dev.copy_to_device_async(s, **ha_or, 0, ep, in_h_bytes))) return st;
+                } else {
+                    if (!(st = dev.copy_to_device(**ha_or, 0, ep, in_h_bytes))) return st;
+                }
             } else {
                 auto ids_or = ensure_scratch(dev, esc.ids, static_cast<std::size_t>(M) * sizeof(int32_t));
                 if (!ids_or) return ids_or.status();
@@ -1475,11 +1689,19 @@ StatusOr<std::vector<int32_t>> TransformerModel::generate_qwen4_mtp(
                 const std::size_t ple_bytes = static_cast<std::size_t>(M) * ple_ed * sizeof(float);
                 auto pe_or = ensure_scratch(dev, esc.ple_emb, ple_bytes);
                 if (!pe_or) return pe_or.status();
-                std::vector<float> ple_emb_h(static_cast<std::size_t>(M) * ple_ed, 0.0f);
+                const bool use_pp = (mtp_.verify_ple_pin && mtp_.verify_ple_pin->host_ptr() &&
+                                     mtp_.verify_ple_pin->size_bytes() >= ple_bytes);
+                std::vector<float> ple_fb;
+                float* pp = use_pp ? static_cast<float*>(mtp_.verify_ple_pin->host_ptr())
+                                   : (ple_fb.assign(static_cast<std::size_t>(M) * ple_ed, 0.0f), ple_fb.data());
                 ple_hash_and_gather_f32(ple_state_, ple_table_, std::span<const int32_t>(batch_toks.data(), M),
                                         cfg_.ple_layer_multipliers, cfg_.ple_head_vocab_sizes,
-                                        cfg_.ple_head_offsets, ple_emb_h.data());
-                if (!(st = dev.copy_to_device(**pe_or, 0, ple_emb_h.data(), ple_bytes))) return st;
+                                        cfg_.ple_head_offsets, pp);
+                if (use_pp) {
+                    if (!(st = dev.copy_to_device_async(s, **pe_or, 0, pp, ple_bytes))) return st;
+                } else {
+                    if (!(st = dev.copy_to_device(**pe_or, 0, pp, ple_bytes))) return st;
+                }
             }
             return Status::ok();
         };
@@ -1574,7 +1796,29 @@ StatusOr<std::vector<int32_t>> TransformerModel::generate_qwen4_mtp(
             ++n_accept;
         }
         stats_.mtp_accepted_tokens += n_accept;
-        if (used_suffix) { suf_acc += n_accept; const float r = k_draft > 0u ? (static_cast<float>(n_accept) / static_cast<float>(k_draft)) : 0.0f; suf_acc_ema = 0.75f * suf_acc_ema + 0.25f * r; }
+        if (used_suffix) {
+            suf_acc += n_accept;
+            const float r = k_draft > 0u ? (static_cast<float>(n_accept) / static_cast<float>(k_draft)) : 0.0f;
+            suf_acc_ema = 0.75f * suf_acc_ema + 0.25f * r;
+        } else if (enable_adaptive_k) {
+            ++mtp_non_suf_steps;
+            p0_ema = 0.80f * p0_ema + 0.20f * ((n_accept >= 1u) ? 1.0f : 0.0f);
+            if (k_draft >= 2u) {
+                p01_ema = 0.80f * p01_ema + 0.20f * ((n_accept >= 2u) ? 1.0f : 0.0f);
+            } else {
+                ++mtp_k1_streak;
+            }
+            if (mtp_non_suf_steps >= 4u) {
+                const float gain_ratio = p01_ema / (1.0f + p0_ema);
+                if (mtp_k_cur == 2u && gain_ratio < 0.24f) {
+                    mtp_k_cur = 1u;
+                    mtp_k1_streak = 0u;
+                } else if (mtp_k_cur == 1u && gain_ratio > 0.28f) {
+                    mtp_k_cur = 2u;
+                    mtp_k1_streak = 0u;
+                }
+            }
+        }
 
         // 5. Emit all accepted tokens + 1 bonus/corrected token!
         bool hit_eos = false;

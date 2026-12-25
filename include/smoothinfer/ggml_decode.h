@@ -865,12 +865,10 @@ RAD_GG_HD float rad_ggml_dot32_q8_1(const uint8_t* row, int unit, const RadGgmlQ
             const uint16_t qp = rad_ggml_ld_u16(qs + 2 * l);
             const uint32_t g1 = rad_ggml_iq3xxs_grid[qp & 0xFFu];
             const uint32_t g2 = rad_ggml_iq3xxs_grid[qp >> 8];
-            const uint32_t m1 = ((sgn & 1u) ? 0x000000FFu : 0u) | ((sgn & 2u) ? 0x0000FF00u : 0u) |
-                                ((sgn & 4u) ? 0x00FF0000u : 0u) | ((sgn & 8u) ? 0xFF000000u : 0u);
-            const uint32_t m2 = ((sgn & 16u) ? 0x000000FFu : 0u) | ((sgn & 32u) ? 0x0000FF00u : 0u) |
-                                ((sgn & 64u) ? 0x00FF0000u : 0u) | ((sgn & 128u) ? 0xFF000000u : 0u);
-            const int32_t w1 = (int32_t)((g1 ^ m1) + (m1 & 0x01010101u));
-            const int32_t w2 = (int32_t)((g2 ^ m2) + (m2 & 0x01010101u));
+            const uint32_t b1 = ((sgn & 0xFu) * 0x00204081u) & 0x01010101u;
+            const uint32_t b2 = ((sgn >> 4)   * 0x00204081u) & 0x01010101u;
+            const int32_t w1 = (int32_t)((g1 ^ (b1 * 0xFFu)) + b1);
+            const int32_t w2 = (int32_t)((g2 ^ (b2 * 0xFFu)) + b2);
             acc = rad_ggml_sdot4(w1, x.q[2 * l + 0], acc);
             acc = rad_ggml_sdot4(w2, x.q[2 * l + 1], acc);
         }
