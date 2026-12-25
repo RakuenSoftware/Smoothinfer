@@ -2911,9 +2911,9 @@ public:
             if (p.tokens >= 2u && p.tokens <= 6u && (p.hidden_dim & 31u) == 0u) {
                 RadGgmlQ8_1* x_q8_out = n_q8; // q8_act_ already sized for hc_count*hidden_dim >= hidden_dim and k_hc_down finished!
                 hipLaunchKernelGGL(si::gpu::k_hc_up_mix_q8_0_msmall_hc4_lr256_fast,
-                                   dim3(p.tokens, p.hidden_dim >> 5u), dim3(256u), 0, stream_->handle(),
+                                   dim3((p.tokens + 1u) >> 1u, p.hidden_dim >> 5u), dim3(256u), 0, stream_->handle(),
                                    lo_ptr, n_ptr, static_cast<const uint8_t*>(w_up.native_handle()),
-                                   static_cast<float*>(x_out.native_handle()), x_q8_out, p.hidden_dim);
+                                   static_cast<float*>(x_out.native_handle()), x_q8_out, p.tokens, p.hidden_dim);
                 last_preq_a_    = x_out.native_handle();
                 last_preq_m_    = p.tokens;
                 last_preq_k_    = p.hidden_dim;
@@ -3585,10 +3585,23 @@ public:
                     }
                     st = check_launch();
                     if (!st) return st;
-                    hipLaunchKernelGGL(si::gpu::k_shexp_down_add_q8_0_msmall,
-                                       dim3((p.H + 7u) / 8u), dim3(256u), 0, stream_->handle(),
-                                       sa_ptr, sc_ptr, static_cast<const uint8_t*>(shexp_down->native_handle()),
-                                       static_cast<float*>(out.native_handle()), p.M, p.H, p.shexp_ff, dn_rb);
+                    if (p.M >= 2u && p.M <= 6u && p.shexp_ff == 256u) {
+                        auto launch_shdn = [&]<uint32_t MF>() {
+                            si::gpu::k_shexp_down_add_q8_0_msmall_sff256<MF><<<dim3((p.H + 15u) / 16u), dim3(256u), 0, stream_->handle()>>>(
+                                sa_ptr, sc_ptr, static_cast<const uint8_t*>(shexp_down->native_handle()),
+                                static_cast<float*>(out.native_handle()), p.H, dn_rb);
+                        };
+                        if (p.M == 2u) launch_shdn.template operator()<2u>();
+                        else if (p.M == 3u) launch_shdn.template operator()<3u>();
+                        else if (p.M == 4u) launch_shdn.template operator()<4u>();
+                        else if (p.M == 5u) launch_shdn.template operator()<5u>();
+                        else launch_shdn.template operator()<6u>();
+                    } else {
+                        hipLaunchKernelGGL(si::gpu::k_shexp_down_add_q8_0_msmall,
+                                           dim3((p.H + 7u) / 8u), dim3(256u), 0, stream_->handle(),
+                                           sa_ptr, sc_ptr, static_cast<const uint8_t*>(shexp_down->native_handle()),
+                                           static_cast<float*>(out.native_handle()), p.M, p.H, p.shexp_ff, dn_rb);
+                    }
                 } else {
                     hipLaunchKernelGGL(si::gpu::k_shexp_gu_silu_sg_q8_0_m1,
                                        dim3(((p.shexp_ff + 1u) / 2u) + 1u, p.M), dim3(64u), 0, stream_->handle(),

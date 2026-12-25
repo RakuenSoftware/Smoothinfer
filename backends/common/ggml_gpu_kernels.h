@@ -6100,8 +6100,6 @@ inline bool launch_ggml_gemm(DType dt, StreamT stream, GpuMmaKind mma_kind,
                         k_gemv_q8_0_msmall_1row<MF><<<N, 128u, 0, stream>>>(q8_scratch, B, C, N, K, rb, alpha, beta);
                     } else if (N <= 3072u && K >= 2048u) {
                         k_gemv_q8_0_msmall_sk2<MF><<<(N + 1u) / 2u, 128u, 0, stream>>>(q8_scratch, B, C, N, K, rb, alpha, beta);
-                    } else if (N >= 5120u) {
-                        k_gemv_q8_0_msmall_fast<MF, true><<<(N + 7u) / 8u, 128u, 0, stream>>>(q8_scratch, B, C, N, K, rb, alpha, beta);
                     } else {
                         k_gemv_q8_0_msmall_fast<MF, false><<<(N + 3u) / 4u, 128u, 0, stream>>>(q8_scratch, B, C, N, K, rb, alpha, beta);
                     }

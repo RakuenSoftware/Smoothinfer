@@ -1228,6 +1228,17 @@ void vec_dot_mxfp4_q8_1_x4_avxvnni(const BlockQ8_1* a,
 }
 #endif
 
+static const std::array<float, 256>& e8m0_half_lut() noexcept {
+    static const std::array<float, 256> kLut = []() {
+        std::array<float, 256> t{};
+        for (uint32_t e = 0u; e < 256u; ++e) {
+            t[e] = e8m0_to_f32_half(static_cast<uint8_t>(e));
+        }
+        return t;
+    }();
+    return kLut;
+}
+
 __attribute__((target("avx2,fma")))
 void vec_dot_mxfp4_q8_1_x4_avx2(const BlockQ8_1* a,
                                 const uint16_t* active_blks, uint32_t n_iter,
@@ -1238,6 +1249,7 @@ void vec_dot_mxfp4_q8_1_x4_avx2(const BlockQ8_1* a,
     const auto* b1 = static_cast<const BlockMXFP4*>(r1);
     const auto* b2 = static_cast<const BlockMXFP4*>(r2);
     const auto* b3 = static_cast<const BlockMXFP4*>(r3);
+    const float* e_lut = e8m0_half_lut().data();
     const __m128i lut_u8 = _mm_setr_epi8(12, 13, 14, 15, 16, 18, 20, 24, 12, 11, 10, 9, 8, 6, 4, 0);
     const __m128i m_lo = _mm_set1_epi8(0x0F);
     const __m256i ones16 = _mm256_set1_epi16(1);
@@ -1264,13 +1276,19 @@ void vec_dot_mxfp4_q8_1_x4_avx2(const BlockQ8_1* a,
         SI_MXFP4_DP_ROW_AVX2(s3, b3[b]);
 #undef SI_MXFP4_DP_ROW_AVX2
 
-        const __m128i h01 = _mm_hadd_epi32(s0, s1);
-        const __m128i h23 = _mm_hadd_epi32(s2, s3);
-        const __m128i dots = _mm_sub_epi32(_mm_hadd_epi32(h01, h23),
-                                           _mm_set1_epi32(12 * (a[b].sum_q0 + a[b].sum_q1)));
+        // Fast 4x4 transpose-add (avoids 3x microcoded _mm_hadd_epi32 on AMD Zen 2) + 1KB L1-hot E8M0 LUT!
+        const __m128i t0    = _mm_unpacklo_epi32(s0, s1);
+        const __m128i t1    = _mm_unpackhi_epi32(s0, s1);
+        const __m128i t2    = _mm_unpacklo_epi32(s2, s3);
+        const __m128i t3    = _mm_unpackhi_epi32(s2, s3);
+        const __m128i sum01 = _mm_add_epi32(t0, t1);
+        const __m128i sum23 = _mm_add_epi32(t2, t3);
+        const __m128i lo64  = _mm_unpacklo_epi64(sum01, sum23);
+        const __m128i hi64  = _mm_unpackhi_epi64(sum01, sum23);
+        const __m128i dots  = _mm_sub_epi32(_mm_add_epi32(lo64, hi64),
+                                            _mm_set1_epi32(12 * (a[b].sum_q0 + a[b].sum_q1)));
         const __m128 scales = _mm_mul_ps(
-            _mm_set_ps(e8m0_to_f32_half(b3[b].e), e8m0_to_f32_half(b2[b].e),
-                       e8m0_to_f32_half(b1[b].e), e8m0_to_f32_half(b0[b].e)),
+            _mm_set_ps(e_lut[b3[b].e], e_lut[b2[b].e], e_lut[b1[b].e], e_lut[b0[b].e]),
             _mm_set1_ps(da));
         acc = _mm_fmadd_ps(scales, _mm_cvtepi32_ps(dots), acc);
     }

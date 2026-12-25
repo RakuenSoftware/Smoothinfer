@@ -1577,6 +1577,54 @@ static void tp2_wc_copy(void* dst, const void* src, std::size_t bytes) noexcept 
     std::memcpy(dst, src, bytes);
 }
 
+#if defined(__x86_64__) || defined(_M_X64)
+__attribute__((target("avx2,fma")))
+static void tp2_quantize_relu32_avx2(const float* src, BlockQ8_1& dst) noexcept {
+    const __m256 f0 = _mm256_loadu_ps(src + 0);
+    const __m256 f1 = _mm256_loadu_ps(src + 8);
+    const __m256 f2 = _mm256_loadu_ps(src + 16);
+    const __m256 f3 = _mm256_loadu_ps(src + 24);
+    __m256 mx = _mm256_max_ps(_mm256_max_ps(f0, f1), _mm256_max_ps(f2, f3));
+    __m128 m4 = _mm_max_ps(_mm256_castps256_ps128(mx), _mm256_extractf128_ps(mx, 1));
+    m4 = _mm_max_ps(m4, _mm_movehl_ps(m4, m4));
+    m4 = _mm_max_ss(m4, _mm_shuffle_ps(m4, m4, 1));
+    const float amax = _mm_cvtss_f32(m4);
+    if (amax <= 0.0f) {
+        dst.d = 0.0f; dst.sum_q0 = 0; dst.sum_q1 = 0; dst.s = 0.0f;
+        return;
+    }
+    const float d = amax * (1.0f / 127.0f);
+    const __m256 v_inv  = _mm256_set1_ps(127.0f / amax);
+    const __m256 v_half = _mm256_set1_ps(0.5f);
+    const __m256i v_127 = _mm256_set1_epi32(127);
+    const __m256i i0 = _mm256_min_epi32(_mm256_cvttps_epi32(_mm256_fmadd_ps(f0, v_inv, v_half)), v_127);
+    const __m256i i1 = _mm256_min_epi32(_mm256_cvttps_epi32(_mm256_fmadd_ps(f1, v_inv, v_half)), v_127);
+    const __m256i i2 = _mm256_min_epi32(_mm256_cvttps_epi32(_mm256_fmadd_ps(f2, v_inv, v_half)), v_127);
+    const __m256i i3 = _mm256_min_epi32(_mm256_cvttps_epi32(_mm256_fmadd_ps(f3, v_inv, v_half)), v_127);
+
+    const __m256i sum01 = _mm256_add_epi32(i0, i1);
+    __m128i s0 = _mm_add_epi32(_mm256_castsi256_si128(sum01), _mm256_extracti128_si256(sum01, 1));
+    s0 = _mm_add_epi32(s0, _mm_shuffle_epi32(s0, _MM_SHUFFLE(1, 0, 3, 2)));
+    s0 = _mm_add_epi32(s0, _mm_shuffle_epi32(s0, _MM_SHUFFLE(2, 3, 0, 1)));
+    const int32_t s0_v = _mm_cvtsi128_si32(s0);
+
+    const __m256i sum23 = _mm256_add_epi32(i2, i3);
+    __m128i s1 = _mm_add_epi32(_mm256_castsi256_si128(sum23), _mm256_extracti128_si256(sum23, 1));
+    s1 = _mm_add_epi32(s1, _mm_shuffle_epi32(s1, _MM_SHUFFLE(1, 0, 3, 2)));
+    s1 = _mm_add_epi32(s1, _mm_shuffle_epi32(s1, _MM_SHUFFLE(2, 3, 0, 1)));
+    const int32_t s1_v = _mm_cvtsi128_si32(s1);
+
+    const __m128i p0 = _mm_packs_epi32(_mm256_castsi256_si128(i0), _mm256_extracti128_si256(i0, 1));
+    const __m128i p1 = _mm_packs_epi32(_mm256_castsi256_si128(i1), _mm256_extracti128_si256(i1, 1));
+    const __m128i p2 = _mm_packs_epi32(_mm256_castsi256_si128(i2), _mm256_extracti128_si256(i2, 1));
+    const __m128i p3 = _mm_packs_epi32(_mm256_castsi256_si128(i3), _mm256_extracti128_si256(i3, 1));
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(dst.qs + 0),  _mm_packs_epi16(p0, p1));
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(dst.qs + 16), _mm_packs_epi16(p2, p3));
+    dst.d = d; dst.sum_q0 = s0_v; dst.sum_q1 = s1_v;
+    dst.s = d * static_cast<float>(s0_v + s1_v);
+}
+#endif
+
 void TransformerModel::cputail_stop_worker() {
     cputail_finish_async_promote_tp2();
     tp2_moe_ram_pool().set_active_spin(false);
@@ -1605,7 +1653,14 @@ void TransformerModel::cputail_begin_step(uint32_t /*seq_q*/) {
             auto* slots = static_cast<CpuTailLayerSlot*>(cputail_ring_buf_->host_ptr());
             auto& pool  = tp2_moe_ram_pool();
 
-            auto quantize_32 = [](const float* src, BlockQ8_1& dst) noexcept {
+#if defined(__x86_64__) || defined(_M_X64)
+            const bool has_avx2_fma = (__builtin_cpu_init(),
+                                       __builtin_cpu_supports("avx2") != 0 && __builtin_cpu_supports("fma") != 0);
+#endif
+            auto quantize_32 = [&](const float* src, BlockQ8_1& dst) noexcept {
+#if defined(__x86_64__) || defined(_M_X64)
+                if (has_avx2_fma) { tp2_quantize_relu32_avx2(src, dst); return; }
+#endif
                 float amax = 0.0f;
                 for (int i = 0; i < 32; ++i) if (src[i] > amax) amax = src[i];
                 if (amax <= 0.0f) {
@@ -1674,18 +1729,6 @@ void TransformerModel::cputail_begin_step(uint32_t /*seq_q*/) {
                     const std::size_t up_rb = lw0.host_moe_up_exps.row_bytes;
                     const std::size_t dn_rb = lw0.host_moe_down_exps.row_bytes;
 
-                    alignas(32) float lat_in_local[8u * 1024u];
-                    alignas(32) float lat_out_local[8u * 1024u];
-                    const std::size_t lat_bytes = static_cast<std::size_t>(seq_q) * lat_dim * sizeof(float);
-                    tp2_wc_copy(lat_in_local, slot.lat_in, lat_bytes);
-                    for (uint32_t t = 0u; t < seq_q; ++t) {
-                        quantize_row_q8_1(lat_in_local + static_cast<std::size_t>(t) * lat_dim,
-                                          lat_q8.data() + static_cast<std::size_t>(t) * nb_lat, lat_dim);
-                    }
-                    const BlockQ8_1* lat_q8_ptr = lat_q8.data();
-                    float* out_ptr = lat_out_local;
-                    std::memset(out_ptr, 0, lat_bytes);
-
                     const uint32_t cap_miss = std::min<uint32_t>(n_miss, 64u);
                     alignas(32) uint32_t m_tok[64];
                     alignas(32) uint32_t m_eid[64];
@@ -1693,6 +1736,27 @@ void TransformerModel::cputail_begin_step(uint32_t /*seq_q*/) {
                     tp2_wc_copy(m_tok, slot.miss_tok, cap_miss * sizeof(uint32_t));
                     tp2_wc_copy(m_eid, slot.miss_eid, cap_miss * sizeof(uint32_t));
                     tp2_wc_copy(m_w,   slot.miss_w,   cap_miss * sizeof(float));
+
+                    uint32_t tok_mask = slot.miss_tok_mask;
+                    if (tok_mask == 0u) {
+                        for (uint32_t i = 0u; i < cap_miss; ++i) {
+                            if (m_tok[i] < seq_q) tok_mask |= (1u << m_tok[i]);
+                        }
+                    }
+
+                    alignas(32) float lat_in_local[8u * 1024u];
+                    alignas(32) float lat_out_local[8u * 1024u];
+                    const std::size_t tok_bytes = static_cast<std::size_t>(lat_dim) * sizeof(float);
+                    for (uint32_t t = 0u; t < seq_q; ++t) {
+                        if (((tok_mask >> t) & 1u) == 0u) continue;
+                        const std::size_t off = static_cast<std::size_t>(t) * lat_dim;
+                        tp2_wc_copy(lat_in_local + off, slot.lat_in + off, tok_bytes);
+                        quantize_row_q8_1(lat_in_local + off,
+                                          lat_q8.data() + static_cast<std::size_t>(t) * nb_lat, lat_dim);
+                        std::memset(lat_out_local + off, 0, tok_bytes);
+                    }
+                    const BlockQ8_1* lat_q8_ptr = lat_q8.data();
+                    float* out_ptr = lat_out_local;
 
                     for (uint32_t eid : active_eids) by_exp[eid].clear();
                     active_eids.clear();
@@ -1717,7 +1781,18 @@ void TransformerModel::cputail_begin_step(uint32_t /*seq_q*/) {
                     const uint8_t* const* exp_up_arr = exp_up_ptr.data();
                     const uint8_t* const* exp_dn_arr = exp_dn_ptr.data();
 
-                    pool.parallel_for_static(n_ae * nb_ff, [&](std::size_t b, std::size_t e) {
+                    // Fused single-dispatch UP + active-block scan + DOWN (eliminates 1 full ThreadPool wake/join per layer!)
+                    const std::size_t n_thr = pool.num_threads();
+                    const std::size_t up_total = n_ae * nb_ff;
+                    const std::size_t lat_groups = lat_dim >> 2u;
+                    uint16_t* ab_mut = active_blks.data();
+                    uint32_t* ac_mut = active_cnt.data();
+                    alignas(64) std::atomic<uint32_t> up_done{0u};
+                    alignas(64) std::atomic<uint32_t> scan_done{0u};
+                    pool.parallel_for_static(n_thr, [&](std::size_t t_beg, std::size_t /*t_end*/) {
+                        const std::size_t tid = t_beg;
+                        const std::size_t b = (up_total * tid) / n_thr;
+                        const std::size_t e = (up_total * (tid + 1u)) / n_thr;
                         float tmp32[8 * 32];
                         for (std::size_t task = b; task < e; ++task) {
                             const uint32_t eid = active_eids_ptr[task / nb_ff];
@@ -1741,30 +1816,44 @@ void TransformerModel::cputail_begin_step(uint32_t /*seq_q*/) {
                                             act_q8_ptr[static_cast<std::size_t>(batch[bi].act_slot) * nb_ff + blk]);
                             }
                         }
-                    });
 
-                    for (uint32_t s = 0u; s < total_pairs; ++s) {
-                        const BlockQ8_1* aq = act_q8_ptr + static_cast<std::size_t>(s) * nb_ff;
-                        uint16_t* dst = active_blks.data() + static_cast<std::size_t>(s) * nb_ff;
-                        uint32_t cnt = 0u;
-                        for (uint32_t blk = 0u; blk < nb_ff; ++blk) {
-                            if (aq[blk].d != 0.0f) dst[cnt++] = static_cast<uint16_t>(blk);
+                        auto build_active = [&]() {
+                            for (uint32_t s = 0u; s < total_pairs; ++s) {
+                                const BlockQ8_1* aq = act_q8_ptr + static_cast<std::size_t>(s) * nb_ff;
+                                uint16_t* dst = ab_mut + static_cast<std::size_t>(s) * nb_ff;
+                                uint32_t cnt = 0u;
+                                for (uint32_t blk = 0u; blk < nb_ff; ++blk) {
+                                    if (aq[blk].d != 0.0f) dst[cnt++] = static_cast<uint16_t>(blk);
+                                }
+                                ac_mut[s] = cnt;
+                            }
+                        };
+                        if (n_thr > 1u) {
+                            if (up_done.fetch_add(1u, std::memory_order_acq_rel) + 1u == static_cast<uint32_t>(n_thr)) {
+                                build_active();
+                                scan_done.store(1u, std::memory_order_release);
+                            } else {
+                                while (scan_done.load(std::memory_order_acquire) == 0u) {
+#if defined(__x86_64__) || defined(__i386__)
+                                    __builtin_ia32_pause();
+#endif
+                                }
+                            }
+                        } else {
+                            build_active();
                         }
-                        active_cnt[s] = cnt;
-                    }
-                    const uint16_t* ab_ptr = active_blks.data();
-                    const uint32_t* ac_ptr = active_cnt.data();
-                    const uint32_t lat_groups = lat_dim >> 2u;
-                    pool.parallel_for_static(lat_groups, [&](std::size_t bg, std::size_t eg) {
+
+                        const std::size_t bg = (lat_groups * tid) / n_thr;
+                        const std::size_t eg = (lat_groups * (tid + 1u)) / n_thr;
                         for (std::size_t ai = 0; ai < n_ae; ++ai) {
                             const uint32_t eid = active_eids_ptr[ai];
                             const auto& batch = by_exp_ptr[eid];
                             const uint8_t* exp_dn = exp_dn_arr[eid];
                             for (const auto& ts : batch) {
-                                const uint32_t n_act = ac_ptr[ts.act_slot];
+                                const uint32_t n_act = ac_mut[ts.act_slot];
                                 if (n_act == 0u) continue;
                                 const BlockQ8_1* aq = act_q8_ptr + static_cast<std::size_t>(ts.act_slot) * nb_ff;
-                                const uint16_t* ab  = ab_ptr + static_cast<std::size_t>(ts.act_slot) * nb_ff;
+                                const uint16_t* ab  = ab_mut + static_cast<std::size_t>(ts.act_slot) * nb_ff;
                                 float* tok_out = out_ptr + static_cast<std::size_t>(ts.tok) * lat_dim;
                                 const float tw = ts.w;
                                 for (std::size_t g = bg; g < eg; ++g) {
@@ -1780,7 +1869,11 @@ void TransformerModel::cputail_begin_step(uint32_t /*seq_q*/) {
                         }
                     });
 
-                    std::memcpy(slot.lat_out, lat_out_local, lat_bytes);
+                    for (uint32_t t = 0u; t < seq_q; ++t) {
+                        if (((tok_mask >> t) & 1u) == 0u) continue;
+                        const std::size_t off = static_cast<std::size_t>(t) * lat_dim;
+                        std::memcpy(slot.lat_out + off, lat_out_local + off, tok_bytes);
+                    }
                     __atomic_store_n(&slot.done_seq, want_seq, __ATOMIC_RELEASE);
                     cputail_total_misses_ += n_miss;
                 }

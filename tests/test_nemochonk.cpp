@@ -797,11 +797,63 @@ static void test_filtered_candidate_sampler_exact_parity() {
     std::printf("[PASS] Filtered-candidate two-shard GPU sampler exact bit-for-bit parity\n");
 }
 
+static void test_mxfp4_q8_1_x4_transpose_lut_parity() {
+    using namespace si;
+    // Regression test for Wave 13 AVX2 4x4 transpose-add + 1KB E8M0 LUT in vec_dot_mxfp4_q8_1_x4/sparse_x4.
+    constexpr uint32_t kBlocks = 64u;
+    constexpr uint32_t K = kBlocks * 32u;
+    std::vector<float> act(K);
+    std::vector<BlockQ8_1> q8(kBlocks);
+    std::mt19937 rng(20261225u);
+    std::uniform_real_distribution<float> dist(-2.5f, 2.5f);
+    for (uint32_t i = 0; i < K; ++i) act[i] = dist(rng);
+    // Zero out a few blocks to exercise sparse skipping too.
+    for (uint32_t i = 3 * 32u; i < 4 * 32u; ++i) act[i] = 0.0f;
+    for (uint32_t i = 19 * 32u; i < 20 * 32u; ++i) act[i] = 0.0f;
+    quantize_row_q8_1(act.data(), q8.data(), K);
+
+    std::vector<BlockMXFP4> rows[4];
+    for (int r = 0; r < 4; ++r) {
+        rows[r].resize(kBlocks);
+        for (uint32_t b = 0; b < kBlocks; ++b) {
+            // Cover subnormal e=0,1 and normal e in [115..135]
+            rows[r][b].e = (b < 2u) ? static_cast<uint8_t>(b) : static_cast<uint8_t>(118u + ((b * 7u + r * 3u) % 18u));
+            for (int j = 0; j < 16; ++j) {
+                const uint8_t lo = static_cast<uint8_t>((b + j + r * 5u) & 0x0Fu);
+                const uint8_t hi = static_cast<uint8_t>((b * 3u + j * 5u + r) & 0x0Fu);
+                rows[r][b].qs[j] = static_cast<uint8_t>(lo | (hi << 4));
+            }
+        }
+    }
+
+    float out_x4[4] = {};
+    vec_dot_mxfp4_q8_1_x4(q8.data(), rows[0].data(), rows[1].data(), rows[2].data(), rows[3].data(), K, out_x4);
+    for (int r = 0; r < 4; ++r) {
+        const float ref = vec_dot_mxfp4_q8_1(q8.data(), rows[r].data(), K);
+        CHECK(std::fabs(out_x4[r] - ref) <= 1e-4f * std::max(1.0f, std::fabs(ref)),
+              "vec_dot_mxfp4_q8_1_x4 must match scalar vec_dot_mxfp4_q8_1");
+    }
+
+    std::vector<uint16_t> active;
+    for (uint32_t b = 0; b < kBlocks; ++b) {
+        if (q8[b].d != 0.0f) active.push_back(static_cast<uint16_t>(b));
+    }
+    float out_sp[4] = {};
+    vec_dot_mxfp4_q8_1_sparse_x4(q8.data(), active.data(), static_cast<uint32_t>(active.size()),
+                                 rows[0].data(), rows[1].data(), rows[2].data(), rows[3].data(), out_sp);
+    for (int r = 0; r < 4; ++r) {
+        CHECK(std::fabs(out_sp[r] - out_x4[r]) <= 1e-5f * std::max(1.0f, std::fabs(out_x4[r])),
+              "vec_dot_mxfp4_q8_1_sparse_x4 must match dense x4 exactly");
+    }
+    std::printf("[PASS] MXFP4 Q8_1 x4/sparse_x4 AVX2 transpose-add + E8M0 LUT parity\n");
+}
+
 int main() {
     test_ggml_mxfp4_layout_and_simd();
     test_thread_pool_active_spin_dekker();
     test_exact_speculative_rejection_sampling();
     test_filtered_candidate_sampler_exact_parity();
+    test_mxfp4_q8_1_x4_transpose_lut_parity();
     test_nemochonk_chat_template_slot2();
     test_gdp_r3_multichunk_parity();
     test_nemochonk_e2e_and_parity();

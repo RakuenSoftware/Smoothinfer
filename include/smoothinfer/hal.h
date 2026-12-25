@@ -335,6 +335,7 @@ struct alignas(64) CpuTailLayerSlot {
     uint32_t done_seq;
     uint32_t seq_q;
     uint32_t n_miss;
+    uint32_t miss_tok_mask;
     uint32_t miss_tok[64];
     uint32_t miss_eid[64];
     float    miss_w[64];
