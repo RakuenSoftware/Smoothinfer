@@ -55,6 +55,7 @@ uint64_t dtype_to_quant_bit(DType dt) noexcept {
         case DType::IQ1_S:    return QuantBit::IQ1_S;
         case DType::IQ1_M:    return QuantBit::IQ1_M;
         case DType::MXFP4:    return QuantBit::MXFP4;
+        case DType::NVFP4:    return QuantBit::NVFP4;
         default:              return QuantBit::None;
     }
 }
@@ -815,7 +816,7 @@ StatusOr<std::unique_ptr<TransformerModel>> TransformerModel::load(
             // WB-cached host tail copy of ffn_up[rows/2..rows) for concurrent NPU/CPU N-split (~450 MB on 8B).
             if ((lp.co_prefill_device != nullptr || npu_dev != nullptr) && !dst.npu_buf && wt->shape.size() >= 2 && wt->data) {
                 const bool is_up = (wt->name.find("ffn_up") != std::string::npos || wt->name.find("up_proj") != std::string::npos);
-                const bool up_ldc_ok = (wt->dtype == DType::Q8_0 || wt->dtype == DType::Q4_K || wt->dtype == DType::Q6_K);
+                const bool up_ldc_ok = (wt->dtype == DType::Q8_0 || wt->dtype == DType::Q4_K || wt->dtype == DType::Q6_K || wt->dtype == DType::NVFP4);
                 if (is_up && up_ldc_ok) {
                     const uint32_t rows = static_cast<uint32_t>(wt->shape[0]);
                     const uint32_t cols = static_cast<uint32_t>(wt->shape[1]);
@@ -4851,7 +4852,8 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
                     const bool has_up_tail = (row_host_ptr(lw.ffn_up, FF / 2u, up_rb) != nullptr);
                     const bool up_ldc_ok = (lw.ffn_up.dtype == DType::Q8_0 ||
                                             lw.ffn_up.dtype == DType::Q4_K ||
-                                            lw.ffn_up.dtype == DType::Q6_K);
+                                            lw.ffn_up.dtype == DType::Q6_K ||
+                                            lw.ffn_up.dtype == DType::NVFP4);
                     const bool ffn_coh = fdev_is_igpu && up_ldc_ok &&
                                          seq_q >= 128u && FF >= 4096u && H >= 1024u && ((H & 255u) == 0u) && ((FF & 63u) == 0u) &&
                                          !active_lora_ && ffn_norm_out->host_ptr() && (*up_buf_or)->host_ptr() && has_up_tail;

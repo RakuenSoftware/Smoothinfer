@@ -1,0 +1,70 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer BufA  { vec4 A4[]; };
+layout(set = 0, binding = 1) readonly buffer BufWg { uint Wg[]; };
+layout(set = 0, binding = 2) readonly buffer BufWu { uint Wu[]; };
+layout(set = 0, binding = 3) writeonly buffer BufOut { float Out[]; };
+
+layout(push_constant) uniform Push {
+    uint N;
+    uint K;
+    uint use_gelu;
+} pc;
+
+float fp8_e4m3_pos_to_f32(uint u) {
+    uint v = u & 0x7Fu;
+    uint e = (v >> 3u) & 0x0Fu;
+    uint m = v & 0x07u;
+    if (e == 0u) return float(m) * (1.0 / 512.0);
+    return uintBitsToFloat(((e + 120u) << 23u) | (m << 20u));
+}
+
+float e2m1_x2(uint nib) {
+    float mag2 = float((0xC8643210u >> ((nib & 7u) << 2u)) & 0xFu);
+    return ((nib & 8u) != 0u) ? -mag2 : mag2;
+}
+
+float dot8_x2(vec4 x0, vec4 x1, uint w) {
+    return fma(x0.x, e2m1_x2( w         & 0x0Fu),
+           fma(x0.y, e2m1_x2((w >>  4u) & 0x0Fu),
+           fma(x0.z, e2m1_x2((w >>  8u) & 0x0Fu),
+           fma(x0.w, e2m1_x2((w >> 12u) & 0x0Fu),
+           fma(x1.x, e2m1_x2((w >> 16u) & 0x0Fu),
+           fma(x1.y, e2m1_x2((w >> 20u) & 0x0Fu),
+           fma(x1.z, e2m1_x2((w >> 24u) & 0x0Fu),
+               x1.w * e2m1_x2((w >> 28u) & 0x0Fu))))))));
+}
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint ly   = gl_LocalInvocationID.y;
+    uint col  = gl_WorkGroupID.x * 4u + ly;
+    if (col >= pc.N) return;
+
+    uint nb64      = pc.K >> 6u;
+    uint row_words = nb64 * 10u;
+    uint base      = col * row_words;
+    uint sb        = lane & 3u;
+
+    float ag = 0.0, au = 0.0;
+    for (uint blk = lane >> 2u; blk < nb64; blk += 8u) {
+        uint bw = base + blk * 10u;
+        uint ab = (blk << 4u) + (sb << 2u);
+        vec4 x0 = A4[ab + 0u], x1 = A4[ab + 1u], x2 = A4[ab + 2u], x3 = A4[ab + 3u];
+        float scg = 0.5 * uintBitsToFloat(Wg[bw + 0u]) * fp8_e4m3_pos_to_f32((Wg[bw + 1u] >> (sb * 8u)) & 0xFFu);
+        float scu = 0.5 * uintBitsToFloat(Wu[bw + 0u]) * fp8_e4m3_pos_to_f32((Wu[bw + 1u] >> (sb * 8u)) & 0xFFu);
+        ag = fma(dot8_x2(x0, x1, Wg[bw + 2u + (sb << 1u)]) + dot8_x2(x2, x3, Wg[bw + 3u + (sb << 1u)]), scg, ag);
+        au = fma(dot8_x2(x0, x1, Wu[bw + 2u + (sb << 1u)]) + dot8_x2(x2, x3, Wu[bw + 3u + (sb << 1u)]), scu, au);
+    }
+    float g = subgroupAdd(ag);
+    float u = subgroupAdd(au);
+    if (lane == 0u) {
+        float act_g = (pc.use_gelu != 0u)
+            ? (0.5 * g * (1.0 + tanh(0.7978845608 * (g + 0.044715 * g * g * g))))
+            : (g / (1.0 + exp(-g)));
+        Out[col] = act_g * u;
+    }
+}

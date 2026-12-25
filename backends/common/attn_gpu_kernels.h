@@ -2238,6 +2238,29 @@ k_attention_prefill_wmma(const float* __restrict__ Q, const uint32_t* __restrict
                     static_cast<float>(static_cast<int8_t>((pk >> 16u) & 0xFFu)) * sc,
                     static_cast<float>(static_cast<int8_t>((pk >> 24u) & 0xFFu)) * sc);
             }
+        } else if (kv_dtype == 5u) {
+            constexpr uint32_t kWordsPerRow = HD >> 3u;
+            constexpr uint32_t kScW = (((HD + 15u) >> 4u) + 3u) >> 2u;
+            const uint32_t total_w = tile_n * kWordsPerRow;
+            for (uint32_t idx = tid; idx < total_w; idx += 128u) {
+                const uint32_t kt = idx / kWordsPerRow;
+                const uint32_t w  = idx % kWordsPerRow;
+                const uint32_t kv_base_w = ((t0 + kt) * n_kv_heads + kv_h) * h_words;
+                const float head_sc = __uint_as_float(K[kv_base_w]);
+                const uint32_t blk  = w >> 1u;
+                const uint32_t fp8  = (K[kv_base_w + 1u + (blk >> 2u)] >> ((blk & 3u) * 8u)) & 0xFFu;
+                const float eff_sc  = head_sc * kv_fp8_e4m3_pos_to_f32(fp8);
+                const uint32_t pk   = K[kv_base_w + 1u + kScW + w];
+                const uint32_t d0   = w << 3u;
+                *reinterpret_cast<uint32_t*>(&s_kv.k[kt][d0 + 0u]) = pack_f16_pair(
+                    kv_fp4_e2m1_to_f32(pk & 0x0Fu) * eff_sc, kv_fp4_e2m1_to_f32((pk >> 4u) & 0x0Fu) * eff_sc);
+                *reinterpret_cast<uint32_t*>(&s_kv.k[kt][d0 + 2u]) = pack_f16_pair(
+                    kv_fp4_e2m1_to_f32((pk >> 8u) & 0x0Fu) * eff_sc, kv_fp4_e2m1_to_f32((pk >> 12u) & 0x0Fu) * eff_sc);
+                *reinterpret_cast<uint32_t*>(&s_kv.k[kt][d0 + 4u]) = pack_f16_pair(
+                    kv_fp4_e2m1_to_f32((pk >> 16u) & 0x0Fu) * eff_sc, kv_fp4_e2m1_to_f32((pk >> 20u) & 0x0Fu) * eff_sc);
+                *reinterpret_cast<uint32_t*>(&s_kv.k[kt][d0 + 6u]) = pack_f16_pair(
+                    kv_fp4_e2m1_to_f32((pk >> 24u) & 0x0Fu) * eff_sc, kv_fp4_e2m1_to_f32((pk >> 28u) & 0x0Fu) * eff_sc);
+            }
         } else {
             const uint32_t total_e = tile_n * HD;
             for (uint32_t idx = tid; idx < total_e; idx += 128u) {
@@ -2300,6 +2323,25 @@ k_attention_prefill_wmma(const float* __restrict__ Q, const uint32_t* __restrict
                 s_kv.vt[d0 + 1u][kt] = static_cast<__fp16>(static_cast<float>(static_cast<int8_t>((pk >> 8u) & 0xFFu)) * sc);
                 s_kv.vt[d0 + 2u][kt] = static_cast<__fp16>(static_cast<float>(static_cast<int8_t>((pk >> 16u) & 0xFFu)) * sc);
                 s_kv.vt[d0 + 3u][kt] = static_cast<__fp16>(static_cast<float>(static_cast<int8_t>((pk >> 24u) & 0xFFu)) * sc);
+            }
+        } else if (kv_dtype == 5u) {
+            constexpr uint32_t kWordsPerRow = HD >> 3u;
+            constexpr uint32_t kScW = (((HD + 15u) >> 4u) + 3u) >> 2u;
+            const uint32_t total_w = tile_n * kWordsPerRow;
+            for (uint32_t idx = tid; idx < total_w; idx += 128u) {
+                const uint32_t kt = idx / kWordsPerRow;
+                const uint32_t w  = idx % kWordsPerRow;
+                const uint32_t kv_base_w = ((t0 + kt) * n_kv_heads + kv_h) * h_words;
+                const float head_sc = __uint_as_float(V[kv_base_w]);
+                const uint32_t blk  = w >> 1u;
+                const uint32_t fp8  = (V[kv_base_w + 1u + (blk >> 2u)] >> ((blk & 3u) * 8u)) & 0xFFu;
+                const float eff_sc  = head_sc * kv_fp8_e4m3_pos_to_f32(fp8);
+                const uint32_t pk   = V[kv_base_w + 1u + kScW + w];
+                const uint32_t d0   = w << 3u;
+                #pragma unroll
+                for (uint32_t j = 0u; j < 8u; ++j) {
+                    s_kv.vt[d0 + j][kt] = static_cast<__fp16>(kv_fp4_e2m1_to_f32((pk >> (j * 4u)) & 0x0Fu) * eff_sc);
+                }
             }
         } else {
             const uint32_t total_e = tile_n * HD;
