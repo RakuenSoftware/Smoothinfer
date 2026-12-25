@@ -2648,12 +2648,21 @@ public:
                        const Buffer& conv_w, const Buffer* a_log,
                        const Buffer* dt_bias, const Buffer* norm_w,
                        Buffer& conv_state, Buffer& ssm_state,
-                       Buffer& out, const GdnGpuParams& p) override {
+                       Buffer& out, const GdnGpuParams& p,
+                       Buffer* snap_conv = nullptr, Buffer* snap_ssm = nullptr) override {
         if (p.seq_len == 0 || p.n_v_heads == 0 || p.conv_dim == 0) return Status::ok();
         if (p.head_k_dim > 256u || p.head_v_dim > 256u) {
             return Status::unimplemented("cuda op_gdn_step head_dim > 256");
         }
         cudaSetDevice(dev_id_);
+        if (snap_conv) {
+            cudaMemcpyAsync(snap_conv->native_handle(), conv_state.native_handle(),
+                            conv_state.size_bytes(), cudaMemcpyDeviceToDevice, stream_->handle());
+        }
+        if (snap_ssm) {
+            cudaMemcpyAsync(snap_ssm->native_handle(), ssm_state.native_handle(),
+                            ssm_state.size_bytes(), cudaMemcpyDeviceToDevice, stream_->handle());
+        }
         ScopedEv ev_guard(*this, 6, p.seq_len == 1u);
         const uint32_t R_pre = std::max<uint32_t>(1u, p.householder_count);
         const bool want_c16_pre = (p.seq_len >= 16u && p.head_k_dim == 128u &&
@@ -3028,7 +3037,15 @@ public:
                             const Buffer* shexp_up = nullptr,
                             const Buffer* shexp_down = nullptr,
                             const Buffer* shexp_gate_inp = nullptr,
-                            const Buffer* router_bias = nullptr) override {
+                            const Buffer* router_bias = nullptr,
+                            const Buffer* expert_slot_map = nullptr,
+                            const Buffer* host_up_exps = nullptr,
+                            const Buffer* host_down_exps = nullptr,
+                            void* cputail_slot_dev = nullptr,
+                            uint32_t* cputail_dseq = nullptr,
+                            uint32_t* cputail_hits = nullptr) override {
+        (void)expert_slot_map; (void)host_up_exps; (void)host_down_exps;
+        (void)cputail_slot_dev; (void)cputail_dseq; (void)cputail_hits;
         if (p.M == 0 || p.H == 0 || p.FF == 0 || p.num_experts == 0 || p.top_k == 0) return Status::ok();
         ScopedEv ev_guard(*this, 4, p.M == 1u);
         if (!p.preselected_topk && p.num_experts > 512u) {
@@ -3735,13 +3752,21 @@ public:
         return e == cudaSuccess ? Status::ok() : Status::device_error(cuda_err_str(e));
     }
 
-    void invalidate_decode_graph() noexcept override {
+    void invalidate_decode_graph(uint32_t slot = 0xFFFFFFFFu) noexcept override {
         if (capturing_graph_) {
             cudaSetDevice(dev_id_);
             cudaGraph_t g = nullptr;
             (void)cudaStreamEndCapture(stream_->handle(), &g);
             if (g) cudaGraphDestroy(g);
             capturing_graph_ = false;
+        }
+        if (slot < kMaxGraphSlots) {
+            if (decode_graph_exec_[slot]) {
+                cudaSetDevice(dev_id_);
+                (void)cudaGraphExecDestroy(decode_graph_exec_[slot]);
+                decode_graph_exec_[slot] = nullptr;
+            }
+            return;
         }
         for (uint32_t i = 0u; i < kMaxGraphSlots; ++i) {
             if (decode_graph_exec_[i]) {
