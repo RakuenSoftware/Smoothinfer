@@ -84,6 +84,7 @@ void print_usage() {
         << "  --draft-model <path>  Optional draft model for heterogeneous speculative decoding\n"
         << "  --draft-devices <csv> Target device IDs for the draft model (e.g. cpu:0)\n"
         << "  --draft-k <N>         Draft tokens proposed per verify step (default: 4)\n"
+        << "  --mtp <N>             Native Qwen4 blk.40 MTP speculative draft depth (0=off, 1..5)\n"
         << "  --serve               Start OpenAI + Anthropic + Aimee HTTP/SSE inference server\n"
         << "  --host <addr>         HTTP bind address (default: 0.0.0.0)\n"
         << "  --port <port>         HTTP listen port (default: 8080; 0 disables TCP if --unix-socket set)\n"
@@ -364,6 +365,8 @@ int main(int argc, char** argv) {
             draft_devices_csv = argv[++i];
         } else if (arg == "--draft-k" && i + 1 < argc) {
             draft_k = static_cast<uint32_t>(std::stoul(argv[++i]));
+        } else if (arg == "--mtp" && i + 1 < argc) {
+            setenv("SI_MTP_DRAFT", argv[++i], 1);
         } else if (arg == "--allow-cpu-vulkan") {
             config.allow_cpu_vulkan = true;
         } else if (arg == "-v" || arg == "--verbose") {
@@ -883,6 +886,17 @@ int main(int argc, char** argv) {
                   << (stats.moe_gpu_cache_hits * inv) << "%), RAM=" << stats.moe_ram_cache_hits
                   << " (" << (stats.moe_ram_cache_hits * inv) << "%), NVMe=" << stats.moe_nvme_cache_hits
                   << " (" << (stats.moe_nvme_cache_hits * inv) << "%), vram_promos=" << stats.moe_expert_promotions << "]";
+    }
+    if (stats.mtp_drafted_tokens > 0) {
+        const double acc_pct = 100.0 * static_cast<double>(stats.mtp_accepted_tokens) /
+                               static_cast<double>(stats.mtp_drafted_tokens);
+        const double avg_step = stats.mtp_verify_steps > 0
+                                    ? static_cast<double>(stats.mtp_accepted_tokens + stats.mtp_verify_steps) /
+                                          static_cast<double>(stats.mtp_verify_steps)
+                                    : 1.0;
+        std::cerr << ", mtp[acc=" << stats.mtp_accepted_tokens << "/" << stats.mtp_drafted_tokens
+                  << " (" << std::setprecision(1) << acc_pct << "%), tok/step="
+                  << std::setprecision(2) << avg_step << "]";
     }
     std::cerr << "\n";
     return 0;

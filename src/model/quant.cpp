@@ -1139,10 +1139,19 @@ void vec_dot_mxfp4_q8_1_x4_avxvnni(const BlockQ8_1* a,
     const __m128i lut_u8 = _mm_setr_epi8(12, 13, 14, 15, 16, 18, 20, 24, 12, 11, 10, 9, 8, 6, 4, 0);
     const __m128i m_lo = _mm_set1_epi8(0x0F);
     const __m256i zero = _mm256_setzero_si256();
+    const __m128i one32 = _mm_set1_epi32(1);
+    const __m128i two32 = _mm_set1_epi32(2);
     __m128 acc = _mm_setzero_ps();
 
     for (uint32_t idx = 0; idx < n_iter; ++idx) {
         const uint32_t b = active_blks ? static_cast<uint32_t>(active_blks[idx]) : idx;
+        if (idx + 2u < n_iter) {
+            const uint32_t bp = active_blks ? static_cast<uint32_t>(active_blks[idx + 2u]) : (idx + 2u);
+            _mm_prefetch(reinterpret_cast<const char*>(&b0[bp]), _MM_HINT_T0);
+            _mm_prefetch(reinterpret_cast<const char*>(&b1[bp]), _MM_HINT_T0);
+            _mm_prefetch(reinterpret_cast<const char*>(&b2[bp]), _MM_HINT_T0);
+            _mm_prefetch(reinterpret_cast<const char*>(&b3[bp]), _MM_HINT_T0);
+        }
         const float da = a[b].d;
         if (!active_blks && da == 0.0f) continue;
 
@@ -1161,15 +1170,28 @@ void vec_dot_mxfp4_q8_1_x4_avxvnni(const BlockQ8_1* a,
         SI_MXFP4_DP_ROW_VNNI(s3, b3[b]);
 #undef SI_MXFP4_DP_ROW_VNNI
 
-        // Pack 4x4-lane horizontal sums into 1x4-lane __m128i in just 3 hadd instructions!
-        const __m128i h01 = _mm_hadd_epi32(s0, s1);
-        const __m128i h23 = _mm_hadd_epi32(s2, s3);
-        const __m128i dots = _mm_sub_epi32(_mm_hadd_epi32(h01, h23),
+        // Fast horizontal 4x4 transpose-add (avoids slow 3-uop phaddd on Intel Raptor Lake 14700K!)
+        const __m128i t0 = _mm_unpacklo_epi32(s0, s1); // [s0.0, s1.0, s0.1, s1.1]
+        const __m128i t1 = _mm_unpackhi_epi32(s0, s1); // [s0.2, s1.2, s0.3, s1.3]
+        const __m128i t2 = _mm_unpacklo_epi32(s2, s3); // [s2.0, s3.0, s2.1, s3.1]
+        const __m128i t3 = _mm_unpackhi_epi32(s2, s3); // [s2.2, s3.2, s2.3, s3.3]
+        const __m128i r01 = _mm_add_epi32(t0, t1);     // [s0.0+2, s1.0+2, s0.1+3, s1.1+3]
+        const __m128i r23 = _mm_add_epi32(t2, t3);     // [s2.0+2, s3.0+2, s2.1+3, s3.1+3]
+        const __m128i lo  = _mm_unpacklo_epi64(r01, r23);
+        const __m128i hi  = _mm_unpackhi_epi64(r01, r23);
+        const __m128i dots = _mm_sub_epi32(_mm_add_epi32(lo, hi),
                                            _mm_set1_epi32(12 * (a[b].sum_q0 + a[b].sum_q1)));
-        const __m128 scales = _mm_mul_ps(
-            _mm_set_ps(e8m0_to_f32_half(b3[b].e), e8m0_to_f32_half(b2[b].e),
-                       e8m0_to_f32_half(b1[b].e), e8m0_to_f32_half(b0[b].e)),
-            _mm_set1_ps(da));
+        // Vectorized branchless e8m0_to_f32_half for all 4 rows at once!
+        const uint32_t e_pack = static_cast<uint32_t>(b0[b].e) |
+                                (static_cast<uint32_t>(b1[b].e) << 8u) |
+                                (static_cast<uint32_t>(b2[b].e) << 16u) |
+                                (static_cast<uint32_t>(b3[b].e) << 24u);
+        const __m128i ev = _mm_cvtepu8_epi32(_mm_cvtsi32_si128(static_cast<int>(e_pack)));
+        const __m128i norm_bits = _mm_slli_epi32(_mm_sub_epi32(ev, one32), 23);
+        const __m128i sub_bits  = _mm_slli_epi32(_mm_add_epi32(ev, one32), 21);
+        const __m128i is_sub    = _mm_cmpgt_epi32(two32, ev);
+        const __m128  e_f32     = _mm_castsi128_ps(_mm_blendv_epi8(norm_bits, sub_bits, is_sub));
+        const __m128 scales = _mm_mul_ps(e_f32, _mm_set1_ps(da));
         acc = _mm_fmadd_ps(scales, _mm_cvtepi32_ps(dots), acc);
     }
     _mm_storeu_ps(out, acc);
@@ -2044,6 +2066,91 @@ float vec_dot_mxfp4_q8_1(const BlockQ8_1* a_q8, const void* b_row, uint32_t k) n
         total += e8m0_to_f32_half(blks[b].e) * a_q8[b].d * static_cast<float>(dot);
     }
     return total;
+}
+
+#if defined(__GNUC__) && __GNUC__ >= 12
+__attribute__((target("avx2,avxvnni,fma")))
+void vec_dot_q4_0_q8_1_x4_avxvnni(const BlockQ8_1* a, uint32_t nb,
+                                  const void* r0, const void* r1,
+                                  const void* r2, const void* r3,
+                                  float out[4]) noexcept {
+    const auto* b0 = static_cast<const BlockQ4_0*>(r0);
+    const auto* b1 = static_cast<const BlockQ4_0*>(r1);
+    const auto* b2 = static_cast<const BlockQ4_0*>(r2);
+    const auto* b3 = static_cast<const BlockQ4_0*>(r3);
+    const __m128i m_lo = _mm_set1_epi8(0x0F);
+    const __m256i zero = _mm256_setzero_si256();
+    __m128 acc = _mm_setzero_ps();
+
+    for (uint32_t b = 0u; b < nb; ++b) {
+        const float da = a[b].d;
+        if (da == 0.0f) continue;
+        const __m256i av = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a[b].qs));
+
+#define SI_Q4_0_DP_ROW_VNNI(dst, blk)                                                                   \
+        const __m128i raw_##dst = _mm_loadu_si128(reinterpret_cast<const __m128i*>((blk).qs));          \
+        const __m128i qlo_##dst = _mm_and_si128(raw_##dst, m_lo);                                       \
+        const __m128i qhi_##dst = _mm_and_si128(_mm_srli_epi16(raw_##dst, 4), m_lo);                    \
+        const __m256i p32_##dst = _mm256_dpbusd_epi32(zero, _mm256_set_m128i(qhi_##dst, qlo_##dst), av);\
+        const __m128i dst = _mm_add_epi32(_mm256_castsi256_si128(p32_##dst), _mm256_extracti128_si256(p32_##dst, 1))
+
+        SI_Q4_0_DP_ROW_VNNI(s0, b0[b]);
+        SI_Q4_0_DP_ROW_VNNI(s1, b1[b]);
+        SI_Q4_0_DP_ROW_VNNI(s2, b2[b]);
+        SI_Q4_0_DP_ROW_VNNI(s3, b3[b]);
+#undef SI_Q4_0_DP_ROW_VNNI
+
+        const __m128i t0 = _mm_unpacklo_epi32(s0, s1);
+        const __m128i t1 = _mm_unpackhi_epi32(s0, s1);
+        const __m128i t2 = _mm_unpacklo_epi32(s2, s3);
+        const __m128i t3 = _mm_unpackhi_epi32(s2, s3);
+        const __m128i r01 = _mm_add_epi32(t0, t1);
+        const __m128i r23 = _mm_add_epi32(t2, t3);
+        const __m128i lo  = _mm_unpacklo_epi64(r01, r23);
+        const __m128i hi  = _mm_unpackhi_epi64(r01, r23);
+        const __m128i dots = _mm_sub_epi32(_mm_add_epi32(lo, hi),
+                                           _mm_set1_epi32(8 * (a[b].sum_q0 + a[b].sum_q1)));
+        const __m128 d_b = _mm_set_ps(f16_to_f32(b3[b].d), f16_to_f32(b2[b].d),
+                                      f16_to_f32(b1[b].d), f16_to_f32(b0[b].d));
+        acc = _mm_fmadd_ps(_mm_mul_ps(d_b, _mm_set1_ps(da)), _mm_cvtepi32_ps(dots), acc);
+    }
+    _mm_storeu_ps(out, acc);
+}
+#endif
+
+void vec_dot_q4_0_q8_1_x4(const BlockQ8_1* a_q8,
+                          const void* row0, const void* row1,
+                          const void* row2, const void* row3,
+                          uint32_t k, float out[4]) noexcept {
+    const uint32_t nb = k >> 5;
+#if SI_QUANT_X86_64 && (defined(__GNUC__) || defined(__clang__)) && defined(__GNUC__) && __GNUC__ >= 12
+    static const bool has_avxvnni = (__builtin_cpu_init(),
+                                     __builtin_cpu_supports("avx2") != 0 &&
+                                     __builtin_cpu_supports("avxvnni") != 0 &&
+                                     __builtin_cpu_supports("fma") != 0);
+    if (has_avxvnni) {
+        vec_dot_q4_0_q8_1_x4_avxvnni(a_q8, nb, row0, row1, row2, row3, out);
+        return;
+    }
+#endif
+    const BlockQ4_0* rows[4] = {
+        static_cast<const BlockQ4_0*>(row0), static_cast<const BlockQ4_0*>(row1),
+        static_cast<const BlockQ4_0*>(row2), static_cast<const BlockQ4_0*>(row3)
+    };
+    for (int i = 0; i < 4; ++i) {
+        float tot = 0.0f;
+        for (uint32_t b = 0; b < nb; ++b) {
+            if (a_q8[b].d == 0.0f) continue;
+            int32_t dot = 0;
+            for (int j = 0; j < 16; ++j) {
+                const uint8_t pk = rows[i][b].qs[j];
+                dot += (static_cast<int32_t>(pk & 0x0Fu) - 8) * static_cast<int32_t>(a_q8[b].qs[j]);
+                dot += (static_cast<int32_t>(pk >> 4)    - 8) * static_cast<int32_t>(a_q8[b].qs[j + 16]);
+            }
+            tot += f16_to_f32(rows[i][b].d) * a_q8[b].d * static_cast<float>(dot);
+        }
+        out[i] = tot;
+    }
 }
 
 void vec_dot_mxfp4_q8_1_x4(const BlockQ8_1* a_q8,

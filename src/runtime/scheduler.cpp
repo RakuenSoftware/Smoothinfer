@@ -508,6 +508,64 @@ StatusOr<GenerationResult> FleetScheduler::execute_generation(ModelSlot& slot,
         return res;
     }
 
+    // Native single-request speculative fast path (Qwen4 blk.40 GPU-MTP + Hybrid Suffix, NemoChonk Lossless Suffix):
+    // Activates whenever no external draft model, grammar, or multi-session pin is requested.
+    const bool use_native_spec =
+        !slot.draft_model && req.session_id.empty() && !req.grammar && max_toks > 0u &&
+        req.sampler.temperature <= 0.0f && cfg.final_logit_softcapping <= 0.0f &&
+        ((model.has_native_mtp() && model.mtp_draft_k() > 0u) || model.has_gpu_expert_cache());
+    if (use_native_spec) {
+        GenerationResult res;
+        res.model_id = slot.id;
+        res.prompt_tokens = static_cast<uint32_t>(prompt_ids.size());
+        res.slot2_memory_tokens = slot2_toks;
+        res.stop_reason = "length";
+        std::atomic<bool> cancel_flag{false};
+        bool first_tok = true;
+        prompt_tokens_total_.fetch_add(prompt_ids.size(), std::memory_order_relaxed);
+        model.set_generate_cancel(&cancel_flag);
+        auto gen_or = model.generate(prompt_ids, max_toks, req.sampler, [&](int32_t tok) {
+            if (cancel_flag.load(std::memory_order_relaxed)) return;
+            if (first_tok) {
+                res.ttft_ms = total_timer.elapsed_ms();
+                std::lock_guard<std::mutex> lock(ttft_mu_);
+                ttft_ms_sum_ += res.ttft_ms;
+                ++ttft_ms_count_;
+                first_tok = false;
+            }
+            if (tok == cfg.eos_token_id) {
+                res.stop_reason = "stop";
+                cancel_flag.store(true, std::memory_order_relaxed);
+                return;
+            }
+            const std::string piece = model.tokenizer().valid()
+                                          ? model.tokenizer().decode_token(tok)
+                                          : ("<" + std::to_string(tok) + ">");
+            res.text += piece;
+            ++res.completion_tokens;
+            generated_tokens_total_.fetch_add(1, std::memory_order_relaxed);
+            for (const auto& stop : req.stop_sequences) {
+                if (!stop.empty() && res.text.size() >= stop.size() &&
+                    res.text.compare(res.text.size() - stop.size(), stop.size(), stop) == 0) {
+                    res.text.resize(res.text.size() - stop.size());
+                    res.stop_reason = "stop_sequence";
+                    res.matched_stop_sequence = stop;
+                    cancel_flag.store(true, std::memory_order_relaxed);
+                    return;
+                }
+            }
+            if (req.on_delta && !req.on_delta(piece, tok)) {
+                res.stop_reason = "cancelled";
+                cancel_flag.store(true, std::memory_order_relaxed);
+            }
+        });
+        model.set_generate_cancel(nullptr);
+        if (!gen_or) return gen_or.status();
+        res.total_ms = total_timer.elapsed_ms();
+        res.decode_ms = std::max(0.0, res.total_ms - res.ttft_ms);
+        return res;
+    }
+
     uint32_t reused = 0;
     uint32_t active_slot_id = 0;
     bool forked_prefix = false;
