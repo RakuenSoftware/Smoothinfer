@@ -6584,6 +6584,39 @@ k_moe_grouped_gate_up_h2048_msmall(const RadGgmlQ8_1* __restrict__ XQ8,
     const uint32_t p_end = ExpOff[eid + 1u];
     if (p_beg == p_end) return;
 
+    if (p_end - p_beg == 1u) {
+        const uint32_t pr = static_cast<uint32_t>(SortedPair[p_beg]);
+        const RadGgmlQ8_1* xm = XQ8 + static_cast<std::size_t>(pr / top_k) * 64u;
+        const RadGgmlQ8_1 x0 = xm[lane];
+        const RadGgmlQ8_1 x1 = xm[lane + 32u];
+        const uint8_t* g_row = GateExps + static_cast<std::size_t>(eid) * g_eb + static_cast<std::size_t>(n) * g_rb;
+        const uint8_t* u_row = UpExps   + static_cast<std::size_t>(eid) * u_eb + static_cast<std::size_t>(n) * u_rb;
+        float gv, uv;
+        {
+            RadGgmlW32Q8 w0{}, w1{};
+            rad_ggml_unpack_w32_q8<TG>(g_row, static_cast<int>(lane), &w0);
+            rad_ggml_unpack_w32_q8<TG>(g_row, static_cast<int>(lane + 32u), &w1);
+            gv = subwarp32_sum(moe_w32_dot_q8_1_fast<TG>(w0, x0) + moe_w32_dot_q8_1_fast<TG>(w1, x1));
+        }
+        {
+            RadGgmlW32Q8 w0{}, w1{};
+            rad_ggml_unpack_w32_q8<TU>(u_row, static_cast<int>(lane), &w0);
+            rad_ggml_unpack_w32_q8<TU>(u_row, static_cast<int>(lane + 32u), &w1);
+            uv = subwarp32_sum(moe_w32_dot_q8_1_fast<TU>(w0, x0) + moe_w32_dot_q8_1_fast<TU>(w1, x1));
+        }
+        if (lane == 0u) {
+            float act_v;
+            if (gelu) {
+                constexpr float kSqrt2OverPi = 0.7978845608028654f;
+                act_v = 0.5f * gv * (1.0f + tanhf(kSqrt2OverPi * (gv + 0.044715f * gv * gv * gv))) * uv;
+            } else {
+                act_v = (gv * __frcp_rn(1.0f + __expf(-gv))) * uv;
+            }
+            Act[static_cast<std::size_t>(pr) * FF + n] = act_v;
+        }
+        return;
+    }
+
     const uint32_t cnt = (p_end - p_beg < 8u) ? (p_end - p_beg) : 8u;
     uint32_t pt[8];
     float gv_arr[8];
@@ -7778,7 +7811,7 @@ __device__ __forceinline__ float rdna3_mxfp4_u4_dot_f16x2_4(uint4 w4, const uint
 // - 4 rows per wave32, 32 rows per block (= 1 complete blk_ff bit of ActMask!)
 // - 100% lane utilization (0 idle lanes vs 25% idle in 1-warp-per-row!)
 // - 3-way load ILP (3 uint4 weights in flight per lane), coalesced 64B ActHalf stores, 32x fewer atomicOrs!
-__global__ void __launch_bounds__(256)
+__global__ void __launch_bounds__(256, 2)
 k_moe_grouped_up_relu_sqr_mxfp4_split_h768_rdna3(const uint32_t* __restrict__ X_f16x2,
                                                  const uint32_t* __restrict__ ExpOff,
                                                  const int32_t* __restrict__ SortedPair,
@@ -7944,17 +7977,41 @@ k_moe_grouped_down_mxfp4_split_rdna3(const uint16_t* __restrict__ ActHalf,
         }
         if (union_mask == 0ULL && n_units <= 64u) continue;
 
-        for (uint32_t u0 = 0u; u0 < n_units; u0 += 32u) {
-            const uint32_t u = u0 + lane;
-            const bool active_u = (u < n_units) && ((u >= 64u) || ((union_mask >> u) & 1ULL) != 0ULL);
-            if (!active_u) continue;
-            const uint4 w4 = rdna3_ld_u4_nt(nib_row + u);
-            const float w_scale = e8m0_to_f32_full_gpu(__builtin_nontemporal_load(sc_row + u));
+        if (n_units == 64u) {
+            const bool a0 = ((union_mask >> lane) & 1ULL) != 0ULL;
+            const bool a1 = ((union_mask >> (lane + 32u)) & 1ULL) != 0ULL;
+            uint4 w4_0{}, w4_1{};
+            float sc0 = 0.0f, sc1 = 0.0f;
+            if (a0) {
+                w4_0 = rdna3_ld_u4_nt(nib_row + lane);
+                sc0  = e8m0_to_f32_full_gpu(__builtin_nontemporal_load(sc_row + lane));
+            }
+            if (a1) {
+                w4_1 = rdna3_ld_u4_nt(nib_row + lane + 32u);
+                sc1  = e8m0_to_f32_full_gpu(__builtin_nontemporal_load(sc_row + lane + 32u));
+            }
             for (uint32_t t = 0u; t < cnt; ++t) {
-                if (u < 64u && ((masks[t] >> u) & 1ULL) == 0ULL) continue;
-                const float d0 = rdna3_mxfp4_u4_dot_f16x2_4(
-                    w4, reinterpret_cast<const uint4*>(ActHalf + static_cast<std::size_t>(pairs[t]) * FF + (u << 5u)));
-                acc[t] = fmaf(w_scale, d0, acc[t]);
+                const uint16_t* arow = ActHalf + static_cast<std::size_t>(pairs[t]) * FF;
+                if (a0 && (((masks[t] >> lane) & 1ULL) != 0ULL)) {
+                    acc[t] = fmaf(sc0, rdna3_mxfp4_u4_dot_f16x2_4(w4_0, reinterpret_cast<const uint4*>(arow + (lane << 5u))), acc[t]);
+                }
+                if (a1 && (((masks[t] >> (lane + 32u)) & 1ULL) != 0ULL)) {
+                    acc[t] = fmaf(sc1, rdna3_mxfp4_u4_dot_f16x2_4(w4_1, reinterpret_cast<const uint4*>(arow + ((lane + 32u) << 5u))), acc[t]);
+                }
+            }
+        } else {
+            for (uint32_t u0 = 0u; u0 < n_units; u0 += 32u) {
+                const uint32_t u = u0 + lane;
+                const bool active_u = (u < n_units) && ((u >= 64u) || ((union_mask >> u) & 1ULL) != 0ULL);
+                if (!active_u) continue;
+                const uint4 w4 = rdna3_ld_u4_nt(nib_row + u);
+                const float w_scale = e8m0_to_f32_full_gpu(__builtin_nontemporal_load(sc_row + u));
+                for (uint32_t t = 0u; t < cnt; ++t) {
+                    if (u < 64u && ((masks[t] >> u) & 1ULL) == 0ULL) continue;
+                    const float d0 = rdna3_mxfp4_u4_dot_f16x2_4(
+                        w4, reinterpret_cast<const uint4*>(ActHalf + static_cast<std::size_t>(pairs[t]) * FF + (u << 5u)));
+                    acc[t] = fmaf(w_scale, d0, acc[t]);
+                }
             }
         }
         for (uint32_t t = 0u; t < cnt; ++t) {
