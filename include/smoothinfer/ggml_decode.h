@@ -125,6 +125,14 @@ RAD_GG_HD bool rad_ggml_uses_q8_1(int ty) {
 }
 
 /* Portable exact IEEE-754 half -> float (1-cycle hardware cvt on CUDA, bit-exact fallback elsewhere). */
+// Exact 16-byte register LUT for kvalues_iq4nl (0 memory loads, divergence-safe).
+RAD_GG_HD uint32_t rad_ggml_iq4nl_lut_u8(uint32_t nib) {
+    constexpr uint64_t kIq4Lo = 0xF6EADDCFBFAD9881ULL; // -127,-104,-83,-65,-49,-35,-22,-10
+    constexpr uint64_t kIq4Hi = 0x7159453526190D01ULL; // 1,13,25,38,53,69,89,113
+    const uint64_t w = (nib & 8u) ? kIq4Hi : kIq4Lo;
+    return static_cast<uint32_t>((w >> ((nib & 7u) << 3u)) & 0xFFu);
+}
+
 RAD_GG_HD float rad_ggml_f16_to_f32(uint16_t h) {
 #if defined(__CUDA_ARCH__)
     return __half2float(__ushort_as_half(h));
@@ -793,6 +801,30 @@ RAD_GG_HD float rad_ggml_dot32_q8_1(const uint8_t* row, int unit, const RadGgmlQ
         const int ls = ((sl[u >> 1] >> (4 * (u & 1))) & 0xFu) | (((sh >> (2 * u)) & 3u) << 4);
         const uint8_t* qs = b + 8 + 16 * u;
         int32_t acc = 0;
+#if defined(__CUDACC__) && defined(__CUDA_ARCH__)
+        auto lut_reg = [](uint32_t nib) -> uint32_t { return rad_ggml_iq4nl_lut_u8(nib); };
+        uint32_t qw[4];
+        if ((reinterpret_cast<uintptr_t>(qs) & 7u) == 0u) {
+            const uint2 p0 = *reinterpret_cast<const uint2*>(qs);
+            const uint2 p1 = *reinterpret_cast<const uint2*>(qs + 8);
+            qw[0] = p0.x; qw[1] = p0.y; qw[2] = p1.x; qw[3] = p1.y;
+        } else {
+            qw[0] = rad_ggml_ld_u32(qs + 0);  qw[1] = rad_ggml_ld_u32(qs + 4);
+            qw[2] = rad_ggml_ld_u32(qs + 8);  qw[3] = rad_ggml_ld_u32(qs + 12);
+        }
+        #pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            const uint32_t q4 = qw[g];
+            const int32_t lo = static_cast<int32_t>(
+                lut_reg(q4 & 0xFu) | (lut_reg((q4 >> 8) & 0xFu) << 8) |
+                (lut_reg((q4 >> 16) & 0xFu) << 16) | (lut_reg((q4 >> 24) & 0xFu) << 24));
+            const int32_t hi = static_cast<int32_t>(
+                lut_reg((q4 >> 4) & 0xFu) | (lut_reg((q4 >> 12) & 0xFu) << 8) |
+                (lut_reg((q4 >> 20) & 0xFu) << 16) | (lut_reg(q4 >> 28) << 24));
+            acc = rad_ggml_sdot4(lo, x.q[g], acc);
+            acc = rad_ggml_sdot4(hi, x.q[g + 4], acc);
+        }
+#else
         for (int g = 0; g < 4; ++g) {
             const uint32_t q4 = rad_ggml_ld_u32(qs + 4 * g);
             const uint32_t b0 = q4 & 0xFFu;
@@ -812,6 +844,7 @@ RAD_GG_HD float rad_ggml_dot32_q8_1(const uint8_t* row, int unit, const RadGgmlQ
             acc = rad_ggml_sdot4(lo, x.q[g], acc);
             acc = rad_ggml_sdot4(hi, x.q[g + 4], acc);
         }
+#endif
         return (d * (float)(ls - 32)) * (x.d * (float)acc);
     } else if constexpr (T == RAD_GG_IQ3_XXS) {
         const int blk = unit >> 3, u = unit & 7;

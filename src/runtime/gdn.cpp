@@ -193,6 +193,10 @@ void gdn_step_sequential_f32(GdnLayerState& st, const GdnStepInputs& in, float* 
 void gdn_prefill_chunked_f32(GdnLayerState& st, const GdnStepInputs& in, float* out,
                              uint32_t chunk_size) noexcept {
     if (in.seq_len == 0 || st.n_v_heads == 0 || st.head_k_dim == 0 || st.head_v_dim == 0) return;
+    if (in.householder_count > 1u || in.gate_before_norm || in.decay_min < 0.0f) {
+        gdn_step_sequential_f32(st, in, out);
+        return;
+    }
     if (chunk_size == 0) chunk_size = 64u;
     chunk_size = std::min<uint32_t>(chunk_size, 64u);
 
