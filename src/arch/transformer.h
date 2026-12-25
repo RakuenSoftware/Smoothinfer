@@ -597,6 +597,8 @@ private:
         BufferPtr gate, up, act, down;
         BufferPtr ids, lm_h, lm_norm, logits;
         BufferPtr npu_a, npu_c;
+        BufferPtr npu_a_gpu, npu_c_gpu;
+        Device* npu_peer_gpu = nullptr;
         // Hyper-Connection & GDN & MoE & PLE scratch
         BufferPtr hc_n, hc_lo_inj, hc_lo, hc_inj, hc_inj_b, hc_gate, hc_x, ple_emb;
         BufferPtr gdn_qkvz, gdn_ba, gdn_out;

@@ -326,22 +326,57 @@ Status TransformerModel::run_linear(Device& gpu_dev, Device* npu_dev, uint32_t n
         const std::size_t a_bytes = static_cast<std::size_t>(M) * K * sizeof(float);
         const std::size_t c_bytes = static_cast<std::size_t>(M) * N * sizeof(float);
         auto& nsc = scratch_for(*npu_dev);
+        const bool dmabuf_peer = (TransferEngine::select_path(*npu_dev, gpu_dev) == TransferPath::ZeroCopyDmaBuf);
         if (!nsc.npu_a || nsc.npu_a->size_bytes() < a_bytes) {
             auto b_or = npu_dev->allocate(a_bytes, MemDomain::DmaBuf);
-            if (b_or) nsc.npu_a = std::move(*b_or);
+            if (b_or) {
+                nsc.npu_a = std::move(*b_or);
+                nsc.npu_a_gpu.reset();
+            }
         }
         if (!nsc.npu_c || nsc.npu_c->size_bytes() < c_bytes) {
             auto b_or = npu_dev->allocate(c_bytes, MemDomain::DmaBuf);
-            if (b_or) nsc.npu_c = std::move(*b_or);
+            if (b_or) {
+                nsc.npu_c = std::move(*b_or);
+                nsc.npu_c_gpu.reset();
+            }
+        }
+        if (dmabuf_peer && nsc.npu_a && nsc.npu_c) {
+            if (nsc.npu_peer_gpu != &gpu_dev) {
+                nsc.npu_a_gpu.reset();
+                nsc.npu_c_gpu.reset();
+                nsc.npu_peer_gpu = &gpu_dev;
+            }
+            if (!nsc.npu_a_gpu) {
+                auto imp = TransferEngine::share_dmabuf(*nsc.npu_a, gpu_dev);
+                if (imp) nsc.npu_a_gpu = std::move(*imp);
+            }
+            if (!nsc.npu_c_gpu) {
+                auto imp = TransferEngine::share_dmabuf(*nsc.npu_c, gpu_dev);
+                if (imp) nsc.npu_c_gpu = std::move(*imp);
+            }
         }
         if (nsc.npu_a && nsc.npu_c && nsc.npu_a->size_bytes() >= a_bytes && nsc.npu_c->size_bytes() >= c_bytes) {
-            st = transfer_buffer(gpu_dev, a, 0, *npu_dev, *nsc.npu_a, 0, a_bytes);
-            if (!st) return st;
-            st = npu_dev->op_gemm(npu_dev->default_stream(), *nsc.npu_a, *w.npu_buf, *nsc.npu_c,
-                                  {.M = M, .N = N, .K = K, .trans_b = true, .b_dtype = w.dtype});
-            if (!st) return st;
-            ++stats_.npu_gemm_dispatches;
-            st = transfer_buffer(*npu_dev, *nsc.npu_c, 0, gpu_dev, c, 0, c_bytes);
+            if (nsc.npu_a_gpu && nsc.npu_c_gpu) {
+                // Zero-copy DMA-BUF GPU copy (avoids slow CPU reads from uncached WC Vulkan BAR!).
+                st = gpu_dev.copy_buffer(gpu_dev.default_stream(), a, 0, *nsc.npu_a_gpu, 0, a_bytes);
+                if (!st) return st;
+                st = gpu_dev.synchronize();
+                if (!st) return st;
+                st = npu_dev->op_gemm(npu_dev->default_stream(), *nsc.npu_a, *w.npu_buf, *nsc.npu_c,
+                                      {.M = M, .N = N, .K = K, .trans_b = true, .b_dtype = w.dtype});
+                if (!st) return st;
+                ++stats_.npu_gemm_dispatches;
+                st = gpu_dev.copy_buffer(gpu_dev.default_stream(), *nsc.npu_c_gpu, 0, c, 0, c_bytes);
+            } else {
+                st = transfer_buffer(gpu_dev, a, 0, *npu_dev, *nsc.npu_a, 0, a_bytes);
+                if (!st) return st;
+                st = npu_dev->op_gemm(npu_dev->default_stream(), *nsc.npu_a, *w.npu_buf, *nsc.npu_c,
+                                      {.M = M, .N = N, .K = K, .trans_b = true, .b_dtype = w.dtype});
+                if (!st) return st;
+                ++stats_.npu_gemm_dispatches;
+                st = transfer_buffer(*npu_dev, *nsc.npu_c, 0, gpu_dev, c, 0, c_bytes);
+            }
         } else {
             const std::size_t a_bytes = static_cast<std::size_t>(M) * K * sizeof(float);
             const std::size_t c_bytes = static_cast<std::size_t>(M) * N * sizeof(float);

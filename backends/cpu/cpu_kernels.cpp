@@ -565,6 +565,184 @@ static inline void attention_accum_v_f32_avx512(float* __restrict o_vec,
         vp += tok_step;
     }
 }
+
+__attribute__((target("avx512f,fma,f16c")))
+static inline float attention_scores_f16_avx512(const float* __restrict q,
+                                                const uint8_t* __restrict k_bytes,
+                                                std::size_t kv_stride, uint32_t n_kv_heads, uint32_t kv_h,
+                                                uint32_t min_kv, uint32_t max_kv, uint32_t hd,
+                                                float scale, float softcap, float* __restrict scores) noexcept {
+    float max_s = -std::numeric_limits<float>::infinity();
+    const std::size_t tok_step = static_cast<std::size_t>(n_kv_heads) * kv_stride;
+    const uint8_t* kp = k_bytes + (static_cast<std::size_t>(min_kv) * n_kv_heads + kv_h) * kv_stride;
+    uint32_t tk = min_kv;
+    if (softcap <= 0.0f && (hd & 15u) == 0u) {
+        for (; tk + 4 <= max_kv; tk += 4) {
+            const uint16_t* k0 = reinterpret_cast<const uint16_t*>(kp);
+            const uint16_t* k1 = reinterpret_cast<const uint16_t*>(kp + tok_step);
+            const uint16_t* k2 = reinterpret_cast<const uint16_t*>(kp + tok_step * 2);
+            const uint16_t* k3 = reinterpret_cast<const uint16_t*>(kp + tok_step * 3);
+            __m512 a0 = _mm512_setzero_ps(), a1 = _mm512_setzero_ps();
+            __m512 a2 = _mm512_setzero_ps(), a3 = _mm512_setzero_ps();
+            for (uint32_t d = 0; d < hd; d += 16) {
+                const __m512 qv = _mm512_loadu_ps(q + d);
+                a0 = _mm512_fmadd_ps(qv, _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(k0 + d))), a0);
+                a1 = _mm512_fmadd_ps(qv, _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(k1 + d))), a1);
+                a2 = _mm512_fmadd_ps(qv, _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(k2 + d))), a2);
+                a3 = _mm512_fmadd_ps(qv, _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(k3 + d))), a3);
+            }
+            const float s0 = _mm512_reduce_add_ps(a0) * scale;
+            const float s1 = _mm512_reduce_add_ps(a1) * scale;
+            const float s2 = _mm512_reduce_add_ps(a2) * scale;
+            const float s3 = _mm512_reduce_add_ps(a3) * scale;
+            scores[tk + 0] = s0; scores[tk + 1] = s1;
+            scores[tk + 2] = s2; scores[tk + 3] = s3;
+            max_s = std::max(max_s, std::max(std::max(s0, s1), std::max(s2, s3)));
+            kp += tok_step * 4;
+        }
+    }
+    for (; tk < max_kv; ++tk) {
+        const uint16_t* k0 = reinterpret_cast<const uint16_t*>(kp);
+        __m512 a0 = _mm512_setzero_ps();
+        uint32_t d = 0;
+        for (; d + 16 <= hd; d += 16) {
+            a0 = _mm512_fmadd_ps(_mm512_loadu_ps(q + d),
+                                 _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(k0 + d))), a0);
+        }
+        float sum = _mm512_reduce_add_ps(a0);
+        for (; d < hd; ++d) sum += q[d] * _cvtsh_ss(k0[d]);
+        float sc = sum * scale;
+        if (softcap > 0.0f) sc = softcap * std::tanh(sc / softcap);
+        scores[tk] = sc;
+        if (sc > max_s) max_s = sc;
+        kp += tok_step;
+    }
+    return max_s;
+}
+
+__attribute__((target("avx512f,fma,f16c")))
+static inline void attention_accum_v_f16_avx512(float* __restrict o_vec,
+                                                const float* __restrict scores, float inv,
+                                                const uint8_t* __restrict v_bytes,
+                                                std::size_t kv_stride, uint32_t n_kv_heads, uint32_t kv_h,
+                                                uint32_t min_kv, uint32_t max_kv, uint32_t hd) noexcept {
+    const std::size_t tok_step = static_cast<std::size_t>(n_kv_heads) * kv_stride;
+    const uint8_t* vp = v_bytes + (static_cast<std::size_t>(min_kv) * n_kv_heads + kv_h) * kv_stride;
+    if (hd == 128u) {
+        __m512 o0 = _mm512_setzero_ps(), o1 = _mm512_setzero_ps(), o2 = _mm512_setzero_ps(), o3 = _mm512_setzero_ps();
+        __m512 o4 = _mm512_setzero_ps(), o5 = _mm512_setzero_ps(), o6 = _mm512_setzero_ps(), o7 = _mm512_setzero_ps();
+        for (uint32_t tk = min_kv; tk < max_kv; ++tk) {
+            const __m512 vw = _mm512_set1_ps(scores[tk] * inv);
+            const auto* vh = reinterpret_cast<const uint16_t*>(vp);
+            o0 = _mm512_fmadd_ps(vw, _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(vh +   0))), o0);
+            o1 = _mm512_fmadd_ps(vw, _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(vh +  16))), o1);
+            o2 = _mm512_fmadd_ps(vw, _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(vh +  32))), o2);
+            o3 = _mm512_fmadd_ps(vw, _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(vh +  48))), o3);
+            o4 = _mm512_fmadd_ps(vw, _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(vh +  64))), o4);
+            o5 = _mm512_fmadd_ps(vw, _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(vh +  80))), o5);
+            o6 = _mm512_fmadd_ps(vw, _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(vh +  96))), o6);
+            o7 = _mm512_fmadd_ps(vw, _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(vh + 112))), o7);
+            vp += tok_step;
+        }
+        _mm512_storeu_ps(o_vec +   0, o0); _mm512_storeu_ps(o_vec +  16, o1);
+        _mm512_storeu_ps(o_vec +  32, o2); _mm512_storeu_ps(o_vec +  48, o3);
+        _mm512_storeu_ps(o_vec +  64, o4); _mm512_storeu_ps(o_vec +  80, o5);
+        _mm512_storeu_ps(o_vec +  96, o6); _mm512_storeu_ps(o_vec + 112, o7);
+        return;
+    }
+    std::fill_n(o_vec, hd, 0.0f);
+    for (uint32_t tk = min_kv; tk < max_kv; ++tk) {
+        const float w = scores[tk] * inv;
+        const __m512 vw = _mm512_set1_ps(w);
+        const auto* vh = reinterpret_cast<const uint16_t*>(vp);
+        uint32_t d = 0;
+        for (; d + 16 <= hd; d += 16) {
+            const __m512 fv = _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(vh + d)));
+            _mm512_storeu_ps(o_vec + d, _mm512_fmadd_ps(vw, fv, _mm512_loadu_ps(o_vec + d)));
+        }
+        for (; d < hd; ++d) o_vec[d] += w * _cvtsh_ss(vh[d]);
+        vp += tok_step;
+    }
+}
+
+__attribute__((target("avx512f,avx512bw,fma")))
+static inline float attention_scores_i8_avx512(const float* __restrict q,
+                                               const uint8_t* __restrict k_bytes,
+                                               std::size_t kv_stride, uint32_t n_kv_heads, uint32_t kv_h,
+                                               uint32_t min_kv, uint32_t max_kv, uint32_t hd,
+                                               float scale, float softcap, float* __restrict scores) noexcept {
+    float max_s = -std::numeric_limits<float>::infinity();
+    const std::size_t tok_step = static_cast<std::size_t>(n_kv_heads) * kv_stride;
+    const uint8_t* kp = k_bytes + (static_cast<std::size_t>(min_kv) * n_kv_heads + kv_h) * kv_stride;
+    for (uint32_t tk = min_kv; tk < max_kv; ++tk) {
+        float k_scale = 0.0f;
+        std::memcpy(&k_scale, kp, sizeof(float));
+        const auto* qs = reinterpret_cast<const int8_t*>(kp + 4);
+        __m512 a0 = _mm512_setzero_ps();
+        uint32_t d = 0;
+        for (; d + 16 <= hd; d += 16) {
+            const __m512 kv = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(qs + d))));
+            a0 = _mm512_fmadd_ps(_mm512_loadu_ps(q + d), kv, a0);
+        }
+        float sum = _mm512_reduce_add_ps(a0);
+        for (; d < hd; ++d) sum += q[d] * static_cast<float>(qs[d]);
+        float sc = sum * (k_scale * scale);
+        if (softcap > 0.0f) sc = softcap * std::tanh(sc / softcap);
+        scores[tk] = sc;
+        if (sc > max_s) max_s = sc;
+        kp += tok_step;
+    }
+    return max_s;
+}
+
+__attribute__((target("avx512f,avx512bw,fma")))
+static inline void attention_accum_v_i8_avx512(float* __restrict o_vec,
+                                               const float* __restrict scores, float inv,
+                                               const uint8_t* __restrict v_bytes,
+                                               std::size_t kv_stride, uint32_t n_kv_heads, uint32_t kv_h,
+                                               uint32_t min_kv, uint32_t max_kv, uint32_t hd) noexcept {
+    const std::size_t tok_step = static_cast<std::size_t>(n_kv_heads) * kv_stride;
+    const uint8_t* vp = v_bytes + (static_cast<std::size_t>(min_kv) * n_kv_heads + kv_h) * kv_stride;
+    if (hd == 128u) {
+        __m512 o0 = _mm512_setzero_ps(), o1 = _mm512_setzero_ps(), o2 = _mm512_setzero_ps(), o3 = _mm512_setzero_ps();
+        __m512 o4 = _mm512_setzero_ps(), o5 = _mm512_setzero_ps(), o6 = _mm512_setzero_ps(), o7 = _mm512_setzero_ps();
+        for (uint32_t tk = min_kv; tk < max_kv; ++tk) {
+            float v_scale = 0.0f;
+            std::memcpy(&v_scale, vp, sizeof(float));
+            const __m512 vw = _mm512_set1_ps(scores[tk] * inv * v_scale);
+            const auto* qs = reinterpret_cast<const int8_t*>(vp + 4);
+            o0 = _mm512_fmadd_ps(vw, _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(qs +   0)))), o0);
+            o1 = _mm512_fmadd_ps(vw, _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(qs +  16)))), o1);
+            o2 = _mm512_fmadd_ps(vw, _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(qs +  32)))), o2);
+            o3 = _mm512_fmadd_ps(vw, _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(qs +  48)))), o3);
+            o4 = _mm512_fmadd_ps(vw, _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(qs +  64)))), o4);
+            o5 = _mm512_fmadd_ps(vw, _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(qs +  80)))), o5);
+            o6 = _mm512_fmadd_ps(vw, _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(qs +  96)))), o6);
+            o7 = _mm512_fmadd_ps(vw, _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(qs + 112)))), o7);
+            vp += tok_step;
+        }
+        _mm512_storeu_ps(o_vec +   0, o0); _mm512_storeu_ps(o_vec +  16, o1);
+        _mm512_storeu_ps(o_vec +  32, o2); _mm512_storeu_ps(o_vec +  48, o3);
+        _mm512_storeu_ps(o_vec +  64, o4); _mm512_storeu_ps(o_vec +  80, o5);
+        _mm512_storeu_ps(o_vec +  96, o6); _mm512_storeu_ps(o_vec + 112, o7);
+        return;
+    }
+    std::fill_n(o_vec, hd, 0.0f);
+    for (uint32_t tk = min_kv; tk < max_kv; ++tk) {
+        float v_scale = 0.0f;
+        std::memcpy(&v_scale, vp, sizeof(float));
+        const float w = scores[tk] * inv * v_scale;
+        const __m512 vw = _mm512_set1_ps(w);
+        const auto* qs = reinterpret_cast<const int8_t*>(vp + 4);
+        uint32_t d = 0;
+        for (; d + 16 <= hd; d += 16) {
+            const __m512 fv = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(qs + d))));
+            _mm512_storeu_ps(o_vec + d, _mm512_fmadd_ps(vw, fv, _mm512_loadu_ps(o_vec + d)));
+        }
+        for (; d < hd; ++d) o_vec[d] += w * static_cast<float>(qs[d]);
+        vp += tok_step;
+    }
+}
 #endif
 
 void attention_f32(ThreadPool& pool, SimdLevel simd,
@@ -620,6 +798,12 @@ void attention_f32(ThreadPool& pool, SimdLevel simd,
             if (simd == SimdLevel::Avx512F && p.kv_dtype == KVDType::F32) {
                 max_s = attention_scores_f32_avx512(q_vec, k_bytes, kv_stride, p.n_kv_heads, kv_h,
                                                     min_kv, max_kv, p.head_dim, scale, p.logit_softcap, scores.data());
+            } else if (simd == SimdLevel::Avx512F && p.kv_dtype == KVDType::F16) {
+                max_s = attention_scores_f16_avx512(q_vec, k_bytes, kv_stride, p.n_kv_heads, kv_h,
+                                                    min_kv, max_kv, p.head_dim, scale, p.logit_softcap, scores.data());
+            } else if (simd == SimdLevel::Avx512F && p.kv_dtype == KVDType::I8) {
+                max_s = attention_scores_i8_avx512(q_vec, k_bytes, kv_stride, p.n_kv_heads, kv_h,
+                                                   min_kv, max_kv, p.head_dim, scale, p.logit_softcap, scores.data());
             } else
 #endif
             {
@@ -653,6 +837,12 @@ void attention_f32(ThreadPool& pool, SimdLevel simd,
             if (simd == SimdLevel::Avx512F && p.kv_dtype == KVDType::F32) {
                 attention_accum_v_f32_avx512(o_vec, scores.data(), inv, v_bytes, kv_stride,
                                              p.n_kv_heads, kv_h, min_kv, max_kv, p.head_dim);
+            } else if (simd == SimdLevel::Avx512F && p.kv_dtype == KVDType::F16) {
+                attention_accum_v_f16_avx512(o_vec, scores.data(), inv, v_bytes, kv_stride,
+                                             p.n_kv_heads, kv_h, min_kv, max_kv, p.head_dim);
+            } else if (simd == SimdLevel::Avx512F && p.kv_dtype == KVDType::I8) {
+                attention_accum_v_i8_avx512(o_vec, scores.data(), inv, v_bytes, kv_stride,
+                                            p.n_kv_heads, kv_h, min_kv, max_kv, p.head_dim);
             } else
 #endif
             {
