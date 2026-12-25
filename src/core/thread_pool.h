@@ -28,6 +28,9 @@ public:
 
     // Executes fn(begin, end) across parallel chunks covering [0, count).
     void parallel_for(std::size_t count, const std::function<void(std::size_t, std::size_t)>& fn);
+    // Same as parallel_for, capped to at most max_threads active CPU threads (0 => all threads).
+    void parallel_for_capped(std::size_t count, uint32_t max_threads,
+                             const std::function<void(std::size_t, std::size_t)>& fn);
     // Static contiguous partition across all workers (0 atomic contention for low-latency CPU tail).
     void parallel_for_static(std::size_t count, const std::function<void(std::size_t, std::size_t)>& fn);
 
@@ -51,6 +54,7 @@ private:
     std::size_t current_count_ = 0;
     std::size_t current_tile_ = 1;
     bool current_static_ = false;
+    std::size_t active_worker_cap_ = 0;
     const std::function<void(std::size_t, std::size_t)>* current_fn_ = nullptr;
 };
 

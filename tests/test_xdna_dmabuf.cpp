@@ -2,6 +2,8 @@
 
 #include <cmath>
 #include <iostream>
+#include <cstring>
+#include <thread>
 #include <vector>
 
 #include "comm/transfer.h"
@@ -244,6 +246,85 @@ int main() {
             std::cout << "  [OK] xdna:0 AIE2-HW Q8_0 M=513 (512+1 tail) parity vs cpu:0 max_diff=" << max_diff << "\n";
             SI_CHECK(max_diff < 0.08f);
         }
+    }
+
+    // 7. True 3-way concurrent N-split (vulkan:0 + xdna:0 + cpu:0) into ONE shared WB-cached buffer (ldc/c_col_offset/max_threads)
+    if (si::Device* cpu = reg.find_device("cpu:0"); vk && cpu) {
+        constexpr uint32_t M = 136, N = 1536, K = 512;
+        constexpr uint32_t n_gpu = 512, n_npu = 512, n_cpu = 512;
+        const std::size_t rb = si::dtype_nbytes(si::DType::Q8_0, K);
+        auto a_npu = *xdna->allocate(static_cast<std::size_t>(M) * K * sizeof(float), si::MemDomain::DmaBuf);
+        auto b_npu = *xdna->allocate(static_cast<std::size_t>(N) * rb, si::MemDomain::DmaBuf);
+        auto c_npu = *xdna->allocate(static_cast<std::size_t>(M) * N * sizeof(float), si::MemDomain::DmaBuf);
+        auto a_vk  = *si::TransferEngine::share_dmabuf(*a_npu, *vk);
+        auto b_vk  = *si::TransferEngine::share_dmabuf(*b_npu, *vk);
+        auto c_vk  = *si::TransferEngine::share_dmabuf(*c_npu, *vk);
+
+        auto* af = static_cast<float*>(a_npu->host_ptr());
+        for (std::size_t i = 0; i < static_cast<std::size_t>(M) * K; ++i)
+            af[i] = static_cast<float>(static_cast<int>((i * 19 + 5) % 23) - 11) * 0.03f;
+        std::vector<uint8_t> bq(static_cast<std::size_t>(N) * rb);
+        for (uint32_t r = 0; r < N; ++r) {
+            for (uint32_t blk = 0; blk < K / 32u; ++blk) {
+                uint8_t* pblk = bq.data() + static_cast<std::size_t>(r) * rb + blk * 34u;
+                pblk[0] = 0x00; pblk[1] = 0x30; // FP16 scale = 0.125
+                for (uint32_t j = 0; j < 32u; ++j)
+                    pblk[2 + j] = static_cast<uint8_t>(static_cast<int8_t>(((r * 7 + blk * 13 + j * 3) % 19) - 9));
+            }
+        }
+        std::memcpy(b_npu->host_ptr(), bq.data(), bq.size());
+        std::memset(c_npu->host_ptr(), 0, static_cast<std::size_t>(M) * N * sizeof(float));
+
+        // Lightweight HostView for disjoint B slices
+        struct LocalView final : public si::Buffer {
+            si::Device& d; void* ptr; std::size_t sz;
+            LocalView(si::Device& dev, void* p, std::size_t n) : d(dev), ptr(p), sz(n) {}
+            si::Device& device() const noexcept override { return d; }
+            std::size_t size_bytes() const noexcept override { return sz; }
+            si::MemDomain domain() const noexcept override { return si::MemDomain::UnifiedShared; }
+            void* host_ptr() const noexcept override { return ptr; }
+            void* native_handle() const noexcept override { return ptr; }
+        };
+
+        si::Status gst = si::Status::ok(), nst = si::Status::ok();
+        std::thread tg([&] {
+            gst = vk->op_gemm(vk->default_stream(), *a_vk, *b_vk, *c_vk,
+                              {.M = M, .N = n_gpu, .K = K, .trans_b = true, .b_dtype = si::DType::Q8_0, .ldc = N});
+            if (gst) gst = vk->synchronize();
+        });
+        std::thread tn([&] {
+            LocalView bv(*xdna, static_cast<uint8_t*>(b_npu->host_ptr()) + static_cast<std::size_t>(n_gpu) * rb,
+                         static_cast<std::size_t>(n_npu) * rb);
+            nst = xdna->op_gemm(xdna->default_stream(), *a_npu, bv, *c_npu,
+                                {.M = M, .N = n_npu, .K = K, .trans_b = true, .b_dtype = si::DType::Q8_0,
+                                 .ldc = N, .c_col_offset = n_gpu, .max_threads = 2u});
+        });
+        LocalView av_c(*cpu, a_npu->host_ptr(), a_npu->size_bytes());
+        LocalView bv_c(*cpu, static_cast<uint8_t*>(b_npu->host_ptr()) + static_cast<std::size_t>(n_gpu + n_npu) * rb,
+                       static_cast<std::size_t>(n_cpu) * rb);
+        LocalView cv_c(*cpu, c_npu->host_ptr(), c_npu->size_bytes());
+        si::Status cst = cpu->op_gemm(cpu->default_stream(), av_c, bv_c, cv_c,
+                                      {.M = M, .N = n_cpu, .K = K, .trans_b = true, .b_dtype = si::DType::Q8_0,
+                                       .ldc = N, .c_col_offset = n_gpu + n_npu, .max_threads = 3u});
+        tn.join();
+        tg.join();
+        SI_CHECK(gst.is_ok());
+        SI_CHECK(nst.is_ok());
+        SI_CHECK(cst.is_ok());
+
+        // Reference full GEMM on cpu:0
+        auto ref_c = *cpu->allocate(static_cast<std::size_t>(M) * N * sizeof(float));
+        LocalView bfull_c(*cpu, b_npu->host_ptr(), b_npu->size_bytes());
+        SI_CHECK(cpu->op_gemm(cpu->default_stream(), av_c, bfull_c, *ref_c,
+                              {.M = M, .N = N, .K = K, .trans_b = true, .b_dtype = si::DType::Q8_0}).is_ok());
+        const auto* got = static_cast<const float*>(c_npu->host_ptr());
+        const auto* ref = static_cast<const float*>(ref_c->host_ptr());
+        float max_diff = 0.0f;
+        for (std::size_t i = 0; i < static_cast<std::size_t>(M) * N; ++i) {
+            max_diff = std::max(max_diff, std::fabs(got[i] - ref[i]));
+        }
+        std::cout << "  [OK] 3-way concurrent N-split (vulkan:0+xdna:0+cpu:0, 136x1536x512 Q8_0) max_diff=" << max_diff << "\n";
+        SI_CHECK(max_diff < 0.08f);
     }
 
     std::cout << "PASS test_xdna_dmabuf\n";
