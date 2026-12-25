@@ -221,6 +221,15 @@ __device__ __forceinline__ T subwarp32_xor(T v, int mask) {
 #endif
 }
 
+__device__ __forceinline__ float subwarp32_allreduce_sum(float v) {
+    v += subwarp32_xor(v, 16);
+    v += subwarp32_xor(v, 8);
+    v += subwarp32_xor(v, 4);
+    v += subwarp32_xor(v, 2);
+    v += subwarp32_xor(v, 1);
+    return v;
+}
+
 template <typename T>
 __device__ __forceinline__ T subwarp32_down(T v, int delta) {
 #if defined(__CUDACC__)
@@ -6358,8 +6367,6 @@ inline bool launch_ggml_gemm(DType dt, StreamT stream, GpuMmaKind mma_kind,
                         k_gemv_q8_0_msmall_1row_3w<MF><<<N, 96u, 0, stream>>>(q8_scratch, B, C, N, K, rb, alpha, beta);
                     } else if (N <= 1024u && K >= 1024u) {
                         k_gemv_q8_0_msmall_1row<MF><<<N, 128u, 0, stream>>>(q8_scratch, B, C, N, K, rb, alpha, beta);
-                    } else if (N <= 3072u && K >= 2048u) {
-                        k_gemv_q8_0_msmall_sk2<MF><<<(N + 1u) / 2u, 128u, 0, stream>>>(q8_scratch, B, C, N, K, rb, alpha, beta);
                     } else {
                         k_gemv_q8_0_msmall_fast<MF, false><<<(N + 3u) / 4u, 128u, 0, stream>>>(q8_scratch, B, C, N, K, rb, alpha, beta);
                     }

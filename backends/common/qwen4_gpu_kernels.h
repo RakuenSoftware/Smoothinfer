@@ -810,7 +810,7 @@ k_hc_write_norm_q8_1_mb_1024(float* __restrict__ H,
     __shared__ float s_w[32];
     if (lane == 0u) s_w[warp] = ss;
     __syncthreads();
-    const float tot = subwarp32_sum(s_w[lane]);
+    const float tot = subwarp32_allreduce_sum(s_w[lane]);
     const float inv_rms = rsqrtf(tot / static_cast<float>(hidden_dim) + eps);
 
     const std::size_t slab_base = static_cast<std::size_t>(tc) * n_slabs;
@@ -877,7 +877,7 @@ k_hc_write_norm_q8_1_m1_1024(float* __restrict__ H,
     __shared__ float s_w[32];
     if (lane == 0u) s_w[warp] = ss;
     __syncthreads();
-    const float tot = subwarp32_sum(s_w[lane]);
+    const float tot = subwarp32_allreduce_sum(s_w[lane]);
     const float inv_rms = rsqrtf(tot / static_cast<float>(hidden_dim) + eps);
 
     const uint32_t slab_base = c * n_slabs;
@@ -3510,7 +3510,8 @@ k_gdn_recurrence_prefill_vtile(const float* __restrict__ ConvOut,
                                uint32_t a_is_neg_exp, uint32_t tiled_v_heads,
                                uint32_t householder_count, float decay_min,
                                float* __restrict__ SnapSsm = nullptr,
-                               std::size_t snap_ssm_stride = 0u) {
+                               std::size_t snap_ssm_stride = 0u,
+                               uint32_t fuse_l2norm = 0u) {
     const uint32_t vh = blockIdx.x;
     const uint32_t v_base = blockIdx.y * 8u;
     if (vh >= n_v_heads || v_base >= head_v_dim) return;
@@ -3545,7 +3546,11 @@ k_gdn_recurrence_prefill_vtile(const float* __restrict__ ConvOut,
     __shared__ float s_v[kChunkT][8];
     __shared__ float s_dec[kChunkT];
     __shared__ float s_beta[kChunkT];
+    __shared__ float s_nq[kChunkT][4];
+    __shared__ float s_nk[kChunkT][4];
 
+    const uint32_t warp = tid >> 5u;
+    const uint32_t lane = tid & 31u;
     const bool has_decay = (AlphaSep != nullptr) || (BA != nullptr && R == 1u && ba_stride >= 2u * n_v_heads);
 
     if (R == 1u) {
@@ -3554,8 +3559,18 @@ k_gdn_recurrence_prefill_vtile(const float* __restrict__ ConvOut,
             for (uint32_t b = 0u; b < cnt; ++b) {
                 const uint32_t t = t0 + b;
                 const float* c_row = ConvOut + static_cast<std::size_t>(t) * conv_dim;
-                s_q[b][tid] = c_row[kh * 128u + tid];
-                s_k[b][tid] = c_row[q_dim + kh * 128u + tid];
+                const float qv = c_row[kh * 128u + tid];
+                const float kv = c_row[q_dim + kh * 128u + tid];
+                s_q[b][tid] = qv;
+                s_k[b][tid] = kv;
+                if (fuse_l2norm) {
+                    const float qs = subwarp32_sum(qv * qv);
+                    const float ks = subwarp32_sum(kv * kv);
+                    if (lane == 0u) {
+                        s_nq[b][warp] = qs;
+                        s_nk[b][warp] = ks;
+                    }
+                }
                 if (tid < 8u) {
                     s_v[b][tid] = c_row[2u * q_dim + vh * head_v_dim + v_base + tid];
                 }
@@ -3587,10 +3602,18 @@ k_gdn_recurrence_prefill_vtile(const float* __restrict__ ConvOut,
             for (uint32_t b = 0u; b < cnt; ++b) {
                 const float dec  = s_dec[b];
                 const float beta = s_beta[b];
-                const float4 k0 = *reinterpret_cast<const float4*>(&s_k[b][k_off + 0u]);
-                const float4 k1 = *reinterpret_cast<const float4*>(&s_k[b][k_off + 4u]);
-                const float4 q0 = *reinterpret_cast<const float4*>(&s_q[b][k_off + 0u]);
-                const float4 q1 = *reinterpret_cast<const float4*>(&s_q[b][k_off + 4u]);
+                float4 k0 = *reinterpret_cast<const float4*>(&s_k[b][k_off + 0u]);
+                float4 k1 = *reinterpret_cast<const float4*>(&s_k[b][k_off + 4u]);
+                float4 q0 = *reinterpret_cast<const float4*>(&s_q[b][k_off + 0u]);
+                float4 q1 = *reinterpret_cast<const float4*>(&s_q[b][k_off + 4u]);
+                if (fuse_l2norm) {
+                    const float inv_k = rsqrtf((s_nk[b][0] + s_nk[b][1] + s_nk[b][2] + s_nk[b][3]) + 1e-6f);
+                    const float inv_q = rsqrtf((s_nq[b][0] + s_nq[b][1] + s_nq[b][2] + s_nq[b][3]) + 1e-6f) * 0.08838834764831845f;
+                    k0.x *= inv_k; k0.y *= inv_k; k0.z *= inv_k; k0.w *= inv_k;
+                    k1.x *= inv_k; k1.y *= inv_k; k1.z *= inv_k; k1.w *= inv_k;
+                    q0.x *= inv_q; q0.y *= inv_q; q0.z *= inv_q; q0.w *= inv_q;
+                    q1.x *= inv_q; q1.y *= inv_q; q1.z *= inv_q; q1.w *= inv_q;
+                }
 
                 s_reg[0] *= dec; s_reg[1] *= dec; s_reg[2] *= dec; s_reg[3] *= dec;
                 s_reg[4] *= dec; s_reg[5] *= dec; s_reg[6] *= dec; s_reg[7] *= dec;
@@ -3654,7 +3677,12 @@ k_gdn_recurrence_prefill_vtile(const float* __restrict__ ConvOut,
     } else {
         for (uint32_t t = 0u; t < seq_len; ++t) {
             const float* c_row = ConvOut + static_cast<std::size_t>(t) * conv_dim;
-            s_q[0][tid] = c_row[kh * 128u + tid];
+            const float qv = c_row[kh * 128u + tid];
+            s_q[0][tid] = qv;
+            if (fuse_l2norm) {
+                const float qs = subwarp32_sum(qv * qv);
+                if (lane == 0u) s_nq[0][warp] = qs;
+            }
             float dec0 = 1.0f;
             if (has_decay) {
                 const float a_raw = AlphaSep
@@ -3670,7 +3698,12 @@ k_gdn_recurrence_prefill_vtile(const float* __restrict__ ConvOut,
             for (uint32_t step = 0u; step < R; ++step) {
                 const float dec = (step == 0u) ? dec0 : 1.0f;
                 const bool is_last = (step + 1u == R);
-                s_k[0][tid] = c_row[q_dim + (step * n_k_heads + kh) * 128u + tid];
+                const float kv = c_row[q_dim + (step * n_k_heads + kh) * 128u + tid];
+                s_k[0][tid] = kv;
+                if (fuse_l2norm) {
+                    const float ks = subwarp32_sum(kv * kv);
+                    if (lane == 0u) s_nk[0][warp] = ks;
+                }
                 if (tid < 8u) {
                     s_v[0][tid] = c_row[(1u + R) * q_dim + (step * n_v_heads + vh) * head_v_dim + v_base + tid];
                 }
@@ -3681,8 +3714,13 @@ k_gdn_recurrence_prefill_vtile(const float* __restrict__ ConvOut,
                     const float b_raw = BA[static_cast<std::size_t>(t) * ba_stride + step * n_v_heads + vh];
                     beta = 1.0f / (1.0f + expf(-b_raw));
                 }
-                const float4 k0 = *reinterpret_cast<const float4*>(&s_k[0][k_off + 0u]);
-                const float4 k1 = *reinterpret_cast<const float4*>(&s_k[0][k_off + 4u]);
+                float4 k0 = *reinterpret_cast<const float4*>(&s_k[0][k_off + 0u]);
+                float4 k1 = *reinterpret_cast<const float4*>(&s_k[0][k_off + 4u]);
+                if (fuse_l2norm) {
+                    const float inv_k = rsqrtf((s_nk[0][0] + s_nk[0][1] + s_nk[0][2] + s_nk[0][3]) + 1e-6f);
+                    k0.x *= inv_k; k0.y *= inv_k; k0.z *= inv_k; k0.w *= inv_k;
+                    k1.x *= inv_k; k1.y *= inv_k; k1.z *= inv_k; k1.w *= inv_k;
+                }
                 s_reg[0] *= dec; s_reg[1] *= dec; s_reg[2] *= dec; s_reg[3] *= dec;
                 s_reg[4] *= dec; s_reg[5] *= dec; s_reg[6] *= dec; s_reg[7] *= dec;
 
@@ -3709,8 +3747,13 @@ k_gdn_recurrence_prefill_vtile(const float* __restrict__ ConvOut,
                 s_reg[6] = fmaf(delta, k1.z, s_reg[6]);
                 s_reg[7] = fmaf(delta, k1.w, s_reg[7]);
                 if (is_last) {
-                    const float4 q0 = *reinterpret_cast<const float4*>(&s_q[0][k_off + 0u]);
-                    const float4 q1 = *reinterpret_cast<const float4*>(&s_q[0][k_off + 4u]);
+                    float4 q0 = *reinterpret_cast<const float4*>(&s_q[0][k_off + 0u]);
+                    float4 q1 = *reinterpret_cast<const float4*>(&s_q[0][k_off + 4u]);
+                    if (fuse_l2norm) {
+                        const float inv_q = rsqrtf((s_nq[0][0] + s_nq[0][1] + s_nq[0][2] + s_nq[0][3]) + 1e-6f) * 0.08838834764831845f;
+                        q0.x *= inv_q; q0.y *= inv_q; q0.z *= inv_q; q0.w *= inv_q;
+                        q1.x *= inv_q; q1.y *= inv_q; q1.z *= inv_q; q1.w *= inv_q;
+                    }
                     float out_p = fmaf(s_reg[0], q0.x, fmaf(s_reg[1], q0.y, fmaf(s_reg[2], q0.z, fmaf(s_reg[3], q0.w,
                                   fmaf(s_reg[4], q1.x, fmaf(s_reg[5], q1.y, fmaf(s_reg[6], q1.z, s_reg[7] * q1.w)))))));
 #if defined(__CUDACC__)
@@ -3744,6 +3787,158 @@ k_gdn_recurrence_prefill_vtile(const float* __restrict__ ConvOut,
     float4* s4 = reinterpret_cast<float4*>(S_head + static_cast<std::size_t>(iv) * 128u + k_off);
     s4[0] = make_float4(s_reg[0], s_reg[1], s_reg[2], s_reg[3]);
     s4[1] = make_float4(s_reg[4], s_reg[5], s_reg[6], s_reg[7]);
+}
+
+// Dedicated Gated DeltaProduct (R == 2 or R == 3, e.g. NemoChonk-Nano-95B R=3) V-tiled recurrent kernel:
+// - 4 V-rows/block x 32 lanes/row (block=128) -> 2x more blocks/CU (192 blocks = 2.00/CU = 8 waves/CU!)
+// - Half the s_reg VGPRs (4 floats vs 8), zero VGPR pollution to R==1 kernel
+// - Batched kChunkT=4 chunk prefetch + fused L2-norm + 1 barrier/chunk (vs 16-24 barriers!) + NT SnapSsm stores!
+template <uint32_t R_FIXED>
+__global__ void __launch_bounds__(128)
+k_gdn_recurrence_prefill_vtile_r(const float* __restrict__ ConvOut,
+                                 const float* __restrict__ BA, uint32_t ba_stride,
+                                 const float* __restrict__ AlphaSep,
+                                 const float* __restrict__ ALog,
+                                 const float* __restrict__ DtBias,
+                                 float* __restrict__ SsmState,
+                                 float* __restrict__ OutRaw,
+                                 uint32_t seq_len, uint32_t conv_dim,
+                                 uint32_t n_k_heads, uint32_t n_v_heads,
+                                 uint32_t head_v_dim,
+                                 uint32_t a_is_neg_exp, uint32_t tiled_v_heads,
+                                 float decay_min,
+                                 float* __restrict__ SnapSsm = nullptr,
+                                 std::size_t snap_ssm_stride = 0u,
+                                 uint32_t fuse_l2norm = 1u) {
+    static_assert(R_FIXED >= 2u && R_FIXED <= 3u, "R_FIXED must be 2 or 3");
+    const uint32_t vh     = blockIdx.x;
+    const uint32_t v_base = blockIdx.y * 4u;
+    if (vh >= n_v_heads || v_base >= head_v_dim) return;
+
+    const uint32_t tid      = threadIdx.x;
+    const uint32_t warp     = tid >> 5u;   // 0..3 -> local_iv (1 wave32 per V-row)
+    const uint32_t lane     = tid & 31u;   // 0..31 -> 4 contiguous K-elements (1 float4)
+    const uint32_t iv       = v_base + warp;
+    const uint32_t k_off    = lane << 2u;
+
+    const uint32_t kv_repeat = (n_k_heads > 0u) ? (n_v_heads / n_k_heads) : 1u;
+    const uint32_t kh = (tiled_v_heads && n_k_heads > 0u) ? (vh % n_k_heads)
+                                                          : (vh / (kv_repeat > 0u ? kv_repeat : 1u));
+    const uint32_t q_dim = n_k_heads * 128u;
+    const float bias_v = DtBias ? DtBias[vh] : 0.0f;
+    const float neg_a_exp = ALog ? (a_is_neg_exp ? ALog[vh] : -expf(ALog[vh])) : -1.0f;
+
+    float* S_head = SsmState + static_cast<std::size_t>(vh) * head_v_dim * 128u;
+    float s0, s1, s2, s3;
+    {
+        const float4 sv = *reinterpret_cast<const float4*>(S_head + static_cast<std::size_t>(iv) * 128u + k_off);
+        s0 = sv.x; s1 = sv.y; s2 = sv.z; s3 = sv.w;
+    }
+
+    constexpr uint32_t kChunkT = 4u;
+    __shared__ alignas(16) float s_q[kChunkT][128];
+    __shared__ alignas(16) float s_k[R_FIXED][kChunkT][128];
+    __shared__ float s_v[R_FIXED][kChunkT][4];
+    __shared__ float s_dec[kChunkT];
+    __shared__ float s_beta[R_FIXED][kChunkT];
+    __shared__ float s_nq[kChunkT][4];
+    __shared__ float s_nk[R_FIXED][kChunkT][4];
+
+    const bool has_decay = (AlphaSep != nullptr);
+
+    for (uint32_t t0 = 0u; t0 < seq_len; t0 += kChunkT) {
+        const uint32_t cnt = (seq_len - t0 < kChunkT) ? (seq_len - t0) : kChunkT;
+        for (uint32_t b = 0u; b < cnt; ++b) {
+            const uint32_t t = t0 + b;
+            const float* c_row = ConvOut + static_cast<std::size_t>(t) * conv_dim;
+            const float qv = c_row[kh * 128u + tid];
+            s_q[b][tid] = qv;
+            if (fuse_l2norm) {
+                const float qs = subwarp32_sum(qv * qv);
+                if (lane == 0u) s_nq[b][warp] = qs;
+            }
+            #pragma unroll
+            for (uint32_t r = 0u; r < R_FIXED; ++r) {
+                const float kv = c_row[(1u + r) * q_dim + kh * 128u + tid];
+                s_k[r][b][tid] = kv;
+                if (fuse_l2norm) {
+                    const float ks = subwarp32_sum(kv * kv);
+                    if (lane == 0u) s_nk[r][b][warp] = ks;
+                }
+                if (tid < 4u) {
+                    s_v[r][b][tid] = c_row[(1u + R_FIXED) * q_dim + (r * n_v_heads + vh) * head_v_dim + v_base + tid];
+                }
+            }
+        }
+        if (tid < cnt) {
+            const uint32_t t = t0 + tid;
+            float dec = 1.0f;
+            if (has_decay) {
+                const float a_raw = AlphaSep[static_cast<std::size_t>(t) * n_v_heads + vh];
+                const float x_sp = a_raw + bias_v;
+                const float sp = (x_sp > 20.0f) ? x_sp
+                                                : (x_sp > 0.0f ? (x_sp + log1pf(expf(-x_sp))) : log1pf(expf(x_sp)));
+                float g = neg_a_exp * sp;
+                if (decay_min < 0.0f) g = fmaxf(decay_min, fminf(0.0f, g));
+                dec = __expf(g);
+            }
+            s_dec[tid] = dec;
+            #pragma unroll
+            for (uint32_t r = 0u; r < R_FIXED; ++r) {
+                float bv = 1.0f;
+                if (BA) {
+                    bv = __frcp_rn(1.0f + __expf(-BA[static_cast<std::size_t>(t) * ba_stride + r * n_v_heads + vh]));
+                }
+                s_beta[r][tid] = bv;
+            }
+        }
+        __syncthreads();
+
+        for (uint32_t b = 0u; b < cnt; ++b) {
+            const float dec = s_dec[b];
+            s0 *= dec; s1 *= dec; s2 *= dec; s3 *= dec;
+            #pragma unroll
+            for (uint32_t r = 0u; r < R_FIXED; ++r) {
+                const float beta = s_beta[r][b];
+                float4 kv = *reinterpret_cast<const float4*>(&s_k[r][b][k_off]);
+                if (fuse_l2norm) {
+                    const float inv_k = rsqrtf((s_nk[r][b][0] + s_nk[r][b][1] + s_nk[r][b][2] + s_nk[r][b][3]) + 1e-6f);
+                    kv.x *= inv_k; kv.y *= inv_k; kv.z *= inv_k; kv.w *= inv_k;
+                }
+                const float pred = subwarp32_allreduce_sum(fmaf(s0, kv.x, fmaf(s1, kv.y, fmaf(s2, kv.z, s3 * kv.w))));
+                const float delta = beta * (s_v[r][b][warp] - pred);
+                s0 = fmaf(delta, kv.x, s0);
+                s1 = fmaf(delta, kv.y, s1);
+                s2 = fmaf(delta, kv.z, s2);
+                s3 = fmaf(delta, kv.w, s3);
+            }
+
+            float4 q0 = *reinterpret_cast<const float4*>(&s_q[b][k_off]);
+            if (fuse_l2norm) {
+                const float inv_q = rsqrtf((s_nq[b][0] + s_nq[b][1] + s_nq[b][2] + s_nq[b][3]) + 1e-6f) * 0.08838834764831845f;
+                q0.x *= inv_q; q0.y *= inv_q; q0.z *= inv_q; q0.w *= inv_q;
+            }
+            const float oh_val = subwarp32_sum(fmaf(s0, q0.x, fmaf(s1, q0.y, fmaf(s2, q0.z, s3 * q0.w))));
+            if (lane == 0u) {
+                OutRaw[(static_cast<std::size_t>(t0 + b) * n_v_heads + vh) * head_v_dim + iv] = oh_val;
+            }
+            if (SnapSsm && (t0 + b + 1u) < seq_len) {
+                float4* dst4 = reinterpret_cast<float4*>(
+                    SnapSsm + static_cast<std::size_t>(t0 + b) * snap_ssm_stride +
+                    static_cast<std::size_t>(vh) * head_v_dim * 128u +
+                    static_cast<std::size_t>(iv) * 128u + k_off);
+#if defined(__HIP_DEVICE_COMPILE__)
+                using si_v4f = float __attribute__((ext_vector_type(4)));
+                __builtin_nontemporal_store((si_v4f){s0, s1, s2, s3}, reinterpret_cast<si_v4f*>(dst4));
+#else
+                *dst4 = make_float4(s0, s1, s2, s3);
+#endif
+            }
+        }
+        if (t0 + kChunkT < seq_len) __syncthreads();
+    }
+
+    *reinterpret_cast<float4*>(S_head + static_cast<std::size_t>(iv) * 128u + k_off) = make_float4(s0, s1, s2, s3);
 }
 
 // 100%-parallel per-head RMSNorm + output gating across all (seq_len * n_v_heads) heads!
@@ -7554,26 +7749,28 @@ k_moe_grouped_up_relu_sqr_mxfp4_split_rdna3(const uint32_t* __restrict__ X_f16x2
 
 #if SI_HIP_HAS_RDNA3_FDOT2
 __device__ __forceinline__ float rdna3_mxfp4_u4_dot_f16x2_4(uint4 w4, const uint4* a4) {
-    const uint4 a0 = a4[0], a1 = a4[1], a2 = a4[2], a3 = a4[3];
-    float d0 = 0.0f;
+    const uint4 a0 = a4[0];
+    const uint4 a1 = a4[1];
+    float d0 = 0.0f, d1 = 0.0f;
     d0 = rdna3_fdot2_u32(rdna3_e2m1_pair_to_f16x2( w4.x        & 15u, (w4.x >>  8u) & 15u), a0.x, d0);
-    d0 = rdna3_fdot2_u32(rdna3_e2m1_pair_to_f16x2((w4.x >> 16u) & 15u, (w4.x >> 24u) & 15u), a0.y, d0);
+    d1 = rdna3_fdot2_u32(rdna3_e2m1_pair_to_f16x2((w4.x >> 16u) & 15u, (w4.x >> 24u) & 15u), a0.y, d1);
     d0 = rdna3_fdot2_u32(rdna3_e2m1_pair_to_f16x2( w4.y        & 15u, (w4.y >>  8u) & 15u), a0.z, d0);
-    d0 = rdna3_fdot2_u32(rdna3_e2m1_pair_to_f16x2((w4.y >> 16u) & 15u, (w4.y >> 24u) & 15u), a0.w, d0);
+    d1 = rdna3_fdot2_u32(rdna3_e2m1_pair_to_f16x2((w4.y >> 16u) & 15u, (w4.y >> 24u) & 15u), a0.w, d1);
+    const uint4 a2 = a4[2];
     d0 = rdna3_fdot2_u32(rdna3_e2m1_pair_to_f16x2( w4.z        & 15u, (w4.z >>  8u) & 15u), a1.x, d0);
-    d0 = rdna3_fdot2_u32(rdna3_e2m1_pair_to_f16x2((w4.z >> 16u) & 15u, (w4.z >> 24u) & 15u), a1.y, d0);
+    d1 = rdna3_fdot2_u32(rdna3_e2m1_pair_to_f16x2((w4.z >> 16u) & 15u, (w4.z >> 24u) & 15u), a1.y, d1);
     d0 = rdna3_fdot2_u32(rdna3_e2m1_pair_to_f16x2( w4.w        & 15u, (w4.w >>  8u) & 15u), a1.z, d0);
-    d0 = rdna3_fdot2_u32(rdna3_e2m1_pair_to_f16x2((w4.w >> 16u) & 15u, (w4.w >> 24u) & 15u), a1.w, d0);
-
+    d1 = rdna3_fdot2_u32(rdna3_e2m1_pair_to_f16x2((w4.w >> 16u) & 15u, (w4.w >> 24u) & 15u), a1.w, d1);
+    const uint4 a3 = a4[3];
     d0 = rdna3_fdot2_u32(rdna3_e2m1_pair_to_f16x2((w4.x >>  4u) & 15u, (w4.x >> 12u) & 15u), a2.x, d0);
-    d0 = rdna3_fdot2_u32(rdna3_e2m1_pair_to_f16x2((w4.x >> 20u) & 15u, (w4.x >> 28u) & 15u), a2.y, d0);
+    d1 = rdna3_fdot2_u32(rdna3_e2m1_pair_to_f16x2((w4.x >> 20u) & 15u, (w4.x >> 28u) & 15u), a2.y, d1);
     d0 = rdna3_fdot2_u32(rdna3_e2m1_pair_to_f16x2((w4.y >>  4u) & 15u, (w4.y >> 12u) & 15u), a2.z, d0);
-    d0 = rdna3_fdot2_u32(rdna3_e2m1_pair_to_f16x2((w4.y >> 20u) & 15u, (w4.y >> 28u) & 15u), a2.w, d0);
+    d1 = rdna3_fdot2_u32(rdna3_e2m1_pair_to_f16x2((w4.y >> 20u) & 15u, (w4.y >> 28u) & 15u), a2.w, d1);
     d0 = rdna3_fdot2_u32(rdna3_e2m1_pair_to_f16x2((w4.z >>  4u) & 15u, (w4.z >> 12u) & 15u), a3.x, d0);
-    d0 = rdna3_fdot2_u32(rdna3_e2m1_pair_to_f16x2((w4.z >> 20u) & 15u, (w4.z >> 28u) & 15u), a3.y, d0);
+    d1 = rdna3_fdot2_u32(rdna3_e2m1_pair_to_f16x2((w4.z >> 20u) & 15u, (w4.z >> 28u) & 15u), a3.y, d1);
     d0 = rdna3_fdot2_u32(rdna3_e2m1_pair_to_f16x2((w4.w >>  4u) & 15u, (w4.w >> 12u) & 15u), a3.z, d0);
-    d0 = rdna3_fdot2_u32(rdna3_e2m1_pair_to_f16x2((w4.w >> 20u) & 15u, (w4.w >> 28u) & 15u), a3.w, d0);
-    return d0;
+    d1 = rdna3_fdot2_u32(rdna3_e2m1_pair_to_f16x2((w4.w >> 20u) & 15u, (w4.w >> 28u) & 15u), a3.w, d1);
+    return d0 + d1;
 }
 #endif
 
