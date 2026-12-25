@@ -298,6 +298,60 @@ int main() {
         }
     }
 
+
+    // 4. Verify large-batch double-buffered WMMA prefill (M=20 > 16, boundary N=132, K=512).
+    if (vk) {
+        const uint32_t Ml = 20, Nl = 132, Kl = 512;
+        std::vector<float> act_l(static_cast<std::size_t>(Ml) * Kl);
+        for (std::size_t i = 0; i < act_l.size(); ++i) {
+            act_l[i] = std::sin(static_cast<float>(i) * 0.013f) * 0.6f;
+        }
+        std::vector<float> a_norm_l(Ml, 0.0f);
+        for (uint32_t m = 0; m < Ml; ++m) {
+            double ns = 0.0;
+            for (uint32_t k = 0; k < Kl; ++k) ns += static_cast<double>(act_l[m * Kl + k]) * act_l[m * Kl + k];
+            a_norm_l[m] = static_cast<float>(std::sqrt(ns));
+        }
+        auto a_buf = vk->allocate(act_l.size() * sizeof(float));
+        auto c_buf = vk->allocate(static_cast<std::size_t>(Ml) * Nl * sizeof(float));
+        check(a_buf && c_buf, "allocate WMMA M=20 buffers");
+        check(static_cast<bool>(vk->copy_to_device(**a_buf, 0, act_l.data(), act_l.size() * sizeof(float))), "upload A M=20");
+
+        const si::DType kWmmaLarge[] = { si::DType::Q8_0, si::DType::Q4_K, si::DType::Q6_K, si::DType::Q4_0, si::DType::Q5_K };
+        for (si::DType dt : kWmmaLarge) {
+            auto w_bytes = make_valid_ggml_matrix(dt, Nl, Kl);
+            const std::size_t rb = si::dtype_nbytes(dt, Kl);
+            std::vector<float> w_f32(static_cast<std::size_t>(Nl) * Kl);
+            std::vector<float> w_norm(Nl, 0.0f);
+            for (uint32_t j = 0; j < Nl; ++j) {
+                si::dequantize_row(dt, w_bytes.data() + j * rb, w_f32.data() + j * Kl, Kl);
+                double ns = 0.0;
+                for (uint32_t k = 0; k < Kl; ++k) ns += static_cast<double>(w_f32[j * Kl + k]) * w_f32[j * Kl + k];
+                w_norm[j] = static_cast<float>(std::sqrt(ns));
+            }
+            auto b_buf = vk->allocate(w_bytes.size());
+            check(static_cast<bool>(b_buf), "allocate B M=20");
+            check(static_cast<bool>(vk->copy_to_device(**b_buf, 0, w_bytes.data(), w_bytes.size())), "upload B M=20");
+
+            si::GemmParams gp{};
+            gp.M = Ml; gp.N = Nl; gp.K = Kl; gp.trans_b = true; gp.b_dtype = dt;
+            check(static_cast<bool>(vk->op_gemm(vk->default_stream(), **a_buf, **b_buf, **c_buf, gp)), "vk WMMA M=20");
+            check(static_cast<bool>(vk->synchronize()), "vk sync M=20");
+            std::vector<float> out(static_cast<std::size_t>(Ml) * Nl);
+            check(static_cast<bool>(vk->copy_from_device(out.data(), **c_buf, 0, out.size() * sizeof(float))), "download C M=20");
+            float max_rel = 0.0f;
+            for (uint32_t m = 0; m < Ml; ++m) {
+                for (uint32_t j = 0; j < Nl; ++j) {
+                    const float ref = ref_dot_f32(act_l.data() + m * Kl, w_f32.data() + j * Kl, Kl);
+                    const float denom = std::max(1e-3f, a_norm_l[m] * w_norm[j]);
+                    max_rel = std::max(max_rel, std::fabs(ref - out[m * Nl + j]) / denom);
+                }
+            }
+            std::printf("  [vk:0 M=20] %-8s prefill_rel=%.5f\n", si::dtype_name(dt), max_rel);
+            check(max_rel < 5e-4f, "WMMA M=20 double-buffered parity");
+        }
+    }
+
     if (g_fail == 0) {
         std::printf("[PASS] test_ggml_quants_simd (19 GGUF formats + AVX-512 VNNI/BF16 + Vulkan)\n");
         return 0;
