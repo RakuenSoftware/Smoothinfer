@@ -1779,7 +1779,7 @@ void TransformerModel::cputail_begin_step(uint32_t /*seq_q*/) {
                         const std::size_t tid = t_beg;
                         const std::size_t b = (up_total * tid) / n_thr;
                         const std::size_t e = (up_total * (tid + 1u)) / n_thr;
-                        float tmp32[8 * 32];
+                        float tmp32[64 * 32];
                         for (std::size_t task = b; task < e; ++task) {
                             const uint32_t eid = active_eids_ptr[task / nb_ff];
                             const uint32_t blk = static_cast<uint32_t>(task % nb_ff);
