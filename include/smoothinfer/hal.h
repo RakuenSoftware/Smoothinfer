@@ -416,6 +416,27 @@ public:
         return Status::unimplemented(info().id + ": op_add not implemented");
     }
 
+    // Optional fused Gate + Up + SiLU/GELU*Mul: act = act_fn(x @ W_gate^T) * (x @ W_up^T).
+    virtual Status op_fused_gate_up_silu(Stream& stream, const Buffer& x,
+                                         const Buffer& w_gate, const Buffer& w_up, Buffer& act,
+                                         uint32_t M, uint32_t FF, uint32_t H,
+                                         DType gate_dt, DType up_dt, bool gelu) {
+        (void)stream; (void)x; (void)w_gate; (void)w_up; (void)act;
+        (void)M; (void)FF; (void)H; (void)gate_dt; (void)up_dt; (void)gelu;
+        return Status::unimplemented(info().id + ": op_fused_gate_up_silu not implemented");
+    }
+
+    // Optional fused Q + K + V projections sharing one input quantization & parallel barrier.
+    virtual Status op_fused_qkv(Stream& stream, const Buffer& x,
+                                const Buffer& wq, const Buffer& wk, const Buffer& wv,
+                                Buffer& q, Buffer& k, Buffer& v,
+                                uint32_t M, uint32_t Q_dim, uint32_t KV_dim, uint32_t H,
+                                DType q_dt, DType k_dt, DType v_dt) {
+        (void)stream; (void)x; (void)wq; (void)wk; (void)wv; (void)q; (void)k; (void)v;
+        (void)M; (void)Q_dim; (void)KV_dim; (void)H; (void)q_dt; (void)k_dt; (void)v_dt;
+        return Status::unimplemented(info().id + ": op_fused_qkv not implemented");
+    }
+
     // Fused residual add + RMSNorm: h_out = a + b; y_norm = rmsnorm(h_out, w).
     virtual Status op_add_rmsnorm(Stream& stream, const Buffer& a, const Buffer& b,
                                   const Buffer& w, Buffer& h_out, Buffer& y_norm,

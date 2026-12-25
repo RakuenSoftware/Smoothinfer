@@ -31,6 +31,8 @@
 #include "f32_to_f16_spv.hpp"
 #include "gemm_quant_wmma_m16_spv.hpp"
 #include "gemm_quant_q4_k_spv.hpp"
+#include "gemm_quant_gate_up_silu_q4_k_spv.hpp"
+#include "gemm_quant_gate_up_silu_q8_0_spv.hpp"
 #include "gemm_quant_q6_k_spv.hpp"
 #include "gemm_quant_q8_0_spv.hpp"
 #include "gemm_quant_spv.hpp"
@@ -194,6 +196,8 @@ public:
             destroy_pipeline(pipe_gemm_quant_q8_0_);
             destroy_pipeline(pipe_gemm_quant_q4_k_);
             destroy_pipeline(pipe_gemm_quant_q6_k_);
+            destroy_pipeline(pipe_gate_up_silu_q4_k_);
+            destroy_pipeline(pipe_gate_up_silu_q8_0_);
             for (auto& wp : pipe_gemm_quant_wmma_) destroy_pipeline(wp);
             for (auto& wp : pipe_gemm_quant_wmma_m16_) destroy_pipeline(wp);
             destroy_pipeline(pipe_attention_);
@@ -332,6 +336,10 @@ public:
             enabled_exts.push_back(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
         }
         has_wmma_f16_ = enable_coop;
+        const bool want_push_desc = (avail_exts.count(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME) > 0);
+        if (want_push_desc) {
+            enabled_exts.push_back(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
+        }
 
         VkPhysicalDeviceCooperativeMatrixFeaturesKHR coop_feat_en{};
         coop_feat_en.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR;
@@ -376,6 +384,12 @@ public:
         }
 
         vkGetDeviceQueue(device_, queue_family_, 0, &queue_);
+
+        if (want_push_desc) {
+            push_desc_fn_ = reinterpret_cast<PFN_vkCmdPushDescriptorSetKHR>(
+                vkGetDeviceProcAddr(device_, "vkCmdPushDescriptorSetKHR"));
+            has_push_desc_ = (push_desc_fn_ != nullptr);
+        }
 
         if (supports_dmabuf_) {
             get_memory_fd_fn_ = reinterpret_cast<PFN_vkGetMemoryFdKHR>(
@@ -444,6 +458,8 @@ public:
             if (!(st = create_pipeline(spirv::gemm_quant_q8_0_spv, spirv::gemm_quant_q8_0_spv_words, 3, 24, pipe_gemm_quant_q8_0_, 32u))) return st;
             if (!(st = create_pipeline(spirv::gemm_quant_q4_k_spv, spirv::gemm_quant_q4_k_spv_words, 3, 24, pipe_gemm_quant_q4_k_, 32u))) return st;
             if (!(st = create_pipeline(spirv::gemm_quant_q6_k_spv, spirv::gemm_quant_q6_k_spv_words, 3, 24, pipe_gemm_quant_q6_k_, 32u))) return st;
+            if (!(st = create_pipeline(spirv::gemm_quant_gate_up_silu_q4_k_spv, spirv::gemm_quant_gate_up_silu_q4_k_spv_words, 4, 12, pipe_gate_up_silu_q4_k_, 32u))) return st;
+            if (!(st = create_pipeline(spirv::gemm_quant_gate_up_silu_q8_0_spv, spirv::gemm_quant_gate_up_silu_q8_0_spv_words, 4, 12, pipe_gate_up_silu_q8_0_, 32u))) return st;
         }
         if (has_wmma_f16_) {
             for (uint32_t dt = 0u; dt < 10u; ++dt) {
@@ -913,6 +929,27 @@ public:
         return out;
     }
 
+    Status op_fused_gate_up_silu(Stream&, const Buffer& x,
+                                 const Buffer& w_gate, const Buffer& w_up, Buffer& act,
+                                 uint32_t M, uint32_t FF, uint32_t H,
+                                 DType gate_dt, DType up_dt, bool gelu) override {
+        if (!has_subgroup_size_32_ || M != 1u || gate_dt != up_dt || FF == 0u || H == 0u) {
+            return Status::unimplemented("vulkan op_fused_gate_up_silu: fallback");
+        }
+        const uint64_t work = 2ull * static_cast<uint64_t>(FF) * H;
+        struct Push { uint32_t N, K, use_gelu; } pc{FF, H, gelu ? 1u : 0u};
+        const uint32_t gx = (FF + 3u) / 4u;
+        if (gate_dt == DType::Q4_K && (H & 255u) == 0u) {
+            return dispatch_compute(pipe_gate_up_silu_q4_k_, {&x, &w_gate, &w_up, &act},
+                                    &pc, sizeof(pc), gx, 1, 1, 1u << 3, work);
+        }
+        if (gate_dt == DType::Q8_0 && (H & 63u) == 0u) {
+            return dispatch_compute(pipe_gate_up_silu_q8_0_, {&x, &w_gate, &w_up, &act},
+                                    &pc, sizeof(pc), gx, 1, 1, 1u << 3, work);
+        }
+        return Status::unimplemented("vulkan op_fused_gate_up_silu: dtype fallback");
+    }
+
     Status op_silu_mul(Stream&, const Buffer& gate, const Buffer& up, Buffer& y,
                        const SiluMulParams& p) override {
         if (p.count == 0) return Status::ok();
@@ -1314,6 +1351,7 @@ private:
 
         VkDescriptorSetLayoutCreateInfo dslci{};
         dslci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+        dslci.flags = has_push_desc_ ? static_cast<VkDescriptorSetLayoutCreateFlags>(VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR) : 0u;
         dslci.bindingCount = num_bindings;
         dslci.pBindings = bindings.data();
         VkResult r = vkCreateDescriptorSetLayout(device_, &dslci, nullptr, &out.dsl);
@@ -1434,6 +1472,7 @@ private:
         recording_ = true;
         recorded_ops_ = 0;
         batch_work_units_ = 0;
+        last_bound_pipeline_ = VK_NULL_HANDLE;
         dirty_write_bufs_.clear();
         pending_read_bufs_.clear();
         return Status::ok();
@@ -1462,7 +1501,7 @@ private:
         cached_a_f16_src_ = VK_NULL_HANDLE;
         cached_a_f16_elems_ = 0;
         if (r != VK_SUCCESS) {
-            vkResetDescriptorPool(device_, desc_pool_, 0);
+            if (!has_push_desc_) vkResetDescriptorPool(device_, desc_pool_, 0);
             for (const auto& h : pending_retire_) recycle_or_destroy_locked(h);
             pending_retire_.clear();
             pending_retire_bytes_ = 0;
@@ -1479,8 +1518,8 @@ private:
             r = vkWaitForFences(device_, 1, &fence_, VK_TRUE, UINT64_MAX);
         }
 
-        // Bulk-reset all transient descriptor sets in O(1) and recycle retired buffers!
-        vkResetDescriptorPool(device_, desc_pool_, 0);
+        // Bulk-reset all transient descriptor sets in O(1) (skipped when using push descriptors!)
+        if (!has_push_desc_) vkResetDescriptorPool(device_, desc_pool_, 0);
         for (const auto& h : pending_retire_) {
             recycle_or_destroy_locked(h);
         }
@@ -1566,15 +1605,17 @@ private:
         Status st = begin_batch_locked();
         if (!st) return st;
 
-        VkDescriptorSetAllocateInfo dsai{};
-        dsai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
-        dsai.descriptorPool = desc_pool_;
-        dsai.descriptorSetCount = 1;
-        dsai.pSetLayouts = &pipe.dsl;
         VkDescriptorSet dset = VK_NULL_HANDLE;
-        VkResult r = vkAllocateDescriptorSets(device_, &dsai, &dset);
-        if (r != VK_SUCCESS) {
-            return Status::device_error("vkAllocateDescriptorSets failed: " + vk_result_str(r));
+        if (!has_push_desc_) {
+            VkDescriptorSetAllocateInfo dsai{};
+            dsai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+            dsai.descriptorPool = desc_pool_;
+            dsai.descriptorSetCount = 1;
+            dsai.pSetLayouts = &pipe.dsl;
+            VkResult r = vkAllocateDescriptorSets(device_, &dsai, &dset);
+            if (r != VK_SUCCESS) {
+                return Status::device_error("vkAllocateDescriptorSets failed: " + vk_result_str(r));
+            }
         }
 
         VkDescriptorBufferInfo buf_infos[8];
@@ -1604,7 +1645,9 @@ private:
             writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
             writes[i].pBufferInfo = &buf_infos[i];
         }
-        vkUpdateDescriptorSets(device_, static_cast<uint32_t>(buffers.size()), writes, 0, nullptr);
+        if (!has_push_desc_) {
+            vkUpdateDescriptorSets(device_, static_cast<uint32_t>(buffers.size()), writes, 0, nullptr);
+        }
 
         // Emit compute barrier ONLY on actual RAW/WAW/WAR buffer hazards so independent Q/K/V and gate/up GEMMs overlap!
         if (need_barrier) {
@@ -1620,9 +1663,17 @@ private:
             pending_read_bufs_.clear();
         }
 
-        vkCmdBindPipeline(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, pipe.pipeline);
-        vkCmdBindDescriptorSets(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, pipe.layout,
-                                0, 1, &dset, 0, nullptr);
+        if (pipe.pipeline != last_bound_pipeline_) {
+            vkCmdBindPipeline(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, pipe.pipeline);
+            last_bound_pipeline_ = pipe.pipeline;
+        }
+        if (has_push_desc_) {
+            push_desc_fn_(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, pipe.layout, 0,
+                          static_cast<uint32_t>(buffers.size()), writes);
+        } else {
+            vkCmdBindDescriptorSets(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, pipe.layout,
+                                    0, 1, &dset, 0, nullptr);
+        }
         if (push_data && push_size > 0) {
             vkCmdPushConstants(cmd_buf_, pipe.layout, VK_SHADER_STAGE_COMPUTE_BIT,
                                0, push_size, push_data);
@@ -1680,6 +1731,9 @@ private:
     bool has_wmma_f16_ = false;
     bool has_attn_wmma_ = false;
     bool has_splitk_gqa_ = false;
+    bool has_push_desc_ = false;
+    VkPipeline last_bound_pipeline_ = VK_NULL_HANDLE;
+    PFN_vkCmdPushDescriptorSetKHR push_desc_fn_ = nullptr;
     PFN_vkGetMemoryFdKHR get_memory_fd_fn_ = nullptr;
     PFN_vkGetMemoryFdPropertiesKHR get_memory_fd_props_fn_ = nullptr;
 
@@ -1704,6 +1758,8 @@ private:
     PipelineBundle pipe_gemm_quant_q8_0_{};
     PipelineBundle pipe_gemm_quant_q4_k_{};
     PipelineBundle pipe_gemm_quant_q6_k_{};
+    PipelineBundle pipe_gate_up_silu_q4_k_{};
+    PipelineBundle pipe_gate_up_silu_q8_0_{};
     PipelineBundle pipe_gemm_quant_wmma_[10]{};
     PipelineBundle pipe_gemm_quant_wmma_m16_[10]{};
     PipelineBundle pipe_attention_512_{};

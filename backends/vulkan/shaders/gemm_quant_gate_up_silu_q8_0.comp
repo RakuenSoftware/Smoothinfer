@@ -1,0 +1,105 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Fused Wave32 Q8_0 Decode Gate + Up + SiLU/GELU*Mul (M == 1, K % 64 == 0):
+// - Computes Act[col] = act(dot(A, W_gate[col])) * dot(A, W_up[col]) in ONE dispatch!
+// - Reuses 128-bit vec4 A4[] activation loads across both W_gate and W_up.
+// - Eliminates silu_mul dispatch, intermediate gate/up DRAM traffic, and a full GPU barrier!
+// - Grid: ((N + 3) / 4, 1, 1), local_size = (32, 4, 1) -> 1 col/Wave32, 4 cols/WG.
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer BufA    { vec4  A4[]; };
+layout(set = 0, binding = 1) readonly buffer BufGate { uint  G[]; };
+layout(set = 0, binding = 2) readonly buffer BufUp   { uint  U[]; };
+layout(set = 0, binding = 3) writeonly buffer BufAct { float Act[]; };
+
+layout(push_constant) uniform Push {
+    uint N;
+    uint K;
+    uint use_gelu;
+} pc;
+
+float dot_u32_i8(uint w, float a0, float a1, float a2, float a3) {
+    int iw = int(w);
+    return fma(a0, float(bitfieldExtract(iw,  0, 8)),
+           fma(a1, float(bitfieldExtract(iw,  8, 8)),
+           fma(a2, float(bitfieldExtract(iw, 16, 8)),
+               a3 * float(bitfieldExtract(iw, 24, 8)))));
+}
+
+float dot_u32_i8_v4(uint w, vec4 v) {
+    int iw = int(w);
+    return fma(v.x, float(bitfieldExtract(iw,  0, 8)),
+           fma(v.y, float(bitfieldExtract(iw,  8, 8)),
+           fma(v.z, float(bitfieldExtract(iw, 16, 8)),
+               v.w * float(bitfieldExtract(iw, 24, 8)))));
+}
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint ly   = gl_LocalInvocationID.y;
+    uint col  = gl_WorkGroupID.x * 4u + ly;
+    if (col >= pc.N) return;
+
+    uint nb_pairs = pc.K >> 6u;
+    uint base     = col * (nb_pairs * 17u);
+
+    float acc_g = 0.0;
+    float acc_u = 0.0;
+
+    for (uint p = lane; p < nb_pairs; p += 32u) {
+        uint ab4 = p << 4u;
+        uint wp  = base + p * 17u;
+
+        uint x0 = G[wp + 0u];
+        uint y0 = U[wp + 0u];
+        float dg_a = unpackHalf2x16(x0).x;
+        float du_a = unpackHalf2x16(y0).x;
+
+        vec4 v0 = A4[ab4 + 0u];
+        float sg = fma(v0.x, float(bitfieldExtract(int(x0), 16, 8)), v0.y * float(bitfieldExtract(int(x0), 24, 8)));
+        float su = fma(v0.x, float(bitfieldExtract(int(y0), 16, 8)), v0.y * float(bitfieldExtract(int(y0), 24, 8)));
+
+        vec4 prev = v0;
+        for (uint g = 1u; g <= 7u; ++g) {
+            vec4 cur = A4[ab4 + g];
+            sg += dot_u32_i8(G[wp + g], prev.z, prev.w, cur.x, cur.y);
+            su += dot_u32_i8(U[wp + g], prev.z, prev.w, cur.x, cur.y);
+            prev = cur;
+        }
+
+        uint x8 = G[wp + 8u];
+        uint y8 = U[wp + 8u];
+        sg = fma(prev.z, float(bitfieldExtract(int(x8), 0, 8)), fma(prev.w, float(bitfieldExtract(int(x8), 8, 8)), sg));
+        su = fma(prev.z, float(bitfieldExtract(int(y8), 0, 8)), fma(prev.w, float(bitfieldExtract(int(y8), 8, 8)), su));
+
+        acc_g = fma(sg, dg_a, acc_g);
+        acc_u = fma(su, du_a, acc_u);
+
+        float dg_b = unpackHalf2x16(x8).y;
+        float du_b = unpackHalf2x16(y8).y;
+        float tg = 0.0;
+        float tu = 0.0;
+        for (uint g = 0u; g < 8u; ++g) {
+            vec4 v = A4[ab4 + 8u + g];
+            tg += dot_u32_i8_v4(G[wp + 9u + g], v);
+            tu += dot_u32_i8_v4(U[wp + 9u + g], v);
+        }
+        acc_g = fma(tg, dg_b, acc_g);
+        acc_u = fma(tu, du_b, acc_u);
+    }
+
+    float g = subgroupAdd(acc_g);
+    float u = subgroupAdd(acc_u);
+
+    if (lane == 0u) {
+        float act;
+        if (pc.use_gelu != 0u) {
+            float inner = 0.7978845608028654 * (g + 0.044715 * g * g * g);
+            act = 0.5 * g * (1.0 + tanh(inner));
+        } else {
+            act = g / (1.0 + exp(-g));
+        }
+        Act[col] = act * u;
+    }
+}
