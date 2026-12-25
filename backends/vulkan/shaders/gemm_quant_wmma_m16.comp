@@ -322,6 +322,28 @@ void main() {
                 sB[sb_dst + (g << 1u) + 0u] = pack_f16_rte(vec2(v0, v1));
                 sB[sb_dst + (g << 1u) + 1u] = pack_f16_rte(vec2(v2, v3));
             }
+        } else if (B_DTYPE == 10u) {
+            uint blk  = kk >> 6u;
+            uint half_idx = (kk >> 5u) & 1u;
+            uint bw   = (n_g * (nb32 >> 1u) + blk) * 10u;
+            float d_b = uintBitsToFloat(B[bw + 0u]) * 0.5;
+            uint sp   = B[bw + 1u] >> (half_idx * 16u);
+            f16vec2 hsc0 = f16vec2(float16_t(d_b * fp8_e4m3_to_f32(sp & 0x7Fu)));
+            f16vec2 hsc1 = f16vec2(float16_t(d_b * fp8_e4m3_to_f32((sp >> 8u) & 0x7Fu)));
+            const f16vec2 k1024 = f16vec2(float16_t(1024.0));
+            uint qw   = bw + 2u + (half_idx << 2u);
+            for (uint g = 0u; g < 4u; ++g) {
+                uint w = B[qw + g];
+                f16vec2 hsc = (g < 2u) ? hsc0 : hsc1;
+                for (uint b = 0u; b < 4u; ++b) {
+                    uint b8 = (w >> (b * 8u)) & 0xFFu;
+                    uint m0 = (0xC8643210u >> ((b8 & 7u) << 2u)) & 0xFu;
+                    uint m1 = (0xC8643210u >> (((b8 >> 4u) & 7u) << 2u)) & 0xFu;
+                    uint sgn = ((b8 & 0x08u) << 12u) | ((b8 & 0x80u) << 24u);
+                    uint u_abs = pack_h2(bits_to_f16x2(0x64006400u | m0 | (m1 << 16u)) - k1024);
+                    sB[sb_dst + (g << 2u) + b] = pack_h2(bits_to_f16x2(u_abs ^ sgn) * hsc);
+                }
+            }
         }
 
         barrier();

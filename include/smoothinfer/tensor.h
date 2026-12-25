@@ -34,6 +34,7 @@ enum class DType : uint32_t {
     IQ1_S,
     IQ1_M,
     MXFP4,
+    NVFP4,
 };
 
 inline const char* dtype_name(DType dt) noexcept {
@@ -64,6 +65,7 @@ inline const char* dtype_name(DType dt) noexcept {
         case DType::IQ1_S:    return "iq1_s";
         case DType::IQ1_M:    return "iq1_m";
         case DType::MXFP4:    return "mxfp4";
+        case DType::NVFP4:    return "nvfp4";
     }
     return "unknown";
 }
@@ -85,6 +87,8 @@ inline constexpr std::size_t dtype_block_elements(DType dt) noexcept {
         case DType::IQ4_NL:
         case DType::MXFP4:
             return 32;
+        case DType::NVFP4:
+            return 64;
         case DType::Q2_K:
         case DType::Q3_K:
         case DType::Q4_K:
@@ -118,6 +122,7 @@ inline constexpr std::size_t dtype_block_bytes(DType dt) noexcept {
         case DType::Q8_0:     return 34;
         case DType::IQ4_NL:   return 18;
         case DType::MXFP4:    return 17;
+        case DType::NVFP4:    return 40;
         case DType::Q2_K:     return 84;
         case DType::Q3_K:     return 110;
         case DType::Q4_K:     return 144;
@@ -234,6 +239,7 @@ inline constexpr uint64_t IQ3_XXS  = 1ull << 21;
 inline constexpr uint64_t IQ3_S    = 1ull << 22;
 inline constexpr uint64_t IQ1_S    = 1ull << 23;
 inline constexpr uint64_t IQ1_M    = 1ull << 24;
+inline constexpr uint64_t NVFP4    = 1ull << 25;
 
 inline constexpr uint64_t AllGgml =
     Q4_0 | Q4_1 | Q5_0 | Q5_1 | Q8_0 | Q2_K | Q3_K | Q4_K | Q5_K | Q6_K |

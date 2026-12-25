@@ -254,6 +254,73 @@ int main() {
         std::cout << "  [OK] Safetensors mmap loader + Unigram tokenizer verified\n";
     }
 
+    // 3b. Write and load a HuggingFace / ModelOpt NVFP4 Safetensors directory -> native DType::NVFP4!
+    {
+        const fs::path nv_dir = tmp_dir / "hf_nvfp4";
+        fs::create_directories(nv_dir);
+        {
+            std::ofstream f(nv_dir / "config.json");
+            f << R"({"model_type":"qwen3","vocab_size":8,"hidden_size":128,"intermediate_size":256,"num_hidden_layers":1,"num_attention_heads":4,"num_key_value_heads":2,"rms_norm_eps":1e-6,"rope_theta":1000000.0})";
+        }
+        {
+            std::ofstream f(nv_dir / "tokenizer.json");
+            f << R"({"model":{"type":"Unigram","vocab":[["<unk>",0],["<bos>",0],["<eos>",0],["a",-1.0]]}})";
+        }
+
+        // Tensor: model.layers.0.mlp.up_proj.weight [N=64, K/2=64] U8 + weight_scale [64, 8] F8_E4M3 + weight_scale_2 [1] F32
+        constexpr uint32_t N = 64, K = 128;
+        std::vector<uint8_t> w_u8(N * (K / 2u));
+        std::vector<uint8_t> s_fp8(N * (K / 16u));
+        for (std::size_t i = 0; i < w_u8.size(); ++i) w_u8[i] = static_cast<uint8_t>((i * 29 + 7) & 0xFFu);
+        for (std::size_t i = 0; i < s_fp8.size(); ++i) s_fp8[i] = static_cast<uint8_t>(0x38u + (i % 16u));
+        const float scale2 = 0.0025f;
+
+        const std::size_t off_w0 = 0, off_w1 = w_u8.size();
+        const std::size_t off_s0 = off_w1, off_s1 = off_s0 + s_fp8.size();
+        const std::size_t off_s20 = off_s1, off_s21 = off_s20 + sizeof(float);
+        const std::string header =
+            "{\"model.layers.0.mlp.up_proj.weight\":{\"dtype\":\"U8\",\"shape\":[64,64],\"data_offsets\":[" +
+            std::to_string(off_w0) + "," + std::to_string(off_w1) + "]}," +
+            "\"model.layers.0.mlp.up_proj.weight_scale\":{\"dtype\":\"F8_E4M3\",\"shape\":[64,8],\"data_offsets\":[" +
+            std::to_string(off_s0) + "," + std::to_string(off_s1) + "]}," +
+            "\"model.layers.0.mlp.up_proj.weight_scale_2\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[" +
+            std::to_string(off_s20) + "," + std::to_string(off_s21) + "]}}";
+        const uint64_t hlen = header.size();
+        {
+            std::ofstream f(nv_dir / "model.safetensors", std::ios::binary);
+            f.write(reinterpret_cast<const char*>(&hlen), 8);
+            f.write(header.data(), static_cast<std::streamsize>(header.size()));
+            f.write(reinterpret_cast<const char*>(w_u8.data()), static_cast<std::streamsize>(w_u8.size()));
+            f.write(reinterpret_cast<const char*>(s_fp8.data()), static_cast<std::streamsize>(s_fp8.size()));
+            f.write(reinterpret_cast<const char*>(&scale2), sizeof(float));
+        }
+
+        auto ar_or = si::load_model_archive(nv_dir.string());
+        SI_CHECK(ar_or.is_ok());
+        const auto& ar = **ar_or;
+        const auto* wt = ar.find_tensor("model.layers.0.mlp.up_proj.weight");
+        SI_CHECK(wt != nullptr);
+        SI_CHECK(wt->dtype == si::DType::NVFP4);
+        SI_CHECK(wt->shape.size() == 2 && wt->shape[0] == N && wt->shape[1] == K);
+        SI_CHECK(wt->nbytes == N * si::dtype_nbytes(si::DType::NVFP4, K));
+        SI_CHECK(ar.find_tensor("model.layers.0.mlp.up_proj.weight_scale") == nullptr);
+        SI_CHECK(ar.find_tensor("model.layers.0.mlp.up_proj.weight_scale_2") == nullptr);
+
+        // Verify exact dequantization against ModelOpt formula
+        static constexpr float kE2M1[16] = {0.f,0.5f,1.f,1.5f,2.f,3.f,4.f,6.f,-0.f,-0.5f,-1.f,-1.5f,-2.f,-3.f,-4.f,-6.f};
+        std::vector<float> row_f32(K);
+        SI_CHECK(si::dequantize_row(si::DType::NVFP4, wt->data, row_f32.data(), K));
+        float max_d = 0.0f;
+        for (uint32_t c = 0; c < K; ++c) {
+            const uint8_t pk = w_u8[c >> 1u];
+            const uint8_t nib = (c & 1u) ? (pk >> 4u) : (pk & 0x0Fu);
+            const float exp_v = kE2M1[nib] * si::fp8_e4m3_to_f32(s_fp8[c >> 4u] & 0x7Fu) * scale2;
+            max_d = std::max(max_d, std::fabs(row_f32[c] - exp_v));
+        }
+        SI_CHECK(max_d < 1e-7f);
+        std::cout << "  [OK] ModelOpt NVFP4 Safetensors loader -> native DType::NVFP4 verified (max_diff=" << max_d << ")\n";
+    }
+
     // 4. Sampler checks (greedy + top-p/min-p)
     {
         std::vector<float> logits = {-2.0f, 0.5f, 4.2f, 1.0f, -1.0f};

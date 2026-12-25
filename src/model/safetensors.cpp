@@ -310,6 +310,7 @@ float read_scalar_f32(const WeightTensor& wt, std::size_t idx) noexcept {
 void unpack_quantized_safetensors(ModelArchive& archive) {
     const auto& cfg = archive.config;
     std::vector<std::string> fp8_targets;
+    std::vector<std::string> nvfp4_targets;
     std::vector<std::string> qweight_targets;
 
     for (const auto& [name, wt] : archive.tensors) {
@@ -318,9 +319,50 @@ void unpack_quantized_safetensors(ModelArchive& archive) {
             if (archive.find_tensor(scale_name) != nullptr) {
                 fp8_targets.push_back(name);
             }
+        } else if (wt.dtype == DType::I8 && name.ends_with(".weight") && wt.shape.size() == 2) {
+            const WeightTensor* st = archive.find_tensor(name + "_scale");
+            if (st && st->dtype == DType::FP8_E4M3 && st->shape.size() == 2 &&
+                st->shape[0] == wt.shape[0] &&
+                st->shape[1] * 16 == wt.shape[1] * 2 &&
+                ((wt.shape[1] * 2) % 64) == 0) {
+                nvfp4_targets.push_back(name);
+            }
         } else if (wt.dtype == DType::I32 && name.ends_with(".qweight")) {
             qweight_targets.push_back(name);
         }
+    }
+
+    // 0. HuggingFace / NVIDIA ModelOpt NVFP4: U8 [N, K/2] + FP8_E4M3 weight_scale [N, K/16] + optional F32 weight_scale_2
+    //    Packed directly in parallel into contiguous DType::NVFP4 (BlockNVFP4, 40B/64 elems, zero F32 blowup!).
+    for (const std::string& wname : nvfp4_targets) {
+        const WeightTensor* w_t = archive.find_tensor(wname);
+        const WeightTensor* s_t = archive.find_tensor(wname + "_scale");
+        const WeightTensor* s2_t = archive.find_tensor(wname + "_scale_2");
+        if (!w_t || !s_t) continue;
+        const uint32_t N = static_cast<uint32_t>(w_t->shape[0]);
+        const uint32_t K = static_cast<uint32_t>(w_t->shape[1] * 2);
+        const float scale2 = (s2_t && s2_t->data) ? read_scalar_f32(*s2_t, 0) : 1.0f;
+        const std::size_t out_bytes = static_cast<std::size_t>(N) * dtype_nbytes(DType::NVFP4, K);
+        auto sp = std::make_shared<std::vector<uint8_t>>(out_bytes);
+        pack_modelopt_nvfp4(static_cast<const uint8_t*>(w_t->data),
+                            static_cast<const uint8_t*>(s_t->data),
+                            scale2, sp->data(), N, K);
+        archive.owned_buffers.push_back(sp);
+        WeightTensor packed;
+        packed.name = wname;
+        packed.dtype = DType::NVFP4;
+        packed.shape = {static_cast<int64_t>(N), static_cast<int64_t>(K)};
+        packed.data = sp->data();
+        packed.nbytes = sp->size();
+        archive.tensors[wname] = std::move(packed);
+        archive.tensors.erase(wname + "_scale");
+        archive.tensors.erase(wname + "_scale_2");
+        const std::string prefix = wname.substr(0, wname.size() - std::strlen(".weight"));
+        archive.tensors.erase(prefix + ".input_scale");
+    }
+    if (!nvfp4_targets.empty()) {
+        SI_LOG_INFO("Packed %zu ModelOpt NVFP4 Safetensors tensors directly into native DType::NVFP4",
+                    nvfp4_targets.size());
     }
 
     // 1. Blockwise FP8 (DeepSeek-V3 / Qwen3-FP8): W[r, c] = fp8(q[r,c]) * scale_inv[r/br, c/bc]

@@ -1,0 +1,98 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// High-Bandwidth Coalesced Wave32 NVFP4 Decode GEMV (4 lanes/block, 2 cols/wave, 8 cols/WG):
+// - Adjacent 4 lanes read contiguous 32B nibbles of one 64-elem BlockNVFP4 and share header in L0!
+// - Branchless 0xC8643210u doubled-E2M1 bit-LUT (zero array LUTs, zero branches!).
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer BufA { vec4 A4[]; };
+layout(set = 0, binding = 1) readonly buffer BufB { uint B[]; };
+layout(set = 0, binding = 2) buffer BufC { float C[]; };
+
+layout(push_constant) uniform Push {
+    uint M;
+    uint N;
+    uint K;
+    uint b_dtype;
+    float alpha;
+    float beta;
+} pc;
+
+float fp8_e4m3_pos_to_f32(uint u) {
+    uint v = u & 0x7Fu;
+    uint e = (v >> 3u) & 0x0Fu;
+    uint m = v & 0x07u;
+    if (e == 0u) return float(m) * (1.0 / 512.0);
+    return uintBitsToFloat(((e + 120u) << 23u) | (m << 20u));
+}
+
+float e2m1_x2(uint nib) {
+    float mag2 = float((0xC8643210u >> ((nib & 7u) << 2u)) & 0xFu);
+    return ((nib & 8u) != 0u) ? -mag2 : mag2;
+}
+
+float dot8_x2(vec4 x0, vec4 x1, uint w) {
+    return fma(x0.x, e2m1_x2( w         & 0x0Fu),
+           fma(x0.y, e2m1_x2((w >>  4u) & 0x0Fu),
+           fma(x0.z, e2m1_x2((w >>  8u) & 0x0Fu),
+           fma(x0.w, e2m1_x2((w >> 12u) & 0x0Fu),
+           fma(x1.x, e2m1_x2((w >> 16u) & 0x0Fu),
+           fma(x1.y, e2m1_x2((w >> 20u) & 0x0Fu),
+           fma(x1.z, e2m1_x2((w >> 24u) & 0x0Fu),
+               x1.w * e2m1_x2((w >> 28u) & 0x0Fu))))))));
+}
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint ly   = gl_LocalInvocationID.y;
+    uint row  = gl_WorkGroupID.y;
+    if (row >= pc.M) return;
+
+    uint col0 = (gl_WorkGroupID.x * 4u + ly) * 2u;
+    if (col0 >= pc.N) return;
+    bool has1 = (col0 + 1u < pc.N);
+
+    uint nb64      = pc.K >> 6u;
+    uint row_words = nb64 * 10u;
+    uint base0     = col0 * row_words;
+    uint base1     = has1 ? (base0 + row_words) : base0;
+    uint a4_row    = (row * pc.K) >> 2u;
+
+    uint sb = lane & 3u;
+    float acc0 = 0.0;
+    float acc1 = 0.0;
+
+    for (uint blk = lane >> 2u; blk < nb64; blk += 8u) {
+        uint b0  = base0 + blk * 10u;
+        uint b1  = base1 + blk * 10u;
+        uint ab  = a4_row + (blk << 4u) + (sb << 2u);
+        vec4 x0 = A4[ab + 0u], x1 = A4[ab + 1u], x2 = A4[ab + 2u], x3 = A4[ab + 3u];
+
+        float sc0 = 0.5 * uintBitsToFloat(B[b0 + 0u]) * fp8_e4m3_pos_to_f32((B[b0 + 1u] >> (sb * 8u)) & 0xFFu);
+        uint w0a  = B[b0 + 2u + (sb << 1u) + 0u];
+        uint w0b  = B[b0 + 2u + (sb << 1u) + 1u];
+        acc0 = fma(dot8_x2(x0, x1, w0a) + dot8_x2(x2, x3, w0b), sc0, acc0);
+
+        if (has1) {
+            float sc1 = 0.5 * uintBitsToFloat(B[b1 + 0u]) * fp8_e4m3_pos_to_f32((B[b1 + 1u] >> (sb * 8u)) & 0xFFu);
+            uint w1a  = B[b1 + 2u + (sb << 1u) + 0u];
+            uint w1b  = B[b1 + 2u + (sb << 1u) + 1u];
+            acc1 = fma(dot8_x2(x0, x1, w1a) + dot8_x2(x2, x3, w1b), sc1, acc1);
+        }
+    }
+
+    float sum0 = subgroupAdd(acc0);
+    float sum1 = has1 ? subgroupAdd(acc1) : 0.0;
+
+    if (lane == 0u) {
+        uint idx0 = row * pc.N + col0;
+        float r0 = pc.alpha * sum0;
+        C[idx0] = (pc.beta == 0.0) ? r0 : fma(pc.beta, C[idx0], r0);
+        if (has1) {
+            uint idx1 = idx0 + 1u;
+            float r1 = pc.alpha * sum1;
+            C[idx1] = (pc.beta == 0.0) ? r1 : fma(pc.beta, C[idx1], r1);
+        }
+    }
+}

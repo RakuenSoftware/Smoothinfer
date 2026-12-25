@@ -55,6 +55,7 @@ uint64_t tp2_dtype_to_quant_bit(DType dt) noexcept {
         case DType::IQ4_NL:   return QuantBit::IQ4_NL;
         case DType::IQ4_XS:   return QuantBit::IQ4_XS;
         case DType::MXFP4:    return QuantBit::MXFP4;
+        case DType::NVFP4:    return QuantBit::NVFP4;
         default:              return 0;
     }
 }

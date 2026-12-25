@@ -1668,7 +1668,7 @@ public:
         info_.clock_mhz = static_cast<uint32_t>(prop.clockRate / 1000);
         info_.supported_ops = OpBit::CoreM0 | OpBit::MoeRoute;
         info_.supported_quants = QuantBit::F32 | QuantBit::F16 | QuantBit::BF16 |
-                                 QuantBit::FP8_E4M3 | QuantBit::MXFP4 | QuantBit::AllGgml;
+                                 QuantBit::FP8_E4M3 | QuantBit::MXFP4 | QuantBit::NVFP4 | QuantBit::AllGgml;
         if (info_.arch.rfind("gfx12", 0) == 0) {
             mma_kind_ = si::gpu::GpuMmaKind::Rdna4Wmma;
         } else if (info_.arch.rfind("gfx11", 0) == 0) {
@@ -2431,6 +2431,15 @@ public:
             last_preq_kind_ = 0u;
             return check_launch();
         }
+        if (gate_dt == DType::NVFP4 && (H & 63u) == 0u) {
+            si::gpu::k_fused_gate_up_silu_nvfp4_m1<<<dim3((FF + 3u) / 4u), dim3(128u), 0, stream_->handle()>>>(
+                static_cast<const float*>(x.native_handle()),
+                static_cast<const uint8_t*>(w_gate.native_handle()),
+                static_cast<const uint8_t*>(w_up.native_handle()),
+                static_cast<float*>(act.native_handle()), FF, H, gelu ? 1u : 0u);
+            last_preq_kind_ = 0u;
+            return check_launch();
+        }
         if (gate_dt == DType::Q8_0 && (H & 31u) == 0u && mma_kind_ == si::gpu::GpuMmaKind::Rdna3Wmma) {
             const std::size_t q8_b = static_cast<std::size_t>(H >> 5u) * sizeof(RadGgmlQ8_1);
             if (!q8_act_ || q8_act_->size_bytes() < q8_b) {
@@ -2464,6 +2473,19 @@ public:
         }
         (void)hipSetDevice(dev_id_);
         const uint32_t total_out = Q_dim + 2u * KV_dim;
+        if (q_dt == DType::NVFP4 && k_dt == DType::NVFP4 && v_dt == DType::NVFP4 && (H & 63u) == 0u) {
+            si::gpu::k_fused_qkv_nvfp4_m1<<<dim3((total_out + 7u) / 8u), dim3(128u), 0, stream_->handle()>>>(
+                static_cast<const float*>(x.native_handle()),
+                static_cast<const uint8_t*>(wq.native_handle()),
+                static_cast<const uint8_t*>(wk.native_handle()),
+                static_cast<const uint8_t*>(wv.native_handle()),
+                static_cast<float*>(q.native_handle()),
+                static_cast<float*>(k.native_handle()),
+                static_cast<float*>(v.native_handle()),
+                Q_dim, KV_dim, H);
+            last_preq_kind_ = 0u;
+            return check_launch();
+        }
         if (q_dt == DType::Q4_K && k_dt == DType::Q4_K &&
             (v_dt == DType::Q4_K || v_dt == DType::Q6_K) && (H & 255u) == 0u &&
             mma_kind_ == si::gpu::GpuMmaKind::Rdna3Wmma) {
@@ -2603,7 +2625,8 @@ public:
             (mma_kind_ == si::gpu::GpuMmaKind::Rdna3Wmma &&
              ((rty == RAD_GG_Q8_0 && (p.K & 31u) == 0u) ||
               (rty == RAD_GG_Q4_K && (p.K & 255u) == 0u) ||
-              (rty == RAD_GG_Q6_K && (p.K & 255u) == 0u)) &&
+              (rty == RAD_GG_Q6_K && (p.K & 255u) == 0u) ||
+              (p.b_dtype == DType::NVFP4 && (p.K & 63u) == 0u)) &&
              (p.M >= 32u || (p.M >= 8u && p.ldc > 0u)));
         if (rdna3_wmma_a16) {
             const std::size_t a16_bytes = static_cast<std::size_t>(p.M) * p.K * sizeof(uint16_t);
@@ -2617,7 +2640,8 @@ public:
                 preq_kind = 3u; // Pre-converted FP16 A16 reused across Q/K/V and gate/up!
             }
         }
-        if (p.ldc != 0u && p.ldc != p.N && !(rdna3_wmma_a16 && q8_ptr != nullptr)) {
+        const bool nvfp4_ldc_ok = (p.b_dtype == DType::NVFP4 && (p.K & 63u) == 0u);
+        if (p.ldc != 0u && p.ldc != p.N && !(rdna3_wmma_a16 && q8_ptr != nullptr) && !nvfp4_ldc_ok) {
             return Status::unimplemented("hip op_gemm ldc unsupported for this dtype/shape");
         } else if (p.M < 16u && (p.K & 7u) == 0u) {
             const std::size_t q8_bytes = static_cast<std::size_t>(p.M) * ((p.K + 31u) >> 5) * sizeof(RadGgmlQ8_1);

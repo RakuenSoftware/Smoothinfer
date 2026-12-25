@@ -60,6 +60,17 @@ struct BlockMXFP4 {
     uint8_t qs[16];  // 32x FP4 E2M1 packed nibbles (low nibbles = 0..15, high nibbles = 16..31)
 };
 static_assert(sizeof(BlockMXFP4) == 17);
+
+// NVIDIA ModelOpt / OCP NVFP4 superblock (64 elements = 4x 16-elem FP4 E2M1 sub-blocks, 40 bytes, 8B-aligned):
+//   - float d:        per-64 (or per-tensor weight_scale_2) FP32 scale
+//   - uint8_t sc[4]:  4x unsigned FP8 E4M3 micro-scales (1 per 16 elements)
+//   - uint8_t qs[32]: 64x FP4 E2M1 nibbles (byte j: low nibble = elem 2j, high nibble = elem 2j+1)
+struct BlockNVFP4 {
+    float   d;
+    uint8_t sc[4];
+    uint8_t qs[32];
+};
+static_assert(sizeof(BlockNVFP4) == 40);
 #pragma pack(pop)
 
 // Activation Q8_1 block (32 signed int8 values + float scale + precomputed half sums)
@@ -84,6 +95,11 @@ void quantize_row_q4_0(const float* src, void* dst, uint32_t k) noexcept;
 void quantize_row_q4_k(const float* src, void* dst, uint32_t k) noexcept;
 void quantize_row_q6_k(const float* src, void* dst, uint32_t k) noexcept;
 void quantize_row_mxfp4(const float* src, void* dst, uint32_t k) noexcept;
+void quantize_row_nvfp4(const float* src, void* dst, uint32_t k) noexcept;
+// Packs HuggingFace/ModelOpt NVFP4 weights ([N, K/2] U8 E2M1 + [N, K/16] FP8 E4M3 + scalar F32 weight_scale_2)
+// directly into contiguous [N, K/64] BlockNVFP4 superblocks (K % 64 == 0).
+void pack_modelopt_nvfp4(const uint8_t* src_q, const uint8_t* src_s, float weight_scale_2,
+                         uint8_t* dst, uint32_t N, uint32_t K) noexcept;
 
 // Fused dot product: dot(a_f32[0..k-1], dequant(b_row[0..k-1])).
 float vec_dot_quant_f32(DType b_dt, const float* a, const void* b_row, uint32_t k) noexcept;
