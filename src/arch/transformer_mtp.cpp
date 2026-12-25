@@ -1331,7 +1331,7 @@ StatusOr<std::vector<int32_t>> TransformerModel::generate_mtp_tp2(
     // ---- Phase 1: Chunked Prefill (also populates MTP's 1-layer KV cache for pos 0..P-2!) ----
     Timer t_prefill;
     const uint32_t P = static_cast<uint32_t>(prompt_tokens.size());
-    const uint32_t kChunk = 512u;
+    const uint32_t kChunk = tp_cputail_active_ ? 128u : 512u;
     int32_t cur_tok = 0;
 
     for (uint32_t off = 0u; off < P; ) {

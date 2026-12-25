@@ -4755,7 +4755,7 @@ StatusOr<std::vector<float>> TransformerModel::forward(std::span<const int32_t> 
 
     // Auto-chunk large prefill prompts (> 256 tokens) so tight-VRAM GPUs (e.g. 16 GB RTX 5080
     // running 35B MoE in Regime 1) never OOM on activation scratch while keeping peak throughput!
-    const uint32_t kMaxPrefillChunk = tp_full_active_ ? 512u : 256u;
+    const uint32_t kMaxPrefillChunk = tp_cputail_active_ ? 128u : (tp_full_active_ ? 512u : 256u);
     if (tokens.size() > kMaxPrefillChunk) {
         Device* last_dev = nullptr;
         BufferPtr last_h;

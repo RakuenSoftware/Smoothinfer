@@ -3038,7 +3038,7 @@ public:
         }
 
         const bool can_grouped =
-            ((p.M >= 4u) || ((p.M >= 2u || p.skip_neg_slots) && p.non_gated && p.up_dtype == DType::MXFP4 && rdna3_mxfp4_f16)) &&
+            ((p.M >= 4u) || ((p.M >= 2u || p.skip_neg_slots || p.split_mxfp4) && p.non_gated && p.up_dtype == DType::MXFP4 && rdna3_mxfp4_f16)) &&
             (p.num_experts <= 512u) &&
             ((p.H & 31u) == 0u) && ((p.FF & 31u) == 0u) &&
             (x_q8_ptr != nullptr || (p.non_gated && p.up_dtype == DType::MXFP4 && rdna3_mxfp4_f16)) &&

@@ -495,13 +495,44 @@ private:
             auto list = std::make_shared<JList>();
             skip_ws();
             while (p_ < s_.size() && s_[p_] != ']') {
+                const std::size_t before = p_;
                 list->push_back(parse_or());
                 skip_ws();
-                if (p_ < s_.size() && s_[p_] == ',') ++p_;
-                skip_ws();
+                if (p_ < s_.size() && s_[p_] == ',') {
+                    ++p_;
+                    skip_ws();
+                } else if (p_ == before) {
+                    // Unrecognized token inside list literal; stop rather than looping forever.
+                    break;
+                }
             }
             if (p_ < s_.size() && s_[p_] == ']') ++p_;
             return JVal(std::move(list));
+        }
+        if (c == '{') {
+            ++p_;
+            auto map = std::make_shared<JMap>();
+            skip_ws();
+            while (p_ < s_.size() && s_[p_] != '}') {
+                const std::size_t before = p_;
+                JVal key = parse_or();
+                skip_ws();
+                if (p_ < s_.size() && s_[p_] == ':') {
+                    ++p_;
+                    JVal val = parse_or();
+                    (*map)[key.to_string()] = std::move(val);
+                }
+                skip_ws();
+                if (p_ < s_.size() && s_[p_] == ',') {
+                    ++p_;
+                    skip_ws();
+                } else if (p_ == before) {
+                    // Unrecognized token inside dict literal; stop rather than looping forever.
+                    break;
+                }
+            }
+            if (p_ < s_.size() && s_[p_] == '}') ++p_;
+            return JVal(std::move(map));
         }
         if (c == '\'' || c == '"') {
             const char q = s_[p_++];
@@ -574,6 +605,11 @@ void exec_chunks(const std::vector<Chunk>& chunks, std::size_t begin, std::size_
         }
 
         const std::string& stmt = ch.body;
+        if (stmt.rfind("macro ", 0) == 0) {
+            const std::size_t end_macro = find_matching_block_end(chunks, i, "macro", "endmacro");
+            i = (end_macro < end) ? (end_macro + 1) : end;
+            continue;
+        }
         if (stmt.rfind("set ", 0) == 0) {
             const auto eq = stmt.find('=');
             if (eq != std::string::npos) {

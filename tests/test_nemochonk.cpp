@@ -570,6 +570,19 @@ void test_nemochonk_chat_template_slot2() {
     const std::vector<int32_t> expected = {1, 5, 9, 6, 3, 9, 4};
     CHECK(ids == expected, "Tekken bracket special tokens encode as single special token IDs");
 
+    // Verify complex Mistral Tekken v15 Jinja template containing dict literals inside lists
+    // (`messages + [{'role': '__end__'}]`), macros, and `namespace(...)` terminates immediately
+    // and falls back cleanly to the native nemochonk preset without hanging.
+    const std::string v15_jinja =
+        "{%- macro render_content(c) -%}{{- c -}}{%- endmacro -%}"
+        "{%- set ns = namespace(role=none) -%}"
+        "{%- for message in messages + [{'role': '__end__'}] -%}"
+        "{%- if message['role'] == 'user' -%}[INST]{{- render_content(message['content']) -}}[/INST]{%- endif -%}"
+        "{%- endfor -%}";
+    const auto v15_res = si::ChatTemplateRenderer::render(v15_jinja, "nemochonk", msgs, true, "<s>", "</s>");
+    CHECK(v15_res.prompt == "<s>[INST]What is the codename?[/INST]",
+          "Mistral v15 Jinja with dict-in-list and macros renders cleanly without hanging");
+
     std::printf("[PASS] NemoChonk chat template Slot-2 split, stop sequences & Tekken special tokens\n");
 }
 

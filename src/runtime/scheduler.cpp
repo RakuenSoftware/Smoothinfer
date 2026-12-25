@@ -38,7 +38,7 @@ Status FleetScheduler::add_model(std::string model_id, std::string role,
     if (slot->role == "chat") {
         slot->session_cache = std::make_unique<SessionCache>(std::max<uint32_t>(1u, cfg_.max_kv_slots));
         slot->last_session_stats = slot->session_cache->stats(*slot->model);
-        if (cfg_.max_batch_size > 1u && !slot->draft_model) {
+        if (cfg_.max_batch_size > 1u && !slot->draft_model && !slot->model->has_mtp()) {
             ContinuousBatchConfig bcfg;
             bcfg.max_batch_size = cfg_.max_batch_size;
             bcfg.prefill_chunk_size = cfg_.prefill_chunk_size;
@@ -458,6 +458,10 @@ StatusOr<GenerationResult> FleetScheduler::execute_generation(ModelSlot& slot,
 
     // Native built-in MTP speculative decoding path (Qwen4-35B & NemoChonk-Nano-95B on TP=2)!
     if (model.has_mtp() && req.sampler.temperature <= 0.0f && !req.grammar) {
+        if (slot.session_cache) {
+            Status pst = slot.session_cache->prepare_for_untracked_generate(model);
+            if (!pst) return pst;
+        }
         GenerationResult res;
         res.model_id = slot.id;
         res.prompt_tokens = static_cast<uint32_t>(prompt_ids.size());

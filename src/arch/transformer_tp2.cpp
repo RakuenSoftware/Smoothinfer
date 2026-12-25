@@ -1004,10 +1004,17 @@ Status TransformerModel::load_tp2_model(const ModelArchive& archive) {
             const std::size_t g1_eb = gated ? (static_cast<std::size_t>(mf1) * dtype_nbytes(d0.gate->dtype, d0.exp_in_dim)) : 0u;
             const std::size_t u1_eb = static_cast<std::size_t>(mf1) * dtype_nbytes(d0.up->dtype, d0.exp_in_dim);
             const std::size_t d1_eb = static_cast<std::size_t>(d0.exp_in_dim) * dtype_nbytes(d0.down->dtype, mf1);
+            // Regime 2 consumes all remaining VRAM; reserve enough headroom per GPU for
+            // chunked prefill scratch (512-token chunks), MTP buffers, and HIP graph pools.
+            uint64_t cache_reserve = 640ULL * 1024ULL * 1024ULL;
+            if (const char* env_res = std::getenv("SI_VRAM_RESERVE_MIB")) {
+                const long mb = std::strtol(env_res, nullptr, 10);
+                if (mb >= 128) cache_reserve = static_cast<uint64_t>(mb) * 1024ULL * 1024ULL;
+            }
             const uint64_t slot0_b = g0_eb + u0_eb + d0_eb;
             const uint64_t slot1_b = g1_eb + u1_eb + d1_eb;
-            const uint64_t max_s0 = (free0 > reserve + slot0_b) ? ((free0 - reserve) / slot0_b) : 0u;
-            const uint64_t max_s1 = (free1 > reserve + slot1_b) ? ((free1 - reserve) / slot1_b) : 0u;
+            const uint64_t max_s0 = (free0 > cache_reserve + slot0_b) ? ((free0 - cache_reserve) / slot0_b) : 0u;
+            const uint64_t max_s1 = (free1 > cache_reserve + slot1_b) ? ((free1 - cache_reserve) / slot1_b) : 0u;
             const uint64_t total_slots = static_cast<uint64_t>(deferred_moe.size()) * E;
             uint64_t cap = std::min({max_s0, max_s1, total_slots});
             if (const char* env_slots = std::getenv("SI_GPU_EXP_CACHE_SLOTS")) {
@@ -2057,7 +2064,7 @@ Status TransformerModel::run_hybrid_moe_tp2(
         packed_ids.assign(static_cast<std::size_t>(seq_q) * max_gpu_k, -1);
         packed_w.assign(static_cast<std::size_t>(seq_q) * max_gpu_k, 0.0f);
 
-        const bool use_slot_map = (seq_q >= 2u && !gc0->is_gated &&
+        const bool use_slot_map = ((seq_q >= 2u || gc0->split_mxfp4) && !gc0->is_gated &&
                                    gc0->up_dtype == DType::MXFP4 && gc0->down_dtype == DType::MXFP4);
         unique_vslots.clear();
         if (use_slot_map) {
