@@ -7,6 +7,8 @@
 
 // Low-Latency RDNA3 WMMA 16x16x16 Quantized GEMM for Small Batch / Speculative Verify (M = 4..16):
 // - Tile: BM=16, BN=64, BK=64; 4 Wave32 subgroups, each computing ONE 16x16 tile (only 8 acc VGPRs!).
+// - Zero-bank-conflict LDS stride (34 uint32 = 64 FP16 + 2 pad; total 15,104 B -> 4 WGs/CU!).
+// - Bit-exact IEEE-754 FP16 0x64006400 construction for Q4_K / Q8_0 / Q6_K (zero v_cvt_f32/f16!).
 // - 2x more workgroups than BN=128 (saturates all 12 CUs even on N=1024/4096!), 2x fewer barriers (BK=64),
 //   and 2 adjacent lanes share each row (half the DRAM row-buffer misses + shared Q4_K header/nibbles in L0!).
 layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
@@ -26,19 +28,23 @@ layout(push_constant) uniform Push {
     float beta;
 } pc;
 
+uint pack_h2(f16vec2 h) {
+    return uint(float16BitsToUint16(h.x)) | (uint(float16BitsToUint16(h.y)) << 16u);
+}
 uint pack_f16_rte(vec2 v) {
-    uint lo = uint(float16BitsToUint16(float16_t(v.x)));
-    uint hi = uint(float16BitsToUint16(float16_t(v.y)));
-    return lo | (hi << 16u);
+    return pack_h2(f16vec2(v));
+}
+f16vec2 bits_to_f16x2(uint u) {
+    return uint16BitsToFloat16(u16vec2(uint16_t(u & 0xFFFFu), uint16_t(u >> 16u)));
 }
 
-// 32 uint32s = 64 float16_t elements + 4 uint32 bank-conflict pad = 36 uint32/row.
-const uint SA_STRIDE_U32 = 36u;
-const uint SB_STRIDE_U32 = 36u;
+// 32 uint32s = 64 float16_t elements + 2 uint32 pad = 34 uint32/row (gcd(34,32)=2 -> zero bank conflicts!).
+const uint SA_STRIDE_U32 = 34u;
+const uint SB_STRIDE_U32 = 34u;
 
-shared uint sA[16u * SA_STRIDE_U32];  //  2,304 B
-shared uint sB[64u * SB_STRIDE_U32];  //  9,216 B
-shared float sC[4u * 256u];           //  4,096 B -> Total 15,616 B (4 WGs/CU on RDNA3!)
+shared uint sA[16u * SA_STRIDE_U32];  //  2,176 B
+shared uint sB[64u * SB_STRIDE_U32];  //  8,704 B
+shared float sC[4u * 256u];           //  4,096 B -> Total 14,976 B (4 WGs/CU on RDNA3!)
 
 const float kFp4Lut[16] = float[16](
     0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
@@ -144,7 +150,7 @@ void main() {
     uint nb256 = pc.K >> 8u;
 
     uint sg_n  = sg * 16u;
-    bool do_n0 = (n_wg + sg_n) < pc.N;
+    uint sb_sg = sg_n * SB_STRIDE_U32;
 
     uint q4_h0 = 0u, q4_h1 = 0u, q4_h2 = 0u, q4_h3 = 0u;
     float q6_d = 0.0;
@@ -182,19 +188,19 @@ void main() {
                 sB[sb_dst + (g << 1u) + 1u] = pack_f16_rte(fma(vec2(float((pk >> 16u) & 0x0Fu), float((pk >> 24u) & 0x0Fu)), vds, vdm));
             }
         } else if (B_DTYPE == 3u) {
-            // Q8_0: 2 blocks (68 bytes = 17 aligned words) per row per k0 step!
             uint blk  = kk >> 5u;
             uint boff = (n_g * nb32 + blk) * 34u;
             bool unal = (boff & 2u) != 0u;
             uint wi   = boff >> 2u;
             uint prev = B[wi];
-            float d   = unal ? unpackHalf2x16(prev).y : unpackHalf2x16(prev).x;
+            f16vec2 hd = f16vec2(float16_t(unal ? unpackHalf2x16(prev).y : unpackHalf2x16(prev).x));
+            const f16vec2 k1152 = f16vec2(float16_t(1152.0));
             for (uint g = 0u; g < 8u; ++g) {
                 uint next = B[wi + 1u + g];
-                int w = int(unal ? next : ((prev >> 16u) | (next << 16u)));
+                uint u = (unal ? next : ((prev >> 16u) | (next << 16u))) ^ 0x80808080u;
                 prev = next;
-                sB[sb_dst + (g << 1u) + 0u] = pack_f16_rte(vec2(float(bitfieldExtract(w,  0, 8)), float(bitfieldExtract(w,  8, 8))) * d);
-                sB[sb_dst + (g << 1u) + 1u] = pack_f16_rte(vec2(float(bitfieldExtract(w, 16, 8)), float(bitfieldExtract(w, 24, 8))) * d);
+                sB[sb_dst + (g << 1u) + 0u] = pack_h2((bits_to_f16x2(((u & 0xFFu) | ((u & 0xFF00u) << 8u)) | 0x64006400u) - k1152) * hd);
+                sB[sb_dst + (g << 1u) + 1u] = pack_h2((bits_to_f16x2((((u >> 16u) & 0xFFu) | ((u >> 8u) & 0x00FF0000u)) | 0x64006400u) - k1152) * hd);
             }
         } else if (B_DTYPE == 6u) {
             uint blk  = kk >> 8u;
@@ -216,8 +222,9 @@ void main() {
             uint t = u & 3u;
             uint spair_w = (u < 2u) ? q6_s0 : ((u < 4u) ? q6_s1 : ((u < 6u) ? q6_s2 : q6_s3));
             uint spair   = spair_w >> ((u & 1u) * 16u);
-            float ds0 = q6_d * float(bitfieldExtract(int(spair), 0, 8));
-            float ds1 = q6_d * float(bitfieldExtract(int(spair), 8, 8));
+            f16vec2 hds0 = f16vec2(float16_t(q6_d * float(bitfieldExtract(int(spair), 0, 8))));
+            f16vec2 hds1 = f16vec2(float16_t(q6_d * float(bitfieldExtract(int(spair), 8, 8))));
+            const f16vec2 k1056 = f16vec2(float16_t(1056.0));
 
             uint ql_wi = (boff + n * 64u + (t & 1u) * 32u) >> 2u;
             uint qh_wi = (boff + 128u + n * 32u) >> 2u;
@@ -232,8 +239,8 @@ void main() {
                 uint qh4 = unal ? ((qh_c >> 16u) | (qh_n << 16u)) : qh_c;
                 ql_c = ql_n; qh_c = qh_n;
                 uint q6 = ((ql4 >> lo_sh) & 0x0F0F0F0Fu) | (((qh4 >> qh_sh) & 0x03030303u) << 4u);
-                sB[sb_dst + (g << 1u) + 0u] = pack_f16_rte(vec2(float(int(q6 & 0xFFu) - 32), float(int((q6 >>  8u) & 0xFFu) - 32)) * ds0);
-                sB[sb_dst + (g << 1u) + 1u] = pack_f16_rte(vec2(float(int((q6 >> 16u) & 0xFFu) - 32), float(int((q6 >> 24u) & 0xFFu) - 32)) * ds0);
+                sB[sb_dst + (g << 1u) + 0u] = pack_h2((bits_to_f16x2(((q6 & 0x3Fu) | ((q6 & 0x3F00u) << 8u)) | 0x64006400u) - k1056) * hds0);
+                sB[sb_dst + (g << 1u) + 1u] = pack_h2((bits_to_f16x2((((q6 >> 16u) & 0x3Fu) | ((q6 >> 8u) & 0x003F0000u)) | 0x64006400u) - k1056) * hds0);
             }
             for (uint g = 4u; g < 8u; ++g) {
                 uint ql_n = B[ql_wi + g + 1u];
@@ -242,8 +249,8 @@ void main() {
                 uint qh4 = unal ? ((qh_c >> 16u) | (qh_n << 16u)) : qh_c;
                 ql_c = ql_n; qh_c = qh_n;
                 uint q6 = ((ql4 >> lo_sh) & 0x0F0F0F0Fu) | (((qh4 >> qh_sh) & 0x03030303u) << 4u);
-                sB[sb_dst + (g << 1u) + 0u] = pack_f16_rte(vec2(float(int(q6 & 0xFFu) - 32), float(int((q6 >>  8u) & 0xFFu) - 32)) * ds1);
-                sB[sb_dst + (g << 1u) + 1u] = pack_f16_rte(vec2(float(int((q6 >> 16u) & 0xFFu) - 32), float(int((q6 >> 24u) & 0xFFu) - 32)) * ds1);
+                sB[sb_dst + (g << 1u) + 0u] = pack_h2((bits_to_f16x2(((q6 & 0x3Fu) | ((q6 & 0x3F00u) << 8u)) | 0x64006400u) - k1056) * hds1);
+                sB[sb_dst + (g << 1u) + 1u] = pack_h2((bits_to_f16x2((((q6 >> 16u) & 0x3Fu) | ((q6 >> 8u) & 0x003F0000u)) | 0x64006400u) - k1056) * hds1);
             }
         } else if (B_DTYPE == 4u) {
             uint blk  = kk >> 5u;
@@ -317,15 +324,23 @@ void main() {
 
         barrier();
 
-        if (do_n0) {
-            for (uint kk_u32 = 0u; kk_u32 < 32u; kk_u32 += 8u) {
-                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> mA;
-                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> mB;
-                coopMatLoad(mA, sA, kk_u32, SA_STRIDE_U32, gl_CooperativeMatrixLayoutRowMajor);
-                coopMatLoad(mB, sB, sg_n * SB_STRIDE_U32 + kk_u32, SB_STRIDE_U32, gl_CooperativeMatrixLayoutColumnMajor);
-                mC = coopMatMulAdd(mA, mB, mC);
-            }
-        }
+        // Branchless ping-pong WMMA across 4 K-steps (sA/sB are zero-padded for boundary tiles!)
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> mA0, mA1;
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> mB0, mB1;
+        coopMatLoad(mA0, sA,  0u, SA_STRIDE_U32, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(mB0, sB, sb_sg +  0u, SB_STRIDE_U32, gl_CooperativeMatrixLayoutColumnMajor);
+        coopMatLoad(mA1, sA,  8u, SA_STRIDE_U32, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(mB1, sB, sb_sg +  8u, SB_STRIDE_U32, gl_CooperativeMatrixLayoutColumnMajor);
+        mC = coopMatMulAdd(mA0, mB0, mC);
+
+        coopMatLoad(mA0, sA, 16u, SA_STRIDE_U32, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(mB0, sB, sb_sg + 16u, SB_STRIDE_U32, gl_CooperativeMatrixLayoutColumnMajor);
+        mC = coopMatMulAdd(mA1, mB1, mC);
+
+        coopMatLoad(mA1, sA, 24u, SA_STRIDE_U32, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(mB1, sB, sb_sg + 24u, SB_STRIDE_U32, gl_CooperativeMatrixLayoutColumnMajor);
+        mC = coopMatMulAdd(mA0, mB0, mC);
+        mC = coopMatMulAdd(mA1, mB1, mC);
 
         barrier();
     }

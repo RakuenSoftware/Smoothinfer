@@ -3587,25 +3587,27 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
         // ---- Weighted Heterogeneous Tensor Parallelism (Hetero-TP) path ----
         if (!lw.tp_shards.empty()) {
             const std::size_t W = lw.tp_shards.size();
+            std::vector<DeviceScratch*> shard_sc(W, nullptr);
             std::vector<BufferPtr> h_shards(W);
             std::vector<BufferPtr> proj_shards(W);
             std::vector<Buffer*> proj_ptrs(W);
 
-            // Replicate current hidden state onto each TP shard device.
+            // Pre-populate persistent per-device scratch entries on the main thread (zero alloc/token!).
             for (std::size_t s = 0; s < W; ++s) {
                 Device& sdev = *lw.tp_shards[s].spec.device;
+                shard_sc[s] = &scratch_for(sdev);
                 if (&sdev == cur_dev) {
                     h_shards[s] = h_buf;
                 } else {
-                    auto dst = sdev.allocate(h_bytes, MemDomain::DeviceLocal);
+                    auto dst = ensure_scratch(sdev, shard_sc[s]->h_a, h_bytes);
                     if (!dst) return dst.status();
                     st = transfer_buffer(*cur_dev, *h_buf, 0, sdev, **dst, 0, h_bytes);
                     if (!st) return st;
-                    h_shards[s] = std::move(*dst);
+                    h_shards[s] = *dst;
                 }
-                auto po = sdev.allocate(h_bytes, MemDomain::DeviceLocal);
+                auto po = ensure_scratch(sdev, shard_sc[s]->proj_out, h_bytes);
                 if (!po) return po.status();
-                proj_shards[s] = std::move(*po);
+                proj_shards[s] = *po;
                 proj_ptrs[s] = proj_shards[s].get();
             }
 
@@ -3615,37 +3617,56 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
                 const auto& sw = lw.tp_shards[s];
                 Device& sdev = *sw.spec.device;
                 Stream& ss = sdev.default_stream();
+                DeviceScratch& sc = *shard_sc[s];
                 const uint32_t sq_dim = sw.spec.q_head_count * cfg_.head_dim;
                 const uint32_t skv_dim = sw.spec.kv_head_count * cfg_.head_dim;
+                const std::size_t sq_bytes = static_cast<std::size_t>(seq_q) * sq_dim * sizeof(float);
+                const std::size_t skv_bytes = static_cast<std::size_t>(seq_q) * skv_dim * sizeof(float);
 
-                auto norm_b = *sdev.allocate(h_bytes);
-                auto q_b = *sdev.allocate(static_cast<std::size_t>(seq_q) * sq_dim * sizeof(float));
-                auto k_b = *sdev.allocate(static_cast<std::size_t>(seq_q) * skv_dim * sizeof(float));
-                auto v_b = *sdev.allocate(static_cast<std::size_t>(seq_q) * skv_dim * sizeof(float));
-                auto a_o = *sdev.allocate(q_b->size_bytes());
+                auto norm_b = ensure_scratch(sdev, sc.norm, h_bytes);
+                auto q_b = ensure_scratch(sdev, sc.q, sq_bytes);
+                auto k_b = ensure_scratch(sdev, sc.k, skv_bytes);
+                auto v_b = ensure_scratch(sdev, sc.v, skv_bytes);
+                auto a_o = ensure_scratch(sdev, sc.attn_out, sq_bytes);
+                if (!norm_b || !q_b || !k_b || !v_b || !a_o) {
+                    return Status::out_of_memory("Hetero-TP attention scratch allocation failed");
+                }
 
                 Status r;
-                if (!(r = sdev.op_rmsnorm(ss, *h_shards[s], *sw.attn_norm.buf, *norm_b,
+                if (!(r = sdev.op_rmsnorm(ss, *h_shards[s], *sw.attn_norm.buf, **norm_b,
                                           {.rows = seq_q, .cols = H, .eps = cfg_.rms_norm_eps,
                                            .add_one = cfg_.rms_norm_add_one}))) return r;
-                if (!(r = sdev.op_gemm(ss, *norm_b, *sw.wq.buf, *q_b,
-                                       {.M = seq_q, .N = sq_dim, .K = H, .trans_b = true, .b_dtype = sw.wq.dtype}))) return r;
-                if (!(r = sdev.op_gemm(ss, *norm_b, *sw.wk.buf, *k_b,
-                                       {.M = seq_q, .N = skv_dim, .K = H, .trans_b = true, .b_dtype = sw.wk.dtype}))) return r;
-                if (!(r = sdev.op_gemm(ss, *norm_b, *sw.wv.buf, *v_b,
-                                       {.M = seq_q, .N = skv_dim, .K = H, .trans_b = true, .b_dtype = sw.wv.dtype}))) return r;
-                if (sw.bq.buf && !(r = sdev.op_bias_add(ss, *sw.bq.buf, *q_b, {.rows = seq_q, .cols = sq_dim}))) return r;
-                if (sw.bk.buf && !(r = sdev.op_bias_add(ss, *sw.bk.buf, *k_b, {.rows = seq_q, .cols = skv_dim}))) return r;
-                if (sw.bv.buf && !(r = sdev.op_bias_add(ss, *sw.bv.buf, *v_b, {.rows = seq_q, .cols = skv_dim}))) return r;
-                if (!(r = sdev.op_qk_norm_rope(ss, *q_b, *k_b, sw.q_norm.buf.get(), sw.k_norm.buf.get(),
+                bool fused_qkv_ok = false;
+                if (seq_q == 1u && !sw.bq.buf && !sw.bk.buf && !sw.bv.buf) {
+                    Status fr = sdev.op_fused_qkv(ss, **norm_b, *sw.wq.buf, *sw.wk.buf, *sw.wv.buf,
+                                                  **q_b, **k_b, **v_b, seq_q, sq_dim, skv_dim, H,
+                                                  sw.wq.dtype, sw.wk.dtype, sw.wv.dtype);
+                    if (fr.is_ok()) {
+                        fused_qkv_ok = true;
+                    } else if (fr.code() != StatusCode::Unimplemented) {
+                        return fr;
+                    }
+                }
+                if (!fused_qkv_ok) {
+                    if (!(r = sdev.op_gemm(ss, **norm_b, *sw.wq.buf, **q_b,
+                                           {.M = seq_q, .N = sq_dim, .K = H, .trans_b = true, .b_dtype = sw.wq.dtype}))) return r;
+                    if (!(r = sdev.op_gemm(ss, **norm_b, *sw.wk.buf, **k_b,
+                                           {.M = seq_q, .N = skv_dim, .K = H, .trans_b = true, .b_dtype = sw.wk.dtype}))) return r;
+                    if (!(r = sdev.op_gemm(ss, **norm_b, *sw.wv.buf, **v_b,
+                                           {.M = seq_q, .N = skv_dim, .K = H, .trans_b = true, .b_dtype = sw.wv.dtype}))) return r;
+                }
+                if (sw.bq.buf && !(r = sdev.op_bias_add(ss, *sw.bq.buf, **q_b, {.rows = seq_q, .cols = sq_dim}))) return r;
+                if (sw.bk.buf && !(r = sdev.op_bias_add(ss, *sw.bk.buf, **k_b, {.rows = seq_q, .cols = skv_dim}))) return r;
+                if (sw.bv.buf && !(r = sdev.op_bias_add(ss, *sw.bv.buf, **v_b, {.rows = seq_q, .cols = skv_dim}))) return r;
+                if (!(r = sdev.op_qk_norm_rope(ss, **q_b, **k_b, sw.q_norm.buf.get(), sw.k_norm.buf.get(),
                                                {.tokens = seq_q, .n_q_heads = sw.spec.q_head_count,
                                                 .n_kv_heads = sw.spec.kv_head_count, .head_dim = cfg_.head_dim,
                                                 .pos_offset = pos_offset, .theta = cfg_.rope_theta,
                                                 .eps = cfg_.rms_norm_eps, .neox_style = cfg_.rope_neox,
                                                 .add_one = cfg_.rms_norm_add_one}))) return r;
-                if (!(r = kv_cache_.append(l, pos_offset, seq_q, *k_b, *v_b, static_cast<uint32_t>(s)))) return r;
-                if (!(r = sdev.op_attention(ss, *q_b, kv_cache_.k_buffer(l, static_cast<uint32_t>(s)),
-                                            kv_cache_.v_buffer(l, static_cast<uint32_t>(s)), *a_o,
+                if (!(r = kv_cache_.append(l, pos_offset, seq_q, **k_b, **v_b, static_cast<uint32_t>(s)))) return r;
+                if (!(r = sdev.op_attention(ss, **q_b, kv_cache_.k_buffer(l, static_cast<uint32_t>(s)),
+                                            kv_cache_.v_buffer(l, static_cast<uint32_t>(s)), **a_o,
                                             {.seq_q = seq_q, .seq_kv = seq_kv,
                                              .n_heads = sw.spec.q_head_count, .n_kv_heads = sw.spec.kv_head_count,
                                              .head_dim = cfg_.head_dim, .pos_offset = pos_offset,
@@ -3653,7 +3674,7 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
                                              .sliding_window = layer_sliding_window(l),
                                              .logit_softcap = cfg_.attn_logit_softcapping,
                                              .kv_dtype = kv_cache_.kv_dtype()}))) return r;
-                return sdev.op_gemm(ss, *a_o, *sw.wo.buf, *proj_shards[s],
+                return sdev.op_gemm(ss, **a_o, *sw.wo.buf, *proj_shards[s],
                                     {.M = seq_q, .N = H, .K = sq_dim, .trans_b = true, .b_dtype = sw.wo.dtype});
             };
 
@@ -3677,9 +3698,9 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
             std::vector<Buffer*> down_ptrs(W);
             for (std::size_t s = 0; s < W; ++s) {
                 Device& sdev = *lw.tp_shards[s].spec.device;
-                auto dn = sdev.allocate(h_bytes, MemDomain::DeviceLocal);
+                auto dn = ensure_scratch(sdev, shard_sc[s]->down, h_bytes);
                 if (!dn) return dn.status();
-                down_shards[s] = std::move(*dn);
+                down_shards[s] = *dn;
                 down_ptrs[s] = down_shards[s].get();
             }
 
@@ -3687,26 +3708,45 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
                 const auto& sw = lw.tp_shards[s];
                 Device& sdev = *sw.spec.device;
                 Stream& ss = sdev.default_stream();
+                DeviceScratch& sc = *shard_sc[s];
                 const uint32_t sff = sw.spec.ffn_count;
                 const std::size_t sff_bytes = static_cast<std::size_t>(seq_q) * sff * sizeof(float);
 
-                auto h_mid = *sdev.allocate(h_bytes);
-                auto fn_b = *sdev.allocate(h_bytes);
-                auto g_b  = *sdev.allocate(sff_bytes);
-                auto u_b  = *sdev.allocate(sff_bytes);
-                auto act_b = *sdev.allocate(sff_bytes);
+                BufferPtr& h_mid_slot = (h_shards[s].get() == sc.h_a.get()) ? sc.h_b : sc.h_a;
+                auto h_mid = ensure_scratch(sdev, h_mid_slot, h_bytes);
+                auto fn_b = ensure_scratch(sdev, sc.post_norm, h_bytes);
+                auto act_b = ensure_scratch(sdev, sc.act, sff_bytes);
+                if (!h_mid || !fn_b || !act_b) {
+                    return Status::out_of_memory("Hetero-TP FFN scratch allocation failed");
+                }
                 Status r;
                 if (!(r = sdev.op_add_rmsnorm(ss, *h_shards[s], *proj_shards[s], *sw.ffn_norm.buf,
-                                              *h_mid, *fn_b,
+                                              **h_mid, **fn_b,
                                               {.rows = seq_q, .cols = H, .eps = cfg_.rms_norm_eps,
                                                .add_one = cfg_.rms_norm_add_one}))) return r;
-                h_shards[s] = std::move(h_mid);
-                if (!(r = sdev.op_gemm(ss, *fn_b, *sw.ffn_gate.buf, *g_b,
-                                       {.M = seq_q, .N = sff, .K = H, .trans_b = true, .b_dtype = sw.ffn_gate.dtype}))) return r;
-                if (!(r = sdev.op_gemm(ss, *fn_b, *sw.ffn_up.buf, *u_b,
-                                       {.M = seq_q, .N = sff, .K = H, .trans_b = true, .b_dtype = sw.ffn_up.dtype}))) return r;
-                if (!(r = sdev.op_silu_mul(ss, *g_b, *u_b, *act_b, {.count = seq_q * sff, .gelu = cfg_.use_gelu}))) return r;
-                return sdev.op_gemm(ss, *act_b, *sw.ffn_down.buf, *down_shards[s],
+                h_shards[s] = *h_mid;
+                bool fused_ffn_ok = false;
+                if (seq_q == 1u) {
+                    Status fr = sdev.op_fused_gate_up_silu(ss, **fn_b, *sw.ffn_gate.buf, *sw.ffn_up.buf,
+                                                           **act_b, seq_q, sff, H,
+                                                           sw.ffn_gate.dtype, sw.ffn_up.dtype, cfg_.use_gelu);
+                    if (fr.is_ok()) {
+                        fused_ffn_ok = true;
+                    } else if (fr.code() != StatusCode::Unimplemented) {
+                        return fr;
+                    }
+                }
+                if (!fused_ffn_ok) {
+                    auto g_b = ensure_scratch(sdev, sc.gate, sff_bytes);
+                    auto u_b = ensure_scratch(sdev, sc.up, sff_bytes);
+                    if (!g_b || !u_b) return Status::out_of_memory("Hetero-TP FFN gate/up scratch failed");
+                    if (!(r = sdev.op_gemm(ss, **fn_b, *sw.ffn_gate.buf, **g_b,
+                                           {.M = seq_q, .N = sff, .K = H, .trans_b = true, .b_dtype = sw.ffn_gate.dtype}))) return r;
+                    if (!(r = sdev.op_gemm(ss, **fn_b, *sw.ffn_up.buf, **u_b,
+                                           {.M = seq_q, .N = sff, .K = H, .trans_b = true, .b_dtype = sw.ffn_up.dtype}))) return r;
+                    if (!(r = sdev.op_silu_mul(ss, **g_b, **u_b, **act_b, {.count = seq_q * sff, .gelu = cfg_.use_gelu}))) return r;
+                }
+                return sdev.op_gemm(ss, **act_b, *sw.ffn_down.buf, *down_shards[s],
                                     {.M = seq_q, .N = H, .K = sff, .trans_b = true, .b_dtype = sw.ffn_down.dtype});
             };
 
@@ -3723,11 +3763,14 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
             ++stats_.all_reduce_collectives;
             stats_.cross_device_bytes += h_bytes * W;
 
-            // Update rank-0 hidden state with final FFN residual.
+            // Update rank-0 hidden state with final FFN residual (ping-pong scratch slot!).
             Device& dev0 = *lw.tp_shards[0].spec.device;
-            auto h_next = *dev0.allocate(h_bytes);
-            if (!(st = dev0.op_add(dev0.default_stream(), *h_shards[0], *down_shards[0], *h_next, {.count = seq_q * H}))) return st;
-            h_buf = std::move(h_next);
+            DeviceScratch& sc0 = *shard_sc[0];
+            BufferPtr& h_next_slot = (h_shards[0].get() == sc0.h_a.get()) ? sc0.h_b : sc0.h_a;
+            auto h_next = ensure_scratch(dev0, h_next_slot, h_bytes);
+            if (!h_next) return h_next.status();
+            if (!(st = dev0.op_add(dev0.default_stream(), *h_shards[0], *down_shards[0], **h_next, {.count = seq_q * H}))) return st;
+            h_buf = *h_next;
             cur_dev = &dev0;
             if (!(st = apply_layer_cvecs(l))) return st;
             continue;

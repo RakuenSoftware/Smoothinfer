@@ -5,13 +5,14 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
 
-// High-Throughput RDNA3 / Vulkan 1.3 Cooperative Matrix (WMMA 16x16x16 F16xF16->F32) Quantized GEMM:
-// - Tile: BM=64, BN=128, BK=32; 4 Wave32 subgroups (2x2), each computing 32x64 (8 FP32 accumulators!).
-// - Reads pre-packed FP16 A16[] (2x smaller L2/DRAM footprint -> 64-row strips fit in 780M 2 MB L2!).
-// - 1 thread = 1 full B row of 32 elements -> ZERO duplicate Q4_K/Q6_K header loads between threads!
-// - Q4_K caches header across u=0..7 (16x fewer header loads!) & nibbles across u even/odd (2x fewer nibble loads!).
-// - Q6_K caches d+scales across u=0..7 & uses branchless sliding loads; Q8_0 uses branchless sliding loads.
-// - Hardware packHalf2x16 (1 instruction per pair) + L2-swizzled workgroup grid ordering.
+// High-Throughput Software-Pipelined RDNA3 / Vulkan 1.3 WMMA (16x16x16 F16->F32) Quantized GEMM:
+// - Tile: BM=64, BN=128, BK=32; 4 Wave32 subgroups (2x2), 8 FP32 accumulators per wave.
+// - Double-buffered zero-bank-conflict LDS (stride=18 uint32, total 31,744 B < 32 KB -> 2 WGs/CU):
+//   1 single barrier() per 32-K step (half the barriers!) + A16 VMEM prefetch overlapped with
+//   all 16 hardware v_wmma_f32_16x16x16_f16 instructions (peeled epilogue, zero loop branch!).
+// - Branchless ping-pong WMMA loop (mB0/mB1 prefetch overlapped with v_wmma).
+// - Bit-exact IEEE-754 FP16 0x64006400 construction for Q4_K / Q8_0 / Q6_K (zero v_cvt_f32/f16!).
+// - L2-swizzled workgroup grid ordering.
 layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
 
 layout(constant_id = 0) const uint B_DTYPE = 3u;
@@ -29,20 +30,26 @@ layout(push_constant) uniform Push {
     float beta;
 } pc;
 
-// 16 uint32s = 32 float16_t elements + 4 uint32 bank-conflict padding = 20 uint32/row.
 uint pack_h2(f16vec2 h) {
     return uint(float16BitsToUint16(h.x)) | (uint(float16BitsToUint16(h.y)) << 16u);
 }
 uint pack_f16_rte(vec2 v) {
     return pack_h2(f16vec2(v));
 }
+f16vec2 bits_to_f16x2(uint u) {
+    return uint16BitsToFloat16(u16vec2(uint16_t(u & 0xFFFFu), uint16_t(u >> 16u)));
+}
 
-const uint SA_STRIDE_U32 = 20u;
-const uint SB_STRIDE_U32 = 20u;
+// 16 uint32s = 32 float16_t elements + 2 uint32 padding = 18 uint32/row:
+// gcd(18, 32) = 2 -> all 16 rows in a 16x16 coopMatLoad hit 16 distinct 64-bit LDS bank pairs!
+const uint SA_STRIDE_U32 = 18u;
+const uint SB_STRIDE_U32 = 18u;
+const uint SA_BUF_STRIDE = 64u * SA_STRIDE_U32;   // 1,152 uint32 = 4,608 B
+const uint SB_BUF_STRIDE = 128u * SB_STRIDE_U32;  // 2,304 uint32 = 9,216 B
 
-shared uint sA[64u * SA_STRIDE_U32];   // 5,120 B
-shared uint sB[128u * SB_STRIDE_U32];  // 10,240 B
-shared float sC[4u * 256u];            // 4,096 B  -> Total 19,456 B (3 WGs/CU on RDNA3!)
+shared uint sA[2u * SA_BUF_STRIDE];   // 9,216 B
+shared uint sB[2u * SB_BUF_STRIDE];   // 18,432 B
+shared float sC[4u * 256u];           // 4,096 B -> Total 31,744 B (< 32 KB -> 2 WGs/CU on RDNA3!)
 
 const float kFp4Lut[16] = float[16](
     0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
@@ -117,6 +124,255 @@ void store_tile(coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator
     subgroupBarrier();
 }
 
+uint q4_h0, q4_h1, q4_h2, q4_h3;
+uint q4_q0, q4_q1, q4_q2, q4_q3, q4_q4, q4_q5, q4_q6, q4_q7;
+float q6_d;
+uint q6_s0, q6_s1, q6_s2, q6_s3;
+
+void dequant_store_b(uint k0, uint n_g, bool n_ok, uint sb_dst, uint nb32, uint nb256) {
+    if (!n_ok) {
+        for (uint i = 0u; i < 16u; ++i) sB[sb_dst + i] = 0u;
+    } else if (B_DTYPE == 5u) {
+        uint blk = k0 >> 8u;
+        uint u   = (k0 >> 5u) & 7u;
+        uint bw  = (n_g * nb256 + blk) * 36u;
+        if (u == 0u) {
+            q4_h0 = B[bw + 0u];
+            q4_h1 = B[bw + 1u];
+            q4_h2 = B[bw + 2u];
+            q4_h3 = B[bw + 3u];
+        }
+        if ((u & 1u) == 0u) {
+            uint qw = bw + 4u + (u >> 1u) * 8u;
+            q4_q0 = B[qw + 0u]; q4_q1 = B[qw + 1u]; q4_q2 = B[qw + 2u]; q4_q3 = B[qw + 3u];
+            q4_q4 = B[qw + 4u]; q4_q5 = B[qw + 5u]; q4_q6 = B[qw + 6u]; q4_q7 = B[qw + 7u];
+        }
+        vec2 dd = unpackHalf2x16(q4_h0);
+        uint sc, mn;
+        get_scale_min_k4_words(u, q4_h1, q4_h2, q4_h3, sc, mn);
+        f16vec2 hds = f16vec2(float16_t(dd.x * float(sc)));
+        f16vec2 hdm = f16vec2(float16_t(-dd.y * float(mn)));
+        const f16vec2 k1024 = f16vec2(float16_t(1024.0));
+        uint sh = (u & 1u) * 4u;
+
+        uint pk;
+        pk = q4_q0 >> sh;
+        sB[sb_dst +  0u] = pack_h2(fma(bits_to_f16x2(((pk & 0x0Fu) | ((pk & 0x0F00u) << 8u)) | 0x64006400u) - k1024, hds, hdm));
+        sB[sb_dst +  1u] = pack_h2(fma(bits_to_f16x2((((pk >> 16u) & 0x0Fu) | ((pk >> 8u) & 0x000F0000u)) | 0x64006400u) - k1024, hds, hdm));
+        pk = q4_q1 >> sh;
+        sB[sb_dst +  2u] = pack_h2(fma(bits_to_f16x2(((pk & 0x0Fu) | ((pk & 0x0F00u) << 8u)) | 0x64006400u) - k1024, hds, hdm));
+        sB[sb_dst +  3u] = pack_h2(fma(bits_to_f16x2((((pk >> 16u) & 0x0Fu) | ((pk >> 8u) & 0x000F0000u)) | 0x64006400u) - k1024, hds, hdm));
+        pk = q4_q2 >> sh;
+        sB[sb_dst +  4u] = pack_h2(fma(bits_to_f16x2(((pk & 0x0Fu) | ((pk & 0x0F00u) << 8u)) | 0x64006400u) - k1024, hds, hdm));
+        sB[sb_dst +  5u] = pack_h2(fma(bits_to_f16x2((((pk >> 16u) & 0x0Fu) | ((pk >> 8u) & 0x000F0000u)) | 0x64006400u) - k1024, hds, hdm));
+        pk = q4_q3 >> sh;
+        sB[sb_dst +  6u] = pack_h2(fma(bits_to_f16x2(((pk & 0x0Fu) | ((pk & 0x0F00u) << 8u)) | 0x64006400u) - k1024, hds, hdm));
+        sB[sb_dst +  7u] = pack_h2(fma(bits_to_f16x2((((pk >> 16u) & 0x0Fu) | ((pk >> 8u) & 0x000F0000u)) | 0x64006400u) - k1024, hds, hdm));
+        pk = q4_q4 >> sh;
+        sB[sb_dst +  8u] = pack_h2(fma(bits_to_f16x2(((pk & 0x0Fu) | ((pk & 0x0F00u) << 8u)) | 0x64006400u) - k1024, hds, hdm));
+        sB[sb_dst +  9u] = pack_h2(fma(bits_to_f16x2((((pk >> 16u) & 0x0Fu) | ((pk >> 8u) & 0x000F0000u)) | 0x64006400u) - k1024, hds, hdm));
+        pk = q4_q5 >> sh;
+        sB[sb_dst + 10u] = pack_h2(fma(bits_to_f16x2(((pk & 0x0Fu) | ((pk & 0x0F00u) << 8u)) | 0x64006400u) - k1024, hds, hdm));
+        sB[sb_dst + 11u] = pack_h2(fma(bits_to_f16x2((((pk >> 16u) & 0x0Fu) | ((pk >> 8u) & 0x000F0000u)) | 0x64006400u) - k1024, hds, hdm));
+        pk = q4_q6 >> sh;
+        sB[sb_dst + 12u] = pack_h2(fma(bits_to_f16x2(((pk & 0x0Fu) | ((pk & 0x0F00u) << 8u)) | 0x64006400u) - k1024, hds, hdm));
+        sB[sb_dst + 13u] = pack_h2(fma(bits_to_f16x2((((pk >> 16u) & 0x0Fu) | ((pk >> 8u) & 0x000F0000u)) | 0x64006400u) - k1024, hds, hdm));
+        pk = q4_q7 >> sh;
+        sB[sb_dst + 14u] = pack_h2(fma(bits_to_f16x2(((pk & 0x0Fu) | ((pk & 0x0F00u) << 8u)) | 0x64006400u) - k1024, hds, hdm));
+        sB[sb_dst + 15u] = pack_h2(fma(bits_to_f16x2((((pk >> 16u) & 0x0Fu) | ((pk >> 8u) & 0x000F0000u)) | 0x64006400u) - k1024, hds, hdm));
+    } else if (B_DTYPE == 3u) {
+        uint blk  = k0 >> 5u;
+        uint boff = (n_g * nb32 + blk) * 34u;
+        bool unal = (boff & 2u) != 0u;
+        uint wi   = boff >> 2u;
+        uint prev = B[wi];
+        f16vec2 hd = f16vec2(float16_t(unal ? unpackHalf2x16(prev).y : unpackHalf2x16(prev).x));
+        const f16vec2 k1152 = f16vec2(float16_t(1152.0));
+        for (uint g = 0u; g < 8u; ++g) {
+            uint next = B[wi + 1u + g];
+            uint u = (unal ? next : ((prev >> 16u) | (next << 16u))) ^ 0x80808080u;
+            prev = next;
+            uint p01 = ((u & 0x000000FFu) | ((u & 0x0000FF00u) << 8u)) | 0x64006400u;
+            uint p23 = (((u >> 16u) & 0x000000FFu) | ((u >> 8u) & 0x00FF0000u)) | 0x64006400u;
+            sB[sb_dst + (g << 1u) + 0u] = pack_h2((bits_to_f16x2(p01) - k1152) * hd);
+            sB[sb_dst + (g << 1u) + 1u] = pack_h2((bits_to_f16x2(p23) - k1152) * hd);
+        }
+    } else if (B_DTYPE == 6u) {
+        uint blk  = k0 >> 8u;
+        uint u    = (k0 >> 5u) & 7u;
+        uint boff = (n_g * nb256 + blk) * 210u;
+        bool unal = (boff & 2u) != 0u;
+        if (u == 0u) {
+            uint dw = B[(boff + 208u) >> 2u];
+            q6_d = unal ? unpackHalf2x16(dw).y : unpackHalf2x16(dw).x;
+            uint swi = (boff + 192u) >> 2u;
+            uint c0 = B[swi + 0u]; uint c1 = B[swi + 1u]; uint c2 = B[swi + 2u]; uint c3 = B[swi + 3u];
+            uint c4 = B[swi + 4u];
+            q6_s0 = unal ? ((c0 >> 16u) | (c1 << 16u)) : c0;
+            q6_s1 = unal ? ((c1 >> 16u) | (c2 << 16u)) : c1;
+            q6_s2 = unal ? ((c2 >> 16u) | (c3 << 16u)) : c2;
+            q6_s3 = unal ? ((c3 >> 16u) | (c4 << 16u)) : c3;
+        }
+        uint n = u >> 2u;
+        uint t = u & 3u;
+        uint spair_w = (u < 2u) ? q6_s0 : ((u < 4u) ? q6_s1 : ((u < 6u) ? q6_s2 : q6_s3));
+        uint spair   = spair_w >> ((u & 1u) * 16u);
+        f16vec2 hds0 = f16vec2(float16_t(q6_d * float(bitfieldExtract(int(spair), 0, 8))));
+        f16vec2 hds1 = f16vec2(float16_t(q6_d * float(bitfieldExtract(int(spair), 8, 8))));
+        const f16vec2 k1056 = f16vec2(float16_t(1056.0));
+
+        uint ql_wi = (boff + n * 64u + (t & 1u) * 32u) >> 2u;
+        uint qh_wi = (boff + 128u + n * 32u) >> 2u;
+        uint lo_sh = (t >= 2u) ? 4u : 0u;
+        uint qh_sh = t * 2u;
+        uint ql_c = B[ql_wi];
+        uint qh_c = B[qh_wi];
+        for (uint g = 0u; g < 4u; ++g) {
+            uint ql_n = B[ql_wi + g + 1u];
+            uint qh_n = B[qh_wi + g + 1u];
+            uint ql4 = unal ? ((ql_c >> 16u) | (ql_n << 16u)) : ql_c;
+            uint qh4 = unal ? ((qh_c >> 16u) | (qh_n << 16u)) : qh_c;
+            ql_c = ql_n; qh_c = qh_n;
+            uint q6 = ((ql4 >> lo_sh) & 0x0F0F0F0Fu) | (((qh4 >> qh_sh) & 0x03030303u) << 4u);
+            uint p01 = ((q6 & 0x0000003Fu) | ((q6 & 0x00003F00u) << 8u)) | 0x64006400u;
+            uint p23 = (((q6 >> 16u) & 0x0000003Fu) | ((q6 >> 8u) & 0x003F0000u)) | 0x64006400u;
+            sB[sb_dst + (g << 1u) + 0u] = pack_h2((bits_to_f16x2(p01) - k1056) * hds0);
+            sB[sb_dst + (g << 1u) + 1u] = pack_h2((bits_to_f16x2(p23) - k1056) * hds0);
+        }
+        for (uint g = 4u; g < 8u; ++g) {
+            uint ql_n = B[ql_wi + g + 1u];
+            uint qh_n = B[qh_wi + g + 1u];
+            uint ql4 = unal ? ((ql_c >> 16u) | (ql_n << 16u)) : ql_c;
+            uint qh4 = unal ? ((qh_c >> 16u) | (qh_n << 16u)) : qh_c;
+            ql_c = ql_n; qh_c = qh_n;
+            uint q6 = ((ql4 >> lo_sh) & 0x0F0F0F0Fu) | (((qh4 >> qh_sh) & 0x03030303u) << 4u);
+            uint p01 = ((q6 & 0x0000003Fu) | ((q6 & 0x00003F00u) << 8u)) | 0x64006400u;
+            uint p23 = (((q6 >> 16u) & 0x0000003Fu) | ((q6 >> 8u) & 0x003F0000u)) | 0x64006400u;
+            sB[sb_dst + (g << 1u) + 0u] = pack_h2((bits_to_f16x2(p01) - k1056) * hds1);
+            sB[sb_dst + (g << 1u) + 1u] = pack_h2((bits_to_f16x2(p23) - k1056) * hds1);
+        }
+    } else if (B_DTYPE == 4u) {
+        uint blk  = k0 >> 5u;
+        uint boff = (n_g * nb32 + blk) * 18u;
+        float d   = unpackHalf2x16(read_u16(boff)).x;
+        for (uint g = 0u; g < 4u; ++g) {
+            uint w = read_u32(boff + 2u + (g << 2u));
+            sB[sb_dst + (g << 1u) + 0u] = pack_f16_rte(vec2(float(int(w & 0x0Fu) - 8), float(int((w >>  8u) & 0x0Fu) - 8)) * d);
+            sB[sb_dst + (g << 1u) + 1u] = pack_f16_rte(vec2(float(int((w >> 16u) & 0x0Fu) - 8), float(int((w >> 24u) & 0x0Fu) - 8)) * d);
+            uint wh = w >> 4u;
+            sB[sb_dst + 8u + (g << 1u) + 0u] = pack_f16_rte(vec2(float(int(wh & 0x0Fu) - 8), float(int((wh >>  8u) & 0x0Fu) - 8)) * d);
+            sB[sb_dst + 8u + (g << 1u) + 1u] = pack_f16_rte(vec2(float(int((wh >> 16u) & 0x0Fu) - 8), float(int((wh >> 24u) & 0x0Fu) - 8)) * d);
+        }
+    } else if (B_DTYPE == 1u) {
+        uint w_base = (n_g * pc.K + k0) >> 1u;
+        for (uint g = 0u; g < 16u; ++g) sB[sb_dst + g] = B[w_base + g];
+    } else if (B_DTYPE == 2u) {
+        uint w_base = (n_g * pc.K + k0) >> 1u;
+        for (uint g = 0u; g < 16u; ++g) {
+            uint pk = B[w_base + g];
+            sB[sb_dst + g] = pack_f16_rte(vec2(uintBitsToFloat((pk & 0xFFFFu) << 16u), uintBitsToFloat(pk & 0xFFFF0000u)));
+        }
+    } else if (B_DTYPE == 0u) {
+        uint w_base = n_g * pc.K + k0;
+        for (uint g = 0u; g < 16u; ++g) {
+            sB[sb_dst + g] = pack_f16_rte(vec2(uintBitsToFloat(B[w_base + (g << 1u)]), uintBitsToFloat(B[w_base + (g << 1u) + 1u])));
+        }
+    } else if (B_DTYPE == 7u) {
+        uint byte_base = n_g * pc.K + k0;
+        for (uint g = 0u; g < 8u; ++g) {
+            uint w = read_u32(byte_base + (g << 2u));
+            sB[sb_dst + (g << 1u) + 0u] = pack_f16_rte(vec2(fp8_e4m3_to_f32(w & 0xFFu), fp8_e4m3_to_f32((w >> 8u) & 0xFFu)));
+            sB[sb_dst + (g << 1u) + 1u] = pack_f16_rte(vec2(fp8_e4m3_to_f32((w >> 16u) & 0xFFu), fp8_e4m3_to_f32((w >> 24u) & 0xFFu)));
+        }
+    } else if (B_DTYPE == 8u) {
+        uint blk  = k0 >> 5u;
+        uint boff = (n_g * nb32 + blk) * 17u;
+        uint e    = read_u8(boff);
+        float sc  = uintBitsToFloat((e < 2u) ? (0x00400000u << e) : (e << 23u));
+        for (uint g = 0u; g < 4u; ++g) {
+            uint w = read_u32(boff + 1u + (g << 2u));
+            sB[sb_dst + (g << 1u) + 0u] = pack_f16_rte(vec2(kFp4Lut[w & 0x0Fu], kFp4Lut[(w >> 8u) & 0x0Fu]) * sc);
+            sB[sb_dst + (g << 1u) + 1u] = pack_f16_rte(vec2(kFp4Lut[(w >> 16u) & 0x0Fu], kFp4Lut[(w >> 24u) & 0x0Fu]) * sc);
+            uint wh = w >> 4u;
+            sB[sb_dst + 8u + (g << 1u) + 0u] = pack_f16_rte(vec2(kFp4Lut[wh & 0x0Fu], kFp4Lut[(wh >> 8u) & 0x0Fu]) * sc);
+            sB[sb_dst + 8u + (g << 1u) + 1u] = pack_f16_rte(vec2(kFp4Lut[(wh >> 16u) & 0x0Fu], kFp4Lut[(wh >> 24u) & 0x0Fu]) * sc);
+        }
+    } else if (B_DTYPE == 9u) {
+        uint blk = k0 >> 8u;
+        uint u   = (k0 >> 5u) & 7u;
+        uint bw  = (n_g * nb256 + blk) * 44u;
+        vec2 dd  = unpackHalf2x16(B[bw]);
+        uint sc, mn;
+        get_scale_min_k4_words(u, B[bw + 1u], B[bw + 2u], B[bw + 3u], sc, mn);
+        float ds = dd.x * float(sc);
+        float dm = -dd.y * float(mn);
+        uint qh_w = bw + 4u;
+        uint qs_w = bw + 12u + (u >> 1u) * 8u;
+        uint sh = (u & 1u) * 4u;
+        for (uint g = 0u; g < 8u; ++g) {
+            uint q4 = B[qs_w + g] >> sh;
+            uint qh = B[qh_w + g];
+            float v0 = fma(float((q4 & 0x0Fu) | (((qh >> u) & 1u) << 4u)), ds, dm);
+            float v1 = fma(float(((q4 >>  8u) & 0x0Fu) | ((((qh >>  8u) >> u) & 1u) << 4u)), ds, dm);
+            float v2 = fma(float(((q4 >> 16u) & 0x0Fu) | ((((qh >> 16u) >> u) & 1u) << 4u)), ds, dm);
+            float v3 = fma(float(((q4 >> 24u) & 0x0Fu) | ((((qh >> 24u) >> u) & 1u) << 4u)), ds, dm);
+            sB[sb_dst + (g << 1u) + 0u] = pack_f16_rte(vec2(v0, v1));
+            sB[sb_dst + (g << 1u) + 1u] = pack_f16_rte(vec2(v2, v3));
+        }
+    }
+}
+
+void wmma_step(uint sa_rd, uint sb_rd,
+               uint sa_m0_base, uint sa_m1_base,
+               uint sb_n0_base, uint sb_n1_base, uint sb_n2_base, uint sb_n3_base,
+               inout coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> mC00,
+               inout coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> mC01,
+               inout coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> mC02,
+               inout coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> mC03,
+               inout coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> mC10,
+               inout coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> mC11,
+               inout coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> mC12,
+               inout coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> mC13) {
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> mA0, mA1;
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> mB0, mB1;
+
+    coopMatLoad(mA0, sA, sa_rd + sa_m0_base, SA_STRIDE_U32, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatLoad(mA1, sA, sa_rd + sa_m1_base, SA_STRIDE_U32, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatLoad(mB0, sB, sb_rd + sb_n0_base, SB_STRIDE_U32, gl_CooperativeMatrixLayoutColumnMajor);
+    coopMatLoad(mB1, sB, sb_rd + sb_n1_base, SB_STRIDE_U32, gl_CooperativeMatrixLayoutColumnMajor);
+    mC00 = coopMatMulAdd(mA0, mB0, mC00);
+    mC10 = coopMatMulAdd(mA1, mB0, mC10);
+
+    coopMatLoad(mB0, sB, sb_rd + sb_n2_base, SB_STRIDE_U32, gl_CooperativeMatrixLayoutColumnMajor);
+    mC01 = coopMatMulAdd(mA0, mB1, mC01);
+    mC11 = coopMatMulAdd(mA1, mB1, mC11);
+
+    coopMatLoad(mB1, sB, sb_rd + sb_n3_base, SB_STRIDE_U32, gl_CooperativeMatrixLayoutColumnMajor);
+    mC02 = coopMatMulAdd(mA0, mB0, mC02);
+    mC12 = coopMatMulAdd(mA1, mB0, mC12);
+
+    coopMatLoad(mB0, sB, sb_rd + sb_n0_base + 8u, SB_STRIDE_U32, gl_CooperativeMatrixLayoutColumnMajor);
+    mC03 = coopMatMulAdd(mA0, mB1, mC03);
+    mC13 = coopMatMulAdd(mA1, mB1, mC13);
+
+    coopMatLoad(mA0, sA, sa_rd + sa_m0_base + 8u, SA_STRIDE_U32, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatLoad(mA1, sA, sa_rd + sa_m1_base + 8u, SA_STRIDE_U32, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatLoad(mB1, sB, sb_rd + sb_n1_base + 8u, SB_STRIDE_U32, gl_CooperativeMatrixLayoutColumnMajor);
+    mC00 = coopMatMulAdd(mA0, mB0, mC00);
+    mC10 = coopMatMulAdd(mA1, mB0, mC10);
+
+    coopMatLoad(mB0, sB, sb_rd + sb_n2_base + 8u, SB_STRIDE_U32, gl_CooperativeMatrixLayoutColumnMajor);
+    mC01 = coopMatMulAdd(mA0, mB1, mC01);
+    mC11 = coopMatMulAdd(mA1, mB1, mC11);
+
+    coopMatLoad(mB1, sB, sb_rd + sb_n3_base + 8u, SB_STRIDE_U32, gl_CooperativeMatrixLayoutColumnMajor);
+    mC02 = coopMatMulAdd(mA0, mB0, mC02);
+    mC12 = coopMatMulAdd(mA1, mB0, mC12);
+
+    mC03 = coopMatMulAdd(mA0, mB1, mC03);
+    mC13 = coopMatMulAdd(mA1, mB1, mC13);
+}
+
 void main() {
     uint lane = gl_LocalInvocationID.x;   // 0..31
     uint sg   = gl_LocalInvocationID.y;   // 0..3
@@ -156,282 +412,75 @@ void main() {
     coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> mC13 =
         coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
 
-    // A loader: 128 threads -> 64 rows x 2 halves (each half = 16 FP16 = 2 uvec4 = 8 uint32)
     uint a_row_loc = tid >> 1u;
     uint a_half    = tid & 1u;
     uint m_g       = m_wg + a_row_loc;
     bool m_ok      = (m_g < pc.M);
-    uint sa_dst    = a_row_loc * SA_STRIDE_U32 + (a_half << 3u);
+    uint sa_base   = a_row_loc * SA_STRIDE_U32 + (a_half << 3u);
     uint a16_row   = m_g * (pc.K >> 3u) + (a_half << 1u);
 
-    // B loader: 128 threads -> 128 rows x 1 thread/row (each thread owns all 32 elements = 16 uint32!)
-    uint n_g    = n_wg + tid;
-    bool n_ok   = (n_g < pc.N);
-    uint sb_dst = tid * SB_STRIDE_U32;
+    uint n_g       = n_wg + tid;
+    bool n_ok      = (n_g < pc.N);
+    uint sb_base   = tid * SB_STRIDE_U32;
 
     uint nb32  = pc.K >> 5u;
     uint nb256 = pc.K >> 8u;
 
     uint sg_m = (sg >> 1u) * 32u;
     uint sg_n = (sg & 1u) * 64u;
-    bool do_m0 = (m_wg + sg_m) < pc.M;
-    bool do_m1 = (m_wg + sg_m + 16u) < pc.M;
-    bool do_n0 = (n_wg + sg_n) < pc.N;
-    bool do_n1 = (n_wg + sg_n + 16u) < pc.N;
-    bool do_n2 = (n_wg + sg_n + 32u) < pc.N;
-    bool do_n3 = (n_wg + sg_n + 48u) < pc.N;
+    uint sa_m0_base = (sg_m +  0u) * SA_STRIDE_U32;
+    uint sa_m1_base = (sg_m + 16u) * SA_STRIDE_U32;
+    uint sb_n0_base = (sg_n +  0u) * SB_STRIDE_U32;
+    uint sb_n1_base = (sg_n + 16u) * SB_STRIDE_U32;
+    uint sb_n2_base = (sg_n + 32u) * SB_STRIDE_U32;
+    uint sb_n3_base = (sg_n + 48u) * SB_STRIDE_U32;
 
-    // Register caches across 256-element superblocks (dead-code-eliminated for unused B_DTYPEs!)
-    uint q4_h0 = 0u, q4_h1 = 0u, q4_h2 = 0u, q4_h3 = 0u;
-    uint q4_q0 = 0u, q4_q1 = 0u, q4_q2 = 0u, q4_q3 = 0u;
-    uint q4_q4 = 0u, q4_q5 = 0u, q4_q6 = 0u, q4_q7 = 0u;
-    float q6_d = 0.0;
-    uint q6_s0 = 0u, q6_s1 = 0u, q6_s2 = 0u, q6_s3 = 0u;
+    q4_h0 = 0u; q4_h1 = 0u; q4_h2 = 0u; q4_h3 = 0u;
+    q4_q0 = 0u; q4_q1 = 0u; q4_q2 = 0u; q4_q3 = 0u;
+    q4_q4 = 0u; q4_q5 = 0u; q4_q6 = 0u; q4_q7 = 0u;
+    q6_d = 0.0; q6_s0 = 0u; q6_s1 = 0u; q6_s2 = 0u; q6_s3 = 0u;
 
-    for (uint k0 = 0u; k0 < pc.K; k0 += 32u) {
-        // 1. Direct 128-bit copy of pre-packed FP16 A -> sA (2 uvec4 loads, ZERO conversion!)
+    // Prologue: load tile k0 = 0 into buffer 0
+    if (m_ok) {
+        uvec4 v0 = A16[a16_row];
+        uvec4 v1 = A16[a16_row + 1u];
+        sA[sa_base + 0u] = v0.x; sA[sa_base + 1u] = v0.y; sA[sa_base + 2u] = v0.z; sA[sa_base + 3u] = v0.w;
+        sA[sa_base + 4u] = v1.x; sA[sa_base + 5u] = v1.y; sA[sa_base + 6u] = v1.z; sA[sa_base + 7u] = v1.w;
+    } else {
+        for (uint i = 0u; i < 8u; ++i) sA[sa_base + i] = 0u;
+    }
+    dequant_store_b(0u, n_g, n_ok, sb_base, nb32, nb256);
+    barrier();
+
+    // Hot loop: zero has_next branch! Prefetch A16(k0) -> 16 WMMAs on rd -> store A16/B to wr -> 1 barrier!
+    uint rd = 0u;
+    for (uint k0 = 32u; k0 < pc.K; k0 += 32u) {
+        uint wr = 1u - rd;
+
+        uvec4 next_a0 = uvec4(0u);
+        uvec4 next_a1 = uvec4(0u);
         if (m_ok) {
             uint a_idx = a16_row + (k0 >> 3u);
-            uvec4 v0 = A16[a_idx];
-            uvec4 v1 = A16[a_idx + 1u];
-            sA[sa_dst + 0u] = v0.x; sA[sa_dst + 1u] = v0.y; sA[sa_dst + 2u] = v0.z; sA[sa_dst + 3u] = v0.w;
-            sA[sa_dst + 4u] = v1.x; sA[sa_dst + 5u] = v1.y; sA[sa_dst + 6u] = v1.z; sA[sa_dst + 7u] = v1.w;
-        } else {
-            for (uint i = 0u; i < 8u; ++i) sA[sa_dst + i] = 0u;
+            next_a0 = A16[a_idx];
+            next_a1 = A16[a_idx + 1u];
         }
 
-        // 2. Specialized 1-thread-per-row cooperative dequantize of B (32 elems) -> sB
-        if (!n_ok) {
-            for (uint i = 0u; i < 16u; ++i) sB[sb_dst + i] = 0u;
-        } else if (B_DTYPE == 5u) {
-            // Q4_K: 144 bytes = 36 aligned uint32 words per 256 elems.
-            // Header loaded ONCE per 8 steps (u==0); nibbles loaded ONCE per 2 steps ((u&1)==0)!
-            uint blk = k0 >> 8u;
-            uint u   = (k0 >> 5u) & 7u;
-            uint bw  = (n_g * nb256 + blk) * 36u;
-            if (u == 0u) {
-                q4_h0 = B[bw + 0u];
-                q4_h1 = B[bw + 1u];
-                q4_h2 = B[bw + 2u];
-                q4_h3 = B[bw + 3u];
-            }
-            if ((u & 1u) == 0u) {
-                uint qw = bw + 4u + (u >> 1u) * 8u;
-                q4_q0 = B[qw + 0u]; q4_q1 = B[qw + 1u]; q4_q2 = B[qw + 2u]; q4_q3 = B[qw + 3u];
-                q4_q4 = B[qw + 4u]; q4_q5 = B[qw + 5u]; q4_q6 = B[qw + 6u]; q4_q7 = B[qw + 7u];
-            }
-            vec2 dd = unpackHalf2x16(q4_h0);
-            uint sc, mn;
-            get_scale_min_k4_words(u, q4_h1, q4_h2, q4_h3, sc, mn);
-            f16vec2 hds = f16vec2(float16_t(dd.x * float(sc)));
-            f16vec2 hdm = f16vec2(float16_t(-dd.y * float(mn)));
-            uint sh = (u & 1u) * 4u;
+        wmma_step(rd * SA_BUF_STRIDE, rd * SB_BUF_STRIDE,
+                  sa_m0_base, sa_m1_base, sb_n0_base, sb_n1_base, sb_n2_base, sb_n3_base,
+                  mC00, mC01, mC02, mC03, mC10, mC11, mC12, mC13);
 
-            uint pk;
-            pk = q4_q0 >> sh;
-            sB[sb_dst +  0u] = pack_h2(fma(f16vec2(float16_t(pk & 0x0Fu), float16_t((pk >>  8u) & 0x0Fu)), hds, hdm));
-            sB[sb_dst +  1u] = pack_h2(fma(f16vec2(float16_t((pk >> 16u) & 0x0Fu), float16_t((pk >> 24u) & 0x0Fu)), hds, hdm));
-            pk = q4_q1 >> sh;
-            sB[sb_dst +  2u] = pack_h2(fma(f16vec2(float16_t(pk & 0x0Fu), float16_t((pk >>  8u) & 0x0Fu)), hds, hdm));
-            sB[sb_dst +  3u] = pack_h2(fma(f16vec2(float16_t((pk >> 16u) & 0x0Fu), float16_t((pk >> 24u) & 0x0Fu)), hds, hdm));
-            pk = q4_q2 >> sh;
-            sB[sb_dst +  4u] = pack_h2(fma(f16vec2(float16_t(pk & 0x0Fu), float16_t((pk >>  8u) & 0x0Fu)), hds, hdm));
-            sB[sb_dst +  5u] = pack_h2(fma(f16vec2(float16_t((pk >> 16u) & 0x0Fu), float16_t((pk >> 24u) & 0x0Fu)), hds, hdm));
-            pk = q4_q3 >> sh;
-            sB[sb_dst +  6u] = pack_h2(fma(f16vec2(float16_t(pk & 0x0Fu), float16_t((pk >>  8u) & 0x0Fu)), hds, hdm));
-            sB[sb_dst +  7u] = pack_h2(fma(f16vec2(float16_t((pk >> 16u) & 0x0Fu), float16_t((pk >> 24u) & 0x0Fu)), hds, hdm));
-            pk = q4_q4 >> sh;
-            sB[sb_dst +  8u] = pack_h2(fma(f16vec2(float16_t(pk & 0x0Fu), float16_t((pk >>  8u) & 0x0Fu)), hds, hdm));
-            sB[sb_dst +  9u] = pack_h2(fma(f16vec2(float16_t((pk >> 16u) & 0x0Fu), float16_t((pk >> 24u) & 0x0Fu)), hds, hdm));
-            pk = q4_q5 >> sh;
-            sB[sb_dst + 10u] = pack_h2(fma(f16vec2(float16_t(pk & 0x0Fu), float16_t((pk >>  8u) & 0x0Fu)), hds, hdm));
-            sB[sb_dst + 11u] = pack_h2(fma(f16vec2(float16_t((pk >> 16u) & 0x0Fu), float16_t((pk >> 24u) & 0x0Fu)), hds, hdm));
-            pk = q4_q6 >> sh;
-            sB[sb_dst + 12u] = pack_h2(fma(f16vec2(float16_t(pk & 0x0Fu), float16_t((pk >>  8u) & 0x0Fu)), hds, hdm));
-            sB[sb_dst + 13u] = pack_h2(fma(f16vec2(float16_t((pk >> 16u) & 0x0Fu), float16_t((pk >> 24u) & 0x0Fu)), hds, hdm));
-            pk = q4_q7 >> sh;
-            sB[sb_dst + 14u] = pack_h2(fma(f16vec2(float16_t(pk & 0x0Fu), float16_t((pk >>  8u) & 0x0Fu)), hds, hdm));
-            sB[sb_dst + 15u] = pack_h2(fma(f16vec2(float16_t((pk >> 16u) & 0x0Fu), float16_t((pk >> 24u) & 0x0Fu)), hds, hdm));
-        } else if (B_DTYPE == 3u) {
-            // Q8_0 (34 bytes per 32 elems) — ZERO-BRANCH sliding word loads + packHalf2x16!
-            uint blk  = k0 >> 5u;
-            uint boff = (n_g * nb32 + blk) * 34u;
-            bool unal = (boff & 2u) != 0u;
-            uint wi   = boff >> 2u;
-            uint prev = B[wi];
-            f16vec2 hd = f16vec2(float16_t(unal ? unpackHalf2x16(prev).y : unpackHalf2x16(prev).x));
-            for (uint g = 0u; g < 8u; ++g) {
-                uint next = B[wi + 1u + g];
-                int w = int(unal ? next : ((prev >> 16u) | (next << 16u)));
-                prev = next;
-                sB[sb_dst + (g << 1u) + 0u] = pack_h2(f16vec2(float16_t(bitfieldExtract(w,  0, 8)), float16_t(bitfieldExtract(w,  8, 8))) * hd);
-                sB[sb_dst + (g << 1u) + 1u] = pack_h2(f16vec2(float16_t(bitfieldExtract(w, 16, 8)), float16_t(bitfieldExtract(w, 24, 8))) * hd);
-            }
-        } else if (B_DTYPE == 6u) {
-            // Q6_K (210 bytes per 256 elems) — cached d + all 16 scales across u=0..7 + branchless sliding loads!
-            uint blk  = k0 >> 8u;
-            uint u    = (k0 >> 5u) & 7u;
-            uint boff = (n_g * nb256 + blk) * 210u;
-            bool unal = (boff & 2u) != 0u;
-            if (u == 0u) {
-                uint dw = B[(boff + 208u) >> 2u];
-                q6_d = unal ? unpackHalf2x16(dw).y : unpackHalf2x16(dw).x;
-                uint swi = (boff + 192u) >> 2u;
-                uint c0 = B[swi + 0u]; uint c1 = B[swi + 1u]; uint c2 = B[swi + 2u]; uint c3 = B[swi + 3u];
-                uint c4 = B[swi + 4u]; // in-bounds: bytes 208..209 hold d in lo16/hi16!
-                q6_s0 = unal ? ((c0 >> 16u) | (c1 << 16u)) : c0;
-                q6_s1 = unal ? ((c1 >> 16u) | (c2 << 16u)) : c1;
-                q6_s2 = unal ? ((c2 >> 16u) | (c3 << 16u)) : c2;
-                q6_s3 = unal ? ((c3 >> 16u) | (c4 << 16u)) : c3;
-            }
-            uint n = u >> 2u;
-            uint t = u & 3u;
-            // Select the 2-byte scale pair for (n, t): scale index = u*2 and u*2+1
-            uint spair_w = (u < 2u) ? q6_s0 : ((u < 4u) ? q6_s1 : ((u < 6u) ? q6_s2 : q6_s3));
-            uint spair   = spair_w >> ((u & 1u) * 16u);
-            f16vec2 hds0 = f16vec2(float16_t(q6_d * float(bitfieldExtract(int(spair), 0, 8))));
-            f16vec2 hds1 = f16vec2(float16_t(q6_d * float(bitfieldExtract(int(spair), 8, 8))));
-
-            uint ql_wi = (boff + n * 64u + (t & 1u) * 32u) >> 2u;
-            uint qh_wi = (boff + 128u + n * 32u) >> 2u;
-            uint lo_sh = (t >= 2u) ? 4u : 0u;
-            uint qh_sh = t * 2u;
-            uint ql_c = B[ql_wi];
-            uint qh_c = B[qh_wi];
-            for (uint g = 0u; g < 4u; ++g) {
-                uint ql_n = B[ql_wi + g + 1u];
-                uint qh_n = B[qh_wi + g + 1u];
-                uint ql4 = unal ? ((ql_c >> 16u) | (ql_n << 16u)) : ql_c;
-                uint qh4 = unal ? ((qh_c >> 16u) | (qh_n << 16u)) : qh_c;
-                ql_c = ql_n; qh_c = qh_n;
-                uint q6 = ((ql4 >> lo_sh) & 0x0F0F0F0Fu) | (((qh4 >> qh_sh) & 0x03030303u) << 4u);
-                sB[sb_dst + (g << 1u) + 0u] = pack_h2(f16vec2(float16_t(int(q6 & 0xFFu) - 32), float16_t(int((q6 >>  8u) & 0xFFu) - 32)) * hds0);
-                sB[sb_dst + (g << 1u) + 1u] = pack_h2(f16vec2(float16_t(int((q6 >> 16u) & 0xFFu) - 32), float16_t(int((q6 >> 24u) & 0xFFu) - 32)) * hds0);
-            }
-            for (uint g = 4u; g < 8u; ++g) {
-                uint ql_n = B[ql_wi + g + 1u];
-                uint qh_n = B[qh_wi + g + 1u];
-                uint ql4 = unal ? ((ql_c >> 16u) | (ql_n << 16u)) : ql_c;
-                uint qh4 = unal ? ((qh_c >> 16u) | (qh_n << 16u)) : qh_c;
-                ql_c = ql_n; qh_c = qh_n;
-                uint q6 = ((ql4 >> lo_sh) & 0x0F0F0F0Fu) | (((qh4 >> qh_sh) & 0x03030303u) << 4u);
-                sB[sb_dst + (g << 1u) + 0u] = pack_h2(f16vec2(float16_t(int(q6 & 0xFFu) - 32), float16_t(int((q6 >>  8u) & 0xFFu) - 32)) * hds1);
-                sB[sb_dst + (g << 1u) + 1u] = pack_h2(f16vec2(float16_t(int((q6 >> 16u) & 0xFFu) - 32), float16_t(int((q6 >> 24u) & 0xFFu) - 32)) * hds1);
-            }
-        } else if (B_DTYPE == 4u) {
-            // Q4_0 (18 bytes per 32 elems)
-            uint blk  = k0 >> 5u;
-            uint boff = (n_g * nb32 + blk) * 18u;
-            float d   = unpackHalf2x16(read_u16(boff)).x;
-            for (uint g = 0u; g < 4u; ++g) {
-                uint w = read_u32(boff + 2u + (g << 2u));
-                sB[sb_dst + (g << 1u) + 0u] = pack_f16_rte(vec2(float(int(w & 0x0Fu) - 8), float(int((w >>  8u) & 0x0Fu) - 8)) * d);
-                sB[sb_dst + (g << 1u) + 1u] = pack_f16_rte(vec2(float(int((w >> 16u) & 0x0Fu) - 8), float(int((w >> 24u) & 0x0Fu) - 8)) * d);
-                uint wh = w >> 4u;
-                sB[sb_dst + 8u + (g << 1u) + 0u] = pack_f16_rte(vec2(float(int(wh & 0x0Fu) - 8), float(int((wh >>  8u) & 0x0Fu) - 8)) * d);
-                sB[sb_dst + 8u + (g << 1u) + 1u] = pack_f16_rte(vec2(float(int((wh >> 16u) & 0x0Fu) - 8), float(int((wh >> 24u) & 0x0Fu) - 8)) * d);
-            }
-        } else if (B_DTYPE == 1u) {
-            // F16
-            uint w_base = (n_g * pc.K + k0) >> 1u;
-            for (uint g = 0u; g < 16u; ++g) sB[sb_dst + g] = B[w_base + g];
-        } else if (B_DTYPE == 2u) {
-            // BF16
-            uint w_base = (n_g * pc.K + k0) >> 1u;
-            for (uint g = 0u; g < 16u; ++g) {
-                uint pk = B[w_base + g];
-                sB[sb_dst + g] = pack_f16_rte(vec2(uintBitsToFloat((pk & 0xFFFFu) << 16u), uintBitsToFloat(pk & 0xFFFF0000u)));
-            }
-        } else if (B_DTYPE == 0u) {
-            // F32
-            uint w_base = n_g * pc.K + k0;
-            for (uint g = 0u; g < 16u; ++g) {
-                sB[sb_dst + g] = pack_f16_rte(vec2(uintBitsToFloat(B[w_base + (g << 1u)]), uintBitsToFloat(B[w_base + (g << 1u) + 1u])));
-            }
-        } else if (B_DTYPE == 7u) {
-            // FP8_E4M3
-            uint byte_base = n_g * pc.K + k0;
-            for (uint g = 0u; g < 8u; ++g) {
-                uint w = read_u32(byte_base + (g << 2u));
-                sB[sb_dst + (g << 1u) + 0u] = pack_f16_rte(vec2(fp8_e4m3_to_f32(w & 0xFFu), fp8_e4m3_to_f32((w >> 8u) & 0xFFu)));
-                sB[sb_dst + (g << 1u) + 1u] = pack_f16_rte(vec2(fp8_e4m3_to_f32((w >> 16u) & 0xFFu), fp8_e4m3_to_f32((w >> 24u) & 0xFFu)));
-            }
-        } else if (B_DTYPE == 8u) {
-            // MXFP4 (17 bytes per 32 elems)
-            uint blk  = k0 >> 5u;
-            uint boff = (n_g * nb32 + blk) * 17u;
-            uint e    = read_u8(boff);
-            float sc  = uintBitsToFloat((e < 2u) ? (0x00400000u << e) : (e << 23u));
-            for (uint g = 0u; g < 4u; ++g) {
-                uint w = read_u32(boff + 1u + (g << 2u));
-                sB[sb_dst + (g << 1u) + 0u] = pack_f16_rte(vec2(kFp4Lut[w & 0x0Fu], kFp4Lut[(w >> 8u) & 0x0Fu]) * sc);
-                sB[sb_dst + (g << 1u) + 1u] = pack_f16_rte(vec2(kFp4Lut[(w >> 16u) & 0x0Fu], kFp4Lut[(w >> 24u) & 0x0Fu]) * sc);
-                uint wh = w >> 4u;
-                sB[sb_dst + 8u + (g << 1u) + 0u] = pack_f16_rte(vec2(kFp4Lut[wh & 0x0Fu], kFp4Lut[(wh >> 8u) & 0x0Fu]) * sc);
-                sB[sb_dst + 8u + (g << 1u) + 1u] = pack_f16_rte(vec2(kFp4Lut[(wh >> 16u) & 0x0Fu], kFp4Lut[(wh >> 24u) & 0x0Fu]) * sc);
-            }
-        } else if (B_DTYPE == 9u) {
-            // Q5_K (176 bytes = 44 aligned uint32 words per 256 elems)
-            uint blk = k0 >> 8u;
-            uint u   = (k0 >> 5u) & 7u;
-            uint bw  = (n_g * nb256 + blk) * 44u;
-            vec2 dd  = unpackHalf2x16(B[bw]);
-            uint sc, mn;
-            get_scale_min_k4_words(u, B[bw + 1u], B[bw + 2u], B[bw + 3u], sc, mn);
-            float ds = dd.x * float(sc);
-            float dm = -dd.y * float(mn);
-            uint qh_w = bw + 4u;
-            uint qs_w = bw + 12u + (u >> 1u) * 8u;
-            uint sh = (u & 1u) * 4u;
-            for (uint g = 0u; g < 8u; ++g) {
-                uint q4 = B[qs_w + g] >> sh;
-                uint qh = B[qh_w + g];
-                float v0 = fma(float((q4 & 0x0Fu) | (((qh >> u) & 1u) << 4u)), ds, dm);
-                float v1 = fma(float(((q4 >>  8u) & 0x0Fu) | ((((qh >>  8u) >> u) & 1u) << 4u)), ds, dm);
-                float v2 = fma(float(((q4 >> 16u) & 0x0Fu) | ((((qh >> 16u) >> u) & 1u) << 4u)), ds, dm);
-                float v3 = fma(float(((q4 >> 24u) & 0x0Fu) | ((((qh >> 24u) >> u) & 1u) << 4u)), ds, dm);
-                sB[sb_dst + (g << 1u) + 0u] = pack_f16_rte(vec2(v0, v1));
-                sB[sb_dst + (g << 1u) + 1u] = pack_f16_rte(vec2(v2, v3));
-            }
-        }
-
+        uint sa_wr = wr * SA_BUF_STRIDE + sa_base;
+        sA[sa_wr + 0u] = next_a0.x; sA[sa_wr + 1u] = next_a0.y; sA[sa_wr + 2u] = next_a0.z; sA[sa_wr + 3u] = next_a0.w;
+        sA[sa_wr + 4u] = next_a1.x; sA[sa_wr + 5u] = next_a1.y; sA[sa_wr + 6u] = next_a1.z; sA[sa_wr + 7u] = next_a1.w;
+        dequant_store_b(k0, n_g, n_ok, wr * SB_BUF_STRIDE + sb_base, nb32, nb256);
         barrier();
-
-        // 3. Hardware 16x16x16 WMMA inner loop: 2x4 = 8 accumulators per Wave32 (16 WMMA ops/barrier!)
-        if (do_m0 && do_n0) {
-            for (uint kk_u32 = 0u; kk_u32 < 16u; kk_u32 += 8u) {
-                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> mA0;
-                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> mA1;
-                coopMatLoad(mA0, sA, (sg_m + 0u) * SA_STRIDE_U32 + kk_u32, SA_STRIDE_U32, gl_CooperativeMatrixLayoutRowMajor);
-                if (do_m1) {
-                    coopMatLoad(mA1, sA, (sg_m + 16u) * SA_STRIDE_U32 + kk_u32, SA_STRIDE_U32, gl_CooperativeMatrixLayoutRowMajor);
-                }
-
-                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> mB;
-                coopMatLoad(mB, sB, (sg_n + 0u) * SB_STRIDE_U32 + kk_u32, SB_STRIDE_U32, gl_CooperativeMatrixLayoutColumnMajor);
-                mC00 = coopMatMulAdd(mA0, mB, mC00);
-                if (do_m1) mC10 = coopMatMulAdd(mA1, mB, mC10);
-
-                if (do_n1) {
-                    coopMatLoad(mB, sB, (sg_n + 16u) * SB_STRIDE_U32 + kk_u32, SB_STRIDE_U32, gl_CooperativeMatrixLayoutColumnMajor);
-                    mC01 = coopMatMulAdd(mA0, mB, mC01);
-                    if (do_m1) mC11 = coopMatMulAdd(mA1, mB, mC11);
-                }
-                if (do_n2) {
-                    coopMatLoad(mB, sB, (sg_n + 32u) * SB_STRIDE_U32 + kk_u32, SB_STRIDE_U32, gl_CooperativeMatrixLayoutColumnMajor);
-                    mC02 = coopMatMulAdd(mA0, mB, mC02);
-                    if (do_m1) mC12 = coopMatMulAdd(mA1, mB, mC12);
-                }
-                if (do_n3) {
-                    coopMatLoad(mB, sB, (sg_n + 48u) * SB_STRIDE_U32 + kk_u32, SB_STRIDE_U32, gl_CooperativeMatrixLayoutColumnMajor);
-                    mC03 = coopMatMulAdd(mA0, mB, mC03);
-                    if (do_m1) mC13 = coopMatMulAdd(mA1, mB, mC13);
-                }
-            }
-        }
-
-        barrier();
+        rd = wr;
     }
+
+    // Epilogue: final tile WMMA
+    wmma_step(rd * SA_BUF_STRIDE, rd * SB_BUF_STRIDE,
+              sa_m0_base, sa_m1_base, sb_n0_base, sb_n1_base, sb_n2_base, sb_n3_base,
+              mC00, mC01, mC02, mC03, mC10, mC11, mC12, mC13);
 
     store_tile(mC00, m_wg + sg_m +  0u, n_wg + sg_n +  0u, sg, lane);
     store_tile(mC01, m_wg + sg_m +  0u, n_wg + sg_n + 16u, sg, lane);
