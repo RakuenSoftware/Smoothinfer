@@ -7,6 +7,7 @@
 
 #include "cpu/cpu_kernels.h"
 #include "hal/registry.h"
+#include "runtime/kv_quant.h"
 #include "smoothinfer/hal.h"
 #include "smoothinfer/quant.h"
 #include "smoothinfer/tensor.h"
@@ -1024,6 +1025,195 @@ int main() {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    // Regression tests for Wave-2 GPU kernels on vulkan:0 & hip:0:
+    //  1) Large-activation (|x| ~ 800) M=6 mrow parity (Q8_0, Q6_K, Q4_K, NVFP4) — guards against FP16 overflow NaN!
+    //  2) Fused op_qk_norm_rope_kv_store parity vs unfused op_qk_norm_rope + op_kv_store (F32/F16/I8/NVFP4).
+    //  3) HIP op_silu_mul -> op_gemm auto-reused A16 cache parity + write invalidation.
+    {
+        si::DeviceRegistry reg;
+        check(reg.discover().is_ok(), "wave2 discover");
+        for (const char* dev_id : {"vulkan:0", "hip:0"}) {
+            si::Device* dev = reg.find_device(dev_id);
+            if (!dev) continue;
+
+            // (1) High-magnitude M=6 mrow parity (Qwen3 FFN activations reach ~800..1500!)
+            for (si::DType dt : {si::DType::Q8_0, si::DType::Q6_K, si::DType::Q4_K, si::DType::NVFP4}) {
+                const uint32_t M = 6u, N = 64u, K = 512u;
+                const std::size_t rb = si::dtype_nbytes(dt, K);
+                std::vector<float> hx(static_cast<std::size_t>(M) * K);
+                for (std::size_t i = 0; i < hx.size(); ++i) {
+                    const float base = static_cast<float>(static_cast<int>((i * 29 + 7) % 31) - 15) * 45.0f;
+                    hx[i] = (i % 7 == 0) ? (base * 1.4f) : base;  // |x| up to ~945
+                }
+                std::vector<uint8_t> wb;
+                if (dt == si::DType::NVFP4) {
+                    wb.resize(static_cast<std::size_t>(N) * rb);
+                    for (uint32_t r = 0; r < N; ++r) {
+                        std::vector<float> rw(K);
+                        for (uint32_t c = 0; c < K; ++c) {
+                            rw[c] = static_cast<float>(static_cast<int>((r * 37 + c * 13 + 5) % 23) - 11) * 0.008f;
+                        }
+                        si::quantize_row_nvfp4(rw.data(), wb.data() + static_cast<std::size_t>(r) * rb, K);
+                    }
+                } else {
+                    wb = make_valid_ggml_matrix(dt, N, K);
+                }
+                auto da = *dev->allocate(hx.size() * sizeof(float));
+                auto db = *dev->allocate(wb.size());
+                auto dc = *dev->allocate(static_cast<std::size_t>(M) * N * sizeof(float));
+                check(dev->copy_to_device(*da, 0, hx.data(), hx.size() * sizeof(float)).is_ok(), "mrow hi-x h2d a");
+                check(dev->copy_to_device(*db, 0, wb.data(), wb.size()).is_ok(), "mrow hi-x h2d b");
+                check(dev->op_gemm(dev->default_stream(), *da, *db, *dc,
+                                   {.M = M, .N = N, .K = K, .trans_b = true, .b_dtype = dt}).is_ok(), "mrow hi-x gemm");
+                check(dev->synchronize().is_ok(), "mrow hi-x sync");
+                std::vector<float> got(static_cast<std::size_t>(M) * N);
+                check(dev->copy_from_device(got.data(), *dc, 0, got.size() * sizeof(float)).is_ok(), "mrow hi-x d2h");
+                float md = 0.0f, mr = 1e-6f;
+                bool any_nonfinite = false;
+                for (uint32_t m = 0; m < M; ++m) {
+                    for (uint32_t n = 0; n < N; ++n) {
+                        const float g = got[static_cast<std::size_t>(m) * N + n];
+                        if (!std::isfinite(g)) any_nonfinite = true;
+                        const float r = si::vec_dot_quant_f32(dt, hx.data() + static_cast<std::size_t>(m) * K,
+                                                              wb.data() + static_cast<std::size_t>(n) * rb, K);
+                        md = std::max(md, std::fabs(g - r));
+                        mr = std::max(mr, std::fabs(r));
+                    }
+                }
+                const float rel = md / mr;
+                std::printf("  [%-8s M6-HIX %-5s] rel=%.6f finite=%d\n", dev_id, si::dtype_name(dt), rel, any_nonfinite ? 0 : 1);
+                check(!any_nonfinite && rel < 0.005f, "M=6 high-activation mrow parity (no FP16 NaN overflow)");
+            }
+
+            // (2) Fused op_qk_norm_rope_kv_store parity vs unfused op_qk_norm_rope + op_kv_store
+            for (si::KVDType kv_dt : {si::KVDType::F32, si::KVDType::F16, si::KVDType::I8, si::KVDType::NVFP4}) {
+                for (uint32_t rope_dim : {128u, 64u}) {
+                    const uint32_t T = 5u, NH = 8u, NKV = 2u, HD = 128u, POS = 17u;
+                    const std::size_t kv_stride = si::kv_head_stride_bytes(kv_dt, HD);
+                    const std::size_t kv_total = static_cast<std::size_t>(POS + T) * NKV * kv_stride;
+                    std::vector<float> q0(static_cast<std::size_t>(T) * NH * HD);
+                    std::vector<float> k0(static_cast<std::size_t>(T) * NKV * HD);
+                    std::vector<float> v0(static_cast<std::size_t>(T) * NKV * HD);
+                    std::vector<float> qw(HD), kw(HD);
+                    for (std::size_t i = 0; i < q0.size(); ++i) q0[i] = static_cast<float>(static_cast<int>((i * 17 + 3) % 29) - 14) * 0.13f;
+                    for (std::size_t i = 0; i < k0.size(); ++i) k0[i] = static_cast<float>(static_cast<int>((i * 19 + 5) % 27) - 13) * 0.11f;
+                    for (std::size_t i = 0; i < v0.size(); ++i) v0[i] = static_cast<float>(static_cast<int>((i * 23 + 7) % 25) - 12) * 0.09f;
+                    for (uint32_t d = 0; d < HD; ++d) {
+                        qw[d] = 0.8f + 0.004f * static_cast<float>(d % 37);
+                        kw[d] = 0.7f + 0.005f * static_cast<float>((d + 11) % 31);
+                    }
+                    auto dq_ref = *dev->allocate(q0.size() * sizeof(float));
+                    auto dk_ref = *dev->allocate(k0.size() * sizeof(float));
+                    auto dq_fus = *dev->allocate(q0.size() * sizeof(float));
+                    auto dk_src = *dev->allocate(k0.size() * sizeof(float));
+                    auto dv_src = *dev->allocate(v0.size() * sizeof(float));
+                    auto dqw    = *dev->allocate(qw.size() * sizeof(float));
+                    auto dkw    = *dev->allocate(kw.size() * sizeof(float));
+                    auto dk_kv_ref = *dev->allocate(kv_total), dv_kv_ref = *dev->allocate(kv_total);
+                    auto dk_kv_fus = *dev->allocate(kv_total), dv_kv_fus = *dev->allocate(kv_total);
+                    check(dev->copy_to_device(*dq_ref, 0, q0.data(), q0.size() * sizeof(float)).is_ok(), "qkkv qref");
+                    check(dev->copy_to_device(*dk_ref, 0, k0.data(), k0.size() * sizeof(float)).is_ok(), "qkkv kref");
+                    check(dev->copy_to_device(*dq_fus, 0, q0.data(), q0.size() * sizeof(float)).is_ok(), "qkkv qfus");
+                    check(dev->copy_to_device(*dk_src, 0, k0.data(), k0.size() * sizeof(float)).is_ok(), "qkkv ksrc");
+                    check(dev->copy_to_device(*dv_src, 0, v0.data(), v0.size() * sizeof(float)).is_ok(), "qkkv vsrc");
+                    check(dev->copy_to_device(*dqw, 0, qw.data(), qw.size() * sizeof(float)).is_ok(), "qkkv qw");
+                    check(dev->copy_to_device(*dkw, 0, kw.data(), kw.size() * sizeof(float)).is_ok(), "qkkv kw");
+
+                    const si::QkNormRopeParams rp{.tokens = T, .n_q_heads = NH, .n_kv_heads = NKV, .head_dim = HD,
+                                                  .pos_offset = POS, .theta = 1000000.0f, .eps = 1e-6f,
+                                                  .neox_style = true, .add_one = false, .rope_dim = rope_dim};
+                    check(dev->op_qk_norm_rope(dev->default_stream(), *dq_ref, *dk_ref, dqw.get(), dkw.get(), rp).is_ok(), "qkkv ref rope");
+                    check(dev->op_kv_store(dev->default_stream(), *dk_ref, *dv_src, *dk_kv_ref, *dv_kv_ref,
+                                           {.seq_q = T, .n_kv_heads = NKV, .head_dim = HD,
+                                            .dst_pos_offset = POS, .kv_dtype = kv_dt}).is_ok(), "qkkv ref store");
+                    check(dev->op_qk_norm_rope_kv_store(dev->default_stream(), *dq_fus, *dk_src, *dv_src,
+                                                        dqw.get(), dkw.get(), *dk_kv_fus, *dv_kv_fus, rp, kv_dt).is_ok(),
+                          "qkkv fused");
+                    check(dev->synchronize().is_ok(), "qkkv sync");
+
+                    std::vector<float> qg(q0.size()), qr(q0.size());
+                    const std::size_t off_bytes = static_cast<std::size_t>(POS) * NKV * kv_stride;
+                    const std::size_t len_bytes = static_cast<std::size_t>(T) * NKV * kv_stride;
+                    std::vector<uint8_t> kgr(len_bytes), kgf(len_bytes), vgr(len_bytes), vgf(len_bytes);
+                    check(dev->copy_from_device(qr.data(), *dq_ref, 0, qr.size() * sizeof(float)).is_ok(), "qkkv d2h qr");
+                    check(dev->copy_from_device(qg.data(), *dq_fus, 0, qg.size() * sizeof(float)).is_ok(), "qkkv d2h qg");
+                    check(dev->copy_from_device(kgr.data(), *dk_kv_ref, off_bytes, len_bytes).is_ok(), "qkkv d2h kr");
+                    check(dev->copy_from_device(kgf.data(), *dk_kv_fus, off_bytes, len_bytes).is_ok(), "qkkv d2h kf");
+                    check(dev->copy_from_device(vgr.data(), *dv_kv_ref, off_bytes, len_bytes).is_ok(), "qkkv d2h vr");
+                    check(dev->copy_from_device(vgf.data(), *dv_kv_fus, off_bytes, len_bytes).is_ok(), "qkkv d2h vf");
+
+                    float qmd = 0.0f;
+                    for (std::size_t i = 0; i < qr.size(); ++i) qmd = std::max(qmd, std::fabs(qr[i] - qg[i]));
+                    // Decode both KV payloads to F32 to tolerate 1-ULP rounding in FP16/I8/NVFP4
+                    std::vector<float> kdr(static_cast<std::size_t>(T) * NKV * HD), kdf(kdr.size());
+                    std::vector<float> vdr(kdr.size()), vdf(kdr.size());
+                    for (uint32_t h = 0; h < T * NKV; ++h) {
+                        si::kv_decode_head(kv_dt, kgr.data() + static_cast<std::size_t>(h) * kv_stride, kdr.data() + static_cast<std::size_t>(h) * HD, HD);
+                        si::kv_decode_head(kv_dt, kgf.data() + static_cast<std::size_t>(h) * kv_stride, kdf.data() + static_cast<std::size_t>(h) * HD, HD);
+                        si::kv_decode_head(kv_dt, vgr.data() + static_cast<std::size_t>(h) * kv_stride, vdr.data() + static_cast<std::size_t>(h) * HD, HD);
+                        si::kv_decode_head(kv_dt, vgf.data() + static_cast<std::size_t>(h) * kv_stride, vdf.data() + static_cast<std::size_t>(h) * HD, HD);
+                    }
+                    float kmd = 0.0f, vmd = 0.0f;
+                    for (std::size_t i = 0; i < kdr.size(); ++i) {
+                        kmd = std::max(kmd, std::fabs(kdr[i] - kdf[i]));
+                        vmd = std::max(vmd, std::fabs(vdr[i] - vdf[i]));
+                    }
+                    const float tol = (kv_dt == si::KVDType::F32) ? 1e-5f : 5e-3f;
+                    if (!(qmd < 1e-5f && kmd < tol && vmd < tol)) std::printf("    [FAIL-DETAIL %s kv=%u rope=%u] qmd=%.6f kmd=%.6f vmd=%.6f tol=%.6f\n", dev_id, (unsigned)kv_dt, rope_dim, qmd, kmd, vmd, tol);
+                    check(qmd < 1e-5f && kmd < tol && vmd < tol, "op_qk_norm_rope_kv_store parity");
+                }
+            }
+            std::printf("  [%-8s FUSED-QK-KV] F32/F16/I8/NVFP4 (rope_dim=128,64) PASS\n", dev_id);
+
+            // (3) Auto-reused A16 cache parity (op_silu_mul -> op_gemm) + write invalidation
+            if (std::string(dev_id) == "hip:0") {
+                const uint32_t M = 32u, K = 512u, N = 128u;  // M*K = 16384 >= 8192 triggers k_silu_mul_f16_rdna3!
+                const std::size_t rb = si::dtype_nbytes(si::DType::Q4_K, K);
+                std::vector<float> hg(static_cast<std::size_t>(M) * K), hu(hg.size()), hy(hg.size());
+                for (std::size_t i = 0; i < hg.size(); ++i) {
+                    hg[i] = static_cast<float>(static_cast<int>((i * 13 + 1) % 21) - 10) * 0.15f;
+                    hu[i] = static_cast<float>(static_cast<int>((i * 17 + 3) % 19) - 9) * 0.12f;
+                    hy[i] = (hg[i] / (1.0f + std::exp(-hg[i]))) * hu[i];
+                }
+                std::vector<uint8_t> wb = make_valid_ggml_matrix(si::DType::Q4_K, N, K);
+                auto dg = *dev->allocate(hg.size() * sizeof(float)), du = *dev->allocate(hu.size() * sizeof(float));
+                auto dy = *dev->allocate(hy.size() * sizeof(float)), dw = *dev->allocate(wb.size());
+                auto dc = *dev->allocate(static_cast<std::size_t>(M) * N * sizeof(float));
+                check(dev->copy_to_device(*dg, 0, hg.data(), hg.size() * sizeof(float)).is_ok(), "a16 g");
+                check(dev->copy_to_device(*du, 0, hu.data(), hu.size() * sizeof(float)).is_ok(), "a16 u");
+                check(dev->copy_to_device(*dw, 0, wb.data(), wb.size()).is_ok(), "a16 w");
+                // Pass 1: op_silu_mul writes y + pre-populates A16, op_gemm auto-reuses it!
+                check(dev->op_silu_mul(dev->default_stream(), *dg, *du, *dy, {.count = M * K, .gelu = false}).is_ok(), "a16 silu");
+                check(dev->op_gemm(dev->default_stream(), *dy, *dw, *dc, {.M = M, .N = N, .K = K, .trans_b = true, .b_dtype = si::DType::Q4_K}).is_ok(), "a16 gemm1");
+                check(dev->synchronize().is_ok(), "a16 sync1");
+                std::vector<float> got1(static_cast<std::size_t>(M) * N);
+                check(dev->copy_from_device(got1.data(), *dc, 0, got1.size() * sizeof(float)).is_ok(), "a16 d2h1");
+                float md1 = 0.0f, mr1 = 1e-6f;
+                for (uint32_t m = 0; m < M; ++m) for (uint32_t n = 0; n < N; ++n) {
+                    const float r = si::vec_dot_quant_f32(si::DType::Q4_K, hy.data() + static_cast<std::size_t>(m) * K, wb.data() + static_cast<std::size_t>(n) * rb, K);
+                    md1 = std::max(md1, std::fabs(got1[static_cast<std::size_t>(m) * N + n] - r));
+                    mr1 = std::max(mr1, std::fabs(r));
+                }
+                // Pass 2: overwrite dy via copy_to_device_async with negated values -> must invalidate cached A16!
+                std::vector<float> hy2(hy.size());
+                for (std::size_t i = 0; i < hy.size(); ++i) hy2[i] = -2.0f * hy[i];
+                check(dev->copy_to_device_async(dev->default_stream(), *dy, 0, hy2.data(), hy2.size() * sizeof(float)).is_ok(), "a16 inv h2d");
+                check(dev->op_gemm(dev->default_stream(), *dy, *dw, *dc, {.M = M, .N = N, .K = K, .trans_b = true, .b_dtype = si::DType::Q4_K}).is_ok(), "a16 gemm2");
+                check(dev->synchronize().is_ok(), "a16 sync2");
+                std::vector<float> got2(static_cast<std::size_t>(M) * N);
+                check(dev->copy_from_device(got2.data(), *dc, 0, got2.size() * sizeof(float)).is_ok(), "a16 d2h2");
+                float md2 = 0.0f, mr2 = 1e-6f;
+                for (uint32_t m = 0; m < M; ++m) for (uint32_t n = 0; n < N; ++n) {
+                    const float r = si::vec_dot_quant_f32(si::DType::Q4_K, hy2.data() + static_cast<std::size_t>(m) * K, wb.data() + static_cast<std::size_t>(n) * rb, K);
+                    md2 = std::max(md2, std::fabs(got2[static_cast<std::size_t>(m) * N + n] - r));
+                    mr2 = std::max(mr2, std::fabs(r));
+                }
+                std::printf("  [hip:0    A16-CACHE] silu_reuse_rel=%.6f inv_rel=%.6f\n", md1 / mr1, md2 / mr2);
+                check((md1 / mr1) < 0.005f && (md2 / mr2) < 0.005f, "HIP silu_mul->gemm A16 cache reuse + invalidation");
             }
         }
     }

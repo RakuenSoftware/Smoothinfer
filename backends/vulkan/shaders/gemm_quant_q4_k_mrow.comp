@@ -110,15 +110,15 @@ void main() {
                 f16vec2 x4 = bits_to_f16x2(xv1.x), x5 = bits_to_f16x2(xv1.y);
                 f16vec2 x6 = bits_to_f16x2(xv1.z), x7 = bits_to_f16x2(xv1.w);
 
-                f16vec2 s0 = x0 * a0;
-                s0 = fma(x1, a1, s0); s0 = fma(x2, a2, s0); s0 = fma(x3, a3, s0);
-                s0 = fma(x4, a4, s0); s0 = fma(x5, a5, s0); s0 = fma(x6, a6, s0); s0 = fma(x7, a7, s0);
-                acc0[m] += float(s0.x) + float(s0.y);
+                vec2 s0 = vec2(x0) * vec2(a0);
+                s0 = fma(vec2(x1), vec2(a1), s0); s0 = fma(vec2(x2), vec2(a2), s0); s0 = fma(vec2(x3), vec2(a3), s0);
+                s0 = fma(vec2(x4), vec2(a4), s0); s0 = fma(vec2(x5), vec2(a5), s0); s0 = fma(vec2(x6), vec2(a6), s0); s0 = fma(vec2(x7), vec2(a7), s0);
+                acc0[m] += s0.x + s0.y;
 
-                f16vec2 s1 = x0 * c0;
-                s1 = fma(x1, c1, s1); s1 = fma(x2, c2, s1); s1 = fma(x3, c3, s1);
-                s1 = fma(x4, c4, s1); s1 = fma(x5, c5, s1); s1 = fma(x6, c6, s1); s1 = fma(x7, c7, s1);
-                acc1[m] += float(s1.x) + float(s1.y);
+                vec2 s1 = vec2(x0) * vec2(c0);
+                s1 = fma(vec2(x1), vec2(c1), s1); s1 = fma(vec2(x2), vec2(c2), s1); s1 = fma(vec2(x3), vec2(c3), s1);
+                s1 = fma(vec2(x4), vec2(c4), s1); s1 = fma(vec2(x5), vec2(c5), s1); s1 = fma(vec2(x6), vec2(c6), s1); s1 = fma(vec2(x7), vec2(c7), s1);
+                acc1[m] += s1.x + s1.y;
             }
         }
     }

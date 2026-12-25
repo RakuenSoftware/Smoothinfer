@@ -35,6 +35,7 @@
 #include "gemm_quant_gate_up_silu_q8_0_spv.hpp"
 #include "gemm_quant_gate_up_silu_nvfp4_spv.hpp"
 #include "gemm_quant_nvfp4_spv.hpp"
+#include "gemm_quant_nvfp4_mrow_spv.hpp"
 #include "gemm_quant_qkv_nvfp4_spv.hpp"
 #include "gemm_quant_q6_k_mrow_spv.hpp"
 #include "gemm_quant_q6_k_spv.hpp"
@@ -48,6 +49,7 @@
 #include "gemm_spv.hpp"
 #include "kv_store_spv.hpp"
 #include "qk_norm_rope_spv.hpp"
+#include "qk_norm_rope_kv_store_spv.hpp"
 #include "rmsnorm_spv.hpp"
 #include "rope_spv.hpp"
 #include "scale_bias_add_spv.hpp"
@@ -208,6 +210,7 @@ public:
             for (auto& mp : pipe_gemm_quant_q8_0_mrow_) destroy_pipeline(mp);
             for (auto& mp : pipe_gemm_quant_q4_k_mrow_) destroy_pipeline(mp);
             for (auto& mp : pipe_gemm_quant_q6_k_mrow_) destroy_pipeline(mp);
+            for (auto& mp : pipe_gemm_quant_nvfp4_mrow_) destroy_pipeline(mp);
             for (auto& qp : pipe_qkv_q4_k_) destroy_pipeline(qp);
             destroy_pipeline(pipe_qkv_q8_0_);
             destroy_pipeline(pipe_qkv_nvfp4_);
@@ -226,6 +229,7 @@ public:
             destroy_pipeline(pipe_attention_reduce_);
             destroy_pipeline(pipe_kv_store_);
             destroy_pipeline(pipe_qk_norm_rope_);
+            destroy_pipeline(pipe_qk_norm_rope_kv_store_);
             destroy_pipeline(pipe_embedding_);
             destroy_pipeline(pipe_scale_bias_add_);
             if (fence_ != VK_NULL_HANDLE) vkDestroyFence(device_, fence_, nullptr);
@@ -479,6 +483,7 @@ public:
                 if (!(st = create_pipeline(spirv::gemm_quant_q8_0_mrow_spv, spirv::gemm_quant_q8_0_mrow_spv_words, 3, 24, pipe_gemm_quant_q8_0_mrow_[m_spec - 4u], 32u, true, m_spec))) return st;
                 if (!(st = create_pipeline(spirv::gemm_quant_q4_k_mrow_spv, spirv::gemm_quant_q4_k_mrow_spv_words, 3, 24, pipe_gemm_quant_q4_k_mrow_[m_spec - 4u], 32u, true, m_spec))) return st;
                 if (!(st = create_pipeline(spirv::gemm_quant_q6_k_mrow_spv, spirv::gemm_quant_q6_k_mrow_spv_words, 3, 24, pipe_gemm_quant_q6_k_mrow_[m_spec - 4u], 32u, true, m_spec))) return st;
+                if (!(st = create_pipeline(spirv::gemm_quant_nvfp4_mrow_spv, spirv::gemm_quant_nvfp4_mrow_spv_words, 3, 24, pipe_gemm_quant_nvfp4_mrow_[m_spec - 4u], 32u, true, m_spec))) return st;
             }
             if (!(st = create_pipeline(spirv::gemm_quant_qkv_q4_k_spv, spirv::gemm_quant_qkv_q4_k_spv_words, 7, 12, pipe_qkv_q4_k_[0], 32u, true, 0u))) return st;
             if (!(st = create_pipeline(spirv::gemm_quant_qkv_q4_k_spv, spirv::gemm_quant_qkv_q4_k_spv_words, 7, 12, pipe_qkv_q4_k_[1], 32u, true, 1u))) return st;
@@ -523,7 +528,10 @@ public:
         }
         if (!(st = create_pipeline(spirv::attention_reduce_spv, spirv::attention_reduce_spv_words, 3, 16, pipe_attention_reduce_))) return st;
         if (!(st = create_pipeline(spirv::kv_store_spv, spirv::kv_store_spv_words, 4, 20, pipe_kv_store_, w32))) return st;
-        if (!(st = create_pipeline(spirv::qk_norm_rope_spv, spirv::qk_norm_rope_spv_words, 4, 32, pipe_qk_norm_rope_, w32))) return st;
+        if (!(st = create_pipeline(spirv::qk_norm_rope_spv, spirv::qk_norm_rope_spv_words, 4, 36, pipe_qk_norm_rope_, w32))) return st;
+        if (has_subgroup_size_32_) {
+            if (!(st = create_pipeline(spirv::qk_norm_rope_kv_store_spv, spirv::qk_norm_rope_kv_store_spv_words, 7, 40, pipe_qk_norm_rope_kv_store_, 32u))) return st;
+        }
         if (!(st = create_pipeline(spirv::embedding_spv, spirv::embedding_spv_words, 3, 20, pipe_embedding_))) return st;
         if (!(st = create_pipeline(spirv::scale_bias_add_spv, spirv::scale_bias_add_spv_words, 2, 16, pipe_scale_bias_add_))) return st;
 
@@ -1140,7 +1148,8 @@ public:
                              p.M >= 4u && p.M <= 8u && p.K >= 256u &&
                              ((p.b_dtype == DType::Q4_K && (p.K & 255u) == 0u) ||
                               (p.b_dtype == DType::Q8_0 && (p.K & 63u) == 0u) ||
-                              (p.b_dtype == DType::Q6_K && (p.K & 255u) == 0u));
+                              (p.b_dtype == DType::Q6_K && (p.K & 255u) == 0u) ||
+                              (p.b_dtype == DType::NVFP4 && (p.K & 63u) == 0u));
         const uint32_t wmma_dt = (dt_code <= 9u) ? dt_code : ((dt_code == 17u) ? 10u : 0xFFFFFFFFu);
         if ((mrow_ok || (has_wmma_f16_ && p.trans_b && p.M >= 4u && p.K >= 256u)) &&
             (p.K & 31u) == 0u && wmma_dt <= 10u) {
@@ -1189,6 +1198,10 @@ public:
                     }
                     if (p.b_dtype == DType::Q8_0) {
                         return dispatch_compute(pipe_gemm_quant_q8_0_mrow_[mi], {a_f16_buf_.get(), &b, &c},
+                                                &pc, sizeof(pc), gx8, 1, 1, 1u << 2, work);
+                    }
+                    if (p.b_dtype == DType::NVFP4) {
+                        return dispatch_compute(pipe_gemm_quant_nvfp4_mrow_[mi], {a_f16_buf_.get(), &b, &c},
                                                 &pc, sizeof(pc), gx8, 1, 1, 1u << 2, work);
                     }
                     return dispatch_compute(pipe_gemm_quant_q6_k_mrow_[mi], {a_f16_buf_.get(), &b, &c},
@@ -1324,11 +1337,39 @@ public:
             float theta;
             float eps;
             uint32_t flags;
-        } pc{p.tokens, p.n_q_heads, p.n_kv_heads, p.head_dim, p.pos_offset, p.theta, p.eps, flags};
+            uint32_t rope_dim;
+        } pc{p.tokens, p.n_q_heads, p.n_kv_heads, p.head_dim, p.pos_offset, p.theta, p.eps, flags, p.rope_dim};
         const Buffer* qw_bind = q_norm_w ? q_norm_w : &q;
         const Buffer* kw_bind = k_norm_w ? k_norm_w : &k;
         return dispatch_compute(pipe_qk_norm_rope_, {&q, &k, qw_bind, kw_bind}, &pc, sizeof(pc),
                                 p.tokens, p.n_q_heads + p.n_kv_heads, 1, (1u << 0) | (1u << 1));
+    }
+
+    Status op_qk_norm_rope_kv_store(Stream&, Buffer& q,
+                                    const Buffer& k_src, const Buffer& v_src,
+                                    const Buffer* q_norm_w, const Buffer* k_norm_w,
+                                    Buffer& k_dst, Buffer& v_dst,
+                                    const QkNormRopeParams& p, KVDType kv_dtype) override {
+        const uint32_t kv_dt = static_cast<uint32_t>(kv_dtype);
+        if (!has_subgroup_size_32_ || pipe_qk_norm_rope_kv_store_.pipeline == VK_NULL_HANDLE ||
+            kv_dt == 3u || kv_dt == 4u || p.head_dim > 512u) {
+            return Status::unimplemented("vulkan op_qk_norm_rope_kv_store: fallback");
+        }
+        if (p.tokens == 0u || p.head_dim == 0u || (p.n_q_heads + p.n_kv_heads) == 0u) return Status::ok();
+        const uint32_t flags = (p.neox_style ? 1u : 0u) | (p.add_one ? 2u : 0u) |
+                               (q_norm_w ? 4u : 0u) | (k_norm_w ? 8u : 0u);
+        struct Push {
+            uint32_t tokens, n_q_heads, n_kv_heads, head_dim, pos_offset;
+            float theta, eps;
+            uint32_t flags, rope_dim, kv_dtype;
+        } pc{p.tokens, p.n_q_heads, p.n_kv_heads, p.head_dim, p.pos_offset,
+             p.theta, p.eps, flags, p.rope_dim, kv_dt};
+        const Buffer* qw_bind = q_norm_w ? q_norm_w : &q;
+        const Buffer* kw_bind = k_norm_w ? k_norm_w : &k_src;
+        return dispatch_compute(pipe_qk_norm_rope_kv_store_,
+                                {&q, &k_src, &v_src, qw_bind, kw_bind, &k_dst, &v_dst},
+                                &pc, sizeof(pc), p.tokens, p.n_q_heads + 2u * p.n_kv_heads, 1,
+                                (1u << 0) | (1u << 5) | (1u << 6));
     }
 
     Status op_kv_store(Stream&, const Buffer& k_src, const Buffer& v_src,
@@ -1883,6 +1924,7 @@ private:
     PipelineBundle pipe_gemm_quant_q8_0_mrow_[5]{};
     PipelineBundle pipe_gemm_quant_q4_k_mrow_[5]{};
     PipelineBundle pipe_gemm_quant_q6_k_mrow_[5]{};
+    PipelineBundle pipe_gemm_quant_nvfp4_mrow_[5]{};
     PipelineBundle pipe_qkv_q4_k_[2]{};
     PipelineBundle pipe_qkv_q8_0_{};
     PipelineBundle pipe_qkv_nvfp4_{};
@@ -1901,6 +1943,7 @@ private:
     PipelineBundle pipe_attention_reduce_{};
     PipelineBundle pipe_kv_store_{};
     PipelineBundle pipe_qk_norm_rope_{};
+    PipelineBundle pipe_qk_norm_rope_kv_store_{};
     PipelineBundle pipe_embedding_{};
     PipelineBundle pipe_scale_bias_add_{};
 

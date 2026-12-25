@@ -1,0 +1,129 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint SPEC_M = 5u;
+
+layout(set = 0, binding = 0) readonly buffer BufA { uvec4 A16[]; };
+layout(set = 0, binding = 1) readonly buffer BufB { uint B[]; };
+layout(set = 0, binding = 2) buffer BufC { float C[]; };
+
+layout(push_constant) uniform Push {
+    uint M;
+    uint N;
+    uint K;
+    uint b_dtype;
+    float alpha;
+    float beta;
+} pc;
+
+f16vec2 bits_to_f16x2(uint u) {
+    return uint16BitsToFloat16(u16vec2(uint16_t(u & 0xFFFFu), uint16_t(u >> 16u)));
+}
+uint pack_h2(f16vec2 h) {
+    return uint(float16BitsToUint16(h.x)) | (uint(float16BitsToUint16(h.y)) << 16u);
+}
+
+float fp8_e4m3_pos_to_f32(uint u) {
+    uint v = u & 0x7Fu;
+    uint e = (v >> 3u) & 0x0Fu;
+    uint m = v & 0x07u;
+    if (e == 0u) return float(m) * (1.0 / 512.0);
+    return uintBitsToFloat(((e + 120u) << 23u) | (m << 20u));
+}
+
+f16vec2 unpack_e2m1_pair(uint b8, f16vec2 hsc) {
+    const f16vec2 k1024 = f16vec2(float16_t(1024.0));
+    uint m0  = (0xC8643210u >> ((b8 & 7u) << 2u)) & 0xFu;
+    uint m1  = (0xC8643210u >> (((b8 >> 4u) & 7u) << 2u)) & 0xFu;
+    uint sgn = ((b8 & 0x08u) << 12u) | ((b8 & 0x80u) << 24u);
+    uint u_abs = pack_h2(bits_to_f16x2(0x64006400u | m0 | (m1 << 16u)) - k1024);
+    return bits_to_f16x2(u_abs ^ sgn) * hsc;
+}
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint ly   = gl_LocalInvocationID.y;
+    uint col0 = (gl_WorkGroupID.x * 4u + ly) * 2u;
+    if (col0 >= pc.N) return;
+    bool has1 = (col0 + 1u < pc.N);
+
+    uint nb64      = pc.K >> 6u;
+    uint k8        = pc.K >> 3u;
+    uint row_words = nb64 * 10u;
+    uint base0     = col0 * row_words;
+    uint base1     = has1 ? (base0 + row_words) : base0;
+
+    uint sb   = lane & 3u;
+    uint grp0 = lane & ~3u;
+    float acc0[SPEC_M];
+    float acc1[SPEC_M];
+    for (uint m = 0u; m < SPEC_M; ++m) { acc0[m] = 0.0; acc1[m] = 0.0; }
+
+    for (uint blk = lane >> 2u; blk < nb64; blk += 8u) {
+        uint b0 = base0 + blk * 10u;
+        uint b1 = base1 + blk * 10u;
+        uint h0 = (sb < 2u) ? B[b0 + sb] : 0u;
+        uint h1 = (has1 && sb < 2u) ? B[b1 + sb] : 0u;
+        float d0 = uintBitsToFloat(subgroupShuffle(h0, grp0)) * 0.5;
+        uint sp0 = subgroupShuffle(h0, grp0 + 1u);
+        f16vec2 hsc0 = f16vec2(float16_t(d0 * fp8_e4m3_pos_to_f32((sp0 >> (sb * 8u)) & 0xFFu)));
+        float d1 = has1 ? (uintBitsToFloat(subgroupShuffle(h1, grp0)) * 0.5) : 0.0;
+        uint sp1 = has1 ? subgroupShuffle(h1, grp0 + 1u) : 0u;
+        f16vec2 hsc1 = f16vec2(float16_t(d1 * fp8_e4m3_pos_to_f32((sp1 >> (sb * 8u)) & 0xFFu)));
+
+        uint w0a = B[b0 + 2u + (sb << 1u) + 0u], w0b = B[b0 + 2u + (sb << 1u) + 1u];
+        uint w1a = has1 ? B[b1 + 2u + (sb << 1u) + 0u] : 0u;
+        uint w1b = has1 ? B[b1 + 2u + (sb << 1u) + 1u] : 0u;
+
+        f16vec2 a0 = unpack_e2m1_pair( w0a         & 0xFFu, hsc0), a1 = unpack_e2m1_pair((w0a >>  8u) & 0xFFu, hsc0);
+        f16vec2 a2 = unpack_e2m1_pair((w0a >> 16u) & 0xFFu, hsc0), a3 = unpack_e2m1_pair( w0a >> 24u,          hsc0);
+        f16vec2 a4 = unpack_e2m1_pair( w0b         & 0xFFu, hsc0), a5 = unpack_e2m1_pair((w0b >>  8u) & 0xFFu, hsc0);
+        f16vec2 a6 = unpack_e2m1_pair((w0b >> 16u) & 0xFFu, hsc0), a7 = unpack_e2m1_pair( w0b >> 24u,          hsc0);
+
+        f16vec2 c0 = unpack_e2m1_pair( w1a         & 0xFFu, hsc1), c1 = unpack_e2m1_pair((w1a >>  8u) & 0xFFu, hsc1);
+        f16vec2 c2 = unpack_e2m1_pair((w1a >> 16u) & 0xFFu, hsc1), c3 = unpack_e2m1_pair( w1a >> 24u,          hsc1);
+        f16vec2 c4 = unpack_e2m1_pair( w1b         & 0xFFu, hsc1), c5 = unpack_e2m1_pair((w1b >>  8u) & 0xFFu, hsc1);
+        f16vec2 c6 = unpack_e2m1_pair((w1b >> 16u) & 0xFFu, hsc1), c7 = unpack_e2m1_pair( w1b >> 24u,          hsc1);
+
+        uint a_base = (blk << 3u) + (sb << 1u);
+        for (uint m = 0u; m < SPEC_M; ++m) {
+            uint ab = m * k8 + a_base;
+            uvec4 xv0 = A16[ab + 0u];
+            uvec4 xv1 = A16[ab + 1u];
+            f16vec2 x0 = bits_to_f16x2(xv0.x), x1 = bits_to_f16x2(xv0.y);
+            f16vec2 x2 = bits_to_f16x2(xv0.z), x3 = bits_to_f16x2(xv0.w);
+            f16vec2 x4 = bits_to_f16x2(xv1.x), x5 = bits_to_f16x2(xv1.y);
+            f16vec2 x6 = bits_to_f16x2(xv1.z), x7 = bits_to_f16x2(xv1.w);
+            vec2 s0 = vec2(x0) * vec2(a0);
+            s0 = fma(vec2(x1), vec2(a1), s0); s0 = fma(vec2(x2), vec2(a2), s0); s0 = fma(vec2(x3), vec2(a3), s0);
+            s0 = fma(vec2(x4), vec2(a4), s0); s0 = fma(vec2(x5), vec2(a5), s0); s0 = fma(vec2(x6), vec2(a6), s0); s0 = fma(vec2(x7), vec2(a7), s0);
+            acc0[m] += s0.x + s0.y;
+            if (has1) {
+                vec2 s1 = vec2(x0) * vec2(c0);
+                s1 = fma(vec2(x1), vec2(c1), s1); s1 = fma(vec2(x2), vec2(c2), s1); s1 = fma(vec2(x3), vec2(c3), s1);
+                s1 = fma(vec2(x4), vec2(c4), s1); s1 = fma(vec2(x5), vec2(c5), s1); s1 = fma(vec2(x6), vec2(c6), s1); s1 = fma(vec2(x7), vec2(c7), s1);
+                acc1[m] += s1.x + s1.y;
+            }
+        }
+    }
+
+    for (uint m = 0u; m < SPEC_M; ++m) {
+        float sum0 = subgroupAdd(acc0[m]);
+        float sum1 = has1 ? subgroupAdd(acc1[m]) : 0.0;
+        if (lane == 0u) {
+            uint idx0 = m * pc.N + col0;
+            float r0 = pc.alpha * sum0;
+            C[idx0] = (pc.beta == 0.0) ? r0 : fma(pc.beta, C[idx0], r0);
+            if (has1) {
+                uint idx1 = idx0 + 1u;
+                float r1 = pc.alpha * sum1;
+                C[idx1] = (pc.beta == 0.0) ? r1 : fma(pc.beta, C[idx1], r1);
+            }
+        }
+    }
+}

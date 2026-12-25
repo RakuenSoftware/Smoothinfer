@@ -587,6 +587,14 @@ __device__ __forceinline__ float si_nvfp4_sb16_f4(const uint32_t* __restrict__ B
     return s * (0.5f * d_blk * sc);
 }
 
+__device__ __forceinline__ uint32_t si_shfl32_u32(uint32_t v, int src_lane) {
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+    return static_cast<uint32_t>(__shfl(static_cast<int>(v), src_lane, 32));
+#else
+    return __shfl_sync(0xFFFFFFFFu, v, src_lane);
+#endif
+}
+
 __global__ void __launch_bounds__(128)
 k_gemv_nvfp4_m1_f4_2r(const float* __restrict__ A, const uint8_t* __restrict__ B,
                       float* __restrict__ C, uint32_t N, uint32_t K,
@@ -598,29 +606,122 @@ k_gemv_nvfp4_m1_f4_2r(const float* __restrict__ A, const uint8_t* __restrict__ B
     if (col0 >= N) return;
     const bool has1 = (col0 + 1u < N);
 
-    const uint32_t nb64      = K >> 6u;
-    const uint32_t row_words = nb64 * 10u;
-    const uint32_t base0     = col0 * row_words;
-    const uint32_t base1     = has1 ? (base0 + row_words) : base0;
+    const uint32_t nb64   = K >> 6u;
+    const uint32_t row_v2 = nb64 * 5u;
+    const uint32_t base0  = col0 * row_v2;
+    const uint32_t base1  = has1 ? (base0 + row_v2) : base0;
     const auto* A4 = reinterpret_cast<const float4*>(A);
-    const auto* Bw = reinterpret_cast<const uint32_t*>(B);
+    const auto* B2 = reinterpret_cast<const uint2*>(B);
 
-    const uint32_t sb = lane & 3u;
+    const uint32_t sb   = lane & 3u;
+    const uint32_t grp0 = lane & ~3u;
     float acc0 = 0.0f, acc1 = 0.0f;
     for (uint32_t blk = lane >> 2u; blk < nb64; blk += 8u) {
+        const uint32_t b0 = base0 + blk * 5u;
+        const uint32_t b1 = base1 + blk * 5u;
+        const uint2 h0 = (sb == 0u) ? B2[b0] : make_uint2(0u, 0u);
+        const uint2 h1 = (has1 && sb == 0u) ? B2[b1] : make_uint2(0u, 0u);
+        const uint2 w0 = B2[b0 + 1u + sb];
+        const uint2 w1 = has1 ? B2[b1 + 1u + sb] : make_uint2(0u, 0u);
+
         const uint32_t ab = (blk << 4u) + (sb << 2u);
         const float4 x0 = A4[ab + 0u], x1 = A4[ab + 1u], x2 = A4[ab + 2u], x3 = A4[ab + 3u];
-        acc0 += si_nvfp4_sb16_f4(Bw, base0 + blk * 10u, sb, x0, x1, x2, x3);
-        if (has1) acc1 += si_nvfp4_sb16_f4(Bw, base1 + blk * 10u, sb, x0, x1, x2, x3);
+
+        const float d0 = __uint_as_float(si_shfl32_u32(h0.x, static_cast<int>(grp0)));
+        const uint32_t sp0 = si_shfl32_u32(h0.y, static_cast<int>(grp0));
+        const float sc0 = 0.5f * d0 * si_nvfp4_e4m3_pos_f32((sp0 >> (sb * 8u)) & 0xFFu);
+        acc0 = fmaf(si_nvfp4_dot8_x2_f4(x0, x1, w0.x) + si_nvfp4_dot8_x2_f4(x2, x3, w0.y), sc0, acc0);
+
+        if (has1) {
+            const float d1 = __uint_as_float(si_shfl32_u32(h1.x, static_cast<int>(grp0)));
+            const uint32_t sp1 = si_shfl32_u32(h1.y, static_cast<int>(grp0));
+            const float sc1 = 0.5f * d1 * si_nvfp4_e4m3_pos_f32((sp1 >> (sb * 8u)) & 0xFFu);
+            acc1 = fmaf(si_nvfp4_dot8_x2_f4(x0, x1, w1.x) + si_nvfp4_dot8_x2_f4(x2, x3, w1.y), sc1, acc1);
+        }
     }
     const float s0 = subwarp32_sum(acc0);
-    const float s1 = subwarp32_sum(acc1);
+    const float s1 = has1 ? subwarp32_sum(acc1) : 0.0f;
     if (lane == 0u) {
         float v0 = alpha * s0;
         C[col0] = (beta == 0.0f) ? v0 : fmaf(beta, C[col0], v0);
         if (has1) {
             float v1 = alpha * s1;
             C[col0 + 1u] = (beta == 0.0f) ? v1 : fmaf(beta, C[col0 + 1u], v1);
+        }
+    }
+}
+
+// High-bandwidth multi-row NVFP4 GEMV (M = 2..8): reads weights B ONCE across all M tokens!
+template <uint32_t SPEC_M>
+__global__ void __launch_bounds__(128)
+k_gemv_nvfp4_mrow_2r(const float* __restrict__ A, const uint8_t* __restrict__ B,
+                     float* __restrict__ C, uint32_t N, uint32_t K,
+                     float alpha, float beta, uint32_t ldc) {
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t warp = tid >> 5u;
+    const uint32_t lane = tid & 31u;
+    const uint32_t col0 = (blockIdx.x * 4u + warp) * 2u;
+    if (col0 >= N) return;
+    const bool has1 = (col0 + 1u < N);
+
+    const uint32_t nb64   = K >> 6u;
+    const uint32_t k4     = K >> 2u;
+    const uint32_t row_v2 = nb64 * 5u;
+    const uint32_t base0  = col0 * row_v2;
+    const uint32_t base1  = has1 ? (base0 + row_v2) : base0;
+    const auto* A4 = reinterpret_cast<const float4*>(A);
+    const auto* B2 = reinterpret_cast<const uint2*>(B);
+
+    const uint32_t sb   = lane & 3u;
+    const uint32_t grp0 = lane & ~3u;
+    float acc0[SPEC_M];
+    float acc1[SPEC_M];
+    #pragma unroll
+    for (uint32_t m = 0u; m < SPEC_M; ++m) { acc0[m] = 0.0f; acc1[m] = 0.0f; }
+
+    for (uint32_t blk = lane >> 2u; blk < nb64; blk += 8u) {
+        const uint32_t b0 = base0 + blk * 5u;
+        const uint32_t b1 = base1 + blk * 5u;
+        const uint2 h0 = (sb == 0u) ? B2[b0] : make_uint2(0u, 0u);
+        const uint2 h1 = (has1 && sb == 0u) ? B2[b1] : make_uint2(0u, 0u);
+        const uint2 w0 = B2[b0 + 1u + sb];
+        const uint2 w1 = has1 ? B2[b1 + 1u + sb] : make_uint2(0u, 0u);
+
+        const float d0 = __uint_as_float(si_shfl32_u32(h0.x, static_cast<int>(grp0)));
+        const uint32_t sp0 = si_shfl32_u32(h0.y, static_cast<int>(grp0));
+        const float sc0 = 0.5f * d0 * si_nvfp4_e4m3_pos_f32((sp0 >> (sb * 8u)) & 0xFFu);
+
+        float sc1 = 0.0f;
+        if (has1) {
+            const float d1 = __uint_as_float(si_shfl32_u32(h1.x, static_cast<int>(grp0)));
+            const uint32_t sp1 = si_shfl32_u32(h1.y, static_cast<int>(grp0));
+            sc1 = 0.5f * d1 * si_nvfp4_e4m3_pos_f32((sp1 >> (sb * 8u)) & 0xFFu);
+        }
+
+        const uint32_t a_off = (blk << 4u) + (sb << 2u);
+        #pragma unroll
+        for (uint32_t m = 0u; m < SPEC_M; ++m) {
+            const uint32_t ab = m * k4 + a_off;
+            const float4 x0 = A4[ab + 0u], x1 = A4[ab + 1u], x2 = A4[ab + 2u], x3 = A4[ab + 3u];
+            acc0[m] = fmaf(si_nvfp4_dot8_x2_f4(x0, x1, w0.x) + si_nvfp4_dot8_x2_f4(x2, x3, w0.y), sc0, acc0[m]);
+            if (has1) {
+                acc1[m] = fmaf(si_nvfp4_dot8_x2_f4(x0, x1, w1.x) + si_nvfp4_dot8_x2_f4(x2, x3, w1.y), sc1, acc1[m]);
+            }
+        }
+    }
+    const uint32_t stride_c = (ldc > 0u) ? ldc : N;
+    #pragma unroll
+    for (uint32_t m = 0u; m < SPEC_M; ++m) {
+        const float s0 = subwarp32_sum(acc0[m]);
+        const float s1 = has1 ? subwarp32_sum(acc1[m]) : 0.0f;
+        if (lane == 0u) {
+            const uint32_t idx0 = m * stride_c + col0;
+            const float v0 = alpha * s0;
+            C[idx0] = (beta == 0.0f) ? v0 : fmaf(beta, C[idx0], v0);
+            if (has1) {
+                const float v1 = alpha * s1;
+                C[idx0 + 1u] = (beta == 0.0f) ? v1 : fmaf(beta, C[idx0 + 1u], v1);
+            }
         }
     }
 }
@@ -7283,6 +7384,18 @@ inline bool launch_ggml_gemm(DType dt, StreamT stream, GpuMmaKind mma_kind,
             if (M == 1u && ldc == 0u) {
                 k_gemv_nvfp4_m1_f4_2r<<<(N + 7u) / 8u, 128u, 0, stream>>>(A, B, C, N, K, alpha, beta);
                 return true;
+            }
+            if (M >= 2u && M <= 8u) {
+                const dim3 gr((N + 7u) / 8u, 1u, 1u);
+                switch (M) {
+                    case 2u: k_gemv_nvfp4_mrow_2r<2u><<<gr, 128u, 0, stream>>>(A, B, C, N, K, alpha, beta, ldc); return true;
+                    case 3u: k_gemv_nvfp4_mrow_2r<3u><<<gr, 128u, 0, stream>>>(A, B, C, N, K, alpha, beta, ldc); return true;
+                    case 4u: k_gemv_nvfp4_mrow_2r<4u><<<gr, 128u, 0, stream>>>(A, B, C, N, K, alpha, beta, ldc); return true;
+                    case 5u: k_gemv_nvfp4_mrow_2r<5u><<<gr, 128u, 0, stream>>>(A, B, C, N, K, alpha, beta, ldc); return true;
+                    case 6u: k_gemv_nvfp4_mrow_2r<6u><<<gr, 128u, 0, stream>>>(A, B, C, N, K, alpha, beta, ldc); return true;
+                    case 7u: k_gemv_nvfp4_mrow_2r<7u><<<gr, 128u, 0, stream>>>(A, B, C, N, K, alpha, beta, ldc); return true;
+                    case 8u: k_gemv_nvfp4_mrow_2r<8u><<<gr, 128u, 0, stream>>>(A, B, C, N, K, alpha, beta, ldc); return true;
+                }
             }
             k_gemv_nvfp4_multi<<<dim3((N + 3u) / 4u, M, 1u), 128u, 0, stream>>>(A, B, C, M, N, K, alpha, beta, ldc);
             return true;

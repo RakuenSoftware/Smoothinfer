@@ -1291,6 +1291,229 @@ __global__ void k_qk_norm_rope(float* __restrict__ Q, float* __restrict__ K,
     }
 }
 
+
+// 4b. Fused Q/K RMSNorm + RoPE + Direct KV-Cache Quantize/Store (F32/F16/I8/NVFP4, Graph-Capturable!):
+//     Grid = (tokens, n_q_heads + 2 * n_kv_heads), block = 64 threads.
+//     Eliminates 1 kernel launch, 1 barrier, and the full K global DRAM write/read round-trip per layer!
+__global__ void __launch_bounds__(64)
+k_qk_norm_rope_kv_store(float* __restrict__ Q,
+                        const float* __restrict__ K_src,
+                        const float* __restrict__ V_src,
+                        const float* __restrict__ QW,
+                        const float* __restrict__ KW,
+                        uint32_t* __restrict__ K_dst,
+                        uint32_t* __restrict__ V_dst,
+                        uint32_t tokens, uint32_t n_q_heads, uint32_t n_kv_heads,
+                        uint32_t head_dim, uint32_t pos_offset,
+                        float theta, float eps, uint32_t flags, uint32_t rope_dim,
+                        uint32_t kv_dtype, const uint32_t* __restrict__ d_pos = nullptr) {
+    const uint32_t tok = blockIdx.x;
+    const uint32_t hh  = blockIdx.y;
+    const uint32_t total_h = n_q_heads + 2u * n_kv_heads;
+    if (tok >= tokens || hh >= total_h) return;
+
+    __shared__ float s_head[512];
+    __shared__ float s_red[64];
+    __shared__ uint8_t s_fp8[32];
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t base_pos = d_pos ? *d_pos : pos_offset;
+    const uint32_t dst_pos  = base_pos + tok;
+
+    if (hh < n_q_heads) {
+        // Q head: optional RMSNorm + RoPE in-place
+        float* ptr = Q + (static_cast<std::size_t>(tok) * n_q_heads + hh) * head_dim;
+        const bool do_norm = ((flags & 4u) != 0u && QW != nullptr);
+        const bool add_one = (flags & 2u) != 0u;
+        const bool neox    = (flags & 1u) != 0u;
+
+        float partial = 0.0f;
+        for (uint32_t d = tid; d < head_dim; d += 64u) {
+            const float v = ptr[d];
+            s_head[d] = v;
+            partial = fmaf(v, v, partial);
+        }
+        if (do_norm) {
+            s_red[tid] = partial;
+            __syncthreads();
+            for (uint32_t st = 32u; st > 0; st >>= 1) {
+                if (tid < st) s_red[tid] += s_red[tid + st];
+                __syncthreads();
+            }
+            const float inv_rms = rsqrtf(s_red[0] / static_cast<float>(head_dim) + eps);
+            for (uint32_t d = tid; d < head_dim; d += 64u) {
+                const float w = add_one ? (1.0f + QW[d]) : QW[d];
+                s_head[d] = s_head[d] * inv_rms * w;
+            }
+        }
+        __syncthreads();
+
+        const uint32_t rot = (rope_dim > 0u && rope_dim <= head_dim) ? rope_dim : head_dim;
+        const uint32_t half_d = rot >> 1u;
+        const float pos = static_cast<float>(dst_pos);
+        for (uint32_t i = tid; i < half_d; i += 64u) {
+            const float freq = powf(theta, -2.0f * static_cast<float>(i) / static_cast<float>(rot));
+            float sn, cs;
+            sincosf(pos * freq, &sn, &cs);
+            if (neox) {
+                const float x0 = s_head[i], x1 = s_head[i + half_d];
+                ptr[i]          = x0 * cs - x1 * sn;
+                ptr[i + half_d] = x0 * sn + x1 * cs;
+            } else {
+                const float x0 = s_head[2u * i], x1 = s_head[2u * i + 1u];
+                ptr[2u * i]      = x0 * cs - x1 * sn;
+                ptr[2u * i + 1u] = x0 * sn + x1 * cs;
+            }
+        }
+        if (rot < head_dim) {
+            for (uint32_t d = rot + tid; d < head_dim; d += 64u) ptr[d] = s_head[d];
+        }
+        return;
+    }
+
+    const bool is_v = (hh >= n_q_heads + n_kv_heads);
+    const uint32_t kvh = is_v ? (hh - n_q_heads - n_kv_heads) : (hh - n_q_heads);
+    const float* src = (is_v ? V_src : K_src) + (static_cast<std::size_t>(tok) * n_kv_heads + kvh) * head_dim;
+    const uint32_t h_words = kv_head_words_dev(kv_dtype, head_dim);
+    uint32_t* dst = (is_v ? V_dst : K_dst) + (static_cast<std::size_t>(dst_pos) * n_kv_heads + kvh) * h_words;
+
+    if (!is_v) {
+        // K head: optional RMSNorm + RoPE into s_head (zero write-back to K_src!)
+        const bool do_norm = ((flags & 8u) != 0u && KW != nullptr);
+        const bool add_one = (flags & 2u) != 0u;
+        const bool neox    = (flags & 1u) != 0u;
+
+        float partial = 0.0f;
+        for (uint32_t d = tid; d < head_dim; d += 64u) {
+            const float v = src[d];
+            s_head[d] = v;
+            partial = fmaf(v, v, partial);
+        }
+        if (do_norm) {
+            s_red[tid] = partial;
+            __syncthreads();
+            for (uint32_t st = 32u; st > 0; st >>= 1) {
+                if (tid < st) s_red[tid] += s_red[tid + st];
+                __syncthreads();
+            }
+            const float inv_rms = rsqrtf(s_red[0] / static_cast<float>(head_dim) + eps);
+            for (uint32_t d = tid; d < head_dim; d += 64u) {
+                const float w = add_one ? (1.0f + KW[d]) : KW[d];
+                s_head[d] = s_head[d] * inv_rms * w;
+            }
+        }
+        __syncthreads();
+
+        const uint32_t rot = (rope_dim > 0u && rope_dim <= head_dim) ? rope_dim : head_dim;
+        const uint32_t half_d = rot >> 1u;
+        const float pos = static_cast<float>(dst_pos);
+        // Apply RoPE in-place in s_head (disjoint pairs, safe after __syncthreads!)
+        for (uint32_t i = tid; i < half_d; i += 64u) {
+            const float freq = powf(theta, -2.0f * static_cast<float>(i) / static_cast<float>(rot));
+            float sn, cs;
+            sincosf(pos * freq, &sn, &cs);
+            if (neox) {
+                const float x0 = s_head[i], x1 = s_head[i + half_d];
+                s_head[i]          = x0 * cs - x1 * sn;
+                s_head[i + half_d] = x0 * sn + x1 * cs;
+            } else {
+                const float x0 = s_head[2u * i], x1 = s_head[2u * i + 1u];
+                s_head[2u * i]      = x0 * cs - x1 * sn;
+                s_head[2u * i + 1u] = x0 * sn + x1 * cs;
+            }
+        }
+        __syncthreads();
+    } else {
+        for (uint32_t d = tid; d < head_dim; d += 64u) s_head[d] = src[d];
+        __syncthreads();
+    }
+
+    // Store s_head directly into KV cache (F32 / F16 / I8 / NVFP4)
+    if (kv_dtype == 0u) {
+        for (uint32_t d = tid; d < head_dim; d += 64u) dst[d] = __float_as_uint(s_head[d]);
+        return;
+    }
+    if (kv_dtype == 1u) {
+        const uint32_t half_hd = head_dim >> 1u;
+        for (uint32_t i = tid; i < half_hd; i += 64u) {
+            const uint32_t lo = kv_f32_to_f16(s_head[2u * i]);
+            const uint32_t hi = kv_f32_to_f16(s_head[2u * i + 1u]);
+            dst[i] = lo | (hi << 16u);
+        }
+        return;
+    }
+
+    // Compute per-head amax for I8 / NVFP4
+    float am = 0.0f;
+    for (uint32_t d = tid; d < head_dim; d += 64u) am = fmaxf(am, fabsf(s_head[d]));
+    s_red[tid] = am;
+    __syncthreads();
+    for (uint32_t st = 32u; st > 0; st >>= 1) {
+        if (tid < st) s_red[tid] = fmaxf(s_red[tid], s_red[tid + st]);
+        __syncthreads();
+    }
+    const float amax = s_red[0];
+
+    if (kv_dtype == 2u) {
+        const float sc = (amax > 0.0f) ? (amax / 127.0f) : 0.0f;
+        const float inv = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
+        if (tid == 0u) dst[0] = __float_as_uint(sc);
+        const uint32_t n_words = (head_dim + 3u) >> 2u;
+        for (uint32_t w = tid; w < n_words; w += 64u) {
+            uint32_t pk = 0u;
+            for (uint32_t k = 0u; k < 4u; ++k) {
+                const uint32_t d = (w << 2u) + k;
+                if (d < head_dim) {
+                    const int q = min(127, max(-127, __float2int_rn(s_head[d] * inv)));
+                    pk |= (static_cast<uint32_t>(q) & 0xFFu) << (k * 8u);
+                }
+            }
+            dst[1u + w] = pk;
+        }
+        return;
+    }
+
+    if (kv_dtype == 5u) {
+        const float head_scale = (amax > 0.0f) ? (amax / (6.0f * 448.0f)) : 0.0f;
+        if (tid == 0u) dst[0] = __float_as_uint(head_scale);
+        const uint32_t n_blks = (head_dim + 15u) >> 4u;
+        const uint32_t sc_w   = (n_blks + 3u) >> 2u;
+        const uint32_t dat_w  = (((head_dim + 1u) >> 1u) + 3u) >> 2u;
+        const float inv_head_6 = (head_scale > 0.0f) ? (1.0f / (6.0f * head_scale)) : 0.0f;
+        if (tid < n_blks) {
+            const uint32_t d0 = tid << 4u;
+            const uint32_t d1 = min(d0 + 16u, head_dim);
+            float bam = 0.0f;
+            for (uint32_t d = d0; d < d1; ++d) bam = fmaxf(bam, fabsf(s_head[d]));
+            s_fp8[tid] = static_cast<uint8_t>(head_scale > 0.0f ? kv_f32_to_fp8_e4m3_pos(bam * inv_head_6) : 0u);
+        }
+        __syncthreads();
+        for (uint32_t w = tid; w < sc_w; w += 64u) {
+            uint32_t pk = 0u;
+            for (uint32_t k = 0u; k < 4u; ++k) {
+                const uint32_t b = (w << 2u) + k;
+                if (b < n_blks) pk |= static_cast<uint32_t>(s_fp8[b]) << (k * 8u);
+            }
+            dst[1u + w] = pk;
+        }
+        for (uint32_t w = tid; w < dat_w; w += 64u) {
+            const uint32_t d_base = w << 3u;
+            const uint32_t b = d_base >> 4u;
+            const float eff_s = (b < n_blks) ? (head_scale * kv_fp8_e4m3_pos_to_f32(s_fp8[b])) : 0.0f;
+            const float inv_s = (eff_s > 0.0f) ? (1.0f / eff_s) : 0.0f;
+            uint32_t pk = 0u;
+            #pragma unroll
+            for (uint32_t p = 0u; p < 4u; ++p) {
+                const uint32_t d0 = d_base + (p << 1u);
+                const float v0 = (d0 < head_dim) ? (s_head[d0] * inv_s) : 0.0f;
+                const float v1 = (d0 + 1u < head_dim) ? (s_head[d0 + 1u] * inv_s) : 0.0f;
+                pk |= kv_f32x2_to_fp4_e2m1x2(v0, v1) << (p * 8u);
+            }
+            dst[1u + sc_w + w] = pk;
+        }
+    }
+}
+
 // 5. On-device GPU KV quantize/rotate/store (F32/F16/I8/I4R/I6R) — zero host round-trips!
 //    Grid = (seq_q * n_kv_heads, 2), block = 64 threads.
 __global__ void k_kv_store(const float* __restrict__ KSrc, const float* __restrict__ VSrc,
