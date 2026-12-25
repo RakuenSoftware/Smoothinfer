@@ -226,6 +226,35 @@ int main() {
     SI_CHECK(md < 1e-3f);
     SI_CHECK(gen_hyb == gen_cpu);
 
+    // Verify default Vulkan+CPU stays pure single-GPU (peak 1w-vk) while explicit --apu-hybrid enables co_prefill_device.
+    if (vk->info().unified_memory && vk->info().coherent_host_group_id != 0 &&
+        vk->info().coherent_host_group_id == cpu->info().coherent_host_group_id) {
+        si::ModelConfig cfg_big = cfg;
+        cfg_big.hidden_size = 4096;
+        cfg_big.intermediate_size = 12288;
+        si::PlacementOptions def_opts{};
+        si::PlacementOptions apu_opts{};
+        apu_opts.enable_apu_hybrid = true;
+        auto p_def = *si::PlacementPlanner::plan(cfg_big, {vk, cpu}, def_opts);
+        auto p_apu = *si::PlacementPlanner::plan(cfg_big, {vk, cpu}, apu_opts);
+        SI_CHECK(p_def.layers[0].attn_device == vk);
+        SI_CHECK(p_def.layers[0].co_prefill_device == nullptr);
+        SI_CHECK(p_apu.layers[0].attn_device == vk);
+        SI_CHECK(p_apu.layers[0].co_prefill_device == cpu);
+        std::cout << "  [OK] Vulkan+CPU default single-GPU vs explicit --apu-hybrid verified\n";
+    }
+    if (si::Device* hip = reg.find_device("hip:0"); hip != nullptr) {
+        si::ModelConfig cfg_big = cfg;
+        cfg_big.hidden_size = 4096;
+        cfg_big.intermediate_size = 12288;
+        si::PlacementOptions def_opts{};
+        auto p_dedup = *si::PlacementPlanner::plan(cfg_big, {hip, vk, cpu}, def_opts);
+        SI_CHECK(p_dedup.cross_device_cuts == 0);
+        SI_CHECK(p_dedup.layers[0].attn_device == hip);
+        std::cout << "  [OK] Same-GPU auto-placement dedup ({hip:0,vulkan:0,cpu:0} -> " << p_dedup.parallel_mode
+                  << " on " << p_dedup.layers[0].attn_device->info().id << ", cuts=0)\n";
+    }
+
     fs::remove_all(tmp_dir);
     std::cout << "PASS test_npu_hybrid\n";
     return 0;

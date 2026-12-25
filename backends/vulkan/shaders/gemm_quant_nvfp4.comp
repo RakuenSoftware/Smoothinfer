@@ -1,13 +1,17 @@
 #version 450
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
 
 // High-Bandwidth Coalesced Wave32 NVFP4 Decode GEMV (4 lanes/block, 2 cols/wave, 8 cols/WG):
-// - Adjacent 4 lanes read contiguous 32B nibbles of one 64-elem BlockNVFP4 and share header in L0!
-// - Branchless 0xC8643210u doubled-E2M1 bit-LUT (zero array LUTs, zero branches!).
+// - 64-bit uvec2 B2[] loads (BlockNVFP4 = 40 B = 5 x uvec2, 8-byte aligned!).
+// - sb==0 fetches BOTH d and sp in ONE 64-bit load and broadcasts via subgroupShuffle (8x fewer header loads!).
+// - Zero-LUT, zero-v_cvt packed-FP16 0xC8643210u / 0x64006400u + sign-XOR unpack with FP32 accumulation!
 layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) readonly buffer BufA { vec4 A4[]; };
-layout(set = 0, binding = 1) readonly buffer BufB { uint B[]; };
+layout(set = 0, binding = 1) readonly buffer BufB { uvec2 B2[]; };
 layout(set = 0, binding = 2) buffer BufC { float C[]; };
 
 layout(push_constant) uniform Push {
@@ -19,6 +23,13 @@ layout(push_constant) uniform Push {
     float beta;
 } pc;
 
+f16vec2 bits_to_f16x2(uint u) {
+    return uint16BitsToFloat16(u16vec2(uint16_t(u & 0xFFFFu), uint16_t(u >> 16u)));
+}
+uint pack_h2(f16vec2 h) {
+    return uint(float16BitsToUint16(h.x)) | (uint(float16BitsToUint16(h.y)) << 16u);
+}
+
 float fp8_e4m3_pos_to_f32(uint u) {
     uint v = u & 0x7Fu;
     uint e = (v >> 3u) & 0x0Fu;
@@ -27,20 +38,21 @@ float fp8_e4m3_pos_to_f32(uint u) {
     return uintBitsToFloat(((e + 120u) << 23u) | (m << 20u));
 }
 
-float e2m1_x2(uint nib) {
-    float mag2 = float((0xC8643210u >> ((nib & 7u) << 2u)) & 0xFu);
-    return ((nib & 8u) != 0u) ? -mag2 : mag2;
+vec2 unpack_e2m1_x2_pair(uint b8) {
+    const f16vec2 k1024 = f16vec2(float16_t(1024.0));
+    uint m0  = (0xC8643210u >> ((b8 & 7u) << 2u)) & 0xFu;
+    uint m1  = (0xC8643210u >> (((b8 >> 4u) & 7u) << 2u)) & 0xFu;
+    uint sgn = ((b8 & 0x08u) << 12u) | ((b8 & 0x80u) << 24u);
+    uint u_abs = pack_h2(bits_to_f16x2(0x64006400u | m0 | (m1 << 16u)) - k1024);
+    return vec2(bits_to_f16x2(u_abs ^ sgn));
 }
 
 float dot8_x2(vec4 x0, vec4 x1, uint w) {
-    return fma(x0.x, e2m1_x2( w         & 0x0Fu),
-           fma(x0.y, e2m1_x2((w >>  4u) & 0x0Fu),
-           fma(x0.z, e2m1_x2((w >>  8u) & 0x0Fu),
-           fma(x0.w, e2m1_x2((w >> 12u) & 0x0Fu),
-           fma(x1.x, e2m1_x2((w >> 16u) & 0x0Fu),
-           fma(x1.y, e2m1_x2((w >> 20u) & 0x0Fu),
-           fma(x1.z, e2m1_x2((w >> 24u) & 0x0Fu),
-               x1.w * e2m1_x2((w >> 28u) & 0x0Fu))))))));
+    vec2 s = x0.xy * unpack_e2m1_x2_pair( w         & 0xFFu);
+    s = fma(x0.zw, unpack_e2m1_x2_pair((w >>  8u) & 0xFFu), s);
+    s = fma(x1.xy, unpack_e2m1_x2_pair((w >> 16u) & 0xFFu), s);
+    s = fma(x1.zw, unpack_e2m1_x2_pair( w >> 24u),          s);
+    return s.x + s.y;
 }
 
 void main() {
@@ -53,46 +65,52 @@ void main() {
     if (col0 >= pc.N) return;
     bool has1 = (col0 + 1u < pc.N);
 
-    uint nb64      = pc.K >> 6u;
-    uint row_words = nb64 * 10u;
-    uint base0     = col0 * row_words;
-    uint base1     = has1 ? (base0 + row_words) : base0;
-    uint a4_row    = (row * pc.K) >> 2u;
+    uint nb64   = pc.K >> 6u;
+    uint row_v2 = nb64 * 5u;
+    uint base0  = col0 * row_v2;
+    uint base1  = has1 ? (base0 + row_v2) : base0;
+    uint a4_row = (row * pc.K) >> 2u;
 
-    uint sb = lane & 3u;
+    uint sb   = lane & 3u;
+    uint grp0 = lane & ~3u;
     float acc0 = 0.0;
     float acc1 = 0.0;
 
     for (uint blk = lane >> 2u; blk < nb64; blk += 8u) {
-        uint b0  = base0 + blk * 10u;
-        uint b1  = base1 + blk * 10u;
+        uint b0 = base0 + blk * 5u;
+        uint b1 = base1 + blk * 5u;
+
+        uvec2 h0 = (sb == 0u) ? B2[b0] : uvec2(0u);
+        uvec2 h1 = (has1 && sb == 0u) ? B2[b1] : uvec2(0u);
+        uvec2 w0 = B2[b0 + 1u + sb];
+        uvec2 w1 = has1 ? B2[b1 + 1u + sb] : uvec2(0u);
+
         uint ab  = a4_row + (blk << 4u) + (sb << 2u);
         vec4 x0 = A4[ab + 0u], x1 = A4[ab + 1u], x2 = A4[ab + 2u], x3 = A4[ab + 3u];
 
-        float sc0 = 0.5 * uintBitsToFloat(B[b0 + 0u]) * fp8_e4m3_pos_to_f32((B[b0 + 1u] >> (sb * 8u)) & 0xFFu);
-        uint w0a  = B[b0 + 2u + (sb << 1u) + 0u];
-        uint w0b  = B[b0 + 2u + (sb << 1u) + 1u];
-        acc0 = fma(dot8_x2(x0, x1, w0a) + dot8_x2(x2, x3, w0b), sc0, acc0);
+        float d0 = uintBitsToFloat(subgroupShuffle(h0.x, grp0));
+        uint sp0 = subgroupShuffle(h0.y, grp0);
+        float sc0 = 0.5 * d0 * fp8_e4m3_pos_to_f32((sp0 >> (sb * 8u)) & 0xFFu);
+        acc0 = fma(dot8_x2(x0, x1, w0.x) + dot8_x2(x2, x3, w0.y), sc0, acc0);
 
         if (has1) {
-            float sc1 = 0.5 * uintBitsToFloat(B[b1 + 0u]) * fp8_e4m3_pos_to_f32((B[b1 + 1u] >> (sb * 8u)) & 0xFFu);
-            uint w1a  = B[b1 + 2u + (sb << 1u) + 0u];
-            uint w1b  = B[b1 + 2u + (sb << 1u) + 1u];
-            acc1 = fma(dot8_x2(x0, x1, w1a) + dot8_x2(x2, x3, w1b), sc1, acc1);
+            float d1 = uintBitsToFloat(subgroupShuffle(h1.x, grp0));
+            uint sp1 = subgroupShuffle(h1.y, grp0);
+            float sc1 = 0.5 * d1 * fp8_e4m3_pos_to_f32((sp1 >> (sb * 8u)) & 0xFFu);
+            acc1 = fma(dot8_x2(x0, x1, w1.x) + dot8_x2(x2, x3, w1.y), sc1, acc1);
         }
     }
 
     float sum0 = subgroupAdd(acc0);
     float sum1 = has1 ? subgroupAdd(acc1) : 0.0;
-
     if (lane == 0u) {
         uint idx0 = row * pc.N + col0;
-        float r0 = pc.alpha * sum0;
-        C[idx0] = (pc.beta == 0.0) ? r0 : fma(pc.beta, C[idx0], r0);
+        float v0 = pc.alpha * sum0;
+        C[idx0] = (pc.beta == 0.0) ? v0 : fma(pc.beta, C[idx0], v0);
         if (has1) {
             uint idx1 = idx0 + 1u;
-            float r1 = pc.alpha * sum1;
-            C[idx1] = (pc.beta == 0.0) ? r1 : fma(pc.beta, C[idx1], r1);
+            float v1 = pc.alpha * sum1;
+            C[idx1] = (pc.beta == 0.0) ? v1 : fma(pc.beta, C[idx1], v1);
         }
     }
 }

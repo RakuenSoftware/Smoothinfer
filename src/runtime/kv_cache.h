@@ -70,6 +70,12 @@ public:
     const Buffer& v_buffer(uint32_t layer, uint32_t shard_idx = 0) const noexcept {
         return *layers_[layer].shards[shard_idx].v_pool;
     }
+    Buffer& k_buffer_mut(uint32_t layer, uint32_t shard_idx = 0) noexcept {
+        return *layers_[layer].shards[shard_idx].k_pool;
+    }
+    Buffer& v_buffer_mut(uint32_t layer, uint32_t shard_idx = 0) noexcept {
+        return *layers_[layer].shards[shard_idx].v_pool;
+    }
 
     const std::vector<uint32_t>& block_table() const noexcept { return block_table_; }
 

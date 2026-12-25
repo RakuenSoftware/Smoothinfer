@@ -28,11 +28,11 @@ f16vec2 bits_to_f16x2(uint u) {
     return uint16BitsToFloat16(u16vec2(uint16_t(u & 0xFFFFu), uint16_t(u >> 16u)));
 }
 
-void unpack_q6_h2(uint ql4, uint qh4, uint lo_sh, uint qh_sh, out f16vec2 w01, out f16vec2 w23) {
+void unpack_q6_h2(uint ql4, uint qh4, uint lo_sh, uint qh_sh, f16vec2 hsc, out f16vec2 w01, out f16vec2 w23) {
     const f16vec2 k1056 = f16vec2(float16_t(1056.0));
     uint q6 = ((ql4 >> lo_sh) & 0x0F0F0F0Fu) | (((qh4 >> qh_sh) & 0x03030303u) << 4u);
-    w01 = bits_to_f16x2(((q6 & 0x3Fu) | ((q6 & 0x3F00u) << 8u)) | 0x64006400u) - k1056;
-    w23 = bits_to_f16x2((((q6 >> 16u) & 0x3Fu) | ((q6 >> 8u) & 0x003F0000u)) | 0x64006400u) - k1056;
+    w01 = (bits_to_f16x2(((q6 & 0x3Fu) | ((q6 & 0x3F00u) << 8u)) | 0x64006400u) - k1056) * hsc;
+    w23 = (bits_to_f16x2((((q6 >> 16u) & 0x3Fu) | ((q6 >> 8u) & 0x003F0000u)) | 0x64006400u) - k1056) * hsc;
 }
 
 void main() {
@@ -91,32 +91,32 @@ void main() {
         uint ql1_c = B[ql1_wi]; uint qh1_c = B[qh1_wi];
 
         for (uint h = 0u; h < 2u; ++h) {
-            float sc_a = (h == 0u) ? d0_a : d1_a;
-            float sc_b = (h == 0u) ? d0_b : d1_b;
+            f16vec2 hsc_a = f16vec2(float16_t((h == 0u) ? d0_a : d1_a));
+            f16vec2 hsc_b = f16vec2(float16_t((h == 0u) ? d0_b : d1_b));
             uint wb = h * 4u;
 
             f16vec2 a0, a1, a2, a3, a4, a5, a6, a7;
             {
                 uint nql0 = B[ql0_wi + wb + 1u], nqh0 = B[qh0_wi + wb + 1u];
-                unpack_q6_h2(u0 ? ((ql0_c >> 16u) | (nql0 << 16u)) : ql0_c, u0 ? ((qh0_c >> 16u) | (nqh0 << 16u)) : qh0_c, lo_sh, qh_sh, a0, a1);
+                unpack_q6_h2(u0 ? ((ql0_c >> 16u) | (nql0 << 16u)) : ql0_c, u0 ? ((qh0_c >> 16u) | (nqh0 << 16u)) : qh0_c, lo_sh, qh_sh, hsc_a, a0, a1);
                 uint nql1 = B[ql0_wi + wb + 2u], nqh1 = B[qh0_wi + wb + 2u];
-                unpack_q6_h2(u0 ? ((nql0  >> 16u) | (nql1 << 16u)) : nql0,  u0 ? ((nqh0  >> 16u) | (nqh1 << 16u)) : nqh0,  lo_sh, qh_sh, a2, a3);
+                unpack_q6_h2(u0 ? ((nql0  >> 16u) | (nql1 << 16u)) : nql0,  u0 ? ((nqh0  >> 16u) | (nqh1 << 16u)) : nqh0,  lo_sh, qh_sh, hsc_a, a2, a3);
                 uint nql2 = B[ql0_wi + wb + 3u], nqh2 = B[qh0_wi + wb + 3u];
-                unpack_q6_h2(u0 ? ((nql1  >> 16u) | (nql2 << 16u)) : nql1,  u0 ? ((nqh1  >> 16u) | (nqh2 << 16u)) : nqh1,  lo_sh, qh_sh, a4, a5);
+                unpack_q6_h2(u0 ? ((nql1  >> 16u) | (nql2 << 16u)) : nql1,  u0 ? ((nqh1  >> 16u) | (nqh2 << 16u)) : nqh1,  lo_sh, qh_sh, hsc_a, a4, a5);
                 uint nql3 = B[ql0_wi + wb + 4u], nqh3 = B[qh0_wi + wb + 4u];
-                unpack_q6_h2(u0 ? ((nql2  >> 16u) | (nql3 << 16u)) : nql2,  u0 ? ((nqh2  >> 16u) | (nqh3 << 16u)) : nqh2,  lo_sh, qh_sh, a6, a7);
+                unpack_q6_h2(u0 ? ((nql2  >> 16u) | (nql3 << 16u)) : nql2,  u0 ? ((nqh2  >> 16u) | (nqh3 << 16u)) : nqh2,  lo_sh, qh_sh, hsc_a, a6, a7);
                 ql0_c = nql3; qh0_c = nqh3;
             }
             f16vec2 c0, c1, c2, c3, c4, c5, c6, c7;
             {
                 uint nql0 = B[ql1_wi + wb + 1u], nqh0 = B[qh1_wi + wb + 1u];
-                unpack_q6_h2(u1 ? ((ql1_c >> 16u) | (nql0 << 16u)) : ql1_c, u1 ? ((qh1_c >> 16u) | (nqh0 << 16u)) : qh1_c, lo_sh, qh_sh, c0, c1);
+                unpack_q6_h2(u1 ? ((ql1_c >> 16u) | (nql0 << 16u)) : ql1_c, u1 ? ((qh1_c >> 16u) | (nqh0 << 16u)) : qh1_c, lo_sh, qh_sh, hsc_b, c0, c1);
                 uint nql1 = B[ql1_wi + wb + 2u], nqh1 = B[qh1_wi + wb + 2u];
-                unpack_q6_h2(u1 ? ((nql0  >> 16u) | (nql1 << 16u)) : nql0,  u1 ? ((nqh0  >> 16u) | (nqh1 << 16u)) : nqh0,  lo_sh, qh_sh, c2, c3);
+                unpack_q6_h2(u1 ? ((nql0  >> 16u) | (nql1 << 16u)) : nql0,  u1 ? ((nqh0  >> 16u) | (nqh1 << 16u)) : nqh0,  lo_sh, qh_sh, hsc_b, c2, c3);
                 uint nql2 = B[ql1_wi + wb + 3u], nqh2 = B[qh1_wi + wb + 3u];
-                unpack_q6_h2(u1 ? ((nql1  >> 16u) | (nql2 << 16u)) : nql1,  u1 ? ((nqh1  >> 16u) | (nqh2 << 16u)) : nqh1,  lo_sh, qh_sh, c4, c5);
+                unpack_q6_h2(u1 ? ((nql1  >> 16u) | (nql2 << 16u)) : nql1,  u1 ? ((nqh1  >> 16u) | (nqh2 << 16u)) : nqh1,  lo_sh, qh_sh, hsc_b, c4, c5);
                 uint nql3 = B[ql1_wi + wb + 4u], nqh3 = B[qh1_wi + wb + 4u];
-                unpack_q6_h2(u1 ? ((nql2  >> 16u) | (nql3 << 16u)) : nql2,  u1 ? ((nqh2  >> 16u) | (nqh3 << 16u)) : nqh2,  lo_sh, qh_sh, c6, c7);
+                unpack_q6_h2(u1 ? ((nql2  >> 16u) | (nql3 << 16u)) : nql2,  u1 ? ((nqh2  >> 16u) | (nqh3 << 16u)) : nqh2,  lo_sh, qh_sh, hsc_b, c6, c7);
                 ql1_c = nql3; qh1_c = nqh3;
             }
 
@@ -128,14 +128,14 @@ void main() {
                 f16vec2 x2 = bits_to_f16x2(xv0.z), x3 = bits_to_f16x2(xv0.w);
                 f16vec2 x4 = bits_to_f16x2(xv1.x), x5 = bits_to_f16x2(xv1.y);
                 f16vec2 x6 = bits_to_f16x2(xv1.z), x7 = bits_to_f16x2(xv1.w);
-                f16vec2 s0 = x0 * a0;
-                s0 = fma(x1, a1, s0); s0 = fma(x2, a2, s0); s0 = fma(x3, a3, s0);
-                s0 = fma(x4, a4, s0); s0 = fma(x5, a5, s0); s0 = fma(x6, a6, s0); s0 = fma(x7, a7, s0);
-                acc0[m] = fma(float(s0.x) + float(s0.y), sc_a, acc0[m]);
-                f16vec2 s1 = x0 * c0;
-                s1 = fma(x1, c1, s1); s1 = fma(x2, c2, s1); s1 = fma(x3, c3, s1);
-                s1 = fma(x4, c4, s1); s1 = fma(x5, c5, s1); s1 = fma(x6, c6, s1); s1 = fma(x7, c7, s1);
-                acc1[m] = fma(float(s1.x) + float(s1.y), sc_b, acc1[m]);
+                vec2 s0 = vec2(x0) * vec2(a0);
+                s0 = fma(vec2(x1), vec2(a1), s0); s0 = fma(vec2(x2), vec2(a2), s0); s0 = fma(vec2(x3), vec2(a3), s0);
+                s0 = fma(vec2(x4), vec2(a4), s0); s0 = fma(vec2(x5), vec2(a5), s0); s0 = fma(vec2(x6), vec2(a6), s0); s0 = fma(vec2(x7), vec2(a7), s0);
+                acc0[m] += s0.x + s0.y;
+                vec2 s1 = vec2(x0) * vec2(c0);
+                s1 = fma(vec2(x1), vec2(c1), s1); s1 = fma(vec2(x2), vec2(c2), s1); s1 = fma(vec2(x3), vec2(c3), s1);
+                s1 = fma(vec2(x4), vec2(c4), s1); s1 = fma(vec2(x5), vec2(c5), s1); s1 = fma(vec2(x6), vec2(c6), s1); s1 = fma(vec2(x7), vec2(c7), s1);
+                acc1[m] += s1.x + s1.y;
             }
         }
     }

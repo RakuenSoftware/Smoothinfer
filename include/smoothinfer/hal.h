@@ -638,6 +638,18 @@ public:
     }
 
     // On-device KV quantize/rotate/store (returns unimplemented when backend defers to host staging).
+    // Fused Q/K RMSNorm + RoPE + direct KV-cache quantize/store (eliminates 1 launch, 1 barrier,
+    // and full K global write/read round-trip per layer!). Returns unimplemented if unsupported.
+    virtual Status op_qk_norm_rope_kv_store(Stream& stream, Buffer& q,
+                                            const Buffer& k_src, const Buffer& v_src,
+                                            const Buffer* q_norm_w, const Buffer* k_norm_w,
+                                            Buffer& k_dst, Buffer& v_dst,
+                                            const QkNormRopeParams& p, KVDType kv_dtype) {
+        (void)stream; (void)q; (void)k_src; (void)v_src; (void)q_norm_w; (void)k_norm_w;
+        (void)k_dst; (void)v_dst; (void)p; (void)kv_dtype;
+        return Status::unimplemented(info().id + ": op_qk_norm_rope_kv_store not implemented");
+    }
+
     virtual Status op_kv_store(Stream& stream, const Buffer& k_src, const Buffer& v_src,
                                Buffer& k_dst, Buffer& v_dst, const KvStoreParams& params) {
         (void)stream; (void)k_src; (void)v_src; (void)k_dst; (void)v_dst; (void)params;

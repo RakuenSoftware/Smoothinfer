@@ -1538,7 +1538,7 @@ StatusOr<std::unique_ptr<TransformerModel>> TransformerModel::load(
     for (const auto& lw : model->layers_) {
         if (lw.ple.active) ++model->ple_layer_count_;
         if (lw.attn_dev != plan.embed_device || lw.ffn_dev != plan.embed_device ||
-            !lw.tp_shards.empty() || lw.prefill_npu_dev != nullptr || lw.host_moe_up_exps.valid()) {
+            !lw.tp_shards.empty() || lw.host_moe_up_exps.valid()) {
             single_ok = false;
         }
     }
@@ -4216,7 +4216,7 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
             tp_mark(adev, tp_ple_ms);
         }
 
-        auto norm_buf_or = ensure_scratch_shared(adev, asc.norm, h_bytes);
+        auto norm_buf_or = ensure_scratch(adev, asc.norm, h_bytes);
         if (!norm_buf_or) return norm_buf_or.status();
         BufferPtr norm_buf = *norm_buf_or;
         auto proj_out_or = ensure_scratch(adev, asc.proj_out, h_bytes);
@@ -4670,18 +4670,35 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
                 if (!(st = adev.op_bias_add(as, *lw.bv.buf, *v_buf, {.rows = seq_q, .cols = layer_kv_dim}))) return st;
             }
 
-            // Fused in-place optional Q/K RMSNorm + partial/full RoPE (skipped for NemoChonk no-RoPE MQA!).
-            if (!cfg_.no_rope) {
-                if (!(st = adev.op_qk_norm_rope(as, *q_buf, *k_buf, lw.q_norm.buf.get(), lw.k_norm.buf.get(),
-                                                {.tokens = seq_q, .n_q_heads = cfg_.num_heads,
-                                                 .n_kv_heads = layer_kvh, .head_dim = cfg_.head_dim,
-                                                 .pos_offset = pos_offset, .theta = cfg_.rope_theta,
-                                                 .eps = cfg_.rms_norm_eps, .neox_style = cfg_.rope_neox,
-                                                 .add_one = cfg_.rms_norm_add_one,
-                                                 .rope_dim = cfg_.rope_dim}))) return st;
+            // Fused Q/K RMSNorm + RoPE + direct KV-cache quantize/store in ONE dispatch!
+            bool fused_qk_kv = false;
+            if (!cfg_.no_rope && kv_cache_.shard_device(l) == &adev) {
+                if (!(st = kv_cache_.ensure_blocks_for(pos_offset + seq_q))) return st;
+                Status fk = adev.op_qk_norm_rope_kv_store(
+                    as, *q_buf, *k_buf, *v_buf,
+                    lw.q_norm.buf.get(), lw.k_norm.buf.get(),
+                    kv_cache_.k_buffer_mut(l), kv_cache_.v_buffer_mut(l),
+                    {.tokens = seq_q, .n_q_heads = cfg_.num_heads,
+                     .n_kv_heads = layer_kvh, .head_dim = cfg_.head_dim,
+                     .pos_offset = pos_offset, .theta = cfg_.rope_theta,
+                     .eps = cfg_.rms_norm_eps, .neox_style = cfg_.rope_neox,
+                     .add_one = cfg_.rms_norm_add_one,
+                     .rope_dim = cfg_.rope_dim},
+                    kv_cache_.kv_dtype());
+                if (fk.is_ok()) fused_qk_kv = true;
             }
-
-            if (!(st = kv_cache_.append(l, pos_offset, seq_q, *k_buf, *v_buf))) return st;
+            if (!fused_qk_kv) {
+                if (!cfg_.no_rope) {
+                    if (!(st = adev.op_qk_norm_rope(as, *q_buf, *k_buf, lw.q_norm.buf.get(), lw.k_norm.buf.get(),
+                                                    {.tokens = seq_q, .n_q_heads = cfg_.num_heads,
+                                                     .n_kv_heads = layer_kvh, .head_dim = cfg_.head_dim,
+                                                     .pos_offset = pos_offset, .theta = cfg_.rope_theta,
+                                                     .eps = cfg_.rms_norm_eps, .neox_style = cfg_.rope_neox,
+                                                     .add_one = cfg_.rms_norm_add_one,
+                                                     .rope_dim = cfg_.rope_dim}))) return st;
+                }
+                if (!(st = kv_cache_.append(l, pos_offset, seq_q, *k_buf, *v_buf))) return st;
+            }
             tp_mark(adev, tp_attn_proj_ms);
 
             const uint32_t seq_kv = pos_offset + seq_q;
@@ -4723,12 +4740,20 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
 
         const bool can_fuse_attn_add_norm =
             !cfg_.is_hc() && lw.has_ffn && (cur_dev == lw.ffn_dev) && (lw.ffn_norm.buf != nullptr);
+        const uint32_t layer_ff_dim = lw.layer_ffn_dim > 0 ? lw.layer_ffn_dim : cfg_.intermediate_size;
+        const bool want_ffn_coh =
+            (co_prefill_dev_ != nullptr || has_npu_prefill_) && !lw.is_moe_layer &&
+            lw.ffn_gate.buf != nullptr && lw.ffn_dev != nullptr &&
+            lw.ffn_dev->info().unified_memory && lw.ffn_dev->info().kind == DeviceKind::IntegratedGpu &&
+            seq_q >= 384u && layer_ff_dim >= 8192u && H >= 1024u &&
+            ((H & 255u) == 0u) && ((layer_ff_dim & 63u) == 0u) && !active_lora_;
 
         BufferPtr ffn_norm_out;
         if (can_fuse_attn_add_norm) {
             BufferPtr& alt_attn_slot = (h_buf.get() == asc.h_a.get()) ? asc.h_b : asc.h_a;
             auto h_after_attn_or = ensure_scratch(adev, alt_attn_slot, h_bytes);
-            auto ffn_norm_out_or = ensure_scratch_shared(adev, asc.norm, h_bytes);
+            auto ffn_norm_out_or = want_ffn_coh ? ensure_scratch_shared(adev, asc.co_norm, h_bytes)
+                                                : ensure_scratch(adev, asc.norm, h_bytes);
             if (!h_after_attn_or || !ffn_norm_out_or) {
                 return Status::out_of_memory("fused add_rmsnorm scratch allocation failed");
             }
@@ -4785,7 +4810,8 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
         auto& fsc = scratch_for(fdev);
         BufferPtr ffn_hc_inj;
         if (!can_fuse_attn_add_norm) {
-            auto ffn_norm_out_or = ensure_scratch_shared(fdev, fsc.norm, h_bytes);
+            auto ffn_norm_out_or = want_ffn_coh ? ensure_scratch_shared(fdev, fsc.co_norm, h_bytes)
+                                                : ensure_scratch(fdev, fsc.norm, h_bytes);
             if (!ffn_norm_out_or) return ffn_norm_out_or.status();
             ffn_norm_out = *ffn_norm_out_or;
 
@@ -4829,7 +4855,8 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
                     if (fg.is_ok()) fused_ffn_done = true;
                 }
                 if (!fused_ffn_done) {
-                    auto up_buf_or   = ensure_scratch_shared(fdev, fsc.up, ff_bytes);
+                    auto up_buf_or   = want_ffn_coh ? ensure_scratch_shared(fdev, fsc.co_up, ff_bytes)
+                                                    : ensure_scratch(fdev, fsc.up, ff_bytes);
                     auto gate_buf_or = ensure_scratch(fdev, fsc.gate, ff_bytes);
                     if (!up_buf_or || !gate_buf_or) {
                         return Status::out_of_memory("FFN scratch allocation failed");
@@ -4854,8 +4881,10 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
                                             lw.ffn_up.dtype == DType::Q4_K ||
                                             lw.ffn_up.dtype == DType::Q6_K ||
                                             lw.ffn_up.dtype == DType::NVFP4);
+                    // Only engage multi-accelerator N-split when GPU gate+up window is >= 15ms
+                    // (seq_q >= 384 && FF >= 8192), so host sync + CPU/NPU wakeup never stalls short/small runs!
                     const bool ffn_coh = fdev_is_igpu && up_ldc_ok &&
-                                         seq_q >= 128u && FF >= 4096u && H >= 1024u && ((H & 255u) == 0u) && ((FF & 63u) == 0u) &&
+                                         seq_q >= 384u && FF >= 8192u && H >= 1024u && ((H & 255u) == 0u) && ((FF & 63u) == 0u) &&
                                          !active_lora_ && ffn_norm_out->host_ptr() && (*up_buf_or)->host_ptr() && has_up_tail;
                     const bool npu_up_ready =
                         lw.prefill_npu_dev != nullptr &&
@@ -4869,22 +4898,21 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
                         uint32_t n_npu = 0u, n_cpu = 0u;
                         const uint32_t max_offload = (FF / 2u) & ~63u;
                         if (ffn_npu && ffn_cpu) {
-                            // Calibrated to finish BEFORE 780M's gate+up window without throttling 780M sclk:
-                            // NPU ~5W (512-768 cols, 1 host feed thread) + CPU 3 threads (~7.5% of 2*FF).
-                            n_npu = (FF >= 12288u) ? 768u : 512u;
-                            const double cfrac = std::min<double>(co_prefill_cpu_frac_ * 0.36, 0.075);
+                            // Silicon-calibrated on 780M+Phoenix AIE2+Zen4 (M=878 Q4_K: GPU 21.5ms,
+                            // NPU 1024 cols/2T = 16.4ms, CPU 1536 cols/3T = 17.8ms -> both finish early!).
+                            n_npu = (FF >= 12288u && seq_q >= 512u) ? 1024u : 512u;
+                            const double cfrac = std::min<double>(co_prefill_cpu_frac_ * 0.30, 0.065);
                             uint32_t rc = static_cast<uint32_t>(std::lround(static_cast<double>(2u * FF) * cfrac));
                             n_cpu = std::clamp<uint32_t>(((rc + 32u) / 64u) * 64u, 512u,
                                                          (max_offload > n_npu) ? (max_offload - n_npu) : 512u);
                         } else if (ffn_cpu) {
-                            // 3 Zen 4 AVX-512 threads (~8.5% of 2*FF -> 2048 cols on 8B, 1024 cols on 1.7B)
-                            // finishes ~1.6ms before 780M while keeping sclk >= 2.33 GHz!
+                            // 3 Zen 4 AVX-512 threads (~8.5% of 2*FF -> 2048 cols on 8B: 20.4ms vs 23.6ms GPU)
                             const double cfrac = std::min<double>(co_prefill_cpu_frac_ * 0.40, 0.085);
                             uint32_t rc = static_cast<uint32_t>(std::lround(static_cast<double>(2u * FF) * cfrac));
                             n_cpu = std::clamp<uint32_t>(((rc + 32u) / 64u) * 64u, 512u, max_offload);
                         } else {
-                            // Pure GPU+NPU (~5W NPU): 768 cols on 8B (~11ms vs 18.5ms GPU), 512 cols on 1.7B!
-                            n_npu = (FF >= 12288u) ? 768u : 512u;
+                            // Pure GPU+NPU (~5W NPU, 2 feed threads): 1024 cols on 8B (16.4ms vs 23.6ms GPU)!
+                            n_npu = (FF >= 12288u && seq_q >= 512u) ? 1024u : 512u;
                         }
                         const uint32_t n_gpu = FF - n_npu - n_cpu;
 
@@ -4912,7 +4940,7 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
                                 HostViewBuffer cv(*lw.prefill_npu_dev, (*up_buf_or)->host_ptr(), static_cast<std::size_t>(seq_q) * FF * sizeof(float));
                                 return lw.prefill_npu_dev->op_gemm(lw.prefill_npu_dev->default_stream(), av, bv, cv,
                                                                    {.M = seq_q, .N = n_npu, .K = H, .trans_b = true, .b_dtype = lw.ffn_up.dtype,
-                                                                    .ldc = FF, .c_col_offset = n_gpu, .max_threads = 1u});
+                                                                    .ldc = FF, .c_col_offset = n_gpu, .max_threads = 2u});
                             });
                             HostViewBuffer av_c(*co_prefill_dev_, ffn_norm_out->host_ptr(), static_cast<std::size_t>(seq_q) * H * sizeof(float));
                             HostViewBuffer bv_c(*co_prefill_dev_, row_host_ptr(lw.ffn_up, n_gpu + n_npu, up_rb),
@@ -4938,7 +4966,7 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
                             HostViewBuffer cv(*lw.prefill_npu_dev, (*up_buf_or)->host_ptr(), static_cast<std::size_t>(seq_q) * FF * sizeof(float));
                             nst = lw.prefill_npu_dev->op_gemm(lw.prefill_npu_dev->default_stream(), av, bv, cv,
                                                               {.M = seq_q, .N = n_npu, .K = H, .trans_b = true, .b_dtype = lw.ffn_up.dtype,
-                                                               .ldc = FF, .c_col_offset = n_gpu, .max_threads = 1u});
+                                                               .ldc = FF, .c_col_offset = n_gpu, .max_threads = 2u});
                             if (nst) ++stats_.npu_gemm_dispatches;
                         }
                         Status gst = co_gpu_slot_.wait();
@@ -4990,7 +5018,7 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
                 auto h_next_or = ensure_scratch(fdev, alt_ffn_slot, h_bytes);
                 if (!h_next_or) return h_next_or.status();
                 if (can_fuse_next_attn_norm) {
-                    auto next_norm_or = ensure_scratch_shared(fdev, fsc.norm, h_bytes);
+                    auto next_norm_or = ensure_scratch(fdev, fsc.norm, h_bytes);
                     if (!next_norm_or) return next_norm_or.status();
                     if (!(st = fdev.op_add_rmsnorm(fs, *h_buf, *down_buf, *layers_[l + 1u].attn_norm.buf,
                                                    **h_next_or, **next_norm_or,

@@ -599,7 +599,7 @@ private:
         BufferPtr h_a, h_b;
         BufferPtr norm, proj_out, post_norm;
         BufferPtr qg, q, q_gate, k, v, attn_out;
-        BufferPtr gate, up, act, down;
+        BufferPtr gate, up, act, down, co_norm, co_up;
         BufferPtr ids, lm_h, lm_norm, logits;
         BufferPtr npu_a, npu_c;
         BufferPtr npu_a_gpu, npu_c_gpu;

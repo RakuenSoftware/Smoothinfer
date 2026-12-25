@@ -20,6 +20,7 @@ layout(push_constant) uniform Push {
     float theta;
     float eps;
     uint flags;  // bit0=neox_style, bit1=add_one, bit2=has_q_norm, bit3=has_k_norm
+    uint rope_dim;
 } pc;
 
 shared float s_head[512];
@@ -58,10 +59,11 @@ void main() {
     subgroupMemoryBarrierShared();
     subgroupBarrier();
 
-    uint half_d = pc.head_dim >> 1u;
+    uint rot = (pc.rope_dim > 0u && pc.rope_dim <= pc.head_dim) ? pc.rope_dim : pc.head_dim;
+    uint half_d = rot >> 1u;
     float pos = float(pc.pos_offset + tok);
     for (uint i = tid; i < half_d; i += 32u) {
-        float freq = pow(pc.theta, -2.0 * float(i) / float(pc.head_dim));
+        float freq = pow(pc.theta, -2.0 * float(i) / float(rot));
         float ang = pos * freq;
         float cs = cos(ang);
         float sn = sin(ang);
@@ -89,6 +91,12 @@ void main() {
                 K[base + 2u * i] = y0;
                 K[base + 2u * i + 1u] = y1;
             }
+        }
+    }
+    if (rot < pc.head_dim) {
+        for (uint d = rot + tid; d < pc.head_dim; d += 32u) {
+            if (is_q) Q[base + d] = s_head[d];
+            else      K[base + d] = s_head[d];
         }
     }
 }
