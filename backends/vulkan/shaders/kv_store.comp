@@ -1,7 +1,8 @@
 #version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
 // On-device GPU KV quantize/rotate/store (F32/F16/I8/I4R/I6R/NVFP4) — zero host round-trips!
 // Grid: (seq_q * n_kv_heads, 2, 1) where gl_WorkGroupID.y == 0 -> K, 1 -> V.
-layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) readonly buffer BufKSrc { float KSrc[]; };
 layout(set = 0, binding = 1) readonly buffer BufVSrc { float VSrc[]; };
@@ -24,7 +25,6 @@ const uint kSigns[16] = uint[16](
 );
 
 shared float s_vec[512];
-shared float s_red[64];
 shared uint  s_fp8[32];
 
 uint f32_to_fp8_e4m3_pos(float x) {
@@ -75,7 +75,7 @@ void fwht_shared(uint tid, uint n) {
     for (uint stride = 1u; stride < n; stride <<= 1u) {
         barrier();
         uint pairs = n >> 1u;
-        for (uint p = tid; p < pairs; p += 64u) {
+        for (uint p = tid; p < pairs; p += 32u) {
             uint block = p / stride;
             uint j = p % stride;
             uint i0 = block * (stride << 1u) + j;
@@ -125,7 +125,7 @@ void main() {
     uint dst_base = ((pc.dst_pos_offset + t) * pc.n_kv_heads + h) * h_words;
 
     if (pc.kv_dtype == 0u) {
-        for (uint d = tid; d < pc.head_dim; d += 64u) {
+        for (uint d = tid; d < pc.head_dim; d += 32u) {
             write_dst(is_v, dst_base + d, floatBitsToUint(read_src(is_v, src_base + d)));
         }
         return;
@@ -133,7 +133,7 @@ void main() {
 
     if (pc.kv_dtype == 1u) {
         uint half_d = pc.head_dim >> 1u;
-        for (uint w = tid; w < half_d; w += 64u) {
+        for (uint w = tid; w < half_d; w += 32u) {
             float v0 = read_src(is_v, src_base + (w << 1u));
             float v1 = read_src(is_v, src_base + (w << 1u) + 1u);
             write_dst(is_v, dst_base + w, packHalf2x16(vec2(v0, v1)));
@@ -143,7 +143,7 @@ void main() {
 
     // Load head into shared memory (applying FWHT sign-flip for I4R/I6R).
     bool is_rot = (pc.kv_dtype == 3u || pc.kv_dtype == 4u);
-    for (uint d = tid; d < pc.head_dim; d += 64u) {
+    for (uint d = tid; d < pc.head_dim; d += 32u) {
         float v = read_src(is_v, src_base + d);
         if (is_rot && is_pow2(pc.head_dim) && sign_bit(d)) v = -v;
         s_vec[d] = v;
@@ -151,20 +151,15 @@ void main() {
     if (is_rot && is_pow2(pc.head_dim)) {
         fwht_shared(tid, pc.head_dim);
         float inv_sq = inversesqrt(float(pc.head_dim));
-        for (uint d = tid; d < pc.head_dim; d += 64u) s_vec[d] *= inv_sq;
+        for (uint d = tid; d < pc.head_dim; d += 32u) s_vec[d] *= inv_sq;
     }
-    barrier();
+    subgroupMemoryBarrierShared();
+    subgroupBarrier();
 
     // Compute per-head absmax.
     float am = 0.0;
-    for (uint d = tid; d < pc.head_dim; d += 64u) am = max(am, abs(s_vec[d]));
-    s_red[tid] = am;
-    barrier();
-    for (uint st = 32u; st > 0u; st >>= 1u) {
-        if (tid < st) s_red[tid] = max(s_red[tid], s_red[tid + st]);
-        barrier();
-    }
-    float amax = s_red[0];
+    for (uint d = tid; d < pc.head_dim; d += 32u) am = max(am, abs(s_vec[d]));
+    float amax = subgroupMax(am);
 
     if (pc.kv_dtype == 2u) {
         // I8: word0 = float scale, then packed 4 x int8 per uint32
@@ -172,7 +167,7 @@ void main() {
         float inv = (scale > 0.0) ? (1.0 / scale) : 0.0;
         if (tid == 0u) write_dst(is_v, dst_base, floatBitsToUint(scale));
         uint n_words = (pc.head_dim + 3u) >> 2u;
-        for (uint w = tid; w < n_words; w += 64u) {
+        for (uint w = tid; w < n_words; w += 32u) {
             uint pk = 0u;
             for (uint b = 0u; b < 4u; ++b) {
                 uint d = (w << 2u) + b;
@@ -199,8 +194,9 @@ void main() {
             for (uint d = d0; d < d1; ++d) bam = max(bam, abs(s_vec[d]));
             s_fp8[tid] = (head_scale > 0.0) ? f32_to_fp8_e4m3_pos(bam * inv_head_6) : 0u;
         }
-        barrier();
-        for (uint w = tid; w < sc_w; w += 64u) {
+        subgroupMemoryBarrierShared();
+        subgroupBarrier();
+        for (uint w = tid; w < sc_w; w += 32u) {
             uint pk = 0u;
             for (uint k = 0u; k < 4u; ++k) {
                 uint b = (w << 2u) + k;
@@ -208,7 +204,7 @@ void main() {
             }
             write_dst(is_v, dst_base + 1u + w, pk);
         }
-        for (uint w = tid; w < dat_w; w += 64u) {
+        for (uint w = tid; w < dat_w; w += 32u) {
             uint d_base = w << 3u;
             uint b = d_base >> 4u;
             float eff_s = (b < n_blks) ? (head_scale * fp8_e4m3_pos_to_f32(s_fp8[b])) : 0.0;
@@ -237,7 +233,7 @@ void main() {
         float s = min(amax * mult, s_max);
         float inv = (s > 0.0) ? (1.0 / s) : 0.0;
         float err = 0.0;
-        for (uint d = tid; d < pc.head_dim; d += 64u) {
+        for (uint d = tid; d < pc.head_dim; d += 32u) {
             float diff = -s_vec[d];
             if (s > 0.0) {
                 float q = clamp(floor(s_vec[d] * inv), q_min, q_max);
@@ -245,14 +241,9 @@ void main() {
             }
             err = fma(diff, diff, err);
         }
-        s_red[tid] = err;
-        barrier();
-        for (uint st = 32u; st > 0u; st >>= 1u) {
-            if (tid < st) s_red[tid] += s_red[tid + st];
-            barrier();
-        }
-        if (c == 0u || s_red[0] < best_err) {
-            best_err = s_red[0];
+        float tot_err = subgroupAdd(err);
+        if (c == 0u || tot_err < best_err) {
+            best_err = tot_err;
             best_s = s;
         }
     }
@@ -262,7 +253,7 @@ void main() {
     int bias = is_6bit ? 32 : 8;
     uint lo_w = (((pc.head_dim + 1u) >> 1u) + 3u) >> 2u;
 
-    for (uint w = tid; w < lo_w; w += 64u) {
+    for (uint w = tid; w < lo_w; w += 32u) {
         uint pk = 0u;
         for (uint j = 0u; j < 8u; ++j) {
             uint d = (w << 3u) + j;
@@ -278,7 +269,7 @@ void main() {
 
     if (is_6bit) {
         uint hi_w = (((pc.head_dim + 3u) >> 2u) + 3u) >> 2u;
-        for (uint w = tid; w < hi_w; w += 64u) {
+        for (uint w = tid; w < hi_w; w += 32u) {
             uint pk = 0u;
             for (uint j = 0u; j < 16u; ++j) {
                 uint d = (w << 4u) + j;

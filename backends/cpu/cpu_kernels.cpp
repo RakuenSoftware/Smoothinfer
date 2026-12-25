@@ -459,6 +459,114 @@ void softmax_f32(ThreadPool& pool, SimdLevel /*simd*/,
     });
 }
 
+
+#if SI_X86_64
+__attribute__((target("avx512f,fma")))
+static inline void axpy_f32_avx512(float* __restrict dst, const float* __restrict src,
+                                   float w, uint32_t n) noexcept {
+    const __m512 vw = _mm512_set1_ps(w);
+    uint32_t d = 0;
+    for (; d + 32 <= n; d += 32) {
+        _mm512_storeu_ps(dst + d,      _mm512_fmadd_ps(vw, _mm512_loadu_ps(src + d),      _mm512_loadu_ps(dst + d)));
+        _mm512_storeu_ps(dst + d + 16, _mm512_fmadd_ps(vw, _mm512_loadu_ps(src + d + 16), _mm512_loadu_ps(dst + d + 16)));
+    }
+    for (; d + 16 <= n; d += 16) {
+        _mm512_storeu_ps(dst + d, _mm512_fmadd_ps(vw, _mm512_loadu_ps(src + d), _mm512_loadu_ps(dst + d)));
+    }
+    for (; d < n; ++d) dst[d] += w * src[d];
+}
+
+__attribute__((target("avx512f,fma")))
+static inline float attention_scores_f32_avx512(const float* __restrict q,
+                                                const uint8_t* __restrict k_bytes,
+                                                std::size_t kv_stride, uint32_t n_kv_heads, uint32_t kv_h,
+                                                uint32_t min_kv, uint32_t max_kv, uint32_t hd,
+                                                float scale, float softcap, float* __restrict scores) noexcept {
+    float max_s = -std::numeric_limits<float>::infinity();
+    const std::size_t tok_step = static_cast<std::size_t>(n_kv_heads) * kv_stride;
+    const uint8_t* kp = k_bytes + (static_cast<std::size_t>(min_kv) * n_kv_heads + kv_h) * kv_stride;
+    uint32_t tk = min_kv;
+    if (softcap <= 0.0f && (hd & 15u) == 0u) {
+        for (; tk + 4 <= max_kv; tk += 4) {
+            const float* k0 = reinterpret_cast<const float*>(kp);
+            const float* k1 = reinterpret_cast<const float*>(kp + tok_step);
+            const float* k2 = reinterpret_cast<const float*>(kp + tok_step * 2);
+            const float* k3 = reinterpret_cast<const float*>(kp + tok_step * 3);
+            __m512 a0 = _mm512_setzero_ps(), a1 = _mm512_setzero_ps();
+            __m512 a2 = _mm512_setzero_ps(), a3 = _mm512_setzero_ps();
+            for (uint32_t d = 0; d < hd; d += 16) {
+                const __m512 qv = _mm512_loadu_ps(q + d);
+                a0 = _mm512_fmadd_ps(qv, _mm512_loadu_ps(k0 + d), a0);
+                a1 = _mm512_fmadd_ps(qv, _mm512_loadu_ps(k1 + d), a1);
+                a2 = _mm512_fmadd_ps(qv, _mm512_loadu_ps(k2 + d), a2);
+                a3 = _mm512_fmadd_ps(qv, _mm512_loadu_ps(k3 + d), a3);
+            }
+            const float s0 = _mm512_reduce_add_ps(a0) * scale;
+            const float s1 = _mm512_reduce_add_ps(a1) * scale;
+            const float s2 = _mm512_reduce_add_ps(a2) * scale;
+            const float s3 = _mm512_reduce_add_ps(a3) * scale;
+            scores[tk + 0] = s0; scores[tk + 1] = s1;
+            scores[tk + 2] = s2; scores[tk + 3] = s3;
+            max_s = std::max(max_s, std::max(std::max(s0, s1), std::max(s2, s3)));
+            kp += tok_step * 4;
+        }
+    }
+    for (; tk < max_kv; ++tk) {
+        const float* k0 = reinterpret_cast<const float*>(kp);
+        __m512 a0 = _mm512_setzero_ps();
+        uint32_t d = 0;
+        for (; d + 16 <= hd; d += 16) {
+            a0 = _mm512_fmadd_ps(_mm512_loadu_ps(q + d), _mm512_loadu_ps(k0 + d), a0);
+        }
+        float sum = _mm512_reduce_add_ps(a0);
+        for (; d < hd; ++d) sum += q[d] * k0[d];
+        float sc = sum * scale;
+        if (softcap > 0.0f) sc = softcap * std::tanh(sc / softcap);
+        scores[tk] = sc;
+        if (sc > max_s) max_s = sc;
+        kp += tok_step;
+    }
+    return max_s;
+}
+
+__attribute__((target("avx512f,fma")))
+static inline void attention_accum_v_f32_avx512(float* __restrict o_vec,
+                                                const float* __restrict scores, float inv,
+                                                const uint8_t* __restrict v_bytes,
+                                                std::size_t kv_stride, uint32_t n_kv_heads, uint32_t kv_h,
+                                                uint32_t min_kv, uint32_t max_kv, uint32_t hd) noexcept {
+    const std::size_t tok_step = static_cast<std::size_t>(n_kv_heads) * kv_stride;
+    const uint8_t* vp = v_bytes + (static_cast<std::size_t>(min_kv) * n_kv_heads + kv_h) * kv_stride;
+    if (hd == 128u) {
+        __m512 o0 = _mm512_setzero_ps(), o1 = _mm512_setzero_ps(), o2 = _mm512_setzero_ps(), o3 = _mm512_setzero_ps();
+        __m512 o4 = _mm512_setzero_ps(), o5 = _mm512_setzero_ps(), o6 = _mm512_setzero_ps(), o7 = _mm512_setzero_ps();
+        for (uint32_t tk = min_kv; tk < max_kv; ++tk) {
+            const __m512 vw = _mm512_set1_ps(scores[tk] * inv);
+            const float* vf = reinterpret_cast<const float*>(vp);
+            o0 = _mm512_fmadd_ps(vw, _mm512_loadu_ps(vf +   0), o0);
+            o1 = _mm512_fmadd_ps(vw, _mm512_loadu_ps(vf +  16), o1);
+            o2 = _mm512_fmadd_ps(vw, _mm512_loadu_ps(vf +  32), o2);
+            o3 = _mm512_fmadd_ps(vw, _mm512_loadu_ps(vf +  48), o3);
+            o4 = _mm512_fmadd_ps(vw, _mm512_loadu_ps(vf +  64), o4);
+            o5 = _mm512_fmadd_ps(vw, _mm512_loadu_ps(vf +  80), o5);
+            o6 = _mm512_fmadd_ps(vw, _mm512_loadu_ps(vf +  96), o6);
+            o7 = _mm512_fmadd_ps(vw, _mm512_loadu_ps(vf + 112), o7);
+            vp += tok_step;
+        }
+        _mm512_storeu_ps(o_vec +   0, o0); _mm512_storeu_ps(o_vec +  16, o1);
+        _mm512_storeu_ps(o_vec +  32, o2); _mm512_storeu_ps(o_vec +  48, o3);
+        _mm512_storeu_ps(o_vec +  64, o4); _mm512_storeu_ps(o_vec +  80, o5);
+        _mm512_storeu_ps(o_vec +  96, o6); _mm512_storeu_ps(o_vec + 112, o7);
+        return;
+    }
+    std::fill_n(o_vec, hd, 0.0f);
+    for (uint32_t tk = min_kv; tk < max_kv; ++tk) {
+        axpy_f32_avx512(o_vec, reinterpret_cast<const float*>(vp), scores[tk] * inv, hd);
+        vp += tok_step;
+    }
+}
+#endif
+
 void attention_f32(ThreadPool& pool, SimdLevel simd,
                    const float* q, const void* k, const void* v, float* out,
                    const AttentionParams& p) {
@@ -473,12 +581,13 @@ void attention_f32(ThreadPool& pool, SimdLevel simd,
     const auto* v_bytes = static_cast<const uint8_t*>(v);
 
     pool.parallel_for(total, [&](std::size_t begin, std::size_t end) {
-        std::vector<float> scores(p.seq_kv);
-        std::vector<float> q_rot;
-        std::vector<float> kv_tmp;
+        thread_local std::vector<float> scores;
+        thread_local std::vector<float> q_rot;
+        thread_local std::vector<float> kv_tmp;
+        if (scores.size() < p.seq_kv) scores.resize(p.seq_kv);
         const bool is_rot = kv_dtype_is_rotated(p.kv_dtype);
-        if (is_rot) q_rot.resize(p.head_dim);
-        if (p.kv_dtype != KVDType::F32) kv_tmp.resize(p.head_dim);
+        if (is_rot && q_rot.size() < p.head_dim) q_rot.resize(p.head_dim);
+        if (p.kv_dtype != KVDType::F32 && kv_tmp.size() < p.head_dim) kv_tmp.resize(p.head_dim);
 
         for (std::size_t idx = begin; idx < end; ++idx) {
             const uint32_t tq = static_cast<uint32_t>(idx / p.n_heads);
@@ -507,21 +616,29 @@ void attention_f32(ThreadPool& pool, SimdLevel simd,
             }
 
             float max_s = -std::numeric_limits<float>::infinity();
-            for (uint32_t tk = min_kv; tk < max_kv; ++tk) {
-                const uint8_t* kp = k_bytes + (static_cast<std::size_t>(tk) * p.n_kv_heads + kv_h) * kv_stride;
-                const float* k_vec = nullptr;
-                if (p.kv_dtype == KVDType::F32) {
-                    k_vec = reinterpret_cast<const float*>(kp);
-                } else {
-                    kv_decode_head(p.kv_dtype, kp, kv_tmp.data(), p.head_dim, false);
-                    k_vec = kv_tmp.data();
+#if SI_X86_64
+            if (simd == SimdLevel::Avx512F && p.kv_dtype == KVDType::F32) {
+                max_s = attention_scores_f32_avx512(q_vec, k_bytes, kv_stride, p.n_kv_heads, kv_h,
+                                                    min_kv, max_kv, p.head_dim, scale, p.logit_softcap, scores.data());
+            } else
+#endif
+            {
+                for (uint32_t tk = min_kv; tk < max_kv; ++tk) {
+                    const uint8_t* kp = k_bytes + (static_cast<std::size_t>(tk) * p.n_kv_heads + kv_h) * kv_stride;
+                    const float* k_vec = nullptr;
+                    if (p.kv_dtype == KVDType::F32) {
+                        k_vec = reinterpret_cast<const float*>(kp);
+                    } else {
+                        kv_decode_head(p.kv_dtype, kp, kv_tmp.data(), p.head_dim, false);
+                        k_vec = kv_tmp.data();
+                    }
+                    float s = dispatch_dot(simd, q_vec, k_vec, p.head_dim) * scale;
+                    if (p.logit_softcap > 0.0f) {
+                        s = p.logit_softcap * std::tanh(s / p.logit_softcap);
+                    }
+                    scores[tk] = s;
+                    if (s > max_s) max_s = s;
                 }
-                float s = dispatch_dot(simd, q_vec, k_vec, p.head_dim) * scale;
-                if (p.logit_softcap > 0.0f) {
-                    s = p.logit_softcap * std::tanh(s / p.logit_softcap);
-                }
-                scores[tk] = s;
-                if (s > max_s) max_s = s;
             }
 
             float sum_exp = 0.0f;
@@ -532,19 +649,34 @@ void attention_f32(ThreadPool& pool, SimdLevel simd,
             }
             const float inv = 1.0f / sum_exp;
 
-            std::fill_n(o_vec, p.head_dim, 0.0f);
-            for (uint32_t tk = min_kv; tk < max_kv; ++tk) {
-                const float w = scores[tk] * inv;
-                const uint8_t* vp = v_bytes + (static_cast<std::size_t>(tk) * p.n_kv_heads + kv_h) * kv_stride;
-                const float* v_vec = nullptr;
-                if (p.kv_dtype == KVDType::F32) {
-                    v_vec = reinterpret_cast<const float*>(vp);
-                } else {
-                    kv_decode_head(p.kv_dtype, vp, kv_tmp.data(), p.head_dim, false);
-                    v_vec = kv_tmp.data();
-                }
-                for (uint32_t d = 0; d < p.head_dim; ++d) {
-                    o_vec[d] += w * v_vec[d];
+#if SI_X86_64
+            if (simd == SimdLevel::Avx512F && p.kv_dtype == KVDType::F32) {
+                attention_accum_v_f32_avx512(o_vec, scores.data(), inv, v_bytes, kv_stride,
+                                             p.n_kv_heads, kv_h, min_kv, max_kv, p.head_dim);
+            } else
+#endif
+            {
+                std::fill_n(o_vec, p.head_dim, 0.0f);
+                for (uint32_t tk = min_kv; tk < max_kv; ++tk) {
+                    const float w = scores[tk] * inv;
+                    const uint8_t* vp = v_bytes + (static_cast<std::size_t>(tk) * p.n_kv_heads + kv_h) * kv_stride;
+                    const float* v_vec = nullptr;
+                    if (p.kv_dtype == KVDType::F32) {
+                        v_vec = reinterpret_cast<const float*>(vp);
+                    } else {
+                        kv_decode_head(p.kv_dtype, vp, kv_tmp.data(), p.head_dim, false);
+                        v_vec = kv_tmp.data();
+                    }
+#if SI_X86_64
+                    if (simd == SimdLevel::Avx512F) {
+                        axpy_f32_avx512(o_vec, v_vec, w, p.head_dim);
+                    } else
+#endif
+                    {
+                        for (uint32_t d = 0; d < p.head_dim; ++d) {
+                            o_vec[d] += w * v_vec[d];
+                        }
+                    }
                 }
             }
             if (is_rot) {
@@ -974,9 +1106,18 @@ void gemm_quant_f32(ThreadPool& pool, const CpuFeatures& features,
         if (use_bf16) {
             const std::size_t need_a = static_cast<std::size_t>(p.M) * k_pairs;
             if (a_bf16.size() < need_a) a_bf16.resize(need_a);
-            for (uint32_t m = 0; m < p.M; ++m) {
-                f32_to_bf16_pairs_avx512(a + static_cast<std::size_t>(m) * p.K,
-                                         a_bf16.data() + static_cast<std::size_t>(m) * k_pairs, p.K);
+            uint32_t* const dst_bf16 = a_bf16.data();
+            if (static_cast<std::size_t>(p.M) * p.K >= 262144u) {
+                pool.parallel_for(p.M, [&](std::size_t m_b, std::size_t m_e) {
+                    for (std::size_t m = m_b; m < m_e; ++m) {
+                        f32_to_bf16_pairs_avx512(a + m * p.K, dst_bf16 + m * k_pairs, p.K);
+                    }
+                });
+            } else {
+                for (uint32_t m = 0; m < p.M; ++m) {
+                    f32_to_bf16_pairs_avx512(a + static_cast<std::size_t>(m) * p.K,
+                                             dst_bf16 + static_cast<std::size_t>(m) * k_pairs, p.K);
+                }
             }
         }
 
