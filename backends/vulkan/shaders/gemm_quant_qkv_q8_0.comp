@@ -1,0 +1,158 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Fused Wave32 Single-Pass Q+K+V Decode GEMV for Q8_0 (M==1, Q_dim % 8 == 0, KV_dim % 8 == 0, K % 64 == 0):
+// - Eliminates 2 dispatches/layer (56/token on Qwen3-1.7B!) and saturates all 12 CUs across Q, K, and V.
+// - Every Wave32 (2 cols) stays 100% uniform inside Wq, Wk, or Wv with zero branch divergence!
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer BufA  { vec4 A4[]; };
+layout(set = 0, binding = 1) readonly buffer BufWq { uint Wq[]; };
+layout(set = 0, binding = 2) readonly buffer BufWk { uint Wk[]; };
+layout(set = 0, binding = 3) readonly buffer BufWv { uint Wv[]; };
+layout(set = 0, binding = 4) writeonly buffer BufQ { float OutQ[]; };
+layout(set = 0, binding = 5) writeonly buffer BufK { float OutK[]; };
+layout(set = 0, binding = 6) writeonly buffer BufV { float OutV[]; };
+
+layout(push_constant) uniform Push {
+    uint Q_dim;
+    uint KV_dim;
+    uint K;
+} pc;
+
+float dot_u32_i8(uint w, float a0, float a1, float a2, float a3) {
+    int iw = int(w);
+    return fma(a0, float(bitfieldExtract(iw,  0, 8)),
+           fma(a1, float(bitfieldExtract(iw,  8, 8)),
+           fma(a2, float(bitfieldExtract(iw, 16, 8)),
+               a3 * float(bitfieldExtract(iw, 24, 8)))));
+}
+
+float dot_u32_i8_v4(uint w, vec4 v) {
+    int iw = int(w);
+    return fma(v.x, float(bitfieldExtract(iw,  0, 8)),
+           fma(v.y, float(bitfieldExtract(iw,  8, 8)),
+           fma(v.z, float(bitfieldExtract(iw, 16, 8)),
+               v.w * float(bitfieldExtract(iw, 24, 8)))));
+}
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint ly   = gl_LocalInvocationID.y;
+    uint gcol = (gl_WorkGroupID.x * 4u + ly) * 2u;
+    uint qk_dim = pc.Q_dim + pc.KV_dim;
+    uint total_dim = qk_dim + pc.KV_dim;
+    if (gcol >= total_dim) return;
+
+    uint nb_pairs  = pc.K >> 6u;
+    uint row_words = nb_pairs * 17u;
+    float acc0 = 0.0;
+    float acc1 = 0.0;
+
+    if (gcol < pc.Q_dim) {
+        uint col0 = gcol;
+        uint base0 = col0 * row_words;
+        uint base1 = base0 + row_words;
+        for (uint p = lane; p < nb_pairs; p += 32u) {
+            uint ab4 = p << 4u;
+            uint wp0 = base0 + p * 17u;
+            uint wp1 = base1 + p * 17u;
+            uint x0 = Wq[wp0]; uint y0 = Wq[wp1];
+            float d0_a = unpackHalf2x16(x0).x; float d1_a = unpackHalf2x16(y0).x;
+            vec4 v0 = A4[ab4];
+            float s0 = fma(v0.x, float(bitfieldExtract(int(x0), 16, 8)), v0.y * float(bitfieldExtract(int(x0), 24, 8)));
+            float s1 = fma(v0.x, float(bitfieldExtract(int(y0), 16, 8)), v0.y * float(bitfieldExtract(int(y0), 24, 8)));
+            vec4 prev = v0;
+            for (uint g = 1u; g <= 7u; ++g) {
+                vec4 cur = A4[ab4 + g];
+                s0 += dot_u32_i8(Wq[wp0 + g], prev.z, prev.w, cur.x, cur.y);
+                s1 += dot_u32_i8(Wq[wp1 + g], prev.z, prev.w, cur.x, cur.y);
+                prev = cur;
+            }
+            uint x8 = Wq[wp0 + 8u]; uint y8 = Wq[wp1 + 8u];
+            s0 = fma(prev.z, float(bitfieldExtract(int(x8), 0, 8)), fma(prev.w, float(bitfieldExtract(int(x8), 8, 8)), s0));
+            s1 = fma(prev.z, float(bitfieldExtract(int(y8), 0, 8)), fma(prev.w, float(bitfieldExtract(int(y8), 8, 8)), s1));
+            acc0 = fma(s0, d0_a, acc0); acc1 = fma(s1, d1_a, acc1);
+            float d0_b = unpackHalf2x16(x8).y; float d1_b = unpackHalf2x16(y8).y;
+            float t0 = 0.0, t1 = 0.0;
+            for (uint g = 0u; g < 8u; ++g) {
+                vec4 v = A4[ab4 + 8u + g];
+                t0 += dot_u32_i8_v4(Wq[wp0 + 9u + g], v);
+                t1 += dot_u32_i8_v4(Wq[wp1 + 9u + g], v);
+            }
+            acc0 = fma(t0, d0_b, acc0); acc1 = fma(t1, d1_b, acc1);
+        }
+        float sum0 = subgroupAdd(acc0); float sum1 = subgroupAdd(acc1);
+        if (lane == 0u) { OutQ[col0] = sum0; OutQ[col0 + 1u] = sum1; }
+    } else if (gcol < qk_dim) {
+        uint col0 = gcol - pc.Q_dim;
+        uint base0 = col0 * row_words;
+        uint base1 = base0 + row_words;
+        for (uint p = lane; p < nb_pairs; p += 32u) {
+            uint ab4 = p << 4u;
+            uint wp0 = base0 + p * 17u;
+            uint wp1 = base1 + p * 17u;
+            uint x0 = Wk[wp0]; uint y0 = Wk[wp1];
+            float d0_a = unpackHalf2x16(x0).x; float d1_a = unpackHalf2x16(y0).x;
+            vec4 v0 = A4[ab4];
+            float s0 = fma(v0.x, float(bitfieldExtract(int(x0), 16, 8)), v0.y * float(bitfieldExtract(int(x0), 24, 8)));
+            float s1 = fma(v0.x, float(bitfieldExtract(int(y0), 16, 8)), v0.y * float(bitfieldExtract(int(y0), 24, 8)));
+            vec4 prev = v0;
+            for (uint g = 1u; g <= 7u; ++g) {
+                vec4 cur = A4[ab4 + g];
+                s0 += dot_u32_i8(Wk[wp0 + g], prev.z, prev.w, cur.x, cur.y);
+                s1 += dot_u32_i8(Wk[wp1 + g], prev.z, prev.w, cur.x, cur.y);
+                prev = cur;
+            }
+            uint x8 = Wk[wp0 + 8u]; uint y8 = Wk[wp1 + 8u];
+            s0 = fma(prev.z, float(bitfieldExtract(int(x8), 0, 8)), fma(prev.w, float(bitfieldExtract(int(x8), 8, 8)), s0));
+            s1 = fma(prev.z, float(bitfieldExtract(int(y8), 0, 8)), fma(prev.w, float(bitfieldExtract(int(y8), 8, 8)), s1));
+            acc0 = fma(s0, d0_a, acc0); acc1 = fma(s1, d1_a, acc1);
+            float d0_b = unpackHalf2x16(x8).y; float d1_b = unpackHalf2x16(y8).y;
+            float t0 = 0.0, t1 = 0.0;
+            for (uint g = 0u; g < 8u; ++g) {
+                vec4 v = A4[ab4 + 8u + g];
+                t0 += dot_u32_i8_v4(Wk[wp0 + 9u + g], v);
+                t1 += dot_u32_i8_v4(Wk[wp1 + 9u + g], v);
+            }
+            acc0 = fma(t0, d0_b, acc0); acc1 = fma(t1, d1_b, acc1);
+        }
+        float sum0 = subgroupAdd(acc0); float sum1 = subgroupAdd(acc1);
+        if (lane == 0u) { OutK[col0] = sum0; OutK[col0 + 1u] = sum1; }
+    } else {
+        uint col0 = gcol - qk_dim;
+        uint base0 = col0 * row_words;
+        uint base1 = base0 + row_words;
+        for (uint p = lane; p < nb_pairs; p += 32u) {
+            uint ab4 = p << 4u;
+            uint wp0 = base0 + p * 17u;
+            uint wp1 = base1 + p * 17u;
+            uint x0 = Wv[wp0]; uint y0 = Wv[wp1];
+            float d0_a = unpackHalf2x16(x0).x; float d1_a = unpackHalf2x16(y0).x;
+            vec4 v0 = A4[ab4];
+            float s0 = fma(v0.x, float(bitfieldExtract(int(x0), 16, 8)), v0.y * float(bitfieldExtract(int(x0), 24, 8)));
+            float s1 = fma(v0.x, float(bitfieldExtract(int(y0), 16, 8)), v0.y * float(bitfieldExtract(int(y0), 24, 8)));
+            vec4 prev = v0;
+            for (uint g = 1u; g <= 7u; ++g) {
+                vec4 cur = A4[ab4 + g];
+                s0 += dot_u32_i8(Wv[wp0 + g], prev.z, prev.w, cur.x, cur.y);
+                s1 += dot_u32_i8(Wv[wp1 + g], prev.z, prev.w, cur.x, cur.y);
+                prev = cur;
+            }
+            uint x8 = Wv[wp0 + 8u]; uint y8 = Wv[wp1 + 8u];
+            s0 = fma(prev.z, float(bitfieldExtract(int(x8), 0, 8)), fma(prev.w, float(bitfieldExtract(int(x8), 8, 8)), s0));
+            s1 = fma(prev.z, float(bitfieldExtract(int(y8), 0, 8)), fma(prev.w, float(bitfieldExtract(int(y8), 8, 8)), s1));
+            acc0 = fma(s0, d0_a, acc0); acc1 = fma(s1, d1_a, acc1);
+            float d0_b = unpackHalf2x16(x8).y; float d1_b = unpackHalf2x16(y8).y;
+            float t0 = 0.0, t1 = 0.0;
+            for (uint g = 0u; g < 8u; ++g) {
+                vec4 v = A4[ab4 + 8u + g];
+                t0 += dot_u32_i8_v4(Wv[wp0 + 9u + g], v);
+                t1 += dot_u32_i8_v4(Wv[wp1 + 9u + g], v);
+            }
+            acc0 = fma(t0, d0_b, acc0); acc1 = fma(t1, d1_b, acc1);
+        }
+        float sum0 = subgroupAdd(acc0); float sum1 = subgroupAdd(acc1);
+        if (lane == 0u) { OutV[col0] = sum0; OutV[col0 + 1u] = sum1; }
+    }
+}

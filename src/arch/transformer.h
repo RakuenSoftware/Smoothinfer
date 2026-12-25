@@ -56,6 +56,9 @@ struct ExecStats {
     double decode_ms = 0.0;
     uint32_t prompt_tokens = 0;
     uint32_t generated_tokens = 0;
+    uint64_t mtp_drafted_tokens = 0;
+    uint64_t mtp_accepted_tokens = 0;
+    uint64_t mtp_verify_steps = 0;
 };
 
 // Host-side snapshot of all recurrent layer states (GDN/GDP conv+ssm & Qwen4 PLE rolling history)
@@ -193,6 +196,13 @@ public:
 
     // Computes an L2-normalized mean-pooled embedding vector [hidden_size] for input tokens.
     StatusOr<std::vector<float>> embed(std::span<const int32_t> tokens);
+
+    // Native Qwen4 blk.40 MTP speculative decoding control (0 = disabled, 1..5 = draft depth).
+    bool has_native_mtp() const noexcept { return qwen4_mtp_.active; }
+    void set_mtp_draft_k(uint32_t k) noexcept { mtp_draft_k_ = k; }
+    uint32_t mtp_draft_k() const noexcept { return mtp_draft_k_; }
+    bool has_gpu_expert_cache() const noexcept { return gpu_exp_cache_.active() || !gpu_exp_caches_.empty(); }
+    void set_generate_cancel(std::atomic<bool>* flag) noexcept { gen_cancel_ = flag; }
 
     // Autoregressive generation helper (prefill + decode loop).
     StatusOr<std::vector<int32_t>> generate(
@@ -396,7 +406,7 @@ private:
                           const float* latent_host, const float* router_logits_host,
                           float* host_out_ptr, uint32_t seq_q,
                           uint32_t lat_dim, uint32_t ff_dim);
-    bool promote_gpu_expert(Device& dev, uint32_t layer_idx, uint32_t eid,
+    bool promote_gpu_expert(uint32_t layer_idx, uint32_t eid,
                             const HostStackedExps& host_gate,
                             const HostStackedExps& host_up,
                             const HostStackedExps& host_dn);
@@ -405,6 +415,9 @@ private:
                             const uint8_t* src_up,
                             const uint8_t* src_dn);
     void ram_cache_worker_loop();
+    void gpu_promo_worker_loop();
+    void enqueue_gpu_expert(uint32_t layer_idx, uint32_t eid,
+                            const uint8_t* src_gate, const uint8_t* src_up, const uint8_t* src_dn);
     int32_t alloc_ram_slot_locked(uint32_t protected_layer);
 
     struct MergedWeightBackup {
@@ -421,6 +434,14 @@ private:
             uint32_t eid = 0;
             uint8_t clock_ref = 0;
             bool valid = false;
+            uint64_t last_used_epoch = 0;
+        };
+        struct PendingPromo {
+            uint32_t layer = 0;
+            uint32_t eid = 0;
+            const uint8_t* src_gate = nullptr;
+            const uint8_t* src_up = nullptr;
+            const uint8_t* src_dn = nullptr;
         };
         Device* dev = nullptr;
         BufferPtr gate_buf;     // Optional [capacity, ff_dim, gate_row_bytes] when is_gated == true
@@ -445,6 +466,16 @@ private:
         std::vector<int32_t> slot_map;      // [num_layers * num_experts] -> slot idx or -1
         std::vector<uint32_t> hit_counts;   // [num_layers * num_experts] -> LFU heat counter (all tiers!)
         uint64_t total_evictions = 0;
+        std::atomic<uint64_t> epoch{1};
+        std::atomic<uint32_t> cold_prewarm_slots{0};
+
+        // Async background H2D promotion worker (uses Device::copy_to_device_bg on dedicated DMA stream!)
+        mutable std::shared_mutex mu;
+        std::mutex q_mu;
+        std::condition_variable q_cv;
+        std::deque<PendingPromo> promo_queue;
+        std::thread worker;
+        bool stop_worker = false;
 
         bool active() const noexcept {
             return dev != nullptr && capacity > 0 && up_buf && down_buf && (!is_gated || gate_buf);
@@ -453,10 +484,22 @@ private:
             const std::size_t key = static_cast<std::size_t>(layer) * num_experts + eid;
             const int32_t s = slot_map[key];
             if (s >= 0) {
-                slots[static_cast<std::size_t>(s)].clock_ref = 2u;
+                auto& m = slots[static_cast<std::size_t>(s)];
+                m.clock_ref = 2u;
+                m.last_used_epoch = epoch.load(std::memory_order_relaxed);
                 ++hit_counts[key];
             }
             return s;
+        }
+        void stop() {
+            if (!worker.joinable()) return;
+            {
+                std::lock_guard<std::mutex> lk(q_mu);
+                stop_worker = true;
+                promo_queue.clear();
+            }
+            q_cv.notify_all();
+            worker.join();
         }
     };
 
@@ -562,6 +605,11 @@ private:
         // Persistent HostPinned staging & GPU cache dispatch buffers for hybrid MXFP4 MoE
         BufferPtr moe_rl_pin, moe_lat_pin, moe_out_pin;
         BufferPtr moe_gpu_ids, moe_gpu_w, moe_gpu_slot_map, moe_host_part;
+        // Double-buffered PCIe 5.0 streaming GPU MXFP4 prefill tile buffers (2 x 16 experts)
+        BufferPtr moe_stream_up[2], moe_stream_dn[2];
+        BufferPtr moe_stream_pin_up[2], moe_stream_pin_dn[2];
+        BufferPtr moe_stream_ids[2], moe_stream_w[2];
+        BufferPtr moe_stream_pin_meta;
     };
     DeviceScratch& scratch_for(Device& dev) { return scratch_[&dev]; }
     static StatusOr<BufferPtr> ensure_scratch(Device& dev, BufferPtr& slot, std::size_t bytes);
@@ -584,6 +632,8 @@ private:
         auto it = gpu_exp_caches_.find(d);
         return (it != gpu_exp_caches_.end() && it->second.active()) ? &it->second : nullptr;
     }
+    GpuExpertCache gpu_exp_cache_{};
+    std::atomic<bool>* gen_cancel_ = nullptr;
     RamExpertCache ram_exp_cache_{};
     // Speculative next-MoE-layer NVMe lookahead prefetch table (hides cold NVMe majflt!)
     std::vector<int32_t> next_moe_layer_;
@@ -711,8 +761,89 @@ private:
 
     // Owned host storage for Regime 2 preloaded RAM tensors, Qwen4 PLE n-gram table, and Regime 3 NVMe mmaps.
     std::vector<MmapFile> host_mmaps_;
+    struct Qwen4MtpHead {
+        bool active = false;
+        Device* dev = nullptr;
+        WeightBuf enorm, hnorm;          // F32 [H], [HC*H]
+        WeightBuf eh_proj_e, eh_proj_h;  // Split Q4_0 [H, H] and [H, H] from blk.40.nextn.eh_proj
+        HcWeights hc_head;               // blk.40.nextn.hc_head_{norm,down,up}
+        HcWeights hc_attn, hc_ffn;       // blk.40.hc_{attn,ffn}_{norm,down_inject,up}
+        WeightBuf wq, wk, wv, wo;        // blk.40.attn_{q,k,v,output}
+        WeightBuf q_norm, k_norm;        // blk.40.attn_{q,k}_norm
+        WeightBuf moe_router;            // blk.40.ffn_gate_inp (F32)
+        WeightBuf shexp_gate, shexp_up, shexp_down, shexp_gate_inp;
+        WeightBuf gpu_gate_exps, gpu_up_exps, gpu_down_exps;  // Optional VRAM Q4_0 / Q2_K blk.40 experts (0 CPU sync!)
+        HostStackedExps host_gate_exps, host_up_exps, host_down_exps;
+        std::vector<std::unique_ptr<uint8_t[]>> ram_bufs;
+
+        // Dedicated 1-layer KV cache for MTP attention
+        BufferPtr kv_k, kv_v;
+        uint32_t kv_max_seq = 0;
+        KVDType kv_dtype = KVDType::I8;
+
+        // Optional 2-bit symmetric top-128 exact-reranked draft LM head (~72 MiB VRAM, 0.09 ms vs 0.60 ms!)
+        BufferPtr dhead_signs, dhead_scales;
+        uint32_t dhead_vocab = 0u;
+        bool dhead_1bit_ready = false;
+
+        // Multi-slot CUDA Graph state:
+        // slot 1 = M=K+1 verify, slot 2 = blk.40 draft Part 1 (pre-MoE + shexp), slot 3 = blk.40 draft Part 2 (post-MoE + 2-bit head)
+        uint32_t verify_graph_m = 0u;
+        int verify_graph_state = 0;
+        uint32_t suf_graph_m = 0u;
+        int suf_graph_state = 0;
+        int draft_graph_state = 0;
+        bool verify_has_batched_argmax = false;
+
+        // Persistent scratch buffers
+        BufferPtr h_carry;          // [HC*H] F32
+        BufferPtr last_trunk_h;     // [max_M, HC*H] F32
+        BufferPtr h_norm_b, e_raw_b, e_norm_b, e_proj_b, e_wide_b, res_hc_b;
+        BufferPtr verify_logits;    // [max_M, vocab] F32
+        BufferPtr verify_norm;      // [max_M, H] F32
+        BufferPtr rtr_pin, x_pin, out_pin, emb_pin;
+        BufferPtr shexp_out_b;      // [H] F32 persistent for draft CUDA Graph
+
+        // GDN + PLE rollback snapshots (allocated lazily on first MTP decode step)
+        std::vector<BufferPtr> gdn_snap_conv;
+        std::vector<BufferPtr> gdn_snap_ssm;
+        std::vector<BufferPtr> gdn_save_qkvz;
+        std::vector<BufferPtr> gdn_save_ba;
+        std::vector<BufferPtr> gdn_save_a;
+        PleState ple_snap_state;
+        BufferPtr ple_snap_conv_hist;
+        BufferPtr ple_save_pk;
+        BufferPtr ple_save_pv;
+        BufferPtr ple_save_h_in;
+        bool gdn_snaps_ready = false;
+    };
+
+    Status load_qwen4_mtp(const ModelArchive& archive, Device& dev, uint32_t max_seq_len, KVDType kv_dtype);
+    Status mtp_ensure_gdn_snaps(uint32_t max_m);
+    Status mtp_snapshot_gdn();
+    Status mtp_rollback_gdn(uint32_t accepted_tokens);
+    Status mtp_kv_prefill(const Buffer& h_wide, std::span<const int32_t> next_tokens, uint32_t mtp_pos_offset);
+    StatusOr<int32_t> mtp_draft_step(const Buffer& h_in, int32_t tok_id, uint32_t mtp_pos, Buffer& h_out);
+    StatusOr<std::vector<int32_t>> generate_suffix_spec(
+        std::span<const int32_t> prompt_tokens,
+        uint32_t max_new_tokens,
+        const SamplerConfig& sampler_cfg,
+        const std::function<void(int32_t)>& on_token);
+    StatusOr<std::vector<int32_t>> generate_qwen4_mtp(
+        std::span<const int32_t> prompt_tokens,
+        uint32_t max_new_tokens,
+        const SamplerConfig& sampler_cfg,
+        const std::function<void(int32_t)>& on_token);
+
+    Qwen4MtpHead qwen4_mtp_{};
+    uint32_t mtp_draft_k_ = 3u;
+    bool mtp_saving_gdn_inputs_ = false;
+    uint32_t mtp_saved_gdn_seq_ = 0u;
+
     std::vector<std::unique_ptr<uint8_t[]>> ram_full_bufs_;
     std::vector<std::shared_ptr<std::vector<uint8_t>>> ram_shared_bufs_;
+    std::vector<std::pair<Device*, void*>> pinned_ram_regs_;
+    bool ram_full_pinned_ = false;
     std::vector<uint8_t> ple_ram_buf_;
     PleTableView ple_table_{};
     PleState ple_state_{};

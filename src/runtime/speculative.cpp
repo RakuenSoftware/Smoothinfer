@@ -65,6 +65,8 @@ StatusOr<std::vector<int32_t>> SpeculativeDecoder::generate(
     }
 
     uint32_t pos = static_cast<uint32_t>(prompt_tokens.size());
+    bool has_pending_draft_sync = false;
+    int32_t pending_draft_tok = 0;
 
     // 2. Speculative draft -> parallel verify -> exact rollback loop.
     while (generated.size() < max_new_tokens && last_tok != eos_id) {
@@ -72,23 +74,39 @@ StatusOr<std::vector<int32_t>> SpeculativeDecoder::generate(
         const uint32_t k_steps = std::min(draft_k_, remaining);
 
         // Draft K candidate tokens autoregressively on draft_.
+        // When the previous round emitted a bonus token, fuse the draft KV catch-up token
+        // (at pos - 1) and the first new draft step (at pos) into ONE M=2 batch forward
+        // (eliminating an entire draft full-model weight read per bonus round!).
         std::vector<int32_t> draft_toks;
         draft_toks.reserve(k_steps);
         int32_t cur = last_tok;
         uint32_t dpos = pos;
-        for (uint32_t i = 0; i < k_steps; ++i) {
-            auto tok_or = draft_.forward_decode_greedy_fast(cur, dpos);
-            if (tok_or) {
-                cur = *tok_or;
-            } else {
-                int32_t one[1] = {cur};
-                auto dl = draft_.forward(one, dpos);
-                if (!dl) return dl.status();
-                cur = argmax_token(*dl);
-            }
+        uint32_t i_start = 0;
+        if (has_pending_draft_sync && k_steps > 0) {
+            int32_t pair[2] = {pending_draft_tok, cur};
+            auto pair_or = draft_.forward_greedy_batch(pair, pos - 1u);
+            if (!pair_or) return pair_or.status();
+            cur = (*pair_or)[1];
+            has_pending_draft_sync = false;
             ++dpos;
             draft_toks.push_back(cur);
-            if (cur == eos_id) break;
+            i_start = 1;
+        }
+        if (draft_toks.empty() || draft_toks.back() != eos_id) {
+            for (uint32_t i = i_start; i < k_steps; ++i) {
+                auto tok_or = draft_.forward_decode_greedy_fast(cur, dpos);
+                if (tok_or) {
+                    cur = *tok_or;
+                } else {
+                    int32_t one[1] = {cur};
+                    auto dl = draft_.forward(one, dpos);
+                    if (!dl) return dl.status();
+                    cur = argmax_token(*dl);
+                }
+                ++dpos;
+                draft_toks.push_back(cur);
+                if (cur == eos_id) break;
+            }
         }
         const uint32_t actual_k = static_cast<uint32_t>(draft_toks.size());
         stats_.draft_proposed += actual_k;
@@ -138,15 +156,10 @@ StatusOr<std::vector<int32_t>> SpeculativeDecoder::generate(
             if (on_token) on_token(bonus);
             last_tok = bonus;
 
-            // Advance draft KV by the final accepted draft token so both KV caches align at pos + actual_k + 1.
-            if (bonus != eos_id && generated.size() < max_new_tokens) {
-                auto sync_fast = draft_.forward_decode_greedy_fast(draft_toks.back(), pos + actual_k);
-                if (!sync_fast) {
-                    int32_t last_d[1] = {draft_toks.back()};
-                    auto sync_d = draft_.forward(last_d, pos + actual_k);
-                    if (!sync_d) return sync_d.status();
-                }
-            }
+            // Defer draft KV catch-up of draft_toks.back() (at pos + actual_k) so it fuses
+            // with the next round's first draft step into a single M=2 batch!
+            pending_draft_tok = draft_toks.back();
+            has_pending_draft_sync = true;
             pos = pos + actual_k + 1;
         }
     }

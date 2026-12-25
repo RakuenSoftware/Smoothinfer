@@ -1881,7 +1881,9 @@ public:
     }
 
     Status copy_to_device_bg(Buffer& dst, std::size_t dst_offset,
-                             const void* src, std::size_t bytes) override {
+                             const void* src, std::size_t bytes,
+                             bool src_is_pinned = false) override {
+        (void)src_is_pinned;
         if (dst_offset + bytes > dst.size_bytes()) return Status::invalid_argument("hip copy_to_device_bg OOB");
         if (bytes == 0) return Status::ok();
         if (!bg_copy_stream_ || bytes > kLargePinnedH2DBytes) {

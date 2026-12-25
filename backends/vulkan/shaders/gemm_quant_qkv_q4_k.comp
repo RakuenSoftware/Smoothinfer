@@ -1,0 +1,234 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Fused Wave32 Single-Pass Q+K+V Decode GEMV (M==1, Q_dim % 8 == 0, KV_dim % 8 == 0, K % 256 == 0):
+// - Supports both uniform Q4_K (V_IS_Q6K==0) and mixed Q4_K(Q,K) + Q6_K(V) (V_IS_Q6K==1, Qwen3-8B-Q4_K_M!).
+// - Eliminates 2 dispatches/layer (72/token on 8B!) and keeps all 12 CUs saturated across Q, K, and V.
+// - Because Q_dim and KV_dim are multiples of 8, every Wave32 (2 cols) stays 100% uniform inside Q, K, or V!
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint V_IS_Q6K = 0u;
+
+layout(set = 0, binding = 0) readonly buffer BufA  { vec4 A4[]; };
+layout(set = 0, binding = 1) readonly buffer BufWq { uvec4 Wq4[]; };
+layout(set = 0, binding = 2) readonly buffer BufWk { uvec4 Wk4[]; };
+layout(set = 0, binding = 3) readonly buffer BufWv { uint Wv[]; };
+layout(set = 0, binding = 4) writeonly buffer BufQ { float OutQ[]; };
+layout(set = 0, binding = 5) writeonly buffer BufK { float OutK[]; };
+layout(set = 0, binding = 6) writeonly buffer BufV { float OutV[]; };
+
+layout(push_constant) uniform Push {
+    uint Q_dim;
+    uint KV_dim;
+    uint K;
+} pc;
+
+void get_scale_min_k4_words(uint u, uint w0, uint w1, uint w2, out uint sc, out uint mn) {
+    if (u < 4u) {
+        sc = (w0 >> (u * 8u)) & 63u;
+        mn = (w1 >> (u * 8u)) & 63u;
+    } else {
+        uint j = u - 4u;
+        uint b8 = (w2 >> (j * 8u)) & 0xFFu;
+        uint b0 = (w0 >> (j * 8u)) & 0xFFu;
+        uint b4 = (w1 >> (j * 8u)) & 0xFFu;
+        sc = (b8 & 0x0Fu) | ((b0 >> 6u) << 4u);
+        mn = (b8 >> 4u)   | ((b4 >> 6u) << 4u);
+    }
+}
+
+float dot4_nib(vec4 xv, uint pk) {
+    return fma(xv.x, float(pk & 0x0Fu),
+           fma(xv.y, float((pk >>  8u) & 0x0Fu),
+           fma(xv.z, float((pk >> 16u) & 0x0Fu),
+               xv.w * float((pk >> 24u) & 0x0Fu))));
+}
+
+float dot_q6_4(vec4 xv, uint ql4, uint qh4, uint lo_sh, uint qh_sh) {
+    uint lo4 = (ql4 >> lo_sh) & 0x0F0F0F0Fu;
+    uint hi4 = ((qh4 >> qh_sh) & 0x03030303u) << 4u;
+    uint q6  = lo4 | hi4;
+    return fma(xv.x, float(int(q6 & 0xFFu) - 32),
+           fma(xv.y, float(int((q6 >>  8u) & 0xFFu) - 32),
+           fma(xv.z, float(int((q6 >> 16u) & 0xFFu) - 32),
+               xv.w * float(int((q6 >> 24u) & 0xFFu) - 32))));
+}
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint ly   = gl_LocalInvocationID.y;
+    uint gcol = (gl_WorkGroupID.x * 4u + ly) * 2u;
+    uint qk_dim = pc.Q_dim + pc.KV_dim;
+    uint total_dim = qk_dim + pc.KV_dim;
+    if (gcol >= total_dim) return;
+
+    uint n_units = pc.K >> 5u;
+    uint nb      = pc.K >> 8u;
+
+    float acc0 = 0.0;
+    float acc1 = 0.0;
+
+    if (gcol < pc.Q_dim) {
+        uint col0 = gcol;
+        uint row_v4 = nb * 9u;
+        uint base0 = col0 * row_v4;
+        uint base1 = base0 + row_v4;
+        for (uint unit = lane; unit < n_units; unit += 32u) {
+            uint blk = unit >> 3u;
+            uint u   = unit & 7u;
+            uint sh  = (u & 1u) * 4u;
+            uint b0  = base0 + blk * 9u;
+            uint b1  = base1 + blk * 9u;
+            uvec4 h0 = Wq4[b0]; uvec4 h1 = Wq4[b1];
+            vec2 dd0 = unpackHalf2x16(h0.x); vec2 dd1 = unpackHalf2x16(h1.x);
+            uint sc0, mn0, sc1, mn1;
+            get_scale_min_k4_words(u, h0.y, h0.z, h0.w, sc0, mn0);
+            get_scale_min_k4_words(u, h1.y, h1.z, h1.w, sc1, mn1);
+            uint q_off = 1u + (u >> 1u) * 2u;
+            uvec4 q0a = Wq4[b0 + q_off + 0u] >> sh; uvec4 q0b = Wq4[b0 + q_off + 1u] >> sh;
+            uvec4 q1a = Wq4[b1 + q_off + 0u] >> sh; uvec4 q1b = Wq4[b1 + q_off + 1u] >> sh;
+            uint a4b = unit << 3u;
+            vec4 x0 = A4[a4b + 0u], x1 = A4[a4b + 1u], x2 = A4[a4b + 2u], x3 = A4[a4b + 3u];
+            vec4 x4 = A4[a4b + 4u], x5 = A4[a4b + 5u], x6 = A4[a4b + 6u], x7 = A4[a4b + 7u];
+            vec4 xsum4 = (x0 + x1) + (x2 + x3) + (x4 + x5) + (x6 + x7);
+            float sa = (xsum4.x + xsum4.y) + (xsum4.z + xsum4.w);
+            float sq0 = dot4_nib(x0, q0a.x) + dot4_nib(x1, q0a.y) + dot4_nib(x2, q0a.z) + dot4_nib(x3, q0a.w)
+                      + dot4_nib(x4, q0b.x) + dot4_nib(x5, q0b.y) + dot4_nib(x6, q0b.z) + dot4_nib(x7, q0b.w);
+            float sq1 = dot4_nib(x0, q1a.x) + dot4_nib(x1, q1a.y) + dot4_nib(x2, q1a.z) + dot4_nib(x3, q1a.w)
+                      + dot4_nib(x4, q1b.x) + dot4_nib(x5, q1b.y) + dot4_nib(x6, q1b.z) + dot4_nib(x7, q1b.w);
+            acc0 = fma(dd0.x * float(sc0), sq0, fma(-dd0.y * float(mn0), sa, acc0));
+            acc1 = fma(dd1.x * float(sc1), sq1, fma(-dd1.y * float(mn1), sa, acc1));
+        }
+        float s0 = subgroupAdd(acc0);
+        float s1 = subgroupAdd(acc1);
+        if (lane == 0u) { OutQ[col0] = s0; OutQ[col0 + 1u] = s1; }
+    } else if (gcol < qk_dim) {
+        uint col0 = gcol - pc.Q_dim;
+        uint row_v4 = nb * 9u;
+        uint base0 = col0 * row_v4;
+        uint base1 = base0 + row_v4;
+        for (uint unit = lane; unit < n_units; unit += 32u) {
+            uint blk = unit >> 3u;
+            uint u   = unit & 7u;
+            uint sh  = (u & 1u) * 4u;
+            uint b0  = base0 + blk * 9u;
+            uint b1  = base1 + blk * 9u;
+            uvec4 h0 = Wk4[b0]; uvec4 h1 = Wk4[b1];
+            vec2 dd0 = unpackHalf2x16(h0.x); vec2 dd1 = unpackHalf2x16(h1.x);
+            uint sc0, mn0, sc1, mn1;
+            get_scale_min_k4_words(u, h0.y, h0.z, h0.w, sc0, mn0);
+            get_scale_min_k4_words(u, h1.y, h1.z, h1.w, sc1, mn1);
+            uint q_off = 1u + (u >> 1u) * 2u;
+            uvec4 q0a = Wk4[b0 + q_off + 0u] >> sh; uvec4 q0b = Wk4[b0 + q_off + 1u] >> sh;
+            uvec4 q1a = Wk4[b1 + q_off + 0u] >> sh; uvec4 q1b = Wk4[b1 + q_off + 1u] >> sh;
+            uint a4b = unit << 3u;
+            vec4 x0 = A4[a4b + 0u], x1 = A4[a4b + 1u], x2 = A4[a4b + 2u], x3 = A4[a4b + 3u];
+            vec4 x4 = A4[a4b + 4u], x5 = A4[a4b + 5u], x6 = A4[a4b + 6u], x7 = A4[a4b + 7u];
+            vec4 xsum4 = (x0 + x1) + (x2 + x3) + (x4 + x5) + (x6 + x7);
+            float sa = (xsum4.x + xsum4.y) + (xsum4.z + xsum4.w);
+            float sq0 = dot4_nib(x0, q0a.x) + dot4_nib(x1, q0a.y) + dot4_nib(x2, q0a.z) + dot4_nib(x3, q0a.w)
+                      + dot4_nib(x4, q0b.x) + dot4_nib(x5, q0b.y) + dot4_nib(x6, q0b.z) + dot4_nib(x7, q0b.w);
+            float sq1 = dot4_nib(x0, q1a.x) + dot4_nib(x1, q1a.y) + dot4_nib(x2, q1a.z) + dot4_nib(x3, q1a.w)
+                      + dot4_nib(x4, q1b.x) + dot4_nib(x5, q1b.y) + dot4_nib(x6, q1b.z) + dot4_nib(x7, q1b.w);
+            acc0 = fma(dd0.x * float(sc0), sq0, fma(-dd0.y * float(mn0), sa, acc0));
+            acc1 = fma(dd1.x * float(sc1), sq1, fma(-dd1.y * float(mn1), sa, acc1));
+        }
+        float s0 = subgroupAdd(acc0);
+        float s1 = subgroupAdd(acc1);
+        if (lane == 0u) { OutK[col0] = s0; OutK[col0 + 1u] = s1; }
+    } else {
+        uint col0 = gcol - qk_dim;
+        if (V_IS_Q6K == 0u) {
+            uint row_u32 = nb * 36u;
+            uint base0 = col0 * row_u32;
+            uint base1 = base0 + row_u32;
+            for (uint unit = lane; unit < n_units; unit += 32u) {
+                uint blk = unit >> 3u;
+                uint u   = unit & 7u;
+                uint sh  = (u & 1u) * 4u;
+                uint b0  = base0 + blk * 36u;
+                uint b1  = base1 + blk * 36u;
+                vec2 dd0 = unpackHalf2x16(Wv[b0]); vec2 dd1 = unpackHalf2x16(Wv[b1]);
+                uint sc0, mn0, sc1, mn1;
+                get_scale_min_k4_words(u, Wv[b0 + 1u], Wv[b0 + 2u], Wv[b0 + 3u], sc0, mn0);
+                get_scale_min_k4_words(u, Wv[b1 + 1u], Wv[b1 + 2u], Wv[b1 + 3u], sc1, mn1);
+                uint qw0 = b0 + 4u + (u >> 1u) * 8u;
+                uint qw1 = b1 + 4u + (u >> 1u) * 8u;
+                uint a4b = unit << 3u;
+                float sq0 = 0.0, sq1 = 0.0, sa = 0.0;
+                for (uint g = 0u; g < 8u; ++g) {
+                    vec4 xv = A4[a4b + g];
+                    sa += (xv.x + xv.y) + (xv.z + xv.w);
+                    sq0 += dot4_nib(xv, Wv[qw0 + g] >> sh);
+                    sq1 += dot4_nib(xv, Wv[qw1 + g] >> sh);
+                }
+                acc0 = fma(dd0.x * float(sc0), sq0, fma(-dd0.y * float(mn0), sa, acc0));
+                acc1 = fma(dd1.x * float(sc1), sq1, fma(-dd1.y * float(mn1), sa, acc1));
+            }
+        } else {
+            uint row_bytes = nb * 210u;
+            uint base0 = col0 * row_bytes;
+            uint base1 = base0 + row_bytes;
+            for (uint unit = lane; unit < n_units; unit += 32u) {
+                uint blk   = unit >> 3u;
+                uint u     = unit & 7u;
+                uint n     = u >> 2u;
+                uint t     = u & 3u;
+                uint lo_sh = (t >= 2u) ? 4u : 0u;
+                uint qh_sh = t * 2u;
+                uint ql_off = n * 64u + (t & 1u) * 32u;
+                uint qh_off = 128u + n * 32u;
+                uint sc_off = 192u + n * 8u + t * 2u;
+                uint bo0 = base0 + blk * 210u;
+                uint bo1 = base1 + blk * 210u;
+                bool u0 = (bo0 & 2u) != 0u;
+                bool u1 = (bo1 & 2u) != 0u;
+                uint dw0 = Wv[(bo0 + 208u) >> 2u];
+                uint dw1 = Wv[(bo1 + 208u) >> 2u];
+                float d_a = u0 ? unpackHalf2x16(dw0).y : unpackHalf2x16(dw0).x;
+                float d_b = u1 ? unpackHalf2x16(dw1).y : unpackHalf2x16(dw1).x;
+                uint sw0 = Wv[(bo0 + sc_off) >> 2u] >> (((bo0 + sc_off) & 2u) * 8u);
+                uint sw1 = Wv[(bo1 + sc_off) >> 2u] >> (((bo1 + sc_off) & 2u) * 8u);
+                float d0_a = d_a * float(bitfieldExtract(int(sw0), 0, 8));
+                float d1_a = d_a * float(bitfieldExtract(int(sw0), 8, 8));
+                float d0_b = d_b * float(bitfieldExtract(int(sw1), 0, 8));
+                float d1_b = d_b * float(bitfieldExtract(int(sw1), 8, 8));
+                uint ql0_wi = (bo0 + ql_off) >> 2u; uint qh0_wi = (bo0 + qh_off) >> 2u;
+                uint ql1_wi = (bo1 + ql_off) >> 2u; uint qh1_wi = (bo1 + qh_off) >> 2u;
+                uint ql0_c = Wv[ql0_wi]; uint qh0_c = Wv[qh0_wi];
+                uint ql1_c = Wv[ql1_wi]; uint qh1_c = Wv[qh1_wi];
+                uint a4b = unit << 3u;
+                float s0_a = 0.0, s1_a = 0.0, s0_b = 0.0, s1_b = 0.0;
+                for (uint w = 0u; w < 4u; ++w) {
+                    vec4 xv = A4[a4b + w];
+                    uint nql0 = Wv[ql0_wi + w + 1u]; uint nqh0 = Wv[qh0_wi + w + 1u];
+                    uint nql1 = Wv[ql1_wi + w + 1u]; uint nqh1 = Wv[qh1_wi + w + 1u];
+                    uint ql0 = u0 ? ((ql0_c >> 16u) | (nql0 << 16u)) : ql0_c;
+                    uint qh0 = u0 ? ((qh0_c >> 16u) | (nqh0 << 16u)) : qh0_c;
+                    uint ql1 = u1 ? ((ql1_c >> 16u) | (nql1 << 16u)) : ql1_c;
+                    uint qh1 = u1 ? ((qh1_c >> 16u) | (nqh1 << 16u)) : qh1_c;
+                    ql0_c = nql0; qh0_c = nqh0; ql1_c = nql1; qh1_c = nqh1;
+                    s0_a += dot_q6_4(xv, ql0, qh0, lo_sh, qh_sh);
+                    s0_b += dot_q6_4(xv, ql1, qh1, lo_sh, qh_sh);
+                }
+                for (uint w = 4u; w < 8u; ++w) {
+                    vec4 xv = A4[a4b + w];
+                    uint nql0 = Wv[ql0_wi + w + 1u]; uint nqh0 = Wv[qh0_wi + w + 1u];
+                    uint nql1 = Wv[ql1_wi + w + 1u]; uint nqh1 = Wv[qh1_wi + w + 1u];
+                    uint ql0 = u0 ? ((ql0_c >> 16u) | (nql0 << 16u)) : ql0_c;
+                    uint qh0 = u0 ? ((qh0_c >> 16u) | (nqh0 << 16u)) : qh0_c;
+                    uint ql1 = u1 ? ((ql1_c >> 16u) | (nql1 << 16u)) : ql1_c;
+                    uint qh1 = u1 ? ((qh1_c >> 16u) | (nqh1 << 16u)) : qh1_c;
+                    ql0_c = nql0; qh0_c = nqh0; ql1_c = nql1; qh1_c = nqh1;
+                    s1_a += dot_q6_4(xv, ql0, qh0, lo_sh, qh_sh);
+                    s1_b += dot_q6_4(xv, ql1, qh1, lo_sh, qh_sh);
+                }
+                acc0 = fma(s0_a, d0_a, fma(s1_a, d1_a, acc0));
+                acc1 = fma(s0_b, d0_b, fma(s1_b, d1_b, acc1));
+            }
+        }
+        float s0 = subgroupAdd(acc0);
+        float s1 = subgroupAdd(acc1);
+        if (lane == 0u) { OutV[col0] = s0; OutV[col0 + 1u] = s1; }
+    }
+}

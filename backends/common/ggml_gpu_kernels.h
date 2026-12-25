@@ -547,6 +547,75 @@ k_gemv_q6_k_m1(const RadGgmlQ8_1* __restrict__ q8_a, const uint8_t* __restrict__
     }
 }
 
+// Multi-token (2 <= MB <= 7) Warp-Coalesced Q6_K GEMV (1x weight read for MTP verify on Qwen4 ssm_out!)
+template <uint32_t MB>
+__global__ void __launch_bounds__(128)
+k_gemv_q6_k_mb(const RadGgmlQ8_1* __restrict__ q8_a, const uint8_t* __restrict__ B,
+               float* __restrict__ C, uint32_t N, uint32_t K, std::size_t row_bytes,
+               float alpha, float beta) {
+    const uint32_t tid   = threadIdx.x;
+    const uint32_t warp  = tid >> 5;
+    const uint32_t lane  = tid & 31u;
+    const uint32_t n_col = blockIdx.x * 4u + warp;
+    if (n_col >= N) return;
+
+    const uint32_t n      = lane >> 4;
+    const uint32_t is_hi  = (lane >> 3) & 1u;
+    const uint32_t g      = lane & 7u;
+    const uint32_t t0     = is_hi;
+    const uint32_t t1     = is_hi + 2u;
+    const uint32_t n_u    = K >> 5;
+    const uint32_t n_blks = K >> 8;
+    const uint8_t* w_row  = B + static_cast<std::size_t>(n_col) * row_bytes;
+
+    float acc[MB];
+    #pragma unroll
+    for (uint32_t m = 0u; m < MB; ++m) acc[m] = 0.0f;
+
+    for (uint32_t blk = 0; blk < n_blks; ++blk) {
+        const uint8_t* b = w_row + static_cast<std::size_t>(blk) * 210u;
+        const uint32_t ql_w = q6k_ld_u32_aligned2(b + (lane << 2));
+        const uint32_t qh_w = q6k_ld_u32_aligned2(b + 128 + (n << 5) + (g << 2));
+        const int8_t* sc    = reinterpret_cast<const int8_t*>(b + 192);
+        const float d       = rad_ggml_f16_to_f32(*reinterpret_cast<const uint16_t*>(b + 208));
+
+        const int32_t q6_0 = static_cast<int32_t>((ql_w & 0x0F0F0F0Fu) | (((qh_w >> (2u * t0)) & 0x03030303u) << 4));
+        const int32_t q6_1 = static_cast<int32_t>(((ql_w >> 4) & 0x0F0F0F0Fu) | (((qh_w >> (2u * t1)) & 0x03030303u) << 4));
+        const int s0 = static_cast<int>(sc[8u * n + 2u * t0 + (g >> 2)]);
+        const int s1 = static_cast<int>(sc[8u * n + 2u * t1 + (g >> 2)]);
+        const float ds0_neg = -32.0f * d * static_cast<float>(s0);
+        const float ds1_neg = -32.0f * d * static_cast<float>(s1);
+
+        #pragma unroll
+        for (uint32_t m = 0u; m < MB; ++m) {
+            const std::size_t mb_off = static_cast<std::size_t>(m) * n_u + blk * 8u + 4u * n;
+            const RadGgmlQ8_1& x0 = q8_a[mb_off + t0];
+            const RadGgmlQ8_1& x1 = q8_a[mb_off + t1];
+            const int32_t dp0 = rad_ggml_sdot4(q6_0, x0.q[g], 0);
+            const int32_t dp1 = rad_ggml_sdot4(q6_1, x1.q[g], 0);
+            acc[m] = fmaf(d * x0.d, static_cast<float>(s0 * dp0), acc[m]);
+            acc[m] = fmaf(d * x1.d, static_cast<float>(s1 * dp1), acc[m]);
+            if ((g & 3u) == 0u) {
+                const float xs0 = (g == 0u) ? x0.s0 : x0.s1;
+                const float xs1 = (g == 0u) ? x1.s0 : x1.s1;
+                acc[m] = fmaf(ds0_neg, xs0, acc[m]);
+                acc[m] = fmaf(ds1_neg, xs1, acc[m]);
+            }
+        }
+    }
+
+    #pragma unroll
+    for (uint32_t m = 0u; m < MB; ++m) {
+        const float sum = subwarp32_sum(acc[m]);
+        if (lane == 0u) {
+            const std::size_t idx = static_cast<std::size_t>(m) * N + n_col;
+            float val = alpha * sum;
+            if (beta != 0.0f) val += beta * C[idx];
+            C[idx] = val;
+        }
+    }
+}
+
 // ============================================================================
 // 1e. Warp-Coalesced High-Bandwidth Q8_0 Decode GEMV (M == 1)
 //     8 lanes cooperate on each 34-byte Q8_0 block (4 contiguous blocks/iter = 136B/warp),
@@ -1108,15 +1177,26 @@ k_gemv_q5_k_m1(const RadGgmlQ8_1* __restrict__ q8_a, const uint8_t* __restrict__
     float acc = 0.0f;
     for (uint32_t blk = 0; blk < n_blks; ++blk) {
         const uint8_t* b = w_row + static_cast<std::size_t>(blk) * 176u;
-        const float d    = rad_ggml_f16_to_f32(rad_ggml_ld_u16(b));
-        const float dmin = rad_ggml_f16_to_f32(rad_ggml_ld_u16(b + 2));
-        uint8_t sc0, mn0, sc1, mn1;
-        rad_ggml_k4_scale_min(static_cast<int>(u0), b + 4, &sc0, &mn0);
-        rad_ggml_k4_scale_min(static_cast<int>(u1), b + 4, &sc1, &mn1);
+        float d_sc0 = 0.0f, d_sc1 = 0.0f;
+        float dmin_v = 0.0f;
+        uint8_t mn0 = 0u, mn1 = 0u;
+        if (g == 0u) {
+            const uint32_t dm = __ldg(reinterpret_cast<const uint32_t*>(b));
+            const float d    = rad_ggml_f16_to_f32(static_cast<uint16_t>(dm & 0xFFFFu));
+            dmin_v           = rad_ggml_f16_to_f32(static_cast<uint16_t>(dm >> 16u));
+            uint8_t sc0, sc1;
+            rad_ggml_k4_scale_min(static_cast<int>(u0), b + 4, &sc0, &mn0);
+            rad_ggml_k4_scale_min(static_cast<int>(u1), b + 4, &sc1, &mn1);
+            d_sc0 = d * static_cast<float>(sc0);
+            d_sc1 = d * static_cast<float>(sc1);
+        }
+        const int src_l = static_cast<int>(pair << 3u);
+        d_sc0 = subwarp32_idx( d_sc0, src_l);
+        d_sc1 = subwarp32_idx( d_sc1, src_l);
 
         // b + 48 is 16-byte aligned (176 = 11 * 16), b + 16 is 16-byte aligned!
-        const uint32_t ql_w = *reinterpret_cast<const uint32_t*>(b + 48 + (lane << 2));
-        const uint32_t qh_w = *reinterpret_cast<const uint32_t*>(b + 16 + (g << 2));
+        const uint32_t ql_w = __ldg(reinterpret_cast<const uint32_t*>(b + 48 + (lane << 2)));
+        const uint32_t qh_w = __ldg(reinterpret_cast<const uint32_t*>(b + 16 + (g << 2)));
         const uint32_t hi0  = ((qh_w >> u0) & 0x01010101u) << 4;
         const uint32_t hi1  = ((qh_w >> u1) & 0x01010101u) << 4;
 
@@ -1125,11 +1205,11 @@ k_gemv_q5_k_m1(const RadGgmlQ8_1* __restrict__ q8_a, const uint8_t* __restrict__
         const int32_t dp0 = rad_ggml_sdot4(static_cast<int32_t>((ql_w & 0x0F0F0F0Fu) | hi0), x0.q[g], 0);
         const int32_t dp1 = rad_ggml_sdot4(static_cast<int32_t>(((ql_w >> 4) & 0x0F0F0F0Fu) | hi1), x1.q[g], 0);
 
-        acc = fmaf(d * static_cast<float>(sc0) * x0.d, static_cast<float>(dp0), acc);
-        acc = fmaf(d * static_cast<float>(sc1) * x1.d, static_cast<float>(dp1), acc);
+        acc = fmaf(d_sc0 * x0.d, static_cast<float>(dp0), acc);
+        acc = fmaf(d_sc1 * x1.d, static_cast<float>(dp1), acc);
         if (g == 0u) {
-            acc = fmaf(-dmin * static_cast<float>(mn0), x0.s0 + x0.s1, acc);
-            acc = fmaf(-dmin * static_cast<float>(mn1), x1.s0 + x1.s1, acc);
+            acc = fmaf(-dmin_v * static_cast<float>(mn0), x0.s0 + x0.s1, acc);
+            acc = fmaf(-dmin_v * static_cast<float>(mn1), x1.s0 + x1.s1, acc);
         }
     }
 
@@ -1138,6 +1218,179 @@ k_gemv_q5_k_m1(const RadGgmlQ8_1* __restrict__ q8_a, const uint8_t* __restrict__
         float val = alpha * sum;
         if (beta != 0.0f) val += beta * C[n_col];
         C[n_col] = val;
+    }
+}
+
+// Multi-token (2 <= M <= 8) Warp-Coalesced Q8_0 GEMV for Speculative Decoding Verify:
+// Reads every 34-byte Q8_0 weight block ONCE from DRAM and computes all MB tokens in registers (4x less DRAM traffic!).
+template <uint32_t MB>
+__global__ void __launch_bounds__(128)
+k_gemv_q8_0_mb(const RadGgmlQ8_1* __restrict__ q8_a, const uint8_t* __restrict__ B,
+               float* __restrict__ C, uint32_t N, uint32_t K, std::size_t row_bytes,
+               float alpha, float beta) {
+    const uint32_t tid   = threadIdx.x;
+    const uint32_t warp  = tid >> 5;
+    const uint32_t lane  = tid & 31u;
+    const uint32_t n_col = blockIdx.x * 4u + warp;
+    if (n_col >= N) return;
+
+    const uint32_t sub   = lane >> 3;
+    const uint32_t g     = lane & 7u;
+    const uint32_t n_u   = K >> 5;
+    const uint8_t* w_row = B + static_cast<std::size_t>(n_col) * row_bytes;
+
+    float acc[MB];
+    #pragma unroll
+    for (uint32_t m = 0u; m < MB; ++m) acc[m] = 0.0f;
+
+    for (uint32_t u = sub; u < n_u; u += 4u) {
+        const uint8_t* b = w_row + static_cast<std::size_t>(u) * 34u;
+        const float d = rad_ggml_f16_to_f32(rad_ggml_ld_u16(b));
+        const int32_t wp = static_cast<int32_t>(q6k_ld_u32_aligned2(b + 2u + (g << 2)));
+        #pragma unroll
+        for (uint32_t m = 0u; m < MB; ++m) {
+            const RadGgmlQ8_1& x = q8_a[static_cast<std::size_t>(m) * n_u + u];
+            const int32_t dp = rad_ggml_sdot4(wp, x.q[g], 0);
+            acc[m] = fmaf(d * x.d, static_cast<float>(dp), acc[m]);
+        }
+    }
+
+    #pragma unroll
+    for (uint32_t m = 0u; m < MB; ++m) {
+        const float sum = subwarp32_sum(acc[m]);
+        if (lane == 0u) {
+            const std::size_t idx = static_cast<std::size_t>(m) * N + n_col;
+            float val = alpha * sum;
+            if (beta != 0.0f) val += beta * C[idx];
+            C[idx] = val;
+        }
+    }
+}
+
+// Multi-token (2 <= M <= 8) Warp-Coalesced Q5_K GEMV for Speculative Decoding Verify (1x weight reads!)
+template <uint32_t MB>
+__global__ void __launch_bounds__(128)
+k_gemv_q5_k_mb(const RadGgmlQ8_1* __restrict__ q8_a, const uint8_t* __restrict__ B,
+               float* __restrict__ C, uint32_t N, uint32_t K, std::size_t row_bytes,
+               float alpha, float beta) {
+    const uint32_t tid   = threadIdx.x;
+    const uint32_t warp  = tid >> 5;
+    const uint32_t lane  = tid & 31u;
+    const uint32_t n_col = blockIdx.x * 4u + warp;
+    if (n_col >= N) return;
+
+    const uint32_t pair   = lane >> 3;
+    const uint32_t g      = lane & 7u;
+    const uint32_t u0     = pair << 1;
+    const uint32_t u1     = u0 + 1u;
+    const uint32_t n_u    = K >> 5;
+    const uint32_t n_blks = K >> 8;
+    const uint8_t* w_row  = B + static_cast<std::size_t>(n_col) * row_bytes;
+
+    float acc[MB];
+    #pragma unroll
+    for (uint32_t m = 0u; m < MB; ++m) acc[m] = 0.0f;
+
+    for (uint32_t blk = 0; blk < n_blks; ++blk) {
+        const uint8_t* b = w_row + static_cast<std::size_t>(blk) * 176u;
+        float d_sc0 = 0.0f, d_sc1 = 0.0f, n_mn0 = 0.0f, n_mn1 = 0.0f;
+        if (g == 0u) {
+            const uint32_t dm = __ldg(reinterpret_cast<const uint32_t*>(b));
+            const float d    = rad_ggml_f16_to_f32(static_cast<uint16_t>(dm & 0xFFFFu));
+            const float dmin = rad_ggml_f16_to_f32(static_cast<uint16_t>(dm >> 16u));
+            uint8_t sc0, mn0, sc1, mn1;
+            rad_ggml_k4_scale_min(static_cast<int>(u0), b + 4, &sc0, &mn0);
+            rad_ggml_k4_scale_min(static_cast<int>(u1), b + 4, &sc1, &mn1);
+            d_sc0 = d * static_cast<float>(sc0);
+            d_sc1 = d * static_cast<float>(sc1);
+            n_mn0 = -dmin * static_cast<float>(mn0);
+            n_mn1 = -dmin * static_cast<float>(mn1);
+        }
+        const int src_l = static_cast<int>(pair << 3u);
+        d_sc0 = subwarp32_idx( d_sc0, src_l);
+        d_sc1 = subwarp32_idx( d_sc1, src_l);
+
+        const uint32_t ql_w = __ldg(reinterpret_cast<const uint32_t*>(b + 48 + (lane << 2)));
+        const uint32_t qh_w = __ldg(reinterpret_cast<const uint32_t*>(b + 16 + (g << 2)));
+        const int32_t w0 = static_cast<int32_t>((ql_w & 0x0F0F0F0Fu) | (((qh_w >> u0) & 0x01010101u) << 4));
+        const int32_t w1 = static_cast<int32_t>(((ql_w >> 4) & 0x0F0F0F0Fu) | (((qh_w >> u1) & 0x01010101u) << 4));
+
+        #pragma unroll
+        for (uint32_t m = 0u; m < MB; ++m) {
+            const std::size_t mb_off = static_cast<std::size_t>(m) * n_u + blk * 8u;
+            const RadGgmlQ8_1& x0 = q8_a[mb_off + u0];
+            const RadGgmlQ8_1& x1 = q8_a[mb_off + u1];
+            const int32_t dp0 = rad_ggml_sdot4(w0, x0.q[g], 0);
+            const int32_t dp1 = rad_ggml_sdot4(w1, x1.q[g], 0);
+            acc[m] = fmaf(d_sc0 * x0.d, static_cast<float>(dp0), acc[m]);
+            acc[m] = fmaf(d_sc1 * x1.d, static_cast<float>(dp1), acc[m]);
+            if (g == 0u) {
+                acc[m] = fmaf(n_mn0, x0.s0 + x0.s1, acc[m]);
+                acc[m] = fmaf(n_mn1, x1.s0 + x1.s1, acc[m]);
+            }
+        }
+    }
+
+    #pragma unroll
+    for (uint32_t m = 0u; m < MB; ++m) {
+        const float sum = subwarp32_sum(acc[m]);
+        if (lane == 0u) {
+            const std::size_t idx = static_cast<std::size_t>(m) * N + n_col;
+            float val = alpha * sum;
+            if (beta != 0.0f) val += beta * C[idx];
+            C[idx] = val;
+        }
+    }
+}
+
+// Multi-token (1 <= M <= 8) Warp-Coalesced Q4_0 GEMV (fast Qwen4 blk.40 MTP eh_proj / attn / hc!)
+template <uint32_t MB>
+__global__ void __launch_bounds__(128)
+k_gemv_q4_0_mb(const RadGgmlQ8_1* __restrict__ q8_a, const uint8_t* __restrict__ B,
+               float* __restrict__ C, uint32_t N, uint32_t K, std::size_t row_bytes,
+               float alpha, float beta) {
+    const uint32_t tid   = threadIdx.x;
+    const uint32_t warp  = tid >> 5;
+    const uint32_t lane  = tid & 31u;
+    const uint32_t n_col = blockIdx.x * 4u + warp;
+    if (n_col >= N) return;
+
+    const uint32_t sub   = lane >> 2;  // 0..7 -> 8 consecutive Q4_0 blocks per iter
+    const uint32_t g     = lane & 3u;  // 0..3 -> 4 bytes = 4 low + 4 high nibbles inside 18-byte block
+    const uint32_t n_u   = K >> 5;
+    const uint8_t* w_row = B + static_cast<std::size_t>(n_col) * row_bytes;
+
+    float acc[MB];
+    #pragma unroll
+    for (uint32_t m = 0u; m < MB; ++m) acc[m] = 0.0f;
+
+    for (uint32_t u = sub; u < n_u; u += 8u) {
+        const uint8_t* b = w_row + static_cast<std::size_t>(u) * 18u;
+        const float d = rad_ggml_f16_to_f32(rad_ggml_ld_u16(b));
+        const uint32_t qs = q6k_ld_u32_aligned2(b + 2u + (g << 2));
+        const int32_t qlo = static_cast<int32_t>(qs & 0x0F0F0F0Fu);
+        const int32_t qhi = static_cast<int32_t>((qs >> 4) & 0x0F0F0F0Fu);
+        #pragma unroll
+        for (uint32_t m = 0u; m < MB; ++m) {
+            const RadGgmlQ8_1& x = q8_a[static_cast<std::size_t>(m) * n_u + u];
+            int32_t dp = rad_ggml_sdot4(qlo, x.q[g], 0);
+            dp = rad_ggml_sdot4(qhi, x.q[g + 4u], dp);
+            acc[m] = fmaf(d * x.d, static_cast<float>(dp), acc[m]);
+            if (g == 0u) {
+                acc[m] = fmaf(-8.0f * d, x.s0 + x.s1, acc[m]);
+            }
+        }
+    }
+
+    #pragma unroll
+    for (uint32_t m = 0u; m < MB; ++m) {
+        const float sum = subwarp32_sum(acc[m]);
+        if (lane == 0u) {
+            const std::size_t idx = static_cast<std::size_t>(m) * N + n_col;
+            float val = alpha * sum;
+            if (beta != 0.0f) val += beta * C[idx];
+            C[idx] = val;
+        }
     }
 }
 
@@ -5699,7 +5952,7 @@ inline bool launch_ggml_gemm(DType dt, StreamT stream, GpuMmaKind mma_kind,
     // Fast specialized Blackwell Tensor Core prefill for Q8_0 (K%64==0, M>=8):
     // Prefer native sm_80+ INT8 MMA (m16n8k32.s32.s8.s8.s32: 0 weight dequant, 2x TOPS!),
     // with FP16 WMMA fallback for sm_75 or when q8_scratch is unavailable.
-    if (rad_ty == RAD_GG_Q8_0 && mma_kind == GpuMmaKind::CudaWmma && M >= 8u && (K & 63u) == 0u) {
+    if (rad_ty == RAD_GG_Q8_0 && mma_kind == GpuMmaKind::CudaWmma && M >= 13u && (K & 63u) == 0u) {
         if (use_int8_mma && q8_scratch != nullptr) {
             const uint32_t total_slabs = M * (K >> 5);
             k_quantize_q8_1<<<(total_slabs + 3u) / 4u, 128u, 0, stream>>>(A, q8_scratch, total_slabs);
@@ -5758,7 +6011,7 @@ inline bool launch_ggml_gemm(DType dt, StreamT stream, GpuMmaKind mma_kind,
         }
     }
     if (rad_ty == RAD_GG_Q5_K && (K & 255u) == 0u) {
-        if (M >= 8u && mma_kind == GpuMmaKind::CudaWmma) {
+        if (M >= 13u && mma_kind == GpuMmaKind::CudaWmma) {
             k_q5k_cuda_wmma_prefill<<<mma64_grd, 256u, 0, stream>>>(A, B, C, M, N, K, rb, alpha, beta);
             return true;
         }
@@ -5766,15 +6019,60 @@ inline bool launch_ggml_gemm(DType dt, StreamT stream, GpuMmaKind mma_kind,
             k_gemv_q5_k_m1<<<preq_grd, 128u, 0, stream>>>(q8_scratch, B, C, N, K, rb, alpha, beta);
             return true;
         }
+        if (use_preq && M >= 2u && M <= 12u) {
+            switch (M) {
+                case 2u:  k_gemv_q5_k_mb<2u><<<preq_grd, 128u, 0, stream>>>(q8_scratch, B, C, N, K, rb, alpha, beta); return true;
+                case 3u:  k_gemv_q5_k_mb<3u><<<preq_grd, 128u, 0, stream>>>(q8_scratch, B, C, N, K, rb, alpha, beta); return true;
+                case 4u:  k_gemv_q5_k_mb<4u><<<preq_grd, 128u, 0, stream>>>(q8_scratch, B, C, N, K, rb, alpha, beta); return true;
+                case 5u:  k_gemv_q5_k_mb<5u><<<preq_grd, 128u, 0, stream>>>(q8_scratch, B, C, N, K, rb, alpha, beta); return true;
+                case 6u:  k_gemv_q5_k_mb<6u><<<preq_grd, 128u, 0, stream>>>(q8_scratch, B, C, N, K, rb, alpha, beta); return true;
+                case 7u:  k_gemv_q5_k_mb<7u><<<preq_grd, 128u, 0, stream>>>(q8_scratch, B, C, N, K, rb, alpha, beta); return true;
+                case 8u:  k_gemv_q5_k_mb<8u><<<preq_grd, 128u, 0, stream>>>(q8_scratch, B, C, N, K, rb, alpha, beta); return true;
+                case 9u:  k_gemv_q5_k_mb<9u><<<preq_grd, 128u, 0, stream>>>(q8_scratch, B, C, N, K, rb, alpha, beta); return true;
+                case 10u: k_gemv_q5_k_mb<10u><<<preq_grd, 128u, 0, stream>>>(q8_scratch, B, C, N, K, rb, alpha, beta); return true;
+                case 11u: k_gemv_q5_k_mb<11u><<<preq_grd, 128u, 0, stream>>>(q8_scratch, B, C, N, K, rb, alpha, beta); return true;
+                case 12u: k_gemv_q5_k_mb<12u><<<preq_grd, 128u, 0, stream>>>(q8_scratch, B, C, N, K, rb, alpha, beta); return true;
+                default: break;
+            }
+        }
     }
     if (rad_ty == RAD_GG_Q6_K && (K & 255u) == 0u && use_preq) {
         if (M == 1u) {
             k_gemv_q6_k_m1<<<preq_grd, 128u, 0, stream>>>(q8_scratch, B, C, N, K, rb, alpha, beta);
             return true;
         }
-        if (M <= 8u) {
-            k_gemv_q6_k_msmall<<<preq_grd, 128u, 0, stream>>>(q8_scratch, B, C, M, N, K, rb, alpha, beta);
-            return true;
+        if (M >= 2u && M <= 12u) {
+            switch (M) {
+                case 2u:  k_gemv_q6_k_mb<2u><<<preq_grd, 128u, 0, stream>>>(q8_scratch, B, C, N, K, rb, alpha, beta); return true;
+                case 3u:  k_gemv_q6_k_mb<3u><<<preq_grd, 128u, 0, stream>>>(q8_scratch, B, C, N, K, rb, alpha, beta); return true;
+                case 4u:  k_gemv_q6_k_mb<4u><<<preq_grd, 128u, 0, stream>>>(q8_scratch, B, C, N, K, rb, alpha, beta); return true;
+                case 5u:  k_gemv_q6_k_mb<5u><<<preq_grd, 128u, 0, stream>>>(q8_scratch, B, C, N, K, rb, alpha, beta); return true;
+                case 6u:  k_gemv_q6_k_mb<6u><<<preq_grd, 128u, 0, stream>>>(q8_scratch, B, C, N, K, rb, alpha, beta); return true;
+                case 7u:  k_gemv_q6_k_mb<7u><<<preq_grd, 128u, 0, stream>>>(q8_scratch, B, C, N, K, rb, alpha, beta); return true;
+                case 8u:  k_gemv_q6_k_mb<8u><<<preq_grd, 128u, 0, stream>>>(q8_scratch, B, C, N, K, rb, alpha, beta); return true;
+                case 9u:  k_gemv_q6_k_mb<9u><<<preq_grd, 128u, 0, stream>>>(q8_scratch, B, C, N, K, rb, alpha, beta); return true;
+                case 10u: k_gemv_q6_k_mb<10u><<<preq_grd, 128u, 0, stream>>>(q8_scratch, B, C, N, K, rb, alpha, beta); return true;
+                case 11u: k_gemv_q6_k_mb<11u><<<preq_grd, 128u, 0, stream>>>(q8_scratch, B, C, N, K, rb, alpha, beta); return true;
+                case 12u: k_gemv_q6_k_mb<12u><<<preq_grd, 128u, 0, stream>>>(q8_scratch, B, C, N, K, rb, alpha, beta); return true;
+                default: break;
+            }
+        }
+    }
+    if (rad_ty == RAD_GG_Q4_0 && (K & 31u) == 0u && use_preq && M >= 1u && M <= 12u) {
+        switch (M) {
+            case 1u:  k_gemv_q4_0_mb<1u><<<preq_grd, 128u, 0, stream>>>(q8_scratch, B, C, N, K, rb, alpha, beta); return true;
+            case 2u:  k_gemv_q4_0_mb<2u><<<preq_grd, 128u, 0, stream>>>(q8_scratch, B, C, N, K, rb, alpha, beta); return true;
+            case 3u:  k_gemv_q4_0_mb<3u><<<preq_grd, 128u, 0, stream>>>(q8_scratch, B, C, N, K, rb, alpha, beta); return true;
+            case 4u:  k_gemv_q4_0_mb<4u><<<preq_grd, 128u, 0, stream>>>(q8_scratch, B, C, N, K, rb, alpha, beta); return true;
+            case 5u:  k_gemv_q4_0_mb<5u><<<preq_grd, 128u, 0, stream>>>(q8_scratch, B, C, N, K, rb, alpha, beta); return true;
+            case 6u:  k_gemv_q4_0_mb<6u><<<preq_grd, 128u, 0, stream>>>(q8_scratch, B, C, N, K, rb, alpha, beta); return true;
+            case 7u:  k_gemv_q4_0_mb<7u><<<preq_grd, 128u, 0, stream>>>(q8_scratch, B, C, N, K, rb, alpha, beta); return true;
+            case 8u:  k_gemv_q4_0_mb<8u><<<preq_grd, 128u, 0, stream>>>(q8_scratch, B, C, N, K, rb, alpha, beta); return true;
+            case 9u:  k_gemv_q4_0_mb<9u><<<preq_grd, 128u, 0, stream>>>(q8_scratch, B, C, N, K, rb, alpha, beta); return true;
+            case 10u: k_gemv_q4_0_mb<10u><<<preq_grd, 128u, 0, stream>>>(q8_scratch, B, C, N, K, rb, alpha, beta); return true;
+            case 11u: k_gemv_q4_0_mb<11u><<<preq_grd, 128u, 0, stream>>>(q8_scratch, B, C, N, K, rb, alpha, beta); return true;
+            case 12u: k_gemv_q4_0_mb<12u><<<preq_grd, 128u, 0, stream>>>(q8_scratch, B, C, N, K, rb, alpha, beta); return true;
+            default: break;
         }
     }
     if (rad_ty == RAD_GG_Q8_0 && (K & 31u) == 0u && use_preq) {
@@ -5792,7 +6090,7 @@ inline bool launch_ggml_gemm(DType dt, StreamT stream, GpuMmaKind mma_kind,
             }
             return true;
         }
-        if (M <= 8u) {
+        if (M >= 2u && M <= 12u) {
 #if defined(__HIPCC__)
             if (M >= 2u && M <= 6u) {
                 auto launch_q8_fast = [&]<uint32_t MF>() {
@@ -5815,8 +6113,21 @@ inline bool launch_ggml_gemm(DType dt, StreamT stream, GpuMmaKind mma_kind,
                 if (M == 6u) { launch_q8_fast.template operator()<6u>(); return true; }
             }
 #endif
-            k_gemv_q8_0_msmall<<<preq_grd, 128u, 0, stream>>>(q8_scratch, B, C, M, N, K, rb, alpha, beta);
-            return true;
+
+            switch (M) {
+                case 2u:  k_gemv_q8_0_mb<2u><<<preq_grd, 128u, 0, stream>>>(q8_scratch, B, C, N, K, rb, alpha, beta); return true;
+                case 3u:  k_gemv_q8_0_mb<3u><<<preq_grd, 128u, 0, stream>>>(q8_scratch, B, C, N, K, rb, alpha, beta); return true;
+                case 4u:  k_gemv_q8_0_mb<4u><<<preq_grd, 128u, 0, stream>>>(q8_scratch, B, C, N, K, rb, alpha, beta); return true;
+                case 5u:  k_gemv_q8_0_mb<5u><<<preq_grd, 128u, 0, stream>>>(q8_scratch, B, C, N, K, rb, alpha, beta); return true;
+                case 6u:  k_gemv_q8_0_mb<6u><<<preq_grd, 128u, 0, stream>>>(q8_scratch, B, C, N, K, rb, alpha, beta); return true;
+                case 7u:  k_gemv_q8_0_mb<7u><<<preq_grd, 128u, 0, stream>>>(q8_scratch, B, C, N, K, rb, alpha, beta); return true;
+                case 8u:  k_gemv_q8_0_mb<8u><<<preq_grd, 128u, 0, stream>>>(q8_scratch, B, C, N, K, rb, alpha, beta); return true;
+                case 9u:  k_gemv_q8_0_mb<9u><<<preq_grd, 128u, 0, stream>>>(q8_scratch, B, C, N, K, rb, alpha, beta); return true;
+                case 10u: k_gemv_q8_0_mb<10u><<<preq_grd, 128u, 0, stream>>>(q8_scratch, B, C, N, K, rb, alpha, beta); return true;
+                case 11u: k_gemv_q8_0_mb<11u><<<preq_grd, 128u, 0, stream>>>(q8_scratch, B, C, N, K, rb, alpha, beta); return true;
+                case 12u: k_gemv_q8_0_mb<12u><<<preq_grd, 128u, 0, stream>>>(q8_scratch, B, C, N, K, rb, alpha, beta); return true;
+                default: break;
+            }
         }
     }
 

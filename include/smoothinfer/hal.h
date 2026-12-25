@@ -325,6 +325,8 @@ struct MoeFusedParams {
     bool skip_neg_slots = false;
     // When true, MXFP4 VRAM experts use 2-plane split layout ([N*(K/2) E2M1] + [N*(K/32) E8M0]) for uint4 loads!
     bool split_mxfp4 = false;
+    // When true, accumulate into `out` without zeroing it first (used by streamed multi-tile GPU MoE prefill).
+    bool accumulate_out = false;
 };
 
 // Zero-Sync GPU-Driven CPU Tail Mailbox Slot (allocated in GPU-mapped HostPinned memory on rank 0).
@@ -365,18 +367,50 @@ public:
         return copy_to_device(dst, dst_offset, src, bytes);
     }
 
-    // Optional background H2D copy on an independent non-blocking DMA stream (thread-safe vs default_stream compute).
-    virtual Status copy_to_device_bg(Buffer& dst, std::size_t dst_offset,
-                                     const void* src, std::size_t bytes) {
-        return copy_to_device_async(default_stream(), dst, dst_offset, src, bytes);
-    }
     virtual Status sync_bg_copies_on_default() { return Status::ok(); }
     virtual Status copy_from_device(void* dst, const Buffer& src, std::size_t src_offset,
                                     std::size_t bytes) = 0;
+    // Optional asynchronous D2H copy into pinned host memory on `stream` (caller synchronizes stream).
     virtual Status copy_from_device_async(Stream& stream, void* dst, const Buffer& src,
                                           std::size_t src_offset, std::size_t bytes) {
         (void)stream;
         return copy_from_device(dst, src, src_offset, bytes);
+    }
+
+    // Optional host memory pinning for zero-copy 55 GB/s PCIe 5.0 DMA (e.g. Regime 2 preloaded MoE weights).
+    virtual bool register_host_memory(void* ptr, std::size_t bytes) {
+        (void)ptr; (void)bytes;
+        return false;
+    }
+    virtual void unregister_host_memory(void* ptr) {
+        (void)ptr;
+    }
+
+    // Optional async background H2D copy with hardware event handoff to compute stream (zero CPU sync!).
+    virtual Status copy_to_device_bg_async(Buffer& dst, std::size_t dst_offset,
+                                           const void* src, std::size_t bytes,
+                                           uint32_t event_slot, bool src_is_pinned = false) {
+        (void)event_slot;
+        return copy_to_device_bg(dst, dst_offset, src, bytes, src_is_pinned);
+    }
+    virtual Status wait_bg_copy_on_stream(Stream& stream, uint32_t event_slot) {
+        (void)stream; (void)event_slot;
+        return Status::ok();
+    }
+    virtual Status record_compute_event(Stream& stream, uint32_t event_slot) {
+        (void)stream; (void)event_slot;
+        return Status::ok();
+    }
+    virtual Status wait_compute_event_on_bg(uint32_t event_slot) {
+        (void)event_slot;
+        return Status::ok();
+    }
+    // Returns only after the H2D DMA completes on the background stream so the caller can safely publish the slot.
+    virtual Status copy_to_device_bg(Buffer& dst, std::size_t dst_offset,
+                                     const void* src, std::size_t bytes,
+                                     bool src_is_pinned = false) {
+        (void)src_is_pinned;
+        return copy_to_device(dst, dst_offset, src, bytes);
     }
 
     // Optional asynchronous device-to-device copy on the same Device (recorded on stream).
@@ -718,7 +752,7 @@ public:
         return Status::unimplemented(info().id + ": op_relu_clamp_sqr not implemented");
     }
 
-    // Optional multi-slot CUDA/HIP Graph capture & replay (slot 0 = trunk, slots 1..3 = MTP draft).
+    // Optional multi-slot CUDA/HIP Graph capture & replay (slot 0 = trunk/decode, slots 1..3 = MTP draft/verify).
     virtual bool supports_decode_graph() const noexcept { return false; }
     virtual Status begin_decode_graph_capture(uint32_t pos_offset, uint32_t slot = 0u) {
         (void)pos_offset; (void)slot;
@@ -733,6 +767,7 @@ public:
         return Status::unimplemented(info().id + ": decode graph launch not supported");
     }
     virtual void invalidate_decode_graph(uint32_t slot = 0xFFFFFFFFu) noexcept { (void)slot; }
+    virtual void trim_prefill_scratch() noexcept {}
 
     // Optional on-device F32 argmax (returns winning index via 4-byte D2H instead of 1MB logits copy!).
     virtual StatusOr<int32_t> op_argmax(Stream& stream, const Buffer& x, uint32_t count) {
@@ -813,6 +848,41 @@ public:
         (void)stream; (void)a; (void)b_u4g64; (void)b_full; (void)full_dtype; (void)logits_scratch;
         (void)N; (void)K;
         return Status::unimplemented(info().id + ": op_gemv_u4g64_rerank_argmax_launch not implemented");
+    }
+    virtual StatusOr<int32_t> op_argmax_offset(Stream& stream, const Buffer& x,
+                                               std::size_t elem_offset, uint32_t count) {
+        if (elem_offset == 0u) return op_argmax(stream, x, count);
+        (void)stream; (void)x; (void)count;
+        return Status::unimplemented(info().id + ": op_argmax_offset not implemented");
+    }
+    virtual Status read_argmax_results(Stream& stream, int32_t* dst, uint32_t rows) {
+        (void)stream; (void)dst; (void)rows;
+        return Status::unimplemented(info().id + ": read_argmax_results not implemented");
+    }
+
+    // Optional 2-bit symmetric + top-128 exact-reranked MTP draft LM head (~72 MiB VRAM, 0.09 ms vs 0.60 ms!).
+    virtual Status op_build_draft_head_1bit(Stream& stream, const Buffer& lm_head_w, DType w_dtype,
+                                            uint32_t vocab, uint32_t K,
+                                            Buffer& out_signs, Buffer& out_scales) {
+        (void)stream; (void)lm_head_w; (void)w_dtype; (void)vocab; (void)K;
+        (void)out_signs; (void)out_scales;
+        return Status::unimplemented(info().id + ": op_build_draft_head_1bit not implemented");
+    }
+    virtual Status op_draft_head_1bit_argmax_launch(Stream& stream, const Buffer& x,
+                                                    const Buffer& signs, const Buffer& scales,
+                                                    const Buffer& lm_head_w, DType w_dtype,
+                                                    uint32_t vocab, uint32_t K) {
+        (void)stream; (void)x; (void)signs; (void)scales; (void)lm_head_w; (void)w_dtype;
+        (void)vocab; (void)K;
+        return Status::unimplemented(info().id + ": op_draft_head_1bit_argmax_launch not implemented");
+    }
+    virtual StatusOr<int32_t> op_draft_head_1bit_argmax(Stream& stream, const Buffer& x,
+                                                        const Buffer& signs, const Buffer& scales,
+                                                        const Buffer& lm_head_w, DType w_dtype,
+                                                        uint32_t vocab, uint32_t K) {
+        (void)stream; (void)x; (void)signs; (void)scales; (void)lm_head_w; (void)w_dtype;
+        (void)vocab; (void)K;
+        return Status::unimplemented(info().id + ": op_draft_head_1bit_argmax not implemented");
     }
 };
 

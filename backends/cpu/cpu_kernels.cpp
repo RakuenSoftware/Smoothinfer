@@ -898,27 +898,21 @@ void f32_to_bf16_pairs_avx512(const float* src, uint32_t* dst_pairs, uint32_t n)
 }
 
 __attribute__((target("avx512f,avx512bw,avx512vl,avx512bf16")))
-void pack_panel_48_bf16_avx512(const float* src, uint32_t ld, uint32_t kc, uint32_t* dst_pairs) noexcept {
+void pack_subpanel_16_bf16_avx512(const float* src16, uint32_t ld, uint32_t kc,
+                                  uint32_t c0, uint32_t* dst_pairs) noexcept {
     constexpr uint32_t NR = 48;
     const uint32_t kp_total = kc >> 1;
-    alignas(64) uint32_t row_pairs[NR * 16];
     for (uint32_t kp = 0; kp < kp_total; kp += 16) {
-        for (uint32_t c = 0; c < NR; ++c) {
-            const float* sp = src + static_cast<std::size_t>(c) * ld + (kp << 1);
+        __m512i r[16];
+        for (int i = 0; i < 16; ++i) {
+            const float* sp = src16 + static_cast<std::size_t>(i) * ld + (kp << 1);
             const __m512 lo = _mm512_loadu_ps(sp);
             const __m512 hi = _mm512_loadu_ps(sp + 16);
-            const __m512bh bh = _mm512_cvtne2ps_pbh(hi, lo);
-            _mm512_storeu_si512(row_pairs + c * 16, reinterpret_cast<__m512i>(bh));
+            r[i] = reinterpret_cast<__m512i>(_mm512_cvtne2ps_pbh(hi, lo));
         }
-        for (uint32_t c0 = 0; c0 < NR; c0 += 16) {
-            __m512i r[16];
-            for (int i = 0; i < 16; ++i) {
-                r[i] = _mm512_loadu_si512(row_pairs + (c0 + i) * 16);
-            }
-            tr16_avx512(r);
-            for (int j = 0; j < 16; ++j) {
-                _mm512_storeu_si512(dst_pairs + (kp + j) * NR + c0, r[j]);
-            }
+        tr16_avx512(r);
+        for (int j = 0; j < 16; ++j) {
+            _mm512_storeu_si512(dst_pairs + (kp + j) * NR + c0, r[j]);
         }
     }
 }
@@ -1127,13 +1121,14 @@ void gemm_quant_f32(ThreadPool& pool, const CpuFeatures& features,
             thread_local std::vector<float> packed_f32;
             thread_local std::vector<uint32_t> packed_bf16;
             thread_local std::vector<float> c_tile;
-            const std::size_t need_tmp = static_cast<std::size_t>(NR) * kc_base;
+            const std::size_t need_tmp = static_cast<std::size_t>(use_bf16 ? 16u : NR) * kc_base;
             if (tmp_rows.size() < need_tmp) tmp_rows.resize(need_tmp);
             if (use_bf16) {
                 const std::size_t need_pb = static_cast<std::size_t>(kc_base >> 1) * NR;
                 if (packed_bf16.size() < need_pb) packed_bf16.resize(need_pb);
             } else {
-                if (packed_f32.size() < need_tmp) packed_f32.resize(need_tmp);
+                const std::size_t need_pf = static_cast<std::size_t>(NR) * kc_base;
+                if (packed_f32.size() < need_pf) packed_f32.resize(need_pf);
             }
             const std::size_t need_ct = static_cast<std::size_t>(p.M) * NR;
             if (c_tile.size() < need_ct) c_tile.resize(need_ct);
@@ -1146,22 +1141,35 @@ void gemm_quant_f32(ThreadPool& pool, const CpuFeatures& features,
                 for (uint32_t k0 = 0; k0 < p.K; k0 += kc_base) {
                     const uint32_t kc = std::min<uint32_t>(kc_base, p.K - k0);
                     const std::size_t byte_off = (k0 / blk_el) * blk_sz;
-                    for (uint32_t cc = 0; cc < cols; ++cc) {
-                        dequantize_row(p.b_dtype,
-                                       b_bytes + (n0 + cc) * row_bytes + byte_off,
-                                       tmp_rows.data() + static_cast<std::size_t>(cc) * kc,
-                                       kc);
-                    }
-                    for (uint32_t cc = cols; cc < NR; ++cc) {
-                        std::fill_n(tmp_rows.data() + static_cast<std::size_t>(cc) * kc, kc, 0.0f);
-                    }
                     if (use_bf16 && (kc % 32u == 0u)) {
-                        pack_panel_48_bf16_avx512(tmp_rows.data(), kc, kc, packed_bf16.data());
+                        // Dequantize & pack 16 rows at a time in a 16 KB L1D-hot buffer (no 96 KB tmp_rows spill!)
+                        for (uint32_t c0 = 0; c0 < NR; c0 += 16) {
+                            const uint32_t sub_cols = (c0 < cols) ? std::min<uint32_t>(16u, cols - c0) : 0u;
+                            for (uint32_t i = 0; i < sub_cols; ++i) {
+                                dequantize_row(p.b_dtype,
+                                               b_bytes + (n0 + c0 + i) * row_bytes + byte_off,
+                                               tmp_rows.data() + static_cast<std::size_t>(i) * kc,
+                                               kc);
+                            }
+                            for (uint32_t i = sub_cols; i < 16u; ++i) {
+                                std::fill_n(tmp_rows.data() + static_cast<std::size_t>(i) * kc, kc, 0.0f);
+                            }
+                            pack_subpanel_16_bf16_avx512(tmp_rows.data(), kc, kc, c0, packed_bf16.data());
+                        }
                         run_panel_48_bf16_avx512(a_bf16_ptr + (k0 >> 1), p.M, k_pairs,
                                                  packed_bf16.data(), kc >> 1, c_tile.data());
                     } else {
-                        if (packed_f32.size() < static_cast<std::size_t>(kc) * NR) {
-                            packed_f32.resize(static_cast<std::size_t>(kc) * NR);
+                        const std::size_t need_full = static_cast<std::size_t>(NR) * kc;
+                        if (tmp_rows.size() < need_full) tmp_rows.resize(need_full);
+                        if (packed_f32.size() < need_full) packed_f32.resize(need_full);
+                        for (uint32_t cc = 0; cc < cols; ++cc) {
+                            dequantize_row(p.b_dtype,
+                                           b_bytes + (n0 + cc) * row_bytes + byte_off,
+                                           tmp_rows.data() + static_cast<std::size_t>(cc) * kc,
+                                           kc);
+                        }
+                        for (uint32_t cc = cols; cc < NR; ++cc) {
+                            std::fill_n(tmp_rows.data() + static_cast<std::size_t>(cc) * kc, kc, 0.0f);
                         }
                         pack_panel_48_avx512(tmp_rows.data(), kc, kc, packed_f32.data());
                         run_panel_48_avx512(a + k0, p.M, p.K, packed_f32.data(), kc, c_tile.data());

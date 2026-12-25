@@ -105,6 +105,12 @@ bool vec_dot_q8_1_quant_x4_vnni(DType b_dt, const BlockQ8_1* a_q8,
 // High-bandwidth Q8_1 activation x GGML MXFP4 weight dot product (AVX-512 VNNI / AVX-VNNI / AVX2 / scalar).
 float vec_dot_mxfp4_q8_1(const BlockQ8_1* a_q8, const void* b_row, uint32_t k) noexcept;
 
+// 4-row SIMD micro-kernel: Q8_1 x Q4_0 AVX-VNNI (fast blk.40 MTP CPU MoE on 14700K!).
+void vec_dot_q4_0_q8_1_x4(const BlockQ8_1* a_q8,
+                          const void* row0, const void* row1,
+                          const void* row2, const void* row3,
+                          uint32_t k, float out[4]) noexcept;
+
 // 4-row SIMD micro-kernel: computes dot(a_q8, row[0..3]) sharing activation loads & 4-way horizontal SIMD reduce.
 void vec_dot_mxfp4_q8_1_x4(const BlockQ8_1* a_q8,
                            const void* row0, const void* row1,

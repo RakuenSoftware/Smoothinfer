@@ -1,3 +1,4 @@
+#include "smoothinfer/ggml_decode.h"
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -295,6 +296,175 @@ int main() {
         }
         if (xpu) {
             test_device(xpu, xpu->info().id.c_str(), 1e-4f, 1e-4f);
+        }
+    }
+
+
+    // 4. Verify large-batch double-buffered WMMA prefill (M=20 > 16, boundary N=132, K=512).
+    if (vk) {
+        const uint32_t Ml = 20, Nl = 132, Kl = 512;
+        std::vector<float> act_l(static_cast<std::size_t>(Ml) * Kl);
+        for (std::size_t i = 0; i < act_l.size(); ++i) {
+            act_l[i] = std::sin(static_cast<float>(i) * 0.013f) * 0.6f;
+        }
+        std::vector<float> a_norm_l(Ml, 0.0f);
+        for (uint32_t m = 0; m < Ml; ++m) {
+            double ns = 0.0;
+            for (uint32_t k = 0; k < Kl; ++k) ns += static_cast<double>(act_l[m * Kl + k]) * act_l[m * Kl + k];
+            a_norm_l[m] = static_cast<float>(std::sqrt(ns));
+        }
+        auto a_buf = vk->allocate(act_l.size() * sizeof(float));
+        auto c_buf = vk->allocate(static_cast<std::size_t>(Ml) * Nl * sizeof(float));
+        check(a_buf && c_buf, "allocate WMMA M=20 buffers");
+        check(static_cast<bool>(vk->copy_to_device(**a_buf, 0, act_l.data(), act_l.size() * sizeof(float))), "upload A M=20");
+
+        const si::DType kWmmaLarge[] = { si::DType::Q8_0, si::DType::Q4_K, si::DType::Q6_K, si::DType::Q4_0, si::DType::Q5_K };
+        for (si::DType dt : kWmmaLarge) {
+            auto w_bytes = make_valid_ggml_matrix(dt, Nl, Kl);
+            const std::size_t rb = si::dtype_nbytes(dt, Kl);
+            std::vector<float> w_f32(static_cast<std::size_t>(Nl) * Kl);
+            std::vector<float> w_norm(Nl, 0.0f);
+            for (uint32_t j = 0; j < Nl; ++j) {
+                si::dequantize_row(dt, w_bytes.data() + j * rb, w_f32.data() + j * Kl, Kl);
+                double ns = 0.0;
+                for (uint32_t k = 0; k < Kl; ++k) ns += static_cast<double>(w_f32[j * Kl + k]) * w_f32[j * Kl + k];
+                w_norm[j] = static_cast<float>(std::sqrt(ns));
+            }
+            auto b_buf = vk->allocate(w_bytes.size());
+            check(static_cast<bool>(b_buf), "allocate B M=20");
+            check(static_cast<bool>(vk->copy_to_device(**b_buf, 0, w_bytes.data(), w_bytes.size())), "upload B M=20");
+
+            si::GemmParams gp{};
+            gp.M = Ml; gp.N = Nl; gp.K = Kl; gp.trans_b = true; gp.b_dtype = dt;
+            check(static_cast<bool>(vk->op_gemm(vk->default_stream(), **a_buf, **b_buf, **c_buf, gp)), "vk WMMA M=20");
+            check(static_cast<bool>(vk->synchronize()), "vk sync M=20");
+            std::vector<float> out(static_cast<std::size_t>(Ml) * Nl);
+            check(static_cast<bool>(vk->copy_from_device(out.data(), **c_buf, 0, out.size() * sizeof(float))), "download C M=20");
+            float max_rel = 0.0f;
+            for (uint32_t m = 0; m < Ml; ++m) {
+                for (uint32_t j = 0; j < Nl; ++j) {
+                    const float ref = ref_dot_f32(act_l.data() + m * Kl, w_f32.data() + j * Kl, Kl);
+                    const float denom = std::max(1e-3f, a_norm_l[m] * w_norm[j]);
+                    max_rel = std::max(max_rel, std::fabs(ref - out[m * Nl + j]) / denom);
+                }
+            }
+            std::printf("  [vk:0 M=20] %-8s prefill_rel=%.5f\n", si::dtype_name(dt), max_rel);
+            check(max_rel < 5e-4f, "WMMA M=20 double-buffered parity");
+        }
+    }
+
+
+    // 5. Verify M=5 coalesced multi-row Wave32 GEMV (Q8_0, Q4_K, Q6_K) & fused QKV decode (M=1).
+    if (vk) {
+        const uint32_t Mm = 5, Nm = 64, Km = 512;
+        std::vector<float> act_m(static_cast<std::size_t>(Mm) * Km);
+        for (std::size_t i = 0; i < act_m.size(); ++i) act_m[i] = std::sin(static_cast<float>(i) * 0.019f) * 0.6f;
+        std::vector<float> a_norm_m(Mm, 0.0f);
+        for (uint32_t m = 0; m < Mm; ++m) {
+            double ns = 0.0;
+            for (uint32_t k = 0; k < Km; ++k) ns += static_cast<double>(act_m[m * Km + k]) * act_m[m * Km + k];
+            a_norm_m[m] = static_cast<float>(std::sqrt(ns));
+        }
+        auto a_buf = vk->allocate(act_m.size() * sizeof(float));
+        auto c_buf = vk->allocate(static_cast<std::size_t>(Mm) * Nm * sizeof(float));
+        check(a_buf && c_buf, "allocate M=5 mrow buffers");
+        check(static_cast<bool>(vk->copy_to_device(**a_buf, 0, act_m.data(), act_m.size() * sizeof(float))), "upload A M=5");
+
+        const si::DType kMrow[] = { si::DType::Q8_0, si::DType::Q4_K, si::DType::Q6_K };
+        for (si::DType dt : kMrow) {
+            auto w_bytes = make_valid_ggml_matrix(dt, Nm, Km);
+            const std::size_t rb = si::dtype_nbytes(dt, Km);
+            std::vector<float> w_f32(static_cast<std::size_t>(Nm) * Km);
+            std::vector<float> w_norm(Nm, 0.0f);
+            for (uint32_t j = 0; j < Nm; ++j) {
+                si::dequantize_row(dt, w_bytes.data() + j * rb, w_f32.data() + j * Km, Km);
+                double ns = 0.0;
+                for (uint32_t k = 0; k < Km; ++k) ns += static_cast<double>(w_f32[j * Km + k]) * w_f32[j * Km + k];
+                w_norm[j] = static_cast<float>(std::sqrt(ns));
+            }
+            auto b_buf = vk->allocate(w_bytes.size());
+            check(static_cast<bool>(b_buf), "allocate B M=5");
+            check(static_cast<bool>(vk->copy_to_device(**b_buf, 0, w_bytes.data(), w_bytes.size())), "upload B M=5");
+
+            si::GemmParams gp{};
+            gp.M = Mm; gp.N = Nm; gp.K = Km; gp.trans_b = true; gp.b_dtype = dt;
+            check(static_cast<bool>(vk->op_gemm(vk->default_stream(), **a_buf, **b_buf, **c_buf, gp)), "vk M=5 mrow");
+            check(static_cast<bool>(vk->synchronize()), "vk sync M=5");
+            std::vector<float> out(static_cast<std::size_t>(Mm) * Nm);
+            check(static_cast<bool>(vk->copy_from_device(out.data(), **c_buf, 0, out.size() * sizeof(float))), "download C M=5");
+            float max_rel = 0.0f;
+            for (uint32_t m = 0; m < Mm; ++m) {
+                for (uint32_t j = 0; j < Nm; ++j) {
+                    const float ref = ref_dot_f32(act_m.data() + m * Km, w_f32.data() + j * Km, Km);
+                    const float denom = std::max(1e-3f, a_norm_m[m] * w_norm[j]);
+                    max_rel = std::max(max_rel, std::fabs(ref - out[m * Nm + j]) / denom);
+                }
+            }
+            std::printf("  [vk:0 M=5 ] %-8s mrow_rel=%.5f\n", si::dtype_name(dt), max_rel);
+            check(max_rel < 5e-4f, "Wave32 M=5 multi-row parity");
+        }
+
+        // Verify fused QKV decode (Q8_0 uniform, Q4_K uniform, and Q4_K+Q4_K+Q6_K mixed!)
+        struct QkvCase { const char* name; si::DType qdt, kdt, vdt; };
+        const QkvCase kQkvCases[] = {
+            {"q8_0", si::DType::Q8_0, si::DType::Q8_0, si::DType::Q8_0},
+            {"q4_k", si::DType::Q4_K, si::DType::Q4_K, si::DType::Q4_K},
+            {"q4k+q6k", si::DType::Q4_K, si::DType::Q4_K, si::DType::Q6_K},
+        };
+        const uint32_t Qd = 64, KVd = 32;
+        auto q_out = vk->allocate(Qd * sizeof(float));
+        auto k_out = vk->allocate(KVd * sizeof(float));
+        auto v_out = vk->allocate(KVd * sizeof(float));
+        check(q_out && k_out && v_out, "allocate fused QKV outputs");
+        for (const auto& tc : kQkvCases) {
+            auto wq_b = make_valid_ggml_matrix(tc.qdt, Qd, Km);
+            auto wk_b = make_valid_ggml_matrix(tc.kdt, KVd, Km);
+            auto wv_b = make_valid_ggml_matrix(tc.vdt, KVd, Km);
+            auto wq_dev = vk->allocate(wq_b.size());
+            auto wk_dev = vk->allocate(wk_b.size());
+            auto wv_dev = vk->allocate(wv_b.size());
+            check(wq_dev && wk_dev && wv_dev, "allocate fused QKV weights");
+            check(static_cast<bool>(vk->copy_to_device(**wq_dev, 0, wq_b.data(), wq_b.size())), "up wq");
+            check(static_cast<bool>(vk->copy_to_device(**wk_dev, 0, wk_b.data(), wk_b.size())), "up wk");
+            check(static_cast<bool>(vk->copy_to_device(**wv_dev, 0, wv_b.data(), wv_b.size())), "up wv");
+            check(static_cast<bool>(vk->op_fused_qkv(vk->default_stream(), **a_buf, **wq_dev, **wk_dev, **wv_dev,
+                                                     **q_out, **k_out, **v_out, 1u, Qd, KVd, Km,
+                                                     tc.qdt, tc.kdt, tc.vdt)), "vk op_fused_qkv");
+            check(static_cast<bool>(vk->synchronize()), "vk sync fused_qkv");
+            std::vector<float> qh(Qd), kh(KVd), vh(KVd);
+            check(static_cast<bool>(vk->copy_from_device(qh.data(), **q_out, 0, Qd * sizeof(float))), "dl q");
+            check(static_cast<bool>(vk->copy_from_device(kh.data(), **k_out, 0, KVd * sizeof(float))), "dl k");
+            check(static_cast<bool>(vk->copy_from_device(vh.data(), **v_out, 0, KVd * sizeof(float))), "dl v");
+            auto check_mat = [&](si::DType dt, const std::vector<uint8_t>& wb, const std::vector<float>& got, uint32_t rows) {
+                const std::size_t rb = si::dtype_nbytes(dt, Km);
+                std::vector<float> wf(Km);
+                float max_rel = 0.0f;
+                for (uint32_t j = 0; j < rows; ++j) {
+                    si::dequantize_row(dt, wb.data() + j * rb, wf.data(), Km);
+                    double ns = 0.0;
+                    for (uint32_t k = 0; k < Km; ++k) ns += static_cast<double>(wf[k]) * wf[k];
+                    const float ref = ref_dot_f32(act_m.data(), wf.data(), Km);
+                    const float denom = std::max(1e-3f, a_norm_m[0] * static_cast<float>(std::sqrt(ns)));
+                    max_rel = std::max(max_rel, std::fabs(ref - got[j]) / denom);
+                }
+                return max_rel;
+            };
+            const float rq = check_mat(tc.qdt, wq_b, qh, Qd);
+            const float rk = check_mat(tc.kdt, wk_b, kh, KVd);
+            const float rv = check_mat(tc.vdt, wv_b, vh, KVd);
+            std::printf("  [vk:0 QKV ] %-8s q_rel=%.5f k_rel=%.5f v_rel=%.5f\n", tc.name, rq, rk, rv);
+            check(rq < 1e-4f && rk < 1e-4f && rv < 1e-4f, "fused QKV parity");
+        }
+    }
+
+    // Regression test: verify register-constant IQ4_NL LUT matches canonical table for all 16 indices.
+    {
+        static constexpr int8_t kRefIq4Nl[16] = {
+            -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
+        };
+        for (uint32_t i = 0; i < 16u; ++i) {
+            const int8_t got = static_cast<int8_t>(rad_ggml_iq4nl_lut_u8(i));
+            check(got == kRefIq4Nl[i], "rad_ggml_iq4nl_lut_u8 exact match");
         }
     }
 

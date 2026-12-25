@@ -589,6 +589,81 @@ void test_nemochonk_chat_template_slot2() {
     std::printf("[PASS] NemoChonk chat template Slot-2 split, stop sequences & Tekken special tokens\n");
 }
 
+void test_gdp_r3_multichunk_parity() {
+    constexpr uint32_t seq_len = 48u;
+    constexpr uint32_t R = 3u;
+    constexpr uint32_t nkh = 2u, nvh = 4u, hk = 16u, hv = 16u;
+    const uint32_t q_dim = nkh * hk;
+    const uint32_t v_dim = nvh * hv;
+    const uint32_t conv_dim = (1u + R) * q_dim + R * v_dim;
+
+    std::mt19937 rng(20261225u);
+    std::uniform_real_distribution<float> dist(-0.25f, 0.25f);
+    std::vector<float> qkv(seq_len * conv_dim), z_gate(seq_len * v_dim);
+    std::vector<float> beta(seq_len * R * nvh), alpha(seq_len * nvh);
+    std::vector<float> conv_w(conv_dim * 4u), a_log(nvh, -1.5f), dt_bias(nvh, 0.1f), norm_w(v_dim, 1.0f);
+    for (float& x : qkv) x = dist(rng);
+    for (float& x : z_gate) x = dist(rng);
+    for (float& x : beta) x = dist(rng);
+    for (float& x : alpha) x = dist(rng);
+    for (float& x : conv_w) x = dist(rng);
+
+    si::GdnLayerState st_seq, st_chk;
+    st_seq.init(conv_dim, 4u, nkh, nvh, hk, hv);
+    st_chk.init(conv_dim, 4u, nkh, nvh, hk, hv);
+
+    si::GdnStepInputs in{};
+    in.seq_len = seq_len;
+    in.qkv = qkv.data();
+    in.conv_weight = conv_w.data();
+    in.alpha = alpha.data();
+    in.a_log = a_log.data();
+    in.dt_bias = dt_bias.data();
+    in.beta_in = beta.data();
+    in.z_gate = z_gate.data();
+    in.norm_weight = norm_w.data();
+    in.norm_eps = 1e-6f;
+    in.a_is_neg_exp = false;
+    in.sigmoid_gate = false;
+    in.tiled_v_heads = false;
+    in.householder_count = R;
+    in.decay_min = -10.0f;
+    in.gate_before_norm = true;
+
+    si::GdnLayerState st_1tok;
+    st_1tok.init(conv_dim, 4u, nkh, nvh, hk, hv);
+    std::vector<float> out_seq(seq_len * v_dim), out_chk(seq_len * v_dim), out_1tok(seq_len * v_dim);
+    si::gdn_step_sequential_f32(st_seq, in, out_seq.data());
+    si::gdn_prefill_chunked_f32(st_chk, in, out_chk.data(), 16u);
+    for (uint32_t t = 0u; t < seq_len; ++t) {
+        si::GdnStepInputs in1 = in;
+        in1.seq_len = 1u;
+        in1.qkv = qkv.data() + static_cast<std::size_t>(t) * conv_dim;
+        in1.alpha = alpha.data() + static_cast<std::size_t>(t) * nvh;
+        in1.beta_in = beta.data() + static_cast<std::size_t>(t) * R * nvh;
+        in1.z_gate = z_gate.data() + static_cast<std::size_t>(t) * v_dim;
+        si::gdn_step_f32(st_1tok, in1, out_1tok.data() + static_cast<std::size_t>(t) * v_dim);
+    }
+    float step1_diff = 0.0f;
+    for (std::size_t i = 0; i < out_seq.size(); ++i) {
+        step1_diff = std::max(step1_diff, std::fabs(out_seq[i] - out_1tok[i]));
+    }
+    CHECK(step1_diff < 1e-5f, "GDP R=3 48-tok batch vs 48x 1-tok decode parity");
+
+    float max_diff = 0.0f;
+    for (std::size_t i = 0; i < out_seq.size(); ++i) {
+        max_diff = std::max(max_diff, std::fabs(out_seq[i] - out_chk[i]));
+    }
+    CHECK(max_diff < 1e-4f, "GDP R=3 multi-chunk vs sequential output parity");
+
+    float state_diff = 0.0f;
+    for (std::size_t i = 0; i < st_seq.ssm_state.size(); ++i) {
+        state_diff = std::max(state_diff, std::fabs(st_seq.ssm_state[i] - st_chk.ssm_state[i]));
+    }
+    CHECK(state_diff < 1e-4f, "GDP R=3 multi-chunk vs sequential state parity");
+    std::printf("[PASS] NemoChonk GDP R=3 multi-chunk parity (out=%.2e, state=%.2e)\n", max_diff, state_diff);
+}
+
 } // namespace
 
 void test_exact_speculative_rejection_sampling() {
@@ -728,6 +803,7 @@ int main() {
     test_exact_speculative_rejection_sampling();
     test_filtered_candidate_sampler_exact_parity();
     test_nemochonk_chat_template_slot2();
+    test_gdp_r3_multichunk_parity();
     test_nemochonk_e2e_and_parity();
     if (g_failures > 0) {
         std::fprintf(stderr, "FAILED: %d failure(s)\n", g_failures);
