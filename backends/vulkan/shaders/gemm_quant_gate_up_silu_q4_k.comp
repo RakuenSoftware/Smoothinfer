@@ -1,0 +1,105 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Fused Wave32 Q4_K Decode Gate + Up + SiLU/GELU*Mul (M == 1, K % 256 == 0):
+// - Computes Act[col] = act(dot(A, W_gate[col])) * dot(A, W_up[col]) in ONE dispatch!
+// - 128-bit uvec4 weight loads for both W_gate and W_up sharing 100% of vec4 A loads & sa!
+// - Eliminates silu_mul dispatch, intermediate gate/up DRAM writes+reads, and a full GPU barrier!
+// - Grid: ((N + 3) / 4, 1, 1), local_size = (32, 4, 1) -> 1 col/Wave32, 4 cols/WG.
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer BufA    { vec4  A4[]; };
+layout(set = 0, binding = 1) readonly buffer BufGate { uvec4 G4[]; };
+layout(set = 0, binding = 2) readonly buffer BufUp   { uvec4 U4[]; };
+layout(set = 0, binding = 3) writeonly buffer BufAct { float Act[]; };
+
+layout(push_constant) uniform Push {
+    uint N;
+    uint K;
+    uint use_gelu;
+} pc;
+
+void get_scale_min_k4_words(uint u, uint w0, uint w1, uint w2, out uint sc, out uint mn) {
+    if (u < 4u) {
+        sc = (w0 >> (u * 8u)) & 63u;
+        mn = (w1 >> (u * 8u)) & 63u;
+    } else {
+        uint j = u - 4u;
+        uint b8 = (w2 >> (j * 8u)) & 0xFFu;
+        uint b0 = (w0 >> (j * 8u)) & 0xFFu;
+        uint b4 = (w1 >> (j * 8u)) & 0xFFu;
+        sc = (b8 & 0x0Fu) | ((b0 >> 6u) << 4u);
+        mn = (b8 >> 4u)   | ((b4 >> 6u) << 4u);
+    }
+}
+
+float dot4_nib(vec4 xv, uint pk) {
+    return fma(xv.x, float(pk & 0x0Fu),
+           fma(xv.y, float((pk >>  8u) & 0x0Fu),
+           fma(xv.z, float((pk >> 16u) & 0x0Fu),
+               xv.w * float((pk >> 24u) & 0x0Fu))));
+}
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint ly   = gl_LocalInvocationID.y;
+    uint col  = gl_WorkGroupID.x * 4u + ly;
+    if (col >= pc.N) return;
+
+    uint n_units = pc.K >> 5u;
+    uint nb      = pc.K >> 8u;
+    uint base    = col * (nb * 9u);
+
+    float acc_g = 0.0;
+    float acc_u = 0.0;
+
+    for (uint unit = lane; unit < n_units; unit += 32u) {
+        uint blk = unit >> 3u;
+        uint u   = unit & 7u;
+        uint sh  = (u & 1u) * 4u;
+        uint b   = base + blk * 9u;
+
+        uvec4 hg = G4[b];
+        uvec4 hu = U4[b];
+        vec2 ddg = unpackHalf2x16(hg.x);
+        vec2 ddu = unpackHalf2x16(hu.x);
+        uint scg, mng, scu, mnu;
+        get_scale_min_k4_words(u, hg.y, hg.z, hg.w, scg, mng);
+        get_scale_min_k4_words(u, hu.y, hu.z, hu.w, scu, mnu);
+
+        uint q_off = 1u + (u >> 1u) * 2u;
+        uvec4 qga = G4[b + q_off + 0u] >> sh;
+        uvec4 qgb = G4[b + q_off + 1u] >> sh;
+        uvec4 qua = U4[b + q_off + 0u] >> sh;
+        uvec4 qub = U4[b + q_off + 1u] >> sh;
+
+        uint a4b = unit << 3u;
+        vec4 x0 = A4[a4b + 0u], x1 = A4[a4b + 1u], x2 = A4[a4b + 2u], x3 = A4[a4b + 3u];
+        vec4 x4 = A4[a4b + 4u], x5 = A4[a4b + 5u], x6 = A4[a4b + 6u], x7 = A4[a4b + 7u];
+
+        vec4 xsum4 = (x0 + x1) + (x2 + x3) + (x4 + x5) + (x6 + x7);
+        float sa   = (xsum4.x + xsum4.y) + (xsum4.z + xsum4.w);
+
+        float sqg = dot4_nib(x0, qga.x) + dot4_nib(x1, qga.y) + dot4_nib(x2, qga.z) + dot4_nib(x3, qga.w)
+                  + dot4_nib(x4, qgb.x) + dot4_nib(x5, qgb.y) + dot4_nib(x6, qgb.z) + dot4_nib(x7, qgb.w);
+        float squ = dot4_nib(x0, qua.x) + dot4_nib(x1, qua.y) + dot4_nib(x2, qua.z) + dot4_nib(x3, qua.w)
+                  + dot4_nib(x4, qub.x) + dot4_nib(x5, qub.y) + dot4_nib(x6, qub.z) + dot4_nib(x7, qub.w);
+
+        acc_g = fma(ddg.x * float(scg), sqg, fma(-ddg.y * float(mng), sa, acc_g));
+        acc_u = fma(ddu.x * float(scu), squ, fma(-ddu.y * float(mnu), sa, acc_u));
+    }
+
+    float g = subgroupAdd(acc_g);
+    float u = subgroupAdd(acc_u);
+
+    if (lane == 0u) {
+        float act;
+        if (pc.use_gelu != 0u) {
+            float inner = 0.7978845608028654 * (g + 0.044715 * g * g * g);
+            act = 0.5 * g * (1.0 + tanh(inner));
+        } else {
+            act = g / (1.0 + exp(-g));
+        }
+        Act[col] = act * u;
+    }
+}

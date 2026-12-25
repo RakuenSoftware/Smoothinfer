@@ -3680,10 +3680,25 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
                     if (!(st = adev.copy_to_device(*q_gate_buf, 0, g_h.data(), g_h.size() * sizeof(float)))) return st;
                 }
             } else {
-                if (!(st = run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, *norm_buf, lw.wq, *q_buf, seq_q, Q_dim, H))) return st;
+                const bool use_npu_qkv = lw.prefill_npu_dev && (seq_q >= lw.npu_prefill_thresh) &&
+                                         (lw.wq.npu_buf || lw.wk.npu_buf || lw.wv.npu_buf);
+                bool fused_qkv_done = false;
+                if (!use_npu_qkv) {
+                    Status fq = adev.op_fused_qkv(as, *norm_buf, *lw.wq.buf, *lw.wk.buf, *lw.wv.buf,
+                                                  *q_buf, *k_buf, *v_buf, seq_q, Q_dim, layer_kv_dim, H,
+                                                  lw.wq.dtype, lw.wk.dtype, lw.wv.dtype);
+                    if (fq.is_ok()) fused_qkv_done = true;
+                }
+                if (!fused_qkv_done) {
+                    if (!(st = run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, *norm_buf, lw.wq, *q_buf, seq_q, Q_dim, H))) return st;
+                    if (!(st = run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, *norm_buf, lw.wk, *k_buf, seq_q, layer_kv_dim, H))) return st;
+                    if (!(st = run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, *norm_buf, lw.wv, *v_buf, seq_q, layer_kv_dim, H))) return st;
+                }
             }
-            if (!(st = run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, *norm_buf, lw.wk, *k_buf, seq_q, layer_kv_dim, H))) return st;
-            if (!(st = run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, *norm_buf, lw.wv, *v_buf, seq_q, layer_kv_dim, H))) return st;
+            if (lw.attn_has_output_gate) {
+                if (!(st = run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, *norm_buf, lw.wk, *k_buf, seq_q, layer_kv_dim, H))) return st;
+                if (!(st = run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, *norm_buf, lw.wv, *v_buf, seq_q, layer_kv_dim, H))) return st;
+            }
 
             if (lw.bq.buf) {
                 if (!(st = adev.op_bias_add(as, *lw.bq.buf, *q_buf, {.rows = seq_q, .cols = Q_dim}))) return st;
@@ -3846,11 +3861,22 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
             BufferPtr down_buf = *down_buf_or;
 
             if (lw.ffn_gate.buf) {
-                auto gate_buf_or = ensure_scratch(fdev, fsc.gate, ff_bytes);
-                if (!gate_buf_or) return gate_buf_or.status();
-                if (!(st = run_linear(fdev, lw.prefill_npu_dev, lw.npu_prefill_thresh, *ffn_norm_out, lw.ffn_gate, **gate_buf_or, seq_q, FF, H))) return st;
-                if (!(st = run_linear(fdev, lw.prefill_npu_dev, lw.npu_prefill_thresh, *ffn_norm_out, lw.ffn_up, *up_buf, seq_q, FF, H))) return st;
-                if (!(st = fdev.op_silu_mul(fs, **gate_buf_or, *up_buf, *act_buf, {.count = seq_q * FF, .gelu = cfg_.use_gelu}))) return st;
+                const bool use_npu_ffn = lw.prefill_npu_dev && (seq_q >= lw.npu_prefill_thresh) &&
+                                         (lw.ffn_gate.npu_buf || lw.ffn_up.npu_buf);
+                bool fused_ffn_done = false;
+                if (!use_npu_ffn) {
+                    Status fg = fdev.op_fused_gate_up_silu(fs, *ffn_norm_out, *lw.ffn_gate.buf, *lw.ffn_up.buf,
+                                                           *act_buf, seq_q, FF, H,
+                                                           lw.ffn_gate.dtype, lw.ffn_up.dtype, cfg_.use_gelu);
+                    if (fg.is_ok()) fused_ffn_done = true;
+                }
+                if (!fused_ffn_done) {
+                    auto gate_buf_or = ensure_scratch(fdev, fsc.gate, ff_bytes);
+                    if (!gate_buf_or) return gate_buf_or.status();
+                    if (!(st = run_linear(fdev, lw.prefill_npu_dev, lw.npu_prefill_thresh, *ffn_norm_out, lw.ffn_gate, **gate_buf_or, seq_q, FF, H))) return st;
+                    if (!(st = run_linear(fdev, lw.prefill_npu_dev, lw.npu_prefill_thresh, *ffn_norm_out, lw.ffn_up, *up_buf, seq_q, FF, H))) return st;
+                    if (!(st = fdev.op_silu_mul(fs, **gate_buf_or, *up_buf, *act_buf, {.count = seq_q * FF, .gelu = cfg_.use_gelu}))) return st;
+                }
             } else {
                 // Non-gated dense FFN (NemoChonk): ffn_down @ relu_clamp_sqr(ffn_up @ cur)
                 if (!(st = run_linear(fdev, lw.prefill_npu_dev, lw.npu_prefill_thresh, *ffn_norm_out, lw.ffn_up, *up_buf, seq_q, FF, H))) return st;
