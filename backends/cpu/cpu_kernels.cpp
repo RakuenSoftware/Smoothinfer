@@ -902,7 +902,7 @@ void qk_norm_rope_f32(ThreadPool& pool, SimdLevel simd,
                 : (k + (static_cast<std::size_t>(tok) * p.n_kv_heads + (hh - p.n_q_heads)) * p.head_dim);
             const float* nw = is_q ? q_norm_w : k_norm_w;
 
-            if (nw) {
+            if (nw || p.weightless_qk_norm) {
                 float ss = 0.0f;
 #if SI_X86_64
                 if (simd == SimdLevel::Avx512F) ss = sum_sq_avx512(vec, p.head_dim);
@@ -913,11 +913,18 @@ void qk_norm_rope_f32(ThreadPool& pool, SimdLevel simd,
                 ss = sum_sq_scalar(vec, p.head_dim);
 #endif
                 const float inv_rms = 1.0f / std::sqrt(ss * inv_hd + p.eps);
-                for (uint32_t d = 0; d < p.head_dim; ++d) {
-                    const float wv = p.add_one ? (1.0f + nw[d]) : nw[d];
-                    vec[d] = vec[d] * inv_rms * wv;
+                if (nw) {
+                    for (uint32_t d = 0; d < p.head_dim; ++d) {
+                        const float wv = p.add_one ? (1.0f + nw[d]) : nw[d];
+                        vec[d] = vec[d] * inv_rms * wv;
+                    }
+                } else {
+                    for (uint32_t d = 0; d < p.head_dim; ++d) {
+                        vec[d] = vec[d] * inv_rms;
+                    }
                 }
             }
+            if (p.skip_rope) continue;
 
             const float pos = static_cast<float>(p.pos_offset + tok);
             if (p.neox_style) {

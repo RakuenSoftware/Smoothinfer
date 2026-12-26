@@ -675,7 +675,7 @@ StatusOr<GenerationResult> FleetScheduler::execute_generation(ModelSlot& slot,
     const bool can_greedy_fast =
         !grammar &&
         req.sampler.temperature <= 0.0f &&
-        cfg.final_logit_softcapping <= 0.0f;
+        cfg.output_multiplier > 0.0f;
     bool has_fast_tok = false;
     int32_t fast_tok = -1;
 

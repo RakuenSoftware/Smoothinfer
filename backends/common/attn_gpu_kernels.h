@@ -1237,8 +1237,11 @@ __global__ void k_qk_norm_rope(float* __restrict__ Q, float* __restrict__ K,
         ? (Q + (tok * n_q_heads + hh) * head_dim)
         : (K + (tok * n_kv_heads + (hh - n_q_heads)) * head_dim);
 
-    const bool do_norm = is_q ? ((flags & 4u) != 0u && QW != nullptr)
-                              : ((flags & 8u) != 0u && KW != nullptr);
+    const bool weightless = (flags & 16u) != 0u;
+    const bool skip_rope  = (flags & 32u) != 0u;
+    const float* nw = is_q ? QW : KW;
+    const bool do_norm = weightless || (is_q ? ((flags & 4u) != 0u && QW != nullptr)
+                                             : ((flags & 8u) != 0u && KW != nullptr));
     const bool add_one = (flags & 2u) != 0u;
     const bool neox    = (flags & 1u) != 0u;
 
@@ -1257,11 +1260,16 @@ __global__ void k_qk_norm_rope(float* __restrict__ Q, float* __restrict__ K,
             __syncthreads();
         }
         const float inv_rms = rsqrtf(s_sum[0] / static_cast<float>(head_dim) + eps);
-        const float* nw = is_q ? QW : KW;
         for (uint32_t d = tid; d < head_dim; d += 64u) {
-            const float w = add_one ? (1.0f + nw[d]) : nw[d];
+            const float w = nw ? (add_one ? (1.0f + nw[d]) : nw[d]) : 1.0f;
             s_head[d] = s_head[d] * inv_rms * w;
         }
+    }
+    if (skip_rope) {
+        if (do_norm) {
+            for (uint32_t d = tid; d < head_dim; d += 64u) ptr[d] = s_head[d];
+        }
+        return;
     }
     __syncthreads();
 
