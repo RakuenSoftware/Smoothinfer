@@ -6937,6 +6937,7 @@ k_u2_rerank_top16_argmax(const float* __restrict__ A, const uint8_t* __restrict_
         }
         out_id[0]  = best_id;
         out_val[0] = best_v;
+        __threadfence_system();
     }
 }
 

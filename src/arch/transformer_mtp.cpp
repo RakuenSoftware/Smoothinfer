@@ -1485,13 +1485,13 @@ StatusOr<std::vector<int32_t>> TransformerModel::generate_mtp_tp2(
             for (int r = 0; r < n_emb_ranks; ++r) {
                 auto eb = ensure_scratch(*devs[r], mtp_.scratch_a[r], tb_bytes);
                 if (!eb) return eb.status();
-                if (!(pst = devs[r]->copy_to_device(**eb, 0, emb_host.data(), tb_bytes))) return pst;
+                if (!(pst = devs[r]->copy_to_device_async(*streams[r], **eb, 0, emb_host.data(), tb_bytes))) return pst;
             }
         } else {
             for (int r = 0; r < n_emb_ranks; ++r) {
                 auto idb = ensure_scratch(*devs[r], scratch_for(*devs[r]).ids, toks.size() * sizeof(int32_t));
                 if (!idb) return idb.status();
-                if (!(pst = devs[r]->copy_to_device(**idb, 0, toks.data(), toks.size() * sizeof(int32_t)))) return pst;
+                if (!(pst = devs[r]->copy_to_device_async(*streams[r], **idb, 0, toks.data(), toks.size() * sizeof(int32_t)))) return pst;
             }
         }
         return Status::ok();
@@ -1517,8 +1517,7 @@ StatusOr<std::vector<int32_t>> TransformerModel::generate_mtp_tp2(
             if (mtp_g_captured[gslot]) {
                 Status st0 = prep_mtp_tokens(toks);
                 if (!st0) return st0;
-                if (!(st0 = devs[0]->launch_decode_graph(kv_pos, gslot))) return st0;
-                if (!(st0 = devs[1]->launch_decode_graph(kv_pos, gslot))) return st0;
+                if (!(st0 = launch_tp2_graph_pair(*devs[0], *devs[1], kv_pos, gslot))) return st0;
                 out_h0 = mtp_.carry_h[0];
                 out_h1 = mtp_.carry_h[1];
                 mtp_.kv_len = kv_pos + static_cast<uint32_t>(toks.size());
@@ -1538,8 +1537,7 @@ StatusOr<std::vector<int32_t>> TransformerModel::generate_mtp_tp2(
                     if (mst && e0 && e1) {
                         mtp_g_captured[gslot] = true;
                         SI_LOG_INFO("Captured Dual-GPU TP=2 MTP draft HIP Graph slot=%u (M=%zu)", gslot, toks.size());
-                        if (!(st0 = devs[0]->launch_decode_graph(kv_pos, gslot))) return st0;
-                        if (!(st0 = devs[1]->launch_decode_graph(kv_pos, gslot))) return st0;
+                        if (!(st0 = launch_tp2_graph_pair(*devs[0], *devs[1], kv_pos, gslot))) return st0;
                         out_h0 = mtp_.carry_h[0];
                         out_h1 = mtp_.carry_h[1];
                         mtp_.kv_len = kv_pos + static_cast<uint32_t>(toks.size());
@@ -1578,13 +1576,13 @@ StatusOr<std::vector<int32_t>> TransformerModel::generate_mtp_tp2(
             for (int r = 0; r < 2; ++r) {
                 auto hb = ensure_scratch(*devs[r], scratch_for(*devs[r]).h_a, vh_bytes);
                 if (!hb) return hb.status();
-                if (!(pst = devs[r]->copy_to_device(**hb, 0, emb_host.data(), vh_bytes))) return pst;
+                if (!(pst = devs[r]->copy_to_device_async(*streams[r], **hb, 0, emb_host.data(), vh_bytes))) return pst;
             }
         } else {
             for (int r = 0; r < 2; ++r) {
                 auto idb = ensure_scratch(*devs[r], scratch_for(*devs[r]).ids, vtoks.size() * sizeof(int32_t));
                 if (!idb) return idb.status();
-                if (!(pst = devs[r]->copy_to_device(**idb, 0, vtoks.data(), vtoks.size() * sizeof(int32_t)))) return pst;
+                if (!(pst = devs[r]->copy_to_device_async(*streams[r], **idb, 0, vtoks.data(), vtoks.size() * sizeof(int32_t)))) return pst;
             }
         }
         if (ple_layer_count_ == 1u && ple_table_.valid()) {
@@ -1597,7 +1595,7 @@ StatusOr<std::vector<int32_t>> TransformerModel::generate_mtp_tp2(
             for (int r = 0; r < 2; ++r) {
                 auto pe = ensure_scratch(*devs[r], scratch_for(*devs[r]).ple_emb, ple_bytes);
                 if (!pe) return pe.status();
-                if (!(pst = devs[r]->copy_to_device(**pe, 0, ple_emb_h.data(), ple_bytes))) return pst;
+                if (!(pst = devs[r]->copy_to_device_async(*streams[r], **pe, 0, ple_emb_h.data(), ple_bytes))) return pst;
             }
         }
         return Status::ok();
@@ -1842,8 +1840,7 @@ StatusOr<std::vector<int32_t>> TransformerModel::generate_mtp_tp2(
             if (!(st = prep_verify_inputs(verify_toks))) return st;
             if (!(st = kv_cache_.ensure_blocks_for(pos + vm))) return st;
             cputail_begin_step(vm);
-            if (!(st = devs[1]->launch_decode_graph(pos, 0u))) { cputail_end_step(true); return st; }
-            if (!(st = devs[0]->launch_decode_graph(pos, 0u))) { cputail_end_step(true); return st; }
+            if (!(st = launch_tp2_graph_pair(*devs[0], *devs[1], pos, 0u))) { cputail_end_step(true); return st; }
             kv_cache_.advance(vm);
             if (cfg_.is_moe()) stats_.moe_expert_dispatches += static_cast<uint64_t>(vm) * cfg_.num_layers * cfg_.num_experts_per_tok;
             if (prof_mtp) { (void)streams[0]->synchronize(); (void)streams[1]->synchronize(); prof_trunk_ms += t_p1.elapsed_ms(); }
@@ -1882,8 +1879,7 @@ StatusOr<std::vector<int32_t>> TransformerModel::generate_mtp_tp2(
                 if (trunk_or && lm_st && e0 && e1) {
                     // Note: forward_trunk during capture called kv_cache_.advance(vm), so replay does NOT re-advance!
                     cputail_begin_step(vm);
-                    if (!(st = devs[0]->launch_decode_graph(pos, 0u))) { cputail_end_step(true); return st; }
-                    if (!(st = devs[1]->launch_decode_graph(pos, 0u))) { cputail_end_step(true); return st; }
+                    if (!(st = launch_tp2_graph_pair(*devs[0], *devs[1], pos, 0u))) { cputail_end_step(true); return st; }
                     verify_graph_M = vm;
                     SI_LOG_INFO("Captured Dual-GPU TP=2 MTP M=%u verify+lm_head HIP Graph across hip:0 + hip:1", vm);
                     if (prof_mtp) { (void)streams[0]->synchronize(); (void)streams[1]->synchronize(); prof_trunk_ms += t_p1.elapsed_ms(); }

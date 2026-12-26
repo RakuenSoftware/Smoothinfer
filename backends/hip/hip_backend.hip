@@ -93,14 +93,18 @@ __device__ __forceinline__ void p2p_wait_stores() {
 #endif
 }
 
+using p2p_u32x4 = unsigned int __attribute__((ext_vector_type(4)));
+
 __device__ __forceinline__ uint4 p2p_ld_u4_uncached(const uint32_t* base, uint32_t q) {
-    const volatile uint32_t* vp = reinterpret_cast<const volatile uint32_t*>(base + (q << 2u));
-    uint4 r;
-    r.x = vp[0];
-    r.y = vp[1];
-    r.z = vp[2];
-    r.w = vp[3];
-    return r;
+    const volatile p2p_u32x4* vp = reinterpret_cast<const volatile p2p_u32x4*>(base + (q << 2u));
+    const p2p_u32x4 r = *vp;
+    return make_uint4(r[0], r[1], r[2], r[3]);
+}
+
+__device__ __forceinline__ void p2p_st_u4_uncached(uint32_t* base, uint32_t q, uint4 v) {
+    p2p_u32x4* dp = reinterpret_cast<p2p_u32x4*>(base + (q << 2u));
+    const p2p_u32x4 vv = {v.x, v.y, v.z, v.w};
+    __builtin_nontemporal_store(vv, dp);
 }
 
 __device__ __forceinline__ uint32_t p2p_ld_u32_uncached(const uint32_t* base, uint32_t p) {
@@ -122,14 +126,10 @@ k_p2p_ar_2rank_bf16(float* __restrict__ my_buf,
     const uint32_t lane = tid & 31u;
     const uint32_t warp = tid >> 5u;
 
-    // Wake idle PCIe P2P path up front while local operands & seq counters are in flight.
-    if (tid == 0u) {
-        __hip_atomic_store(&peer_flags[3u * kP2pMaxBlocks], b, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
-    }
-
     __shared__ uint32_t s_seq;
     __shared__ uint32_t s_slot;
     __shared__ uint32_t s_red[8];
+    __shared__ uint32_t s_red_rx[8];
     __shared__ uint32_t s_ok;
 
     const uint32_t total_pairs = (count + 1u) >> 1u;
@@ -174,7 +174,7 @@ k_p2p_ar_2rank_bf16(float* __restrict__ my_buf,
             pk.y = p2p_f32_to_bf16_bits(pre_v0.z) | (p2p_f32_to_bf16_bits(pre_v0.w) << 16u);
             pk.z = p2p_f32_to_bf16_bits(pre_v1.x) | (p2p_f32_to_bf16_bits(pre_v1.y) << 16u);
             pk.w = p2p_f32_to_bf16_bits(pre_v1.z) | (p2p_f32_to_bf16_bits(pre_v1.w) << 16u);
-            reinterpret_cast<uint4*>(tx_dst)[sq] = pk;
+            p2p_st_u4_uncached(tx_dst, sq, pk);
             const uint32_t idx = sq << 2u;
             h_put = p2p_mix32(pk.x, idx) + p2p_mix32(pk.y, idx + 1u) +
                     p2p_mix32(pk.z, idx + 2u) + p2p_mix32(pk.w, idx + 3u);
@@ -190,7 +190,7 @@ k_p2p_ar_2rank_bf16(float* __restrict__ my_buf,
             pk.y = p2p_f32_to_bf16_bits(a0.z) | (p2p_f32_to_bf16_bits(a0.w) << 16u);
             pk.z = p2p_f32_to_bf16_bits(a1.x) | (p2p_f32_to_bf16_bits(a1.y) << 16u);
             pk.w = p2p_f32_to_bf16_bits(a1.z) | (p2p_f32_to_bf16_bits(a1.w) << 16u);
-            reinterpret_cast<uint4*>(tx_dst)[q] = pk;
+            p2p_st_u4_uncached(tx_dst, q, pk);
             const uint32_t idx = q << 2u;
             h_put += p2p_mix32(pk.x, idx) + p2p_mix32(pk.y, idx + 1u) +
                      p2p_mix32(pk.z, idx + 2u) + p2p_mix32(pk.w, idx + 3u);
@@ -213,24 +213,14 @@ k_p2p_ar_2rank_bf16(float* __restrict__ my_buf,
     p2p_wait_stores();
     p2p_lds_barrier();
 
-    // 3. System-scope release: publish checksum + seq flag to peer, spin for peer's seq flag!
+    // 3. Single-atomic system-scope release: publish salted checksum directly (zero 2nd flag RTT!)
     if (tid == 0u) {
         uint32_t tot = 0u;
         #pragma unroll
         for (uint32_t w = 0u; w < 8u; ++w) tot += s_red[w];
         __hip_atomic_store(&peer_flags[kP2pMaxBlocks + slot * kP2pMaxBlocks + b],
-                           tot + seq * kP2pChkSalt, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
-        __hip_atomic_store(&peer_flags[b], seq, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
-        const unsigned long long t_flag = wall_clock64();
-        uint32_t pspins = 0u;
-        while (static_cast<int32_t>(__hip_atomic_load(&my_flags[b], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM) - seq) < 0) {
-            if (++pspins > 128u) {
-                if (wall_clock64() - t_flag > 400000000ull) __builtin_trap();
-                __builtin_amdgcn_s_sleep(1);
-            }
-        }
+                           tot + seq * kP2pChkSalt, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
     }
-    p2p_lds_barrier();
 
     // 4. Verify posted writes landed (volatile uncached loads so LLVM never hoists!), then reduce locally!
     const unsigned long long t0 = (tid == 0u) ? wall_clock64() : 0ull;
@@ -250,12 +240,12 @@ k_p2p_ar_2rank_bf16(float* __restrict__ my_buf,
             }
             #pragma unroll
             for (int sh = 16; sh > 0; sh >>= 1) h_chk += __shfl_xor(h_chk, sh, 32);
-            if (lane == 0u) s_red[warp] = h_chk;
+            if (lane == 0u) s_red_rx[warp] = h_chk;
             p2p_lds_barrier();
             if (tid == 0u) {
                 uint32_t tot = 0u;
                 #pragma unroll
-                for (uint32_t w = 0u; w < 8u; ++w) tot += s_red[w];
+                for (uint32_t w = 0u; w < 8u; ++w) tot += s_red_rx[w];
                 const bool ok = ((tot + seq * kP2pChkSalt) == want);
                 if (!ok && (wall_clock64() - t0 > 200000000ull)) __builtin_trap();
                 s_ok = ok ? 1u : 0u;
@@ -301,12 +291,12 @@ k_p2p_ar_2rank_bf16(float* __restrict__ my_buf,
         }
         #pragma unroll
         for (int sh = 16; sh > 0; sh >>= 1) h_chk += __shfl_xor(h_chk, sh, 32);
-        if (lane == 0u) s_red[warp] = h_chk;
+        if (lane == 0u) s_red_rx[warp] = h_chk;
         p2p_lds_barrier();
         if (tid == 0u) {
             uint32_t tot = 0u;
             #pragma unroll
-            for (uint32_t w = 0u; w < 8u; ++w) tot += s_red[w];
+            for (uint32_t w = 0u; w < 8u; ++w) tot += s_red_rx[w];
             const bool ok = ((tot + seq * kP2pChkSalt) == want);
             if (!ok && (wall_clock64() - t0 > 200000000ull)) __builtin_trap();
             s_ok = ok ? 1u : 0u;
@@ -368,13 +358,10 @@ k_p2p_ar_static_hc_write_2rank_bf16(const float* __restrict__ my_y,
     const uint32_t lane = tid & 31u;
     const uint32_t warp = tid >> 5u;
 
-    if (tid == 0u) {
-        __hip_atomic_store(&peer_flags[3u * kP2pMaxBlocks], b, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
-    }
-
     __shared__ uint32_t s_seq;
     __shared__ uint32_t s_slot;
     __shared__ uint32_t s_red[8];
+    __shared__ uint32_t s_red_rx[8];
     __shared__ uint32_t s_ok;
     __shared__ float s_mix[64];
     __shared__ float s_ww[8];
@@ -420,7 +407,7 @@ k_p2p_ar_static_hc_write_2rank_bf16(const float* __restrict__ my_y,
             pk.y = p2p_f32_to_bf16_bits(pre_v0.z) | (p2p_f32_to_bf16_bits(pre_v0.w) << 16u);
             pk.z = p2p_f32_to_bf16_bits(pre_v1.x) | (p2p_f32_to_bf16_bits(pre_v1.y) << 16u);
             pk.w = p2p_f32_to_bf16_bits(pre_v1.z) | (p2p_f32_to_bf16_bits(pre_v1.w) << 16u);
-            reinterpret_cast<uint4*>(tx_dst)[sq] = pk;
+            p2p_st_u4_uncached(tx_dst, sq, pk);
             const uint32_t idx = sq << 2u;
             h_put = p2p_mix32(pk.x, idx) + p2p_mix32(pk.y, idx + 1u) +
                     p2p_mix32(pk.z, idx + 2u) + p2p_mix32(pk.w, idx + 3u);
@@ -435,7 +422,7 @@ k_p2p_ar_static_hc_write_2rank_bf16(const float* __restrict__ my_y,
             pk.y = p2p_f32_to_bf16_bits(a0.z) | (p2p_f32_to_bf16_bits(a0.w) << 16u);
             pk.z = p2p_f32_to_bf16_bits(a1.x) | (p2p_f32_to_bf16_bits(a1.y) << 16u);
             pk.w = p2p_f32_to_bf16_bits(a1.z) | (p2p_f32_to_bf16_bits(a1.w) << 16u);
-            reinterpret_cast<uint4*>(tx_dst)[q] = pk;
+            p2p_st_u4_uncached(tx_dst, q, pk);
             const uint32_t idx = q << 2u;
             h_put += p2p_mix32(pk.x, idx) + p2p_mix32(pk.y, idx + 1u) +
                      p2p_mix32(pk.z, idx + 2u) + p2p_mix32(pk.w, idx + 3u);
@@ -453,18 +440,8 @@ k_p2p_ar_static_hc_write_2rank_bf16(const float* __restrict__ my_y,
         #pragma unroll
         for (uint32_t w = 0u; w < 8u; ++w) tot += s_red[w];
         __hip_atomic_store(&peer_flags[kP2pMaxBlocks + slot * kP2pMaxBlocks + b],
-                           tot + seq * kP2pChkSalt, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
-        __hip_atomic_store(&peer_flags[b], seq, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
-        const unsigned long long t_flag = wall_clock64();
-        uint32_t pspins = 0u;
-        while (static_cast<int32_t>(__hip_atomic_load(&my_flags[b], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM) - seq) < 0) {
-            if (++pspins > 128u) {
-                if (wall_clock64() - t_flag > 400000000ull) __builtin_trap();
-                __builtin_amdgcn_s_sleep(1);
-            }
-        }
+                           tot + seq * kP2pChkSalt, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
     }
-    p2p_lds_barrier();
 
     const uint32_t hn = ((HC_FIXED > 0u) ? HC_FIXED : hc_count) * hidden_dim;
     auto apply_shc_f4 = [&](uint32_t base_e, float4 yv) {
@@ -534,12 +511,12 @@ k_p2p_ar_static_hc_write_2rank_bf16(const float* __restrict__ my_y,
             }
             #pragma unroll
             for (int sh = 16; sh > 0; sh >>= 1) h_chk += __shfl_xor(h_chk, sh, 32);
-            if (lane == 0u) s_red[warp] = h_chk;
+            if (lane == 0u) s_red_rx[warp] = h_chk;
             p2p_lds_barrier();
             if (tid == 0u) {
                 uint32_t tot = 0u;
                 #pragma unroll
-                for (uint32_t w = 0u; w < 8u; ++w) tot += s_red[w];
+                for (uint32_t w = 0u; w < 8u; ++w) tot += s_red_rx[w];
                 const bool ok = ((tot + seq * kP2pChkSalt) == want);
                 if (!ok && (wall_clock64() - t0 > 200000000ull)) __builtin_trap();
                 s_ok = ok ? 1u : 0u;
@@ -579,12 +556,12 @@ k_p2p_ar_static_hc_write_2rank_bf16(const float* __restrict__ my_y,
         }
         #pragma unroll
         for (int sh = 16; sh > 0; sh >>= 1) h_chk += __shfl_xor(h_chk, sh, 32);
-        if (lane == 0u) s_red[warp] = h_chk;
+        if (lane == 0u) s_red_rx[warp] = h_chk;
         p2p_lds_barrier();
         if (tid == 0u) {
             uint32_t tot = 0u;
             #pragma unroll
-            for (uint32_t w = 0u; w < 8u; ++w) tot += s_red[w];
+            for (uint32_t w = 0u; w < 8u; ++w) tot += s_red_rx[w];
             const bool ok = ((tot + seq * kP2pChkSalt) == want);
             if (!ok && (wall_clock64() - t0 > 200000000ull)) __builtin_trap();
             s_ok = ok ? 1u : 0u;
@@ -642,6 +619,7 @@ k_p2p_ar_static_hc_write_read_2rank_bf16(const float* __restrict__ my_y,
     __shared__ uint32_t s_seq;
     __shared__ uint32_t s_slot;
     __shared__ uint32_t s_red[16];
+    __shared__ uint32_t s_red_rx[16];
     __shared__ uint32_t s_ok;
     __shared__ float    s_y[4096];
     __shared__ float    s_w1[16];
@@ -675,7 +653,7 @@ k_p2p_ar_static_hc_write_read_2rank_bf16(const float* __restrict__ my_y,
         pk.y = p2p_f32_to_bf16_bits(my_v0.z) | (p2p_f32_to_bf16_bits(my_v0.w) << 16u);
         pk.z = p2p_f32_to_bf16_bits(my_v1.x) | (p2p_f32_to_bf16_bits(my_v1.y) << 16u);
         pk.w = p2p_f32_to_bf16_bits(my_v1.z) | (p2p_f32_to_bf16_bits(my_v1.w) << 16u);
-        reinterpret_cast<uint4*>(tx_dst)[q] = pk;
+        p2p_st_u4_uncached(tx_dst, q, pk);
         const uint32_t idx = q << 2u;
         tx_chk = p2p_mix32(pk.x, idx) + p2p_mix32(pk.y, idx + 1u) +
                  p2p_mix32(pk.z, idx + 2u) + p2p_mix32(pk.w, idx + 3u);
@@ -745,12 +723,12 @@ k_p2p_ar_static_hc_write_read_2rank_bf16(const float* __restrict__ my_y,
         }
         #pragma unroll
         for (int sh = 16; sh > 0; sh >>= 1) h_chk += __shfl_xor(h_chk, sh, 32);
-        if (lane == 0u) s_red[warp] = h_chk;
+        if (lane == 0u) s_red_rx[warp] = h_chk;
         p2p_lds_barrier();
         if (tid == 0u) {
             uint32_t tot = 0u;
             #pragma unroll
-            for (uint32_t w = 0u; w < 16u; ++w) tot += s_red[w];
+            for (uint32_t w = 0u; w < 16u; ++w) tot += s_red_rx[w];
             const bool ok = ((tot + seq * kP2pChkSalt) == want);
             if (!ok && (wall_clock64() - t0 > 200000000ull)) __builtin_trap();
             s_ok = ok ? 1u : 0u;
@@ -900,6 +878,7 @@ k_p2p_ar_rmsnorm_q8_2rank_bf16(const float* __restrict__ my_x,
     __shared__ uint32_t s_seq;
     __shared__ uint32_t s_slot;
     __shared__ uint32_t s_red[8];
+    __shared__ uint32_t s_red_rx[8];
     __shared__ uint32_t s_ok;
     __shared__ float    s_y[2048];
     __shared__ float    s_w[8];
@@ -932,7 +911,7 @@ k_p2p_ar_rmsnorm_q8_2rank_bf16(const float* __restrict__ my_x,
         pk.y = p2p_f32_to_bf16_bits(my_v0.z) | (p2p_f32_to_bf16_bits(my_v0.w) << 16u);
         pk.z = p2p_f32_to_bf16_bits(my_v1.x) | (p2p_f32_to_bf16_bits(my_v1.y) << 16u);
         pk.w = p2p_f32_to_bf16_bits(my_v1.z) | (p2p_f32_to_bf16_bits(my_v1.w) << 16u);
-        reinterpret_cast<uint4*>(tx_dst)[q] = pk;
+        p2p_st_u4_uncached(tx_dst, q, pk);
         const uint32_t idx = q << 2u;
         tx_chk = p2p_mix32(pk.x, idx) + p2p_mix32(pk.y, idx + 1u) +
                  p2p_mix32(pk.z, idx + 2u) + p2p_mix32(pk.w, idx + 3u);
@@ -974,12 +953,12 @@ k_p2p_ar_rmsnorm_q8_2rank_bf16(const float* __restrict__ my_x,
         }
         #pragma unroll
         for (int sh = 16; sh > 0; sh >>= 1) h_chk += __shfl_xor(h_chk, sh, 32);
-        if (lane == 0u) s_red[warp] = h_chk;
+        if (lane == 0u) s_red_rx[warp] = h_chk;
         p2p_lds_barrier();
         if (tid == 0u) {
             uint32_t tot = 0u;
             #pragma unroll
-            for (uint32_t w = 0u; w < 8u; ++w) tot += s_red[w];
+            for (uint32_t w = 0u; w < 8u; ++w) tot += s_red_rx[w];
             const bool ok = ((tot + seq * kP2pChkSalt) == want);
             if (!ok && (wall_clock64() - t0 > 200000000ull)) __builtin_trap();
             s_ok = ok ? 1u : 0u;
@@ -1095,6 +1074,7 @@ k_p2p_ar_hc_write_norm_q8_2rank_bf16(const float* __restrict__ my_y,
     __shared__ uint32_t s_seq;
     __shared__ uint32_t s_slot;
     __shared__ uint32_t s_red[16];
+    __shared__ uint32_t s_red_rx[16];
     __shared__ uint32_t s_ok;
     __shared__ float    s_y[2048];
     __shared__ float    s_h[4][2048];
@@ -1128,7 +1108,7 @@ k_p2p_ar_hc_write_norm_q8_2rank_bf16(const float* __restrict__ my_y,
         pk.y = p2p_f32_to_bf16_bits(my_v0.z) | (p2p_f32_to_bf16_bits(my_v0.w) << 16u);
         pk.z = p2p_f32_to_bf16_bits(my_v1.x) | (p2p_f32_to_bf16_bits(my_v1.y) << 16u);
         pk.w = p2p_f32_to_bf16_bits(my_v1.z) | (p2p_f32_to_bf16_bits(my_v1.w) << 16u);
-        reinterpret_cast<uint4*>(tx_dst)[q] = pk;
+        p2p_st_u4_uncached(tx_dst, q, pk);
         const uint32_t idx = q << 2u;
         tx_chk = p2p_mix32(pk.x, idx) + p2p_mix32(pk.y, idx + 1u) +
                  p2p_mix32(pk.z, idx + 2u) + p2p_mix32(pk.w, idx + 3u);
@@ -1180,12 +1160,12 @@ k_p2p_ar_hc_write_norm_q8_2rank_bf16(const float* __restrict__ my_y,
         }
         #pragma unroll
         for (int sh = 16; sh > 0; sh >>= 1) h_chk += __shfl_xor(h_chk, sh, 32);
-        if (lane == 0u) s_red[warp] = h_chk;
+        if (lane == 0u) s_red_rx[warp] = h_chk;
         p2p_lds_barrier();
         if (tid == 0u) {
             uint32_t tot = 0u;
             #pragma unroll
-            for (uint32_t w = 0u; w < 16u; ++w) tot += s_red[w];
+            for (uint32_t w = 0u; w < 16u; ++w) tot += s_red_rx[w];
             const bool ok = ((tot + seq * kP2pChkSalt) == want);
             if (!ok && (wall_clock64() - t0 > 200000000ull)) __builtin_trap();
             s_ok = ok ? 1u : 0u;
@@ -1441,13 +1421,10 @@ k_p2p_ar_postnorm_add_prenorm_2rank_bf16(
     const uint32_t lane = tid & 31u;
     const uint32_t warp = tid >> 5u;
 
-    if (tid == 0u) {
-        __hip_atomic_store(&peer_flags[3u * kP2pMaxBlocks], b, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
-    }
-
     __shared__ uint32_t s_seq;
     __shared__ uint32_t s_slot;
     __shared__ uint32_t s_red[16];
+    __shared__ uint32_t s_red_rx[16];
     __shared__ uint32_t s_ok;
     __shared__ float s_flt[16];
 
@@ -1492,7 +1469,7 @@ k_p2p_ar_postnorm_add_prenorm_2rank_bf16(
             pk.y = p2p_f32_to_bf16_bits(xv0[k].z) | (p2p_f32_to_bf16_bits(xv0[k].w) << 16u);
             pk.z = p2p_f32_to_bf16_bits(xv1[k].x) | (p2p_f32_to_bf16_bits(xv1[k].y) << 16u);
             pk.w = p2p_f32_to_bf16_bits(xv1[k].z) | (p2p_f32_to_bf16_bits(xv1[k].w) << 16u);
-            reinterpret_cast<uint4*>(tx_dst)[gq] = pk;
+            p2p_st_u4_uncached(tx_dst, gq, pk);
             const uint32_t idx = gq << 2u;
             h_put += p2p_mix32(pk.x, idx) + p2p_mix32(pk.y, idx + 1u) +
                      p2p_mix32(pk.z, idx + 2u) + p2p_mix32(pk.w, idx + 3u);
@@ -1504,24 +1481,33 @@ k_p2p_ar_postnorm_add_prenorm_2rank_bf16(
     p2p_wait_stores();
     p2p_lds_barrier();
 
-    // 3. Publish checksum + seq to peer & wait for peer flag
+    // 3. Single-atomic release of salted checksum to peer (zero 2nd flag RTT!)
     if (tid == 0u) {
         uint32_t tot = 0u;
         #pragma unroll
         for (uint32_t w = 0u; w < 16u; ++w) tot += s_red[w];
         __hip_atomic_store(&peer_flags[kP2pMaxBlocks + slot * kP2pMaxBlocks + b],
-                           tot + seq * kP2pChkSalt, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
-        __hip_atomic_store(&peer_flags[b], seq, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
-        const unsigned long long t_flag = wall_clock64();
-        uint32_t pspins = 0u;
-        while (static_cast<int32_t>(__hip_atomic_load(&my_flags[b], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM) - seq) < 0) {
-            if (++pspins > 128u) {
-                if (wall_clock64() - t_flag > 400000000ull) __builtin_trap();
-                __builtin_amdgcn_s_sleep(1);
-            }
+                           tot + seq * kP2pChkSalt, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+    }
+
+    // Overlap h_in + w_post DRAM preloads (53 KB for H=6656) into registers with peer PCIe RTT!
+    const float4* h4  = reinterpret_cast<const float4*>(h_in + row_base);
+    const float4* wp4 = reinterpret_cast<const float4*>(w_post);
+    const float4* wn4 = reinterpret_cast<const float4*>(w_pre);
+    float4* ho4       = reinterpret_cast<float4*>(h_out + row_base);
+    float4* yo4       = reinterpret_cast<float4*>(y_out + row_base);
+    uint2* f16_row    = y_f16_u2 ? (y_f16_u2 + static_cast<std::size_t>(b) * (cols >> 2u)) : nullptr;
+    float4 hv0_pre[2], hv1_pre[2], wp0_pre[2], wp1_pre[2];
+    #pragma unroll
+    for (uint32_t k = 0u; k < 2u; ++k) {
+        const uint32_t q = tid + k * 512u;
+        if (q < q4_row) {
+            const uint32_t c0 = q << 1u;
+            const uint32_t c1 = c0 + 1u;
+            hv0_pre[k] = h4[c0];  hv1_pre[k] = h4[c1];
+            wp0_pre[k] = wp4[c0]; wp1_pre[k] = wp4[c1];
         }
     }
-    p2p_lds_barrier();
 
     // 4. Verify peer posted writes landed
     const unsigned long long t0 = (tid == 0u) ? wall_clock64() : 0ull;
@@ -1545,12 +1531,12 @@ k_p2p_ar_postnorm_add_prenorm_2rank_bf16(
         }
         #pragma unroll
         for (int sh = 16; sh > 0; sh >>= 1) h_chk += __shfl_xor(h_chk, sh, 32);
-        if (lane == 0u) s_red[warp] = h_chk;
+        if (lane == 0u) s_red_rx[warp] = h_chk;
         p2p_lds_barrier();
         if (tid == 0u) {
             uint32_t tot = 0u;
             #pragma unroll
-            for (uint32_t w = 0u; w < 16u; ++w) tot += s_red[w];
+            for (uint32_t w = 0u; w < 16u; ++w) tot += s_red_rx[w];
             const bool ok = ((tot + seq * kP2pChkSalt) == want);
             if (!ok && (wall_clock64() - t0 > 200000000ull)) __builtin_trap();
             s_ok = ok ? 1u : 0u;
@@ -1591,14 +1577,7 @@ k_p2p_ar_postnorm_add_prenorm_2rank_bf16(
     p2p_lds_barrier();
     const float inv_post = s_flt[0];
 
-    // 6. Post-norm + Residual add -> store h_out & accumulate pre-norm RMS
-    const float4* h4  = reinterpret_cast<const float4*>(h_in + row_base);
-    const float4* wp4 = reinterpret_cast<const float4*>(w_post);
-    const float4* wn4 = reinterpret_cast<const float4*>(w_pre);
-    float4* ho4       = reinterpret_cast<float4*>(h_out + row_base);
-    float4* yo4       = reinterpret_cast<float4*>(y_out + row_base);
-    uint2* f16_row    = y_f16_u2 ? (y_f16_u2 + static_cast<std::size_t>(b) * (cols >> 2u)) : nullptr;
-
+    // 6. Post-norm + Residual add -> store h_out & accumulate pre-norm RMS (uses RTT-preloaded h_in & w_post!)
     float ss_h = 0.0f;
     #pragma unroll
     for (uint32_t k = 0u; k < 2u; ++k) {
@@ -1606,8 +1585,8 @@ k_p2p_ar_postnorm_add_prenorm_2rank_bf16(
         if (q < q4_row) {
             const uint32_t c0 = q << 1u;
             const uint32_t c1 = c0 + 1u;
-            const float4 wp0 = wp4[c0], wp1 = wp4[c1];
-            const float4 hv0 = h4[c0],  hv1 = h4[c1];
+            const float4 wp0 = wp0_pre[k], wp1 = wp1_pre[k];
+            const float4 hv0 = hv0_pre[k], hv1 = hv1_pre[k];
             if (add_one) {
                 xv0[k] = make_float4(fmaf(xv0[k].x * inv_post, 1.0f + wp0.x, hv0.x),
                                      fmaf(xv0[k].y * inv_post, 1.0f + wp0.y, hv0.y),
@@ -2179,6 +2158,7 @@ k_argmax_batch_stage2(const float* __restrict__ InVal, const int32_t* __restrict
         }
         OutIdx[row] = gi;
         OutVal[row] = gv;
+        __threadfence_system();
     }
 }
 
@@ -2632,6 +2612,15 @@ public:
         (void)hipMalloc(&d_argmax_out_val_, kMaxArgmaxBatch * sizeof(float));
         (void)hipHostMalloc(&h_argmax_pinned_, kMaxArgmaxBatch * sizeof(int32_t));
         (void)hipHostMalloc(&h_argmax_val_pinned_, kMaxArgmaxBatch * sizeof(float));
+        if (h_argmax_pinned_ && h_argmax_val_pinned_) {
+            void* di = nullptr;
+            void* dv = nullptr;
+            if (hipHostGetDevicePointer(&di, h_argmax_pinned_, 0) == hipSuccess &&
+                hipHostGetDevicePointer(&dv, h_argmax_val_pinned_, 0) == hipSuccess && di && dv) {
+                d_argmax_host_idx_ = static_cast<int32_t*>(di);
+                d_argmax_host_val_ = static_cast<float*>(dv);
+            }
+        }
         (void)hipMalloc(&d_lf_rows_, kMaxArgmaxBatch * sizeof(LogitFilterRow));
         (void)hipHostMalloc(&h_lf_rows_pinned_, kMaxArgmaxBatch * sizeof(LogitFilterRow));
         (void)hipStreamCreateWithFlags(&bg_copy_stream_, hipStreamNonBlocking);
@@ -5722,7 +5711,8 @@ public:
                                                  static_cast<const uint8_t*>(b_full.native_handle()),
                                                  static_cast<float*>(logits_scratch.native_handle()),
                                                  d_argmax_val_, d_argmax_idx_,
-                                                 d_argmax_out_, d_argmax_out_val_,
+                                                 d_argmax_host_idx_ ? d_argmax_host_idx_ : d_argmax_out_,
+                                                 d_argmax_host_val_ ? d_argmax_host_val_ : d_argmax_out_val_,
                                                  N, K, static_cast<RadGgmlQ8_1*>(hc_q8_act_->native_handle()))) {
             return Status::unimplemented(std::string("hip op_gemv_u2g64_rerank unsupported dtype: ") + dtype_name(full_dtype));
         }
@@ -5762,7 +5752,8 @@ public:
                                                  static_cast<const uint8_t*>(b_full.native_handle()),
                                                  static_cast<float*>(logits_scratch.native_handle()),
                                                  d_argmax_val_, d_argmax_idx_,
-                                                 d_argmax_out_, d_argmax_out_val_,
+                                                 d_argmax_host_idx_ ? d_argmax_host_idx_ : d_argmax_out_,
+                                                 d_argmax_host_val_ ? d_argmax_host_val_ : d_argmax_out_val_,
                                                  N, K, static_cast<RadGgmlQ8_1*>(hc_q8_act_->native_handle()))) {
             return Status::unimplemented(std::string("hip op_gemv_u4g64_rerank unsupported dtype: ") + dtype_name(full_dtype));
         }
@@ -5906,8 +5897,10 @@ public:
                            static_cast<const float*>(x.native_handle()), d_argmax_val_, d_argmax_idx_, cols);
         Status st = check_launch();
         if (!st) return st;
+        int32_t* out_idx_ptr = d_argmax_host_idx_ ? d_argmax_host_idx_ : d_argmax_out_;
+        float*   out_val_ptr = d_argmax_host_val_ ? d_argmax_host_val_ : d_argmax_out_val_;
         hipLaunchKernelGGL(k_argmax_batch_stage2, dim3(1u, rows), dim3(128u), 0, stream_->handle(),
-                           d_argmax_val_, d_argmax_idx_, d_argmax_out_, d_argmax_out_val_, blocks);
+                           d_argmax_val_, d_argmax_idx_, out_idx_ptr, out_val_ptr, blocks);
         return check_launch();
     }
 
@@ -5916,12 +5909,14 @@ public:
             return Status::invalid_argument("hip op_argmax_batch_read invalid rows");
         }
         (void)hipSetDevice(dev_id_);
-        hipError_t e1 = hipMemcpyAsync(h_argmax_pinned_, d_argmax_out_, rows * sizeof(int32_t),
-                                       hipMemcpyDeviceToHost, stream_->handle());
-        if (e1 != hipSuccess) return Status::device_error(hip_err_str(e1));
-        hipError_t e2 = hipMemcpyAsync(h_argmax_val_pinned_, d_argmax_out_val_, rows * sizeof(float),
-                                       hipMemcpyDeviceToHost, stream_->handle());
-        if (e2 != hipSuccess) return Status::device_error(hip_err_str(e2));
+        if (!d_argmax_host_idx_ || !d_argmax_host_val_) {
+            hipError_t e1 = hipMemcpyAsync(h_argmax_pinned_, d_argmax_out_, rows * sizeof(int32_t),
+                                           hipMemcpyDeviceToHost, stream_->handle());
+            if (e1 != hipSuccess) return Status::device_error(hip_err_str(e1));
+            hipError_t e2 = hipMemcpyAsync(h_argmax_val_pinned_, d_argmax_out_val_, rows * sizeof(float),
+                                           hipMemcpyDeviceToHost, stream_->handle());
+            if (e2 != hipSuccess) return Status::device_error(hip_err_str(e2));
+        }
         Status st = stream_->synchronize();
         if (!st) return st;
         for (uint32_t r = 0u; r < rows; ++r) {
@@ -6113,6 +6108,8 @@ private:
     float* d_argmax_out_val_ = nullptr;
     int32_t* h_argmax_pinned_ = nullptr;
     float* h_argmax_val_pinned_ = nullptr;
+    int32_t* d_argmax_host_idx_ = nullptr;
+    float* d_argmax_host_val_ = nullptr;
     LogitFilterRow* d_lf_rows_ = nullptr;
     LogitFilterRow* h_lf_rows_pinned_ = nullptr;
     const void* hc_norm_ready_h_ = nullptr;

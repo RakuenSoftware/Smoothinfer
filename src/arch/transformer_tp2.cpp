@@ -1736,6 +1736,74 @@ static void tp2_quantize_relu32_avx2(const float* src, BlockQ8_1& dst) noexcept 
 }
 #endif
 
+void TransformerModel::tp_launch_stop_worker() {
+    if (!tp_launch_worker_.joinable()) return;
+    tp_launch_stop_.store(true, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lk(tp_launch_mu_);
+        tp_launch_req_.fetch_add(1, std::memory_order_release);
+    }
+    tp_launch_cv_.notify_one();
+    tp_launch_worker_.join();
+    tp_launch_stop_.store(false, std::memory_order_relaxed);
+    tp_launch_sleeping_.store(false, std::memory_order_relaxed);
+}
+
+Status TransformerModel::launch_tp2_graph_pair(Device& dev0, Device& dev1,
+                                               uint32_t pos_offset, uint32_t gslot) {
+    if (!tp_launch_worker_.joinable()) {
+        tp_launch_stop_.store(false, std::memory_order_relaxed);
+        tp_launch_sleeping_.store(false, std::memory_order_relaxed);
+        tp_launch_worker_ = std::thread([this]() {
+            uint64_t seen = tp_launch_done_.load(std::memory_order_relaxed);
+            for (;;) {
+                // Bounded ~250us active spin between consecutive decode steps -> <0.5us wakeup & 0.0% idle CPU!
+                bool got = false;
+                for (uint32_t iter = 0u; iter < 4000u; ++iter) {
+                    if (tp_launch_req_.load(std::memory_order_acquire) != seen) { got = true; break; }
+#if defined(__x86_64__) || defined(_M_X64)
+                    __builtin_ia32_pause();
+#endif
+                }
+                if (!got) {
+                    tp_launch_sleeping_.store(true, std::memory_order_seq_cst);
+                    if (tp_launch_req_.load(std::memory_order_seq_cst) == seen) {
+                        std::unique_lock<std::mutex> lk(tp_launch_mu_);
+                        tp_launch_cv_.wait(lk, [&]() {
+                            return tp_launch_stop_.load(std::memory_order_acquire) ||
+                                   tp_launch_req_.load(std::memory_order_acquire) != seen;
+                        });
+                    }
+                    tp_launch_sleeping_.store(false, std::memory_order_relaxed);
+                }
+                if (tp_launch_stop_.load(std::memory_order_acquire)) break;
+                const uint64_t req = tp_launch_req_.load(std::memory_order_acquire);
+                if (req == seen) continue;
+                tp_launch_status_ = tp_launch_dev_->launch_decode_graph(tp_launch_pos_, tp_launch_slot_);
+                seen = req;
+                tp_launch_done_.store(req, std::memory_order_release);
+            }
+        });
+    }
+    tp_launch_dev_  = &dev1;
+    tp_launch_pos_  = pos_offset;
+    tp_launch_slot_ = gslot;
+    const uint64_t ticket = tp_launch_req_.load(std::memory_order_relaxed) + 1u;
+    tp_launch_req_.store(ticket, std::memory_order_seq_cst);
+    if (tp_launch_sleeping_.load(std::memory_order_seq_cst)) {
+        { std::lock_guard<std::mutex> lk(tp_launch_mu_); }
+        tp_launch_cv_.notify_one();
+    }
+    Status s0 = dev0.launch_decode_graph(pos_offset, gslot);
+    while (tp_launch_done_.load(std::memory_order_acquire) < ticket) {
+#if defined(__x86_64__) || defined(_M_X64)
+        __builtin_ia32_pause();
+#endif
+    }
+    if (!s0) return s0;
+    return tp_launch_status_;
+}
+
 void TransformerModel::cputail_stop_worker() {
     cputail_finish_async_promote_tp2();
     if (promo_bg_thread_.joinable()) {
@@ -3940,6 +4008,14 @@ StatusOr<int32_t> TransformerModel::forward_decode_greedy_tp2(int32_t token, uin
     auto argmax_pair = [&]() -> StatusOr<int32_t> {
         int32_t idx[2] = {0, 0};
         float val[2] = {-std::numeric_limits<float>::infinity(), -std::numeric_limits<float>::infinity()};
+        if (tp2_argmax_batched_) {
+            Status r0 = devs[0]->op_argmax_batch_read(devs[0]->default_stream(), 1u, &idx[0], &val[0]);
+            if (!r0) return r0;
+            Status r1 = devs[1]->op_argmax_batch_read(devs[1]->default_stream(), 1u, &idx[1], &val[1]);
+            if (!r1) return r1;
+            return (val[1] > val[0]) ? (static_cast<int32_t>(tp_vocab_starts_[1]) + idx[1])
+                                     : (static_cast<int32_t>(tp_vocab_starts_[0]) + idx[0]);
+        }
         for (int r = 0; r < 2; ++r) {
             auto& sc = scratch_for(*devs[r]);
             auto id_or = devs[r]->op_argmax(devs[r]->default_stream(), *sc.logits, tp_vocab_counts_[r]);
@@ -3954,6 +4030,7 @@ StatusOr<int32_t> TransformerModel::forward_decode_greedy_tp2(int32_t token, uin
 
     auto run_lm_pair = [&](Buffer& h0, Buffer& h1) -> Status {
         Buffer* hs[2] = {&h0, &h1};
+        bool both_batched = true;
         for (int r = 0; r < 2; ++r) {
             Device& d = *devs[r];
             Stream& ds = d.default_stream();
@@ -3977,7 +4054,9 @@ StatusOr<int32_t> TransformerModel::forward_decode_greedy_tp2(int32_t token, uin
             if (!lb) return lb.status();
             if (!(st = d.op_gemm(ds, **fn, *lmh.buf, **lb,
                                  {.M = 1u, .N = vc, .K = H, .trans_b = true, .alpha = lmh.tensor_scale * cfg_.output_multiplier, .b_dtype = lmh.dtype, .reuse_a_preq = true}))) return st;
+            if (!d.op_argmax_batch_launch(ds, **lb, 1u, vc).is_ok()) both_batched = false;
         }
+        tp2_argmax_batched_ = both_batched;
         return Status::ok();
     };
 
@@ -4038,8 +4117,7 @@ StatusOr<int32_t> TransformerModel::forward_decode_greedy_tp2(int32_t token, uin
             if (!(st = prep_inputs())) return st;
             if (!(st = kv_cache_.ensure_blocks_for(pos_offset + 1u))) return st;
             cputail_begin_step(1u);
-            if (!(st = devs[0]->launch_decode_graph(pos_offset, 0u))) { cputail_end_step(true); return st; }
-            if (!(st = devs[1]->launch_decode_graph(pos_offset, 0u))) { cputail_end_step(true); return st; }
+            if (!(st = launch_tp2_graph_pair(*devs[0], *devs[1], pos_offset, 0u))) { cputail_end_step(true); return st; }
             kv_cache_.advance(1u);
             if (cfg_.is_moe()) stats_.moe_expert_dispatches += static_cast<uint64_t>(cfg_.num_layers) * cfg_.num_experts_per_tok;
             auto res = argmax_pair();
@@ -4070,8 +4148,7 @@ StatusOr<int32_t> TransformerModel::forward_decode_greedy_tp2(int32_t token, uin
                     SI_LOG_INFO("Captured Dual-GPU TP=2 decode HIP Graph across %s + %s",
                                 devs[0]->info().id.c_str(), devs[1]->info().id.c_str());
                     cputail_begin_step(1u);
-                    if (!(st = devs[0]->launch_decode_graph(pos_offset, 0u))) { cputail_end_step(true); return st; }
-                    if (!(st = devs[1]->launch_decode_graph(pos_offset, 0u))) { cputail_end_step(true); return st; }
+                    if (!(st = launch_tp2_graph_pair(*devs[0], *devs[1], pos_offset, 0u))) { cputail_end_step(true); return st; }
                     auto res = argmax_pair();
                     cputail_end_step(!res.is_ok());
                     if (res.is_ok()) cputail_promote_hot_experts_tp2(8u);

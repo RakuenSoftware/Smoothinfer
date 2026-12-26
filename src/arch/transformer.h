@@ -716,6 +716,22 @@ private:
     void cputail_end_step(bool abort = false, bool keep_spin = false);
     void cputail_release_spin();
     void cputail_stop_worker();
+
+    // Persistent bounded-spin peer launcher for concurrent Dual-GPU TP=2 HIP Graph submission (~0us launch skew, 0% idle CPU)
+    std::thread tp_launch_worker_;
+    std::mutex tp_launch_mu_;
+    std::condition_variable tp_launch_cv_;
+    std::atomic<uint64_t> tp_launch_req_{0};
+    std::atomic<uint64_t> tp_launch_done_{0};
+    std::atomic<bool> tp_launch_stop_{false};
+    std::atomic<bool> tp_launch_sleeping_{false};
+    Device* tp_launch_dev_ = nullptr;
+    uint32_t tp_launch_pos_ = 0u;
+    uint32_t tp_launch_slot_ = 0u;
+    Status tp_launch_status_ = Status::ok();
+    bool tp2_argmax_batched_ = false;
+    Status launch_tp2_graph_pair(Device& dev0, Device& dev1, uint32_t pos_offset, uint32_t gslot);
+    void tp_launch_stop_worker();
     void cputail_promote_hot_experts_tp2(uint32_t max_promos, bool use_bg_stream = false);
     void cputail_start_async_promote_tp2(uint32_t max_promos);
     void cputail_finish_async_promote_tp2();

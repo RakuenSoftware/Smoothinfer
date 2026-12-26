@@ -1726,7 +1726,8 @@ StatusOr<std::unique_ptr<TransformerModel>> TransformerModel::load(
 }
 
 TransformerModel::~TransformerModel() {
-    // Stop GPU-driven CPU tail, Tier 1 GPU promo & Tier 2 RAM background workers FIRST while host_mmaps_ are still valid!
+    // Stop GPU-driven CPU tail, peer graph launcher, Tier 1 GPU promo & Tier 2 RAM background workers FIRST while host_mmaps_ are still valid!
+    tp_launch_stop_worker();
     cputail_stop_worker();
     gpu_exp_cache_.stop();
     ram_exp_cache_.stop();
