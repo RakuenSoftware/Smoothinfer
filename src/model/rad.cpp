@@ -636,20 +636,75 @@ StatusOr<std::unique_ptr<ModelArchive>> load_rad(const std::string& path) {
     read_i({"moe_intermediate_size"}, cfg.moe_intermediate_size);
     read_i({"shared_expert_intermediate_size"}, cfg.shared_expert_intermediate_size);
     read_i({"sliding_window"}, cfg.sliding_window);
+    read_i({"sliding_window_pattern"}, cfg.sliding_window_pattern);
     read_i({"kv_lora_rank"}, cfg.kv_lora_rank);
     read_i({"q_lora_rank"}, cfg.q_lora_rank);
     read_i({"qk_nope_head_dim"}, cfg.qk_nope_head_dim);
     read_i({"qk_rope_head_dim"}, cfg.qk_rope_head_dim);
     read_i({"v_head_dim"}, cfg.v_head_dim);
+    read_i({"rope_dim", "rope.dimension_count"}, cfg.rope_dim);
     read_f({"rms_eps", "rms_norm_eps", "norm_eps"}, cfg.rms_norm_eps);
     read_f({"rope_theta", "rope_parameters.rope_theta"}, cfg.rope_theta);
+    read_f({"attn_logit_softcapping"}, cfg.attn_logit_softcapping);
+    read_f({"final_logit_softcapping"}, cfg.final_logit_softcapping);
+    read_f({"expert_weights_scale", "routed_scaling_factor"}, cfg.expert_weights_scale);
+    read_f({"residual_multiplier", "residual_scale"}, cfg.residual_multiplier);
+    read_f({"output_multiplier", "logit_scale"}, cfg.output_multiplier);
+    read_f({"embedding_multiplier", "embedding_scale"}, cfg.embedding_scale);
+    read_f({"attention_multiplier", "attention.scale"}, cfg.attn_scale);
+    {
+        float qpas = 0.0f;
+        read_f({"query_pre_attn_scalar"}, qpas);
+        if (qpas > 0.0f && cfg.attn_scale == 0.0f) cfg.attn_scale = 1.0f / std::sqrt(qpas);
+        float prf = 0.0f;
+        read_f({"partial_rotary_factor"}, prf);
+        if (prf > 0.0f && prf < 1.0f && cfg.rope_dim == 0 && cfg.head_dim > 0) {
+            cfg.rope_dim = static_cast<uint32_t>(std::lround(cfg.head_dim * prf));
+        }
+    }
+    if (auto it = kv_s.find("scoring_func"); it != kv_s.end() && it->second == "sigmoid") {
+        cfg.expert_gating_sigmoid = true;
+    }
+    if (auto it = kv_i.find("expert_gating_func"); it != kv_i.end() && it->second == 2) {
+        cfg.expert_gating_sigmoid = true;
+    }
+    if (auto it = kv_i.find("norm_topk_prob"); it != kv_i.end()) {
+        cfg.norm_topk_prob = (it->second != 0);
+    } else if (auto it2 = kv_i.find("expert_weights_norm"); it2 != kv_i.end()) {
+        cfg.norm_topk_prob = (it2->second != 0);
+    }
 
     if (auto it = kv_s.find("hidden_act"); it != kv_s.end() && it->second.find("gelu") != std::string::npos) {
         cfg.use_gelu = true;
     }
-    if (cfg.arch.rfind("gemma", 0) == 0) {
+    if (cfg.arch == "gemma4") {
         cfg.use_gelu = true;
-        if (cfg.hidden_size > 0) cfg.embedding_scale = std::sqrt(static_cast<float>(cfg.hidden_size));
+        cfg.rms_norm_add_one = false;
+        cfg.final_norm_add_one = false;
+        cfg.qk_norm_add_one = false;
+        cfg.has_v_norm = true;
+        cfg.attn_scale = 1.0f;
+        if (cfg.hidden_size > 0 && cfg.embedding_scale == 1.0f) {
+            cfg.embedding_scale = std::sqrt(static_cast<float>(cfg.hidden_size));
+        }
+        if (cfg.sliding_window > 0 && cfg.sliding_window_pattern == 0) cfg.sliding_window_pattern = 6;
+        if (cfg.is_moe()) {
+            cfg.parallel_dense_and_moe = true;
+            cfg.gemma4_router = true;
+        }
+    } else if (cfg.arch.rfind("gemma", 0) == 0) {
+        cfg.use_gelu = true;
+        cfg.rms_norm_add_one = true;
+        cfg.final_norm_add_one = true;
+        cfg.qk_norm_add_one = true;
+        if (cfg.hidden_size > 0 && cfg.embedding_scale == 1.0f) {
+            cfg.embedding_scale = std::sqrt(static_cast<float>(cfg.hidden_size));
+        }
+        if (cfg.arch == "gemma2" && cfg.sliding_window > 0 && cfg.sliding_window_pattern == 0) {
+            cfg.sliding_window_pattern = 2;
+        } else if (cfg.arch == "gemma3" && cfg.sliding_window > 0 && cfg.sliding_window_pattern == 0) {
+            cfg.sliding_window_pattern = 6;
+        }
     }
     if (cfg.num_layers == 0) {
         const std::filesystem::path cfg_p = std::filesystem::path(path).parent_path() / "config.json";
@@ -922,6 +977,13 @@ StatusOr<std::unique_ptr<ModelArchive>> load_rad(const std::string& path) {
             archive->tensors.emplace(wt.name, std::move(wt));
         }
         ++n_affine;
+    }
+
+    // Match GGUF interleaved RoPE convention when a .rad file stores GGUF-converted blk.* weights.
+    if (archive->find_tensor("blk.0.attn_q.weight") != nullptr &&
+        (cfg.arch == "llama" || cfg.arch == "mistral" || cfg.arch == "deepseek2" ||
+         cfg.arch == "baichuan" || cfg.arch == "internlm2")) {
+        cfg.rope_neox = false;
     }
 
     // Detect QK-norm, QKV-bias, tied embeddings across HF and GGUF naming conventions.
