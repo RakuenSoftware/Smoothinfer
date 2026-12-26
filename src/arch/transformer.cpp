@@ -5880,9 +5880,11 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
                         }
                         const uint32_t n_gpu = FF - n_npu - n_cpu;
 
-                        if (!(st = fdev.synchronize())) return st;
                         Status gst = Status::ok();
                         if (fdev_is_hip) {
+                            // Zero-bubble pipeline: mark ffn_norm_out ready with Event 3, immediately queue
+                            // GPU gate + up[0..n_gpu) with ZERO GPU idle drain, then host waits ONLY on Event 3!
+                            if (!(st = fdev.record_compute_event(fs, 3u))) return st;
                             gst = fdev.op_gemm(fs, *ffn_norm_out, *lw.ffn_gate.buf, **gate_buf_or,
                                                {.M = seq_q, .N = FF, .K = H, .trans_b = true, .b_dtype = lw.ffn_gate.dtype});
                             if (gst && n_gpu > 0u) {
@@ -5890,7 +5892,9 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
                                                    {.M = seq_q, .N = n_gpu, .K = H, .trans_b = true,
                                                     .b_dtype = lw.ffn_up.dtype, .reuse_a_preq = true, .ldc = FF});
                             }
+                            if (!(st = fdev.wait_compute_event_host(3u))) return st;
                         } else {
+                            if (!(st = fdev.synchronize())) return st;
                             if (!co_gpu_slot_.thr.joinable()) co_gpu_slot_.ensure_started();
                             co_gpu_slot_.submit([&]() -> Status {
                                 Status s0 = fdev.op_gemm(fs, *ffn_norm_out, *lw.ffn_gate.buf, **gate_buf_or,

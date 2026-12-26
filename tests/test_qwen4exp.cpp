@@ -946,11 +946,73 @@ void test_uma_ple_ram_headroom() {
     // 4. Small PLE (<= 64 MiB, e.g. Gemma 4 E2B/E4B or unit tests): always preloads to RAM
     CHECK(si::should_preload_ple_to_ram(32ULL * 1024ULL * 1024ULL, 4ULL * kGiB, trunk_13g, uma_15g, true),
           "Small <= 64 MiB PLE always preloads to RAM on UMA");
+
+    // 5. Discrete GPU Regime 2 (24 GiB trunk > 16 GiB VRAM -> 8 GiB overflow experts need host RAM):
+    //    With 20 GiB free RAM, experts MUST get RAM priority over 10.73 GiB PLE!
+    CHECK(!si::should_preload_ple_to_ram(ple_10g, 20ULL * kGiB, 24ULL * kGiB, 16ULL * kGiB, false),
+          "Discrete GPU Regime 2 must prioritize overflow MoE experts in RAM over PLE");
+
+    // 6. UMA APU Regime 2 (20 GiB trunk > 15.3 GiB UMA -> 4.7 GiB overflow experts need host RAM):
+    //    With 28 GiB free RAM (28 < 10.73 + 2 + 20), experts MUST get RAM priority over PLE!
+    CHECK(!si::should_preload_ple_to_ram(ple_10g, 28ULL * kGiB, 20ULL * kGiB, uma_15g, true),
+          "UMA APU Regime 2 must reserve full trunk (VRAM + RAM experts) over PLE");
+}
+
+void test_ple_parallel_gather_parity() {
+    // Allocate a >16 MiB F32 PLE table so ple_hash_and_gather_f32 executes its ThreadPool parallel path,
+    // and confirm bit-exact parity against single-token sequential gather!
+    const uint32_t hd = 64u;
+    const uint64_t num_rows = 70000u; // 70000 * 64 * 4 = 17.92 MiB > 16 MiB parallel threshold
+    std::vector<float> table_f32(static_cast<std::size_t>(num_rows) * hd);
+    for (std::size_t i = 0; i < table_f32.size(); ++i) {
+        table_f32[i] = static_cast<float>((i * 2654435761u) & 0xFFFFu) * 1e-4f - 3.0f;
+    }
+    si::PleTableView tbl{};
+    tbl.data = table_f32.data();
+    tbl.dtype = si::DType::F32;
+    tbl.num_rows = num_rows;
+    tbl.row_dim = hd;
+    tbl.row_bytes = hd * sizeof(float);
+
+    si::ModelConfig cfg{};
+    cfg.hidden_size = 128u;
+    cfg.hc_count = 2u;
+    cfg.ple_ngram_size = 3u;
+    cfg.ple_heads_per_ngram = 2u;
+    cfg.ple_conv_kernel = 4u;
+    cfg.ple_embed_dim = hd;
+    cfg.ple_eos_token_id = 2;
+
+    const std::vector<int64_t> mults = {17, 31, 73};
+    const std::vector<int64_t> vsizes = {17000, 17000, 17000, 17000};
+    const std::vector<int64_t> offs = {0, 17000, 34000, 51000};
+    const std::vector<int32_t> toks = {10, 42, 7, 100, 2, 55, 88, 99, 13, 21, 34, 55, 89, 144, 233, 377};
+
+    si::PleState st_batch{}, st_seq{};
+    st_batch.init(cfg);
+    st_seq.init(cfg);
+
+    const uint32_t ed = st_batch.embed_dim();
+    std::vector<float> out_batch(toks.size() * ed, 0.0f);
+    std::vector<float> out_seq(toks.size() * ed, 0.0f);
+
+    si::ple_hash_and_gather_f32(st_batch, tbl, toks, mults, vsizes, offs, out_batch.data());
+    for (std::size_t t = 0; t < toks.size(); ++t) {
+        si::ple_hash_and_gather_f32(st_seq, tbl, std::span<const int32_t>(&toks[t], 1),
+                                    mults, vsizes, offs, out_seq.data() + t * ed);
+    }
+    float max_diff = 0.0f;
+    for (std::size_t i = 0; i < out_batch.size(); ++i) {
+        max_diff = std::max(max_diff, std::fabs(out_batch[i] - out_seq[i]));
+    }
+    CHECK(max_diff == 0.0f, "parallel PLE gather bit-exact parity vs sequential");
+    CHECK(st_batch.tok_hist == st_seq.tok_hist, "parallel PLE rolling tok_hist parity");
 }
 
 int main() {
     test_ple_hash_and_conv();
     test_uma_ple_ram_headroom();
+    test_ple_parallel_gather_parity();
     test_gdn_qwen4_sigmoid_and_neg_exp();
     test_iq4_xs_lop3_e2m1_mapping();
     test_synthetic_qwen4exp_end_to_end();
