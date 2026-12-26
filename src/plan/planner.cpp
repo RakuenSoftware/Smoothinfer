@@ -518,12 +518,16 @@ StatusOr<PlacementPlan> PlacementPlanner::plan(const ModelConfig& cfg,
     }
 
     // Role-specialized Hybrid NPU-Prefill + iGPU-Decode attachment (e.g. Phoenix 780M + XDNA1).
-    // Also auto-attach coherent XDNA NPU when --apu-hybrid is enabled alongside xdna:0 for 3-way iGPU+NPU+CPU!
+    // Under --apu-hybrid, auto-attach coherent XDNA NPU for 3-way iGPU+NPU+CPU only when the GPU
+    // supports zero-copy DMA-BUF (e.g. vulkan:0); on hip:0 (no DMA-BUF, where XDNA BO copies contend
+    // on DDR5/45W STAPM), default --apu-hybrid uses the faster 2-way hip:0+cpu:0 split unless
+    // --npu-hybrid is also explicitly requested.
     const bool has_dense_ffn_layers = !cfg.is_moe() || cfg.parallel_dense_and_moe ||
                                       (!cfg.layer_moe_ffn_len.empty());
     if ((opts.enable_npu_hybrid || opts.enable_apu_hybrid) && gemm_npu && has_dense_ffn_layers) {
         for (auto& lp : plan.layers) {
             if (lp.attn_device &&
+                (opts.enable_npu_hybrid || lp.attn_device->info().supports_dmabuf) &&
                 lp.attn_device->info().coherent_host_group_id != 0 &&
                 lp.attn_device->info().coherent_host_group_id == gemm_npu->info().coherent_host_group_id) {
                 lp.prefill_gemm_device = gemm_npu;

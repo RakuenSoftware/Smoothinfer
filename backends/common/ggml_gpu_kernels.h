@@ -3097,6 +3097,100 @@ k_gemv_q5_k_m1(const RadGgmlQ8_1* __restrict__ q8_a, const uint8_t* __restrict__
     }
 }
 
+// 2-row-per-warp Q5_K Decode GEMV (M == 1, N >= 1024): reuses Q8_1 activations across 2 rows,
+// halving activation loads & loop overhead while keeping VGPRs low for full RDNA3/CUDA occupancy!
+__global__ void __launch_bounds__(128)
+k_gemv_q5_k_m1_2r(const RadGgmlQ8_1* __restrict__ q8_a, const uint8_t* __restrict__ B,
+                  float* __restrict__ C, uint32_t N, uint32_t K, std::size_t row_bytes,
+                  float alpha, float beta) {
+    const uint32_t tid   = threadIdx.x;
+    const uint32_t warp  = tid >> 5;
+    const uint32_t lane  = tid & 31u;
+    const uint32_t col0  = (blockIdx.x * 4u + warp) * 2u;
+    if (col0 >= N) return;
+    const bool has1 = (col0 + 1u < N);
+
+    const uint32_t blk_id = lane >> 3u;
+    const uint32_t pair   = (lane & 7u) >> 1u;
+    const uint32_t half   = lane & 1u;
+    const uint32_t u0     = pair << 1u;
+    const uint32_t u1     = u0 + 1u;
+    const uint32_t g0     = half << 2u;
+    const uint32_t n_blks = K >> 8;
+    const uint8_t* w0_row = B + static_cast<std::size_t>(col0) * row_bytes;
+    const uint8_t* w1_row = has1 ? (w0_row + row_bytes) : w0_row;
+
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+    for (uint32_t blk = blk_id; blk < n_blks; blk += 4u) {
+        const RadGgmlQ8_1& x0 = q8_a[blk * 8u + u0];
+        const RadGgmlQ8_1& x1 = q8_a[blk * 8u + u1];
+        const int32_t x0q0 = x0.q[g0 + 0u], x0q1 = x0.q[g0 + 1u], x0q2 = x0.q[g0 + 2u], x0q3 = x0.q[g0 + 3u];
+        const int32_t x1q0 = x1.q[g0 + 0u], x1q1 = x1.q[g0 + 1u], x1q2 = x1.q[g0 + 2u], x1q3 = x1.q[g0 + 3u];
+        const float x0d = x0.d, x1d = x1.d;
+        const float x0s = half ? x0.s1 : x0.s0;
+        const float x1s = half ? x1.s1 : x1.s0;
+
+        {
+            const uint8_t* b = w0_row + static_cast<std::size_t>(blk) * 176u;
+            const uint4 hdr  = __ldg(reinterpret_cast<const uint4*>(b));
+            const uint4 qh4  = __ldg(reinterpret_cast<const uint4*>(b + 16u + (half << 4u)));
+            const uint4 ql4  = __ldg(reinterpret_cast<const uint4*>(b + 48u + (pair << 5u) + (half << 4u)));
+            const float d    = rad_ggml_f16_to_f32(static_cast<uint16_t>(hdr.x & 0xFFFFu));
+            const float dmin = rad_ggml_f16_to_f32(static_cast<uint16_t>(hdr.x >> 16u));
+            uint32_t sc0, mn0, sc1, mn1;
+            q5k_unpack_scales_pair(hdr, pair, sc0, mn0, sc1, mn1);
+            int32_t dp0 = rad_ggml_sdot4(static_cast<int32_t>((ql4.x & 0x0F0F0F0Fu) | (((qh4.x >> u0) & 0x01010101u) << 4u)), x0q0, 0);
+            dp0 = rad_ggml_sdot4(static_cast<int32_t>((ql4.y & 0x0F0F0F0Fu) | (((qh4.y >> u0) & 0x01010101u) << 4u)), x0q1, dp0);
+            dp0 = rad_ggml_sdot4(static_cast<int32_t>((ql4.z & 0x0F0F0F0Fu) | (((qh4.z >> u0) & 0x01010101u) << 4u)), x0q2, dp0);
+            dp0 = rad_ggml_sdot4(static_cast<int32_t>((ql4.w & 0x0F0F0F0Fu) | (((qh4.w >> u0) & 0x01010101u) << 4u)), x0q3, dp0);
+            int32_t dp1 = rad_ggml_sdot4(static_cast<int32_t>(((ql4.x >> 4u) & 0x0F0F0F0Fu) | (((qh4.x >> u1) & 0x01010101u) << 4u)), x1q0, 0);
+            dp1 = rad_ggml_sdot4(static_cast<int32_t>(((ql4.y >> 4u) & 0x0F0F0F0Fu) | (((qh4.y >> u1) & 0x01010101u) << 4u)), x1q1, dp1);
+            dp1 = rad_ggml_sdot4(static_cast<int32_t>(((ql4.z >> 4u) & 0x0F0F0F0Fu) | (((qh4.z >> u1) & 0x01010101u) << 4u)), x1q2, dp1);
+            dp1 = rad_ggml_sdot4(static_cast<int32_t>(((ql4.w >> 4u) & 0x0F0F0F0Fu) | (((qh4.w >> u1) & 0x01010101u) << 4u)), x1q3, dp1);
+            acc0 = fmaf((d * static_cast<float>(sc0)) * x0d, static_cast<float>(dp0), acc0);
+            acc0 = fmaf((d * static_cast<float>(sc1)) * x1d, static_cast<float>(dp1), acc0);
+            acc0 = fmaf(-dmin * static_cast<float>(mn0), x0s, acc0);
+            acc0 = fmaf(-dmin * static_cast<float>(mn1), x1s, acc0);
+        }
+        {
+            const uint8_t* b = w1_row + static_cast<std::size_t>(blk) * 176u;
+            const uint4 hdr  = __ldg(reinterpret_cast<const uint4*>(b));
+            const uint4 qh4  = __ldg(reinterpret_cast<const uint4*>(b + 16u + (half << 4u)));
+            const uint4 ql4  = __ldg(reinterpret_cast<const uint4*>(b + 48u + (pair << 5u) + (half << 4u)));
+            const float d    = rad_ggml_f16_to_f32(static_cast<uint16_t>(hdr.x & 0xFFFFu));
+            const float dmin = rad_ggml_f16_to_f32(static_cast<uint16_t>(hdr.x >> 16u));
+            uint32_t sc0, mn0, sc1, mn1;
+            q5k_unpack_scales_pair(hdr, pair, sc0, mn0, sc1, mn1);
+            int32_t dp0 = rad_ggml_sdot4(static_cast<int32_t>((ql4.x & 0x0F0F0F0Fu) | (((qh4.x >> u0) & 0x01010101u) << 4u)), x0q0, 0);
+            dp0 = rad_ggml_sdot4(static_cast<int32_t>((ql4.y & 0x0F0F0F0Fu) | (((qh4.y >> u0) & 0x01010101u) << 4u)), x0q1, dp0);
+            dp0 = rad_ggml_sdot4(static_cast<int32_t>((ql4.z & 0x0F0F0F0Fu) | (((qh4.z >> u0) & 0x01010101u) << 4u)), x0q2, dp0);
+            dp0 = rad_ggml_sdot4(static_cast<int32_t>((ql4.w & 0x0F0F0F0Fu) | (((qh4.w >> u0) & 0x01010101u) << 4u)), x0q3, dp0);
+            int32_t dp1 = rad_ggml_sdot4(static_cast<int32_t>(((ql4.x >> 4u) & 0x0F0F0F0Fu) | (((qh4.x >> u1) & 0x01010101u) << 4u)), x1q0, 0);
+            dp1 = rad_ggml_sdot4(static_cast<int32_t>(((ql4.y >> 4u) & 0x0F0F0F0Fu) | (((qh4.y >> u1) & 0x01010101u) << 4u)), x1q1, dp1);
+            dp1 = rad_ggml_sdot4(static_cast<int32_t>(((ql4.z >> 4u) & 0x0F0F0F0Fu) | (((qh4.z >> u1) & 0x01010101u) << 4u)), x1q2, dp1);
+            dp1 = rad_ggml_sdot4(static_cast<int32_t>(((ql4.w >> 4u) & 0x0F0F0F0Fu) | (((qh4.w >> u1) & 0x01010101u) << 4u)), x1q3, dp1);
+            acc1 = fmaf((d * static_cast<float>(sc0)) * x0d, static_cast<float>(dp0), acc1);
+            acc1 = fmaf((d * static_cast<float>(sc1)) * x1d, static_cast<float>(dp1), acc1);
+            acc1 = fmaf(-dmin * static_cast<float>(mn0), x0s, acc1);
+            acc1 = fmaf(-dmin * static_cast<float>(mn1), x1s, acc1);
+        }
+    }
+
+    const float sum0 = subwarp32_sum(acc0);
+    const float sum1 = subwarp32_sum(acc1);
+    if (lane == 0u) {
+        float v0 = alpha * sum0;
+        if (beta != 0.0f) v0 += beta * C[col0];
+        C[col0] = v0;
+        if (has1) {
+            float v1 = alpha * sum1;
+            if (beta != 0.0f) v1 += beta * C[col0 + 1u];
+            C[col0 + 1u] = v1;
+        }
+    }
+}
+
 // Multi-token (2 <= M <= 8) Warp-Coalesced Q8_0 GEMV for Speculative Decoding Verify:
 // Reads every 34-byte Q8_0 weight block ONCE from DRAM and computes all MB tokens in registers (4x less DRAM traffic!).
 template <uint32_t MB>
@@ -10550,7 +10644,11 @@ inline bool launch_ggml_gemm(DType dt, StreamT stream, GpuMmaKind mma_kind,
             return true;
         }
         if (use_preq && M == 1u) {
-            k_gemv_q5_k_m1<<<preq_grd, 128u, 0, stream>>>(q8_scratch, B, C, N, K, rb, alpha, beta);
+            if (N >= 1024u) {
+                k_gemv_q5_k_m1_2r<<<(N + 7u) / 8u, 128u, 0, stream>>>(q8_scratch, B, C, N, K, rb, alpha, beta);
+            } else {
+                k_gemv_q5_k_m1<<<preq_grd, 128u, 0, stream>>>(q8_scratch, B, C, N, K, rb, alpha, beta);
+            }
             return true;
         }
         if (use_preq && M >= 2u && M <= 12u) {
