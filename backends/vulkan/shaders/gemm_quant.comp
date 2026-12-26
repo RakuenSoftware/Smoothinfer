@@ -14,7 +14,7 @@ layout(set = 0, binding = 3) readonly buffer BufLut { uint LUT[]; };
 // b_dtype codes:
 // 1 = F16, 2 = BF16, 3 = Q8_0, 4 = Q4_0, 5 = Q4_K, 6 = Q6_K, 7 = FP8_E4M3, 8 = MXFP4,
 // 9 = Q5_K, 10 = Q4_1, 11 = Q5_0, 12 = Q5_1, 13 = Q2_K, 14 = Q3_K, 15 = IQ4_NL, 16 = IQ4_XS,
-// 17 = NVFP4, 18 = NVFP4_SPLIT, 19 = IQ2_XXS, 20 = IQ2_XS, 21 = IQ2_S, 22 = IQ3_XXS, 23 = IQ3_S, 24 = IQ1_S, 25 = IQ1_M, 26 = I8
+// 17 = NVFP4, 18 = NVFP4_SPLIT, 19 = IQ2_XXS, 20 = IQ2_XS, 21 = IQ2_S, 22 = IQ3_XXS, 23 = IQ3_S, 24 = IQ1_S, 25 = IQ1_M, 26 = I8, 27 = MXFP8
 layout(push_constant) uniform Push {
     uint M;
     uint N;
@@ -22,6 +22,7 @@ layout(push_constant) uniform Push {
     uint b_dtype;
     float alpha;
     float beta;
+    uint ldc;
 } pc;
 
 shared vec4 s_sum[4][32];
@@ -972,6 +973,29 @@ void main() {
                     acc = fma(vec4(A[a0 + k], A[a1 + k], A[a2 + k], A[a3 + k]), vec4(gv), acc);
                 }
             }
+        } else if (pc.b_dtype == 27u) {
+            // Native MXFP8 (per-row split: [fp8_e4m3[K] | ue8m0[K/32]], 33B/32 elems)
+            uint nb = pc.K >> 5u;
+            uint row_bytes = pc.K + nb;
+            uint b_row_byte = col * row_bytes;
+            uint sc_row_byte = b_row_byte + pc.K;
+            for (uint blk = tid; blk < nb; blk += 32u) {
+                uint e = read_u8(sc_row_byte + blk);
+                float sc = (e == 255u) ? 0.0 : uintBitsToFloat((e == 0u) ? 0x00400000u : (e << 23u));
+                uint kb = blk << 5u;
+                vec4 s = vec4(0.0);
+                for (uint j = 0u; j < 32u; ++j) {
+                    uint q = read_u8(b_row_byte + kb + j);
+                    float fv = ((q & 0x7Fu) == 0x7Fu) ? 0.0 : fp8_e4m3_to_f32(q);
+                    uint k = kb + j;
+                    if (m_cnt == 1u) {
+                        s.x = fma(A[a0 + k], fv, s.x);
+                    } else {
+                        s = fma(vec4(A[a0 + k], A[a1 + k], A[a2 + k], A[a3 + k]), vec4(fv), s);
+                    }
+                }
+                acc = fma(s, vec4(sc), acc);
+            }
         }
     }
 
@@ -983,21 +1007,22 @@ void main() {
     }
 
     if (tid == 0u && active_col) {
+        uint stride_c = (pc.ldc > 0u) ? pc.ldc : pc.N;
         vec4 res = s_sum[ly][0] * pc.alpha;
         if (m_cnt >= 1u) {
-            uint oi = r0 * pc.N + col;
+            uint oi = r0 * stride_c + col;
             C[oi] = (pc.beta == 0.0) ? res.x : (res.x + pc.beta * C[oi]);
         }
         if (m_cnt >= 2u) {
-            uint oi = (r0 + 1u) * pc.N + col;
+            uint oi = (r0 + 1u) * stride_c + col;
             C[oi] = (pc.beta == 0.0) ? res.y : (res.y + pc.beta * C[oi]);
         }
         if (m_cnt >= 3u) {
-            uint oi = (r0 + 2u) * pc.N + col;
+            uint oi = (r0 + 2u) * stride_c + col;
             C[oi] = (pc.beta == 0.0) ? res.z : (res.z + pc.beta * C[oi]);
         }
         if (m_cnt >= 4u) {
-            uint oi = (r0 + 3u) * pc.N + col;
+            uint oi = (r0 + 3u) * stride_c + col;
             C[oi] = (pc.beta == 0.0) ? res.w : (res.w + pc.beta * C[oi]);
         }
     }

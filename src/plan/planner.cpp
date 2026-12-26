@@ -290,8 +290,9 @@ StatusOr<PlacementPlan> PlacementPlanner::plan(const ModelConfig& cfg,
         const double qd = static_cast<double>(cfg.num_heads * cfg.head_dim);
         const double kvd = static_cast<double>(cfg.num_kv_heads * cfg.head_dim);
         const double ff = static_cast<double>(cfg.intermediate_size);
-        // Approximate per-layer quantized weight footprint (~1 byte/param for Q4/Q8 mix).
-        const double layer_bytes = h * (qd + 2.0 * kvd + h) + 3.0 * h * ff;
+        // Per-layer quantized weight footprint using exact compressed B/param when available.
+        const double bpp_est = (cfg.weight_bytes_per_param > 0.0f) ? static_cast<double>(cfg.weight_bytes_per_param) : 1.0;
+        const double layer_bytes = (h * (qd + 2.0 * kvd + h) + 3.0 * h * ff) * bpp_est;
 
         // Asymmetric PP decode time (sequential across stages) vs Weighted Hetero-TP (summed BW + 2*L collectives).
         double pp_us = 0.0;

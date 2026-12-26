@@ -28,39 +28,6 @@ namespace si {
 
 namespace {
 
-uint64_t tp2_dtype_to_quant_bit(DType dt) noexcept {
-    switch (dt) {
-        case DType::F32:      return QuantBit::F32;
-        case DType::F16:      return QuantBit::F16;
-        case DType::BF16:     return QuantBit::BF16;
-        case DType::FP8_E4M3: return QuantBit::FP8_E4M3;
-        case DType::I8:       return QuantBit::I8;
-        case DType::Q4_0:     return QuantBit::Q4_0;
-        case DType::Q4_1:     return QuantBit::Q4_1;
-        case DType::Q5_0:     return QuantBit::Q5_0;
-        case DType::Q5_1:     return QuantBit::Q5_1;
-        case DType::Q8_0:     return QuantBit::Q8_0;
-        case DType::Q2_K:     return QuantBit::Q2_K;
-        case DType::Q3_K:     return QuantBit::Q3_K;
-        case DType::Q4_K:     return QuantBit::Q4_K;
-        case DType::Q5_K:     return QuantBit::Q5_K;
-        case DType::Q6_K:     return QuantBit::Q6_K;
-        case DType::IQ2_XXS:  return QuantBit::IQ2_XXS;
-        case DType::IQ2_XS:   return QuantBit::IQ2_XS;
-        case DType::IQ2_S:    return QuantBit::IQ2_S;
-        case DType::IQ3_XXS:  return QuantBit::IQ3_XXS;
-        case DType::IQ3_S:    return QuantBit::IQ3_S;
-        case DType::IQ1_S:    return QuantBit::IQ1_S;
-        case DType::IQ1_M:    return QuantBit::IQ1_M;
-        case DType::IQ4_NL:   return QuantBit::IQ4_NL;
-        case DType::IQ4_XS:   return QuantBit::IQ4_XS;
-        case DType::MXFP4:       return QuantBit::MXFP4;
-        case DType::MXFP8:       return QuantBit::MXFP8;
-        case DType::NVFP4:       return QuantBit::NVFP4;
-        case DType::NVFP4_SPLIT: return QuantBit::NVFP4_SPLIT;
-        default:              return 0;
-    }
-}
 
 uint64_t tp2_query_host_avail_bytes() noexcept {
     std::ifstream f("/proc/meminfo");
@@ -166,7 +133,7 @@ StatusOr<WeightBuf> tp2_upload_raw_mode(Device& dev, DType dt, const void* raw_d
         }
     }
     const bool keep_native =
-        !force_f32 && ((dev.info().supported_quants & tp2_dtype_to_quant_bit(dt)) != 0);
+        !force_f32 && ((dev.info().supported_quants & dtype_to_quant_bit(dt)) != 0);
 
     if (keep_native) {
         const std::size_t row_bytes = dtype_nbytes(dt, static_cast<std::size_t>(cols));

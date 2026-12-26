@@ -28,39 +28,6 @@ namespace si {
 
 namespace {
 
-uint64_t dtype_to_quant_bit(DType dt) noexcept {
-    switch (dt) {
-        case DType::F32:      return QuantBit::F32;
-        case DType::F16:      return QuantBit::F16;
-        case DType::BF16:     return QuantBit::BF16;
-        case DType::FP8_E4M3: return QuantBit::FP8_E4M3;
-        case DType::I8:       return QuantBit::I8;
-        case DType::Q4_0:     return QuantBit::Q4_0;
-        case DType::Q4_1:     return QuantBit::Q4_1;
-        case DType::Q5_0:     return QuantBit::Q5_0;
-        case DType::Q5_1:     return QuantBit::Q5_1;
-        case DType::Q8_0:     return QuantBit::Q8_0;
-        case DType::Q2_K:     return QuantBit::Q2_K;
-        case DType::Q3_K:     return QuantBit::Q3_K;
-        case DType::Q4_K:     return QuantBit::Q4_K;
-        case DType::Q5_K:     return QuantBit::Q5_K;
-        case DType::Q6_K:     return QuantBit::Q6_K;
-        case DType::IQ4_NL:   return QuantBit::IQ4_NL;
-        case DType::IQ4_XS:   return QuantBit::IQ4_XS;
-        case DType::IQ2_XXS:  return QuantBit::IQ2_XXS;
-        case DType::IQ2_XS:   return QuantBit::IQ2_XS;
-        case DType::IQ2_S:    return QuantBit::IQ2_S;
-        case DType::IQ3_XXS:  return QuantBit::IQ3_XXS;
-        case DType::IQ3_S:    return QuantBit::IQ3_S;
-        case DType::IQ1_S:    return QuantBit::IQ1_S;
-        case DType::IQ1_M:    return QuantBit::IQ1_M;
-        case DType::MXFP4:       return QuantBit::MXFP4;
-        case DType::MXFP8:       return QuantBit::MXFP8;
-        case DType::NVFP4:       return QuantBit::NVFP4;
-        case DType::NVFP4_SPLIT: return QuantBit::NVFP4_SPLIT;
-        default:              return QuantBit::None;
-    }
-}
 
 const WeightTensor* find_any(const ModelArchive& ar, std::initializer_list<std::string> names) {
     for (const auto& n : names) {
@@ -1444,6 +1411,23 @@ StatusOr<std::unique_ptr<TransformerModel>> TransformerModel::load(
                     }
                 }
             }
+        }
+    } else if (!deferred_moe_layers.empty()) {
+        // Non-uniform MoE (e.g. Unsloth Dynamic UD quants with per-layer mixed IQ2_XS / IQ2_S / IQ3_XXS):
+        // if overflow MoE layers fit comfortably in Host RAM, still preload them into RAM to avoid NVMe thrashing!
+        uint64_t all_moe_bytes = 0u;
+        for (const auto& dm : deferred_moe_layers) {
+            const uint64_t gu_b = dm.stacked_gate_up ? dm.stacked_gate_up->nbytes
+                                                     : ((dm.stacked_gate ? dm.stacked_gate->nbytes : 0u) +
+                                                        (dm.stacked_up ? dm.stacked_up->nbytes : 0u));
+            all_moe_bytes += gu_b + (dm.stacked_down ? dm.stacked_down->nbytes : 0u);
+        }
+        const uint64_t avail_ram = query_host_mem_available_bytes();
+        const uint64_t ram_headroom = (avail_ram >= 8ULL * 1024ULL * 1024ULL * 1024ULL)
+                                          ? (4ULL * 1024ULL * 1024ULL * 1024ULL)
+                                          : (512ULL * 1024ULL * 1024ULL);
+        if (!force_nvme_regime && all_moe_bytes > 0u && avail_ram >= all_moe_bytes + ram_headroom) {
+            use_full_ram_regime = true;
         }
     }
 
@@ -4649,7 +4633,8 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
                                           {.rows = seq_q, .cols = H, .eps = cfg_.rms_norm_eps,
                                            .add_one = cfg_.rms_norm_add_one}))) return r;
                 bool fused_qkv_ok = false;
-                if (seq_q == 1u && !sw.bq.buf && !sw.bk.buf && !sw.bv.buf) {
+                if (seq_q == 1u && !sw.bq.buf && !sw.bk.buf && !sw.bv.buf &&
+                    sw.wq.tensor_scale == 1.0f && sw.wk.tensor_scale == 1.0f && sw.wv.tensor_scale == 1.0f) {
                     Status fr = sdev.op_fused_qkv(ss, **norm_b, *sw.wq.buf, *sw.wk.buf, *sw.wv.buf,
                                                   **q_b, **k_b, **v_b, seq_q, sq_dim, skv_dim, H,
                                                   sw.wq.dtype, sw.wk.dtype, sw.wv.dtype);
@@ -4738,7 +4723,7 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
                                                .add_one = cfg_.rms_norm_add_one}))) return r;
                 h_shards[s] = *h_mid;
                 bool fused_ffn_ok = false;
-                if (seq_q == 1u) {
+                if (seq_q == 1u && sw.ffn_gate.tensor_scale == 1.0f && sw.ffn_up.tensor_scale == 1.0f) {
                     Status fr = sdev.op_fused_gate_up_silu(ss, **fn_b, *sw.ffn_gate.buf, *sw.ffn_up.buf,
                                                            **act_b, seq_q, sff, H,
                                                            sw.ffn_gate.dtype, sw.ffn_up.dtype, cfg_.use_gelu);
@@ -5445,10 +5430,10 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
                     ((lw.wq.dtype == DType::NVFP4 && (seq_q <= 12u || seq_q >= 16u)) ||
                      (lw.wq.dtype == DType::Q8_0 && seq_q >= 1u && seq_q <= 12u))) {
                     const Device::GemmMultiOut mouts[4] = {
-                        {lw.wq.buf.get(),        q_buf.get(),      Q_dim,        0u, Q_dim,        lw.wq.dtype,        1.0f, 0.0f},
-                        {lw.attn_gate.buf.get(), q_gate_buf.get(), Q_dim,        0u, Q_dim,        lw.attn_gate.dtype, 1.0f, 0.0f},
-                        {lw.wk.buf.get(),        k_buf.get(),      layer_kv_dim, 0u, layer_kv_dim, lw.wk.dtype,        1.0f, 0.0f},
-                        {lw.wv.buf.get(),        v_buf.get(),      layer_kv_dim, 0u, layer_kv_dim, lw.wv.dtype,        1.0f, 0.0f},
+                        {lw.wq.buf.get(),        q_buf.get(),      Q_dim,        0u, Q_dim,        lw.wq.dtype,        lw.wq.tensor_scale,        0.0f},
+                        {lw.attn_gate.buf.get(), q_gate_buf.get(), Q_dim,        0u, Q_dim,        lw.attn_gate.dtype, lw.attn_gate.tensor_scale, 0.0f},
+                        {lw.wk.buf.get(),        k_buf.get(),      layer_kv_dim, 0u, layer_kv_dim, lw.wk.dtype,        lw.wk.tensor_scale,        0.0f},
+                        {lw.wv.buf.get(),        v_buf.get(),      layer_kv_dim, 0u, layer_kv_dim, lw.wv.dtype,        lw.wv.tensor_scale,        0.0f},
                     };
                     if (adev.op_gemm_multi(as, *norm_buf, mouts, 4u, seq_q, H).is_ok()) fused_qgkv = true;
                 }
@@ -5493,13 +5478,13 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
                     if (!disable_multi_qkv && seq_q >= 1u && seq_q <= 12u &&
                         lw.wq.dtype == DType::Q8_0 && lw.wk.dtype == DType::Q8_0 && lw.wv.dtype == DType::Q8_0) {
                         const Device::GemmMultiOut mouts[3] = {
-                            {lw.wq.buf.get(), q_buf.get(), Q_dim, 0u, Q_dim, lw.wq.dtype, 1.0f, 0.0f},
-                            {lw.wk.buf.get(), k_buf.get(), layer_kv_dim, 0u, layer_kv_dim, lw.wk.dtype, 1.0f, 0.0f},
-                            {lw.wv.buf.get(), v_buf.get(), layer_kv_dim, 0u, layer_kv_dim, lw.wv.dtype, 1.0f, 0.0f},
+                            {lw.wq.buf.get(), q_buf.get(), Q_dim, 0u, Q_dim, lw.wq.dtype, lw.wq.tensor_scale, 0.0f},
+                            {lw.wk.buf.get(), k_buf.get(), layer_kv_dim, 0u, layer_kv_dim, lw.wk.dtype, lw.wk.tensor_scale, 0.0f},
+                            {lw.wv.buf.get(), v_buf.get(), layer_kv_dim, 0u, layer_kv_dim, lw.wv.dtype, lw.wv.tensor_scale, 0.0f},
                         };
                         if (adev.op_gemm_multi(as, *norm_buf, mouts, 3u, seq_q, H).is_ok()) fused_qkv_done = true;
                     }
-                    if (!fused_qkv_done) {
+                    if (!fused_qkv_done && lw.wq.tensor_scale == 1.0f && lw.wk.tensor_scale == 1.0f && lw.wv.tensor_scale == 1.0f) {
                         Status fq = adev.op_fused_qkv(as, *norm_buf, *lw.wq.buf, *lw.wk.buf, *lw.wv.buf,
                                                       *q_buf, *k_buf, *v_buf, seq_q, Q_dim, layer_kv_dim, H,
                                                       lw.wq.dtype, lw.wk.dtype, lw.wv.dtype);
@@ -5527,8 +5512,8 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
                 if (!disable_multi_kv && !lw.prefill_npu_dev && seq_q >= 1u && seq_q <= 12u &&
                     lw.wk.dtype == DType::Q8_0 && lw.wv.dtype == DType::Q8_0) {
                     const Device::GemmMultiOut mouts[2] = {
-                        {lw.wk.buf.get(), k_buf.get(), layer_kv_dim, 0u, layer_kv_dim, lw.wk.dtype, 1.0f, 0.0f},
-                        {lw.wv.buf.get(), v_buf.get(), layer_kv_dim, 0u, layer_kv_dim, lw.wv.dtype, 1.0f, 0.0f},
+                        {lw.wk.buf.get(), k_buf.get(), layer_kv_dim, 0u, layer_kv_dim, lw.wk.dtype, lw.wk.tensor_scale, 0.0f},
+                        {lw.wv.buf.get(), v_buf.get(), layer_kv_dim, 0u, layer_kv_dim, lw.wv.dtype, lw.wv.tensor_scale, 0.0f},
                     };
                     if (adev.op_gemm_multi(as, *norm_buf, mouts, 2u, seq_q, H).is_ok()) kv_fused = true;
                 }
@@ -5829,7 +5814,7 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
                 bool fused_ffn_done = false;
                 bool fused_down_done = false;
                 BufferPtr act_buf_ptr;
-                if (!use_npu_ffn && seq_q <= 8u) {
+                if (!use_npu_ffn && seq_q <= 8u && lw.ffn_gate.tensor_scale == 1.0f && lw.ffn_up.tensor_scale == 1.0f) {
                     auto act_buf_or = ensure_scratch(fdev, fsc.act, ff_bytes);
                     if (!act_buf_or) {
                         return Status::out_of_memory("FFN scratch allocation failed");
@@ -6331,6 +6316,28 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
                 const std::size_t d_eb = lw.moe_down_exps.buf ? (static_cast<std::size_t>(exp_dim) * dtype_nbytes(lw.moe_down_exps.dtype, FF)) : 0u;
                 const float* bias_p = lw.moe_exp_probs_b_host.empty() ? nullptr : lw.moe_exp_probs_b_host.data();
 
+                // Reuse per-call expert scratch buffers across all tokens & experts (zero per-expert allocate churn!).
+                BufferPtr fb_in, fb_g, fb_u, fb_d, fb_egate, fb_eup, fb_eact, fb_eout;
+                if (use_stacked_fallback) {
+                    auto r_in  = fdev.allocate(tok_in_bytes);
+                    auto r_u   = fdev.allocate(u_eb);
+                    auto r_d   = fdev.allocate(d_eb);
+                    auto r_eup = fdev.allocate(tok_ff_bytes);
+                    auto r_act = fdev.allocate(tok_ff_bytes);
+                    auto r_out = fdev.allocate(tok_in_bytes);
+                    if (!r_in || !r_u || !r_d || !r_eup || !r_act || !r_out) {
+                        return Status::out_of_memory("MoE fallback scratch allocation failed");
+                    }
+                    fb_in = std::move(*r_in); fb_u = std::move(*r_u); fb_d = std::move(*r_d);
+                    fb_eup = std::move(*r_eup); fb_eact = std::move(*r_act); fb_eout = std::move(*r_out);
+                    if (lw.moe_gate_exps.buf) {
+                        auto r_g = fdev.allocate(g_eb);
+                        auto r_eg = fdev.allocate(tok_ff_bytes);
+                        if (!r_g || !r_eg) return Status::out_of_memory("MoE fallback gate allocation failed");
+                        fb_g = std::move(*r_g); fb_egate = std::move(*r_eg);
+                    }
+                }
+
                 for (uint32_t t = 0; t < seq_q; ++t) {
                     std::vector<std::pair<float, uint32_t>> scored;
                     scored.reserve(E);
@@ -6362,40 +6369,20 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
                         ++stats_.moe_expert_dispatches;
 
                         if (use_stacked_fallback) {
-                            auto e_in_or  = fdev.allocate(tok_in_bytes);
-                            auto u_b_or   = fdev.allocate(u_eb);
-                            auto d_b_or   = fdev.allocate(d_eb);
-                            auto e_up_or  = fdev.allocate(tok_ff_bytes);
-                            auto e_act_or = fdev.allocate(tok_ff_bytes);
-                            auto e_out_or = fdev.allocate(tok_in_bytes);
-                            if (!e_in_or || !u_b_or || !d_b_or || !e_up_or || !e_act_or || !e_out_or) {
-                                return Status::out_of_memory("MoE fallback scratch allocation failed");
-                            }
-                            auto e_in = std::move(*e_in_or);
-                            auto u_b  = std::move(*u_b_or);
-                            auto d_b  = std::move(*d_b_or);
-                            auto e_up = std::move(*e_up_or);
-                            auto e_act = std::move(*e_act_or);
-                            auto e_out = std::move(*e_out_or);
-                            if (!(st = transfer_buffer(fdev, *exp_in_buf, t * tok_in_bytes, fdev, *e_in, 0, tok_in_bytes))) return st;
-                            if (!(st = transfer_buffer(fdev, *lw.moe_up_exps.buf,   eid * u_eb, fdev, *u_b, 0, u_eb))) return st;
-                            if (!(st = transfer_buffer(fdev, *lw.moe_down_exps.buf, eid * d_eb, fdev, *d_b, 0, d_eb))) return st;
+                            if (!(st = transfer_buffer(fdev, *exp_in_buf, t * tok_in_bytes, fdev, *fb_in, 0, tok_in_bytes))) return st;
+                            if (!(st = transfer_buffer(fdev, *lw.moe_up_exps.buf,   eid * u_eb, fdev, *fb_u, 0, u_eb))) return st;
+                            if (!(st = transfer_buffer(fdev, *lw.moe_down_exps.buf, eid * d_eb, fdev, *fb_d, 0, d_eb))) return st;
                             if (lw.moe_gate_exps.buf) {
-                                auto g_b_or = fdev.allocate(g_eb);
-                                auto e_gate_or = fdev.allocate(tok_ff_bytes);
-                                if (!g_b_or || !e_gate_or) return Status::out_of_memory("MoE fallback gate allocation failed");
-                                auto g_b = std::move(*g_b_or);
-                                auto e_gate = std::move(*e_gate_or);
-                                if (!(st = transfer_buffer(fdev, *lw.moe_gate_exps.buf, eid * g_eb, fdev, *g_b, 0, g_eb))) return st;
-                                if (!(st = fdev.op_gemm(fs, *e_in, *g_b, *e_gate, {.M = 1, .N = FF, .K = exp_dim, .trans_b = true, .b_dtype = lw.moe_gate_exps.dtype}))) return st;
-                                if (!(st = fdev.op_gemm(fs, *e_in, *u_b, *e_up,   {.M = 1, .N = FF, .K = exp_dim, .trans_b = true, .b_dtype = lw.moe_up_exps.dtype}))) return st;
-                                if (!(st = fdev.op_silu_mul(fs, *e_gate, *e_up, *e_act, {.count = FF, .gelu = cfg_.use_gelu}))) return st;
+                                if (!(st = transfer_buffer(fdev, *lw.moe_gate_exps.buf, eid * g_eb, fdev, *fb_g, 0, g_eb))) return st;
+                                if (!(st = fdev.op_gemm(fs, *fb_in, *fb_g, *fb_egate, {.M = 1, .N = FF, .K = exp_dim, .trans_b = true, .alpha = lw.moe_gate_exps.tensor_scale, .b_dtype = lw.moe_gate_exps.dtype}))) return st;
+                                if (!(st = fdev.op_gemm(fs, *fb_in, *fb_u, *fb_eup,   {.M = 1, .N = FF, .K = exp_dim, .trans_b = true, .alpha = lw.moe_up_exps.tensor_scale,   .b_dtype = lw.moe_up_exps.dtype}))) return st;
+                                if (!(st = fdev.op_silu_mul(fs, *fb_egate, *fb_eup, *fb_eact, {.count = FF, .gelu = cfg_.use_gelu}))) return st;
                             } else {
-                                if (!(st = fdev.op_gemm(fs, *e_in, *u_b, *e_up, {.M = 1, .N = FF, .K = exp_dim, .trans_b = true, .b_dtype = lw.moe_up_exps.dtype}))) return st;
-                                if (!(st = run_relu_clamp_sqr(fdev, *e_up, *e_act, FF))) return st;
+                                if (!(st = fdev.op_gemm(fs, *fb_in, *fb_u, *fb_eup, {.M = 1, .N = FF, .K = exp_dim, .trans_b = true, .alpha = lw.moe_up_exps.tensor_scale, .b_dtype = lw.moe_up_exps.dtype}))) return st;
+                                if (!(st = run_relu_clamp_sqr(fdev, *fb_eup, *fb_eact, FF))) return st;
                             }
-                            if (!(st = fdev.op_gemm(fs, *e_act, *d_b, *e_out, {.M = 1, .N = exp_dim, .K = FF, .trans_b = true, .b_dtype = lw.moe_down_exps.dtype}))) return st;
-                            if (!(st = fdev.copy_from_device(exp_out_host.data(), *e_out, 0, tok_in_bytes))) return st;
+                            if (!(st = fdev.op_gemm(fs, *fb_eact, *fb_d, *fb_eout, {.M = 1, .N = exp_dim, .K = FF, .trans_b = true, .alpha = lw.moe_down_exps.tensor_scale, .b_dtype = lw.moe_down_exps.dtype}))) return st;
+                            if (!(st = fdev.copy_from_device(exp_out_host.data(), *fb_eout, 0, tok_in_bytes))) return st;
                         } else {
                             const auto& ew = lw.experts[eid];
                             Device& edev = *ew.device;
@@ -6407,14 +6394,14 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
                             auto e_out  = *edev.allocate(tok_in_bytes);
                             if (ew.gate.buf) {
                                 auto e_gate = *edev.allocate(tok_ff_bytes);
-                                if (!(st = edev.op_gemm(es, *e_in, *ew.gate.buf, *e_gate, {.M = 1, .N = FF, .K = exp_dim, .trans_b = true, .b_dtype = ew.gate.dtype}))) return st;
-                                if (!(st = edev.op_gemm(es, *e_in, *ew.up.buf,   *e_up,   {.M = 1, .N = FF, .K = exp_dim, .trans_b = true, .b_dtype = ew.up.dtype}))) return st;
+                                if (!(st = edev.op_gemm(es, *e_in, *ew.gate.buf, *e_gate, {.M = 1, .N = FF, .K = exp_dim, .trans_b = true, .alpha = ew.gate.tensor_scale, .b_dtype = ew.gate.dtype}))) return st;
+                                if (!(st = edev.op_gemm(es, *e_in, *ew.up.buf,   *e_up,   {.M = 1, .N = FF, .K = exp_dim, .trans_b = true, .alpha = ew.up.tensor_scale,   .b_dtype = ew.up.dtype}))) return st;
                                 if (!(st = edev.op_silu_mul(es, *e_gate, *e_up, *e_act, {.count = FF, .gelu = cfg_.use_gelu}))) return st;
                             } else {
-                                if (!(st = edev.op_gemm(es, *e_in, *ew.up.buf, *e_up, {.M = 1, .N = FF, .K = exp_dim, .trans_b = true, .b_dtype = ew.up.dtype}))) return st;
+                                if (!(st = edev.op_gemm(es, *e_in, *ew.up.buf, *e_up, {.M = 1, .N = FF, .K = exp_dim, .trans_b = true, .alpha = ew.up.tensor_scale, .b_dtype = ew.up.dtype}))) return st;
                                 if (!(st = run_relu_clamp_sqr(edev, *e_up, *e_act, FF))) return st;
                             }
-                            if (!(st = edev.op_gemm(es, *e_act, *ew.down.buf, *e_out, {.M = 1, .N = exp_dim, .K = FF, .trans_b = true, .b_dtype = ew.down.dtype}))) return st;
+                            if (!(st = edev.op_gemm(es, *e_act, *ew.down.buf, *e_out, {.M = 1, .N = exp_dim, .K = FF, .trans_b = true, .alpha = ew.down.tensor_scale, .b_dtype = ew.down.dtype}))) return st;
                             if (!(st = edev.copy_from_device(exp_out_host.data(), *e_out, 0, tok_in_bytes))) return st;
                         }
                         float* dst_tok = moe_accum_host.data() + static_cast<std::size_t>(t) * exp_dim;
@@ -6463,7 +6450,7 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
                     if (!su_or || !sa_or || !so_or) return Status::out_of_memory("shared expert scratch failed");
                     if (shexp_gated) {
                         bool fused_sh_gu = false;
-                        if (seq_q == 1u) {
+                        if (seq_q == 1u && lw.shexp_gate.tensor_scale == 1.0f && lw.shexp_up.tensor_scale == 1.0f) {
                             fused_sh_gu = fdev.op_fused_gate_up_silu(fs, *ffn_norm_out,
                                                                      *lw.shexp_gate.buf, *lw.shexp_up.buf, **sa_or,
                                                                      seq_q, sff, H,

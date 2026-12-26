@@ -9,7 +9,7 @@ layout(set = 0, binding = 3) readonly buffer BufLut { uint LUT[]; };
 // weight_dtype:
 // 0 = F32, 1 = F16, 2 = BF16, 3 = Q8_0, 4 = Q4_0, 5 = Q4_K, 6 = Q6_K, 7 = FP8_E4M3, 8 = MXFP4,
 // 9 = Q5_K, 10 = Q4_1, 11 = Q5_0, 12 = Q5_1, 13 = Q2_K, 14 = Q3_K, 15 = IQ4_NL, 16 = IQ4_XS,
-// 17 = NVFP4, 18 = NVFP4_SPLIT, 19 = IQ2_XXS, 20 = IQ2_XS, 21 = IQ2_S, 22 = IQ3_XXS, 23 = IQ3_S, 24 = IQ1_S, 25 = IQ1_M, 26 = I8
+// 17 = NVFP4, 18 = NVFP4_SPLIT, 19 = IQ2_XXS, 20 = IQ2_XS, 21 = IQ2_S, 22 = IQ3_XXS, 23 = IQ3_S, 24 = IQ1_S, 25 = IQ1_M, 26 = I8, 27 = MXFP8
 layout(push_constant) uniform Push {
     uint tokens;
     uint hidden_dim;
@@ -396,6 +396,16 @@ void main() {
     } else if (pc.weight_dtype == 26u) {
         // Native I8
         val = float(int(read_u8(utid * pc.hidden_dim + d) << 24u) >> 24);
+        } else if (pc.weight_dtype == 27u) {
+        // Native MXFP8 (per-row split: [fp8_e4m3[H] | ue8m0[H/32]])
+        uint nb = pc.hidden_dim >> 5u;
+        uint row_bytes = pc.hidden_dim + nb;
+        uint rbase = utid * row_bytes;
+        uint e = read_u8(rbase + pc.hidden_dim + (d >> 5u));
+        float sc = (e == 255u) ? 0.0 : uintBitsToFloat((e == 0u) ? 0x00400000u : (e << 23u));
+        uint q = read_u8(rbase + d);
+        float fv = ((q & 0x7Fu) == 0x7Fu) ? 0.0 : fp8_e4m3_to_f32(q);
+        val = fv * sc;
     }
     Out[idx] = val * pc.scale;
 }

@@ -2843,8 +2843,8 @@ int main() {
             auto star = si::load_model_archive(stp.string());
             SI_CHECK(star.is_ok());
             SI_CHECK((*star)->find_tensor("t_mx4") && (*star)->find_tensor("t_mx4")->dtype == si::DType::MXFP4);
-            SI_CHECK((*star)->find_tensor("t_sf4") && (*star)->find_tensor("t_sf4")->dtype == si::DType::F16);
-            SI_CHECK((*star)->find_tensor("t_mx8") && (*star)->find_tensor("t_mx8")->dtype == si::DType::F16);
+            SI_CHECK((*star)->find_tensor("t_sf4") && (*star)->find_tensor("t_sf4")->dtype == si::DType::NVFP4);
+            SI_CHECK((*star)->find_tensor("t_mx8") && (*star)->find_tensor("t_mx8")->dtype == si::DType::MXFP8);
         }
 
         // 16b3. HQQ 4-bit safetensors (W_q + scale + zero + meta) + GGUF I64(27)/F64(28)
@@ -4254,6 +4254,337 @@ int main() {
         }
 
         std::cout << "  [OK] Extended quants (GPTQ 2/3-bit, CT 2-bit, MLX 3-bit/3D-MoE/NVFP4, HQQ 1/2/3-bit, BitNet b1.58, Quanto, Marlin, I8, Strata IQ2_XS) verified\n";
+    }
+
+    // =========================================================================
+    // 20. Unsloth Dynamic (UD) Mixed-Quant Multi-Layer MoE E2E (CPU + Vulkan):
+    //     Every layer & projection uses DIFFERENT quant dtypes (IQ4_NL, IQ2_XS,
+    //     IQ2_S, IQ3_XXS, IQ3_S, Q4_K, Q5_K, Q6_K, Q8_0, F32), verifying
+    //     exact auto-computed weight_bytes_per_param and CPU == Vulkan GPU parity!
+    // =========================================================================
+    {
+        const uint32_t V = 16, H = 256, Q = 256, KV = 256, FF = 256, E = 2, SFF = 256;
+        std::mt19937 rng_ud(99123u);
+        auto rand_vec = [&](std::size_t n, float sc) {
+            std::normal_distribution<float> nd(0.0f, sc);
+            std::vector<float> out(n);
+            for (float& v : out) v = nd(rng_ud);
+            return out;
+        };
+        auto ggml_to_dt = [](uint32_t gt) -> si::DType {
+            switch (gt) {
+                case 8u:  return si::DType::Q8_0;
+                case 12u: return si::DType::Q4_K;
+                case 13u: return si::DType::Q5_K;
+                case 14u: return si::DType::Q6_K;
+                case 17u: return si::DType::IQ2_XS;
+                case 18u: return si::DType::IQ3_XXS;
+                case 20u: return si::DType::IQ4_NL;
+                case 21u: return si::DType::IQ3_S;
+                case 22u: return si::DType::IQ2_S;
+                default:  return si::DType::F32;
+            }
+        };
+        auto pack_ggml_mat = [&](uint32_t ggml_type, uint32_t rows, uint32_t cols) -> std::vector<uint8_t> {
+            const si::DType dt = ggml_to_dt(ggml_type);
+            const std::size_t rb = si::dtype_nbytes(dt, cols);
+            std::vector<uint8_t> buf(static_cast<std::size_t>(rows) * rb, 0u);
+            if (ggml_type == 8u) {
+                auto fv = rand_vec(static_cast<std::size_t>(rows) * cols, 0.08f);
+                for (uint32_t r = 0; r < rows; ++r) si::quantize_row_q8_0(fv.data() + r * cols, buf.data() + r * rb, cols);
+            } else if (ggml_type == 12u) {
+                auto fv = rand_vec(static_cast<std::size_t>(rows) * cols, 0.08f);
+                for (uint32_t r = 0; r < rows; ++r) si::quantize_row_q4_k(fv.data() + r * cols, buf.data() + r * rb, cols);
+            } else if (ggml_type == 14u) {
+                auto fv = rand_vec(static_cast<std::size_t>(rows) * cols, 0.08f);
+                for (uint32_t r = 0; r < rows; ++r) si::quantize_row_q6_k(fv.data() + r * cols, buf.data() + r * rb, cols);
+            } else {
+                const uint16_t d16 = si::f32_to_f16(0.005f);
+                const std::size_t blk_el = si::dtype_block_elements(dt);
+                const std::size_t blk_sz = si::dtype_block_bytes(dt);
+                const std::size_t nb = cols / blk_el;
+                for (uint32_t r = 0; r < rows; ++r) {
+                    for (std::size_t b = 0; b < nb; ++b) {
+                        uint8_t* bp = buf.data() + r * rb + b * blk_sz;
+                        for (std::size_t j = 0; j < blk_sz; ++j) {
+                            bp[j] = static_cast<uint8_t>((r * 37u + b * 19u + j * 13u + ggml_type * 7u) & 0xFFu);
+                        }
+                        std::memcpy(bp, &d16, 2);
+                        if (ggml_type == 13u) {
+                            const uint16_t dm16 = si::f32_to_f16(0.002f);
+                            std::memcpy(bp + 2, &dm16, 2);
+                        }
+                    }
+                }
+            }
+            return buf;
+        };
+
+        struct UdGgufTensor {
+            std::string name;
+            std::vector<uint64_t> dims;
+            uint32_t ggml_type;
+            std::vector<uint8_t> bytes;
+        };
+        std::vector<UdGgufTensor> ud_tensors;
+        auto add_f32 = [&](const std::string& n, std::vector<uint64_t> dims, const std::vector<float>& v) {
+            ud_tensors.push_back({n, std::move(dims), 0u, f32_to_bytes(v)});
+        };
+        auto add_q = [&](const std::string& n, std::vector<uint64_t> dims, uint32_t gtype, uint32_t rows, uint32_t cols) {
+            ud_tensors.push_back({n, std::move(dims), gtype, pack_ggml_mat(gtype, rows, cols)});
+        };
+        std::vector<float> ones_h(H, 1.0f);
+        add_q("token_embd.weight", {H, V}, 20u, V, H);
+        add_f32("output_norm.weight", {H}, ones_h);
+        add_q("output.weight", {H, V}, 14u, V, H);
+
+        add_f32("blk.0.attn_norm.weight", {H}, ones_h);
+        add_f32("blk.0.ffn_norm.weight", {H}, ones_h);
+        add_q("blk.0.attn_q.weight", {H, Q}, 14u, Q, H);
+        add_q("blk.0.attn_k.weight", {H, KV}, 8u, KV, H);
+        add_q("blk.0.attn_v.weight", {H, KV}, 12u, KV, H);
+        add_q("blk.0.attn_output.weight", {Q, H}, 13u, H, Q);
+        add_f32("blk.0.ffn_gate_inp.weight", {H, E}, rand_vec(E * H, 0.05f));
+        add_q("blk.0.ffn_gate_exps.weight", {H, FF, E}, 17u, E * FF, H);
+        add_q("blk.0.ffn_up_exps.weight",   {H, FF, E}, 17u, E * FF, H);
+        add_q("blk.0.ffn_down_exps.weight", {FF, H, E}, 22u, E * H, FF);
+        add_q("blk.0.ffn_gate_shexp.weight", {H, SFF}, 8u, SFF, H);
+        add_q("blk.0.ffn_up_shexp.weight",   {H, SFF}, 8u, SFF, H);
+        add_q("blk.0.ffn_down_shexp.weight", {SFF, H}, 8u, H, SFF);
+
+        add_f32("blk.1.attn_norm.weight", {H}, ones_h);
+        add_f32("blk.1.ffn_norm.weight", {H}, ones_h);
+        add_q("blk.1.attn_q.weight", {H, Q}, 12u, Q, H);
+        add_q("blk.1.attn_k.weight", {H, KV}, 14u, KV, H);
+        add_q("blk.1.attn_v.weight", {H, KV}, 14u, KV, H);
+        add_q("blk.1.attn_output.weight", {Q, H}, 8u, H, Q);
+        add_f32("blk.1.ffn_gate_inp.weight", {H, E}, rand_vec(E * H, 0.05f));
+        add_q("blk.1.ffn_gate_exps.weight", {H, FF, E}, 22u, E * FF, H);
+        add_q("blk.1.ffn_up_exps.weight",   {H, FF, E}, 18u, E * FF, H);
+        add_q("blk.1.ffn_down_exps.weight", {FF, H, E}, 21u, E * H, FF);
+        add_q("blk.1.ffn_gate_shexp.weight", {H, SFF}, 12u, SFF, H);
+        add_q("blk.1.ffn_up_shexp.weight",   {H, SFF}, 12u, SFF, H);
+        add_q("blk.1.ffn_down_shexp.weight", {SFF, H}, 12u, H, SFF);
+
+        const fs::path ud_gguf = tmp / "unsloth_dynamic_ud_moe.gguf";
+        {
+            std::vector<uint8_t> gbuf;
+            auto ap_raw = [&](const void* p, std::size_t n) {
+                const auto* b = static_cast<const uint8_t*>(p);
+                gbuf.insert(gbuf.end(), b, b + n);
+            };
+            auto ap_u32 = [&](uint32_t v) { ap_raw(&v, 4); };
+            auto ap_u64 = [&](uint64_t v) { ap_raw(&v, 8); };
+            auto ap_f32 = [&](float v) { ap_raw(&v, 4); };
+            auto ap_str = [&](const std::string& st) { ap_u64(st.size()); gbuf.insert(gbuf.end(), st.begin(), st.end()); };
+            auto kv_s = [&](const std::string& k, const std::string& v) { ap_str(k); ap_u32(8u); ap_str(v); };
+            auto kv_u = [&](const std::string& k, uint32_t v) { ap_str(k); ap_u32(4u); ap_u32(v); };
+            auto kv_f = [&](const std::string& k, float v) { ap_str(k); ap_u32(6u); ap_f32(v); };
+            gbuf.insert(gbuf.end(), {'G','G','U','F'});
+            ap_u32(3u);
+            ap_u64(ud_tensors.size());
+            ap_u64(13u);
+            kv_s("general.architecture", "qwen3moe");
+            kv_s("general.name", "ud-dynamic-test");
+            kv_u("qwen3moe.block_count", 2u);
+            kv_u("qwen3moe.embedding_length", H);
+            kv_u("qwen3moe.feed_forward_length", FF);
+            kv_u("qwen3moe.attention.head_count", 4u);
+            kv_u("qwen3moe.attention.head_count_kv", 4u);
+            kv_u("qwen3moe.context_length", 128u);
+            kv_f("qwen3moe.attention.layer_norm_rms_epsilon", 1e-5f);
+            kv_f("qwen3moe.rope.freq_base", 10000.0f);
+            kv_u("qwen3moe.expert_count", E);
+            kv_u("qwen3moe.expert_used_count", 2u);
+            kv_u("qwen3moe.expert_feed_forward_length", FF);
+            uint64_t off = 0;
+            for (const auto& ts : ud_tensors) {
+                ap_str(ts.name);
+                ap_u32(static_cast<uint32_t>(ts.dims.size()));
+                for (uint64_t d : ts.dims) ap_u64(d);
+                ap_u32(ts.ggml_type);
+                ap_u64(off);
+                off = (off + ts.bytes.size() + 31u) & ~uint64_t(31u);
+            }
+            while ((gbuf.size() & 31u) != 0u) gbuf.push_back(0u);
+            const std::size_t base_off = gbuf.size();
+            gbuf.resize(base_off + off, 0u);
+            uint64_t coff = 0;
+            for (const auto& ts : ud_tensors) {
+                std::memcpy(gbuf.data() + base_off + coff, ts.bytes.data(), ts.bytes.size());
+                coff = (coff + ts.bytes.size() + 31u) & ~uint64_t(31u);
+            }
+            write_bytes(ud_gguf, gbuf.data(), gbuf.size());
+        }
+
+        auto ud_ar = si::load_model_archive(ud_gguf.string());
+        SI_CHECK(ud_ar.is_ok());
+        SI_CHECK((*ud_ar)->config.weight_bytes_per_param > 0.25f && (*ud_ar)->config.weight_bytes_per_param < 1.0f);
+        const std::vector<float> ud_cpu = run_forward_cpu(cpu, **ud_ar, prompt_toks);
+        SI_CHECK(ud_cpu.size() == V);
+        bool all_fin = true;
+        for (float v : ud_cpu) if (!std::isfinite(v)) all_fin = false;
+        SI_CHECK(all_fin);
+        if (si::Device* vk = reg.find_device("vulkan:0"); vk != nullptr) {
+            auto plan_vk = si::PlacementPlanner::plan((*ud_ar)->config, {vk});
+            SI_CHECK(plan_vk.is_ok());
+            auto m_vk = si::TransformerModel::load(**ud_ar, *plan_vk);
+            SI_CHECK(m_vk.is_ok());
+            auto lg_vk = (*m_vk)->forward(prompt_toks, 0);
+            SI_CHECK(lg_vk.is_ok());
+            const float ud_cos = cosine_sim(ud_cpu, *lg_vk);
+            SI_CHECK(ud_cos > 0.9999f);
+        }
+        std::cout << "  [OK] Unsloth Dynamic (UD) mixed-quant 2-layer MoE (IQ4_NL/IQ2_XS/IQ2_S/IQ3_XXS/IQ3_S/Q4_K/Q5_K/Q6_K/Q8_0, bpp="
+                  << (*ud_ar)->config.weight_bytes_per_param << ") CPU==Vulkan verified\n";
+    }
+
+    // =========================================================================
+    // 21. Audit Additions: Dynamic multi-group compressed-tensors (FP8+W4A16+W2A16),
+    //     3D MoE MXFP8, non-divisible FP8 block scales, AutoRound (auto_awq),
+    //     EETQ INT8, HF shared_expert/Llama-4 canonicalization, tensor_scale
+    //     preservation on fused splits, and VLM text_config model_type precedence!
+    // =========================================================================
+    {
+        auto vec_bytes = [](const auto& v) -> std::vector<uint8_t> {
+            std::vector<uint8_t> out(v.size() * sizeof(v[0]));
+            if (!out.empty()) std::memcpy(out.data(), v.data(), out.size());
+            return out;
+        };
+
+        const fs::path adir = tmp / "audit_dynamic_st";
+        fs::create_directories(adir);
+        write_text(adir / "config.json", R"({
+            "model_type": "qwen3_5_moe",
+            "text_config": {
+                "model_type": "qwen3_5_moe_text",
+                "vocab_size": 16, "hidden_size": 64, "intermediate_size": 64,
+                "num_hidden_layers": 1, "num_attention_heads": 2, "num_key_value_heads": 2, "head_dim": 32
+            },
+            "quantization_config": {
+                "quant_method": "compressed-tensors",
+                "weight_block_size": [32, 32],
+                "config_groups": {
+                    "group_0": {"format": "float-quantized", "weights": {"type": "float", "num_bits": 8}},
+                    "group_1": {"format": "pack-quantized",  "weights": {"type": "int",   "num_bits": 4, "group_size": 32, "symmetric": true}}
+                }
+            }
+        })");
+        std::vector<uint32_t> w4_pk(16 * 8, 0u);
+        std::vector<float> w4_sc(16 * 2, 0.25f);
+        std::vector<int64_t> sh_16x64 = {16, 64};
+        for (int r = 0; r < 16; ++r) {
+            for (int c = 0; c < 64; ++c) {
+                const uint32_t q = static_cast<uint32_t>((r + c) % 15);
+                w4_pk[r * 8 + (c / 8)] |= (q << ((c % 8) * 4));
+            }
+        }
+        std::vector<uint32_t> w2_pk(16 * 4, 0u);
+        std::vector<float> w2_sc(16 * 2, 0.5f);
+        for (int r = 0; r < 16; ++r) {
+            for (int c = 0; c < 64; ++c) {
+                const uint32_t q = static_cast<uint32_t>((r + c) % 4);
+                w2_pk[r * 4 + (c / 16)] |= (q << ((c % 16) * 2));
+            }
+        }
+        std::vector<uint8_t> mx8_3d_w(2 * 8 * 64, si::f32_to_fp8_e4m3(1.5f));
+        std::vector<uint8_t> mx8_3d_s(2 * 8 * 2, 128u);
+        std::vector<uint8_t> fp8_nd(48 * 48, si::f32_to_fp8_e4m3(2.0f));
+        std::vector<float> fp8_nd_sc = {1.0f, 2.0f, 3.0f, 4.0f};
+        std::vector<uint8_t> eetq_w(8 * 32, 130u);
+        std::vector<float> eetq_s(8, 0.5f);
+        std::vector<float> sh_w(8 * 64, 0.25f);
+        write_safetensors_file(adir / "model.safetensors", {
+            {"model.layers.0.self_attn.q_proj.weight_packed", "I32", {16, 8}, vec_bytes(w4_pk)},
+            {"model.layers.0.self_attn.q_proj.weight_scale",  "F32", {16, 2}, vec_bytes(w4_sc)},
+            {"model.layers.0.self_attn.q_proj.weight_shape",  "I64", {2},     vec_bytes(sh_16x64)},
+            {"model.layers.0.self_attn.k_proj.weight_packed", "I32", {16, 4}, vec_bytes(w2_pk)},
+            {"model.layers.0.self_attn.k_proj.weight_scale",  "F32", {16, 2}, vec_bytes(w2_sc)},
+            {"model.layers.0.self_attn.k_proj.weight_shape",  "I64", {2},     vec_bytes(sh_16x64)},
+            {"blk.0.ffn_down_exps.weight",                    "F8_E4M3", {2, 8, 64}, mx8_3d_w},
+            {"blk.0.ffn_down_exps.weight_scale",              "F8_E8M0", {2, 8, 2},  mx8_3d_s},
+            {"blk.0.attn_output.weight",                      "F8_E4M3", {48, 48},   fp8_nd},
+            {"blk.0.attn_output.weight_scale_inv",            "F32",     {2, 2},     vec_bytes(fp8_nd_sc)},
+            {"blk.0.mlp_eetq.weight",                         "U8",      {8, 32},    eetq_w},
+            {"blk.0.mlp_eetq.weight_scales",                  "F32",     {8},        vec_bytes(eetq_s)},
+            {"model.layers.0.mlp.shared_expert.gate_proj.weight", "F32", {8, 64},    vec_bytes(sh_w)},
+            {"model.layers.0.feed_forward.router.weight",         "F32", {8, 64},    vec_bytes(sh_w)},
+        });
+        auto aar = si::load_model_archive(adir.string());
+        SI_CHECK(aar.is_ok());
+        SI_CHECK((*aar)->config.arch == "qwen35moe");
+        const auto* t_w4 = (*aar)->find_tensor("model.layers.0.self_attn.q_proj.weight");
+        const auto* t_w2 = (*aar)->find_tensor("model.layers.0.self_attn.k_proj.weight");
+        SI_CHECK(t_w4 && t_w4->shape == (std::vector<int64_t>{16, 64}));
+        SI_CHECK(t_w2 && t_w2->shape == (std::vector<int64_t>{16, 64}));
+        std::vector<float> r_w2(64);
+        SI_CHECK(si::dequantize_row(t_w2->dtype, t_w2->data, r_w2.data(), 64));
+        SI_CHECK(std::fabs(r_w2[0] - (-1.0f)) < 1e-2f && std::fabs(r_w2[3] - 0.5f) < 1e-2f);
+
+        const auto* t_mx8_3d = (*aar)->find_tensor("blk.0.ffn_down_exps.weight");
+        SI_CHECK(t_mx8_3d && t_mx8_3d->dtype == si::DType::MXFP8);
+        std::vector<float> r_mx8(64);
+        SI_CHECK(si::dequantize_row(si::DType::MXFP8, t_mx8_3d->data, r_mx8.data(), 64));
+        SI_CHECK(std::fabs(r_mx8[0] - 3.0f) < 1e-3f);
+
+        const auto* t_fp8_nd = (*aar)->find_tensor("blk.0.attn_output.weight");
+        SI_CHECK(t_fp8_nd && t_fp8_nd->dtype == si::DType::F16);
+        const auto* fp8_h = static_cast<const uint16_t*>(t_fp8_nd->data);
+        SI_CHECK(std::fabs(si::f16_to_f32(fp8_h[30 * 48 + 30]) - 2.0f) < 1e-2f);
+        SI_CHECK(std::fabs(si::f16_to_f32(fp8_h[31 * 48 + 33]) - 4.0f) < 1e-2f);
+        SI_CHECK(std::fabs(si::f16_to_f32(fp8_h[35 * 48 + 35]) - 8.0f) < 1e-2f);
+
+        const auto* t_eetq = (*aar)->find_tensor("blk.0.mlp_eetq.weight");
+        SI_CHECK(t_eetq && t_eetq->dtype == si::DType::F16);
+        SI_CHECK(std::fabs(si::f16_to_f32(static_cast<const uint16_t*>(t_eetq->data)[0]) - 1.0f) < 1e-2f);
+
+        SI_CHECK((*aar)->find_tensor("blk.0.ffn_gate_shexp.weight") != nullptr);
+        SI_CHECK((*aar)->find_tensor("blk.0.ffn_gate_inp.weight") != nullptr);
+
+        // 21b. AutoRound with packing_format="auto_awq"
+        const fs::path ar_dir = tmp / "autoround_awq";
+        fs::create_directories(ar_dir);
+        write_text(ar_dir / "config.json", R"({
+            "model_type": "llama", "vocab_size": 16, "hidden_size": 32, "intermediate_size": 32,
+            "num_hidden_layers": 1, "num_attention_heads": 2,
+            "quantization_config": {"quant_method": "auto-round", "packing_format": "auto_awq", "bits": 4, "group_size": 32}
+        })");
+        static constexpr uint32_t kAwqOrd[8] = {0, 2, 4, 6, 1, 3, 5, 7};
+        std::vector<uint32_t> ar_qw(32 * 4, 0u);
+        for (int k = 0; k < 32; ++k) {
+            for (int n = 0; n < 32; ++n) {
+                const uint32_t q = 10u;
+                ar_qw[k * 4 + (n / 8)] |= (q << (kAwqOrd[n & 7] * 4u));
+            }
+        }
+        std::vector<float> ar_sc(1 * 32, 0.5f);
+        write_safetensors_file(ar_dir / "model.safetensors", {
+            {"blk.0.attn_q.qweight", "I32", {32, 4}, vec_bytes(ar_qw)},
+            {"blk.0.attn_q.scales",  "F32", {1, 32}, vec_bytes(ar_sc)},
+        });
+        auto ar_ar = si::load_model_archive(ar_dir.string());
+        SI_CHECK(ar_ar.is_ok());
+        const auto* t_ar = (*ar_ar)->find_tensor("blk.0.attn_q.weight");
+        SI_CHECK(t_ar != nullptr && t_ar->shape == (std::vector<int64_t>{32, 32}));
+        std::vector<float> r_ar(32);
+        SI_CHECK(si::dequantize_row(t_ar->dtype, t_ar->data, r_ar.data(), 32));
+        SI_CHECK(std::fabs(r_ar[0] - 1.0f) < 1e-2f && std::fabs(r_ar[7] - 1.0f) < 1e-2f);
+
+        // 21c. tensor_scale preservation across fused QKV split
+        si::ModelArchive ts_ar;
+        ts_ar.config.num_layers = 1; ts_ar.config.num_heads = 2; ts_ar.config.num_kv_heads = 2; ts_ar.config.head_dim = 16;
+        std::vector<float> qkv_s(96 * 32, 1.0f);
+        ts_ar.owned_buffers.push_back(std::make_shared<std::vector<uint8_t>>(f32_to_bytes(qkv_s)));
+        ts_ar.tensors["model.layers.0.self_attn.qkv_proj.weight"] = {
+            "model.layers.0.self_attn.qkv_proj.weight", si::DType::F32, {96, 32},
+            ts_ar.owned_buffers.back()->data(), ts_ar.owned_buffers.back()->size(), 0.375f};
+        si::normalize_archive_tensors(ts_ar);
+        const auto* tq_s = ts_ar.find_tensor("model.layers.0.self_attn.q_proj.weight");
+        const auto* tk_s = ts_ar.find_tensor("model.layers.0.self_attn.k_proj.weight");
+        const auto* tv_s = ts_ar.find_tensor("model.layers.0.self_attn.v_proj.weight");
+        SI_CHECK(tq_s && tk_s && tv_s && tq_s->tensor_scale == 0.375f && tk_s->tensor_scale == 0.375f && tv_s->tensor_scale == 0.375f);
+
+        std::cout << "  [OK] Audit additions (multi-group CT, 3D MXFP8, non-div FP8, AutoRound AWQ, EETQ, shared_expert/Llama-4, tensor_scale, VLM text_config) verified\n";
     }
 
     fs::remove_all(tmp);

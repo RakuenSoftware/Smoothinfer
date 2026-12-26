@@ -582,9 +582,8 @@ Status load_packed_experts_layout(const uint8_t* exp_data,
 
             if (ggml_type_is_extended(gtype)) {
                 DType out_dt = DType::F16;
-                const std::size_t per_exp_out = static_cast<std::size_t>(rows) * cols *
-                                                ((gtype == 25u) ? sizeof(float) : sizeof(uint16_t));
-                std::vector<uint8_t> stacked(static_cast<std::size_t>(n_expert) * per_exp_out);
+                std::size_t per_exp_out = 0u;
+                std::vector<uint8_t> stacked;
                 std::vector<uint8_t> tmp_exp;
                 for (uint32_t e = 0; e < n_expert; ++e) {
                     const uint8_t* blob = exp_data + lr.offset + static_cast<std::size_t>(e) * lr.blob_bytes;
@@ -598,6 +597,13 @@ Status load_packed_experts_layout(const uint8_t* exp_data,
                         gtype, blob + role_off, {static_cast<int64_t>(rows), static_cast<int64_t>(cols)},
                         tmp_exp, out_dt, scale);
                     if (!st) return st;
+                    if (e == 0u) {
+                        per_exp_out = tmp_exp.size();
+                        stacked.resize(static_cast<std::size_t>(n_expert) * per_exp_out);
+                    }
+                    if (tmp_exp.size() != per_exp_out) {
+                        return Status::invalid_argument("Inconsistent extended expert decoded size");
+                    }
                     std::memcpy(stacked.data() + static_cast<std::size_t>(e) * per_exp_out,
                                 tmp_exp.data(), tmp_exp.size());
                 }

@@ -875,6 +875,56 @@ Status decode_ggml_extended_tensor(uint32_t ggml_type, const void* src,
                                         " requires cols divisible by " + std::to_string(blk_el));
     }
 
+    // Lossless native repacking for NVFP4 (type 40 -> BlockNVFP4, 3.2x smaller than F16)
+    // and MXFP8 (type 46 -> split DType::MXFP8, ~2x smaller than F16).
+    if (ggml_type == 40) {
+        const std::size_t nb = cols / 64u;
+        const std::size_t src_row_bytes = nb * 36u;
+        const std::size_t dst_row_bytes = nb * sizeof(BlockNVFP4);
+        out_dtype = DType::NVFP4;
+        out_buf.resize(rows * dst_row_bytes);
+        const auto* s8 = static_cast<const uint8_t*>(src);
+        auto* dst_blks = reinterpret_cast<BlockNVFP4*>(out_buf.data());
+        for (std::size_t r = 0; r < rows; ++r) {
+            const uint8_t* srow = s8 + r * src_row_bytes;
+            BlockNVFP4* drow = dst_blks + r * nb;
+            for (std::size_t b = 0; b < nb; ++b) {
+                const uint8_t* blk = srow + b * 36u;
+                drow[b].d = tensor_scale;
+                for (int sb = 0; sb < 4; ++sb) {
+                    const uint8_t sraw = blk[sb] & 0x7Fu;
+                    drow[b].sc[sb] = (sraw == 0x7Fu) ? 0u : sraw;
+                    const uint8_t* sq = blk + 4u + sb * 8u;
+                    uint8_t* dq = drow[b].qs + sb * 8u;
+                    for (int j = 0; j < 4; ++j) {
+                        dq[j]     = static_cast<uint8_t>((sq[2 * j] & 0x0Fu) | ((sq[2 * j + 1] & 0x0Fu) << 4));
+                        dq[j + 4] = static_cast<uint8_t>((sq[2 * j] >> 4)    | ((sq[2 * j + 1] >> 4)    << 4));
+                    }
+                }
+            }
+        }
+        return Status::ok();
+    }
+    if (ggml_type == 46) {
+        const std::size_t nb128 = cols / 128u;
+        const std::size_t src_row_bytes = nb128 * 132u;
+        const std::size_t sc_cols = cols / 32u;
+        const std::size_t dst_row_bytes = cols + sc_cols;
+        out_dtype = DType::MXFP8;
+        out_buf.resize(rows * dst_row_bytes);
+        const auto* s8 = static_cast<const uint8_t*>(src);
+        for (std::size_t r = 0; r < rows; ++r) {
+            const uint8_t* srow = s8 + r * src_row_bytes;
+            uint8_t* drow = out_buf.data() + r * dst_row_bytes;
+            for (std::size_t b = 0; b < nb128; ++b) {
+                const uint8_t* blk = srow + b * 132u;
+                std::memcpy(drow + b * 128u, blk + 4u, 128u);
+                std::memcpy(drow + cols + b * 4u, blk, 4u);
+            }
+        }
+        return Status::ok();
+    }
+
     const std::size_t row_bytes = (cols / blk_el) * blk_sz;
     out_dtype = DType::F16;
     out_buf.resize(numel * sizeof(uint16_t));
