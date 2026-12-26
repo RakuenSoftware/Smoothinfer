@@ -3813,6 +3813,7 @@ public:
             (mma_kind_ == si::gpu::GpuMmaKind::Rdna3Wmma &&
              ((((rty == RAD_GG_Q8_0 && (p.K & 31u) == 0u) ||
                 (rty == RAD_GG_Q4_K && (p.K & 255u) == 0u) ||
+                (rty == RAD_GG_Q5_K && (p.K & 255u) == 0u) ||
                 (rty == RAD_GG_Q6_K && (p.K & 255u) == 0u)) && p.M >= 8u) ||
               (p.b_dtype == DType::NVFP4 && (p.K & 63u) == 0u && p.M >= 2u)));
         if (rdna3_wmma_a16) {
@@ -3833,6 +3834,7 @@ public:
                                          (p.M >= 8u &&
                                           ((rty == RAD_GG_Q8_0 && (p.K & 63u) == 0u) ||
                                            (rty == RAD_GG_Q4_K && (p.K & 255u) == 0u) ||
+                                           (rty == RAD_GG_Q5_K && (p.K & 255u) == 0u) ||
                                            (rty == RAD_GG_Q6_K && (p.K & 255u) == 0u)))));
                 if (is_q8 && !wmma_skip) {
                     need_b = static_cast<std::size_t>(p.M) * ((p.K + 31u) >> 5) * sizeof(RadGgmlQ8_1);
@@ -4426,12 +4428,76 @@ public:
                             const Buffer* prev_y, const Buffer* prev_inj,
                             const Buffer& w_norm, const Buffer& w_down_inj, const Buffer& w_up,
                             Buffer& x_out, Buffer& inj_out, const HcParams& p) override {
-        if (p.tokens == 0u || p.tokens > 8u || p.hc_count == 0u || p.hidden_dim == 0u ||
-            p.down_inj_dtype != DType::Q8_0 || p.up_dtype != DType::Q8_0 ||
-            p.low_rank == 0u || p.low_rank > 512u || (p.low_rank & 31u) != 0u ||
+        if (p.tokens == 0u || p.hc_count == 0u || p.hidden_dim == 0u || p.low_rank == 0u) {
+            return Status::unimplemented("hip op_hc_read_fused invalid shape");
+        }
+        // Prefill fused HC path (M > 8): single-pass k_hc_write_norm_f16 -> pre-cached a16 down_inj -> split -> up -> mix!
+        if (p.tokens > 8u && mma_kind_ == si::gpu::GpuMmaKind::Rdna3Wmma && (p.hidden_dim & 3u) == 0u) {
+            const uint32_t hn = p.hc_count * p.hidden_dim;
+            const uint32_t out_cols = p.low_rank + p.hc_count;
+            const std::size_t n_bytes   = static_cast<std::size_t>(p.tokens) * hn * sizeof(float);
+            const std::size_t li_bytes  = static_cast<std::size_t>(p.tokens) * out_cols * sizeof(float);
+            const std::size_t lo_bytes  = static_cast<std::size_t>(p.tokens) * p.low_rank * sizeof(float);
+            const std::size_t a16_bytes = static_cast<std::size_t>(p.tokens) * hn * sizeof(uint16_t);
+            if (!hc_n_ || hc_n_->size_bytes() < n_bytes) {
+                auto b = allocate(n_bytes, MemDomain::DeviceLocal);
+                if (!b) return b.status();
+                hc_n_ = std::move(*b);
+            }
+            if (!hc_lo_inj_ || hc_lo_inj_->size_bytes() < li_bytes) {
+                auto b = allocate(li_bytes, MemDomain::DeviceLocal);
+                if (!b) return b.status();
+                hc_lo_inj_ = std::move(*b);
+            }
+            if (!hc_lo_ || hc_lo_->size_bytes() < lo_bytes) {
+                auto b = allocate(lo_bytes, MemDomain::DeviceLocal);
+                if (!b) return b.status();
+                hc_lo_ = std::move(*b);
+            }
+            if (!hc_gate_ || hc_gate_->size_bytes() < n_bytes) {
+                auto b = allocate(n_bytes, MemDomain::DeviceLocal);
+                if (!b) return b.status();
+                hc_gate_ = std::move(*b);
+            }
+            (void)hipSetDevice(dev_id_);
+            preq_invalidate(h.native_handle());
+            preq_invalidate(hc_n_->native_handle());
+            preq_invalidate(x_out.native_handle());
+            preq_invalidate(inj_out.native_handle());
+            const int dn_rty = si::gpu::dtype_to_rad_ggml(p.down_inj_dtype);
+            const bool dn_uses_a16 =
+                (dn_rty == RAD_GG_Q8_0 && (hn & 31u) == 0u) ||
+                ((dn_rty == RAD_GG_Q4_K || dn_rty == RAD_GG_Q5_K || dn_rty == RAD_GG_Q6_K) && (hn & 255u) == 0u) ||
+                (p.down_inj_dtype == DType::NVFP4 && (hn & 63u) == 0u);
+            PreqSlot* a16_slot = dn_uses_a16 ? preq_alloc(hc_n_->native_handle(), a16_bytes) : nullptr;
+            uint32_t* a16_u32  = a16_slot ? static_cast<uint32_t*>(a16_slot->buf->native_handle()) : nullptr;
+            hipLaunchKernelGGL(si::gpu::k_hc_write_norm_f16, dim3(p.hc_count, p.tokens), dim3(256u), 0, stream_->handle(),
+                               static_cast<float*>(h.native_handle()),
+                               prev_y ? static_cast<const float*>(prev_y->native_handle()) : nullptr,
+                               prev_inj ? static_cast<const float*>(prev_inj->native_handle()) : nullptr,
+                               static_cast<const float*>(w_norm.native_handle()),
+                               static_cast<float*>(hc_n_->native_handle()), a16_u32,
+                               p.hidden_dim, p.hc_count, p.eps, p.add_one ? 1u : 0u);
+            Status st = check_launch();
+            if (!st) return st;
+            if (a16_slot) preq_commit(a16_slot, hc_n_->native_handle(), p.tokens, hn, 3u);
+
+            if (!(st = op_gemm(*stream_, *hc_n_, w_down_inj, *hc_lo_inj_,
+                               {.M = p.tokens, .N = out_cols, .K = hn, .trans_b = true,
+                                .b_dtype = p.down_inj_dtype, .reuse_a_preq = true}))) return st;
+            if (!(st = op_hc_split_gate(*stream_, *hc_lo_inj_, *hc_lo_, &inj_out, p))) return st;
+            if (!(st = op_gemm(*stream_, *hc_lo_, w_up, *hc_gate_,
+                               {.M = p.tokens, .N = hn, .K = p.low_rank, .trans_b = true,
+                                .b_dtype = p.up_dtype}))) return st;
+            return op_hc_mix(*stream_, *hc_n_, *hc_gate_, x_out, p);
+        }
+        const bool up_is_ggml_k = (p.up_dtype == DType::Q6_K || p.up_dtype == DType::Q5_K || p.up_dtype == DType::Q4_K);
+        if (p.tokens > 8u ||
+            p.down_inj_dtype != DType::Q8_0 || (p.up_dtype != DType::Q8_0 && !up_is_ggml_k) ||
+            p.low_rank > 512u || (p.low_rank & 31u) != 0u ||
             (p.hidden_dim & 31u) != 0u ||
-            (p.tokens > 1u && !(p.hc_count == 4u && p.low_rank == 256u))) {
-            return Status::unimplemented("hip op_hc_read_fused requires M<=8, Q8_0, low_rank<=512");
+            ((p.tokens > 1u || up_is_ggml_k) && !(p.hc_count == 4u && p.low_rank == 256u))) {
+            return Status::unimplemented("hip op_hc_read_fused unsupported shape/dtype");
         }
         (void)hipSetDevice(dev_id_);
         const uint32_t hn = p.hc_count * p.hidden_dim;
@@ -4510,7 +4576,23 @@ public:
         if (!st) return st;
 
         if (p.hc_count == 4u && p.low_rank == 256u) {
-            if (p.tokens >= 2u && p.tokens <= 6u && (p.hidden_dim & 31u) == 0u) {
+            if (up_is_ggml_k) {
+                const std::size_t up_rb = dtype_nbytes(p.up_dtype, p.low_rank);
+                const std::size_t x_q8_b = static_cast<std::size_t>(p.tokens) * (p.hidden_dim >> 5u) * sizeof(RadGgmlQ8_1);
+                PreqSlot* xs = preq_alloc(x_out.native_handle(), x_q8_b);
+                RadGgmlQ8_1* x_q8_out = xs ? static_cast<RadGgmlQ8_1*>(xs->buf->native_handle()) : nullptr;
+                auto launch_up = [&]<int T>() {
+                    si::gpu::k_hc_up_mix_ggml_hc4_lr256<T><<<dim3(p.hidden_dim >> 5u), dim3(256u), 0, stream_->handle()>>>(
+                        lo_ptr, n_ptr, static_cast<const uint8_t*>(w_up.native_handle()),
+                        static_cast<float*>(x_out.native_handle()), x_q8_out,
+                        p.tokens, p.hidden_dim, up_rb);
+                };
+                if (p.up_dtype == DType::Q6_K)      launch_up.template operator()<RAD_GG_Q6_K>();
+                else if (p.up_dtype == DType::Q5_K) launch_up.template operator()<RAD_GG_Q5_K>();
+                else                                launch_up.template operator()<RAD_GG_Q4_K>();
+                if (x_q8_out) preq_commit(xs, x_out.native_handle(), p.tokens, p.hidden_dim, 1u);
+                else preq_invalidate(x_out.native_handle());
+            } else if (p.tokens >= 2u && p.tokens <= 6u && (p.hidden_dim & 31u) == 0u) {
                 const std::size_t x_q8_b = static_cast<std::size_t>(p.tokens) * (p.hidden_dim >> 5u) * sizeof(RadGgmlQ8_1);
                 PreqSlot* xs = preq_alloc(x_out.native_handle(), x_q8_b);
                 RadGgmlQ8_1* x_q8_out = xs ? static_cast<RadGgmlQ8_1*>(xs->buf->native_handle()) : nullptr;
@@ -5943,9 +6025,17 @@ public:
             auto qb = allocate(64u * 1024u, MemDomain::DeviceLocal);
             if (qb) moe_x_f16_ = std::move(*qb);
         }
-        if (!hc_q8_act_ || hc_q8_act_->size_bytes() < 64u * 1024u) {
-            auto qb = allocate(64u * 1024u, MemDomain::DeviceLocal);
+        if (!hc_q8_act_ || hc_q8_act_->size_bytes() < 128u * 1024u) {
+            auto qb = allocate(128u * 1024u, MemDomain::DeviceLocal);
             if (qb) hc_q8_act_ = std::move(*qb);
+        }
+        if (!hc_n_ || hc_n_->size_bytes() < 256u * 1024u) {
+            auto qb = allocate(256u * 1024u, MemDomain::DeviceLocal);
+            if (qb) hc_n_ = std::move(*qb);
+        }
+        if (!hc_lo_ || hc_lo_->size_bytes() < 16u * 1024u) {
+            auto qb = allocate(16u * 1024u, MemDomain::DeviceLocal);
+            if (qb) hc_lo_ = std::move(*qb);
         }
         const uint32_t pslot = pos_slot_++ & (kH2DRingSlots - 1u);
         h_pos_pinned_[pslot] = pos_offset;
@@ -6033,6 +6123,9 @@ public:
         if (moe_act_ && moe_act_->size_bytes() > 2u * 1024u * 1024u) moe_act_.reset();
         if (moe_q8_act_ && moe_q8_act_->size_bytes() > 1024u * 1024u) moe_q8_act_.reset();
         if (gdn_conv_out_ && gdn_conv_out_->size_bytes() > 1024u * 1024u) gdn_conv_out_.reset();
+        if (hc_n_ && hc_n_->size_bytes() > 1024u * 1024u) hc_n_.reset();
+        if (hc_lo_inj_ && hc_lo_inj_->size_bytes() > 1024u * 1024u) hc_lo_inj_.reset();
+        if (hc_gate_ && hc_gate_->size_bytes() > 1024u * 1024u) hc_gate_.reset();
         if (moe_gate_tmp_ && moe_gate_tmp_->size_bytes() > 2u * 1024u * 1024u) moe_gate_tmp_.reset();
     }
 
@@ -6384,12 +6477,14 @@ private:
     BufferPtr moe_active_exp_;
     BufferPtr hc_n_;
     BufferPtr hc_lo_;
+    BufferPtr hc_lo_inj_;
+    BufferPtr hc_gate_;
     BufferPtr shexp_act_;
     BufferPtr shexp_scale_;
     BufferPtr ple_gv_;
     BufferPtr ple_gvn_;
-    static constexpr uint32_t kMaxGraphSlots = 4u;
-    hipGraphExec_t decode_graph_exec_[kMaxGraphSlots] = {nullptr, nullptr, nullptr, nullptr};
+    static constexpr uint32_t kMaxGraphSlots = 16u;
+    hipGraphExec_t decode_graph_exec_[kMaxGraphSlots]{};
     bool capturing_graph_ = false;
     uint32_t capturing_slot_ = 0u;
     uint32_t* d_pos_ = nullptr;

@@ -9213,6 +9213,7 @@ k_rdna3_wmma_64x128_db(const uint4* __restrict__ A16,
     const uint32_t nb256 = K >> 8u;
     const std::size_t b_row_bytes =
         (RAD_TY == RAD_GG_Q4_K)  ? (static_cast<std::size_t>(n_g) * nb256 * 144u) :
+        (RAD_TY == RAD_GG_Q5_K)  ? (static_cast<std::size_t>(n_g) * nb256 * 176u) :
         (RAD_TY == RAD_GG_Q6_K)  ? (static_cast<std::size_t>(n_g) * nb256 * 210u) :
         (RAD_TY == RAD_GG_Q8_0)  ? (static_cast<std::size_t>(n_g) * nb32  * 34u)  :
                                    (static_cast<std::size_t>(n_g) * (nb32 >> 1u) * 40u);
@@ -9273,6 +9274,45 @@ k_rdna3_wmma_64x128_db(const uint4* __restrict__ A16,
                 sB[sb_dst + (g << 1u) + 0u] = rdna3_h2_to_u32((rdna3_u32_to_h2(p01) - k1024) * hds + hdm);
                 sB[sb_dst + (g << 1u) + 1u] = rdna3_h2_to_u32((rdna3_u32_to_h2(p23) - k1024) * hds + hdm);
             }
+        } else if constexpr (RAD_TY == RAD_GG_Q5_K) {
+            const uint32_t blk = k0 >> 8u;
+            const uint32_t u   = (k0 >> 5u) & 7u;
+            const std::size_t bw = (static_cast<std::size_t>(n_g) * nb256 + blk) * 44u;
+            if (u == 0u) {
+                const uint4 hdr = *reinterpret_cast<const uint4*>(B + bw);
+                q4_h0 = hdr.x; q4_h1 = hdr.y; q4_h2 = hdr.z; q4_h3 = hdr.w;
+            }
+            if ((u & 1u) == 0u) {
+                const std::size_t qw = bw + 12u + static_cast<std::size_t>(u >> 1u) * 8u;
+                const uint4 qa = *reinterpret_cast<const uint4*>(B + qw);
+                const uint4 qb = *reinterpret_cast<const uint4*>(B + qw + 4u);
+                q4_q0 = qa.x; q4_q1 = qa.y; q4_q2 = qa.z; q4_q3 = qa.w;
+                q4_q4 = qb.x; q4_q5 = qb.y; q4_q6 = qb.z; q4_q7 = qb.w;
+            }
+            const float d    = rad_ggml_f16_to_f32(static_cast<uint16_t>(q4_h0 & 0xFFFFu));
+            const float dmin = rad_ggml_f16_to_f32(static_cast<uint16_t>(q4_h0 >> 16u));
+            uint32_t sc, mn;
+            q4k_scale_min_u32(u, q4_h1, q4_h2, q4_h3, sc, mn);
+            const __fp16 hds_s = static_cast<__fp16>(d * static_cast<float>(sc));
+            const __fp16 hdm_s = static_cast<__fp16>(-dmin * static_cast<float>(mn));
+            const v2hf hds   = {hds_s, hds_s};
+            const v2hf hdm   = {hdm_s, hdm_s};
+            const v2hf k1024 = {static_cast<__fp16>(1024.0f), static_cast<__fp16>(1024.0f)};
+            const uint32_t sh = (u & 1u) << 2u;
+            auto emit_q5 = [&](uint32_t g, uint32_t qw, uint32_t qh_w) {
+                const uint32_t qhb_u = (qh_w >> u) & 0x01010101u;
+                const uint32_t q5    = ((qw >> sh) & 0x0F0F0F0Fu) | (qhb_u << 4u);
+                const uint32_t p01   = ((q5 & 0x0000001Fu) | ((q5 & 0x00001F00u) << 8u)) | 0x64006400u;
+                const uint32_t p23   = (((q5 >> 16u) & 0x0000001Fu) | ((q5 >> 8u) & 0x001F0000u)) | 0x64006400u;
+                sB[sb_dst + (g << 1u) + 0u] = rdna3_h2_to_u32((rdna3_u32_to_h2(p01) - k1024) * hds + hdm);
+                sB[sb_dst + (g << 1u) + 1u] = rdna3_h2_to_u32((rdna3_u32_to_h2(p23) - k1024) * hds + hdm);
+            };
+            const uint4 qha = *reinterpret_cast<const uint4*>(B + bw + 4u);
+            emit_q5(0u, q4_q0, qha.x); emit_q5(1u, q4_q1, qha.y);
+            emit_q5(2u, q4_q2, qha.z); emit_q5(3u, q4_q3, qha.w);
+            const uint4 qhb = *reinterpret_cast<const uint4*>(B + bw + 8u);
+            emit_q5(4u, q4_q4, qhb.x); emit_q5(5u, q4_q5, qhb.y);
+            emit_q5(6u, q4_q6, qhb.z); emit_q5(7u, q4_q7, qhb.w);
         } else if constexpr (RAD_TY == RAD_GG_Q8_0) {
             const uint32_t blk = k0 >> 5u;
             const std::size_t boff = (static_cast<std::size_t>(n_g) * nb32 + blk) * 34u;
@@ -9537,6 +9577,7 @@ k_rdna3_wmma_16x64_db(const uint4* __restrict__ A16,
     const uint32_t nb256 = K >> 8u;
     const std::size_t b_row_bytes =
         (RAD_TY == RAD_GG_Q4_K)  ? (static_cast<std::size_t>(n_g) * nb256 * 144u) :
+        (RAD_TY == RAD_GG_Q5_K)  ? (static_cast<std::size_t>(n_g) * nb256 * 176u) :
         (RAD_TY == RAD_GG_Q6_K)  ? (static_cast<std::size_t>(n_g) * nb256 * 210u) :
         (RAD_TY == RAD_GG_Q8_0)  ? (static_cast<std::size_t>(n_g) * nb32  * 34u)  :
                                    (static_cast<std::size_t>(n_g) * (nb32 >> 1u) * 40u);
@@ -9601,6 +9642,44 @@ k_rdna3_wmma_16x64_db(const uint4* __restrict__ A16,
             };
             emit(0u, q4_q0); emit(1u, q4_q1); emit(2u, q4_q2); emit(3u, q4_q3);
             emit(4u, q4_q4); emit(5u, q4_q5); emit(6u, q4_q6); emit(7u, q4_q7);
+        } else if constexpr (RAD_TY == RAD_GG_Q5_K) {
+            const uint32_t blk = k0 >> 8u;
+            const uint32_t u   = (k0 >> 5u) & 7u;
+            const std::size_t bw = (static_cast<std::size_t>(n_g) * nb256 + blk) * 44u;
+            if (u == 0u) {
+                const uint4 hdr = *reinterpret_cast<const uint4*>(B + bw);
+                q4_h0 = hdr.x; q4_h1 = hdr.y; q4_h2 = hdr.z; q4_h3 = hdr.w;
+            }
+            if ((u & 1u) == 0u) {
+                const std::size_t qoff = bw + 12u + static_cast<std::size_t>(u >> 1u) * 8u;
+                const uint4 v0 = *reinterpret_cast<const uint4*>(B + qoff);
+                const uint4 v1 = *reinterpret_cast<const uint4*>(B + qoff + 4u);
+                q4_q0 = v0.x; q4_q1 = v0.y; q4_q2 = v0.z; q4_q3 = v0.w;
+                q4_q4 = v1.x; q4_q5 = v1.y; q4_q6 = v1.z; q4_q7 = v1.w;
+            }
+            const uint4 qha = *reinterpret_cast<const uint4*>(B + bw + 4u);
+            const uint4 qhb = *reinterpret_cast<const uint4*>(B + bw + 8u);
+            const float d    = rad_ggml_f16_to_f32(static_cast<uint16_t>(q4_h0 & 0xFFFFu));
+            const float dmin = rad_ggml_f16_to_f32(static_cast<uint16_t>(q4_h0 >> 16u));
+            uint32_t sc, mn;
+            q4k_scale_min_u32(u, q4_h1, q4_h2, q4_h3, sc, mn);
+            const __fp16 ds_h = static_cast<__fp16>(d * static_cast<float>(sc));
+            const __fp16 dm_h = static_cast<__fp16>(-dmin * static_cast<float>(mn));
+            const v2hf hds = {ds_h, ds_h};
+            const v2hf hdm = {dm_h, dm_h};
+            const v2hf k1024 = {static_cast<__fp16>(1024.0f), static_cast<__fp16>(1024.0f)};
+            const uint32_t sh = (u & 1u) * 4u;
+            const uint32_t qw_arr[8] = {q4_q0, q4_q1, q4_q2, q4_q3, q4_q4, q4_q5, q4_q6, q4_q7};
+            const uint32_t qh_arr[8] = {qha.x, qha.y, qha.z, qha.w, qhb.x, qhb.y, qhb.z, qhb.w};
+            #pragma unroll
+            for (uint32_t g = 0u; g < 8u; ++g) {
+                const uint32_t qhb_u = (qh_arr[g] >> u) & 0x01010101u;
+                const uint32_t q5    = ((qw_arr[g] >> sh) & 0x0F0F0F0Fu) | (qhb_u << 4u);
+                const uint32_t p01   = ((q5 & 0x0000001Fu) | ((q5 & 0x00001F00u) << 8u)) | 0x64006400u;
+                const uint32_t p23   = (((q5 >> 16u) & 0x0000001Fu) | ((q5 >> 8u) & 0x001F0000u)) | 0x64006400u;
+                sB[sb_dst + (g << 1u) + 0u] = rdna3_h2_to_u32((rdna3_u32_to_h2(p01) - k1024) * hds + hdm);
+                sB[sb_dst + (g << 1u) + 1u] = rdna3_h2_to_u32((rdna3_u32_to_h2(p23) - k1024) * hds + hdm);
+            }
         } else if constexpr (RAD_TY == RAD_GG_Q8_0) {
             const uint32_t blk = k0 >> 5u;
             const std::size_t boff = (static_cast<std::size_t>(n_g) * nb32 + blk) * 34u;
@@ -9994,6 +10073,7 @@ inline bool launch_ggml_gemm(DType dt, StreamT stream, GpuMmaKind mma_kind,
     if (mma_kind == GpuMmaKind::Rdna3Wmma && q8_scratch != nullptr &&
         ((rad_ty == RAD_GG_Q8_0 && (K & 31u) == 0u) ||
          (rad_ty == RAD_GG_Q4_K && (K & 255u) == 0u) ||
+         (rad_ty == RAD_GG_Q5_K && (K & 255u) == 0u) ||
          (rad_ty == RAD_GG_Q6_K && (K & 255u) == 0u)) &&
         M >= 8u) {
         auto* a16_u32 = reinterpret_cast<uint32_t*>(q8_scratch);
@@ -10003,12 +10083,15 @@ inline bool launch_ggml_gemm(DType dt, StreamT stream, GpuMmaKind mma_kind,
         }
         const auto* a16_v4 = reinterpret_cast<const uint4*>(a16_u32);
         const auto* b_u32  = reinterpret_cast<const uint32_t*>(B);
-        if (M < 32u) {
+        const uint32_t wg64 = ((N + 127u) / 128u) * ((M + 63u) / 64u);
+        if (M < 32u || wg64 < 24u) {
             const dim3 grd((N + 63u) / 64u, (M + 15u) / 16u, 1u);
             if (rad_ty == RAD_GG_Q8_0) {
                 k_rdna3_wmma_16x64_db<RAD_GG_Q8_0><<<grd, 128u, 0, stream>>>(a16_v4, b_u32, C, M, N, K, alpha, beta, ldc);
             } else if (rad_ty == RAD_GG_Q4_K) {
                 k_rdna3_wmma_16x64_db<RAD_GG_Q4_K><<<grd, 128u, 0, stream>>>(a16_v4, b_u32, C, M, N, K, alpha, beta, ldc);
+            } else if (rad_ty == RAD_GG_Q5_K) {
+                k_rdna3_wmma_16x64_db<RAD_GG_Q5_K><<<grd, 128u, 0, stream>>>(a16_v4, b_u32, C, M, N, K, alpha, beta, ldc);
             } else {
                 k_rdna3_wmma_16x64_db<RAD_GG_Q6_K><<<grd, 128u, 0, stream>>>(a16_v4, b_u32, C, M, N, K, alpha, beta, ldc);
             }
@@ -10018,6 +10101,8 @@ inline bool launch_ggml_gemm(DType dt, StreamT stream, GpuMmaKind mma_kind,
                 k_rdna3_wmma_64x128_db<RAD_GG_Q8_0><<<grd, 128u, 0, stream>>>(a16_v4, b_u32, C, M, N, K, alpha, beta, ldc);
             } else if (rad_ty == RAD_GG_Q4_K) {
                 k_rdna3_wmma_64x128_db<RAD_GG_Q4_K><<<grd, 128u, 0, stream>>>(a16_v4, b_u32, C, M, N, K, alpha, beta, ldc);
+            } else if (rad_ty == RAD_GG_Q5_K) {
+                k_rdna3_wmma_64x128_db<RAD_GG_Q5_K><<<grd, 128u, 0, stream>>>(a16_v4, b_u32, C, M, N, K, alpha, beta, ldc);
             } else {
                 k_rdna3_wmma_64x128_db<RAD_GG_Q6_K><<<grd, 128u, 0, stream>>>(a16_v4, b_u32, C, M, N, K, alpha, beta, ldc);
             }
