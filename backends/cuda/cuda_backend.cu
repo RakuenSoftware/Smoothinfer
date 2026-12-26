@@ -4165,8 +4165,9 @@ public:
                             const Buffer* host_down_exps = nullptr,
                             void* cputail_slot_dev = nullptr,
                             uint32_t* cputail_dseq = nullptr,
-                            uint32_t* cputail_hits = nullptr) override {
-        (void)expert_slot_map; (void)host_up_exps; (void)host_down_exps;
+                            uint32_t* cputail_hits = nullptr,
+                            const Buffer* host_gate_exps = nullptr) override {
+        (void)expert_slot_map; (void)host_up_exps; (void)host_down_exps; (void)host_gate_exps;
         (void)cputail_slot_dev; (void)cputail_dseq; (void)cputail_hits;
         if (p.M == 0 || p.H == 0 || p.FF == 0 || p.num_experts == 0 || p.top_k == 0) return Status::ok();
         ScopedEv ev_guard(*this, 4, p.M == prof_m_);
