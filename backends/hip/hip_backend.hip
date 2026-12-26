@@ -3049,7 +3049,10 @@ public:
         if (!ptr || bytes == 0u) return false;
         (void)hipSetDevice(dev_id_);
         hipError_t e = hipHostRegister(ptr, bytes, hipHostRegisterMapped);
-        if (e == hipErrorHostMemoryAlreadyRegistered) return true;
+        if (e == hipErrorHostMemoryAlreadyRegistered) {
+            (void)hipGetLastError();
+            return true;
+        }
         if (e != hipSuccess) {
             (void)hipGetLastError();
             return false;
@@ -6024,20 +6027,28 @@ public:
             } else if (is_iq2_wmma_rdna3) {
                 const uint32_t x_pairs = (p.M * p.H) >> 1u;
                 const std::size_t xf16_b = static_cast<std::size_t>(x_pairs) * sizeof(uint32_t);
-                if (!moe_x_f16_ || moe_x_f16_->size_bytes() < xf16_b) {
-                    auto qb = allocate(xf16_b, MemDomain::DeviceLocal);
-                    if (!qb) return qb.status();
-                    moe_x_f16_ = std::move(*qb);
+                uint32_t* x_f16x2 = nullptr;
+                if (x.domain() == MemDomain::DeviceLocal && x.native_handle() != out.native_handle()) {
+                    if (PreqSlot* xs = preq_find(x.native_handle(), p.M, p.H, 3u)) {
+                        x_f16x2 = static_cast<uint32_t*>(xs->buf->native_handle());
+                    }
                 }
-                auto* x_f16x2 = static_cast<uint32_t*>(moe_x_f16_->native_handle());
-                hipLaunchKernelGGL(si::gpu::k_f32_to_f16_vec2, dim3((x_pairs + 255u) / 256u), dim3(256u), 0, stream_->handle(),
-                                   static_cast<const float*>(x.native_handle()), x_f16x2, x_pairs);
+                if (!x_f16x2) {
+                    if (!moe_x_f16_ || moe_x_f16_->size_bytes() < xf16_b) {
+                        auto qb = allocate(xf16_b, MemDomain::DeviceLocal);
+                        if (!qb) return qb.status();
+                        moe_x_f16_ = std::move(*qb);
+                    }
+                    x_f16x2 = static_cast<uint32_t*>(moe_x_f16_->native_handle());
+                    hipLaunchKernelGGL(si::gpu::k_f32_to_f16_vec2, dim3((x_pairs + 255u) / 256u), dim3(256u), 0, stream_->handle(),
+                                       static_cast<const float*>(x.native_handle()), x_f16x2, x_pairs);
+                }
                 const std::size_t g_rb = dtype_nbytes(p.gate_dtype, p.H);
                 const std::size_t g_eb = static_cast<std::size_t>(p.FF) * g_rb;
                 auto* act_fp16 = reinterpret_cast<__fp16*>(act_ptr);
-                dim3 grd((p.FF + 63u) / 64u, gy_exps, 1u);
+                dim3 grd((p.FF + 127u) / 128u, gy_exps, 1u);
                 auto launch_gu_wmma = [&]<int T>() {
-                    si::gpu::k_moe_grouped_gate_up_act_ggml_wmma_rdna3<T, T><<<grd, dim3(128u), 0, stream_->handle()>>>(
+                    si::gpu::k_moe_grouped_gate_up_act_ggml_wmma_rdna3<T, T><<<grd, dim3(256u), 0, stream_->handle()>>>(
                         reinterpret_cast<const uint4*>(x_f16x2), exp_off_ptr, sp_ptr,
                         static_cast<const uint8_t*>(gate_exps.native_handle()),
                         static_cast<const uint8_t*>(up_exps.native_handle()),
@@ -6203,9 +6214,10 @@ public:
             } else if (is_iq2_wmma_rdna3) {
                 const std::size_t d_rb = dtype_nbytes(p.down_dtype, p.FF);
                 const std::size_t d_eb = static_cast<std::size_t>(p.H) * d_rb;
-                dim3 grd((p.H + 63u) / 64u, gy_exps, 1u);
+                const uint32_t dn_tiles = (p.H + 127u) / 128u;
+                dim3 grd(std::min(dn_tiles, 4u), gy_exps, 1u);
                 auto launch_dn_wmma = [&]<int T>() {
-                    si::gpu::k_moe_grouped_down_scatter_ggml_wmma_rdna3<T><<<grd, dim3(128u), 0, stream_->handle()>>>(
+                    si::gpu::k_moe_grouped_down_scatter_ggml_wmma_rdna3<T><<<grd, dim3(256u), 0, stream_->handle()>>>(
                         reinterpret_cast<const uint4*>(act_ptr), exp_off_ptr, sp_ptr, top_w,
                         static_cast<const uint8_t*>(down_exps.native_handle()),
                         static_cast<float*>(out.native_handle()),

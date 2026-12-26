@@ -1343,7 +1343,10 @@ public:
         if (!ptr || bytes == 0) return false;
         cudaSetDevice(dev_id_);
         cudaError_t e = cudaHostRegister(ptr, bytes, cudaHostRegisterDefault);
-        if (e == cudaErrorHostMemoryAlreadyRegistered) return true;
+        if (e == cudaErrorHostMemoryAlreadyRegistered) {
+            (void)cudaGetLastError();
+            return true;
+        }
         if (e != cudaSuccess) {
             cudaGetLastError();
             return false;
