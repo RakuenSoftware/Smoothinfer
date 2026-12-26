@@ -1,6 +1,7 @@
 #include "model/pytorch.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -11,6 +12,10 @@
 #include <sstream>
 #include <unordered_map>
 #include <vector>
+
+#if defined(SI_HAVE_ZLIB)
+#include <zlib.h>
+#endif
 
 #include "core/json.h"
 #include "core/log.h"
@@ -51,7 +56,8 @@ struct ZipEntry {
 };
 
 Status parse_zip_entries(const uint8_t* b, uint64_t n,
-                         std::unordered_map<std::string, ZipEntry>& out) {
+                         std::unordered_map<std::string, ZipEntry>& out,
+                         std::vector<std::shared_ptr<std::vector<uint8_t>>>& owned_buffers) {
     if (n < 22) {
         return Status::invalid_argument("PyTorch file is too short to be a ZIP archive");
     }
@@ -141,21 +147,70 @@ Status parse_zip_entries(const uint8_t* b, uint64_t n,
         if (flags & 1u) {
             return Status::invalid_argument("Encrypted ZIP entry unsupported: " + name);
         }
-        if (method != 0) {
-            return Status::unimplemented("Compressed ZIP entry unsupported (method " +
-                                         std::to_string(method) + "): " + name);
-        }
-        if (csize != usize) {
-            return Status::invalid_argument("ZIP stored entry size mismatch: " + name);
-        }
         if (n < 30 || loff > n - 30 || rd_u32(b + loff) != 0x04034B50u) {
             return Status::invalid_argument("Missing ZIP local header for " + name);
         }
         const uint64_t data_off = loff + 30 + rd_u16(b + loff + 26) + rd_u16(b + loff + 28);
-        if (data_off > n || usize > n - data_off) {
-            return Status::invalid_argument("ZIP entry payload out of bounds: " + name);
+        if (method == 0) {
+            if (csize != usize) {
+                return Status::invalid_argument("ZIP stored entry size mismatch: " + name);
+            }
+            if (data_off > n || usize > n - data_off) {
+                return Status::invalid_argument("ZIP entry payload out of bounds: " + name);
+            }
+            out.emplace(name, ZipEntry{b + data_off, usize});
+        } else if (method == 8) {
+#if defined(SI_HAVE_ZLIB)
+            if (data_off > n || csize > n - data_off) {
+                return Status::invalid_argument("Compressed ZIP entry payload out of bounds: " + name);
+            }
+            if (usize > (16ULL << 30)) {
+                return Status::invalid_argument("Compressed ZIP entry exceeds 16 GiB safety limit: " + name);
+            }
+            auto dst = std::make_shared<std::vector<uint8_t>>(static_cast<std::size_t>(usize));
+            if (usize > 0) {
+                z_stream zs{};
+                if (inflateInit2(&zs, -MAX_WBITS) != Z_OK) {
+                    return Status::internal("zlib inflateInit2 failed for ZIP entry: " + name);
+                }
+                const uint8_t* in_p = b + data_off;
+                uint64_t in_rem = csize;
+                uint8_t* out_p = dst->data();
+                uint64_t out_rem = usize;
+                int zrc = Z_OK;
+                while (zrc == Z_OK) {
+                    const uint32_t ic = static_cast<uint32_t>(std::min<uint64_t>(in_rem, 1u << 30));
+                    const uint32_t oc = static_cast<uint32_t>(std::min<uint64_t>(out_rem, 1u << 30));
+                    zs.next_in = const_cast<Bytef*>(in_p);
+                    zs.avail_in = ic;
+                    zs.next_out = out_p;
+                    zs.avail_out = oc;
+                    zrc = inflate(&zs, Z_NO_FLUSH);
+                    const uint32_t consumed = ic - zs.avail_in;
+                    const uint32_t produced = oc - zs.avail_out;
+                    in_p += consumed;
+                    in_rem -= consumed;
+                    out_p += produced;
+                    out_rem -= produced;
+                    if (zrc == Z_OK && consumed == 0 && produced == 0) {
+                        zrc = Z_DATA_ERROR;
+                        break;
+                    }
+                }
+                inflateEnd(&zs);
+                if (zrc != Z_STREAM_END || out_rem != 0) {
+                    return Status::invalid_argument("Failed to inflate DEFLATE ZIP entry: " + name);
+                }
+            }
+            owned_buffers.push_back(dst);
+            out.emplace(name, ZipEntry{dst->data(), usize});
+#else
+            return Status::unimplemented("Compressed ZIP entry unsupported (Smoothinfer built without zlib): " + name);
+#endif
+        } else {
+            return Status::unimplemented("Compressed ZIP entry unsupported (method " +
+                                         std::to_string(method) + "): " + name);
         }
-        out.emplace(name, ZipEntry{b + data_off, usize});
         at += 46 + nl + el + cl;
     }
     return Status::ok();
@@ -163,41 +218,91 @@ Status parse_zip_entries(const uint8_t* b, uint64_t n,
 
 enum class PtStorageType : uint8_t {
     Invalid = 0,
-    F32, F16, BF16, I8, U8, I16, I32, I64, F64, Bool, FP8_E4M3, FP8_E5M2,
+    F32, F16, BF16, I8, U8, I16, U16, I32, U32, I64, U64, F64, Bool,
+    FP8_E4M3, FP8_E5M2, FP8_E4M3FNUZ, FP8_E5M2FNUZ,
 };
 
 PtStorageType classify_storage(const std::string& cls) noexcept {
-    if (cls == "torch.FloatStorage")         return PtStorageType::F32;
-    if (cls == "torch.HalfStorage")          return PtStorageType::F16;
-    if (cls == "torch.BFloat16Storage")      return PtStorageType::BF16;
-    if (cls == "torch.CharStorage")          return PtStorageType::I8;
-    if (cls == "torch.ByteStorage")          return PtStorageType::U8;
-    if (cls == "torch.ShortStorage")         return PtStorageType::I16;
-    if (cls == "torch.IntStorage")           return PtStorageType::I32;
-    if (cls == "torch.LongStorage")          return PtStorageType::I64;
-    if (cls == "torch.DoubleStorage")        return PtStorageType::F64;
-    if (cls == "torch.BoolStorage")          return PtStorageType::Bool;
-    if (cls == "torch.Float8_e4m3fnStorage") return PtStorageType::FP8_E4M3;
-    if (cls == "torch.Float8_e5m2Storage")   return PtStorageType::FP8_E5M2;
+    if (cls == "torch.FloatStorage")           return PtStorageType::F32;
+    if (cls == "torch.HalfStorage")            return PtStorageType::F16;
+    if (cls == "torch.BFloat16Storage")        return PtStorageType::BF16;
+    if (cls == "torch.CharStorage")            return PtStorageType::I8;
+    if (cls == "torch.ByteStorage")            return PtStorageType::U8;
+    if (cls == "torch.ShortStorage")           return PtStorageType::I16;
+    if (cls == "torch.UInt16Storage" || cls == "torch.Uint16Storage") return PtStorageType::U16;
+    if (cls == "torch.IntStorage")             return PtStorageType::I32;
+    if (cls == "torch.UInt32Storage" || cls == "torch.Uint32Storage") return PtStorageType::U32;
+    if (cls == "torch.LongStorage")            return PtStorageType::I64;
+    if (cls == "torch.UInt64Storage" || cls == "torch.Uint64Storage") return PtStorageType::U64;
+    if (cls == "torch.DoubleStorage")          return PtStorageType::F64;
+    if (cls == "torch.BoolStorage")            return PtStorageType::Bool;
+    if (cls == "torch.Float8_e4m3fnStorage")   return PtStorageType::FP8_E4M3;
+    if (cls == "torch.Float8_e5m2Storage")     return PtStorageType::FP8_E5M2;
+    if (cls == "torch.Float8_e4m3fnuzStorage") return PtStorageType::FP8_E4M3FNUZ;
+    if (cls == "torch.Float8_e5m2fnuzStorage") return PtStorageType::FP8_E5M2FNUZ;
     return PtStorageType::Invalid;
 }
 
 uint32_t storage_elem_bytes(PtStorageType st) noexcept {
     switch (st) {
-        case PtStorageType::F32:      return 4;
-        case PtStorageType::F16:      return 2;
-        case PtStorageType::BF16:     return 2;
-        case PtStorageType::I8:       return 1;
-        case PtStorageType::U8:       return 1;
-        case PtStorageType::I16:      return 2;
-        case PtStorageType::I32:      return 4;
-        case PtStorageType::I64:      return 8;
-        case PtStorageType::F64:      return 8;
-        case PtStorageType::Bool:     return 1;
-        case PtStorageType::FP8_E4M3: return 1;
-        case PtStorageType::FP8_E5M2: return 1;
-        default:                      return 0;
+        case PtStorageType::F32:          return 4;
+        case PtStorageType::F16:          return 2;
+        case PtStorageType::BF16:         return 2;
+        case PtStorageType::I8:           return 1;
+        case PtStorageType::U8:           return 1;
+        case PtStorageType::I16:          return 2;
+        case PtStorageType::U16:          return 2;
+        case PtStorageType::I32:          return 4;
+        case PtStorageType::U32:          return 4;
+        case PtStorageType::I64:          return 8;
+        case PtStorageType::U64:          return 8;
+        case PtStorageType::F64:          return 8;
+        case PtStorageType::Bool:         return 1;
+        case PtStorageType::FP8_E4M3:     return 1;
+        case PtStorageType::FP8_E5M2:     return 1;
+        case PtStorageType::FP8_E4M3FNUZ: return 1;
+        case PtStorageType::FP8_E5M2FNUZ: return 1;
+        default:                          return 0;
     }
+}
+
+const char* storage_to_hf_dtype(PtStorageType st) noexcept {
+    switch (st) {
+        case PtStorageType::F32:      return "F32";
+        case PtStorageType::F16:      return "F16";
+        case PtStorageType::BF16:     return "BF16";
+        case PtStorageType::I8:       return "I8";
+        case PtStorageType::U8:       return "U8";
+        case PtStorageType::I16:      return "I16";
+        case PtStorageType::U16:      return "U16";
+        case PtStorageType::I32:      return "I32";
+        case PtStorageType::U32:      return "U32";
+        case PtStorageType::I64:      return "I64";
+        case PtStorageType::U64:      return "U64";
+        case PtStorageType::F64:      return "F64";
+        case PtStorageType::Bool:     return "BOOL";
+        case PtStorageType::FP8_E4M3: return "F8_E4M3";
+        case PtStorageType::FP8_E5M2: return "F8_E5M2";
+        default:                      return "";
+    }
+}
+
+float fp8_fnuz_to_f32(uint8_t v, bool is_e5m2) noexcept {
+    if (v == 0x80u || v == 0x00u) return 0.0f;  // 0x80 is NaN in FNUZ, 0x00 is +0
+    const bool neg = (v & 0x80u) != 0u;
+    const uint32_t ebits = is_e5m2 ? 5u : 4u;
+    const uint32_t mbits = 7u - ebits;
+    const int bias = is_e5m2 ? 16 : 8;
+    const uint32_t e = (v >> mbits) & ((1u << ebits) - 1u);
+    const uint32_t m = v & ((1u << mbits) - 1u);
+    float mag = 0.0f;
+    if (e == 0u) {
+        mag = std::ldexp(static_cast<float>(m), 1 - bias - static_cast<int>(mbits));
+    } else {
+        mag = std::ldexp(1.0f + static_cast<float>(m) / static_cast<float>(1u << mbits),
+                         static_cast<int>(e) - bias);
+    }
+    return neg ? -mag : mag;
 }
 
 bool allowed_global(const std::string& g) noexcept {
@@ -206,6 +311,7 @@ bool allowed_global(const std::string& g) noexcept {
            g == "torch._utils._rebuild_tensor_v2" ||
            g == "torch._utils._rebuild_tensor" ||
            g == "torch._utils._rebuild_parameter" ||
+           g == "torch._utils._rebuild_parameter_with_state" ||
            classify_storage(g) != PtStorageType::Invalid;
 }
 
@@ -299,6 +405,39 @@ public:
                     st = push(it->second);
                     break;
                 }
+                case 'p': { // ASCII PUT
+                    std::string s;
+                    if (!line(s) || stack_.empty() || memo_.size() >= kMaxStack) return fail("Malformed PUT");
+                    try { memo_[static_cast<uint32_t>(std::stoul(s))] = stack_.back(); }
+                    catch (...) { return fail("Invalid PUT index"); }
+                    break;
+                }
+                case 'g': { // ASCII GET
+                    std::string s;
+                    if (!line(s)) return fail("Malformed GET");
+                    uint32_t k = 0;
+                    try { k = static_cast<uint32_t>(std::stoul(s)); }
+                    catch (...) { return fail("Invalid GET index"); }
+                    auto it = memo_.find(k);
+                    if (it == memo_.end()) return fail("GET memo slot missing");
+                    st = push(it->second);
+                    break;
+                }
+                case '0': { // POP
+                    std::size_t dummy = 0;
+                    if (!pop(dummy)) return fail("POP underflow");
+                    break;
+                }
+                case '1': { // POP_MARK
+                    std::vector<std::size_t> dummy;
+                    if (!pop_mark(dummy)) return fail("POP_MARK without mark");
+                    break;
+                }
+                case '2': { // DUP
+                    if (stack_.empty()) return fail("DUP underflow");
+                    st = push(stack_.back());
+                    break;
+                }
                 case '(': // MARK
                     if (marks_.size() >= kMaxStack) return fail("Too many pickle marks");
                     marks_.push_back(stack_.size());
@@ -325,10 +464,37 @@ public:
                     st = push(add(std::move(t)));
                     break;
                 }
-                case ']': case '}': { // EMPTY_LIST / EMPTY_DICT
+                case ']': case '}': case 0x8F: { // EMPTY_LIST / EMPTY_DICT / EMPTY_SET
                     PickleVal c;
-                    c.kind = (op == ']') ? PickleVal::List : PickleVal::Dict;
+                    c.kind = (op == '}') ? PickleVal::Dict : PickleVal::List;
                     st = push(add(std::move(c)));
+                    break;
+                }
+                case 'l': case 0x91: { // LIST / FROZENSET
+                    PickleVal c;
+                    c.kind = PickleVal::List;
+                    if (!pop_mark(c.items)) return fail("LIST/FROZENSET without mark");
+                    if (!account_items(c.items.size())) return fail("Container item limit exceeded");
+                    st = push(add(std::move(c)));
+                    break;
+                }
+                case 'd': { // DICT
+                    PickleVal c;
+                    c.kind = PickleVal::Dict;
+                    if (!pop_mark(c.items) || (c.items.size() % 2u) != 0) return fail("DICT malformed");
+                    if (!account_items(c.items.size())) return fail("Container item limit exceeded");
+                    st = push(add(std::move(c)));
+                    break;
+                }
+                case 0x90: { // ADDITEMS (for set)
+                    std::vector<std::size_t> items;
+                    if (!pop_mark(items)) return fail("ADDITEMS without mark");
+                    if (stack_.empty() || pool_[stack_.back()].kind != PickleVal::List) {
+                        return fail("ADDITEMS target is not a set/list");
+                    }
+                    if (!account_items(items.size())) return fail("Container item limit exceeded");
+                    auto& dst = pool_[stack_.back()].items;
+                    dst.insert(dst.end(), items.begin(), items.end());
                     break;
                 }
                 case 'a': case 'e': { // APPEND / APPENDS
@@ -393,15 +559,37 @@ public:
                     st = push_int(rd_u16(p_ + at_));
                     at_ += 2;
                     break;
-                case 0x8A: { // LONG1
-                    if (!need(1)) return fail("Truncated LONG1");
-                    const uint64_t k = p_[at_++];
-                    if (k > 8 || !need(k)) return fail("Invalid LONG1 width");
+                case 0x8A: case 0x8B: { // LONG1 / LONG4
+                    uint64_t k = 0;
+                    if (op == 0x8A) {
+                        if (!need(1)) return fail("Truncated LONG1");
+                        k = p_[at_++];
+                    } else {
+                        if (!need(4)) return fail("Truncated LONG4");
+                        k = rd_u32(p_ + at_);
+                        at_ += 4;
+                    }
+                    if (k > 8 || !need(k)) return fail("Invalid LONG width");
                     uint64_t v = 0;
                     for (uint64_t j = 0; j < k; ++j) v |= static_cast<uint64_t>(p_[at_ + j]) << (8u * j);
                     if (k > 0 && k < 8 && (p_[at_ + k - 1] & 0x80u)) v |= ~0ULL << (8u * k);
                     at_ += k;
                     st = push_int(static_cast<int64_t>(v));
+                    break;
+                }
+                case 'I': { // Text INT / BOOL (protocol 0/1/2)
+                    std::string s;
+                    if (!line(s)) return fail("Malformed INT");
+                    if (s == "01") {
+                        PickleVal bv; bv.kind = PickleVal::Bool; bv.i = 1;
+                        st = push(add(std::move(bv)));
+                    } else if (s == "00") {
+                        PickleVal bv; bv.kind = PickleVal::Bool; bv.i = 0;
+                        st = push(add(std::move(bv)));
+                    } else {
+                        try { st = push_int(std::stoll(s)); }
+                        catch (...) { return fail("Invalid INT literal"); }
+                    }
                     break;
                 }
                 case 'G': { // BINFLOAT big-endian
@@ -548,6 +736,17 @@ private:
         if (g == "collections.OrderedDict") {
             PickleVal d;
             d.kind = PickleVal::Dict;
+            if (a.size() == 1 && (pool_[a[0]].kind == PickleVal::List || pool_[a[0]].kind == PickleVal::Tuple)) {
+                const auto pairs = pool_[a[0]].items;
+                for (std::size_t pi : pairs) {
+                    if ((pool_[pi].kind == PickleVal::Tuple || pool_[pi].kind == PickleVal::List) &&
+                        pool_[pi].items.size() == 2) {
+                        if (!account_items(2)) return fail("Container item limit exceeded");
+                        d.items.push_back(pool_[pi].items[0]);
+                        d.items.push_back(pool_[pi].items[1]);
+                    }
+                }
+            }
             return push(add(std::move(d)));
         }
         if (g == "torch._utils._rebuild_tensor_v3" || g == "torch._utils._rebuild_tensor_v2" || g == "torch._utils._rebuild_tensor") {
@@ -574,7 +773,7 @@ private:
             }
             return push(add(std::move(t)));
         }
-        if (g == "torch._utils._rebuild_parameter") {
+        if (g == "torch._utils._rebuild_parameter" || g == "torch._utils._rebuild_parameter_with_state") {
             if (a.empty() || pool_[a[0]].kind != PickleVal::Tensor) {
                 return fail("Invalid _rebuild_parameter operand");
             }
@@ -594,15 +793,15 @@ private:
 };
 
 Status walk_state_dict(const SafePickleVM& vm, std::size_t idx, const std::string& prefix,
-                       int depth, std::vector<uint8_t>& seen,
+                       int depth, std::vector<uint8_t>& in_stack,
                        std::vector<std::pair<std::string, std::size_t>>& out) {
     if (depth > 64) {
         return Status::invalid_argument("PyTorch state dict nesting exceeds 64 levels");
     }
-    if (seen[idx]) {
-        return Status::invalid_argument("Cycle or shared dict in PyTorch state dict");
+    if (in_stack[idx]) {
+        return Status::invalid_argument("Cycle detected in PyTorch state dict");
     }
-    seen[idx] = 1;
+    in_stack[idx] = 1;
     const PickleVal& d = vm.at(idx);
     for (std::size_t j = 0; j + 1 < d.items.size(); j += 2) {
         const PickleVal& k = vm.at(d.items[j]);
@@ -611,16 +810,18 @@ Status walk_state_dict(const SafePickleVM& vm, std::size_t idx, const std::strin
         if (v.kind == PickleVal::Tensor) {
             out.emplace_back(prefix + k.s, d.items[j + 1]);
         } else if (v.kind == PickleVal::Dict) {
-            Status st = walk_state_dict(vm, d.items[j + 1], prefix + k.s + ".", depth + 1, seen, out);
+            Status st = walk_state_dict(vm, d.items[j + 1], prefix + k.s + ".", depth + 1, in_stack, out);
             if (!st) return st;
         }
     }
+    in_stack[idx] = 0;
     return Status::ok();
 }
 
-Status parse_pytorch_shard(const MmapFile& mm, ModelArchive& archive) {
+Status parse_pytorch_shard(const MmapFile& mm, ModelArchive& archive,
+                           std::unordered_map<std::string, RawHfTensor>& raw_out) {
     std::unordered_map<std::string, ZipEntry> entries;
-    Status st = parse_zip_entries(mm.data(), mm.size(), entries);
+    Status st = parse_zip_entries(mm.data(), mm.size(), entries, archive.owned_buffers);
     if (!st) return st;
 
     std::string dir_prefix;
@@ -657,41 +858,34 @@ Status parse_pytorch_shard(const MmapFile& mm, ModelArchive& archive) {
         std::string nm = dir_prefix.empty() ? "tensor" : dir_prefix.substr(0, dir_prefix.size() - 1);
         found.emplace_back(std::move(nm), root);
     } else if (vm.at(root).kind == PickleVal::Dict) {
-        // Unwrap common training wrapper keys ("state_dict" or "model") if top-level has no tensors.
+        // Unwrap common training/DeepSpeed wrapper keys (up to 2 levels) if top-level has no direct tensors.
         std::size_t walk_root = root;
-        const PickleVal& rd = vm.at(root);
-        bool has_direct_tensor = false;
-        std::size_t wrapper_dict = std::numeric_limits<std::size_t>::max();
-        for (std::size_t j = 0; j + 1 < rd.items.size(); j += 2) {
-            const PickleVal& kv = vm.at(rd.items[j]);
-            const PickleVal& vv = vm.at(rd.items[j + 1]);
-            if (vv.kind == PickleVal::Tensor) has_direct_tensor = true;
-            if (kv.kind == PickleVal::Str && vv.kind == PickleVal::Dict &&
-                (kv.s == "state_dict" || kv.s == "model" || kv.s == "model_state_dict")) {
-                wrapper_dict = rd.items[j + 1];
+        for (int level = 0; level < 2; ++level) {
+            const PickleVal& rd = vm.at(walk_root);
+            bool has_direct_tensor = false;
+            std::size_t wrapper_dict = std::numeric_limits<std::size_t>::max();
+            for (std::size_t j = 0; j + 1 < rd.items.size(); j += 2) {
+                const PickleVal& kv = vm.at(rd.items[j]);
+                const PickleVal& vv = vm.at(rd.items[j + 1]);
+                if (vv.kind == PickleVal::Tensor) has_direct_tensor = true;
+                if (kv.kind == PickleVal::Str && vv.kind == PickleVal::Dict &&
+                    (kv.s == "state_dict" || kv.s == "model" || kv.s == "model_state_dict" ||
+                     kv.s == "module" || kv.s == "weights" || kv.s == "params" || kv.s == "ema")) {
+                    wrapper_dict = rd.items[j + 1];
+                }
+            }
+            if (!has_direct_tensor && wrapper_dict != std::numeric_limits<std::size_t>::max()) {
+                walk_root = wrapper_dict;
+            } else {
+                break;
             }
         }
-        if (!has_direct_tensor && wrapper_dict != std::numeric_limits<std::size_t>::max()) {
-            walk_root = wrapper_dict;
-        }
-        std::vector<uint8_t> seen(vm.pool_size(), 0);
-        st = walk_state_dict(vm, walk_root, "", 0, seen, found);
+        std::vector<uint8_t> in_stack(vm.pool_size(), 0);
+        st = walk_state_dict(vm, walk_root, "", 0, in_stack, found);
         if (!st) return st;
     } else {
         return Status::invalid_argument("PyTorch pickle root is neither a state dict nor a tensor");
     }
-
-    auto push_owned = [&](const std::string& out_name, DType dt,
-                          std::vector<int64_t> shape, std::vector<uint8_t>&& buf) {
-        archive.owned_buffers.push_back(std::make_shared<std::vector<uint8_t>>(std::move(buf)));
-        WeightTensor wt;
-        wt.name = out_name;
-        wt.dtype = dt;
-        wt.shape = std::move(shape);
-        wt.data = archive.owned_buffers.back()->data();
-        wt.nbytes = archive.owned_buffers.back()->size();
-        archive.tensors[out_name] = std::move(wt);
-    };
 
     for (const auto& [name, ti] : found) {
         const PickleVal& t = vm.at(ti);
@@ -708,76 +902,94 @@ Status parse_pytorch_shard(const MmapFile& mm, ModelArchive& archive) {
             if (t.shape[d] != 1 && t.stride[d] != numel) contig = false;
             wraps |= __builtin_mul_overflow(numel, t.shape[d], &numel);
         }
-        int64_t end_bytes = 0;
-        if (!wraps && t.tensor_offset >= 0) {
-            wraps = __builtin_add_overflow(t.tensor_offset, numel, &end_bytes) ||
-                    __builtin_mul_overflow(end_bytes, esz, &end_bytes);
-        }
-        if (wraps || t.tensor_offset < 0 || numel > s.i - t.tensor_offset ||
-            static_cast<uint64_t>(end_bytes) > it->second.bytes) {
-            return Status::invalid_argument("PyTorch tensor '" + name + "' out of storage bounds");
-        }
-        if (!contig) {
-            return Status::unimplemented("Non-contiguous PyTorch tensor unsupported: " + name);
+        if (wraps || t.tensor_offset < 0) {
+            return Status::invalid_argument("PyTorch tensor '" + name + "' shape/offset overflow");
         }
         if (numel == 0) continue;
 
-        const uint8_t* src = it->second.data + static_cast<std::size_t>(t.tensor_offset) * static_cast<std::size_t>(esz);
-        const std::size_t nbytes = static_cast<std::size_t>(numel) * static_cast<std::size_t>(esz);
+        const uint64_t storage_elems = std::min<uint64_t>(
+            static_cast<uint64_t>(s.i),
+            it->second.bytes / static_cast<uint64_t>(esz));
 
-        DType native_dt = DType::F32;
-        bool is_native = false;
-        switch (s.storage_type) {
-            case PtStorageType::F32:  native_dt = DType::F32;  is_native = true; break;
-            case PtStorageType::F16:  native_dt = DType::F16;  is_native = true; break;
-            case PtStorageType::BF16: native_dt = DType::BF16; is_native = true; break;
-            case PtStorageType::I8:       native_dt = DType::I8;       is_native = true; break;
-            case PtStorageType::I32:      native_dt = DType::I32;      is_native = true; break;
-            case PtStorageType::FP8_E4M3: native_dt = DType::FP8_E4M3; is_native = true; break;
-            default: break;
-        }
+        const uint8_t* src = nullptr;
+        std::size_t nbytes = static_cast<std::size_t>(numel) * static_cast<std::size_t>(esz);
 
-        if (is_native) {
-            if ((reinterpret_cast<std::uintptr_t>(src) & 15u) == 0u) {
-                WeightTensor wt;
-                wt.name = name;
-                wt.dtype = native_dt;
-                wt.shape = t.shape;
-                wt.data = src;
-                wt.nbytes = nbytes;
-                archive.tensors[name] = std::move(wt);
-            } else {
-                std::vector<uint8_t> buf(src, src + nbytes);
-                push_owned(name, native_dt, t.shape, std::move(buf));
+        if (contig) {
+            int64_t end_elems = 0;
+            if (__builtin_add_overflow(t.tensor_offset, numel, &end_elems) ||
+                static_cast<uint64_t>(end_elems) > storage_elems) {
+                return Status::invalid_argument("PyTorch tensor '" + name + "' out of storage bounds");
             }
-        } else if (s.storage_type == PtStorageType::FP8_E5M2) {
-            std::vector<uint8_t> f16_buf(static_cast<std::size_t>(numel) * sizeof(uint16_t));
-            auto* dst16 = reinterpret_cast<uint16_t*>(f16_buf.data());
-            for (int64_t i = 0; i < numel; ++i) dst16[i] = f32_to_f16(fp8_e5m2_to_f32(src[i]));
-            push_owned(name, DType::F16, t.shape, std::move(f16_buf));
+            src = it->second.data + static_cast<std::size_t>(t.tensor_offset) * static_cast<std::size_t>(esz);
         } else {
-            // Convert U8 / I16 / I64 / F64 / Bool -> F32
-            std::vector<uint8_t> f32_buf(static_cast<std::size_t>(numel) * sizeof(float));
-            auto* dst = reinterpret_cast<float*>(f32_buf.data());
-            for (int64_t i = 0; i < numel; ++i) {
-                if (s.storage_type == PtStorageType::U8 || s.storage_type == PtStorageType::Bool) {
-                    dst[i] = static_cast<float>(src[i]);
-                } else if (s.storage_type == PtStorageType::I16) {
-                    int16_t v = 0;
-                    std::memcpy(&v, src + i * 2, 2);
-                    dst[i] = static_cast<float>(v);
-                } else if (s.storage_type == PtStorageType::I64) {
-                    int64_t v = 0;
-                    std::memcpy(&v, src + i * 8, 8);
-                    dst[i] = static_cast<float>(v);
-                } else if (s.storage_type == PtStorageType::F64) {
-                    double v = 0.0;
-                    std::memcpy(&v, src + i * 8, 8);
-                    dst[i] = static_cast<float>(v);
+            // Bounds-check min/max element offsets across N-D strided view, then materialize contiguous buffer.
+            int64_t min_idx = t.tensor_offset;
+            int64_t max_idx = t.tensor_offset;
+            for (std::size_t d = 0; d < t.shape.size(); ++d) {
+                if (t.shape[d] <= 1) continue;
+                int64_t span = 0;
+                if (__builtin_mul_overflow(t.shape[d] - 1, t.stride[d], &span)) {
+                    return Status::invalid_argument("PyTorch strided tensor '" + name + "' stride overflow");
+                }
+                if (span >= 0) {
+                    if (__builtin_add_overflow(max_idx, span, &max_idx)) {
+                        return Status::invalid_argument("PyTorch strided tensor '" + name + "' index overflow");
+                    }
+                } else {
+                    if (__builtin_add_overflow(min_idx, span, &min_idx)) {
+                        return Status::invalid_argument("PyTorch strided tensor '" + name + "' index underflow");
+                    }
                 }
             }
-            push_owned(name, DType::F32, t.shape, std::move(f32_buf));
+            if (min_idx < 0 || static_cast<uint64_t>(max_idx) >= storage_elems) {
+                return Status::invalid_argument("Non-contiguous PyTorch tensor '" + name + "' out of storage bounds");
+            }
+            auto buf = std::make_shared<std::vector<uint8_t>>(nbytes);
+            const std::size_t rank = t.shape.size();
+            std::vector<int64_t> coord(rank, 0);
+            int64_t cur_elem = t.tensor_offset;
+            uint8_t* dst_p = buf->data();
+            const uint8_t* base_p = it->second.data;
+            for (int64_t linear = 0; linear < numel; ++linear) {
+                std::memcpy(dst_p + static_cast<std::size_t>(linear) * static_cast<std::size_t>(esz),
+                            base_p + static_cast<std::size_t>(cur_elem) * static_cast<std::size_t>(esz),
+                            static_cast<std::size_t>(esz));
+                for (std::size_t d = rank; d-- > 0;) {
+                    ++coord[d];
+                    cur_elem += t.stride[d];
+                    if (coord[d] < t.shape[d]) break;
+                    cur_elem -= coord[d] * t.stride[d];
+                    coord[d] = 0;
+                }
+            }
+            archive.owned_buffers.push_back(buf);
+            src = buf->data();
         }
+
+        // Convert ROCm FP8 FNUZ directly to F16; pass all other dtypes through the shared HF/vLLM quant materializer!
+        if (s.storage_type == PtStorageType::FP8_E4M3FNUZ || s.storage_type == PtStorageType::FP8_E5M2FNUZ) {
+            const bool is_e5m2 = (s.storage_type == PtStorageType::FP8_E5M2FNUZ);
+            auto f16_buf = std::make_shared<std::vector<uint8_t>>(static_cast<std::size_t>(numel) * sizeof(uint16_t));
+            auto* dst16 = reinterpret_cast<uint16_t*>(f16_buf->data());
+            for (int64_t i = 0; i < numel; ++i) dst16[i] = f32_to_f16(fp8_fnuz_to_f32(src[i], is_e5m2));
+            archive.owned_buffers.push_back(f16_buf);
+            RawHfTensor rt;
+            rt.name = name;
+            rt.raw_dtype = "F16";
+            rt.shape = t.shape;
+            rt.data = f16_buf->data();
+            rt.nbytes = f16_buf->size();
+            raw_out[name] = std::move(rt);
+            continue;
+        }
+
+        RawHfTensor rt;
+        rt.name = name;
+        rt.raw_dtype = storage_to_hf_dtype(s.storage_type);
+        rt.shape = t.shape;
+        rt.data = src;
+        rt.nbytes = nbytes;
+        raw_out[name] = std::move(rt);
     }
     return Status::ok();
 }
@@ -867,15 +1079,8 @@ StatusOr<std::unique_ptr<ModelArchive>> load_pytorch(const std::string& path) {
         return Status::not_found("No PyTorch checkpoint files found at: " + path);
     }
 
-    for (const auto& sp : shard_paths) {
-        auto mm_or = MmapFile::open(sp.string());
-        if (!mm_or) return mm_or.status();
-        archive->mapped_files.push_back(std::move(*mm_or));
-        Status st = parse_pytorch_shard(archive->mapped_files.back(), *archive);
-        if (!st) return st;
-    }
-
-    // Load sibling HuggingFace config.json (or Mistral params.json) & tokenizer if present.
+    // Load sibling HuggingFace config.json (or Mistral params.json) + quantize_config.json BEFORE materializing
+    // quantized weights so GPTQ/AWQ/BnB/FP8/MXFP4/NVFP4/HQQ/BitNet/Quanto/EETQ/MLX/compressed-tensors unpack cleanly!
     if (fs::exists(dir / "config.json")) {
         auto txt = read_text_file(dir / "config.json");
         if (txt) {
@@ -889,15 +1094,24 @@ StatusOr<std::unique_ptr<ModelArchive>> load_pytorch(const std::string& path) {
             if (j) parse_mistral_params_json(*j, archive->config);
         }
     }
+    load_sibling_quantize_config(dir.string(), archive->config);
+
+    std::unordered_map<std::string, RawHfTensor> raw_tensors;
+    for (const auto& sp : shard_paths) {
+        auto mm_or = MmapFile::open(sp.string());
+        if (!mm_or) return mm_or.status();
+        archive->mapped_files.push_back(std::move(*mm_or));
+        Status st = parse_pytorch_shard(archive->mapped_files.back(), *archive, raw_tensors);
+        if (!st) return st;
+    }
+
+    Status mat_st = materialize_hf_raw_tensors(raw_tensors, *archive);
+    if (!mat_st) return mat_st;
+
     load_sibling_tokenizer(dir.string(), archive->tokenizer, archive->config);
-    archive->config.has_qk_norm =
-        (archive->find_tensor("model.layers.0.self_attn.q_norm.weight") != nullptr ||
-         archive->find_tensor("blk.0.attn_q_norm.weight") != nullptr);
-    archive->config.has_qkv_bias =
-        (archive->find_tensor("model.layers.0.self_attn.q_proj.bias") != nullptr ||
-         archive->find_tensor("blk.0.attn_q.bias") != nullptr);
     if (archive->find_tensor("lm_head.weight") == nullptr &&
-        archive->find_tensor("output.weight") == nullptr) {
+        archive->find_tensor("output.weight") == nullptr &&
+        archive->find_tensor("language_model.lm_head.weight") == nullptr) {
         archive->config.tie_word_embeddings = true;
     }
     if (archive->config.name.empty()) {

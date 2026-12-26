@@ -650,6 +650,46 @@ Status load_strata_section_table(const JsonValue* arr,
             }
         }
 
+        // Extended GGML formats (Q8_1 / Q8_K / TQ1_0 / TQ2_0 / Q1_0 / Q2_0) & FP8_E5M2
+        uint32_t ext_ggml = 0u;
+        if (fmt == "Q8_1")       ext_ggml = 9u;
+        else if (fmt == "Q8_K")  ext_ggml = 15u;
+        else if (fmt == "TQ1_0") ext_ggml = 34u;
+        else if (fmt == "TQ2_0") ext_ggml = 35u;
+        else if (fmt == "Q1_0")  ext_ggml = 41u;
+        else if (fmt == "Q2_0")  ext_ggml = 42u;
+        if (ext_ggml != 0u) {
+            std::vector<uint8_t> dec_buf;
+            DType out_dt = DType::F16;
+            Status st = decode_ggml_extended_tensor(ext_ggml, ptr, shape, dec_buf, out_dt);
+            if (!st) return st;
+            archive.owned_buffers.push_back(std::make_shared<std::vector<uint8_t>>(std::move(dec_buf)));
+            WeightTensor wt;
+            wt.name = name;
+            wt.dtype = out_dt;
+            wt.shape = std::move(shape);
+            wt.data = archive.owned_buffers.back()->data();
+            wt.nbytes = archive.owned_buffers.back()->size();
+            archive.tensors.emplace(wt.name, std::move(wt));
+            ++n_decoded;
+            continue;
+        }
+        if ((fmt == "FP8_E5M2" || fmt == "F8_E5M2") && bytes >= numel) {
+            std::vector<uint8_t> f16_buf(numel * sizeof(uint16_t));
+            auto* dst16 = reinterpret_cast<uint16_t*>(f16_buf.data());
+            for (std::size_t i = 0; i < numel; ++i) dst16[i] = f32_to_f16(fp8_e5m2_to_f32(ptr[i]));
+            archive.owned_buffers.push_back(std::make_shared<std::vector<uint8_t>>(std::move(f16_buf)));
+            WeightTensor wt;
+            wt.name = name;
+            wt.dtype = DType::F16;
+            wt.shape = std::move(shape);
+            wt.data = archive.owned_buffers.back()->data();
+            wt.nbytes = archive.owned_buffers.back()->size();
+            archive.tensors.emplace(wt.name, std::move(wt));
+            ++n_decoded;
+            continue;
+        }
+
         // Strata MX8 (planar MXFP8: [numel] E4M3 codes + [numel/32] E8M0 scales)
         if ((fmt == "MX8" || fmt == "MXFP8") && (numel % 32u) == 0u) {
             const std::size_t sc_b = numel / 32u;
@@ -687,6 +727,8 @@ Status load_strata_section_table(const JsonValue* arr,
                 continue;
             }
         }
+
+        SI_LOG_WARN("Skipping .strata tensor '%s' with unrecognized format '%s'", raw_name.c_str(), fmt.c_str());
     }
     return Status::ok();
 }
@@ -758,11 +800,12 @@ Status load_strata_experts(const MmapFile& mm,
     std::memcpy(dir.data(), mm.data() + s3.file_offset, n_entries * sizeof(StrataExpertEntry));
 
     const uint32_t hidden = cfg.hidden_size;
-    const uint32_t moe_ff = cfg.moe_intermediate_size;
     const uint8_t* sec4_base = mm.data() + s4.file_offset;
 
     for (uint32_t m = 0; m < n_moe_layers; ++m) {
         const uint32_t layer_id = first_k_dense + m;
+        const uint32_t moe_ff = (cfg.layer_moe_ffn(layer_id) > 0u) ? cfg.layer_moe_ffn(layer_id) : cfg.moe_intermediate_size;
+        if (moe_ff == 0u) continue;
         const std::size_t layer_base_idx = static_cast<std::size_t>(m) * n_exp;
 
         // Allocate F16 stacked buffers for gate [E, moe_ff, hidden], up [E, moe_ff, hidden], down [E, hidden, moe_ff]
@@ -813,14 +856,26 @@ Status load_strata_experts(const MmapFile& mm,
                                            uint32_t rows, uint32_t cols, float scale,
                                            std::vector<float>& dst) -> Status {
                     if (ggml_type_is_extended(gtype)) {
-                        std::vector<uint8_t> f16_tmp;
+                        std::vector<uint8_t> dec_tmp;
                         DType out_dt = DType::F16;
                         Status st = decode_ggml_extended_tensor(
                             gtype, ptr, {static_cast<int64_t>(rows), static_cast<int64_t>(cols)},
-                            f16_tmp, out_dt, scale);
+                            dec_tmp, out_dt, scale);
                         if (!st) return st;
-                        const auto* p16 = reinterpret_cast<const uint16_t*>(f16_tmp.data());
-                        for (std::size_t i = 0; i < dst.size(); ++i) dst[i] = f16_to_f32(p16[i]);
+                        const std::size_t out_rb = dtype_nbytes(out_dt, cols);
+                        if (dec_tmp.size() < static_cast<std::size_t>(rows) * out_rb) {
+                            return Status::invalid_argument(".strata GGUF_RAW extended decode size mismatch");
+                        }
+                        for (uint32_t r = 0; r < rows; ++r) {
+                            if (!dequantize_row(out_dt, dec_tmp.data() + static_cast<std::size_t>(r) * out_rb,
+                                                dst.data() + static_cast<std::size_t>(r) * cols, cols)) {
+                                return Status::unimplemented("Cannot dequantize extended GGUF_RAW expert dtype");
+                            }
+                        }
+                        // decode_ggml_extended_tensor only folds tensor_scale for type 40 (NVFP4).
+                        if (gtype != 40u && scale != 1.0f) {
+                            for (float& v : dst) v *= scale;
+                        }
                         return Status::ok();
                     }
                     auto dt_or = ggml_type_to_dtype(gtype);
@@ -857,83 +912,74 @@ Status load_strata_experts(const MmapFile& mm,
                 continue;
             }
 
-            if (gu_code == SkCode::SF4 && dn_code == SkCode::SF4) {
-                // Lossless NVFP4 planar expert slab:
-                //   gu: packed [2*moe_ff * hidden/2] + scales [2*moe_ff * hidden/16] + float outer_scale (4B)
-                //   dn (at dn_offset): packed [hidden * moe_ff/2] + scales [hidden * moe_ff/16] + float outer_scale (4B)
-                const std::size_t gu_pk = gu_elems;        // 2*moe_ff * hidden / 2
-                const std::size_t gu_sc = (2u * gu_elems) / 16u;
-                const std::size_t dn_pk = dn_elems / 2u;
-                const std::size_t dn_sc = dn_elems / 16u;
-                const std::size_t dn_off = ent.dn_offset;
-                if (gu_pk + gu_sc + 4u > dn_off || dn_off + dn_pk + dn_sc + 4u > ent.body_bytes) {
-                    return Status::invalid_argument(".strata SF4 expert slab out of bounds");
+            // Independently decode gate_up [0..dn_offset) and down [dn_offset..body_bytes) so mixed-precision
+            // slabs (e.g. SF4 gate_up + MX8 down, or SF4 + S6_K) work cleanly alongside homogeneous slabs!
+            const std::size_t dn_off = ent.dn_offset;
+            if (dn_off > ent.body_bytes) {
+                return Status::invalid_argument(".strata expert dn_offset exceeds body_bytes");
+            }
+            bool exp_hadamard = false;
+            if (const auto* xf = manifest.find("s_xform"); xf && xf->is_number() && xf->as_int() == 2) exp_hadamard = true;
+            if (const auto* hd = manifest.find("hadamard"); hd && hd->is_bool() && hd->as_bool()) exp_hadamard = true;
+
+            auto decode_half = [&](SkCode code, const uint8_t* base, std::size_t avail_bytes,
+                                   uint32_t rows, uint32_t cols, bool allow_leading_meta,
+                                   std::vector<float>& dst) -> Status {
+                const std::size_t elems = static_cast<std::size_t>(rows) * cols;
+                if (code == SkCode::SF4) {
+                    if ((cols % 16u) != 0u) return Status::invalid_argument(".strata SF4 expert cols not divisible by 16");
+                    const std::size_t pk = elems / 2u;
+                    const std::size_t sc = elems / 16u;
+                    if (pk + sc + 4u > avail_bytes) {
+                        return Status::invalid_argument(".strata SF4 expert slab out of bounds");
+                    }
+                    float outer = 1.0f;
+                    std::memcpy(&outer, base + pk + sc, 4);
+                    for (uint32_t r = 0; r < rows; ++r) {
+                        dequantize_nvfp4_planar_row(base + static_cast<std::size_t>(r) * (cols / 2u),
+                                                    base + pk + static_cast<std::size_t>(r) * (cols / 16u),
+                                                    outer, dst.data() + static_cast<std::size_t>(r) * cols, cols);
+                    }
+                    return Status::ok();
                 }
-                float gu_outer = 1.0f, dn_outer = 1.0f;
-                std::memcpy(&gu_outer, slab + gu_pk + gu_sc, 4);
-                std::memcpy(&dn_outer, slab + dn_off + dn_pk + dn_sc, 4);
-                for (uint32_t r = 0; r < 2u * moe_ff; ++r) {
-                    dequantize_nvfp4_planar_row(slab + static_cast<std::size_t>(r) * (hidden / 2u),
-                                                slab + gu_pk + static_cast<std::size_t>(r) * (hidden / 16u),
-                                                gu_outer, tmp_gu.data() + static_cast<std::size_t>(r) * hidden, hidden);
+                if (code == SkCode::MX8) {
+                    if ((cols % 32u) != 0u) return Status::invalid_argument(".strata MX8 expert cols not divisible by 32");
+                    const std::size_t sc = elems / 32u;
+                    if (elems + sc > avail_bytes) {
+                        return Status::invalid_argument(".strata MX8 expert slab out of bounds");
+                    }
+                    for (uint32_t r = 0; r < rows; ++r) {
+                        dequantize_mxfp8_planar_row(base + static_cast<std::size_t>(r) * cols,
+                                                    base + elems + static_cast<std::size_t>(r) * (cols / 32u),
+                                                    dst.data() + static_cast<std::size_t>(r) * cols, cols);
+                    }
+                    return Status::ok();
                 }
-                for (uint32_t r = 0; r < hidden; ++r) {
-                    dequantize_nvfp4_planar_row(slab + dn_off + static_cast<std::size_t>(r) * (moe_ff / 2u),
-                                                slab + dn_off + dn_pk + static_cast<std::size_t>(r) * (moe_ff / 16u),
-                                                dn_outer, tmp_dn.data() + static_cast<std::size_t>(r) * moe_ff, moe_ff);
+                const std::size_t sb = sk_superblock_bytes(code);
+                if (sb == 0 || (elems % 256u) != 0u) {
+                    return Status::unimplemented("Unsupported .strata expert codec id: " +
+                                                 std::to_string(static_cast<uint32_t>(code)));
                 }
-            } else if (gu_code == SkCode::MX8 && dn_code == SkCode::MX8) {
-                // Lossless MXFP8 planar expert slab:
-                //   gu: weights [2*moe_ff * hidden] + scales [2*moe_ff * hidden/32]
-                //   dn (at dn_offset): weights [hidden * moe_ff] + scales [hidden * moe_ff/32]
-                const std::size_t gu_w = 2u * gu_elems;
-                const std::size_t gu_sc = gu_w / 32u;
-                const std::size_t dn_w = dn_elems;
-                const std::size_t dn_sc = dn_w / 32u;
-                const std::size_t dn_off = ent.dn_offset;
-                if (gu_w + gu_sc > dn_off || dn_off + dn_w + dn_sc > ent.body_bytes) {
-                    return Status::invalid_argument(".strata MX8 expert slab out of bounds");
-                }
-                for (uint32_t r = 0; r < 2u * moe_ff; ++r) {
-                    dequantize_mxfp8_planar_row(slab + static_cast<std::size_t>(r) * hidden,
-                                                slab + gu_w + static_cast<std::size_t>(r) * (hidden / 32u),
-                                                tmp_gu.data() + static_cast<std::size_t>(r) * hidden, hidden);
-                }
-                for (uint32_t r = 0; r < hidden; ++r) {
-                    dequantize_mxfp8_planar_row(slab + dn_off + static_cast<std::size_t>(r) * moe_ff,
-                                                slab + dn_off + dn_w + static_cast<std::size_t>(r) * (moe_ff / 32u),
-                                                tmp_dn.data() + static_cast<std::size_t>(r) * moe_ff, moe_ff);
-                }
-            } else {
-                // Standard Strata S_K superblock expert slab (S1_25 .. S8_K)
-                const std::size_t gu_sb = sk_superblock_bytes(gu_code);
-                const std::size_t dn_sb = sk_superblock_bytes(dn_code);
-                if (gu_sb == 0 || dn_sb == 0 || (2u * gu_elems) % 256u != 0 || dn_elems % 256u != 0) {
-                    return Status::unimplemented("Unsupported .strata expert codec ids: " +
-                                                 std::to_string(ent.gu_code_id) + "/" +
-                                                 std::to_string(ent.dn_code_id));
-                }
-                const std::size_t gu_bytes = (2u * gu_elems / 256u) * gu_sb;
-                const std::size_t dn_bytes = (dn_elems / 256u) * dn_sb;
-                if (ent.dn_offset < gu_bytes || static_cast<std::size_t>(ent.dn_offset) + dn_bytes > ent.body_bytes) {
+                const std::size_t need = (elems / 256u) * sb;
+                if (need > avail_bytes) {
                     return Status::invalid_argument(".strata S_K expert slab offsets out of bounds");
                 }
-                // Ling-3.2 prepends 2*moe_ff bytes of per-row metadata before gate_up; detect cleanly via dn_offset!
-                const std::size_t gu_start = static_cast<std::size_t>(ent.dn_offset) - gu_bytes;
-                dequant_sk_row(slab + gu_start, gu_code, tmp_gu.data(), 2u * gu_elems);
-                dequant_sk_row(slab + ent.dn_offset, dn_code, tmp_dn.data(), dn_elems);
-                bool exp_hadamard = false;
-                if (const auto* xf = manifest.find("s_xform"); xf && xf->is_number() && xf->as_int() == 2) exp_hadamard = true;
-                if (const auto* hd = manifest.find("hadamard"); hd && hd->is_bool() && hd->as_bool()) exp_hadamard = true;
-                if (exp_hadamard) {
-                    if ((hidden % 64u) == 0u) {
-                        for (uint32_t r = 0; r < 2u * moe_ff; ++r) fwht64_inplace(tmp_gu.data() + static_cast<std::size_t>(r) * hidden, hidden);
-                    }
-                    if ((moe_ff % 64u) == 0u) {
-                        for (uint32_t r = 0; r < hidden; ++r) fwht64_inplace(tmp_dn.data() + static_cast<std::size_t>(r) * moe_ff, moe_ff);
+                // Ling-3.2 prepends 2*moe_ff bytes of per-row metadata before gate_up; detect cleanly via avail_bytes!
+                const std::size_t start_off = allow_leading_meta ? (avail_bytes - need) : 0u;
+                dequant_sk_row(base + start_off, code, dst.data(), elems);
+                if (exp_hadamard && (cols % 64u) == 0u) {
+                    for (uint32_t r = 0; r < rows; ++r) {
+                        fwht64_inplace(dst.data() + static_cast<std::size_t>(r) * cols, cols);
                     }
                 }
-            }
+                return Status::ok();
+            };
+
+            Status st_gu = decode_half(gu_code, slab, dn_off, 2u * moe_ff, hidden, true, tmp_gu);
+            if (!st_gu) return st_gu;
+            Status st_dn = decode_half(dn_code, slab + dn_off, static_cast<std::size_t>(ent.body_bytes) - dn_off,
+                                       hidden, moe_ff, false, tmp_dn);
+            if (!st_dn) return st_dn;
 
             uint16_t* g_dst = gate_f16 + static_cast<std::size_t>(e) * gu_elems;
             uint16_t* u_dst = up_f16   + static_cast<std::size_t>(e) * gu_elems;
@@ -1079,7 +1125,8 @@ StatusOr<std::unique_ptr<ModelArchive>> load_strata(const std::string& path) {
     cfg.has_qkv_bias = (archive->find_tensor("model.layers.0.self_attn.q_proj.bias") != nullptr) ||
                        (archive->find_tensor("blk.0.attn_q.bias") != nullptr);
     if (archive->find_tensor("lm_head.weight") == nullptr &&
-        archive->find_tensor("output.weight") == nullptr) {
+        archive->find_tensor("output.weight") == nullptr &&
+        archive->find_tensor("language_model.lm_head.weight") == nullptr) {
         cfg.tie_word_embeddings = true;
     }
     if (cfg.vocab_size == 0) {
@@ -1178,15 +1225,54 @@ StatusOr<std::vector<uint8_t>> materialize_strata_pack_file(const fs::path& file
                 std::memcpy(&b, src + i * 2u, 2);
                 d16[i] = f32_to_f16(bf16_to_f32(b));
             }
-        } else if (s.conv == "q8_0-bf16") {
-            const std::size_t nb = static_cast<std::size_t>(s.dst_bytes / 64u);
-            if (s.src_off + nb * 34u > sm.size()) return Status::invalid_argument("strata pack map q8_0-bf16 past EOF");
+        } else if (s.conv == "f32-f16") {
+            const std::size_t n = static_cast<std::size_t>(s.dst_bytes / 2u);
+            if (s.src_off + n * 4u > sm.size()) return Status::invalid_argument("strata pack map f32-f16 past EOF");
             const uint8_t* src = sm.data() + s.src_off;
             auto* d16 = reinterpret_cast<uint16_t*>(dst);
+            for (std::size_t i = 0; i < n; ++i) {
+                float v = 0.0f;
+                std::memcpy(&v, src + i * 4u, 4);
+                d16[i] = f32_to_f16(v);
+            }
+        } else if (s.conv == "f16-bf16") {
+            const std::size_t n = static_cast<std::size_t>(s.dst_bytes / 2u);
+            if (s.src_off + n * 2u > sm.size()) return Status::invalid_argument("strata pack map f16-bf16 past EOF");
+            const uint8_t* src = sm.data() + s.src_off;
+            auto* d16 = reinterpret_cast<uint16_t*>(dst);
+            for (std::size_t i = 0; i < n; ++i) {
+                uint16_t h = 0;
+                std::memcpy(&h, src + i * 2u, 2);
+                d16[i] = f32_to_bf16(f16_to_f32(h));
+            }
+        } else if (s.conv == "f16-f32" || s.conv == "bf16-f32") {
+            const std::size_t n = static_cast<std::size_t>(s.dst_bytes / 4u);
+            if (s.src_off + n * 2u > sm.size()) return Status::invalid_argument("strata pack map " + s.conv + " past EOF");
+            const uint8_t* src = sm.data() + s.src_off;
+            auto* d32 = reinterpret_cast<float*>(dst);
+            const bool is_bf16 = (s.conv == "bf16-f32");
+            for (std::size_t i = 0; i < n; ++i) {
+                uint16_t h = 0;
+                std::memcpy(&h, src + i * 2u, 2);
+                d32[i] = is_bf16 ? bf16_to_f32(h) : f16_to_f32(h);
+            }
+        } else if (s.conv == "q8_0-bf16" || s.conv == "q8_0-f16" || s.conv == "q8_0-f32") {
+            const std::size_t elem_b = (s.conv == "q8_0-f32") ? 4u : 2u;
+            const std::size_t nb = static_cast<std::size_t>(s.dst_bytes / (32u * elem_b));
+            if (s.src_off + nb * 34u > sm.size()) return Status::invalid_argument("strata pack map " + s.conv + " past EOF");
+            const uint8_t* src = sm.data() + s.src_off;
             float tmp[32];
             for (std::size_t b = 0; b < nb; ++b) {
                 dequantize_row(DType::Q8_0, src + b * 34u, tmp, 32u);
-                for (int j = 0; j < 32; ++j) d16[b * 32u + j] = f32_to_bf16(tmp[j]);
+                if (s.conv == "q8_0-f32") {
+                    std::memcpy(dst + b * 32u * 4u, tmp, sizeof(tmp));
+                } else if (s.conv == "q8_0-f16") {
+                    auto* d16 = reinterpret_cast<uint16_t*>(dst);
+                    for (int j = 0; j < 32; ++j) d16[b * 32u + j] = f32_to_f16(tmp[j]);
+                } else {
+                    auto* d16 = reinterpret_cast<uint16_t*>(dst);
+                    for (int j = 0; j < 32; ++j) d16[b * 32u + j] = f32_to_bf16(tmp[j]);
+                }
             }
         } else {
             return Status::unimplemented("Unsupported strata pack map conv: " + s.conv);

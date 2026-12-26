@@ -134,6 +134,17 @@ if(SI_HAVE_ZSTD)
   target_compile_definitions(smoothinfer_core PRIVATE SI_HAVE_ZSTD=1)
 endif()
 
+find_path(SI_ZLIB_INCLUDE_DIR NAMES zlib.h)
+find_library(SI_ZLIB_LIBRARY NAMES z)
+if(SI_ZLIB_INCLUDE_DIR AND SI_ZLIB_LIBRARY)
+  message(STATUS "Smoothinfer: Found zlib (${SI_ZLIB_LIBRARY}) — enabling DEFLATE-compressed PyTorch ZIP archives")
+  target_include_directories(smoothinfer_core PRIVATE "${SI_ZLIB_INCLUDE_DIR}")
+  target_link_libraries(smoothinfer_core PRIVATE "${SI_ZLIB_LIBRARY}")
+  target_compile_definitions(smoothinfer_core PRIVATE SI_HAVE_ZLIB=1)
+else()
+  message(STATUS "Smoothinfer: zlib not found — DEFLATE-compressed PyTorch ZIP archives disabled")
+endif()
+
 target_compile_definitions(smoothinfer_core
   PUBLIC
     SI_VERSION_STRING="${PROJECT_VERSION}"

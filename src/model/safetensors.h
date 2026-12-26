@@ -4,6 +4,8 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <unordered_map>
+#include <vector>
 
 #include "model/model_config.h"
 #include "smoothinfer/status.h"
@@ -27,6 +29,27 @@ void parse_vocab_merges(const JsonValue& vocab_obj, std::string_view merges_txt,
 bool parse_sentencepiece_model(const uint8_t* data, std::size_t size, TokenizerSpec& tok);
 void load_sibling_tokenizer(const std::string& dir_path, TokenizerSpec& tok, const ModelConfig& cfg);
 void load_sibling_generation_config(const std::string& dir_path, ModelConfig& cfg);
+void load_sibling_quantize_config(const std::string& dir_path, ModelConfig& cfg);
+
+// Raw unmaterialized tensor view shared between Safetensors and PyTorch ZIP loaders
+// so all 15+ HF/vLLM quantization formats unpack identically in both containers.
+struct RawHfTensor {
+    std::string name;
+    std::string raw_dtype;
+    std::vector<int64_t> shape;
+    const void* data = nullptr;
+    std::size_t nbytes = 0;
+
+    std::size_t numel() const noexcept {
+        if (shape.empty()) return 0;
+        std::size_t n = 1;
+        for (int64_t d : shape) n *= static_cast<std::size_t>(d);
+        return n;
+    }
+};
+
+Status materialize_hf_raw_tensors(const std::unordered_map<std::string, RawHfTensor>& raw,
+                                  ModelArchive& archive);
 
 // Shared ExLlamaV3 (EXL3) mul1 trellis matrix decoder -> row-major F16 [N, K].
 // output_major_tiles=false: Safetensors tile order [K/16, N/16, 8*k2].

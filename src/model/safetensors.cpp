@@ -23,20 +23,7 @@ namespace {
 
 namespace fs = std::filesystem;
 
-struct RawStTensor {
-    std::string name;
-    std::string raw_dtype;
-    std::vector<int64_t> shape;
-    const void* data = nullptr;
-    std::size_t nbytes = 0;
-
-    std::size_t numel() const noexcept {
-        if (shape.empty()) return 0;
-        std::size_t n = 1;
-        for (int64_t d : shape) n *= static_cast<std::size_t>(d);
-        return n;
-    }
-};
+using RawStTensor = RawHfTensor;
 
 StatusOr<std::string> read_text_file(const fs::path& p) {
     std::ifstream f(p);
@@ -146,6 +133,8 @@ float read_raw_scalar_f32(const RawStTensor& rt, std::size_t idx) noexcept {
     if (rt.raw_dtype == "I32")  return static_cast<float>(read_unaligned<int32_t>(rt.data, idx));
     if (rt.raw_dtype == "U32")  return static_cast<float>(read_unaligned<uint32_t>(rt.data, idx));
     if (rt.raw_dtype == "I64")  return static_cast<float>(read_unaligned<int64_t>(rt.data, idx));
+    if (rt.raw_dtype == "U64")  return static_cast<float>(read_unaligned<uint64_t>(rt.data, idx));
+    if (rt.raw_dtype == "BOOL") return static_cast<const uint8_t*>(rt.data)[idx] ? 1.0f : 0.0f;
     return 0.0f;
 }
 
@@ -290,8 +279,10 @@ static constexpr std::array<float, 16> kBnbFp4Lut = {
 //   - BitsAndBytes NF4 / FP4 (with optional double-quant nested_absmax) & LLM.int8 (SCB) -> F16
 //   - MLX quantized safetensors (U32 weight + scales + biases, 4-bit / 8-bit) -> F16
 //   - Standard F32 / F16 / BF16 / FP8_E4M3 / I8 / I32 -> zero-copy mmap!
-Status materialize_safetensors(const std::unordered_map<std::string, RawStTensor>& raw,
-                               ModelArchive& archive) {
+} // namespace
+
+Status materialize_hf_raw_tensors(const std::unordered_map<std::string, RawHfTensor>& raw,
+                                  ModelArchive& archive) {
     const auto& cfg = archive.config;
     std::unordered_set<std::string> consumed;
     auto find_raw = [&](const std::string& name) -> const RawStTensor* {
@@ -1701,7 +1692,9 @@ Status materialize_safetensors(const std::unordered_map<std::string, RawStTensor
         if (is_auxiliary_quant_tensor(name)) continue;
         DType dt = DType::F32;
         if (!try_native_safetensors_dtype(rt.raw_dtype, dt)) {
-            if (rt.raw_dtype == "I16" || rt.raw_dtype == "U16" || rt.raw_dtype == "U8" || rt.raw_dtype == "I64") {
+            if (rt.raw_dtype == "I16" || rt.raw_dtype == "U16" || rt.raw_dtype == "U8" ||
+                rt.raw_dtype == "U32" || rt.raw_dtype == "I64" || rt.raw_dtype == "U64" ||
+                rt.raw_dtype == "F64" || rt.raw_dtype == "BOOL") {
                 const std::size_t n = rt.numel();
                 std::vector<uint8_t> f32_buf(n * sizeof(float));
                 auto* dst = reinterpret_cast<float*>(f32_buf.data());
@@ -1728,13 +1721,11 @@ Status materialize_safetensors(const std::unordered_map<std::string, RawStTensor
     }
 
     if (n_mxfp4 || n_nvfp4 || n_ct_pack || n_w8a8 || n_fp8 || n_awq_gptq || n_mlx || n_exl3 || n_exl2 || n_bnb || n_hqq || n_bitnet || n_quanto || n_eetq || n_marlin) {
-        SI_LOG_INFO("Unpacked Safetensors quantized weights: mxfp4=%zu nvfp4=%zu ct_pack=%zu w8a8=%zu fp8=%zu awq_gptq=%zu mlx=%zu exl3=%zu exl2=%zu bnb=%zu hqq=%zu bitnet=%zu quanto=%zu eetq=%zu marlin=%zu",
+        SI_LOG_INFO("Unpacked HF quantized weights: mxfp4=%zu nvfp4=%zu ct_pack=%zu w8a8=%zu fp8=%zu awq_gptq=%zu mlx=%zu exl3=%zu exl2=%zu bnb=%zu hqq=%zu bitnet=%zu quanto=%zu eetq=%zu marlin=%zu",
                     n_mxfp4, n_nvfp4, n_ct_pack, n_w8a8, n_fp8, n_awq_gptq, n_mlx, n_exl3, n_exl2, n_bnb, n_hqq, n_bitnet, n_quanto, n_eetq, n_marlin);
     }
     return Status::ok();
 }
-
-} // namespace
 
 Status decode_exl3_trellis_f16(const uint8_t* trellis_data,
                                const float* suh_f32,
@@ -3302,6 +3293,33 @@ bool parse_tiktoken_model(const uint8_t* data, std::size_t size, TokenizerSpec& 
     return true;
 }
 
+void load_sibling_quantize_config(const std::string& dir_path, ModelConfig& cfg) {
+    const fs::path dir(dir_path);
+    if (dir.empty() || !fs::exists(dir / "quantize_config.json")) return;
+    auto txt_q = read_text_file(dir / "quantize_config.json");
+    if (!txt_q) return;
+    auto j = parse_json(*txt_q);
+    if (!j || !j->is_object()) return;
+    if (cfg.quant_method.empty()) {
+        if (const auto* qm = j->find("quant_method"); qm && qm->is_string()) {
+            cfg.quant_method = qm->as_string();
+        }
+    }
+    if (cfg.quant_bits == 0) {
+        if (const auto* b = j->find("bits"); b && b->is_number()) {
+            cfg.quant_bits = static_cast<uint32_t>(b->as_int());
+        }
+    }
+    if (cfg.quant_group_size == 0) {
+        if (const auto* g = j->find("group_size"); g && g->is_number()) {
+            cfg.quant_group_size = static_cast<uint32_t>(g->as_int());
+        }
+    }
+    if (const auto* sy = j->find("sym"); sy && sy->is_bool()) {
+        cfg.quant_sym = sy->as_bool();
+    }
+}
+
 void load_sibling_generation_config(const std::string& dir_path, ModelConfig& cfg) {
     const fs::path dir(dir_path);
     if (dir.empty() || !fs::is_directory(dir)) return;
@@ -3529,33 +3547,7 @@ StatusOr<std::unique_ptr<ModelArchive>> load_safetensors(const std::string& path
             }
         }
     }
-    if (fs::exists(dir / "quantize_config.json")) {
-        auto txt_q = read_text_file(dir / "quantize_config.json");
-        if (txt_q) {
-            auto j = parse_json(*txt_q);
-            if (j && j->is_object()) {
-                auto& cfg = archive->config;
-                if (cfg.quant_method.empty()) {
-                    if (const auto* qm = j->find("quant_method"); qm && qm->is_string()) {
-                        cfg.quant_method = qm->as_string();
-                    }
-                }
-                if (cfg.quant_bits == 0) {
-                    if (const auto* b = j->find("bits"); b && b->is_number()) {
-                        cfg.quant_bits = static_cast<uint32_t>(b->as_int());
-                    }
-                }
-                if (cfg.quant_group_size == 0) {
-                    if (const auto* g = j->find("group_size"); g && g->is_number()) {
-                        cfg.quant_group_size = static_cast<uint32_t>(g->as_int());
-                    }
-                }
-                if (const auto* sy = j->find("sym"); sy && sy->is_bool()) {
-                    cfg.quant_sym = sy->as_bool();
-                }
-            }
-        }
-    }
+    load_sibling_quantize_config(dir.string(), archive->config);
 
     if (is_nemochonk_params) {
         // Populate raw tensors directly (U8 -> DType::I8) for NemoChonk's specialized params.json mapper.
@@ -3576,7 +3568,7 @@ StatusOr<std::unique_ptr<ModelArchive>> load_safetensors(const std::string& path
         mapped_nemochonk = load_nemochonk_params_and_map(nemochonk_json, *archive);
     } else {
         // Materialize native & quantized weights (MXFP4/NVFP4/MXFP8/compressed-tensors/ModelOpt/Quark/FP8/AWQ/GPTQ/Marlin/EXL2/EXL3/BnB/HQQ/BitNet/Quanto/MLX).
-        Status mat_st = materialize_safetensors(raw_tensors, *archive);
+        Status mat_st = materialize_hf_raw_tensors(raw_tensors, *archive);
         if (!mat_st) return mat_st;
         // Canonicalize names & split fused QKV / gate_up / 3D MoE projections.
         normalize_archive_tensors(*archive);
@@ -3616,11 +3608,13 @@ StatusOr<std::unique_ptr<ModelArchive>> load_safetensors(const std::string& path
     }
 
     archive->config.has_qk_norm =
-        (archive->find_tensor("model.layers.0.self_attn.q_norm.weight") != nullptr ||
+        (archive->config.has_qk_norm ||
+         archive->find_tensor("model.layers.0.self_attn.q_norm.weight") != nullptr ||
          archive->find_tensor("blk.0.attn_q_norm.weight") != nullptr ||
          archive->config.weightless_qk_norm);
     archive->config.has_qkv_bias =
-        (archive->find_tensor("model.layers.0.self_attn.q_proj.bias") != nullptr ||
+        (archive->config.has_qkv_bias ||
+         archive->find_tensor("model.layers.0.self_attn.q_proj.bias") != nullptr ||
          archive->find_tensor("blk.0.attn_q.bias") != nullptr);
     if (archive->find_tensor("model.language_model.layers.0.self_attn.gate_proj.weight") != nullptr ||
         archive->find_tensor("model.layers.0.self_attn.gate_proj.weight") != nullptr) {
