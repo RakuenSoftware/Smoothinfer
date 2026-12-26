@@ -5925,8 +5925,9 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
                             n_cpu = std::clamp<uint32_t>(((rc + 64u) / 128u) * 128u, 512u,
                                                          (max_offload > n_npu) ? (max_offload - n_npu) : 512u);
                         } else if (ffn_cpu) {
-                            // Silicon-calibrated 128-col-aligned 2-way GPU+CPU (4 Zen 4 AVX-512 threads)
-                            const double cfrac = std::min<double>(co_prefill_cpu_frac_ * 0.34, 0.075);
+                            // Silicon-calibrated 128-col-aligned 2-way GPU+CPU (4 Zen 4 AVX-512 threads:
+                            // 1536 cols at FF=12288, beating pure hip:0 under 45W STAPM).
+                            const double cfrac = std::min<double>(co_prefill_cpu_frac_ * 0.285, 0.0625);
                             uint32_t rc = static_cast<uint32_t>(std::lround(static_cast<double>(2u * FF) * cfrac));
                             n_cpu = std::clamp<uint32_t>(((rc + 64u) / 128u) * 128u, 512u, max_offload);
                         } else {

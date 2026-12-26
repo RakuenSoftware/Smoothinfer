@@ -2847,6 +2847,7 @@ public:
         splitk_po_.reset();
         splitk_ml_.reset();
         gdn_conv_out_.reset();
+        gdn_c16_ws_.reset();
         moe_top_ids_.reset();
         moe_top_w_.reset();
         moe_gate_tmp_.reset();
@@ -3068,6 +3069,7 @@ public:
                                    uint32_t event_slot, bool src_is_pinned = false) override {
         if (dst_offset + bytes > dst.size_bytes()) return Status::invalid_argument("hip copy_to_device_bg_async OOB");
         if (bytes == 0u) return Status::ok();
+        preq_invalidate(dst.native_handle());
         if (!src_is_pinned || !bg_copy_stream_) {
             return copy_to_device_bg(dst, dst_offset, src, bytes, src_is_pinned);
         }
@@ -3125,6 +3127,7 @@ public:
                              bool src_is_pinned = false) override {
         if (dst_offset + bytes > dst.size_bytes()) return Status::invalid_argument("hip copy_to_device_bg OOB");
         if (bytes == 0) return Status::ok();
+        preq_invalidate(dst.native_handle());
         if (!bg_copy_stream_ || (!src_is_pinned && bytes > kLargePinnedH2DBytes)) {
             return copy_to_device_async(*stream_, dst, dst_offset, src, bytes);
         }
@@ -3343,6 +3346,7 @@ public:
             return Status::invalid_argument("hip copy_buffer OOB");
         }
         if (bytes == 0) return Status::ok();
+        preq_invalidate(dst.native_handle());
         (void)hipSetDevice(dev_id_);
         hipError_t e = hipMemcpyAsync(
             static_cast<uint8_t*>(dst.native_handle()) + dst_offset,
@@ -3356,6 +3360,9 @@ public:
         if (ops.size() == 1u) {
             const auto& op = ops[0];
             return copy_buffer(s, *op.src, op.src_offset, *op.dst, op.dst_offset, op.bytes);
+        }
+        for (const auto& op : ops) {
+            if (op.dst) preq_invalidate(op.dst->native_handle());
         }
         (void)hipSetDevice(dev_id_);
         std::size_t i = 0;
@@ -4165,7 +4172,13 @@ public:
         }
         PreqSlot* slot = nullptr;
         bool skip_preq = false;
-        const bool auto_reuse_a16 = ((rdna3_wmma_a16 || is_mx_nv_rdna3) && preq_kind == 3u && !capturing_graph_);
+        // Auto-reuse already-populated Q8_1 (kind 1) or RDNA3 F16 (kind 3) activation cache entries
+        // produced by op_rmsnorm/op_hc_read_fused/op_gdn_step/op_attention/prior op_gemm on the same
+        // stream (both eager and inside HIP decode graph capture). Exclude HostPinned buffers unless
+        // p.reuse_a_preq is explicit so direct CPU writes to host_ptr() cannot hit stale entries.
+        const bool auto_reuse_preq =
+            (a.domain() == MemDomain::DeviceLocal) &&
+            ((preq_kind == 1u) || ((rdna3_wmma_a16 || is_mx_nv_rdna3) && preq_kind == 3u));
         if (preq_kind == 2u) {
             if (!bf16_act_ || bf16_act_->size_bytes() < need_b) {
                 auto qb = allocate(need_b, MemDomain::DeviceLocal);
@@ -4173,7 +4186,7 @@ public:
             }
             if (bf16_act_) q8_ptr = static_cast<RadGgmlQ8_1*>(bf16_act_->native_handle());
         } else if (preq_kind == 1u || preq_kind == 3u) {
-            if ((p.reuse_a_preq || auto_reuse_a16) && c_ptr != a_ptr) {
+            if ((p.reuse_a_preq || auto_reuse_preq) && c_ptr != a_ptr) {
                 slot = preq_find(a_ptr, p.M, p.K, preq_kind);
                 if (slot) skip_preq = true;
             }
@@ -4754,7 +4767,7 @@ public:
         if (p.tokens == 0u || p.hc_count == 0u || p.hidden_dim == 0u || p.low_rank == 0u) {
             return Status::unimplemented("hip op_hc_read_fused invalid shape");
         }
-        // Prefill fused HC path (M > 8): single-pass k_hc_write_norm_f16 -> pre-cached a16 down_inj -> split -> up -> mix!
+        // Prefill fused HC path (M > 8): single-pass k_hc_write_norm_f16 -> pre-cached a16 down_inj -> split -> fused up+mix!
         if (p.tokens > 8u && mma_kind_ == si::gpu::GpuMmaKind::Rdna3Wmma && (p.hidden_dim & 3u) == 0u) {
             const uint32_t hn = p.hc_count * p.hidden_dim;
             const uint32_t out_cols = p.low_rank + p.hc_count;
@@ -4762,8 +4775,18 @@ public:
             const std::size_t li_bytes  = static_cast<std::size_t>(p.tokens) * out_cols * sizeof(float);
             const std::size_t lo_bytes  = static_cast<std::size_t>(p.tokens) * p.low_rank * sizeof(float);
             const std::size_t a16_bytes = static_cast<std::size_t>(p.tokens) * hn * sizeof(uint16_t);
-            if (!hc_n_ || hc_n_->size_bytes() < n_bytes) {
-                auto b = allocate(n_bytes, MemDomain::DeviceLocal);
+            const int dn_rty = si::gpu::dtype_to_rad_ggml(p.down_inj_dtype);
+            const bool dn_uses_a16 =
+                (dn_rty == RAD_GG_Q8_0 && (hn & 31u) == 0u) ||
+                ((dn_rty == RAD_GG_Q4_K || dn_rty == RAD_GG_Q5_K || dn_rty == RAD_GG_Q6_K) && (hn & 255u) == 0u) ||
+                (p.down_inj_dtype == DType::NVFP4 && (hn & 63u) == 0u);
+            const bool up_fused_dtype = (p.up_dtype == DType::Q6_K || p.up_dtype == DType::Q5_K ||
+                                         p.up_dtype == DType::Q4_K || p.up_dtype == DType::Q8_0);
+            const bool want_fused_up_mix = dn_uses_a16 && up_fused_dtype &&
+                                           p.hc_count == 4u && p.low_rank == 256u && ((p.hidden_dim & 31u) == 0u);
+            const std::size_t need_n_bytes = want_fused_up_mix ? 4096u : n_bytes;
+            if (!hc_n_ || hc_n_->size_bytes() < need_n_bytes) {
+                auto b = allocate(need_n_bytes, MemDomain::DeviceLocal);
                 if (!b) return b.status();
                 hc_n_ = std::move(*b);
             }
@@ -4777,30 +4800,33 @@ public:
                 if (!b) return b.status();
                 hc_lo_ = std::move(*b);
             }
-            if (!hc_gate_ || hc_gate_->size_bytes() < n_bytes) {
-                auto b = allocate(n_bytes, MemDomain::DeviceLocal);
-                if (!b) return b.status();
-                hc_gate_ = std::move(*b);
-            }
             (void)hipSetDevice(dev_id_);
             preq_invalidate(h.native_handle());
             preq_invalidate(hc_n_->native_handle());
             preq_invalidate(x_out.native_handle());
             preq_invalidate(inj_out.native_handle());
-            const int dn_rty = si::gpu::dtype_to_rad_ggml(p.down_inj_dtype);
-            const bool dn_uses_a16 =
-                (dn_rty == RAD_GG_Q8_0 && (hn & 31u) == 0u) ||
-                ((dn_rty == RAD_GG_Q4_K || dn_rty == RAD_GG_Q5_K || dn_rty == RAD_GG_Q6_K) && (hn & 255u) == 0u) ||
-                (p.down_inj_dtype == DType::NVFP4 && (hn & 63u) == 0u);
             PreqSlot* a16_slot = dn_uses_a16 ? preq_alloc(hc_n_->native_handle(), a16_bytes) : nullptr;
             uint32_t* a16_u32  = a16_slot ? static_cast<uint32_t*>(a16_slot->buf->native_handle()) : nullptr;
+            const bool do_fused_up_mix = want_fused_up_mix && (a16_u32 != nullptr);
+            if (!do_fused_up_mix) {
+                if (!hc_n_ || hc_n_->size_bytes() < n_bytes) {
+                    auto b = allocate(n_bytes, MemDomain::DeviceLocal);
+                    if (!b) return b.status();
+                    hc_n_ = std::move(*b);
+                }
+                if (!hc_gate_ || hc_gate_->size_bytes() < n_bytes) {
+                    auto b = allocate(n_bytes, MemDomain::DeviceLocal);
+                    if (!b) return b.status();
+                    hc_gate_ = std::move(*b);
+                }
+            }
             hipLaunchKernelGGL(si::gpu::k_hc_write_norm_f16, dim3(p.hc_count, p.tokens), dim3(256u), 0, stream_->handle(),
                                static_cast<float*>(h.native_handle()),
                                prev_y ? static_cast<const float*>(prev_y->native_handle()) : nullptr,
                                prev_inj ? static_cast<const float*>(prev_inj->native_handle()) : nullptr,
                                static_cast<const float*>(w_norm.native_handle()),
-                               static_cast<float*>(hc_n_->native_handle()), a16_u32,
-                               p.hidden_dim, p.hc_count, p.eps, p.add_one ? 1u : 0u);
+                               do_fused_up_mix ? nullptr : static_cast<float*>(hc_n_->native_handle()),
+                               a16_u32, p.hidden_dim, p.hc_count, p.eps, p.add_one ? 1u : 0u);
             Status st = check_launch();
             if (!st) return st;
             if (a16_slot) preq_commit(a16_slot, hc_n_->native_handle(), p.tokens, hn, 3u);
@@ -4809,6 +4835,27 @@ public:
                                {.M = p.tokens, .N = out_cols, .K = hn, .trans_b = true,
                                 .b_dtype = p.down_inj_dtype, .reuse_a_preq = true}))) return st;
             if (!(st = op_hc_split_gate(*stream_, *hc_lo_inj_, *hc_lo_, &inj_out, p))) return st;
+            if (do_fused_up_mix) {
+                const std::size_t xf16_bytes = static_cast<std::size_t>(p.tokens) * p.hidden_dim * sizeof(uint16_t);
+                PreqSlot* xs = preq_alloc(x_out.native_handle(), xf16_bytes);
+                __fp16* x_f16 = (xs && xs != a16_slot) ? static_cast<__fp16*>(xs->buf->native_handle()) : nullptr;
+                dim3 um_grd(p.hidden_dim >> 5u, (p.tokens + 63u) >> 6u);
+                auto launch_um = [&]<int RAD_TY>() {
+                    si::gpu::k_hc_up_mix_prefill_rdna3<RAD_TY><<<um_grd, dim3(128u), 0, stream_->handle()>>>(
+                        static_cast<const float*>(hc_lo_->native_handle()),
+                        static_cast<const uint32_t*>(w_up.native_handle()),
+                        reinterpret_cast<const __fp16*>(a16_u32),
+                        static_cast<float*>(x_out.native_handle()), x_f16,
+                        p.tokens, p.hidden_dim);
+                };
+                if (p.up_dtype == DType::Q6_K)      launch_um.template operator()<RAD_GG_Q6_K>();
+                else if (p.up_dtype == DType::Q5_K) launch_um.template operator()<RAD_GG_Q5_K>();
+                else if (p.up_dtype == DType::Q4_K) launch_um.template operator()<RAD_GG_Q4_K>();
+                else                                launch_um.template operator()<RAD_GG_Q8_0>();
+                if (x_f16) preq_commit(xs, x_out.native_handle(), p.tokens, p.hidden_dim, 3u);
+                else preq_invalidate(x_out.native_handle());
+                return check_launch();
+            }
             if (!(st = op_gemm(*stream_, *hc_lo_, w_up, *hc_gate_,
                                {.M = p.tokens, .N = hn, .K = p.low_rank, .trans_b = true,
                                 .b_dtype = p.up_dtype}))) return st;
@@ -5212,6 +5259,124 @@ public:
             return Status::unimplemented("hip op_gdn_step head_dim > 256");
         }
         (void)hipSetDevice(dev_id_);
+        const uint32_t R_c16 = (p.householder_count > 0u) ? p.householder_count : 1u;
+        const bool try_c16_rdna3 = (mma_kind_ == si::gpu::GpuMmaKind::Rdna3Wmma &&
+                                    p.seq_len >= 16u && !snap_conv && !snap_ssm &&
+                                    p.head_k_dim == 128u && (p.head_v_dim == 128u || p.head_v_dim == 64u) &&
+                                    (R_c16 >= 1u && R_c16 <= 3u));
+        if (try_c16_rdna3) {
+            const uint32_t gdn_slice_len = std::min<uint32_t>(p.seq_len, (R_c16 == 1u) ? 1024u : 512u);
+            const std::size_t co_bytes = static_cast<std::size_t>(gdn_slice_len) * p.conv_dim * sizeof(float);
+            if (!gdn_conv_out_ || gdn_conv_out_->size_bytes() < co_bytes) {
+                auto b = allocate(co_bytes, MemDomain::DeviceLocal);
+                if (!b) return b.status();
+                gdn_conv_out_ = std::move(*b);
+            }
+            const uint32_t max_n_chunks = (gdn_slice_len * R_c16 + 15u) >> 4u;
+            const std::size_t max_n_blk = static_cast<std::size_t>(p.n_v_heads) * max_n_chunks;
+            const std::size_t max_ws_bytes =
+                max_n_blk * (2048u + 16u * p.head_v_dim + 2048u + 2048u + 256u) * sizeof(__half) +
+                max_n_blk * sizeof(float) + 256u;
+            if (!gdn_c16_ws_ || gdn_c16_ws_->size_bytes() < max_ws_bytes) {
+                auto b = allocate(max_ws_bytes, MemDomain::DeviceLocal);
+                if (b) gdn_c16_ws_ = std::move(*b);
+            }
+            if (gdn_c16_ws_) {
+                auto* co_ptr = static_cast<float*>(gdn_conv_out_->native_handle());
+                auto* c16_base = static_cast<uint8_t*>(gdn_c16_ws_->native_handle());
+                const auto* qkvz_base = static_cast<const float*>(qkvz.native_handle());
+                const auto* zsep_base = z_sep ? static_cast<const float*>(z_sep->native_handle()) : nullptr;
+                const auto* ba_base   = static_cast<const float*>(ba.native_handle());
+                const auto* asep_base = alpha_sep ? static_cast<const float*>(alpha_sep->native_handle()) : nullptr;
+                auto*       out_base  = static_cast<float*>(out.native_handle());
+                const uint32_t v_dim  = p.n_v_heads * p.head_v_dim;
+                PreqSlot* gs = nullptr;
+                uint32_t* gdn_f16_base = nullptr;
+                if ((p.head_v_dim & 1u) == 0u && p.head_v_dim <= 128u) {
+                    const std::size_t f16_b = static_cast<std::size_t>(p.seq_len) * v_dim * sizeof(uint16_t);
+                    gs = preq_alloc(out.native_handle(), f16_b);
+                    if (gs) gdn_f16_base = static_cast<uint32_t*>(gs->buf->native_handle());
+                }
+                Status st = Status::ok();
+                for (uint32_t off = 0u; off < p.seq_len; off += gdn_slice_len) {
+                    const uint32_t sn = std::min<uint32_t>(gdn_slice_len, p.seq_len - off);
+                    const float* qkvz_s = qkvz_base + static_cast<std::size_t>(off) * p.qkvz_stride;
+                    const float* zsep_s = zsep_base ? (zsep_base + static_cast<std::size_t>(off) * v_dim) : nullptr;
+                    const float* ba_s   = ba_base + static_cast<std::size_t>(off) * p.ba_stride;
+                    const float* asep_s = asep_base ? (asep_base + static_cast<std::size_t>(off) * p.n_v_heads) : nullptr;
+                    float*       out_s  = out_base + static_cast<std::size_t>(off) * v_dim;
+                    uint32_t*    f16_s  = gdn_f16_base ? (gdn_f16_base + ((static_cast<std::size_t>(off) * v_dim) >> 1u)) : nullptr;
+
+                    if (sn >= 16u && p.conv_kernel <= 4u) {
+                        dim3 cgrd((p.conv_dim + 255u) / 256u, (sn + 7u) / 8u);
+                        hipLaunchKernelGGL(si::gpu::k_gdn_conv1d_prefill, cgrd, dim3(256u), 0, stream_->handle(),
+                                           qkvz_s, p.qkvz_stride,
+                                           static_cast<const float*>(conv_w.native_handle()),
+                                           static_cast<const float*>(conv_state.native_handle()),
+                                           co_ptr, sn, p.conv_dim, p.conv_kernel);
+                        st = check_launch();
+                        if (!st) return st;
+                        hipLaunchKernelGGL(si::gpu::k_gdn_conv1d_state_upd, dim3((p.conv_dim + 255u) / 256u), dim3(256u), 0, stream_->handle(),
+                                           qkvz_s, p.qkvz_stride,
+                                           static_cast<float*>(conv_state.native_handle()),
+                                           sn, p.conv_dim, p.conv_kernel);
+                        st = check_launch();
+                        if (!st) return st;
+                    } else {
+                        hipLaunchKernelGGL(si::gpu::k_gdn_conv1d, dim3((p.conv_dim + 255u) / 256u), dim3(256u), 0, stream_->handle(),
+                                           qkvz_s, p.qkvz_stride,
+                                           static_cast<const float*>(conv_w.native_handle()),
+                                           static_cast<float*>(conv_state.native_handle()),
+                                           co_ptr, sn, p.conv_dim, p.conv_kernel, nullptr, 0u);
+                        st = check_launch();
+                        if (!st) return st;
+                    }
+
+                    const uint32_t n_chunks = (sn * R_c16 + 15u) >> 4u;
+                    const std::size_t n_blk = static_cast<std::size_t>(p.n_v_heads) * n_chunks;
+                    const std::size_t sz_w   = n_blk * 2048u * sizeof(__half);
+                    const std::size_t sz_u0  = n_blk * 16u * p.head_v_dim * sizeof(__half);
+                    const std::size_t sz_qd  = n_blk * 2048u * sizeof(__half);
+                    const std::size_t sz_kd  = n_blk * 2048u * sizeof(__half);
+                    const std::size_t sz_mqk = n_blk * 256u * sizeof(__half);
+                    auto* d_w    = reinterpret_cast<__half*>(c16_base);
+                    auto* d_u0   = reinterpret_cast<__half*>(c16_base + sz_w);
+                    auto* d_qd   = reinterpret_cast<__half*>(c16_base + sz_w + sz_u0);
+                    auto* d_kd   = reinterpret_cast<__half*>(c16_base + sz_w + sz_u0 + sz_qd);
+                    auto* d_mqk  = reinterpret_cast<__half*>(c16_base + sz_w + sz_u0 + sz_qd + sz_kd);
+                    auto* d_gend = reinterpret_cast<float*>(c16_base + ((sz_w + sz_u0 + sz_qd + sz_kd + sz_mqk + 15u) & ~std::size_t{15u}));
+
+                    hipLaunchKernelGGL(si::gpu::k_gdn_chunk16_prep_rdna3, dim3(p.n_v_heads, n_chunks), dim3(128u), 0, stream_->handle(),
+                                       co_ptr, ba_s, p.ba_stride, asep_s,
+                                       a_log ? static_cast<const float*>(a_log->native_handle()) : nullptr,
+                                       dt_bias ? static_cast<const float*>(dt_bias->native_handle()) : nullptr,
+                                       d_w, d_u0, d_qd, d_kd, d_mqk, d_gend,
+                                       sn, p.conv_dim, p.n_k_heads, p.n_v_heads, p.head_v_dim,
+                                       p.a_is_neg_exp ? 1u : 0u, p.tiled_v_heads ? 1u : 0u, p.decay_min, 1u, R_c16);
+                    st = check_launch();
+                    if (!st) return st;
+
+                    hipLaunchKernelGGL(si::gpu::k_gdn_chunk16_recurrence_v32_rdna3, dim3(p.n_v_heads, p.head_v_dim >> 5u), dim3(256u), 0, stream_->handle(),
+                                       d_w, d_u0, d_qd, d_kd, d_mqk, d_gend,
+                                       static_cast<float*>(ssm_state.native_handle()),
+                                       out_s, sn, p.n_v_heads, p.head_v_dim, R_c16);
+                    st = check_launch();
+                    if (!st) return st;
+
+                    hipLaunchKernelGGL(si::gpu::k_gdn_rmsnorm_gate, dim3(sn * p.n_v_heads), dim3(128u), 0, stream_->handle(),
+                                       out_s, qkvz_s, p.qkvz_stride, zsep_s,
+                                       norm_w ? static_cast<const float*>(norm_w->native_handle()) : nullptr,
+                                       sn, p.conv_dim, p.n_v_heads, p.head_v_dim, p.norm_eps,
+                                       p.sigmoid_gate ? 1u : 0u, p.gate_before_norm ? 1u : 0u,
+                                       static_cast<RadGgmlQ8_1*>(nullptr), f16_s);
+                    st = check_launch();
+                    if (!st) return st;
+                }
+                if (gdn_f16_base) preq_commit(gs, out.native_handle(), p.seq_len, v_dim, 3u);
+                else preq_invalidate(out.native_handle());
+                return Status::ok();
+            }
+        }
         const std::size_t co_bytes = static_cast<std::size_t>(p.seq_len) * p.conv_dim * sizeof(float);
         if (!gdn_conv_out_ || gdn_conv_out_->size_bytes() < co_bytes) {
             auto b = allocate(co_bytes, MemDomain::DeviceLocal);
@@ -6481,6 +6646,10 @@ public:
         if (gslot >= kMaxGraphSlots) gslot = capturing_slot_;
         (void)hipSetDevice(dev_id_);
         capturing_graph_ = false;
+        preq_invalidate_all();
+        hc_norm_ready_h_ = nullptr;
+        hc_norm_ready_wn_ = nullptr;
+        hc_norm_ready_tokens_ = 0u;
         hipGraph_t graph = nullptr;
         hipError_t e = hipStreamEndCapture(stream_->handle(), &graph);
         if (e != hipSuccess || !graph) {
@@ -6501,6 +6670,10 @@ public:
             return Status::invalid_argument("no captured HIP decode graph in slot");
         }
         (void)hipSetDevice(dev_id_);
+        preq_invalidate_all();
+        hc_norm_ready_h_ = nullptr;
+        hc_norm_ready_wn_ = nullptr;
+        hc_norm_ready_tokens_ = 0u;
         const uint32_t pslot = pos_slot_++ & (kH2DRingSlots - 1u);
         h_pos_pinned_[pslot] = pos_offset;
         hipError_t e = hipMemcpyAsync(d_pos_, &h_pos_pinned_[pslot], sizeof(uint32_t),
@@ -6517,6 +6690,10 @@ public:
             (void)hipStreamEndCapture(stream_->handle(), &g);
             if (g) (void)hipGraphDestroy(g);
             capturing_graph_ = false;
+            preq_invalidate_all();
+            hc_norm_ready_h_ = nullptr;
+            hc_norm_ready_wn_ = nullptr;
+            hc_norm_ready_tokens_ = 0u;
         }
         if (gslot == 0xFFFFFFFFu) {
             for (uint32_t i = 0u; i < kMaxGraphSlots; ++i) {
@@ -6546,6 +6723,7 @@ public:
         if (moe_act_ && moe_act_->size_bytes() > 2u * 1024u * 1024u) moe_act_.reset();
         if (moe_q8_act_ && moe_q8_act_->size_bytes() > 1024u * 1024u) moe_q8_act_.reset();
         if (gdn_conv_out_ && gdn_conv_out_->size_bytes() > 1024u * 1024u) gdn_conv_out_.reset();
+        if (gdn_c16_ws_ && gdn_c16_ws_->size_bytes() > 1024u * 1024u) gdn_c16_ws_.reset();
         if (hc_n_ && hc_n_->size_bytes() > 1024u * 1024u) hc_n_.reset();
         if (hc_lo_inj_ && hc_lo_inj_->size_bytes() > 1024u * 1024u) hc_lo_inj_.reset();
         if (hc_gate_ && hc_gate_->size_bytes() > 1024u * 1024u) hc_gate_.reset();
@@ -7172,6 +7350,7 @@ private:
     BufferPtr splitk_ml_;
     BufferPtr splitk_done_;
     BufferPtr gdn_conv_out_;
+    BufferPtr gdn_c16_ws_;
     BufferPtr moe_top_ids_;
     BufferPtr moe_top_w_;
     BufferPtr moe_gate_tmp_;
