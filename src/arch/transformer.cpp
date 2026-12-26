@@ -5838,14 +5838,17 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
                         .down_dtype = lw.moe_down_exps.dtype,
                         .shexp_ff = sff, .shexp_dtype = lw.shexp_gate.dtype,
                     };
-                    if (fdev.op_moe_fused_ffn(fs, *exp_in_buf, *r_logits_buf,
-                                              *lw.moe_gate_exps.buf, *lw.moe_up_exps.buf,
-                                              *lw.moe_down_exps.buf, *exp_out_buf, mp_sh,
-                                              lw.shexp_gate.buf.get(), lw.shexp_up.buf.get(),
-                                              lw.shexp_down.buf.get(), lw.shexp_gate_inp.buf.get()).is_ok()) {
+                    Status mf_st = fdev.op_moe_fused_ffn(fs, *exp_in_buf, *r_logits_buf,
+                                                         *lw.moe_gate_exps.buf, *lw.moe_up_exps.buf,
+                                                         *lw.moe_down_exps.buf, *exp_out_buf, mp_sh,
+                                                         lw.shexp_gate.buf.get(), lw.shexp_up.buf.get(),
+                                                         lw.shexp_down.buf.get(), lw.shexp_gate_inp.buf.get());
+                    if (mf_st.is_ok()) {
                         stats_.moe_expert_dispatches += static_cast<uint64_t>(seq_q) * K_top;
                         moe_ran_fused = true;
                         shexp_ran_fused = true;
+                    } else {
+                        SI_LOG_DEBUG("Layer %u fused MoE+shexp (M=%u) fallback: %s", l, seq_q, mf_st.message().c_str());
                     }
                 }
                 if (!moe_ran_fused) {

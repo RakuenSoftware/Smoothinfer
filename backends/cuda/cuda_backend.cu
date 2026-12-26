@@ -1095,6 +1095,8 @@ public:
         q8_act_.reset();
         splitk_po_.reset();
         splitk_ml_.reset();
+        fa2_splitk_po_.reset();
+        fa2_splitk_ml_.reset();
         gdn_conv_out_.reset();
         gdn_c16_ws_.reset();
         moe_top_ids_.reset();
@@ -2684,7 +2686,7 @@ public:
             if (!capturing_graph_ && !disable_splitk_fa2_i8 &&
                 has_tensor_cores_ && has_int8_mma_ &&
                 p.seq_q >= 8u && p.seq_q <= 16u &&
-                (kv_dt == 2u || (kv_dt == 5u && p.head_dim <= 128u && !disable_nvfp4_fa2_sk)) &&
+                (kv_dt == 2u || (kv_dt == 5u && !disable_nvfp4_fa2_sk)) &&
                 (p.head_dim == 64u || p.head_dim == 128u || p.head_dim == 256u) &&
                 (p.n_heads % p.n_kv_heads == 0u)) {
                 const uint32_t gqa = p.n_heads / p.n_kv_heads;
@@ -2711,17 +2713,15 @@ public:
                     const std::size_t need_ml = static_cast<std::size_t>(p.seq_q) * p.n_heads * num_splits * 2u * sizeof(float);
                     const std::size_t alloc_po = std::max<std::size_t>(need_po, static_cast<std::size_t>(p.seq_q) * p.n_heads * target_splits * p.head_dim * sizeof(float));
                     const std::size_t alloc_ml = std::max<std::size_t>(need_ml, static_cast<std::size_t>(p.seq_q) * p.n_heads * target_splits * 2u * sizeof(float));
-                    if (!splitk_po_ || splitk_po_->size_bytes() < need_po) {
-                        if (splitk_po_) invalidate_decode_graph();
+                    if (!fa2_splitk_po_ || fa2_splitk_po_->size_bytes() < need_po) {
                         auto bo = allocate(alloc_po, MemDomain::DeviceLocal);
                         if (!bo) return bo.status();
-                        splitk_po_ = std::move(*bo);
+                        fa2_splitk_po_ = std::move(*bo);
                     }
-                    if (!splitk_ml_ || splitk_ml_->size_bytes() < need_ml) {
-                        if (splitk_ml_) invalidate_decode_graph();
+                    if (!fa2_splitk_ml_ || fa2_splitk_ml_->size_bytes() < need_ml) {
                         auto bm = allocate(alloc_ml, MemDomain::DeviceLocal);
                         if (!bm) return bm.status();
-                        splitk_ml_ = std::move(*bm);
+                        fa2_splitk_ml_ = std::move(*bm);
                     }
                 }
                 dim3 grd(q_blks, h_blks, num_splits);
@@ -2744,8 +2744,8 @@ public:
                         p.seq_q, p.seq_kv, p.n_heads, p.n_kv_heads,
                         p.pos_offset, scale, p.causal ? 1u : 0u, p.sliding_window, p.logit_softcap,
                         num_splits,
-                        SK ? static_cast<float*>(splitk_po_->native_handle()) : nullptr,
-                        SK ? static_cast<float*>(splitk_ml_->native_handle()) : nullptr);
+                        SK ? static_cast<float*>(fa2_splitk_po_->native_handle()) : nullptr,
+                        SK ? static_cast<float*>(fa2_splitk_ml_->native_handle()) : nullptr);
                 };
                 auto dispatch_sk = [&]<uint32_t HD_V, uint32_t GP, uint32_t DT_V>() {
                     if (num_splits > 1u) launch_sk.template operator()<HD_V, GP, DT_V, true>();
@@ -2770,8 +2770,8 @@ public:
                     const uint32_t red_blk = (p.head_dim <= 256u) ? p.head_dim : 256u;
                     dim3 red_grd(p.n_heads, p.seq_q);
                     si::gpu::k_attention_reduce<<<red_grd, red_blk, 0, stream_->handle()>>>(
-                        static_cast<const float*>(splitk_po_->native_handle()),
-                        static_cast<const float*>(splitk_ml_->native_handle()),
+                        static_cast<const float*>(fa2_splitk_po_->native_handle()),
+                        static_cast<const float*>(fa2_splitk_ml_->native_handle()),
                         static_cast<float*>(out.native_handle()),
                         p.n_heads, p.head_dim, num_splits, kv_dt);
                     return check_launch();
@@ -2884,7 +2884,7 @@ public:
                 const char* v = std::getenv("SI_DISABLE_NVFP4_FA2_I8");
                 return v && v[0] == '1';
             }();
-            if (has_int8_mma_ && (kv_dt == 2u || (kv_dt == 5u && p.head_dim <= 128u && !disable_nvfp4_fa2_i8)) &&
+            if (has_int8_mma_ && (kv_dt == 2u || (kv_dt == 5u && !disable_nvfp4_fa2_i8)) &&
                 p.seq_q >= 16u && (p.n_heads % p.n_kv_heads == 0u)) {
                 const uint32_t g_pack = (gqa >= 16u && (gqa % 16u == 0u)) ? 16u
                                       : (gqa >= 8u && (gqa % 8u == 0u)) ? 8u
@@ -4786,6 +4786,8 @@ public:
         nvfp4_c_pad_.reset();
         cublaslt_ws_.reset();
         gdn_c16_ws_.reset();
+        fa2_splitk_po_.reset();
+        fa2_splitk_ml_.reset();
         if (gdn_conv_out_ && gdn_conv_out_->size_bytes() > 1024u * 1024u) gdn_conv_out_.reset();
         if (q8_act_ && q8_act_->size_bytes() > 1024u * 1024u) q8_act_.reset();
         if (moe_q8_act_ && moe_q8_act_->size_bytes() > 1024u * 1024u) moe_q8_act_.reset();
@@ -5095,17 +5097,15 @@ public:
             if (num_splits > 1u) {
                 const std::size_t need_po = static_cast<std::size_t>(rows) * n_heads * num_splits * head_dim * sizeof(float);
                 const std::size_t need_ml = static_cast<std::size_t>(rows) * n_heads * num_splits * 2u * sizeof(float);
-                if (!splitk_po_ || splitk_po_->size_bytes() < need_po) {
-                    if (splitk_po_) invalidate_decode_graph();
+                if (!fa2_splitk_po_ || fa2_splitk_po_->size_bytes() < need_po) {
                     auto bo = allocate(need_po, MemDomain::DeviceLocal);
                     if (!bo) return bo.status();
-                    splitk_po_ = std::move(*bo);
+                    fa2_splitk_po_ = std::move(*bo);
                 }
-                if (!splitk_ml_ || splitk_ml_->size_bytes() < need_ml) {
-                    if (splitk_ml_) invalidate_decode_graph();
+                if (!fa2_splitk_ml_ || fa2_splitk_ml_->size_bytes() < need_ml) {
                     auto bm = allocate(need_ml, MemDomain::DeviceLocal);
                     if (!bm) return bm.status();
-                    splitk_ml_ = std::move(*bm);
+                    fa2_splitk_ml_ = std::move(*bm);
                 }
                 dim3 tc_grd(n_kv_heads, num_splits);
                 si::gpu::k_dflash_attn_f16_tc<128u, true><<<tc_grd, 128u, 0, stream_->handle()>>>(
@@ -5117,14 +5117,14 @@ public:
                     static_cast<float*>(out_f32.native_handle()),
                     rows, ctx_start_pos, ctx_end_pos, q_pos_start, window, n_heads, n_kv_heads, scale,
                     num_splits,
-                    static_cast<float*>(splitk_po_->native_handle()),
-                    static_cast<float*>(splitk_ml_->native_handle()));
+                    static_cast<float*>(fa2_splitk_po_->native_handle()),
+                    static_cast<float*>(fa2_splitk_ml_->native_handle()));
                 Status st = check_launch();
                 if (!st) return st;
                 dim3 red_grd(n_heads, rows);
                 si::gpu::k_attention_reduce<<<red_grd, 64u, 0, stream_->handle()>>>(
-                    static_cast<const float*>(splitk_po_->native_handle()),
-                    static_cast<const float*>(splitk_ml_->native_handle()),
+                    static_cast<const float*>(fa2_splitk_po_->native_handle()),
+                    static_cast<const float*>(fa2_splitk_ml_->native_handle()),
                     static_cast<float*>(out_f32.native_handle()),
                     n_heads, head_dim, num_splits, 0u);
                 return check_launch();
@@ -5331,6 +5331,8 @@ private:
     BufferPtr q8_act_;
     BufferPtr splitk_po_;
     BufferPtr splitk_ml_;
+    BufferPtr fa2_splitk_po_;
+    BufferPtr fa2_splitk_ml_;
     BufferPtr gdn_conv_out_;
     BufferPtr gdn_c16_ws_;
     BufferPtr moe_top_ids_;

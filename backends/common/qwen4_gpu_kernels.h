@@ -7084,12 +7084,15 @@ k_moe_small_group_uniq(const int32_t* __restrict__ TopIds,
                        int32_t* __restrict__ UniqPairs,
                        uint32_t* __restrict__ UniqCnt,
                        uint32_t N_pairs) {
+    // Keep scratch in __shared__ (1.5 KB total, 0 B per-thread local memory!) so CUDA never
+    // allocates a ~200 MiB driver local-memory backing store across all SMs when VRAM is tight.
+    __shared__ int32_t  eids[96];
+    __shared__ uint32_t cnts[96];
+    __shared__ int32_t  pair_u[96];
+    __shared__ uint32_t cur[96];
     if (threadIdx.x != 0u) return;
-    int32_t eids[96];
-    uint32_t cnts[96];
     uint32_t n_u = 0u;
     const uint32_t np = (N_pairs <= 96u) ? N_pairs : 96u;
-    int32_t pair_u[96];
     for (uint32_t i = 0u; i < np; ++i) {
         const int32_t e = TopIds[i];
         if (e < 0) { pair_u[i] = -1; continue; }
@@ -7107,7 +7110,6 @@ k_moe_small_group_uniq(const int32_t* __restrict__ TopIds,
         pair_u[i] = static_cast<int32_t>(found);
     }
     uint32_t acc = 0u;
-    uint32_t cur[96];
     for (uint32_t u = 0u; u < n_u; ++u) {
         UniqEid[u] = eids[u];
         UniqOff[u] = acc;
