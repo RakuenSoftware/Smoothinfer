@@ -184,6 +184,9 @@ struct RopeParams {
 struct SiluMulParams {
     uint32_t count = 0;
     bool gelu = false;  // true -> GeGLU (Gemma); false -> SwiGLU (Llama/Qwen/Mistral)
+    bool emit_q8_preq = false;
+    uint32_t preq_rows = 0;
+    uint32_t preq_cols = 0;
 };
 
 // Row-wise softmax over X[rows, cols] -> Y[rows, cols]
@@ -342,6 +345,8 @@ struct MoeFusedParams {
     // When true (with !sigmoid_gating && !preselected_topk), multiply each selected expert weight by
     // router_bias[eid] after softmax + top-K + optional renorm (Gemma 4 per_expert_scale, zero host sync!).
     bool post_topk_expert_scale = false;
+    uint32_t ep_start = 0;        // Expert-parallel local shard start index (ep_count == 0 -> all experts)
+    uint32_t ep_count = 0;        // Expert-parallel local shard expert count (remaps global [ep_start..ep_start+ep_count) -> [0..ep_count), else -1)
 };
 
 // Zero-Sync GPU-Driven CPU Tail Mailbox Slot (allocated in GPU-mapped HostPinned memory on rank 0).
@@ -523,7 +528,7 @@ public:
         (void)rows; (void)cols; (void)eps; (void)add_one; (void)emit_q8;
         return Status::unimplemented(info().id + ": op_allreduce_rmsnorm_q8_peer_pair not implemented");
     }
-    // Fused 2-GPU P2P BF16 AllReduce + PostNorm + Residual Add + Next PreNorm (+ optional FP16x2 prequant).
+    // Fused 2-GPU P2P BF16 AllReduce + PostNorm + Residual Add + Next PreNorm (+ optional FP16x2/Q8_1 prequant + Gemma4 router/pre2 norms).
     virtual Status op_allreduce_postnorm_add_prenorm_peer_pair(
         Device& peer,
         Buffer& x0, Buffer& x1,
@@ -533,12 +538,44 @@ public:
         Buffer& h_out0, Buffer& h_out1,
         Buffer& y_out0, Buffer& y_out1,
         uint32_t rows, uint32_t cols,
-        float post_eps, float pre_eps, bool add_one, bool emit_f16_preq) {
+        float post_eps, float pre_eps, bool add_one, bool emit_f16_preq,
+        bool emit_q8_preq = false,
+        const Buffer* w_rtr0 = nullptr, const Buffer* w_rtr1 = nullptr,
+        Buffer* rtr_out0 = nullptr, Buffer* rtr_out1 = nullptr,
+        const Buffer* w_pre2_0 = nullptr, const Buffer* w_pre2_1 = nullptr,
+        Buffer* exp_out0 = nullptr, Buffer* exp_out1 = nullptr,
+        bool emit_exp_q8 = false) {
         (void)peer; (void)x0; (void)x1; (void)h_in0; (void)h_in1;
         (void)w_post0; (void)w_post1; (void)w_pre0; (void)w_pre1;
         (void)h_out0; (void)h_out1; (void)y_out0; (void)y_out1;
         (void)rows; (void)cols; (void)post_eps; (void)pre_eps; (void)add_one; (void)emit_f16_preq;
+        (void)emit_q8_preq; (void)w_rtr0; (void)w_rtr1; (void)rtr_out0; (void)rtr_out1;
+        (void)w_pre2_0; (void)w_pre2_1; (void)exp_out0; (void)exp_out1; (void)emit_exp_q8;
         return Status::unimplemented(info().id + ": op_allreduce_postnorm_add_prenorm_peer_pair not implemented");
+    }
+
+    // Fused 2-GPU P2P Dual-Arm BF16 AllReduce + PostNorm1 + PostNorm2 + Add + PostNorm + Residual + LayerScalar + optional Next PreNorm (+ Q8_1/FP16).
+    virtual Status op_allreduce_dual_postnorm_add_prenorm_peer_pair(
+        Device& peer,
+        const Buffer& a0, const Buffer& a1,
+        const Buffer& b0, const Buffer& b1,
+        const Buffer& h_in0, const Buffer& h_in1,
+        const Buffer& w_post1_0, const Buffer& w_post1_1,
+        const Buffer& w_post2_0, const Buffer& w_post2_1,
+        const Buffer& w_post_0, const Buffer& w_post_1,
+        const Buffer* w_next_pre0, const Buffer* w_next_pre1,
+        Buffer& h_out0, Buffer& h_out1,
+        Buffer* y_out0, Buffer* y_out1,
+        uint32_t rows, uint32_t cols,
+        float rms_eps, float post_eps, float layer_scalar,
+        bool add_one, bool emit_f16_preq, bool emit_q8_preq) {
+        (void)peer; (void)a0; (void)a1; (void)b0; (void)b1; (void)h_in0; (void)h_in1;
+        (void)w_post1_0; (void)w_post1_1; (void)w_post2_0; (void)w_post2_1;
+        (void)w_post_0; (void)w_post_1; (void)w_next_pre0; (void)w_next_pre1;
+        (void)h_out0; (void)h_out1; (void)y_out0; (void)y_out1;
+        (void)rows; (void)cols; (void)rms_eps; (void)post_eps; (void)layer_scalar;
+        (void)add_one; (void)emit_f16_preq; (void)emit_q8_preq;
+        return Status::unimplemented(info().id + ": op_allreduce_dual_postnorm_add_prenorm_peer_pair not implemented");
     }
 
     // Fused 2-GPU P2P BF16 AllReduce + Dynamic HC Write + Grouped RMSNorm + Q8_1 (Qwen4: eliminates 80 launches/step!).

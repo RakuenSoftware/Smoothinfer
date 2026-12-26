@@ -1187,7 +1187,41 @@ k_attention_splitk_gqa(const float* __restrict__ Q, const uint32_t* __restrict__
         if constexpr (EMIT_Q8) {
         if (OutQ8) {
             const std::size_t blk_base = (q_off + static_cast<std::size_t>(h) * HD) >> 5u;
-            if constexpr (kEpl == 8u) {
+            if constexpr (kEpl == 16u) {
+                const uint32_t sl = lane & 1u;
+                const uint32_t b_idx = lane >> 1u;
+                float am = 0.0f;
+                #pragma unroll
+                for (uint32_t e = 0u; e < 16u; ++e) am = fmaxf(am, fabsf(vals[e]));
+                am = fmaxf(am, attn_gqa_shfl_xor32(am, 1));
+                const float d_sc = am * (1.0f / 127.0f);
+                const float inv_d = (am > 0.0f) ? (127.0f / am) : 0.0f;
+                int qv_arr[16];
+                float qsum = 0.0f;
+                #pragma unroll
+                for (uint32_t e = 0u; e < 16u; ++e) {
+                    int qv = (am > 0.0f) ? static_cast<int>(rintf(vals[e] * inv_d)) : 0;
+                    if (qv > 127) qv = 127;
+                    if (qv < -127) qv = -127;
+                    qv_arr[e] = qv;
+                    qsum += static_cast<float>(qv);
+                }
+                RadGgmlQ8_1* dst_blk = OutQ8 + blk_base + b_idx;
+                #pragma unroll
+                for (uint32_t g = 0u; g < 4u; ++g) {
+                    const uint32_t pk = (static_cast<uint32_t>(qv_arr[g * 4u + 0u]) & 0xFFu)
+                                      | ((static_cast<uint32_t>(qv_arr[g * 4u + 1u]) & 0xFFu) << 8u)
+                                      | ((static_cast<uint32_t>(qv_arr[g * 4u + 2u]) & 0xFFu) << 16u)
+                                      | ((static_cast<uint32_t>(qv_arr[g * 4u + 3u]) & 0xFFu) << 24u);
+                    dst_blk->q[sl * 4u + g] = static_cast<int32_t>(pk);
+                }
+                const float qsum_hi = attn_gqa_shfl_xor32(qsum, 1);
+                if (sl == 0u) {
+                    dst_blk->d  = d_sc;
+                    dst_blk->s0 = d_sc * qsum;
+                    dst_blk->s1 = d_sc * qsum_hi;
+                }
+            } else if constexpr (kEpl == 8u) {
                 const uint32_t sl = lane & 3u;
                 const uint32_t b_idx = lane >> 2u;
                 float am = 0.0f;
@@ -1315,6 +1349,12 @@ k_attention_splitk_gqa(const float* __restrict__ Q, const uint32_t* __restrict__
                 float4* po4 = reinterpret_cast<float4*>(po0);
                 po4[0] = make_float4(o0[0], o0[1], o0[2], o0[3]);
                 po4[1] = make_float4(o0[4], o0[5], o0[6], o0[7]);
+            } else if constexpr (kEpl == 16u) {
+                float4* po4 = reinterpret_cast<float4*>(po0);
+                po4[0] = make_float4(o0[0],  o0[1],  o0[2],  o0[3]);
+                po4[1] = make_float4(o0[4],  o0[5],  o0[6],  o0[7]);
+                po4[2] = make_float4(o0[8],  o0[9],  o0[10], o0[11]);
+                po4[3] = make_float4(o0[12], o0[13], o0[14], o0[15]);
             } else {
                 #pragma unroll
                 for (uint32_t e = 0u; e < kEpl; ++e) po0[e] = o0[e];
@@ -1335,6 +1375,12 @@ k_attention_splitk_gqa(const float* __restrict__ Q, const uint32_t* __restrict__
                 float4* po4 = reinterpret_cast<float4*>(po1);
                 po4[0] = make_float4(o1[0], o1[1], o1[2], o1[3]);
                 po4[1] = make_float4(o1[4], o1[5], o1[6], o1[7]);
+            } else if constexpr (kEpl == 16u) {
+                float4* po4 = reinterpret_cast<float4*>(po1);
+                po4[0] = make_float4(o1[0],  o1[1],  o1[2],  o1[3]);
+                po4[1] = make_float4(o1[4],  o1[5],  o1[6],  o1[7]);
+                po4[2] = make_float4(o1[8],  o1[9],  o1[10], o1[11]);
+                po4[3] = make_float4(o1[12], o1[13], o1[14], o1[15]);
             } else {
                 #pragma unroll
                 for (uint32_t e = 0u; e < kEpl; ++e) po1[e] = o1[e];
@@ -1408,6 +1454,16 @@ k_attention_splitk_gqa(const float* __restrict__ Q, const uint32_t* __restrict__
                     acc[2] = fmaf(v0.z, w, acc[2]); acc[3] = fmaf(v0.w, w, acc[3]);
                     acc[4] = fmaf(v1.x, w, acc[4]); acc[5] = fmaf(v1.y, w, acc[5]);
                     acc[6] = fmaf(v1.z, w, acc[6]); acc[7] = fmaf(v1.w, w, acc[7]);
+                } else if constexpr (kEpl == 16u) {
+                    const float4* pv = reinterpret_cast<const float4*>(ps);
+                    #pragma unroll
+                    for (uint32_t g = 0u; g < 4u; ++g) {
+                        const float4 v = pv[g];
+                        acc[g * 4u + 0u] = fmaf(v.x, w, acc[g * 4u + 0u]);
+                        acc[g * 4u + 1u] = fmaf(v.y, w, acc[g * 4u + 1u]);
+                        acc[g * 4u + 2u] = fmaf(v.z, w, acc[g * 4u + 2u]);
+                        acc[g * 4u + 3u] = fmaf(v.w, w, acc[g * 4u + 3u]);
+                    }
                 } else {
                     #pragma unroll
                     for (uint32_t e = 0u; e < kEpl; ++e) acc[e] = fmaf(ps[e], w, acc[e]);

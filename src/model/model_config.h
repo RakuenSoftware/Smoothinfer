@@ -198,6 +198,7 @@ struct ModelConfig {
         return post_norm_eps > 0.0f ? post_norm_eps : rms_norm_eps;
     }
     float effective_attn_scale() const noexcept {
+        if (attn_scale > 0.0f) return attn_scale;
         return (qk_scale_factor > 0.0f && head_dim > 0u)
             ? (qk_scale_factor / std::sqrt(static_cast<float>(head_dim)))
             : 0.0f;

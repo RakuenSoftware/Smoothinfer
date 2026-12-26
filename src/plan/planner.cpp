@@ -275,7 +275,7 @@ StatusOr<PlacementPlan> PlacementPlanner::plan(const ModelConfig& cfg,
     // Optional cost-based auto decision between Weighted Hetero-TP and Asymmetric PP.
     bool use_hetero_tp = opts.enable_hetero_tp;
     const bool dual_p2p_moe_tp_ok =
-        usable.size() == 2 && (cfg.is_moe() || cfg.is_hc() || (!cfg.layer_is_gdn.empty()) || cfg.arch == "museglimmer") &&
+        usable.size() == 2 && (cfg.is_moe() || cfg.is_hc() || (!cfg.layer_is_gdn.empty()) || cfg.arch == "museglimmer" || cfg.arch == "gemma4") &&
         cfg.num_heads >= 2 && (cfg.num_kv_heads == 1 || cfg.num_kv_heads >= 2) &&
         (!(!cfg.layer_is_gdn.empty()) || (cfg.gdn_num_k_heads >= 2 && (cfg.gdn_num_k_heads % 2 == 0) &&
                             cfg.gdn_num_v_heads >= 2 && (cfg.gdn_num_v_heads % 2 == 0)));
@@ -329,23 +329,6 @@ StatusOr<PlacementPlan> PlacementPlanner::plan(const ModelConfig& cfg,
             return {u0 * eff_align, u1 * eff_align};
         };
 
-        const uint32_t gqa_ratio = cfg.num_heads / std::max<uint32_t>(1u, cfg.num_kv_heads);
-        uint32_t q_cnt[2], q_off[2], kv_cnt[2], kv_off[2];
-        if (cfg.num_kv_heads >= 2u) {
-            auto [k0, k1] = split_2(cfg.num_kv_heads, 1u);
-            kv_cnt[0] = k0; kv_cnt[1] = k1;
-            kv_off[0] = 0u; kv_off[1] = k0;
-            q_cnt[0] = k0 * gqa_ratio; q_cnt[1] = k1 * gqa_ratio;
-            q_off[0] = 0u; q_off[1] = q_cnt[0];
-        } else {
-            // MQA (num_kv_heads == 1, e.g. NemoChonk): replicate the single KV head, split Q heads 50/50!
-            auto [q0, q1] = split_2(cfg.num_heads, 1u);
-            q_cnt[0] = q0; q_cnt[1] = q1;
-            q_off[0] = 0u; q_off[1] = q0;
-            kv_cnt[0] = 1u; kv_cnt[1] = 1u;
-            kv_off[0] = 0u; kv_off[1] = 0u;
-        }
-
         auto [gk0, gk1] = split_2(cfg.gdn_num_k_heads, 1u);
         auto [gv0, gv1] = split_2(cfg.gdn_num_v_heads, 1u);
         uint32_t dense_ff_total = cfg.intermediate_size;
@@ -355,38 +338,62 @@ StatusOr<PlacementPlan> PlacementPlanner::plan(const ModelConfig& cfg,
         if (moe_ff_total == 0u) moe_ff_total = dense_ff_total;
         auto [ff0, ff1] = split_2(dense_ff_total, (dense_ff_total % 256u == 0u) ? 256u : 32u);
         auto [mf0, mf1] = split_2(moe_ff_total, (moe_ff_total % 256u == 0u) ? 256u : 32u);
-        const uint32_t shexp_ff_total = cfg.shared_expert_intermediate_size > 0u ? cfg.shared_expert_intermediate_size : moe_ff_total;
+        const uint32_t shexp_ff_total = cfg.parallel_dense_and_moe
+            ? dense_ff_total
+            : (cfg.shared_expert_intermediate_size > 0u ? cfg.shared_expert_intermediate_size : moe_ff_total);
         auto [sf0, sf1] = split_2(shexp_ff_total,
                                   (shexp_ff_total % 256u == 0u) ? 256u : 32u);
         auto [v0, v1]   = split_2(cfg.vocab_size, 64u);
 
-        std::vector<TPShard> shards(2);
-        for (std::size_t s = 0; s < 2; ++s) {
-            shards[s] = TPShard{
-                .device = usable[s],
-                .kv_head_start = kv_off[s],
-                .kv_head_count = kv_cnt[s],
-                .q_head_start = q_off[s],
-                .q_head_count = q_cnt[s],
-                .ffn_start = (s == 0 ? 0u : ff0),
-                .ffn_count = (s == 0 ? ff0 : ff1),
-                .gdn_k_head_start = (s == 0 ? 0u : gk0),
-                .gdn_k_head_count = (s == 0 ? gk0 : gk1),
-                .gdn_v_head_start = (s == 0 ? 0u : gv0),
-                .gdn_v_head_count = (s == 0 ? gv0 : gv1),
-                .moe_ffn_start = (s == 0 ? 0u : mf0),
-                .moe_ffn_count = (s == 0 ? mf0 : mf1),
-                .shexp_ffn_start = (s == 0 ? 0u : sf0),
-                .shexp_ffn_count = (s == 0 ? sf0 : sf1),
-            };
-        }
-
         for (uint32_t l = 0; l < cfg.num_layers; ++l) {
+            const uint32_t lkvh = cfg.layer_num_kv_heads(l);
+            uint32_t q_cnt[2], q_off[2], kv_cnt[2], kv_off[2];
+            if (lkvh >= 2u && (cfg.num_heads % lkvh) == 0u) {
+                const uint32_t gqa_ratio = cfg.num_heads / lkvh;
+                auto [k0, k1] = split_2(lkvh, 1u);
+                kv_cnt[0] = k0; kv_cnt[1] = k1;
+                kv_off[0] = 0u; kv_off[1] = k0;
+                q_cnt[0] = k0 * gqa_ratio; q_cnt[1] = k1 * gqa_ratio;
+                q_off[0] = 0u; q_off[1] = q_cnt[0];
+            } else {
+                // MQA (lkvh == 1, e.g. NemoChonk, Gemma 4 E2B/E4B global): replicate the single KV head, split Q heads 50/50!
+                auto [q0, q1] = split_2(cfg.num_heads, 1u);
+                q_cnt[0] = q0; q_cnt[1] = q1;
+                q_off[0] = 0u; q_off[1] = q0;
+                kv_cnt[0] = std::max<uint32_t>(1u, lkvh);
+                kv_cnt[1] = std::max<uint32_t>(1u, lkvh);
+                kv_off[0] = 0u; kv_off[1] = 0u;
+            }
+            const uint32_t lff = (l < cfg.layer_ffn_len.size() && cfg.layer_ffn_len[l] > 0u) ? cfg.layer_ffn_len[l] : cfg.intermediate_size;
+            auto [lff0, lff1] = (lff > 0u && lff != dense_ff_total)
+                ? split_2(lff, (lff % 256u == 0u) ? 256u : 32u)
+                : std::pair<uint32_t, uint32_t>{ff0, ff1};
+
+            std::vector<TPShard> shards(2);
+            for (std::size_t s = 0; s < 2; ++s) {
+                shards[s] = TPShard{
+                    .device = usable[s],
+                    .kv_head_start = kv_off[s],
+                    .kv_head_count = kv_cnt[s],
+                    .q_head_start = q_off[s],
+                    .q_head_count = q_cnt[s],
+                    .ffn_start = (s == 0 ? 0u : lff0),
+                    .ffn_count = (s == 0 ? lff0 : lff1),
+                    .gdn_k_head_start = (s == 0 ? 0u : gk0),
+                    .gdn_k_head_count = (s == 0 ? gk0 : gk1),
+                    .gdn_v_head_start = (s == 0 ? 0u : gv0),
+                    .gdn_v_head_count = (s == 0 ? gv0 : gv1),
+                    .moe_ffn_start = (s == 0 ? 0u : mf0),
+                    .moe_ffn_count = (s == 0 ? mf0 : mf1),
+                    .shexp_ffn_start = (s == 0 ? 0u : sf0),
+                    .shexp_ffn_count = (s == 0 ? sf0 : sf1),
+                };
+            }
             auto& lp = plan.layers[l];
             lp.layer_index = l;
             lp.attn_device = usable[0];
             lp.ffn_device = usable[0];
-            lp.tp_shards = shards;
+            lp.tp_shards = std::move(shards);
         }
         plan.embed_device = usable[0];
         plan.lm_head_device = usable[0];

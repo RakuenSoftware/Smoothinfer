@@ -418,6 +418,37 @@ __device__ __forceinline__ void q8_1_emit_8lane_f4(float4 v, RadGgmlQ8_1* dst_bl
     }
 }
 
+// 4 consecutive lanes each holding 8 consecutive floats (float4 v0, float4 v1) -> 1 RadGgmlQ8_1 block (0 LDS, 2 shuffles!).
+__device__ __forceinline__ void q8_1_emit_4lane_f4x2(float4 v0, float4 v1, RadGgmlQ8_1* dst_blk, uint32_t sl4) {
+    float am = fmaxf(fmaxf(fmaxf(fabsf(v0.x), fabsf(v0.y)), fmaxf(fabsf(v0.z), fabsf(v0.w))),
+                     fmaxf(fmaxf(fabsf(v1.x), fabsf(v1.y)), fmaxf(fabsf(v1.z), fabsf(v1.w))));
+    am = fmaxf(am, subwarp32_xor(am, 2));
+    am = fmaxf(am, subwarp32_xor(am, 1));
+    const float d_sc = am * (1.0f / 127.0f);
+    const float inv_d = (am > 0.0f) ? (127.0f / am) : 0.0f;
+    auto pk4 = [&](float4 v) -> int32_t {
+        const int32_t q0 = (am > 0.0f) ? max(-127, min(127, __float2int_rn(v.x * inv_d))) : 0;
+        const int32_t q1 = (am > 0.0f) ? max(-127, min(127, __float2int_rn(v.y * inv_d))) : 0;
+        const int32_t q2 = (am > 0.0f) ? max(-127, min(127, __float2int_rn(v.z * inv_d))) : 0;
+        const int32_t q3 = (am > 0.0f) ? max(-127, min(127, __float2int_rn(v.w * inv_d))) : 0;
+        const uint32_t p = (static_cast<uint32_t>(q0) & 0xFFu)
+                         | ((static_cast<uint32_t>(q1) & 0xFFu) << 8u)
+                         | ((static_cast<uint32_t>(q2) & 0xFFu) << 16u)
+                         | ((static_cast<uint32_t>(q3) & 0xFFu) << 24u);
+        return static_cast<int32_t>(p);
+    };
+    dst_blk->q[sl4 * 2u + 0u] = pk4(v0);
+    dst_blk->q[sl4 * 2u + 1u] = pk4(v1);
+    float ps = ((v0.x + v0.y) + (v0.z + v0.w)) + ((v1.x + v1.y) + (v1.z + v1.w));
+    ps += subwarp32_xor(ps, 1);
+    const float ps_hi = subwarp32_xor(ps, 2);
+    if (sl4 == 0u) {
+        dst_blk->d  = d_sc;
+        dst_blk->s0 = ps;
+        dst_blk->s1 = ps_hi;
+    }
+}
+
 // Dedicated zero-spill HC=3 static read + RMSNorm + optional fused Q8_1 quantization!
 // Grid = (tokens), block = 1024 (supports hidden_dim <= 4096, multiple of 32).
 __global__ void __launch_bounds__(1024)
@@ -4498,7 +4529,8 @@ k_moe_topk_softmax(const float* __restrict__ Logits,
                    int32_t* __restrict__ TopIds,
                    float* __restrict__ TopWeights,
                    uint32_t M, uint32_t E, uint32_t top_k, uint32_t norm_topk,
-                   const float* __restrict__ PostScale = nullptr) {
+                   const float* __restrict__ PostScale = nullptr,
+                   uint32_t ep_start = 0u, uint32_t ep_count = 0u) {
     const uint32_t m = blockIdx.x;
     if (m >= M) return;
     const uint32_t tid  = threadIdx.x;
@@ -4598,29 +4630,36 @@ k_moe_topk_softmax(const float* __restrict__ Logits,
     if (tid == 0u) {
         const float inv_w = (norm_topk && w_sum > 0.0f) ? (1.0f / w_sum) : 1.0f;
         for (uint32_t k = 0u; k < top_k; ++k) {
+            const int32_t gid = TopIds[base + k];
             float w = TopWeights[base + k] * inv_w;
-            if (PostScale) w *= PostScale[TopIds[base + k]];
+            if (PostScale) w *= PostScale[gid];
             TopWeights[base + k] = w;
+            if (ep_count > 0u) {
+                const uint32_t rel = static_cast<uint32_t>(gid) - ep_start;
+                TopIds[base + k] = (rel < ep_count) ? static_cast<int32_t>(rel) : -1;
+            }
         }
     }
 }
 
-// Single-Wave32 zero-barrier Top-K Softmax for E <= 256 (8 regs/lane, 0 __syncthreads(), ~10x faster on RDNA3!).
+// Single-Wave32 zero-barrier Top-K Softmax for E <= 256 (templated MAX_SLOTS=4 for E<=128, 8 for E<=256; 0 scratch spills!).
+template <uint32_t MAX_SLOTS = 8u>
 __global__ void __launch_bounds__(32)
 k_moe_topk_softmax_w32(const float* __restrict__ Logits,
                        int32_t* __restrict__ TopIds,
                        float* __restrict__ TopWeights,
                        uint32_t M, uint32_t E, uint32_t top_k, uint32_t norm_topk,
-                       const float* __restrict__ PostScale = nullptr) {
+                       const float* __restrict__ PostScale = nullptr,
+                       uint32_t ep_start = 0u, uint32_t ep_count = 0u) {
     const uint32_t m = blockIdx.x;
     if (m >= M) return;
     const uint32_t lane = threadIdx.x & 31u;
     const float* row = Logits + static_cast<std::size_t>(m) * E;
 
-    float v[8];
+    float v[MAX_SLOTS];
     float lmax = -3.402823466e+38f;
     #pragma unroll
-    for (uint32_t i = 0u; i < 8u; ++i) {
+    for (uint32_t i = 0u; i < MAX_SLOTS; ++i) {
         const uint32_t idx = lane + (i << 5u);
         v[i] = (idx < E) ? row[idx] : -3.402823466e+38f;
         lmax = fmaxf(lmax, v[i]);
@@ -4628,13 +4667,13 @@ k_moe_topk_softmax_w32(const float* __restrict__ Logits,
     #pragma unroll
     for (int sh = 16; sh > 0; sh >>= 1) lmax = fmaxf(lmax, subwarp32_xor(lmax, sh));
 
-    float p[8];
+    float p[MAX_SLOTS];
     float lsum = 0.0f;
     #pragma unroll
-    for (uint32_t i = 0u; i < 8u; ++i) {
+    for (uint32_t i = 0u; i < MAX_SLOTS; ++i) {
         const uint32_t idx = lane + (i << 5u);
         if (idx < E) {
-            p[i] = expf(v[i] - lmax);
+            p[i] = __expf(v[i] - lmax);
             lsum += p[i];
         } else {
             p[i] = -2.0f;
@@ -4644,17 +4683,19 @@ k_moe_topk_softmax_w32(const float* __restrict__ Logits,
     for (int sh = 16; sh > 0; sh >>= 1) lsum += subwarp32_xor(lsum, sh);
     const float inv_sum = (lsum > 0.0f) ? (1.0f / lsum) : 0.0f;
     #pragma unroll
-    for (uint32_t i = 0u; i < 8u; ++i) {
+    for (uint32_t i = 0u; i < MAX_SLOTS; ++i) {
         if (lane + (i << 5u) < E) p[i] *= inv_sum;
     }
 
     const std::size_t base = static_cast<std::size_t>(m) * top_k;
+    int32_t my_id = 0;
+    float my_w = 0.0f;
     float w_sum = 0.0f;
     for (uint32_t k = 0u; k < top_k; ++k) {
         float bv = p[0];
         int32_t bi = static_cast<int32_t>(lane);
         #pragma unroll
-        for (uint32_t i = 1u; i < 8u; ++i) {
+        for (uint32_t i = 1u; i < MAX_SLOTS; ++i) {
             if (p[i] > bv) {
                 bv = p[i];
                 bi = static_cast<int32_t>(lane + (i << 5u));
@@ -4669,22 +4710,27 @@ k_moe_topk_softmax_w32(const float* __restrict__ Logits,
                 bi = oi;
             }
         }
-        if (lane == 0u) {
-            TopIds[base + k] = bi;
-            TopWeights[base + k] = bv;
-            w_sum += bv;
+        if (lane == k) {
+            my_id = bi;
+            my_w = bv;
         }
-        if ((static_cast<uint32_t>(bi) & 31u) == lane) {
-            p[static_cast<uint32_t>(bi) >> 5u] = -2.0f;
+        w_sum += bv;
+        #pragma unroll
+        for (uint32_t i = 0u; i < MAX_SLOTS; ++i) {
+            if (static_cast<int32_t>(lane + (i << 5u)) == bi) p[i] = -2.0f;
         }
     }
-    if (lane == 0u) {
+    if (lane < top_k) {
         const float inv_w = (norm_topk && w_sum > 0.0f) ? (1.0f / w_sum) : 1.0f;
-        for (uint32_t k = 0u; k < top_k; ++k) {
-            float w = TopWeights[base + k] * inv_w;
-            if (PostScale) w *= PostScale[TopIds[base + k]];
-            TopWeights[base + k] = w;
+        float w = my_w * inv_w;
+        if (PostScale) w *= PostScale[my_id];
+        TopWeights[base + lane] = w;
+        int32_t out_id = my_id;
+        if (ep_count > 0u) {
+            const uint32_t rel = static_cast<uint32_t>(my_id) - ep_start;
+            out_id = (rel < ep_count) ? static_cast<int32_t>(rel) : -1;
         }
+        TopIds[base + lane] = out_id;
     }
 }
 
@@ -4719,6 +4765,8 @@ k_moe_topk_sigmoid_w32(const float* __restrict__ Logits,
     }
 
     const std::size_t base = static_cast<std::size_t>(m) * top_k;
+    int32_t my_id = 0;
+    float my_w = 0.0f;
     float w_sum = 0.0f;
     for (uint32_t k = 0u; k < top_k; ++k) {
         float bs = s[0];
@@ -4743,20 +4791,20 @@ k_moe_topk_sigmoid_w32(const float* __restrict__ Logits,
                 bi = oi;
             }
         }
-        if (lane == 0u) {
-            TopIds[base + k] = bi;
-            TopWeights[base + k] = bp;
-            w_sum += bp;
+        if (lane == k) {
+            my_id = bi;
+            my_w = bp;
         }
-        if ((static_cast<uint32_t>(bi) & 31u) == lane) {
-            s[static_cast<uint32_t>(bi) >> 5u] = -3.402823466e+38f;
+        w_sum += bp;
+        #pragma unroll
+        for (uint32_t i = 0u; i < 16u; ++i) {
+            if (static_cast<int32_t>(lane + (i << 5u)) == bi) s[i] = -3.402823466e+38f;
         }
     }
-    if (lane == 0u) {
+    if (lane < top_k) {
         const float scale = norm_topk ? (weights_scale / fmaxf(w_sum, 6.103515625e-5f)) : weights_scale;
-        if (scale != 1.0f) {
-            for (uint32_t k = 0u; k < top_k; ++k) TopWeights[base + k] *= scale;
-        }
+        TopIds[base + lane] = my_id;
+        TopWeights[base + lane] = my_w * scale;
     }
 }
 
@@ -6229,7 +6277,9 @@ k_moe_grouped_gate_up_act_nvfp4(const float* __restrict__ X,
                                 const int32_t* __restrict__ ActiveExps = nullptr,
                                 const uint8_t* __restrict__ HostGateExps = nullptr,
                                 const uint8_t* __restrict__ HostUpExps = nullptr) {
-    const uint32_t e = ActiveExps ? static_cast<uint32_t>(ActiveExps[blockIdx.y]) : blockIdx.y;
+    const int32_t raw_e = ActiveExps ? ActiveExps[blockIdx.y] : static_cast<int32_t>(blockIdx.y);
+    if (raw_e < 0) return;
+    const uint32_t e = static_cast<uint32_t>(raw_e);
     const uint32_t beg = ExpOff[e];
     const uint32_t end = ExpOff[e + 1u];
     if (beg >= end) return;
@@ -6331,7 +6381,9 @@ k_moe_grouped_down_scatter_nvfp4(const float* __restrict__ Act,
                                  const int32_t* __restrict__ SlotMap = nullptr,
                                  const int32_t* __restrict__ ActiveExps = nullptr,
                                  const uint8_t* __restrict__ HostDownExps = nullptr) {
-    const uint32_t e = ActiveExps ? static_cast<uint32_t>(ActiveExps[blockIdx.y]) : blockIdx.y;
+    const int32_t raw_e = ActiveExps ? ActiveExps[blockIdx.y] : static_cast<int32_t>(blockIdx.y);
+    if (raw_e < 0) return;
+    const uint32_t e = static_cast<uint32_t>(raw_e);
     const uint32_t beg = ExpOff[e];
     const uint32_t end = ExpOff[e + 1u];
     if (beg >= end) return;
@@ -6646,6 +6698,410 @@ k_moe_down_reduce_nvfp4_rdna3_2r(const __fp16* __restrict__ ActHalf,
 #endif
 }
 
+// =========================================================================
+// RDNA3 Coalesced 128-bit DType::NVFP4_SPLIT Stacked MoE Kernels (1-GPU & TP=2 FF-split!)
+// Per-expert layout (any 32-aligned K, including TP=2 FF=352!):
+//   [nibbles: rows*(K/2) B (16B aligned/row)] [scales: rows*(K/16) B (2B/32 elems)] [pad to 16B] [float d (16B)]
+// Saves 10% VRAM & bandwidth vs BlockNVFP4, achieves 100% coalesced uint4 loads, and enables 50/50 TP=2 FF-split!
+// =========================================================================
+__device__ __host__ __forceinline__ std::size_t nvfp4_split_moe_d_off(uint32_t rows, uint32_t cols) {
+    const std::size_t nib_b = static_cast<std::size_t>(rows) * (static_cast<std::size_t>(cols) >> 1u);
+    const std::size_t sc_b  = static_cast<std::size_t>(rows) * (static_cast<std::size_t>(cols) >> 4u);
+    return (nib_b + sc_b + 15u) & ~static_cast<std::size_t>(15u);
+}
+__device__ __host__ __forceinline__ std::size_t nvfp4_split_moe_exp_bytes(uint32_t rows, uint32_t cols) {
+    return nvfp4_split_moe_d_off(rows, cols) + 16u;
+}
+
+__global__ void __launch_bounds__(128)
+k_moe_gate_up_act_nvfp4_split_rdna3(const uint4* __restrict__ X_f16,
+                                    const int32_t* __restrict__ TopIds,
+                                    const uint8_t* __restrict__ GateExps,
+                                    const uint8_t* __restrict__ UpExps,
+                                    __fp16* __restrict__ ActHalf,
+                                    uint32_t M, uint32_t H, uint32_t FF, uint32_t top_k,
+                                    uint32_t gelu) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN__)
+    using v2hf = __fp16 __attribute__((ext_vector_type(2)));
+    const uint32_t warp = threadIdx.x >> 5u;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t n = blockIdx.x * 4u + warp;
+    const uint32_t k = blockIdx.y;
+    const uint32_t m = blockIdx.z;
+    if (n >= FF || k >= top_k || m >= M) return;
+
+    const std::size_t out_row = (static_cast<std::size_t>(m) * top_k + k) * FF;
+    const int32_t eid = TopIds[static_cast<std::size_t>(m) * top_k + k];
+    if (eid < 0) {
+        if (lane == 0u) ActHalf[out_row + n] = static_cast<__fp16>(0.0f);
+        return;
+    }
+
+    const std::size_t nib_eb = static_cast<std::size_t>(FF) * (H >> 1u);
+    const std::size_t d_off  = nvfp4_split_moe_d_off(FF, H);
+    const std::size_t eb     = d_off + 16u;
+    const uint8_t* ge = GateExps + static_cast<std::size_t>(eid) * eb;
+    const uint8_t* ue = UpExps   + static_cast<std::size_t>(eid) * eb;
+    const float dg = *reinterpret_cast<const float*>(ge + d_off);
+    const float du = *reinterpret_cast<const float*>(ue + d_off);
+
+    const uint32_t n_u32 = H >> 5u;
+    const auto* Bg_nib = reinterpret_cast<const uint4*>(ge + static_cast<std::size_t>(n) * (H >> 1u));
+    const auto* Bu_nib = reinterpret_cast<const uint4*>(ue + static_cast<std::size_t>(n) * (H >> 1u));
+    const auto* Bg_sc  = reinterpret_cast<const uint16_t*>(ge + nib_eb + static_cast<std::size_t>(n) * (H >> 4u));
+    const auto* Bu_sc  = reinterpret_cast<const uint16_t*>(ue + nib_eb + static_cast<std::size_t>(n) * (H >> 4u));
+    const uint4* Xm    = X_f16 + static_cast<std::size_t>(m) * (H >> 3u);
+
+    auto u2h = [](uint32_t u) -> v2hf { union { uint32_t i; v2hf h; } c; c.i = u; return c.h; };
+    auto fdot16 = [&](uint32_t wx, uint32_t wy, uint4 xv0, uint4 xv1) -> float {
+        uint32_t p0, p1, p2, p3, p4, p5, p6, p7;
+        si_nvfp4_w8_to_h2u32x4(wx, p0, p1, p2, p3);
+        si_nvfp4_w8_to_h2u32x4(wy, p4, p5, p6, p7);
+        float s = __builtin_amdgcn_fdot2(u2h(xv0.x), u2h(p0), 0.0f, false);
+        s = __builtin_amdgcn_fdot2(u2h(xv0.y), u2h(p1), s, false);
+        s = __builtin_amdgcn_fdot2(u2h(xv0.z), u2h(p2), s, false);
+        s = __builtin_amdgcn_fdot2(u2h(xv0.w), u2h(p3), s, false);
+        s = __builtin_amdgcn_fdot2(u2h(xv1.x), u2h(p4), s, false);
+        s = __builtin_amdgcn_fdot2(u2h(xv1.y), u2h(p5), s, false);
+        s = __builtin_amdgcn_fdot2(u2h(xv1.z), u2h(p6), s, false);
+        return __builtin_amdgcn_fdot2(u2h(xv1.w), u2h(p7), s, false);
+    };
+
+    float ag = 0.0f, au = 0.0f;
+    for (uint32_t u = lane; u < n_u32; u += 32u) {
+        const uint4 wg = Bg_nib[u];
+        const uint4 wu = Bu_nib[u];
+        const uint16_t sg = Bg_sc[u];
+        const uint16_t su = Bu_sc[u];
+        const uint4 x0 = Xm[(u << 2u) + 0u];
+        const uint4 x1 = Xm[(u << 2u) + 1u];
+        const uint4 x2 = Xm[(u << 2u) + 2u];
+        const uint4 x3 = Xm[(u << 2u) + 3u];
+        ag = fmaf(fdot16(wg.x, wg.y, x0, x1), si_nvfp4_e4m3_pos_f32(sg & 0xFFu), ag);
+        ag = fmaf(fdot16(wg.z, wg.w, x2, x3), si_nvfp4_e4m3_pos_f32(sg >> 8u),   ag);
+        au = fmaf(fdot16(wu.x, wu.y, x0, x1), si_nvfp4_e4m3_pos_f32(su & 0xFFu), au);
+        au = fmaf(fdot16(wu.z, wu.w, x2, x3), si_nvfp4_e4m3_pos_f32(su >> 8u),   au);
+    }
+    const float g = subwarp32_sum(ag) * dg;
+    const float u = subwarp32_sum(au) * du;
+    if (lane == 0u) {
+        const float act_g = gelu
+            ? (0.5f * g * (1.0f + tanhf(0.7978845608f * (g + 0.044715f * g * g * g))))
+            : (g / (1.0f + expf(-g)));
+        ActHalf[out_row + n] = static_cast<__fp16>(fminf(fmaxf(act_g * u, -65504.0f), 65504.0f));
+    }
+#else
+    (void)X_f16; (void)TopIds; (void)GateExps; (void)UpExps; (void)ActHalf;
+    (void)M; (void)H; (void)FF; (void)top_k; (void)gelu;
+#endif
+}
+
+__global__ void __launch_bounds__(128)
+k_moe_down_reduce_nvfp4_split_rdna3(const __fp16* __restrict__ ActHalf,
+                                    const int32_t* __restrict__ TopIds,
+                                    const float* __restrict__ TopWeights,
+                                    const uint8_t* __restrict__ DownExps,
+                                    float* __restrict__ Out,
+                                    uint32_t M, uint32_t H, uint32_t FF, uint32_t top_k) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN__)
+    using v2hf = __fp16 __attribute__((ext_vector_type(2)));
+    const uint32_t warp = threadIdx.x >> 5u;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t n = blockIdx.x * 4u + warp;
+    const uint32_t m = blockIdx.y;
+    if (n >= H || m >= M) return;
+
+    const std::size_t nib_eb = static_cast<std::size_t>(H) * (FF >> 1u);
+    const std::size_t d_off  = nvfp4_split_moe_d_off(H, FF);
+    const std::size_t eb     = d_off + 16u;
+    const uint32_t n_u32     = FF >> 5u;
+    auto u2h = [](uint32_t u) -> v2hf { union { uint32_t i; v2hf h; } c; c.i = u; return c.h; };
+    auto fdot16 = [&](uint32_t wx, uint32_t wy, uint4 xv0, uint4 xv1) -> float {
+        uint32_t p0, p1, p2, p3, p4, p5, p6, p7;
+        si_nvfp4_w8_to_h2u32x4(wx, p0, p1, p2, p3);
+        si_nvfp4_w8_to_h2u32x4(wy, p4, p5, p6, p7);
+        float s = __builtin_amdgcn_fdot2(u2h(xv0.x), u2h(p0), 0.0f, false);
+        s = __builtin_amdgcn_fdot2(u2h(xv0.y), u2h(p1), s, false);
+        s = __builtin_amdgcn_fdot2(u2h(xv0.z), u2h(p2), s, false);
+        s = __builtin_amdgcn_fdot2(u2h(xv0.w), u2h(p3), s, false);
+        s = __builtin_amdgcn_fdot2(u2h(xv1.x), u2h(p4), s, false);
+        s = __builtin_amdgcn_fdot2(u2h(xv1.y), u2h(p5), s, false);
+        s = __builtin_amdgcn_fdot2(u2h(xv1.z), u2h(p6), s, false);
+        return __builtin_amdgcn_fdot2(u2h(xv1.w), u2h(p7), s, false);
+    };
+
+    float local_tot = 0.0f;
+    if (n_u32 <= 16u) {
+        // Two 16-lane half-warps process 2 experts simultaneously (2x throughput on TP=2 FF=352)!
+        const uint32_t half_id = lane >> 4u;
+        const uint32_t sub_l   = lane & 15u;
+        for (uint32_t k = half_id; k < top_k; k += 2u) {
+            const int32_t eid = TopIds[static_cast<std::size_t>(m) * top_k + k];
+            if (eid < 0) continue;
+            const float ew = TopWeights[static_cast<std::size_t>(m) * top_k + k];
+            const uint8_t* de = DownExps + static_cast<std::size_t>(eid) * eb;
+            const float dd = *reinterpret_cast<const float*>(de + d_off);
+            if (sub_l < n_u32) {
+                const auto* B_nib = reinterpret_cast<const uint4*>(de + static_cast<std::size_t>(n) * (FF >> 1u));
+                const auto* B_sc  = reinterpret_cast<const uint16_t*>(de + nib_eb + static_cast<std::size_t>(n) * (FF >> 4u));
+                const auto* A8    = reinterpret_cast<const uint4*>(ActHalf + (static_cast<std::size_t>(m) * top_k + k) * FF);
+                const uint4 w = B_nib[sub_l];
+                const uint16_t sc = B_sc[sub_l];
+                const uint4 x0 = A8[(sub_l << 2u) + 0u];
+                const uint4 x1 = A8[(sub_l << 2u) + 1u];
+                const uint4 x2 = A8[(sub_l << 2u) + 2u];
+                const uint4 x3 = A8[(sub_l << 2u) + 3u];
+                float part = fdot16(w.x, w.y, x0, x1) * si_nvfp4_e4m3_pos_f32(sc & 0xFFu);
+                part = fmaf(fdot16(w.z, w.w, x2, x3), si_nvfp4_e4m3_pos_f32(sc >> 8u), part);
+                local_tot = fmaf(ew * dd, part, local_tot);
+            }
+        }
+    } else {
+        for (uint32_t k = 0u; k < top_k; ++k) {
+            const int32_t eid = TopIds[static_cast<std::size_t>(m) * top_k + k];
+            if (eid < 0) continue;
+            const float ew = TopWeights[static_cast<std::size_t>(m) * top_k + k];
+            const uint8_t* de = DownExps + static_cast<std::size_t>(eid) * eb;
+            const float dd = *reinterpret_cast<const float*>(de + d_off);
+            const auto* B_nib = reinterpret_cast<const uint4*>(de + static_cast<std::size_t>(n) * (FF >> 1u));
+            const auto* B_sc  = reinterpret_cast<const uint16_t*>(de + nib_eb + static_cast<std::size_t>(n) * (FF >> 4u));
+            const auto* A8    = reinterpret_cast<const uint4*>(ActHalf + (static_cast<std::size_t>(m) * top_k + k) * FF);
+            float part = 0.0f;
+            for (uint32_t u = lane; u < n_u32; u += 32u) {
+                const uint4 w = B_nib[u];
+                const uint16_t sc = B_sc[u];
+                const uint4 x0 = A8[(u << 2u) + 0u];
+                const uint4 x1 = A8[(u << 2u) + 1u];
+                const uint4 x2 = A8[(u << 2u) + 2u];
+                const uint4 x3 = A8[(u << 2u) + 3u];
+                part = fmaf(fdot16(w.x, w.y, x0, x1), si_nvfp4_e4m3_pos_f32(sc & 0xFFu), part);
+                part = fmaf(fdot16(w.z, w.w, x2, x3), si_nvfp4_e4m3_pos_f32(sc >> 8u),   part);
+            }
+            local_tot = fmaf(ew * dd, part, local_tot);
+        }
+    }
+    const float sum = subwarp32_sum(local_tot);
+    if (lane == 0u) Out[static_cast<std::size_t>(m) * H + n] = sum;
+#else
+    (void)ActHalf; (void)TopIds; (void)TopWeights; (void)DownExps; (void)Out;
+    (void)M; (void)H; (void)FF; (void)top_k;
+#endif
+}
+
+__global__ void __launch_bounds__(128)
+k_moe_grouped_gate_up_act_nvfp4_split_fdot2_rdna3(const uint4* __restrict__ X_f16,
+                                                  const uint32_t* __restrict__ ExpOff,
+                                                  const int32_t* __restrict__ SortedPair,
+                                                  const uint8_t* __restrict__ GateExps,
+                                                  const uint8_t* __restrict__ UpExps,
+                                                  __fp16* __restrict__ ActHalf,
+                                                  uint32_t H, uint32_t FF, uint32_t top_k,
+                                                  uint32_t gelu,
+                                                  const int32_t* __restrict__ ActiveExps = nullptr) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN__)
+    using v2hf = __fp16 __attribute__((ext_vector_type(2)));
+    const int32_t raw_e = ActiveExps ? ActiveExps[blockIdx.y] : static_cast<int32_t>(blockIdx.y);
+    if (raw_e < 0) return;
+    const uint32_t e = static_cast<uint32_t>(raw_e);
+    const uint32_t beg = ExpOff[e];
+    const uint32_t end = ExpOff[e + 1u];
+    if (beg >= end) return;
+
+    const uint32_t warp = threadIdx.x >> 5u;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t n = blockIdx.x * 4u + warp;
+    if (n >= FF) return;
+
+    const std::size_t nib_eb = static_cast<std::size_t>(FF) * (H >> 1u);
+    const std::size_t d_off  = nvfp4_split_moe_d_off(FF, H);
+    const std::size_t eb     = d_off + 16u;
+    const uint8_t* ge = GateExps + static_cast<std::size_t>(e) * eb;
+    const uint8_t* ue = UpExps   + static_cast<std::size_t>(e) * eb;
+    const float dg = *reinterpret_cast<const float*>(ge + d_off);
+    const float du = *reinterpret_cast<const float*>(ue + d_off);
+
+    const uint32_t n_u32 = H >> 5u;
+    const uint32_t h8    = H >> 3u;
+    const auto* Bg_nib = reinterpret_cast<const uint4*>(ge + static_cast<std::size_t>(n) * (H >> 1u));
+    const auto* Bu_nib = reinterpret_cast<const uint4*>(ue + static_cast<std::size_t>(n) * (H >> 1u));
+    const auto* Bg_sc  = reinterpret_cast<const uint16_t*>(ge + nib_eb + static_cast<std::size_t>(n) * (H >> 4u));
+    const auto* Bu_sc  = reinterpret_cast<const uint16_t*>(ue + nib_eb + static_cast<std::size_t>(n) * (H >> 4u));
+    auto u2h = [](uint32_t u) -> v2hf { union { uint32_t i; v2hf h; } c; c.i = u; return c.h; };
+
+    for (uint32_t p = beg; p < end; p += 8u) {
+        const uint32_t cnt = (end - p < 8u) ? (end - p) : 8u;
+        int32_t pairs[8];
+        const uint4* Xp[8];
+        for (uint32_t i = 0u; i < cnt; ++i) {
+            pairs[i] = SortedPair[p + i];
+            const uint32_t tok = static_cast<uint32_t>(pairs[i]) / top_k;
+            Xp[i] = X_f16 + static_cast<std::size_t>(tok) * h8;
+        }
+        float ag[8] = {0,0,0,0,0,0,0,0};
+        float au[8] = {0,0,0,0,0,0,0,0};
+        for (uint32_t u = lane; u < n_u32; u += 32u) {
+            const uint4 wg = Bg_nib[u];
+            const uint4 wu = Bu_nib[u];
+            const uint16_t sg = Bg_sc[u];
+            const uint16_t su = Bu_sc[u];
+            const float sg0 = si_nvfp4_e4m3_pos_f32(sg & 0xFFu), sg1 = si_nvfp4_e4m3_pos_f32(sg >> 8u);
+            const float su0 = si_nvfp4_e4m3_pos_f32(su & 0xFFu), su1 = si_nvfp4_e4m3_pos_f32(su >> 8u);
+            uint32_t q0, q1, q2, q3, q4, q5, q6, q7;
+            si_nvfp4_w8_to_h2u32x4(wg.x, q0, q1, q2, q3); si_nvfp4_w8_to_h2u32x4(wg.y, q4, q5, q6, q7);
+            const v2hf ga0=u2h(q0), ga1=u2h(q1), ga2=u2h(q2), ga3=u2h(q3), ga4=u2h(q4), ga5=u2h(q5), ga6=u2h(q6), ga7=u2h(q7);
+            si_nvfp4_w8_to_h2u32x4(wg.z, q0, q1, q2, q3); si_nvfp4_w8_to_h2u32x4(wg.w, q4, q5, q6, q7);
+            const v2hf gb0=u2h(q0), gb1=u2h(q1), gb2=u2h(q2), gb3=u2h(q3), gb4=u2h(q4), gb5=u2h(q5), gb6=u2h(q6), gb7=u2h(q7);
+            si_nvfp4_w8_to_h2u32x4(wu.x, q0, q1, q2, q3); si_nvfp4_w8_to_h2u32x4(wu.y, q4, q5, q6, q7);
+            const v2hf ua0=u2h(q0), ua1=u2h(q1), ua2=u2h(q2), ua3=u2h(q3), ua4=u2h(q4), ua5=u2h(q5), ua6=u2h(q6), ua7=u2h(q7);
+            si_nvfp4_w8_to_h2u32x4(wu.z, q0, q1, q2, q3); si_nvfp4_w8_to_h2u32x4(wu.w, q4, q5, q6, q7);
+            const v2hf ub0=u2h(q0), ub1=u2h(q1), ub2=u2h(q2), ub3=u2h(q3), ub4=u2h(q4), ub5=u2h(q5), ub6=u2h(q6), ub7=u2h(q7);
+            for (uint32_t i = 0u; i < cnt; ++i) {
+                const uint4 x0 = Xp[i][(u << 2u) + 0u], x1 = Xp[i][(u << 2u) + 1u];
+                const uint4 x2 = Xp[i][(u << 2u) + 2u], x3 = Xp[i][(u << 2u) + 3u];
+                float sa = __builtin_amdgcn_fdot2(u2h(x0.x), ga0, 0.0f, false);
+                sa = __builtin_amdgcn_fdot2(u2h(x0.y), ga1, sa, false);
+                sa = __builtin_amdgcn_fdot2(u2h(x0.z), ga2, sa, false);
+                sa = __builtin_amdgcn_fdot2(u2h(x0.w), ga3, sa, false);
+                sa = __builtin_amdgcn_fdot2(u2h(x1.x), ga4, sa, false);
+                sa = __builtin_amdgcn_fdot2(u2h(x1.y), ga5, sa, false);
+                sa = __builtin_amdgcn_fdot2(u2h(x1.z), ga6, sa, false);
+                sa = __builtin_amdgcn_fdot2(u2h(x1.w), ga7, sa, false);
+                float sb = __builtin_amdgcn_fdot2(u2h(x2.x), gb0, 0.0f, false);
+                sb = __builtin_amdgcn_fdot2(u2h(x2.y), gb1, sb, false);
+                sb = __builtin_amdgcn_fdot2(u2h(x2.z), gb2, sb, false);
+                sb = __builtin_amdgcn_fdot2(u2h(x2.w), gb3, sb, false);
+                sb = __builtin_amdgcn_fdot2(u2h(x3.x), gb4, sb, false);
+                sb = __builtin_amdgcn_fdot2(u2h(x3.y), gb5, sb, false);
+                sb = __builtin_amdgcn_fdot2(u2h(x3.z), gb6, sb, false);
+                sb = __builtin_amdgcn_fdot2(u2h(x3.w), gb7, sb, false);
+                ag[i] = fmaf(sa, sg0, fmaf(sb, sg1, ag[i]));
+
+                float va = __builtin_amdgcn_fdot2(u2h(x0.x), ua0, 0.0f, false);
+                va = __builtin_amdgcn_fdot2(u2h(x0.y), ua1, va, false);
+                va = __builtin_amdgcn_fdot2(u2h(x0.z), ua2, va, false);
+                va = __builtin_amdgcn_fdot2(u2h(x0.w), ua3, va, false);
+                va = __builtin_amdgcn_fdot2(u2h(x1.x), ua4, va, false);
+                va = __builtin_amdgcn_fdot2(u2h(x1.y), ua5, va, false);
+                va = __builtin_amdgcn_fdot2(u2h(x1.z), ua6, va, false);
+                va = __builtin_amdgcn_fdot2(u2h(x1.w), ua7, va, false);
+                float vb = __builtin_amdgcn_fdot2(u2h(x2.x), ub0, 0.0f, false);
+                vb = __builtin_amdgcn_fdot2(u2h(x2.y), ub1, vb, false);
+                vb = __builtin_amdgcn_fdot2(u2h(x2.z), ub2, vb, false);
+                vb = __builtin_amdgcn_fdot2(u2h(x2.w), ub3, vb, false);
+                vb = __builtin_amdgcn_fdot2(u2h(x3.x), ub4, vb, false);
+                vb = __builtin_amdgcn_fdot2(u2h(x3.y), ub5, vb, false);
+                vb = __builtin_amdgcn_fdot2(u2h(x3.z), ub6, vb, false);
+                vb = __builtin_amdgcn_fdot2(u2h(x3.w), ub7, vb, false);
+                au[i] = fmaf(va, su0, fmaf(vb, su1, au[i]));
+            }
+        }
+        for (uint32_t i = 0u; i < cnt; ++i) {
+            const float g = subwarp32_sum(ag[i]) * dg;
+            const float u = subwarp32_sum(au[i]) * du;
+            if (lane == 0u) {
+                const float act_g = gelu
+                    ? (0.5f * g * (1.0f + tanhf(0.7978845608f * (g + 0.044715f * g * g * g))))
+                    : (g / (1.0f + expf(-g)));
+                ActHalf[static_cast<std::size_t>(pairs[i]) * FF + n] =
+                    static_cast<__fp16>(fminf(fmaxf(act_g * u, -65504.0f), 65504.0f));
+            }
+        }
+    }
+#else
+    (void)X_f16; (void)ExpOff; (void)SortedPair; (void)GateExps; (void)UpExps; (void)ActHalf;
+    (void)H; (void)FF; (void)top_k; (void)gelu; (void)ActiveExps;
+#endif
+}
+
+__global__ void __launch_bounds__(128)
+k_moe_grouped_down_scatter_nvfp4_split_fdot2_rdna3(const uint4* __restrict__ ActHalf,
+                                                   const uint32_t* __restrict__ ExpOff,
+                                                   const int32_t* __restrict__ SortedPair,
+                                                   const float* __restrict__ TopWeights,
+                                                   const uint8_t* __restrict__ DownExps,
+                                                   float* __restrict__ Out,
+                                                   uint32_t H, uint32_t FF, uint32_t top_k,
+                                                   const int32_t* __restrict__ ActiveExps = nullptr) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN__)
+    using v2hf = __fp16 __attribute__((ext_vector_type(2)));
+    const int32_t raw_e = ActiveExps ? ActiveExps[blockIdx.y] : static_cast<int32_t>(blockIdx.y);
+    if (raw_e < 0) return;
+    const uint32_t e = static_cast<uint32_t>(raw_e);
+    const uint32_t beg = ExpOff[e];
+    const uint32_t end = ExpOff[e + 1u];
+    if (beg >= end) return;
+
+    const uint32_t warp = threadIdx.x >> 5u;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t n = blockIdx.x * 4u + warp;
+    if (n >= H) return;
+
+    const std::size_t nib_eb = static_cast<std::size_t>(H) * (FF >> 1u);
+    const std::size_t d_off  = nvfp4_split_moe_d_off(H, FF);
+    const std::size_t eb     = d_off + 16u;
+    const uint8_t* de = DownExps + static_cast<std::size_t>(e) * eb;
+    const float dd = *reinterpret_cast<const float*>(de + d_off);
+    const uint32_t n_u32 = FF >> 5u;
+    const uint32_t ff8   = FF >> 3u;
+    const auto* B_nib = reinterpret_cast<const uint4*>(de + static_cast<std::size_t>(n) * (FF >> 1u));
+    const auto* B_sc  = reinterpret_cast<const uint16_t*>(de + nib_eb + static_cast<std::size_t>(n) * (FF >> 4u));
+    auto u2h = [](uint32_t u) -> v2hf { union { uint32_t i; v2hf h; } c; c.i = u; return c.h; };
+
+    for (uint32_t p = beg; p < end; p += 8u) {
+        const uint32_t cnt = (end - p < 8u) ? (end - p) : 8u;
+        int32_t pairs[8];
+        const uint4* Ap[8];
+        for (uint32_t i = 0u; i < cnt; ++i) {
+            pairs[i] = SortedPair[p + i];
+            Ap[i] = ActHalf + static_cast<std::size_t>(pairs[i]) * ff8;
+        }
+        float acc[8] = {0,0,0,0,0,0,0,0};
+        for (uint32_t u = lane; u < n_u32; u += 32u) {
+            const uint4 w = B_nib[u];
+            const uint16_t sc = B_sc[u];
+            const float sc0 = si_nvfp4_e4m3_pos_f32(sc & 0xFFu), sc1 = si_nvfp4_e4m3_pos_f32(sc >> 8u);
+            uint32_t q0, q1, q2, q3, q4, q5, q6, q7;
+            si_nvfp4_w8_to_h2u32x4(w.x, q0, q1, q2, q3); si_nvfp4_w8_to_h2u32x4(w.y, q4, q5, q6, q7);
+            const v2hf da0=u2h(q0), da1=u2h(q1), da2=u2h(q2), da3=u2h(q3), da4=u2h(q4), da5=u2h(q5), da6=u2h(q6), da7=u2h(q7);
+            si_nvfp4_w8_to_h2u32x4(w.z, q0, q1, q2, q3); si_nvfp4_w8_to_h2u32x4(w.w, q4, q5, q6, q7);
+            const v2hf db0=u2h(q0), db1=u2h(q1), db2=u2h(q2), db3=u2h(q3), db4=u2h(q4), db5=u2h(q5), db6=u2h(q6), db7=u2h(q7);
+            for (uint32_t i = 0u; i < cnt; ++i) {
+                const uint4 x0 = Ap[i][(u << 2u) + 0u], x1 = Ap[i][(u << 2u) + 1u];
+                const uint4 x2 = Ap[i][(u << 2u) + 2u], x3 = Ap[i][(u << 2u) + 3u];
+                float sa = __builtin_amdgcn_fdot2(u2h(x0.x), da0, 0.0f, false);
+                sa = __builtin_amdgcn_fdot2(u2h(x0.y), da1, sa, false);
+                sa = __builtin_amdgcn_fdot2(u2h(x0.z), da2, sa, false);
+                sa = __builtin_amdgcn_fdot2(u2h(x0.w), da3, sa, false);
+                sa = __builtin_amdgcn_fdot2(u2h(x1.x), da4, sa, false);
+                sa = __builtin_amdgcn_fdot2(u2h(x1.y), da5, sa, false);
+                sa = __builtin_amdgcn_fdot2(u2h(x1.z), da6, sa, false);
+                sa = __builtin_amdgcn_fdot2(u2h(x1.w), da7, sa, false);
+                float sb = __builtin_amdgcn_fdot2(u2h(x2.x), db0, 0.0f, false);
+                sb = __builtin_amdgcn_fdot2(u2h(x2.y), db1, sb, false);
+                sb = __builtin_amdgcn_fdot2(u2h(x2.z), db2, sb, false);
+                sb = __builtin_amdgcn_fdot2(u2h(x2.w), db3, sb, false);
+                sb = __builtin_amdgcn_fdot2(u2h(x3.x), db4, sb, false);
+                sb = __builtin_amdgcn_fdot2(u2h(x3.y), db5, sb, false);
+                sb = __builtin_amdgcn_fdot2(u2h(x3.z), db6, sb, false);
+                sb = __builtin_amdgcn_fdot2(u2h(x3.w), db7, sb, false);
+                acc[i] = fmaf(sa, sc0, fmaf(sb, sc1, acc[i]));
+            }
+        }
+        for (uint32_t i = 0u; i < cnt; ++i) {
+            const float sum = subwarp32_sum(acc[i]) * dd;
+            if (lane == 0u) {
+                const uint32_t pair = static_cast<uint32_t>(pairs[i]);
+                const uint32_t tok = pair / top_k;
+                atomicAdd(&Out[static_cast<std::size_t>(tok) * H + n], TopWeights[pair] * sum);
+            }
+        }
+    }
+#else
+    (void)ActHalf; (void)ExpOff; (void)SortedPair; (void)TopWeights; (void)DownExps; (void)Out;
+    (void)H; (void)FF; (void)top_k; (void)ActiveExps;
+#endif
+}
+
 // Medium-batch RDNA3 Grouped NVFP4 Gate+Up+Act (8 tokens/pass, unpack ONCE into v2hf, v_dot2_f32_f16 -> ActHalf!)
 __global__ void __launch_bounds__(128)
 k_moe_grouped_gate_up_act_nvfp4_fdot2_rdna3(const uint4* __restrict__ X_f16,
@@ -6662,7 +7118,9 @@ k_moe_grouped_gate_up_act_nvfp4_fdot2_rdna3(const uint4* __restrict__ X_f16,
                                             const uint8_t* __restrict__ HostUpExps = nullptr) {
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN__)
     using v2hf = __fp16 __attribute__((ext_vector_type(2)));
-    const uint32_t e = ActiveExps ? static_cast<uint32_t>(ActiveExps[blockIdx.y]) : blockIdx.y;
+    const int32_t raw_e = ActiveExps ? ActiveExps[blockIdx.y] : static_cast<int32_t>(blockIdx.y);
+    if (raw_e < 0) return;
+    const uint32_t e = static_cast<uint32_t>(raw_e);
     const uint32_t beg = ExpOff[e];
     const uint32_t end = ExpOff[e + 1u];
     if (beg >= end) return;
@@ -6785,7 +7243,9 @@ k_moe_grouped_down_scatter_nvfp4_fdot2_rdna3(const uint4* __restrict__ ActHalf,
                                              const uint8_t* __restrict__ HostDownExps = nullptr) {
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN__)
     using v2hf = __fp16 __attribute__((ext_vector_type(2)));
-    const uint32_t e = ActiveExps ? static_cast<uint32_t>(ActiveExps[blockIdx.y]) : blockIdx.y;
+    const int32_t raw_e = ActiveExps ? ActiveExps[blockIdx.y] : static_cast<int32_t>(blockIdx.y);
+    if (raw_e < 0) return;
+    const uint32_t e = static_cast<uint32_t>(raw_e);
     const uint32_t beg = ExpOff[e];
     const uint32_t end = ExpOff[e + 1u];
     if (beg >= end) return;
@@ -6887,7 +7347,9 @@ k_moe_grouped_gate_up_act_nvfp4_wmma_rdna3(const uint4* __restrict__ X_f16,
     using v2hf  = __fp16 __attribute__((ext_vector_type(2)));
     using v8f   = float  __attribute__((ext_vector_type(8)));
 
-    const uint32_t e = ActiveExps ? static_cast<uint32_t>(ActiveExps[blockIdx.y]) : blockIdx.y;
+    const int32_t raw_e = ActiveExps ? ActiveExps[blockIdx.y] : static_cast<int32_t>(blockIdx.y);
+    if (raw_e < 0) return;
+    const uint32_t e = static_cast<uint32_t>(raw_e);
     const uint32_t beg = ExpOff[e];
     const uint32_t end = ExpOff[e + 1u];
     if (beg >= end) return;
@@ -7077,7 +7539,9 @@ k_moe_grouped_down_scatter_nvfp4_wmma_rdna3(const uint4* __restrict__ ActHalf,
     using v2hf  = __fp16 __attribute__((ext_vector_type(2)));
     using v8f   = float  __attribute__((ext_vector_type(8)));
 
-    const uint32_t e = ActiveExps ? static_cast<uint32_t>(ActiveExps[blockIdx.y]) : blockIdx.y;
+    const int32_t raw_e = ActiveExps ? ActiveExps[blockIdx.y] : static_cast<int32_t>(blockIdx.y);
+    if (raw_e < 0) return;
+    const uint32_t e = static_cast<uint32_t>(raw_e);
     const uint32_t beg = ExpOff[e];
     const uint32_t end = ExpOff[e + 1u];
     if (beg >= end) return;
@@ -8376,7 +8840,8 @@ k_moe_topk_group_msmall(const float* __restrict__ Logits,
                         uint32_t sigmoid_gating, uint32_t norm_topk,
                         uint32_t bias_on_logits, float weights_scale,
                         float* __restrict__ OutZero = nullptr, uint32_t out_zero_n = 0u,
-                        uint32_t post_scale = 0u) {
+                        uint32_t post_scale = 0u,
+                        uint32_t ep_start = 0u, uint32_t ep_count = 0u) {
     const uint32_t tid  = threadIdx.x;
     const uint32_t warp = tid >> 5u;
     const uint32_t lane = tid & 31u;
@@ -8611,20 +9076,27 @@ k_moe_topk_group_msmall(const float* __restrict__ Logits,
     __syncthreads();
 
     const uint32_t n_pairs = M * top_k;
+    const uint32_t eff_E = (ep_count > 0u) ? ep_count : E;
     if (tid < n_pairs) {
-        const int32_t e = s_ids[tid];
-        if (e >= 0 && static_cast<uint32_t>(e) < E) {
+        int32_t e = s_ids[tid];
+        if (ep_count > 0u && e >= 0) {
+            const uint32_t rel = static_cast<uint32_t>(e) - ep_start;
+            e = (rel < ep_count) ? static_cast<int32_t>(rel) : -1;
+            s_ids[tid] = e;
+            TopIds[tid] = e;
+        }
+        if (e >= 0 && static_cast<uint32_t>(e) < eff_E) {
             atomicAdd(&s_cnt[static_cast<uint32_t>(e)], 1u);
         }
     }
     __syncthreads();
 
-    moe_parallel_prefix_compact(s_cnt, s_off, ExpOff, ActiveExps, E, max_active, s_wcnt, s_wact, &s_nact);
+    moe_parallel_prefix_compact(s_cnt, s_off, ExpOff, ActiveExps, eff_E, max_active, s_wcnt, s_wact, &s_nact);
     __syncthreads();
 
     if (tid < n_pairs) {
         const int32_t e = s_ids[tid];
-        if (e >= 0 && static_cast<uint32_t>(e) < E) {
+        if (e >= 0 && static_cast<uint32_t>(e) < eff_E) {
             const uint32_t pos = atomicAdd(&s_off[static_cast<uint32_t>(e)], 1u);
             SortedPair[pos] = static_cast<int32_t>(tid);
         }

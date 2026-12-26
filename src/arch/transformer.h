@@ -313,6 +313,8 @@ private:
         uint32_t tp_num_q_heads = 0;
         uint32_t tp_num_kv_heads = 0;
         uint32_t tp_shexp_ffn_dim = 0;
+        uint32_t tp_ep_start = 0;
+        uint32_t tp_ep_count = 0;
         uint32_t moe_layer_ordinal = 0;
         BufferPtr zc_moe_slot_map;  // DeviceLocal int32_t[E]: >=0 VRAM slot, <0 (~host_slot or -1 CPU tail)
 
@@ -637,6 +639,7 @@ private:
         // Hyper-Connection & GDN & MoE & PLE scratch
         BufferPtr hc_n, hc_lo_inj, hc_lo, hc_inj, hc_inj_b, hc_gate, hc_x, ple_emb;
         BufferPtr g4_ple_all, g4_ple_slice, g4_ple_gate, g4_ple_act, g4_ple_proj, g4_ple_out;
+        BufferPtr tp_packed_ar;
         BufferPtr gdn_qkvz, gdn_ba, gdn_out;
         BufferPtr moe_logits, moe_out, shexp_gate, shexp_up, shexp_act, shexp_out, shexp_sg;
         BufferPtr moe_shortcut, moe_latent, moe_latent_out, moe_latent_norm;
@@ -693,6 +696,7 @@ private:
     std::vector<LayerWeights> tp_peer_layers_;
     std::unique_ptr<CommGroup> tp_full_comm_;
     WeightBuf tp_peer_token_embd_, tp_peer_output_norm_, tp_peer_hc_head_read_, tp_peer_lm_head_;
+    WeightBuf tp_peer_g4_ple_model_proj_, tp_peer_g4_ple_proj_norm_;
     HcWeights tp_peer_output_hc_;
     uint32_t tp_vocab_starts_[2] = {0, 0};
     uint32_t tp_vocab_counts_[2] = {0, 0};
@@ -924,6 +928,7 @@ private:
     bool pre_uploaded_decode_ = false;
     uint32_t ple_layer_count_ = 0u;
     bool single_gpu_graph_eligible_ = false;
+    bool single_gpu_argmax_batched_ = false;
 
     WeightBuf token_embd_;
     WeightBuf output_norm_;
