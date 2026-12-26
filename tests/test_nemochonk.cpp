@@ -1032,6 +1032,186 @@ static void test_gdp_r3_gpu_vtile_parity() {
                 gpu->info().id.c_str(), seq_len, max_out, max_ssm);
 }
 
+void test_mxfp4_gpu_gemm_and_fused_gu_parity() {
+    si::DeviceRegistry reg;
+    (void)reg.discover();
+    si::Device* hip = reg.find_device("hip:0");
+    if (!hip) {
+        std::printf("[SKIP] No hip:0 device for MXFP4 GEMV / FusedGU parity test\n");
+        return;
+    }
+    auto& stream = hip->default_stream();
+    std::mt19937 rng(0x5A17C0DEu);
+    std::uniform_real_distribution<float> dist(-0.45f, 0.45f);
+
+    auto quant_mxfp4_mat = [&](uint32_t N, uint32_t K, std::vector<float>& deq_ref) {
+        const std::size_t rb = si::dtype_nbytes(si::DType::MXFP4, K);
+        std::vector<uint8_t> raw(static_cast<std::size_t>(N) * rb);
+        deq_ref.resize(static_cast<std::size_t>(N) * K);
+        std::uniform_int_distribution<int> exp_dist(121, 129);
+        std::uniform_int_distribution<int> byte_dist(0, 255);
+        const uint32_t nb = K >> 5u;
+        for (uint32_t n = 0; n < N; ++n) {
+            auto* blks = reinterpret_cast<si::BlockMXFP4*>(raw.data() + static_cast<std::size_t>(n) * rb);
+            for (uint32_t b = 0; b < nb; ++b) {
+                blks[b].e = static_cast<uint8_t>(exp_dist(rng));
+                for (int j = 0; j < 16; ++j) blks[b].qs[j] = static_cast<uint8_t>(byte_dist(rng));
+            }
+            CHECK(si::dequantize_row(si::DType::MXFP4, blks,
+                                     deq_ref.data() + static_cast<std::size_t>(n) * K, K),
+                  "dequantize MXFP4 row");
+        }
+        return raw;
+    };
+
+    // 1. Verify M={1, 2, 4, 6, 16} across N=512 (1row) and N=2048 (2row), plus ldc & beta
+    const uint32_t K = 1024;
+    for (uint32_t N : {512u, 2048u}) {
+        std::vector<float> w_ref;
+        auto w_raw = quant_mxfp4_mat(N, K, w_ref);
+        auto d_w = hip->allocate(w_raw.size(), si::MemDomain::DeviceLocal);
+        CHECK(d_w.is_ok(), "alloc MXFP4 W");
+        CHECK(hip->copy_to_device(**d_w, 0, w_raw.data(), w_raw.size()).is_ok(), "H2D MXFP4 W");
+
+        for (uint32_t M : {1u, 2u, 4u, 6u, 16u}) {
+            const uint32_t ldc = (M <= 6u && N == 2048u) ? (N + 64u) : N;
+            const float alpha = (M == 4u) ? 0.75f : 1.0f;
+            const float beta  = (M == 2u) ? 0.25f : 0.0f;
+            std::vector<float> a(static_cast<std::size_t>(M) * K);
+            for (auto& v : a) v = dist(rng);
+            std::vector<float> c_init(static_cast<std::size_t>(M) * ldc, 0.3f);
+            std::vector<float> c_ref = c_init;
+            for (uint32_t m = 0; m < M; ++m) {
+                for (uint32_t n = 0; n < N; ++n) {
+                    double acc = 0.0;
+                    for (uint32_t k = 0; k < K; ++k) {
+                        acc += static_cast<double>(a[m * K + k]) * static_cast<double>(w_ref[n * K + k]);
+                    }
+                    c_ref[m * ldc + n] = alpha * static_cast<float>(acc) + beta * c_init[m * ldc + n];
+                }
+            }
+            auto d_a = hip->allocate(a.size() * sizeof(float), si::MemDomain::DeviceLocal);
+            auto d_c = hip->allocate(c_init.size() * sizeof(float), si::MemDomain::DeviceLocal);
+            CHECK(d_a.is_ok() && d_c.is_ok(), "alloc A/C");
+            CHECK(hip->copy_to_device(**d_a, 0, a.data(), a.size() * sizeof(float)).is_ok(), "H2D A");
+            CHECK(hip->copy_to_device(**d_c, 0, c_init.data(), c_init.size() * sizeof(float)).is_ok(), "H2D C");
+
+            si::GemmParams gp{};
+            gp.M = M; gp.N = N; gp.K = K;
+            gp.b_dtype = si::DType::MXFP4;
+            gp.trans_b = true;
+            gp.alpha = alpha;
+            gp.beta = beta;
+            gp.ldc = (ldc != N) ? ldc : 0u;
+            CHECK(hip->op_gemm(stream, **d_a, **d_w, **d_c, gp).is_ok(), "hip op_gemm MXFP4");
+            CHECK(stream.synchronize().is_ok(), "hip sync");
+            std::vector<float> c_gpu(c_init.size());
+            CHECK(hip->copy_from_device(c_gpu.data(), **d_c, 0, c_gpu.size() * sizeof(float)).is_ok(), "D2H C");
+
+            double num = 0.0, den = 0.0;
+            for (uint32_t m = 0; m < M; ++m) {
+                for (uint32_t n = 0; n < N; ++n) {
+                    const double d = static_cast<double>(c_gpu[m * ldc + n]) - static_cast<double>(c_ref[m * ldc + n]);
+                    num += d * d;
+                    den += static_cast<double>(c_ref[m * ldc + n]) * static_cast<double>(c_ref[m * ldc + n]);
+                }
+                for (uint32_t n = N; n < ldc; ++n) {
+                    CHECK(c_gpu[m * ldc + n] == c_init[m * ldc + n], "MXFP4 ldc guard untouched");
+                }
+            }
+            const double rel = std::sqrt(num / std::max(den, 1e-12));
+            CHECK(rel < 2e-3, "hip MXFP4 op_gemm parity rel < 2e-3");
+        }
+    }
+
+    // 2. Verify op_fused_gate_up_silu (M=1 SiLU/GeLU) & op_fused_gate_up_silu_scaled (M=4 emit_f16_preq -> down)
+    const uint32_t H = 1024, FF = 1536;
+    std::vector<float> wg_ref, wu_ref, wd_ref;
+    auto wg_raw = quant_mxfp4_mat(FF, H, wg_ref);
+    auto wu_raw = quant_mxfp4_mat(FF, H, wu_ref);
+    auto wd_raw = quant_mxfp4_mat(H, FF, wd_ref);
+    auto d_wg = hip->allocate(wg_raw.size(), si::MemDomain::DeviceLocal);
+    auto d_wu = hip->allocate(wu_raw.size(), si::MemDomain::DeviceLocal);
+    auto d_wd = hip->allocate(wd_raw.size(), si::MemDomain::DeviceLocal);
+    CHECK(d_wg.is_ok() && d_wu.is_ok() && d_wd.is_ok(), "alloc MXFP4 MLP weights");
+    CHECK(hip->copy_to_device(**d_wg, 0, wg_raw.data(), wg_raw.size()).is_ok(), "H2D wg");
+    CHECK(hip->copy_to_device(**d_wu, 0, wu_raw.data(), wu_raw.size()).is_ok(), "H2D wu");
+    CHECK(hip->copy_to_device(**d_wd, 0, wd_raw.data(), wd_raw.size()).is_ok(), "H2D wd");
+
+    for (bool gelu : {false, true}) {
+        const uint32_t M = gelu ? 1u : 4u;
+        std::vector<float> x(static_cast<std::size_t>(M) * H);
+        for (auto& v : x) v = dist(rng);
+        std::vector<float> act_ref(static_cast<std::size_t>(M) * FF);
+        std::vector<float> down_ref(static_cast<std::size_t>(M) * H, 0.0f);
+        for (uint32_t m = 0; m < M; ++m) {
+            for (uint32_t n = 0; n < FF; ++n) {
+                double g = 0.0, u = 0.0;
+                for (uint32_t k = 0; k < H; ++k) {
+                    g += static_cast<double>(x[m * H + k]) * static_cast<double>(wg_ref[n * H + k]);
+                    u += static_cast<double>(x[m * H + k]) * static_cast<double>(wu_ref[n * H + k]);
+                }
+                const float gf = static_cast<float>(g), uf = static_cast<float>(u);
+                const float a = gelu
+                    ? (0.5f * gf * (1.0f + std::tanh(0.7978845608f * (gf + 0.044715f * gf * gf * gf))))
+                    : (gf / (1.0f + std::exp(-gf)));
+                act_ref[m * FF + n] = a * uf;
+            }
+            for (uint32_t h = 0; h < H; ++h) {
+                double acc = 0.0;
+                for (uint32_t n = 0; n < FF; ++n) {
+                    acc += static_cast<double>(act_ref[m * FF + n]) * static_cast<double>(wd_ref[h * FF + n]);
+                }
+                down_ref[m * H + h] = static_cast<float>(acc);
+            }
+        }
+        auto d_x = hip->allocate(x.size() * sizeof(float), si::MemDomain::DeviceLocal);
+        auto d_act = hip->allocate(act_ref.size() * sizeof(float), si::MemDomain::DeviceLocal);
+        auto d_out = hip->allocate(down_ref.size() * sizeof(float), si::MemDomain::DeviceLocal);
+        CHECK(d_x.is_ok() && d_act.is_ok() && d_out.is_ok(), "alloc MLP bufs");
+        CHECK(hip->copy_to_device(**d_x, 0, x.data(), x.size() * sizeof(float)).is_ok(), "H2D x");
+
+        if (M == 1u) {
+            CHECK(hip->op_fused_gate_up_silu(stream, **d_x, **d_wg, **d_wu, **d_act,
+                                             1u, FF, H, si::DType::MXFP4, si::DType::MXFP4, gelu).is_ok(),
+                  "hip op_fused_gate_up_silu MXFP4 GeLU");
+        } else {
+            CHECK(hip->op_fused_gate_up_silu_scaled(stream, **d_x, **d_wg, **d_wu, **d_act,
+                                                    M, FF, H, si::DType::MXFP4, 1.0f, 1.0f,
+                                                    gelu, false, true).is_ok(),
+                  "hip op_fused_gate_up_silu_scaled MXFP4 M=4 emit_f16");
+        }
+        si::GemmParams dp{};
+        dp.M = M; dp.N = H; dp.K = FF;
+        dp.b_dtype = si::DType::MXFP4;
+        dp.trans_b = true;
+        dp.reuse_a_preq = (M > 1u);
+        CHECK(hip->op_gemm(stream, **d_act, **d_wd, **d_out, dp).is_ok(), "hip MXFP4 down op_gemm");
+        CHECK(stream.synchronize().is_ok(), "hip MLP sync");
+
+        std::vector<float> act_gpu(act_ref.size()), down_gpu(down_ref.size());
+        CHECK(hip->copy_from_device(act_gpu.data(), **d_act, 0, act_gpu.size() * sizeof(float)).is_ok(), "D2H act");
+        CHECK(hip->copy_from_device(down_gpu.data(), **d_out, 0, down_gpu.size() * sizeof(float)).is_ok(), "D2H out");
+
+        double an = 0.0, ad = 0.0, dn = 0.0, dd = 0.0;
+        for (std::size_t i = 0; i < act_ref.size(); ++i) {
+            const double e = static_cast<double>(act_gpu[i]) - static_cast<double>(act_ref[i]);
+            an += e * e; ad += static_cast<double>(act_ref[i]) * static_cast<double>(act_ref[i]);
+        }
+        for (std::size_t i = 0; i < down_ref.size(); ++i) {
+            const double e = static_cast<double>(down_gpu[i]) - static_cast<double>(down_ref[i]);
+            dn += e * e; dd += static_cast<double>(down_ref[i]) * static_cast<double>(down_ref[i]);
+        }
+        const double act_rel = std::sqrt(an / std::max(ad, 1e-12));
+        const double down_rel = std::sqrt(dn / std::max(dd, 1e-12));
+        CHECK(act_rel < 2e-3, "hip MXFP4 fused Gate/Up act parity < 2e-3");
+        CHECK(down_rel < 3e-3, "hip MXFP4 fused Gate/Up -> down parity < 3e-3");
+        std::printf("[PASS] hip:0 MXFP4 FusedGU(%s, M=%u) act_rel=%.6f down_rel=%.6f\n",
+                    gelu ? "GeLU" : "SiLU+emitF16", M, act_rel, down_rel);
+    }
+    std::printf("[PASS] hip:0 MXFP4 GEMV (M=1,2,4,6,16; N=512,2048; ldc/beta) parity\n");
+}
+
 int main() {
     test_ggml_mxfp4_layout_and_simd();
     test_thread_pool_active_spin_dekker();
@@ -1042,6 +1222,7 @@ int main() {
     test_nemochonk_chat_template_slot2();
     test_gdp_r3_multichunk_parity();
     test_gdp_r3_gpu_vtile_parity();
+    test_mxfp4_gpu_gemm_and_fused_gu_parity();
     test_nemochonk_e2e_and_parity();
     if (g_failures > 0) {
         std::fprintf(stderr, "FAILED: %d failure(s)\n", g_failures);
