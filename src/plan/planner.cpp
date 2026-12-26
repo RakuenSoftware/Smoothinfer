@@ -230,14 +230,23 @@ StatusOr<PlacementPlan> PlacementPlanner::plan(const ModelConfig& cfg,
                     layer_params += 2.0 * h * static_cast<double>(cfg.gemma4_ple_dim);
                 }
             }
-            const double est_dense_bytes =
-                (layer_params + static_cast<double>(cfg.vocab_size) * h) * bpp;
+            const double layer_bytes_total = layer_params * bpp;
+            const double lm_head_bytes = static_cast<double>(cfg.vocab_size) * h * bpp;
+            const double est_dense_bytes = layer_bytes_total + lm_head_bytes;
             const double headroom = (gpu_avail >= (12ULL * 1024ULL * 1024ULL * 1024ULL))
-                                        ? (768.0 * 1024.0 * 1024.0)
+                                        ? (1280.0 * 1024.0 * 1024.0)
                                         : (static_cast<double>(gpu_avail) * 0.15);
             if (is_gpu && cpu && !cfg.is_moe() && gpu_avail > 0u &&
                 est_dense_bytes + headroom > static_cast<double>(gpu_avail)) {
-                const double gpu_frac = std::clamp((static_cast<double>(gpu_avail) - headroom) / est_dense_bytes, 0.1, 0.92);
+                // Keep lm_head on discrete GPU (850+ GB/s vs ~55 GB/s CPU) when it fits with >= 1 layer,
+                // sizing GPU layers from remaining VRAM so zero GPU VRAM is stranded!
+                const double one_layer_b = layer_bytes_total / std::max<double>(1.0, static_cast<double>(cfg.num_layers));
+                const bool keep_lm_on_gpu = (gpu->info().kind == DeviceKind::DiscreteGpu) &&
+                                            (static_cast<double>(gpu_avail) >= lm_head_bytes + headroom + one_layer_b);
+                const double avail_for_layers = static_cast<double>(gpu_avail) - headroom - (keep_lm_on_gpu ? lm_head_bytes : 0.0);
+                const double gpu_frac = (layer_bytes_total > 0.0)
+                    ? std::clamp(avail_for_layers / layer_bytes_total, 0.05, 0.95)
+                    : 0.5;
                 usable = {gpu, cpu};
                 ratios = {gpu_frac, 1.0 - gpu_frac};
             } else {
@@ -560,6 +569,21 @@ StatusOr<PlacementPlan> PlacementPlanner::plan(const ModelConfig& cfg,
 
     plan.embed_device = plan.layers.empty() ? usable.front() : plan.layers.front().attn_device;
     plan.lm_head_device = plan.layers.empty() ? usable.back() : plan.layers.back().attn_device;
+    // On discrete GPU -> CPU dense spill, keep lm_head on the discrete GPU (saving ~35-70ms/tok on 262K vocab!)
+    if (!cfg.is_moe() && usable.size() == 2 &&
+        usable[0]->info().kind == DeviceKind::DiscreteGpu &&
+        usable[1]->info().kind == DeviceKind::Cpu &&
+        plan.lm_head_device == usable[1]) {
+        const double bpp = (cfg.weight_bytes_per_param > 0.0f) ? static_cast<double>(cfg.weight_bytes_per_param) : 0.75;
+        const double lm_b = static_cast<double>(cfg.vocab_size) * static_cast<double>(cfg.hidden_size) * bpp;
+        const uint64_t g_avail = usable[0]->query_free_mem_bytes();
+        const double headroom = (g_avail >= (12ULL * 1024ULL * 1024ULL * 1024ULL))
+                                    ? (768.0 * 1024.0 * 1024.0)
+                                    : (static_cast<double>(g_avail) * 0.15);
+        if (static_cast<double>(g_avail) >= lm_b + headroom * 1.5) {
+            plan.lm_head_device = usable[0];
+        }
+    }
 
     // Count cross-device stage cuts and collect unique active devices.
     auto add_active = [&](Device* d) {

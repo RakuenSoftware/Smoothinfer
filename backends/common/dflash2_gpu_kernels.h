@@ -683,47 +683,53 @@ k_dflash_attn_f16_tc(const float* __restrict__ q_f32,
 
         float a0_scale = 1.0f, a1_scale = 1.0f;
         uint32_t p_reg[2][4];
-        if (rmax0 > -1.0e30f) {
-            const float m_new = fmaxf(m0, rmax0);
-            a0_scale = (m0 > -1.0e30f) ? exp2f(m0 - m_new) : 0.0f;
+        {
             float rsum = 0.0f;
+            const bool valid0 = (rmax0 > -1.0e30f);
+            if (valid0) {
+                const float m_new = fmaxf(m0, rmax0);
+                a0_scale = (m0 > -1.0e30f) ? exp2f(m0 - m_new) : 0.0f;
 #pragma unroll
-            for (uint32_t nt = 0u; nt < 4u; ++nt) {
-                const float p0 = (s[nt][0] > -1.0e30f) ? exp2f(s[nt][0] - m_new) : 0.0f;
-                const float p1 = (s[nt][1] > -1.0e30f) ? exp2f(s[nt][1] - m_new) : 0.0f;
-                rsum += p0 + p1;
-                const half2 h2 = __floats2half2_rn(p0, p1);
-                uint32_t pk;
-                memcpy(&pk, &h2, sizeof(pk));
-                p_reg[nt >> 1u][(nt & 1u) ? 2u : 0u] = pk;
+                for (uint32_t nt = 0u; nt < 4u; ++nt) {
+                    const float p0 = (s[nt][0] > -1.0e30f) ? exp2f(s[nt][0] - m_new) : 0.0f;
+                    const float p1 = (s[nt][1] > -1.0e30f) ? exp2f(s[nt][1] - m_new) : 0.0f;
+                    rsum += p0 + p1;
+                    const half2 h2 = __floats2half2_rn(p0, p1);
+                    uint32_t pk;
+                    memcpy(&pk, &h2, sizeof(pk));
+                    p_reg[nt >> 1u][(nt & 1u) ? 2u : 0u] = pk;
+                }
+                m0 = m_new;
+            } else {
+                p_reg[0][0] = 0u; p_reg[0][2] = 0u; p_reg[1][0] = 0u; p_reg[1][2] = 0u;
             }
             rsum += __shfl_xor_sync(0xFFFFFFFFu, rsum, 1);
             rsum += __shfl_xor_sync(0xFFFFFFFFu, rsum, 2);
-            m0 = m_new;
-            l0 = l0 * a0_scale + rsum;
-        } else {
-            p_reg[0][0] = 0u; p_reg[0][2] = 0u; p_reg[1][0] = 0u; p_reg[1][2] = 0u;
+            if (valid0) l0 = l0 * a0_scale + rsum;
         }
-        if (rmax1 > -1.0e30f) {
-            const float m_new = fmaxf(m1, rmax1);
-            a1_scale = (m1 > -1.0e30f) ? exp2f(m1 - m_new) : 0.0f;
+        {
             float rsum = 0.0f;
+            const bool valid1 = (rmax1 > -1.0e30f);
+            if (valid1) {
+                const float m_new = fmaxf(m1, rmax1);
+                a1_scale = (m1 > -1.0e30f) ? exp2f(m1 - m_new) : 0.0f;
 #pragma unroll
-            for (uint32_t nt = 0u; nt < 4u; ++nt) {
-                const float p0 = (s[nt][2] > -1.0e30f) ? exp2f(s[nt][2] - m_new) : 0.0f;
-                const float p1 = (s[nt][3] > -1.0e30f) ? exp2f(s[nt][3] - m_new) : 0.0f;
-                rsum += p0 + p1;
-                const half2 h2 = __floats2half2_rn(p0, p1);
-                uint32_t pk;
-                memcpy(&pk, &h2, sizeof(pk));
-                p_reg[nt >> 1u][(nt & 1u) ? 3u : 1u] = pk;
+                for (uint32_t nt = 0u; nt < 4u; ++nt) {
+                    const float p0 = (s[nt][2] > -1.0e30f) ? exp2f(s[nt][2] - m_new) : 0.0f;
+                    const float p1 = (s[nt][3] > -1.0e30f) ? exp2f(s[nt][3] - m_new) : 0.0f;
+                    rsum += p0 + p1;
+                    const half2 h2 = __floats2half2_rn(p0, p1);
+                    uint32_t pk;
+                    memcpy(&pk, &h2, sizeof(pk));
+                    p_reg[nt >> 1u][(nt & 1u) ? 3u : 1u] = pk;
+                }
+                m1 = m_new;
+            } else {
+                p_reg[0][1] = 0u; p_reg[0][3] = 0u; p_reg[1][1] = 0u; p_reg[1][3] = 0u;
             }
             rsum += __shfl_xor_sync(0xFFFFFFFFu, rsum, 1);
             rsum += __shfl_xor_sync(0xFFFFFFFFu, rsum, 2);
-            m1 = m_new;
-            l1 = l1 * a1_scale + rsum;
-        } else {
-            p_reg[0][1] = 0u; p_reg[0][3] = 0u; p_reg[1][1] = 0u; p_reg[1][3] = 0u;
+            if (valid1) l1 = l1 * a1_scale + rsum;
         }
 
         if (a0_scale != 1.0f) {

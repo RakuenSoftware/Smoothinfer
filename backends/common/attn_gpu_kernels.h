@@ -4428,49 +4428,52 @@ k_attention_prefill_fa2_br128(const float* __restrict__ Q, const uint32_t* __res
         float a0_scale = 1.0f, a1_scale = 1.0f;
         uint32_t p_reg[2][4]; // [kk_idx][a0..a3] directly in mma.m16n8k16 A-fragment layout!
 
-        if (rmax0 > -1.0e30f) {
+        float rsum0 = 0.0f;
+        const bool valid0 = (rmax0 > -1.0e30f);
+        if (valid0) {
             const float m_new = fmaxf(m0, rmax0);
             a0_scale = (m0 > -1.0e30f) ? (use_softcap ? expf(m0 - m_new) : exp2f(m0 - m_new)) : 0.0f;
-            float rsum = 0.0f;
             #pragma unroll
             for (uint32_t nt = 0u; nt < 4u; ++nt) {
                 const float p0 = (s[nt][0] > -1.0e30f) ? (use_softcap ? expf(s[nt][0] - m_new) : exp2f(s[nt][0] - m_new)) : 0.0f;
                 const float p1 = (s[nt][1] > -1.0e30f) ? (use_softcap ? expf(s[nt][1] - m_new) : exp2f(s[nt][1] - m_new)) : 0.0f;
-                rsum += p0 + p1;
+                rsum0 += p0 + p1;
                 const half2 h2 = __floats2half2_rn(p0, p1);
                 uint32_t pk;
                 memcpy(&pk, &h2, sizeof(pk));
                 p_reg[nt >> 1u][(nt & 1u) ? 2u : 0u] = pk;
             }
-            rsum += __shfl_xor_sync(0xFFFFFFFFu, rsum, 1);
-            rsum += __shfl_xor_sync(0xFFFFFFFFu, rsum, 2);
             m0 = m_new;
-            l0 = l0 * a0_scale + rsum;
         } else {
             p_reg[0][0] = 0u; p_reg[0][2] = 0u; p_reg[1][0] = 0u; p_reg[1][2] = 0u;
         }
+        // Warp-convergent shuffle (prevents Blackwell sm_120a deadlock when rows in a warp diverge!)
+        rsum0 += __shfl_xor_sync(0xFFFFFFFFu, rsum0, 1);
+        rsum0 += __shfl_xor_sync(0xFFFFFFFFu, rsum0, 2);
+        if (valid0) l0 = l0 * a0_scale + rsum0;
 
-        if (rmax1 > -1.0e30f) {
+        float rsum1 = 0.0f;
+        const bool valid1 = (rmax1 > -1.0e30f);
+        if (valid1) {
             const float m_new = fmaxf(m1, rmax1);
             a1_scale = (m1 > -1.0e30f) ? (use_softcap ? expf(m1 - m_new) : exp2f(m1 - m_new)) : 0.0f;
-            float rsum = 0.0f;
             #pragma unroll
             for (uint32_t nt = 0u; nt < 4u; ++nt) {
                 const float p0 = (s[nt][2] > -1.0e30f) ? (use_softcap ? expf(s[nt][2] - m_new) : exp2f(s[nt][2] - m_new)) : 0.0f;
                 const float p1 = (s[nt][3] > -1.0e30f) ? (use_softcap ? expf(s[nt][3] - m_new) : exp2f(s[nt][3] - m_new)) : 0.0f;
-                rsum += p0 + p1;
+                rsum1 += p0 + p1;
                 const half2 h2 = __floats2half2_rn(p0, p1);
                 uint32_t pk;
                 memcpy(&pk, &h2, sizeof(pk));
                 p_reg[nt >> 1u][(nt & 1u) ? 3u : 1u] = pk;
             }
-            rsum += __shfl_xor_sync(0xFFFFFFFFu, rsum, 1);
-            rsum += __shfl_xor_sync(0xFFFFFFFFu, rsum, 2);
             m1 = m_new;
-            l1 = l1 * a1_scale + rsum;
         } else {
             p_reg[0][1] = 0u; p_reg[0][3] = 0u; p_reg[1][1] = 0u; p_reg[1][3] = 0u;
         }
+        rsum1 += __shfl_xor_sync(0xFFFFFFFFu, rsum1, 1);
+        rsum1 += __shfl_xor_sync(0xFFFFFFFFu, rsum1, 2);
+        if (valid1) l1 = l1 * a1_scale + rsum1;
 
         #pragma unroll
         for (uint32_t nt = 0u; nt < kNTiles; ++nt) {
@@ -5105,67 +5108,78 @@ k_attention_prefill_fa2_i8_tc(const float* __restrict__ Q, const uint32_t* __res
         uint32_t p0_16[4] = {0u, 0u, 0u, 0u};
         uint32_t p1_16[4] = {0u, 0u, 0u, 0u};
 
-        if (rmax0 > -1.0e30f) {
-            const float m_new = fmaxf(m0, rmax0);
-            a0_scale = (m0 > -1.0e30f) ? (use_softcap ? expf(m0 - m_new) : exp2f(m0 - m_new)) : 0.0f;
+        {
             float rsum = 0.0f;
             float pv_max = 0.0f;
             float pv[4][2];
-            #pragma unroll
-            for (uint32_t nt = 0u; nt < 4u; ++nt) {
-                const uint32_t c0 = nt * 8u + (tig << 1u);
-                const float p0 = (sf[nt][0] > -1.0e30f) ? (use_softcap ? expf(sf[nt][0] - m_new) : exp2f(sf[nt][0] - m_new)) : 0.0f;
-                const float p1 = (sf[nt][1] > -1.0e30f) ? (use_softcap ? expf(sf[nt][1] - m_new) : exp2f(sf[nt][1] - m_new)) : 0.0f;
-                rsum += p0 + p1;
-                pv[nt][0] = p0 * s_vsc[c0];
-                pv[nt][1] = p1 * s_vsc[c0 + 1u];
-                pv_max = fmaxf(pv_max, fmaxf(pv[nt][0], pv[nt][1]));
+            const bool valid0 = (rmax0 > -1.0e30f);
+            if (valid0) {
+                const float m_new = fmaxf(m0, rmax0);
+                a0_scale = (m0 > -1.0e30f) ? (use_softcap ? expf(m0 - m_new) : exp2f(m0 - m_new)) : 0.0f;
+                #pragma unroll
+                for (uint32_t nt = 0u; nt < 4u; ++nt) {
+                    const uint32_t c0 = nt * 8u + (tig << 1u);
+                    const float p0 = (sf[nt][0] > -1.0e30f) ? (use_softcap ? expf(sf[nt][0] - m_new) : exp2f(sf[nt][0] - m_new)) : 0.0f;
+                    const float p1 = (sf[nt][1] > -1.0e30f) ? (use_softcap ? expf(sf[nt][1] - m_new) : exp2f(sf[nt][1] - m_new)) : 0.0f;
+                    rsum += p0 + p1;
+                    pv[nt][0] = p0 * s_vsc[c0];
+                    pv[nt][1] = p1 * s_vsc[c0 + 1u];
+                    pv_max = fmaxf(pv_max, fmaxf(pv[nt][0], pv[nt][1]));
+                }
+                m0 = m_new;
             }
+            // Warp-convergent shuffles (prevents Blackwell sm_120a deadlock when rows in a warp diverge!)
             rsum += __shfl_xor_sync(0xFFFFFFFFu, rsum, 1);
             rsum += __shfl_xor_sync(0xFFFFFFFFu, rsum, 2);
             pv_max = fmaxf(pv_max, __shfl_xor_sync(0xFFFFFFFFu, pv_max, 1));
             pv_max = fmaxf(pv_max, __shfl_xor_sync(0xFFFFFFFFu, pv_max, 2));
-            m0 = m_new;
-            l0 = l0 * a0_scale + rsum;
-            pv_sc0 = pv_max * (1.0f / 255.0f);
-            const float inv_pv = (pv_max > 0.0f) ? (255.0f / pv_max) : 0.0f;
-            #pragma unroll
-            for (uint32_t nt = 0u; nt < 4u; ++nt) {
-                const uint32_t q0u = static_cast<uint32_t>(min(255, max(0, __float2int_rn(pv[nt][0] * inv_pv))));
-                const uint32_t q1u = static_cast<uint32_t>(min(255, max(0, __float2int_rn(pv[nt][1] * inv_pv))));
-                p0_16[nt] = q0u | (q1u << 8u);
+            if (valid0) {
+                l0 = l0 * a0_scale + rsum;
+                pv_sc0 = pv_max * (1.0f / 255.0f);
+                const float inv_pv = (pv_max > 0.0f) ? (255.0f / pv_max) : 0.0f;
+                #pragma unroll
+                for (uint32_t nt = 0u; nt < 4u; ++nt) {
+                    const uint32_t q0u = static_cast<uint32_t>(min(255, max(0, __float2int_rn(pv[nt][0] * inv_pv))));
+                    const uint32_t q1u = static_cast<uint32_t>(min(255, max(0, __float2int_rn(pv[nt][1] * inv_pv))));
+                    p0_16[nt] = q0u | (q1u << 8u);
+                }
             }
         }
 
-        if (rmax1 > -1.0e30f) {
-            const float m_new = fmaxf(m1, rmax1);
-            a1_scale = (m1 > -1.0e30f) ? (use_softcap ? expf(m1 - m_new) : exp2f(m1 - m_new)) : 0.0f;
+        {
             float rsum = 0.0f;
             float pv_max = 0.0f;
             float pv[4][2];
-            #pragma unroll
-            for (uint32_t nt = 0u; nt < 4u; ++nt) {
-                const uint32_t c0 = nt * 8u + (tig << 1u);
-                const float p0 = (sf[nt][2] > -1.0e30f) ? (use_softcap ? expf(sf[nt][2] - m_new) : exp2f(sf[nt][2] - m_new)) : 0.0f;
-                const float p1 = (sf[nt][3] > -1.0e30f) ? (use_softcap ? expf(sf[nt][3] - m_new) : exp2f(sf[nt][3] - m_new)) : 0.0f;
-                rsum += p0 + p1;
-                pv[nt][0] = p0 * s_vsc[c0];
-                pv[nt][1] = p1 * s_vsc[c0 + 1u];
-                pv_max = fmaxf(pv_max, fmaxf(pv[nt][0], pv[nt][1]));
+            const bool valid1 = (rmax1 > -1.0e30f);
+            if (valid1) {
+                const float m_new = fmaxf(m1, rmax1);
+                a1_scale = (m1 > -1.0e30f) ? (use_softcap ? expf(m1 - m_new) : exp2f(m1 - m_new)) : 0.0f;
+                #pragma unroll
+                for (uint32_t nt = 0u; nt < 4u; ++nt) {
+                    const uint32_t c0 = nt * 8u + (tig << 1u);
+                    const float p0 = (sf[nt][2] > -1.0e30f) ? (use_softcap ? expf(sf[nt][2] - m_new) : exp2f(sf[nt][2] - m_new)) : 0.0f;
+                    const float p1 = (sf[nt][3] > -1.0e30f) ? (use_softcap ? expf(sf[nt][3] - m_new) : exp2f(sf[nt][3] - m_new)) : 0.0f;
+                    rsum += p0 + p1;
+                    pv[nt][0] = p0 * s_vsc[c0];
+                    pv[nt][1] = p1 * s_vsc[c0 + 1u];
+                    pv_max = fmaxf(pv_max, fmaxf(pv[nt][0], pv[nt][1]));
+                }
+                m1 = m_new;
             }
             rsum += __shfl_xor_sync(0xFFFFFFFFu, rsum, 1);
             rsum += __shfl_xor_sync(0xFFFFFFFFu, rsum, 2);
             pv_max = fmaxf(pv_max, __shfl_xor_sync(0xFFFFFFFFu, pv_max, 1));
             pv_max = fmaxf(pv_max, __shfl_xor_sync(0xFFFFFFFFu, pv_max, 2));
-            m1 = m_new;
-            l1 = l1 * a1_scale + rsum;
-            pv_sc1 = pv_max * (1.0f / 255.0f);
-            const float inv_pv = (pv_max > 0.0f) ? (255.0f / pv_max) : 0.0f;
-            #pragma unroll
-            for (uint32_t nt = 0u; nt < 4u; ++nt) {
-                const uint32_t q0u = static_cast<uint32_t>(min(255, max(0, __float2int_rn(pv[nt][0] * inv_pv))));
-                const uint32_t q1u = static_cast<uint32_t>(min(255, max(0, __float2int_rn(pv[nt][1] * inv_pv))));
-                p1_16[nt] = q0u | (q1u << 8u);
+            if (valid1) {
+                l1 = l1 * a1_scale + rsum;
+                pv_sc1 = pv_max * (1.0f / 255.0f);
+                const float inv_pv = (pv_max > 0.0f) ? (255.0f / pv_max) : 0.0f;
+                #pragma unroll
+                for (uint32_t nt = 0u; nt < 4u; ++nt) {
+                    const uint32_t q0u = static_cast<uint32_t>(min(255, max(0, __float2int_rn(pv[nt][0] * inv_pv))));
+                    const uint32_t q1u = static_cast<uint32_t>(min(255, max(0, __float2int_rn(pv[nt][1] * inv_pv))));
+                    p1_16[nt] = q0u | (q1u << 8u);
+                }
             }
         }
 

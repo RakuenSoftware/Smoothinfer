@@ -1368,15 +1368,172 @@ float vec_dot_f16_avx2(const float* a, const void* b_row, uint32_t k) noexcept {
 __attribute__((target("avx2,fma,f16c")))
 float vec_dot_bf16_avx2(const float* a, const void* b_row, uint32_t k) noexcept {
     const auto* bp = static_cast<const uint16_t*>(b_row);
-    __m256 acc = _mm256_setzero_ps();
+    __m256 acc0 = _mm256_setzero_ps(), acc1 = _mm256_setzero_ps();
     uint32_t i = 0;
+    for (; i + 16 <= k; i += 16) {
+        const __m256 bv0 = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(bp + i))), 16));
+        const __m256 bv1 = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(bp + i + 8))), 16));
+        acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i),     bv0, acc0);
+        acc1 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i + 8), bv1, acc1);
+    }
+    acc0 = _mm256_add_ps(acc0, acc1);
     for (; i + 8 <= k; i += 8) {
         const __m256 bv = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(bp + i))), 16));
-        acc = _mm256_fmadd_ps(_mm256_loadu_ps(a + i), bv, acc);
+        acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i), bv, acc0);
     }
-    float res = hsum256_q(acc);
+    float res = hsum256_q(acc0);
     for (; i < k; ++i) res += a[i] * bf16_to_f32(bp[i]);
     return res;
+}
+
+__attribute__((target("avx2,fma,f16c")))
+static void vec_dot_bf16_f32_x4_avx2(const float* a,
+                                     const void* r0, const void* r1,
+                                     const void* r2, const void* r3,
+                                     uint32_t k, float out[4]) noexcept {
+    const auto* b0 = static_cast<const uint16_t*>(r0);
+    const auto* b1 = static_cast<const uint16_t*>(r1);
+    const auto* b2 = static_cast<const uint16_t*>(r2);
+    const auto* b3 = static_cast<const uint16_t*>(r3);
+    __m256 acc0a = _mm256_setzero_ps(), acc0b = _mm256_setzero_ps();
+    __m256 acc1a = _mm256_setzero_ps(), acc1b = _mm256_setzero_ps();
+    __m256 acc2a = _mm256_setzero_ps(), acc2b = _mm256_setzero_ps();
+    __m256 acc3a = _mm256_setzero_ps(), acc3b = _mm256_setzero_ps();
+    uint32_t i = 0;
+    for (; i + 16 <= k; i += 16) {
+        const __m256 av0 = _mm256_loadu_ps(a + i);
+        const __m256 av1 = _mm256_loadu_ps(a + i + 8);
+        acc0a = _mm256_fmadd_ps(av0, _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(b0 + i))), 16)), acc0a);
+        acc1a = _mm256_fmadd_ps(av0, _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(b1 + i))), 16)), acc1a);
+        acc2a = _mm256_fmadd_ps(av0, _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(b2 + i))), 16)), acc2a);
+        acc3a = _mm256_fmadd_ps(av0, _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(b3 + i))), 16)), acc3a);
+        acc0b = _mm256_fmadd_ps(av1, _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(b0 + i + 8))), 16)), acc0b);
+        acc1b = _mm256_fmadd_ps(av1, _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(b1 + i + 8))), 16)), acc1b);
+        acc2b = _mm256_fmadd_ps(av1, _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(b2 + i + 8))), 16)), acc2b);
+        acc3b = _mm256_fmadd_ps(av1, _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(b3 + i + 8))), 16)), acc3b);
+    }
+    acc0a = _mm256_add_ps(acc0a, acc0b);
+    acc1a = _mm256_add_ps(acc1a, acc1b);
+    acc2a = _mm256_add_ps(acc2a, acc2b);
+    acc3a = _mm256_add_ps(acc3a, acc3b);
+    for (; i + 8 <= k; i += 8) {
+        const __m256 av = _mm256_loadu_ps(a + i);
+        acc0a = _mm256_fmadd_ps(av, _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(b0 + i))), 16)), acc0a);
+        acc1a = _mm256_fmadd_ps(av, _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(b1 + i))), 16)), acc1a);
+        acc2a = _mm256_fmadd_ps(av, _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(b2 + i))), 16)), acc2a);
+        acc3a = _mm256_fmadd_ps(av, _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(b3 + i))), 16)), acc3a);
+    }
+    float s0 = hsum256_q(acc0a), s1 = hsum256_q(acc1a), s2 = hsum256_q(acc2a), s3 = hsum256_q(acc3a);
+    for (; i < k; ++i) {
+        const float av = a[i];
+        s0 += av * bf16_to_f32(b0[i]); s1 += av * bf16_to_f32(b1[i]);
+        s2 += av * bf16_to_f32(b2[i]); s3 += av * bf16_to_f32(b3[i]);
+    }
+    out[0] = s0; out[1] = s1; out[2] = s2; out[3] = s3;
+}
+
+__attribute__((target("avx2,fma,f16c")))
+static void vec_dot_f16_f32_x4_avx2(const float* a,
+                                    const void* r0, const void* r1,
+                                    const void* r2, const void* r3,
+                                    uint32_t k, float out[4]) noexcept {
+    const auto* b0 = static_cast<const uint16_t*>(r0);
+    const auto* b1 = static_cast<const uint16_t*>(r1);
+    const auto* b2 = static_cast<const uint16_t*>(r2);
+    const auto* b3 = static_cast<const uint16_t*>(r3);
+    __m256 acc0a = _mm256_setzero_ps(), acc0b = _mm256_setzero_ps();
+    __m256 acc1a = _mm256_setzero_ps(), acc1b = _mm256_setzero_ps();
+    __m256 acc2a = _mm256_setzero_ps(), acc2b = _mm256_setzero_ps();
+    __m256 acc3a = _mm256_setzero_ps(), acc3b = _mm256_setzero_ps();
+    uint32_t i = 0;
+    for (; i + 16 <= k; i += 16) {
+        const __m256 av0 = _mm256_loadu_ps(a + i);
+        const __m256 av1 = _mm256_loadu_ps(a + i + 8);
+        acc0a = _mm256_fmadd_ps(av0, _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(b0 + i))), acc0a);
+        acc1a = _mm256_fmadd_ps(av0, _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(b1 + i))), acc1a);
+        acc2a = _mm256_fmadd_ps(av0, _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(b2 + i))), acc2a);
+        acc3a = _mm256_fmadd_ps(av0, _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(b3 + i))), acc3a);
+        acc0b = _mm256_fmadd_ps(av1, _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(b0 + i + 8))), acc0b);
+        acc1b = _mm256_fmadd_ps(av1, _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(b1 + i + 8))), acc1b);
+        acc2b = _mm256_fmadd_ps(av1, _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(b2 + i + 8))), acc2b);
+        acc3b = _mm256_fmadd_ps(av1, _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(b3 + i + 8))), acc3b);
+    }
+    acc0a = _mm256_add_ps(acc0a, acc0b);
+    acc1a = _mm256_add_ps(acc1a, acc1b);
+    acc2a = _mm256_add_ps(acc2a, acc2b);
+    acc3a = _mm256_add_ps(acc3a, acc3b);
+    for (; i + 8 <= k; i += 8) {
+        const __m256 av = _mm256_loadu_ps(a + i);
+        acc0a = _mm256_fmadd_ps(av, _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(b0 + i))), acc0a);
+        acc1a = _mm256_fmadd_ps(av, _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(b1 + i))), acc1a);
+        acc2a = _mm256_fmadd_ps(av, _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(b2 + i))), acc2a);
+        acc3a = _mm256_fmadd_ps(av, _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(b3 + i))), acc3a);
+    }
+    float s0 = hsum256_q(acc0a), s1 = hsum256_q(acc1a), s2 = hsum256_q(acc2a), s3 = hsum256_q(acc3a);
+    for (; i < k; ++i) {
+        const float av = a[i];
+        s0 += av * f16_to_f32(b0[i]); s1 += av * f16_to_f32(b1[i]);
+        s2 += av * f16_to_f32(b2[i]); s3 += av * f16_to_f32(b3[i]);
+    }
+    out[0] = s0; out[1] = s1; out[2] = s2; out[3] = s3;
+}
+
+__attribute__((target("avx512f,fma,f16c")))
+static void vec_dot_bf16_f32_x4_avx512(const float* a,
+                                       const void* r0, const void* r1,
+                                       const void* r2, const void* r3,
+                                       uint32_t k, float out[4]) noexcept {
+    const auto* b0 = static_cast<const uint16_t*>(r0);
+    const auto* b1 = static_cast<const uint16_t*>(r1);
+    const auto* b2 = static_cast<const uint16_t*>(r2);
+    const auto* b3 = static_cast<const uint16_t*>(r3);
+    __m512 acc0 = _mm512_setzero_ps(), acc1 = _mm512_setzero_ps();
+    __m512 acc2 = _mm512_setzero_ps(), acc3 = _mm512_setzero_ps();
+    uint32_t i = 0;
+    for (; i + 16 <= k; i += 16) {
+        const __m512 av = _mm512_loadu_ps(a + i);
+        acc0 = _mm512_fmadd_ps(av, _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(b0 + i))), 16)), acc0);
+        acc1 = _mm512_fmadd_ps(av, _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(b1 + i))), 16)), acc1);
+        acc2 = _mm512_fmadd_ps(av, _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(b2 + i))), 16)), acc2);
+        acc3 = _mm512_fmadd_ps(av, _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(b3 + i))), 16)), acc3);
+    }
+    float s0 = _mm512_reduce_add_ps(acc0), s1 = _mm512_reduce_add_ps(acc1);
+    float s2 = _mm512_reduce_add_ps(acc2), s3 = _mm512_reduce_add_ps(acc3);
+    for (; i < k; ++i) {
+        const float av = a[i];
+        s0 += av * bf16_to_f32(b0[i]); s1 += av * bf16_to_f32(b1[i]);
+        s2 += av * bf16_to_f32(b2[i]); s3 += av * bf16_to_f32(b3[i]);
+    }
+    out[0] = s0; out[1] = s1; out[2] = s2; out[3] = s3;
+}
+
+__attribute__((target("avx512f,fma,f16c")))
+static void vec_dot_f16_f32_x4_avx512(const float* a,
+                                      const void* r0, const void* r1,
+                                      const void* r2, const void* r3,
+                                      uint32_t k, float out[4]) noexcept {
+    const auto* b0 = static_cast<const uint16_t*>(r0);
+    const auto* b1 = static_cast<const uint16_t*>(r1);
+    const auto* b2 = static_cast<const uint16_t*>(r2);
+    const auto* b3 = static_cast<const uint16_t*>(r3);
+    __m512 acc0 = _mm512_setzero_ps(), acc1 = _mm512_setzero_ps();
+    __m512 acc2 = _mm512_setzero_ps(), acc3 = _mm512_setzero_ps();
+    uint32_t i = 0;
+    for (; i + 16 <= k; i += 16) {
+        const __m512 av = _mm512_loadu_ps(a + i);
+        acc0 = _mm512_fmadd_ps(av, _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(b0 + i))), acc0);
+        acc1 = _mm512_fmadd_ps(av, _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(b1 + i))), acc1);
+        acc2 = _mm512_fmadd_ps(av, _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(b2 + i))), acc2);
+        acc3 = _mm512_fmadd_ps(av, _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(b3 + i))), acc3);
+    }
+    float s0 = _mm512_reduce_add_ps(acc0), s1 = _mm512_reduce_add_ps(acc1);
+    float s2 = _mm512_reduce_add_ps(acc2), s3 = _mm512_reduce_add_ps(acc3);
+    for (; i < k; ++i) {
+        const float av = a[i];
+        s0 += av * f16_to_f32(b0[i]); s1 += av * f16_to_f32(b1[i]);
+        s2 += av * f16_to_f32(b2[i]); s3 += av * f16_to_f32(b3[i]);
+    }
+    out[0] = s0; out[1] = s1; out[2] = s2; out[3] = s3;
 }
 
 static const std::array<float, 128>& fp8_e4m3_pos_half_lut() noexcept {
@@ -2003,6 +2160,46 @@ void vec_dot_mxfp4_q8_1_x4_avx2(const BlockQ8_1* a,
 #endif
 
 } // namespace
+
+void vec_dot_bf16_f32_x4(const float* a,
+                         const void* row0, const void* row1,
+                         const void* row2, const void* row3,
+                         uint32_t k, float out[4]) noexcept {
+#if defined(__x86_64__) || defined(_M_X64)
+    static const int mode = []() -> int {
+        __builtin_cpu_init();
+        if (__builtin_cpu_supports("avx512f") && __builtin_cpu_supports("fma") && __builtin_cpu_supports("f16c")) return 2;
+        if (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma") && __builtin_cpu_supports("f16c")) return 1;
+        return 0;
+    }();
+    if (mode == 2) { vec_dot_bf16_f32_x4_avx512(a, row0, row1, row2, row3, k, out); return; }
+    if (mode == 1) { vec_dot_bf16_f32_x4_avx2(a, row0, row1, row2, row3, k, out); return; }
+#endif
+    out[0] = vec_dot_quant_f32(DType::BF16, a, row0, k);
+    out[1] = vec_dot_quant_f32(DType::BF16, a, row1, k);
+    out[2] = vec_dot_quant_f32(DType::BF16, a, row2, k);
+    out[3] = vec_dot_quant_f32(DType::BF16, a, row3, k);
+}
+
+void vec_dot_f16_f32_x4(const float* a,
+                        const void* row0, const void* row1,
+                        const void* row2, const void* row3,
+                        uint32_t k, float out[4]) noexcept {
+#if defined(__x86_64__) || defined(_M_X64)
+    static const int mode = []() -> int {
+        __builtin_cpu_init();
+        if (__builtin_cpu_supports("avx512f") && __builtin_cpu_supports("fma") && __builtin_cpu_supports("f16c")) return 2;
+        if (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma") && __builtin_cpu_supports("f16c")) return 1;
+        return 0;
+    }();
+    if (mode == 2) { vec_dot_f16_f32_x4_avx512(a, row0, row1, row2, row3, k, out); return; }
+    if (mode == 1) { vec_dot_f16_f32_x4_avx2(a, row0, row1, row2, row3, k, out); return; }
+#endif
+    out[0] = vec_dot_quant_f32(DType::F16, a, row0, k);
+    out[1] = vec_dot_quant_f32(DType::F16, a, row1, k);
+    out[2] = vec_dot_quant_f32(DType::F16, a, row2, k);
+    out[3] = vec_dot_quant_f32(DType::F16, a, row3, k);
+}
 
 float vec_dot_quant_f32(DType b_dt, const float* a, const void* b_row, uint32_t k) noexcept {
 #if SI_QUANT_X86_64 && (defined(__GNUC__) || defined(__clang__))

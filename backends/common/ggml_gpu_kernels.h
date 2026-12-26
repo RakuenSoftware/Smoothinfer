@@ -5540,6 +5540,37 @@ k_f32_to_f16(const float* __restrict__ src, half* __restrict__ dst, std::size_t 
 }
 
 __global__ void __launch_bounds__(256)
+k_f32_to_bf16(const float* __restrict__ src, uint16_t* __restrict__ dst, std::size_t n_elems) {
+    const std::size_t idx = (static_cast<std::size_t>(blockIdx.x) * 256u + threadIdx.x) * 4u;
+    auto f32_to_bf16_rne = [](float f) -> uint16_t {
+        uint32_t u = __float_as_uint(f);
+        if ((u & 0x7F800000u) == 0x7F800000u && (u & 0x007FFFFFu) != 0u) {
+            return static_cast<uint16_t>((u >> 16u) | 0x0040u);
+        }
+        u += 0x7FFFu + ((u >> 16u) & 1u);
+        return static_cast<uint16_t>(u >> 16u);
+    };
+    if (idx + 3u < n_elems) {
+        const float4 v = *reinterpret_cast<const float4*>(src + idx);
+#if defined(__CUDACC__) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+        const __nv_bfloat162 b01 = __floats2bfloat162_rn(v.x, v.y);
+        const __nv_bfloat162 b23 = __floats2bfloat162_rn(v.z, v.w);
+        *reinterpret_cast<uint32_t*>(dst + idx + 0u) = *reinterpret_cast<const uint32_t*>(&b01);
+        *reinterpret_cast<uint32_t*>(dst + idx + 2u) = *reinterpret_cast<const uint32_t*>(&b23);
+#else
+        const uint32_t p01 = static_cast<uint32_t>(f32_to_bf16_rne(v.x)) | (static_cast<uint32_t>(f32_to_bf16_rne(v.y)) << 16u);
+        const uint32_t p23 = static_cast<uint32_t>(f32_to_bf16_rne(v.z)) | (static_cast<uint32_t>(f32_to_bf16_rne(v.w)) << 16u);
+        *reinterpret_cast<uint32_t*>(dst + idx + 0u) = p01;
+        *reinterpret_cast<uint32_t*>(dst + idx + 2u) = p23;
+#endif
+    } else {
+        for (std::size_t i = idx; i < n_elems && i < idx + 4u; ++i) {
+            dst[i] = f32_to_bf16_rne(src[i]);
+        }
+    }
+}
+
+__global__ void __launch_bounds__(256)
 k_dequant_bf16_to_f16(const uint16_t* __restrict__ src, half* __restrict__ dst, std::size_t n_elems) {
     const std::size_t idx = (static_cast<std::size_t>(blockIdx.x) * 256u + threadIdx.x) * 2u;
     if (idx + 1u < n_elems) {
@@ -6299,6 +6330,29 @@ k_dequant_block_nvfp4_to_nvfp4(const uint8_t* __restrict__ src, uint8_t* __restr
             wv[j * 2u + 1u] = si_nvfp4_e2m1_x2_f32(packed >> 4u)   * sc;
         }
         nvfp4_quantize_16(wv, dst_fp4 + fp4_off + s * 8u, dst_sf, row, blk0 + s, k_sf_pad);
+    }
+}
+
+inline bool can_dequant_to_nvfp4(DType dt) noexcept {
+    if (dt == DType::NVFP4_SPLIT || dt == DType::NVFP4) return true;
+    const int rad_ty = dtype_to_rad_ggml(dt);
+    switch (rad_ty) {
+        case RAD_GG_Q4_0:
+        case RAD_GG_Q4_1:
+        case RAD_GG_Q5_0:
+        case RAD_GG_Q5_1:
+        case RAD_GG_Q8_0:
+        case RAD_GG_IQ4_NL:
+        case RAD_GG_Q2_K:
+        case RAD_GG_Q3_K:
+        case RAD_GG_Q4_K:
+        case RAD_GG_Q5_K:
+        case RAD_GG_Q6_K:
+        case RAD_GG_IQ4_XS:
+        case RAD_GG_IQ3_XXS:
+            return true;
+        default:
+            return false;
     }
 }
 

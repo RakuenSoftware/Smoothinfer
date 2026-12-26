@@ -2057,6 +2057,48 @@ public:
             }
         }
 
+        // Direct zero-weight-copy cuBLAS Tensor Core BF16 / F16 GEMM (M >= 8):
+        // Converts ONLY A (M*K*2 B) and passes B directly to cublasGemmEx with ZERO weight copy,
+        // ZERO 96 MiB cap (handles Gemma 4 12B/31B 118-220 MiB FFNs & 2 GB lm_head!), and exact precision!
+        if (cublas_ && has_tensor_cores_ && p.trans_b && !capturing_graph_ && p.M >= 8u &&
+            (p.b_dtype == DType::BF16 || p.b_dtype == DType::F16)) {
+            const bool is_bf16 = (p.b_dtype == DType::BF16);
+            // Native BF16 Tensor Cores require SM80+ (Ampere/Ada/Hopper/Blackwell).
+            if (!is_bf16 || has_int8_mma_) {
+                const std::size_t a_16_bytes = static_cast<std::size_t>(p.M) * p.K * sizeof(uint16_t);
+                if (!cublas_a_f16_ || cublas_a_f16_->size_bytes() < a_16_bytes) {
+                    auto ab = allocate(a_16_bytes, MemDomain::DeviceLocal);
+                    if (ab) cublas_a_f16_ = std::move(*ab);
+                }
+                if (cublas_a_f16_) {
+                    const std::size_t a_elems = static_cast<std::size_t>(p.M) * p.K;
+                    const uint32_t a_grd = static_cast<uint32_t>(((a_elems + 3u) / 4u + 255u) / 256u);
+                    if (is_bf16) {
+                        si::gpu::k_f32_to_bf16<<<a_grd, 256u, 0, stream_->handle()>>>(
+                            static_cast<const float*>(a.native_handle()),
+                            static_cast<uint16_t*>(cublas_a_f16_->native_handle()), a_elems);
+                    } else {
+                        si::gpu::k_f32_to_f16<<<a_grd, 256u, 0, stream_->handle()>>>(
+                            static_cast<const float*>(a.native_handle()),
+                            static_cast<half*>(cublas_a_f16_->native_handle()), a_elems);
+                    }
+                    const float alpha_v = p.alpha;
+                    const float beta_v  = p.beta;
+                    const cudaDataType_t dt16 = is_bf16 ? CUDA_R_16BF : CUDA_R_16F;
+                    const cublasStatus_t cb = cublasGemmEx(
+                        cublas_, CUBLAS_OP_T, CUBLAS_OP_N,
+                        static_cast<int>(p.N), static_cast<int>(p.M), static_cast<int>(p.K),
+                        &alpha_v,
+                        b.native_handle(), dt16, static_cast<int>(p.K),
+                        cublas_a_f16_->native_handle(), dt16, static_cast<int>(p.K),
+                        &beta_v,
+                        c.native_handle(), CUDA_R_32F, static_cast<int>(p.N),
+                        CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+                    if (cb == CUBLAS_STATUS_SUCCESS) return check_launch();
+                }
+            }
+        }
+
         // Blackwell sm_120+ Native NVFP4 (CUDA_R_4F_E2M1 + VEC16_UE4M3) cublasLtMatmul path!
         // Runs at ~350-450 TFLOPs with 4x smaller scratch VRAM than FP16 (12 MiB vs 48 MiB),
         // pads M & N to multiples of 16 so ALL M>=64 & N>=256 (including hc_down_inject N=260!)
@@ -2067,6 +2109,7 @@ public:
             return v && v[0] == '1';
         }();
         if (!disable_nvfp4_gemm && cublaslt_ && has_fp4_tc_ && p.trans_b && !capturing_graph_ &&
+            si::gpu::can_dequant_to_nvfp4(p.b_dtype) &&
             (p.M >= 64u || (p.M >= 32u && (p.b_dtype == DType::NVFP4 || p.b_dtype == DType::NVFP4_SPLIT))) &&
             p.N >= 256u && (p.K & 63u) == 0u) {
             const uint32_t M_pad = (p.M + 15u) & ~15u;

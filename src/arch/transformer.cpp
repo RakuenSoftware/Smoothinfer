@@ -409,26 +409,27 @@ Status TransformerModel::run_linear(Device& gpu_dev, Device* npu_dev, uint32_t n
         w.buf && w.buf->host_ptr() && a.host_ptr() && c.host_ptr()) {
         Device& gdev = *dense_prefill_gpu_;
         Stream& gs = gdev.default_stream();
+        DeviceScratch& gsc = scratch_for(gdev);
         const std::size_t a_bytes = static_cast<std::size_t>(M) * K * sizeof(float);
         const std::size_t c_bytes = static_cast<std::size_t>(M) * N * sizeof(float);
         const std::size_t w_bytes = w.buf->size_bytes();
         std::size_t need_new = 0u;
-        if (!dense_stream_a_ || dense_stream_a_->size_bytes() < a_bytes) need_new += a_bytes;
-        if (!dense_stream_c_ || dense_stream_c_->size_bytes() < c_bytes) need_new += c_bytes;
+        if (!gsc.norm || gsc.norm->size_bytes() < a_bytes) need_new += a_bytes;
+        if (!gsc.q    || gsc.q->size_bytes()    < c_bytes) need_new += c_bytes;
         if (!dense_stream_stage_[0] || dense_stream_stage_[0]->size_bytes() < w_bytes) need_new += w_bytes;
         const uint64_t free_vram = (need_new > 0u) ? gdev.query_free_mem_bytes() : (1ull << 40);
-        constexpr uint64_t kHeadroom = 192ull << 20;
+        constexpr uint64_t kHeadroom = 128ull << 20;
         if (free_vram >= need_new + kHeadroom) {
             bool alloc_ok = true;
-            if (!dense_stream_a_ || dense_stream_a_->size_bytes() < a_bytes) {
-                dense_stream_a_.reset();
+            if (!gsc.norm || gsc.norm->size_bytes() < a_bytes) {
+                gsc.norm.reset();
                 auto b_or = gdev.allocate(a_bytes, MemDomain::DeviceLocal);
-                if (b_or) dense_stream_a_ = std::move(*b_or); else alloc_ok = false;
+                if (b_or) gsc.norm = std::move(*b_or); else alloc_ok = false;
             }
-            if (alloc_ok && (!dense_stream_c_ || dense_stream_c_->size_bytes() < c_bytes)) {
-                dense_stream_c_.reset();
+            if (alloc_ok && (!gsc.q || gsc.q->size_bytes() < c_bytes)) {
+                gsc.q.reset();
                 auto b_or = gdev.allocate(c_bytes, MemDomain::DeviceLocal);
-                if (b_or) dense_stream_c_ = std::move(*b_or); else alloc_ok = false;
+                if (b_or) gsc.q = std::move(*b_or); else alloc_ok = false;
             }
             if (alloc_ok && (!dense_stream_stage_[0] || dense_stream_stage_[0]->size_bytes() < w_bytes)) {
                 dense_stream_stage_[0].reset();
@@ -437,15 +438,15 @@ Status TransformerModel::run_linear(Device& gpu_dev, Device* npu_dev, uint32_t n
             }
             if (alloc_ok) {
                 const bool pinned = pin_dense_host_once(gdev, w.buf->host_ptr(), w_bytes);
-                if (!(st = gdev.copy_to_device_async(gs, *dense_stream_a_, 0u, a.host_ptr(), a_bytes))) return st;
+                if (!(st = gdev.copy_to_device_async(gs, *gsc.norm, 0u, a.host_ptr(), a_bytes))) return st;
                 if (!(st = gdev.copy_to_device_bg_async(*dense_stream_stage_[0], 0u, w.buf->host_ptr(), w_bytes, 0u, pinned))) return st;
                 if (!(st = gdev.wait_bg_copy_on_stream(gs, 0u))) return st;
                 const float ud = query_dense_nvfp4_uniform_d(w);
-                st = gdev.op_gemm(gs, *dense_stream_a_, *dense_stream_stage_[0], *dense_stream_c_,
+                st = gdev.op_gemm(gs, *gsc.norm, *dense_stream_stage_[0], *gsc.q,
                                   {.M = M, .N = N, .K = K, .trans_b = true,
                                    .alpha = w.tensor_scale, .b_dtype = w.dtype, .nvfp4_uniform_d = ud});
                 if (st) {
-                    if (!(st = gdev.copy_from_device(c.host_ptr(), *dense_stream_c_, 0u, c_bytes))) return st;
+                    if (!(st = gdev.copy_from_device(c.host_ptr(), *gsc.q, 0u, c_bytes))) return st;
                     // Run optional LoRA delta on host/gpu_dev if attached
                     if (active_lora_ && !w.lora_target.empty()) {
                         auto dp_or = active_lora_->get_for_device(gpu_dev, w.lora_target);
@@ -851,12 +852,15 @@ StatusOr<std::unique_ptr<TransformerModel>> TransformerModel::load(
             advise_dontneed(head_wt->data, head_wt->nbytes);
         }
     } else if (cfg.tie_word_embeddings) {
-        if (plan.lm_head_device == plan.embed_device) {
+        if (plan.lm_head_device == plan.embed_device && model->token_embd_.buf) {
             model->lm_head_ = model->token_embd_;
         } else {
             auto h_or = upload_tensor(*plan.lm_head_device, *emb_wt, false);
             if (!h_or) return h_or.status();
             model->lm_head_ = std::move(*h_or);
+            if (plan.lm_head_device->info().kind != DeviceKind::Cpu) {
+                advise_dontneed(emb_wt->data, emb_wt->nbytes);
+            }
         }
     } else {
         return Status::not_found("Missing lm_head/output weight and tie_word_embeddings=false");
@@ -6149,41 +6153,44 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
                        dtype_supports_dense_gpu_stream(lw.ffn_gate.dtype) &&
                        dtype_supports_dense_gpu_stream(lw.ffn_up.dtype) &&
                        dtype_supports_dense_gpu_stream(lw.ffn_down.dtype)) {
-                // Double-buffered pinned-RAM PCIe -> GPU Tensor Core FFN streaming (0 intermediate gate/up/act PCIe copies!).
+                // Double-buffered pinned-RAM PCIe -> GPU Tensor Core FFN streaming (reuses gsc scratch -> 0 duplicate VRAM!).
                 Device& gdev = *dense_prefill_gpu_;
                 Stream& gs = gdev.default_stream();
+                DeviceScratch& gsc = scratch_for(gdev);
                 const std::size_t g_b = lw.ffn_gate.buf->size_bytes();
                 const std::size_t u_b = lw.ffn_up.buf->size_bytes();
                 const std::size_t d_b = lw.ffn_down.buf->size_bytes();
                 const std::size_t max_w_b = std::max({g_b, u_b, d_b});
-                std::size_t need_new = 0u;
-                if (!dense_stream_a_ || dense_stream_a_->size_bytes() < h_bytes) need_new += h_bytes;
-                if (!dense_stream_c_ || dense_stream_c_->size_bytes() < h_bytes) need_new += h_bytes;
-                if (!dense_ffn_gate_ || dense_ffn_gate_->size_bytes() < ff_bytes) need_new += ff_bytes;
-                if (!dense_ffn_up_   || dense_ffn_up_->size_bytes() < ff_bytes) need_new += ff_bytes;
-                if (!dense_ffn_act_  || dense_ffn_act_->size_bytes() < ff_bytes) need_new += ff_bytes;
-                if (!dense_stream_stage_[0] || dense_stream_stage_[0]->size_bytes() < max_w_b) need_new += max_w_b;
-                if (!dense_stream_stage_[1] || dense_stream_stage_[1]->size_bytes() < max_w_b) need_new += max_w_b;
-                const uint64_t free_vram = (need_new > 0u) ? gdev.query_free_mem_bytes() : (1ull << 40);
-                constexpr uint64_t kHeadroom = 192ull << 20;
+                std::size_t need_base = 0u;
+                if (!gsc.norm     || gsc.norm->size_bytes() < h_bytes) need_base += h_bytes;
+                if (!gsc.proj_out || gsc.proj_out->size_bytes() < h_bytes) need_base += h_bytes;
+                if (!gsc.gate     || gsc.gate->size_bytes() < ff_bytes) need_base += ff_bytes;
+                if (!gsc.up       || gsc.up->size_bytes() < ff_bytes) need_base += ff_bytes;
+                if (!gsc.act      || gsc.act->size_bytes() < ff_bytes) need_base += ff_bytes;
+                if (!dense_stream_stage_[0] || dense_stream_stage_[0]->size_bytes() < max_w_b) need_base += max_w_b;
+                const std::size_t need_db = (!dense_stream_stage_[1] || dense_stream_stage_[1]->size_bytes() < max_w_b) ? max_w_b : 0u;
+                const uint64_t free_vram = (need_base + need_db > 0u) ? gdev.query_free_mem_bytes() : (1ull << 40);
+                constexpr uint64_t kHeadroom = 128ull << 20;
+                const bool can_db = (free_vram >= need_base + need_db + kHeadroom);
+                const bool can_sb = !can_db && (free_vram >= need_base + kHeadroom);
                 bool gpu_ffn_done = false;
-                if (free_vram >= need_new + kHeadroom) {
-                    auto ensure_g = [&](BufferPtr& slot, std::size_t bytes) -> bool {
-                        if (slot && slot->size_bytes() >= bytes) return true;
-                        slot.reset();
-                        auto b_or = gdev.allocate(bytes, MemDomain::DeviceLocal);
-                        if (!b_or) return false;
-                        slot = std::move(*b_or);
-                        return true;
-                    };
-                    if (ensure_g(dense_stream_a_, h_bytes) && ensure_g(dense_stream_c_, h_bytes) &&
-                        ensure_g(dense_ffn_gate_, ff_bytes) && ensure_g(dense_ffn_up_, ff_bytes) &&
-                        ensure_g(dense_ffn_act_, ff_bytes) &&
+                auto ensure_g = [&](BufferPtr& slot, std::size_t bytes) -> bool {
+                    if (slot && slot->size_bytes() >= bytes) return true;
+                    slot.reset();
+                    auto b_or = gdev.allocate(bytes, MemDomain::DeviceLocal);
+                    if (!b_or) return false;
+                    slot = std::move(*b_or);
+                    return true;
+                };
+                if (can_db) {
+                    if (ensure_g(gsc.norm, h_bytes) && ensure_g(gsc.proj_out, h_bytes) &&
+                        ensure_g(gsc.gate, ff_bytes) && ensure_g(gsc.up, ff_bytes) &&
+                        ensure_g(gsc.act, ff_bytes) &&
                         ensure_g(dense_stream_stage_[0], max_w_b) && ensure_g(dense_stream_stage_[1], max_w_b)) {
                         const bool pg = pin_dense_host_once(gdev, lw.ffn_gate.buf->host_ptr(), g_b);
                         const bool pu = pin_dense_host_once(gdev, lw.ffn_up.buf->host_ptr(), u_b);
                         const bool pd = pin_dense_host_once(gdev, lw.ffn_down.buf->host_ptr(), d_b);
-                        if (!(st = gdev.copy_to_device_async(gs, *dense_stream_a_, 0u, ffn_norm_out->host_ptr(), h_bytes))) return st;
+                        if (!(st = gdev.copy_to_device_async(gs, *gsc.norm, 0u, ffn_norm_out->host_ptr(), h_bytes))) return st;
                         if (!(st = gdev.copy_to_device_bg_async(*dense_stream_stage_[0], 0u, lw.ffn_gate.buf->host_ptr(), g_b, 0u, pg))) return st;
                         if (!(st = gdev.copy_to_device_bg_async(*dense_stream_stage_[1], 0u, lw.ffn_up.buf->host_ptr(), u_b, 1u, pu))) return st;
 
@@ -6191,7 +6198,7 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
                         const float ud_u = query_dense_nvfp4_uniform_d(lw.ffn_up);
                         const float ud_d = query_dense_nvfp4_uniform_d(lw.ffn_down);
                         if (!(st = gdev.wait_bg_copy_on_stream(gs, 0u))) return st;
-                        if (!(st = gdev.op_gemm(gs, *dense_stream_a_, *dense_stream_stage_[0], *dense_ffn_gate_,
+                        if (!(st = gdev.op_gemm(gs, *gsc.norm, *dense_stream_stage_[0], *gsc.gate,
                                                 {.M = seq_q, .N = FF, .K = H, .trans_b = true,
                                                  .alpha = lw.ffn_gate.tensor_scale, .b_dtype = lw.ffn_gate.dtype, .nvfp4_uniform_d = ud_g}))) return st;
                         if (!(st = gdev.record_compute_event(gs, 0u))) return st;
@@ -6199,17 +6206,52 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
                         if (!(st = gdev.copy_to_device_bg_async(*dense_stream_stage_[0], 0u, lw.ffn_down.buf->host_ptr(), d_b, 0u, pd))) return st;
 
                         if (!(st = gdev.wait_bg_copy_on_stream(gs, 1u))) return st;
-                        if (!(st = gdev.op_gemm(gs, *dense_stream_a_, *dense_stream_stage_[1], *dense_ffn_up_,
+                        if (!(st = gdev.op_gemm(gs, *gsc.norm, *dense_stream_stage_[1], *gsc.up,
                                                 {.M = seq_q, .N = FF, .K = H, .trans_b = true,
                                                  .alpha = lw.ffn_up.tensor_scale, .b_dtype = lw.ffn_up.dtype, .nvfp4_uniform_d = ud_u}))) return st;
-                        if (!(st = gdev.op_silu_mul(gs, *dense_ffn_gate_, *dense_ffn_up_, *dense_ffn_act_,
+                        if (!(st = gdev.op_silu_mul(gs, *gsc.gate, *gsc.up, *gsc.act,
                                                     {.count = seq_q * FF, .gelu = cfg_.use_gelu}))) return st;
 
                         if (!(st = gdev.wait_bg_copy_on_stream(gs, 0u))) return st;
-                        if (!(st = gdev.op_gemm(gs, *dense_ffn_act_, *dense_stream_stage_[0], *dense_stream_c_,
+                        if (!(st = gdev.op_gemm(gs, *gsc.act, *dense_stream_stage_[0], *gsc.proj_out,
                                                 {.M = seq_q, .N = H, .K = FF, .trans_b = true,
                                                  .alpha = lw.ffn_down.tensor_scale, .b_dtype = lw.ffn_down.dtype, .nvfp4_uniform_d = ud_d}))) return st;
-                        if (!(st = gdev.copy_from_device(down_buf->host_ptr(), *dense_stream_c_, 0u, h_bytes))) return st;
+                        if (!(st = gdev.copy_from_device(down_buf->host_ptr(), *gsc.proj_out, 0u, h_bytes))) return st;
+                        gpu_ffn_done = true;
+                    }
+                } else if (can_sb) {
+                    if (ensure_g(gsc.norm, h_bytes) && ensure_g(gsc.proj_out, h_bytes) &&
+                        ensure_g(gsc.gate, ff_bytes) && ensure_g(gsc.up, ff_bytes) &&
+                        ensure_g(gsc.act, ff_bytes) && ensure_g(dense_stream_stage_[0], max_w_b)) {
+                        const bool pg = pin_dense_host_once(gdev, lw.ffn_gate.buf->host_ptr(), g_b);
+                        const bool pu = pin_dense_host_once(gdev, lw.ffn_up.buf->host_ptr(), u_b);
+                        const bool pd = pin_dense_host_once(gdev, lw.ffn_down.buf->host_ptr(), d_b);
+                        const float ud_g = query_dense_nvfp4_uniform_d(lw.ffn_gate);
+                        const float ud_u = query_dense_nvfp4_uniform_d(lw.ffn_up);
+                        const float ud_d = query_dense_nvfp4_uniform_d(lw.ffn_down);
+                        if (!(st = gdev.copy_to_device_async(gs, *gsc.norm, 0u, ffn_norm_out->host_ptr(), h_bytes))) return st;
+                        if (!(st = gdev.copy_to_device_bg_async(*dense_stream_stage_[0], 0u, lw.ffn_gate.buf->host_ptr(), g_b, 0u, pg))) return st;
+                        if (!(st = gdev.wait_bg_copy_on_stream(gs, 0u))) return st;
+                        if (!(st = gdev.op_gemm(gs, *gsc.norm, *dense_stream_stage_[0], *gsc.gate,
+                                                {.M = seq_q, .N = FF, .K = H, .trans_b = true,
+                                                 .alpha = lw.ffn_gate.tensor_scale, .b_dtype = lw.ffn_gate.dtype, .nvfp4_uniform_d = ud_g}))) return st;
+                        if (!(st = gdev.record_compute_event(gs, 0u))) return st;
+                        if (!(st = gdev.wait_compute_event_on_bg(0u))) return st;
+                        if (!(st = gdev.copy_to_device_bg_async(*dense_stream_stage_[0], 0u, lw.ffn_up.buf->host_ptr(), u_b, 0u, pu))) return st;
+                        if (!(st = gdev.wait_bg_copy_on_stream(gs, 0u))) return st;
+                        if (!(st = gdev.op_gemm(gs, *gsc.norm, *dense_stream_stage_[0], *gsc.up,
+                                                {.M = seq_q, .N = FF, .K = H, .trans_b = true,
+                                                 .alpha = lw.ffn_up.tensor_scale, .b_dtype = lw.ffn_up.dtype, .nvfp4_uniform_d = ud_u}))) return st;
+                        if (!(st = gdev.record_compute_event(gs, 0u))) return st;
+                        if (!(st = gdev.wait_compute_event_on_bg(0u))) return st;
+                        if (!(st = gdev.copy_to_device_bg_async(*dense_stream_stage_[0], 0u, lw.ffn_down.buf->host_ptr(), d_b, 0u, pd))) return st;
+                        if (!(st = gdev.op_silu_mul(gs, *gsc.gate, *gsc.up, *gsc.act,
+                                                    {.count = seq_q * FF, .gelu = cfg_.use_gelu}))) return st;
+                        if (!(st = gdev.wait_bg_copy_on_stream(gs, 0u))) return st;
+                        if (!(st = gdev.op_gemm(gs, *gsc.act, *dense_stream_stage_[0], *gsc.proj_out,
+                                                {.M = seq_q, .N = H, .K = FF, .trans_b = true,
+                                                 .alpha = lw.ffn_down.tensor_scale, .b_dtype = lw.ffn_down.dtype, .nvfp4_uniform_d = ud_d}))) return st;
+                        if (!(st = gdev.copy_from_device(down_buf->host_ptr(), *gsc.proj_out, 0u, h_bytes))) return st;
                         gpu_ffn_done = true;
                     }
                 }
@@ -7399,7 +7441,13 @@ StatusOr<std::vector<float>> TransformerModel::forward(std::span<const int32_t> 
     uint32_t max_prefill_chunk = tp_cputail_active_ ? 128u : 512u;
     if (!tp_cputail_active_ && plan_.embed_device) {
         const uint64_t fv = plan_.embed_device->query_free_mem_bytes();
-        if (ram_full_pinned_ && fv >= (1200ULL * 1024ULL * 1024ULL)) {
+        if (dense_prefill_gpu_ != nullptr) {
+            // Reserve headroom for dense_stream_stage_[0..1] (up to 2x118-220 MiB) + Q/K/V/FFN scratch!
+            if (fv >= (1400ULL * 1024ULL * 1024ULL))      max_prefill_chunk = 1024u;
+            else if (fv >= (900ULL * 1024ULL * 1024ULL))  max_prefill_chunk = 512u;
+            else if (fv >= (512ULL * 1024ULL * 1024ULL))  max_prefill_chunk = 256u;
+            else                                          max_prefill_chunk = 128u;
+        } else if (ram_full_pinned_ && fv >= (1200ULL * 1024ULL * 1024ULL)) {
             max_prefill_chunk = 6144u;
         } else if (fv >= (1536ULL * 1024ULL * 1024ULL)) {
             max_prefill_chunk = 2048u;
