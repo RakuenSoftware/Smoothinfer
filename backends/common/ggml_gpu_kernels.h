@@ -325,6 +325,23 @@ template <typename T>
 __device__ __forceinline__ T subwarp32_xor(T v, int mask) {
 #if defined(__CUDACC__)
     return __shfl_xor_sync(0xFFFFFFFFu, v, mask);
+#elif defined(__HIP_DEVICE_COMPILE__) &&     (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) ||      defined(__gfx1150__) || defined(__gfx1151__))
+    if constexpr (sizeof(T) == 4u) {
+        if (__builtin_constant_p(mask)) {
+            int raw, swz;
+            memcpy(&raw, &v, 4u);
+            if      (mask == 1)  swz = __builtin_amdgcn_ds_swizzle(raw, (1  << 10) | 0x1F);
+            else if (mask == 2)  swz = __builtin_amdgcn_ds_swizzle(raw, (2  << 10) | 0x1F);
+            else if (mask == 4)  swz = __builtin_amdgcn_ds_swizzle(raw, (4  << 10) | 0x1F);
+            else if (mask == 8)  swz = __builtin_amdgcn_ds_swizzle(raw, (8  << 10) | 0x1F);
+            else if (mask == 16) swz = __builtin_amdgcn_ds_swizzle(raw, (16 << 10) | 0x1F);
+            else return __shfl_xor(v, mask, 32);
+            T out;
+            memcpy(&out, &swz, 4u);
+            return out;
+        }
+    }
+    return __shfl_xor(v, mask, 32);
 #elif defined(__HIPCC__)
     return __shfl_xor(v, mask, 32);
 #else
