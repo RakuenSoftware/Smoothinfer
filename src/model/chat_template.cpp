@@ -92,6 +92,19 @@ ChatRenderResult render_preset(const std::string& arch,
         return res;
     }
 
+    if (arch == "museglimmer") {
+        ss << "<|begin_of_text|>";
+        for (const auto& m : messages) {
+            ss << "<|start|>" << m.role << "<|message|>" << m.content << "<|eot|>";
+        }
+        if (add_generation_prompt) {
+            ss << "<|start|>assistant";
+        }
+        res.prompt = ss.str();
+        res.stop_sequences = {"<|eot|>", "<|end_of_text|>"};
+        return res;
+    }
+
     if (bos_token == "<|begin_of_text|>") {
         ss << "<|begin_of_text|>";
         for (const auto& m : messages) {
@@ -125,6 +138,8 @@ std::vector<std::string> infer_stops_from_template(const std::string& tmpl) {
     };
     check("<|im_end|>");
     check("<|eot_id|>");
+    check("<|eot|>");
+    check("<|end_of_text|>");
     check("<end_of_turn>");
     check("<|end|>");
     if (stops.empty() && tmpl.find("</s>") != std::string::npos) {

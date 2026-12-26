@@ -5,6 +5,8 @@
 #include <bit>
 #include <cmath>
 #include <cstring>
+#include <thread>
+#include <vector>
 #include <limits>
 
 #if defined(__x86_64__) || defined(_M_X64)
@@ -716,15 +718,31 @@ void pack_modelopt_nvfp4(const uint8_t* src_q, const uint8_t* src_s, float weigh
     const std::size_t q_row = K / 2u;
     const std::size_t s_row = K / 16u;
     auto* out = reinterpret_cast<BlockNVFP4*>(dst);
-    for (uint32_t r = 0; r < N; ++r) {
-        const uint8_t* qr = src_q + static_cast<std::size_t>(r) * q_row;
-        const uint8_t* sr = src_s + static_cast<std::size_t>(r) * s_row;
-        BlockNVFP4* br = out + static_cast<std::size_t>(r) * nb;
-        for (uint32_t b = 0; b < nb; ++b) {
-            br[b].d = weight_scale_2;
-            std::memcpy(br[b].sc, sr + b * 4u, 4);
-            std::memcpy(br[b].qs, qr + b * 32u, 32);
+    auto pack_rows = [&](uint32_t r_beg, uint32_t r_end) {
+        for (uint32_t r = r_beg; r < r_end; ++r) {
+            const uint8_t* qr = src_q + static_cast<std::size_t>(r) * q_row;
+            const uint8_t* sr = src_s + static_cast<std::size_t>(r) * s_row;
+            BlockNVFP4* br = out + static_cast<std::size_t>(r) * nb;
+            for (uint32_t b = 0; b < nb; ++b) {
+                br[b].d = weight_scale_2;
+                std::memcpy(br[b].sc, sr + b * 4u, 4);
+                std::memcpy(br[b].qs, qr + b * 32u, 32);
+            }
         }
+    };
+    if (static_cast<std::size_t>(N) * K >= (8ull * 1024ull * 1024ull) && N >= 256u) {
+        const uint32_t n_thr = std::min<uint32_t>(8u, std::max<uint32_t>(1u, std::thread::hardware_concurrency()));
+        std::vector<std::thread> workers;
+        workers.reserve(n_thr);
+        const uint32_t chunk = (N + n_thr - 1u) / n_thr;
+        for (uint32_t t = 0u; t < n_thr; ++t) {
+            const uint32_t rb = t * chunk;
+            const uint32_t re = std::min<uint32_t>(N, rb + chunk);
+            if (rb < re) workers.emplace_back(pack_rows, rb, re);
+        }
+        for (auto& w : workers) w.join();
+    } else {
+        pack_rows(0u, N);
     }
 }
 

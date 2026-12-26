@@ -280,6 +280,7 @@ private:
 
         WeightBuf attn_norm;
         WeightBuf wq, wk, wv, wo;
+        WeightBuf attn_gate;         // Optional separate attention output gate (Muse Glimmer self_attn.gate_proj)
         WeightBuf bq, bk, bv;        // Optional Qwen2 biases
         WeightBuf q_norm, k_norm;    // Optional Qwen3/Gemma3/Qwen4 QK RMSNorm
         WeightBuf post_attn_norm;    // Optional Gemma 2/3 post-attention RMSNorm
@@ -938,6 +939,7 @@ private:
             thr.join();
         }
     };
+    BufferPtr weightless_emb_norm_buf_; // [H] F32 ones for GPU weightless embedding RMSNorm (Muse Glimmer)
     mutable CoSlot co_gpu_slot_;
     mutable CoSlot co_npu_slot_;
 };
