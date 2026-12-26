@@ -1226,6 +1226,148 @@ static bool test_gemma4_e2b_shared_kv_ple_e2e(si::Device* cpu, si::Device* cuda,
     return true;
 }
 
+static bool test_hip_pinned_bg_and_moe_accumulate(si::Device* hip) {
+    // 1. Always verify CPU vec_dot_q4_0_q8_1_x4 (Zen 4 avx512vnni / avxvnni / scalar) parity
+    {
+        std::mt19937 rng(2026);
+        std::uniform_real_distribution<float> dist(-0.8f, 0.8f);
+        const uint32_t K = 512u;
+        std::vector<float> a_f32(K);
+        for (auto& v : a_f32) v = dist(rng);
+        std::vector<si::BlockQ8_1> a_q8(K / 32u);
+        si::quantize_row_q8_1(a_f32.data(), a_q8.data(), K);
+        const std::size_t rb = si::dtype_nbytes(si::DType::Q4_0, K);
+        std::vector<uint8_t> rows(4u * rb);
+        std::vector<float> ref(4u, 0.0f);
+        std::vector<float> row_f(K), deq(K);
+        for (uint32_t r = 0u; r < 4u; ++r) {
+            for (uint32_t k = 0u; k < K; ++k) row_f[k] = dist(rng);
+            si::quantize_row_q4_0(row_f.data(), rows.data() + r * rb, K);
+            si::dequantize_row(si::DType::Q4_0, rows.data() + r * rb, deq.data(), K);
+            double acc = 0.0;
+            for (uint32_t k = 0u; k < K; ++k) acc += static_cast<double>(a_f32[k]) * static_cast<double>(deq[k]);
+            ref[r] = static_cast<float>(acc);
+        }
+        float out[4]{};
+        si::vec_dot_q4_0_q8_1_x4(a_q8.data(), rows.data(), rows.data() + rb,
+                                 rows.data() + 2u * rb, rows.data() + 3u * rb, K, out);
+        double num = 0.0, den = 0.0;
+        for (int r = 0; r < 4; ++r) {
+            const double d = static_cast<double>(out[r]) - static_cast<double>(ref[r]);
+            num += d * d; den += static_cast<double>(ref[r]) * static_cast<double>(ref[r]);
+        }
+        const double rel = std::sqrt(num / std::max(den, 1e-12));
+        if (!std::isfinite(rel) || rel > 2.5e-2) {
+            std::cerr << "vec_dot_q4_0_q8_1_x4 parity failed: rel=" << rel << "\n";
+            return false;
+        }
+        std::cout << "  [OK] CPU vec_dot_q4_0_q8_1_x4 (avx512vnni/avxvnni) parity (rel=" << rel << ")\n";
+    }
+
+    if (!hip) return true;
+    auto& st = hip->default_stream();
+    // 2. Verify register_host_memory + copy_to_device_bg_async + compute/bg event sync + op_moe_fused_ffn accumulate_out=true
+    const uint32_t E = 8u, H = 256u, FF = 128u;
+    const std::size_t g_rb = si::dtype_nbytes(si::DType::NVFP4, H);
+    const std::size_t g_eb = static_cast<std::size_t>(FF) * g_rb;
+    const std::size_t d_rb = si::dtype_nbytes(si::DType::NVFP4, FF);
+    const std::size_t d_eb = static_cast<std::size_t>(H) * d_rb;
+    std::mt19937 rng(888);
+    std::uniform_real_distribution<float> dist(-0.4f, 0.4f);
+    std::vector<uint8_t> g_h(E * g_eb), u_h(E * g_eb), d_h(E * d_eb);
+    std::vector<float> tmp(std::max(H, FF));
+    for (uint32_t e = 0u; e < E; ++e) {
+        for (uint32_t r = 0u; r < FF; ++r) {
+            for (uint32_t c = 0u; c < H; ++c) tmp[c] = dist(rng);
+            si::quantize_row_nvfp4(tmp.data(), g_h.data() + e * g_eb + r * g_rb, H);
+            for (uint32_t c = 0u; c < H; ++c) tmp[c] = dist(rng);
+            si::quantize_row_nvfp4(tmp.data(), u_h.data() + e * g_eb + r * g_rb, H);
+        }
+        for (uint32_t r = 0u; r < H; ++r) {
+            for (uint32_t c = 0u; c < FF; ++c) tmp[c] = dist(rng);
+            si::quantize_row_nvfp4(tmp.data(), d_h.data() + e * d_eb + r * d_rb, FF);
+        }
+    }
+    if (!hip->register_host_memory(g_h.data(), g_h.size()) ||
+        !hip->register_host_memory(u_h.data(), u_h.size()) ||
+        !hip->register_host_memory(d_h.data(), d_h.size())) {
+        std::cerr << "hip:0 register_host_memory failed\n";
+        return false;
+    }
+    auto bg = *hip->allocate(g_h.size()), bu = *hip->allocate(u_h.size()), bd = *hip->allocate(d_h.size());
+    if (!hip->copy_to_device_bg_async(*bg, 0, g_h.data(), g_h.size(), 0u, true) ||
+        !hip->copy_to_device_bg_async(*bu, 0, u_h.data(), u_h.size(), 0u, true) ||
+        !hip->copy_to_device_bg_async(*bd, 0, d_h.data(), d_h.size(), 0u, true) ||
+        !hip->wait_bg_copy_on_stream(st, 0u)) {
+        std::cerr << "hip:0 bg async copy failed\n";
+        return false;
+    }
+
+    for (uint32_t M : {2u, 40u}) {
+        std::vector<float> x_h(M * H);
+        for (auto& v : x_h) v = dist(rng);
+        // Deliberately pick duplicate expert IDs at M=2 to exercise ActiveExps[k] == -1!
+        std::vector<int32_t> id_all(M * 2u), id_0(M), id_1(M);
+        std::vector<float> w_all(M * 2u), w_0(M), w_1(M);
+        for (uint32_t m = 0u; m < M; ++m) {
+            id_0[m] = static_cast<int32_t>(m % 2u);
+            id_1[m] = static_cast<int32_t>(2u + (m % 2u));
+            w_0[m] = 0.6f; w_1[m] = 0.4f;
+            id_all[m * 2u + 0u] = id_0[m]; id_all[m * 2u + 1u] = id_1[m];
+            w_all[m * 2u + 0u]  = w_0[m];  w_all[m * 2u + 1u]  = w_1[m];
+        }
+        auto dx = *hip->allocate(x_h.size() * 4u);
+        auto di_all = *hip->allocate(id_all.size() * 4u), dw_all = *hip->allocate(w_all.size() * 4u);
+        auto di0 = *hip->allocate(id_0.size() * 4u), dw0 = *hip->allocate(w_0.size() * 4u);
+        auto di1 = *hip->allocate(id_1.size() * 4u), dw1 = *hip->allocate(w_1.size() * 4u);
+        auto dout_full = *hip->allocate(M * H * 4u), dout_acc = *hip->allocate(M * H * 4u);
+        (void)hip->copy_to_device(*dx, 0, x_h.data(), x_h.size() * 4u);
+        (void)hip->copy_to_device(*di_all, 0, id_all.data(), id_all.size() * 4u);
+        (void)hip->copy_to_device(*dw_all, 0, w_all.data(), w_all.size() * 4u);
+        (void)hip->copy_to_device(*di0, 0, id_0.data(), id_0.size() * 4u);
+        (void)hip->copy_to_device(*dw0, 0, w_0.data(), w_0.size() * 4u);
+        (void)hip->copy_to_device(*di1, 0, id_1.data(), id_1.size() * 4u);
+        (void)hip->copy_to_device(*dw1, 0, w_1.data(), w_1.size() * 4u);
+
+        si::MoeFusedParams mp{};
+        mp.M = M; mp.H = H; mp.FF = FF; mp.num_experts = E; mp.top_k = 2u;
+        mp.gelu = true; mp.gate_dtype = mp.up_dtype = mp.down_dtype = si::DType::NVFP4;
+        mp.preselected_topk = true; mp.accumulate_out = false;
+        if (!hip->op_moe_fused_ffn(st, *dx, *di_all, *bg, *bu, *bd, *dout_full, mp,
+                                   nullptr, nullptr, nullptr, nullptr, dw_all.get())) return false;
+
+        // Now compute same result as two accumulated passes (pass 0: top_k=1, pass 1: top_k=1 accumulate_out=true)
+        mp.top_k = 1u; mp.accumulate_out = false;
+        if (!hip->op_moe_fused_ffn(st, *dx, *di0, *bg, *bu, *bd, *dout_acc, mp,
+                                   nullptr, nullptr, nullptr, nullptr, dw0.get())) return false;
+        mp.accumulate_out = true;
+        if (!hip->op_moe_fused_ffn(st, *dx, *di1, *bg, *bu, *bd, *dout_acc, mp,
+                                   nullptr, nullptr, nullptr, nullptr, dw1.get())) return false;
+        if (!hip->record_compute_event(st, 0u) ||
+            !hip->wait_compute_event_on_bg(0u) ||
+            !hip->wait_compute_event_host(0u)) return false;
+
+        std::vector<float> h_full(M * H), h_acc(M * H);
+        (void)hip->copy_from_device(h_full.data(), *dout_full, 0, h_full.size() * 4u);
+        (void)hip->copy_from_device(h_acc.data(),  *dout_acc,  0, h_acc.size() * 4u);
+        double num = 0.0, den = 0.0;
+        for (std::size_t i = 0; i < h_full.size(); ++i) {
+            const double d = static_cast<double>(h_full[i]) - static_cast<double>(h_acc[i]);
+            num += d * d; den += static_cast<double>(h_full[i]) * static_cast<double>(h_full[i]);
+        }
+        const double rel = std::sqrt(num / std::max(den, 1e-12));
+        if (!std::isfinite(rel) || rel > 1e-4) {
+            std::cerr << "hip:0 accumulate_out parity failed at M=" << M << " rel=" << rel << "\n";
+            return false;
+        }
+    }
+    hip->unregister_host_memory(g_h.data());
+    hip->unregister_host_memory(u_h.data());
+    hip->unregister_host_memory(d_h.data());
+    std::cout << "  [OK] hip:0 register_host_memory + async BG copy/events + NVFP4 MoE accumulate_out (M=2, M=40)\n";
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -1251,6 +1393,7 @@ int main() {
     if (!test_gpu_nvfp4_moe(cuda)) return 1;
     if (!test_gpu_nvfp4_moe(hip)) return 1;
     if (!test_gpu_nvfp4_moe(vk)) return 1;
+    if (!test_hip_pinned_bg_and_moe_accumulate(hip)) return 1;
     if (!test_nvfp4_kv_hd_and_vnorm(cpu, cuda, hip, vk)) return 1;
     if (!test_gemma4_proportional_rope_parity(cpu, cuda, hip, vk)) return 1;
     if (!test_gemma4_nvfp4_moe_e2e(cpu, cuda, hip, vk)) return 1;

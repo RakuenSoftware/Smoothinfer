@@ -3331,7 +3331,104 @@ Status TransformerModel::run_hybrid_moe(Device& fdev, Stream& fs, DeviceScratch&
                               lw.host_moe_up_exps.dtype == DType::NVFP4 &&
                               lw.host_moe_down_exps.dtype == DType::NVFP4 &&
                               (lat_dim & 63u) == 0u && (ff_dim & 63u) == 0u;
-    if (n_host > 0u && seq_q >= 64u && (stream_mxfp4 || stream_nvfp4) && !disable_stream_prefill &&
+    // 4a-UMA. Zero-copy Unified-Memory Regime 2 MoE on coherent APUs (e.g. Radeon 780M hip:0):
+    //         host_moe_*_exps are hipHostRegisterMapped (dev == host), so the iGPU executes ALL missed
+    //         experts directly from unified RAM in 1 fused RDNA3 WMMA/fdot2 launch with ZERO RAM->RAM copies!
+    if (n_host > 0u && seq_q >= 4u && seq_q < 32u && (stream_mxfp4 || stream_nvfp4) && !disable_stream_prefill &&
+        fdev.info().kind != DeviceKind::Cpu && fdev.info().unified_memory &&
+        host_is_full_ram && ram_full_pinned_ && E <= 512u) {
+        const DType uma_dt = stream_nvfp4 ? DType::NVFP4 : DType::MXFP4;
+        static thread_local std::vector<uint32_t> uma_tok_cnt;
+        uma_tok_cnt.assign(seq_q, 0u);
+        uint32_t uma_max_k = 0u;
+        for (const auto& hi : host_items) {
+            const uint32_t c = ++uma_tok_cnt[hi.tok];
+            if (c > uma_max_k) uma_max_k = c;
+        }
+        if (uma_max_k > 0u) {
+            uint32_t k_slice = uma_max_k;
+            if (seq_q >= 64u) {
+                const std::size_t per_k_b = static_cast<std::size_t>(seq_q) * ff_dim * sizeof(float);
+                constexpr std::size_t kMaxActBytes = 64ULL * 1024ULL * 1024ULL;
+                k_slice = std::max<uint32_t>(1u, static_cast<uint32_t>(kMaxActBytes / std::max<std::size_t>(per_k_b, 1u)));
+                k_slice = std::min<uint32_t>(k_slice, uma_max_k);
+            }
+            static thread_local std::vector<int32_t> uma_ids_all;
+            static thread_local std::vector<float> uma_w_all;
+            uma_ids_all.assign(static_cast<std::size_t>(seq_q) * uma_max_k, -1);
+            uma_w_all.assign(static_cast<std::size_t>(seq_q) * uma_max_k, 0.0f);
+            uma_tok_cnt.assign(seq_q, 0u);
+            for (const auto& hi : host_items) {
+                const uint32_t slot = uma_tok_cnt[hi.tok]++;
+                uma_ids_all[static_cast<std::size_t>(hi.tok) * uma_max_k + slot] = static_cast<int32_t>(hi.eid);
+                uma_w_all[static_cast<std::size_t>(hi.tok) * uma_max_k + slot] = hi.w;
+            }
+            HostViewBuffer h_up_v(fdev, const_cast<uint8_t*>(lw.host_moe_up_exps.data),
+                                  static_cast<std::size_t>(E) * lw.host_moe_up_exps.exp_bytes);
+            HostViewBuffer h_dn_v(fdev, const_cast<uint8_t*>(lw.host_moe_down_exps.data),
+                                  static_cast<std::size_t>(E) * lw.host_moe_down_exps.exp_bytes);
+            HostViewBuffer h_gt_v(fdev,
+                                  const_cast<uint8_t*>(stream_nvfp4 ? lw.host_moe_gate_exps.data : lw.host_moe_up_exps.data),
+                                  static_cast<std::size_t>(E) * (stream_nvfp4 ? lw.host_moe_gate_exps.exp_bytes : lw.host_moe_up_exps.exp_bytes));
+
+            static thread_local std::vector<int32_t> sl_ids;
+            static thread_local std::vector<float> sl_w;
+            bool uma_ok = true;
+            for (uint32_t k_off = 0u; k_off < uma_max_k; k_off += k_slice) {
+                const uint32_t k_take = std::min<uint32_t>(k_slice, uma_max_k - k_off);
+                const int32_t* ids_src = uma_ids_all.data();
+                const float* w_src = uma_w_all.data();
+                if (k_take != uma_max_k) {
+                    sl_ids.assign(static_cast<std::size_t>(seq_q) * k_take, -1);
+                    sl_w.assign(static_cast<std::size_t>(seq_q) * k_take, 0.0f);
+                    for (uint32_t t = 0u; t < seq_q; ++t) {
+                        for (uint32_t j = 0u; j < k_take; ++j) {
+                            sl_ids[static_cast<std::size_t>(t) * k_take + j] =
+                                uma_ids_all[static_cast<std::size_t>(t) * uma_max_k + k_off + j];
+                            sl_w[static_cast<std::size_t>(t) * k_take + j] =
+                                uma_w_all[static_cast<std::size_t>(t) * uma_max_k + k_off + j];
+                        }
+                    }
+                    ids_src = sl_ids.data();
+                    w_src = sl_w.data();
+                }
+                const std::size_t id_b = static_cast<std::size_t>(seq_q) * k_take * sizeof(int32_t);
+                const std::size_t w_b  = static_cast<std::size_t>(seq_q) * k_take * sizeof(float);
+                auto ids_or = ensure_scratch(fdev, fsc.moe_stream_ids[0], id_b);
+                auto w_or   = ensure_scratch(fdev, fsc.moe_stream_w[0], w_b);
+                if (!ids_or || !w_or ||
+                    !fdev.copy_to_device_async(fs, **ids_or, 0, ids_src, id_b).is_ok() ||
+                    !fdev.copy_to_device_async(fs, **w_or, 0, w_src, w_b).is_ok()) {
+                    uma_ok = false;
+                    break;
+                }
+                const MoeFusedParams mp_uma{
+                    .M = seq_q, .H = lat_dim, .FF = ff_dim,
+                    .num_experts = E, .top_k = k_take,
+                    .norm_topk_prob = false, .gelu = stream_nvfp4 ? cfg_.use_gelu : false,
+                    .gate_dtype = uma_dt, .up_dtype = uma_dt, .down_dtype = uma_dt,
+                    .non_gated = !stream_nvfp4, .relu_clamp = stream_nvfp4 ? 0.0f : cap,
+                    .sigmoid_gating = false, .router_bias_on_logits = false, .weights_scale = 1.0f,
+                    .preselected_topk = true,
+                    .accumulate_out = (gpu_launched || k_off > 0u),
+                };
+                if (!fdev.op_moe_fused_ffn(fs, exp_in_buf, **ids_or,
+                                           stream_nvfp4 ? h_gt_v : h_up_v, h_up_v, h_dn_v,
+                                           exp_out_buf, mp_uma,
+                                           nullptr, nullptr, nullptr, nullptr, w_or->get()).is_ok()) {
+                    uma_ok = false;
+                    break;
+                }
+            }
+            if (uma_ok) {
+                gpu_launched = true;
+                host_ran_on_gpu = true;
+            }
+        }
+    }
+
+    const uint32_t min_tile_seq = fdev.info().unified_memory ? 32u : 64u;
+    if (!host_ran_on_gpu && n_host > 0u && seq_q >= min_tile_seq && (stream_mxfp4 || stream_nvfp4) && !disable_stream_prefill &&
         fdev.info().kind != DeviceKind::Cpu) {
         constexpr uint32_t kTileExps = 12u;
         const std::size_t gt_eb = stream_nvfp4 ? lw.host_moe_gate_exps.exp_bytes : 0u;
