@@ -2966,7 +2966,7 @@ public:
                 const char* v = std::getenv("SI_DISABLE_NVFP4_FA2_I8");
                 return v && v[0] == '1';
             }();
-            if (has_int8_mma_ && (kv_dt == 2u || (kv_dt == 5u && !disable_nvfp4_fa2_i8)) &&
+            if (has_int8_mma_ && (kv_dt == 2u || (kv_dt == 5u && p.head_dim <= 128u && !disable_nvfp4_fa2_i8)) &&
                 p.seq_q >= 16u && (p.n_heads % p.n_kv_heads == 0u)) {
                 const uint32_t g_pack = (gqa >= 16u && (gqa % 16u == 0u)) ? 16u
                                       : (gqa >= 8u && (gqa % 8u == 0u)) ? 8u

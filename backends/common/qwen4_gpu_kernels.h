@@ -971,23 +971,28 @@ k_hc_down_inj_split_q8_0_mb(const RadGgmlQ8_1* __restrict__ N_q8,
     const uint32_t row   = blockIdx.x;
     if (row >= n_out) return;
 
-    const uint32_t sub = lane >> 3u;
-    const uint32_t g   = lane & 7u;
-    const uint32_t n_u = hn >> 5u;
-    const uint8_t* w_row = W_down_inj + static_cast<std::size_t>(row) * row_bytes;
+    const uint32_t half_w = lane >> 4u;
+    const uint32_t sub    = (((lane & 15u) >> 1u) << 1u) | half_w;
+    const uint32_t half   = lane & 1u;
+    const uint32_t g0     = half << 2u;
+    const uint32_t n_u    = hn >> 5u;
+    const uint8_t* w_row  = W_down_inj + static_cast<std::size_t>(row) * row_bytes;
 
     float acc[MB];
     #pragma unroll
     for (uint32_t m = 0u; m < MB; ++m) acc[m] = 0.0f;
 
-    for (uint32_t u = (warp << 2u) + sub; u < n_u; u += 32u) {
+    for (uint32_t u = (warp << 4u) + sub; u < n_u; u += 128u) {
         const uint8_t* b = w_row + static_cast<std::size_t>(u) * 34u;
         const float d = rad_ggml_f16_to_f32(rad_ggml_ld_u16(b));
-        const int32_t wp = static_cast<int32_t>(q6k_ld_u32_aligned2(b + 2u + (g << 2u)));
+        const uint4 w4 = q8_ld_u32x4(b + 2u + (half << 4u));
         #pragma unroll
         for (uint32_t m = 0u; m < MB; ++m) {
             const RadGgmlQ8_1& x = N_q8[static_cast<std::size_t>(m) * n_u + u];
-            const int32_t dp = rad_ggml_sdot4(wp, x.q[g], 0);
+            int32_t dp = rad_ggml_sdot4(static_cast<int32_t>(w4.x), x.q[g0 + 0u], 0);
+            dp = rad_ggml_sdot4(static_cast<int32_t>(w4.y), x.q[g0 + 1u], dp);
+            dp = rad_ggml_sdot4(static_cast<int32_t>(w4.z), x.q[g0 + 2u], dp);
+            dp = rad_ggml_sdot4(static_cast<int32_t>(w4.w), x.q[g0 + 3u], dp);
             acc[m] = fmaf(d * x.d, static_cast<float>(dp), acc[m]);
         }
     }
@@ -1045,39 +1050,45 @@ k_hc_up_mix_q8_0_mb_hc4_lr256(const float* __restrict__ Lo,
     __syncthreads();
     if (d_col >= hidden_dim) return;
 
-    const uint32_t sub = lane >> 3u;
-    const uint32_t g   = lane & 7u;
-    const uint32_t hn  = 4u * hidden_dim;
+    // Half-warp per stream (16 lanes = 8 Q8_0 blocks x 2 lanes/block = 272B contiguous):
+    // computes 2 streams in parallel per warp with 4x fewer float conversions & 2x fewer reductions!
+    const uint32_t c_sub = lane >> 4u;
+    const uint32_t sub   = (lane & 15u) >> 1u;  // 0..7
+    const uint32_t half  = lane & 1u;
+    const uint32_t g0    = half << 2u;
+    const uint32_t hn    = 4u * hidden_dim;
     float mixed[MB];
     #pragma unroll
     for (uint32_t m = 0u; m < MB; ++m) mixed[m] = 0.0f;
 
     #pragma unroll
-    for (uint32_t c = 0u; c < 4u; ++c) {
-        const uint32_t row = c * hidden_dim + d_col;
-        const uint8_t* w_row = W_up + static_cast<std::size_t>(row) * 272u;
-        const uint8_t* b0 = w_row + static_cast<std::size_t>(sub) * 34u;
-        const uint8_t* b1 = w_row + static_cast<std::size_t>(sub + 4u) * 34u;
-        const float d0 = rad_ggml_f16_to_f32(rad_ggml_ld_u16(b0));
-        const float d1 = rad_ggml_f16_to_f32(rad_ggml_ld_u16(b1));
-        const int32_t wp0 = static_cast<int32_t>(q6k_ld_u32_aligned2(b0 + 2u + (g << 2u)));
-        const int32_t wp1 = static_cast<int32_t>(q6k_ld_u32_aligned2(b1 + 2u + (g << 2u)));
+    for (uint32_t cp = 0u; cp < 4u; cp += 2u) {
+        const uint32_t row = (cp + c_sub) * hidden_dim + d_col;
+        const uint8_t* b = W_up + static_cast<std::size_t>(row) * 272u + static_cast<std::size_t>(sub) * 34u;
+        const float d = rad_ggml_f16_to_f32(rad_ggml_ld_u16(b));
+        const uint4 w4 = q8_ld_u32x4(b + 2u + (half << 4u));
         #pragma unroll
         for (uint32_t m = 0u; m < MB; ++m) {
-            const int32_t dp0 = rad_ggml_sdot4(wp0, s_lo[m][sub].q[g], 0);
-            const int32_t dp1 = rad_ggml_sdot4(wp1, s_lo[m][sub + 4u].q[g], 0);
-            const float part = fmaf(d0 * s_lo[m][sub].d, static_cast<float>(dp0),
-                                    (d1 * s_lo[m][sub + 4u].d) * static_cast<float>(dp1));
-            const float gv = subwarp32_sum(part);
-            if (lane == 0u) {
+            const RadGgmlQ8_1& x = s_lo[m][sub];
+            int32_t dp = rad_ggml_sdot4(static_cast<int32_t>(w4.x), x.q[g0 + 0u], 0);
+            dp = rad_ggml_sdot4(static_cast<int32_t>(w4.y), x.q[g0 + 1u], dp);
+            dp = rad_ggml_sdot4(static_cast<int32_t>(w4.z), x.q[g0 + 2u], dp);
+            dp = rad_ggml_sdot4(static_cast<int32_t>(w4.w), x.q[g0 + 3u], dp);
+            float gv = (d * x.d) * static_cast<float>(dp);
+            gv += subwarp32_xor(gv, 8);
+            gv += subwarp32_xor(gv, 4);
+            gv += subwarp32_xor(gv, 2);
+            gv += subwarp32_xor(gv, 1);
+            if ((lane & 15u) == 0u) {
                 mixed[m] = fmaf(1.0f / (1.0f + __expf(-gv)), N_in[static_cast<std::size_t>(m) * hn + row], mixed[m]);
             }
         }
     }
-    if (lane == 0u) {
-        #pragma unroll
-        for (uint32_t m = 0u; m < MB; ++m) {
-            X_out[static_cast<std::size_t>(m) * hidden_dim + d_col] = mixed[m] * 0.25f;
+    #pragma unroll
+    for (uint32_t m = 0u; m < MB; ++m) {
+        const float other = subwarp32_xor(mixed[m], 16);
+        if (lane == 0u) {
+            X_out[static_cast<std::size_t>(m) * hidden_dim + d_col] = (mixed[m] + other) * 0.25f;
         }
     }
 }
@@ -1097,18 +1108,23 @@ k_hc_down_inj_split_q8_0_m1_256(const RadGgmlQ8_1* __restrict__ N_q8,
     const uint32_t row   = blockIdx.x;
     if (row >= n_out) return;
 
-    const uint32_t sub = lane >> 3u;  // 0..3
-    const uint32_t g   = lane & 7u;   // 0..7
-    const uint32_t n_u = hn >> 5u;
-    const uint8_t* w_row = W_down_inj + static_cast<std::size_t>(row) * row_bytes;
+    const uint32_t half_w = lane >> 4u;
+    const uint32_t sub    = (((lane & 15u) >> 1u) << 1u) | half_w;
+    const uint32_t half   = lane & 1u;
+    const uint32_t g0     = half << 2u;
+    const uint32_t n_u    = hn >> 5u;
+    const uint8_t* w_row  = W_down_inj + static_cast<std::size_t>(row) * row_bytes;
 
     float acc = 0.0f;
-    for (uint32_t u = (warp << 2u) + sub; u < n_u; u += 32u) {
+    for (uint32_t u = (warp << 4u) + sub; u < n_u; u += 128u) {
         const uint8_t* b = w_row + static_cast<std::size_t>(u) * 34u;
         const float d = rad_ggml_f16_to_f32(rad_ggml_ld_u16(b));
-        const uint32_t wp = q6k_ld_u32_aligned2(b + 2u + (g << 2u));
+        const uint4 w4 = q8_ld_u32x4(b + 2u + (half << 4u));
         const RadGgmlQ8_1& x = N_q8[u];
-        const int32_t dp = rad_ggml_sdot4(static_cast<int32_t>(wp), x.q[g], 0);
+        int32_t dp = rad_ggml_sdot4(static_cast<int32_t>(w4.x), x.q[g0 + 0u], 0);
+        dp = rad_ggml_sdot4(static_cast<int32_t>(w4.y), x.q[g0 + 1u], dp);
+        dp = rad_ggml_sdot4(static_cast<int32_t>(w4.z), x.q[g0 + 2u], dp);
+        dp = rad_ggml_sdot4(static_cast<int32_t>(w4.w), x.q[g0 + 3u], dp);
         acc = fmaf(d * x.d, static_cast<float>(dp), acc);
     }
     const float wsum = subwarp32_sum(acc);
@@ -1618,31 +1634,35 @@ k_hc_up_mix_q8_0_m1_hc4_lr256(const float* __restrict__ Lo,
     const uint32_t d_col = blockIdx.x * 8u + warp;
     if (d_col >= hidden_dim) return;
 
-    // Coalesced 8-lanes-per-Q8_0-block layout: all 32 lanes read 136 contiguous bytes of the SAME row
-    // per wave (eliminating 8x GDDR7 sector waste from 34B-strided cross-stream scatter!).
-    const uint32_t sub = lane >> 3u;  // 0..3 -> 4 consecutive Q8_0 blocks (136 contiguous bytes!)
-    const uint32_t g   = lane & 7u;   // 0..7 -> consecutive 4B words inside each Q8_0 block
+    // Half-warp per stream (16 lanes = 8 Q8_0 blocks x 2 lanes/block = 272B contiguous):
+    // 2 streams in parallel per warp with aligned 32b loads & 4x fewer float conversions!
+    const uint32_t c_sub = lane >> 4u;
+    const uint32_t sub   = (lane & 15u) >> 1u;  // 0..7
+    const uint32_t half  = lane & 1u;
+    const uint32_t g0    = half << 2u;
     float mixed = 0.0f;
     #pragma unroll
-    for (uint32_t c = 0u; c < 4u; ++c) {
-        const uint32_t row = c * hidden_dim + d_col;
-        const uint8_t* w_row = W_up + static_cast<std::size_t>(row) * 272u;
-        const uint8_t* b0 = w_row + static_cast<std::size_t>(sub) * 34u;
-        const uint8_t* b1 = w_row + static_cast<std::size_t>(sub + 4u) * 34u;
-        const float d0 = rad_ggml_f16_to_f32(rad_ggml_ld_u16(b0));
-        const float d1 = rad_ggml_f16_to_f32(rad_ggml_ld_u16(b1));
-        const uint32_t wp0 = q6k_ld_u32_aligned2(b0 + 2u + (g << 2u));
-        const uint32_t wp1 = q6k_ld_u32_aligned2(b1 + 2u + (g << 2u));
-        const int32_t dp0 = rad_ggml_sdot4(static_cast<int32_t>(wp0), s_lo[sub].q[g], 0);
-        const int32_t dp1 = rad_ggml_sdot4(static_cast<int32_t>(wp1), s_lo[sub + 4u].q[g], 0);
-        const float part = fmaf(d0 * s_lo[sub].d, static_cast<float>(dp0),
-                                (d1 * s_lo[sub + 4u].d) * static_cast<float>(dp1));
-        const float gv = subwarp32_sum(part);
-        if (lane == 0u) {
-            mixed = fmaf(1.0f / (1.0f + expf(-gv)), N_m[row], mixed);
+    for (uint32_t cp = 0u; cp < 4u; cp += 2u) {
+        const uint32_t row = (cp + c_sub) * hidden_dim + d_col;
+        const uint8_t* b = W_up + static_cast<std::size_t>(row) * 272u + static_cast<std::size_t>(sub) * 34u;
+        const float d = rad_ggml_f16_to_f32(rad_ggml_ld_u16(b));
+        const uint4 w4 = q8_ld_u32x4(b + 2u + (half << 4u));
+        const RadGgmlQ8_1& x = s_lo[sub];
+        int32_t dp = rad_ggml_sdot4(static_cast<int32_t>(w4.x), x.q[g0 + 0u], 0);
+        dp = rad_ggml_sdot4(static_cast<int32_t>(w4.y), x.q[g0 + 1u], dp);
+        dp = rad_ggml_sdot4(static_cast<int32_t>(w4.z), x.q[g0 + 2u], dp);
+        dp = rad_ggml_sdot4(static_cast<int32_t>(w4.w), x.q[g0 + 3u], dp);
+        float gv = (d * x.d) * static_cast<float>(dp);
+        gv += subwarp32_xor(gv, 8);
+        gv += subwarp32_xor(gv, 4);
+        gv += subwarp32_xor(gv, 2);
+        gv += subwarp32_xor(gv, 1);
+        if ((lane & 15u) == 0u) {
+            mixed = fmaf(1.0f / (1.0f + __expf(-gv)), N_m[row], mixed);
         }
     }
-    if (lane == 0u) X_m[d_col] = mixed * 0.25f;
+    const float other = subwarp32_xor(mixed, 16);
+    if (lane == 0u) X_m[d_col] = (mixed + other) * 0.25f;
 }
 
 // Weight-reusing small-M HC up+mix for hc_count==4, low_rank==256 (2 <= M <= 8):

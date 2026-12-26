@@ -2171,12 +2171,21 @@ __device__ __forceinline__ uint4 q8_ld_u32x4(const uint8_t* p) {
     memcpy(&v, p, sizeof(v));
     return v;
 #else
-    uint4 v;
-    v.x = q6k_ld_u32_aligned2(p + 0u);
-    v.y = q6k_ld_u32_aligned2(p + 4u);
-    v.z = q6k_ld_u32_aligned2(p + 8u);
-    v.w = q6k_ld_u32_aligned2(p + 12u);
-    return v;
+    if ((reinterpret_cast<uintptr_t>(p) & 3u) == 0u) {
+        const auto* p4 = reinterpret_cast<const uint32_t*>(p);
+        return make_uint4(__ldg(p4 + 0u), __ldg(p4 + 1u), __ldg(p4 + 2u), __ldg(p4 + 3u));
+    }
+    const auto* p4 = reinterpret_cast<const uint32_t*>(p - 2u);
+    const uint32_t v0 = __ldg(p4 + 0u);
+    const uint32_t v1 = __ldg(p4 + 1u);
+    const uint32_t v2 = __ldg(p4 + 2u);
+    const uint32_t v3 = __ldg(p4 + 3u);
+    const uint32_t v4 = __ldg(p4 + 4u);
+    return make_uint4(
+        __funnelshift_r(v0, v1, 16u),
+        __funnelshift_r(v1, v2, 16u),
+        __funnelshift_r(v2, v3, 16u),
+        __funnelshift_r(v3, v4, 16u));
 #endif
 }
 
@@ -2340,14 +2349,21 @@ k_gemv_q8_0_m1(const RadGgmlQ8_1* __restrict__ q8_a, const uint8_t* __restrict__
         acc = fmaf(d * x.d, static_cast<float>(dp), acc);
     }
 #else
-    const uint32_t sub   = lane >> 3;  // 0..3 -> which of 4 consecutive Q8_0 blocks
-    const uint32_t g     = lane & 7u;  // 0..7 -> which 4-byte int8x4 word inside block
-    for (uint32_t u = sub; u < n_u; u += 4u) {
+    // Parity-grouped 2-lane/block layout: lanes 0..15 load even blocks, lanes 16..31 load odd blocks!
+    // Uniform 4-byte alignment per half-warp + 4x fewer float conversions, scale loads, and loop iters!
+    const uint32_t half_w = lane >> 4u;
+    const uint32_t sub    = (((lane & 15u) >> 1u) << 1u) | half_w;  // 0..15
+    const uint32_t half   = lane & 1u;
+    const uint32_t g0     = half << 2u;
+    for (uint32_t u = sub; u < n_u; u += 16u) {
         const uint8_t* b = w_row + static_cast<std::size_t>(u) * 34u;
         const float d = rad_ggml_f16_to_f32(rad_ggml_ld_u16(b));
-        const uint32_t wp = q6k_ld_u32_aligned2(b + 2u + (g << 2));
+        const uint4 w4 = q8_ld_u32x4(b + 2u + (half << 4u));
         const RadGgmlQ8_1& x = q8_a[u];
-        const int32_t dp = rad_ggml_sdot4(static_cast<int32_t>(wp), x.q[g], 0);
+        int32_t dp = rad_ggml_sdot4(static_cast<int32_t>(w4.x), x.q[g0 + 0u], 0);
+        dp = rad_ggml_sdot4(static_cast<int32_t>(w4.y), x.q[g0 + 1u], dp);
+        dp = rad_ggml_sdot4(static_cast<int32_t>(w4.z), x.q[g0 + 2u], dp);
+        dp = rad_ggml_sdot4(static_cast<int32_t>(w4.w), x.q[g0 + 3u], dp);
         acc = fmaf(d * x.d, static_cast<float>(dp), acc);
     }
 #endif
@@ -2922,23 +2938,28 @@ k_gemv_q8_0_mb(const RadGgmlQ8_1* __restrict__ q8_a, const uint8_t* __restrict__
     const uint32_t n_col = blockIdx.x * 4u + warp;
     if (n_col >= N) return;
 
-    const uint32_t sub   = lane >> 3;
-    const uint32_t g     = lane & 7u;
-    const uint32_t n_u   = K >> 5;
-    const uint8_t* w_row = B + static_cast<std::size_t>(n_col) * row_bytes;
+    const uint32_t half_w = lane >> 4u;
+    const uint32_t sub    = (((lane & 15u) >> 1u) << 1u) | half_w;
+    const uint32_t half   = lane & 1u;
+    const uint32_t g0     = half << 2u;
+    const uint32_t n_u    = K >> 5;
+    const uint8_t* w_row  = B + static_cast<std::size_t>(n_col) * row_bytes;
 
     float acc[MB];
     #pragma unroll
     for (uint32_t m = 0u; m < MB; ++m) acc[m] = 0.0f;
 
-    for (uint32_t u = sub; u < n_u; u += 4u) {
+    for (uint32_t u = sub; u < n_u; u += 16u) {
         const uint8_t* b = w_row + static_cast<std::size_t>(u) * 34u;
         const float d = rad_ggml_f16_to_f32(rad_ggml_ld_u16(b));
-        const int32_t wp = static_cast<int32_t>(q6k_ld_u32_aligned2(b + 2u + (g << 2)));
+        const uint4 w4 = q8_ld_u32x4(b + 2u + (half << 4u));
         #pragma unroll
         for (uint32_t m = 0u; m < MB; ++m) {
             const RadGgmlQ8_1& x = q8_a[static_cast<std::size_t>(m) * n_u + u];
-            const int32_t dp = rad_ggml_sdot4(wp, x.q[g], 0);
+            int32_t dp = rad_ggml_sdot4(static_cast<int32_t>(w4.x), x.q[g0 + 0u], 0);
+            dp = rad_ggml_sdot4(static_cast<int32_t>(w4.y), x.q[g0 + 1u], dp);
+            dp = rad_ggml_sdot4(static_cast<int32_t>(w4.z), x.q[g0 + 2u], dp);
+            dp = rad_ggml_sdot4(static_cast<int32_t>(w4.w), x.q[g0 + 3u], dp);
             acc[m] = fmaf(d * x.d, static_cast<float>(dp), acc[m]);
         }
     }
