@@ -860,16 +860,18 @@ __global__ void k_row_topk_stage1(const float* __restrict__ logits,
 
     const std::size_t out_off = (static_cast<std::size_t>(row) * blocks_per_row + blk) * k;
 
-    for (uint32_t r = 0u; r < k; ++r) {
-        float bv = -3.402823466e+38f;
-        int32_t bi = -1;
+    float my_bv = -3.402823466e+38f;
+    int32_t my_bi = -1;
 #pragma unroll
-        for (uint32_t j = 0u; j < 8u; ++j) {
-            if (li[j] >= 0 && (lv[j] > bv || (lv[j] == bv && (bi < 0 || li[j] < bi)))) {
-                bv = lv[j];
-                bi = li[j];
-            }
+    for (uint32_t j = 0u; j < 8u; ++j) {
+        if (li[j] >= 0 && (lv[j] > my_bv || (lv[j] == my_bv && (my_bi < 0 || li[j] < my_bi)))) {
+            my_bv = lv[j];
+            my_bi = li[j];
         }
+    }
+    for (uint32_t r = 0u; r < k; ++r) {
+        float bv = my_bv;
+        int32_t bi = my_bi;
         dflash_warp_argmax(bv, bi);
         if (lane == 0u) {
             s_wv[warp] = bv;
@@ -888,12 +890,17 @@ __global__ void k_row_topk_stage1(const float* __restrict__ logits,
         }
         __syncthreads();
         const int32_t win = s_win_id;
-        if (win >= 0) {
+        if (win >= 0 && my_bi == win) {
+            my_bv = -3.402823466e+38f;
+            my_bi = -1;
 #pragma unroll
             for (uint32_t j = 0u; j < 8u; ++j) {
                 if (li[j] == win) {
                     lv[j] = -3.402823466e+38f;
                     li[j] = -1;
+                } else if (li[j] >= 0 && (lv[j] > my_bv || (lv[j] == my_bv && (my_bi < 0 || li[j] < my_bi)))) {
+                    my_bv = lv[j];
+                    my_bi = li[j];
                 }
             }
         }

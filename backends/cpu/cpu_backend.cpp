@@ -310,10 +310,20 @@ public:
         const std::size_t tok_stride = static_cast<std::size_t>(p.n_kv_heads) * head_stride;
         const std::size_t dst_off = static_cast<std::size_t>(p.dst_pos_offset) * tok_stride;
         const uint32_t total_heads = p.seq_q * p.n_kv_heads;
-        kv_encode_heads(p.kv_dtype, static_cast<const float*>(k_src.host_ptr()),
-                        static_cast<uint8_t*>(k_dst.host_ptr()) + dst_off, total_heads, p.head_dim);
-        kv_encode_heads(p.kv_dtype, static_cast<const float*>(v_src.host_ptr()),
-                        static_cast<uint8_t*>(v_dst.host_ptr()) + dst_off, total_heads, p.head_dim);
+        const auto* ks_p = static_cast<const float*>(k_src.host_ptr());
+        const auto* vs_p = static_cast<const float*>(v_src.host_ptr());
+        auto* kd_p = static_cast<uint8_t*>(k_dst.host_ptr()) + dst_off;
+        auto* vd_p = static_cast<uint8_t*>(v_dst.host_ptr()) + dst_off;
+        if (total_heads >= 16u) {
+            pool_.parallel_for(total_heads, [&](std::size_t begin, std::size_t end) {
+                const uint32_t cnt = static_cast<uint32_t>(end - begin);
+                kv_encode_heads(p.kv_dtype, ks_p + begin * p.head_dim, kd_p + begin * head_stride, cnt, p.head_dim);
+                kv_encode_heads(p.kv_dtype, vs_p + begin * p.head_dim, vd_p + begin * head_stride, cnt, p.head_dim);
+            });
+        } else {
+            kv_encode_heads(p.kv_dtype, ks_p, kd_p, total_heads, p.head_dim);
+            kv_encode_heads(p.kv_dtype, vs_p, vd_p, total_heads, p.head_dim);
+        }
         return Status::ok();
     }
 

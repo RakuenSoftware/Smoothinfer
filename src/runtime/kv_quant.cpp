@@ -2,6 +2,9 @@
 
 #include <algorithm>
 #include <cmath>
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#endif
 #include <cstring>
 #include <vector>
 
@@ -238,6 +241,39 @@ void kv_encode_heads(KVDType dt, const float* src, uint8_t* dst,
     }
 }
 
+#if defined(__x86_64__) || defined(_M_X64)
+__attribute__((target("avx2")))
+static void kv_decode_nvfp4_avx2(const uint8_t* __restrict__ sc_p,
+                                 const uint8_t* __restrict__ dat_p,
+                                 float* __restrict__ dst,
+                                 float head_scale,
+                                 uint32_t head_dim) noexcept {
+    // 2x E2M1 values fit exactly in signed int8: {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12}
+    const __m128i lut = _mm_setr_epi8(0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12);
+    const __m128i mask0f = _mm_set1_epi8(0x0F);
+    const float half_hs = 0.5f * head_scale;
+    const uint32_t n_full = head_dim >> 4u;
+    for (uint32_t b = 0u; b < n_full; ++b) {
+        const float half_eff = half_hs * fp8_e4m3_pos_to_f32(sc_p[b]);
+        const __m256 sv = _mm256_set1_ps(half_eff);
+        const __m128i raw8 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(dat_p + (b << 3u)));
+        const __m128i lo = _mm_and_si128(raw8, mask0f);
+        const __m128i hi = _mm_and_si128(_mm_srli_epi16(raw8, 4), mask0f);
+        const __m128i nibs = _mm_unpacklo_epi8(lo, hi); // 16 nibbles in exact d=0..15 order
+        const __m128i q2 = _mm_shuffle_epi8(lut, nibs);
+        const __m256 f0 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(q2)), sv);
+        const __m256 f1 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(q2, 8))), sv);
+        _mm256_storeu_ps(dst + (b << 4u) + 0u, f0);
+        _mm256_storeu_ps(dst + (b << 4u) + 8u, f1);
+    }
+    for (uint32_t d = n_full << 4u; d < head_dim; ++d) {
+        const float eff_s = head_scale * fp8_e4m3_pos_to_f32(sc_p[d >> 4u]);
+        const uint32_t nib = (dat_p[d >> 1u] >> ((d & 1u) * 4u)) & 0x0Fu;
+        dst[d] = fp4_e2m1_to_f32_lut(nib) * eff_s;
+    }
+}
+#endif
+
 void kv_decode_head(KVDType dt, const uint8_t* src, float* dst,
                     uint32_t head_dim, bool unrotate_i4r) noexcept {
     if (dt == KVDType::F32) {
@@ -263,10 +299,21 @@ void kv_decode_head(KVDType dt, const uint8_t* src, float* dst,
         const std::size_t sc_bytes = (static_cast<std::size_t>(n_blks) + 3u) & ~std::size_t(3u);
         const uint8_t* sc_p  = src + 4;
         const uint8_t* dat_p = src + 4 + sc_bytes;
-        for (uint32_t d = 0; d < head_dim; ++d) {
-            const float eff_s = head_scale * fp8_e4m3_pos_to_f32(sc_p[d >> 4u]);
-            const uint32_t nib = (dat_p[d >> 1u] >> ((d & 1u) * 4u)) & 0x0Fu;
-            dst[d] = fp4_e2m1_to_f32_lut(nib) * eff_s;
+#if defined(__x86_64__) || defined(_M_X64)
+        static const bool has_avx2 = __builtin_cpu_supports("avx2");
+        if (has_avx2 && head_dim >= 16u) {
+            kv_decode_nvfp4_avx2(sc_p, dat_p, dst, head_scale, head_dim);
+            return;
+        }
+#endif
+        for (uint32_t b = 0u; b < n_blks; ++b) {
+            const float eff_s = head_scale * fp8_e4m3_pos_to_f32(sc_p[b]);
+            const uint32_t d0 = b << 4u;
+            const uint32_t d1 = std::min(d0 + 16u, head_dim);
+            for (uint32_t d = d0; d < d1; ++d) {
+                const uint32_t nib = (dat_p[d >> 1u] >> ((d & 1u) * 4u)) & 0x0Fu;
+                dst[d] = fp4_e2m1_to_f32_lut(nib) * eff_s;
+            }
         }
         return;
     }

@@ -395,6 +395,8 @@ void TransformerModel::release_dense_stream_scratch() noexcept {
     dense_ffn_gate_.reset();
     dense_ffn_up_.reset();
     dense_ffn_act_.reset();
+    dense_attn_k_.reset();
+    dense_attn_v_.reset();
 }
 
 Status TransformerModel::run_linear(Device& gpu_dev, Device* npu_dev, uint32_t npu_thresh,
@@ -5817,14 +5819,126 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
                     if (!(st = adev.copy_to_device(*q_gate_buf, 0, g_h.data(), g_h.size() * sizeof(float)))) return st;
                 }
             } else {
-                const bool use_npu_qkv = !lw.has_own_kv || lw.attn_k_eq_v || (lw.prefill_npu_dev && (seq_q >= lw.npu_prefill_thresh) &&
-                                         (lw.wq.npu_buf || lw.wk.npu_buf || lw.wv.npu_buf));
+                const bool stream_qkv_gpu =
+                    (adev.info().kind == DeviceKind::Cpu && dense_prefill_gpu_ != nullptr &&
+                     seq_q >= dense_gpu_stream_min_m() && !active_lora_ &&
+                     (H & 63u) == 0u && Q_dim >= 256u &&
+                     dtype_supports_dense_gpu_stream(lw.wq.dtype) &&
+                     lw.wq.buf && lw.wq.buf->host_ptr() && norm_buf->host_ptr() && q_buf->host_ptr() &&
+                     (!lw.has_own_kv || (layer_kv_dim >= 256u && dtype_supports_dense_gpu_stream(lw.wk.dtype) &&
+                                         lw.wk.buf && lw.wk.buf->host_ptr() && k_buf->host_ptr() &&
+                                         (lw.attn_k_eq_v || (dtype_supports_dense_gpu_stream(lw.wv.dtype) &&
+                                                             lw.wv.buf && lw.wv.buf->host_ptr() && v_buf->host_ptr())))));
+                const bool use_npu_qkv = stream_qkv_gpu || !lw.has_own_kv || lw.attn_k_eq_v ||
+                                         (lw.prefill_npu_dev && (seq_q >= lw.npu_prefill_thresh) &&
+                                          (lw.wq.npu_buf || lw.wk.npu_buf || lw.wv.npu_buf));
                 bool fused_qkv_done = false;
+                if (stream_qkv_gpu) {
+                    // Double-buffered PCIe -> GPU Tensor Core QKV prefill streaming (1 norm upload, overlapped H2D+GEMM!)
+                    Device& gdev = *dense_prefill_gpu_;
+                    Stream& gs = gdev.default_stream();
+                    DeviceScratch& gsc = scratch_for(gdev);
+                    const std::size_t a_bytes = static_cast<std::size_t>(seq_q) * H * sizeof(float);
+                    const std::size_t q_bytes = static_cast<std::size_t>(seq_q) * Q_dim * sizeof(float);
+                    const std::size_t kv_bytes = static_cast<std::size_t>(seq_q) * layer_kv_dim * sizeof(float);
+                    std::size_t max_w = lw.wq.buf->size_bytes();
+                    if (lw.has_own_kv) {
+                        max_w = std::max(max_w, lw.wk.buf->size_bytes());
+                        if (!lw.attn_k_eq_v) max_w = std::max(max_w, lw.wv.buf->size_bytes());
+                    }
+                    const std::size_t max_out = std::max(q_bytes, lw.has_own_kv ? kv_bytes : 0u);
+                    std::size_t need_new = 0u;
+                    if (!gsc.norm || gsc.norm->size_bytes() < a_bytes) need_new += a_bytes;
+                    if (!gsc.q    || gsc.q->size_bytes()    < max_out) need_new += max_out;
+                    if (!dense_stream_stage_[0] || dense_stream_stage_[0]->size_bytes() < max_w) need_new += max_w;
+                    const bool want_db = lw.has_own_kv;
+                    const uint64_t free_vram = (need_new > 0u || (want_db && (!dense_stream_stage_[1] || dense_stream_stage_[1]->size_bytes() < max_w)))
+                                                   ? gdev.query_free_mem_bytes() : (1ull << 40);
+                    constexpr uint64_t kHeadroom = 128ull << 20;
+                    if (free_vram >= need_new + kHeadroom) {
+                        bool ok = true;
+                        if (!gsc.norm || gsc.norm->size_bytes() < a_bytes) {
+                            gsc.norm.reset();
+                            auto b = gdev.allocate(a_bytes, MemDomain::DeviceLocal);
+                            if (b) gsc.norm = std::move(*b); else ok = false;
+                        }
+                        if (ok && (!gsc.q || gsc.q->size_bytes() < max_out)) {
+                            gsc.q.reset();
+                            auto b = gdev.allocate(max_out, MemDomain::DeviceLocal);
+                            if (b) gsc.q = std::move(*b); else ok = false;
+                        }
+                        if (ok && (!dense_stream_stage_[0] || dense_stream_stage_[0]->size_bytes() < max_w)) {
+                            dense_stream_stage_[0].reset();
+                            auto b = gdev.allocate(max_w, MemDomain::DeviceLocal);
+                            if (b) dense_stream_stage_[0] = std::move(*b); else ok = false;
+                        }
+                        bool use_db = false;
+                        if (ok && want_db) {
+                            if (dense_stream_stage_[1] && dense_stream_stage_[1]->size_bytes() >= max_w) {
+                                use_db = true;
+                            } else if (gdev.query_free_mem_bytes() >= max_w + kHeadroom) {
+                                dense_stream_stage_[1].reset();
+                                auto b = gdev.allocate(max_w, MemDomain::DeviceLocal);
+                                if (b) { dense_stream_stage_[1] = std::move(*b); use_db = true; }
+                            }
+                        }
+                        if (ok) {
+                            const bool p_q = pin_dense_host_once(gdev, lw.wq.buf->host_ptr(), lw.wq.buf->size_bytes());
+                            const bool p_k = lw.has_own_kv ? pin_dense_host_once(gdev, lw.wk.buf->host_ptr(), lw.wk.buf->size_bytes()) : false;
+                            const bool p_v = (lw.has_own_kv && !lw.attn_k_eq_v) ? pin_dense_host_once(gdev, lw.wv.buf->host_ptr(), lw.wv.buf->size_bytes()) : false;
+                            Status gst = gdev.copy_to_device_async(gs, *gsc.norm, 0u, norm_buf->host_ptr(), a_bytes);
+                            if (gst) gst = gdev.copy_to_device_bg_async(*dense_stream_stage_[0], 0u, lw.wq.buf->host_ptr(), lw.wq.buf->size_bytes(), 0u, p_q);
+                            if (gst && lw.has_own_kv && use_db) {
+                                gst = gdev.copy_to_device_bg_async(*dense_stream_stage_[1], 0u, lw.wk.buf->host_ptr(), lw.wk.buf->size_bytes(), 1u, p_k);
+                            }
+                            if (gst) gst = gdev.wait_bg_copy_on_stream(gs, 0u);
+                            if (gst) gst = gdev.op_gemm(gs, *gsc.norm, *dense_stream_stage_[0], *gsc.q,
+                                                        {.M = seq_q, .N = Q_dim, .K = H, .trans_b = true,
+                                                         .alpha = lw.wq.tensor_scale, .b_dtype = lw.wq.dtype,
+                                                         .nvfp4_uniform_d = query_dense_nvfp4_uniform_d(lw.wq)});
+                            if (gst && lw.has_own_kv && !lw.attn_k_eq_v && use_db) {
+                                // Stage V into slot 0 while Q finishes & copies back!
+                                gst = gdev.record_compute_event(gs, 0u);
+                                if (gst) gst = gdev.wait_compute_event_on_bg(0u);
+                                if (gst) gst = gdev.copy_to_device_bg_async(*dense_stream_stage_[0], 0u, lw.wv.buf->host_ptr(), lw.wv.buf->size_bytes(), 0u, p_v);
+                            }
+                            if (gst) gst = gdev.copy_from_device(q_buf->host_ptr(), *gsc.q, 0u, q_bytes);
+                            if (gst && lw.has_own_kv) {
+                                const uint32_t k_slot = use_db ? 1u : 0u;
+                                if (!use_db) {
+                                    gst = gdev.copy_to_device_bg_async(*dense_stream_stage_[0], 0u, lw.wk.buf->host_ptr(), lw.wk.buf->size_bytes(), 0u, p_k);
+                                }
+                                if (gst) gst = gdev.wait_bg_copy_on_stream(gs, k_slot);
+                                if (gst) gst = gdev.op_gemm(gs, *gsc.norm, *dense_stream_stage_[k_slot], *gsc.q,
+                                                            {.M = seq_q, .N = layer_kv_dim, .K = H, .trans_b = true,
+                                                             .alpha = lw.wk.tensor_scale, .b_dtype = lw.wk.dtype,
+                                                             .nvfp4_uniform_d = query_dense_nvfp4_uniform_d(lw.wk)});
+                                if (gst) gst = gdev.copy_from_device(k_buf->host_ptr(), *gsc.q, 0u, kv_bytes);
+                                if (gst) {
+                                    if (lw.attn_k_eq_v) {
+                                        v_buf = k_buf;
+                                    } else {
+                                        if (!use_db) {
+                                            gst = gdev.copy_to_device_bg_async(*dense_stream_stage_[0], 0u, lw.wv.buf->host_ptr(), lw.wv.buf->size_bytes(), 0u, p_v);
+                                        }
+                                        if (gst) gst = gdev.wait_bg_copy_on_stream(gs, 0u);
+                                        if (gst) gst = gdev.op_gemm(gs, *gsc.norm, *dense_stream_stage_[0], *gsc.q,
+                                                                    {.M = seq_q, .N = layer_kv_dim, .K = H, .trans_b = true,
+                                                                     .alpha = lw.wv.tensor_scale, .b_dtype = lw.wv.dtype,
+                                                                     .nvfp4_uniform_d = query_dense_nvfp4_uniform_d(lw.wv)});
+                                        if (gst) gst = gdev.copy_from_device(v_buf->host_ptr(), *gsc.q, 0u, kv_bytes);
+                                    }
+                                }
+                            }
+                            if (gst) fused_qkv_done = true;
+                        }
+                    }
+                }
                 static const bool disable_multi_qkv = []() {
                     const char* v = std::getenv("SI_DISABLE_MULTI_GEMM");
                     return v && v[0] == '1';
                 }();
-                if (!use_npu_qkv) {
+                if (!fused_qkv_done && !use_npu_qkv) {
                     if (!disable_multi_qkv && seq_q >= 1u && seq_q <= 12u &&
                         lw.wq.dtype == DType::Q8_0 && lw.wk.dtype == DType::Q8_0 && lw.wv.dtype == DType::Q8_0) {
                         const Device::GemmMultiOut mouts[3] = {
@@ -5922,22 +6036,40 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
                     BufferPtr v_norm_buf = v_buf;
                     if (cfg_.has_v_norm || lw.attn_k_eq_v) {
                         const std::size_t v_elems = static_cast<std::size_t>(seq_q) * layer_kv_dim;
-                        std::vector<float> vh(v_elems);
-                        if (!(st = adev.copy_from_device(vh.data(), *v_buf, 0, v_elems * sizeof(float)))) return st;
-                        if (cfg_.has_v_norm) {
-                            const uint32_t n_vh = seq_q * layer_kvh;
-                            for (uint32_t hi = 0; hi < n_vh; ++hi) {
-                                float* hp = vh.data() + static_cast<std::size_t>(hi) * layer_hd;
-                                double ss = 0.0;
-                                for (uint32_t d = 0; d < layer_hd; ++d) ss += static_cast<double>(hp[d]) * hp[d];
-                                const float inv = 1.0f / std::sqrt(static_cast<float>(ss / layer_hd) + cfg_.rms_norm_eps);
-                                for (uint32_t d = 0; d < layer_hd; ++d) hp[d] *= inv;
-                            }
-                        }
                         auto vb_or = ensure_scratch(adev, asc.v, v_elems * sizeof(float));
                         if (!vb_or) return vb_or.status();
                         v_norm_buf = *vb_or;
-                        if (!(st = adev.copy_to_device(*v_norm_buf, 0, vh.data(), v_elems * sizeof(float)))) return st;
+                        if (adev.info().kind == DeviceKind::Cpu && v_buf->host_ptr() && v_norm_buf->host_ptr()) {
+                            auto* dst_v = static_cast<float*>(v_norm_buf->host_ptr());
+                            const auto* src_v = static_cast<const float*>(v_buf->host_ptr());
+                            if (cfg_.has_v_norm) {
+                                const uint32_t n_vh = seq_q * layer_kvh;
+                                for (uint32_t hi = 0; hi < n_vh; ++hi) {
+                                    const float* sp = src_v + static_cast<std::size_t>(hi) * layer_hd;
+                                    float* dp = dst_v + static_cast<std::size_t>(hi) * layer_hd;
+                                    float ss = 0.0f;
+                                    for (uint32_t d = 0; d < layer_hd; ++d) ss += sp[d] * sp[d];
+                                    const float inv = 1.0f / std::sqrt(ss / static_cast<float>(layer_hd) + cfg_.rms_norm_eps);
+                                    for (uint32_t d = 0; d < layer_hd; ++d) dp[d] = sp[d] * inv;
+                                }
+                            } else if (dst_v != src_v) {
+                                std::memcpy(dst_v, src_v, v_elems * sizeof(float));
+                            }
+                        } else {
+                            std::vector<float> vh(v_elems);
+                            if (!(st = adev.copy_from_device(vh.data(), *v_buf, 0, v_elems * sizeof(float)))) return st;
+                            if (cfg_.has_v_norm) {
+                                const uint32_t n_vh = seq_q * layer_kvh;
+                                for (uint32_t hi = 0; hi < n_vh; ++hi) {
+                                    float* hp = vh.data() + static_cast<std::size_t>(hi) * layer_hd;
+                                    double ss = 0.0;
+                                    for (uint32_t d = 0; d < layer_hd; ++d) ss += static_cast<double>(hp[d]) * hp[d];
+                                    const float inv = 1.0f / std::sqrt(static_cast<float>(ss / layer_hd) + cfg_.rms_norm_eps);
+                                    for (uint32_t d = 0; d < layer_hd; ++d) hp[d] *= inv;
+                                }
+                            }
+                            if (!(st = adev.copy_to_device(*v_norm_buf, 0, vh.data(), v_elems * sizeof(float)))) return st;
+                        }
                     }
                     if (need_qk_op) {
                         if (!(st = adev.op_qk_norm_rope(as, *q_buf, *k_buf, lw.q_norm.buf.get(), lw.k_norm.buf.get(),
@@ -5955,15 +6087,101 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
             tp_mark(adev, tp_attn_proj_ms);
 
             const uint32_t seq_kv = pos_offset + seq_q;
-            if (!(st = adev.op_attention(as, *q_buf, kv_cache_.k_buffer(l), kv_cache_.v_buffer(l), *attn_out,
-                                         {.seq_q = seq_q, .seq_kv = seq_kv,
-                                          .n_heads = cfg_.num_heads, .n_kv_heads = layer_kvh,
-                                          .head_dim = layer_hd, .pos_offset = pos_offset,
-                                          .scale = cfg_.attn_scale, .causal = true,
-                                          .sliding_window = layer_sliding_window(l),
-                                          .logit_softcap = cfg_.attn_logit_softcapping,
-                                          .kv_dtype = kv_cache_.kv_dtype()}))) return st;
-            tp_mark(adev, tp_attn_sdpa_ms);
+            bool gpu_attn_done = false;
+            bool gpu_wo_done = false;
+            if (adev.info().kind == DeviceKind::Cpu && dense_prefill_gpu_ != nullptr &&
+                seq_q >= dense_gpu_stream_min_m() &&
+                q_buf->host_ptr() && attn_out->host_ptr() &&
+                kv_cache_.k_buffer(l).host_ptr() && kv_cache_.v_buffer(l).host_ptr()) {
+                // Stream CPU-offloaded layer SDPA (+ fused wo!) onto discrete GPU FA2 (~25-40x faster prefill!)
+                Device& gdev = *dense_prefill_gpu_;
+                Stream& gs = gdev.default_stream();
+                DeviceScratch& gsc = scratch_for(gdev);
+                const std::size_t q_bytes = static_cast<std::size_t>(seq_q) * Q_dim * sizeof(float);
+                const std::size_t kv_bytes = static_cast<std::size_t>(seq_kv) * layer_kvh *
+                                             kv_head_stride_bytes(kv_cache_.kv_dtype(), layer_hd);
+                const bool can_fuse_wo = !q_gate_buf && !active_lora_ &&
+                                         H >= 256u && (Q_dim & 63u) == 0u &&
+                                         dtype_supports_dense_gpu_stream(lw.wo.dtype) &&
+                                         lw.wo.buf && lw.wo.buf->host_ptr() && proj_out->host_ptr();
+                const std::size_t wo_bytes = can_fuse_wo ? lw.wo.buf->size_bytes() : 0u;
+                const std::size_t p_bytes  = can_fuse_wo ? (static_cast<std::size_t>(seq_q) * H * sizeof(float)) : 0u;
+                std::size_t need_new = 0u;
+                if (!gsc.q        || gsc.q->size_bytes()        < q_bytes)  need_new += q_bytes;
+                if (!gsc.attn_out || gsc.attn_out->size_bytes() < q_bytes)  need_new += q_bytes;
+                if (!dense_attn_k_ || dense_attn_k_->size_bytes() < kv_bytes) need_new += kv_bytes;
+                if (!dense_attn_v_ || dense_attn_v_->size_bytes() < kv_bytes) need_new += kv_bytes;
+                if (can_fuse_wo) {
+                    if (!dense_stream_stage_[0] || dense_stream_stage_[0]->size_bytes() < wo_bytes) need_new += wo_bytes;
+                    if (!gsc.proj_out || gsc.proj_out->size_bytes() < p_bytes) need_new += p_bytes;
+                }
+                const uint64_t free_vram = (need_new > 0u) ? gdev.query_free_mem_bytes() : (1ull << 40);
+                constexpr uint64_t kHeadroom = 128ull << 20;
+                if (free_vram >= need_new + kHeadroom) {
+                    bool ok = true;
+                    auto ensure_g = [&](BufferPtr& slot, std::size_t bytes) {
+                        if (!ok) return;
+                        if (!slot || slot->size_bytes() < bytes) {
+                            slot.reset();
+                            auto b = gdev.allocate(bytes, MemDomain::DeviceLocal);
+                            if (b) slot = std::move(*b); else ok = false;
+                        }
+                    };
+                    ensure_g(gsc.q, q_bytes);
+                    ensure_g(gsc.attn_out, q_bytes);
+                    ensure_g(dense_attn_k_, kv_bytes);
+                    ensure_g(dense_attn_v_, kv_bytes);
+                    if (can_fuse_wo) {
+                        ensure_g(dense_stream_stage_[0], wo_bytes);
+                        ensure_g(gsc.proj_out, p_bytes);
+                    }
+                    if (ok) {
+                        Status gst = gdev.copy_to_device_async(gs, *gsc.q, 0u, q_buf->host_ptr(), q_bytes);
+                        if (gst) gst = gdev.copy_to_device_async(gs, *dense_attn_k_, 0u, kv_cache_.k_buffer(l).host_ptr(), kv_bytes);
+                        if (gst) gst = gdev.copy_to_device_async(gs, *dense_attn_v_, 0u, kv_cache_.v_buffer(l).host_ptr(), kv_bytes);
+                        if (gst && can_fuse_wo) {
+                            // Overlap wo weight H2D DMA on bg stream with RTX 5080 FA2 attention compute!
+                            const bool p_wo = pin_dense_host_once(gdev, lw.wo.buf->host_ptr(), wo_bytes);
+                            gst = gdev.copy_to_device_bg_async(*dense_stream_stage_[0], 0u, lw.wo.buf->host_ptr(), wo_bytes, 0u, p_wo);
+                        }
+                        if (gst) gst = gdev.op_attention(gs, *gsc.q, *dense_attn_k_, *dense_attn_v_, *gsc.attn_out,
+                                                         {.seq_q = seq_q, .seq_kv = seq_kv,
+                                                          .n_heads = cfg_.num_heads, .n_kv_heads = layer_kvh,
+                                                          .head_dim = layer_hd, .pos_offset = pos_offset,
+                                                          .scale = cfg_.attn_scale, .causal = true,
+                                                          .sliding_window = layer_sliding_window(l),
+                                                          .logit_softcap = cfg_.attn_logit_softcapping,
+                                                          .kv_dtype = kv_cache_.kv_dtype()});
+                        if (gst) {
+                            gpu_attn_done = true;
+                            tp_mark(gdev, tp_attn_sdpa_ms);
+                            if (can_fuse_wo) {
+                                gst = gdev.wait_bg_copy_on_stream(gs, 0u);
+                                if (gst) gst = gdev.op_gemm(gs, *gsc.attn_out, *dense_stream_stage_[0], *gsc.proj_out,
+                                                            {.M = seq_q, .N = H, .K = Q_dim, .trans_b = true,
+                                                             .alpha = lw.wo.tensor_scale, .b_dtype = lw.wo.dtype,
+                                                             .nvfp4_uniform_d = query_dense_nvfp4_uniform_d(lw.wo)});
+                                if (gst) gst = gdev.copy_from_device(proj_out->host_ptr(), *gsc.proj_out, 0u, p_bytes);
+                                if (gst) gpu_wo_done = true;
+                            }
+                            if (!gpu_wo_done) {
+                                if (!(st = gdev.copy_from_device(attn_out->host_ptr(), *gsc.attn_out, 0u, q_bytes))) return st;
+                            }
+                        }
+                    }
+                }
+            }
+            if (!gpu_attn_done) {
+                if (!(st = adev.op_attention(as, *q_buf, kv_cache_.k_buffer(l), kv_cache_.v_buffer(l), *attn_out,
+                                             {.seq_q = seq_q, .seq_kv = seq_kv,
+                                              .n_heads = cfg_.num_heads, .n_kv_heads = layer_kvh,
+                                              .head_dim = layer_hd, .pos_offset = pos_offset,
+                                              .scale = cfg_.attn_scale, .causal = true,
+                                              .sliding_window = layer_sliding_window(l),
+                                              .logit_softcap = cfg_.attn_logit_softcapping,
+                                              .kv_dtype = kv_cache_.kv_dtype()}))) return st;
+                tp_mark(adev, tp_attn_sdpa_ms);
+            }
 
             if (q_gate_buf) {
                 const SigmoidMulParams smp{.rows = seq_q, .cols = Q_dim, .scalar_gate = false};
@@ -5977,7 +6195,9 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
                 }
             }
 
-            if (!(st = run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, *attn_out, lw.wo, *proj_out, seq_q, H, Q_dim))) return st;
+            if (!gpu_wo_done) {
+                if (!(st = run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, *attn_out, lw.wo, *proj_out, seq_q, H, Q_dim))) return st;
+            }
             if (lw.bo.buf) {
                 if (!(st = adev.op_bias_add(as, *lw.bo.buf, *proj_out, {.rows = seq_q, .cols = H}))) return st;
             }
@@ -7464,10 +7684,10 @@ StatusOr<std::vector<float>> TransformerModel::forward(std::span<const int32_t> 
     if (!tp_cputail_active_ && plan_.embed_device) {
         const uint64_t fv = plan_.embed_device->query_free_mem_bytes();
         if (dense_prefill_gpu_ != nullptr) {
-            // Reserve headroom for dense_stream_stage_[0..1] (up to 2x118-220 MiB) + Q/K/V/FFN scratch!
-            if (fv >= (1400ULL * 1024ULL * 1024ULL))      max_prefill_chunk = 1024u;
-            else if (fv >= (900ULL * 1024ULL * 1024ULL))  max_prefill_chunk = 512u;
-            else if (fv >= (512ULL * 1024ULL * 1024ULL))  max_prefill_chunk = 256u;
+            // Amortize PCIe weight sweeps across larger chunks while keeping >= 128 MiB staging headroom!
+            if (fv >= (800ULL * 1024ULL * 1024ULL))       max_prefill_chunk = 1024u;
+            else if (fv >= (450ULL * 1024ULL * 1024ULL))  max_prefill_chunk = 512u;
+            else if (fv >= (256ULL * 1024ULL * 1024ULL))  max_prefill_chunk = 256u;
             else                                          max_prefill_chunk = 128u;
         } else if (ram_full_pinned_ && fv >= (1200ULL * 1024ULL * 1024ULL)) {
             max_prefill_chunk = 6144u;

@@ -889,8 +889,12 @@ void attention_f32(ThreadPool& pool, SimdLevel simd,
                             (cache_elems <= (32ull << 20)); // <= 128 MiB per plane (typical 4-16 MiB)
     if (use_predeq) {
         const bool same_kv = (k == v);
-        std::vector<float> k_cache(cache_elems);
-        std::vector<float> v_cache(same_kv ? 0u : cache_elems);
+        thread_local std::vector<float> k_cache;
+        thread_local std::vector<float> v_cache;
+        if (k_cache.size() < cache_elems) k_cache.resize(cache_elems);
+        if (!same_kv && v_cache.size() < cache_elems) v_cache.resize(cache_elems);
+        float* const kc_mut = k_cache.data();
+        float* const vc_mut = same_kv ? nullptr : v_cache.data();
         const std::size_t total_kv_rows = static_cast<std::size_t>(p.n_kv_heads) * span_all;
         pool.parallel_for(total_kv_rows, [&](std::size_t kb, std::size_t ke) {
             for (std::size_t r = kb; r < ke; ++r) {
@@ -900,20 +904,20 @@ void attention_f32(ThreadPool& pool, SimdLevel simd,
                 const std::size_t src_off = (static_cast<std::size_t>(tk) * p.n_kv_heads + kv_h) * kv_stride;
                 const std::size_t dst_off = r * p.head_dim;
                 if (p.kv_dtype == KVDType::F32) {
-                    std::memcpy(k_cache.data() + dst_off, k_bytes + src_off, static_cast<std::size_t>(p.head_dim) * sizeof(float));
-                    if (!same_kv) {
-                        std::memcpy(v_cache.data() + dst_off, v_bytes + src_off, static_cast<std::size_t>(p.head_dim) * sizeof(float));
+                    std::memcpy(kc_mut + dst_off, k_bytes + src_off, static_cast<std::size_t>(p.head_dim) * sizeof(float));
+                    if (vc_mut) {
+                        std::memcpy(vc_mut + dst_off, v_bytes + src_off, static_cast<std::size_t>(p.head_dim) * sizeof(float));
                     }
                 } else {
-                    kv_decode_head(p.kv_dtype, k_bytes + src_off, k_cache.data() + dst_off, p.head_dim, false);
-                    if (!same_kv) {
-                        kv_decode_head(p.kv_dtype, v_bytes + src_off, v_cache.data() + dst_off, p.head_dim, false);
+                    kv_decode_head(p.kv_dtype, k_bytes + src_off, kc_mut + dst_off, p.head_dim, false);
+                    if (vc_mut) {
+                        kv_decode_head(p.kv_dtype, v_bytes + src_off, vc_mut + dst_off, p.head_dim, false);
                     }
                 }
             }
         });
-        const float* const kc_ptr = k_cache.data();
-        const float* const vc_ptr = same_kv ? k_cache.data() : v_cache.data();
+        const float* const kc_ptr = kc_mut;
+        const float* const vc_ptr = same_kv ? kc_mut : vc_mut;
         const bool is_rot = kv_dtype_is_rotated(p.kv_dtype);
         pool.parallel_for(total, [&](std::size_t begin, std::size_t end) {
             thread_local std::vector<float> scores;

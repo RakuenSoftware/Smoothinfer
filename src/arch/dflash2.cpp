@@ -713,7 +713,8 @@ StatusOr<std::unique_ptr<DFlash2Drafter>> DFlash2Drafter::load(const std::string
     if (!(st = df->ensure_buf(df->q_gate_,   static_cast<std::size_t>(B) * FF * sizeof(float)))) return st;
     if (!(st = df->ensure_buf(df->q_up_,     static_cast<std::size_t>(B) * FF * sizeof(float)))) return st;
     if (!(st = df->ensure_buf(df->q_ffn_,    static_cast<std::size_t>(B) * FF * sizeof(float)))) return st;
-    if (!(st = df->ensure_buf(df->q_sel_h_,  static_cast<std::size_t>(S) * H * sizeof(float)))) return st;
+    const uint32_t S_pad = (S + 15u) & ~15u;
+    if (!(st = df->ensure_buf(df->q_sel_h_,  static_cast<std::size_t>(S_pad) * H * sizeof(float)))) return st;
     if (!(st = df->ensure_buf(df->q_hp_,     static_cast<std::size_t>(S) * cfg.selector_rank * sizeof(float)))) return st;
     if (!(st = df->ensure_buf(df->q_cand_ids_,  static_cast<std::size_t>(S) * cfg.selector_top_k * sizeof(int32_t)))) return st;
     if (!(st = df->ensure_buf(df->q_cand_vals_, static_cast<std::size_t>(S) * cfg.selector_top_k * sizeof(float)))) return st;
@@ -970,9 +971,19 @@ StatusOr<std::vector<int32_t>> DFlash2Drafter::draft_block(int32_t anchor_token,
     }
 
     // Project sel_h -> draft logits using the target's VRAM NVFP4 lm_head (0 extra VRAM, exact scores!).
+    // Pad M=15 -> M_pad=16 when shared_logits_buf has room so Blackwell cuBLASLt FP4 TC hits the exact
+    // cached M=16 verify plan with ZERO nvfp4_c_pad_ allocation and ZERO 15.7 MiB k_copy_unpad_f32!
     const float head_alpha = use_target_omul ? target_output_multiplier : cfg_.output_multiplier;
+    const uint32_t S_pad = (S + 15u) & ~15u;
+    const bool can_pad_m = (S_pad > S) &&
+                           (q_sel_h_->size_bytes() >= static_cast<std::size_t>(S_pad) * row_bytes) &&
+                           (shared_logits_buf.size_bytes() >= static_cast<std::size_t>(S_pad) * cfg_.vocab_size * sizeof(float));
+    if (can_pad_m) {
+        if (!(st = dev_.fill_zero(s, *q_sel_h_, static_cast<std::size_t>(S) * row_bytes,
+                                  static_cast<std::size_t>(S_pad - S) * row_bytes))) return st;
+    }
     if (!(st = dev_.op_gemm(s, *q_sel_h_, target_lm_head, shared_logits_buf,
-                            {.M = S, .N = cfg_.vocab_size, .K = H, .trans_b = true,
+                            {.M = can_pad_m ? S_pad : S, .N = cfg_.vocab_size, .K = H, .trans_b = true,
                              .alpha = head_alpha, .b_dtype = target_lm_head_dtype}))) return st;
 
     // Exact per-row Top-K (K=16) + selector hidden_projection [S, 256].

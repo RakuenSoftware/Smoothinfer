@@ -1050,6 +1050,8 @@ private:
     BufferPtr dense_ffn_gate_;
     BufferPtr dense_ffn_up_;
     BufferPtr dense_ffn_act_;
+    BufferPtr dense_attn_k_;
+    BufferPtr dense_attn_v_;
     std::unordered_set<const void*> pinned_dense_ptrs_;
     std::unordered_map<const void*, float> dense_nvfp4_uniform_d_;
     bool pin_dense_host_once(Device& gdev, void* ptr, std::size_t bytes);
