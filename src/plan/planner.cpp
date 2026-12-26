@@ -233,17 +233,22 @@ StatusOr<PlacementPlan> PlacementPlanner::plan(const ModelConfig& cfg,
             const double layer_bytes_total = layer_params * bpp;
             const double lm_head_bytes = static_cast<double>(cfg.vocab_size) * h * bpp;
             const double est_dense_bytes = layer_bytes_total + lm_head_bytes;
-            const double headroom = (gpu_avail >= (12ULL * 1024ULL * 1024ULL * 1024ULL))
-                                        ? (1280.0 * 1024.0 * 1024.0)
-                                        : (static_cast<double>(gpu_avail) * 0.15);
+            const double fit_headroom = (gpu_avail >= (12ULL * 1024ULL * 1024ULL * 1024ULL))
+                                            ? (768.0 * 1024.0 * 1024.0)
+                                            : (static_cast<double>(gpu_avail) * 0.15);
             if (is_gpu && cpu && !cfg.is_moe() && gpu_avail > 0u &&
-                est_dense_bytes + headroom > static_cast<double>(gpu_avail)) {
+                est_dense_bytes + fit_headroom > static_cast<double>(gpu_avail)) {
+                // Only when a dense model genuinely overflows VRAM (Regime 2 spill), reserve 1280 MiB on >=12 GiB
+                // GPUs so double-buffered PCIe weight staging (2x118-220 MiB) + M=512 prefill scratch never OOM!
+                const double spill_headroom = (gpu_avail >= (12ULL * 1024ULL * 1024ULL * 1024ULL))
+                                                  ? (1280.0 * 1024.0 * 1024.0)
+                                                  : fit_headroom;
                 // Keep lm_head on discrete GPU (850+ GB/s vs ~55 GB/s CPU) when it fits with >= 1 layer,
                 // sizing GPU layers from remaining VRAM so zero GPU VRAM is stranded!
                 const double one_layer_b = layer_bytes_total / std::max<double>(1.0, static_cast<double>(cfg.num_layers));
                 const bool keep_lm_on_gpu = (gpu->info().kind == DeviceKind::DiscreteGpu) &&
-                                            (static_cast<double>(gpu_avail) >= lm_head_bytes + headroom + one_layer_b);
-                const double avail_for_layers = static_cast<double>(gpu_avail) - headroom - (keep_lm_on_gpu ? lm_head_bytes : 0.0);
+                                            (static_cast<double>(gpu_avail) >= lm_head_bytes + spill_headroom + one_layer_b);
+                const double avail_for_layers = static_cast<double>(gpu_avail) - spill_headroom - (keep_lm_on_gpu ? lm_head_bytes : 0.0);
                 const double gpu_frac = (layer_bytes_total > 0.0)
                     ? std::clamp(avail_for_layers / layer_bytes_total, 0.05, 0.95)
                     : 0.5;
