@@ -4106,6 +4106,16 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
     }
 
     // 2. Transformer layers across heterogeneous pipeline stages, Hetero-TP shards & MoE expert pools.
+    uint32_t streamed_ffn_cursor = 0u;
+    if (!streamed_ffn_layers_.empty() && ffn_stream_dev_ && ffn_stream_stage_[0] && ffn_stream_stage_[1]) {
+        const auto& sf0 = layers_[streamed_ffn_layers_[0]].streamed_ffn;
+        (void)ffn_stream_dev_->wait_compute_event_on_bg(0u);
+        (void)ffn_stream_dev_->copy_to_device_bg_async(*ffn_stream_stage_[0], 0u, sf0.gate_host.data(),
+                                                       sf0.gate_host.size(), 0u, sf0.pinned);
+        (void)ffn_stream_dev_->wait_compute_event_on_bg(1u);
+        (void)ffn_stream_dev_->copy_to_device_bg_async(*ffn_stream_stage_[1], 0u, sf0.up_host.data(),
+                                                       sf0.up_host.size(), 1u, sf0.pinned);
+    }
     BufferPtr precomputed_attn_norm;
     for (uint32_t l = 0; l < cfg_.num_layers; ++l) {
         auto& lw = layers_[l];
@@ -5232,7 +5242,48 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
             if (!down_buf_or) return Status::out_of_memory("FFN scratch allocation failed");
             BufferPtr down_buf = *down_buf_or;
 
-            if (lw.ffn_gate.buf) {
+            if (lw.streamed_ffn.active && &fdev == ffn_stream_dev_ && ffn_stream_stage_[0] && ffn_stream_stage_[1]) {
+                auto gate_buf_or = ensure_scratch(fdev, fsc.gate, ff_bytes);
+                auto up_buf_or   = ensure_scratch(fdev, fsc.up, ff_bytes);
+                auto act_buf_or  = ensure_scratch(fdev, fsc.act, ff_bytes);
+                if (!gate_buf_or || !up_buf_or || !act_buf_or) {
+                    return Status::out_of_memory("Streamed FFN scratch allocation failed");
+                }
+                const auto& sf = lw.streamed_ffn;
+                if (!(st = fdev.wait_bg_copy_on_stream(fs, 0u))) return st;
+                if (!(st = fdev.set_nvfp4_planar_info(*ffn_stream_stage_[0], sf.gate_meta))) return st;
+                if (!(st = fdev.op_gemm(fs, *ffn_norm_out, *ffn_stream_stage_[0], **gate_buf_or,
+                                        {.M = seq_q, .N = FF, .K = H, .trans_b = true, .b_dtype = DType::NVFP4}))) return st;
+                if (!(st = fdev.record_compute_event(fs, 0u))) return st;
+                if (!(st = fdev.wait_compute_event_on_bg(0u))) return st;
+                if (!(st = fdev.copy_to_device_bg_async(*ffn_stream_stage_[0], 0u, sf.down_host.data(),
+                                                        sf.down_host.size(), 0u, sf.pinned))) return st;
+
+                if (!(st = fdev.wait_bg_copy_on_stream(fs, 1u))) return st;
+                if (!(st = fdev.set_nvfp4_planar_info(*ffn_stream_stage_[1], sf.up_meta))) return st;
+                if (!(st = fdev.op_gemm(fs, *ffn_norm_out, *ffn_stream_stage_[1], **up_buf_or,
+                                        {.M = seq_q, .N = FF, .K = H, .trans_b = true, .b_dtype = DType::NVFP4}))) return st;
+                if (!(st = fdev.record_compute_event(fs, 1u))) return st;
+                if (!(st = fdev.op_silu_mul(fs, **gate_buf_or, **up_buf_or, **act_buf_or,
+                                            {.count = seq_q * FF, .gelu = cfg_.use_gelu}))) return st;
+
+                if (!(st = fdev.wait_bg_copy_on_stream(fs, 0u))) return st;
+                if (!(st = fdev.set_nvfp4_planar_info(*ffn_stream_stage_[0], sf.down_meta))) return st;
+                if (!(st = fdev.op_gemm(fs, **act_buf_or, *ffn_stream_stage_[0], *down_buf,
+                                        {.M = seq_q, .N = H, .K = FF, .trans_b = true, .b_dtype = DType::NVFP4}))) return st;
+                if (!(st = fdev.record_compute_event(fs, 0u))) return st;
+
+                ++streamed_ffn_cursor;
+                if (streamed_ffn_cursor < streamed_ffn_layers_.size()) {
+                    const auto& sfn = layers_[streamed_ffn_layers_[streamed_ffn_cursor]].streamed_ffn;
+                    if (!(st = fdev.wait_compute_event_on_bg(0u))) return st;
+                    if (!(st = fdev.copy_to_device_bg_async(*ffn_stream_stage_[0], 0u, sfn.gate_host.data(),
+                                                            sfn.gate_host.size(), 0u, sfn.pinned))) return st;
+                    if (!(st = fdev.wait_compute_event_on_bg(1u))) return st;
+                    if (!(st = fdev.copy_to_device_bg_async(*ffn_stream_stage_[1], 0u, sfn.up_host.data(),
+                                                            sfn.up_host.size(), 1u, sfn.pinned))) return st;
+                }
+            } else if (lw.ffn_gate.buf) {
                 auto act_buf_or = ensure_scratch(fdev, fsc.act, ff_bytes);
                 if (!act_buf_or) {
                     return Status::out_of_memory("FFN scratch allocation failed");
@@ -5875,6 +5926,18 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
         }
 
         if (!(st = apply_layer_cvecs(l))) return st;
+        if (dflash2_tap_active_ && dflash2_) {
+            const int ti = dflash2_->tap_index_for_layer(l);
+            if (ti >= 0 && seq_q > dflash2_tap_row_start_) {
+                const uint32_t tap_rows = seq_q - dflash2_tap_row_start_;
+                if (!(st = cur_dev->op_dflash_tap_copy(
+                          cur_dev->default_stream(), *h_buf, *dflash2_->tap_buffer(),
+                          dflash2_tap_row_start_, tap_rows, H, static_cast<uint32_t>(ti),
+                          static_cast<uint32_t>(dflash2_->config().target_layer_ids.size())))) {
+                    return st;
+                }
+            }
+        }
         tp_mark(*cur_dev, tp_hc_ms);
     }
 
@@ -6257,6 +6320,21 @@ StatusOr<std::vector<float>> TransformerModel::lookup_embeddings(std::span<const
     if (tokens.empty()) return std::vector<float>{};
     const uint32_t seq_q = static_cast<uint32_t>(tokens.size());
     const uint32_t H = cfg_.hidden_size;
+    if (host_tok_embd_.valid()) {
+        std::vector<float> out(static_cast<std::size_t>(seq_q) * H, 0.0f);
+        const auto* tb = static_cast<const uint8_t*>(host_tok_embd_.data);
+        for (uint32_t t = 0u; t < seq_q; ++t) {
+            const int32_t tid = tokens[t];
+            float* dst = out.data() + static_cast<std::size_t>(t) * H;
+            if (tid >= 0 && static_cast<uint64_t>(tid) < host_tok_embd_.num_rows) {
+                dequantize_row(host_tok_embd_.dtype, tb + static_cast<uint64_t>(tid) * host_tok_embd_.row_bytes, dst, H);
+                if (cfg_.embedding_scale != 1.0f) {
+                    for (uint32_t d = 0u; d < H; ++d) dst[d] *= cfg_.embedding_scale;
+                }
+            }
+        }
+        return out;
+    }
     Device* dev = plan_.embed_device;
     auto ids_or = dev->allocate(tokens.size() * sizeof(int32_t), MemDomain::DeviceLocal);
     if (!ids_or) return ids_or.status();
@@ -6546,6 +6624,9 @@ StatusOr<std::vector<int32_t>> TransformerModel::generate(
         return generate_mtp_tp2(prompt_tokens, max_new_tokens, sampler_cfg, on_token);
     }
 
+    if (dflash2_ && cvecs_.empty() && active_lora_ == nullptr && max_new_tokens > 1u) {
+        return generate_dflash2(prompt_tokens, max_new_tokens, sampler_cfg, on_token);
+    }
     if (qwen4_mtp_.active && mtp_draft_k_ > 0u && sampler_cfg.temperature <= 0.0f &&
         cvecs_.empty() && active_lora_ == nullptr && max_new_tokens > 1u) {
         return generate_qwen4_mtp(prompt_tokens, max_new_tokens, sampler_cfg, on_token);
@@ -6606,6 +6687,379 @@ StatusOr<std::vector<int32_t>> TransformerModel::generate(
         next_tok = sampler.sample(*logits_or);
         ++pos;
     }
+    stats_.decode_ms = t_decode.elapsed_ms();
+    return generated;
+}
+
+Status TransformerModel::lookup_raw_embedding_host(int32_t tok, float* dst) {
+    const uint32_t H = cfg_.hidden_size;
+    std::memset(dst, 0, static_cast<std::size_t>(H) * sizeof(float));
+    if (host_tok_embd_.valid()) {
+        if (tok >= 0 && static_cast<uint64_t>(tok) < host_tok_embd_.num_rows) {
+            const auto* tb = static_cast<const uint8_t*>(host_tok_embd_.data);
+            dequantize_row(host_tok_embd_.dtype, tb + static_cast<uint64_t>(tok) * host_tok_embd_.row_bytes, dst, H);
+        }
+        return Status::ok();
+    }
+    int32_t one[1] = {tok};
+    auto v_or = lookup_embeddings(one);
+    if (!v_or) return v_or.status();
+    if (v_or->size() >= H) std::memcpy(dst, v_or->data(), static_cast<std::size_t>(H) * sizeof(float));
+    return Status::ok();
+}
+
+Status TransformerModel::load_dflash2_model(const std::string& path) {
+    if (!plan_.lm_head_device) {
+        return Status::invalid_argument("Cannot load DFlash2 drafter without lm_head_device");
+    }
+    Device& dev = *plan_.lm_head_device;
+    auto cfg_or = DFlash2Drafter::parse_config(path);
+    if (!cfg_or) return cfg_or.status();
+    if (cfg_or->hidden_size != cfg_.hidden_size) {
+        return Status::invalid_argument("DFlash2 hidden_size does not match target model");
+    }
+    if (cfg_or->vocab_size != cfg_.vocab_size) {
+        return Status::invalid_argument("DFlash2 vocab_size does not match target model");
+    }
+    invalidate_decode_graph();
+    dev.trim_prefill_scratch();
+    const std::size_t free_bytes = dev.query_free_mem_bytes();
+
+    DFlash2WeightMode wmode = DFlash2WeightMode::Nvfp4;
+    if (const char* env_wm = std::getenv("SI_DFLASH2_WEIGHT_MODE")) {
+        if (std::strcmp(env_wm, "nf2_all") == 0) wmode = DFlash2WeightMode::Nf2All;
+        else if (std::strcmp(env_wm, "nf2_mlp_fc") == 0) wmode = DFlash2WeightMode::Nf2MlpFc;
+        else if (std::strcmp(env_wm, "nf2_mlp") == 0) wmode = DFlash2WeightMode::Nf2Mlp;
+        else wmode = DFlash2WeightMode::Nvfp4;
+    } else {
+        auto need_nvfp4_or = DFlash2Drafter::estimate_vram_bytes(path, DFlash2WeightMode::Nvfp4);
+        if (!need_nvfp4_or) return need_nvfp4_or.status();
+        auto need_mlpfc_or = DFlash2Drafter::estimate_vram_bytes(path, DFlash2WeightMode::Nf2MlpFc);
+        if (!need_mlpfc_or) return need_mlpfc_or.status();
+        if (free_bytes > 0u && free_bytes < *need_nvfp4_or + (260ull << 20)) {
+            wmode = (free_bytes >= *need_mlpfc_or + (24ull << 20))
+                        ? DFlash2WeightMode::Nf2MlpFc
+                        : DFlash2WeightMode::Nf2All;
+        }
+    }
+    auto need_or = DFlash2Drafter::estimate_vram_bytes(path, wmode);
+    if (!need_or) return need_or.status();
+    const std::size_t need_bytes = *need_or;
+
+    std::vector<uint32_t> eligible_layers;
+    std::size_t per_ffn_bytes = 0u;
+    std::size_t max_w_bytes = 0u;
+    for (uint32_t l = 0u; l < layers_.size(); ++l) {
+        const auto& lw = layers_[l];
+        if (lw.is_moe_layer || !lw.has_ffn || lw.ffn_dev != &dev) continue;
+        if (lw.ffn_gate.dtype != DType::NVFP4 || lw.ffn_up.dtype != DType::NVFP4 || lw.ffn_down.dtype != DType::NVFP4) continue;
+        if (!lw.ffn_gate.buf || !lw.ffn_up.buf || !lw.ffn_down.buf) continue;
+        auto gm = dev.get_nvfp4_planar_info(*lw.ffn_gate.buf);
+        auto um = dev.get_nvfp4_planar_info(*lw.ffn_up.buf);
+        auto dm = dev.get_nvfp4_planar_info(*lw.ffn_down.buf);
+        if (!gm || !um || !dm || !gm->active || !um->active || !dm->active) continue;
+        eligible_layers.push_back(l);
+        per_ffn_bytes = lw.ffn_gate.buf->size_bytes() + lw.ffn_up.buf->size_bytes() + lw.ffn_down.buf->size_bytes();
+        max_w_bytes = std::max({max_w_bytes, lw.ffn_gate.buf->size_bytes(),
+                                lw.ffn_up.buf->size_bytes(), lw.ffn_down.buf->size_bytes()});
+    }
+
+    const std::size_t kHeadroomBytes = (wmode == DFlash2WeightMode::Nf2All) ? (64ull << 20) : ((wmode == DFlash2WeightMode::Nf2MlpFc) ? (24ull << 20) : (260ull << 20));
+    uint32_t n_offload = 0u;
+    if (const char* env_off = std::getenv("SI_DFLASH2_OFFLOAD_FFN")) {
+        n_offload = static_cast<uint32_t>(std::max(0, std::atoi(env_off)));
+    } else if (free_bytes > 0u && free_bytes < need_bytes + kHeadroomBytes && per_ffn_bytes > 0u) {
+        const std::size_t staging_bytes = 2ull * max_w_bytes;
+        const std::size_t deficit = (need_bytes + kHeadroomBytes + staging_bytes) - free_bytes;
+        n_offload = static_cast<uint32_t>((deficit + per_ffn_bytes - 1ull) / per_ffn_bytes);
+    }
+    n_offload = std::min<uint32_t>(n_offload, static_cast<uint32_t>(eligible_layers.size()));
+
+    streamed_ffn_layers_.clear();
+    if (n_offload > 0u) {
+        for (uint32_t k = 0u; k < n_offload; ++k) {
+            const uint32_t idx = static_cast<uint32_t>(
+                ((static_cast<uint64_t>(k) + 1ull) * eligible_layers.size()) / (static_cast<uint64_t>(n_offload) + 1ull));
+            const uint32_t l = eligible_layers[std::min<uint32_t>(idx, static_cast<uint32_t>(eligible_layers.size() - 1u))];
+            auto& lw = layers_[l];
+            if (lw.streamed_ffn.active) continue;
+            auto gm = dev.get_nvfp4_planar_info(*lw.ffn_gate.buf);
+            auto um = dev.get_nvfp4_planar_info(*lw.ffn_up.buf);
+            auto dm = dev.get_nvfp4_planar_info(*lw.ffn_down.buf);
+            if (!gm || !um || !dm) return Status::device_error("Failed to read NVFP4 planar info");
+            lw.streamed_ffn.gate_meta = *gm;
+            lw.streamed_ffn.up_meta = *um;
+            lw.streamed_ffn.down_meta = *dm;
+            lw.streamed_ffn.gate_host.resize(lw.ffn_gate.buf->size_bytes());
+            lw.streamed_ffn.up_host.resize(lw.ffn_up.buf->size_bytes());
+            lw.streamed_ffn.down_host.resize(lw.ffn_down.buf->size_bytes());
+            Status st = dev.copy_from_device(lw.streamed_ffn.gate_host.data(), *lw.ffn_gate.buf, 0u, lw.streamed_ffn.gate_host.size());
+            if (!st) return st;
+            st = dev.copy_from_device(lw.streamed_ffn.up_host.data(), *lw.ffn_up.buf, 0u, lw.streamed_ffn.up_host.size());
+            if (!st) return st;
+            st = dev.copy_from_device(lw.streamed_ffn.down_host.data(), *lw.ffn_down.buf, 0u, lw.streamed_ffn.down_host.size());
+            if (!st) return st;
+            bool pin_ok = true;
+            if (dev.register_host_memory(lw.streamed_ffn.gate_host.data(), lw.streamed_ffn.gate_host.size())) {
+                pinned_ram_regs_.emplace_back(&dev, lw.streamed_ffn.gate_host.data());
+            } else { pin_ok = false; }
+            if (dev.register_host_memory(lw.streamed_ffn.up_host.data(), lw.streamed_ffn.up_host.size())) {
+                pinned_ram_regs_.emplace_back(&dev, lw.streamed_ffn.up_host.data());
+            } else { pin_ok = false; }
+            if (dev.register_host_memory(lw.streamed_ffn.down_host.data(), lw.streamed_ffn.down_host.size())) {
+                pinned_ram_regs_.emplace_back(&dev, lw.streamed_ffn.down_host.data());
+            } else { pin_ok = false; }
+            lw.streamed_ffn.pinned = pin_ok;
+            lw.streamed_ffn.active = true;
+            lw.ffn_gate.buf.reset();
+            lw.ffn_up.buf.reset();
+            lw.ffn_down.buf.reset();
+            streamed_ffn_layers_.push_back(l);
+        }
+        std::sort(streamed_ffn_layers_.begin(), streamed_ffn_layers_.end());
+        dev.trim_prefill_scratch();
+        auto s0 = dev.allocate(max_w_bytes, MemDomain::DeviceLocal);
+        if (!s0) return s0.status();
+        auto s1 = dev.allocate(max_w_bytes, MemDomain::DeviceLocal);
+        if (!s1) return s1.status();
+        ffn_stream_stage_[0] = std::move(*s0);
+        ffn_stream_stage_[1] = std::move(*s1);
+        ffn_stream_dev_ = &dev;
+        decode_graph_state_ = DecodeGraphState::Disabled;
+        single_gpu_graph_eligible_ = false;
+        SI_LOG_INFO("DFlash2 VRAM tiering: streamed %zu evenly-spaced trunk FFN layers (freed %.1f MiB, 2x %.1f MiB staging, free=%.1f MiB)",
+                    streamed_ffn_layers_.size(),
+                    static_cast<double>(streamed_ffn_layers_.size() * per_ffn_bytes) / (1024.0 * 1024.0),
+                    static_cast<double>(max_w_bytes) / (1024.0 * 1024.0),
+                    static_cast<double>(dev.query_free_mem_bytes()) / (1024.0 * 1024.0));
+    }
+
+    auto df_or = DFlash2Drafter::load(path, dev, wmode);
+    if (!df_or) return df_or.status();
+    dflash2_ = std::move(*df_or);
+
+    dflash2_mask_emb_.assign(cfg_.hidden_size, 0.0f);
+    Status mst = lookup_raw_embedding_host(dflash2_->config().mask_token_id, dflash2_mask_emb_.data());
+    if (!mst) return mst;
+    if (dflash2_->config().input_embedding_scale != 1.0f) {
+        const float sc = dflash2_->config().input_embedding_scale;
+        for (float& v : dflash2_mask_emb_) v *= sc;
+    }
+    const bool df_emb_norm = []() {
+        const char* v = std::getenv("SI_DFLASH2_EMBED_NORM");
+        return v && v[0] == '1';
+    }();
+    if (df_emb_norm) {
+        float ss = 0.0f;
+        for (float v : dflash2_mask_emb_) ss += v * v;
+        const float inv_rms = 1.0f / std::sqrt(ss / static_cast<float>(cfg_.hidden_size) + cfg_.rms_norm_eps);
+        for (float& v : dflash2_mask_emb_) v *= inv_rms;
+    }
+    SI_LOG_INFO("DFlash2 ready (free_vram=%.2f GiB)", static_cast<double>(dev.query_free_mem_bytes()) / (1024.0 * 1024.0 * 1024.0));
+    return Status::ok();
+}
+
+StatusOr<std::vector<int32_t>> TransformerModel::generate_dflash2(
+    std::span<const int32_t> prompt_tokens,
+    uint32_t max_new_tokens,
+    const SamplerConfig& sampler_cfg,
+    const std::function<void(int32_t)>& on_token) {
+    reset_kv();
+    dflash2_->reset_kv();
+    dflash2_->reset_stats();
+    Sampler sampler(sampler_cfg);
+    stats_.prompt_tokens = static_cast<uint32_t>(prompt_tokens.size());
+    stats_.generated_tokens = 0u;
+
+    const auto& dfcfg = dflash2_->config();
+    const uint32_t B = dfcfg.block_size;
+    const uint32_t S = dfcfg.draft_steps();
+    const uint32_t H = cfg_.hidden_size;
+    const uint32_t W = dfcfg.sliding_window;
+    const uint32_t P = static_cast<uint32_t>(prompt_tokens.size());
+    const uint32_t tap_global_start = (P > W) ? (P - W) : 0u;
+
+    static const bool df_emb_norm = []() {
+        const char* v = std::getenv("SI_DFLASH2_EMBED_NORM");
+        return v && v[0] == '1';
+    }();
+    static const bool prof_df = []() {
+        const char* v = std::getenv("SI_PROFILE_DFLASH");
+        return v && v[0] == '1';
+    }();
+
+    Timer t_prefill;
+    Status st = Status::ok();
+    std::vector<float> first_logits;
+    uint32_t off = 0u;
+    while (off < P) {
+        const bool in_tap_tail = (off >= tap_global_start);
+        uint32_t chunk = 0u;
+        if (!in_tap_tail) {
+            chunk = std::min<uint32_t>(1024u, tap_global_start - off);
+            dflash2_tap_active_ = false;
+        } else {
+            chunk = std::min<uint32_t>(256u, P - off);
+            if (!(st = dflash2_->ensure_tap_buffer(chunk))) return st;
+            dflash2_tap_active_ = true;
+            dflash2_tap_row_start_ = 0u;
+        }
+        const bool is_last = (off + chunk == P);
+        if (is_last) {
+            auto logits_or = forward(prompt_tokens.subspan(off, chunk), off);
+            dflash2_tap_active_ = false;
+            if (!logits_or) return logits_or.status();
+            first_logits = std::move(*logits_or);
+        } else {
+            auto tr_or = forward_trunk(prompt_tokens.subspan(off, chunk), off);
+            dflash2_tap_active_ = false;
+            if (!tr_or) return tr_or.status();
+        }
+        if (in_tap_tail) {
+            if (!(st = dflash2_->run_context_pass(chunk, off))) return st;
+        }
+        off += chunk;
+    }
+    dflash2_->trim_prefill_scratch();
+    if (plan_.lm_head_device) plan_.lm_head_device->trim_prefill_scratch();
+    stats_.prefill_ms = t_prefill.elapsed_ms();
+
+    std::vector<int32_t> generated;
+    generated.reserve(max_new_tokens);
+    uint32_t pos = P;
+
+    Timer t_decode;
+    int32_t anchor = sampler.sample(first_logits);
+    generated.push_back(anchor);
+    ++stats_.generated_tokens;
+    if (on_token) on_token(anchor);
+    if (anchor == cfg_.eos_token_id || generated.size() >= max_new_tokens ||
+        (gen_cancel_ && gen_cancel_->load(std::memory_order_relaxed))) {
+        stats_.decode_ms = t_decode.elapsed_ms();
+        return generated;
+    }
+
+    std::vector<float> block_emb(static_cast<std::size_t>(B) * H, 0.0f);
+    for (uint32_t r = 1u; r < B; ++r) {
+        std::memcpy(block_emb.data() + static_cast<std::size_t>(r) * H,
+                    dflash2_mask_emb_.data(), static_cast<std::size_t>(H) * sizeof(float));
+    }
+
+    Device& ldev = *plan_.lm_head_device;
+    auto& lsc = scratch_for(ldev);
+    auto logits_buf_or = ensure_scratch(ldev, lsc.logits, static_cast<std::size_t>(B) * cfg_.vocab_size * sizeof(float));
+    if (!logits_buf_or) return logits_buf_or.status();
+    if (!(st = dflash2_->ensure_tap_buffer(B))) return st;
+
+    const bool greedy = (sampler_cfg.temperature <= 0.0f);
+    std::vector<int32_t> verify_tokens(B, 0);
+
+    while (generated.size() < max_new_tokens) {
+        if (gen_cancel_ && gen_cancel_->load(std::memory_order_relaxed)) break;
+
+        if (pos + B > kv_cache_.max_seq_len()) {
+            int32_t one[1] = {anchor};
+            auto l_or = forward(one, pos);
+            if (!l_or) return l_or.status();
+            anchor = sampler.sample(*l_or);
+            ++pos;
+            generated.push_back(anchor);
+            ++stats_.generated_tokens;
+            if (on_token) on_token(anchor);
+            if (anchor == cfg_.eos_token_id) break;
+            continue;
+        }
+
+        if (!(st = lookup_raw_embedding_host(anchor, block_emb.data()))) return st;
+        if (dfcfg.input_embedding_scale != 1.0f) {
+            const float sc = dfcfg.input_embedding_scale;
+            for (uint32_t d = 0u; d < H; ++d) block_emb[d] *= sc;
+        }
+        if (df_emb_norm) {
+            float ss = 0.0f;
+            for (uint32_t d = 0u; d < H; ++d) ss += block_emb[d] * block_emb[d];
+            const float inv_rms = 1.0f / std::sqrt(ss / static_cast<float>(H) + cfg_.rms_norm_eps);
+            for (uint32_t d = 0u; d < H; ++d) block_emb[d] *= inv_rms;
+        }
+
+        auto draft_or = dflash2_->draft_block(anchor, pos, block_emb.data(),
+                                              *lm_head_.buf, lm_head_.dtype,
+                                              **logits_buf_or, cfg_.output_multiplier);
+        if (!draft_or) return draft_or.status();
+        const auto& draft = *draft_or;
+
+        verify_tokens[0] = anchor;
+        for (uint32_t i = 0u; i < S; ++i) verify_tokens[i + 1u] = draft[i];
+
+        const auto tv0 = std::chrono::steady_clock::now();
+        dflash2_tap_active_ = true;
+        dflash2_tap_row_start_ = 0u;
+        uint32_t accepted = 0u;
+        int32_t next_anchor = 0;
+
+        if (greedy) {
+            auto pred_or = forward_greedy_batch(verify_tokens, pos);
+            dflash2_tap_active_ = false;
+            if (!pred_or) return pred_or.status();
+            const auto& pred = *pred_or;
+            while (accepted < S && pred[accepted] == draft[accepted]) ++accepted;
+            next_anchor = pred[accepted];
+        } else {
+            auto lbatch_or = forward_logits_batch(verify_tokens, pos);
+            dflash2_tap_active_ = false;
+            if (!lbatch_or) return lbatch_or.status();
+            const auto& lbatch = *lbatch_or;
+            bool rejected = false;
+            for (uint32_t i = 0u; i < S; ++i) {
+                auto [ok, tok] = sampler.verify_speculative_token(lbatch[i], draft[i]);
+                if (ok) {
+                    ++accepted;
+                } else {
+                    next_anchor = tok;
+                    rejected = true;
+                    break;
+                }
+            }
+            if (!rejected) {
+                next_anchor = sampler.sample(lbatch[S]);
+            }
+        }
+        if (prof_df) {
+            dflash2_->stats().verify_ms +=
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tv0).count();
+        }
+
+        auto& ds = dflash2_->stats();
+        ++ds.steps;
+        ds.proposed += S;
+        ds.accepted += accepted;
+        ++ds.bonus;
+
+        const uint32_t n_commit = accepted + 1u;
+        truncate_kv(pos + n_commit);
+
+        bool done = false;
+        for (uint32_t i = 0u; i < accepted && generated.size() < max_new_tokens; ++i) {
+            const int32_t tok = draft[i];
+            generated.push_back(tok);
+            ++stats_.generated_tokens;
+            if (on_token) on_token(tok);
+            if (tok == cfg_.eos_token_id) { done = true; break; }
+            if (gen_cancel_ && gen_cancel_->load(std::memory_order_relaxed)) { done = true; break; }
+        }
+        if (!done && generated.size() < max_new_tokens) {
+            generated.push_back(next_anchor);
+            ++stats_.generated_tokens;
+            if (on_token) on_token(next_anchor);
+            if (next_anchor == cfg_.eos_token_id) done = true;
+        }
+        if (done || generated.size() >= max_new_tokens) break;
+
+        if (!(st = dflash2_->run_context_pass(n_commit, pos))) return st;
+        pos += n_commit;
+        anchor = next_anchor;
+    }
+
     stats_.decode_ms = t_decode.elapsed_ms();
     return generated;
 }

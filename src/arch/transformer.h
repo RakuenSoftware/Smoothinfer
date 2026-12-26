@@ -22,6 +22,7 @@
 #include "runtime/gdn.h"
 #include "runtime/kv_cache.h"
 #include "runtime/lora.h"
+#include "arch/dflash2.h"
 #include "runtime/qwen4_ple.h"
 #include "runtime/sampler.h"
 #include "smoothinfer/hal.h"
@@ -203,6 +204,11 @@ public:
 
     // Native Qwen4 blk.40 MTP speculative decoding control (0 = disabled, 1..5 = draft depth).
     bool has_native_mtp() const noexcept { return qwen4_mtp_.active; }
+    // DFlash2 block-diffusion speculative decoding (e.g. Muse Glimmer 1.5 NVFP4 assistant).
+    Status load_dflash2_model(const std::string& path);
+    bool has_dflash2() const noexcept { return dflash2_ != nullptr; }
+    const DFlash2Stats& dflash2_stats() const noexcept { return dflash2_ ? dflash2_->stats() : empty_dflash2_stats_; }
+    void reset_dflash2_stats() noexcept { if (dflash2_) dflash2_->reset_stats(); }
     void set_mtp_draft_k(uint32_t k) noexcept { mtp_draft_k_ = k; }
     uint32_t mtp_draft_k() const noexcept { return mtp_draft_k_; }
     bool has_gpu_expert_cache() const noexcept { return gpu_exp_cache_.active() || !gpu_exp_caches_.empty(); }
@@ -330,6 +336,17 @@ private:
         WeightBuf post_ffn_norm;     // Optional Gemma 2/3 post-feedforward RMSNorm
         // Dense FFN
         WeightBuf ffn_gate, ffn_up, ffn_down;
+        // Optional pinned-RAM async-streamed planar NVFP4 FFN (for 16GB VRAM + DFlash2 headroom)
+        struct StreamedFfn {
+            bool active = false;
+            std::vector<uint8_t> gate_host;
+            std::vector<uint8_t> up_host;
+            std::vector<uint8_t> down_host;
+            Device::Nvfp4PlanarInfo gate_meta{};
+            Device::Nvfp4PlanarInfo up_meta{};
+            Device::Nvfp4PlanarInfo down_meta{};
+            bool pinned = false;
+        } streamed_ffn;
         // MoE FFN
         WeightBuf moe_router;
         WeightBuf moe_exp_probs_b;    // Optional router selection bias [E] F32 (NemoChonk)
@@ -940,6 +957,22 @@ private:
         }
     };
     BufferPtr weightless_emb_norm_buf_; // [H] F32 ones for GPU weightless embedding RMSNorm (Muse Glimmer)
+    // DFlash2 block-diffusion drafter state
+    std::unique_ptr<DFlash2Drafter> dflash2_;
+    DFlash2Stats empty_dflash2_stats_{};
+    bool dflash2_tap_active_ = false;
+    uint32_t dflash2_tap_row_start_ = 0u;
+    std::vector<float> dflash2_mask_emb_;
+    // Interleaved async-streamed dense FFN layers (when VRAM < trunk + DFlash2)
+    std::vector<uint32_t> streamed_ffn_layers_;
+    BufferPtr ffn_stream_stage_[2];
+    Device* ffn_stream_dev_ = nullptr;
+    Status lookup_raw_embedding_host(int32_t tok, float* dst);
+    StatusOr<std::vector<int32_t>> generate_dflash2(
+        std::span<const int32_t> prompt_tokens,
+        uint32_t max_new_tokens,
+        const SamplerConfig& sampler_cfg,
+        const std::function<void(int32_t)>& on_token);
     mutable CoSlot co_gpu_slot_;
     mutable CoSlot co_npu_slot_;
 };

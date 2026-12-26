@@ -229,10 +229,11 @@ void ContinuousBatchScheduler::loop() {
                     const bool want_spec_fast =
                         !slot.in_decode && slot.prefill_pos == 0u &&
                         !slot.req.grammar && slot.req.max_tokens > 0u &&
-                        slot.req.sampler.temperature <= 0.0f &&
-                        cfg.final_logit_softcapping <= 0.0f &&
-                        ((model_.has_native_mtp() && model_.mtp_draft_k() > 0u) ||
-                         model_.has_gpu_expert_cache());
+                        (model_.has_dflash2() ||
+                         (slot.req.sampler.temperature <= 0.0f &&
+                          cfg.final_logit_softcapping <= 0.0f &&
+                          ((model_.has_native_mtp() && model_.mtp_draft_k() > 0u) ||
+                           model_.has_gpu_expert_cache())));
                     if (want_spec_fast) {
                         if (Status bst = bind_slot_kv(solo_idx); !bst) {
                             finish_slot(slot, bst);
