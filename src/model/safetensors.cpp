@@ -1865,15 +1865,17 @@ void parse_hf_config_json(const JsonValue& root, ModelConfig& cfg) {
         else if (m == "qwen3") cfg.arch = "qwen3";
         else if (m == "qwen2") cfg.arch = "qwen2";
         else if (m == "gemma4_text" || m == "gemma4" || m == "gemma4_unified" || m == "gemma4_unified_text") cfg.arch = "gemma4";
-        else if (m == "gemma3_text" || m == "gemma3") cfg.arch = "gemma3";
+        else if (m == "gemma3_text" || m == "gemma3" || m == "gemma3n_text" || m == "gemma3n") cfg.arch = "gemma3";
         else if (m == "gemma2") cfg.arch = "gemma2";
         else if (m == "gemma") cfg.arch = "gemma";
         else if (m == "mistral" || m == "mixtral" || m == "mistral3" || m == "ministral" || m == "ministral3") cfg.arch = "mistral";
         else if (m == "llama4" || m == "llama4_text") cfg.arch = "llama4";
-        else if (m == "glm4_moe") cfg.arch = "glm4moe";
-        else if (m == "deepseek_v2" || m == "deepseek_v3") cfg.arch = "deepseek2";
+        else if (m == "glm4_moe" || m == "glm4_moe_lite") cfg.arch = "glm4moe";
+        else if (m == "deepseek_v2" || m == "deepseek_v3" || m == "kimi_k2") cfg.arch = "deepseek2";
         else if (m == "muse_glimmer" || m == "muse_glimmer_text" || m == "museglimmer") cfg.arch = "museglimmer";
         else if (m == "bailing_moe" || m == "bailing_moe_v3") cfg.arch = "deepseek2";
+        else if (m == "cohere2") cfg.arch = "cohere";
+        else if (m == "granitemoe" || m == "granitemoehybrid") cfg.arch = "granite";
         else cfg.arch = m;
     };
     if (text_cfg) {
@@ -1921,8 +1923,14 @@ void parse_hf_config_json(const JsonValue& root, ModelConfig& cfg) {
     if (const auto* em = find_cfg("embedding_multiplier"); em && em->is_number() && em->as_double() > 0.0) {
         cfg.embedding_scale = static_cast<float>(em->as_double());
     }
+    if (const auto* rm = find_cfg("residual_multiplier"); rm && rm->is_number() && rm->as_double() > 0.0) {
+        cfg.residual_multiplier = static_cast<float>(rm->as_double());
+    }
     if (const auto* am = find_cfg("attention_multiplier"); am && am->is_number() && am->as_double() > 0.0) {
         cfg.attn_scale = static_cast<float>(am->as_double());
+    }
+    if (const auto* qpas = find_cfg("query_pre_attn_scalar"); qpas && qpas->is_number() && qpas->as_double() > 0.0 && cfg.attn_scale == 0.0f) {
+        cfg.attn_scale = static_cast<float>(1.0 / std::sqrt(qpas->as_double()));
     }
     read_f32("rope_theta", cfg.rope_theta);
     if (const auto* lrt = find_cfg("layer_rope_theta"); lrt && lrt->is_array()) {
@@ -1955,6 +1963,18 @@ void parse_hf_config_json(const JsonValue& root, ModelConfig& cfg) {
     read_u32("moe_intermediate_size", cfg.moe_intermediate_size);
     read_u32("shared_expert_intermediate_size", cfg.shared_expert_intermediate_size);
     read_u32("moe_shared_expert_intermediate_size", cfg.shared_expert_intermediate_size);
+    uint32_t n_shared_experts = 0u;
+    read_u32("n_shared_experts", n_shared_experts);
+    if (n_shared_experts > 0u && cfg.shared_expert_intermediate_size == 0u) {
+        const uint32_t eff_moe_ff = (cfg.moe_intermediate_size > 0u) ? cfg.moe_intermediate_size : cfg.intermediate_size;
+        if (eff_moe_ff > 0u) cfg.shared_expert_intermediate_size = n_shared_experts * eff_moe_ff;
+    }
+    if (const auto* sf = find_cfg("scoring_func"); sf && sf->is_string() && sf->as_string() == "sigmoid") {
+        cfg.expert_gating_sigmoid = true;
+    }
+    if (const auto* rsf = find_cfg("routed_scaling_factor"); rsf && rsf->is_number() && rsf->as_double() > 0.0) {
+        cfg.expert_weights_scale = static_cast<float>(rsf->as_double());
+    }
     uint32_t global_head_dim = 0;
     uint32_t num_global_kv_heads = 0;
     read_u32("global_head_dim", global_head_dim);
@@ -2211,6 +2231,18 @@ void parse_hf_config_json(const JsonValue& root, ModelConfig& cfg) {
         } else if (cfg.arch == "gemma3" && cfg.sliding_window > 0 && cfg.sliding_window_pattern == 0) {
             cfg.sliding_window_pattern = 6;
         }
+        if (cfg.num_layers > 0 && cfg.layer_rope_theta.empty()) {
+            if (const auto* rl = find_cfg("rope_local_base_freq"); rl && rl->is_number() && rl->as_double() > 0.0) {
+                const float local_th = static_cast<float>(rl->as_double());
+                const float global_th = (cfg.rope_theta > 0.0f) ? cfg.rope_theta : 1000000.0f;
+                if (local_th != global_th) {
+                    cfg.layer_rope_theta.resize(cfg.num_layers);
+                    for (uint32_t l = 0; l < cfg.num_layers; ++l) {
+                        cfg.layer_rope_theta[l] = cfg.is_full_attn_layer(l) ? global_th : local_th;
+                    }
+                }
+            }
+        }
     } else if (cfg.arch == "museglimmer") {
         cfg.use_gelu = false;
         cfg.rms_norm_add_one = true;
@@ -2239,8 +2271,12 @@ void parse_hf_config_json(const JsonValue& root, ModelConfig& cfg) {
     if (const auto* v = find_cfg("norm_topk_prob"); v && v->is_bool()) {
         cfg.norm_topk_prob = v->as_bool();
     }
-    if (const auto* v = find_cfg("bos_token_id"); v && v->is_number()) {
-        cfg.bos_token_id = static_cast<int32_t>(v->as_int());
+    if (const auto* v = find_cfg("bos_token_id")) {
+        if (v->is_number()) {
+            cfg.bos_token_id = static_cast<int32_t>(v->as_int());
+        } else if (v->is_array() && !v->as_array().empty() && v->as_array()[0].is_number()) {
+            cfg.bos_token_id = static_cast<int32_t>(v->as_array()[0].as_int());
+        }
     }
     if (const auto* v = find_cfg("eos_token_id")) {
         if (v->is_number()) {
@@ -2309,17 +2345,36 @@ void parse_hf_tokenizer_json(const JsonValue& root, TokenizerSpec& tok) {
             const auto* idv = item.find("id");
             const auto* content = item.find("content");
             if (idv && content && idv->is_number() && content->is_string()) {
-                const std::size_t id = static_cast<std::size_t>(idv->as_int());
+                const int64_t raw_id = idv->as_int();
+                if (raw_id < 0) continue;
+                const std::size_t id = static_cast<std::size_t>(raw_id);
                 if (id >= tok.vocab.size()) tok.vocab.resize(id + 1);
                 tok.vocab[id] = content->as_string();
+                const auto* sp = item.find("special");
+                if (sp && sp->is_bool() && sp->as_bool()) {
+                    tok.special_token_ids.push_back(static_cast<int32_t>(raw_id));
+                }
             }
         }
     }
 
-    if (const auto* dec = root.find("decoder"); dec && dec->is_object()) {
-        if (const auto* dt = dec->find("type"); dt && dt->is_string() && dt->as_string() == "ByteLevel") {
-            tok.byte_level_bpe = true;
+    auto has_byte_level = [](const auto& self, const JsonValue* node) -> bool {
+        if (!node || !node->is_object()) return false;
+        if (const auto* t = node->find("type"); t && t->is_string() && t->as_string() == "ByteLevel") {
+            return true;
         }
+        for (const char* key : {"pretokenizers", "decoders"}) {
+            if (const auto* arr = node->find(key); arr && arr->is_array()) {
+                for (const auto& sub : arr->as_array()) {
+                    if (self(self, &sub)) return true;
+                }
+            }
+        }
+        return false;
+    };
+    if (has_byte_level(has_byte_level, root.find("decoder")) ||
+        has_byte_level(has_byte_level, root.find("pre_tokenizer"))) {
+        tok.byte_level_bpe = true;
     }
     if (const auto* merges = model->find("merges"); merges && merges->is_array()) {
         tok.merges.reserve(merges->as_array().size());
@@ -2329,12 +2384,6 @@ void parse_hf_tokenizer_json(const JsonValue& root, TokenizerSpec& tok) {
             } else if (m.is_array() && m.as_array().size() == 2) {
                 tok.merges.push_back(m.as_array()[0].as_string() + " " + m.as_array()[1].as_string());
             }
-        }
-    }
-
-    if (const auto* pt = root.find("pre_tokenizer"); pt && pt->is_object()) {
-        if (const auto* ptt = pt->find("type"); ptt && ptt->is_string() && ptt->as_string() == "ByteLevel") {
-            tok.byte_level_bpe = true;
         }
     }
 }
@@ -3078,7 +3127,9 @@ void parse_tekken_json(const JsonValue& root, TokenizerSpec& tok) {
     }
     if (max_id == 0) return;
 
-    tok.model_type = "unigram";
+    tok.model_type = "bpe";
+    tok.byte_level_bpe = false;
+    tok.merges.clear();
     tok.vocab.assign(max_id, "");
     tok.scores.assign(max_id, -1e6f);
 
@@ -3092,6 +3143,7 @@ void parse_tekken_json(const JsonValue& root, TokenizerSpec& tok) {
                 if (id < tok.vocab.size()) {
                     tok.vocab[id] = sv->as_string();
                     tok.scores[id] = 0.0f;
+                    tok.special_token_ids.push_back(static_cast<int32_t>(id));
                 }
             }
         }
@@ -3326,8 +3378,26 @@ void load_sibling_tokenizer(const std::string& dir_path, TokenizerSpec& tok, con
             auto j = parse_json(*txt);
             if (j && j->is_object()) {
                 if (tok.chat_template.empty()) {
-                    if (const auto* ct = j->find("chat_template"); ct && ct->is_string()) {
-                        tok.chat_template = ct->as_string();
+                    if (const auto* ct = j->find("chat_template")) {
+                        if (ct->is_string()) {
+                            tok.chat_template = ct->as_string();
+                        } else if (ct->is_array()) {
+                            std::string first_tmpl;
+                            for (const auto& ent : ct->as_array()) {
+                                if (!ent.is_object()) continue;
+                                const auto* tv = ent.find("template");
+                                if (!tv || !tv->is_string()) continue;
+                                if (first_tmpl.empty()) first_tmpl = tv->as_string();
+                                const auto* nv = ent.find("name");
+                                if (nv && nv->is_string() && nv->as_string() == "default") {
+                                    tok.chat_template = tv->as_string();
+                                    break;
+                                }
+                            }
+                            if (tok.chat_template.empty() && !first_tmpl.empty()) {
+                                tok.chat_template = std::move(first_tmpl);
+                            }
+                        }
                     }
                 }
                 if (const auto* ab = j->find("add_bos_token"); ab && ab->is_bool()) {

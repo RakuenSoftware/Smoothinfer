@@ -253,6 +253,34 @@ int main() {
         SI_CHECK(p_dedup.layers[0].attn_device == hip);
         std::cout << "  [OK] Same-GPU auto-placement dedup ({hip:0,vulkan:0,cpu:0} -> " << p_dedup.parallel_mode
                   << " on " << p_dedup.layers[0].attn_device->info().id << ", cuts=0)\n";
+
+        // On hip:0 (no DMA-BUF), --apu-hybrid selects 2-way hip:0+cpu:0 without NPU power/DDR5 contention,
+        // while explicit --npu-hybrid attaches xdna:0; vulkan:0 (supports DMA-BUF) keeps 3-way under --apu-hybrid.
+        if (si::Device* npu = reg.find_device("xdna:0"); npu != nullptr &&
+            hip->info().unified_memory && hip->info().coherent_host_group_id != 0 &&
+            hip->info().coherent_host_group_id == cpu->info().coherent_host_group_id &&
+            hip->info().coherent_host_group_id == npu->info().coherent_host_group_id) {
+            si::PlacementOptions apu_opts{};
+            apu_opts.enable_apu_hybrid = true;
+            auto p_hip_apu = *si::PlacementPlanner::plan(cfg_big, {hip, npu, cpu}, apu_opts);
+            SI_CHECK(p_hip_apu.layers[0].attn_device == hip);
+            SI_CHECK(p_hip_apu.layers[0].co_prefill_device == cpu);
+            SI_CHECK(p_hip_apu.layers[0].prefill_gemm_device == nullptr);
+
+            si::PlacementOptions npu_opts{};
+            npu_opts.enable_npu_hybrid = true;
+            auto p_hip_npu = *si::PlacementPlanner::plan(cfg_big, {hip, npu, cpu}, npu_opts);
+            SI_CHECK(p_hip_npu.layers[0].attn_device == hip);
+            SI_CHECK(p_hip_npu.layers[0].prefill_gemm_device == npu);
+
+            if (vk->info().supports_dmabuf) {
+                auto p_vk_apu = *si::PlacementPlanner::plan(cfg_big, {vk, npu, cpu}, apu_opts);
+                SI_CHECK(p_vk_apu.layers[0].attn_device == vk);
+                SI_CHECK(p_vk_apu.layers[0].co_prefill_device == cpu);
+                SI_CHECK(p_vk_apu.layers[0].prefill_gemm_device == npu);
+            }
+            std::cout << "  [OK] --apu-hybrid defaults: hip:0 -> 2-way hip:0+cpu:0, --npu-hybrid -> xdna:0, vulkan:0 -> 3-way\n";
+        }
     }
 
     fs::remove_all(tmp_dir);

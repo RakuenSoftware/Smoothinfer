@@ -95,7 +95,9 @@ StatusOr<WeightBuf> mtp_upload_row_slice(Device& dev, const WeightTensor& wt,
     const uint64_t cols = wt.shape.empty() ? 0 : static_cast<uint64_t>(wt.shape.back());
     const std::size_t rb = dtype_nbytes(wt.dtype, cols);
     const auto* src = static_cast<const uint8_t*>(wt.data) + static_cast<std::size_t>(row_start) * rb;
-    return mtp_upload_raw(dev, wt.dtype, src, row_count, cols, force_f32, quantize_bf16_q8_0);
+    auto up = mtp_upload_raw(dev, wt.dtype, src, row_count, cols, force_f32, quantize_bf16_q8_0);
+    if (up) up->tensor_scale *= wt.tensor_scale;
+    return up;
 }
 
 StatusOr<WeightBuf> mtp_upload_col_slice(Device& dev, const WeightTensor& wt,
@@ -111,14 +113,31 @@ StatusOr<WeightBuf> mtp_upload_col_slice(Device& dev, const WeightTensor& wt,
     }
     const std::size_t src_rb = dtype_nbytes(wt.dtype, total_cols);
     const std::size_t dst_rb = dtype_nbytes(wt.dtype, col_count);
-    const std::size_t col_off = (col_start / blk_el) * blk_sz;
     const auto* src = static_cast<const uint8_t*>(wt.data);
     std::vector<uint8_t> packed(static_cast<std::size_t>(rows) * dst_rb);
-    for (uint64_t r = 0; r < rows; ++r) {
-        std::memcpy(packed.data() + static_cast<std::size_t>(r) * dst_rb,
-                    src + static_cast<std::size_t>(r) * src_rb + col_off, dst_rb);
+    if (wt.dtype == DType::MXFP8 || wt.dtype == DType::NVFP4_SPLIT) {
+        const bool is_mx8 = (wt.dtype == DType::MXFP8);
+        const std::size_t src_data_b = is_mx8 ? static_cast<std::size_t>(total_cols) : static_cast<std::size_t>(total_cols >> 1u);
+        const std::size_t dst_data_b = is_mx8 ? static_cast<std::size_t>(col_count)  : static_cast<std::size_t>(col_count >> 1u);
+        const std::size_t data_off   = is_mx8 ? static_cast<std::size_t>(col_start)  : static_cast<std::size_t>(col_start >> 1u);
+        const std::size_t sc_off     = is_mx8 ? static_cast<std::size_t>(col_start >> 5u) : static_cast<std::size_t>(col_start >> 4u);
+        const std::size_t sc_cnt     = is_mx8 ? static_cast<std::size_t>(col_count >> 5u) : static_cast<std::size_t>(col_count >> 4u);
+        for (uint64_t r = 0; r < rows; ++r) {
+            const uint8_t* sr = src + static_cast<std::size_t>(r) * src_rb;
+            uint8_t* dr = packed.data() + static_cast<std::size_t>(r) * dst_rb;
+            std::memcpy(dr, sr + data_off, dst_data_b);
+            std::memcpy(dr + dst_data_b, sr + src_data_b + sc_off, sc_cnt);
+        }
+    } else {
+        const std::size_t col_off = (col_start / blk_el) * blk_sz;
+        for (uint64_t r = 0; r < rows; ++r) {
+            std::memcpy(packed.data() + static_cast<std::size_t>(r) * dst_rb,
+                        src + static_cast<std::size_t>(r) * src_rb + col_off, dst_rb);
+        }
     }
-    return mtp_upload_raw(dev, wt.dtype, packed.data(), rows, col_count, false, quantize_bf16_q8_0);
+    auto up = mtp_upload_raw(dev, wt.dtype, packed.data(), rows, col_count, false, quantize_bf16_q8_0);
+    if (up) up->tensor_scale *= wt.tensor_scale;
+    return up;
 }
 
 StatusOr<WeightBuf> mtp_upload_stacked_exps_ff(Device& dev, const WeightTensor& wt,
@@ -856,8 +875,9 @@ Status TransformerModel::mtp_run_block_tp2(std::span<const int32_t> next_tokens,
                 float* dst = emb_host.data() + static_cast<std::size_t>(t) * H;
                 if (tid >= 0 && static_cast<uint64_t>(tid) < host_tok_embd_.num_rows) {
                     dequantize_row(host_tok_embd_.dtype, tb + static_cast<uint64_t>(tid) * host_tok_embd_.row_bytes, dst, H);
-                    if (cfg_.embedding_scale != 1.0f) {
-                        for (uint32_t d = 0; d < H; ++d) dst[d] *= cfg_.embedding_scale;
+                    const float escale = host_tok_embd_scale_ * cfg_.embedding_scale;
+                    if (escale != 1.0f) {
+                        for (uint32_t d = 0; d < H; ++d) dst[d] *= escale;
                     }
                 }
             }
@@ -880,7 +900,7 @@ Status TransformerModel::mtp_run_block_tp2(std::span<const int32_t> next_tokens,
             }
             if (!(st = devs[r]->op_embedding(*streams[r], *te.buf, **id_b, **eb,
                                              {.tokens = seq_q, .hidden_dim = H, .vocab_size = cfg_.vocab_size,
-                                              .weight_dtype = te.dtype, .scale = cfg_.embedding_scale}))) return st;
+                                              .weight_dtype = te.dtype, .scale = te.tensor_scale * cfg_.embedding_scale}))) return st;
             emb_b[r] = *eb;
         }
     }
@@ -1425,7 +1445,7 @@ StatusOr<std::vector<int32_t>> TransformerModel::generate_mtp_tp2(
     generated.push_back(cur_tok);
     ++stats_.generated_tokens;
     if (on_token) on_token(cur_tok);
-    if (cur_tok == cfg_.eos_token_id || generated.size() >= max_new_tokens) {
+    if (cfg_.is_eos_token(cur_tok) || generated.size() >= max_new_tokens) {
         stats_.decode_ms = t_decode.elapsed_ms();
         return generated;
     }
@@ -1477,8 +1497,9 @@ StatusOr<std::vector<int32_t>> TransformerModel::generate_mtp_tp2(
                 float* dst = emb_host.data() + static_cast<std::size_t>(t) * H;
                 if (tid >= 0 && static_cast<uint64_t>(tid) < host_tok_embd_.num_rows) {
                     dequantize_row(host_tok_embd_.dtype, tb + static_cast<uint64_t>(tid) * host_tok_embd_.row_bytes, dst, H);
-                    if (cfg_.embedding_scale != 1.0f) {
-                        for (uint32_t d = 0u; d < H; ++d) dst[d] *= cfg_.embedding_scale;
+                    const float escale = host_tok_embd_scale_ * cfg_.embedding_scale;
+                    if (escale != 1.0f) {
+                        for (uint32_t d = 0u; d < H; ++d) dst[d] *= escale;
                     }
                 }
             }
@@ -1570,8 +1591,9 @@ StatusOr<std::vector<int32_t>> TransformerModel::generate_mtp_tp2(
                 float* dst = emb_host.data() + static_cast<std::size_t>(t) * H;
                 if (tid >= 0 && static_cast<uint64_t>(tid) < host_tok_embd_.num_rows) {
                     dequantize_row(host_tok_embd_.dtype, tb + static_cast<uint64_t>(tid) * host_tok_embd_.row_bytes, dst, H);
-                    if (cfg_.embedding_scale != 1.0f) {
-                        for (uint32_t d = 0u; d < H; ++d) dst[d] *= cfg_.embedding_scale;
+                    const float escale = host_tok_embd_scale_ * cfg_.embedding_scale;
+                    if (escale != 1.0f) {
+                        for (uint32_t d = 0u; d < H; ++d) dst[d] *= escale;
                     }
                 }
             }
@@ -2037,7 +2059,7 @@ StatusOr<std::vector<int32_t>> TransformerModel::generate_mtp_tp2(
             generated.push_back(drafts[j]);
             ++stats_.generated_tokens;
             if (on_token) on_token(drafts[j]);
-            if (drafts[j] == cfg_.eos_token_id || generated.size() >= max_new_tokens) {
+            if (cfg_.is_eos_token(drafts[j]) || generated.size() >= max_new_tokens) {
                 done = true;
                 break;
             }
@@ -2046,7 +2068,7 @@ StatusOr<std::vector<int32_t>> TransformerModel::generate_mtp_tp2(
             generated.push_back(bonus);
             ++stats_.generated_tokens;
             if (on_token) on_token(bonus);
-            if (bonus == cfg_.eos_token_id || generated.size() >= max_new_tokens) {
+            if (cfg_.is_eos_token(bonus) || generated.size() >= max_new_tokens) {
                 done = true;
             }
         }

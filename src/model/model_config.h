@@ -68,6 +68,7 @@ struct ModelConfig {
     float qk_scale_factor = 1.0f;          // Query scale multiplier after Q RMSNorm (Muse Glimmer=3.87)
     float post_norm_eps = 0.0f;            // Optional distinct eps for post-attn/post-FFN norms (Muse Glimmer=1e-8)
     float output_multiplier = 1.0f;        // Pre-softcap logits scale multiplier (Muse Glimmer=0.196116)
+    float residual_multiplier = 1.0f;      // Residual branch multiplier (IBM Granite 3/4)
     float embedding_scale = 1.0f;          // sqrt(hidden_size) for Gemma
     uint32_t sliding_window = 0;           // 0 = full causal; >0 = sliding window size
     uint32_t sliding_window_pattern = 0;   // 0 = all layers use sliding_window; N>0 = every Nth layer is global
@@ -262,6 +263,7 @@ struct TokenizerSpec {
     std::vector<std::string> vocab;
     std::vector<float> scores;
     std::vector<std::string> merges;  // "a b" pairs for BPE
+    std::vector<int32_t> special_token_ids;  // Explicit control/special token IDs (GGUF token_type==3, HF added_tokens special, Tekken)
     std::string chat_template;        // Jinja2 chat template from GGUF or tokenizer_config.json
     int32_t bos_id = 1;
     int32_t eos_id = 2;

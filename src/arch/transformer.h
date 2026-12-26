@@ -289,7 +289,7 @@ private:
         WeightBuf attn_norm;
         WeightBuf wq, wk, wv, wo;
         WeightBuf attn_gate;         // Optional separate attention output gate (Muse Glimmer self_attn.gate_proj)
-        WeightBuf bq, bk, bv;        // Optional Qwen2 biases
+        WeightBuf bq, bk, bv, bo;    // Optional attention Q/K/V/O biases
         WeightBuf q_norm, k_norm;    // Optional Qwen3/Gemma3/Qwen4 QK RMSNorm
         WeightBuf post_attn_norm;    // Optional Gemma 2/3/4 post-attention RMSNorm
         bool attn_has_output_gate = false;
@@ -363,6 +363,7 @@ private:
         } streamed_ffn;
         // MoE FFN
         WeightBuf moe_router;
+        WeightBuf moe_router_bias;    // Optional MoE router logit bias [E] F32 (GPT-OSS / Mixtral-bias)
         WeightBuf moe_exp_probs_b;    // Optional router selection bias [E] F32 (NemoChonk)
         std::vector<float> moe_exp_probs_b_host;
         WeightBuf moe_latent_down;    // Optional latent MoE projection [moe_latent_size, H]
@@ -465,6 +466,7 @@ private:
         WeightBuf* target = nullptr;
         BufferPtr orig_buf;
         DType orig_dtype = DType::F32;
+        float orig_tensor_scale = 1.0f;
     };
 
     // Tier 1: Unified Dynamic GPU Hot-Expert VRAM Cache shared across all host-backed MoE layers

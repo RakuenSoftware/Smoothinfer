@@ -683,7 +683,7 @@ StatusOr<GenerationResult> FleetScheduler::execute_generation(ModelSlot& slot,
         const int32_t next_tok = has_fast_tok
                                      ? fast_tok
                                      : (grammar
-                                            ? sampler.sample(cur_logits, grammar, cfg.eos_token_id)
+                                            ? sampler.sample(cur_logits, grammar, cfg.eos_token_id, cfg.eos_token_ids)
                                             : sampler.sample(cur_logits));
         has_fast_tok = false;
         if (cfg.is_eos_token(next_tok)) {

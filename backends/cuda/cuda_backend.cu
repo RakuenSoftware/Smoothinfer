@@ -983,7 +983,8 @@ public:
         info_.clock_mhz = clock_khz > 0 ? static_cast<uint32_t>(clock_khz / 1000) : 0u;
         info_.supported_ops = OpBit::CoreM0 | OpBit::MoeRoute;
         info_.supported_quants = QuantBit::F32 | QuantBit::F16 | QuantBit::BF16 |
-                                 QuantBit::FP8_E4M3 | QuantBit::MXFP4 | QuantBit::NVFP4 | QuantBit::NVFP4_SPLIT | QuantBit::AllGgml;
+                                 QuantBit::FP8_E4M3 | QuantBit::I8 | QuantBit::MXFP4 | QuantBit::MXFP8 |
+                                 QuantBit::NVFP4 | QuantBit::NVFP4_SPLIT | QuantBit::AllGgml;
         has_tensor_cores_ = (prop.major > 7) || (prop.major == 7 && prop.minor >= 5);
         has_int8_mma_ = (prop.major >= 8);
         has_fp4_tc_ = (prop.major >= 12);

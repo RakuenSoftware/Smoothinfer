@@ -43,7 +43,8 @@ public:
 
     // Grammar-constrained sampling with O(1) speculative greedy fast-path (< 2 us when top-1 is valid)
     // and first-byte-indexed logit masking fallback for constrained / stochastic steps.
-    int32_t sample(std::span<const float> logits, GrammarConstraint* grammar, int32_t eos_id);
+    int32_t sample(std::span<const float> logits, GrammarConstraint* grammar, int32_t eos_id,
+                   std::span<const int32_t> extra_eos_ids = {});
 
 private:
     SamplerConfig cfg_;

@@ -172,7 +172,9 @@ StatusOr<WeightBuf> upload_row_slice(Device& dev, const WeightTensor& wt,
     const uint64_t cols = (wt.shape.size() >= 2) ? static_cast<uint64_t>(wt.shape.back()) : 1;
     const std::size_t row_bytes = dtype_nbytes(wt.dtype, static_cast<std::size_t>(cols));
     const auto* base = static_cast<const uint8_t*>(wt.data) + row_start * row_bytes;
-    return upload_raw_slice(dev, wt.dtype, base, row_count, cols, force_f32);
+    auto up = upload_raw_slice(dev, wt.dtype, base, row_count, cols, force_f32);
+    if (up) up->tensor_scale = wt.tensor_scale;
+    return up;
 }
 
 // Slices columns [col_start .. col_start + col_count) from a 2D [rows, total_cols] tensor.
@@ -188,14 +190,31 @@ StatusOr<WeightBuf> upload_col_slice(Device& dev, const WeightTensor& wt,
     if ((col_start % blk_el) == 0 && (col_count % blk_el) == 0) {
         const std::size_t src_row_bytes = dtype_nbytes(wt.dtype, static_cast<std::size_t>(total_cols));
         const std::size_t dst_row_bytes = dtype_nbytes(wt.dtype, static_cast<std::size_t>(col_count));
-        const std::size_t col_byte_off = (col_start / blk_el) * blk_sz;
         std::vector<uint8_t> packed(static_cast<std::size_t>(rows) * dst_row_bytes);
         const auto* src_bytes = static_cast<const uint8_t*>(wt.data);
-        for (uint64_t r = 0; r < rows; ++r) {
-            std::memcpy(packed.data() + r * dst_row_bytes,
-                        src_bytes + r * src_row_bytes + col_byte_off, dst_row_bytes);
+        if (wt.dtype == DType::MXFP8 || wt.dtype == DType::NVFP4_SPLIT) {
+            const bool is_mx8 = (wt.dtype == DType::MXFP8);
+            const std::size_t src_data_b = is_mx8 ? static_cast<std::size_t>(total_cols) : static_cast<std::size_t>(total_cols >> 1u);
+            const std::size_t dst_data_b = is_mx8 ? static_cast<std::size_t>(col_count)  : static_cast<std::size_t>(col_count >> 1u);
+            const std::size_t data_off   = is_mx8 ? static_cast<std::size_t>(col_start)  : static_cast<std::size_t>(col_start >> 1u);
+            const std::size_t sc_off     = is_mx8 ? static_cast<std::size_t>(col_start >> 5u) : static_cast<std::size_t>(col_start >> 4u);
+            const std::size_t sc_cnt     = is_mx8 ? static_cast<std::size_t>(col_count >> 5u) : static_cast<std::size_t>(col_count >> 4u);
+            for (uint64_t r = 0; r < rows; ++r) {
+                const uint8_t* sr = src_bytes + r * src_row_bytes;
+                uint8_t* dr = packed.data() + r * dst_row_bytes;
+                std::memcpy(dr, sr + data_off, dst_data_b);
+                std::memcpy(dr + dst_data_b, sr + src_data_b + sc_off, sc_cnt);
+            }
+        } else {
+            const std::size_t col_byte_off = (col_start / blk_el) * blk_sz;
+            for (uint64_t r = 0; r < rows; ++r) {
+                std::memcpy(packed.data() + r * dst_row_bytes,
+                            src_bytes + r * src_row_bytes + col_byte_off, dst_row_bytes);
+            }
         }
-        return upload_raw_slice(dev, wt.dtype, packed.data(), rows, col_count, false);
+        auto up = upload_raw_slice(dev, wt.dtype, packed.data(), rows, col_count, false);
+        if (up) up->tensor_scale = wt.tensor_scale;
+        return up;
     }
 
     // Sub-block fallback: dequantize each row and extract exact [col_start..col_start+col_count).
@@ -211,7 +230,9 @@ StatusOr<WeightBuf> upload_col_slice(Device& dev, const WeightTensor& wt,
         std::memcpy(sliced.data() + r * col_count, full_row.data() + col_start,
                     static_cast<std::size_t>(col_count) * sizeof(float));
     }
-    return upload_raw_slice(dev, DType::F32, sliced.data(), rows, col_count, false);
+    auto up = upload_raw_slice(dev, DType::F32, sliced.data(), rows, col_count, false);
+    if (up) up->tensor_scale = wt.tensor_scale;
+    return up;
 }
 
 StatusOr<WeightBuf> upload_tensor_with_npu_dmabuf(Device& gpu_dev, Device* npu_dev,
@@ -241,6 +262,7 @@ StatusOr<WeightBuf> upload_tensor_with_npu_dmabuf(Device& gpu_dev, Device* npu_d
                         .device = &gpu_dev,
                         .buf = std::move(*gpu_imp),
                         .dtype = wt.dtype,
+                        .tensor_scale = wt.tensor_scale,
                         .npu_device = npu_dev,
                         .npu_buf = std::move(*npu_bo_or),
                         .lora_target = {},
@@ -998,6 +1020,9 @@ StatusOr<std::unique_ptr<TransformerModel>> TransformerModel::load(
             } else {
                 dequantize_row(wt->dtype, wt->data, dst.data(), static_cast<uint32_t>(n));
             }
+            if (wt->tensor_scale != 1.0f) {
+                for (float& v : dst) v *= wt->tensor_scale;
+            }
             return true;
         };
 
@@ -1206,6 +1231,7 @@ StatusOr<std::unique_ptr<TransformerModel>> TransformerModel::load(
         if (!(st = load_opt(*lw.attn_dev, {g_pre + "attn_q.bias", h_pre + "self_attn.q_proj.bias"}, true, lw.bq))) return st;
         if (!(st = load_opt(*lw.attn_dev, {g_pre + "attn_k.bias", h_pre + "self_attn.k_proj.bias"}, true, lw.bk))) return st;
         if (!(st = load_opt(*lw.attn_dev, {g_pre + "attn_v.bias", h_pre + "self_attn.v_proj.bias"}, true, lw.bv))) return st;
+        if (!(st = load_opt(*lw.attn_dev, {g_pre + "attn_output.bias", h_pre + "self_attn.o_proj.bias"}, true, lw.bo))) return st;
         if (!(st = load_opt(*lw.attn_dev, {g_pre + "attn_q_norm.weight", h_pre + "self_attn.q_norm.weight"}, true, lw.q_norm))) return st;
         if (!(st = load_opt(*lw.attn_dev, {g_pre + "attn_k_norm.weight", h_pre + "self_attn.k_norm.weight"}, true, lw.k_norm))) return st;
         if (cfg.weightless_qk_norm && (!lw.q_norm.buf || !lw.k_norm.buf)) {
@@ -1276,6 +1302,7 @@ StatusOr<std::unique_ptr<TransformerModel>> TransformerModel::load(
             if (!(st = load_opt(*lw.ffn_dev, {h_pre + "post_feedforward_layernorm_2.weight", g_pre + "post_ffw_norm_2.weight"}, true, lw.post_ffn_norm_2))) return st;
             if (!(st = load_req(*lw.ffn_dev, {g_pre + "ffn_gate_inp.weight", h_pre + "mlp.gate.weight",
                                               h_pre + "router.proj.weight", h_pre + "mlp.router.proj.weight"}, false, lw.moe_router))) return st;
+            if (!(st = load_opt(*lw.ffn_dev, {g_pre + "ffn_gate_inp.bias", h_pre + "mlp.gate.bias"}, true, lw.moe_router_bias))) return st;
             if (cfg.gemma4_router) {
                 std::vector<float> rscale_h;
                 load_host_f32({h_pre + "router.scale", h_pre + "router.scale.weight",
@@ -2260,8 +2287,6 @@ Status TransformerModel::merge_lora(const LoraAdapter& adapter) {
     }
 
     const uint32_t H = cfg_.hidden_size;
-    const uint32_t Q_dim = cfg_.num_heads * cfg_.head_dim;
-    const uint32_t KV_dim = cfg_.num_kv_heads * cfg_.head_dim;
     const uint32_t FF = cfg_.intermediate_size;
 
     auto merge_one = [&](WeightBuf& wb, uint32_t N, uint32_t K) -> Status {
@@ -2272,7 +2297,7 @@ Status TransformerModel::merge_lora(const LoraAdapter& adapter) {
             return Status::invalid_argument("LoRA merge shape mismatch for " + wb.lora_target);
         }
 
-        // Download & dequantize base weight W[N, K] into F32
+        // Download & dequantize base weight W[N, K] into F32 (folding tensor_scale into W)
         const std::size_t row_bytes = dtype_nbytes(wb.dtype, K);
         std::vector<uint8_t> raw(static_cast<std::size_t>(N) * row_bytes);
         Status st = wb.device->copy_from_device(raw.data(), *wb.buf, 0, raw.size());
@@ -2282,6 +2307,9 @@ Status TransformerModel::merge_lora(const LoraAdapter& adapter) {
         for (uint32_t r = 0; r < N; ++r) {
             dequantize_row(wb.dtype, raw.data() + static_cast<std::size_t>(r) * row_bytes,
                            w_f32.data() + static_cast<std::size_t>(r) * K, K);
+        }
+        if (wb.tensor_scale != 1.0f) {
+            for (float& v : w_f32) v *= wb.tensor_scale;
         }
 
         // Fold W'[n, k] += scale * sum_{r=0..rank-1} B[n, r] * A[r, k]
@@ -2308,19 +2336,25 @@ Status TransformerModel::merge_lora(const LoraAdapter& adapter) {
             .target = &wb,
             .orig_buf = std::move(wb.buf),
             .orig_dtype = wb.dtype,
+            .orig_tensor_scale = wb.tensor_scale,
         });
         wb.buf = std::move(*merged_buf);
         wb.dtype = DType::F32;
+        wb.tensor_scale = 1.0f;
         return Status::ok();
     };
 
-    for (auto& lw : layers_) {
+    for (uint32_t l = 0; l < layers_.size(); ++l) {
+        auto& lw = layers_[l];
+        const uint32_t lhd = (l < cfg_.layer_head_dim.size() && cfg_.layer_head_dim[l] > 0u) ? cfg_.layer_head_dim[l] : cfg_.head_dim;
+        const uint32_t Q_dim = cfg_.num_heads * lhd;
+        const uint32_t KV_dim = cfg_.layer_num_kv_heads(l) * lhd;
         Status st;
         if (!(st = merge_one(lw.wq, Q_dim, H))) return st;
         if (!(st = merge_one(lw.wk, KV_dim, H))) return st;
         if (!(st = merge_one(lw.wv, KV_dim, H))) return st;
         if (!(st = merge_one(lw.wo, H, Q_dim))) return st;
-        if (!cfg_.is_moe()) {
+        if (lw.ffn_gate.buf || lw.ffn_up.buf || lw.ffn_down.buf) {
             if (!(st = merge_one(lw.ffn_gate, FF, H))) return st;
             if (!(st = merge_one(lw.ffn_up, FF, H))) return st;
             if (!(st = merge_one(lw.ffn_down, H, FF))) return st;
@@ -2338,6 +2372,7 @@ Status TransformerModel::unmerge_lora() {
         if (bk.target) {
             bk.target->buf = std::move(bk.orig_buf);
             bk.target->dtype = bk.orig_dtype;
+            bk.target->tensor_scale = bk.orig_tensor_scale;
         }
     }
     merged_lora_backups_.clear();
@@ -4529,7 +4564,7 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk(
                                        .hidden_dim = H,
                                        .vocab_size = cfg_.vocab_size,
                                        .weight_dtype = token_embd_.dtype,
-                                       .scale = cfg_.embedding_scale,
+                                       .scale = token_embd_.tensor_scale * cfg_.embedding_scale,
                                    });
         if (!st) return st;
     }
@@ -5825,10 +5860,14 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
             }
 
             if (!(st = run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, *attn_out, lw.wo, *proj_out, seq_q, H, Q_dim))) return st;
+            if (lw.bo.buf) {
+                if (!(st = adev.op_bias_add(as, *lw.bo.buf, *proj_out, {.rows = seq_q, .cols = H}))) return st;
+            }
             tp_mark(adev, tp_attn_proj_ms);
         }
 
         const bool can_fuse_attn_add_norm =
+            (cfg_.residual_multiplier == 1.0f) &&
             !cfg_.is_hc() && lw.has_ffn && (cur_dev == lw.ffn_dev) && (lw.ffn_norm.buf != nullptr);
         const bool fuse_post_attn_triple = can_fuse_attn_add_norm && (lw.post_attn_norm.buf != nullptr);
         // Optional Gemma 2/3 / Muse Glimmer post-attention RMSNorm (deferred into triple-fused op_postnorm_add_rmsnorm when eligible!)
@@ -5882,6 +5921,8 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
             } else {
                 if (!(st = run_hc_write(adev, *proj_out, *attn_hc_inj, *h_buf, seq_q))) return st;
             }
+        } else if (cfg_.residual_multiplier != 1.0f) {
+            if (!(st = adev.op_scale_add(as, *proj_out, *h_buf, {.count = seq_q * H, .scale = cfg_.residual_multiplier}))) return st;
         } else {
             BufferPtr& alt_attn_slot = (h_buf.get() == asc.h_a.get()) ? asc.h_b : asc.h_a;
             auto h_after_attn_or = ensure_scratch(adev, alt_attn_slot, h_bytes);
@@ -6154,8 +6195,9 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
                             n_cpu = std::clamp<uint32_t>(((rc + 64u) / 128u) * 128u, 512u,
                                                          (max_offload > n_npu) ? (max_offload - n_npu) : 512u);
                         } else if (ffn_cpu) {
-                            // Silicon-calibrated 128-col-aligned 2-way GPU+CPU (4 Zen 4 AVX-512 threads)
-                            const double cfrac = std::min<double>(co_prefill_cpu_frac_ * 0.34, 0.075);
+                            // Silicon-calibrated 128-col-aligned 2-way GPU+CPU (4 Zen 4 AVX-512 threads:
+                            // 1536 cols at FF=12288, beating pure hip:0 under 45W STAPM).
+                            const double cfrac = std::min<double>(co_prefill_cpu_frac_ * 0.285, 0.0625);
                             uint32_t rc = static_cast<uint32_t>(std::lround(static_cast<double>(2u * FF) * cfrac));
                             n_cpu = std::clamp<uint32_t>(((rc + 64u) / 128u) * 128u, 512u, max_offload);
                         } else {
@@ -6287,6 +6329,7 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
             tp_mark(fdev, tp_dense_ms);
 
             const bool can_fuse_next_attn_norm =
+                (cfg_.residual_multiplier == 1.0f) &&
                 (lw.layer_scalar == 1.0f) && !lw.g4_ple_inp_gate.buf &&
                 !(l + 1u == first_shared_kv_layer && seq_q > 1u) &&
                 !cfg_.is_hc() && cvecs_.empty() && (l + 1u < cfg_.num_layers) &&
@@ -6337,6 +6380,8 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
                     }
                     h_buf = *h_next_or;
                     precomputed_attn_norm = *next_norm_or;
+                } else if (cfg_.residual_multiplier != 1.0f) {
+                    if (!(st = fdev.op_scale_add(fs, *down_buf, *h_buf, {.count = seq_q * H, .scale = cfg_.residual_multiplier}))) return st;
                 } else {
                     if (!(st = fdev.op_add(fs, *h_buf, *down_buf, **h_next_or, {.count = seq_q * H}))) return st;
                     h_buf = *h_next_or;
@@ -6400,7 +6445,10 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
                     }
                 }
                 if (!(st = fdev.op_gemm(fs, *router_in_ptr, *lw.moe_router.buf, *r_logits_buf,
-                                        {.M = seq_q, .N = E, .K = H, .trans_b = true, .b_dtype = lw.moe_router.dtype}))) return st;
+                                        {.M = seq_q, .N = E, .K = H, .trans_b = true, .alpha = lw.moe_router.tensor_scale, .b_dtype = lw.moe_router.dtype}))) return st;
+                if (lw.moe_router_bias.buf) {
+                    if (!(st = fdev.op_bias_add(fs, *lw.moe_router_bias.buf, *r_logits_buf, {.rows = seq_q, .cols = E}))) return st;
+                }
 
                 if (is_latent_moe) {
                     auto li = ensure_scratch(fdev, fsc.moe_latent, exp_bytes_tok);
@@ -6409,7 +6457,7 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
                     lat_in_ptr = *li;
                     lat_out_ptr = *lo;
                     if (!(st = fdev.op_gemm(fs, routed_in, *lw.moe_latent_down.buf, *lat_in_ptr,
-                                            {.M = seq_q, .N = exp_dim, .K = H, .trans_b = true, .b_dtype = lw.moe_latent_down.dtype}))) return st;
+                                            {.M = seq_q, .N = exp_dim, .K = H, .trans_b = true, .alpha = lw.moe_latent_down.tensor_scale, .b_dtype = lw.moe_latent_down.dtype}))) return st;
                     exp_in_buf = lat_in_ptr.get();
                     exp_out_buf = lat_out_ptr.get();
                 }
@@ -6438,19 +6486,60 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
                     return (slot && slot->host_ptr()) ? static_cast<float*>(slot->host_ptr()) : nullptr;
                 };
                 auto launch_async_shexp = [&]() {
-                    if (has_shexp && !shexp_gated) {
-                        const std::size_t sff_bytes = static_cast<std::size_t>(seq_q) * sff * sizeof(float);
+                    if (!has_shexp) return;
+                    const std::size_t sff_bytes = static_cast<std::size_t>(seq_q) * sff * sizeof(float);
+                    if (!shexp_gated) {
                         BufferPtr& su_slot = (seq_q > 1u) ? fsc.gdn_qkvz : fsc.shexp_up;
                         auto su_or = ensure_scratch(fdev, su_slot, sff_bytes);
                         auto so_or = ensure_scratch(fdev, fsc.shexp_out, h_bytes);
                         if (su_or && so_or) {
                             if (fdev.op_gemm(fs, *ffn_norm_out, *lw.shexp_up.buf, **su_or,
-                                             {.M = seq_q, .N = sff, .K = H, .trans_b = true, .b_dtype = lw.shexp_up.dtype}).is_ok() &&
+                                             {.M = seq_q, .N = sff, .K = H, .trans_b = true, .alpha = lw.shexp_up.tensor_scale, .b_dtype = lw.shexp_up.dtype}).is_ok() &&
                                 fdev.op_relu_clamp_sqr(fs, **su_or, **su_or, seq_q * sff, cfg_.relu_clamp).is_ok() &&
                                 fdev.op_gemm(fs, **su_or, *lw.shexp_down.buf, **so_or,
-                                             {.M = seq_q, .N = H, .K = sff, .trans_b = true, .b_dtype = lw.shexp_down.dtype}).is_ok()) {
+                                             {.M = seq_q, .N = H, .K = sff, .trans_b = true, .alpha = lw.shexp_down.tensor_scale, .b_dtype = lw.shexp_down.dtype}).is_ok()) {
                                 async_shexp_out = *so_or;
                                 shexp_launched_async = true;
+                            }
+                        }
+                    } else if (lw.shexp_gate.buf && !lw.shexp_gate_inp.buf) {
+                        // Gated parallel dense MLP (e.g. Gemma 4 26B-A4B GeGLU + post_ffn_norm_1):
+                        // overlap 100% of GPU dense MLP with host/CPU MoE execution!
+                        auto su_or = ensure_scratch(fdev, fsc.gdn_out, sff_bytes);
+                        auto sa_or = ensure_scratch(fdev, fsc.k, sff_bytes);
+                        auto so_or = ensure_scratch(fdev, fsc.shexp_out, h_bytes);
+                        if (su_or && sa_or && so_or) {
+                            bool act_ok = false;
+                            if (seq_q == 1u && lw.shexp_gate.tensor_scale == 1.0f && lw.shexp_up.tensor_scale == 1.0f) {
+                                act_ok = fdev.op_fused_gate_up_silu(fs, *ffn_norm_out,
+                                                                    *lw.shexp_gate.buf, *lw.shexp_up.buf, **sa_or,
+                                                                    seq_q, sff, H,
+                                                                    lw.shexp_gate.dtype, lw.shexp_up.dtype,
+                                                                    cfg_.use_gelu).is_ok();
+                            }
+                            if (!act_ok) {
+                                auto sg_or = ensure_scratch(fdev, fsc.q, sff_bytes);
+                                if (sg_or) {
+                                    act_ok = fdev.op_gemm(fs, *ffn_norm_out, *lw.shexp_gate.buf, **sg_or,
+                                                          {.M = seq_q, .N = sff, .K = H, .trans_b = true, .b_dtype = lw.shexp_gate.dtype}).is_ok() &&
+                                             fdev.op_gemm(fs, *ffn_norm_out, *lw.shexp_up.buf, **su_or,
+                                                          {.M = seq_q, .N = sff, .K = H, .trans_b = true, .b_dtype = lw.shexp_up.dtype}).is_ok() &&
+                                             fdev.op_silu_mul(fs, **sg_or, **su_or, **sa_or, {.count = seq_q * sff, .gelu = cfg_.use_gelu}).is_ok();
+                                }
+                            }
+                            if (act_ok &&
+                                fdev.op_gemm(fs, **sa_or, *lw.shexp_down.buf, **so_or,
+                                             {.M = seq_q, .N = H, .K = sff, .trans_b = true, .b_dtype = lw.shexp_down.dtype}).is_ok()) {
+                                bool norm_ok = true;
+                                if (lw.post_ffn_norm_1.buf) {
+                                    norm_ok = fdev.op_rmsnorm(fs, **so_or, *lw.post_ffn_norm_1.buf, **so_or,
+                                                              {.rows = seq_q, .cols = H, .eps = cfg_.rms_norm_eps,
+                                                               .add_one = cfg_.rms_norm_add_one}).is_ok();
+                                }
+                                if (norm_ok) {
+                                    async_shexp_out = *so_or;
+                                    shexp_launched_async = true;
+                                }
                             }
                         }
                     }
@@ -6515,6 +6604,7 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
                 }
             } else if (lw.moe_gate_exps.buf && lw.moe_up_exps.buf && lw.moe_down_exps.buf) {
                 const bool can_fuse_shexp = has_shexp && shexp_gated && seq_q >= 1u && seq_q <= 12u && !is_latent_moe &&
+                    !cfg_.expert_gating_sigmoid && (cfg_.expert_weights_scale == 1.0f) && !lw.moe_exp_probs_b.buf &&
                     lw.shexp_gate.dtype == DType::Q8_0 && lw.shexp_up.dtype == DType::Q8_0 &&
                     lw.shexp_down.dtype == DType::Q8_0 &&
                     (!lw.shexp_gate_inp.buf || lw.shexp_gate_inp.dtype == DType::F32);
@@ -6566,10 +6656,15 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
                             .gate_dtype = lw.moe_gate_exps.dtype,
                             .up_dtype   = lw.moe_up_exps.dtype,
                             .down_dtype = lw.moe_down_exps.dtype,
+                            .sigmoid_gating = cfg_.expert_gating_sigmoid,
+                            .router_bias_on_logits = cfg_.router_bias_on_logits,
+                            .weights_scale = cfg_.expert_weights_scale,
                         };
                         if (fdev.op_moe_fused_ffn(fs, *exp_in_buf, *r_logits_buf,
                                                   *lw.moe_gate_exps.buf, *lw.moe_up_exps.buf,
-                                                  *lw.moe_down_exps.buf, *exp_out_buf, mp).is_ok()) {
+                                                  *lw.moe_down_exps.buf, *exp_out_buf, mp,
+                                                  nullptr, nullptr, nullptr, nullptr,
+                                                  lw.moe_exp_probs_b.buf.get()).is_ok()) {
                             stats_.moe_expert_dispatches += static_cast<uint64_t>(seq_q) * K_top;
                             moe_ran_fused = true;
                         }
@@ -6815,6 +6910,7 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
                     moe_out_buf = *pfn_or;
                 }
                 const bool can_fuse_next_attn_norm =
+                    (cfg_.residual_multiplier == 1.0f) &&
                     (lw.layer_scalar == 1.0f) && !lw.g4_ple_inp_gate.buf &&
                     !(l + 1u == first_shared_kv_layer && seq_q > 1u) &&
                     cvecs_.empty() && (l + 1u < cfg_.num_layers) &&
@@ -6834,6 +6930,8 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
                                                     .add_one = cfg_.rms_norm_add_one}))) return st;
                     h_buf = *h_next_or;
                     precomputed_attn_norm = *next_norm_or;
+                } else if (cfg_.residual_multiplier != 1.0f) {
+                    if (!(st = fdev.op_scale_add(fs, *moe_out_buf, *h_buf, {.count = seq_q * H, .scale = cfg_.residual_multiplier}))) return st;
                 } else {
                     if (!(st = fdev.op_add(fs, *h_buf, *moe_out_buf, **h_next_or, {.count = seq_q * H}))) return st;
                     h_buf = *h_next_or;
@@ -7406,8 +7504,9 @@ StatusOr<std::vector<float>> TransformerModel::lookup_embeddings(std::span<const
             float* dst = out.data() + static_cast<std::size_t>(t) * H;
             if (tid >= 0 && static_cast<uint64_t>(tid) < host_tok_embd_.num_rows) {
                 dequantize_row(host_tok_embd_.dtype, tb + static_cast<uint64_t>(tid) * host_tok_embd_.row_bytes, dst, H);
-                if (cfg_.embedding_scale != 1.0f) {
-                    for (uint32_t d = 0u; d < H; ++d) dst[d] *= cfg_.embedding_scale;
+                const float escale = host_tok_embd_scale_ * cfg_.embedding_scale;
+                if (escale != 1.0f) {
+                    for (uint32_t d = 0u; d < H; ++d) dst[d] *= escale;
                 }
             }
         }
@@ -7424,7 +7523,7 @@ StatusOr<std::vector<float>> TransformerModel::lookup_embeddings(std::span<const
     st = dev->op_embedding(dev->default_stream(), *token_embd_.buf, **ids_or, **h_or,
                            EmbeddingParams{
                                .tokens = seq_q, .hidden_dim = H, .vocab_size = cfg_.vocab_size,
-                               .weight_dtype = token_embd_.dtype, .scale = cfg_.embedding_scale,
+                               .weight_dtype = token_embd_.dtype, .scale = token_embd_.tensor_scale * cfg_.embedding_scale,
                            });
     if (!st) return st;
     std::vector<float> out(static_cast<std::size_t>(seq_q) * H);
@@ -7740,7 +7839,7 @@ StatusOr<std::vector<int32_t>> TransformerModel::generate(
         generated.push_back(next_tok);
         ++stats_.generated_tokens;
         if (on_token) on_token(next_tok);
-        if (next_tok == cfg_.eos_token_id || step + 1 == max_new_tokens) {
+        if (cfg_.is_eos_token(next_tok) || step + 1 == max_new_tokens) {
             break;
         }
         if (greedy_fast && tp_full_active_ && cvecs_.empty() && active_lora_ == nullptr) {
@@ -7776,6 +7875,9 @@ Status TransformerModel::lookup_raw_embedding_host(int32_t tok, float* dst) {
         if (tok >= 0 && static_cast<uint64_t>(tok) < host_tok_embd_.num_rows) {
             const auto* tb = static_cast<const uint8_t*>(host_tok_embd_.data);
             dequantize_row(host_tok_embd_.dtype, tb + static_cast<uint64_t>(tok) * host_tok_embd_.row_bytes, dst, H);
+            if (host_tok_embd_scale_ != 1.0f) {
+                for (uint32_t d = 0u; d < H; ++d) dst[d] *= host_tok_embd_scale_;
+            }
         }
         return Status::ok();
     }
@@ -8039,7 +8141,7 @@ StatusOr<std::vector<int32_t>> TransformerModel::generate_dflash2(
     generated.push_back(anchor);
     ++stats_.generated_tokens;
     if (on_token) on_token(anchor);
-    if (anchor == cfg_.eos_token_id || generated.size() >= max_new_tokens ||
+    if (cfg_.is_eos_token(anchor) || generated.size() >= max_new_tokens ||
         (gen_cancel_ && gen_cancel_->load(std::memory_order_relaxed))) {
         stats_.decode_ms = t_decode.elapsed_ms();
         return generated;
@@ -8121,7 +8223,7 @@ StatusOr<std::vector<int32_t>> TransformerModel::generate_dflash2(
             generated.push_back(anchor);
             ++stats_.generated_tokens;
             if (on_token) on_token(anchor);
-            if (anchor == cfg_.eos_token_id) break;
+            if (cfg_.is_eos_token(anchor)) break;
             continue;
         }
 
@@ -8139,7 +8241,7 @@ StatusOr<std::vector<int32_t>> TransformerModel::generate_dflash2(
 
         auto draft_or = dflash2_->draft_block(anchor, pos, block_emb.data(),
                                               *lm_head_.buf, lm_head_.dtype,
-                                              **logits_buf_or, cfg_.output_multiplier);
+                                              **logits_buf_or, lm_head_.tensor_scale * cfg_.output_multiplier);
         if (!draft_or) return draft_or.status();
         const auto& draft = *draft_or;
 
@@ -8275,14 +8377,14 @@ StatusOr<std::vector<int32_t>> TransformerModel::generate_dflash2(
             generated.push_back(tok);
             ++stats_.generated_tokens;
             if (on_token) on_token(tok);
-            if (tok == cfg_.eos_token_id) { done = true; break; }
+            if (cfg_.is_eos_token(tok)) { done = true; break; }
             if (gen_cancel_ && gen_cancel_->load(std::memory_order_relaxed)) { done = true; break; }
         }
         if (!done && generated.size() < max_new_tokens) {
             generated.push_back(next_anchor);
             ++stats_.generated_tokens;
             if (on_token) on_token(next_anchor);
-            if (next_anchor == cfg_.eos_token_id) done = true;
+            if (cfg_.is_eos_token(next_anchor)) done = true;
         }
         if (done || generated.size() >= max_new_tokens) break;
 

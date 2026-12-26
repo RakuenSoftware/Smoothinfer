@@ -505,7 +505,7 @@ bool dequantize_row(DType dt, const void* src, float* dst, uint32_t k) noexcept 
             const auto* w = static_cast<const uint8_t*>(src);
             const uint8_t* sc = w + k;
             for (uint32_t b = 0; b < nb; ++b) {
-                const float d = 2.0f * e8m0_to_f32_half(sc[b]);
+                const float d = (sc[b] == 0xFFu) ? 0.0f : (2.0f * e8m0_to_f32_half(sc[b]));
                 const uint8_t* wb = w + b * 32u;
                 float* out = dst + b * 32u;
                 for (uint32_t j = 0; j < 32u; ++j) {
@@ -2160,7 +2160,7 @@ float vec_dot_quant_f32(DType b_dt, const float* a, const void* b_row, uint32_t 
             const uint8_t* sc = w + k;
             float sum = 0.0f;
             for (uint32_t b = 0; b < nb; ++b) {
-                const float d = 2.0f * e8m0_to_f32_half(sc[b]);
+                const float d = (sc[b] == 0xFFu) ? 0.0f : (2.0f * e8m0_to_f32_half(sc[b]));
                 const uint8_t* wb = w + b * 32u;
                 const float* ab = a + b * 32u;
                 float bsum = 0.0f;
