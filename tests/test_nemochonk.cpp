@@ -880,6 +880,119 @@ static void test_pack_mxfp4_split_layout() {
     std::printf("[PASS] Shared pack_mxfp4_split [nibbles|scales] layout & col-slice parity\n");
 }
 
+
+static void test_gdp_r3_gpu_vtile_parity() {
+    si::DeviceRegistry reg;
+    (void)reg.discover();
+    si::Device* gpu = reg.find_device("hip:0");
+    if (!gpu) gpu = reg.find_device("cuda:0");
+    if (!gpu) {
+        std::printf("[SKIP] GDP R=3 GPU vtile parity (no HIP/CUDA device)\n");
+        return;
+    }
+    constexpr uint32_t seq_len = 19u;
+    constexpr uint32_t R = 3u;
+    constexpr uint32_t nkh = 2u, nvh = 4u, hk = 128u, hv = 64u;
+    const uint32_t q_dim = nkh * hk;
+    const uint32_t v_dim = nvh * hv;
+    const uint32_t conv_dim = (1u + R) * q_dim + R * v_dim;
+
+    std::mt19937 rng(20261226u);
+    std::uniform_real_distribution<float> dist(-0.2f, 0.2f);
+    std::vector<float> qkv(seq_len * conv_dim), z_gate(seq_len * v_dim);
+    std::vector<float> beta(seq_len * R * nvh), alpha(seq_len * nvh);
+    std::vector<float> conv_w(conv_dim * 4u), a_log(nvh, -1.2f), dt_bias(nvh, 0.05f), norm_w(v_dim, 1.0f);
+    for (float& x : qkv) x = dist(rng);
+    for (float& x : z_gate) x = dist(rng);
+    for (float& x : beta) x = dist(rng);
+    for (float& x : alpha) x = dist(rng);
+    for (float& x : conv_w) x = dist(rng);
+
+    si::GdnLayerState st_cpu;
+    st_cpu.init(conv_dim, 4u, nkh, nvh, hk, hv);
+    si::GdnStepInputs in{};
+    in.seq_len = seq_len;
+    in.qkv = qkv.data();
+    in.conv_weight = conv_w.data();
+    in.alpha = alpha.data();
+    in.a_log = a_log.data();
+    in.dt_bias = dt_bias.data();
+    in.beta_in = beta.data();
+    in.z_gate = z_gate.data();
+    in.norm_weight = norm_w.data();
+    in.norm_eps = 1e-6f;
+    in.a_is_neg_exp = false;
+    in.sigmoid_gate = false;
+    in.tiled_v_heads = false;
+    in.householder_count = R;
+    in.decay_min = -10.0f;
+    in.gate_before_norm = true;
+    std::vector<float> out_cpu(seq_len * v_dim);
+    si::gdn_step_sequential_f32(st_cpu, in, out_cpu.data());
+
+    auto& stream = gpu->default_stream();
+    auto upload = [&](const std::vector<float>& v) {
+        auto b = gpu->allocate(v.size() * sizeof(float), si::MemDomain::DeviceLocal);
+        CHECK(b.is_ok(), "GPU allocate succeeded");
+        CHECK(gpu->copy_to_device(**b, 0, v.data(), v.size() * sizeof(float)).is_ok(), "GPU H2D succeeded");
+        return std::move(*b);
+    };
+    auto d_qkv   = upload(qkv);
+    auto d_z     = upload(z_gate);
+    auto d_ba    = upload(beta);
+    auto d_alpha = upload(alpha);
+    auto d_cw    = upload(conv_w);
+    auto d_alog  = upload(a_log);
+    auto d_dtb   = upload(dt_bias);
+    auto d_nw    = upload(norm_w);
+    std::vector<float> zeros_conv(conv_dim * 3u, 0.0f);
+    std::vector<float> zeros_ssm(static_cast<std::size_t>(nvh) * hv * hk, 0.0f);
+    auto d_cs = upload(zeros_conv);
+    auto d_ss = upload(zeros_ssm);
+    auto d_out = gpu->allocate(out_cpu.size() * sizeof(float), si::MemDomain::DeviceLocal);
+    CHECK(d_out.is_ok(), "GPU out allocate succeeded");
+
+    si::GdnGpuParams gp{};
+    gp.seq_len = seq_len;
+    gp.conv_dim = conv_dim;
+    gp.conv_kernel = 4u;
+    gp.n_k_heads = nkh;
+    gp.n_v_heads = nvh;
+    gp.head_k_dim = hk;
+    gp.head_v_dim = hv;
+    gp.qkvz_stride = conv_dim;
+    gp.ba_stride = R * nvh;
+    gp.norm_eps = 1e-6f;
+    gp.a_is_neg_exp = false;
+    gp.sigmoid_gate = false;
+    gp.tiled_v_heads = false;
+    gp.householder_count = R;
+    gp.decay_min = -10.0f;
+    gp.gate_before_norm = true;
+
+    CHECK(gpu->op_gdn_step(stream, *d_qkv, d_z.get(), *d_ba, d_alpha.get(), *d_cw,
+                           d_alog.get(), d_dtb.get(), d_nw.get(), *d_cs, *d_ss, **d_out, gp).is_ok(),
+          "GPU op_gdn_step R=3 (hk=128, hv=64) succeeded");
+    std::vector<float> out_gpu(out_cpu.size()), ssm_gpu(zeros_ssm.size());
+    CHECK(stream.synchronize().is_ok(), "GPU sync");
+    CHECK(gpu->copy_from_device(out_gpu.data(), **d_out, 0, out_gpu.size() * sizeof(float)).is_ok(), "GPU D2H out");
+    CHECK(gpu->copy_from_device(ssm_gpu.data(), *d_ss, 0, ssm_gpu.size() * sizeof(float)).is_ok(), "GPU D2H ssm");
+
+    float max_out = 0.0f, max_ssm = 0.0f;
+    for (std::size_t i = 0; i < out_cpu.size(); ++i) {
+        CHECK(std::isfinite(out_gpu[i]), "GPU GDP R=3 output finite");
+        max_out = std::max(max_out, std::fabs(out_gpu[i] - out_cpu[i]));
+    }
+    for (std::size_t i = 0; i < ssm_gpu.size(); ++i) {
+        CHECK(std::isfinite(ssm_gpu[i]), "GPU GDP R=3 ssm state finite");
+        max_ssm = std::max(max_ssm, std::fabs(ssm_gpu[i] - st_cpu.ssm_state[i]));
+    }
+    CHECK(max_out < 1e-4f, "GPU GDP R=3 vtile (hk=128, hv=64) output matches CPU");
+    CHECK(max_ssm < 1e-4f, "GPU GDP R=3 vtile (hk=128, hv=64) state matches CPU");
+    std::printf("[PASS] GPU (%s) GDP R=3 vtile (hk=128, hv=64, T=%u) parity (out=%.2e, state=%.2e)\n",
+                gpu->info().id.c_str(), seq_len, max_out, max_ssm);
+}
+
 int main() {
     test_ggml_mxfp4_layout_and_simd();
     test_thread_pool_active_spin_dekker();
@@ -889,6 +1002,7 @@ int main() {
     test_pack_mxfp4_split_layout();
     test_nemochonk_chat_template_slot2();
     test_gdp_r3_multichunk_parity();
+    test_gdp_r3_gpu_vtile_parity();
     test_nemochonk_e2e_and_parity();
     if (g_failures > 0) {
         std::fprintf(stderr, "FAILED: %d failure(s)\n", g_failures);

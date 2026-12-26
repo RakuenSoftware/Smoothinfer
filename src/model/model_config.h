@@ -5,6 +5,7 @@
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <cmath>
 #include <vector>
 
 #include "model/mmap_file.h"
@@ -169,6 +170,17 @@ struct ModelConfig {
         if (layer_ffn_len.empty() && layer_moe_ffn_len.empty()) return true;
         return layer_dense_ffn(l) > 0 || layer_moe_ffn(l) > 0;
     }
+    float effective_post_norm_eps() const noexcept {
+        return post_norm_eps > 0.0f ? post_norm_eps : rms_norm_eps;
+    }
+    float effective_attn_scale() const noexcept {
+        return (qk_scale_factor > 0.0f && head_dim > 0u)
+            ? (qk_scale_factor / std::sqrt(static_cast<float>(head_dim)))
+            : 0.0f;
+    }
+    bool layer_is_no_rope(uint32_t l) const noexcept {
+        return layer_theta(l) <= 0.0f;
+    }
     bool is_ple_layer(uint32_t l) const noexcept {
         for (uint32_t pl : ple_layers) {
             if (pl == l) return true;
@@ -183,6 +195,7 @@ struct WeightTensor {
     std::vector<int64_t> shape;  // Row-major logical shape (e.g. [out_dim, in_dim])
     const void* data = nullptr;  // Zero-copy pointer into mmap region
     std::size_t nbytes = 0;
+    float tensor_scale = 1.0f;   // Per-tensor scale (e.g. NVFP4 weight_scale_2)
 };
 
 struct TokenizerSpec {
