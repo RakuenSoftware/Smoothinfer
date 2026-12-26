@@ -10252,6 +10252,150 @@ k_hc_up_mix_prefill_rdna3(const float* __restrict__ Lo,
 }
 #endif
 
+// Vectorized 128-bit Q6_K Fused HC up + sigmoid*N mix + fused XQ8 output for M == 1, hc_count == 4, lr == 256.
+// Replaces byte-by-byte rad_ggml_unpack_w32_q8<Q6_K> with coalesced q8_ld_u32x4 loads (8 lanes/superblock x 4 HC streams = 32 lanes/warp!).
+__global__ void __launch_bounds__(256)
+k_hc_up_mix_q6_k_m1_hc4_lr256(const float* __restrict__ Lo,
+                              const float* __restrict__ N_in,
+                              const uint8_t* __restrict__ W_up,
+                              float* __restrict__ X_out,
+                              RadGgmlQ8_1* __restrict__ X_q8_out,
+                              uint32_t hidden_dim, std::size_t row_bytes) {
+    const uint32_t tid   = threadIdx.x;
+    const uint32_t warp  = tid >> 5u;   // 0..7
+    const uint32_t lane  = tid & 31u;   // 0..31
+    const uint32_t blk_d = blockIdx.x;
+    const uint32_t d_base = blk_d << 5u;
+    if (d_base >= hidden_dim) return;
+
+    __shared__ RadGgmlQ8_1 s_lo[8];
+    __shared__ float s_x[32];
+
+    // Quantize Lo[0..255] -> s_lo[0..7] (all 8 warps in parallel!)
+    {
+        const float v = Lo[(warp << 5u) + lane];
+        float am = fabsf(v);
+        #pragma unroll
+        for (int sh = 16; sh > 0; sh >>= 1) am = fmaxf(am, subwarp32_xor(am, sh));
+        const float d_sc  = am * (1.0f / 127.0f);
+        const float inv_d = (d_sc > 0.0f) ? (1.0f / d_sc) : 0.0f;
+        int32_t q = (d_sc > 0.0f) ? static_cast<int32_t>(rintf(v * inv_d)) : 0;
+        if (q > 127) q = 127;
+        if (q < -127) q = -127;
+        float qf = static_cast<float>(q);
+        qf += subwarp32_xor(qf, 8);
+        qf += subwarp32_xor(qf, 4);
+        qf += subwarp32_xor(qf, 2);
+        qf += subwarp32_xor(qf, 1);
+        const uint32_t qu = static_cast<uint32_t>(q & 0xFF);
+        const uint32_t b1 = subwarp32_down(qu, 1);
+        const uint32_t b2 = subwarp32_down(qu, 2);
+        const uint32_t b3 = subwarp32_down(qu, 3);
+        if ((lane & 3u) == 0u) {
+            s_lo[warp].q[lane >> 2u] = static_cast<int32_t>(qu | (b1 << 8u) | (b2 << 16u) | (b3 << 24u));
+        }
+        if (lane == 0u) {
+            s_lo[warp].d  = d_sc;
+            s_lo[warp].s0 = d_sc * qf;
+        } else if (lane == 16u) {
+            s_lo[warp].s1 = d_sc * qf;
+        }
+    }
+    __syncthreads();
+
+    const uint32_t c     = lane >> 3u;           // 0..3 (HC stream)
+    const uint32_t sub   = lane & 7u;            // 0..7 (8 lanes cover entire 256-elem Q6_K superblock!)
+    const uint32_t n     = sub >> 2u;            // 0..1
+    const uint32_t is_hi = (sub >> 1u) & 1u;     // 0..1
+    const uint32_t half  = sub & 1u;             // 0..1
+    const uint32_t t0    = is_hi;
+    const uint32_t t1    = is_hi + 2u;
+    const uint32_t g0    = half << 2u;
+    const uint32_t sh0   = t0 << 1u;
+    const uint32_t sh1   = t1 << 1u;
+
+    const RadGgmlQ8_1& x0 = s_lo[4u * n + t0];
+    const RadGgmlQ8_1& x1 = s_lo[4u * n + t1];
+    const int32_t x0q0 = x0.q[g0 + 0u], x0q1 = x0.q[g0 + 1u], x0q2 = x0.q[g0 + 2u], x0q3 = x0.q[g0 + 3u];
+    const int32_t x1q0 = x1.q[g0 + 0u], x1q1 = x1.q[g0 + 1u], x1q2 = x1.q[g0 + 2u], x1q3 = x1.q[g0 + 3u];
+    const float x0d = x0.d, x1d = x1.d;
+    const float x0s = half ? x0.s1 : x0.s0;
+    const float x1s = half ? x1.s1 : x1.s0;
+
+    #pragma unroll
+    for (uint32_t it = 0u; it < 4u; ++it) {
+        const uint32_t col   = warp + (it << 3u);
+        const uint32_t d_col = d_base + col;
+        const uint32_t row   = c * hidden_dim + d_col;
+        const uint8_t* b     = W_up + static_cast<std::size_t>(row) * row_bytes;
+
+        const uint4 ql4 = q8_ld_u32x4(b + (n << 6u) + (is_hi << 5u) + (half << 4u));
+        const uint4 qh4 = q8_ld_u32x4(b + 128u + (n << 5u) + (half << 4u));
+        const int8_t* sc = reinterpret_cast<const int8_t*>(b + 192u);
+        const float d    = rad_ggml_f16_to_f32(rad_ggml_ld_u16(b + 208u));
+        const float ds0  = d * static_cast<float>(sc[8u * n + 2u * t0 + half]);
+        const float ds1  = d * static_cast<float>(sc[8u * n + 2u * t1 + half]);
+
+        int32_t dp0 = rad_ggml_sdot4(static_cast<int32_t>((ql4.x & 0x0F0F0F0Fu) | (((qh4.x >> sh0) & 0x03030303u) << 4u)), x0q0, 0);
+        dp0 = rad_ggml_sdot4(static_cast<int32_t>((ql4.y & 0x0F0F0F0Fu) | (((qh4.y >> sh0) & 0x03030303u) << 4u)), x0q1, dp0);
+        dp0 = rad_ggml_sdot4(static_cast<int32_t>((ql4.z & 0x0F0F0F0Fu) | (((qh4.z >> sh0) & 0x03030303u) << 4u)), x0q2, dp0);
+        dp0 = rad_ggml_sdot4(static_cast<int32_t>((ql4.w & 0x0F0F0F0Fu) | (((qh4.w >> sh0) & 0x03030303u) << 4u)), x0q3, dp0);
+        int32_t dp1 = rad_ggml_sdot4(static_cast<int32_t>(((ql4.x >> 4u) & 0x0F0F0F0Fu) | (((qh4.x >> sh1) & 0x03030303u) << 4u)), x1q0, 0);
+        dp1 = rad_ggml_sdot4(static_cast<int32_t>(((ql4.y >> 4u) & 0x0F0F0F0Fu) | (((qh4.y >> sh1) & 0x03030303u) << 4u)), x1q1, dp1);
+        dp1 = rad_ggml_sdot4(static_cast<int32_t>(((ql4.z >> 4u) & 0x0F0F0F0Fu) | (((qh4.z >> sh1) & 0x03030303u) << 4u)), x1q2, dp1);
+        dp1 = rad_ggml_sdot4(static_cast<int32_t>(((ql4.w >> 4u) & 0x0F0F0F0Fu) | (((qh4.w >> sh1) & 0x03030303u) << 4u)), x1q3, dp1);
+
+        float gv = fmaf(ds0 * x0d, static_cast<float>(dp0),
+                   fmaf(ds1 * x1d, static_cast<float>(dp1),
+                   fmaf(-32.0f * ds0, x0s, -32.0f * ds1 * x1s)));
+        gv += subwarp32_xor(gv, 4);
+        gv += subwarp32_xor(gv, 2);
+        gv += subwarp32_xor(gv, 1);
+        float term = (sub == 0u) ? (__frcp_rn(1.0f + __expf(-gv)) * N_in[row]) : 0.0f;
+        term += subwarp32_xor(term, 16);
+        term += subwarp32_xor(term, 8);
+        if (lane == 0u) {
+            const float xv = term * 0.25f;
+            X_out[d_col] = xv;
+            if (X_q8_out) s_x[col] = xv;
+        }
+    }
+
+    if (X_q8_out) {
+        __syncthreads();
+        if (warp == 0u) {
+            const float v = s_x[lane];
+            float am = fabsf(v);
+            #pragma unroll
+            for (int sh = 16; sh > 0; sh >>= 1) am = fmaxf(am, subwarp32_xor(am, sh));
+            const float d_sc  = am * (1.0f / 127.0f);
+            const float inv_d = (d_sc > 0.0f) ? (1.0f / d_sc) : 0.0f;
+            int32_t q = (d_sc > 0.0f) ? static_cast<int32_t>(rintf(v * inv_d)) : 0;
+            if (q > 127) q = 127;
+            if (q < -127) q = -127;
+            float qf = static_cast<float>(q);
+            qf += subwarp32_xor(qf, 8);
+            qf += subwarp32_xor(qf, 4);
+            qf += subwarp32_xor(qf, 2);
+            qf += subwarp32_xor(qf, 1);
+            const uint32_t qu = static_cast<uint32_t>(q & 0xFF);
+            const uint32_t b1 = subwarp32_down(qu, 1);
+            const uint32_t b2 = subwarp32_down(qu, 2);
+            const uint32_t b3 = subwarp32_down(qu, 3);
+            RadGgmlQ8_1& dst = X_q8_out[blk_d];
+            if ((lane & 3u) == 0u) {
+                dst.q[lane >> 2u] = static_cast<int32_t>(qu | (b1 << 8u) | (b2 << 16u) | (b3 << 24u));
+            }
+            if (lane == 0u) {
+                dst.d  = d_sc;
+                dst.s0 = d_sc * qf;
+            } else if (lane == 16u) {
+                dst.s1 = d_sc * qf;
+            }
+        }
+    }
+}
+
 // Generic GGML (Q6_K / Q5_K / Q4_K / Q8_0) Fused HC up + sigmoid*N mix + optional fused XQ8 output
 // for hc_count == 4, low_rank == 256, 1 <= M <= 8, hidden_dim % 32 == 0.
 // Grid: (hidden_dim >> 5, 1, 1), Block: 256 threads (8 warps).

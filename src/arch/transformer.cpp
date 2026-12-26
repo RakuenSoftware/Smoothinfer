@@ -6224,8 +6224,9 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
                     return (slot && slot->host_ptr()) ? static_cast<float*>(slot->host_ptr()) : nullptr;
                 };
                 auto launch_async_shexp = [&]() {
-                    if (has_shexp && !shexp_gated) {
-                        const std::size_t sff_bytes = static_cast<std::size_t>(seq_q) * sff * sizeof(float);
+                    if (!has_shexp) return;
+                    const std::size_t sff_bytes = static_cast<std::size_t>(seq_q) * sff * sizeof(float);
+                    if (!shexp_gated) {
                         BufferPtr& su_slot = (seq_q > 1u) ? fsc.gdn_qkvz : fsc.shexp_up;
                         auto su_or = ensure_scratch(fdev, su_slot, sff_bytes);
                         auto so_or = ensure_scratch(fdev, fsc.shexp_out, h_bytes);
@@ -6237,6 +6238,46 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
                                              {.M = seq_q, .N = H, .K = sff, .trans_b = true, .alpha = lw.shexp_down.tensor_scale, .b_dtype = lw.shexp_down.dtype}).is_ok()) {
                                 async_shexp_out = *so_or;
                                 shexp_launched_async = true;
+                            }
+                        }
+                    } else if (lw.shexp_gate.buf && !lw.shexp_gate_inp.buf) {
+                        // Gated parallel dense MLP (e.g. Gemma 4 26B-A4B GeGLU + post_ffn_norm_1):
+                        // overlap 100% of GPU dense MLP with host/CPU MoE execution!
+                        auto su_or = ensure_scratch(fdev, fsc.gdn_out, sff_bytes);
+                        auto sa_or = ensure_scratch(fdev, fsc.k, sff_bytes);
+                        auto so_or = ensure_scratch(fdev, fsc.shexp_out, h_bytes);
+                        if (su_or && sa_or && so_or) {
+                            bool act_ok = false;
+                            if (seq_q == 1u && lw.shexp_gate.tensor_scale == 1.0f && lw.shexp_up.tensor_scale == 1.0f) {
+                                act_ok = fdev.op_fused_gate_up_silu(fs, *ffn_norm_out,
+                                                                    *lw.shexp_gate.buf, *lw.shexp_up.buf, **sa_or,
+                                                                    seq_q, sff, H,
+                                                                    lw.shexp_gate.dtype, lw.shexp_up.dtype,
+                                                                    cfg_.use_gelu).is_ok();
+                            }
+                            if (!act_ok) {
+                                auto sg_or = ensure_scratch(fdev, fsc.q, sff_bytes);
+                                if (sg_or) {
+                                    act_ok = fdev.op_gemm(fs, *ffn_norm_out, *lw.shexp_gate.buf, **sg_or,
+                                                          {.M = seq_q, .N = sff, .K = H, .trans_b = true, .b_dtype = lw.shexp_gate.dtype}).is_ok() &&
+                                             fdev.op_gemm(fs, *ffn_norm_out, *lw.shexp_up.buf, **su_or,
+                                                          {.M = seq_q, .N = sff, .K = H, .trans_b = true, .b_dtype = lw.shexp_up.dtype}).is_ok() &&
+                                             fdev.op_silu_mul(fs, **sg_or, **su_or, **sa_or, {.count = seq_q * sff, .gelu = cfg_.use_gelu}).is_ok();
+                                }
+                            }
+                            if (act_ok &&
+                                fdev.op_gemm(fs, **sa_or, *lw.shexp_down.buf, **so_or,
+                                             {.M = seq_q, .N = H, .K = sff, .trans_b = true, .b_dtype = lw.shexp_down.dtype}).is_ok()) {
+                                bool norm_ok = true;
+                                if (lw.post_ffn_norm_1.buf) {
+                                    norm_ok = fdev.op_rmsnorm(fs, **so_or, *lw.post_ffn_norm_1.buf, **so_or,
+                                                              {.rows = seq_q, .cols = H, .eps = cfg_.rms_norm_eps,
+                                                               .add_one = cfg_.rms_norm_add_one}).is_ok();
+                                }
+                                if (norm_ok) {
+                                    async_shexp_out = *so_or;
+                                    shexp_launched_async = true;
+                                }
                             }
                         }
                     }

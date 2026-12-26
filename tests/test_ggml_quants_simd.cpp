@@ -2606,6 +2606,33 @@ int main() {
             std::printf("  [hip:0 graph Q8_1 reuse + post-graph inv] graph_rel=%.6f post_rel=%.6f\n", rel_g, rel_pg);
             check(rel_g < 0.01 && rel_pg < 1e-5, "hip graph Q8_1 auto-reuse + post-graph invalidation parity");
             hip->invalidate_decode_graph();
+
+            // 4) HIP Q6_K M=1 2-row/warp (N=1025 odd tail + beta=0.5) parity
+            {
+                const std::size_t rb_q6 = si::dtype_nbytes(si::DType::Q6_K, K);
+                auto wb6 = make_valid_ggml_matrix(si::DType::Q6_K, N, K);
+                auto db6 = *hip->allocate(wb6.size());
+                check(hip->copy_to_device(*db6, 0, wb6.data(), wb6.size()).is_ok(), "q6k2r h2d b");
+                check(hip->copy_to_device(*dc, 0, hc_init.data(), N * sizeof(float)).is_ok(), "q6k2r h2d c0");
+                check(hip->op_gemm(hip->default_stream(), *dy, *db6, *dc,
+                                   {.M = 1u, .N = N, .K = K, .trans_b = true, .alpha = 1.0f, .beta = 0.5f,
+                                    .b_dtype = si::DType::Q6_K}).is_ok(), "q6k2r gemm beta");
+                check(hip->synchronize().is_ok(), "q6k2r sync");
+                std::vector<float> got6(N);
+                check(hip->copy_from_device(got6.data(), *dc, 0, N * sizeof(float)).is_ok(), "q6k2r d2h c");
+                double d2_6 = 0.0, r2_6 = 0.0;
+                for (uint32_t n = 0; n < N; ++n) {
+                    const float ref = si::vec_dot_quant_f32(si::DType::Q6_K, hx2.data(),
+                                                            wb6.data() + static_cast<std::size_t>(n) * rb_q6, K) +
+                                      0.5f * hc_init[n];
+                    const double diff = static_cast<double>(got6[n]) - static_cast<double>(ref);
+                    d2_6 += diff * diff;
+                    r2_6 += static_cast<double>(ref) * static_cast<double>(ref);
+                }
+                const double rel6 = std::sqrt(d2_6) / std::max(1e-6, std::sqrt(r2_6));
+                std::printf("  [hip:0 Q6_K-2r N=%u beta=0.5] rel_l2=%.6f\n", N, rel6);
+                check(rel6 < 0.01, "hip Q6_K M=1 2r parity");
+            }
         }
     }
 
