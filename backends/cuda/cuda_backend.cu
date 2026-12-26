@@ -5507,7 +5507,7 @@ private:
     BufferPtr ple_gvn_;
     BufferPtr topk_part_ids_;
     BufferPtr topk_part_vals_;
-    static constexpr uint32_t kMaxGraphSlots = 12u;
+    static constexpr uint32_t kMaxGraphSlots = 16u;
     cudaGraphExec_t decode_graph_exec_[kMaxGraphSlots]{};
     bool capturing_graph_ = false;
     uint32_t* d_pos_ = nullptr;
