@@ -4920,10 +4920,17 @@ public:
         const uint32_t out_cols = p.low_rank + p.hc_count;
         const std::size_t down_rb = dtype_nbytes(DType::Q8_0, hn);
         if (p.tokens == 1u) {
-            hipLaunchKernelGGL(si::gpu::k_hc_down_inj_split_q8_0_m1, dim3(out_cols), dim3(128u), 0, stream_->handle(),
-                               n_q8, static_cast<const uint8_t*>(w_down_inj.native_handle()),
-                               lo_ptr, static_cast<float*>(inj_out.native_handle()),
-                               p.low_rank, p.hc_count, hn, down_rb);
+            if (hn >= 4096u) {
+                hipLaunchKernelGGL(si::gpu::k_hc_down_inj_split_q8_0_m1_256, dim3(out_cols), dim3(256u), 0, stream_->handle(),
+                                   n_q8, static_cast<const uint8_t*>(w_down_inj.native_handle()),
+                                   lo_ptr, static_cast<float*>(inj_out.native_handle()),
+                                   p.low_rank, p.hc_count, hn, down_rb);
+            } else {
+                hipLaunchKernelGGL(si::gpu::k_hc_down_inj_split_q8_0_m1, dim3(out_cols), dim3(128u), 0, stream_->handle(),
+                                   n_q8, static_cast<const uint8_t*>(w_down_inj.native_handle()),
+                                   lo_ptr, static_cast<float*>(inj_out.native_handle()),
+                                   p.low_rank, p.hc_count, hn, down_rb);
+            }
         } else if (p.tokens >= 2u && p.tokens <= 6u) {
             auto launch_hcdn = [&]<uint32_t MF>() {
                 si::gpu::k_hc_down_inj_split_q8_0_msmall_fast<MF><<<dim3(out_cols), dim3(256u), 0, stream_->handle()>>>(
@@ -4957,7 +4964,13 @@ public:
                         static_cast<float*>(x_out.native_handle()), x_q8_out,
                         p.tokens, p.hidden_dim, up_rb);
                 };
-                if (p.up_dtype == DType::Q6_K)      launch_up.template operator()<RAD_GG_Q6_K>();
+                if (p.up_dtype == DType::Q6_K && p.tokens == 1u) {
+                    hipLaunchKernelGGL(si::gpu::k_hc_up_mix_q6_k_m1_hc4_lr256,
+                                       dim3(p.hidden_dim >> 5u), dim3(256u), 0, stream_->handle(),
+                                       lo_ptr, n_ptr, static_cast<const uint8_t*>(w_up.native_handle()),
+                                       static_cast<float*>(x_out.native_handle()), x_q8_out,
+                                       p.hidden_dim, up_rb);
+                } else if (p.up_dtype == DType::Q6_K) launch_up.template operator()<RAD_GG_Q6_K>();
                 else if (p.up_dtype == DType::Q5_K) launch_up.template operator()<RAD_GG_Q5_K>();
                 else                                launch_up.template operator()<RAD_GG_Q4_K>();
                 if (x_q8_out) preq_commit(xs, x_out.native_handle(), p.tokens, p.hidden_dim, 1u);
@@ -7154,20 +7167,18 @@ public:
         const auto* sc     = reinterpret_cast<const half*>(qs_u8 + sc_offset);
         auto* c_base       = static_cast<float*>(c.native_handle());
 #if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)) || defined(__HIP_PLATFORM_AMD__)
-        if (mma_kind_ == si::gpu::GpuMmaKind::Rdna3Wmma && M >= 2u) {
-            const uint32_t grd_wmma = (N + 63u) / 64u;
-            uint32_t m0 = 0u;
-            while (m0 < M) {
-                const uint32_t chunk = std::min<uint32_t>(16u, M - m0);
-                hipLaunchKernelGGL(si::gpu::k_gemm_nf2g32_rdna3_wmma_m16, dim3(grd_wmma), dim3(128u), 0, stream_->handle(),
-                                   a_base + static_cast<std::size_t>(m0) * K, qs, sc,
-                                   c_base + static_cast<std::size_t>(m0) * N, chunk, N, K, alpha);
-                Status st = check_launch();
-                if (!st) return st;
-                m0 += chunk;
+        if (mma_kind_ == si::gpu::GpuMmaKind::Rdna3Wmma) {
+            if (M == 1u) {
+                hipLaunchKernelGGL(si::gpu::k_gemm_nf2g32_rdna3_m1_t8, dim3((N + 31u) / 32u), dim3(128u), 0, stream_->handle(),
+                                   a_base, qs, sc, c_base, N, K, alpha);
+                preq_invalidate(c.native_handle());
+                return check_launch();
             }
+            dim3 grd_wmma((N + 127u) / 128u, (M + 15u) / 16u);
+            hipLaunchKernelGGL(si::gpu::k_gemm_nf2g32_rdna3_wmma_m16, grd_wmma, dim3(128u), 0, stream_->handle(),
+                               a_base, qs, sc, c_base, M, N, K, alpha);
             preq_invalidate(c.native_handle());
-            return Status::ok();
+            return check_launch();
         }
 #endif
         const uint32_t grd = (N + 3u) / 4u;
@@ -7219,7 +7230,7 @@ public:
         const auto* sg = reinterpret_cast<const half*>(static_cast<const uint8_t*>(w_gate.native_handle()) + sc_off_g);
         const auto* qu = static_cast<const uint2*>(w_up.native_handle());
         const auto* su = reinterpret_cast<const half*>(static_cast<const uint8_t*>(w_up.native_handle()) + sc_off_u);
-        const uint32_t grd = (N + 63u) / 64u;
+        const uint32_t grd = (N + 127u) / 128u;
         hipLaunchKernelGGL(si::gpu::k_fused_gate_up_silu_nf2g32_rdna3_wmma_m16, dim3(grd), dim3(128u), 0, stream_->handle(),
                            static_cast<const float*>(a.native_handle()), qg, sg, qu, su,
                            static_cast<float*>(act_out.native_handle()), M, N, K);

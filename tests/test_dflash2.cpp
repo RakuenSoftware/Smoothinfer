@@ -435,7 +435,7 @@ void test_dflash2_ops_and_museglimmer_parity() {
 
     // 3) op_gemm_nf2g32 (M=1,4,16) + op_fused_gate_up_silu_nf2g32 (M=16) parity
     {
-        constexpr uint32_t N = 128, K = 256, NG = K / 32u, NT = N / 8u;
+        constexpr uint32_t N = 133, K = 256, NG = K / 32u, NT = (N + 7u) / 8u;
         const std::size_t qs_bytes = static_cast<std::size_t>(NT) * NG * 8u * 8u;
         const std::size_t sc_bytes = static_cast<std::size_t>(NT) * NG * 8u * 2u;
         const std::size_t sc_off = (qs_bytes + 15u) & ~std::size_t(15u);
@@ -457,7 +457,7 @@ void test_dflash2_ops_and_museglimmer_parity() {
         CHECK(cpu->copy_to_device(*c_wu, 0, wu.data(), wu.size()).is_ok());
         CHECK(gpu->copy_to_device(*g_wu, 0, wu.data(), wu.size()).is_ok());
 
-        for (uint32_t M : {1u, 4u, 16u}) {
+        for (uint32_t M : {1u, 4u, 16u, 37u}) {
             std::vector<float> a(M * K);
             for (std::size_t i = 0; i < a.size(); ++i) a[i] = std::sin(static_cast<float>(i) * 0.067f) * 0.7f;
             auto ca = *cpu->allocate(a.size() * 4), ga = *gpu->allocate(a.size() * 4);
