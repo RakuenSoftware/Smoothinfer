@@ -562,6 +562,15 @@ public:
         return Status::unimplemented(info().id + ": op_add not implemented");
     }
 
+    // Optional backend-optimized weight upload (e.g., CUDA Blackwell compact 36B/64 planar+swizzled NVFP4).
+    // Returns unimplemented by default so callers fall back to raw allocate() + copy_to_device().
+    virtual StatusOr<BufferPtr> upload_quantized_weight(DType dt, const void* src,
+                                                        uint64_t rows, uint64_t cols,
+                                                        MemDomain domain = MemDomain::DeviceLocal) {
+        (void)dt; (void)src; (void)rows; (void)cols; (void)domain;
+        return Status::unimplemented(info().id + ": upload_quantized_weight not implemented");
+    }
+
     // Optional fused Gate + Up + SiLU/GELU*Mul: act = act_fn(x @ W_gate^T) * (x @ W_up^T).
     virtual Status op_fused_gate_up_silu(Stream& stream, const Buffer& x,
                                          const Buffer& w_gate, const Buffer& w_up, Buffer& act,
@@ -590,6 +599,24 @@ public:
         Status st = op_add(stream, a, b, h_out, {.count = params.rows * params.cols});
         if (!st) return st;
         return op_rmsnorm(stream, h_out, w, y_norm, params);
+    }
+
+    // Fused post-sublayer RMSNorm + residual add + next pre-sublayer RMSNorm (Gemma 2/3/4, Muse Glimmer):
+    //   h_out = a + rmsnorm(b, w_post, post_eps, post_add_one)
+    //   y_norm = rmsnorm(h_out, w_next, next_eps, next_add_one)
+    virtual Status op_postnorm_add_rmsnorm(Stream& stream, const Buffer& a, const Buffer& b,
+                                           const Buffer& w_post, const Buffer& w_next,
+                                           Buffer& h_out, Buffer& y_norm,
+                                           uint32_t rows, uint32_t cols,
+                                           float post_eps, bool post_add_one,
+                                           float next_eps, bool next_add_one) {
+        auto tmp = allocate(static_cast<std::size_t>(rows) * cols * sizeof(float), MemDomain::DeviceLocal);
+        if (!tmp) return tmp.status();
+        Status st = op_rmsnorm(stream, b, w_post, **tmp,
+                               {.rows = rows, .cols = cols, .eps = post_eps, .add_one = post_add_one});
+        if (!st) return st;
+        return op_add_rmsnorm(stream, a, **tmp, w_next, h_out, y_norm,
+                              {.rows = rows, .cols = cols, .eps = next_eps, .add_one = next_add_one});
     }
 
     virtual Status op_embedding(Stream& stream, const Buffer& table, const Buffer& token_ids,
@@ -635,29 +662,46 @@ public:
             if (!st) return st;
             k_in = k_tmp->get();
         }
-        auto q_out = allocate(q.size_bytes(), MemDomain::DeviceLocal);
-        if (!q_out) return q_out.status();
-        auto k_out = allocate(k.size_bytes(), MemDomain::DeviceLocal);
-        if (!k_out) return k_out.status();
-        st = op_rope(stream, *q_in, **q_out,
-                     {.tokens = p.tokens, .n_heads = p.n_q_heads, .head_dim = p.head_dim,
-                      .pos_offset = p.pos_offset, .theta = p.theta, .neox_style = p.neox_style,
-                      .rope_dim = p.rope_dim});
-        if (!st) return st;
-        st = op_rope(stream, *k_in, **k_out,
-                     {.tokens = p.tokens, .n_heads = p.n_kv_heads, .head_dim = p.head_dim,
-                      .pos_offset = p.pos_offset, .theta = p.theta, .neox_style = p.neox_style,
-                      .rope_dim = p.rope_dim});
-        if (!st) return st;
-        if (copy_buffer(stream, **q_out, 0, q, 0, q.size_bytes()).is_ok() &&
-            copy_buffer(stream, **k_out, 0, k, 0, k.size_bytes()).is_ok()) {
+        const Buffer* q_final = q_in;
+        const Buffer* k_final = k_in;
+        BufferPtr q_out_buf, k_out_buf;
+        if (p.theta > 0.0f) {
+            auto q_out = allocate(q.size_bytes(), MemDomain::DeviceLocal);
+            if (!q_out) return q_out.status();
+            auto k_out = allocate(k.size_bytes(), MemDomain::DeviceLocal);
+            if (!k_out) return k_out.status();
+            st = op_rope(stream, *q_in, **q_out,
+                         {.tokens = p.tokens, .n_heads = p.n_q_heads, .head_dim = p.head_dim,
+                          .pos_offset = p.pos_offset, .theta = p.theta, .neox_style = p.neox_style,
+                          .rope_dim = p.rope_dim});
+            if (!st) return st;
+            st = op_rope(stream, *k_in, **k_out,
+                         {.tokens = p.tokens, .n_heads = p.n_kv_heads, .head_dim = p.head_dim,
+                          .pos_offset = p.pos_offset, .theta = p.theta, .neox_style = p.neox_style,
+                          .rope_dim = p.rope_dim});
+            if (!st) return st;
+            q_out_buf = std::move(*q_out);
+            k_out_buf = std::move(*k_out);
+            q_final = q_out_buf.get();
+            k_final = k_out_buf.get();
+        }
+        const Buffer* q_copy = q_final;
+        const Buffer* k_copy = k_final;
+        if (q_copy == &q && k_copy == &k) return Status::ok();
+        if ((q_copy == &q || copy_buffer(stream, *q_copy, 0, q, 0, q.size_bytes()).is_ok()) &&
+            (k_copy == &k || copy_buffer(stream, *k_copy, 0, k, 0, k.size_bytes()).is_ok())) {
             return Status::ok();
         }
         std::vector<uint8_t> tmp_bytes(std::max(q.size_bytes(), k.size_bytes()));
-        if (!(st = copy_from_device(tmp_bytes.data(), **q_out, 0, q.size_bytes()))) return st;
-        if (!(st = copy_to_device(q, 0, tmp_bytes.data(), q.size_bytes()))) return st;
-        if (!(st = copy_from_device(tmp_bytes.data(), **k_out, 0, k.size_bytes()))) return st;
-        return copy_to_device(k, 0, tmp_bytes.data(), k.size_bytes());
+        if (q_copy != &q) {
+            if (!(st = copy_from_device(tmp_bytes.data(), *q_copy, 0, q.size_bytes()))) return st;
+            if (!(st = copy_to_device(q, 0, tmp_bytes.data(), q.size_bytes()))) return st;
+        }
+        if (k_copy != &k) {
+            if (!(st = copy_from_device(tmp_bytes.data(), *k_copy, 0, k.size_bytes()))) return st;
+            if (!(st = copy_to_device(k, 0, tmp_bytes.data(), k.size_bytes()))) return st;
+        }
+        return Status::ok();
     }
 
     // On-device KV quantize/rotate/store (returns unimplemented when backend defers to host staging).

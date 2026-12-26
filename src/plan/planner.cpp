@@ -207,13 +207,21 @@ StatusOr<PlacementPlan> PlacementPlanner::plan(const ModelConfig& cfg,
             const double qd = static_cast<double>(cfg.num_heads * cfg.head_dim);
             const double kvd = static_cast<double>(cfg.num_kv_heads * cfg.head_dim);
             const double ff = static_cast<double>(cfg.intermediate_size);
-            // Conservative quantized weight estimate (~0.75 B/param) + embeddings + headroom
+            // Quantized weight estimate (exact compressed B/param when known, e.g. NVFP4=0.5625; else ~0.75 B/param).
+            // Note: token_embd auto-stays in Host RAM when VRAM is tight, so only count lm_head on GPU when tight!
+            const double bpp = (cfg.weight_bytes_per_param > 0.0f)
+                                   ? static_cast<double>(cfg.weight_bytes_per_param)
+                                   : 0.75;
+            const double attn_gate_p = cfg.separate_attn_gate ? qd : 0.0;
             const double est_dense_bytes =
-                (static_cast<double>(cfg.num_layers) * (h * (qd + 2.0 * kvd + h) + 3.0 * h * ff) +
-                 2.0 * static_cast<double>(cfg.vocab_size) * h) * 0.75;
+                (static_cast<double>(cfg.num_layers) * (h * (qd + attn_gate_p + 2.0 * kvd + qd) + 3.0 * h * ff) +
+                 static_cast<double>(cfg.vocab_size) * h) * bpp;
+            const double headroom = (gpu_avail >= (12ULL * 1024ULL * 1024ULL * 1024ULL))
+                                        ? (768.0 * 1024.0 * 1024.0)
+                                        : (static_cast<double>(gpu_avail) * 0.15);
             if (is_gpu && cpu && !cfg.is_moe() && gpu_avail > 0u &&
-                est_dense_bytes > static_cast<double>(gpu_avail) * 0.85) {
-                const double gpu_frac = std::clamp((static_cast<double>(gpu_avail) * 0.80) / est_dense_bytes, 0.1, 0.9);
+                est_dense_bytes + headroom > static_cast<double>(gpu_avail)) {
+                const double gpu_frac = std::clamp((static_cast<double>(gpu_avail) - headroom) / est_dense_bytes, 0.1, 0.92);
                 usable = {gpu, cpu};
                 ratios = {gpu_frac, 1.0 - gpu_frac};
             } else {
