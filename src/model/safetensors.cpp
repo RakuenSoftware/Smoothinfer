@@ -92,16 +92,15 @@ Status parse_safetensors_file(const MmapFile& mm, ModelArchive& archive) {
     return Status::ok();
 }
 
-void parse_hf_config_json(const JsonValue& root_in, ModelConfig& cfg) {
-    if (!root_in.is_object()) return;
-    // Unwrap multimodal text_config (e.g. MuseGlimmerForConditionalGeneration, Gemma3ForConditionalGeneration)
-    const JsonValue* tc = root_in.find("text_config");
-    const JsonValue& root = (tc && tc->is_object()) ? *tc : root_in;
+void parse_hf_config_json(const JsonValue& root, ModelConfig& cfg) {
+    if (!root.is_object()) return;
 
-    const JsonValue* mt = root_in.find("model_type");
-    if (!mt || !mt->is_string()) mt = root.find("model_type");
-    if (mt && mt->is_string()) {
-        const std::string& m = mt->as_string();
+    // Unwrap multimodal text_config (e.g. MuseGlimmerForConditionalGeneration, Gemma3ForConditionalGeneration)
+    const JsonValue& text_root = (root.find("text_config") && root.find("text_config")->is_object())
+                                     ? *root.find("text_config")
+                                     : root;
+
+    auto map_arch = [&](const std::string& m) {
         if (m == "qwen3_moe") cfg.arch = "qwen3moe";
         else if (m == "qwen3") cfg.arch = "qwen3";
         else if (m == "qwen2") cfg.arch = "qwen2";
@@ -110,26 +109,28 @@ void parse_hf_config_json(const JsonValue& root_in, ModelConfig& cfg) {
         else if (m == "gemma") cfg.arch = "gemma";
         else if (m == "mistral") cfg.arch = "mistral";
         else if (m == "deepseek_v2" || m == "deepseek_v3") cfg.arch = "deepseek2";
-        else if (m == "muse_glimmer" || m == "muse_glimmer_text") cfg.arch = "muse_glimmer";
+        else if (m == "muse_glimmer" || m == "muse_glimmer_text" || m == "museglimmer") cfg.arch = "museglimmer";
         else cfg.arch = m;
+    };
+    if (const auto* mt = root.find("model_type"); mt && mt->is_string()) {
+        map_arch(mt->as_string());
+    } else if (const auto* mt2 = text_root.find("model_type"); mt2 && mt2->is_string()) {
+        map_arch(mt2->as_string());
     }
 
+    auto find_cfg = [&](const char* k) -> const JsonValue* {
+        if (const auto* v = text_root.find(k)) return v;
+        if (&text_root != &root) return root.find(k);
+        return nullptr;
+    };
     auto read_u32 = [&](const char* k, uint32_t& dst) {
-        if (const auto* v = root.find(k); v && v->is_number()) {
+        if (const auto* v = find_cfg(k); v && v->is_number()) {
             dst = static_cast<uint32_t>(v->as_int());
-        } else if (&root != &root_in) {
-            if (const auto* v2 = root_in.find(k); v2 && v2->is_number()) {
-                dst = static_cast<uint32_t>(v2->as_int());
-            }
         }
     };
     auto read_f32 = [&](const char* k, float& dst) {
-        if (const auto* v = root.find(k); v && v->is_number()) {
+        if (const auto* v = find_cfg(k); v && v->is_number()) {
             dst = static_cast<float>(v->as_double());
-        } else if (&root != &root_in) {
-            if (const auto* v2 = root_in.find(k); v2 && v2->is_number()) {
-                dst = static_cast<float>(v2->as_double());
-            }
         }
     };
 
@@ -142,7 +143,22 @@ void parse_hf_config_json(const JsonValue& root_in, ModelConfig& cfg) {
     read_u32("head_dim", cfg.head_dim);
     read_u32("max_position_embeddings", cfg.max_seq_len);
     read_f32("rms_norm_eps", cfg.rms_norm_eps);
+    read_f32("post_norm_eps", cfg.post_norm_eps);
+    read_f32("qk_scale_factor", cfg.qk_scale_factor);
+    read_f32("output_multiplier", cfg.output_multiplier);
     read_f32("rope_theta", cfg.rope_theta);
+    if (const auto* rp = find_cfg("rope_parameters"); rp && rp->is_object()) {
+        if (const auto* rt = rp->find("rope_theta"); rt && rt->is_number()) {
+            cfg.rope_theta = static_cast<float>(rt->as_double());
+        }
+    }
+    if (const auto* lrt = find_cfg("layer_rope_theta"); lrt && lrt->is_array()) {
+        cfg.layer_rope_theta.clear();
+        cfg.layer_rope_theta.reserve(lrt->as_array().size());
+        for (const auto& item : lrt->as_array()) {
+            cfg.layer_rope_theta.push_back(item.is_number() ? static_cast<float>(item.as_double()) : 0.0f);
+        }
+    }
 
     read_u32("num_experts", cfg.num_experts);
     read_u32("num_local_experts", cfg.num_experts);
@@ -154,21 +170,6 @@ void parse_hf_config_json(const JsonValue& root_in, ModelConfig& cfg) {
     read_u32("sliding_window_pattern", cfg.sliding_window_pattern);
     read_f32("attn_logit_softcapping", cfg.attn_logit_softcapping);
     read_f32("final_logit_softcapping", cfg.final_logit_softcapping);
-    read_f32("post_norm_eps", cfg.post_norm_eps);
-    read_f32("qk_scale_factor", cfg.qk_scale_factor);
-    read_f32("output_multiplier", cfg.output_multiplier);
-    if (const auto* rp = root.find("rope_parameters"); rp && rp->is_object()) {
-        if (const auto* rt = rp->find("rope_theta"); rt && rt->is_number()) {
-            cfg.rope_theta = static_cast<float>(rt->as_double());
-        }
-    }
-    if (const auto* lrt = root.find("layer_rope_theta"); lrt && lrt->is_array()) {
-        cfg.layer_rope_theta.clear();
-        cfg.layer_rope_theta.reserve(lrt->as_array().size());
-        for (const auto& item : lrt->as_array()) {
-            cfg.layer_rope_theta.push_back(item.is_number() ? static_cast<float>(item.as_double()) : cfg.rope_theta);
-        }
-    }
 
     // DeepSeek MLA fields
     read_u32("kv_lora_rank", cfg.kv_lora_rank);
@@ -183,41 +184,31 @@ void parse_hf_config_json(const JsonValue& root_in, ModelConfig& cfg) {
     read_u32("linear_num_value_heads", cfg.gdn_num_v_heads);
     read_u32("linear_key_head_dim", cfg.gdn_head_k_dim);
     read_u32("linear_value_head_dim", cfg.gdn_head_v_dim);
-    if (const auto* lt = root.find("layer_types"); lt && lt->is_array()) {
-        cfg.layer_is_gdn.clear();
-        bool has_gdn_types = false;
-        std::vector<uint8_t> gdn_sched;
-        gdn_sched.reserve(lt->as_array().size());
-        bool has_sw_types = false;
-        std::vector<uint32_t> sw_sched;
-        sw_sched.reserve(lt->as_array().size());
+    if (const auto* lt = find_cfg("layer_types"); lt && lt->is_array()) {
+        bool any_lin = false;
+        bool any_win = false;
+        std::vector<uint8_t> lin_vec;
+        std::vector<uint8_t> full_vec;
+        lin_vec.reserve(lt->as_array().size());
+        full_vec.reserve(lt->as_array().size());
         for (const auto& item : lt->as_array()) {
-            const std::string ls = item.is_string() ? item.as_string() : "";
-            const bool is_lin = (ls.find("linear") != std::string::npos ||
-                                 ls.find("gdn") != std::string::npos ||
-                                 ls.find("deltanet") != std::string::npos ||
-                                 ls.find("ssm") != std::string::npos);
-            if (is_lin) has_gdn_types = true;
-            gdn_sched.push_back(is_lin ? 1u : 0u);
-            if (ls.find("sliding") != std::string::npos) {
-                has_sw_types = true;
-                sw_sched.push_back(cfg.sliding_window);
-            } else {
-                sw_sched.push_back(0u);
-            }
+            const std::string s = item.is_string() ? item.as_string() : "";
+            const bool is_lin = (s.find("linear") != std::string::npos ||
+                                 s.find("gdn") != std::string::npos ||
+                                 s.find("deltanet") != std::string::npos ||
+                                 s.find("ssm") != std::string::npos);
+            const bool is_full = (s == "full_attention");
+            if (is_lin) any_lin = true;
+            if (s == "sliding_attention") any_win = true;
+            lin_vec.push_back(is_lin ? 1u : 0u);
+            full_vec.push_back(is_full ? 1u : 0u);
         }
-        if (has_gdn_types) {
-            cfg.layer_is_gdn = std::move(gdn_sched);
-        }
-        if (has_sw_types && cfg.sliding_window > 0u) {
-            cfg.layer_sliding_window = std::move(sw_sched);
-        }
+        if (any_lin) cfg.layer_is_gdn = std::move(lin_vec);
+        if (any_win) cfg.layer_is_full_attn = std::move(full_vec);
     }
 
     // HuggingFace quantization_config (AWQ / GPTQ / blockwise FP8 / ModelOpt MXFP8 & NVFP4)
-    const JsonValue* qc = root_in.find("quantization_config");
-    if (!qc || !qc->is_object()) qc = root.find("quantization_config");
-    if (qc && qc->is_object()) {
+    if (const auto* qc = find_cfg("quantization_config"); qc && qc->is_object()) {
         if (const auto* qm = qc->find("quant_method"); qm && qm->is_string()) {
             cfg.quant_method = qm->as_string();
         }
@@ -234,28 +225,30 @@ void parse_hf_config_json(const JsonValue& root_in, ModelConfig& cfg) {
             cfg.fp8_block_r = static_cast<uint32_t>(wbs->as_array()[0].as_int());
             cfg.fp8_block_c = static_cast<uint32_t>(wbs->as_array()[1].as_int());
         }
+        if (cfg.quant_method == "modelopt") {
+            const auto* qa = qc->find("quant_algo");
+            if (qa && qa->is_string() && qa->as_string().find("FP8") != std::string::npos) {
+                cfg.weight_bytes_per_param = 1.03125f;
+            } else {
+                cfg.weight_bytes_per_param = 0.5625f;
+            }
+        }
     }
 
-    if (const auto* act = root.find("hidden_act"); act && act->is_string()) {
+    if (const auto* act = find_cfg("hidden_act"); act && act->is_string()) {
         const auto& a = act->as_string();
         if (a.find("gelu") != std::string::npos) cfg.use_gelu = true;
     }
-    if (const auto* act = root.find("hidden_activation"); act && act->is_string()) {
+    if (const auto* act = find_cfg("hidden_activation"); act && act->is_string()) {
         const auto& a = act->as_string();
         if (a.find("gelu") != std::string::npos) cfg.use_gelu = true;
-    }
-
-    if (cfg.arch == "muse_glimmer") {
-        cfg.rms_norm_add_one = true;
-        cfg.embed_rms_norm = true;
-        cfg.qk_norm_weightless = true;
-        cfg.use_gelu = false;
-        cfg.embedding_scale = 1.0f;
     }
 
     if (cfg.arch.rfind("gemma", 0) == 0) {
         cfg.use_gelu = true;
         cfg.rms_norm_add_one = true;
+        cfg.final_norm_add_one = true;
+        cfg.qk_norm_add_one = true;
         if (cfg.hidden_size > 0) cfg.embedding_scale = std::sqrt(static_cast<float>(cfg.hidden_size));
         if (cfg.arch == "gemma2" && cfg.sliding_window > 0 && cfg.sliding_window_pattern == 0) {
             cfg.sliding_window_pattern = 2;
@@ -263,6 +256,18 @@ void parse_hf_config_json(const JsonValue& root_in, ModelConfig& cfg) {
                    cfg.sliding_window_pattern == 0) {
             cfg.sliding_window_pattern = 6;
         }
+    } else if (cfg.arch == "museglimmer") {
+        cfg.use_gelu = false;
+        cfg.rms_norm_add_one = true;
+        cfg.final_norm_add_one = false;
+        cfg.qk_norm_add_one = false;
+        cfg.embed_norm = true;
+        cfg.weightless_qk_norm = true;
+        cfg.separate_attn_gate = true;
+        if (cfg.sliding_window > 0 && cfg.sliding_window_pattern == 0) {
+            cfg.sliding_window_pattern = 4;
+        }
+        if (cfg.post_norm_eps <= 0.0f) cfg.post_norm_eps = 1e-8f;
     }
 
     if (cfg.is_mla()) {
@@ -273,16 +278,16 @@ void parse_hf_config_json(const JsonValue& root_in, ModelConfig& cfg) {
         cfg.num_kv_heads = cfg.num_heads;
     }
 
-    if (const auto* v = root.find("tie_word_embeddings"); v && v->is_bool()) {
+    if (const auto* v = find_cfg("tie_word_embeddings"); v && v->is_bool()) {
         cfg.tie_word_embeddings = v->as_bool();
     }
-    if (const auto* v = root.find("norm_topk_prob"); v && v->is_bool()) {
+    if (const auto* v = find_cfg("norm_topk_prob"); v && v->is_bool()) {
         cfg.norm_topk_prob = v->as_bool();
     }
-    if (const auto* v = root.find("bos_token_id"); v && v->is_number()) {
+    if (const auto* v = find_cfg("bos_token_id"); v && v->is_number()) {
         cfg.bos_token_id = static_cast<int32_t>(v->as_int());
     }
-    if (const auto* v = root.find("eos_token_id")) {
+    if (const auto* v = find_cfg("eos_token_id")) {
         if (v->is_number()) {
             cfg.eos_token_id = static_cast<int32_t>(v->as_int());
         } else if (v->is_array() && !v->as_array().empty()) {
@@ -377,8 +382,17 @@ void unpack_quantized_safetensors(ModelArchive& archive) {
     std::vector<std::string> nvfp4_targets;
     std::vector<std::string> qweight_targets;
 
+    if (cfg.arch == "museglimmer") {
+        for (auto it = archive.tensors.begin(); it != archive.tensors.end(); ) {
+            if (it->first.rfind("model.vision_", 0) == 0) {
+                it = archive.tensors.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+
     for (const auto& [name, wt] : archive.tensors) {
-        if (cfg.arch == "muse_glimmer" && name.rfind("model.vision_", 0) == 0) continue;
         if (wt.dtype == DType::FP8_E4M3 && name.ends_with(".weight")) {
             if (archive.find_tensor(name + "_scale_inv") != nullptr) {
                 fp8_targets.push_back(name);
@@ -391,10 +405,10 @@ void unpack_quantized_safetensors(ModelArchive& archive) {
             const auto* sc = archive.find_tensor(name + "_scale");
             if (sc && sc->dtype == DType::FP8_E4M3 && sc->shape.size() == 2 &&
                 sc->shape[0] == wt.shape[0] && sc->shape[1] * 8 == wt.shape[1]) {
-                if (cfg.arch == "muse_glimmer" && archive.find_tensor(name + "_scale_2") != nullptr) {
-                    nvfp4_split_targets.push_back(name);
-                } else if (((wt.shape[1] * 2) % 64) == 0) {
+                if (((wt.shape[1] * 2) % 64) == 0) {
                     nvfp4_targets.push_back(name);
+                } else if (((wt.shape[1] * 2) % 32) == 0 && archive.find_tensor(name + "_scale_2") != nullptr) {
+                    nvfp4_split_targets.push_back(name);
                 }
             }
         } else if (wt.dtype == DType::I32 && name.ends_with(".qweight")) {
@@ -638,12 +652,6 @@ void unpack_quantized_safetensors(ModelArchive& archive) {
         archive.tensors.erase(prefix + ".g_idx");
     }
 
-    if (cfg.arch == "muse_glimmer") {
-        for (auto it = archive.tensors.begin(); it != archive.tensors.end(); ) {
-            if (it->first.rfind("model.vision_", 0) == 0) it = archive.tensors.erase(it);
-            else ++it;
-        }
-    }
     if (!fp8_targets.empty() || !qweight_targets.empty()) {
         SI_LOG_INFO("Unpacked Safetensors quantized weights: %zu blockwise-FP8, %zu %s INT4 tensors",
                     fp8_targets.size(), qweight_targets.size(), is_awq ? "AWQ" : "GPTQ");
@@ -1308,13 +1316,24 @@ StatusOr<std::unique_ptr<ModelArchive>> load_safetensors(const std::string& path
             }
         }
     }
+    if (archive->tokenizer.chat_template.empty() && fs::exists(dir / "chat_template.jinja")) {
+        auto txt = read_text_file(dir / "chat_template.jinja");
+        if (txt) archive->tokenizer.chat_template = std::move(*txt);
+    }
     archive->tokenizer.bos_id = archive->config.bos_token_id;
     archive->tokenizer.eos_id = archive->config.eos_token_id;
 
     archive->config.has_qk_norm =
-        (archive->find_tensor("model.layers.0.self_attn.q_norm.weight") != nullptr);
+        (archive->find_tensor("model.layers.0.self_attn.q_norm.weight") != nullptr) ||
+        (archive->find_tensor("model.language_model.layers.0.self_attn.q_norm.weight") != nullptr) ||
+        archive->config.weightless_qk_norm;
     archive->config.has_qkv_bias =
-        (archive->find_tensor("model.layers.0.self_attn.q_proj.bias") != nullptr);
+        (archive->find_tensor("model.layers.0.self_attn.q_proj.bias") != nullptr) ||
+        (archive->find_tensor("model.language_model.layers.0.self_attn.q_proj.bias") != nullptr);
+    if (archive->find_tensor("model.language_model.layers.0.self_attn.gate_proj.weight") != nullptr ||
+        archive->find_tensor("model.layers.0.self_attn.gate_proj.weight") != nullptr) {
+        archive->config.separate_attn_gate = true;
+    }
     if (!mapped_nemochonk && archive->find_tensor("lm_head.weight") == nullptr &&
         archive->find_tensor("output.weight") == nullptr) {
         archive->config.tie_word_embeddings = true;

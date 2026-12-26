@@ -39,23 +39,25 @@ struct ModelConfig {
     bool has_qk_norm = false;
     bool has_qkv_bias = false;
 
-    // Gemma / Mistral architecture extensions
+    // Gemma / Mistral / Muse Glimmer architecture extensions
     bool use_gelu = false;                 // GeGLU activation (Gemma 2/3/4)
-    bool rms_norm_add_one = false;         // (1 + w) RMSNorm scaling (HF Gemma)
+    bool rms_norm_add_one = false;         // (1 + w) RMSNorm scaling (HF Gemma / Muse Glimmer layer norms)
+    bool final_norm_add_one = false;       // (1 + w) on final output norm (Gemma=true, Muse Glimmer=false)
+    bool qk_norm_add_one = false;          // (1 + w) on Q/K norms (Gemma=true, Muse Glimmer=false)
+    bool embed_norm = false;               // Weightless RMSNorm on token embeddings (Muse Glimmer)
+    bool weightless_qk_norm = false;       // Weightless per-head Q/K RMSNorm (Muse Glimmer)
+    bool separate_attn_gate = false;       // Separate self_attn.gate_proj output gate (Muse Glimmer)
+    float qk_scale_factor = 1.0f;          // Query scale multiplier after Q RMSNorm (Muse Glimmer=3.87)
+    float post_norm_eps = 0.0f;            // Optional distinct eps for post-attn/post-FFN norms (Muse Glimmer=1e-8)
+    float output_multiplier = 1.0f;        // Pre-softcap logits scale multiplier (Muse Glimmer=0.196116)
     float embedding_scale = 1.0f;          // sqrt(hidden_size) for Gemma
     uint32_t sliding_window = 0;           // 0 = full causal; >0 = sliding window size
     uint32_t sliding_window_pattern = 0;   // 0 = all layers use sliding_window; N>0 = every Nth layer is global
     float attn_logit_softcapping = 0.0f;   // Gemma attention logit softcap
-    float final_logit_softcapping = 0.0f;  // Gemma final LM head logit softcap
-
-    // Muse-Glimmer architecture extensions
-    float post_norm_eps = 0.0f;            // Post-attn / post-FFN RMSNorm eps (0 -> fallback to rms_norm_eps)
-    float qk_scale_factor = 0.0f;          // >0 -> attn_scale = qk_scale_factor / sqrt(head_dim)
-    float output_multiplier = 1.0f;        // LM head logit pre-multiplier before final_logit_softcapping
-    bool embed_rms_norm = false;           // Weightless RMSNorm(rms_norm_eps) on token embeddings
-    bool qk_norm_weightless = false;       // Weightless FP32 QK RMSNorm before RoPE
-    std::vector<float> layer_rope_theta;   // Per-layer RoPE theta (0.0f = NoPE)
-    std::vector<uint32_t> layer_sliding_window;  // Per-layer sliding window (0 = full attention)
+    float final_logit_softcapping = 0.0f;  // Gemma / Muse Glimmer final LM head logit softcap
+    float weight_bytes_per_param = 0.0f;   // Optional exact compressed B/param hint for VRAM planner (NVFP4=0.5625)
+    std::vector<float> layer_rope_theta;   // Optional per-layer RoPE theta (0 = NoPE full-attn in Muse Glimmer)
+    std::vector<uint8_t> layer_is_full_attn; // Optional per-layer full-attention mask from layer_types
 
     // DeepSeek Multi-Head Latent Attention (MLA) parameters (0 when standard MHA/GQA)
     uint32_t kv_lora_rank = 0;
@@ -140,6 +142,17 @@ struct ModelConfig {
     bool is_gdn_layer(uint32_t l) const noexcept {
         return l < layer_is_gdn.size() && layer_is_gdn[l] != 0;
     }
+    float layer_theta(uint32_t l) const noexcept {
+        if (no_rope) return 0.0f;
+        if (l < layer_rope_theta.size()) return layer_rope_theta[l];
+        return rope_theta;
+    }
+    uint32_t layer_window(uint32_t l) const noexcept {
+        if (sliding_window == 0u) return 0u;
+        if (l < layer_is_full_attn.size()) return layer_is_full_attn[l] ? 0u : sliding_window;
+        if (sliding_window_pattern == 0u) return sliding_window;
+        return ((l + 1u) % sliding_window_pattern == 0u) ? 0u : sliding_window;
+    }
     uint32_t layer_num_kv_heads(uint32_t l) const noexcept {
         return (l < layer_kv_heads.size()) ? layer_kv_heads[l] : num_kv_heads;
     }
@@ -166,17 +179,7 @@ struct ModelConfig {
             : 0.0f;
     }
     bool layer_is_no_rope(uint32_t l) const noexcept {
-        return no_rope || (l < layer_rope_theta.size() && layer_rope_theta[l] <= 0.0f);
-    }
-    float layer_theta(uint32_t l) const noexcept {
-        return (l < layer_rope_theta.size() && layer_rope_theta[l] > 0.0f) ? layer_rope_theta[l] : rope_theta;
-    }
-    uint32_t layer_sw(uint32_t l) const noexcept {
-        if (l < layer_sliding_window.size()) return layer_sliding_window[l];
-        if (sliding_window > 0u && (sliding_window_pattern == 0u || ((l + 1u) % sliding_window_pattern) != 0u)) {
-            return sliding_window;
-        }
-        return 0u;
+        return layer_theta(l) <= 0.0f;
     }
     bool is_ple_layer(uint32_t l) const noexcept {
         for (uint32_t pl : ple_layers) {

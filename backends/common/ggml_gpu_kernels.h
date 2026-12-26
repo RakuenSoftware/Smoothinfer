@@ -978,6 +978,611 @@ k_fused_qkv_nvfp4_m1(const float* __restrict__ A,
     }
 }
 
+
+// ============================================================================
+// 1b-nvfp4-planar. Compact Blackwell Native Planar+Swizzled NVFP4 (36 B / 64 elems!)
+//   - qs: [N, K/2] contiguous E2M1 nibbles (uint2 = 16 elems, 100% coalesced 128B cache lines!)
+//   - sf: [ceil(N/128), K/64, 128] cuBLASLt 128x4 swizzled UE4M3 scales (1 uint32 = 4x micro-scales!)
+//   - scalar scale2 folded into alpha at epilogue (zero redundant per-64-elem FP32 d reads!)
+//   - Uses native Blackwell sm_120a cvt.rn.f16x2.e2m1x2 hardware FP4 decode when available!
+// ============================================================================
+__device__ __forceinline__ float si_nvfp4_dot8_f4_hw(float4 x0, float4 x1, uint32_t w) {
+#if defined(__CUDACC__) && (defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM100_ALL))
+    uint32_t h0, h1, h2, h3;
+    asm("{\n\t.reg .b8 b0, b1, b2, b3;\n\t"
+        "cvt.u8.u32 b0, %4;\n\t"
+        "cvt.rn.f16x2.e2m1x2 %0, b0;\n\t"
+        "bfe.u32 %1, %4, 8, 8;\n\t"
+        "cvt.u8.u32 b1, %1;\n\t"
+        "cvt.rn.f16x2.e2m1x2 %1, b1;\n\t"
+        "bfe.u32 %2, %4, 16, 8;\n\t"
+        "cvt.u8.u32 b2, %2;\n\t"
+        "cvt.rn.f16x2.e2m1x2 %2, b2;\n\t"
+        "bfe.u32 %3, %4, 24, 8;\n\t"
+        "cvt.u8.u32 b3, %3;\n\t"
+        "cvt.rn.f16x2.e2m1x2 %3, b3;\n\t"
+        "}"
+        : "=&r"(h0), "=&r"(h1), "=&r"(h2), "=r"(h3)
+        : "r"(w));
+    const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&h0));
+    const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&h1));
+    const float2 f2 = __half22float2(*reinterpret_cast<const __half2*>(&h2));
+    const float2 f3 = __half22float2(*reinterpret_cast<const __half2*>(&h3));
+    return fmaf(x0.x, f0.x, fmaf(x0.y, f0.y,
+           fmaf(x0.z, f1.x, fmaf(x0.w, f1.y,
+           fmaf(x1.x, f2.x, fmaf(x1.y, f2.y,
+           fmaf(x1.z, f3.x, x1.w * f3.y)))))));
+#else
+    return 0.5f * si_nvfp4_dot8_x2_f4(x0, x1, w);
+#endif
+}
+
+__device__ __forceinline__ float4 si_nvfp4_unpack4_f4_hw(uint32_t b16, float sc) {
+#if defined(__CUDACC__) && (defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM100_ALL))
+    uint32_t h0, h1;
+    asm("{\n\t.reg .b8 b0, b1;\n\t"
+        "cvt.u8.u32 b0, %2;\n\t"
+        "cvt.rn.f16x2.e2m1x2 %0, b0;\n\t"
+        "bfe.u32 %1, %2, 8, 8;\n\t"
+        "cvt.u8.u32 b1, %1;\n\t"
+        "cvt.rn.f16x2.e2m1x2 %1, b1;\n\t"
+        "}"
+        : "=&r"(h0), "=r"(h1)
+        : "r"(b16));
+    const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&h0));
+    const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&h1));
+    return make_float4(f0.x * sc, f0.y * sc, f1.x * sc, f1.y * sc);
+#else
+    const float hsc = 0.5f * sc;
+    return make_float4(
+        si_nvfp4_e2m1_x2_f32( b16         & 0x0Fu) * hsc,
+        si_nvfp4_e2m1_x2_f32((b16 >>  4u) & 0x0Fu) * hsc,
+        si_nvfp4_e2m1_x2_f32((b16 >>  8u) & 0x0Fu) * hsc,
+        si_nvfp4_e2m1_x2_f32((b16 >> 12u) & 0x0Fu) * hsc);
+#endif
+}
+
+__device__ __forceinline__ uint32_t si_nvfp4_planar_sf_word(
+    const uint32_t* __restrict__ sf32, uint32_t row, uint32_t blk, uint32_t nb64) {
+    const uint32_t r_tile   = row >> 7u;
+    const uint32_t r_loc    = row & 127u;
+    const uint32_t row_grp  = r_loc & 31u;
+    const uint32_t row_quad = r_loc >> 5u;
+    return sf32[(static_cast<std::size_t>(r_tile) * nb64 + blk) * 128u + row_grp * 4u + row_quad];
+}
+
+__global__ void __launch_bounds__(128)
+k_gemv_nvfp4_planar_m1_2r(const float* __restrict__ A,
+                          const uint2* __restrict__ Qs,
+                          const uint32_t* __restrict__ Sf,
+                          float* __restrict__ C,
+                          uint32_t N, uint32_t K, float alpha_s2, float beta) {
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t warp = tid >> 5u;
+    const uint32_t lane = tid & 31u;
+    const uint32_t col0 = (blockIdx.x * 4u + warp) * 2u;
+    if (col0 >= N) return;
+    const bool has1 = (col0 + 1u < N);
+
+    // 64-bit uint2 loads: 4 lanes per 64-elem superblock (16 elems/lane, 256B contiguous/warp, high occupancy!)
+    const uint32_t nb64 = K >> 6u;
+    const std::size_t row_v2 = static_cast<std::size_t>(K >> 4u);
+    const std::size_t base0  = static_cast<std::size_t>(col0) * row_v2;
+    const std::size_t base1  = has1 ? (base0 + row_v2) : base0;
+    const auto* A4 = reinterpret_cast<const float4*>(A);
+
+    const uint32_t sb   = lane & 3u;
+    const uint32_t grp0 = lane & ~3u;
+    const uint32_t nb64_8 = nb64 & ~7u;
+    float acc0 = 0.0f, acc1 = 0.0f;
+    for (uint32_t blk = lane >> 2u; blk < nb64_8; blk += 8u) {
+        const uint32_t q_off = (blk << 2u) + sb;
+        const uint2 w0 = Qs[base0 + q_off];
+        const uint2 w1 = has1 ? Qs[base1 + q_off] : make_uint2(0u, 0u);
+        const uint32_t s0_raw = (sb == 0u) ? si_nvfp4_planar_sf_word(Sf, col0, blk, nb64) : 0u;
+        const uint32_t s1_raw = (has1 && sb == 0u) ? si_nvfp4_planar_sf_word(Sf, col0 + 1u, blk, nb64) : 0u;
+
+        const uint32_t ab = (blk << 4u) + (sb << 2u);
+        const float4 x0 = A4[ab + 0u], x1 = A4[ab + 1u], x2 = A4[ab + 2u], x3 = A4[ab + 3u];
+
+        const uint32_t sp0 = si_shfl32_u32(s0_raw, static_cast<int>(grp0));
+        const float sc0 = si_nvfp4_e4m3_pos_f32((sp0 >> (sb * 8u)) & 0xFFu);
+        acc0 = fmaf(si_nvfp4_dot8_f4_hw(x0, x1, w0.x) + si_nvfp4_dot8_f4_hw(x2, x3, w0.y), sc0, acc0);
+
+        if (has1) {
+            const uint32_t sp1 = si_shfl32_u32(s1_raw, static_cast<int>(grp0));
+            const float sc1 = si_nvfp4_e4m3_pos_f32((sp1 >> (sb * 8u)) & 0xFFu);
+            acc1 = fmaf(si_nvfp4_dot8_f4_hw(x0, x1, w1.x) + si_nvfp4_dot8_f4_hw(x2, x3, w1.y), sc1, acc1);
+        }
+    }
+    if (nb64_8 < nb64) {
+        const uint32_t blk = nb64_8 + (lane >> 2u);
+        const bool act = (blk < nb64);
+        const uint32_t s0_raw = (act && sb == 0u) ? si_nvfp4_planar_sf_word(Sf, col0, blk, nb64) : 0u;
+        const uint32_t s1_raw = (act && has1 && sb == 0u) ? si_nvfp4_planar_sf_word(Sf, col0 + 1u, blk, nb64) : 0u;
+        const uint32_t sp0 = si_shfl32_u32(s0_raw, static_cast<int>(grp0));
+        const uint32_t sp1 = has1 ? si_shfl32_u32(s1_raw, static_cast<int>(grp0)) : 0u;
+        if (act) {
+            const uint32_t q_off = (blk << 2u) + sb;
+            const uint2 w0 = Qs[base0 + q_off];
+            const uint32_t ab = (blk << 4u) + (sb << 2u);
+            const float4 x0 = A4[ab + 0u], x1 = A4[ab + 1u], x2 = A4[ab + 2u], x3 = A4[ab + 3u];
+            const float sc0 = si_nvfp4_e4m3_pos_f32((sp0 >> (sb * 8u)) & 0xFFu);
+            acc0 = fmaf(si_nvfp4_dot8_f4_hw(x0, x1, w0.x) + si_nvfp4_dot8_f4_hw(x2, x3, w0.y), sc0, acc0);
+            if (has1) {
+                const uint2 w1 = Qs[base1 + q_off];
+                const float sc1 = si_nvfp4_e4m3_pos_f32((sp1 >> (sb * 8u)) & 0xFFu);
+                acc1 = fmaf(si_nvfp4_dot8_f4_hw(x0, x1, w1.x) + si_nvfp4_dot8_f4_hw(x2, x3, w1.y), sc1, acc1);
+            }
+        }
+    }
+    const float s0 = subwarp32_sum(acc0);
+    const float s1 = has1 ? subwarp32_sum(acc1) : 0.0f;
+    if (lane == 0u) {
+        const float v0 = alpha_s2 * s0;
+        C[col0] = (beta == 0.0f) ? v0 : fmaf(beta, C[col0], v0);
+        if (has1) {
+            const float v1 = alpha_s2 * s1;
+            C[col0 + 1u] = (beta == 0.0f) ? v1 : fmaf(beta, C[col0 + 1u], v1);
+        }
+    }
+}
+
+__global__ void __launch_bounds__(128)
+k_gemv_nvfp4_planar_m1_1r(const float* __restrict__ A,
+                          const uint2* __restrict__ Qs,
+                          const uint32_t* __restrict__ Sf,
+                          float* __restrict__ C,
+                          uint32_t N, uint32_t K, float alpha_s2, float beta) {
+    const uint32_t col = blockIdx.x;
+    if (col >= N) return;
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t warp = tid >> 5u;
+    const uint32_t lane = tid & 31u;
+    const uint32_t sb   = lane & 3u;
+    const uint32_t grp0 = lane & ~3u;
+
+    const uint32_t nb64 = K >> 6u;
+    const std::size_t base = static_cast<std::size_t>(col) * (K >> 4u);
+    const auto* A4 = reinterpret_cast<const float4*>(A);
+
+    float acc = 0.0f;
+    for (uint32_t blk = tid >> 2u; blk < nb64; blk += 32u) {
+        const uint2 w = Qs[base + (blk << 2u) + sb];
+        const uint32_t s_raw = (sb == 0u) ? si_nvfp4_planar_sf_word(Sf, col, blk, nb64) : 0u;
+        const uint32_t ab = (blk << 4u) + (sb << 2u);
+        const float4 x0 = A4[ab + 0u], x1 = A4[ab + 1u], x2 = A4[ab + 2u], x3 = A4[ab + 3u];
+        const uint32_t sp = si_shfl32_u32(s_raw, static_cast<int>(grp0));
+        const float sc = si_nvfp4_e4m3_pos_f32((sp >> (sb * 8u)) & 0xFFu);
+        acc = fmaf(si_nvfp4_dot8_f4_hw(x0, x1, w.x) + si_nvfp4_dot8_f4_hw(x2, x3, w.y), sc, acc);
+    }
+    const float ws = subwarp32_sum(acc);
+    __shared__ float s_w[4];
+    if (lane == 0u) s_w[warp] = ws;
+    __syncthreads();
+    if (tid == 0u) {
+        const float v = alpha_s2 * (s_w[0] + s_w[1] + s_w[2] + s_w[3]);
+        C[col] = (beta == 0.0f) ? v : fmaf(beta, C[col], v);
+    }
+}
+
+template <uint32_t SPEC_M>
+__global__ void __launch_bounds__(128)
+k_gemv_nvfp4_planar_mb(const float* __restrict__ A,
+                       const uint2* __restrict__ Qs,
+                       const uint32_t* __restrict__ Sf,
+                       float* __restrict__ C,
+                       uint32_t N, uint32_t K, float alpha_s2, float beta) {
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t warp = tid >> 5u;
+    const uint32_t lane = tid & 31u;
+    const uint32_t col0 = (blockIdx.x * 4u + warp) * 2u;
+    if (col0 >= N) return;
+    const bool has1 = (col0 + 1u < N);
+
+    const uint32_t nb64 = K >> 6u;
+    const uint32_t k4   = K >> 2u;
+    const std::size_t row_v2 = static_cast<std::size_t>(K >> 4u);
+    const std::size_t base0  = static_cast<std::size_t>(col0) * row_v2;
+    const std::size_t base1  = has1 ? (base0 + row_v2) : base0;
+    const auto* A4 = reinterpret_cast<const float4*>(A);
+
+    const uint32_t sb   = lane & 3u;
+    const uint32_t grp0 = lane & ~3u;
+    float acc0[SPEC_M], acc1[SPEC_M];
+    #pragma unroll
+    for (uint32_t m = 0u; m < SPEC_M; ++m) { acc0[m] = 0.0f; acc1[m] = 0.0f; }
+
+    auto dot_f4 = [](float4 a, float4 b, float c) -> float {
+        return fmaf(a.x, b.x, fmaf(a.y, b.y, fmaf(a.z, b.z, fmaf(a.w, b.w, c))));
+    };
+
+    for (uint32_t blk = lane >> 2u; blk < nb64; blk += 8u) {
+        const uint32_t q_off = (blk << 2u) + sb;
+        const uint2 w0 = Qs[base0 + q_off];
+        const uint2 w1 = has1 ? Qs[base1 + q_off] : make_uint2(0u, 0u);
+        const uint32_t s0_raw = (sb == 0u) ? si_nvfp4_planar_sf_word(Sf, col0, blk, nb64) : 0u;
+        const uint32_t s1_raw = (has1 && sb == 0u) ? si_nvfp4_planar_sf_word(Sf, col0 + 1u, blk, nb64) : 0u;
+        const uint32_t sp0 = si_shfl32_u32(s0_raw, static_cast<int>(grp0));
+        const float sc0 = si_nvfp4_e4m3_pos_f32((sp0 >> (sb * 8u)) & 0xFFu);
+        float sc1 = 0.0f;
+        if (has1) {
+            const uint32_t sp1 = si_shfl32_u32(s1_raw, static_cast<int>(grp0));
+            sc1 = si_nvfp4_e4m3_pos_f32((sp1 >> (sb * 8u)) & 0xFFu);
+        }
+        const float4 a0 = si_nvfp4_unpack4_f4_hw(w0.x & 0xFFFFu, sc0);
+        const float4 a1 = si_nvfp4_unpack4_f4_hw(w0.x >> 16u, sc0);
+        const float4 a2 = si_nvfp4_unpack4_f4_hw(w0.y & 0xFFFFu, sc0);
+        const float4 a3 = si_nvfp4_unpack4_f4_hw(w0.y >> 16u, sc0);
+        float4 c0{}, c1{}, c2{}, c3{};
+        if (has1) {
+            c0 = si_nvfp4_unpack4_f4_hw(w1.x & 0xFFFFu, sc1);
+            c1 = si_nvfp4_unpack4_f4_hw(w1.x >> 16u, sc1);
+            c2 = si_nvfp4_unpack4_f4_hw(w1.y & 0xFFFFu, sc1);
+            c3 = si_nvfp4_unpack4_f4_hw(w1.y >> 16u, sc1);
+        }
+        const uint32_t a_off = (blk << 4u) + (sb << 2u);
+        #pragma unroll
+        for (uint32_t m = 0u; m < SPEC_M; ++m) {
+            const uint32_t ab = m * k4 + a_off;
+            const float4 x0 = A4[ab + 0u], x1 = A4[ab + 1u], x2 = A4[ab + 2u], x3 = A4[ab + 3u];
+            acc0[m] = dot_f4(x3, a3, dot_f4(x2, a2, dot_f4(x1, a1, dot_f4(x0, a0, acc0[m]))));
+            if (has1) {
+                acc1[m] = dot_f4(x3, c3, dot_f4(x2, c2, dot_f4(x1, c1, dot_f4(x0, c0, acc1[m]))));
+            }
+        }
+    }
+    #pragma unroll
+    for (uint32_t m = 0u; m < SPEC_M; ++m) {
+        const float s0 = subwarp32_sum(acc0[m]);
+        const float s1 = has1 ? subwarp32_sum(acc1[m]) : 0.0f;
+        if (lane == 0u) {
+            const std::size_t idx0 = static_cast<std::size_t>(m) * N + col0;
+            const float v0 = alpha_s2 * s0;
+            C[idx0] = (beta == 0.0f) ? v0 : fmaf(beta, C[idx0], v0);
+            if (has1) {
+                const float v1 = alpha_s2 * s1;
+                C[idx0 + 1u] = (beta == 0.0f) ? v1 : fmaf(beta, C[idx0 + 1u], v1);
+            }
+        }
+    }
+}
+
+__global__ void __launch_bounds__(128)
+k_gemv_nvfp4_planar_multi_m(const float* __restrict__ A,
+                            const uint2* __restrict__ Qs,
+                            const uint32_t* __restrict__ Sf,
+                            float* __restrict__ C,
+                            uint32_t M, uint32_t N, uint32_t K, float alpha_s2, float beta) {
+    const uint32_t tid   = threadIdx.x;
+    const uint32_t warp  = tid >> 5u;
+    const uint32_t lane  = tid & 31u;
+    const uint32_t n_col = blockIdx.x * 4u + warp;
+    const uint32_t m_row = blockIdx.y;
+    if (n_col >= N || m_row >= M) return;
+
+    const uint32_t nb64 = K >> 6u;
+    const std::size_t base = static_cast<std::size_t>(n_col) * (K >> 4u);
+    const auto* A4 = reinterpret_cast<const float4*>(A + static_cast<std::size_t>(m_row) * K);
+
+    const uint32_t sb   = lane & 3u;
+    const uint32_t grp0 = lane & ~3u;
+    float acc = 0.0f;
+    for (uint32_t blk = lane >> 2u; blk < nb64; blk += 8u) {
+        const uint2 w = Qs[base + (blk << 2u) + sb];
+        const uint32_t s_raw = (sb == 0u) ? si_nvfp4_planar_sf_word(Sf, n_col, blk, nb64) : 0u;
+        const uint32_t ab = (blk << 4u) + (sb << 2u);
+        const float4 x0 = A4[ab + 0u], x1 = A4[ab + 1u], x2 = A4[ab + 2u], x3 = A4[ab + 3u];
+        const uint32_t sp = si_shfl32_u32(s_raw, static_cast<int>(grp0));
+        const float sc = si_nvfp4_e4m3_pos_f32((sp >> (sb * 8u)) & 0xFFu);
+        acc = fmaf(si_nvfp4_dot8_f4_hw(x0, x1, w.x) + si_nvfp4_dot8_f4_hw(x2, x3, w.y), sc, acc);
+    }
+    const float s = subwarp32_sum(acc);
+    if (lane == 0u) {
+        const std::size_t idx = static_cast<std::size_t>(m_row) * N + n_col;
+        const float v = alpha_s2 * s;
+        C[idx] = (beta == 0.0f) ? v : fmaf(beta, C[idx], v);
+    }
+}
+
+template <uint32_t SPEC_M>
+__global__ void __launch_bounds__(128)
+k_fused_gate_up_silu_nvfp4_planar(const float* __restrict__ A,
+                                  const uint2* __restrict__ QsG, const uint32_t* __restrict__ SfG, float s2_g,
+                                  const uint2* __restrict__ QsU, const uint32_t* __restrict__ SfU, float s2_u,
+                                  float* __restrict__ Act,
+                                  uint32_t FF, uint32_t H, uint32_t gelu) {
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t warp = tid >> 5u;
+    const uint32_t lane = tid & 31u;
+    const uint32_t col  = blockIdx.x * 4u + warp;
+    if (col >= FF) return;
+
+    const uint32_t nb64 = H >> 6u;
+    const uint32_t h4   = H >> 2u;
+    const std::size_t base = static_cast<std::size_t>(col) * (H >> 4u);
+    const auto* A4 = reinterpret_cast<const float4*>(A);
+    const uint32_t sb   = lane & 3u;
+    const uint32_t grp0 = lane & ~3u;
+
+    if constexpr (SPEC_M == 1u) {
+        float ag = 0.0f, au = 0.0f;
+        const uint32_t nb64_8 = nb64 & ~7u;
+        for (uint32_t blk = lane >> 2u; blk < nb64_8; blk += 8u) {
+            const uint32_t q_off = (blk << 2u) + sb;
+            const uint2 wg = QsG[base + q_off];
+            const uint2 wu = QsU[base + q_off];
+            const uint32_t sg_raw = (sb == 0u) ? si_nvfp4_planar_sf_word(SfG, col, blk, nb64) : 0u;
+            const uint32_t su_raw = (sb == 0u) ? si_nvfp4_planar_sf_word(SfU, col, blk, nb64) : 0u;
+            const uint32_t ab = (blk << 4u) + (sb << 2u);
+            const float4 x0 = A4[ab + 0u], x1 = A4[ab + 1u], x2 = A4[ab + 2u], x3 = A4[ab + 3u];
+            const uint32_t spg = si_shfl32_u32(sg_raw, static_cast<int>(grp0));
+            const uint32_t spu = si_shfl32_u32(su_raw, static_cast<int>(grp0));
+            const float scg = si_nvfp4_e4m3_pos_f32((spg >> (sb * 8u)) & 0xFFu);
+            const float scu = si_nvfp4_e4m3_pos_f32((spu >> (sb * 8u)) & 0xFFu);
+            ag = fmaf(si_nvfp4_dot8_f4_hw(x0, x1, wg.x) + si_nvfp4_dot8_f4_hw(x2, x3, wg.y), scg, ag);
+            au = fmaf(si_nvfp4_dot8_f4_hw(x0, x1, wu.x) + si_nvfp4_dot8_f4_hw(x2, x3, wu.y), scu, au);
+        }
+        if (nb64_8 < nb64) {
+            const uint32_t blk = nb64_8 + (lane >> 2u);
+            const bool act = (blk < nb64);
+            const uint32_t sg_raw = (act && sb == 0u) ? si_nvfp4_planar_sf_word(SfG, col, blk, nb64) : 0u;
+            const uint32_t su_raw = (act && sb == 0u) ? si_nvfp4_planar_sf_word(SfU, col, blk, nb64) : 0u;
+            const uint32_t spg = si_shfl32_u32(sg_raw, static_cast<int>(grp0));
+            const uint32_t spu = si_shfl32_u32(su_raw, static_cast<int>(grp0));
+            if (act) {
+                const uint32_t q_off = (blk << 2u) + sb;
+                const uint2 wg = QsG[base + q_off];
+                const uint2 wu = QsU[base + q_off];
+                const uint32_t ab = (blk << 4u) + (sb << 2u);
+                const float4 x0 = A4[ab + 0u], x1 = A4[ab + 1u], x2 = A4[ab + 2u], x3 = A4[ab + 3u];
+                const float scg = si_nvfp4_e4m3_pos_f32((spg >> (sb * 8u)) & 0xFFu);
+                const float scu = si_nvfp4_e4m3_pos_f32((spu >> (sb * 8u)) & 0xFFu);
+                ag = fmaf(si_nvfp4_dot8_f4_hw(x0, x1, wg.x) + si_nvfp4_dot8_f4_hw(x2, x3, wg.y), scg, ag);
+                au = fmaf(si_nvfp4_dot8_f4_hw(x0, x1, wu.x) + si_nvfp4_dot8_f4_hw(x2, x3, wu.y), scu, au);
+            }
+        }
+        const float g = s2_g * subwarp32_sum(ag);
+        const float u = s2_u * subwarp32_sum(au);
+        if (lane == 0u) {
+            const float act_g = gelu
+                ? (0.5f * g * (1.0f + tanhf(0.7978845608f * (g + 0.044715f * g * g * g))))
+                : (g / (1.0f + expf(-g)));
+            Act[col] = act_g * u;
+        }
+    } else {
+        float ag[SPEC_M], au[SPEC_M];
+        #pragma unroll
+        for (uint32_t m = 0u; m < SPEC_M; ++m) { ag[m] = 0.0f; au[m] = 0.0f; }
+        auto dot_f4 = [](float4 a, float4 b, float c) -> float {
+            return fmaf(a.x, b.x, fmaf(a.y, b.y, fmaf(a.z, b.z, fmaf(a.w, b.w, c))));
+        };
+        for (uint32_t blk = lane >> 2u; blk < nb64; blk += 8u) {
+            const uint32_t q_off = (blk << 2u) + sb;
+            const uint2 wg = QsG[base + q_off];
+            const uint2 wu = QsU[base + q_off];
+            const uint32_t sg_raw = (sb == 0u) ? si_nvfp4_planar_sf_word(SfG, col, blk, nb64) : 0u;
+            const uint32_t su_raw = (sb == 0u) ? si_nvfp4_planar_sf_word(SfU, col, blk, nb64) : 0u;
+            const uint32_t spg = si_shfl32_u32(sg_raw, static_cast<int>(grp0));
+            const uint32_t spu = si_shfl32_u32(su_raw, static_cast<int>(grp0));
+            const float scg = si_nvfp4_e4m3_pos_f32((spg >> (sb * 8u)) & 0xFFu);
+            const float scu = si_nvfp4_e4m3_pos_f32((spu >> (sb * 8u)) & 0xFFu);
+            const float4 g0 = si_nvfp4_unpack4_f4_hw(wg.x & 0xFFFFu, scg);
+            const float4 g1 = si_nvfp4_unpack4_f4_hw(wg.x >> 16u, scg);
+            const float4 g2 = si_nvfp4_unpack4_f4_hw(wg.y & 0xFFFFu, scg);
+            const float4 g3 = si_nvfp4_unpack4_f4_hw(wg.y >> 16u, scg);
+            const float4 u0 = si_nvfp4_unpack4_f4_hw(wu.x & 0xFFFFu, scu);
+            const float4 u1 = si_nvfp4_unpack4_f4_hw(wu.x >> 16u, scu);
+            const float4 u2 = si_nvfp4_unpack4_f4_hw(wu.y & 0xFFFFu, scu);
+            const float4 u3 = si_nvfp4_unpack4_f4_hw(wu.y >> 16u, scu);
+            const uint32_t a_off = (blk << 4u) + (sb << 2u);
+            #pragma unroll
+            for (uint32_t m = 0u; m < SPEC_M; ++m) {
+                const uint32_t ab = m * h4 + a_off;
+                const float4 x0 = A4[ab + 0u], x1 = A4[ab + 1u], x2 = A4[ab + 2u], x3 = A4[ab + 3u];
+                ag[m] = dot_f4(x3, g3, dot_f4(x2, g2, dot_f4(x1, g1, dot_f4(x0, g0, ag[m]))));
+                au[m] = dot_f4(x3, u3, dot_f4(x2, u2, dot_f4(x1, u1, dot_f4(x0, u0, au[m]))));
+            }
+        }
+        #pragma unroll
+        for (uint32_t m = 0u; m < SPEC_M; ++m) {
+            const float g = s2_g * subwarp32_sum(ag[m]);
+            const float u = s2_u * subwarp32_sum(au[m]);
+            if (lane == 0u) {
+                const float act_g = gelu
+                    ? (0.5f * g * (1.0f + tanhf(0.7978845608f * (g + 0.044715f * g * g * g))))
+                    : (g / (1.0f + expf(-g)));
+                Act[static_cast<std::size_t>(m) * FF + col] = act_g * u;
+            }
+        }
+    }
+}
+
+struct Nvfp4MultiDesc {
+    static constexpr uint32_t kMaxOut = 4u;
+    const uint2*    Qs[kMaxOut];
+    const uint32_t* Sf[kMaxOut];
+    float*          C[kMaxOut];
+    uint32_t        prefix[kMaxOut + 1u];
+    uint32_t        c_col_off[kMaxOut];
+    uint32_t        c_stride[kMaxOut];
+    float           alpha_s2[kMaxOut];
+    float           beta[kMaxOut];
+    uint32_t        count;
+};
+
+template <uint32_t SPEC_M>
+__global__ void __launch_bounds__(128)
+k_gemv_nvfp4_planar_multi_out(const float* __restrict__ A,
+                              Nvfp4MultiDesc desc,
+                              uint32_t K) {
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t warp = tid >> 5u;
+    const uint32_t lane = tid & 31u;
+    const uint32_t total_N = desc.prefix[desc.count];
+    const uint32_t gcol0 = (blockIdx.x * 4u + warp) * 2u;
+    if (gcol0 >= total_N) return;
+
+    uint32_t seg = 0u;
+    #pragma unroll
+    for (uint32_t i = 0u; i < Nvfp4MultiDesc::kMaxOut; ++i) {
+        if (i < desc.count && gcol0 >= desc.prefix[i + 1u]) seg = i + 1u;
+    }
+    if (seg >= desc.count) return;
+    const uint32_t seg_N = desc.prefix[seg + 1u] - desc.prefix[seg];
+    const uint32_t col0  = gcol0 - desc.prefix[seg];
+    const bool has1 = (col0 + 1u < seg_N);
+
+    const uint2*    Qs = desc.Qs[seg];
+    const uint32_t* Sf = desc.Sf[seg];
+    float*          C  = desc.C[seg];
+    const uint32_t  c_off = desc.c_col_off[seg];
+    const uint32_t  c_str = desc.c_stride[seg];
+    const float     alpha_s2 = desc.alpha_s2[seg];
+    const float     beta     = desc.beta[seg];
+
+    const uint32_t nb64 = K >> 6u;
+    const uint32_t k4   = K >> 2u;
+    const std::size_t row_v2 = static_cast<std::size_t>(K >> 4u);
+    const std::size_t base0  = static_cast<std::size_t>(col0) * row_v2;
+    const std::size_t base1  = has1 ? (base0 + row_v2) : base0;
+    const auto* A4 = reinterpret_cast<const float4*>(A);
+
+    const uint32_t sb   = lane & 3u;
+    const uint32_t grp0 = lane & ~3u;
+
+    if constexpr (SPEC_M == 1u) {
+        float acc0 = 0.0f, acc1 = 0.0f;
+        const uint32_t nb64_8 = nb64 & ~7u;
+        for (uint32_t blk = lane >> 2u; blk < nb64_8; blk += 8u) {
+            const uint32_t q_off = (blk << 2u) + sb;
+            const uint2 w0 = Qs[base0 + q_off];
+            const uint2 w1 = has1 ? Qs[base1 + q_off] : make_uint2(0u, 0u);
+            const uint32_t s0_raw = (sb == 0u) ? si_nvfp4_planar_sf_word(Sf, col0, blk, nb64) : 0u;
+            const uint32_t s1_raw = (has1 && sb == 0u) ? si_nvfp4_planar_sf_word(Sf, col0 + 1u, blk, nb64) : 0u;
+            const uint32_t ab = (blk << 4u) + (sb << 2u);
+            const float4 x0 = A4[ab + 0u], x1 = A4[ab + 1u], x2 = A4[ab + 2u], x3 = A4[ab + 3u];
+            const uint32_t sp0 = si_shfl32_u32(s0_raw, static_cast<int>(grp0));
+            const float sc0 = si_nvfp4_e4m3_pos_f32((sp0 >> (sb * 8u)) & 0xFFu);
+            acc0 = fmaf(si_nvfp4_dot8_f4_hw(x0, x1, w0.x) + si_nvfp4_dot8_f4_hw(x2, x3, w0.y), sc0, acc0);
+            if (has1) {
+                const uint32_t sp1 = si_shfl32_u32(s1_raw, static_cast<int>(grp0));
+                const float sc1 = si_nvfp4_e4m3_pos_f32((sp1 >> (sb * 8u)) & 0xFFu);
+                acc1 = fmaf(si_nvfp4_dot8_f4_hw(x0, x1, w1.x) + si_nvfp4_dot8_f4_hw(x2, x3, w1.y), sc1, acc1);
+            }
+        }
+        if (nb64_8 < nb64) {
+            const uint32_t blk = nb64_8 + (lane >> 2u);
+            const bool act = (blk < nb64);
+            const uint32_t s0_raw = (act && sb == 0u) ? si_nvfp4_planar_sf_word(Sf, col0, blk, nb64) : 0u;
+            const uint32_t s1_raw = (act && has1 && sb == 0u) ? si_nvfp4_planar_sf_word(Sf, col0 + 1u, blk, nb64) : 0u;
+            const uint32_t sp0 = si_shfl32_u32(s0_raw, static_cast<int>(grp0));
+            const uint32_t sp1 = has1 ? si_shfl32_u32(s1_raw, static_cast<int>(grp0)) : 0u;
+            if (act) {
+                const uint32_t q_off = (blk << 2u) + sb;
+                const uint2 w0 = Qs[base0 + q_off];
+                const uint32_t ab = (blk << 4u) + (sb << 2u);
+                const float4 x0 = A4[ab + 0u], x1 = A4[ab + 1u], x2 = A4[ab + 2u], x3 = A4[ab + 3u];
+                const float sc0 = si_nvfp4_e4m3_pos_f32((sp0 >> (sb * 8u)) & 0xFFu);
+                acc0 = fmaf(si_nvfp4_dot8_f4_hw(x0, x1, w0.x) + si_nvfp4_dot8_f4_hw(x2, x3, w0.y), sc0, acc0);
+                if (has1) {
+                    const uint2 w1 = Qs[base1 + q_off];
+                    const float sc1 = si_nvfp4_e4m3_pos_f32((sp1 >> (sb * 8u)) & 0xFFu);
+                    acc1 = fmaf(si_nvfp4_dot8_f4_hw(x0, x1, w1.x) + si_nvfp4_dot8_f4_hw(x2, x3, w1.y), sc1, acc1);
+                }
+            }
+        }
+        const float s0 = subwarp32_sum(acc0);
+        const float s1 = has1 ? subwarp32_sum(acc1) : 0.0f;
+        if (lane == 0u) {
+            const float v0 = alpha_s2 * s0;
+            C[c_off + col0] = (beta == 0.0f) ? v0 : fmaf(beta, C[c_off + col0], v0);
+            if (has1) {
+                const float v1 = alpha_s2 * s1;
+                C[c_off + col0 + 1u] = (beta == 0.0f) ? v1 : fmaf(beta, C[c_off + col0 + 1u], v1);
+            }
+        }
+    } else {
+        float acc0[SPEC_M], acc1[SPEC_M];
+        #pragma unroll
+        for (uint32_t m = 0u; m < SPEC_M; ++m) { acc0[m] = 0.0f; acc1[m] = 0.0f; }
+        auto dot_f4 = [](float4 a, float4 b, float c) -> float {
+            return fmaf(a.x, b.x, fmaf(a.y, b.y, fmaf(a.z, b.z, fmaf(a.w, b.w, c))));
+        };
+        for (uint32_t blk = lane >> 2u; blk < nb64; blk += 8u) {
+            const uint32_t q_off = (blk << 2u) + sb;
+            const uint2 w0 = Qs[base0 + q_off];
+            const uint2 w1 = has1 ? Qs[base1 + q_off] : make_uint2(0u, 0u);
+            const uint32_t s0_raw = (sb == 0u) ? si_nvfp4_planar_sf_word(Sf, col0, blk, nb64) : 0u;
+            const uint32_t s1_raw = (has1 && sb == 0u) ? si_nvfp4_planar_sf_word(Sf, col0 + 1u, blk, nb64) : 0u;
+            const uint32_t sp0 = si_shfl32_u32(s0_raw, static_cast<int>(grp0));
+            const float sc0 = si_nvfp4_e4m3_pos_f32((sp0 >> (sb * 8u)) & 0xFFu);
+            float sc1 = 0.0f;
+            if (has1) {
+                const uint32_t sp1 = si_shfl32_u32(s1_raw, static_cast<int>(grp0));
+                sc1 = si_nvfp4_e4m3_pos_f32((sp1 >> (sb * 8u)) & 0xFFu);
+            }
+            const float4 a0 = si_nvfp4_unpack4_f4_hw(w0.x & 0xFFFFu, sc0);
+            const float4 a1 = si_nvfp4_unpack4_f4_hw(w0.x >> 16u, sc0);
+            const float4 a2 = si_nvfp4_unpack4_f4_hw(w0.y & 0xFFFFu, sc0);
+            const float4 a3 = si_nvfp4_unpack4_f4_hw(w0.y >> 16u, sc0);
+            float4 c0{}, c1{}, c2{}, c3{};
+            if (has1) {
+                c0 = si_nvfp4_unpack4_f4_hw(w1.x & 0xFFFFu, sc1);
+                c1 = si_nvfp4_unpack4_f4_hw(w1.x >> 16u, sc1);
+                c2 = si_nvfp4_unpack4_f4_hw(w1.y & 0xFFFFu, sc1);
+                c3 = si_nvfp4_unpack4_f4_hw(w1.y >> 16u, sc1);
+            }
+            const uint32_t a_off = (blk << 4u) + (sb << 2u);
+            #pragma unroll
+            for (uint32_t m = 0u; m < SPEC_M; ++m) {
+                const uint32_t ab = m * k4 + a_off;
+                const float4 x0 = A4[ab + 0u], x1 = A4[ab + 1u], x2 = A4[ab + 2u], x3 = A4[ab + 3u];
+                acc0[m] = dot_f4(x3, a3, dot_f4(x2, a2, dot_f4(x1, a1, dot_f4(x0, a0, acc0[m]))));
+                if (has1) {
+                    acc1[m] = dot_f4(x3, c3, dot_f4(x2, c2, dot_f4(x1, c1, dot_f4(x0, c0, acc1[m]))));
+                }
+            }
+        }
+        #pragma unroll
+        for (uint32_t m = 0u; m < SPEC_M; ++m) {
+            const float s0 = subwarp32_sum(acc0[m]);
+            const float s1 = has1 ? subwarp32_sum(acc1[m]) : 0.0f;
+            if (lane == 0u) {
+                const std::size_t idx0 = static_cast<std::size_t>(m) * c_str + c_off + col0;
+                const float v0 = alpha_s2 * s0;
+                C[idx0] = (beta == 0.0f) ? v0 : fmaf(beta, C[idx0], v0);
+                if (has1) {
+                    const float v1 = alpha_s2 * s1;
+                    C[idx0 + 1u] = (beta == 0.0f) ? v1 : fmaf(beta, C[idx0 + 1u], v1);
+                }
+            }
+        }
+    }
+}
+
+__global__ void __launch_bounds__(256)
+k_dequant_nvfp4_to_f16(const uint8_t* __restrict__ src, half* __restrict__ dst, std::size_t n_blk64) {
+    const std::size_t bid = static_cast<std::size_t>(blockIdx.x) * 256u + threadIdx.x;
+    if (bid >= n_blk64) return;
+    const auto* bw = reinterpret_cast<const uint32_t*>(src) + bid * 10u;
+    const float d_blk = __uint_as_float(bw[0]);
+    const uint32_t sp = bw[1];
+    half* out = dst + bid * 64u;
+    #pragma unroll
+    for (uint32_t sb = 0u; sb < 4u; ++sb) {
+        const float sc = 0.5f * d_blk * si_nvfp4_e4m3_pos_f32((sp >> (sb * 8u)) & 0xFFu);
+        const uint32_t w0 = bw[2u + (sb << 1u) + 0u];
+        const uint32_t w1 = bw[2u + (sb << 1u) + 1u];
+        half* o = out + sb * 16u;
+        #pragma unroll
+        for (uint32_t j = 0u; j < 8u; ++j) {
+            o[j]      = __float2half(si_nvfp4_e2m1_x2_f32((w0 >> (j * 4u)) & 0x0Fu) * sc);
+            o[8u + j] = __float2half(si_nvfp4_e2m1_x2_f32((w1 >> (j * 4u)) & 0x0Fu) * sc);
+        }
+    }
+}
+
 __global__ void __launch_bounds__(128)
 k_fused_gate_up_silu_q4_k_m1(const float* __restrict__ A,
                              const uint8_t* __restrict__ Wg,
@@ -4516,6 +5121,12 @@ inline bool launch_dequant_to_f16(DType dt, StreamT stream, const uint8_t* src, 
             src, dst, n_blk);
         return true;
     }
+    if (dt == DType::NVFP4 && (K & 63u) == 0u) {
+        const std::size_t n_blk = total_elems >> 6;
+        k_dequant_nvfp4_to_f16<<<static_cast<uint32_t>((n_blk + 255u) / 256u), 256u, 0, stream>>>(
+            src, dst, n_blk);
+        return true;
+    }
     const int rad_ty = dtype_to_rad_ggml(dt);
     if (rad_ty < 0 || (K & 31u) != 0u) return false;
     if (rad_ty == RAD_GG_Q8_0) {
@@ -4736,6 +5347,34 @@ k_f32_to_nvfp4_swizzled(const float* __restrict__ src, uint8_t* __restrict__ dst
     if (bid >= total) return;
     const uint32_t row = static_cast<uint32_t>(bid / k_sf_pad);
     const uint32_t blk = static_cast<uint32_t>(bid % k_sf_pad);
+    if (row >= M || blk >= k_sf) {
+        dst_sf[nvfp4_sf_swizzle_idx(row, blk, k_sf_pad)] = 0u;
+        if (row < M_pad && blk < k_sf) {
+            const std::size_t fp4_off = (static_cast<std::size_t>(row) * k_sf + blk) * 8u;
+            *reinterpret_cast<uint64_t*>(dst_fp4 + fp4_off) = 0ull;
+        }
+        return;
+    }
+    const float4* sp = reinterpret_cast<const float4*>(src + (static_cast<std::size_t>(row) * K) + (blk << 4u));
+    float v[16];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float4 f = sp[i];
+        v[4 * i + 0] = f.x; v[4 * i + 1] = f.y; v[4 * i + 2] = f.z; v[4 * i + 3] = f.w;
+    }
+    const std::size_t fp4_off = (static_cast<std::size_t>(row) * k_sf + blk) * 8u;
+    nvfp4_quantize_16(v, dst_fp4 + fp4_off, dst_sf, row, blk, k_sf_pad);
+}
+
+// Division-free 2D grid version of k_f32_to_nvfp4_swizzled: grid = (ceil(k_sf_pad/256), r_pad)
+__global__ void __launch_bounds__(256)
+k_f32_to_nvfp4_swizzled_2d(const float* __restrict__ src, uint8_t* __restrict__ dst_fp4,
+                           uint8_t* __restrict__ dst_sf, uint32_t M, uint32_t M_pad, uint32_t K) {
+    const uint32_t k_sf     = K >> 4u;
+    const uint32_t k_sf_pad = (k_sf + 3u) & ~3u;
+    const uint32_t row      = blockIdx.y;
+    const uint32_t blk      = blockIdx.x * 256u + threadIdx.x;
+    if (blk >= k_sf_pad) return;
     if (row >= M || blk >= k_sf) {
         dst_sf[nvfp4_sf_swizzle_idx(row, blk, k_sf_pad)] = 0u;
         if (row < M_pad && blk < k_sf) {

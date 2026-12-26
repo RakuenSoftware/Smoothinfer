@@ -1097,33 +1097,34 @@ __global__ void k_attention_reduce(const float* __restrict__ PartialO,
     const uint32_t qi = blockIdx.y;
     if (h >= n_heads) return;
     __shared__ float s_vec[512];
-    __shared__ float s_m[32];
-    __shared__ float s_l[32];
-    __shared__ float s_scale[32];
+    __shared__ float s_m[64];
+    __shared__ float s_l[64];
+    __shared__ float s_scale[64];
     __shared__ float s_inv_l;
     __shared__ uint32_t s_direct_skip;
     const uint32_t tid = threadIdx.x;
     const uint32_t bdim = blockDim.x;
     const uint32_t row_h = qi * n_heads + h;
     const uint32_t base_slot = row_h * num_splits;
+    const uint32_t eff_splits = (num_splits <= 64u) ? num_splits : 64u;
 
-    // Single coalesced load of PartialML[0..num_splits-1] into LDS (vs 32 serial global loads/thread!).
-    if (tid < num_splits && tid < 32u) {
-        const float2 ml = reinterpret_cast<const float2*>(PartialML)[base_slot + tid];
-        s_m[tid] = ml.x;
-        s_l[tid] = ml.y;
-        if (tid == 0u) s_direct_skip = (ml.y < 0.0f) ? 1u : 0u;
+    // Coalesced load of PartialML[0..eff_splits-1] into LDS (supports up to 64 Split-K partitions!).
+    for (uint32_t sp = tid; sp < eff_splits; sp += bdim) {
+        const float2 ml = reinterpret_cast<const float2*>(PartialML)[base_slot + sp];
+        s_m[sp] = ml.x;
+        s_l[sp] = ml.y;
+        if (sp == 0u) s_direct_skip = (ml.y < 0.0f) ? 1u : 0u;
     }
     __syncthreads();
     if (s_direct_skip) return;
 
     if (tid == 0u) {
         float mg = -3.402823466e+38f;
-        for (uint32_t sp = 0u; sp < num_splits; ++sp) {
+        for (uint32_t sp = 0u; sp < eff_splits; ++sp) {
             if (s_l[sp] > 0.0f) mg = fmaxf(mg, s_m[sp]);
         }
         float lg = 0.0f;
-        for (uint32_t sp = 0u; sp < num_splits; ++sp) {
+        for (uint32_t sp = 0u; sp < eff_splits; ++sp) {
             const float ls = s_l[sp];
             if (ls > 0.0f) {
                 const float sc = __expf(s_m[sp] - mg);
@@ -1272,6 +1273,12 @@ __global__ void k_qk_norm_rope(float* __restrict__ Q, float* __restrict__ K,
     }
     __syncthreads();
 
+    if (theta <= 0.0f) {
+        if (do_norm) {
+            for (uint32_t d = tid; d < head_dim; d += 64u) ptr[d] = s_head[d];
+        }
+        return;
+    }
     const uint32_t rot = (rope_dim > 0u && rope_dim <= head_dim) ? rope_dim : head_dim;
     const uint32_t half_d = rot >> 1u;
     const uint32_t base_pos = d_pos ? *d_pos : pos_offset;
@@ -1356,6 +1363,12 @@ k_qk_norm_rope_kv_store(float* __restrict__ Q,
         }
         __syncthreads();
 
+        if (theta <= 0.0f) {
+            if (do_norm) {
+                for (uint32_t d = tid; d < head_dim; d += 64u) ptr[d] = s_head[d];
+            }
+            return;
+        }
         const uint32_t rot = (rope_dim > 0u && rope_dim <= head_dim) ? rope_dim : head_dim;
         const uint32_t half_d = rot >> 1u;
         const float pos = static_cast<float>(dst_pos);
@@ -1412,25 +1425,27 @@ k_qk_norm_rope_kv_store(float* __restrict__ Q,
         }
         __syncthreads();
 
-        const uint32_t rot = (rope_dim > 0u && rope_dim <= head_dim) ? rope_dim : head_dim;
-        const uint32_t half_d = rot >> 1u;
-        const float pos = static_cast<float>(dst_pos);
-        // Apply RoPE in-place in s_head (disjoint pairs, safe after __syncthreads!)
-        for (uint32_t i = tid; i < half_d; i += 64u) {
-            const float freq = powf(theta, -2.0f * static_cast<float>(i) / static_cast<float>(rot));
-            float sn, cs;
-            sincosf(pos * freq, &sn, &cs);
-            if (neox) {
-                const float x0 = s_head[i], x1 = s_head[i + half_d];
-                s_head[i]          = x0 * cs - x1 * sn;
-                s_head[i + half_d] = x0 * sn + x1 * cs;
-            } else {
-                const float x0 = s_head[2u * i], x1 = s_head[2u * i + 1u];
-                s_head[2u * i]      = x0 * cs - x1 * sn;
-                s_head[2u * i + 1u] = x0 * sn + x1 * cs;
+        if (theta > 0.0f) {
+            const uint32_t rot = (rope_dim > 0u && rope_dim <= head_dim) ? rope_dim : head_dim;
+            const uint32_t half_d = rot >> 1u;
+            const float pos = static_cast<float>(dst_pos);
+            // Apply RoPE in-place in s_head (disjoint pairs, safe after __syncthreads!)
+            for (uint32_t i = tid; i < half_d; i += 64u) {
+                const float freq = powf(theta, -2.0f * static_cast<float>(i) / static_cast<float>(rot));
+                float sn, cs;
+                sincosf(pos * freq, &sn, &cs);
+                if (neox) {
+                    const float x0 = s_head[i], x1 = s_head[i + half_d];
+                    s_head[i]          = x0 * cs - x1 * sn;
+                    s_head[i + half_d] = x0 * sn + x1 * cs;
+                } else {
+                    const float x0 = s_head[2u * i], x1 = s_head[2u * i + 1u];
+                    s_head[2u * i]      = x0 * cs - x1 * sn;
+                    s_head[2u * i + 1u] = x0 * sn + x1 * cs;
+                }
             }
+            __syncthreads();
         }
-        __syncthreads();
     } else {
         for (uint32_t d = tid; d < head_dim; d += 64u) s_head[d] = src[d];
         __syncthreads();
@@ -2132,6 +2147,20 @@ k_attention_prefill_wmma(const float* __restrict__ Q, const uint32_t* __restrict
                     const float eff_s  = sc * kv_fp8_e4m3_pos_to_f32(fp8);
                     const uint32_t pk  = rp[w];
                     const uint32_t d0  = w << 3u;
+#if defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM100_ALL)
+                    uint32_t h0, h1, h2, h3;
+                    asm("{\n\t.reg .b8 b0, b1, b2, b3;\n\t"
+                        "cvt.u8.u32 b0, %4; cvt.rn.f16x2.e2m1x2 %0, b0;\n\t"
+                        "bfe.u32 %1, %4, 8, 8; cvt.u8.u32 b1, %1; cvt.rn.f16x2.e2m1x2 %1, b1;\n\t"
+                        "bfe.u32 %2, %4, 16, 8; cvt.u8.u32 b2, %2; cvt.rn.f16x2.e2m1x2 %2, b2;\n\t"
+                        "bfe.u32 %3, %4, 24, 8; cvt.u8.u32 b3, %3; cvt.rn.f16x2.e2m1x2 %3, b3;\n\t}"
+                        : "=&r"(h0), "=&r"(h1), "=&r"(h2), "=r"(h3) : "r"(pk));
+                    const half2 hs = __float2half2_rn(eff_s);
+                    *reinterpret_cast<half2*>(&s_KV[kt][d0 + 0u]) = __hmul2(*reinterpret_cast<const half2*>(&h0), hs);
+                    *reinterpret_cast<half2*>(&s_KV[kt][d0 + 2u]) = __hmul2(*reinterpret_cast<const half2*>(&h1), hs);
+                    *reinterpret_cast<half2*>(&s_KV[kt][d0 + 4u]) = __hmul2(*reinterpret_cast<const half2*>(&h2), hs);
+                    *reinterpret_cast<half2*>(&s_KV[kt][d0 + 6u]) = __hmul2(*reinterpret_cast<const half2*>(&h3), hs);
+#else
                     *reinterpret_cast<half2*>(&s_KV[kt][d0 + 0u]) = __floats2half2_rn(
                         s_fp4[pk & 0x0Fu] * eff_s, s_fp4[(pk >> 4u) & 0x0Fu] * eff_s);
                     *reinterpret_cast<half2*>(&s_KV[kt][d0 + 2u]) = __floats2half2_rn(
@@ -2140,6 +2169,7 @@ k_attention_prefill_wmma(const float* __restrict__ Q, const uint32_t* __restrict
                         s_fp4[(pk >> 16u) & 0x0Fu] * eff_s, s_fp4[(pk >> 20u) & 0x0Fu] * eff_s);
                     *reinterpret_cast<half2*>(&s_KV[kt][d0 + 6u]) = __floats2half2_rn(
                         s_fp4[(pk >> 24u) & 0x0Fu] * eff_s, s_fp4[(pk >> 28u) & 0x0Fu] * eff_s);
+#endif
                 }
             }
         } else {
@@ -3006,6 +3036,20 @@ k_attention_prefill_wmma_gqa(const float* __restrict__ Q, const uint32_t* __rest
                     const float eff_s  = sc * kv_fp8_e4m3_pos_to_f32(fp8);
                     const uint32_t pk  = rp[w];
                     const uint32_t d0  = w << 3u;
+#if defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM100_ALL)
+                    uint32_t h0, h1, h2, h3;
+                    asm("{\n\t.reg .b8 b0, b1, b2, b3;\n\t"
+                        "cvt.u8.u32 b0, %4; cvt.rn.f16x2.e2m1x2 %0, b0;\n\t"
+                        "bfe.u32 %1, %4, 8, 8; cvt.u8.u32 b1, %1; cvt.rn.f16x2.e2m1x2 %1, b1;\n\t"
+                        "bfe.u32 %2, %4, 16, 8; cvt.u8.u32 b2, %2; cvt.rn.f16x2.e2m1x2 %2, b2;\n\t"
+                        "bfe.u32 %3, %4, 24, 8; cvt.u8.u32 b3, %3; cvt.rn.f16x2.e2m1x2 %3, b3;\n\t}"
+                        : "=&r"(h0), "=&r"(h1), "=&r"(h2), "=r"(h3) : "r"(pk));
+                    const half2 hs = __float2half2_rn(eff_s);
+                    *reinterpret_cast<half2*>(&s_KV[kt][d0 + 0u]) = __hmul2(*reinterpret_cast<const half2*>(&h0), hs);
+                    *reinterpret_cast<half2*>(&s_KV[kt][d0 + 2u]) = __hmul2(*reinterpret_cast<const half2*>(&h1), hs);
+                    *reinterpret_cast<half2*>(&s_KV[kt][d0 + 4u]) = __hmul2(*reinterpret_cast<const half2*>(&h2), hs);
+                    *reinterpret_cast<half2*>(&s_KV[kt][d0 + 6u]) = __hmul2(*reinterpret_cast<const half2*>(&h3), hs);
+#else
                     *reinterpret_cast<half2*>(&s_KV[kt][d0 + 0u]) = __floats2half2_rn(
                         s_fp4[pk & 0x0Fu] * eff_s, s_fp4[(pk >> 4u) & 0x0Fu] * eff_s);
                     *reinterpret_cast<half2*>(&s_KV[kt][d0 + 2u]) = __floats2half2_rn(
@@ -3014,6 +3058,7 @@ k_attention_prefill_wmma_gqa(const float* __restrict__ Q, const uint32_t* __rest
                         s_fp4[(pk >> 16u) & 0x0Fu] * eff_s, s_fp4[(pk >> 20u) & 0x0Fu] * eff_s);
                     *reinterpret_cast<half2*>(&s_KV[kt][d0 + 6u]) = __floats2half2_rn(
                         s_fp4[(pk >> 24u) & 0x0Fu] * eff_s, s_fp4[(pk >> 28u) & 0x0Fu] * eff_s);
+#endif
                 }
             }
         }
@@ -3221,7 +3266,7 @@ k_attention_prefill_fa2_br128(const float* __restrict__ Q, const uint32_t* __res
 #if defined(__CUDACC__) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     constexpr uint32_t kBr       = 128u;
     constexpr uint32_t kQPerBlk  = kBr / G_PACK;   // 16 (G_PACK=8), 32 (G_PACK=4), 128 (G_PACK=1)
-    constexpr uint32_t kGShift   = (G_PACK == 8u) ? 3u : ((G_PACK == 4u) ? 2u : 0u);
+    constexpr uint32_t kGShift   = (G_PACK == 16u) ? 4u : ((G_PACK == 8u) ? 3u : ((G_PACK == 4u) ? 2u : 0u));
     constexpr uint32_t kGMask    = G_PACK - 1u;
     constexpr uint32_t kLdm      = HD + 8u;
     constexpr uint32_t kNTiles   = HD >> 3u;       // 8 (HD=64), 16 (HD=128), 32 (HD=256)
@@ -3351,6 +3396,20 @@ k_attention_prefill_fa2_br128(const float* __restrict__ Q, const uint32_t* __res
                     const float eff_s  = sc * kv_fp8_e4m3_pos_to_f32(fp8);
                     const uint32_t pk  = rp[w];
                     const uint32_t d0  = w << 3u;
+#if defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM100_ALL)
+                    uint32_t h0, h1, h2, h3;
+                    asm("{\n\t.reg .b8 b0, b1, b2, b3;\n\t"
+                        "cvt.u8.u32 b0, %4; cvt.rn.f16x2.e2m1x2 %0, b0;\n\t"
+                        "bfe.u32 %1, %4, 8, 8; cvt.u8.u32 b1, %1; cvt.rn.f16x2.e2m1x2 %1, b1;\n\t"
+                        "bfe.u32 %2, %4, 16, 8; cvt.u8.u32 b2, %2; cvt.rn.f16x2.e2m1x2 %2, b2;\n\t"
+                        "bfe.u32 %3, %4, 24, 8; cvt.u8.u32 b3, %3; cvt.rn.f16x2.e2m1x2 %3, b3;\n\t}"
+                        : "=&r"(h0), "=&r"(h1), "=&r"(h2), "=r"(h3) : "r"(pk));
+                    const half2 hs = __float2half2_rn(eff_s);
+                    *reinterpret_cast<half2*>(dst_r + d0 + 0u) = __hmul2(*reinterpret_cast<const half2*>(&h0), hs);
+                    *reinterpret_cast<half2*>(dst_r + d0 + 2u) = __hmul2(*reinterpret_cast<const half2*>(&h1), hs);
+                    *reinterpret_cast<half2*>(dst_r + d0 + 4u) = __hmul2(*reinterpret_cast<const half2*>(&h2), hs);
+                    *reinterpret_cast<half2*>(dst_r + d0 + 6u) = __hmul2(*reinterpret_cast<const half2*>(&h3), hs);
+#else
                     *reinterpret_cast<half2*>(dst_r + d0 + 0u) = __floats2half2_rn(
                         s_fp4[pk & 0x0Fu] * eff_s, s_fp4[(pk >> 4u) & 0x0Fu] * eff_s);
                     *reinterpret_cast<half2*>(dst_r + d0 + 2u) = __floats2half2_rn(
@@ -3359,6 +3418,7 @@ k_attention_prefill_fa2_br128(const float* __restrict__ Q, const uint32_t* __res
                         s_fp4[(pk >> 16u) & 0x0Fu] * eff_s, s_fp4[(pk >> 20u) & 0x0Fu] * eff_s);
                     *reinterpret_cast<half2*>(dst_r + d0 + 6u) = __floats2half2_rn(
                         s_fp4[(pk >> 24u) & 0x0Fu] * eff_s, s_fp4[(pk >> 28u) & 0x0Fu] * eff_s);
+#endif
                 }
             }
         }
@@ -3575,7 +3635,7 @@ k_attention_prefill_fa2_i8_tc(const float* __restrict__ Q, const uint32_t* __res
 #if defined(__CUDACC__) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     constexpr uint32_t kBr       = 128u;           // 8 warps x 16 rows -> 2x K/V reuse & 0 tw loop!
     constexpr uint32_t kQPerBlk  = kBr / G_PACK;   // 16 (G_PACK=8), 32 (G_PACK=4), 128 (G_PACK=1)
-    constexpr uint32_t kGShift   = (G_PACK == 8u) ? 3u : ((G_PACK == 4u) ? 2u : 0u);
+    constexpr uint32_t kGShift   = (G_PACK == 16u) ? 4u : ((G_PACK == 8u) ? 3u : ((G_PACK == 4u) ? 2u : 0u));
     constexpr uint32_t kGMask    = G_PACK - 1u;
     constexpr uint32_t kLdmB     = HD + 16u;       // 16-byte aligned, padded for bank conflicts
     constexpr uint32_t kWords    = HD >> 2u;       // 16 / 32 / 64 uint32s per row

@@ -121,6 +121,50 @@ StatusOr<WeightBuf> tp2_upload_raw_mode(Device& dev, DType dt, const void* raw_d
     }
 
     const bool force_f32 = (mode == Tp2UploadMode::ForceF32);
+    if (!force_f32 && dt == DType::NVFP4 && rows > 0 && cols >= 64u && (cols & 63u) == 0u &&
+        (dev.info().supported_quants & QuantBit::NVFP4_SPLIT) != 0) {
+        const std::size_t nb = static_cast<std::size_t>(cols) >> 6u;
+        const std::size_t total_blks = static_cast<std::size_t>(rows) * nb;
+        const auto* src_blk = static_cast<const BlockNVFP4*>(raw_data);
+        const float d0 = src_blk[0].d;
+        bool uniform_d = true;
+        for (std::size_t i = 1; i < total_blks; ++i) {
+            if (src_blk[i].d != d0) { uniform_d = false; break; }
+        }
+        if (uniform_d) {
+            const std::size_t nib_cols = static_cast<std::size_t>(cols) >> 1u;
+            const std::size_t sc_cols = static_cast<std::size_t>(cols) >> 4u;
+            const std::size_t dst_rb = nib_cols + sc_cols;
+            const std::size_t dst_bytes = static_cast<std::size_t>(rows) * dst_rb;
+            const std::size_t src_bytes = total_blks * sizeof(BlockNVFP4);
+            std::vector<uint8_t> split_buf(dst_bytes);
+            auto pack_rows = [&](std::size_t rb_i, std::size_t re_i) {
+                for (std::size_t r = rb_i; r < re_i; ++r) {
+                    const BlockNVFP4* br = src_blk + r * nb;
+                    uint8_t* drow = split_buf.data() + r * dst_rb;
+                    uint8_t* dsc = drow + nib_cols;
+                    for (std::size_t b = 0; b < nb; ++b) {
+                        std::memcpy(drow + (b << 5u), br[b].qs, 32u);
+                        std::memcpy(dsc + (b << 2u), br[b].sc, 4u);
+                    }
+                }
+            };
+            if (rows >= 256u) {
+                static ThreadPool nv_pool;
+                nv_pool.parallel_for(static_cast<std::size_t>(rows), pack_rows);
+            } else {
+                pack_rows(0u, static_cast<std::size_t>(rows));
+            }
+            auto buf_or = dev.allocate(dst_bytes, MemDomain::DeviceLocal);
+            if (!buf_or) return buf_or.status();
+            Status st = dev.copy_to_device(**buf_or, 0, split_buf.data(), dst_bytes);
+            if (!st) return st;
+            if (saved_bytes && src_bytes > dst_bytes) *saved_bytes += (src_bytes - dst_bytes);
+            WeightBuf wb{.device = &dev, .buf = std::move(*buf_or), .dtype = DType::NVFP4_SPLIT, .npu_device = nullptr, .npu_buf = nullptr, .lora_target = {}};
+            wb.tensor_scale = d0;
+            return wb;
+        }
+    }
     const bool keep_native =
         !force_f32 && ((dev.info().supported_quants & tp2_dtype_to_quant_bit(dt)) != 0);
 
@@ -173,7 +217,7 @@ StatusOr<WeightBuf> tp2_upload_tensor(Device& dev, const WeightTensor& wt, bool 
     }
     const Tp2UploadMode mode = force_f32 ? Tp2UploadMode::ForceF32 : mode_override;
     auto up = tp2_upload_raw_mode(dev, wt.dtype, wt.data, rows, cols, mode, saved_bytes);
-    if (up) up->tensor_scale = wt.tensor_scale;
+    if (up) up->tensor_scale *= wt.tensor_scale;
     return up;
 }
 
@@ -191,7 +235,7 @@ StatusOr<WeightBuf> tp2_upload_row_ranges(Device& dev, const WeightTensor& wt,
     if (ranges.size() == 1) {
         const auto* base = static_cast<const uint8_t*>(wt.data) + ranges[0].first * rb;
         auto up = tp2_upload_raw_mode(dev, wt.dtype, base, total_rows, cols, mode, saved_bytes);
-        if (up) up->tensor_scale = wt.tensor_scale;
+        if (up) up->tensor_scale *= wt.tensor_scale;
         return up;
     }
     std::vector<uint8_t> packed(static_cast<std::size_t>(total_rows) * rb);
@@ -203,7 +247,7 @@ StatusOr<WeightBuf> tp2_upload_row_ranges(Device& dev, const WeightTensor& wt,
         dst_off += bytes;
     }
     auto up = tp2_upload_raw_mode(dev, wt.dtype, packed.data(), total_rows, cols, mode, saved_bytes);
-    if (up) up->tensor_scale = wt.tensor_scale;
+    if (up) up->tensor_scale *= wt.tensor_scale;
     return up;
 }
 
@@ -252,7 +296,7 @@ StatusOr<WeightBuf> tp2_upload_col_ranges(Device& dev, const WeightTensor& wt,
             }
         }
         auto up = tp2_upload_raw_mode(dev, wt.dtype, packed.data(), rows, out_cols, mode, saved_bytes);
-        if (up) up->tensor_scale = wt.tensor_scale;
+        if (up) up->tensor_scale *= wt.tensor_scale;
         return up;
     }
     if (all_aligned) {
@@ -270,7 +314,7 @@ StatusOr<WeightBuf> tp2_upload_col_ranges(Device& dev, const WeightTensor& wt,
             }
         }
         auto up = tp2_upload_raw_mode(dev, wt.dtype, packed.data(), rows, out_cols, mode, saved_bytes);
-        if (up) up->tensor_scale = wt.tensor_scale;
+        if (up) up->tensor_scale *= wt.tensor_scale;
         return up;
     }
 
@@ -815,7 +859,7 @@ Status TransformerModel::load_tp2_model(const ModelArchive& archive) {
                 if (const WeightTensor* wgate_wt = tp2_find_any(archive, {h_pre + "self_attn.gate_proj.weight"})) {
                     auto ug = tp2_upload_row_ranges(rdev, *wgate_wt, {{q_off, q_cnt}}, false, dense_mode, &q8_saved_bytes[r]);
                     if (!ug) return ug.status();
-                    lw.w_attn_gate = std::move(*ug);
+                    lw.attn_gate = std::move(*ug);
                 }
 
                 if (const WeightTensor* bq = tp2_find_any(archive, {g_pre + "attn_q.bias", h_pre + "self_attn.q_proj.bias"})) {
@@ -2782,21 +2826,21 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_tp2(
                                                         {.tokens = seq_q, .n_heads = sq_h, .head_dim = cfg_.head_dim}))) return st;
                 } else {
                     const bool same_dt = (lw.wq.dtype == lw.wk.dtype && lw.wq.dtype == lw.wv.dtype &&
-                                          (!lw.w_attn_gate.buf || lw.wq.dtype == lw.w_attn_gate.dtype));
+                                          (!lw.attn_gate.buf || lw.wq.dtype == lw.attn_gate.dtype));
                     if (same_dt && (lw.wq.dtype == DType::NVFP4_SPLIT || lw.wq.dtype == DType::MXFP8) &&
                         seq_q >= 1u && seq_q <= 6u) {
                         Buffer* g_out = nullptr;
-                        if (lw.w_attn_gate.buf) {
+                        if (lw.attn_gate.buf) {
                             auto qgate = ensure_scratch(*devs[r], scs[r]->q_gate, static_cast<std::size_t>(seq_q) * sq_dim * sizeof(float));
                             if (!qgate) return qgate.status();
                             g_out = qgate->get();
                         }
                         Status fq = devs[r]->op_fused_qkvg(
                             *streams[r], *norm_b[r],
-                            *lw.wq.buf, lw.w_attn_gate.buf.get(), *lw.wk.buf, *lw.wv.buf,
+                            *lw.wq.buf, lw.attn_gate.buf.get(), *lw.wk.buf, *lw.wv.buf,
                             **qb, g_out, **kb, **vb,
-                            seq_q, sq_dim, lw.w_attn_gate.buf ? sq_dim : 0u, skv_dim, skv_dim, H,
-                            lw.wq.dtype, lw.wq.tensor_scale, lw.w_attn_gate.tensor_scale,
+                            seq_q, sq_dim, lw.attn_gate.buf ? sq_dim : 0u, skv_dim, skv_dim, H,
+                            lw.wq.dtype, lw.wq.tensor_scale, lw.attn_gate.tensor_scale,
                             lw.wk.tensor_scale, lw.wv.tensor_scale, true);
                         if (fq.is_ok()) fused_qkvg_done = true;
                         else if (fq.code() != StatusCode::Unimplemented) return fq;
@@ -2804,11 +2848,11 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_tp2(
                     if (!fused_qkvg_done) {
                         if (!(st = devs[r]->op_gemm(*streams[r], *norm_b[r], *lw.wq.buf, **qb,
                                                     {.M = seq_q, .N = sq_dim, .K = H, .trans_b = true, .alpha = lw.wq.tensor_scale, .b_dtype = lw.wq.dtype, .reuse_a_preq = true}))) return st;
-                        if (lw.w_attn_gate.buf) {
+                        if (lw.attn_gate.buf) {
                             auto qgate = ensure_scratch(*devs[r], scs[r]->q_gate, static_cast<std::size_t>(seq_q) * sq_dim * sizeof(float));
                             if (!qgate) return qgate.status();
-                            if (!(st = devs[r]->op_gemm(*streams[r], *norm_b[r], *lw.w_attn_gate.buf, **qgate,
-                                                        {.M = seq_q, .N = sq_dim, .K = H, .trans_b = true, .alpha = lw.w_attn_gate.tensor_scale, .b_dtype = lw.w_attn_gate.dtype, .reuse_a_preq = true}))) return st;
+                            if (!(st = devs[r]->op_gemm(*streams[r], *norm_b[r], *lw.attn_gate.buf, **qgate,
+                                                        {.M = seq_q, .N = sq_dim, .K = H, .trans_b = true, .alpha = lw.attn_gate.tensor_scale, .b_dtype = lw.attn_gate.dtype, .reuse_a_preq = true}))) return st;
                         }
                     }
                 }
@@ -2823,7 +2867,7 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_tp2(
                 if (lw.bv.buf && !(st = devs[r]->op_bias_add(*streams[r], *lw.bv.buf, **vb, {.rows = seq_q, .cols = skv_dim}))) return st;
 
                 const bool l_no_rope = cfg_.layer_is_no_rope(l);
-                if (l_no_rope && !cfg_.qk_norm_weightless) {
+                if (l_no_rope && !cfg_.weightless_qk_norm) {
                     if (lw.q_norm.buf && !(st = devs[r]->op_rmsnorm(*streams[r], **qb, *lw.q_norm.buf, **qb,
                                                                     {.rows = seq_q * sq_h, .cols = cfg_.head_dim, .eps = cfg_.rms_norm_eps, .add_one = cfg_.rms_norm_add_one}))) return st;
                     if (lw.k_norm.buf && !(st = devs[r]->op_rmsnorm(*streams[r], **kb, *lw.k_norm.buf, **kb,
@@ -2835,7 +2879,7 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_tp2(
                                                          .theta = cfg_.layer_theta(l), .eps = cfg_.rms_norm_eps,
                                                          .neox_style = cfg_.rope_neox, .add_one = cfg_.rms_norm_add_one,
                                                          .rope_dim = cfg_.rope_dim,
-                                                         .weightless_qk_norm = cfg_.qk_norm_weightless,
+                                                         .weightless_qk_norm = cfg_.weightless_qk_norm,
                                                          .skip_rope = l_no_rope}))) return st;
                 }
                 if (!(st = kv_cache_.append(l, pos_offset, seq_q, **kb, **vb, static_cast<uint32_t>(r)))) return st;
@@ -2856,11 +2900,11 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_tp2(
                                                   .n_heads = sq_h, .n_kv_heads = skv_h,
                                                   .head_dim = cfg_.head_dim, .pos_offset = pos_offset,
                                                   .scale = cfg_.effective_attn_scale(), .causal = true,
-                                                  .sliding_window = cfg_.layer_sw(l),
+                                                  .sliding_window = cfg_.layer_window(l),
                                                   .logit_softcap = cfg_.attn_logit_softcapping,
                                                   .kv_dtype = kv_cache_.kv_dtype()}))) return st;
                 const bool wo_f16_preq = (lw.wo.dtype == DType::NVFP4_SPLIT || lw.wo.dtype == DType::MXFP8) && seq_q <= 6u;
-                if (lw.attn_has_output_gate || lw.w_attn_gate.buf) {
+                if (lw.attn_has_output_gate || lw.attn_gate.buf) {
                     if (!(st = devs[r]->op_sigmoid_mul(*streams[r], *scs[r]->q_gate, **ao,
                                                        {.rows = seq_q, .cols = sq_dim, .emit_f16_preq = wo_f16_preq}))) return st;
                 }
@@ -3594,7 +3638,7 @@ StatusOr<std::vector<float>> TransformerModel::run_lm_head_last_tp2(
             if (!(st = run_hc_read(d, *norm_in, ohc, **fn, nullptr, 1u))) return st;
         } else {
             if (!(st = d.op_rmsnorm(ds, *norm_in, *onorm.buf, **fn,
-                                    {.rows = 1u, .cols = H, .eps = cfg_.rms_norm_eps, .add_one = cfg_.rms_norm_add_one}))) return st;
+                                    {.rows = 1u, .cols = H, .eps = cfg_.rms_norm_eps, .add_one = cfg_.final_norm_add_one}))) return st;
         }
         const uint32_t vc = tp_vocab_counts_[r];
         auto lb = ensure_scratch(d, sc.logits, static_cast<std::size_t>(vc) * sizeof(float));
@@ -3657,7 +3701,7 @@ StatusOr<int32_t> TransformerModel::forward_decode_greedy_tp2(int32_t token, uin
                 if (!(st = run_hc_read(d, *hs[r], ohc, **fn, nullptr, 1u))) return st;
             } else {
                 if (!(st = d.op_rmsnorm(ds, *hs[r], *onorm.buf, **fn,
-                                        {.rows = 1u, .cols = H, .eps = cfg_.rms_norm_eps, .add_one = cfg_.rms_norm_add_one}))) return st;
+                                        {.rows = 1u, .cols = H, .eps = cfg_.rms_norm_eps, .add_one = cfg_.final_norm_add_one}))) return st;
             }
             const uint32_t vc = tp_vocab_counts_[r];
             auto lb = ensure_scratch(d, sc.logits, static_cast<std::size_t>(vc) * sizeof(float));
@@ -3683,7 +3727,7 @@ StatusOr<int32_t> TransformerModel::forward_decode_greedy_tp2(int32_t token, uin
                     if (escale != 1.0f) {
                         for (uint32_t d = 0; d < H; ++d) emb_h[d] *= escale;
                     }
-                    if (cfg_.embed_rms_norm) {
+                    if (cfg_.embed_norm) {
                         float ss = 0.0f;
                         for (uint32_t d = 0; d < H; ++d) ss += emb_h[d] * emb_h[d];
                         const float inv_rms = 1.0f / std::sqrt(ss / static_cast<float>(H) + cfg_.rms_norm_eps);
@@ -3839,7 +3883,7 @@ StatusOr<std::vector<std::vector<float>>> TransformerModel::forward_logits_batch
             if (!(st = run_hc_read(d, *hs[r], ohc, **fn, nullptr, seq_q))) return st;
         } else {
             if (!(st = d.op_rmsnorm(ds, *hs[r], *onorm.buf, **fn,
-                                    {.rows = seq_q, .cols = H, .eps = cfg_.rms_norm_eps, .add_one = cfg_.rms_norm_add_one}))) return st;
+                                    {.rows = seq_q, .cols = H, .eps = cfg_.rms_norm_eps, .add_one = cfg_.final_norm_add_one}))) return st;
         }
         const uint32_t vc = tp_vocab_counts_[r];
         auto lb = d.allocate(static_cast<std::size_t>(seq_q) * vc * sizeof(float));
