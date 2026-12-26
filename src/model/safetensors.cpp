@@ -39,7 +39,7 @@ bool try_native_safetensors_dtype(const std::string& s, DType& out) noexcept {
     if (s == "BF16")  { out = DType::BF16; return true; }
     if (s == "I8")    { out = DType::I8; return true; }
     if (s == "I32")   { out = DType::I32; return true; }
-    if (s == "F8_E4M3" || s == "FP8_E4M3") { out = DType::FP8_E4M3; return true; }
+    if (s == "F8_E4M3" || s == "FP8_E4M3" || s == "F8_E4M3FN" || s == "FP8_E4M3FN") { out = DType::FP8_E4M3; return true; }
     return false;
 }
 
@@ -48,7 +48,8 @@ bool is_known_raw_safetensors_dtype(const std::string& s) noexcept {
     if (try_native_safetensors_dtype(s, tmp)) return true;
     return s == "U8" || s == "I16" || s == "U16" || s == "U32" || s == "I64" ||
            s == "U64" || s == "F64" || s == "BOOL" ||
-           s == "F8_E5M2" || s == "FP8_E5M2" || s == "F8_E8M0" || s == "FP8_E8M0";
+           s == "F8_E5M2" || s == "FP8_E5M2" || s == "F8_E5M2FN" || s == "FP8_E5M2FN" ||
+           s == "F8_E8M0" || s == "FP8_E8M0";
 }
 
 Status parse_safetensors_file_raw(const MmapFile& mm,
@@ -120,10 +121,12 @@ float read_raw_scalar_f32(const RawStTensor& rt, std::size_t idx) noexcept {
     if (rt.raw_dtype == "F16")  return f16_to_f32(read_unaligned<uint16_t>(rt.data, idx));
     if (rt.raw_dtype == "BF16") return bf16_to_f32(read_unaligned<uint16_t>(rt.data, idx));
     if (rt.raw_dtype == "F64")  return static_cast<float>(read_unaligned<double>(rt.data, idx));
-    if (rt.raw_dtype == "F8_E4M3" || rt.raw_dtype == "FP8_E4M3") {
+    if (rt.raw_dtype == "F8_E4M3" || rt.raw_dtype == "FP8_E4M3" ||
+        rt.raw_dtype == "F8_E4M3FN" || rt.raw_dtype == "FP8_E4M3FN") {
         return fp8_e4m3_to_f32(static_cast<const uint8_t*>(rt.data)[idx]);
     }
-    if (rt.raw_dtype == "F8_E5M2" || rt.raw_dtype == "FP8_E5M2") {
+    if (rt.raw_dtype == "F8_E5M2" || rt.raw_dtype == "FP8_E5M2" ||
+        rt.raw_dtype == "F8_E5M2FN" || rt.raw_dtype == "FP8_E5M2FN") {
         return fp8_e5m2_to_f32(static_cast<const uint8_t*>(rt.data)[idx]);
     }
     if (rt.raw_dtype == "I8")   return static_cast<float>(static_cast<const int8_t*>(rt.data)[idx]);
@@ -900,7 +903,8 @@ Status materialize_hf_raw_tensors(const std::unordered_map<std::string, RawHfTen
         }
 
         // Case 4b: NVFP4 (U8 packed E2M1 nibbles + F8_E4M3/U8 per-16 scales + optional global scale)
-        const bool sc_is_fp8 = (sc->raw_dtype == "F8_E4M3" || sc->raw_dtype == "FP8_E4M3" || sc->raw_dtype == "U8");
+        const bool sc_is_fp8 = (sc->raw_dtype == "F8_E4M3" || sc->raw_dtype == "FP8_E4M3" ||
+                                sc->raw_dtype == "F8_E4M3FN" || sc->raw_dtype == "FP8_E4M3FN" || sc->raw_dtype == "U8");
         const bool looks_nvfp4 =
             ((wt.raw_dtype == "U8" || wt.raw_dtype == "I32" || wt.raw_dtype == "U32") &&
              sc_is_fp8 && sc->shape.size() >= 2 &&
@@ -1159,8 +1163,10 @@ Status materialize_hf_raw_tensors(const std::unordered_map<std::string, RawHfTen
     // ------------------------------------------------------------------
     for (const auto& [name, wt] : raw) {
         if (consumed.count(name)) continue;
-        const bool is_e4m3 = (wt.raw_dtype == "F8_E4M3" || wt.raw_dtype == "FP8_E4M3");
-        const bool is_e5m2 = (wt.raw_dtype == "F8_E5M2" || wt.raw_dtype == "FP8_E5M2");
+        const bool is_e4m3 = (wt.raw_dtype == "F8_E4M3" || wt.raw_dtype == "FP8_E4M3" ||
+                              wt.raw_dtype == "F8_E4M3FN" || wt.raw_dtype == "FP8_E4M3FN");
+        const bool is_e5m2 = (wt.raw_dtype == "F8_E5M2" || wt.raw_dtype == "FP8_E5M2" ||
+                              wt.raw_dtype == "F8_E5M2FN" || wt.raw_dtype == "FP8_E5M2FN");
         if (!is_e4m3 && !is_e5m2) continue;
 
         const RawStTensor* s_inv = find_raw(name + "_scale_inv");
@@ -1449,7 +1455,8 @@ Status materialize_hf_raw_tensors(const std::unordered_map<std::string, RawHfTen
         }
 
         // 8a2. MLX NVFP4 (no biases, U8/F8_E4M3 scales per 16 elems, U32 packs 8 E2M1 nibbles LE)
-        if (!bi && (sc->raw_dtype == "U8" || sc->raw_dtype == "F8_E4M3" || sc->raw_dtype == "FP8_E4M3") &&
+        if (!bi && (sc->raw_dtype == "U8" || sc->raw_dtype == "F8_E4M3" || sc->raw_dtype == "FP8_E4M3" ||
+                    sc->raw_dtype == "F8_E4M3FN" || sc->raw_dtype == "FP8_E4M3FN") &&
             wt.nbytes == sc->numel() * 8u) {
             const uint32_t nb_per_row = static_cast<uint32_t>(sc->shape.back());
             const uint32_t K = nb_per_row * 16u;

@@ -41,7 +41,7 @@ struct RawHfTensor {
     std::size_t nbytes = 0;
 
     std::size_t numel() const noexcept {
-        if (shape.empty()) return 0;
+        if (shape.empty()) return (nbytes > 0u) ? 1u : 0u;
         std::size_t n = 1;
         for (int64_t d : shape) n *= static_cast<std::size_t>(d);
         return n;
