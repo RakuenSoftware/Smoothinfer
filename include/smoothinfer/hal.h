@@ -593,6 +593,17 @@ public:
     }
 
     // Optional fused Gate + Up + SiLU/GELU*Mul: act = act_fn(x @ W_gate^T) * (x @ W_up^T).
+    // Optional fused SiLU/GELU-mul + down-proj GEMM (e.g. direct NVFP4 quantize into cuBLASLt FP4 TC,
+    // eliminating intermediate act [M, K] DRAM write+read and saving 80+ MiB prefill scratch!).
+    virtual Status op_silu_mul_gemm(Stream& stream, const Buffer& gate, const Buffer& up,
+                                    const Buffer& w_down, Buffer& out,
+                                    uint32_t M, uint32_t N, uint32_t K,
+                                    DType down_dt, float alpha, bool gelu) {
+        (void)stream; (void)gate; (void)up; (void)w_down; (void)out;
+        (void)M; (void)N; (void)K; (void)down_dt; (void)alpha; (void)gelu;
+        return Status::unimplemented(info().id + ": op_silu_mul_gemm not implemented");
+    }
+
     virtual Status op_fused_gate_up_silu(Stream& stream, const Buffer& x,
                                          const Buffer& w_gate, const Buffer& w_up, Buffer& act,
                                          uint32_t M, uint32_t FF, uint32_t H,

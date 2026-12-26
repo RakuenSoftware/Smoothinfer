@@ -1070,7 +1070,7 @@ k_hc_up_mix_q8_0_mb_hc4_lr256(const float* __restrict__ Lo,
                                     (d1 * s_lo[m][sub + 4u].d) * static_cast<float>(dp1));
             const float gv = subwarp32_sum(part);
             if (lane == 0u) {
-                mixed[m] = fmaf(1.0f / (1.0f + expf(-gv)), N_in[static_cast<std::size_t>(m) * hn + row], mixed[m]);
+                mixed[m] = fmaf(1.0f / (1.0f + __expf(-gv)), N_in[static_cast<std::size_t>(m) * hn + row], mixed[m]);
             }
         }
     }

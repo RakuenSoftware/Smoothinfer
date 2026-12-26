@@ -1579,6 +1579,7 @@ k_fused_gate_up_silu_nvfp4_planar(const float* __restrict__ A,
     }
 }
 
+
 struct Nvfp4MultiDesc {
     static constexpr uint32_t kMaxOut = 4u;
     const uint2*    Qs[kMaxOut];
@@ -5553,14 +5554,13 @@ k_f32_to_nvfp4_swizzled_2d(const float* __restrict__ src, uint8_t* __restrict__ 
                            uint8_t* __restrict__ dst_sf, uint32_t M, uint32_t M_pad, uint32_t K) {
     const uint32_t k_sf     = K >> 4u;
     const uint32_t k_sf_pad = (k_sf + 3u) & ~3u;
+    const uint32_t r_pad    = (M_pad + 127u) & ~127u;
     const uint32_t row      = blockIdx.y;
     const uint32_t blk      = blockIdx.x * 256u + threadIdx.x;
-    if (blk >= k_sf_pad) return;
-    if (row >= M || blk >= k_sf) {
-        dst_sf[nvfp4_sf_swizzle_idx(row, blk, k_sf_pad)] = 0u;
-        if (row < M_pad && blk < k_sf) {
-            const std::size_t fp4_off = (static_cast<std::size_t>(row) * k_sf + blk) * 8u;
-            *reinterpret_cast<uint64_t*>(dst_fp4 + fp4_off) = 0ull;
+    if (blk >= k_sf_pad || row >= M) return;
+    if (blk >= k_sf) {
+        for (uint32_t pr = row; pr < r_pad; pr += M) {
+            dst_sf[nvfp4_sf_swizzle_idx(pr, blk, k_sf_pad)] = 0u;
         }
         return;
     }
@@ -5573,6 +5573,60 @@ k_f32_to_nvfp4_swizzled_2d(const float* __restrict__ src, uint8_t* __restrict__ 
     }
     const std::size_t fp4_off = (static_cast<std::size_t>(row) * k_sf + blk) * 8u;
     nvfp4_quantize_16(v, dst_fp4 + fp4_off, dst_sf, row, blk, k_sf_pad);
+    for (uint32_t pr = row + M; pr < r_pad; pr += M) {
+        dst_sf[nvfp4_sf_swizzle_idx(pr, blk, k_sf_pad)] = 0u;
+        if (pr < M_pad) {
+            const std::size_t p_off = (static_cast<std::size_t>(pr) * k_sf + blk) * 8u;
+            *reinterpret_cast<uint64_t*>(dst_fp4 + p_off) = 0ull;
+        }
+    }
+}
+
+// Fused SiLU/GELU(gate) * up -> NVFP4 + swizzled UE4M3 (skips intermediate F32 act buffer completely!).
+__global__ void __launch_bounds__(256)
+k_silu_mul_to_nvfp4_swizzled_2d(const float* __restrict__ gate, const float* __restrict__ up,
+                                uint8_t* __restrict__ dst_fp4, uint8_t* __restrict__ dst_sf,
+                                uint32_t M, uint32_t M_pad, uint32_t K, uint32_t gelu) {
+    const uint32_t k_sf     = K >> 4u;
+    const uint32_t k_sf_pad = (k_sf + 3u) & ~3u;
+    const uint32_t r_pad    = (M_pad + 127u) & ~127u;
+    const uint32_t row      = blockIdx.y;
+    const uint32_t blk      = blockIdx.x * 256u + threadIdx.x;
+    if (blk >= k_sf_pad || row >= M) return;
+    if (blk >= k_sf) {
+        for (uint32_t pr = row; pr < r_pad; pr += M) {
+            dst_sf[nvfp4_sf_swizzle_idx(pr, blk, k_sf_pad)] = 0u;
+        }
+        return;
+    }
+    const std::size_t elem_off = static_cast<std::size_t>(row) * K + (blk << 4u);
+    const float4* gp = reinterpret_cast<const float4*>(gate + elem_off);
+    const float4* up_p = reinterpret_cast<const float4*>(up + elem_off);
+    auto act_fn = [gelu](float g, float u) -> float {
+        const float ag = gelu
+            ? (0.5f * g * (1.0f + tanhf(0.7978845608f * (g + 0.044715f * g * g * g))))
+            : (g / (1.0f + __expf(-g)));
+        return ag * u;
+    };
+    float v[16];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float4 gf = gp[i];
+        const float4 uf = up_p[i];
+        v[4 * i + 0] = act_fn(gf.x, uf.x);
+        v[4 * i + 1] = act_fn(gf.y, uf.y);
+        v[4 * i + 2] = act_fn(gf.z, uf.z);
+        v[4 * i + 3] = act_fn(gf.w, uf.w);
+    }
+    const std::size_t fp4_off = (static_cast<std::size_t>(row) * k_sf + blk) * 8u;
+    nvfp4_quantize_16(v, dst_fp4 + fp4_off, dst_sf, row, blk, k_sf_pad);
+    for (uint32_t pr = row + M; pr < r_pad; pr += M) {
+        dst_sf[nvfp4_sf_swizzle_idx(pr, blk, k_sf_pad)] = 0u;
+        if (pr < M_pad) {
+            const std::size_t p_off = (static_cast<std::size_t>(pr) * k_sf + blk) * 8u;
+            *reinterpret_cast<uint64_t*>(dst_fp4 + p_off) = 0ull;
+        }
+    }
 }
 
 // Fast direct Q8_0 -> NVFP4 + swizzled UE4M3 (supports N_pad >= N for N % 16 != 0 e.g. hc_down_inject N=260!)

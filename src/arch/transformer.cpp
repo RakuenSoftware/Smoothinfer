@@ -3675,35 +3675,32 @@ Status TransformerModel::run_hybrid_moe(Device& fdev, Stream& fs, DeviceScratch&
 
             const uint32_t lat_groups = lat_dim >> 2u;
             moe_pool.parallel_for(lat_groups, [&](std::size_t bg, std::size_t eg) {
-                for (std::size_t g = bg; g < eg; ++g) {
-                    const std::size_t r = g << 2u;
-                    float acc4[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-                    for (uint32_t k = 0; k < n_host; ++k) {
-                        const uint32_t n_act = active_cnt_ptr[k];
-                        if (n_act == 0u) continue;
-                        const float w = h_ptr[k].w;
-                        const BlockQ8_1* aq = act_q8_ptr + static_cast<std::size_t>(k) * nb_ff;
-                        const uint16_t* ab = active_blks_ptr + static_cast<std::size_t>(k) * nb_ff;
-                        const uint8_t* r0 = h_ptr[k].dn_ptr + r * dn_rb;
+                std::memset(host_out_ptr + (bg << 2u), 0, ((eg - bg) << 2u) * sizeof(float));
+                for (uint32_t k = 0; k < n_host; ++k) {
+                    const uint32_t n_act = active_cnt_ptr[k];
+                    if (n_act == 0u) continue;
+                    const float w = h_ptr[k].w;
+                    const BlockQ8_1* aq = act_q8_ptr + static_cast<std::size_t>(k) * nb_ff;
+                    const uint16_t* ab = active_blks_ptr + static_cast<std::size_t>(k) * nb_ff;
+                    const uint8_t* dn_base = h_ptr[k].dn_ptr;
+                    for (std::size_t g = bg; g < eg; ++g) {
+                        const std::size_t r = g << 2u;
+                        const uint8_t* r0 = dn_base + r * dn_rb;
                         const uint8_t* r1 = r0 + dn_rb;
                         const uint8_t* r2 = r1 + dn_rb;
                         const uint8_t* r3 = r2 + dn_rb;
-                        if (k + 1u < n_host) {
-                            const uint8_t* nr0 = h_ptr[k + 1u].dn_ptr + r * dn_rb;
+                        if (g + 1u < eg) {
+                            const uint8_t* nr0 = r0 + 4u * dn_rb;
                             __builtin_prefetch(nr0, 0, 1);
                             __builtin_prefetch(nr0 + 2u * dn_rb, 0, 1);
                         }
                         float d4[4];
                         vec_dot_mxfp4_q8_1_sparse_x4(aq, ab, n_act, r0, r1, r2, r3, d4);
-                        acc4[0] += w * d4[0];
-                        acc4[1] += w * d4[1];
-                        acc4[2] += w * d4[2];
-                        acc4[3] += w * d4[3];
+                        host_out_ptr[r + 0u] += w * d4[0];
+                        host_out_ptr[r + 1u] += w * d4[1];
+                        host_out_ptr[r + 2u] += w * d4[2];
+                        host_out_ptr[r + 3u] += w * d4[3];
                     }
-                    host_out_ptr[r + 0u] = acc4[0];
-                    host_out_ptr[r + 1u] = acc4[1];
-                    host_out_ptr[r + 2u] = acc4[2];
-                    host_out_ptr[r + 3u] = acc4[3];
                 }
             });
             for (uint32_t r = lat_groups << 2u; r < lat_dim; ++r) {
@@ -5304,16 +5301,19 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
                                                             sfn.up_host.size(), 1u, sfn.pinned))) return st;
                 }
             } else if (lw.ffn_gate.buf) {
-                auto act_buf_or = ensure_scratch(fdev, fsc.act, ff_bytes);
-                if (!act_buf_or) {
-                    return Status::out_of_memory("FFN scratch allocation failed");
-                }
                 const bool use_npu_ffn = lw.prefill_npu_dev && (seq_q >= lw.npu_prefill_thresh) &&
                                          (lw.ffn_gate.npu_buf || lw.ffn_up.npu_buf);
                 bool fused_ffn_done = false;
-                if (!use_npu_ffn) {
+                bool fused_down_done = false;
+                BufferPtr act_buf_ptr;
+                if (!use_npu_ffn && seq_q <= 8u) {
+                    auto act_buf_or = ensure_scratch(fdev, fsc.act, ff_bytes);
+                    if (!act_buf_or) {
+                        return Status::out_of_memory("FFN scratch allocation failed");
+                    }
+                    act_buf_ptr = *act_buf_or;
                     Status fg = fdev.op_fused_gate_up_silu(fs, *ffn_norm_out, *lw.ffn_gate.buf, *lw.ffn_up.buf,
-                                                           **act_buf_or, seq_q, FF, H,
+                                                           *act_buf_ptr, seq_q, FF, H,
                                                            lw.ffn_gate.dtype, lw.ffn_up.dtype, cfg_.use_gelu);
                     if (fg.is_ok()) fused_ffn_done = true;
                 }
@@ -5456,9 +5456,24 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
                             if (!(st = run_linear(fdev, lw.prefill_npu_dev, lw.npu_prefill_thresh, *ffn_norm_out, lw.ffn_up, **up_buf_or, seq_q, FF, H))) return st;
                         }
                     }
-                    if (!(st = fdev.op_silu_mul(fs, **gate_buf_or, **up_buf_or, **act_buf_or, {.count = seq_q * FF, .gelu = cfg_.use_gelu}))) return st;
+                    if (!use_npu_ffn && !active_lora_ && lw.ffn_down.dtype == DType::NVFP4 && seq_q >= 13u) {
+                        Status fd = fdev.op_silu_mul_gemm(fs, **gate_buf_or, **up_buf_or, *lw.ffn_down.buf, *down_buf,
+                                                          seq_q, H, FF, lw.ffn_down.dtype,
+                                                          lw.ffn_down.tensor_scale, cfg_.use_gelu);
+                        if (fd.is_ok()) fused_down_done = true;
+                    }
+                    if (!fused_down_done) {
+                        if (!act_buf_ptr) {
+                            auto act_buf_or = ensure_scratch(fdev, fsc.act, ff_bytes);
+                            if (!act_buf_or) return Status::out_of_memory("FFN scratch allocation failed");
+                            act_buf_ptr = *act_buf_or;
+                        }
+                        if (!(st = fdev.op_silu_mul(fs, **gate_buf_or, **up_buf_or, *act_buf_ptr, {.count = seq_q * FF, .gelu = cfg_.use_gelu}))) return st;
+                    }
                 }
-                if (!(st = run_linear(fdev, lw.prefill_npu_dev, lw.npu_prefill_thresh, **act_buf_or, lw.ffn_down, *down_buf, seq_q, H, FF))) return st;
+                if (!fused_down_done) {
+                    if (!(st = run_linear(fdev, lw.prefill_npu_dev, lw.npu_prefill_thresh, *act_buf_ptr, lw.ffn_down, *down_buf, seq_q, H, FF))) return st;
+                }
             } else {
                 // Non-gated dense FFN (NemoChonk): alias fsc.gdn_qkvz (dead after GDN!) + in-place relu_clamp_sqr!
                 // Saves ~432 MiB VRAM at M=4402 so single-pass 4K prefill fits cleanly on 16GB RTX 5080!
@@ -6962,6 +6977,55 @@ StatusOr<std::vector<int32_t>> TransformerModel::generate_dflash2(
 
     const bool greedy = (sampler_cfg.temperature <= 0.0f);
     std::vector<int32_t> verify_tokens(B, 0);
+    std::vector<Device::LogitFilterRow> lf_rows(B);
+    std::vector<std::pair<int32_t, float>> row_cands;
+    row_cands.reserve(Device::LogitFilterRow::kCap);
+    std::vector<float> fallback_row_logits;
+
+    auto run_verify_trunk_and_lm = [&](std::span<const int32_t> vtoks, uint32_t vpos) -> Status {
+        auto trunk_or = forward_trunk(vtoks, vpos);
+        if (!trunk_or) return trunk_or.status();
+        Device* cur_dev = trunk_or->first;
+        BufferPtr h_buf = std::move(trunk_or->second);
+        const uint32_t stream_dim = cfg_.is_hc() ? (cfg_.hc_count * H) : H;
+        const std::size_t all_in_bytes = static_cast<std::size_t>(B) * stream_dim * sizeof(float);
+        const std::size_t all_h_bytes = static_cast<std::size_t>(B) * H * sizeof(float);
+        Stream& ls = ldev.default_stream();
+        Buffer* norm_in = h_buf.get();
+        Status r = Status::ok();
+        if (cur_dev != &ldev) {
+            auto all_h_or = ensure_scratch(ldev, lsc.lm_h, all_in_bytes);
+            if (!all_h_or) return all_h_or.status();
+            if (!(r = transfer_buffer(*cur_dev, *h_buf, 0, ldev, **all_h_or, 0, all_in_bytes))) return r;
+            norm_in = all_h_or->get();
+        }
+        auto fn_or = ensure_scratch(ldev, lsc.lm_norm, all_h_bytes);
+        if (!fn_or) return fn_or.status();
+        if (cfg_.is_hc() && cfg_.hc_static) {
+            if (!(r = run_static_hc_read(ldev, *norm_in, *hc_head_read_.buf, *output_norm_.buf, **fn_or, B))) return r;
+        } else if (cfg_.is_hc()) {
+            if (!(r = run_hc_read(ldev, *norm_in, output_hc_, **fn_or, nullptr, B))) return r;
+        } else {
+            if (!(r = ldev.op_rmsnorm(ls, *norm_in, *output_norm_.buf, **fn_or,
+                                      {.rows = B, .cols = H, .eps = cfg_.rms_norm_eps,
+                                       .add_one = cfg_.final_norm_add_one}))) return r;
+        }
+        const std::size_t total_logits = static_cast<std::size_t>(B) * cfg_.vocab_size;
+        auto lb_or = ensure_scratch(ldev, lsc.logits, total_logits * sizeof(float));
+        if (!lb_or) return lb_or.status();
+        return ldev.op_gemm(ls, **fn_or, *lm_head_.buf, **lb_or,
+                            {.M = B, .N = cfg_.vocab_size, .K = H, .trans_b = true,
+                             .alpha = lm_head_.tensor_scale * cfg_.output_multiplier,
+                             .b_dtype = lm_head_.dtype});
+    };
+
+    auto run_verify_logits = [&](std::span<const int32_t> vtoks, uint32_t vpos) -> Status {
+        dflash2_tap_active_ = true;
+        dflash2_tap_row_start_ = 0u;
+        Status est = run_verify_trunk_and_lm(vtoks, vpos);
+        dflash2_tap_active_ = false;
+        return est;
+    };
 
     while (generated.size() < max_new_tokens) {
         if (gen_cancel_ && gen_cancel_->load(std::memory_order_relaxed)) break;
@@ -7001,37 +7065,113 @@ StatusOr<std::vector<int32_t>> TransformerModel::generate_dflash2(
         for (uint32_t i = 0u; i < S; ++i) verify_tokens[i + 1u] = draft[i];
 
         const auto tv0 = std::chrono::steady_clock::now();
-        dflash2_tap_active_ = true;
-        dflash2_tap_row_start_ = 0u;
+        if (!(st = run_verify_logits(verify_tokens, pos))) return st;
         uint32_t accepted = 0u;
         int32_t next_anchor = 0;
 
         if (greedy) {
-            auto pred_or = forward_greedy_batch(verify_tokens, pos);
-            dflash2_tap_active_ = false;
-            if (!pred_or) return pred_or.status();
-            const auto& pred = *pred_or;
+            Stream& ls = ldev.default_stream();
+            auto pred_or = ldev.op_argmax_rows(ls, *lsc.logits, B, cfg_.vocab_size);
+            std::vector<int32_t> pred;
+            if (pred_or) {
+                pred = std::move(*pred_or);
+            } else {
+                const std::size_t total_logits = static_cast<std::size_t>(B) * cfg_.vocab_size;
+                std::vector<float> flat(total_logits);
+                if (!(st = ldev.copy_from_device(flat.data(), *lsc.logits, 0, total_logits * sizeof(float)))) return st;
+                pred.resize(B, 0);
+                for (uint32_t t = 0u; t < B; ++t) {
+                    const float* row = flat.data() + static_cast<std::size_t>(t) * cfg_.vocab_size;
+                    int32_t bi = 0;
+                    float bv = -std::numeric_limits<float>::infinity();
+                    for (uint32_t v = 0u; v < cfg_.vocab_size; ++v) {
+                        if (row[v] > bv) { bv = row[v]; bi = static_cast<int32_t>(v); }
+                    }
+                    pred[t] = bi;
+                }
+            }
             while (accepted < S && pred[accepted] == draft[accepted]) ++accepted;
             next_anchor = pred[accepted];
         } else {
-            auto lbatch_or = forward_logits_batch(verify_tokens, pos);
-            dflash2_tap_active_ = false;
-            if (!lbatch_or) return lbatch_or.status();
-            const auto& lbatch = *lbatch_or;
-            bool rejected = false;
-            for (uint32_t i = 0u; i < S; ++i) {
-                auto [ok, tok] = sampler.verify_speculative_token(lbatch[i], draft[i]);
-                if (ok) {
-                    ++accepted;
-                } else {
-                    next_anchor = tok;
-                    rejected = true;
-                    break;
+            Stream& ls = ldev.default_stream();
+            const float softcap = cfg_.final_logit_softcapping;
+            const auto& scfg = sampler.config();
+            const float temp = scfg.temperature;
+            const float inv_t = (temp > 1e-6f) ? (1.0f / temp) : 1.0f;
+            const float tail_delta = 16.5f * temp;
+            float keep_delta = tail_delta;
+            if (scfg.min_p > 0.0f) {
+                keep_delta = std::min(tail_delta, -temp * std::log(scfg.min_p) + 1e-3f);
+            } else if (scfg.top_k > 0u) {
+                keep_delta = std::min(tail_delta, 8.0f * temp);
+            }
+
+            bool gpu_filtered = false;
+            if (B <= 16u && temp > 1e-6f) {
+                Status fl = ldev.op_logit_filter_batch_launch(
+                    ls, *lsc.logits, B, cfg_.vocab_size, inv_t, keep_delta, tail_delta, softcap);
+                if (fl && ldev.op_logit_filter_batch_read(ls, B, lf_rows.data()).is_ok()) {
+                    gpu_filtered = true;
                 }
             }
-            if (!rejected) {
-                next_anchor = sampler.sample(lbatch[S]);
+
+            bool rejected = false;
+            for (uint32_t i = 0u; i <= S; ++i) {
+                bool row_ok = false;
+                if (gpu_filtered) {
+                    const auto& f = lf_rows[i];
+                    if (f.count > 0u && f.count <= Device::LogitFilterRow::kCap &&
+                        std::isfinite(f.max_val) && f.max_val > -3.0e+38f && f.sum_exp > 0.0f) {
+                        const bool enough = (scfg.min_p > 0.0f) || (scfg.top_k == 0u) || (f.count >= scfg.top_k);
+                        if (enough) {
+                            row_cands.clear();
+                            for (uint32_t k = 0u; k < f.count; ++k) {
+                                row_cands.emplace_back(f.ids[k], f.vals[k]);
+                            }
+                            row_ok = true;
+                            if (i < S) {
+                                auto [ok, tok] = sampler.verify_speculative_from_candidates(
+                                    row_cands, f.max_val, f.sum_exp, draft[i]);
+                                if (ok) {
+                                    ++accepted;
+                                } else {
+                                    next_anchor = tok;
+                                    rejected = true;
+                                    break;
+                                }
+                            } else {
+                                next_anchor = sampler.sample_from_candidates(row_cands, f.max_val, f.sum_exp);
+                            }
+                        }
+                    }
+                }
+                if (!row_ok) {
+                    if (fallback_row_logits.size() != cfg_.vocab_size) {
+                        fallback_row_logits.resize(cfg_.vocab_size);
+                    }
+                    const std::size_t row_off = static_cast<std::size_t>(i) * cfg_.vocab_size * sizeof(float);
+                    if (!(st = ldev.copy_from_device(fallback_row_logits.data(), *lsc.logits,
+                                                     row_off, static_cast<std::size_t>(cfg_.vocab_size) * sizeof(float)))) {
+                        return st;
+                    }
+                    if (softcap > 0.0f) {
+                        for (float& v : fallback_row_logits) v = softcap * std::tanh(v / softcap);
+                    }
+                    if (i < S) {
+                        auto [ok, tok] = sampler.verify_speculative_token(fallback_row_logits, draft[i]);
+                        if (ok) {
+                            ++accepted;
+                        } else {
+                            next_anchor = tok;
+                            rejected = true;
+                            break;
+                        }
+                    } else {
+                        next_anchor = sampler.sample(fallback_row_logits);
+                    }
+                }
             }
+            (void)rejected;
         }
         if (prof_df) {
             dflash2_->stats().verify_ms +=
