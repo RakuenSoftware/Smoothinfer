@@ -5544,17 +5544,433 @@ k_moe_down_reduce_dense(const float* __restrict__ Act,
     if (lane == 0u) Out[static_cast<std::size_t>(m) * H + n] = total;
 }
 
+
+// =========================================================================
+// Native DType::NVFP4 (BlockNVFP4: 40B/64 elems) MoE Fused FFN Kernels
+// Uses RDNA3 v_perm_b32 exact FP16 E2M1 unpack + 64-bit uint2 loads +
+// wave-shuffle header broadcast + zero-copy SlotMap/Host*Exps fallback!
+// =========================================================================
+__device__ __forceinline__ float moe_nvfp4_dot_row_f4(const uint8_t* __restrict__ b_row,
+                                                       const float* __restrict__ x_row,
+                                                       uint32_t K, uint32_t lane) {
+    const uint32_t nb64 = K >> 6u;
+    const auto* B2 = reinterpret_cast<const uint2*>(b_row);
+    const auto* X4 = reinterpret_cast<const float4*>(x_row);
+    const uint32_t sb   = lane & 3u;
+    const uint32_t grp0 = lane & ~3u;
+    float acc = 0.0f;
+    for (uint32_t blk = lane >> 2u; blk < nb64; blk += 8u) {
+        const uint32_t b = blk * 5u;
+        const uint2 h = (sb == 0u) ? B2[b] : make_uint2(0u, 0u);
+        const uint2 w = B2[b + 1u + sb];
+        const uint32_t ab = (blk << 4u) + (sb << 2u);
+        const float4 x0 = X4[ab + 0u], x1 = X4[ab + 1u], x2 = X4[ab + 2u], x3 = X4[ab + 3u];
+        const float d = __uint_as_float(si_shfl32_u32(h.x, static_cast<int>(grp0)));
+        const uint32_t sp = si_shfl32_u32(h.y, static_cast<int>(grp0));
+        const float sc = d * si_nvfp4_e4m3_pos_f32((sp >> (sb * 8u)) & 0xFFu);
+        acc = fmaf(si_nvfp4_dot8_f4_fast(x0, x1, w.x) + si_nvfp4_dot8_f4_fast(x2, x3, w.y), sc, acc);
+    }
+    return subwarp32_sum(acc);
+}
+
+__global__ void __launch_bounds__(128)
+k_moe_gate_up_act_nvfp4(const float* __restrict__ X,
+                        const int32_t* __restrict__ TopIds,
+                        const uint8_t* __restrict__ GateExps,
+                        const uint8_t* __restrict__ UpExps,
+                        float* __restrict__ Act,
+                        uint32_t M, uint32_t H, uint32_t FF, uint32_t top_k,
+                        std::size_t row_bytes, std::size_t exp_bytes, uint32_t gelu,
+                        const int32_t* __restrict__ SlotMap = nullptr,
+                        const uint8_t* __restrict__ HostGateExps = nullptr,
+                        const uint8_t* __restrict__ HostUpExps = nullptr) {
+    const uint32_t warp = threadIdx.x >> 5u;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t n = blockIdx.x * 4u + warp;
+    const uint32_t k = blockIdx.y;
+    const uint32_t m = blockIdx.z;
+    if (n >= FF || k >= top_k || m >= M) return;
+
+    const int32_t eid = TopIds[static_cast<std::size_t>(m) * top_k + k];
+    if (eid < 0) {
+        if (lane == 0u) Act[(static_cast<std::size_t>(m) * top_k + k) * FF + n] = 0.0f;
+        return;
+    }
+    const uint8_t* g_base = GateExps;
+    const uint8_t* u_base = UpExps;
+    int32_t slot = eid;
+    if (SlotMap != nullptr) {
+        slot = SlotMap[eid];
+        if (slot < 0) {
+            if (!HostGateExps || !HostUpExps) {
+                if (lane == 0u) Act[(static_cast<std::size_t>(m) * top_k + k) * FF + n] = 0.0f;
+                return;
+            }
+            g_base = HostGateExps;
+            u_base = HostUpExps;
+            slot = eid;
+        }
+    }
+    const uint8_t* g_row = g_base + static_cast<std::size_t>(slot) * exp_bytes + static_cast<std::size_t>(n) * row_bytes;
+    const uint8_t* u_row = u_base + static_cast<std::size_t>(slot) * exp_bytes + static_cast<std::size_t>(n) * row_bytes;
+    const float* x_row   = X + static_cast<std::size_t>(m) * H;
+
+    const uint32_t nb64 = H >> 6u;
+    const auto* Bg2 = reinterpret_cast<const uint2*>(g_row);
+    const auto* Bu2 = reinterpret_cast<const uint2*>(u_row);
+    const auto* X4  = reinterpret_cast<const float4*>(x_row);
+    const uint32_t sb   = lane & 3u;
+    const uint32_t grp0 = lane & ~3u;
+    float ag = 0.0f, au = 0.0f;
+    for (uint32_t blk = lane >> 2u; blk < nb64; blk += 8u) {
+        const uint32_t b = blk * 5u;
+        const uint2 hg = (sb == 0u) ? Bg2[b] : make_uint2(0u, 0u);
+        const uint2 hu = (sb == 0u) ? Bu2[b] : make_uint2(0u, 0u);
+        const uint2 wg = Bg2[b + 1u + sb];
+        const uint2 wu = Bu2[b + 1u + sb];
+        const uint32_t ab = (blk << 4u) + (sb << 2u);
+        const float4 x0 = X4[ab + 0u], x1 = X4[ab + 1u], x2 = X4[ab + 2u], x3 = X4[ab + 3u];
+        const float dg = __uint_as_float(si_shfl32_u32(hg.x, static_cast<int>(grp0)));
+        const uint32_t spg = si_shfl32_u32(hg.y, static_cast<int>(grp0));
+        const float scg = dg * si_nvfp4_e4m3_pos_f32((spg >> (sb * 8u)) & 0xFFu);
+        ag = fmaf(si_nvfp4_dot8_f4_fast(x0, x1, wg.x) + si_nvfp4_dot8_f4_fast(x2, x3, wg.y), scg, ag);
+        const float du = __uint_as_float(si_shfl32_u32(hu.x, static_cast<int>(grp0)));
+        const uint32_t spu = si_shfl32_u32(hu.y, static_cast<int>(grp0));
+        const float scu = du * si_nvfp4_e4m3_pos_f32((spu >> (sb * 8u)) & 0xFFu);
+        au = fmaf(si_nvfp4_dot8_f4_fast(x0, x1, wu.x) + si_nvfp4_dot8_f4_fast(x2, x3, wu.y), scu, au);
+    }
+    const float g = subwarp32_sum(ag);
+    const float u = subwarp32_sum(au);
+    if (lane == 0u) {
+        const float act_g = gelu
+            ? (0.5f * g * (1.0f + tanhf(0.7978845608f * (g + 0.044715f * g * g * g))))
+            : (g / (1.0f + expf(-g)));
+        Act[(static_cast<std::size_t>(m) * top_k + k) * FF + n] = act_g * u;
+    }
+}
+
+__global__ void __launch_bounds__(128)
+k_moe_single_proj_nvfp4(const float* __restrict__ X,
+                        const int32_t* __restrict__ TopIds,
+                        const uint8_t* __restrict__ Exps,
+                        float* __restrict__ OutBuf,
+                        const float* __restrict__ GateIn,
+                        uint32_t M, uint32_t H, uint32_t FF, uint32_t top_k,
+                        std::size_t row_bytes, std::size_t exp_bytes,
+                        uint32_t fuse_act, uint32_t gelu) {
+    const uint32_t warp = threadIdx.x >> 5u;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t n = blockIdx.x * 4u + warp;
+    const uint32_t k = blockIdx.y;
+    const uint32_t m = blockIdx.z;
+    if (n >= FF || k >= top_k || m >= M) return;
+
+    const std::size_t out_idx = (static_cast<std::size_t>(m) * top_k + k) * FF + n;
+    const int32_t eid = TopIds[static_cast<std::size_t>(m) * top_k + k];
+    if (eid < 0) {
+        if (lane == 0u) OutBuf[out_idx] = 0.0f;
+        return;
+    }
+    const uint8_t* row = Exps + static_cast<std::size_t>(eid) * exp_bytes + static_cast<std::size_t>(n) * row_bytes;
+    const float v = moe_nvfp4_dot_row_f4(row, X + static_cast<std::size_t>(m) * H, H, lane);
+    if (lane == 0u) {
+        if (fuse_act) {
+            const float g = GateIn[out_idx];
+            const float act_g = gelu
+                ? (0.5f * g * (1.0f + tanhf(0.7978845608f * (g + 0.044715f * g * g * g))))
+                : (g / (1.0f + expf(-g)));
+            OutBuf[out_idx] = act_g * v;
+        } else {
+            OutBuf[out_idx] = v;
+        }
+    }
+}
+
+__global__ void __launch_bounds__(128)
+k_moe_up_relu_sqr_nvfp4(const float* __restrict__ X,
+                        const int32_t* __restrict__ TopIds,
+                        const uint8_t* __restrict__ UpExps,
+                        float* __restrict__ Act,
+                        uint32_t M, uint32_t H, uint32_t FF, uint32_t top_k,
+                        std::size_t row_bytes, std::size_t exp_bytes, float cap,
+                        const int32_t* __restrict__ SlotMap = nullptr,
+                        const uint8_t* __restrict__ HostUpExps = nullptr) {
+    const uint32_t warp = threadIdx.x >> 5u;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t n = blockIdx.x * 4u + warp;
+    const uint32_t k = blockIdx.y;
+    const uint32_t m = blockIdx.z;
+    if (n >= FF || k >= top_k || m >= M) return;
+
+    const std::size_t out_idx = (static_cast<std::size_t>(m) * top_k + k) * FF + n;
+    const int32_t eid = TopIds[static_cast<std::size_t>(m) * top_k + k];
+    if (eid < 0) {
+        if (lane == 0u) Act[out_idx] = 0.0f;
+        return;
+    }
+    const uint8_t* base = UpExps;
+    int32_t slot = eid;
+    if (SlotMap != nullptr) {
+        slot = SlotMap[eid];
+        if (slot < 0) {
+            if (!HostUpExps) { if (lane == 0u) Act[out_idx] = 0.0f; return; }
+            base = HostUpExps;
+            slot = eid;
+        }
+    }
+    const uint8_t* row = base + static_cast<std::size_t>(slot) * exp_bytes + static_cast<std::size_t>(n) * row_bytes;
+    const float v = moe_nvfp4_dot_row_f4(row, X + static_cast<std::size_t>(m) * H, H, lane);
+    if (lane == 0u) {
+        const float r = (v > 0.0f) ? ((cap > 0.0f) ? (cap * tanhf(v / cap)) : v) : 0.0f;
+        Act[out_idx] = r * r;
+    }
+}
+
+__global__ void __launch_bounds__(128)
+k_moe_down_reduce_nvfp4(const float* __restrict__ Act,
+                        const int32_t* __restrict__ TopIds,
+                        const float* __restrict__ TopWeights,
+                        const uint8_t* __restrict__ DownExps,
+                        float* __restrict__ Out,
+                        uint32_t M, uint32_t H, uint32_t FF, uint32_t top_k,
+                        std::size_t row_bytes, std::size_t exp_bytes,
+                        const int32_t* __restrict__ SlotMap = nullptr,
+                        const uint8_t* __restrict__ HostDownExps = nullptr) {
+    const uint32_t warp = threadIdx.x >> 5u;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t n = blockIdx.x * 4u + warp;
+    const uint32_t m = blockIdx.y;
+    if (n >= H || m >= M) return;
+
+    float total = 0.0f;
+    for (uint32_t k = 0u; k < top_k; ++k) {
+        const int32_t eid = TopIds[static_cast<std::size_t>(m) * top_k + k];
+        if (eid < 0) continue;
+        const uint8_t* base = DownExps;
+        int32_t slot = eid;
+        if (SlotMap != nullptr) {
+            slot = SlotMap[eid];
+            if (slot < 0) {
+                if (!HostDownExps) continue;
+                base = HostDownExps;
+                slot = eid;
+            }
+        }
+        const float ew = TopWeights[static_cast<std::size_t>(m) * top_k + k];
+        const uint8_t* d_row = base + static_cast<std::size_t>(slot) * exp_bytes + static_cast<std::size_t>(n) * row_bytes;
+        const float* act_mk = Act + (static_cast<std::size_t>(m) * top_k + k) * FF;
+        const float dot = moe_nvfp4_dot_row_f4(d_row, act_mk, FF, lane);
+        total = fmaf(ew, dot, total);
+    }
+    if (lane == 0u) Out[static_cast<std::size_t>(m) * H + n] = total;
+}
+
+__global__ void __launch_bounds__(128)
+k_moe_grouped_gate_up_act_nvfp4(const float* __restrict__ X,
+                                const uint32_t* __restrict__ ExpOff,
+                                const int32_t* __restrict__ SortedPair,
+                                const uint8_t* __restrict__ GateExps,
+                                const uint8_t* __restrict__ UpExps,
+                                float* __restrict__ Act,
+                                uint32_t H, uint32_t FF, uint32_t top_k,
+                                std::size_t row_bytes, std::size_t exp_bytes, uint32_t gelu,
+                                const int32_t* __restrict__ SlotMap = nullptr,
+                                const int32_t* __restrict__ ActiveExps = nullptr,
+                                const uint8_t* __restrict__ HostGateExps = nullptr,
+                                const uint8_t* __restrict__ HostUpExps = nullptr) {
+    const uint32_t e = ActiveExps ? static_cast<uint32_t>(ActiveExps[blockIdx.y]) : blockIdx.y;
+    const uint32_t beg = ExpOff[e];
+    const uint32_t end = ExpOff[e + 1u];
+    if (beg >= end) return;
+
+    const uint32_t warp = threadIdx.x >> 5u;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t n = blockIdx.x * 4u + warp;
+    if (n >= FF) return;
+
+    const uint8_t* g_base = GateExps;
+    const uint8_t* u_base = UpExps;
+    int32_t slot = static_cast<int32_t>(e);
+    if (SlotMap != nullptr) {
+        slot = SlotMap[e];
+        if (slot < 0) {
+            if (!HostGateExps || !HostUpExps) return;
+            g_base = HostGateExps;
+            u_base = HostUpExps;
+            slot = static_cast<int32_t>(e);
+        }
+    }
+    const auto* Bg2 = reinterpret_cast<const uint2*>(g_base + static_cast<std::size_t>(slot) * exp_bytes + static_cast<std::size_t>(n) * row_bytes);
+    const auto* Bu2 = reinterpret_cast<const uint2*>(u_base + static_cast<std::size_t>(slot) * exp_bytes + static_cast<std::size_t>(n) * row_bytes);
+    const uint32_t nb64 = H >> 6u;
+    const uint32_t sb   = lane & 3u;
+    const uint32_t grp0 = lane & ~3u;
+
+    // Process 4 tokens per pass -> 4x weight reuse per expert!
+    for (uint32_t p = beg; p < end; p += 4u) {
+        const uint32_t cnt = (end - p < 4u) ? (end - p) : 4u;
+        int32_t pairs[4];
+        const float4* Xp[4];
+        for (uint32_t i = 0u; i < cnt; ++i) {
+            pairs[i] = SortedPair[p + i];
+            const uint32_t tok = static_cast<uint32_t>(pairs[i]) / top_k;
+            Xp[i] = reinterpret_cast<const float4*>(X + static_cast<std::size_t>(tok) * H);
+        }
+        float ag0 = 0.0f, ag1 = 0.0f, ag2 = 0.0f, ag3 = 0.0f;
+        float au0 = 0.0f, au1 = 0.0f, au2 = 0.0f, au3 = 0.0f;
+        for (uint32_t blk = lane >> 2u; blk < nb64; blk += 8u) {
+            const uint32_t b = blk * 5u;
+            const uint2 hg = (sb == 0u) ? Bg2[b] : make_uint2(0u, 0u);
+            const uint2 hu = (sb == 0u) ? Bu2[b] : make_uint2(0u, 0u);
+            const uint2 wg = Bg2[b + 1u + sb];
+            const uint2 wu = Bu2[b + 1u + sb];
+            const float dg = __uint_as_float(si_shfl32_u32(hg.x, static_cast<int>(grp0)));
+            const uint32_t spg = si_shfl32_u32(hg.y, static_cast<int>(grp0));
+            const float scg = dg * si_nvfp4_e4m3_pos_f32((spg >> (sb * 8u)) & 0xFFu);
+            const float du = __uint_as_float(si_shfl32_u32(hu.x, static_cast<int>(grp0)));
+            const uint32_t spu = si_shfl32_u32(hu.y, static_cast<int>(grp0));
+            const float scu = du * si_nvfp4_e4m3_pos_f32((spu >> (sb * 8u)) & 0xFFu);
+            const uint32_t ab = (blk << 4u) + (sb << 2u);
+            {
+                const float4 x0 = Xp[0][ab], x1 = Xp[0][ab+1u], x2 = Xp[0][ab+2u], x3 = Xp[0][ab+3u];
+                ag0 = fmaf(si_nvfp4_dot8_f4_fast(x0, x1, wg.x) + si_nvfp4_dot8_f4_fast(x2, x3, wg.y), scg, ag0);
+                au0 = fmaf(si_nvfp4_dot8_f4_fast(x0, x1, wu.x) + si_nvfp4_dot8_f4_fast(x2, x3, wu.y), scu, au0);
+            }
+            if (cnt > 1u) {
+                const float4 x0 = Xp[1][ab], x1 = Xp[1][ab+1u], x2 = Xp[1][ab+2u], x3 = Xp[1][ab+3u];
+                ag1 = fmaf(si_nvfp4_dot8_f4_fast(x0, x1, wg.x) + si_nvfp4_dot8_f4_fast(x2, x3, wg.y), scg, ag1);
+                au1 = fmaf(si_nvfp4_dot8_f4_fast(x0, x1, wu.x) + si_nvfp4_dot8_f4_fast(x2, x3, wu.y), scu, au1);
+            }
+            if (cnt > 2u) {
+                const float4 x0 = Xp[2][ab], x1 = Xp[2][ab+1u], x2 = Xp[2][ab+2u], x3 = Xp[2][ab+3u];
+                ag2 = fmaf(si_nvfp4_dot8_f4_fast(x0, x1, wg.x) + si_nvfp4_dot8_f4_fast(x2, x3, wg.y), scg, ag2);
+                au2 = fmaf(si_nvfp4_dot8_f4_fast(x0, x1, wu.x) + si_nvfp4_dot8_f4_fast(x2, x3, wu.y), scu, au2);
+            }
+            if (cnt > 3u) {
+                const float4 x0 = Xp[3][ab], x1 = Xp[3][ab+1u], x2 = Xp[3][ab+2u], x3 = Xp[3][ab+3u];
+                ag3 = fmaf(si_nvfp4_dot8_f4_fast(x0, x1, wg.x) + si_nvfp4_dot8_f4_fast(x2, x3, wg.y), scg, ag3);
+                au3 = fmaf(si_nvfp4_dot8_f4_fast(x0, x1, wu.x) + si_nvfp4_dot8_f4_fast(x2, x3, wu.y), scu, au3);
+            }
+        }
+        const float gs[4] = { subwarp32_sum(ag0), cnt > 1u ? subwarp32_sum(ag1) : 0.0f,
+                              cnt > 2u ? subwarp32_sum(ag2) : 0.0f, cnt > 3u ? subwarp32_sum(ag3) : 0.0f };
+        const float us[4] = { subwarp32_sum(au0), cnt > 1u ? subwarp32_sum(au1) : 0.0f,
+                              cnt > 2u ? subwarp32_sum(au2) : 0.0f, cnt > 3u ? subwarp32_sum(au3) : 0.0f };
+        if (lane == 0u) {
+            for (uint32_t i = 0u; i < cnt; ++i) {
+                const float g = gs[i];
+                const float act_g = gelu
+                    ? (0.5f * g * (1.0f + tanhf(0.7978845608f * (g + 0.044715f * g * g * g))))
+                    : (g / (1.0f + expf(-g)));
+                Act[static_cast<std::size_t>(pairs[i]) * FF + n] = act_g * us[i];
+            }
+        }
+    }
+}
+
+__global__ void __launch_bounds__(128)
+k_moe_grouped_down_scatter_nvfp4(const float* __restrict__ Act,
+                                 const uint32_t* __restrict__ ExpOff,
+                                 const int32_t* __restrict__ SortedPair,
+                                 const float* __restrict__ TopWeights,
+                                 const uint8_t* __restrict__ DownExps,
+                                 float* __restrict__ Out,
+                                 uint32_t H, uint32_t FF, uint32_t top_k,
+                                 std::size_t row_bytes, std::size_t exp_bytes,
+                                 const int32_t* __restrict__ SlotMap = nullptr,
+                                 const int32_t* __restrict__ ActiveExps = nullptr,
+                                 const uint8_t* __restrict__ HostDownExps = nullptr) {
+    const uint32_t e = ActiveExps ? static_cast<uint32_t>(ActiveExps[blockIdx.y]) : blockIdx.y;
+    const uint32_t beg = ExpOff[e];
+    const uint32_t end = ExpOff[e + 1u];
+    if (beg >= end) return;
+
+    const uint32_t warp = threadIdx.x >> 5u;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t n = blockIdx.x * 4u + warp;
+    if (n >= H) return;
+
+    const uint8_t* d_base = DownExps;
+    int32_t slot = static_cast<int32_t>(e);
+    if (SlotMap != nullptr) {
+        slot = SlotMap[e];
+        if (slot < 0) {
+            if (!HostDownExps) return;
+            d_base = HostDownExps;
+            slot = static_cast<int32_t>(e);
+        }
+    }
+    const auto* Bd2 = reinterpret_cast<const uint2*>(d_base + static_cast<std::size_t>(slot) * exp_bytes + static_cast<std::size_t>(n) * row_bytes);
+    const uint32_t nb64 = FF >> 6u;
+    const uint32_t sb   = lane & 3u;
+    const uint32_t grp0 = lane & ~3u;
+
+    for (uint32_t p = beg; p < end; p += 4u) {
+        const uint32_t cnt = (end - p < 4u) ? (end - p) : 4u;
+        int32_t pairs[4];
+        const float4* Ap[4];
+        for (uint32_t i = 0u; i < cnt; ++i) {
+            pairs[i] = SortedPair[p + i];
+            Ap[i] = reinterpret_cast<const float4*>(Act + static_cast<std::size_t>(pairs[i]) * FF);
+        }
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        for (uint32_t blk = lane >> 2u; blk < nb64; blk += 8u) {
+            const uint32_t b = blk * 5u;
+            const uint2 hd = (sb == 0u) ? Bd2[b] : make_uint2(0u, 0u);
+            const uint2 wd = Bd2[b + 1u + sb];
+            const float dd = __uint_as_float(si_shfl32_u32(hd.x, static_cast<int>(grp0)));
+            const uint32_t spd = si_shfl32_u32(hd.y, static_cast<int>(grp0));
+            const float scd = dd * si_nvfp4_e4m3_pos_f32((spd >> (sb * 8u)) & 0xFFu);
+            const uint32_t ab = (blk << 4u) + (sb << 2u);
+            {
+                const float4 x0 = Ap[0][ab], x1 = Ap[0][ab+1u], x2 = Ap[0][ab+2u], x3 = Ap[0][ab+3u];
+                a0 = fmaf(si_nvfp4_dot8_f4_fast(x0, x1, wd.x) + si_nvfp4_dot8_f4_fast(x2, x3, wd.y), scd, a0);
+            }
+            if (cnt > 1u) {
+                const float4 x0 = Ap[1][ab], x1 = Ap[1][ab+1u], x2 = Ap[1][ab+2u], x3 = Ap[1][ab+3u];
+                a1 = fmaf(si_nvfp4_dot8_f4_fast(x0, x1, wd.x) + si_nvfp4_dot8_f4_fast(x2, x3, wd.y), scd, a1);
+            }
+            if (cnt > 2u) {
+                const float4 x0 = Ap[2][ab], x1 = Ap[2][ab+1u], x2 = Ap[2][ab+2u], x3 = Ap[2][ab+3u];
+                a2 = fmaf(si_nvfp4_dot8_f4_fast(x0, x1, wd.x) + si_nvfp4_dot8_f4_fast(x2, x3, wd.y), scd, a2);
+            }
+            if (cnt > 3u) {
+                const float4 x0 = Ap[3][ab], x1 = Ap[3][ab+1u], x2 = Ap[3][ab+2u], x3 = Ap[3][ab+3u];
+                a3 = fmaf(si_nvfp4_dot8_f4_fast(x0, x1, wd.x) + si_nvfp4_dot8_f4_fast(x2, x3, wd.y), scd, a3);
+            }
+        }
+        const float ds[4] = { subwarp32_sum(a0), cnt > 1u ? subwarp32_sum(a1) : 0.0f,
+                              cnt > 2u ? subwarp32_sum(a2) : 0.0f, cnt > 3u ? subwarp32_sum(a3) : 0.0f };
+        if (lane == 0u) {
+            for (uint32_t i = 0u; i < cnt; ++i) {
+                const uint32_t tok = static_cast<uint32_t>(pairs[i]) / top_k;
+                const float ew = TopWeights[pairs[i]];
+                atomicAdd(&Out[static_cast<std::size_t>(tok) * H + n], ew * ds[i]);
+            }
+        }
+    }
+}
+
 template <typename StreamT>
 inline bool launch_moe_gate_up_act(DType dt, StreamT stream,
                                    const float* X, const RadGgmlQ8_1* XQ8,
                                    const int32_t* TopIds,
                                    const uint8_t* GateExps, const uint8_t* UpExps,
                                    float* Act, uint32_t M, uint32_t H, uint32_t FF, uint32_t top_k,
-                                   bool gelu) {
+                                   bool gelu,
+                                   const int32_t* SlotMap = nullptr,
+                                   const uint8_t* HostGateExps = nullptr,
+                                   const uint8_t* HostUpExps = nullptr) {
     const std::size_t rb = dtype_nbytes(dt, H);
     const std::size_t eb = static_cast<std::size_t>(FF) * rb;
     const dim3 grd((FF + 3u) / 4u, top_k, M);
     const uint32_t g_flag = gelu ? 1u : 0u;
+
+    if (dt == DType::NVFP4 && (H & 63u) == 0u) {
+        k_moe_gate_up_act_nvfp4<<<grd, 128u, 0, stream>>>(
+            X, TopIds, GateExps, UpExps, Act, M, H, FF, top_k, rb, eb, g_flag, SlotMap, HostGateExps, HostUpExps);
+        return true;
+    }
 
     const int rad_ty = dtype_to_rad_ggml(dt);
     if (rad_ty < 0) {
@@ -5612,6 +6028,12 @@ inline bool launch_moe_single_proj(DType dt, StreamT stream,
     const uint32_t fa = fuse_act ? 1u : 0u;
     const uint32_t gf = gelu ? 1u : 0u;
 
+    if (dt == DType::NVFP4 && (H & 63u) == 0u) {
+        k_moe_single_proj_nvfp4<<<grd, 128u, 0, stream>>>(
+            X, TopIds, Exps, OutBuf, GateIn, M, H, FF, top_k, rb, eb, fa, gf);
+        return true;
+    }
+
     const int rad_ty = dtype_to_rad_ggml(dt);
     if (rad_ty < 0) {
         uint32_t code = 0xFFFFFFFFu;
@@ -5666,6 +6088,11 @@ inline bool launch_moe_up_relu_sqr(DType dt, StreamT stream,
     const std::size_t rb = dtype_nbytes(dt, H);
     const std::size_t eb = static_cast<std::size_t>(FF) * rb;
     const dim3 grd((FF + 3u) / 4u, top_k, M);
+    if (dt == DType::NVFP4 && (H & 63u) == 0u) {
+        k_moe_up_relu_sqr_nvfp4<<<grd, 128u, 0, stream>>>(
+            X, TopIds, UpExps, Act, M, H, FF, top_k, rb, eb, cap, SlotMap, HostUpExps);
+        return true;
+    }
     if (dt == DType::MXFP4 && (H & 31u) == 0u) {
 #if defined(__HIPCC__)
         if (H <= 4096u) {
@@ -5715,6 +6142,12 @@ inline bool launch_moe_down_reduce(DType dt, StreamT stream,
     const std::size_t rb = dtype_nbytes(dt, FF);
     const std::size_t eb = static_cast<std::size_t>(H) * rb;
     const dim3 grd((H + 3u) / 4u, M, 1u);
+
+    if (dt == DType::NVFP4 && (FF & 63u) == 0u) {
+        k_moe_down_reduce_nvfp4<<<grd, 128u, 0, stream>>>(
+            Act, TopIds, TopWeights, DownExps, Out, M, H, FF, top_k, rb, eb, SlotMap, HostDownExps);
+        return true;
+    }
 
     if (dt == DType::MXFP4 && (FF & 31u) == 0u) {
 #if defined(__HIPCC__)
@@ -8537,7 +8970,7 @@ k_moe_grouped_down_mxfp4_split_rdna3(const uint16_t* __restrict__ ActHalf,
 }
 
 inline bool moe_dtype_supports_grouped(DType dt) noexcept {
-    if (dt == DType::MXFP4) return true;
+    if (dt == DType::MXFP4 || dt == DType::NVFP4) return true;
     const int rad_ty = dtype_to_rad_ggml(dt);
     return (rad_ty >= RAD_GG_Q4_0 && rad_ty <= RAD_GG_IQ4_XS) || (rad_ty == RAD_GG_IQ3_XXS);
 }

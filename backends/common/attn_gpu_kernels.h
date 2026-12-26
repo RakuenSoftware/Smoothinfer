@@ -1575,11 +1575,13 @@ k_qk_norm_rope_kv_store(float* __restrict__ Q,
     const uint32_t base_pos = d_pos ? *d_pos : pos_offset;
     const uint32_t dst_pos  = base_pos + tok;
 
+    const bool weightless = (flags & 16u) != 0u;
+    const bool skip_rope  = (flags & 32u) != 0u;
+    const bool do_v_norm  = (flags & 64u) != 0u;
+
     if (hh < n_q_heads) {
         // Q head: optional RMSNorm + RoPE in-place
         float* ptr = Q + (static_cast<std::size_t>(tok) * n_q_heads + hh) * head_dim;
-        const bool weightless = (flags & 16u) != 0u;
-        const bool skip_rope  = (flags & 32u) != 0u;
         const bool do_norm = weightless || ((flags & 4u) != 0u && QW != nullptr);
         const bool add_one = (flags & 2u) != 0u;
         const bool neox    = (flags & 1u) != 0u;
@@ -1599,13 +1601,13 @@ k_qk_norm_rope_kv_store(float* __restrict__ Q,
             }
             const float inv_rms = rsqrtf(s_red[0] / static_cast<float>(head_dim) + eps);
             for (uint32_t d = tid; d < head_dim; d += 64u) {
-                const float w = QW ? (add_one ? (1.0f + QW[d]) : QW[d]) : 1.0f;
+                const float w = weightless ? 1.0f : (add_one ? (1.0f + QW[d]) : QW[d]);
                 s_head[d] = s_head[d] * inv_rms * w;
             }
         }
         __syncthreads();
 
-        if (skip_rope || theta <= 0.0f) {
+        if (theta <= 0.0f || skip_rope) {
             if (do_norm) {
                 for (uint32_t d = tid; d < head_dim; d += 64u) ptr[d] = s_head[d];
             }
@@ -1642,8 +1644,6 @@ k_qk_norm_rope_kv_store(float* __restrict__ Q,
 
     if (!is_v) {
         // K head: optional RMSNorm + RoPE into s_head (zero write-back to K_src!)
-        const bool weightless = (flags & 16u) != 0u;
-        const bool skip_rope  = (flags & 32u) != 0u;
         const bool do_norm = weightless || ((flags & 8u) != 0u && KW != nullptr);
         const bool add_one = (flags & 2u) != 0u;
         const bool neox    = (flags & 1u) != 0u;
@@ -1663,13 +1663,13 @@ k_qk_norm_rope_kv_store(float* __restrict__ Q,
             }
             const float inv_rms = rsqrtf(s_red[0] / static_cast<float>(head_dim) + eps);
             for (uint32_t d = tid; d < head_dim; d += 64u) {
-                const float w = KW ? (add_one ? (1.0f + KW[d]) : KW[d]) : 1.0f;
+                const float w = weightless ? 1.0f : (add_one ? (1.0f + KW[d]) : KW[d]);
                 s_head[d] = s_head[d] * inv_rms * w;
             }
         }
         __syncthreads();
 
-        if (!skip_rope && theta > 0.0f) {
+        if (theta > 0.0f && !skip_rope) {
             const uint32_t rot = (rope_dim > 0u && rope_dim <= head_dim) ? rope_dim : head_dim;
             const uint32_t half_d = rot >> 1u;
             const float pos = static_cast<float>(dst_pos);
@@ -1691,7 +1691,22 @@ k_qk_norm_rope_kv_store(float* __restrict__ Q,
             __syncthreads();
         }
     } else {
-        for (uint32_t d = tid; d < head_dim; d += 64u) s_head[d] = src[d];
+        float partial = 0.0f;
+        for (uint32_t d = tid; d < head_dim; d += 64u) {
+            const float v = src[d];
+            s_head[d] = v;
+            partial = fmaf(v, v, partial);
+        }
+        if (do_v_norm) {
+            s_red[tid] = partial;
+            __syncthreads();
+            for (uint32_t st = 32u; st > 0; st >>= 1) {
+                if (tid < st) s_red[tid] += s_red[tid + st];
+                __syncthreads();
+            }
+            const float inv_rms = rsqrtf(s_red[0] / static_cast<float>(head_dim) + eps);
+            for (uint32_t d = tid; d < head_dim; d += 64u) s_head[d] *= inv_rms;
+        }
         __syncthreads();
     }
 
@@ -2748,30 +2763,40 @@ k_attention_prefill_wmma(const float* __restrict__ Q, const uint32_t* __restrict
                         static_cast<float>(static_cast<int8_t>((pk >> 16u) & 0xFFu)) * sc,
                         static_cast<float>(static_cast<int8_t>((pk >> 24u) & 0xFFu)) * sc);
                 }
-            } else if (kv_dtype == 5u) {
+            } }
+            if ((KV_DT_SPEC == 5u) || (KV_DT_SPEC == 255u && kv_dtype == 5u)) {
+                using v2hf = __fp16 __attribute__((ext_vector_type(2)));
                 constexpr uint32_t kWordsPerRow = HD >> 3u;
                 constexpr uint32_t kScW = (((HD + 15u) >> 4u) + 3u) >> 2u;
-                const uint32_t total_w = tile_n * kWordsPerRow;
-                for (uint32_t idx = tid; idx < total_w; idx += 128u) {
-                    const uint32_t kt = idx / kWordsPerRow;
-                    const uint32_t w  = idx % kWordsPerRow;
+                constexpr uint32_t kRowsPerStep = 128u / kWordsPerRow; // 8 for HD=128, 16 for HD=64
+                const uint32_t w   = tid & (kWordsPerRow - 1u);
+                const uint32_t r0  = tid / kWordsPerRow;
+                const int grp0     = static_cast<int>(lane & ~(kWordsPerRow - 1u));
+                const uint32_t blk = w >> 1u;
+                for (uint32_t kt = r0; kt < tile_n; kt += kRowsPerStep) {
                     const uint32_t kv_base_w = ((t0 + kt) * n_kv_heads + kv_h) * h_words;
-                    const float head_sc = __uint_as_float(K[kv_base_w]);
-                    const uint32_t blk  = w >> 1u;
-                    const uint32_t fp8  = (K[kv_base_w + 1u + (blk >> 2u)] >> ((blk & 3u) * 8u)) & 0xFFu;
-                    const float eff_sc  = head_sc * kv_fp8_e4m3_pos_to_f32(fp8);
-                    const uint32_t pk   = K[kv_base_w + 1u + kScW + w];
-                    const uint32_t d0   = w << 3u;
-                    *reinterpret_cast<uint32_t*>(&s_kv.k[kt][d0 + 0u]) = pack_f16_pair(
-                        kv_fp4_e2m1_to_f32(pk & 0x0Fu) * eff_sc, kv_fp4_e2m1_to_f32((pk >> 4u) & 0x0Fu) * eff_sc);
-                    *reinterpret_cast<uint32_t*>(&s_kv.k[kt][d0 + 2u]) = pack_f16_pair(
-                        kv_fp4_e2m1_to_f32((pk >> 8u) & 0x0Fu) * eff_sc, kv_fp4_e2m1_to_f32((pk >> 12u) & 0x0Fu) * eff_sc);
-                    *reinterpret_cast<uint32_t*>(&s_kv.k[kt][d0 + 4u]) = pack_f16_pair(
-                        kv_fp4_e2m1_to_f32((pk >> 16u) & 0x0Fu) * eff_sc, kv_fp4_e2m1_to_f32((pk >> 20u) & 0x0Fu) * eff_sc);
-                    *reinterpret_cast<uint32_t*>(&s_kv.k[kt][d0 + 6u]) = pack_f16_pair(
-                        kv_fp4_e2m1_to_f32((pk >> 24u) & 0x0Fu) * eff_sc, kv_fp4_e2m1_to_f32((pk >> 28u) & 0x0Fu) * eff_sc);
+                    const uint32_t hdr_w = (w <= kScW) ? K[kv_base_w + w] : 0u;
+                    const uint32_t pk    = K[kv_base_w + 1u + kScW + w];
+                    const float head_sc  = __uint_as_float(static_cast<uint32_t>(__shfl(static_cast<int>(hdr_w), grp0, 32)));
+                    const uint32_t sc_w  = static_cast<uint32_t>(__shfl(static_cast<int>(hdr_w), grp0 + 1 + static_cast<int>(blk >> 2u), 32));
+                    const uint32_t fp8   = (sc_w >> ((blk & 3u) * 8u)) & 0xFFu;
+                    const __fp16 es = static_cast<__fp16>(head_sc * kv_fp8_e4m3_pos_to_f32(fp8));
+                    const v2hf hsc = {es, es};
+                    const uint32_t h_even = __builtin_amdgcn_perm(0x46444240u, 0x3E3C3800u, pk & 0x07070707u)
+                                          | ((pk & 0x08080808u) << 4u);
+                    const uint32_t h_odd  = __builtin_amdgcn_perm(0x46444240u, 0x3E3C3800u, (pk >> 4u) & 0x07070707u)
+                                          | (pk & 0x80808080u);
+                    auto mul_u = [&](uint32_t sel) -> uint32_t {
+                        union { uint32_t u; v2hf h; } c;
+                        c.u = __builtin_amdgcn_perm(h_odd, h_even, sel);
+                        c.h = c.h * hsc;
+                        return c.u;
+                    };
+                    const uint32_t d0 = w << 3u;
+                    *reinterpret_cast<uint4*>(&s_kv.k[kt][d0]) = make_uint4(
+                        mul_u(0x040C000Cu), mul_u(0x050C010Cu), mul_u(0x060C020Cu), mul_u(0x070C030Cu));
                 }
-            } }
+            }
             if (tile_n < 32u) {
                 constexpr uint32_t kU2PerRow = HD >> 2u;
                 const uint32_t pad_u2 = (32u - tile_n) * kU2PerRow;
@@ -2829,26 +2854,43 @@ k_attention_prefill_wmma(const float* __restrict__ Q, const uint32_t* __restrict
                     s_kv.vt[d0 + 2u][kt] = static_cast<__fp16>(static_cast<float>(static_cast<int8_t>((pk >> 16u) & 0xFFu)) * sc);
                     s_kv.vt[d0 + 3u][kt] = static_cast<__fp16>(static_cast<float>(static_cast<int8_t>((pk >> 24u) & 0xFFu)) * sc);
                 }
-            } else if (kv_dtype == 5u) {
+            } }
+            if ((KV_DT_SPEC == 5u) || (KV_DT_SPEC == 255u && kv_dtype == 5u)) {
+                using v2hf = __fp16 __attribute__((ext_vector_type(2)));
                 constexpr uint32_t kWordsPerRow = HD >> 3u;
                 constexpr uint32_t kScW = (((HD + 15u) >> 4u) + 3u) >> 2u;
-                const uint32_t total_w = tile_n * kWordsPerRow;
-                for (uint32_t idx = tid; idx < total_w; idx += 128u) {
-                    const uint32_t kt = idx / kWordsPerRow;
-                    const uint32_t w  = idx % kWordsPerRow;
+                constexpr uint32_t kRowsPerStep = 128u / kWordsPerRow;
+                const uint32_t w   = tid & (kWordsPerRow - 1u);
+                const uint32_t r0  = tid / kWordsPerRow;
+                const int grp0     = static_cast<int>(lane & ~(kWordsPerRow - 1u));
+                const uint32_t blk = w >> 1u;
+                for (uint32_t kt = r0; kt < tile_n; kt += kRowsPerStep) {
                     const uint32_t kv_base_w = ((t0 + kt) * n_kv_heads + kv_h) * h_words;
-                    const float head_sc = __uint_as_float(V[kv_base_w]);
-                    const uint32_t blk  = w >> 1u;
-                    const uint32_t fp8  = (V[kv_base_w + 1u + (blk >> 2u)] >> ((blk & 3u) * 8u)) & 0xFFu;
-                    const float eff_sc  = head_sc * kv_fp8_e4m3_pos_to_f32(fp8);
-                    const uint32_t pk   = V[kv_base_w + 1u + kScW + w];
-                    const uint32_t d0   = w << 3u;
-                    #pragma unroll
-                    for (uint32_t j = 0u; j < 8u; ++j) {
-                        s_kv.vt[d0 + j][kt] = static_cast<__fp16>(kv_fp4_e2m1_to_f32((pk >> (j * 4u)) & 0x0Fu) * eff_sc);
-                    }
+                    const uint32_t hdr_w = (w <= kScW) ? V[kv_base_w + w] : 0u;
+                    const uint32_t pk    = V[kv_base_w + 1u + kScW + w];
+                    const float head_sc  = __uint_as_float(static_cast<uint32_t>(__shfl(static_cast<int>(hdr_w), grp0, 32)));
+                    const uint32_t sc_w  = static_cast<uint32_t>(__shfl(static_cast<int>(hdr_w), grp0 + 1 + static_cast<int>(blk >> 2u), 32));
+                    const uint32_t fp8   = (sc_w >> ((blk & 3u) * 8u)) & 0xFFu;
+                    const __fp16 es = static_cast<__fp16>(head_sc * kv_fp8_e4m3_pos_to_f32(fp8));
+                    const v2hf hsc = {es, es};
+                    const uint32_t h_even = __builtin_amdgcn_perm(0x46444240u, 0x3E3C3800u, pk & 0x07070707u)
+                                          | ((pk & 0x08080808u) << 4u);
+                    const uint32_t h_odd  = __builtin_amdgcn_perm(0x46444240u, 0x3E3C3800u, (pk >> 4u) & 0x07070707u)
+                                          | (pk & 0x80808080u);
+                    const uint32_t d0 = w << 3u;
+                    auto store_p = [&](uint32_t off, uint32_t sel) {
+                        union { uint32_t u; v2hf h; } c;
+                        c.u = __builtin_amdgcn_perm(h_odd, h_even, sel);
+                        c.h = c.h * hsc;
+                        s_kv.vt[d0 + off + 0u][kt] = c.h[0];
+                        s_kv.vt[d0 + off + 1u][kt] = c.h[1];
+                    };
+                    store_p(0u, 0x040C000Cu);
+                    store_p(2u, 0x050C010Cu);
+                    store_p(4u, 0x060C020Cu);
+                    store_p(6u, 0x070C030Cu);
                 }
-            } }
+            }
             if (tile_n < 32u) {
                 const uint32_t pad_e = (32u - tile_n) * HD;
                 for (uint32_t idx = tid; idx < pad_e; idx += 128u) {

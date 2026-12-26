@@ -104,6 +104,7 @@ void parse_hf_config_json(const JsonValue& root, ModelConfig& cfg) {
         if (m == "qwen3_moe") cfg.arch = "qwen3moe";
         else if (m == "qwen3") cfg.arch = "qwen3";
         else if (m == "qwen2") cfg.arch = "qwen2";
+        else if (m == "gemma4_text" || m == "gemma4") cfg.arch = "gemma4";
         else if (m == "gemma3_text" || m == "gemma3") cfg.arch = "gemma3";
         else if (m == "gemma2") cfg.arch = "gemma2";
         else if (m == "gemma") cfg.arch = "gemma";
@@ -164,7 +165,37 @@ void parse_hf_config_json(const JsonValue& root, ModelConfig& cfg) {
     read_u32("num_local_experts", cfg.num_experts);
     read_u32("n_routed_experts", cfg.num_experts);
     read_u32("num_experts_per_tok", cfg.num_experts_per_tok);
+    read_u32("top_k_experts", cfg.num_experts_per_tok);
     read_u32("moe_intermediate_size", cfg.moe_intermediate_size);
+    uint32_t global_head_dim = 0;
+    uint32_t num_global_kv_heads = 0;
+    read_u32("global_head_dim", global_head_dim);
+    read_u32("num_global_key_value_heads", num_global_kv_heads);
+    if (const auto* v = find_cfg("attention_k_eq_v"); v && v->is_bool()) {
+        cfg.attn_k_eq_v = v->as_bool();
+    }
+    bool enable_moe_block = false;
+    if (const auto* v = find_cfg("enable_moe_block"); v && v->is_bool()) {
+        enable_moe_block = v->as_bool();
+    }
+    float slide_rope_theta = 0.0f;
+    float full_rope_theta = 0.0f;
+    float slide_rot_frac = 1.0f;
+    float full_rot_frac = 1.0f;
+    if (const auto* rp = find_cfg("rope_parameters"); rp && rp->is_object()) {
+        if (const auto* sl = rp->find("sliding_attention"); sl && sl->is_object()) {
+            if (const auto* rt = sl->find("rope_theta"); rt && rt->is_number())
+                slide_rope_theta = static_cast<float>(rt->as_double());
+            if (const auto* pf = sl->find("partial_rotary_factor"); pf && pf->is_number())
+                slide_rot_frac = static_cast<float>(pf->as_double());
+        }
+        if (const auto* fl = rp->find("full_attention"); fl && fl->is_object()) {
+            if (const auto* rt = fl->find("rope_theta"); rt && rt->is_number())
+                full_rope_theta = static_cast<float>(rt->as_double());
+            if (const auto* pf = fl->find("partial_rotary_factor"); pf && pf->is_number())
+                full_rot_frac = static_cast<float>(pf->as_double());
+        }
+    }
 
     read_u32("sliding_window", cfg.sliding_window);
     read_u32("sliding_window_pattern", cfg.sliding_window_pattern);
@@ -230,7 +261,12 @@ void parse_hf_config_json(const JsonValue& root, ModelConfig& cfg) {
             if (qa && qa->is_string() && qa->as_string().find("FP8") != std::string::npos) {
                 cfg.weight_bytes_per_param = 1.03125f;
             } else {
-                cfg.weight_bytes_per_param = 0.5625f;
+                cfg.weight_bytes_per_param = 0.625f;
+            }
+        } else if (cfg.quant_method == "compressed-tensors") {
+            const auto* fmt = qc->find("format");
+            if (fmt && fmt->is_string() && fmt->as_string().find("nvfp4") != std::string::npos) {
+                cfg.weight_bytes_per_param = 0.625f;
             }
         }
     }
@@ -244,7 +280,45 @@ void parse_hf_config_json(const JsonValue& root, ModelConfig& cfg) {
         if (a.find("gelu") != std::string::npos) cfg.use_gelu = true;
     }
 
-    if (cfg.arch.rfind("gemma", 0) == 0) {
+    if (cfg.arch == "gemma4") {
+        cfg.use_gelu = true;
+        cfg.rms_norm_add_one = false;
+        cfg.final_norm_add_one = false;
+        cfg.qk_norm_add_one = false;
+        cfg.has_v_norm = true;
+        cfg.attn_scale = 1.0f;
+        if (cfg.hidden_size > 0) cfg.embedding_scale = std::sqrt(static_cast<float>(cfg.hidden_size));
+        if (cfg.sliding_window > 0 && cfg.sliding_window_pattern == 0 && cfg.layer_is_full_attn.empty()) {
+            cfg.sliding_window_pattern = 6;
+        }
+        if (enable_moe_block || cfg.is_moe()) {
+            cfg.parallel_dense_and_moe = true;
+            cfg.gemma4_router = true;
+            cfg.norm_topk_prob = true;
+        }
+        if (cfg.num_layers > 0) {
+            const uint32_t sl_hd = (cfg.head_dim > 0) ? cfg.head_dim : 256u;
+            const uint32_t gl_hd = (global_head_dim > 0) ? global_head_dim : sl_hd;
+            const uint32_t sl_kv = (cfg.num_kv_heads > 0) ? cfg.num_kv_heads : cfg.num_heads;
+            const uint32_t gl_kv = (num_global_kv_heads > 0) ? num_global_kv_heads : sl_kv;
+            const float sl_th = (slide_rope_theta > 0.0f) ? slide_rope_theta : 10000.0f;
+            const float gl_th = (full_rope_theta > 0.0f) ? full_rope_theta : ((cfg.rope_theta > 0.0f) ? cfg.rope_theta : 1000000.0f);
+            const uint32_t sl_rdim = static_cast<uint32_t>(std::lround(sl_hd * slide_rot_frac)) & ~1u;
+            const uint32_t gl_rdim = static_cast<uint32_t>(std::lround(gl_hd * full_rot_frac)) & ~1u;
+            cfg.layer_head_dim.resize(cfg.num_layers);
+            cfg.layer_kv_heads.resize(cfg.num_layers);
+            cfg.layer_rope_theta.resize(cfg.num_layers);
+            cfg.layer_rope_dim.resize(cfg.num_layers);
+            for (uint32_t l = 0; l < cfg.num_layers; ++l) {
+                const bool full = cfg.is_full_attn_layer(l);
+                cfg.layer_head_dim[l] = full ? gl_hd : sl_hd;
+                cfg.layer_kv_heads[l] = full ? gl_kv : sl_kv;
+                cfg.layer_rope_theta[l] = full ? gl_th : sl_th;
+                cfg.layer_rope_dim[l] = full ? gl_rdim : sl_rdim;
+            }
+            if (cfg.rope_theta <= 0.0f) cfg.rope_theta = gl_th;
+        }
+    } else if (cfg.arch.rfind("gemma", 0) == 0) {
         cfg.use_gelu = true;
         cfg.rms_norm_add_one = true;
         cfg.final_norm_add_one = true;
@@ -252,8 +326,7 @@ void parse_hf_config_json(const JsonValue& root, ModelConfig& cfg) {
         if (cfg.hidden_size > 0) cfg.embedding_scale = std::sqrt(static_cast<float>(cfg.hidden_size));
         if (cfg.arch == "gemma2" && cfg.sliding_window > 0 && cfg.sliding_window_pattern == 0) {
             cfg.sliding_window_pattern = 2;
-        } else if ((cfg.arch == "gemma3" || cfg.arch == "gemma4") && cfg.sliding_window > 0 &&
-                   cfg.sliding_window_pattern == 0) {
+        } else if (cfg.arch == "gemma3" && cfg.sliding_window > 0 && cfg.sliding_window_pattern == 0) {
             cfg.sliding_window_pattern = 6;
         }
     } else if (cfg.arch == "museglimmer") {
@@ -378,19 +451,50 @@ void unpack_quantized_safetensors(ModelArchive& archive) {
     const auto& cfg = archive.config;
     std::vector<std::string> fp8_targets;
     std::vector<std::string> mxfp8_targets;
-    std::vector<std::string> nvfp4_split_targets;
-    std::vector<std::string> nvfp4_targets;
+    struct Nvfp4Target {
+        std::string src_name;     // ".weight" (ModelOpt) or ".weight_packed" (compressed-tensors)
+        std::string out_name;     // canonical ".weight"
+        std::string scale_name;   // ".weight_scale"
+        std::string scale2_name;  // ".weight_scale_2" or ".weight_global_scale"
+        bool invert_scale2 = false; // true for compressed-tensors weight_global_scale (1 / gs)
+        bool is_3d = false;       // true for stacked MoE experts [E, N, K/2]
+    };
+    std::vector<Nvfp4Target> nvfp4_split_targets;
+    std::vector<Nvfp4Target> nvfp4_targets;
     std::vector<std::string> qweight_targets;
 
-    if (cfg.arch == "museglimmer") {
+    if (cfg.arch == "museglimmer" || cfg.arch == "gemma4" || cfg.arch == "gemma3") {
         for (auto it = archive.tensors.begin(); it != archive.tensors.end(); ) {
-            if (it->first.rfind("model.vision_", 0) == 0) {
+            if (it->first.rfind("model.vision_", 0) == 0 ||
+                it->first.rfind("model.audio_", 0) == 0 ||
+                it->first.rfind("model.embed_vision.", 0) == 0 ||
+                it->first.rfind("model.embed_audio.", 0) == 0 ||
+                it->first.rfind("vision_tower.", 0) == 0 ||
+                it->first.rfind("audio_tower.", 0) == 0) {
                 it = archive.tensors.erase(it);
             } else {
                 ++it;
             }
         }
     }
+
+    auto maybe_queue_nvfp4 = [&](const std::string& name, const WeightTensor& wt,
+                                 const std::string& out_name, const std::string& sc_name,
+                                 const std::string& s2_name, bool inv_s2) {
+        const auto* sc = archive.find_tensor(sc_name);
+        if (!sc || sc->dtype != DType::FP8_E4M3 || sc->shape.size() != wt.shape.size()) return;
+        const bool is_2d = (wt.shape.size() == 2 && sc->shape[0] == wt.shape[0] && sc->shape[1] * 8 == wt.shape[1]);
+        const bool is_3d = (wt.shape.size() == 3 && sc->shape[0] == wt.shape[0] &&
+                            sc->shape[1] == wt.shape[1] && sc->shape[2] * 8 == wt.shape[2]);
+        if (!is_2d && !is_3d) return;
+        const int64_t K = (is_3d ? wt.shape[2] : wt.shape[1]) * 2;
+        Nvfp4Target tgt{name, out_name, sc_name, s2_name, inv_s2, is_3d};
+        if ((K % 64) == 0) {
+            nvfp4_targets.push_back(std::move(tgt));
+        } else if ((K % 32) == 0 && !is_3d && archive.find_tensor(s2_name) != nullptr) {
+            nvfp4_split_targets.push_back(std::move(tgt));
+        }
+    };
 
     for (const auto& [name, wt] : archive.tensors) {
         if (wt.dtype == DType::FP8_E4M3 && name.ends_with(".weight")) {
@@ -401,16 +505,16 @@ void unpack_quantized_safetensors(ModelArchive& archive) {
                        wt.shape[0] == sc->shape[0] && sc->shape[1] * 32 == wt.shape[1]) {
                 mxfp8_targets.push_back(name);
             }
-        } else if (wt.dtype == DType::I8 && name.ends_with(".weight") && wt.shape.size() == 2) {
-            const auto* sc = archive.find_tensor(name + "_scale");
-            if (sc && sc->dtype == DType::FP8_E4M3 && sc->shape.size() == 2 &&
-                sc->shape[0] == wt.shape[0] && sc->shape[1] * 8 == wt.shape[1]) {
-                if (((wt.shape[1] * 2) % 64) == 0) {
-                    nvfp4_targets.push_back(name);
-                } else if (((wt.shape[1] * 2) % 32) == 0 && archive.find_tensor(name + "_scale_2") != nullptr) {
-                    nvfp4_split_targets.push_back(name);
-                }
-            }
+        } else if (wt.dtype == DType::I8 && name.ends_with(".weight") &&
+                   (wt.shape.size() == 2 || wt.shape.size() == 3)) {
+            maybe_queue_nvfp4(name, wt, name, name + "_scale", name + "_scale_2", false);
+        } else if (wt.dtype == DType::I8 && name.ends_with(".weight_packed") &&
+                   (wt.shape.size() == 2 || wt.shape.size() == 3)) {
+            const std::string base = name.substr(0, name.size() - std::strlen(".weight_packed"));
+            const bool has_gs = (archive.find_tensor(base + ".weight_global_scale") != nullptr);
+            maybe_queue_nvfp4(name, wt, base + ".weight", base + ".weight_scale",
+                              has_gs ? (base + ".weight_global_scale") : (base + ".weight_scale_2"),
+                              has_gs);
         } else if (wt.dtype == DType::I32 && name.ends_with(".qweight")) {
             qweight_targets.push_back(name);
         }
@@ -453,20 +557,22 @@ void unpack_quantized_safetensors(ModelArchive& archive) {
         SI_LOG_INFO("Packed %zu ModelOpt MXFP8 tensors into native per-row split DType::MXFP8", mxfp8_targets.size());
     }
 
-    // 0b. Muse Glimmer ModelOpt NVFP4 (group=16): pack [N, K/2] U8 E2M1 + [N, K/16] FP8_E4M3 + F32 scale_2 -> per-row split DType::NVFP4_SPLIT
+    // 0b. ModelOpt / compressed-tensors NVFP4 (group=16, K%64!=0): pack into per-row split DType::NVFP4_SPLIT
     if (!nvfp4_split_targets.empty()) {
-        std::sort(nvfp4_split_targets.begin(), nvfp4_split_targets.end());
+        std::sort(nvfp4_split_targets.begin(), nvfp4_split_targets.end(),
+                  [](const Nvfp4Target& a, const Nvfp4Target& b) { return a.out_name < b.out_name; });
         ThreadPool pool;
-        for (const std::string& wname : nvfp4_split_targets) {
-            const WeightTensor* w_t = archive.find_tensor(wname);
-            const WeightTensor* s_t = archive.find_tensor(wname + "_scale");
-            const WeightTensor* s2_t = archive.find_tensor(wname + "_scale_2");
+        for (const auto& tgt : nvfp4_split_targets) {
+            const WeightTensor* w_t = archive.find_tensor(tgt.src_name);
+            const WeightTensor* s_t = archive.find_tensor(tgt.scale_name);
+            const WeightTensor* s2_t = archive.find_tensor(tgt.scale2_name);
             if (!w_t || !s_t || !s2_t) continue;
             const uint32_t N = static_cast<uint32_t>(w_t->shape[0]);
             const uint32_t nib_cols = static_cast<uint32_t>(w_t->shape[1]);
             const uint32_t K = nib_cols * 2u;
             const uint32_t sc_cols = K >> 4u;
-            const float s2 = read_scalar_f32(*s2_t, 0);
+            const float raw_s2 = read_scalar_f32(*s2_t, 0);
+            const float s2 = tgt.invert_scale2 ? ((raw_s2 != 0.0f) ? (1.0f / raw_s2) : 1.0f) : raw_s2;
             const std::size_t rb = static_cast<std::size_t>(nib_cols) + sc_cols;
             auto sp = std::make_shared<std::vector<uint8_t>>(static_cast<std::size_t>(N) * rb);
             const auto* w_src = static_cast<const uint8_t*>(w_t->data);
@@ -481,52 +587,214 @@ void unpack_quantized_safetensors(ModelArchive& archive) {
             });
             archive.owned_buffers.push_back(sp);
             WeightTensor packed;
-            packed.name = wname;
+            packed.name = tgt.out_name;
             packed.dtype = DType::NVFP4_SPLIT;
             packed.shape = {static_cast<int64_t>(N), static_cast<int64_t>(K)};
             packed.data = sp->data();
             packed.nbytes = sp->size();
             packed.tensor_scale = s2;
-            archive.tensors[wname] = std::move(packed);
-            archive.tensors.erase(wname + "_scale");
-            archive.tensors.erase(wname + "_scale_2");
-            const std::string pfx = wname.substr(0, wname.size() - std::strlen(".weight"));
+            if (tgt.src_name != tgt.out_name) archive.tensors.erase(tgt.src_name);
+            archive.tensors[tgt.out_name] = std::move(packed);
+            archive.tensors.erase(tgt.scale_name);
+            archive.tensors.erase(tgt.scale2_name);
+            const std::string pfx = tgt.out_name.substr(0, tgt.out_name.size() - std::strlen(".weight"));
             archive.tensors.erase(pfx + ".input_scale");
+            archive.tensors.erase(pfx + ".input_global_scale");
         }
-        SI_LOG_INFO("Packed %zu ModelOpt NVFP4 tensors into native per-row split DType::NVFP4_SPLIT", nvfp4_split_targets.size());
+        SI_LOG_INFO("Packed %zu NVFP4 tensors into native per-row split DType::NVFP4_SPLIT", nvfp4_split_targets.size());
     }
 
-    // 0c. HuggingFace / NVIDIA ModelOpt NVFP4: U8 [N, K/2] + FP8_E4M3 weight_scale [N, K/16] + optional F32 weight_scale_2
+    // 0c. HuggingFace ModelOpt & compressed-tensors NVFP4 (2D & 3D stacked MoE experts):
     //     Packed directly in parallel into contiguous DType::NVFP4 (BlockNVFP4, 40B/64 elems, zero F32 blowup!).
-    for (const std::string& wname : nvfp4_targets) {
-        const WeightTensor* w_t = archive.find_tensor(wname);
-        const WeightTensor* s_t = archive.find_tensor(wname + "_scale");
-        const WeightTensor* s2_t = archive.find_tensor(wname + "_scale_2");
+    for (const auto& tgt : nvfp4_targets) {
+        const WeightTensor* w_t = archive.find_tensor(tgt.src_name);
+        const WeightTensor* s_t = archive.find_tensor(tgt.scale_name);
+        const WeightTensor* s2_t = archive.find_tensor(tgt.scale2_name);
         if (!w_t || !s_t) continue;
-        const uint32_t N = static_cast<uint32_t>(w_t->shape[0]);
-        const uint32_t K = static_cast<uint32_t>(w_t->shape[1] * 2);
-        const float scale2 = (s2_t && s2_t->data) ? read_scalar_f32(*s2_t, 0) : 1.0f;
-        const std::size_t out_bytes = static_cast<std::size_t>(N) * dtype_nbytes(DType::NVFP4, K);
-        auto sp = std::make_shared<std::vector<uint8_t>>(out_bytes);
-        pack_modelopt_nvfp4(static_cast<const uint8_t*>(w_t->data),
-                            static_cast<const uint8_t*>(s_t->data),
-                            scale2, sp->data(), N, K);
-        archive.owned_buffers.push_back(sp);
-        WeightTensor packed;
-        packed.name = wname;
-        packed.dtype = DType::NVFP4;
-        packed.shape = {static_cast<int64_t>(N), static_cast<int64_t>(K)};
-        packed.data = sp->data();
-        packed.nbytes = sp->size();
-        archive.tensors[wname] = std::move(packed);
-        archive.tensors.erase(wname + "_scale");
-        archive.tensors.erase(wname + "_scale_2");
-        const std::string prefix = wname.substr(0, wname.size() - std::strlen(".weight"));
+        auto read_s2 = [&](uint32_t idx) -> float {
+            if (!s2_t || !s2_t->data) return 1.0f;
+            std::size_t n_s2 = 1u;
+            for (int64_t d : s2_t->shape) n_s2 *= static_cast<std::size_t>(std::max<int64_t>(1, d));
+            const std::size_t si = (idx < n_s2) ? idx : 0u;
+            const float v = read_scalar_f32(*s2_t, si);
+            return tgt.invert_scale2 ? ((v != 0.0f) ? (1.0f / v) : 1.0f) : v;
+        };
+        if (tgt.is_3d) {
+            const uint32_t E = static_cast<uint32_t>(w_t->shape[0]);
+            const uint32_t N = static_cast<uint32_t>(w_t->shape[1]);
+            const uint32_t K = static_cast<uint32_t>(w_t->shape[2] * 2);
+            const std::size_t exp_q_bytes = static_cast<std::size_t>(N) * (K / 2u);
+            const std::size_t exp_s_bytes = static_cast<std::size_t>(N) * (K / 16u);
+            const std::size_t exp_out_bytes = static_cast<std::size_t>(N) * dtype_nbytes(DType::NVFP4, K);
+            auto sp = std::make_shared<std::vector<uint8_t>>(static_cast<std::size_t>(E) * exp_out_bytes);
+            const auto* w_src = static_cast<const uint8_t*>(w_t->data);
+            const auto* s_src = static_cast<const uint8_t*>(s_t->data);
+            uint8_t* dst = sp->data();
+            ThreadPool pool;
+            pool.parallel_for(E, [&](std::size_t b, std::size_t e_end) {
+                for (std::size_t e = b; e < e_end; ++e) {
+                    pack_modelopt_nvfp4(w_src + e * exp_q_bytes,
+                                        s_src + e * exp_s_bytes,
+                                        read_s2(static_cast<uint32_t>(e)),
+                                        dst + e * exp_out_bytes, N, K);
+                }
+            });
+            archive.owned_buffers.push_back(sp);
+            WeightTensor packed;
+            packed.name = tgt.out_name;
+            packed.dtype = DType::NVFP4;
+            packed.shape = {static_cast<int64_t>(E), static_cast<int64_t>(N), static_cast<int64_t>(K)};
+            packed.data = sp->data();
+            packed.nbytes = sp->size();
+            if (tgt.src_name != tgt.out_name) archive.tensors.erase(tgt.src_name);
+            archive.tensors[tgt.out_name] = std::move(packed);
+        } else {
+            const uint32_t N = static_cast<uint32_t>(w_t->shape[0]);
+            const uint32_t K = static_cast<uint32_t>(w_t->shape[1] * 2);
+            const std::size_t out_bytes = static_cast<std::size_t>(N) * dtype_nbytes(DType::NVFP4, K);
+            auto sp = std::make_shared<std::vector<uint8_t>>(out_bytes);
+            pack_modelopt_nvfp4(static_cast<const uint8_t*>(w_t->data),
+                                static_cast<const uint8_t*>(s_t->data),
+                                read_s2(0u), sp->data(), N, K);
+            archive.owned_buffers.push_back(sp);
+            WeightTensor packed;
+            packed.name = tgt.out_name;
+            packed.dtype = DType::NVFP4;
+            packed.shape = {static_cast<int64_t>(N), static_cast<int64_t>(K)};
+            packed.data = sp->data();
+            packed.nbytes = sp->size();
+            if (tgt.src_name != tgt.out_name) archive.tensors.erase(tgt.src_name);
+            archive.tensors[tgt.out_name] = std::move(packed);
+        }
+        archive.tensors.erase(tgt.scale_name);
+        archive.tensors.erase(tgt.scale2_name);
+        const std::string prefix = tgt.out_name.substr(0, tgt.out_name.size() - std::strlen(".weight"));
         archive.tensors.erase(prefix + ".input_scale");
+        archive.tensors.erase(prefix + ".input_global_scale");
     }
     if (!nvfp4_targets.empty()) {
-        SI_LOG_INFO("Packed %zu ModelOpt NVFP4 Safetensors tensors directly into native DType::NVFP4",
+        SI_LOG_INFO("Packed %zu NVFP4 Safetensors tensors directly into native DType::NVFP4",
                     nvfp4_targets.size());
+    }
+
+    // 0d. Normalize stacked 3D MoE expert tensors (e.g. Gemma 4 / HF v5 experts.gate_up_proj [E, 2*FF, H] & down_proj [E, H, FF])
+    //     and stack uniform per-expert NVFP4/NVFP4_SPLIT tensors into contiguous blk.{l}.ffn_{gate,up,down}_exps.weight
+    //     so Smoothinfer's 3-regime MoE placement & op_moe_fused_ffn engage with zero F32 expansion!
+    if (cfg.is_moe() && cfg.num_layers > 0 && cfg.num_experts > 0) {
+        const uint32_t E = cfg.num_experts;
+        uint32_t normalized_3d_layers = 0u;
+        uint32_t stacked_2d_layers = 0u;
+        for (uint32_t l = 0; l < cfg.num_layers; ++l) {
+            const std::string g_pre = "blk." + std::to_string(l) + ".";
+            if (archive.find_tensor(g_pre + "ffn_gate_exps.weight") &&
+                archive.find_tensor(g_pre + "ffn_up_exps.weight") &&
+                archive.find_tensor(g_pre + "ffn_down_exps.weight")) {
+                continue;
+            }
+            const std::string p0 = "model.layers." + std::to_string(l) + ".experts.";
+            const std::string p1 = "model.layers." + std::to_string(l) + ".mlp.experts.";
+            const WeightTensor* gu3 = archive.find_tensor(p0 + "gate_up_proj");
+            if (!gu3) gu3 = archive.find_tensor(p0 + "gate_up_proj.weight");
+            if (!gu3) gu3 = archive.find_tensor(p1 + "gate_up_proj");
+            if (!gu3) gu3 = archive.find_tensor(p1 + "gate_up_proj.weight");
+            const WeightTensor* dn3 = archive.find_tensor(p0 + "down_proj");
+            if (!dn3) dn3 = archive.find_tensor(p0 + "down_proj.weight");
+            if (!dn3) dn3 = archive.find_tensor(p1 + "down_proj");
+            if (!dn3) dn3 = archive.find_tensor(p1 + "down_proj.weight");
+            if (gu3 && dn3 && gu3->shape.size() == 3 && dn3->shape.size() == 3 &&
+                static_cast<uint32_t>(gu3->shape[0]) == E && static_cast<uint32_t>(dn3->shape[0]) == E &&
+                (gu3->shape[1] % 2) == 0) {
+                const uint32_t ff = static_cast<uint32_t>(gu3->shape[1] / 2);
+                const uint32_t H = static_cast<uint32_t>(gu3->shape[2]);
+                const std::size_t rb = dtype_nbytes(gu3->dtype, H);
+                const std::size_t half_eb = static_cast<std::size_t>(ff) * rb;
+                if (static_cast<std::size_t>(E) * 2u * half_eb <= gu3->nbytes) {
+                    auto g_sp = std::make_shared<std::vector<uint8_t>>(static_cast<std::size_t>(E) * half_eb);
+                    auto u_sp = std::make_shared<std::vector<uint8_t>>(static_cast<std::size_t>(E) * half_eb);
+                    const auto* src_p = static_cast<const uint8_t*>(gu3->data);
+                    for (uint32_t e = 0; e < E; ++e) {
+                        std::memcpy(g_sp->data() + static_cast<std::size_t>(e) * half_eb,
+                                    src_p + static_cast<std::size_t>(e) * 2u * half_eb, half_eb);
+                        std::memcpy(u_sp->data() + static_cast<std::size_t>(e) * half_eb,
+                                    src_p + (static_cast<std::size_t>(e) * 2u + 1u) * half_eb, half_eb);
+                    }
+                    archive.owned_buffers.push_back(g_sp);
+                    archive.owned_buffers.push_back(u_sp);
+                    WeightTensor gw;
+                    gw.name = g_pre + "ffn_gate_exps.weight";
+                    gw.dtype = gu3->dtype;
+                    gw.shape = {static_cast<int64_t>(E), static_cast<int64_t>(ff), static_cast<int64_t>(H)};
+                    gw.data = g_sp->data();
+                    gw.nbytes = g_sp->size();
+                    gw.tensor_scale = gu3->tensor_scale;
+                    WeightTensor uw;
+                    uw.name = g_pre + "ffn_up_exps.weight";
+                    uw.dtype = gu3->dtype;
+                    uw.shape = {static_cast<int64_t>(E), static_cast<int64_t>(ff), static_cast<int64_t>(H)};
+                    uw.data = u_sp->data();
+                    uw.nbytes = u_sp->size();
+                    uw.tensor_scale = gu3->tensor_scale;
+                    WeightTensor dw = *dn3;
+                    dw.name = g_pre + "ffn_down_exps.weight";
+                    const std::string gu_old = gu3->name;
+                    const std::string dn_old = dn3->name;
+                    archive.tensors[gw.name] = std::move(gw);
+                    archive.tensors[uw.name] = std::move(uw);
+                    archive.tensors[dw.name] = std::move(dw);
+                    archive.tensors.erase(gu_old);
+                    archive.tensors.erase(dn_old);
+                    ++normalized_3d_layers;
+                    continue;
+                }
+            }
+            // Stack uniform 2D per-expert NVFP4 tensors into contiguous stacked MoE tensors
+            auto stack_2d_role = [&](const char* role_hf, const char* role_gguf) -> bool {
+                std::vector<const WeightTensor*> exps;
+                exps.reserve(E);
+                DType dt = DType::NVFP4;
+                int64_t r0 = 0, c0 = 0;
+                std::size_t eb = 0;
+                for (uint32_t e = 0; e < E; ++e) {
+                    const std::string n1 = p1 + std::to_string(e) + "." + role_hf + ".weight";
+                    const std::string n0 = p0 + std::to_string(e) + "." + role_hf + ".weight";
+                    const WeightTensor* wt = archive.find_tensor(n1);
+                    if (!wt) wt = archive.find_tensor(n0);
+                    if (!wt || wt->shape.size() != 2 || wt->dtype != DType::NVFP4) return false;
+                    if (e == 0) {
+                        dt = wt->dtype; r0 = wt->shape[0]; c0 = wt->shape[1]; eb = wt->nbytes;
+                    } else if (wt->dtype != dt || wt->shape[0] != r0 || wt->shape[1] != c0 || wt->nbytes != eb) {
+                        return false;
+                    }
+                    exps.push_back(wt);
+                }
+                auto sp = std::make_shared<std::vector<uint8_t>>(static_cast<std::size_t>(E) * eb);
+                std::vector<std::string> erase_names;
+                erase_names.reserve(E);
+                for (uint32_t e = 0; e < E; ++e) {
+                    std::memcpy(sp->data() + static_cast<std::size_t>(e) * eb, exps[e]->data, eb);
+                    erase_names.push_back(exps[e]->name);
+                }
+                archive.owned_buffers.push_back(sp);
+                WeightTensor st_w;
+                st_w.name = g_pre + role_gguf;
+                st_w.dtype = dt;
+                st_w.shape = {static_cast<int64_t>(E), r0, c0};
+                st_w.data = sp->data();
+                st_w.nbytes = sp->size();
+                archive.tensors[st_w.name] = std::move(st_w);
+                for (const auto& en : erase_names) archive.tensors.erase(en);
+                return true;
+            };
+            if (stack_2d_role("gate_proj", "ffn_gate_exps.weight") &&
+                stack_2d_role("up_proj", "ffn_up_exps.weight") &&
+                stack_2d_role("down_proj", "ffn_down_exps.weight")) {
+                ++stacked_2d_layers;
+            }
+        }
+        if (normalized_3d_layers > 0 || stacked_2d_layers > 0) {
+            SI_LOG_INFO("Normalized MoE Safetensors experts: %u 3D fused layers, %u 2D NVFP4 stacked layers",
+                        normalized_3d_layers, stacked_2d_layers);
+        }
     }
 
     // 1. Blockwise FP8 (DeepSeek-V3 / Qwen3-FP8): W[r, c] = fp8(q[r,c]) * scale_inv[r/br, c/bc]

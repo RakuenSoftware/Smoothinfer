@@ -666,6 +666,29 @@ void main() {
                 }
                 acc = fma(bsum, vec4(d_blk), acc);
             }
+        } else if (pc.b_dtype == 18u) {
+            // Native NVFP4_SPLIT: per-row [packed_e2m1[K/2] | fp8_scale[K/16]]
+            uint nib_cols = pc.K >> 1u;
+            uint sc_cols  = pc.K >> 4u;
+            uint row_byte = col * (nib_cols + sc_cols);
+            for (uint blk = tid; blk < sc_cols; blk += 32u) {
+                float sc = fp8_e4m3_to_f32(read_u8(row_byte + nib_cols + blk) & 0x7Fu);
+                uint kb = blk << 4u;
+                vec4 s = vec4(0.0);
+                for (uint j = 0u; j < 8u; ++j) {
+                    uint pk = read_u8(row_byte + (blk << 3u) + j);
+                    float q0 = kFp4Lut[pk & 0x0Fu];
+                    float q1 = kFp4Lut[pk >> 4u];
+                    uint k0 = kb + (j << 1u);
+                    if (m_cnt == 1u) {
+                        s.x = fma(A[a0 + k0], q0, fma(A[a0 + k0 + 1u], q1, s.x));
+                    } else {
+                        s = fma(vec4(A[a0 + k0], A[a1 + k0], A[a2 + k0], A[a3 + k0]), vec4(q0), s);
+                        s = fma(vec4(A[a0 + k0 + 1u], A[a1 + k0 + 1u], A[a2 + k0 + 1u], A[a3 + k0 + 1u]), vec4(q1), s);
+                    }
+                }
+                acc = fma(s, vec4(sc), acc);
+            }
         }
     }
 

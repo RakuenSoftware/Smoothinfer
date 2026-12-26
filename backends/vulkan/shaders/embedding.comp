@@ -257,6 +257,15 @@ void main() {
         float sc = d_blk * fp8_e4m3_to_f32((Table[bw + 1u] >> (sb * 8u)) & 0x7Fu);
         uint w  = Table[bw + 2u + (j >> 3u)];
         val = kFp4Lut[(w >> ((j & 7u) * 4u)) & 0x0Fu] * sc;
+    } else if (pc.weight_dtype == 18u) {
+        // Native NVFP4_SPLIT: per-row [packed_e2m1[H/2] | fp8_scale[H/16]]
+        uint nib_cols = pc.hidden_dim >> 1u;
+        uint sc_cols  = pc.hidden_dim >> 4u;
+        uint row_off  = utid * (nib_cols + sc_cols);
+        uint pk = read_u8(row_off + (d >> 1u));
+        uint nib = ((d & 1u) == 0u) ? (pk & 0x0Fu) : (pk >> 4u);
+        float sc = fp8_e4m3_to_f32(read_u8(row_off + nib_cols + (d >> 4u)) & 0x7Fu);
+        val = kFp4Lut[nib] * sc;
     }
     Out[idx] = val * pc.scale;
 }

@@ -231,6 +231,19 @@ inline void xdna_get_scale_min_k4(int j, const uint8_t* q, uint8_t& d, uint8_t& 
     }
 }
 
+inline float xdna_fp8_e4m3_pos_to_f32(uint8_t u) noexcept {
+    const uint32_t v = static_cast<uint32_t>(u) & 0x7Fu;
+    const uint32_t e = (v >> 3u) & 0x0Fu;
+    const uint32_t m = v & 0x07u;
+    if (e == 0u) return static_cast<float>(m) * (1.0f / 512.0f);
+    return std::bit_cast<float>(((e + 120u) << 23u) | (m << 20u));
+}
+
+static constexpr float kXdnaE2M1Lut[16] = {
+     0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
+    -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f,
+};
+
 #if SI_XDNA_X86_64 && (defined(__GNUC__) || defined(__clang__))
 struct XdnaQ8_1 {
     float d;
@@ -713,9 +726,51 @@ void xdna_dequantize_row_avx512(DType dt, const uint8_t* src, float* dst, uint32
             }
             return;
         }
+        case DType::NVFP4: {
+            const uint32_t nb = n >> 6u;
+            const __m512 lut = _mm512_loadu_ps(kXdnaE2M1Lut);
+            const __m128i m_lo = _mm_set1_epi8(0x0F);
+            for (uint32_t b = 0; b < nb; ++b) {
+                const uint8_t* blk = src + b * 40u;
+                float d;
+                std::memcpy(&d, blk, 4);
+                const uint8_t* sc = blk + 4;
+                const uint8_t* qs = blk + 8;
+                float* out = dst + b * 64u;
+                for (int sb = 0; sb < 4; ++sb) {
+                    const __m512 vsc = _mm512_set1_ps(d * xdna_fp8_e4m3_pos_to_f32(sc[sb]));
+                    const __m128i raw8 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(qs + sb * 8));
+                    const __m128i lo = _mm_and_si128(raw8, m_lo);
+                    const __m128i hi = _mm_and_si128(_mm_srli_epi16(raw8, 4), m_lo);
+                    const __m128i nib16 = _mm_unpacklo_epi8(lo, hi);
+                    const __m512i idx = _mm512_cvtepu8_epi32(nib16);
+                    _mm512_storeu_ps(out + sb * 16, _mm512_mul_ps(_mm512_permutexvar_ps(idx, lut), vsc));
+                }
+            }
+            return;
+        }
         default:
             std::fill_n(dst, n, 0.0f);
             return;
+    }
+}
+
+__attribute__((target("avx512f,avx512bw,avx512vl")))
+void xdna_dequantize_nvfp4_split_slice_avx512(const uint8_t* full_row, uint32_t total_k,
+                                              uint32_t k0, float* dst, uint32_t n) noexcept {
+    const uint32_t nb = n >> 4u;
+    const uint8_t* nib_p = full_row + (k0 >> 1u);
+    const uint8_t* sc_p  = full_row + (total_k >> 1u) + (k0 >> 4u);
+    const __m512 lut = _mm512_loadu_ps(kXdnaE2M1Lut);
+    const __m128i m_lo = _mm_set1_epi8(0x0F);
+    for (uint32_t b = 0; b < nb; ++b) {
+        const __m512 vsc = _mm512_set1_ps(xdna_fp8_e4m3_pos_to_f32(sc_p[b]));
+        const __m128i raw8 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(nib_p + b * 8u));
+        const __m128i lo = _mm_and_si128(raw8, m_lo);
+        const __m128i hi = _mm_and_si128(_mm_srli_epi16(raw8, 4), m_lo);
+        const __m128i nib16 = _mm_unpacklo_epi8(lo, hi);
+        const __m512i idx = _mm512_cvtepu8_epi32(nib16);
+        _mm512_storeu_ps(dst + b * 16u, _mm512_mul_ps(_mm512_permutexvar_ps(idx, lut), vsc));
     }
 }
 
@@ -902,6 +957,46 @@ float aie2_tiled_dot_scalar(DType b_dt, const float* a, const uint8_t* b_row, ui
                     }
                     ql += 64; qh += 32; sc += 8;
                 }
+            }
+            return total;
+        }
+        case DType::NVFP4: {
+            const uint32_t nb = K >> 6u;
+            float total = 0.0f;
+            for (uint32_t b = 0; b < nb; ++b) {
+                const uint8_t* blk = b_row + b * 40u;
+                float d;
+                std::memcpy(&d, blk, 4);
+                const uint8_t* sc = blk + 4;
+                const uint8_t* qs = blk + 8;
+                const float* ab = a + b * 64u;
+                for (int sb = 0; sb < 4; ++sb) {
+                    const float eff = d * xdna_fp8_e4m3_pos_to_f32(sc[sb]);
+                    float s = 0.0f;
+                    for (int j = 0; j < 8; ++j) {
+                        const uint8_t byte = qs[sb * 8 + j];
+                        s += ab[sb * 16 + j * 2 + 0] * kXdnaE2M1Lut[byte & 0x0Fu];
+                        s += ab[sb * 16 + j * 2 + 1] * kXdnaE2M1Lut[byte >> 4u];
+                    }
+                    total += s * eff;
+                }
+            }
+            return total;
+        }
+        case DType::NVFP4_SPLIT: {
+            const uint32_t nb = K >> 4u;
+            const uint8_t* sc = b_row + (K >> 1u);
+            float total = 0.0f;
+            for (uint32_t b = 0; b < nb; ++b) {
+                const float eff = xdna_fp8_e4m3_pos_to_f32(sc[b]);
+                const float* ab = a + b * 16u;
+                float s = 0.0f;
+                for (int j = 0; j < 8; ++j) {
+                    const uint8_t byte = b_row[b * 8u + j];
+                    s += ab[j * 2 + 0] * kXdnaE2M1Lut[byte & 0x0Fu];
+                    s += ab[j * 2 + 1] * kXdnaE2M1Lut[byte >> 4u];
+                }
+                total += s * eff;
             }
             return total;
         }
@@ -1104,7 +1199,7 @@ public:
         info_.supported_ops = OpBit::Gemm | OpBit::Copy;
         info_.supported_quants = QuantBit::F32 | QuantBit::F16 | QuantBit::BF16 |
                                  QuantBit::Q8_0 | QuantBit::Q4_0 | QuantBit::Q4_K |
-                                 QuantBit::Q6_K | QuantBit::I8;
+                                 QuantBit::Q6_K | QuantBit::I8 | QuantBit::NVFP4 | QuantBit::NVFP4_SPLIT;
 
         char hwctx_desc[64];
         if (aie2_ready_) {
@@ -1272,7 +1367,7 @@ public:
         const bool bf16_dt_ok = (p.b_dtype == DType::F32 || p.b_dtype == DType::F16 ||
                                  p.b_dtype == DType::BF16 || p.b_dtype == DType::Q8_0 ||
                                  p.b_dtype == DType::Q4_0 || p.b_dtype == DType::Q4_K ||
-                                 p.b_dtype == DType::Q6_K);
+                                 p.b_dtype == DType::Q6_K || p.b_dtype == DType::NVFP4 || p.b_dtype == DType::NVFP4_SPLIT);
         const uint32_t blk_el = static_cast<uint32_t>(dtype_block_elements(p.b_dtype));
         const uint32_t blk_sz = static_cast<uint32_t>(dtype_block_bytes(p.b_dtype));
         if (has_avx512_bf16_ && p.trans_b && bf16_dt_ok && eff_M >= 16u && p.K >= 256u &&
@@ -1286,7 +1381,7 @@ public:
             if (a_bf16.size() < need_a) a_bf16.resize(need_a);
             uint32_t* const dst_bf16 = a_bf16.data();
             if (static_cast<std::size_t>(eff_M) * p.K >= 262144u) {
-                pool_.parallel_for(eff_M, [&](std::size_t m_b, std::size_t m_e) {
+                pool_.parallel_for_capped(eff_M, p.max_threads, [&](std::size_t m_b, std::size_t m_e) {
                     for (std::size_t m = m_b; m < m_e; ++m) {
                         xdna_f32_to_bf16_pairs_avx512(ap + m * p.K, dst_bf16 + m * k_pairs, p.K);
                     }
@@ -1298,7 +1393,7 @@ public:
                 }
             }
             const uint32_t* const a_bf16_ptr = a_bf16.data();
-            pool_.parallel_for(n_panels, [&](std::size_t p_begin, std::size_t p_end) {
+            pool_.parallel_for_capped(n_panels, p.max_threads, [&](std::size_t p_begin, std::size_t p_end) {
                 thread_local std::vector<float> tmp16;
                 thread_local std::vector<uint32_t> packed_bf16;
                 thread_local std::vector<float> c_tile;
@@ -1318,9 +1413,14 @@ public:
                         for (uint32_t c0 = 0; c0 < NR; c0 += 16) {
                             const uint32_t sub_cols = (c0 < cols) ? std::min<uint32_t>(16u, cols - c0) : 0u;
                             for (uint32_t i = 0; i < sub_cols; ++i) {
-                                xdna_dequantize_row_avx512(p.b_dtype,
-                                                           bp + (n0 + c0 + i) * b_row_bytes + byte_off,
-                                                           tmp16.data() + static_cast<std::size_t>(i) * kc, kc);
+                                if (p.b_dtype == DType::NVFP4_SPLIT) {
+                                    xdna_dequantize_nvfp4_split_slice_avx512(bp + (n0 + c0 + i) * b_row_bytes, p.K, k0,
+                                                                             tmp16.data() + static_cast<std::size_t>(i) * kc, kc);
+                                } else {
+                                    xdna_dequantize_row_avx512(p.b_dtype,
+                                                               bp + (n0 + c0 + i) * b_row_bytes + byte_off,
+                                                               tmp16.data() + static_cast<std::size_t>(i) * kc, kc);
+                                }
                             }
                             for (uint32_t i = sub_cols; i < 16u; ++i) {
                                 std::fill_n(tmp16.data() + static_cast<std::size_t>(i) * kc, kc, 0.0f);
@@ -1365,7 +1465,7 @@ public:
                                    a_q8.data() + static_cast<std::size_t>(m) * nb, p.K);
             }
             const XdnaQ8_1* const a_q8_ptr = a_q8.data();
-            pool_.parallel_for(p.N, [&](std::size_t n_begin, std::size_t n_end) {
+            pool_.parallel_for_capped(p.N, p.max_threads, [&](std::size_t n_begin, std::size_t n_end) {
                 for (std::size_t j = n_begin; j < n_end; ++j) {
                     if (j + 2 < n_end) __builtin_prefetch(bp + (j + 2) * b_row_bytes, 0, 1);
                     const uint8_t* brow = bp + j * b_row_bytes;
@@ -1389,7 +1489,7 @@ public:
         }
 #endif
 
-        pool_.parallel_for(p.N, [&](std::size_t n_begin, std::size_t n_end) {
+        pool_.parallel_for_capped(p.N, p.max_threads, [&](std::size_t n_begin, std::size_t n_end) {
             for (std::size_t j = n_begin; j < n_end; ++j) {
                 const uint8_t* brow = bp + j * b_row_bytes;
                 for (uint32_t i = 0; i < eff_M; ++i) {
@@ -1626,6 +1726,10 @@ private:
             {"bf16_f32_256x1024x1024", 256u, 1024u, 1024u},
             {"bf16_f32_512x512x512",   512u,  512u,  512u},
             {"bf16_f32_512x1024x1024", 512u, 1024u, 1024u},
+            {"bf16_f32_256x2048x512",  256u, 2048u,  512u},
+            {"bf16_f32_256x2048x768",  256u, 2048u,  768u},
+            {"bf16_f32_512x2048x512",  512u, 2048u,  512u},
+            {"bf16_f32_512x2048x768",  512u, 2048u,  768u},
         };
 
         fs::path kdir;
@@ -1694,10 +1798,11 @@ private:
             return true;
         }
 
-        // 5. Allocate persistent double-buffered SHMEM & CMD scratch BOs (zero per-GEMM allocs!).
-        bool scratch_ok = create_raw_bo(max_a_bytes, AMDXDNA_BO_SHMEM, scratch_a_bo_);
+        // 5. Allocate persistent double-buffered A/B/C SHMEM & CMD scratch BOs (zero per-GEMM allocs!).
+        bool scratch_ok = true;
         for (int s = 0; s < 2 && scratch_ok; ++s) {
-            scratch_ok = create_raw_bo(max_b_bytes, AMDXDNA_BO_SHMEM, scratch_b_bo_[s]) &&
+            scratch_ok = create_raw_bo(max_a_bytes, AMDXDNA_BO_SHMEM, scratch_a_bo_[s]) &&
+                         create_raw_bo(max_b_bytes, AMDXDNA_BO_SHMEM, scratch_b_bo_[s]) &&
                          create_raw_bo(max_c_bytes, AMDXDNA_BO_SHMEM, scratch_c_bo_[s]) &&
                          create_raw_bo(4096u, AMDXDNA_BO_CMD, scratch_cmd_bo_[s]);
         }
@@ -1712,8 +1817,9 @@ private:
 
     void free_aie2_resources() noexcept {
         aie2_ready_ = false;
-        free_raw_bo(scratch_a_bo_);
+        last_cu_idx_ = -1;
         for (int s = 0; s < 2; ++s) {
+            free_raw_bo(scratch_a_bo_[s]);
             free_raw_bo(scratch_b_bo_[s]);
             free_raw_bo(scratch_c_bo_[s]);
             free_raw_bo(scratch_cmd_bo_[s]);
@@ -1749,26 +1855,43 @@ private:
         dev_heap_xdna_addr_ = 0;
     }
 
-    const Aie2Kernel* select_aie2_kernel(uint32_t rem_m, uint32_t rem_k, uint32_t total_n) const noexcept {
-        const uint32_t target_k = (rem_k >= 768u) ? 1024u : 512u;
-        const uint32_t target_n = (total_n >= 768u) ? 1024u : 512u;
-        const uint32_t target_m = (rem_m >= 385u) ? 512u : (rem_m >= 193u ? 256u : 128u);
+    // Pick ONE single CU for the entire GEMM to avoid ~3.5 ms Phoenix AIE2 PDI fabric reload penalties!
+    // Also accounts for sticky active CU (`last_cu_idx_`) so consecutive layers/projections reuse the same PDI.
+    const Aie2Kernel* select_aie2_kernel_gemm(uint32_t total_m, uint32_t total_k, uint32_t total_n) const noexcept {
         const Aie2Kernel* best = nullptr;
-        int best_score = 1 << 30;
+        double best_ms = 1e30;
         for (const auto& k : aie2_kernels_) {
-            const int dm = std::abs(static_cast<int>(k.M) - static_cast<int>(target_m));
-            const int dk = std::abs(static_cast<int>(k.K) - static_cast<int>(target_k));
-            const int dn = std::abs(static_cast<int>(k.N) - static_cast<int>(target_n));
-            const int score = dm * 8 + dn * 2 + dk;
-            if (score < best_score) {
-                best_score = score;
+            // How many M tiles will run on AIE2 (tail < 64 goes to capped CPU fallback, zero padding waste!)
+            const uint32_t m_full = total_m / k.M;
+            const uint32_t m_rem  = total_m - m_full * k.M;
+            const uint32_t m_tiles = m_full + ((m_rem >= 64u) ? 1u : 0u);
+            if (m_tiles == 0u) continue;
+            const uint32_t k_tiles = (total_k + k.K - 1u) / k.K;
+            const uint32_t n_tiles = (total_n + k.N - 1u) / k.N;
+            const double tile_flops = 2.0 * static_cast<double>(k.M) * static_cast<double>(k.N) * static_cast<double>(k.K);
+            // Effective per-CU silicon rate: 64x64x64 (M>=256) ~1.25 TF, 32x64x64 (M=128) ~0.95 TF;
+            // plus ~0.08 ms fixed ioctl/C-flush overhead per tile submission.
+            const double eff_tflops = (k.M >= 256u) ? 1.25 : 0.95;
+            const double total_tiles = static_cast<double>(m_tiles) * static_cast<double>(k_tiles) * static_cast<double>(n_tiles);
+            double est_ms = total_tiles * ((tile_flops / (eff_tflops * 1e9)) + 0.08);
+            // Include tiny CPU tail cost if m_rem < 64 (~0.25 TF on 2T AVX-512)
+            if (m_rem > 0u && m_rem < 64u) {
+                const double tail_flops = 2.0 * static_cast<double>(m_rem) * static_cast<double>(total_n) * static_cast<double>(total_k);
+                est_ms += tail_flops / (0.25 * 1e9);
+            }
+            // Phoenix AIE2 PDI reload costs ~3.5 ms whenever cu_idx changes!
+            if (last_cu_idx_ >= 0 && static_cast<int>(k.cu_idx) != last_cu_idx_) {
+                est_ms += 3.5;
+            }
+            if (est_ms < best_ms) {
+                best_ms = est_ms;
                 best = &k;
             }
         }
         return best;
     }
 
-    bool submit_aie2_tile(int slot, const Aie2Kernel& k, uint64_t& out_seq) noexcept {
+    bool submit_aie2_tile(int slot, int a_slot, const Aie2Kernel& k, uint64_t& out_seq) noexcept {
         // ERT_START_CU (opcode=0, type=ERT_CU=1, state=NEW=1, count=12 u32 words):
         //   cu_mask(u32), op=3(u64), inst_xdna(u64), ninstr_words(u32), a_va(u64), b_va(u64), c_va(u64)
         struct __attribute__((packed)) StartCuTxnPkt {
@@ -1789,14 +1912,14 @@ private:
         pkt.txn_opcode = 3ull;
         pkt.inst_addr = k.insts_bo.xdna_addr;
         pkt.inst_words = k.insts_words;
-        pkt.a_addr = reinterpret_cast<uint64_t>(scratch_a_bo_.mapped);
+        pkt.a_addr = reinterpret_cast<uint64_t>(scratch_a_bo_[a_slot].mapped);
         pkt.b_addr = reinterpret_cast<uint64_t>(scratch_b_bo_[slot].mapped);
         pkt.c_addr = reinterpret_cast<uint64_t>(scratch_c_bo_[slot].mapped);
         std::memcpy(scratch_cmd_bo_[slot].mapped, &pkt, sizeof(pkt));
 
         uint32_t arg_handles[4] = {
             k.insts_bo.handle,
-            scratch_a_bo_.handle,
+            scratch_a_bo_[a_slot].handle,
             scratch_b_bo_[slot].handle,
             scratch_c_bo_[slot].handle,
         };
@@ -1865,7 +1988,7 @@ void flush_shmem_range(const void* ptr, std::size_t bytes) const noexcept {
                           uint32_t n0, uint32_t n_valid, uint32_t N_blk,
                           uint32_t k0, uint32_t k_valid, uint32_t K_blk,
                           uint32_t blk_el, uint32_t blk_sz,
-                          uint16_t* dst_bf16, uint32_t max_threads = 0u) {
+                          uint16_t* dst_bf16, uint32_t max_threads = 0u, uint32_t total_k = 0u) {
         const std::size_t byte_off = (k0 / blk_el) * blk_sz;
         pool_.parallel_for_capped(n_valid, max_threads, [&](std::size_t r_begin, std::size_t r_end) {
             thread_local std::vector<float> tmp_f32;
@@ -1883,7 +2006,11 @@ void flush_shmem_range(const void* ptr, std::size_t bytes) const noexcept {
                 } else if (has_avx512_bf16_ && b_dt == DType::F32) {
                     xdna_f32_to_bf16_u16_avx512(reinterpret_cast<const float*>(row_src), row_dst, k_valid);
                 } else if (has_avx512_bf16_) {
-                    xdna_dequantize_row_avx512(b_dt, row_src, tmp_f32.data(), k_valid);
+                    if (b_dt == DType::NVFP4_SPLIT) {
+                        xdna_dequantize_nvfp4_split_slice_avx512(bp + (n0 + r) * b_row_bytes, total_k, k0, tmp_f32.data(), k_valid);
+                    } else {
+                        xdna_dequantize_row_avx512(b_dt, row_src, tmp_f32.data(), k_valid);
+                    }
                     xdna_f32_to_bf16_u16_avx512(tmp_f32.data(), row_dst, k_valid);
                 }
 #endif
@@ -1942,6 +2069,38 @@ void flush_shmem_range(const void* ptr, std::size_t bytes) const noexcept {
         }
     }
 
+    void pack_a_tile_bf16(const float* ap, uint32_t K_total,
+                          uint32_t m0, uint32_t m_valid, uint32_t M_blk,
+                          uint32_t k0, uint32_t k_valid, uint32_t K_blk,
+                          uint16_t* a_dst, uint32_t max_threads) {
+        pool_.parallel_for_capped(m_valid, max_threads, [&](std::size_t r_begin, std::size_t r_end) {
+            for (std::size_t r = r_begin; r < r_end; ++r) {
+                const float* row_src = ap + static_cast<std::size_t>(m0 + r) * K_total + k0;
+                uint16_t* row_dst = a_dst + r * K_blk;
+#if SI_XDNA_X86_64 && (defined(__GNUC__) || defined(__clang__))
+                if (has_avx512_bf16_) {
+                    xdna_f32_to_bf16_u16_avx512(row_src, row_dst, k_valid);
+                } else
+#endif
+                {
+                    for (uint32_t j = 0; j < k_valid; ++j) {
+                        uint32_t bits; std::memcpy(&bits, row_src + j, 4);
+                        bits += 0x7FFFu + ((bits >> 16) & 1u);
+                        row_dst[j] = static_cast<uint16_t>(bits >> 16);
+                    }
+                }
+                if (k_valid < K_blk) {
+                    std::memset(row_dst + k_valid, 0,
+                                static_cast<std::size_t>(K_blk - k_valid) * sizeof(uint16_t));
+                }
+            }
+        });
+        if (m_valid < M_blk) {
+            std::memset(a_dst + static_cast<std::size_t>(m_valid) * K_blk, 0,
+                        static_cast<std::size_t>(M_blk - m_valid) * K_blk * sizeof(uint16_t));
+        }
+    }
+
     bool try_op_gemm_aie2_hw(const float* ap, const uint8_t* bp, float* cp,
                              std::size_t b_row_bytes, const GemmParams& p,
                              uint32_t& out_m_done) {
@@ -1949,7 +2108,7 @@ void flush_shmem_range(const void* ptr, std::size_t bytes) const noexcept {
         const bool dt_ok = (p.b_dtype == DType::F32 || p.b_dtype == DType::F16 ||
                             p.b_dtype == DType::BF16 || p.b_dtype == DType::Q8_0 ||
                             p.b_dtype == DType::Q4_0 || p.b_dtype == DType::Q4_K ||
-                            p.b_dtype == DType::Q6_K);
+                            p.b_dtype == DType::Q6_K || p.b_dtype == DType::NVFP4 || p.b_dtype == DType::NVFP4_SPLIT);
         if (!dt_ok) return false;
         const uint32_t blk_el = static_cast<uint32_t>(dtype_block_elements(p.b_dtype));
         const uint32_t blk_sz = static_cast<uint32_t>(dtype_block_bytes(p.b_dtype));
@@ -1959,117 +2118,111 @@ void flush_shmem_range(const void* ptr, std::size_t bytes) const noexcept {
             return false;
         }
 
+        // Build flat (m, k, n) tile schedule so CPU A/B pack + C scatter overlap 100% with NPU silicon
+        // even when N <= K.N (num_nt == 1, e.g. hybrid N=512/768/1024 slices)!
+        struct TileJob {
+            const Aie2Kernel* k;
+            uint32_t m0, m_valid;
+            uint32_t k0, k_valid;
+            uint32_t n0, n_valid;
+            bool first_k;
+            bool pack_a;
+            int a_slot;
+        };
         std::lock_guard<std::mutex> lock(hw_mu_);
+        const Aie2Kernel* kptr = select_aie2_kernel_gemm(p.M, p.K, p.N);
+        if (!kptr) return false;
+
+        std::vector<TileJob> jobs;
         uint32_t m0 = 0;
+        int cur_a_slot = -1;
         for (; m0 < p.M; ) {
             const uint32_t rem_m = p.M - m0;
             if (rem_m < 64u) break;
-            uint32_t m_step = 0;
-            for (uint32_t k0 = 0; k0 < p.K; ) {
-                const uint32_t rem_k = p.K - k0;
-                const Aie2Kernel* kptr = select_aie2_kernel(rem_m, rem_k, p.N);
-                if (!kptr) return false;
-                const Aie2Kernel& K = *kptr;
-                const uint32_t m_valid = std::min(rem_m, K.M);
-                const uint32_t k_valid = std::min(rem_k, K.K);
-                if (m_step == 0) m_step = m_valid;
-                else if (m_valid < m_step) return false; // shouldn't happen since target_m depends only on rem_m
-
-                // Convert A[m0..m0+m_valid, k0..k0+k_valid] -> scratch_a_bo_ once per (m0, k0)
-                auto* a_dst = static_cast<uint16_t*>(scratch_a_bo_.mapped);
-                pool_.parallel_for_capped(m_valid, p.max_threads, [&](std::size_t r_begin, std::size_t r_end) {
-                    for (std::size_t r = r_begin; r < r_end; ++r) {
-                        const float* row_src = ap + static_cast<std::size_t>(m0 + r) * p.K + k0;
-                        uint16_t* row_dst = a_dst + r * K.K;
-#if SI_XDNA_X86_64 && (defined(__GNUC__) || defined(__clang__))
-                        if (has_avx512_bf16_) {
-                            xdna_f32_to_bf16_u16_avx512(row_src, row_dst, k_valid);
-                        } else
-#endif
-                        {
-                            for (uint32_t j = 0; j < k_valid; ++j) {
-                                uint32_t bits; std::memcpy(&bits, row_src + j, 4);
-                                bits += 0x7FFFu + ((bits >> 16) & 1u);
-                                row_dst[j] = static_cast<uint16_t>(bits >> 16);
-                            }
-                        }
-                        if (k_valid < K.K) {
-                            std::memset(row_dst + k_valid, 0,
-                                        static_cast<std::size_t>(K.K - k_valid) * sizeof(uint16_t));
-                        }
-                    }
-                });
-                if (m_valid < K.M) {
-                    std::memset(a_dst + static_cast<std::size_t>(m_valid) * K.K, 0,
-                                static_cast<std::size_t>(K.M - m_valid) * K.K * sizeof(uint16_t));
+            const uint32_t m_valid = std::min(rem_m, kptr->M);
+            for (uint32_t k0 = 0; k0 < p.K; k0 += kptr->K) {
+                const uint32_t k_valid = std::min(p.K - k0, kptr->K);
+                cur_a_slot = (cur_a_slot < 0) ? 0 : (cur_a_slot ^ 1);
+                const uint32_t num_nt = (p.N + kptr->N - 1u) / kptr->N;
+                for (uint32_t ti = 0u; ti < num_nt; ++ti) {
+                    const uint32_t n0 = ti * kptr->N;
+                    const uint32_t n_valid = std::min(kptr->N, p.N - n0);
+                    jobs.push_back(TileJob{
+                        .k = kptr,
+                        .m0 = m0, .m_valid = m_valid,
+                        .k0 = k0, .k_valid = k_valid,
+                        .n0 = n0, .n_valid = n_valid,
+                        .first_k = (k0 == 0u),
+                        .pack_a = (ti == 0u),
+                        .a_slot = cur_a_slot,
+                    });
                 }
-                sync_bo_handle(scratch_a_bo_.handle, SYNC_DIRECT_TO_DEVICE, 0,
-                               align_page(static_cast<std::size_t>(K.M) * K.K * sizeof(uint16_t)));
-
-                // Double-buffered overlapped sweep over N tiles:
-                // CPU converts B[t] while Phoenix AIE2 NPU computes tile t-1!
-                const uint32_t num_nt = (p.N + K.N - 1u) / K.N;
-                const std::size_t b_sync_sz = align_page(static_cast<std::size_t>(K.N) * K.K * sizeof(uint16_t));
-                const std::size_t c_sync_sz = align_page(static_cast<std::size_t>(K.M) * K.N * sizeof(float));
-                const bool first_k = (k0 == 0u);
-
-                // Prime tile 0
-                {
-                    const uint32_t n_valid0 = std::min(K.N, p.N);
-                    pack_b_tile_bf16(p.b_dtype, bp, b_row_bytes, 0u, n_valid0, K.N,
-                                     k0, k_valid, K.K, blk_el, blk_sz,
-                                     static_cast<uint16_t*>(scratch_b_bo_[0].mapped), p.max_threads);
-                    sync_bo_handle(scratch_b_bo_[0].handle, SYNC_DIRECT_TO_DEVICE, 0, b_sync_sz);
-                }
-
-                sync_bo_handle(scratch_c_bo_[0].handle, SYNC_DIRECT_TO_DEVICE, 0, c_sync_sz);
-                uint64_t inflight_seq = 0;
-                if (!submit_aie2_tile(0, K, inflight_seq)) return false;
-
-                for (uint32_t ti = 1u; ti < num_nt; ++ti) {
-                    const int cur = static_cast<int>(ti & 1u);
-                    const int prev = cur ^ 1;
-                    const uint32_t n0_cur = ti * K.N;
-                    const uint32_t n_valid_cur = std::min(K.N, p.N - n0_cur);
-
-                    // Overlapped with NPU computing tile ti-1:
-                    pack_b_tile_bf16(p.b_dtype, bp, b_row_bytes, n0_cur, n_valid_cur, K.N,
-                                     k0, k_valid, K.K, blk_el, blk_sz,
-                                     static_cast<uint16_t*>(scratch_b_bo_[cur].mapped), p.max_threads);
-                    sync_bo_handle(scratch_b_bo_[cur].handle, SYNC_DIRECT_TO_DEVICE, 0, b_sync_sz);
-
-                    sync_bo_handle(scratch_c_bo_[cur].handle, SYNC_DIRECT_TO_DEVICE, 0, c_sync_sz);
-                    // Event-driven futex wait for tile ti-1, then immediately launch tile ti!
-                    if (!wait_aie2_tile(prev, inflight_seq)) return false;
-                    if (!submit_aie2_tile(cur, K, inflight_seq)) return false;
-
-                    // Overlapped with NPU computing tile ti: scatter/accumulate tile ti-1 output!
-#if SI_XDNA_X86_64 && (defined(__GNUC__) || defined(__clang__))
-                    flush_shmem_range(scratch_c_bo_[prev].mapped, static_cast<std::size_t>(m_valid) * K.N * sizeof(float));
-#endif
-                    const uint32_t n0_prev = (ti - 1u) * K.N;
-                    const uint32_t n_valid_prev = std::min(K.N, p.N - n0_prev);
-                    scatter_c_tile(static_cast<const float*>(scratch_c_bo_[prev].mapped), cp,
-                                   m0, m_valid, n0_prev, n_valid_prev, K.N, (p.ldc > 0u ? p.ldc : p.N), p.c_col_offset, p.max_threads,
-                                   p.alpha, p.beta, first_k);
-                }
-
-                // Wait for and scatter the final N tile
-                const int last = static_cast<int>((num_nt - 1u) & 1u);
-                if (!wait_aie2_tile(last, inflight_seq)) return false;
-#if SI_XDNA_X86_64 && (defined(__GNUC__) || defined(__clang__))
-                flush_shmem_range(scratch_c_bo_[last].mapped, static_cast<std::size_t>(m_valid) * K.N * sizeof(float));
-#endif
-                const uint32_t n0_last = (num_nt - 1u) * K.N;
-                const uint32_t n_valid_last = std::min(K.N, p.N - n0_last);
-                scatter_c_tile(static_cast<const float*>(scratch_c_bo_[last].mapped), cp,
-                               m0, m_valid, n0_last, n_valid_last, K.N, (p.ldc > 0u ? p.ldc : p.N), p.c_col_offset, p.max_threads,
-                               p.alpha, p.beta, first_k);
-
-                k0 += k_valid;
             }
-            m0 += m_step;
+            m0 += m_valid;
         }
+        if (jobs.empty()) return false;
+        last_cu_idx_ = static_cast<int>(kptr->cu_idx);
+        const uint32_t out_stride = (p.ldc > 0u) ? p.ldc : p.N;
+
+        auto prep_job = [&](int slot, const TileJob& j) {
+            const Aie2Kernel& K = *j.k;
+            if (j.pack_a) {
+                pack_a_tile_bf16(ap, p.K, j.m0, j.m_valid, K.M, j.k0, j.k_valid, K.K,
+                                 static_cast<uint16_t*>(scratch_a_bo_[j.a_slot].mapped), p.max_threads);
+                sync_bo_handle(scratch_a_bo_[j.a_slot].handle, SYNC_DIRECT_TO_DEVICE, 0,
+                               align_page(static_cast<std::size_t>(K.M) * K.K * sizeof(uint16_t)));
+            }
+            pack_b_tile_bf16(p.b_dtype, bp, b_row_bytes, j.n0, j.n_valid, K.N,
+                             j.k0, j.k_valid, K.K, blk_el, blk_sz,
+                             static_cast<uint16_t*>(scratch_b_bo_[slot].mapped), p.max_threads, p.K);
+            sync_bo_handle(scratch_b_bo_[slot].handle, SYNC_DIRECT_TO_DEVICE, 0,
+                           align_page(static_cast<std::size_t>(K.N) * K.K * sizeof(uint16_t)));
+            sync_bo_handle(scratch_c_bo_[slot].handle, SYNC_DIRECT_TO_DEVICE, 0,
+                           align_page(static_cast<std::size_t>(K.M) * K.N * sizeof(float)));
+        };
+
+        // Prime job 0
+        prep_job(0, jobs[0]);
+        uint64_t inflight_seq = 0;
+        if (!submit_aie2_tile(0, jobs[0].a_slot, *jobs[0].k, inflight_seq)) return false;
+
+        for (std::size_t ji = 1u; ji < jobs.size(); ++ji) {
+            const int cur = static_cast<int>(ji & 1u);
+            const int prev = cur ^ 1;
+            const TileJob& j_cur  = jobs[ji];
+            const TileJob& j_prev = jobs[ji - 1u];
+
+            // Overlapped with NPU executing job ji-1: prepare A (if new m0/k0) & B into alternate slots!
+            prep_job(cur, j_cur);
+
+            // Event-driven wait for job ji-1, then immediately launch job ji!
+            if (!wait_aie2_tile(prev, inflight_seq)) return false;
+            if (!submit_aie2_tile(cur, j_cur.a_slot, *j_cur.k, inflight_seq)) return false;
+
+            // Overlapped with NPU executing job ji: invalidate & scatter job ji-1 output!
+#if SI_XDNA_X86_64 && (defined(__GNUC__) || defined(__clang__))
+            flush_shmem_range(scratch_c_bo_[prev].mapped,
+                              static_cast<std::size_t>(j_prev.m_valid) * j_prev.k->N * sizeof(float));
+#endif
+            scatter_c_tile(static_cast<const float*>(scratch_c_bo_[prev].mapped), cp,
+                           j_prev.m0, j_prev.m_valid, j_prev.n0, j_prev.n_valid,
+                           j_prev.k->N, out_stride, p.c_col_offset, p.max_threads,
+                           p.alpha, p.beta, j_prev.first_k);
+        }
+
+        // Wait for and scatter the final job
+        const int last = static_cast<int>((jobs.size() - 1u) & 1u);
+        const TileJob& j_last = jobs.back();
+        if (!wait_aie2_tile(last, inflight_seq)) return false;
+#if SI_XDNA_X86_64 && (defined(__GNUC__) || defined(__clang__))
+        flush_shmem_range(scratch_c_bo_[last].mapped,
+                          static_cast<std::size_t>(j_last.m_valid) * j_last.k->N * sizeof(float));
+#endif
+        scatter_c_tile(static_cast<const float*>(scratch_c_bo_[last].mapped), cp,
+                       j_last.m0, j_last.m_valid, j_last.n0, j_last.n_valid,
+                       j_last.k->N, out_stride, p.c_col_offset, p.max_threads,
+                       p.alpha, p.beta, j_last.first_k);
+
         out_m_done = m0;
         return m0 > 0u;
     }
@@ -2086,12 +2239,13 @@ void flush_shmem_range(const void* ptr, std::size_t bytes) const noexcept {
     uint32_t syncobj_handle_ = AMDXDNA_INVALID_FENCE_HANDLE;
     bool hwctx_ready_ = false;
     bool aie2_ready_ = false;
+    int last_cu_idx_ = -1;
     bool has_avx512_vnni_ = false;
     bool has_avx512_bf16_ = false;
     bool has_clflushopt_ = false;
     std::string xclbin_dir_;
     std::vector<Aie2Kernel> aie2_kernels_;
-    RawBo scratch_a_bo_{};
+    RawBo scratch_a_bo_[2]{};
     RawBo scratch_b_bo_[2]{};
     RawBo scratch_c_bo_[2]{};
     RawBo scratch_cmd_bo_[2]{};

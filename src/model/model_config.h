@@ -58,6 +58,13 @@ struct ModelConfig {
     float weight_bytes_per_param = 0.0f;   // Optional exact compressed B/param hint for VRAM planner (NVFP4=0.5625)
     std::vector<float> layer_rope_theta;   // Optional per-layer RoPE theta (0 = NoPE full-attn in Muse Glimmer)
     std::vector<uint8_t> layer_is_full_attn; // Optional per-layer full-attention mask from layer_types
+    std::vector<uint32_t> layer_head_dim;  // Optional per-layer head_dim (Gemma 4: 256 sliding / 512 global)
+    std::vector<uint32_t> layer_rope_dim;  // Optional per-layer partial RoPE dim (Gemma 4: 256 sliding / 128 global)
+    bool has_v_norm = false;               // Parameter-free per-head RMSNorm on V (Gemma 4)
+    bool attn_k_eq_v = false;              // Global full-attention layers tie V = K pre-RoPE (Gemma 4)
+    float attn_scale = 0.0f;               // Explicit attention dot-product scale (0 = 1/sqrt(hd); Gemma 4 = 1.0)
+    bool parallel_dense_and_moe = false;   // Parallel dense MLP + sparse MoE per layer (Gemma 4 26B-A4B)
+    bool gemma4_router = false;            // Gemma 4 router: weightless RMSNorm * router_scale / sqrt(H) + per_expert_scale
 
     // DeepSeek Multi-Head Latent Attention (MLA) parameters (0 when standard MHA/GQA)
     uint32_t kv_lora_rank = 0;
@@ -155,6 +162,17 @@ struct ModelConfig {
     }
     uint32_t layer_num_kv_heads(uint32_t l) const noexcept {
         return (l < layer_kv_heads.size()) ? layer_kv_heads[l] : num_kv_heads;
+    }
+    uint32_t layer_hd(uint32_t l) const noexcept {
+        return (l < layer_head_dim.size() && layer_head_dim[l] > 0u) ? layer_head_dim[l] : head_dim;
+    }
+    uint32_t layer_rdim(uint32_t l) const noexcept {
+        return (l < layer_rope_dim.size()) ? layer_rope_dim[l] : rope_dim;
+    }
+    bool is_full_attn_layer(uint32_t l) const noexcept {
+        if (l < layer_is_full_attn.size()) return layer_is_full_attn[l] != 0u;
+        if (sliding_window_pattern > 0u) return ((l + 1u) % sliding_window_pattern == 0u);
+        return sliding_window == 0u;
     }
     uint32_t layer_dense_ffn(uint32_t l) const noexcept {
         return (l < layer_ffn_len.size()) ? layer_ffn_len[l] : intermediate_size;

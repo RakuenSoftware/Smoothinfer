@@ -46,7 +46,8 @@ shared uint  sKV[32u * QKV_STRIDE];    // HD=128:  8,704 B (stages Q once, then 
 shared float sS[4u * 16u * 32u];       //          8,192 B (16x32 scores + 2x16x16 O rescale/store!)
 shared uint  sP[4u * 16u * P_STRIDE];  //          5,120 B
 shared float sAlpha[4u * 16u];         //            256 B
-shared float sInvL[4u * 16u];          //            256 B  -> Total 22,528 B (2 WGs/CU on RDNA3!)
+shared float sInvL[4u * 16u];          //            256 B
+shared uint  sNvfp4Pair[256u];         //          1,024 B  -> Total 23,552 B (2 WGs/CU on RDNA3!)
 
 uint pack_f16_rte(vec2 v) {
     uint lo = uint(float16BitsToUint16(float16_t(v.x)));
@@ -54,10 +55,11 @@ uint pack_f16_rte(vec2 v) {
     return lo | (hi << 16u);
 }
 
-const float kFp4Lut[16] = float[16](
-    0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
-   -0.0,-0.5,-1.0,-1.5,-2.0,-3.0,-4.0,-6.0
-);
+uint nvfp4_nib_to_f16bits(uint nib) {
+    uint m = nib & 7u;
+    uint h = (m == 0u) ? 0u : ((m == 1u) ? 0x3800u : ((m == 2u) ? 0x3C00u : ((m == 3u) ? 0x3E00u : (0x4000u + ((m - 4u) << 9u)))));
+    return h | ((nib & 8u) << 12u);
+}
 
 float fp8_e4m3_pos_to_f32(uint u) {
     uint v = u & 0x7Fu;
@@ -87,9 +89,7 @@ uint load_kv_pair_f16(bool is_v, uint base_w, uint pair_idx) {
         float sc  = hsc * fp8_e4m3_pos_to_f32(fp8);
         uint w    = is_v ? V[base_w + 1u + sc_w + (pair_idx >> 2u)] : K[base_w + 1u + sc_w + (pair_idx >> 2u)];
         uint sh   = (pair_idx & 3u) * 8u;
-        float a   = kFp4Lut[(w >> sh) & 0x0Fu] * sc;
-        float b   = kFp4Lut[(w >> (sh + 4u)) & 0x0Fu] * sc;
-        return pack_f16_rte(vec2(a, b));
+        return packHalf2x16(unpackHalf2x16(sNvfp4Pair[(w >> sh) & 0xFFu]) * sc);
     }
     uint d = pair_idx << 1u;
     float a = is_v ? uintBitsToFloat(V[base_w + d])      : uintBitsToFloat(K[base_w + d]);
@@ -108,6 +108,13 @@ void main() {
 
     uint kv_h    = h / (pc.n_heads / pc.n_kv_heads);
     uint h_words = (pc.kv_dtype == 0u) ? HD : ((pc.kv_dtype == 1u) ? HD_U32 : ((pc.kv_dtype == 2u) ? (1u + (HD >> 2u)) : (1u + ((((HD + 15u) >> 4u) + 3u) >> 2u) + ((((HD + 1u) >> 1u) + 3u) >> 2u))));
+
+    if (pc.kv_dtype == 5u) {
+        uint b0 = tid;
+        uint b1 = tid + 128u;
+        sNvfp4Pair[b0] = nvfp4_nib_to_f16bits(b0 & 15u) | (nvfp4_nib_to_f16bits(b0 >> 4u) << 16u);
+        sNvfp4Pair[b1] = nvfp4_nib_to_f16bits(b1 & 15u) | (nvfp4_nib_to_f16bits(b1 >> 4u) << 16u);
+    }
 
     // 1. Stage Q[q_wg..q_wg+63] into subgroup registers mQ[HD_TILES] in two 32-row halves via sKV!
     coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> mQ[HD_TILES];
@@ -182,15 +189,48 @@ void main() {
         uint tile_n = min(32u, wg_max_kv - t0);
 
         // 2a. Cooperatively load K[t0..t0+tile_n-1] -> sKV
-        for (uint idx = tid; idx < 32u * HD_U32; idx += 128u) {
-            uint kt = idx / HD_U32;
-            uint p  = idx % HD_U32;
-            uint val = 0u;
-            if (kt < tile_n) {
+        if (pc.kv_dtype == 5u) {
+            const uint NW = HD >> 3u;
+            const uint SC_W = (((HD + 15u) >> 4u) + 3u) >> 2u;
+            const uint TOK_STEP = 128u / NW;
+            uint local_tok = tid / NW;
+            uint w_idx = tid % NW;
+            uint sub_base = lane & ~(NW - 1u);
+            uint blk = w_idx >> 1u;
+            uint fp8_sh = (blk & 3u) * 8u;
+            for (uint t_step = 0u; t_step < 32u; t_step += TOK_STEP) {
+                uint kt = t_step + local_tok;
+                uint dst_base = kt * QKV_STRIDE + (w_idx << 2u);
                 uint kv_base = ((t0 + kt) * pc.n_kv_heads + kv_h) * h_words;
-                val = load_kv_pair_f16(false, kv_base, p);
+                uint hdr = (kt < tile_n && w_idx <= SC_W) ? K[kv_base + w_idx] : 0u;
+                float hsc = uintBitsToFloat(subgroupShuffle(hdr, sub_base));
+                uint sc_w_val = subgroupShuffle(hdr, sub_base + 1u + (blk >> 2u));
+                if (kt < tile_n) {
+                    uint fp8 = (sc_w_val >> fp8_sh) & 0xFFu;
+                    float sc = hsc * fp8_e4m3_pos_to_f32(fp8);
+                    uint w = K[kv_base + 1u + SC_W + w_idx];
+                    sKV[dst_base + 0u] = packHalf2x16(unpackHalf2x16(sNvfp4Pair[ w         & 0xFFu]) * sc);
+                    sKV[dst_base + 1u] = packHalf2x16(unpackHalf2x16(sNvfp4Pair[(w >>  8u) & 0xFFu]) * sc);
+                    sKV[dst_base + 2u] = packHalf2x16(unpackHalf2x16(sNvfp4Pair[(w >> 16u) & 0xFFu]) * sc);
+                    sKV[dst_base + 3u] = packHalf2x16(unpackHalf2x16(sNvfp4Pair[(w >> 24u) & 0xFFu]) * sc);
+                } else {
+                    sKV[dst_base + 0u] = 0u;
+                    sKV[dst_base + 1u] = 0u;
+                    sKV[dst_base + 2u] = 0u;
+                    sKV[dst_base + 3u] = 0u;
+                }
             }
-            sKV[kt * QKV_STRIDE + p] = val;
+        } else {
+            for (uint idx = tid; idx < 32u * HD_U32; idx += 128u) {
+                uint kt = idx / HD_U32;
+                uint p  = idx % HD_U32;
+                uint val = 0u;
+                if (kt < tile_n) {
+                    uint kv_base = ((t0 + kt) * pc.n_kv_heads + kv_h) * h_words;
+                    val = load_kv_pair_f16(false, kv_base, p);
+                }
+                sKV[kt * QKV_STRIDE + p] = val;
+            }
         }
         barrier();
 
@@ -214,15 +254,48 @@ void main() {
         barrier();
 
         // 2c. Cooperatively load V[t0..t0+tile_n-1] -> sKV
-        for (uint idx = tid; idx < 32u * HD_U32; idx += 128u) {
-            uint kt = idx / HD_U32;
-            uint p  = idx % HD_U32;
-            uint val = 0u;
-            if (kt < tile_n) {
+        if (pc.kv_dtype == 5u) {
+            const uint NW = HD >> 3u;
+            const uint SC_W = (((HD + 15u) >> 4u) + 3u) >> 2u;
+            const uint TOK_STEP = 128u / NW;
+            uint local_tok = tid / NW;
+            uint w_idx = tid % NW;
+            uint sub_base = lane & ~(NW - 1u);
+            uint blk = w_idx >> 1u;
+            uint fp8_sh = (blk & 3u) * 8u;
+            for (uint t_step = 0u; t_step < 32u; t_step += TOK_STEP) {
+                uint kt = t_step + local_tok;
+                uint dst_base = kt * QKV_STRIDE + (w_idx << 2u);
                 uint kv_base = ((t0 + kt) * pc.n_kv_heads + kv_h) * h_words;
-                val = load_kv_pair_f16(true, kv_base, p);
+                uint hdr = (kt < tile_n && w_idx <= SC_W) ? V[kv_base + w_idx] : 0u;
+                float hsc = uintBitsToFloat(subgroupShuffle(hdr, sub_base));
+                uint sc_w_val = subgroupShuffle(hdr, sub_base + 1u + (blk >> 2u));
+                if (kt < tile_n) {
+                    uint fp8 = (sc_w_val >> fp8_sh) & 0xFFu;
+                    float sc = hsc * fp8_e4m3_pos_to_f32(fp8);
+                    uint w = V[kv_base + 1u + SC_W + w_idx];
+                    sKV[dst_base + 0u] = packHalf2x16(unpackHalf2x16(sNvfp4Pair[ w         & 0xFFu]) * sc);
+                    sKV[dst_base + 1u] = packHalf2x16(unpackHalf2x16(sNvfp4Pair[(w >>  8u) & 0xFFu]) * sc);
+                    sKV[dst_base + 2u] = packHalf2x16(unpackHalf2x16(sNvfp4Pair[(w >> 16u) & 0xFFu]) * sc);
+                    sKV[dst_base + 3u] = packHalf2x16(unpackHalf2x16(sNvfp4Pair[(w >> 24u) & 0xFFu]) * sc);
+                } else {
+                    sKV[dst_base + 0u] = 0u;
+                    sKV[dst_base + 1u] = 0u;
+                    sKV[dst_base + 2u] = 0u;
+                    sKV[dst_base + 3u] = 0u;
+                }
             }
-            sKV[kt * QKV_STRIDE + p] = val;
+        } else {
+            for (uint idx = tid; idx < 32u * HD_U32; idx += 128u) {
+                uint kt = idx / HD_U32;
+                uint p  = idx % HD_U32;
+                uint val = 0u;
+                if (kt < tile_n) {
+                    uint kv_base = ((t0 + kt) * pc.n_kv_heads + kv_h) * h_words;
+                    val = load_kv_pair_f16(true, kv_base, p);
+                }
+                sKV[kt * QKV_STRIDE + p] = val;
+            }
         }
 
         // 2d. Online softmax per subgroup (overlaps with V global loads!)

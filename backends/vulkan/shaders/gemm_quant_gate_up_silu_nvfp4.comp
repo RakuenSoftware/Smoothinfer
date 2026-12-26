@@ -1,11 +1,14 @@
 #version 450
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
 
 layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) readonly buffer BufA  { vec4 A4[]; };
-layout(set = 0, binding = 1) readonly buffer BufWg { uint Wg[]; };
-layout(set = 0, binding = 2) readonly buffer BufWu { uint Wu[]; };
+layout(set = 0, binding = 1) readonly buffer BufWg { uvec2 Wg2[]; };
+layout(set = 0, binding = 2) readonly buffer BufWu { uvec2 Wu2[]; };
 layout(set = 0, binding = 3) writeonly buffer BufOut { float Out[]; };
 
 layout(push_constant) uniform Push {
@@ -13,6 +16,22 @@ layout(push_constant) uniform Push {
     uint K;
     uint use_gelu;
 } pc;
+
+shared uint sNvfp4Pair[256u];
+const uint kFp4HiByte[8] = uint[8](0x00u, 0x38u, 0x3Cu, 0x3Eu, 0x40u, 0x42u, 0x44u, 0x46u);
+
+uint make_nvfp4_pair(uint b8) {
+    uint lo = b8 & 0x0Fu;
+    uint hi = b8 >> 4u;
+    uint h0 = (kFp4HiByte[lo & 7u] | ((lo & 8u) << 4u)) << 8u;
+    uint h1 = (kFp4HiByte[hi & 7u] | ((hi & 8u) << 4u)) << 24u;
+    return h0 | h1;
+}
+
+vec2 pair_f32(uint b8) {
+    uint u = sNvfp4Pair[b8];
+    return vec2(uint16BitsToFloat16(u16vec2(uint16_t(u & 0xFFFFu), uint16_t(u >> 16u))));
+}
 
 float fp8_e4m3_pos_to_f32(uint u) {
     uint v = u & 0x7Fu;
@@ -22,42 +41,44 @@ float fp8_e4m3_pos_to_f32(uint u) {
     return uintBitsToFloat(((e + 120u) << 23u) | (m << 20u));
 }
 
-float e2m1_x2(uint nib) {
-    float mag2 = float((0xC8643210u >> ((nib & 7u) << 2u)) & 0xFu);
-    return ((nib & 8u) != 0u) ? -mag2 : mag2;
-}
-
-float dot8_x2(vec4 x0, vec4 x1, uint w) {
-    return fma(x0.x, e2m1_x2( w         & 0x0Fu),
-           fma(x0.y, e2m1_x2((w >>  4u) & 0x0Fu),
-           fma(x0.z, e2m1_x2((w >>  8u) & 0x0Fu),
-           fma(x0.w, e2m1_x2((w >> 12u) & 0x0Fu),
-           fma(x1.x, e2m1_x2((w >> 16u) & 0x0Fu),
-           fma(x1.y, e2m1_x2((w >> 20u) & 0x0Fu),
-           fma(x1.z, e2m1_x2((w >> 24u) & 0x0Fu),
-               x1.w * e2m1_x2((w >> 28u) & 0x0Fu))))))));
+float dot8_fast(vec4 x0, vec4 x1, uint w) {
+    vec2 s = x0.xy * pair_f32( w         & 0xFFu);
+    s = fma(x0.zw, pair_f32((w >>  8u) & 0xFFu), s);
+    s = fma(x1.xy, pair_f32((w >> 16u) & 0xFFu), s);
+    s = fma(x1.zw, pair_f32( w >> 24u         ), s);
+    return s.x + s.y;
 }
 
 void main() {
     uint lane = gl_LocalInvocationID.x;
     uint ly   = gl_LocalInvocationID.y;
+    uint tid  = ly * 32u + lane;
+    sNvfp4Pair[tid]        = make_nvfp4_pair(tid);
+    sNvfp4Pair[tid + 128u] = make_nvfp4_pair(tid + 128u);
+    barrier();
+
     uint col  = gl_WorkGroupID.x * 4u + ly;
     if (col >= pc.N) return;
 
-    uint nb64      = pc.K >> 6u;
-    uint row_words = nb64 * 10u;
-    uint base      = col * row_words;
-    uint sb        = lane & 3u;
+    uint nb64   = pc.K >> 6u;
+    uint row_v2 = nb64 * 5u;
+    uint base   = col * row_v2;
+    uint sb     = lane & 3u;
+    uint grp0   = lane & ~3u;
 
     float ag = 0.0, au = 0.0;
     for (uint blk = lane >> 2u; blk < nb64; blk += 8u) {
-        uint bw = base + blk * 10u;
+        uint b = base + blk * 5u;
+        uvec2 hg = (sb == 0u) ? Wg2[b] : uvec2(0u);
+        uvec2 hu = (sb == 0u) ? Wu2[b] : uvec2(0u);
+        uvec2 wg = Wg2[b + 1u + sb];
+        uvec2 wu = Wu2[b + 1u + sb];
         uint ab = (blk << 4u) + (sb << 2u);
         vec4 x0 = A4[ab + 0u], x1 = A4[ab + 1u], x2 = A4[ab + 2u], x3 = A4[ab + 3u];
-        float scg = 0.5 * uintBitsToFloat(Wg[bw + 0u]) * fp8_e4m3_pos_to_f32((Wg[bw + 1u] >> (sb * 8u)) & 0xFFu);
-        float scu = 0.5 * uintBitsToFloat(Wu[bw + 0u]) * fp8_e4m3_pos_to_f32((Wu[bw + 1u] >> (sb * 8u)) & 0xFFu);
-        ag = fma(dot8_x2(x0, x1, Wg[bw + 2u + (sb << 1u)]) + dot8_x2(x2, x3, Wg[bw + 3u + (sb << 1u)]), scg, ag);
-        au = fma(dot8_x2(x0, x1, Wu[bw + 2u + (sb << 1u)]) + dot8_x2(x2, x3, Wu[bw + 3u + (sb << 1u)]), scu, au);
+        float scg = uintBitsToFloat(subgroupShuffle(hg.x, grp0)) * fp8_e4m3_pos_to_f32((subgroupShuffle(hg.y, grp0) >> (sb * 8u)) & 0xFFu);
+        float scu = uintBitsToFloat(subgroupShuffle(hu.x, grp0)) * fp8_e4m3_pos_to_f32((subgroupShuffle(hu.y, grp0) >> (sb * 8u)) & 0xFFu);
+        ag = fma(dot8_fast(x0, x1, wg.x) + dot8_fast(x2, x3, wg.y), scg, ag);
+        au = fma(dot8_fast(x0, x1, wu.x) + dot8_fast(x2, x3, wu.y), scu, au);
     }
     float g = subgroupAdd(ag);
     float u = subgroupAdd(au);

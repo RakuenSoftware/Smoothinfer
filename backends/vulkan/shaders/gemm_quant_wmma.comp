@@ -50,7 +50,24 @@ const uint SB_BUF_STRIDE = 128u * SB_STRIDE_U32;  // 2,304 uint32 = 9,216 B
 
 shared uint sA[2u * SA_BUF_STRIDE];   // 9,216 B
 shared uint sB[2u * SB_BUF_STRIDE];   // 18,432 B
-shared float sC[4u * 256u];           // 4,096 B -> Total 31,744 B (< 32 KB -> 2 WGs/CU on RDNA3!)
+shared float sC[4u * 256u];           // 4,096 B
+shared uint sNvfp4Pair[256u];         // 1,024 B (only live for B_DTYPE==10u; total 32,768 B -> 2 WGs/CU!)
+
+const uint kFp4HiByte[8] = uint[8](0x00u, 0x38u, 0x3Cu, 0x3Eu, 0x40u, 0x42u, 0x44u, 0x46u);
+uint make_nvfp4_pair(uint b8) {
+    uint lo = b8 & 0x0Fu;
+    uint hi = b8 >> 4u;
+    uint h0 = (kFp4HiByte[lo & 7u] | ((lo & 8u) << 4u)) << 8u;
+    uint h1 = (kFp4HiByte[hi & 7u] | ((hi & 8u) << 4u)) << 24u;
+    return h0 | h1;
+}
+float fp8_e4m3_pos_to_f32(uint u) {
+    uint v = u & 0x7Fu;
+    uint e = (v >> 3u) & 0x0Fu;
+    uint m = v & 0x07u;
+    if (e == 0u) return float(m) * (1.0 / 512.0);
+    return uintBitsToFloat(((e + 120u) << 23u) | (m << 20u));
+}
 
 const float kFp4Lut[16] = float[16](
     0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
@@ -322,31 +339,68 @@ void dequant_store_b(uint k0, uint n_g, bool n_ok, uint sb_dst, uint nb32, uint 
             sB[sb_dst + (g << 1u) + 1u] = pack_f16_rte(vec2(v2, v3));
         }
     } else if (B_DTYPE == 10u) {
-        uint blk  = k0 >> 6u;
+        uint blk      = k0 >> 6u;
         uint half_idx = (k0 >> 5u) & 1u;
-        uint bw   = (n_g * (nb32 >> 1u) + blk) * 10u;
+        uint w0, w1, w2, w3;
         if (half_idx == 0u) {
-            q4_h0 = B[bw + 0u];
-            q4_h1 = B[bw + 1u];
+            uint bw = (n_g * (nb32 >> 1u) + blk) * 10u;
+            q4_h0 = B[bw + 0u]; q4_h1 = B[bw + 1u];
+            w0    = B[bw + 2u]; w1    = B[bw + 3u];
+            w2    = B[bw + 4u]; w3    = B[bw + 5u];
+            q4_q4 = B[bw + 6u]; q4_q5 = B[bw + 7u];
+            q4_q6 = B[bw + 8u]; q4_q7 = B[bw + 9u];
+        } else {
+            w0 = q4_q4; w1 = q4_q5; w2 = q4_q6; w3 = q4_q7;
         }
-        float d_b = uintBitsToFloat(q4_h0) * 0.5;
+        float d_b = uintBitsToFloat(q4_h0);
         uint sp   = q4_h1 >> (half_idx * 16u);
-        f16vec2 hsc0 = f16vec2(float16_t(d_b * fp8_e4m3_to_f32(sp & 0x7Fu)));
-        f16vec2 hsc1 = f16vec2(float16_t(d_b * fp8_e4m3_to_f32((sp >> 8u) & 0x7Fu)));
-        const f16vec2 k1024 = f16vec2(float16_t(1024.0));
-        uint qw   = bw + 2u + (half_idx << 2u);
-        for (uint g = 0u; g < 4u; ++g) {
-            uint w = B[qw + g];
-            f16vec2 hsc = (g < 2u) ? hsc0 : hsc1;
-            for (uint b = 0u; b < 4u; ++b) {
-                uint b8 = (w >> (b * 8u)) & 0xFFu;
-                uint m0 = (0xC8643210u >> ((b8 & 7u) << 2u)) & 0xFu;
-                uint m1 = (0xC8643210u >> (((b8 >> 4u) & 7u) << 2u)) & 0xFu;
-                uint sgn = ((b8 & 0x08u) << 12u) | ((b8 & 0x80u) << 24u);
-                uint u_abs = pack_h2(bits_to_f16x2(0x64006400u | m0 | (m1 << 16u)) - k1024);
-                sB[sb_dst + (g << 2u) + b] = pack_h2(bits_to_f16x2(u_abs ^ sgn) * hsc);
-            }
-        }
+        f16vec2 hsc0 = f16vec2(float16_t(d_b * fp8_e4m3_pos_to_f32(sp & 0xFFu)));
+        f16vec2 hsc1 = f16vec2(float16_t(d_b * fp8_e4m3_pos_to_f32((sp >> 8u) & 0xFFu)));
+        sB[sb_dst +  0u] = pack_h2(bits_to_f16x2(sNvfp4Pair[ w0         & 0xFFu]) * hsc0);
+        sB[sb_dst +  1u] = pack_h2(bits_to_f16x2(sNvfp4Pair[(w0 >>  8u) & 0xFFu]) * hsc0);
+        sB[sb_dst +  2u] = pack_h2(bits_to_f16x2(sNvfp4Pair[(w0 >> 16u) & 0xFFu]) * hsc0);
+        sB[sb_dst +  3u] = pack_h2(bits_to_f16x2(sNvfp4Pair[ w0 >> 24u         ]) * hsc0);
+        sB[sb_dst +  4u] = pack_h2(bits_to_f16x2(sNvfp4Pair[ w1         & 0xFFu]) * hsc0);
+        sB[sb_dst +  5u] = pack_h2(bits_to_f16x2(sNvfp4Pair[(w1 >>  8u) & 0xFFu]) * hsc0);
+        sB[sb_dst +  6u] = pack_h2(bits_to_f16x2(sNvfp4Pair[(w1 >> 16u) & 0xFFu]) * hsc0);
+        sB[sb_dst +  7u] = pack_h2(bits_to_f16x2(sNvfp4Pair[ w1 >> 24u         ]) * hsc0);
+        sB[sb_dst +  8u] = pack_h2(bits_to_f16x2(sNvfp4Pair[ w2         & 0xFFu]) * hsc1);
+        sB[sb_dst +  9u] = pack_h2(bits_to_f16x2(sNvfp4Pair[(w2 >>  8u) & 0xFFu]) * hsc1);
+        sB[sb_dst + 10u] = pack_h2(bits_to_f16x2(sNvfp4Pair[(w2 >> 16u) & 0xFFu]) * hsc1);
+        sB[sb_dst + 11u] = pack_h2(bits_to_f16x2(sNvfp4Pair[ w2 >> 24u         ]) * hsc1);
+        sB[sb_dst + 12u] = pack_h2(bits_to_f16x2(sNvfp4Pair[ w3         & 0xFFu]) * hsc1);
+        sB[sb_dst + 13u] = pack_h2(bits_to_f16x2(sNvfp4Pair[(w3 >>  8u) & 0xFFu]) * hsc1);
+        sB[sb_dst + 14u] = pack_h2(bits_to_f16x2(sNvfp4Pair[(w3 >> 16u) & 0xFFu]) * hsc1);
+        sB[sb_dst + 15u] = pack_h2(bits_to_f16x2(sNvfp4Pair[ w3 >> 24u         ]) * hsc1);
+    } else if (B_DTYPE == 11u) {
+        // NVFP4_SPLIT: per-row [packed_e2m1[K/2] | fp8_scale[K/16]] (32 elems = 16B nibbles + 2B scales)
+        uint nib_cols = pc.K >> 1u;
+        uint sc_cols  = pc.K >> 4u;
+        uint row_byte = n_g * (nib_cols + sc_cols);
+        uint nib_off  = row_byte + (k0 >> 1u);
+        uint sc_off   = row_byte + nib_cols + (k0 >> 4u);
+        f16vec2 hsc0 = f16vec2(float16_t(fp8_e4m3_pos_to_f32(read_u8(sc_off + 0u))));
+        f16vec2 hsc1 = f16vec2(float16_t(fp8_e4m3_pos_to_f32(read_u8(sc_off + 1u))));
+        uint w0 = read_u32(nib_off +  0u);
+        uint w1 = read_u32(nib_off +  4u);
+        uint w2 = read_u32(nib_off +  8u);
+        uint w3 = read_u32(nib_off + 12u);
+        sB[sb_dst +  0u] = pack_h2(bits_to_f16x2(sNvfp4Pair[ w0         & 0xFFu]) * hsc0);
+        sB[sb_dst +  1u] = pack_h2(bits_to_f16x2(sNvfp4Pair[(w0 >>  8u) & 0xFFu]) * hsc0);
+        sB[sb_dst +  2u] = pack_h2(bits_to_f16x2(sNvfp4Pair[(w0 >> 16u) & 0xFFu]) * hsc0);
+        sB[sb_dst +  3u] = pack_h2(bits_to_f16x2(sNvfp4Pair[ w0 >> 24u         ]) * hsc0);
+        sB[sb_dst +  4u] = pack_h2(bits_to_f16x2(sNvfp4Pair[ w1         & 0xFFu]) * hsc0);
+        sB[sb_dst +  5u] = pack_h2(bits_to_f16x2(sNvfp4Pair[(w1 >>  8u) & 0xFFu]) * hsc0);
+        sB[sb_dst +  6u] = pack_h2(bits_to_f16x2(sNvfp4Pair[(w1 >> 16u) & 0xFFu]) * hsc0);
+        sB[sb_dst +  7u] = pack_h2(bits_to_f16x2(sNvfp4Pair[ w1 >> 24u         ]) * hsc0);
+        sB[sb_dst +  8u] = pack_h2(bits_to_f16x2(sNvfp4Pair[ w2         & 0xFFu]) * hsc1);
+        sB[sb_dst +  9u] = pack_h2(bits_to_f16x2(sNvfp4Pair[(w2 >>  8u) & 0xFFu]) * hsc1);
+        sB[sb_dst + 10u] = pack_h2(bits_to_f16x2(sNvfp4Pair[(w2 >> 16u) & 0xFFu]) * hsc1);
+        sB[sb_dst + 11u] = pack_h2(bits_to_f16x2(sNvfp4Pair[ w2 >> 24u         ]) * hsc1);
+        sB[sb_dst + 12u] = pack_h2(bits_to_f16x2(sNvfp4Pair[ w3         & 0xFFu]) * hsc1);
+        sB[sb_dst + 13u] = pack_h2(bits_to_f16x2(sNvfp4Pair[(w3 >>  8u) & 0xFFu]) * hsc1);
+        sB[sb_dst + 14u] = pack_h2(bits_to_f16x2(sNvfp4Pair[(w3 >> 16u) & 0xFFu]) * hsc1);
+        sB[sb_dst + 15u] = pack_h2(bits_to_f16x2(sNvfp4Pair[ w3 >> 24u         ]) * hsc1);
     }
 }
 
@@ -422,6 +476,11 @@ void main() {
     uint m_wg = tile_m * 64u;
     uint n_wg = tile_n * 128u;
     if (m_wg >= pc.M || n_wg >= pc.N) return;
+    if (B_DTYPE == 10u || B_DTYPE == 11u) {
+        sNvfp4Pair[tid]        = make_nvfp4_pair(tid);
+        sNvfp4Pair[tid + 128u] = make_nvfp4_pair(tid + 128u);
+        barrier();
+    }
 
     coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> mC00 =
         coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
