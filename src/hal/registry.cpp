@@ -48,6 +48,7 @@ std::string format_quants_bitmask(uint64_t quants) {
         {QuantBit::FP8_E4M3, "fp8"},
         {QuantBit::I8, "i8"},
         {QuantBit::MXFP4, "mxfp4"},
+        {QuantBit::NVFP4, "nvfp4"},
     };
     std::string out;
     for (const auto& e : kEntries) {

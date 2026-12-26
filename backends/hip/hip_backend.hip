@@ -1841,7 +1841,7 @@ k_postnorm_add_prenorm(const float* __restrict__ x, const float* __restrict__ h_
 __global__ void __launch_bounds__(256)
 k_rmsnorm(const float* __restrict__ x, const float* __restrict__ w, float* __restrict__ y,
           uint32_t rows, uint32_t cols, float eps, uint32_t add_one,
-          uint32_t slice_off, uint32_t slice_cols) {
+          uint32_t slice_off, uint32_t slice_cols, uint2* __restrict__ y_f16 = nullptr) {
     const uint32_t row = blockIdx.x;
     if (row >= rows) return;
     __shared__ float s_warp[8];
@@ -1915,6 +1915,14 @@ k_rmsnorm(const float* __restrict__ x, const float* __restrict__ w, float* __res
                 : make_float4(vx.x * inv_rms * vw.x, vx.y * inv_rms * vw.y,
                               vx.z * inv_rms * vw.z, vx.w * inv_rms * vw.w);
             y4[c] = wy;
+            if (y_f16) {
+#if defined(__HIP_DEVICE_COMPILE__)
+                union { __fp16 h[2]; uint32_t u; } p0, p1;
+                p0.h[0] = static_cast<__fp16>(wy.x); p0.h[1] = static_cast<__fp16>(wy.y);
+                p1.h[0] = static_cast<__fp16>(wy.z); p1.h[1] = static_cast<__fp16>(wy.w);
+                y_f16[static_cast<std::size_t>(row) * c4 + c] = make_uint2(p0.u, p1.u);
+#endif
+            }
         }
     } else {
         for (uint32_t c = tid; c < cols; c += 256u) {
@@ -1954,7 +1962,8 @@ __global__ void k_postnorm_add_rmsnorm(const float* __restrict__ a, const float*
                                        float* __restrict__ h_out, float* __restrict__ y_norm,
                                        uint32_t rows, uint32_t cols,
                                        float post_eps, uint32_t post_add_one,
-                                       float next_eps, uint32_t next_add_one) {
+                                       float next_eps, uint32_t next_add_one,
+                                       uint2* __restrict__ y_f16 = nullptr) {
     const uint32_t row = blockIdx.x;
     if (row >= rows) return;
     __shared__ float s_warp[16];
@@ -2002,8 +2011,17 @@ __global__ void k_postnorm_add_rmsnorm(const float* __restrict__ a, const float*
             const float n1 = next_add_one ? (1.0f + wn.y) : wn.y;
             const float n2 = next_add_one ? (1.0f + wn.z) : wn.z;
             const float n3 = next_add_one ? (1.0f + wn.w) : wn.w;
-            y4[i] = make_float4(hv.x * inv_next * n0, hv.y * inv_next * n1,
-                                hv.z * inv_next * n2, hv.w * inv_next * n3);
+            const float4 yv = make_float4(hv.x * inv_next * n0, hv.y * inv_next * n1,
+                                          hv.z * inv_next * n2, hv.w * inv_next * n3);
+            y4[i] = yv;
+            if (y_f16) {
+#if defined(__HIP_DEVICE_COMPILE__)
+                union { __fp16 h[2]; uint32_t u; } p0, p1;
+                p0.h[0] = static_cast<__fp16>(yv.x); p0.h[1] = static_cast<__fp16>(yv.y);
+                p1.h[0] = static_cast<__fp16>(yv.z); p1.h[1] = static_cast<__fp16>(yv.w);
+                y_f16[static_cast<std::size_t>(row) * c4 + i] = make_uint2(p0.u, p1.u);
+#endif
+            }
         }
         return;
     }
@@ -2031,38 +2049,64 @@ __global__ void __launch_bounds__(256)
 k_add_rmsnorm(const float* __restrict__ a, const float* __restrict__ b,
               const float* __restrict__ w, float* __restrict__ h_out,
               float* __restrict__ y_norm, uint32_t rows, uint32_t cols,
-              float eps, uint32_t add_one) {
+              float eps, uint32_t add_one, uint2* __restrict__ y_f16 = nullptr) {
     const uint32_t row = blockIdx.x;
     if (row >= rows) return;
+    __shared__ float s_warp[16];
     const uint32_t tid = threadIdx.x;
     const std::size_t off = static_cast<std::size_t>(row) * cols;
+
+    if ((cols & 3u) == 0u) {
+        const uint32_t c4 = cols >> 2u;
+        const float4* a4 = reinterpret_cast<const float4*>(a + off);
+        const float4* b4 = reinterpret_cast<const float4*>(b + off);
+        const float4* w4 = reinterpret_cast<const float4*>(w);
+        float4* h4 = reinterpret_cast<float4*>(h_out + off);
+        float4* y4 = reinterpret_cast<float4*>(y_norm + off);
+        float sum_sq = 0.0f;
+        for (uint32_t c = tid; c < c4; c += 256u) {
+            const float4 av = a4[c];
+            const float4 bv = b4[c];
+            const float4 hv = make_float4(av.x + bv.x, av.y + bv.y, av.z + bv.z, av.w + bv.w);
+            h4[c] = hv;
+            sum_sq = fmaf(hv.x, hv.x, fmaf(hv.y, hv.y, fmaf(hv.z, hv.z, fmaf(hv.w, hv.w, sum_sq))));
+        }
+        const float inv_rms = rsqrtf(hip_block_sum_f32(sum_sq, s_warp) / static_cast<float>(cols) + eps);
+        for (uint32_t c = tid; c < c4; c += 256u) {
+            const float4 hv = h4[c];
+            const float4 wv = w4[c];
+            const float4 yv = add_one
+                ? make_float4(hv.x * inv_rms * (1.0f + wv.x), hv.y * inv_rms * (1.0f + wv.y),
+                              hv.z * inv_rms * (1.0f + wv.z), hv.w * inv_rms * (1.0f + wv.w))
+                : make_float4(hv.x * inv_rms * wv.x, hv.y * inv_rms * wv.y,
+                              hv.z * inv_rms * wv.z, hv.w * inv_rms * wv.w);
+            y4[c] = yv;
+            if (y_f16) {
+#if defined(__HIP_DEVICE_COMPILE__)
+                union { __fp16 h[2]; uint32_t u; } p0, p1;
+                p0.h[0] = static_cast<__fp16>(yv.x); p0.h[1] = static_cast<__fp16>(yv.y);
+                p1.h[0] = static_cast<__fp16>(yv.z); p1.h[1] = static_cast<__fp16>(yv.w);
+                y_f16[static_cast<std::size_t>(row) * c4 + c] = make_uint2(p0.u, p1.u);
+#endif
+            }
+        }
+        return;
+    }
+
     const float* ra = a + off;
     const float* rb = b + off;
     float* rh = h_out + off;
     float* ry = y_norm + off;
-
     float sum_sq = 0.0f;
     for (uint32_t c = tid; c < cols; c += 256u) {
         const float v = ra[c] + rb[c];
         rh[c] = v;
         sum_sq = fmaf(v, v, sum_sq);
     }
-    __shared__ float sdata[8];
-    const uint32_t lane = tid & 31u;
-    const uint32_t warp = tid >> 5u;
-    for (int off_s = 16; off_s > 0; off_s >>= 1) sum_sq += __shfl_down(sum_sq, off_s, 32);
-    if (lane == 0u) sdata[warp] = sum_sq;
-    __syncthreads();
-    if (warp == 0u) {
-        float v = (lane < 8u) ? sdata[lane] : 0.0f;
-        for (int off_s = 4; off_s > 0; off_s >>= 1) v += __shfl_down(v, off_s, 32);
-        if (lane == 0u) sdata[0] = rsqrtf(v / static_cast<float>(cols) + eps);
-    }
-    __syncthreads();
-    const float inv = sdata[0];
+    const float inv_rms = rsqrtf(hip_block_sum_f32(sum_sq, s_warp) / static_cast<float>(cols) + eps);
     for (uint32_t c = tid; c < cols; c += 256u) {
-        const float sc = add_one ? (1.0f + w[c]) : w[c];
-        ry[c] = rh[c] * inv * sc;
+        const float g = add_one ? (1.0f + w[c]) : w[c];
+        ry[c] = rh[c] * inv_rms * g;
     }
 }
 
@@ -3677,12 +3721,23 @@ public:
                 return check_launch();
             }
         }
-        preq_invalidate(y.native_handle());
+        uint2* y_f16 = nullptr;
+        PreqSlot* f16_slot = nullptr;
+        if (p.slice_cols == 0u && mma_kind_ == si::gpu::GpuMmaKind::Rdna3Wmma && !capturing_graph_ &&
+            p.rows >= 8u && p.cols >= 256u && (p.cols & 3u) == 0u) {
+            const std::size_t a16_b = static_cast<std::size_t>(p.rows) * p.cols * sizeof(uint16_t);
+            f16_slot = preq_alloc(y.native_handle(), a16_b);
+            if (f16_slot && f16_slot->buf->size_bytes() >= a16_b) {
+                y_f16 = static_cast<uint2*>(f16_slot->buf->native_handle());
+            }
+        }
         hipLaunchKernelGGL(k_rmsnorm, dim3(p.rows), dim3(256u), 0, stream_->handle(),
                            static_cast<const float*>(x.native_handle()),
                            static_cast<const float*>(w.native_handle()),
                            static_cast<float*>(y.native_handle()), p.rows, p.cols, p.eps, p.add_one ? 1u : 0u,
-                           p.slice_offset, p.slice_cols);
+                           p.slice_offset, p.slice_cols, y_f16);
+        if (y_f16) preq_commit(f16_slot, y.native_handle(), p.rows, p.cols, 3u);
+        else       preq_invalidate(y.native_handle());
         return check_launch();
     }
 
@@ -3696,15 +3751,26 @@ public:
             return op_rmsnorm(default_stream(), h_out, w, y_norm, p);
         }
         (void)hipSetDevice(dev_id_);
+        uint2* y_f16 = nullptr;
+        PreqSlot* f16_slot = nullptr;
+        if (mma_kind_ == si::gpu::GpuMmaKind::Rdna3Wmma && !capturing_graph_ &&
+            p.rows >= 8u && p.cols >= 256u && (p.cols & 3u) == 0u) {
+            const std::size_t a16_b = static_cast<std::size_t>(p.rows) * p.cols * sizeof(uint16_t);
+            f16_slot = preq_alloc(y_norm.native_handle(), a16_b);
+            if (f16_slot && f16_slot->buf->size_bytes() >= a16_b) {
+                y_f16 = static_cast<uint2*>(f16_slot->buf->native_handle());
+            }
+        }
         hipLaunchKernelGGL(k_add_rmsnorm, dim3(p.rows), dim3(256u), 0, stream_->handle(),
                            static_cast<const float*>(a.native_handle()),
                            static_cast<const float*>(b.native_handle()),
                            static_cast<const float*>(w.native_handle()),
                            static_cast<float*>(h_out.native_handle()),
                            static_cast<float*>(y_norm.native_handle()),
-                           p.rows, p.cols, p.eps, p.add_one ? 1u : 0u);
+                           p.rows, p.cols, p.eps, p.add_one ? 1u : 0u, y_f16);
         preq_invalidate(h_out.native_handle());
-        preq_invalidate(y_norm.native_handle());
+        if (y_f16) preq_commit(f16_slot, y_norm.native_handle(), p.rows, p.cols, 3u);
+        else       preq_invalidate(y_norm.native_handle());
         return check_launch();
     }
 
@@ -3717,6 +3783,16 @@ public:
         if (rows == 0u || cols == 0u) return Status::ok();
         (void)hipSetDevice(dev_id_);
         const uint32_t blk = (cols >= 2048u) ? 512u : 256u;
+        uint2* y_f16 = nullptr;
+        PreqSlot* f16_slot = nullptr;
+        if (mma_kind_ == si::gpu::GpuMmaKind::Rdna3Wmma && !capturing_graph_ &&
+            rows >= 8u && cols >= 256u && (cols & 3u) == 0u) {
+            const std::size_t a16_b = static_cast<std::size_t>(rows) * cols * sizeof(uint16_t);
+            f16_slot = preq_alloc(y_norm.native_handle(), a16_b);
+            if (f16_slot && f16_slot->buf->size_bytes() >= a16_b) {
+                y_f16 = static_cast<uint2*>(f16_slot->buf->native_handle());
+            }
+        }
         hipLaunchKernelGGL(k_postnorm_add_rmsnorm, dim3(rows), dim3(blk), 0, stream_->handle(),
                            static_cast<const float*>(a.native_handle()),
                            static_cast<const float*>(b.native_handle()),
@@ -3724,9 +3800,10 @@ public:
                            static_cast<const float*>(w_next.native_handle()),
                            static_cast<float*>(h_out.native_handle()),
                            static_cast<float*>(y_norm.native_handle()),
-                           rows, cols, post_eps, post_add_one ? 1u : 0u, next_eps, next_add_one ? 1u : 0u);
+                           rows, cols, post_eps, post_add_one ? 1u : 0u, next_eps, next_add_one ? 1u : 0u, y_f16);
         preq_invalidate(h_out.native_handle());
-        preq_invalidate(y_norm.native_handle());
+        if (y_f16) preq_commit(f16_slot, y_norm.native_handle(), rows, cols, 3u);
+        else       preq_invalidate(y_norm.native_handle());
         return check_launch();
     }
 
