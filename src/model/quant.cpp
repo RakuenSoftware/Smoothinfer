@@ -3770,6 +3770,29 @@ float fp8_e5m2_to_f32(uint8_t v) noexcept {
     return std::bit_cast<float>(bits);
 }
 
+static inline float fp8_fnuz_decode(uint8_t v, bool is_e5m2) noexcept {
+    if (v == 0x80u || v == 0x00u) return 0.0f;  // 0x80 is NaN in FNUZ, 0x00 is +0
+    const bool neg = (v & 0x80u) != 0u;
+    const uint32_t ebits = is_e5m2 ? 5u : 4u;
+    const uint32_t mbits = 7u - ebits;
+    const int bias = is_e5m2 ? 16 : 8;
+    const uint32_t e = (v >> mbits) & ((1u << ebits) - 1u);
+    const uint32_t m = v & ((1u << mbits) - 1u);
+    const float mag = (e == 0u)
+        ? std::ldexp(static_cast<float>(m), 1 - bias - static_cast<int>(mbits))
+        : std::ldexp(1.0f + static_cast<float>(m) / static_cast<float>(1u << mbits),
+                     static_cast<int>(e) - bias);
+    return neg ? -mag : mag;
+}
+
+float fp8_e4m3fnuz_to_f32(uint8_t v) noexcept {
+    return fp8_fnuz_decode(v, false);
+}
+
+float fp8_e5m2fnuz_to_f32(uint8_t v) noexcept {
+    return fp8_fnuz_decode(v, true);
+}
+
 float fp4_e2m1_to_f32(uint8_t nibble) noexcept {
     return kFp4E2M1[nibble & 0x0Fu];
 }

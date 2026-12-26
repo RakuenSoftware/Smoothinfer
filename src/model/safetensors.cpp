@@ -49,6 +49,7 @@ bool is_known_raw_safetensors_dtype(const std::string& s) noexcept {
     return s == "U8" || s == "I16" || s == "U16" || s == "U32" || s == "I64" ||
            s == "U64" || s == "F64" || s == "BOOL" ||
            s == "F8_E5M2" || s == "FP8_E5M2" || s == "F8_E5M2FN" || s == "FP8_E5M2FN" ||
+           s == "F8_E4M3FNUZ" || s == "FP8_E4M3FNUZ" || s == "F8_E5M2FNUZ" || s == "FP8_E5M2FNUZ" ||
            s == "F8_E8M0" || s == "FP8_E8M0";
 }
 
@@ -128,6 +129,12 @@ float read_raw_scalar_f32(const RawStTensor& rt, std::size_t idx) noexcept {
     if (rt.raw_dtype == "F8_E5M2" || rt.raw_dtype == "FP8_E5M2" ||
         rt.raw_dtype == "F8_E5M2FN" || rt.raw_dtype == "FP8_E5M2FN") {
         return fp8_e5m2_to_f32(static_cast<const uint8_t*>(rt.data)[idx]);
+    }
+    if (rt.raw_dtype == "F8_E4M3FNUZ" || rt.raw_dtype == "FP8_E4M3FNUZ") {
+        return fp8_e4m3fnuz_to_f32(static_cast<const uint8_t*>(rt.data)[idx]);
+    }
+    if (rt.raw_dtype == "F8_E5M2FNUZ" || rt.raw_dtype == "FP8_E5M2FNUZ") {
+        return fp8_e5m2fnuz_to_f32(static_cast<const uint8_t*>(rt.data)[idx]);
     }
     if (rt.raw_dtype == "I8")   return static_cast<float>(static_cast<const int8_t*>(rt.data)[idx]);
     if (rt.raw_dtype == "U8")   return static_cast<float>(static_cast<const uint8_t*>(rt.data)[idx]);
@@ -1158,8 +1165,8 @@ Status materialize_hf_raw_tensors(const std::unordered_map<std::string, RawHfTen
     }
 
     // ------------------------------------------------------------------
-    // 6. FP8 (E4M3 & E5M2): blockwise weight_scale_inv OR vLLM weight_scale
-    //    (per-tensor, per-channel, or 2D blockwise), or bare F8_E5M2 -> F16
+    // 6. FP8 (E4M3 / E5M2 / ROCm FNUZ): blockwise weight_scale_inv OR vLLM weight_scale
+    //    (per-tensor, per-channel, or 2D/3D blockwise), or bare E5M2/FNUZ -> F16
     // ------------------------------------------------------------------
     for (const auto& [name, wt] : raw) {
         if (consumed.count(name)) continue;
@@ -1167,7 +1174,9 @@ Status materialize_hf_raw_tensors(const std::unordered_map<std::string, RawHfTen
                               wt.raw_dtype == "F8_E4M3FN" || wt.raw_dtype == "FP8_E4M3FN");
         const bool is_e5m2 = (wt.raw_dtype == "F8_E5M2" || wt.raw_dtype == "FP8_E5M2" ||
                               wt.raw_dtype == "F8_E5M2FN" || wt.raw_dtype == "FP8_E5M2FN");
-        if (!is_e4m3 && !is_e5m2) continue;
+        const bool is_e4m3_fnuz = (wt.raw_dtype == "F8_E4M3FNUZ" || wt.raw_dtype == "FP8_E4M3FNUZ");
+        const bool is_e5m2_fnuz = (wt.raw_dtype == "F8_E5M2FNUZ" || wt.raw_dtype == "FP8_E5M2FNUZ");
+        if (!is_e4m3 && !is_e5m2 && !is_e4m3_fnuz && !is_e5m2_fnuz) continue;
 
         const RawStTensor* s_inv = find_raw(name + "_scale_inv");
         const RawStTensor* s_reg = find_raw(name + "_scale");
@@ -1210,9 +1219,15 @@ Status materialize_hf_raw_tensors(const std::unordered_map<std::string, RawHfTen
         auto* dst16 = reinterpret_cast<uint16_t*>(f16_buf.data());
         const auto* src = static_cast<const uint8_t*>(wt.data);
 
+        auto decode_fp8 = [&](uint8_t q) noexcept -> float {
+            if (is_e4m3) return fp8_e4m3_to_f32(q);
+            if (is_e5m2) return fp8_e5m2_to_f32(q);
+            if (is_e4m3_fnuz) return fp8_e4m3fnuz_to_f32(q);
+            return fp8_e5m2fnuz_to_f32(q);
+        };
         if (!s_t) {
             for (std::size_t i = 0; i < numel; ++i) {
-                dst16[i] = f32_to_f16(fp8_e5m2_to_f32(src[i]));
+                dst16[i] = f32_to_f16(decode_fp8(src[i]));
             }
         } else if (wt.shape.size() == 2) {
             const uint32_t N = static_cast<uint32_t>(wt.shape[0]);
@@ -1243,7 +1258,7 @@ Status materialize_hf_raw_tensors(const std::unordered_map<std::string, RawHfTen
                         : read_raw_scalar_f32(*s_t, static_cast<std::size_t>(sr) * sb_c +
                                                     std::min(c / bc, sb_c - 1u));
                     const uint8_t q = src[static_cast<std::size_t>(r) * K + c];
-                    const float fv = is_e4m3 ? fp8_e4m3_to_f32(q) : fp8_e5m2_to_f32(q);
+                    const float fv = decode_fp8(q);
                     dst16[static_cast<std::size_t>(r) * K + c] = f32_to_f16(fv * sc);
                 }
             }
@@ -1274,7 +1289,7 @@ Status materialize_hf_raw_tensors(const std::unordered_map<std::string, RawHfTen
                             : read_raw_scalar_f32(*s_t, (static_cast<std::size_t>(e) * sb_r + sr) * sb_c +
                                                         std::min(c / bc, sb_c - 1u));
                         const std::size_t idx = (static_cast<std::size_t>(e) * N + r) * K + c;
-                        const float fv = is_e4m3 ? fp8_e4m3_to_f32(src[idx]) : fp8_e5m2_to_f32(src[idx]);
+                        const float fv = decode_fp8(src[idx]);
                         dst16[idx] = f32_to_f16(fv * sc);
                     }
                 }
@@ -1282,7 +1297,7 @@ Status materialize_hf_raw_tensors(const std::unordered_map<std::string, RawHfTen
         } else {
             const float sc = read_raw_scalar_f32(*s_t, 0);
             for (std::size_t i = 0; i < numel; ++i) {
-                const float fv = is_e4m3 ? fp8_e4m3_to_f32(src[i]) : fp8_e5m2_to_f32(src[i]);
+                const float fv = decode_fp8(src[i]);
                 dst16[i] = f32_to_f16(fv * sc);
             }
         }
@@ -1372,7 +1387,7 @@ Status materialize_hf_raw_tensors(const std::unordered_map<std::string, RawHfTen
                             const uint32_t zw1 = read_unaligned<uint32_t>(qz->data, static_cast<std::size_t>(g) * zcols + nb * 3u + zwo + 1u);
                             zv |= (zw1 << (32u - zbo)) & 7u;
                         }
-                        z_val = zv + 1u;
+                        z_val = zv + (cfg.quant_gptq_v2 ? 0u : 1u);
                     }
                 } else if (awq_layout) {
                     const uint32_t w = read_unaligned<uint32_t>(qw.data, static_cast<std::size_t>(k) * pack_cols + word_col);
@@ -1386,7 +1401,7 @@ Status materialize_hf_raw_tensors(const std::unordered_map<std::string, RawHfTen
                     q_val = (w >> ((k % pf) * qbits)) & qmask;
                     if (qz && !cfg.quant_sym) {
                         const uint32_t zw = read_unaligned<uint32_t>(qz->data, static_cast<std::size_t>(g) * pack_cols + word_col);
-                        z_val = ((zw >> (sub * qbits)) & qmask) + 1u;
+                        z_val = ((zw >> (sub * qbits)) & qmask) + (cfg.quant_gptq_v2 ? 0u : 1u);
                     }
                 }
                 row_f32[k] = (static_cast<float>(static_cast<int>(q_val) - static_cast<int>(z_val))) * scale;
@@ -1501,14 +1516,29 @@ Status materialize_hf_raw_tensors(const std::unordered_map<std::string, RawHfTen
         }
         const uint32_t packed_cols = static_cast<uint32_t>(wt.shape.back());
         const uint32_t n_groups = static_cast<uint32_t>(sc->shape.back());
-        const uint32_t bits = (cfg.quant_bits == 2u || cfg.quant_bits == 3u || cfg.quant_bits == 4u ||
-                               cfg.quant_bits == 5u || cfg.quant_bits == 6u || cfg.quant_bits == 8u)
-            ? cfg.quant_bits : 4u;
-        const uint32_t mask = (1u << bits) - 1u;
+        auto is_valid_mlx_bits = [](uint32_t b) noexcept {
+            return b == 2u || b == 3u || b == 4u || b == 5u || b == 6u || b == 8u;
+        };
+        uint32_t bits = is_valid_mlx_bits(cfg.quant_bits) ? cfg.quant_bits : 4u;
+        uint32_t eff_gs_hint = cfg.quant_group_size;
+        bool has_override = false;
+        if (auto oit = cfg.quant_layer_overrides.find(prefix); oit != cfg.quant_layer_overrides.end()) {
+            if (is_valid_mlx_bits(oit->second.first)) bits = oit->second.first;
+            if (oit->second.second > 0u) eff_gs_hint = oit->second.second;
+            has_override = true;
+        }
         const uint64_t total_row_bits = static_cast<uint64_t>(packed_cols) * 32ull;
+        if (!has_override && cfg.quant_method == "mlx" && eff_gs_hint > 0u && n_groups > 0u) {
+            const uint64_t expected_k = static_cast<uint64_t>(n_groups) * static_cast<uint64_t>(eff_gs_hint);
+            if (expected_k > 0u && (total_row_bits % expected_k) == 0u) {
+                const uint32_t inferred = static_cast<uint32_t>(total_row_bits / expected_k);
+                if (is_valid_mlx_bits(inferred)) bits = inferred;
+            }
+        }
+        const uint32_t mask = (1u << bits) - 1u;
         if (!dims_ok || rows == 0 || packed_cols == 0 || n_groups == 0 || (total_row_bits % bits) != 0) continue;
         const uint32_t K = static_cast<uint32_t>(total_row_bits / bits);
-        const uint32_t group_size = (K >= n_groups) ? (K / n_groups) : cfg.quant_group_size;
+        const uint32_t group_size = (K >= n_groups) ? (K / n_groups) : eff_gs_hint;
         if (K == 0 || group_size == 0) continue;
         out_shape.push_back(static_cast<int64_t>(K));
 
@@ -2229,6 +2259,7 @@ void parse_hf_config_json(const JsonValue& root, ModelConfig& cfg) {
 
     // HuggingFace / vLLM quantization_config (AWQ / GPTQ / FP8 / compressed-tensors / modelopt / mxfp4 / quark / bnb / bitnet / marlin)
     if (const auto* qc = find_cfg("quantization_config"); qc && qc->is_object()) {
+        cfg.quant_config_explicit = true;
         if (const auto* qm = qc->find("quant_method"); qm && qm->is_string()) {
             cfg.quant_method = qm->as_string();
         }
@@ -2237,6 +2268,10 @@ void parse_hf_config_json(const JsonValue& root, ModelConfig& cfg) {
         } else if (const auto* pf = qc->find("packing_format"); pf && pf->is_string()) {
             cfg.quant_format = pf->as_string();
         }
+        if (const auto* cf = qc->find("checkpoint_format"); cf && cf->is_string()) {
+            if (cf->as_string() == "gptq_v2" || cf->as_string() == "gptq-v2") cfg.quant_gptq_v2 = true;
+        }
+        if (cfg.quant_format == "gptq_v2" || cfg.quant_format == "gptq-v2") cfg.quant_gptq_v2 = true;
         if (const auto* b = qc->find("bits"); b && b->is_number()) {
             cfg.quant_bits = static_cast<uint32_t>(b->as_int());
         }
@@ -2267,6 +2302,7 @@ void parse_hf_config_json(const JsonValue& root, ModelConfig& cfg) {
             // Scan ALL config_groups (mixed-precision dynamic compressed-tensors checkpoints can mix
             // FP8/W8A8 attention with W4A16/W2A16/NVFP4/MXFP4 MLP/MoE groups!).
             bool found_int_pack = false;
+            bool found_any_bits = false;
             for (const auto& [_, grp] : cg->as_object()) {
                 if (!grp.is_object()) continue;
                 std::string gfmt;
@@ -2282,8 +2318,9 @@ void parse_hf_config_json(const JsonValue& root, ModelConfig& cfg) {
                                          (wtype == "int" && gbits > 0u && gbits < 8u);
                 if (cfg.quant_format.empty() && !gfmt.empty()) cfg.quant_format = gfmt;
                 if (w && w->is_object() && (!found_int_pack || is_int_pack)) {
-                    if (gbits > 0u && (cfg.quant_bits == 0u || is_int_pack)) {
+                    if (gbits > 0u && (!found_any_bits || is_int_pack)) {
                         cfg.quant_bits = gbits;
+                        found_any_bits = true;
                     }
                     if (const auto* gs = w->find("group_size"); gs && gs->is_number()) {
                         cfg.quant_group_size = static_cast<uint32_t>(gs->as_int());
@@ -2299,6 +2336,7 @@ void parse_hf_config_json(const JsonValue& root, ModelConfig& cfg) {
 
     // MLX quantization block in config.json: {"quantization": {"group_size": 64, "bits": 4, "mode": "affine"|"mxfp4"|"nvfp4"}}
     if (const auto* mq = find_cfg("quantization"); mq && mq->is_object() && cfg.quant_method.empty()) {
+        cfg.quant_config_explicit = true;
         cfg.quant_method = "mlx";
         if (const auto* m = mq->find("mode"); m && m->is_string()) {
             cfg.quant_format = m->as_string();
@@ -2308,6 +2346,21 @@ void parse_hf_config_json(const JsonValue& root, ModelConfig& cfg) {
         }
         if (const auto* g = mq->find("group_size"); g && g->is_number()) {
             cfg.quant_group_size = static_cast<uint32_t>(g->as_int());
+        }
+        for (const auto& [lk, lv] : mq->as_object()) {
+            if (!lv.is_object()) continue;
+            uint32_t lb = cfg.quant_bits;
+            uint32_t lg = cfg.quant_group_size;
+            bool has_any = false;
+            if (const auto* b = lv.find("bits"); b && b->is_number()) {
+                lb = static_cast<uint32_t>(b->as_int());
+                has_any = true;
+            }
+            if (const auto* g = lv.find("group_size"); g && g->is_number()) {
+                lg = static_cast<uint32_t>(g->as_int());
+                has_any = true;
+            }
+            if (has_any) cfg.quant_layer_overrides[lk] = {lb, lg};
         }
     }
 
@@ -3533,12 +3586,21 @@ void load_sibling_quantize_config(const std::string& dir_path, ModelConfig& cfg)
             cfg.quant_method = qm->as_string();
         }
     }
-    if (cfg.quant_bits == 0) {
+    if (cfg.quant_format.empty()) {
+        if (const auto* qf = j->find("format"); qf && qf->is_string()) {
+            cfg.quant_format = qf->as_string();
+        } else if (const auto* pf = j->find("packing_format"); pf && pf->is_string()) {
+            cfg.quant_format = pf->as_string();
+        }
+    }
+    if (const auto* cf = j->find("checkpoint_format"); cf && cf->is_string()) {
+        if (cf->as_string() == "gptq_v2" || cf->as_string() == "gptq-v2") cfg.quant_gptq_v2 = true;
+    }
+    if (cfg.quant_format == "gptq_v2" || cfg.quant_format == "gptq-v2") cfg.quant_gptq_v2 = true;
+    if (!cfg.quant_config_explicit) {
         if (const auto* b = j->find("bits"); b && b->is_number()) {
             cfg.quant_bits = static_cast<uint32_t>(b->as_int());
         }
-    }
-    if (cfg.quant_group_size == 0) {
         if (const auto* g = j->find("group_size"); g && g->is_number()) {
             cfg.quant_group_size = static_cast<uint32_t>(g->as_int());
         }

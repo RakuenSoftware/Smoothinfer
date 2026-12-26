@@ -304,28 +304,12 @@ const char* storage_to_hf_dtype(PtStorageType st) noexcept {
         case PtStorageType::U64:      return "U64";
         case PtStorageType::F64:      return "F64";
         case PtStorageType::Bool:     return "BOOL";
-        case PtStorageType::FP8_E4M3: return "F8_E4M3";
-        case PtStorageType::FP8_E5M2: return "F8_E5M2";
-        default:                      return "";
+        case PtStorageType::FP8_E4M3:     return "F8_E4M3";
+        case PtStorageType::FP8_E5M2:     return "F8_E5M2";
+        case PtStorageType::FP8_E4M3FNUZ: return "F8_E4M3FNUZ";
+        case PtStorageType::FP8_E5M2FNUZ: return "F8_E5M2FNUZ";
+        default:                          return "";
     }
-}
-
-float fp8_fnuz_to_f32(uint8_t v, bool is_e5m2) noexcept {
-    if (v == 0x80u || v == 0x00u) return 0.0f;  // 0x80 is NaN in FNUZ, 0x00 is +0
-    const bool neg = (v & 0x80u) != 0u;
-    const uint32_t ebits = is_e5m2 ? 5u : 4u;
-    const uint32_t mbits = 7u - ebits;
-    const int bias = is_e5m2 ? 16 : 8;
-    const uint32_t e = (v >> mbits) & ((1u << ebits) - 1u);
-    const uint32_t m = v & ((1u << mbits) - 1u);
-    float mag = 0.0f;
-    if (e == 0u) {
-        mag = std::ldexp(static_cast<float>(m), 1 - bias - static_cast<int>(mbits));
-    } else {
-        mag = std::ldexp(1.0f + static_cast<float>(m) / static_cast<float>(1u << mbits),
-                         static_cast<int>(e) - bias);
-    }
-    return neg ? -mag : mag;
 }
 
 bool allowed_global(const std::string& g) noexcept {
@@ -1020,23 +1004,6 @@ Status parse_pytorch_shard(const MmapFile& mm, ModelArchive& archive,
             src = buf->data();
         }
 
-        // Convert ROCm FP8 FNUZ directly to F16; pass all other dtypes through the shared HF/vLLM quant materializer!
-        if (eff_dt == PtStorageType::FP8_E4M3FNUZ || eff_dt == PtStorageType::FP8_E5M2FNUZ) {
-            const bool is_e5m2 = (eff_dt == PtStorageType::FP8_E5M2FNUZ);
-            auto f16_buf = std::make_shared<std::vector<uint8_t>>(static_cast<std::size_t>(numel) * sizeof(uint16_t));
-            auto* dst16 = reinterpret_cast<uint16_t*>(f16_buf->data());
-            for (int64_t i = 0; i < numel; ++i) dst16[i] = f32_to_f16(fp8_fnuz_to_f32(src[i], is_e5m2));
-            archive.owned_buffers.push_back(f16_buf);
-            RawHfTensor rt;
-            rt.name = name;
-            rt.raw_dtype = "F16";
-            rt.shape = t.shape;
-            rt.data = f16_buf->data();
-            rt.nbytes = f16_buf->size();
-            raw_out[name] = std::move(rt);
-            continue;
-        }
-
         RawHfTensor rt;
         rt.name = name;
         rt.raw_dtype = storage_to_hf_dtype(eff_dt);
@@ -1086,6 +1053,11 @@ StatusOr<std::unique_ptr<ModelArchive>> load_pytorch(const std::string& path) {
             for (const auto& entry : fs::directory_iterator(dir)) {
                 if (!entry.is_regular_file()) continue;
                 const auto ext = entry.path().extension().string();
+                const auto fn = entry.path().filename().string();
+                if (fn == "training_args.bin" || fn == "optimizer.pt" || fn == "optimizer.bin" ||
+                    fn == "scheduler.pt" || fn == "scheduler.bin" || fn == "rng_state.pth") {
+                    continue;
+                }
                 if (ext == ".pt" || ext == ".pth" || ext == ".bin") {
                     shard_paths.push_back(entry.path());
                 }
