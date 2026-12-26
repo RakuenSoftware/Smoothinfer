@@ -1014,10 +1014,13 @@ inline bool should_preload_ple_to_ram(uint64_t ple_bytes,
     constexpr uint64_t kSmallPleBytes = 64ULL * 1024ULL * 1024ULL;
     constexpr uint64_t kBaseHeadroom  = 2ULL * 1024ULL * 1024ULL * 1024ULL;
     if (ple_bytes <= kSmallPleBytes) return true;
-    const uint64_t uma_gpu_reserve = unified_memory
-        ? (total_trunk_bytes < free_vram ? total_trunk_bytes : free_vram)
-        : 0ULL;
-    const uint64_t need = ple_bytes + kBaseHeadroom + uma_gpu_reserve;
+    // Always prioritize MoE experts / trunk weights in RAM over large PLE tables:
+    //  - On unified-memory APUs, both GPU VRAM weights and host-RAM experts draw from avail_ram -> reserve total_trunk_bytes.
+    //  - On discrete GPUs, overflow experts beyond free_vram need host RAM (Regime 2) -> reserve (total_trunk_bytes - free_vram).
+    const uint64_t expert_ram_reserve = unified_memory
+        ? total_trunk_bytes
+        : ((total_trunk_bytes > free_vram) ? (total_trunk_bytes - free_vram) : 0ULL);
+    const uint64_t need = ple_bytes + kBaseHeadroom + expert_ram_reserve;
     return need >= ple_bytes && avail_ram >= need;
 }
 
