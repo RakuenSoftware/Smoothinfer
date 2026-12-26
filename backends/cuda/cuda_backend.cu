@@ -1903,60 +1903,14 @@ public:
                             static_cast<uint8_t*>(nvfp4_a_->native_handle()),
                             static_cast<uint8_t*>(nvfp4_a_sf_->native_handle()), p.M, M_pad, p.K);
 
-                        auto it = nvfp4_plan_cache_.find(key);
-                        if (it == nvfp4_plan_cache_.end()) {
-                            Nvfp4Plan plan{};
-                            if (cublasLtMatmulDescCreate(&plan.desc, CUBLAS_COMPUTE_32F, CUDA_R_32F) == CUBLAS_STATUS_SUCCESS) {
-                                const cublasOperation_t opA = CUBLAS_OP_T;
-                                const cublasOperation_t opB = CUBLAS_OP_N;
-                                const cublasLtMatmulMatrixScale_t sc_mode = CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3;
-                                const void* a_sc_ptr = cb.nvfp4_sf_raw();
-                                const void* b_sc_ptr = nvfp4_a_sf_->native_handle();
-                                (void)cublasLtMatmulDescSetAttribute(plan.desc, CUBLASLT_MATMUL_DESC_TRANSA, &opA, sizeof(opA));
-                                (void)cublasLtMatmulDescSetAttribute(plan.desc, CUBLASLT_MATMUL_DESC_TRANSB, &opB, sizeof(opB));
-                                (void)cublasLtMatmulDescSetAttribute(plan.desc, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, &sc_mode, sizeof(sc_mode));
-                                (void)cublasLtMatmulDescSetAttribute(plan.desc, CUBLASLT_MATMUL_DESC_B_SCALE_MODE, &sc_mode, sizeof(sc_mode));
-                                (void)cublasLtMatmulDescSetAttribute(plan.desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &a_sc_ptr, sizeof(a_sc_ptr));
-                                (void)cublasLtMatmulDescSetAttribute(plan.desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &b_sc_ptr, sizeof(b_sc_ptr));
-                                plan.a_sf_ptr = a_sc_ptr;
-                                plan.b_sf_ptr = b_sc_ptr;
-                                if (cublasLtMatrixLayoutCreate(&plan.layA, CUDA_R_4F_E2M1, p.K,   N_pad, p.K)   == CUBLAS_STATUS_SUCCESS &&
-                                    cublasLtMatrixLayoutCreate(&plan.layB, CUDA_R_4F_E2M1, p.K,   M_pad, p.K)   == CUBLAS_STATUS_SUCCESS &&
-                                    cublasLtMatrixLayoutCreate(&plan.layC, CUDA_R_32F,     N_pad, M_pad, N_pad) == CUBLAS_STATUS_SUCCESS) {
-                                    const uint64_t akey = (static_cast<uint64_t>(N_pad) << 20) | static_cast<uint64_t>(p.K);
-                                    if (auto ait = nvfp4_algo_cache_.find(akey); ait != nvfp4_algo_cache_.end()) {
-                                        plan.algo = ait->second;
-                                        plan.valid = true;
-                                    } else {
-                                        cublasLtMatmulPreference_t pref = nullptr;
-                                        if (cublasLtMatmulPreferenceCreate(&pref) == CUBLAS_STATUS_SUCCESS) {
-                                            (void)cublasLtMatmulPreferenceSetAttribute(
-                                                pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &kWsBytes, sizeof(kWsBytes));
-                                            cublasLtMatmulHeuristicResult_t heur{};
-                                            int found = 0;
-                                            if (cublasLtMatmulAlgoGetHeuristic(cublaslt_, plan.desc, plan.layA, plan.layB, plan.layC, plan.layC,
-                                                                               pref, 1, &heur, &found) == CUBLAS_STATUS_SUCCESS &&
-                                                found > 0) {
-                                                plan.algo = heur.algo;
-                                                plan.valid = true;
-                                                nvfp4_algo_cache_.emplace(akey, heur.algo);
-                                            }
-                                            cublasLtMatmulPreferenceDestroy(pref);
-                                        }
-                                    }
-                                }
-                            }
-                            if (plan.valid) {
-                                it = nvfp4_plan_cache_.emplace(key, plan).first;
-                            } else {
-                                if (plan.layC) cublasLtMatrixLayoutDestroy(plan.layC);
-                                if (plan.layB) cublasLtMatrixLayoutDestroy(plan.layB);
-                                if (plan.layA) cublasLtMatrixLayoutDestroy(plan.layA);
-                                if (plan.desc) cublasLtMatmulDescDestroy(plan.desc);
-                            }
-                        }
-                        if (it != nvfp4_plan_cache_.end()) {
-                            Nvfp4Plan& plan = it->second;
+                        void* c_dst_tune = need_pad ? nvfp4_c_pad_->native_handle() : c.native_handle();
+                        const bool tune_ok = (need_pad || p.beta == 0.0f);
+                        if (Nvfp4Plan* plan_ptr = get_or_create_nvfp4_plan(
+                                M_pad, N_pad, p.K, false,
+                                cb.native_handle(), cb.nvfp4_sf_raw(),
+                                nvfp4_a_->native_handle(), nvfp4_a_sf_->native_handle(),
+                                c_dst_tune, kWsBytes, tune_ok)) {
+                            Nvfp4Plan& plan = *plan_ptr;
                             const void* a_sc_ptr = cb.nvfp4_sf_raw();
                             const void* b_sc_ptr = nvfp4_a_sf_->native_handle();
                             if (plan.a_sf_ptr != a_sc_ptr) {
@@ -2096,64 +2050,16 @@ public:
                     static_cast<uint8_t*>(nvfp4_a_->native_handle()),
                     static_cast<uint8_t*>(nvfp4_a_sf_->native_handle()), p.M, M_pad, p.K);
 
-                const uint64_t key = (static_cast<uint64_t>(M_pad) << 40) |
-                                     (static_cast<uint64_t>(N_pad) << 20) |
-                                     static_cast<uint64_t>(p.K);
-                auto it = nvfp4_plan_cache_.find(key);
-                if (it == nvfp4_plan_cache_.end()) {
-                    Nvfp4Plan plan{};
-                    if (cublasLtMatmulDescCreate(&plan.desc, CUBLAS_COMPUTE_32F, CUDA_R_32F) == CUBLAS_STATUS_SUCCESS) {
-                        const cublasOperation_t opA = CUBLAS_OP_T;
-                        const cublasOperation_t opB = CUBLAS_OP_N;
-                        const cublasLtMatmulMatrixScale_t sc_mode = CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3;
-                        const void* a_sc_ptr = nvfp4_b_sf_->native_handle();
-                        const void* b_sc_ptr = nvfp4_a_sf_->native_handle();
-                        (void)cublasLtMatmulDescSetAttribute(plan.desc, CUBLASLT_MATMUL_DESC_TRANSA, &opA, sizeof(opA));
-                        (void)cublasLtMatmulDescSetAttribute(plan.desc, CUBLASLT_MATMUL_DESC_TRANSB, &opB, sizeof(opB));
-                        (void)cublasLtMatmulDescSetAttribute(plan.desc, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, &sc_mode, sizeof(sc_mode));
-                        (void)cublasLtMatmulDescSetAttribute(plan.desc, CUBLASLT_MATMUL_DESC_B_SCALE_MODE, &sc_mode, sizeof(sc_mode));
-                        (void)cublasLtMatmulDescSetAttribute(plan.desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &a_sc_ptr, sizeof(a_sc_ptr));
-                        (void)cublasLtMatmulDescSetAttribute(plan.desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &b_sc_ptr, sizeof(b_sc_ptr));
-                        plan.a_sf_ptr = a_sc_ptr;
-                        plan.b_sf_ptr = b_sc_ptr;
-                        if (cublasLtMatrixLayoutCreate(&plan.layA, CUDA_R_4F_E2M1, p.K,   N_pad, p.K)   == CUBLAS_STATUS_SUCCESS &&
-                            cublasLtMatrixLayoutCreate(&plan.layB, CUDA_R_4F_E2M1, p.K,   M_pad, p.K)   == CUBLAS_STATUS_SUCCESS &&
-                            cublasLtMatrixLayoutCreate(&plan.layC, CUDA_R_32F,     N_pad, M_pad, N_pad) == CUBLAS_STATUS_SUCCESS) {
-                            const uint64_t akey = (static_cast<uint64_t>(N_pad) << 20) | static_cast<uint64_t>(p.K);
-                            if (auto ait = nvfp4_algo_cache_.find(akey); ait != nvfp4_algo_cache_.end()) {
-                                plan.algo = ait->second;
-                                plan.valid = true;
-                            } else {
-                                cublasLtMatmulPreference_t pref = nullptr;
-                                if (cublasLtMatmulPreferenceCreate(&pref) == CUBLAS_STATUS_SUCCESS) {
-                                    (void)cublasLtMatmulPreferenceSetAttribute(
-                                        pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &kWsBytes, sizeof(kWsBytes));
-                                    cublasLtMatmulHeuristicResult_t heur{};
-                                    int found = 0;
-                                    if (cublasLtMatmulAlgoGetHeuristic(cublaslt_, plan.desc, plan.layA, plan.layB, plan.layC, plan.layC,
-                                                                       pref, 1, &heur, &found) == CUBLAS_STATUS_SUCCESS &&
-                                        found > 0) {
-                                        plan.algo = heur.algo;
-                                        plan.valid = true;
-                                        nvfp4_algo_cache_.emplace(akey, heur.algo);
-                                    }
-                                    cublasLtMatmulPreferenceDestroy(pref);
-                                }
-                            }
-                        }
-                    }
-                    if (plan.valid) {
-                        it = nvfp4_plan_cache_.emplace(key, plan).first;
-                    } else {
-                        if (plan.layC) cublasLtMatrixLayoutDestroy(plan.layC);
-                        if (plan.layB) cublasLtMatrixLayoutDestroy(plan.layB);
-                        if (plan.layA) cublasLtMatrixLayoutDestroy(plan.layA);
-                        if (plan.desc) cublasLtMatmulDescDestroy(plan.desc);
-                    }
-                }
+                void* c_dst_tune = need_pad ? nvfp4_c_pad_->native_handle() : c.native_handle();
+                const bool tune_ok = (need_pad || p.beta == 0.0f);
+                Nvfp4Plan* plan_ptr = get_or_create_nvfp4_plan(
+                    M_pad, N_pad, p.K, false,
+                    nvfp4_b_->native_handle(), nvfp4_b_sf_->native_handle(),
+                    nvfp4_a_->native_handle(), nvfp4_a_sf_->native_handle(),
+                    c_dst_tune, kWsBytes, tune_ok);
                 bool ok_lt = false;
-                if (it != nvfp4_plan_cache_.end()) {
-                    Nvfp4Plan& plan = it->second;
+                if (plan_ptr != nullptr) {
+                    Nvfp4Plan& plan = *plan_ptr;
                     const void* a_sc_ptr = nvfp4_b_sf_->native_handle();
                     const void* b_sc_ptr = nvfp4_a_sf_->native_handle();
                     if (plan.a_sf_ptr != a_sc_ptr) {
@@ -2354,62 +2260,15 @@ public:
                         const bool can_dir = (N_pad == outs[i].N) && (outs[i].beta == 0.0f) &&
                                              (outs[i].c->size_bytes() >= static_cast<std::size_t>(M_pad) * outs[i].N * sizeof(float));
                         const bool need_pad = !can_dir && (M_pad != M || N_pad != outs[i].N);
-                        const uint64_t key = (static_cast<uint64_t>(M_pad) << 40) |
-                                             (static_cast<uint64_t>(N_pad) << 20) |
-                                             static_cast<uint64_t>(K);
-                        auto it = nvfp4_plan_cache_.find(key);
-                        if (it == nvfp4_plan_cache_.end()) {
-                            Nvfp4Plan plan{};
-                            if (cublasLtMatmulDescCreate(&plan.desc, CUBLAS_COMPUTE_32F, CUDA_R_32F) == CUBLAS_STATUS_SUCCESS) {
-                                const cublasOperation_t opA = CUBLAS_OP_T, opB = CUBLAS_OP_N;
-                                const cublasLtMatmulMatrixScale_t sc_mode = CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3;
-                                const void* a_sc_ptr = cb.nvfp4_sf_raw();
-                                const void* b_sc_ptr = nvfp4_a_sf_->native_handle();
-                                (void)cublasLtMatmulDescSetAttribute(plan.desc, CUBLASLT_MATMUL_DESC_TRANSA, &opA, sizeof(opA));
-                                (void)cublasLtMatmulDescSetAttribute(plan.desc, CUBLASLT_MATMUL_DESC_TRANSB, &opB, sizeof(opB));
-                                (void)cublasLtMatmulDescSetAttribute(plan.desc, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, &sc_mode, sizeof(sc_mode));
-                                (void)cublasLtMatmulDescSetAttribute(plan.desc, CUBLASLT_MATMUL_DESC_B_SCALE_MODE, &sc_mode, sizeof(sc_mode));
-                                (void)cublasLtMatmulDescSetAttribute(plan.desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &a_sc_ptr, sizeof(a_sc_ptr));
-                                (void)cublasLtMatmulDescSetAttribute(plan.desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &b_sc_ptr, sizeof(b_sc_ptr));
-                                plan.a_sf_ptr = a_sc_ptr;
-                                plan.b_sf_ptr = b_sc_ptr;
-                                if (cublasLtMatrixLayoutCreate(&plan.layA, CUDA_R_4F_E2M1, K,     N_pad, K)     == CUBLAS_STATUS_SUCCESS &&
-                                    cublasLtMatrixLayoutCreate(&plan.layB, CUDA_R_4F_E2M1, K,     M_pad, K)     == CUBLAS_STATUS_SUCCESS &&
-                                    cublasLtMatrixLayoutCreate(&plan.layC, CUDA_R_32F,     N_pad, M_pad, N_pad) == CUBLAS_STATUS_SUCCESS) {
-                                    const uint64_t akey = (static_cast<uint64_t>(N_pad) << 20) | static_cast<uint64_t>(K);
-                                    if (auto ait = nvfp4_algo_cache_.find(akey); ait != nvfp4_algo_cache_.end()) {
-                                        plan.algo = ait->second;
-                                        plan.valid = true;
-                                    } else {
-                                        cublasLtMatmulPreference_t pref = nullptr;
-                                        if (cublasLtMatmulPreferenceCreate(&pref) == CUBLAS_STATUS_SUCCESS) {
-                                            (void)cublasLtMatmulPreferenceSetAttribute(
-                                                pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &kWsBytes, sizeof(kWsBytes));
-                                            cublasLtMatmulHeuristicResult_t heur{};
-                                            int found = 0;
-                                            if (cublasLtMatmulAlgoGetHeuristic(cublaslt_, plan.desc, plan.layA, plan.layB, plan.layC, plan.layC,
-                                                                               pref, 1, &heur, &found) == CUBLAS_STATUS_SUCCESS &&
-                                                found > 0) {
-                                                plan.algo = heur.algo;
-                                                plan.valid = true;
-                                                nvfp4_algo_cache_.emplace(akey, heur.algo);
-                                            }
-                                            cublasLtMatmulPreferenceDestroy(pref);
-                                        }
-                                    }
-                                }
-                            }
-                            if (plan.valid) {
-                                it = nvfp4_plan_cache_.emplace(key, plan).first;
-                            } else {
-                                if (plan.layC) cublasLtMatrixLayoutDestroy(plan.layC);
-                                if (plan.layB) cublasLtMatrixLayoutDestroy(plan.layB);
-                                if (plan.layA) cublasLtMatrixLayoutDestroy(plan.layA);
-                                if (plan.desc) cublasLtMatmulDescDestroy(plan.desc);
-                                all_lt_ok = false; break;
-                            }
-                        }
-                        Nvfp4Plan& plan = it->second;
+                        void* c_dst_tune = need_pad ? nvfp4_c_pad_->native_handle() : outs[i].c->native_handle();
+                        const bool tune_ok = (need_pad || outs[i].beta == 0.0f);
+                        Nvfp4Plan* plan_ptr = get_or_create_nvfp4_plan(
+                            M_pad, N_pad, K, false,
+                            cb.native_handle(), cb.nvfp4_sf_raw(),
+                            nvfp4_a_->native_handle(), nvfp4_a_sf_->native_handle(),
+                            c_dst_tune, kWsBytes, tune_ok);
+                        if (!plan_ptr) { all_lt_ok = false; break; }
+                        Nvfp4Plan& plan = *plan_ptr;
                         const void* a_sc_ptr = cb.nvfp4_sf_raw();
                         const void* b_sc_ptr = nvfp4_a_sf_->native_handle();
                         if (plan.a_sf_ptr != a_sc_ptr) {
@@ -2562,9 +2421,6 @@ public:
         const std::size_t a_sf_b  = si::gpu::nvfp4_sf_bytes(M_pad, K);
         const std::size_t c_pad_b = need_pad ? (static_cast<std::size_t>(M_pad) * N_pad * sizeof(float)) : 0u;
         constexpr std::size_t kWsBytes = 8ull * 1024ull * 1024ull;
-        const uint64_t key = (static_cast<uint64_t>(M_pad) << 40) |
-                             (static_cast<uint64_t>(N_pad) << 20) |
-                             static_cast<uint64_t>(K);
         if (!capturing_graph_) {
             const std::size_t alloc_a_b  = std::max<std::size_t>(a_fp4_b, (16u * 33280u) >> 1u);
             const std::size_t alloc_sf_b = std::max<std::size_t>(a_sf_b, si::gpu::nvfp4_sf_bytes(16u, 33280u));
@@ -2593,58 +2449,6 @@ public:
             !cublaslt_ws_ || (need_pad && (!nvfp4_c_pad_ || nvfp4_c_pad_->size_bytes() < c_pad_b))) {
             return Status::unimplemented("cuda op_silu_mul_gemm scratch unavailable");
         }
-        auto it = nvfp4_plan_cache_.find(key);
-        if (it == nvfp4_plan_cache_.end()) {
-            if (capturing_graph_) return Status::unimplemented("cuda op_silu_mul_gemm plan not cached");
-            Nvfp4Plan plan{};
-            if (cublasLtMatmulDescCreate(&plan.desc, CUBLAS_COMPUTE_32F, CUDA_R_32F) == CUBLAS_STATUS_SUCCESS) {
-                const cublasOperation_t opA = CUBLAS_OP_T, opB = CUBLAS_OP_N;
-                const cublasLtMatmulMatrixScale_t sc_mode = CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3;
-                const void* a_sc_ptr = cb.nvfp4_sf_raw();
-                const void* b_sc_ptr = nvfp4_a_sf_->native_handle();
-                (void)cublasLtMatmulDescSetAttribute(plan.desc, CUBLASLT_MATMUL_DESC_TRANSA, &opA, sizeof(opA));
-                (void)cublasLtMatmulDescSetAttribute(plan.desc, CUBLASLT_MATMUL_DESC_TRANSB, &opB, sizeof(opB));
-                (void)cublasLtMatmulDescSetAttribute(plan.desc, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, &sc_mode, sizeof(sc_mode));
-                (void)cublasLtMatmulDescSetAttribute(plan.desc, CUBLASLT_MATMUL_DESC_B_SCALE_MODE, &sc_mode, sizeof(sc_mode));
-                (void)cublasLtMatmulDescSetAttribute(plan.desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &a_sc_ptr, sizeof(a_sc_ptr));
-                (void)cublasLtMatmulDescSetAttribute(plan.desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &b_sc_ptr, sizeof(b_sc_ptr));
-                plan.a_sf_ptr = a_sc_ptr;
-                plan.b_sf_ptr = b_sc_ptr;
-                if (cublasLtMatrixLayoutCreate(&plan.layA, CUDA_R_4F_E2M1, K, N_pad, K) == CUBLAS_STATUS_SUCCESS &&
-                    cublasLtMatrixLayoutCreate(&plan.layB, CUDA_R_4F_E2M1, K, M_pad, K) == CUBLAS_STATUS_SUCCESS &&
-                    cublasLtMatrixLayoutCreate(&plan.layC, CUDA_R_32F, N_pad, M_pad, N_pad) == CUBLAS_STATUS_SUCCESS) {
-                    const uint64_t akey = (static_cast<uint64_t>(N_pad) << 20) | static_cast<uint64_t>(K);
-                    if (auto ait = nvfp4_algo_cache_.find(akey); ait != nvfp4_algo_cache_.end()) {
-                        plan.algo = ait->second;
-                        plan.valid = true;
-                    } else {
-                        cublasLtMatmulPreference_t pref = nullptr;
-                        if (cublasLtMatmulPreferenceCreate(&pref) == CUBLAS_STATUS_SUCCESS) {
-                            (void)cublasLtMatmulPreferenceSetAttribute(
-                                pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &kWsBytes, sizeof(kWsBytes));
-                            cublasLtMatmulHeuristicResult_t heur{};
-                            int found = 0;
-                            if (cublasLtMatmulAlgoGetHeuristic(cublaslt_, plan.desc, plan.layA, plan.layB, plan.layC, plan.layC,
-                                                               pref, 1, &heur, &found) == CUBLAS_STATUS_SUCCESS && found > 0) {
-                                plan.algo = heur.algo;
-                                plan.valid = true;
-                                nvfp4_algo_cache_.emplace(akey, heur.algo);
-                            }
-                            cublasLtMatmulPreferenceDestroy(pref);
-                        }
-                    }
-                }
-            }
-            if (plan.valid) {
-                it = nvfp4_plan_cache_.emplace(key, plan).first;
-            } else {
-                if (plan.layC) cublasLtMatrixLayoutDestroy(plan.layC);
-                if (plan.layB) cublasLtMatrixLayoutDestroy(plan.layB);
-                if (plan.layA) cublasLtMatrixLayoutDestroy(plan.layA);
-                if (plan.desc) cublasLtMatmulDescDestroy(plan.desc);
-                return Status::unimplemented("cuda op_silu_mul_gemm plan creation failed");
-            }
-        }
         const uint32_t k_sf_pad = ((K >> 4u) + 3u) & ~3u;
         dim3 qgrd((k_sf_pad + 255u) / 256u, M);
         si::gpu::k_silu_mul_to_nvfp4_swizzled_2d<<<qgrd, 256u, 0, stream_->handle()>>>(
@@ -2653,7 +2457,14 @@ public:
             static_cast<uint8_t*>(nvfp4_a_->native_handle()),
             static_cast<uint8_t*>(nvfp4_a_sf_->native_handle()),
             M, M_pad, K, gelu ? 1u : 0u);
-        Nvfp4Plan& plan = it->second;
+        void* c_dst_tune = need_pad ? nvfp4_c_pad_->native_handle() : out.native_handle();
+        Nvfp4Plan* plan_ptr = get_or_create_nvfp4_plan(
+            M_pad, N_pad, K, false,
+            cb.native_handle(), cb.nvfp4_sf_raw(),
+            nvfp4_a_->native_handle(), nvfp4_a_sf_->native_handle(),
+            c_dst_tune, kWsBytes, true);
+        if (!plan_ptr) return Status::unimplemented("cuda op_silu_mul_gemm plan creation failed");
+        Nvfp4Plan& plan = *plan_ptr;
         const void* a_sc_ptr = cb.nvfp4_sf_raw();
         const void* b_sc_ptr = nvfp4_a_sf_->native_handle();
         if (plan.a_sf_ptr != a_sc_ptr) {
@@ -2860,6 +2671,115 @@ public:
         ScopedEv ev_guard(*this, 7, p.seq_q == prof_m_);
 
         if (p.seq_q >= 1u && p.seq_q <= 16u) {
+            // Split-K Multi-Q INT8 Tensor Core FlashDecoding for seq_q=8..16 (e.g., DFlash2 M=16 verify):
+            // reads K/V ONCE per q_per_blk (8x less KV bandwidth than k_attention_splitk_gqa) + 450 TFLOPS INT8 TC!
+            static const bool disable_nvfp4_fa2_sk = []() {
+                const char* v = std::getenv("SI_DISABLE_NVFP4_FA2_I8");
+                return v && v[0] == '1';
+            }();
+            static const bool disable_splitk_fa2_i8 = []() {
+                const char* v = std::getenv("SI_DISABLE_SPLITK_FA2_I8");
+                return v && v[0] == '1';
+            }();
+            if (!capturing_graph_ && !disable_splitk_fa2_i8 &&
+                has_tensor_cores_ && has_int8_mma_ &&
+                p.seq_q >= 8u && p.seq_q <= 16u &&
+                (kv_dt == 2u || (kv_dt == 5u && p.head_dim <= 128u && !disable_nvfp4_fa2_sk)) &&
+                (p.head_dim == 64u || p.head_dim == 128u || p.head_dim == 256u) &&
+                (p.n_heads % p.n_kv_heads == 0u)) {
+                const uint32_t gqa = p.n_heads / p.n_kv_heads;
+                const uint32_t g_pack = (gqa >= 16u && (gqa % 16u == 0u)) ? 16u
+                                      : (gqa >= 8u && (gqa % 8u == 0u)) ? 8u
+                                      : (gqa >= 4u && (gqa % 4u == 0u)) ? 4u : 1u;
+                const uint32_t q_per_blk = 128u / g_pack;
+                const uint32_t g_grps = (g_pack == 1u) ? gqa : (gqa / g_pack);
+                const uint32_t q_blks = (p.seq_q + q_per_blk - 1u) / q_per_blk;
+                const uint32_t h_blks = p.n_kv_heads * g_grps;
+                const uint32_t base_blks = q_blks * h_blks;
+                const uint32_t max_kv_all = p.causal ? std::min<uint32_t>(p.seq_kv, p.pos_offset + p.seq_q) : p.seq_kv;
+                const uint32_t q0_max = p.causal ? std::min<uint32_t>(p.seq_kv, p.pos_offset + 1u) : p.seq_kv;
+                const uint32_t min_kv_all = (p.sliding_window > 0u && q0_max > p.sliding_window)
+                                                ? (q0_max - p.sliding_window) : 0u;
+                const uint32_t eff_span = (max_kv_all > min_kv_all) ? (max_kv_all - min_kv_all) : 0u;
+                if (eff_span >= 128u) {
+                const uint32_t n_tiles_kv = (eff_span + 31u) >> 5u;
+                const uint32_t target_splits = std::min<uint32_t>(
+                    32u, std::max<uint32_t>(1u, (84u + base_blks - 1u) / base_blks));
+                const uint32_t num_splits = std::min<uint32_t>(target_splits, std::max<uint32_t>(1u, n_tiles_kv));
+                if (num_splits > 1u) {
+                    const std::size_t need_po = static_cast<std::size_t>(p.seq_q) * p.n_heads * num_splits * p.head_dim * sizeof(float);
+                    const std::size_t need_ml = static_cast<std::size_t>(p.seq_q) * p.n_heads * num_splits * 2u * sizeof(float);
+                    const std::size_t alloc_po = std::max<std::size_t>(need_po, static_cast<std::size_t>(p.seq_q) * p.n_heads * target_splits * p.head_dim * sizeof(float));
+                    const std::size_t alloc_ml = std::max<std::size_t>(need_ml, static_cast<std::size_t>(p.seq_q) * p.n_heads * target_splits * 2u * sizeof(float));
+                    if (!splitk_po_ || splitk_po_->size_bytes() < need_po) {
+                        if (splitk_po_) invalidate_decode_graph();
+                        auto bo = allocate(alloc_po, MemDomain::DeviceLocal);
+                        if (!bo) return bo.status();
+                        splitk_po_ = std::move(*bo);
+                    }
+                    if (!splitk_ml_ || splitk_ml_->size_bytes() < need_ml) {
+                        if (splitk_ml_) invalidate_decode_graph();
+                        auto bm = allocate(alloc_ml, MemDomain::DeviceLocal);
+                        if (!bm) return bm.status();
+                        splitk_ml_ = std::move(*bm);
+                    }
+                }
+                dim3 grd(q_blks, h_blks, num_splits);
+                auto launch_sk = [&]<uint32_t HD_V, uint32_t GP, uint32_t DT_V, bool SK>() {
+                    constexpr std::size_t kDynSmem = (128u + 32u) * (HD_V + 16u) + HD_V * 9u * sizeof(uint32_t);
+                    static bool s_attr_set = false;
+                    if constexpr (kDynSmem > 49152u) {
+                        if (!s_attr_set) {
+                            cudaFuncSetAttribute(si::gpu::k_attention_prefill_fa2_i8_tc<HD_V, GP, DT_V, SK>,
+                                                 cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                                 static_cast<int>(kDynSmem));
+                            s_attr_set = true;
+                        }
+                    }
+                    si::gpu::k_attention_prefill_fa2_i8_tc<HD_V, GP, DT_V, SK><<<grd, 256u, kDynSmem, stream_->handle()>>>(
+                        static_cast<const float*>(q.native_handle()),
+                        static_cast<const uint32_t*>(k.native_handle()),
+                        static_cast<const uint32_t*>(v.native_handle()),
+                        static_cast<float*>(out.native_handle()),
+                        p.seq_q, p.seq_kv, p.n_heads, p.n_kv_heads,
+                        p.pos_offset, scale, p.causal ? 1u : 0u, p.sliding_window, p.logit_softcap,
+                        num_splits,
+                        SK ? static_cast<float*>(splitk_po_->native_handle()) : nullptr,
+                        SK ? static_cast<float*>(splitk_ml_->native_handle()) : nullptr);
+                };
+                auto dispatch_sk = [&]<uint32_t HD_V, uint32_t GP, uint32_t DT_V>() {
+                    if (num_splits > 1u) launch_sk.template operator()<HD_V, GP, DT_V, true>();
+                    else                 launch_sk.template operator()<HD_V, GP, DT_V, false>();
+                };
+                auto dispatch_dt = [&]<uint32_t HD_V, uint32_t GP>() {
+                    if (kv_dt == 5u) dispatch_sk.template operator()<HD_V, GP, 5u>();
+                    else             dispatch_sk.template operator()<HD_V, GP, 2u>();
+                };
+                auto dispatch_gp = [&]<uint32_t HD_V>() {
+                    if      (g_pack == 16u) dispatch_dt.template operator()<HD_V, 16u>();
+                    else if (g_pack == 8u)  dispatch_dt.template operator()<HD_V, 8u>();
+                    else if (g_pack == 4u)  dispatch_dt.template operator()<HD_V, 4u>();
+                    else                    dispatch_dt.template operator()<HD_V, 1u>();
+                };
+                if      (p.head_dim == 256u) dispatch_gp.template operator()<256u>();
+                else if (p.head_dim == 128u) dispatch_gp.template operator()<128u>();
+                else                         dispatch_gp.template operator()<64u>();
+                Status st = check_launch();
+                if (!st) return st;
+                if (num_splits > 1u) {
+                    const uint32_t red_blk = (p.head_dim <= 256u) ? p.head_dim : 256u;
+                    dim3 red_grd(p.n_heads, p.seq_q);
+                    si::gpu::k_attention_reduce<<<red_grd, red_blk, 0, stream_->handle()>>>(
+                        static_cast<const float*>(splitk_po_->native_handle()),
+                        static_cast<const float*>(splitk_ml_->native_handle()),
+                        static_cast<float*>(out.native_handle()),
+                        p.n_heads, p.head_dim, num_splits, kv_dt);
+                    return check_launch();
+                }
+                return Status::ok();
+                }
+            }
+
             // Pre-warm split-K scratch for seq_q=1..16 (12*16 = 16*12 = 192 splits) so multi-slot graphs never reallocate!
             const uint32_t kMaxSplits = (p.seq_q == 1u) ? 64u : ((p.seq_q <= 12u) ? 16u : 12u);
             const uint32_t split_q = (p.seq_q == 1u) ? 1u : p.seq_q;
@@ -3324,66 +3244,15 @@ public:
                     static_cast<uint8_t*>(nvfp4_a_sf_->native_handle()), M, M_pad, K);
             }
         }
-        const uint64_t key = (c_is_f16 ? (1ULL << 63) : 0ULL) |
-                             (static_cast<uint64_t>(M_pad) << 40) |
-                             (static_cast<uint64_t>(N_pad) << 20) |
-                             static_cast<uint64_t>(K);
-        auto it = nvfp4_plan_cache_.find(key);
-        if (it == nvfp4_plan_cache_.end()) {
-            Nvfp4Plan plan{};
-            if (cublasLtMatmulDescCreate(&plan.desc, CUBLAS_COMPUTE_32F, CUDA_R_32F) == CUBLAS_STATUS_SUCCESS) {
-                const cublasOperation_t opA = CUBLAS_OP_T;
-                const cublasOperation_t opB = CUBLAS_OP_N;
-                const cublasLtMatmulMatrixScale_t sc_mode = CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3;
-                const void* a_sc_ptr = nvfp4_b_sf_->native_handle();
-                const void* b_sc_ptr = nvfp4_a_sf_->native_handle();
-                (void)cublasLtMatmulDescSetAttribute(plan.desc, CUBLASLT_MATMUL_DESC_TRANSA, &opA, sizeof(opA));
-                (void)cublasLtMatmulDescSetAttribute(plan.desc, CUBLASLT_MATMUL_DESC_TRANSB, &opB, sizeof(opB));
-                (void)cublasLtMatmulDescSetAttribute(plan.desc, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, &sc_mode, sizeof(sc_mode));
-                (void)cublasLtMatmulDescSetAttribute(plan.desc, CUBLASLT_MATMUL_DESC_B_SCALE_MODE, &sc_mode, sizeof(sc_mode));
-                (void)cublasLtMatmulDescSetAttribute(plan.desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &a_sc_ptr, sizeof(a_sc_ptr));
-                (void)cublasLtMatmulDescSetAttribute(plan.desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &b_sc_ptr, sizeof(b_sc_ptr));
-                plan.a_sf_ptr = a_sc_ptr;
-                plan.b_sf_ptr = b_sc_ptr;
-                const cudaDataType_t c_type = c_is_f16 ? CUDA_R_16F : CUDA_R_32F;
-                if (cublasLtMatrixLayoutCreate(&plan.layA, CUDA_R_4F_E2M1, K,     N_pad, K)     == CUBLAS_STATUS_SUCCESS &&
-                    cublasLtMatrixLayoutCreate(&plan.layB, CUDA_R_4F_E2M1, K,     M_pad, K)     == CUBLAS_STATUS_SUCCESS &&
-                    cublasLtMatrixLayoutCreate(&plan.layC, c_type,         N_pad, M_pad, N_pad) == CUBLAS_STATUS_SUCCESS) {
-                    const uint64_t akey = (c_is_f16 ? (1ULL << 63) : 0ULL) |
-                                          (static_cast<uint64_t>(N_pad) << 20) | static_cast<uint64_t>(K);
-                    if (auto ait = nvfp4_algo_cache_.find(akey); ait != nvfp4_algo_cache_.end()) {
-                        plan.algo = ait->second;
-                        plan.valid = true;
-                    } else {
-                        cublasLtMatmulPreference_t pref = nullptr;
-                        if (cublasLtMatmulPreferenceCreate(&pref) == CUBLAS_STATUS_SUCCESS) {
-                            (void)cublasLtMatmulPreferenceSetAttribute(
-                                pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &kWsBytes, sizeof(kWsBytes));
-                            cublasLtMatmulHeuristicResult_t heur{};
-                            int found = 0;
-                            if (cublasLtMatmulAlgoGetHeuristic(cublaslt_, plan.desc, plan.layA, plan.layB, plan.layC, plan.layC,
-                                                               pref, 1, &heur, &found) == CUBLAS_STATUS_SUCCESS &&
-                                found > 0) {
-                                plan.algo = heur.algo;
-                                plan.valid = true;
-                                nvfp4_algo_cache_.emplace(akey, heur.algo);
-                            }
-                            cublasLtMatmulPreferenceDestroy(pref);
-                        }
-                    }
-                }
-            }
-            if (plan.valid) {
-                it = nvfp4_plan_cache_.emplace(key, plan).first;
-            } else {
-                if (plan.layC) cublasLtMatrixLayoutDestroy(plan.layC);
-                if (plan.layB) cublasLtMatrixLayoutDestroy(plan.layB);
-                if (plan.layA) cublasLtMatrixLayoutDestroy(plan.layA);
-                if (plan.desc) cublasLtMatmulDescDestroy(plan.desc);
-            }
-        }
-        if (it == nvfp4_plan_cache_.end()) return false;
-        Nvfp4Plan& plan = it->second;
+        void* c_dst_tune = need_pad ? nvfp4_c_pad_->native_handle() : c_ptr;
+        const bool tune_ok = (need_pad || beta_v == 0.0f);
+        Nvfp4Plan* plan_ptr = get_or_create_nvfp4_plan(
+            M_pad, N_pad, K, c_is_f16,
+            nvfp4_b_->native_handle(), nvfp4_b_sf_->native_handle(),
+            nvfp4_a_->native_handle(), nvfp4_a_sf_->native_handle(),
+            c_dst_tune, kWsBytes, tune_ok);
+        if (!plan_ptr) return false;
+        Nvfp4Plan& plan = *plan_ptr;
         const void* a_sc_ptr = nvfp4_b_sf_->native_handle();
         const void* b_sc_ptr = nvfp4_a_sf_->native_handle();
         if (plan.a_sf_ptr != a_sc_ptr) {
@@ -5208,6 +5077,69 @@ public:
             return Status::unimplemented("cuda op_dflash_attn supports head_dim 64/128/256");
         }
         cudaSetDevice(dev_id_);
+        static const bool disable_df_attn_tc = []() {
+            const char* v = std::getenv("SI_DISABLE_DFLASH_ATTN_TC");
+            return v && v[0] == '1';
+        }();
+        const uint32_t gqa = (n_kv_heads > 0u) ? (n_heads / n_kv_heads) : 0u;
+        if (!disable_df_attn_tc && has_tensor_cores_ && head_dim == 128u && rows <= 16u &&
+            (n_heads % n_kv_heads == 0u) && gqa >= 1u && gqa <= 4u) {
+            const uint32_t blk_win_lo = (window > 0u && q_pos_start + 1u > window) ? (q_pos_start + 1u - window) : 0u;
+            const uint32_t blk_p_lo = std::max(blk_win_lo, ctx_start_pos);
+            const uint32_t n_ctx_blk = (ctx_end_pos > blk_p_lo) ? (ctx_end_pos - blk_p_lo) : 0u;
+            const uint32_t total_kv = n_ctx_blk + rows;
+            const uint32_t n_tiles_kv = (total_kv + 31u) >> 5u;
+            const uint32_t target_splits = std::min<uint32_t>(
+                16u, std::max<uint32_t>(1u, (84u + n_kv_heads - 1u) / n_kv_heads));
+            const uint32_t num_splits = (n_tiles_kv <= 2u) ? 1u : std::min<uint32_t>(target_splits, n_tiles_kv);
+            if (num_splits > 1u) {
+                const std::size_t need_po = static_cast<std::size_t>(rows) * n_heads * num_splits * head_dim * sizeof(float);
+                const std::size_t need_ml = static_cast<std::size_t>(rows) * n_heads * num_splits * 2u * sizeof(float);
+                if (!splitk_po_ || splitk_po_->size_bytes() < need_po) {
+                    if (splitk_po_) invalidate_decode_graph();
+                    auto bo = allocate(need_po, MemDomain::DeviceLocal);
+                    if (!bo) return bo.status();
+                    splitk_po_ = std::move(*bo);
+                }
+                if (!splitk_ml_ || splitk_ml_->size_bytes() < need_ml) {
+                    if (splitk_ml_) invalidate_decode_graph();
+                    auto bm = allocate(need_ml, MemDomain::DeviceLocal);
+                    if (!bm) return bm.status();
+                    splitk_ml_ = std::move(*bm);
+                }
+                dim3 tc_grd(n_kv_heads, num_splits);
+                si::gpu::k_dflash_attn_f16_tc<128u, true><<<tc_grd, 128u, 0, stream_->handle()>>>(
+                    static_cast<const float*>(q_f32.native_handle()),
+                    static_cast<const half*>(ctx_k_f16.native_handle()),
+                    static_cast<const half*>(ctx_v_f16.native_handle()),
+                    static_cast<const float*>(blk_k_f32.native_handle()),
+                    static_cast<const float*>(blk_v_f32.native_handle()),
+                    static_cast<float*>(out_f32.native_handle()),
+                    rows, ctx_start_pos, ctx_end_pos, q_pos_start, window, n_heads, n_kv_heads, scale,
+                    num_splits,
+                    static_cast<float*>(splitk_po_->native_handle()),
+                    static_cast<float*>(splitk_ml_->native_handle()));
+                Status st = check_launch();
+                if (!st) return st;
+                dim3 red_grd(n_heads, rows);
+                si::gpu::k_attention_reduce<<<red_grd, 64u, 0, stream_->handle()>>>(
+                    static_cast<const float*>(splitk_po_->native_handle()),
+                    static_cast<const float*>(splitk_ml_->native_handle()),
+                    static_cast<float*>(out_f32.native_handle()),
+                    n_heads, head_dim, num_splits, 0u);
+                return check_launch();
+            }
+            dim3 tc_grd(n_kv_heads, 1u);
+            si::gpu::k_dflash_attn_f16_tc<128u, false><<<tc_grd, 128u, 0, stream_->handle()>>>(
+                static_cast<const float*>(q_f32.native_handle()),
+                static_cast<const half*>(ctx_k_f16.native_handle()),
+                static_cast<const half*>(ctx_v_f16.native_handle()),
+                static_cast<const float*>(blk_k_f32.native_handle()),
+                static_cast<const float*>(blk_v_f32.native_handle()),
+                static_cast<float*>(out_f32.native_handle()),
+                rows, ctx_start_pos, ctx_end_pos, q_pos_start, window, n_heads, n_kv_heads, scale);
+            return check_launch();
+        }
         dim3 grd(n_heads, rows);
         if (head_dim == 128u) {
             si::gpu::k_dflash_attn_f16<128u><<<grd, 128u, 0, stream_->handle()>>>(
@@ -5355,8 +5287,8 @@ public:
         const auto* sg = reinterpret_cast<const half*>(static_cast<const uint8_t*>(w_gate.native_handle()) + sc_off_g);
         const auto* qu = static_cast<const uint2*>(w_up.native_handle());
         const auto* su = reinterpret_cast<const half*>(static_cast<const uint8_t*>(w_up.native_handle()) + sc_off_u);
-        const uint32_t grd = (N + 31u) / 32u;
-        si::gpu::k_fused_gate_up_silu_nf2g32_tc_m16<<<grd, 128u, 0, stream_->handle()>>>(
+        const uint32_t grd = (N + 63u) / 64u;
+        si::gpu::k_fused_gate_up_silu_nf2g32_tc_m16<<<grd, 256u, 0, stream_->handle()>>>(
             static_cast<const float*>(a.native_handle()), qg, sg, qu, su,
             static_cast<float*>(act_out.native_handle()), M, N, K);
         return check_launch();
@@ -5430,6 +5362,140 @@ private:
         const void* b_sf_ptr = nullptr;
         bool valid = false;
     };
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12080
+    static uint32_t nvfp4_m_bucket(uint32_t M_pad) noexcept {
+        if (M_pad <= 16u)  return 0u;
+        if (M_pad <= 32u)  return 1u;
+        if (M_pad <= 64u)  return 2u;
+        if (M_pad <= 128u) return 3u;
+        if (M_pad <= 256u) return 4u;
+        if (M_pad <= 512u) return 5u;
+        return 6u;
+    }
+
+    Nvfp4Plan* get_or_create_nvfp4_plan(uint32_t M_pad, uint32_t N_pad, uint32_t K,
+                                        bool c_is_f16,
+                                        const void* a_mat, const void* a_sc_ptr,
+                                        const void* b_mat, const void* b_sc_ptr,
+                                        void* c_mat, std::size_t ws_bytes,
+                                        bool can_autotune) {
+        const uint64_t key = (c_is_f16 ? (1ULL << 63) : 0ULL) |
+                             (static_cast<uint64_t>(M_pad) << 40) |
+                             (static_cast<uint64_t>(N_pad) << 20) |
+                             static_cast<uint64_t>(K);
+        if (auto it = nvfp4_plan_cache_.find(key); it != nvfp4_plan_cache_.end()) {
+            return &it->second;
+        }
+        if (capturing_graph_) return nullptr;
+        Nvfp4Plan plan{};
+        if (cublasLtMatmulDescCreate(&plan.desc, CUBLAS_COMPUTE_32F, CUDA_R_32F) == CUBLAS_STATUS_SUCCESS) {
+            const cublasOperation_t opA = CUBLAS_OP_T;
+            const cublasOperation_t opB = CUBLAS_OP_N;
+            const cublasLtMatmulMatrixScale_t sc_mode = CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3;
+            (void)cublasLtMatmulDescSetAttribute(plan.desc, CUBLASLT_MATMUL_DESC_TRANSA, &opA, sizeof(opA));
+            (void)cublasLtMatmulDescSetAttribute(plan.desc, CUBLASLT_MATMUL_DESC_TRANSB, &opB, sizeof(opB));
+            (void)cublasLtMatmulDescSetAttribute(plan.desc, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, &sc_mode, sizeof(sc_mode));
+            (void)cublasLtMatmulDescSetAttribute(plan.desc, CUBLASLT_MATMUL_DESC_B_SCALE_MODE, &sc_mode, sizeof(sc_mode));
+            (void)cublasLtMatmulDescSetAttribute(plan.desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &a_sc_ptr, sizeof(a_sc_ptr));
+            (void)cublasLtMatmulDescSetAttribute(plan.desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &b_sc_ptr, sizeof(b_sc_ptr));
+            plan.a_sf_ptr = a_sc_ptr;
+            plan.b_sf_ptr = b_sc_ptr;
+            const cudaDataType_t c_type = c_is_f16 ? CUDA_R_16F : CUDA_R_32F;
+            if (cublasLtMatrixLayoutCreate(&plan.layA, CUDA_R_4F_E2M1, K, N_pad, K) == CUBLAS_STATUS_SUCCESS &&
+                cublasLtMatrixLayoutCreate(&plan.layB, CUDA_R_4F_E2M1, K, M_pad, K) == CUBLAS_STATUS_SUCCESS &&
+                cublasLtMatrixLayoutCreate(&plan.layC, c_type, N_pad, M_pad, N_pad) == CUBLAS_STATUS_SUCCESS) {
+                const uint64_t akey = (c_is_f16 ? (1ULL << 63) : 0ULL) |
+                                      (static_cast<uint64_t>(nvfp4_m_bucket(M_pad)) << 40) |
+                                      (static_cast<uint64_t>(N_pad) << 20) |
+                                      static_cast<uint64_t>(K);
+                if (auto ait = nvfp4_algo_cache_.find(akey); ait != nvfp4_algo_cache_.end()) {
+                    plan.algo = ait->second;
+                    plan.valid = true;
+                } else {
+                    cublasLtMatmulPreference_t pref = nullptr;
+                    if (cublasLtMatmulPreferenceCreate(&pref) == CUBLAS_STATUS_SUCCESS) {
+                        (void)cublasLtMatmulPreferenceSetAttribute(
+                            pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_bytes, sizeof(ws_bytes));
+                        constexpr int kMaxHeur = 6;
+                        cublasLtMatmulHeuristicResult_t heurs[kMaxHeur]{};
+                        int found = 0;
+                        if (cublasLtMatmulAlgoGetHeuristic(cublaslt_, plan.desc, plan.layA, plan.layB,
+                                                           plan.layC, plan.layC, pref, kMaxHeur,
+                                                           heurs, &found) == CUBLAS_STATUS_SUCCESS &&
+                            found > 0) {
+                            int best_idx = 0;
+                            static const bool disable_tune = []() {
+                                const char* v = std::getenv("SI_DISABLE_NVFP4_AUTOTUNE");
+                                return v && v[0] == '1';
+                            }();
+                            static const bool log_tune = []() {
+                                const char* v = std::getenv("SI_PROFILE_NVFP4_TUNE");
+                                return v && v[0] == '1';
+                            }();
+                            const bool should_tune = (N_pad >= 1024u) &&
+                                                     ((M_pad == 16u || M_pad == 32u) || (M_pad >= 128u && K > N_pad));
+                            if (!disable_tune && can_autotune && found > 1 && should_tune &&
+                                a_mat && b_mat && c_mat && cublaslt_ws_) {
+                                cudaEvent_t ev0 = nullptr, ev1 = nullptr;
+                                if (cudaEventCreate(&ev0) == cudaSuccess && cudaEventCreate(&ev1) == cudaSuccess) {
+                                    const float alpha_t = 1.0f, beta_t = 0.0f;
+                                    float best_ms = 1e30f;
+                                    float h0_ms = -1.0f;
+                                    // Warm clocks/caches once with heuristic 0 before single-shot timing each candidate
+                                    (void)cublasLtMatmul(cublaslt_, plan.desc, &alpha_t,
+                                                         a_mat, plan.layA, b_mat, plan.layB,
+                                                         &beta_t, c_mat, plan.layC, c_mat, plan.layC,
+                                                         &heurs[0].algo, cublaslt_ws_->native_handle(),
+                                                         ws_bytes, stream_->handle());
+                                    for (int hi = 0; hi < found; ++hi) {
+                                        if (heurs[hi].workspaceSize > ws_bytes) continue;
+                                        cudaEventRecord(ev0, stream_->handle());
+                                        const cublasStatus_t tst = cublasLtMatmul(
+                                            cublaslt_, plan.desc, &alpha_t,
+                                            a_mat, plan.layA, b_mat, plan.layB,
+                                            &beta_t, c_mat, plan.layC, c_mat, plan.layC,
+                                            &heurs[hi].algo, cublaslt_ws_->native_handle(),
+                                            ws_bytes, stream_->handle());
+                                        cudaEventRecord(ev1, stream_->handle());
+                                        if (tst != CUBLAS_STATUS_SUCCESS) continue;
+                                        cudaEventSynchronize(ev1);
+                                        float ms = 0.0f;
+                                        if (cudaEventElapsedTime(&ms, ev0, ev1) == cudaSuccess && ms > 0.0f) {
+                                            if (hi == 0) h0_ms = ms;
+                                            if (ms < best_ms) {
+                                                best_ms = ms;
+                                                best_idx = hi;
+                                            }
+                                        }
+                                    }
+                                    if (log_tune) {
+                                        std::fprintf(stderr,
+                                            "[nvfp4-tune] M=%u N=%u K=%u f16c=%d found=%d best=%d h0=%.4fms best=%.4fms\n",
+                                            M_pad, N_pad, K, c_is_f16 ? 1 : 0, found, best_idx, h0_ms, best_ms);
+                                    }
+                                }
+                                if (ev0) cudaEventDestroy(ev0);
+                                if (ev1) cudaEventDestroy(ev1);
+                            }
+                            plan.algo = heurs[best_idx].algo;
+                            plan.valid = true;
+                            nvfp4_algo_cache_.emplace(akey, plan.algo);
+                        }
+                        cublasLtMatmulPreferenceDestroy(pref);
+                    }
+                }
+            }
+        }
+        if (plan.valid) {
+            return &nvfp4_plan_cache_.emplace(key, plan).first->second;
+        }
+        if (plan.layC) cublasLtMatrixLayoutDestroy(plan.layC);
+        if (plan.layB) cublasLtMatrixLayoutDestroy(plan.layB);
+        if (plan.layA) cublasLtMatrixLayoutDestroy(plan.layA);
+        if (plan.desc) cublasLtMatmulDescDestroy(plan.desc);
+        return nullptr;
+    }
+#endif
     std::unordered_map<uint64_t, Nvfp4Plan> nvfp4_plan_cache_;
     std::unordered_map<uint64_t, cublasLtMatmulAlgo_t> nvfp4_algo_cache_;
     BufferPtr phase_arena_;

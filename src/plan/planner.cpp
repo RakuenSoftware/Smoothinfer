@@ -207,11 +207,15 @@ StatusOr<PlacementPlan> PlacementPlanner::plan(const ModelConfig& cfg,
             const double qd = static_cast<double>(cfg.num_heads * cfg.head_dim);
             const double kvd = static_cast<double>(cfg.num_kv_heads * cfg.head_dim);
             const double ff = static_cast<double>(cfg.intermediate_size);
-            // Quantized weight estimate (exact compressed B/param when known, e.g. NVFP4=0.5625; else ~0.75 B/param).
+            // Quantized weight estimate (exact compressed B/param when known; else ~0.75 B/param).
+            // CUDA compacts uniform BlockNVFP4 (40B/64 = 0.625) into planar+swizzled NVFP4 (36B/64 = 0.5625).
             // Note: token_embd auto-stays in Host RAM when VRAM is tight, so only count lm_head on GPU when tight!
-            const double bpp = (cfg.weight_bytes_per_param > 0.0f)
-                                   ? static_cast<double>(cfg.weight_bytes_per_param)
-                                   : 0.75;
+            double bpp = (cfg.weight_bytes_per_param > 0.0f)
+                             ? static_cast<double>(cfg.weight_bytes_per_param)
+                             : 0.75;
+            if (gpu->info().backend_name == "cuda" && std::abs(bpp - 0.625) < 1e-4) {
+                bpp = 0.5625;
+            }
             const double attn_gate_p = cfg.separate_attn_gate ? qd : 0.0;
             const double est_dense_bytes =
                 (static_cast<double>(cfg.num_layers) * (h * (qd + attn_gate_p + 2.0 * kvd + qd) + 3.0 * h * ff) +

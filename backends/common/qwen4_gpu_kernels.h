@@ -5286,8 +5286,11 @@ k_moe_gate_up_act_ggml_mixed(const float* __restrict__ X,
                   ((TU >= RAD_GG_Q4_0 && TU <= RAD_GG_IQ4_XS) || TU == RAD_GG_IQ3_XXS)) {
         if (q8_m) {
             const uint32_t n_units = H >> 5u;
+            const uint32_t u_init = (TG == RAD_GG_IQ3_XXS || TU == RAD_GG_IQ3_XXS)
+                ? (((((lane & 15u) >> 3u) << 1u) | (lane >> 4u)) << 3u) | (lane & 7u)
+                : lane;
             float gs = 0.0f, us = 0.0f;
-            for (uint32_t unit = lane; unit < n_units; unit += 32u) {
+            for (uint32_t unit = u_init; unit < n_units; unit += 32u) {
                 const RadGgmlQ8_1 x = q8_m[unit];
                 gs += rad_ggml_dot32_q8_1<TG>(g_row, static_cast<int>(unit), x);
                 us += rad_ggml_dot32_q8_1<TU>(u_row, static_cast<int>(unit), x);

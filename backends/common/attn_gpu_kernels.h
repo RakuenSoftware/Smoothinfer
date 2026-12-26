@@ -3943,14 +3943,17 @@ __device__ __forceinline__ uint32_t kv_nvfp4_4_to_i8x4(uint32_t nib16, float sc_
 #endif
 }
 
-template <uint32_t HD, uint32_t G_PACK, uint32_t KV_DT = 2u>
+template <uint32_t HD, uint32_t G_PACK, uint32_t KV_DT = 2u, bool SPLIT_K = false>
 __global__ void __launch_bounds__(256, 1)
 k_attention_prefill_fa2_i8_tc(const float* __restrict__ Q, const uint32_t* __restrict__ K,
                               const uint32_t* __restrict__ V, float* __restrict__ O,
                               uint32_t seq_q, uint32_t seq_kv, uint32_t n_heads,
                               uint32_t n_kv_heads, uint32_t pos_offset,
                               float scale, uint32_t causal, uint32_t sliding_window,
-                              float logit_softcap) {
+                              float logit_softcap,
+                              uint32_t num_splits = 1u,
+                              float* __restrict__ PartialO = nullptr,
+                              float* __restrict__ PartialML = nullptr) {
 #if defined(__CUDACC__) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     constexpr uint32_t kBr       = 128u;           // 8 warps x 16 rows -> 2x K/V reuse & 0 tw loop!
     constexpr uint32_t kQPerBlk  = kBr / G_PACK;   // 16 (G_PACK=8), 32 (G_PACK=4), 128 (G_PACK=1)
@@ -3973,6 +3976,42 @@ k_attention_prefill_fa2_i8_tc(const float* __restrict__ Q, const uint32_t* __res
     const uint32_t hg     = (G_PACK == 1u) ? (blockIdx.y % gqa) : (blockIdx.y % g_grps);
     const uint32_t h_base = kv_h * gqa + ((G_PACK == 1u) ? hg : (hg << kGShift));
     if (q0 >= seq_q || kv_h >= n_kv_heads) return;
+
+    const uint32_t m_base_w     = warp * 16u;
+    const uint32_t r0_w         = m_base_w + grp;
+    const uint32_t r1_w         = r0_w + 8u;
+    const uint32_t tq0          = q0 + (r0_w >> kGShift);
+    const uint32_t tq1          = q0 + (r1_w >> kGShift);
+    const uint32_t h0           = h_base + (r0_w & kGMask);
+    const uint32_t h1           = h_base + (r1_w & kGMask);
+    const uint32_t q_last       = min(seq_q - 1u, q0 + kQPerBlk - 1u);
+    const uint32_t wg_max_kv    = causal ? min(seq_kv, pos_offset + q_last + 1u) : seq_kv;
+    const uint32_t q0_max       = causal ? min(seq_kv, pos_offset + q0 + 1u) : seq_kv;
+    const uint32_t wg_min_kv    = (sliding_window > 0u && q0_max > sliding_window) ? (q0_max - sliding_window) : 0u;
+
+    uint32_t loop_min = wg_min_kv;
+    uint32_t loop_max = wg_max_kv;
+    if constexpr (SPLIT_K) {
+        const uint32_t sp = blockIdx.z;
+        const uint32_t span = (wg_max_kv > wg_min_kv) ? (wg_max_kv - wg_min_kv) : 0u;
+        const uint32_t n_tiles_kv = (span + 31u) >> 5u;
+        const uint32_t tiles_per_sp = (n_tiles_kv + num_splits - 1u) / num_splits;
+        loop_min = wg_min_kv + (sp * tiles_per_sp) * 32u;
+        loop_max = min(wg_max_kv, loop_min + tiles_per_sp * 32u);
+        if (loop_min >= loop_max) {
+            if (tig == 0u) {
+                if (tq0 < seq_q) {
+                    const std::size_t slot0 = (static_cast<std::size_t>(tq0) * n_heads + h0) * num_splits + sp;
+                    reinterpret_cast<float2*>(PartialML)[slot0] = make_float2(-3.402823466e+38f, 0.0f);
+                }
+                if (tq1 < seq_q) {
+                    const std::size_t slot1 = (static_cast<std::size_t>(tq1) * n_heads + h1) * num_splits + sp;
+                    reinterpret_cast<float2*>(PartialML)[slot1] = make_float2(-3.402823466e+38f, 0.0f);
+                }
+            }
+            return;
+        }
+    }
 
     constexpr uint32_t kScW = (KV_DT == 5u) ? ((((HD + 15u) >> 4u) + 3u) >> 2u) : 0u;
     const uint32_t h_words  = (KV_DT == 5u) ? (1u + kScW + (HD >> 3u)) : (1u + kWords);
@@ -4067,20 +4106,10 @@ k_attention_prefill_fa2_i8_tc(const float* __restrict__ Q, const uint32_t* __res
     float m0 = -3.402823466e+38f, l0 = 0.0f;
     float m1 = -3.402823466e+38f, l1 = 0.0f;
 
-    const uint32_t m_base_w     = warp * 16u;
-    const uint32_t r0_w         = m_base_w + grp;
-    const uint32_t r1_w         = r0_w + 8u;
-    const uint32_t tq0          = q0 + (r0_w >> kGShift);
-    const uint32_t tq1          = q0 + (r1_w >> kGShift);
     const uint32_t max_kv0      = causal ? min(seq_kv, pos_offset + tq0 + 1u) : seq_kv;
     const uint32_t max_kv1      = causal ? min(seq_kv, pos_offset + tq1 + 1u) : seq_kv;
     const uint32_t min_kv0      = (sliding_window > 0u && max_kv0 > sliding_window) ? (max_kv0 - sliding_window) : 0u;
     const uint32_t min_kv1      = (sliding_window > 0u && max_kv1 > sliding_window) ? (max_kv1 - sliding_window) : 0u;
-
-    const uint32_t q_last       = min(seq_q - 1u, q0 + kQPerBlk - 1u);
-    const uint32_t wg_max_kv    = causal ? min(seq_kv, pos_offset + q_last + 1u) : seq_kv;
-    const uint32_t q0_max       = causal ? min(seq_kv, pos_offset + q0 + 1u) : seq_kv;
-    const uint32_t wg_min_kv    = (sliding_window > 0u && q0_max > sliding_window) ? (q0_max - sliding_window) : 0u;
 
     constexpr float kLog2E = 1.4426950408889634f;
     const bool use_softcap = (logit_softcap > 0.0f);
@@ -4094,8 +4123,8 @@ k_attention_prefill_fa2_i8_tc(const float* __restrict__ Q, const uint32_t* __res
     const uint32_t shfl_lo      = grp * 4u + ((tig & 1u) << 1u);
     const uint32_t shfl_hi      = shfl_lo + 1u;
 
-    for (uint32_t t0 = wg_min_kv; t0 < wg_max_kv; t0 += 32u) {
-        const uint32_t tile_n = min(32u, wg_max_kv - t0);
+    for (uint32_t t0 = loop_min; t0 < loop_max; t0 += 32u) {
+        const uint32_t tile_n = min(32u, loop_max - t0);
 
         // 2. Load raw INT8 K + 4x4-transposed raw INT8 V in ONE warp pass (8 warps = 1 tw each, 0 loop!)
         {
@@ -4364,8 +4393,42 @@ k_attention_prefill_fa2_i8_tc(const float* __restrict__ Q, const uint32_t* __res
         __syncthreads();
     }
 
-    const uint32_t h0 = h_base + (r0_w & kGMask);
-    const uint32_t h1 = h_base + (r1_w & kGMask);
+    if constexpr (SPLIT_K) {
+        const uint32_t sp = blockIdx.z;
+        constexpr float kLn2 = 0.6931471805599453f;
+        if (tq0 < seq_q) {
+            const std::size_t slot0 = (static_cast<std::size_t>(tq0) * n_heads + h0) * num_splits + sp;
+            if (tig == 0u) {
+                const float m0_ln = (l0 > 0.0f) ? (use_softcap ? m0 : (m0 * kLn2)) : -3.402823466e+38f;
+                reinterpret_cast<float2*>(PartialML)[slot0] = make_float2(m0_ln, l0);
+            }
+            if (l0 > 0.0f) {
+                float* po0 = PartialO + slot0 * HD;
+                #pragma unroll
+                for (uint32_t nt = 0u; nt < kNTiles; ++nt) {
+                    const uint32_t dc = nt * 8u + (tig << 1u);
+                    *reinterpret_cast<float2*>(po0 + dc) = make_float2(o_acc[nt][0], o_acc[nt][1]);
+                }
+            }
+        }
+        if (tq1 < seq_q) {
+            const std::size_t slot1 = (static_cast<std::size_t>(tq1) * n_heads + h1) * num_splits + sp;
+            if (tig == 0u) {
+                const float m1_ln = (l1 > 0.0f) ? (use_softcap ? m1 : (m1 * kLn2)) : -3.402823466e+38f;
+                reinterpret_cast<float2*>(PartialML)[slot1] = make_float2(m1_ln, l1);
+            }
+            if (l1 > 0.0f) {
+                float* po1 = PartialO + slot1 * HD;
+                #pragma unroll
+                for (uint32_t nt = 0u; nt < kNTiles; ++nt) {
+                    const uint32_t dc = nt * 8u + (tig << 1u);
+                    *reinterpret_cast<float2*>(po1 + dc) = make_float2(o_acc[nt][2], o_acc[nt][3]);
+                }
+            }
+        }
+        return;
+    }
+
     const float inv_l0 = (l0 > 0.0f) ? (1.0f / l0) : 0.0f;
     const float inv_l1 = (l1 > 0.0f) ? (1.0f / l1) : 0.0f;
 
@@ -4388,7 +4451,7 @@ k_attention_prefill_fa2_i8_tc(const float* __restrict__ Q, const uint32_t* __res
 #else
     (void)Q; (void)K; (void)V; (void)O; (void)seq_q; (void)seq_kv; (void)n_heads;
     (void)n_kv_heads; (void)pos_offset; (void)scale; (void)causal; (void)sliding_window;
-    (void)logit_softcap;
+    (void)logit_softcap; (void)num_splits; (void)PartialO; (void)PartialML;
 #endif
 }
 

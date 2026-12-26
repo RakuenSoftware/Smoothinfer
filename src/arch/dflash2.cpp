@@ -868,20 +868,26 @@ StatusOr<std::vector<int32_t>> DFlash2Drafter::draft_block(int32_t anchor_token,
             if (!(st = run_w_gemm(s, *q_h2_, ly.wv, *q_v_, B))) return st;
         }
 
-        if (!(st = dev_.op_rmsnorm(s, *q_q_, *ly.q_norm.buf, *q_q_,
-                                   {.rows = B * cfg_.num_heads, .cols = cfg_.head_dim,
-                                    .eps = cfg_.rms_norm_eps, .add_one = false}))) return st;
-        if (!(st = dev_.op_rmsnorm(s, *q_k_, *ly.k_norm.buf, *q_k_,
-                                   {.rows = B * cfg_.num_kv_heads, .cols = cfg_.head_dim,
-                                    .eps = cfg_.rms_norm_eps, .add_one = false}))) return st;
-        if (!(st = dev_.op_rope(s, *q_q_, *q_q_,
-                                {.tokens = B, .n_heads = cfg_.num_heads, .head_dim = cfg_.head_dim,
-                                 .pos_offset = pos_start, .theta = cfg_.rope_theta,
-                                 .neox_style = true, .rope_dim = cfg_.head_dim}))) return st;
-        if (!(st = dev_.op_rope(s, *q_k_, *q_k_,
-                                {.tokens = B, .n_heads = cfg_.num_kv_heads, .head_dim = cfg_.head_dim,
-                                 .pos_offset = pos_start, .theta = cfg_.rope_theta,
-                                 .neox_style = true, .rope_dim = cfg_.head_dim}))) return st;
+        const QkNormRopeParams qkr_p{
+            .tokens = B, .n_q_heads = cfg_.num_heads, .n_kv_heads = cfg_.num_kv_heads,
+            .head_dim = cfg_.head_dim, .pos_offset = pos_start, .theta = cfg_.rope_theta,
+            .eps = cfg_.rms_norm_eps, .neox_style = true, .add_one = false, .rope_dim = cfg_.head_dim};
+        if (!dev_.op_qk_norm_rope(s, *q_q_, *q_k_, ly.q_norm.buf.get(), ly.k_norm.buf.get(), qkr_p).is_ok()) {
+            if (!(st = dev_.op_rmsnorm(s, *q_q_, *ly.q_norm.buf, *q_q_,
+                                       {.rows = B * cfg_.num_heads, .cols = cfg_.head_dim,
+                                        .eps = cfg_.rms_norm_eps, .add_one = false}))) return st;
+            if (!(st = dev_.op_rmsnorm(s, *q_k_, *ly.k_norm.buf, *q_k_,
+                                       {.rows = B * cfg_.num_kv_heads, .cols = cfg_.head_dim,
+                                        .eps = cfg_.rms_norm_eps, .add_one = false}))) return st;
+            if (!(st = dev_.op_rope(s, *q_q_, *q_q_,
+                                    {.tokens = B, .n_heads = cfg_.num_heads, .head_dim = cfg_.head_dim,
+                                     .pos_offset = pos_start, .theta = cfg_.rope_theta,
+                                     .neox_style = true, .rope_dim = cfg_.head_dim}))) return st;
+            if (!(st = dev_.op_rope(s, *q_k_, *q_k_,
+                                    {.tokens = B, .n_heads = cfg_.num_kv_heads, .head_dim = cfg_.head_dim,
+                                     .pos_offset = pos_start, .theta = cfg_.rope_theta,
+                                     .neox_style = true, .rope_dim = cfg_.head_dim}))) return st;
+        }
 
         if (!(st = dev_.op_dflash_attn(s, *q_q_, *ly.ctx_k_f16, *ly.ctx_v_f16, *q_k_, *q_v_, *q_attn_,
                                        B, ctx_start_pos_, ctx_end_pos_, pos_start, cfg_.sliding_window,

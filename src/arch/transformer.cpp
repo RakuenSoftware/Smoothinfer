@@ -7131,15 +7131,42 @@ StatusOr<std::vector<int32_t>> TransformerModel::generate_dflash2(
     Timer t_prefill;
     Status st = Status::ok();
     std::vector<float> first_logits;
+    const uint64_t free_vram_pre = plan_.lm_head_device ? plan_.lm_head_device->query_free_mem_bytes() : 0u;
+    const uint32_t max_nontap_chunk = (free_vram_pre > 0u && free_vram_pre < (256ULL << 20)) ? 128u
+                                    : (free_vram_pre > 0u && free_vram_pre < (512ULL << 20)) ? 256u
+                                    : (free_vram_pre > 0u && free_vram_pre < (1024ULL << 20)) ? 512u
+                                    : 1024u;
+    const uint32_t max_tap_chunk = (free_vram_pre > 0u && free_vram_pre < (256ULL << 20)) ? 64u : 256u;
+    auto trim_lsc_above = [&](uint32_t keep_rows) {
+        if (!plan_.lm_head_device) return;
+        auto& lsc_pre = scratch_for(*plan_.lm_head_device);
+        const std::size_t keep_h  = static_cast<std::size_t>(keep_rows) * H * sizeof(float);
+        const std::size_t keep_ff = static_cast<std::size_t>(keep_rows) * cfg_.intermediate_size * sizeof(float);
+        auto trim_buf = [](BufferPtr& bp, std::size_t lim) {
+            if (bp && bp->size_bytes() > lim) bp.reset();
+        };
+        trim_buf(lsc_pre.h_a, keep_h); trim_buf(lsc_pre.h_b, keep_h);
+        trim_buf(lsc_pre.norm, keep_h); trim_buf(lsc_pre.proj_out, keep_h); trim_buf(lsc_pre.post_norm, keep_h);
+        trim_buf(lsc_pre.qg, keep_h); trim_buf(lsc_pre.q, keep_h); trim_buf(lsc_pre.q_gate, keep_h);
+        trim_buf(lsc_pre.k, keep_h); trim_buf(lsc_pre.v, keep_h); trim_buf(lsc_pre.attn_out, keep_h);
+        trim_buf(lsc_pre.gate, keep_ff); trim_buf(lsc_pre.up, keep_ff);
+        trim_buf(lsc_pre.act, keep_ff); trim_buf(lsc_pre.down, keep_h);
+    };
+    bool trimmed_for_tap = false;
     uint32_t off = 0u;
     while (off < P) {
         const bool in_tap_tail = (off >= tap_global_start);
         uint32_t chunk = 0u;
         if (!in_tap_tail) {
-            chunk = std::min<uint32_t>(1024u, tap_global_start - off);
+            chunk = std::min<uint32_t>(max_nontap_chunk, tap_global_start - off);
             dflash2_tap_active_ = false;
         } else {
-            chunk = std::min<uint32_t>(256u, P - off);
+            if (!trimmed_for_tap && max_tap_chunk < max_nontap_chunk) {
+                trim_lsc_above(max_tap_chunk);
+                if (plan_.lm_head_device) plan_.lm_head_device->trim_prefill_scratch();
+                trimmed_for_tap = true;
+            }
+            chunk = std::min<uint32_t>(max_tap_chunk, P - off);
             if (!(st = dflash2_->ensure_tap_buffer(chunk))) return st;
             dflash2_tap_active_ = true;
             dflash2_tap_row_start_ = 0u;
@@ -7160,6 +7187,7 @@ StatusOr<std::vector<int32_t>> TransformerModel::generate_dflash2(
         }
         off += chunk;
     }
+    trim_lsc_above(B * 2u);
     dflash2_->trim_prefill_scratch();
     if (plan_.lm_head_device) plan_.lm_head_device->trim_prefill_scratch();
     stats_.prefill_ms = t_prefill.elapsed_ms();

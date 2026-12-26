@@ -211,6 +211,45 @@ int main() {
             // FP16 Tensor Core FlashAttention-2 (mma.m16n8k16) rounds Q/K/V/P to FP16 (~1.1e-4 vs FP32 CPU).
             check(diff < 5e-4f, "FlashAttention-2 tiled prefill parity");
         }
+
+        // 3c. Verify Split-K Multi-Q INT8 TC FA2 (seq_q=16, seq_kv=320, gqa=16, hd=128, sliding_window=256)
+        //     for both I8 and NVFP4 KV caches (DFlash2 long-context verify path)!
+        constexpr uint32_t sq16 = 16, skv320 = 320, nh32 = 32, nkv2 = 2, hd128 = 128;
+        std::vector<float> q16(sq16 * nh32 * hd128);
+        std::vector<float> k320(skv320 * nkv2 * hd128), v320(skv320 * nkv2 * hd128);
+        for (std::size_t i = 0; i < q16.size(); ++i)  q16[i]  = std::sin(static_cast<float>(i) * 0.073f) * 0.5f;
+        for (std::size_t i = 0; i < k320.size(); ++i) k320[i] = std::cos(static_cast<float>(i) * 0.061f) * 0.5f;
+        for (std::size_t i = 0; i < v320.size(); ++i) v320[i] = std::sin(static_cast<float>(i) * 0.047f) * 0.5f;
+        for (si::KVDType dt : {si::KVDType::I8, si::KVDType::NVFP4}) {
+            const std::size_t stride = si::kv_head_stride_bytes(dt, hd128);
+            std::vector<uint8_t> ke(skv320 * nkv2 * stride), ve(skv320 * nkv2 * stride);
+            si::kv_encode_heads(dt, k320.data(), ke.data(), skv320 * nkv2, hd128);
+            si::kv_encode_heads(dt, v320.data(), ve.data(), skv320 * nkv2, hd128);
+            auto run_sk16 = [&](si::Device* dev) -> std::vector<float> {
+                auto qb = *dev->allocate(q16.size() * sizeof(float));
+                auto kb = *dev->allocate(ke.size());
+                auto vb = *dev->allocate(ve.size());
+                auto ob = *dev->allocate(q16.size() * sizeof(float));
+                check(dev->copy_to_device(*qb, 0, q16.data(), qb->size_bytes()).is_ok(), "sk16 q");
+                check(dev->copy_to_device(*kb, 0, ke.data(), kb->size_bytes()).is_ok(), "sk16 k");
+                check(dev->copy_to_device(*vb, 0, ve.data(), vb->size_bytes()).is_ok(), "sk16 v");
+                si::AttentionParams ap{};
+                ap.seq_q = sq16; ap.seq_kv = skv320; ap.n_heads = nh32; ap.n_kv_heads = nkv2;
+                ap.head_dim = hd128; ap.pos_offset = skv320 - sq16; ap.causal = true;
+                ap.sliding_window = 256; ap.kv_dtype = dt;
+                check(dev->op_attention(dev->default_stream(), *qb, *kb, *vb, *ob, ap).is_ok(), "sk16 attn");
+                check(dev->synchronize().is_ok(), "sk16 sync");
+                std::vector<float> o(q16.size());
+                check(dev->copy_from_device(o.data(), *ob, 0, ob->size_bytes()).is_ok(), "sk16 dl");
+                return o;
+            };
+            auto o_cpu = run_sk16(cpu);
+            auto o_gpu = run_sk16(gpu);
+            const float diff = max_abs_diff(o_cpu, o_gpu);
+            std::printf("  [SplitK-FA2-M16 %-5s] cpu_vs_%s_diff=%.6f\n",
+                        si::kv_dtype_name(dt), gpu->info().id.c_str(), diff);
+            check(diff < 0.01f, "Split-K Multi-Q INT8 TC FA2 parity");
+        }
     }
 
     // 4. Fused op_qk_norm_rope: compare fused vs unfused AND CPU vs Vulkan (neox + interleaved + add_one).
