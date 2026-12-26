@@ -146,4 +146,11 @@ void vec_dot_mxfp4_q8_1_sparse_x4(const BlockQ8_1* a_q8,
                                   const void* row2, const void* row3,
                                   float out[4]) noexcept;
 
+// High-bandwidth Q8_1 activation x BlockNVFP4 weight dot products (AVX-VNNI / AVX2 / scalar).
+float vec_dot_nvfp4_q8_1(const BlockQ8_1* a_q8, const void* b_row, uint32_t k) noexcept;
+void vec_dot_nvfp4_q8_1_x4(const BlockQ8_1* a_q8,
+                           const void* row0, const void* row1,
+                           const void* row2, const void* row3,
+                           uint32_t k, float out[4]) noexcept;
+
 } // namespace si

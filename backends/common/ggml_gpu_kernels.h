@@ -745,6 +745,22 @@ __device__ __forceinline__ float si_nvfp4_dot8_f4_fast(float4 x0, float4 x1, uin
            fmaf(x1.y, static_cast<float>(h2[1]),
            fmaf(x1.z, static_cast<float>(h3[0]),
                 x1.w * static_cast<float>(h3[1]))))))));
+#elif defined(__CUDACC__) && (defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM100_ALL))
+    uint32_t h0, h1, h2, h3;
+    asm("{\n\t.reg .b8 b0, b1, b2, b3;\n\t"
+        "cvt.u8.u32 b0, %4; cvt.rn.f16x2.e2m1x2 %0, b0;\n\t"
+        "bfe.u32 %1, %4, 8, 8; cvt.u8.u32 b1, %1; cvt.rn.f16x2.e2m1x2 %1, b1;\n\t"
+        "bfe.u32 %2, %4, 16, 8; cvt.u8.u32 b2, %2; cvt.rn.f16x2.e2m1x2 %2, b2;\n\t"
+        "bfe.u32 %3, %4, 24, 8; cvt.u8.u32 b3, %3; cvt.rn.f16x2.e2m1x2 %3, b3;\n\t}"
+        : "=&r"(h0), "=&r"(h1), "=&r"(h2), "=r"(h3) : "r"(w));
+    const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&h0));
+    const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&h1));
+    const float2 f2 = __half22float2(*reinterpret_cast<const __half2*>(&h2));
+    const float2 f3 = __half22float2(*reinterpret_cast<const __half2*>(&h3));
+    return fmaf(x0.x, f0.x, fmaf(x0.y, f0.y,
+           fmaf(x0.z, f1.x, fmaf(x0.w, f1.y,
+           fmaf(x1.x, f2.x, fmaf(x1.y, f2.y,
+           fmaf(x1.z, f3.x, x1.w * f3.y)))))));
 #else
     return 0.5f * si_nvfp4_dot8_x2_f4(x0, x1, w);
 #endif

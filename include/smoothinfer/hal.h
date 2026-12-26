@@ -440,6 +440,19 @@ public:
         return Status::unimplemented(info().id + " does not implement async copy_buffer");
     }
 
+    // Optional asynchronous 2D strided device-to-device copy on the same Device (e.g. Gemma 4 PLE prefill).
+    virtual Status copy_buffer_2d(Stream& stream,
+                                  const Buffer& src, std::size_t src_offset, std::size_t src_pitch,
+                                  Buffer& dst, std::size_t dst_offset, std::size_t dst_pitch,
+                                  std::size_t width_bytes, std::size_t height) {
+        for (std::size_t row = 0; row < height; ++row) {
+            Status st = copy_buffer(stream, src, src_offset + row * src_pitch,
+                                    dst, dst_offset + row * dst_pitch, width_bytes);
+            if (!st) return st;
+        }
+        return Status::ok();
+    }
+
     struct BufferCopyOp {
         const Buffer* src = nullptr;
         std::size_t src_offset = 0;

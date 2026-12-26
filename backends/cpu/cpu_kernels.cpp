@@ -1500,6 +1500,58 @@ void gemm_quant_f32(ThreadPool& pool, const CpuFeatures& features,
         return;
     }
 
+    // High-bandwidth 4-row Q8_1 x NVFP4 AVX-VNNI / AVX2 streaming path (Gemma 4 / Muse Glimmer CPU offload!).
+    if (p.b_dtype == DType::NVFP4 && (p.K & 63u) == 0u && p.K >= 256u && p.N >= 32u) {
+        const uint32_t nb_q8 = p.K >> 5;
+        std::vector<BlockQ8_1> a_q8(static_cast<std::size_t>(p.M) * nb_q8);
+        for (uint32_t i = 0; i < p.M; ++i) {
+            quantize_row_q8_1(a + static_cast<std::size_t>(i) * p.K,
+                              a_q8.data() + static_cast<std::size_t>(i) * nb_q8, p.K);
+        }
+        const std::size_t n_groups = (p.N + 3u) >> 2;
+        pool.parallel_for(n_groups, [&](std::size_t g_begin, std::size_t g_end) {
+            const std::size_t n_begin = g_begin << 2;
+            const std::size_t n_end = std::min<std::size_t>(p.N, g_end << 2);
+            std::size_t j = n_begin;
+            for (; j + 4 <= n_end; j += 4) {
+                if (j + 8 < n_end) {
+                    __builtin_prefetch(b_bytes + (j + 4) * row_bytes, 0, 1);
+                    __builtin_prefetch(b_bytes + (j + 6) * row_bytes, 0, 1);
+                }
+                const uint8_t* r0 = b_bytes + (j + 0) * row_bytes;
+                const uint8_t* r1 = b_bytes + (j + 1) * row_bytes;
+                const uint8_t* r2 = b_bytes + (j + 2) * row_bytes;
+                const uint8_t* r3 = b_bytes + (j + 3) * row_bytes;
+                for (uint32_t i = 0; i < p.M; ++i) {
+                    float d4[4];
+                    vec_dot_nvfp4_q8_1_x4(a_q8.data() + static_cast<std::size_t>(i) * nb_q8,
+                                          r0, r1, r2, r3, p.K, d4);
+                    float* dst = c + static_cast<std::size_t>(i) * out_ldc + p.c_col_offset + j;
+                    if (p.beta == 0.0f) {
+                        dst[0] = p.alpha * d4[0]; dst[1] = p.alpha * d4[1];
+                        dst[2] = p.alpha * d4[2]; dst[3] = p.alpha * d4[3];
+                    } else {
+                        dst[0] = p.alpha * d4[0] + p.beta * dst[0];
+                        dst[1] = p.alpha * d4[1] + p.beta * dst[1];
+                        dst[2] = p.alpha * d4[2] + p.beta * dst[2];
+                        dst[3] = p.alpha * d4[3] + p.beta * dst[3];
+                    }
+                }
+            }
+            for (; j < n_end; ++j) {
+                const uint8_t* brow = b_bytes + j * row_bytes;
+                for (uint32_t i = 0; i < p.M; ++i) {
+                    const float dot_val = vec_dot_nvfp4_q8_1(
+                        a_q8.data() + static_cast<std::size_t>(i) * nb_q8, brow, p.K);
+                    const float prod = p.alpha * dot_val;
+                    float& dst = c[static_cast<std::size_t>(i) * out_ldc + p.c_col_offset + j];
+                    dst = (p.beta == 0.0f) ? prod : (prod + p.beta * dst);
+                }
+            }
+        });
+        return;
+    }
+
     // High-bandwidth Q8_1 x MXFP4 streaming decode path (AVX-512 VNNI or AVX2 maddubs!).
     if (p.b_dtype == DType::MXFP4 && (p.K & 31u) == 0u && p.K >= 256u && p.N >= 32u) {
         const uint32_t nb_q8 = p.K >> 5;

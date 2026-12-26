@@ -3743,6 +3743,67 @@ Status TransformerModel::run_hybrid_moe(Device& fdev, Stream& fs, DeviceScratch&
         act_f32.resize(static_cast<std::size_t>(n_host) * ff_dim);
         float* act_ptr = act_f32.data();
 
+        const bool nvfp4_q8_fast = is_gated && gt_dt == DType::NVFP4 && up_dt == DType::NVFP4 &&
+                                   dn_dt == DType::NVFP4 && (lat_dim & 63u) == 0u && (ff_dim & 63u) == 0u;
+        if (nvfp4_q8_fast) {
+            lat_q8.resize(static_cast<std::size_t>(seq_q) * nb_lat);
+            for (uint32_t t = 0; t < seq_q; ++t) {
+                quantize_row_q8_1(latent_host + static_cast<std::size_t>(t) * lat_dim,
+                                  lat_q8.data() + static_cast<std::size_t>(t) * nb_lat, lat_dim);
+            }
+            const BlockQ8_1* lat_q8_ptr = lat_q8.data();
+            act_q8.resize(static_cast<std::size_t>(n_host) * nb_ff);
+            BlockQ8_1* act_q8_ptr = act_q8.data();
+            const std::size_t total_blocks = static_cast<std::size_t>(n_host) * nb_ff;
+            moe_pool.parallel_for(total_blocks, [&](std::size_t b, std::size_t e) {
+                float tmp32[32];
+                for (std::size_t bi = b; bi < e; ++bi) {
+                    const uint32_t k = static_cast<uint32_t>(bi / nb_ff);
+                    const uint32_t blk = static_cast<uint32_t>(bi % nb_ff);
+                    const auto& hi = h_ptr[k];
+                    const BlockQ8_1* xq = lat_q8_ptr + static_cast<std::size_t>(hi.tok) * nb_lat;
+                    const uint8_t* g_base = hi.gate_ptr + static_cast<std::size_t>(blk * 32u) * gt_rb;
+                    const uint8_t* u_base = hi.up_ptr   + static_cast<std::size_t>(blk * 32u) * up_rb;
+                    for (uint32_t j = 0; j < 32u; j += 4u) {
+                        const uint8_t* g0 = g_base + static_cast<std::size_t>(j) * gt_rb;
+                        const uint8_t* u0 = u_base + static_cast<std::size_t>(j) * up_rb;
+                        float g4[4], u4[4];
+                        vec_dot_nvfp4_q8_1_x4(xq, g0, g0 + gt_rb, g0 + 2u * gt_rb, g0 + 3u * gt_rb, lat_dim, g4);
+                        vec_dot_nvfp4_q8_1_x4(xq, u0, u0 + up_rb, u0 + 2u * up_rb, u0 + 3u * up_rb, lat_dim, u4);
+                        for (uint32_t q = 0; q < 4u; ++q) {
+                            const float gv = g4[q];
+                            if (use_gelu) {
+                                constexpr float kSqrt2OverPi = 0.7978845608028654f;
+                                tmp32[j + q] = 0.5f * gv * (1.0f + std::tanh(kSqrt2OverPi * (gv + 0.044715f * gv * gv * gv))) * u4[q];
+                            } else {
+                                tmp32[j + q] = (gv / (1.0f + std::exp(-gv))) * u4[q];
+                            }
+                        }
+                    }
+                    quantize_32_to_q8_1(tmp32, act_q8_ptr[bi]);
+                }
+            });
+            std::memset(host_out_ptr, 0, exp_bytes_tok);
+            const uint32_t lat_groups = lat_dim >> 2u;
+            moe_pool.parallel_for(lat_groups, [&](std::size_t bg, std::size_t eg) {
+                for (uint32_t k = 0; k < n_host; ++k) {
+                    const auto& hi = h_ptr[k];
+                    const float w = hi.w;
+                    const BlockQ8_1* aq = act_q8_ptr + static_cast<std::size_t>(k) * nb_ff;
+                    float* dst_tok = host_out_ptr + static_cast<std::size_t>(hi.tok) * lat_dim;
+                    for (std::size_t g = bg; g < eg; ++g) {
+                        const std::size_t r = g << 2u;
+                        const uint8_t* d0 = hi.dn_ptr + r * dn_rb;
+                        float d4[4];
+                        vec_dot_nvfp4_q8_1_x4(aq, d0, d0 + dn_rb, d0 + 2u * dn_rb, d0 + 3u * dn_rb, ff_dim, d4);
+                        dst_tok[r + 0u] += w * d4[0];
+                        dst_tok[r + 1u] += w * d4[1];
+                        dst_tok[r + 2u] += w * d4[2];
+                        dst_tok[r + 3u] += w * d4[3];
+                    }
+                }
+            });
+        } else {
         // Stage 1: gate + up + activation across all (host_item, ff_row) in one parallel_for
         moe_pool.parallel_for(static_cast<std::size_t>(n_host) * ff_dim, [&](std::size_t b, std::size_t e) {
             for (std::size_t idx = b; idx < e; ++idx) {
@@ -3779,6 +3840,7 @@ Status TransformerModel::run_hybrid_moe(Device& fdev, Stream& fs, DeviceScratch&
                 }
             }
         });
+        }
     } else if (n_host > 0u && !host_ran_on_gpu) {
         lat_q8.resize(static_cast<std::size_t>(seq_q) * nb_lat);
         for (uint32_t t = 0; t < seq_q; ++t) {
@@ -6348,6 +6410,11 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
             if (seq_q == 1u) {
                 if (!(st = transfer_buffer(*g4_ple_dev, *g4_ple_all_buf, static_cast<std::size_t>(l) * row_b,
                                            *cur_dev, **pl_or, 0, row_b))) return st;
+            } else if (g4_ple_dev == cur_dev &&
+                       cur_dev->copy_buffer_2d(ls, *g4_ple_all_buf, static_cast<std::size_t>(l) * row_b,
+                                               static_cast<std::size_t>(L) * row_b,
+                                               **pl_or, 0u, row_b, row_b, seq_q).is_ok()) {
+                // Single 2D strided DMA (replaces seq_q separate launches per layer!).
             } else {
                 for (uint32_t t = 0; t < seq_q; ++t) {
                     const std::size_t src_off = (static_cast<std::size_t>(t) * L + l) * row_b;

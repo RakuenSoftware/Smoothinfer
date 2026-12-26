@@ -215,7 +215,7 @@ static bool test_gpu_nvfp4_moe(si::Device* dev) {
     auto b_pes = *dev->allocate(pes_h.size() * sizeof(float));
     if (!dev->copy_to_device(*b_pes, 0, pes_h.data(), pes_h.size() * sizeof(float))) return false;
 
-    for (uint32_t M : {1u, 2u, 12u, 40u}) {
+    for (uint32_t M : {1u, 2u, 12u, 40u, 72u}) {
             std::vector<float> x_h(M * H), rl_h(M * E);
             for (float& v : x_h) v = dist(rng);
             for (float& v : rl_h) v = dist(rng) * 3.0f;
@@ -289,7 +289,7 @@ static bool test_gpu_nvfp4_moe(si::Device* dev) {
             }
         }
     }
-    std::cout << "  [OK] " << dev->info().id << " native NVFP4 op_moe_fused_ffn parity (M=1/2/12/40, SiLU & GeLU + post_scale)\n";
+    std::cout << "  [OK] " << dev->info().id << " native NVFP4 op_moe_fused_ffn parity (M=1/2/12/40/72, SiLU & GeLU + post_scale)\n";
     return true;
 }
 
@@ -728,6 +728,63 @@ static bool test_gemma4_nvfp4_moe_e2e(si::Device* cpu, si::Device* cuda, si::Dev
 }
 
 
+static bool test_cpu_nvfp4_simd_parity() {
+    std::mt19937 rng(20265);
+    std::uniform_real_distribution<float> dist(-0.6f, 0.6f);
+    for (uint32_t K : {256u, 704u, 2816u}) {
+        const std::size_t rb = si::dtype_nbytes(si::DType::NVFP4, K);
+        std::vector<float> a(K), w_f32(4u * K);
+        std::vector<uint8_t> w_nv(4u * rb);
+        for (float& v : a) v = dist(rng);
+        for (uint32_t r = 0; r < 4u; ++r) {
+            std::vector<float> row(K);
+            for (float& v : row) v = dist(rng);
+            si::quantize_row_nvfp4(row.data(), w_nv.data() + r * rb, K);
+            si::dequantize_row(si::DType::NVFP4, w_nv.data() + r * rb, w_f32.data() + r * K, K);
+        }
+        std::vector<float> ref(4u, 0.0f), got_f32(4u, 0.0f), got_q8_1(4u, 0.0f);
+        for (uint32_t r = 0; r < 4u; ++r) {
+            double s = 0.0;
+            for (uint32_t c = 0; c < K; ++c) s += static_cast<double>(a[c]) * w_f32[r * K + c];
+            ref[r] = static_cast<float>(s);
+            got_f32[r] = si::vec_dot_quant_f32(si::DType::NVFP4, a.data(), w_nv.data() + r * rb, K);
+        }
+        std::vector<si::BlockQ8_1> aq8(K >> 5u);
+        si::quantize_row_q8_1(a.data(), aq8.data(), K);
+        si::vec_dot_nvfp4_q8_1_x4(aq8.data(), w_nv.data(), w_nv.data() + rb,
+                                  w_nv.data() + 2u * rb, w_nv.data() + 3u * rb, K, got_q8_1.data());
+        const float f32_rl = rel_l2(ref, got_f32);
+        const float q8_rl  = rel_l2(ref, got_q8_1);
+        if (f32_rl > 1e-4f || q8_rl > 1.5e-2f) {
+            std::cerr << "[FAIL] CPU NVFP4 SIMD parity K=" << K
+                      << " f32_rel=" << f32_rl << " q8_1_x4_rel=" << q8_rl << "\n";
+            return false;
+        }
+        // Also verify NVFP4_SPLIT AVX2 dot against scalar dequant
+        const std::size_t sp_rb = si::dtype_nbytes(si::DType::NVFP4_SPLIT, K);
+        std::vector<uint8_t> sp_row(sp_rb, 0u);
+        const auto* b0 = reinterpret_cast<const si::BlockNVFP4*>(w_nv.data());
+        const uint32_t nb64 = K >> 6u;
+        uint8_t* sp_sc = sp_row.data() + (K >> 1u);
+        for (uint32_t b = 0; b < nb64; ++b) {
+            std::memcpy(sp_row.data() + b * 32u, b0[b].qs, 32u);
+            for (uint32_t sb = 0; sb < 4u; ++sb) sp_sc[b * 4u + sb] = b0[b].sc[sb];
+        }
+        std::vector<float> sp_deq(K);
+        si::dequantize_row(si::DType::NVFP4_SPLIT, sp_row.data(), sp_deq.data(), K);
+        double sp_ref = 0.0;
+        for (uint32_t c = 0; c < K; ++c) sp_ref += static_cast<double>(a[c]) * sp_deq[c];
+        const float sp_got = si::vec_dot_quant_f32(si::DType::NVFP4_SPLIT, a.data(), sp_row.data(), K);
+        if (std::fabs(static_cast<float>(sp_ref) - sp_got) > 1e-3f * (1.0f + std::fabs(static_cast<float>(sp_ref)))) {
+            std::cerr << "[FAIL] CPU NVFP4_SPLIT AVX2 parity K=" << K
+                      << " ref=" << sp_ref << " got=" << sp_got << "\n";
+            return false;
+        }
+    }
+    std::cout << "  [OK] CPU AVX2/AVX-VNNI NVFP4 + NVFP4_SPLIT + Q8_1_x4 parity (K=256/704/2816)\n";
+    return true;
+}
+
 static bool test_f32_to_f16_rounding_carry() {
     // Regression: bitwise OR of (exp << 10) | ((frac + 0x1000) >> 13) swallowed carry on odd exponents,
     // cutting values like 1.9999f in half (1.0f instead of 2.0f) in CPU F16 KV cache & DFlash2 scales!
@@ -1040,6 +1097,7 @@ int main() {
     }
 
     if (!test_f32_to_f16_rounding_carry()) return 1;
+    if (!test_cpu_nvfp4_simd_parity()) return 1;
     if (!test_nvfp4_split_parity(cpu, cuda, hip, vk, xdna)) return 1;
     if (!test_gpu_nvfp4_moe(cuda)) return 1;
     if (!test_gpu_nvfp4_moe(hip)) return 1;

@@ -1484,6 +1484,19 @@ public:
         return e == cudaSuccess ? Status::ok() : Status::device_error(cuda_err_str(e));
     }
 
+    Status copy_buffer_2d(Stream&,
+                          const Buffer& src, std::size_t src_offset, std::size_t src_pitch,
+                          Buffer& dst, std::size_t dst_offset, std::size_t dst_pitch,
+                          std::size_t width_bytes, std::size_t height) override {
+        if (width_bytes == 0u || height == 0u) return Status::ok();
+        cudaSetDevice(dev_id_);
+        cudaError_t e = cudaMemcpy2DAsync(
+            static_cast<uint8_t*>(dst.native_handle()) + dst_offset, dst_pitch,
+            static_cast<const uint8_t*>(src.native_handle()) + src_offset, src_pitch,
+            width_bytes, height, cudaMemcpyDeviceToDevice, stream_->handle());
+        return e == cudaSuccess ? Status::ok() : Status::device_error(cuda_err_str(e));
+    }
+
     Stream& default_stream() noexcept override { return *stream_; }
     Status synchronize() override { return stream_->synchronize(); }
 
@@ -4316,6 +4329,31 @@ public:
             if (nvfp4_grouped) {
                 const std::size_t gu_rb = dtype_nbytes(DType::NVFP4, p.H);
                 const std::size_t gu_eb = static_cast<std::size_t>(p.FF) * gu_rb;
+                const std::size_t dn_rb = dtype_nbytes(DType::NVFP4, p.FF);
+                const std::size_t dn_eb = static_cast<std::size_t>(p.H) * dn_rb;
+                if (has_tensor_cores_ && has_int8_mma_ && p.M >= 16u &&
+                    static_cast<uint64_t>(p.M) * p.top_k >= static_cast<uint64_t>(p.num_experts) * 3u) {
+                    dim3 grd_gu((p.FF + 63u) / 64u, p.num_experts, 1u);
+                    si::gpu::k_moe_grouped_nvfp4_f16_tc_gate_up<<<grd_gu, 256u, 0, stream_->handle()>>>(
+                        static_cast<const float*>(x.native_handle()), exp_off_ptr, sp_ptr,
+                        static_cast<const uint8_t*>(gate_exps.native_handle()),
+                        static_cast<const uint8_t*>(up_exps.native_handle()),
+                        act_ptr, p.H, p.FF, p.top_k, gu_rb, gu_eb, p.gelu ? 1u : 0u);
+                    st = check_launch();
+                    if (!st) return st;
+                    if (!p.accumulate_out) {
+                        cudaMemsetAsync(out.native_handle(), 0,
+                                        static_cast<std::size_t>(p.M) * p.H * sizeof(float),
+                                        stream_->handle());
+                    }
+                    dim3 grd_dn((p.H + 63u) / 64u, p.num_experts, 1u);
+                    si::gpu::k_moe_grouped_nvfp4_f16_tc_down<<<grd_dn, 256u, 0, stream_->handle()>>>(
+                        act_ptr, exp_off_ptr, sp_ptr, top_w,
+                        static_cast<const uint8_t*>(down_exps.native_handle()),
+                        static_cast<float*>(out.native_handle()),
+                        p.H, p.FF, p.top_k, dn_rb, dn_eb);
+                    return check_launch();
+                }
                 dim3 grd_gu((p.FF + 3u) / 4u, p.num_experts, 1u);
                 si::gpu::k_moe_grouped_gate_up_act_nvfp4<<<grd_gu, 128u, 0, stream_->handle()>>>(
                     static_cast<const float*>(x.native_handle()), exp_off_ptr, sp_ptr,
@@ -4329,8 +4367,6 @@ public:
                                     static_cast<std::size_t>(p.M) * p.H * sizeof(float),
                                     stream_->handle());
                 }
-                const std::size_t dn_rb = dtype_nbytes(DType::NVFP4, p.FF);
-                const std::size_t dn_eb = static_cast<std::size_t>(p.H) * dn_rb;
                 dim3 grd_dn((p.H + 3u) / 4u, p.num_experts, 1u);
                 si::gpu::k_moe_grouped_down_scatter_nvfp4<<<grd_dn, 128u, 0, stream_->handle()>>>(
                     act_ptr, exp_off_ptr, sp_ptr, top_w,
