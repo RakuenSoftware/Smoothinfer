@@ -1146,10 +1146,33 @@ StatusOr<std::unique_ptr<TransformerModel>> TransformerModel::load(
             if (!(st = load_opt(*lw.ffn_dev, {h_pre + "post_feedforward_layernorm_2.weight", g_pre + "post_ffw_norm_2.weight"}, true, lw.post_ffn_norm_2))) return st;
             if (!(st = load_req(*lw.ffn_dev, {g_pre + "ffn_gate_inp.weight", h_pre + "mlp.gate.weight",
                                               h_pre + "router.proj.weight", h_pre + "mlp.router.proj.weight"}, false, lw.moe_router))) return st;
-            if (!(st = load_opt(*lw.ffn_dev, {h_pre + "router.scale", h_pre + "router.scale.weight",
-                                              h_pre + "mlp.router.scale", g_pre + "ffn_gate_inp_scale.weight"}, true, lw.moe_router_scale))) return st;
+            if (cfg.gemma4_router) {
+                std::vector<float> rscale_h;
+                load_host_f32({h_pre + "router.scale", h_pre + "router.scale.weight",
+                               h_pre + "mlp.router.scale", g_pre + "ffn_gate_inp_scale.weight"}, rscale_h);
+                if (rscale_h.size() < cfg.hidden_size) rscale_h.assign(cfg.hidden_size, 1.0f);
+                const float inv_sq_h = 1.0f / std::sqrt(static_cast<float>(cfg.hidden_size));
+                for (float& v : rscale_h) v *= inv_sq_h;
+                auto rsb = lw.ffn_dev->allocate(static_cast<std::size_t>(cfg.hidden_size) * sizeof(float), MemDomain::DeviceLocal);
+                if (!rsb) return rsb.status();
+                if (!(st = lw.ffn_dev->copy_to_device(**rsb, 0, rscale_h.data(),
+                                                      static_cast<std::size_t>(cfg.hidden_size) * sizeof(float)))) return st;
+                lw.moe_router_scale.buf = std::move(*rsb);
+                lw.moe_router_scale.dtype = DType::F32;
+            } else {
+                if (!(st = load_opt(*lw.ffn_dev, {h_pre + "router.scale", h_pre + "router.scale.weight",
+                                                  h_pre + "mlp.router.scale", g_pre + "ffn_gate_inp_scale.weight"}, true, lw.moe_router_scale))) return st;
+            }
             load_host_f32({h_pre + "router.per_expert_scale", h_pre + "router.per_expert_scale.weight",
                            h_pre + "mlp.router.per_expert_scale", g_pre + "ffn_exp_scale.weight"}, lw.moe_per_expert_scale);
+            if (!lw.moe_per_expert_scale.empty()) {
+                auto pesb = lw.ffn_dev->allocate(lw.moe_per_expert_scale.size() * sizeof(float), MemDomain::DeviceLocal);
+                if (!pesb) return pesb.status();
+                if (!(st = lw.ffn_dev->copy_to_device(**pesb, 0, lw.moe_per_expert_scale.data(),
+                                                      lw.moe_per_expert_scale.size() * sizeof(float)))) return st;
+                lw.moe_per_expert_scale_dev.buf = std::move(*pesb);
+                lw.moe_per_expert_scale_dev.dtype = DType::F32;
+            }
             {
                 std::vector<float> ls_v;
                 load_host_f32({h_pre + "layer_scalar", h_pre + "layer_scalar.weight", g_pre + "layer_scalar"}, ls_v);
@@ -4369,12 +4392,10 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
             h_buf = *h_next;
             cur_dev = &dev0;
             if (lw.layer_scalar != 1.0f) {
-            std::vector<float> hh(static_cast<std::size_t>(seq_q) * H);
-            if (!(st = cur_dev->copy_from_device(hh.data(), *h_buf, 0, h_bytes))) return st;
-            for (float& v : hh) v *= lw.layer_scalar;
-            if (!(st = cur_dev->copy_to_device(*h_buf, 0, hh.data(), h_bytes))) return st;
-            precomputed_attn_norm.reset();
-        }
+                if (!(st = cur_dev->op_scale_add(cur_dev->default_stream(), *h_buf, *h_buf,
+                                                 {.count = seq_q * H, .scale = lw.layer_scalar - 1.0f}))) return st;
+                precomputed_attn_norm.reset();
+            }
         if (!(st = apply_layer_cvecs(l))) return st;
             continue;
         }
@@ -5670,25 +5691,14 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
                 BufferPtr g4_rtr_in_buf;
                 BufferPtr g4_exp_in_buf;
                 if (cfg_.gemma4_router) {
-                    // Gemma 4 router takes un-normed residual h_buf -> weightless RMSNorm * (router_scale / sqrt(H)) -> router_proj
-                    std::vector<float> h_host(static_cast<std::size_t>(seq_q) * H);
-                    if (!(st = fdev.copy_from_device(h_host.data(), *h_buf, 0, h_bytes))) return st;
-                    std::vector<float> rscale(H, 1.0f);
-                    if (lw.moe_router_scale.buf) {
-                        if (!(st = fdev.copy_from_device(rscale.data(), *lw.moe_router_scale.buf, 0, H * sizeof(float)))) return st;
-                    }
-                    const float inv_sq_h = 1.0f / std::sqrt(static_cast<float>(H));
-                    for (uint32_t t = 0; t < seq_q; ++t) {
-                        float* row = h_host.data() + static_cast<std::size_t>(t) * H;
-                        double ss = 0.0;
-                        for (uint32_t d = 0; d < H; ++d) ss += static_cast<double>(row[d]) * row[d];
-                        const float inv = 1.0f / std::sqrt(static_cast<float>(ss / H) + cfg_.rms_norm_eps) * inv_sq_h;
-                        for (uint32_t d = 0; d < H; ++d) row[d] = row[d] * inv * rscale[d];
-                    }
+                    // Gemma 4 router takes un-normed residual h_buf -> RMSNorm(weight = router_scale / sqrt(H)) -> router_proj
+                    // Pre-scaled moe_router_scale at load time eliminates 100% of host syncs!
                     auto rb_or = ensure_scratch(fdev, fsc.post_norm, h_bytes);
                     if (!rb_or) return rb_or.status();
                     g4_rtr_in_buf = *rb_or;
-                    if (!(st = fdev.copy_to_device(*g4_rtr_in_buf, 0, h_host.data(), h_bytes))) return st;
+                    if (!(st = fdev.op_rmsnorm(fs, *h_buf, *lw.moe_router_scale.buf, *g4_rtr_in_buf,
+                                               {.rows = seq_q, .cols = H, .eps = cfg_.rms_norm_eps,
+                                                .add_one = false}))) return st;
                     router_in_ptr = g4_rtr_in_buf.get();
                     if (lw.pre_ffn_norm_2.buf) {
                         auto en2_or = ensure_scratch(fdev, fsc.shexp_out, h_bytes);
@@ -5839,60 +5849,23 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
                     }
                 }
                 if (!moe_ran_fused) {
-                    if (!lw.moe_per_expert_scale.empty()) {
-                        // Gemma 4 router: softmax -> top-K -> renorm -> multiply by per_expert_scale[eid],
-                        // then run GPU op_moe_fused_ffn with preselected_topk=true!
-                        std::vector<float> rl_h(static_cast<std::size_t>(seq_q) * E);
-                        if (!(st = fdev.copy_from_device(rl_h.data(), *r_logits_buf, 0, rl_h.size() * sizeof(float)))) return st;
-                        std::vector<int32_t> tids_h(static_cast<std::size_t>(seq_q) * K_top);
-                        std::vector<float> tw_h(static_cast<std::size_t>(seq_q) * K_top);
-                        std::vector<std::pair<float, uint32_t>> sc(E);
-                        for (uint32_t t = 0; t < seq_q; ++t) {
-                            const float* rp = rl_h.data() + static_cast<std::size_t>(t) * E;
-                            float mx = rp[0];
-                            for (uint32_t e = 1; e < E; ++e) mx = std::max(mx, rp[e]);
-                            double se = 0.0;
-                            for (uint32_t e = 0; e < E; ++e) {
-                                const float p = std::exp(rp[e] - mx);
-                                sc[e] = {p, e};
-                                se += p;
-                            }
-                            const float inv_se = (se > 0.0) ? static_cast<float>(1.0 / se) : 1.0f;
-                            for (uint32_t e = 0; e < E; ++e) sc[e].first *= inv_se;
-                            std::partial_sort(sc.begin(), sc.begin() + K_top, sc.end(),
-                                              [](const auto& a, const auto& b) {
-                                                  return (a.first != b.first) ? (a.first > b.first) : (a.second < b.second);
-                                              });
-                            float wsum = 0.0f;
-                            for (uint32_t k = 0; k < K_top; ++k) wsum += sc[k].first;
-                            const float inv_w = (cfg_.norm_topk_prob && wsum > 0.0f) ? (1.0f / wsum) : 1.0f;
-                            for (uint32_t k = 0; k < K_top; ++k) {
-                                const uint32_t eid = sc[k].second;
-                                const float pes = (eid < lw.moe_per_expert_scale.size()) ? lw.moe_per_expert_scale[eid] : 1.0f;
-                                tids_h[static_cast<std::size_t>(t) * K_top + k] = static_cast<int32_t>(eid);
-                                tw_h[static_cast<std::size_t>(t) * K_top + k]   = sc[k].first * inv_w * pes;
-                            }
-                        }
-                        auto ids_b = fdev.allocate(tids_h.size() * sizeof(int32_t), MemDomain::DeviceLocal);
-                        auto w_b   = fdev.allocate(tw_h.size() * sizeof(float), MemDomain::DeviceLocal);
-                        if (ids_b && w_b &&
-                            fdev.copy_to_device(**ids_b, 0, tids_h.data(), tids_h.size() * sizeof(int32_t)).is_ok() &&
-                            fdev.copy_to_device(**w_b, 0, tw_h.data(), tw_h.size() * sizeof(float)).is_ok()) {
-                            const MoeFusedParams mp{
-                                .M = seq_q, .H = exp_dim, .FF = FF, .num_experts = E, .top_k = K_top,
-                                .norm_topk_prob = false, .gelu = cfg_.use_gelu,
-                                .gate_dtype = lw.moe_gate_exps.dtype,
-                                .up_dtype   = lw.moe_up_exps.dtype,
-                                .down_dtype = lw.moe_down_exps.dtype,
-                                .preselected_topk = true,
-                            };
-                            if (fdev.op_moe_fused_ffn(fs, *exp_in_buf, **ids_b,
-                                                      *lw.moe_gate_exps.buf, *lw.moe_up_exps.buf,
-                                                      *lw.moe_down_exps.buf, *exp_out_buf, mp,
-                                                      nullptr, nullptr, nullptr, nullptr, w_b->get()).is_ok()) {
-                                stats_.moe_expert_dispatches += static_cast<uint64_t>(seq_q) * K_top;
-                                moe_ran_fused = true;
-                            }
+                    if (!lw.moe_per_expert_scale.empty() && lw.moe_per_expert_scale_dev.buf) {
+                        // Zero-sync on-device Gemma 4 router: softmax -> top-K -> renorm -> multiply by per_expert_scale[eid]!
+                        const MoeFusedParams mp{
+                            .M = seq_q, .H = exp_dim, .FF = FF, .num_experts = E, .top_k = K_top,
+                            .norm_topk_prob = cfg_.norm_topk_prob, .gelu = cfg_.use_gelu,
+                            .gate_dtype = lw.moe_gate_exps.dtype,
+                            .up_dtype   = lw.moe_up_exps.dtype,
+                            .down_dtype = lw.moe_down_exps.dtype,
+                            .post_topk_expert_scale = true,
+                        };
+                        if (fdev.op_moe_fused_ffn(fs, *exp_in_buf, *r_logits_buf,
+                                                  *lw.moe_gate_exps.buf, *lw.moe_up_exps.buf,
+                                                  *lw.moe_down_exps.buf, *exp_out_buf, mp,
+                                                  nullptr, nullptr, nullptr, nullptr,
+                                                  lw.moe_per_expert_scale_dev.buf.get()).is_ok()) {
+                            stats_.moe_expert_dispatches += static_cast<uint64_t>(seq_q) * K_top;
+                            moe_ran_fused = true;
                         }
                     } else {
                         const MoeFusedParams mp{
@@ -6073,13 +6046,23 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
                     auto so_or = ensure_scratch(fdev, fsc.gdn_qkvz, h_bytes);
                     if (!su_or || !sa_or || !so_or) return Status::out_of_memory("shared expert scratch failed");
                     if (shexp_gated) {
-                        auto sg_or = ensure_scratch(fdev, fsc.q, sff_bytes);
-                        if (!sg_or) return sg_or.status();
-                        if (!(st = fdev.op_gemm(fs, *ffn_norm_out, *lw.shexp_gate.buf, **sg_or,
-                                                {.M = seq_q, .N = sff, .K = H, .trans_b = true, .b_dtype = lw.shexp_gate.dtype}))) return st;
-                        if (!(st = fdev.op_gemm(fs, *ffn_norm_out, *lw.shexp_up.buf, **su_or,
-                                                {.M = seq_q, .N = sff, .K = H, .trans_b = true, .b_dtype = lw.shexp_up.dtype}))) return st;
-                        if (!(st = fdev.op_silu_mul(fs, **sg_or, **su_or, **sa_or, {.count = seq_q * sff, .gelu = cfg_.use_gelu}))) return st;
+                        bool fused_sh_gu = false;
+                        if (seq_q == 1u) {
+                            fused_sh_gu = fdev.op_fused_gate_up_silu(fs, *ffn_norm_out,
+                                                                     *lw.shexp_gate.buf, *lw.shexp_up.buf, **sa_or,
+                                                                     seq_q, sff, H,
+                                                                     lw.shexp_gate.dtype, lw.shexp_up.dtype,
+                                                                     cfg_.use_gelu).is_ok();
+                        }
+                        if (!fused_sh_gu) {
+                            auto sg_or = ensure_scratch(fdev, fsc.q, sff_bytes);
+                            if (!sg_or) return sg_or.status();
+                            if (!(st = fdev.op_gemm(fs, *ffn_norm_out, *lw.shexp_gate.buf, **sg_or,
+                                                    {.M = seq_q, .N = sff, .K = H, .trans_b = true, .b_dtype = lw.shexp_gate.dtype}))) return st;
+                            if (!(st = fdev.op_gemm(fs, *ffn_norm_out, *lw.shexp_up.buf, **su_or,
+                                                    {.M = seq_q, .N = sff, .K = H, .trans_b = true, .b_dtype = lw.shexp_up.dtype}))) return st;
+                            if (!(st = fdev.op_silu_mul(fs, **sg_or, **su_or, **sa_or, {.count = seq_q * sff, .gelu = cfg_.use_gelu}))) return st;
+                        }
                     } else {
                         if (!(st = fdev.op_gemm(fs, *ffn_norm_out, *lw.shexp_up.buf, **su_or,
                                                 {.M = seq_q, .N = sff, .K = H, .trans_b = true, .b_dtype = lw.shexp_up.dtype}))) return st;
@@ -6163,6 +6146,11 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
             }
         }
 
+        if (lw.layer_scalar != 1.0f) {
+            if (!(st = cur_dev->op_scale_add(cur_dev->default_stream(), *h_buf, *h_buf,
+                                             {.count = seq_q * H, .scale = lw.layer_scalar - 1.0f}))) return st;
+            precomputed_attn_norm.reset();
+        }
         if (!(st = apply_layer_cvecs(l))) return st;
         if (dflash2_tap_active_ && dflash2_) {
             const int ti = dflash2_->tap_index_for_layer(l);
@@ -6292,7 +6280,7 @@ StatusOr<std::vector<float>> TransformerModel::forward(std::span<const int32_t> 
         }
     }
 
-    const bool can_use_graph = (tokens.size() == 1u) && single_gpu_graph_eligible_ && !cfg_.gemma4_router && !cfg_.parallel_dense_and_moe &&
+    const bool can_use_graph = (tokens.size() == 1u) && single_gpu_graph_eligible_ &&
                                cvecs_.empty() && active_lora_ == nullptr &&
                                decode_graph_state_ != DecodeGraphState::Disabled;
 

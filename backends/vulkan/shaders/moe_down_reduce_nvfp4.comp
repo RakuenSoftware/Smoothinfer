@@ -1,0 +1,111 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+
+// Native Vulkan Stacked-Expert NVFP4 Down-Proj + Weighted Top-K Reduction (2 rows/warp = 8 rows/WG):
+// Grid = ((H + 7) / 8, M, 1), local_size = (32, 4, 1).
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer BufAct    { vec4  Act4[]; };
+layout(set = 0, binding = 1) readonly buffer BufTopIds { int   TopIds[]; };
+layout(set = 0, binding = 2) readonly buffer BufTopW   { float TopW[]; };
+layout(set = 0, binding = 3) readonly buffer BufDown   { uvec2 Down2[]; };
+layout(set = 0, binding = 4) writeonly buffer BufOut   { float Out[]; };
+
+layout(push_constant) uniform Push {
+    uint M;
+    uint H;
+    uint FF;
+    uint top_k;
+} pc;
+
+shared uint sNvfp4Pair[256u];
+const uint kFp4HiByte[8] = uint[8](0x00u, 0x38u, 0x3Cu, 0x3Eu, 0x40u, 0x42u, 0x44u, 0x46u);
+
+uint make_nvfp4_pair(uint b8) {
+    uint lo = b8 & 0x0Fu;
+    uint hi = b8 >> 4u;
+    uint h0 = (kFp4HiByte[lo & 7u] | ((lo & 8u) << 4u)) << 8u;
+    uint h1 = (kFp4HiByte[hi & 7u] | ((hi & 8u) << 4u)) << 24u;
+    return h0 | h1;
+}
+
+vec2 pair_f32(uint b8) {
+    uint u = sNvfp4Pair[b8];
+    return vec2(uint16BitsToFloat16(u16vec2(uint16_t(u & 0xFFFFu), uint16_t(u >> 16u))));
+}
+
+float fp8_e4m3_pos_to_f32(uint u) {
+    uint v = u & 0x7Fu;
+    uint e = (v >> 3u) & 0x0Fu;
+    uint m = v & 0x07u;
+    if (e == 0u) return float(m) * (1.0 / 512.0);
+    return uintBitsToFloat(((e + 120u) << 23u) | (m << 20u));
+}
+
+float dot8_fast(vec4 x0, vec4 x1, uint w) {
+    vec2 s = x0.xy * pair_f32( w         & 0xFFu);
+    s = fma(x0.zw, pair_f32((w >>  8u) & 0xFFu), s);
+    s = fma(x1.xy, pair_f32((w >> 16u) & 0xFFu), s);
+    s = fma(x1.zw, pair_f32( w >> 24u         ), s);
+    return s.x + s.y;
+}
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint ly   = gl_LocalInvocationID.y;
+    uint tid  = ly * 32u + lane;
+    sNvfp4Pair[tid]        = make_nvfp4_pair(tid);
+    sNvfp4Pair[tid + 128u] = make_nvfp4_pair(tid + 128u);
+    barrier();
+
+    uint n0 = (gl_WorkGroupID.x * 4u + ly) * 2u;
+    uint m  = gl_WorkGroupID.y;
+    if (n0 >= pc.H || m >= pc.M) return;
+    bool has1 = (n0 + 1u < pc.H);
+
+    uint nb64   = pc.FF >> 6u;
+    uint row_v2 = nb64 * 5u;
+    uint exp_v2 = pc.H * row_v2;
+    uint ff4    = pc.FF >> 2u;
+    uint sb     = lane & 3u;
+    uint grp0   = lane & ~3u;
+
+    float tot0 = 0.0, tot1 = 0.0;
+    for (uint k = 0u; k < pc.top_k; ++k) {
+        int eid = TopIds[m * pc.top_k + k];
+        if (eid < 0) continue;
+        float ew = TopW[m * pc.top_k + k];
+        uint base0 = uint(eid) * exp_v2 + n0 * row_v2;
+        uint base1 = has1 ? (base0 + row_v2) : base0;
+        uint a_base = (m * pc.top_k + k) * ff4;
+
+        float acc0 = 0.0, acc1 = 0.0;
+        for (uint blk = lane >> 2u; blk < nb64; blk += 8u) {
+            uint b0 = base0 + blk * 5u;
+            uint b1 = base1 + blk * 5u;
+            uvec2 h0 = (sb == 0u) ? Down2[b0] : uvec2(0u);
+            uvec2 w0 = Down2[b0 + 1u + sb];
+            uvec2 h1 = (has1 && sb == 0u) ? Down2[b1] : uvec2(0u);
+            uvec2 w1 = has1 ? Down2[b1 + 1u + sb] : uvec2(0u);
+
+            uint ab = a_base + (blk << 4u) + (sb << 2u);
+            vec4 x0 = Act4[ab + 0u], x1 = Act4[ab + 1u], x2 = Act4[ab + 2u], x3 = Act4[ab + 3u];
+
+            float sc0 = uintBitsToFloat(subgroupShuffle(h0.x, grp0)) * fp8_e4m3_pos_to_f32((subgroupShuffle(h0.y, grp0) >> (sb * 8u)) & 0xFFu);
+            acc0 = fma(dot8_fast(x0, x1, w0.x) + dot8_fast(x2, x3, w0.y), sc0, acc0);
+            if (has1) {
+                float sc1 = uintBitsToFloat(subgroupShuffle(h1.x, grp0)) * fp8_e4m3_pos_to_f32((subgroupShuffle(h1.y, grp0) >> (sb * 8u)) & 0xFFu);
+                acc1 = fma(dot8_fast(x0, x1, w1.x) + dot8_fast(x2, x3, w1.y), sc1, acc1);
+            }
+        }
+        tot0 = fma(ew, subgroupAdd(acc0), tot0);
+        if (has1) tot1 = fma(ew, subgroupAdd(acc1), tot1);
+    }
+    if (lane == 0u) {
+        Out[m * pc.H + n0] = tot0;
+        if (has1) Out[m * pc.H + n0 + 1u] = tot1;
+    }
+}

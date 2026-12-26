@@ -342,6 +342,7 @@ private:
         WeightBuf post_ffn_norm_2;   // Optional Gemma 4 parallel MoE post-norm
         WeightBuf moe_router_scale;  // Optional Gemma 4 router scale [H] F32
         std::vector<float> moe_per_expert_scale; // Optional Gemma 4 per-expert scale [E] F32
+        WeightBuf moe_per_expert_scale_dev;      // Device copy of moe_per_expert_scale [E] F32 (zero-sync GPU top-K!)
         float layer_scalar = 1.0f;   // Optional Gemma 4 per-layer residual scale
         // Dense FFN
         WeightBuf ffn_gate, ffn_up, ffn_down;

@@ -337,6 +337,9 @@ struct MoeFusedParams {
     bool split_mxfp4 = false;
     // When true, accumulate into `out` without zeroing it first (used by streamed multi-tile GPU MoE prefill).
     bool accumulate_out = false;
+    // When true (with !sigmoid_gating && !preselected_topk), multiply each selected expert weight by
+    // router_bias[eid] after softmax + top-K + optional renorm (Gemma 4 per_expert_scale, zero host sync!).
+    bool post_topk_expert_scale = false;
 };
 
 // Zero-Sync GPU-Driven CPU Tail Mailbox Slot (allocated in GPU-mapped HostPinned memory on rank 0).

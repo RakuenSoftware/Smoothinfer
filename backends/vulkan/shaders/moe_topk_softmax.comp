@@ -1,0 +1,98 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+// Single-Wave32 Zero-Barrier Softmax + Top-K + Optional Renorm + Optional Per-Expert Scale (E <= 512):
+// Grid = (M, 1, 1), local_size = (32, 1, 1).
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer BufLogits { float Logits[]; };
+layout(set = 0, binding = 1) readonly buffer BufPostScale { float PostScale[]; };
+layout(set = 0, binding = 2) writeonly buffer BufTopIds { int TopIds[]; };
+layout(set = 0, binding = 3) writeonly buffer BufTopW { float TopW[]; };
+
+layout(push_constant) uniform Push {
+    uint M;
+    uint E;
+    uint top_k;
+    uint norm_topk;
+    uint post_scale;
+} pc;
+
+void main() {
+    uint m = gl_WorkGroupID.x;
+    if (m >= pc.M) return;
+    uint lane = gl_LocalInvocationID.x;
+    uint row_base = m * pc.E;
+
+    float v[16];
+    float lmax = -3.402823466e+38;
+    for (uint i = 0u; i < 16u; ++i) {
+        uint idx = lane + (i << 5u);
+        v[i] = (idx < pc.E) ? Logits[row_base + idx] : -3.402823466e+38;
+        lmax = max(lmax, v[i]);
+    }
+    lmax = subgroupMax(lmax);
+
+    float p[16];
+    float lsum = 0.0;
+    for (uint i = 0u; i < 16u; ++i) {
+        uint idx = lane + (i << 5u);
+        if (idx < pc.E) {
+            p[i] = exp(v[i] - lmax);
+            lsum += p[i];
+        } else {
+            p[i] = -2.0;
+        }
+    }
+    lsum = subgroupAdd(lsum);
+    float inv_sum = (lsum > 0.0) ? (1.0 / lsum) : 0.0;
+    for (uint i = 0u; i < 16u; ++i) {
+        if (lane + (i << 5u) < pc.E) p[i] *= inv_sum;
+    }
+
+    uint out_base = m * pc.top_k;
+    float sel_w[16];
+    int   sel_id[16];
+    float w_sum = 0.0;
+    for (uint k = 0u; k < pc.top_k; ++k) {
+        float bv = p[0];
+        int bi = int(lane);
+        for (uint i = 1u; i < 16u; ++i) {
+            if (p[i] > bv) {
+                bv = p[i];
+                bi = int(lane + (i << 5u));
+            }
+        }
+        for (uint sh = 16u; sh > 0u; sh >>= 1u) {
+            float ov = subgroupShuffleXor(bv, sh);
+            int   oi = subgroupShuffleXor(bi, sh);
+            if (ov > bv || (ov == bv && oi < bi)) {
+                bv = ov;
+                bi = oi;
+            }
+        }
+        if (lane == 0u) {
+            sel_id[k] = bi;
+            sel_w[k]  = bv;
+            w_sum += bv;
+        }
+        if ((uint(bi) & 31u) == lane) {
+            uint wi = uint(bi) >> 5u;
+            for (uint i = 0u; i < 16u; ++i) {
+                if (i == wi) p[i] = -2.0;
+            }
+        }
+    }
+
+    if (lane == 0u) {
+        float inv_w = (pc.norm_topk != 0u && w_sum > 0.0) ? (1.0 / w_sum) : 1.0;
+        for (uint k = 0u; k < pc.top_k; ++k) {
+            int eid = sel_id[k];
+            float w = sel_w[k] * inv_w;
+            if (pc.post_scale != 0u) w *= PostScale[uint(eid)];
+            TopIds[out_base + k] = eid;
+            TopW[out_base + k]   = w;
+        }
+    }
+}
