@@ -648,9 +648,9 @@ private:
         // Persistent HostPinned staging & GPU cache dispatch buffers for hybrid MXFP4 MoE
         BufferPtr moe_rl_pin[2], moe_lat_pin[2], moe_out_pin[2];
         BufferPtr moe_gpu_ids, moe_gpu_w, moe_gpu_slot_map, moe_gpu_meta_pin, moe_host_part;
-        // Double-buffered PCIe 5.0 streaming GPU MXFP4 prefill tile buffers (2 x 16 experts)
-        BufferPtr moe_stream_up[2], moe_stream_dn[2];
-        BufferPtr moe_stream_pin_up[2], moe_stream_pin_dn[2];
+        // Double-buffered PCIe streaming GPU MXFP4/NVFP4 prefill tile buffers (2 x 12 experts)
+        BufferPtr moe_stream_gate[2], moe_stream_up[2], moe_stream_dn[2];
+        BufferPtr moe_stream_pin_gate[2], moe_stream_pin_up[2], moe_stream_pin_dn[2];
         BufferPtr moe_stream_ids[2], moe_stream_w[2];
         BufferPtr moe_stream_pin_meta;
     };

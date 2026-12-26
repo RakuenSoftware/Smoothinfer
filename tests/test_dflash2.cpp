@@ -664,11 +664,93 @@ void test_museglimmer_e2e_gpu_parity() {
 
 } // namespace
 
+
+void test_planner_gemma4_31b_exact_sizing() {
+    // Gemma 4 31B Dense NVFP4 shape: 60 layers, H=5376, FF=21504, nh=32, vocab=262144.
+    // 50 sliding layers (hd=256, kv=16) + 10 global layers (hd=512, kv=4, k_eq_v=true).
+    si::ModelConfig cfg{};
+    cfg.arch = "gemma4";
+    cfg.num_layers = 60;
+    cfg.hidden_size = 5376;
+    cfg.intermediate_size = 21504;
+    cfg.num_heads = 32;
+    cfg.num_kv_heads = 16;
+    cfg.head_dim = 512; // global head_dim
+    cfg.vocab_size = 262144;
+    cfg.sliding_window = 1024;
+    cfg.sliding_window_pattern = 6;
+    cfg.attn_k_eq_v = true;
+    cfg.weight_bytes_per_param = 0.625f;
+    cfg.layer_head_dim.resize(60, 256);
+    cfg.layer_kv_heads.resize(60, 16);
+    cfg.layer_is_full_attn.resize(60, 0);
+    for (uint32_t l = 5; l < 60; l += 6) {
+        cfg.layer_head_dim[l] = 512;
+        cfg.layer_kv_heads[l] = 4;
+        cfg.layer_is_full_attn[l] = 1;
+    }
+
+    si::DeviceInfo cpu_info{};
+    cpu_info.id = "cpu:0";
+    cpu_info.backend_name = "cpu";
+    cpu_info.kind = si::DeviceKind::Cpu;
+    cpu_info.mem_total_bytes = 72ULL << 30;
+    cpu_info.mem_avail_bytes = 64ULL << 30;
+    cpu_info.bw_read_gbps = 50.0;
+    cpu_info.supported_ops = si::OpBit::CoreM0;
+
+    si::DeviceInfo cuda_info{};
+    cuda_info.id = "cuda:0";
+    cuda_info.backend_name = "cuda";
+    cuda_info.kind = si::DeviceKind::DiscreteGpu;
+    cuda_info.mem_total_bytes = 16ULL << 30;
+    cuda_info.mem_avail_bytes = static_cast<uint64_t>(15.6 * 1024.0 * 1024.0 * 1024.0);
+    cuda_info.bw_read_gbps = 930.0;
+    cuda_info.supported_ops = si::OpBit::CoreM0;
+
+    MockPlanDevice cpu(cpu_info);
+    MockPlanDevice cuda(cuda_info);
+
+    auto p31 = si::PlacementPlanner::plan(cfg, {&cuda, &cpu});
+    CHECK(p31.is_ok());
+    if (p31) {
+        uint32_t gpu_layers = 0;
+        for (const auto& lp : p31->layers) {
+            if (lp.attn_device == &cuda) ++gpu_layers;
+        }
+        // Exact sliding+global sizing keeps >= 50 of 60 layers in 15.6 GiB CUDA VRAM (vs ~44 with global hd=512).
+        CHECK(gpu_layers >= 50u);
+    }
+
+    // Gemma 4 E4B (42 layers, H=2560, FF=10240, 18 shared-KV layers + PLE=256) fits 100% in 15.6 GiB CUDA VRAM.
+    si::ModelConfig cfg_e4b{};
+    cfg_e4b.arch = "gemma4";
+    cfg_e4b.num_layers = 42;
+    cfg_e4b.hidden_size = 2560;
+    cfg_e4b.intermediate_size = 10240;
+    cfg_e4b.num_heads = 8;
+    cfg_e4b.num_kv_heads = 2;
+    cfg_e4b.head_dim = 512;
+    cfg_e4b.vocab_size = 262144;
+    cfg_e4b.num_kv_shared_layers = 18;
+    cfg_e4b.gemma4_ple_dim = 256;
+    cfg_e4b.weight_bytes_per_param = 0.625f;
+    cfg_e4b.layer_kv_source.resize(42);
+    for (uint32_t l = 0; l < 42; ++l) cfg_e4b.layer_kv_source[l] = (l < 24) ? l : (l - 18);
+    auto pe4 = si::PlacementPlanner::plan(cfg_e4b, {&cuda, &cpu});
+    CHECK(pe4.is_ok());
+    if (pe4) {
+        CHECK(pe4->cross_device_cuts == 0u);
+        CHECK(pe4->layers.size() == 42u && pe4->layers.back().attn_device == &cuda);
+    }
+}
+
 int main() {
     test_config_parse();
     test_conv_block_masking();
     test_selector_greedy_walk();
     test_planner_cuda_compact_nvfp4();
+    test_planner_gemma4_31b_exact_sizing();
     test_dflash_attn_gpu_parity();
     test_dflash2_ops_and_museglimmer_parity();
     test_museglimmer_e2e_gpu_parity();

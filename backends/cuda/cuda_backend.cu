@@ -4331,8 +4331,9 @@ public:
                 const std::size_t gu_eb = static_cast<std::size_t>(p.FF) * gu_rb;
                 const std::size_t dn_rb = dtype_nbytes(DType::NVFP4, p.FF);
                 const std::size_t dn_eb = static_cast<std::size_t>(p.H) * dn_rb;
+                const uint64_t eff_e = p.preselected_topk ? std::min<uint64_t>(p.num_experts, 128u) : static_cast<uint64_t>(p.num_experts);
                 if (has_tensor_cores_ && has_int8_mma_ && p.M >= 16u &&
-                    static_cast<uint64_t>(p.M) * p.top_k >= static_cast<uint64_t>(p.num_experts) * 3u) {
+                    static_cast<uint64_t>(p.M) * p.top_k >= eff_e * 3u) {
                     dim3 grd_gu((p.FF + 63u) / 64u, p.num_experts, 1u);
                     si::gpu::k_moe_grouped_nvfp4_f16_tc_gate_up<<<grd_gu, 256u, 0, stream_->handle()>>>(
                         static_cast<const float*>(x.native_handle()), exp_off_ptr, sp_ptr,

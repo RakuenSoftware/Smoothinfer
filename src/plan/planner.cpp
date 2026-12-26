@@ -204,9 +204,6 @@ StatusOr<PlacementPlan> PlacementPlanner::plan(const ModelConfig& cfg,
                                  gpu->info().kind == DeviceKind::IntegratedGpu);
             const uint64_t gpu_avail = is_gpu ? gpu->query_free_mem_bytes() : 0u;
             const double h = static_cast<double>(cfg.hidden_size);
-            const double qd = static_cast<double>(cfg.num_heads * cfg.head_dim);
-            const double kvd = static_cast<double>(cfg.num_kv_heads * cfg.head_dim);
-            const double ff = static_cast<double>(cfg.intermediate_size);
             // Quantized weight estimate (exact compressed B/param when known; else ~0.75 B/param).
             // CUDA compacts uniform BlockNVFP4 (40B/64 = 0.625) into planar+swizzled NVFP4 (36B/64 = 0.5625).
             // Note: token_embd auto-stays in Host RAM when VRAM is tight, so only count lm_head on GPU when tight!
@@ -216,10 +213,25 @@ StatusOr<PlacementPlan> PlacementPlanner::plan(const ModelConfig& cfg,
             if (gpu->info().backend_name == "cuda" && std::abs(bpp - 0.625) < 1e-4) {
                 bpp = 0.5625;
             }
-            const double attn_gate_p = cfg.separate_attn_gate ? qd : 0.0;
+            // Per-layer exact dense parameter sum (handles Gemma 4 sliding hd=256 vs global hd=512,
+            // shared-KV layers without wk/wv, attn_k_eq_v, and double-wide MLP layers!).
+            double layer_params = 0.0;
+            for (uint32_t l = 0u; l < cfg.num_layers; ++l) {
+                const double lhd  = static_cast<double>(cfg.layer_hd(l));
+                const double lqd  = static_cast<double>(cfg.num_heads) * lhd;
+                const double lkvd = static_cast<double>(cfg.layer_num_kv_heads(l)) * lhd;
+                const double lff  = static_cast<double>(cfg.layer_dense_ffn(l));
+                const double attn_gate_p = cfg.separate_attn_gate ? lqd : 0.0;
+                const double kv_mult = !cfg.layer_has_kv(l)
+                    ? 0.0
+                    : ((cfg.attn_k_eq_v && cfg.is_full_attn_layer(l)) ? 1.0 : 2.0);
+                layer_params += h * (lqd + attn_gate_p + kv_mult * lkvd + lqd) + 3.0 * h * lff;
+                if (cfg.gemma4_ple_dim > 0u) {
+                    layer_params += 2.0 * h * static_cast<double>(cfg.gemma4_ple_dim);
+                }
+            }
             const double est_dense_bytes =
-                (static_cast<double>(cfg.num_layers) * (h * (qd + attn_gate_p + 2.0 * kvd + qd) + 3.0 * h * ff) +
-                 static_cast<double>(cfg.vocab_size) * h) * bpp;
+                (layer_params + static_cast<double>(cfg.vocab_size) * h) * bpp;
             const double headroom = (gpu_avail >= (12ULL * 1024ULL * 1024ULL * 1024ULL))
                                         ? (768.0 * 1024.0 * 1024.0)
                                         : (static_cast<double>(gpu_avail) * 0.15);

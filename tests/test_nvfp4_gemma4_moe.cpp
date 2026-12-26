@@ -723,6 +723,154 @@ static bool test_gemma4_nvfp4_moe_e2e(si::Device* cpu, si::Device* cuda, si::Dev
     }
 
     fs::remove_all(dir, ec);
+    // Verify Regime 2 (Pinned-RAM PCIe streaming -> Blackwell FP16 TC + Concurrent CPU AVX-VNNI) on gated NVFP4 MoE!
+    if (cuda) {
+        const fs::path dir_r2 = fs::temp_directory_path() / "si_test_gemma4_nvfp4_r2";
+        std::error_code ec2;
+        fs::remove_all(dir_r2, ec2);
+        fs::create_directories(dir_r2, ec2);
+        const uint32_t E2 = 20u, K2 = 2u, H2 = 256u, FF2 = 128u, V2 = 48u;
+        {
+            std::ofstream cf(dir_r2 / "config.json");
+            cf << "{\n"
+               << "  \"model_type\": \"gemma4\",\n"
+               << "  \"text_config\": {\n"
+               << "    \"model_type\": \"gemma4_text\",\n"
+               << "    \"vocab_size\": " << V2 << ",\n"
+               << "    \"hidden_size\": " << H2 << ",\n"
+               << "    \"num_hidden_layers\": 1,\n"
+               << "    \"num_attention_heads\": 2,\n"
+               << "    \"num_key_value_heads\": 2,\n"
+               << "    \"head_dim\": 128,\n"
+               << "    \"global_head_dim\": 128,\n"
+               << "    \"num_global_key_value_heads\": 2,\n"
+               << "    \"intermediate_size\": " << FF2 << ",\n"
+               << "    \"moe_intermediate_size\": " << FF2 << ",\n"
+               << "    \"enable_moe_block\": true,\n"
+               << "    \"num_experts\": " << E2 << ",\n"
+               << "    \"top_k_experts\": " << K2 << ",\n"
+               << "    \"rms_norm_eps\": 1e-6,\n"
+               << "    \"sliding_window\": 1024,\n"
+               << "    \"layer_types\": [\"sliding_attention\"],\n"
+               << "    \"tie_word_embeddings\": true\n"
+               << "  }\n"
+               << "}\n";
+        }
+        std::vector<StTensorEntry> t2;
+        std::mt19937 rng2(777);
+        std::uniform_real_distribution<float> d2(-0.18f, 0.18f);
+        auto add_f32_2 = [&](const std::string& name, std::vector<int64_t> shape, const std::vector<float>& v) {
+            std::vector<uint8_t> raw(v.size() * sizeof(float));
+            std::memcpy(raw.data(), v.data(), raw.size());
+            t2.push_back({name, "F32", std::move(shape), std::move(raw)});
+        };
+        auto add_nvfp4_2 = [&](const std::string& pfx, uint32_t R, uint32_t C) {
+            std::vector<float> w(size_t(R) * C);
+            for (float& v : w) v = d2(rng2);
+            std::vector<uint8_t> pk, sc;
+            const float g = 16.0f;
+            encode_modelopt_nvfp4_raw(w.data(), R, C, 1.0f / g, pk, sc);
+            t2.push_back({pfx + ".weight_packed", "U8", {static_cast<int64_t>(R), static_cast<int64_t>(C / 2u)}, std::move(pk)});
+            t2.push_back({pfx + ".weight_scale", "F8_E4M3", {static_cast<int64_t>(R), static_cast<int64_t>(C / 16u)}, std::move(sc)});
+            add_f32_2(pfx + ".weight_global_scale", {1}, {g});
+        };
+        auto add_nvfp4_3d_2 = [&](const std::string& pfx, uint32_t nE, uint32_t R, uint32_t C) {
+            const std::size_t q_eb = size_t(R) * (C / 2u);
+            const std::size_t s_eb = size_t(R) * (C / 16u);
+            std::vector<uint8_t> pk(size_t(nE) * q_eb), sc(size_t(nE) * s_eb);
+            std::vector<float> s2(nE);
+            for (uint32_t e = 0; e < nE; ++e) {
+                s2[e] = 0.02f + 0.002f * float(e);
+                std::vector<float> w(size_t(R) * C);
+                for (float& v : w) v = d2(rng2);
+                std::vector<uint8_t> q, s;
+                encode_modelopt_nvfp4_raw(w.data(), R, C, s2[e], q, s);
+                std::memcpy(pk.data() + e * q_eb, q.data(), q_eb);
+                std::memcpy(sc.data() + e * s_eb, s.data(), s_eb);
+            }
+            t2.push_back({pfx + ".weight", "U8", {static_cast<int64_t>(nE), static_cast<int64_t>(R), static_cast<int64_t>(C / 2u)}, std::move(pk)});
+            t2.push_back({pfx + ".weight_scale", "F8_E4M3", {static_cast<int64_t>(nE), static_cast<int64_t>(R), static_cast<int64_t>(C / 16u)}, std::move(sc)});
+            add_f32_2(pfx + ".weight_scale_2", {static_cast<int64_t>(nE)}, s2);
+        };
+        std::vector<float> emb2(size_t(V2) * H2);
+        for (float& v : emb2) v = d2(rng2);
+        add_f32_2("model.language_model.embed_tokens.weight", {V2, H2}, emb2);
+        add_f32_2("model.language_model.norm.weight", {H2}, std::vector<float>(H2, 1.0f));
+        const std::string p0 = "model.language_model.layers.0.";
+        add_f32_2(p0 + "input_layernorm.weight", {H2}, std::vector<float>(H2, 1.0f));
+        add_f32_2(p0 + "post_attention_layernorm.weight", {H2}, std::vector<float>(H2, 1.0f));
+        add_f32_2(p0 + "pre_feedforward_layernorm.weight", {H2}, std::vector<float>(H2, 1.0f));
+        add_f32_2(p0 + "post_feedforward_layernorm.weight", {H2}, std::vector<float>(H2, 1.0f));
+        add_f32_2(p0 + "post_feedforward_layernorm_1.weight", {H2}, std::vector<float>(H2, 1.0f));
+        add_f32_2(p0 + "pre_feedforward_layernorm_2.weight", {H2}, std::vector<float>(H2, 1.0f));
+        add_f32_2(p0 + "post_feedforward_layernorm_2.weight", {H2}, std::vector<float>(H2, 1.0f));
+        add_f32_2(p0 + "self_attn.q_norm.weight", {128}, std::vector<float>(128, 1.0f));
+        add_f32_2(p0 + "self_attn.k_norm.weight", {128}, std::vector<float>(128, 1.0f));
+        add_f32_2(p0 + "layer_scalar", {1}, {0.95f});
+        add_nvfp4_2(p0 + "self_attn.q_proj", H2, H2);
+        add_nvfp4_2(p0 + "self_attn.k_proj", H2, H2);
+        add_nvfp4_2(p0 + "self_attn.v_proj", H2, H2);
+        add_nvfp4_2(p0 + "self_attn.o_proj", H2, H2);
+        add_nvfp4_2(p0 + "mlp.gate_proj", FF2, H2);
+        add_nvfp4_2(p0 + "mlp.up_proj", FF2, H2);
+        add_nvfp4_2(p0 + "mlp.down_proj", H2, FF2);
+        std::vector<float> rw2(E2 * H2);
+        for (float& v : rw2) v = d2(rng2) * 3.0f;
+        add_f32_2(p0 + "router.proj.weight", {E2, H2}, rw2);
+        add_f32_2(p0 + "router.scale", {H2}, std::vector<float>(H2, 1.0f));
+        std::vector<float> pes2(E2);
+        for (uint32_t e = 0; e < E2; ++e) pes2[e] = 0.7f + 0.03f * float(e);
+        add_f32_2(p0 + "router.per_expert_scale", {E2}, pes2);
+        add_nvfp4_3d_2(p0 + "experts.gate_up_proj", E2, 2u * FF2, H2);
+        add_nvfp4_3d_2(p0 + "experts.down_proj", E2, H2, FF2);
+
+        if (!write_safetensors_file(dir_r2 / "model.safetensors", t2)) {
+            fs::remove_all(dir_r2, ec2);
+            return false;
+        }
+        auto a2_or = si::load_safetensors(dir_r2.string());
+        if (!a2_or) { fs::remove_all(dir_r2, ec2); return false; }
+        auto& a2 = **a2_or;
+
+        std::vector<int32_t> prompt144(144);
+        for (uint32_t i = 0; i < 144u; ++i) prompt144[i] = static_cast<int32_t>((i * 7u + 3u) % V2);
+        const std::vector<int32_t> tok_next = {13};
+
+        auto plan_cpu2 = si::PlacementPlanner::plan(a2.config, {cpu});
+        auto plan_gpu2 = si::PlacementPlanner::plan(a2.config, {cuda});
+        if (!plan_cpu2 || !plan_gpu2) { fs::remove_all(dir_r2, ec2); return false; }
+        auto m_vram2 = si::TransformerModel::load(a2, *plan_gpu2, 256u, si::KVDType::F32);
+        ::setenv("SI_GPU_EXP_CACHE_SLOTS", "4", 1);
+        ::setenv("SI_DISABLE_VRAM_PROMO", "1", 1);
+        auto m_r2 = si::TransformerModel::load(a2, *plan_gpu2, 256u, si::KVDType::F32);
+        ::unsetenv("SI_GPU_EXP_CACHE_SLOTS");
+        ::unsetenv("SI_DISABLE_VRAM_PROMO");
+        if (!m_vram2 || !m_r2) {
+            std::cerr << "[FAIL] Gemma4 NVFP4 Regime 2 load failed\n";
+            fs::remove_all(dir_r2, ec2);
+            return false;
+        }
+        auto vp = (*m_vram2)->forward(prompt144, 0u);
+        auto vd = (*m_vram2)->forward(tok_next, 144u);
+        auto gp = (*m_r2)->forward(prompt144, 0u);
+        auto gd = (*m_r2)->forward(tok_next, 144u);
+        fs::remove_all(dir_r2, ec2);
+        if (!vp || !vd || !gp || !gd) {
+            std::cerr << "[FAIL] Gemma4 NVFP4 Regime 2 forward failed\n";
+            return false;
+        }
+        const float pr = rel_l2(*vp, *gp);
+        const float dr = rel_l2(*vd, *gd);
+        std::cout << "  [Gemma4 NVFP4 Regime 2 Hybrid Prefill M=144] vs all-VRAM prefill_rel=" << pr
+                  << " decode_rel=" << dr
+                  << " (VRAM=" << (*m_r2)->stats().moe_gpu_cache_hits
+                  << ", RAM=" << (*m_r2)->stats().moe_ram_cache_hits << ")\n";
+        if (pr > 5e-3f || dr > 5e-3f || (*m_r2)->stats().moe_gpu_cache_hits == 0u || (*m_r2)->stats().moe_ram_cache_hits == 0u) {
+            std::cerr << "[FAIL] Gemma4 NVFP4 Regime 2 Hybrid Prefill parity failed!\n";
+            return false;
+        }
+    }
+
     std::cout << "  [OK] Gemma 4 26B-style NVFP4 MoE E2E (compressed-tensors + 3D MoE + HD=256/512 + k_eq_v + v_norm + KVDType::NVFP4)\n";
     return true;
 }

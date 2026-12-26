@@ -3331,21 +3331,37 @@ Status TransformerModel::run_hybrid_moe(Device& fdev, Stream& fs, DeviceScratch&
         const char* v = std::getenv("SI_DISABLE_STREAM_MOE_PREFILL");
         return v && v[0] == '1';
     }();
-    if (n_host > 0u && seq_q >= 64u && mxfp4_fast_path && !is_gated && !disable_stream_prefill &&
-        fdev.info().kind != DeviceKind::Cpu && (lat_dim & 255u) == 0u && (ff_dim & 127u) == 0u) {
+    const bool stream_mxfp4 = mxfp4_fast_path && !is_gated &&
+                              (lat_dim & 255u) == 0u && (ff_dim & 127u) == 0u;
+    const bool stream_nvfp4 = is_gated &&
+                              lw.host_moe_gate_exps.dtype == DType::NVFP4 &&
+                              lw.host_moe_up_exps.dtype == DType::NVFP4 &&
+                              lw.host_moe_down_exps.dtype == DType::NVFP4 &&
+                              (lat_dim & 63u) == 0u && (ff_dim & 63u) == 0u;
+    if (n_host > 0u && seq_q >= 64u && (stream_mxfp4 || stream_nvfp4) && !disable_stream_prefill &&
+        fdev.info().kind != DeviceKind::Cpu) {
         constexpr uint32_t kTileExps = 12u;
+        const std::size_t gt_eb = stream_nvfp4 ? lw.host_moe_gate_exps.exp_bytes : 0u;
         const std::size_t up_eb = lw.host_moe_up_exps.exp_bytes;
         const std::size_t dn_eb = lw.host_moe_down_exps.exp_bytes;
+        const std::size_t tile_gt_bytes = static_cast<std::size_t>(kTileExps) * gt_eb;
         const std::size_t tile_up_bytes = static_cast<std::size_t>(kTileExps) * up_eb;
         const std::size_t tile_dn_bytes = static_cast<std::size_t>(kTileExps) * dn_eb;
         bool alloc_ok = true;
         for (int b = 0; b < 2; ++b) {
-            if (!ensure_scratch(fdev, fsc.moe_stream_up[b], tile_up_bytes) ||
+            if ((stream_nvfp4 && !ensure_scratch(fdev, fsc.moe_stream_gate[b], tile_gt_bytes)) ||
+                !ensure_scratch(fdev, fsc.moe_stream_up[b], tile_up_bytes) ||
                 !ensure_scratch(fdev, fsc.moe_stream_dn[b], tile_dn_bytes)) {
                 alloc_ok = false;
                 break;
             }
             if (!(host_is_full_ram && ram_full_pinned_)) {
+                if (stream_nvfp4 &&
+                    (!fsc.moe_stream_pin_gate[b] || fsc.moe_stream_pin_gate[b]->size_bytes() < tile_gt_bytes)) {
+                    auto pg = fdev.allocate(tile_gt_bytes, MemDomain::HostPinned);
+                    if (!pg || !(*pg)->host_ptr()) { alloc_ok = false; break; }
+                    fsc.moe_stream_pin_gate[b] = std::move(*pg);
+                }
                 if (!fsc.moe_stream_pin_up[b] || fsc.moe_stream_pin_up[b]->size_bytes() < tile_up_bytes) {
                     auto pu = fdev.allocate(tile_up_bytes, MemDomain::HostPinned);
                     if (!pu || !(*pu)->host_ptr()) { alloc_ok = false; break; }
@@ -3358,10 +3374,11 @@ Status TransformerModel::run_hybrid_moe(Device& fdev, Stream& fs, DeviceScratch&
                 }
             }
         }
+        const DType tile_dt = stream_nvfp4 ? DType::NVFP4 : DType::MXFP4;
         if (alloc_ok && host_is_full_ram && ram_full_pinned_) {
             // Ultra-fast Zero-Copy Missed-Only PCIe Streaming + CPU/GPU Hybrid Co-Execution (Regime 2 pinned RAM!):
-            // Streams densest missed experts over PCIe to RTX 5080 MXFP4 Tensor Cores while the host CPU (AVX-VNNI)
-            // computes the sparsest ~25% of missed experts concurrently using the unused DDR5 bandwidth!
+            // Streams densest missed experts over PCIe to RTX 5080 MXFP4/NVFP4 Tensor Cores while the host CPU (AVX-VNNI)
+            // computes the sparsest ~35% of missed experts concurrently using the unused DDR5 bandwidth!
             struct TokW { uint32_t tok; float w; };
             std::vector<std::vector<TokW>> by_exp(E);
             std::vector<uint32_t> active_eids;
@@ -3381,11 +3398,21 @@ Status TransformerModel::run_hybrid_moe(Device& fdev, Stream& fs, DeviceScratch&
             }();
             std::vector<uint32_t> cpu_eids;
             std::vector<uint32_t> gpu_eids;
-            if (cpu_prefill_pct > 0 && seq_q >= 512u && active_eids.size() >= 32u && moe_pool.num_threads() >= 4u) {
+            const uint32_t min_hybrid_exps = stream_nvfp4 ? 16u : 32u;
+            const uint32_t min_hybrid_seq  = stream_nvfp4 ? 128u : 512u;
+            const bool explicit_pct = (std::getenv("SI_CPU_PREFILL_PCT") != nullptr);
+            if (cpu_prefill_pct > 0 && seq_q >= min_hybrid_seq && active_eids.size() >= min_hybrid_exps && moe_pool.num_threads() >= 4u) {
                 std::sort(active_eids.begin(), active_eids.end(), [&](uint32_t a, uint32_t b) {
                     return by_exp[a].size() < by_exp[b].size();
                 });
-                const std::size_t n_cpu = (active_eids.size() * static_cast<std::size_t>(cpu_prefill_pct)) / 100u;
+                std::size_t n_cpu = (active_eids.size() * static_cast<std::size_t>(stream_nvfp4 && !explicit_pct ? std::min(cpu_prefill_pct, 20) : cpu_prefill_pct)) / 100u;
+                if (stream_nvfp4 && !explicit_pct) {
+                    // Dense gated GeGLU/SiLU has 3 full matrices (no ReLU^2 sparsity): only offload truly sparse
+                    // tail experts (<= 12 tokens) to CPU AVX-VNNI so CPU never stalls GPU PCIe streaming!
+                    std::size_t cap_cpu = 0u;
+                    while (cap_cpu < n_cpu && by_exp[active_eids[cap_cpu]].size() <= 12u) ++cap_cpu;
+                    n_cpu = cap_cpu;
+                }
                 cpu_eids.assign(active_eids.begin(), active_eids.begin() + static_cast<std::ptrdiff_t>(n_cpu));
                 gpu_eids.assign(active_eids.begin() + static_cast<std::ptrdiff_t>(n_cpu), active_eids.end());
                 std::sort(gpu_eids.begin(), gpu_eids.end()); // Coalesce contiguous PCIe DMA runs!
@@ -3395,7 +3422,7 @@ Status TransformerModel::run_hybrid_moe(Device& fdev, Stream& fs, DeviceScratch&
             }
 
             // Launch CPU sparse-expert Q8_1 quantization + AVX-VNNI execution concurrently BEFORE GPU tile prep/submission
-            // so 20-core CPU overlaps tile metadata prep, PCIe DMA, AND Blackwell MXFP4 MMA from t=0!
+            // so host P-cores overlap tile metadata prep, PCIe DMA, AND Blackwell Tensor Core MMA from t=0!
             std::vector<float> cpu_out_h;
             std::thread cpu_thr;
             if (!cpu_eids.empty()) {
@@ -3410,9 +3437,11 @@ Status TransformerModel::run_hybrid_moe(Device& fdev, Stream& fs, DeviceScratch&
                             for (uint32_t u = 0u; u < nb_lat; ++u) quantize_32_to_q8_1(xrow + u * 32u, qrow[u]);
                         }
                     });
+                    const std::size_t gt_rb = stream_nvfp4 ? lw.host_moe_gate_exps.row_bytes : 0u;
                     const std::size_t up_rb = lw.host_moe_up_exps.row_bytes;
                     const std::size_t dn_rb = lw.host_moe_down_exps.row_bytes;
                     const std::size_t ff_q8_blocks = static_cast<std::size_t>(ff_dim >> 5u);
+                    const bool use_gelu = cfg_.use_gelu;
                     std::mutex out_merge_mu;
                     moe_pool.parallel_for(cpu_eids.size(), [&](std::size_t eb, std::size_t ee) {
                         std::vector<float> act_f32;
@@ -3429,53 +3458,94 @@ Status TransformerModel::run_hybrid_moe(Device& fdev, Stream& fs, DeviceScratch&
                             act_q8.resize(nt * ff_q8_blocks);
                             local_o.resize(nt * lat_dim);
 
-                            for (uint32_t n = 0u; n < ff_dim; n += 4u) {
-                                const uint8_t* r0 = up_base + static_cast<std::size_t>(n + 0u) * up_rb;
-                                const uint8_t* r1 = up_base + static_cast<std::size_t>(n + 1u) * up_rb;
-                                const uint8_t* r2 = up_base + static_cast<std::size_t>(n + 2u) * up_rb;
-                                const uint8_t* r3 = up_base + static_cast<std::size_t>(n + 3u) * up_rb;
-                                for (std::size_t ti_k = 0u; ti_k < nt; ++ti_k) {
-                                    float o4[4];
-                                    vec_dot_mxfp4_q8_1_x4(x_q8_all.data() + static_cast<std::size_t>(toks[ti_k].tok) * x_q8_blocks,
-                                                          r0, r1, r2, r3, lat_dim, o4);
-                                    float* dst = act_f32.data() + ti_k * ff_dim + n;
-                                    for (int j = 0; j < 4; ++j) {
-                                        dst[j] = apply_act(o4[j]);
+                            if (stream_nvfp4) {
+                                const uint8_t* gt_base = lw.host_moe_gate_exps.data + static_cast<std::size_t>(eid) * gt_eb;
+                                for (uint32_t n = 0u; n < ff_dim; n += 4u) {
+                                    const uint8_t* g0 = gt_base + static_cast<std::size_t>(n) * gt_rb;
+                                    const uint8_t* u0 = up_base + static_cast<std::size_t>(n) * up_rb;
+                                    for (std::size_t ti_k = 0u; ti_k < nt; ++ti_k) {
+                                        const BlockQ8_1* xq = x_q8_all.data() + static_cast<std::size_t>(toks[ti_k].tok) * x_q8_blocks;
+                                        float g4[4], u4[4];
+                                        vec_dot_nvfp4_q8_1_x4(xq, g0, g0 + gt_rb, g0 + 2u * gt_rb, g0 + 3u * gt_rb, lat_dim, g4);
+                                        vec_dot_nvfp4_q8_1_x4(xq, u0, u0 + up_rb, u0 + 2u * up_rb, u0 + 3u * up_rb, lat_dim, u4);
+                                        float* dst = act_f32.data() + ti_k * ff_dim + n;
+                                        for (int j = 0; j < 4; ++j) {
+                                            const float gv = g4[j];
+                                            if (use_gelu) {
+                                                constexpr float kSqrt2OverPi = 0.7978845608028654f;
+                                                dst[j] = 0.5f * gv * (1.0f + std::tanh(kSqrt2OverPi * (gv + 0.044715f * gv * gv * gv))) * u4[j];
+                                            } else {
+                                                dst[j] = (gv / (1.0f + std::exp(-gv))) * u4[j];
+                                            }
+                                        }
                                     }
                                 }
-                            }
-                            std::vector<uint16_t> act_nz_blks(nt * nb_ff);
-                            std::vector<uint32_t> act_nz_cnt(nt, 0u);
-                            for (std::size_t ti_k = 0u; ti_k < nt; ++ti_k) {
-                                const float* arow = act_f32.data() + ti_k * ff_dim;
-                                BlockQ8_1* aqrow = act_q8.data() + ti_k * ff_q8_blocks;
-                                uint16_t* nzb = act_nz_blks.data() + ti_k * nb_ff;
-                                uint32_t cnt = 0u;
-                                for (uint32_t u = 0u; u < nb_ff; ++u) {
-                                    quantize_32_to_q8_1(arow + u * 32u, aqrow[u]);
-                                    if (aqrow[u].d != 0.0f) nzb[cnt++] = static_cast<uint16_t>(u);
-                                }
-                                act_nz_cnt[ti_k] = cnt;
-                            }
-                            for (uint32_t d = 0u; d < lat_dim; d += 4u) {
-                                const uint8_t* r0 = dn_base + static_cast<std::size_t>(d + 0u) * dn_rb;
-                                const uint8_t* r1 = dn_base + static_cast<std::size_t>(d + 1u) * dn_rb;
-                                const uint8_t* r2 = dn_base + static_cast<std::size_t>(d + 2u) * dn_rb;
-                                const uint8_t* r3 = dn_base + static_cast<std::size_t>(d + 3u) * dn_rb;
                                 for (std::size_t ti_k = 0u; ti_k < nt; ++ti_k) {
-                                    const uint32_t n_act = act_nz_cnt[ti_k];
-                                    float* dst = local_o.data() + ti_k * lat_dim + d;
-                                    if (n_act == 0u) {
-                                        dst[0] = dst[1] = dst[2] = dst[3] = 0.0f;
-                                        continue;
+                                    const float* arow = act_f32.data() + ti_k * ff_dim;
+                                    BlockQ8_1* aqrow = act_q8.data() + ti_k * ff_q8_blocks;
+                                    for (uint32_t u = 0u; u < nb_ff; ++u) quantize_32_to_q8_1(arow + u * 32u, aqrow[u]);
+                                }
+                                for (uint32_t d = 0u; d < lat_dim; d += 4u) {
+                                    const uint8_t* d0 = dn_base + static_cast<std::size_t>(d) * dn_rb;
+                                    for (std::size_t ti_k = 0u; ti_k < nt; ++ti_k) {
+                                        float o4[4];
+                                        vec_dot_nvfp4_q8_1_x4(act_q8.data() + ti_k * ff_q8_blocks,
+                                                              d0, d0 + dn_rb, d0 + 2u * dn_rb, d0 + 3u * dn_rb, ff_dim, o4);
+                                        const float w = toks[ti_k].w;
+                                        float* dst = local_o.data() + ti_k * lat_dim + d;
+                                        dst[0] = o4[0] * w; dst[1] = o4[1] * w;
+                                        dst[2] = o4[2] * w; dst[3] = o4[3] * w;
                                     }
-                                    float o4[4];
-                                    vec_dot_mxfp4_q8_1_sparse_x4(act_q8.data() + ti_k * ff_q8_blocks,
-                                                                 act_nz_blks.data() + ti_k * nb_ff,
-                                                                 n_act, r0, r1, r2, r3, o4);
-                                    const float w = toks[ti_k].w;
-                                    dst[0] = o4[0] * w; dst[1] = o4[1] * w;
-                                    dst[2] = o4[2] * w; dst[3] = o4[3] * w;
+                                }
+                            } else {
+                                for (uint32_t n = 0u; n < ff_dim; n += 4u) {
+                                    const uint8_t* r0 = up_base + static_cast<std::size_t>(n + 0u) * up_rb;
+                                    const uint8_t* r1 = up_base + static_cast<std::size_t>(n + 1u) * up_rb;
+                                    const uint8_t* r2 = up_base + static_cast<std::size_t>(n + 2u) * up_rb;
+                                    const uint8_t* r3 = up_base + static_cast<std::size_t>(n + 3u) * up_rb;
+                                    for (std::size_t ti_k = 0u; ti_k < nt; ++ti_k) {
+                                        float o4[4];
+                                        vec_dot_mxfp4_q8_1_x4(x_q8_all.data() + static_cast<std::size_t>(toks[ti_k].tok) * x_q8_blocks,
+                                                              r0, r1, r2, r3, lat_dim, o4);
+                                        float* dst = act_f32.data() + ti_k * ff_dim + n;
+                                        for (int j = 0; j < 4; ++j) {
+                                            dst[j] = apply_act(o4[j]);
+                                        }
+                                    }
+                                }
+                                std::vector<uint16_t> act_nz_blks(nt * nb_ff);
+                                std::vector<uint32_t> act_nz_cnt(nt, 0u);
+                                for (std::size_t ti_k = 0u; ti_k < nt; ++ti_k) {
+                                    const float* arow = act_f32.data() + ti_k * ff_dim;
+                                    BlockQ8_1* aqrow = act_q8.data() + ti_k * ff_q8_blocks;
+                                    uint16_t* nzb = act_nz_blks.data() + ti_k * nb_ff;
+                                    uint32_t cnt = 0u;
+                                    for (uint32_t u = 0u; u < nb_ff; ++u) {
+                                        quantize_32_to_q8_1(arow + u * 32u, aqrow[u]);
+                                        if (aqrow[u].d != 0.0f) nzb[cnt++] = static_cast<uint16_t>(u);
+                                    }
+                                    act_nz_cnt[ti_k] = cnt;
+                                }
+                                for (uint32_t d = 0u; d < lat_dim; d += 4u) {
+                                    const uint8_t* r0 = dn_base + static_cast<std::size_t>(d + 0u) * dn_rb;
+                                    const uint8_t* r1 = dn_base + static_cast<std::size_t>(d + 1u) * dn_rb;
+                                    const uint8_t* r2 = dn_base + static_cast<std::size_t>(d + 2u) * dn_rb;
+                                    const uint8_t* r3 = dn_base + static_cast<std::size_t>(d + 3u) * dn_rb;
+                                    for (std::size_t ti_k = 0u; ti_k < nt; ++ti_k) {
+                                        const uint32_t n_act = act_nz_cnt[ti_k];
+                                        float* dst = local_o.data() + ti_k * lat_dim + d;
+                                        if (n_act == 0u) {
+                                            dst[0] = dst[1] = dst[2] = dst[3] = 0.0f;
+                                            continue;
+                                        }
+                                        float o4[4];
+                                        vec_dot_mxfp4_q8_1_sparse_x4(act_q8.data() + ti_k * ff_q8_blocks,
+                                                                     act_nz_blks.data() + ti_k * nb_ff,
+                                                                     n_act, r0, r1, r2, r3, o4);
+                                        const float w = toks[ti_k].w;
+                                        dst[0] = o4[0] * w; dst[1] = o4[1] * w;
+                                        dst[2] = o4[2] * w; dst[3] = o4[3] * w;
+                                    }
                                 }
                             }
                             std::lock_guard<std::mutex> lk(out_merge_mu);
@@ -3490,7 +3560,6 @@ Status TransformerModel::run_hybrid_moe(Device& fdev, Stream& fs, DeviceScratch&
             }
 
             // Precompute tile_max_k per tile & stage ALL tile_ids/tile_w in ONE HostPinned buffer!
-            // Eliminates 100% of pageable cudaMemcpyAsync stream stalls so bg_h2d_stream_ + GPU + CPU overlap cleanly!
             const std::size_t n_tiles = (gpu_eids.size() + kTileExps - 1u) / kTileExps;
             std::vector<uint32_t> tile_k(n_tiles, 0u);
             std::vector<uint32_t> tok_cnt(seq_q, 0u);
@@ -3540,7 +3609,7 @@ Status TransformerModel::run_hybrid_moe(Device& fdev, Stream& fs, DeviceScratch&
                 meta_off += stride_b;
                 auto* tile_w   = reinterpret_cast<float*>(pin_meta_base + meta_off);
                 meta_off += stride_b;
-                std::memset(tile_ids, 0xFF, id_b); // -1 for int32_t!
+                std::memset(tile_ids, 0xFF, id_b);
                 std::memset(tile_w,   0x00, w_b);
                 std::fill(tok_cnt.begin(), tok_cnt.end(), 0u);
                 for (uint32_t li = 0u; li < cnt; ++li) {
@@ -3562,7 +3631,11 @@ Status TransformerModel::run_hybrid_moe(Device& fdev, Stream& fs, DeviceScratch&
                         ++run;
                     }
                     const uint32_t eid0 = gpu_eids[e_beg + li];
-                    if (!fdev.copy_to_device_bg_async(*fsc.moe_stream_up[bank], static_cast<std::size_t>(li) * up_eb,
+                    if ((stream_nvfp4 &&
+                         !fdev.copy_to_device_bg_async(*fsc.moe_stream_gate[bank], static_cast<std::size_t>(li) * gt_eb,
+                                                       lw.host_moe_gate_exps.data + static_cast<std::size_t>(eid0) * gt_eb,
+                                                       static_cast<std::size_t>(run) * gt_eb, static_cast<uint32_t>(bank), true).is_ok()) ||
+                        !fdev.copy_to_device_bg_async(*fsc.moe_stream_up[bank], static_cast<std::size_t>(li) * up_eb,
                                                       lw.host_moe_up_exps.data + static_cast<std::size_t>(eid0) * up_eb,
                                                       static_cast<std::size_t>(run) * up_eb, static_cast<uint32_t>(bank), true).is_ok() ||
                         !fdev.copy_to_device_bg_async(*fsc.moe_stream_dn[bank], static_cast<std::size_t>(li) * dn_eb,
@@ -3585,15 +3658,16 @@ Status TransformerModel::run_hybrid_moe(Device& fdev, Stream& fs, DeviceScratch&
                 const MoeFusedParams mp_tile{
                     .M = seq_q, .H = lat_dim, .FF = ff_dim,
                     .num_experts = cnt, .top_k = tile_max_k,
-                    .norm_topk_prob = false, .gelu = false,
-                    .gate_dtype = DType::MXFP4, .up_dtype = DType::MXFP4, .down_dtype = DType::MXFP4,
-                    .non_gated = true, .relu_clamp = cap,
+                    .norm_topk_prob = false, .gelu = stream_nvfp4 ? cfg_.use_gelu : false,
+                    .gate_dtype = tile_dt, .up_dtype = tile_dt, .down_dtype = tile_dt,
+                    .non_gated = !stream_nvfp4, .relu_clamp = stream_nvfp4 ? 0.0f : cap,
                     .sigmoid_gating = false, .router_bias_on_logits = false, .weights_scale = 1.0f,
                     .preselected_topk = true,
                     .accumulate_out = (gpu_launched || ti > 0u),
                 };
                 if (!fdev.op_moe_fused_ffn(fs, exp_in_buf, **ids_or,
-                                           *fsc.moe_stream_up[bank], *fsc.moe_stream_up[bank],
+                                           *(stream_nvfp4 ? fsc.moe_stream_gate[bank] : fsc.moe_stream_up[bank]),
+                                           *fsc.moe_stream_up[bank],
                                            *fsc.moe_stream_dn[bank], exp_out_buf, mp_tile,
                                            nullptr, nullptr, nullptr, nullptr, w_or->get()).is_ok() ||
                     !fdev.record_compute_event(fs, static_cast<uint32_t>(bank)).is_ok()) {
@@ -3621,6 +3695,7 @@ Status TransformerModel::run_hybrid_moe(Device& fdev, Stream& fs, DeviceScratch&
         } else if (alloc_ok) {
             struct TokW { uint32_t tok; float w; };
             std::vector<std::vector<TokW>> by_exp(E);
+            std::vector<const uint8_t*> exp_gt_p(E, nullptr);
             std::vector<const uint8_t*> exp_up_p(E, nullptr);
             std::vector<const uint8_t*> exp_dn_p(E, nullptr);
             std::vector<uint32_t> active_eids;
@@ -3628,6 +3703,7 @@ Status TransformerModel::run_hybrid_moe(Device& fdev, Stream& fs, DeviceScratch&
             for (const auto& hi : host_items) {
                 if (by_exp[hi.eid].empty()) {
                     active_eids.push_back(hi.eid);
+                    exp_gt_p[hi.eid] = hi.gate_ptr;
                     exp_up_p[hi.eid] = hi.up_ptr;
                     exp_dn_p[hi.eid] = hi.dn_ptr;
                 }
@@ -3644,22 +3720,25 @@ Status TransformerModel::run_hybrid_moe(Device& fdev, Stream& fs, DeviceScratch&
                 const std::size_t e_beg = ti * kTileExps;
                 const uint32_t cnt = static_cast<uint32_t>(std::min<std::size_t>(kTileExps, active_eids.size() - e_beg));
 
-                // 1. Parallel CPU gather of tile experts into pinned host staging (overlaps with GPU tile ti-1!).
+                auto* pin_gt = stream_nvfp4 ? static_cast<uint8_t*>(fsc.moe_stream_pin_gate[bank]->host_ptr()) : nullptr;
                 auto* pin_up = static_cast<uint8_t*>(fsc.moe_stream_pin_up[bank]->host_ptr());
                 auto* pin_dn = static_cast<uint8_t*>(fsc.moe_stream_pin_dn[bank]->host_ptr());
-                moe_pool.parallel_for(cnt * 2u, [&](std::size_t b, std::size_t e) {
+                const std::size_t mats_per_e = stream_nvfp4 ? 3u : 2u;
+                moe_pool.parallel_for(cnt * mats_per_e, [&](std::size_t b, std::size_t e) {
                     for (std::size_t idx = b; idx < e; ++idx) {
-                        const uint32_t li = static_cast<uint32_t>(idx >> 1u);
+                        const uint32_t li = static_cast<uint32_t>(idx / mats_per_e);
+                        const uint32_t which = static_cast<uint32_t>(idx % mats_per_e);
                         const uint32_t eid = active_eids[e_beg + li];
-                        if ((idx & 1u) == 0u) {
+                        if (which == 0u) {
                             std::memcpy(pin_up + static_cast<std::size_t>(li) * up_eb, exp_up_p[eid], up_eb);
-                        } else {
+                        } else if (which == 1u) {
                             std::memcpy(pin_dn + static_cast<std::size_t>(li) * dn_eb, exp_dn_p[eid], dn_eb);
+                        } else {
+                            std::memcpy(pin_gt + static_cast<std::size_t>(li) * gt_eb, exp_gt_p[eid], gt_eb);
                         }
                     }
                 });
 
-                // 2. Build compact per-token routing table for this tile's local experts [0..cnt-1].
                 std::fill(tok_cnt.begin(), tok_cnt.end(), 0u);
                 uint32_t tile_max_k = 0u;
                 for (uint32_t li = 0u; li < cnt; ++li) {
@@ -3680,12 +3759,12 @@ Status TransformerModel::run_hybrid_moe(Device& fdev, Stream& fs, DeviceScratch&
                     }
                 }
 
-                // 3. Before overwriting GPU bank `bank`, wait for tile `ti-2` on compute stream to finish reading it!
                 if (ti >= 2u) {
                     if (!(st = fs.synchronize())) { all_tiles_ok = false; break; }
                 }
-                // 4. Pinned H2D DMA on dedicated background DMA stream (50 GB/s PCIe 5.0, overlaps with tile ti-1!).
-                if (!fdev.copy_to_device_bg(*fsc.moe_stream_up[bank], 0, pin_up, static_cast<std::size_t>(cnt) * up_eb, true).is_ok() ||
+                if ((stream_nvfp4 &&
+                     !fdev.copy_to_device_bg(*fsc.moe_stream_gate[bank], 0, pin_gt, static_cast<std::size_t>(cnt) * gt_eb, true).is_ok()) ||
+                    !fdev.copy_to_device_bg(*fsc.moe_stream_up[bank], 0, pin_up, static_cast<std::size_t>(cnt) * up_eb, true).is_ok() ||
                     !fdev.copy_to_device_bg(*fsc.moe_stream_dn[bank], 0, pin_dn, static_cast<std::size_t>(cnt) * dn_eb, true).is_ok()) {
                     all_tiles_ok = false;
                     break;
@@ -3705,15 +3784,16 @@ Status TransformerModel::run_hybrid_moe(Device& fdev, Stream& fs, DeviceScratch&
                 const MoeFusedParams mp_tile{
                     .M = seq_q, .H = lat_dim, .FF = ff_dim,
                     .num_experts = cnt, .top_k = tile_max_k,
-                    .norm_topk_prob = false, .gelu = false,
-                    .gate_dtype = DType::MXFP4, .up_dtype = DType::MXFP4, .down_dtype = DType::MXFP4,
-                    .non_gated = true, .relu_clamp = cap,
+                    .norm_topk_prob = false, .gelu = stream_nvfp4 ? cfg_.use_gelu : false,
+                    .gate_dtype = tile_dt, .up_dtype = tile_dt, .down_dtype = tile_dt,
+                    .non_gated = !stream_nvfp4, .relu_clamp = stream_nvfp4 ? 0.0f : cap,
                     .sigmoid_gating = false, .router_bias_on_logits = false, .weights_scale = 1.0f,
                     .preselected_topk = true,
                     .accumulate_out = (gpu_launched || ti > 0u),
                 };
                 if (!fdev.op_moe_fused_ffn(fs, exp_in_buf, **ids_or,
-                                           *fsc.moe_stream_up[bank], *fsc.moe_stream_up[bank],
+                                           *(stream_nvfp4 ? fsc.moe_stream_gate[bank] : fsc.moe_stream_up[bank]),
+                                           *fsc.moe_stream_up[bank],
                                            *fsc.moe_stream_dn[bank], exp_out_buf, mp_tile,
                                            nullptr, nullptr, nullptr, nullptr, w_or->get()).is_ok()) {
                     all_tiles_ok = false;
