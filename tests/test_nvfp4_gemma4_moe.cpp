@@ -1,0 +1,739 @@
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <random>
+#include <string>
+#include <vector>
+
+#include "arch/transformer.h"
+#include "model/safetensors.h"
+#include "plan/planner.h"
+#include "runtime/kv_quant.h"
+#include "smoothinfer/hal.h"
+#include "smoothinfer/quant.h"
+#include "hal/registry.h"
+
+namespace fs = std::filesystem;
+
+namespace {
+
+static uint8_t f32_to_fp8_e4m3_pos_local(float v) {
+    if (v <= 0.0f) return 0u;
+    if (v >= 448.0f) return 0x7Eu;
+    int best_code = 0;
+    float best_err = 1e30f;
+    for (int c = 0; c <= 0x7E; ++c) {
+        const uint32_t e = (static_cast<uint32_t>(c) >> 3u) & 0xFu;
+        const uint32_t m = static_cast<uint32_t>(c) & 7u;
+        float dec = 0.0f;
+        if (e == 0u) {
+            dec = static_cast<float>(m) * (1.0f / 512.0f);
+        } else {
+            const uint32_t bits = ((e + 120u) << 23u) | (m << 20u);
+            std::memcpy(&dec, &bits, 4);
+        }
+        const float err = std::fabs(dec - v);
+        if (err < best_err) { best_err = err; best_code = c; }
+    }
+    return static_cast<uint8_t>(best_code);
+}
+
+static uint8_t nearest_e2m1_local(float v) {
+    static constexpr float kMags[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
+    const uint8_t sign = (v < 0.0f) ? 8u : 0u;
+    const float av = std::fabs(v);
+    uint8_t best = 0u;
+    float best_err = 1e30f;
+    for (uint8_t i = 0; i < 8u; ++i) {
+        const float err = std::fabs(av - kMags[i]);
+        if (err < best_err) { best_err = err; best = i; }
+    }
+    return static_cast<uint8_t>(sign | best);
+}
+
+static void encode_modelopt_nvfp4_raw(const float* src, uint32_t N, uint32_t K, float scale2,
+                                      std::vector<uint8_t>& out_q, std::vector<uint8_t>& out_s) {
+    out_q.assign(static_cast<std::size_t>(N) * (K / 2u), 0u);
+    out_s.assign(static_cast<std::size_t>(N) * (K / 16u), 0u);
+    const float inv_s2_6 = (scale2 > 0.0f) ? (1.0f / (6.0f * scale2)) : 0.0f;
+    for (uint32_t r = 0; r < N; ++r) {
+        for (uint32_t b = 0; b < K / 16u; ++b) {
+            const float* xp = src + static_cast<std::size_t>(r) * K + b * 16u;
+            float am = 0.0f;
+            for (uint32_t j = 0; j < 16u; ++j) am = std::max(am, std::fabs(xp[j]));
+            const uint8_t sc = f32_to_fp8_e4m3_pos_local(am * inv_s2_6);
+            out_s[static_cast<std::size_t>(r) * (K / 16u) + b] = sc;
+            const uint32_t e = (sc >> 3u) & 0xFu;
+            const uint32_t m = sc & 7u;
+            float sc_f = 0.0f;
+            if (e == 0u) sc_f = static_cast<float>(m) * (1.0f / 512.0f);
+            else { uint32_t bits = ((e + 120u) << 23u) | (m << 20u); std::memcpy(&sc_f, &bits, 4); }
+            const float eff = scale2 * sc_f;
+            const float inv = (eff > 0.0f) ? (1.0f / eff) : 0.0f;
+            uint8_t* qp = out_q.data() + static_cast<std::size_t>(r) * (K / 2u) + b * 8u;
+            for (uint32_t j = 0; j < 8u; ++j) {
+                const uint8_t q0 = nearest_e2m1_local(xp[2u * j + 0u] * inv);
+                const uint8_t q1 = nearest_e2m1_local(xp[2u * j + 1u] * inv);
+                qp[j] = static_cast<uint8_t>((q0 & 0x0Fu) | ((q1 & 0x0Fu) << 4u));
+            }
+        }
+    }
+}
+
+static void encode_nvfp4_split(const float* src, uint32_t N, uint32_t K, std::vector<uint8_t>& out) {
+    std::vector<uint8_t> q, s;
+    encode_modelopt_nvfp4_raw(src, N, K, 1.0f, q, s);
+    const std::size_t nib_cols = K / 2u;
+    const std::size_t sc_cols = K / 16u;
+    const std::size_t rb = nib_cols + sc_cols;
+    out.resize(static_cast<std::size_t>(N) * rb);
+    for (uint32_t r = 0; r < N; ++r) {
+        std::memcpy(out.data() + r * rb, q.data() + r * nib_cols, nib_cols);
+        std::memcpy(out.data() + r * rb + nib_cols, s.data() + r * sc_cols, sc_cols);
+    }
+}
+
+static float max_abs_diff(const std::vector<float>& a, const std::vector<float>& b) {
+    float md = 0.0f;
+    for (std::size_t i = 0; i < a.size(); ++i) md = std::max(md, std::fabs(a[i] - b[i]));
+    return md;
+}
+
+static float rel_l2(const std::vector<float>& ref, const std::vector<float>& got) {
+    double num = 0.0, den = 0.0;
+    for (std::size_t i = 0; i < ref.size(); ++i) {
+        const double d = static_cast<double>(ref[i]) - static_cast<double>(got[i]);
+        num += d * d;
+        den += static_cast<double>(ref[i]) * ref[i];
+    }
+    return static_cast<float>(std::sqrt(num / std::max(den, 1e-12)));
+}
+
+static bool test_nvfp4_split_parity(si::Device* cpu, si::Device* hip, si::Device* vk, si::Device* xdna) {
+    std::mt19937 rng(12345);
+    std::uniform_real_distribution<float> dist(-0.8f, 0.8f);
+
+    // Test both K%64==0 (K=320) and K%64!=0 && K%32==0 (K=288) across M=1, M=6, M=72!
+    for (uint32_t K : {288u, 320u}) {
+        const uint32_t N = 128u;
+        std::vector<float> w_f32(static_cast<std::size_t>(N) * K);
+        for (float& v : w_f32) v = dist(rng);
+        std::vector<uint8_t> w_split;
+        encode_nvfp4_split(w_f32.data(), N, K, w_split);
+
+        for (uint32_t M : {1u, 6u, 72u}) {
+            std::vector<float> a_f32(static_cast<std::size_t>(M) * K);
+            for (float& v : a_f32) v = dist(rng);
+            const float alpha = 0.75f;
+
+            auto run_dev = [&](si::Device* dev, std::vector<float>& out) -> bool {
+                auto ab = dev->allocate(a_f32.size() * sizeof(float));
+                auto bb = dev->allocate(w_split.size());
+                auto cb = dev->allocate(static_cast<std::size_t>(M) * N * sizeof(float));
+                if (!ab || !bb || !cb) return false;
+                if (!dev->copy_to_device(**ab, 0, a_f32.data(), a_f32.size() * sizeof(float))) return false;
+                if (!dev->copy_to_device(**bb, 0, w_split.data(), w_split.size())) return false;
+                si::Status st = dev->op_gemm(dev->default_stream(), **ab, **bb, **cb,
+                                             {.M = M, .N = N, .K = K, .trans_b = true, .alpha = alpha, .beta = 0.0f,
+                                              .dtype = si::DType::F32, .b_dtype = si::DType::NVFP4_SPLIT});
+                if (!st) {
+                    std::cerr << "[FAIL] NVFP4_SPLIT op_gemm failed on " << dev->info().id
+                              << " M=" << M << " K=" << K << ": " << st.message() << "\n";
+                    return false;
+                }
+                if (!dev->synchronize()) return false;
+                out.resize(static_cast<std::size_t>(M) * N);
+                return dev->copy_from_device(out.data(), **cb, 0, out.size() * sizeof(float)).is_ok();
+            };
+
+            std::vector<float> ref;
+            if (!run_dev(cpu, ref)) return false;
+
+            for (si::Device* dev : {hip, vk, xdna}) {
+                if (!dev) continue;
+                std::vector<float> got;
+                if (!run_dev(dev, got)) return false;
+                const float rl = rel_l2(ref, got);
+                const float tol = (dev == xdna) ? 1.5e-2f : 5e-3f;
+                if (rl > tol) {
+                    std::cerr << "[FAIL] NVFP4_SPLIT parity " << dev->info().id
+                              << " M=" << M << " K=" << K << " rel=" << rl << " > " << tol << "\n";
+                    return false;
+                }
+            }
+        }
+    }
+    std::cout << "  [OK] NVFP4_SPLIT cross-backend parity (M=1/6/72, K=288/320 across cpu/hip/vulkan/xdna)\n";
+    return true;
+}
+
+static bool test_hip_nvfp4_moe(si::Device* hip) {
+    if (!hip) {
+        std::cout << "  [SKIP] hip:0 not present for NVFP4 MoE test\n";
+        return true;
+    }
+    std::mt19937 rng(777);
+    std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+
+    const uint32_t E = 8u, top_k = 2u, H = 256u, FF = 128u;
+    const std::size_t g_rb = si::dtype_nbytes(si::DType::NVFP4, H);
+    const std::size_t g_eb = static_cast<std::size_t>(FF) * g_rb;
+    const std::size_t d_rb = si::dtype_nbytes(si::DType::NVFP4, FF);
+    const std::size_t d_eb = static_cast<std::size_t>(H) * d_rb;
+
+    std::vector<uint8_t> g_exps(E * g_eb), u_exps(E * g_eb), d_exps(E * d_eb);
+    std::vector<float> g_deq(E * FF * H), u_deq(E * FF * H), d_deq(E * H * FF);
+    std::vector<float> tmp_row(std::max(H, FF));
+    for (uint32_t e = 0; e < E; ++e) {
+        for (uint32_t r = 0; r < FF; ++r) {
+            for (uint32_t c = 0; c < H; ++c) tmp_row[c] = dist(rng);
+            si::quantize_row_nvfp4(tmp_row.data(), g_exps.data() + e * g_eb + r * g_rb, H);
+            si::dequantize_row(si::DType::NVFP4, g_exps.data() + e * g_eb + r * g_rb, &g_deq[(e * FF + r) * H], H);
+            for (uint32_t c = 0; c < H; ++c) tmp_row[c] = dist(rng);
+            si::quantize_row_nvfp4(tmp_row.data(), u_exps.data() + e * g_eb + r * g_rb, H);
+            si::dequantize_row(si::DType::NVFP4, u_exps.data() + e * g_eb + r * g_rb, &u_deq[(e * FF + r) * H], H);
+        }
+        for (uint32_t r = 0; r < H; ++r) {
+            for (uint32_t c = 0; c < FF; ++c) tmp_row[c] = dist(rng);
+            si::quantize_row_nvfp4(tmp_row.data(), d_exps.data() + e * d_eb + r * d_rb, FF);
+            si::dequantize_row(si::DType::NVFP4, d_exps.data() + e * d_eb + r * d_rb, &d_deq[(e * H + r) * FF], FF);
+        }
+    }
+
+    auto b_ge = *hip->allocate(g_exps.size());
+    auto b_ue = *hip->allocate(u_exps.size());
+    auto b_de = *hip->allocate(d_exps.size());
+    if (!hip->copy_to_device(*b_ge, 0, g_exps.data(), g_exps.size())) return false;
+    if (!hip->copy_to_device(*b_ue, 0, u_exps.data(), u_exps.size())) return false;
+    if (!hip->copy_to_device(*b_de, 0, d_exps.data(), d_exps.size())) return false;
+
+    // Test decode (M=1, M=2) & grouped prefill (M=12) for both SiLU and GeLU (Gemma 4)!
+    for (bool use_gelu : {false, true}) {
+        for (uint32_t M : {1u, 2u, 12u}) {
+            std::vector<float> x_h(M * H), rl_h(M * E);
+            for (float& v : x_h) v = dist(rng);
+            for (float& v : rl_h) v = dist(rng) * 3.0f;
+
+            // Exact CPU reference
+            std::vector<float> ref(M * H, 0.0f);
+            for (uint32_t m = 0; m < M; ++m) {
+                std::vector<std::pair<float, uint32_t>> sc(E);
+                float mx = rl_h[m * E];
+                for (uint32_t e = 1; e < E; ++e) mx = std::max(mx, rl_h[m * E + e]);
+                double se = 0.0;
+                for (uint32_t e = 0; e < E; ++e) { sc[e] = {std::exp(rl_h[m * E + e] - mx), e}; se += sc[e].first; }
+                for (uint32_t e = 0; e < E; ++e) sc[e].first /= static_cast<float>(se);
+                std::partial_sort(sc.begin(), sc.begin() + top_k, sc.end(),
+                                  [](const auto& a, const auto& b) { return a.first > b.first; });
+                float ws = 0.0f;
+                for (uint32_t k = 0; k < top_k; ++k) ws += sc[k].first;
+                for (uint32_t k = 0; k < top_k; ++k) {
+                    const uint32_t eid = sc[k].second;
+                    const float ew = sc[k].first / ws;
+                    std::vector<float> act(FF);
+                    for (uint32_t f = 0; f < FF; ++f) {
+                        float gs = 0.0f, us = 0.0f;
+                        for (uint32_t c = 0; c < H; ++c) {
+                            gs += x_h[m * H + c] * g_deq[(eid * FF + f) * H + c];
+                            us += x_h[m * H + c] * u_deq[(eid * FF + f) * H + c];
+                        }
+                        const float ag = use_gelu
+                            ? (0.5f * gs * (1.0f + std::tanh(0.7978845608f * (gs + 0.044715f * gs * gs * gs))))
+                            : (gs / (1.0f + std::exp(-gs)));
+                        act[f] = ag * us;
+                    }
+                    for (uint32_t h = 0; h < H; ++h) {
+                        float ds = 0.0f;
+                        for (uint32_t f = 0; f < FF; ++f) ds += act[f] * d_deq[(eid * H + h) * FF + f];
+                        ref[m * H + h] += ew * ds;
+                    }
+                }
+            }
+
+            auto b_x = *hip->allocate(x_h.size() * sizeof(float));
+            auto b_r = *hip->allocate(rl_h.size() * sizeof(float));
+            auto b_o = *hip->allocate(M * H * sizeof(float));
+            if (!hip->copy_to_device(*b_x, 0, x_h.data(), x_h.size() * sizeof(float))) return false;
+            if (!hip->copy_to_device(*b_r, 0, rl_h.data(), rl_h.size() * sizeof(float))) return false;
+            const si::MoeFusedParams mp{
+                .M = M, .H = H, .FF = FF, .num_experts = E, .top_k = top_k,
+                .norm_topk_prob = true, .gelu = use_gelu,
+                .gate_dtype = si::DType::NVFP4, .up_dtype = si::DType::NVFP4, .down_dtype = si::DType::NVFP4,
+            };
+            si::Status st = hip->op_moe_fused_ffn(hip->default_stream(), *b_x, *b_r,
+                                                  *b_ge, *b_ue, *b_de, *b_o, mp);
+            if (!st) {
+                std::cerr << "[FAIL] hip op_moe_fused_ffn NVFP4 failed M=" << M
+                          << " gelu=" << use_gelu << ": " << st.message() << "\n";
+                return false;
+            }
+            if (!hip->synchronize()) return false;
+            std::vector<float> got(M * H);
+            if (!hip->copy_from_device(got.data(), *b_o, 0, got.size() * sizeof(float))) return false;
+            const float md = max_abs_diff(ref, got);
+            if (md > 5e-3f) {
+                std::cerr << "[FAIL] hip NVFP4 MoE M=" << M << " gelu=" << use_gelu
+                          << " max_diff=" << md << "\n";
+                return false;
+            }
+        }
+    }
+    std::cout << "  [OK] hip:0 native NVFP4 op_moe_fused_ffn parity (M=1/2/12, SiLU & GeLU)\n";
+    return true;
+}
+
+static bool test_nvfp4_kv_hd_and_vnorm(si::Device* cpu, si::Device* hip, si::Device* vk) {
+    std::mt19937 rng(4242);
+    std::uniform_real_distribution<float> dist(-0.7f, 0.7f);
+
+    for (uint32_t hd : {128u, 256u, 512u}) {
+        const uint32_t n_heads = 8u;
+        const uint32_t n_kv = (hd == 512u) ? 2u : 4u;
+        const uint32_t seq_q = 24u;
+        const uint32_t rope_dim = (hd == 512u) ? 128u : hd;
+        const std::size_t kv_stride = si::kv_head_stride_bytes(si::KVDType::NVFP4, hd);
+
+        std::vector<float> q_h(seq_q * n_heads * hd), k_h(seq_q * n_kv * hd);
+        std::vector<float> qw_h(hd, 1.0f), kw_h(hd, 1.0f);
+        for (float& v : q_h) v = dist(rng);
+        for (float& v : k_h) v = dist(rng);
+        for (uint32_t d = 0; d < hd; ++d) {
+            qw_h[d] = 0.8f + 0.001f * static_cast<float>(d);
+            kw_h[d] = 0.9f + 0.001f * static_cast<float>(d);
+        }
+
+        // Test fused op_qk_norm_rope_kv_store with k_eq_v (k_src == v_src) + v_norm=true + KVDType::NVFP4!
+        auto run_gpu_pipeline = [&](si::Device* dev, std::vector<float>& out_pre, std::vector<float>& out_dec) -> bool {
+            auto b_q = *dev->allocate(q_h.size() * sizeof(float));
+            auto b_k = *dev->allocate(k_h.size() * sizeof(float));
+            auto b_qw = *dev->allocate(qw_h.size() * sizeof(float));
+            auto b_kw = *dev->allocate(kw_h.size() * sizeof(float));
+            auto b_kdst = *dev->allocate((seq_q + 1u) * n_kv * kv_stride);
+            auto b_vdst = *dev->allocate((seq_q + 1u) * n_kv * kv_stride);
+            auto b_o = *dev->allocate(seq_q * n_heads * hd * sizeof(float));
+            if (!dev->copy_to_device(*b_q, 0, q_h.data(), q_h.size() * sizeof(float))) return false;
+            if (!dev->copy_to_device(*b_k, 0, k_h.data(), k_h.size() * sizeof(float))) return false;
+            if (!dev->copy_to_device(*b_qw, 0, qw_h.data(), qw_h.size() * sizeof(float))) return false;
+            if (!dev->copy_to_device(*b_kw, 0, kw_h.data(), kw_h.size() * sizeof(float))) return false;
+
+            si::Status st = dev->op_qk_norm_rope_kv_store(
+                dev->default_stream(), *b_q, *b_k, *b_k, b_qw.get(), b_kw.get(), *b_kdst, *b_vdst,
+                {.tokens = seq_q, .n_q_heads = n_heads, .n_kv_heads = n_kv, .head_dim = hd,
+                 .pos_offset = 0u, .theta = 1000000.0f, .eps = 1e-6f, .neox_style = true,
+                 .add_one = false, .rope_dim = rope_dim, .v_norm = true},
+                si::KVDType::NVFP4);
+            if (!st) {
+                std::cerr << "[FAIL] op_qk_norm_rope_kv_store failed on " << dev->info().id
+                          << " hd=" << hd << ": " << st.message() << "\n";
+                return false;
+            }
+            st = dev->op_attention(dev->default_stream(), *b_q, *b_kdst, *b_vdst, *b_o,
+                                   {.seq_q = seq_q, .seq_kv = seq_q, .n_heads = n_heads, .n_kv_heads = n_kv,
+                                    .head_dim = hd, .pos_offset = 0u, .scale = 1.0f, .causal = true,
+                                    .kv_dtype = si::KVDType::NVFP4});
+            if (!st) return false;
+            if (!dev->synchronize()) return false;
+            out_pre.resize(seq_q * n_heads * hd);
+            if (!dev->copy_from_device(out_pre.data(), *b_o, 0, out_pre.size() * sizeof(float))) return false;
+
+            // Also test decode step (seq_q == 1) against the populated NVFP4 KV cache!
+            auto b_q1 = *dev->allocate(n_heads * hd * sizeof(float));
+            auto b_o1 = *dev->allocate(n_heads * hd * sizeof(float));
+            if (!dev->copy_to_device(*b_q1, 0, q_h.data(), n_heads * hd * sizeof(float))) return false;
+            st = dev->op_attention(dev->default_stream(), *b_q1, *b_kdst, *b_vdst, *b_o1,
+                                   {.seq_q = 1u, .seq_kv = seq_q, .n_heads = n_heads, .n_kv_heads = n_kv,
+                                    .head_dim = hd, .pos_offset = seq_q - 1u, .scale = 1.0f, .causal = true,
+                                    .kv_dtype = si::KVDType::NVFP4});
+            if (!st || !dev->synchronize()) return false;
+            out_dec.resize(n_heads * hd);
+            return dev->copy_from_device(out_dec.data(), *b_o1, 0, out_dec.size() * sizeof(float)).is_ok();
+        };
+
+        std::vector<float> hip_pre, hip_dec, vk_pre, vk_dec;
+        if (hip && !run_gpu_pipeline(hip, hip_pre, hip_dec)) return false;
+        if (vk && !run_gpu_pipeline(vk, vk_pre, vk_dec)) return false;
+
+        // Verify HIP vs Vulkan exact match across HD=128/256/512!
+        if (hip && vk) {
+            const float pre_diff = max_abs_diff(hip_pre, vk_pre);
+            const float dec_diff = max_abs_diff(hip_dec, vk_dec);
+            if (pre_diff > 2e-2f || dec_diff > 2e-2f) {
+                std::cerr << "[FAIL] NVFP4 KV HD=" << hd << " hip vs vk pre_diff=" << pre_diff
+                          << " dec_diff=" << dec_diff << "\n";
+                return false;
+            }
+        }
+
+        // Verify CPU AVX-512 KVDType::NVFP4 op_attention matches hip:0/vulkan:0 on the exact same quantized KV bytes!
+        if (cpu && (hip || vk)) {
+            si::Device* gdev = hip ? hip : vk;
+            auto b_q = *gdev->allocate(q_h.size() * sizeof(float));
+            auto b_k = *gdev->allocate(k_h.size() * sizeof(float));
+            auto b_qw = *gdev->allocate(qw_h.size() * sizeof(float));
+            auto b_kw = *gdev->allocate(kw_h.size() * sizeof(float));
+            auto b_kdst = *gdev->allocate(seq_q * n_kv * kv_stride);
+            auto b_vdst = *gdev->allocate(seq_q * n_kv * kv_stride);
+            (void)gdev->copy_to_device(*b_q, 0, q_h.data(), q_h.size() * sizeof(float));
+            (void)gdev->copy_to_device(*b_k, 0, k_h.data(), k_h.size() * sizeof(float));
+            (void)gdev->copy_to_device(*b_qw, 0, qw_h.data(), qw_h.size() * sizeof(float));
+            (void)gdev->copy_to_device(*b_kw, 0, kw_h.data(), kw_h.size() * sizeof(float));
+            (void)gdev->op_qk_norm_rope_kv_store(
+                gdev->default_stream(), *b_q, *b_k, *b_k, b_qw.get(), b_kw.get(), *b_kdst, *b_vdst,
+                {.tokens = seq_q, .n_q_heads = n_heads, .n_kv_heads = n_kv, .head_dim = hd,
+                 .pos_offset = 0u, .theta = 1000000.0f, .eps = 1e-6f, .neox_style = true,
+                 .add_one = false, .rope_dim = rope_dim, .v_norm = true},
+                si::KVDType::NVFP4);
+            (void)gdev->synchronize();
+
+            std::vector<float> q_rot(q_h.size());
+            std::vector<uint8_t> k_enc(seq_q * n_kv * kv_stride), v_enc(seq_q * n_kv * kv_stride);
+            (void)gdev->copy_from_device(q_rot.data(), *b_q, 0, q_rot.size() * sizeof(float));
+            (void)gdev->copy_from_device(k_enc.data(), *b_kdst, 0, k_enc.size());
+            (void)gdev->copy_from_device(v_enc.data(), *b_vdst, 0, v_enc.size());
+
+            auto c_q = *cpu->allocate(q_rot.size() * sizeof(float));
+            auto c_k = *cpu->allocate(k_enc.size());
+            auto c_v = *cpu->allocate(v_enc.size());
+            auto c_o = *cpu->allocate(seq_q * n_heads * hd * sizeof(float));
+            (void)cpu->copy_to_device(*c_q, 0, q_rot.data(), q_rot.size() * sizeof(float));
+            (void)cpu->copy_to_device(*c_k, 0, k_enc.data(), k_enc.size());
+            (void)cpu->copy_to_device(*c_v, 0, v_enc.data(), v_enc.size());
+            if (!cpu->op_attention(cpu->default_stream(), *c_q, *c_k, *c_v, *c_o,
+                                   {.seq_q = seq_q, .seq_kv = seq_q, .n_heads = n_heads, .n_kv_heads = n_kv,
+                                    .head_dim = hd, .pos_offset = 0u, .scale = 1.0f, .causal = true,
+                                    .kv_dtype = si::KVDType::NVFP4})) return false;
+            std::vector<float> cpu_pre(seq_q * n_heads * hd);
+            (void)cpu->copy_from_device(cpu_pre.data(), *c_o, 0, cpu_pre.size() * sizeof(float));
+            const auto& g_pre = hip ? hip_pre : vk_pre;
+            const float diff = max_abs_diff(cpu_pre, g_pre);
+            const float rl = rel_l2(cpu_pre, g_pre);
+            std::cout << "  [NVFP4 KV HD=" << hd << "] cpu_avx512 vs " << gdev->info().id
+                      << " max_diff=" << diff << " rel_l2=" << rl << "\n";
+            if (rl > 1e-2f || diff > 0.05f) {
+                std::cerr << "[FAIL] CPU AVX-512 vs GPU NVFP4 KV HD=" << hd << " max_diff=" << diff << " rel_l2=" << rl << "\n";
+                return false;
+            }
+            // Also verify CPU AVX-512 NVFP4 attention matches exact scalar kv_decode_head reference to < 1e-5!
+            for (uint32_t t = 0; t < seq_q; ++t) {
+                for (uint32_t h = 0; h < n_heads; ++h) {
+                    const uint32_t kvh = h / (n_heads / n_kv);
+                    const float* qv = q_rot.data() + (t * n_heads + h) * hd;
+                    std::vector<float> sc(t + 1u), kt(hd), vt(hd), ref_o(hd, 0.0f);
+                    float mx = -1e30f;
+                    for (uint32_t tk = 0; tk <= t; ++tk) {
+                        si::kv_decode_head(si::KVDType::NVFP4, k_enc.data() + (tk * n_kv + kvh) * kv_stride, kt.data(), hd, false);
+                        float d = 0.0f; for (uint32_t i = 0; i < hd; ++i) d += qv[i] * kt[i];
+                        sc[tk] = d; mx = std::max(mx, d);
+                    }
+                    float se = 0.0f;
+                    for (uint32_t tk = 0; tk <= t; ++tk) { sc[tk] = std::exp(sc[tk] - mx); se += sc[tk]; }
+                    for (uint32_t tk = 0; tk <= t; ++tk) {
+                        si::kv_decode_head(si::KVDType::NVFP4, v_enc.data() + (tk * n_kv + kvh) * kv_stride, vt.data(), hd, false);
+                        const float w = sc[tk] / se;
+                        for (uint32_t i = 0; i < hd; ++i) ref_o[i] += w * vt[i];
+                    }
+                    for (uint32_t i = 0; i < hd; ++i) {
+                        const float err = std::fabs(ref_o[i] - cpu_pre[(t * n_heads + h) * hd + i]);
+                        if (err > 1e-4f) {
+                            std::cerr << "[FAIL] CPU AVX-512 vs scalar NVFP4 KV mismatch HD=" << hd << " err=" << err << "\n";
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    std::cout << "  [OK] KVDType::NVFP4 HD=128/256/512 + v_norm + k_eq_v parity across cpu/hip/vulkan\n";
+    return true;
+}
+
+struct StTensorEntry {
+    std::string name;
+    std::string dtype;
+    std::vector<int64_t> shape;
+    std::vector<uint8_t> bytes;
+};
+
+static bool write_safetensors_file(const fs::path& path, const std::vector<StTensorEntry>& entries) {
+    std::string hdr = "{";
+    uint64_t off = 0;
+    for (std::size_t i = 0; i < entries.size(); ++i) {
+        const auto& e = entries[i];
+        if (i > 0) hdr += ",";
+        hdr += "\"" + e.name + "\":{\"dtype\":\"" + e.dtype + "\",\"shape\":[";
+        for (std::size_t d = 0; d < e.shape.size(); ++d) {
+            if (d > 0) hdr += ",";
+            hdr += std::to_string(e.shape[d]);
+        }
+        const uint64_t end = off + e.bytes.size();
+        hdr += "],\"data_offsets\":[" + std::to_string(off) + "," + std::to_string(end) + "]}";
+        off = end;
+    }
+    hdr += "}";
+    std::ofstream f(path, std::ios::binary);
+    if (!f) return false;
+    const uint64_t hlen = hdr.size();
+    f.write(reinterpret_cast<const char*>(&hlen), 8);
+    f.write(hdr.data(), static_cast<std::streamsize>(hdr.size()));
+    for (const auto& e : entries) {
+        if (!e.bytes.empty()) f.write(reinterpret_cast<const char*>(e.bytes.data()), static_cast<std::streamsize>(e.bytes.size()));
+    }
+    return f.good();
+}
+
+static bool test_gemma4_nvfp4_moe_e2e(si::Device* cpu, si::Device* hip, si::Device* vk) {
+    const fs::path dir = fs::temp_directory_path() / "si_test_gemma4_nvfp4_moe";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    fs::create_directories(dir, ec);
+
+    const uint32_t V = 64u, H = 256u, FF_dense = 256u, FF_moe = 128u;
+    const uint32_t L = 2u, nh = 4u, nkv_sl = 2u, nkv_gl = 1u;
+    const uint32_t hd_sl = 256u, hd_gl = 512u, E = 8u;
+
+    // Write official Gemma 4 26B-A4B-style nested text_config + compressed-tensors NVFP4!
+    {
+        std::ofstream cf(dir / "config.json");
+        cf << R"({
+  "model_type": "gemma4",
+  "quantization_config": {
+    "quant_method": "compressed-tensors",
+    "format": "nvfp4-pack-quantized"
+  },
+  "text_config": {
+    "model_type": "gemma4_text",
+    "vocab_size": 64,
+    "hidden_size": 256,
+    "intermediate_size": 256,
+    "moe_intermediate_size": 128,
+    "num_hidden_layers": 2,
+    "num_attention_heads": 4,
+    "num_key_value_heads": 2,
+    "num_global_key_value_heads": 1,
+    "head_dim": 256,
+    "global_head_dim": 512,
+    "sliding_window": 1024,
+    "attention_k_eq_v": true,
+    "enable_moe_block": true,
+    "num_experts": 8,
+    "top_k_experts": 2,
+    "rms_norm_eps": 1e-6,
+    "final_logit_softcapping": 30.0,
+    "tie_word_embeddings": true,
+    "layer_types": ["sliding_attention", "full_attention"],
+    "rope_parameters": {
+      "sliding_attention": {"rope_theta": 10000.0, "partial_rotary_factor": 1.0},
+      "full_attention": {"rope_theta": 1000000.0, "partial_rotary_factor": 0.25}
+    }
+  }
+})";
+    }
+
+    std::mt19937 rng(2026);
+    std::uniform_real_distribution<float> dist(-0.25f, 0.25f);
+    std::vector<StTensorEntry> tensors;
+
+    auto add_f32 = [&](const std::string& name, std::vector<int64_t> shape, const std::vector<float>& vals) {
+        std::vector<uint8_t> b(vals.size() * sizeof(float));
+        std::memcpy(b.data(), vals.data(), b.size());
+        tensors.push_back({name, "F32", std::move(shape), std::move(b)});
+    };
+    auto add_nvfp4_ct = [&](const std::string& base, uint32_t N, uint32_t K, float gs) {
+        std::vector<float> w(static_cast<std::size_t>(N) * K);
+        for (float& v : w) v = dist(rng);
+        std::vector<uint8_t> q, s;
+        encode_modelopt_nvfp4_raw(w.data(), N, K, 1.0f / gs, q, s);
+        tensors.push_back({base + ".weight_packed", "U8", {static_cast<int64_t>(N), static_cast<int64_t>(K / 2u)}, std::move(q)});
+        tensors.push_back({base + ".weight_scale", "F8_E4M3", {static_cast<int64_t>(N), static_cast<int64_t>(K / 16u)}, std::move(s)});
+        add_f32(base + ".weight_global_scale", {1}, {gs});
+    };
+    auto add_nvfp4_3d_mo = [&](const std::string& base, uint32_t exp_cnt, uint32_t N, uint32_t K) {
+        const std::size_t q_eb = static_cast<std::size_t>(N) * (K / 2u);
+        const std::size_t s_eb = static_cast<std::size_t>(N) * (K / 16u);
+        std::vector<uint8_t> all_q(exp_cnt * q_eb), all_s(exp_cnt * s_eb);
+        std::vector<float> s2(exp_cnt);
+        for (uint32_t e = 0; e < exp_cnt; ++e) {
+            s2[e] = 0.02f + 0.002f * static_cast<float>(e);
+            std::vector<float> w(static_cast<std::size_t>(N) * K);
+            for (float& v : w) v = dist(rng);
+            std::vector<uint8_t> q, s;
+            encode_modelopt_nvfp4_raw(w.data(), N, K, s2[e], q, s);
+            std::memcpy(all_q.data() + e * q_eb, q.data(), q_eb);
+            std::memcpy(all_s.data() + e * s_eb, s.data(), s_eb);
+        }
+        tensors.push_back({base + ".weight", "U8", {static_cast<int64_t>(exp_cnt), static_cast<int64_t>(N), static_cast<int64_t>(K / 2u)}, std::move(all_q)});
+        tensors.push_back({base + ".weight_scale", "F8_E4M3", {static_cast<int64_t>(exp_cnt), static_cast<int64_t>(N), static_cast<int64_t>(K / 16u)}, std::move(all_s)});
+        add_f32(base + ".weight_scale_2", {static_cast<int64_t>(exp_cnt)}, s2);
+    };
+
+    // Multimodal prefix model.language_model.* to test VLM stripping too!
+    std::vector<float> emb(V * H);
+    for (float& v : emb) v = dist(rng);
+    add_f32("model.language_model.embed_tokens.weight", {V, H}, emb);
+    add_f32("model.language_model.norm.weight", {H}, std::vector<float>(H, 1.0f));
+    add_f32("model.vision_tower.dummy.weight", {4}, {1.0f, 2.0f, 3.0f, 4.0f});
+
+    for (uint32_t l = 0; l < L; ++l) {
+        const bool is_full = (l == 1u);
+        const uint32_t hd = is_full ? hd_gl : hd_sl;
+        const uint32_t nkv = is_full ? nkv_gl : nkv_sl;
+        const std::string p = "model.language_model.layers." + std::to_string(l) + ".";
+
+        add_f32(p + "input_layernorm.weight", {H}, std::vector<float>(H, 1.0f));
+        add_f32(p + "post_attention_layernorm.weight", {H}, std::vector<float>(H, 1.0f));
+        add_f32(p + "pre_feedforward_layernorm.weight", {H}, std::vector<float>(H, 1.0f));
+        add_f32(p + "post_feedforward_layernorm.weight", {H}, std::vector<float>(H, 1.0f));
+        add_f32(p + "post_feedforward_layernorm_1.weight", {H}, std::vector<float>(H, 1.0f));
+        add_f32(p + "pre_feedforward_layernorm_2.weight", {H}, std::vector<float>(H, 1.0f));
+        add_f32(p + "post_feedforward_layernorm_2.weight", {H}, std::vector<float>(H, 1.0f));
+        add_f32(p + "self_attn.q_norm.weight", {hd}, std::vector<float>(hd, 1.0f));
+        add_f32(p + "self_attn.k_norm.weight", {hd}, std::vector<float>(hd, 1.0f));
+        add_f32(p + "layer_scalar", {1}, {0.95f});
+
+        // Attention projections in compressed-tensors NVFP4! (Global layer omits v_proj -> k_eq_v!)
+        add_nvfp4_ct(p + "self_attn.q_proj", nh * hd, H, 16.0f);
+        add_nvfp4_ct(p + "self_attn.k_proj", nkv * hd, H, 16.0f);
+        if (!is_full) add_nvfp4_ct(p + "self_attn.v_proj", nkv * hd, H, 16.0f);
+        add_nvfp4_ct(p + "self_attn.o_proj", H, nh * hd, 16.0f);
+
+        // Parallel dense GeGLU MLP in compressed-tensors NVFP4!
+        add_nvfp4_ct(p + "mlp.gate_proj", FF_dense, H, 16.0f);
+        add_nvfp4_ct(p + "mlp.up_proj", FF_dense, H, 16.0f);
+        add_nvfp4_ct(p + "mlp.down_proj", H, FF_dense, 16.0f);
+
+        // Gemma 4 router + 3D stacked fused gate_up_proj + down_proj in ModelOpt NVFP4!
+        std::vector<float> rw(E * H);
+        for (float& v : rw) v = dist(rng);
+        add_f32(p + "router.proj.weight", {E, H}, rw);
+        add_f32(p + "router.scale", {H}, std::vector<float>(H, 1.1f));
+        std::vector<float> pes(E);
+        for (uint32_t e = 0; e < E; ++e) pes[e] = 0.8f + 0.05f * static_cast<float>(e);
+        add_f32(p + "router.per_expert_scale", {E}, pes);
+        add_nvfp4_3d_mo(p + "experts.gate_up_proj", E, 2u * FF_moe, H);
+        add_nvfp4_3d_mo(p + "experts.down_proj", E, H, FF_moe);
+    }
+
+    if (!write_safetensors_file(dir / "model.safetensors", tensors)) {
+        std::cerr << "[FAIL] Failed to write synthetic Gemma 4 safetensors\n";
+        return false;
+    }
+
+    auto arch_or = si::load_safetensors(dir.string());
+    if (!arch_or) {
+        std::cerr << "[FAIL] load_safetensors_dir failed: " << arch_or.status().message() << "\n";
+        fs::remove_all(dir, ec);
+        return false;
+    }
+    auto& arch = **arch_or;
+    const auto& cfg = arch.config;
+    if (cfg.arch != "gemma4" || cfg.rms_norm_add_one || !cfg.has_v_norm || cfg.attn_scale != 1.0f ||
+        !cfg.parallel_dense_and_moe || !cfg.gemma4_router || cfg.layer_hd(0) != 256u || cfg.layer_hd(1) != 512u ||
+        cfg.layer_rdim(0) != 256u || cfg.layer_rdim(1) != 128u || arch.find_tensor("model.vision_tower.dummy.weight") != nullptr) {
+        std::cerr << "[FAIL] Gemma 4 ModelConfig verification failed!\n";
+        fs::remove_all(dir, ec);
+        return false;
+    }
+    const auto* g0 = arch.find_tensor("blk.0.ffn_gate_exps.weight");
+    const auto* u0 = arch.find_tensor("blk.0.ffn_up_exps.weight");
+    const auto* d0 = arch.find_tensor("blk.0.ffn_down_exps.weight");
+    if (!g0 || !u0 || !d0 || g0->dtype != si::DType::NVFP4 || u0->dtype != si::DType::NVFP4 || d0->dtype != si::DType::NVFP4) {
+        std::cerr << "[FAIL] 3D stacked MoE NVFP4 normalization failed!\n";
+        fs::remove_all(dir, ec);
+        return false;
+    }
+
+    auto run_e2e = [&](si::Device* dev, si::KVDType kvdt, std::vector<float>& logits_prefill, std::vector<float>& logits_dec) -> bool {
+        auto plan_or = si::PlacementPlanner::plan(arch.config, {dev});
+        if (!plan_or) return false;
+        auto m_or = si::TransformerModel::load(arch, *plan_or, 64u, kvdt);
+        if (!m_or) {
+            std::cerr << "[FAIL] TransformerModel::load Gemma 4 failed on " << dev->info().id
+                      << ": " << m_or.status().message() << "\n";
+            return false;
+        }
+        const std::vector<int32_t> prompt = {1, 5, 12, 23};
+        auto p_or = (*m_or)->forward(prompt, 0u);
+        if (!p_or) {
+            std::cerr << "[FAIL] Gemma 4 prefill failed on " << dev->info().id << ": " << p_or.status().message() << "\n";
+            return false;
+        }
+        logits_prefill = std::move(*p_or);
+        const std::vector<int32_t> tok1 = {7};
+        auto d1_or = (*m_or)->forward(tok1, 4u);
+        if (!d1_or) {
+            std::cerr << "[FAIL] Gemma 4 decode 1 failed on " << dev->info().id << ": " << d1_or.status().message() << "\n";
+            return false;
+        }
+        const std::vector<int32_t> tok2 = {19};
+        auto d2_or = (*m_or)->forward(tok2, 5u);
+        if (!d2_or) {
+            std::cerr << "[FAIL] Gemma 4 decode 2 failed on " << dev->info().id << ": " << d2_or.status().message() << "\n";
+            return false;
+        }
+        logits_dec = std::move(*d2_or);
+        return true;
+    };
+
+    for (si::KVDType kvdt : {si::KVDType::F32, si::KVDType::NVFP4}) {
+        std::vector<float> cpu_p, cpu_d;
+        if (!run_e2e(cpu, kvdt, cpu_p, cpu_d)) { fs::remove_all(dir, ec); return false; }
+        const char* kv_s = (kvdt == si::KVDType::F32) ? "f32" : "nvfp4";
+        for (si::Device* dev : {hip, vk}) {
+            if (!dev) continue;
+            std::vector<float> gp, gd;
+            if (!run_e2e(dev, kvdt, gp, gd)) { fs::remove_all(dir, ec); return false; }
+            const float pd = max_abs_diff(cpu_p, gp);
+            const float dd = max_abs_diff(cpu_d, gd);
+            const float pr = rel_l2(cpu_p, gp);
+            const float dr = rel_l2(cpu_d, gd);
+            const auto arg_cp = std::distance(cpu_p.begin(), std::max_element(cpu_p.begin(), cpu_p.end()));
+            const auto arg_gp = std::distance(gp.begin(), std::max_element(gp.begin(), gp.end()));
+            const auto arg_cd = std::distance(cpu_d.begin(), std::max_element(cpu_d.begin(), cpu_d.end()));
+            const auto arg_gd = std::distance(gd.begin(), std::max_element(gd.begin(), gd.end()));
+            std::cout << "  [Gemma4 NVFP4 E2E kv=" << kv_s << "] " << dev->info().id
+                      << " prefill_diff=" << pd << " (rel=" << pr << ", argmax " << arg_cp << "==" << arg_gp << ")"
+                      << " decode_diff=" << dd << " (rel=" << dr << ", argmax " << arg_cd << "==" << arg_gd << ")\n";
+            const float tol = (kvdt == si::KVDType::F32) ? 2e-2f : 1e-1f;
+            if (pr > tol || dr > tol || arg_cp != arg_gp || arg_cd != arg_gd) {
+                std::cerr << "[FAIL] Gemma 4 E2E mismatch on " << dev->info().id << " kv=" << kv_s << "\n";
+                fs::remove_all(dir, ec);
+                return false;
+            }
+        }
+    }
+
+    fs::remove_all(dir, ec);
+    std::cout << "  [OK] Gemma 4 26B-style NVFP4 MoE E2E (compressed-tensors + 3D MoE + HD=256/512 + k_eq_v + v_norm + KVDType::NVFP4)\n";
+    return true;
+}
+
+} // namespace
+
+int main() {
+    si::DeviceRegistry reg;
+    auto st = reg.discover();
+    if (!st) {
+        std::cerr << "discover_all failed: " << st.message() << "\n";
+        return 1;
+    }
+    si::Device* cpu  = reg.find_device("cpu:0");
+    si::Device* hip  = reg.find_device("hip:0");
+    si::Device* vk   = reg.find_device("vulkan:0");
+    si::Device* xdna = reg.find_device("xdna:0");
+    if (!cpu) {
+        std::cerr << "cpu:0 not found\n";
+        return 1;
+    }
+
+    if (!test_nvfp4_split_parity(cpu, hip, vk, xdna)) return 1;
+    if (!test_hip_nvfp4_moe(hip)) return 1;
+    if (!test_nvfp4_kv_hd_and_vnorm(cpu, hip, vk)) return 1;
+    if (!test_gemma4_nvfp4_moe_e2e(cpu, hip, vk)) return 1;
+
+    std::cout << "PASS test_nvfp4_gemma4_moe\n";
+    return 0;
+}

@@ -290,8 +290,10 @@ private:
         WeightBuf attn_gate;         // Optional separate attention output gate (Muse Glimmer self_attn.gate_proj)
         WeightBuf bq, bk, bv;        // Optional Qwen2 biases
         WeightBuf q_norm, k_norm;    // Optional Qwen3/Gemma3/Qwen4 QK RMSNorm
-        WeightBuf post_attn_norm;    // Optional Gemma 2/3 post-attention RMSNorm
+        WeightBuf post_attn_norm;    // Optional Gemma 2/3/4 post-attention RMSNorm
         bool attn_has_output_gate = false;
+        uint32_t layer_head_dim = 0; // Per-layer head_dim (Gemma 4: 256 sliding / 512 global)
+        bool attn_k_eq_v = false;    // Gemma 4 global attention: V shares K projection pre-RoPE
 
         // Optional Qwen4-Exp Hyper-Connections (replace attn_norm / ffn_norm & residual adds)
         HcWeights hc_attn;
@@ -334,7 +336,13 @@ private:
         GdnLayerState gdn_state;
 
         WeightBuf ffn_norm;
-        WeightBuf post_ffn_norm;     // Optional Gemma 2/3 post-feedforward RMSNorm
+        WeightBuf post_ffn_norm;     // Optional Gemma 2/3/4 post-feedforward RMSNorm
+        WeightBuf post_ffn_norm_1;   // Optional Gemma 4 parallel dense MLP post-norm
+        WeightBuf pre_ffn_norm_2;    // Optional Gemma 4 parallel MoE pre-norm
+        WeightBuf post_ffn_norm_2;   // Optional Gemma 4 parallel MoE post-norm
+        WeightBuf moe_router_scale;  // Optional Gemma 4 router scale [H] F32
+        std::vector<float> moe_per_expert_scale; // Optional Gemma 4 per-expert scale [E] F32
+        float layer_scalar = 1.0f;   // Optional Gemma 4 per-layer residual scale
         // Dense FFN
         WeightBuf ffn_gate, ffn_up, ffn_down;
         // Optional pinned-RAM async-streamed planar NVFP4 FFN (for 16GB VRAM + DFlash2 headroom)
@@ -710,6 +718,11 @@ private:
     uint32_t cputail_hits_sync_step_ = 0u;
     std::thread cputail_worker_;
     std::thread promo_bg_thread_;
+    std::mutex promo_bg_mu_;
+    std::condition_variable promo_bg_cv_;
+    bool promo_bg_stop_ = false;
+    bool promo_bg_busy_ = false;
+    uint32_t promo_bg_budget_ = 0u;
     std::mutex cputail_mu_;
     std::condition_variable cputail_cv_;
     bool cputail_stop_ = false;

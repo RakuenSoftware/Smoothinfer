@@ -146,7 +146,7 @@ void main() {
     uint n_wg = gl_WorkGroupID.x * 64u;
     uint m_wg = gl_WorkGroupID.y * 16u;
     if (m_wg >= pc.M || n_wg >= pc.N) return;
-    if (B_DTYPE == 10u) {
+    if (B_DTYPE == 10u || B_DTYPE == 11u) {
         sNvfp4Pair[tid]        = make_nvfp4_pair(tid);
         sNvfp4Pair[tid + 128u] = make_nvfp4_pair(tid + 128u);
         barrier();
@@ -354,6 +354,34 @@ void main() {
             f16vec2 hsc1 = f16vec2(float16_t(d_b * fp8_e4m3_pos_to_f32((sp >> 8u) & 0xFFu)));
             uint qw   = bw + 2u + (half_idx << 2u);
             uint w0 = B[qw + 0u], w1 = B[qw + 1u], w2 = B[qw + 2u], w3 = B[qw + 3u];
+            sB[sb_dst +  0u] = pack_h2(bits_to_f16x2(sNvfp4Pair[ w0         & 0xFFu]) * hsc0);
+            sB[sb_dst +  1u] = pack_h2(bits_to_f16x2(sNvfp4Pair[(w0 >>  8u) & 0xFFu]) * hsc0);
+            sB[sb_dst +  2u] = pack_h2(bits_to_f16x2(sNvfp4Pair[(w0 >> 16u) & 0xFFu]) * hsc0);
+            sB[sb_dst +  3u] = pack_h2(bits_to_f16x2(sNvfp4Pair[ w0 >> 24u         ]) * hsc0);
+            sB[sb_dst +  4u] = pack_h2(bits_to_f16x2(sNvfp4Pair[ w1         & 0xFFu]) * hsc0);
+            sB[sb_dst +  5u] = pack_h2(bits_to_f16x2(sNvfp4Pair[(w1 >>  8u) & 0xFFu]) * hsc0);
+            sB[sb_dst +  6u] = pack_h2(bits_to_f16x2(sNvfp4Pair[(w1 >> 16u) & 0xFFu]) * hsc0);
+            sB[sb_dst +  7u] = pack_h2(bits_to_f16x2(sNvfp4Pair[ w1 >> 24u         ]) * hsc0);
+            sB[sb_dst +  8u] = pack_h2(bits_to_f16x2(sNvfp4Pair[ w2         & 0xFFu]) * hsc1);
+            sB[sb_dst +  9u] = pack_h2(bits_to_f16x2(sNvfp4Pair[(w2 >>  8u) & 0xFFu]) * hsc1);
+            sB[sb_dst + 10u] = pack_h2(bits_to_f16x2(sNvfp4Pair[(w2 >> 16u) & 0xFFu]) * hsc1);
+            sB[sb_dst + 11u] = pack_h2(bits_to_f16x2(sNvfp4Pair[ w2 >> 24u         ]) * hsc1);
+            sB[sb_dst + 12u] = pack_h2(bits_to_f16x2(sNvfp4Pair[ w3         & 0xFFu]) * hsc1);
+            sB[sb_dst + 13u] = pack_h2(bits_to_f16x2(sNvfp4Pair[(w3 >>  8u) & 0xFFu]) * hsc1);
+            sB[sb_dst + 14u] = pack_h2(bits_to_f16x2(sNvfp4Pair[(w3 >> 16u) & 0xFFu]) * hsc1);
+            sB[sb_dst + 15u] = pack_h2(bits_to_f16x2(sNvfp4Pair[ w3 >> 24u         ]) * hsc1);
+        } else if (B_DTYPE == 11u) {
+            uint nib_cols = pc.K >> 1u;
+            uint sc_cols  = pc.K >> 4u;
+            uint row_byte = n_g * (nib_cols + sc_cols);
+            uint nib_off  = row_byte + (kk >> 1u);
+            uint sc_off   = row_byte + nib_cols + (kk >> 4u);
+            f16vec2 hsc0 = f16vec2(float16_t(fp8_e4m3_pos_to_f32(read_u8(sc_off + 0u))));
+            f16vec2 hsc1 = f16vec2(float16_t(fp8_e4m3_pos_to_f32(read_u8(sc_off + 1u))));
+            uint w0 = read_u32(nib_off +  0u);
+            uint w1 = read_u32(nib_off +  4u);
+            uint w2 = read_u32(nib_off +  8u);
+            uint w3 = read_u32(nib_off + 12u);
             sB[sb_dst +  0u] = pack_h2(bits_to_f16x2(sNvfp4Pair[ w0         & 0xFFu]) * hsc0);
             sB[sb_dst +  1u] = pack_h2(bits_to_f16x2(sNvfp4Pair[(w0 >>  8u) & 0xFFu]) * hsc0);
             sB[sb_dst +  2u] = pack_h2(bits_to_f16x2(sNvfp4Pair[(w0 >> 16u) & 0xFFu]) * hsc0);

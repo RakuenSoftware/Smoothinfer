@@ -16,8 +16,8 @@
 
 #include "smoothinfer/hal.h"
 #include "smoothinfer/quant.h"
-#include "../common/attn_gpu_kernels.h"
 #include "../common/ggml_gpu_kernels.h"
+#include "../common/attn_gpu_kernels.h"
 #include "../common/qwen4_gpu_kernels.h"
 #include "../common/dflash2_gpu_kernels.h"
 

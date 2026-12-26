@@ -721,6 +721,7 @@ __global__ void k_attention_splitk(const float* __restrict__ Q, const uint32_t* 
 //     Reads each K/V vector ONCE from DRAM and shares it across all GQA query heads (8x-16x less KV traffic!),
 //     uses 100% coalesced vectorized loads, TILE_K=8 shared-memory tiling, and warp-shuffle reductions (0 inner barriers!).
 #if defined(__CUDACC__) || defined(__HIPCC__)
+
 __device__ __forceinline__ float attn_gqa_shfl_xor32(float v, int lane_mask) {
 #if defined(__HIPCC__)
     return __shfl_xor(v, lane_mask, 32);
@@ -728,7 +729,15 @@ __device__ __forceinline__ float attn_gqa_shfl_xor32(float v, int lane_mask) {
     return __shfl_xor_sync(0xFFFFFFFFu, v, lane_mask);
 #endif
 }
-template <uint32_t HD, uint32_t KV_DT>
+
+__device__ __forceinline__ uint32_t attn_gqa_shfl_xor32_u32(uint32_t v, int lane_mask) {
+#if defined(__HIPCC__)
+    return __shfl_xor(v, lane_mask, 32);
+#else
+    return __shfl_xor_sync(0xFFFFFFFFu, v, lane_mask);
+#endif
+}
+template <uint32_t HD, uint32_t KV_DT, bool EMIT_Q8 = false>
 __global__ void __launch_bounds__(256)
 k_attention_splitk_gqa(const float* __restrict__ Q, const uint32_t* __restrict__ K,
                        const uint32_t* __restrict__ V, float* __restrict__ PartialO,
@@ -736,7 +745,12 @@ k_attention_splitk_gqa(const float* __restrict__ Q, const uint32_t* __restrict__
                        uint32_t min_kv, uint32_t max_kv, uint32_t n_heads,
                        uint32_t n_kv_heads, uint32_t num_splits,
                        float scale, float logit_softcap, uint32_t sliding_window,
-                       const uint32_t* __restrict__ d_pos) {
+                       const uint32_t* __restrict__ d_pos,
+                       float* __restrict__ DirectOut = nullptr,
+                       uint32_t* __restrict__ SplitDone = nullptr,
+                       const float* __restrict__ OutGate = nullptr,
+                       uint16_t* __restrict__ OutF16 = nullptr,
+                       RadGgmlQ8_1* __restrict__ OutQ8 = nullptr) {
     constexpr uint32_t kEpl = HD >> 5u;   // 2 (HD=64), 4 (HD=128), 8 (HD=256)
     constexpr uint32_t kTileK = 8u;
     constexpr uint32_t kWordsK = (KV_DT == 0u) ? HD
@@ -766,11 +780,15 @@ k_attention_splitk_gqa(const float* __restrict__ Q, const uint32_t* __restrict__
     const uint32_t gqa  = n_heads / n_kv_heads;
 
     const uint32_t span = (max_kv > min_kv) ? (max_kv - min_kv) : 0u;
-    const uint32_t chunk = (span + num_splits - 1u) / num_splits;
-    const uint32_t k_start = min_kv + sp * chunk;
-    const uint32_t k_end = min(max_kv, k_start + chunk);
+    const bool fused_direct = (DirectOut != nullptr && SplitDone != nullptr);
+    const bool single_pass  = fused_direct && (num_splits == 1u || span <= 16u);
+    if (single_pass && sp > 0u) return;
 
-    if (k_start >= k_end) {
+    const uint32_t chunk   = single_pass ? span : ((span + num_splits - 1u) / num_splits);
+    const uint32_t k_start = single_pass ? min_kv : (min_kv + sp * chunk);
+    const uint32_t k_end   = single_pass ? max_kv : min(max_kv, k_start + chunk);
+
+    if (!fused_direct && k_start >= k_end) {
         if (lane == 0u) {
             for (uint32_t gh = warp; gh < gqa; gh += 8u) {
                 const uint32_t h = kv_h * gqa + gh;
@@ -1063,27 +1081,249 @@ k_attention_splitk_gqa(const float* __restrict__ Q, const uint32_t* __restrict__
         __syncthreads();
     }
 
+    auto store_head = [&](uint32_t h, const float* o_arr, float inv_l) {
+        const std::size_t base = q_off + static_cast<std::size_t>(h) * HD + d0;
+        float* dst = DirectOut + base;
+        const float* gp = OutGate ? (OutGate + base) : nullptr;
+        uint16_t* dst16 = OutF16 ? (OutF16 + base) : nullptr;
+        float vals[kEpl];
+        #pragma unroll
+        for (uint32_t e = 0u; e < kEpl; ++e) {
+            float v = o_arr[e] * inv_l;
+            if (gp) {
+                const float g = gp[e];
+                v *= (1.0f / (1.0f + __expf(-g)));
+            }
+            dst[e] = v;
+            vals[e] = v;
+            if (dst16) {
+#if defined(__HIPCC__)
+                const __fp16 hv = static_cast<__fp16>(v);
+                dst16[e] = *reinterpret_cast<const uint16_t*>(&hv);
+#else
+                const __half hv = __float2half_rn(v);
+                dst16[e] = *reinterpret_cast<const uint16_t*>(&hv);
+#endif
+            }
+        }
+        if constexpr (EMIT_Q8) {
+        if (OutQ8) {
+            const std::size_t blk_base = (q_off + static_cast<std::size_t>(h) * HD) >> 5u;
+            if constexpr (kEpl == 8u) {
+                const uint32_t sl = lane & 3u;
+                const uint32_t b_idx = lane >> 2u;
+                float am = 0.0f;
+                #pragma unroll
+                for (uint32_t e = 0u; e < 8u; ++e) am = fmaxf(am, fabsf(vals[e]));
+                am = fmaxf(am, attn_gqa_shfl_xor32(am, 2));
+                am = fmaxf(am, attn_gqa_shfl_xor32(am, 1));
+                const float d_sc = am * (1.0f / 127.0f);
+                const float inv_d = (am > 0.0f) ? (127.0f / am) : 0.0f;
+                int qv_arr[8];
+                float qsum = 0.0f;
+                #pragma unroll
+                for (uint32_t e = 0u; e < 8u; ++e) {
+                    int qv = (am > 0.0f) ? static_cast<int>(rintf(vals[e] * inv_d)) : 0;
+                    if (qv > 127) qv = 127;
+                    if (qv < -127) qv = -127;
+                    qv_arr[e] = qv;
+                    qsum += static_cast<float>(qv);
+                }
+                RadGgmlQ8_1* dst_blk = OutQ8 + blk_base + b_idx;
+                const uint32_t p0 = (static_cast<uint32_t>(qv_arr[0]) & 0xFFu)
+                                  | ((static_cast<uint32_t>(qv_arr[1]) & 0xFFu) << 8u)
+                                  | ((static_cast<uint32_t>(qv_arr[2]) & 0xFFu) << 16u)
+                                  | ((static_cast<uint32_t>(qv_arr[3]) & 0xFFu) << 24u);
+                const uint32_t p1 = (static_cast<uint32_t>(qv_arr[4]) & 0xFFu)
+                                  | ((static_cast<uint32_t>(qv_arr[5]) & 0xFFu) << 8u)
+                                  | ((static_cast<uint32_t>(qv_arr[6]) & 0xFFu) << 16u)
+                                  | ((static_cast<uint32_t>(qv_arr[7]) & 0xFFu) << 24u);
+                dst_blk->q[sl * 2u + 0u] = static_cast<int32_t>(p0);
+                dst_blk->q[sl * 2u + 1u] = static_cast<int32_t>(p1);
+                qsum += attn_gqa_shfl_xor32(qsum, 1);
+                const float qsum_hi = attn_gqa_shfl_xor32(qsum, 2);
+                if (sl == 0u) {
+                    dst_blk->d  = d_sc;
+                    dst_blk->s0 = d_sc * qsum;
+                    dst_blk->s1 = d_sc * qsum_hi;
+                }
+            } else if constexpr (kEpl == 4u) {
+                const uint32_t sl = lane & 7u;
+                const uint32_t b_idx = lane >> 3u;
+                float am = fmaxf(fmaxf(fabsf(vals[0]), fabsf(vals[1])), fmaxf(fabsf(vals[2]), fabsf(vals[3])));
+                am = fmaxf(am, attn_gqa_shfl_xor32(am, 4));
+                am = fmaxf(am, attn_gqa_shfl_xor32(am, 2));
+                am = fmaxf(am, attn_gqa_shfl_xor32(am, 1));
+                const float d_sc = am * (1.0f / 127.0f);
+                const float inv_d = (am > 0.0f) ? (127.0f / am) : 0.0f;
+                int qv_arr[4];
+                float qsum = 0.0f;
+                #pragma unroll
+                for (uint32_t e = 0u; e < 4u; ++e) {
+                    int qv = (am > 0.0f) ? static_cast<int>(rintf(vals[e] * inv_d)) : 0;
+                    if (qv > 127) qv = 127;
+                    if (qv < -127) qv = -127;
+                    qv_arr[e] = qv;
+                    qsum += static_cast<float>(qv);
+                }
+                RadGgmlQ8_1* dst_blk = OutQ8 + blk_base + b_idx;
+                const uint32_t p0 = (static_cast<uint32_t>(qv_arr[0]) & 0xFFu)
+                                  | ((static_cast<uint32_t>(qv_arr[1]) & 0xFFu) << 8u)
+                                  | ((static_cast<uint32_t>(qv_arr[2]) & 0xFFu) << 16u)
+                                  | ((static_cast<uint32_t>(qv_arr[3]) & 0xFFu) << 24u);
+                dst_blk->q[sl] = static_cast<int32_t>(p0);
+                qsum += attn_gqa_shfl_xor32(qsum, 2);
+                qsum += attn_gqa_shfl_xor32(qsum, 1);
+                const float qsum_hi = attn_gqa_shfl_xor32(qsum, 4);
+                if (sl == 0u) {
+                    dst_blk->d  = d_sc;
+                    dst_blk->s0 = d_sc * qsum;
+                    dst_blk->s1 = d_sc * qsum_hi;
+                }
+            } else if constexpr (kEpl == 2u) {
+                const uint32_t sl = lane & 15u;
+                const uint32_t b_idx = lane >> 4u;
+                float am = fmaxf(fabsf(vals[0]), fabsf(vals[1]));
+                am = fmaxf(am, attn_gqa_shfl_xor32(am, 8));
+                am = fmaxf(am, attn_gqa_shfl_xor32(am, 4));
+                am = fmaxf(am, attn_gqa_shfl_xor32(am, 2));
+                am = fmaxf(am, attn_gqa_shfl_xor32(am, 1));
+                const float d_sc = am * (1.0f / 127.0f);
+                const float inv_d = (am > 0.0f) ? (127.0f / am) : 0.0f;
+                int qv0 = (am > 0.0f) ? static_cast<int>(rintf(vals[0] * inv_d)) : 0;
+                int qv1 = (am > 0.0f) ? static_cast<int>(rintf(vals[1] * inv_d)) : 0;
+                if (qv0 > 127) qv0 = 127; else if (qv0 < -127) qv0 = -127;
+                if (qv1 > 127) qv1 = 127; else if (qv1 < -127) qv1 = -127;
+                const uint32_t p16 = (static_cast<uint32_t>(qv0) & 0xFFu)
+                                   | ((static_cast<uint32_t>(qv1) & 0xFFu) << 8u);
+                const uint32_t p16_hi = attn_gqa_shfl_xor32_u32(p16, 1);
+                RadGgmlQ8_1* dst_blk = OutQ8 + blk_base + b_idx;
+                if ((sl & 1u) == 0u) {
+                    dst_blk->q[sl >> 1u] = static_cast<int32_t>(p16 | (p16_hi << 16u));
+                }
+                float qsum = static_cast<float>(qv0 + qv1);
+                qsum += attn_gqa_shfl_xor32(qsum, 4);
+                qsum += attn_gqa_shfl_xor32(qsum, 2);
+                qsum += attn_gqa_shfl_xor32(qsum, 1);
+                const float qsum_hi = attn_gqa_shfl_xor32(qsum, 8);
+                if (sl == 0u) {
+                    dst_blk->d  = d_sc;
+                    dst_blk->s0 = d_sc * qsum;
+                    dst_blk->s1 = d_sc * qsum_hi;
+                }
+            }
+        }
+        }
+    };
+
+    if (single_pass) {
+        if (has_h0) store_head(h0, o0, (l0 > 0.0f) ? (1.0f / l0) : 0.0f);
+        if (has_h1) store_head(h1, o1, (l1 > 0.0f) ? (1.0f / l1) : 0.0f);
+        return;
+    }
+
     constexpr float kLn2 = 0.6931471805599453f;
     if (has_h0) {
         const std::size_t slot0 = slot_off + static_cast<std::size_t>(h0) * num_splits + sp;
         if (lane == 0u) {
-            PartialML[slot0 * 2u + 0u] = use_softcap ? m0 : (m0 * kLn2);
+            PartialML[slot0 * 2u + 0u] = (l0 > 0.0f) ? (use_softcap ? m0 : (m0 * kLn2)) : -3.402823466e+38f;
             PartialML[slot0 * 2u + 1u] = l0;
         }
-        float* po0 = PartialO + slot0 * HD + d0;
-        #pragma unroll
-        for (uint32_t e = 0u; e < kEpl; ++e) po0[e] = o0[e];
+        if (l0 > 0.0f) {
+            float* po0 = PartialO + slot0 * HD + d0;
+            #pragma unroll
+            for (uint32_t e = 0u; e < kEpl; ++e) po0[e] = o0[e];
+        }
     }
     if (has_h1) {
         const std::size_t slot1 = slot_off + static_cast<std::size_t>(h1) * num_splits + sp;
         if (lane == 0u) {
-            PartialML[slot1 * 2u + 0u] = use_softcap ? m1 : (m1 * kLn2);
+            PartialML[slot1 * 2u + 0u] = (l1 > 0.0f) ? (use_softcap ? m1 : (m1 * kLn2)) : -3.402823466e+38f;
             PartialML[slot1 * 2u + 1u] = l1;
         }
-        float* po1 = PartialO + slot1 * HD + d0;
-        #pragma unroll
-        for (uint32_t e = 0u; e < kEpl; ++e) po1[e] = o1[e];
+        if (l1 > 0.0f) {
+            float* po1 = PartialO + slot1 * HD + d0;
+            #pragma unroll
+            for (uint32_t e = 0u; e < kEpl; ++e) po1[e] = o1[e];
+        }
     }
+
+    if (!fused_direct) return;
+
+    // Coherent atomic-finish Split-K reduction: last finishing split reduces & resets counter (0 extra launch!)
+    __shared__ uint32_t s_is_last;
+    __syncthreads();
+#if defined(__HIPCC__)
+    __threadfence();
+    const uint32_t done_idx = qi * n_kv_heads + kv_h;
+    if (tid == 0u) {
+        const uint32_t old = __hip_atomic_fetch_add(&SplitDone[done_idx], 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+        s_is_last = (old == num_splits - 1u) ? 1u : 0u;
+        if (s_is_last) __hip_atomic_store(&SplitDone[done_idx], 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+    }
+#else
+    __threadfence();
+    const uint32_t done_idx = qi * n_kv_heads + kv_h;
+    if (tid == 0u) {
+        const uint32_t old = atomicAdd(&SplitDone[done_idx], 1u);
+        s_is_last = (old == num_splits - 1u) ? 1u : 0u;
+        if (s_is_last) SplitDone[done_idx] = 0u;
+    }
+#endif
+    __syncthreads();
+    if (!s_is_last) return;
+#if defined(__HIPCC__)
+    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
+#endif
+    auto reduce_head = [&](uint32_t h) {
+        const std::size_t base_slot = slot_off + static_cast<std::size_t>(h) * num_splits;
+        float ms[16], ls[16];
+        float mg = -3.402823466e+38f;
+        const float2* ml2 = reinterpret_cast<const float2*>(PartialML) + base_slot;
+        for (uint32_t s = 0u; s < num_splits; ++s) {
+            const float2 ml = ml2[s];
+            ms[s] = ml.x;
+            ls[s] = ml.y;
+            if (ml.y > 0.0f) mg = fmaxf(mg, ml.x);
+        }
+        float lg = 0.0f;
+        float sc[16];
+        for (uint32_t s = 0u; s < num_splits; ++s) {
+            if (ls[s] > 0.0f) {
+                sc[s] = __expf(ms[s] - mg);
+                lg += ls[s] * sc[s];
+            } else {
+                sc[s] = 0.0f;
+            }
+        }
+        float acc[kEpl];
+        #pragma unroll
+        for (uint32_t e = 0u; e < kEpl; ++e) acc[e] = 0.0f;
+        for (uint32_t s = 0u; s < num_splits; ++s) {
+            if (sc[s] > 0.0f) {
+                const float* ps = PartialO + (base_slot + s) * HD + d0;
+                const float w = sc[s];
+                if constexpr (kEpl == 4u) {
+                    const float4 v = *reinterpret_cast<const float4*>(ps);
+                    acc[0] = fmaf(v.x, w, acc[0]); acc[1] = fmaf(v.y, w, acc[1]);
+                    acc[2] = fmaf(v.z, w, acc[2]); acc[3] = fmaf(v.w, w, acc[3]);
+                } else if constexpr (kEpl == 8u) {
+                    const float4 v0 = reinterpret_cast<const float4*>(ps)[0];
+                    const float4 v1 = reinterpret_cast<const float4*>(ps)[1];
+                    acc[0] = fmaf(v0.x, w, acc[0]); acc[1] = fmaf(v0.y, w, acc[1]);
+                    acc[2] = fmaf(v0.z, w, acc[2]); acc[3] = fmaf(v0.w, w, acc[3]);
+                    acc[4] = fmaf(v1.x, w, acc[4]); acc[5] = fmaf(v1.y, w, acc[5]);
+                    acc[6] = fmaf(v1.z, w, acc[6]); acc[7] = fmaf(v1.w, w, acc[7]);
+                } else {
+                    #pragma unroll
+                    for (uint32_t e = 0u; e < kEpl; ++e) acc[e] = fmaf(ps[e], w, acc[e]);
+                }
+            }
+        }
+        store_head(h, acc, (lg > 0.0f) ? (1.0f / lg) : 0.0f);
+    };
+    if (has_h0) reduce_head(h0);
+    if (has_h1) reduce_head(h1);
 }
 #endif
 
@@ -1335,10 +1575,14 @@ k_qk_norm_rope_kv_store(float* __restrict__ Q,
     const uint32_t base_pos = d_pos ? *d_pos : pos_offset;
     const uint32_t dst_pos  = base_pos + tok;
 
+    const bool weightless = (flags & 16u) != 0u;
+    const bool skip_rope  = (flags & 32u) != 0u;
+    const bool do_v_norm  = (flags & 64u) != 0u;
+
     if (hh < n_q_heads) {
         // Q head: optional RMSNorm + RoPE in-place
         float* ptr = Q + (static_cast<std::size_t>(tok) * n_q_heads + hh) * head_dim;
-        const bool do_norm = ((flags & 4u) != 0u && QW != nullptr);
+        const bool do_norm = weightless || ((flags & 4u) != 0u && QW != nullptr);
         const bool add_one = (flags & 2u) != 0u;
         const bool neox    = (flags & 1u) != 0u;
 
@@ -1357,13 +1601,13 @@ k_qk_norm_rope_kv_store(float* __restrict__ Q,
             }
             const float inv_rms = rsqrtf(s_red[0] / static_cast<float>(head_dim) + eps);
             for (uint32_t d = tid; d < head_dim; d += 64u) {
-                const float w = add_one ? (1.0f + QW[d]) : QW[d];
+                const float w = weightless ? 1.0f : (add_one ? (1.0f + QW[d]) : QW[d]);
                 s_head[d] = s_head[d] * inv_rms * w;
             }
         }
         __syncthreads();
 
-        if (theta <= 0.0f) {
+        if (theta <= 0.0f || skip_rope) {
             if (do_norm) {
                 for (uint32_t d = tid; d < head_dim; d += 64u) ptr[d] = s_head[d];
             }
@@ -1400,7 +1644,7 @@ k_qk_norm_rope_kv_store(float* __restrict__ Q,
 
     if (!is_v) {
         // K head: optional RMSNorm + RoPE into s_head (zero write-back to K_src!)
-        const bool do_norm = ((flags & 8u) != 0u && KW != nullptr);
+        const bool do_norm = weightless || ((flags & 8u) != 0u && KW != nullptr);
         const bool add_one = (flags & 2u) != 0u;
         const bool neox    = (flags & 1u) != 0u;
 
@@ -1419,13 +1663,13 @@ k_qk_norm_rope_kv_store(float* __restrict__ Q,
             }
             const float inv_rms = rsqrtf(s_red[0] / static_cast<float>(head_dim) + eps);
             for (uint32_t d = tid; d < head_dim; d += 64u) {
-                const float w = add_one ? (1.0f + KW[d]) : KW[d];
+                const float w = weightless ? 1.0f : (add_one ? (1.0f + KW[d]) : KW[d]);
                 s_head[d] = s_head[d] * inv_rms * w;
             }
         }
         __syncthreads();
 
-        if (theta > 0.0f) {
+        if (theta > 0.0f && !skip_rope) {
             const uint32_t rot = (rope_dim > 0u && rope_dim <= head_dim) ? rope_dim : head_dim;
             const uint32_t half_d = rot >> 1u;
             const float pos = static_cast<float>(dst_pos);
@@ -1447,7 +1691,22 @@ k_qk_norm_rope_kv_store(float* __restrict__ Q,
             __syncthreads();
         }
     } else {
-        for (uint32_t d = tid; d < head_dim; d += 64u) s_head[d] = src[d];
+        float partial = 0.0f;
+        for (uint32_t d = tid; d < head_dim; d += 64u) {
+            const float v = src[d];
+            s_head[d] = v;
+            partial = fmaf(v, v, partial);
+        }
+        if (do_v_norm) {
+            s_red[tid] = partial;
+            __syncthreads();
+            for (uint32_t st = 32u; st > 0; st >>= 1) {
+                if (tid < st) s_red[tid] += s_red[tid + st];
+                __syncthreads();
+            }
+            const float inv_rms = rsqrtf(s_red[0] / static_cast<float>(head_dim) + eps);
+            for (uint32_t d = tid; d < head_dim; d += 64u) s_head[d] *= inv_rms;
+        }
         __syncthreads();
     }
 

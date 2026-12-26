@@ -755,6 +755,25 @@ void xdna_dequantize_row_avx512(DType dt, const uint8_t* src, float* dst, uint32
     }
 }
 
+__attribute__((target("avx512f,avx512bw,avx512vl")))
+void xdna_dequantize_nvfp4_split_slice_avx512(const uint8_t* full_row, uint32_t total_k,
+                                              uint32_t k0, float* dst, uint32_t n) noexcept {
+    const uint32_t nb = n >> 4u;
+    const uint8_t* nib_p = full_row + (k0 >> 1u);
+    const uint8_t* sc_p  = full_row + (total_k >> 1u) + (k0 >> 4u);
+    const __m512 lut = _mm512_loadu_ps(kXdnaE2M1Lut);
+    const __m128i m_lo = _mm_set1_epi8(0x0F);
+    for (uint32_t b = 0; b < nb; ++b) {
+        const __m512 vsc = _mm512_set1_ps(xdna_fp8_e4m3_pos_to_f32(sc_p[b]));
+        const __m128i raw8 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(nib_p + b * 8u));
+        const __m128i lo = _mm_and_si128(raw8, m_lo);
+        const __m128i hi = _mm_and_si128(_mm_srli_epi16(raw8, 4), m_lo);
+        const __m128i nib16 = _mm_unpacklo_epi8(lo, hi);
+        const __m512i idx = _mm512_cvtepu8_epi32(nib16);
+        _mm512_storeu_ps(dst + b * 16u, _mm512_mul_ps(_mm512_permutexvar_ps(idx, lut), vsc));
+    }
+}
+
 __attribute__((target("avx512f,avx512bw,avx512vl,avx512bf16,f16c")))
 void xdna_f32_to_bf16_u16_avx512(const float* src, uint16_t* dst, uint32_t n) noexcept {
     uint32_t i = 0;
@@ -964,6 +983,23 @@ float aie2_tiled_dot_scalar(DType b_dt, const float* a, const uint8_t* b_row, ui
             }
             return total;
         }
+        case DType::NVFP4_SPLIT: {
+            const uint32_t nb = K >> 4u;
+            const uint8_t* sc = b_row + (K >> 1u);
+            float total = 0.0f;
+            for (uint32_t b = 0; b < nb; ++b) {
+                const float eff = xdna_fp8_e4m3_pos_to_f32(sc[b]);
+                const float* ab = a + b * 16u;
+                float s = 0.0f;
+                for (int j = 0; j < 8; ++j) {
+                    const uint8_t byte = b_row[b * 8u + j];
+                    s += ab[j * 2 + 0] * kXdnaE2M1Lut[byte & 0x0Fu];
+                    s += ab[j * 2 + 1] * kXdnaE2M1Lut[byte >> 4u];
+                }
+                total += s * eff;
+            }
+            return total;
+        }
         default:
             return 0.0f;
     }
@@ -1163,7 +1199,7 @@ public:
         info_.supported_ops = OpBit::Gemm | OpBit::Copy;
         info_.supported_quants = QuantBit::F32 | QuantBit::F16 | QuantBit::BF16 |
                                  QuantBit::Q8_0 | QuantBit::Q4_0 | QuantBit::Q4_K |
-                                 QuantBit::Q6_K | QuantBit::I8 | QuantBit::NVFP4;
+                                 QuantBit::Q6_K | QuantBit::I8 | QuantBit::NVFP4 | QuantBit::NVFP4_SPLIT;
 
         char hwctx_desc[64];
         if (aie2_ready_) {
@@ -1331,7 +1367,7 @@ public:
         const bool bf16_dt_ok = (p.b_dtype == DType::F32 || p.b_dtype == DType::F16 ||
                                  p.b_dtype == DType::BF16 || p.b_dtype == DType::Q8_0 ||
                                  p.b_dtype == DType::Q4_0 || p.b_dtype == DType::Q4_K ||
-                                 p.b_dtype == DType::Q6_K || p.b_dtype == DType::NVFP4);
+                                 p.b_dtype == DType::Q6_K || p.b_dtype == DType::NVFP4 || p.b_dtype == DType::NVFP4_SPLIT);
         const uint32_t blk_el = static_cast<uint32_t>(dtype_block_elements(p.b_dtype));
         const uint32_t blk_sz = static_cast<uint32_t>(dtype_block_bytes(p.b_dtype));
         if (has_avx512_bf16_ && p.trans_b && bf16_dt_ok && eff_M >= 16u && p.K >= 256u &&
@@ -1377,9 +1413,14 @@ public:
                         for (uint32_t c0 = 0; c0 < NR; c0 += 16) {
                             const uint32_t sub_cols = (c0 < cols) ? std::min<uint32_t>(16u, cols - c0) : 0u;
                             for (uint32_t i = 0; i < sub_cols; ++i) {
-                                xdna_dequantize_row_avx512(p.b_dtype,
-                                                           bp + (n0 + c0 + i) * b_row_bytes + byte_off,
-                                                           tmp16.data() + static_cast<std::size_t>(i) * kc, kc);
+                                if (p.b_dtype == DType::NVFP4_SPLIT) {
+                                    xdna_dequantize_nvfp4_split_slice_avx512(bp + (n0 + c0 + i) * b_row_bytes, p.K, k0,
+                                                                             tmp16.data() + static_cast<std::size_t>(i) * kc, kc);
+                                } else {
+                                    xdna_dequantize_row_avx512(p.b_dtype,
+                                                               bp + (n0 + c0 + i) * b_row_bytes + byte_off,
+                                                               tmp16.data() + static_cast<std::size_t>(i) * kc, kc);
+                                }
                             }
                             for (uint32_t i = sub_cols; i < 16u; ++i) {
                                 std::fill_n(tmp16.data() + static_cast<std::size_t>(i) * kc, kc, 0.0f);
@@ -1947,7 +1988,7 @@ void flush_shmem_range(const void* ptr, std::size_t bytes) const noexcept {
                           uint32_t n0, uint32_t n_valid, uint32_t N_blk,
                           uint32_t k0, uint32_t k_valid, uint32_t K_blk,
                           uint32_t blk_el, uint32_t blk_sz,
-                          uint16_t* dst_bf16, uint32_t max_threads = 0u) {
+                          uint16_t* dst_bf16, uint32_t max_threads = 0u, uint32_t total_k = 0u) {
         const std::size_t byte_off = (k0 / blk_el) * blk_sz;
         pool_.parallel_for_capped(n_valid, max_threads, [&](std::size_t r_begin, std::size_t r_end) {
             thread_local std::vector<float> tmp_f32;
@@ -1965,7 +2006,11 @@ void flush_shmem_range(const void* ptr, std::size_t bytes) const noexcept {
                 } else if (has_avx512_bf16_ && b_dt == DType::F32) {
                     xdna_f32_to_bf16_u16_avx512(reinterpret_cast<const float*>(row_src), row_dst, k_valid);
                 } else if (has_avx512_bf16_) {
-                    xdna_dequantize_row_avx512(b_dt, row_src, tmp_f32.data(), k_valid);
+                    if (b_dt == DType::NVFP4_SPLIT) {
+                        xdna_dequantize_nvfp4_split_slice_avx512(bp + (n0 + r) * b_row_bytes, total_k, k0, tmp_f32.data(), k_valid);
+                    } else {
+                        xdna_dequantize_row_avx512(b_dt, row_src, tmp_f32.data(), k_valid);
+                    }
                     xdna_f32_to_bf16_u16_avx512(tmp_f32.data(), row_dst, k_valid);
                 }
 #endif
@@ -2063,7 +2108,7 @@ void flush_shmem_range(const void* ptr, std::size_t bytes) const noexcept {
         const bool dt_ok = (p.b_dtype == DType::F32 || p.b_dtype == DType::F16 ||
                             p.b_dtype == DType::BF16 || p.b_dtype == DType::Q8_0 ||
                             p.b_dtype == DType::Q4_0 || p.b_dtype == DType::Q4_K ||
-                            p.b_dtype == DType::Q6_K || p.b_dtype == DType::NVFP4);
+                            p.b_dtype == DType::Q6_K || p.b_dtype == DType::NVFP4 || p.b_dtype == DType::NVFP4_SPLIT);
         if (!dt_ok) return false;
         const uint32_t blk_el = static_cast<uint32_t>(dtype_block_elements(p.b_dtype));
         const uint32_t blk_sz = static_cast<uint32_t>(dtype_block_bytes(p.b_dtype));
@@ -2129,7 +2174,7 @@ void flush_shmem_range(const void* ptr, std::size_t bytes) const noexcept {
             }
             pack_b_tile_bf16(p.b_dtype, bp, b_row_bytes, j.n0, j.n_valid, K.N,
                              j.k0, j.k_valid, K.K, blk_el, blk_sz,
-                             static_cast<uint16_t*>(scratch_b_bo_[slot].mapped), p.max_threads);
+                             static_cast<uint16_t*>(scratch_b_bo_[slot].mapped), p.max_threads, p.K);
             sync_bo_handle(scratch_b_bo_[slot].handle, SYNC_DIRECT_TO_DEVICE, 0,
                            align_page(static_cast<std::size_t>(K.N) * K.K * sizeof(uint16_t)));
             sync_bo_handle(scratch_c_bo_[slot].handle, SYNC_DIRECT_TO_DEVICE, 0,

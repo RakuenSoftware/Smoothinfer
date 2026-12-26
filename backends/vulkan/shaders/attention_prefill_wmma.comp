@@ -204,10 +204,9 @@ void main() {
                 uint kv_base = ((t0 + kt) * pc.n_kv_heads + kv_h) * h_words;
                 uint hdr = (kt < tile_n && w_idx <= SC_W) ? K[kv_base + w_idx] : 0u;
                 float hsc = uintBitsToFloat(subgroupShuffle(hdr, sub_base));
-                uint scp0 = subgroupShuffle(hdr, sub_base + 1u);
-                uint scp1 = (SC_W > 1u) ? subgroupShuffle(hdr, sub_base + 2u) : 0u;
+                uint sc_w_val = subgroupShuffle(hdr, sub_base + 1u + (blk >> 2u));
                 if (kt < tile_n) {
-                    uint fp8 = (((blk < 4u) ? scp0 : scp1) >> fp8_sh) & 0xFFu;
+                    uint fp8 = (sc_w_val >> fp8_sh) & 0xFFu;
                     float sc = hsc * fp8_e4m3_pos_to_f32(fp8);
                     uint w = K[kv_base + 1u + SC_W + w_idx];
                     sKV[dst_base + 0u] = packHalf2x16(unpackHalf2x16(sNvfp4Pair[ w         & 0xFFu]) * sc);
@@ -270,10 +269,9 @@ void main() {
                 uint kv_base = ((t0 + kt) * pc.n_kv_heads + kv_h) * h_words;
                 uint hdr = (kt < tile_n && w_idx <= SC_W) ? V[kv_base + w_idx] : 0u;
                 float hsc = uintBitsToFloat(subgroupShuffle(hdr, sub_base));
-                uint scp0 = subgroupShuffle(hdr, sub_base + 1u);
-                uint scp1 = (SC_W > 1u) ? subgroupShuffle(hdr, sub_base + 2u) : 0u;
+                uint sc_w_val = subgroupShuffle(hdr, sub_base + 1u + (blk >> 2u));
                 if (kt < tile_n) {
-                    uint fp8 = (((blk < 4u) ? scp0 : scp1) >> fp8_sh) & 0xFFu;
+                    uint fp8 = (sc_w_val >> fp8_sh) & 0xFFu;
                     float sc = hsc * fp8_e4m3_pos_to_f32(fp8);
                     uint w = V[kv_base + 1u + SC_W + w_idx];
                     sKV[dst_base + 0u] = packHalf2x16(unpackHalf2x16(sNvfp4Pair[ w         & 0xFFu]) * sc);
