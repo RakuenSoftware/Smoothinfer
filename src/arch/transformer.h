@@ -693,6 +693,11 @@ private:
     uint32_t cputail_hits_sync_step_ = 0u;
     std::thread cputail_worker_;
     std::thread promo_bg_thread_;
+    std::mutex promo_bg_mu_;
+    std::condition_variable promo_bg_cv_;
+    bool promo_bg_stop_ = false;
+    bool promo_bg_busy_ = false;
+    uint32_t promo_bg_budget_ = 0u;
     std::mutex cputail_mu_;
     std::condition_variable cputail_cv_;
     bool cputail_stop_ = false;

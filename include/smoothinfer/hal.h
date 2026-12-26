@@ -223,6 +223,8 @@ struct AttentionParams {
     uint32_t sliding_window = 0;  // 0 -> full attention; >0 -> attend to last sliding_window keys
     float logit_softcap = 0.0f;   // 0.0 -> disabled; >0 -> cap * tanh(score / cap)
     KVDType kv_dtype = KVDType::F32;
+    const Buffer* out_gate = nullptr;  // Optional post-attention sigmoid gate [seq_q, n_heads * head_dim]
+    bool emit_f16_preq = false;        // Optional inline FP16x2 prequant into backend scratch for next GEMV
 };
 
 // On-device KV quantize/rotate/store: writes F32 k_src/v_src [seq_q, n_kv_heads, head_dim]

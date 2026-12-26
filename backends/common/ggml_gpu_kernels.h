@@ -2298,6 +2298,84 @@ k_gemv_q8_0_m1_2r(const RadGgmlQ8_1* __restrict__ q8_a, const uint8_t* __restric
     }
 }
 
+// Fused multi-output Q8_0 small-M GEMV (up to 4 outputs sharing one Q8_1 input, 1 kernel launch!)
+struct Q8MultiFastDesc {
+    const uint8_t* B[4];
+    float*         C[4];
+    uint32_t       n_end[4];
+    uint32_t       c_off[4];
+    uint32_t       c_str[4];
+    float          alpha[4];
+    float          beta[4];
+    uint32_t       count;
+    uint32_t       total_n;
+};
+
+template <uint32_t M_FIXED>
+__global__ void __launch_bounds__(128)
+k_gemv_q8_0_msmall_multi(const RadGgmlQ8_1* __restrict__ q8_a, Q8MultiFastDesc desc,
+                         uint32_t K, std::size_t row_bytes) {
+    const uint32_t warp = threadIdx.x >> 5u;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t gcol = blockIdx.x * 4u + warp;
+    if (gcol >= desc.total_n) return;
+
+    uint32_t seg = 0u;
+    uint32_t prev_end = 0u;
+    #pragma unroll
+    for (uint32_t s = 0u; s < 4u; ++s) {
+        if (s < desc.count && gcol >= desc.n_end[s]) {
+            seg = s + 1u;
+            prev_end = desc.n_end[s];
+        }
+    }
+    if (seg >= desc.count) return;
+    const uint32_t col = gcol - prev_end;
+    const uint8_t* w_row = desc.B[seg] + static_cast<std::size_t>(col) * row_bytes;
+    float* C = desc.C[seg];
+    const uint32_t c_off = desc.c_off[seg];
+    const uint32_t c_str = desc.c_str[seg];
+    const float alpha = desc.alpha[seg];
+    const float beta  = desc.beta[seg];
+
+    const uint32_t n_u  = K >> 5u;
+    const uint32_t sub  = lane >> 1u;
+    const uint32_t half = lane & 1u;
+    const uint32_t g0   = half << 2u;
+
+    float acc[M_FIXED];
+    #pragma unroll
+    for (uint32_t m = 0u; m < M_FIXED; ++m) acc[m] = 0.0f;
+
+    for (uint32_t u = sub; u < n_u; u += 16u) {
+        const uint8_t* b0 = w_row + static_cast<std::size_t>(u) * 34u;
+        const float d0 = rad_ggml_f16_to_f32(rad_ggml_ld_u16(b0));
+        const uint4 w4 = q8_ld_u32x4(b0 + 2u + (half << 4u));
+        const int32_t wx = static_cast<int32_t>(w4.x), wy = static_cast<int32_t>(w4.y);
+        const int32_t wz = static_cast<int32_t>(w4.z), ww = static_cast<int32_t>(w4.w);
+        #pragma unroll
+        for (uint32_t m = 0u; m < M_FIXED; ++m) {
+            const RadGgmlQ8_1& x = q8_a[static_cast<std::size_t>(m) * n_u + u];
+            int32_t dp = rad_ggml_sdot4(wx, x.q[g0 + 0u], 0);
+            dp = rad_ggml_sdot4(wy, x.q[g0 + 1u], dp);
+            dp = rad_ggml_sdot4(wz, x.q[g0 + 2u], dp);
+            dp = rad_ggml_sdot4(ww, x.q[g0 + 3u], dp);
+            acc[m] = fmaf(d0 * x.d, static_cast<float>(dp), acc[m]);
+        }
+    }
+
+    #pragma unroll
+    for (uint32_t m = 0u; m < M_FIXED; ++m) {
+        const float sum = subwarp32_sum(acc[m]);
+        if (lane == 0u) {
+            const std::size_t idx = static_cast<std::size_t>(m) * c_str + c_off + col;
+            float v = alpha * sum;
+            if (beta != 0.0f) v += beta * C[idx];
+            C[idx] = v;
+        }
+    }
+}
+
 // RDNA3 Zero-LDS Compile-Time M-Unrolled Q8_0 Small-M GEMM (M in {2,3,4,5}):
 // 0 KB LDS (max CU wave occupancy!), 0 __syncthreads(), q8_a (<=9 KB) hits L0 cache, full M unroll!
 template <uint32_t M_FIXED, bool TWO_ROWS>
