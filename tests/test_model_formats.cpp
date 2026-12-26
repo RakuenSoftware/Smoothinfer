@@ -6082,6 +6082,196 @@ int main() {
         std::cout << "  [OK] Pass-7 audit (PyTorch UntypedStorage/_rebuild_tensor_v3/torch.Size, ONNX GatherBlockQuantized, CPU MXFP4 UE8M0 0xFF NaN guard) verified\n";
     }
 
+
+    // ========================================================================
+    // 36. Pass-8 audit:
+    //     - 0-D scalar scale tensors (shape=[]) in W8A8, 3D FP8, Optimum-Quanto, BitNet b1.58
+    //     - Safetensors F8_E4M3FN / F8_E5M2FN dtype aliases
+    //     - RAD Gemma-2/DeepSeek/Granite metadata & GGUF-sourced RoPE pairing
+    //     - ONNX GatherBlockQuantized INT4 with non-multiple K
+    // ========================================================================
+    {
+        // 36a. 0-D scalar scales (shape=[]) across W8A8, 3D FP8 (F8_E4M3FN), Quanto, and BitNet!
+        {
+            const fs::path d0 = tmp / "st_p8_scalar0d";
+            fs::create_directories(d0);
+            const std::vector<int8_t> i8_w = {10, -20, 30, -40};
+            const std::vector<uint8_t> i8_b(reinterpret_cast<const uint8_t*>(i8_w.data()),
+                                            reinterpret_cast<const uint8_t*>(i8_w.data()) + 4);
+            const std::vector<uint8_t> fp8_3d(8u, 0x38u); // [2, 2, 2] all 1.0f in FP8 E4M3
+            const std::vector<uint8_t> bn_w(4u, 0xAAu);   // [1, 4] -> [4, 4] all +1 trits (code 2 - 1 = +1)
+            const std::vector<uint8_t> sc2 = f32_to_bytes({2.0f});
+            const std::vector<uint8_t> sc3 = f32_to_bytes({3.0f});
+            const std::vector<uint8_t> sc05 = f32_to_bytes({0.5f});
+            const std::vector<uint8_t> sh1 = f32_to_bytes({1.0f});
+
+            write_safetensors_file(d0 / "model.safetensors", {
+                {"w8.weight", "I8", {2, 2}, i8_b},
+                {"w8.weight_scale", "F32", {}, sc05},                     // 0-D scalar!
+                {"fp8.weight", "F8_E4M3FN", {2, 2, 2}, fp8_3d},           // F8_E4M3FN alias + 3D!
+                {"fp8.weight_scale", "F32", {}, sc3},                     // 0-D scalar!
+                {"qnt.weight._data", "I8", {2, 2}, i8_b},
+                {"qnt.weight._scale", "F32", {}, sc05},                   // 0-D scalar!
+                {"qnt.weight._shift", "F32", {}, sh1},                    // 0-D scalar!
+                {"bn.weight", "U8", {1, 4}, bn_w},
+                {"bn.weight_scale", "F32", {}, sc2},                      // 0-D scalar!
+            });
+            auto ar = si::load_model_archive((d0 / "model.safetensors").string());
+            SI_CHECK(ar.is_ok());
+            auto check_f16 = [&](const char* nm, std::size_t n, float exp0, float exp_last) -> bool {
+                const auto* t = (*ar)->find_tensor(nm);
+                if (!t || t->dtype != si::DType::F16) return false;
+                std::vector<float> out(n);
+                if (!si::dequantize_row(si::DType::F16, t->data, out.data(), static_cast<uint32_t>(n))) return false;
+                return std::fabs(out[0] - exp0) < 1e-2f && std::fabs(out[n - 1] - exp_last) < 1e-2f;
+            };
+            SI_CHECK(check_f16("w8.weight", 4u, 5.0f, -20.0f));
+            SI_CHECK(check_f16("fp8.weight", 8u, 3.0f, 3.0f));
+            SI_CHECK(check_f16("qnt.weight", 4u, 4.0f, -21.0f)); // 10*0.5 - 1 = 4, -40*0.5 - 1 = -21
+            SI_CHECK(check_f16("bn.weight", 16u, 2.0f, 2.0f));
+        }
+
+        // 36b. RAD extended metadata (Gemma-2/DeepSeek/Granite fields + GGUF-sourced RoPE pairing)
+        {
+            std::string stab;
+            auto add_s = [&](const std::string& s) -> uint64_t {
+                uint64_t off = stab.size(); stab.append(s); stab.push_back('\0'); return off;
+            };
+            const uint64_t s_arch = add_s("deepseek2");
+            const uint64_t s_name = add_s("rad-p8-meta");
+            const uint64_t s_wname = add_s("blk.0.attn_q.weight");
+            const uint64_t k_rsf = add_s("routed_scaling_factor");
+            const uint64_t k_sf = add_s("scoring_func");
+            const uint64_t v_sig = add_s("sigmoid");
+            const uint64_t k_rm = add_s("residual_multiplier");
+            const uint64_t k_scap = add_s("final_logit_softcapping");
+
+            TestRadKV kvs[4]{};
+            kvs[0].key = k_rsf; kvs[0].type = 100u; kvs[0].v.f = 2.5;
+            kvs[1].key = k_sf;  kvs[1].type = 2u;   kvs[1].v.s = v_sig;
+            kvs[2].key = k_rm;  kvs[2].type = 100u; kvs[2].v.f = 0.22;
+            kvs[3].key = k_scap; kvs[3].type = 100u; kvs[3].v.f = 30.0;
+
+            TestRadEnc enc{};
+            std::strncpy(enc.scheme, "plain", 23);
+            enc.n_planes = 1;
+            std::strncpy(enc.plane[0].role, "codes", 23);
+            enc.plane[0].dtype = 1u; // RAD_F32
+            enc.plane[0].block[0] = 1; enc.plane[0].block[1] = 1;
+
+            std::vector<float> w0(16u, 0.25f);
+            std::vector<uint8_t> rf(sizeof(TestRadHeader), 0u);
+            auto append_blob = [&](const void* d, std::size_t n) -> uint64_t {
+                while ((rf.size() & 15u) != 0u) rf.push_back(0u);
+                const uint64_t off = rf.size();
+                rf.insert(rf.end(), static_cast<const uint8_t*>(d), static_cast<const uint8_t*>(d) + n);
+                return off;
+            };
+            const uint64_t str_off = append_blob(stab.data(), stab.size());
+            const uint64_t meta_off = append_blob(kvs, sizeof(kvs));
+            const uint64_t enc_off = append_blob(&enc, sizeof(enc));
+            const uint64_t p0_off = append_blob(w0.data(), w0.size() * sizeof(float));
+            TestRadPlane pl{p0_off, w0.size() * sizeof(float)};
+            const uint64_t plane_off = append_blob(&pl, sizeof(pl));
+            TestRadEntry ent{};
+            ent.name = s_wname; ent.enc = 0; ent.rank = 2; ent.shape[0] = 4; ent.shape[1] = 4;
+            ent.n_planes = 1; ent.plane_first = 0;
+            const uint64_t dir_off = append_blob(&ent, sizeof(ent));
+
+            TestRadHeader rh{};
+            rh.magic = 0x31444152u; rh.version = 2u; rh.file_bytes = rf.size();
+            rh.arch_id = s_arch; rh.model_name = s_name;
+            rh.str_off = str_off; rh.str_bytes = stab.size();
+            rh.meta_off = meta_off; rh.meta_count = 4u;
+            rh.dir_off = dir_off; rh.dir_count = 1u;
+            rh.plane_off = plane_off; rh.plane_count = 1u;
+            rh.enc_off = enc_off; rh.enc_count = 1u;
+            std::memcpy(rf.data(), &rh, sizeof(rh));
+            const fs::path radp = tmp / "rad_p8_meta.rad";
+            write_bytes(radp, rf.data(), rf.size());
+
+            auto ar = si::load_model_archive(radp.string());
+            SI_CHECK(ar.is_ok());
+            SI_CHECK((*ar)->config.expert_gating_sigmoid == true);
+            SI_CHECK(std::fabs((*ar)->config.expert_weights_scale - 2.5f) < 1e-4f);
+            SI_CHECK(std::fabs((*ar)->config.residual_multiplier - 0.22f) < 1e-4f);
+            SI_CHECK(std::fabs((*ar)->config.final_logit_softcapping - 30.0f) < 1e-4f);
+            SI_CHECK((*ar)->config.rope_neox == false);
+        }
+
+        // 36c. ONNX GatherBlockQuantized INT4 (type 22) with non-multiple K=20 (block_size=16, n_blocks=2)
+        {
+            auto pb_varint = [](std::vector<uint8_t>& b, uint64_t v) {
+                while (v >= 0x80u) { b.push_back(static_cast<uint8_t>((v & 0x7Fu) | 0x80u)); v >>= 7; }
+                b.push_back(static_cast<uint8_t>(v));
+            };
+            auto pb_bytes = [&](std::vector<uint8_t>& b, uint32_t field, const void* d, std::size_t n) {
+                pb_varint(b, (static_cast<uint64_t>(field) << 3) | 2u);
+                pb_varint(b, n);
+                b.insert(b.end(), static_cast<const uint8_t*>(d), static_cast<const uint8_t*>(d) + n);
+            };
+            auto pb_str = [&](std::vector<uint8_t>& b, uint32_t field, const std::string& s) {
+                pb_bytes(b, field, s.data(), s.size());
+            };
+            auto pb_u64 = [&](std::vector<uint8_t>& b, uint32_t field, uint64_t v) {
+                pb_varint(b, (static_cast<uint64_t>(field) << 3) | 0u);
+                pb_varint(b, v);
+            };
+            auto make_tp = [&](const std::string& nm, uint64_t dt, const std::vector<int64_t>& dims,
+                               const void* raw, std::size_t nb) {
+                std::vector<uint8_t> t;
+                for (int64_t d : dims) pb_u64(t, 1, static_cast<uint64_t>(d));
+                pb_u64(t, 2, dt);
+                pb_str(t, 8, nm);
+                pb_bytes(t, 9, raw, nb);
+                return t;
+            };
+            auto make_attr_i = [&](const std::string& nm, int64_t v) {
+                std::vector<uint8_t> a;
+                pb_str(a, 1, nm);
+                pb_u64(a, 3, static_cast<uint64_t>(v));
+                pb_u64(a, 20, 2u);
+                return a;
+            };
+            // INT4 (type 22) [2, 20] = 40 elements = 20 bytes packed, all signed -2 (0xEE), scales [2, 2] = {0.5, 1.0, 2.0, 4.0}
+            std::vector<uint8_t> i4_d(20u, 0xEEu);
+            std::vector<float> i4_s = {0.5f, 1.0f, 2.0f, 4.0f};
+            std::vector<uint8_t> node_gbq;
+            pb_str(node_gbq, 1, "emb_i4");
+            pb_str(node_gbq, 1, "input_ids");
+            pb_str(node_gbq, 1, "emb_s4");
+            pb_str(node_gbq, 2, "emb_out");
+            pb_str(node_gbq, 3, "/model/embed_tokens/GatherBlockQuantized");
+            pb_str(node_gbq, 4, "GatherBlockQuantized");
+            for (const auto& [ak, av] : std::vector<std::pair<std::string, int64_t>>{{"bits", 4}, {"block_size", 16}}) {
+                auto ab = make_attr_i(ak, av);
+                pb_bytes(node_gbq, 5, ab.data(), ab.size());
+            }
+            std::vector<uint8_t> graph;
+            pb_bytes(graph, 1, node_gbq.data(), node_gbq.size());
+            auto t1 = make_tp("emb_i4", 22, {2, 20}, i4_d.data(), i4_d.size());
+            auto t2 = make_tp("emb_s4", 1, {2, 2}, i4_s.data(), i4_s.size() * 4u);
+            for (const auto& t : {t1, t2}) pb_bytes(graph, 5, t.data(), t.size());
+            std::vector<uint8_t> model;
+            pb_u64(model, 1, 9u);
+            pb_bytes(model, 7, graph.data(), graph.size());
+            const fs::path oxp = tmp / "onnx_p8_gbq_i4.onnx";
+            write_bytes(oxp, model.data(), model.size());
+            auto ar = si::load_model_archive(oxp.string());
+            SI_CHECK(ar.is_ok());
+            const auto* ew = (*ar)->find_tensor("model.embed_tokens.weight");
+            SI_CHECK(ew != nullptr && ew->dtype == si::DType::F16 && ew->shape == std::vector<int64_t>({2, 20}));
+            std::vector<float> eout(40u);
+            SI_CHECK(si::dequantize_row(si::DType::F16, ew->data, eout.data(), 40u));
+            // row0 col0 (blk0): -2 * 0.5 = -1.0, row0 col19 (blk1): -2 * 1.0 = -2.0
+            // row1 col0 (blk0): -2 * 2.0 = -4.0, row1 col19 (blk1): -2 * 4.0 = -8.0
+            SI_CHECK(std::fabs(eout[0] - (-1.0f)) < 1e-2f && std::fabs(eout[19] - (-2.0f)) < 1e-2f);
+            SI_CHECK(std::fabs(eout[20] - (-4.0f)) < 1e-2f && std::fabs(eout[39] - (-8.0f)) < 1e-2f);
+        }
+
+        std::cout << "  [OK] Pass-8 audit (0-D scalar scales W8A8/3D-FP8/Quanto/BitNet, F8_E4M3FN alias, RAD metadata/RoPE, ONNX GatherBlockQuantized INT4 non-multiple K) verified\n";
+    }
+
     fs::remove_all(tmp);
     std::cout << "PASS test_model_formats\n";
     return 0;
