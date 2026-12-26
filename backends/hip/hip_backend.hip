@@ -2871,6 +2871,10 @@ public:
         if (bg_pinned_h2d_) (void)hipHostFree(bg_pinned_h2d_);
         if (bg_small_pinned_h2d_) (void)hipHostFree(bg_small_pinned_h2d_);
         if (bg_copy_ev_) (void)hipEventDestroy(bg_copy_ev_);
+        for (uint32_t i = 0; i < 4u; ++i) {
+            if (bg_ev_[i]) (void)hipEventDestroy(bg_ev_[i]);
+            if (bg_compute_ev_[i]) (void)hipEventDestroy(bg_compute_ev_[i]);
+        }
         splitk_done_.reset();
         if (bg_copy_stream_) (void)hipStreamDestroy(bg_copy_stream_);
         if (p2p_ev_) (void)hipEventDestroy(p2p_ev_);
@@ -3037,6 +3041,82 @@ public:
             return Status::ok();
         }
         return stream_->synchronize();
+    }
+
+    bool register_host_memory(void* ptr, std::size_t bytes) override {
+        if (!ptr || bytes == 0u) return false;
+        (void)hipSetDevice(dev_id_);
+        hipError_t e = hipHostRegister(ptr, bytes, hipHostRegisterMapped);
+        if (e == hipErrorHostMemoryAlreadyRegistered) return true;
+        if (e != hipSuccess) {
+            (void)hipGetLastError();
+            return false;
+        }
+        return true;
+    }
+
+    void unregister_host_memory(void* ptr) override {
+        if (!ptr) return;
+        (void)hipSetDevice(dev_id_);
+        (void)hipHostUnregister(ptr);
+        (void)hipGetLastError();
+    }
+
+    Status copy_to_device_bg_async(Buffer& dst, std::size_t dst_offset,
+                                   const void* src, std::size_t bytes,
+                                   uint32_t event_slot, bool src_is_pinned = false) override {
+        if (dst_offset + bytes > dst.size_bytes()) return Status::invalid_argument("hip copy_to_device_bg_async OOB");
+        if (bytes == 0u) return Status::ok();
+        if (!src_is_pinned || !bg_copy_stream_) {
+            return copy_to_device_bg(dst, dst_offset, src, bytes, src_is_pinned);
+        }
+        (void)hipSetDevice(dev_id_);
+        const uint32_t sidx = event_slot & 3u;
+        if (!bg_ev_[sidx]) {
+            (void)hipEventCreateWithFlags(&bg_ev_[sidx], hipEventDisableTiming);
+        }
+        auto* dst_base = static_cast<uint8_t*>(dst.native_handle()) + dst_offset;
+        hipError_t e = hipMemcpyAsync(dst_base, src, bytes, hipMemcpyHostToDevice, bg_copy_stream_);
+        if (e != hipSuccess) return Status::device_error(hip_err_str(e));
+        if (bg_ev_[sidx]) (void)hipEventRecord(bg_ev_[sidx], bg_copy_stream_);
+        return Status::ok();
+    }
+
+    Status wait_bg_copy_on_stream(Stream&, uint32_t event_slot) override {
+        const uint32_t sidx = event_slot & 3u;
+        if (!bg_ev_[sidx]) return Status::ok();
+        (void)hipSetDevice(dev_id_);
+        hipError_t e = hipStreamWaitEvent(stream_->handle(), bg_ev_[sidx], 0u);
+        return (e == hipSuccess) ? Status::ok() : Status::device_error(hip_err_str(e));
+    }
+
+    Status record_compute_event(Stream&, uint32_t event_slot) override {
+        const uint32_t sidx = event_slot & 3u;
+        (void)hipSetDevice(dev_id_);
+        if (!bg_compute_ev_[sidx]) {
+            if (hipEventCreateWithFlags(&bg_compute_ev_[sidx], hipEventDisableTiming) != hipSuccess) {
+                bg_compute_ev_[sidx] = nullptr;
+                return Status::ok();
+            }
+        }
+        hipError_t e = hipEventRecord(bg_compute_ev_[sidx], stream_->handle());
+        return (e == hipSuccess) ? Status::ok() : Status::device_error(hip_err_str(e));
+    }
+
+    Status wait_compute_event_on_bg(uint32_t event_slot) override {
+        const uint32_t sidx = event_slot & 3u;
+        if (!bg_compute_ev_[sidx] || !bg_copy_stream_) return Status::ok();
+        (void)hipSetDevice(dev_id_);
+        hipError_t e = hipStreamWaitEvent(bg_copy_stream_, bg_compute_ev_[sidx], 0u);
+        return (e == hipSuccess) ? Status::ok() : Status::device_error(hip_err_str(e));
+    }
+
+    Status wait_compute_event_host(uint32_t event_slot) override {
+        const uint32_t sidx = event_slot & 3u;
+        if (!bg_compute_ev_[sidx]) return stream_->synchronize();
+        (void)hipSetDevice(dev_id_);
+        hipError_t e = hipEventSynchronize(bg_compute_ev_[sidx]);
+        return (e == hipSuccess) ? Status::ok() : Status::device_error(hip_err_str(e));
     }
 
     Status copy_to_device_bg(Buffer& dst, std::size_t dst_offset,
@@ -5447,7 +5527,8 @@ public:
                                         g_rad >= RAD_GG_IQ2_XXS && g_rad <= RAD_GG_IQ2_S);
         const bool can_grouped =
             ((p.M >= 4u) || (p.M >= 2u && is_h2048_iq2_same) ||
-             ((p.M >= 2u || p.skip_neg_slots || p.split_mxfp4) && p.non_gated && p.up_dtype == DType::MXFP4 && rdna3_mxfp4_f16)) &&
+             ((p.M >= 2u || p.accumulate_out) && is_nvfp4_gated) ||
+             ((p.M >= 2u || p.skip_neg_slots || p.split_mxfp4 || p.accumulate_out) && p.non_gated && p.up_dtype == DType::MXFP4 && rdna3_mxfp4_f16)) &&
             (p.num_experts <= 512u) &&
             ((p.H & 31u) == 0u) && ((p.FF & 31u) == 0u) &&
             (x_q8_ptr != nullptr || (p.non_gated && p.up_dtype == DType::MXFP4 && rdna3_mxfp4_f16) || is_nvfp4_gated || is_iq2_wmma_rdna3) &&
@@ -5460,7 +5541,7 @@ public:
             (is_nvfp4_gated || (si::gpu::moe_dtype_supports_grouped(p.down_dtype) && p.down_dtype != DType::NVFP4));
 
         const bool fuse_topk_group =
-            (!p.preselected_topk && can_grouped && p.M <= 8u && p.num_experts <= 512u && p.top_k <= 16u);
+            (!p.preselected_topk && !p.accumulate_out && can_grouped && p.M <= 8u && p.num_experts <= 512u && p.top_k <= 16u);
 
         const int32_t* top_ids = nullptr;
         const float* top_w = nullptr;
@@ -5924,7 +6005,7 @@ public:
                 if (!st) return st;
             }
 
-            if (!fuse_topk_group) {
+            if (!fuse_topk_group && !p.accumulate_out) {
                 (void)hipMemsetAsync(out.native_handle(), 0,
                                      static_cast<std::size_t>(p.M) * p.H * sizeof(float),
                                      stream_->handle());
@@ -6985,6 +7066,8 @@ private:
     uint32_t large_h2d_slot_ = 0u;
     hipStream_t bg_copy_stream_ = nullptr;
     hipEvent_t bg_copy_ev_ = nullptr;
+    hipEvent_t bg_ev_[4]{};
+    hipEvent_t bg_compute_ev_[4]{};
     static constexpr std::size_t kBgSmallBytes = 256u;
     static constexpr uint32_t kBgSmallSlots = 64u;
     void* bg_pinned_h2d_ = nullptr;

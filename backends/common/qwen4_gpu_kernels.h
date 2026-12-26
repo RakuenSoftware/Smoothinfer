@@ -6684,7 +6684,9 @@ k_moe_grouped_gate_up_act_nvfp4(const float* __restrict__ X,
                                 const int32_t* __restrict__ ActiveExps = nullptr,
                                 const uint8_t* __restrict__ HostGateExps = nullptr,
                                 const uint8_t* __restrict__ HostUpExps = nullptr) {
-    const uint32_t e = ActiveExps ? static_cast<uint32_t>(ActiveExps[blockIdx.y]) : blockIdx.y;
+    const int32_t raw_e = ActiveExps ? ActiveExps[blockIdx.y] : static_cast<int32_t>(blockIdx.y);
+    if (raw_e < 0) return;
+    const uint32_t e = static_cast<uint32_t>(raw_e);
     const uint32_t beg = ExpOff[e];
     const uint32_t end = ExpOff[e + 1u];
     if (beg >= end) return;
@@ -6786,7 +6788,9 @@ k_moe_grouped_down_scatter_nvfp4(const float* __restrict__ Act,
                                  const int32_t* __restrict__ SlotMap = nullptr,
                                  const int32_t* __restrict__ ActiveExps = nullptr,
                                  const uint8_t* __restrict__ HostDownExps = nullptr) {
-    const uint32_t e = ActiveExps ? static_cast<uint32_t>(ActiveExps[blockIdx.y]) : blockIdx.y;
+    const int32_t raw_e = ActiveExps ? ActiveExps[blockIdx.y] : static_cast<int32_t>(blockIdx.y);
+    if (raw_e < 0) return;
+    const uint32_t e = static_cast<uint32_t>(raw_e);
     const uint32_t beg = ExpOff[e];
     const uint32_t end = ExpOff[e + 1u];
     if (beg >= end) return;
@@ -7117,7 +7121,9 @@ k_moe_grouped_gate_up_act_nvfp4_fdot2_rdna3(const uint4* __restrict__ X_f16,
                                             const uint8_t* __restrict__ HostUpExps = nullptr) {
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN__)
     using v2hf = __fp16 __attribute__((ext_vector_type(2)));
-    const uint32_t e = ActiveExps ? static_cast<uint32_t>(ActiveExps[blockIdx.y]) : blockIdx.y;
+    const int32_t raw_e = ActiveExps ? ActiveExps[blockIdx.y] : static_cast<int32_t>(blockIdx.y);
+    if (raw_e < 0) return;
+    const uint32_t e = static_cast<uint32_t>(raw_e);
     const uint32_t beg = ExpOff[e];
     const uint32_t end = ExpOff[e + 1u];
     if (beg >= end) return;
@@ -7240,7 +7246,9 @@ k_moe_grouped_down_scatter_nvfp4_fdot2_rdna3(const uint4* __restrict__ ActHalf,
                                              const uint8_t* __restrict__ HostDownExps = nullptr) {
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN__)
     using v2hf = __fp16 __attribute__((ext_vector_type(2)));
-    const uint32_t e = ActiveExps ? static_cast<uint32_t>(ActiveExps[blockIdx.y]) : blockIdx.y;
+    const int32_t raw_e = ActiveExps ? ActiveExps[blockIdx.y] : static_cast<int32_t>(blockIdx.y);
+    if (raw_e < 0) return;
+    const uint32_t e = static_cast<uint32_t>(raw_e);
     const uint32_t beg = ExpOff[e];
     const uint32_t end = ExpOff[e + 1u];
     if (beg >= end) return;
@@ -7342,7 +7350,9 @@ k_moe_grouped_gate_up_act_nvfp4_wmma_rdna3(const uint4* __restrict__ X_f16,
     using v2hf  = __fp16 __attribute__((ext_vector_type(2)));
     using v8f   = float  __attribute__((ext_vector_type(8)));
 
-    const uint32_t e = ActiveExps ? static_cast<uint32_t>(ActiveExps[blockIdx.y]) : blockIdx.y;
+    const int32_t raw_e = ActiveExps ? ActiveExps[blockIdx.y] : static_cast<int32_t>(blockIdx.y);
+    if (raw_e < 0) return;
+    const uint32_t e = static_cast<uint32_t>(raw_e);
     const uint32_t beg = ExpOff[e];
     const uint32_t end = ExpOff[e + 1u];
     if (beg >= end) return;
@@ -7532,7 +7542,9 @@ k_moe_grouped_down_scatter_nvfp4_wmma_rdna3(const uint4* __restrict__ ActHalf,
     using v2hf  = __fp16 __attribute__((ext_vector_type(2)));
     using v8f   = float  __attribute__((ext_vector_type(8)));
 
-    const uint32_t e = ActiveExps ? static_cast<uint32_t>(ActiveExps[blockIdx.y]) : blockIdx.y;
+    const int32_t raw_e = ActiveExps ? ActiveExps[blockIdx.y] : static_cast<int32_t>(blockIdx.y);
+    if (raw_e < 0) return;
+    const uint32_t e = static_cast<uint32_t>(raw_e);
     const uint32_t beg = ExpOff[e];
     const uint32_t end = ExpOff[e + 1u];
     if (beg >= end) return;
