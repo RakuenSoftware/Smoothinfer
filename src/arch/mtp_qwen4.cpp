@@ -2035,10 +2035,11 @@ StatusOr<std::vector<int32_t>> TransformerModel::generate_suffix_spec(
         } else {
             if (!(st = dev.op_rmsnorm(s, *vtr_or->second, *output_norm_.buf, *qwen4_mtp_.verify_norm,
                                       {.rows = M, .cols = H, .eps = cfg_.rms_norm_eps,
-                                       .add_one = cfg_.rms_norm_add_one}))) return st;
+                                       .add_one = cfg_.final_norm_add_one}))) return st;
         }
         if (!(st = dev.op_gemm(s, *qwen4_mtp_.verify_norm, *lm_head_.buf, *qwen4_mtp_.verify_logits,
-                               {.M = M, .N = cfg_.vocab_size, .K = H, .trans_b = true, .b_dtype = lm_head_.dtype}))) return st;
+                               {.M = M, .N = cfg_.vocab_size, .K = H, .trans_b = true,
+                                .alpha = lm_head_.tensor_scale * cfg_.output_multiplier, .b_dtype = lm_head_.dtype}))) return st;
         if (dev.op_argmax_batch_launch(s, *qwen4_mtp_.verify_logits, M, cfg_.vocab_size).is_ok()) {
             if (!(st = dev.read_argmax_results(s, target_toks.data(), M))) return st;
         } else {

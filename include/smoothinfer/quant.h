@@ -118,6 +118,23 @@ bool vec_dot_q8_1_quant_x4_vnni(DType b_dt, const BlockQ8_1* a_q8,
                                 const void* row2, const void* row3,
                                 uint32_t k, float out[4]) noexcept;
 
+// Runtime-dispatched SIMD (AVX-512 VNNI -> AVX2+FMA+F16C) Q8_1 x quant dot products (Q8_0/Q4_0/Q4_K/Q6_K).
+bool vec_dot_q8_1_quant_simd(DType b_dt, const BlockQ8_1* a_q8, const void* b_row, uint32_t k, float& out) noexcept;
+bool vec_dot_q8_1_quant_x4_simd(DType b_dt, const BlockQ8_1* a_q8,
+                                const void* row0, const void* row1,
+                                const void* row2, const void* row3,
+                                uint32_t k, float out[4]) noexcept;
+
+// Runtime-dispatched 4-row SIMD F32 x quant dot products (MXFP8, NVFP4_SPLIT, NVFP4, BF16, F16).
+bool vec_dot_quant_f32_x4(DType b_dt, const float* a,
+                          const void* row0, const void* row1,
+                          const void* row2, const void* row3,
+                          uint32_t k, float out[4]) noexcept;
+
+// Dequantizes sub-range [k0, k0 + kc) of a full row of length full_k (handles split-layout MXFP8/NVFP4_SPLIT cleanly).
+bool dequantize_row_slice(DType dt, const void* full_row, uint32_t full_k,
+                          uint32_t k0, float* dst, uint32_t kc) noexcept;
+
 // High-bandwidth Q8_1 activation x GGML MXFP4 weight dot product (AVX-512 VNNI / AVX-VNNI / AVX2 / scalar).
 float vec_dot_mxfp4_q8_1(const BlockQ8_1* a_q8, const void* b_row, uint32_t k) noexcept;
 

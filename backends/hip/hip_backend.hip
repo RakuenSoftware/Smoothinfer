@@ -3,6 +3,8 @@
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
+#include <atomic>
+#include <mutex>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -2885,15 +2887,16 @@ public:
                              bool src_is_pinned = false) override {
         if (dst_offset + bytes > dst.size_bytes()) return Status::invalid_argument("hip copy_to_device_bg OOB");
         if (bytes == 0) return Status::ok();
-        if (!bg_copy_stream_ || (!src_is_pinned && bytes > kLargePinnedH2DBytes)) {
+        if (!bg_copy_stream_) {
             return copy_to_device_async(*stream_, dst, dst_offset, src, bytes);
         }
+        std::lock_guard<std::mutex> lk(bg_copy_mu_);
         (void)hipSetDevice(dev_id_);
         if (src_is_pinned) {
             auto* dptr = static_cast<uint8_t*>(dst.native_handle()) + dst_offset;
             hipError_t e = hipMemcpyAsync(dptr, src, bytes, hipMemcpyHostToDevice, bg_copy_stream_);
             if (e != hipSuccess) return Status::device_error(hip_err_str(e));
-            bg_copy_pending_ = true;
+            bg_copy_pending_.store(true, std::memory_order_release);
             return Status::ok();
         }
         // Dedicated 64-slot x 256B ring for small metadata updates (e.g. 4B zc_moe_slot_map) so they never wrap the 2MB weight ring!
@@ -2910,14 +2913,14 @@ public:
                 auto* dptr = static_cast<uint8_t*>(dst.native_handle()) + dst_offset;
                 hipError_t se = hipMemcpyAsync(dptr, sptr, bytes, hipMemcpyHostToDevice, bg_copy_stream_);
                 if (se != hipSuccess) return Status::device_error(hip_err_str(se));
-                bg_copy_pending_ = true;
+                bg_copy_pending_.store(true, std::memory_order_release);
                 return Status::ok();
             }
         }
         if (!bg_pinned_h2d_) {
             if (hipHostMalloc(&bg_pinned_h2d_, static_cast<std::size_t>(kH2DRingSlots) * kLargePinnedH2DBytes) != hipSuccess) {
                 bg_pinned_h2d_ = nullptr;
-                return copy_to_device_async(*stream_, dst, dst_offset, src, bytes);
+                return Status::device_error("hip copy_to_device_bg failed to allocate pinned ring");
             }
             for (uint32_t i = 0; i < kH2DRingSlots; ++i) {
                 if (hipEventCreateWithFlags(&bg_h2d_ev_[i], hipEventDisableTiming) != hipSuccess) {
@@ -2926,29 +2929,48 @@ public:
                 bg_h2d_in_flight_[i] = false;
             }
         }
-        const uint32_t slot = bg_h2d_slot_++ & (kH2DRingSlots - 1u);
-        if (bg_h2d_in_flight_[slot] && bg_h2d_ev_[slot]) {
-            (void)hipEventSynchronize(bg_h2d_ev_[slot]);
+        // Chunk arbitrary sizes through the 2 MiB pinned ring on bg_copy_stream_ so we NEVER touch
+        // the compute stream from a background thread or feed pageable memory to ROCm SDMA0!
+        const auto* src_base = static_cast<const uint8_t*>(src);
+        auto* dst_base = static_cast<uint8_t*>(dst.native_handle()) + dst_offset;
+        std::size_t off = 0u;
+        while (off < bytes) {
+            const std::size_t chunk = std::min(kLargePinnedH2DBytes, bytes - off);
+            const uint32_t slot = bg_h2d_slot_++ & (kH2DRingSlots - 1u);
+            if (bg_h2d_in_flight_[slot] && bg_h2d_ev_[slot]) {
+                (void)hipEventSynchronize(bg_h2d_ev_[slot]);
+            }
+            auto* slot_ptr = static_cast<uint8_t*>(bg_pinned_h2d_) + static_cast<std::size_t>(slot) * kLargePinnedH2DBytes;
+            std::memcpy(slot_ptr, src_base + off, chunk);
+            hipError_t e = hipMemcpyAsync(dst_base + off, slot_ptr, chunk, hipMemcpyHostToDevice, bg_copy_stream_);
+            if (e != hipSuccess) return Status::device_error(hip_err_str(e));
+            if (bg_h2d_ev_[slot]) {
+                (void)hipEventRecord(bg_h2d_ev_[slot], bg_copy_stream_);
+                bg_h2d_in_flight_[slot] = true;
+            }
+            off += chunk;
         }
-        auto* slot_ptr = static_cast<uint8_t*>(bg_pinned_h2d_) + static_cast<std::size_t>(slot) * kLargePinnedH2DBytes;
-        std::memcpy(slot_ptr, src, bytes);
-        auto* dst_ptr = static_cast<uint8_t*>(dst.native_handle()) + dst_offset;
-        hipError_t e = hipMemcpyAsync(dst_ptr, slot_ptr, bytes, hipMemcpyHostToDevice, bg_copy_stream_);
-        if (e != hipSuccess) return Status::device_error(hip_err_str(e));
-        if (bg_h2d_ev_[slot]) {
-            (void)hipEventRecord(bg_h2d_ev_[slot], bg_copy_stream_);
-            bg_h2d_in_flight_[slot] = true;
-        }
-        bg_copy_pending_ = true;
+        bg_copy_pending_.store(true, std::memory_order_release);
         return Status::ok();
     }
 
+    Status wait_bg_copies_host() override {
+        if (!bg_copy_stream_) return Status::ok();
+        std::lock_guard<std::mutex> lk(bg_copy_mu_);
+        (void)hipSetDevice(dev_id_);
+        hipError_t e = hipStreamSynchronize(bg_copy_stream_);
+        bg_copy_pending_.store(false, std::memory_order_release);
+        return e == hipSuccess ? Status::ok() : Status::device_error(hip_err_str(e));
+    }
+
     Status sync_bg_copies_on_default() override {
-        if (!bg_copy_pending_ || !bg_copy_stream_ || !bg_copy_ev_) return Status::ok();
+        if (!bg_copy_pending_.load(std::memory_order_acquire) || !bg_copy_stream_ || !bg_copy_ev_) return Status::ok();
+        std::lock_guard<std::mutex> lk(bg_copy_mu_);
+        if (!bg_copy_pending_.load(std::memory_order_relaxed)) return Status::ok();
         (void)hipSetDevice(dev_id_);
         (void)hipEventRecord(bg_copy_ev_, bg_copy_stream_);
         (void)hipStreamWaitEvent(stream_->handle(), bg_copy_ev_, 0u);
-        bg_copy_pending_ = false;
+        bg_copy_pending_.store(false, std::memory_order_release);
         return Status::ok();
     }
 
@@ -6465,7 +6487,8 @@ private:
     hipEvent_t bg_h2d_ev_[kH2DRingSlots]{};
     bool bg_h2d_in_flight_[kH2DRingSlots]{};
     uint32_t bg_h2d_slot_ = 0u;
-    bool bg_copy_pending_ = false;
+    std::mutex bg_copy_mu_;
+    std::atomic<bool> bg_copy_pending_{false};
     void* pinned_d2h_ = nullptr;
     static constexpr uint32_t kP2pSlotStrideU32 = 2u * 1024u * 1024u;
     hipEvent_t p2p_ev_ = nullptr;

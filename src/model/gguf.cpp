@@ -691,6 +691,23 @@ StatusOr<std::unique_ptr<ModelArchive>> load_gguf(const std::string& path) {
         if (cfg.has_qk_norm || cfg.has_attn_output_gate) break;
     }
     cfg.tie_word_embeddings = (archive->find_tensor("output.weight") == nullptr);
+    {
+        uint64_t total_b = 0, total_el = 0, layer_b = 0;
+        for (const auto& [tn, wt] : archive->tensors) {
+            if (tn == "per_layer_token_embd.weight") continue;
+            uint64_t el = 1;
+            for (int64_t d : wt.shape) el *= static_cast<uint64_t>(std::max<int64_t>(1, d));
+            total_b += wt.nbytes;
+            total_el += el;
+            if (tn.rfind("blk.", 0) == 0) layer_b += wt.nbytes;
+        }
+        if (total_el > 0 && total_b > 0) {
+            cfg.weight_bytes_per_param = static_cast<float>(static_cast<double>(total_b) / static_cast<double>(total_el));
+        }
+        cfg.total_layer_bytes = layer_b;
+        if (const auto* lm = archive->find_tensor("output.weight")) cfg.lm_head_bytes = lm->nbytes;
+        else if (const auto* em = archive->find_tensor("token_embd.weight")) cfg.lm_head_bytes = em->nbytes;
+    }
 
     // GGUF RoPE pairing convention: Llama/Mistral/DeepSeek use interleaved pairs (neox=false);
     // Qwen2/Qwen3/Gemma/Phi3/GPT-NeoX/StableLM/StarCoder2 use split-half pairs (neox=true).

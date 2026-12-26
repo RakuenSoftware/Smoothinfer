@@ -138,8 +138,14 @@ void ThreadPool::parallel_for_capped(std::size_t count, uint32_t max_threads,
         fn(begin, end);
     }
 
-    // Event-driven join with Dekker seq_cst guard to skip remaining_.notify_one() when spinning.
+    // Event-driven join with optional short active-spin + Dekker seq_cst guard.
     uint32_t rem = remaining_.load(std::memory_order_acquire);
+    if (rem != 0u && active_spin_.load(std::memory_order_relaxed)) {
+        for (uint32_t sp = 0u; sp < 65536u && rem != 0u; ++sp) {
+            thread_pool_pause();
+            rem = remaining_.load(std::memory_order_acquire);
+        }
+    }
     if (rem != 0u) {
         caller_waiting_.store(true, std::memory_order_seq_cst);
         rem = remaining_.load(std::memory_order_seq_cst);

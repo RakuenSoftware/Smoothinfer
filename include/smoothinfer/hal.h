@@ -384,6 +384,7 @@ public:
     }
 
     virtual Status sync_bg_copies_on_default() { return Status::ok(); }
+    virtual Status wait_bg_copies_host() { return Status::ok(); }
     virtual Status copy_from_device(void* dst, const Buffer& src, std::size_t src_offset,
                                     std::size_t bytes) = 0;
     // Optional asynchronous D2H copy into pinned host memory on `stream` (caller synchronizes stream).
@@ -555,6 +556,8 @@ public:
     }
 
     virtual Stream& default_stream() noexcept = 0;
+    // Optional opt-in bounded active-spin hint for CPU devices during active hybrid GPU+CPU decode steps.
+    virtual void set_active_spin(bool on) noexcept { (void)on; }
     virtual Status synchronize() = 0;
 
     // Fast on-device zero-fill (overridden with cudaMemsetAsync / hipMemsetAsync on GPUs to avoid PCIe transfers).

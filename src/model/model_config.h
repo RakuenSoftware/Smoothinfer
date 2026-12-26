@@ -55,7 +55,9 @@ struct ModelConfig {
     uint32_t sliding_window_pattern = 0;   // 0 = all layers use sliding_window; N>0 = every Nth layer is global
     float attn_logit_softcapping = 0.0f;   // Gemma attention logit softcap
     float final_logit_softcapping = 0.0f;  // Gemma / Muse Glimmer final LM head logit softcap
-    float weight_bytes_per_param = 0.0f;   // Optional exact compressed B/param hint for VRAM planner (NVFP4=0.5625)
+    float weight_bytes_per_param = 0.0f;
+    uint64_t total_layer_bytes = 0;   // Exact sum of transformer layer weight bytes (excluding embed/lm_head/PLE)
+    uint64_t lm_head_bytes = 0;       // Exact output/lm_head weight bytes (or tied token_embd bytes)   // Optional exact compressed B/param hint for VRAM planner (NVFP4=0.5625)
     std::vector<float> layer_rope_theta;   // Optional per-layer RoPE theta (0 = NoPE full-attn in Muse Glimmer)
     std::vector<uint8_t> layer_is_full_attn; // Optional per-layer full-attention mask from layer_types
     std::vector<uint32_t> layer_head_dim;  // Optional per-layer head_dim (Gemma 4: 256 sliding / 512 global)

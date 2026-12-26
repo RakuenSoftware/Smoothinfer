@@ -2820,7 +2820,7 @@ void TransformerModel::gpu_promo_worker_loop() {
                     auto& m = gc.slots[cand];
                     if (!m.valid) { best_cand = static_cast<int32_t>(cand); min_vheat = 0u; break; }
                     const uint32_t vh = gc.hit_counts[static_cast<std::size_t>(m.layer) * gc.num_experts + m.eid];
-                    if (vh > 0u) {
+                    if (m.last_used_epoch > 0u) {
                         if (m.layer == item.layer) continue;
                         if (m.last_used_epoch + 8u >= cur_epoch) continue;
                     }
@@ -2884,6 +2884,10 @@ void TransformerModel::gpu_promo_worker_loop() {
         }
         if (rlock.owns_lock()) rlock.unlock();
 
+        if (ok) {
+            // Wait on the background DMA stream BEFORE publishing slot_map so the compute stream never reads half-written weights!
+            ok = gc.dev->wait_bg_copies_host().is_ok();
+        }
         if (ok) {
             std::unique_lock<std::shared_mutex> wlock(gc.mu);
             gc.slots[uv] = {item.layer, item.eid, 2u, true, cur_epoch};
@@ -3002,8 +3006,10 @@ Status TransformerModel::run_hybrid_moe(Device& fdev, Stream& fs, DeviceScratch&
             if (cnt > 0 && static_cast<std::size_t>(cnt) > hw) hw = static_cast<std::size_t>(cnt);
         }
 #endif
-        // On 20-28 thread hybrid Intel CPUs (i7-14700K = 8 P + 12 E = 20 physical cores), 20 threads hits peak DDR5!
-        // On 8-16 vCPU containers/hosts, leave 2 vCPUs for main thread + async GPU promo/driver to prevent quota thrash!
+        const std::size_t phys = ThreadPool::physical_core_count();
+        // Saturate multi-channel DDR4/DDR5 across all physical cores (up to 32 on 32C Threadripper 3970X,
+        // 20 on i7-14700K), while leaving 2 vCPUs headroom on small 8-16 vCPU hosts.
+        if (phys >= 20u) return std::min<std::size_t>(phys, 32u);
         if (hw >= 24u) return 20u;
         if (hw >= 10u && hw <= 14u) return 8u;
         if (hw >= 8u && hw <= 16u) return hw - 2u;
@@ -3775,7 +3781,7 @@ Status TransformerModel::run_hybrid_moe(Device& fdev, Stream& fs, DeviceScratch&
     }
 
     if (n_host > 0u && !host_ran_on_gpu && !mxfp4_fast_path) {
-        // Generic SIMD path for ALL gated & non-gated MoE dtypes (Q4_K, Q6_K, Q8_0, IQ4_XS, IQ3_XXS, F16, BF16, F32, ...)!
+        // High-bandwidth 4-row blocked SIMD path for ALL gated & non-gated MoE dtypes (Q8_0, Q4_K, Q6_K, Q4_0, NVFP4, MXFP8, BF16, F16)!
         const DType gt_dt = lw.host_moe_gate_exps.dtype;
         const DType up_dt = lw.host_moe_up_exps.dtype;
         const DType dn_dt = lw.host_moe_down_exps.dtype;
@@ -3785,47 +3791,163 @@ Status TransformerModel::run_hybrid_moe(Device& fdev, Stream& fs, DeviceScratch&
         const bool use_gelu = cfg_.use_gelu;
         const HostDispatchItem* h_ptr = host_items.data();
 
+        auto is_q8_dt = [](DType dt) noexcept {
+            return dt == DType::Q8_0 || dt == DType::Q4_0 || dt == DType::Q4_K || dt == DType::Q6_K;
+        };
+        auto is_f32x4_dt = [](DType dt) noexcept {
+            return dt == DType::MXFP8 || dt == DType::NVFP4_SPLIT || dt == DType::NVFP4 ||
+                   dt == DType::BF16 || dt == DType::F16;
+        };
+        const bool s1_q8 = is_q8_dt(up_dt) && (!is_gated || is_q8_dt(gt_dt)) &&
+                           (lat_dim % dtype_block_elements(up_dt) == 0u) &&
+                           (!is_gated || (lat_dim % dtype_block_elements(gt_dt) == 0u)) &&
+                           ((lat_dim & 31u) == 0u) && ((ff_dim & 3u) == 0u);
+        const bool s2_q8 = is_q8_dt(dn_dt) && (ff_dim % dtype_block_elements(dn_dt) == 0u) &&
+                           ((ff_dim & 31u) == 0u) && ((lat_dim & 3u) == 0u);
+        const bool s1_f32x4 = !s1_q8 && is_f32x4_dt(up_dt) && (!is_gated || is_f32x4_dt(gt_dt)) && ((ff_dim & 3u) == 0u);
+        const bool s2_f32x4 = !s2_q8 && is_f32x4_dt(dn_dt) && ((lat_dim & 3u) == 0u);
+
+        struct SpinGuard {
+            ThreadPool& p;
+            bool on;
+            SpinGuard(ThreadPool& tp, bool enable) : p(tp), on(enable) { if (on) p.set_active_spin(true); }
+            ~SpinGuard() { if (on) p.set_active_spin(false); }
+        } moe_spin(moe_pool, host_is_full_ram);
+
+        if (s1_q8) {
+            lat_q8.resize(static_cast<std::size_t>(seq_q) * nb_lat);
+            for (uint32_t t = 0; t < seq_q; ++t) {
+                quantize_row_q8_1(latent_host + static_cast<std::size_t>(t) * lat_dim,
+                                  lat_q8.data() + static_cast<std::size_t>(t) * nb_lat, lat_dim);
+            }
+        }
+        const BlockQ8_1* lat_q8_ptr = lat_q8.data();
+
         static thread_local std::vector<float> act_f32;
         act_f32.resize(static_cast<std::size_t>(n_host) * ff_dim);
         float* act_ptr = act_f32.data();
+        BlockQ8_1* act_q8_ptr = nullptr;
+        if (s2_q8) {
+            act_q8.resize(static_cast<std::size_t>(n_host) * nb_ff);
+            act_q8_ptr = act_q8.data();
+        }
 
-        // Stage 1: gate + up + activation across all (host_item, ff_row) in one parallel_for
-        moe_pool.parallel_for(static_cast<std::size_t>(n_host) * ff_dim, [&](std::size_t b, std::size_t e) {
-            for (std::size_t idx = b; idx < e; ++idx) {
-                const uint32_t k = static_cast<uint32_t>(idx / ff_dim);
-                const uint32_t r = static_cast<uint32_t>(idx % ff_dim);
-                const auto& hi = h_ptr[k];
-                const float* xin = latent_host + static_cast<std::size_t>(hi.tok) * lat_dim;
-                const float u = vec_dot_quant_f32(up_dt, xin, hi.up_ptr + static_cast<std::size_t>(r) * up_rb, lat_dim);
-                if (is_gated) {
-                    const float g = vec_dot_quant_f32(gt_dt, xin, hi.gate_ptr + static_cast<std::size_t>(r) * gt_rb, lat_dim);
-                    float act_v;
-                    if (use_gelu) {
-                        constexpr float kSqrt2OverPi = 0.7978845608028654f;
-                        act_v = 0.5f * g * (1.0f + std::tanh(kSqrt2OverPi * (g + 0.044715f * g * g * g))) * u;
-                    } else {
-                        act_v = (g / (1.0f + std::exp(-g))) * u;
-                    }
-                    act_ptr[idx] = act_v;
-                } else {
-                    act_ptr[idx] = apply_act(u);
-                }
-            }
-        });
-
-        // Stage 2: weighted down projection across disjoint output rows (zero atomics!)
-        std::memset(host_out_ptr, 0, exp_bytes_tok);
-        moe_pool.parallel_for(lat_dim, [&](std::size_t br, std::size_t er) {
-            for (std::size_t r = br; r < er; ++r) {
-                for (uint32_t k = 0; k < n_host; ++k) {
+        // Stage 1: 4-row blocked gate + up + activation (fused Q8_1 quantization when s2_q8!)
+        if (s1_q8 || s1_f32x4) {
+            const uint32_t ff_grp = ff_dim >> 2u;
+            moe_pool.parallel_for(static_cast<std::size_t>(n_host) * ff_grp, [&](std::size_t b, std::size_t e) {
+                for (std::size_t gi = b; gi < e; ++gi) {
+                    const uint32_t k = static_cast<uint32_t>(gi / ff_grp);
+                    const uint32_t r = static_cast<uint32_t>(gi % ff_grp) << 2u;
                     const auto& hi = h_ptr[k];
-                    const float dot = vec_dot_quant_f32(dn_dt, act_ptr + static_cast<std::size_t>(k) * ff_dim,
-                                                        hi.dn_ptr + r * dn_rb, ff_dim);
-                    host_out_ptr[static_cast<std::size_t>(hi.tok) * lat_dim + r] += hi.w * dot;
+                    const uint8_t* u0 = hi.up_ptr + static_cast<std::size_t>(r) * up_rb;
+                    float uv[4], gv[4];
+                    if (s1_q8) {
+                        const BlockQ8_1* xq = lat_q8_ptr + static_cast<std::size_t>(hi.tok) * nb_lat;
+                        (void)vec_dot_q8_1_quant_x4_simd(up_dt, xq, u0, u0 + up_rb, u0 + 2 * up_rb, u0 + 3 * up_rb, lat_dim, uv);
+                        if (is_gated) {
+                            const uint8_t* g0 = hi.gate_ptr + static_cast<std::size_t>(r) * gt_rb;
+                            (void)vec_dot_q8_1_quant_x4_simd(gt_dt, xq, g0, g0 + gt_rb, g0 + 2 * gt_rb, g0 + 3 * gt_rb, lat_dim, gv);
+                        }
+                    } else {
+                        const float* xin = latent_host + static_cast<std::size_t>(hi.tok) * lat_dim;
+                        (void)vec_dot_quant_f32_x4(up_dt, xin, u0, u0 + up_rb, u0 + 2 * up_rb, u0 + 3 * up_rb, lat_dim, uv);
+                        if (is_gated) {
+                            const uint8_t* g0 = hi.gate_ptr + static_cast<std::size_t>(r) * gt_rb;
+                            (void)vec_dot_quant_f32_x4(gt_dt, xin, g0, g0 + gt_rb, g0 + 2 * gt_rb, g0 + 3 * gt_rb, lat_dim, gv);
+                        }
+                    }
+                    float* dst = act_ptr + static_cast<std::size_t>(k) * ff_dim + r;
+                    if (is_gated) {
+                        for (int j = 0; j < 4; ++j) {
+                            const float g = gv[j];
+                            const float a_v = use_gelu
+                                ? (0.5f * g * (1.0f + std::tanh(0.7978845608028654f * (g + 0.044715f * g * g * g))))
+                                : (g / (1.0f + std::exp(-g)));
+                            dst[j] = a_v * uv[j];
+                        }
+                    } else {
+                        for (int j = 0; j < 4; ++j) dst[j] = apply_act(uv[j]);
+                    }
                 }
+            });
+        } else {
+            moe_pool.parallel_for(static_cast<std::size_t>(n_host) * ff_dim, [&](std::size_t b, std::size_t e) {
+                for (std::size_t idx = b; idx < e; ++idx) {
+                    const uint32_t k = static_cast<uint32_t>(idx / ff_dim);
+                    const uint32_t r = static_cast<uint32_t>(idx % ff_dim);
+                    const auto& hi = h_ptr[k];
+                    const float* xin = latent_host + static_cast<std::size_t>(hi.tok) * lat_dim;
+                    const float u = vec_dot_quant_f32(up_dt, xin, hi.up_ptr + static_cast<std::size_t>(r) * up_rb, lat_dim);
+                    if (is_gated) {
+                        const float g = vec_dot_quant_f32(gt_dt, xin, hi.gate_ptr + static_cast<std::size_t>(r) * gt_rb, lat_dim);
+                        float act_v;
+                        if (use_gelu) {
+                            constexpr float kSqrt2OverPi = 0.7978845608028654f;
+                            act_v = 0.5f * g * (1.0f + std::tanh(kSqrt2OverPi * (g + 0.044715f * g * g * g))) * u;
+                        } else {
+                            act_v = (g / (1.0f + std::exp(-g))) * u;
+                        }
+                        act_ptr[idx] = act_v;
+                    } else {
+                        act_ptr[idx] = apply_act(u);
+                    }
+                }
+            });
+        }
+
+        if (s2_q8) {
+            for (uint32_t k = 0; k < n_host; ++k) {
+                quantize_row_q8_1(act_ptr + static_cast<std::size_t>(k) * ff_dim,
+                                  act_q8_ptr + static_cast<std::size_t>(k) * nb_ff, ff_dim);
             }
-        });
+        }
+
+        // Stage 2: 4-row blocked weighted down projection across disjoint output rows (zero atomics!)
+        std::memset(host_out_ptr, 0, exp_bytes_tok);
+        if (s2_q8 || s2_f32x4) {
+            const uint32_t lat_grp = lat_dim >> 2u;
+            moe_pool.parallel_for(lat_grp, [&](std::size_t bg, std::size_t eg) {
+                for (std::size_t g = bg; g < eg; ++g) {
+                    const std::size_t r = g << 2u;
+                    for (uint32_t k = 0; k < n_host; ++k) {
+                        const auto& hi = h_ptr[k];
+                        const uint8_t* d0 = hi.dn_ptr + r * dn_rb;
+                        float dv[4];
+                        if (s2_q8) {
+                            (void)vec_dot_q8_1_quant_x4_simd(dn_dt, act_q8_ptr + static_cast<std::size_t>(k) * nb_ff,
+                                                             d0, d0 + dn_rb, d0 + 2 * dn_rb, d0 + 3 * dn_rb, ff_dim, dv);
+                        } else {
+                            (void)vec_dot_quant_f32_x4(dn_dt, act_ptr + static_cast<std::size_t>(k) * ff_dim,
+                                                       d0, d0 + dn_rb, d0 + 2 * dn_rb, d0 + 3 * dn_rb, ff_dim, dv);
+                        }
+                        float* dst = host_out_ptr + static_cast<std::size_t>(hi.tok) * lat_dim + r;
+                        dst[0] += hi.w * dv[0];
+                        dst[1] += hi.w * dv[1];
+                        dst[2] += hi.w * dv[2];
+                        dst[3] += hi.w * dv[3];
+                    }
+                }
+            });
+        } else {
+            moe_pool.parallel_for(lat_dim, [&](std::size_t br, std::size_t er) {
+                for (std::size_t r = br; r < er; ++r) {
+                    for (uint32_t k = 0; k < n_host; ++k) {
+                        const auto& hi = h_ptr[k];
+                        const float dot = vec_dot_quant_f32(dn_dt, act_ptr + static_cast<std::size_t>(k) * ff_dim,
+                                                            hi.dn_ptr + r * dn_rb, ff_dim);
+                        host_out_ptr[static_cast<std::size_t>(hi.tok) * lat_dim + r] += hi.w * dot;
+                    }
+                }
+            });
+        }
     } else if (n_host > 0u && !host_ran_on_gpu) {
+        struct SpinGuardMx {
+            ThreadPool& p;
+            bool on;
+            SpinGuardMx(ThreadPool& tp, bool enable) : p(tp), on(enable) { if (on) p.set_active_spin(true); }
+            ~SpinGuardMx() { if (on) p.set_active_spin(false); }
+        } moe_spin_mx(moe_pool, host_is_full_ram);
         lat_q8.resize(static_cast<std::size_t>(seq_q) * nb_lat);
         for (uint32_t t = 0; t < seq_q; ++t) {
             quantize_row_q8_1(latent_host + static_cast<std::size_t>(t) * lat_dim,
@@ -6569,6 +6691,20 @@ StatusOr<std::vector<float>> TransformerModel::run_lm_head_last(
 
 StatusOr<std::vector<float>> TransformerModel::forward(std::span<const int32_t> tokens,
                                                        uint32_t pos_offset) {
+    struct CpuSpinGuard {
+        std::vector<Device*> cpus;
+        explicit CpuSpinGuard(const std::vector<Device*>& devs) {
+            for (Device* d : devs) {
+                if (d && d->info().kind == DeviceKind::Cpu) {
+                    d->set_active_spin(true);
+                    cpus.push_back(d);
+                }
+            }
+        }
+        ~CpuSpinGuard() {
+            for (Device* d : cpus) d->set_active_spin(false);
+        }
+    } cpu_spin_guard(plan_.active_devices);
     if (tokens.size() > 1u) {
         // Prefill may grow scratch buffers -> invalidate any previously captured decode graph.
         if (decode_graph_state_ == DecodeGraphState::Captured ||

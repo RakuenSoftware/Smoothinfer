@@ -190,6 +190,7 @@ public:
     }
 
     Stream& default_stream() noexcept override { return stream_; }
+    void set_active_spin(bool on) noexcept override { pool_.set_active_spin(on); }
     Status synchronize() override { return Status::ok(); }
 
     Status op_gemm(Stream&, const Buffer& a, const Buffer& b, Buffer& c,

@@ -1633,6 +1633,23 @@ StatusOr<std::unique_ptr<ModelArchive>> load_safetensors(const std::string& path
         archive->find_tensor("output.weight") == nullptr) {
         archive->config.tie_word_embeddings = true;
     }
+    {
+        uint64_t layer_b = 0;
+        for (const auto& [tn, wt] : archive->tensors) {
+            if (tn.rfind("blk.", 0) == 0 || tn.find(".layers.") != std::string::npos) {
+                if (tn.find("vision_tower") == std::string::npos && tn.find("embed_vision") == std::string::npos) {
+                    layer_b += wt.nbytes;
+                }
+            }
+        }
+        archive->config.total_layer_bytes = layer_b;
+        const WeightTensor* lm = archive->find_tensor("lm_head.weight");
+        if (!lm) lm = archive->find_tensor("output.weight");
+        if (!lm) lm = archive->find_tensor("model.embed_tokens.weight");
+        if (!lm) lm = archive->find_tensor("model.language_model.embed_tokens.weight");
+        if (!lm) lm = archive->find_tensor("token_embd.weight");
+        if (lm) archive->config.lm_head_bytes = lm->nbytes;
+    }
     if (mapped_nemochonk) {
         archive->tokenizer.byte_level_bpe = true;
     }

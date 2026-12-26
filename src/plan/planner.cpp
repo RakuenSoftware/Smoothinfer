@@ -204,9 +204,6 @@ StatusOr<PlacementPlan> PlacementPlanner::plan(const ModelConfig& cfg,
                                  gpu->info().kind == DeviceKind::IntegratedGpu);
             const uint64_t gpu_avail = is_gpu ? gpu->query_free_mem_bytes() : 0u;
             const double h = static_cast<double>(cfg.hidden_size);
-            const double qd = static_cast<double>(cfg.num_heads * cfg.head_dim);
-            const double kvd = static_cast<double>(cfg.num_kv_heads * cfg.head_dim);
-            const double ff = static_cast<double>(cfg.intermediate_size);
             // Quantized weight estimate (exact compressed B/param when known; else ~0.75 B/param).
             // CUDA compacts uniform BlockNVFP4 (40B/64 = 0.625) into planar+swizzled NVFP4 (36B/64 = 0.5625).
             // Note: token_embd auto-stays in Host RAM when VRAM is tight, so only count lm_head on GPU when tight!
@@ -216,16 +213,41 @@ StatusOr<PlacementPlan> PlacementPlanner::plan(const ModelConfig& cfg,
             if (gpu->info().backend_name == "cuda" && std::abs(bpp - 0.625) < 1e-4) {
                 bpp = 0.5625;
             }
-            const double attn_gate_p = cfg.separate_attn_gate ? qd : 0.0;
-            const double est_dense_bytes =
-                (static_cast<double>(cfg.num_layers) * (h * (qd + attn_gate_p + 2.0 * kvd + qd) + 3.0 * h * ff) +
-                 static_cast<double>(cfg.vocab_size) * h) * bpp;
-            const double headroom = (gpu_avail >= (12ULL * 1024ULL * 1024ULL * 1024ULL))
-                                        ? (768.0 * 1024.0 * 1024.0)
-                                        : (static_cast<double>(gpu_avail) * 0.15);
+            double est_layers_bytes = 0.0;
+            for (uint32_t l = 0; l < cfg.num_layers; ++l) {
+                const double lhd = static_cast<double>(cfg.layer_hd(l));
+                const double lqd = static_cast<double>(cfg.num_heads) * lhd;
+                const uint32_t kvh_l = (l < cfg.layer_kv_heads.size() && cfg.layer_kv_heads[l] > 0) ? cfg.layer_kv_heads[l] : cfg.num_kv_heads;
+                const uint32_t ff_l = (l < cfg.layer_ffn_len.size() && cfg.layer_ffn_len[l] > 0) ? cfg.layer_ffn_len[l] : cfg.intermediate_size;
+                const double lkvd = static_cast<double>(kvh_l) * lhd;
+                const double lff = static_cast<double>(ff_l);
+                const double lg = cfg.separate_attn_gate ? lqd : 0.0;
+                const double lple = (cfg.gemma4_ple_dim > 0) ? (2.0 * h * static_cast<double>(cfg.gemma4_ple_dim) * 4.0) : 0.0;
+                const double kv_mult = (cfg.kv_source_layer(l) >= 0) ? 0.0 : (cfg.attn_k_eq_v && cfg.is_full_attn_layer(l) ? 1.0 : 2.0);
+                est_layers_bytes += (h * (lqd + lg + kv_mult * lkvd + lqd) + 3.0 * h * lff) * bpp + lple;
+            }
+            if (cfg.total_layer_bytes > 0u) {
+                est_layers_bytes = static_cast<double>(cfg.total_layer_bytes);
+                // On HIP/CUDA, BlockNVFP4 (40B/64) compacts 10% into NVFP4_SPLIT (36B/64)
+                if ((gpu->info().backend_name == "cuda" || gpu->info().backend_name == "hip") && std::abs(bpp - 0.625) < 1e-4) {
+                    est_layers_bytes *= 0.9;
+                }
+            }
+            const double est_lm_head_bytes = (cfg.lm_head_bytes > 0u)
+                ? static_cast<double>(cfg.lm_head_bytes)
+                : (static_cast<double>(cfg.vocab_size) * h * bpp);
+            const double est_dense_bytes = est_layers_bytes + est_lm_head_bytes;
+            // Reserve headroom for KV cache + activations + scratch + allocator alignment (~2.4 GiB on >=16 GiB GPUs).
+            const double headroom = (gpu_avail >= (16ULL * 1024ULL * 1024ULL * 1024ULL))
+                                        ? (2450.0 * 1024.0 * 1024.0)
+                                        : (gpu_avail >= (12ULL * 1024ULL * 1024ULL * 1024ULL))
+                                              ? (1664.0 * 1024.0 * 1024.0)
+                                              : (static_cast<double>(gpu_avail) * 0.18);
             if (is_gpu && cpu && !cfg.is_moe() && gpu_avail > 0u &&
                 est_dense_bytes + headroom > static_cast<double>(gpu_avail)) {
-                const double gpu_frac = std::clamp((static_cast<double>(gpu_avail) - headroom) / est_dense_bytes, 0.1, 0.92);
+                // Reserve lm_head on GPU so [vocab, H] runs at GPU bandwidth (~960 GB/s) instead of CPU!
+                const double gpu_layer_budget = std::max(0.0, static_cast<double>(gpu_avail) - headroom - est_lm_head_bytes);
+                const double gpu_frac = std::clamp(gpu_layer_budget / std::max(est_layers_bytes, 1.0), 0.1, 0.92);
                 usable = {gpu, cpu};
                 ratios = {gpu_frac, 1.0 - gpu_frac};
             } else {
@@ -540,7 +562,14 @@ StatusOr<PlacementPlan> PlacementPlanner::plan(const ModelConfig& cfg,
     }
 
     plan.embed_device = plan.layers.empty() ? usable.front() : plan.layers.front().attn_device;
-    plan.lm_head_device = plan.layers.empty() ? usable.back() : plan.layers.back().attn_device;
+    // In GPU+CPU RAM offload for dense models, keep lm_head on the primary GPU (already budgeted above)
+    // so the huge [vocab, H] final projection avoids running on CPU!
+    const bool dense_gpu_cpu_offload = (!cfg.is_moe() && usable.size() == 2 &&
+                                        usable[0]->info().kind != DeviceKind::Cpu &&
+                                        usable[1]->info().kind == DeviceKind::Cpu);
+    plan.lm_head_device = dense_gpu_cpu_offload
+        ? usable[0]
+        : (plan.layers.empty() ? usable.back() : plan.layers.back().attn_device);
 
     // Count cross-device stage cuts and collect unique active devices.
     auto add_active = [&](Device* d) {
