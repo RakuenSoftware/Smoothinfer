@@ -5901,6 +5901,187 @@ int main() {
         std::cout << "  [OK] Pass-6 audit (Strata GGUF_RAW extended + mixed SF4/MX8, Basalt token_type + array chat_template + VLM untied, RAD eot/MXFP8, PyTorch strided/DEFLATE/FP8/DeepSpeed, ONNX MatMulNBits/DequantizeLinear/FNUZ, hybrid norm, Vulkan MXFP4 NaN guard) verified\n";
     }
 
+
+    // ========================================================================
+    // 35. Pass-7 final audit:
+    //     - PyTorch 2.x UntypedStorage + _rebuild_tensor_v3(..., dtype=torch.bfloat16) + torch.Size
+    //     - ONNX Runtime GenAI GatherBlockQuantized (4-bit quantized embeddings)
+    //     - CPU MXFP4 UE8M0 0xFF NaN guard (dequantize_row + vec_dot_f32 == 0.0f)
+    // ========================================================================
+    {
+        // 35a. PyTorch 2.x UntypedStorage + _rebuild_tensor_v3 with torch.bfloat16 + torch.Size
+        {
+            std::vector<uint8_t> pkl;
+            auto ps = [&](const std::string& s) {
+                pkl.push_back(0x8Cu); pkl.push_back(static_cast<uint8_t>(s.size()));
+                pkl.insert(pkl.end(), s.begin(), s.end());
+            };
+            auto pi = [&](int64_t v) {
+                pkl.push_back('J');
+                const int32_t v32 = static_cast<int32_t>(v);
+                for (int i = 0; i < 4; ++i) pkl.push_back((static_cast<uint32_t>(v32) >> (8 * i)) & 0xFFu);
+            };
+            auto pg = [&](const std::string& m, const std::string& n) {
+                pkl.push_back('c');
+                pkl.insert(pkl.end(), m.begin(), m.end()); pkl.push_back('\n');
+                pkl.insert(pkl.end(), n.begin(), n.end()); pkl.push_back('\n');
+            };
+            pkl.push_back(0x80u); pkl.push_back(0x04u);
+            pkl.push_back('}');
+            pkl.push_back('(');
+            // Metadata entry using torch.Size((2, 2))
+            ps("meta_shape");
+            pg("torch", "Size");
+            pkl.push_back('('); pkl.push_back('('); pi(2); pi(2); pkl.push_back('t'); pkl.push_back('t'); pkl.push_back('R');
+            // Tensor using UntypedStorage (8 bytes = 4 BF16 elems) + _rebuild_tensor_v3(..., dtype=torch.bfloat16)
+            ps("u_bf16.weight");
+            pg("torch._utils", "_rebuild_tensor_v3");
+            pkl.push_back('(');
+            pkl.push_back('('); ps("storage"); pg("torch", "UntypedStorage"); ps("0"); ps("cpu"); pi(8); pkl.push_back('t');
+            pkl.push_back('Q');
+            pi(0);
+            pkl.push_back('('); pi(2); pi(2); pkl.push_back('t');
+            pkl.push_back('('); pi(2); pi(1); pkl.push_back('t');
+            pkl.push_back(0x89u);
+            pg("collections", "OrderedDict"); pkl.push_back(')'); pkl.push_back('R');
+            pg("torch", "bfloat16");
+            pkl.push_back('t'); pkl.push_back('R');
+            pkl.push_back('u');
+            pkl.push_back('.');
+
+            const std::vector<float> vals = {1.5f, -2.0f, 3.25f, 0.5f};
+            const std::vector<uint8_t> raw_bf16 = f32_to_bf16_bytes(vals);
+
+            std::vector<uint8_t> z;
+            auto w16 = [&](uint16_t v) { z.push_back(v & 0xFFu); z.push_back(v >> 8); };
+            auto w32 = [&](uint32_t v) { for (int i = 0; i < 4; ++i) z.push_back((v >> (8 * i)) & 0xFFu); };
+            struct ZRec { std::string nm; uint32_t sz, off; };
+            std::vector<ZRec> recs;
+            auto add_z = [&](const std::string& nm, const std::vector<uint8_t>& dat) {
+                const uint32_t off = static_cast<uint32_t>(z.size());
+                w32(0x04034B50u); w16(20u); w16(0u); w16(0u); w16(0u); w16(0u); w32(0u);
+                w32(static_cast<uint32_t>(dat.size())); w32(static_cast<uint32_t>(dat.size()));
+                w16(static_cast<uint16_t>(nm.size())); w16(0u);
+                z.insert(z.end(), nm.begin(), nm.end());
+                z.insert(z.end(), dat.begin(), dat.end());
+                recs.push_back({nm, static_cast<uint32_t>(dat.size()), off});
+            };
+            add_z("archive/data.pkl", pkl);
+            add_z("archive/data/0", raw_bf16);
+            const uint32_t cd_off = static_cast<uint32_t>(z.size());
+            for (const auto& r : recs) {
+                w32(0x02014B50u); w16(20u); w16(20u); w16(0u); w16(0u); w16(0u); w16(0u); w32(0u);
+                w32(r.sz); w32(r.sz); w16(static_cast<uint16_t>(r.nm.size()));
+                w16(0u); w16(0u); w16(0u); w16(0u); w32(0u); w32(r.off);
+                z.insert(z.end(), r.nm.begin(), r.nm.end());
+            }
+            const uint32_t cd_sz = static_cast<uint32_t>(z.size()) - cd_off;
+            w32(0x06054B50u); w16(0u); w16(0u);
+            w16(static_cast<uint16_t>(recs.size())); w16(static_cast<uint16_t>(recs.size()));
+            w32(cd_sz); w32(cd_off); w16(0u);
+
+            const fs::path ptu = tmp / "pt_p7_untyped.pt";
+            write_bytes(ptu, z.data(), z.size());
+            auto ar = si::load_model_archive(ptu.string());
+            SI_CHECK(ar.is_ok());
+            const auto* wt = (*ar)->find_tensor("u_bf16.weight");
+            SI_CHECK(wt != nullptr && wt->dtype == si::DType::BF16 && wt->shape == std::vector<int64_t>({2, 2}));
+            std::vector<float> got(4u);
+            SI_CHECK(si::dequantize_row(si::DType::BF16, wt->data, got.data(), 4u));
+            for (std::size_t i = 0; i < 4u; ++i) SI_CHECK(std::fabs(got[i] - vals[i]) < 1e-2f);
+        }
+
+        // 35b. ONNX Runtime GenAI GatherBlockQuantized (4-bit quantized embeddings)
+        {
+            auto pb_varint = [](std::vector<uint8_t>& b, uint64_t v) {
+                while (v >= 0x80u) { b.push_back(static_cast<uint8_t>((v & 0x7Fu) | 0x80u)); v >>= 7; }
+                b.push_back(static_cast<uint8_t>(v));
+            };
+            auto pb_bytes = [&](std::vector<uint8_t>& b, uint32_t field, const void* d, std::size_t n) {
+                pb_varint(b, (static_cast<uint64_t>(field) << 3) | 2u);
+                pb_varint(b, n);
+                b.insert(b.end(), static_cast<const uint8_t*>(d), static_cast<const uint8_t*>(d) + n);
+            };
+            auto pb_str = [&](std::vector<uint8_t>& b, uint32_t field, const std::string& s) {
+                pb_bytes(b, field, s.data(), s.size());
+            };
+            auto pb_u64 = [&](std::vector<uint8_t>& b, uint32_t field, uint64_t v) {
+                pb_varint(b, (static_cast<uint64_t>(field) << 3) | 0u);
+                pb_varint(b, v);
+            };
+            auto make_tp = [&](const std::string& nm, uint64_t dt, const std::vector<int64_t>& dims,
+                               const void* raw, std::size_t nb) {
+                std::vector<uint8_t> t;
+                for (int64_t d : dims) pb_u64(t, 1, static_cast<uint64_t>(d));
+                pb_u64(t, 2, dt);
+                pb_str(t, 8, nm);
+                pb_bytes(t, 9, raw, nb);
+                return t;
+            };
+            auto make_attr_i = [&](const std::string& nm, int64_t v) {
+                std::vector<uint8_t> a;
+                pb_str(a, 1, nm);
+                pb_u64(a, 3, static_cast<uint64_t>(v));
+                pb_u64(a, 20, 2u);
+                return a;
+            };
+
+            // Vocab=2, Hidden=32, block_size=32, bits=4, UINT4 packed data=0x99 (nibble 9), scales=[2,1]={0.5, 2.0}, zp={7, 8}
+            // row0: (9-7)*0.5 = 1.0f, row1: (9-8)*2.0 = 2.0f
+            std::vector<uint8_t> gq_d(32u, 0x99u);
+            std::vector<float> gq_s = {0.5f, 2.0f};
+            std::vector<uint8_t> gq_zp = {7u, 8u};
+
+            std::vector<uint8_t> node_gbq;
+            pb_str(node_gbq, 1, "emb_q");
+            pb_str(node_gbq, 1, "input_ids");
+            pb_str(node_gbq, 1, "emb_s");
+            pb_str(node_gbq, 1, "emb_zp");
+            pb_str(node_gbq, 2, "emb_out");
+            pb_str(node_gbq, 3, "/model/embed_tokens/GatherBlockQuantized");
+            pb_str(node_gbq, 4, "GatherBlockQuantized");
+            for (const auto& [ak, av] : std::vector<std::pair<std::string, int64_t>>{{"bits", 4}, {"block_size", 32}}) {
+                auto ab = make_attr_i(ak, av);
+                pb_bytes(node_gbq, 5, ab.data(), ab.size());
+            }
+
+            std::vector<uint8_t> graph;
+            pb_bytes(graph, 1, node_gbq.data(), node_gbq.size());
+            auto t1 = make_tp("emb_q", 2, {2, 16}, gq_d.data(), gq_d.size());
+            auto t2 = make_tp("emb_s", 1, {2, 1}, gq_s.data(), gq_s.size() * 4u);
+            auto t3 = make_tp("emb_zp", 2, {2, 1}, gq_zp.data(), gq_zp.size());
+            for (const auto& t : {t1, t2, t3}) pb_bytes(graph, 5, t.data(), t.size());
+
+            std::vector<uint8_t> model;
+            pb_u64(model, 1, 9u);
+            pb_bytes(model, 7, graph.data(), graph.size());
+            const fs::path gbp = tmp / "onnx_p7_gbq.onnx";
+            write_bytes(gbp, model.data(), model.size());
+            auto ar = si::load_model_archive(gbp.string());
+            SI_CHECK(ar.is_ok());
+            const auto* ew = (*ar)->find_tensor("model.embed_tokens.weight");
+            SI_CHECK(ew != nullptr && ew->dtype == si::DType::F16 && ew->shape == std::vector<int64_t>({2, 32}));
+            std::vector<float> eout(64u);
+            SI_CHECK(si::dequantize_row(si::DType::F16, ew->data, eout.data(), 64u));
+            SI_CHECK(std::fabs(eout[0] - 1.0f) < 1e-3f && std::fabs(eout[32] - 2.0f) < 1e-3f);
+            SI_CHECK((*ar)->find_tensor("emb_q") == nullptr);
+        }
+
+        // 35c. CPU MXFP4 UE8M0 0xFF NaN guard (dequantize_row + vec_dot_f32 == 0.0f)
+        {
+            std::vector<uint8_t> mx_nan(17u, 0u);
+            mx_nan[0] = 0xFFu;
+            mx_nan[1] = 0x77u;
+            std::vector<float> out32(32u, 99.0f), a32(32u, 1.0f);
+            SI_CHECK(si::dequantize_row(si::DType::MXFP4, mx_nan.data(), out32.data(), 32u));
+            for (float v : out32) SI_CHECK(std::isfinite(v) && v == 0.0f);
+            const float dot = si::vec_dot_quant_f32(si::DType::MXFP4, a32.data(), mx_nan.data(), 32u);
+            SI_CHECK(std::isfinite(dot) && dot == 0.0f);
+        }
+
+        std::cout << "  [OK] Pass-7 audit (PyTorch UntypedStorage/_rebuild_tensor_v3/torch.Size, ONNX GatherBlockQuantized, CPU MXFP4 UE8M0 0xFF NaN guard) verified\n";
+    }
+
     fs::remove_all(tmp);
     std::cout << "PASS test_model_formats\n";
     return 0;
