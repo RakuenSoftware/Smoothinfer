@@ -3220,11 +3220,10 @@ public:
                                     p.M >= 1u && p.M <= 6u && (p.K & 31u) == 0u;
         const bool rdna3_wmma_a16 =
             (mma_kind_ == si::gpu::GpuMmaKind::Rdna3Wmma &&
-             ((rty == RAD_GG_Q8_0 && (p.K & 31u) == 0u) ||
-              (rty == RAD_GG_Q4_K && (p.K & 255u) == 0u) ||
-              (rty == RAD_GG_Q6_K && (p.K & 255u) == 0u) ||
-              (p.b_dtype == DType::NVFP4 && (p.K & 63u) == 0u && p.M >= 9u)) &&
-             (p.M >= 8u));
+             ((((rty == RAD_GG_Q8_0 && (p.K & 31u) == 0u) ||
+                (rty == RAD_GG_Q4_K && (p.K & 255u) == 0u) ||
+                (rty == RAD_GG_Q6_K && (p.K & 255u) == 0u)) && p.M >= 8u) ||
+              (p.b_dtype == DType::NVFP4 && (p.K & 63u) == 0u && p.M >= 2u)));
         if (rdna3_wmma_a16) {
             const std::size_t a16_bytes = static_cast<std::size_t>(p.M) * p.K * sizeof(uint16_t);
             if (!q8_act_ || q8_act_->size_bytes() < a16_bytes) {
@@ -3504,6 +3503,14 @@ public:
                     p.pos_offset, scale, p.causal ? 1u : 0u, p.sliding_window, p.logit_softcap, kv_dt);
             } else if (p.head_dim == 128u && kv_dt == 1u) {
                 si::gpu::k_attention_prefill_wmma<128u, 1u><<<grd, 128u, 0, stream_->handle()>>>(
+                    static_cast<const float*>(q.native_handle()),
+                    static_cast<const uint32_t*>(k.native_handle()),
+                    static_cast<const uint32_t*>(v.native_handle()),
+                    static_cast<float*>(out.native_handle()),
+                    p.seq_q, p.seq_kv, p.n_heads, p.n_kv_heads,
+                    p.pos_offset, scale, p.causal ? 1u : 0u, p.sliding_window, p.logit_softcap, kv_dt);
+            } else if (p.head_dim == 128u && kv_dt == 5u) {
+                si::gpu::k_attention_prefill_wmma<128u, 5u><<<grd, 128u, 0, stream_->handle()>>>(
                     static_cast<const float*>(q.native_handle()),
                     static_cast<const uint32_t*>(k.native_handle()),
                     static_cast<const uint32_t*>(v.native_handle()),
