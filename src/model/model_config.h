@@ -65,6 +65,10 @@ struct ModelConfig {
     float attn_scale = 0.0f;               // Explicit attention dot-product scale (0 = 1/sqrt(hd); Gemma 4 = 1.0)
     bool parallel_dense_and_moe = false;   // Parallel dense MLP + sparse MoE per layer (Gemma 4 26B-A4B)
     bool gemma4_router = false;            // Gemma 4 router: weightless RMSNorm * router_scale / sqrt(H) + per_expert_scale
+    bool proportional_rope = false;        // Gemma 4 proportional RoPE on partial-rotary full-attention layers
+    uint32_t gemma4_ple_dim = 0;           // Gemma 4 E2B/E4B per-layer input dim (e.g. 256)
+    uint32_t num_kv_shared_layers = 0;     // Gemma 4 E2B/E4B trailing layers sharing earlier KV caches
+    std::vector<int32_t> layer_kv_source;  // -1 = owns KV cache; >=0 = source layer index for shared KV
 
     // DeepSeek Multi-Head Latent Attention (MLA) parameters (0 when standard MHA/GQA)
     uint32_t kv_lora_rank = 0;
@@ -199,6 +203,9 @@ struct ModelConfig {
     bool layer_is_no_rope(uint32_t l) const noexcept {
         return layer_theta(l) <= 0.0f;
     }
+    int32_t kv_source_layer(uint32_t l) const noexcept {
+        return (l < layer_kv_source.size()) ? layer_kv_source[l] : -1;
+    }
     bool is_ple_layer(uint32_t l) const noexcept {
         for (uint32_t pl : ple_layers) {
             if (pl == l) return true;
@@ -226,6 +233,7 @@ struct TokenizerSpec {
     int32_t eos_id = 2;
     bool add_bos = true;
     bool byte_level_bpe = false;
+    bool spm_space_bpe = false;
 };
 
 struct ModelArchive {

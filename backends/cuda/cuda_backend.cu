@@ -311,24 +311,33 @@ __global__ void k_rope(const float* x, float* y, uint32_t tokens, uint32_t n_hea
     const uint32_t head_lin = idx / full_half;
     const uint32_t base = head_lin * head_dim;
 
+    const bool is_neox = (neox & 1u) != 0u;
+    const bool prop_rope = ((neox & 2u) != 0u) && is_neox && (rot < head_dim);
     if (pair >= half) {
-        const uint32_t d0 = rot + (pair - half) * 2u;
-        if (d0 < head_dim) y[base + d0] = x[base + d0];
-        if (d0 + 1u < head_dim) y[base + d0 + 1u] = x[base + d0 + 1u];
+        if (prop_rope) {
+            y[base + pair] = x[base + pair];
+            y[base + pair + full_half] = x[base + pair + full_half];
+        } else {
+            const uint32_t d0 = rot + (pair - half) * 2u;
+            if (d0 < head_dim) y[base + d0] = x[base + d0];
+            if (d0 + 1u < head_dim) y[base + d0 + 1u] = x[base + d0 + 1u];
+        }
         return;
     }
 
     const uint32_t tok = head_lin / n_heads;
     const float pos = static_cast<float>(pos_offset + tok);
-    const float freq = powf(theta, -2.0f * static_cast<float>(pair) / static_cast<float>(rot));
+    const float freq_denom = prop_rope ? static_cast<float>(head_dim) : static_cast<float>(rot);
+    const uint32_t pair_stride = prop_rope ? full_half : half;
+    const float freq = powf(theta, -2.0f * static_cast<float>(pair) / freq_denom);
     float sn, cs;
     sincosf(pos * freq, &sn, &cs);
 
-    if (neox) {
+    if (is_neox) {
         const float x0 = x[base + pair];
-        const float x1 = x[base + pair + half];
+        const float x1 = x[base + pair + pair_stride];
         y[base + pair] = x0 * cs - x1 * sn;
-        y[base + pair + half] = x0 * sn + x1 * cs;
+        y[base + pair + pair_stride] = x0 * sn + x1 * cs;
     } else {
         const float x0 = x[base + 2u * pair];
         const float x1 = x[base + 2u * pair + 1u];
@@ -1680,7 +1689,7 @@ public:
         k_rope<<<(total + 255u) / 256u, 256u, 0, stream_->handle()>>>(
             static_cast<const float*>(x.native_handle()),
             static_cast<float*>(y.native_handle()),
-            p.tokens, p.n_heads, p.head_dim, p.pos_offset, p.theta, p.neox_style ? 1u : 0u, p.rope_dim);
+            p.tokens, p.n_heads, p.head_dim, p.pos_offset, p.theta, (p.neox_style ? 1u : 0u) | (p.proportional_rope ? 2u : 0u), p.rope_dim);
         return check_launch();
     }
 
@@ -2608,7 +2617,9 @@ public:
         if (p.tokens == 0 || p.head_dim == 0 || (p.n_q_heads + p.n_kv_heads) == 0) return Status::ok();
         cudaSetDevice(dev_id_);
         const uint32_t flags = (p.neox_style ? 1u : 0u) | (p.add_one ? 2u : 0u) |
-                               (q_norm_w ? 4u : 0u) | (k_norm_w ? 8u : 0u);
+                               (q_norm_w ? 4u : 0u) | (k_norm_w ? 8u : 0u) |
+                               (p.weightless_qk_norm ? 16u : 0u) | (p.skip_rope ? 32u : 0u) |
+                               (p.proportional_rope ? 128u : 0u);
         dim3 grd(p.tokens, p.n_q_heads + p.n_kv_heads);
         si::gpu::k_qk_norm_rope<<<grd, 64u, 0, stream_->handle()>>>(
             static_cast<float*>(q.native_handle()),
@@ -2632,7 +2643,9 @@ public:
         }
         cudaSetDevice(dev_id_);
         const uint32_t flags = (p.neox_style ? 1u : 0u) | (p.add_one ? 2u : 0u) |
-                               (q_norm_w ? 4u : 0u) | (k_norm_w ? 8u : 0u);
+                               (q_norm_w ? 4u : 0u) | (k_norm_w ? 8u : 0u) |
+                               (p.weightless_qk_norm ? 16u : 0u) | (p.skip_rope ? 32u : 0u) |
+                               (p.v_norm ? 64u : 0u) | (p.proportional_rope ? 128u : 0u);
         dim3 grd(p.tokens, p.n_q_heads + 2u * p.n_kv_heads);
         si::gpu::k_qk_norm_rope_kv_store<<<grd, 64u, 0, stream_->handle()>>>(
             static_cast<float*>(q.native_handle()),

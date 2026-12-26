@@ -1615,17 +1615,20 @@ __global__ void k_qk_norm_rope(float* __restrict__ Q, float* __restrict__ K,
     }
     const uint32_t rot = (rope_dim > 0u && rope_dim <= head_dim) ? rope_dim : head_dim;
     const uint32_t half_d = rot >> 1u;
+    const bool prop_rope = ((flags & 128u) != 0u) && neox && (rot < head_dim);
+    const uint32_t pair_stride = prop_rope ? (head_dim >> 1u) : half_d;
+    const float freq_denom = prop_rope ? static_cast<float>(head_dim) : static_cast<float>(rot);
     const uint32_t base_pos = d_pos ? *d_pos : pos_offset;
     const float pos = static_cast<float>(base_pos + tok);
     for (uint32_t i = tid; i < half_d; i += 64u) {
-        const float freq = powf(theta, -2.0f * static_cast<float>(i) / static_cast<float>(rot));
+        const float freq = powf(theta, -2.0f * static_cast<float>(i) / freq_denom);
         float sn, cs;
         sincosf(pos * freq, &sn, &cs);
         if (neox) {
             const float x0 = s_head[i];
-            const float x1 = s_head[i + half_d];
-            ptr[i]          = x0 * cs - x1 * sn;
-            ptr[i + half_d] = x0 * sn + x1 * cs;
+            const float x1 = s_head[i + pair_stride];
+            ptr[i]               = x0 * cs - x1 * sn;
+            ptr[i + pair_stride] = x0 * sn + x1 * cs;
         } else {
             const float x0 = s_head[2u * i];
             const float x1 = s_head[2u * i + 1u];
@@ -1633,7 +1636,12 @@ __global__ void k_qk_norm_rope(float* __restrict__ Q, float* __restrict__ K,
             ptr[2u * i + 1u] = x0 * sn + x1 * cs;
         }
     }
-    if (rot < head_dim) {
+    if (prop_rope) {
+        for (uint32_t d = half_d + tid; d < pair_stride; d += 64u) {
+            ptr[d]               = s_head[d];
+            ptr[d + pair_stride] = s_head[d + pair_stride];
+        }
+    } else if (rot < head_dim) {
         for (uint32_t d = rot + tid; d < head_dim; d += 64u) {
             ptr[d] = s_head[d];
         }
@@ -1709,22 +1717,30 @@ k_qk_norm_rope_kv_store(float* __restrict__ Q,
         }
         const uint32_t rot = (rope_dim > 0u && rope_dim <= head_dim) ? rope_dim : head_dim;
         const uint32_t half_d = rot >> 1u;
+        const bool prop_rope = ((flags & 128u) != 0u) && neox && (rot < head_dim);
+        const uint32_t pair_stride = prop_rope ? (head_dim >> 1u) : half_d;
+        const float freq_denom = prop_rope ? static_cast<float>(head_dim) : static_cast<float>(rot);
         const float pos = static_cast<float>(dst_pos);
         for (uint32_t i = tid; i < half_d; i += 64u) {
-            const float freq = powf(theta, -2.0f * static_cast<float>(i) / static_cast<float>(rot));
+            const float freq = powf(theta, -2.0f * static_cast<float>(i) / freq_denom);
             float sn, cs;
             sincosf(pos * freq, &sn, &cs);
             if (neox) {
-                const float x0 = s_head[i], x1 = s_head[i + half_d];
-                ptr[i]          = x0 * cs - x1 * sn;
-                ptr[i + half_d] = x0 * sn + x1 * cs;
+                const float x0 = s_head[i], x1 = s_head[i + pair_stride];
+                ptr[i]               = x0 * cs - x1 * sn;
+                ptr[i + pair_stride] = x0 * sn + x1 * cs;
             } else {
                 const float x0 = s_head[2u * i], x1 = s_head[2u * i + 1u];
                 ptr[2u * i]      = x0 * cs - x1 * sn;
                 ptr[2u * i + 1u] = x0 * sn + x1 * cs;
             }
         }
-        if (rot < head_dim) {
+        if (prop_rope) {
+            for (uint32_t d = half_d + tid; d < pair_stride; d += 64u) {
+                ptr[d]               = s_head[d];
+                ptr[d + pair_stride] = s_head[d + pair_stride];
+            }
+        } else if (rot < head_dim) {
             for (uint32_t d = rot + tid; d < head_dim; d += 64u) ptr[d] = s_head[d];
         }
         return;
@@ -1766,16 +1782,19 @@ k_qk_norm_rope_kv_store(float* __restrict__ Q,
         if (theta > 0.0f && !skip_rope) {
             const uint32_t rot = (rope_dim > 0u && rope_dim <= head_dim) ? rope_dim : head_dim;
             const uint32_t half_d = rot >> 1u;
+            const bool prop_rope = ((flags & 128u) != 0u) && neox && (rot < head_dim);
+            const uint32_t pair_stride = prop_rope ? (head_dim >> 1u) : half_d;
+            const float freq_denom = prop_rope ? static_cast<float>(head_dim) : static_cast<float>(rot);
             const float pos = static_cast<float>(dst_pos);
             // Apply RoPE in-place in s_head (disjoint pairs, safe after __syncthreads!)
             for (uint32_t i = tid; i < half_d; i += 64u) {
-                const float freq = powf(theta, -2.0f * static_cast<float>(i) / static_cast<float>(rot));
+                const float freq = powf(theta, -2.0f * static_cast<float>(i) / freq_denom);
                 float sn, cs;
                 sincosf(pos * freq, &sn, &cs);
                 if (neox) {
-                    const float x0 = s_head[i], x1 = s_head[i + half_d];
-                    s_head[i]          = x0 * cs - x1 * sn;
-                    s_head[i + half_d] = x0 * sn + x1 * cs;
+                    const float x0 = s_head[i], x1 = s_head[i + pair_stride];
+                    s_head[i]               = x0 * cs - x1 * sn;
+                    s_head[i + pair_stride] = x0 * sn + x1 * cs;
                 } else {
                     const float x0 = s_head[2u * i], x1 = s_head[2u * i + 1u];
                     s_head[2u * i]      = x0 * cs - x1 * sn;

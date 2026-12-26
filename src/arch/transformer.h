@@ -318,6 +318,8 @@ private:
 
         // Optional Qwen4-Exp Per-Layer Embedding (PLE) layer weights
         PleLayerWeights ple;
+        // Optional Gemma 4 E2B/E4B Per-Layer Input (PLE) layer weights
+        WeightBuf g4_ple_inp_gate, g4_ple_proj, g4_ple_post_norm;
 
         // Optional DeepSeek Multi-Head Latent Attention (MLA) projections
         WeightBuf wq_a, q_a_norm, wq_b;
@@ -634,6 +636,7 @@ private:
         Device* npu_peer_gpu = nullptr;
         // Hyper-Connection & GDN & MoE & PLE scratch
         BufferPtr hc_n, hc_lo_inj, hc_lo, hc_inj, hc_inj_b, hc_gate, hc_x, ple_emb;
+        BufferPtr g4_ple_all, g4_ple_slice, g4_ple_gate, g4_ple_act, g4_ple_proj, g4_ple_out;
         BufferPtr gdn_qkvz, gdn_ba, gdn_out;
         BufferPtr moe_logits, moe_out, shexp_gate, shexp_up, shexp_act, shexp_out, shexp_sg;
         BufferPtr moe_shortcut, moe_latent, moe_latent_out, moe_latent_norm;
@@ -989,6 +992,12 @@ private:
         }
     };
     BufferPtr weightless_emb_norm_buf_; // [H] F32 ones for GPU weightless embedding RMSNorm (Muse Glimmer)
+    // Gemma 4 E2B/E4B Per-Layer Input (PLE) global weights
+    bool g4_ple_active_ = false;
+    WeightBuf g4_ple_model_proj_;
+    WeightBuf g4_ple_proj_norm_;  // Pre-scaled by 1/sqrt(2)
+    uint8_t prune_shared_kv_mode_ = 0u; // 0=off, 1=slice last token at n_own, 2=break at n_own (non-final prefill chunk)
+    bool last_trunk_pruned_ = false;
     // DFlash2 block-diffusion drafter state
     std::unique_ptr<DFlash2Drafter> dflash2_;
     DFlash2Stats empty_dflash2_stats_{};

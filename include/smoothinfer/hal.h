@@ -177,6 +177,7 @@ struct RopeParams {
     float theta = 10000.0f;
     bool neox_style = true;  // true: pair (i, i + rot/2); false: interleaved (2i, 2i+1)
     uint32_t rope_dim = 0;   // 0 = full head_dim; >0 = rotate only first rope_dim dims
+    bool proportional_rope = false; // Gemma 4 proportional RoPE: pair (i, i+hd/2), freq=theta^(-2i/hd)
 };
 
 // Y[i] = (gelu ? gelu_tanh(Gate[i]) : silu(Gate[i])) * Up[i]
@@ -206,6 +207,7 @@ struct QkNormRopeParams {
     bool weightless_qk_norm = false;  // Apply RMSNorm(eps) to Q & K without learned weights (Muse-Glimmer)
     bool skip_rope = false;           // Skip RoPE after QK-norm (NoPE layers)
     bool v_norm = false;              // Apply parameter-free per-head RMSNorm to V before KV store (Gemma 4)
+    bool proportional_rope = false;   // Gemma 4 proportional RoPE: pair (i, i+hd/2), freq=theta^(-2i/hd)
 };
 
 // Scaled dot-product attention (supports GQA: n_heads % n_kv_heads == 0,
@@ -785,12 +787,12 @@ public:
             st = op_rope(stream, *q_in, **q_out,
                          {.tokens = p.tokens, .n_heads = p.n_q_heads, .head_dim = p.head_dim,
                           .pos_offset = p.pos_offset, .theta = p.theta, .neox_style = p.neox_style,
-                          .rope_dim = p.rope_dim});
+                          .rope_dim = p.rope_dim, .proportional_rope = p.proportional_rope});
             if (!st) return st;
             st = op_rope(stream, *k_in, **k_out,
                          {.tokens = p.tokens, .n_heads = p.n_kv_heads, .head_dim = p.head_dim,
                           .pos_offset = p.pos_offset, .theta = p.theta, .neox_style = p.neox_style,
-                          .rope_dim = p.rope_dim});
+                          .rope_dim = p.rope_dim, .proportional_rope = p.proportional_rope});
             if (!st) return st;
             q_out_buf = std::move(*q_out);
             k_out_buf = std::move(*k_out);

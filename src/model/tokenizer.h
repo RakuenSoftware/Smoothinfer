@@ -37,6 +37,7 @@ private:
     int32_t bos_id_ = 1;
     int32_t eos_id_ = 2;
     bool byte_level_bpe_ = false;
+    bool spm_space_bpe_ = false;
 };
 
 } // namespace si

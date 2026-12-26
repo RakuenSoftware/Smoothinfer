@@ -50,7 +50,8 @@ Tokenizer::Tokenizer(const TokenizerSpec& spec)
       scores_(spec.scores),
       bos_id_(spec.bos_id),
       eos_id_(spec.eos_id),
-      byte_level_bpe_(spec.byte_level_bpe) {
+      byte_level_bpe_(spec.byte_level_bpe),
+      spm_space_bpe_(spec.spm_space_bpe) {
     piece_to_id_.reserve(vocab_.size());
     for (std::size_t i = 0; i < vocab_.size(); ++i) {
         if (!vocab_[i].empty()) {
@@ -61,10 +62,12 @@ Tokenizer::Tokenizer(const TokenizerSpec& spec)
     for (std::size_t i = 0; i < spec.merges.size(); ++i) {
         merge_rank_.emplace(spec.merges[i], static_cast<uint32_t>(i));
     }
-    // Auto-detect GPT-2 byte-level BPE if "Ġ" tokens appear in vocab.
+    // Auto-detect GPT-2 byte-level BPE ("Ġ") or SentencePiece-space BPE ("▁", e.g. Gemma 4).
     if (!byte_level_bpe_ && model_type_ == "bpe") {
         if (piece_to_id_.count(std::string(kGpt2Space)) > 0) {
             byte_level_bpe_ = true;
+        } else if (!spm_space_bpe_ && piece_to_id_.count(std::string(kSpmSpace)) > 0) {
+            spm_space_bpe_ = true;
         }
     }
     // Collect control/chat special tokens (longest first) so chat templates split cleanly before BPE.
@@ -73,7 +76,9 @@ Tokenizer::Tokenizer(const TokenizerSpec& spec)
         if (p.front() == '<' && p.back() == '>') {
             if (p.size() >= 4 && p[1] == '|' && p[p.size() - 2] == '|') return true;
             return p == "<s>" || p == "</s>" || p == "<bos>" || p == "<eos>" ||
-                   p == "<think>" || p == "</think>" || p == "<start_of_turn>" || p == "<end_of_turn>";
+                   p == "<think>" || p == "</think>" || p == "<start_of_turn>" || p == "<end_of_turn>" ||
+                   p == "<|turn>" || p == "<turn|>" || p == "<|thought>" || p == "<thought|>" ||
+                   p == "<|tool_call>" || p == "<tool_call|>" || p == "<|tool_response>" || p == "<tool_response|>";
         }
         if (p.front() == '[' && p.back() == ']') {
             return p == "[INST]" || p == "[/INST]" ||
@@ -98,6 +103,8 @@ std::vector<int32_t> Tokenizer::encode_bpe(std::string_view text) const {
     if (byte_level_bpe_) {
         norm = replace_all(text, " ", kGpt2Space);
         norm = replace_all(norm, "\n", kGpt2Newline);
+    } else if (spm_space_bpe_) {
+        norm = replace_all(text, " ", kSpmSpace);
     } else {
         norm = std::string(text);
     }

@@ -23,7 +23,7 @@ Status PagedKVCache::init(const ModelConfig& cfg, const PlacementPlan& plan, uin
     layers_.resize(cfg.num_layers);
     for (uint32_t l = 0; l < cfg.num_layers; ++l) {
         // Hybrid GDN / SSM linear-attention layers maintain fixed-size recurrent state, not token KV pools.
-        if (cfg.is_gdn_layer(l) || cfg.layer_num_kv_heads(l) == 0u) continue;
+        if (cfg.is_gdn_layer(l) || cfg.layer_num_kv_heads(l) == 0u || cfg.kv_source_layer(l) >= 0) continue;
         const uint32_t layer_hd = cfg.layer_hd(l);
         layers_[l].head_dim = layer_hd;
         const std::size_t head_stride = kv_head_stride_bytes(kv_dtype_, layer_hd);

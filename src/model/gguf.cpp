@@ -152,6 +152,7 @@ bool read_meta_value(Cursor& cur, GgufValType t, const std::string& key, MetaVal
                  key.find(".recurrent_layers") != std::string::npos ||
                  key.find(".compress_ratios") != std::string::npos ||
                  key.find(".head_count_kv") != std::string::npos ||
+                 key.find(".sliding_window_pattern") != std::string::npos ||
                  key.find(".feed_forward_length") != std::string::npos ||
                  key.find(".expert_feed_forward_length") != std::string::npos);
 
@@ -502,33 +503,81 @@ StatusOr<std::unique_ptr<ModelArchive>> load_gguf(const std::string& path) {
         cfg.rope_dim = cfg.qk_rope_head_dim;
     }
     if (p == "gemma4" && cfg.num_layers > 0) {
+        // Parse per-layer sliding_window_pattern array (1=SWA, 0=full attention)
+        if (auto it = meta.find(p + ".attention.sliding_window_pattern"); it != meta.end()) {
+            if (auto* arr = std::get_if<std::vector<int64_t>>(&it->second.v); arr && arr->size() >= cfg.num_layers) {
+                cfg.layer_is_full_attn.resize(cfg.num_layers);
+                for (uint32_t l = 0; l < cfg.num_layers; ++l) {
+                    cfg.layer_is_full_attn[l] = ((*arr)[l] == 0) ? 1u : 0u;
+                }
+            }
+        }
+        cfg.num_kv_shared_layers = get_u32(p + ".attention.shared_kv_layers", 0);
+        if (cfg.num_kv_shared_layers > 0 && cfg.num_kv_shared_layers < cfg.num_layers) {
+            const uint32_t n_own = cfg.num_layers - cfg.num_kv_shared_layers;
+            cfg.layer_kv_source.assign(cfg.num_layers, -1);
+            for (uint32_t l = n_own; l < cfg.num_layers; ++l) {
+                const bool full = cfg.is_full_attn_layer(l);
+                int32_t src = -1;
+                for (int32_t j = static_cast<int32_t>(n_own) - 1; j >= 0; --j) {
+                    if (cfg.is_full_attn_layer(static_cast<uint32_t>(j)) == full) { src = j; break; }
+                }
+                cfg.layer_kv_source[l] = src;
+            }
+        }
+        cfg.gemma4_ple_dim = get_u32(p + ".embedding_length_per_layer_input", 0);
         const uint32_t hd_swa = get_u32(p + ".attention.key_length_swa", 0);
         const uint32_t hd_full = (key_len > 0) ? key_len : cfg.head_dim;
+        const bool had_kv_arr = !cfg.layer_kv_heads.empty();
         const uint32_t kv_swa = get_u32(p + ".attention.head_count_kv_swa", cfg.num_kv_heads);
         const uint32_t kv_full = get_u32(p + ".attention.head_count_kv", cfg.num_kv_heads);
         const float theta_swa = get_f32(p + ".rope.freq_base_swa", 10000.0f);
         const float theta_full = cfg.rope_theta;
         const uint32_t rdim_swa = get_u32(p + ".rope.dimension_count_swa", hd_swa > 0 ? hd_swa : cfg.head_dim);
-        const uint32_t rdim_full = cfg.qk_rope_head_dim > 0 ? cfg.qk_rope_head_dim : hd_full;
+        uint32_t rdim_full = cfg.qk_rope_head_dim > 0 ? cfg.qk_rope_head_dim : hd_full;
+        // Detect proportional RoPE rotary dimension from rope_freqs.weight (entries < 1e10 are rotated)
+        if (const auto* rf = archive->find_tensor("rope_freqs.weight"); rf && rf->data && rf->dtype == DType::F32 && !rf->shape.empty()) {
+            const uint32_t nf = static_cast<uint32_t>(rf->shape[0]);
+            const auto* fp = static_cast<const float*>(rf->data);
+            uint32_t n_rot = 0;
+            for (uint32_t i = 0; i < nf; ++i) {
+                if (fp[i] < 1e10f) ++n_rot;
+            }
+            if (n_rot > 0 && n_rot < nf) {
+                rdim_full = n_rot * 2u;
+                cfg.proportional_rope = true;
+            }
+        }
         if (auto it = meta.find(p + ".attention.k_eq_v"); it != meta.end()) {
             cfg.attn_k_eq_v = it->second.as_bool(true);
         } else if (hd_swa > 0 && hd_full > hd_swa) {
-            cfg.attn_k_eq_v = true;
+            bool any_full_missing_v = false;
+            for (uint32_t l = 0; l < cfg.num_layers; ++l) {
+                if (cfg.is_full_attn_layer(l) && cfg.kv_source_layer(l) < 0) {
+                    if (!archive->find_tensor("blk." + std::to_string(l) + ".attn_v.weight")) {
+                        any_full_missing_v = true;
+                    }
+                    break;
+                }
+            }
+            cfg.attn_k_eq_v = any_full_missing_v;
         }
         if (hd_swa > 0 && hd_full != hd_swa) {
             cfg.head_dim = hd_swa;
             cfg.layer_head_dim.resize(cfg.num_layers);
-            cfg.layer_kv_heads.resize(cfg.num_layers);
+            if (!had_kv_arr) cfg.layer_kv_heads.resize(cfg.num_layers);
             cfg.layer_rope_theta.resize(cfg.num_layers);
             cfg.layer_rope_dim.resize(cfg.num_layers);
+            uint32_t max_kv = 0;
             for (uint32_t l = 0; l < cfg.num_layers; ++l) {
                 const bool full = cfg.is_full_attn_layer(l);
                 cfg.layer_head_dim[l] = full ? hd_full : hd_swa;
-                cfg.layer_kv_heads[l] = full ? kv_full : kv_swa;
+                if (!had_kv_arr) cfg.layer_kv_heads[l] = full ? kv_full : kv_swa;
+                max_kv = std::max(max_kv, cfg.layer_kv_heads[l]);
                 cfg.layer_rope_theta[l] = full ? theta_full : theta_swa;
                 cfg.layer_rope_dim[l] = full ? rdim_full : rdim_swa;
             }
-            cfg.num_kv_heads = std::max(kv_swa, kv_full);
+            if (max_kv > 0) cfg.num_kv_heads = max_kv;
         }
     }
     if (cfg.is_mla()) {
@@ -634,7 +683,7 @@ StatusOr<std::unique_ptr<ModelArchive>> load_gguf(const std::string& path) {
         if (archive->find_tensor(bp + "attn_q_norm.weight") != nullptr) cfg.has_qk_norm = true;
         if (archive->find_tensor(bp + "attn_q.bias") != nullptr) cfg.has_qkv_bias = true;
         if (const auto* wq = archive->find_tensor(bp + "attn_q.weight"); wq && !wq->shape.empty()) {
-            const uint64_t q_dim = static_cast<uint64_t>(cfg.num_heads) * cfg.head_dim;
+            const uint64_t q_dim = static_cast<uint64_t>(cfg.num_heads) * cfg.layer_hd(l);
             if (q_dim > 0 && static_cast<uint64_t>(wq->shape[0]) == 2u * q_dim) {
                 cfg.has_attn_output_gate = true;
             }
@@ -657,6 +706,37 @@ StatusOr<std::unique_ptr<ModelArchive>> load_gguf(const std::string& path) {
         const std::string m = it->second.as_str("gpt2");
         tok.model_type = (m == "llama" || m == "spm" || m == "unigram") ? "unigram" : "bpe";
         tok.byte_level_bpe = (m == "gpt2");
+        if (m == "gemma4") tok.spm_space_bpe = true;
+    }
+    // Split fused GGUF blk.{l}.ffn_gate_up_exps.weight [E, 2*FF, H] into separate gate/up views
+    for (uint32_t l = 0; l < cfg.num_layers; ++l) {
+        const std::string bp = "blk." + std::to_string(l) + ".";
+        const WeightTensor* gu = archive->find_tensor(bp + "ffn_gate_up_exps.weight");
+        if (gu && gu->data && gu->shape.size() == 3 && (gu->shape[1] % 2) == 0 &&
+            !archive->find_tensor(bp + "ffn_gate_exps.weight") && !archive->find_tensor(bp + "ffn_up_exps.weight")) {
+            const uint32_t E = static_cast<uint32_t>(gu->shape[0]);
+            const uint32_t ff = static_cast<uint32_t>(gu->shape[1] / 2);
+            const uint32_t H = static_cast<uint32_t>(gu->shape[2]);
+            const std::size_t half_eb = static_cast<std::size_t>(ff) * dtype_nbytes(gu->dtype, H);
+            if (static_cast<std::size_t>(E) * 2u * half_eb <= gu->nbytes) {
+                auto g_sp = std::make_shared<std::vector<uint8_t>>(static_cast<std::size_t>(E) * half_eb);
+                auto u_sp = std::make_shared<std::vector<uint8_t>>(static_cast<std::size_t>(E) * half_eb);
+                const auto* src_p = static_cast<const uint8_t*>(gu->data);
+                for (uint32_t e = 0; e < E; ++e) {
+                    std::memcpy(g_sp->data() + static_cast<std::size_t>(e) * half_eb,
+                                src_p + static_cast<std::size_t>(e) * 2u * half_eb, half_eb);
+                    std::memcpy(u_sp->data() + static_cast<std::size_t>(e) * half_eb,
+                                src_p + (static_cast<std::size_t>(e) * 2u + 1u) * half_eb, half_eb);
+                }
+                archive->owned_buffers.push_back(g_sp);
+                archive->owned_buffers.push_back(u_sp);
+                WeightTensor gw{bp + "ffn_gate_exps.weight", gu->dtype, {static_cast<int64_t>(E), static_cast<int64_t>(ff), static_cast<int64_t>(H)}, g_sp->data(), g_sp->size(), gu->tensor_scale};
+                WeightTensor uw{bp + "ffn_up_exps.weight",   gu->dtype, {static_cast<int64_t>(E), static_cast<int64_t>(ff), static_cast<int64_t>(H)}, u_sp->data(), u_sp->size(), gu->tensor_scale};
+                archive->tensors[gw.name] = std::move(gw);
+                archive->tensors[uw.name] = std::move(uw);
+                archive->tensors.erase(bp + "ffn_gate_up_exps.weight");
+            }
+        }
     }
     if (auto it = meta.find("tokenizer.ggml.tokens"); it != meta.end()) {
         if (auto* arr = std::get_if<std::vector<std::string>>(&it->second.v)) {

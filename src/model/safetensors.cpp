@@ -194,6 +194,8 @@ void parse_hf_config_json(const JsonValue& root, ModelConfig& cfg) {
                 full_rope_theta = static_cast<float>(rt->as_double());
             if (const auto* pf = fl->find("partial_rotary_factor"); pf && pf->is_number())
                 full_rot_frac = static_cast<float>(pf->as_double());
+            if (const auto* rty = fl->find("rope_type"); rty && rty->is_string() && rty->as_string() == "proportional")
+                cfg.proportional_rope = true;
         }
     }
 
@@ -287,6 +289,24 @@ void parse_hf_config_json(const JsonValue& root, ModelConfig& cfg) {
         cfg.qk_norm_add_one = false;
         cfg.has_v_norm = true;
         cfg.attn_scale = 1.0f;
+        read_u32("hidden_size_per_layer_input", cfg.gemma4_ple_dim);
+        read_u32("num_kv_shared_layers", cfg.num_kv_shared_layers);
+        if (cfg.num_kv_shared_layers > 0 && cfg.num_kv_shared_layers < cfg.num_layers) {
+            const uint32_t n_own = cfg.num_layers - cfg.num_kv_shared_layers;
+            cfg.layer_kv_source.assign(cfg.num_layers, -1);
+            for (uint32_t l = n_own; l < cfg.num_layers; ++l) {
+                const bool full = cfg.is_full_attn_layer(l);
+                int32_t src = -1;
+                for (int32_t j = static_cast<int32_t>(n_own) - 1; j >= 0; --j) {
+                    if (cfg.is_full_attn_layer(static_cast<uint32_t>(j)) == full) { src = j; break; }
+                }
+                cfg.layer_kv_source[l] = src;
+            }
+            if (const auto* dw = find_cfg("use_double_wide_mlp"); dw && dw->is_bool() && dw->as_bool() && cfg.intermediate_size > 0) {
+                cfg.layer_ffn_len.assign(cfg.num_layers, cfg.intermediate_size);
+                for (uint32_t l = n_own; l < cfg.num_layers; ++l) cfg.layer_ffn_len[l] = cfg.intermediate_size * 2u;
+            }
+        }
         if (cfg.hidden_size > 0) cfg.embedding_scale = std::sqrt(static_cast<float>(cfg.hidden_size));
         if (cfg.sliding_window > 0 && cfg.sliding_window_pattern == 0 && cfg.layer_is_full_attn.empty()) {
             cfg.sliding_window_pattern = 6;
@@ -424,6 +444,13 @@ void parse_hf_tokenizer_json(const JsonValue& root, TokenizerSpec& tok) {
     if (const auto* dec = root.find("decoder"); dec && dec->is_object()) {
         if (const auto* dt = dec->find("type"); dt && dt->is_string() && dt->as_string() == "ByteLevel") {
             tok.byte_level_bpe = true;
+        }
+    }
+    if (const auto* nrm = root.find("normalizer"); nrm && nrm->is_object()) {
+        if (const auto* nt = nrm->find("type"); nt && nt->is_string() && nt->as_string() == "Replace") {
+            if (const auto* ct = nrm->find("content"); ct && ct->is_string() && ct->as_string() == "\xE2\x96\x81") {
+                tok.spm_space_bpe = true;
+            }
         }
     }
     if (const auto* merges = model->find("merges"); merges && merges->is_array()) {
