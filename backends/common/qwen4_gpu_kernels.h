@@ -7524,6 +7524,7 @@ __device__ __forceinline__ void si_ggml_w32_to_lds_fp16(const uint8_t* row_ptr, 
 }
 #endif
 
+#if defined(__HIPCC__)
 template <int TG, int TU>
 __global__ void __launch_bounds__(128, 4)
 k_moe_grouped_gate_up_act_ggml_wmma_rdna3(const uint4* __restrict__ X_f16,
@@ -7820,6 +7821,7 @@ k_moe_grouped_down_scatter_ggml_wmma_rdna3(const uint4* __restrict__ ActHalf,
     (void)H; (void)FF; (void)top_k; (void)row_bytes; (void)exp_bytes; (void)ActiveExps;
 #endif
 }
+#endif // defined(__HIPCC__)
 
 // ----------------------------------------------------------------------------
 // 4b. Small-Batch (2 <= M <= 6) Deduplicated-Expert MoE Kernels (MTP Verify!)
