@@ -361,6 +361,9 @@ private:
             Device::Nvfp4PlanarInfo down_meta{};
             bool pinned = false;
         } streamed_ffn;
+        // Optional GPU-accelerated async-streamed prefill (M>=16) for CPU-overflow dense layers (e.g. Gemma 4 31B on UMA APU)
+        bool cpu_stream_ffn_ready = false;
+        bool cpu_stream_ffn_pinned = false;
         // MoE FFN
         WeightBuf moe_router;
         WeightBuf moe_router_bias;    // Optional MoE router logit bias [E] F32 (GPT-OSS / Mixtral-bias)
