@@ -8,6 +8,8 @@
 #include <vector>
 
 #include "arch/dflash2.h"
+#include "arch/transformer.h"
+#include "model/safetensors.h"
 #include "hal/registry.h"
 #include "plan/planner.h"
 #include "smoothinfer/quant.h"
@@ -237,8 +239,11 @@ void test_planner_cuda_compact_nvfp4() {
 void test_dflash_attn_gpu_parity() {
     si::DeviceRegistry reg;
     if (!reg.discover().is_ok()) return;
-    si::Device* gpu = reg.find_device("cuda:0");
-    if (!gpu) return;
+    std::vector<si::Device*> devs;
+    if (auto* d = reg.find_device("cuda:0")) devs.push_back(d);
+    if (auto* d = reg.find_device("hip:0")) devs.push_back(d);
+    if (auto* d = reg.find_device("cpu:0")) devs.push_back(d);
+    for (si::Device* gpu : devs) {
 
     constexpr uint32_t R = 16, NH = 32, NKV = 8, HD = 128, WIN = 256;
     const uint32_t gqa = NH / NKV;
@@ -323,9 +328,338 @@ void test_dflash_attn_gpu_parity() {
                 }
             }
         }
-        std::printf("  [DFlash2-Attn-TC ctx=%u..%u] cpu_vs_cuda_diff=%.6f\n", tc.cs, tc.ce, max_diff);
+        std::printf("  [DFlash2-Attn %s ctx=%u..%u] cpu_vs_dev_diff=%.6f\n",
+                    gpu->info().id.c_str(), tc.cs, tc.ce, max_diff);
         CHECK(max_diff < 2e-3f);
     }
+    } // for gpu
+}
+
+void test_dflash2_ops_and_museglimmer_parity() {
+    si::DeviceRegistry reg;
+    if (!reg.discover().is_ok()) return;
+    si::Device* cpu = reg.find_device("cpu:0");
+    si::Device* gpu = reg.find_device("hip:0");
+    if (!gpu) gpu = reg.find_device("cuda:0");
+    if (!cpu || !gpu) return;
+
+    auto run_vec_diff = [](const std::vector<float>& a, const std::vector<float>& b) {
+        float md = 0.0f;
+        for (std::size_t i = 0; i < a.size(); ++i) md = std::max(md, std::fabs(a[i] - b[i]));
+        return md;
+    };
+
+    // 1) op_dflash_tap_copy + op_dflash_conv + op_dflash_conv_add_rmsnorm + op_dflash_kv_store
+    {
+        constexpr uint32_t R = 16, H = 256, TAPS = 4, GS = 16, BLK = 16, NTAPS = 3;
+        const uint32_t ng = H / GS;
+        const uint32_t pitch = 2u * TAPS * ng;
+        std::vector<float> res(20 * H), coef(R * pitch), base(2 * TAPS * H), x_res(R * H), nw(H);
+        for (std::size_t i = 0; i < res.size(); ++i) res[i] = std::sin(static_cast<float>(i) * 0.031f) * 0.5f;
+        for (std::size_t i = 0; i < coef.size(); ++i) coef[i] = std::cos(static_cast<float>(i) * 0.073f) * 0.2f;
+        for (std::size_t i = 0; i < base.size(); ++i) base[i] = std::sin(static_cast<float>(i) * 0.059f) * 0.25f;
+        for (std::size_t i = 0; i < x_res.size(); ++i) x_res[i] = std::cos(static_cast<float>(i) * 0.017f) * 0.4f;
+        for (std::size_t i = 0; i < nw.size(); ++i) nw[i] = 0.8f + 0.3f * std::sin(static_cast<float>(i) * 0.11f);
+
+        auto c_res = *cpu->allocate(res.size() * 4), g_res = *gpu->allocate(res.size() * 4);
+        auto c_tap = *cpu->allocate(R * NTAPS * H * 4), g_tap = *gpu->allocate(R * NTAPS * H * 4);
+        auto c_cf = *cpu->allocate(coef.size() * 4), g_cf = *gpu->allocate(coef.size() * 4);
+        auto c_bk = *cpu->allocate(base.size() * 4), g_bk = *gpu->allocate(base.size() * 4);
+        auto c_out = *cpu->allocate(R * H * 4), g_out = *gpu->allocate(R * H * 4);
+        auto c_xr = *cpu->allocate(x_res.size() * 4), g_xr = *gpu->allocate(x_res.size() * 4);
+        auto c_nw = *cpu->allocate(nw.size() * 4), g_nw = *gpu->allocate(nw.size() * 4);
+        auto c_yn = *cpu->allocate(R * H * 4), g_yn = *gpu->allocate(R * H * 4);
+        std::vector<float> zeros(R * NTAPS * H, 0.0f);
+        CHECK(cpu->copy_to_device(*c_tap, 0, zeros.data(), zeros.size() * 4).is_ok());
+        CHECK(gpu->copy_to_device(*g_tap, 0, zeros.data(), zeros.size() * 4).is_ok());
+        CHECK(cpu->copy_to_device(*c_res, 0, res.data(), res.size() * 4).is_ok());
+        CHECK(gpu->copy_to_device(*g_res, 0, res.data(), res.size() * 4).is_ok());
+        CHECK(cpu->copy_to_device(*c_cf, 0, coef.data(), coef.size() * 4).is_ok());
+        CHECK(gpu->copy_to_device(*g_cf, 0, coef.data(), coef.size() * 4).is_ok());
+        CHECK(cpu->copy_to_device(*c_bk, 0, base.data(), base.size() * 4).is_ok());
+        CHECK(gpu->copy_to_device(*g_bk, 0, base.data(), base.size() * 4).is_ok());
+        CHECK(cpu->copy_to_device(*c_xr, 0, x_res.data(), x_res.size() * 4).is_ok());
+        CHECK(gpu->copy_to_device(*g_xr, 0, x_res.data(), x_res.size() * 4).is_ok());
+        CHECK(cpu->copy_to_device(*c_nw, 0, nw.data(), nw.size() * 4).is_ok());
+        CHECK(gpu->copy_to_device(*g_nw, 0, nw.data(), nw.size() * 4).is_ok());
+
+        CHECK(cpu->op_dflash_tap_copy(cpu->default_stream(), *c_res, *c_tap, 4, R, H, 1, NTAPS).is_ok());
+        CHECK(gpu->op_dflash_tap_copy(gpu->default_stream(), *g_res, *g_tap, 4, R, H, 1, NTAPS).is_ok());
+        CHECK(cpu->op_dflash_conv(cpu->default_stream(), *c_res, *c_cf, *c_bk, *c_out, R, H, pitch, 0, 0, TAPS, GS, BLK).is_ok());
+        CHECK(gpu->op_dflash_conv(gpu->default_stream(), *g_res, *g_cf, *g_bk, *g_out, R, H, pitch, 0, 0, TAPS, GS, BLK).is_ok());
+        CHECK(cpu->op_dflash_conv_add_rmsnorm(cpu->default_stream(), *c_out, *c_cf, *c_bk, *c_xr, *c_nw, *c_yn,
+                                              R, H, pitch, TAPS * ng, TAPS, TAPS, GS, BLK, 1e-6f).is_ok());
+        CHECK(gpu->op_dflash_conv_add_rmsnorm(gpu->default_stream(), *g_out, *g_cf, *g_bk, *g_xr, *g_nw, *g_yn,
+                                              R, H, pitch, TAPS * ng, TAPS, TAPS, GS, BLK, 1e-6f).is_ok());
+        CHECK(gpu->synchronize().is_ok());
+
+        std::vector<float> ct(R * NTAPS * H), gt(R * NTAPS * H), co(R * H), go(R * H), cx(R * H), gx(R * H), cy(R * H), gy(R * H);
+        CHECK(cpu->copy_from_device(ct.data(), *c_tap, 0, ct.size() * 4).is_ok());
+        CHECK(gpu->copy_from_device(gt.data(), *g_tap, 0, gt.size() * 4).is_ok());
+        CHECK(cpu->copy_from_device(co.data(), *c_out, 0, co.size() * 4).is_ok());
+        CHECK(gpu->copy_from_device(go.data(), *g_out, 0, go.size() * 4).is_ok());
+        CHECK(cpu->copy_from_device(cx.data(), *c_xr, 0, cx.size() * 4).is_ok());
+        CHECK(gpu->copy_from_device(gx.data(), *g_xr, 0, gx.size() * 4).is_ok());
+        CHECK(cpu->copy_from_device(cy.data(), *c_yn, 0, cy.size() * 4).is_ok());
+        CHECK(gpu->copy_from_device(gy.data(), *g_yn, 0, gy.size() * 4).is_ok());
+        const float dt = run_vec_diff(ct, gt), dc = run_vec_diff(co, go), dx = run_vec_diff(cx, gx), dy = run_vec_diff(cy, gy);
+        std::printf("  [DFlash2-Conv/Tap %s] tap=%.6f conv=%.6f xres=%.6f ynorm=%.6f\n",
+                    gpu->info().id.c_str(), dt, dc, dx, dy);
+        CHECK(dt < 1e-6f && dc < 1e-5f && dx < 1e-5f && dy < 1e-5f);
+    }
+
+    // 2) op_row_topk parity (cols=5000, k=16, rows=8)
+    {
+        constexpr uint32_t R = 8, C = 5000, K = 16;
+        std::vector<float> logits(R * C);
+        for (std::size_t i = 0; i < logits.size(); ++i) logits[i] = std::sin(static_cast<float>(i) * 0.173f) * 4.0f;
+        auto cl = *cpu->allocate(logits.size() * 4), gl = *gpu->allocate(logits.size() * 4);
+        auto ci = *cpu->allocate(R * K * 4), gi = *gpu->allocate(R * K * 4);
+        auto cv = *cpu->allocate(R * K * 4), gv = *gpu->allocate(R * K * 4);
+        CHECK(cpu->copy_to_device(*cl, 0, logits.data(), logits.size() * 4).is_ok());
+        CHECK(gpu->copy_to_device(*gl, 0, logits.data(), logits.size() * 4).is_ok());
+        CHECK(cpu->op_row_topk(cpu->default_stream(), *cl, *ci, *cv, R, C, K).is_ok());
+        CHECK(gpu->op_row_topk(gpu->default_stream(), *gl, *gi, *gv, R, C, K).is_ok());
+        CHECK(gpu->synchronize().is_ok());
+        std::vector<int32_t> cid(R * K), gid(R * K);
+        std::vector<float> cval(R * K), gval(R * K);
+        CHECK(cpu->copy_from_device(cid.data(), *ci, 0, cid.size() * 4).is_ok());
+        CHECK(gpu->copy_from_device(gid.data(), *gi, 0, gid.size() * 4).is_ok());
+        CHECK(cpu->copy_from_device(cval.data(), *cv, 0, cval.size() * 4).is_ok());
+        CHECK(gpu->copy_from_device(gval.data(), *gv, 0, gval.size() * 4).is_ok());
+        CHECK(cid == gid);
+        CHECK(run_vec_diff(cval, gval) < 1e-6f);
+        std::printf("  [DFlash2-RowTopK %s] exact_ids=%d val_diff=%.6f\n",
+                    gpu->info().id.c_str(), int(cid == gid), run_vec_diff(cval, gval));
+    }
+
+    // 3) op_gemm_nf2g32 (M=1,4,16) + op_fused_gate_up_silu_nf2g32 (M=16) parity
+    {
+        constexpr uint32_t N = 128, K = 256, NG = K / 32u, NT = N / 8u;
+        const std::size_t qs_bytes = static_cast<std::size_t>(NT) * NG * 8u * 8u;
+        const std::size_t sc_bytes = static_cast<std::size_t>(NT) * NG * 8u * 2u;
+        const std::size_t sc_off = (qs_bytes + 15u) & ~std::size_t(15u);
+        std::vector<uint8_t> wg(sc_off + sc_bytes), wu(sc_off + sc_bytes);
+        for (std::size_t i = 0; i < qs_bytes; ++i) {
+            wg[i] = static_cast<uint8_t>((i * 73u + 19u) & 0xFFu);
+            wu[i] = static_cast<uint8_t>((i * 41u + 7u) & 0xFFu);
+        }
+        auto* sg = reinterpret_cast<uint16_t*>(wg.data() + sc_off);
+        auto* su = reinterpret_cast<uint16_t*>(wu.data() + sc_off);
+        for (std::size_t i = 0; i < NT * NG * 8u; ++i) {
+            sg[i] = si::f32_to_f16(0.05f + 0.03f * std::sin(static_cast<float>(i) * 0.13f));
+            su[i] = si::f32_to_f16(0.05f + 0.03f * std::cos(static_cast<float>(i) * 0.17f));
+        }
+        auto c_wg = *cpu->allocate(wg.size()), g_wg = *gpu->allocate(wg.size());
+        auto c_wu = *cpu->allocate(wu.size()), g_wu = *gpu->allocate(wu.size());
+        CHECK(cpu->copy_to_device(*c_wg, 0, wg.data(), wg.size()).is_ok());
+        CHECK(gpu->copy_to_device(*g_wg, 0, wg.data(), wg.size()).is_ok());
+        CHECK(cpu->copy_to_device(*c_wu, 0, wu.data(), wu.size()).is_ok());
+        CHECK(gpu->copy_to_device(*g_wu, 0, wu.data(), wu.size()).is_ok());
+
+        for (uint32_t M : {1u, 4u, 16u}) {
+            std::vector<float> a(M * K);
+            for (std::size_t i = 0; i < a.size(); ++i) a[i] = std::sin(static_cast<float>(i) * 0.067f) * 0.7f;
+            auto ca = *cpu->allocate(a.size() * 4), ga = *gpu->allocate(a.size() * 4);
+            auto cc = *cpu->allocate(M * N * 4), gc = *gpu->allocate(M * N * 4);
+            CHECK(cpu->copy_to_device(*ca, 0, a.data(), a.size() * 4).is_ok());
+            CHECK(gpu->copy_to_device(*ga, 0, a.data(), a.size() * 4).is_ok());
+            CHECK(cpu->op_gemm_nf2g32(cpu->default_stream(), *ca, *c_wg, *cc, M, N, K, sc_off, 1.0f).is_ok());
+            CHECK(gpu->op_gemm_nf2g32(gpu->default_stream(), *ga, *g_wg, *gc, M, N, K, sc_off, 1.0f).is_ok());
+            CHECK(gpu->synchronize().is_ok());
+            std::vector<float> co(M * N), go(M * N);
+            CHECK(cpu->copy_from_device(co.data(), *cc, 0, co.size() * 4).is_ok());
+            CHECK(gpu->copy_from_device(go.data(), *gc, 0, go.size() * 4).is_ok());
+            const float md = run_vec_diff(co, go);
+            std::printf("  [DFlash2-NF2G32 %s M=%u] max_diff=%.6f\n", gpu->info().id.c_str(), M, md);
+            CHECK(md < 5e-3f);
+            if (M == 16u) {
+                CHECK(cpu->op_fused_gate_up_silu_nf2g32(cpu->default_stream(), *ca, *c_wg, sc_off, *c_wu, sc_off, *cc, M, N, K).is_ok());
+                CHECK(gpu->op_fused_gate_up_silu_nf2g32(gpu->default_stream(), *ga, *g_wg, sc_off, *g_wu, sc_off, *gc, M, N, K).is_ok());
+                CHECK(gpu->synchronize().is_ok());
+                CHECK(cpu->copy_from_device(co.data(), *cc, 0, co.size() * 4).is_ok());
+                CHECK(gpu->copy_from_device(go.data(), *gc, 0, go.size() * 4).is_ok());
+                const float mdf = run_vec_diff(co, go);
+                std::printf("  [DFlash2-FusedGU-NF2G32 %s M=16] max_diff=%.6f\n", gpu->info().id.c_str(), mdf);
+                CHECK(mdf < 5e-3f);
+            }
+        }
+    }
+
+    // 4) op_postnorm_add_rmsnorm parity (Muse Glimmer post_add_one=true, next_add_one=false & Gemma4 false/false)
+    {
+        constexpr uint32_t R = 6, C = 512;
+        std::vector<float> a(R * C), b(R * C), wp(C), wn(C);
+        for (std::size_t i = 0; i < a.size(); ++i) {
+            a[i] = std::sin(static_cast<float>(i) * 0.041f);
+            b[i] = std::cos(static_cast<float>(i) * 0.053f);
+        }
+        for (uint32_t c = 0; c < C; ++c) {
+            wp[c] = 0.2f * std::sin(static_cast<float>(c) * 0.07f);
+            wn[c] = 0.9f + 0.1f * std::cos(static_cast<float>(c) * 0.11f);
+        }
+        auto ca = *cpu->allocate(a.size() * 4), ga = *gpu->allocate(a.size() * 4);
+        auto cb = *cpu->allocate(b.size() * 4), gb = *gpu->allocate(b.size() * 4);
+        auto cwp = *cpu->allocate(C * 4), gwp = *gpu->allocate(C * 4);
+        auto cwn = *cpu->allocate(C * 4), gwn = *gpu->allocate(C * 4);
+        auto ch = *cpu->allocate(a.size() * 4), gh = *gpu->allocate(a.size() * 4);
+        auto cy = *cpu->allocate(a.size() * 4), gy = *gpu->allocate(a.size() * 4);
+        CHECK(cpu->copy_to_device(*ca, 0, a.data(), a.size() * 4).is_ok());
+        CHECK(gpu->copy_to_device(*ga, 0, a.data(), a.size() * 4).is_ok());
+        CHECK(cpu->copy_to_device(*cb, 0, b.data(), b.size() * 4).is_ok());
+        CHECK(gpu->copy_to_device(*gb, 0, b.data(), b.size() * 4).is_ok());
+        CHECK(cpu->copy_to_device(*cwp, 0, wp.data(), C * 4).is_ok());
+        CHECK(gpu->copy_to_device(*gwp, 0, wp.data(), C * 4).is_ok());
+        CHECK(cpu->copy_to_device(*cwn, 0, wn.data(), C * 4).is_ok());
+        CHECK(gpu->copy_to_device(*gwn, 0, wn.data(), C * 4).is_ok());
+        for (bool p1 : {true, false}) {
+            CHECK(cpu->op_postnorm_add_rmsnorm(cpu->default_stream(), *ca, *cb, *cwp, *cwn, *ch, *cy, R, C, 1e-8f, p1, 1e-6f, false).is_ok());
+            CHECK(gpu->op_postnorm_add_rmsnorm(gpu->default_stream(), *ga, *gb, *gwp, *gwn, *gh, *gy, R, C, 1e-8f, p1, 1e-6f, false).is_ok());
+            CHECK(gpu->synchronize().is_ok());
+            std::vector<float> cho(R * C), gho(R * C), cyo(R * C), gyo(R * C);
+            CHECK(cpu->copy_from_device(cho.data(), *ch, 0, cho.size() * 4).is_ok());
+            CHECK(gpu->copy_from_device(gho.data(), *gh, 0, gho.size() * 4).is_ok());
+            CHECK(cpu->copy_from_device(cyo.data(), *cy, 0, cyo.size() * 4).is_ok());
+            CHECK(gpu->copy_from_device(gyo.data(), *gy, 0, gyo.size() * 4).is_ok());
+            const float dh = run_vec_diff(cho, gho), dy = run_vec_diff(cyo, gyo);
+            std::printf("  [PostNormAddRMSNorm %s add1=%d] h=%.6f y=%.6f\n", gpu->info().id.c_str(), int(p1), dh, dy);
+            CHECK(dh < 1e-5f && dy < 1e-5f);
+        }
+    }
+}
+
+
+void test_museglimmer_e2e_gpu_parity() {
+    si::DeviceRegistry reg;
+    if (!reg.discover().is_ok()) return;
+    si::Device* cpu = reg.find_device("cpu:0");
+    std::vector<si::Device*> gpus;
+    if (auto* d = reg.find_device("hip:0")) gpus.push_back(d);
+    if (auto* d = reg.find_device("cuda:0")) gpus.push_back(d);
+    if (auto* d = reg.find_device("vulkan:0")) gpus.push_back(d);
+    if (!cpu || gpus.empty()) return;
+
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::temp_directory_path() / "si_test_museglimmer_e2e";
+    fs::create_directories(dir);
+
+    constexpr uint32_t V = 64, H = 128, FF = 256, NH = 4, NKV = 2, HD = 32, NL = 2;
+    {
+        std::ofstream f(dir / "config.json");
+        f << R"({
+  "model_type": "muse_glimmer",
+  "vocab_size": 64,
+  "hidden_size": 128,
+  "intermediate_size": 256,
+  "num_hidden_layers": 2,
+  "num_attention_heads": 4,
+  "num_key_value_heads": 2,
+  "head_dim": 32,
+  "max_position_embeddings": 128,
+  "rms_norm_eps": 1e-6,
+  "post_norm_eps": 1e-8,
+  "qk_scale_factor": 3.87,
+  "output_multiplier": 0.196116,
+  "final_logit_softcapping": 30.0,
+  "sliding_window": 32,
+  "sliding_window_pattern": 2,
+  "layer_rope_theta": [10000.0, 0.0],
+  "tie_word_embeddings": false
+})";
+    }
+
+    // Build single safetensors file with F32 norms + F16 linear/embedding weights
+    struct Entry { std::string name; std::string dtype; std::vector<uint64_t> shape; std::vector<uint8_t> bytes; };
+    std::vector<Entry> ents;
+    auto add_f32 = [&](const std::string& name, std::vector<uint64_t> shape, float base, float amp) {
+        uint64_t n = 1; for (auto s : shape) n *= s;
+        std::vector<uint8_t> b(n * 4);
+        auto* fp = reinterpret_cast<float*>(b.data());
+        for (uint64_t i = 0; i < n; ++i) fp[i] = base + amp * std::sin(static_cast<float>(i + ents.size() * 13) * 0.17f);
+        ents.push_back({name, "F32", std::move(shape), std::move(b)});
+    };
+    auto add_f16 = [&](const std::string& name, std::vector<uint64_t> shape, float amp) {
+        uint64_t n = 1; for (auto s : shape) n *= s;
+        std::vector<uint8_t> b(n * 2);
+        auto* hp = reinterpret_cast<uint16_t*>(b.data());
+        for (uint64_t i = 0; i < n; ++i) hp[i] = si::f32_to_f16(amp * std::sin(static_cast<float>(i + ents.size() * 29) * 0.091f));
+        ents.push_back({name, "F16", std::move(shape), std::move(b)});
+    };
+
+    add_f16("model.embed_tokens.weight", {V, H}, 0.4f);
+    add_f32("model.norm.weight", {H}, 1.0f, 0.05f);
+    add_f16("lm_head.weight", {V, H}, 0.15f);
+    for (uint32_t l = 0; l < NL; ++l) {
+        const std::string p = "model.layers." + std::to_string(l) + ".";
+        add_f32(p + "input_layernorm.weight", {H}, 0.05f, 0.05f);
+        add_f32(p + "post_attention_layernorm.weight", {H}, 0.05f, 0.05f);
+        add_f32(p + "pre_feedforward_layernorm.weight", {H}, 0.05f, 0.05f);
+        add_f32(p + "post_feedforward_layernorm.weight", {H}, 0.05f, 0.05f);
+        add_f16(p + "self_attn.q_proj.weight", {NH * HD, H}, 0.12f);
+        add_f16(p + "self_attn.gate_proj.weight", {NH * HD, H}, 0.12f);
+        add_f16(p + "self_attn.k_proj.weight", {NKV * HD, H}, 0.12f);
+        add_f16(p + "self_attn.v_proj.weight", {NKV * HD, H}, 0.12f);
+        add_f16(p + "self_attn.o_proj.weight", {H, NH * HD}, 0.12f);
+        add_f16(p + "mlp.gate_proj.weight", {FF, H}, 0.10f);
+        add_f16(p + "mlp.up_proj.weight", {FF, H}, 0.10f);
+        add_f16(p + "mlp.down_proj.weight", {H, FF}, 0.10f);
+    }
+
+    std::string hdr = "{";
+    uint64_t off = 0;
+    for (std::size_t i = 0; i < ents.size(); ++i) {
+        if (i) hdr += ",";
+        hdr += "\"" + ents[i].name + "\":{\"dtype\":\"" + ents[i].dtype + "\",\"shape\":[";
+        for (std::size_t j = 0; j < ents[i].shape.size(); ++j) {
+            if (j) hdr += ",";
+            hdr += std::to_string(ents[i].shape[j]);
+        }
+        hdr += "],\"data_offsets\":[" + std::to_string(off) + "," + std::to_string(off + ents[i].bytes.size()) + "]}";
+        off += ents[i].bytes.size();
+    }
+    hdr += "}";
+    while (hdr.size() % 8 != 0) hdr.push_back(' ');
+    {
+        std::ofstream sf(dir / "model.safetensors", std::ios::binary);
+        uint64_t hl = hdr.size();
+        sf.write(reinterpret_cast<const char*>(&hl), 8);
+        sf.write(hdr.data(), static_cast<std::streamsize>(hdr.size()));
+        for (const auto& e : ents) sf.write(reinterpret_cast<const char*>(e.bytes.data()), static_cast<std::streamsize>(e.bytes.size()));
+    }
+
+    auto ar_or = si::load_safetensors(dir.string());
+    CHECK(ar_or.is_ok());
+    if (!ar_or) { fs::remove_all(dir); return; }
+    const auto& cfg = (*ar_or)->config;
+    CHECK(cfg.arch == "museglimmer");
+    CHECK(cfg.embed_norm && cfg.weightless_qk_norm && cfg.separate_attn_gate);
+
+    auto pl_cpu = si::PlacementPlanner::plan(cfg, {cpu}, {});
+    CHECK(pl_cpu.is_ok());
+    auto m_cpu = si::TransformerModel::load(**ar_or, *pl_cpu, 64, si::KVDType::F16);
+    CHECK(m_cpu.is_ok());
+    const std::vector<int32_t> prompt = {1, 5, 11, 17, 23, 31};
+    auto lc = m_cpu ? (*m_cpu)->forward(prompt, 0) : si::StatusOr<std::vector<float>>(si::Status::invalid_argument(""));
+    auto dc = m_cpu ? (*m_cpu)->forward(std::vector<int32_t>{42}, static_cast<uint32_t>(prompt.size())) : si::StatusOr<std::vector<float>>(si::Status::invalid_argument(""));
+    CHECK(lc.is_ok() && dc.is_ok());
+    for (si::Device* gpu : gpus) {
+        auto pl_gpu = si::PlacementPlanner::plan(cfg, {gpu}, {});
+        CHECK(pl_gpu.is_ok());
+        auto m_gpu = si::TransformerModel::load(**ar_or, *pl_gpu, 64, si::KVDType::F16);
+        CHECK(m_gpu.is_ok());
+        if (lc && dc && m_gpu) {
+            auto lg = (*m_gpu)->forward(prompt, 0);
+            auto dg = (*m_gpu)->forward(std::vector<int32_t>{42}, static_cast<uint32_t>(prompt.size()));
+            CHECK(lg.is_ok() && dg.is_ok());
+            float md_pref = 0.0f, md_dec = 0.0f;
+            if (lg) for (std::size_t i = 0; i < lc->size(); ++i) md_pref = std::max(md_pref, std::fabs((*lc)[i] - (*lg)[i]));
+            if (dg) for (std::size_t i = 0; i < dc->size(); ++i) md_dec = std::max(md_dec, std::fabs((*dc)[i] - (*dg)[i]));
+            std::printf("  [MuseGlimmer-E2E %s vs cpu:0] prefill_diff=%.6f decode_diff=%.6f\n",
+                        gpu->info().id.c_str(), md_pref, md_dec);
+            CHECK(md_pref < 5e-3f && md_dec < 5e-3f);
+        }
+    }
+    fs::remove_all(dir);
 }
 
 } // namespace
@@ -336,6 +670,8 @@ int main() {
     test_selector_greedy_walk();
     test_planner_cuda_compact_nvfp4();
     test_dflash_attn_gpu_parity();
+    test_dflash2_ops_and_museglimmer_parity();
+    test_museglimmer_e2e_gpu_parity();
     if (g_fails > 0) {
         std::cerr << "test_dflash2: " << g_fails << " failures\n";
         return 1;
