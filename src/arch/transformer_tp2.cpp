@@ -54,9 +54,10 @@ uint64_t tp2_dtype_to_quant_bit(DType dt) noexcept {
         case DType::IQ1_M:    return QuantBit::IQ1_M;
         case DType::IQ4_NL:   return QuantBit::IQ4_NL;
         case DType::IQ4_XS:   return QuantBit::IQ4_XS;
-        case DType::MXFP4:    return QuantBit::MXFP4;
-        case DType::MXFP8:    return QuantBit::MXFP8;
-        case DType::NVFP4:    return QuantBit::NVFP4;
+        case DType::MXFP4:       return QuantBit::MXFP4;
+        case DType::MXFP8:       return QuantBit::MXFP8;
+        case DType::NVFP4:       return QuantBit::NVFP4;
+        case DType::NVFP4_SPLIT: return QuantBit::NVFP4_SPLIT;
         default:              return 0;
     }
 }
@@ -228,7 +229,7 @@ StatusOr<WeightBuf> tp2_upload_col_ranges(Device& dev, const WeightTensor& wt,
     const std::size_t src_rb = dtype_nbytes(wt.dtype, static_cast<std::size_t>(total_cols));
     const auto* src_bytes = static_cast<const uint8_t*>(wt.data);
 
-    if (all_aligned && (wt.dtype == DType::MXFP8 || wt.dtype == DType::NVFP4)) {
+    if (all_aligned && (wt.dtype == DType::MXFP8 || wt.dtype == DType::NVFP4_SPLIT)) {
         // Per-row split layout: [data_plane | scale_plane]
         const bool is_mx8 = (wt.dtype == DType::MXFP8);
         const std::size_t src_data_b = is_mx8 ? static_cast<std::size_t>(total_cols) : static_cast<std::size_t>(total_cols >> 1u);
@@ -2782,7 +2783,7 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_tp2(
                 } else {
                     const bool same_dt = (lw.wq.dtype == lw.wk.dtype && lw.wq.dtype == lw.wv.dtype &&
                                           (!lw.w_attn_gate.buf || lw.wq.dtype == lw.w_attn_gate.dtype));
-                    if (same_dt && (lw.wq.dtype == DType::NVFP4 || lw.wq.dtype == DType::MXFP8) &&
+                    if (same_dt && (lw.wq.dtype == DType::NVFP4_SPLIT || lw.wq.dtype == DType::MXFP8) &&
                         seq_q >= 1u && seq_q <= 6u) {
                         Buffer* g_out = nullptr;
                         if (lw.w_attn_gate.buf) {
@@ -2858,7 +2859,7 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_tp2(
                                                   .sliding_window = cfg_.layer_sw(l),
                                                   .logit_softcap = cfg_.attn_logit_softcapping,
                                                   .kv_dtype = kv_cache_.kv_dtype()}))) return st;
-                const bool wo_f16_preq = (lw.wo.dtype == DType::NVFP4 || lw.wo.dtype == DType::MXFP8) && seq_q <= 6u;
+                const bool wo_f16_preq = (lw.wo.dtype == DType::NVFP4_SPLIT || lw.wo.dtype == DType::MXFP8) && seq_q <= 6u;
                 if (lw.attn_has_output_gate || lw.w_attn_gate.buf) {
                     if (!(st = devs[r]->op_sigmoid_mul(*streams[r], *scs[r]->q_gate, **ao,
                                                        {.rows = seq_q, .cols = sq_dim, .emit_f16_preq = wo_f16_preq}))) return st;
@@ -2925,7 +2926,7 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_tp2(
             BufferPtr ffn_norm_fused[2];
             if (!cfg_.is_hc() && lws[0]->post_attn_norm.buf && lws[0]->has_ffn && lws[0]->ffn_norm.buf) {
                 const bool emit_f16 = (!lws[0]->is_moe_layer &&
-                                       (lws[0]->ffn_up.dtype == DType::NVFP4 || lws[0]->ffn_up.dtype == DType::MXFP8) &&
+                                       (lws[0]->ffn_up.dtype == DType::NVFP4_SPLIT || lws[0]->ffn_up.dtype == DType::MXFP8) &&
                                        seq_q <= 6u);
                 const bool deferred_ar = (!lws[0]->is_gdn && seq_q >= 1u && seq_q <= 6u && H <= 8192u && (H & 7u) == 0u);
                 if (deferred_ar) {
@@ -3062,9 +3063,9 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_tp2(
                 if (lw.ffn_gate.buf) {
                     bool fused_gu_done = false;
                     if (!cfg_.use_gelu && lw.ffn_gate.dtype == lw.ffn_up.dtype &&
-                        (lw.ffn_gate.dtype == DType::NVFP4 || lw.ffn_gate.dtype == DType::MXFP8) &&
+                        (lw.ffn_gate.dtype == DType::NVFP4_SPLIT || lw.ffn_gate.dtype == DType::MXFP8) &&
                         seq_q >= 1u && seq_q <= 6u) {
-                        const bool emit_down_f16 = (lw.ffn_down.dtype == DType::NVFP4 || lw.ffn_down.dtype == DType::MXFP8);
+                        const bool emit_down_f16 = (lw.ffn_down.dtype == DType::NVFP4_SPLIT || lw.ffn_down.dtype == DType::MXFP8);
                         Status fg = devs[r]->op_fused_gate_up_silu_scaled(
                             *streams[r], *ffn_norm_b[r], *lw.ffn_gate.buf, *lw.ffn_up.buf, **ab,
                             seq_q, ff, H, lw.ffn_gate.dtype,
@@ -3154,9 +3155,9 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_tp2(
                     }
                     return (slot && slot->host_ptr()) ? static_cast<float*>(slot->host_ptr()) : nullptr;
                 };
-                float* rl_ptr  = ensure_pin(sc0.moe_rl_pin, rl_bytes);
-                float* lat_ptr = ensure_pin(sc0.moe_lat_pin, exp_bytes_tok);
-                float* out_ptr = ensure_pin(sc0.moe_out_pin, exp_bytes_tok);
+                float* rl_ptr  = ensure_pin(sc0.moe_rl_pin[0], rl_bytes);
+                float* lat_ptr = ensure_pin(sc0.moe_lat_pin[0], exp_bytes_tok);
+                float* out_ptr = ensure_pin(sc0.moe_out_pin[0], exp_bytes_tok);
                 std::vector<float> rl_fb, lat_fb, out_fb;
                 if (!rl_ptr)  { rl_fb.resize(static_cast<std::size_t>(seq_q) * E); rl_ptr = rl_fb.data(); }
                 if (!lat_ptr) { lat_fb.resize(static_cast<std::size_t>(seq_q) * exp_dim); lat_ptr = lat_fb.data(); }
@@ -3446,7 +3447,7 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_tp2(
             if (!cfg_.is_hc() && lws[0]->post_ffn_norm.buf && (l + 1u < cfg_.num_layers) &&
                 !layers_[l + 1u].ple.active && layers_[l + 1u].attn_norm.buf) {
                 LayerWeights* nlws[2] = {&layers_[l + 1u], &tp_peer_layers_[l + 1u]};
-                const bool emit_f16 = ((nlws[0]->wq.dtype == DType::NVFP4 || nlws[0]->wq.dtype == DType::MXFP8) &&
+                const bool emit_f16 = ((nlws[0]->wq.dtype == DType::NVFP4_SPLIT || nlws[0]->wq.dtype == DType::MXFP8) &&
                                        seq_q <= 6u);
                 const bool deferred_ar = (!lws[0]->is_moe_layer && seq_q >= 1u && seq_q <= 6u && H <= 8192u && (H & 7u) == 0u);
                 if (deferred_ar) {

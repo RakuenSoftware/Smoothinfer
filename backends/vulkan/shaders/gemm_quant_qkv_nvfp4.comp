@@ -1,0 +1,95 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer BufA  { vec4 A4[]; };
+layout(set = 0, binding = 1) readonly buffer BufWq { uint Wq[]; };
+layout(set = 0, binding = 2) readonly buffer BufWk { uint Wk[]; };
+layout(set = 0, binding = 3) readonly buffer BufWv { uint Wv[]; };
+layout(set = 0, binding = 4) writeonly buffer BufQ { float Q[]; };
+layout(set = 0, binding = 5) writeonly buffer BufK { float K_out[]; };
+layout(set = 0, binding = 6) writeonly buffer BufV { float V[]; };
+
+layout(push_constant) uniform Push {
+    uint Q_dim;
+    uint KV_dim;
+    uint K;
+} pc;
+
+float fp8_e4m3_pos_to_f32(uint u) {
+    uint v = u & 0x7Fu;
+    uint e = (v >> 3u) & 0x0Fu;
+    uint m = v & 0x07u;
+    if (e == 0u) return float(m) * (1.0 / 512.0);
+    return uintBitsToFloat(((e + 120u) << 23u) | (m << 20u));
+}
+
+float e2m1_x2(uint nib) {
+    float mag2 = float((0xC8643210u >> ((nib & 7u) << 2u)) & 0xFu);
+    return ((nib & 8u) != 0u) ? -mag2 : mag2;
+}
+
+float dot8_x2(vec4 x0, vec4 x1, uint w) {
+    return fma(x0.x, e2m1_x2( w         & 0x0Fu),
+           fma(x0.y, e2m1_x2((w >>  4u) & 0x0Fu),
+           fma(x0.z, e2m1_x2((w >>  8u) & 0x0Fu),
+           fma(x0.w, e2m1_x2((w >> 12u) & 0x0Fu),
+           fma(x1.x, e2m1_x2((w >> 16u) & 0x0Fu),
+           fma(x1.y, e2m1_x2((w >> 20u) & 0x0Fu),
+           fma(x1.z, e2m1_x2((w >> 24u) & 0x0Fu),
+               x1.w * e2m1_x2((w >> 28u) & 0x0Fu))))))));
+}
+
+uint read_w(uint which, uint idx) {
+    if (which == 0u) return Wq[idx];
+    if (which == 1u) return Wk[idx];
+    return Wv[idx];
+}
+
+void write_out(uint which, uint idx, float v) {
+    if (which == 0u) Q[idx] = v;
+    else if (which == 1u) K_out[idx] = v;
+    else V[idx] = v;
+}
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint ly   = gl_LocalInvocationID.y;
+    uint total_n = pc.Q_dim + 2u * pc.KV_dim;
+    uint gcol = (gl_WorkGroupID.x * 4u + ly) * 2u;
+    if (gcol >= total_n) return;
+
+    uint which = (gcol < pc.Q_dim) ? 0u : ((gcol < pc.Q_dim + pc.KV_dim) ? 1u : 2u);
+    uint lcol  = (which == 0u) ? gcol : ((which == 1u) ? (gcol - pc.Q_dim) : (gcol - pc.Q_dim - pc.KV_dim));
+    uint seg_n = (which == 0u) ? pc.Q_dim : pc.KV_dim;
+    bool has1  = (lcol + 1u < seg_n);
+
+    uint nb64      = pc.K >> 6u;
+    uint row_words = nb64 * 10u;
+    uint base0     = lcol * row_words;
+    uint base1     = has1 ? (base0 + row_words) : base0;
+    uint sb        = lane & 3u;
+
+    float acc0 = 0.0, acc1 = 0.0;
+    for (uint blk = lane >> 2u; blk < nb64; blk += 8u) {
+        uint b0 = base0 + blk * 10u;
+        uint b1 = base1 + blk * 10u;
+        uint ab = (blk << 4u) + (sb << 2u);
+        vec4 x0 = A4[ab + 0u], x1 = A4[ab + 1u], x2 = A4[ab + 2u], x3 = A4[ab + 3u];
+        float sc0 = 0.5 * uintBitsToFloat(read_w(which, b0 + 0u)) * fp8_e4m3_pos_to_f32((read_w(which, b0 + 1u) >> (sb * 8u)) & 0xFFu);
+        acc0 = fma(dot8_x2(x0, x1, read_w(which, b0 + 2u + (sb << 1u)))
+                 + dot8_x2(x2, x3, read_w(which, b0 + 3u + (sb << 1u))), sc0, acc0);
+        if (has1) {
+            float sc1 = 0.5 * uintBitsToFloat(read_w(which, b1 + 0u)) * fp8_e4m3_pos_to_f32((read_w(which, b1 + 1u) >> (sb * 8u)) & 0xFFu);
+            acc1 = fma(dot8_x2(x0, x1, read_w(which, b1 + 2u + (sb << 1u)))
+                     + dot8_x2(x2, x3, read_w(which, b1 + 3u + (sb << 1u))), sc1, acc1);
+        }
+    }
+    float s0 = subgroupAdd(acc0);
+    float s1 = has1 ? subgroupAdd(acc1) : 0.0;
+    if (lane == 0u) {
+        write_out(which, lcol, s0);
+        if (has1) write_out(which, lcol + 1u, s1);
+    }
+}

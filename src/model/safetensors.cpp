@@ -373,6 +373,7 @@ void unpack_quantized_safetensors(ModelArchive& archive) {
     const auto& cfg = archive.config;
     std::vector<std::string> fp8_targets;
     std::vector<std::string> mxfp8_targets;
+    std::vector<std::string> nvfp4_split_targets;
     std::vector<std::string> nvfp4_targets;
     std::vector<std::string> qweight_targets;
 
@@ -386,12 +387,15 @@ void unpack_quantized_safetensors(ModelArchive& archive) {
                        wt.shape[0] == sc->shape[0] && sc->shape[1] * 32 == wt.shape[1]) {
                 mxfp8_targets.push_back(name);
             }
-        } else if (wt.dtype == DType::I8 && name.ends_with(".weight")) {
+        } else if (wt.dtype == DType::I8 && name.ends_with(".weight") && wt.shape.size() == 2) {
             const auto* sc = archive.find_tensor(name + "_scale");
-            const auto* s2 = archive.find_tensor(name + "_scale_2");
-            if (sc && s2 && sc->dtype == DType::FP8_E4M3 && wt.shape.size() == 2 && sc->shape.size() == 2 &&
-                wt.shape[0] == sc->shape[0] && sc->shape[1] * 8 == wt.shape[1]) {
-                nvfp4_targets.push_back(name);
+            if (sc && sc->dtype == DType::FP8_E4M3 && sc->shape.size() == 2 &&
+                sc->shape[0] == wt.shape[0] && sc->shape[1] * 8 == wt.shape[1]) {
+                if (cfg.arch == "muse_glimmer" && archive.find_tensor(name + "_scale_2") != nullptr) {
+                    nvfp4_split_targets.push_back(name);
+                } else if (((wt.shape[1] * 2) % 64) == 0) {
+                    nvfp4_targets.push_back(name);
+                }
             }
         } else if (wt.dtype == DType::I32 && name.ends_with(".qweight")) {
             qweight_targets.push_back(name);
@@ -435,11 +439,11 @@ void unpack_quantized_safetensors(ModelArchive& archive) {
         SI_LOG_INFO("Packed %zu ModelOpt MXFP8 tensors into native per-row split DType::MXFP8", mxfp8_targets.size());
     }
 
-    // 0b. ModelOpt NVFP4 (group=16): pack [N, K/2] U8 E2M1 + [N, K/16] FP8_E4M3 + F32 scale_2 -> per-row split DType::NVFP4
-    if (!nvfp4_targets.empty()) {
-        std::sort(nvfp4_targets.begin(), nvfp4_targets.end());
+    // 0b. Muse Glimmer ModelOpt NVFP4 (group=16): pack [N, K/2] U8 E2M1 + [N, K/16] FP8_E4M3 + F32 scale_2 -> per-row split DType::NVFP4_SPLIT
+    if (!nvfp4_split_targets.empty()) {
+        std::sort(nvfp4_split_targets.begin(), nvfp4_split_targets.end());
         ThreadPool pool;
-        for (const std::string& wname : nvfp4_targets) {
+        for (const std::string& wname : nvfp4_split_targets) {
             const WeightTensor* w_t = archive.find_tensor(wname);
             const WeightTensor* s_t = archive.find_tensor(wname + "_scale");
             const WeightTensor* s2_t = archive.find_tensor(wname + "_scale_2");
@@ -464,7 +468,7 @@ void unpack_quantized_safetensors(ModelArchive& archive) {
             archive.owned_buffers.push_back(sp);
             WeightTensor packed;
             packed.name = wname;
-            packed.dtype = DType::NVFP4;
+            packed.dtype = DType::NVFP4_SPLIT;
             packed.shape = {static_cast<int64_t>(N), static_cast<int64_t>(K)};
             packed.data = sp->data();
             packed.nbytes = sp->size();
@@ -475,7 +479,40 @@ void unpack_quantized_safetensors(ModelArchive& archive) {
             const std::string pfx = wname.substr(0, wname.size() - std::strlen(".weight"));
             archive.tensors.erase(pfx + ".input_scale");
         }
-        SI_LOG_INFO("Packed %zu ModelOpt NVFP4 tensors into native per-row split DType::NVFP4", nvfp4_targets.size());
+        SI_LOG_INFO("Packed %zu ModelOpt NVFP4 tensors into native per-row split DType::NVFP4_SPLIT", nvfp4_split_targets.size());
+    }
+
+    // 0c. HuggingFace / NVIDIA ModelOpt NVFP4: U8 [N, K/2] + FP8_E4M3 weight_scale [N, K/16] + optional F32 weight_scale_2
+    //     Packed directly in parallel into contiguous DType::NVFP4 (BlockNVFP4, 40B/64 elems, zero F32 blowup!).
+    for (const std::string& wname : nvfp4_targets) {
+        const WeightTensor* w_t = archive.find_tensor(wname);
+        const WeightTensor* s_t = archive.find_tensor(wname + "_scale");
+        const WeightTensor* s2_t = archive.find_tensor(wname + "_scale_2");
+        if (!w_t || !s_t) continue;
+        const uint32_t N = static_cast<uint32_t>(w_t->shape[0]);
+        const uint32_t K = static_cast<uint32_t>(w_t->shape[1] * 2);
+        const float scale2 = (s2_t && s2_t->data) ? read_scalar_f32(*s2_t, 0) : 1.0f;
+        const std::size_t out_bytes = static_cast<std::size_t>(N) * dtype_nbytes(DType::NVFP4, K);
+        auto sp = std::make_shared<std::vector<uint8_t>>(out_bytes);
+        pack_modelopt_nvfp4(static_cast<const uint8_t*>(w_t->data),
+                            static_cast<const uint8_t*>(s_t->data),
+                            scale2, sp->data(), N, K);
+        archive.owned_buffers.push_back(sp);
+        WeightTensor packed;
+        packed.name = wname;
+        packed.dtype = DType::NVFP4;
+        packed.shape = {static_cast<int64_t>(N), static_cast<int64_t>(K)};
+        packed.data = sp->data();
+        packed.nbytes = sp->size();
+        archive.tensors[wname] = std::move(packed);
+        archive.tensors.erase(wname + "_scale");
+        archive.tensors.erase(wname + "_scale_2");
+        const std::string prefix = wname.substr(0, wname.size() - std::strlen(".weight"));
+        archive.tensors.erase(prefix + ".input_scale");
+    }
+    if (!nvfp4_targets.empty()) {
+        SI_LOG_INFO("Packed %zu ModelOpt NVFP4 Safetensors tensors directly into native DType::NVFP4",
+                    nvfp4_targets.size());
     }
 
     // 1. Blockwise FP8 (DeepSeek-V3 / Qwen3-FP8): W[r, c] = fp8(q[r,c]) * scale_inv[r/br, c/bc]

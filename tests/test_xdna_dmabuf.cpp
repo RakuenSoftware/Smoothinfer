@@ -327,6 +327,110 @@ int main() {
         SI_CHECK(max_diff < 0.08f);
     }
 
+    // 8. True 3-way concurrent N-split (hip:0 + xdna:0 + cpu:0) using DeviceLocal GPU weights +
+    //    UnifiedShared WB-cached A/C + compact co_tail_host B tail (exact production ffn_up contract!)
+    if (si::Device* hip = reg.find_device("hip:0"); hip && reg.find_device("cpu:0")) {
+        si::Device* cpu = reg.find_device("cpu:0");
+        struct LocalView final : public si::Buffer {
+            si::Device& d; void* ptr; std::size_t sz;
+            LocalView(si::Device& dev, void* p, std::size_t n) : d(dev), ptr(p), sz(n) {}
+            si::Device& device() const noexcept override { return d; }
+            std::size_t size_bytes() const noexcept override { return sz; }
+            si::MemDomain domain() const noexcept override { return si::MemDomain::UnifiedShared; }
+            void* host_ptr() const noexcept override { return ptr; }
+            void* native_handle() const noexcept override { return ptr; }
+        };
+
+        for (si::DType dt : {si::DType::Q8_0, si::DType::Q4_K}) {
+            constexpr uint32_t M = 136, N = 1536, K = 512;
+            constexpr uint32_t n_gpu = 512, n_npu = 512, n_cpu = 512;
+            const std::size_t rb = si::dtype_nbytes(dt, K);
+
+            auto a_sh = *hip->allocate(static_cast<std::size_t>(M) * K * sizeof(float), si::MemDomain::UnifiedShared);
+            auto c_sh = *hip->allocate(static_cast<std::size_t>(M) * N * sizeof(float), si::MemDomain::UnifiedShared);
+            auto g_dl = *hip->allocate(static_cast<std::size_t>(M) * N * sizeof(float), si::MemDomain::DeviceLocal);
+            auto b_dl = *hip->allocate(static_cast<std::size_t>(N) * rb, si::MemDomain::DeviceLocal);
+            SI_CHECK(a_sh->host_ptr() != nullptr && c_sh->host_ptr() != nullptr);
+
+            auto* af = static_cast<float*>(a_sh->host_ptr());
+            for (std::size_t i = 0; i < static_cast<std::size_t>(M) * K; ++i)
+                af[i] = static_cast<float>(static_cast<int>((i * 19 + 5) % 23) - 11) * 0.03f;
+
+            std::vector<uint8_t> bq(static_cast<std::size_t>(N) * rb);
+            for (uint32_t r = 0; r < N; ++r) {
+                if (dt == si::DType::Q8_0) {
+                    for (uint32_t blk = 0; blk < K / 32u; ++blk) {
+                        uint8_t* pblk = bq.data() + static_cast<std::size_t>(r) * rb + blk * 34u;
+                        pblk[0] = 0x00; pblk[1] = 0x30; // 0.125
+                        for (uint32_t j = 0; j < 32u; ++j)
+                            pblk[2 + j] = static_cast<uint8_t>(static_cast<int8_t>(((r * 7 + blk * 13 + j * 3) % 19) - 9));
+                    }
+                } else {
+                    for (uint32_t blk = 0; blk < K / 256u; ++blk) {
+                        uint8_t* pblk = bq.data() + static_cast<std::size_t>(r) * rb + blk * 144u;
+                        pblk[0] = 0x00; pblk[1] = 0x30; pblk[2] = 0x00; pblk[3] = 0x2C;
+                        for (uint32_t s_i = 0; s_i < 12u; ++s_i) pblk[4 + s_i] = static_cast<uint8_t>((r + blk + s_i * 5) & 0x3Fu);
+                        for (uint32_t q_i = 0; q_i < 128u; ++q_i) pblk[16 + q_i] = static_cast<uint8_t>((r * 3 + q_i * 7) & 0xFFu);
+                    }
+                }
+            }
+            SI_CHECK(hip->copy_to_device(*b_dl, 0, bq.data(), bq.size()).is_ok());
+            std::memset(c_sh->host_ptr(), 0, static_cast<std::size_t>(M) * N * sizeof(float));
+            SI_CHECK(hip->synchronize().is_ok());
+
+            // Compact host tail copy covering rows [n_gpu .. N)
+            std::vector<uint8_t> co_tail(bq.begin() + static_cast<std::ptrdiff_t>(n_gpu * rb), bq.end());
+
+            si::Status gst = si::Status::ok(), nst = si::Status::ok();
+            std::thread tg([&] {
+                // Mirror production: full gate GEMM + strided up[0..n_gpu) reusing cached A16!
+                gst = hip->op_gemm(hip->default_stream(), *a_sh, *b_dl, *g_dl,
+                                   {.M = M, .N = N, .K = K, .trans_b = true, .b_dtype = dt});
+                if (gst) {
+                    gst = hip->op_gemm(hip->default_stream(), *a_sh, *b_dl, *c_sh,
+                                       {.M = M, .N = n_gpu, .K = K, .trans_b = true,
+                                        .b_dtype = dt, .reuse_a_preq = true, .ldc = N});
+                }
+                if (gst) gst = hip->synchronize();
+            });
+            std::thread tn([&] {
+                LocalView av(*xdna, a_sh->host_ptr(), a_sh->size_bytes());
+                LocalView bv(*xdna, co_tail.data(), static_cast<std::size_t>(n_npu) * rb);
+                LocalView cv(*xdna, c_sh->host_ptr(), c_sh->size_bytes());
+                nst = xdna->op_gemm(xdna->default_stream(), av, bv, cv,
+                                    {.M = M, .N = n_npu, .K = K, .trans_b = true, .b_dtype = dt,
+                                     .ldc = N, .c_col_offset = n_gpu, .max_threads = 1u});
+            });
+            LocalView av_c(*cpu, a_sh->host_ptr(), a_sh->size_bytes());
+            LocalView bv_c(*cpu, co_tail.data() + static_cast<std::size_t>(n_npu) * rb, static_cast<std::size_t>(n_cpu) * rb);
+            LocalView cv_c(*cpu, c_sh->host_ptr(), c_sh->size_bytes());
+            si::Status cst = cpu->op_gemm(cpu->default_stream(), av_c, bv_c, cv_c,
+                                          {.M = M, .N = n_cpu, .K = K, .trans_b = true, .b_dtype = dt,
+                                           .ldc = N, .c_col_offset = n_gpu + n_npu, .max_threads = 3u});
+            tn.join();
+            tg.join();
+            SI_CHECK(gst.is_ok());
+            SI_CHECK(nst.is_ok());
+            SI_CHECK(cst.is_ok());
+
+            auto ref_c = *cpu->allocate(static_cast<std::size_t>(M) * N * sizeof(float));
+            LocalView bfull_c(*cpu, bq.data(), bq.size());
+            SI_CHECK(cpu->op_gemm(cpu->default_stream(), av_c, bfull_c, *ref_c,
+                                  {.M = M, .N = N, .K = K, .trans_b = true, .b_dtype = dt}).is_ok());
+            const auto* got = static_cast<const float*>(c_sh->host_ptr());
+            const auto* ref = static_cast<const float*>(ref_c->host_ptr());
+            float max_diff = 0.0f, max_ref = 1e-6f;
+            for (std::size_t i = 0; i < static_cast<std::size_t>(M) * N; ++i) {
+                max_diff = std::max(max_diff, std::fabs(got[i] - ref[i]));
+                max_ref = std::max(max_ref, std::fabs(ref[i]));
+            }
+            const float rel = max_diff / max_ref;
+            std::cout << "  [OK] 3-way concurrent N-split (hip:0+xdna:0+cpu:0, 136x1536x512 "
+                      << si::dtype_name(dt) << ") max_diff=" << max_diff << " rel=" << rel << "\n";
+            SI_CHECK(rel < 0.01f);
+        }
+    }
+
     std::cout << "PASS test_xdna_dmabuf\n";
     return 0;
 }

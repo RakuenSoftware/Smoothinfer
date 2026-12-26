@@ -123,6 +123,37 @@ StatusOr<PlacementPlan> PlacementPlanner::plan(const ModelConfig& cfg,
     }
 
     if (!opts.preserve_device_order && opts.split_ratios.empty()) {
+        // Deduplicate Vulkan GPUs that alias a native GPU backend (cuda/hip/xpu) on the exact
+        // same physical GPU so auto-placement never splits a single GPU 50/50 in PP mode!
+        auto is_native_gpu = [](const Device* d) {
+            const auto& bn = d->info().backend_name;
+            return (d->info().kind == DeviceKind::DiscreteGpu || d->info().kind == DeviceKind::IntegratedGpu) &&
+                   (bn == "cuda" || bn == "hip" || bn == "xpu");
+        };
+        std::vector<Device*> deduped;
+        deduped.reserve(usable.size());
+        for (Device* d : usable) {
+            bool shadowed = false;
+            if (d->info().backend_name == "vulkan" &&
+                (d->info().kind == DeviceKind::DiscreteGpu || d->info().kind == DeviceKind::IntegratedGpu)) {
+                for (Device* other : usable) {
+                    if (other == d || !is_native_gpu(other) || other->info().kind != d->info().kind) continue;
+                    const bool same_arch = (!d->info().arch.empty() && d->info().arch == other->info().arch);
+                    const bool same_igpu_grp = (d->info().kind == DeviceKind::IntegratedGpu &&
+                                                d->info().coherent_host_group_id != 0 &&
+                                                d->info().coherent_host_group_id == other->info().coherent_host_group_id);
+                    const bool same_vendor_idx = (!d->info().vendor.empty() && d->info().vendor == other->info().vendor &&
+                                                  d->info().device_index == other->info().device_index);
+                    if (same_arch || same_igpu_grp || same_vendor_idx) {
+                        shadowed = true;
+                        break;
+                    }
+                }
+            }
+            if (!shadowed) deduped.push_back(d);
+        }
+        usable = std::move(deduped);
+
         std::sort(usable.begin(), usable.end(), [](const Device* a, const Device* b) {
             const int pa = kind_priority(a->info().kind);
             const int pb = kind_priority(b->info().kind);

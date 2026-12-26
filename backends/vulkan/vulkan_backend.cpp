@@ -33,6 +33,10 @@
 #include "gemm_quant_q4_k_spv.hpp"
 #include "gemm_quant_gate_up_silu_q4_k_spv.hpp"
 #include "gemm_quant_gate_up_silu_q8_0_spv.hpp"
+#include "gemm_quant_gate_up_silu_nvfp4_spv.hpp"
+#include "gemm_quant_nvfp4_spv.hpp"
+#include "gemm_quant_nvfp4_mrow_spv.hpp"
+#include "gemm_quant_qkv_nvfp4_spv.hpp"
 #include "gemm_quant_q6_k_mrow_spv.hpp"
 #include "gemm_quant_q6_k_spv.hpp"
 #include "gemm_quant_q4_k_mrow_spv.hpp"
@@ -45,6 +49,7 @@
 #include "gemm_spv.hpp"
 #include "kv_store_spv.hpp"
 #include "qk_norm_rope_spv.hpp"
+#include "qk_norm_rope_kv_store_spv.hpp"
 #include "rmsnorm_spv.hpp"
 #include "rope_spv.hpp"
 #include "scale_bias_add_spv.hpp"
@@ -201,13 +206,17 @@ public:
             destroy_pipeline(pipe_gemm_quant_q8_0_);
             destroy_pipeline(pipe_gemm_quant_q4_k_);
             destroy_pipeline(pipe_gemm_quant_q6_k_);
+            destroy_pipeline(pipe_gemm_quant_nvfp4_);
             for (auto& mp : pipe_gemm_quant_q8_0_mrow_) destroy_pipeline(mp);
             for (auto& mp : pipe_gemm_quant_q4_k_mrow_) destroy_pipeline(mp);
             for (auto& mp : pipe_gemm_quant_q6_k_mrow_) destroy_pipeline(mp);
+            for (auto& mp : pipe_gemm_quant_nvfp4_mrow_) destroy_pipeline(mp);
             for (auto& qp : pipe_qkv_q4_k_) destroy_pipeline(qp);
             destroy_pipeline(pipe_qkv_q8_0_);
+            destroy_pipeline(pipe_qkv_nvfp4_);
             destroy_pipeline(pipe_gate_up_silu_q4_k_);
             destroy_pipeline(pipe_gate_up_silu_q8_0_);
+            destroy_pipeline(pipe_gate_up_silu_nvfp4_);
             for (auto& wp : pipe_gemm_quant_wmma_) destroy_pipeline(wp);
             for (auto& wp : pipe_gemm_quant_wmma_m16_) destroy_pipeline(wp);
             destroy_pipeline(pipe_attention_);
@@ -220,6 +229,7 @@ public:
             destroy_pipeline(pipe_attention_reduce_);
             destroy_pipeline(pipe_kv_store_);
             destroy_pipeline(pipe_qk_norm_rope_);
+            destroy_pipeline(pipe_qk_norm_rope_kv_store_);
             destroy_pipeline(pipe_embedding_);
             destroy_pipeline(pipe_scale_bias_add_);
             if (fence_ != VK_NULL_HANDLE) vkDestroyFence(device_, fence_, nullptr);
@@ -468,19 +478,23 @@ public:
             if (!(st = create_pipeline(spirv::gemm_quant_q8_0_spv, spirv::gemm_quant_q8_0_spv_words, 3, 24, pipe_gemm_quant_q8_0_, 32u))) return st;
             if (!(st = create_pipeline(spirv::gemm_quant_q4_k_spv, spirv::gemm_quant_q4_k_spv_words, 3, 24, pipe_gemm_quant_q4_k_, 32u))) return st;
             if (!(st = create_pipeline(spirv::gemm_quant_q6_k_spv, spirv::gemm_quant_q6_k_spv_words, 3, 24, pipe_gemm_quant_q6_k_, 32u))) return st;
+            if (!(st = create_pipeline(spirv::gemm_quant_nvfp4_spv, spirv::gemm_quant_nvfp4_spv_words, 3, 24, pipe_gemm_quant_nvfp4_, 32u))) return st;
             for (uint32_t m_spec = 4u; m_spec <= 8u; ++m_spec) {
                 if (!(st = create_pipeline(spirv::gemm_quant_q8_0_mrow_spv, spirv::gemm_quant_q8_0_mrow_spv_words, 3, 24, pipe_gemm_quant_q8_0_mrow_[m_spec - 4u], 32u, true, m_spec))) return st;
                 if (!(st = create_pipeline(spirv::gemm_quant_q4_k_mrow_spv, spirv::gemm_quant_q4_k_mrow_spv_words, 3, 24, pipe_gemm_quant_q4_k_mrow_[m_spec - 4u], 32u, true, m_spec))) return st;
                 if (!(st = create_pipeline(spirv::gemm_quant_q6_k_mrow_spv, spirv::gemm_quant_q6_k_mrow_spv_words, 3, 24, pipe_gemm_quant_q6_k_mrow_[m_spec - 4u], 32u, true, m_spec))) return st;
+                if (!(st = create_pipeline(spirv::gemm_quant_nvfp4_mrow_spv, spirv::gemm_quant_nvfp4_mrow_spv_words, 3, 24, pipe_gemm_quant_nvfp4_mrow_[m_spec - 4u], 32u, true, m_spec))) return st;
             }
             if (!(st = create_pipeline(spirv::gemm_quant_qkv_q4_k_spv, spirv::gemm_quant_qkv_q4_k_spv_words, 7, 12, pipe_qkv_q4_k_[0], 32u, true, 0u))) return st;
             if (!(st = create_pipeline(spirv::gemm_quant_qkv_q4_k_spv, spirv::gemm_quant_qkv_q4_k_spv_words, 7, 12, pipe_qkv_q4_k_[1], 32u, true, 1u))) return st;
             if (!(st = create_pipeline(spirv::gemm_quant_qkv_q8_0_spv, spirv::gemm_quant_qkv_q8_0_spv_words, 7, 12, pipe_qkv_q8_0_, 32u))) return st;
             if (!(st = create_pipeline(spirv::gemm_quant_gate_up_silu_q4_k_spv, spirv::gemm_quant_gate_up_silu_q4_k_spv_words, 4, 12, pipe_gate_up_silu_q4_k_, 32u))) return st;
             if (!(st = create_pipeline(spirv::gemm_quant_gate_up_silu_q8_0_spv, spirv::gemm_quant_gate_up_silu_q8_0_spv_words, 4, 12, pipe_gate_up_silu_q8_0_, 32u))) return st;
+            if (!(st = create_pipeline(spirv::gemm_quant_gate_up_silu_nvfp4_spv, spirv::gemm_quant_gate_up_silu_nvfp4_spv_words, 4, 12, pipe_gate_up_silu_nvfp4_, 32u))) return st;
+            if (!(st = create_pipeline(spirv::gemm_quant_qkv_nvfp4_spv, spirv::gemm_quant_qkv_nvfp4_spv_words, 7, 12, pipe_qkv_nvfp4_, 32u))) return st;
         }
         if (has_wmma_f16_) {
-            for (uint32_t dt = 0u; dt < 10u; ++dt) {
+            for (uint32_t dt = 0u; dt < 11u; ++dt) {
                 if (!create_pipeline(spirv::gemm_quant_wmma_spv, spirv::gemm_quant_wmma_spv_words,
                                      3, 28, pipe_gemm_quant_wmma_[dt], 32u, true, dt) ||
                     !create_pipeline(spirv::gemm_quant_wmma_m16_spv, spirv::gemm_quant_wmma_m16_spv_words,
@@ -514,7 +528,10 @@ public:
         }
         if (!(st = create_pipeline(spirv::attention_reduce_spv, spirv::attention_reduce_spv_words, 3, 16, pipe_attention_reduce_))) return st;
         if (!(st = create_pipeline(spirv::kv_store_spv, spirv::kv_store_spv_words, 4, 20, pipe_kv_store_, w32))) return st;
-        if (!(st = create_pipeline(spirv::qk_norm_rope_spv, spirv::qk_norm_rope_spv_words, 4, 32, pipe_qk_norm_rope_, w32))) return st;
+        if (!(st = create_pipeline(spirv::qk_norm_rope_spv, spirv::qk_norm_rope_spv_words, 4, 36, pipe_qk_norm_rope_, w32))) return st;
+        if (has_subgroup_size_32_) {
+            if (!(st = create_pipeline(spirv::qk_norm_rope_kv_store_spv, spirv::qk_norm_rope_kv_store_spv_words, 7, 40, pipe_qk_norm_rope_kv_store_, 32u))) return st;
+        }
         if (!(st = create_pipeline(spirv::embedding_spv, spirv::embedding_spv_words, 3, 20, pipe_embedding_))) return st;
         if (!(st = create_pipeline(spirv::scale_bias_add_spv, spirv::scale_bias_add_spv_words, 2, 16, pipe_scale_bias_add_))) return st;
 
@@ -555,7 +572,7 @@ public:
         info_.coherent_host_group_id = info_.unified_memory ? 1u : 0u;
         info_.supported_ops = OpBit::CoreM0 | OpBit::MoeRoute;
         info_.supported_quants = QuantBit::F32 | QuantBit::F16 | QuantBit::BF16 |
-                                 QuantBit::FP8_E4M3 | QuantBit::MXFP4 |
+                                 QuantBit::FP8_E4M3 | QuantBit::MXFP4 | QuantBit::NVFP4 |
                                  QuantBit::Q8_0 | QuantBit::Q4_0 | QuantBit::Q4_1 |
                                  QuantBit::Q5_0 | QuantBit::Q5_1 | QuantBit::Q2_K |
                                  QuantBit::Q3_K | QuantBit::Q4_K | QuantBit::Q5_K |
@@ -986,6 +1003,10 @@ public:
             return dispatch_compute(pipe_gate_up_silu_q8_0_, {&x, &w_gate, &w_up, &act},
                                     &pc, sizeof(pc), gx, 1, 1, 1u << 3, work);
         }
+        if (gate_dt == DType::NVFP4 && (H & 63u) == 0u) {
+            return dispatch_compute(pipe_gate_up_silu_nvfp4_, {&x, &w_gate, &w_up, &act},
+                                    &pc, sizeof(pc), gx, 1, 1, 1u << 3, work);
+        }
         return Status::unimplemented("vulkan op_fused_gate_up_silu: dtype fallback");
     }
 
@@ -1011,6 +1032,10 @@ public:
         }
         if (q_dt == DType::Q8_0 && k_dt == DType::Q8_0 && v_dt == DType::Q8_0 && (H & 63u) == 0u) {
             return dispatch_compute(pipe_qkv_q8_0_, {&x, &wq, &wk, &wv, &q, &k, &v},
+                                    &pc, sizeof(pc), gx, 1, 1, wmask, work);
+        }
+        if (q_dt == DType::NVFP4 && k_dt == DType::NVFP4 && v_dt == DType::NVFP4 && (H & 63u) == 0u) {
+            return dispatch_compute(pipe_qkv_nvfp4_, {&x, &wq, &wk, &wv, &q, &k, &v},
                                     &pc, sizeof(pc), gx, 1, 1, wmask, work);
         }
         return Status::unimplemented("vulkan op_fused_qkv: dtype fallback");
@@ -1098,6 +1123,7 @@ public:
             case DType::Q3_K:     return 14u;
             case DType::IQ4_NL:   return 15u;
             case DType::IQ4_XS:   return 16u;
+            case DType::NVFP4:    return 17u;
             default:              return 0xFFFFFFFFu;
         }
     }
@@ -1122,12 +1148,14 @@ public:
                              p.M >= 4u && p.M <= 8u && p.K >= 256u &&
                              ((p.b_dtype == DType::Q4_K && (p.K & 255u) == 0u) ||
                               (p.b_dtype == DType::Q8_0 && (p.K & 63u) == 0u) ||
-                              (p.b_dtype == DType::Q6_K && (p.K & 255u) == 0u));
+                              (p.b_dtype == DType::Q6_K && (p.K & 255u) == 0u) ||
+                              (p.b_dtype == DType::NVFP4 && (p.K & 63u) == 0u));
+        const uint32_t wmma_dt = (dt_code <= 9u) ? dt_code : ((dt_code == 17u) ? 10u : 0xFFFFFFFFu);
         if ((mrow_ok || (has_wmma_f16_ && p.trans_b && p.M >= 4u && p.K >= 256u)) &&
-            (p.K & 31u) == 0u && dt_code <= 9u) {
+            (p.K & 31u) == 0u && wmma_dt <= 10u) {
             const bool k_aligned = (dt_code == 5u || dt_code == 6u || dt_code == 9u)
                                        ? ((p.K & 255u) == 0u)
-                                       : true;
+                                       : ((dt_code == 17u) ? ((p.K & 63u) == 0u) : true);
             if (k_aligned) {
                 const std::size_t elems = static_cast<std::size_t>(p.M) * p.K;
                 const std::size_t f16_bytes = elems * sizeof(uint16_t);
@@ -1172,6 +1200,10 @@ public:
                         return dispatch_compute(pipe_gemm_quant_q8_0_mrow_[mi], {a_f16_buf_.get(), &b, &c},
                                                 &pc, sizeof(pc), gx8, 1, 1, 1u << 2, work);
                     }
+                    if (p.b_dtype == DType::NVFP4) {
+                        return dispatch_compute(pipe_gemm_quant_nvfp4_mrow_[mi], {a_f16_buf_.get(), &b, &c},
+                                                &pc, sizeof(pc), gx8, 1, 1, 1u << 2, work);
+                    }
                     return dispatch_compute(pipe_gemm_quant_q6_k_mrow_[mi], {a_f16_buf_.get(), &b, &c},
                                             &pc, sizeof(pc), gx8, 1, 1, 1u << 2, work);
                 }
@@ -1179,17 +1211,21 @@ public:
                     uint32_t M, N, K, b_dtype;
                     float alpha, beta;
                     uint32_t ldc;
-                } wpc{p.M, p.N, p.K, dt_code, p.alpha, p.beta, p.ldc};
+                } wpc{p.M, p.N, p.K, wmma_dt, p.alpha, p.beta, p.ldc};
                 if (p.M <= 16u && (p.K & 63u) == 0u) {
                     const uint32_t gx16 = (p.N + 63u) / 64u;
-                    return dispatch_compute(pipe_gemm_quant_wmma_m16_[dt_code], {a_f16_buf_.get(), &b, &c},
+                    return dispatch_compute(pipe_gemm_quant_wmma_m16_[wmma_dt], {a_f16_buf_.get(), &b, &c},
                                             &wpc, sizeof(wpc), gx16, 1, 1, 1u << 2, work);
                 }
                 const uint32_t gx = (p.N + 127u) / 128u;
                 const uint32_t gy = (p.M + 63u) / 64u;
-                return dispatch_compute(pipe_gemm_quant_wmma_[dt_code], {a_f16_buf_.get(), &b, &c},
+                return dispatch_compute(pipe_gemm_quant_wmma_[wmma_dt], {a_f16_buf_.get(), &b, &c},
                                         &wpc, sizeof(wpc), gx, gy, 1, 1u << 2, work);
             }
+        }
+
+        if (p.ldc != 0u && p.ldc != p.N) {
+            return Status::unimplemented("vulkan op_gemm ldc unsupported for this dtype/shape");
         }
 
         if (p.b_dtype == DType::F32) {
@@ -1233,6 +1269,11 @@ public:
             if (p.b_dtype == DType::Q6_K && (p.K & 255u) == 0u) {
                 const uint32_t gx = (p.N + 7u) / 8u;
                 return dispatch_compute(pipe_gemm_quant_q6_k_, {&a, &b, &c},
+                                        &pc, sizeof(pc), gx, p.M, 1, 1u << 2, work);
+            }
+            if (p.b_dtype == DType::NVFP4 && (p.K & 63u) == 0u) {
+                const uint32_t gx = (p.N + 7u) / 8u;
+                return dispatch_compute(pipe_gemm_quant_nvfp4_, {&a, &b, &c},
                                         &pc, sizeof(pc), gx, p.M, 1, 1u << 2, work);
             }
         }
@@ -1296,11 +1337,39 @@ public:
             float theta;
             float eps;
             uint32_t flags;
-        } pc{p.tokens, p.n_q_heads, p.n_kv_heads, p.head_dim, p.pos_offset, p.theta, p.eps, flags};
+            uint32_t rope_dim;
+        } pc{p.tokens, p.n_q_heads, p.n_kv_heads, p.head_dim, p.pos_offset, p.theta, p.eps, flags, p.rope_dim};
         const Buffer* qw_bind = q_norm_w ? q_norm_w : &q;
         const Buffer* kw_bind = k_norm_w ? k_norm_w : &k;
         return dispatch_compute(pipe_qk_norm_rope_, {&q, &k, qw_bind, kw_bind}, &pc, sizeof(pc),
                                 p.tokens, p.n_q_heads + p.n_kv_heads, 1, (1u << 0) | (1u << 1));
+    }
+
+    Status op_qk_norm_rope_kv_store(Stream&, Buffer& q,
+                                    const Buffer& k_src, const Buffer& v_src,
+                                    const Buffer* q_norm_w, const Buffer* k_norm_w,
+                                    Buffer& k_dst, Buffer& v_dst,
+                                    const QkNormRopeParams& p, KVDType kv_dtype) override {
+        const uint32_t kv_dt = static_cast<uint32_t>(kv_dtype);
+        if (!has_subgroup_size_32_ || pipe_qk_norm_rope_kv_store_.pipeline == VK_NULL_HANDLE ||
+            kv_dt == 3u || kv_dt == 4u || p.head_dim > 512u) {
+            return Status::unimplemented("vulkan op_qk_norm_rope_kv_store: fallback");
+        }
+        if (p.tokens == 0u || p.head_dim == 0u || (p.n_q_heads + p.n_kv_heads) == 0u) return Status::ok();
+        const uint32_t flags = (p.neox_style ? 1u : 0u) | (p.add_one ? 2u : 0u) |
+                               (q_norm_w ? 4u : 0u) | (k_norm_w ? 8u : 0u);
+        struct Push {
+            uint32_t tokens, n_q_heads, n_kv_heads, head_dim, pos_offset;
+            float theta, eps;
+            uint32_t flags, rope_dim, kv_dtype;
+        } pc{p.tokens, p.n_q_heads, p.n_kv_heads, p.head_dim, p.pos_offset,
+             p.theta, p.eps, flags, p.rope_dim, kv_dt};
+        const Buffer* qw_bind = q_norm_w ? q_norm_w : &q;
+        const Buffer* kw_bind = k_norm_w ? k_norm_w : &k_src;
+        return dispatch_compute(pipe_qk_norm_rope_kv_store_,
+                                {&q, &k_src, &v_src, qw_bind, kw_bind, &k_dst, &v_dst},
+                                &pc, sizeof(pc), p.tokens, p.n_q_heads + 2u * p.n_kv_heads, 1,
+                                (1u << 0) | (1u << 5) | (1u << 6));
     }
 
     Status op_kv_store(Stream&, const Buffer& k_src, const Buffer& v_src,
@@ -1400,7 +1469,7 @@ public:
              p.causal ? 1u : 0u, p.sliding_window, p.logit_softcap, kv_dt};
         // Hardware RDNA3 WMMA FlashAttention-2 prefill (Br=64 x Bc=32) for F32/F16/I8 KV!
         if (has_attn_wmma_ && p.seq_q >= 16u && (p.head_dim == 64u || p.head_dim == 128u) &&
-            kv_dt <= 2u && p.logit_softcap == 0.0f) {
+            (kv_dt <= 2u || kv_dt == 5u) && p.logit_softcap == 0.0f) {
             const uint32_t gx = (p.seq_q + 63u) / 64u;
             const uint32_t pi = (p.head_dim == 64u) ? 0u : 1u;
             return dispatch_compute(pipe_attention_prefill_wmma_[pi], {&q, &k, &v, &out},
@@ -1851,15 +1920,19 @@ private:
     PipelineBundle pipe_gemm_quant_q8_0_{};
     PipelineBundle pipe_gemm_quant_q4_k_{};
     PipelineBundle pipe_gemm_quant_q6_k_{};
+    PipelineBundle pipe_gemm_quant_nvfp4_{};
     PipelineBundle pipe_gemm_quant_q8_0_mrow_[5]{};
     PipelineBundle pipe_gemm_quant_q4_k_mrow_[5]{};
     PipelineBundle pipe_gemm_quant_q6_k_mrow_[5]{};
+    PipelineBundle pipe_gemm_quant_nvfp4_mrow_[5]{};
     PipelineBundle pipe_qkv_q4_k_[2]{};
     PipelineBundle pipe_qkv_q8_0_{};
+    PipelineBundle pipe_qkv_nvfp4_{};
     PipelineBundle pipe_gate_up_silu_q4_k_{};
     PipelineBundle pipe_gate_up_silu_q8_0_{};
-    PipelineBundle pipe_gemm_quant_wmma_[10]{};
-    PipelineBundle pipe_gemm_quant_wmma_m16_[10]{};
+    PipelineBundle pipe_gate_up_silu_nvfp4_{};
+    PipelineBundle pipe_gemm_quant_wmma_[11]{};
+    PipelineBundle pipe_gemm_quant_wmma_m16_[11]{};
     PipelineBundle pipe_attention_512_{};
     PipelineBundle pipe_attention_{};
     PipelineBundle pipe_attention_prefill_{};
@@ -1870,6 +1943,7 @@ private:
     PipelineBundle pipe_attention_reduce_{};
     PipelineBundle pipe_kv_store_{};
     PipelineBundle pipe_qk_norm_rope_{};
+    PipelineBundle pipe_qk_norm_rope_kv_store_{};
     PipelineBundle pipe_embedding_{};
     PipelineBundle pipe_scale_bias_add_{};
 

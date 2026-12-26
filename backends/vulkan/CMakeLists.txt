@@ -13,13 +13,17 @@ set(SI_VK_SHADERS
   gemm_quant_q8_0
   gemm_quant_q4_k
   gemm_quant_q6_k
+  gemm_quant_nvfp4
   gemm_quant_q8_0_mrow
   gemm_quant_q4_k_mrow
   gemm_quant_q6_k_mrow
+  gemm_quant_nvfp4_mrow
   gemm_quant_qkv_q4_k
   gemm_quant_qkv_q8_0
+  gemm_quant_qkv_nvfp4
   gemm_quant_gate_up_silu_q4_k
   gemm_quant_gate_up_silu_q8_0
+  gemm_quant_gate_up_silu_nvfp4
   gemm_quant_wmma_m16
   gemm_quant_wmma
   attention
@@ -30,6 +34,7 @@ set(SI_VK_SHADERS
   attention_reduce
   kv_store
   qk_norm_rope
+  qk_norm_rope_kv_store
   embedding
   scale_bias_add
 )
