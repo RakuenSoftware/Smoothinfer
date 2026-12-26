@@ -262,6 +262,7 @@ struct TokenizerSpec {
     std::vector<std::string> vocab;
     std::vector<float> scores;
     std::vector<std::string> merges;  // "a b" pairs for BPE
+    std::vector<int32_t> special_token_ids;  // Explicit control/special token IDs (GGUF token_type==3, HF added_tokens special, Tekken)
     std::string chat_template;        // Jinja2 chat template from GGUF or tokenizer_config.json
     int32_t bos_id = 1;
     int32_t eos_id = 2;

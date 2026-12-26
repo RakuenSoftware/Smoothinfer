@@ -24,6 +24,7 @@ namespace {
 
 StatusOr<WeightBuf> mtp_upload_tensor(Device& dev, const WeightTensor& wt, bool force_f32) {
     WeightBuf wb;
+    wb.tensor_scale = wt.tensor_scale;
     const bool dev_supports = (dev.info().supported_quants & dtype_to_quant_bit(wt.dtype)) != 0;
     if (!force_f32 && dev_supports) {
         wb.dtype = wt.dtype;
@@ -645,8 +646,9 @@ Status TransformerModel::mtp_kv_prefill(const Buffer& h_wide, std::span<const in
                 if (tid >= 0 && static_cast<uint64_t>(tid) < host_tok_embd_.num_rows) {
                     dequantize_row(host_tok_embd_.dtype, tb + static_cast<uint64_t>(tid) * host_tok_embd_.row_bytes,
                                    ep + static_cast<std::size_t>(t) * H, H);
-                    if (cfg_.embedding_scale != 1.0f) {
-                        for (uint32_t d = 0u; d < H; ++d) ep[static_cast<std::size_t>(t) * H + d] *= cfg_.embedding_scale;
+                    const float escale = host_tok_embd_scale_ * cfg_.embedding_scale;
+                    if (escale != 1.0f) {
+                        for (uint32_t d = 0u; d < H; ++d) ep[static_cast<std::size_t>(t) * H + d] *= escale;
                     }
                 } else if (use_pin) {
                     std::memset(ep + static_cast<std::size_t>(t) * H, 0, static_cast<std::size_t>(H) * sizeof(float));
@@ -663,7 +665,7 @@ Status TransformerModel::mtp_kv_prefill(const Buffer& h_wide, std::span<const in
             if (!(st = dev.copy_to_device(**ids_or, 0, next_tokens.data() + off, static_cast<std::size_t>(n) * sizeof(int32_t)))) return st;
             if (!(st = dev.op_embedding(s, *token_embd_.buf, **ids_or, **er_or,
                                         {.tokens = n, .hidden_dim = H, .vocab_size = cfg_.vocab_size,
-                                         .weight_dtype = token_embd_.dtype, .scale = cfg_.embedding_scale}))) return st;
+                                         .weight_dtype = token_embd_.dtype, .scale = token_embd_.tensor_scale * cfg_.embedding_scale}))) return st;
         }
 
         const Buffer* h_src = &h_wide;
@@ -816,8 +818,9 @@ StatusOr<int32_t> TransformerModel::mtp_draft_step(const Buffer& h_in, int32_t t
         if (tok_id >= 0 && static_cast<uint64_t>(tok_id) < host_tok_embd_.num_rows) {
             const auto* tb = static_cast<const uint8_t*>(host_tok_embd_.data);
             dequantize_row(host_tok_embd_.dtype, tb + static_cast<uint64_t>(tok_id) * host_tok_embd_.row_bytes, ep, H);
-            if (cfg_.embedding_scale != 1.0f) {
-                for (uint32_t d = 0u; d < H; ++d) ep[d] *= cfg_.embedding_scale;
+            const float escale = host_tok_embd_scale_ * cfg_.embedding_scale;
+            if (escale != 1.0f) {
+                for (uint32_t d = 0u; d < H; ++d) ep[d] *= escale;
             }
         } else {
             std::memset(ep, 0, h_bytes);
@@ -829,7 +832,7 @@ StatusOr<int32_t> TransformerModel::mtp_draft_step(const Buffer& h_in, int32_t t
         if (!(st = dev.copy_to_device(**ids_or, 0, &tok_id, sizeof(int32_t)))) return st;
         if (!(st = dev.op_embedding(s, *token_embd_.buf, **ids_or, **er_or,
                                     {.tokens = 1u, .hidden_dim = H, .vocab_size = cfg_.vocab_size,
-                                     .weight_dtype = token_embd_.dtype, .scale = cfg_.embedding_scale}))) return st;
+                                     .weight_dtype = token_embd_.dtype, .scale = token_embd_.tensor_scale * cfg_.embedding_scale}))) return st;
     }
 
     std::vector<float> rl_fb, x_fb, out_fb;
@@ -939,7 +942,8 @@ StatusOr<int32_t> TransformerModel::mtp_draft_step(const Buffer& h_in, int32_t t
         auto vl_or = ensure_scratch(dev, qwen4_mtp_.verify_logits, static_cast<std::size_t>(cfg_.vocab_size) * sizeof(float));
         if (!vl_or) return Status::out_of_memory("MTP draft_step logits scratch failed");
         if (!(s1 = dev.op_gemm(s, **vn_or, *lm_head_.buf, **vl_or,
-                               {.M = 1u, .N = cfg_.vocab_size, .K = H, .trans_b = true, .b_dtype = lm_head_.dtype}))) return s1;
+                               {.M = 1u, .N = cfg_.vocab_size, .K = H, .trans_b = true,
+                                .alpha = lm_head_.tensor_scale * cfg_.output_multiplier, .b_dtype = lm_head_.dtype}))) return s1;
         return dev.op_argmax_batch_launch(s, **vl_or, 1u, cfg_.vocab_size);
     };
 
@@ -1382,7 +1386,7 @@ StatusOr<std::vector<int32_t>> TransformerModel::generate_qwen4_mtp(
     generated.push_back(anchor);
     ++stats_.generated_tokens;
     if (on_token) on_token(anchor);
-    if (anchor == cfg_.eos_token_id || generated.size() >= max_new_tokens ||
+    if (cfg_.is_eos_token(anchor) || generated.size() >= max_new_tokens ||
         (gen_cancel_ && gen_cancel_->load(std::memory_order_relaxed))) {
         stats_.decode_ms = t_decode.elapsed_ms();
         return generated;
@@ -1652,8 +1656,9 @@ StatusOr<std::vector<int32_t>> TransformerModel::generate_qwen4_mtp(
                     if (tid >= 0 && static_cast<uint64_t>(tid) < host_tok_embd_.num_rows) {
                         dequantize_row(host_tok_embd_.dtype, tb + static_cast<uint64_t>(tid) * host_tok_embd_.row_bytes,
                                        ep + static_cast<std::size_t>(m) * H, H);
-                        if (cfg_.embedding_scale != 1.0f) {
-                            for (uint32_t d = 0u; d < H; ++d) ep[static_cast<std::size_t>(m) * H + d] *= cfg_.embedding_scale;
+                        const float escale = host_tok_embd_scale_ * cfg_.embedding_scale;
+                        if (escale != 1.0f) {
+                            for (uint32_t d = 0u; d < H; ++d) ep[static_cast<std::size_t>(m) * H + d] *= escale;
                         }
                     } else if (use_ep) {
                         std::memset(ep + static_cast<std::size_t>(m) * H, 0, static_cast<std::size_t>(H) * sizeof(float));
@@ -1705,7 +1710,8 @@ StatusOr<std::vector<int32_t>> TransformerModel::generate_qwen4_mtp(
             if (prof_mtp && !is_capturing_verify) { (void)dev.synchronize(); t_vtrunk += tm.elapsed_ms(); tm.reset(); }
             if (!(st = run_hc_read(dev, *vtr_or->second, output_hc_, *qwen4_mtp_.verify_norm, nullptr, M))) return st;
             if (!(st = dev.op_gemm(s, *qwen4_mtp_.verify_norm, *lm_head_.buf, *qwen4_mtp_.verify_logits,
-                                   {.M = M, .N = cfg_.vocab_size, .K = H, .trans_b = true, .b_dtype = lm_head_.dtype}))) return st;
+                                   {.M = M, .N = cfg_.vocab_size, .K = H, .trans_b = true,
+                                    .alpha = lm_head_.tensor_scale * cfg_.output_multiplier, .b_dtype = lm_head_.dtype}))) return st;
             if (dev.op_argmax_batch_launch(s, *qwen4_mtp_.verify_logits, M, cfg_.vocab_size).is_ok()) {
                 qwen4_mtp_.verify_has_batched_argmax = true;
             } else {
@@ -1814,7 +1820,7 @@ StatusOr<std::vector<int32_t>> TransformerModel::generate_qwen4_mtp(
             hist.push_back(tok);
             ++stats_.generated_tokens;
             if (on_token) on_token(tok);
-            if (tok == cfg_.eos_token_id) {
+            if (cfg_.is_eos_token(tok)) {
                 hit_eos = true;
                 break;
             }
@@ -1918,7 +1924,7 @@ StatusOr<std::vector<int32_t>> TransformerModel::generate_suffix_spec(
     hist.push_back(anchor);
     ++stats_.generated_tokens;
     if (on_token) on_token(anchor);
-    if (anchor == cfg_.eos_token_id || generated.size() >= max_new_tokens) {
+    if (cfg_.is_eos_token(anchor) || generated.size() >= max_new_tokens) {
         stats_.decode_ms = t_decode.elapsed_ms();
         return generated;
     }
@@ -1974,7 +1980,7 @@ StatusOr<std::vector<int32_t>> TransformerModel::generate_suffix_spec(
             hist.push_back(nxt);
             ++stats_.generated_tokens;
             if (on_token) on_token(nxt);
-            if (nxt == cfg_.eos_token_id) break;
+            if (cfg_.is_eos_token(nxt)) break;
             anchor = nxt;
             ++pos;
             continue;
@@ -2006,10 +2012,11 @@ StatusOr<std::vector<int32_t>> TransformerModel::generate_suffix_spec(
         } else {
             if (!(st = dev.op_rmsnorm(s, *vtr_or->second, *output_norm_.buf, *qwen4_mtp_.verify_norm,
                                       {.rows = M, .cols = H, .eps = cfg_.rms_norm_eps,
-                                       .add_one = cfg_.rms_norm_add_one}))) return st;
+                                       .add_one = cfg_.final_norm_add_one}))) return st;
         }
         if (!(st = dev.op_gemm(s, *qwen4_mtp_.verify_norm, *lm_head_.buf, *qwen4_mtp_.verify_logits,
-                               {.M = M, .N = cfg_.vocab_size, .K = H, .trans_b = true, .b_dtype = lm_head_.dtype}))) return st;
+                               {.M = M, .N = cfg_.vocab_size, .K = H, .trans_b = true,
+                                .alpha = lm_head_.tensor_scale * cfg_.output_multiplier, .b_dtype = lm_head_.dtype}))) return st;
         if (dev.op_argmax_batch_launch(s, *qwen4_mtp_.verify_logits, M, cfg_.vocab_size).is_ok()) {
             if (!(st = dev.read_argmax_results(s, target_toks.data(), M))) return st;
         } else {
@@ -2035,7 +2042,7 @@ StatusOr<std::vector<int32_t>> TransformerModel::generate_suffix_spec(
             hist.push_back(tok);
             ++stats_.generated_tokens;
             if (on_token) on_token(tok);
-            if (tok == cfg_.eos_token_id) {
+            if (cfg_.is_eos_token(tok)) {
                 hit_eos = true;
                 break;
             }

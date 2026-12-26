@@ -299,7 +299,8 @@ public:
         info_.clock_mhz = sdev.get_info<sycl::info::device::max_clock_frequency>();
         info_.supported_ops = OpBit::CoreM0 | OpBit::MoeRoute;
         info_.supported_quants = QuantBit::F32 | QuantBit::F16 | QuantBit::BF16 |
-                                 QuantBit::FP8_E4M3 | QuantBit::MXFP4 | QuantBit::AllGgml;
+                                 QuantBit::FP8_E4M3 | QuantBit::I8 | QuantBit::MXFP4 | QuantBit::MXFP8 |
+                                 QuantBit::NVFP4 | QuantBit::NVFP4_SPLIT | QuantBit::AllGgml;
         info_.extra_info = "sycl_driver=" + sdev.get_info<sycl::info::device::driver_version>();
     }
 
@@ -844,6 +845,76 @@ public:
                     const float bv = fp8_e4m3_to_f32(br[k]);
                     for (uint32_t r = 0; r < mp; ++r) acc[r] += ap[static_cast<std::size_t>(m0 + r) * K + k] * bv;
                 }
+            } else if (dt == DType::I8) {
+                const int8_t* br = reinterpret_cast<const int8_t*>(bp) + static_cast<std::size_t>(col) * K;
+                for (uint32_t k = lid; k < K; k += kWg) {
+                    const float bv = static_cast<float>(br[k]);
+                    for (uint32_t r = 0; r < mp; ++r) acc[r] += ap[static_cast<std::size_t>(m0 + r) * K + k] * bv;
+                }
+            } else if (dt == DType::MXFP8) {
+                const uint32_t nb = K >> 5;
+                const uint8_t* br = bp + static_cast<std::size_t>(col) * (K + nb);
+                const uint8_t* sc_row = br + K;
+                for (uint32_t blk = lid; blk < nb; blk += kWg) {
+                    const uint8_t e = sc_row[blk];
+                    float sc = 0.0f;
+                    if (e != 0xFFu) {
+                        const uint32_t ebits = (e == 0u) ? 0x00400000u : (static_cast<uint32_t>(e) << 23);
+                        std::memcpy(&sc, &ebits, sizeof(sc));
+                    }
+                    float s[kRowsPass] = {0.0f, 0.0f, 0.0f, 0.0f};
+                    for (uint32_t j = 0; j < 32u; ++j) {
+                        const uint32_t kk = (blk << 5) + j;
+                        const float fv = fp8_e4m3_to_f32(br[kk]);
+                        for (uint32_t r = 0; r < mp; ++r) s[r] += ap[static_cast<std::size_t>(m0 + r) * K + kk] * fv;
+                    }
+                    for (uint32_t r = 0; r < mp; ++r) acc[r] += s[r] * sc;
+                }
+            } else if (dt == DType::NVFP4) {
+                const uint32_t nb64 = K >> 6;
+                const auto* bw = reinterpret_cast<const uint32_t*>(bp) + static_cast<std::size_t>(col) * nb64 * 10u;
+                for (uint32_t blk = lid; blk < nb64; blk += kWg) {
+                    const uint32_t* pblk = bw + blk * 10u;
+                    float d_blk = 0.0f;
+                    std::memcpy(&d_blk, &pblk[0], sizeof(d_blk));
+                    const uint32_t sp = pblk[1];
+                    float bsum[kRowsPass] = {0.0f, 0.0f, 0.0f, 0.0f};
+                    for (uint32_t sb = 0; sb < 4u; ++sb) {
+                        const float sc = fp8_e4m3_to_f32(static_cast<uint8_t>((sp >> (sb * 8u)) & 0x7Fu));
+                        const uint32_t kb = (blk << 6) + (sb << 4);
+                        float s[kRowsPass] = {0.0f, 0.0f, 0.0f, 0.0f};
+                        for (uint32_t g = 0; g < 2u; ++g) {
+                            const uint32_t w = pblk[2u + (sb << 1) + g];
+                            for (uint32_t j = 0; j < 8u; ++j) {
+                                const float qv = fp4_e2m1_to_f32((w >> (j * 4u)) & 0x0Fu);
+                                const uint32_t kk = kb + (g << 3) + j;
+                                for (uint32_t r = 0; r < mp; ++r) s[r] += ap[static_cast<std::size_t>(m0 + r) * K + kk] * qv;
+                            }
+                        }
+                        for (uint32_t r = 0; r < mp; ++r) bsum[r] += s[r] * sc;
+                    }
+                    for (uint32_t r = 0; r < mp; ++r) acc[r] += bsum[r] * d_blk;
+                }
+            } else if (dt == DType::NVFP4_SPLIT) {
+                const uint32_t nb16 = K >> 4;
+                const uint32_t nib_cols = K >> 1;
+                const uint8_t* br = bp + static_cast<std::size_t>(col) * (nib_cols + nb16);
+                const uint8_t* sc_row = br + nib_cols;
+                for (uint32_t blk = lid; blk < nb16; blk += kWg) {
+                    const float sc = fp8_e4m3_to_f32(sc_row[blk] & 0x7Fu);
+                    float s[kRowsPass] = {0.0f, 0.0f, 0.0f, 0.0f};
+                    for (uint32_t j = 0; j < 8u; ++j) {
+                        const uint8_t pk = br[(blk << 3) + j];
+                        const float q0 = fp4_e2m1_to_f32(pk & 0x0Fu);
+                        const float q1 = fp4_e2m1_to_f32(pk >> 4);
+                        const uint32_t k0 = (blk << 4) + (j << 1);
+                        for (uint32_t r = 0; r < mp; ++r) {
+                            const float* ar = ap + static_cast<std::size_t>(m0 + r) * K;
+                            s[r] += ar[k0] * q0 + ar[k0 + 1u] * q1;
+                        }
+                    }
+                    for (uint32_t r = 0; r < mp; ++r) acc[r] += s[r] * sc;
+                }
             } else if (dt == DType::MXFP4) {
                 const uint32_t nb = K >> 5;
                 const uint8_t* br = bp + static_cast<std::size_t>(col) * nb * 17u;
@@ -953,6 +1024,35 @@ public:
                 val = bf16_bits_to_f32(reinterpret_cast<const uint16_t*>(tp)[static_cast<std::size_t>(ut) * p.hidden_dim + d]);
             } else if (p.weight_dtype == DType::FP8_E4M3) {
                 val = fp8_e4m3_to_f32(tp[static_cast<std::size_t>(ut) * p.hidden_dim + d]);
+            } else if (p.weight_dtype == DType::I8) {
+                val = static_cast<float>(reinterpret_cast<const int8_t*>(tp)[static_cast<std::size_t>(ut) * p.hidden_dim + d]);
+            } else if (p.weight_dtype == DType::MXFP8) {
+                const uint32_t nb = p.hidden_dim >> 5;
+                const uint8_t* rp = tp + static_cast<std::size_t>(ut) * (p.hidden_dim + nb);
+                const uint8_t e = rp[p.hidden_dim + (d >> 5)];
+                float sc = 0.0f;
+                if (e != 0xFFu) {
+                    const uint32_t ebits = (e == 0u) ? 0x00400000u : (static_cast<uint32_t>(e) << 23);
+                    std::memcpy(&sc, &ebits, sizeof(sc));
+                }
+                val = fp8_e4m3_to_f32(rp[d]) * sc;
+            } else if (p.weight_dtype == DType::NVFP4) {
+                const uint32_t nb64 = p.hidden_dim >> 6;
+                const auto* bw = reinterpret_cast<const uint32_t*>(tp) + (static_cast<std::size_t>(ut) * nb64 + (d >> 6)) * 10u;
+                float d_blk = 0.0f;
+                std::memcpy(&d_blk, &bw[0], sizeof(d_blk));
+                const uint32_t j = d & 63u;
+                const uint32_t sb = j >> 4;
+                const float sc = d_blk * fp8_e4m3_to_f32(static_cast<uint8_t>((bw[1] >> (sb * 8u)) & 0x7Fu));
+                const uint32_t w = bw[2u + (j >> 3)];
+                val = fp4_e2m1_to_f32((w >> ((j & 7u) * 4u)) & 0x0Fu) * sc;
+            } else if (p.weight_dtype == DType::NVFP4_SPLIT) {
+                const uint32_t nib_cols = p.hidden_dim >> 1;
+                const uint32_t nb16 = p.hidden_dim >> 4;
+                const uint8_t* rp = tp + static_cast<std::size_t>(ut) * (nib_cols + nb16);
+                const uint8_t pk = rp[d >> 1];
+                const float sc = fp8_e4m3_to_f32(rp[nib_cols + (d >> 4)] & 0x7Fu);
+                val = fp4_e2m1_to_f32(((d & 1u) == 0u) ? (pk & 0x0Fu) : (pk >> 4)) * sc;
             } else if (p.weight_dtype == DType::MXFP4) {
                 const uint32_t nb = p.hidden_dim >> 5;
                 const uint8_t* bp = tp + (static_cast<std::size_t>(ut) * nb + (d >> 5)) * 17u;

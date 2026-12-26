@@ -1,6 +1,7 @@
 #include "model/tokenizer.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <limits>
@@ -23,6 +24,86 @@ std::size_t utf8_char_len(unsigned char c) noexcept {
     if ((c & 0xF0u) == 0xE0u) return 3;
     if ((c & 0xF8u) == 0xF0u) return 4;
     return 1;
+}
+
+// Complete standard 256-entry GPT-2 / HuggingFace ByteLevel bijection.
+struct Gpt2ByteCodec {
+    std::array<std::string, 256> b2u;
+    std::array<int16_t, 0x144> u2b;
+
+    Gpt2ByteCodec() {
+        u2b.fill(-1);
+        auto is_direct = [](uint32_t b) noexcept {
+            return (b >= 0x21u && b <= 0x7Eu) || (b >= 0xA1u && b <= 0xACu) || (b >= 0xAEu && b <= 0xFFu);
+        };
+        uint32_t extra = 0x100u;
+        for (uint32_t b = 0; b < 256u; ++b) {
+            const uint32_t cp = is_direct(b) ? b : extra++;
+            u2b[cp] = static_cast<int16_t>(b);
+            if (cp < 0x80u) {
+                b2u[b].assign(1, static_cast<char>(cp));
+            } else {
+                char buf[2] = {
+                    static_cast<char>(0xC0u | (cp >> 6)),
+                    static_cast<char>(0x80u | (cp & 0x3Fu)),
+                };
+                b2u[b].assign(buf, 2);
+            }
+        }
+    }
+};
+
+const Gpt2ByteCodec& gpt2_codec() {
+    static const Gpt2ByteCodec codec;
+    return codec;
+}
+
+std::string gpt2_bytes_to_unicode(std::string_view in) {
+    const auto& c = gpt2_codec();
+    std::string out;
+    out.reserve(in.size() + in.size() / 4);
+    for (unsigned char b : in) out.append(c.b2u[b]);
+    return out;
+}
+
+std::string gpt2_unicode_to_bytes(std::string_view in) {
+    const auto& c = gpt2_codec();
+    std::string out;
+    out.reserve(in.size());
+    for (std::size_t i = 0; i < in.size();) {
+        const unsigned char b0 = static_cast<unsigned char>(in[i]);
+        uint32_t cp = 0;
+        std::size_t len = 1;
+        if ((b0 & 0x80u) == 0u) {
+            cp = b0;
+            len = 1;
+        } else if ((b0 & 0xE0u) == 0xC0u && i + 1 < in.size()) {
+            cp = ((b0 & 0x1Fu) << 6) | (static_cast<unsigned char>(in[i + 1]) & 0x3Fu);
+            len = 2;
+        } else if ((b0 & 0xF0u) == 0xE0u && i + 2 < in.size()) {
+            cp = ((b0 & 0x0Fu) << 12) |
+                 ((static_cast<unsigned char>(in[i + 1]) & 0x3Fu) << 6) |
+                 (static_cast<unsigned char>(in[i + 2]) & 0x3Fu);
+            len = 3;
+        } else if ((b0 & 0xF8u) == 0xF0u && i + 3 < in.size()) {
+            cp = ((b0 & 0x07u) << 18) |
+                 ((static_cast<unsigned char>(in[i + 1]) & 0x3Fu) << 12) |
+                 ((static_cast<unsigned char>(in[i + 2]) & 0x3Fu) << 6) |
+                 (static_cast<unsigned char>(in[i + 3]) & 0x3Fu);
+            len = 4;
+        } else {
+            out.push_back(in[i]);
+            ++i;
+            continue;
+        }
+        if (cp < c.u2b.size() && c.u2b[cp] >= 0) {
+            out.push_back(static_cast<char>(c.u2b[cp]));
+        } else {
+            out.append(in.substr(i, len));
+        }
+        i += len;
+    }
+    return out;
 }
 
 std::string replace_all(std::string_view in, std::string_view from, std::string_view to) {
@@ -84,9 +165,23 @@ Tokenizer::Tokenizer(const TokenizerSpec& spec)
         }
         return false;
     };
+    auto register_special = [&](int32_t id) {
+        if (id < 0 || static_cast<std::size_t>(id) >= vocab_.size()) return;
+        const std::string& p = vocab_[static_cast<std::size_t>(id)];
+        if (p.empty()) return;
+        if (special_id_set_.insert(id).second) {
+            special_tokens_.emplace_back(p, id);
+            if (special_first_chars_.find(p.front()) == std::string::npos) {
+                special_first_chars_.push_back(p.front());
+            }
+        }
+    };
+    for (int32_t sid : spec.special_token_ids) {
+        register_special(sid);
+    }
     for (std::size_t i = 0; i < vocab_.size(); ++i) {
         if (is_special_piece(vocab_[i])) {
-            special_tokens_.emplace_back(vocab_[i], static_cast<int32_t>(i));
+            register_special(static_cast<int32_t>(i));
         }
     }
     std::sort(special_tokens_.begin(), special_tokens_.end(),
@@ -94,13 +189,7 @@ Tokenizer::Tokenizer(const TokenizerSpec& spec)
 }
 
 std::vector<int32_t> Tokenizer::encode_bpe(std::string_view text) const {
-    std::string norm;
-    if (byte_level_bpe_) {
-        norm = replace_all(text, " ", kGpt2Space);
-        norm = replace_all(norm, "\n", kGpt2Newline);
-    } else {
-        norm = std::string(text);
-    }
+    std::string norm = byte_level_bpe_ ? gpt2_bytes_to_unicode(text) : std::string(text);
 
     // Split into initial symbols: single bytes for rank-only byte BPE (Tiktoken/Tekken),
     // or UTF-8 codepoints for explicit-merges / GPT-2 byte-level BPE.
@@ -160,7 +249,7 @@ std::vector<int32_t> Tokenizer::encode_bpe(std::string_view text) const {
                 key.assign(symbols[static_cast<std::size_t>(l)]);
                 key.append(symbols[static_cast<std::size_t>(r)]);
                 auto it = piece_to_id_.find(key);
-                if (it != piece_to_id_.end() && it->second >= 0) {
+                if (it != piece_to_id_.end() && it->second >= 0 && special_id_set_.count(it->second) == 0) {
                     heap.push(MergeCand{static_cast<uint32_t>(it->second), static_cast<uint32_t>(l),
                                         static_cast<uint32_t>(r),
                                         ver[static_cast<std::size_t>(l)], ver[static_cast<std::size_t>(r)]});
@@ -296,7 +385,8 @@ std::vector<int32_t> Tokenizer::encode(std::string_view text, bool add_bos) cons
         out.insert(out.end(), body.begin(), body.end());
     };
 
-    if (special_tokens_.empty() || text.find_first_of("<[") == std::string_view::npos) {
+    if (special_tokens_.empty() || special_first_chars_.empty() ||
+        text.find_first_of(special_first_chars_) == std::string_view::npos) {
         encode_chunk(text);
         return out;
     }
@@ -306,7 +396,7 @@ std::vector<int32_t> Tokenizer::encode(std::string_view text, bool add_bos) cons
         std::size_t best_pos = std::string_view::npos;
         std::size_t best_len = 0;
         int32_t best_id = -1;
-        const std::size_t delim = text.find_first_of("<[", pos);
+        const std::size_t delim = text.find_first_of(special_first_chars_, pos);
         if (delim != std::string_view::npos) {
             // Find earliest special token occurrence starting at or after delim (supports both <...> and [...]).
             for (const auto& [tok, id] : special_tokens_) {
@@ -338,6 +428,12 @@ std::string Tokenizer::decode_token(int32_t id) const {
         if (std::sscanf(p.c_str(), "<0x%02X>", &byte_val) == 1) {
             return std::string(1, static_cast<char>(byte_val));
         }
+    }
+    if (special_id_set_.count(id) > 0) {
+        return p;
+    }
+    if (byte_level_bpe_) {
+        return gpt2_unicode_to_bytes(p);
     }
     std::string s = replace_all(p, kSpmSpace, " ");
     s = replace_all(s, kGpt2Space, " ");

@@ -486,7 +486,7 @@ public:
         if (!(st = create_pipeline(spirv::softmax_spv, spirv::softmax_spv_words, 2, 8, pipe_softmax_))) return st;
         if (!(st = create_pipeline(spirv::rope_spv, spirv::rope_spv_words, 2, 28, pipe_rope_))) return st;
         if (!(st = create_pipeline(spirv::gemm_spv, spirv::gemm_spv_words, 3, 24, pipe_gemm_))) return st;
-        if (!(st = create_pipeline(spirv::gemm_quant_spv, spirv::gemm_quant_spv_words, 4, 28, pipe_gemm_quant_, w32))) return st;
+        if (!(st = create_pipeline(spirv::gemm_quant_spv, spirv::gemm_quant_spv_words, 4, 32, pipe_gemm_quant_, w32))) return st;
         if (has_subgroup_size_32_) {
             if (!(st = create_pipeline(spirv::gemm_quant_q8_0_spv, spirv::gemm_quant_q8_0_spv_words, 3, 24, pipe_gemm_quant_q8_0_, 32u))) return st;
             if (!(st = create_pipeline(spirv::gemm_quant_q4_k_spv, spirv::gemm_quant_q4_k_spv_words, 3, 24, pipe_gemm_quant_q4_k_, 32u))) return st;
@@ -1207,13 +1207,14 @@ public:
         //    - M = 4..16 (other dtypes) & M = 9..16: RDNA3 WMMA 16x64x64
         //    - M > 16: Software-pipelined double-buffered RDNA3 WMMA 64x128x32
         const bool mrow_ok = has_subgroup_size_32_ && has_wmma_f16_ && p.trans_b && p.ldc == 0u &&
-                             p.M >= 4u && p.M <= 8u && p.K >= 256u &&
+                             p.c_col_offset == 0u && p.M >= 4u && p.M <= 8u && p.K >= 256u &&
                              ((p.b_dtype == DType::Q4_K && (p.K & 255u) == 0u) ||
                               (p.b_dtype == DType::Q8_0 && (p.K & 63u) == 0u) ||
                               (p.b_dtype == DType::Q6_K && (p.K & 255u) == 0u) ||
                               (p.b_dtype == DType::NVFP4 && (p.K & 63u) == 0u));
         const uint32_t wmma_dt = (dt_code <= 9u) ? dt_code : ((dt_code == 17u) ? 10u : ((dt_code == 18u) ? 11u : 0xFFFFFFFFu));
-        if ((mrow_ok || (has_wmma_f16_ && p.trans_b && p.M >= 4u && p.K >= 256u)) &&
+        if (p.c_col_offset == 0u &&
+            (mrow_ok || (has_wmma_f16_ && p.trans_b && p.M >= 4u && p.K >= 256u)) &&
             (p.K & 31u) == 0u && wmma_dt <= 11u) {
             const bool k_aligned = (dt_code == 5u || dt_code == 6u || dt_code == 9u)
                                        ? ((p.K & 255u) == 0u)
@@ -1286,22 +1287,24 @@ public:
             }
         }
 
-        const bool has_strided_c = (p.ldc != 0u && p.ldc != p.N);
+        const bool has_strided_c = (p.ldc != 0u && p.ldc != p.N) || (p.c_col_offset != 0u);
         if (p.b_dtype == DType::F32) {
-            if (has_strided_c) {
-                return Status::unimplemented("vulkan op_gemm ldc unsupported for F32");
+            if (!has_strided_c) {
+                struct Push {
+                    uint32_t M;
+                    uint32_t N;
+                    uint32_t K;
+                    uint32_t trans_b;
+                    float alpha;
+                    float beta;
+                } pc{p.M, p.N, p.K, p.trans_b ? 1u : 0u, p.alpha, p.beta};
+                const uint32_t gx = (p.N + 15u) / 16u;
+                const uint32_t gy = (p.M + 15u) / 16u;
+                return dispatch_compute(pipe_gemm_, {&a, &b, &c}, &pc, sizeof(pc), gx, gy, 1, 1u << 2, work);
             }
-            struct Push {
-                uint32_t M;
-                uint32_t N;
-                uint32_t K;
-                uint32_t trans_b;
-                float alpha;
-                float beta;
-            } pc{p.M, p.N, p.K, p.trans_b ? 1u : 0u, p.alpha, p.beta};
-            const uint32_t gx = (p.N + 15u) / 16u;
-            const uint32_t gy = (p.M + 15u) / 16u;
-            return dispatch_compute(pipe_gemm_, {&a, &b, &c}, &pc, sizeof(pc), gx, gy, 1, 1u << 2, work);
+            if (!p.trans_b) {
+                return Status::unimplemented("vulkan op_gemm strided output requires trans_b=true");
+            }
         }
         if (!p.trans_b) {
             return Status::invalid_argument("vulkan quantized op_gemm requires trans_b=true");
@@ -1348,7 +1351,8 @@ public:
             float alpha;
             float beta;
             uint32_t ldc;
-        } qpc{p.M, p.N, p.K, dt_code, p.alpha, p.beta, p.ldc};
+            uint32_t c_col_offset;
+        } qpc{p.M, p.N, p.K, dt_code, p.alpha, p.beta, p.ldc, p.c_col_offset};
         const uint32_t gx = (p.N + 3u) / 4u;
         const uint32_t gy = (p.M + 3u) / 4u;
         return dispatch_compute(pipe_gemm_quant_, {&a, &b, &c, iq_lut_buf_.get()}, &qpc, sizeof(qpc), gx, gy, 1, 1u << 2, work);

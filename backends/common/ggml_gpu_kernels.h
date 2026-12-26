@@ -5002,8 +5002,11 @@ k_gemm_dense_cuda_wmma(const float* __restrict__ A, const uint8_t* __restrict__ 
                     const std::size_t rb = K + (K >> 5u);
                     const uint8_t* rp = B + static_cast<std::size_t>(gn) * rb;
                     const uint32_t kc = k0 + c;
-                    const float d = 2.0f * e8m0_to_f32_half_gpu(rp[K + (kc >> 5u)]);
+                    const uint8_t e8 = rp[K + (kc >> 5u)];
+                    const float d = (e8 == 0xFFu) ? 0.0f : (2.0f * e8m0_to_f32_half_gpu(e8));
                     bv = fp8_e4m3_to_f32(rp[kc]) * d;
+                } else if (b_dtype == 12u) {
+                    bv = static_cast<float>(reinterpret_cast<const int8_t*>(B)[static_cast<std::size_t>(gn) * K + k0 + c]);
                 }
             }
             s_B[r][c] = __float2half(bv);
@@ -5186,7 +5189,8 @@ k_gemm_dense_lowp(const float* __restrict__ A, const uint8_t* __restrict__ B, fl
             const uint8_t* w_row  = B + static_cast<std::size_t>(col) * rb;
             const uint8_t* sc_row = w_row + K;
             for (uint32_t blk = static_cast<uint32_t>(lane); blk < nb32; blk += 32u) {
-                const float d = 2.0f * e8m0_to_f32_half_gpu(sc_row[blk]);
+                const uint8_t e8 = sc_row[blk];
+                const float d = (e8 == 0xFFu) ? 0.0f : (2.0f * e8m0_to_f32_half_gpu(e8));
                 const uint8_t* wp = w_row + static_cast<std::size_t>(blk) * 32u;
                 float s[kRowsPass] = {0.0f, 0.0f, 0.0f, 0.0f};
                 #pragma unroll
@@ -5198,6 +5202,12 @@ k_gemm_dense_lowp(const float* __restrict__ A, const uint8_t* __restrict__ B, fl
                     }
                 }
                 for (int r = 0; r < mp; ++r) acc[r] = fmaf(s[r], d, acc[r]);
+            }
+        } else if (b_dtype == 12u) {
+            const int8_t* brow = reinterpret_cast<const int8_t*>(B) + static_cast<std::size_t>(col) * K;
+            for (uint32_t k = static_cast<uint32_t>(lane); k < K; k += 32u) {
+                const float bv = static_cast<float>(brow[k]);
+                for (int r = 0; r < mp; ++r) acc[r] = fmaf(A[static_cast<std::size_t>(m0 + r) * K + k], bv, acc[r]);
             }
         }
 
@@ -5304,7 +5314,8 @@ __global__ void k_embedding_dense_lowp(const uint8_t* __restrict__ table, const 
     } else if (w_dtype == 10u) {
         const std::size_t rb = hidden_dim + (hidden_dim >> 5u);
         const uint8_t* rp = table + static_cast<std::size_t>(ut) * rb;
-        const float sc = 2.0f * e8m0_to_f32_half_gpu(rp[hidden_dim + (d >> 5u)]);
+        const uint8_t e8 = rp[hidden_dim + (d >> 5u)];
+        const float sc = (e8 == 0xFFu) ? 0.0f : (2.0f * e8m0_to_f32_half_gpu(e8));
         val = fp8_e4m3_to_f32(rp[d]) * sc;
     } else if (w_dtype == 11u) {
         const std::size_t rb = (hidden_dim >> 1u) + (hidden_dim >> 4u);
@@ -5312,6 +5323,8 @@ __global__ void k_embedding_dense_lowp(const uint8_t* __restrict__ table, const 
         const uint8_t pk = rp[d >> 1u];
         const float sc = 0.5f * fp8_e4m3_to_f32(rp[(hidden_dim >> 1u) + (d >> 4u)]);
         val = static_cast<float>(mxfp4_nib_to_i8((d & 1u) ? (pk >> 4u) : (pk & 0x0Fu))) * sc;
+    } else if (w_dtype == 12u) {
+        val = static_cast<float>(reinterpret_cast<const int8_t*>(table)[static_cast<std::size_t>(ut) * hidden_dim + d]);
     }
     out[idx] = val * scale;
 }
@@ -7460,6 +7473,13 @@ k_gemm_dense_rdna3_wmma_64x64(const float* __restrict__ A, const uint8_t* __rest
                 for (uint32_t j = 0u; j < 8u; ++j) {
                     dst[j] = rdna3_pk_f16(fp8_e4m3_to_f32(bp[j * 2u]), fp8_e4m3_to_f32(bp[j * 2u + 1u]));
                 }
+            } else if (b_dtype == 12u) {
+                const int8_t* bp = reinterpret_cast<const int8_t*>(B) + static_cast<std::size_t>(gn) * K + k0 + col_16;
+                uint32_t* dst = reinterpret_cast<uint32_t*>(&sB[row_id][col_16]);
+                #pragma unroll
+                for (uint32_t j = 0u; j < 8u; ++j) {
+                    dst[j] = rdna3_pk_f16(static_cast<float>(bp[j * 2u]), static_cast<float>(bp[j * 2u + 1u]));
+                }
             } else if (b_dtype == 11u) {
                 const std::size_t rb = (K >> 1u) + (K >> 4u);
                 const uint8_t* rp = B + static_cast<std::size_t>(gn) * rb;
@@ -7662,6 +7682,13 @@ k_gemm_dense_rdna3_wmma_32x32(const float* __restrict__ A, const uint8_t* __rest
                 #pragma unroll
                 for (uint32_t j = 0u; j < 8u; ++j) {
                     dst[j] = rdna3_pk_f16(fp8_e4m3_to_f32(bp[j * 2u]), fp8_e4m3_to_f32(bp[j * 2u + 1u]));
+                }
+            } else if (b_dtype == 12u) {
+                const int8_t* bp = reinterpret_cast<const int8_t*>(B) + static_cast<std::size_t>(gn) * K + k0 + col_16;
+                uint32_t* dst = reinterpret_cast<uint32_t*>(&sB[row_id][col_16]);
+                #pragma unroll
+                for (uint32_t j = 0u; j < 8u; ++j) {
+                    dst[j] = rdna3_pk_f16(static_cast<float>(bp[j * 2u]), static_cast<float>(bp[j * 2u + 1u]));
                 }
             } else if (b_dtype == 11u) {
                 const std::size_t rb = (K >> 1u) + (K >> 4u);
@@ -10178,6 +10205,7 @@ inline bool launch_ggml_gemm(DType dt, StreamT stream, GpuMmaKind mma_kind,
         else if (dt == DType::MXFP4) code = 8u;
         else if (dt == DType::MXFP8) code = 10u;
         else if (dt == DType::NVFP4_SPLIT) code = 11u;
+        else if (dt == DType::I8) code = 12u;
         else return false;
         if (mma_kind == GpuMmaKind::Rdna3Wmma && M >= 7u && (K & 63u) == 0u) {
             if (M < 48u || N <= 256u) {
@@ -10733,6 +10761,7 @@ inline bool launch_ggml_embedding(DType dt, StreamT stream,
         else if (dt == DType::NVFP4 && (hidden_dim & 63u) == 0u) code = 9u;
         else if (dt == DType::MXFP8) code = 10u;
         else if (dt == DType::NVFP4_SPLIT) code = 11u;
+        else if (dt == DType::I8) code = 12u;
         else return false;
         const uint32_t total = tokens * hidden_dim;
         k_embedding_dense_lowp<<<(total + 255u) / 256u, 256u, 0, stream>>>(

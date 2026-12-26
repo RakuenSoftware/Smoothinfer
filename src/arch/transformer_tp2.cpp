@@ -492,6 +492,9 @@ Status TransformerModel::load_tp2_model(const ModelArchive& archive) {
         } else {
             dequantize_row(wt->dtype, wt->data, dst.data(), static_cast<uint32_t>(n));
         }
+        if (wt->tensor_scale != 1.0f) {
+            for (float& v : dst) v *= wt->tensor_scale;
+        }
         return true;
     };
 
@@ -2578,7 +2581,7 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_tp2(
         if (!host_tok_embd_.valid()) {
             if (!(st = dev1.op_embedding(s1, *tp_peer_token_embd_.buf, *sc1.ids, **h1_emb,
                                          {.tokens = seq_q, .hidden_dim = H, .vocab_size = cfg_.vocab_size,
-                                          .weight_dtype = tp_peer_token_embd_.dtype, .scale = cfg_.embedding_scale}))) return st;
+                                          .weight_dtype = tp_peer_token_embd_.dtype, .scale = tp_peer_token_embd_.tensor_scale * cfg_.embedding_scale}))) return st;
         }
         h1 = *h1_emb;
         if (cfg_.is_hc()) {

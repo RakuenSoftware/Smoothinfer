@@ -464,6 +464,7 @@ private:
         WeightBuf* target = nullptr;
         BufferPtr orig_buf;
         DType orig_dtype = DType::F32;
+        float orig_tensor_scale = 1.0f;
     };
 
     // Tier 1: Unified Dynamic GPU Hot-Expert VRAM Cache shared across all host-backed MoE layers
