@@ -36,7 +36,8 @@ void main() {
         ? ((tok * pc.n_q_heads + hh) * pc.head_dim)
         : ((tok * pc.n_kv_heads + (hh - pc.n_q_heads)) * pc.head_dim);
 
-    bool do_norm = is_q ? ((pc.flags & 4u) != 0u) : ((pc.flags & 8u) != 0u);
+    bool weightless = (pc.flags & 16u) != 0u;
+    bool do_norm = weightless || (is_q ? ((pc.flags & 4u) != 0u) : ((pc.flags & 8u) != 0u));
     bool add_one = (pc.flags & 2u) != 0u;
     bool neox    = (pc.flags & 1u) != 0u;
 
@@ -51,8 +52,8 @@ void main() {
         float sum_sq = subgroupAdd(partial);
         float inv_rms = inversesqrt(sum_sq / float(pc.head_dim) + pc.eps);
         for (uint d = tid; d < pc.head_dim; d += 32u) {
-            float w = is_q ? QW[d] : KW[d];
-            if (add_one) w += 1.0;
+            float w = weightless ? 1.0 : (is_q ? QW[d] : KW[d]);
+            if (!weightless && add_one) w += 1.0;
             s_head[d] = s_head[d] * inv_rms * w;
         }
     }

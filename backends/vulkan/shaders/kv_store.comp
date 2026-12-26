@@ -111,6 +111,34 @@ float read_src(uint is_v, uint elem_idx) {
     return (is_v == 0u) ? KSrc[elem_idx] : VSrc[elem_idx];
 }
 
+uint f32_to_f16_rne(float x) {
+    uint bits = floatBitsToUint(x);
+    uint sign = (bits >> 16u) & 0x8000u;
+    uint exp  = (bits >> 23u) & 0xFFu;
+    uint mant = bits & 0x007FFFFFu;
+    if (exp == 0xFFu) return sign | 0x7C00u | ((mant != 0u) ? 0x0200u : 0u);
+    int e = int(exp) - 112;
+    if (e <= 0) {
+        if (e < -10) return sign;
+        uint m = mant | 0x00800000u;
+        uint sh = uint(14 - e);
+        uint half_bit = 1u << (sh - 1u);
+        uint rem = m & ((1u << sh) - 1u);
+        uint res = m >> sh;
+        if (rem > half_bit || (rem == half_bit && (res & 1u) != 0u)) res += 1u;
+        return sign | res;
+    }
+    if (e >= 31) return sign | 0x7C00u;
+    uint res = (uint(e) << 10u) | (mant >> 13u);
+    uint rem = mant & 0x1FFFu;
+    if (rem > 0x1000u || (rem == 0x1000u && (res & 1u) != 0u)) res += 1u;
+    return sign | res;
+}
+
+uint pack_f16_rne(vec2 v) {
+    return f32_to_f16_rne(v.x) | (f32_to_f16_rne(v.y) << 16u);
+}
+
 void main() {
     uint head_lin = gl_WorkGroupID.x;
     uint is_v = gl_WorkGroupID.y;
@@ -136,7 +164,7 @@ void main() {
         for (uint w = tid; w < half_d; w += 32u) {
             float v0 = read_src(is_v, src_base + (w << 1u));
             float v1 = read_src(is_v, src_base + (w << 1u) + 1u);
-            write_dst(is_v, dst_base + w, packHalf2x16(vec2(v0, v1)));
+            write_dst(is_v, dst_base + w, pack_f16_rne(vec2(v0, v1)));
         }
         return;
     }
