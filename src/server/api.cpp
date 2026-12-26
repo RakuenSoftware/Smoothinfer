@@ -852,6 +852,40 @@ void ApiRouter::handle_metrics(HttpResponseWriter& res) {
     res.send_response(200, "text/plain; version=0.0.4", ss.str());
 }
 
+namespace {
+
+void parse_sampler_params(const JsonValue& j, SamplerConfig& sc) {
+    if (const auto* t = j.find("temperature"); t && t->is_number()) {
+        sc.temperature = static_cast<float>(t->as_double(0.0));
+    }
+    if (const auto* tp = j.find("top_p"); tp && tp->is_number()) {
+        sc.top_p = static_cast<float>(tp->as_double(0.95));
+    }
+    if (const auto* tk = j.find("top_k"); tk && tk->is_number()) {
+        const int64_t k = tk->as_int(40);
+        sc.top_k = k > 0 ? static_cast<uint32_t>(k) : 0u;
+    }
+    if (const auto* mp = j.find("min_p"); mp && mp->is_number()) {
+        sc.min_p = static_cast<float>(mp->as_double(0.05));
+    }
+    if (const auto* sd = j.find("seed"); sd && sd->is_number()) {
+        sc.seed = static_cast<uint64_t>(sd->as_int(42));
+    }
+    if (const auto* rp = j.find("repetition_penalty"); rp && rp->is_number()) {
+        sc.repetition_penalty = static_cast<float>(rp->as_double(1.0));
+    } else if (const auto* rp2 = j.find("repeat_penalty"); rp2 && rp2->is_number()) {
+        sc.repetition_penalty = static_cast<float>(rp2->as_double(1.0));
+    }
+    if (const auto* fp = j.find("frequency_penalty"); fp && fp->is_number()) {
+        sc.frequency_penalty = static_cast<float>(fp->as_double(0.0));
+    }
+    if (const auto* pp = j.find("presence_penalty"); pp && pp->is_number()) {
+        sc.presence_penalty = static_cast<float>(pp->as_double(0.0));
+    }
+}
+
+} // namespace
+
 void ApiRouter::handle_chat_completions(const HttpRequest& req, HttpResponseWriter& res) {
     auto json_or = parse_json(req.body);
     if (!json_or || !json_or->is_object()) {
@@ -890,15 +924,7 @@ void ApiRouter::handle_chat_completions(const HttpRequest& req, HttpResponseWrit
     } else if (const auto* mct = j.find("max_completion_tokens"); mct && mct->is_number()) {
         greq.max_tokens = static_cast<uint32_t>(mct->as_int(128));
     }
-    if (const auto* t = j.find("temperature"); t && t->is_number()) {
-        greq.sampler.temperature = static_cast<float>(t->as_double(0.0));
-    }
-    if (const auto* tp = j.find("top_p"); tp && tp->is_number()) {
-        greq.sampler.top_p = static_cast<float>(tp->as_double(0.95));
-    }
-    if (const auto* tk = j.find("top_k"); tk && tk->is_number()) {
-        greq.sampler.top_k = static_cast<uint32_t>(tk->as_int(40));
-    }
+    parse_sampler_params(j, greq.sampler);
     greq.stop_sequences = parse_stop_list(j.find("stop"));
 
     bool want_json = false;
@@ -1158,12 +1184,13 @@ void ApiRouter::handle_completions(const HttpRequest& req, HttpResponseWriter& r
         greq.native_bank_id = nb->as_string();
     }
     if (const auto* p = j.find("prompt"); p && p->is_string()) greq.prompt_text = p->as_string();
+    if (!slot2_memory_text.empty()) {
+        greq.slot2_memory_prompt = "\n\n<aimee-memory>\n" + slot2_memory_text + "\n</aimee-memory>\n";
+    }
     if (const auto* mt = j.find("max_tokens"); mt && mt->is_number()) {
         greq.max_tokens = static_cast<uint32_t>(mt->as_int(64));
     }
-    if (const auto* t = j.find("temperature"); t && t->is_number()) {
-        greq.sampler.temperature = static_cast<float>(t->as_double(0.0));
-    }
+    parse_sampler_params(j, greq.sampler);
     greq.stop_sequences = parse_stop_list(j.find("stop"));
 
     const bool stream = j.find("stream") && j.find("stream")->as_bool(false);
@@ -1297,15 +1324,7 @@ void ApiRouter::handle_anthropic_messages(const HttpRequest& req, HttpResponseWr
     } else {
         greq.max_tokens = 256;
     }
-    if (const auto* t = j.find("temperature"); t && t->is_number()) {
-        greq.sampler.temperature = static_cast<float>(t->as_double(0.0));
-    }
-    if (const auto* tp = j.find("top_p"); tp && tp->is_number()) {
-        greq.sampler.top_p = static_cast<float>(tp->as_double(0.95));
-    }
-    if (const auto* tk = j.find("top_k"); tk && tk->is_number()) {
-        greq.sampler.top_k = static_cast<uint32_t>(tk->as_int(40));
-    }
+    parse_sampler_params(j, greq.sampler);
     greq.stop_sequences = parse_stop_list(j.find("stop_sequences"));
 
     const auto* sys_v = j.find("system");
@@ -1322,15 +1341,40 @@ void ApiRouter::handle_anthropic_messages(const HttpRequest& req, HttpResponseWr
 
     const auto tmpl_info = scheduler_.model_template_info(greq.model_id);
     const auto chat_msgs = extract_chat_messages(sys_text, j.find("messages"), extra_sys);
+    const std::string effective_bos = greq.native_bank_id.empty() ? tmpl_info.bos_token : std::string{};
     const auto rendered = ChatTemplateRenderer::render(
         tmpl_info.chat_template, tmpl_info.arch, chat_msgs, true,
-        tmpl_info.bos_token, tmpl_info.eos_token);
-    greq.prompt_text = rendered.prompt;
+        effective_bos, tmpl_info.eos_token);
     for (const auto& s : rendered.stop_sequences) greq.stop_sequences.push_back(s);
 
-    // Checkpoint system+tools prefix whenever cache_control is present, tools are provided, or session_id is set.
-    if (has_cache_control_marker(sys_v) || !greq.session_id.empty() || tools_v != nullptr) {
-        greq.checkpoint_prefix_text = build_system_checkpoint_prefix(tmpl_info, chat_msgs);
+    if (!slot2_memory_text.empty()) {
+        const auto rendered_no_gen = ChatTemplateRenderer::render(
+            tmpl_info.chat_template, tmpl_info.arch, chat_msgs, false,
+            effective_bos, tmpl_info.eos_token);
+        std::string gen_suffix;
+        if (rendered.prompt.size() >= rendered_no_gen.prompt.size() &&
+            rendered.prompt.compare(0, rendered_no_gen.prompt.size(), rendered_no_gen.prompt) == 0) {
+            greq.prompt_text = rendered_no_gen.prompt;
+            gen_suffix = rendered.prompt.substr(rendered_no_gen.prompt.size());
+        } else {
+            greq.prompt_text = rendered.prompt;
+        }
+        if (tmpl_info.arch == "nemochonk" || tmpl_info.arch == "mistral") {
+            greq.slot2_memory_prompt = "\n\n<aimee-memory>\n" + slot2_memory_text + "\n</aimee-memory>";
+        } else {
+            const std::vector<ChatMessage> s2_msg = {
+                ChatMessage{"system", "<aimee-memory>\n" + slot2_memory_text + "\n</aimee-memory>"}
+            };
+            greq.slot2_memory_prompt = ChatTemplateRenderer::render(
+                tmpl_info.chat_template, tmpl_info.arch, s2_msg, false, "", "").prompt;
+        }
+        greq.generation_suffix_prompt = std::move(gen_suffix);
+    } else {
+        greq.prompt_text = rendered.prompt;
+        // Checkpoint system+tools prefix whenever cache_control is present, tools are provided, or session_id is set.
+        if (has_cache_control_marker(sys_v) || !greq.session_id.empty() || tools_v != nullptr) {
+            greq.checkpoint_prefix_text = build_system_checkpoint_prefix(tmpl_info, chat_msgs);
+        }
     }
 
     // Strict token-level tool-calling grammar enforcement for Anthropic /v1/messages!

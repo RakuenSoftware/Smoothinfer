@@ -118,6 +118,10 @@ void print_usage() {
         << "  --top-k <N>           Top-k sampling cutoff (default: 40)\n"
         << "  --top-p <float>       Nucleus top-p cutoff (default: 0.95)\n"
         << "  --min-p <float>       Min-p cutoff (default: 0.05)\n"
+        << "  --seed <N>            RNG seed for stochastic sampling (default: 42)\n"
+        << "  --repeat-penalty <f>  Repetition penalty (>1.0 discourages repeats, default: 1.0)\n"
+        << "  --freq-penalty <f>    Frequency penalty per repeat occurrence (default: 0.0)\n"
+        << "  --pres-penalty <f>    Presence penalty for seen tokens (default: 0.0)\n"
         << "  --backends-dir <dir>  Additional search directory for libsi_*.so plugins\n"
         << "  --disable <backend>   Disable a backend by name (cpu, vulkan, xdna, ...)\n"
         << "  --allow-cpu-vulkan    Include software Vulkan devices (e.g. llvmpipe)\n"
@@ -454,6 +458,14 @@ int main(int argc, char** argv) {
             sampler_cfg.top_p = std::stof(argv[++i]);
         } else if (arg == "--min-p" && i + 1 < argc) {
             sampler_cfg.min_p = std::stof(argv[++i]);
+        } else if (arg == "--seed" && i + 1 < argc) {
+            sampler_cfg.seed = static_cast<uint64_t>(std::stoull(argv[++i]));
+        } else if ((arg == "--repeat-penalty" || arg == "--repetition-penalty") && i + 1 < argc) {
+            sampler_cfg.repetition_penalty = std::stof(argv[++i]);
+        } else if ((arg == "--freq-penalty" || arg == "--frequency-penalty") && i + 1 < argc) {
+            sampler_cfg.frequency_penalty = std::stof(argv[++i]);
+        } else if ((arg == "--pres-penalty" || arg == "--presence-penalty") && i + 1 < argc) {
+            sampler_cfg.presence_penalty = std::stof(argv[++i]);
         } else {
             std::cerr << "Unknown option: " << arg << "\n";
             print_usage();
@@ -812,7 +824,7 @@ int main(int argc, char** argv) {
         si::Device* vdev = plan_or->embed_device ? plan_or->embed_device : candidates.front();
         auto venc_or = si::VisionEncoder::load(mmproj_path, *vdev);
         if (!venc_or) { std::cerr << "VisionEncoder load failed: " << venc_or.status().to_string() << "\n"; return 1; }
-        auto img_or = si::RgbImage::load_ppm(image_path);
+        auto img_or = si::RgbImage::load_file(image_path);
         if (!img_or) { std::cerr << "Image load failed: " << img_or.status().to_string() << "\n"; return 1; }
         uint32_t vis_toks = 0;
         auto vis_emb = (*venc_or)->encode(*img_or, &vis_toks);

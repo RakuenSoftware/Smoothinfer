@@ -10,16 +10,27 @@ namespace si {
 class GrammarConstraint;
 
 struct SamplerConfig {
-    float temperature = 0.0f;  // 0.0 = greedy argmax
-    uint32_t top_k = 40;       // 0 = disabled
-    float top_p = 0.95f;       // 1.0 = disabled
-    float min_p = 0.05f;       // 0.0 = disabled
+    float temperature = 0.0f;         // 0.0 = greedy argmax
+    uint32_t top_k = 40;              // 0 = disabled
+    float top_p = 0.95f;              // 1.0 = disabled
+    float min_p = 0.05f;              // 0.0 = disabled
     uint64_t seed = 42;
+    float repetition_penalty = 1.0f;  // 1.0 = disabled (>1.0 discourages repeats)
+    float frequency_penalty = 0.0f;   // 0.0 = disabled (subtracts freq * count)
+    float presence_penalty = 0.0f;    // 0.0 = disabled (subtracts pres if seen)
+
+    bool has_penalties() const noexcept {
+        return repetition_penalty != 1.0f || frequency_penalty != 0.0f || presence_penalty != 0.0f;
+    }
 };
 
 class Sampler {
 public:
     explicit Sampler(SamplerConfig cfg = {}) : cfg_(cfg), rng_(cfg.seed) {}
+
+    // Applies repetition, frequency, and presence penalties in-place based on token history.
+    // Zero-overhead early return when all penalties are at their default values.
+    void apply_penalties(std::span<float> logits, std::span<const int32_t> history) const;
 
     int32_t sample(std::span<const float> logits);
 
