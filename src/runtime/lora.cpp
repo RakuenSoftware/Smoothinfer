@@ -7,7 +7,7 @@
 
 #include "core/json.h"
 #include "core/log.h"
-#include "model/safetensors.h"
+#include "model/model_config.h"
 #include "smoothinfer/quant.h"
 
 namespace si {
@@ -83,8 +83,10 @@ StatusOr<std::shared_ptr<LoraAdapter>> LoraAdapter::load(const std::string& path
         cfg_path = p / "adapter_config.json";
         if (fs::exists(p / "adapter_model.safetensors")) {
             st_path = p / "adapter_model.safetensors";
+        } else if (fs::exists(p / "adapter_model.bin")) {
+            st_path = p / "adapter_model.bin";
         } else {
-            return Status::not_found("No adapter_model.safetensors in LoRA directory: " + path);
+            return Status::not_found("No adapter_model.safetensors or adapter_model.bin in LoRA directory: " + path);
         }
     } else {
         cfg_path = p.parent_path() / "adapter_config.json";
@@ -106,7 +108,7 @@ StatusOr<std::shared_ptr<LoraAdapter>> LoraAdapter::load(const std::string& path
         }
     }
 
-    auto ar_or = load_safetensors(st_path.string());
+    auto ar_or = load_model_archive(st_path.string());
     if (!ar_or) return ar_or.status();
     const auto& ar = **ar_or;
 

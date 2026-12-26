@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <string>
 
@@ -8,8 +10,33 @@
 
 namespace si {
 
-// Loads a HuggingFace Safetensors directory (config.json + *.safetensors + optional tokenizer.json)
-// or a single .safetensors file via zero-copy mmap.
+class JsonValue;
+
+// Loads a HuggingFace / vLLM / MXFP4 / NVFP4 / Quark / ModelOpt / EXL3 / BnB / MLX Safetensors
+// directory (config.json / params.json + *.safetensors + tokenizer) or a single .safetensors file
+// via zero-copy mmap.
 StatusOr<std::unique_ptr<ModelArchive>> load_safetensors(const std::string& path);
+
+// Shared HuggingFace config.json, tokenizer.json, Mistral tekken.json, and SentencePiece
+// tokenizer.model parsers (reused by .strata, .basalt, .onnx, .pt, and .rad loaders).
+void parse_hf_config_json(const JsonValue& root, ModelConfig& cfg);
+void parse_mistral_params_json(const JsonValue& root, ModelConfig& cfg);
+void parse_hf_tokenizer_json(const JsonValue& root, TokenizerSpec& tok);
+void parse_tekken_json(const JsonValue& root, TokenizerSpec& tok);
+void parse_vocab_merges(const JsonValue& vocab_obj, std::string_view merges_txt, TokenizerSpec& tok);
+bool parse_sentencepiece_model(const uint8_t* data, std::size_t size, TokenizerSpec& tok);
+void load_sibling_tokenizer(const std::string& dir_path, TokenizerSpec& tok, const ModelConfig& cfg);
+
+// Shared ExLlamaV3 (EXL3) mul1 trellis matrix decoder -> row-major F16 [N, K].
+// output_major_tiles=false: Safetensors tile order [K/16, N/16, 8*k2].
+// output_major_tiles=true:  Basalt .basalt EXL3 expert tile order [N/16, K/16, 8*k2].
+Status decode_exl3_trellis_f16(const uint8_t* trellis_data,
+                               const float* suh_f32,
+                               const float* svh_f32,
+                               uint32_t K,
+                               uint32_t N,
+                               uint32_t k2,
+                               bool output_major_tiles,
+                               uint16_t* dst_f16);
 
 } // namespace si
