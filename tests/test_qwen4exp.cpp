@@ -924,8 +924,33 @@ void test_cuda_prefill_hc_gdn_moe_parity() {
 
 } // namespace
 
+void test_uma_ple_ram_headroom() {
+    constexpr uint64_t kGiB = 1024ULL * 1024ULL * 1024ULL;
+    const uint64_t ple_10g   = 10987ULL * 1024ULL * 1024ULL;  // ~10.73 GiB Qwen4-35B IQ4_NL PLE
+    const uint64_t trunk_13g = 13260ULL * 1024ULL * 1024ULL;  // ~12.95 GiB Qwen4-35B UD-IQ2_XS trunk
+    const uint64_t uma_15g   = 15700ULL * 1024ULL * 1024ULL;  // ~15.33 GiB 780M UMA
+
+    // 1. 32 GiB UMA APU with 20 GiB MemAvailable: MUST keep large PLE as zero-copy mmap
+    //    so GPU trunk fits 100% in Regime 1 VRAM instead of spilling 10/40 layers to NVMe!
+    CHECK(!si::should_preload_ple_to_ram(ple_10g, 20ULL * kGiB, trunk_13g, uma_15g, true),
+          "32 GiB UMA APU must keep 10.73 GiB PLE mmap'd to preserve GPU trunk Regime 1");
+
+    // 2. Discrete GPU (separate VRAM) with 20 GiB free host RAM: still preloads PLE to RAM!
+    CHECK(si::should_preload_ple_to_ram(ple_10g, 20ULL * kGiB, trunk_13g, 16ULL * kGiB, false),
+          "Discrete GPU with 20 GiB free RAM still preloads 10.73 GiB PLE to host RAM");
+
+    // 3. High-RAM UMA APU (e.g. 128 GiB Strix Halo with 64 GiB free RAM): preloads PLE AND fits GPU trunk!
+    CHECK(si::should_preload_ple_to_ram(ple_10g, 64ULL * kGiB, trunk_13g, 96ULL * kGiB, true),
+          "High-RAM UMA APU with 64 GiB free RAM preloads PLE to host RAM");
+
+    // 4. Small PLE (<= 64 MiB, e.g. Gemma 4 E2B/E4B or unit tests): always preloads to RAM
+    CHECK(si::should_preload_ple_to_ram(32ULL * 1024ULL * 1024ULL, 4ULL * kGiB, trunk_13g, uma_15g, true),
+          "Small <= 64 MiB PLE always preloads to RAM on UMA");
+}
+
 int main() {
     test_ple_hash_and_conv();
+    test_uma_ple_ram_headroom();
     test_gdn_qwen4_sigmoid_and_neg_exp();
     test_iq4_xs_lop3_e2m1_mapping();
     test_synthetic_qwen4exp_end_to_end();

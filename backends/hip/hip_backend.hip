@@ -3833,6 +3833,32 @@ public:
             preq_invalidate(act.native_handle());
             return check_launch();
         }
+        if (gate_dt == DType::MXFP4 && (H & 31u) == 0u && mma_kind_ == si::gpu::GpuMmaKind::Rdna3Wmma) {
+            const std::size_t in_b = static_cast<std::size_t>(H) * sizeof(uint16_t);
+            PreqSlot* s_in = preq_find(x.native_handle(), 1u, H, 3u);
+            const bool skip_preq = (s_in != nullptr);
+            if (!s_in) {
+                s_in = preq_alloc(x.native_handle(), in_b);
+                if (!s_in) return Status::out_of_memory("hip op_fused_gate_up_silu MXFP4 preq alloc failed");
+            }
+            uint4* a_f16 = static_cast<uint4*>(s_in->buf->native_handle());
+            if (!skip_preq) {
+                const uint32_t n_vec8 = H >> 3u;
+                hipLaunchKernelGGL(si::gpu::k_f32_to_f16_vec8, dim3((n_vec8 + 255u) / 256u), dim3(256u), 0, stream_->handle(),
+                                   static_cast<const float*>(x.native_handle()), a_f16, n_vec8);
+                preq_commit(s_in, x.native_handle(), 1u, H, 3u);
+            }
+            hipLaunchKernelGGL((si::gpu::k_gemv_mxfp4_gate_up_act_rdna3<1u>),
+                               dim3((FF + 3u) / 4u), dim3(128u), 0, stream_->handle(),
+                               a_f16,
+                               static_cast<const uint8_t*>(w_gate.native_handle()),
+                               static_cast<const uint8_t*>(w_up.native_handle()),
+                               static_cast<float*>(act.native_handle()),
+                               static_cast<__fp16*>(nullptr),
+                               FF, H, 1.0f, 1.0f, gelu ? 1u : 0u);
+            preq_invalidate(act.native_handle());
+            return check_launch();
+        }
         if (gate_dt == DType::Q8_0 && (H & 31u) == 0u && mma_kind_ == si::gpu::GpuMmaKind::Rdna3Wmma) {
             const std::size_t q8_b = static_cast<std::size_t>(H >> 5u) * sizeof(RadGgmlQ8_1);
             if (!hc_q8_act_ || hc_q8_act_->size_bytes() < q8_b) {
@@ -4019,7 +4045,7 @@ public:
         uint8_t preq_kind = 0u;
         std::size_t need_b = 0u;
         const int rty = si::gpu::dtype_to_rad_ggml(p.b_dtype);
-        const bool is_mx_nv_rdna3 = (p.b_dtype == DType::MXFP8 || p.b_dtype == DType::NVFP4_SPLIT) &&
+        const bool is_mx_nv_rdna3 = (p.b_dtype == DType::MXFP4 || p.b_dtype == DType::MXFP8 || p.b_dtype == DType::NVFP4_SPLIT) &&
                                     mma_kind_ == si::gpu::GpuMmaKind::Rdna3Wmma &&
                                     p.M >= 1u && p.M <= 6u && (p.K & 31u) == 0u;
         const bool rdna3_wmma_a16 =
@@ -4041,7 +4067,8 @@ public:
                 preq_kind = 2u;
             } else if ((p.K & 31u) == 0u) {
                 const bool is_q8 = (rty >= RAD_GG_Q4_0 && rty <= RAD_GG_IQ4_XS) ||
-                                   (rty >= RAD_GG_IQ2_XXS && rty <= RAD_GG_IQ3_XXS);
+                                   (rty >= RAD_GG_IQ2_XXS && rty <= RAD_GG_IQ3_XXS) ||
+                                   (p.b_dtype == DType::MXFP4 && p.M == 1u);
                 const bool wmma_skip = (mma_kind_ == si::gpu::GpuMmaKind::Rdna3Wmma &&
                                         ((rty == RAD_GG_Q4_K && p.M == 1u && (p.K & 255u) == 0u) ||
                                          (p.M >= 8u &&
@@ -4057,7 +4084,7 @@ public:
         }
         PreqSlot* slot = nullptr;
         bool skip_preq = false;
-        const bool auto_reuse_a16 = (rdna3_wmma_a16 && preq_kind == 3u && !capturing_graph_);
+        const bool auto_reuse_a16 = ((rdna3_wmma_a16 || is_mx_nv_rdna3) && preq_kind == 3u && !capturing_graph_);
         if (preq_kind == 2u) {
             if (!bf16_act_ || bf16_act_->size_bytes() < need_b) {
                 auto qb = allocate(need_b, MemDomain::DeviceLocal);
@@ -4074,7 +4101,8 @@ public:
             }
             if (slot) q8_ptr = static_cast<RadGgmlQ8_1*>(slot->buf->native_handle());
         }
-        const bool nvfp4_ldc_ok = (p.b_dtype == DType::NVFP4 && (p.K & 63u) == 0u);
+        const bool nvfp4_ldc_ok = (p.b_dtype == DType::NVFP4 && (p.K & 63u) == 0u) ||
+                                  (p.b_dtype == DType::MXFP4 && is_mx_nv_rdna3 && q8_ptr != nullptr);
         if (p.ldc != 0u && p.ldc != p.N && !(rdna3_wmma_a16 && q8_ptr != nullptr) && !nvfp4_ldc_ok) {
             return Status::unimplemented("hip op_gemm ldc unsupported for this dtype/shape");
         }
@@ -4916,8 +4944,9 @@ public:
                                         uint32_t M, uint32_t FF, uint32_t H,
                                         DType dt, float alpha_gate, float alpha_up,
                                         bool gelu, bool reuse_a_preq, bool emit_f16_preq) override {
-        if (gelu || mma_kind_ != si::gpu::GpuMmaKind::Rdna3Wmma ||
-            (dt != DType::NVFP4_SPLIT && dt != DType::MXFP8) ||
+        if (mma_kind_ != si::gpu::GpuMmaKind::Rdna3Wmma ||
+            (dt != DType::MXFP4 && dt != DType::NVFP4_SPLIT && dt != DType::MXFP8) ||
+            (gelu && dt != DType::MXFP4) ||
             M < 1u || M > 6u || (H & 31u) != 0u || FF == 0u) {
             return Status::unimplemented("op_fused_gate_up_silu_scaled fallback");
         }
@@ -4947,7 +4976,11 @@ public:
         const auto* wu_p = static_cast<const uint8_t*>(w_up.native_handle());
         auto* out_p = static_cast<float*>(act.native_handle());
         auto launch_gu = [&]<uint32_t MF>() {
-            if (dt == DType::NVFP4_SPLIT) {
+            if (dt == DType::MXFP4) {
+                hipLaunchKernelGGL((si::gpu::k_gemv_mxfp4_gate_up_act_rdna3<MF>),
+                                   dim3((FF + 3u) / 4u), dim3(128u), 0, stream_->handle(),
+                                   a_f16, wg_p, wu_p, out_p, out_f16, FF, H, alpha_gate, alpha_up, gelu ? 1u : 0u);
+            } else if (dt == DType::NVFP4_SPLIT) {
                 hipLaunchKernelGGL((si::gpu::k_gemv_mxnv_gate_up_silu_rdna3<MF, true>),
                                    dim3((FF + 7u) / 8u), dim3(256u), 0, stream_->handle(),
                                    a_f16, wg_p, wu_p, out_p, out_f16, FF, H, alpha_gate, alpha_up);

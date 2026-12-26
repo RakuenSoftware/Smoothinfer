@@ -1002,4 +1002,23 @@ private:
     mutable CoSlot co_npu_slot_;
 };
 
+// Decide whether an offloaded Per-Layer Embedding (PLE) table should be copied into heap RAM
+// versus kept as zero-copy host mmap. On unified-memory APUs (e.g. Radeon 780M), GPU trunk weights
+// share the same physical MemAvailable pool, so we reserve min(total_trunk_bytes, free_vram)
+// before committing a large PLE table to heap RAM to prevent evicting GPU layers into NVMe Tier 3.
+inline bool should_preload_ple_to_ram(uint64_t ple_bytes,
+                                      uint64_t avail_ram,
+                                      uint64_t total_trunk_bytes,
+                                      uint64_t free_vram,
+                                      bool unified_memory) noexcept {
+    constexpr uint64_t kSmallPleBytes = 64ULL * 1024ULL * 1024ULL;
+    constexpr uint64_t kBaseHeadroom  = 2ULL * 1024ULL * 1024ULL * 1024ULL;
+    if (ple_bytes <= kSmallPleBytes) return true;
+    const uint64_t uma_gpu_reserve = unified_memory
+        ? (total_trunk_bytes < free_vram ? total_trunk_bytes : free_vram)
+        : 0ULL;
+    const uint64_t need = ple_bytes + kBaseHeadroom + uma_gpu_reserve;
+    return need >= ple_bytes && avail_ram >= need;
+}
+
 } // namespace si

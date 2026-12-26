@@ -150,31 +150,38 @@ __device__ __forceinline__ uint32_t rdna3_f32x2_to_bf16x2(float a, float b) {
     return (ua >> 16u) | (ub & 0xFFFF0000u);
 }
 
-// 32-element GGML BlockMXFP4 (17B) dot FP16x2[16] using 1-perm E2M1->FP16x2 + hardware v_dot2_f32_f16!
+// 32-element GGML BlockMXFP4 (17B) dot FP16x2[16] scaled by 2^(-14) using zero-perm E2M1->FP16x2 + v_dot2_f32_f16!
+__device__ __forceinline__ float rdna3_mxfp4_dot32_f16x2_s14_regs(
+    uint4 w, uint4 a0, uint4 a1, uint4 a2, uint4 a3) {
+    float acc = 0.0f;
+    acc = rdna3_fdot2_u32(rdna3_e2m1_strided_pair_s14(w.x),        a0.x, acc);
+    acc = rdna3_fdot2_u32(rdna3_e2m1_strided_pair_s14(w.x >> 16u), a0.y, acc);
+    acc = rdna3_fdot2_u32(rdna3_e2m1_strided_pair_s14(w.y),        a0.z, acc);
+    acc = rdna3_fdot2_u32(rdna3_e2m1_strided_pair_s14(w.y >> 16u), a0.w, acc);
+    acc = rdna3_fdot2_u32(rdna3_e2m1_strided_pair_s14(w.z),        a1.x, acc);
+    acc = rdna3_fdot2_u32(rdna3_e2m1_strided_pair_s14(w.z >> 16u), a1.y, acc);
+    acc = rdna3_fdot2_u32(rdna3_e2m1_strided_pair_s14(w.w),        a1.z, acc);
+    acc = rdna3_fdot2_u32(rdna3_e2m1_strided_pair_s14(w.w >> 16u), a1.w, acc);
+    acc = rdna3_fdot2_u32(rdna3_e2m1_strided_pair_s14(w.x >> 4u),  a2.x, acc);
+    acc = rdna3_fdot2_u32(rdna3_e2m1_strided_pair_s14(w.x >> 20u), a2.y, acc);
+    acc = rdna3_fdot2_u32(rdna3_e2m1_strided_pair_s14(w.y >> 4u),  a2.z, acc);
+    acc = rdna3_fdot2_u32(rdna3_e2m1_strided_pair_s14(w.y >> 20u), a2.w, acc);
+    acc = rdna3_fdot2_u32(rdna3_e2m1_strided_pair_s14(w.z >> 4u),  a3.x, acc);
+    acc = rdna3_fdot2_u32(rdna3_e2m1_strided_pair_s14(w.z >> 20u), a3.y, acc);
+    acc = rdna3_fdot2_u32(rdna3_e2m1_strided_pair_s14(w.w >> 4u),  a3.z, acc);
+    acc = rdna3_fdot2_u32(rdna3_e2m1_strided_pair_s14(w.w >> 20u), a3.w, acc);
+    return acc;
+}
+
+// 32-element GGML BlockMXFP4 (17B) dot FP16x2[16] using zero-perm E2M1->FP16x2 + hardware v_dot2_f32_f16!
 __device__ __forceinline__ float rdna3_dot32_mxfp4_f16x2(const uint8_t* w_row, uint32_t u,
                                                          const uint32_t* x_f16x2) {
     const uint8_t* bp = w_row + static_cast<std::size_t>(u) * 17u;
     const float d = e8m0_to_f32_full_gpu(bp[0]);
-    const uint32_t w0 = rad_ggml_ld_u32(bp + 1u);
-    const uint32_t w1 = rad_ggml_ld_u32(bp + 5u);
-    const uint32_t w2 = rad_ggml_ld_u32(bp + 9u);
-    const uint32_t w3 = rad_ggml_ld_u32(bp + 13u);
-    float acc = 0.0f;
-    auto dot4b = [&](uint32_t w, uint32_t p_lo, uint32_t p_hi) {
-        const uint32_t b0 = w & 0xFFu;
-        const uint32_t b1 = (w >> 8u) & 0xFFu;
-        const uint32_t b2 = (w >> 16u) & 0xFFu;
-        const uint32_t b3 = (w >> 24u) & 0xFFu;
-        acc = rdna3_fdot2_u32(rdna3_e2m1_pair_to_f16x2(b0 & 0xFu, b1 & 0xFu), x_f16x2[p_lo + 0u], acc);
-        acc = rdna3_fdot2_u32(rdna3_e2m1_pair_to_f16x2(b2 & 0xFu, b3 & 0xFu), x_f16x2[p_lo + 1u], acc);
-        acc = rdna3_fdot2_u32(rdna3_e2m1_pair_to_f16x2(b0 >> 4u,  b1 >> 4u),  x_f16x2[p_hi + 0u], acc);
-        acc = rdna3_fdot2_u32(rdna3_e2m1_pair_to_f16x2(b2 >> 4u,  b3 >> 4u),  x_f16x2[p_hi + 1u], acc);
-    };
-    dot4b(w0, 0u, 8u);
-    dot4b(w1, 2u, 10u);
-    dot4b(w2, 4u, 12u);
-    dot4b(w3, 6u, 14u);
-    return acc * d;
+    uint4 w;
+    memcpy(&w, bp + 1u, 16u);
+    const auto* a4 = reinterpret_cast<const uint4*>(x_f16x2);
+    return (rdna3_mxfp4_dot32_f16x2_s14_regs(w, a4[0], a4[1], a4[2], a4[3]) * 16384.0f) * d;
 }
 #endif
 
@@ -8664,6 +8671,211 @@ k_gemv_mxfp8_rdna3(const uint4* __restrict__ A_f16, const uint8_t* __restrict__ 
 #endif
 }
 
+#if defined(__HIPCC__)
+// High-bandwidth RDNA3 GGML BlockMXFP4 (17B/32) GEMV (M = 1..6) using zero-perm E2M1->FP16x2 + v_dot2_f32_f16!
+template <uint32_t MF>
+__global__ void __launch_bounds__(256)
+k_gemv_mxfp4_rdna3_1row(const uint4* __restrict__ A_f16, const uint8_t* __restrict__ B,
+                        float* __restrict__ C, uint32_t N, uint32_t K, float alpha, float beta,
+                        uint32_t ldc = 0u) {
+#if SI_HIP_HAS_RDNA3_FDOT2
+    const uint32_t n = blockIdx.x;
+    if (n >= N) return;
+    const uint32_t tid   = threadIdx.x;
+    const uint32_t warp  = tid >> 5u;
+    const uint32_t lane  = tid & 31u;
+    const uint32_t nb32  = K >> 5u;
+    const uint32_t k_v8  = K >> 3u;
+    const std::size_t rb = static_cast<std::size_t>(nb32) * 17u;
+    const uint8_t* row   = B + static_cast<std::size_t>(n) * rb;
+
+    float acc[MF];
+    #pragma unroll
+    for (uint32_t m = 0u; m < MF; ++m) acc[m] = 0.0f;
+
+    for (uint32_t blk = tid; blk < nb32; blk += 256u) {
+        const uint8_t* bp = row + static_cast<std::size_t>(blk) * 17u;
+        const float d = e8m0_to_f32_full_gpu(bp[0]);
+        uint4 w;
+        memcpy(&w, bp + 1u, 16u);
+        #pragma unroll
+        for (uint32_t m = 0u; m < MF; ++m) {
+            const uint4* am = A_f16 + static_cast<std::size_t>(m) * k_v8 + blk * 4u;
+            const float t = rdna3_mxfp4_dot32_f16x2_s14_regs(w, am[0], am[1], am[2], am[3]);
+            acc[m] = fmaf(t, d, acc[m]);
+        }
+    }
+    __shared__ float s_w[MF][8];
+    #pragma unroll
+    for (uint32_t m = 0u; m < MF; ++m) {
+        const float ws = subwarp32_sum(acc[m]);
+        if (lane == 0u) s_w[m][warp] = ws;
+    }
+    __syncthreads();
+    if (tid < MF) {
+        const float tot = s_w[tid][0] + s_w[tid][1] + s_w[tid][2] + s_w[tid][3]
+                        + s_w[tid][4] + s_w[tid][5] + s_w[tid][6] + s_w[tid][7];
+        const uint32_t stride = (ldc > 0u) ? ldc : N;
+        const std::size_t oi = static_cast<std::size_t>(tid) * stride + n;
+        float val = (alpha * 16384.0f) * tot;
+        if (beta != 0.0f) val += beta * C[oi];
+        C[oi] = val;
+    }
+#else
+    (void)A_f16; (void)B; (void)C; (void)N; (void)K; (void)alpha; (void)beta; (void)ldc;
+#endif
+}
+
+template <uint32_t MF, bool TWO_ROWS>
+__global__ void __launch_bounds__(128)
+k_gemv_mxfp4_rdna3(const uint4* __restrict__ A_f16, const uint8_t* __restrict__ B,
+                   float* __restrict__ C, uint32_t N, uint32_t K, float alpha, float beta,
+                   uint32_t ldc = 0u) {
+#if SI_HIP_HAS_RDNA3_FDOT2
+    const uint32_t warp = threadIdx.x >> 5u;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t n0   = TWO_ROWS ? (blockIdx.x * 8u + warp * 2u) : (blockIdx.x * 4u + warp);
+    if (n0 >= N) return;
+    const bool has1 = TWO_ROWS && (n0 + 1u < N);
+
+    const uint32_t nb32   = K >> 5u;
+    const uint32_t k_v8   = K >> 3u;
+    const std::size_t rb  = static_cast<std::size_t>(nb32) * 17u;
+    const uint8_t* row0   = B + static_cast<std::size_t>(n0) * rb;
+    const uint8_t* row1   = has1 ? (row0 + rb) : row0;
+
+    float acc0[MF], acc1[MF];
+    #pragma unroll
+    for (uint32_t m = 0u; m < MF; ++m) { acc0[m] = 0.0f; acc1[m] = 0.0f; }
+
+    uint32_t blk = lane;
+    if constexpr (!TWO_ROWS) {
+        for (; blk + 32u < nb32; blk += 64u) {
+            const uint8_t* bpa = row0 + static_cast<std::size_t>(blk) * 17u;
+            const uint8_t* bpb = row0 + static_cast<std::size_t>(blk + 32u) * 17u;
+            const float da = e8m0_to_f32_full_gpu(bpa[0]);
+            const float db = e8m0_to_f32_full_gpu(bpb[0]);
+            uint4 wa, wb;
+            memcpy(&wa, bpa + 1u, 16u);
+            memcpy(&wb, bpb + 1u, 16u);
+            #pragma unroll
+            for (uint32_t m = 0u; m < MF; ++m) {
+                const uint4* am = A_f16 + static_cast<std::size_t>(m) * k_v8;
+                const uint4* aa = am + blk * 4u;
+                const uint4* ab = am + (blk + 32u) * 4u;
+                acc0[m] = fmaf(rdna3_mxfp4_dot32_f16x2_s14_regs(wa, aa[0], aa[1], aa[2], aa[3]), da, acc0[m]);
+                acc0[m] = fmaf(rdna3_mxfp4_dot32_f16x2_s14_regs(wb, ab[0], ab[1], ab[2], ab[3]), db, acc0[m]);
+            }
+        }
+    }
+    for (; blk < nb32; blk += 32u) {
+        const uint8_t* bp0 = row0 + static_cast<std::size_t>(blk) * 17u;
+        const float d0 = e8m0_to_f32_full_gpu(bp0[0]);
+        uint4 w0, w1;
+        memcpy(&w0, bp0 + 1u, 16u);
+        float d1 = 0.0f;
+        if (TWO_ROWS && has1) {
+            const uint8_t* bp1 = row1 + static_cast<std::size_t>(blk) * 17u;
+            d1 = e8m0_to_f32_full_gpu(bp1[0]);
+            memcpy(&w1, bp1 + 1u, 16u);
+        }
+        #pragma unroll
+        for (uint32_t m = 0u; m < MF; ++m) {
+            const uint4* am = A_f16 + static_cast<std::size_t>(m) * k_v8 + blk * 4u;
+            const uint4 a0 = am[0], a1 = am[1], a2 = am[2], a3 = am[3];
+            acc0[m] = fmaf(rdna3_mxfp4_dot32_f16x2_s14_regs(w0, a0, a1, a2, a3), d0, acc0[m]);
+            if (TWO_ROWS && has1) {
+                acc1[m] = fmaf(rdna3_mxfp4_dot32_f16x2_s14_regs(w1, a0, a1, a2, a3), d1, acc1[m]);
+            }
+        }
+    }
+    const float alpha_s14 = alpha * 16384.0f;
+    const uint32_t stride = (ldc > 0u) ? ldc : N;
+    #pragma unroll
+    for (uint32_t m = 0u; m < MF; ++m) {
+        const float s0 = subwarp32_sum(acc0[m]);
+        const float s1 = (TWO_ROWS && has1) ? subwarp32_sum(acc1[m]) : 0.0f;
+        if (lane == 0u) {
+            const std::size_t oi0 = static_cast<std::size_t>(m) * stride + n0;
+            float v0 = alpha_s14 * s0;
+            if (beta != 0.0f) v0 += beta * C[oi0];
+            C[oi0] = v0;
+            if (TWO_ROWS && has1) {
+                float v1 = alpha_s14 * s1;
+                if (beta != 0.0f) v1 += beta * C[oi0 + 1u];
+                C[oi0 + 1u] = v1;
+            }
+        }
+    }
+#else
+    (void)A_f16; (void)B; (void)C; (void)N; (void)K; (void)alpha; (void)beta; (void)ldc;
+#endif
+}
+
+// Fused Gate + Up + SiLU/GeLU (+ optional FP16 output into ping-pong buffer) for GGML BlockMXFP4!
+template <uint32_t MF>
+__global__ void __launch_bounds__(128)
+k_gemv_mxfp4_gate_up_act_rdna3(const uint4* __restrict__ A_f16,
+                               const uint8_t* __restrict__ Wg, const uint8_t* __restrict__ Wu,
+                               float* __restrict__ Out, __fp16* __restrict__ Out_f16,
+                               uint32_t N, uint32_t K, float alpha_g, float alpha_u, uint32_t gelu) {
+#if SI_HIP_HAS_RDNA3_FDOT2
+    const uint32_t warp = threadIdx.x >> 5u;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t n    = blockIdx.x * 4u + warp;
+    if (n >= N) return;
+
+    const uint32_t nb32  = K >> 5u;
+    const uint32_t k_v8  = K >> 3u;
+    const std::size_t rb = static_cast<std::size_t>(nb32) * 17u;
+    const uint8_t* wg_r  = Wg + static_cast<std::size_t>(n) * rb;
+    const uint8_t* wu_r  = Wu + static_cast<std::size_t>(n) * rb;
+
+    float acc_g[MF], acc_u[MF];
+    #pragma unroll
+    for (uint32_t m = 0u; m < MF; ++m) { acc_g[m] = 0.0f; acc_u[m] = 0.0f; }
+
+    for (uint32_t blk = lane; blk < nb32; blk += 32u) {
+        const uint8_t* bpg = wg_r + static_cast<std::size_t>(blk) * 17u;
+        const uint8_t* bpu = wu_r + static_cast<std::size_t>(blk) * 17u;
+        const float dg = e8m0_to_f32_full_gpu(bpg[0]);
+        const float du = e8m0_to_f32_full_gpu(bpu[0]);
+        uint4 wg4, wu4;
+        memcpy(&wg4, bpg + 1u, 16u);
+        memcpy(&wu4, bpu + 1u, 16u);
+        #pragma unroll
+        for (uint32_t m = 0u; m < MF; ++m) {
+            const uint4* am = A_f16 + static_cast<std::size_t>(m) * k_v8 + blk * 4u;
+            const uint4 a0 = am[0], a1 = am[1], a2 = am[2], a3 = am[3];
+            acc_g[m] = fmaf(rdna3_mxfp4_dot32_f16x2_s14_regs(wg4, a0, a1, a2, a3), dg, acc_g[m]);
+            acc_u[m] = fmaf(rdna3_mxfp4_dot32_f16x2_s14_regs(wu4, a0, a1, a2, a3), du, acc_u[m]);
+        }
+    }
+    const float ag_s14 = alpha_g * 16384.0f;
+    const float au_s14 = alpha_u * 16384.0f;
+    #pragma unroll
+    for (uint32_t m = 0u; m < MF; ++m) {
+        const float sg_sum = subwarp32_sum(acc_g[m]);
+        const float su_sum = subwarp32_sum(acc_u[m]);
+        if (lane == 0u) {
+            const float gv = ag_s14 * sg_sum;
+            const float uv = au_s14 * su_sum;
+            const float act = gelu
+                ? (0.5f * gv * (1.0f + tanhf(0.7978845608f * (gv + 0.044715f * gv * gv * gv))))
+                : (gv / (1.0f + expf(-gv)));
+            const float v = act * uv;
+            const std::size_t oi = static_cast<std::size_t>(m) * N + n;
+            Out[oi] = v;
+            if (Out_f16) Out_f16[oi] = static_cast<__fp16>(v);
+        }
+    }
+#else
+    (void)A_f16; (void)Wg; (void)Wu; (void)Out; (void)Out_f16;
+    (void)N; (void)K; (void)alpha_g; (void)alpha_u; (void)gelu;
+#endif
+}
+#endif
+
 // Fused Gate + Up + SiLU*Mul (+ optional FP16 output into ping-pong buffer) for NVFP4 & MXFP8!
 template <uint32_t MF, bool IS_NVFP4>
 __global__ void __launch_bounds__(IS_NVFP4 ? 256 : 128)
@@ -10060,14 +10272,29 @@ inline bool launch_ggml_gemm(DType dt, StreamT stream, GpuMmaKind mma_kind,
             return true;
         }
 #if defined(__HIPCC__)
-        if ((dt == DType::NVFP4_SPLIT || dt == DType::MXFP8) && mma_kind == GpuMmaKind::Rdna3Wmma &&
+        if ((dt == DType::MXFP4 || dt == DType::NVFP4_SPLIT || dt == DType::MXFP8) &&
+            mma_kind == GpuMmaKind::Rdna3Wmma &&
             q8_scratch != nullptr && M >= 1u && M <= 6u && (K & 31u) == 0u) {
             uint4* a_f16 = reinterpret_cast<uint4*>(q8_scratch);
             if (!skip_a_preq) {
                 const uint32_t n_vec8 = (M * K) >> 3u;
                 k_f32_to_f16_vec8<<<(n_vec8 + 255u) / 256u, 256u, 0, stream>>>(A, a_f16, n_vec8);
             }
-            if (dt == DType::NVFP4_SPLIT) {
+            if (dt == DType::MXFP4) {
+                auto launch_mx4 = [&]<uint32_t MF>() {
+                    if (N <= 1024u) {
+                        k_gemv_mxfp4_rdna3_1row<MF><<<N, 256u, 0, stream>>>(a_f16, B, C, N, K, alpha, beta, ldc);
+                    } else {
+                        k_gemv_mxfp4_rdna3<MF, true><<<(N + 7u) / 8u, 128u, 0, stream>>>(a_f16, B, C, N, K, alpha, beta, ldc);
+                    }
+                };
+                if (M == 1u) { launch_mx4.template operator()<1u>(); return true; }
+                if (M == 2u) { launch_mx4.template operator()<2u>(); return true; }
+                if (M == 3u) { launch_mx4.template operator()<3u>(); return true; }
+                if (M == 4u) { launch_mx4.template operator()<4u>(); return true; }
+                if (M == 5u) { launch_mx4.template operator()<5u>(); return true; }
+                if (M == 6u) { launch_mx4.template operator()<6u>(); return true; }
+            } else if (dt == DType::NVFP4_SPLIT) {
                 auto launch_nv = [&]<uint32_t MF>() {
                     if (N <= 1024u) {
                         k_gemv_nvfp4_rdna3_1row<MF><<<N, 256u, 0, stream>>>(a_f16, B, C, N, K, alpha, beta);
