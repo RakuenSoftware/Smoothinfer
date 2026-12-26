@@ -494,7 +494,7 @@ public:
             if (!(st = create_pipeline(spirv::gemm_quant_qkv_nvfp4_spv, spirv::gemm_quant_qkv_nvfp4_spv_words, 7, 12, pipe_qkv_nvfp4_, 32u))) return st;
         }
         if (has_wmma_f16_) {
-            for (uint32_t dt = 0u; dt < 11u; ++dt) {
+            for (uint32_t dt = 0u; dt < 12u; ++dt) {
                 if (!create_pipeline(spirv::gemm_quant_wmma_spv, spirv::gemm_quant_wmma_spv_words,
                                      3, 28, pipe_gemm_quant_wmma_[dt], 32u, true, dt) ||
                     !create_pipeline(spirv::gemm_quant_wmma_m16_spv, spirv::gemm_quant_wmma_m16_spv_words,
@@ -509,6 +509,9 @@ public:
                                              4, 44, pipe_attention_prefill_wmma_[0], 32u, true, 64u).is_ok() &&
                              create_pipeline(spirv::attention_prefill_wmma_spv, spirv::attention_prefill_wmma_spv_words,
                                              4, 44, pipe_attention_prefill_wmma_[1], 32u, true, 128u).is_ok();
+            has_attn_wmma_256_ = has_attn_wmma_ &&
+                             create_pipeline(spirv::attention_prefill_wmma_spv, spirv::attention_prefill_wmma_spv_words,
+                                             4, 44, pipe_attention_prefill_wmma_[2], 32u, true, 256u).is_ok();
         }
         if (!(st = create_pipeline(spirv::attention_spv, spirv::attention_spv_words, 4, 44, pipe_attention_, w32, true, 8u))) return st;
         if (!(st = create_pipeline(spirv::attention_spv, spirv::attention_spv_words, 4, 44, pipe_attention_512_, w32, true, 16u))) return st;
@@ -572,7 +575,7 @@ public:
         info_.coherent_host_group_id = info_.unified_memory ? 1u : 0u;
         info_.supported_ops = OpBit::CoreM0 | OpBit::MoeRoute;
         info_.supported_quants = QuantBit::F32 | QuantBit::F16 | QuantBit::BF16 |
-                                 QuantBit::FP8_E4M3 | QuantBit::MXFP4 | QuantBit::NVFP4 |
+                                 QuantBit::FP8_E4M3 | QuantBit::MXFP4 | QuantBit::NVFP4 | QuantBit::NVFP4_SPLIT |
                                  QuantBit::Q8_0 | QuantBit::Q4_0 | QuantBit::Q4_1 |
                                  QuantBit::Q5_0 | QuantBit::Q5_1 | QuantBit::Q2_K |
                                  QuantBit::Q3_K | QuantBit::Q4_K | QuantBit::Q5_K |
@@ -1123,7 +1126,8 @@ public:
             case DType::Q3_K:     return 14u;
             case DType::IQ4_NL:   return 15u;
             case DType::IQ4_XS:   return 16u;
-            case DType::NVFP4:    return 17u;
+            case DType::NVFP4:       return 17u;
+            case DType::NVFP4_SPLIT: return 18u;
             default:              return 0xFFFFFFFFu;
         }
     }
@@ -1150,9 +1154,9 @@ public:
                               (p.b_dtype == DType::Q8_0 && (p.K & 63u) == 0u) ||
                               (p.b_dtype == DType::Q6_K && (p.K & 255u) == 0u) ||
                               (p.b_dtype == DType::NVFP4 && (p.K & 63u) == 0u));
-        const uint32_t wmma_dt = (dt_code <= 9u) ? dt_code : ((dt_code == 17u) ? 10u : 0xFFFFFFFFu);
+        const uint32_t wmma_dt = (dt_code <= 9u) ? dt_code : ((dt_code == 17u) ? 10u : ((dt_code == 18u) ? 11u : 0xFFFFFFFFu));
         if ((mrow_ok || (has_wmma_f16_ && p.trans_b && p.M >= 4u && p.K >= 256u)) &&
-            (p.K & 31u) == 0u && wmma_dt <= 10u) {
+            (p.K & 31u) == 0u && wmma_dt <= 11u) {
             const bool k_aligned = (dt_code == 5u || dt_code == 6u || dt_code == 9u)
                                        ? ((p.K & 255u) == 0u)
                                        : ((dt_code == 17u) ? ((p.K & 63u) == 0u) : true);
@@ -1357,7 +1361,9 @@ public:
         }
         if (p.tokens == 0u || p.head_dim == 0u || (p.n_q_heads + p.n_kv_heads) == 0u) return Status::ok();
         const uint32_t flags = (p.neox_style ? 1u : 0u) | (p.add_one ? 2u : 0u) |
-                               (q_norm_w ? 4u : 0u) | (k_norm_w ? 8u : 0u);
+                               (q_norm_w ? 4u : 0u) | (k_norm_w ? 8u : 0u) |
+                               (p.weightless_qk_norm ? 16u : 0u) | (p.skip_rope ? 32u : 0u) |
+                               (p.v_norm ? 64u : 0u);
         struct Push {
             uint32_t tokens, n_q_heads, n_kv_heads, head_dim, pos_offset;
             float theta, eps;
@@ -1468,10 +1474,11 @@ public:
         } pc{p.seq_q, p.seq_kv, p.n_heads, p.n_kv_heads, p.head_dim, p.pos_offset, scale,
              p.causal ? 1u : 0u, p.sliding_window, p.logit_softcap, kv_dt};
         // Hardware RDNA3 WMMA FlashAttention-2 prefill (Br=64 x Bc=32) for F32/F16/I8 KV!
-        if (has_attn_wmma_ && p.seq_q >= 16u && (p.head_dim == 64u || p.head_dim == 128u) &&
+        if (has_attn_wmma_ && p.seq_q >= 16u &&
+            (p.head_dim == 64u || p.head_dim == 128u || (p.head_dim == 256u && has_attn_wmma_256_)) &&
             (kv_dt <= 2u || kv_dt == 5u) && p.logit_softcap == 0.0f) {
             const uint32_t gx = (p.seq_q + 63u) / 64u;
-            const uint32_t pi = (p.head_dim == 64u) ? 0u : 1u;
+            const uint32_t pi = (p.head_dim == 64u) ? 0u : ((p.head_dim == 128u) ? 1u : 2u);
             return dispatch_compute(pipe_attention_prefill_wmma_[pi], {&q, &k, &v, &out},
                                     &pc, sizeof(pc), gx, p.n_heads, 1, 1u << 3);
         }
@@ -1892,6 +1899,7 @@ private:
     bool has_subgroup_size_32_ = false;
     bool has_wmma_f16_ = false;
     bool has_attn_wmma_ = false;
+    bool has_attn_wmma_256_ = false;
     bool has_splitk_gqa_ = false;
     bool has_push_desc_ = false;
     VkPipeline last_bound_pipeline_ = VK_NULL_HANDLE;
@@ -1931,12 +1939,12 @@ private:
     PipelineBundle pipe_gate_up_silu_q4_k_{};
     PipelineBundle pipe_gate_up_silu_q8_0_{};
     PipelineBundle pipe_gate_up_silu_nvfp4_{};
-    PipelineBundle pipe_gemm_quant_wmma_[11]{};
-    PipelineBundle pipe_gemm_quant_wmma_m16_[11]{};
+    PipelineBundle pipe_gemm_quant_wmma_[12]{};
+    PipelineBundle pipe_gemm_quant_wmma_m16_[12]{};
     PipelineBundle pipe_attention_512_{};
     PipelineBundle pipe_attention_{};
     PipelineBundle pipe_attention_prefill_{};
-    PipelineBundle pipe_attention_prefill_wmma_[2]{};
+    PipelineBundle pipe_attention_prefill_wmma_[3]{};
     PipelineBundle pipe_attention_splitk_{};
     PipelineBundle pipe_attention_splitk_512_{};
     PipelineBundle pipe_attention_splitk_gqa_[3]{};

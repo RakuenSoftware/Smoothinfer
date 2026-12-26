@@ -89,20 +89,56 @@ void main() {
     uint grp0   = lane & ~3u;
 
     float acc0 = 0.0, acc1 = 0.0;
-    for (uint blk = lane >> 2u; blk < nb64; blk += 8u) {
-        uint b0 = base0 + blk * 5u;
-        uint b1 = base1 + blk * 5u;
-        uvec2 h0 = (sb == 0u) ? read_w2(which, b0) : uvec2(0u);
-        uvec2 h1 = (has1 && sb == 0u) ? read_w2(which, b1) : uvec2(0u);
-        uvec2 w0 = read_w2(which, b0 + 1u + sb);
-        uvec2 w1 = has1 ? read_w2(which, b1 + 1u + sb) : uvec2(0u);
-        uint ab = (blk << 4u) + (sb << 2u);
-        vec4 x0 = A4[ab + 0u], x1 = A4[ab + 1u], x2 = A4[ab + 2u], x3 = A4[ab + 3u];
-        float sc0 = uintBitsToFloat(subgroupShuffle(h0.x, grp0)) * fp8_e4m3_pos_to_f32((subgroupShuffle(h0.y, grp0) >> (sb * 8u)) & 0xFFu);
-        acc0 = fma(dot8_fast(x0, x1, w0.x) + dot8_fast(x2, x3, w0.y), sc0, acc0);
-        if (has1) {
-            float sc1 = uintBitsToFloat(subgroupShuffle(h1.x, grp0)) * fp8_e4m3_pos_to_f32((subgroupShuffle(h1.y, grp0) >> (sb * 8u)) & 0xFFu);
-            acc1 = fma(dot8_fast(x0, x1, w1.x) + dot8_fast(x2, x3, w1.y), sc1, acc1);
+    if (which == 0u) {
+        for (uint blk = lane >> 2u; blk < nb64; blk += 8u) {
+            uint b0 = base0 + blk * 5u;
+            uint b1 = base1 + blk * 5u;
+            uvec2 h0 = (sb == 0u) ? Wq2[b0] : uvec2(0u);
+            uvec2 h1 = (has1 && sb == 0u) ? Wq2[b1] : uvec2(0u);
+            uvec2 w0 = Wq2[b0 + 1u + sb];
+            uvec2 w1 = has1 ? Wq2[b1 + 1u + sb] : uvec2(0u);
+            uint ab = (blk << 4u) + (sb << 2u);
+            vec4 x0 = A4[ab + 0u], x1 = A4[ab + 1u], x2 = A4[ab + 2u], x3 = A4[ab + 3u];
+            float sc0 = uintBitsToFloat(subgroupShuffle(h0.x, grp0)) * fp8_e4m3_pos_to_f32((subgroupShuffle(h0.y, grp0) >> (sb * 8u)) & 0xFFu);
+            acc0 = fma(dot8_fast(x0, x1, w0.x) + dot8_fast(x2, x3, w0.y), sc0, acc0);
+            if (has1) {
+                float sc1 = uintBitsToFloat(subgroupShuffle(h1.x, grp0)) * fp8_e4m3_pos_to_f32((subgroupShuffle(h1.y, grp0) >> (sb * 8u)) & 0xFFu);
+                acc1 = fma(dot8_fast(x0, x1, w1.x) + dot8_fast(x2, x3, w1.y), sc1, acc1);
+            }
+        }
+    } else if (which == 1u) {
+        for (uint blk = lane >> 2u; blk < nb64; blk += 8u) {
+            uint b0 = base0 + blk * 5u;
+            uint b1 = base1 + blk * 5u;
+            uvec2 h0 = (sb == 0u) ? Wk2[b0] : uvec2(0u);
+            uvec2 h1 = (has1 && sb == 0u) ? Wk2[b1] : uvec2(0u);
+            uvec2 w0 = Wk2[b0 + 1u + sb];
+            uvec2 w1 = has1 ? Wk2[b1 + 1u + sb] : uvec2(0u);
+            uint ab = (blk << 4u) + (sb << 2u);
+            vec4 x0 = A4[ab + 0u], x1 = A4[ab + 1u], x2 = A4[ab + 2u], x3 = A4[ab + 3u];
+            float sc0 = uintBitsToFloat(subgroupShuffle(h0.x, grp0)) * fp8_e4m3_pos_to_f32((subgroupShuffle(h0.y, grp0) >> (sb * 8u)) & 0xFFu);
+            acc0 = fma(dot8_fast(x0, x1, w0.x) + dot8_fast(x2, x3, w0.y), sc0, acc0);
+            if (has1) {
+                float sc1 = uintBitsToFloat(subgroupShuffle(h1.x, grp0)) * fp8_e4m3_pos_to_f32((subgroupShuffle(h1.y, grp0) >> (sb * 8u)) & 0xFFu);
+                acc1 = fma(dot8_fast(x0, x1, w1.x) + dot8_fast(x2, x3, w1.y), sc1, acc1);
+            }
+        }
+    } else {
+        for (uint blk = lane >> 2u; blk < nb64; blk += 8u) {
+            uint b0 = base0 + blk * 5u;
+            uint b1 = base1 + blk * 5u;
+            uvec2 h0 = (sb == 0u) ? Wv2[b0] : uvec2(0u);
+            uvec2 h1 = (has1 && sb == 0u) ? Wv2[b1] : uvec2(0u);
+            uvec2 w0 = Wv2[b0 + 1u + sb];
+            uvec2 w1 = has1 ? Wv2[b1 + 1u + sb] : uvec2(0u);
+            uint ab = (blk << 4u) + (sb << 2u);
+            vec4 x0 = A4[ab + 0u], x1 = A4[ab + 1u], x2 = A4[ab + 2u], x3 = A4[ab + 3u];
+            float sc0 = uintBitsToFloat(subgroupShuffle(h0.x, grp0)) * fp8_e4m3_pos_to_f32((subgroupShuffle(h0.y, grp0) >> (sb * 8u)) & 0xFFu);
+            acc0 = fma(dot8_fast(x0, x1, w0.x) + dot8_fast(x2, x3, w0.y), sc0, acc0);
+            if (has1) {
+                float sc1 = uintBitsToFloat(subgroupShuffle(h1.x, grp0)) * fp8_e4m3_pos_to_f32((subgroupShuffle(h1.y, grp0) >> (sb * 8u)) & 0xFFu);
+                acc1 = fma(dot8_fast(x0, x1, w1.x) + dot8_fast(x2, x3, w1.y), sc1, acc1);
+            }
         }
     }
     float s0 = subgroupAdd(acc0);

@@ -20,11 +20,13 @@ Status PagedKVCache::init(const ModelConfig& cfg, const PlacementPlan& plan, uin
     block_table_.clear();
     layers_.clear();
 
-    const std::size_t head_stride = kv_head_stride_bytes(kv_dtype_, head_dim_);
     layers_.resize(cfg.num_layers);
     for (uint32_t l = 0; l < cfg.num_layers; ++l) {
         // Hybrid GDN / SSM linear-attention layers maintain fixed-size recurrent state, not token KV pools.
         if (cfg.is_gdn_layer(l) || cfg.layer_num_kv_heads(l) == 0u) continue;
+        const uint32_t layer_hd = cfg.layer_hd(l);
+        layers_[l].head_dim = layer_hd;
+        const std::size_t head_stride = kv_head_stride_bytes(kv_dtype_, layer_hd);
         const uint32_t layer_kvh = cfg.layer_num_kv_heads(l);
         const auto& lp = plan.layers[l];
         if (!lp.tp_shards.empty()) {
@@ -113,7 +115,8 @@ Status PagedKVCache::append(uint32_t layer, uint32_t pos_offset, uint32_t seq_q,
     if (!st) return st;
 
     auto& lk = layers_[layer].shards[shard_idx];
-    const std::size_t head_stride = kv_head_stride_bytes(kv_dtype_, head_dim_);
+    const uint32_t lhd = (layers_[layer].head_dim > 0u) ? layers_[layer].head_dim : head_dim_;
+    const std::size_t head_stride = kv_head_stride_bytes(kv_dtype_, lhd);
     const std::size_t dst_token_bytes = static_cast<std::size_t>(lk.n_kv_heads) * head_stride;
 
     // Fast path: 100% on-device GPU/CPU KV quantize/rotate/store (zero host round-trip!)
@@ -125,7 +128,7 @@ Status PagedKVCache::append(uint32_t layer, uint32_t pos_offset, uint32_t seq_q,
             KvStoreParams{
                 .seq_q = seq_q,
                 .n_kv_heads = lk.n_kv_heads,
-                .head_dim = head_dim_,
+                .head_dim = lhd,
                 .dst_pos_offset = pos_offset,
                 .kv_dtype = kv_dtype_,
             });
@@ -134,9 +137,9 @@ Status PagedKVCache::append(uint32_t layer, uint32_t pos_offset, uint32_t seq_q,
 
     if (kv_dtype_ != KVDType::F32) {
         const std::size_t total_heads = static_cast<std::size_t>(seq_q) * lk.n_kv_heads;
-        const std::size_t src_bytes = total_heads * head_dim_ * sizeof(float);
-        std::vector<float> k_f32(total_heads * head_dim_);
-        std::vector<float> v_f32(total_heads * head_dim_);
+        const std::size_t src_bytes = total_heads * lhd * sizeof(float);
+        std::vector<float> k_f32(total_heads * lhd);
+        std::vector<float> v_f32(total_heads * lhd);
         st = k_new.device().copy_from_device(k_f32.data(), k_new, 0, src_bytes);
         if (!st) return st;
         st = v_new.device().copy_from_device(v_f32.data(), v_new, 0, src_bytes);
@@ -144,8 +147,8 @@ Status PagedKVCache::append(uint32_t layer, uint32_t pos_offset, uint32_t seq_q,
 
         std::vector<uint8_t> k_enc(total_heads * head_stride);
         std::vector<uint8_t> v_enc(total_heads * head_stride);
-        kv_encode_heads(kv_dtype_, k_f32.data(), k_enc.data(), static_cast<uint32_t>(total_heads), head_dim_);
-        kv_encode_heads(kv_dtype_, v_f32.data(), v_enc.data(), static_cast<uint32_t>(total_heads), head_dim_);
+        kv_encode_heads(kv_dtype_, k_f32.data(), k_enc.data(), static_cast<uint32_t>(total_heads), lhd);
+        kv_encode_heads(kv_dtype_, v_f32.data(), v_enc.data(), static_cast<uint32_t>(total_heads), lhd);
 
         uint32_t t = 0;
         while (t < seq_q) {
@@ -171,7 +174,7 @@ Status PagedKVCache::append(uint32_t layer, uint32_t pos_offset, uint32_t seq_q,
         return Status::ok();
     }
 
-    const std::size_t token_bytes = static_cast<std::size_t>(lk.n_kv_heads) * head_dim_ * sizeof(float);
+    const std::size_t token_bytes = static_cast<std::size_t>(lk.n_kv_heads) * lhd * sizeof(float);
 
     // Coalesce contiguous physical blocks into a single async D2D copy!
     uint32_t t = 0;
@@ -226,12 +229,13 @@ Status PagedKVCache::copy_from(const PagedKVCache& src, uint32_t num_tokens,
     if (!st) return st;
 
     uint64_t total_bytes = 0;
-    const std::size_t src_stride = kv_head_stride_bytes(src.kv_dtype_, head_dim_);
-    const std::size_t dst_stride = kv_head_stride_bytes(kv_dtype_, head_dim_);
 
     for (uint32_t l = 0; l < layers_.size(); ++l) {
         const auto& sl = src.layers_[l];
         auto& dl = layers_[l];
+        const uint32_t lhd = (dl.head_dim > 0u) ? dl.head_dim : head_dim_;
+        const std::size_t src_stride = kv_head_stride_bytes(src.kv_dtype_, lhd);
+        const std::size_t dst_stride = kv_head_stride_bytes(kv_dtype_, lhd);
         if (sl.shards.size() == dl.shards.size() && kv_dtype_ == src.kv_dtype_) {
             // Fast path: direct compressed wire transfer via TransferEngine (UMA / peer P2P / host-staged)
             for (std::size_t s = 0; s < dl.shards.size(); ++s) {

@@ -3345,7 +3345,9 @@ public:
             v_dst.native_handle() == last_preq_a_) last_preq_kind_ = 0u;
         (void)hipSetDevice(dev_id_);
         const uint32_t flags = (p.neox_style ? 1u : 0u) | (p.add_one ? 2u : 0u) |
-                               (q_norm_w ? 4u : 0u) | (k_norm_w ? 8u : 0u);
+                               (q_norm_w ? 4u : 0u) | (k_norm_w ? 8u : 0u) |
+                               (p.weightless_qk_norm ? 16u : 0u) | (p.skip_rope ? 32u : 0u) |
+                               (p.v_norm ? 64u : 0u);
         hipLaunchKernelGGL(si::gpu::k_qk_norm_rope_kv_store,
                            dim3(p.tokens, p.n_q_heads + 2u * p.n_kv_heads), dim3(64u),
                            0, stream_->handle(),
@@ -3519,6 +3521,22 @@ public:
                     p.pos_offset, scale, p.causal ? 1u : 0u, p.sliding_window, p.logit_softcap, kv_dt);
             } else if (p.head_dim == 128u) {
                 si::gpu::k_attention_prefill_wmma<128u><<<grd, 128u, 0, stream_->handle()>>>(
+                    static_cast<const float*>(q.native_handle()),
+                    static_cast<const uint32_t*>(k.native_handle()),
+                    static_cast<const uint32_t*>(v.native_handle()),
+                    static_cast<float*>(out.native_handle()),
+                    p.seq_q, p.seq_kv, p.n_heads, p.n_kv_heads,
+                    p.pos_offset, scale, p.causal ? 1u : 0u, p.sliding_window, p.logit_softcap, kv_dt);
+            } else if (kv_dt == 1u) {
+                si::gpu::k_attention_prefill_wmma<256u, 1u><<<grd, 128u, 0, stream_->handle()>>>(
+                    static_cast<const float*>(q.native_handle()),
+                    static_cast<const uint32_t*>(k.native_handle()),
+                    static_cast<const uint32_t*>(v.native_handle()),
+                    static_cast<float*>(out.native_handle()),
+                    p.seq_q, p.seq_kv, p.n_heads, p.n_kv_heads,
+                    p.pos_offset, scale, p.causal ? 1u : 0u, p.sliding_window, p.logit_softcap, kv_dt);
+            } else if (kv_dt == 5u) {
+                si::gpu::k_attention_prefill_wmma<256u, 5u><<<grd, 128u, 0, stream_->handle()>>>(
                     static_cast<const float*>(q.native_handle()),
                     static_cast<const uint32_t*>(k.native_handle()),
                     static_cast<const uint32_t*>(v.native_handle()),
@@ -4271,7 +4289,8 @@ public:
                             const Buffer* host_down_exps = nullptr,
                             void* cputail_slot_dev = nullptr,
                             uint32_t* cputail_dseq = nullptr,
-                            uint32_t* cputail_hits = nullptr) override {
+                            uint32_t* cputail_hits = nullptr,
+                            const Buffer* host_gate_exps = nullptr) override {
         if (p.M == 0 || p.H == 0 || p.FF == 0 || p.num_experts == 0 || p.top_k == 0) return Status::ok();
         if (!p.preselected_topk && p.num_experts > 512u) {
             return Status::unimplemented("hip op_moe_fused_ffn num_experts > 512");
@@ -4327,17 +4346,21 @@ public:
             }
         }
 
+        const bool is_nvfp4_gated = (!p.non_gated && p.gate_dtype == DType::NVFP4 &&
+                                     p.up_dtype == DType::NVFP4 && p.down_dtype == DType::NVFP4 &&
+                                     (p.H & 63u) == 0u && (p.FF & 63u) == 0u);
         const bool can_grouped =
             ((p.M >= 4u) || ((p.M >= 2u || p.skip_neg_slots || p.split_mxfp4) && p.non_gated && p.up_dtype == DType::MXFP4 && rdna3_mxfp4_f16)) &&
             (p.num_experts <= 512u) &&
             ((p.H & 31u) == 0u) && ((p.FF & 31u) == 0u) &&
-            (x_q8_ptr != nullptr || (p.non_gated && p.up_dtype == DType::MXFP4 && rdna3_mxfp4_f16)) &&
+            (x_q8_ptr != nullptr || (p.non_gated && p.up_dtype == DType::MXFP4 && rdna3_mxfp4_f16) || is_nvfp4_gated) &&
             (p.non_gated ? (p.up_dtype == DType::MXFP4)
-                         : (si::gpu::moe_dtype_supports_grouped(p.gate_dtype) &&
-                            p.gate_dtype != DType::MXFP4 &&
-                            si::gpu::moe_dtype_supports_grouped(p.up_dtype) &&
-                            p.up_dtype != DType::MXFP4)) &&
-            si::gpu::moe_dtype_supports_grouped(p.down_dtype);
+                         : (is_nvfp4_gated ||
+                            (si::gpu::moe_dtype_supports_grouped(p.gate_dtype) &&
+                             p.gate_dtype != DType::MXFP4 && p.gate_dtype != DType::NVFP4 &&
+                             si::gpu::moe_dtype_supports_grouped(p.up_dtype) &&
+                             p.up_dtype != DType::MXFP4 && p.up_dtype != DType::NVFP4))) &&
+            (is_nvfp4_gated || (si::gpu::moe_dtype_supports_grouped(p.down_dtype) && p.down_dtype != DType::NVFP4));
 
         const bool fuse_topk_group =
             (!p.preselected_topk && can_grouped && p.M <= 8u && p.num_experts <= 512u && p.top_k <= 16u);
@@ -4578,6 +4601,19 @@ public:
                             static_cast<const uint8_t*>(up_exps.native_handle()),
                             act_ptr, p.FF, p.top_k, g_rb, g_eb, u_rb, u_eb, p.gelu ? 1u : 0u, act_exp_ptr);
                 }
+            } else if (is_nvfp4_gated) {
+                const std::size_t rb = dtype_nbytes(DType::NVFP4, p.H);
+                const std::size_t eb = static_cast<std::size_t>(p.FF) * rb;
+                const int32_t* sm_g = expert_slot_map ? static_cast<const int32_t*>(expert_slot_map->native_handle()) : nullptr;
+                const uint8_t* h_g = host_gate_exps ? static_cast<const uint8_t*>(host_gate_exps->native_handle()) : nullptr;
+                const uint8_t* h_u = host_up_exps ? static_cast<const uint8_t*>(host_up_exps->native_handle()) : nullptr;
+                dim3 grd((p.FF + 3u) / 4u, gy_exps, 1u);
+                hipLaunchKernelGGL(si::gpu::k_moe_grouped_gate_up_act_nvfp4, grd, dim3(128u), 0, stream_->handle(),
+                                   static_cast<const float*>(x.native_handle()), exp_off_ptr, sp_ptr,
+                                   static_cast<const uint8_t*>(gate_exps.native_handle()),
+                                   static_cast<const uint8_t*>(up_exps.native_handle()),
+                                   act_ptr, p.H, p.FF, p.top_k, rb, eb, p.gelu ? 1u : 0u,
+                                   sm_g, act_exp_ptr, h_g, h_u);
             } else if (p.gate_dtype == p.up_dtype) {
                 if (!si::gpu::launch_moe_grouped_gate_up_act(
                         p.gate_dtype, stream_->handle(), x_q8_ptr, exp_off_ptr, sp_ptr,
@@ -4624,7 +4660,7 @@ public:
             if (!st) return st;
 
             RadGgmlQ8_1* act_q8_ptr = nullptr;
-            if (!(p.down_dtype == DType::MXFP4 && rdna3_mxfp4_f16)) {
+            if (!(p.down_dtype == DType::MXFP4 && rdna3_mxfp4_f16) && p.down_dtype != DType::NVFP4) {
                 const uint32_t slabs = p.M * p.top_k * (p.FF >> 5u);
                 const std::size_t q8_b = static_cast<std::size_t>(slabs) * sizeof(RadGgmlQ8_1);
                 if (!moe_q8_act_ || moe_q8_act_->size_bytes() < q8_b) {
@@ -4655,6 +4691,15 @@ public:
                                    static_cast<const uint8_t*>(down_exps.native_handle()),
                                    static_cast<float*>(out.native_handle()),
                                    p.H, p.FF, p.top_k, d_eb, sm_dn, act_exp_ptr);
+            } else if (p.down_dtype == DType::NVFP4 && (p.FF & 63u) == 0u) {
+                const std::size_t d_rb = dtype_nbytes(DType::NVFP4, p.FF);
+                const std::size_t d_eb = static_cast<std::size_t>(p.H) * d_rb;
+                dim3 grd((p.H + 3u) / 4u, gy_exps, 1u);
+                hipLaunchKernelGGL(si::gpu::k_moe_grouped_down_scatter_nvfp4, grd, dim3(128u), 0, stream_->handle(),
+                                   act_ptr, exp_off_ptr, sp_ptr, top_w,
+                                   static_cast<const uint8_t*>(down_exps.native_handle()),
+                                   static_cast<float*>(out.native_handle()),
+                                   p.H, p.FF, p.top_k, d_rb, d_eb, sm_dn, act_exp_ptr, h_dn_ptr);
             } else if (p.down_dtype == DType::MXFP4 && mma_kind_ == si::gpu::GpuMmaKind::Rdna3Wmma) {
                 const std::size_t d_rb = dtype_nbytes(DType::MXFP4, p.FF);
                 const std::size_t d_eb = static_cast<std::size_t>(p.H) * d_rb;
@@ -4753,6 +4798,7 @@ public:
         }
 
         const int32_t* sm_ung = expert_slot_map ? static_cast<const int32_t*>(expert_slot_map->native_handle()) : nullptr;
+        const uint8_t* h_g_ung  = host_gate_exps ? static_cast<const uint8_t*>(host_gate_exps->native_handle()) : nullptr;
         const uint8_t* h_up_ung = host_up_exps ? static_cast<const uint8_t*>(host_up_exps->native_handle()) : nullptr;
         const uint8_t* h_dn_ung = host_down_exps ? static_cast<const uint8_t*>(host_down_exps->native_handle()) : nullptr;
         if (p.non_gated) {
@@ -4768,7 +4814,8 @@ public:
                                                  top_ids,
                                                  static_cast<const uint8_t*>(gate_exps.native_handle()),
                                                  static_cast<const uint8_t*>(up_exps.native_handle()),
-                                                 act_ptr, p.M, p.H, p.FF, p.top_k, p.gelu)) {
+                                                 act_ptr, p.M, p.H, p.FF, p.top_k, p.gelu,
+                                                 sm_ung, h_g_ung, h_up_ung)) {
                 return Status::unimplemented("hip op_moe_fused_ffn unsupported gate/up dtype");
             }
         } else if (p.gate_dtype == DType::Q6_K && p.up_dtype == DType::Q8_0 && (p.H & 31u) == 0u) {

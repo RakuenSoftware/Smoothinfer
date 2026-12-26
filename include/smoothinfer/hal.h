@@ -205,6 +205,7 @@ struct QkNormRopeParams {
     uint32_t rope_dim = 0;   // 0 = full head_dim; >0 = partial rotary dim
     bool weightless_qk_norm = false;  // Apply RMSNorm(eps) to Q & K without learned weights (Muse-Glimmer)
     bool skip_rope = false;           // Skip RoPE after QK-norm (NoPE layers)
+    bool v_norm = false;              // Apply parameter-free per-head RMSNorm to V before KV store (Gemma 4)
 };
 
 // Scaled dot-product attention (supports GQA: n_heads % n_kv_heads == 0,
@@ -861,12 +862,13 @@ public:
                                     const Buffer* host_down_exps = nullptr,
                                     void* cputail_slot_dev = nullptr,
                                     uint32_t* cputail_dseq = nullptr,
-                                    uint32_t* cputail_hits = nullptr) {
+                                    uint32_t* cputail_hits = nullptr,
+                                    const Buffer* host_gate_exps = nullptr) {
         (void)stream; (void)x; (void)router_logits; (void)gate_exps;
         (void)up_exps; (void)down_exps; (void)out; (void)p;
         (void)shexp_gate; (void)shexp_up; (void)shexp_down; (void)shexp_gate_inp;
         (void)router_bias; (void)expert_slot_map;
-        (void)host_up_exps; (void)host_down_exps;
+        (void)host_up_exps; (void)host_down_exps; (void)host_gate_exps;
         (void)cputail_slot_dev; (void)cputail_dseq; (void)cputail_hits;
         return Status::unimplemented(info().id + ": op_moe_fused_ffn not implemented");
     }
