@@ -17,7 +17,25 @@ enum class ModelFormat : uint32_t {
     Unknown = 0,
     Gguf,
     Safetensors,
+    Rad,
+    Strata,
+    Basalt,
+    Onnx,
+    PyTorch,
 };
+
+inline const char* model_format_name(ModelFormat fmt) noexcept {
+    switch (fmt) {
+        case ModelFormat::Gguf:        return "GGUF";
+        case ModelFormat::Safetensors: return "Safetensors";
+        case ModelFormat::Rad:         return "RAD";
+        case ModelFormat::Strata:      return "Strata";
+        case ModelFormat::Basalt:      return "Basalt";
+        case ModelFormat::Onnx:        return "ONNX";
+        case ModelFormat::PyTorch:     return "PyTorch";
+        default:                       return "Unknown";
+    }
+}
 
 struct ModelConfig {
     std::string arch = "llama";  // llama, qwen2, qwen3, qwen3moe, gemma, gemma2, gemma3, mistral, deepseek2
@@ -136,8 +154,9 @@ struct ModelConfig {
     std::vector<int64_t> ple_head_offsets;
     std::vector<int64_t> ple_head_vocab_sizes;
 
-    // Safetensors quantization metadata (awq / gptq / fp8)
+    // Safetensors / vLLM quantization metadata (awq / gptq / fp8 / compressed-tensors / modelopt / mxfp4 / quark / mlx / exl3 / bnb)
     std::string quant_method;
+    std::string quant_format;            // compressed-tensors format (e.g. mxfp4-pack-quantized, nvfp4-pack-quantized, pack-quantized)
     uint32_t quant_bits = 4;
     uint32_t quant_group_size = 128;
     bool quant_sym = false;
@@ -248,7 +267,7 @@ struct ModelArchive {
     TokenizerSpec tokenizer{};
     std::unordered_map<std::string, WeightTensor> tensors;
     std::vector<MmapFile> mapped_files;
-    std::vector<std::shared_ptr<std::vector<uint8_t>>> owned_buffers;  // Unpacked AWQ/GPTQ/FP8/MXFP4 weights
+    std::vector<std::shared_ptr<std::vector<uint8_t>>> owned_buffers;  // Unpacked / re-packed weights
 
     const WeightTensor* find_tensor(const std::string& name) const noexcept {
         auto it = tensors.find(name);
@@ -262,7 +281,12 @@ struct ModelArchive {
     }
 };
 
-// Auto-detects GGUF vs HuggingFace Safetensors directory/file and loads via mmap.
+// Auto-detects GGUF, Smooth-Radiance (.rad), Strata (.strata / pack dir), Basalt (.basalt),
+// ONNX (.onnx), PyTorch ZIP (.pt/.pth/.bin), or HuggingFace/vLLM/MXFP4/EXL3/BnB/MLX Safetensors
+// via magic bytes, directory markers, and extension.
 StatusOr<std::unique_ptr<ModelArchive>> load_model_archive(const std::string& path);
+
+// Canonicalizes VLM/Mistral/Llama tensor names & splits fused QKV/gate_up/3D-MoE projections.
+void normalize_archive_tensors(ModelArchive& archive);
 
 } // namespace si

@@ -7,13 +7,16 @@
 
 namespace si {
 
-// IEEE 754 float16, bfloat16, and OCP FP8 E4M3FN conversion helpers.
+// IEEE 754 float16, bfloat16, OCP FP8 (E4M3FN / E5M2), FP4 (E2M1), and E8M0 conversion helpers.
 float f16_to_f32(uint16_t h) noexcept;
 uint16_t f32_to_f16(float f) noexcept;
 float bf16_to_f32(uint16_t b) noexcept;
 uint16_t f32_to_bf16(float f) noexcept;
 float fp8_e4m3_to_f32(uint8_t v) noexcept;
 uint8_t f32_to_fp8_e4m3(float f) noexcept;
+float fp8_e5m2_to_f32(uint8_t v) noexcept;
+float fp4_e2m1_to_f32(uint8_t nibble) noexcept;
+float ue8m0_to_f32(uint8_t e) noexcept;
 
 // GGML-compatible packed quantization block structures.
 #pragma pack(push, 1)
@@ -86,6 +89,28 @@ struct BlockQ8_1 {
 // Dequantize one row of k elements from dtype into dst[0..k-1].
 // Returns false if dtype is unsupported.
 bool dequantize_row(DType dt, const void* src, float* dst, uint32_t k) noexcept;
+
+// Lossless repack from OCP/vLLM/OpenAI/Quark/.rad interleaved MXFP4 nibbles + E8M0 scales
+// (blocks: k/2 bytes, scales: k/32 bytes, k % 32 == 0) into native GGML BlockMXFP4 blocks.
+void repack_mxfp4_interleaved_to_ggml(const uint8_t* blocks, const uint8_t* scales,
+                                      void* dst, uint32_t k) noexcept;
+
+// Extended container block & planar dequantizers (GGUF / Basalt / Strata / vLLM / ModelOpt):
+//   NVFP4 block (type 40): 36 bytes / 64 elems (4x UE4M3 scales + 32B split-half E2M1) * tensor_scale
+void dequantize_nvfp4_block_row(const void* src, float* dst, uint32_t k, float tensor_scale = 1.0f) noexcept;
+//   NVFP4 planar (vLLM/ModelOpt/Strata SF4): interleaved E2M1 [k/2] + E4M3FN scales [k/16] * outer_scale
+void dequantize_nvfp4_planar_row(const uint8_t* packed_e2m1, const uint8_t* scales_e4m3,
+                                 float outer_scale, float* dst, uint32_t k) noexcept;
+//   MXFP8 block (type 46): 132 bytes / 128 elems (4x UE8M0 scales + 128x E4M3FN codes)
+void dequantize_mxfp8_block_row(const void* src, float* dst, uint32_t k) noexcept;
+//   MXFP8 planar (Strata MX8): E4M3FN [k] + UE8M0 [k/32]
+void dequantize_mxfp8_planar_row(const uint8_t* weights_e4m3, const uint8_t* scales_ue8m0,
+                                 float* dst, uint32_t k) noexcept;
+//   Q2_0 block (type 42): 18 bytes / 64 elems (fp16 d + 16B 2-bit codes -> (code - 1) * d)
+void dequantize_q2_0_row(const void* src, float* dst, uint32_t k) noexcept;
+//   TQ1_0 / TQ2_0 ternary BitNet GGUF blocks (types 34 & 35, 256 elems/block)
+void dequantize_tq1_0_row(const void* src, float* dst, uint32_t k) noexcept;
+void dequantize_tq2_0_row(const void* src, float* dst, uint32_t k) noexcept;
 
 // Quantize one row of k F32 elements into packed blocks (for tests / conversion).
 void quantize_row_q8_0(const float* src, void* dst, uint32_t k) noexcept;

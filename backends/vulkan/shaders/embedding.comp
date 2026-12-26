@@ -4,10 +4,12 @@ layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 layout(set = 0, binding = 0) readonly buffer BufTable { uint Table[]; };
 layout(set = 0, binding = 1) readonly buffer BufIds { int Ids[]; };
 layout(set = 0, binding = 2) writeonly buffer BufOut { float Out[]; };
+layout(set = 0, binding = 3) readonly buffer BufLut { uint LUT[]; };
 
 // weight_dtype:
 // 0 = F32, 1 = F16, 2 = BF16, 3 = Q8_0, 4 = Q4_0, 5 = Q4_K, 6 = Q6_K, 7 = FP8_E4M3, 8 = MXFP4,
-// 9 = Q5_K, 10 = Q4_1, 11 = Q5_0, 12 = Q5_1, 13 = Q2_K, 14 = Q3_K, 15 = IQ4_NL, 16 = IQ4_XS
+// 9 = Q5_K, 10 = Q4_1, 11 = Q5_0, 12 = Q5_1, 13 = Q2_K, 14 = Q3_K, 15 = IQ4_NL, 16 = IQ4_XS,
+// 17 = NVFP4, 18 = NVFP4_SPLIT, 19 = IQ2_XXS, 20 = IQ2_XS, 21 = IQ2_S, 22 = IQ3_XXS, 23 = IQ3_S, 24 = IQ1_S, 25 = IQ1_M, 26 = I8
 layout(push_constant) uniform Push {
     uint tokens;
     uint hidden_dim;
@@ -29,6 +31,10 @@ const float kIq4NlLut[16] = float[16](
 uint read_u8(uint byte_off) {
     uint w = Table[byte_off >> 2u];
     return (w >> ((byte_off & 3u) * 8u)) & 0xFFu;
+}
+
+uint lut_ksign(uint idx) {
+    return (LUT[idx >> 2u] >> ((idx & 3u) * 8u)) & 0xFFu;
 }
 
 uint read_u16(uint byte_off) {
@@ -266,6 +272,130 @@ void main() {
         uint nib = ((d & 1u) == 0u) ? (pk & 0x0Fu) : (pk >> 4u);
         float sc = fp8_e4m3_to_f32(read_u8(row_off + nib_cols + (d >> 4u)) & 0x7Fu);
         val = kFp4Lut[nib] * sc;
+    } else if (pc.weight_dtype == 19u) {
+        // Native IQ2_XXS (66B / 256)
+        uint nb = pc.hidden_dim / 256u;
+        uint blk = d / 256u, off = d % 256u;
+        uint u = off / 32u, r = off % 32u, l = r / 8u, j = r % 8u;
+        uint boff = (utid * nb + blk) * 66u;
+        float bd = unpackHalf2x16(read_u16(boff)).x;
+        uint a0 = read_u32(boff + 2u + 8u * u);
+        uint a1 = read_u32(boff + 6u + 8u * u);
+        float db = bd * (0.5 + float(a1 >> 28u)) * 0.25;
+        uint gidx = (a0 >> (8u * l)) & 0xFFu;
+        uint gw = LUT[32u + gidx * 2u + (j >> 2u)];
+        uint sgn = lut_ksign((a1 >> (7u * l)) & 127u);
+        float gv = float((gw >> (8u * (j & 3u))) & 0xFFu);
+        if ((sgn & (1u << j)) != 0u) gv = -gv;
+        val = db * gv;
+    } else if (pc.weight_dtype == 20u) {
+        // Native IQ2_XS (74B / 256)
+        uint nb = pc.hidden_dim / 256u;
+        uint blk = d / 256u, off = d % 256u;
+        uint u = off / 32u, r = off % 32u, l = r / 8u, j = r % 8u;
+        uint boff = (utid * nb + blk) * 74u;
+        float bd = unpackHalf2x16(read_u16(boff)).x;
+        uint sc = read_u8(boff + 66u + u);
+        float dl = bd * (0.5 + float((l < 2u) ? (sc & 0x0Fu) : (sc >> 4u))) * 0.25;
+        uint q = read_u16(boff + 2u + 2u * (4u * u + l));
+        uint gidx = q & 511u;
+        uint gw = LUT[544u + gidx * 2u + (j >> 2u)];
+        uint sgn = lut_ksign(q >> 9u);
+        float gv = float((gw >> (8u * (j & 3u))) & 0xFFu);
+        if ((sgn & (1u << j)) != 0u) gv = -gv;
+        val = dl * gv;
+    } else if (pc.weight_dtype == 21u) {
+        // Native IQ2_S (82B / 256)
+        uint nb = pc.hidden_dim / 256u;
+        uint blk = d / 256u, off = d % 256u;
+        uint u = off / 32u, r = off % 32u, l = r / 8u, j = r % 8u;
+        uint boff = (utid * nb + blk) * 82u;
+        float bd = unpackHalf2x16(read_u16(boff)).x;
+        uint qh = read_u8(boff + 66u + u);
+        uint sc = read_u8(boff + 74u + u);
+        float dl = bd * (0.5 + float((l < 2u) ? (sc & 0x0Fu) : (sc >> 4u))) * 0.25;
+        uint gidx = read_u8(boff + 2u + 4u * u + l) | ((qh << (8u - 2u * l)) & 0x300u);
+        uint gw = LUT[1568u + gidx * 2u + (j >> 2u)];
+        uint sgn = read_u8(boff + 34u + 4u * u + l);
+        float gv = float((gw >> (8u * (j & 3u))) & 0xFFu);
+        if ((sgn & (1u << j)) != 0u) gv = -gv;
+        val = dl * gv;
+    } else if (pc.weight_dtype == 22u) {
+        // Native IQ3_XXS (98B / 256)
+        uint nb = pc.hidden_dim / 256u;
+        uint blk = d / 256u, off = d % 256u;
+        uint u = off / 32u, r = off % 32u, l = r / 8u, j = r % 8u;
+        uint boff = (utid * nb + blk) * 98u;
+        float bd = unpackHalf2x16(read_u16(boff)).x;
+        uint aux = read_u32(boff + 66u + 4u * u);
+        float db = bd * (0.5 + float(aux >> 28u)) * 0.5;
+        uint sgn = lut_ksign((aux >> (7u * l)) & 127u);
+        uint gw = LUT[3616u + read_u8(boff + 2u + 8u * u + 2u * l + (j >> 2u))];
+        float gv = float((gw >> (8u * (j & 3u))) & 0xFFu);
+        if ((sgn & (1u << j)) != 0u) gv = -gv;
+        val = db * gv;
+    } else if (pc.weight_dtype == 23u) {
+        // Native IQ3_S (110B / 256)
+        uint nb = pc.hidden_dim / 256u;
+        uint blk = d / 256u, off = d % 256u;
+        uint u = off / 32u, r = off % 32u, l = r / 8u, j = r % 8u;
+        uint boff = (utid * nb + blk) * 110u;
+        float bd = unpackHalf2x16(read_u16(boff)).x;
+        uint scb = read_u8(boff + 106u + (u >> 1u));
+        float dl = bd * float(1u + 2u * ((scb >> (4u * (u & 1u))) & 0x0Fu));
+        uint gi = 8u * u + 2u * l + (j >> 2u);
+        uint idx_g = read_u8(boff + 2u + gi) | (((read_u8(boff + 66u + (gi >> 3u)) >> (gi & 7u)) & 1u) << 8u);
+        uint gw = LUT[3872u + idx_g];
+        uint sgn = read_u8(boff + 74u + 4u * u + l);
+        float gv = float((gw >> (8u * (j & 3u))) & 0xFFu);
+        if ((sgn & (1u << j)) != 0u) gv = -gv;
+        val = dl * gv;
+    } else if (pc.weight_dtype == 24u) {
+        // Native IQ1_S (50B / 256)
+        uint nb = pc.hidden_dim / 256u;
+        uint blk = d / 256u, off = d % 256u;
+        uint u = off / 32u, r = off % 32u, l = r / 8u, j = r % 8u;
+        uint boff = (utid * nb + blk) * 50u;
+        float bd = unpackHalf2x16(read_u16(boff)).x;
+        uint h = read_u16(boff + 34u + 2u * u);
+        float dl = bd * float(2u * ((h >> 12u) & 7u) + 1u);
+        float delta = ((h & 0x8000u) != 0u) ? -0.125 : 0.125;
+        uint gidx = read_u8(boff + 2u + 4u * u + l) | (((h >> (3u * l)) & 7u) << 8u);
+        uint gw = LUT[4384u + gidx * 2u + (j >> 2u)];
+        int gv_i = int(((gw >> (8u * (j & 3u))) & 0xFFu) << 24u) >> 24;
+        val = dl * (float(gv_i) + delta);
+    } else if (pc.weight_dtype == 25u) {
+        // Native IQ1_M (56B / 256)
+        uint nb = pc.hidden_dim / 256u;
+        uint blk = d / 256u, off = d % 256u;
+        uint u = off / 32u, r = off % 32u, l = r / 8u, j = r % 8u;
+        uint boff = (utid * nb + blk) * 56u;
+        uint s0 = read_u16(boff + 48u);
+        uint s1 = read_u16(boff + 50u);
+        uint s2 = read_u16(boff + 52u);
+        uint s3 = read_u16(boff + 54u);
+        uint d_u16 = (s0 >> 12u) | ((s1 >> 8u) & 0x00F0u) | ((s2 >> 4u) & 0x0F00u) | (s3 & 0xF000u);
+        float bd = unpackHalf2x16(d_u16).x;
+        uint uh = u >> 1u;
+        uint scw = (uh == 0u) ? s0 : ((uh == 1u) ? s1 : ((uh == 2u) ? s2 : s3));
+        float dl = bd * float(2u * ((scw >> (6u * (u & 1u) + ((l < 2u) ? 0u : 3u))) & 7u) + 1u);
+        uint h0 = read_u8(boff + 32u + 2u * u);
+        uint h1 = read_u8(boff + 32u + 2u * u + 1u);
+        uint qv = read_u8(boff + 4u * u + l);
+        uint gidx = (l == 0u) ? (qv | ((h0 << 8u) & 0x700u))
+                  : (l == 1u) ? (qv | ((h0 << 4u) & 0x700u))
+                  : (l == 2u) ? (qv | ((h1 << 8u) & 0x700u))
+                              : (qv | ((h1 << 4u) & 0x700u));
+        float delta = (l == 0u) ? (((h0 & 0x08u) != 0u) ? -0.125 : 0.125)
+                    : (l == 1u) ? (((h0 & 0x80u) != 0u) ? -0.125 : 0.125)
+                    : (l == 2u) ? (((h1 & 0x08u) != 0u) ? -0.125 : 0.125)
+                                : (((h1 & 0x80u) != 0u) ? -0.125 : 0.125);
+        uint gw = LUT[4384u + gidx * 2u + (j >> 2u)];
+        int gv_i = int(((gw >> (8u * (j & 3u))) & 0xFFu) << 24u) >> 24;
+        val = dl * (float(gv_i) + delta);
+    } else if (pc.weight_dtype == 26u) {
+        // Native I8
+        val = float(int(read_u8(utid * pc.hidden_dim + d) << 24u) >> 24);
     }
     Out[idx] = val * pc.scale;
 }

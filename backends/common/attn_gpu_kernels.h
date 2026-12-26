@@ -72,7 +72,7 @@ __device__ __forceinline__ uint16_t kv_f32_to_f16(float f) {
 #else
     const uint32_t x = __float_as_uint(f);
     const uint32_t sign = (x >> 16) & 0x8000u;
-    const int32_t exp = static_cast<int32_t>((x >> 23) & 0xFFu) - 127 + 15;
+    int32_t exp = static_cast<int32_t>((x >> 23) & 0xFFu) - 127 + 15;
     uint32_t mant = x & 0x007FFFFFu;
     if (exp <= 0) {
         if (exp < -10) return static_cast<uint16_t>(sign);

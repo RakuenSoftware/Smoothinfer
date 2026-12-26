@@ -61,7 +61,7 @@ uint16_t f32_to_f16(float f) noexcept {
     }
     const uint32_t lsb = (frac >> 13) & 1u;
     const uint32_t rounded = (static_cast<uint32_t>(exp) << 10) + ((frac + 0x00000FFFu + lsb) >> 13);
-    return static_cast<uint16_t>(sign | rounded);
+    return static_cast<uint16_t>(sign | (rounded >= 0x7C00u ? 0x7C00u : rounded));
 }
 
 float bf16_to_f32(uint16_t b) noexcept {
@@ -379,6 +379,12 @@ bool dequantize_row(DType dt, const void* src, float* dst, uint32_t k) noexcept 
         case DType::FP8_E4M3: {
             const auto* p = static_cast<const uint8_t*>(src);
             for (uint32_t i = 0; i < k; ++i) dst[i] = fp8_e4m3_to_f32(p[i]);
+            return true;
+        }
+
+        case DType::I8: {
+            const auto* p = static_cast<const int8_t*>(src);
+            for (uint32_t i = 0; i < k; ++i) dst[i] = static_cast<float>(p[i]);
             return true;
         }
 
@@ -1612,6 +1618,12 @@ float vec_dot_quant_f32(DType b_dt, const float* a, const void* b_row, uint32_t 
             }
             return sum;
         }
+        case DType::I8: {
+            const auto* p = static_cast<const int8_t*>(b_row);
+            float sum = 0.0f;
+            for (uint32_t i = 0; i < k; ++i) sum += a[i] * static_cast<float>(p[i]);
+            return sum;
+        }
         case DType::MXFP4: {
             const uint32_t nb = k / 32;
             const auto* blks = static_cast<const BlockMXFP4*>(b_row);
@@ -2488,6 +2500,210 @@ void vec_dot_mxfp4_q8_1_sparse_x4(const BlockQ8_1* a_q8,
             total += e8m0_to_f32_half(blks[b].e) * a_q8[b].d * static_cast<float>(dot);
         }
         out[r] = total;
+    }
+}
+
+float fp8_e5m2_to_f32(uint8_t v) noexcept {
+    const uint32_t sign = static_cast<uint32_t>(v & 0x80u) << 24;
+    const uint32_t exp  = (v >> 2) & 0x1Fu;
+    const uint32_t mant = v & 0x03u;
+    uint32_t bits = 0;
+    if (exp == 0) {
+        if (mant == 0) {
+            bits = sign;
+        } else {
+            const float val = std::ldexp(static_cast<float>(mant), -16);
+            return sign ? -val : val;
+        }
+    } else if (exp == 31) {
+        bits = sign | 0x7F800000u | (mant << 21);
+    } else {
+        bits = sign | ((exp + 112u) << 23) | (mant << 21);
+    }
+    return std::bit_cast<float>(bits);
+}
+
+float fp4_e2m1_to_f32(uint8_t nibble) noexcept {
+    return kFp4E2M1[nibble & 0x0Fu];
+}
+
+float ue8m0_to_f32(uint8_t e) noexcept {
+    if (e == 0xFFu) return 0.0f;
+    return e8m0_to_f32(e);
+}
+
+void repack_mxfp4_interleaved_to_ggml(const uint8_t* blocks, const uint8_t* scales,
+                                      void* dst, uint32_t k) noexcept {
+    const uint32_t nb = k / 32u;
+    auto* out = static_cast<BlockMXFP4*>(dst);
+    for (uint32_t b = 0; b < nb; ++b) {
+        const uint8_t* src = blocks + static_cast<std::size_t>(b) * 16u;
+        out[b].e = scales[b];
+        for (uint32_t j = 0; j < 16u; ++j) {
+            const uint8_t lo = (src[j >> 1] >> ((j & 1u) * 4u)) & 0x0Fu;
+            const uint8_t hi = (src[(j + 16u) >> 1] >> ((j & 1u) * 4u)) & 0x0Fu;
+            out[b].qs[j] = static_cast<uint8_t>(lo | (hi << 4));
+        }
+    }
+}
+
+void dequantize_nvfp4_block_row(const void* src, float* dst, uint32_t k, float tensor_scale) noexcept {
+    // GGML / Basalt NVFP4 (type 40): 64 elements in 36 bytes:
+    //   d[4]: 4x UE4M3 scales (1 per 16 elems), qs[32]: 4x 8B split-half E2M1 nibbles (lo=j, hi=j+8)
+    const uint32_t nb = k / 64u;
+    const auto* raw = static_cast<const uint8_t*>(src);
+    for (uint32_t b = 0; b < nb; ++b) {
+        const uint8_t* blk = raw + static_cast<std::size_t>(b) * 36u;
+        const uint8_t* d = blk;
+        const uint8_t* qs = blk + 4;
+        float* out = dst + static_cast<std::size_t>(b) * 64u;
+        for (int s = 0; s < 4; ++s) {
+            const uint8_t sb = d[s] & 0x7Fu;
+            float sc = 0.0f;
+            if (sb != 0u && sb != 0x7Fu) {
+                sc = fp8_e4m3_to_f32(sb) * 0.5f * tensor_scale;
+            }
+            for (int j = 0; j < 8; ++j) {
+                const uint8_t pk = qs[8 * s + j];
+                out[16 * s + j]     = static_cast<float>(kValuesMxfp4[pk & 0x0Fu]) * sc;
+                out[16 * s + j + 8] = static_cast<float>(kValuesMxfp4[pk >> 4]) * sc;
+            }
+        }
+    }
+}
+
+void dequantize_nvfp4_planar_row(const uint8_t* packed_e2m1, const uint8_t* scales_e4m3,
+                                 float outer_scale, float* dst, uint32_t k) noexcept {
+    // Interleaved E2M1 nibbles (low = even col, high = odd col) + per-16 E4M3FN scales * outer_scale
+    const uint32_t nb = k / 16u;
+    for (uint32_t b = 0; b < nb; ++b) {
+        const uint8_t sb = scales_e4m3[b];
+        const float sc = ((sb & 0x7Fu) == 0x7Fu) ? 0.0f : (fp8_e4m3_to_f32(sb) * outer_scale);
+        const uint8_t* p = packed_e2m1 + static_cast<std::size_t>(b) * 8u;
+        float* out = dst + static_cast<std::size_t>(b) * 16u;
+        for (int j = 0; j < 8; ++j) {
+            const uint8_t pk = p[j];
+            out[2 * j]     = kFp4E2M1[pk & 0x0Fu] * sc;
+            out[2 * j + 1] = kFp4E2M1[pk >> 4] * sc;
+        }
+    }
+}
+
+void dequantize_mxfp8_block_row(const void* src, float* dst, uint32_t k) noexcept {
+    // GGML / Basalt MXFP8 (type 46): 128 elements in 132 bytes:
+    //   e[4]: 4x UE8M0 scales (1 per 32 elems), qs[128]: E4M3FN codes
+    const uint32_t nb = k / 128u;
+    const auto* raw = static_cast<const uint8_t*>(src);
+    for (uint32_t b = 0; b < nb; ++b) {
+        const uint8_t* blk = raw + static_cast<std::size_t>(b) * 132u;
+        const uint8_t* es = blk;
+        const uint8_t* qs = blk + 4;
+        float* out = dst + static_cast<std::size_t>(b) * 128u;
+        for (int s = 0; s < 4; ++s) {
+            const float sc = ue8m0_to_f32(es[s]);
+            for (int j = 0; j < 32; ++j) {
+                const uint8_t q = qs[s * 32 + j];
+                const float v = ((q & 0x7Fu) == 0x7Fu) ? 0.0f : fp8_e4m3_to_f32(q);
+                out[s * 32 + j] = v * sc;
+            }
+        }
+    }
+}
+
+void dequantize_mxfp8_planar_row(const uint8_t* weights_e4m3, const uint8_t* scales_ue8m0,
+                                 float* dst, uint32_t k) noexcept {
+    const uint32_t nb = k / 32u;
+    for (uint32_t b = 0; b < nb; ++b) {
+        const float sc = ue8m0_to_f32(scales_ue8m0[b]);
+        const uint8_t* qs = weights_e4m3 + static_cast<std::size_t>(b) * 32u;
+        float* out = dst + static_cast<std::size_t>(b) * 32u;
+        for (int j = 0; j < 32; ++j) {
+            const uint8_t q = qs[j];
+            const float v = ((q & 0x7Fu) == 0x7Fu) ? 0.0f : fp8_e4m3_to_f32(q);
+            out[j] = v * sc;
+        }
+    }
+}
+
+void dequantize_q2_0_row(const void* src, float* dst, uint32_t k) noexcept {
+    // GGML / Basalt / Strata Q2_0 (type 42): 64 elements in 18 bytes (fp16 d + 16B 2-bit codes)
+    const uint32_t nb = k / 64u;
+    const auto* raw = static_cast<const uint8_t*>(src);
+    for (uint32_t b = 0; b < nb; ++b) {
+        const uint8_t* blk = raw + static_cast<std::size_t>(b) * 18u;
+        uint16_t dh = 0;
+        std::memcpy(&dh, blk, 2);
+        const float d = f16_to_f32(dh);
+        const uint8_t* qs = blk + 2;
+        float* out = dst + static_cast<std::size_t>(b) * 64u;
+        for (int j = 0; j < 64; ++j) {
+            const int code = (qs[j >> 2] >> ((j & 3) * 2)) & 0x03;
+            out[j] = static_cast<float>(code - 1) * d;
+        }
+    }
+}
+
+void dequantize_tq1_0_row(const void* src, float* dst, uint32_t k) noexcept {
+    // GGML TQ1_0 (type 34): 256 elements in 54 bytes (qs[48] + qh[4] + fp16 d)
+    static constexpr uint8_t kPow3[6] = {1, 3, 9, 27, 81, 243};
+    const uint32_t nb = k / 256u;
+    const auto* raw = static_cast<const uint8_t*>(src);
+    for (uint32_t b = 0; b < nb; ++b) {
+        const uint8_t* blk = raw + static_cast<std::size_t>(b) * 54u;
+        const uint8_t* qs = blk;
+        const uint8_t* qh = blk + 48;
+        uint16_t dh = 0;
+        std::memcpy(&dh, blk + 52, 2);
+        const float d = f16_to_f32(dh);
+        float* y = dst + static_cast<std::size_t>(b) * 256u;
+        int idx = 0;
+        for (int j = 0; j < 48 - (48 % 32); j += 32) {
+            for (int n = 0; n < 5; ++n) {
+                for (int m = 0; m < 32; ++m) {
+                    const uint8_t q = static_cast<uint8_t>(qs[j + m] * kPow3[n]);
+                    const int16_t xi = static_cast<int16_t>((static_cast<uint16_t>(q) * 3u) >> 8) - 1;
+                    y[idx++] = static_cast<float>(xi) * d;
+                }
+            }
+        }
+        for (int j = 32; j < 48; j += 16) {
+            for (int n = 0; n < 5; ++n) {
+                for (int m = 0; m < 16; ++m) {
+                    const uint8_t q = static_cast<uint8_t>(qs[j + m] * kPow3[n]);
+                    const int16_t xi = static_cast<int16_t>((static_cast<uint16_t>(q) * 3u) >> 8) - 1;
+                    y[idx++] = static_cast<float>(xi) * d;
+                }
+            }
+        }
+        for (int n = 0; n < 4; ++n) {
+            for (int m = 0; m < 4; ++m) {
+                const uint8_t q = static_cast<uint8_t>(qh[m] * kPow3[n]);
+                const int16_t xi = static_cast<int16_t>((static_cast<uint16_t>(q) * 3u) >> 8) - 1;
+                y[idx++] = static_cast<float>(xi) * d;
+            }
+        }
+    }
+}
+
+void dequantize_tq2_0_row(const void* src, float* dst, uint32_t k) noexcept {
+    // GGML TQ2_0 (type 35): 256 elements in 66 bytes (qs[64] + fp16 d)
+    const uint32_t nb = k / 256u;
+    const auto* raw = static_cast<const uint8_t*>(src);
+    for (uint32_t b = 0; b < nb; ++b) {
+        const uint8_t* blk = raw + static_cast<std::size_t>(b) * 66u;
+        const uint8_t* qs = blk;
+        uint16_t dh = 0;
+        std::memcpy(&dh, blk + 64, 2);
+        const float d = f16_to_f32(dh);
+        float* y = dst + static_cast<std::size_t>(b) * 256u;
+        for (int j = 0; j < 64; j += 32) {
+            for (int l = 0; l < 4; ++l) {
+                for (int m = 0; m < 32; ++m) {
+                    const int8_t q = static_cast<int8_t>(((qs[j + m] >> (l * 2)) & 3) - 1);
+                    y[j * 4 + l * 32 + m] = static_cast<float>(q) * d;
+                }
+            }
+        }
     }
 }
 

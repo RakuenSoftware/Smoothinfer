@@ -15,6 +15,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "smoothinfer/ggml_decode.h"
 #include "smoothinfer/hal.h"
 
 // Embedded SPIR-V shaders generated at build time by glslc + EmbedSpirv.cmake.
@@ -186,6 +187,7 @@ public:
 
     ~VulkanDevice() override {
         if (device_ != VK_NULL_HANDLE) {
+            iq_lut_buf_.reset();
             {
                 std::lock_guard<std::mutex> lock(queue_mutex_);
                 (void)flush_batch_locked();
@@ -484,7 +486,7 @@ public:
         if (!(st = create_pipeline(spirv::softmax_spv, spirv::softmax_spv_words, 2, 8, pipe_softmax_))) return st;
         if (!(st = create_pipeline(spirv::rope_spv, spirv::rope_spv_words, 2, 28, pipe_rope_))) return st;
         if (!(st = create_pipeline(spirv::gemm_spv, spirv::gemm_spv_words, 3, 24, pipe_gemm_))) return st;
-        if (!(st = create_pipeline(spirv::gemm_quant_spv, spirv::gemm_quant_spv_words, 3, 24, pipe_gemm_quant_, w32))) return st;
+        if (!(st = create_pipeline(spirv::gemm_quant_spv, spirv::gemm_quant_spv_words, 4, 24, pipe_gemm_quant_, w32))) return st;
         if (has_subgroup_size_32_) {
             if (!(st = create_pipeline(spirv::gemm_quant_q8_0_spv, spirv::gemm_quant_q8_0_spv_words, 3, 24, pipe_gemm_quant_q8_0_, 32u))) return st;
             if (!(st = create_pipeline(spirv::gemm_quant_q4_k_spv, spirv::gemm_quant_q4_k_spv_words, 3, 24, pipe_gemm_quant_q4_k_, 32u))) return st;
@@ -557,7 +559,7 @@ public:
         if (has_subgroup_size_32_) {
             if (!(st = create_pipeline(spirv::qk_norm_rope_kv_store_spv, spirv::qk_norm_rope_kv_store_spv_words, 7, 40, pipe_qk_norm_rope_kv_store_, 32u))) return st;
         }
-        if (!(st = create_pipeline(spirv::embedding_spv, spirv::embedding_spv_words, 3, 20, pipe_embedding_))) return st;
+        if (!(st = create_pipeline(spirv::embedding_spv, spirv::embedding_spv_words, 4, 20, pipe_embedding_))) return st;
         if (!(st = create_pipeline(spirv::scale_bias_add_spv, spirv::scale_bias_add_spv_words, 2, 16, pipe_scale_bias_add_))) return st;
         if (has_subgroup_size_32_) {
             has_moe_nvfp4_ =
@@ -605,12 +607,26 @@ public:
         info_.supports_dmabuf = supports_dmabuf_;
         info_.coherent_host_group_id = info_.unified_memory ? 1u : 0u;
         info_.supported_ops = OpBit::CoreM0 | OpBit::MoeRoute;
+        // Upload read-only 33.9 KiB GGML IQ1/IQ2/IQ3 grid LUT buffer once for native GPU decoding.
+        {
+            std::vector<uint32_t> lut(8480u, 0u);
+            using namespace rad_ggml_tbl;
+            std::memcpy(lut.data() + 0u,    rad_ggml_ksigns_iq2xs, sizeof(rad_ggml_ksigns_iq2xs));
+            std::memcpy(lut.data() + 32u,   rad_ggml_iq2xxs_grid,  sizeof(rad_ggml_iq2xxs_grid));
+            std::memcpy(lut.data() + 544u,  rad_ggml_iq2xs_grid,   sizeof(rad_ggml_iq2xs_grid));
+            std::memcpy(lut.data() + 1568u, rad_ggml_iq2s_grid,    sizeof(rad_ggml_iq2s_grid));
+            std::memcpy(lut.data() + 3616u, rad_ggml_iq3xxs_grid,  sizeof(rad_ggml_iq3xxs_grid));
+            std::memcpy(lut.data() + 3872u, rad_ggml_iq3s_grid,    sizeof(rad_ggml_iq3s_grid));
+            std::memcpy(lut.data() + 4384u, rad_ggml_iq1s_grid,    sizeof(rad_ggml_iq1s_grid));
+            auto lb = allocate(lut.size() * sizeof(uint32_t), MemDomain::DeviceLocal);
+            if (!lb) return lb.status();
+            if (Status ust = copy_to_device(**lb, 0, lut.data(), lut.size() * sizeof(uint32_t)); !ust) return ust;
+            iq_lut_buf_ = std::move(*lb);
+        }
+
         info_.supported_quants = QuantBit::F32 | QuantBit::F16 | QuantBit::BF16 |
-                                 QuantBit::FP8_E4M3 | QuantBit::MXFP4 | QuantBit::NVFP4 | QuantBit::NVFP4_SPLIT |
-                                 QuantBit::Q8_0 | QuantBit::Q4_0 | QuantBit::Q4_1 |
-                                 QuantBit::Q5_0 | QuantBit::Q5_1 | QuantBit::Q2_K |
-                                 QuantBit::Q3_K | QuantBit::Q4_K | QuantBit::Q5_K |
-                                 QuantBit::Q6_K | QuantBit::IQ4_NL | QuantBit::IQ4_XS;
+                                 QuantBit::FP8_E4M3 | QuantBit::I8 | QuantBit::MXFP4 |
+                                 QuantBit::NVFP4 | QuantBit::NVFP4_SPLIT | QuantBit::AllGgml;
 
         char extra[640];
         std::snprintf(extra, sizeof(extra), "vk=%u.%u.%u driver=%s (%s) dmabuf=%s wmma=%s wave32=%s",
@@ -1161,6 +1177,14 @@ public:
             case DType::IQ4_XS:   return 16u;
             case DType::NVFP4:       return 17u;
             case DType::NVFP4_SPLIT: return 18u;
+            case DType::IQ2_XXS:     return 19u;
+            case DType::IQ2_XS:      return 20u;
+            case DType::IQ2_S:       return 21u;
+            case DType::IQ3_XXS:     return 22u;
+            case DType::IQ3_S:       return 23u;
+            case DType::IQ1_S:       return 24u;
+            case DType::IQ1_M:       return 25u;
+            case DType::I8:          return 26u;
             default:              return 0xFFFFFFFFu;
         }
     }
@@ -1317,7 +1341,7 @@ public:
 
         const uint32_t gx = (p.N + 3u) / 4u;
         const uint32_t gy = (p.M + 3u) / 4u;
-        return dispatch_compute(pipe_gemm_quant_, {&a, &b, &c}, &pc, sizeof(pc), gx, gy, 1, 1u << 2, work);
+        return dispatch_compute(pipe_gemm_quant_, {&a, &b, &c, iq_lut_buf_.get()}, &pc, sizeof(pc), gx, gy, 1, 1u << 2, work);
     }
 
     Status op_embedding(Stream&, const Buffer& table, const Buffer& token_ids,
@@ -1336,7 +1360,7 @@ public:
         } pc{p.tokens, p.hidden_dim, p.vocab_size, dt_code, p.scale};
         const uint32_t total = p.tokens * p.hidden_dim;
         const uint32_t gx = (total + 255u) / 256u;
-        return dispatch_compute(pipe_embedding_, {&table, &token_ids, &out}, &pc, sizeof(pc), gx, 1, 1, 1u << 2);
+        return dispatch_compute(pipe_embedding_, {&table, &token_ids, &out, iq_lut_buf_.get()}, &pc, sizeof(pc), gx, 1, 1, 1u << 2);
     }
 
     Status op_scale_add(Stream&, const Buffer& x, Buffer& y,
@@ -2018,6 +2042,7 @@ private:
     VkDevice device_ = VK_NULL_HANDLE;
     VkQueue queue_ = VK_NULL_HANDLE;
     uint32_t queue_family_ = 0;
+    BufferPtr iq_lut_buf_;
     VkCommandPool cmd_pool_ = VK_NULL_HANDLE;
     VkCommandBuffer cmd_buf_ = VK_NULL_HANDLE;
     VkDescriptorPool desc_pool_ = VK_NULL_HANDLE;

@@ -66,6 +66,12 @@ add_library(smoothinfer_core STATIC
   src/model/mmap_file.cpp
   src/model/gguf.cpp
   src/model/safetensors.cpp
+  src/model/rad.cpp
+  src/model/basalt.cpp
+  src/model/strata.cpp
+  src/model/onnx.cpp
+  src/model/pytorch.cpp
+  src/model/loader.cpp
   src/model/tokenizer.cpp
   src/model/chat_template.cpp
   src/plan/planner.cpp
@@ -104,6 +110,16 @@ target_include_directories(smoothinfer_core
     "${CMAKE_CURRENT_SOURCE_DIR}/backends"
 )
 
+find_path(SI_ZSTD_INCLUDE_DIR NAMES zstd.h)
+find_library(SI_ZSTD_LIBRARY NAMES zstd)
+if(SI_ZSTD_INCLUDE_DIR AND SI_ZSTD_LIBRARY)
+  message(STATUS "Smoothinfer: Found libzstd (${SI_ZSTD_LIBRARY}) — enabling compressed .strata manifests")
+  set(SI_HAVE_ZSTD TRUE)
+else()
+  message(STATUS "Smoothinfer: libzstd not found — .strata ZSTD manifest decompression disabled")
+  set(SI_HAVE_ZSTD FALSE)
+endif()
+
 target_link_libraries(smoothinfer_core
   PUBLIC
     Threads::Threads
@@ -111,6 +127,12 @@ target_link_libraries(smoothinfer_core
   PRIVATE
     si_warnings
 )
+
+if(SI_HAVE_ZSTD)
+  target_include_directories(smoothinfer_core PRIVATE "${SI_ZSTD_INCLUDE_DIR}")
+  target_link_libraries(smoothinfer_core PRIVATE "${SI_ZSTD_LIBRARY}")
+  target_compile_definitions(smoothinfer_core PRIVATE SI_HAVE_ZSTD=1)
+endif()
 
 target_compile_definitions(smoothinfer_core
   PUBLIC

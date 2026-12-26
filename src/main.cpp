@@ -67,8 +67,8 @@ void print_usage() {
         << "Smoothinfer " << SI_VERSION_STRING << " — Heterogeneous LLM Inference Engine\n\n"
         << "Usage:\n"
         << "  smoothinfer --devices [options]\n"
-        << "  smoothinfer --inspect <model.gguf | hf_dir> [options]\n"
-        << "  smoothinfer --model <model.gguf | hf_dir> --prompt <text> [options]\n"
+        << "  smoothinfer --inspect <model.gguf | .rad | .strata | .basalt | .onnx | .pt | hf_dir> [options]\n"
+        << "  smoothinfer --model <model.gguf | .rad | .strata | .basalt | .onnx | .pt | hf_dir> --prompt <text> [options]\n"
         << "  smoothinfer --serve --model <path> [--host 0.0.0.0] [--port 8080] [options]\n"
         << "  smoothinfer --version | --help\n\n"
         << "Options:\n"
@@ -76,8 +76,8 @@ void print_usage() {
         << "  --json                Output device topology as JSON (with --devices)\n"
         << "  --no-probe            Skip live memory-bandwidth & GEMM calibration probes\n"
         << "  --reprobe             Force re-calibration and overwrite cached device profiles\n"
-        << "  --inspect <path>      Inspect GGUF/Safetensors model & heterogeneous placement\n"
-        << "  --model <path>        Load GGUF file or HuggingFace Safetensors directory\n"
+        << "  --inspect <path>      Inspect model (GGUF/Safetensors/vLLM/MXFP4/EXL3/BnB/.rad/.strata/.basalt/.onnx/.pt) & placement\n"
+        << "  --model <path>        Load model (GGUF, Safetensors/vLLM/MXFP4/EXL3/BnB/MLX, .rad, .strata, .basalt, .onnx, .pt)\n"
         << "  --alias <name>        Served model ID alias (with --serve)\n"
         << "  --embed-model <path>  Optional secondary embedding model for fleet routing\n"
         << "  --embed-devices <csv> Target device IDs for the embedding model\n"
@@ -597,9 +597,16 @@ int main(int argc, char** argv) {
                 }
                 draft_ptr = std::move(*draft_or);
             }
+            auto default_model_id = [](const std::string& p, const std::string& fallback) {
+                std::string cleaned = p;
+                while (cleaned.size() > 1 && cleaned.back() == '/') cleaned.pop_back();
+                std::string stem = std::filesystem::path(cleaned).stem().string();
+                if (!stem.empty()) return stem;
+                return fallback.empty() ? std::string("model") : fallback;
+            };
             const std::string mid = !model_alias.empty()
                                         ? model_alias
-                                        : std::filesystem::path(model_path).stem().string();
+                                        : default_model_id(model_path, (*ar_or)->config.name);
             std::cout << "Loaded chat model '" << mid << "'\n" << plan_or->summary();
             st = scheduler.add_model(mid, "chat", std::move(*m_or), std::move(draft_ptr), draft_k);
             if (!st) {
@@ -626,7 +633,9 @@ int main(int argc, char** argv) {
                 std::cerr << "Embedding load failed: " << em_or.status().to_string() << "\n";
                 return 1;
             }
-            const std::string eid = std::filesystem::path(embed_model_path).stem().string();
+            std::string cleaned_ep = embed_model_path;
+            while (cleaned_ep.size() > 1 && cleaned_ep.back() == '/') cleaned_ep.pop_back();
+            const std::string eid = std::filesystem::path(cleaned_ep).stem().string();
             std::cout << "Loaded embedding model '" << eid << "'\n" << eplan_or->summary();
             st = scheduler.add_model(eid, "embeddings", std::move(*em_or));
             if (!st) {
@@ -700,7 +709,7 @@ int main(int argc, char** argv) {
 
     if (!inspect_path.empty() || prompt.empty()) {
         std::cout << "Model: " << (mc.name.empty() ? target_path : mc.name) << "\n"
-                  << "  Format: " << (ar.format == si::ModelFormat::Gguf ? "GGUF" : "Safetensors")
+                  << "  Format: " << si::model_format_name(ar.format)
                   << "  Arch: " << mc.arch << (mc.is_moe() ? " (MoE)" : " (Dense)") << "\n"
                   << "  Layers: " << mc.num_layers << "  Hidden: " << mc.hidden_size
                   << "  FFN: " << mc.intermediate_size

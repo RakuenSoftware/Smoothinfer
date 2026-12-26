@@ -10,7 +10,9 @@
 #include <variant>
 #include <vector>
 
+#include "core/json.h"
 #include "core/log.h"
+#include "smoothinfer/quant.h"
 
 namespace si {
 
@@ -44,11 +46,13 @@ struct MetaVal {
     uint64_t as_u64(uint64_t def = 0) const noexcept {
         if (auto* p = std::get_if<uint64_t>(&v)) return *p;
         if (auto* p = std::get_if<int64_t>(&v)) return static_cast<uint64_t>(*p);
+        if (auto* p = std::get_if<double>(&v)) return static_cast<uint64_t>(*p);
         return def;
     }
     int64_t as_i64(int64_t def = 0) const noexcept {
         if (auto* p = std::get_if<int64_t>(&v)) return *p;
         if (auto* p = std::get_if<uint64_t>(&v)) return static_cast<int64_t>(*p);
+        if (auto* p = std::get_if<double>(&v)) return static_cast<int64_t>(*p);
         return def;
     }
     double as_f64(double def = 0.0) const noexcept {
@@ -59,6 +63,8 @@ struct MetaVal {
     }
     bool as_bool(bool def = false) const noexcept {
         if (auto* p = std::get_if<bool>(&v)) return *p;
+        if (auto* p = std::get_if<uint64_t>(&v)) return *p != 0;
+        if (auto* p = std::get_if<int64_t>(&v)) return *p != 0;
         return def;
     }
     std::string as_str(const std::string& def = "") const {
@@ -213,36 +219,6 @@ bool read_meta_value(Cursor& cur, GgufValType t, const std::string& key, MetaVal
     }
 }
 
-StatusOr<DType> ggml_type_to_dtype(uint32_t ggml_type) {
-    switch (ggml_type) {
-        case 0:  return DType::F32;
-        case 1:  return DType::F16;
-        case 2:  return DType::Q4_0;
-        case 3:  return DType::Q4_1;
-        case 6:  return DType::Q5_0;
-        case 7:  return DType::Q5_1;
-        case 8:  return DType::Q8_0;
-        case 10: return DType::Q2_K;
-        case 11: return DType::Q3_K;
-        case 12: return DType::Q4_K;
-        case 13: return DType::Q5_K;
-        case 14: return DType::Q6_K;
-        case 16: return DType::IQ2_XXS;
-        case 17: return DType::IQ2_XS;
-        case 18: return DType::IQ3_XXS;
-        case 19: return DType::IQ1_S;
-        case 20: return DType::IQ4_NL;
-        case 21: return DType::IQ3_S;
-        case 22: return DType::IQ2_S;
-        case 23: return DType::IQ4_XS;
-        case 29: return DType::IQ1_M;
-        case 30: return DType::BF16;
-        case 39: return DType::MXFP4;
-        default:
-            return Status::unimplemented("Unsupported GGML tensor type id: " + std::to_string(ggml_type));
-    }
-}
-
 std::vector<std::string> discover_gguf_shards(const std::string& path) {
     // Pattern: <prefix>-00001-of-0000N.gguf
     const std::string marker = "-of-";
@@ -269,124 +245,10 @@ std::vector<std::string> discover_gguf_shards(const std::string& path) {
     return shards.empty() ? std::vector<std::string>{path} : shards;
 }
 
-Status parse_single_gguf(const MmapFile& mm, ModelArchive& archive,
-                         std::unordered_map<std::string, MetaVal>& meta) {
-    Cursor cur(mm.data(), mm.size());
-
-    uint32_t magic = 0;
-    uint32_t version = 0;
-    uint64_t n_tensors = 0;
-    uint64_t n_kv = 0;
-    if (!cur.read(magic) || !cur.read(version) || !cur.read(n_tensors) || !cur.read(n_kv)) {
-        return Status::invalid_argument("Truncated GGUF header in " + mm.path());
-    }
-    if (magic != kGgufMagic) {
-        return Status::invalid_argument("Invalid GGUF magic in " + mm.path());
-    }
-    if (version < 2 || version > 3) {
-        return Status::unimplemented("Unsupported GGUF version " + std::to_string(version));
-    }
-
-    for (uint64_t i = 0; i < n_kv; ++i) {
-        std::string key;
-        uint32_t vtype = 0;
-        if (!cur.read_string(key) || !cur.read(vtype)) {
-            return Status::invalid_argument("Corrupt GGUF KV entry at index " + std::to_string(i));
-        }
-        MetaVal val;
-        if (!read_meta_value(cur, static_cast<GgufValType>(vtype), key, val)) {
-            return Status::invalid_argument("Failed parsing GGUF KV value for key: " + key);
-        }
-        meta.emplace(std::move(key), std::move(val));
-    }
-
-    struct RawTensorInfo {
-        std::string name;
-        std::vector<int64_t> shape;
-        DType dtype = DType::F32;
-        uint64_t offset = 0;
-        std::size_t nbytes = 0;
-    };
-    std::vector<RawTensorInfo> raw_tensors;
-    raw_tensors.reserve(static_cast<std::size_t>(n_tensors));
-
-    for (uint64_t i = 0; i < n_tensors; ++i) {
-        RawTensorInfo ti;
-        uint32_t n_dims = 0;
-        if (!cur.read_string(ti.name) || !cur.read(n_dims) || n_dims > 8) {
-            return Status::invalid_argument("Corrupt GGUF tensor header");
-        }
-        std::vector<int64_t> ggml_dims(n_dims);
-        std::size_t numel = 1;
-        for (uint32_t d = 0; d < n_dims; ++d) {
-            uint64_t dim = 0;
-            if (!cur.read(dim)) return Status::invalid_argument("Truncated GGUF tensor dims");
-            ggml_dims[d] = static_cast<int64_t>(dim);
-            numel *= static_cast<std::size_t>(dim);
-        }
-        // Strip GGUF 4D trailing singleton dims (e.g. (3072, 262144, 1, 1) -> (3072, 262144))
-        while (ggml_dims.size() > 1 && ggml_dims.back() == 1) {
-            ggml_dims.pop_back();
-        }
-        // Reverse GGML innermost-first dims -> standard row-major [out_dim, in_dim]
-        ti.shape.assign(ggml_dims.rbegin(), ggml_dims.rend());
-
-        uint32_t ggml_type = 0;
-        if (!cur.read(ggml_type) || !cur.read(ti.offset)) {
-            return Status::invalid_argument("Truncated GGUF tensor type/offset");
-        }
-        auto dt_or = ggml_type_to_dtype(ggml_type);
-        if (!dt_or) return dt_or.status();
-        ti.dtype = *dt_or;
-        ti.nbytes = dtype_nbytes(ti.dtype, numel);
-        raw_tensors.push_back(std::move(ti));
-    }
-
-    uint64_t alignment = 32;
-    if (auto it = meta.find("general.alignment"); it != meta.end()) {
-        const uint64_t a = it->second.as_u64(32);
-        if (a > 0 && (a & (a - 1)) == 0) alignment = a;
-    }
-
-    const std::size_t data_base = ((cur.pos() + alignment - 1) / alignment) * alignment;
-    if (data_base > mm.size()) {
-        return Status::invalid_argument("GGUF tensor data section exceeds file size");
-    }
-
-    for (auto& ti : raw_tensors) {
-        const std::size_t abs_off = data_base + static_cast<std::size_t>(ti.offset);
-        if (abs_off + ti.nbytes > mm.size()) {
-            return Status::invalid_argument("GGUF tensor '" + ti.name + "' extends past EOF");
-        }
-        WeightTensor wt;
-        wt.name = ti.name;
-        wt.dtype = ti.dtype;
-        wt.shape = std::move(ti.shape);
-        wt.data = mm.data() + abs_off;
-        wt.nbytes = ti.nbytes;
-        archive.tensors.emplace(wt.name, std::move(wt));
-    }
-
-    return Status::ok();
-}
-
-} // namespace
-
-StatusOr<std::unique_ptr<ModelArchive>> load_gguf(const std::string& path) {
-    const auto shards = discover_gguf_shards(path);
-    auto archive = std::make_unique<ModelArchive>();
-    archive->format = ModelFormat::Gguf;
-    archive->source_path = path;
-
-    std::unordered_map<std::string, MetaVal> meta;
-    for (const auto& shard : shards) {
-        auto mm_or = MmapFile::open(shard);
-        if (!mm_or) return mm_or.status();
-        archive->mapped_files.push_back(std::move(*mm_or));
-        Status st = parse_single_gguf(archive->mapped_files.back(), *archive, meta);
-        if (!st) return st;
-    }
-
+void populate_config_from_meta_map(const std::unordered_map<std::string, MetaVal>& meta,
+                                   const ModelArchive* archive,
+                                   ModelConfig& cfg,
+                                   TokenizerSpec& tok) {
     auto get_u32 = [&](const std::string& k, uint32_t def) -> uint32_t {
         auto it = meta.find(k);
         return it == meta.end() ? def : static_cast<uint32_t>(it->second.as_u64(def));
@@ -396,7 +258,6 @@ StatusOr<std::unique_ptr<ModelArchive>> load_gguf(const std::string& path) {
         return it == meta.end() ? def : static_cast<float>(it->second.as_f64(def));
     };
 
-    ModelConfig& cfg = archive->config;
     if (auto it = meta.find("general.architecture"); it != meta.end()) {
         cfg.arch = it->second.as_str("llama");
     }
@@ -681,23 +542,24 @@ StatusOr<std::unique_ptr<ModelArchive>> load_gguf(const std::string& path) {
         }
     }
 
-    // Check QK-norm, QKV-bias, and gated-Q across trunk layers (layer 0 may be GDN in hybrid models).
-    cfg.has_qk_norm = false;
-    cfg.has_qkv_bias = false;
-    cfg.has_attn_output_gate = false;
-    for (uint32_t l = 0; l < cfg.num_layers; ++l) {
-        const std::string bp = "blk." + std::to_string(l) + ".";
-        if (archive->find_tensor(bp + "attn_q_norm.weight") != nullptr) cfg.has_qk_norm = true;
-        if (archive->find_tensor(bp + "attn_q.bias") != nullptr) cfg.has_qkv_bias = true;
-        if (const auto* wq = archive->find_tensor(bp + "attn_q.weight"); wq && !wq->shape.empty()) {
-            const uint64_t q_dim = static_cast<uint64_t>(cfg.num_heads) * cfg.head_dim;
-            if (q_dim > 0 && static_cast<uint64_t>(wq->shape[0]) == 2u * q_dim) {
-                cfg.has_attn_output_gate = true;
+    if (archive) {
+        cfg.has_qk_norm = false;
+        cfg.has_qkv_bias = false;
+        cfg.has_attn_output_gate = false;
+        for (uint32_t l = 0; l < cfg.num_layers; ++l) {
+            const std::string bp = "blk." + std::to_string(l) + ".";
+            if (archive->find_tensor(bp + "attn_q_norm.weight") != nullptr) cfg.has_qk_norm = true;
+            if (archive->find_tensor(bp + "attn_q.bias") != nullptr) cfg.has_qkv_bias = true;
+            if (const auto* wq = archive->find_tensor(bp + "attn_q.weight"); wq && !wq->shape.empty()) {
+                const uint64_t q_dim = static_cast<uint64_t>(cfg.num_heads) * cfg.head_dim;
+                if (q_dim > 0 && static_cast<uint64_t>(wq->shape[0]) == 2u * q_dim) {
+                    cfg.has_attn_output_gate = true;
+                }
             }
+            if (cfg.has_qk_norm || cfg.has_attn_output_gate) break;
         }
-        if (cfg.has_qk_norm || cfg.has_attn_output_gate) break;
+        cfg.tie_word_embeddings = (archive->find_tensor("output.weight") == nullptr);
     }
-    cfg.tie_word_embeddings = (archive->find_tensor("output.weight") == nullptr);
 
     // GGUF RoPE pairing convention: Llama/Mistral/DeepSeek use interleaved pairs (neox=false);
     // Qwen2/Qwen3/Gemma/Phi3/GPT-NeoX/StableLM/StarCoder2 use split-half pairs (neox=true).
@@ -708,7 +570,6 @@ StatusOr<std::unique_ptr<ModelArchive>> load_gguf(const std::string& path) {
     }
 
     // Tokenizer metadata
-    TokenizerSpec& tok = archive->tokenizer;
     if (auto it = meta.find("tokenizer.ggml.model"); it != meta.end()) {
         const std::string m = it->second.as_str("gpt2");
         tok.model_type = (m == "llama" || m == "spm" || m == "unigram") ? "unigram" : "bpe";
@@ -740,15 +601,415 @@ StatusOr<std::unique_ptr<ModelArchive>> load_gguf(const std::string& path) {
     cfg.bos_token_id = tok.bos_id;
     cfg.eos_token_id = tok.eos_id;
 
-    if (const auto* emb = archive->find_tensor("token_embd.weight"); emb && !emb->shape.empty()) {
-        cfg.vocab_size = static_cast<uint32_t>(emb->shape[0]);
-    } else if (!tok.vocab.empty()) {
+    if (archive) {
+        if (const auto* emb = archive->find_tensor("token_embd.weight"); emb && !emb->shape.empty()) {
+            cfg.vocab_size = static_cast<uint32_t>(emb->shape[0]);
+        }
+    }
+    if (cfg.vocab_size == 0 && !tok.vocab.empty()) {
         cfg.vocab_size = static_cast<uint32_t>(tok.vocab.size());
     }
+}
+
+Status parse_gguf_buffer(const uint8_t* data, std::size_t size, const std::string& label,
+                         ModelArchive& archive,
+                         std::unordered_map<std::string, MetaVal>& meta) {
+    Cursor cur(data, size);
+
+    uint32_t magic = 0;
+    uint32_t version = 0;
+    uint64_t n_tensors = 0;
+    uint64_t n_kv = 0;
+    if (!cur.read(magic) || !cur.read(version) || !cur.read(n_tensors) || !cur.read(n_kv)) {
+        return Status::invalid_argument("Truncated GGUF header in " + label);
+    }
+    if (magic != kGgufMagic) {
+        return Status::invalid_argument("Invalid GGUF magic in " + label);
+    }
+    if (version < 2 || version > 3) {
+        return Status::unimplemented("Unsupported GGUF version " + std::to_string(version));
+    }
+
+    for (uint64_t i = 0; i < n_kv; ++i) {
+        std::string key;
+        uint32_t vtype = 0;
+        if (!cur.read_string(key) || !cur.read(vtype)) {
+            return Status::invalid_argument("Corrupt GGUF KV entry at index " + std::to_string(i));
+        }
+        MetaVal val;
+        if (!read_meta_value(cur, static_cast<GgufValType>(vtype), key, val)) {
+            return Status::invalid_argument("Failed parsing GGUF KV value for key: " + key);
+        }
+        meta.emplace(std::move(key), std::move(val));
+    }
+
+    struct RawTensorInfo {
+        std::string name;
+        std::vector<int64_t> shape;
+        uint32_t ggml_type = 0;
+        bool extended = false;
+        DType dtype = DType::F32;
+        uint64_t offset = 0;
+        std::size_t nbytes = 0;
+    };
+    std::vector<RawTensorInfo> raw_tensors;
+    raw_tensors.reserve(static_cast<std::size_t>(n_tensors));
+
+    for (uint64_t i = 0; i < n_tensors; ++i) {
+        RawTensorInfo ti;
+        uint32_t n_dims = 0;
+        if (!cur.read_string(ti.name) || !cur.read(n_dims) || n_dims > 8) {
+            return Status::invalid_argument("Corrupt GGUF tensor header");
+        }
+        std::vector<int64_t> ggml_dims(n_dims);
+        std::size_t numel = 1;
+        for (uint32_t d = 0; d < n_dims; ++d) {
+            uint64_t dim = 0;
+            if (!cur.read(dim)) return Status::invalid_argument("Truncated GGUF tensor dims");
+            ggml_dims[d] = static_cast<int64_t>(dim);
+            numel *= static_cast<std::size_t>(dim);
+        }
+        // Strip GGUF 4D trailing singleton dims (e.g. (3072, 262144, 1, 1) -> (3072, 262144))
+        while (ggml_dims.size() > 1 && ggml_dims.back() == 1) {
+            ggml_dims.pop_back();
+        }
+        // Reverse GGML innermost-first dims -> standard row-major [out_dim, in_dim]
+        ti.shape.assign(ggml_dims.rbegin(), ggml_dims.rend());
+
+        uint32_t ggml_type = 0;
+        if (!cur.read(ggml_type) || !cur.read(ti.offset)) {
+            return Status::invalid_argument("Truncated GGUF tensor type/offset");
+        }
+        ti.ggml_type = ggml_type;
+        if (ggml_type_is_extended(ggml_type)) {
+            ti.extended = true;
+            ti.nbytes = ggml_type_nbytes(ggml_type, numel);
+        } else {
+            auto dt_or = ggml_type_to_dtype(ggml_type);
+            if (!dt_or) return dt_or.status();
+            ti.dtype = *dt_or;
+            ti.nbytes = dtype_nbytes(ti.dtype, numel);
+        }
+        raw_tensors.push_back(std::move(ti));
+    }
+
+    uint64_t alignment = 32;
+    if (auto it = meta.find("general.alignment"); it != meta.end()) {
+        const uint64_t a = it->second.as_u64(32);
+        if (a > 0 && (a & (a - 1)) == 0) alignment = a;
+    }
+
+    const std::size_t data_base = ((cur.pos() + alignment - 1) / alignment) * alignment;
+    if (data_base > size) {
+        return Status::invalid_argument("GGUF tensor data section exceeds file size");
+    }
+
+    for (auto& ti : raw_tensors) {
+        const std::size_t abs_off = data_base + static_cast<std::size_t>(ti.offset);
+        if (abs_off + ti.nbytes > size) {
+            return Status::invalid_argument("GGUF tensor '" + ti.name + "' extends past EOF");
+        }
+        WeightTensor wt;
+        wt.name = ti.name;
+        wt.shape = std::move(ti.shape);
+        if (ti.extended) {
+            std::vector<uint8_t> decoded;
+            DType out_dt = DType::F16;
+            Status st = decode_ggml_extended_tensor(ti.ggml_type, data + abs_off,
+                                                    wt.shape, decoded, out_dt);
+            if (!st) return st;
+            archive.owned_buffers.push_back(std::make_shared<std::vector<uint8_t>>(std::move(decoded)));
+            wt.dtype = out_dt;
+            wt.data = archive.owned_buffers.back()->data();
+            wt.nbytes = archive.owned_buffers.back()->size();
+        } else {
+            wt.dtype = ti.dtype;
+            wt.data = data + abs_off;
+            wt.nbytes = ti.nbytes;
+        }
+        archive.tensors.emplace(wt.name, std::move(wt));
+    }
+
+    return Status::ok();
+}
+
+Status parse_single_gguf(const MmapFile& mm, ModelArchive& archive,
+                         std::unordered_map<std::string, MetaVal>& meta) {
+    return parse_gguf_buffer(mm.data(), mm.size(), mm.path(), archive, meta);
+}
+
+} // namespace
+
+StatusOr<DType> ggml_type_to_dtype(uint32_t ggml_type) {
+    switch (ggml_type) {
+        case 0:  return DType::F32;
+        case 1:  return DType::F16;
+        case 2:  return DType::Q4_0;
+        case 3:  return DType::Q4_1;
+        case 6:  return DType::Q5_0;
+        case 7:  return DType::Q5_1;
+        case 8:  return DType::Q8_0;
+        case 10: return DType::Q2_K;
+        case 11: return DType::Q3_K;
+        case 12: return DType::Q4_K;
+        case 13: return DType::Q5_K;
+        case 14: return DType::Q6_K;
+        case 16: return DType::IQ2_XXS;
+        case 17: return DType::IQ2_XS;
+        case 18: return DType::IQ3_XXS;
+        case 19: return DType::IQ1_S;
+        case 20: return DType::IQ4_NL;
+        case 21: return DType::IQ3_S;
+        case 22: return DType::IQ2_S;
+        case 23: return DType::IQ4_XS;
+        case 24: return DType::I8;
+        case 26: return DType::I32;
+        case 29: return DType::IQ1_M;
+        case 30: return DType::BF16;
+        case 39: return DType::MXFP4;
+        default:
+            return Status::unimplemented("Unsupported GGML tensor type id: " + std::to_string(ggml_type));
+    }
+}
+
+bool ggml_type_is_extended(uint32_t ggml_type) noexcept {
+    switch (ggml_type) {
+        case 9:   // Q8_1 (32 elems in 36B)
+        case 15:  // Q8_K (256 elems in 292B)
+        case 25:  // I16
+        case 27:  // I64
+        case 28:  // F64
+        case 34:  // TQ1_0
+        case 35:  // TQ2_0
+        case 40:  // NVFP4 (64 elems in 36B)
+        case 41:  // Q1_0  (128 elems in 18B)
+        case 42:  // Q2_0  (64 elems in 18B)
+        case 46:  // MXFP8 (128 elems in 132B)
+            return true;
+        default:
+            return false;
+    }
+}
+
+std::size_t ggml_type_nbytes(uint32_t ggml_type, std::size_t numel) noexcept {
+    switch (ggml_type) {
+        case 9:  return ((numel + 31u) / 32u) * 36u;
+        case 15: return ((numel + 255u) / 256u) * 292u;
+        case 25: return numel * 2u;
+        case 27: return numel * 8u;
+        case 28: return numel * 8u;
+        case 34: return ((numel + 255u) / 256u) * 54u;
+        case 35: return ((numel + 255u) / 256u) * 66u;
+        case 40: return ((numel + 63u) / 64u) * 36u;
+        case 41: return ((numel + 127u) / 128u) * 18u;
+        case 42: return ((numel + 63u) / 64u) * 18u;
+        case 46: return ((numel + 127u) / 128u) * 132u;
+        default: {
+            auto dt = ggml_type_to_dtype(ggml_type);
+            return dt ? dtype_nbytes(*dt, numel) : 0u;
+        }
+    }
+}
+
+Status decode_ggml_extended_tensor(uint32_t ggml_type, const void* src,
+                                   const std::vector<int64_t>& shape,
+                                   std::vector<uint8_t>& out_buf,
+                                   DType& out_dtype,
+                                   float tensor_scale) {
+    if (shape.empty()) return Status::invalid_argument("Empty shape for extended GGML tensor");
+    std::size_t cols = static_cast<std::size_t>(shape.back());
+    std::size_t rows = 1;
+    for (std::size_t i = 0; i + 1 < shape.size(); ++i) {
+        rows *= static_cast<std::size_t>(shape[i]);
+    }
+    const std::size_t numel = rows * cols;
+    if (ggml_type == 25) {
+        // I16 -> F32
+        out_dtype = DType::F32;
+        out_buf.resize(numel * sizeof(float));
+        const auto* s8 = static_cast<const uint8_t*>(src);
+        auto* dst = reinterpret_cast<float*>(out_buf.data());
+        for (std::size_t i = 0; i < numel; ++i) {
+            int16_t v = 0;
+            std::memcpy(&v, s8 + i * sizeof(int16_t), sizeof(int16_t));
+            dst[i] = static_cast<float>(v);
+        }
+        return Status::ok();
+    }
+    if (ggml_type == 27 || ggml_type == 28) {
+        // I64 / F64 -> F32
+        out_dtype = DType::F32;
+        out_buf.resize(numel * sizeof(float));
+        const auto* s8 = static_cast<const uint8_t*>(src);
+        auto* dst = reinterpret_cast<float*>(out_buf.data());
+        for (std::size_t i = 0; i < numel; ++i) {
+            if (ggml_type == 27) {
+                int64_t v = 0;
+                std::memcpy(&v, s8 + i * 8u, 8u);
+                dst[i] = static_cast<float>(v);
+            } else {
+                double v = 0.0;
+                std::memcpy(&v, s8 + i * 8u, 8u);
+                dst[i] = static_cast<float>(v);
+            }
+        }
+        return Status::ok();
+    }
+
+    std::size_t blk_el = 0;
+    std::size_t blk_sz = 0;
+    switch (ggml_type) {
+        case 9:  blk_el = 32;  blk_sz = 36;  break;
+        case 15: blk_el = 256; blk_sz = 292; break;
+        case 34: blk_el = 256; blk_sz = 54;  break;
+        case 35: blk_el = 256; blk_sz = 66;  break;
+        case 40: blk_el = 64;  blk_sz = 36;  break;
+        case 41: blk_el = 128; blk_sz = 18;  break;
+        case 42: blk_el = 64;  blk_sz = 18;  break;
+        case 46: blk_el = 128; blk_sz = 132; break;
+        default:
+            return Status::unimplemented("Unsupported extended GGML type: " + std::to_string(ggml_type));
+    }
+    if (cols == 0 || (cols % blk_el) != 0) {
+        return Status::invalid_argument("Extended GGML type " + std::to_string(ggml_type) +
+                                        " requires cols divisible by " + std::to_string(blk_el));
+    }
+
+    const std::size_t row_bytes = (cols / blk_el) * blk_sz;
+    out_dtype = DType::F16;
+    out_buf.resize(numel * sizeof(uint16_t));
+    auto* dst16 = reinterpret_cast<uint16_t*>(out_buf.data());
+    const auto* sb = static_cast<const uint8_t*>(src);
+    std::vector<float> tmp(cols);
+
+    for (std::size_t r = 0; r < rows; ++r) {
+        const uint8_t* row_ptr = sb + r * row_bytes;
+        switch (ggml_type) {
+            case 9: {
+                const std::size_t nb = cols / 32u;
+                for (std::size_t b = 0; b < nb; ++b) {
+                    uint16_t dh = 0;
+                    std::memcpy(&dh, row_ptr + b * 36u, 2u);
+                    const float d = f16_to_f32(dh);
+                    const auto* qs = reinterpret_cast<const int8_t*>(row_ptr + b * 36u + 4u);
+                    for (int j = 0; j < 32; ++j) tmp[b * 32u + j] = d * static_cast<float>(qs[j]);
+                }
+                break;
+            }
+            case 15: {
+                const std::size_t nb = cols / 256u;
+                for (std::size_t b = 0; b < nb; ++b) {
+                    float d = 0.0f;
+                    std::memcpy(&d, row_ptr + b * 292u, 4u);
+                    const auto* qs = reinterpret_cast<const int8_t*>(row_ptr + b * 292u + 4u);
+                    for (int j = 0; j < 256; ++j) tmp[b * 256u + j] = d * static_cast<float>(qs[j]);
+                }
+                break;
+            }
+            case 34: dequantize_tq1_0_row(row_ptr, tmp.data(), static_cast<uint32_t>(cols)); break;
+            case 35: dequantize_tq2_0_row(row_ptr, tmp.data(), static_cast<uint32_t>(cols)); break;
+            case 40: dequantize_nvfp4_block_row(row_ptr, tmp.data(), static_cast<uint32_t>(cols), tensor_scale); break;
+            case 41: {
+                const std::size_t nb = cols / 128u;
+                for (std::size_t b = 0; b < nb; ++b) {
+                    uint16_t dh = 0;
+                    std::memcpy(&dh, row_ptr + b * 18u, 2u);
+                    const float d = f16_to_f32(dh);
+                    const uint8_t* qs = row_ptr + b * 18u + 2u;
+                    for (int j = 0; j < 128; ++j) {
+                        const bool bit = ((qs[j >> 3] >> (j & 7)) & 1u) != 0;
+                        tmp[b * 128u + j] = bit ? d : -d;
+                    }
+                }
+                break;
+            }
+            case 42: dequantize_q2_0_row(row_ptr, tmp.data(), static_cast<uint32_t>(cols)); break;
+            case 46: dequantize_mxfp8_block_row(row_ptr, tmp.data(), static_cast<uint32_t>(cols)); break;
+            default: break;
+        }
+        for (std::size_t c = 0; c < cols; ++c) {
+            dst16[r * cols + c] = f32_to_f16(tmp[c]);
+        }
+    }
+    return Status::ok();
+}
+
+Status load_gguf_section_into_archive(const uint8_t* data, std::size_t size,
+                                      const std::string& label, ModelArchive& archive) {
+    if (!data || size < 24u) {
+        return Status::invalid_argument("Embedded GGUF section truncated: " + label);
+    }
+    std::unordered_map<std::string, MetaVal> meta;
+    return parse_gguf_buffer(data, size, label, archive, meta);
+}
+
+void populate_config_from_gguf_json(const JsonValue& kv_obj,
+                                    ModelConfig& cfg,
+                                    TokenizerSpec& tok) {
+    if (!kv_obj.is_object()) return;
+    std::unordered_map<std::string, MetaVal> meta;
+    for (const auto& [k, v] : kv_obj.as_object()) {
+        MetaVal mv;
+        if (v.is_string()) {
+            mv.v = v.as_string();
+        } else if (v.is_bool()) {
+            mv.v = v.as_bool();
+        } else if (v.is_number()) {
+            const double d = v.as_double();
+            const int64_t iv = v.as_int();
+            if (static_cast<double>(iv) == d) {
+                mv.v = iv;
+            } else {
+                mv.v = d;
+            }
+        } else if (v.is_array()) {
+            const auto& arr = v.as_array();
+            if (!arr.empty()) {
+                if (arr[0].is_string()) {
+                    std::vector<std::string> sv;
+                    sv.reserve(arr.size());
+                    for (const auto& it : arr) sv.push_back(it.as_string());
+                    mv.v = std::move(sv);
+                } else if (k == "tokenizer.ggml.scores") {
+                    std::vector<float> fv;
+                    fv.reserve(arr.size());
+                    for (const auto& it : arr) fv.push_back(static_cast<float>(it.as_double()));
+                    mv.v = std::move(fv);
+                } else if (arr[0].is_number() || arr[0].is_bool()) {
+                    std::vector<int64_t> iv;
+                    iv.reserve(arr.size());
+                    for (const auto& it : arr) {
+                        iv.push_back(it.is_bool() ? (it.as_bool() ? 1 : 0) : it.as_int());
+                    }
+                    mv.v = std::move(iv);
+                }
+            }
+        }
+        meta.emplace(k, std::move(mv));
+    }
+    populate_config_from_meta_map(meta, nullptr, cfg, tok);
+}
+
+StatusOr<std::unique_ptr<ModelArchive>> load_gguf(const std::string& path) {
+    const auto shards = discover_gguf_shards(path);
+    auto archive = std::make_unique<ModelArchive>();
+    archive->format = ModelFormat::Gguf;
+    archive->source_path = path;
+
+    std::unordered_map<std::string, MetaVal> meta;
+    for (const auto& shard : shards) {
+        auto mm_or = MmapFile::open(shard);
+        if (!mm_or) return mm_or.status();
+        archive->mapped_files.push_back(std::move(*mm_or));
+        Status st = parse_single_gguf(archive->mapped_files.back(), *archive, meta);
+        if (!st) return st;
+    }
+
+    populate_config_from_meta_map(meta, archive.get(), archive->config, archive->tokenizer);
 
     SI_LOG_INFO("Loaded GGUF '%s': arch=%s layers=%u hidden=%u vocab=%u tensors=%zu (%.1f MiB)",
-                path.c_str(), cfg.arch.c_str(), cfg.num_layers, cfg.hidden_size, cfg.vocab_size,
-                archive->tensors.size(),
+                path.c_str(), archive->config.arch.c_str(), archive->config.num_layers,
+                archive->config.hidden_size, archive->config.vocab_size, archive->tensors.size(),
                 static_cast<double>(archive->total_weight_bytes()) / (1024.0 * 1024.0));
     return archive;
 }
