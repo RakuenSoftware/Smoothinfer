@@ -458,7 +458,7 @@ StatusOr<GenerationResult> FleetScheduler::execute_generation(ModelSlot& slot,
 
     // Native built-in MTP speculative decoding path (Qwen4-35B & NemoChonk-Nano-95B on TP=2)!
     // Supports both exact greedy (temperature == 0) and exact lossless speculative rejection sampling (temperature > 0).
-    if (model.has_mtp() && !req.grammar) {
+    if (model.has_mtp() && !req.grammar && !req.sampler.has_penalties()) {
         if (slot.session_cache) {
             Status pst = slot.session_cache->prepare_for_untracked_generate(model);
             if (!pst) return pst;
@@ -672,14 +672,23 @@ StatusOr<GenerationResult> FleetScheduler::execute_generation(ModelSlot& slot,
     res.stop_reason = "length";
 
     uint32_t pos = static_cast<uint32_t>(prompt_ids.size());
+    const bool use_penalties = req.sampler.has_penalties();
+    std::vector<int32_t> penalty_hist;
+    if (use_penalties) {
+        penalty_hist.assign(prompt_ids.begin(), prompt_ids.end());
+    }
     const bool can_greedy_fast =
         !grammar &&
+        !use_penalties &&
         req.sampler.temperature <= 0.0f &&
         cfg.output_multiplier > 0.0f;
     bool has_fast_tok = false;
     int32_t fast_tok = -1;
 
     for (uint32_t step = 0; step < max_toks; ++step) {
+        if (!has_fast_tok && use_penalties) {
+            sampler.apply_penalties(cur_logits, penalty_hist);
+        }
         const int32_t next_tok = has_fast_tok
                                      ? fast_tok
                                      : (grammar
@@ -689,6 +698,9 @@ StatusOr<GenerationResult> FleetScheduler::execute_generation(ModelSlot& slot,
         if (cfg.is_eos_token(next_tok)) {
             res.stop_reason = "stop";
             break;
+        }
+        if (use_penalties) {
+            penalty_hist.push_back(next_tok);
         }
 
         const std::string piece = model.tokenizer().valid()

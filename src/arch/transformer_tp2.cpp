@@ -2674,9 +2674,9 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_tp2(
                     if (!(st = devs[r]->copy_to_device_async(*streams[r], **pe, 0, ple_emb_h.data(), ple_bytes))) return st;
                 }
                 if (!(st = devs[r]->op_gemm(*streams[r], **pe, *lws[r]->ple.key_proj.buf, **pk,
-                                            {.M = seq_q, .N = stream_dim, .K = ple_ed, .trans_b = true, .b_dtype = lws[r]->ple.key_proj.dtype}))) return st;
+                                            {.M = seq_q, .N = stream_dim, .K = ple_ed, .trans_b = true, .alpha = lws[r]->ple.key_proj.tensor_scale, .b_dtype = lws[r]->ple.key_proj.dtype}))) return st;
                 if (!(st = devs[r]->op_gemm(*streams[r], **pe, *lws[r]->ple.value_proj.buf, **pv,
-                                            {.M = seq_q, .N = H, .K = ple_ed, .trans_b = true, .b_dtype = lws[r]->ple.value_proj.dtype, .reuse_a_preq = true}))) return st;
+                                            {.M = seq_q, .N = H, .K = ple_ed, .trans_b = true, .alpha = lws[r]->ple.value_proj.tensor_scale, .b_dtype = lws[r]->ple.value_proj.dtype, .reuse_a_preq = true}))) return st;
                 if (mtp_.snap_active && seq_q > 1u && seq_q <= MtpState::kMaxSnaps) {
                     const std::size_t pk_row_b = static_cast<std::size_t>(stream_dim) * sizeof(float);
                     const std::size_t pv_row_b = static_cast<std::size_t>(H) * sizeof(float);
@@ -2774,9 +2774,9 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_tp2(
                     Device::GemmMultiOut mouts[4];
                     uint32_t mcnt = 0u;
                     if (has_qkvz) {
-                        mouts[mcnt++] = {lw.gdn_in_qkvz.buf.get(), qkvz_or->get(), qkvz_cols, 0u, qkvz_cols, DType::Q8_0, 1.0f, 0.0f};
+                        mouts[mcnt++] = {lw.gdn_in_qkvz.buf.get(), qkvz_or->get(), qkvz_cols, 0u, qkvz_cols, DType::Q8_0, lw.gdn_in_qkvz.tensor_scale, 0.0f};
                     } else {
-                        mouts[mcnt++] = {lw.gdn_in_qkv.buf.get(), qkvz_or->get(), conv_d, 0u, conv_d, DType::Q8_0, 1.0f, 0.0f};
+                        mouts[mcnt++] = {lw.gdn_in_qkv.buf.get(), qkvz_or->get(), conv_d, 0u, conv_d, DType::Q8_0, lw.gdn_in_qkv.tensor_scale, 0.0f};
                     }
                     bool all_q8 = true;
                     if (!has_qkvz && lw.gdn_in_z.buf) {
@@ -2784,7 +2784,7 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_tp2(
                             auto zb = ensure_scratch(*devs[r], scs[r]->q_gate, static_cast<std::size_t>(seq_q) * v_dim * sizeof(float));
                             if (!zb) return zb.status();
                             z_sep = *zb;
-                            mouts[mcnt++] = {lw.gdn_in_z.buf.get(), z_sep.get(), v_dim, 0u, v_dim, DType::Q8_0, 1.0f, 0.0f};
+                            mouts[mcnt++] = {lw.gdn_in_z.buf.get(), z_sep.get(), v_dim, 0u, v_dim, DType::Q8_0, lw.gdn_in_z.tensor_scale, 0.0f};
                         } else {
                             all_q8 = false;
                         }
@@ -2794,7 +2794,7 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_tp2(
                             auto bab = ensure_scratch(*devs[r], scs[r]->gdn_ba, static_cast<std::size_t>(seq_q) * ba_cols * sizeof(float));
                             if (!bab) return bab.status();
                             ba_b = *bab;
-                            mouts[mcnt++] = {lw.gdn_in_ba.buf.get(), ba_b.get(), ba_cols, 0u, ba_cols, DType::Q8_0, 1.0f, 0.0f};
+                            mouts[mcnt++] = {lw.gdn_in_ba.buf.get(), ba_b.get(), ba_cols, 0u, ba_cols, DType::Q8_0, lw.gdn_in_ba.tensor_scale, 0.0f};
                         } else {
                             all_q8 = false;
                         }
@@ -2804,7 +2804,7 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_tp2(
                                 auto bb = ensure_scratch(*devs[r], scs[r]->gdn_ba, static_cast<std::size_t>(seq_q) * (R * nv) * sizeof(float));
                                 if (!bb) return bb.status();
                                 ba_b = *bb;
-                                mouts[mcnt++] = {lw.gdn_in_b.buf.get(), ba_b.get(), R * nv, 0u, R * nv, DType::Q8_0, 1.0f, 0.0f};
+                                mouts[mcnt++] = {lw.gdn_in_b.buf.get(), ba_b.get(), R * nv, 0u, R * nv, DType::Q8_0, lw.gdn_in_b.tensor_scale, 0.0f};
                             } else {
                                 all_q8 = false;
                             }
@@ -2814,7 +2814,7 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_tp2(
                                 auto ab = ensure_scratch(*devs[r], scs[r]->attn_out, static_cast<std::size_t>(seq_q) * nv * sizeof(float));
                                 if (!ab) return ab.status();
                                 a_sep = *ab;
-                                mouts[mcnt++] = {lw.gdn_in_a.buf.get(), a_sep.get(), nv, 0u, nv, DType::Q8_0, 1.0f, 0.0f};
+                                mouts[mcnt++] = {lw.gdn_in_a.buf.get(), a_sep.get(), nv, 0u, nv, DType::Q8_0, lw.gdn_in_a.tensor_scale, 0.0f};
                             } else {
                                 all_q8 = false;
                             }
@@ -2827,37 +2827,37 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_tp2(
                 if (!gdn_multi_done) {
                     if (has_qkvz) {
                         if (!(st = devs[r]->op_gemm(*streams[r], *norm_b[r], *lw.gdn_in_qkvz.buf, **qkvz_or,
-                                                    {.M = seq_q, .N = qkvz_cols, .K = H, .trans_b = true, .b_dtype = lw.gdn_in_qkvz.dtype, .reuse_a_preq = true}))) return st;
+                                                    {.M = seq_q, .N = qkvz_cols, .K = H, .trans_b = true, .alpha = lw.gdn_in_qkvz.tensor_scale, .b_dtype = lw.gdn_in_qkvz.dtype, .reuse_a_preq = true}))) return st;
                     } else {
                         if (!(st = devs[r]->op_gemm(*streams[r], *norm_b[r], *lw.gdn_in_qkv.buf, **qkvz_or,
-                                                    {.M = seq_q, .N = conv_d, .K = H, .trans_b = true, .b_dtype = lw.gdn_in_qkv.dtype, .reuse_a_preq = true}))) return st;
+                                                    {.M = seq_q, .N = conv_d, .K = H, .trans_b = true, .alpha = lw.gdn_in_qkv.tensor_scale, .b_dtype = lw.gdn_in_qkv.dtype, .reuse_a_preq = true}))) return st;
                     }
                     if (!has_qkvz && lw.gdn_in_z.buf) {
                         auto zb = ensure_scratch(*devs[r], scs[r]->q_gate, static_cast<std::size_t>(seq_q) * v_dim * sizeof(float));
                         if (!zb) return zb.status();
                         if (!(st = devs[r]->op_gemm(*streams[r], *norm_b[r], *lw.gdn_in_z.buf, **zb,
-                                                    {.M = seq_q, .N = v_dim, .K = H, .trans_b = true, .b_dtype = lw.gdn_in_z.dtype, .reuse_a_preq = true}))) return st;
+                                                    {.M = seq_q, .N = v_dim, .K = H, .trans_b = true, .alpha = lw.gdn_in_z.tensor_scale, .b_dtype = lw.gdn_in_z.dtype, .reuse_a_preq = true}))) return st;
                         z_sep = *zb;
                     }
                     if (has_ba) {
                         auto bab = ensure_scratch(*devs[r], scs[r]->gdn_ba, static_cast<std::size_t>(seq_q) * ba_cols * sizeof(float));
                         if (!bab) return bab.status();
                         if (!(st = devs[r]->op_gemm(*streams[r], *norm_b[r], *lw.gdn_in_ba.buf, **bab,
-                                                    {.M = seq_q, .N = ba_cols, .K = H, .trans_b = true, .b_dtype = lw.gdn_in_ba.dtype, .reuse_a_preq = true}))) return st;
+                                                    {.M = seq_q, .N = ba_cols, .K = H, .trans_b = true, .alpha = lw.gdn_in_ba.tensor_scale, .b_dtype = lw.gdn_in_ba.dtype, .reuse_a_preq = true}))) return st;
                         ba_b = *bab;
                     } else {
                         if (lw.gdn_in_b.buf) {
                             auto bb = ensure_scratch(*devs[r], scs[r]->gdn_ba, static_cast<std::size_t>(seq_q) * (R * nv) * sizeof(float));
                             if (!bb) return bb.status();
                             if (!(st = devs[r]->op_gemm(*streams[r], *norm_b[r], *lw.gdn_in_b.buf, **bb,
-                                                        {.M = seq_q, .N = R * nv, .K = H, .trans_b = true, .b_dtype = lw.gdn_in_b.dtype, .reuse_a_preq = true}))) return st;
+                                                        {.M = seq_q, .N = R * nv, .K = H, .trans_b = true, .alpha = lw.gdn_in_b.tensor_scale, .b_dtype = lw.gdn_in_b.dtype, .reuse_a_preq = true}))) return st;
                             ba_b = *bb;
                         }
                         if (lw.gdn_in_a.buf) {
                             auto ab = ensure_scratch(*devs[r], scs[r]->attn_out, static_cast<std::size_t>(seq_q) * nv * sizeof(float));
                             if (!ab) return ab.status();
                             if (!(st = devs[r]->op_gemm(*streams[r], *norm_b[r], *lw.gdn_in_a.buf, **ab,
-                                                        {.M = seq_q, .N = nv, .K = H, .trans_b = true, .b_dtype = lw.gdn_in_a.dtype, .reuse_a_preq = true}))) return st;
+                                                        {.M = seq_q, .N = nv, .K = H, .trans_b = true, .alpha = lw.gdn_in_a.tensor_scale, .b_dtype = lw.gdn_in_a.dtype, .reuse_a_preq = true}))) return st;
                             a_sep = *ab;
                         }
                     }
@@ -2905,7 +2905,7 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_tp2(
                 auto& lw = *lws[r];
                 const uint32_t v_dim = lw.gdn_state.n_v_heads * lw.gdn_state.head_v_dim;
                 if (!(st = devs[r]->op_gemm(*streams[r], *scs[r]->gdn_out, *lw.gdn_out.buf, *proj_out[r],
-                                            {.M = seq_q, .N = H, .K = v_dim, .trans_b = true, .b_dtype = lw.gdn_out.dtype, .reuse_a_preq = true}))) return st;
+                                            {.M = seq_q, .N = H, .K = v_dim, .trans_b = true, .alpha = lw.gdn_out.tensor_scale, .b_dtype = lw.gdn_out.dtype, .reuse_a_preq = true}))) return st;
             }
             const bool fuse_attn_shc = (cfg_.is_hc() && cfg_.hc_static && !lws[0]->post_attn_norm.buf);
             const bool fuse_attn_dhc = (cfg_.is_hc() && !cfg_.hc_static && !lws[0]->post_attn_norm.buf &&
@@ -3340,7 +3340,7 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_tp2(
                 const bool use_host_moe = !tp_zc_moe_active_ && !use_cputail_gpu && lws[0]->host_moe_up_exps.valid() && lws[0]->host_moe_down_exps.valid();
                 if (r == 0 || !use_host_moe) {
                     if (!(st = devs[r]->op_gemm(*streams[r], routed_in, *lw.moe_router.buf, *r_logits[r],
-                                                {.M = seq_q, .N = E, .K = H, .trans_b = true, .b_dtype = lw.moe_router.dtype}))) return st;
+                                                {.M = seq_q, .N = E, .K = H, .trans_b = true, .alpha = lw.moe_router.tensor_scale, .b_dtype = lw.moe_router.dtype}))) return st;
                 }
                 if (is_latent_moe) {
                     auto li = ensure_scratch(*devs[r], scs[r]->moe_latent, exp_bytes_tok);
@@ -3349,7 +3349,7 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_tp2(
                     lat_in[r] = *li;
                     lat_out[r] = *lo;
                     if (!(st = devs[r]->op_gemm(*streams[r], routed_in, *lw.moe_latent_down.buf, *lat_in[r],
-                                                {.M = seq_q, .N = exp_dim, .K = H, .trans_b = true, .b_dtype = lw.moe_latent_down.dtype, .reuse_a_preq = true}))) return st;
+                                                {.M = seq_q, .N = exp_dim, .K = H, .trans_b = true, .alpha = lw.moe_latent_down.tensor_scale, .b_dtype = lw.moe_latent_down.dtype, .reuse_a_preq = true}))) return st;
                 }
             }
             tp_mark(tp_moe_rtr_ms);
@@ -3392,10 +3392,10 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_tp2(
                     if (!su || !sa || !so) return Status::out_of_memory("TP=2 shexp scratch failed");
                     shexp_out[r] = *so;
                     if (Status s = devs[r]->op_gemm(*streams[r], *ffn_norm_b[r], *lws[r]->shexp_up.buf, **su,
-                                                    {.M = seq_q, .N = sff, .K = H, .trans_b = true, .b_dtype = lws[r]->shexp_up.dtype, .reuse_a_preq = true}); !s) return s;
+                                                    {.M = seq_q, .N = sff, .K = H, .trans_b = true, .alpha = lws[r]->shexp_up.tensor_scale, .b_dtype = lws[r]->shexp_up.dtype, .reuse_a_preq = true}); !s) return s;
                     if (Status s = run_relu_clamp_sqr(*devs[r], **su, **sa, seq_q * sff); !s) return s;
                     return devs[r]->op_gemm(*streams[r], **sa, *lws[r]->shexp_down.buf, *shexp_out[r],
-                                            {.M = seq_q, .N = H, .K = sff, .trans_b = true, .b_dtype = lws[r]->shexp_down.dtype});
+                                            {.M = seq_q, .N = H, .K = sff, .trans_b = true, .alpha = lws[r]->shexp_down.tensor_scale, .b_dtype = lws[r]->shexp_down.dtype});
                 };
                 if (has_shexp && !shexp_gated) {
                     shexp_async = true;
@@ -3473,10 +3473,10 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_tp2(
                             if (!su || !sa || !so) return Status::out_of_memory("TP=2 zc shexp scratch failed");
                             shexp_out[r] = *so;
                             if (!(st = devs[r]->op_gemm(*streams[r], *ffn_norm_b[r], *lw.shexp_up.buf, **su,
-                                                        {.M = seq_q, .N = sff, .K = H, .trans_b = true, .b_dtype = lw.shexp_up.dtype, .reuse_a_preq = true}))) return st;
+                                                        {.M = seq_q, .N = sff, .K = H, .trans_b = true, .alpha = lw.shexp_up.tensor_scale, .b_dtype = lw.shexp_up.dtype, .reuse_a_preq = true}))) return st;
                             if (!(st = run_relu_clamp_sqr(*devs[r], **su, **sa, seq_q * sff))) return st;
                             if (!(st = devs[r]->op_gemm(*streams[r], **sa, *lw.shexp_down.buf, *shexp_out[r],
-                                                        {.M = seq_q, .N = H, .K = sff, .trans_b = true, .b_dtype = lw.shexp_down.dtype, .reuse_a_preq = true}))) return st;
+                                                        {.M = seq_q, .N = H, .K = sff, .trans_b = true, .alpha = lw.shexp_down.tensor_scale, .b_dtype = lw.shexp_down.dtype, .reuse_a_preq = true}))) return st;
                             if (r == 1) shexp_async = true;
                         }
                     } else {
@@ -3566,11 +3566,11 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_tp2(
                     if (has_shexp && shexp_async) {
                         const Device::GemmMultiOut lu_out{
                             lw.moe_latent_up.buf.get(), shexp_out[r].get(),
-                            h_cnts[r], h_offs[r], H, lw.moe_latent_up.dtype, 1.0f, 1.0f};
+                            h_cnts[r], h_offs[r], H, lw.moe_latent_up.dtype, lw.moe_latent_up.tensor_scale, 1.0f};
                         if (!(seq_q <= 6u && lw.moe_latent_up.dtype == DType::Q8_0 &&
                               devs[r]->op_gemm_multi(*streams[r], *lu_in, &lu_out, 1u, seq_q, exp_dim).is_ok())) {
                             if (!(st = devs[r]->op_gemm(*streams[r], *lu_in, *lw.moe_latent_up.buf, *moe_out[r],
-                                                        {.M = seq_q, .N = h_cnts[r], .K = exp_dim, .trans_b = true, .b_dtype = lw.moe_latent_up.dtype, .reuse_a_preq = (lw.moe_routed_norm.buf != nullptr)}))) return st;
+                                                        {.M = seq_q, .N = h_cnts[r], .K = exp_dim, .trans_b = true, .alpha = lw.moe_latent_up.tensor_scale, .b_dtype = lw.moe_latent_up.dtype, .reuse_a_preq = (lw.moe_routed_norm.buf != nullptr)}))) return st;
                             if (!(st = devs[r]->op_add(*streams[r], *shexp_out[r], *moe_out[r], *shexp_out[r],
                                                        {.count = seq_q * h_cnts[r], .dst_stride = H, .src_stride = h_cnts[r], .dst_col_off = h_offs[r]}))) return st;
                         }
@@ -3580,7 +3580,7 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_tp2(
                         if (!tmp_half) return tmp_half.status();
                         if (!(st = devs[r]->fill_zero(*streams[r], *moe_out[r], 0, h_bytes))) return st;
                         if (!(st = devs[r]->op_gemm(*streams[r], *lu_in, *lw.moe_latent_up.buf, **tmp_half,
-                                                    {.M = seq_q, .N = h_cnts[r], .K = exp_dim, .trans_b = true, .b_dtype = lw.moe_latent_up.dtype}))) return st;
+                                                    {.M = seq_q, .N = h_cnts[r], .K = exp_dim, .trans_b = true, .alpha = lw.moe_latent_up.tensor_scale, .b_dtype = lw.moe_latent_up.dtype}))) return st;
                         if (!(st = devs[r]->op_add(*streams[r], *moe_out[r], **tmp_half, *moe_out[r],
                                                    {.count = seq_q * h_cnts[r], .dst_stride = H, .src_stride = h_cnts[r], .dst_col_off = h_offs[r]}))) return st;
                     }
@@ -3609,22 +3609,22 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_tp2(
                             auto sg = ensure_scratch(*devs[r], scs[r]->shexp_gate, sff_b);
                             if (!sg) return sg.status();
                             if (!(st = devs[r]->op_gemm(*streams[r], *ffn_norm_b[r], *lw.shexp_gate.buf, **sg,
-                                                        {.M = seq_q, .N = sff, .K = H, .trans_b = true, .b_dtype = lw.shexp_gate.dtype}))) return st;
+                                                        {.M = seq_q, .N = sff, .K = H, .trans_b = true, .alpha = lw.shexp_gate.tensor_scale, .b_dtype = lw.shexp_gate.dtype}))) return st;
                             if (!(st = devs[r]->op_gemm(*streams[r], *ffn_norm_b[r], *lw.shexp_up.buf, **su,
-                                                        {.M = seq_q, .N = sff, .K = H, .trans_b = true, .b_dtype = lw.shexp_up.dtype, .reuse_a_preq = true}))) return st;
+                                                        {.M = seq_q, .N = sff, .K = H, .trans_b = true, .alpha = lw.shexp_up.tensor_scale, .b_dtype = lw.shexp_up.dtype, .reuse_a_preq = true}))) return st;
                             if (!(st = devs[r]->op_silu_mul(*streams[r], **sg, **su, **sa, {.count = seq_q * sff, .gelu = cfg_.use_gelu}))) return st;
                         } else {
                             if (!(st = devs[r]->op_gemm(*streams[r], *ffn_norm_b[r], *lw.shexp_up.buf, **su,
-                                                        {.M = seq_q, .N = sff, .K = H, .trans_b = true, .b_dtype = lw.shexp_up.dtype, .reuse_a_preq = true}))) return st;
+                                                        {.M = seq_q, .N = sff, .K = H, .trans_b = true, .alpha = lw.shexp_up.tensor_scale, .b_dtype = lw.shexp_up.dtype, .reuse_a_preq = true}))) return st;
                             if (!(st = run_relu_clamp_sqr(*devs[r], **su, **sa, seq_q * sff))) return st;
                         }
                         if (!(st = devs[r]->op_gemm(*streams[r], **sa, *lw.shexp_down.buf, **so,
-                                                    {.M = seq_q, .N = H, .K = sff, .trans_b = true, .b_dtype = lw.shexp_down.dtype}))) return st;
+                                                    {.M = seq_q, .N = H, .K = sff, .trans_b = true, .alpha = lw.shexp_down.tensor_scale, .b_dtype = lw.shexp_down.dtype}))) return st;
                         if (lw.shexp_gate_inp.buf) {
                             auto sc = ensure_scratch(*devs[r], scs[r]->shexp_sg, static_cast<std::size_t>(seq_q) * sizeof(float));
                             if (!sc) return sc.status();
                             if (!(st = devs[r]->op_gemm(*streams[r], *ffn_norm_b[r], *lw.shexp_gate_inp.buf, **sc,
-                                                        {.M = seq_q, .N = 1u, .K = H, .trans_b = true, .b_dtype = lw.shexp_gate_inp.dtype}))) return st;
+                                                        {.M = seq_q, .N = 1u, .K = H, .trans_b = true, .alpha = lw.shexp_gate_inp.tensor_scale, .b_dtype = lw.shexp_gate_inp.dtype}))) return st;
                             if (!(st = devs[r]->op_sigmoid_mul(*streams[r], **sc, **so, {.rows = seq_q, .cols = H, .scalar_gate = true}))) return st;
                         }
                         if (!(st = devs[r]->op_add(*streams[r], *moe_out[r], **so, *moe_out[r], {.count = seq_q * H}))) return st;

@@ -179,6 +179,127 @@ StatusOr<RgbImage> RgbImage::load_ppm(const std::string& path) {
     return img;
 }
 
+StatusOr<RgbImage> RgbImage::load_bmp(const std::string& path) {
+    std::ifstream f(path, std::ios::binary | std::ios::ate);
+    if (!f) return Status::not_found("Cannot open BMP image: " + path);
+    const std::streamoff file_sz = f.tellg();
+    if (file_sz < 54) return Status::invalid_argument("Truncated BMP header: " + path);
+    f.seekg(0, std::ios::beg);
+
+    std::vector<uint8_t> buf(static_cast<std::size_t>(file_sz));
+    f.read(reinterpret_cast<char*>(buf.data()), file_sz);
+    if (f.gcount() != file_sz) return Status::io_error("Failed reading BMP image: " + path);
+
+    if (buf[0] != 'B' || buf[1] != 'M') {
+        return Status::invalid_argument("Invalid BMP magic in: " + path);
+    }
+    auto rd_u16 = [&](std::size_t off) -> uint16_t {
+        return static_cast<uint16_t>(buf[off]) | (static_cast<uint16_t>(buf[off + 1]) << 8);
+    };
+    auto rd_u32 = [&](std::size_t off) -> uint32_t {
+        return static_cast<uint32_t>(buf[off]) |
+               (static_cast<uint32_t>(buf[off + 1]) << 8) |
+               (static_cast<uint32_t>(buf[off + 2]) << 16) |
+               (static_cast<uint32_t>(buf[off + 3]) << 24);
+    };
+    auto rd_i32 = [&](std::size_t off) -> int32_t {
+        return static_cast<int32_t>(rd_u32(off));
+    };
+
+    const uint32_t pixel_off = rd_u32(10);
+    const uint32_t dib_size = rd_u32(14);
+    if (dib_size < 40 || pixel_off > buf.size()) {
+        return Status::invalid_argument("Unsupported BMP DIB header in: " + path);
+    }
+    const int32_t raw_w = rd_i32(18);
+    const int32_t raw_h = rd_i32(22);
+    const uint16_t planes = rd_u16(26);
+    const uint16_t bpp = rd_u16(28);
+    const uint32_t compression = rd_u32(30);
+    if (planes != 1 || raw_w <= 0 || raw_h == 0 || raw_w > 16384 ||
+        std::abs(static_cast<int64_t>(raw_h)) > 16384) {
+        return Status::invalid_argument("Invalid BMP dimensions in: " + path);
+    }
+    if ((bpp != 24 && bpp != 32) || (compression != 0 && !(compression == 3 && bpp == 32))) {
+        return Status::invalid_argument("Unsupported BMP format (only uncompressed 24/32-bit supported): " + path);
+    }
+    uint32_t r_shift = 16u, g_shift = 8u, b_shift = 0u;
+    if (compression == 3) {
+        if (buf.size() < 66) {
+            return Status::invalid_argument("Truncated BITFIELDS BMP header in: " + path);
+        }
+        auto mask_to_shift = [](uint32_t m, uint32_t& shift) -> bool {
+            if (m == 0x000000FFu) { shift = 0u; return true; }
+            if (m == 0x0000FF00u) { shift = 8u; return true; }
+            if (m == 0x00FF0000u) { shift = 16u; return true; }
+            if (m == 0xFF000000u) { shift = 24u; return true; }
+            return false;
+        };
+        if (!mask_to_shift(rd_u32(54), r_shift) ||
+            !mask_to_shift(rd_u32(58), g_shift) ||
+            !mask_to_shift(rd_u32(62), b_shift)) {
+            return Status::invalid_argument("Unsupported BMP BITFIELDS channel masks in: " + path);
+        }
+    }
+
+    const uint32_t w = static_cast<uint32_t>(raw_w);
+    const bool top_down = (raw_h < 0);
+    const uint32_t h = static_cast<uint32_t>(top_down ? -static_cast<int64_t>(raw_h) : raw_h);
+    const std::size_t bytes_per_px = bpp / 8u;
+    const std::size_t row_stride = (static_cast<std::size_t>(w) * bytes_per_px + 3u) & ~static_cast<std::size_t>(3u);
+    const std::size_t need = static_cast<std::size_t>(pixel_off) + row_stride * h;
+    if (need > buf.size()) {
+        return Status::invalid_argument("Truncated BMP pixel data in: " + path);
+    }
+
+    RgbImage img;
+    img.width = w;
+    img.height = h;
+    img.rgb.resize(static_cast<std::size_t>(w) * h * 3u);
+    constexpr float inv255 = 1.0f / 255.0f;
+
+    for (uint32_t y = 0; y < h; ++y) {
+        const uint32_t src_y = top_down ? y : (h - 1u - y);
+        const uint8_t* row = buf.data() + pixel_off + static_cast<std::size_t>(src_y) * row_stride;
+        float* dst = img.rgb.data() + static_cast<std::size_t>(y) * w * 3u;
+        if (bpp == 24) {
+            for (uint32_t x = 0; x < w; ++x) {
+                const uint8_t* px = row + static_cast<std::size_t>(x) * 3u;
+                dst[static_cast<std::size_t>(x) * 3u + 0u] = static_cast<float>(px[2]) * inv255; // R
+                dst[static_cast<std::size_t>(x) * 3u + 1u] = static_cast<float>(px[1]) * inv255; // G
+                dst[static_cast<std::size_t>(x) * 3u + 2u] = static_cast<float>(px[0]) * inv255; // B
+            }
+        } else {
+            for (uint32_t x = 0; x < w; ++x) {
+                const uint8_t* px = row + static_cast<std::size_t>(x) * 4u;
+                const uint32_t v = static_cast<uint32_t>(px[0]) |
+                                   (static_cast<uint32_t>(px[1]) << 8) |
+                                   (static_cast<uint32_t>(px[2]) << 16) |
+                                   (static_cast<uint32_t>(px[3]) << 24);
+                dst[static_cast<std::size_t>(x) * 3u + 0u] = static_cast<float>((v >> r_shift) & 0xFFu) * inv255;
+                dst[static_cast<std::size_t>(x) * 3u + 1u] = static_cast<float>((v >> g_shift) & 0xFFu) * inv255;
+                dst[static_cast<std::size_t>(x) * 3u + 2u] = static_cast<float>((v >> b_shift) & 0xFFu) * inv255;
+            }
+        }
+    }
+    return img;
+}
+
+StatusOr<RgbImage> RgbImage::load_file(const std::string& path) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f) return Status::not_found("Cannot open image: " + path);
+    char magic[2] = {0, 0};
+    f.read(magic, 2);
+    if (f.gcount() < 2) return Status::invalid_argument("Empty or truncated image: " + path);
+    if (magic[0] == 'B' && magic[1] == 'M') {
+        return load_bmp(path);
+    }
+    if (magic[0] == 'P' && (magic[1] == '3' || magic[1] == '6')) {
+        return load_ppm(path);
+    }
+    return Status::invalid_argument("Unsupported image format (expected PPM P3/P6 or uncompressed 24/32-bit BMP): " + path);
+}
+
 RgbImage RgbImage::resize_bilinear(uint32_t dst_w, uint32_t dst_h) const {
     if (width == dst_w && height == dst_h) return *this;
     RgbImage out;

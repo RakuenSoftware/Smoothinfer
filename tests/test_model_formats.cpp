@@ -17,6 +17,7 @@
 #endif
 
 #include "arch/transformer.h"
+#include "runtime/vision.h"
 #include "hal/registry.h"
 #include "model/model_config.h"
 #include "model/safetensors.h"
@@ -5160,6 +5161,172 @@ int main() {
         }
 
         std::cout << "  [OK] Pass-4 audit (DeepSeek/Kimi sigmoid MoE + e_score_correction_bias, Gemma-3 scalar/SWA RoPE + gemma4 null-archive, Granite residual/biases CPU==Vulkan, multi-EOS grammar, chat presets) verified\n";
+    }
+
+    // =========================================================================
+    // 25. Pass-5 audit: Sampler repetition/frequency/presence penalties + Vision BMP/load_file
+    // =========================================================================
+    {
+        // 25a. Sampler::apply_penalties unit verification (pos/neg repetition, frequency scaling, presence flat, no-op default)
+        {
+            si::SamplerConfig def_cfg{};
+            SI_CHECK(!def_cfg.has_penalties());
+            si::Sampler def_samp(def_cfg);
+            std::vector<float> l0 = {4.0f, -2.0f, 1.0f, 0.5f};
+            const std::vector<int32_t> hist = {0, 1, 0, 99, -1};
+            def_samp.apply_penalties(l0, hist);
+            SI_CHECK(l0[0] == 4.0f && l0[1] == -2.0f && l0[2] == 1.0f && l0[3] == 0.5f);
+
+            si::SamplerConfig rep_cfg{.repetition_penalty = 2.0f};
+            SI_CHECK(rep_cfg.has_penalties());
+            std::vector<float> l_rep = {4.0f, -2.0f, 1.0f, std::numeric_limits<float>::quiet_NaN()};
+            si::Sampler(rep_cfg).apply_penalties(l_rep, hist);
+            SI_CHECK(std::fabs(l_rep[0] - 2.0f) < 1e-6f);   // positive divided by 2.0
+            SI_CHECK(std::fabs(l_rep[1] - (-4.0f)) < 1e-6f); // negative multiplied by 2.0
+            SI_CHECK(std::fabs(l_rep[2] - 1.0f) < 1e-6f);    // unseen untouched
+            SI_CHECK(std::isnan(l_rep[3]));
+
+            si::SamplerConfig fp_cfg{.frequency_penalty = 0.5f, .presence_penalty = 1.25f};
+            SI_CHECK(fp_cfg.has_penalties());
+            std::vector<float> l_fp = {5.0f, 5.0f, 5.0f};
+            const std::vector<int32_t> hist2 = {0, 0, 0, 1};
+            si::Sampler(fp_cfg).apply_penalties(l_fp, hist2);
+            SI_CHECK(std::fabs(l_fp[0] - (5.0f - 1.5f - 1.25f)) < 1e-6f);
+            SI_CHECK(std::fabs(l_fp[1] - (5.0f - 0.5f - 1.25f)) < 1e-6f);
+            SI_CHECK(std::fabs(l_fp[2] - 5.0f) < 1e-6f);
+        }
+
+        // 25b. End-to-end TransformerModel::generate() with presence_penalty suppresses repeating token
+        {
+            const fs::path pdir = tmp / "pass5_penalty_model";
+            fs::create_directories(pdir);
+            const uint32_t H = 16, FF = 32, V = 16;
+            write_text(pdir / "config.json",
+                       R"({"architectures":["LlamaForCausalLM"],"model_type":"llama","vocab_size":16,"hidden_size":16,"intermediate_size":32,"num_hidden_layers":1,"num_attention_heads":2,"num_key_value_heads":2,"head_dim":8,"rms_norm_eps":1e-5,"bos_token_id":1,"eos_token_id":2})");
+            auto make_f32 = [](std::size_t n, float val) {
+                std::vector<uint8_t> b(n * sizeof(float));
+                for (std::size_t i = 0; i < n; ++i) {
+                    const float v = val * (1.0f + 0.03f * static_cast<float>(static_cast<int>(i % 7) - 3));
+                    std::memcpy(b.data() + i * 4, &v, 4);
+                }
+                return b;
+            };
+            // Bias lm_head rows so non-EOS tokens 5, 6, 7 have strong distinct scores
+            std::vector<float> lm_w(static_cast<std::size_t>(V) * H, 0.0f);
+            for (uint32_t d = 0; d < H; ++d) {
+                lm_w[5 * H + d] = 1.0f;
+                lm_w[6 * H + d] = 0.8f;
+                lm_w[7 * H + d] = 0.6f;
+                lm_w[8 * H + d] = 0.4f;
+            }
+            std::vector<uint8_t> lm_b(lm_w.size() * sizeof(float));
+            std::memcpy(lm_b.data(), lm_w.data(), lm_b.size());
+            std::vector<float> emb_w(static_cast<std::size_t>(V) * H, 1.0f);
+            std::vector<uint8_t> emb_b(emb_w.size() * sizeof(float));
+            std::memcpy(emb_b.data(), emb_w.data(), emb_b.size());
+            write_safetensors_file(pdir / "model.safetensors", {
+                {"model.embed_tokens.weight", "F32", {V, H}, emb_b},
+                {"model.norm.weight", "F32", {H}, make_f32(H, 1.0f)},
+                {"lm_head.weight", "F32", {V, H}, lm_b},
+                {"model.layers.0.input_layernorm.weight", "F32", {H}, make_f32(H, 1.0f)},
+                {"model.layers.0.post_attention_layernorm.weight", "F32", {H}, make_f32(H, 1.0f)},
+                {"model.layers.0.self_attn.q_proj.weight", "F32", {H, H}, make_f32(H * H, 0.01f)},
+                {"model.layers.0.self_attn.k_proj.weight", "F32", {H, H}, make_f32(H * H, 0.01f)},
+                {"model.layers.0.self_attn.v_proj.weight", "F32", {H, H}, make_f32(H * H, 0.01f)},
+                {"model.layers.0.self_attn.o_proj.weight", "F32", {H, H}, make_f32(H * H, 0.01f)},
+                {"model.layers.0.mlp.gate_proj.weight", "F32", {FF, H}, make_f32(FF * H, 0.01f)},
+                {"model.layers.0.mlp.up_proj.weight", "F32", {FF, H}, make_f32(FF * H, 0.01f)},
+                {"model.layers.0.mlp.down_proj.weight", "F32", {H, FF}, make_f32(H * FF, 0.01f)},
+            });
+            si::Device* cpu_dev = reg.find_device("cpu:0");
+            SI_CHECK(cpu_dev != nullptr);
+            auto ar = si::load_model_archive(pdir.string());
+            SI_CHECK(ar.is_ok());
+            auto plan = si::PlacementPlanner::plan((*ar)->config, {cpu_dev});
+            SI_CHECK(plan.is_ok());
+            auto mdl = si::TransformerModel::load(**ar, *plan, 32);
+            SI_CHECK(mdl.is_ok());
+            const std::vector<int32_t> prompt = {1, 3};
+            auto g_plain = (*mdl)->generate(prompt, 3, si::SamplerConfig{.temperature = 0.0f});
+            SI_CHECK(g_plain.is_ok() && g_plain->size() == 3);
+            SI_CHECK((*g_plain)[0] == 5 && (*g_plain)[1] == 5 && (*g_plain)[2] == 5);
+
+            auto g_pen = (*mdl)->generate(prompt, 3, si::SamplerConfig{.temperature = 0.0f, .presence_penalty = 50.0f});
+            SI_CHECK(g_pen.is_ok() && g_pen->size() == 3);
+            SI_CHECK((*g_pen)[0] == 5 && (*g_pen)[1] == 6 && (*g_pen)[2] == 7);
+        }
+
+        // 25c. Vision RgbImage::load_bmp() (24-bit bottom-up padded + 32-bit top-down BITFIELDS) & load_file()
+        {
+            auto put_u16 = [](std::vector<uint8_t>& v, uint16_t x) {
+                v.push_back(static_cast<uint8_t>(x & 0xFF));
+                v.push_back(static_cast<uint8_t>((x >> 8) & 0xFF));
+            };
+            auto put_u32 = [](std::vector<uint8_t>& v, uint32_t x) {
+                for (int i = 0; i < 4; ++i) v.push_back(static_cast<uint8_t>((x >> (8 * i)) & 0xFF));
+            };
+
+            // 3x2 24-bit bottom-up BMP (row stride = 12 bytes: 9 bytes BGR + 3 padding bytes)
+            std::vector<uint8_t> bmp24;
+            bmp24.push_back('B'); bmp24.push_back('M');
+            const uint32_t fsz24 = 54 + 2 * 12;
+            put_u32(bmp24, fsz24); put_u32(bmp24, 0); put_u32(bmp24, 54);
+            put_u32(bmp24, 40); put_u32(bmp24, 3); put_u32(bmp24, 2);
+            put_u16(bmp24, 1); put_u16(bmp24, 24); put_u32(bmp24, 0);
+            put_u32(bmp24, 24); put_u32(bmp24, 2835); put_u32(bmp24, 2835); put_u32(bmp24, 0); put_u32(bmp24, 0);
+            // Bottom row (y=1): (10,20,30), (40,50,60), (70,80,90) in RGB -> stored as BGR + 3 pad bytes
+            const uint8_t row1[12] = {30, 20, 10, 60, 50, 40, 90, 80, 70, 0, 0, 0};
+            // Top row (y=0): (255,0,0), (0,255,0), (0,0,255) in RGB -> stored as BGR + 3 pad bytes
+            const uint8_t row0[12] = {0, 0, 255, 0, 255, 0, 255, 0, 0, 0, 0, 0};
+            bmp24.insert(bmp24.end(), row1, row1 + 12);
+            bmp24.insert(bmp24.end(), row0, row0 + 12);
+            const fs::path p24 = tmp / "test24.bmp";
+            { std::ofstream f(p24, std::ios::binary); f.write(reinterpret_cast<const char*>(bmp24.data()), bmp24.size()); }
+            auto im24 = si::RgbImage::load_file(p24.string());
+            SI_CHECK(im24.is_ok() && im24->width == 3 && im24->height == 2);
+            SI_CHECK(std::fabs(im24->rgb[0] - 1.0f) < 1e-5f && std::fabs(im24->rgb[1]) < 1e-5f && std::fabs(im24->rgb[2]) < 1e-5f);
+            SI_CHECK(std::fabs(im24->rgb[9] - 10.0f / 255.0f) < 1e-5f && std::fabs(im24->rgb[10] - 20.0f / 255.0f) < 1e-5f && std::fabs(im24->rgb[11] - 30.0f / 255.0f) < 1e-5f);
+
+            // 2x2 32-bit top-down (height = -2) BI_BITFIELDS RGBA BMP
+            std::vector<uint8_t> bmp32;
+            bmp32.push_back('B'); bmp32.push_back('M');
+            const uint32_t off32 = 14 + 52;
+            put_u32(bmp32, off32 + 2 * 2 * 4); put_u32(bmp32, 0); put_u32(bmp32, off32);
+            put_u32(bmp32, 52); put_u32(bmp32, 2); put_u32(bmp32, static_cast<uint32_t>(-2));
+            put_u16(bmp32, 1); put_u16(bmp32, 32); put_u32(bmp32, 3); // BI_BITFIELDS
+            put_u32(bmp32, 16); put_u32(bmp32, 2835); put_u32(bmp32, 2835); put_u32(bmp32, 0); put_u32(bmp32, 0);
+            put_u32(bmp32, 0x000000FFu); // R mask
+            put_u32(bmp32, 0x0000FF00u); // G mask
+            put_u32(bmp32, 0x00FF0000u); // B mask
+            // Pixels in RGBA byte order: (200,100,50,255), (10,20,30,255), (0,255,0,255), (0,0,255,255)
+            const uint8_t px32[16] = {200, 100, 50, 255, 10, 20, 30, 255, 0, 255, 0, 255, 0, 0, 255, 255};
+            bmp32.insert(bmp32.end(), px32, px32 + 16);
+            const fs::path p32 = tmp / "test32.bmp";
+            { std::ofstream f(p32, std::ios::binary); f.write(reinterpret_cast<const char*>(bmp32.data()), bmp32.size()); }
+            auto im32 = si::RgbImage::load_file(p32.string());
+            SI_CHECK(im32.is_ok() && im32->width == 2 && im32->height == 2);
+            SI_CHECK(std::fabs(im32->rgb[0] - 200.0f / 255.0f) < 1e-5f && std::fabs(im32->rgb[1] - 100.0f / 255.0f) < 1e-5f && std::fabs(im32->rgb[2] - 50.0f / 255.0f) < 1e-5f);
+            SI_CHECK(std::fabs(im32->rgb[11] - 1.0f) < 1e-5f);
+
+            // P6 PPM auto-detection via load_file + invalid format rejection
+            const fs::path pppm = tmp / "test.ppm";
+            {
+                std::ofstream f(pppm, std::ios::binary);
+                const char hdr[] = "P6\n2 1\n255\n";
+                const uint8_t dat[6] = {255, 128, 0, 0, 64, 255};
+                f.write(hdr, sizeof(hdr) - 1);
+                f.write(reinterpret_cast<const char*>(dat), 6);
+            }
+            auto imppm = si::RgbImage::load_file(pppm.string());
+            SI_CHECK(imppm.is_ok() && imppm->width == 2 && imppm->height == 1);
+            SI_CHECK(std::fabs(imppm->rgb[0] - 1.0f) < 1e-5f && std::fabs(imppm->rgb[5] - 1.0f) < 1e-5f);
+
+            const fs::path pbad = tmp / "bad.bin";
+            write_text(pbad, "NOT_AN_IMAGE");
+            SI_CHECK(!si::RgbImage::load_file(pbad.string()).is_ok());
+        }
+
+        std::cout << "  [OK] Pass-5 audit (Sampler penalties unit+e2e generate, Vision 24/32-bit BMP + BITFIELDS + load_file) verified\n";
     }
 
     fs::remove_all(tmp);

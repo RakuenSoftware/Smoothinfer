@@ -7944,15 +7944,16 @@ StatusOr<std::vector<int32_t>> TransformerModel::generate(
     if (prompt_tokens.empty()) {
         return Status::invalid_argument("generate() requires at least 1 prompt token");
     }
-    if (tp_full_active_ && has_mtp() && mtp_depth() > 0u &&
+    const bool use_penalties = sampler_cfg.has_penalties();
+    if (!use_penalties && tp_full_active_ && has_mtp() && mtp_depth() > 0u &&
         cvecs_.empty() && active_lora_ == nullptr) {
         return generate_mtp_tp2(prompt_tokens, max_new_tokens, sampler_cfg, on_token);
     }
 
-    if (dflash2_ && cvecs_.empty() && active_lora_ == nullptr && max_new_tokens > 1u) {
+    if (!use_penalties && dflash2_ && cvecs_.empty() && active_lora_ == nullptr && max_new_tokens > 1u) {
         return generate_dflash2(prompt_tokens, max_new_tokens, sampler_cfg, on_token);
     }
-    if (qwen4_mtp_.active && mtp_draft_k_ > 0u && sampler_cfg.temperature <= 0.0f &&
+    if (!use_penalties && qwen4_mtp_.active && mtp_draft_k_ > 0u && sampler_cfg.temperature <= 0.0f &&
         cvecs_.empty() && active_lora_ == nullptr && max_new_tokens > 1u) {
         return generate_qwen4_mtp(prompt_tokens, max_new_tokens, sampler_cfg, on_token);
     }
@@ -7960,7 +7961,7 @@ StatusOr<std::vector<int32_t>> TransformerModel::generate(
         const char* v = std::getenv("SI_DISABLE_SUFFIX_SPEC");
         return v && v[0] == '1';
     }();
-    if (!disable_suf_spec && !qwen4_mtp_.active && sampler_cfg.temperature <= 0.0f &&
+    if (!use_penalties && !disable_suf_spec && !qwen4_mtp_.active && sampler_cfg.temperature <= 0.0f &&
         cvecs_.empty() && active_lora_ == nullptr && max_new_tokens > 4u &&
         gpu_exp_cache_.active() && plan_.embed_device == plan_.lm_head_device &&
         plan_.embed_device && plan_.embed_device->info().kind != DeviceKind::Cpu) {
@@ -7978,13 +7979,20 @@ StatusOr<std::vector<int32_t>> TransformerModel::generate(
 
     std::vector<int32_t> generated;
     generated.reserve(max_new_tokens);
+    std::vector<int32_t> penalty_hist;
+    if (use_penalties) {
+        penalty_hist.reserve(prompt_tokens.size() + max_new_tokens);
+        penalty_hist.assign(prompt_tokens.begin(), prompt_tokens.end());
+        sampler.apply_penalties(*logits_or, penalty_hist);
+    }
     uint32_t pos = static_cast<uint32_t>(prompt_tokens.size());
 
     Timer t_decode;
     int32_t next_tok = sampler.sample(*logits_or);
-    const bool greedy_fast = (sampler_cfg.temperature <= 0.0f);
+    const bool greedy_fast = (sampler_cfg.temperature <= 0.0f) && !use_penalties;
     for (uint32_t step = 0; step < max_new_tokens; ++step) {
         generated.push_back(next_tok);
+        if (use_penalties) penalty_hist.push_back(next_tok);
         ++stats_.generated_tokens;
         if (on_token) on_token(next_tok);
         if (cfg_.is_eos_token(next_tok) || step + 1 == max_new_tokens) {
@@ -8009,6 +8017,7 @@ StatusOr<std::vector<int32_t>> TransformerModel::generate(
         int32_t one[1] = {next_tok};
         logits_or = forward(one, pos);
         if (!logits_or) return logits_or.status();
+        if (use_penalties) sampler.apply_penalties(*logits_or, penalty_hist);
         next_tok = sampler.sample(*logits_or);
         ++pos;
     }
