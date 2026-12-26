@@ -929,7 +929,60 @@ static bool test_cpu_nvfp4_simd_parity() {
             return false;
         }
     }
-    std::cout << "  [OK] CPU AVX2/AVX-VNNI NVFP4 + NVFP4_SPLIT + Q8_1_x4 parity (K=256/704/2816)\n";
+    // Also verify multi-token 4x4 AVX-VNNI/AVX2 NVFP4 & NVFP4_SPLIT Q8_1 dot kernels (M=1..4)
+    {
+        constexpr uint32_t K = 704u, M = 4u, nb32 = K >> 5u;
+        std::vector<float> A(M * K);
+        for (float& v : A) v = dist(rng);
+        std::vector<si::BlockQ8_1> Aq(M * nb32);
+        for (uint32_t m = 0; m < M; ++m) si::quantize_row_q8_1(A.data() + m * K, Aq.data() + m * nb32, K);
+        const si::BlockQ8_1* a_ptrs[4] = {Aq.data(), Aq.data() + nb32, Aq.data() + 2 * nb32, Aq.data() + 3 * nb32};
+
+        const std::size_t rb_nv = si::dtype_nbytes(si::DType::NVFP4, K);
+        const std::size_t rb_sp = si::dtype_nbytes(si::DType::NVFP4_SPLIT, K);
+        std::vector<uint8_t> W_nv(4u * rb_nv), W_sp(4u * rb_sp);
+        std::vector<std::vector<float>> deq_nv(4), deq_sp(4);
+        for (uint32_t r = 0; r < 4u; ++r) {
+            std::vector<float> wr(K);
+            for (float& v : wr) v = dist(rng);
+            si::quantize_row_nvfp4(wr.data(), W_nv.data() + r * rb_nv, K);
+            const auto* bn = reinterpret_cast<const si::BlockNVFP4*>(W_nv.data() + r * rb_nv);
+            uint8_t* sp_r = W_sp.data() + r * rb_sp;
+            uint8_t* sp_s = sp_r + (K >> 1u);
+            for (uint32_t b = 0; b < (K >> 6u); ++b) {
+                std::memcpy(sp_r + b * 32u, bn[b].qs, 32u);
+                for (uint32_t sb = 0; sb < 4u; ++sb) sp_s[b * 4u + sb] = bn[b].sc[sb];
+            }
+            deq_nv[r].resize(K); deq_sp[r].resize(K);
+            si::dequantize_row(si::DType::NVFP4, W_nv.data() + r * rb_nv, deq_nv[r].data(), K);
+            si::dequantize_row(si::DType::NVFP4_SPLIT, sp_r, deq_sp[r].data(), K);
+        }
+        float out_nv[4][4] = {}, out_sp[4][4] = {};
+        si::vec_dot_nvfp4_q8_1_4x4(a_ptrs, M, W_nv.data(), W_nv.data() + rb_nv,
+                                   W_nv.data() + 2 * rb_nv, W_nv.data() + 3 * rb_nv, K, out_nv);
+        si::vec_dot_nvfp4_split_q8_1_4x4(a_ptrs, M, W_sp.data(), W_sp.data() + rb_sp,
+                                         W_sp.data() + 2 * rb_sp, W_sp.data() + 3 * rb_sp, K, out_sp);
+        for (uint32_t m = 0; m < M; ++m) {
+            for (uint32_t r = 0; r < 4u; ++r) {
+                double ref_nv = 0.0, ref_sp = 0.0;
+                for (uint32_t c = 0; c < K; ++c) {
+                    ref_nv += static_cast<double>(A[m * K + c]) * deq_nv[r][c];
+                    ref_sp += static_cast<double>(A[m * K + c]) * deq_sp[r][c];
+                }
+                if (std::fabs(static_cast<float>(ref_nv) - out_nv[m][r]) > 0.03f * (1.0f + std::fabs(static_cast<float>(ref_nv)))) {
+                    std::cerr << "[FAIL] CPU NVFP4 4x4 mismatch m=" << m << " r=" << r
+                              << " ref=" << ref_nv << " got=" << out_nv[m][r] << "\n";
+                    return false;
+                }
+                if (std::fabs(static_cast<float>(ref_sp) - out_sp[m][r]) > 0.03f * (1.0f + std::fabs(static_cast<float>(ref_sp)))) {
+                    std::cerr << "[FAIL] CPU NVFP4_SPLIT 4x4 mismatch m=" << m << " r=" << r
+                              << " ref=" << ref_sp << " got=" << out_sp[m][r] << "\n";
+                    return false;
+                }
+            }
+        }
+    }
+    std::cout << "  [OK] CPU AVX2/AVX-VNNI NVFP4 + NVFP4_SPLIT + Q8_1_x4 + 4x4 parity (K=256/704/2816)\n";
     return true;
 }
 
@@ -1368,6 +1421,252 @@ static bool test_hip_pinned_bg_and_moe_accumulate(si::Device* hip) {
     return true;
 }
 
+static bool test_gemma4_31b_dense_offload_streaming(si::Device* cpu, si::Device* cuda) {
+    // Regression test for Gemma 4 31B CPU+RAM+GPU dense offload:
+    //   - CPU multi-token 4x4 AVX-VNNI/AVX2 NVFP4 & NVFP4_SPLIT op_gemm (M=16, N=64, K=256)
+    //   - Mixed cuda:0 (layer 0) + cpu:0 (layer 1) dense NVFP4 E2E prefill (M=48 -> pinned double-buffered
+    //     PCIe -> Blackwell FP4 TC streaming) + decode (M=1 -> CPU AVX-VNNI + transient scratch release)!
+    std::mt19937 rng(3131);
+    std::uniform_real_distribution<float> dist(-0.2f, 0.2f);
+    for (si::DType dt : {si::DType::NVFP4, si::DType::NVFP4_SPLIT}) {
+        constexpr uint32_t M = 16u, N = 64u, K = 256u;
+        std::vector<float> A(M * K), Wf(N * K), C_ref(M * N, 0.0f), C_got(M * N, 0.0f);
+        for (float& v : A) v = dist(rng);
+        for (float& v : Wf) v = dist(rng);
+        const std::size_t rb_nv = si::dtype_nbytes(si::DType::NVFP4, K);
+        const std::size_t rb = si::dtype_nbytes(dt, K);
+        std::vector<uint8_t> Wq(N * rb);
+        std::vector<float> Wdeq(N * K);
+        for (uint32_t r = 0; r < N; ++r) {
+            std::vector<uint8_t> tmp(rb_nv);
+            si::quantize_row_nvfp4(Wf.data() + r * K, tmp.data(), K);
+            if (dt == si::DType::NVFP4) {
+                std::memcpy(Wq.data() + r * rb, tmp.data(), rb);
+            } else {
+                const auto* bn = reinterpret_cast<const si::BlockNVFP4*>(tmp.data());
+                uint8_t* sp_r = Wq.data() + r * rb;
+                uint8_t* sp_s = sp_r + (K >> 1u);
+                for (uint32_t b = 0; b < (K >> 6u); ++b) {
+                    std::memcpy(sp_r + b * 32u, bn[b].qs, 32u);
+                    for (uint32_t sb = 0; sb < 4u; ++sb) sp_s[b * 4u + sb] = bn[b].sc[sb];
+                }
+            }
+            si::dequantize_row(dt, Wq.data() + r * rb, Wdeq.data() + r * K, K);
+        }
+        for (uint32_t m = 0; m < M; ++m)
+            for (uint32_t n = 0; n < N; ++n) {
+                double s = 0.0;
+                for (uint32_t k = 0; k < K; ++k) s += static_cast<double>(A[m * K + k]) * Wdeq[n * K + k];
+                C_ref[m * N + n] = static_cast<float>(s);
+            }
+        auto ba = *cpu->allocate(A.size() * sizeof(float));
+        auto bw = *cpu->allocate(Wq.size());
+        auto bc = *cpu->allocate(C_got.size() * sizeof(float));
+        if (!cpu->copy_to_device(*ba, 0, A.data(), A.size() * sizeof(float))) return false;
+        if (!cpu->copy_to_device(*bw, 0, Wq.data(), Wq.size())) return false;
+        si::Status st = cpu->op_gemm(cpu->default_stream(), *ba, *bw, *bc,
+                                     {.M = M, .N = N, .K = K, .trans_b = true, .b_dtype = dt});
+        if (!st || !cpu->synchronize()) return false;
+        if (!cpu->copy_from_device(C_got.data(), *bc, 0, C_got.size() * sizeof(float))) return false;
+        const float rl = rel_l2(C_ref, C_got);
+        if (rl > 0.02f) {
+            std::cerr << "[FAIL] CPU 4x4 op_gemm " << si::dtype_name(dt) << " M=16 rel_l2=" << rl << "\n";
+            return false;
+        }
+    }
+    if (!cuda) {
+        std::cout << "  [OK] CPU multi-token 4x4 NVFP4 & NVFP4_SPLIT op_gemm parity (cuda:0 skipped)\n";
+        return true;
+    }
+
+    const fs::path dir = fs::temp_directory_path() / "si_test_gemma4_31b_offload";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    fs::create_directories(dir, ec);
+
+    const uint32_t V = 64u, H = 256u, FF = 512u, n_heads = 2u, n_kv = 1u, hd = 256u;
+    {
+        std::ofstream cf(dir / "config.json");
+        cf << R"({
+  "model_type": "gemma4",
+  "quantization_config": {
+    "quant_method": "compressed-tensors",
+    "format": "nvfp4-pack-quantized"
+  },
+  "text_config": {
+    "model_type": "gemma4_text",
+    "vocab_size": 64,
+    "hidden_size": 256,
+    "intermediate_size": 512,
+    "num_hidden_layers": 2,
+    "num_attention_heads": 2,
+    "num_key_value_heads": 1,
+    "num_global_key_value_heads": 1,
+    "head_dim": 256,
+    "global_head_dim": 256,
+    "sliding_window": 128,
+    "attention_k_eq_v": true,
+    "rms_norm_eps": 1e-6,
+    "tie_word_embeddings": true,
+    "layer_types": ["sliding_attention", "full_attention"],
+    "rope_parameters": {
+      "sliding_attention": {"rope_theta": 10000.0, "partial_rotary_factor": 1.0},
+      "full_attention": {"rope_theta": 1000000.0, "partial_rotary_factor": 0.25, "rope_type": "proportional"}
+    }
+  }
+})";
+    }
+
+    std::vector<StTensorEntry> tensors;
+    auto rand_f32 = [&](std::size_t n) {
+        std::vector<float> v(n);
+        for (float& x : v) x = dist(rng);
+        return v;
+    };
+    auto add_f32 = [&](const std::string& name, std::vector<int64_t> shape, const std::vector<float>& vals) {
+        std::vector<uint8_t> b(vals.size() * sizeof(float));
+        std::memcpy(b.data(), vals.data(), b.size());
+        tensors.push_back({name, "F32", std::move(shape), std::move(b)});
+    };
+    auto add_nvfp4_ct = [&](const std::string& base, uint32_t N, uint32_t K, float gs) {
+        auto wf = rand_f32(static_cast<std::size_t>(N) * K);
+        std::vector<uint8_t> q, s;
+        encode_modelopt_nvfp4_raw(wf.data(), N, K, 1.0f / gs, q, s);
+        tensors.push_back({base + ".weight_packed", "U8", {static_cast<int64_t>(N), static_cast<int64_t>(K / 2u)}, std::move(q)});
+        tensors.push_back({base + ".weight_scale", "F8_E4M3", {static_cast<int64_t>(N), static_cast<int64_t>(K / 16u)}, std::move(s)});
+        add_f32(base + ".weight_global_scale", {1}, {gs});
+    };
+
+    add_f32("model.language_model.embed_tokens.weight", {static_cast<int64_t>(V), static_cast<int64_t>(H)}, rand_f32(V * H));
+    add_f32("model.language_model.norm.weight", {static_cast<int64_t>(H)}, std::vector<float>(H, 1.0f));
+    for (uint32_t l = 0; l < 2u; ++l) {
+        const std::string lp = "model.language_model.layers." + std::to_string(l) + ".";
+        add_f32(lp + "input_layernorm.weight", {static_cast<int64_t>(H)}, std::vector<float>(H, 1.0f));
+        add_f32(lp + "post_attention_layernorm.weight", {static_cast<int64_t>(H)}, std::vector<float>(H, 1.0f));
+        add_f32(lp + "pre_feedforward_layernorm.weight", {static_cast<int64_t>(H)}, std::vector<float>(H, 1.0f));
+        add_f32(lp + "post_feedforward_layernorm.weight", {static_cast<int64_t>(H)}, std::vector<float>(H, 1.0f));
+        add_f32(lp + "self_attn.q_norm.weight", {static_cast<int64_t>(hd)}, std::vector<float>(hd, 1.0f));
+        add_f32(lp + "self_attn.k_norm.weight", {static_cast<int64_t>(hd)}, std::vector<float>(hd, 1.0f));
+        add_nvfp4_ct(lp + "self_attn.q_proj", n_heads * hd, H, 16.0f);
+        add_nvfp4_ct(lp + "self_attn.k_proj", n_kv * hd, H, 16.0f);
+        if (l == 0u) add_nvfp4_ct(lp + "self_attn.v_proj", n_kv * hd, H, 16.0f);
+        add_nvfp4_ct(lp + "self_attn.o_proj", H, n_heads * hd, 16.0f);
+        add_nvfp4_ct(lp + "mlp.gate_proj", FF, H, 16.0f);
+        add_nvfp4_ct(lp + "mlp.up_proj", FF, H, 16.0f);
+        add_nvfp4_ct(lp + "mlp.down_proj", H, FF, 16.0f);
+    }
+    if (!write_safetensors_file(dir / "model.safetensors", tensors)) {
+        fs::remove_all(dir, ec);
+        return false;
+    }
+
+    auto ar_or = si::load_model_archive(dir.string());
+    if (!ar_or) {
+        std::cerr << "[FAIL] Gemma4 31B offload load_model_archive: " << ar_or.status().message() << "\n";
+        fs::remove_all(dir, ec);
+        return false;
+    }
+    const auto& cfg = (*ar_or)->config;
+    auto plan_gpu_or = si::PlacementPlanner::plan(cfg, {cuda});
+    if (!plan_gpu_or) { fs::remove_all(dir, ec); return false; }
+    si::PlacementPlan plan_hybrid = *plan_gpu_or;
+    plan_hybrid.layers[1].attn_device = cpu;
+    plan_hybrid.layers[1].ffn_device = cpu;
+
+    auto plan_cpu_or = si::PlacementPlanner::plan(cfg, {cpu});
+    auto m_cpu_or = si::TransformerModel::load(**ar_or, *plan_cpu_or, 128u, si::KVDType::F32);
+    auto m_gpu_or = si::TransformerModel::load(**ar_or, *plan_gpu_or, 128u, si::KVDType::F32);
+    auto m_hyb_or = si::TransformerModel::load(**ar_or, plan_hybrid, 128u, si::KVDType::F32);
+    if (!m_cpu_or || !m_gpu_or || !m_hyb_or) {
+        std::cerr << "[FAIL] Gemma4 31B offload TransformerModel::load failed\n";
+        fs::remove_all(dir, ec);
+        return false;
+    }
+
+    std::vector<int32_t> prompt(48);
+    for (uint32_t i = 0; i < 48u; ++i) prompt[i] = static_cast<int32_t>((i * 7u + 3u) % V);
+    const std::vector<int32_t> dec_tok = {19};
+
+    auto c_pre = (*m_cpu_or)->forward(prompt, 0u);
+    auto c_dec = (*m_cpu_or)->forward(dec_tok, 48u);
+    auto g_pre = (*m_gpu_or)->forward(prompt, 0u);
+    auto g_dec = (*m_gpu_or)->forward(dec_tok, 48u);
+    auto h_pre = (*m_hyb_or)->forward(prompt, 0u);
+    auto h_dec = (*m_hyb_or)->forward(dec_tok, 48u);
+    // Also verify standalone lossless BlockNVFP4 (uniform-d) & NVFP4_SPLIT cuBLASLt repack vs planar NVFP4 (<1e-5)!
+    {
+        constexpr uint32_t M = 48u, N = 256u, K = 256u;
+        const float gs = 16.0f, d_u = 1.0f / gs;
+        auto af = rand_f32(static_cast<std::size_t>(M) * K);
+        auto wf = rand_f32(static_cast<std::size_t>(N) * K);
+        std::vector<uint8_t> q_raw, s_raw;
+        encode_modelopt_nvfp4_raw(wf.data(), N, K, d_u, q_raw, s_raw);
+
+        const std::size_t rb_blk = si::dtype_nbytes(si::DType::NVFP4, K);
+        const std::size_t rb_sp  = si::dtype_nbytes(si::DType::NVFP4_SPLIT, K);
+        std::vector<uint8_t> w_blk(N * rb_blk), w_sp(N * rb_sp);
+        for (uint32_t r = 0; r < N; ++r) {
+            auto* bp = reinterpret_cast<si::BlockNVFP4*>(w_blk.data() + r * rb_blk);
+            for (uint32_t b = 0; b < (K >> 6u); ++b) {
+                bp[b].d = d_u;
+                std::memcpy(bp[b].sc, s_raw.data() + r * (K >> 4u) + b * 4u, 4u);
+                std::memcpy(bp[b].qs, q_raw.data() + r * (K >> 1u) + b * 32u, 32u);
+            }
+            uint8_t* sp = w_sp.data() + r * rb_sp;
+            std::memcpy(sp, q_raw.data() + r * (K >> 1u), K >> 1u);
+            std::memcpy(sp + (K >> 1u), s_raw.data() + r * (K >> 4u), K >> 4u);
+        }
+        auto ba = *cuda->allocate(af.size() * sizeof(float));
+        auto b_bl = *cuda->allocate(w_blk.size());
+        auto b_sp = *cuda->allocate(w_sp.size());
+        auto c_bl = *cuda->allocate(static_cast<std::size_t>(M) * N * sizeof(float));
+        auto c_sp = *cuda->allocate(static_cast<std::size_t>(M) * N * sizeof(float));
+        if (!cuda->copy_to_device(*ba, 0, af.data(), af.size() * sizeof(float))) return false;
+        if (!cuda->copy_to_device(*b_bl, 0, w_blk.data(), w_blk.size())) return false;
+        if (!cuda->copy_to_device(*b_sp, 0, w_sp.data(), w_sp.size())) return false;
+        auto& cs = cuda->default_stream();
+        if (!cuda->op_gemm(cs, *ba, *b_bl, *c_bl, {.M = M, .N = N, .K = K, .trans_b = true, .b_dtype = si::DType::NVFP4, .nvfp4_uniform_d = d_u})) return false;
+        if (!cuda->op_gemm(cs, *ba, *b_sp, *c_sp, {.M = M, .N = N, .K = K, .trans_b = true, .alpha = d_u, .b_dtype = si::DType::NVFP4_SPLIT})) return false;
+        if (!cuda->synchronize()) return false;
+        std::vector<float> h_bl(M * N), h_sp(M * N);
+        if (!cuda->copy_from_device(h_bl.data(), *c_bl, 0, h_bl.size() * sizeof(float))) return false;
+        if (!cuda->copy_from_device(h_sp.data(), *c_sp, 0, h_sp.size() * sizeof(float))) return false;
+        const float r_bs = rel_l2(h_bl, h_sp);
+        std::cout << "  [Lossless NVFP4 cuBLASLt Repack M=48] block_vs_split=" << r_bs << "\n";
+        if (r_bs > 1e-6f) {
+            std::cerr << "[FAIL] Lossless NVFP4 cuBLASLt block vs split mismatch!\n";
+            return false;
+        }
+    }
+    fs::remove_all(dir, ec);
+    if (!g_pre || !g_dec || !h_pre || !h_dec) {
+        std::cerr << "[FAIL] Gemma4 31B offload forward failed\n";
+        return false;
+    }
+    double norm_pre = 0.0, norm_dec = 0.0;
+    for (float v : *h_pre) norm_pre += static_cast<double>(v) * v;
+    for (float v : *h_dec) norm_dec += static_cast<double>(v) * v;
+    if (norm_pre < 1e-2 || norm_dec < 1e-2) {
+        std::cerr << "[FAIL] Gemma4 31B Hybrid Dense Offload produced degenerate zero logits!\n";
+        return false;
+    }
+    const float pre_rel = rel_l2(*g_pre, *h_pre);
+    const float dec_rel = rel_l2(*g_dec, *h_dec);
+    const auto arg_gp = static_cast<int>(std::max_element(g_pre->begin(), g_pre->end()) - g_pre->begin());
+    const auto arg_hp = static_cast<int>(std::max_element(h_pre->begin(), h_pre->end()) - h_pre->begin());
+    const auto arg_gd = static_cast<int>(std::max_element(g_dec->begin(), g_dec->end()) - g_dec->begin());
+    const auto arg_hd = static_cast<int>(std::max_element(h_dec->begin(), h_dec->end()) - h_dec->begin());
+    std::cout << "  [Gemma4 31B Hybrid Dense Offload M=48+1] cuda+cpu vs all-VRAM prefill_rel=" << pre_rel
+              << " (argmax " << arg_gp << "==" << arg_hp << ") decode_rel=" << dec_rel
+              << " (argmax " << arg_gd << "==" << arg_hd << ")\n";
+    if (pre_rel > 0.05f || dec_rel > 0.02f || arg_gp != arg_hp || arg_gd != arg_hd) {
+        std::cerr << "[FAIL] Gemma4 31B Hybrid Dense Offload parity exceeded threshold!\n";
+        return false;
+    }
+    std::cout << "  [OK] Gemma 4 31B dense CPU+RAM+GPU offload (4x4 AVX-VNNI + double-buffered PCIe FP4 TC prefill streaming)\n";
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -1398,6 +1697,7 @@ int main() {
     if (!test_gemma4_proportional_rope_parity(cpu, cuda, hip, vk)) return 1;
     if (!test_gemma4_nvfp4_moe_e2e(cpu, cuda, hip, vk)) return 1;
     if (!test_gemma4_e2b_shared_kv_ple_e2e(cpu, cuda, hip, vk)) return 1;
+    if (!test_gemma4_31b_dense_offload_streaming(cpu, cuda)) return 1;
 
     std::cout << "PASS test_nvfp4_gemma4_moe\n";
     return 0;

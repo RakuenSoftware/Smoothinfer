@@ -302,10 +302,150 @@ private:
 
 } // namespace
 
+static bool dtype_supports_dense_gpu_stream(DType dt) noexcept {
+    switch (dt) {
+        case DType::NVFP4:
+        case DType::NVFP4_SPLIT:
+        case DType::MXFP4:
+        case DType::Q8_0:
+        case DType::Q4_K:
+        case DType::Q5_K:
+        case DType::Q6_K:
+        case DType::F16:
+        case DType::BF16:
+            return true;
+        default:
+            return false;
+    }
+}
+
+static uint32_t dense_gpu_stream_min_m() noexcept {
+    static const uint32_t val = []() -> uint32_t {
+        if (const char* dis = std::getenv("SI_DISABLE_DENSE_GPU_STREAM"); dis && dis[0] == '1') {
+            return 0xFFFFFFFFu;
+        }
+        if (const char* v = std::getenv("SI_DENSE_GPU_STREAM_MIN_M")) {
+            const int n = std::atoi(v);
+            if (n >= 1) return static_cast<uint32_t>(n);
+        }
+        return 32u;
+    }();
+    return val;
+}
+
+float TransformerModel::query_dense_nvfp4_uniform_d(const WeightBuf& w) {
+    if (w.dtype != DType::NVFP4 || !w.buf || !w.buf->host_ptr()) return 0.0f;
+    const void* ptr = w.buf->host_ptr();
+    if (auto it = dense_nvfp4_uniform_d_.find(ptr); it != dense_nvfp4_uniform_d_.end()) return it->second;
+    const std::size_t nb = w.buf->size_bytes() / sizeof(BlockNVFP4);
+    float ud = 0.0f;
+    if (nb > 0u && w.buf->size_bytes() == nb * sizeof(BlockNVFP4)) {
+        const auto* blks = static_cast<const BlockNVFP4*>(ptr);
+        const float d0 = blks[0].d;
+        if (d0 > 0.0f && std::isfinite(d0)) {
+            bool all_eq = true;
+            for (std::size_t i = 1u; i < nb; ++i) {
+                if (blks[i].d != d0) { all_eq = false; break; }
+            }
+            if (all_eq) ud = d0;
+        }
+    }
+    dense_nvfp4_uniform_d_[ptr] = ud;
+    return ud;
+}
+
+bool TransformerModel::pin_dense_host_once(Device& gdev, void* ptr, std::size_t bytes) {
+    if (!ptr || bytes == 0u) return false;
+    if (pinned_dense_ptrs_.find(ptr) != pinned_dense_ptrs_.end()) return true;
+    if (gdev.register_host_memory(ptr, bytes)) {
+        pinned_dense_ptrs_.insert(ptr);
+        pinned_ram_regs_.emplace_back(&gdev, ptr);
+        return true;
+    }
+    return false;
+}
+
+void TransformerModel::release_dense_stream_scratch() noexcept {
+    dense_stream_stage_[0].reset();
+    dense_stream_stage_[1].reset();
+    dense_stream_a_.reset();
+    dense_stream_c_.reset();
+    dense_ffn_gate_.reset();
+    dense_ffn_up_.reset();
+    dense_ffn_act_.reset();
+}
+
 Status TransformerModel::run_linear(Device& gpu_dev, Device* npu_dev, uint32_t npu_thresh,
                                     const Buffer& a, const WeightBuf& w, Buffer& c,
                                     uint32_t M, uint32_t N, uint32_t K) {
     Status st;
+    // Pinned-RAM PCIe -> discrete GPU Tensor Core prefill streaming for CPU-offloaded dense layers (e.g. Gemma 4 31B!):
+    // Decode (M < 32) stays on CPU DDR5 AVX-VNNI (50.9 GB/s > 24 GB/s PCIe); prefill (M >= 32) streams to GPU Tensor Cores!
+    if (gpu_dev.info().kind == DeviceKind::Cpu && dense_prefill_gpu_ != nullptr &&
+        M >= dense_gpu_stream_min_m() && N >= 256u && (K & 63u) == 0u &&
+        dtype_supports_dense_gpu_stream(w.dtype) &&
+        w.buf && w.buf->host_ptr() && a.host_ptr() && c.host_ptr()) {
+        Device& gdev = *dense_prefill_gpu_;
+        Stream& gs = gdev.default_stream();
+        const std::size_t a_bytes = static_cast<std::size_t>(M) * K * sizeof(float);
+        const std::size_t c_bytes = static_cast<std::size_t>(M) * N * sizeof(float);
+        const std::size_t w_bytes = w.buf->size_bytes();
+        std::size_t need_new = 0u;
+        if (!dense_stream_a_ || dense_stream_a_->size_bytes() < a_bytes) need_new += a_bytes;
+        if (!dense_stream_c_ || dense_stream_c_->size_bytes() < c_bytes) need_new += c_bytes;
+        if (!dense_stream_stage_[0] || dense_stream_stage_[0]->size_bytes() < w_bytes) need_new += w_bytes;
+        const uint64_t free_vram = (need_new > 0u) ? gdev.query_free_mem_bytes() : (1ull << 40);
+        constexpr uint64_t kHeadroom = 192ull << 20;
+        if (free_vram >= need_new + kHeadroom) {
+            bool alloc_ok = true;
+            if (!dense_stream_a_ || dense_stream_a_->size_bytes() < a_bytes) {
+                dense_stream_a_.reset();
+                auto b_or = gdev.allocate(a_bytes, MemDomain::DeviceLocal);
+                if (b_or) dense_stream_a_ = std::move(*b_or); else alloc_ok = false;
+            }
+            if (alloc_ok && (!dense_stream_c_ || dense_stream_c_->size_bytes() < c_bytes)) {
+                dense_stream_c_.reset();
+                auto b_or = gdev.allocate(c_bytes, MemDomain::DeviceLocal);
+                if (b_or) dense_stream_c_ = std::move(*b_or); else alloc_ok = false;
+            }
+            if (alloc_ok && (!dense_stream_stage_[0] || dense_stream_stage_[0]->size_bytes() < w_bytes)) {
+                dense_stream_stage_[0].reset();
+                auto b_or = gdev.allocate(w_bytes, MemDomain::DeviceLocal);
+                if (b_or) dense_stream_stage_[0] = std::move(*b_or); else alloc_ok = false;
+            }
+            if (alloc_ok) {
+                const bool pinned = pin_dense_host_once(gdev, w.buf->host_ptr(), w_bytes);
+                if (!(st = gdev.copy_to_device_async(gs, *dense_stream_a_, 0u, a.host_ptr(), a_bytes))) return st;
+                if (!(st = gdev.copy_to_device_bg_async(*dense_stream_stage_[0], 0u, w.buf->host_ptr(), w_bytes, 0u, pinned))) return st;
+                if (!(st = gdev.wait_bg_copy_on_stream(gs, 0u))) return st;
+                const float ud = query_dense_nvfp4_uniform_d(w);
+                st = gdev.op_gemm(gs, *dense_stream_a_, *dense_stream_stage_[0], *dense_stream_c_,
+                                  {.M = M, .N = N, .K = K, .trans_b = true,
+                                   .alpha = w.tensor_scale, .b_dtype = w.dtype, .nvfp4_uniform_d = ud});
+                if (st) {
+                    if (!(st = gdev.copy_from_device(c.host_ptr(), *dense_stream_c_, 0u, c_bytes))) return st;
+                    // Run optional LoRA delta on host/gpu_dev if attached
+                    if (active_lora_ && !w.lora_target.empty()) {
+                        auto dp_or = active_lora_->get_for_device(gpu_dev, w.lora_target);
+                        if (!dp_or) return dp_or.status();
+                        if (const auto* dp = *dp_or; dp != nullptr && dp->rank > 0) {
+                            auto tmp_or = gpu_dev.allocate(static_cast<std::size_t>(M) * dp->rank * sizeof(float), MemDomain::DeviceLocal);
+                            if (!tmp_or) return tmp_or.status();
+                            Stream& s = gpu_dev.default_stream();
+                            st = gpu_dev.op_gemm(s, a, *dp->a_buf, **tmp_or,
+                                                 {.M = M, .N = dp->rank, .K = K, .trans_b = true, .b_dtype = DType::F32});
+                            if (!st) return st;
+                            st = gpu_dev.op_gemm(s, **tmp_or, *dp->b_buf, c,
+                                                 {.M = M, .N = N, .K = dp->rank, .trans_b = true,
+                                                  .alpha = dp->scale, .beta = 1.0f, .b_dtype = DType::F32});
+                            if (!st) return st;
+                        }
+                    }
+                    return Status::ok();
+                }
+            }
+        }
+    }
     const bool has_npu_w = (npu_dev != nullptr && w.npu_buf != nullptr);
     const bool has_co_cpu = (co_prefill_dev_ != nullptr && &gpu_dev != co_prefill_dev_);
     if (has_npu_w && !has_co_cpu && M >= npu_thresh && M < 128u) {
@@ -1798,6 +1938,34 @@ StatusOr<std::unique_ptr<TransformerModel>> TransformerModel::load(
     model->single_gpu_graph_eligible_ = single_ok;
     if (const char* pm = std::getenv("SI_PROFILE_MOE"); pm && pm[0] == '1') {
         model->profile_moe_ = true;
+    }
+
+    // Detect discrete GPU accelerator for PCIe-overlapped prefill streaming of CPU-offloaded dense layers (e.g. Gemma 4 31B).
+    {
+        bool has_cpu_dense = false;
+        Device* discrete_gpu = nullptr;
+        auto is_discrete_cuda = [](const Device* d) -> bool {
+            return d != nullptr && !d->info().unified_memory && d->info().id.rfind("cuda:", 0) == 0;
+        };
+        if (is_discrete_cuda(plan.embed_device)) {
+            discrete_gpu = plan.embed_device;
+        }
+        for (const auto& ly : model->layers_) {
+            if (!ly.is_moe_layer &&
+                ((ly.attn_dev && ly.attn_dev->info().kind == DeviceKind::Cpu) ||
+                 (ly.ffn_dev && ly.ffn_dev->info().kind == DeviceKind::Cpu))) {
+                has_cpu_dense = true;
+            }
+            if (!discrete_gpu) {
+                if (is_discrete_cuda(ly.attn_dev)) discrete_gpu = ly.attn_dev;
+                else if (is_discrete_cuda(ly.ffn_dev)) discrete_gpu = ly.ffn_dev;
+            }
+        }
+        if (has_cpu_dense && discrete_gpu) {
+            model->dense_prefill_gpu_ = discrete_gpu;
+            SI_LOG_INFO("Enabled pinned-RAM PCIe -> %s prefill streaming for CPU-offloaded dense layers (M >= %u)",
+                        discrete_gpu->info().id.c_str(), dense_gpu_stream_min_m());
+        }
     }
 
     // Load native Qwen4 blk.40 MTP speculative decoding head if present in the archive!
@@ -4557,6 +4725,10 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
         }
     }
 
+    if (seq_q == 1u && (dense_stream_stage_[0] || dense_stream_a_)) {
+        release_dense_stream_scratch();
+    }
+
     // 2. Transformer layers across heterogeneous pipeline stages, Hetero-TP shards & MoE expert pools.
     uint32_t streamed_ffn_cursor = 0u;
     if (!streamed_ffn_layers_.empty() && ffn_stream_dev_ && ffn_stream_stage_[0] && ffn_stream_stage_[1]) {
@@ -5832,6 +6004,96 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
                     if (!(st = fdev.wait_compute_event_on_bg(1u))) return st;
                     if (!(st = fdev.copy_to_device_bg_async(*ffn_stream_stage_[1], 0u, sfn.up_host.data(),
                                                             sfn.up_host.size(), 1u, sfn.pinned))) return st;
+                }
+            } else if (fdev.info().kind == DeviceKind::Cpu && dense_prefill_gpu_ != nullptr &&
+                       seq_q >= dense_gpu_stream_min_m() && !active_lora_ &&
+                       lw.ffn_gate.buf && lw.ffn_up.buf && lw.ffn_down.buf &&
+                       lw.ffn_gate.buf->host_ptr() && lw.ffn_up.buf->host_ptr() && lw.ffn_down.buf->host_ptr() &&
+                       ffn_norm_out->host_ptr() && down_buf->host_ptr() &&
+                       FF >= 256u && H >= 256u && (H & 63u) == 0u && (FF & 63u) == 0u &&
+                       dtype_supports_dense_gpu_stream(lw.ffn_gate.dtype) &&
+                       dtype_supports_dense_gpu_stream(lw.ffn_up.dtype) &&
+                       dtype_supports_dense_gpu_stream(lw.ffn_down.dtype)) {
+                // Double-buffered pinned-RAM PCIe -> GPU Tensor Core FFN streaming (0 intermediate gate/up/act PCIe copies!).
+                Device& gdev = *dense_prefill_gpu_;
+                Stream& gs = gdev.default_stream();
+                const std::size_t g_b = lw.ffn_gate.buf->size_bytes();
+                const std::size_t u_b = lw.ffn_up.buf->size_bytes();
+                const std::size_t d_b = lw.ffn_down.buf->size_bytes();
+                const std::size_t max_w_b = std::max({g_b, u_b, d_b});
+                std::size_t need_new = 0u;
+                if (!dense_stream_a_ || dense_stream_a_->size_bytes() < h_bytes) need_new += h_bytes;
+                if (!dense_stream_c_ || dense_stream_c_->size_bytes() < h_bytes) need_new += h_bytes;
+                if (!dense_ffn_gate_ || dense_ffn_gate_->size_bytes() < ff_bytes) need_new += ff_bytes;
+                if (!dense_ffn_up_   || dense_ffn_up_->size_bytes() < ff_bytes) need_new += ff_bytes;
+                if (!dense_ffn_act_  || dense_ffn_act_->size_bytes() < ff_bytes) need_new += ff_bytes;
+                if (!dense_stream_stage_[0] || dense_stream_stage_[0]->size_bytes() < max_w_b) need_new += max_w_b;
+                if (!dense_stream_stage_[1] || dense_stream_stage_[1]->size_bytes() < max_w_b) need_new += max_w_b;
+                const uint64_t free_vram = (need_new > 0u) ? gdev.query_free_mem_bytes() : (1ull << 40);
+                constexpr uint64_t kHeadroom = 192ull << 20;
+                bool gpu_ffn_done = false;
+                if (free_vram >= need_new + kHeadroom) {
+                    auto ensure_g = [&](BufferPtr& slot, std::size_t bytes) -> bool {
+                        if (slot && slot->size_bytes() >= bytes) return true;
+                        slot.reset();
+                        auto b_or = gdev.allocate(bytes, MemDomain::DeviceLocal);
+                        if (!b_or) return false;
+                        slot = std::move(*b_or);
+                        return true;
+                    };
+                    if (ensure_g(dense_stream_a_, h_bytes) && ensure_g(dense_stream_c_, h_bytes) &&
+                        ensure_g(dense_ffn_gate_, ff_bytes) && ensure_g(dense_ffn_up_, ff_bytes) &&
+                        ensure_g(dense_ffn_act_, ff_bytes) &&
+                        ensure_g(dense_stream_stage_[0], max_w_b) && ensure_g(dense_stream_stage_[1], max_w_b)) {
+                        const bool pg = pin_dense_host_once(gdev, lw.ffn_gate.buf->host_ptr(), g_b);
+                        const bool pu = pin_dense_host_once(gdev, lw.ffn_up.buf->host_ptr(), u_b);
+                        const bool pd = pin_dense_host_once(gdev, lw.ffn_down.buf->host_ptr(), d_b);
+                        if (!(st = gdev.copy_to_device_async(gs, *dense_stream_a_, 0u, ffn_norm_out->host_ptr(), h_bytes))) return st;
+                        if (!(st = gdev.copy_to_device_bg_async(*dense_stream_stage_[0], 0u, lw.ffn_gate.buf->host_ptr(), g_b, 0u, pg))) return st;
+                        if (!(st = gdev.copy_to_device_bg_async(*dense_stream_stage_[1], 0u, lw.ffn_up.buf->host_ptr(), u_b, 1u, pu))) return st;
+
+                        const float ud_g = query_dense_nvfp4_uniform_d(lw.ffn_gate);
+                        const float ud_u = query_dense_nvfp4_uniform_d(lw.ffn_up);
+                        const float ud_d = query_dense_nvfp4_uniform_d(lw.ffn_down);
+                        if (!(st = gdev.wait_bg_copy_on_stream(gs, 0u))) return st;
+                        if (!(st = gdev.op_gemm(gs, *dense_stream_a_, *dense_stream_stage_[0], *dense_ffn_gate_,
+                                                {.M = seq_q, .N = FF, .K = H, .trans_b = true,
+                                                 .alpha = lw.ffn_gate.tensor_scale, .b_dtype = lw.ffn_gate.dtype, .nvfp4_uniform_d = ud_g}))) return st;
+                        if (!(st = gdev.record_compute_event(gs, 0u))) return st;
+                        if (!(st = gdev.wait_compute_event_on_bg(0u))) return st;
+                        if (!(st = gdev.copy_to_device_bg_async(*dense_stream_stage_[0], 0u, lw.ffn_down.buf->host_ptr(), d_b, 0u, pd))) return st;
+
+                        if (!(st = gdev.wait_bg_copy_on_stream(gs, 1u))) return st;
+                        if (!(st = gdev.op_gemm(gs, *dense_stream_a_, *dense_stream_stage_[1], *dense_ffn_up_,
+                                                {.M = seq_q, .N = FF, .K = H, .trans_b = true,
+                                                 .alpha = lw.ffn_up.tensor_scale, .b_dtype = lw.ffn_up.dtype, .nvfp4_uniform_d = ud_u}))) return st;
+                        if (!(st = gdev.op_silu_mul(gs, *dense_ffn_gate_, *dense_ffn_up_, *dense_ffn_act_,
+                                                    {.count = seq_q * FF, .gelu = cfg_.use_gelu}))) return st;
+
+                        if (!(st = gdev.wait_bg_copy_on_stream(gs, 0u))) return st;
+                        if (!(st = gdev.op_gemm(gs, *dense_ffn_act_, *dense_stream_stage_[0], *dense_stream_c_,
+                                                {.M = seq_q, .N = H, .K = FF, .trans_b = true,
+                                                 .alpha = lw.ffn_down.tensor_scale, .b_dtype = lw.ffn_down.dtype, .nvfp4_uniform_d = ud_d}))) return st;
+                        if (!(st = gdev.copy_from_device(down_buf->host_ptr(), *dense_stream_c_, 0u, h_bytes))) return st;
+                        gpu_ffn_done = true;
+                    }
+                }
+                if (!gpu_ffn_done) {
+                    auto gate_buf_or = ensure_scratch(fdev, fsc.gate, ff_bytes);
+                    auto up_buf_or   = ensure_scratch(fdev, fsc.up, ff_bytes);
+                    auto act_buf_or  = ensure_scratch(fdev, fsc.act, ff_bytes);
+                    if (!gate_buf_or || !up_buf_or || !act_buf_or) return Status::out_of_memory("FFN scratch allocation failed");
+                    if (!(st = fdev.op_gemm(fs, *ffn_norm_out, *lw.ffn_gate.buf, **gate_buf_or,
+                                            {.M = seq_q, .N = FF, .K = H, .trans_b = true,
+                                             .alpha = lw.ffn_gate.tensor_scale, .b_dtype = lw.ffn_gate.dtype}))) return st;
+                    if (!(st = fdev.op_gemm(fs, *ffn_norm_out, *lw.ffn_up.buf, **up_buf_or,
+                                            {.M = seq_q, .N = FF, .K = H, .trans_b = true,
+                                             .alpha = lw.ffn_up.tensor_scale, .b_dtype = lw.ffn_up.dtype}))) return st;
+                    if (!(st = fdev.op_silu_mul(fs, **gate_buf_or, **up_buf_or, **act_buf_or,
+                                                {.count = seq_q * FF, .gelu = cfg_.use_gelu}))) return st;
+                    if (!(st = fdev.op_gemm(fs, **act_buf_or, *lw.ffn_down.buf, *down_buf,
+                                            {.M = seq_q, .N = H, .K = FF, .trans_b = true,
+                                             .alpha = lw.ffn_down.tensor_scale, .b_dtype = lw.ffn_down.dtype}))) return st;
                 }
             } else if (lw.ffn_gate.buf) {
                 const bool use_npu_ffn = lw.prefill_npu_dev && (seq_q >= lw.npu_prefill_thresh) &&

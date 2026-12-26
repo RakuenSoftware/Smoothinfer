@@ -6018,14 +6018,107 @@ k_copy_unpad_f32(const float* __restrict__ src, float* __restrict__ dst,
     dst[idx] = (beta != 0.0f) ? (v + beta * dst[idx]) : v;
 }
 
+// Exact lossless repack from row-major NVFP4_SPLIT ([N, K/2] nibs + [N, K/16] UE4M3) -> Blackwell swizzled NVFP4!
+__global__ void __launch_bounds__(256)
+k_repack_nvfp4_split_to_nvfp4(const uint8_t* __restrict__ src, uint8_t* __restrict__ dst_fp4,
+                              uint8_t* __restrict__ dst_sf, uint32_t N, uint32_t N_pad, uint32_t K) {
+    const uint32_t k_sf     = K >> 4u;
+    const uint32_t k_sf_pad = (k_sf + 3u) & ~3u;
+    const uint32_t r_pad    = (N_pad + 127u) & ~127u;
+    const std::size_t qbytes = K >> 1u;
+    const std::size_t rb     = qbytes + k_sf;
+    const std::size_t uid    = static_cast<std::size_t>(blockIdx.x) * 256u + threadIdx.x;
+    const std::size_t total  = static_cast<std::size_t>(r_pad) * k_sf;
+    if (uid >= total) return;
+    const uint32_t row = static_cast<uint32_t>(uid / k_sf);
+    const uint32_t blk = static_cast<uint32_t>(uid % k_sf);
+    if (row >= N) {
+        dst_sf[nvfp4_sf_swizzle_idx(row, blk, k_sf_pad)] = 0u;
+        if (row < N_pad) {
+            *reinterpret_cast<uint64_t*>(dst_fp4 + (static_cast<std::size_t>(row) * k_sf + blk) * 8u) = 0ull;
+        }
+        return;
+    }
+    const uint8_t* row_p = src + static_cast<std::size_t>(row) * rb;
+    *reinterpret_cast<uint64_t*>(dst_fp4 + (static_cast<std::size_t>(row) * k_sf + blk) * 8u) =
+        *reinterpret_cast<const uint64_t*>(row_p + static_cast<std::size_t>(blk) * 8u);
+    dst_sf[nvfp4_sf_swizzle_idx(row, blk, k_sf_pad)] = row_p[qbytes + blk];
+}
+
+// BlockNVFP4 (40 B / 64 elems, optional per-block f32 d) -> Blackwell swizzled NVFP4!
+__global__ void __launch_bounds__(256)
+k_dequant_block_nvfp4_to_nvfp4(const uint8_t* __restrict__ src, uint8_t* __restrict__ dst_fp4,
+                               uint8_t* __restrict__ dst_sf, uint32_t N, uint32_t N_pad, uint32_t K,
+                               uint32_t lossless_uniform) {
+    const uint32_t nb64     = K >> 6u;
+    const uint32_t k_sf     = K >> 4u;
+    const uint32_t k_sf_pad = (k_sf + 3u) & ~3u;
+    const uint32_t r_pad    = (N_pad + 127u) & ~127u;
+    const std::size_t rb    = static_cast<std::size_t>(nb64) * 40u;
+    const std::size_t uid   = static_cast<std::size_t>(blockIdx.x) * 256u + threadIdx.x;
+    const std::size_t total = static_cast<std::size_t>(r_pad) * nb64;
+    if (uid >= total) return;
+    const uint32_t row  = static_cast<uint32_t>(uid / nb64);
+    const uint32_t b64  = static_cast<uint32_t>(uid % nb64);
+    const uint32_t blk0 = b64 << 2u;
+    if (row >= N) {
+        #pragma unroll
+        for (uint32_t s = 0u; s < 4u; ++s) dst_sf[nvfp4_sf_swizzle_idx(row, blk0 + s, k_sf_pad)] = 0u;
+        if (row < N_pad) {
+            uint64_t* dp = reinterpret_cast<uint64_t*>(dst_fp4 + (static_cast<std::size_t>(row) * k_sf + blk0) * 8u);
+            dp[0] = 0ull; dp[1] = 0ull; dp[2] = 0ull; dp[3] = 0ull;
+        }
+        return;
+    }
+    const uint8_t* bp = src + static_cast<std::size_t>(row) * rb + static_cast<std::size_t>(b64) * 40u;
+    float d_blk = 1.0f;
+    memcpy(&d_blk, bp, sizeof(float));
+    const uint8_t* b_sc = bp + 4u;
+    const uint8_t* b_qs = bp + 8u;
+    const std::size_t fp4_off = (static_cast<std::size_t>(row) * k_sf + blk0) * 8u;
+    if (lossless_uniform || d_blk == 1.0f) {
+        const auto* sp64 = reinterpret_cast<const uint64_t*>(b_qs);
+        auto* dp64 = reinterpret_cast<uint64_t*>(dst_fp4 + fp4_off);
+        dp64[0] = sp64[0]; dp64[1] = sp64[1]; dp64[2] = sp64[2]; dp64[3] = sp64[3];
+        #pragma unroll
+        for (uint32_t s = 0u; s < 4u; ++s) dst_sf[nvfp4_sf_swizzle_idx(row, blk0 + s, k_sf_pad)] = b_sc[s];
+        return;
+    }
+    #pragma unroll
+    for (uint32_t s = 0u; s < 4u; ++s) {
+        const float sc = si_nvfp4_e4m3_pos_f32(b_sc[s]) * d_blk * 0.5f;
+        float wv[16];
+        #pragma unroll
+        for (uint32_t j = 0u; j < 8u; ++j) {
+            const uint8_t packed = b_qs[s * 8u + j];
+            wv[j * 2u + 0u] = si_nvfp4_e2m1_x2_f32(packed & 0x0Fu) * sc;
+            wv[j * 2u + 1u] = si_nvfp4_e2m1_x2_f32(packed >> 4u)   * sc;
+        }
+        nvfp4_quantize_16(wv, dst_fp4 + fp4_off + s * 8u, dst_sf, row, blk0 + s, k_sf_pad);
+    }
+}
+
 template <typename StreamT>
 inline bool launch_dequant_to_nvfp4(DType dt, StreamT stream, const uint8_t* src,
                                     uint8_t* dst_fp4, uint8_t* dst_sf,
-                                    uint32_t N, uint32_t N_pad, uint32_t K) {
+                                    uint32_t N, uint32_t N_pad, uint32_t K,
+                                    bool nvfp4_lossless_uniform = false) {
     if ((K & 63u) != 0u) return false;
+    const uint32_t r_pad = (N_pad + 127u) & ~127u;
+    if (dt == DType::NVFP4_SPLIT) {
+        const std::size_t total = static_cast<std::size_t>(r_pad) * (K >> 4u);
+        k_repack_nvfp4_split_to_nvfp4<<<static_cast<uint32_t>((total + 255u) / 256u), 256u, 0, stream>>>(
+            src, dst_fp4, dst_sf, N, N_pad, K);
+        return true;
+    }
+    if (dt == DType::NVFP4) {
+        const std::size_t total = static_cast<std::size_t>(r_pad) * (K >> 6u);
+        k_dequant_block_nvfp4_to_nvfp4<<<static_cast<uint32_t>((total + 255u) / 256u), 256u, 0, stream>>>(
+            src, dst_fp4, dst_sf, N, N_pad, K, nvfp4_lossless_uniform ? 1u : 0u);
+        return true;
+    }
     const int rad_ty = dtype_to_rad_ggml(dt);
     if (rad_ty < 0) return false;
-    const uint32_t r_pad = (N_pad + 127u) & ~127u;
     if (rad_ty == RAD_GG_Q8_0) {
         const std::size_t total = si::gpu::nvfp4_sf_bytes(N_pad, K);
         k_dequant_q8_0_to_nvfp4<<<static_cast<uint32_t>((total + 255u) / 256u), 256u, 0, stream>>>(

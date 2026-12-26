@@ -613,7 +613,7 @@ StatusOr<std::unique_ptr<DFlash2Drafter>> DFlash2Drafter::load(const std::string
     Status st = Status::ok();
     if (!(st = load_w({"fc.weight", "model.fc.weight"}, H, n_taps * H, false, use_nf2_fc, df->fc_))) return st;
     if (!(st = load_f32_w({"hidden_norm.weight", "model.hidden_norm.weight"}, 1u, H, df->hidden_norm_))) return st;
-    if (!(st = load_f32_w({"norm.weight", "model.norm.weight"}, 1u, H, df->final_norm_))) return st;
+    if (!(st = load_f32_w({"norm.weight", "model.norm.weight", "output_norm.weight"}, 1u, H, df->final_norm_))) return st;
     if (!(st = load_w({"candidate_selector.hidden_projection.weight",
                        "model.candidate_selector.hidden_projection.weight"},
                       cfg.selector_rank, H, false, false, df->sel_hidden_proj_))) return st;

@@ -594,11 +594,13 @@ k_logit_filter_stage2(const float* __restrict__ X, const float* __restrict__ Tmp
     }
 }
 
-// 1-block-per-row F32 GEMV for small-N decode (moe_router 256x2048, ssm_beta_alpha 64x2048):
-// 8 warps (256 threads) cooperate across K -> 2x faster F32 decode GEMV (0.327ms -> 0.165ms)!
-__global__ void __launch_bounds__(256)
+// High-MLP 1-block-per-row F32 GEMV for small-N decode (moe_router 256x2048, ssm_beta_alpha 64x2048):
+// NW=2 (64T, 8 float4s/thread) for N>=128, NW=4 (128T, 4 float4s/thread) for N<128 -> higher MLP & faster reduction!
+template <uint32_t NW>
+__global__ void __launch_bounds__(NW * 32u)
 k_gemv_f32_tb_1row(const float* __restrict__ A, const float* __restrict__ B, float* __restrict__ C,
                    uint32_t N, uint32_t K, float alpha, float beta) {
+    constexpr uint32_t NT = NW * 32u;
     const uint32_t tid  = threadIdx.x;
     const uint32_t warp = tid >> 5u;
     const uint32_t lane = tid & 31u;
@@ -608,19 +610,30 @@ k_gemv_f32_tb_1row(const float* __restrict__ A, const float* __restrict__ B, flo
     const float4* a4 = reinterpret_cast<const float4*>(A);
     const float4* b4 = reinterpret_cast<const float4*>(B + static_cast<std::size_t>(col) * K);
     const uint32_t k4 = K >> 2u;
-    float acc = 0.0f;
-    for (uint32_t i = tid; i < k4; i += 256u) {
-        const float4 va = a4[i];
-        const float4 vb = b4[i];
-        acc = fmaf(va.x, vb.x, fmaf(va.y, vb.y, fmaf(va.z, vb.z, fmaf(va.w, vb.w, acc))));
+    float acc0 = 0.0f, acc1 = 0.0f;
+    uint32_t i = tid;
+    for (; i + NT < k4; i += NT * 2u) {
+        const float4 vb0 = __ldg(b4 + i);
+        const float4 vb1 = __ldg(b4 + i + NT);
+        const float4 va0 = a4[i];
+        const float4 va1 = a4[i + NT];
+        acc0 = fmaf(va0.x, vb0.x, fmaf(va0.y, vb0.y, fmaf(va0.z, vb0.z, fmaf(va0.w, vb0.w, acc0))));
+        acc1 = fmaf(va1.x, vb1.x, fmaf(va1.y, vb1.y, fmaf(va1.z, vb1.z, fmaf(va1.w, vb1.w, acc1))));
     }
+    if (i < k4) {
+        const float4 vb0 = __ldg(b4 + i);
+        const float4 va0 = a4[i];
+        acc0 = fmaf(va0.x, vb0.x, fmaf(va0.y, vb0.y, fmaf(va0.z, vb0.z, fmaf(va0.w, vb0.w, acc0))));
+    }
+    float acc = acc0 + acc1;
     for (int off = 16; off > 0; off >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, off);
-    __shared__ float s_w[8];
+    __shared__ float s_w[NW];
     if (lane == 0u) s_w[warp] = acc;
     __syncthreads();
     if (tid == 0u) {
-        const float sum = ((s_w[0] + s_w[1]) + (s_w[2] + s_w[3])) +
-                          ((s_w[4] + s_w[5]) + (s_w[6] + s_w[7]));
+        float sum = s_w[0];
+        #pragma unroll
+        for (uint32_t w = 1u; w < NW; ++w) sum += s_w[w];
         float val = alpha * sum;
         if (beta != 0.0f) val += beta * C[col];
         C[col] = val;
@@ -628,11 +641,12 @@ k_gemv_f32_tb_1row(const float* __restrict__ A, const float* __restrict__ B, flo
 }
 
 
-// Multi-token (2 <= MB <= 12) 1-block-per-row F32 GEMV (8 warps/row = 4x more SMs on ssm_ba/moe_router, 1x B reads!)
-template <uint32_t MB>
-__global__ void __launch_bounds__(256)
+// Multi-token (2 <= MB <= 12) high-MLP 1-block-per-row F32 GEMV (2x unrolled float4 loads, 1x B reads!)
+template <uint32_t MB, uint32_t NW>
+__global__ void __launch_bounds__(NW * 32u)
 k_gemv_f32_tb_mb(const float* __restrict__ A, const float* __restrict__ B, float* __restrict__ C,
                  uint32_t N, uint32_t K, float alpha, float beta) {
+    constexpr uint32_t NT = NW * 32u;
     const uint32_t tid  = threadIdx.x;
     const uint32_t warp = tid >> 5u;
     const uint32_t lane = tid & 31u;
@@ -645,7 +659,20 @@ k_gemv_f32_tb_mb(const float* __restrict__ A, const float* __restrict__ B, float
     #pragma unroll
     for (uint32_t m = 0u; m < MB; ++m) acc[m] = 0.0f;
 
-    for (uint32_t i = tid; i < k4; i += 256u) {
+    uint32_t i = tid;
+    for (; i + NT < k4; i += NT * 2u) {
+        const float4 vb0 = __ldg(b4 + i);
+        const float4 vb1 = __ldg(b4 + i + NT);
+        #pragma unroll
+        for (uint32_t m = 0u; m < MB; ++m) {
+            const float4* am4 = reinterpret_cast<const float4*>(A + static_cast<std::size_t>(m) * K);
+            const float4 va0 = am4[i];
+            const float4 va1 = am4[i + NT];
+            float t = fmaf(va0.x, vb0.x, fmaf(va0.y, vb0.y, fmaf(va0.z, vb0.z, fmaf(va0.w, vb0.w, acc[m]))));
+            acc[m] = fmaf(va1.x, vb1.x, fmaf(va1.y, vb1.y, fmaf(va1.z, vb1.z, fmaf(va1.w, vb1.w, t))));
+        }
+    }
+    if (i < k4) {
         const float4 vb = __ldg(b4 + i);
         #pragma unroll
         for (uint32_t m = 0u; m < MB; ++m) {
@@ -653,7 +680,7 @@ k_gemv_f32_tb_mb(const float* __restrict__ A, const float* __restrict__ B, float
             acc[m] = fmaf(va.x, vb.x, fmaf(va.y, vb.y, fmaf(va.z, vb.z, fmaf(va.w, vb.w, acc[m]))));
         }
     }
-    __shared__ float s_w[MB][8];
+    __shared__ float s_w[MB][NW];
     #pragma unroll
     for (uint32_t m = 0u; m < MB; ++m) {
         float s = acc[m];
@@ -663,8 +690,9 @@ k_gemv_f32_tb_mb(const float* __restrict__ A, const float* __restrict__ B, float
     __syncthreads();
     if (tid < MB) {
         const uint32_t m = tid;
-        const float sum = ((s_w[m][0] + s_w[m][1]) + (s_w[m][2] + s_w[m][3])) +
-                          ((s_w[m][4] + s_w[m][5]) + (s_w[m][6] + s_w[m][7]));
+        float sum = s_w[m][0];
+        #pragma unroll
+        for (uint32_t w = 1u; w < NW; ++w) sum += s_w[m][w];
         const std::size_t idx = static_cast<std::size_t>(m) * N + col;
         float val = alpha * sum;
         if (beta != 0.0f) val += beta * C[idx];
@@ -1797,7 +1825,7 @@ public:
                 if (cb == CUBLAS_STATUS_SUCCESS) return Status::ok();
             }
             if (p.trans_b && p.M == 1u && p.N <= 512u && (p.K & 3u) == 0u) {
-                k_gemv_f32_tb_1row<<<p.N, 256u, 0, stream_->handle()>>>(
+                k_gemv_f32_tb_1row<8u><<<p.N, 256u, 0, stream_->handle()>>>(
                     static_cast<const float*>(a.native_handle()),
                     static_cast<const float*>(b.native_handle()),
                     static_cast<float*>(c.native_handle()),
@@ -1807,7 +1835,7 @@ public:
             if (p.trans_b && p.M >= 2u && p.M <= 12u && (p.K & 3u) == 0u) {
                 const uint32_t gx = p.N;
                 auto launch_f32_mb = [&]<uint32_t MB>() {
-                    k_gemv_f32_tb_mb<MB><<<gx, 256u, 0, stream_->handle()>>>(
+                    k_gemv_f32_tb_mb<MB, 8u><<<gx, 256u, 0, stream_->handle()>>>(
                         static_cast<const float*>(a.native_handle()),
                         static_cast<const float*>(b.native_handle()),
                         static_cast<float*>(c.native_handle()),
@@ -2035,7 +2063,8 @@ public:
             return v && v[0] == '1';
         }();
         if (!disable_nvfp4_gemm && cublaslt_ && has_fp4_tc_ && p.trans_b && !capturing_graph_ &&
-            p.M >= 64u && p.N >= 256u && (p.K & 63u) == 0u) {
+            (p.M >= 64u || (p.M >= 32u && (p.b_dtype == DType::NVFP4 || p.b_dtype == DType::NVFP4_SPLIT))) &&
+            p.N >= 256u && (p.K & 63u) == 0u) {
             const uint32_t M_pad = (p.M + 15u) & ~15u;
             const uint32_t N_pad = (p.N + 15u) & ~15u;
             const bool can_write_direct = (N_pad == p.N) && (p.beta == 0.0f) &&
@@ -2079,7 +2108,7 @@ public:
                     p.b_dtype, stream_->handle(),
                     static_cast<const uint8_t*>(b.native_handle()),
                     static_cast<uint8_t*>(nvfp4_b_->native_handle()),
-                    static_cast<uint8_t*>(nvfp4_b_sf_->native_handle()), p.N, N_pad, p.K)) {
+                    static_cast<uint8_t*>(nvfp4_b_sf_->native_handle()), p.N, N_pad, p.K, p.nvfp4_uniform_d > 0.0f)) {
                 const std::size_t a_blks = si::gpu::nvfp4_sf_bytes(M_pad, p.K);
                 si::gpu::k_f32_to_nvfp4_swizzled<<<static_cast<uint32_t>((a_blks + 255u) / 256u), 256u, 0, stream_->handle()>>>(
                     static_cast<const float*>(a.native_handle()),
@@ -2106,7 +2135,8 @@ public:
                         (void)cublasLtMatmulDescSetAttribute(plan.desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &b_sc_ptr, sizeof(b_sc_ptr));
                         plan.b_sf_ptr = b_sc_ptr;
                     }
-                    const float alpha_v = p.alpha;
+                    const float alpha_v = (p.b_dtype == DType::NVFP4 && p.nvfp4_uniform_d > 0.0f)
+                                              ? (p.alpha * p.nvfp4_uniform_d) : p.alpha;
                     const float beta_v  = need_pad ? 0.0f : p.beta;
                     void* c_dst = need_pad ? nvfp4_c_pad_->native_handle() : c.native_handle();
                     if (cublasLtMatmul(cublaslt_, plan.desc, &alpha_v,
@@ -5389,13 +5419,24 @@ public:
         const auto* sc = reinterpret_cast<const half*>(qs_u8 + sc_offset);
         auto* c_base = static_cast<float*>(c.native_handle());
         if (has_tensor_cores_ && M >= 2u) {
-            const uint32_t grd_tc = (N + 31u) / 32u;
+            const uint32_t n_blks = (N + 63u) / 64u;
+            const uint32_t n_ktiles = (K + 127u) >> 7u;
+            uint32_t sk = 1u;
+            if (n_blks < 84u && n_ktiles >= 32u) {
+                sk = std::min<uint32_t>(4u, std::max<uint32_t>(1u, (252u + n_blks - 1u) / n_blks));
+            }
             uint32_t m0 = 0u;
             while (m0 < M) {
                 const uint32_t chunk = std::min<uint32_t>(16u, M - m0);
-                si::gpu::k_gemm_nf2g32_tc_m16<<<grd_tc, 128u, 0, stream_->handle()>>>(
-                    a_base + static_cast<std::size_t>(m0) * K, qs, sc,
-                    c_base + static_cast<std::size_t>(m0) * N, chunk, N, K, alpha);
+                float* c_dst = c_base + static_cast<std::size_t>(m0) * N;
+                if (sk > 1u) {
+                    cudaMemsetAsync(c_dst, 0, static_cast<std::size_t>(chunk) * N * sizeof(float), stream_->handle());
+                    si::gpu::k_gemm_nf2g32_tc_m16<true><<<dim3(n_blks, sk), 256u, 0, stream_->handle()>>>(
+                        a_base + static_cast<std::size_t>(m0) * K, qs, sc, c_dst, chunk, N, K, alpha);
+                } else {
+                    si::gpu::k_gemm_nf2g32_tc_m16<false><<<n_blks, 256u, 0, stream_->handle()>>>(
+                        a_base + static_cast<std::size_t>(m0) * K, qs, sc, c_dst, chunk, N, K, alpha);
+                }
                 Status st = check_launch();
                 if (!st) return st;
                 m0 += chunk;

@@ -1063,7 +1063,8 @@ __device__ __forceinline__ uint32_t nf2_decode_pair_h2(uint32_t nib, __half2 sc_
 // 7b. Coalesced 32-row/block (128-thread, 4 warps/block) Tensor Core (mma.m16n8k16) W2A16 GEMM
 //     with 4-group asynchronous weight prefetching issued BEFORE __syncthreads() to overlap GDDR7
 //     latency with s_A loading (4x memory-level parallelism, 208-624 blocks saturating all 84 SMs!).
-__global__ void __launch_bounds__(128, 4)
+template <bool SPLIT_K = false>
+__global__ void __launch_bounds__(256, 3)
 k_gemm_nf2g32_tc_m16(const float* __restrict__ A,
                      const uint2* __restrict__ Qs,
                      const half* __restrict__ Sc,
@@ -1074,61 +1075,67 @@ k_gemm_nf2g32_tc_m16(const float* __restrict__ A,
                      float alpha) {
 #if !defined(__HIP_PLATFORM_AMD__) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
     const uint32_t tid   = threadIdx.x;
-    const uint32_t warp  = tid >> 5u;    // 0..3
+    const uint32_t warp  = tid >> 5u;    // 0..7 -> 64 output rows per block (2x less L2 A traffic!)
     const uint32_t lane  = tid & 31u;
     const uint32_t grp   = lane >> 2u;   // 0..7
     const uint32_t t_in  = lane & 3u;    // 0..3
     const uint32_t sh    = t_in << 2u;   // 0, 4, 8, 12
 
-    const uint32_t tile  = blockIdx.x * 4u + warp;
+    const uint32_t tile  = blockIdx.x * 8u + warp;
     const uint32_t n0    = tile * 8u;
     const uint32_t n_tiles_tot = (N + 7u) >> 3u;
     const bool t_ok      = (tile < n_tiles_tot);
     const uint32_t ng32  = K >> 5u;
     const std::size_t tb = static_cast<std::size_t>(t_ok ? tile : 0u) * ng32;
 
+    const uint32_t n_ktiles = (K + 127u) >> 7u;
+    const uint32_t k_begin = SPLIT_K ? (((blockIdx.y * n_ktiles) / gridDim.y) << 7u) : 0u;
+    const uint32_t k_end_raw = SPLIT_K ? ((((blockIdx.y + 1u) * n_ktiles) / gridDim.y) << 7u) : K;
+    const uint32_t k_end = (k_end_raw < K) ? k_end_raw : K;
+    if (k_begin >= k_end) return;
+
     __shared__ __align__(16) half s_A[2][16][136];
 
     float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
 
-    const uint32_t m_ld = tid >> 3u;        // 0..15
-    const uint32_t c_ld = (tid & 7u) * 16u; // 0, 16, ..., 112
+    // 256 threads load 16x128 FP32 -> FP16 in 2 float4s/thread (2x faster s_A load!)
+    const uint32_t m_ld = tid >> 4u;        // 0..15
+    const uint32_t c_ld = (tid & 15u) * 8u; // 0, 8, ..., 120
     const uint32_t a_ld_row = lane & 15u;
     const uint32_t a_ld_col = (lane >> 4u) << 3u;
 
     auto load_a_tile = [&](uint32_t buf, uint32_t k_t) {
-        const uint32_t k_rem = K - k_t;
+        const uint32_t k_rem = k_end - k_t;
         if (m_ld < M && c_ld < k_rem) {
             const float* ap = A + static_cast<std::size_t>(m_ld) * K + k_t + c_ld;
-            const uint32_t avail = (k_rem - c_ld >= 16u) ? 16u : (k_rem - c_ld);
-            if (avail == 16u) {
+            const uint32_t avail = (k_rem - c_ld >= 8u) ? 8u : (k_rem - c_ld);
+            if (avail == 8u) {
                 const float4* a4 = reinterpret_cast<const float4*>(ap);
                 __half2* dst_h2 = reinterpret_cast<__half2*>(&s_A[buf][m_ld][c_ld]);
-#pragma unroll
-                for (uint32_t i = 0u; i < 4u; ++i) {
-                    const float4 v = a4[i];
-                    dst_h2[i * 2u + 0u] = __floats2half2_rn(v.x, v.y);
-                    dst_h2[i * 2u + 1u] = __floats2half2_rn(v.z, v.w);
-                }
+                const float4 v0 = a4[0];
+                const float4 v1 = a4[1];
+                dst_h2[0] = __floats2half2_rn(v0.x, v0.y);
+                dst_h2[1] = __floats2half2_rn(v0.z, v0.w);
+                dst_h2[2] = __floats2half2_rn(v1.x, v1.y);
+                dst_h2[3] = __floats2half2_rn(v1.z, v1.w);
             } else {
-                for (uint32_t i = 0u; i < 16u; ++i) {
+                for (uint32_t i = 0u; i < 8u; ++i) {
                     s_A[buf][m_ld][c_ld + i] = (i < avail) ? __float2half(ap[i]) : __float2half(0.0f);
                 }
             }
         } else {
             const __half2 z2 = __floats2half2_rn(0.0f, 0.0f);
             __half2* dst_h2 = reinterpret_cast<__half2*>(&s_A[buf][m_ld][c_ld]);
-#pragma unroll
-            for (uint32_t i = 0u; i < 8u; ++i) dst_h2[i] = z2;
+            dst_h2[0] = z2; dst_h2[1] = z2; dst_h2[2] = z2; dst_h2[3] = z2;
         }
     };
 
-    if (K > 0u) load_a_tile(0u, 0u);
+    load_a_tile(0u, k_begin);
     __syncthreads();
     uint32_t buf = 0u;
 
-    for (uint32_t k_tile = 0u; k_tile < K; k_tile += 128u) {
-        const uint32_t k_rem = K - k_tile;
+    for (uint32_t k_tile = k_begin; k_tile < k_end; k_tile += 128u) {
+        const uint32_t k_rem = k_end - k_tile;
         const uint32_t ng_tile = (k_rem >= 128u) ? 4u : (k_rem >> 5u);
         const uint32_t g0 = k_tile >> 5u;
 
@@ -1147,8 +1154,7 @@ k_gemm_nf2g32_tc_m16(const float* __restrict__ A,
             }
         }
 
-        // Overlap next s_A tile load into alternate buffer while current weights fly in!
-        if (k_tile + 128u < K) load_a_tile(buf ^ 1u, k_tile + 128u);
+        if (k_tile + 128u < k_end) load_a_tile(buf ^ 1u, k_tile + 128u);
 
 #pragma unroll
         for (uint32_t gt = 0u; gt < 4u; ++gt) {
@@ -1175,13 +1181,24 @@ k_gemm_nf2g32_tc_m16(const float* __restrict__ A,
 
     const uint32_t c0 = n0 + t_in * 2u;
     const uint32_t c1 = c0 + 1u;
-    if (grp < M) {
-        if (c0 < N) C[static_cast<std::size_t>(grp) * N + c0] = d0 * alpha;
-        if (c1 < N) C[static_cast<std::size_t>(grp) * N + c1] = d1 * alpha;
-    }
-    if (grp + 8u < M) {
-        if (c0 < N) C[static_cast<std::size_t>(grp + 8u) * N + c0] = d2 * alpha;
-        if (c1 < N) C[static_cast<std::size_t>(grp + 8u) * N + c1] = d3 * alpha;
+    if constexpr (SPLIT_K) {
+        if (grp < M) {
+            if (c0 < N) atomicAdd(&C[static_cast<std::size_t>(grp) * N + c0], d0 * alpha);
+            if (c1 < N) atomicAdd(&C[static_cast<std::size_t>(grp) * N + c1], d1 * alpha);
+        }
+        if (grp + 8u < M) {
+            if (c0 < N) atomicAdd(&C[static_cast<std::size_t>(grp + 8u) * N + c0], d2 * alpha);
+            if (c1 < N) atomicAdd(&C[static_cast<std::size_t>(grp + 8u) * N + c1], d3 * alpha);
+        }
+    } else {
+        if (grp < M) {
+            if (c0 < N) C[static_cast<std::size_t>(grp) * N + c0] = d0 * alpha;
+            if (c1 < N) C[static_cast<std::size_t>(grp) * N + c1] = d1 * alpha;
+        }
+        if (grp + 8u < M) {
+            if (c0 < N) C[static_cast<std::size_t>(grp + 8u) * N + c0] = d2 * alpha;
+            if (c1 < N) C[static_cast<std::size_t>(grp + 8u) * N + c1] = d3 * alpha;
+        }
     }
 #endif
 }

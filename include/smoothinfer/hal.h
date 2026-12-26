@@ -135,6 +135,7 @@ struct GemmParams {
     uint32_t ldc = 0;             // Output C row stride in floats (0 => N) for zero-copy N-split
     uint32_t c_col_offset = 0;    // Output C column offset in floats for N-split slice
     uint32_t max_threads = 0;     // Optional CPU thread cap (0 => default) for APU wattage-aware co-execution
+    float nvfp4_uniform_d = 0.0f; // >0 => BlockNVFP4 uniform b.d lossless repack (applied inside cuBLASLt branch only)
 };
 
 // Out[t, d] = Table[token_ids[t], d] * scale

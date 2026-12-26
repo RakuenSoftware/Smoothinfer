@@ -11,6 +11,7 @@
 #include <span>
 #include <string>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 #include "comm/comm_group.h"
@@ -992,6 +993,19 @@ private:
     std::vector<uint32_t> streamed_ffn_layers_;
     BufferPtr ffn_stream_stage_[2];
     Device* ffn_stream_dev_ = nullptr;
+    // Double-buffered pinned-RAM PCIe -> GPU prefill streaming for CPU-offloaded dense layers (e.g. Gemma 4 31B!)
+    Device* dense_prefill_gpu_ = nullptr;
+    BufferPtr dense_stream_stage_[2];
+    BufferPtr dense_stream_a_;
+    BufferPtr dense_stream_c_;
+    BufferPtr dense_ffn_gate_;
+    BufferPtr dense_ffn_up_;
+    BufferPtr dense_ffn_act_;
+    std::unordered_set<const void*> pinned_dense_ptrs_;
+    std::unordered_map<const void*, float> dense_nvfp4_uniform_d_;
+    bool pin_dense_host_once(Device& gdev, void* ptr, std::size_t bytes);
+    float query_dense_nvfp4_uniform_d(const WeightBuf& w);
+    void release_dense_stream_scratch() noexcept;
     Status lookup_raw_embedding_host(int32_t tok, float* dst);
     StatusOr<std::vector<int32_t>> generate_dflash2(
         std::span<const int32_t> prompt_tokens,
