@@ -1599,8 +1599,9 @@ public:
         (void)host_up_exps; (void)host_down_exps; (void)host_gate_exps;
         (void)cputail_slot_dev; (void)cputail_dseq; (void)cputail_hits;
         if (p.M == 0u || p.H == 0u || p.FF == 0u || p.num_experts == 0u || p.top_k == 0u) return Status::ok();
-        if (!has_moe_nvfp4_ || p.non_gated || p.sigmoid_gating || shexp_gate != nullptr ||
-            expert_slot_map != nullptr || p.accumulate_out ||
+        if (!has_moe_nvfp4_ || p.non_gated || p.sigmoid_gating || p.weights_scale != 1.0f ||
+            (!p.post_topk_expert_scale && !p.preselected_topk && router_bias != nullptr) ||
+            shexp_gate != nullptr || expert_slot_map != nullptr || p.accumulate_out ||
             p.gate_dtype != DType::NVFP4 || p.up_dtype != DType::NVFP4 || p.down_dtype != DType::NVFP4 ||
             (p.H & 63u) != 0u || (p.FF & 63u) != 0u || p.num_experts > 512u || p.top_k > 16u) {
             return Status::unimplemented("vulkan op_moe_fused_ffn supports NVFP4 gated MoE (E<=512, K<=16)");

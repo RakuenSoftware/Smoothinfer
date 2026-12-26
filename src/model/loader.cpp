@@ -100,6 +100,8 @@ std::string canonicalize_tensor_name(const std::string& raw) {
             const std::string h_pre = "model.layers." + std::to_string(l) + ".";
             if (tail == "block_sparse_moe.gate.weight") return g_pre + "ffn_gate_inp.weight";
             if (tail == "block_sparse_moe.gate.bias")   return g_pre + "ffn_gate_inp.bias";
+            if (tail == "mlp.gate.bias")                return g_pre + "ffn_gate_inp.bias";
+            if (tail == "mlp.gate.e_score_correction_bias") return g_pre + "exp_probs_b.bias";
             if (tail == "mlp.experts.w13_weight")       return h_pre + "mlp.experts.gate_up_proj.weight";
             if (tail == "mlp.experts.w2_weight")        return h_pre + "mlp.experts.down_proj.weight";
             if (tail == "mlp.switch_mlp.gate_proj.weight") return g_pre + "ffn_gate_exps.weight";

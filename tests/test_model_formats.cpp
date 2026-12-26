@@ -22,6 +22,9 @@
 #include "model/safetensors.h"
 #include "model/tokenizer.h"
 #include "plan/planner.h"
+#include "model/chat_template.h"
+#include "model/gguf.h"
+#include "runtime/grammar.h"
 #include "runtime/scheduler.h"
 #include "server/api.h"
 #include "smoothinfer/quant.h"
@@ -4966,6 +4969,197 @@ int main() {
         }
 
         std::cout << "  [OK] Pass-3 audit (Tekken BPE, full GPT-2 ByteLevel, Sequence/special tokens, array chat_template, MXFP8 0xFF NaN, quant bitmask, scaled LoRA merge, multi-EOS generate) verified\n";
+    }
+
+    // ------------------------------------------------------------------
+    // 24. Pass-4 Audit: DeepSeek/Kimi sigmoid MoE + routed_scaling_factor + e_score_correction_bias,
+    //     Gemma-3 query_pre_attn_scalar & rope_local_base_freq + gemma4 null-archive JSON meta,
+    //     Granite residual_multiplier + o_proj.bias + mlp.gate.bias (CPU==Vulkan),
+    //     multi-EOS grammar sampling, and DeepSeek/Phi/Cohere/Granite chat presets
+    // ------------------------------------------------------------------
+    {
+        // 24a. Kimi-K2 / DeepSeek-V3 HF config + e_score_correction_bias canonicalization
+        const fs::path dsdir = tmp / "deepseek_v3_cfg_dir";
+        fs::create_directories(dsdir);
+        write_text(dsdir / "config.json", R"({
+            "model_type": "kimi_k2", "vocab_size": 16, "hidden_size": 32,
+            "intermediate_size": 64, "moe_intermediate_size": 32,
+            "num_hidden_layers": 1, "num_attention_heads": 2, "num_key_value_heads": 2,
+            "n_routed_experts": 4, "num_experts_per_tok": 2, "n_shared_experts": 2,
+            "scoring_func": "sigmoid", "routed_scaling_factor": 2.5,
+            "bos_token_id": [0], "eos_token_id": [1, 2]
+        })");
+        write_safetensors_file(dsdir / "model.safetensors", {
+            {"model.embed_tokens.weight", "F32", {16, 32}, std::vector<uint8_t>(16 * 32 * 4, 0)},
+            {"model.layers.0.mlp.gate.e_score_correction_bias", "F32", {4}, std::vector<uint8_t>(4 * 4, 0)},
+        });
+        auto ds_ar = si::load_model_archive(dsdir.string());
+        SI_CHECK(ds_ar.is_ok());
+        SI_CHECK((*ds_ar)->config.arch == "deepseek2");
+        SI_CHECK((*ds_ar)->config.expert_gating_sigmoid);
+        SI_CHECK(std::fabs((*ds_ar)->config.expert_weights_scale - 2.5f) < 1e-6f);
+        SI_CHECK((*ds_ar)->config.shared_expert_intermediate_size == 64u);
+        SI_CHECK((*ds_ar)->config.bos_token_id == 0);
+        SI_CHECK((*ds_ar)->find_tensor("blk.0.exp_probs_b.bias") != nullptr);
+
+        // 24b. Gemma-3 query_pre_attn_scalar + rope_local_base_freq & gemma4 null-archive JSON meta safety
+        const fs::path g3dir = tmp / "gemma3_cfg_dir";
+        fs::create_directories(g3dir);
+        write_text(g3dir / "config.json", R"({
+            "model_type": "gemma3_text", "vocab_size": 16, "hidden_size": 32,
+            "intermediate_size": 64, "num_hidden_layers": 6,
+            "num_attention_heads": 2, "num_key_value_heads": 2, "head_dim": 16,
+            "sliding_window": 1024, "sliding_window_pattern": 6,
+            "rope_theta": 1000000.0, "rope_local_base_freq": 10000.0,
+            "query_pre_attn_scalar": 168
+        })");
+        write_safetensors_file(g3dir / "model.safetensors", {
+            {"model.embed_tokens.weight", "F32", {16, 32}, std::vector<uint8_t>(16 * 32 * 4, 0)},
+        });
+        auto g3_ar = si::load_model_archive(g3dir.string());
+        SI_CHECK(g3_ar.is_ok());
+        SI_CHECK(std::fabs((*g3_ar)->config.attn_scale - (1.0f / std::sqrt(168.0f))) < 1e-6f);
+        SI_CHECK((*g3_ar)->config.layer_rope_theta.size() == 6u);
+        SI_CHECK(std::fabs((*g3_ar)->config.layer_rope_theta[0] - 10000.0f) < 1e-3f);
+        SI_CHECK(std::fabs((*g3_ar)->config.layer_rope_theta[5] - 1000000.0f) < 1e-1f);
+        {
+            auto g4_meta_j = si::parse_json(R"({
+                "general.architecture": "gemma4",
+                "gemma4.block_count": 2, "gemma4.embedding_length": 32,
+                "gemma4.feed_forward_length": 64, "gemma4.attention.head_count": 2,
+                "gemma4.attention.head_count_kv": 2, "gemma4.attention.key_length": 16,
+                "gemma4.attention.sliding_window": 512
+            })");
+            SI_CHECK(g4_meta_j.is_ok());
+            si::ModelConfig g4_cfg{};
+            si::TokenizerSpec g4_tok{};
+            si::populate_config_from_gguf_json(*g4_meta_j, g4_cfg, g4_tok);
+            SI_CHECK(g4_cfg.arch == "gemma4" && g4_cfg.num_layers == 2u);
+        }
+
+        // 24c. Granite residual_multiplier + o_proj.bias + MoE mlp.gate.bias (CPU == Vulkan parity)
+        {
+            si::DeviceRegistry reg;
+            SI_CHECK(reg.discover(si::EngineConfig{}).is_ok());
+            si::Device* cpu_dev = reg.find_device("cpu:0");
+            si::Device* vk_dev  = reg.find_device("vulkan:0");
+            SI_CHECK(cpu_dev != nullptr);
+
+            const uint32_t V = 16, H = 32, FF = 32, E = 2;
+            auto make_f32 = [](std::size_t n, float v) {
+                std::vector<uint8_t> b(n * 4);
+                for (std::size_t i = 0; i < n; ++i) {
+                    const float x = v + 0.02f * static_cast<float>(static_cast<int>(i % 5) - 2);
+                    std::memcpy(b.data() + i * 4, &x, 4);
+                }
+                return b;
+            };
+            std::vector<uint8_t> ones(H * 4), obias(H * 4), rbias(E * 4);
+            for (uint32_t i = 0; i < H; ++i) {
+                float o = 1.0f, bo = 0.35f;
+                std::memcpy(ones.data() + i * 4, &o, 4);
+                std::memcpy(obias.data() + i * 4, &bo, 4);
+            }
+            {
+                float rb0 = -5.0f, rb1 = 5.0f;
+                std::memcpy(rbias.data() + 0, &rb0, 4);
+                std::memcpy(rbias.data() + 4, &rb1, 4);
+            }
+            const fs::path grdir = tmp / "granite_bias_moe_dir";
+            fs::create_directories(grdir);
+            write_text(grdir / "config.json", R"({
+                "model_type": "granitemoe", "vocab_size": 16, "hidden_size": 32,
+                "intermediate_size": 32, "moe_intermediate_size": 32,
+                "num_hidden_layers": 1, "num_attention_heads": 2, "num_key_value_heads": 2,
+                "num_local_experts": 2, "num_experts_per_tok": 1,
+                "residual_multiplier": 0.25, "rms_norm_eps": 1e-5
+            })");
+            write_safetensors_file(grdir / "model.safetensors", {
+                {"model.embed_tokens.weight", "F32", {V, H}, make_f32(V * H, 0.2f)},
+                {"model.norm.weight", "F32", {H}, ones},
+                {"lm_head.weight", "F32", {V, H}, make_f32(V * H, 0.1f)},
+                {"model.layers.0.input_layernorm.weight", "F32", {H}, ones},
+                {"model.layers.0.post_attention_layernorm.weight", "F32", {H}, ones},
+                {"model.layers.0.self_attn.q_proj.weight", "F32", {H, H}, make_f32(H * H, 0.05f)},
+                {"model.layers.0.self_attn.k_proj.weight", "F32", {H, H}, make_f32(H * H, 0.05f)},
+                {"model.layers.0.self_attn.v_proj.weight", "F32", {H, H}, make_f32(H * H, 0.05f)},
+                {"model.layers.0.self_attn.o_proj.weight", "F32", {H, H}, make_f32(H * H, 0.05f)},
+                {"model.layers.0.self_attn.o_proj.bias",   "F32", {H}, obias},
+                {"model.layers.0.mlp.gate.weight", "F32", {E, H}, make_f32(E * H, 0.01f)},
+                {"model.layers.0.mlp.gate.bias",   "F32", {E}, rbias},
+                {"model.layers.0.mlp.experts.0.gate_proj.weight", "F32", {FF, H}, make_f32(FF * H, 0.05f)},
+                {"model.layers.0.mlp.experts.0.up_proj.weight",   "F32", {FF, H}, make_f32(FF * H, 0.05f)},
+                {"model.layers.0.mlp.experts.0.down_proj.weight", "F32", {H, FF}, make_f32(H * FF, 0.05f)},
+                {"model.layers.0.mlp.experts.1.gate_proj.weight", "F32", {FF, H}, make_f32(FF * H, -0.08f)},
+                {"model.layers.0.mlp.experts.1.up_proj.weight",   "F32", {FF, H}, make_f32(FF * H, 0.08f)},
+                {"model.layers.0.mlp.experts.1.down_proj.weight", "F32", {H, FF}, make_f32(H * FF, 0.08f)},
+            });
+            auto gr_ar = si::load_model_archive(grdir.string());
+            SI_CHECK(gr_ar.is_ok());
+            SI_CHECK((*gr_ar)->config.arch == "granite" && std::fabs((*gr_ar)->config.residual_multiplier - 0.25f) < 1e-6f);
+            SI_CHECK((*gr_ar)->find_tensor("blk.0.ffn_gate_inp.bias") != nullptr);
+
+            const std::vector<int32_t> ptoks = {1, 3};
+            auto p_cpu = si::PlacementPlanner::plan((*gr_ar)->config, {cpu_dev});
+            SI_CHECK(p_cpu.is_ok());
+            auto m_cpu = si::TransformerModel::load(**gr_ar, *p_cpu, 32);
+            SI_CHECK(m_cpu.is_ok());
+            auto l_cpu = (*m_cpu)->forward(ptoks, 0);
+            SI_CHECK(l_cpu.is_ok() && l_cpu->size() == V);
+            for (float v : *l_cpu) SI_CHECK(std::isfinite(v));
+            if (vk_dev) {
+                auto p_vk = si::PlacementPlanner::plan((*gr_ar)->config, {vk_dev});
+                SI_CHECK(p_vk.is_ok());
+                auto m_vk = si::TransformerModel::load(**gr_ar, *p_vk, 32);
+                SI_CHECK(m_vk.is_ok());
+                auto l_vk = (*m_vk)->forward(ptoks, 0);
+                SI_CHECK(l_vk.is_ok() && l_vk->size() == V);
+                double max_d = 0.0;
+                for (std::size_t i = 0; i < V; ++i) max_d = std::max(max_d, std::abs(static_cast<double>((*l_cpu)[i]) - (*l_vk)[i]));
+                SI_CHECK(max_d < 1e-3);
+            }
+        }
+
+        // 24d. Multi-EOS grammar-constrained sampling (primary EOS=2, secondary EOS=9 <|eot_id|>)
+        {
+            si::TokenizerSpec gspec{};
+            gspec.model_type = "bpe";
+            gspec.vocab = {"<unk>", "<s>", "</s>", "{", "}", "x", "y", "z", "w", "<|eot_id|>"};
+            gspec.bos_id = 1;
+            gspec.eos_id = 2;
+            si::Tokenizer gtok(gspec);
+            auto vidx = std::make_shared<si::VocabIndex>(gtok, static_cast<uint32_t>(gtok.vocab_size()));
+            auto gram = si::JsonSchemaGrammar::from_json_object(vidx);
+            const int32_t extra_eos[1] = {9};
+            SI_CHECK(!gram->accepts_token(2, 2, extra_eos));
+            SI_CHECK(!gram->accepts_token(9, 2, extra_eos));
+            gram->commit_token(3, 2, extra_eos); // "{"
+            gram->commit_token(4, 2, extra_eos); // "}"
+            SI_CHECK(gram->is_complete());
+            SI_CHECK(gram->accepts_token(2, 2, extra_eos));
+            SI_CHECK(gram->accepts_token(9, 2, extra_eos));
+            std::vector<float> logits(10, 0.0f);
+            logits[9] = 10.0f;
+            logits[2] = 5.0f;
+            si::Sampler samp(si::SamplerConfig{.temperature = 0.0f});
+            const int32_t picked = samp.sample(logits, gram.get(), 2, extra_eos);
+            SI_CHECK(picked == 9);
+        }
+
+        // 24e. Chat template presets (deepseek2, phi3, cohere, granite)
+        {
+            const std::vector<si::ChatMessage> msgs = {{"user", "hi"}};
+            auto r_ds = si::ChatTemplateRenderer::render("", "deepseek2", msgs, true, "", "");
+            SI_CHECK(r_ds.prompt.find("hi") != std::string::npos && !r_ds.stop_sequences.empty());
+            auto r_phi = si::ChatTemplateRenderer::render("", "phi3", msgs, true, "", "");
+            SI_CHECK(r_phi.prompt.find("<|user|>") != std::string::npos && r_phi.prompt.find("<|assistant|>") != std::string::npos);
+            auto r_coh = si::ChatTemplateRenderer::render("", "cohere", msgs, true, "", "");
+            SI_CHECK(r_coh.prompt.find("<|START_OF_TURN_TOKEN|>") != std::string::npos);
+            auto r_gr = si::ChatTemplateRenderer::render("", "granite", msgs, true, "", "");
+            SI_CHECK(r_gr.prompt.find("<|start_of_role|>user<|end_of_role|>") != std::string::npos);
+        }
+
+        std::cout << "  [OK] Pass-4 audit (DeepSeek/Kimi sigmoid MoE + e_score_correction_bias, Gemma-3 scalar/SWA RoPE + gemma4 null-archive, Granite residual/biases CPU==Vulkan, multi-EOS grammar, chat presets) verified\n";
     }
 
     fs::remove_all(tmp);

@@ -406,7 +406,7 @@ void ContinuousBatchScheduler::loop() {
             const int32_t next_tok = has_fast_tok
                                          ? fast_tok
                                          : (grammar
-                                                ? slot.sampler.sample(*logits_or, grammar, cfg.eos_token_id)
+                                                ? slot.sampler.sample(*logits_or, grammar, cfg.eos_token_id, cfg.eos_token_ids)
                                                 : slot.sampler.sample(*logits_or));
             if (slot.generated_ids.empty()) {
                 slot.ttft_ms = static_cast<double>(now_us() - slot.start_us) / 1000.0;
