@@ -479,6 +479,17 @@ StatusOr<std::unique_ptr<ModelArchive>> load_gguf(const std::string& path) {
         if (cfg.hidden_size > 0) cfg.embedding_scale = std::sqrt(static_cast<float>(cfg.hidden_size));
         if (p == "gemma2" && cfg.sliding_window > 0) cfg.sliding_window_pattern = 2;
         else if ((p == "gemma3" || p == "gemma4") && cfg.sliding_window > 0) cfg.sliding_window_pattern = 6;
+        if (p == "gemma4") {
+            cfg.rms_norm_add_one = false;
+            cfg.final_norm_add_one = false;
+            cfg.qk_norm_add_one = false;
+            cfg.has_v_norm = true;
+            cfg.attn_scale = 1.0f;
+            if (cfg.is_moe()) {
+                cfg.parallel_dense_and_moe = true;
+                cfg.gemma4_router = true;
+            }
+        }
     }
 
     const uint32_t key_len = get_u32(p + ".attention.key_length", 0);
@@ -489,6 +500,36 @@ StatusOr<std::unique_ptr<ModelArchive>> load_gguf(const std::string& path) {
     }
     if (cfg.qk_rope_head_dim > 0 && cfg.qk_rope_head_dim < cfg.head_dim && !cfg.is_mla()) {
         cfg.rope_dim = cfg.qk_rope_head_dim;
+    }
+    if (p == "gemma4" && cfg.num_layers > 0) {
+        const uint32_t hd_swa = get_u32(p + ".attention.key_length_swa", 0);
+        const uint32_t hd_full = (key_len > 0) ? key_len : cfg.head_dim;
+        const uint32_t kv_swa = get_u32(p + ".attention.head_count_kv_swa", cfg.num_kv_heads);
+        const uint32_t kv_full = get_u32(p + ".attention.head_count_kv", cfg.num_kv_heads);
+        const float theta_swa = get_f32(p + ".rope.freq_base_swa", 10000.0f);
+        const float theta_full = cfg.rope_theta;
+        const uint32_t rdim_swa = get_u32(p + ".rope.dimension_count_swa", hd_swa > 0 ? hd_swa : cfg.head_dim);
+        const uint32_t rdim_full = cfg.qk_rope_head_dim > 0 ? cfg.qk_rope_head_dim : hd_full;
+        if (auto it = meta.find(p + ".attention.k_eq_v"); it != meta.end()) {
+            cfg.attn_k_eq_v = it->second.as_bool(true);
+        } else if (hd_swa > 0 && hd_full > hd_swa) {
+            cfg.attn_k_eq_v = true;
+        }
+        if (hd_swa > 0 && hd_full != hd_swa) {
+            cfg.head_dim = hd_swa;
+            cfg.layer_head_dim.resize(cfg.num_layers);
+            cfg.layer_kv_heads.resize(cfg.num_layers);
+            cfg.layer_rope_theta.resize(cfg.num_layers);
+            cfg.layer_rope_dim.resize(cfg.num_layers);
+            for (uint32_t l = 0; l < cfg.num_layers; ++l) {
+                const bool full = cfg.is_full_attn_layer(l);
+                cfg.layer_head_dim[l] = full ? hd_full : hd_swa;
+                cfg.layer_kv_heads[l] = full ? kv_full : kv_swa;
+                cfg.layer_rope_theta[l] = full ? theta_full : theta_swa;
+                cfg.layer_rope_dim[l] = full ? rdim_full : rdim_swa;
+            }
+            cfg.num_kv_heads = std::max(kv_swa, kv_full);
+        }
     }
     if (cfg.is_mla()) {
         if (cfg.qk_rope_head_dim == 0) cfg.qk_rope_head_dim = cfg.head_dim / 2;

@@ -87,6 +87,7 @@ private:
         BufferPtr v_pool;
     };
     struct LayerKV {
+        uint32_t head_dim = 0;
         std::vector<ShardKV> shards;
     };
 
