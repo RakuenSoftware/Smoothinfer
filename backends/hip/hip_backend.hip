@@ -2083,6 +2083,7 @@ k_argmax_stage2(const float* __restrict__ InVal, const int32_t* __restrict__ InI
             if (s_v[w] > gv || (s_v[w] == gv && s_i[w] < gi)) { gv = s_v[w]; gi = s_i[w]; }
         }
         *OutIdx = gi;
+        __threadfence_system();
     }
 }
 
@@ -6103,7 +6104,8 @@ public:
         if (!st) return st;
 
         hipLaunchKernelGGL(k_argmax_stage2, dim3(1u), dim3(128u), 0, stream_->handle(),
-                           d_argmax_val_, d_argmax_idx_, d_argmax_out_, kCands);
+                           d_argmax_val_, d_argmax_idx_,
+                           d_argmax_host_idx_ ? d_argmax_host_idx_ : d_argmax_out_, kCands);
         return check_launch();
     }
 
@@ -6135,12 +6137,15 @@ public:
         Status st = check_launch();
         if (!st) return st;
         hipLaunchKernelGGL(k_argmax_stage2, dim3(1u), dim3(128u), 0, stream_->handle(),
-                           d_argmax_val_, d_argmax_idx_, d_argmax_out_, blocks);
+                           d_argmax_val_, d_argmax_idx_,
+                           d_argmax_host_idx_ ? d_argmax_host_idx_ : d_argmax_out_, blocks);
         st = check_launch();
         if (!st) return st;
-        hipError_t e = hipMemcpyAsync(h_argmax_pinned_, d_argmax_out_, sizeof(int32_t),
-                                      hipMemcpyDeviceToHost, stream_->handle());
-        if (e != hipSuccess) return Status::device_error(hip_err_str(e));
+        if (!d_argmax_host_idx_) {
+            hipError_t e = hipMemcpyAsync(h_argmax_pinned_, d_argmax_out_, sizeof(int32_t),
+                                          hipMemcpyDeviceToHost, stream_->handle());
+            if (e != hipSuccess) return Status::device_error(hip_err_str(e));
+        }
         st = stream_->synchronize();
         if (!st) return st;
         return *h_argmax_pinned_;
@@ -6169,10 +6174,12 @@ public:
             return Status::invalid_argument("hip read_argmax_results invalid");
         }
         (void)hipSetDevice(dev_id_);
-        hipError_t e = hipMemcpyAsync(h_argmax_pinned_, d_argmax_out_,
-                                      static_cast<std::size_t>(rows) * sizeof(int32_t),
-                                      hipMemcpyDeviceToHost, stream_->handle());
-        if (e != hipSuccess) return Status::device_error(hip_err_str(e));
+        if (!d_argmax_host_idx_) {
+            hipError_t e = hipMemcpyAsync(h_argmax_pinned_, d_argmax_out_,
+                                          static_cast<std::size_t>(rows) * sizeof(int32_t),
+                                          hipMemcpyDeviceToHost, stream_->handle());
+            if (e != hipSuccess) return Status::device_error(hip_err_str(e));
+        }
         Status st = stream_->synchronize();
         if (!st) return st;
         std::memcpy(dst, h_argmax_pinned_, static_cast<std::size_t>(rows) * sizeof(int32_t));
