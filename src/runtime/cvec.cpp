@@ -122,7 +122,10 @@ StatusOr<std::shared_ptr<ControlVector>> ControlVector::load_gguf(
             return Status::invalid_argument("ControlVector dimension mismatch at " + tname);
         }
         std::vector<float> dir(static_cast<std::size_t>(n));
-        dequantize_row(wt.dtype, wt.data, dir.data(), n);
+        dequantize_row(wt.dtype, wt.data, dir.data(), static_cast<uint32_t>(n));
+        if (wt.tensor_scale != 1.0f) {
+            for (float& v : dir) v *= wt.tensor_scale;
+        }
         cv->set_layer_direction(layer_idx, std::move(dir), 1.0f);
     }
 

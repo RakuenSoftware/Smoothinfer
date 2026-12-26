@@ -748,7 +748,7 @@ int main(int argc, char** argv) {
                   << prompt << std::flush;
         si::DisaggregatedEngine disagg(**pre_model, **dec_model);
         auto gen_or = disagg.generate(p_ids, max_tokens, sampler_cfg, [&](int32_t tok) {
-            if (tok != mc.eos_token_id) {
+            if (!mc.is_eos_token(tok)) {
                 std::cout << (*dec_model)->tokenizer().decode_token(tok) << std::flush;
             }
         });
@@ -834,7 +834,7 @@ int main(int argc, char** argv) {
         int32_t next_tok = sampler.sample(*logits_or);
         uint32_t pos = vis_toks + static_cast<uint32_t>(prompt_ids.size());
         for (uint32_t step = 0; step < max_tokens; ++step) {
-            if (next_tok == mc.eos_token_id) break;
+            if (mc.is_eos_token(next_tok)) break;
             std::cout << model.tokenizer().decode_token(next_tok) << std::flush;
             if (step + 1u >= max_tokens) break;
             auto sl = model.forward(std::span<const int32_t>(&next_tok, 1), pos++);
@@ -900,7 +900,7 @@ int main(int argc, char** argv) {
         si::SpeculativeDecoder spec(model, **draft_or, draft_k);
         si::Timer spec_timer;
         auto gen_or = spec.generate(prompt_ids, max_tokens, [&](int32_t tok) {
-            if (tok != mc.eos_token_id) {
+            if (!mc.is_eos_token(tok)) {
                 std::cout << model.tokenizer().decode_token(tok) << std::flush;
             }
         });
@@ -922,7 +922,7 @@ int main(int argc, char** argv) {
     }
 
     auto gen_or = model.generate(prompt_ids, max_tokens, sampler_cfg, [&](int32_t tok) {
-        if (tok != mc.eos_token_id) {
+        if (!mc.is_eos_token(tok)) {
             std::cout << model.tokenizer().decode_token(tok) << std::flush;
         }
     });

@@ -238,6 +238,9 @@ bool onnx_elem_bytes(uint64_t dt, uint32_t& esz) noexcept {
         case 16: esz = 2; return true;  // BFLOAT16
         case 17: esz = 1; return true;  // FLOAT8E4M3FN
         case 19: esz = 1; return true;  // FLOAT8E5M2
+        case 21: esz = 1; return true;  // UINT4 (packed 2/byte)
+        case 22: esz = 1; return true;  // INT4 (packed 2/byte)
+        case 23: esz = 1; return true;  // FLOAT4E2M1 (packed 2/byte)
         default: return false;
     }
 }
@@ -401,7 +404,8 @@ StatusOr<std::unique_ptr<ModelArchive>> load_onnx(const std::string& path) {
         if (numel > std::numeric_limits<uint64_t>::max() / esz) {
             return Status::invalid_argument("ONNX tensor byte size overflow for " + rt.name);
         }
-        const uint64_t nbytes = numel * esz;
+        const bool is_nibble_4b = (rt.data_type == 21 || rt.data_type == 22 || rt.data_type == 23);
+        const uint64_t nbytes = is_nibble_4b ? ((numel + 1u) / 2u) : (numel * esz);
 
         std::string out_name = rt.name;
         if (auto it = rename_map.find(rt.name); it != rename_map.end() && uses[rt.name] == 1) {
@@ -436,23 +440,38 @@ StatusOr<std::unique_ptr<ModelArchive>> load_onnx(const std::string& path) {
             std::memcpy(scratch.data(), rt.float_data.data(), scratch.size());
             src_ptr = scratch.data();
         } else if (!rt.int32_data.empty()) {
-            if (rt.int32_data.size() != numel) {
-                return Status::invalid_argument("ONNX int32_data count mismatch for " + rt.name);
-            }
-            scratch.resize(static_cast<std::size_t>(nbytes));
-            if (rt.data_type == 6) {
-                std::memcpy(scratch.data(), rt.int32_data.data(), scratch.size());
-            } else if (rt.data_type == 10 || rt.data_type == 16 || rt.data_type == 5) {
-                for (std::size_t i = 0; i < numel; ++i) {
-                    const uint16_t u = static_cast<uint16_t>(rt.int32_data[i]);
-                    std::memcpy(scratch.data() + i * 2u, &u, 2u);
-                }
-            } else if (rt.data_type == 2 || rt.data_type == 3 || rt.data_type == 17 || rt.data_type == 19) {
-                for (std::size_t i = 0; i < numel; ++i) {
-                    scratch[i] = static_cast<uint8_t>(rt.int32_data[i]);
+            scratch.resize(static_cast<std::size_t>(nbytes), 0u);
+            if (is_nibble_4b) {
+                if (rt.int32_data.size() == nbytes) {
+                    for (std::size_t i = 0; i < nbytes; ++i) {
+                        scratch[i] = static_cast<uint8_t>(rt.int32_data[i]);
+                    }
+                } else if (rt.int32_data.size() == numel) {
+                    for (std::size_t i = 0; i < numel; ++i) {
+                        const uint8_t nib = static_cast<uint8_t>(rt.int32_data[i] & 0x0F);
+                        scratch[i >> 1] |= static_cast<uint8_t>(nib << ((i & 1u) * 4u));
+                    }
+                } else {
+                    return Status::invalid_argument("ONNX int32_data count mismatch for " + rt.name);
                 }
             } else {
-                return Status::invalid_argument("ONNX int32_data unsupported dtype for " + rt.name);
+                if (rt.int32_data.size() != numel) {
+                    return Status::invalid_argument("ONNX int32_data count mismatch for " + rt.name);
+                }
+                if (rt.data_type == 6) {
+                    std::memcpy(scratch.data(), rt.int32_data.data(), scratch.size());
+                } else if (rt.data_type == 10 || rt.data_type == 16 || rt.data_type == 5) {
+                    for (std::size_t i = 0; i < numel; ++i) {
+                        const uint16_t u = static_cast<uint16_t>(rt.int32_data[i]);
+                        std::memcpy(scratch.data() + i * 2u, &u, 2u);
+                    }
+                } else if (rt.data_type == 2 || rt.data_type == 3 || rt.data_type == 17 || rt.data_type == 19) {
+                    for (std::size_t i = 0; i < numel; ++i) {
+                        scratch[i] = static_cast<uint8_t>(rt.int32_data[i]);
+                    }
+                } else {
+                    return Status::invalid_argument("ONNX int32_data unsupported dtype for " + rt.name);
+                }
             }
             src_ptr = scratch.data();
         } else if (!rt.int64_data.empty()) {
@@ -492,6 +511,24 @@ StatusOr<std::unique_ptr<ModelArchive>> load_onnx(const std::string& path) {
             auto* dst = reinterpret_cast<uint16_t*>(f16_buf.data());
             for (std::size_t i = 0; i < numel; ++i) {
                 dst[i] = f32_to_f16(fp8_e5m2_to_f32(src_ptr[i]));
+            }
+            push_owned(out_name, DType::F16, rt.dims, std::move(f16_buf));
+        } else if (is_nibble_4b) {
+            // ONNX opset-21 UINT4 (21) / INT4 (22) & opset-23 FLOAT4E2M1 (23), packed 2 nibbles/byte -> F16
+            std::vector<uint8_t> f16_buf(static_cast<std::size_t>(numel) * sizeof(uint16_t));
+            auto* dst = reinterpret_cast<uint16_t*>(f16_buf.data());
+            for (std::size_t i = 0; i < numel; ++i) {
+                const uint8_t nib = static_cast<uint8_t>((src_ptr[i >> 1] >> ((i & 1u) * 4u)) & 0x0Fu);
+                float v = 0.0f;
+                if (rt.data_type == 21) {
+                    v = static_cast<float>(nib);
+                } else if (rt.data_type == 22) {
+                    const int8_t sv = (nib & 0x08u) ? static_cast<int8_t>(nib | 0xF0u) : static_cast<int8_t>(nib);
+                    v = static_cast<float>(sv);
+                } else {
+                    v = fp4_e2m1_to_f32(nib);
+                }
+                dst[i] = f32_to_f16(v);
             }
             push_owned(out_name, DType::F16, rt.dims, std::move(f16_buf));
         } else {

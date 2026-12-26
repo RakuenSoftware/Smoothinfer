@@ -143,8 +143,24 @@ StatusOr<std::shared_ptr<LoraAdapter>> LoraAdapter::load(const std::string& path
                                : (lora_alpha / static_cast<float>(rank));
         hp.a_f32.resize(static_cast<std::size_t>(rank) * in_dim);
         hp.b_f32.resize(static_cast<std::size_t>(out_dim) * rank);
-        dequantize_row(ta->dtype, ta->data, hp.a_f32.data(), rank * in_dim);
-        dequantize_row(tb->dtype, tb->data, hp.b_f32.data(), out_dim * rank);
+        const std::size_t a_rb = dtype_nbytes(ta->dtype, in_dim);
+        const auto* a_src = static_cast<const uint8_t*>(ta->data);
+        for (uint32_t r = 0; r < rank; ++r) {
+            dequantize_row(ta->dtype, a_src + static_cast<std::size_t>(r) * a_rb,
+                           hp.a_f32.data() + static_cast<std::size_t>(r) * in_dim, in_dim);
+        }
+        if (ta->tensor_scale != 1.0f) {
+            for (float& v : hp.a_f32) v *= ta->tensor_scale;
+        }
+        const std::size_t b_rb = dtype_nbytes(tb->dtype, rank);
+        const auto* b_src = static_cast<const uint8_t*>(tb->data);
+        for (uint32_t r = 0; r < out_dim; ++r) {
+            dequantize_row(tb->dtype, b_src + static_cast<std::size_t>(r) * b_rb,
+                           hp.b_f32.data() + static_cast<std::size_t>(r) * rank, rank);
+        }
+        if (tb->tensor_scale != 1.0f) {
+            for (float& v : hp.b_f32) v *= tb->tensor_scale;
+        }
         adapter->host_pairs_.emplace(target, std::move(hp));
     }
 

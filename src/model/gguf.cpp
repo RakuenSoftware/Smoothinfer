@@ -332,6 +332,9 @@ void populate_config_from_meta_map(const std::unordered_map<std::string, MetaVal
     cfg.sliding_window = get_u32(p + ".attention.sliding_window", 0);
     cfg.attn_logit_softcapping = get_f32(p + ".attn_logit_softcapping", 0.0f);
     cfg.final_logit_softcapping = get_f32(p + ".final_logit_softcapping", 0.0f);
+    if (const float es = get_f32(p + ".embedding_scale", 0.0f); es > 0.0f) cfg.embedding_scale = es;
+    if (const float ls = get_f32(p + ".logit_scale", 0.0f); ls > 0.0f) cfg.output_multiplier = ls;
+    if (const float as = get_f32(p + ".attention.scale", 0.0f); as > 0.0f) cfg.attn_scale = as;
     cfg.kv_lora_rank = get_u32(p + ".attention.kv_lora_rank", 0);
     cfg.q_lora_rank = get_u32(p + ".attention.q_lora_rank", 0);
     cfg.qk_rope_head_dim = get_u32(p + ".rope.dimension_count", 0);
@@ -600,6 +603,10 @@ void populate_config_from_meta_map(const std::unordered_map<std::string, MetaVal
     }
     cfg.bos_token_id = tok.bos_id;
     cfg.eos_token_id = tok.eos_id;
+    if (auto it = meta.find("tokenizer.ggml.eot_token_id"); it != meta.end()) {
+        const int32_t eot = static_cast<int32_t>(it->second.as_i64(-1));
+        if (eot >= 0 && eot != cfg.eos_token_id) cfg.eos_token_ids.push_back(eot);
+    }
 
     if (archive) {
         if (const auto* emb = archive->find_tensor("token_embd.weight"); emb && !emb->shape.empty()) {

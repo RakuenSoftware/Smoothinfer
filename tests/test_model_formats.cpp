@@ -4587,6 +4587,206 @@ int main() {
         std::cout << "  [OK] Audit additions (multi-group CT, 3D MXFP8, non-div FP8, AutoRound AWQ, EETQ, shared_expert/Llama-4, tensor_scale, VLM text_config) verified\n";
     }
 
+    // ========================================================================
+    // 22. Pass-2 full-board audit: Tiktoken tokenizer.model (rank-based BPE),
+    //     multi-EOS (config.json array + generation_config.json), Granite/Cohere
+    //     multipliers, ONNX opset-21/23 UINT4/INT4/FLOAT4E2M1, and PyTorch 2.x
+    //     Float8_e4m3fnStorage / Float8_e5m2Storage / _rebuild_tensor_v3
+    // ========================================================================
+    {
+        // 22a. Tiktoken tokenizer.model + multi-EOS + Granite multipliers
+        const fs::path tkdir = tmp / "tiktoken_granite";
+        fs::create_directories(tkdir);
+        write_text(tkdir / "config.json", R"({
+            "model_type": "granite", "vocab_size": 16, "hidden_size": 32, "intermediate_size": 32,
+            "num_hidden_layers": 1, "num_attention_heads": 2,
+            "eos_token_id": [2, 10],
+            "embedding_multiplier": 12.0, "attention_multiplier": 0.0625, "logits_scaling": 4.0
+        })");
+        write_text(tkdir / "generation_config.json", R"({"eos_token_id": [10, 15]})");
+        // Base64 Tiktoken ranks: single chars + merged tokens (aGVsbG8= "hello", IHdvcmxk " world")
+        write_text(tkdir / "tokenizer.model",
+                   "aA== 0\n"
+                   "ZQ== 1\n"
+                   "bA== 2\n"
+                   "bw== 3\n"
+                   "IA== 4\n"
+                   "dw== 5\n"
+                   "cg== 6\n"
+                   "ZA== 7\n"
+                   "aGU= 8\n"
+                   "bGw= 9\n"
+                   "aGVsbA== 10\n"
+                   "aGVsbG8= 11\n"
+                   "IHc= 12\n"
+                   "IHdv 13\n"
+                   "IHdvcg== 14\n"
+                   "IHdvcmw= 15\n"
+                   "IHdvcmxk 16\n");
+        std::vector<float> dummy_w(16 * 32, 0.25f);
+        write_safetensors_file(tkdir / "model.safetensors", {
+            {"model.embed_tokens.weight", "F32", {16, 32}, f32_to_bytes(dummy_w)},
+        });
+        auto tkar = si::load_model_archive(tkdir.string());
+        SI_CHECK(tkar.is_ok());
+        const auto& tkcfg = (*tkar)->config;
+        SI_CHECK(tkcfg.is_eos_token(2) && tkcfg.is_eos_token(10) && tkcfg.is_eos_token(15) && !tkcfg.is_eos_token(3));
+        SI_CHECK(std::fabs(tkcfg.embedding_scale - 12.0f) < 1e-5f);
+        SI_CHECK(std::fabs(tkcfg.attn_scale - 0.0625f) < 1e-5f);
+        SI_CHECK(std::fabs(tkcfg.output_multiplier - 0.25f) < 1e-5f);
+        SI_CHECK((*tkar)->tokenizer.vocab.size() == 17);
+        si::Tokenizer tk_tok((*tkar)->tokenizer);
+        auto tk_ids = tk_tok.encode("hello world", false);
+        SI_CHECK(tk_ids == (std::vector<int32_t>{11, 16}));
+        SI_CHECK(tk_tok.decode(tk_ids) == "hello world");
+
+        // 22b. ONNX opset-21 UINT4 (21), INT4 (22), and opset-23 FLOAT4E2M1 (23)
+        const fs::path ox4dir = tmp / "onnx_4bit";
+        fs::create_directories(ox4dir);
+        write_text(ox4dir / "config.json", R"({
+            "model_type": "llama", "vocab_size": 16, "hidden_size": 32, "intermediate_size": 32,
+            "num_hidden_layers": 1, "num_attention_heads": 2
+        })");
+        write_text(ox4dir / "generation_config.json", R"({"eos_token_id": [2, 12]})");
+        auto pb_vi = [](std::vector<uint8_t>& out, uint64_t v) {
+            while (v >= 0x80u) { out.push_back(static_cast<uint8_t>((v & 0x7Fu) | 0x80u)); v >>= 7; }
+            out.push_back(static_cast<uint8_t>(v));
+        };
+        auto pb_b = [&](std::vector<uint8_t>& out, uint32_t field, const void* p, std::size_t n) {
+            pb_vi(out, (static_cast<uint64_t>(field) << 3) | 2u);
+            pb_vi(out, n);
+            const auto* bp = static_cast<const uint8_t*>(p);
+            out.insert(out.end(), bp, bp + n);
+        };
+        std::vector<uint8_t> ox4_graph;
+        auto add_ox4 = [&](const std::string& name, uint64_t dt, std::vector<int64_t> dims, const std::vector<uint8_t>& raw) {
+            std::vector<uint8_t> t;
+            for (int64_t d : dims) { pb_vi(t, (1ull << 3) | 0u); pb_vi(t, static_cast<uint64_t>(d)); }
+            pb_vi(t, (2ull << 3) | 0u); pb_vi(t, dt);
+            pb_b(t, 8, name.data(), name.size());
+            pb_b(t, 9, raw.data(), raw.size());
+            pb_b(ox4_graph, 5, t.data(), t.size());
+        };
+        // low nibble = elem 0, high nibble = elem 1:
+        // UINT4: [3, 12, 15, 0] -> bytes {0xC3, 0x0F}
+        // INT4:  [3, -4(0xC), -1(0xF), 7] -> bytes {0xC3, 0x7F}
+        // FP4 E2M1: [0x2(1.0), 0xA(-1.0), 0x7(6.0), 0xF(-6.0)] -> bytes {0xA2, 0xF7}
+        add_ox4("blk.0.u4.weight",  21, {2, 2}, {0xC3u, 0x0Fu});
+        add_ox4("blk.0.i4.weight",  22, {2, 2}, {0xC3u, 0x7Fu});
+        add_ox4("blk.0.fp4.weight", 23, {2, 2}, {0xA2u, 0xF7u});
+        std::vector<uint8_t> ox4_model;
+        pb_vi(ox4_model, (1ull << 3) | 0u); pb_vi(ox4_model, 10u);
+        pb_b(ox4_model, 7, ox4_graph.data(), ox4_graph.size());
+        write_bytes(ox4dir / "model.onnx", ox4_model.data(), ox4_model.size());
+        auto ox4_ar = si::load_model_archive((ox4dir / "model.onnx").string());
+        SI_CHECK(ox4_ar.is_ok());
+        SI_CHECK((*ox4_ar)->config.is_eos_token(2) && (*ox4_ar)->config.is_eos_token(12));
+        auto check_f16_vals = [](const si::WeightTensor* wt, std::initializer_list<float> want) -> bool {
+            if (!wt || wt->dtype != si::DType::F16) return false;
+            const auto* h = static_cast<const uint16_t*>(wt->data);
+            std::size_t idx = 0;
+            for (float w : want) {
+                if (std::fabs(si::f16_to_f32(h[idx++]) - w) >= 1e-2f) return false;
+            }
+            return true;
+        };
+        SI_CHECK(check_f16_vals((*ox4_ar)->find_tensor("blk.0.u4.weight"),  {3.0f, 12.0f, 15.0f, 0.0f}));
+        SI_CHECK(check_f16_vals((*ox4_ar)->find_tensor("blk.0.i4.weight"),  {3.0f, -4.0f, -1.0f, 7.0f}));
+        SI_CHECK(check_f16_vals((*ox4_ar)->find_tensor("blk.0.fp4.weight"), {1.0f, -1.0f, 6.0f, -6.0f}));
+
+        // 22c. PyTorch 2.x Float8_e4m3fnStorage + Float8_e5m2Storage + _rebuild_tensor_v3
+        const fs::path pt2dir = tmp / "pytorch_v3_fp8";
+        fs::create_directories(pt2dir);
+        write_text(pt2dir / "config.json", R"({
+            "model_type": "llama", "vocab_size": 16, "hidden_size": 32, "intermediate_size": 32,
+            "num_hidden_layers": 1, "num_attention_heads": 2
+        })");
+        {
+            std::vector<uint8_t> pkl;
+            auto pkl_str = [&](const std::string& s) {
+                pkl.push_back(0x8C); pkl.push_back(static_cast<uint8_t>(s.size()));
+                pkl.insert(pkl.end(), s.begin(), s.end());
+            };
+            auto pkl_int = [&](int64_t v) { pkl.push_back('K'); pkl.push_back(static_cast<uint8_t>(v)); };
+            auto pkl_global = [&](const std::string& m, const std::string& nm) {
+                pkl.push_back('c'); pkl.insert(pkl.end(), m.begin(), m.end()); pkl.push_back('\n');
+                pkl.insert(pkl.end(), nm.begin(), nm.end()); pkl.push_back('\n');
+            };
+            pkl.push_back(0x80); pkl.push_back(0x04);
+            pkl_global("collections", "OrderedDict"); pkl.push_back(')'); pkl.push_back('R');
+            pkl.push_back('(');
+            auto emit_v3 = [&](const std::string& name, const std::string& cls, const std::string& key, int64_t r, int64_t c) {
+                pkl_str(name);
+                pkl_global("torch._utils", "_rebuild_tensor_v3");
+                pkl.push_back('(');
+                pkl.push_back('('); pkl_str("storage"); pkl_global("torch", cls); pkl_str(key); pkl_str("cpu"); pkl_int(r * c); pkl.push_back('t'); pkl.push_back('Q');
+                pkl_int(0);
+                pkl.push_back('('); pkl_int(r); pkl_int(c); pkl.push_back('t');
+                pkl.push_back('('); pkl_int(c); pkl_int(1); pkl.push_back('t');
+                pkl.push_back(0x89);
+                pkl_global("collections", "OrderedDict"); pkl.push_back(')'); pkl.push_back('R');
+                pkl.push_back('t'); pkl.push_back('R');
+            };
+            emit_v3("blk.0.e4m3.weight", "Float8_e4m3fnStorage", "0", 2, 2);
+            emit_v3("blk.0.e5m2.weight", "Float8_e5m2Storage",   "1", 2, 2);
+            pkl.push_back('u'); pkl.push_back('.');
+
+            std::vector<uint8_t> d0 = {si::f32_to_fp8_e4m3(1.5f), si::f32_to_fp8_e4m3(-2.0f),
+                                       si::f32_to_fp8_e4m3(0.5f), si::f32_to_fp8_e4m3(4.0f)};
+            // FP8 E5M2: 0x3C = 1.0, 0xBC = -1.0, 0x40 = 2.0, 0xC4 = -4.0
+            std::vector<uint8_t> d1 = {0x3Cu, 0xBCu, 0x40u, 0xC4u};
+            struct ZRec { std::string name; std::vector<uint8_t> data; uint32_t loff = 0; };
+            const std::string bo = "little";
+            std::vector<ZRec> recs = {
+                {"archive/data.pkl", pkl},
+                {"archive/byteorder", {bo.begin(), bo.end()}},
+                {"archive/data/0", d0},
+                {"archive/data/1", d1},
+            };
+            std::vector<uint8_t> zbuf;
+            auto wr_u16 = [&](uint16_t v) { zbuf.push_back(static_cast<uint8_t>(v & 0xFF)); zbuf.push_back(static_cast<uint8_t>(v >> 8)); };
+            for (auto& r : recs) {
+                r.loff = static_cast<uint32_t>(zbuf.size());
+                write_u32(zbuf, 0x04034B50u);
+                wr_u16(20); wr_u16(0); wr_u16(0); wr_u16(0); wr_u16(0);
+                write_u32(zbuf, 0);
+                write_u32(zbuf, static_cast<uint32_t>(r.data.size()));
+                write_u32(zbuf, static_cast<uint32_t>(r.data.size()));
+                wr_u16(static_cast<uint16_t>(r.name.size())); wr_u16(0);
+                zbuf.insert(zbuf.end(), r.name.begin(), r.name.end());
+                zbuf.insert(zbuf.end(), r.data.begin(), r.data.end());
+            }
+            const uint32_t cd_off = static_cast<uint32_t>(zbuf.size());
+            for (const auto& r : recs) {
+                write_u32(zbuf, 0x02014B50u);
+                wr_u16(20); wr_u16(20); wr_u16(0); wr_u16(0); wr_u16(0); wr_u16(0);
+                write_u32(zbuf, 0);
+                write_u32(zbuf, static_cast<uint32_t>(r.data.size()));
+                write_u32(zbuf, static_cast<uint32_t>(r.data.size()));
+                wr_u16(static_cast<uint16_t>(r.name.size()));
+                wr_u16(0); wr_u16(0); wr_u16(0); wr_u16(0);
+                write_u32(zbuf, 0); write_u32(zbuf, r.loff);
+                zbuf.insert(zbuf.end(), r.name.begin(), r.name.end());
+            }
+            const uint32_t cd_sz = static_cast<uint32_t>(zbuf.size()) - cd_off;
+            write_u32(zbuf, 0x06054B50u);
+            wr_u16(0); wr_u16(0);
+            wr_u16(static_cast<uint16_t>(recs.size())); wr_u16(static_cast<uint16_t>(recs.size()));
+            write_u32(zbuf, cd_sz); write_u32(zbuf, cd_off); wr_u16(0);
+            write_bytes(pt2dir / "pytorch_model.bin", zbuf.data(), zbuf.size());
+        }
+        auto pt2_ar = si::load_model_archive(pt2dir.string());
+        SI_CHECK(pt2_ar.is_ok());
+        const auto* te4 = (*pt2_ar)->find_tensor("blk.0.e4m3.weight");
+        SI_CHECK(te4 && te4->dtype == si::DType::FP8_E4M3 && te4->shape == (std::vector<int64_t>{2, 2}));
+        std::vector<float> e4_out(4);
+        SI_CHECK(si::dequantize_row(si::DType::FP8_E4M3, te4->data, e4_out.data(), 4));
+        SI_CHECK(std::fabs(e4_out[0] - 1.5f) < 1e-2f && std::fabs(e4_out[1] - (-2.0f)) < 1e-2f);
+        SI_CHECK(check_f16_vals((*pt2_ar)->find_tensor("blk.0.e5m2.weight"), {1.0f, -1.0f, 2.0f, -4.0f}));
+
+        std::cout << "  [OK] Pass-2 audit (Tiktoken rank BPE, multi-EOS, Granite multipliers, ONNX opset-21/23 4-bit, PyTorch 2.x FP8/_rebuild_tensor_v3) verified\n";
+    }
+
     fs::remove_all(tmp);
     std::cout << "PASS test_model_formats\n";
     return 0;

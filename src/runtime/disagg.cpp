@@ -42,12 +42,11 @@ StatusOr<std::vector<int32_t>> DisaggregatedEngine::generate(
 
     Sampler sampler(sampler_cfg);
     int32_t next_tok = sampler.sample(*logits_or);
-    const int32_t eos = decode_model_.config().eos_token_id;
 
     // 3. Memory-bandwidth-bound autoregressive decode on decode_model_
     Timer t_dec;
     for (uint32_t step = 0; step < max_new_tokens; ++step) {
-        if (next_tok == eos) break;
+        if (decode_model_.config().is_eos_token(next_tok)) break;
         generated.push_back(next_tok);
         if (on_token) on_token(next_tok);
         if (step + 1u >= max_new_tokens) break;

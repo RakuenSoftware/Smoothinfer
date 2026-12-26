@@ -55,11 +55,21 @@ const WeightTensor* find_any_vis(const ModelArchive& ar, std::initializer_list<s
 }
 
 std::vector<float> decode_tensor_f32(const WeightTensor& wt) {
+    if (wt.shape.empty() || !wt.data) return {};
     uint64_t n = 1;
     for (int64_t d : wt.shape) n *= static_cast<uint64_t>(d);
-    if (wt.shape.empty()) n = 0;
     std::vector<float> out(static_cast<std::size_t>(n));
-    dequantize_row(wt.dtype, wt.data, out.data(), n);
+    const uint64_t cols = static_cast<uint64_t>(wt.shape.back());
+    const uint64_t rows = (cols > 0) ? (n / cols) : 0;
+    const std::size_t rb = dtype_nbytes(wt.dtype, static_cast<std::size_t>(cols));
+    const auto* src = static_cast<const uint8_t*>(wt.data);
+    for (uint64_t r = 0; r < rows; ++r) {
+        dequantize_row(wt.dtype, src + static_cast<std::size_t>(r) * rb,
+                       out.data() + static_cast<std::size_t>(r) * cols, static_cast<uint32_t>(cols));
+    }
+    if (wt.tensor_scale != 1.0f) {
+        for (float& v : out) v *= wt.tensor_scale;
+    }
     return out;
 }
 

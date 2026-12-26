@@ -163,41 +163,46 @@ Status parse_zip_entries(const uint8_t* b, uint64_t n,
 
 enum class PtStorageType : uint8_t {
     Invalid = 0,
-    F32, F16, BF16, I8, U8, I16, I32, I64, F64, Bool,
+    F32, F16, BF16, I8, U8, I16, I32, I64, F64, Bool, FP8_E4M3, FP8_E5M2,
 };
 
 PtStorageType classify_storage(const std::string& cls) noexcept {
-    if (cls == "torch.FloatStorage")    return PtStorageType::F32;
-    if (cls == "torch.HalfStorage")     return PtStorageType::F16;
-    if (cls == "torch.BFloat16Storage") return PtStorageType::BF16;
-    if (cls == "torch.CharStorage")     return PtStorageType::I8;
-    if (cls == "torch.ByteStorage")     return PtStorageType::U8;
-    if (cls == "torch.ShortStorage")    return PtStorageType::I16;
-    if (cls == "torch.IntStorage")      return PtStorageType::I32;
-    if (cls == "torch.LongStorage")     return PtStorageType::I64;
-    if (cls == "torch.DoubleStorage")   return PtStorageType::F64;
-    if (cls == "torch.BoolStorage")     return PtStorageType::Bool;
+    if (cls == "torch.FloatStorage")         return PtStorageType::F32;
+    if (cls == "torch.HalfStorage")          return PtStorageType::F16;
+    if (cls == "torch.BFloat16Storage")      return PtStorageType::BF16;
+    if (cls == "torch.CharStorage")          return PtStorageType::I8;
+    if (cls == "torch.ByteStorage")          return PtStorageType::U8;
+    if (cls == "torch.ShortStorage")         return PtStorageType::I16;
+    if (cls == "torch.IntStorage")           return PtStorageType::I32;
+    if (cls == "torch.LongStorage")          return PtStorageType::I64;
+    if (cls == "torch.DoubleStorage")        return PtStorageType::F64;
+    if (cls == "torch.BoolStorage")          return PtStorageType::Bool;
+    if (cls == "torch.Float8_e4m3fnStorage") return PtStorageType::FP8_E4M3;
+    if (cls == "torch.Float8_e5m2Storage")   return PtStorageType::FP8_E5M2;
     return PtStorageType::Invalid;
 }
 
 uint32_t storage_elem_bytes(PtStorageType st) noexcept {
     switch (st) {
-        case PtStorageType::F32:  return 4;
-        case PtStorageType::F16:  return 2;
-        case PtStorageType::BF16: return 2;
-        case PtStorageType::I8:   return 1;
-        case PtStorageType::U8:   return 1;
-        case PtStorageType::I16:  return 2;
-        case PtStorageType::I32:  return 4;
-        case PtStorageType::I64:  return 8;
-        case PtStorageType::F64:  return 8;
-        case PtStorageType::Bool: return 1;
-        default:                  return 0;
+        case PtStorageType::F32:      return 4;
+        case PtStorageType::F16:      return 2;
+        case PtStorageType::BF16:     return 2;
+        case PtStorageType::I8:       return 1;
+        case PtStorageType::U8:       return 1;
+        case PtStorageType::I16:      return 2;
+        case PtStorageType::I32:      return 4;
+        case PtStorageType::I64:      return 8;
+        case PtStorageType::F64:      return 8;
+        case PtStorageType::Bool:     return 1;
+        case PtStorageType::FP8_E4M3: return 1;
+        case PtStorageType::FP8_E5M2: return 1;
+        default:                      return 0;
     }
 }
 
 bool allowed_global(const std::string& g) noexcept {
     return g == "collections.OrderedDict" ||
+           g == "torch._utils._rebuild_tensor_v3" ||
            g == "torch._utils._rebuild_tensor_v2" ||
            g == "torch._utils._rebuild_tensor" ||
            g == "torch._utils._rebuild_parameter" ||
@@ -545,7 +550,7 @@ private:
             d.kind = PickleVal::Dict;
             return push(add(std::move(d)));
         }
-        if (g == "torch._utils._rebuild_tensor_v2" || g == "torch._utils._rebuild_tensor") {
+        if (g == "torch._utils._rebuild_tensor_v3" || g == "torch._utils._rebuild_tensor_v2" || g == "torch._utils._rebuild_tensor") {
             if (a.size() < 4 || pool_[a[0]].kind != PickleVal::Storage ||
                 pool_[a[1]].kind != PickleVal::Int ||
                 pool_[a[2]].kind != PickleVal::Tuple ||
@@ -726,8 +731,9 @@ Status parse_pytorch_shard(const MmapFile& mm, ModelArchive& archive) {
             case PtStorageType::F32:  native_dt = DType::F32;  is_native = true; break;
             case PtStorageType::F16:  native_dt = DType::F16;  is_native = true; break;
             case PtStorageType::BF16: native_dt = DType::BF16; is_native = true; break;
-            case PtStorageType::I8:   native_dt = DType::I8;   is_native = true; break;
-            case PtStorageType::I32:  native_dt = DType::I32;  is_native = true; break;
+            case PtStorageType::I8:       native_dt = DType::I8;       is_native = true; break;
+            case PtStorageType::I32:      native_dt = DType::I32;      is_native = true; break;
+            case PtStorageType::FP8_E4M3: native_dt = DType::FP8_E4M3; is_native = true; break;
             default: break;
         }
 
@@ -744,6 +750,11 @@ Status parse_pytorch_shard(const MmapFile& mm, ModelArchive& archive) {
                 std::vector<uint8_t> buf(src, src + nbytes);
                 push_owned(name, native_dt, t.shape, std::move(buf));
             }
+        } else if (s.storage_type == PtStorageType::FP8_E5M2) {
+            std::vector<uint8_t> f16_buf(static_cast<std::size_t>(numel) * sizeof(uint16_t));
+            auto* dst16 = reinterpret_cast<uint16_t*>(f16_buf.data());
+            for (int64_t i = 0; i < numel; ++i) dst16[i] = f32_to_f16(fp8_e5m2_to_f32(src[i]));
+            push_owned(name, DType::F16, t.shape, std::move(f16_buf));
         } else {
             // Convert U8 / I16 / I64 / F64 / Bool -> F32
             std::vector<uint8_t> f32_buf(static_cast<std::size_t>(numel) * sizeof(float));

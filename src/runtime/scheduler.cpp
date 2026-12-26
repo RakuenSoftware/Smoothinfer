@@ -480,7 +480,7 @@ StatusOr<GenerationResult> FleetScheduler::execute_generation(ModelSlot& slot,
                 ++ttft_ms_count_;
                 first_tok = false;
             }
-            if (tok == cfg.eos_token_id) {
+            if (cfg.is_eos_token(tok)) {
                 res.stop_reason = "stop";
                 stopped = true;
                 return;
@@ -532,7 +532,7 @@ StatusOr<GenerationResult> FleetScheduler::execute_generation(ModelSlot& slot,
                 ++ttft_ms_count_;
                 first_tok = false;
             }
-            if (tok == cfg.eos_token_id) {
+            if (cfg.is_eos_token(tok)) {
                 res.stop_reason = "stop";
                 stopped = true;
                 return;
@@ -589,7 +589,7 @@ StatusOr<GenerationResult> FleetScheduler::execute_generation(ModelSlot& slot,
                 ++ttft_ms_count_;
                 first_tok = false;
             }
-            if (tok == cfg.eos_token_id) {
+            if (cfg.is_eos_token(tok)) {
                 res.stop_reason = "stop";
                 cancel_flag.store(true, std::memory_order_relaxed);
                 return;
@@ -686,7 +686,7 @@ StatusOr<GenerationResult> FleetScheduler::execute_generation(ModelSlot& slot,
                                             ? sampler.sample(cur_logits, grammar, cfg.eos_token_id)
                                             : sampler.sample(cur_logits));
         has_fast_tok = false;
-        if (next_tok == cfg.eos_token_id) {
+        if (cfg.is_eos_token(next_tok)) {
             res.stop_reason = "stop";
             break;
         }

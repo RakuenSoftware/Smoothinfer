@@ -528,8 +528,12 @@ void normalize_archive_tensors(ModelArchive& archive) {
 StatusOr<std::unique_ptr<ModelArchive>> load_model_archive(const std::string& path) {
     const fs::path p(path);
 
-    auto finalize = [](StatusOr<std::unique_ptr<ModelArchive>> res) -> StatusOr<std::unique_ptr<ModelArchive>> {
-        if (res && *res) normalize_archive_tensors(**res);
+    const fs::path sibling_dir = fs::is_directory(p) ? p : p.parent_path();
+    auto finalize = [&sibling_dir](StatusOr<std::unique_ptr<ModelArchive>> res) -> StatusOr<std::unique_ptr<ModelArchive>> {
+        if (res && *res) {
+            load_sibling_generation_config(sibling_dir.string(), (*res)->config);
+            normalize_archive_tensors(**res);
+        }
         return res;
     };
 

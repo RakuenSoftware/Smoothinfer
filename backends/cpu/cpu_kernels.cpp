@@ -1321,6 +1321,22 @@ void run_panel_16_avx2(const float* A, uint32_t M, uint32_t lda,
 }
 #endif
 
+static void dequantize_row_slice(DType dt, const uint8_t* row_base, uint32_t full_k,
+                                 uint32_t k0, float* dst, uint32_t kc) noexcept {
+    if (dt == DType::MXFP8) {
+        dequantize_mxfp8_planar_row(row_base + k0, row_base + full_k + (k0 >> 5), dst, kc);
+        return;
+    }
+    if (dt == DType::NVFP4_SPLIT) {
+        dequantize_nvfp4_planar_row(row_base + (k0 >> 1), row_base + (full_k >> 1) + (k0 >> 4), 1.0f, dst, kc);
+        return;
+    }
+    const std::size_t blk_el = dtype_block_elements(dt);
+    const std::size_t blk_sz = dtype_block_bytes(dt);
+    const std::size_t byte_off = (static_cast<std::size_t>(k0) / blk_el) * blk_sz;
+    dequantize_row(dt, row_base + byte_off, dst, kc);
+}
+
 void gemm_quant_f32(ThreadPool& pool, const CpuFeatures& features,
                     const float* a, const void* b, float* c, const GemmParams& p) {
     if (p.M == 0 || p.N == 0 || p.K == 0) return;
@@ -1353,12 +1369,12 @@ void gemm_quant_f32(ThreadPool& pool, const CpuFeatures& features,
 
                 for (uint32_t k0 = 0; k0 < p.K; k0 += kc_base) {
                     const uint32_t kc = std::min<uint32_t>(kc_base, p.K - k0);
-                    const std::size_t byte_off = (k0 / blk_el) * blk_sz;
+                    (void)blk_sz;
                     for (uint32_t cc = 0; cc < cols; ++cc) {
-                        dequantize_row(p.b_dtype,
-                                       b_bytes + (n0 + cc) * row_bytes + byte_off,
-                                       tmp_rows.data() + static_cast<std::size_t>(cc) * kc,
-                                       kc);
+                        dequantize_row_slice(p.b_dtype,
+                                             b_bytes + (n0 + cc) * row_bytes, p.K, k0,
+                                             tmp_rows.data() + static_cast<std::size_t>(cc) * kc,
+                                             kc);
                     }
                     for (uint32_t cc = cols; cc < NR; ++cc) {
                         std::fill_n(tmp_rows.data() + static_cast<std::size_t>(cc) * kc, kc, 0.0f);
@@ -1395,8 +1411,8 @@ void gemm_quant_f32(ThreadPool& pool, const CpuFeatures& features,
         const uint32_t kc_base = std::max<uint32_t>(blk_el, (512u / blk_el) * blk_el);
         const uint32_t n_panels = (p.N + NR - 1u) / NR;
         const bool lowp_weight = (p.b_dtype == DType::BF16 || p.b_dtype == DType::FP8_E4M3 ||
-                                  p.b_dtype == DType::MXFP4 || p.b_dtype == DType::NVFP4 ||
-                                  p.b_dtype == DType::NVFP4_SPLIT);
+                                  p.b_dtype == DType::MXFP4 || p.b_dtype == DType::MXFP8 ||
+                                  p.b_dtype == DType::NVFP4 || p.b_dtype == DType::NVFP4_SPLIT);
         const bool use_bf16 = features.has_avx512_bf16 && (p.K % 32u == 0u) && (kc_base % 32u == 0u) &&
                               (p.M >= 16u || lowp_weight);
 
@@ -1445,16 +1461,16 @@ void gemm_quant_f32(ThreadPool& pool, const CpuFeatures& features,
 
                 for (uint32_t k0 = 0; k0 < p.K; k0 += kc_base) {
                     const uint32_t kc = std::min<uint32_t>(kc_base, p.K - k0);
-                    const std::size_t byte_off = (k0 / blk_el) * blk_sz;
+                    (void)blk_sz;
                     if (use_bf16 && (kc % 32u == 0u)) {
                         // Dequantize & pack 16 rows at a time in a 16 KB L1D-hot buffer (no 96 KB tmp_rows spill!)
                         for (uint32_t c0 = 0; c0 < NR; c0 += 16) {
                             const uint32_t sub_cols = (c0 < cols) ? std::min<uint32_t>(16u, cols - c0) : 0u;
                             for (uint32_t i = 0; i < sub_cols; ++i) {
-                                dequantize_row(p.b_dtype,
-                                               b_bytes + (n0 + c0 + i) * row_bytes + byte_off,
-                                               tmp_rows.data() + static_cast<std::size_t>(i) * kc,
-                                               kc);
+                                dequantize_row_slice(p.b_dtype,
+                                                     b_bytes + (n0 + c0 + i) * row_bytes, p.K, k0,
+                                                     tmp_rows.data() + static_cast<std::size_t>(i) * kc,
+                                                     kc);
                             }
                             for (uint32_t i = sub_cols; i < 16u; ++i) {
                                 std::fill_n(tmp_rows.data() + static_cast<std::size_t>(i) * kc, kc, 0.0f);
@@ -1468,10 +1484,10 @@ void gemm_quant_f32(ThreadPool& pool, const CpuFeatures& features,
                         if (tmp_rows.size() < need_full) tmp_rows.resize(need_full);
                         if (packed_f32.size() < need_full) packed_f32.resize(need_full);
                         for (uint32_t cc = 0; cc < cols; ++cc) {
-                            dequantize_row(p.b_dtype,
-                                           b_bytes + (n0 + cc) * row_bytes + byte_off,
-                                           tmp_rows.data() + static_cast<std::size_t>(cc) * kc,
-                                           kc);
+                            dequantize_row_slice(p.b_dtype,
+                                                 b_bytes + (n0 + cc) * row_bytes, p.K, k0,
+                                                 tmp_rows.data() + static_cast<std::size_t>(cc) * kc,
+                                                 kc);
                         }
                         for (uint32_t cc = cols; cc < NR; ++cc) {
                             std::fill_n(tmp_rows.data() + static_cast<std::size_t>(cc) * kc, kc, 0.0f);
@@ -1618,7 +1634,7 @@ void gemm_quant_f32(ThreadPool& pool, const CpuFeatures& features,
                         (void)vec_dot_q8_1_quant_x4_vnni(
                             p.b_dtype, a_q8_ptr + static_cast<std::size_t>(i) * nb_q8,
                             r0, r1, r2, r3, p.K, dots);
-                        float* dst = c + static_cast<std::size_t>(i) * p.N + j;
+                        float* dst = c + static_cast<std::size_t>(i) * out_ldc + p.c_col_offset + j;
                         if (p.beta == 0.0f) {
                             dst[0] = p.alpha * dots[0];
                             dst[1] = p.alpha * dots[1];
