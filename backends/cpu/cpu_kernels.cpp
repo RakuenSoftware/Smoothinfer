@@ -1395,7 +1395,8 @@ void gemm_quant_f32(ThreadPool& pool, const CpuFeatures& features,
         const uint32_t kc_base = std::max<uint32_t>(blk_el, (512u / blk_el) * blk_el);
         const uint32_t n_panels = (p.N + NR - 1u) / NR;
         const bool lowp_weight = (p.b_dtype == DType::BF16 || p.b_dtype == DType::FP8_E4M3 ||
-                                  p.b_dtype == DType::MXFP4);
+                                  p.b_dtype == DType::MXFP4 || p.b_dtype == DType::NVFP4 ||
+                                  p.b_dtype == DType::NVFP4_SPLIT);
         const bool use_bf16 = features.has_avx512_bf16 && (p.K % 32u == 0u) && (kc_base % 32u == 0u) &&
                               (p.M >= 16u || lowp_weight);
 
