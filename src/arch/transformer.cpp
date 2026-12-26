@@ -6435,7 +6435,7 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
                                                 .add_one = false}))) return st;
                     router_in_ptr = g4_rtr_in_buf.get();
                     if (lw.pre_ffn_norm_2.buf) {
-                        auto en2_or = ensure_scratch(fdev, fsc.shexp_out, h_bytes);
+                        auto en2_or = ensure_scratch(fdev, fsc.moe_latent, h_bytes);
                         if (!en2_or) return en2_or.status();
                         g4_exp_in_buf = *en2_or;
                         if (!(st = fdev.op_rmsnorm(fs, *h_buf, *lw.pre_ffn_norm_2.buf, *g4_exp_in_buf,
@@ -6521,15 +6521,15 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
                                 auto sg_or = ensure_scratch(fdev, fsc.q, sff_bytes);
                                 if (sg_or) {
                                     act_ok = fdev.op_gemm(fs, *ffn_norm_out, *lw.shexp_gate.buf, **sg_or,
-                                                          {.M = seq_q, .N = sff, .K = H, .trans_b = true, .b_dtype = lw.shexp_gate.dtype}).is_ok() &&
+                                                          {.M = seq_q, .N = sff, .K = H, .trans_b = true, .alpha = lw.shexp_gate.tensor_scale, .b_dtype = lw.shexp_gate.dtype}).is_ok() &&
                                              fdev.op_gemm(fs, *ffn_norm_out, *lw.shexp_up.buf, **su_or,
-                                                          {.M = seq_q, .N = sff, .K = H, .trans_b = true, .b_dtype = lw.shexp_up.dtype}).is_ok() &&
+                                                          {.M = seq_q, .N = sff, .K = H, .trans_b = true, .alpha = lw.shexp_up.tensor_scale, .b_dtype = lw.shexp_up.dtype}).is_ok() &&
                                              fdev.op_silu_mul(fs, **sg_or, **su_or, **sa_or, {.count = seq_q * sff, .gelu = cfg_.use_gelu}).is_ok();
                                 }
                             }
                             if (act_ok &&
                                 fdev.op_gemm(fs, **sa_or, *lw.shexp_down.buf, **so_or,
-                                             {.M = seq_q, .N = H, .K = sff, .trans_b = true, .b_dtype = lw.shexp_down.dtype}).is_ok()) {
+                                             {.M = seq_q, .N = H, .K = sff, .trans_b = true, .alpha = lw.shexp_down.tensor_scale, .b_dtype = lw.shexp_down.dtype}).is_ok()) {
                                 bool norm_ok = true;
                                 if (lw.post_ffn_norm_1.buf) {
                                     norm_ok = fdev.op_rmsnorm(fs, **so_or, *lw.post_ffn_norm_1.buf, **so_or,
@@ -6847,18 +6847,18 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
                             auto sg_or = ensure_scratch(fdev, fsc.q, sff_bytes);
                             if (!sg_or) return sg_or.status();
                             if (!(st = fdev.op_gemm(fs, *ffn_norm_out, *lw.shexp_gate.buf, **sg_or,
-                                                    {.M = seq_q, .N = sff, .K = H, .trans_b = true, .b_dtype = lw.shexp_gate.dtype}))) return st;
+                                                    {.M = seq_q, .N = sff, .K = H, .trans_b = true, .alpha = lw.shexp_gate.tensor_scale, .b_dtype = lw.shexp_gate.dtype}))) return st;
                             if (!(st = fdev.op_gemm(fs, *ffn_norm_out, *lw.shexp_up.buf, **su_or,
-                                                    {.M = seq_q, .N = sff, .K = H, .trans_b = true, .b_dtype = lw.shexp_up.dtype}))) return st;
+                                                    {.M = seq_q, .N = sff, .K = H, .trans_b = true, .alpha = lw.shexp_up.tensor_scale, .b_dtype = lw.shexp_up.dtype}))) return st;
                             if (!(st = fdev.op_silu_mul(fs, **sg_or, **su_or, **sa_or, {.count = seq_q * sff, .gelu = cfg_.use_gelu}))) return st;
                         }
                     } else {
                         if (!(st = fdev.op_gemm(fs, *ffn_norm_out, *lw.shexp_up.buf, **su_or,
-                                                {.M = seq_q, .N = sff, .K = H, .trans_b = true, .b_dtype = lw.shexp_up.dtype}))) return st;
+                                                {.M = seq_q, .N = sff, .K = H, .trans_b = true, .alpha = lw.shexp_up.tensor_scale, .b_dtype = lw.shexp_up.dtype}))) return st;
                         if (!(st = run_relu_clamp_sqr(fdev, **su_or, **sa_or, seq_q * sff))) return st;
                     }
                     if (!(st = fdev.op_gemm(fs, **sa_or, *lw.shexp_down.buf, **so_or,
-                                            {.M = seq_q, .N = H, .K = sff, .trans_b = true, .b_dtype = lw.shexp_down.dtype}))) return st;
+                                            {.M = seq_q, .N = H, .K = sff, .trans_b = true, .alpha = lw.shexp_down.tensor_scale, .b_dtype = lw.shexp_down.dtype}))) return st;
                     if (lw.shexp_gate_inp.buf) {
                         auto sc_or = ensure_scratch(fdev, fsc.shexp_sg, static_cast<std::size_t>(seq_q) * sizeof(float));
                         if (!sc_or) return sc_or.status();
