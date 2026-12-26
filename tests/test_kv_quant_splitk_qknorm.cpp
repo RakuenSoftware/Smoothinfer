@@ -211,6 +211,173 @@ int main() {
             // FP16 Tensor Core FlashAttention-2 (mma.m16n8k16) rounds Q/K/V/P to FP16 (~1.1e-4 vs FP32 CPU).
             check(diff < 5e-4f, "FlashAttention-2 tiled prefill parity");
         }
+
+        // 3c. Verify Split-K Multi-Q INT8 TC FA2 (seq_q=16, seq_kv=320, gqa=16, hd=128, sliding_window=256)
+        //     for both I8 and NVFP4 KV caches (DFlash2 long-context verify path)!
+        constexpr uint32_t sq16 = 16, skv320 = 320, nh32 = 32, nkv2 = 2, hd128 = 128;
+        std::vector<float> q16(sq16 * nh32 * hd128);
+        std::vector<float> k320(skv320 * nkv2 * hd128), v320(skv320 * nkv2 * hd128);
+        for (std::size_t i = 0; i < q16.size(); ++i)  q16[i]  = std::sin(static_cast<float>(i) * 0.073f) * 0.5f;
+        for (std::size_t i = 0; i < k320.size(); ++i) k320[i] = std::cos(static_cast<float>(i) * 0.061f) * 0.5f;
+        for (std::size_t i = 0; i < v320.size(); ++i) v320[i] = std::sin(static_cast<float>(i) * 0.047f) * 0.5f;
+        for (si::KVDType dt : {si::KVDType::I8, si::KVDType::NVFP4}) {
+            const std::size_t stride = si::kv_head_stride_bytes(dt, hd128);
+            std::vector<uint8_t> ke(skv320 * nkv2 * stride), ve(skv320 * nkv2 * stride);
+            si::kv_encode_heads(dt, k320.data(), ke.data(), skv320 * nkv2, hd128);
+            si::kv_encode_heads(dt, v320.data(), ve.data(), skv320 * nkv2, hd128);
+            auto run_sk16 = [&](si::Device* dev) -> std::vector<float> {
+                auto qb = *dev->allocate(q16.size() * sizeof(float));
+                auto kb = *dev->allocate(ke.size());
+                auto vb = *dev->allocate(ve.size());
+                auto ob = *dev->allocate(q16.size() * sizeof(float));
+                check(dev->copy_to_device(*qb, 0, q16.data(), qb->size_bytes()).is_ok(), "sk16 q");
+                check(dev->copy_to_device(*kb, 0, ke.data(), kb->size_bytes()).is_ok(), "sk16 k");
+                check(dev->copy_to_device(*vb, 0, ve.data(), vb->size_bytes()).is_ok(), "sk16 v");
+                si::AttentionParams ap{};
+                ap.seq_q = sq16; ap.seq_kv = skv320; ap.n_heads = nh32; ap.n_kv_heads = nkv2;
+                ap.head_dim = hd128; ap.pos_offset = skv320 - sq16; ap.causal = true;
+                ap.sliding_window = 256; ap.kv_dtype = dt;
+                check(dev->op_attention(dev->default_stream(), *qb, *kb, *vb, *ob, ap).is_ok(), "sk16 attn");
+                check(dev->synchronize().is_ok(), "sk16 sync");
+                std::vector<float> o(q16.size());
+                check(dev->copy_from_device(o.data(), *ob, 0, ob->size_bytes()).is_ok(), "sk16 dl");
+                return o;
+            };
+            auto o_cpu = run_sk16(cpu);
+            auto o_gpu = run_sk16(gpu);
+            const float diff = max_abs_diff(o_cpu, o_gpu);
+            std::printf("  [SplitK-FA2-M16 %-5s] cpu_vs_%s_diff=%.6f\n",
+                        si::kv_dtype_name(dt), gpu->info().id.c_str(), diff);
+            check(diff < 0.01f, "Split-K Multi-Q INT8 TC FA2 parity");
+        }
+
+        // 3d. Verify Qwen4 exact geometry (hd=256, n_heads=16, n_kv_heads=2, gqa=8, rope_dim=64)
+        //     with realistic channel outliers across NVFP4 KV store, SplitK-GQA (M=1, M=3),
+        //     Split-K Multi-Q INT8 TC FA2 (M=12), and Prefill INT8 TC FA2 (M=64)!
+        {
+            constexpr uint32_t hd256 = 256, nh16 = 16, nkv2_q4 = 2, skv320_q4 = 320;
+            std::vector<float> k256(skv320_q4 * nkv2_q4 * hd256);
+            std::vector<float> v256(skv320_q4 * nkv2_q4 * hd256);
+            for (uint32_t t = 0; t < skv320_q4; ++t) {
+                for (uint32_t h = 0; h < nkv2_q4; ++h) {
+                    for (uint32_t d = 0; d < hd256; ++d) {
+                        const std::size_t idx = (static_cast<std::size_t>(t) * nkv2_q4 + h) * hd256 + d;
+                        const float outlier = ((d >= 48u && d < 64u) || (d >= 192u && d < 208u)) ? 6.0f : 0.4f;
+                        k256[idx] = std::cos(static_cast<float>(idx) * 0.053f) * outlier;
+                        v256[idx] = std::sin(static_cast<float>(idx) * 0.041f) * outlier;
+                    }
+                }
+            }
+            const std::size_t stride256 = si::kv_head_stride_bytes(si::KVDType::NVFP4, hd256);
+            std::vector<uint8_t> ke256(skv320_q4 * nkv2_q4 * stride256);
+            std::vector<uint8_t> ve256(skv320_q4 * nkv2_q4 * stride256);
+            si::kv_encode_heads(si::KVDType::NVFP4, k256.data(), ke256.data(), skv320_q4 * nkv2_q4, hd256);
+            si::kv_encode_heads(si::KVDType::NVFP4, v256.data(), ve256.data(), skv320_q4 * nkv2_q4, hd256);
+
+            // Verify fused op_qk_norm_rope_kv_store with hd=256, partial rope_dim=64, NVFP4 KV!
+            {
+                constexpr uint32_t tok_q4 = 4;
+                std::vector<float> q_in(tok_q4 * nh16 * hd256);
+                std::vector<float> k_in(tok_q4 * nkv2_q4 * hd256);
+                std::vector<float> v_in(tok_q4 * nkv2_q4 * hd256);
+                std::vector<float> qw256(hd256), kw256(hd256);
+                for (std::size_t i = 0; i < q_in.size(); ++i) q_in[i] = std::sin(static_cast<float>(i) * 0.13f);
+                for (std::size_t i = 0; i < k_in.size(); ++i) k_in[i] = std::cos(static_cast<float>(i) * 0.17f);
+                for (std::size_t i = 0; i < v_in.size(); ++i) v_in[i] = std::sin(static_cast<float>(i) * 0.11f);
+                for (uint32_t d = 0; d < hd256; ++d) {
+                    qw256[d] = 0.85f + 0.25f * std::sin(static_cast<float>(d) * 0.1f);
+                    kw256[d] = 1.05f + 0.20f * std::cos(static_cast<float>(d) * 0.1f);
+                }
+                auto qb = *gpu->allocate(q_in.size() * sizeof(float));
+                auto kb = *gpu->allocate(k_in.size() * sizeof(float));
+                auto vb = *gpu->allocate(v_in.size() * sizeof(float));
+                auto qwb = *gpu->allocate(qw256.size() * sizeof(float));
+                auto kwb = *gpu->allocate(kw256.size() * sizeof(float));
+                constexpr uint32_t pos_off_q4 = 19u;
+                auto kdst = *gpu->allocate((pos_off_q4 + tok_q4) * nkv2_q4 * stride256);
+                auto vdst = *gpu->allocate((pos_off_q4 + tok_q4) * nkv2_q4 * stride256);
+                check(gpu->copy_to_device(*qb, 0, q_in.data(), qb->size_bytes()).is_ok(), "q4 q");
+                check(gpu->copy_to_device(*kb, 0, k_in.data(), kb->size_bytes()).is_ok(), "q4 k");
+                check(gpu->copy_to_device(*vb, 0, v_in.data(), vb->size_bytes()).is_ok(), "q4 v");
+                check(gpu->copy_to_device(*qwb, 0, qw256.data(), qwb->size_bytes()).is_ok(), "q4 qw");
+                check(gpu->copy_to_device(*kwb, 0, kw256.data(), kwb->size_bytes()).is_ok(), "q4 kw");
+                si::QkNormRopeParams qp{};
+                qp.tokens = tok_q4; qp.n_q_heads = nh16; qp.n_kv_heads = nkv2_q4;
+                qp.head_dim = hd256; qp.pos_offset = 19; qp.theta = 10000000.0f;
+                qp.eps = 1e-6f; qp.neox_style = true; qp.add_one = false; qp.rope_dim = 64u;
+                si::Status fk_st = gpu->op_qk_norm_rope_kv_store(
+                    gpu->default_stream(), *qb, *kb, *vb, qwb.get(), kwb.get(), *kdst, *vdst, qp, si::KVDType::NVFP4);
+                if (fk_st.is_ok()) {
+                    check(gpu->synchronize().is_ok(), "q4 fk sync");
+                    std::vector<float> q_gpu(q_in.size());
+                    std::vector<uint8_t> kg_enc(tok_q4 * nkv2_q4 * stride256), vg_enc(tok_q4 * nkv2_q4 * stride256);
+                    check(gpu->copy_from_device(q_gpu.data(), *qb, 0, qb->size_bytes()).is_ok(), "q4 dl q");
+                    const std::size_t dst_off_b = static_cast<std::size_t>(pos_off_q4) * nkv2_q4 * stride256;
+                    check(gpu->copy_from_device(kg_enc.data(), *kdst, dst_off_b, kg_enc.size()).is_ok(), "q4 dl k");
+                    check(gpu->copy_from_device(vg_enc.data(), *vdst, dst_off_b, vg_enc.size()).is_ok(), "q4 dl v");
+                    // CPU reference: op_qk_norm_rope + kv_encode_heads
+                    auto qb_c = *cpu->allocate(q_in.size() * sizeof(float));
+                    auto kb_c = *cpu->allocate(k_in.size() * sizeof(float));
+                    auto qwb_c = *cpu->allocate(qw256.size() * sizeof(float));
+                    auto kwb_c = *cpu->allocate(kw256.size() * sizeof(float));
+                    check(cpu->copy_to_device(*qb_c, 0, q_in.data(), qb_c->size_bytes()).is_ok(), "q4 cpu q");
+                    check(cpu->copy_to_device(*kb_c, 0, k_in.data(), kb_c->size_bytes()).is_ok(), "q4 cpu k");
+                    check(cpu->copy_to_device(*qwb_c, 0, qw256.data(), qwb_c->size_bytes()).is_ok(), "q4 cpu qw");
+                    check(cpu->copy_to_device(*kwb_c, 0, kw256.data(), kwb_c->size_bytes()).is_ok(), "q4 cpu kw");
+                    check(cpu->op_qk_norm_rope(cpu->default_stream(), *qb_c, *kb_c, qwb_c.get(), kwb_c.get(), qp).is_ok(), "q4 cpu qkn");
+                    std::vector<float> q_cpu(q_in.size()), k_cpu(k_in.size());
+                    check(cpu->copy_from_device(q_cpu.data(), *qb_c, 0, qb_c->size_bytes()).is_ok(), "q4 cpu dl q");
+                    check(cpu->copy_from_device(k_cpu.data(), *kb_c, 0, kb_c->size_bytes()).is_ok(), "q4 cpu dl k");
+                    std::vector<uint8_t> kc_enc(tok_q4 * nkv2_q4 * stride256), vc_enc(tok_q4 * nkv2_q4 * stride256);
+                    si::kv_encode_heads(si::KVDType::NVFP4, k_cpu.data(), kc_enc.data(), tok_q4 * nkv2_q4, hd256);
+                    si::kv_encode_heads(si::KVDType::NVFP4, v_in.data(),  vc_enc.data(), tok_q4 * nkv2_q4, hd256);
+                    float max_kd = 0.0f, max_vd = 0.0f;
+                    std::vector<float> dh0(hd256), dh1(hd256);
+                    for (uint32_t hi = 0; hi < tok_q4 * nkv2_q4; ++hi) {
+                        si::kv_decode_head(si::KVDType::NVFP4, kc_enc.data() + hi * stride256, dh0.data(), hd256, true);
+                        si::kv_decode_head(si::KVDType::NVFP4, kg_enc.data() + hi * stride256, dh1.data(), hd256, true);
+                        max_kd = std::max(max_kd, max_abs_diff(dh0, dh1));
+                        si::kv_decode_head(si::KVDType::NVFP4, vc_enc.data() + hi * stride256, dh0.data(), hd256, true);
+                        si::kv_decode_head(si::KVDType::NVFP4, vg_enc.data() + hi * stride256, dh1.data(), hd256, true);
+                        max_vd = std::max(max_vd, max_abs_diff(dh0, dh1));
+                    }
+                    const float qd = max_abs_diff(q_cpu, q_gpu);
+                    std::printf("  [Qwen4-HD256 QK-Norm-RoPE-NVFP4] q_diff=%.6f k_diff=%.6f v_diff=%.6f\n", qd, max_kd, max_vd);
+                    check(qd < 1e-4f && max_kd < 5e-3f && max_vd < 5e-3f, "Qwen4 HD=256 QK-Norm-RoPE+NVFP4 store parity");
+                }
+            }
+
+            // Verify op_attention on Qwen4 HD=256 NVFP4 across M=1, M=3 (SplitK-GQA), M=12 (SplitK-FA2), M=64 (Prefill FA2)!
+            for (uint32_t sq_q4 : {1u, 3u, 12u, 64u}) {
+                std::vector<float> q256(static_cast<std::size_t>(sq_q4) * nh16 * hd256);
+                for (std::size_t i = 0; i < q256.size(); ++i) q256[i] = std::sin(static_cast<float>(i) * 0.067f) * 0.5f;
+                auto run_q4 = [&](si::Device* dev) -> std::vector<float> {
+                    auto qb = *dev->allocate(q256.size() * sizeof(float));
+                    auto kb = *dev->allocate(ke256.size());
+                    auto vb = *dev->allocate(ve256.size());
+                    auto ob = *dev->allocate(q256.size() * sizeof(float));
+                    check(dev->copy_to_device(*qb, 0, q256.data(), qb->size_bytes()).is_ok(), "q4 attn q");
+                    check(dev->copy_to_device(*kb, 0, ke256.data(), kb->size_bytes()).is_ok(), "q4 attn k");
+                    check(dev->copy_to_device(*vb, 0, ve256.data(), vb->size_bytes()).is_ok(), "q4 attn v");
+                    si::AttentionParams ap{};
+                    ap.seq_q = sq_q4; ap.seq_kv = skv320_q4; ap.n_heads = nh16; ap.n_kv_heads = nkv2_q4;
+                    ap.head_dim = hd256; ap.pos_offset = skv320_q4 - sq_q4; ap.causal = true;
+                    ap.kv_dtype = si::KVDType::NVFP4;
+                    check(dev->op_attention(dev->default_stream(), *qb, *kb, *vb, *ob, ap).is_ok(), "q4 attn run");
+                    check(dev->synchronize().is_ok(), "q4 attn sync");
+                    std::vector<float> o(q256.size());
+                    check(dev->copy_from_device(o.data(), *ob, 0, ob->size_bytes()).is_ok(), "q4 attn dl");
+                    return o;
+                };
+                auto o_cpu = run_q4(cpu);
+                auto o_gpu = run_q4(gpu);
+                const float diff = max_abs_diff(o_cpu, o_gpu);
+                std::printf("  [Qwen4-HD256 NVFP4 M=%-2u] cpu_vs_%s_diff=%.6f\n",
+                            sq_q4, gpu->info().id.c_str(), diff);
+                const float tol = (sq_q4 >= 12u) ? 0.02f : 5e-4f;
+                check(diff < tol, "Qwen4 HD=256 NVFP4 attention parity");
+            }
+        }
     }
 
     // 4. Fused op_qk_norm_rope: compare fused vs unfused AND CPU vs Vulkan (neox + interleaved + add_one).

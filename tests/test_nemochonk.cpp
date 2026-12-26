@@ -845,7 +845,45 @@ static void test_mxfp4_q8_1_x4_transpose_lut_parity() {
         CHECK(std::fabs(out_sp[r] - out_x4[r]) <= 1e-5f * std::max(1.0f, std::fabs(out_x4[r])),
               "vec_dot_mxfp4_q8_1_sparse_x4 must match dense x4 exactly");
     }
-    std::printf("[PASS] MXFP4 Q8_1 x4/sparse_x4 AVX2 transpose-add + E8M0 LUT parity\n");
+    // Also verify NemoChonk-95B exact shapes: dense lat_dim=768 (24 blks) and sparse ff_dim=4096 (128 blks, idx+8 prefetch).
+    for (uint32_t shape_blks : {24u, 128u}) {
+        const uint32_t sK = shape_blks * 32u;
+        std::vector<float> s_act(sK, 0.0f);
+        std::vector<BlockQ8_1> s_q8(shape_blks);
+        for (uint32_t b = 0; b < shape_blks; ++b) {
+            // Keep ~55% of blocks active for 128-blk sparse test to exercise idx+8 lookahead prefetch & tail.
+            if (shape_blks == 128u && ((b * 13u + 5u) % 10u) < 4u) continue;
+            for (uint32_t j = 0; j < 32u; ++j) s_act[b * 32u + j] = dist(rng);
+        }
+        quantize_row_q8_1(s_act.data(), s_q8.data(), sK);
+        std::vector<BlockMXFP4> s_rows[4];
+        for (int r = 0; r < 4; ++r) {
+            s_rows[r].resize(shape_blks);
+            for (uint32_t b = 0; b < shape_blks; ++b) {
+                s_rows[r][b].e = static_cast<uint8_t>(120u + ((b * 5u + r * 7u) % 15u));
+                for (int j = 0; j < 16; ++j) {
+                    s_rows[r][b].qs[j] = static_cast<uint8_t>(((b + j + r) & 0x0Fu) | (((b * 3u + j + r) & 0x0Fu) << 4));
+                }
+            }
+        }
+        float d4[4] = {};
+        vec_dot_mxfp4_q8_1_x4(s_q8.data(), s_rows[0].data(), s_rows[1].data(), s_rows[2].data(), s_rows[3].data(), sK, d4);
+        std::vector<uint16_t> s_active;
+        for (uint32_t b = 0; b < shape_blks; ++b) {
+            if (s_q8[b].d != 0.0f) s_active.push_back(static_cast<uint16_t>(b));
+        }
+        float sp4[4] = {};
+        vec_dot_mxfp4_q8_1_sparse_x4(s_q8.data(), s_active.data(), static_cast<uint32_t>(s_active.size()),
+                                     s_rows[0].data(), s_rows[1].data(), s_rows[2].data(), s_rows[3].data(), sp4);
+        for (int r = 0; r < 4; ++r) {
+            const float ref = vec_dot_mxfp4_q8_1(s_q8.data(), s_rows[r].data(), sK);
+            CHECK(std::fabs(d4[r] - ref) <= 1e-4f * std::max(1.0f, std::fabs(ref)),
+                  "NemoChonk MXFP4 dense x4 parity failed");
+            CHECK(std::fabs(sp4[r] - d4[r]) <= 1e-5f * std::max(1.0f, std::fabs(d4[r])),
+                  "NemoChonk MXFP4 sparse x4 parity failed");
+        }
+    }
+    std::printf("[PASS] MXFP4 Q8_1 x4/sparse_x4 AVX2/AVX-VNNI transpose-add + NemoChonk 768/4096 parity\n");
 }
 
 static void test_pack_mxfp4_split_layout() {

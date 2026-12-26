@@ -582,16 +582,26 @@ int main(int argc, char** argv) {
             } else if (mtp_depth >= 0) {
                 (*m_or)->set_mtp_depth(static_cast<uint32_t>(mtp_depth));
             }
-            auto draft_or = load_draft_model_if_requested();
-            if (!draft_or) {
-                std::cerr << "Draft model load failed: " << draft_or.status().to_string() << "\n";
-                return 1;
+            std::unique_ptr<si::TransformerModel> draft_ptr;
+            if (!draft_model_path.empty() && si::DFlash2Drafter::is_dflash2_checkpoint(draft_model_path)) {
+                si::Status dst = (*m_or)->load_dflash2_model(draft_model_path);
+                if (!dst) {
+                    std::cerr << "DFlash2 drafter load failed: " << dst.to_string() << "\n";
+                    return 1;
+                }
+            } else {
+                auto draft_or = load_draft_model_if_requested();
+                if (!draft_or) {
+                    std::cerr << "Draft model load failed: " << draft_or.status().to_string() << "\n";
+                    return 1;
+                }
+                draft_ptr = std::move(*draft_or);
             }
             const std::string mid = !model_alias.empty()
                                         ? model_alias
                                         : std::filesystem::path(model_path).stem().string();
             std::cout << "Loaded chat model '" << mid << "'\n" << plan_or->summary();
-            st = scheduler.add_model(mid, "chat", std::move(*m_or), std::move(*draft_or), draft_k);
+            st = scheduler.add_model(mid, "chat", std::move(*m_or), std::move(draft_ptr), draft_k);
             if (!st) {
                 std::cerr << st.to_string() << "\n";
                 return 1;
@@ -862,6 +872,15 @@ int main(int argc, char** argv) {
         model.set_mtp_depth(static_cast<uint32_t>(mtp_depth));
     }
 
+    if (!draft_model_path.empty() && si::DFlash2Drafter::is_dflash2_checkpoint(draft_model_path)) {
+        si::Status dst = model.load_dflash2_model(draft_model_path);
+        if (!dst) {
+            std::cerr << "DFlash2 drafter load failed: " << dst.to_string() << "\n";
+            return 1;
+        }
+        draft_model_path.clear();
+    }
+
     std::cout << plan_or->summary() << "\n" << prompt << std::flush;
     if (!draft_model_path.empty()) {
         auto draft_or = load_draft_model_if_requested();
@@ -923,6 +942,21 @@ int main(int argc, char** argv) {
                   << (stats.moe_gpu_cache_hits * inv) << "%), RAM=" << stats.moe_ram_cache_hits
                   << " (" << (stats.moe_ram_cache_hits * inv) << "%), NVMe=" << stats.moe_nvme_cache_hits
                   << " (" << (stats.moe_nvme_cache_hits * inv) << "%), vram_promos=" << stats.moe_expert_promotions << "]";
+    }
+    if (model.has_dflash2() && model.dflash2_stats().steps > 0) {
+        const auto& ds = model.dflash2_stats();
+        std::cerr << ", dflash2[steps=" << ds.steps
+                  << " acc=" << ds.accepted << "/" << ds.proposed
+                  << " (" << std::setprecision(1) << (ds.acceptance_rate() * 100.0) << "%)"
+                  << " tok/step=" << std::setprecision(2) << ds.avg_tokens_per_step();
+        if (ds.verify_ms > 0.0 || ds.query_ms > 0.0) {
+            std::cerr << " ctx=" << std::setprecision(1) << ds.context_ms
+                      << "ms qry=" << ds.query_ms
+                      << "ms head=" << ds.head_ms
+                      << "ms sel=" << ds.select_ms
+                      << "ms ver=" << ds.verify_ms << "ms";
+        }
+        std::cerr << "]";
     }
     if (model.mtp_stats().verify_steps > 0) {
         const auto& ms = model.mtp_stats();

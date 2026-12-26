@@ -1278,12 +1278,13 @@ float vec_dot_mxfp4_q8_1_avxvnni(const BlockQ8_1* a, const void* b_row, uint32_t
     return total;
 }
 
+template <bool Sparse>
 __attribute__((target("avx2,avxvnni,fma")))
-void vec_dot_mxfp4_q8_1_x4_avxvnni(const BlockQ8_1* a,
-                                   const uint16_t* active_blks, uint32_t n_iter,
-                                   const void* r0, const void* r1,
-                                   const void* r2, const void* r3,
-                                   float out[4]) noexcept {
+void vec_dot_mxfp4_q8_1_x4_avxvnni_impl(const BlockQ8_1* a,
+                                        const uint16_t* active_blks, uint32_t n_iter,
+                                        const void* r0, const void* r1,
+                                        const void* r2, const void* r3,
+                                        float out[4]) noexcept {
     const auto* b0 = static_cast<const BlockMXFP4*>(r0);
     const auto* b1 = static_cast<const BlockMXFP4*>(r1);
     const auto* b2 = static_cast<const BlockMXFP4*>(r2);
@@ -1296,16 +1297,17 @@ void vec_dot_mxfp4_q8_1_x4_avxvnni(const BlockQ8_1* a,
     __m128 acc = _mm_setzero_ps();
 
     for (uint32_t idx = 0; idx < n_iter; ++idx) {
-        const uint32_t b = active_blks ? static_cast<uint32_t>(active_blks[idx]) : idx;
-        if (idx + 2u < n_iter) {
-            const uint32_t bp = active_blks ? static_cast<uint32_t>(active_blks[idx + 2u]) : (idx + 2u);
-            _mm_prefetch(reinterpret_cast<const char*>(&b0[bp]), _MM_HINT_T0);
-            _mm_prefetch(reinterpret_cast<const char*>(&b1[bp]), _MM_HINT_T0);
-            _mm_prefetch(reinterpret_cast<const char*>(&b2[bp]), _MM_HINT_T0);
-            _mm_prefetch(reinterpret_cast<const char*>(&b3[bp]), _MM_HINT_T0);
+        const uint32_t b = Sparse ? static_cast<uint32_t>(active_blks[idx]) : idx;
+        if constexpr (Sparse) {
+            if (idx + 8u < n_iter) {
+                const uint32_t bp = static_cast<uint32_t>(active_blks[idx + 8u]);
+                _mm_prefetch(reinterpret_cast<const char*>(&b0[bp]), _MM_HINT_T0);
+                _mm_prefetch(reinterpret_cast<const char*>(&b1[bp]), _MM_HINT_T0);
+                _mm_prefetch(reinterpret_cast<const char*>(&b2[bp]), _MM_HINT_T0);
+                _mm_prefetch(reinterpret_cast<const char*>(&b3[bp]), _MM_HINT_T0);
+            }
         }
         const float da = a[b].d;
-        if (!active_blks && da == 0.0f) continue;
 
         const __m256i av = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a[b].qs));
 
@@ -2415,7 +2417,7 @@ void vec_dot_mxfp4_q8_1_x4(const BlockQ8_1* a_q8,
                                      __builtin_cpu_supports("avxvnni") != 0 &&
                                      __builtin_cpu_supports("fma") != 0);
     if (has_avxvnni) {
-        vec_dot_mxfp4_q8_1_x4_avxvnni(a_q8, nullptr, nb, row0, row1, row2, row3, out);
+        vec_dot_mxfp4_q8_1_x4_avxvnni_impl<false>(a_q8, nullptr, nb, row0, row1, row2, row3, out);
         return;
     }
 #endif
@@ -2449,7 +2451,7 @@ void vec_dot_mxfp4_q8_1_sparse_x4(const BlockQ8_1* a_q8,
                                      __builtin_cpu_supports("avxvnni") != 0 &&
                                      __builtin_cpu_supports("fma") != 0);
     if (has_avxvnni) {
-        vec_dot_mxfp4_q8_1_x4_avxvnni(a_q8, active_blks, n_active, row0, row1, row2, row3, out);
+        vec_dot_mxfp4_q8_1_x4_avxvnni_impl<true>(a_q8, active_blks, n_active, row0, row1, row2, row3, out);
         return;
     }
 #endif

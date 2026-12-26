@@ -374,7 +374,10 @@ Status TransformerModel::load_qwen4_mtp(const ModelArchive& archive, Device& dev
         const char* v = std::getenv("SI_DISABLE_MTP_2BIT");
         return v && v[0] == '1';
     }();
-    if (!disable_2bit && lm_head_.buf && lm_head_.dtype == DType::Q8_0 && H == 2048u) {
+    const bool dhead_dtype_ok = (lm_head_.dtype == DType::Q8_0 || lm_head_.dtype == DType::Q6_K ||
+                                 lm_head_.dtype == DType::Q5_K || lm_head_.dtype == DType::Q4_K ||
+                                 lm_head_.dtype == DType::Q4_0);
+    if (!disable_2bit && lm_head_.buf && dhead_dtype_ok && H == 2048u) {
         const uint64_t fv = dev.query_free_mem_bytes();
         // Leave >= 95 MiB headroom for 63 MiB GDN snapshots + verify scratch!
         const uint64_t reserve = 185ULL * 1024ULL * 1024ULL;
@@ -1423,6 +1426,7 @@ StatusOr<std::vector<int32_t>> TransformerModel::generate_qwen4_mtp(
         esc.qg.reset(); esc.q.reset(); esc.q_gate.reset(); esc.k.reset(); esc.v.reset(); esc.attn_out.reset();
         esc.gdn_qkvz.reset(); esc.gdn_ba.reset(); esc.gdn_out.reset(); esc.proj_out.reset();
         esc.moe_logits.reset(); esc.moe_out.reset(); esc.ple_emb.reset();
+        esc.hc_n.reset(); esc.hc_lo_inj.reset(); esc.hc_lo.reset(); esc.hc_gate.reset(); esc.hc_x.reset();
         esc.hc_inj.reset(); esc.hc_inj_b.reset(); esc.gate.reset(); esc.up.reset(); esc.act.reset();
         esc.shexp_gate.reset(); esc.shexp_up.reset(); esc.shexp_act.reset(); esc.shexp_out.reset();
         qwen4_mtp_.h_norm_b.reset(); qwen4_mtp_.e_raw_b.reset(); qwen4_mtp_.e_norm_b.reset();
@@ -1481,6 +1485,10 @@ StatusOr<std::vector<int32_t>> TransformerModel::generate_qwen4_mtp(
         if (!ensure_scratch(dev, esc.h_b, max_st_b) ||
             !ensure_scratch(dev, esc.norm, max_h_b) ||
             !ensure_scratch(dev, esc.post_norm, max_h_b) ||
+            !ensure_scratch(dev, esc.hc_n, max_st_b) ||
+            !ensure_scratch(dev, esc.hc_gate, max_st_b) ||
+            !ensure_scratch(dev, esc.hc_lo, static_cast<std::size_t>(max_m) * std::max<uint32_t>(1u, cfg_.hc_low_rank) * sizeof(float)) ||
+            !ensure_scratch(dev, esc.hc_lo_inj, static_cast<std::size_t>(max_m) * (cfg_.hc_low_rank + HC) * sizeof(float)) ||
             !ensure_scratch(dev, esc.hc_inj, static_cast<std::size_t>(max_m) * HC * sizeof(float)) ||
             !ensure_scratch(dev, esc.hc_inj_b, static_cast<std::size_t>(max_m) * HC * sizeof(float)) ||
             !ensure_scratch(dev, esc.qg, 2u * max_q_b) ||
@@ -1495,7 +1503,12 @@ StatusOr<std::vector<int32_t>> TransformerModel::generate_qwen4_mtp(
             !ensure_scratch(dev, esc.proj_out, max_h_b) ||
             !ensure_scratch(dev, esc.moe_logits, max_mlog_b) ||
             !ensure_scratch(dev, esc.moe_out, max_h_b) ||
+            !ensure_scratch(dev, esc.moe_shortcut, max_h_b) ||
             !ensure_scratch(dev, esc.h_a, max_st_b) ||
+            !ensure_scratch(dev, esc.ids, static_cast<std::size_t>(max_m) * sizeof(int32_t)) ||
+            !ensure_scratch(dev, esc.lm_norm, max_h_b) ||
+            !ensure_scratch(dev, esc.logits, static_cast<std::size_t>(max_m) * cfg_.vocab_size * sizeof(float)) ||
+            (ple_table_.valid() && !ensure_scratch(dev, esc.ple_emb, static_cast<std::size_t>(max_m) * ple_state_.embed_dim() * sizeof(float))) ||
             !ensure_scratch(dev, qwen4_mtp_.h_norm_b, max_st_b) ||
             !ensure_scratch(dev, qwen4_mtp_.e_raw_b, max_h_b) ||
             !ensure_scratch(dev, qwen4_mtp_.e_norm_b, max_h_b) ||

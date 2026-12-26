@@ -23,6 +23,7 @@
 #include "argmax_spv.hpp"
 #include "attention_prefill_spv.hpp"
 #include "attention_prefill_wmma_spv.hpp"
+#include "attention_prefill_wmma_hd512_spv.hpp"
 #include "attention_reduce_spv.hpp"
 #include "attention_splitk_gqa_spv.hpp"
 #include "attention_splitk_spv.hpp"
@@ -53,6 +54,9 @@
 #include "rmsnorm_spv.hpp"
 #include "rope_spv.hpp"
 #include "scale_bias_add_spv.hpp"
+#include "moe_topk_softmax_spv.hpp"
+#include "moe_gate_up_act_nvfp4_spv.hpp"
+#include "moe_down_reduce_nvfp4_spv.hpp"
 #include "silu_mul_f16_spv.hpp"
 #include "silu_mul_spv.hpp"
 #include "softmax_spv.hpp"
@@ -223,15 +227,22 @@ public:
             destroy_pipeline(pipe_attention_512_);
             destroy_pipeline(pipe_attention_prefill_);
             for (auto& ap : pipe_attention_prefill_wmma_) destroy_pipeline(ap);
+            destroy_pipeline(pipe_attention_prefill_wmma_512_);
             destroy_pipeline(pipe_attention_splitk_);
             destroy_pipeline(pipe_attention_splitk_512_);
             for (auto& gp : pipe_attention_splitk_gqa_) destroy_pipeline(gp);
+            destroy_pipeline(pipe_attention_splitk_gqa_256_g2_);
+            destroy_pipeline(pipe_attention_splitk_gqa_512_g2_);
+            destroy_pipeline(pipe_attention_splitk_gqa_512_g4_);
             destroy_pipeline(pipe_attention_reduce_);
             destroy_pipeline(pipe_kv_store_);
             destroy_pipeline(pipe_qk_norm_rope_);
             destroy_pipeline(pipe_qk_norm_rope_kv_store_);
             destroy_pipeline(pipe_embedding_);
             destroy_pipeline(pipe_scale_bias_add_);
+            destroy_pipeline(pipe_moe_topk_softmax_);
+            destroy_pipeline(pipe_moe_gate_up_act_nvfp4_);
+            destroy_pipeline(pipe_moe_down_reduce_nvfp4_);
             if (fence_ != VK_NULL_HANDLE) vkDestroyFence(device_, fence_, nullptr);
             if (desc_pool_ != VK_NULL_HANDLE) vkDestroyDescriptorPool(device_, desc_pool_, nullptr);
             if (cmd_pool_ != VK_NULL_HANDLE) vkDestroyCommandPool(device_, cmd_pool_, nullptr);
@@ -512,6 +523,9 @@ public:
             has_attn_wmma_256_ = has_attn_wmma_ &&
                              create_pipeline(spirv::attention_prefill_wmma_spv, spirv::attention_prefill_wmma_spv_words,
                                              4, 44, pipe_attention_prefill_wmma_[2], 32u, true, 256u).is_ok();
+            has_attn_wmma_512_ = has_attn_wmma_ &&
+                             create_pipeline(spirv::attention_prefill_wmma_hd512_spv, spirv::attention_prefill_wmma_hd512_spv_words,
+                                             4, 44, pipe_attention_prefill_wmma_512_, 32u).is_ok();
         }
         if (!(st = create_pipeline(spirv::attention_spv, spirv::attention_spv_words, 4, 44, pipe_attention_, w32, true, 8u))) return st;
         if (!(st = create_pipeline(spirv::attention_spv, spirv::attention_spv_words, 4, 44, pipe_attention_512_, w32, true, 16u))) return st;
@@ -523,11 +537,19 @@ public:
             has_splitk_gqa_ = true;
             for (uint32_t gi = 0u; gi < 3u; ++gi) {
                 if (!create_pipeline(spirv::attention_splitk_gqa_spv, spirv::attention_splitk_gqa_spv_words,
-                                     5, 36, pipe_attention_splitk_gqa_[gi], 32u, true, kGqaVals[gi])) {
+                                     5, 36, pipe_attention_splitk_gqa_[gi], 32u, true, kGqaVals[gi], true, 4u)) {
                     has_splitk_gqa_ = false;
                     break;
                 }
             }
+            has_splitk_gqa_256_ = has_splitk_gqa_ &&
+                create_pipeline(spirv::attention_splitk_gqa_spv, spirv::attention_splitk_gqa_spv_words,
+                                5, 36, pipe_attention_splitk_gqa_256_g2_, 32u, true, 2u, true, 8u).is_ok();
+            has_splitk_gqa_512_ = has_splitk_gqa_ &&
+                create_pipeline(spirv::attention_splitk_gqa_spv, spirv::attention_splitk_gqa_spv_words,
+                                5, 36, pipe_attention_splitk_gqa_512_g2_, 32u, true, 2u, true, 16u).is_ok() &&
+                create_pipeline(spirv::attention_splitk_gqa_spv, spirv::attention_splitk_gqa_spv_words,
+                                5, 36, pipe_attention_splitk_gqa_512_g4_, 32u, true, 4u, true, 16u).is_ok();
         }
         if (!(st = create_pipeline(spirv::attention_reduce_spv, spirv::attention_reduce_spv_words, 3, 16, pipe_attention_reduce_))) return st;
         if (!(st = create_pipeline(spirv::kv_store_spv, spirv::kv_store_spv_words, 4, 20, pipe_kv_store_, w32))) return st;
@@ -537,6 +559,15 @@ public:
         }
         if (!(st = create_pipeline(spirv::embedding_spv, spirv::embedding_spv_words, 3, 20, pipe_embedding_))) return st;
         if (!(st = create_pipeline(spirv::scale_bias_add_spv, spirv::scale_bias_add_spv_words, 2, 16, pipe_scale_bias_add_))) return st;
+        if (has_subgroup_size_32_) {
+            has_moe_nvfp4_ =
+                create_pipeline(spirv::moe_topk_softmax_spv, spirv::moe_topk_softmax_spv_words,
+                                4, 20, pipe_moe_topk_softmax_, 32u).is_ok() &&
+                create_pipeline(spirv::moe_gate_up_act_nvfp4_spv, spirv::moe_gate_up_act_nvfp4_spv_words,
+                                5, 20, pipe_moe_gate_up_act_nvfp4_, 32u).is_ok() &&
+                create_pipeline(spirv::moe_down_reduce_nvfp4_spv, spirv::moe_down_reduce_nvfp4_spv_words,
+                                5, 16, pipe_moe_down_reduce_nvfp4_, 32u).is_ok();
+        }
 
         // Populate DeviceInfo.
         info_.id = "vulkan:" + std::to_string(index_);
@@ -1434,16 +1465,24 @@ public:
                 } spc{min_kv, max_kv, p.n_heads, p.n_kv_heads, p.head_dim, num_splits, scale, p.logit_softcap, kv_dt};
                 const uint32_t gqa_ratio = (p.n_kv_heads > 0u && (p.n_heads % p.n_kv_heads) == 0u)
                                                ? (p.n_heads / p.n_kv_heads) : 1u;
-                int gqa_idx = -1;
-                if (has_splitk_gqa_ && p.head_dim <= 128u && kv_dt != 3u && kv_dt != 4u) {
-                    if (gqa_ratio == 2u) gqa_idx = 0;
-                    else if (gqa_ratio == 4u) gqa_idx = 1;
-                    else if (gqa_ratio == 8u) gqa_idx = 2;
-                }
                 Status st;
-                if (gqa_idx >= 0) {
-                    st = dispatch_compute(pipe_attention_splitk_gqa_[gqa_idx], {&q, &k, &v, attn_po_buf_.get(), attn_ml_buf_.get()},
-                                          &spc, sizeof(spc), p.n_kv_heads, num_splits, 1, (1u << 3) | (1u << 4));
+                const PipelineBundle* gqa_pipe = nullptr;
+                uint32_t gqa_sub = 1u;
+                if (has_splitk_gqa_ && kv_dt != 3u && kv_dt != 4u && gqa_ratio >= 2u) {
+                    if (p.head_dim <= 128u) {
+                        if ((gqa_ratio % 8u) == 0u)      { gqa_pipe = &pipe_attention_splitk_gqa_[2]; gqa_sub = 8u; }
+                        else if ((gqa_ratio % 4u) == 0u) { gqa_pipe = &pipe_attention_splitk_gqa_[1]; gqa_sub = 4u; }
+                        else if ((gqa_ratio % 2u) == 0u) { gqa_pipe = &pipe_attention_splitk_gqa_[0]; gqa_sub = 2u; }
+                    } else if (p.head_dim <= 256u && has_splitk_gqa_256_ && (gqa_ratio % 2u) == 0u) {
+                        gqa_pipe = &pipe_attention_splitk_gqa_256_g2_; gqa_sub = 2u;
+                    } else if (p.head_dim <= 512u && has_splitk_gqa_512_) {
+                        if ((gqa_ratio % 4u) == 0u)      { gqa_pipe = &pipe_attention_splitk_gqa_512_g4_; gqa_sub = 4u; }
+                        else if ((gqa_ratio % 2u) == 0u) { gqa_pipe = &pipe_attention_splitk_gqa_512_g2_; gqa_sub = 2u; }
+                    }
+                }
+                if (gqa_pipe) {
+                    st = dispatch_compute(*gqa_pipe, {&q, &k, &v, attn_po_buf_.get(), attn_ml_buf_.get()},
+                                          &spc, sizeof(spc), p.n_heads / gqa_sub, num_splits, 1, (1u << 3) | (1u << 4));
                 } else {
                     const auto& sp_pipe = (p.head_dim <= 256u) ? pipe_attention_splitk_ : pipe_attention_splitk_512_;
                     st = dispatch_compute(sp_pipe, {&q, &k, &v, attn_po_buf_.get(), attn_ml_buf_.get()},
@@ -1474,6 +1513,12 @@ public:
         } pc{p.seq_q, p.seq_kv, p.n_heads, p.n_kv_heads, p.head_dim, p.pos_offset, scale,
              p.causal ? 1u : 0u, p.sliding_window, p.logit_softcap, kv_dt};
         // Hardware RDNA3 WMMA FlashAttention-2 prefill (Br=64 x Bc=32) for F32/F16/I8 KV!
+        if (has_attn_wmma_512_ && p.seq_q >= 4u && p.head_dim == 512u &&
+            (kv_dt <= 2u || kv_dt == 5u)) {
+            const uint32_t gx = (p.seq_q + 15u) / 16u;
+            return dispatch_compute(pipe_attention_prefill_wmma_512_, {&q, &k, &v, &out},
+                                    &pc, sizeof(pc), gx, p.n_heads, 1, 1u << 3);
+        }
         if (has_attn_wmma_ && p.seq_q >= 16u &&
             (p.head_dim == 64u || p.head_dim == 128u || (p.head_dim == 256u && has_attn_wmma_256_)) &&
             (kv_dt <= 2u || kv_dt == 5u) && p.logit_softcap == 0.0f) {
@@ -1489,6 +1534,86 @@ public:
         }
         const uint32_t gx = p.seq_q * p.n_heads;
         return dispatch_compute(p.head_dim <= 256u ? pipe_attention_ : pipe_attention_512_, {&q, &k, &v, &out}, &pc, sizeof(pc), gx, 1, 1, 1u << 3);
+    }
+
+    Status op_moe_fused_ffn(Stream&,
+                            const Buffer& x, const Buffer& router_logits,
+                            const Buffer& gate_exps, const Buffer& up_exps,
+                            const Buffer& down_exps, Buffer& out,
+                            const MoeFusedParams& p,
+                            const Buffer* shexp_gate = nullptr,
+                            const Buffer* shexp_up = nullptr,
+                            const Buffer* shexp_down = nullptr,
+                            const Buffer* shexp_gate_inp = nullptr,
+                            const Buffer* router_bias = nullptr,
+                            const Buffer* expert_slot_map = nullptr,
+                            const Buffer* host_up_exps = nullptr,
+                            const Buffer* host_down_exps = nullptr,
+                            void* cputail_slot_dev = nullptr,
+                            uint32_t* cputail_dseq = nullptr,
+                            uint32_t* cputail_hits = nullptr,
+                            const Buffer* host_gate_exps = nullptr) override {
+        (void)shexp_up; (void)shexp_down; (void)shexp_gate_inp;
+        (void)host_up_exps; (void)host_down_exps; (void)host_gate_exps;
+        (void)cputail_slot_dev; (void)cputail_dseq; (void)cputail_hits;
+        if (p.M == 0u || p.H == 0u || p.FF == 0u || p.num_experts == 0u || p.top_k == 0u) return Status::ok();
+        if (!has_moe_nvfp4_ || p.non_gated || p.sigmoid_gating || shexp_gate != nullptr ||
+            expert_slot_map != nullptr || p.accumulate_out ||
+            p.gate_dtype != DType::NVFP4 || p.up_dtype != DType::NVFP4 || p.down_dtype != DType::NVFP4 ||
+            (p.H & 63u) != 0u || (p.FF & 63u) != 0u || p.num_experts > 512u || p.top_k > 16u) {
+            return Status::unimplemented("vulkan op_moe_fused_ffn supports NVFP4 gated MoE (E<=512, K<=16)");
+        }
+        if (p.preselected_topk && router_bias == nullptr) {
+            return Status::invalid_argument("vulkan op_moe_fused_ffn preselected_topk requires top_weights in router_bias");
+        }
+
+        const Buffer* top_ids_buf = &router_logits;
+        const Buffer* top_w_buf   = router_bias;
+        if (!p.preselected_topk) {
+            const std::size_t ids_b = static_cast<std::size_t>(p.M) * p.top_k * sizeof(int32_t);
+            const std::size_t w_b   = static_cast<std::size_t>(p.M) * p.top_k * sizeof(float);
+            if (!moe_top_ids_ || moe_top_ids_->size_bytes() < ids_b) {
+                auto b = allocate(ids_b, MemDomain::DeviceLocal);
+                if (!b) return b.status();
+                moe_top_ids_ = std::move(*b);
+            }
+            if (!moe_top_w_ || moe_top_w_->size_bytes() < w_b) {
+                auto b = allocate(w_b, MemDomain::DeviceLocal);
+                if (!b) return b.status();
+                moe_top_w_ = std::move(*b);
+            }
+            struct TopKPush { uint32_t M, E, top_k, norm_topk, post_scale; } tpc{
+                p.M, p.num_experts, p.top_k, p.norm_topk_prob ? 1u : 0u,
+                (p.post_topk_expert_scale && router_bias != nullptr) ? 1u : 0u
+            };
+            const Buffer* ps_buf = (p.post_topk_expert_scale && router_bias != nullptr) ? router_bias : &router_logits;
+            Status st = dispatch_compute(pipe_moe_topk_softmax_,
+                                         {&router_logits, ps_buf, moe_top_ids_.get(), moe_top_w_.get()},
+                                         &tpc, sizeof(tpc), p.M, 1u, 1u, (1u << 2) | (1u << 3));
+            if (!st) return st;
+            top_ids_buf = moe_top_ids_.get();
+            top_w_buf   = moe_top_w_.get();
+        }
+
+        const std::size_t act_b = static_cast<std::size_t>(p.M) * p.top_k * p.FF * sizeof(float);
+        if (!moe_act_ || moe_act_->size_bytes() < act_b) {
+            auto b = allocate(act_b, MemDomain::DeviceLocal);
+            if (!b) return b.status();
+            moe_act_ = std::move(*b);
+        }
+
+        struct GuPush { uint32_t M, H, FF, top_k, use_gelu; } gpc{
+            p.M, p.H, p.FF, p.top_k, p.gelu ? 1u : 0u
+        };
+        Status st = dispatch_compute(pipe_moe_gate_up_act_nvfp4_,
+                                     {&x, top_ids_buf, &gate_exps, &up_exps, moe_act_.get()},
+                                     &gpc, sizeof(gpc), (p.FF + 7u) / 8u, p.top_k, p.M, 1u << 4);
+        if (!st) return st;
+
+        struct DnPush { uint32_t M, H, FF, top_k; } dpc{ p.M, p.H, p.FF, p.top_k };
+        return dispatch_compute(pipe_moe_down_reduce_nvfp4_,
+                                {moe_act_.get(), top_ids_buf, top_w_buf, &down_exps, &out},
+                                &dpc, sizeof(dpc), (p.H + 7u) / 8u, p.M, 1u, 1u << 4);
     }
 
 private:
@@ -1900,6 +2025,9 @@ private:
     bool has_wmma_f16_ = false;
     bool has_attn_wmma_ = false;
     bool has_attn_wmma_256_ = false;
+    bool has_attn_wmma_512_ = false;
+    bool has_splitk_gqa_256_ = false;
+    bool has_splitk_gqa_512_ = false;
     bool has_splitk_gqa_ = false;
     bool has_push_desc_ = false;
     VkPipeline last_bound_pipeline_ = VK_NULL_HANDLE;
@@ -1945,15 +2073,26 @@ private:
     PipelineBundle pipe_attention_{};
     PipelineBundle pipe_attention_prefill_{};
     PipelineBundle pipe_attention_prefill_wmma_[3]{};
+    PipelineBundle pipe_attention_prefill_wmma_512_{};
     PipelineBundle pipe_attention_splitk_{};
     PipelineBundle pipe_attention_splitk_512_{};
     PipelineBundle pipe_attention_splitk_gqa_[3]{};
+    PipelineBundle pipe_attention_splitk_gqa_256_g2_{};
+    PipelineBundle pipe_attention_splitk_gqa_512_g2_{};
+    PipelineBundle pipe_attention_splitk_gqa_512_g4_{};
     PipelineBundle pipe_attention_reduce_{};
     PipelineBundle pipe_kv_store_{};
     PipelineBundle pipe_qk_norm_rope_{};
     PipelineBundle pipe_qk_norm_rope_kv_store_{};
     PipelineBundle pipe_embedding_{};
     PipelineBundle pipe_scale_bias_add_{};
+    PipelineBundle pipe_moe_topk_softmax_{};
+    PipelineBundle pipe_moe_gate_up_act_nvfp4_{};
+    PipelineBundle pipe_moe_down_reduce_nvfp4_{};
+    bool has_moe_nvfp4_ = false;
+    BufferPtr moe_top_ids_;
+    BufferPtr moe_top_w_;
+    BufferPtr moe_act_;
 
     DeviceInfo info_{};
     VulkanStream stream_;

@@ -32,6 +32,7 @@ si_add_test(test_gdn_batch_disagg       test_gdn_batch_disagg.cpp)
 si_add_test(test_vision_cvec_loramerge  test_vision_cvec_loramerge.cpp)
 si_add_test(test_qwen4exp               test_qwen4exp.cpp)
 si_add_test(test_nemochonk              test_nemochonk.cpp)
+si_add_test(test_dflash2                test_dflash2.cpp)
 si_add_test(test_aimee_native           test_aimee_native.cpp)
 si_add_test(test_nvfp4_gemma4_moe       test_nvfp4_gemma4_moe.cpp)
 

@@ -337,6 +337,9 @@ struct MoeFusedParams {
     bool split_mxfp4 = false;
     // When true, accumulate into `out` without zeroing it first (used by streamed multi-tile GPU MoE prefill).
     bool accumulate_out = false;
+    // When true (with !sigmoid_gating && !preselected_topk), multiply each selected expert weight by
+    // router_bias[eid] after softmax + top-K + optional renorm (Gemma 4 per_expert_scale, zero host sync!).
+    bool post_topk_expert_scale = false;
 };
 
 // Zero-Sync GPU-Driven CPU Tail Mailbox Slot (allocated in GPU-mapped HostPinned memory on rank 0).
@@ -631,6 +634,17 @@ public:
     }
 
     // Optional fused Gate + Up + SiLU/GELU*Mul: act = act_fn(x @ W_gate^T) * (x @ W_up^T).
+    // Optional fused SiLU/GELU-mul + down-proj GEMM (e.g. direct NVFP4 quantize into cuBLASLt FP4 TC,
+    // eliminating intermediate act [M, K] DRAM write+read and saving 80+ MiB prefill scratch!).
+    virtual Status op_silu_mul_gemm(Stream& stream, const Buffer& gate, const Buffer& up,
+                                    const Buffer& w_down, Buffer& out,
+                                    uint32_t M, uint32_t N, uint32_t K,
+                                    DType down_dt, float alpha, bool gelu) {
+        (void)stream; (void)gate; (void)up; (void)w_down; (void)out;
+        (void)M; (void)N; (void)K; (void)down_dt; (void)alpha; (void)gelu;
+        return Status::unimplemented(info().id + ": op_silu_mul_gemm not implemented");
+    }
+
     virtual Status op_fused_gate_up_silu(Stream& stream, const Buffer& x,
                                          const Buffer& w_gate, const Buffer& w_up, Buffer& act,
                                          uint32_t M, uint32_t FF, uint32_t H,
@@ -1065,6 +1079,98 @@ public:
         (void)stream; (void)x; (void)signs; (void)scales; (void)lm_head_w; (void)w_dtype;
         (void)vocab; (void)K;
         return Status::unimplemented(info().id + ": op_draft_head_1bit_argmax not implemented");
+    }
+
+    // Compact Blackwell planar+swizzled NVFP4 buffer metadata (for pinned-RAM async layer streaming).
+    struct Nvfp4PlanarInfo {
+        bool active = false;
+        uint32_t N = 0;
+        uint32_t N_pad = 0;
+        uint32_t K = 0;
+        std::size_t sf_offset = 0;
+        float scale2 = 1.0f;
+    };
+    virtual StatusOr<Nvfp4PlanarInfo> get_nvfp4_planar_info(const Buffer& buf) const {
+        (void)buf;
+        return Status::unimplemented(info().id + ": get_nvfp4_planar_info not implemented");
+    }
+    virtual Status set_nvfp4_planar_info(Buffer& buf, const Nvfp4PlanarInfo& pinfo) {
+        (void)buf; (void)pinfo;
+        return Status::unimplemented(info().id + ": set_nvfp4_planar_info not implemented");
+    }
+
+    // DFlash2 block-diffusion speculative decoding GPU primitives.
+    virtual Status op_dflash_tap_copy(Stream& stream, const Buffer& residual, Buffer& tap_src,
+                                      uint32_t src_row_start, uint32_t rows, uint32_t hidden,
+                                      uint32_t tap_idx, uint32_t n_taps) {
+        (void)stream; (void)residual; (void)tap_src; (void)src_row_start;
+        (void)rows; (void)hidden; (void)tap_idx; (void)n_taps;
+        return Status::unimplemented(info().id + ": op_dflash_tap_copy not implemented");
+    }
+    virtual Status op_dflash_conv(Stream& stream, const Buffer& x, const Buffer& coef,
+                                  const Buffer& base_kernel, Buffer& out,
+                                  uint32_t rows, uint32_t hidden, uint32_t coef_pitch,
+                                  uint32_t coef_col_off, uint32_t base_row_off,
+                                  uint32_t taps, uint32_t group_size, uint32_t block_size) {
+        (void)stream; (void)x; (void)coef; (void)base_kernel; (void)out;
+        (void)rows; (void)hidden; (void)coef_pitch; (void)coef_col_off;
+        (void)base_row_off; (void)taps; (void)group_size; (void)block_size;
+        return Status::unimplemented(info().id + ": op_dflash_conv not implemented");
+    }
+    virtual Status op_dflash_conv_add_rmsnorm(Stream& stream, const Buffer& h, const Buffer& coef,
+                                              const Buffer& base_kernel, Buffer& x_res,
+                                              const Buffer& norm_w, Buffer& y_norm,
+                                              uint32_t rows, uint32_t hidden, uint32_t coef_pitch,
+                                              uint32_t coef_col_off, uint32_t base_row_off,
+                                              uint32_t taps, uint32_t group_size, uint32_t block_size,
+                                              float eps) {
+        (void)stream; (void)h; (void)coef; (void)base_kernel; (void)x_res; (void)norm_w; (void)y_norm;
+        (void)rows; (void)hidden; (void)coef_pitch; (void)coef_col_off; (void)base_row_off;
+        (void)taps; (void)group_size; (void)block_size; (void)eps;
+        return Status::unimplemented(info().id + ": op_dflash_conv_add_rmsnorm not implemented");
+    }
+    virtual Status op_dflash_kv_store(Stream& stream, const Buffer& k_f32, const Buffer& v_f32,
+                                      Buffer& ctx_k_f16, Buffer& ctx_v_f16,
+                                      uint32_t rows, uint32_t kv_dim,
+                                      uint32_t pos_start, uint32_t window) {
+        (void)stream; (void)k_f32; (void)v_f32; (void)ctx_k_f16; (void)ctx_v_f16;
+        (void)rows; (void)kv_dim; (void)pos_start; (void)window;
+        return Status::unimplemented(info().id + ": op_dflash_kv_store not implemented");
+    }
+    virtual Status op_dflash_attn(Stream& stream, const Buffer& q_f32,
+                                  const Buffer& ctx_k_f16, const Buffer& ctx_v_f16,
+                                  const Buffer& blk_k_f32, const Buffer& blk_v_f32,
+                                  Buffer& out_f32, uint32_t rows,
+                                  uint32_t ctx_start_pos, uint32_t ctx_end_pos,
+                                  uint32_t q_pos_start, uint32_t window,
+                                  uint32_t n_heads, uint32_t n_kv_heads, uint32_t head_dim,
+                                  float scale) {
+        (void)stream; (void)q_f32; (void)ctx_k_f16; (void)ctx_v_f16; (void)blk_k_f32; (void)blk_v_f32;
+        (void)out_f32; (void)rows; (void)ctx_start_pos; (void)ctx_end_pos; (void)q_pos_start;
+        (void)window; (void)n_heads; (void)n_kv_heads; (void)head_dim; (void)scale;
+        return Status::unimplemented(info().id + ": op_dflash_attn not implemented");
+    }
+    virtual Status op_row_topk(Stream& stream, const Buffer& logits,
+                               Buffer& out_ids, Buffer& out_vals,
+                               uint32_t rows, uint32_t cols, uint32_t k) {
+        (void)stream; (void)logits; (void)out_ids; (void)out_vals;
+        (void)rows; (void)cols; (void)k;
+        return Status::unimplemented(info().id + ": op_row_topk not implemented");
+    }
+    virtual Status op_gemm_nf2g32(Stream& stream, const Buffer& a, const Buffer& b_nf2,
+                                  Buffer& c, uint32_t M, uint32_t N, uint32_t K,
+                                  std::size_t sc_offset, float alpha = 1.0f) {
+        (void)stream; (void)a; (void)b_nf2; (void)c; (void)M; (void)N; (void)K;
+        (void)sc_offset; (void)alpha;
+        return Status::unimplemented(info().id + ": op_gemm_nf2g32 not implemented");
+    }
+    virtual Status op_fused_gate_up_silu_nf2g32(Stream& stream, const Buffer& a,
+                                                const Buffer& w_gate, std::size_t sc_off_g,
+                                                const Buffer& w_up, std::size_t sc_off_u,
+                                                Buffer& act_out, uint32_t M, uint32_t N, uint32_t K) {
+        (void)stream; (void)a; (void)w_gate; (void)sc_off_g; (void)w_up; (void)sc_off_u;
+        (void)act_out; (void)M; (void)N; (void)K;
+        return Status::unimplemented(info().id + ": op_fused_gate_up_silu_nf2g32 not implemented");
     }
 };
 

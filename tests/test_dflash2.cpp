@@ -1,0 +1,345 @@
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <vector>
+
+#include "arch/dflash2.h"
+#include "hal/registry.h"
+#include "plan/planner.h"
+#include "smoothinfer/quant.h"
+
+namespace {
+
+int g_fails = 0;
+
+#define CHECK(cond)                                                                      \
+    do {                                                                                 \
+        if (!(cond)) {                                                                   \
+            std::cerr << "FAIL " << __FILE__ << ":" << __LINE__ << ": " #cond << "\n";  \
+            ++g_fails;                                                                   \
+        }                                                                                \
+    } while (0)
+
+uint16_t f32_to_bf16(float v) {
+    uint32_t u = 0u;
+    std::memcpy(&u, &v, sizeof(float));
+    return static_cast<uint16_t>(u >> 16u);
+}
+
+void test_config_parse() {
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::temp_directory_path() / "si_test_dflash2_cfg";
+    fs::create_directories(dir);
+    {
+        std::ofstream ofs(dir / "config.json");
+        ofs << R"({
+  "architectures": ["DFlash2DraftModel"],
+  "hidden_size": 6656,
+  "intermediate_size": 19968,
+  "num_hidden_layers": 5,
+  "num_attention_heads": 32,
+  "num_key_value_heads": 8,
+  "head_dim": 128,
+  "rms_norm_eps": 1e-5,
+  "rope_parameters": { "rope_theta": 500000.0 },
+  "vocab_size": 202048,
+  "sliding_window": 2048,
+  "is_causal": false,
+  "dflash_config": {
+    "block_size": 16,
+    "mask_token_id": 201818,
+    "target_layer_ids": [1, 13, 25, 37, 49],
+    "conv_kernel_size": 2,
+    "conv_group_size": 16,
+    "selector_rank": 256,
+    "selector_top_k": 16
+  }
+})";
+    }
+    CHECK(si::DFlash2Drafter::is_dflash2_checkpoint(dir.string()));
+    auto cfg_or = si::DFlash2Drafter::parse_config(dir.string());
+    CHECK(cfg_or.is_ok());
+    if (cfg_or) {
+        CHECK(cfg_or->num_layers == 5u);
+        CHECK(cfg_or->hidden_size == 6656u);
+        CHECK(cfg_or->intermediate_size == 19968u);
+        CHECK(cfg_or->num_heads == 32u);
+        CHECK(cfg_or->num_kv_heads == 8u);
+        CHECK(cfg_or->head_dim == 128u);
+        CHECK(cfg_or->vocab_size == 202048u);
+        CHECK(cfg_or->block_size == 16u);
+        CHECK(cfg_or->draft_steps() == 15u);
+        CHECK(cfg_or->mask_token_id == 201818);
+        CHECK(cfg_or->conv_ng() == 416u);
+        CHECK(cfg_or->conv_coef_dim() == 1664u);
+        CHECK(cfg_or->target_layer_ids.size() == 5u);
+        CHECK(cfg_or->target_layer_ids[0] == 1u);
+        CHECK(cfg_or->target_layer_ids[4] == 49u);
+    }
+    auto est_nvfp4  = si::DFlash2Drafter::estimate_vram_bytes(dir.string(), si::DFlash2WeightMode::Nvfp4);
+    auto est_mlp    = si::DFlash2Drafter::estimate_vram_bytes(dir.string(), si::DFlash2WeightMode::Nf2Mlp);
+    auto est_mlpfc  = si::DFlash2Drafter::estimate_vram_bytes(dir.string(), si::DFlash2WeightMode::Nf2MlpFc);
+    auto est_all    = si::DFlash2Drafter::estimate_vram_bytes(dir.string(), si::DFlash2WeightMode::Nf2All);
+    CHECK(est_nvfp4.is_ok() && *est_nvfp4 > (1200ull << 20) && *est_nvfp4 < (1800ull << 20));
+    CHECK(est_mlp.is_ok() && est_mlpfc.is_ok() && est_all.is_ok());
+    CHECK(*est_all < *est_mlpfc && *est_mlpfc < *est_mlp && *est_mlp < *est_nvfp4);
+    fs::remove_all(dir);
+}
+
+void test_conv_block_masking() {
+    // 2 blocks of block_size=4 (8 rows), hidden=8, group_size=4 (NG=2), taps=2, coef_pitch=8
+    constexpr uint32_t R = 8, H = 8, G = 4, NG = 2, TAPS = 2, BLK = 4;
+    std::vector<float> x(R * H, 1.0f);
+    for (uint32_t t = 0; t < R; ++t) {
+        for (uint32_t c = 0; c < H; ++c) x[t * H + c] = static_cast<float>(t + 1);
+    }
+    std::vector<float> coef(R * (2 * TAPS * NG), 0.0f);
+    for (uint32_t t = 0; t < R; ++t) {
+        // Prepare slice [0..3]: tap0 g0=0.5, g1=1.0; tap1 g0=0.25, g1=0.75
+        coef[t * 8 + 0] = 0.5f;
+        coef[t * 8 + 1] = 1.0f;
+        coef[t * 8 + 2] = 0.25f;
+        coef[t * 8 + 3] = 0.75f;
+    }
+    std::vector<float> base(2 * TAPS * H, 0.0f);
+    for (uint32_t c = 0; c < H; ++c) {
+        base[0 * H + c] = 1.0f;
+        base[1 * H + c] = 2.0f;
+    }
+    std::vector<float> out(R * H, 0.0f);
+    si::dflash2_conv_cpu(x.data(), coef.data(), base.data(), out.data(),
+                         R, H, 8, 0, 0, TAPS, G, BLK);
+
+    // Row 0 (blk_pos=0): tap 1 masked! out[0, 0] = (1.0 + 0.5) * 1 = 1.5; out[0, 4] = (1.0 + 1.0) * 1 = 2.0
+    CHECK(std::fabs(out[0 * H + 0] - 1.5f) < 1e-5f);
+    CHECK(std::fabs(out[0 * H + 4] - 2.0f) < 1e-5f);
+    // Row 1 (blk_pos=1): tap 1 active! out[1, 0] = 1.5 * 2 + (2.0 + 0.25) * 1 = 5.25
+    CHECK(std::fabs(out[1 * H + 0] - 5.25f) < 1e-5f);
+    // Row 4 (blk_pos=0, start of block 2): tap 1 MUST be masked (no bleed from row 3)!
+    // out[4, 0] = (1.0 + 0.5) * 5 = 7.5
+    CHECK(std::fabs(out[4 * H + 0] - 7.5f) < 1e-5f);
+    // Row 5 (blk_pos=1): out[5, 0] = 1.5 * 6 + 2.25 * 5 = 20.25
+    CHECK(std::fabs(out[5 * H + 0] - 20.25f) < 1e-5f);
+}
+
+void test_selector_greedy_walk() {
+    // 2 steps, top_k=3, rank=4, vocab=6
+    constexpr uint32_t STEPS = 2, K = 3, R = 4, V = 6;
+    // pred[tok]: anchor=1 -> [1, 1, 0, 0]; tok 3 -> [0, 0, 2, 2]
+    std::vector<uint16_t> pred(V * R, f32_to_bf16(0.0f));
+    std::vector<uint16_t> succ(V * R, f32_to_bf16(0.0f));
+    pred[1 * R + 0] = f32_to_bf16(1.0f); pred[1 * R + 1] = f32_to_bf16(1.0f);
+    pred[3 * R + 2] = f32_to_bf16(2.0f); pred[3 * R + 3] = f32_to_bf16(2.0f);
+    // succ[2] = [0,0,0,0], succ[3] = [3,3,0,0], succ[4] = [0,0,5,5]
+    succ[3 * R + 0] = f32_to_bf16(3.0f); succ[3 * R + 1] = f32_to_bf16(3.0f);
+    succ[4 * R + 2] = f32_to_bf16(5.0f); succ[4 * R + 3] = f32_to_bf16(5.0f);
+
+    std::vector<float> hp(STEPS * R, 1.0f);
+    // Step 0 candidates: [2, 3, -1] with unary [5.0, 1.0, 0.0]
+    //   cand 2: score = 5.0 + 0 = 5.0
+    //   cand 3: score = 1.0 + (1*1*3 + 1*1*3) = 7.0 -> wins! (becomes pid for step 1!)
+    // Step 1 candidates: [2, 4, 5] with unary [10.0, 0.5, 20.5]
+    //   cand 2: score = 10.0 + 0 = 10.0
+    //   cand 4: score = 0.5 + (2*1*5 + 2*1*5) = 20.5 (ties with cand 5 -> lower index cand 4 wins!)
+    //   cand 5: score = 20.5 + 0 = 20.5
+    const int32_t cand[STEPS * K] = {2, 3, -1, 2, 4, 5};
+    const float unary[STEPS * K]  = {5.0f, 1.0f, 0.0f, 10.0f, 0.5f, 20.5f};
+    int32_t out[STEPS] = {-1, -1};
+    si::dflash2_select_cpu(cand, unary, hp.data(), /*anchor=*/1,
+                           pred.data(), succ.data(), out, STEPS, K, R, V);
+    CHECK(out[0] == 3);
+    CHECK(out[1] == 4);
+}
+
+class MockPlanDevice final : public si::Device {
+public:
+    explicit MockPlanDevice(si::DeviceInfo di) : info_(std::move(di)) {}
+    const si::DeviceInfo& info() const noexcept override { return info_; }
+    si::DeviceInfo& mutable_info() noexcept override { return info_; }
+    uint64_t query_free_mem_bytes() const noexcept override { return info_.mem_avail_bytes; }
+    si::StatusOr<si::BufferPtr> allocate(std::size_t, si::MemDomain) override {
+        return si::Status::unimplemented("mock");
+    }
+    si::Status copy_to_device(si::Buffer&, std::size_t, const void*, std::size_t) override {
+        return si::Status::unimplemented("mock");
+    }
+    si::Status copy_from_device(void*, const si::Buffer&, std::size_t, std::size_t) override {
+        return si::Status::unimplemented("mock");
+    }
+    si::Stream& default_stream() noexcept override { return *reinterpret_cast<si::Stream*>(0x1); }
+    si::Status synchronize() override { return si::Status::ok(); }
+private:
+    si::DeviceInfo info_;
+};
+
+void test_planner_cuda_compact_nvfp4() {
+    // Muse-Glimmer-1.5-30B-NVFP4 shape: 52 layers, H=6656, FF=19968, qd=4096, kvd=256, separate_attn_gate=true.
+    // ModelOpt sets weight_bytes_per_param = 0.625 (BlockNVFP4), while CUDA compacts to 0.5625 (planar+swizzled).
+    si::ModelConfig cfg{};
+    cfg.arch = "museglimmer";
+    cfg.num_layers = 52;
+    cfg.hidden_size = 6656;
+    cfg.intermediate_size = 19968;
+    cfg.num_heads = 32;
+    cfg.num_kv_heads = 2;
+    cfg.head_dim = 128;
+    cfg.vocab_size = 202048;
+    cfg.separate_attn_gate = true;
+    cfg.weight_bytes_per_param = 0.625f;
+
+    si::DeviceInfo cpu_info{};
+    cpu_info.id = "cpu:0";
+    cpu_info.backend_name = "cpu";
+    cpu_info.kind = si::DeviceKind::Cpu;
+    cpu_info.mem_total_bytes = 64ULL << 30;
+    cpu_info.mem_avail_bytes = 60ULL << 30;
+    cpu_info.bw_read_gbps = 50.0;
+    cpu_info.supported_ops = si::OpBit::CoreM0;
+
+    si::DeviceInfo cuda_info{};
+    cuda_info.id = "cuda:0";
+    cuda_info.backend_name = "cuda";
+    cuda_info.kind = si::DeviceKind::DiscreteGpu;
+    cuda_info.mem_total_bytes = 16ULL << 30;
+    cuda_info.mem_avail_bytes = static_cast<uint64_t>(15.3 * 1024.0 * 1024.0 * 1024.0);
+    cuda_info.bw_read_gbps = 930.0;
+    cuda_info.supported_ops = si::OpBit::CoreM0;
+
+    si::DeviceInfo vk_info = cuda_info;
+    vk_info.id = "vulkan:0";
+    vk_info.backend_name = "vulkan";
+
+    MockPlanDevice cpu(cpu_info);
+    MockPlanDevice cuda(cuda_info);
+    MockPlanDevice vk(vk_info);
+
+    // CUDA compacts NVFP4 -> 0.5625 B/param -> all 52 layers + lm_head fit 100% on cuda:0 (0 cuts!)
+    auto p_cuda = si::PlacementPlanner::plan(cfg, {&cuda, &cpu});
+    CHECK(p_cuda.is_ok());
+    if (p_cuda) {
+        CHECK(p_cuda->cross_device_cuts == 0u);
+        CHECK(p_cuda->lm_head_device == &cuda);
+        for (const auto& lp : p_cuda->layers) CHECK(lp.attn_device == &cuda);
+    }
+
+    // Vulkan keeps BlockNVFP4 -> 0.625 B/param -> spills overflow layers onto cpu:0
+    auto p_vk = si::PlacementPlanner::plan(cfg, {&vk, &cpu});
+    CHECK(p_vk.is_ok());
+    if (p_vk) {
+        CHECK(p_vk->cross_device_cuts > 0u);
+    }
+}
+
+void test_dflash_attn_gpu_parity() {
+    si::DeviceRegistry reg;
+    if (!reg.discover().is_ok()) return;
+    si::Device* gpu = reg.find_device("cuda:0");
+    if (!gpu) return;
+
+    constexpr uint32_t R = 16, NH = 32, NKV = 8, HD = 128, WIN = 256;
+    const uint32_t gqa = NH / NKV;
+    const uint32_t kv_dim = NKV * HD;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(HD));
+
+    std::vector<float> q(R * NH * HD);
+    std::vector<float> blk_k(R * kv_dim), blk_v(R * kv_dim);
+    std::vector<uint16_t> ctx_k(WIN * kv_dim), ctx_v(WIN * kv_dim);
+    for (std::size_t i = 0; i < q.size(); ++i) q[i] = std::sin(static_cast<float>(i) * 0.053f) * 0.6f;
+    for (std::size_t i = 0; i < blk_k.size(); ++i) {
+        blk_k[i] = std::cos(static_cast<float>(i) * 0.071f) * 0.6f;
+        blk_v[i] = std::sin(static_cast<float>(i) * 0.089f) * 0.6f;
+    }
+    for (std::size_t i = 0; i < ctx_k.size(); ++i) {
+        ctx_k[i] = si::f32_to_f16(std::cos(static_cast<float>(i) * 0.037f) * 0.6f);
+        ctx_v[i] = si::f32_to_f16(std::sin(static_cast<float>(i) * 0.041f) * 0.6f);
+    }
+
+    auto qb = *gpu->allocate(q.size() * sizeof(float));
+    auto bkb = *gpu->allocate(blk_k.size() * sizeof(float));
+    auto bvb = *gpu->allocate(blk_v.size() * sizeof(float));
+    auto ckb = *gpu->allocate(ctx_k.size() * sizeof(uint16_t));
+    auto cvb = *gpu->allocate(ctx_v.size() * sizeof(uint16_t));
+    auto ob = *gpu->allocate(q.size() * sizeof(float));
+    CHECK(gpu->copy_to_device(*qb, 0, q.data(), qb->size_bytes()).is_ok());
+    CHECK(gpu->copy_to_device(*bkb, 0, blk_k.data(), bkb->size_bytes()).is_ok());
+    CHECK(gpu->copy_to_device(*bvb, 0, blk_v.data(), bvb->size_bytes()).is_ok());
+    CHECK(gpu->copy_to_device(*ckb, 0, ctx_k.data(), ckb->size_bytes()).is_ok());
+    CHECK(gpu->copy_to_device(*cvb, 0, ctx_v.data(), cvb->size_bytes()).is_ok());
+
+    // Test both single-split (n_ctx=24) and Split-K wrapped ring (ctx=[100..380), q_pos=380, win=256)!
+    struct Case { uint32_t cs, ce, qp; };
+    for (Case tc : {Case{0, 24, 24}, Case{100, 380, 380}}) {
+        CHECK(gpu->op_dflash_attn(gpu->default_stream(), *qb, *ckb, *cvb, *bkb, *bvb, *ob,
+                                  R, tc.cs, tc.ce, tc.qp, WIN, NH, NKV, HD, scale).is_ok());
+        CHECK(gpu->synchronize().is_ok());
+        std::vector<float> got(q.size());
+        CHECK(gpu->copy_from_device(got.data(), *ob, 0, ob->size_bytes()).is_ok());
+
+        // Exact CPU F32 reference
+        float max_diff = 0.0f;
+        for (uint32_t qi = 0; qi < R; ++qi) {
+            const uint32_t q_pos = tc.qp + qi;
+            const uint32_t win_lo = (q_pos + 1u > WIN) ? (q_pos + 1u - WIN) : 0u;
+            const uint32_t p_lo = std::max(win_lo, tc.cs);
+            const uint32_t n_ctx = (tc.ce > p_lo) ? (tc.ce - p_lo) : 0u;
+            for (uint32_t h = 0; h < NH; ++h) {
+                const uint32_t kvh = h / gqa;
+                const float* qp_row = q.data() + (qi * NH + h) * HD;
+                std::vector<float> scores(n_ctx + R);
+                float smax = -1e30f;
+                for (uint32_t i = 0; i < n_ctx; ++i) {
+                    const uint32_t slot = (p_lo + i) % WIN;
+                    const uint16_t* kp = ctx_k.data() + slot * kv_dim + kvh * HD;
+                    float dot = 0.0f;
+                    for (uint32_t d = 0; d < HD; ++d) dot += qp_row[d] * si::f16_to_f32(kp[d]);
+                    scores[i] = dot * scale;
+                    smax = std::max(smax, scores[i]);
+                }
+                for (uint32_t j = 0; j < R; ++j) {
+                    const float* kp = blk_k.data() + j * kv_dim + kvh * HD;
+                    float dot = 0.0f;
+                    for (uint32_t d = 0; d < HD; ++d) dot += qp_row[d] * kp[d];
+                    scores[n_ctx + j] = dot * scale;
+                    smax = std::max(smax, scores[n_ctx + j]);
+                }
+                float lsum = 0.0f;
+                for (float& sv : scores) { sv = std::exp(sv - smax); lsum += sv; }
+                for (uint32_t d = 0; d < HD; ++d) {
+                    float acc = 0.0f;
+                    for (uint32_t i = 0; i < n_ctx; ++i) {
+                        const uint32_t slot = (p_lo + i) % WIN;
+                        acc += scores[i] * si::f16_to_f32(ctx_v[slot * kv_dim + kvh * HD + d]);
+                    }
+                    for (uint32_t j = 0; j < R; ++j) {
+                        acc += scores[n_ctx + j] * blk_v[j * kv_dim + kvh * HD + d];
+                    }
+                    const float ref = acc / lsum;
+                    const float g = got[(qi * NH + h) * HD + d];
+                    max_diff = std::max(max_diff, std::fabs(ref - g));
+                }
+            }
+        }
+        std::printf("  [DFlash2-Attn-TC ctx=%u..%u] cpu_vs_cuda_diff=%.6f\n", tc.cs, tc.ce, max_diff);
+        CHECK(max_diff < 2e-3f);
+    }
+}
+
+} // namespace
+
+int main() {
+    test_config_parse();
+    test_conv_block_masking();
+    test_selector_greedy_walk();
+    test_planner_cuda_compact_nvfp4();
+    test_dflash_attn_gpu_parity();
+    if (g_fails > 0) {
+        std::cerr << "test_dflash2: " << g_fails << " failures\n";
+        return 1;
+    }
+    std::cout << "test_dflash2 PASSED\n";
+    return 0;
+}
