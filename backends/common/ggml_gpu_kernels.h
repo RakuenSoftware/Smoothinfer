@@ -9979,7 +9979,7 @@ inline bool launch_ggml_gemm(DType dt, StreamT stream, GpuMmaKind mma_kind,
     const dim3 mma64_grd((N + 63u) / 64u, (M + 63u) / 64u, 1u);
     const bool allow_mma = (M >= 16u && (K & 31u) == 0u);
     const bool is_q8_fmt = (rad_ty >= RAD_GG_Q4_0 && rad_ty <= RAD_GG_IQ4_XS) ||
-                           (rad_ty == RAD_GG_IQ3_XXS);
+                           (rad_ty >= RAD_GG_IQ2_XXS && rad_ty <= RAD_GG_IQ3_XXS);
 
     // Direct 128-bit float4 M==1 decode GEMV on RDNA3 (0 k_quantize_q8_1 launch!)
     if (M == 1u && mma_kind == GpuMmaKind::Rdna3Wmma) {
@@ -10298,9 +10298,9 @@ inline bool launch_ggml_gemm(DType dt, StreamT stream, GpuMmaKind mma_kind,
         SI_GG_Q8_CASE(RAD_GG_Q5_K)
         SI_GG_Q8_CASE(RAD_GG_Q6_K)
         SI_GG_Q8_CASE(RAD_GG_IQ4_XS)
-        SI_GG_IQ_CASE(RAD_GG_IQ2_XXS)
-        SI_GG_IQ_CASE(RAD_GG_IQ2_XS)
-        SI_GG_IQ_CASE(RAD_GG_IQ2_S)
+        SI_GG_Q8_CASE(RAD_GG_IQ2_XXS)
+        SI_GG_Q8_CASE(RAD_GG_IQ2_XS)
+        SI_GG_Q8_CASE(RAD_GG_IQ2_S)
         SI_GG_Q8_CASE(RAD_GG_IQ3_XXS)
         SI_GG_IQ_CASE(RAD_GG_IQ3_S)
         SI_GG_IQ_CASE(RAD_GG_IQ1_S)

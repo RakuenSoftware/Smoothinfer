@@ -374,7 +374,10 @@ Status TransformerModel::load_qwen4_mtp(const ModelArchive& archive, Device& dev
         const char* v = std::getenv("SI_DISABLE_MTP_2BIT");
         return v && v[0] == '1';
     }();
-    if (!disable_2bit && lm_head_.buf && lm_head_.dtype == DType::Q8_0 && H == 2048u) {
+    const bool dhead_dtype_ok = (lm_head_.dtype == DType::Q8_0 || lm_head_.dtype == DType::Q6_K ||
+                                 lm_head_.dtype == DType::Q5_K || lm_head_.dtype == DType::Q4_K ||
+                                 lm_head_.dtype == DType::Q4_0);
+    if (!disable_2bit && lm_head_.buf && dhead_dtype_ok && H == 2048u) {
         const uint64_t fv = dev.query_free_mem_bytes();
         // Leave >= 95 MiB headroom for 63 MiB GDN snapshots + verify scratch!
         const uint64_t reserve = 185ULL * 1024ULL * 1024ULL;
