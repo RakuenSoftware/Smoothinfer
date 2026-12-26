@@ -218,11 +218,13 @@ Status parse_zip_entries(const uint8_t* b, uint64_t n,
 
 enum class PtStorageType : uint8_t {
     Invalid = 0,
+    Untyped,
     F32, F16, BF16, I8, U8, I16, U16, I32, U32, I64, U64, F64, Bool,
     FP8_E4M3, FP8_E5M2, FP8_E4M3FNUZ, FP8_E5M2FNUZ,
 };
 
 PtStorageType classify_storage(const std::string& cls) noexcept {
+    if (cls == "torch.UntypedStorage" || cls == "torch.storage.UntypedStorage") return PtStorageType::Untyped;
     if (cls == "torch.FloatStorage")           return PtStorageType::F32;
     if (cls == "torch.HalfStorage")            return PtStorageType::F16;
     if (cls == "torch.BFloat16Storage")        return PtStorageType::BF16;
@@ -240,6 +242,27 @@ PtStorageType classify_storage(const std::string& cls) noexcept {
     if (cls == "torch.Float8_e5m2Storage")     return PtStorageType::FP8_E5M2;
     if (cls == "torch.Float8_e4m3fnuzStorage") return PtStorageType::FP8_E4M3FNUZ;
     if (cls == "torch.Float8_e5m2fnuzStorage") return PtStorageType::FP8_E5M2FNUZ;
+    return PtStorageType::Invalid;
+}
+
+PtStorageType classify_torch_dtype(const std::string& g) noexcept {
+    if (g == "torch.float32" || g == "torch.float")   return PtStorageType::F32;
+    if (g == "torch.float16" || g == "torch.half")    return PtStorageType::F16;
+    if (g == "torch.bfloat16")                        return PtStorageType::BF16;
+    if (g == "torch.int8")                            return PtStorageType::I8;
+    if (g == "torch.uint8")                           return PtStorageType::U8;
+    if (g == "torch.int16" || g == "torch.short")     return PtStorageType::I16;
+    if (g == "torch.uint16")                          return PtStorageType::U16;
+    if (g == "torch.int32" || g == "torch.int")       return PtStorageType::I32;
+    if (g == "torch.uint32")                          return PtStorageType::U32;
+    if (g == "torch.int64" || g == "torch.long")      return PtStorageType::I64;
+    if (g == "torch.uint64")                          return PtStorageType::U64;
+    if (g == "torch.float64" || g == "torch.double")  return PtStorageType::F64;
+    if (g == "torch.bool")                            return PtStorageType::Bool;
+    if (g == "torch.float8_e4m3fn")                   return PtStorageType::FP8_E4M3;
+    if (g == "torch.float8_e5m2")                     return PtStorageType::FP8_E5M2;
+    if (g == "torch.float8_e4m3fnuz")                 return PtStorageType::FP8_E4M3FNUZ;
+    if (g == "torch.float8_e5m2fnuz")                 return PtStorageType::FP8_E5M2FNUZ;
     return PtStorageType::Invalid;
 }
 
@@ -307,12 +330,14 @@ float fp8_fnuz_to_f32(uint8_t v, bool is_e5m2) noexcept {
 
 bool allowed_global(const std::string& g) noexcept {
     return g == "collections.OrderedDict" ||
+           g == "torch.Size" ||
            g == "torch._utils._rebuild_tensor_v3" ||
            g == "torch._utils._rebuild_tensor_v2" ||
            g == "torch._utils._rebuild_tensor" ||
            g == "torch._utils._rebuild_parameter" ||
            g == "torch._utils._rebuild_parameter_with_state" ||
-           classify_storage(g) != PtStorageType::Invalid;
+           classify_storage(g) != PtStorageType::Invalid ||
+           classify_torch_dtype(g) != PtStorageType::Invalid;
 }
 
 struct PickleVal {
@@ -324,6 +349,7 @@ struct PickleVal {
     std::string s;
     std::vector<std::size_t> items;  // Tuple/List; Dict stores k0, v0, k1, v1, ...
     PtStorageType storage_type = PtStorageType::Invalid;
+    PtStorageType tensor_dtype = PtStorageType::Invalid; // Overrides UntypedStorage in _rebuild_tensor_v3
     std::string storage_cls;
     std::size_t storage_idx = 0;
     int64_t tensor_offset = 0;
@@ -749,6 +775,18 @@ private:
             }
             return push(add(std::move(d)));
         }
+        if (g == "torch.Size") {
+            if (a.size() == 1 && (pool_[a[0]].kind == PickleVal::Tuple || pool_[a[0]].kind == PickleVal::List)) {
+                PickleVal tup;
+                tup.kind = PickleVal::Tuple;
+                tup.items = pool_[a[0]].items;
+                return push(add(std::move(tup)));
+            }
+            PickleVal tup;
+            tup.kind = PickleVal::Tuple;
+            tup.items = a;
+            return push(add(std::move(tup)));
+        }
         if (g == "torch._utils._rebuild_tensor_v3" || g == "torch._utils._rebuild_tensor_v2" || g == "torch._utils._rebuild_tensor") {
             if (a.size() < 4 || pool_[a[0]].kind != PickleVal::Storage ||
                 pool_[a[1]].kind != PickleVal::Int ||
@@ -759,6 +797,14 @@ private:
             PickleVal t;
             t.kind = PickleVal::Tensor;
             t.storage_idx = a[0];
+            t.tensor_dtype = pool_[a[0]].storage_type;
+            if (g == "torch._utils._rebuild_tensor_v3" && a.size() >= 7 && pool_[a[6]].kind == PickleVal::Global) {
+                const PtStorageType dt_override = classify_torch_dtype(pool_[a[6]].s);
+                if (dt_override != PtStorageType::Invalid) t.tensor_dtype = dt_override;
+            }
+            if (t.tensor_dtype == PtStorageType::Invalid || t.tensor_dtype == PtStorageType::Untyped) {
+                return fail("Missing concrete dtype for UntypedStorage tensor");
+            }
             t.tensor_offset = pool_[a[1]].i;
             for (std::size_t di : pool_[a[2]].items) {
                 if (pool_[di].kind != PickleVal::Int || pool_[di].i < 0) return fail("Invalid tensor shape");
@@ -894,7 +940,11 @@ Status parse_pytorch_shard(const MmapFile& mm, ModelArchive& archive,
         if (it == entries.end()) {
             return Status::invalid_argument("PyTorch tensor '" + name + "' references missing storage '" + s.s + "'");
         }
-        const int64_t esz = static_cast<int64_t>(storage_elem_bytes(s.storage_type));
+        const PtStorageType eff_dt = (t.tensor_dtype != PtStorageType::Invalid) ? t.tensor_dtype : s.storage_type;
+        const int64_t esz = static_cast<int64_t>(storage_elem_bytes(eff_dt));
+        if (esz <= 0) {
+            return Status::invalid_argument("PyTorch tensor '" + name + "' has invalid storage dtype");
+        }
         int64_t numel = 1;
         bool contig = true;
         bool wraps = false;
@@ -907,8 +957,12 @@ Status parse_pytorch_shard(const MmapFile& mm, ModelArchive& archive,
         }
         if (numel == 0) continue;
 
+        // UntypedStorage records byte length in s.i; typed storages record element count in s.i.
+        const uint64_t declared_elems = (s.storage_type == PtStorageType::Untyped)
+            ? (static_cast<uint64_t>(s.i) / static_cast<uint64_t>(esz))
+            : static_cast<uint64_t>(s.i);
         const uint64_t storage_elems = std::min<uint64_t>(
-            static_cast<uint64_t>(s.i),
+            declared_elems,
             it->second.bytes / static_cast<uint64_t>(esz));
 
         const uint8_t* src = nullptr;
@@ -967,8 +1021,8 @@ Status parse_pytorch_shard(const MmapFile& mm, ModelArchive& archive,
         }
 
         // Convert ROCm FP8 FNUZ directly to F16; pass all other dtypes through the shared HF/vLLM quant materializer!
-        if (s.storage_type == PtStorageType::FP8_E4M3FNUZ || s.storage_type == PtStorageType::FP8_E5M2FNUZ) {
-            const bool is_e5m2 = (s.storage_type == PtStorageType::FP8_E5M2FNUZ);
+        if (eff_dt == PtStorageType::FP8_E4M3FNUZ || eff_dt == PtStorageType::FP8_E5M2FNUZ) {
+            const bool is_e5m2 = (eff_dt == PtStorageType::FP8_E5M2FNUZ);
             auto f16_buf = std::make_shared<std::vector<uint8_t>>(static_cast<std::size_t>(numel) * sizeof(uint16_t));
             auto* dst16 = reinterpret_cast<uint16_t*>(f16_buf->data());
             for (int64_t i = 0; i < numel; ++i) dst16[i] = f32_to_f16(fp8_fnuz_to_f32(src[i], is_e5m2));
@@ -985,7 +1039,7 @@ Status parse_pytorch_shard(const MmapFile& mm, ModelArchive& archive,
 
         RawHfTensor rt;
         rt.name = name;
-        rt.raw_dtype = storage_to_hf_dtype(s.storage_type);
+        rt.raw_dtype = storage_to_hf_dtype(eff_dt);
         rt.shape = t.shape;
         rt.data = src;
         rt.nbytes = nbytes;

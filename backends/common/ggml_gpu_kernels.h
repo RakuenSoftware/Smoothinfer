@@ -56,6 +56,7 @@ __device__ __forceinline__ float fp4_e2m1_to_f32(uint32_t nib) {
 }
 
 __device__ __forceinline__ float e8m0_to_f32_half_gpu(uint8_t e) {
+    if (e == 0xFFu) return 0.0f;
     const uint32_t bits = (e < 2u) ? (0x00200000u << e) : (static_cast<uint32_t>(e - 1u) << 23u);
     float f;
     std::memcpy(&f, &bits, sizeof(f));
@@ -63,6 +64,7 @@ __device__ __forceinline__ float e8m0_to_f32_half_gpu(uint8_t e) {
 }
 
 __device__ __forceinline__ float e8m0_to_f32_full_gpu(uint8_t e) {
+    if (e == 0xFFu) return 0.0f;
     const uint32_t bits = (e == 0u) ? 0x00400000u : (static_cast<uint32_t>(e) << 23u);
     float f;
     std::memcpy(&f, &bits, sizeof(f));
