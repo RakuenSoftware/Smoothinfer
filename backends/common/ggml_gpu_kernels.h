@@ -2179,6 +2179,24 @@ __device__ __forceinline__ uint4 q8_ld_u32x4(const uint8_t* p) {
 #endif
 }
 
+__device__ __forceinline__ uint16_t q8_ld_u16_nt(const uint8_t* p) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX11__)
+    return __builtin_nontemporal_load(reinterpret_cast<const uint16_t*>(p));
+#else
+    return rad_ggml_ld_u16(p);
+#endif
+}
+
+__device__ __forceinline__ uint4 q8_ld_u32x4_nt(const uint8_t* p) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX11__)
+    using u32x4_u = unsigned int __attribute__((ext_vector_type(4), aligned(2)));
+    const u32x4_u v = __builtin_nontemporal_load(reinterpret_cast<const u32x4_u*>(p));
+    return make_uint4(v[0], v[1], v[2], v[3]);
+#else
+    return q8_ld_u32x4(p);
+#endif
+}
+
 __global__ void __launch_bounds__(128)
 k_gemv_q6_k_m1(const RadGgmlQ8_1* __restrict__ q8_a, const uint8_t* __restrict__ B,
                float* __restrict__ C, uint32_t N, uint32_t K, std::size_t row_bytes,
@@ -2530,8 +2548,8 @@ k_gemv_q8_0_msmall_multi(const RadGgmlQ8_1* __restrict__ q8_a, Q8MultiFastDesc d
 
     for (uint32_t u = sub; u < n_u; u += 16u) {
         const uint8_t* b0 = w_row + static_cast<std::size_t>(u) * 34u;
-        const float d0 = rad_ggml_f16_to_f32(rad_ggml_ld_u16(b0));
-        const uint4 w4 = q8_ld_u32x4(b0 + 2u + (half << 4u));
+        const float d0 = rad_ggml_f16_to_f32(q8_ld_u16_nt(b0));
+        const uint4 w4 = q8_ld_u32x4_nt(b0 + 2u + (half << 4u));
         const int32_t wx = static_cast<int32_t>(w4.x), wy = static_cast<int32_t>(w4.y);
         const int32_t wz = static_cast<int32_t>(w4.z), ww = static_cast<int32_t>(w4.w);
         #pragma unroll
@@ -2584,8 +2602,8 @@ k_gemv_q8_0_msmall_fast(const RadGgmlQ8_1* __restrict__ q8_a, const uint8_t* __r
 
     for (uint32_t u = sub; u < n_u; u += 16u) {
         const uint8_t* b0 = w_row0 + static_cast<std::size_t>(u) * 34u;
-        const float d0 = rad_ggml_f16_to_f32(rad_ggml_ld_u16(b0));
-        const uint4 w4_0 = q8_ld_u32x4(b0 + 2u + (half << 4u));
+        const float d0 = rad_ggml_f16_to_f32(q8_ld_u16_nt(b0));
+        const uint4 w4_0 = q8_ld_u32x4_nt(b0 + 2u + (half << 4u));
         const int32_t w0x = static_cast<int32_t>(w4_0.x), w0y = static_cast<int32_t>(w4_0.y);
         const int32_t w0z = static_cast<int32_t>(w4_0.z), w0w = static_cast<int32_t>(w4_0.w);
 
@@ -2594,8 +2612,8 @@ k_gemv_q8_0_msmall_fast(const RadGgmlQ8_1* __restrict__ q8_a, const uint8_t* __r
         if constexpr (TWO_ROWS) {
             if (has1) {
                 const uint8_t* b1 = w_row1 + static_cast<std::size_t>(u) * 34u;
-                d1 = rad_ggml_f16_to_f32(rad_ggml_ld_u16(b1));
-                const uint4 w4_1 = q8_ld_u32x4(b1 + 2u + (half << 4u));
+                d1 = rad_ggml_f16_to_f32(q8_ld_u16_nt(b1));
+                const uint4 w4_1 = q8_ld_u32x4_nt(b1 + 2u + (half << 4u));
                 w1x = static_cast<int32_t>(w4_1.x); w1y = static_cast<int32_t>(w4_1.y);
                 w1z = static_cast<int32_t>(w4_1.z); w1w = static_cast<int32_t>(w4_1.w);
             }
@@ -2666,8 +2684,8 @@ k_gemv_q8_0_msmall_sk2(const RadGgmlQ8_1* __restrict__ q8_a, const uint8_t* __re
 
     for (uint32_t u = (ks << 4u) + sub; u < n_u; u += 32u) {
         const uint8_t* b0 = w_row + static_cast<std::size_t>(u) * 34u;
-        const float d0 = rad_ggml_f16_to_f32(rad_ggml_ld_u16(b0));
-        const uint4 w4_0 = q8_ld_u32x4(b0 + 2u + (half << 4u));
+        const float d0 = rad_ggml_f16_to_f32(q8_ld_u16_nt(b0));
+        const uint4 w4_0 = q8_ld_u32x4_nt(b0 + 2u + (half << 4u));
         const int32_t w0x = static_cast<int32_t>(w4_0.x), w0y = static_cast<int32_t>(w4_0.y);
         const int32_t w0z = static_cast<int32_t>(w4_0.z), w0w = static_cast<int32_t>(w4_0.w);
         #pragma unroll
@@ -10062,6 +10080,8 @@ inline bool launch_ggml_gemm(DType dt, StreamT stream, GpuMmaKind mma_kind,
                         k_gemv_q8_0_msmall_1row_3w<MF><<<N, 96u, 0, stream>>>(q8_scratch, B, C, N, K, rb, alpha, beta);
                     } else if (N <= 1024u && K >= 1024u) {
                         k_gemv_q8_0_msmall_1row<MF><<<N, 128u, 0, stream>>>(q8_scratch, B, C, N, K, rb, alpha, beta);
+                    } else if (N <= 3072u && K >= 2048u) {
+                        k_gemv_q8_0_msmall_sk2<MF><<<(N + 1u) / 2u, 128u, 0, stream>>>(q8_scratch, B, C, N, K, rb, alpha, beta);
                     } else {
                         k_gemv_q8_0_msmall_fast<MF, false><<<(N + 3u) / 4u, 128u, 0, stream>>>(q8_scratch, B, C, N, K, rb, alpha, beta);
                     }
