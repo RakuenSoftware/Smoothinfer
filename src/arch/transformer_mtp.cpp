@@ -583,8 +583,11 @@ Status TransformerModel::load_mtp_nemochonk_tp2(const ModelArchive& ar) {
         }
         auto ldn = mtp_upload_tensor(d, *t_ldn, false, q8_dense); if (!ldn) return ldn.status();
         lw.moe_latent_down = std::move(*ldn);
-        if (r == 0) {
-            auto lup = mtp_upload_tensor(d, *t_lup, false, q8_dense); if (!lup) return lup.status();
+        {
+            const uint32_t h_half = H / 2u;
+            const uint32_t h_off  = (r == 0) ? 0u : h_half;
+            const uint32_t h_cnt  = (r == 0) ? h_half : (H - h_half);
+            auto lup = mtp_upload_row_slice(d, *t_lup, h_off, h_cnt, false, q8_dense); if (!lup) return lup.status();
             lw.moe_latent_up = std::move(*lup);
             if (t_lrn) {
                 auto lrn = mtp_upload_tensor(d, *t_lrn, true); if (!lrn) return lrn.status();
@@ -1256,7 +1259,7 @@ Status TransformerModel::mtp_run_block_tp2(std::span<const int32_t> next_tokens,
 
     if (is_latent) {
         bool lat_fused = false;
-        BufferPtr ln0_b;
+        BufferPtr ln_b[2];
         if (mtp_.layer[0].moe_routed_norm.buf && mtp_.layer[1].moe_routed_norm.buf && post_m <= 8u) {
             auto ln0 = ensure_scratch(*devs[0], scs[0]->moe_latent_norm, exp_bytes_tok);
             auto ln1 = ensure_scratch(*devs[1], scs[1]->moe_latent_norm, exp_bytes_tok);
@@ -1265,25 +1268,40 @@ Status TransformerModel::mtp_run_block_tp2(std::span<const int32_t> next_tokens,
                     *mtp_.layer[0].moe_routed_norm.buf, *mtp_.layer[1].moe_routed_norm.buf,
                     **ln0, **ln1, post_m, exp_dim, cfg_.rms_norm_eps, false, true).is_ok()) {
                 lat_fused = true;
-                ln0_b = *ln0;
+                ln_b[0] = *ln0;
+                ln_b[1] = *ln1;
             }
         }
         if (!lat_fused) {
             std::vector<Buffer*> lat_ar = {lat_out[0].get(), lat_out[1].get()};
             if (!(st = tp_full_comm_->all_reduce_sum(lat_ar, post_m * exp_dim))) return st;
-            if (mtp_.layer[0].moe_routed_norm.buf) {
-                auto ln0 = ensure_scratch(*devs[0], scs[0]->moe_latent_norm, exp_bytes_tok);
-                if (!ln0) return ln0.status();
-                if (!(st = devs[0]->op_rmsnorm(*streams[0], *lat_out[0], *mtp_.layer[0].moe_routed_norm.buf, **ln0,
-                                               {.rows = post_m, .cols = exp_dim, .eps = cfg_.rms_norm_eps, .add_one = false}))) return st;
-                ln0_b = *ln0;
+            for (int r = 0; r < 2; ++r) {
+                if (mtp_.layer[r].moe_routed_norm.buf) {
+                    auto lnr = ensure_scratch(*devs[r], scs[r]->moe_latent_norm, exp_bytes_tok);
+                    if (!lnr) return lnr.status();
+                    if (!(st = devs[r]->op_rmsnorm(*streams[r], *lat_out[r], *mtp_.layer[r].moe_routed_norm.buf, **lnr,
+                                                   {.rows = post_m, .cols = exp_dim, .eps = cfg_.rms_norm_eps, .add_one = false}))) return st;
+                    ln_b[r] = *lnr;
+                }
             }
         }
-        const Buffer& lu_in = ln0_b ? *ln0_b : *lat_out[0];
-        if (!(st = devs[0]->op_gemm(*streams[0], lu_in, *mtp_.layer[0].moe_latent_up.buf, *moe_out[0],
-                                    {.M = post_m, .N = H, .K = exp_dim, .trans_b = true, .b_dtype = mtp_.layer[0].moe_latent_up.dtype, .reuse_a_preq = lat_fused}))) return st;
-        if (!(st = devs[0]->op_add(*streams[0], *moe_out[0], *shexp_out[0], *moe_out[0], {.count = post_m * H}))) return st;
-        moe_out[1] = shexp_out[1];
+        const uint32_t h_half = H / 2u;
+        const uint32_t h_offs[2] = {0u, h_half};
+        const uint32_t h_cnts[2] = {h_half, H - h_half};
+        for (int r = 0; r < 2; ++r) {
+            auto& lw = mtp_.layer[r];
+            const Buffer& lu_in = ln_b[r] ? *ln_b[r] : *lat_out[r];
+            const Device::GemmMultiOut lu_out{lw.moe_latent_up.buf.get(), shexp_out[r].get(),
+                                              h_cnts[r], h_offs[r], H, lw.moe_latent_up.dtype, 1.0f, 1.0f};
+            if (!(post_m <= 6u && lw.moe_latent_up.dtype == DType::Q8_0 &&
+                  devs[r]->op_gemm_multi(*streams[r], lu_in, &lu_out, 1u, post_m, exp_dim).is_ok())) {
+                if (!(st = devs[r]->op_gemm(*streams[r], lu_in, *lw.moe_latent_up.buf, *moe_out[r],
+                                            {.M = post_m, .N = h_cnts[r], .K = exp_dim, .trans_b = true, .b_dtype = lw.moe_latent_up.dtype, .reuse_a_preq = lat_fused}))) return st;
+                if (!(st = devs[r]->op_add(*streams[r], *shexp_out[r], *moe_out[r], *shexp_out[r],
+                                           {.count = post_m * h_cnts[r], .dst_stride = H, .src_stride = h_cnts[r], .dst_col_off = h_offs[r]}))) return st;
+            }
+            moe_out[r] = shexp_out[r];
+        }
     }
 
     const std::size_t one_state_bytes = static_cast<std::size_t>(stream_dim) * sizeof(float);

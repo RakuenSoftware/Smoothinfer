@@ -8260,45 +8260,36 @@ k_gemv_nvfp4_rdna3(const uint4* __restrict__ A_f16, const uint8_t* __restrict__ 
     #pragma unroll
     for (uint32_t m = 0u; m < MF; ++m) { acc0[m] = 0.0f; acc1[m] = 0.0f; }
 
-    uint32_t blk = lane;
-    if constexpr (!TWO_ROWS) {
-        for (; blk + 32u < nb32; blk += 64u) {
-            uint4 wa, wb;
-            if (aligned16) {
-                const uint4* p0 = reinterpret_cast<const uint4*>(nib0);
-                wa = p0[blk];
-                wb = p0[blk + 32u];
-            } else {
-                memcpy(&wa, nib0 + static_cast<std::size_t>(blk) * 16u, 16u);
-                memcpy(&wb, nib0 + static_cast<std::size_t>(blk + 32u) * 16u, 16u);
-            }
-            const float2 da = rdna3_fp8_pair_to_f32x2_s8(sc0[blk]);
-            const float2 db = rdna3_fp8_pair_to_f32x2_s8(sc0[blk + 32u]);
+    if (aligned16) {
+        const uint4* p0 = reinterpret_cast<const uint4*>(nib0);
+        const uint4* p1 = reinterpret_cast<const uint4*>(nib1);
+        for (uint32_t blk = lane; blk < nb32; blk += 32u) {
+            const uint4 w0 = p0[blk];
+            const uint4 w1 = (TWO_ROWS && has1) ? p1[blk] : make_uint4(0u, 0u, 0u, 0u);
+            const float2 d0 = rdna3_fp8_pair_to_f32x2_s8(sc0[blk]);
+            const float2 d1 = (TWO_ROWS && has1) ? rdna3_fp8_pair_to_f32x2_s8(sc1[blk]) : make_float2(0.0f, 0.0f);
             #pragma unroll
             for (uint32_t m = 0u; m < MF; ++m) {
-                const uint4* am = A_f16 + static_cast<std::size_t>(m) * k_v8;
-                rdna3_nvfp4_dot32_f16x2(wa, am + blk * 4u, da.x, da.y, acc0[m]);
-                rdna3_nvfp4_dot32_f16x2(wb, am + (blk + 32u) * 4u, db.x, db.y, acc0[m]);
+                const uint4* am = A_f16 + static_cast<std::size_t>(m) * k_v8 + blk * 4u;
+                const uint4 a0 = am[0], a1 = am[1], a2 = am[2], a3 = am[3];
+                rdna3_nvfp4_dot32_f16x2_regs(w0, a0, a1, a2, a3, d0.x, d0.y, acc0[m]);
+                if (TWO_ROWS && has1) rdna3_nvfp4_dot32_f16x2_regs(w1, a0, a1, a2, a3, d1.x, d1.y, acc1[m]);
             }
         }
-    }
-    for (; blk < nb32; blk += 32u) {
-        uint4 w0, w1;
-        if (aligned16) {
-            w0 = reinterpret_cast<const uint4*>(nib0)[blk];
-            if (TWO_ROWS && has1) w1 = reinterpret_cast<const uint4*>(nib1)[blk];
-        } else {
+    } else {
+        for (uint32_t blk = lane; blk < nb32; blk += 32u) {
+            uint4 w0, w1;
             memcpy(&w0, nib0 + static_cast<std::size_t>(blk) * 16u, 16u);
             if (TWO_ROWS && has1) memcpy(&w1, nib1 + static_cast<std::size_t>(blk) * 16u, 16u);
-        }
-        const float2 d0 = rdna3_fp8_pair_to_f32x2_s8(sc0[blk]);
-        const float2 d1 = (TWO_ROWS && has1) ? rdna3_fp8_pair_to_f32x2_s8(sc1[blk]) : make_float2(0.0f, 0.0f);
-        #pragma unroll
-        for (uint32_t m = 0u; m < MF; ++m) {
-            const uint4* am = A_f16 + static_cast<std::size_t>(m) * k_v8 + blk * 4u;
-            const uint4 a0 = am[0], a1 = am[1], a2 = am[2], a3 = am[3];
-            rdna3_nvfp4_dot32_f16x2_regs(w0, a0, a1, a2, a3, d0.x, d0.y, acc0[m]);
-            if (TWO_ROWS && has1) rdna3_nvfp4_dot32_f16x2_regs(w1, a0, a1, a2, a3, d1.x, d1.y, acc1[m]);
+            const float2 d0 = rdna3_fp8_pair_to_f32x2_s8(sc0[blk]);
+            const float2 d1 = (TWO_ROWS && has1) ? rdna3_fp8_pair_to_f32x2_s8(sc1[blk]) : make_float2(0.0f, 0.0f);
+            #pragma unroll
+            for (uint32_t m = 0u; m < MF; ++m) {
+                const uint4* am = A_f16 + static_cast<std::size_t>(m) * k_v8 + blk * 4u;
+                const uint4 a0 = am[0], a1 = am[1], a2 = am[2], a3 = am[3];
+                rdna3_nvfp4_dot32_f16x2_regs(w0, a0, a1, a2, a3, d0.x, d0.y, acc0[m]);
+                if (TWO_ROWS && has1) rdna3_nvfp4_dot32_f16x2_regs(w1, a0, a1, a2, a3, d1.x, d1.y, acc1[m]);
+            }
         }
     }
     const float alpha_s8 = alpha * 4194304.0f;
@@ -8588,33 +8579,25 @@ k_gemv_mxnv_qkvg_rdna3(const uint4* __restrict__ A_f16,
         const uint8_t* nib_row  = B + static_cast<std::size_t>(row) * rb;
         const uint16_t* sc16    = reinterpret_cast<const uint16_t*>(nib_row + nib_b);
         const bool aligned16    = ((reinterpret_cast<std::uintptr_t>(nib_row) & 15u) == 0u);
-        for (; blk + 32u < nb32; blk += 64u) {
-            uint4 wa, wb;
-            if (aligned16) {
-                const uint4* p = reinterpret_cast<const uint4*>(nib_row);
-                wa = p[blk];
-                wb = p[blk + 32u];
-            } else {
-                memcpy(&wa, nib_row + static_cast<std::size_t>(blk) * 16u, 16u);
-                memcpy(&wb, nib_row + static_cast<std::size_t>(blk + 32u) * 16u, 16u);
+        if (aligned16) {
+            const uint4* p = reinterpret_cast<const uint4*>(nib_row);
+            for (; blk < nb32; blk += 32u) {
+                const uint4 w4 = p[blk];
+                const float2 ds = rdna3_fp8_pair_to_f32x2_s8(sc16[blk]);
+                #pragma unroll
+                for (uint32_t m = 0u; m < MF; ++m) {
+                    rdna3_nvfp4_dot32_f16x2(w4, A_f16 + static_cast<std::size_t>(m) * k_v8 + blk * 4u, ds.x, ds.y, acc[m]);
+                }
             }
-            const float2 da = rdna3_fp8_pair_to_f32x2_s8(sc16[blk]);
-            const float2 db = rdna3_fp8_pair_to_f32x2_s8(sc16[blk + 32u]);
-            #pragma unroll
-            for (uint32_t m = 0u; m < MF; ++m) {
-                const uint4* am = A_f16 + static_cast<std::size_t>(m) * k_v8;
-                rdna3_nvfp4_dot32_f16x2(wa, am + blk * 4u, da.x, da.y, acc[m]);
-                rdna3_nvfp4_dot32_f16x2(wb, am + (blk + 32u) * 4u, db.x, db.y, acc[m]);
-            }
-        }
-        for (; blk < nb32; blk += 32u) {
-            uint4 w4;
-            if (aligned16) w4 = reinterpret_cast<const uint4*>(nib_row)[blk];
-            else memcpy(&w4, nib_row + static_cast<std::size_t>(blk) * 16u, 16u);
-            const float2 ds = rdna3_fp8_pair_to_f32x2_s8(sc16[blk]);
-            #pragma unroll
-            for (uint32_t m = 0u; m < MF; ++m) {
-                rdna3_nvfp4_dot32_f16x2(w4, A_f16 + static_cast<std::size_t>(m) * k_v8 + blk * 4u, ds.x, ds.y, acc[m]);
+        } else {
+            for (; blk < nb32; blk += 32u) {
+                uint4 w4;
+                memcpy(&w4, nib_row + static_cast<std::size_t>(blk) * 16u, 16u);
+                const float2 ds = rdna3_fp8_pair_to_f32x2_s8(sc16[blk]);
+                #pragma unroll
+                for (uint32_t m = 0u; m < MF; ++m) {
+                    rdna3_nvfp4_dot32_f16x2(w4, A_f16 + static_cast<std::size_t>(m) * k_v8 + blk * 4u, ds.x, ds.y, acc[m]);
+                }
             }
         }
     } else {
