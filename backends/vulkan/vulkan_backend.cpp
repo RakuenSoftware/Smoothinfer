@@ -1365,7 +1365,8 @@ public:
         }
         uint32_t flags = (p.neox_style ? 1u : 0u) | (p.add_one ? 2u : 0u) |
                          (q_norm_w ? 4u : 0u) | (k_norm_w ? 8u : 0u) |
-                         (p.skip_rope ? 32u : 0u) | (p.rope_proportional ? 128u : 0u);
+                         (p.weightless_qk_norm ? 16u : 0u) | (p.skip_rope ? 32u : 0u) |
+                         (p.rope_proportional ? 128u : 0u);
         struct Push {
             uint32_t tokens;
             uint32_t n_q_heads;

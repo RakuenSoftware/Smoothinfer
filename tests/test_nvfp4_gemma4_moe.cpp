@@ -754,7 +754,7 @@ static bool test_f32_to_f16_rounding_carry() {
     return true;
 }
 
-static bool test_gemma4_proportional_rope_parity(si::Device* cpu, si::Device* cuda) {
+static bool test_gemma4_proportional_rope_parity(si::Device* cpu, si::Device* cuda, si::Device* hip, si::Device* vk) {
     constexpr uint32_t hd = 512u;
     constexpr uint32_t rope_dim = 128u;
     constexpr uint32_t half_r = rope_dim / 2u;   // 64
@@ -788,7 +788,7 @@ static bool test_gemma4_proportional_rope_parity(si::Device* cpu, si::Device* cu
     apply_ref(q_ref, n_qh);
     apply_ref(k_ref, n_kvh);
 
-    for (si::Device* dev : {cpu, cuda}) {
+    for (si::Device* dev : {cpu, cuda, hip, vk}) {
         if (!dev) continue;
         auto bq = *dev->allocate(q0.size() * sizeof(float));
         auto bk = *dev->allocate(k0.size() * sizeof(float));
@@ -843,7 +843,7 @@ static bool test_gemma4_proportional_rope_parity(si::Device* cpu, si::Device* cu
     return true;
 }
 
-static bool test_gemma4_e2b_shared_kv_ple_e2e(si::Device* cpu, si::Device* cuda) {
+static bool test_gemma4_e2b_shared_kv_ple_e2e(si::Device* cpu, si::Device* cuda, si::Device* hip, si::Device* vk) {
     const fs::path dir = fs::temp_directory_path() / "si_test_gemma4_e2b_ple";
     std::error_code ec;
     fs::remove_all(dir, ec);
@@ -1001,15 +1001,16 @@ static bool test_gemma4_e2b_shared_kv_ple_e2e(si::Device* cpu, si::Device* cuda)
         }
     }
 
-    if (cuda) {
+    for (si::Device* gdev : {cuda, hip, vk}) {
+        if (!gdev) continue;
         std::vector<float> gpu_p, gpu_d;
-        if (!run_dev(cuda, gpu_p, gpu_d)) { fs::remove_all(dir, ec); return false; }
+        if (!run_dev(gdev, gpu_p, gpu_d)) { fs::remove_all(dir, ec); return false; }
         const float pr = rel_l2(cpu_p, gpu_p);
         const float dr = rel_l2(cpu_d, gpu_d);
-        std::cout << "  [Gemma4 E2B/E4B Shared-KV+PLE E2E] cuda:0 prefill_rel=" << pr
-                  << " decode_rel=" << dr << "\n";
+        std::cout << "  [Gemma4 E2B/E4B Shared-KV+PLE E2E] " << gdev->info().id
+                  << " prefill_rel=" << pr << " decode_rel=" << dr << "\n";
         if (pr > 5e-3f || dr > 5e-3f) {
-            std::cerr << "[FAIL] Gemma 4 E2B/E4B CUDA parity mismatch!\n";
+            std::cerr << "[FAIL] Gemma 4 E2B/E4B " << gdev->info().id << " parity mismatch!\n";
             fs::remove_all(dir, ec);
             return false;
         }
@@ -1045,9 +1046,9 @@ int main() {
     if (!test_gpu_nvfp4_moe(hip)) return 1;
     if (!test_gpu_nvfp4_moe(vk)) return 1;
     if (!test_nvfp4_kv_hd_and_vnorm(cpu, cuda, hip, vk)) return 1;
-    if (!test_gemma4_proportional_rope_parity(cpu, cuda)) return 1;
+    if (!test_gemma4_proportional_rope_parity(cpu, cuda, hip, vk)) return 1;
     if (!test_gemma4_nvfp4_moe_e2e(cpu, cuda, hip, vk)) return 1;
-    if (!test_gemma4_e2b_shared_kv_ple_e2e(cpu, cuda)) return 1;
+    if (!test_gemma4_e2b_shared_kv_ple_e2e(cpu, cuda, hip, vk)) return 1;
 
     std::cout << "PASS test_nvfp4_gemma4_moe\n";
     return 0;

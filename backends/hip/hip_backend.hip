@@ -5095,33 +5095,46 @@ public:
                     else               launch_r1.template operator()<false, true>();
                 }
             } else if (R == 2u || R == 3u) {
+                const bool pre_l2norm_r = (p.seq_len >= 8u);
+                if (pre_l2norm_r) {
+                    dim3 ngrd(p.seq_len, (1u + R) * p.n_k_heads);
+                    hipLaunchKernelGGL(si::gpu::k_gdn_l2norm_qk, ngrd, dim3(64u), 0, stream_->handle(),
+                                       co_ptr, p.seq_len, p.conv_dim, p.n_k_heads, p.head_k_dim, R);
+                    st = check_launch();
+                    if (!st) return st;
+                }
                 dim3 vt_grd(p.n_v_heads, p.head_v_dim >> 2u);
+                auto launch_rx = [&]<uint32_t RF, bool HS, bool FL2>() {
+                    hipLaunchKernelGGL(HIP_KERNEL_NAME(si::gpu::k_gdn_recurrence_prefill_vtile_r<RF, HS, FL2>),
+                                       vt_grd, dim3(128u), 0, stream_->handle(),
+                                       co_ptr,
+                                       static_cast<const float*>(ba.native_handle()), p.ba_stride,
+                                       alpha_sep ? static_cast<const float*>(alpha_sep->native_handle()) : nullptr,
+                                       a_log ? static_cast<const float*>(a_log->native_handle()) : nullptr,
+                                       dt_bias ? static_cast<const float*>(dt_bias->native_handle()) : nullptr,
+                                       static_cast<float*>(ssm_state.native_handle()),
+                                       static_cast<float*>(out.native_handle()),
+                                       p.seq_len, p.conv_dim, p.n_k_heads, p.n_v_heads, p.head_v_dim,
+                                       p.a_is_neg_exp ? 1u : 0u, p.tiled_v_heads ? 1u : 0u, p.decay_min,
+                                       snap_ssm ? static_cast<float*>(snap_ssm->native_handle()) : nullptr,
+                                       ss_stride, FL2 ? 1u : 0u);
+                };
                 if (R == 2u) {
-                    hipLaunchKernelGGL(HIP_KERNEL_NAME(si::gpu::k_gdn_recurrence_prefill_vtile_r<2u>), vt_grd, dim3(128u), 0, stream_->handle(),
-                                       co_ptr,
-                                       static_cast<const float*>(ba.native_handle()), p.ba_stride,
-                                       alpha_sep ? static_cast<const float*>(alpha_sep->native_handle()) : nullptr,
-                                       a_log ? static_cast<const float*>(a_log->native_handle()) : nullptr,
-                                       dt_bias ? static_cast<const float*>(dt_bias->native_handle()) : nullptr,
-                                       static_cast<float*>(ssm_state.native_handle()),
-                                       static_cast<float*>(out.native_handle()),
-                                       p.seq_len, p.conv_dim, p.n_k_heads, p.n_v_heads, p.head_v_dim,
-                                       p.a_is_neg_exp ? 1u : 0u, p.tiled_v_heads ? 1u : 0u, p.decay_min,
-                                       snap_ssm ? static_cast<float*>(snap_ssm->native_handle()) : nullptr,
-                                       ss_stride, 1u);
+                    if (snap_ssm) {
+                        if (pre_l2norm_r) launch_rx.template operator()<2u, true, false>();
+                        else              launch_rx.template operator()<2u, true, true>();
+                    } else {
+                        if (pre_l2norm_r) launch_rx.template operator()<2u, false, false>();
+                        else              launch_rx.template operator()<2u, false, true>();
+                    }
                 } else {
-                    hipLaunchKernelGGL(HIP_KERNEL_NAME(si::gpu::k_gdn_recurrence_prefill_vtile_r<3u>), vt_grd, dim3(128u), 0, stream_->handle(),
-                                       co_ptr,
-                                       static_cast<const float*>(ba.native_handle()), p.ba_stride,
-                                       alpha_sep ? static_cast<const float*>(alpha_sep->native_handle()) : nullptr,
-                                       a_log ? static_cast<const float*>(a_log->native_handle()) : nullptr,
-                                       dt_bias ? static_cast<const float*>(dt_bias->native_handle()) : nullptr,
-                                       static_cast<float*>(ssm_state.native_handle()),
-                                       static_cast<float*>(out.native_handle()),
-                                       p.seq_len, p.conv_dim, p.n_k_heads, p.n_v_heads, p.head_v_dim,
-                                       p.a_is_neg_exp ? 1u : 0u, p.tiled_v_heads ? 1u : 0u, p.decay_min,
-                                       snap_ssm ? static_cast<float*>(snap_ssm->native_handle()) : nullptr,
-                                       ss_stride, 1u);
+                    if (snap_ssm) {
+                        if (pre_l2norm_r) launch_rx.template operator()<3u, true, false>();
+                        else              launch_rx.template operator()<3u, true, true>();
+                    } else {
+                        if (pre_l2norm_r) launch_rx.template operator()<3u, false, false>();
+                        else              launch_rx.template operator()<3u, false, true>();
+                    }
                 }
             } else {
                 dim3 vt_grd(p.n_v_heads, p.head_v_dim >> 3u);
