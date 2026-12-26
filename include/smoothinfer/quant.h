@@ -158,6 +158,24 @@ void vec_dot_f16_f32_x4(const float* a,
                         const void* row2, const void* row3,
                         uint32_t k, float out[4]) noexcept;
 
+// Multi-token 2x4 & 2x5 SIMD micro-kernels for BF16 & F16 (reads weights ONCE across 2..5 tokens; zero AVX2 spills!).
+void vec_dot_bf16_f32_2x4(const float* a0, const float* a1,
+                          const float* a2, const float* a3,
+                          const void* row0, const void* row1,
+                          uint32_t k, float out0[4], float out1[4]) noexcept;
+void vec_dot_f16_f32_2x4(const float* a0, const float* a1,
+                         const float* a2, const float* a3,
+                         const void* row0, const void* row1,
+                         uint32_t k, float out0[4], float out1[4]) noexcept;
+void vec_dot_bf16_f32_2x5(const float* a0, const float* a1,
+                          const float* a2, const float* a3, const float* a4,
+                          const void* row0, const void* row1,
+                          uint32_t k, float out0[5], float out1[5]) noexcept;
+void vec_dot_f16_f32_2x5(const float* a0, const float* a1,
+                         const float* a2, const float* a3, const float* a4,
+                         const void* row0, const void* row1,
+                         uint32_t k, float out0[5], float out1[5]) noexcept;
+
 // 4-row SIMD micro-kernel: Q8_1 x Q4_0 AVX-VNNI (fast blk.40 MTP CPU MoE on 14700K!).
 void vec_dot_q4_0_q8_1_x4(const BlockQ8_1* a_q8,
                           const void* row0, const void* row1,

@@ -2061,7 +2061,10 @@ public:
         // Direct zero-weight-copy cuBLAS Tensor Core BF16 / F16 GEMM (M >= 8):
         // Converts ONLY A (M*K*2 B) and passes B directly to cublasGemmEx with ZERO weight copy,
         // ZERO 96 MiB cap (handles Gemma 4 12B/31B 118-220 MiB FFNs & 2 GB lm_head!), and exact precision!
-        if (cublas_ && has_tensor_cores_ && p.trans_b && !capturing_graph_ && p.M >= 8u &&
+        // Gate on M >= 32 or (M >= 16 && N >= 1024) so tiny BF16 projections (e.g. DFlash2 sel_hidden_proj M=15,N=256)
+        // stay on zero-overhead k_gemm_bf16 without triggering cuBLAS BF16 kernel lazy-load & ~200 MiB VRAM workspace!
+        if (cublas_ && has_tensor_cores_ && p.trans_b && !capturing_graph_ &&
+            (p.M >= 32u || (p.M >= 16u && p.N >= 1024u)) &&
             (p.b_dtype == DType::BF16 || p.b_dtype == DType::F16)) {
             const bool is_bf16 = (p.b_dtype == DType::BF16);
             // Native BF16 Tensor Cores require SM80+ (Ampere/Ada/Hopper/Blackwell).
@@ -5688,6 +5691,30 @@ public:
                     po, ml, sinkp, gatep, op, M, nh, hd, n_splits);
                 return check_launch();
             }
+        }
+
+        if (M >= 16u && hd <= 128u) {
+            const dim3 pgrid((M + 3u) / 4u, nh, 1u);
+            switch (kv_dtype) {
+                case KVDType::F32:
+                    si::gpu::k_inkling2_attn_rel_sink_prefill<0u><<<pgrid, 128u, 0, stream_->handle()>>>(
+                        qp, kcp, vcp, rp, relp, sinkp, gatep, op, M, seq_kv, pos_offset, nh, nkv, hd, d_rel, extent, window);
+                    break;
+                case KVDType::F16:
+                    si::gpu::k_inkling2_attn_rel_sink_prefill<1u><<<pgrid, 128u, 0, stream_->handle()>>>(
+                        qp, kcp, vcp, rp, relp, sinkp, gatep, op, M, seq_kv, pos_offset, nh, nkv, hd, d_rel, extent, window);
+                    break;
+                case KVDType::I8:
+                    si::gpu::k_inkling2_attn_rel_sink_prefill<2u><<<pgrid, 128u, 0, stream_->handle()>>>(
+                        qp, kcp, vcp, rp, relp, sinkp, gatep, op, M, seq_kv, pos_offset, nh, nkv, hd, d_rel, extent, window);
+                    break;
+                case KVDType::NVFP4:
+                    si::gpu::k_inkling2_attn_rel_sink_prefill<5u><<<pgrid, 128u, 0, stream_->handle()>>>(
+                        qp, kcp, vcp, rp, relp, sinkp, gatep, op, M, seq_kv, pos_offset, nh, nkv, hd, d_rel, extent, window);
+                    break;
+                default: break;
+            }
+            return check_launch();
         }
 
         const dim3 grid(M, nh, 1u);

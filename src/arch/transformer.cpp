@@ -7707,7 +7707,7 @@ StatusOr<std::vector<float>> TransformerModel::forward(std::span<const int32_t> 
     }
     if (const char* env_chunk = std::getenv("SI_PREFILL_CHUNK")) {
         const int v = std::atoi(env_chunk);
-        if (v >= 64 && v <= 8192) max_prefill_chunk = static_cast<uint32_t>(v);
+        if (v >= 64 && v <= 12288) max_prefill_chunk = static_cast<uint32_t>(v);
     }
     // After large prefill on host-backed MoE (e.g. NemoChonk), synchronously pipeline the hottest
     // missed experts into the coldest VRAM slots (single DMA sync at end, ~15-25ms) so decode starts

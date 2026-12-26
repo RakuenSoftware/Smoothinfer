@@ -517,6 +517,168 @@ k_inkling2_attn_rel_sink(const float* __restrict__ Q,
     }
 }
 
+// 4a-prefill. Tiled Br=4, Bc=32 FlashAttention-style prefill kernel for Inkling 2 (hd <= 128).
+//     Grid = ((M + 3)/4, nh), Block = 128 (4 warps, 1 warp per query).
+//     Each Bc=32 KV tile is decoded ONCE into shared memory and reused across all 4 queries (4x less KV DRAM!).
+//     All __shfl_xor_sync calls execute unconditionally across 32 lanes (zero intra-warp divergence).
+template <uint32_t KV_DTYPE>
+__global__ void __launch_bounds__(128)
+k_inkling2_attn_rel_sink_prefill(const float* __restrict__ Q,
+                                 const uint32_t* __restrict__ KCache,
+                                 const uint32_t* __restrict__ VCache,
+                                 const float* __restrict__ R,
+                                 const float* __restrict__ RelProjT,
+                                 const float* __restrict__ Sink,
+                                 const float* __restrict__ Gate,
+                                 float* __restrict__ Out,
+                                 uint32_t M, uint32_t seq_kv, uint32_t pos_offset,
+                                 uint32_t nh, uint32_t nkv, uint32_t hd, uint32_t d_rel,
+                                 uint32_t extent, uint32_t window) {
+    constexpr uint32_t BR = 4u;
+    constexpr uint32_t BC = 32u;
+    const uint32_t q_base = blockIdx.x * BR;
+    const uint32_t h      = blockIdx.y;
+    const uint32_t tid    = threadIdx.x;
+    const uint32_t warp   = tid >> 5u;
+    const uint32_t lane   = tid & 31u;
+    if (h >= nh || hd > 128u) return;
+
+    const uint32_t tq = q_base + warp;
+    const bool q_valid = (tq < M);
+    const uint32_t gqa = nh / nkv;
+    const uint32_t kvh = h / gqa;
+    const uint32_t pos_q = pos_offset + (q_valid ? tq : (M - 1u));
+    const uint32_t max_kv_q = min(seq_kv, pos_q + 1u);
+    const uint32_t min_kv_q = (window > 0u && max_kv_q > window) ? (max_kv_q - window) : 0u;
+
+    const uint32_t blk_last_q = min(M - 1u, q_base + BR - 1u);
+    const uint32_t tile_end   = min(seq_kv, pos_offset + blk_last_q + 1u);
+    const uint32_t blk_first_max = min(seq_kv, pos_offset + q_base + 1u);
+    const uint32_t tile_start = (window > 0u && blk_first_max > window) ? (blk_first_max - window) : 0u;
+
+    const uint32_t h_words = kv_head_words_dev(KV_DTYPE, hd);
+    const uint32_t sc_w    = (((hd + 15u) >> 4u) + 3u) >> 2u;
+    const float inv_sqrt_hd = rsqrtf(static_cast<float>(hd));
+
+    __shared__ float s_k[BC][128];
+    __shared__ float s_v[BC][128];
+
+    float q_reg[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float o_reg[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    const uint32_t n_iters = (hd + 31u) >> 5u;
+    if (q_valid) {
+        const float* qp = Q + (static_cast<std::size_t>(tq) * nh + h) * hd;
+        #pragma unroll
+        for (uint32_t it = 0u; it < 4u; ++it) {
+            const uint32_t d = it * 32u + lane;
+            if (d < hd) q_reg[it] = qp[d];
+        }
+    }
+    float r_reg[2] = {0.0f, 0.0f};
+    if (q_valid && R && d_rel > 0u && d_rel <= 64u) {
+        const float* rp = R + (static_cast<std::size_t>(tq) * nh + h) * d_rel;
+        if (lane < d_rel) r_reg[0] = rp[lane];
+        if (lane + 32u < d_rel) r_reg[1] = rp[lane + 32u];
+    }
+
+    float w_max = -3.402823466e+38f;
+    float w_sum = 0.0f;
+
+    for (uint32_t j0 = tile_start; j0 < tile_end; j0 += BC) {
+        const uint32_t tile_n = min(BC, tile_end - j0);
+        // Cooperatively decode K and V for this Bc=32 tile (4 threads per KV position -> 32 positions in 1 pass!)
+        for (uint32_t idx = tid; idx < tile_n * hd; idx += 128u) {
+            const uint32_t jj = idx / hd;
+            const uint32_t d  = idx - jj * hd;
+            const uint32_t j  = j0 + jj;
+            const uint32_t* kptr = KCache + (static_cast<std::size_t>(j) * nkv + kvh) * h_words;
+            const uint32_t* vptr = VCache + (static_cast<std::size_t>(j) * nkv + kvh) * h_words;
+            const float ksc = (KV_DTYPE == 2u || KV_DTYPE == 5u) ? __uint_as_float(__ldg(kptr)) : 1.0f;
+            const float vsc = (KV_DTYPE == 2u || KV_DTYPE == 5u) ? __uint_as_float(__ldg(vptr)) : 1.0f;
+            s_k[jj][d] = ik2_decode_kv_elem<KV_DTYPE>(kptr, d, hd, ksc, sc_w);
+            s_v[jj][d] = ik2_decode_kv_elem<KV_DTYPE>(vptr, d, hd, vsc, sc_w);
+        }
+        __syncthreads();
+
+        if (q_valid) {
+            // Entire warp shares q_valid, min_kv_q, max_kv_q, pos_q -> 100% warp-uniform!
+            const uint32_t jj_lo = (min_kv_q > j0) ? min(tile_n, min_kv_q - j0) : 0u;
+            const uint32_t jj_hi = (max_kv_q > j0) ? min(tile_n, max_kv_q - j0) : 0u;
+            for (uint32_t jj = jj_lo; jj < jj_hi; ++jj) {
+                const uint32_t j = j0 + jj;
+                float dot = 0.0f;
+                #pragma unroll
+                for (uint32_t it = 0u; it < 4u; ++it) {
+                    if (it < n_iters) {
+                        const uint32_t d = it * 32u + lane;
+                        if (d < hd) dot = fmaf(q_reg[it], s_k[jj][d], dot);
+                    }
+                }
+                dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 16);
+                dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 8);
+                dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 4);
+                dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 2);
+                dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 1);
+
+                float bias = 0.0f;
+                const uint32_t dist = pos_q - j;
+                if (RelProjT && R && d_rel > 0u && d_rel <= 64u && dist < extent) {
+                    const float* proj_row = RelProjT + static_cast<std::size_t>(dist) * d_rel;
+                    float rb = 0.0f;
+                    if (lane < d_rel) rb = fmaf(r_reg[0], __ldg(proj_row + lane), rb);
+                    if (lane + 32u < d_rel) rb = fmaf(r_reg[1], __ldg(proj_row + lane + 32u), rb);
+                    rb += __shfl_xor_sync(0xFFFFFFFFu, rb, 16);
+                    rb += __shfl_xor_sync(0xFFFFFFFFu, rb, 8);
+                    rb += __shfl_xor_sync(0xFFFFFFFFu, rb, 4);
+                    rb += __shfl_xor_sync(0xFFFFFFFFu, rb, 2);
+                    rb += __shfl_xor_sync(0xFFFFFFFFu, rb, 1);
+                    bias = rb;
+                }
+
+                const float score = dot * inv_sqrt_hd + bias;
+                const float m_new = fmaxf(w_max, score);
+                const float alpha = (w_max > -1.0e30f) ? expf(w_max - m_new) : 0.0f;
+                const float p = expf(score - m_new);
+                w_sum = w_sum * alpha + p;
+                w_max = m_new;
+
+                #pragma unroll
+                for (uint32_t it = 0u; it < 4u; ++it) {
+                    if (it < n_iters) {
+                        const uint32_t d = it * 32u + lane;
+                        if (d < hd) o_reg[it] = fmaf(p, s_v[jj][d], o_reg[it] * alpha);
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (q_valid) {
+        const float sink_logit = Sink ? Sink[static_cast<std::size_t>(tq) * nh + h] : -3.402823466e+38f;
+        const float g_max = fmaxf(w_max, sink_logit);
+        const float o_sc  = (w_max > -1.0e30f) ? expf(w_max - g_max) : 0.0f;
+        const float g_sum = w_sum * o_sc + (Sink ? expf(sink_logit - g_max) : 0.0f);
+        const float inv_gsum = (g_sum > 0.0f) ? (o_sc / g_sum) : 0.0f;
+        const float* gp = Gate ? (Gate + (static_cast<std::size_t>(tq) * nh + h) * hd) : nullptr;
+        float* op = Out + (static_cast<std::size_t>(tq) * nh + h) * hd;
+        #pragma unroll
+        for (uint32_t it = 0u; it < 4u; ++it) {
+            if (it < n_iters) {
+                const uint32_t d = it * 32u + lane;
+                if (d < hd) {
+                    float val = o_reg[it] * inv_gsum;
+                    if (gp) {
+                        const float gv = gp[d];
+                        val *= 1.0f / (1.0f + expf(-gv));
+                    }
+                    op[d] = val;
+                }
+            }
+        }
+    }
+}
+
 // 4b. Split-K Phase 1 for Inkling 2 decode (M <= 4, seq_kv >= 256): saturates all 84 SMs!
 //     Grid = (n_splits, nh, M), Block = 128 (4 warps).
 template <uint32_t KV_DTYPE>

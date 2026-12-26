@@ -962,7 +962,61 @@ static void test_kv_quant_inkling2_attn(DeviceRegistry& reg) {
             SI_CHECK(drel < 1e-4);
         }
     }
-    std::cout << "  [OK] Inkling 2 L2-clip + V-norm + KV-quant (F32/F16/I8/NVFP4) + rel-bias/sink + Split-K attn parity\n";
+    // Tiled prefill attention parity (M=19 non-mult-4, hd=128, window=0 and window=12)
+    if (cuda) {
+        const uint32_t MP = 19, pnh = 4, pnkv = 2, phd = 128, pdrel = 16, pext = 32;
+        auto qp = mk(MP * pnh * phd);
+        auto kp = mk(MP * pnkv * phd);
+        auto vp = mk(MP * pnkv * phd);
+        auto rp = mk(MP * pnh * pdrel);
+        auto rpp = mk(pext * pdrel);
+        auto sp = mk(MP * pnh);
+        auto gp = mk(MP * pnh * phd);
+        auto run_pf = [&](Device* dev, KVDType dt, uint32_t win) {
+            const std::size_t kvb = static_cast<std::size_t>(MP) * pnkv * kv_head_stride_bytes(dt, phd);
+            auto qb = dev->allocate(qp.size() * 4, MemDomain::DeviceLocal); SI_CHECK(qb.is_ok());
+            auto kb = dev->allocate(kp.size() * 4, MemDomain::DeviceLocal); SI_CHECK(kb.is_ok());
+            auto vb = dev->allocate(vp.size() * 4, MemDomain::DeviceLocal); SI_CHECK(vb.is_ok());
+            auto rb = dev->allocate(rp.size() * 4, MemDomain::DeviceLocal); SI_CHECK(rb.is_ok());
+            auto rpb = dev->allocate(rpp.size() * 4, MemDomain::DeviceLocal); SI_CHECK(rpb.is_ok());
+            auto sb = dev->allocate(sp.size() * 4, MemDomain::DeviceLocal); SI_CHECK(sb.is_ok());
+            auto gb = dev->allocate(gp.size() * 4, MemDomain::DeviceLocal); SI_CHECK(gb.is_ok());
+            auto kc = dev->allocate(kvb, MemDomain::DeviceLocal); SI_CHECK(kc.is_ok());
+            auto vc = dev->allocate(kvb, MemDomain::DeviceLocal); SI_CHECK(vc.is_ok());
+            auto ob = dev->allocate(qp.size() * 4, MemDomain::DeviceLocal); SI_CHECK(ob.is_ok());
+            SI_CHECK(dev->copy_to_device(**qb, 0, qp.data(), qp.size() * 4).is_ok());
+            SI_CHECK(dev->copy_to_device(**kb, 0, kp.data(), kp.size() * 4).is_ok());
+            SI_CHECK(dev->copy_to_device(**vb, 0, vp.data(), vp.size() * 4).is_ok());
+            SI_CHECK(dev->copy_to_device(**rb, 0, rp.data(), rp.size() * 4).is_ok());
+            SI_CHECK(dev->copy_to_device(**rpb, 0, rpp.data(), rpp.size() * 4).is_ok());
+            SI_CHECK(dev->copy_to_device(**sb, 0, sp.data(), sp.size() * 4).is_ok());
+            SI_CHECK(dev->copy_to_device(**gb, 0, gp.data(), gp.size() * 4).is_ok());
+            auto qsb = dev->allocate(pnh * phd * 4, MemDomain::DeviceLocal); SI_CHECK(qsb.is_ok());
+            auto rsb = dev->allocate(pnh * pdrel * 4, MemDomain::DeviceLocal); SI_CHECK(rsb.is_ok());
+            std::vector<float> qones(pnh * phd, 1.0f), rones(pnh * pdrel, 1.0f);
+            SI_CHECK(dev->copy_to_device(**qsb, 0, qones.data(), qones.size() * 4).is_ok());
+            SI_CHECK(dev->copy_to_device(**rsb, 0, rones.data(), rones.size() * 4).is_ok());
+            SI_CHECK(dev->op_inkling2_l2clip_vnorm_kv_store(dev->default_stream(), **qb, **qsb, **kb, **vb, **rb, **rsb, **kc, **vc,
+                                                           MP, 0, pnh, pnkv, phd, pdrel, 10.0f, 10.0f, 64.0f, 0.5f, 1e-6f, dt).is_ok());
+            SI_CHECK(dev->op_inkling2_attn_rel_sink(dev->default_stream(), **qb, **kc, **vc, **rb, **rpb, **sb, **gb, **ob,
+                                                    MP, MP, 0, pnh, pnkv, phd, pdrel, pext, win, dt).is_ok());
+            SI_CHECK(dev->synchronize().is_ok());
+            std::vector<float> out(qp.size());
+            SI_CHECK(dev->copy_from_device(out.data(), **ob, 0, out.size() * 4).is_ok());
+            return out;
+        };
+        for (uint32_t win : {0u, 12u}) {
+            for (KVDType dt : {KVDType::F32, KVDType::F16, KVDType::I8, KVDType::NVFP4}) {
+                auto c_o = run_pf(cpu, dt, win);
+                auto g_o = run_pf(cuda, dt, win);
+                const double drel = rel_l2(g_o, c_o);
+                const double tol = (dt == KVDType::NVFP4) ? 2e-2 : 2e-3;
+                std::cout << "  [Inkling2 Prefill M=19 hd=128 win=" << win << " KV=" << kv_dtype_name(dt) << "] cuda_vs_cpu=" << drel << "\n";
+                SI_CHECK(drel < tol);
+            }
+        }
+    }
+    std::cout << "  [OK] Inkling 2 L2-clip + V-norm + KV-quant (F32/F16/I8/NVFP4) + rel-bias/sink + Split-K + Tiled Prefill parity\n";
 }
 
 // Optional full-shape Inkling 2 Mini RTX 5080 kernel throughput microbenchmark (SI_BENCH_INKLING2=1)
@@ -1037,6 +1091,90 @@ static void bench_inkling2_full_shape(DeviceRegistry& reg) {
     const double aux_48 = ts.elapsed_ms() / 10.0;
     std::cout << "[Inkling2-Mini Bench " << dev->info().id
               << " M=1] 48x(attn_res_mix+sconv_res)=" << aux_48 << "ms\n";
+
+    // Full-shape M=512 prefill tiled attention benchmark (ctx=512 and ctx=4096)
+    const uint32_t MP = 512;
+    auto qp = alloc_f(static_cast<std::size_t>(MP) * nh * hd);
+    auto rp = alloc_f(static_cast<std::size_t>(MP) * nh * d_rel);
+    auto sp = alloc_f(static_cast<std::size_t>(MP) * nh);
+    auto gp = alloc_f(static_cast<std::size_t>(MP) * nh * hd);
+    auto op = alloc_f(static_cast<std::size_t>(MP) * nh * hd);
+    for (KVDType kv_dt : {KVDType::F16, KVDType::NVFP4}) {
+        const std::size_t kv_bytes = static_cast<std::size_t>(ctx) * nkv * kv_head_stride_bytes(kv_dt, hd);
+        auto kc = dev->allocate(kv_bytes, MemDomain::DeviceLocal); SI_CHECK(kc.is_ok());
+        auto vc = dev->allocate(kv_bytes, MemDomain::DeviceLocal); SI_CHECK(vc.is_ok());
+        SI_CHECK(dev->fill_zero(dev->default_stream(), **kc, 0, kv_bytes).is_ok());
+        SI_CHECK(dev->fill_zero(dev->default_stream(), **vc, 0, kv_bytes).is_ok());
+        for (uint32_t seq_len : {512u, 4096u}) {
+            const uint32_t po = seq_len - MP;
+            for (int i = 0; i < 3; ++i) {
+                SI_CHECK(dev->op_inkling2_attn_rel_sink(dev->default_stream(), *qp, **kc, **vc, *rp, *relp, *sp, *gp, *op,
+                                                     MP, seq_len, po, nh, nkv, hd, d_rel, ext, 0, kv_dt).is_ok());
+            }
+            dev->synchronize();
+            Timer tp;
+            const int iters = 20;
+            for (int i = 0; i < iters; ++i) {
+                SI_CHECK(dev->op_inkling2_attn_rel_sink(dev->default_stream(), *qp, **kc, **vc, *rp, *relp, *sp, *gp, *op,
+                                                     MP, seq_len, po, nh, nkv, hd, d_rel, ext, 0, kv_dt).is_ok());
+            }
+            dev->synchronize();
+            const double ms = tp.elapsed_ms() / iters;
+            std::cout << "[Inkling2-Mini Bench " << dev->info().id << " kv=" << kv_dtype_name(kv_dt)
+                      << " ctx=" << seq_len << " M=" << MP << "] attn_rel_sink=" << ms
+                      << "ms (48 apps=" << (ms * 48.0) << "ms)\n";
+        }
+    }
+
+    // Hybrid CPU+GPU NVFP4 SiTU MoE benchmark (6 experts on cuda:0 + 2 experts on cpu:0, Inkling 2 Mini H=2048, FF=1536)
+    Device* cpu = reg.find_device("cpu:0");
+    if (cpu && dev != cpu) {
+        const uint32_t FF = 1536;
+        const std::size_t wb_g = static_cast<std::size_t>(FF) * (H / 16u) * 9u;
+        const std::size_t wb_d = static_cast<std::size_t>(H) * (FF / 16u) * 9u;
+        auto mk_nvfp4 = [&](Device* d, std::size_t bytes) {
+            auto b = d->allocate(bytes, MemDomain::DeviceLocal); SI_CHECK(b.is_ok());
+            std::vector<uint8_t> raw(bytes, 0x22);
+            SI_CHECK(d->copy_to_device(**b, 0, raw.data(), bytes).is_ok());
+            return std::move(*b);
+        };
+        auto g_gpu = mk_nvfp4(dev, wb_g), u_gpu = mk_nvfp4(dev, wb_g), d_gpu = mk_nvfp4(dev, wb_d);
+        auto g_cpu = mk_nvfp4(cpu, wb_g), u_cpu = mk_nvfp4(cpu, wb_g), d_cpu = mk_nvfp4(cpu, wb_d);
+        auto xg = alloc_f(H), gg = alloc_f(FF), ug = alloc_f(FF), ag = alloc_f(FF), yg = alloc_f(H), moeg = alloc_f(H);
+        auto xc = cpu->allocate(H * 4, MemDomain::DeviceLocal); SI_CHECK(xc.is_ok());
+        auto gc = cpu->allocate(FF * 4, MemDomain::DeviceLocal); SI_CHECK(gc.is_ok());
+        auto uc = cpu->allocate(FF * 4, MemDomain::DeviceLocal); SI_CHECK(uc.is_ok());
+        auto ac = cpu->allocate(FF * 4, MemDomain::DeviceLocal); SI_CHECK(ac.is_ok());
+        auto yc = cpu->allocate(H * 4, MemDomain::DeviceLocal); SI_CHECK(yc.is_ok());
+        std::vector<float> zH(H, 0.05f);
+        SI_CHECK(cpu->copy_to_device(**xc, 0, zH.data(), H * 4).is_ok());
+        auto run_step = [&](int n_gpu, int n_cpu) {
+            for (int e = 0; e < n_gpu; ++e) {
+                SI_CHECK(dev->op_gemm(dev->default_stream(), *xg, *g_gpu, *gg, {.M=1,.N=FF,.K=H,.trans_b=true,.b_dtype=DType::NVFP4}).is_ok());
+                SI_CHECK(dev->op_gemm(dev->default_stream(), *xg, *u_gpu, *ug, {.M=1,.N=FF,.K=H,.trans_b=true,.b_dtype=DType::NVFP4}).is_ok());
+                SI_CHECK(dev->op_inkling2_situ_mul(dev->default_stream(), *gg, *ug, *ag, FF, 20.0f, 20.0f).is_ok());
+                SI_CHECK(dev->op_gemm(dev->default_stream(), *ag, *d_gpu, *yg, {.M=1,.N=H,.K=FF,.trans_b=true,.b_dtype=DType::NVFP4}).is_ok());
+                SI_CHECK(dev->op_scale_add(dev->default_stream(), *yg, *moeg, {.count=H,.scale=0.125f}).is_ok());
+            }
+            for (int e = 0; e < n_cpu; ++e) {
+                SI_CHECK(cpu->op_gemm(cpu->default_stream(), **xc, *g_cpu, **gc, {.M=1,.N=FF,.K=H,.trans_b=true,.b_dtype=DType::NVFP4}).is_ok());
+                SI_CHECK(cpu->op_gemm(cpu->default_stream(), **xc, *u_cpu, **uc, {.M=1,.N=FF,.K=H,.trans_b=true,.b_dtype=DType::NVFP4}).is_ok());
+                SI_CHECK(cpu->op_inkling2_situ_mul(cpu->default_stream(), **gc, **uc, **ac, FF, 20.0f, 20.0f).is_ok());
+                SI_CHECK(cpu->op_gemm(cpu->default_stream(), **ac, *d_cpu, **yc, {.M=1,.N=H,.K=FF,.trans_b=true,.b_dtype=DType::NVFP4}).is_ok());
+            }
+            dev->synchronize();
+        };
+        run_step(8, 0);
+        Timer t8;
+        for (int i = 0; i < 48; ++i) run_step(8, 0);
+        const double ms_gpu8 = t8.elapsed_ms();
+        run_step(6, 2);
+        Timer t62;
+        for (int i = 0; i < 48; ++i) run_step(6, 2);
+        const double ms_hyb = t62.elapsed_ms();
+        std::cout << "[Inkling2-Mini Bench NVFP4 MoE H=2048 FF=1536 top_k=8 M=1] 48x(8gpu)=" << ms_gpu8
+                  << "ms  48x(6gpu+2cpu)=" << ms_hyb << "ms\n";
+    }
 }
 
 } // namespace

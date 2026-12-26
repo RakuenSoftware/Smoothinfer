@@ -807,18 +807,14 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_inkling2_trunk
         std::vector<float> rtr_host(static_cast<std::size_t>(seq_q) * E);
         if (!(lst = dev.copy_from_device(rtr_host.data(), **rtr_buf, 0, rtr_host.size() * sizeof(float)))) return lst;
 
-        std::vector<float> m_host(static_cast<std::size_t>(seq_q) * H);
-        if (!(lst = dev.copy_from_device(m_host.data(), *m_buf, 0, mh_bytes))) return lst;
-
         // Group active tokens per expert
         struct TokAssign { uint32_t tok; float weight; };
         std::unordered_map<uint32_t, std::vector<TokAssign>> groups;
         std::vector<uint32_t> order(E);
         std::iota(order.begin(), order.end(), 0u);
+        std::vector<float> pr(E), score(E);
         for (uint32_t t = 0u; t < seq_q; ++t) {
             const float* row = rtr_host.data() + static_cast<std::size_t>(t) * E;
-            std::vector<float> pr(E);
-            std::vector<float> score(E);
             for (uint32_t e = 0u; e < E; ++e) {
                 pr[e] = 1.0f / (1.0f + std::exp(-row[e]));
                 score[e] = pr[e] + lw.moe_router_bias[e];
@@ -838,51 +834,131 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_inkling2_trunk
             stats_.moe_expert_dispatches += top_k;
         }
 
-        std::vector<float> moe_acc(static_cast<std::size_t>(seq_q) * H, 0.0f);
-        for (const auto& [eid, assigns] : groups) {
-            const uint32_t me = static_cast<uint32_t>(assigns.size());
-            const auto& wg = lw.gate_exps[eid];
-            const auto& wu = lw.up_exps[eid];
-            const auto& wd = lw.down_exps[eid];
-            Device& edev = *wg.device;
-            Stream& es = edev.default_stream();
-
-            std::vector<float> xe_host(static_cast<std::size_t>(me) * H);
-            for (uint32_t i = 0u; i < me; ++i) {
-                std::memcpy(xe_host.data() + static_cast<std::size_t>(i) * H,
-                            m_host.data() + static_cast<std::size_t>(assigns[i].tok) * H,
-                            H * sizeof(float));
-            }
-            auto xe_b = edev.allocate(xe_host.size() * sizeof(float), MemDomain::DeviceLocal); if (!xe_b) return xe_b.status();
-            auto g_b  = edev.allocate(static_cast<std::size_t>(me) * FF * sizeof(float), MemDomain::DeviceLocal); if (!g_b) return g_b.status();
-            auto u_b  = edev.allocate(static_cast<std::size_t>(me) * FF * sizeof(float), MemDomain::DeviceLocal); if (!u_b) return u_b.status();
-            auto a_b  = edev.allocate(static_cast<std::size_t>(me) * FF * sizeof(float), MemDomain::DeviceLocal); if (!a_b) return a_b.status();
-            auto y_b  = edev.allocate(static_cast<std::size_t>(me) * H * sizeof(float), MemDomain::DeviceLocal);  if (!y_b) return y_b.status();
-            if (!(lst = edev.copy_to_device(**xe_b, 0, xe_host.data(), xe_host.size() * sizeof(float)))) return lst;
-
-            if (!(lst = edev.op_gemm(es, **xe_b, *wg.buf, **g_b,
-                                     {.M = me, .N = FF, .K = H, .trans_b = true, .alpha = wg.tensor_scale, .b_dtype = wg.dtype}))) return lst;
-            if (!(lst = edev.op_gemm(es, **xe_b, *wu.buf, **u_b,
-                                     {.M = me, .N = FF, .K = H, .trans_b = true, .alpha = wu.tensor_scale, .b_dtype = wu.dtype}))) return lst;
-            if (!(lst = edev.op_inkling2_situ_mul(es, **g_b, **u_b, **a_b,
-                                                  static_cast<std::size_t>(me) * FF,
-                                                  cfg_.inkling_gate_softcap, cfg_.inkling_up_softcap))) return lst;
-            if (!(lst = edev.op_gemm(es, **a_b, *wd.buf, **y_b,
-                                     {.M = me, .N = H, .K = FF, .trans_b = true, .alpha = wd.tensor_scale, .b_dtype = wd.dtype}))) return lst;
-
-            std::vector<float> y_host(static_cast<std::size_t>(me) * H);
-            if (!(lst = edev.copy_from_device(y_host.data(), **y_b, 0, y_host.size() * sizeof(float)))) return lst;
-            for (uint32_t i = 0u; i < me; ++i) {
-                const float w = assigns[i].weight;
-                float* dst = moe_acc.data() + static_cast<std::size_t>(assigns[i].tok) * H;
-                const float* src = y_host.data() + static_cast<std::size_t>(i) * H;
-                for (uint32_t d = 0u; d < H; ++d) dst[d] += w * src[d];
-            }
-        }
-
         auto moe_b = dev.allocate(mh_bytes, MemDomain::DeviceLocal); if (!moe_b) return moe_b.status();
         auto y_out = dev.allocate(mh_bytes, MemDomain::DeviceLocal); if (!y_out) return y_out.status();
-        if (!(lst = dev.copy_to_device(**moe_b, 0, moe_acc.data(), mh_bytes))) return lst;
+
+        // Reusable per-device scratch buffers (avoids O(E) cudaMalloc/cudaFree per layer!)
+        struct DevExpScratch {
+            uint32_t cap_m = 0u;
+            BufferPtr xe, g, u, a, y;
+        };
+        std::unordered_map<Device*, DevExpScratch> scratch_by_dev;
+        auto ensure_exp_scratch = [&](Device& edev, uint32_t me, bool need_xe) -> Status {
+            auto& sc = scratch_by_dev[&edev];
+            if (me > sc.cap_m || (need_xe && !sc.xe)) {
+                const uint32_t new_m = std::max(me, sc.cap_m);
+                if (need_xe) {
+                    auto b = edev.allocate(static_cast<std::size_t>(new_m) * H * sizeof(float), MemDomain::DeviceLocal);
+                    if (!b) return b.status();
+                    sc.xe = std::move(*b);
+                }
+                if (new_m > sc.cap_m) {
+                    auto gb = edev.allocate(static_cast<std::size_t>(new_m) * FF * sizeof(float), MemDomain::DeviceLocal); if (!gb) return gb.status();
+                    auto ub = edev.allocate(static_cast<std::size_t>(new_m) * FF * sizeof(float), MemDomain::DeviceLocal); if (!ub) return ub.status();
+                    auto ab = edev.allocate(static_cast<std::size_t>(new_m) * FF * sizeof(float), MemDomain::DeviceLocal); if (!ab) return ab.status();
+                    auto yb = edev.allocate(static_cast<std::size_t>(new_m) * H * sizeof(float), MemDomain::DeviceLocal);  if (!yb) return yb.status();
+                    sc.g = std::move(*gb); sc.u = std::move(*ub); sc.a = std::move(*ab); sc.y = std::move(*yb);
+                    sc.cap_m = new_m;
+                }
+            }
+            return Status::ok();
+        };
+
+        if (seq_q == 1u) {
+            // Fast zero-copy M=1 decode path: experts on `dev` stay 100% on-device (no m_host/y_host round-trips!)
+            if (!(lst = dev.fill_zero(s, **moe_b, 0, mh_bytes))) return lst;
+            bool need_cpu = false;
+            for (const auto& [eid, assigns] : groups) {
+                if (lw.gate_exps[eid].device != &dev) { need_cpu = true; break; }
+            }
+            std::vector<float> m_host;
+            std::vector<float> cpu_acc;
+            if (need_cpu) {
+                m_host.resize(H);
+                cpu_acc.assign(H, 0.0f);
+                if (!(lst = dev.copy_from_device(m_host.data(), *m_buf, 0, mh_bytes))) return lst;
+            }
+            std::vector<float> y_host;
+            for (const auto& [eid, assigns] : groups) {
+                const auto& wg = lw.gate_exps[eid];
+                const auto& wu = lw.up_exps[eid];
+                const auto& wd = lw.down_exps[eid];
+                Device& edev = *wg.device;
+                Stream& es = edev.default_stream();
+                const bool on_dev = (&edev == &dev);
+                if (!(lst = ensure_exp_scratch(edev, 1u, !on_dev))) return lst;
+                auto& sc = scratch_by_dev[&edev];
+                const Buffer* x_in = on_dev ? m_buf.get() : sc.xe.get();
+                if (!on_dev) {
+                    if (!(lst = edev.copy_to_device(*sc.xe, 0, m_host.data(), mh_bytes))) return lst;
+                }
+                if (!(lst = edev.op_gemm(es, *x_in, *wg.buf, *sc.g,
+                                         {.M = 1u, .N = FF, .K = H, .trans_b = true, .alpha = wg.tensor_scale, .b_dtype = wg.dtype}))) return lst;
+                if (!(lst = edev.op_gemm(es, *x_in, *wu.buf, *sc.u,
+                                         {.M = 1u, .N = FF, .K = H, .trans_b = true, .alpha = wu.tensor_scale, .b_dtype = wu.dtype}))) return lst;
+                if (!(lst = edev.op_inkling2_situ_mul(es, *sc.g, *sc.u, *sc.a, FF,
+                                                      cfg_.inkling_gate_softcap, cfg_.inkling_up_softcap))) return lst;
+                if (!(lst = edev.op_gemm(es, *sc.a, *wd.buf, *sc.y,
+                                         {.M = 1u, .N = H, .K = FF, .trans_b = true, .alpha = wd.tensor_scale, .b_dtype = wd.dtype}))) return lst;
+                const float w = assigns[0].weight;
+                if (on_dev) {
+                    if (!(lst = dev.op_scale_add(s, *sc.y, **moe_b, {.count = H, .scale = w}))) return lst;
+                } else {
+                    y_host.resize(H);
+                    if (!(lst = edev.copy_from_device(y_host.data(), *sc.y, 0, mh_bytes))) return lst;
+                    for (uint32_t d = 0u; d < H; ++d) cpu_acc[d] += w * y_host[d];
+                }
+            }
+            if (need_cpu) {
+                if (!(lst = ensure_exp_scratch(dev, 1u, true))) return lst;
+                auto& dsc = scratch_by_dev[&dev];
+                if (!(lst = dev.copy_to_device(*dsc.xe, 0, cpu_acc.data(), mh_bytes))) return lst;
+                if (!(lst = dev.op_scale_add(s, *dsc.xe, **moe_b, {.count = H, .scale = 1.0f}))) return lst;
+            }
+        } else {
+            // Multi-token prefill MoE: hoisted per-device scratch buffers eliminate per-expert cudaMalloc/cudaFree.
+            std::vector<float> m_host(static_cast<std::size_t>(seq_q) * H);
+            if (!(lst = dev.copy_from_device(m_host.data(), *m_buf, 0, mh_bytes))) return lst;
+            std::vector<float> moe_acc(static_cast<std::size_t>(seq_q) * H, 0.0f);
+            std::vector<float> xe_host, y_host;
+            for (const auto& [eid, assigns] : groups) {
+                const uint32_t me = static_cast<uint32_t>(assigns.size());
+                const auto& wg = lw.gate_exps[eid];
+                const auto& wu = lw.up_exps[eid];
+                const auto& wd = lw.down_exps[eid];
+                Device& edev = *wg.device;
+                Stream& es = edev.default_stream();
+                if (!(lst = ensure_exp_scratch(edev, me, true))) return lst;
+                auto& sc = scratch_by_dev[&edev];
+
+                xe_host.resize(static_cast<std::size_t>(me) * H);
+                for (uint32_t i = 0u; i < me; ++i) {
+                    std::memcpy(xe_host.data() + static_cast<std::size_t>(i) * H,
+                                m_host.data() + static_cast<std::size_t>(assigns[i].tok) * H,
+                                H * sizeof(float));
+                }
+                if (!(lst = edev.copy_to_device(*sc.xe, 0, xe_host.data(), xe_host.size() * sizeof(float)))) return lst;
+                if (!(lst = edev.op_gemm(es, *sc.xe, *wg.buf, *sc.g,
+                                         {.M = me, .N = FF, .K = H, .trans_b = true, .alpha = wg.tensor_scale, .b_dtype = wg.dtype}))) return lst;
+                if (!(lst = edev.op_gemm(es, *sc.xe, *wu.buf, *sc.u,
+                                         {.M = me, .N = FF, .K = H, .trans_b = true, .alpha = wu.tensor_scale, .b_dtype = wu.dtype}))) return lst;
+                if (!(lst = edev.op_inkling2_situ_mul(es, *sc.g, *sc.u, *sc.a,
+                                                      static_cast<std::size_t>(me) * FF,
+                                                      cfg_.inkling_gate_softcap, cfg_.inkling_up_softcap))) return lst;
+                if (!(lst = edev.op_gemm(es, *sc.a, *wd.buf, *sc.y,
+                                         {.M = me, .N = H, .K = FF, .trans_b = true, .alpha = wd.tensor_scale, .b_dtype = wd.dtype}))) return lst;
+
+                y_host.resize(static_cast<std::size_t>(me) * H);
+                if (!(lst = edev.copy_from_device(y_host.data(), *sc.y, 0, y_host.size() * sizeof(float)))) return lst;
+                for (uint32_t i = 0u; i < me; ++i) {
+                    const float w = assigns[i].weight;
+                    float* dst = moe_acc.data() + static_cast<std::size_t>(assigns[i].tok) * H;
+                    const float* src = y_host.data() + static_cast<std::size_t>(i) * H;
+                    for (uint32_t d = 0u; d < H; ++d) dst[d] += w * src[d];
+                }
+            }
+            if (!(lst = dev.copy_to_device(**moe_b, 0, moe_acc.data(), mh_bytes))) return lst;
+        }
         if (!(lst = dev.op_inkling2_sconv_res(s, **moe_b, *lw.mlp_sconv_taps.buf, nullptr,
                                               *as.mlp_sconv_state, **y_out, seq_q, H, 0u, kconv, true))) return lst;
         auto cur_next = dev.allocate(mh_bytes, MemDomain::DeviceLocal); if (!cur_next) return cur_next.status();

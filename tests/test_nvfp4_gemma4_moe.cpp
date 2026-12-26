@@ -2004,6 +2004,82 @@ int main() {
     if (!test_gemma4_31b_cpu_overflow_gpu_stream(cpu, hip)) return 1;
     if (!test_bf16_f16_simd_and_gpu_cublas_and_nonmult8_fa2(cpu, cuda)) return 1;
 
+    // Multi-token 2x4 / 2x5 CPU BF16 & F16 GEMM parity across M=1,2,3,4,5,7,10 (beta=0 & beta=0.5, odd N=65)
+    {
+        const uint32_t N = 65u, K = 264u;
+        std::mt19937 rng(202604u);
+        std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+        for (si::DType dt : {si::DType::BF16, si::DType::F16}) {
+            std::vector<uint16_t> w16(static_cast<std::size_t>(N) * K);
+            std::vector<float> wf(static_cast<std::size_t>(N) * K);
+            for (std::size_t i = 0; i < wf.size(); ++i) {
+                const float v = dist(rng);
+                if (dt == si::DType::BF16) {
+                    uint32_t bits; std::memcpy(&bits, &v, 4);
+                    w16[i] = static_cast<uint16_t>(bits >> 16u);
+                    wf[i] = si::bf16_to_f32(w16[i]);
+                } else {
+                    w16[i] = si::f32_to_f16(v);
+                    wf[i] = si::f16_to_f32(w16[i]);
+                }
+            }
+            auto wb = cpu->allocate(w16.size() * 2, si::MemDomain::DeviceLocal);
+            if (!wb || !cpu->copy_to_device(**wb, 0, w16.data(), w16.size() * 2)) return 1;
+            for (uint32_t M : {1u, 2u, 3u, 4u, 5u, 7u, 10u}) {
+                std::vector<float> a(static_cast<std::size_t>(M) * K);
+                for (float& x : a) x = dist(rng);
+                auto ab = cpu->allocate(a.size() * 4, si::MemDomain::DeviceLocal);
+                if (!ab || !cpu->copy_to_device(**ab, 0, a.data(), a.size() * 4)) return 1;
+                for (float beta : {0.0f, 0.5f}) {
+                    std::vector<float> c_init(static_cast<std::size_t>(M) * N, 0.25f);
+                    auto cb = cpu->allocate(c_init.size() * 4, si::MemDomain::DeviceLocal);
+                    if (!cb || !cpu->copy_to_device(**cb, 0, c_init.data(), c_init.size() * 4)) return 1;
+                    si::GemmParams gp{.M = M, .N = N, .K = K, .trans_b = true, .alpha = 0.75f, .beta = beta, .b_dtype = dt};
+                    if (!cpu->op_gemm(cpu->default_stream(), **ab, **wb, **cb, gp)) return 1;
+                    std::vector<float> got(c_init.size());
+                    if (!cpu->copy_from_device(got.data(), **cb, 0, got.size() * 4)) return 1;
+                    std::vector<float> ref(c_init.size());
+                    for (uint32_t i = 0; i < M; ++i) {
+                        for (uint32_t j = 0; j < N; ++j) {
+                            double acc = 0.0;
+                            for (uint32_t k = 0; k < K; ++k) acc += static_cast<double>(a[i * K + k]) * static_cast<double>(wf[j * K + k]);
+                            ref[i * N + j] = 0.75f * static_cast<float>(acc) + beta * c_init[i * N + j];
+                        }
+                    }
+                    const float rel = rel_l2(ref, got);
+                    if (rel > 1e-5f) {
+                        std::cerr << "[FAIL] CPU 2x4/2x5 " << (dt == si::DType::BF16 ? "BF16" : "F16")
+                                  << " M=" << M << " beta=" << beta << " rel=" << rel << "\n";
+                        return 1;
+                    }
+                }
+            }
+        }
+        std::cout << "  [OK] CPU multi-token 2x4/2x5 BF16 & F16 GEMM parity (M=1,2,3,4,5,7,10, odd N=65, beta=0/0.5)\n";
+        if (const char* b_env = std::getenv("SI_BENCH_CPU_BF16"); b_env && b_env[0] == '1') {
+            // Gemma 4 12B down_proj / gate_proj shape: N=15360, K=3840 (112.5 MiB BF16)
+            const uint32_t BN = 15360u, BK = 3840u;
+            auto wb = cpu->allocate(static_cast<std::size_t>(BN) * BK * 2, si::MemDomain::DeviceLocal);
+            std::vector<uint16_t> w16(static_cast<std::size_t>(BN) * BK, 0x3C00u);
+            (void)cpu->copy_to_device(**wb, 0, w16.data(), w16.size() * 2);
+            for (uint32_t BM : {1u, 4u, 5u}) {
+                auto ab = cpu->allocate(static_cast<std::size_t>(BM) * BK * 4, si::MemDomain::DeviceLocal);
+                auto cb = cpu->allocate(static_cast<std::size_t>(BM) * BN * 4, si::MemDomain::DeviceLocal);
+                std::vector<float> af(static_cast<std::size_t>(BM) * BK, 0.1f);
+                (void)cpu->copy_to_device(**ab, 0, af.data(), af.size() * 4);
+                si::GemmParams gp{.M = BM, .N = BN, .K = BK, .trans_b = true, .b_dtype = si::DType::BF16};
+                (void)cpu->op_gemm(cpu->default_stream(), **ab, **wb, **cb, gp);
+                auto t0 = std::chrono::steady_clock::now();
+                const int iters = 10;
+                for (int it = 0; it < iters; ++it) (void)cpu->op_gemm(cpu->default_stream(), **ab, **wb, **cb, gp);
+                const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / iters;
+                const double gbps = (static_cast<double>(BN) * BK * 2.0 / 1e9) / (ms / 1e3);
+                std::cout << "  [CPU BF16 Bench N=" << BN << " K=" << BK << " M=" << BM << "] "
+                          << ms << " ms (" << gbps << " GB/s eff weight BW, " << (ms / BM) << " ms/tok)\n";
+            }
+        }
+    }
+
     std::cout << "PASS test_nvfp4_gemma4_moe\n";
     return 0;
 }
