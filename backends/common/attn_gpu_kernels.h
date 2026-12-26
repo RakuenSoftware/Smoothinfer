@@ -1231,8 +1231,16 @@ k_attention_splitk_gqa(const float* __restrict__ Q, const uint32_t* __restrict__
         }
         if (l0 > 0.0f) {
             float* po0 = PartialO + slot0 * HD + d0;
-            #pragma unroll
-            for (uint32_t e = 0u; e < kEpl; ++e) po0[e] = o0[e];
+            if constexpr (kEpl == 4u) {
+                *reinterpret_cast<float4*>(po0) = make_float4(o0[0], o0[1], o0[2], o0[3]);
+            } else if constexpr (kEpl == 8u) {
+                float4* po4 = reinterpret_cast<float4*>(po0);
+                po4[0] = make_float4(o0[0], o0[1], o0[2], o0[3]);
+                po4[1] = make_float4(o0[4], o0[5], o0[6], o0[7]);
+            } else {
+                #pragma unroll
+                for (uint32_t e = 0u; e < kEpl; ++e) po0[e] = o0[e];
+            }
         }
     }
     if (has_h1) {
@@ -1243,8 +1251,16 @@ k_attention_splitk_gqa(const float* __restrict__ Q, const uint32_t* __restrict__
         }
         if (l1 > 0.0f) {
             float* po1 = PartialO + slot1 * HD + d0;
-            #pragma unroll
-            for (uint32_t e = 0u; e < kEpl; ++e) po1[e] = o1[e];
+            if constexpr (kEpl == 4u) {
+                *reinterpret_cast<float4*>(po1) = make_float4(o1[0], o1[1], o1[2], o1[3]);
+            } else if constexpr (kEpl == 8u) {
+                float4* po4 = reinterpret_cast<float4*>(po1);
+                po4[0] = make_float4(o1[0], o1[1], o1[2], o1[3]);
+                po4[1] = make_float4(o1[4], o1[5], o1[6], o1[7]);
+            } else {
+                #pragma unroll
+                for (uint32_t e = 0u; e < kEpl; ++e) po1[e] = o1[e];
+            }
         }
     }
 

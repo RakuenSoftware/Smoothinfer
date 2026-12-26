@@ -1900,13 +1900,15 @@ void TransformerModel::cputail_begin_step(uint32_t /*seq_q*/) {
                 const uint32_t n_ml = static_cast<uint32_t>(cputail_moe_layers_.size());
                 for (uint32_t mi = 0u; mi < n_ml; ++mi) {
                     CpuTailLayerSlot& slot = slots[mi];
-                    while (__atomic_load_n(&slot.req_seq, __ATOMIC_ACQUIRE) < want_seq) {
+                    uint32_t req_v = 0u;
+                    while (((req_v = __atomic_load_n(&slot.req_seq, __ATOMIC_ACQUIRE)) >> 1u) < want_seq) {
                         if (cputail_abort_.load(std::memory_order_acquire)) break;
 #if defined(__x86_64__) || defined(__i386__)
                         __builtin_ia32_pause();
 #endif
                     }
                     if (cputail_abort_.load(std::memory_order_acquire)) break;
+                    if ((req_v & 1u) == 0u) continue;
 
                     const uint32_t n_miss = slot.n_miss;
                     if (n_miss == 0u) continue;
@@ -3178,21 +3180,56 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_tp2(
         // ---- 2d. Post-Attention Residual / HC Write + Pre-FFN Norm / HC Read ----
         if (cfg_.is_hc() && cfg_.hc_static && !lws[0]->post_attn_norm.buf) {
             Status fst = Status::unimplemented("try fused write+read");
-            if (seq_q <= 8u && cfg_.hc_count == 3u && H <= 4096u && (H & 31u) == 0u &&
-                lws[0]->has_ffn && lws[0]->shc_ffn.read.buf && lws[0]->ffn_norm.buf) {
-                auto fn0 = ensure_scratch(dev0, sc0.norm, h_bytes);
-                auto fn1 = ensure_scratch(dev1, sc1.norm, h_bytes);
-                if (fn0 && fn1) {
-                    fst = dev0.op_allreduce_static_hc_write_read_peer_pair(
-                        dev1, *proj_out[0], *proj_out[1], *hs[0], *hs[1],
-                        *lws[0]->shc_attn.mix.buf, *lws[1]->shc_attn.mix.buf,
-                        *lws[0]->shc_attn.write.buf, *lws[1]->shc_attn.write.buf,
-                        *lws[0]->shc_ffn.read.buf, *lws[1]->shc_ffn.read.buf,
-                        *lws[0]->ffn_norm.buf, *lws[1]->ffn_norm.buf,
-                        **fn0, **fn1,
-                        nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-                        seq_q, H, 3u, cfg_.rms_norm_eps, true);
-                    if (fst) attn_prenorm_ready = true;
+            if (seq_q <= 8u && cfg_.hc_count == 3u && H <= 4096u && (H & 31u) == 0u) {
+                if (lws[0]->has_ffn && lws[0]->shc_ffn.read.buf && lws[0]->ffn_norm.buf) {
+                    auto fn0 = ensure_scratch(dev0, sc0.norm, h_bytes);
+                    auto fn1 = ensure_scratch(dev1, sc1.norm, h_bytes);
+                    if (fn0 && fn1) {
+                        fst = dev0.op_allreduce_static_hc_write_read_peer_pair(
+                            dev1, *proj_out[0], *proj_out[1], *hs[0], *hs[1],
+                            *lws[0]->shc_attn.mix.buf, *lws[1]->shc_attn.mix.buf,
+                            *lws[0]->shc_attn.write.buf, *lws[1]->shc_attn.write.buf,
+                            *lws[0]->shc_ffn.read.buf, *lws[1]->shc_ffn.read.buf,
+                            *lws[0]->ffn_norm.buf, *lws[1]->ffn_norm.buf,
+                            **fn0, **fn1,
+                            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                            seq_q, H, 3u, cfg_.rms_norm_eps, true);
+                        if (fst) attn_prenorm_ready = true;
+                    }
+                } else if (!lws[0]->has_ffn && l + 1u < cfg_.num_layers && !layers_[l + 1u].ple.active &&
+                           layers_[l + 1u].shc_attn.read.buf && layers_[l + 1u].attn_norm.buf) {
+                    auto nn0 = ensure_scratch(dev0, sc0.norm, h_bytes);
+                    auto nn1 = ensure_scratch(dev1, sc1.norm, h_bytes);
+                    const bool has_next_sc = (layers_[l + 1u].shc_moe_read.buf != nullptr &&
+                                              layers_[l + 1u].ffn_pre_exp_norm.buf != nullptr);
+                    BufferPtr nsc0, nsc1;
+                    bool sc_ok = true;
+                    if (has_next_sc) {
+                        auto sb0 = ensure_scratch(dev0, sc0.moe_shortcut, h_bytes);
+                        auto sb1 = ensure_scratch(dev1, sc1.moe_shortcut, h_bytes);
+                        if (sb0 && sb1) { nsc0 = *sb0; nsc1 = *sb1; }
+                        else sc_ok = false;
+                    }
+                    if (nn0 && nn1 && sc_ok) {
+                        fst = dev0.op_allreduce_static_hc_write_read_peer_pair(
+                            dev1, *proj_out[0], *proj_out[1], *hs[0], *hs[1],
+                            *lws[0]->shc_attn.mix.buf, *lws[1]->shc_attn.mix.buf,
+                            *lws[0]->shc_attn.write.buf, *lws[1]->shc_attn.write.buf,
+                            *layers_[l + 1u].shc_attn.read.buf, *tp_peer_layers_[l + 1u].shc_attn.read.buf,
+                            *layers_[l + 1u].attn_norm.buf, *tp_peer_layers_[l + 1u].attn_norm.buf,
+                            **nn0, **nn1,
+                            has_next_sc ? layers_[l + 1u].shc_moe_read.buf.get() : nullptr,
+                            has_next_sc ? tp_peer_layers_[l + 1u].shc_moe_read.buf.get() : nullptr,
+                            has_next_sc ? layers_[l + 1u].ffn_pre_exp_norm.buf.get() : nullptr,
+                            has_next_sc ? tp_peer_layers_[l + 1u].ffn_pre_exp_norm.buf.get() : nullptr,
+                            has_next_sc ? nsc0.get() : nullptr,
+                            has_next_sc ? nsc1.get() : nullptr,
+                            seq_q, H, 3u, cfg_.rms_norm_eps, true);
+                        if (fst) {
+                            attn_prenorm_ready = true;
+                            shortcut_prenorm_ready = has_next_sc;
+                        }
+                    }
                 }
             }
             if (!fst) {

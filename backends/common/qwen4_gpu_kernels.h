@@ -7234,11 +7234,16 @@ k_moe_topk_group_cputail_msmall(const float* __restrict__ Logits,
             const uint32_t next_seq = DSeq[0] + 1u;
             DSeq[0] = next_seq;
             DSeq[1] = nm;
-            Slot->seq_q         = M;
-            Slot->n_miss        = nm;
-            Slot->miss_tok_mask = tmask;
-            if (nm > 0u) __threadfence_system();
-            __hip_atomic_store(&Slot->req_seq, next_seq, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+            if (nm > 0u) {
+                Slot->seq_q         = M;
+                Slot->n_miss        = nm;
+                Slot->miss_tok_mask = tmask;
+                __threadfence_system();
+                __hip_atomic_store(&Slot->req_seq, (next_seq << 1u) | 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+            } else {
+                // Zero misses: bit 0 == 0 tells CPU worker to skip reading any other Slot fields -> zero L2 flush!
+                __hip_atomic_store(&Slot->req_seq, (next_seq << 1u), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+            }
         }
     }
 
@@ -8752,7 +8757,12 @@ __device__ __forceinline__ float rdna3_mxfp4_u4_dot_f16x2_4(uint4 w4, const uint
 // - 4 rows per wave32, 32 rows per block (= 1 complete blk_ff bit of ActMask!)
 // - 100% lane utilization (0 idle lanes vs 25% idle in 1-warp-per-row!)
 // - 3-way load ILP (3 uint4 weights in flight per lane), coalesced 64B ActHalf stores, 32x fewer atomicOrs!
-__global__ void __launch_bounds__(256, 2)
+__global__ void
+#if defined(__GFX11__)
+__launch_bounds__(256, 8)
+#else
+__launch_bounds__(256, 2)
+#endif
 k_moe_grouped_up_relu_sqr_mxfp4_split_h768_rdna3(const uint32_t* __restrict__ X_f16x2,
                                                  const uint32_t* __restrict__ ExpOff,
                                                  const int32_t* __restrict__ SortedPair,
@@ -8835,7 +8845,12 @@ k_moe_grouped_up_relu_sqr_mxfp4_split_h768_rdna3(const uint32_t* __restrict__ X_
 #endif
 }
 
-__global__ void __launch_bounds__(128, 4)
+__global__ void
+#if defined(__GFX11__)
+__launch_bounds__(128, 16)
+#else
+__launch_bounds__(128, 4)
+#endif
 k_moe_grouped_down_mxfp4_split_rdna3(const uint16_t* __restrict__ ActHalf,
                                      const uint64_t* __restrict__ ActMask,
                                      const uint32_t* __restrict__ ExpOff,
