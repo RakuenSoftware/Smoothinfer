@@ -861,17 +861,49 @@ RAD_GG_HD float rad_ggml_dot32_q8_1(const uint8_t* row, int unit, const RadGgmlQ
         const uint8_t* b = row + (size_t)blk * 98u;
         const float d = rad_ggml_f16_to_f32(rad_ggml_ld_u16(b));
         const uint8_t* qs = b + 2 + 8 * u;
+#if defined(__CUDACC__) && defined(__CUDA_ARCH__)
+        const uint8_t* auxp = b + 66 + 4 * u;
+        uint32_t qlo, qhi, aux;
+        if ((reinterpret_cast<uintptr_t>(qs) & 3u) == 0u) {
+            qlo = __ldg(reinterpret_cast<const uint32_t*>(qs));
+            qhi = __ldg(reinterpret_cast<const uint32_t*>(qs + 4));
+            aux = __ldg(reinterpret_cast<const uint32_t*>(auxp));
+        } else {
+            const uint32_t* qp4 = reinterpret_cast<const uint32_t*>(qs - 2);
+            const uint32_t a0 = __ldg(qp4);
+            const uint32_t a1 = __ldg(qp4 + 1);
+            const uint32_t a2 = __ldg(qp4 + 2);
+            qlo = __funnelshift_r(a0, a1, 16u);
+            qhi = __funnelshift_r(a1, a2, 16u);
+            aux = static_cast<uint32_t>(rad_ggml_ld_u16(auxp)) |
+                  (static_cast<uint32_t>(rad_ggml_ld_u16(auxp + 2)) << 16u);
+        }
+        const float db = d * (0.5f + (float)(aux >> 28)) * 0.5f;
+        int32_t acc = 0;
+        #pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint32_t s7 = (aux >> (7 * l)) & 127u;
+            const uint32_t sgn = s7 | (((uint32_t)__popc(s7) & 1u) << 7);
+            const uint32_t qw = (l < 2) ? qlo : qhi;
+            const uint32_t qp = (qw >> ((l & 1) << 4)) & 0xFFFFu;
+            const uint32_t g1 = rad_ggml_iq3xxs_grid[qp & 0xFFu];
+            const uint32_t g2 = rad_ggml_iq3xxs_grid[qp >> 8];
+            const uint32_t b1 = ((sgn & 0xFu) * 0x00204081u) & 0x01010101u;
+            const uint32_t b2 = ((sgn >> 4)   * 0x00204081u) & 0x01010101u;
+            const int32_t w1 = (int32_t)((g1 ^ (b1 * 0xFFu)) + b1);
+            const int32_t w2 = (int32_t)((g2 ^ (b2 * 0xFFu)) + b2);
+            acc = rad_ggml_sdot4(w1, x.q[2 * l + 0], acc);
+            acc = rad_ggml_sdot4(w2, x.q[2 * l + 1], acc);
+        }
+        return (db * x.d) * (float)acc;
+#else
         const uint32_t aux = (uint32_t)rad_ggml_ld_u16(b + 66 + 4 * u) |
                              ((uint32_t)rad_ggml_ld_u16(b + 68 + 4 * u) << 16);
         const float db = d * (0.5f + (float)(aux >> 28)) * 0.5f;
         int32_t acc = 0;
         for (int l = 0; l < 4; ++l) {
             const uint32_t s7 = (aux >> (7 * l)) & 127u;
-#if defined(__CUDACC__) && defined(__CUDA_ARCH__)
-            const uint32_t sgn = s7 | (((uint32_t)__popc(s7) & 1u) << 7);
-#else
             const uint8_t sgn = rad_ggml_ksigns_iq2xs[s7];
-#endif
             const uint16_t qp = rad_ggml_ld_u16(qs + 2 * l);
             const uint32_t g1 = rad_ggml_iq3xxs_grid[qp & 0xFFu];
             const uint32_t g2 = rad_ggml_iq3xxs_grid[qp >> 8];
@@ -883,6 +915,7 @@ RAD_GG_HD float rad_ggml_dot32_q8_1(const uint8_t* row, int unit, const RadGgmlQ
             acc = rad_ggml_sdot4(w2, x.q[2 * l + 1], acc);
         }
         return (db * x.d) * (float)acc;
+#endif
     } else {
         /* Fallback for I-quant codebook types / F32 (should call dot32_f32 instead). */
         return 0.0f;

@@ -1308,6 +1308,133 @@ int main() {
         }
     }
 
+    // Regression test: Q5_K packed 128-bit header scale/min extraction bit-exactness across all pairs.
+    {
+        uint32_t rng = 0x5A5A1234u;
+        for (int trial = 0; trial < 256; ++trial) {
+            uint8_t q[12];
+            for (int i = 0; i < 12; ++i) { rng = rng * 1664525u + 1013904223u; q[i] = static_cast<uint8_t>((rng >> 16) & 0xFFu); }
+            uint32_t hy = 0u, hz = 0u, hw = 0u;
+            std::memcpy(&hy, q + 0, 4);
+            std::memcpy(&hz, q + 4, 4);
+            std::memcpy(&hw, q + 8, 4);
+            for (uint32_t pair = 0u; pair < 4u; ++pair) {
+                uint32_t sc0 = 0u, mn0 = 0u, sc1 = 0u, mn1 = 0u;
+                if (pair < 2u) {
+                    const uint32_t sh = pair << 4u;
+                    sc0 = (hy >> sh) & 63u;
+                    sc1 = (hy >> (sh + 8u)) & 63u;
+                    mn0 = (hz >> sh) & 63u;
+                    mn1 = (hz >> (sh + 8u)) & 63u;
+                } else {
+                    const uint32_t sh = (pair - 2u) << 4u;
+                    sc0 = ((hw >> sh) & 15u)        | (((hy >> (sh + 6u))  & 3u) << 4u);
+                    sc1 = ((hw >> (sh + 8u)) & 15u) | (((hy >> (sh + 14u)) & 3u) << 4u);
+                    mn0 = ((hw >> (sh + 4u)) & 15u) | (((hz >> (sh + 6u))  & 3u) << 4u);
+                    mn1 = ((hw >> (sh + 12u)) & 15u)| (((hz >> (sh + 14u)) & 3u) << 4u);
+                }
+                uint8_t rsc0 = 0u, rmn0 = 0u, rsc1 = 0u, rmn1 = 0u;
+                rad_ggml_k4_scale_min(static_cast<int>(pair * 2u),     q, &rsc0, &rmn0);
+                rad_ggml_k4_scale_min(static_cast<int>(pair * 2u + 1u), q, &rsc1, &rmn1);
+                check(sc0 == rsc0 && mn0 == rmn0 && sc1 == rsc1 && mn1 == rmn1,
+                      "Q5_K packed uint4 header scale/min matches rad_ggml_k4_scale_min");
+            }
+        }
+    }
+
+    // Regression test: CUDA aligned 8-lane Q5_K/Q6_K, 2-lane Q8_0/multi, and IQ3_XXS M=1 & M=3 parity
+    // (including K=1280 = 5 superblocks to exercise blk+=4 tail path and K=2048 Qwen4 shape).
+    if (cuda) {
+        const uint32_t kShapes[] = { 1280u, 2048u };
+        const uint32_t kMs[]     = { 1u, 3u };
+        const si::DType kDts[]   = { si::DType::Q8_0, si::DType::Q5_K, si::DType::Q6_K, si::DType::IQ3_XXS };
+        const uint32_t Nc = 64u;
+        for (uint32_t Kc : kShapes) {
+            for (uint32_t Mc : kMs) {
+                std::vector<float> act_c(static_cast<std::size_t>(Mc) * Kc);
+                for (std::size_t i = 0; i < act_c.size(); ++i)
+                    act_c[i] = std::sin(static_cast<float>(i) * 0.017f + 0.3f) * 0.5f;
+                std::vector<float> a_norm_c(Mc, 0.0f);
+                for (uint32_t m = 0; m < Mc; ++m) {
+                    double ns = 0.0;
+                    for (uint32_t k = 0; k < Kc; ++k) ns += static_cast<double>(act_c[m * Kc + k]) * act_c[m * Kc + k];
+                    a_norm_c[m] = static_cast<float>(std::sqrt(ns));
+                }
+                auto a_dev = cuda->allocate(act_c.size() * sizeof(float));
+                auto c_dev = cuda->allocate(static_cast<std::size_t>(Mc) * Nc * sizeof(float));
+                check(a_dev && c_dev, "cuda quant reg alloc");
+                check(cuda->copy_to_device(**a_dev, 0, act_c.data(), act_c.size() * sizeof(float)).is_ok(), "cuda quant reg up A");
+
+                for (si::DType dt : kDts) {
+                    auto wb = make_valid_ggml_matrix(dt, Nc, Kc);
+                    const std::size_t rb = si::dtype_nbytes(dt, Kc);
+                    std::vector<float> wf(static_cast<std::size_t>(Nc) * Kc);
+                    std::vector<float> wn(Nc, 0.0f);
+                    for (uint32_t j = 0; j < Nc; ++j) {
+                        si::dequantize_row(dt, wb.data() + j * rb, wf.data() + j * Kc, Kc);
+                        double ns = 0.0;
+                        for (uint32_t k = 0; k < Kc; ++k) ns += static_cast<double>(wf[j * Kc + k]) * wf[j * Kc + k];
+                        wn[j] = static_cast<float>(std::sqrt(ns));
+                    }
+                    auto b_dev = cuda->allocate(wb.size());
+                    check(static_cast<bool>(b_dev), "cuda quant reg alloc B");
+                    check(cuda->copy_to_device(**b_dev, 0, wb.data(), wb.size()).is_ok(), "cuda quant reg up B");
+                    si::GemmParams gp{};
+                    gp.M = Mc; gp.N = Nc; gp.K = Kc; gp.trans_b = true; gp.b_dtype = dt;
+                    check(cuda->op_gemm(cuda->default_stream(), **a_dev, **b_dev, **c_dev, gp).is_ok(), "cuda op_gemm reg");
+                    check(cuda->synchronize().is_ok(), "cuda sync reg");
+                    std::vector<float> got(static_cast<std::size_t>(Mc) * Nc);
+                    check(cuda->copy_from_device(got.data(), **c_dev, 0, got.size() * sizeof(float)).is_ok(), "cuda dl C reg");
+                    float max_rel = 0.0f;
+                    for (uint32_t m = 0; m < Mc; ++m) {
+                        for (uint32_t j = 0; j < Nc; ++j) {
+                            const float ref = ref_dot_f32(act_c.data() + m * Kc, wf.data() + j * Kc, Kc);
+                            const float denom = std::max(1e-3f, a_norm_c[m] * wn[j]);
+                            max_rel = std::max(max_rel, std::fabs(ref - got[m * Nc + j]) / denom);
+                        }
+                    }
+                    std::printf("  [cuda:0 M=%u K=%u] %-8s rel=%.5f\n", Mc, Kc, si::dtype_name(dt), max_rel);
+                    check(max_rel < 5e-3f, "CUDA aligned quant GEMV M=1/M=3 parity");
+                }
+
+                // 3-way Q8_0 op_gemm_multi parity (exercises parity-grouped 2-lane k_gemv_q8_0_multi_m1/mb)
+                const uint32_t Ns[3] = { 48u, 24u, 16u };
+                std::vector<uint8_t> wb3[3];
+                si::BufferPtr b3[3], c3[3];
+                si::Device::GemmMultiOut mouts[3]{};
+                for (int i = 0; i < 3; ++i) {
+                    wb3[i] = make_valid_ggml_matrix(si::DType::Q8_0, Ns[i], Kc);
+                    b3[i] = std::move(*cuda->allocate(wb3[i].size()));
+                    c3[i] = std::move(*cuda->allocate(static_cast<std::size_t>(Mc) * Ns[i] * sizeof(float)));
+                    check(cuda->copy_to_device(*b3[i], 0, wb3[i].data(), wb3[i].size()).is_ok(), "cuda multi up B");
+                    mouts[i] = {b3[i].get(), c3[i].get(), Ns[i], 0u, Ns[i], si::DType::Q8_0, 1.0f, 0.0f};
+                }
+                check(cuda->op_gemm_multi(cuda->default_stream(), **a_dev, mouts, 3u, Mc, Kc).is_ok(), "cuda op_gemm_multi reg");
+                check(cuda->synchronize().is_ok(), "cuda sync multi reg");
+                float max_rel_m = 0.0f;
+                const std::size_t rb8 = si::dtype_nbytes(si::DType::Q8_0, Kc);
+                for (int i = 0; i < 3; ++i) {
+                    std::vector<float> got(static_cast<std::size_t>(Mc) * Ns[i]);
+                    check(cuda->copy_from_device(got.data(), *c3[i], 0, got.size() * sizeof(float)).is_ok(), "cuda dl multi");
+                    std::vector<float> wf(Kc);
+                    for (uint32_t j = 0; j < Ns[i]; ++j) {
+                        si::dequantize_row(si::DType::Q8_0, wb3[i].data() + j * rb8, wf.data(), Kc);
+                        double ns = 0.0;
+                        for (uint32_t k = 0; k < Kc; ++k) ns += static_cast<double>(wf[k]) * wf[k];
+                        const float wn = static_cast<float>(std::sqrt(ns));
+                        for (uint32_t m = 0; m < Mc; ++m) {
+                            const float ref = ref_dot_f32(act_c.data() + m * Kc, wf.data(), Kc);
+                            const float denom = std::max(1e-3f, a_norm_c[m] * wn);
+                            max_rel_m = std::max(max_rel_m, std::fabs(ref - got[m * Ns[i] + j]) / denom);
+                        }
+                    }
+                }
+                std::printf("  [cuda:0 M=%u K=%u] q8_multi rel=%.5f\n", Mc, Kc, max_rel_m);
+                check(max_rel_m < 5e-3f, "CUDA aligned Q8_0 op_gemm_multi M=1/M=3 parity");
+            }
+        }
+    }
+
     if (g_fail == 0) {
         std::printf("[PASS] test_ggml_quants_simd (19 GGUF formats + AVX-512 VNNI/BF16 + Vulkan)\n");
         return 0;

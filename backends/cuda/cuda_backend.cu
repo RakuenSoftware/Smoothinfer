@@ -2472,7 +2472,6 @@ public:
             }
             if (all_ok) {
                 cudaSetDevice(dev_id_);
-                ScopedEv ev_guard(*this, 1, M == 1u);
                 const uint32_t total_N = desc.prefix[count];
                 const uint32_t gx = (total_N + 7u) / 8u;
                 const auto* a_ptr = static_cast<const float*>(a.native_handle());
@@ -2517,7 +2516,6 @@ public:
             desc.beta[i]      = outs[i].beta;
         }
         cudaSetDevice(dev_id_);
-        ScopedEv ev_guard(*this, 1, M == 1u);
         const std::size_t q8_bytes = static_cast<std::size_t>(M) * (K >> 5) * sizeof(RadGgmlQ8_1);
         const std::size_t q8_alloc = std::max<std::size_t>(
             q8_bytes, static_cast<std::size_t>(12u) * (K >> 5) * sizeof(RadGgmlQ8_1));

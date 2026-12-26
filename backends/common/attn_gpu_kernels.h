@@ -3653,27 +3653,35 @@ k_attention_prefill_fa2_br128(const float* __restrict__ Q, const uint32_t* __res
 //     - 100% register-resident online softmax (zero s_S, zero s_P, only 2 barriers per 32 KV tokens!).
 __device__ __forceinline__ uint32_t kv_nvfp4_4_to_i8x4(uint32_t nib16, float sc_q) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
-    uint32_t h0, h1;
+    const half2 sc_h2 = __float2half2_rn(sc_q);
+    const uint32_t sc_u = *reinterpret_cast<const uint32_t*>(&sc_h2);
+    uint32_t out;
     asm("{\n\t.reg .b8 b0, b1;\n\t"
-        "cvt.u8.u32 b0, %2; cvt.rn.f16x2.e2m1x2 %0, b0;\n\t"
-        "bfe.u32 %1, %2, 8, 8; cvt.u8.u32 b1, %1; cvt.rn.f16x2.e2m1x2 %1, b1;\n\t}"
-        : "=&r"(h0), "=r"(h1) : "r"(nib16));
-    const float2 f0 = __half22float2(*reinterpret_cast<const half2*>(&h0));
-    const float2 f1 = __half22float2(*reinterpret_cast<const half2*>(&h1));
-    const int q0 = max(-127, min(127, __float2int_rn(f0.x * sc_q)));
-    const int q1 = max(-127, min(127, __float2int_rn(f0.y * sc_q)));
-    const int q2 = max(-127, min(127, __float2int_rn(f1.x * sc_q)));
-    const int q3 = max(-127, min(127, __float2int_rn(f1.y * sc_q)));
+        ".reg .b16 f0, f1, f2, f3;\n\t"
+        ".reg .b32 h0, h1, hi;\n\t"
+        ".reg .s32 q0, q1, q2, q3;\n\t"
+        "cvt.u8.u32 b0, %1; cvt.rn.f16x2.e2m1x2 h0, b0;\n\t"
+        "bfe.u32 h1, %1, 8, 8; cvt.u8.u32 b1, h1; cvt.rn.f16x2.e2m1x2 h1, b1;\n\t"
+        "mul.rn.f16x2 h0, h0, %2;\n\t"
+        "mul.rn.f16x2 h1, h1, %2;\n\t"
+        "mov.b32 {f0, f1}, h0;\n\t"
+        "mov.b32 {f2, f3}, h1;\n\t"
+        "cvt.rni.s32.f16 q0, f0; cvt.rni.s32.f16 q1, f1;\n\t"
+        "cvt.rni.s32.f16 q2, f2; cvt.rni.s32.f16 q3, f3;\n\t"
+        "cvt.pack.sat.s8.s32.b32 hi, q3, q2, 0;\n\t"
+        "cvt.pack.sat.s8.s32.b32 %0, q1, q0, hi;\n\t}"
+        : "=r"(out) : "r"(nib16), "r"(sc_u));
+    return out;
 #else
     const int q0 = max(-127, min(127, __float2int_rn(kv_fp4_e2m1_to_f32( nib16         & 0x0Fu) * sc_q)));
     const int q1 = max(-127, min(127, __float2int_rn(kv_fp4_e2m1_to_f32((nib16 >>  4u) & 0x0Fu) * sc_q)));
     const int q2 = max(-127, min(127, __float2int_rn(kv_fp4_e2m1_to_f32((nib16 >>  8u) & 0x0Fu) * sc_q)));
     const int q3 = max(-127, min(127, __float2int_rn(kv_fp4_e2m1_to_f32((nib16 >> 12u) & 0x0Fu) * sc_q)));
-#endif
     return (static_cast<uint32_t>(q0) & 0xFFu) |
            ((static_cast<uint32_t>(q1) & 0xFFu) << 8u) |
            ((static_cast<uint32_t>(q2) & 0xFFu) << 16u) |
            ((static_cast<uint32_t>(q3) & 0xFFu) << 24u);
+#endif
 }
 
 template <uint32_t HD, uint32_t G_PACK, uint32_t KV_DT = 2u>
