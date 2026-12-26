@@ -597,7 +597,7 @@ StatusOr<std::unique_ptr<TransformerModel>> TransformerModel::load(
     }
 
     // 1. Token embeddings (keep zero-copy host mmap when Qwen4-HC has tight GPU VRAM to free ~540 MiB!)
-    const WeightTensor* emb_wt = find_any(archive, {"token_embd.weight", "model.embed_tokens.weight", "model.language_model.embed_tokens.weight"});
+    const WeightTensor* emb_wt = find_any(archive, {"token_embd.weight", "model.embed_tokens.weight", "model.language_model.embed_tokens.weight", "model.embed.weight"});
     if (!emb_wt) return Status::not_found("Missing token embedding weight tensor");
 
     // Helper to release OS page cache for large GPU-uploaded mmap regions so cold host experts keep RAM cache!
@@ -843,7 +843,7 @@ StatusOr<std::unique_ptr<TransformerModel>> TransformerModel::load(
         model->output_norm_ = std::move(*onorm_or);
     }
 
-    const WeightTensor* head_wt = find_any(archive, {"output.weight", "lm_head.weight"});
+    const WeightTensor* head_wt = find_any(archive, {"output.weight", "lm_head.weight", "model.unembed.weight"});
     if (head_wt) {
         auto h_or = upload_tensor(*plan.lm_head_device, *head_wt, false);
         if (!h_or) return h_or.status();
@@ -864,6 +864,12 @@ StatusOr<std::unique_ptr<TransformerModel>> TransformerModel::load(
         }
     } else {
         return Status::not_found("Missing lm_head/output weight and tie_word_embeddings=false");
+    }
+
+    if (cfg.is_inkling2()) {
+        if (Status ik_st = model->load_inkling2_model(archive); !ik_st) return ik_st;
+        model->single_gpu_graph_eligible_ = false;
+        return model;
     }
 
     // 3. Pass 1: Upload all dense trunk weights, norms, routers & shared experts FIRST so GPU VRAM
@@ -2191,6 +2197,16 @@ void TransformerModel::reset_recurrent_state() noexcept {
     };
     reset_layer_vec(layers_);
     reset_layer_vec(tp_peer_layers_);
+    if (inkling2_.active) {
+        for (auto& as : inkling2_.app_states) {
+            if (!as.dev) continue;
+            Stream& strm = as.dev->default_stream();
+            if (as.k_sconv_state)    (void)as.dev->fill_zero(strm, *as.k_sconv_state,    0, as.kv_elems * sizeof(float));
+            if (as.v_sconv_state)    (void)as.dev->fill_zero(strm, *as.v_sconv_state,    0, as.kv_elems * sizeof(float));
+            if (as.attn_sconv_state) (void)as.dev->fill_zero(strm, *as.attn_sconv_state, 0, as.h_elems * sizeof(float));
+            if (as.mlp_sconv_state)  (void)as.dev->fill_zero(strm, *as.mlp_sconv_state,  0, as.h_elems * sizeof(float));
+        }
+    }
     // Exponential LFU aging across turns/requests so new prompt domains smoothly claim hot VRAM slots!
     if (gpu_exp_cache_.active()) {
         std::unique_lock<std::shared_mutex> wlock(gpu_exp_cache_.mu);
@@ -2199,6 +2215,7 @@ void TransformerModel::reset_recurrent_state() noexcept {
 }
 
 bool TransformerModel::has_recurrent_state() const noexcept {
+    if (inkling2_.active) return true;
     if (ple_table_.valid()) return true;
     for (const auto& lw : layers_) {
         if (lw.is_gdn) return true;
@@ -4676,6 +4693,9 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
     bool prune_shared_kv_to_last, bool skip_shared_kv_layers) {
     if (seq_q == 0 || !cur_dev || !h_buf) {
         return Status::invalid_argument("forward_trunk_from_embeddings() requires non-empty hidden state");
+    }
+    if (cfg_.is_inkling2()) {
+        return forward_inkling2_trunk(cur_dev, std::move(h_buf), seq_q, pos_offset);
     }
     const uint32_t kv_advance_tokens = seq_q;
     const uint32_t H = cfg_.hidden_size;
@@ -7241,7 +7261,8 @@ Status TransformerModel::run_lm_head_last_device(
                                     .add_one = cfg_.final_norm_add_one}))) return st;
     }
 
-    const std::size_t logits_bytes = static_cast<std::size_t>(cfg_.vocab_size) * sizeof(float);
+    const uint32_t out_vocab = effective_vocab_size();
+    const std::size_t logits_bytes = static_cast<std::size_t>(out_vocab) * sizeof(float);
     auto logits_buf_or = ensure_scratch(ldev, lsc.logits, logits_bytes);
     if (!logits_buf_or) return logits_buf_or.status();
     static const bool prof_decode_env = []() {
@@ -7252,13 +7273,13 @@ Status TransformerModel::run_lm_head_last_device(
         (void)ldev.synchronize();
         Timer lm_t;
         if (!(st = ldev.op_gemm(ls, **final_norm_or, *lm_head_.buf, **logits_buf_or,
-                                {.M = 1, .N = cfg_.vocab_size, .K = H, .trans_b = true, .alpha = lm_head_.tensor_scale * cfg_.output_multiplier, .b_dtype = lm_head_.dtype}))) return st;
+                                {.M = 1, .N = out_vocab, .K = H, .trans_b = true, .alpha = lm_head_.tensor_scale * cfg_.output_multiplier, .b_dtype = lm_head_.dtype}))) return st;
         (void)ldev.synchronize();
         SI_LOG_INFO("DecodeProfile lm_head(%s N=%u K=%u): %.2fms",
-                    dtype_name(lm_head_.dtype), cfg_.vocab_size, H, lm_t.elapsed_ms());
+                    dtype_name(lm_head_.dtype), out_vocab, H, lm_t.elapsed_ms());
     } else {
         if (!(st = ldev.op_gemm(ls, **final_norm_or, *lm_head_.buf, **logits_buf_or,
-                                {.M = 1, .N = cfg_.vocab_size, .K = H, .trans_b = true, .alpha = lm_head_.tensor_scale * cfg_.output_multiplier, .b_dtype = lm_head_.dtype}))) return st;
+                                {.M = 1, .N = out_vocab, .K = H, .trans_b = true, .alpha = lm_head_.tensor_scale * cfg_.output_multiplier, .b_dtype = lm_head_.dtype}))) return st;
     }
 
     out_ldev = &ldev;
@@ -7268,8 +7289,9 @@ Status TransformerModel::run_lm_head_last_device(
 
 StatusOr<std::vector<float>> TransformerModel::finalize_logits_from_device(
     Device& ldev, const Buffer& logits_buf) {
-    const std::size_t logits_bytes = static_cast<std::size_t>(cfg_.vocab_size) * sizeof(float);
-    std::vector<float> logits(cfg_.vocab_size);
+    const uint32_t out_vocab = effective_vocab_size();
+    const std::size_t logits_bytes = static_cast<std::size_t>(out_vocab) * sizeof(float);
+    std::vector<float> logits(out_vocab);
     Status st = ldev.copy_from_device(logits.data(), logits_buf, 0, logits_bytes);
     if (!st) return st;
     if (cfg_.final_logit_softcapping > 0.0f) {
@@ -7685,7 +7707,7 @@ StatusOr<int32_t> TransformerModel::forward_decode_greedy_fast(int32_t token, ui
     if (cfg_.is_moe()) {
         stats_.moe_expert_dispatches += static_cast<uint64_t>(cfg_.num_layers) * cfg_.num_experts_per_tok;
     }
-    return dev.op_argmax(dev.default_stream(), *esc.logits, cfg_.vocab_size);
+    return dev.op_argmax(dev.default_stream(), *esc.logits, effective_vocab_size());
 }
 
 StatusOr<std::vector<float>> TransformerModel::lookup_embeddings(std::span<const int32_t> tokens) {

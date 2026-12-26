@@ -20,6 +20,7 @@
 #include "../common/attn_gpu_kernels.h"
 #include "../common/qwen4_gpu_kernels.h"
 #include "../common/dflash2_gpu_kernels.h"
+#include "../common/inkling2_gpu_kernels.h"
 
 namespace si::cuda {
 
@@ -5541,6 +5542,218 @@ public:
         si::gpu::k_fused_gate_up_silu_nf2g32_tc_m16<<<grd, 256u, 0, stream_->handle()>>>(
             static_cast<const float*>(a.native_handle()), qg, sg, qu, su,
             static_cast<float*>(act_out.native_handle()), M, N, K);
+        return check_launch();
+    }
+
+    Status op_inkling2_attn_res_mix(Stream&, const Buffer* const* states, uint32_t n_states,
+                                    const Buffer& query, Buffer& out,
+                                    uint32_t M, uint32_t n_queries, uint32_t H, float eps) override {
+        if (M == 0u || n_queries == 0u || H == 0u || n_states == 0u ||
+            n_states > si::gpu::Inkling2StatePtrs::kMaxStates) {
+            return Status::invalid_argument("cuda op_inkling2_attn_res_mix invalid shape");
+        }
+        cudaSetDevice(dev_id_);
+        si::gpu::Inkling2StatePtrs ptrs{};
+        for (uint32_t i = 0u; i < n_states; ++i) {
+            ptrs.ptrs[i] = static_cast<const float*>(states[i]->native_handle());
+        }
+        const dim3 grid(M, n_queries, 1u);
+        si::gpu::k_inkling2_attn_res_mix<<<grid, 256u, 0, stream_->handle()>>>(
+            ptrs, n_states,
+            static_cast<const float*>(query.native_handle()),
+            static_cast<float*>(out.native_handle()),
+            M, n_queries, H, eps);
+        return check_launch();
+    }
+
+    Status op_inkling2_sconv_res(Stream&, const Buffer& x, const Buffer& taps,
+                                 const Buffer* dyn_taps, Buffer& state, Buffer& out,
+                                 uint32_t M, uint32_t C, uint32_t n_heads, uint32_t kconv,
+                                 bool advance_state) override {
+        if (M == 0u || C == 0u || kconv == 0u || kconv > 8u) {
+            return Status::invalid_argument("cuda op_inkling2_sconv_res invalid shape");
+        }
+        cudaSetDevice(dev_id_);
+        const uint32_t grd = (C + 255u) / 256u;
+        si::gpu::k_inkling2_sconv_res<<<grd, 256u, 0, stream_->handle()>>>(
+            static_cast<const float*>(x.native_handle()),
+            static_cast<const float*>(taps.native_handle()),
+            dyn_taps ? static_cast<const float*>(dyn_taps->native_handle()) : nullptr,
+            static_cast<float*>(state.native_handle()),
+            static_cast<float*>(out.native_handle()),
+            M, C, n_heads, kconv, advance_state ? 1u : 0u);
+        return check_launch();
+    }
+
+    Status op_inkling2_l2clip_vnorm_kv_store(Stream&,
+                                             Buffer& q, const Buffer& q_scale,
+                                             const Buffer& k_src, const Buffer& v_src,
+                                             Buffer& r, const Buffer& r_scale,
+                                             Buffer& k_dst, Buffer& v_dst,
+                                             uint32_t M, uint32_t pos_offset,
+                                             uint32_t nh, uint32_t nkv, uint32_t hd, uint32_t d_rel,
+                                             float qk_clip, float rel_clip,
+                                             float log_n_floor, float log_alpha, float eps,
+                                             KVDType kv_dtype) override {
+        if (M == 0u || nh == 0u || nkv == 0u || hd == 0u || hd > 512u) {
+            return Status::invalid_argument("cuda op_inkling2_l2clip_vnorm_kv_store invalid shape");
+        }
+        if (kv_dtype != KVDType::F32 && kv_dtype != KVDType::F16 &&
+            kv_dtype != KVDType::I8 && kv_dtype != KVDType::NVFP4) {
+            return Status::unimplemented("cuda op_inkling2_l2clip_vnorm_kv_store unsupported KVDType");
+        }
+        cudaSetDevice(dev_id_);
+        const dim3 grid(M, nh + 2u * nkv, 1u);
+        si::gpu::k_inkling2_l2clip_vnorm_kv_store<<<grid, 64u, 0, stream_->handle()>>>(
+            static_cast<float*>(q.native_handle()),
+            q_scale.size_bytes() ? static_cast<const float*>(q_scale.native_handle()) : nullptr,
+            static_cast<const float*>(k_src.native_handle()),
+            static_cast<const float*>(v_src.native_handle()),
+            (d_rel > 0u && r.size_bytes()) ? static_cast<float*>(r.native_handle()) : nullptr,
+            (d_rel > 0u && r_scale.size_bytes()) ? static_cast<const float*>(r_scale.native_handle()) : nullptr,
+            static_cast<uint32_t*>(k_dst.native_handle()),
+            static_cast<uint32_t*>(v_dst.native_handle()),
+            M, pos_offset, nh, nkv, hd, d_rel,
+            qk_clip, rel_clip, log_n_floor, log_alpha, eps,
+            static_cast<uint32_t>(kv_dtype));
+        return check_launch();
+    }
+
+    Status op_inkling2_attn_rel_sink(Stream&, const Buffer& q,
+                                     const Buffer& k_cache, const Buffer& v_cache,
+                                     const Buffer& r, const Buffer& rel_proj,
+                                     const Buffer& sink, const Buffer& gate, Buffer& out,
+                                     uint32_t M, uint32_t seq_kv, uint32_t pos_offset,
+                                     uint32_t nh, uint32_t nkv, uint32_t hd, uint32_t d_rel,
+                                     uint32_t extent, uint32_t window, KVDType kv_dtype) override {
+        if (M == 0u || nh == 0u || nkv == 0u || hd == 0u || hd > 256u) {
+            return Status::invalid_argument("cuda op_inkling2_attn_rel_sink invalid shape");
+        }
+        if (kv_dtype != KVDType::F32 && kv_dtype != KVDType::F16 &&
+            kv_dtype != KVDType::I8 && kv_dtype != KVDType::NVFP4) {
+            return Status::unimplemented("cuda op_inkling2_attn_rel_sink unsupported KVDType");
+        }
+        cudaSetDevice(dev_id_);
+        const auto* qp    = static_cast<const float*>(q.native_handle());
+        const auto* kcp   = static_cast<const uint32_t*>(k_cache.native_handle());
+        const auto* vcp   = static_cast<const uint32_t*>(v_cache.native_handle());
+        const auto* rp    = (d_rel > 0u && r.size_bytes()) ? static_cast<const float*>(r.native_handle()) : nullptr;
+        const auto* relp  = (d_rel > 0u && rel_proj.size_bytes()) ? static_cast<const float*>(rel_proj.native_handle()) : nullptr;
+        const auto* sinkp = sink.size_bytes() ? static_cast<const float*>(sink.native_handle()) : nullptr;
+        const auto* gatep = gate.size_bytes() ? static_cast<const float*>(gate.native_handle()) : nullptr;
+        auto* op          = static_cast<float*>(out.native_handle());
+
+        const uint32_t eff_kv = (window > 0u) ? std::min(seq_kv, window) : seq_kv;
+        if (M <= 4u && eff_kv >= 256u) {
+            const uint32_t base_blks = std::max<uint32_t>(1u, M * nh);
+            const uint32_t target_sp = std::min<uint32_t>(16u, std::max<uint32_t>(2u, (std::max<uint32_t>(num_sms_, 32u) * 2u) / base_blks));
+            const uint32_t n_splits  = std::min<uint32_t>(target_sp, std::max<uint32_t>(1u, eff_kv / 64u));
+            if (n_splits >= 2u) {
+                const std::size_t need_po = static_cast<std::size_t>(M) * nh * n_splits * hd * sizeof(float);
+                const std::size_t need_ml = static_cast<std::size_t>(M) * nh * n_splits * 2u * sizeof(float);
+                if (!splitk_po_ || splitk_po_->size_bytes() < need_po) {
+                    auto bo = allocate(need_po, MemDomain::DeviceLocal);
+                    if (!bo) return bo.status();
+                    splitk_po_ = std::move(*bo);
+                }
+                if (!splitk_ml_ || splitk_ml_->size_bytes() < need_ml) {
+                    auto bm = allocate(need_ml, MemDomain::DeviceLocal);
+                    if (!bm) return bm.status();
+                    splitk_ml_ = std::move(*bm);
+                }
+                const dim3 g1(n_splits, nh, M);
+                auto* po = static_cast<float*>(splitk_po_->native_handle());
+                auto* ml = static_cast<float*>(splitk_ml_->native_handle());
+                switch (kv_dtype) {
+                    case KVDType::F32:
+                        si::gpu::k_inkling2_attn_rel_sink_splitk_p1<0u><<<g1, 128u, 0, stream_->handle()>>>(
+                            qp, kcp, vcp, rp, relp, po, ml, M, seq_kv, pos_offset, nh, nkv, hd, d_rel, extent, window, n_splits);
+                        break;
+                    case KVDType::F16:
+                        si::gpu::k_inkling2_attn_rel_sink_splitk_p1<1u><<<g1, 128u, 0, stream_->handle()>>>(
+                            qp, kcp, vcp, rp, relp, po, ml, M, seq_kv, pos_offset, nh, nkv, hd, d_rel, extent, window, n_splits);
+                        break;
+                    case KVDType::I8:
+                        si::gpu::k_inkling2_attn_rel_sink_splitk_p1<2u><<<g1, 128u, 0, stream_->handle()>>>(
+                            qp, kcp, vcp, rp, relp, po, ml, M, seq_kv, pos_offset, nh, nkv, hd, d_rel, extent, window, n_splits);
+                        break;
+                    case KVDType::NVFP4:
+                        si::gpu::k_inkling2_attn_rel_sink_splitk_p1<5u><<<g1, 128u, 0, stream_->handle()>>>(
+                            qp, kcp, vcp, rp, relp, po, ml, M, seq_kv, pos_offset, nh, nkv, hd, d_rel, extent, window, n_splits);
+                        break;
+                    default: break;
+                }
+                const dim3 g2(M, nh, 1u);
+                si::gpu::k_inkling2_attn_rel_sink_splitk_p2<<<g2, 128u, 0, stream_->handle()>>>(
+                    po, ml, sinkp, gatep, op, M, nh, hd, n_splits);
+                return check_launch();
+            }
+        }
+
+        const dim3 grid(M, nh, 1u);
+        switch (kv_dtype) {
+            case KVDType::F32:
+                si::gpu::k_inkling2_attn_rel_sink<0u><<<grid, 128u, 0, stream_->handle()>>>(
+                    qp, kcp, vcp, rp, relp, sinkp, gatep, op, M, seq_kv, pos_offset, nh, nkv, hd, d_rel, extent, window);
+                break;
+            case KVDType::F16:
+                si::gpu::k_inkling2_attn_rel_sink<1u><<<grid, 128u, 0, stream_->handle()>>>(
+                    qp, kcp, vcp, rp, relp, sinkp, gatep, op, M, seq_kv, pos_offset, nh, nkv, hd, d_rel, extent, window);
+                break;
+            case KVDType::I8:
+                si::gpu::k_inkling2_attn_rel_sink<2u><<<grid, 128u, 0, stream_->handle()>>>(
+                    qp, kcp, vcp, rp, relp, sinkp, gatep, op, M, seq_kv, pos_offset, nh, nkv, hd, d_rel, extent, window);
+                break;
+            case KVDType::NVFP4:
+                si::gpu::k_inkling2_attn_rel_sink<5u><<<grid, 128u, 0, stream_->handle()>>>(
+                    qp, kcp, vcp, rp, relp, sinkp, gatep, op, M, seq_kv, pos_offset, nh, nkv, hd, d_rel, extent, window);
+                break;
+            default: break;
+        }
+        return check_launch();
+    }
+
+    Status op_inkling2_rms_concat(Stream&, const Buffer& x, const Buffer& msg,
+                                  Buffer& out, uint32_t M, uint32_t H, float eps) override {
+        if (M == 0u || H == 0u) return Status::ok();
+        cudaSetDevice(dev_id_);
+        const dim3 grid(M, 2u, 1u);
+        si::gpu::k_inkling2_rms_concat<<<grid, 256u, 0, stream_->handle()>>>(
+            static_cast<const float*>(x.native_handle()),
+            static_cast<const float*>(msg.native_handle()),
+            static_cast<float*>(out.native_handle()),
+            M, H, eps);
+        return check_launch();
+    }
+
+    Status op_inkling2_controller_blend(Stream&, const Buffer& x, const Buffer& msg,
+                                        const Buffer& forget_in, const Buffer& gain_in,
+                                        Buffer& out, uint32_t M, uint32_t H) override {
+        const std::size_t count = static_cast<std::size_t>(M) * H;
+        if (count == 0u) return Status::ok();
+        cudaSetDevice(dev_id_);
+        const uint32_t grd = static_cast<uint32_t>((count + 255u) / 256u);
+        si::gpu::k_inkling2_controller_blend<<<grd, 256u, 0, stream_->handle()>>>(
+            static_cast<const float*>(x.native_handle()),
+            static_cast<const float*>(msg.native_handle()),
+            static_cast<const float*>(forget_in.native_handle()),
+            static_cast<const float*>(gain_in.native_handle()),
+            static_cast<float*>(out.native_handle()),
+            count);
+        return check_launch();
+    }
+
+    Status op_inkling2_situ_mul(Stream&, const Buffer& gate, const Buffer& up,
+                                Buffer& out, std::size_t count,
+                                float gate_cap, float up_cap) override {
+        if (count == 0u) return Status::ok();
+        cudaSetDevice(dev_id_);
+        const uint32_t grd = static_cast<uint32_t>((count + 255u) / 256u);
+        si::gpu::k_inkling2_situ_mul<<<grd, 256u, 0, stream_->handle()>>>(
+            static_cast<const float*>(gate.native_handle()),
+            static_cast<const float*>(up.native_handle()),
+            static_cast<float*>(out.native_handle()),
+            count, gate_cap, up_cap);
         return check_launch();
     }
 

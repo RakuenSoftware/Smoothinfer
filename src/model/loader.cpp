@@ -68,20 +68,26 @@ std::string canonicalize_tensor_name(const std::string& raw) {
     std::string s = raw;
 
     // 1. Strip VLM / multimodal text wrapper prefixes.
-    static constexpr std::string_view kLmModel = "language_model.model.";
-    static constexpr std::string_view kModelLm = "model.language_model.";
-    static constexpr std::string_view kLmHead  = "language_model.lm_head.";
+    static constexpr std::string_view kLmModel  = "language_model.model.";
+    static constexpr std::string_view kModelLm  = "model.language_model.";
+    static constexpr std::string_view kModelLlm = "model.llm.";
+    static constexpr std::string_view kLmHead   = "language_model.lm_head.";
     if (s.rfind(kLmModel, 0) == 0) {
         s = "model." + s.substr(kLmModel.size());
     } else if (s.rfind(kModelLm, 0) == 0) {
         s = "model." + s.substr(kModelLm.size());
+    } else if (s.rfind(kModelLlm, 0) == 0) {
+        s = "model." + s.substr(kModelLlm.size());
     } else if (s.rfind(kLmHead, 0) == 0) {
         s = "lm_head." + s.substr(kLmHead.size());
     }
 
     // 2. Meta-Llama / Mistral native consolidated names & GPT-style aliases.
-    if (s == "tok_embeddings.weight" || s == "transformer.wte.weight") {
+    if (s == "tok_embeddings.weight" || s == "transformer.wte.weight" || s == "model.embed.weight") {
         return "token_embd.weight";
+    }
+    if (s == "model.unembed.weight") {
+        return "output.weight";
     }
     if (s == "norm.weight" || s == "transformer.ln_f.weight") {
         return "output_norm.weight";

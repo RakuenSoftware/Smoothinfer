@@ -692,6 +692,339 @@ public:
         return Status::ok();
     }
 
+    Status op_inkling2_attn_res_mix(Stream&, const Buffer* const* states, uint32_t n_states,
+                                    const Buffer& query, Buffer& out,
+                                    uint32_t M, uint32_t n_queries, uint32_t H, float eps) override {
+        if (M == 0u || n_queries == 0u || H == 0u || n_states == 0u) {
+            return Status::invalid_argument("cpu op_inkling2_attn_res_mix invalid shape");
+        }
+        const auto* qp = static_cast<const float*>(query.host_ptr());
+        auto* op = static_cast<float*>(out.host_ptr());
+        const float inv_sqrt_h = 1.0f / std::sqrt(static_cast<float>(H));
+        pool_.parallel_for(static_cast<std::size_t>(M) * n_queries, [&](std::size_t begin, std::size_t end) {
+            std::vector<float> inv_rms(n_states);
+            std::vector<float> probs(n_states);
+            for (std::size_t idx = begin; idx < end; ++idx) {
+                const uint32_t q = static_cast<uint32_t>(idx / M);
+                const uint32_t t = static_cast<uint32_t>(idx % M);
+                const float* qrow = qp + static_cast<std::size_t>(q) * H;
+                float mx = -3.402823466e+38f;
+                for (uint32_t i = 0u; i < n_states; ++i) {
+                    const float* srow = static_cast<const float*>(states[i]->host_ptr()) + static_cast<std::size_t>(t) * H;
+                    float ss = 0.0f;
+                    float dot = 0.0f;
+                    for (uint32_t d = 0u; d < H; ++d) {
+                        const float x = srow[d];
+                        ss += x * x;
+                        dot += x * qrow[d];
+                    }
+                    const float ir = 1.0f / std::sqrt(ss / static_cast<float>(H) + eps);
+                    inv_rms[i] = ir;
+                    const float sc = dot * ir * inv_sqrt_h;
+                    probs[i] = sc;
+                    if (sc > mx) mx = sc;
+                }
+                float sum = 0.0f;
+                for (uint32_t i = 0u; i < n_states; ++i) {
+                    probs[i] = std::exp(probs[i] - mx);
+                    sum += probs[i];
+                }
+                const float inv_sum = (sum > 0.0f) ? (1.0f / sum) : 0.0f;
+                for (uint32_t i = 0u; i < n_states; ++i) probs[i] *= inv_sum * inv_rms[i];
+
+                float* dst = op + (static_cast<std::size_t>(q) * M + t) * H;
+                std::memset(dst, 0, static_cast<std::size_t>(H) * sizeof(float));
+                for (uint32_t i = 0u; i < n_states; ++i) {
+                    const float* srow = static_cast<const float*>(states[i]->host_ptr()) + static_cast<std::size_t>(t) * H;
+                    const float w = probs[i];
+                    for (uint32_t d = 0u; d < H; ++d) dst[d] += w * srow[d];
+                }
+            }
+        });
+        return Status::ok();
+    }
+
+    Status op_inkling2_sconv_res(Stream&, const Buffer& x, const Buffer& taps,
+                                 const Buffer* dyn_taps, Buffer& state, Buffer& out,
+                                 uint32_t M, uint32_t C, uint32_t n_heads, uint32_t kconv,
+                                 bool advance_state) override {
+        if (M == 0u || C == 0u || kconv == 0u || kconv > 8u) {
+            return Status::invalid_argument("cpu op_inkling2_sconv_res invalid shape");
+        }
+        const auto* xp = static_cast<const float*>(x.host_ptr());
+        const auto* tp = static_cast<const float*>(taps.host_ptr());
+        const auto* dp = dyn_taps ? static_cast<const float*>(dyn_taps->host_ptr()) : nullptr;
+        auto* sp_buf = static_cast<float*>(state.host_ptr());
+        auto* op = static_cast<float*>(out.host_ptr());
+        const uint32_t km1 = kconv - 1u;
+        const uint32_t head_dim = (n_heads > 0u) ? (C / n_heads) : C;
+        const float inv_norm = 1.0f / std::sqrt(static_cast<float>((dp ? 2u : 1u) * kconv + 1u));
+
+        pool_.parallel_for(C, [&](std::size_t begin, std::size_t end) {
+            float hist[8];
+            float st_taps[8];
+            for (std::size_t c = begin; c < end; ++c) {
+                const uint32_t h = (head_dim > 0u) ? static_cast<uint32_t>(c / head_dim) : 0u;
+                for (uint32_t s = 0u; s < km1; ++s) hist[s] = sp_buf[static_cast<std::size_t>(s) * C + c];
+                for (uint32_t lag = 0u; lag < kconv; ++lag) st_taps[lag] = tp[static_cast<std::size_t>(lag) * C + c];
+                for (uint32_t t = 0u; t < M; ++t) {
+                    const float xt = xp[static_cast<std::size_t>(t) * C + c];
+                    const float* dt_row = dp ? (dp + (static_cast<std::size_t>(t) * n_heads + h) * kconv) : nullptr;
+                    float acc = 0.0f;
+                    for (uint32_t lag = 0u; lag < kconv; ++lag) {
+                        const float xs = (lag == 0u) ? xt : hist[km1 - lag];
+                        const float w = st_taps[lag] + (dt_row ? dt_row[lag] : 0.0f);
+                        acc += xs * w;
+                    }
+                    op[static_cast<std::size_t>(t) * C + c] = (xt + acc) * inv_norm;
+                    if (km1 > 0u) {
+                        for (uint32_t s = 0u; s + 1u < km1; ++s) hist[s] = hist[s + 1u];
+                        hist[km1 - 1u] = xt;
+                    }
+                }
+                if (advance_state && km1 > 0u) {
+                    for (uint32_t s = 0u; s < km1; ++s) sp_buf[static_cast<std::size_t>(s) * C + c] = hist[s];
+                }
+            }
+        });
+        return Status::ok();
+    }
+
+    Status op_inkling2_l2clip_vnorm_kv_store(Stream&,
+                                             Buffer& q, const Buffer& q_scale,
+                                             const Buffer& k_src, const Buffer& v_src,
+                                             Buffer& r, const Buffer& r_scale,
+                                             Buffer& k_dst, Buffer& v_dst,
+                                             uint32_t M, uint32_t pos_offset,
+                                             uint32_t nh, uint32_t nkv, uint32_t hd, uint32_t d_rel,
+                                             float qk_clip, float rel_clip,
+                                             float log_n_floor, float log_alpha, float eps,
+                                             KVDType kv_dtype) override {
+        if (M == 0u || nh == 0u || nkv == 0u || hd == 0u) {
+            return Status::invalid_argument("cpu op_inkling2_l2clip_vnorm_kv_store invalid shape");
+        }
+        auto* qp = static_cast<float*>(q.host_ptr());
+        const auto* qsc = q_scale.size_bytes() ? static_cast<const float*>(q_scale.host_ptr()) : nullptr;
+        const auto* ksp = static_cast<const float*>(k_src.host_ptr());
+        const auto* vsp = static_cast<const float*>(v_src.host_ptr());
+        auto* rp = (d_rel > 0u && r.size_bytes()) ? static_cast<float*>(r.host_ptr()) : nullptr;
+        const auto* rsc = (d_rel > 0u && r_scale.size_bytes()) ? static_cast<const float*>(r_scale.host_ptr()) : nullptr;
+        auto* kdp = static_cast<uint8_t*>(k_dst.host_ptr());
+        auto* vdp = static_cast<uint8_t*>(v_dst.host_ptr());
+        const std::size_t h_stride = kv_head_stride_bytes(kv_dtype, hd);
+
+        pool_.parallel_for(M, [&](std::size_t begin, std::size_t end) {
+            std::vector<float> tmp(hd);
+            for (std::size_t tok = begin; tok < end; ++tok) {
+                const uint32_t dst_pos = pos_offset + static_cast<uint32_t>(tok);
+                float tau = 1.0f;
+                if (log_n_floor > 0.0f && log_alpha != 0.0f) {
+                    const float ratio = static_cast<float>(dst_pos + 1u) / log_n_floor;
+                    if (ratio > 1.0f) tau = 1.0f + log_alpha * std::log(ratio);
+                }
+                for (uint32_t h = 0u; h < nh; ++h) {
+                    float* qh = qp + (tok * nh + h) * hd;
+                    const float* qsc_row = qsc ? (qsc + static_cast<std::size_t>(h) * hd) : nullptr;
+                    float ss = 0.0f;
+                    for (uint32_t d = 0u; d < hd; ++d) {
+                        const float v = qh[d] * (qsc_row ? qsc_row[d] : 1.0f);
+                        qh[d] = v;
+                        ss += v * v;
+                    }
+                    float mult = tau;
+                    if (qk_clip > 0.0f) {
+                        const float cf = std::min(1.0f, std::max(0.0f, qk_clip / (std::sqrt(ss) + 1e-6f)));
+                        mult *= cf;
+                    }
+                    for (uint32_t d = 0u; d < hd; ++d) qh[d] *= mult;
+
+                    if (rp) {
+                        float* rh = rp + (tok * nh + h) * d_rel;
+                        const float* rsc_row = rsc ? (rsc + static_cast<std::size_t>(h) * d_rel) : nullptr;
+                        float rss = 0.0f;
+                        for (uint32_t d = 0u; d < d_rel; ++d) {
+                            const float v = rh[d] * (rsc_row ? rsc_row[d] : 1.0f);
+                            rh[d] = v;
+                            rss += v * v;
+                        }
+                        float rmult = tau;
+                        if (rel_clip > 0.0f) {
+                            const float cf = std::min(1.0f, std::max(0.0f, rel_clip / (std::sqrt(rss) + 1e-6f)));
+                            rmult *= cf;
+                        }
+                        for (uint32_t d = 0u; d < d_rel; ++d) rh[d] *= rmult;
+                    }
+                }
+                for (uint32_t kvh = 0u; kvh < nkv; ++kvh) {
+                    const float* kh = ksp + (tok * nkv + kvh) * hd;
+                    float kss = 0.0f;
+                    for (uint32_t d = 0u; d < hd; ++d) {
+                        tmp[d] = kh[d];
+                        kss += kh[d] * kh[d];
+                    }
+                    if (qk_clip > 0.0f) {
+                        const float cf = std::min(1.0f, std::max(0.0f, qk_clip / (std::sqrt(kss) + 1e-6f)));
+                        for (uint32_t d = 0u; d < hd; ++d) tmp[d] *= cf;
+                    }
+                    kv_encode_heads(kv_dtype, tmp.data(),
+                                    kdp + (static_cast<std::size_t>(dst_pos) * nkv + kvh) * h_stride, 1u, hd);
+
+                    const float* vh = vsp + (tok * nkv + kvh) * hd;
+                    float vss = 0.0f;
+                    for (uint32_t d = 0u; d < hd; ++d) vss += vh[d] * vh[d];
+                    const float inv_rms = 1.0f / std::sqrt(vss / static_cast<float>(hd) + eps);
+                    for (uint32_t d = 0u; d < hd; ++d) tmp[d] = vh[d] * inv_rms;
+                    kv_encode_heads(kv_dtype, tmp.data(),
+                                    vdp + (static_cast<std::size_t>(dst_pos) * nkv + kvh) * h_stride, 1u, hd);
+                }
+            }
+        });
+        return Status::ok();
+    }
+
+    Status op_inkling2_attn_rel_sink(Stream&, const Buffer& q,
+                                     const Buffer& k_cache, const Buffer& v_cache,
+                                     const Buffer& r, const Buffer& rel_proj,
+                                     const Buffer& sink, const Buffer& gate, Buffer& out,
+                                     uint32_t M, uint32_t seq_kv, uint32_t pos_offset,
+                                     uint32_t nh, uint32_t nkv, uint32_t hd, uint32_t d_rel,
+                                     uint32_t extent, uint32_t window, KVDType kv_dtype) override {
+        if (M == 0u || nh == 0u || nkv == 0u || hd == 0u) {
+            return Status::invalid_argument("cpu op_inkling2_attn_rel_sink invalid shape");
+        }
+        const auto* qp = static_cast<const float*>(q.host_ptr());
+        const auto* kcp = static_cast<const uint8_t*>(k_cache.host_ptr());
+        const auto* vcp = static_cast<const uint8_t*>(v_cache.host_ptr());
+        const auto* rp = (d_rel > 0u && r.size_bytes()) ? static_cast<const float*>(r.host_ptr()) : nullptr;
+        const auto* relp = (d_rel > 0u && rel_proj.size_bytes()) ? static_cast<const float*>(rel_proj.host_ptr()) : nullptr;
+        const auto* sinkp = sink.size_bytes() ? static_cast<const float*>(sink.host_ptr()) : nullptr;
+        const auto* gatep = gate.size_bytes() ? static_cast<const float*>(gate.host_ptr()) : nullptr;
+        auto* op = static_cast<float*>(out.host_ptr());
+
+        const uint32_t gqa = nh / nkv;
+        const std::size_t h_stride = kv_head_stride_bytes(kv_dtype, hd);
+        const float inv_sqrt_hd = 1.0f / std::sqrt(static_cast<float>(hd));
+
+        pool_.parallel_for(static_cast<std::size_t>(M) * nh, [&](std::size_t begin, std::size_t end) {
+            std::vector<float> ktmp(hd);
+            std::vector<float> vtmp(hd);
+            std::vector<float> oacc(hd);
+            for (std::size_t idx = begin; idx < end; ++idx) {
+                const uint32_t tq = static_cast<uint32_t>(idx / nh);
+                const uint32_t h  = static_cast<uint32_t>(idx % nh);
+                const uint32_t kvh = h / gqa;
+                const uint32_t pos_q = pos_offset + tq;
+                const uint32_t max_kv = std::min(seq_kv, pos_q + 1u);
+                const uint32_t min_kv = (window > 0u && max_kv > window) ? (max_kv - window) : 0u;
+                const float* qh = qp + (static_cast<std::size_t>(tq) * nh + h) * hd;
+                const float* rh = rp ? (rp + (static_cast<std::size_t>(tq) * nh + h) * d_rel) : nullptr;
+
+                std::fill(oacc.begin(), oacc.end(), 0.0f);
+                float w_max = sinkp ? sinkp[static_cast<std::size_t>(tq) * nh + h] : -3.402823466e+38f;
+                float w_sum = sinkp ? 1.0f : 0.0f;
+
+                for (uint32_t j = min_kv; j < max_kv; ++j) {
+                    kv_decode_head(kv_dtype, kcp + (static_cast<std::size_t>(j) * nkv + kvh) * h_stride,
+                                   ktmp.data(), hd, true);
+                    float dot = 0.0f;
+                    for (uint32_t d = 0u; d < hd; ++d) dot += qh[d] * ktmp[d];
+                    float bias = 0.0f;
+                    const uint32_t dist = pos_q - j;
+                    if (relp && rh && dist < extent) {
+                        const float* pr = relp + static_cast<std::size_t>(dist) * d_rel;
+                        for (uint32_t dr = 0u; dr < d_rel; ++dr) bias += rh[dr] * pr[dr];
+                    }
+                    const float score = dot * inv_sqrt_hd + bias;
+                    const float m_new = std::max(w_max, score);
+                    const float alpha = (w_max > -1.0e30f) ? std::exp(w_max - m_new) : 0.0f;
+                    const float p = std::exp(score - m_new);
+                    w_sum = w_sum * alpha + p;
+                    w_max = m_new;
+
+                    kv_decode_head(kv_dtype, vcp + (static_cast<std::size_t>(j) * nkv + kvh) * h_stride,
+                                   vtmp.data(), hd, true);
+                    for (uint32_t d = 0u; d < hd; ++d) oacc[d] = oacc[d] * alpha + p * vtmp[d];
+                }
+                const float inv_s = (w_sum > 0.0f) ? (1.0f / w_sum) : 0.0f;
+                const float* gh = gatep ? (gatep + (static_cast<std::size_t>(tq) * nh + h) * hd) : nullptr;
+                float* oh = op + (static_cast<std::size_t>(tq) * nh + h) * hd;
+                for (uint32_t d = 0u; d < hd; ++d) {
+                    float v = oacc[d] * inv_s;
+                    if (gh) v *= 1.0f / (1.0f + std::exp(-gh[d]));
+                    oh[d] = v;
+                }
+            }
+        });
+        return Status::ok();
+    }
+
+    Status op_inkling2_rms_concat(Stream&, const Buffer& x, const Buffer& msg,
+                                  Buffer& out, uint32_t M, uint32_t H, float eps) override {
+        if (M == 0u || H == 0u) return Status::ok();
+        const auto* xp = static_cast<const float*>(x.host_ptr());
+        const auto* mp = static_cast<const float*>(msg.host_ptr());
+        auto* op = static_cast<float*>(out.host_ptr());
+        pool_.parallel_for(M, [&](std::size_t begin, std::size_t end) {
+            for (std::size_t t = begin; t < end; ++t) {
+                const float* xr = xp + t * H;
+                const float* mr = mp + t * H;
+                float* dst = op + t * (2u * H);
+                float sx = 0.0f, sm = 0.0f;
+                for (uint32_t d = 0u; d < H; ++d) {
+                    sx += xr[d] * xr[d];
+                    sm += mr[d] * mr[d];
+                }
+                const float irx = 1.0f / std::sqrt(sx / static_cast<float>(H) + eps);
+                const float irm = 1.0f / std::sqrt(sm / static_cast<float>(H) + eps);
+                for (uint32_t d = 0u; d < H; ++d) {
+                    dst[d] = xr[d] * irx;
+                    dst[H + d] = mr[d] * irm;
+                }
+            }
+        });
+        return Status::ok();
+    }
+
+    Status op_inkling2_controller_blend(Stream&, const Buffer& x, const Buffer& msg,
+                                        const Buffer& forget_in, const Buffer& gain_in,
+                                        Buffer& out, uint32_t M, uint32_t H) override {
+        const std::size_t count = static_cast<std::size_t>(M) * H;
+        if (count == 0u) return Status::ok();
+        const auto* xp = static_cast<const float*>(x.host_ptr());
+        const auto* mp = static_cast<const float*>(msg.host_ptr());
+        const auto* fp = static_cast<const float*>(forget_in.host_ptr());
+        const auto* gp = static_cast<const float*>(gain_in.host_ptr());
+        auto* op = static_cast<float*>(out.host_ptr());
+        pool_.parallel_for(count, [&](std::size_t begin, std::size_t end) {
+            for (std::size_t i = begin; i < end; ++i) {
+                const float xv = xp[i];
+                const float mv = mp[i];
+                op[i] = xv - std::tanh(fp[i]) * xv + std::tanh(gp[i]) * mv;
+            }
+        });
+        return Status::ok();
+    }
+
+    Status op_inkling2_situ_mul(Stream&, const Buffer& gate, const Buffer& up,
+                                Buffer& out, std::size_t count,
+                                float gate_cap, float up_cap) override {
+        if (count == 0u) return Status::ok();
+        const auto* gp = static_cast<const float*>(gate.host_ptr());
+        const auto* up_p = static_cast<const float*>(up.host_ptr());
+        auto* op = static_cast<float*>(out.host_ptr());
+        pool_.parallel_for(count, [&](std::size_t begin, std::size_t end) {
+            for (std::size_t i = begin; i < end; ++i) {
+                const float g = gp[i];
+                const float u = up_p[i];
+                const float gc = (gate_cap > 0.0f) ? (gate_cap * std::tanh(g / gate_cap)) : g;
+                const float a  = gc / (1.0f + std::exp(-g));
+                const float uc = (up_cap > 0.0f) ? (up_cap * std::tanh(u / up_cap)) : u;
+                op[i] = a * uc;
+            }
+        });
+        return Status::ok();
+    }
+
 private:
     DeviceInfo info_;
     cpu::CpuFeatures features_;

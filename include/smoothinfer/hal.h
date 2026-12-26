@@ -1188,6 +1188,76 @@ public:
         (void)act_out; (void)M; (void)N; (void)K;
         return Status::unimplemented(info().id + ": op_fused_gate_up_silu_nf2g32 not implemented");
     }
+
+    // Inkling 2 / Inkling 2 Mini (inkling2_loop) architecture primitives.
+    // 1. Block Attention Residuals mix: s_i = rms(states[i], eps); p = softmax((s_i . query) / sqrt(H)); out = sum p_i * s_i.
+    virtual Status op_inkling2_attn_res_mix(Stream& stream, const Buffer* const* states, uint32_t n_states,
+                                            const Buffer& query, Buffer& out,
+                                            uint32_t M, uint32_t n_queries, uint32_t H, float eps) {
+        (void)stream; (void)states; (void)n_states; (void)query; (void)out;
+        (void)M; (void)n_queries; (void)H; (void)eps;
+        return Status::unimplemented(info().id + ": op_inkling2_attn_res_mix not implemented");
+    }
+    // 2. Stateful causal short convolution with residual & optional per-head dynamic taps:
+    //    out[t] = (x[t] + sum_{lag=0..k-1} x[t-lag] * (taps[lag] + dyn[t,h,lag])) / sqrt((has_dyn?2:1)*k + 1).
+    virtual Status op_inkling2_sconv_res(Stream& stream, const Buffer& x, const Buffer& taps,
+                                         const Buffer* dyn_taps, Buffer& state, Buffer& out,
+                                         uint32_t M, uint32_t C, uint32_t n_heads, uint32_t kconv,
+                                         bool advance_state = true) {
+        (void)stream; (void)x; (void)taps; (void)dyn_taps; (void)state; (void)out;
+        (void)M; (void)C; (void)n_heads; (void)kconv; (void)advance_state;
+        return Status::unimplemented(info().id + ": op_inkling2_sconv_res not implemented");
+    }
+    // 3. Fused Q/K/R L2-clip + optional log-position tau + weightless V RMSNorm + quantized KV store.
+    virtual Status op_inkling2_l2clip_vnorm_kv_store(Stream& stream,
+                                                     Buffer& q, const Buffer& q_scale,
+                                                     const Buffer& k_src, const Buffer& v_src,
+                                                     Buffer& r, const Buffer& r_scale,
+                                                     Buffer& k_dst, Buffer& v_dst,
+                                                     uint32_t M, uint32_t pos_offset,
+                                                     uint32_t nh, uint32_t nkv, uint32_t hd, uint32_t d_rel,
+                                                     float qk_clip, float rel_clip,
+                                                     float log_n_floor, float log_alpha, float eps,
+                                                     KVDType kv_dtype) {
+        (void)stream; (void)q; (void)q_scale; (void)k_src; (void)v_src; (void)r; (void)r_scale;
+        (void)k_dst; (void)v_dst; (void)M; (void)pos_offset; (void)nh; (void)nkv; (void)hd; (void)d_rel;
+        (void)qk_clip; (void)rel_clip; (void)log_n_floor; (void)log_alpha; (void)eps; (void)kv_dtype;
+        return Status::unimplemented(info().id + ": op_inkling2_l2clip_vnorm_kv_store not implemented");
+    }
+    // 4. Relative-bias + attention-sink GQA attention with fused sigmoid(gate) output gating.
+    virtual Status op_inkling2_attn_rel_sink(Stream& stream, const Buffer& q,
+                                             const Buffer& k_cache, const Buffer& v_cache,
+                                             const Buffer& r, const Buffer& rel_proj,
+                                             const Buffer& sink, const Buffer& gate, Buffer& out,
+                                             uint32_t M, uint32_t seq_kv, uint32_t pos_offset,
+                                             uint32_t nh, uint32_t nkv, uint32_t hd, uint32_t d_rel,
+                                             uint32_t extent, uint32_t window, KVDType kv_dtype) {
+        (void)stream; (void)q; (void)k_cache; (void)v_cache; (void)r; (void)rel_proj;
+        (void)sink; (void)gate; (void)out; (void)M; (void)seq_kv; (void)pos_offset;
+        (void)nh; (void)nkv; (void)hd; (void)d_rel; (void)extent; (void)window; (void)kv_dtype;
+        return Status::unimplemented(info().id + ": op_inkling2_attn_rel_sink not implemented");
+    }
+    // 5. Controller input concat: writes [rms(x, eps) | rms(msg, eps)] into [M, 2*H].
+    virtual Status op_inkling2_rms_concat(Stream& stream, const Buffer& x, const Buffer& msg,
+                                          Buffer& out, uint32_t M, uint32_t H, float eps) {
+        (void)stream; (void)x; (void)msg; (void)out; (void)M; (void)H; (void)eps;
+        return Status::unimplemented(info().id + ": op_inkling2_rms_concat not implemented");
+    }
+    // 6. Controller gated blend: out = x - tanh(f)*x + tanh(g)*msg.
+    virtual Status op_inkling2_controller_blend(Stream& stream, const Buffer& x, const Buffer& msg,
+                                                const Buffer& forget_in, const Buffer& gain_in,
+                                                Buffer& out, uint32_t M, uint32_t H) {
+        (void)stream; (void)x; (void)msg; (void)forget_in; (void)gain_in; (void)out; (void)M; (void)H;
+        return Status::unimplemented(info().id + ": op_inkling2_controller_blend not implemented");
+    }
+    // 7. SiTU gated activation with gate & up softcaps:
+    //    out = (gate_cap > 0 ? gate_cap*tanh(g/gate_cap) : g) * sigmoid(g) * (up_cap > 0 ? up_cap*tanh(u/up_cap) : u).
+    virtual Status op_inkling2_situ_mul(Stream& stream, const Buffer& gate, const Buffer& up,
+                                        Buffer& out, std::size_t count,
+                                        float gate_cap, float up_cap) {
+        (void)stream; (void)gate; (void)up; (void)out; (void)count; (void)gate_cap; (void)up_cap;
+        return Status::unimplemented(info().id + ": op_inkling2_situ_mul not implemented");
+    }
 };
 
 class Backend {

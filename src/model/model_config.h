@@ -89,6 +89,22 @@ struct ModelConfig {
     bool parallel_dense_and_moe = false;   // Parallel dense MLP + sparse MoE per layer (Gemma 4 26B-A4B)
     bool gemma4_router = false;            // Gemma 4 router: weightless RMSNorm * router_scale / sqrt(H) + per_expert_scale
 
+    // Inkling 2 / Inkling 2 Mini (inkling2 / inkling2_loop) architecture extensions
+    uint32_t inkling_attn_res_block = 0;   // n_layers_per_attn_res_block (e.g. 6)
+    uint32_t inkling_sconv_kernel = 4;     // sconv_kernel_size (4)
+    uint32_t inkling_rel_extent = 0;       // rel_extent on full layers (1024)
+    uint32_t inkling_d_rel = 0;            // d_rel relative bias projection dim (16)
+    float    inkling_qk_l2_clip = 0.0f;    // qk_l2_clip_threshold
+    float    inkling_rel_l2_clip = 0.0f;   // rel_l2_clip_threshold
+    float    inkling_log_n_floor = 0.0f;   // log_scaling_n_floor (0 = disabled)
+    float    inkling_log_alpha = 0.0f;     // log_scaling_alpha
+    float    inkling_gate_softcap = 0.0f;  // mlp_gate_softcap (SiTU)
+    float    inkling_up_softcap = 0.0f;    // mlp_up_softcap (SiTU)
+    uint32_t unpadded_vocab_size = 0;      // unpadded_vocab_size (0 = vocab_size)
+    uint32_t loop_core_start = 0;          // loop_config.core_start (e.g. 6)
+    uint32_t loop_core_end = 0;            // loop_config.core_end (e.g. 18)
+    uint32_t loop_num_passes = 1;          // loop_config.num_passes (e.g. 3)
+
     // DeepSeek Multi-Head Latent Attention (MLA) parameters (0 when standard MHA/GQA)
     uint32_t kv_lora_rank = 0;
     uint32_t q_lora_rank = 0;
@@ -179,6 +195,24 @@ struct ModelConfig {
     bool is_moe() const noexcept { return num_experts > 0 && num_experts_per_tok > 0; }
     bool is_mla() const noexcept { return kv_lora_rank > 0; }
     bool is_hc() const noexcept { return hc_count > 1; }
+    bool is_inkling2() const noexcept { return arch == "inkling2"; }
+    bool has_loop() const noexcept {
+        return loop_num_passes > 1u && loop_core_end > loop_core_start && loop_core_end <= num_layers;
+    }
+    uint32_t num_layer_apps() const noexcept {
+        if (!has_loop()) return num_layers;
+        return num_layers + (loop_num_passes - 1u) * (loop_core_end - loop_core_start);
+    }
+    uint32_t app_to_phys_layer(uint32_t app) const noexcept {
+        if (!has_loop()) return app;
+        if (app < loop_core_start) return app;
+        const uint32_t core_len = loop_core_end - loop_core_start;
+        const uint32_t core_total = loop_num_passes * core_len;
+        if (app < loop_core_start + core_total) {
+            return loop_core_start + ((app - loop_core_start) % core_len);
+        }
+        return loop_core_end + (app - loop_core_start - core_total);
+    }
     bool is_gdn_layer(uint32_t l) const noexcept {
         return l < layer_is_gdn.size() && layer_is_gdn[l] != 0;
     }
