@@ -5,7 +5,7 @@
 #include <filesystem>
 
 #include "core/log.h"
-#include "model/gguf.h"
+#include "model/model_config.h"
 #include "smoothinfer/quant.h"
 
 namespace si {
@@ -96,7 +96,7 @@ void ControlVector::set_layer_direction(uint32_t layer, std::vector<float> dir, 
 
 StatusOr<std::shared_ptr<ControlVector>> ControlVector::load_gguf(
     const std::string& path, float scale, CvecMode mode) {
-    auto ar_or = si::load_gguf(path);
+    auto ar_or = si::load_model_archive(path);
     if (!ar_or) return ar_or.status();
     const auto& ar = **ar_or;
 

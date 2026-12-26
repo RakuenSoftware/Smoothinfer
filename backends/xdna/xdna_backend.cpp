@@ -726,6 +726,73 @@ void xdna_dequantize_row_avx512(DType dt, const uint8_t* src, float* dst, uint32
             }
             return;
         }
+        case DType::Q5_K: {
+            const uint32_t nb = n >> 8u;
+            const __m128i m_lo = _mm_set1_epi8(0x0F);
+            const __m128i v16 = _mm_set1_epi8(16);
+            for (uint32_t b = 0; b < nb; ++b) {
+                const uint8_t* blk = src + b * 176u;
+                uint16_t dh, dminh;
+                std::memcpy(&dh, blk, 2);
+                std::memcpy(&dminh, blk + 2, 2);
+                const float d = xdna_f16_to_f32(dh);
+                const float dmin = xdna_f16_to_f32(dminh);
+                const uint8_t* sc = blk + 4;
+                const uint8_t* qh = blk + 16;
+                const uint8_t* ql = blk + 48;
+                const __m128i qh0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(qh));
+                const __m128i qh1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(qh + 16));
+                float* out = dst + b * 256u;
+                int is = 0;
+                for (int j = 0; j < 256; j += 64) {
+                    uint8_t s1, m1, s2, m2;
+                    if (is < 4) {
+                        s1 = sc[is] & 63; m1 = sc[is + 4] & 63;
+                        s2 = sc[is + 1] & 63; m2 = sc[is + 5] & 63;
+                    } else {
+                        s1 = (sc[is + 4] & 0xF) | ((sc[is - 4] >> 6) << 4);
+                        m1 = (sc[is + 4] >> 4)  | ((sc[is]     >> 6) << 4);
+                        s2 = (sc[is + 5] & 0xF) | ((sc[is - 3] >> 6) << 4);
+                        m2 = (sc[is + 5] >> 4)  | ((sc[is + 1] >> 6) << 4);
+                    }
+                    const __m512 vd1 = _mm512_set1_ps(d * s1), vm1 = _mm512_set1_ps(-dmin * m1);
+                    const __m512 vd2 = _mm512_set1_ps(d * s2), vm2 = _mm512_set1_ps(-dmin * m2);
+                    const __m128i vu1 = _mm_set1_epi8(static_cast<char>(1u << is));
+                    const __m128i vu2 = _mm_set1_epi8(static_cast<char>(1u << (is + 1)));
+                    const __m128i b0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(ql));
+                    const __m128i b1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(ql + 16));
+                    const __m128i h0_1 = _mm_and_si128(_mm_cmpeq_epi8(_mm_and_si128(qh0, vu1), vu1), v16);
+                    const __m128i h1_1 = _mm_and_si128(_mm_cmpeq_epi8(_mm_and_si128(qh1, vu1), vu1), v16);
+                    const __m128i h0_2 = _mm_and_si128(_mm_cmpeq_epi8(_mm_and_si128(qh0, vu2), vu2), v16);
+                    const __m128i h1_2 = _mm_and_si128(_mm_cmpeq_epi8(_mm_and_si128(qh1, vu2), vu2), v16);
+                    _mm512_storeu_ps(out + j +  0, _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_or_si128(_mm_and_si128(b0, m_lo), h0_1))), vd1, vm1));
+                    _mm512_storeu_ps(out + j + 16, _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_or_si128(_mm_and_si128(b1, m_lo), h1_1))), vd1, vm1));
+                    _mm512_storeu_ps(out + j + 32, _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_or_si128(_mm_and_si128(_mm_srli_epi16(b0, 4), m_lo), h0_2))), vd2, vm2));
+                    _mm512_storeu_ps(out + j + 48, _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_or_si128(_mm_and_si128(_mm_srli_epi16(b1, 4), m_lo), h1_2))), vd2, vm2));
+                    ql += 32; is += 2;
+                }
+            }
+            return;
+        }
+        case DType::MXFP4: {
+            const uint32_t nb = n >> 5u;
+            const __m512 lut = _mm512_loadu_ps(kXdnaE2M1Lut);
+            const __m128i m_lo = _mm_set1_epi8(0x0F);
+            for (uint32_t b = 0; b < nb; ++b) {
+                const uint8_t* blk = src + b * 17u;
+                const uint8_t e = blk[0];
+                const uint32_t fbits = (e < 2u) ? (0x00200000u << e) : (static_cast<uint32_t>(e - 1u) << 23u);
+                float d_half; std::memcpy(&d_half, &fbits, 4);
+                const __m512 vd = _mm512_set1_ps(2.0f * d_half);
+                const __m128i raw16 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(blk + 1));
+                const __m512i lo16 = _mm512_cvtepu8_epi32(_mm_and_si128(raw16, m_lo));
+                const __m512i hi16 = _mm512_cvtepu8_epi32(_mm_and_si128(_mm_srli_epi16(raw16, 4), m_lo));
+                float* out = dst + b * 32u;
+                _mm512_storeu_ps(out + 0,  _mm512_mul_ps(_mm512_permutexvar_ps(lo16, lut), vd));
+                _mm512_storeu_ps(out + 16, _mm512_mul_ps(_mm512_permutexvar_ps(hi16, lut), vd));
+            }
+            return;
+        }
         case DType::NVFP4: {
             const uint32_t nb = n >> 6u;
             const __m512 lut = _mm512_loadu_ps(kXdnaE2M1Lut);
@@ -957,6 +1024,58 @@ float aie2_tiled_dot_scalar(DType b_dt, const float* a, const uint8_t* b_row, ui
                     }
                     ql += 64; qh += 32; sc += 8;
                 }
+            }
+            return total;
+        }
+        case DType::Q5_K: {
+            const uint32_t nb = K / 256u;
+            float total = 0.0f;
+            for (uint32_t b = 0; b < nb; ++b) {
+                const uint8_t* blk = b_row + b * 176u;
+                uint16_t dh, dminh;
+                std::memcpy(&dh, blk, 2); std::memcpy(&dminh, blk + 2, 2);
+                const float d = xdna_f16_to_f32(dh), dmin = xdna_f16_to_f32(dminh);
+                const uint8_t* sc = blk + 4;
+                const uint8_t* qh = blk + 16;
+                const uint8_t* ql = blk + 48;
+                const float* ab = a + b * 256u;
+                int is = 0;
+                for (int j = 0; j < 256; j += 64) {
+                    uint8_t s1, m1, s2, m2;
+                    if (is < 4) { s1 = sc[is] & 63; m1 = sc[is + 4] & 63; s2 = sc[is + 1] & 63; m2 = sc[is + 5] & 63; }
+                    else {
+                        s1 = (sc[is + 4] & 0xF) | ((sc[is - 4] >> 6) << 4);
+                        m1 = (sc[is + 4] >> 4)  | ((sc[is]     >> 6) << 4);
+                        s2 = (sc[is + 5] & 0xF) | ((sc[is - 3] >> 6) << 4);
+                        m2 = (sc[is + 5] >> 4)  | ((sc[is + 1] >> 6) << 4);
+                    }
+                    const float d1 = d * s1, min1 = dmin * m1, d2 = d * s2, min2 = dmin * m2;
+                    const uint8_t u1 = static_cast<uint8_t>(1u << is), u2 = static_cast<uint8_t>(1u << (is + 1));
+                    for (int l = 0; l < 32; ++l) {
+                        total += ab[j + l]      * (d1 * static_cast<float>((ql[l] & 0xFu) + ((qh[l] & u1) ? 16u : 0u)) - min1);
+                        total += ab[j + l + 32] * (d2 * static_cast<float>((ql[l] >> 4u)   + ((qh[l] & u2) ? 16u : 0u)) - min2);
+                    }
+                    ql += 32; is += 2;
+                }
+            }
+            return total;
+        }
+        case DType::MXFP4: {
+            const uint32_t nb = K >> 5u;
+            float total = 0.0f;
+            for (uint32_t b = 0; b < nb; ++b) {
+                const uint8_t* blk = b_row + b * 17u;
+                const uint8_t e = blk[0];
+                const uint32_t fbits = (e < 2u) ? (0x00200000u << e) : (static_cast<uint32_t>(e - 1u) << 23u);
+                float d_half; std::memcpy(&d_half, &fbits, 4);
+                const float d = 2.0f * d_half;
+                const float* ab = a + b * 32u;
+                float s = 0.0f;
+                for (int j = 0; j < 16; ++j) {
+                    const uint8_t pk = blk[1 + j];
+                    s += ab[j] * kXdnaE2M1Lut[pk & 0x0Fu] + ab[j + 16] * kXdnaE2M1Lut[pk >> 4u];
+                }
+                total += s * d;
             }
             return total;
         }
@@ -1199,7 +1318,7 @@ public:
         info_.supported_ops = OpBit::Gemm | OpBit::Copy;
         info_.supported_quants = QuantBit::F32 | QuantBit::F16 | QuantBit::BF16 |
                                  QuantBit::Q8_0 | QuantBit::Q4_0 | QuantBit::Q4_K |
-                                 QuantBit::Q6_K | QuantBit::I8 | QuantBit::NVFP4 | QuantBit::NVFP4_SPLIT;
+                                 QuantBit::Q5_K | QuantBit::Q6_K | QuantBit::I8 | QuantBit::MXFP4 | QuantBit::NVFP4 | QuantBit::NVFP4_SPLIT;
 
         char hwctx_desc[64];
         if (aie2_ready_) {
@@ -1367,7 +1486,7 @@ public:
         const bool bf16_dt_ok = (p.b_dtype == DType::F32 || p.b_dtype == DType::F16 ||
                                  p.b_dtype == DType::BF16 || p.b_dtype == DType::Q8_0 ||
                                  p.b_dtype == DType::Q4_0 || p.b_dtype == DType::Q4_K ||
-                                 p.b_dtype == DType::Q6_K || p.b_dtype == DType::NVFP4 || p.b_dtype == DType::NVFP4_SPLIT);
+                                 p.b_dtype == DType::Q5_K || p.b_dtype == DType::Q6_K || p.b_dtype == DType::MXFP4 || p.b_dtype == DType::NVFP4 || p.b_dtype == DType::NVFP4_SPLIT);
         const uint32_t blk_el = static_cast<uint32_t>(dtype_block_elements(p.b_dtype));
         const uint32_t blk_sz = static_cast<uint32_t>(dtype_block_bytes(p.b_dtype));
         if (has_avx512_bf16_ && p.trans_b && bf16_dt_ok && eff_M >= 16u && p.K >= 256u &&
@@ -2108,7 +2227,7 @@ void flush_shmem_range(const void* ptr, std::size_t bytes) const noexcept {
         const bool dt_ok = (p.b_dtype == DType::F32 || p.b_dtype == DType::F16 ||
                             p.b_dtype == DType::BF16 || p.b_dtype == DType::Q8_0 ||
                             p.b_dtype == DType::Q4_0 || p.b_dtype == DType::Q4_K ||
-                            p.b_dtype == DType::Q6_K || p.b_dtype == DType::NVFP4 || p.b_dtype == DType::NVFP4_SPLIT);
+                            p.b_dtype == DType::Q5_K || p.b_dtype == DType::Q6_K || p.b_dtype == DType::MXFP4 || p.b_dtype == DType::NVFP4 || p.b_dtype == DType::NVFP4_SPLIT);
         if (!dt_ok) return false;
         const uint32_t blk_el = static_cast<uint32_t>(dtype_block_elements(p.b_dtype));
         const uint32_t blk_sz = static_cast<uint32_t>(dtype_block_bytes(p.b_dtype));

@@ -208,16 +208,9 @@ RgbImage RgbImage::resize_bilinear(uint32_t dst_w, uint32_t dst_h) const {
 // ============================================================================
 
 StatusOr<std::unique_ptr<VisionEncoder>> VisionEncoder::load(const std::string& path, Device& dev) {
-    std::unique_ptr<ModelArchive> ar;
-    if (path.size() >= 5 && path.compare(path.size() - 5, 5, ".gguf") == 0) {
-        auto r = load_gguf(path);
-        if (!r) return r.status();
-        ar = std::move(*r);
-    } else {
-        auto r = load_safetensors(path);
-        if (!r) return r.status();
-        ar = std::move(*r);
-    }
+    auto r = load_model_archive(path);
+    if (!r) return r.status();
+    std::unique_ptr<ModelArchive> ar = std::move(*r);
 
     VisionConfig cfg{};
     // Infer config from GGUF/Safetensors tensor shapes when available

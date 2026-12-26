@@ -518,7 +518,9 @@ StatusOr<PlacementPlan> PlacementPlanner::plan(const ModelConfig& cfg,
 
     // Role-specialized Hybrid NPU-Prefill + iGPU-Decode attachment (e.g. Phoenix 780M + XDNA1).
     // Also auto-attach coherent XDNA NPU when --apu-hybrid is enabled alongside xdna:0 for 3-way iGPU+NPU+CPU!
-    if ((opts.enable_npu_hybrid || opts.enable_apu_hybrid) && gemm_npu && !cfg.is_moe()) {
+    const bool has_dense_ffn_layers = !cfg.is_moe() || cfg.parallel_dense_and_moe ||
+                                      (!cfg.layer_moe_ffn_len.empty());
+    if ((opts.enable_npu_hybrid || opts.enable_apu_hybrid) && gemm_npu && has_dense_ffn_layers) {
         for (auto& lp : plan.layers) {
             if (lp.attn_device &&
                 lp.attn_device->info().coherent_host_group_id != 0 &&

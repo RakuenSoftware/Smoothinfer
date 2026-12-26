@@ -187,10 +187,7 @@ int main() {
     };
 
     for (si::DType dt : kAllGpuTested) {
-        const bool vk_supports = (dt != si::DType::IQ2_XXS && dt != si::DType::IQ2_XS &&
-                                  dt != si::DType::IQ2_S && dt != si::DType::IQ3_XXS &&
-                                  dt != si::DType::IQ3_S && dt != si::DType::IQ1_S &&
-                                  dt != si::DType::IQ1_M);
+        const bool vk_supports = true;
         auto w_bytes = make_valid_ggml_matrix(dt, N, K);
         const std::size_t row_bytes = si::dtype_nbytes(dt, K);
 
