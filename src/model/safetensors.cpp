@@ -847,15 +847,24 @@ Status materialize_safetensors(const std::unordered_map<std::string, RawStTensor
             const uint32_t packed_cols = static_cast<uint32_t>(wt.shape.back());
             uint32_t bits = (cfg.quant_bits == 8u) ? 8u : ((cfg.quant_bits == 2u) ? 2u : 4u);
             uint32_t K = packed_cols * (32u / bits);
-            if (wt.shape.size() == 2 && wshape && wshape->raw_dtype == "I64" && wshape->numel() >= 2) {
-                const int64_t s64_0 = read_unaligned<int64_t>(wshape->data, 0);
-                const int64_t s64_1 = read_unaligned<int64_t>(wshape->data, 1);
-                if (s64_0 == wt.shape[0] && s64_1 > 0) {
-                    K = static_cast<uint32_t>(s64_1);
-                    const uint32_t pf = (packed_cols > 0) ? (K / packed_cols) : 8u;
-                    if (pf == 4u) bits = 8u;
-                    else if (pf == 8u) bits = 4u;
-                    else if (pf == 16u) bits = 2u;
+            if (wshape && (wshape->raw_dtype == "I64" || wshape->raw_dtype == "I32") &&
+                wshape->numel() >= wt.shape.size()) {
+                auto read_dim = [&](std::size_t idx) -> int64_t {
+                    return (wshape->raw_dtype == "I64")
+                        ? read_unaligned<int64_t>(wshape->data, idx)
+                        : static_cast<int64_t>(read_unaligned<int32_t>(wshape->data, idx));
+                };
+                bool match_prefix = true;
+                for (std::size_t i = 0; i + 1 < wt.shape.size(); ++i) {
+                    if (read_dim(i) != wt.shape[i]) { match_prefix = false; break; }
+                }
+                const int64_t k_dim = read_dim(wt.shape.size() - 1u);
+                if (match_prefix && k_dim > 0 && packed_cols > 0 && (k_dim % packed_cols) == 0) {
+                    const uint32_t pf = static_cast<uint32_t>(k_dim / packed_cols);
+                    if (pf == 4u || pf == 8u || pf == 16u) {
+                        K = static_cast<uint32_t>(k_dim);
+                        bits = 32u / pf;
+                    }
                 }
             }
             out_shape.push_back(static_cast<int64_t>(K));
@@ -1000,28 +1009,35 @@ Status materialize_safetensors(const std::unordered_map<std::string, RawStTensor
         const RawStTensor* s_t = s_inv ? s_inv : s_reg;
         if (!s_t && is_e4m3) continue;  // Unscaled E4M3 stays zero-copy DType::FP8_E4M3
 
-        // ModelOpt MXFP8 (group=32): F8_E4M3 [N, K] + U8/F8_E8M0 [N, K/32] -> native per-row split DType::MXFP8!
+        // ModelOpt / Quark MXFP8 (group=32, 2D dense & 3D MoE): F8_E4M3 [..., K] + U8/F8_E8M0 [..., K/32] -> native DType::MXFP8!
         if (is_e4m3 && s_reg && !s_inv &&
             (s_reg->raw_dtype == "U8" || s_reg->raw_dtype == "F8_E8M0" || s_reg->raw_dtype == "FP8_E8M0") &&
-            wt.shape.size() == 2 && s_reg->shape.size() == 2 &&
-            wt.shape[0] == s_reg->shape[0] && s_reg->shape[1] * 32 == wt.shape[1]) {
-            const uint32_t N = static_cast<uint32_t>(wt.shape[0]);
-            const uint32_t K = static_cast<uint32_t>(wt.shape[1]);
-            const uint32_t sc_cols = K >> 5u;
-            const std::size_t rb = static_cast<std::size_t>(K) + sc_cols;
-            std::vector<uint8_t> mx8_buf(static_cast<std::size_t>(N) * rb);
-            const auto* w_src = static_cast<const uint8_t*>(wt.data);
-            const auto* s_src = static_cast<const uint8_t*>(s_reg->data);
-            for (uint32_t r = 0; r < N; ++r) {
-                uint8_t* drow = mx8_buf.data() + static_cast<std::size_t>(r) * rb;
-                std::memcpy(drow, w_src + static_cast<std::size_t>(r) * K, K);
-                std::memcpy(drow + K, s_src + static_cast<std::size_t>(r) * sc_cols, sc_cols);
+            (wt.shape.size() == 2 || wt.shape.size() == 3) && s_reg->shape.size() == wt.shape.size() &&
+            s_reg->shape.back() * 32 == wt.shape.back()) {
+            bool dims_eq = true;
+            std::size_t rows = 1u;
+            for (std::size_t i = 0; i + 1 < wt.shape.size(); ++i) {
+                if (wt.shape[i] != s_reg->shape[i]) { dims_eq = false; break; }
+                rows *= static_cast<std::size_t>(wt.shape[i]);
             }
-            push_owned(name, DType::MXFP8, wt.shape, std::move(mx8_buf));
-            consumed.insert(name);
-            consumed.insert(name + "_scale");
-            ++n_fp8;
-            continue;
+            if (dims_eq && rows > 0u) {
+                const uint32_t K = static_cast<uint32_t>(wt.shape.back());
+                const uint32_t sc_cols = K >> 5u;
+                const std::size_t rb = static_cast<std::size_t>(K) + sc_cols;
+                std::vector<uint8_t> mx8_buf(rows * rb);
+                const auto* w_src = static_cast<const uint8_t*>(wt.data);
+                const auto* s_src = static_cast<const uint8_t*>(s_reg->data);
+                for (std::size_t r = 0; r < rows; ++r) {
+                    uint8_t* drow = mx8_buf.data() + r * rb;
+                    std::memcpy(drow, w_src + r * K, K);
+                    std::memcpy(drow + K, s_src + r * sc_cols, sc_cols);
+                }
+                push_owned(name, DType::MXFP8, wt.shape, std::move(mx8_buf));
+                consumed.insert(name);
+                consumed.insert(name + "_scale");
+                ++n_fp8;
+                continue;
+            }
         }
 
         const std::size_t numel = wt.numel();
@@ -1042,10 +1058,14 @@ Status materialize_safetensors(const std::unordered_map<std::string, RawStTensor
             const uint32_t sb_r = (s_t->shape.size() >= 2) ? static_cast<uint32_t>(s_t->shape[0]) : 1u;
             const uint32_t sb_c = (s_t->shape.size() >= 2) ? static_cast<uint32_t>(s_t->shape[1]) : 1u;
             const uint32_t br = (!is_scalar && !is_per_row && sb_r > 0)
-                ? std::max<uint32_t>(1u, (N + sb_r - 1u) / sb_r)
+                ? ((cfg.fp8_block_r > 0 && (N + cfg.fp8_block_r - 1u) / cfg.fp8_block_r == sb_r)
+                       ? cfg.fp8_block_r
+                       : std::max<uint32_t>(1u, (N + sb_r - 1u) / sb_r))
                 : std::max<uint32_t>(1u, cfg.fp8_block_r);
             const uint32_t bc = (!is_scalar && !is_per_row && sb_c > 0)
-                ? std::max<uint32_t>(1u, (K + sb_c - 1u) / sb_c)
+                ? ((cfg.fp8_block_c > 0 && (K + cfg.fp8_block_c - 1u) / cfg.fp8_block_c == sb_c)
+                       ? cfg.fp8_block_c
+                       : std::max<uint32_t>(1u, (K + sb_c - 1u) / sb_c))
                 : std::max<uint32_t>(1u, cfg.fp8_block_c);
             const float scalar_scale = is_scalar ? read_raw_scalar_f32(*s_t, 0) : 1.0f;
 
@@ -1070,8 +1090,14 @@ Status materialize_safetensors(const std::unordered_map<std::string, RawStTensor
             const bool is_per_exp = (!is_scalar && s_t->numel() == E);
             const uint32_t sb_r = (s_t->shape.size() >= 2) ? static_cast<uint32_t>(s_t->shape[1]) : 1u;
             const uint32_t sb_c = (s_t->shape.size() >= 3) ? static_cast<uint32_t>(s_t->shape[2]) : 1u;
-            const uint32_t br = (sb_r > 0) ? std::max<uint32_t>(1u, (N + sb_r - 1u) / sb_r) : std::max<uint32_t>(1u, cfg.fp8_block_r);
-            const uint32_t bc = (sb_c > 0) ? std::max<uint32_t>(1u, (K + sb_c - 1u) / sb_c) : std::max<uint32_t>(1u, cfg.fp8_block_c);
+            const uint32_t br = (sb_r > 0)
+                ? ((cfg.fp8_block_r > 0 && (N + cfg.fp8_block_r - 1u) / cfg.fp8_block_r == sb_r)
+                       ? cfg.fp8_block_r : std::max<uint32_t>(1u, (N + sb_r - 1u) / sb_r))
+                : std::max<uint32_t>(1u, cfg.fp8_block_r);
+            const uint32_t bc = (sb_c > 0)
+                ? ((cfg.fp8_block_c > 0 && (K + cfg.fp8_block_c - 1u) / cfg.fp8_block_c == sb_c)
+                       ? cfg.fp8_block_c : std::max<uint32_t>(1u, (K + sb_c - 1u) / sb_c))
+                : std::max<uint32_t>(1u, cfg.fp8_block_c);
             const float scalar_sc = is_scalar ? read_raw_scalar_f32(*s_t, 0) : 1.0f;
             for (uint32_t e = 0; e < E; ++e) {
                 const float exp_sc = is_per_exp ? read_raw_scalar_f32(*s_t, e) : scalar_sc;
@@ -1108,7 +1134,9 @@ Status materialize_safetensors(const std::unordered_map<std::string, RawStTensor
     // ------------------------------------------------------------------
     static constexpr uint32_t kAwqOrder[8] = {0, 2, 4, 6, 1, 3, 5, 7};
     const bool is_awq = (cfg.quant_method == "awq" || cfg.quant_method == "AWQ" ||
-                         cfg.quant_method == "awq_marlin");
+                         cfg.quant_method == "awq_marlin" ||
+                         ((cfg.quant_method == "auto-round" || cfg.quant_method == "auto_round") &&
+                          cfg.quant_format.find("awq") != std::string::npos));
 
     for (const auto& [qw_name, qw] : raw) {
         if (consumed.count(qw_name)) continue;
@@ -1530,6 +1558,35 @@ Status materialize_safetensors(const std::unordered_map<std::string, RawStTensor
     }
 
     // ------------------------------------------------------------------
+    // 8d2. EETQ per-channel INT8: <prefix>.weight (U8 [N, K], offset -128) + <prefix>.weight_scales (F16/BF16/F32 [N])
+    // ------------------------------------------------------------------
+    std::size_t n_eetq = 0;
+    for (const auto& [name, wt] : raw) {
+        if (consumed.count(name)) continue;
+        if (wt.raw_dtype != "U8" || !name.ends_with(".weight") || wt.shape.size() != 2) continue;
+        const std::string prefix = name.substr(0, name.size() - std::strlen(".weight"));
+        const RawStTensor* sc = find_raw(prefix + ".weight_scales");
+        if (!sc) continue;
+        const uint32_t N = static_cast<uint32_t>(wt.shape[0]);
+        const uint32_t K = static_cast<uint32_t>(wt.shape[1]);
+        if (N == 0 || K == 0 || sc->numel() < N) continue;
+        const auto* src = static_cast<const uint8_t*>(wt.data);
+        std::vector<uint8_t> f16_buf(static_cast<std::size_t>(N) * K * sizeof(uint16_t));
+        auto* dst16 = reinterpret_cast<uint16_t*>(f16_buf.data());
+        for (uint32_t r = 0; r < N; ++r) {
+            const float rs = read_raw_scalar_f32(*sc, r);
+            for (uint32_t c = 0; c < K; ++c) {
+                const int q = static_cast<int>(src[static_cast<std::size_t>(r) * K + c]) - 128;
+                dst16[static_cast<std::size_t>(r) * K + c] = f32_to_f16(static_cast<float>(q) * rs);
+            }
+        }
+        push_owned(name, DType::F16, wt.shape, std::move(f16_buf));
+        consumed.insert(name);
+        consumed.insert(prefix + ".weight_scales");
+        ++n_eetq;
+    }
+
+    // ------------------------------------------------------------------
     // 8e. Marlin pre-packed INT4 (IST-DASLab/Marlin & NeuralMagic *-marlin):
     //     <prefix>.B (I32/U32 [K/16, N*2]) + <prefix>.s (F16/BF16/F32 [n_groups, N])
     // ------------------------------------------------------------------
@@ -1670,9 +1727,9 @@ Status materialize_safetensors(const std::unordered_map<std::string, RawStTensor
         }
     }
 
-    if (n_mxfp4 || n_nvfp4 || n_ct_pack || n_w8a8 || n_fp8 || n_awq_gptq || n_mlx || n_exl3 || n_exl2 || n_bnb || n_hqq || n_bitnet || n_quanto || n_marlin) {
-        SI_LOG_INFO("Unpacked Safetensors quantized weights: mxfp4=%zu nvfp4=%zu ct_pack=%zu w8a8=%zu fp8=%zu awq_gptq=%zu mlx=%zu exl3=%zu exl2=%zu bnb=%zu hqq=%zu bitnet=%zu quanto=%zu marlin=%zu",
-                    n_mxfp4, n_nvfp4, n_ct_pack, n_w8a8, n_fp8, n_awq_gptq, n_mlx, n_exl3, n_exl2, n_bnb, n_hqq, n_bitnet, n_quanto, n_marlin);
+    if (n_mxfp4 || n_nvfp4 || n_ct_pack || n_w8a8 || n_fp8 || n_awq_gptq || n_mlx || n_exl3 || n_exl2 || n_bnb || n_hqq || n_bitnet || n_quanto || n_eetq || n_marlin) {
+        SI_LOG_INFO("Unpacked Safetensors quantized weights: mxfp4=%zu nvfp4=%zu ct_pack=%zu w8a8=%zu fp8=%zu awq_gptq=%zu mlx=%zu exl3=%zu exl2=%zu bnb=%zu hqq=%zu bitnet=%zu quanto=%zu eetq=%zu marlin=%zu",
+                    n_mxfp4, n_nvfp4, n_ct_pack, n_w8a8, n_fp8, n_awq_gptq, n_mlx, n_exl3, n_exl2, n_bnb, n_hqq, n_bitnet, n_quanto, n_eetq, n_marlin);
     }
     return Status::ok();
 }
@@ -1800,7 +1857,10 @@ void parse_hf_config_json(const JsonValue& root, ModelConfig& cfg) {
 
     auto map_arch = [&](const std::string& m) {
         if (m == "qwen3_moe") cfg.arch = "qwen3moe";
+        else if (m == "qwen2_moe") cfg.arch = "qwen2moe";
         else if (m == "qwen3_next") cfg.arch = "qwen3next";
+        else if (m == "qwen3_5" || m == "qwen3_5_text") cfg.arch = "qwen35";
+        else if (m == "qwen3_5_moe" || m == "qwen3_5_moe_text") cfg.arch = "qwen35moe";
         else if (m == "qwen4_moe") cfg.arch = "qwen4exp";
         else if (m == "qwen3") cfg.arch = "qwen3";
         else if (m == "qwen2") cfg.arch = "qwen2";
@@ -1808,16 +1868,22 @@ void parse_hf_config_json(const JsonValue& root, ModelConfig& cfg) {
         else if (m == "gemma3_text" || m == "gemma3") cfg.arch = "gemma3";
         else if (m == "gemma2") cfg.arch = "gemma2";
         else if (m == "gemma") cfg.arch = "gemma";
-        else if (m == "mistral" || m == "mixtral") cfg.arch = "mistral";
+        else if (m == "mistral" || m == "mixtral" || m == "mistral3" || m == "ministral" || m == "ministral3") cfg.arch = "mistral";
+        else if (m == "llama4" || m == "llama4_text") cfg.arch = "llama4";
+        else if (m == "glm4_moe") cfg.arch = "glm4moe";
         else if (m == "deepseek_v2" || m == "deepseek_v3") cfg.arch = "deepseek2";
         else if (m == "muse_glimmer" || m == "muse_glimmer_text" || m == "museglimmer") cfg.arch = "museglimmer";
         else if (m == "bailing_moe" || m == "bailing_moe_v3") cfg.arch = "deepseek2";
         else cfg.arch = m;
     };
-    if (const auto* mt = root.find("model_type"); mt && mt->is_string()) {
+    if (text_cfg) {
+        if (const auto* mt2 = text_root.find("model_type"); mt2 && mt2->is_string()) {
+            map_arch(mt2->as_string());
+        } else if (const auto* mt = root.find("model_type"); mt && mt->is_string()) {
+            map_arch(mt->as_string());
+        }
+    } else if (const auto* mt = root.find("model_type"); mt && mt->is_string()) {
         map_arch(mt->as_string());
-    } else if (const auto* mt2 = text_root.find("model_type"); mt2 && mt2->is_string()) {
-        map_arch(mt2->as_string());
     }
 
     auto find_cfg = [&](const char* k) -> const JsonValue* {
@@ -1849,11 +1915,6 @@ void parse_hf_config_json(const JsonValue& root, ModelConfig& cfg) {
     read_f32("qk_scale_factor", cfg.qk_scale_factor);
     read_f32("output_multiplier", cfg.output_multiplier);
     read_f32("rope_theta", cfg.rope_theta);
-    if (const auto* rp = find_cfg("rope_parameters"); rp && rp->is_object()) {
-        if (const auto* rt = rp->find("rope_theta"); rt && rt->is_number()) {
-            cfg.rope_theta = static_cast<float>(rt->as_double());
-        }
-    }
     if (const auto* lrt = find_cfg("layer_rope_theta"); lrt && lrt->is_array()) {
         cfg.layer_rope_theta.clear();
         cfg.layer_rope_theta.reserve(lrt->as_array().size());
@@ -1976,6 +2037,8 @@ void parse_hf_config_json(const JsonValue& root, ModelConfig& cfg) {
         }
         if (const auto* qf = qc->find("format"); qf && qf->is_string()) {
             cfg.quant_format = qf->as_string();
+        } else if (const auto* pf = qc->find("packing_format"); pf && pf->is_string()) {
+            cfg.quant_format = pf->as_string();
         }
         if (const auto* b = qc->find("bits"); b && b->is_number()) {
             cfg.quant_bits = static_cast<uint32_t>(b->as_int());
@@ -2004,16 +2067,26 @@ void parse_hf_config_json(const JsonValue& root, ModelConfig& cfg) {
             }
         }
         if (const auto* cg = qc->find("config_groups"); cg && cg->is_object()) {
+            // Scan ALL config_groups (mixed-precision dynamic compressed-tensors checkpoints can mix
+            // FP8/W8A8 attention with W4A16/W2A16/NVFP4/MXFP4 MLP/MoE groups!).
+            bool found_int_pack = false;
             for (const auto& [_, grp] : cg->as_object()) {
                 if (!grp.is_object()) continue;
-                if (cfg.quant_format.empty()) {
-                    if (const auto* gf = grp.find("format"); gf && gf->is_string()) {
-                        cfg.quant_format = gf->as_string();
-                    }
+                std::string gfmt;
+                if (const auto* gf = grp.find("format"); gf && gf->is_string()) gfmt = gf->as_string();
+                const auto* w = grp.find("weights");
+                std::string wtype;
+                uint32_t gbits = 0u;
+                if (w && w->is_object()) {
+                    if (const auto* wt_j = w->find("type"); wt_j && wt_j->is_string()) wtype = wt_j->as_string();
+                    if (const auto* nb = w->find("num_bits"); nb && nb->is_number()) gbits = static_cast<uint32_t>(nb->as_int());
                 }
-                if (const auto* w = grp.find("weights"); w && w->is_object()) {
-                    if (const auto* nb = w->find("num_bits"); nb && nb->is_number()) {
-                        cfg.quant_bits = static_cast<uint32_t>(nb->as_int());
+                const bool is_int_pack = (gfmt.find("pack") != std::string::npos) ||
+                                         (wtype == "int" && gbits > 0u && gbits < 8u);
+                if (cfg.quant_format.empty() && !gfmt.empty()) cfg.quant_format = gfmt;
+                if (w && w->is_object() && (!found_int_pack || is_int_pack)) {
+                    if (gbits > 0u && (cfg.quant_bits == 0u || is_int_pack)) {
+                        cfg.quant_bits = gbits;
                     }
                     if (const auto* gs = w->find("group_size"); gs && gs->is_number()) {
                         cfg.quant_group_size = static_cast<uint32_t>(gs->as_int());
@@ -2021,8 +2094,8 @@ void parse_hf_config_json(const JsonValue& root, ModelConfig& cfg) {
                     if (const auto* sy = w->find("symmetric"); sy && sy->is_bool()) {
                         cfg.quant_sym = sy->as_bool();
                     }
+                    if (is_int_pack) found_int_pack = true;
                 }
-                break;
             }
         }
     }

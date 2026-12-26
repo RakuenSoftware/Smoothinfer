@@ -486,7 +486,7 @@ public:
         if (!(st = create_pipeline(spirv::softmax_spv, spirv::softmax_spv_words, 2, 8, pipe_softmax_))) return st;
         if (!(st = create_pipeline(spirv::rope_spv, spirv::rope_spv_words, 2, 28, pipe_rope_))) return st;
         if (!(st = create_pipeline(spirv::gemm_spv, spirv::gemm_spv_words, 3, 24, pipe_gemm_))) return st;
-        if (!(st = create_pipeline(spirv::gemm_quant_spv, spirv::gemm_quant_spv_words, 4, 24, pipe_gemm_quant_, w32))) return st;
+        if (!(st = create_pipeline(spirv::gemm_quant_spv, spirv::gemm_quant_spv_words, 4, 28, pipe_gemm_quant_, w32))) return st;
         if (has_subgroup_size_32_) {
             if (!(st = create_pipeline(spirv::gemm_quant_q8_0_spv, spirv::gemm_quant_q8_0_spv_words, 3, 24, pipe_gemm_quant_q8_0_, 32u))) return st;
             if (!(st = create_pipeline(spirv::gemm_quant_q4_k_spv, spirv::gemm_quant_q4_k_spv_words, 3, 24, pipe_gemm_quant_q4_k_, 32u))) return st;
@@ -625,7 +625,7 @@ public:
         }
 
         info_.supported_quants = QuantBit::F32 | QuantBit::F16 | QuantBit::BF16 |
-                                 QuantBit::FP8_E4M3 | QuantBit::I8 | QuantBit::MXFP4 |
+                                 QuantBit::FP8_E4M3 | QuantBit::I8 | QuantBit::MXFP4 | QuantBit::MXFP8 |
                                  QuantBit::NVFP4 | QuantBit::NVFP4_SPLIT | QuantBit::AllGgml;
 
         char extra[640];
@@ -1185,6 +1185,7 @@ public:
             case DType::IQ1_S:       return 24u;
             case DType::IQ1_M:       return 25u;
             case DType::I8:          return 26u;
+            case DType::MXFP8:       return 27u;
             default:              return 0xFFFFFFFFu;
         }
     }
@@ -1285,11 +1286,11 @@ public:
             }
         }
 
-        if (p.ldc != 0u && p.ldc != p.N) {
-            return Status::unimplemented("vulkan op_gemm ldc unsupported for this dtype/shape");
-        }
-
+        const bool has_strided_c = (p.ldc != 0u && p.ldc != p.N);
         if (p.b_dtype == DType::F32) {
+            if (has_strided_c) {
+                return Status::unimplemented("vulkan op_gemm ldc unsupported for F32");
+            }
             struct Push {
                 uint32_t M;
                 uint32_t N;
@@ -1316,7 +1317,7 @@ public:
         } pc{p.M, p.N, p.K, dt_code, p.alpha, p.beta};
 
         // 2. Specialized zero-divergence Wave32 subgroup decode GEMV kernels (2 cols/wave, 8 cols/WG).
-        if (has_subgroup_size_32_ && p.M <= 8u) {
+        if (has_subgroup_size_32_ && p.M <= 8u && !has_strided_c) {
             if (p.b_dtype == DType::Q8_0 && (p.K & 63u) == 0u) {
                 const uint32_t gx = (p.N + 7u) / 8u;
                 return dispatch_compute(pipe_gemm_quant_q8_0_, {&a, &b, &c},
@@ -1339,9 +1340,18 @@ public:
             }
         }
 
+        struct QuantPush {
+            uint32_t M;
+            uint32_t N;
+            uint32_t K;
+            uint32_t b_dtype;
+            float alpha;
+            float beta;
+            uint32_t ldc;
+        } qpc{p.M, p.N, p.K, dt_code, p.alpha, p.beta, p.ldc};
         const uint32_t gx = (p.N + 3u) / 4u;
         const uint32_t gy = (p.M + 3u) / 4u;
-        return dispatch_compute(pipe_gemm_quant_, {&a, &b, &c, iq_lut_buf_.get()}, &pc, sizeof(pc), gx, gy, 1, 1u << 2, work);
+        return dispatch_compute(pipe_gemm_quant_, {&a, &b, &c, iq_lut_buf_.get()}, &qpc, sizeof(qpc), gx, gy, 1, 1u << 2, work);
     }
 
     Status op_embedding(Stream&, const Buffer& table, const Buffer& token_ids,

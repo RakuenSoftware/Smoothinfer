@@ -105,6 +105,20 @@ std::string canonicalize_tensor_name(const std::string& raw) {
             if (tail == "mlp.switch_mlp.gate_proj.weight") return g_pre + "ffn_gate_exps.weight";
             if (tail == "mlp.switch_mlp.up_proj.weight")   return g_pre + "ffn_up_exps.weight";
             if (tail == "mlp.switch_mlp.down_proj.weight") return g_pre + "ffn_down_exps.weight";
+            if (tail == "mlp.shared_expert.gate_proj.weight" || tail == "mlp.shared_experts.gate_proj.weight" ||
+                tail == "feed_forward.shared_expert.gate_proj.weight") return g_pre + "ffn_gate_shexp.weight";
+            if (tail == "mlp.shared_expert.up_proj.weight" || tail == "mlp.shared_experts.up_proj.weight" ||
+                tail == "feed_forward.shared_expert.up_proj.weight") return g_pre + "ffn_up_shexp.weight";
+            if (tail == "mlp.shared_expert.down_proj.weight" || tail == "mlp.shared_experts.down_proj.weight" ||
+                tail == "feed_forward.shared_expert.down_proj.weight") return g_pre + "ffn_down_shexp.weight";
+            if (tail == "mlp.shared_expert_gate.weight") return g_pre + "ffn_gate_inp_shexp.weight";
+            if (tail == "feed_forward.router.weight")    return g_pre + "ffn_gate_inp.weight";
+            if (tail == "feed_forward.experts.gate_up_proj" || tail == "feed_forward.experts.gate_up_proj.weight")
+                return h_pre + "mlp.experts.gate_up_proj.weight";
+            if (tail == "feed_forward.experts.down_proj" || tail == "feed_forward.experts.down_proj.weight")
+                return h_pre + "mlp.experts.down_proj.weight";
+            if (tail == "self_attn.wqkv.weight") return h_pre + "self_attn.qkv_proj.weight";
+            if (tail == "self_attn.wqkv.bias")   return h_pre + "self_attn.qkv_proj.bias";
             static constexpr std::string_view kBsmExp = "block_sparse_moe.experts.";
             if (tail.rfind(kBsmExp, 0) == 0) {
                 uint32_t e = 0;
@@ -236,6 +250,7 @@ void normalize_archive_tensors(ModelArchive& archive) {
                             wt.shape[0] = static_cast<int64_t>(nrows);
                             wt.data = base + row_off * row_bytes;
                             wt.nbytes = static_cast<std::size_t>(nrows) * row_bytes;
+                            wt.tensor_scale = t.tensor_scale;
                             archive.tensors[out_name] = std::move(wt);
                         };
                         make_gslice(g_pre + "attn_q" + sfx, 0, q_rows);
@@ -296,6 +311,7 @@ void normalize_archive_tensors(ModelArchive& archive) {
                 wt.shape[0] = static_cast<int64_t>(nrows);
                 wt.data = base + row_off * row_bytes;
                 wt.nbytes = static_cast<std::size_t>(nrows) * row_bytes;
+                wt.tensor_scale = t.tensor_scale;
                 archive.tensors[out_name] = std::move(wt);
             };
 
@@ -380,6 +396,7 @@ void normalize_archive_tensors(ModelArchive& archive) {
                 wt.shape = exp_shape;
                 wt.data = archive.owned_buffers.back()->data();
                 wt.nbytes = archive.owned_buffers.back()->size();
+                wt.tensor_scale = t.tensor_scale;
                 archive.tensors[out_name] = std::move(wt);
             };
             add_buf(g_pre + "ffn_gate_exps.weight", std::move(gate_buf));
@@ -487,6 +504,24 @@ void normalize_archive_tensors(ModelArchive& archive) {
                archive.find_tensor("output.weight") != nullptr) {
         // Only clear tie_word_embeddings if an explicit output head exists and config didn't force tying.
         // Preserve config.tie_word_embeddings as already parsed otherwise.
+    }
+
+    // 4. Compute exact compressed bytes/param across all 2D/3D weight matrices (accurate for UD dynamic quants & all formats).
+    if (archive.config.weight_bytes_per_param <= 0.0f) {
+        uint64_t tot_bytes = 0u;
+        uint64_t tot_params = 0u;
+        for (const auto& [tname, wt] : archive.tensors) {
+            if (wt.shape.size() < 2u || wt.nbytes == 0u) continue;
+            if (tname == "per_layer_token_embd.weight" || tname == "model.embed_tokens_per_layer.weight") continue;
+            uint64_t ne = 1u;
+            for (int64_t d : wt.shape) ne *= static_cast<uint64_t>(std::max<int64_t>(1, d));
+            tot_bytes += wt.nbytes;
+            tot_params += ne;
+        }
+        if (tot_params > 0u) {
+            archive.config.weight_bytes_per_param =
+                static_cast<float>(static_cast<double>(tot_bytes) / static_cast<double>(tot_params));
+        }
     }
 }
 

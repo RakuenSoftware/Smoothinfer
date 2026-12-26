@@ -2107,6 +2107,86 @@ int main() {
         }
     }
 
+    // Vulkan native MXFP8 (code 27) GEMM (ldc=0 & ldc!=0) + Embedding parity
+    if (si::Device* vk = reg.find_device("vulkan:0")) {
+        const uint32_t M = 3u, N = 32u, K = 256u, LDC = 48u;
+        uint32_t lcg = 202612u;
+        auto next_f = [&]() -> float {
+            lcg = lcg * 1664525u + 1013904223u;
+            return (static_cast<float>(lcg & 0xFFFFu) / 32768.0f) - 1.0f;
+        };
+        std::vector<float> a_h(M * K);
+        for (float& v : a_h) v = next_f();
+
+        const uint32_t nb32 = K / 32u;
+        const std::size_t row_b = K + nb32;
+        std::vector<uint8_t> b_mx8(static_cast<std::size_t>(N) * row_b, 0u);
+        std::vector<float> b_ref(static_cast<std::size_t>(N) * K, 0.0f);
+        for (uint32_t n = 0; n < N; ++n) {
+            uint8_t* brow = b_mx8.data() + static_cast<std::size_t>(n) * row_b;
+            for (uint32_t b = 0; b < nb32; ++b) {
+                brow[K + b] = static_cast<uint8_t>(124u + ((n + b) % 7u));
+            }
+            for (uint32_t k = 0; k < K; ++k) {
+                brow[k] = si::f32_to_fp8_e4m3(next_f() * 4.0f);
+            }
+            check(si::dequantize_row(si::DType::MXFP8, brow, b_ref.data() + static_cast<std::size_t>(n) * K, K), "mxfp8 dequant");
+        }
+        std::vector<float> c_ref(M * N, 0.0f);
+        for (uint32_t m = 0; m < M; ++m) {
+            for (uint32_t n = 0; n < N; ++n) {
+                c_ref[m * N + n] = ref_dot_f32(a_h.data() + m * K, b_ref.data() + n * K, K);
+            }
+        }
+        auto ab = vk->allocate(a_h.size() * sizeof(float));
+        auto bb = vk->allocate(b_mx8.size());
+        auto cb = vk->allocate(M * N * sizeof(float));
+        auto cb_ldc = vk->allocate(M * LDC * sizeof(float));
+        auto ids_b = vk->allocate(2u * sizeof(int32_t));
+        auto emb_b = vk->allocate(2u * K * sizeof(float));
+        check(ab.is_ok() && bb.is_ok() && cb.is_ok() && cb_ldc.is_ok() && ids_b.is_ok() && emb_b.is_ok(), "vk mxfp8 alloc");
+        if (ab && bb && cb && cb_ldc && ids_b && emb_b) {
+            check(vk->copy_to_device(**ab, 0, a_h.data(), a_h.size() * sizeof(float)).is_ok(), "vk mxfp8 copy a");
+            check(vk->copy_to_device(**bb, 0, b_mx8.data(), b_mx8.size()).is_ok(), "vk mxfp8 copy b");
+            std::vector<float> zero_ldc(M * LDC, -99.0f);
+            check(vk->copy_to_device(**cb_ldc, 0, zero_ldc.data(), zero_ldc.size() * sizeof(float)).is_ok(), "vk mxfp8 init ldc");
+            check(vk->op_gemm(vk->default_stream(), **ab, **bb, **cb,
+                              {.M = M, .N = N, .K = K, .trans_b = true, .alpha = 1.5f, .b_dtype = si::DType::MXFP8}).is_ok(),
+                  "vk mxfp8 gemm");
+            check(vk->op_gemm(vk->default_stream(), **ab, **bb, **cb_ldc,
+                              {.M = M, .N = N, .K = K, .trans_b = true, .alpha = 1.0f, .b_dtype = si::DType::MXFP8, .ldc = LDC}).is_ok(),
+                  "vk mxfp8 gemm ldc");
+            const int32_t tids[2] = {3, 19};
+            check(vk->copy_to_device(**ids_b, 0, tids, sizeof(tids)).is_ok(), "vk mxfp8 copy ids");
+            check(vk->op_embedding(vk->default_stream(), **bb, **ids_b, **emb_b,
+                                   {.tokens = 2u, .hidden_dim = K, .vocab_size = N, .weight_dtype = si::DType::MXFP8, .scale = 1.0f}).is_ok(),
+                  "vk mxfp8 emb");
+            check(vk->synchronize().is_ok(), "vk mxfp8 sync");
+
+            std::vector<float> got_c(M * N), got_ldc(M * LDC), got_emb(2u * K);
+            check(vk->copy_from_device(got_c.data(), **cb, 0, got_c.size() * sizeof(float)).is_ok(), "vk mxfp8 dl c");
+            check(vk->copy_from_device(got_ldc.data(), **cb_ldc, 0, got_ldc.size() * sizeof(float)).is_ok(), "vk mxfp8 dl ldc");
+            check(vk->copy_from_device(got_emb.data(), **emb_b, 0, got_emb.size() * sizeof(float)).is_ok(), "vk mxfp8 dl emb");
+            double max_c_err = 0.0, max_ldc_err = 0.0, max_emb_err = 0.0;
+            for (uint32_t m = 0; m < M; ++m) {
+                for (uint32_t n = 0; n < N; ++n) {
+                    max_c_err = std::max(max_c_err, std::abs(static_cast<double>(got_c[m * N + n]) - 1.5 * c_ref[m * N + n]));
+                    max_ldc_err = std::max(max_ldc_err, std::abs(static_cast<double>(got_ldc[m * LDC + n]) - c_ref[m * N + n]));
+                }
+                for (uint32_t n = N; n < LDC; ++n) {
+                    check(got_ldc[m * LDC + n] == -99.0f, "vk mxfp8 ldc padding untouched");
+                }
+            }
+            for (uint32_t ti = 0; ti < 2u; ++ti) {
+                for (uint32_t k = 0; k < K; ++k) {
+                    max_emb_err = std::max(max_emb_err, std::abs(static_cast<double>(got_emb[ti * K + k]) - b_ref[tids[ti] * K + k]));
+                }
+            }
+            std::printf("  [vk:0 MXFP8] gemm_err=%.6f ldc_err=%.6f emb_err=%.6f\n", max_c_err, max_ldc_err, max_emb_err);
+            check(max_c_err < 1e-3 && max_ldc_err < 1e-3 && max_emb_err < 1e-5, "vk MXFP8 GEMM+ldc+emb parity");
+        }
+    }
+
     if (g_fail == 0) {
         std::printf("[PASS] test_ggml_quants_simd (19 GGUF formats + AVX-512 VNNI/BF16 + Vulkan)\n");
         return 0;

@@ -622,15 +622,25 @@ Status load_strata_section_table(const JsonValue* arr,
             if (bytes >= pk_b + sc_b) {
                 float outer = 1.0f;
                 if (bytes >= pk_b + sc_b + 4u) std::memcpy(&outer, ptr + pk_b + sc_b, 4);
-                std::vector<float> f32(numel);
-                dequantize_nvfp4_planar_row(ptr, ptr + pk_b, outer, f32.data(), static_cast<uint32_t>(numel));
-                std::vector<uint8_t> buf(numel * sizeof(uint16_t));
-                auto* dst16 = reinterpret_cast<uint16_t*>(buf.data());
-                for (std::size_t i = 0; i < numel; ++i) dst16[i] = f32_to_f16(f32[i]);
+                const uint32_t cols = shape.empty() ? static_cast<uint32_t>(numel) : static_cast<uint32_t>(shape.back());
+                const uint32_t rows = (cols > 0u) ? static_cast<uint32_t>(numel / cols) : 1u;
+                std::vector<uint8_t> buf;
+                DType out_dt = DType::F16;
+                if (cols >= 64u && (cols % 64u) == 0u) {
+                    buf.resize(static_cast<std::size_t>(rows) * (cols / 64u) * sizeof(BlockNVFP4));
+                    pack_modelopt_nvfp4(ptr, ptr + pk_b, outer, buf.data(), rows, cols);
+                    out_dt = DType::NVFP4;
+                } else {
+                    std::vector<float> f32(numel);
+                    dequantize_nvfp4_planar_row(ptr, ptr + pk_b, outer, f32.data(), static_cast<uint32_t>(numel));
+                    buf.resize(numel * sizeof(uint16_t));
+                    auto* dst16 = reinterpret_cast<uint16_t*>(buf.data());
+                    for (std::size_t i = 0; i < numel; ++i) dst16[i] = f32_to_f16(f32[i]);
+                }
                 archive.owned_buffers.push_back(std::make_shared<std::vector<uint8_t>>(std::move(buf)));
                 WeightTensor wt;
                 wt.name = name;
-                wt.dtype = DType::F16;
+                wt.dtype = out_dt;
                 wt.shape = std::move(shape);
                 wt.data = archive.owned_buffers.back()->data();
                 wt.nbytes = archive.owned_buffers.back()->size();
@@ -644,15 +654,31 @@ Status load_strata_section_table(const JsonValue* arr,
         if ((fmt == "MX8" || fmt == "MXFP8") && (numel % 32u) == 0u) {
             const std::size_t sc_b = numel / 32u;
             if (bytes >= numel + sc_b) {
-                std::vector<float> f32(numel);
-                dequantize_mxfp8_planar_row(ptr, ptr + numel, f32.data(), static_cast<uint32_t>(numel));
-                std::vector<uint8_t> buf(numel * sizeof(uint16_t));
-                auto* dst16 = reinterpret_cast<uint16_t*>(buf.data());
-                for (std::size_t i = 0; i < numel; ++i) dst16[i] = f32_to_f16(f32[i]);
+                const uint32_t cols = shape.empty() ? static_cast<uint32_t>(numel) : static_cast<uint32_t>(shape.back());
+                const uint32_t rows = (cols > 0u) ? static_cast<uint32_t>(numel / cols) : 1u;
+                std::vector<uint8_t> buf;
+                DType out_dt = DType::F16;
+                if (cols >= 32u && (cols % 32u) == 0u) {
+                    const std::size_t sc_cols = cols / 32u;
+                    const std::size_t rb = static_cast<std::size_t>(cols) + sc_cols;
+                    buf.resize(static_cast<std::size_t>(rows) * rb);
+                    for (uint32_t r = 0; r < rows; ++r) {
+                        uint8_t* drow = buf.data() + static_cast<std::size_t>(r) * rb;
+                        std::memcpy(drow, ptr + static_cast<std::size_t>(r) * cols, cols);
+                        std::memcpy(drow + cols, ptr + numel + static_cast<std::size_t>(r) * sc_cols, sc_cols);
+                    }
+                    out_dt = DType::MXFP8;
+                } else {
+                    std::vector<float> f32(numel);
+                    dequantize_mxfp8_planar_row(ptr, ptr + numel, f32.data(), static_cast<uint32_t>(numel));
+                    buf.resize(numel * sizeof(uint16_t));
+                    auto* dst16 = reinterpret_cast<uint16_t*>(buf.data());
+                    for (std::size_t i = 0; i < numel; ++i) dst16[i] = f32_to_f16(f32[i]);
+                }
                 archive.owned_buffers.push_back(std::make_shared<std::vector<uint8_t>>(std::move(buf)));
                 WeightTensor wt;
                 wt.name = name;
-                wt.dtype = DType::F16;
+                wt.dtype = out_dt;
                 wt.shape = std::move(shape);
                 wt.data = archive.owned_buffers.back()->data();
                 wt.nbytes = archive.owned_buffers.back()->size();
