@@ -341,7 +341,7 @@ int main() {
             void* native_handle() const noexcept override { return ptr; }
         };
 
-        for (si::DType dt : {si::DType::Q8_0, si::DType::Q4_K}) {
+        for (si::DType dt : {si::DType::Q8_0, si::DType::Q4_K, si::DType::NVFP4}) {
             constexpr uint32_t M = 136, N = 1536, K = 512;
             constexpr uint32_t n_gpu = 512, n_npu = 512, n_cpu = 512;
             const std::size_t rb = si::dtype_nbytes(dt, K);
@@ -364,6 +364,15 @@ int main() {
                         pblk[0] = 0x00; pblk[1] = 0x30; // 0.125
                         for (uint32_t j = 0; j < 32u; ++j)
                             pblk[2 + j] = static_cast<uint8_t>(static_cast<int8_t>(((r * 7 + blk * 13 + j * 3) % 19) - 9));
+                    }
+                } else if (dt == si::DType::NVFP4) {
+                    for (uint32_t blk = 0; blk < K / 64u; ++blk) {
+                        uint8_t* pblk = bq.data() + static_cast<std::size_t>(r) * rb + blk * 40u;
+                        const float d = 0.25f;
+                        std::memcpy(pblk, &d, 4);
+                        pblk[4] = 0x38; pblk[5] = 0x3A; pblk[6] = 0x3C; pblk[7] = 0x38; // valid FP8 E4M3 scales
+                        for (uint32_t j = 0; j < 32u; ++j)
+                            pblk[8 + j] = static_cast<uint8_t>((((r + blk + j) & 0x0Fu) << 4u) | ((r * 3 + j) & 0x0Fu));
                     }
                 } else {
                     for (uint32_t blk = 0; blk < K / 256u; ++blk) {
