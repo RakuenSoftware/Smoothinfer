@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <cmath>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -66,6 +67,12 @@ bool parse_uint_prefix(std::string_view s, uint32_t& num_out, std::string_view& 
 // layers.L.feed_forward.w1/w2/w3, experts.E.w1/w2/w3), and GPT-style top-level aliases.
 std::string canonicalize_tensor_name(const std::string& raw) {
     std::string s = raw;
+
+    // 0. Strip PyTorch DistributedDataParallel (DDP) wrapper prefix.
+    static constexpr std::string_view kDdp = "module.";
+    if (s.rfind(kDdp, 0) == 0) {
+        s.erase(0, kDdp.size());
+    }
 
     // 1. Strip VLM / multimodal text wrapper prefixes.
     static constexpr std::string_view kLmModel = "language_model.model.";
@@ -488,24 +495,69 @@ void normalize_archive_tensors(ModelArchive& archive) {
                     n_qkv, n_gu, n_moe_fused);
     }
 
-    // 3. Refresh derived config flags after canonicalization & fused projection splitting.
-    if (!archive.config.has_qk_norm) {
-        archive.config.has_qk_norm =
-            (archive.find_tensor("model.layers.0.self_attn.q_norm.weight") != nullptr ||
-             archive.find_tensor("blk.0.attn_q_norm.weight") != nullptr);
-    }
-    if (!archive.config.has_qkv_bias) {
-        archive.config.has_qkv_bias =
-            (archive.find_tensor("model.layers.0.self_attn.q_proj.bias") != nullptr ||
-             archive.find_tensor("blk.0.attn_q.bias") != nullptr);
-    }
-    if (archive.find_tensor("lm_head.weight") == nullptr &&
-        archive.find_tensor("output.weight") == nullptr) {
-        archive.config.tie_word_embeddings = true;
-    } else if (archive.find_tensor("lm_head.weight") != nullptr ||
-               archive.find_tensor("output.weight") != nullptr) {
-        // Only clear tie_word_embeddings if an explicit output head exists and config didn't force tying.
-        // Preserve config.tie_word_embeddings as already parsed otherwise.
+    // 3. Refresh derived config flags across ALL layers (supports hybrid GDN/attention models across all formats).
+    {
+        auto& acfg = archive.config;
+        const uint32_t n_scan = std::max<uint32_t>(1u, acfg.num_layers);
+        for (uint32_t l = 0; l < n_scan; ++l) {
+            const std::string hp = "model.layers." + std::to_string(l) + ".";
+            const std::string gp = "blk." + std::to_string(l) + ".";
+            if (!acfg.has_qk_norm &&
+                (archive.find_tensor(hp + "self_attn.q_norm.weight") != nullptr ||
+                 archive.find_tensor(gp + "attn_q_norm.weight") != nullptr)) {
+                acfg.has_qk_norm = true;
+            }
+            if (!acfg.has_qkv_bias &&
+                (archive.find_tensor(hp + "self_attn.q_proj.bias") != nullptr ||
+                 archive.find_tensor(gp + "attn_q.bias") != nullptr)) {
+                acfg.has_qkv_bias = true;
+            }
+            if (!acfg.separate_attn_gate &&
+                archive.find_tensor(hp + "self_attn.gate_proj.weight") != nullptr) {
+                acfg.separate_attn_gate = true;
+            }
+            if (!acfg.has_attn_output_gate && acfg.num_heads > 0 && acfg.head_dim > 0) {
+                const WeightTensor* wq = archive.find_tensor(gp + "attn_q.weight");
+                if (!wq) wq = archive.find_tensor(hp + "self_attn.q_proj.weight");
+                const uint64_t q_dim = static_cast<uint64_t>(acfg.num_heads) * acfg.layer_hd(l);
+                if (wq && !wq->shape.empty() && q_dim > 0 && static_cast<uint64_t>(wq->shape[0]) == 2u * q_dim) {
+                    acfg.has_attn_output_gate = true;
+                }
+            }
+        }
+        // Gemma 4 proportional RoPE detection from rope_freqs.weight (covers Basalt packs where config ran before tensors).
+        if (acfg.arch == "gemma4" && acfg.num_layers > 0 && acfg.layer_rope_dim.size() == acfg.num_layers) {
+            for (uint32_t l = 0; l < acfg.num_layers; ++l) {
+                if (!acfg.is_full_attn_layer(l)) continue;
+                const uint32_t hd_full = acfg.layer_hd(l);
+                if (acfg.layer_rope_dim[l] < hd_full) break;
+                const WeightTensor* rf = archive.find_tensor("blk." + std::to_string(l) + ".rope_freqs.weight");
+                if (!rf) rf = archive.find_tensor("rope_freqs.weight");
+                if (rf && rf->dtype == DType::F32 && rf->data && rf->nbytes >= (hd_full / 2u) * sizeof(float)) {
+                    const auto* fp = static_cast<const float*>(rf->data);
+                    const uint32_t half_f = hd_full >> 1u;
+                    uint32_t active = 0u;
+                    while (active < half_f && std::isfinite(fp[active]) && fp[active] > 0.0f && fp[active] < 1e4f) {
+                        ++active;
+                    }
+                    if (active > 0u && active < half_f) {
+                        const uint32_t rdim_full = active * 2u;
+                        acfg.layer_rope_proportional.resize(acfg.num_layers, 0u);
+                        for (uint32_t fl = 0; fl < acfg.num_layers; ++fl) {
+                            if (acfg.is_full_attn_layer(fl)) {
+                                acfg.layer_rope_dim[fl] = rdim_full;
+                                acfg.layer_rope_proportional[fl] = 1u;
+                            }
+                        }
+                    }
+                }
+                break;
+            }
+        }
+        if (archive.find_tensor("lm_head.weight") == nullptr &&
+            archive.find_tensor("output.weight") == nullptr) {
+            acfg.tie_word_embeddings = true;
+        }
     }
 
     // 4. Compute exact compressed bytes/param across all 2D/3D weight matrices (accurate for UD dynamic quants & all formats).

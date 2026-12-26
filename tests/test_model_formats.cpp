@@ -5329,6 +5329,578 @@ int main() {
         std::cout << "  [OK] Pass-5 audit (Sampler penalties unit+e2e generate, Vision 24/32-bit BMP + BITFIELDS + load_file) verified\n";
     }
 
+
+    // ========================================================================
+    // 34. Pass-6 audit:
+    //     - Strata GGUF_RAW extended NVFP4(40)/MXFP8(46) experts + mixed (SF4, MX8) experts + FP8_E5M2 trunk
+    //     - Basalt gguf_kv token_type control IDs + array chat_template + VLM untied language_model.lm_head
+    //     - RAD eot multi-EOS + tok_type_off control tokens + native affine MXFP8
+    //     - PyTorch non-contiguous strided tensor + DEFLATE ZIP (method=8) + quantized FP8 .bin + DeepSpeed/DDP
+    //     - ONNX MatMulNBits (4-bit) + DequantizeLinear (per-axis INT8) + FLOAT8E4M3FNUZ/UINT16/double_data
+    //     - Cross-format hybrid layer normalization + LoRA .gguf dir discovery + Vulkan MXFP4 UE8M0 0xFF NaN guard
+    // ========================================================================
+    {
+        // 34a. Strata GGUF_RAW extended (type 40 NVFP4 gate_up + type 46 MXFP8 down with dn_scale=2.0)
+        //      AND mixed-precision expert slab (SF4 gate_up + MX8 down) + FP8_E5M2 trunk tensor!
+        {
+            const uint32_t H = 128u, MFF = 64u, E = 2u;
+            const std::size_t gu_rows = 2u * MFF;
+            std::vector<float> ref_gu(gu_rows * H), ref_dn(H * MFF);
+            for (std::size_t i = 0; i < ref_gu.size(); ++i) ref_gu[i] = static_cast<float>((static_cast<int>(i % 7) - 3)) * 0.5f;
+            for (std::size_t i = 0; i < ref_dn.size(); ++i) ref_dn[i] = static_cast<float>((static_cast<int>(i % 5) - 2)) * 0.25f;
+
+            // Build expert 0: GGUF_RAW with gu_type=40 (NVFP4, 36B/64) and dn_type=46 (MXFP8, 132B/128) & dn_scale=2.0f
+            // Wait: MFF=64 is not divisible by 128 for MXFP8 block-128; use MFF=128 so both H=128 and MFF=128!
+            const uint32_t MFF2 = 128u;
+            std::vector<float> ref_gu2(2u * MFF2 * H), ref_dn2(H * MFF2);
+            for (std::size_t i = 0; i < ref_gu2.size(); ++i) ref_gu2[i] = static_cast<float>((static_cast<int>(i % 5) - 2)) * 0.5f;
+            for (std::size_t i = 0; i < ref_dn2.size(); ++i) ref_dn2[i] = static_cast<float>((static_cast<int>(i % 5) - 2)) * 0.25f;
+
+            // Pack GGUF type 40 (NVFP4: 36B per 64 elems) for ref_gu2
+            const std::size_t gu40_rb = (H / 64u) * 36u;
+            std::vector<uint8_t> gu40_raw(2u * MFF2 * gu40_rb, 0u);
+            for (uint32_t r = 0; r < 2u * MFF2; ++r) {
+                quantize_ggml_nvfp4_row(ref_gu2.data() + static_cast<std::size_t>(r) * H, 1.0f,
+                                        gu40_raw.data() + static_cast<std::size_t>(r) * gu40_rb, H);
+            }
+            // Pack GGUF type 46 (MXFP8: 4B UE8M0 + 128B E4M3 = 132B per 128 elems) with scale 1.0 (e=127)
+            auto f32_to_fp8_e4m3_simple = [](float x) -> uint8_t {
+                uint8_t best = 0;
+                float best_err = 1e30f;
+                for (uint32_t c = 0; c < 256u; ++c) {
+                    if ((c & 0x7Fu) == 0x7Fu) continue;
+                    const float err = std::fabs(si::fp8_e4m3_to_f32(static_cast<uint8_t>(c)) - x);
+                    if (err < best_err) { best_err = err; best = static_cast<uint8_t>(c); }
+                }
+                return best;
+            };
+            const std::size_t dn46_rb = (MFF2 / 128u) * 132u;
+            std::vector<uint8_t> dn46_raw(H * dn46_rb, 0u);
+            for (uint32_t r = 0; r < H; ++r) {
+                uint8_t* blk = dn46_raw.data() + static_cast<std::size_t>(r) * dn46_rb;
+                blk[0] = blk[1] = blk[2] = blk[3] = 127u; // scale = 1.0
+                for (uint32_t c = 0; c < MFF2; ++c) {
+                    blk[4u + c] = f32_to_fp8_e4m3_simple(ref_dn2[static_cast<std::size_t>(r) * MFF2 + c]);
+                }
+            }
+            std::vector<uint8_t> slab0(sizeof(TestGgufExpHdr) + gu40_raw.size() + dn46_raw.size(), 0u);
+            TestGgufExpHdr gh{};
+            gh.magic = 0x47475546u;
+            gh.gu_type = 40u;
+            gh.dn_type = 46u;
+            gh.flags = 0u;
+            gh.gate_scale = 1.0f;
+            gh.up_scale = 1.0f;
+            gh.dn_scale = 2.0f;
+            std::memcpy(slab0.data(), &gh, sizeof(gh));
+            std::memcpy(slab0.data() + sizeof(gh), gu40_raw.data(), gu40_raw.size());
+            const uint32_t dn0_off = static_cast<uint32_t>(sizeof(gh) + gu40_raw.size());
+            std::memcpy(slab0.data() + dn0_off, dn46_raw.data(), dn46_raw.size());
+
+            // Build expert 1: MIXED SF4 (gu_code=15) + MX8 (dn_code=16)!
+            const std::size_t gu_pk = (2u * MFF2 * H) / 2u;
+            const std::size_t gu_sc = (2u * MFF2 * H) / 16u;
+            std::vector<uint8_t> slab1_gu(gu_pk + gu_sc + 4u, 0u);
+            for (uint32_t r = 0; r < 2u * MFF2; ++r) {
+                quantize_planar_nvfp4_row(ref_gu2.data() + static_cast<std::size_t>(r) * H, 1.0f,
+                                          slab1_gu.data() + static_cast<std::size_t>(r) * (H / 2u),
+                                          slab1_gu.data() + gu_pk + static_cast<std::size_t>(r) * (H / 16u), H);
+            }
+            const float outer1 = 1.0f;
+            std::memcpy(slab1_gu.data() + gu_pk + gu_sc, &outer1, 4u);
+
+            const std::size_t dn_w = H * MFF2;
+            const std::size_t dn_sc = dn_w / 32u;
+            std::vector<uint8_t> slab1_dn(dn_w + dn_sc, 0u);
+            std::fill(slab1_dn.begin() + dn_w, slab1_dn.end(), 127u);
+            for (std::size_t i = 0; i < dn_w; ++i) slab1_dn[i] = f32_to_fp8_e4m3_simple(ref_dn2[i]);
+
+            std::vector<uint8_t> slab1;
+            slab1.insert(slab1.end(), slab1_gu.begin(), slab1_gu.end());
+            const uint32_t dn1_off = static_cast<uint32_t>(slab1.size());
+            slab1.insert(slab1.end(), slab1_dn.begin(), slab1_dn.end());
+
+            // Section 1: FP8_E5M2 trunk tensor (value 1.5 -> E5M2 0x3E = sign=0, exp=15 (2^0), mant=2 (1.5))
+            std::vector<uint8_t> sec1(16u, 0x3Eu);
+            // Section 3: 2 expert entries
+            std::vector<TestStrataExpEntry> dir(E);
+            dir[0] = TestStrataExpEntry{0, 20, 20, 0, 0, 0, static_cast<uint32_t>(slab0.size()), dn0_off, {0, 0}};
+            dir[1] = TestStrataExpEntry{1, 15, 16, 0, 0, static_cast<uint64_t>(slab0.size()), static_cast<uint32_t>(slab1.size()), dn1_off, {0, 0}};
+
+            std::vector<uint8_t> sec3(dir.size() * sizeof(TestStrataExpEntry));
+            std::memcpy(sec3.data(), dir.data(), sec3.size());
+            std::vector<uint8_t> sec4;
+            sec4.insert(sec4.end(), slab0.begin(), slab0.end());
+            sec4.insert(sec4.end(), slab1.begin(), slab1.end());
+
+            const std::string man =
+                R"({"model_name":"strata-p6","config":{"model_type":"qwen3_moe","num_hidden_layers":1,"hidden_size":128,"intermediate_size":128,"moe_intermediate_size":128,"num_attention_heads":4,"num_key_value_heads":4,"num_experts":2,"num_experts_per_tok":1},"n_moe_layers":1,"n_experts_per_layer":2,"trunk_tensors":[{"name":"fp8_e5m2_w","format":"FP8_E5M2","shape":[4,4],"offset":0,"bytes":16}]})";
+
+            auto align4k = [](std::size_t n) { return ((n + 4095u) / 4096u) * 4096u; };
+            const std::size_t off0 = 4096u;
+            const std::size_t off1 = off0 + align4k(man.size());
+            const std::size_t off3 = off1 + align4k(sec1.size());
+            const std::size_t off4 = off3 + align4k(sec3.size());
+            const std::size_t total_sz = off4 + align4k(sec4.size());
+            std::vector<uint8_t> sfile(total_sz, 0u);
+            static constexpr uint8_t kSMagic[8] = {'S', 'T', 'R', 'A', 'T', 'A', 0x00, 0x01};
+            std::memcpy(sfile.data(), kSMagic, 8u);
+            const uint16_t nsec = 6u;
+            std::memcpy(sfile.data() + 14u, &nsec, 2u);
+            TestStrataSecEntry secs[6]{};
+            for (uint32_t i = 0; i < 6u; ++i) secs[i].section_id = i;
+            secs[0].file_offset = off0; secs[0].byte_length = man.size();
+            secs[1].file_offset = off1; secs[1].byte_length = sec1.size();
+            secs[3].file_offset = off3; secs[3].byte_length = sec3.size();
+            secs[4].file_offset = off4; secs[4].byte_length = sec4.size();
+            std::memcpy(sfile.data() + 0x10u, secs, sizeof(secs));
+            std::memcpy(sfile.data() + off0, man.data(), man.size());
+            std::memcpy(sfile.data() + off1, sec1.data(), sec1.size());
+            std::memcpy(sfile.data() + off3, sec3.data(), sec3.size());
+            std::memcpy(sfile.data() + off4, sec4.data(), sec4.size());
+
+            const fs::path sp = tmp / "strata_p6_mixed.strata";
+            write_bytes(sp, sfile.data(), sfile.size());
+            auto ar_or = si::load_model_archive(sp.string());
+            SI_CHECK(ar_or.is_ok());
+            const auto* fp8t = (*ar_or)->find_tensor("fp8_e5m2_w");
+            SI_CHECK(fp8t != nullptr && fp8t->dtype == si::DType::F16);
+            std::vector<float> got_e5(16u);
+            SI_CHECK(si::dequantize_row(fp8t->dtype, fp8t->data, got_e5.data(), 16u));
+            SI_CHECK(std::fabs(got_e5[0] - 1.5f) < 1e-2f);
+
+            const auto* dn_t = (*ar_or)->find_tensor("blk.0.ffn_down_exps.weight");
+            SI_CHECK(dn_t != nullptr && dn_t->dtype == si::DType::F16);
+            std::vector<float> got_dn0(H * MFF2), got_dn1(H * MFF2);
+            const std::size_t exp_bytes = static_cast<std::size_t>(H) * MFF2 * sizeof(uint16_t);
+            SI_CHECK(si::dequantize_row(si::DType::F16, dn_t->data, got_dn0.data(), H * MFF2));
+            SI_CHECK(si::dequantize_row(si::DType::F16, static_cast<const uint8_t*>(dn_t->data) + exp_bytes, got_dn1.data(), H * MFF2));
+            // Expert 0 had dn_scale=2.0f -> must be 2x ref_dn2! Expert 1 (MX8) has scale 1.0 -> 1x ref_dn2!
+            for (std::size_t i = 0; i < 64u; ++i) {
+                SI_CHECK(std::fabs(got_dn0[i] - 2.0f * ref_dn2[i]) < 5e-2f);
+                SI_CHECK(std::fabs(got_dn1[i] - ref_dn2[i]) < 5e-2f);
+            }
+        }
+
+        // 34b. Basalt gguf_kv token_type control-ID extraction + array chat_template + VLM untied lm_head
+        {
+            constexpr uint64_t kHdr = 64ull << 10;
+            const std::string meta_s =
+                R"({"format":"basalt","version":2,"name":"basalt-p6","gguf_kv":{"general.architecture":"llama","llama.block_count":1,"llama.embedding_length":4,"llama.attention.head_count":1,"tokenizer.ggml.tokens":["a","b","<|ctrl|>","c"],"tokenizer.ggml.token_type":[1,1,3,1]},"tensors":{"language_model.lm_head.weight":{"type_id":0,"shape":[4,4],"offset":0,"bytes":64}}})";
+            const std::string tc_s =
+                R"({"add_bos_token":false,"chat_template":[{"name":"tool","template":"TOOL"},{"name":"default","template":"DEFAULT_TMPL"}]})";
+            std::vector<uint8_t> gguf_buf(64u, 0u);
+            std::vector<TestBasaltSecEntry> secs;
+            std::vector<uint8_t> body;
+            auto add_sec = [&](const std::string& nm, const void* d, std::size_t sz) {
+                TestBasaltSecEntry se{};
+                std::memcpy(se.name, nm.data(), std::min<std::size_t>(nm.size(), sizeof(se.name) - 1));
+                se.offset = kHdr + body.size();
+                se.bytes = sz;
+                body.insert(body.end(), static_cast<const uint8_t*>(d), static_cast<const uint8_t*>(d) + sz);
+                secs.push_back(se);
+            };
+            add_sec("meta", meta_s.data(), meta_s.size());
+            add_sec("gguf", gguf_buf.data(), gguf_buf.size());
+            add_sec("tokenizer/tokenizer_config.json", tc_s.data(), tc_s.size());
+            TestBasaltHeader hdr{};
+            std::memcpy(hdr.magic, "BASALTMF", 8);
+            hdr.version = 2u;
+            hdr.n_sections = static_cast<uint32_t>(secs.size());
+            hdr.file_bytes = kHdr + body.size();
+            std::vector<uint8_t> bf(hdr.file_bytes, 0u);
+            std::memcpy(bf.data(), &hdr, sizeof(hdr));
+            std::memcpy(bf.data() + sizeof(hdr), secs.data(), secs.size() * sizeof(TestBasaltSecEntry));
+            std::memcpy(bf.data() + kHdr, body.data(), body.size());
+            const fs::path bp = tmp / "basalt_p6.basalt";
+            write_bytes(bp, bf.data(), bf.size());
+            auto ar_or = si::load_model_archive(bp.string());
+            SI_CHECK(ar_or.is_ok());
+            // Only token index 2 has token_type==3 (NOT [1,1,3,1]!)
+            SI_CHECK((*ar_or)->tokenizer.special_token_ids.size() == 1u &&
+                     (*ar_or)->tokenizer.special_token_ids[0] == 2);
+            SI_CHECK((*ar_or)->tokenizer.chat_template == "DEFAULT_TMPL");
+            SI_CHECK((*ar_or)->tokenizer.add_bos == false);
+            SI_CHECK((*ar_or)->find_tensor("lm_head.weight") != nullptr);
+            SI_CHECK((*ar_or)->config.tie_word_embeddings == false);
+        }
+
+        // 34c. RAD eot multi-EOS + tok_type_off control tokens + native affine MXFP8
+        {
+            std::string stab;
+            auto add_s = [&](const std::string& s) -> uint64_t {
+                uint64_t off = stab.size();
+                stab.append(s);
+                stab.push_back('\0');
+                return off;
+            };
+            const uint64_t s_arch = add_s("llama");
+            const uint64_t s_name = add_s("rad-p6");
+            const uint64_t s_wname = add_s("mx8.weight");
+            const uint64_t s_t0 = add_s("<s>");
+            const uint64_t s_t1 = add_s("</s>");
+            const uint64_t s_t2 = add_s("<|eot|>");
+
+            TestRadEnc enc{};
+            std::strncpy(enc.scheme, "affine", 23);
+            enc.n_planes = 2;
+            std::strncpy(enc.plane[0].role, "codes", 23);
+            enc.plane[0].dtype = 4u; // RAD_F8E4M3
+            enc.plane[0].block[0] = 1; enc.plane[0].block[1] = 1;
+            std::strncpy(enc.plane[1].role, "scale", 23);
+            enc.plane[1].dtype = 21u; // RAD_E8M0
+            enc.plane[1].block[0] = 1; enc.plane[1].block[1] = 32;
+
+            // 2x32 MXFP8 matrix: all FP8 code 0x38 (1.0f), scales e=128 (2.0f) for row 0, e=126 (0.5f) for row 1
+            std::vector<uint8_t> codes(64u, 0x38u);
+            std::vector<uint8_t> scales = {128u, 126u};
+
+            std::vector<uint8_t> rf(sizeof(TestRadHeader), 0u);
+            auto append_blob = [&](const void* d, std::size_t n) -> uint64_t {
+                while ((rf.size() & 15u) != 0u) rf.push_back(0u);
+                const uint64_t off = rf.size();
+                rf.insert(rf.end(), static_cast<const uint8_t*>(d), static_cast<const uint8_t*>(d) + n);
+                return off;
+            };
+            const uint64_t str_off = append_blob(stab.data(), stab.size());
+            const uint64_t enc_off = append_blob(&enc, sizeof(enc));
+            const uint64_t p0_off = append_blob(codes.data(), codes.size());
+            const uint64_t p1_off = append_blob(scales.data(), scales.size());
+            TestRadPlane pls[2] = {{p0_off, codes.size()}, {p1_off, scales.size()}};
+            const uint64_t plane_off = append_blob(pls, sizeof(pls));
+            TestRadEntry ent{};
+            ent.name = s_wname; ent.enc = 0; ent.rank = 2; ent.shape[0] = 2; ent.shape[1] = 32;
+            ent.n_planes = 2; ent.plane_first = 0;
+            const uint64_t dir_off = append_blob(&ent, sizeof(ent));
+
+            uint64_t tok_offs[3] = {s_t0, s_t1, s_t2};
+            int32_t tok_types[3] = {3, 3, 3};
+            const uint64_t tt_off = append_blob(tok_offs, sizeof(tok_offs));
+            const uint64_t tty_off = append_blob(tok_types, sizeof(tok_types));
+            TestRadVocabHdr vh{};
+            vh.kind = 1u; vh.n_tokens = 3u;
+            vh.tok_text_off = tt_off; vh.tok_type_off = tty_off;
+            vh.bos = 0; vh.eos = 1; vh.eot = 2; vh.pad_id = -1; vh.unk = -1; vh.sep = -1;
+            const uint64_t vocab_off = append_blob(&vh, sizeof(vh));
+
+            TestRadHeader rh{};
+            rh.magic = 0x31444152u; rh.version = 2u; rh.file_bytes = rf.size();
+            rh.arch_id = s_arch; rh.model_name = s_name;
+            rh.str_off = str_off; rh.str_bytes = stab.size();
+            rh.dir_off = dir_off; rh.dir_count = 1u;
+            rh.plane_off = plane_off; rh.plane_count = 2u;
+            rh.enc_off = enc_off; rh.enc_count = 1u;
+            rh.vocab_off = vocab_off; rh.vocab_bytes = sizeof(vh);
+            std::memcpy(rf.data(), &rh, sizeof(rh));
+            const fs::path radp = tmp / "rad_p6.rad";
+            write_bytes(radp, rf.data(), rf.size());
+
+            auto ar_or = si::load_model_archive(radp.string());
+            SI_CHECK(ar_or.is_ok());
+            SI_CHECK((*ar_or)->config.is_eos_token(1) && (*ar_or)->config.is_eos_token(2));
+            SI_CHECK((*ar_or)->tokenizer.special_token_ids.size() == 3u);
+            const auto* mx8 = (*ar_or)->find_tensor("mx8.weight");
+            SI_CHECK(mx8 != nullptr && mx8->dtype == si::DType::MXFP8);
+            std::vector<float> r0(32u), r1(32u);
+            SI_CHECK(si::dequantize_row(si::DType::MXFP8, mx8->data, r0.data(), 32u));
+            SI_CHECK(si::dequantize_row(si::DType::MXFP8, static_cast<const uint8_t*>(mx8->data) + 33u, r1.data(), 32u));
+            SI_CHECK(std::fabs(r0[0] - 2.0f) < 1e-4f && std::fabs(r1[0] - 0.5f) < 1e-4f);
+        }
+
+        // 34d. PyTorch ZIP: non-contiguous transposed tensor + DEFLATE ZIP (method=8) + quantized FP8 .bin + DeepSpeed/DDP
+        {
+            auto write_deflate_stored = [](const std::vector<uint8_t>& raw) -> std::vector<uint8_t> {
+                // Valid RFC 1951 raw DEFLATE stream using uncompressed stored block (BFINAL=1, BTYPE=00)
+                std::vector<uint8_t> out;
+                const uint16_t len = static_cast<uint16_t>(raw.size());
+                const uint16_t nlen = static_cast<uint16_t>(~len);
+                out.push_back(0x01u);
+                out.push_back(static_cast<uint8_t>(len & 0xFFu));
+                out.push_back(static_cast<uint8_t>(len >> 8));
+                out.push_back(static_cast<uint8_t>(nlen & 0xFFu));
+                out.push_back(static_cast<uint8_t>(nlen >> 8));
+                out.insert(out.end(), raw.begin(), raw.end());
+                return out;
+            };
+            auto build_pt_zip = [&](const fs::path& outp,
+                                    const std::vector<std::pair<std::string, std::vector<uint8_t>>>& files,
+                                    bool use_deflate) {
+                std::vector<uint8_t> z;
+                struct Cd { std::string name; uint32_t csz, usz, off; uint16_t method; };
+                std::vector<Cd> cds;
+                auto w16 = [&](uint16_t v) { z.push_back(v & 0xFFu); z.push_back(v >> 8); };
+                auto w32 = [&](uint32_t v) { for (int i = 0; i < 4; ++i) z.push_back((v >> (8 * i)) & 0xFFu); };
+                for (const auto& [nm, raw] : files) {
+                    const uint32_t off = static_cast<uint32_t>(z.size());
+                    const std::vector<uint8_t> payload = use_deflate ? write_deflate_stored(raw) : raw;
+                    const uint16_t method = use_deflate ? 8u : 0u;
+                    w32(0x04034B50u); w16(20u); w16(0u); w16(method); w16(0u); w16(0u); w32(0u);
+                    w32(static_cast<uint32_t>(payload.size()));
+                    w32(static_cast<uint32_t>(raw.size()));
+                    w16(static_cast<uint16_t>(nm.size())); w16(0u);
+                    z.insert(z.end(), nm.begin(), nm.end());
+                    z.insert(z.end(), payload.begin(), payload.end());
+                    cds.push_back({nm, static_cast<uint32_t>(payload.size()), static_cast<uint32_t>(raw.size()), off, method});
+                }
+                const uint32_t cd_off = static_cast<uint32_t>(z.size());
+                for (const auto& c : cds) {
+                    w32(0x02014B50u); w16(20u); w16(20u); w16(0u); w16(c.method); w16(0u); w16(0u); w32(0u);
+                    w32(c.csz); w32(c.usz); w16(static_cast<uint16_t>(c.name.size()));
+                    w16(0u); w16(0u); w16(0u); w16(0u); w32(0u); w32(c.off);
+                    z.insert(z.end(), c.name.begin(), c.name.end());
+                }
+                const uint32_t cd_sz = static_cast<uint32_t>(z.size()) - cd_off;
+                w32(0x06054B50u); w16(0u); w16(0u);
+                w16(static_cast<uint16_t>(cds.size())); w16(static_cast<uint16_t>(cds.size()));
+                w32(cd_sz); w32(cd_off); w16(0u);
+                write_bytes(outp, z.data(), z.size());
+            };
+
+            // Build pickle with DeepSpeed "module" wrapper, memoized shared empty dict, DDP "module." key,
+            // non-contiguous transposed F32 tensor [2, 3] with stride=[1, 2] & offset=1, AND FP8 weight + weight_scale_inv!
+            std::vector<uint8_t> pkl;
+            auto ps = [&](const std::string& s) {
+                pkl.push_back(0x8Cu); pkl.push_back(static_cast<uint8_t>(s.size()));
+                pkl.insert(pkl.end(), s.begin(), s.end());
+            };
+            auto pi = [&](int64_t v) {
+                pkl.push_back('J');
+                const int32_t v32 = static_cast<int32_t>(v);
+                for (int i = 0; i < 4; ++i) pkl.push_back((static_cast<uint32_t>(v32) >> (8 * i)) & 0xFFu);
+            };
+            auto pg = [&](const std::string& m, const std::string& n) {
+                pkl.push_back('c');
+                pkl.insert(pkl.end(), m.begin(), m.end()); pkl.push_back('\n');
+                pkl.insert(pkl.end(), n.begin(), n.end()); pkl.push_back('\n');
+            };
+            auto emit_tensor = [&](const std::string& storage_cls, const std::string& sid, int64_t sn,
+                                   int64_t off, std::vector<int64_t> shp, std::vector<int64_t> str) {
+                pg("torch._utils", "_rebuild_tensor_v2");
+                pkl.push_back('(');
+                pkl.push_back('('); ps("storage"); pg("torch", storage_cls); ps(sid); ps("cpu"); pi(sn); pkl.push_back('t');
+                pkl.push_back('Q');
+                pi(off);
+                pkl.push_back('('); for (int64_t d : shp) pi(d); pkl.push_back('t');
+                pkl.push_back('('); for (int64_t d : str) pi(d); pkl.push_back('t');
+                pkl.push_back(0x89u);
+                pg("collections", "OrderedDict"); pkl.push_back(')'); pkl.push_back('R');
+                pkl.push_back('t'); pkl.push_back('R');
+            };
+
+            pkl.push_back(0x80u); pkl.push_back(0x04u);
+            pkl.push_back('}'); // root dict {"module": inner_dict}
+            ps("module");
+            pkl.push_back('}'); // inner dict
+            pkl.push_back('(');
+            // Shared empty dict at memo 0 used twice (tests non-cyclic shared dict handling!)
+            ps("meta_a"); pkl.push_back('}'); pkl.push_back('q'); pkl.push_back(0u);
+            ps("meta_b"); pkl.push_back('h'); pkl.push_back(0u);
+            // Transposed tensor: storage has [99, 1, 2, 3, 4, 5, 6] -> offset=1, shape=[2,3], stride=[1,2]
+            // Element (r, c) = storage[1 + r*1 + c*2] => row0=[1,3,5], row1=[2,4,6]
+            ps("module.tr.weight");
+            emit_tensor("FloatStorage", "0", 7, 1, {2, 3}, {1, 2});
+            // FP8 E4M3 weight [2, 2] all 1.0f (0x38) * weight_scale_inv [1] = 3.0f -> unpacked F16 = 3.0f!
+            ps("module.fp8.weight");
+            emit_tensor("Float8_e4m3fnStorage", "1", 4, 0, {2, 2}, {2, 1});
+            ps("module.fp8.weight_scale_inv");
+            emit_tensor("FloatStorage", "2", 1, 0, {1}, {1});
+            pkl.push_back('u');
+            pkl.push_back('s'); // root["module"] = inner
+            pkl.push_back('.');
+
+            const std::vector<float> s0_f = {99.0f, 1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f};
+            const std::vector<uint8_t> s1_b = {0x38u, 0x38u, 0x38u, 0x38u};
+            const std::vector<float> s2_f = {3.0f};
+            const fs::path ptp6 = tmp / "pt_p6_deflate.pt";
+            build_pt_zip(ptp6, {
+                {"archive/data.pkl", pkl},
+                {"archive/data/0", f32_to_bytes(s0_f)},
+                {"archive/data/1", s1_b},
+                {"archive/data/2", f32_to_bytes(s2_f)},
+            }, /*use_deflate=*/true);
+
+            auto ptar = si::load_model_archive(ptp6.string());
+            SI_CHECK(ptar.is_ok());
+            // DDP "module." prefix stripped -> "tr.weight" and "fp8.weight"
+            const auto* trw = (*ptar)->find_tensor("tr.weight");
+            SI_CHECK(trw != nullptr && trw->dtype == si::DType::F32 && trw->shape == std::vector<int64_t>({2, 3}));
+            const auto* trp = static_cast<const float*>(trw->data);
+            SI_CHECK(trp[0] == 1.0f && trp[1] == 3.0f && trp[2] == 5.0f &&
+                     trp[3] == 2.0f && trp[4] == 4.0f && trp[5] == 6.0f);
+            const auto* fp8w = (*ptar)->find_tensor("fp8.weight");
+            SI_CHECK(fp8w != nullptr && fp8w->dtype == si::DType::F16);
+            std::vector<float> fp8_out(4u);
+            SI_CHECK(si::dequantize_row(si::DType::F16, fp8w->data, fp8_out.data(), 4u));
+            SI_CHECK(std::fabs(fp8_out[0] - 3.0f) < 1e-3f && std::fabs(fp8_out[3] - 3.0f) < 1e-3f);
+        }
+
+        // 34e. ONNX MatMulNBits (4-bit) + DequantizeLinear (per-axis INT8) + FLOAT8E4M3FNUZ
+        {
+            auto pb_varint = [](std::vector<uint8_t>& b, uint64_t v) {
+                while (v >= 0x80u) { b.push_back(static_cast<uint8_t>((v & 0x7Fu) | 0x80u)); v >>= 7; }
+                b.push_back(static_cast<uint8_t>(v));
+            };
+            auto pb_bytes = [&](std::vector<uint8_t>& b, uint32_t field, const void* d, std::size_t n) {
+                pb_varint(b, (static_cast<uint64_t>(field) << 3) | 2u);
+                pb_varint(b, n);
+                b.insert(b.end(), static_cast<const uint8_t*>(d), static_cast<const uint8_t*>(d) + n);
+            };
+            auto pb_str = [&](std::vector<uint8_t>& b, uint32_t field, const std::string& s) {
+                pb_bytes(b, field, s.data(), s.size());
+            };
+            auto pb_u64 = [&](std::vector<uint8_t>& b, uint32_t field, uint64_t v) {
+                pb_varint(b, (static_cast<uint64_t>(field) << 3) | 0u);
+                pb_varint(b, v);
+            };
+            auto make_tp = [&](const std::string& nm, uint64_t dt, const std::vector<int64_t>& dims,
+                               const void* raw, std::size_t nb) {
+                std::vector<uint8_t> t;
+                for (int64_t d : dims) pb_u64(t, 1, static_cast<uint64_t>(d));
+                pb_u64(t, 2, dt);
+                pb_str(t, 8, nm);
+                pb_bytes(t, 9, raw, nb);
+                return t;
+            };
+            auto make_attr_i = [&](const std::string& nm, int64_t v) {
+                std::vector<uint8_t> a;
+                pb_str(a, 1, nm);
+                pb_u64(a, 3, static_cast<uint64_t>(v));
+                pb_u64(a, 20, 2u); // AttributeProto::INT
+                return a;
+            };
+
+            // MatMulNBits: N=2, K=32, bits=4, block_size=32, B=[2,1,16], scales=[2]=[0.5, 1.0], zp=[2]=[8, 6]
+            // All nibbles = 10 -> row0: (10-8)*0.5 = 1.0f, row1: (10-6)*1.0 = 4.0f
+            std::vector<uint8_t> nb_b(32u, 0xAAu);
+            std::vector<float> nb_s = {0.5f, 1.0f};
+            std::vector<uint8_t> nb_zp = {8u, 6u}; // 1 block per row -> 1 byte per row
+
+            // DequantizeLinear: x=INT8 [2, 2] = [10, -20, 5, 15], x_scale=F32 [2] = [0.25, 2.0], axis=0
+            std::vector<int8_t> dq_x = {10, -20, 5, 15};
+            std::vector<float> dq_s = {0.25f, 2.0f};
+
+            // FLOAT8E4M3FNUZ (type 18): 0x40 = sign=0, exp=8 (bias=8 -> 2^0), mant=0 -> 1.0f; 0x80 = NaN -> 0.0f
+            std::vector<uint8_t> fnuz_b = {0x40u, 0x80u};
+
+            std::vector<uint8_t> node_nb;
+            pb_str(node_nb, 1, "x_in");
+            pb_str(node_nb, 1, "nb_B");
+            pb_str(node_nb, 1, "nb_S");
+            pb_str(node_nb, 1, "nb_ZP");
+            pb_str(node_nb, 2, "nb_out");
+            pb_str(node_nb, 3, "/model/layers/0/self_attn/q_proj/MatMulNBits");
+            pb_str(node_nb, 4, "MatMulNBits");
+            for (const auto& [ak, av] : std::vector<std::pair<std::string, int64_t>>{{"K", 32}, {"N", 2}, {"bits", 4}, {"block_size", 32}}) {
+                auto ab = make_attr_i(ak, av);
+                pb_bytes(node_nb, 5, ab.data(), ab.size());
+            }
+
+            std::vector<uint8_t> node_dq;
+            pb_str(node_dq, 1, "onnx::dq_w");
+            pb_str(node_dq, 1, "onnx::dq_s");
+            pb_str(node_dq, 2, "dq_out");
+            pb_str(node_dq, 3, "/model/layers/0/mlp/gate_proj/DequantizeLinear");
+            pb_str(node_dq, 4, "DequantizeLinear");
+            {
+                auto ab = make_attr_i("axis", 0);
+                pb_bytes(node_dq, 5, ab.data(), ab.size());
+            }
+
+            std::vector<uint8_t> graph;
+            pb_bytes(graph, 1, node_nb.data(), node_nb.size());
+            pb_bytes(graph, 1, node_dq.data(), node_dq.size());
+            auto t1 = make_tp("nb_B", 2, {2, 1, 16}, nb_b.data(), nb_b.size());
+            auto t2 = make_tp("nb_S", 1, {2}, nb_s.data(), nb_s.size() * 4u);
+            auto t3 = make_tp("nb_ZP", 2, {2, 1}, nb_zp.data(), nb_zp.size());
+            auto t4 = make_tp("onnx::dq_w", 3, {2, 2}, dq_x.data(), dq_x.size());
+            auto t5 = make_tp("onnx::dq_s", 1, {2}, dq_s.data(), dq_s.size() * 4u);
+            auto t6 = make_tp("fnuz_t", 18, {2}, fnuz_b.data(), fnuz_b.size());
+            for (const auto& t : {t1, t2, t3, t4, t5, t6}) pb_bytes(graph, 5, t.data(), t.size());
+
+            std::vector<uint8_t> model;
+            pb_u64(model, 1, 9u);
+            pb_bytes(model, 7, graph.data(), graph.size());
+            const fs::path oxp = tmp / "onnx_p6_quant.onnx";
+            write_bytes(oxp, model.data(), model.size());
+
+            auto oxar = si::load_model_archive(oxp.string());
+            SI_CHECK(oxar.is_ok());
+            const auto* qw = (*oxar)->find_tensor("model.layers.0.self_attn.q_proj.weight");
+            SI_CHECK(qw != nullptr && qw->dtype == si::DType::F16 && qw->shape == std::vector<int64_t>({2, 32}));
+            std::vector<float> qout(64u);
+            SI_CHECK(si::dequantize_row(si::DType::F16, qw->data, qout.data(), 64u));
+            SI_CHECK(std::fabs(qout[0] - 1.0f) < 1e-3f && std::fabs(qout[32] - 4.0f) < 1e-3f);
+            SI_CHECK((*oxar)->find_tensor("nb_B") == nullptr && (*oxar)->find_tensor("nb_S") == nullptr);
+
+            const auto* gw = (*oxar)->find_tensor("model.layers.0.mlp.gate_proj.weight");
+            SI_CHECK(gw != nullptr && gw->dtype == si::DType::F16 && gw->shape == std::vector<int64_t>({2, 2}));
+            std::vector<float> gout(4u);
+            SI_CHECK(si::dequantize_row(si::DType::F16, gw->data, gout.data(), 4u));
+            SI_CHECK(std::fabs(gout[0] - 2.5f) < 1e-2f && std::fabs(gout[1] - (-5.0f)) < 1e-2f &&
+                     std::fabs(gout[2] - 10.0f) < 1e-2f && std::fabs(gout[3] - 30.0f) < 1e-2f);
+
+            const auto* fnuz_w = (*oxar)->find_tensor("fnuz_t");
+            SI_CHECK(fnuz_w != nullptr && fnuz_w->dtype == si::DType::F16);
+            std::vector<float> fout(2u);
+            SI_CHECK(si::dequantize_row(si::DType::F16, fnuz_w->data, fout.data(), 2u));
+            SI_CHECK(std::fabs(fout[0] - 1.0f) < 1e-3f && fout[1] == 0.0f);
+        }
+
+        // 34f. Hybrid layer normalization (layer 0 GDN, layer 1 has q_norm + q_proj.bias + attn_output_gate)
+        {
+            si::ModelArchive synth;
+            synth.config.num_layers = 2u;
+            synth.config.num_heads = 2u;
+            synth.config.head_dim = 4u;
+            static const float dummy_w[64] = {};
+            auto add_t = [&](const std::string& nm, std::vector<int64_t> shp) {
+                si::WeightTensor wt;
+                wt.name = nm; wt.dtype = si::DType::F32; wt.shape = std::move(shp);
+                wt.data = dummy_w; wt.nbytes = 16u;
+                synth.tensors[nm] = std::move(wt);
+            };
+            add_t("model.layers.1.self_attn.q_norm.weight", {4});
+            add_t("model.layers.1.self_attn.q_proj.bias", {8});
+            add_t("model.layers.1.self_attn.q_proj.weight", {16, 8}); // 2 * (num_heads * head_dim) -> attn_output_gate!
+            si::normalize_archive_tensors(synth);
+            SI_CHECK(synth.config.has_qk_norm);
+            SI_CHECK(synth.config.has_qkv_bias);
+            SI_CHECK(synth.config.has_attn_output_gate);
+        }
+
+        // 34g. Live Vulkan MXFP4 UE8M0 0xFF NaN guard (embedding + GEMM must return 0.0f, never NaN)
+        if (si::Device* vk = reg.find_device("vulkan:0"); vk != nullptr) {
+            std::vector<uint8_t> mx_nan(17u, 0u);
+            mx_nan[0] = 0xFFu; // UE8M0 NaN sentinel
+            mx_nan[1] = 0x77u; // non-zero E2M1 nibbles
+            std::vector<float> a_in(32u, 1.0f);
+            int32_t tok_id = 0;
+            auto b_buf = vk->allocate(mx_nan.size(), si::MemDomain::DeviceLocal);
+            auto a_buf = vk->allocate(a_in.size() * sizeof(float), si::MemDomain::DeviceLocal);
+            auto id_buf = vk->allocate(sizeof(int32_t), si::MemDomain::DeviceLocal);
+            auto c_buf = vk->allocate(sizeof(float), si::MemDomain::DeviceLocal);
+            auto emb_buf = vk->allocate(32u * sizeof(float), si::MemDomain::DeviceLocal);
+            SI_CHECK(b_buf && a_buf && id_buf && c_buf && emb_buf);
+            SI_CHECK(vk->copy_to_device(**b_buf, 0, mx_nan.data(), mx_nan.size()).is_ok());
+            SI_CHECK(vk->copy_to_device(**a_buf, 0, a_in.data(), a_in.size() * sizeof(float)).is_ok());
+            SI_CHECK(vk->copy_to_device(**id_buf, 0, &tok_id, sizeof(int32_t)).is_ok());
+            SI_CHECK(vk->op_gemm(vk->default_stream(), **a_buf, **b_buf, **c_buf,
+                                 si::GemmParams{.M = 1, .N = 1, .K = 32, .trans_b = true, .dtype = si::DType::F32, .b_dtype = si::DType::MXFP4}).is_ok());
+            SI_CHECK(vk->op_embedding(vk->default_stream(), **b_buf, **id_buf, **emb_buf,
+                                      si::EmbeddingParams{.tokens = 1, .hidden_dim = 32, .vocab_size = 1, .weight_dtype = si::DType::MXFP4, .scale = 1.0f}).is_ok());
+            SI_CHECK(vk->synchronize().is_ok());
+            float c_out = 123.0f;
+            std::vector<float> emb_out(32u, 123.0f);
+            SI_CHECK(vk->copy_from_device(&c_out, **c_buf, 0, sizeof(float)).is_ok());
+            SI_CHECK(vk->copy_from_device(emb_out.data(), **emb_buf, 0, 32u * sizeof(float)).is_ok());
+            SI_CHECK(vk->synchronize().is_ok());
+            SI_CHECK(std::isfinite(c_out) && c_out == 0.0f);
+            SI_CHECK(std::isfinite(emb_out[0]) && emb_out[0] == 0.0f);
+        }
+
+        std::cout << "  [OK] Pass-6 audit (Strata GGUF_RAW extended + mixed SF4/MX8, Basalt token_type + array chat_template + VLM untied, RAD eot/MXFP8, PyTorch strided/DEFLATE/FP8/DeepSpeed, ONNX MatMulNBits/DequantizeLinear/FNUZ, hybrid norm, Vulkan MXFP4 NaN guard) verified\n";
+    }
+
     fs::remove_all(tmp);
     std::cout << "PASS test_model_formats\n";
     return 0;

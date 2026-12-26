@@ -1083,6 +1083,12 @@ void populate_config_from_gguf_json(const JsonValue& kv_obj,
                     fv.reserve(arr.size());
                     for (const auto& it : arr) fv.push_back(static_cast<float>(it.as_double()));
                     mv.v = std::move(fv);
+                } else if (k == "tokenizer.ggml.token_type" && arr[0].is_number()) {
+                    std::vector<int64_t> ctrl_ids;
+                    for (std::size_t idx = 0; idx < arr.size(); ++idx) {
+                        if (arr[idx].as_int() == 3) ctrl_ids.push_back(static_cast<int64_t>(idx));
+                    }
+                    mv.v = std::move(ctrl_ids);
                 } else if (arr[0].is_number() || arr[0].is_bool()) {
                     std::vector<int64_t> iv;
                     iv.reserve(arr.size());

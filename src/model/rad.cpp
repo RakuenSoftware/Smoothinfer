@@ -5,12 +5,15 @@
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <limits>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <unordered_map>
 #include <vector>
 
+#include "core/json.h"
 #include "core/log.h"
 #include "model/safetensors.h"
 #include "smoothinfer/quant.h"
@@ -648,6 +651,17 @@ StatusOr<std::unique_ptr<ModelArchive>> load_rad(const std::string& path) {
         cfg.use_gelu = true;
         if (cfg.hidden_size > 0) cfg.embedding_scale = std::sqrt(static_cast<float>(cfg.hidden_size));
     }
+    if (cfg.num_layers == 0) {
+        const std::filesystem::path cfg_p = std::filesystem::path(path).parent_path() / "config.json";
+        if (std::filesystem::exists(cfg_p)) {
+            std::ifstream cf(cfg_p);
+            std::ostringstream ss;
+            ss << cf.rdbuf();
+            if (auto j = parse_json(ss.str()); j && j->is_object()) {
+                parse_hf_config_json(*j, cfg);
+            }
+        }
+    }
     if (cfg.num_kv_heads == 0) cfg.num_kv_heads = cfg.num_heads;
     if (cfg.head_dim == 0 && cfg.num_heads > 0) cfg.head_dim = cfg.hidden_size / cfg.num_heads;
     if (cfg.moe_intermediate_size == 0) cfg.moe_intermediate_size = cfg.intermediate_size;
@@ -692,6 +706,14 @@ StatusOr<std::unique_ptr<ModelArchive>> load_rad(const std::string& path) {
             tok.scores.resize(vh.n_tokens);
             std::memcpy(tok.scores.data(), mm.data() + vh.tok_score_off, vh.n_tokens * sizeof(float));
         }
+        if (vh.n_tokens > 0 && vh.tok_type_off != 0u &&
+            range_ok(vh.tok_type_off, static_cast<uint64_t>(vh.n_tokens) * sizeof(int32_t))) {
+            for (uint32_t i = 0; i < vh.n_tokens; ++i) {
+                int32_t tt = 0;
+                std::memcpy(&tt, mm.data() + vh.tok_type_off + i * sizeof(int32_t), sizeof(int32_t));
+                if (tt == 3) tok.special_token_ids.push_back(static_cast<int32_t>(i));
+            }
+        }
         if (vh.n_merges > 0 && vh.merge_off != 0u) {
             if (!range_ok(vh.merge_off, static_cast<uint64_t>(vh.n_merges) * 2u * sizeof(uint32_t))) {
                 return Status::invalid_argument("Corrupt .rad vocab merges array");
@@ -717,6 +739,9 @@ StatusOr<std::unique_ptr<ModelArchive>> load_rad(const std::string& path) {
         }
         cfg.bos_token_id = tok.bos_id;
         cfg.eos_token_id = tok.eos_id;
+        if (vh.eot >= 0 && !cfg.is_eos_token(vh.eot)) {
+            cfg.eos_token_ids.push_back(vh.eot);
+        }
         if (cfg.vocab_size == 0) cfg.vocab_size = static_cast<uint32_t>(tok.vocab.size());
     }
 
@@ -786,17 +811,52 @@ StatusOr<std::unique_ptr<ModelArchive>> load_rad(const std::string& path) {
         const bool is_plain  = (std::strncmp(enc.scheme, "plain", kRadEncStr) == 0);
         const bool is_affine = (std::strncmp(enc.scheme, "affine", kRadEncStr) == 0);
 
-        // Fast Path A: Plain native Smoothinfer dtype -> ZERO-COPY mmap!
+        // Fast Path A: Plain native Smoothinfer dtype -> ZERO-COPY mmap (owned copy if unaligned)!
         DType native_dt = DType::F32;
         if (is_plain && ent.n_planes == 1 && try_rad_plain_to_native(enc.plane[0].dtype, native_dt)) {
+            const std::size_t nb = static_cast<std::size_t>(views[0].rows * views[0].row_bytes);
+            const std::size_t req_align = (native_dt == DType::F32 || native_dt == DType::I32) ? 4u
+                                        : (native_dt == DType::F16 || native_dt == DType::BF16) ? 2u : 1u;
             WeightTensor wt;
             wt.name = *name_or;
             wt.dtype = native_dt;
             wt.shape = std::move(shape);
-            wt.data = views[0].data;
-            wt.nbytes = static_cast<std::size_t>(views[0].rows * views[0].row_bytes);
+            if ((reinterpret_cast<std::uintptr_t>(views[0].data) & (req_align - 1u)) != 0u && nb > 0u) {
+                archive->owned_buffers.push_back(
+                    std::make_shared<std::vector<uint8_t>>(views[0].data, views[0].data + nb));
+                wt.data = archive->owned_buffers.back()->data();
+            } else {
+                wt.data = views[0].data;
+            }
+            wt.nbytes = nb;
             archive->tensors.emplace(wt.name, std::move(wt));
             ++n_plain;
+            continue;
+        }
+
+        // Fast Path B2: Affine MXFP8 (codes=F8E4M3 [1x1], scale=E8M0 [1x32], no transform) -> ZERO-LOSS native MXFP8!
+        if (is_affine && enc.n_planes == 2 && enc.transform[0] == '\0' &&
+            enc.plane[0].dtype == RAD_F8E4M3 && enc.plane[0].block[0] == 1 && enc.plane[0].block[1] == 1 &&
+            std::strncmp(enc.plane[1].role, "scale", kRadEncStr) == 0 &&
+            enc.plane[1].dtype == RAD_E8M0 && enc.plane[1].block[0] == 1 && enc.plane[1].block[1] == 32 &&
+            cols > 0 && (cols % 32) == 0) {
+            const std::size_t sc_cols = static_cast<std::size_t>(cols / 32);
+            const std::size_t row_bytes = static_cast<std::size_t>(cols) + sc_cols;
+            std::vector<uint8_t> mx8_buf(static_cast<std::size_t>(rows) * row_bytes);
+            for (int64_t r = 0; r < rows; ++r) {
+                uint8_t* drow = mx8_buf.data() + static_cast<std::size_t>(r) * row_bytes;
+                std::memcpy(drow, views[0].data + r * views[0].row_bytes, static_cast<std::size_t>(cols));
+                std::memcpy(drow + cols, views[1].data + r * views[1].row_bytes, sc_cols);
+            }
+            archive->owned_buffers.push_back(std::make_shared<std::vector<uint8_t>>(std::move(mx8_buf)));
+            WeightTensor wt;
+            wt.name = *name_or;
+            wt.dtype = DType::MXFP8;
+            wt.shape = std::move(shape);
+            wt.data = archive->owned_buffers.back()->data();
+            wt.nbytes = archive->owned_buffers.back()->size();
+            archive->tensors.emplace(wt.name, std::move(wt));
+            ++n_mxfp4;
             continue;
         }
 
@@ -872,7 +932,8 @@ StatusOr<std::unique_ptr<ModelArchive>> load_rad(const std::string& path) {
         (archive->find_tensor("model.layers.0.self_attn.q_proj.bias") != nullptr) ||
         (archive->find_tensor("blk.0.attn_q.bias") != nullptr);
     if (archive->find_tensor("lm_head.weight") == nullptr &&
-        archive->find_tensor("output.weight") == nullptr) {
+        archive->find_tensor("output.weight") == nullptr &&
+        archive->find_tensor("language_model.lm_head.weight") == nullptr) {
         cfg.tie_word_embeddings = true;
     }
     if (cfg.vocab_size == 0) {

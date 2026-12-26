@@ -1053,8 +1053,29 @@ StatusOr<std::unique_ptr<ModelArchive>> load_basalt(const std::string& path) {
     } else if (const SectionSlice* tc = find_sec("tokenizer/tokenizer_config.json"); tc && tc->bytes > 0) {
         auto j = parse_json(std::string_view(reinterpret_cast<const char*>(tc->data), tc->bytes));
         if (j && j->is_object()) {
-            if (const auto* cts = j->find("chat_template"); cts && cts->is_string()) {
-                archive->tokenizer.chat_template = cts->as_string();
+            if (const auto* cts = j->find("chat_template")) {
+                if (cts->is_string()) {
+                    archive->tokenizer.chat_template = cts->as_string();
+                } else if (cts->is_array()) {
+                    std::string first_tmpl;
+                    for (const auto& ent : cts->as_array()) {
+                        if (!ent.is_object()) continue;
+                        const auto* tv = ent.find("template");
+                        if (!tv || !tv->is_string()) continue;
+                        if (first_tmpl.empty()) first_tmpl = tv->as_string();
+                        const auto* nv = ent.find("name");
+                        if (nv && nv->is_string() && nv->as_string() == "default") {
+                            archive->tokenizer.chat_template = tv->as_string();
+                            break;
+                        }
+                    }
+                    if (archive->tokenizer.chat_template.empty() && !first_tmpl.empty()) {
+                        archive->tokenizer.chat_template = std::move(first_tmpl);
+                    }
+                }
+            }
+            if (const auto* ab = j->find("add_bos_token"); ab && ab->is_bool()) {
+                archive->tokenizer.add_bos = ab->as_bool();
             }
         }
     }
@@ -1070,7 +1091,8 @@ StatusOr<std::unique_ptr<ModelArchive>> load_basalt(const std::string& path) {
     cfg.has_qkv_bias = (archive->find_tensor("blk.0.attn_q.bias") != nullptr) ||
                        (archive->find_tensor("model.layers.0.self_attn.q_proj.bias") != nullptr);
     cfg.tie_word_embeddings = (archive->find_tensor("output.weight") == nullptr &&
-                               archive->find_tensor("lm_head.weight") == nullptr);
+                               archive->find_tensor("lm_head.weight") == nullptr &&
+                               archive->find_tensor("language_model.lm_head.weight") == nullptr);
     if (cfg.vocab_size == 0) {
         if (const auto* emb = archive->find_tensor("token_embd.weight"); emb && !emb->shape.empty()) {
             cfg.vocab_size = static_cast<uint32_t>(emb->shape[0]);
