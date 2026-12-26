@@ -5043,7 +5043,8 @@ __device__ __forceinline__ float moe_dot_row_ggml(const uint8_t* row_ptr,
             return subwarp32_sum(sum);
         }
     }
-    if constexpr ((T >= RAD_GG_Q4_0 && T <= RAD_GG_IQ4_XS) || T == RAD_GG_IQ3_XXS) {
+    if constexpr ((T >= RAD_GG_Q4_0 && T <= RAD_GG_IQ4_XS) ||
+                  (T >= RAD_GG_IQ2_XXS && T <= RAD_GG_IQ3_XXS)) {
         if (x_q8) {
             for (uint32_t u = lane; u < n_units; u += stride) {
                 sum += rad_ggml_dot32_q8_1<T>(row_ptr, static_cast<int>(u), x_q8[u]);
@@ -5151,7 +5152,8 @@ k_moe_gate_up_act_ggml(const float* __restrict__ X,
     const RadGgmlQ8_1* q8_m = XQ8 ? (XQ8 + static_cast<std::size_t>(m) * (H >> 5u)) : nullptr;
 
     float g = 0.0f, u = 0.0f;
-    if constexpr ((T >= RAD_GG_Q4_0 && T <= RAD_GG_IQ4_XS) || T == RAD_GG_IQ3_XXS) {
+    if constexpr ((T >= RAD_GG_Q4_0 && T <= RAD_GG_IQ4_XS) ||
+                  (T >= RAD_GG_IQ2_XXS && T <= RAD_GG_IQ3_XXS)) {
         if (q8_m) {
             const uint32_t n_units = H >> 5u;
             // Parity-group 8-unit IQ3_XXS blocks (lanes 0..15 even blks 4B-aligned, 16..31 odd blks) -> 0 divergence!
@@ -5290,8 +5292,8 @@ k_moe_gate_up_act_ggml_mixed(const float* __restrict__ X,
     const RadGgmlQ8_1* q8_m = XQ8 ? (XQ8 + static_cast<std::size_t>(m) * (H >> 5u)) : nullptr;
 
     float g = 0.0f, u = 0.0f;
-    if constexpr (((TG >= RAD_GG_Q4_0 && TG <= RAD_GG_IQ4_XS) || TG == RAD_GG_IQ3_XXS) &&
-                  ((TU >= RAD_GG_Q4_0 && TU <= RAD_GG_IQ4_XS) || TU == RAD_GG_IQ3_XXS)) {
+    if constexpr (((TG >= RAD_GG_Q4_0 && TG <= RAD_GG_IQ4_XS) || (TG >= RAD_GG_IQ2_XXS && TG <= RAD_GG_IQ3_XXS)) &&
+                  ((TU >= RAD_GG_Q4_0 && TU <= RAD_GG_IQ4_XS) || (TU >= RAD_GG_IQ2_XXS && TU <= RAD_GG_IQ3_XXS))) {
         if (q8_m) {
             const uint32_t n_units = H >> 5u;
             const uint32_t u_init = (TG == RAD_GG_IQ3_XXS || TU == RAD_GG_IQ3_XXS)
@@ -8219,11 +8221,19 @@ __device__ __forceinline__ float moe_w32_dot_q8_1(const RadGgmlW32Q8& w, const R
 template <int T>
 __device__ __forceinline__ float moe_w32_dot_q8_1_fast(const RadGgmlW32Q8& w, const RadGgmlQ8_1& x) {
     if constexpr (T == RAD_GG_Q8_0 || T == RAD_GG_Q5_0 || T == RAD_GG_IQ4_NL ||
-                  T == RAD_GG_IQ4_XS || T == RAD_GG_IQ3_XXS) {
+                  T == RAD_GG_IQ4_XS || T == RAD_GG_IQ2_XXS || T == RAD_GG_IQ3_XXS) {
         int32_t dp = 0;
         #pragma unroll
         for (int g = 0; g < 8; ++g) dp = rad_ggml_sdot4(w.q[g], x.q[g], dp);
         return (w.d0 * x.d) * static_cast<float>(dp);
+    } else if constexpr (T == RAD_GG_IQ2_XS || T == RAD_GG_IQ2_S ||
+                         T == RAD_GG_Q6_K || T == RAD_GG_Q3_K) {
+        int32_t dp0 = 0, dp1 = 0;
+        #pragma unroll
+        for (int g = 0; g < 4; ++g) dp0 = rad_ggml_sdot4(w.q[g], x.q[g], dp0);
+        #pragma unroll
+        for (int g = 4; g < 8; ++g) dp1 = rad_ggml_sdot4(w.q[g], x.q[g], dp1);
+        return x.d * (w.d0 * static_cast<float>(dp0) + w.d1 * static_cast<float>(dp1));
     } else {
         return moe_w32_dot_q8_1(w, x);
     }
@@ -9843,7 +9853,8 @@ k_moe_grouped_down_mxfp4_split_rdna3(const uint16_t* __restrict__ ActHalf,
 inline bool moe_dtype_supports_grouped(DType dt) noexcept {
     if (dt == DType::MXFP4 || dt == DType::NVFP4) return true;
     const int rad_ty = dtype_to_rad_ggml(dt);
-    return (rad_ty >= RAD_GG_Q4_0 && rad_ty <= RAD_GG_IQ4_XS) || (rad_ty == RAD_GG_IQ3_XXS);
+    return (rad_ty >= RAD_GG_Q4_0 && rad_ty <= RAD_GG_IQ4_XS) ||
+           (rad_ty >= RAD_GG_IQ2_XXS && rad_ty <= RAD_GG_IQ3_XXS);
 }
 
 template <typename StreamT>
@@ -9880,6 +9891,9 @@ inline bool launch_moe_grouped_single_proj(DType dt, StreamT stream,
         SI_MOE_GSP_CASE(RAD_GG_Q5_K)
         SI_MOE_GSP_CASE(RAD_GG_Q6_K)
         SI_MOE_GSP_CASE(RAD_GG_IQ4_XS)
+        SI_MOE_GSP_CASE(RAD_GG_IQ2_XXS)
+        SI_MOE_GSP_CASE(RAD_GG_IQ2_XS)
+        SI_MOE_GSP_CASE(RAD_GG_IQ2_S)
         SI_MOE_GSP_CASE(RAD_GG_IQ3_XXS)
         default: return false;
     }
@@ -9919,6 +9933,9 @@ inline bool launch_moe_grouped_gate_up_act(DType dt, StreamT stream,
         SI_MOE_GGU_CASE(RAD_GG_Q5_K)
         SI_MOE_GGU_CASE(RAD_GG_Q6_K)
         SI_MOE_GGU_CASE(RAD_GG_IQ4_XS)
+        SI_MOE_GGU_CASE(RAD_GG_IQ2_XXS)
+        SI_MOE_GGU_CASE(RAD_GG_IQ2_XS)
+        SI_MOE_GGU_CASE(RAD_GG_IQ2_S)
         SI_MOE_GGU_CASE(RAD_GG_IQ3_XXS)
         default: return false;
     }
@@ -9977,6 +9994,9 @@ inline bool launch_moe_grouped_down_scatter(DType dt, StreamT stream,
         SI_MOE_GDN_CASE(RAD_GG_Q5_K)
         SI_MOE_GDN_CASE(RAD_GG_Q6_K)
         SI_MOE_GDN_CASE(RAD_GG_IQ4_XS)
+        SI_MOE_GDN_CASE(RAD_GG_IQ2_XXS)
+        SI_MOE_GDN_CASE(RAD_GG_IQ2_XS)
+        SI_MOE_GDN_CASE(RAD_GG_IQ2_S)
         SI_MOE_GDN_CASE(RAD_GG_IQ3_XXS)
         default: return false;
     }
@@ -12273,13 +12293,83 @@ k_draft_head_2bit_build_q8_0(const uint8_t* __restrict__ W_q8_0,
 }
 
 // Stage 1: Grid = 128 blocks, block = 256 threads. 4-bit LUT over pairs of 2-bit weights (1024 pairs x 16 = 64KB -> use 2-pass 1024x2 = 32KB!).
+template <int T>
+__global__ void __launch_bounds__(64)
+k_draft_head_2bit_build_ggml(const uint8_t* __restrict__ W_ggml,
+                             uint32_t* __restrict__ Codes,
+                             __half* __restrict__ Scales,
+                             uint32_t V, uint32_t K, std::size_t row_bytes) {
+#if defined(__CUDACC__) || defined(__HIPCC__)
+    const uint32_t v = blockIdx.x;
+    if (v >= V) return;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t n_u = K >> 5u;
+    if (tid >= n_u) return;
+    const uint8_t* row = W_ggml + static_cast<std::size_t>(v) * row_bytes;
+    float vals[32];
+    rad_ggml_decode32<T>(row, static_cast<int>(tid), vals);
+    float amax = 0.0f;
+    #pragma unroll
+    for (uint32_t j = 0u; j < 32u; ++j) {
+        amax = fmaxf(amax, fabsf(vals[j]));
+    }
+    amax = fmaxf(amax, subwarp32_xor(amax, 1));
+    const float step = amax * (1.0f / 3.0f);
+    const float inv_step = (step > 0.0f) ? (1.0f / step) : 0.0f;
+    if ((tid & 1u) == 0u) {
+        Scales[static_cast<std::size_t>(tid >> 1u) * V + v] = __float2half(step);
+    }
+    uint32_t c0 = 0u, c1 = 0u;
+    #pragma unroll
+    for (uint32_t j = 0u; j < 16u; ++j) {
+        const float s0 = vals[j] * inv_step;
+        const uint32_t q0 = (s0 < -2.0f) ? 0u : ((s0 < 0.0f) ? 1u : ((s0 < 2.0f) ? 2u : 3u));
+        c0 |= (q0 << (j * 2u));
+        const float s1 = vals[16u + j] * inv_step;
+        const uint32_t q1 = (s1 < -2.0f) ? 0u : ((s1 < 0.0f) ? 1u : ((s1 < 2.0f) ? 2u : 3u));
+        c1 |= (q1 << (j * 2u));
+    }
+    Codes[static_cast<std::size_t>(tid * 2u + 0u) * V + v] = c0;
+    Codes[static_cast<std::size_t>(tid * 2u + 1u) * V + v] = c1;
+#else
+    (void)W_ggml; (void)Codes; (void)Scales; (void)V; (void)K; (void)row_bytes;
+#endif
+}
+
+template <int T>
+__global__ void __launch_bounds__(128)
+k_draft_head_rerank_ggml(const RadGgmlQ8_1* __restrict__ X_q8,
+                         const uint8_t* __restrict__ W_ggml,
+                         const int32_t* __restrict__ CandIdx,
+                         float* __restrict__ CandVal,
+                         uint32_t n_cand, uint32_t K, std::size_t row_bytes) {
+#if defined(__CUDACC__) || defined(__HIPCC__)
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t warp = tid >> 5u;
+    const uint32_t lane = tid & 31u;
+    const uint32_t ci   = blockIdx.x * 4u + warp;
+    if (ci >= n_cand) return;
+    const uint32_t v    = static_cast<uint32_t>(CandIdx[ci]);
+    const uint32_t n_u  = K >> 5u;
+    const uint8_t* w_row = W_ggml + static_cast<std::size_t>(v) * row_bytes;
+    float acc = 0.0f;
+    for (uint32_t u = lane; u < n_u; u += 32u) {
+        acc += rad_ggml_dot32_q8_1<T>(w_row, static_cast<int>(u), X_q8[u]);
+    }
+    acc = subwarp32_sum(acc);
+    if (lane == 0u) CandVal[ci] = acc;
+#else
+    (void)X_q8; (void)W_ggml; (void)CandIdx; (void)CandVal; (void)n_cand; (void)K; (void)row_bytes;
+#endif
+}
+
 __global__ void __launch_bounds__(256)
 k_draft_head_2bit_screen_k2048(const float* __restrict__ X,
                                const uint32_t* __restrict__ Codes,
                                const __half* __restrict__ Scales,
                                int32_t* __restrict__ CandIdx,
                                uint32_t V) {
-#if defined(__CUDACC__)
+#if defined(__CUDACC__) || defined(__HIPCC__)
     // 2-elem groups: 1024 groups x 16 patterns (2x 2-bit codes = 4 bits!) x 2B (__half) = 32 KB smem!
     __shared__ __half s_lut[1024][16];
     const uint32_t tid = threadIdx.x;
