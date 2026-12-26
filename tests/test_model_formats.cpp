@@ -5147,6 +5147,41 @@ int main() {
             SI_CHECK(picked == 9);
         }
 
+        // 24d2. Gemma 4 SentencePiece-space BPE regression: multilingual 'Ġ' in vocab must NOT clobber spm_space_bpe!
+        {
+            si::TokenizerSpec spm_spec{};
+            spm_spec.model_type = "bpe";
+            spm_spec.vocab = {
+                "<pad>", "<eos>", "<bos>", "<unk>",
+                "\xc4\xa0",                // 4: Latin letter Ġ present in Gemma 4 262K vocab
+                "\xe2\x96\x81",            // 5: SentencePiece metaspace ▁
+                "T", "h", "e", "t",           // 6..9
+                "Th", "The",                  // 10..11
+                "\xe2\x96\x81" "t",        // 12
+                "\xe2\x96\x81" "th",       // 13
+                "\xe2\x96\x81" "the",      // 14
+                "<|channel>", "<channel|>"    // 15..16
+            };
+            spm_spec.merges = {
+                "T h", "Th e",
+                "\xe2\x96\x81 t", "\xe2\x96\x81" "t h", "\xe2\x96\x81" "th e"
+            };
+            spm_spec.bos_id = 2;
+            spm_spec.eos_id = 1;
+            // Case 1: explicit spm_space_bpe=true (GGUF tokenizer.ggml.model=gemma4)
+            spm_spec.spm_space_bpe = true;
+            si::Tokenizer t_explicit(spm_spec);
+            auto ids1 = t_explicit.encode("<|channel>The the<channel|>", false);
+            SI_CHECK(ids1.size() == 4 && ids1[0] == 15 && ids1[1] == 11 && ids1[2] == 14 && ids1[3] == 16);
+            SI_CHECK(t_explicit.decode_token(14) == " the");
+            // Case 2: auto-detect (Safetensors tokenizer.json without explicit flag)
+            spm_spec.spm_space_bpe = false;
+            si::Tokenizer t_auto(spm_spec);
+            auto ids2 = t_auto.encode("The the", false);
+            SI_CHECK(ids2.size() == 2 && ids2[0] == 11 && ids2[1] == 14);
+            SI_CHECK(t_auto.decode(ids2) == "The the");
+        }
+
         // 24e. Chat template presets (deepseek2, phi3, cohere, granite)
         {
             const std::vector<si::ChatMessage> msgs = {{"user", "hi"}};

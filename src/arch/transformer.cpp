@@ -688,10 +688,20 @@ StatusOr<std::unique_ptr<TransformerModel>> TransformerModel::load(
     const WeightTensor* emb_wt = find_any(archive, {"token_embd.weight", "model.embed_tokens.weight", "model.language_model.embed_tokens.weight"});
     if (!emb_wt) return Status::not_found("Missing token embedding weight tensor");
 
-    // Helper to release OS page cache for large GPU-uploaded mmap regions so cold host experts keep RAM cache!
-    auto advise_dontneed = [](const void* ptr, std::size_t nbytes) {
+    // Helper to release OS page cache for large GPU-uploaded FILE-BACKED mmap regions so cold host experts keep RAM cache!
+    // CRITICAL: Never call MADV_DONTNEED on anonymous heap allocations (archive.owned_storage), which zeroes them on Linux!
+    auto advise_dontneed = [&archive](const void* ptr, std::size_t nbytes) {
 #if defined(__linux__)
         if (!ptr || nbytes < (4ULL * 1024ULL * 1024ULL)) return;
+        const auto* uptr = static_cast<const uint8_t*>(ptr);
+        bool is_file_mmap = false;
+        for (const auto& mm : archive.mapped_files) {
+            if (mm.data() && uptr >= mm.data() && (uptr + nbytes) <= (mm.data() + mm.size())) {
+                is_file_mmap = true;
+                break;
+            }
+        }
+        if (!is_file_mmap) return;
         const std::size_t pg = static_cast<std::size_t>(::sysconf(_SC_PAGESIZE));
         const uintptr_t start = (reinterpret_cast<uintptr_t>(ptr) + pg - 1u) & ~(pg - 1u);
         const uintptr_t end = (reinterpret_cast<uintptr_t>(ptr) + nbytes) & ~(pg - 1u);
@@ -699,7 +709,7 @@ StatusOr<std::unique_ptr<TransformerModel>> TransformerModel::load(
             (void)::madvise(reinterpret_cast<void*>(start), end - start, MADV_DONTNEED);
         }
 #else
-        (void)ptr; (void)nbytes;
+        (void)archive; (void)ptr; (void)nbytes;
 #endif
     };
     (void)advise_dontneed;

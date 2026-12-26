@@ -1,3 +1,4 @@
+#include <cstdlib>
 #include "runtime/kld.h"
 
 #include <algorithm>
@@ -73,12 +74,19 @@ KldSummary compute_kld_summary(const std::vector<std::vector<float>>& ref_logits
         }
         kl_vals.push_back(std::max(0.0, kl));
 
+        static const bool kld_dbg = []() { const char* v = std::getenv("SI_KLD_DEBUG"); return v && v[0] == '1'; }();
         if (i < target_tokens.size()) {
             const int32_t tgt = target_tokens[i];
             if (tgt >= 0 && static_cast<std::size_t>(tgt) < lp_ref.size()) {
-                nll_ref -= lp_ref[static_cast<std::size_t>(tgt)];
-                nll_cand -= lp_cand[static_cast<std::size_t>(tgt)];
+                const double nr = -lp_ref[static_cast<std::size_t>(tgt)];
+                const double nc = -lp_cand[static_cast<std::size_t>(tgt)];
+                nll_ref += nr;
+                nll_cand += nc;
                 ++nll_cnt;
+                if (kld_dbg) {
+                    std::fprintf(stderr, "  pos=%2zu tgt=%6d top1=(%6u,%6u) kl=%.5f nll=(%.3f,%.3f)\n",
+                                 i, tgt, arg_ref, arg_cand, kl, nr, nc);
+                }
             }
         }
     }

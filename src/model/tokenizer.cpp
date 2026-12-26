@@ -144,11 +144,15 @@ Tokenizer::Tokenizer(const TokenizerSpec& spec)
         merge_rank_.emplace(spec.merges[i], static_cast<uint32_t>(i));
     }
     // Auto-detect GPT-2 byte-level BPE ("Ġ") or SentencePiece-space BPE ("▁", e.g. Gemma 4).
-    if (!byte_level_bpe_ && model_type_ == "bpe") {
-        if (piece_to_id_.count(std::string(kGpt2Space)) > 0) {
+    // Never override an explicit spm_space_bpe_ (multilingual SPM vocabs like Gemma 4 include 'Ġ' as a Latin letter!).
+    if (!byte_level_bpe_ && !spm_space_bpe_ && model_type_ == "bpe") {
+        if (piece_to_id_.count(std::string(kGpt2Space) + "the") > 0) {
             byte_level_bpe_ = true;
-        } else if (!spm_space_bpe_ && piece_to_id_.count(std::string(kSpmSpace)) > 0) {
+        } else if (piece_to_id_.count(std::string(kSpmSpace) + "the") > 0 ||
+                   piece_to_id_.count(std::string(kSpmSpace)) > 0) {
             spm_space_bpe_ = true;
+        } else if (piece_to_id_.count(std::string(kGpt2Space)) > 0) {
+            byte_level_bpe_ = true;
         }
     }
     // Collect control/chat special tokens (longest first) so chat templates split cleanly before BPE.
@@ -159,6 +163,7 @@ Tokenizer::Tokenizer(const TokenizerSpec& spec)
             return p == "<s>" || p == "</s>" || p == "<bos>" || p == "<eos>" ||
                    p == "<think>" || p == "</think>" || p == "<start_of_turn>" || p == "<end_of_turn>" ||
                    p == "<|turn>" || p == "<turn|>" || p == "<|thought>" || p == "<thought|>" ||
+                   p == "<|channel>" || p == "<channel|>" ||
                    p == "<|tool_call>" || p == "<tool_call|>" || p == "<|tool_response>" || p == "<tool_response|>";
         }
         if (p.front() == '[' && p.back() == ']') {
@@ -207,7 +212,7 @@ std::vector<int32_t> Tokenizer::encode_bpe(std::string_view text) const {
     // or UTF-8 codepoints for explicit-merges / GPT-2 byte-level BPE.
     const bool use_rank_bpe = merge_rank_.empty();
     std::vector<std::string> symbols;
-    if (use_rank_bpe && !byte_level_bpe_) {
+    if (use_rank_bpe && !byte_level_bpe_ && !spm_space_bpe_) {
         symbols.reserve(norm.size());
         for (char c : norm) symbols.emplace_back(1, c);
     } else {

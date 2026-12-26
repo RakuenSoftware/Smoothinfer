@@ -2363,9 +2363,38 @@ void parse_hf_tokenizer_json(const JsonValue& root, TokenizerSpec& tok) {
         }
         return false;
     };
+    auto has_spm_space = [](const auto& self, const JsonValue* node) -> bool {
+        if (!node || !node->is_object()) return false;
+        if (const auto* t = node->find("type"); t && t->is_string()) {
+            const std::string& ts = t->as_string();
+            if (ts == "Metaspace") return true;
+            if (ts == "Replace") {
+                if (const auto* c = node->find("content"); c && c->is_string() && c->as_string() == "\xe2\x96\x81") {
+                    return true;
+                }
+                if (const auto* pat = node->find("pattern"); pat && pat->is_object()) {
+                    if (const auto* ps = pat->find("String"); ps && ps->is_string() && ps->as_string() == "\xe2\x96\x81") {
+                        return true;
+                    }
+                }
+            }
+        }
+        for (const char* key : {"pretokenizers", "decoders", "normalizers"}) {
+            if (const auto* arr = node->find(key); arr && arr->is_array()) {
+                for (const auto& sub : arr->as_array()) {
+                    if (self(self, &sub)) return true;
+                }
+            }
+        }
+        return false;
+    };
     if (has_byte_level(has_byte_level, root.find("decoder")) ||
         has_byte_level(has_byte_level, root.find("pre_tokenizer"))) {
         tok.byte_level_bpe = true;
+    } else if (has_spm_space(has_spm_space, root.find("normalizer")) ||
+               has_spm_space(has_spm_space, root.find("decoder")) ||
+               has_spm_space(has_spm_space, root.find("pre_tokenizer"))) {
+        tok.spm_space_bpe = true;
     }
     if (const auto* merges = model->find("merges"); merges && merges->is_array()) {
         tok.merges.reserve(merges->as_array().size());
