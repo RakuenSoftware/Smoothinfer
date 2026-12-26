@@ -3826,7 +3826,8 @@ public:
                 need_b = static_cast<std::size_t>(p.M) * p.K * sizeof(uint16_t);
                 preq_kind = 2u;
             } else if ((p.K & 31u) == 0u) {
-                const bool is_q8 = (rty >= RAD_GG_Q4_0 && rty <= RAD_GG_IQ4_XS) || (rty == RAD_GG_IQ3_XXS);
+                const bool is_q8 = (rty >= RAD_GG_Q4_0 && rty <= RAD_GG_IQ4_XS) ||
+                                   (rty >= RAD_GG_IQ2_XXS && rty <= RAD_GG_IQ3_XXS);
                 const bool wmma_skip = (mma_kind_ == si::gpu::GpuMmaKind::Rdna3Wmma &&
                                         ((rty == RAD_GG_Q4_K && p.M == 1u && (p.K & 255u) == 0u) ||
                                          (p.M >= 8u &&
@@ -5028,7 +5029,8 @@ public:
         const bool rdna3_mxfp4_f16 = (mma_kind_ == si::gpu::GpuMmaKind::Rdna3Wmma);
         auto uses_q8_1 = [rdna3_mxfp4_f16](DType dt, int rad_ty) {
             return (dt == DType::MXFP4 && !rdna3_mxfp4_f16) ||
-                   (rad_ty >= RAD_GG_Q4_0 && rad_ty <= RAD_GG_IQ4_XS) || (rad_ty == RAD_GG_IQ3_XXS);
+                   (rad_ty >= RAD_GG_Q4_0 && rad_ty <= RAD_GG_IQ4_XS) ||
+                   (rad_ty >= RAD_GG_IQ2_XXS && rad_ty <= RAD_GG_IQ3_XXS);
         };
         const int g_rad = si::gpu::dtype_to_rad_ggml(p.gate_dtype);
         const int u_rad = si::gpu::dtype_to_rad_ggml(p.up_dtype);
@@ -5059,8 +5061,11 @@ public:
         const bool is_nvfp4_gated = (!p.non_gated && p.gate_dtype == DType::NVFP4 &&
                                      p.up_dtype == DType::NVFP4 && p.down_dtype == DType::NVFP4 &&
                                      (p.H & 63u) == 0u && (p.FF & 63u) == 0u);
+        const bool is_h2048_iq2_same = (!p.non_gated && p.H == 2048u && p.gate_dtype == p.up_dtype &&
+                                        g_rad >= RAD_GG_IQ2_XXS && g_rad <= RAD_GG_IQ2_S);
         const bool can_grouped =
-            ((p.M >= 4u) || ((p.M >= 2u || p.skip_neg_slots || p.split_mxfp4) && p.non_gated && p.up_dtype == DType::MXFP4 && rdna3_mxfp4_f16)) &&
+            ((p.M >= 4u) || (p.M >= 2u && is_h2048_iq2_same) ||
+             ((p.M >= 2u || p.skip_neg_slots || p.split_mxfp4) && p.non_gated && p.up_dtype == DType::MXFP4 && rdna3_mxfp4_f16)) &&
             (p.num_experts <= 512u) &&
             ((p.H & 31u) == 0u) && ((p.FF & 31u) == 0u) &&
             (x_q8_ptr != nullptr || (p.non_gated && p.up_dtype == DType::MXFP4 && rdna3_mxfp4_f16) || is_nvfp4_gated) &&
@@ -5374,6 +5379,44 @@ public:
                             static_cast<const uint8_t*>(up_exps.native_handle()),
                             act_ptr, p.FF, p.top_k, g_rb, g_eb, u_rb, u_eb, p.gelu ? 1u : 0u, act_exp_ptr);
                 }
+            } else if (is_h2048_iq2_same) {
+                const std::size_t g_rb = dtype_nbytes(p.gate_dtype, 2048u);
+                const std::size_t g_eb = static_cast<std::size_t>(p.FF) * g_rb;
+                auto launch_h2048_iq2 = [&]<int T>() -> Status {
+                    if (p.M <= 8u && want_act_q8 && (p.FF & 31u) == 0u) {
+                        Status s_q8 = ensure_act_q8();
+                        if (!s_q8) return s_q8;
+                        dim3 grd(p.FF >> 5u, gy_exps, 1u);
+                        si::gpu::k_moe_grouped_gate_up_h2048_msmall_q8out<T, T>
+                            <<<grd, 1024u, 0, stream_->handle()>>>(
+                                x_q8_ptr, exp_off_ptr, sp_ptr,
+                                static_cast<const uint8_t*>(gate_exps.native_handle()),
+                                static_cast<const uint8_t*>(up_exps.native_handle()),
+                                act_q8_ptr, p.FF, p.top_k, g_rb, g_eb, g_rb, g_eb, p.gelu ? 1u : 0u, act_exp_ptr);
+                        act_q8_ready = true;
+                    } else if (p.M <= 8u) {
+                        dim3 grd((p.FF + 3u) / 4u, gy_exps, 1u);
+                        si::gpu::k_moe_grouped_gate_up_h2048_msmall<T, T>
+                            <<<grd, 128u, 0, stream_->handle()>>>(
+                                x_q8_ptr, exp_off_ptr, sp_ptr,
+                                static_cast<const uint8_t*>(gate_exps.native_handle()),
+                                static_cast<const uint8_t*>(up_exps.native_handle()),
+                                act_ptr, p.FF, p.top_k, g_rb, g_eb, g_rb, g_eb, p.gelu ? 1u : 0u, act_exp_ptr);
+                    } else {
+                        dim3 grd((p.FF + 7u) / 8u, gy_exps, 1u);
+                        si::gpu::k_moe_grouped_gate_up_mixed_h2048<T, T>
+                            <<<grd, 256u, 0, stream_->handle()>>>(
+                                x_q8_ptr, exp_off_ptr, sp_ptr,
+                                static_cast<const uint8_t*>(gate_exps.native_handle()),
+                                static_cast<const uint8_t*>(up_exps.native_handle()),
+                                act_ptr, p.FF, p.top_k, g_rb, g_eb, g_rb, g_eb, p.gelu ? 1u : 0u, act_exp_ptr);
+                    }
+                    return Status::ok();
+                };
+                if (g_rad == RAD_GG_IQ2_XS)       st = launch_h2048_iq2.template operator()<RAD_GG_IQ2_XS>();
+                else if (g_rad == RAD_GG_IQ2_S)   st = launch_h2048_iq2.template operator()<RAD_GG_IQ2_S>();
+                else                              st = launch_h2048_iq2.template operator()<RAD_GG_IQ2_XXS>();
+                if (!st) return st;
             } else if (is_nvfp4_gated) {
                 const std::size_t rb = dtype_nbytes(DType::NVFP4, p.H);
                 const std::size_t eb = static_cast<std::size_t>(p.FF) * rb;
@@ -5900,6 +5943,10 @@ public:
             auto qb = allocate(64u * 1024u, MemDomain::DeviceLocal);
             if (qb) moe_x_f16_ = std::move(*qb);
         }
+        if (!hc_q8_act_ || hc_q8_act_->size_bytes() < 64u * 1024u) {
+            auto qb = allocate(64u * 1024u, MemDomain::DeviceLocal);
+            if (qb) hc_q8_act_ = std::move(*qb);
+        }
         const uint32_t pslot = pos_slot_++ & (kH2DRingSlots - 1u);
         h_pos_pinned_[pslot] = pos_offset;
         hipError_t e = hipMemcpyAsync(d_pos_, &h_pos_pinned_[pslot], sizeof(uint32_t),
@@ -5973,14 +6020,127 @@ public:
         }
     }
 
-    StatusOr<int32_t> op_argmax(Stream&, const Buffer& x, uint32_t count) override {
+    void trim_prefill_scratch() noexcept override {
+        if (stream_) (void)stream_->synchronize();
+        for (auto& s : preq_) {
+            if (s.buf && s.buf->size_bytes() > 1024u * 1024u) {
+                s.buf.reset();
+                s.kind = 0u;
+            }
+        }
+        if (bf16_act_ && bf16_act_->size_bytes() > 1024u * 1024u) bf16_act_.reset();
+        if (moe_x_f16_ && moe_x_f16_->size_bytes() > 1024u * 1024u) moe_x_f16_.reset();
+        if (moe_act_ && moe_act_->size_bytes() > 2u * 1024u * 1024u) moe_act_.reset();
+        if (moe_q8_act_ && moe_q8_act_->size_bytes() > 1024u * 1024u) moe_q8_act_.reset();
+        if (gdn_conv_out_ && gdn_conv_out_->size_bytes() > 1024u * 1024u) gdn_conv_out_.reset();
+        if (moe_gate_tmp_ && moe_gate_tmp_->size_bytes() > 2u * 1024u * 1024u) moe_gate_tmp_.reset();
+    }
+
+    Status op_build_draft_head_1bit(Stream&, const Buffer& lm_head_w, DType w_dtype,
+                                    uint32_t vocab, uint32_t K,
+                                    Buffer& out_signs, Buffer& out_scales) override {
+        if (K != 2048u || vocab == 0u) {
+            return Status::unimplemented("hip 2-bit draft head requires K=2048");
+        }
+        const int rty = si::gpu::dtype_to_rad_ggml(w_dtype);
+        if (rty != RAD_GG_Q8_0 && rty != RAD_GG_Q6_K && rty != RAD_GG_Q5_K &&
+            rty != RAD_GG_Q4_K && rty != RAD_GG_Q4_0) {
+            return Status::unimplemented("hip 2-bit draft head unsupported dtype");
+        }
+        (void)hipSetDevice(dev_id_);
+        const std::size_t rb = dtype_nbytes(w_dtype, K);
+        auto launch = [&]<int T>() {
+            si::gpu::k_draft_head_2bit_build_ggml<T><<<dim3(vocab), dim3(64u), 0, stream_->handle()>>>(
+                static_cast<const uint8_t*>(lm_head_w.native_handle()),
+                static_cast<uint32_t*>(out_signs.native_handle()),
+                static_cast<__half*>(out_scales.native_handle()),
+                vocab, K, rb);
+        };
+        if (rty == RAD_GG_Q8_0)      launch.template operator()<RAD_GG_Q8_0>();
+        else if (rty == RAD_GG_Q6_K) launch.template operator()<RAD_GG_Q6_K>();
+        else if (rty == RAD_GG_Q5_K) launch.template operator()<RAD_GG_Q5_K>();
+        else if (rty == RAD_GG_Q4_K) launch.template operator()<RAD_GG_Q4_K>();
+        else                         launch.template operator()<RAD_GG_Q4_0>();
+        return check_launch();
+    }
+
+    Status op_draft_head_1bit_argmax_launch(Stream&, const Buffer& x,
+                                            const Buffer& signs, const Buffer& scales,
+                                            const Buffer& lm_head_w, DType w_dtype,
+                                            uint32_t vocab, uint32_t K) override {
+        if (K != 2048u || vocab == 0u ||
+            !d_argmax_val_ || !d_argmax_idx_ || !d_argmax_out_ || !h_argmax_pinned_) {
+            return Status::unimplemented("hip 2-bit draft head argmax unavailable");
+        }
+        const int rty = si::gpu::dtype_to_rad_ggml(w_dtype);
+        if (rty != RAD_GG_Q8_0 && rty != RAD_GG_Q6_K && rty != RAD_GG_Q5_K &&
+            rty != RAD_GG_Q4_K && rty != RAD_GG_Q4_0) {
+            return Status::unimplemented("hip 2-bit draft head argmax unsupported dtype");
+        }
+        (void)hipSetDevice(dev_id_);
+        constexpr uint32_t kCands = 128u;
+        hipLaunchKernelGGL(si::gpu::k_draft_head_2bit_screen_k2048, dim3(kCands), dim3(256u), 0, stream_->handle(),
+                           static_cast<const float*>(x.native_handle()),
+                           static_cast<const uint32_t*>(signs.native_handle()),
+                           static_cast<const __half*>(scales.native_handle()),
+                           d_argmax_idx_, vocab);
+        Status st = check_launch();
+        if (!st) return st;
+
+        const uint32_t slabs = K >> 5u;
+        const std::size_t q8_b = static_cast<std::size_t>(slabs) * sizeof(RadGgmlQ8_1);
+        if (!hc_q8_act_ || hc_q8_act_->size_bytes() < q8_b) {
+            auto b = allocate(std::max<std::size_t>(q8_b, 64u * 1024u), MemDomain::DeviceLocal);
+            if (!b) return b.status();
+            hc_q8_act_ = std::move(*b);
+        }
+        auto* x_q8 = static_cast<RadGgmlQ8_1*>(hc_q8_act_->native_handle());
+        hipLaunchKernelGGL(si::gpu::k_quantize_q8_1, dim3((slabs + 3u) / 4u), dim3(128u), 0, stream_->handle(),
+                           static_cast<const float*>(x.native_handle()), x_q8, slabs);
+        const std::size_t rb = dtype_nbytes(w_dtype, K);
+        auto launch_rr = [&]<int T>() {
+            si::gpu::k_draft_head_rerank_ggml<T><<<dim3(kCands / 4u), dim3(128u), 0, stream_->handle()>>>(
+                x_q8, static_cast<const uint8_t*>(lm_head_w.native_handle()),
+                d_argmax_idx_, d_argmax_val_, kCands, K, rb);
+        };
+        if (rty == RAD_GG_Q8_0)      launch_rr.template operator()<RAD_GG_Q8_0>();
+        else if (rty == RAD_GG_Q6_K) launch_rr.template operator()<RAD_GG_Q6_K>();
+        else if (rty == RAD_GG_Q5_K) launch_rr.template operator()<RAD_GG_Q5_K>();
+        else if (rty == RAD_GG_Q4_K) launch_rr.template operator()<RAD_GG_Q4_K>();
+        else                         launch_rr.template operator()<RAD_GG_Q4_0>();
+        st = check_launch();
+        if (!st) return st;
+
+        hipLaunchKernelGGL(k_argmax_stage2, dim3(1u), dim3(128u), 0, stream_->handle(),
+                           d_argmax_val_, d_argmax_idx_, d_argmax_out_, kCands);
+        return check_launch();
+    }
+
+    StatusOr<int32_t> op_draft_head_1bit_argmax(Stream& s, const Buffer& x,
+                                                const Buffer& signs, const Buffer& scales,
+                                                const Buffer& lm_head_w, DType w_dtype,
+                                                uint32_t vocab, uint32_t K) override {
+        Status st = op_draft_head_1bit_argmax_launch(s, x, signs, scales, lm_head_w, w_dtype, vocab, K);
+        if (!st) return st;
+        int32_t tok = 0;
+        st = read_argmax_results(s, &tok, 1u);
+        if (!st) return st;
+        return tok;
+    }
+
+    StatusOr<int32_t> op_argmax(Stream& s, const Buffer& x, uint32_t count) override {
+        return op_argmax_offset(s, x, 0u, count);
+    }
+
+    StatusOr<int32_t> op_argmax_offset(Stream&, const Buffer& x,
+                                       std::size_t elem_offset, uint32_t count) override {
         if (count == 0 || !d_argmax_val_ || !d_argmax_idx_ || !d_argmax_out_ || !h_argmax_pinned_) {
             return Status::unimplemented("hip op_argmax unavailable");
         }
         (void)hipSetDevice(dev_id_);
         const uint32_t blocks = std::min<uint32_t>(128u, (count + 255u) / 256u);
         hipLaunchKernelGGL(k_argmax_stage1, dim3(blocks), dim3(256u), 0, stream_->handle(),
-                           static_cast<const float*>(x.native_handle()), d_argmax_val_, d_argmax_idx_, count);
+                           static_cast<const float*>(x.native_handle()) + elem_offset, d_argmax_val_, d_argmax_idx_, count);
         Status st = check_launch();
         if (!st) return st;
         hipLaunchKernelGGL(k_argmax_stage2, dim3(1u), dim3(128u), 0, stream_->handle(),
@@ -6009,6 +6169,35 @@ public:
         hipLaunchKernelGGL(k_argmax_batch_stage2, dim3(1u, rows), dim3(128u), 0, stream_->handle(),
                            d_argmax_val_, d_argmax_idx_, d_argmax_out_, d_argmax_out_val_, blocks);
         return check_launch();
+    }
+
+    Status read_argmax_results(Stream&, int32_t* dst, uint32_t rows) override {
+        if (rows == 0u || rows > kMaxArgmaxBatch || !dst || !d_argmax_out_ || !h_argmax_pinned_) {
+            return Status::invalid_argument("hip read_argmax_results invalid");
+        }
+        (void)hipSetDevice(dev_id_);
+        hipError_t e = hipMemcpyAsync(h_argmax_pinned_, d_argmax_out_,
+                                      static_cast<std::size_t>(rows) * sizeof(int32_t),
+                                      hipMemcpyDeviceToHost, stream_->handle());
+        if (e != hipSuccess) return Status::device_error(hip_err_str(e));
+        Status st = stream_->synchronize();
+        if (!st) return st;
+        std::memcpy(dst, h_argmax_pinned_, static_cast<std::size_t>(rows) * sizeof(int32_t));
+        return Status::ok();
+    }
+
+    StatusOr<std::vector<int32_t>> op_argmax_rows(Stream& s, const Buffer& x,
+                                                  uint32_t rows, uint32_t cols) override {
+        if (rows == 0u || rows > kMaxArgmaxBatch || cols == 0u || !d_argmax_val_ || !d_argmax_idx_ ||
+            !d_argmax_out_ || !h_argmax_pinned_) {
+            return Status::unimplemented("hip op_argmax_rows unavailable");
+        }
+        Status st = op_argmax_batch_launch(s, x, rows, cols);
+        if (!st) return st;
+        std::vector<int32_t> out(rows);
+        st = read_argmax_results(s, out.data(), rows);
+        if (!st) return st;
+        return out;
     }
 
     Status op_argmax_batch_read(Stream&, uint32_t rows, int32_t* out_ids, float* out_vals) override {
