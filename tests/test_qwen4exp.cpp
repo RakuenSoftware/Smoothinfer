@@ -859,13 +859,160 @@ void test_cuda_prefill_hc_gdn_moe_parity() {
                     cos_m, min_tile_cos, rel_m);
         CHECK(den > 1.0, "op_moe_fused_ffn M=80 non-trivial ref norm");
         CHECK(cos_m > 0.95 && min_tile_cos > 0.93, "op_moe_fused_ffn M=80 NVFP4 per-tile parity");
+
+        // 3b. Verify M=3 PRMT IQ4_XS MoE + pre-quantized Q8_0 shared expert (k_shexp_down_add_q8_0_preq_mb<3>)!
+        {
+            const uint32_t M3 = 3u, SFF = 256u;
+            std::vector<float> sg_f(SFF * H), su_f(SFF * H), sd_f(H * SFF), sgi_f(H);
+            uint32_t s3 = 0x517cc1b7u;
+            auto rf3 = [&]() { s3 = s3 * 1664525u + 1013904223u; return (static_cast<float>(s3 >> 8u) / 16777216.0f) * 2.0f - 1.0f; };
+            for (auto& v : sg_f) v = rf3() * 0.1f;
+            for (auto& v : su_f) v = rf3() * 0.1f;
+            for (auto& v : sd_f) v = rf3() * 0.1f;
+            for (auto& v : sgi_f) v = rf3() * 0.05f;
+            auto sg_q = quant_q8_0(sg_f, SFF, H);
+            auto su_q = quant_q8_0(su_f, SFF, H);
+            auto sd_q = quant_q8_0(sd_f, H, SFF);
+            std::vector<float> ref3(M3 * H);
+            std::memcpy(ref3.data(), out_ref.data(), M3 * H * sizeof(float));
+            for (uint32_t t = 0; t < M3; ++t) {
+                float sdot = 0.0f;
+                for (uint32_t d = 0; d < H; ++d) sdot += x[t * H + d] * sgi_f[d];
+                const float sc = 1.0f / (1.0f + std::exp(-sdot));
+                std::vector<float> sa(SFF, 0.0f);
+                for (uint32_t r = 0; r < SFF; ++r) {
+                    float gv = 0.0f, uv = 0.0f;
+                    for (uint32_t d = 0; d < H; ++d) {
+                        gv += x[t * H + d] * sg_f[r * H + d];
+                        uv += x[t * H + d] * su_f[r * H + d];
+                    }
+                    sa[r] = (gv / (1.0f + std::exp(-gv))) * uv;
+                }
+                for (uint32_t d = 0; d < H; ++d) {
+                    float dv = 0.0f;
+                    for (uint32_t r = 0; r < SFF; ++r) dv += sa[r] * sd_f[d * SFF + r];
+                    ref3[t * H + d] += sc * dv;
+                }
+            }
+            auto bsg = upload(sg_q.data(), sg_q.size());
+            auto bsu = upload(su_q.data(), su_q.size());
+            auto bsd = upload(sd_q.data(), sd_q.size());
+            auto bsgi = upload(sgi_f.data(), sgi_f.size() * sizeof(float));
+            auto bo3 = upload(nullptr, M3 * H * sizeof(float));
+            si::MoeFusedParams mp3 = mp;
+            mp3.M = M3;
+            mp3.shexp_ff = SFF;
+            mp3.shexp_dtype = si::DType::Q8_0;
+            CHECK(cuda_dev->op_moe_fused_ffn(st, *bx, *bl, *bg, *bu, *bd, *bo3, mp3,
+                                             bsg.get(), bsu.get(), bsd.get(), bsgi.get()).is_ok(),
+                  "cuda op_moe_fused_ffn M=3 PRMT IQ4_XS + preq Q8_0 shexp ok");
+            CHECK(st.synchronize().is_ok(), "sync moe m3 ok");
+            std::vector<float> got3(M3 * H);
+            CHECK(cuda_dev->copy_from_device(got3.data(), *bo3, 0u, got3.size() * sizeof(float)).is_ok(), "d2h moe m3 ok");
+            double n3 = 0.0, d3 = 0.0;
+            for (std::size_t i = 0; i < ref3.size(); ++i) {
+                const double df = got3[i] - ref3[i];
+                n3 += df * df;
+                d3 += static_cast<double>(ref3[i]) * ref3[i];
+            }
+            const double rel3 = std::sqrt(n3 / (d3 + 1e-12));
+            std::printf("Qwen4Exp cuda:0 op_moe_fused_ffn M=3 (PRMT IQ4_XS + preq Q8_0 shexp) rel=%.5f\n", rel3);
+            CHECK(rel3 < 0.015, "op_moe_fused_ffn M=3 PRMT IQ4_XS + preq shexp parity");
+        }
     }
 }
 
 } // namespace
 
+void test_uma_ple_ram_headroom() {
+    constexpr uint64_t kGiB = 1024ULL * 1024ULL * 1024ULL;
+    const uint64_t ple_10g   = 10987ULL * 1024ULL * 1024ULL;  // ~10.73 GiB Qwen4-35B IQ4_NL PLE
+    const uint64_t trunk_13g = 13260ULL * 1024ULL * 1024ULL;  // ~12.95 GiB Qwen4-35B UD-IQ2_XS trunk
+    const uint64_t uma_15g   = 15700ULL * 1024ULL * 1024ULL;  // ~15.33 GiB 780M UMA
+
+    // 1. 32 GiB UMA APU with 20 GiB MemAvailable: MUST keep large PLE as zero-copy mmap
+    //    so GPU trunk fits 100% in Regime 1 VRAM instead of spilling 10/40 layers to NVMe!
+    CHECK(!si::should_preload_ple_to_ram(ple_10g, 20ULL * kGiB, trunk_13g, uma_15g, true),
+          "32 GiB UMA APU must keep 10.73 GiB PLE mmap'd to preserve GPU trunk Regime 1");
+
+    // 2. Discrete GPU (separate VRAM) with 20 GiB free host RAM: still preloads PLE to RAM!
+    CHECK(si::should_preload_ple_to_ram(ple_10g, 20ULL * kGiB, trunk_13g, 16ULL * kGiB, false),
+          "Discrete GPU with 20 GiB free RAM still preloads 10.73 GiB PLE to host RAM");
+
+    // 3. High-RAM UMA APU (e.g. 128 GiB Strix Halo with 64 GiB free RAM): preloads PLE AND fits GPU trunk!
+    CHECK(si::should_preload_ple_to_ram(ple_10g, 64ULL * kGiB, trunk_13g, 96ULL * kGiB, true),
+          "High-RAM UMA APU with 64 GiB free RAM preloads PLE to host RAM");
+
+    // 4. Small PLE (<= 64 MiB, e.g. Gemma 4 E2B/E4B or unit tests): always preloads to RAM
+    CHECK(si::should_preload_ple_to_ram(32ULL * 1024ULL * 1024ULL, 4ULL * kGiB, trunk_13g, uma_15g, true),
+          "Small <= 64 MiB PLE always preloads to RAM on UMA");
+
+    // 5. Discrete GPU Regime 2 (24 GiB trunk > 16 GiB VRAM -> 8 GiB overflow experts need host RAM):
+    //    With 20 GiB free RAM, experts MUST get RAM priority over 10.73 GiB PLE!
+    CHECK(!si::should_preload_ple_to_ram(ple_10g, 20ULL * kGiB, 24ULL * kGiB, 16ULL * kGiB, false),
+          "Discrete GPU Regime 2 must prioritize overflow MoE experts in RAM over PLE");
+
+    // 6. UMA APU Regime 2 (20 GiB trunk > 15.3 GiB UMA -> 4.7 GiB overflow experts need host RAM):
+    //    With 28 GiB free RAM (28 < 10.73 + 2 + 20), experts MUST get RAM priority over PLE!
+    CHECK(!si::should_preload_ple_to_ram(ple_10g, 28ULL * kGiB, 20ULL * kGiB, uma_15g, true),
+          "UMA APU Regime 2 must reserve full trunk (VRAM + RAM experts) over PLE");
+}
+
+void test_ple_parallel_gather_parity() {
+    // Allocate a >16 MiB F32 PLE table so ple_hash_and_gather_f32 executes its ThreadPool parallel path,
+    // and confirm bit-exact parity against single-token sequential gather!
+    const uint32_t hd = 64u;
+    const uint64_t num_rows = 70000u; // 70000 * 64 * 4 = 17.92 MiB > 16 MiB parallel threshold
+    std::vector<float> table_f32(static_cast<std::size_t>(num_rows) * hd);
+    for (std::size_t i = 0; i < table_f32.size(); ++i) {
+        table_f32[i] = static_cast<float>((i * 2654435761u) & 0xFFFFu) * 1e-4f - 3.0f;
+    }
+    si::PleTableView tbl{};
+    tbl.data = table_f32.data();
+    tbl.dtype = si::DType::F32;
+    tbl.num_rows = num_rows;
+    tbl.row_dim = hd;
+    tbl.row_bytes = hd * sizeof(float);
+
+    si::ModelConfig cfg{};
+    cfg.hidden_size = 128u;
+    cfg.hc_count = 2u;
+    cfg.ple_ngram_size = 3u;
+    cfg.ple_heads_per_ngram = 2u;
+    cfg.ple_conv_kernel = 4u;
+    cfg.ple_embed_dim = hd;
+    cfg.ple_eos_token_id = 2;
+
+    const std::vector<int64_t> mults = {17, 31, 73};
+    const std::vector<int64_t> vsizes = {17000, 17000, 17000, 17000};
+    const std::vector<int64_t> offs = {0, 17000, 34000, 51000};
+    const std::vector<int32_t> toks = {10, 42, 7, 100, 2, 55, 88, 99, 13, 21, 34, 55, 89, 144, 233, 377};
+
+    si::PleState st_batch{}, st_seq{};
+    st_batch.init(cfg);
+    st_seq.init(cfg);
+
+    const uint32_t ed = st_batch.embed_dim();
+    std::vector<float> out_batch(toks.size() * ed, 0.0f);
+    std::vector<float> out_seq(toks.size() * ed, 0.0f);
+
+    si::ple_hash_and_gather_f32(st_batch, tbl, toks, mults, vsizes, offs, out_batch.data());
+    for (std::size_t t = 0; t < toks.size(); ++t) {
+        si::ple_hash_and_gather_f32(st_seq, tbl, std::span<const int32_t>(&toks[t], 1),
+                                    mults, vsizes, offs, out_seq.data() + t * ed);
+    }
+    float max_diff = 0.0f;
+    for (std::size_t i = 0; i < out_batch.size(); ++i) {
+        max_diff = std::max(max_diff, std::fabs(out_batch[i] - out_seq[i]));
+    }
+    CHECK(max_diff == 0.0f, "parallel PLE gather bit-exact parity vs sequential");
+    CHECK(st_batch.tok_hist == st_seq.tok_hist, "parallel PLE rolling tok_hist parity");
+}
+
 int main() {
     test_ple_hash_and_conv();
+    test_uma_ple_ram_headroom();
+    test_ple_parallel_gather_parity();
     test_gdn_qwen4_sigmoid_and_neg_exp();
     test_iq4_xs_lop3_e2m1_mapping();
     test_synthetic_qwen4exp_end_to_end();

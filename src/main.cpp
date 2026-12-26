@@ -67,8 +67,8 @@ void print_usage() {
         << "Smoothinfer " << SI_VERSION_STRING << " — Heterogeneous LLM Inference Engine\n\n"
         << "Usage:\n"
         << "  smoothinfer --devices [options]\n"
-        << "  smoothinfer --inspect <model.gguf | hf_dir> [options]\n"
-        << "  smoothinfer --model <model.gguf | hf_dir> --prompt <text> [options]\n"
+        << "  smoothinfer --inspect <model.gguf | .rad | .strata | .basalt | .onnx | .pt | hf_dir> [options]\n"
+        << "  smoothinfer --model <model.gguf | .rad | .strata | .basalt | .onnx | .pt | hf_dir> --prompt <text> [options]\n"
         << "  smoothinfer --serve --model <path> [--host 0.0.0.0] [--port 8080] [options]\n"
         << "  smoothinfer --version | --help\n\n"
         << "Options:\n"
@@ -76,8 +76,8 @@ void print_usage() {
         << "  --json                Output device topology as JSON (with --devices)\n"
         << "  --no-probe            Skip live memory-bandwidth & GEMM calibration probes\n"
         << "  --reprobe             Force re-calibration and overwrite cached device profiles\n"
-        << "  --inspect <path>      Inspect GGUF/Safetensors model & heterogeneous placement\n"
-        << "  --model <path>        Load GGUF file or HuggingFace Safetensors directory\n"
+        << "  --inspect <path>      Inspect model (GGUF/Safetensors/vLLM/MXFP4/EXL3/BnB/.rad/.strata/.basalt/.onnx/.pt) & placement\n"
+        << "  --model <path>        Load model (GGUF, Safetensors/vLLM/MXFP4/EXL3/BnB/MLX, .rad, .strata, .basalt, .onnx, .pt)\n"
         << "  --alias <name>        Served model ID alias (with --serve)\n"
         << "  --embed-model <path>  Optional secondary embedding model for fleet routing\n"
         << "  --embed-devices <csv> Target device IDs for the embedding model\n"
@@ -118,6 +118,10 @@ void print_usage() {
         << "  --top-k <N>           Top-k sampling cutoff (default: 40)\n"
         << "  --top-p <float>       Nucleus top-p cutoff (default: 0.95)\n"
         << "  --min-p <float>       Min-p cutoff (default: 0.05)\n"
+        << "  --seed <N>            RNG seed for stochastic sampling (default: 42)\n"
+        << "  --repeat-penalty <f>  Repetition penalty (>1.0 discourages repeats, default: 1.0)\n"
+        << "  --freq-penalty <f>    Frequency penalty per repeat occurrence (default: 0.0)\n"
+        << "  --pres-penalty <f>    Presence penalty for seen tokens (default: 0.0)\n"
         << "  --backends-dir <dir>  Additional search directory for libsi_*.so plugins\n"
         << "  --disable <backend>   Disable a backend by name (cpu, vulkan, xdna, ...)\n"
         << "  --allow-cpu-vulkan    Include software Vulkan devices (e.g. llvmpipe)\n"
@@ -454,6 +458,14 @@ int main(int argc, char** argv) {
             sampler_cfg.top_p = std::stof(argv[++i]);
         } else if (arg == "--min-p" && i + 1 < argc) {
             sampler_cfg.min_p = std::stof(argv[++i]);
+        } else if (arg == "--seed" && i + 1 < argc) {
+            sampler_cfg.seed = static_cast<uint64_t>(std::stoull(argv[++i]));
+        } else if ((arg == "--repeat-penalty" || arg == "--repetition-penalty") && i + 1 < argc) {
+            sampler_cfg.repetition_penalty = std::stof(argv[++i]);
+        } else if ((arg == "--freq-penalty" || arg == "--frequency-penalty") && i + 1 < argc) {
+            sampler_cfg.frequency_penalty = std::stof(argv[++i]);
+        } else if ((arg == "--pres-penalty" || arg == "--presence-penalty") && i + 1 < argc) {
+            sampler_cfg.presence_penalty = std::stof(argv[++i]);
         } else {
             std::cerr << "Unknown option: " << arg << "\n";
             print_usage();
@@ -597,9 +609,16 @@ int main(int argc, char** argv) {
                 }
                 draft_ptr = std::move(*draft_or);
             }
+            auto default_model_id = [](const std::string& p, const std::string& fallback) {
+                std::string cleaned = p;
+                while (cleaned.size() > 1 && cleaned.back() == '/') cleaned.pop_back();
+                std::string stem = std::filesystem::path(cleaned).stem().string();
+                if (!stem.empty()) return stem;
+                return fallback.empty() ? std::string("model") : fallback;
+            };
             const std::string mid = !model_alias.empty()
                                         ? model_alias
-                                        : std::filesystem::path(model_path).stem().string();
+                                        : default_model_id(model_path, (*ar_or)->config.name);
             std::cout << "Loaded chat model '" << mid << "'\n" << plan_or->summary();
             st = scheduler.add_model(mid, "chat", std::move(*m_or), std::move(draft_ptr), draft_k);
             if (!st) {
@@ -626,7 +645,9 @@ int main(int argc, char** argv) {
                 std::cerr << "Embedding load failed: " << em_or.status().to_string() << "\n";
                 return 1;
             }
-            const std::string eid = std::filesystem::path(embed_model_path).stem().string();
+            std::string cleaned_ep = embed_model_path;
+            while (cleaned_ep.size() > 1 && cleaned_ep.back() == '/') cleaned_ep.pop_back();
+            const std::string eid = std::filesystem::path(cleaned_ep).stem().string();
             std::cout << "Loaded embedding model '" << eid << "'\n" << eplan_or->summary();
             st = scheduler.add_model(eid, "embeddings", std::move(*em_or));
             if (!st) {
@@ -700,7 +721,7 @@ int main(int argc, char** argv) {
 
     if (!inspect_path.empty() || prompt.empty()) {
         std::cout << "Model: " << (mc.name.empty() ? target_path : mc.name) << "\n"
-                  << "  Format: " << (ar.format == si::ModelFormat::Gguf ? "GGUF" : "Safetensors")
+                  << "  Format: " << si::model_format_name(ar.format)
                   << "  Arch: " << mc.arch << (mc.is_moe() ? " (MoE)" : " (Dense)") << "\n"
                   << "  Layers: " << mc.num_layers << "  Hidden: " << mc.hidden_size
                   << "  FFN: " << mc.intermediate_size
@@ -739,7 +760,7 @@ int main(int argc, char** argv) {
                   << prompt << std::flush;
         si::DisaggregatedEngine disagg(**pre_model, **dec_model);
         auto gen_or = disagg.generate(p_ids, max_tokens, sampler_cfg, [&](int32_t tok) {
-            if (tok != mc.eos_token_id) {
+            if (!mc.is_eos_token(tok)) {
                 std::cout << (*dec_model)->tokenizer().decode_token(tok) << std::flush;
             }
         });
@@ -803,7 +824,7 @@ int main(int argc, char** argv) {
         si::Device* vdev = plan_or->embed_device ? plan_or->embed_device : candidates.front();
         auto venc_or = si::VisionEncoder::load(mmproj_path, *vdev);
         if (!venc_or) { std::cerr << "VisionEncoder load failed: " << venc_or.status().to_string() << "\n"; return 1; }
-        auto img_or = si::RgbImage::load_ppm(image_path);
+        auto img_or = si::RgbImage::load_file(image_path);
         if (!img_or) { std::cerr << "Image load failed: " << img_or.status().to_string() << "\n"; return 1; }
         uint32_t vis_toks = 0;
         auto vis_emb = (*venc_or)->encode(*img_or, &vis_toks);
@@ -825,7 +846,7 @@ int main(int argc, char** argv) {
         int32_t next_tok = sampler.sample(*logits_or);
         uint32_t pos = vis_toks + static_cast<uint32_t>(prompt_ids.size());
         for (uint32_t step = 0; step < max_tokens; ++step) {
-            if (next_tok == mc.eos_token_id) break;
+            if (mc.is_eos_token(next_tok)) break;
             std::cout << model.tokenizer().decode_token(next_tok) << std::flush;
             if (step + 1u >= max_tokens) break;
             auto sl = model.forward(std::span<const int32_t>(&next_tok, 1), pos++);
@@ -891,7 +912,7 @@ int main(int argc, char** argv) {
         si::SpeculativeDecoder spec(model, **draft_or, draft_k);
         si::Timer spec_timer;
         auto gen_or = spec.generate(prompt_ids, max_tokens, [&](int32_t tok) {
-            if (tok != mc.eos_token_id) {
+            if (!mc.is_eos_token(tok)) {
                 std::cout << model.tokenizer().decode_token(tok) << std::flush;
             }
         });
@@ -913,7 +934,7 @@ int main(int argc, char** argv) {
     }
 
     auto gen_or = model.generate(prompt_ids, max_tokens, sampler_cfg, [&](int32_t tok) {
-        if (tok != mc.eos_token_id) {
+        if (!mc.is_eos_token(tok)) {
             std::cout << model.tokenizer().decode_token(tok) << std::flush;
         }
     });

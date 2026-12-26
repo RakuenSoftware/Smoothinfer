@@ -27,18 +27,7 @@ inline float bf16_bits_to_f32(uint16_t b) noexcept {
 }
 
 inline uint16_t f32_to_f16_bits(float v) noexcept {
-    uint32_t u = 0u;
-    std::memcpy(&u, &v, sizeof(float));
-    const uint32_t sign = (u >> 16u) & 0x8000u;
-    int32_t exp = static_cast<int32_t>((u >> 23u) & 0xFFu) - 127 + 15;
-    uint32_t frac = u & 0x7FFFFFu;
-    if (exp <= 0) {
-        if (exp < -10) return static_cast<uint16_t>(sign);
-        frac = (frac | 0x800000u) >> (1 - exp);
-        return static_cast<uint16_t>(sign | ((frac + 0x1000u) >> 13u));
-    }
-    if (exp >= 31) return static_cast<uint16_t>(sign | 0x7C00u);
-    return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10u) | ((frac + 0x1000u) >> 13u));
+    return si::f32_to_f16(v);
 }
 
 // Local FP8 E4M3 & FP4 E2M1 helpers for uniform-scale ModelOpt NVFP4 packing of BF16 conv projections.
@@ -215,21 +204,26 @@ const WeightTensor* find_tensor_any(const ModelArchive& ar, std::initializer_lis
 Status convert_tensor_to_f32(const WeightTensor& tv, std::vector<float>& out) {
     const std::size_t n = wt_numel(tv);
     out.resize(n);
+    if (n == 0u) return Status::ok();
     if (tv.dtype == DType::F32) {
         std::memcpy(out.data(), tv.data, n * sizeof(float));
-        return Status::ok();
+    } else if (tv.shape.size() >= 2u) {
+        const uint64_t cols = static_cast<uint64_t>(tv.shape.back());
+        const uint64_t rows = n / std::max<uint64_t>(1u, cols);
+        const std::size_t rb = dtype_nbytes(tv.dtype, static_cast<std::size_t>(cols));
+        const auto* sb = static_cast<const uint8_t*>(tv.data);
+        for (uint64_t r = 0; r < rows; ++r) {
+            if (!dequantize_row(tv.dtype, sb + r * rb, out.data() + r * cols, static_cast<uint32_t>(cols))) {
+                return Status::invalid_argument("Unsupported DFlash2 F32 conversion dtype for " + tv.name);
+            }
+        }
+    } else if (!dequantize_row(tv.dtype, tv.data, out.data(), static_cast<uint32_t>(n))) {
+        return Status::invalid_argument("Unsupported DFlash2 F32 conversion dtype for " + tv.name);
     }
-    if (tv.dtype == DType::BF16) {
-        const auto* src = static_cast<const uint16_t*>(tv.data);
-        for (std::size_t i = 0; i < n; ++i) out[i] = bf16_bits_to_f32(src[i]);
-        return Status::ok();
+    if (tv.tensor_scale != 1.0f) {
+        for (float& v : out) v *= tv.tensor_scale;
     }
-    if (tv.dtype == DType::F16) {
-        const auto* src = static_cast<const uint16_t*>(tv.data);
-        for (std::size_t i = 0; i < n; ++i) out[i] = f16_to_f32(src[i]);
-        return Status::ok();
-    }
-    return Status::invalid_argument("Unsupported DFlash2 F32 conversion dtype for " + tv.name);
+    return Status::ok();
 }
 
 Status upload_f32_vec(Device& dev, const std::vector<float>& vec, BufferPtr& dst) {
@@ -377,7 +371,13 @@ Status upload_linear_weight(Device& dev, const WeightTensor& tv, uint32_t rows, 
         out_dt = DType::F16;
         return Status::ok();
     }
-    if (tv.dtype == DType::F16 || tv.dtype == DType::F32) {
+    if (tv.tensor_scale == 1.0f &&
+        (dev.info().supported_quants & dtype_to_quant_bit(tv.dtype)) != 0) {
+        if (auto q_or = dev.upload_quantized_weight(tv.dtype, tv.data, rows, cols, MemDomain::DeviceLocal); q_or.is_ok()) {
+            out_buf = std::move(*q_or);
+            out_dt = tv.dtype;
+            return Status::ok();
+        }
         auto b_or = dev.allocate(tv.nbytes, MemDomain::DeviceLocal);
         if (!b_or) return b_or.status();
         Status st = dev.copy_to_device(**b_or, 0, tv.data, tv.nbytes);
@@ -386,7 +386,19 @@ Status upload_linear_weight(Device& dev, const WeightTensor& tv, uint32_t rows, 
         out_dt = tv.dtype;
         return Status::ok();
     }
-    return Status::invalid_argument("Unsupported DFlash2 weight dtype for " + tv.name);
+    // Generic fallback: dequantize any quantized/scaled tensor into F16 on device.
+    std::vector<float> f32;
+    Status dst = convert_tensor_to_f32(tv, f32);
+    if (!dst) return dst;
+    std::vector<uint16_t> f16(f32.size());
+    for (std::size_t i = 0; i < f32.size(); ++i) f16[i] = f32_to_f16_bits(f32[i]);
+    auto b_or = dev.allocate(f16.size() * sizeof(uint16_t), MemDomain::DeviceLocal);
+    if (!b_or) return b_or.status();
+    Status st = dev.copy_to_device(**b_or, 0, f16.data(), f16.size() * sizeof(uint16_t));
+    if (!st) return st;
+    out_buf = std::move(*b_or);
+    out_dt = DType::F16;
+    return Status::ok();
 }
 
 } // namespace
@@ -571,7 +583,7 @@ StatusOr<std::unique_ptr<DFlash2Drafter>> DFlash2Drafter::load(const std::string
     if (!cfg_or) return cfg_or.status();
     DFlash2Config cfg = *cfg_or;
 
-    auto ar_or = load_safetensors(path);
+    auto ar_or = load_model_archive(path);
     if (!ar_or) return ar_or.status();
     const ModelArchive& ar = **ar_or;
 
@@ -624,7 +636,7 @@ StatusOr<std::unique_ptr<DFlash2Drafter>> DFlash2Drafter::load(const std::string
     Status st = Status::ok();
     if (!(st = load_w({"fc.weight", "model.fc.weight"}, H, n_taps * H, false, use_nf2_fc, df->fc_))) return st;
     if (!(st = load_f32_w({"hidden_norm.weight", "model.hidden_norm.weight"}, 1u, H, df->hidden_norm_))) return st;
-    if (!(st = load_f32_w({"norm.weight", "model.norm.weight"}, 1u, H, df->final_norm_))) return st;
+    if (!(st = load_f32_w({"norm.weight", "model.norm.weight", "output_norm.weight"}, 1u, H, df->final_norm_))) return st;
     if (!(st = load_w({"candidate_selector.hidden_projection.weight",
                        "model.candidate_selector.hidden_projection.weight"},
                       cfg.selector_rank, H, false, false, df->sel_hidden_proj_))) return st;

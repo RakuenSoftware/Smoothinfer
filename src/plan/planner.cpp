@@ -213,41 +213,45 @@ StatusOr<PlacementPlan> PlacementPlanner::plan(const ModelConfig& cfg,
             if (gpu->info().backend_name == "cuda" && std::abs(bpp - 0.625) < 1e-4) {
                 bpp = 0.5625;
             }
-            double est_layers_bytes = 0.0;
-            for (uint32_t l = 0; l < cfg.num_layers; ++l) {
-                const double lhd = static_cast<double>(cfg.layer_hd(l));
-                const double lqd = static_cast<double>(cfg.num_heads) * lhd;
-                const uint32_t kvh_l = (l < cfg.layer_kv_heads.size() && cfg.layer_kv_heads[l] > 0) ? cfg.layer_kv_heads[l] : cfg.num_kv_heads;
-                const uint32_t ff_l = (l < cfg.layer_ffn_len.size() && cfg.layer_ffn_len[l] > 0) ? cfg.layer_ffn_len[l] : cfg.intermediate_size;
-                const double lkvd = static_cast<double>(kvh_l) * lhd;
-                const double lff = static_cast<double>(ff_l);
-                const double lg = cfg.separate_attn_gate ? lqd : 0.0;
-                const double lple = (cfg.gemma4_ple_dim > 0) ? (2.0 * h * static_cast<double>(cfg.gemma4_ple_dim) * 4.0) : 0.0;
-                const double kv_mult = (cfg.kv_source_layer(l) >= 0) ? 0.0 : (cfg.attn_k_eq_v && cfg.is_full_attn_layer(l) ? 1.0 : 2.0);
-                est_layers_bytes += (h * (lqd + lg + kv_mult * lkvd + lqd) + 3.0 * h * lff) * bpp + lple;
-            }
-            if (cfg.total_layer_bytes > 0u) {
-                est_layers_bytes = static_cast<double>(cfg.total_layer_bytes);
-                // On HIP/CUDA, BlockNVFP4 (40B/64) compacts 10% into NVFP4_SPLIT (36B/64)
-                if ((gpu->info().backend_name == "cuda" || gpu->info().backend_name == "hip") && std::abs(bpp - 0.625) < 1e-4) {
-                    est_layers_bytes *= 0.9;
+            // Per-layer exact dense parameter sum (handles Gemma 4 sliding hd=256 vs global hd=512,
+            // shared-KV layers without wk/wv, attn_k_eq_v, and double-wide MLP layers!).
+            double layer_params = 0.0;
+            for (uint32_t l = 0u; l < cfg.num_layers; ++l) {
+                const double lhd  = static_cast<double>(cfg.layer_hd(l));
+                const double lqd  = static_cast<double>(cfg.num_heads) * lhd;
+                const double lkvd = static_cast<double>(cfg.layer_num_kv_heads(l)) * lhd;
+                const double lff  = static_cast<double>(cfg.layer_dense_ffn(l));
+                const double attn_gate_p = cfg.separate_attn_gate ? lqd : 0.0;
+                const double kv_mult = !cfg.layer_has_kv(l)
+                    ? 0.0
+                    : ((cfg.attn_k_eq_v && cfg.is_full_attn_layer(l)) ? 1.0 : 2.0);
+                layer_params += h * (lqd + attn_gate_p + kv_mult * lkvd + lqd) + 3.0 * h * lff;
+                if (cfg.gemma4_ple_dim > 0u) {
+                    layer_params += 2.0 * h * static_cast<double>(cfg.gemma4_ple_dim);
                 }
             }
-            const double est_lm_head_bytes = (cfg.lm_head_bytes > 0u)
-                ? static_cast<double>(cfg.lm_head_bytes)
-                : (static_cast<double>(cfg.vocab_size) * h * bpp);
-            const double est_dense_bytes = est_layers_bytes + est_lm_head_bytes;
-            // Reserve headroom for KV cache + activations + scratch + allocator alignment (~2.4 GiB on >=16 GiB GPUs).
-            const double headroom = (gpu_avail >= (16ULL * 1024ULL * 1024ULL * 1024ULL))
-                                        ? (2450.0 * 1024.0 * 1024.0)
-                                        : (gpu_avail >= (12ULL * 1024ULL * 1024ULL * 1024ULL))
-                                              ? (1664.0 * 1024.0 * 1024.0)
-                                              : (static_cast<double>(gpu_avail) * 0.18);
+            const double layer_bytes_total = layer_params * bpp;
+            const double lm_head_bytes = static_cast<double>(cfg.vocab_size) * h * bpp;
+            const double est_dense_bytes = layer_bytes_total + lm_head_bytes;
+            const double fit_headroom = (gpu_avail >= (12ULL * 1024ULL * 1024ULL * 1024ULL))
+                                            ? (768.0 * 1024.0 * 1024.0)
+                                            : (static_cast<double>(gpu_avail) * 0.15);
             if (is_gpu && cpu && !cfg.is_moe() && gpu_avail > 0u &&
-                est_dense_bytes + headroom > static_cast<double>(gpu_avail)) {
-                // Reserve lm_head on GPU so [vocab, H] runs at GPU bandwidth (~960 GB/s) instead of CPU!
-                const double gpu_layer_budget = std::max(0.0, static_cast<double>(gpu_avail) - headroom - est_lm_head_bytes);
-                const double gpu_frac = std::clamp(gpu_layer_budget / std::max(est_layers_bytes, 1.0), 0.1, 0.92);
+                est_dense_bytes + fit_headroom > static_cast<double>(gpu_avail)) {
+                // Only when a dense model genuinely overflows VRAM (Regime 2 spill), reserve 1280 MiB on >=12 GiB
+                // GPUs so double-buffered PCIe weight staging (2x118-220 MiB) + M=512 prefill scratch never OOM!
+                const double spill_headroom = (gpu_avail >= (12ULL * 1024ULL * 1024ULL * 1024ULL))
+                                                  ? (1280.0 * 1024.0 * 1024.0)
+                                                  : fit_headroom;
+                // Keep lm_head on discrete GPU (850+ GB/s vs ~55 GB/s CPU) when it fits with >= 1 layer,
+                // sizing GPU layers from remaining VRAM so zero GPU VRAM is stranded!
+                const double one_layer_b = layer_bytes_total / std::max<double>(1.0, static_cast<double>(cfg.num_layers));
+                const bool keep_lm_on_gpu = (gpu->info().kind == DeviceKind::DiscreteGpu) &&
+                                            (static_cast<double>(gpu_avail) >= lm_head_bytes + spill_headroom + one_layer_b);
+                const double avail_for_layers = static_cast<double>(gpu_avail) - spill_headroom - (keep_lm_on_gpu ? lm_head_bytes : 0.0);
+                const double gpu_frac = (layer_bytes_total > 0.0)
+                    ? std::clamp(avail_for_layers / layer_bytes_total, 0.05, 0.95)
+                    : 0.5;
                 usable = {gpu, cpu};
                 ratios = {gpu_frac, 1.0 - gpu_frac};
             } else {
@@ -300,8 +304,9 @@ StatusOr<PlacementPlan> PlacementPlanner::plan(const ModelConfig& cfg,
         const double qd = static_cast<double>(cfg.num_heads * cfg.head_dim);
         const double kvd = static_cast<double>(cfg.num_kv_heads * cfg.head_dim);
         const double ff = static_cast<double>(cfg.intermediate_size);
-        // Approximate per-layer quantized weight footprint (~1 byte/param for Q4/Q8 mix).
-        const double layer_bytes = h * (qd + 2.0 * kvd + h) + 3.0 * h * ff;
+        // Per-layer quantized weight footprint using exact compressed B/param when available.
+        const double bpp_est = (cfg.weight_bytes_per_param > 0.0f) ? static_cast<double>(cfg.weight_bytes_per_param) : 1.0;
+        const double layer_bytes = (h * (qd + 2.0 * kvd + h) + 3.0 * h * ff) * bpp_est;
 
         // Asymmetric PP decode time (sequential across stages) vs Weighted Hetero-TP (summed BW + 2*L collectives).
         double pp_us = 0.0;
@@ -534,10 +539,16 @@ StatusOr<PlacementPlan> PlacementPlanner::plan(const ModelConfig& cfg,
     }
 
     // Role-specialized Hybrid NPU-Prefill + iGPU-Decode attachment (e.g. Phoenix 780M + XDNA1).
-    // Also auto-attach coherent XDNA NPU when --apu-hybrid is enabled alongside xdna:0 for 3-way iGPU+NPU+CPU!
-    if ((opts.enable_npu_hybrid || opts.enable_apu_hybrid) && gemm_npu && !cfg.is_moe()) {
+    // Under --apu-hybrid, auto-attach coherent XDNA NPU for 3-way iGPU+NPU+CPU only when the GPU
+    // supports zero-copy DMA-BUF (e.g. vulkan:0); on hip:0 (no DMA-BUF, where XDNA BO copies contend
+    // on DDR5/45W STAPM), default --apu-hybrid uses the faster 2-way hip:0+cpu:0 split unless
+    // --npu-hybrid is also explicitly requested.
+    const bool has_dense_ffn_layers = !cfg.is_moe() || cfg.parallel_dense_and_moe ||
+                                      (!cfg.layer_moe_ffn_len.empty());
+    if ((opts.enable_npu_hybrid || opts.enable_apu_hybrid) && gemm_npu && has_dense_ffn_layers) {
         for (auto& lp : plan.layers) {
             if (lp.attn_device &&
+                (opts.enable_npu_hybrid || lp.attn_device->info().supports_dmabuf) &&
                 lp.attn_device->info().coherent_host_group_id != 0 &&
                 lp.attn_device->info().coherent_host_group_id == gemm_npu->info().coherent_host_group_id) {
                 lp.prefill_gemm_device = gemm_npu;
@@ -569,14 +580,22 @@ StatusOr<PlacementPlan> PlacementPlanner::plan(const ModelConfig& cfg,
     }
 
     plan.embed_device = plan.layers.empty() ? usable.front() : plan.layers.front().attn_device;
-    // In GPU+CPU RAM offload for dense models, keep lm_head on the primary GPU (already budgeted above)
-    // so the huge [vocab, H] final projection avoids running on CPU!
-    const bool dense_gpu_cpu_offload = (!cfg.is_moe() && usable.size() == 2 &&
-                                        usable[0]->info().kind != DeviceKind::Cpu &&
-                                        usable[1]->info().kind == DeviceKind::Cpu);
-    plan.lm_head_device = dense_gpu_cpu_offload
-        ? usable[0]
-        : (plan.layers.empty() ? usable.back() : plan.layers.back().attn_device);
+    plan.lm_head_device = plan.layers.empty() ? usable.back() : plan.layers.back().attn_device;
+    // On discrete GPU -> CPU dense spill, keep lm_head on the discrete GPU (saving ~35-70ms/tok on 262K vocab!)
+    if (!cfg.is_moe() && usable.size() == 2 &&
+        usable[0]->info().kind == DeviceKind::DiscreteGpu &&
+        usable[1]->info().kind == DeviceKind::Cpu &&
+        plan.lm_head_device == usable[1]) {
+        const double bpp = (cfg.weight_bytes_per_param > 0.0f) ? static_cast<double>(cfg.weight_bytes_per_param) : 0.75;
+        const double lm_b = static_cast<double>(cfg.vocab_size) * static_cast<double>(cfg.hidden_size) * bpp;
+        const uint64_t g_avail = usable[0]->query_free_mem_bytes();
+        const double headroom = (g_avail >= (12ULL * 1024ULL * 1024ULL * 1024ULL))
+                                    ? (768.0 * 1024.0 * 1024.0)
+                                    : (static_cast<double>(g_avail) * 0.15);
+        if (static_cast<double>(g_avail) >= lm_b + headroom * 1.5) {
+            plan.lm_head_device = usable[0];
+        }
+    }
 
     // Count cross-device stage cuts and collect unique active devices.
     auto add_active = [&](Device* d) {

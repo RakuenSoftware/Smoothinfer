@@ -341,7 +341,7 @@ int main() {
             void* native_handle() const noexcept override { return ptr; }
         };
 
-        for (si::DType dt : {si::DType::Q8_0, si::DType::Q4_K, si::DType::NVFP4}) {
+        for (si::DType dt : {si::DType::Q8_0, si::DType::Q4_K, si::DType::Q5_K, si::DType::NVFP4}) {
             constexpr uint32_t M = 136, N = 1536, K = 512;
             constexpr uint32_t n_gpu = 512, n_npu = 512, n_cpu = 512;
             const std::size_t rb = si::dtype_nbytes(dt, K);
@@ -373,6 +373,15 @@ int main() {
                         pblk[4] = 0x38; pblk[5] = 0x3A; pblk[6] = 0x3C; pblk[7] = 0x38; // valid FP8 E4M3 scales
                         for (uint32_t j = 0; j < 32u; ++j)
                             pblk[8 + j] = static_cast<uint8_t>((((r + blk + j) & 0x0Fu) << 4u) | ((r * 3 + j) & 0x0Fu));
+                    }
+                } else if (dt == si::DType::Q5_K) {
+                    for (uint32_t blk = 0; blk < K / 256u; ++blk) {
+                        uint8_t* pblk = bq.data() + static_cast<std::size_t>(r) * rb + blk * 176u;
+                        pblk[0] = 0x00; pblk[1] = 0x2C; // d = 0.0625
+                        pblk[2] = 0x00; pblk[3] = 0x28; // dmin = 0.03125
+                        for (uint32_t j = 0; j < 12u; ++j) pblk[4 + j] = static_cast<uint8_t>(1u + ((r + blk + j) & 7u));
+                        for (uint32_t j = 0; j < 32u; ++j) pblk[16 + j] = static_cast<uint8_t>((r * 5 + j * 11) & 0xFFu);
+                        for (uint32_t j = 0; j < 128u; ++j) pblk[48 + j] = static_cast<uint8_t>((((r + j) & 0xFu) << 4u) | ((r * 3 + j) & 0xFu));
                     }
                 } else {
                     for (uint32_t blk = 0; blk < K / 256u; ++blk) {
@@ -438,6 +447,99 @@ int main() {
                       << si::dtype_name(dt) << ") max_diff=" << max_diff << " rel=" << rel << "\n";
             SI_CHECK(rel < 0.01f);
         }
+    }
+
+
+    // 9. Verify xdna:0 AIE2 hardware + AVX-512 tail parity for MXFP4 (M=136 -> 128 AIE2 + 8 tail)
+    if (si::Device* cpu = reg.find_device("cpu:0"); xdna && cpu) {
+        constexpr uint32_t M = 136, N = 512, K = 512;
+        const std::size_t rb = si::dtype_nbytes(si::DType::MXFP4, K);
+        auto xa = *xdna->allocate(static_cast<std::size_t>(M) * K * sizeof(float), si::MemDomain::UnifiedShared);
+        auto xb = *xdna->allocate(static_cast<std::size_t>(N) * rb, si::MemDomain::UnifiedShared);
+        auto xc = *xdna->allocate(static_cast<std::size_t>(M) * N * sizeof(float), si::MemDomain::UnifiedShared);
+        auto ca = *cpu->allocate(static_cast<std::size_t>(M) * K * sizeof(float));
+        auto cb = *cpu->allocate(static_cast<std::size_t>(N) * rb);
+        auto cc = *cpu->allocate(static_cast<std::size_t>(M) * N * sizeof(float));
+        auto* af = static_cast<float*>(xa->host_ptr());
+        for (std::size_t i = 0; i < static_cast<std::size_t>(M) * K; ++i)
+            af[i] = static_cast<float>(static_cast<int>((i * 13 + 7) % 19) - 9) * 0.04f;
+        auto* bp = static_cast<uint8_t*>(xb->host_ptr());
+        for (uint32_t r = 0; r < N; ++r) {
+            for (uint32_t blk = 0; blk < K / 32u; ++blk) {
+                uint8_t* pblk = bp + static_cast<std::size_t>(r) * rb + blk * 17u;
+                pblk[0] = static_cast<uint8_t>(124u + ((r + blk) & 3u)); // E8M0 scale ~0.125..1.0
+                for (uint32_t j = 0; j < 16u; ++j)
+                    pblk[1 + j] = static_cast<uint8_t>((((r + j) & 0xFu) << 4u) | ((r * 3 + blk + j) & 0xFu));
+            }
+        }
+        std::memcpy(ca->host_ptr(), xa->host_ptr(), ca->size_bytes());
+        std::memcpy(cb->host_ptr(), xb->host_ptr(), cb->size_bytes());
+        si::GemmParams gp{.M = M, .N = N, .K = K, .trans_b = true, .b_dtype = si::DType::MXFP4};
+        SI_CHECK(xdna->op_gemm(xdna->default_stream(), *xa, *xb, *xc, gp).is_ok());
+        SI_CHECK(cpu->op_gemm(cpu->default_stream(), *ca, *cb, *cc, gp).is_ok());
+        const auto* got = static_cast<const float*>(xc->host_ptr());
+        const auto* ref = static_cast<const float*>(cc->host_ptr());
+        float md = 0.0f, mr = 1e-6f;
+        for (std::size_t i = 0; i < static_cast<std::size_t>(M) * N; ++i) {
+            md = std::max(md, std::fabs(got[i] - ref[i]));
+            mr = std::max(mr, std::fabs(ref[i]));
+        }
+        std::cout << "  [OK] xdna:0 AIE2 MXFP4 (136x512x512) vs cpu:0 rel=" << (md / mr) << "\n";
+        SI_CHECK((md / mr) < 0.015f);
+    }
+
+    // 10. Verify hip:0 fused F16 preq in op_add_rmsnorm -> op_gemm (Q4_K, M=16, K=512) vs cpu:0
+    if (si::Device* hip = reg.find_device("hip:0"); hip && reg.find_device("cpu:0")) {
+        si::Device* cpu = reg.find_device("cpu:0");
+        constexpr uint32_t M = 16, N = 256, K = 512;
+        const std::size_t rb = si::dtype_nbytes(si::DType::Q4_K, K);
+        std::vector<float> a_h(M * K), b_h(M * K), w_h(K);
+        for (std::size_t i = 0; i < a_h.size(); ++i) {
+            a_h[i] = std::sin(static_cast<float>(i) * 0.043f) * 0.6f;
+            b_h[i] = std::cos(static_cast<float>(i) * 0.061f) * 0.4f;
+        }
+        for (uint32_t i = 0; i < K; ++i) w_h[i] = 0.9f + 0.1f * std::sin(static_cast<float>(i) * 0.07f);
+        std::vector<uint8_t> wq(N * rb);
+        for (uint32_t r = 0; r < N; ++r) {
+            for (uint32_t blk = 0; blk < K / 256u; ++blk) {
+                uint8_t* pblk = wq.data() + static_cast<std::size_t>(r) * rb + blk * 144u;
+                pblk[0] = 0x00; pblk[1] = 0x2C; pblk[2] = 0x00; pblk[3] = 0x28;
+                for (uint32_t j = 0; j < 12u; ++j) pblk[4 + j] = static_cast<uint8_t>(1u + ((r + j) & 7u));
+                for (uint32_t j = 0; j < 128u; ++j) pblk[16 + j] = static_cast<uint8_t>((((r + j) & 0xFu) << 4u) | ((r * 3 + j) & 0xFu));
+            }
+        }
+        auto ga = *hip->allocate(M * K * 4), gb = *hip->allocate(M * K * 4), gw = *hip->allocate(K * 4);
+        auto gh = *hip->allocate(M * K * 4), gy = *hip->allocate(M * K * 4), gwq = *hip->allocate(wq.size()), gc = *hip->allocate(M * N * 4);
+        SI_CHECK(hip->copy_to_device(*ga, 0, a_h.data(), M * K * 4).is_ok());
+        SI_CHECK(hip->copy_to_device(*gb, 0, b_h.data(), M * K * 4).is_ok());
+        SI_CHECK(hip->copy_to_device(*gw, 0, w_h.data(), K * 4).is_ok());
+        SI_CHECK(hip->copy_to_device(*gwq, 0, wq.data(), wq.size()).is_ok());
+        SI_CHECK(hip->op_add_rmsnorm(hip->default_stream(), *ga, *gb, *gw, *gh, *gy,
+                                     {.rows = M, .cols = K, .eps = 1e-6f, .add_one = false}).is_ok());
+        SI_CHECK(hip->op_gemm(hip->default_stream(), *gy, *gwq, *gc,
+                              {.M = M, .N = N, .K = K, .trans_b = true, .b_dtype = si::DType::Q4_K, .reuse_a_preq = true}).is_ok());
+        SI_CHECK(hip->synchronize().is_ok());
+        std::vector<float> got(M * N);
+        SI_CHECK(hip->copy_from_device(got.data(), *gc, 0, M * N * 4).is_ok());
+
+        auto ca = *cpu->allocate(M * K * 4), cb = *cpu->allocate(M * K * 4), cw = *cpu->allocate(K * 4);
+        auto ch = *cpu->allocate(M * K * 4), cy = *cpu->allocate(M * K * 4), cwq = *cpu->allocate(wq.size()), cc = *cpu->allocate(M * N * 4);
+        std::memcpy(ca->host_ptr(), a_h.data(), M * K * 4);
+        std::memcpy(cb->host_ptr(), b_h.data(), M * K * 4);
+        std::memcpy(cw->host_ptr(), w_h.data(), K * 4);
+        std::memcpy(cwq->host_ptr(), wq.data(), wq.size());
+        SI_CHECK(cpu->op_add_rmsnorm(cpu->default_stream(), *ca, *cb, *cw, *ch, *cy,
+                                     {.rows = M, .cols = K, .eps = 1e-6f, .add_one = false}).is_ok());
+        SI_CHECK(cpu->op_gemm(cpu->default_stream(), *cy, *cwq, *cc,
+                              {.M = M, .N = N, .K = K, .trans_b = true, .b_dtype = si::DType::Q4_K}).is_ok());
+        const auto* ref = static_cast<const float*>(cc->host_ptr());
+        float md = 0.0f, mr = 1e-6f;
+        for (std::size_t i = 0; i < M * N; ++i) {
+            md = std::max(md, std::fabs(got[i] - ref[i]));
+            mr = std::max(mr, std::fabs(ref[i]));
+        }
+        std::cout << "  [OK] hip:0 fused add_rmsnorm->F16 preq->Q4_K WMMA (16x256x512) rel=" << (md / mr) << "\n";
+        SI_CHECK((md / mr) < 5e-3f);
     }
 
     std::cout << "PASS test_xdna_dmabuf\n";

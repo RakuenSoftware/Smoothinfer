@@ -11,6 +11,7 @@
 #include <span>
 #include <string>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 #include "comm/comm_group.h"
@@ -288,12 +289,15 @@ private:
         WeightBuf attn_norm;
         WeightBuf wq, wk, wv, wo;
         WeightBuf attn_gate;         // Optional separate attention output gate (Muse Glimmer self_attn.gate_proj)
-        WeightBuf bq, bk, bv;        // Optional Qwen2 biases
+        WeightBuf bq, bk, bv, bo;    // Optional attention Q/K/V/O biases
         WeightBuf q_norm, k_norm;    // Optional Qwen3/Gemma3/Qwen4 QK RMSNorm
         WeightBuf post_attn_norm;    // Optional Gemma 2/3/4 post-attention RMSNorm
         bool attn_has_output_gate = false;
         uint32_t layer_head_dim = 0; // Per-layer head_dim (Gemma 4: 256 sliding / 512 global)
         bool attn_k_eq_v = false;    // Gemma 4 global attention: V shares K projection pre-RoPE
+        bool has_own_kv = true;      // False for Gemma 4 E2B/E4B trailing shared-KV layers
+        // Optional Gemma 4 E2B/E4B Per-Layer Embedding (PLE) layer projections
+        WeightBuf g4_ple_inp_gate, g4_ple_proj, g4_ple_post_norm;
 
         // Optional Qwen4-Exp Hyper-Connections (replace attn_norm / ffn_norm & residual adds)
         HcWeights hc_attn;
@@ -320,8 +324,6 @@ private:
 
         // Optional Qwen4-Exp Per-Layer Embedding (PLE) layer weights
         PleLayerWeights ple;
-        // Optional Gemma 4 E2B/E4B Per-Layer Input (PLE) layer weights
-        WeightBuf g4_ple_inp_gate, g4_ple_proj, g4_ple_post_norm;
 
         // Optional DeepSeek Multi-Head Latent Attention (MLA) projections
         WeightBuf wq_a, q_a_norm, wq_b;
@@ -361,8 +363,12 @@ private:
             Device::Nvfp4PlanarInfo down_meta{};
             bool pinned = false;
         } streamed_ffn;
+        // Optional GPU-accelerated async-streamed prefill (M>=16) for CPU-overflow dense layers (e.g. Gemma 4 31B on UMA APU)
+        bool cpu_stream_ffn_ready = false;
+        bool cpu_stream_ffn_pinned = false;
         // MoE FFN
         WeightBuf moe_router;
+        WeightBuf moe_router_bias;    // Optional MoE router logit bias [E] F32 (GPT-OSS / Mixtral-bias)
         WeightBuf moe_exp_probs_b;    // Optional router selection bias [E] F32 (NemoChonk)
         std::vector<float> moe_exp_probs_b_host;
         WeightBuf moe_latent_down;    // Optional latent MoE projection [moe_latent_size, H]
@@ -392,10 +398,14 @@ private:
 
     // Runs trunk layers [0..num_layers-1] returning final hidden state buffer on cur_dev.
     StatusOr<std::pair<Device*, BufferPtr>> forward_trunk(std::span<const int32_t> tokens,
-                                                          uint32_t pos_offset);
+                                                          uint32_t pos_offset,
+                                                          bool prune_shared_kv_to_last = false,
+                                                          bool skip_shared_kv_layers = false);
     StatusOr<std::pair<Device*, BufferPtr>> forward_trunk_from_embeddings(
         Device* cur_dev, BufferPtr h_buf, uint32_t seq_q, uint32_t pos_offset,
-        std::span<const int32_t> tokens = {});
+        std::span<const int32_t> tokens = {},
+        bool prune_shared_kv_to_last = false,
+        bool skip_shared_kv_layers = false);
     Status run_lm_head_last_device(Device* cur_dev, Buffer& h_buf, uint32_t seq_q,
                                    Device*& out_ldev, BufferPtr& out_logits_buf);
     StatusOr<std::vector<float>> finalize_logits_from_device(Device& ldev, const Buffer& logits_buf);
@@ -405,7 +415,8 @@ private:
     // Dual-GPU P2P Tensor Parallelism (TP=2) for MoE / Qwen4 / NemoChonk (implemented in transformer_tp2.cpp)
     Status load_tp2_model(const ModelArchive& archive);
     StatusOr<std::pair<Device*, BufferPtr>> forward_trunk_tp2(
-        BufferPtr h_buf0, uint32_t seq_q, uint32_t pos_offset, std::span<const int32_t> tokens);
+        BufferPtr h_buf0, uint32_t seq_q, uint32_t pos_offset, std::span<const int32_t> tokens,
+        bool prune_shared_kv_to_last = false, bool skip_shared_kv_layers = false);
     Status run_hybrid_moe_tp2(uint32_t layer_idx,
                               const Buffer& exp_in0, const Buffer& exp_in1,
                               Buffer& exp_out0, Buffer& exp_out1,
@@ -461,6 +472,7 @@ private:
         WeightBuf* target = nullptr;
         BufferPtr orig_buf;
         DType orig_dtype = DType::F32;
+        float orig_tensor_scale = 1.0f;
     };
 
     // Tier 1: Unified Dynamic GPU Hot-Expert VRAM Cache shared across all host-backed MoE layers
@@ -638,7 +650,7 @@ private:
         Device* npu_peer_gpu = nullptr;
         // Hyper-Connection & GDN & MoE & PLE scratch
         BufferPtr hc_n, hc_lo_inj, hc_lo, hc_inj, hc_inj_b, hc_gate, hc_x, ple_emb;
-        BufferPtr g4_ple_all, g4_ple_slice, g4_ple_gate, g4_ple_act, g4_ple_proj, g4_ple_out;
+        BufferPtr g4_ple_tok, g4_ple_all, g4_ple_layer, g4_ple_slice, g4_ple_gate, g4_ple_act, g4_ple_proj, g4_ple_out;
         BufferPtr tp_packed_ar;
         BufferPtr gdn_qkvz, gdn_ba, gdn_out;
         BufferPtr moe_logits, moe_out, shexp_gate, shexp_up, shexp_act, shexp_out, shexp_sg;
@@ -646,9 +658,9 @@ private:
         // Persistent HostPinned staging & GPU cache dispatch buffers for hybrid MXFP4 MoE
         BufferPtr moe_rl_pin[2], moe_lat_pin[2], moe_out_pin[2];
         BufferPtr moe_gpu_ids, moe_gpu_w, moe_gpu_slot_map, moe_gpu_meta_pin, moe_host_part;
-        // Double-buffered PCIe 5.0 streaming GPU MXFP4 prefill tile buffers (2 x 16 experts)
-        BufferPtr moe_stream_up[2], moe_stream_dn[2];
-        BufferPtr moe_stream_pin_up[2], moe_stream_pin_dn[2];
+        // Double-buffered PCIe streaming GPU MXFP4/NVFP4 prefill tile buffers (2 x 12 experts)
+        BufferPtr moe_stream_gate[2], moe_stream_up[2], moe_stream_dn[2];
+        BufferPtr moe_stream_pin_gate[2], moe_stream_pin_up[2], moe_stream_pin_dn[2];
         BufferPtr moe_stream_ids[2], moe_stream_w[2];
         BufferPtr moe_stream_pin_meta;
     };
@@ -914,6 +926,7 @@ private:
     std::vector<std::pair<Device*, void*>> pinned_ram_regs_;
     bool ram_full_pinned_ = false;
     std::vector<uint8_t> ple_ram_buf_;
+    WeightBuf g4_ple_model_proj_, g4_ple_proj_norm_;
     PleTableView ple_table_{};
     PleState ple_state_{};
     PleTableView host_tok_embd_{};  // Non-empty when token_embd is kept zero-copy on host to save VRAM
@@ -999,8 +1012,6 @@ private:
     BufferPtr weightless_emb_norm_buf_; // [H] F32 ones for GPU weightless embedding RMSNorm (Muse Glimmer)
     // Gemma 4 E2B/E4B Per-Layer Input (PLE) global weights
     bool g4_ple_active_ = false;
-    WeightBuf g4_ple_model_proj_;
-    WeightBuf g4_ple_proj_norm_;  // Pre-scaled by 1/sqrt(2)
     uint8_t prune_shared_kv_mode_ = 0u; // 0=off, 1=slice last token at n_own, 2=break at n_own (non-final prefill chunk)
     bool last_trunk_pruned_ = false;
     // DFlash2 block-diffusion drafter state
@@ -1013,6 +1024,19 @@ private:
     std::vector<uint32_t> streamed_ffn_layers_;
     BufferPtr ffn_stream_stage_[2];
     Device* ffn_stream_dev_ = nullptr;
+    // Double-buffered pinned-RAM PCIe -> GPU prefill streaming for CPU-offloaded dense layers (e.g. Gemma 4 31B!)
+    Device* dense_prefill_gpu_ = nullptr;
+    BufferPtr dense_stream_stage_[2];
+    BufferPtr dense_stream_a_;
+    BufferPtr dense_stream_c_;
+    BufferPtr dense_ffn_gate_;
+    BufferPtr dense_ffn_up_;
+    BufferPtr dense_ffn_act_;
+    std::unordered_set<const void*> pinned_dense_ptrs_;
+    std::unordered_map<const void*, float> dense_nvfp4_uniform_d_;
+    bool pin_dense_host_once(Device& gdev, void* ptr, std::size_t bytes);
+    float query_dense_nvfp4_uniform_d(const WeightBuf& w);
+    void release_dense_stream_scratch() noexcept;
     Status lookup_raw_embedding_host(int32_t tok, float* dst);
     StatusOr<std::vector<int32_t>> generate_dflash2(
         std::span<const int32_t> prompt_tokens,
@@ -1022,5 +1046,27 @@ private:
     mutable CoSlot co_gpu_slot_;
     mutable CoSlot co_npu_slot_;
 };
+
+// Decide whether an offloaded Per-Layer Embedding (PLE) table should be copied into heap RAM
+// versus kept as zero-copy host mmap. On unified-memory APUs (e.g. Radeon 780M), GPU trunk weights
+// share the same physical MemAvailable pool, so we reserve min(total_trunk_bytes, free_vram)
+// before committing a large PLE table to heap RAM to prevent evicting GPU layers into NVMe Tier 3.
+inline bool should_preload_ple_to_ram(uint64_t ple_bytes,
+                                      uint64_t avail_ram,
+                                      uint64_t total_trunk_bytes,
+                                      uint64_t free_vram,
+                                      bool unified_memory) noexcept {
+    constexpr uint64_t kSmallPleBytes = 64ULL * 1024ULL * 1024ULL;
+    constexpr uint64_t kBaseHeadroom  = 2ULL * 1024ULL * 1024ULL * 1024ULL;
+    if (ple_bytes <= kSmallPleBytes) return true;
+    // Always prioritize MoE experts / trunk weights in RAM over large PLE tables:
+    //  - On unified-memory APUs, both GPU VRAM weights and host-RAM experts draw from avail_ram -> reserve total_trunk_bytes.
+    //  - On discrete GPUs, overflow experts beyond free_vram need host RAM (Regime 2) -> reserve (total_trunk_bytes - free_vram).
+    const uint64_t expert_ram_reserve = unified_memory
+        ? total_trunk_bytes
+        : ((total_trunk_bytes > free_vram) ? (total_trunk_bytes - free_vram) : 0ULL);
+    const uint64_t need = ple_bytes + kBaseHeadroom + expert_ram_reserve;
+    return need >= ple_bytes && avail_ram >= need;
+}
 
 } // namespace si

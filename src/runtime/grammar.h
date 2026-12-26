@@ -58,14 +58,17 @@ public:
     // Returns true if the grammar is currently in an accepting terminal state (EOS allowed).
     virtual bool is_complete() const noexcept = 0;
 
-    // Returns true if emitting `token_id` (or `eos_id`) is valid from the current state.
-    virtual bool accepts_token(int32_t token_id, int32_t eos_id) const noexcept = 0;
+    // Returns true if emitting `token_id` (or `eos_id` / any `extra_eos_ids`) is valid from the current state.
+    virtual bool accepts_token(int32_t token_id, int32_t eos_id,
+                               std::span<const int32_t> extra_eos_ids = {}) const noexcept = 0;
 
     // Masks all disallowed tokens in `logits` to -infinity in-place.
-    virtual void mask_logits(std::span<float> logits, int32_t eos_id) const = 0;
+    virtual void mask_logits(std::span<float> logits, int32_t eos_id,
+                             std::span<const int32_t> extra_eos_ids = {}) const = 0;
 
     // Commits the sampled token and advances grammar state.
-    virtual void commit_token(int32_t token_id, int32_t eos_id) = 0;
+    virtual void commit_token(int32_t token_id, int32_t eos_id,
+                              std::span<const int32_t> extra_eos_ids = {}) = 0;
 };
 
 // Zero-dependency incremental JSON Schema + Tool-Call pushdown grammar engine.
@@ -91,9 +94,12 @@ public:
 
     bool is_unconstrained() const noexcept override;
     bool is_complete() const noexcept override;
-    bool accepts_token(int32_t token_id, int32_t eos_id) const noexcept override;
-    void mask_logits(std::span<float> logits, int32_t eos_id) const override;
-    void commit_token(int32_t token_id, int32_t eos_id) override;
+    bool accepts_token(int32_t token_id, int32_t eos_id,
+                       std::span<const int32_t> extra_eos_ids = {}) const noexcept override;
+    void mask_logits(std::span<float> logits, int32_t eos_id,
+                     std::span<const int32_t> extra_eos_ids = {}) const override;
+    void commit_token(int32_t token_id, int32_t eos_id,
+                      std::span<const int32_t> extra_eos_ids = {}) override;
 
     // Direct byte-string helpers (used for deterministic unit tests and inspection).
     bool accepts_bytes(std::string_view piece) const noexcept;

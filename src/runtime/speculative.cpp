@@ -34,7 +34,6 @@ StatusOr<std::vector<int32_t>> SpeculativeDecoder::generate(
     target_.reset_kv();
     draft_.reset_kv();
 
-    const int32_t eos_id = target_.config().eos_token_id;
     std::vector<int32_t> generated;
     generated.reserve(max_new_tokens);
     if (max_new_tokens == 0) return generated;
@@ -60,7 +59,7 @@ StatusOr<std::vector<int32_t>> SpeculativeDecoder::generate(
     generated.push_back(last_tok);
     ++stats_.total_generated;
     if (on_token) on_token(last_tok);
-    if (last_tok == eos_id || generated.size() >= max_new_tokens) {
+    if (target_.config().is_eos_token(last_tok) || generated.size() >= max_new_tokens) {
         return generated;
     }
 
@@ -69,7 +68,7 @@ StatusOr<std::vector<int32_t>> SpeculativeDecoder::generate(
     int32_t pending_draft_tok = 0;
 
     // 2. Speculative draft -> parallel verify -> exact rollback loop.
-    while (generated.size() < max_new_tokens && last_tok != eos_id) {
+    while (generated.size() < max_new_tokens && !target_.config().is_eos_token(last_tok)) {
         const uint32_t remaining = max_new_tokens - static_cast<uint32_t>(generated.size());
         const uint32_t k_steps = std::min(draft_k_, remaining);
 
@@ -92,7 +91,7 @@ StatusOr<std::vector<int32_t>> SpeculativeDecoder::generate(
             draft_toks.push_back(cur);
             i_start = 1;
         }
-        if (draft_toks.empty() || draft_toks.back() != eos_id) {
+        if (draft_toks.empty() || !target_.config().is_eos_token(draft_toks.back())) {
             for (uint32_t i = i_start; i < k_steps; ++i) {
                 auto tok_or = draft_.forward_decode_greedy_fast(cur, dpos);
                 if (tok_or) {
@@ -105,7 +104,7 @@ StatusOr<std::vector<int32_t>> SpeculativeDecoder::generate(
                 }
                 ++dpos;
                 draft_toks.push_back(cur);
-                if (cur == eos_id) break;
+                if (target_.config().is_eos_token(cur)) break;
             }
         }
         const uint32_t actual_k = static_cast<uint32_t>(draft_toks.size());
@@ -130,7 +129,7 @@ StatusOr<std::vector<int32_t>> SpeculativeDecoder::generate(
                 ++stats_.draft_accepted;
                 ++stats_.total_generated;
                 if (on_token) on_token(t_tok);
-                if (t_tok == eos_id || generated.size() >= max_new_tokens) {
+                if (target_.config().is_eos_token(t_tok) || generated.size() >= max_new_tokens) {
                     return generated;
                 }
             } else {

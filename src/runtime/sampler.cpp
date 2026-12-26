@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <unordered_map>
 #include <vector>
 
 #include "runtime/grammar.h"
@@ -121,6 +122,36 @@ int32_t greedy_argmax(std::span<const float> logits) noexcept {
 }
 
 } // namespace
+
+void Sampler::apply_penalties(std::span<float> logits, std::span<const int32_t> history) const {
+    if (!cfg_.has_penalties() || logits.empty() || history.empty()) return;
+
+    std::unordered_map<int32_t, uint32_t> counts;
+    counts.reserve(history.size());
+    for (int32_t tok : history) {
+        if (tok >= 0 && static_cast<std::size_t>(tok) < logits.size()) {
+            ++counts[tok];
+        }
+    }
+
+    const bool use_rep = (cfg_.repetition_penalty != 1.0f && cfg_.repetition_penalty > 0.0f);
+    const bool use_freq = (cfg_.frequency_penalty != 0.0f);
+    const bool use_pres = (cfg_.presence_penalty != 0.0f);
+
+    for (const auto& [tok, cnt] : counts) {
+        float& l = logits[static_cast<std::size_t>(tok)];
+        if (!std::isfinite(l)) continue;
+        if (use_rep) {
+            l = (l > 0.0f) ? (l / cfg_.repetition_penalty) : (l * cfg_.repetition_penalty);
+        }
+        if (use_freq) {
+            l -= cfg_.frequency_penalty * static_cast<float>(cnt);
+        }
+        if (use_pres) {
+            l -= cfg_.presence_penalty;
+        }
+    }
+}
 
 int32_t Sampler::sample(std::span<const float> logits) {
     if (logits.empty()) return 0;
@@ -259,7 +290,8 @@ std::pair<bool, int32_t> Sampler::verify_speculative_from_candidates(
     return {false, last_non_draft};
 }
 
-int32_t Sampler::sample(std::span<const float> logits, GrammarConstraint* grammar, int32_t eos_id) {
+int32_t Sampler::sample(std::span<const float> logits, GrammarConstraint* grammar, int32_t eos_id,
+                        std::span<const int32_t> extra_eos_ids) {
     if (!grammar || logits.empty()) {
         return sample(logits);
     }
@@ -267,24 +299,24 @@ int32_t Sampler::sample(std::span<const float> logits, GrammarConstraint* gramma
     // Zero-overhead pass-through when grammar is currently unconstrained (e.g. AutoWatch free text).
     if (grammar->is_unconstrained()) {
         const int32_t tok = sample(logits);
-        grammar->commit_token(tok, eos_id);
+        grammar->commit_token(tok, eos_id, extra_eos_ids);
         return tok;
     }
 
     // Ultra-fast greedy speculative path: check argmax first (~1 us, zero vocab scan!).
     if (cfg_.temperature <= 1e-6f) {
         const int32_t top1 = greedy_argmax(logits);
-        if (grammar->accepts_token(top1, eos_id)) {
-            grammar->commit_token(top1, eos_id);
+        if (grammar->accepts_token(top1, eos_id, extra_eos_ids)) {
+            grammar->commit_token(top1, eos_id, extra_eos_ids);
             return top1;
         }
     }
 
     // Full first-byte-indexed grammar logit masking.
     std::vector<float> masked(logits.begin(), logits.end());
-    grammar->mask_logits(masked, eos_id);
+    grammar->mask_logits(masked, eos_id, extra_eos_ids);
     const int32_t chosen = sample(masked);
-    grammar->commit_token(chosen, eos_id);
+    grammar->commit_token(chosen, eos_id, extra_eos_ids);
     return chosen;
 }
 

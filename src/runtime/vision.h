@@ -18,6 +18,8 @@ struct RgbImage {
     std::vector<float> rgb;  // [height * width * 3]
 
     static StatusOr<RgbImage> load_ppm(const std::string& path);
+    static StatusOr<RgbImage> load_bmp(const std::string& path);
+    static StatusOr<RgbImage> load_file(const std::string& path);
     static RgbImage from_rgb_u8(uint32_t w, uint32_t h, const uint8_t* data);
     RgbImage resize_bilinear(uint32_t dst_w, uint32_t dst_h) const;
 };

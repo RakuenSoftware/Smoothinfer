@@ -313,7 +313,7 @@ void main() {
             uint blk  = kk >> 5u;
             uint boff = (n_g * nb32 + blk) * 17u;
             uint e    = read_u8(boff);
-            float sc  = uintBitsToFloat((e < 2u) ? (0x00400000u << e) : (e << 23u));
+            float sc  = (e == 255u) ? 0.0 : uintBitsToFloat((e < 2u) ? (0x00400000u << e) : (e << 23u));
             for (uint g = 0u; g < 4u; ++g) {
                 uint w = read_u32(boff + 1u + (g << 2u));
                 sB[sb_dst + (g << 1u) + 0u] = pack_f16_rte(vec2(kFp4Lut[w & 0x0Fu], kFp4Lut[(w >> 8u) & 0x0Fu]) * sc);

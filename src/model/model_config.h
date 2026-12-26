@@ -17,7 +17,25 @@ enum class ModelFormat : uint32_t {
     Unknown = 0,
     Gguf,
     Safetensors,
+    Rad,
+    Strata,
+    Basalt,
+    Onnx,
+    PyTorch,
 };
+
+inline const char* model_format_name(ModelFormat fmt) noexcept {
+    switch (fmt) {
+        case ModelFormat::Gguf:        return "GGUF";
+        case ModelFormat::Safetensors: return "Safetensors";
+        case ModelFormat::Rad:         return "RAD";
+        case ModelFormat::Strata:      return "Strata";
+        case ModelFormat::Basalt:      return "Basalt";
+        case ModelFormat::Onnx:        return "ONNX";
+        case ModelFormat::PyTorch:     return "PyTorch";
+        default:                       return "Unknown";
+    }
+}
 
 struct ModelConfig {
     std::string arch = "llama";  // llama, qwen2, qwen3, qwen3moe, gemma, gemma2, gemma3, mistral, deepseek2
@@ -50,6 +68,7 @@ struct ModelConfig {
     float qk_scale_factor = 1.0f;          // Query scale multiplier after Q RMSNorm (Muse Glimmer=3.87)
     float post_norm_eps = 0.0f;            // Optional distinct eps for post-attn/post-FFN norms (Muse Glimmer=1e-8)
     float output_multiplier = 1.0f;        // Pre-softcap logits scale multiplier (Muse Glimmer=0.196116)
+    float residual_multiplier = 1.0f;      // Residual branch multiplier (IBM Granite 3/4)
     float embedding_scale = 1.0f;          // sqrt(hidden_size) for Gemma
     uint32_t sliding_window = 0;           // 0 = full causal; >0 = sliding window size
     uint32_t sliding_window_pattern = 0;   // 0 = all layers use sliding_window; N>0 = every Nth layer is global
@@ -62,15 +81,15 @@ struct ModelConfig {
     std::vector<uint8_t> layer_is_full_attn; // Optional per-layer full-attention mask from layer_types
     std::vector<uint32_t> layer_head_dim;  // Optional per-layer head_dim (Gemma 4: 256 sliding / 512 global)
     std::vector<uint32_t> layer_rope_dim;  // Optional per-layer partial RoPE dim (Gemma 4: 256 sliding / 128 global)
+    std::vector<uint8_t> layer_rope_proportional; // Optional per-layer proportional RoPE flag (Gemma 4 global attn)
+    uint32_t num_kv_shared_layers = 0;     // Trailing layers sharing KV cache with earlier layers (Gemma 4 E2B/E4B)
+    std::vector<uint32_t> layer_kv_source; // Per-layer physical KV cache owner (layer_kv_source[l] == l if own KV)
+    uint32_t gemma4_ple_dim = 0;           // Gemma 4 E2B/E4B hidden_size_per_layer_input (0 when absent)
     bool has_v_norm = false;               // Parameter-free per-head RMSNorm on V (Gemma 4)
     bool attn_k_eq_v = false;              // Global full-attention layers tie V = K pre-RoPE (Gemma 4)
     float attn_scale = 0.0f;               // Explicit attention dot-product scale (0 = 1/sqrt(hd); Gemma 4 = 1.0)
     bool parallel_dense_and_moe = false;   // Parallel dense MLP + sparse MoE per layer (Gemma 4 26B-A4B)
     bool gemma4_router = false;            // Gemma 4 router: weightless RMSNorm * router_scale / sqrt(H) + per_expert_scale
-    bool proportional_rope = false;        // Gemma 4 proportional RoPE on partial-rotary full-attention layers
-    uint32_t gemma4_ple_dim = 0;           // Gemma 4 E2B/E4B per-layer input dim (e.g. 256)
-    uint32_t num_kv_shared_layers = 0;     // Gemma 4 E2B/E4B trailing layers sharing earlier KV caches
-    std::vector<int32_t> layer_kv_source;  // -1 = owns KV cache; >=0 = source layer index for shared KV
 
     // DeepSeek Multi-Head Latent Attention (MLA) parameters (0 when standard MHA/GQA)
     uint32_t kv_lora_rank = 0;
@@ -138,8 +157,9 @@ struct ModelConfig {
     std::vector<int64_t> ple_head_offsets;
     std::vector<int64_t> ple_head_vocab_sizes;
 
-    // Safetensors quantization metadata (awq / gptq / fp8)
+    // Safetensors / vLLM quantization metadata (awq / gptq / fp8 / compressed-tensors / modelopt / mxfp4 / quark / mlx / exl3 / bnb)
     std::string quant_method;
+    std::string quant_format;            // compressed-tensors format (e.g. mxfp4-pack-quantized, nvfp4-pack-quantized, pack-quantized)
     uint32_t quant_bits = 4;
     uint32_t quant_group_size = 128;
     bool quant_sym = false;
@@ -148,6 +168,15 @@ struct ModelConfig {
 
     int32_t bos_token_id = 1;
     int32_t eos_token_id = 2;
+    std::vector<int32_t> eos_token_ids;    // Additional stop/EOS token IDs (Llama-3 eot_id, Qwen im_end, Gemma end_of_turn)
+
+    bool is_eos_token(int32_t tok) const noexcept {
+        if (tok == eos_token_id) return true;
+        for (int32_t id : eos_token_ids) {
+            if (tok == id) return true;
+        }
+        return false;
+    }
 
     bool is_moe() const noexcept { return num_experts > 0 && num_experts_per_tok > 0; }
     bool is_mla() const noexcept { return kv_lora_rank > 0; }
@@ -174,6 +203,15 @@ struct ModelConfig {
     }
     uint32_t layer_rdim(uint32_t l) const noexcept {
         return (l < layer_rope_dim.size()) ? layer_rope_dim[l] : rope_dim;
+    }
+    bool layer_is_rope_proportional(uint32_t l) const noexcept {
+        return l < layer_rope_proportional.size() && layer_rope_proportional[l] != 0u;
+    }
+    uint32_t layer_kv_src(uint32_t l) const noexcept {
+        return (l < layer_kv_source.size()) ? layer_kv_source[l] : l;
+    }
+    bool layer_has_kv(uint32_t l) const noexcept {
+        return layer_kv_source.empty() || l >= layer_kv_source.size() || layer_kv_source[l] == l;
     }
     bool is_full_attn_layer(uint32_t l) const noexcept {
         if (l < layer_is_full_attn.size()) return layer_is_full_attn[l] != 0u;
@@ -207,7 +245,7 @@ struct ModelConfig {
         return layer_theta(l) <= 0.0f;
     }
     int32_t kv_source_layer(uint32_t l) const noexcept {
-        return (l < layer_kv_source.size()) ? layer_kv_source[l] : -1;
+        return (l < layer_kv_source.size() && layer_kv_source[l] != l) ? static_cast<int32_t>(layer_kv_source[l]) : -1;
     }
     bool is_ple_layer(uint32_t l) const noexcept {
         for (uint32_t pl : ple_layers) {
@@ -231,6 +269,7 @@ struct TokenizerSpec {
     std::vector<std::string> vocab;
     std::vector<float> scores;
     std::vector<std::string> merges;  // "a b" pairs for BPE
+    std::vector<int32_t> special_token_ids;  // Explicit control/special token IDs (GGUF token_type==3, HF added_tokens special, Tekken)
     std::string chat_template;        // Jinja2 chat template from GGUF or tokenizer_config.json
     int32_t bos_id = 1;
     int32_t eos_id = 2;
@@ -246,7 +285,7 @@ struct ModelArchive {
     TokenizerSpec tokenizer{};
     std::unordered_map<std::string, WeightTensor> tensors;
     std::vector<MmapFile> mapped_files;
-    std::vector<std::shared_ptr<std::vector<uint8_t>>> owned_buffers;  // Unpacked AWQ/GPTQ/FP8/MXFP4 weights
+    std::vector<std::shared_ptr<std::vector<uint8_t>>> owned_buffers;  // Unpacked / re-packed weights
 
     const WeightTensor* find_tensor(const std::string& name) const noexcept {
         auto it = tensors.find(name);
@@ -260,7 +299,12 @@ struct ModelArchive {
     }
 };
 
-// Auto-detects GGUF vs HuggingFace Safetensors directory/file and loads via mmap.
+// Auto-detects GGUF, Smooth-Radiance (.rad), Strata (.strata / pack dir), Basalt (.basalt),
+// ONNX (.onnx), PyTorch ZIP (.pt/.pth/.bin), or HuggingFace/vLLM/MXFP4/EXL3/BnB/MLX Safetensors
+// via magic bytes, directory markers, and extension.
 StatusOr<std::unique_ptr<ModelArchive>> load_model_archive(const std::string& path);
+
+// Canonicalizes VLM/Mistral/Llama tensor names & splits fused QKV/gate_up/3D-MoE projections.
+void normalize_archive_tensors(ModelArchive& archive);
 
 } // namespace si

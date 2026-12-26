@@ -35,12 +35,17 @@ public:
     uint32_t seq_len() const noexcept { return current_len_; }
     uint32_t max_seq_len() const noexcept { return max_seq_len_; }
     uint32_t num_layers() const noexcept { return static_cast<uint32_t>(layers_.size()); }
+    uint32_t phys_layer(uint32_t layer) const noexcept {
+        return (layer < kv_source_.size()) ? kv_source_[layer] : layer;
+    }
     uint32_t num_shards(uint32_t layer) const noexcept {
-        return layer < layers_.size() ? static_cast<uint32_t>(layers_[layer].shards.size()) : 0u;
+        const uint32_t pl = phys_layer(layer);
+        return pl < layers_.size() ? static_cast<uint32_t>(layers_[pl].shards.size()) : 0u;
     }
     Device* shard_device(uint32_t layer, uint32_t shard_idx = 0) const noexcept {
-        if (layer >= layers_.size() || shard_idx >= layers_[layer].shards.size()) return nullptr;
-        return layers_[layer].shards[shard_idx].device;
+        const uint32_t pl = phys_layer(layer);
+        if (pl >= layers_.size() || shard_idx >= layers_[pl].shards.size()) return nullptr;
+        return layers_[pl].shards[shard_idx].device;
     }
     uint32_t num_allocated_blocks() const noexcept { return static_cast<uint32_t>(block_table_.size()); }
     uint64_t total_kv_bytes() const noexcept;
@@ -65,16 +70,16 @@ public:
 
     // Returns device-resident contiguous K and V buffers covering [0..total_len) on layer's device.
     const Buffer& k_buffer(uint32_t layer, uint32_t shard_idx = 0) const noexcept {
-        return *layers_[layer].shards[shard_idx].k_pool;
+        return *layers_[phys_layer(layer)].shards[shard_idx].k_pool;
     }
     const Buffer& v_buffer(uint32_t layer, uint32_t shard_idx = 0) const noexcept {
-        return *layers_[layer].shards[shard_idx].v_pool;
+        return *layers_[phys_layer(layer)].shards[shard_idx].v_pool;
     }
     Buffer& k_buffer_mut(uint32_t layer, uint32_t shard_idx = 0) noexcept {
-        return *layers_[layer].shards[shard_idx].k_pool;
+        return *layers_[phys_layer(layer)].shards[shard_idx].k_pool;
     }
     Buffer& v_buffer_mut(uint32_t layer, uint32_t shard_idx = 0) noexcept {
-        return *layers_[layer].shards[shard_idx].v_pool;
+        return *layers_[phys_layer(layer)].shards[shard_idx].v_pool;
     }
 
     const std::vector<uint32_t>& block_table() const noexcept { return block_table_; }
@@ -99,6 +104,7 @@ private:
     uint32_t current_len_ = 0;
     std::unique_ptr<std::mutex> block_mu_;
     std::vector<uint32_t> block_table_;
+    std::vector<uint32_t> kv_source_;
     std::vector<LayerKV> layers_;
 };
 

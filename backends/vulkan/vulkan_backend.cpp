@@ -15,6 +15,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "smoothinfer/ggml_decode.h"
 #include "smoothinfer/hal.h"
 
 // Embedded SPIR-V shaders generated at build time by glslc + EmbedSpirv.cmake.
@@ -186,6 +187,7 @@ public:
 
     ~VulkanDevice() override {
         if (device_ != VK_NULL_HANDLE) {
+            iq_lut_buf_.reset();
             {
                 std::lock_guard<std::mutex> lock(queue_mutex_);
                 (void)flush_batch_locked();
@@ -482,9 +484,9 @@ public:
         if (!(st = create_pipeline(spirv::silu_mul_f16_spv, spirv::silu_mul_f16_spv_words, 4, 8, pipe_silu_mul_f16_))) return st;
         if (!(st = create_pipeline(spirv::rmsnorm_spv, spirv::rmsnorm_spv_words, 3, 16, pipe_rmsnorm_, w32))) return st;
         if (!(st = create_pipeline(spirv::softmax_spv, spirv::softmax_spv_words, 2, 8, pipe_softmax_))) return st;
-        if (!(st = create_pipeline(spirv::rope_spv, spirv::rope_spv_words, 2, 24, pipe_rope_))) return st;
+        if (!(st = create_pipeline(spirv::rope_spv, spirv::rope_spv_words, 2, 28, pipe_rope_))) return st;
         if (!(st = create_pipeline(spirv::gemm_spv, spirv::gemm_spv_words, 3, 24, pipe_gemm_))) return st;
-        if (!(st = create_pipeline(spirv::gemm_quant_spv, spirv::gemm_quant_spv_words, 3, 24, pipe_gemm_quant_, w32))) return st;
+        if (!(st = create_pipeline(spirv::gemm_quant_spv, spirv::gemm_quant_spv_words, 4, 32, pipe_gemm_quant_, w32))) return st;
         if (has_subgroup_size_32_) {
             if (!(st = create_pipeline(spirv::gemm_quant_q8_0_spv, spirv::gemm_quant_q8_0_spv_words, 3, 24, pipe_gemm_quant_q8_0_, 32u))) return st;
             if (!(st = create_pipeline(spirv::gemm_quant_q4_k_spv, spirv::gemm_quant_q4_k_spv_words, 3, 24, pipe_gemm_quant_q4_k_, 32u))) return st;
@@ -557,7 +559,7 @@ public:
         if (has_subgroup_size_32_) {
             if (!(st = create_pipeline(spirv::qk_norm_rope_kv_store_spv, spirv::qk_norm_rope_kv_store_spv_words, 7, 40, pipe_qk_norm_rope_kv_store_, 32u))) return st;
         }
-        if (!(st = create_pipeline(spirv::embedding_spv, spirv::embedding_spv_words, 3, 20, pipe_embedding_))) return st;
+        if (!(st = create_pipeline(spirv::embedding_spv, spirv::embedding_spv_words, 4, 20, pipe_embedding_))) return st;
         if (!(st = create_pipeline(spirv::scale_bias_add_spv, spirv::scale_bias_add_spv_words, 2, 16, pipe_scale_bias_add_))) return st;
         if (has_subgroup_size_32_) {
             has_moe_nvfp4_ =
@@ -605,12 +607,26 @@ public:
         info_.supports_dmabuf = supports_dmabuf_;
         info_.coherent_host_group_id = info_.unified_memory ? 1u : 0u;
         info_.supported_ops = OpBit::CoreM0 | OpBit::MoeRoute;
+        // Upload read-only 33.9 KiB GGML IQ1/IQ2/IQ3 grid LUT buffer once for native GPU decoding.
+        {
+            std::vector<uint32_t> lut(8480u, 0u);
+            using namespace rad_ggml_tbl;
+            std::memcpy(lut.data() + 0u,    rad_ggml_ksigns_iq2xs, sizeof(rad_ggml_ksigns_iq2xs));
+            std::memcpy(lut.data() + 32u,   rad_ggml_iq2xxs_grid,  sizeof(rad_ggml_iq2xxs_grid));
+            std::memcpy(lut.data() + 544u,  rad_ggml_iq2xs_grid,   sizeof(rad_ggml_iq2xs_grid));
+            std::memcpy(lut.data() + 1568u, rad_ggml_iq2s_grid,    sizeof(rad_ggml_iq2s_grid));
+            std::memcpy(lut.data() + 3616u, rad_ggml_iq3xxs_grid,  sizeof(rad_ggml_iq3xxs_grid));
+            std::memcpy(lut.data() + 3872u, rad_ggml_iq3s_grid,    sizeof(rad_ggml_iq3s_grid));
+            std::memcpy(lut.data() + 4384u, rad_ggml_iq1s_grid,    sizeof(rad_ggml_iq1s_grid));
+            auto lb = allocate(lut.size() * sizeof(uint32_t), MemDomain::DeviceLocal);
+            if (!lb) return lb.status();
+            if (Status ust = copy_to_device(**lb, 0, lut.data(), lut.size() * sizeof(uint32_t)); !ust) return ust;
+            iq_lut_buf_ = std::move(*lb);
+        }
+
         info_.supported_quants = QuantBit::F32 | QuantBit::F16 | QuantBit::BF16 |
-                                 QuantBit::FP8_E4M3 | QuantBit::MXFP4 | QuantBit::NVFP4 | QuantBit::NVFP4_SPLIT |
-                                 QuantBit::Q8_0 | QuantBit::Q4_0 | QuantBit::Q4_1 |
-                                 QuantBit::Q5_0 | QuantBit::Q5_1 | QuantBit::Q2_K |
-                                 QuantBit::Q3_K | QuantBit::Q4_K | QuantBit::Q5_K |
-                                 QuantBit::Q6_K | QuantBit::IQ4_NL | QuantBit::IQ4_XS;
+                                 QuantBit::FP8_E4M3 | QuantBit::I8 | QuantBit::MXFP4 | QuantBit::MXFP8 |
+                                 QuantBit::NVFP4 | QuantBit::NVFP4_SPLIT | QuantBit::AllGgml;
 
         char extra[640];
         std::snprintf(extra, sizeof(extra), "vk=%u.%u.%u driver=%s (%s) dmabuf=%s wmma=%s wave32=%s",
@@ -1125,14 +1141,16 @@ public:
 
     Status op_rope(Stream&, const Buffer& x, Buffer& y, const RopeParams& p) override {
         if (p.tokens == 0 || p.n_heads == 0 || p.head_dim == 0) return Status::ok();
+        const uint32_t flags = (p.neox_style ? 1u : 0u) | (p.rope_proportional ? 2u : 0u);
         struct Push {
             uint32_t tokens;
             uint32_t n_heads;
             uint32_t head_dim;
             uint32_t pos_offset;
             float theta;
-            uint32_t neox_style;
-        } pc{p.tokens, p.n_heads, p.head_dim, p.pos_offset, p.theta, p.neox_style ? 1u : 0u};
+            uint32_t flags;
+            uint32_t rope_dim;
+        } pc{p.tokens, p.n_heads, p.head_dim, p.pos_offset, p.theta, flags, p.rope_dim};
         const uint32_t total_pairs = p.tokens * p.n_heads * (p.head_dim / 2u);
         const uint32_t gx = (total_pairs + 255u) / 256u;
         return dispatch_compute(pipe_rope_, {&x, &y}, &pc, sizeof(pc), gx, 1, 1, 1u << 1);
@@ -1159,6 +1177,15 @@ public:
             case DType::IQ4_XS:   return 16u;
             case DType::NVFP4:       return 17u;
             case DType::NVFP4_SPLIT: return 18u;
+            case DType::IQ2_XXS:     return 19u;
+            case DType::IQ2_XS:      return 20u;
+            case DType::IQ2_S:       return 21u;
+            case DType::IQ3_XXS:     return 22u;
+            case DType::IQ3_S:       return 23u;
+            case DType::IQ1_S:       return 24u;
+            case DType::IQ1_M:       return 25u;
+            case DType::I8:          return 26u;
+            case DType::MXFP8:       return 27u;
             default:              return 0xFFFFFFFFu;
         }
     }
@@ -1180,13 +1207,14 @@ public:
         //    - M = 4..16 (other dtypes) & M = 9..16: RDNA3 WMMA 16x64x64
         //    - M > 16: Software-pipelined double-buffered RDNA3 WMMA 64x128x32
         const bool mrow_ok = has_subgroup_size_32_ && has_wmma_f16_ && p.trans_b && p.ldc == 0u &&
-                             p.M >= 4u && p.M <= 8u && p.K >= 256u &&
+                             p.c_col_offset == 0u && p.M >= 4u && p.M <= 8u && p.K >= 256u &&
                              ((p.b_dtype == DType::Q4_K && (p.K & 255u) == 0u) ||
                               (p.b_dtype == DType::Q8_0 && (p.K & 63u) == 0u) ||
                               (p.b_dtype == DType::Q6_K && (p.K & 255u) == 0u) ||
                               (p.b_dtype == DType::NVFP4 && (p.K & 63u) == 0u));
         const uint32_t wmma_dt = (dt_code <= 9u) ? dt_code : ((dt_code == 17u) ? 10u : ((dt_code == 18u) ? 11u : 0xFFFFFFFFu));
-        if ((mrow_ok || (has_wmma_f16_ && p.trans_b && p.M >= 4u && p.K >= 256u)) &&
+        if (p.c_col_offset == 0u &&
+            (mrow_ok || (has_wmma_f16_ && p.trans_b && p.M >= 4u && p.K >= 256u)) &&
             (p.K & 31u) == 0u && wmma_dt <= 11u) {
             const bool k_aligned = (dt_code == 5u || dt_code == 6u || dt_code == 9u)
                                        ? ((p.K & 255u) == 0u)
@@ -1259,22 +1287,24 @@ public:
             }
         }
 
-        if (p.ldc != 0u && p.ldc != p.N) {
-            return Status::unimplemented("vulkan op_gemm ldc unsupported for this dtype/shape");
-        }
-
+        const bool has_strided_c = (p.ldc != 0u && p.ldc != p.N) || (p.c_col_offset != 0u);
         if (p.b_dtype == DType::F32) {
-            struct Push {
-                uint32_t M;
-                uint32_t N;
-                uint32_t K;
-                uint32_t trans_b;
-                float alpha;
-                float beta;
-            } pc{p.M, p.N, p.K, p.trans_b ? 1u : 0u, p.alpha, p.beta};
-            const uint32_t gx = (p.N + 15u) / 16u;
-            const uint32_t gy = (p.M + 15u) / 16u;
-            return dispatch_compute(pipe_gemm_, {&a, &b, &c}, &pc, sizeof(pc), gx, gy, 1, 1u << 2, work);
+            if (!has_strided_c) {
+                struct Push {
+                    uint32_t M;
+                    uint32_t N;
+                    uint32_t K;
+                    uint32_t trans_b;
+                    float alpha;
+                    float beta;
+                } pc{p.M, p.N, p.K, p.trans_b ? 1u : 0u, p.alpha, p.beta};
+                const uint32_t gx = (p.N + 15u) / 16u;
+                const uint32_t gy = (p.M + 15u) / 16u;
+                return dispatch_compute(pipe_gemm_, {&a, &b, &c}, &pc, sizeof(pc), gx, gy, 1, 1u << 2, work);
+            }
+            if (!p.trans_b) {
+                return Status::unimplemented("vulkan op_gemm strided output requires trans_b=true");
+            }
         }
         if (!p.trans_b) {
             return Status::invalid_argument("vulkan quantized op_gemm requires trans_b=true");
@@ -1290,7 +1320,7 @@ public:
         } pc{p.M, p.N, p.K, dt_code, p.alpha, p.beta};
 
         // 2. Specialized zero-divergence Wave32 subgroup decode GEMV kernels (2 cols/wave, 8 cols/WG).
-        if (has_subgroup_size_32_ && p.M <= 8u) {
+        if (has_subgroup_size_32_ && p.M <= 8u && !has_strided_c) {
             if (p.b_dtype == DType::Q8_0 && (p.K & 63u) == 0u) {
                 const uint32_t gx = (p.N + 7u) / 8u;
                 return dispatch_compute(pipe_gemm_quant_q8_0_, {&a, &b, &c},
@@ -1313,9 +1343,19 @@ public:
             }
         }
 
+        struct QuantPush {
+            uint32_t M;
+            uint32_t N;
+            uint32_t K;
+            uint32_t b_dtype;
+            float alpha;
+            float beta;
+            uint32_t ldc;
+            uint32_t c_col_offset;
+        } qpc{p.M, p.N, p.K, dt_code, p.alpha, p.beta, p.ldc, p.c_col_offset};
         const uint32_t gx = (p.N + 3u) / 4u;
         const uint32_t gy = (p.M + 3u) / 4u;
-        return dispatch_compute(pipe_gemm_quant_, {&a, &b, &c}, &pc, sizeof(pc), gx, gy, 1, 1u << 2, work);
+        return dispatch_compute(pipe_gemm_quant_, {&a, &b, &c, iq_lut_buf_.get()}, &qpc, sizeof(qpc), gx, gy, 1, 1u << 2, work);
     }
 
     Status op_embedding(Stream&, const Buffer& table, const Buffer& token_ids,
@@ -1334,7 +1374,7 @@ public:
         } pc{p.tokens, p.hidden_dim, p.vocab_size, dt_code, p.scale};
         const uint32_t total = p.tokens * p.hidden_dim;
         const uint32_t gx = (total + 255u) / 256u;
-        return dispatch_compute(pipe_embedding_, {&table, &token_ids, &out}, &pc, sizeof(pc), gx, 1, 1, 1u << 2);
+        return dispatch_compute(pipe_embedding_, {&table, &token_ids, &out, iq_lut_buf_.get()}, &pc, sizeof(pc), gx, 1, 1, 1u << 2);
     }
 
     Status op_scale_add(Stream&, const Buffer& x, Buffer& y,
@@ -1362,7 +1402,9 @@ public:
             return Status::invalid_argument("vulkan op_qk_norm_rope supports head_dim <= 512");
         }
         uint32_t flags = (p.neox_style ? 1u : 0u) | (p.add_one ? 2u : 0u) |
-                         (q_norm_w ? 4u : 0u) | (k_norm_w ? 8u : 0u);
+                         (q_norm_w ? 4u : 0u) | (k_norm_w ? 8u : 0u) |
+                         (p.weightless_qk_norm ? 16u : 0u) | (p.skip_rope ? 32u : 0u) |
+                         (p.rope_proportional ? 128u : 0u);
         struct Push {
             uint32_t tokens;
             uint32_t n_q_heads;
@@ -1394,7 +1436,7 @@ public:
         const uint32_t flags = (p.neox_style ? 1u : 0u) | (p.add_one ? 2u : 0u) |
                                (q_norm_w ? 4u : 0u) | (k_norm_w ? 8u : 0u) |
                                (p.weightless_qk_norm ? 16u : 0u) | (p.skip_rope ? 32u : 0u) |
-                               (p.v_norm ? 64u : 0u);
+                               (p.v_norm ? 64u : 0u) | (p.rope_proportional ? 128u : 0u);
         struct Push {
             uint32_t tokens, n_q_heads, n_kv_heads, head_dim, pos_offset;
             float theta, eps;
@@ -1557,8 +1599,9 @@ public:
         (void)host_up_exps; (void)host_down_exps; (void)host_gate_exps;
         (void)cputail_slot_dev; (void)cputail_dseq; (void)cputail_hits;
         if (p.M == 0u || p.H == 0u || p.FF == 0u || p.num_experts == 0u || p.top_k == 0u) return Status::ok();
-        if (!has_moe_nvfp4_ || p.non_gated || p.sigmoid_gating || shexp_gate != nullptr ||
-            expert_slot_map != nullptr || p.accumulate_out ||
+        if (!has_moe_nvfp4_ || p.non_gated || p.sigmoid_gating || p.weights_scale != 1.0f ||
+            (!p.post_topk_expert_scale && !p.preselected_topk && router_bias != nullptr) ||
+            shexp_gate != nullptr || expert_slot_map != nullptr || p.accumulate_out ||
             p.gate_dtype != DType::NVFP4 || p.up_dtype != DType::NVFP4 || p.down_dtype != DType::NVFP4 ||
             (p.H & 63u) != 0u || (p.FF & 63u) != 0u || p.num_experts > 512u || p.top_k > 16u) {
             return Status::unimplemented("vulkan op_moe_fused_ffn supports NVFP4 gated MoE (E<=512, K<=16)");
@@ -2014,6 +2057,7 @@ private:
     VkDevice device_ = VK_NULL_HANDLE;
     VkQueue queue_ = VK_NULL_HANDLE;
     uint32_t queue_family_ = 0;
+    BufferPtr iq_lut_buf_;
     VkCommandPool cmd_pool_ = VK_NULL_HANDLE;
     VkCommandBuffer cmd_buf_ = VK_NULL_HANDLE;
     VkDescriptorPool desc_pool_ = VK_NULL_HANDLE;

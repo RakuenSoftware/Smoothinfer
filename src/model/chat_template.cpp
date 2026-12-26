@@ -119,7 +119,65 @@ ChatRenderResult render_preset(const std::string& arch,
         return res;
     }
 
-    // Default: ChatML (Qwen2/2.5/3, DeepSeek, generic)
+    if (arch == "deepseek2") {
+        ss << "<\xEF\xBD\x9C" "begin\xE2\x96\x81" "of\xE2\x96\x81" "sentence\xEF\xBD\x9C>";
+        for (const auto& m : messages) {
+            if (m.role == "system") {
+                ss << m.content << "\n\n";
+            } else if (m.role == "user") {
+                ss << "<\xEF\xBD\x9C" "User\xEF\xBD\x9C>" << m.content;
+            } else if (m.role == "assistant") {
+                ss << "<\xEF\xBD\x9C" "Assistant\xEF\xBD\x9C>" << m.content
+                   << "<\xEF\xBD\x9C" "end\xE2\x96\x81" "of\xE2\x96\x81" "sentence\xEF\xBD\x9C>";
+            }
+        }
+        if (add_generation_prompt) {
+            ss << "<\xEF\xBD\x9C" "Assistant\xEF\xBD\x9C>";
+        }
+        res.prompt = ss.str();
+        res.stop_sequences = {"<\xEF\xBD\x9C" "end\xE2\x96\x81" "of\xE2\x96\x81" "sentence\xEF\xBD\x9C>"};
+        return res;
+    }
+
+    if (arch == "phi3" || arch == "phi4") {
+        for (const auto& m : messages) {
+            ss << "<|" << m.role << "|>\n" << m.content << "<|end|>\n";
+        }
+        if (add_generation_prompt) {
+            ss << "<|assistant|>\n";
+        }
+        res.prompt = ss.str();
+        res.stop_sequences = {"<|end|>", "<|endoftext|>"};
+        return res;
+    }
+
+    if (arch == "cohere") {
+        ss << "<BOS_TOKEN>";
+        for (const auto& m : messages) {
+            const std::string role = (m.role == "assistant") ? "CHATBOT" : (m.role == "system" ? "SYSTEM" : "USER");
+            ss << "<|START_OF_TURN_TOKEN|><|" << role << "_TOKEN|>" << m.content << "<|END_OF_TURN_TOKEN|>";
+        }
+        if (add_generation_prompt) {
+            ss << "<|START_OF_TURN_TOKEN|><|CHATBOT_TOKEN|>";
+        }
+        res.prompt = ss.str();
+        res.stop_sequences = {"<|END_OF_TURN_TOKEN|>"};
+        return res;
+    }
+
+    if (arch == "granite") {
+        for (const auto& m : messages) {
+            ss << "<|start_of_role|>" << m.role << "<|end_of_role|>" << m.content << "<|end_of_text|>\n";
+        }
+        if (add_generation_prompt) {
+            ss << "<|start_of_role|>assistant<|end_of_role|>";
+        }
+        res.prompt = ss.str();
+        res.stop_sequences = {"<|end_of_text|>"};
+        return res;
+    }
+
+    // Default: ChatML (Qwen2/2.5/3, generic)
     for (const auto& m : messages) {
         ss << "<|im_start|>" << m.role << "\n" << m.content << "<|im_end|>\n";
     }
@@ -142,6 +200,10 @@ std::vector<std::string> infer_stops_from_template(const std::string& tmpl) {
     check("<|end_of_text|>");
     check("<end_of_turn>");
     check("<|end|>");
+    check("<|endoftext|>");
+    check("<|return|>");
+    check("<|END_OF_TURN_TOKEN|>");
+    check("<\xEF\xBD\x9C" "end\xE2\x96\x81" "of\xE2\x96\x81" "sentence\xEF\xBD\x9C>");
     if (stops.empty() && tmpl.find("</s>") != std::string::npos) {
         stops.emplace_back("</s>");
     }

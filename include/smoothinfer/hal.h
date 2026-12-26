@@ -135,6 +135,7 @@ struct GemmParams {
     uint32_t ldc = 0;             // Output C row stride in floats (0 => N) for zero-copy N-split
     uint32_t c_col_offset = 0;    // Output C column offset in floats for N-split slice
     uint32_t max_threads = 0;     // Optional CPU thread cap (0 => default) for APU wattage-aware co-execution
+    float nvfp4_uniform_d = 0.0f; // >0 => BlockNVFP4 uniform b.d lossless repack (applied inside cuBLASLt branch only)
 };
 
 // Out[t, d] = Table[token_ids[t], d] * scale
@@ -177,7 +178,7 @@ struct RopeParams {
     float theta = 10000.0f;
     bool neox_style = true;  // true: pair (i, i + rot/2); false: interleaved (2i, 2i+1)
     uint32_t rope_dim = 0;   // 0 = full head_dim; >0 = rotate only first rope_dim dims
-    bool proportional_rope = false; // Gemma 4 proportional RoPE: pair (i, i+hd/2), freq=theta^(-2i/hd)
+    bool rope_proportional = false;  // Gemma 4 proportional RoPE: denom=head_dim, NeoX pair (i, i+head_dim/2)
 };
 
 // Y[i] = (gelu ? gelu_tanh(Gate[i]) : silu(Gate[i])) * Up[i]
@@ -210,7 +211,7 @@ struct QkNormRopeParams {
     bool weightless_qk_norm = false;  // Apply RMSNorm(eps) to Q & K without learned weights (Muse-Glimmer)
     bool skip_rope = false;           // Skip RoPE after QK-norm (NoPE layers)
     bool v_norm = false;              // Apply parameter-free per-head RMSNorm to V before KV store (Gemma 4)
-    bool proportional_rope = false;   // Gemma 4 proportional RoPE: pair (i, i+hd/2), freq=theta^(-2i/hd)
+    bool rope_proportional = false;   // Gemma 4 proportional RoPE: denom=head_dim, NeoX pair (i, i+head_dim/2)
 };
 
 // Scaled dot-product attention (supports GQA: n_heads % n_kv_heads == 0,
@@ -444,6 +445,19 @@ public:
                                Buffer& dst, std::size_t dst_offset, std::size_t bytes) {
         (void)stream; (void)src; (void)src_offset; (void)dst; (void)dst_offset; (void)bytes;
         return Status::unimplemented(info().id + " does not implement async copy_buffer");
+    }
+
+    // Optional asynchronous 2D strided device-to-device copy on the same Device (e.g. Gemma 4 PLE prefill).
+    virtual Status copy_buffer_2d(Stream& stream,
+                                  const Buffer& src, std::size_t src_offset, std::size_t src_pitch,
+                                  Buffer& dst, std::size_t dst_offset, std::size_t dst_pitch,
+                                  std::size_t width_bytes, std::size_t height) {
+        for (std::size_t row = 0; row < height; ++row) {
+            Status st = copy_buffer(stream, src, src_offset + row * src_pitch,
+                                    dst, dst_offset + row * dst_pitch, width_bytes);
+            if (!st) return st;
+        }
+        return Status::ok();
     }
 
     struct BufferCopyOp {
@@ -827,12 +841,12 @@ public:
             st = op_rope(stream, *q_in, **q_out,
                          {.tokens = p.tokens, .n_heads = p.n_q_heads, .head_dim = p.head_dim,
                           .pos_offset = p.pos_offset, .theta = p.theta, .neox_style = p.neox_style,
-                          .rope_dim = p.rope_dim, .proportional_rope = p.proportional_rope});
+                          .rope_dim = p.rope_dim, .rope_proportional = p.rope_proportional});
             if (!st) return st;
             st = op_rope(stream, *k_in, **k_out,
                          {.tokens = p.tokens, .n_heads = p.n_kv_heads, .head_dim = p.head_dim,
                           .pos_offset = p.pos_offset, .theta = p.theta, .neox_style = p.neox_style,
-                          .rope_dim = p.rope_dim, .proportional_rope = p.proportional_rope});
+                          .rope_dim = p.rope_dim, .rope_proportional = p.rope_proportional});
             if (!st) return st;
             q_out_buf = std::move(*q_out);
             k_out_buf = std::move(*k_out);

@@ -352,6 +352,31 @@ int main() {
         SI_CHECK(f_emb.get());
     }
 
+    // 10b. Sampler parity (min_p, seed, repetition/frequency/presence penalties) & slot2_memory across all 3 endpoints
+    {
+        const std::string chat_pen =
+            R"({"model":"smooth-chat-mini","messages":[{"role":"user","content":"Hello world"}],"max_tokens":4,"temperature":0.0,"min_p":0.1,"seed":123,"repetition_penalty":1.8,"frequency_penalty":0.5,"presence_penalty":0.25})";
+        SI_CHECK(call("POST", "/v1/chat/completions", chat_pen, st, body));
+        SI_CHECK(st == 200);
+        auto jcp = si::parse_json(body);
+        SI_CHECK(jcp.is_ok() && jcp->find("choices")->as_array().size() == 1);
+
+        const std::string cmpl_pen =
+            R"({"model":"smooth-chat-mini","prompt":"Hello world","max_tokens":4,"temperature":0.0,"top_p":0.9,"top_k":20,"min_p":0.05,"seed":77,"repetition_penalty":1.5,"frequency_penalty":0.2,"presence_penalty":0.1,"native_slots":{"slot2_memory":"Remember X"}})";
+        SI_CHECK(call("POST", "/v1/completions", cmpl_pen, st, body));
+        SI_CHECK(st == 200);
+        auto jcmp = si::parse_json(body);
+        SI_CHECK(jcmp.is_ok() && jcmp->find("object")->as_string() == "text_completion");
+
+        const std::string anth_pen =
+            R"({"model":"smooth-chat-mini","max_tokens":4,"temperature":0.0,"top_p":0.9,"top_k":20,"min_p":0.05,"seed":99,"repetition_penalty":1.5,"frequency_penalty":0.2,"presence_penalty":0.1,"native_slots":{"slot2_memory":"Y"},"messages":[{"role":"user","content":"Hi"}]})";
+        SI_CHECK(call("POST", "/v1/messages", anth_pen, st, body));
+        SI_CHECK(st == 200);
+        auto janth = si::parse_json(body);
+        SI_CHECK(janth.is_ok() && janth->find("type")->as_string() == "message");
+        std::cout << "  [OK] Pass-5 sampler penalty & slot2_memory parity across /v1/chat/completions, /v1/completions, /v1/messages verified\n";
+    }
+
     // 11. GET /metrics (Prometheus)
     SI_CHECK(call("GET", "/metrics", "", st, body));
     SI_CHECK(st == 200);

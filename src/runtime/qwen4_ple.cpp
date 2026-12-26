@@ -5,6 +5,12 @@
 #include <cstring>
 
 #include "smoothinfer/quant.h"
+#include "core/thread_pool.h"
+
+#if defined(__linux__)
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace si {
 
@@ -61,7 +67,13 @@ void ple_hash_and_gather_f32(PleState& st,
     };
 
     const auto* table_bytes = static_cast<const uint8_t*>(table.data);
+    const std::size_t n_heads = static_cast<std::size_t>(st.heads);
+    const std::size_t total_lookups = T * n_heads;
 
+    // 1. Precompute all (T * heads) row IDs deterministically in pure integer arithmetic (<2 us),
+    //    so NVMe mmap page-faults can be issued concurrently at full queue depth instead of QD=1!
+    static thread_local std::vector<uint64_t> row_ids;
+    row_ids.assign(total_lookups, UINT64_MAX);
     for (std::size_t t = 0; t < T; ++t) {
         const std::size_t p = ctx + t;
         int64_t sh[8];
@@ -75,8 +87,6 @@ void ple_hash_and_gather_f32(PleState& st,
                 sh[k] = hist(p - k);
             }
         }
-
-        float* dst_tok = out_emb + t * emb_dim;
         int64_t mixed = 0;
         for (uint32_t k = 0u; k < ngram && k < 8u; ++k) {
             const int64_t mult = (k < multipliers.size()) ? multipliers[k] : 1;
@@ -90,15 +100,52 @@ void ple_hash_and_gather_f32(PleState& st,
                                         ? head_vocab_sizes[h]
                                         : 1;
                 const int64_t off = (h < head_offsets.size()) ? head_offsets[h] : 0;
-                const uint64_t row_id = static_cast<uint64_t>(floor_mod(mixed, vsz) + off);
-                float* dst_h = dst_tok + static_cast<std::size_t>(h) * hd;
-                if (row_id < table.num_rows) {
-                    dequantize_row(table.dtype, table_bytes + row_id * table.row_bytes, dst_h, hd);
-                } else {
-                    std::memset(dst_h, 0, hd * sizeof(float));
-                }
+                row_ids[t * n_heads + h] = static_cast<uint64_t>(floor_mod(mixed, vsz) + off);
             }
         }
+    }
+
+#if defined(__linux__)
+    // 2. For large (>256 MiB) mmap'd PLE tables, submit async MADV_WILLNEED for all unique pages
+    //    ahead of the parallel dequant gather so the NVMe controller pipelines random reads at high QD!
+    const uint64_t table_total_bytes = table.num_rows * static_cast<uint64_t>(table.row_bytes);
+    if (table_total_bytes >= (256ULL * 1024ULL * 1024ULL)) {
+        static const std::size_t kPageSize = []() -> std::size_t {
+            long p = ::sysconf(_SC_PAGESIZE);
+            return (p > 0) ? static_cast<std::size_t>(p) : 4096u;
+        }();
+        const std::uintptr_t page_mask = ~(static_cast<std::uintptr_t>(kPageSize) - 1u);
+        for (std::size_t idx = 0; idx < total_lookups; ++idx) {
+            const uint64_t rid = row_ids[idx];
+            if (rid >= table.num_rows) continue;
+            const std::uintptr_t addr = reinterpret_cast<std::uintptr_t>(table_bytes + rid * table.row_bytes);
+            const std::uintptr_t p0 = addr & page_mask;
+            const std::uintptr_t p1 = (addr + table.row_bytes - 1u) & page_mask;
+            (void)::madvise(reinterpret_cast<void*>(p0), (p1 - p0) + kPageSize, MADV_WILLNEED);
+        }
+    }
+#endif
+
+    // 3. Parallel dequantize gather across threads (overlapping concurrent NVMe faults + IQ4_NL decode).
+    const uint64_t* rids = row_ids.data();
+    auto do_range = [rids, n_heads, emb_dim, hd, table_bytes, &table, out_emb](std::size_t b, std::size_t e) {
+        for (std::size_t idx = b; idx < e; ++idx) {
+            const std::size_t t = idx / n_heads;
+            const std::size_t h = idx % n_heads;
+            const uint64_t row_id = rids[idx];
+            float* dst_h = out_emb + t * emb_dim + h * hd;
+            if (row_id < table.num_rows) {
+                dequantize_row(table.dtype, table_bytes + row_id * table.row_bytes, dst_h, hd);
+            } else {
+                std::memset(dst_h, 0, hd * sizeof(float));
+            }
+        }
+    };
+    if (total_lookups >= 8u && table.num_rows * static_cast<uint64_t>(table.row_bytes) >= (16ULL * 1024ULL * 1024ULL)) {
+        static ThreadPool ple_pool;
+        ple_pool.parallel_for(total_lookups, do_range);
+    } else {
+        do_range(0u, total_lookups);
     }
 
     // Commit rolling token history: keep last `ctx` tokens.

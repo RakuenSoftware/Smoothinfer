@@ -251,7 +251,7 @@ void ContinuousBatchScheduler::loop() {
                                 if (slot.generated_ids.empty()) {
                                     slot.ttft_ms = static_cast<double>(now_us() - slot.start_us) / 1000.0;
                                 }
-                                if (tok == cfg.eos_token_id) {
+                                if (cfg.is_eos_token(tok)) {
                                     stop_reason = "stop";
                                     cancel_flag.store(true, std::memory_order_relaxed);
                                     return;
@@ -360,7 +360,9 @@ void ContinuousBatchScheduler::loop() {
                 int32_t tok = slot.pending_token;
                 const bool can_greedy_fast =
                     !slot.req.grammar &&
+                    !slot.req.sampler.has_penalties() &&
                     slot.req.sampler.temperature <= 0.0f &&
+                    cfg.output_multiplier > 0.0f &&
                     cfg.final_logit_softcapping <= 0.0f;
                 if (can_greedy_fast) {
                     auto fast_or = model_.forward_decode_greedy_fast(tok, pos);
@@ -402,11 +404,18 @@ void ContinuousBatchScheduler::loop() {
                 continue;
             }
 
+            if (!has_fast_tok && slot.req.sampler.has_penalties()) {
+                std::vector<int32_t> penalty_hist;
+                penalty_hist.reserve(slot.prompt_ids.size() + slot.generated_ids.size());
+                penalty_hist.insert(penalty_hist.end(), slot.prompt_ids.begin(), slot.prompt_ids.end());
+                penalty_hist.insert(penalty_hist.end(), slot.generated_ids.begin(), slot.generated_ids.end());
+                slot.sampler.apply_penalties(*logits_or, penalty_hist);
+            }
             GrammarConstraint* grammar = slot.req.grammar.get();
             const int32_t next_tok = has_fast_tok
                                          ? fast_tok
                                          : (grammar
-                                                ? slot.sampler.sample(*logits_or, grammar, cfg.eos_token_id)
+                                                ? slot.sampler.sample(*logits_or, grammar, cfg.eos_token_id, cfg.eos_token_ids)
                                                 : slot.sampler.sample(*logits_or));
             if (slot.generated_ids.empty()) {
                 slot.ttft_ms = static_cast<double>(now_us() - slot.start_us) / 1000.0;
@@ -414,7 +423,7 @@ void ContinuousBatchScheduler::loop() {
 
             std::string stop_reason;
             std::string matched_stop;
-            if (next_tok == cfg.eos_token_id) {
+            if (cfg.is_eos_token(next_tok)) {
                 stop_reason = "stop";
             } else {
                 slot.generated_ids.push_back(next_tok);

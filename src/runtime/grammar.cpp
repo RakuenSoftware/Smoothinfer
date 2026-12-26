@@ -1205,8 +1205,19 @@ bool JsonSchemaGrammar::advance_bytes(std::string_view piece) {
     return true;
 }
 
-bool JsonSchemaGrammar::accepts_token(int32_t token_id, int32_t eos_id) const noexcept {
-    if (token_id == eos_id) {
+namespace {
+inline bool is_grammar_eos(int32_t token_id, int32_t eos_id, std::span<const int32_t> extra_eos_ids) noexcept {
+    if (token_id == eos_id) return true;
+    for (int32_t id : extra_eos_ids) {
+        if (token_id == id) return true;
+    }
+    return false;
+}
+} // namespace
+
+bool JsonSchemaGrammar::accepts_token(int32_t token_id, int32_t eos_id,
+                                      std::span<const int32_t> extra_eos_ids) const noexcept {
+    if (is_grammar_eos(token_id, eos_id, extra_eos_ids)) {
         return is_complete();
     }
     if (is_unconstrained()) return true;
@@ -1218,7 +1229,8 @@ bool JsonSchemaGrammar::accepts_token(int32_t token_id, int32_t eos_id) const no
     return accepts_bytes(p);
 }
 
-void JsonSchemaGrammar::mask_logits(std::span<float> logits, int32_t eos_id) const {
+void JsonSchemaGrammar::mask_logits(std::span<float> logits, int32_t eos_id,
+                                    std::span<const int32_t> extra_eos_ids) const {
     if (is_unconstrained() || !vocab_) return;
 
     const float neg_inf = -std::numeric_limits<float>::infinity();
@@ -1229,9 +1241,15 @@ void JsonSchemaGrammar::mask_logits(std::span<float> logits, int32_t eos_id) con
     std::vector<uint8_t> keep(logits.size(), 0u);
     uint32_t kept_count = 0;
 
-    if (eos_id >= 0 && static_cast<std::size_t>(eos_id) < logits.size() && is_complete()) {
-        keep[static_cast<std::size_t>(eos_id)] = 1u;
-        ++kept_count;
+    if (is_complete()) {
+        auto allow_eos = [&](int32_t id) {
+            if (id >= 0 && static_cast<std::size_t>(id) < logits.size() && !keep[static_cast<std::size_t>(id)]) {
+                keep[static_cast<std::size_t>(id)] = 1u;
+                ++kept_count;
+            }
+        };
+        allow_eos(eos_id);
+        for (int32_t id : extra_eos_ids) allow_eos(id);
     }
 
     for (uint32_t b = 0; b < 256; ++b) {
@@ -1239,7 +1257,7 @@ void JsonSchemaGrammar::mask_logits(std::span<float> logits, int32_t eos_id) con
         const auto& bucket = vocab_->tokens_starting_with(static_cast<uint8_t>(b));
         for (int32_t id : bucket) {
             if (id < 0 || static_cast<std::size_t>(id) >= logits.size()) continue;
-            if (id == eos_id) continue;
+            if (is_grammar_eos(id, eos_id, extra_eos_ids)) continue;
             if (accepts_bytes(vocab_->piece(id))) {
                 keep[static_cast<std::size_t>(id)] = 1u;
                 ++kept_count;
@@ -1255,8 +1273,9 @@ void JsonSchemaGrammar::mask_logits(std::span<float> logits, int32_t eos_id) con
     }
 }
 
-void JsonSchemaGrammar::commit_token(int32_t token_id, int32_t eos_id) {
-    if (token_id == eos_id) return;
+void JsonSchemaGrammar::commit_token(int32_t token_id, int32_t eos_id,
+                                     std::span<const int32_t> extra_eos_ids) {
+    if (is_grammar_eos(token_id, eos_id, extra_eos_ids)) return;
     if (!vocab_ || token_id < 0 || static_cast<std::size_t>(token_id) >= vocab_->size()) return;
     const std::string& p = vocab_->piece(token_id);
     if (!p.empty()) {
