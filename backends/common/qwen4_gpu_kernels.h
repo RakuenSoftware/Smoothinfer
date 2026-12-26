@@ -4055,7 +4055,7 @@ k_gdn_recurrence_prefill_vtile(const float* __restrict__ ConvOut,
 // - 4 V-rows/block x 32 lanes/row (block=128) -> 2x more blocks/CU (192 blocks = 2.00/CU = 8 waves/CU!)
 // - Half the s_reg VGPRs (4 floats vs 8), zero VGPR pollution to R==1 kernel
 // - Batched kChunkT=4 chunk prefetch + fused L2-norm + 1 barrier/chunk (vs 16-24 barriers!) + NT SnapSsm stores!
-template <uint32_t R_FIXED>
+template <uint32_t R_FIXED, bool HAS_SNAP = true, bool FUSE_L2 = true>
 __global__ void __launch_bounds__(128)
 k_gdn_recurrence_prefill_vtile_r(const float* __restrict__ ConvOut,
                                  const float* __restrict__ BA, uint32_t ba_stride,
@@ -4072,6 +4072,7 @@ k_gdn_recurrence_prefill_vtile_r(const float* __restrict__ ConvOut,
                                  float* __restrict__ SnapSsm = nullptr,
                                  std::size_t snap_ssm_stride = 0u,
                                  uint32_t fuse_l2norm = 1u) {
+    (void)fuse_l2norm;
     static_assert(R_FIXED >= 2u && R_FIXED <= 3u, "R_FIXED must be 2 or 3");
     const uint32_t vh     = blockIdx.x;
     const uint32_t v_base = blockIdx.y * 4u;
@@ -4115,7 +4116,7 @@ k_gdn_recurrence_prefill_vtile_r(const float* __restrict__ ConvOut,
             const float* c_row = ConvOut + static_cast<std::size_t>(t) * conv_dim;
             const float qv = c_row[kh * 128u + tid];
             s_q[b][tid] = qv;
-            if (fuse_l2norm) {
+            if constexpr (FUSE_L2) {
                 const float qs = subwarp32_sum(qv * qv);
                 if (lane == 0u) s_nq[b][warp] = qs;
             }
@@ -4123,7 +4124,7 @@ k_gdn_recurrence_prefill_vtile_r(const float* __restrict__ ConvOut,
             for (uint32_t r = 0u; r < R_FIXED; ++r) {
                 const float kv = c_row[(1u + r) * q_dim + kh * 128u + tid];
                 s_k[r][b][tid] = kv;
-                if (fuse_l2norm) {
+                if constexpr (FUSE_L2) {
                     const float ks = subwarp32_sum(kv * kv);
                     if (lane == 0u) s_nk[r][b][warp] = ks;
                 }
@@ -4163,7 +4164,7 @@ k_gdn_recurrence_prefill_vtile_r(const float* __restrict__ ConvOut,
             for (uint32_t r = 0u; r < R_FIXED; ++r) {
                 const float beta = s_beta[r][b];
                 float4 kv = *reinterpret_cast<const float4*>(&s_k[r][b][k_off]);
-                if (fuse_l2norm) {
+                if constexpr (FUSE_L2) {
                     const float inv_k = rsqrtf((s_nk[r][b][0] + s_nk[r][b][1] + s_nk[r][b][2] + s_nk[r][b][3]) + 1e-6f);
                     kv.x *= inv_k; kv.y *= inv_k; kv.z *= inv_k; kv.w *= inv_k;
                 }
@@ -4176,7 +4177,7 @@ k_gdn_recurrence_prefill_vtile_r(const float* __restrict__ ConvOut,
             }
 
             float4 q0 = *reinterpret_cast<const float4*>(&s_q[b][k_off]);
-            if (fuse_l2norm) {
+            if constexpr (FUSE_L2) {
                 const float inv_q = rsqrtf((s_nq[b][0] + s_nq[b][1] + s_nq[b][2] + s_nq[b][3]) + 1e-6f) * 0.08838834764831845f;
                 q0.x *= inv_q; q0.y *= inv_q; q0.z *= inv_q; q0.w *= inv_q;
             }
@@ -4184,7 +4185,7 @@ k_gdn_recurrence_prefill_vtile_r(const float* __restrict__ ConvOut,
             if (lane == 0u) {
                 OutRaw[(static_cast<std::size_t>(t0 + b) * n_v_heads + vh) * head_v_dim + iv] = oh_val;
             }
-            if (SnapSsm && (t0 + b + 1u) < seq_len) {
+            if constexpr (HAS_SNAP) if (SnapSsm && (t0 + b + 1u) < seq_len) {
                 float4* dst4 = reinterpret_cast<float4*>(
                     SnapSsm + static_cast<std::size_t>(t0 + b) * snap_ssm_stride +
                     static_cast<std::size_t>(vh) * head_v_dim * 128u +

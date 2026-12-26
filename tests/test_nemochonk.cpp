@@ -453,8 +453,9 @@ void test_nemochonk_e2e_and_parity() {
     CHECK(max_seq_diff < 1e-4f, "NemoChonk prefill+decode matches sequential decode");
     std::printf("[PASS] NemoChonk CPU E2E prefill vs sequential max_diff=%.2e\n", max_seq_diff);
 
-    // If a CUDA GPU is present, verify GPU vs CPU parity (including MXFP4 dp4a MoE + GDP + NVFP4 KV)!
+    // If a CUDA or HIP GPU is present, verify GPU vs CPU parity (including MXFP4 MoE + GDP + NVFP4 KV + Regimes 1/2/3)!
     si::Device* cuda_dev = reg.find_device("cuda:0");
+    if (!cuda_dev) cuda_dev = reg.find_device("hip:0");
     if (cuda_dev) {
         auto plan_gpu = si::PlacementPlanner::plan(cfg, {cuda_dev});
         CHECK(plan_gpu.is_ok(), "CUDA PlacementPlan succeeded");

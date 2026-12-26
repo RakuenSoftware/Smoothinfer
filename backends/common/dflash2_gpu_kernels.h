@@ -8,10 +8,49 @@
 #include <cmath>
 #include <cstdint>
 
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__))
+#define SI_DF_RDNA3 1
+#else
+#define SI_DF_RDNA3 0
+#endif
+
 namespace si::gpu {
 
+#if SI_DF_RDNA3
+__device__ __forceinline__ float dflash_swizzle_xor_f32(float v, int mask) {
+    uint32_t u = __float_as_uint(v);
+    switch (mask) {
+        case 16: u = __builtin_amdgcn_ds_swizzle(u, 0x401Fu); break;
+        case 8:  u = __builtin_amdgcn_ds_swizzle(u, 0x201Fu); break;
+        case 4:  u = __builtin_amdgcn_ds_swizzle(u, 0x101Fu); break;
+        case 2:  u = __builtin_amdgcn_ds_swizzle(u, 0x081Fu); break;
+        case 1:  u = __builtin_amdgcn_ds_swizzle(u, 0x041Fu); break;
+        default: return __shfl_xor(v, mask, 32);
+    }
+    return __uint_as_float(u);
+}
+__device__ __forceinline__ int32_t dflash_swizzle_xor_i32(int32_t v, int mask) {
+    uint32_t u = static_cast<uint32_t>(v);
+    switch (mask) {
+        case 16: u = __builtin_amdgcn_ds_swizzle(u, 0x401Fu); break;
+        case 8:  u = __builtin_amdgcn_ds_swizzle(u, 0x201Fu); break;
+        case 4:  u = __builtin_amdgcn_ds_swizzle(u, 0x101Fu); break;
+        case 2:  u = __builtin_amdgcn_ds_swizzle(u, 0x081Fu); break;
+        case 1:  u = __builtin_amdgcn_ds_swizzle(u, 0x041Fu); break;
+        default: return __shfl_xor(v, mask, 32);
+    }
+    return static_cast<int32_t>(u);
+}
+#endif
+
 __device__ __forceinline__ float dflash_warp_sum(float v) {
-#if defined(__HIP_PLATFORM_AMD__)
+#if SI_DF_RDNA3
+    v += dflash_swizzle_xor_f32(v, 16);
+    v += dflash_swizzle_xor_f32(v, 8);
+    v += dflash_swizzle_xor_f32(v, 4);
+    v += dflash_swizzle_xor_f32(v, 2);
+    v += dflash_swizzle_xor_f32(v, 1);
+#elif defined(__HIP_PLATFORM_AMD__)
     for (int off = warpSize >> 1; off > 0; off >>= 1) v += __shfl_xor(v, off);
 #else
     for (int off = 16; off > 0; off >>= 1) v += __shfl_xor_sync(0xFFFFFFFFu, v, off);
@@ -20,7 +59,17 @@ __device__ __forceinline__ float dflash_warp_sum(float v) {
 }
 
 __device__ __forceinline__ void dflash_warp_argmax(float& v, int32_t& idx) {
-#if defined(__HIP_PLATFORM_AMD__)
+#if SI_DF_RDNA3
+    auto step = [&](int m) {
+        const float ov = dflash_swizzle_xor_f32(v, m);
+        const int32_t oi = dflash_swizzle_xor_i32(idx, m);
+        if (ov > v || (ov == v && oi >= 0 && (idx < 0 || oi < idx))) {
+            v = ov;
+            idx = oi;
+        }
+    };
+    step(16); step(8); step(4); step(2); step(1);
+#elif defined(__HIP_PLATFORM_AMD__)
     for (int off = warpSize >> 1; off > 0; off >>= 1) {
         const float ov = __shfl_xor(v, off);
         const int32_t oi = __shfl_xor(idx, off);
@@ -1277,5 +1326,336 @@ k_fused_gate_up_silu_nf2g32_tc_m16(const float* __restrict__ A,
     }
 #endif
 }
+
+
+// 5c. Portable Split-K Wave32 DFlash2 F16 Attention for long contexts (RDNA3 / HIP / CUDA fallback).
+//     Grid: (n_heads, rows * num_splits), Block: 128 (4 warps).
+//     Writes unnormalized partial O and (m, l) compatible with k_attention_reduce(..., kv_dtype=0).
+template <uint32_t HD>
+__global__ void k_dflash_attn_f16_splitk(const float* __restrict__ q_f32,
+                                         const half* __restrict__ ctx_k_f16,
+                                         const half* __restrict__ ctx_v_f16,
+                                         const float* __restrict__ blk_k_f32,
+                                         const float* __restrict__ blk_v_f32,
+                                         float* __restrict__ partial_o,
+                                         float* __restrict__ partial_ml,
+                                         uint32_t rows,
+                                         uint32_t ctx_start_pos,
+                                         uint32_t ctx_end_pos,
+                                         uint32_t q_pos_start,
+                                         uint32_t window,
+                                         uint32_t n_heads,
+                                         uint32_t n_kv_heads,
+                                         float scale,
+                                         uint32_t num_splits) {
+    const uint32_t h  = blockIdx.x;
+    const uint32_t qi = blockIdx.y / num_splits;
+    const uint32_t sp = blockIdx.y - qi * num_splits;
+    if (h >= n_heads || qi >= rows || sp >= num_splits) return;
+
+    const uint32_t gqa = n_heads / n_kv_heads;
+    const uint32_t kvh = h / gqa;
+    const uint32_t kv_dim = n_kv_heads * HD;
+
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t warp = tid >> 5u;
+    const uint32_t lane = tid & 31u;
+    constexpr uint32_t kEpl = HD >> 5u;
+
+    const float* q_ptr = q_f32 + (static_cast<std::size_t>(qi) * n_heads + h) * HD;
+    float q_reg[kEpl];
+    float o_reg[kEpl];
+#pragma unroll
+    for (uint32_t e = 0u; e < kEpl; ++e) {
+        q_reg[e] = q_ptr[lane + e * 32u] * scale;
+        o_reg[e] = 0.0f;
+    }
+
+    float m_val = -3.402823466e+38f;
+    float l_val = 0.0f;
+
+    const uint32_t q_pos  = q_pos_start + qi;
+    const uint32_t win_lo = (window > 0u && q_pos + 1u > window) ? (q_pos + 1u - window) : 0u;
+    const uint32_t p_lo   = (win_lo > ctx_start_pos) ? win_lo : ctx_start_pos;
+    const uint32_t n_ctx  = (ctx_end_pos > p_lo) ? (ctx_end_pos - p_lo) : 0u;
+
+    const uint32_t total_kv = n_ctx + rows;
+    const uint32_t chunk    = (total_kv + num_splits - 1u) / num_splits;
+    const uint32_t kv_beg   = sp * chunk;
+    const uint32_t kv_end   = (kv_beg + chunk < total_kv) ? (kv_beg + chunk) : total_kv;
+
+    for (uint32_t idx = kv_beg + warp; idx < kv_end; idx += 4u) {
+        float dot = 0.0f;
+        if (idx < n_ctx) {
+            const uint32_t p = p_lo + idx;
+            const uint32_t slot = (window > 0u) ? (p % window) : p;
+            const std::size_t kv_off = static_cast<std::size_t>(slot) * kv_dim + static_cast<std::size_t>(kvh) * HD;
+            const half* kp = ctx_k_f16 + kv_off;
+            const half* vp = ctx_v_f16 + kv_off;
+#pragma unroll
+            for (uint32_t e = 0u; e < kEpl; ++e) {
+                dot = fmaf(q_reg[e], __half2float(kp[lane + e * 32u]), dot);
+            }
+            dot = dflash_warp_sum(dot);
+            const float m_new = fmaxf(m_val, dot);
+            const float alpha = __expf(m_val - m_new);
+            const float p_w   = __expf(dot - m_new);
+            l_val = l_val * alpha + p_w;
+#pragma unroll
+            for (uint32_t e = 0u; e < kEpl; ++e) {
+                o_reg[e] = fmaf(o_reg[e], alpha, p_w * __half2float(vp[lane + e * 32u]));
+            }
+            m_val = m_new;
+        } else {
+            const uint32_t j = idx - n_ctx;
+            const std::size_t kv_off = static_cast<std::size_t>(j) * kv_dim + static_cast<std::size_t>(kvh) * HD;
+            const float* kp = blk_k_f32 + kv_off;
+            const float* vp = blk_v_f32 + kv_off;
+#pragma unroll
+            for (uint32_t e = 0u; e < kEpl; ++e) {
+                dot = fmaf(q_reg[e], kp[lane + e * 32u], dot);
+            }
+            dot = dflash_warp_sum(dot);
+            const float m_new = fmaxf(m_val, dot);
+            const float alpha = __expf(m_val - m_new);
+            const float p_w   = __expf(dot - m_new);
+            l_val = l_val * alpha + p_w;
+#pragma unroll
+            for (uint32_t e = 0u; e < kEpl; ++e) {
+                o_reg[e] = fmaf(o_reg[e], alpha, p_w * vp[lane + e * 32u]);
+            }
+            m_val = m_new;
+        }
+    }
+
+    __shared__ float s_m[4];
+    __shared__ float s_l[4];
+    __shared__ float s_o[4][HD];
+    if (lane == 0u) {
+        s_m[warp] = m_val;
+        s_l[warp] = l_val;
+    }
+#pragma unroll
+    for (uint32_t e = 0u; e < kEpl; ++e) {
+        s_o[warp][lane + e * 32u] = o_reg[e];
+    }
+    __syncthreads();
+
+    const uint32_t slot = (qi * n_heads + h) * num_splits + sp;
+    const float m_all = fmaxf(fmaxf(s_m[0], s_m[1]), fmaxf(s_m[2], s_m[3]));
+    const float w0 = (s_l[0] > 0.0f) ? __expf(s_m[0] - m_all) : 0.0f;
+    const float w1 = (s_l[1] > 0.0f) ? __expf(s_m[1] - m_all) : 0.0f;
+    const float w2 = (s_l[2] > 0.0f) ? __expf(s_m[2] - m_all) : 0.0f;
+    const float w3 = (s_l[3] > 0.0f) ? __expf(s_m[3] - m_all) : 0.0f;
+    const float l_all = s_l[0] * w0 + s_l[1] * w1 + s_l[2] * w2 + s_l[3] * w3;
+    if (tid == 0u) {
+        partial_ml[slot * 2u + 0u] = (l_all > 0.0f) ? m_all : -3.402823466e+38f;
+        partial_ml[slot * 2u + 1u] = l_all;
+    }
+    float* po = partial_o + static_cast<std::size_t>(slot) * HD;
+    for (uint32_t d = tid; d < HD; d += 128u) {
+        po[d] = s_o[0][d] * w0 + s_o[1][d] * w1 + s_o[2][d] * w2 + s_o[3][d] * w3;
+    }
+}
+
+#if defined(__HIP_PLATFORM_AMD__)
+// 7d. RDNA3 FP16 WMMA (v_wmma_f32_16x16x16_f16) W2A16 GEMM for DFlash2 NF2_G32!
+//     4 warps/block -> 64 output rows/block (16 rows/warp = 2 adjacent 8-row NF2 tiles).
+//     Zero LDS for weights, zero shuffles, 100% coalesced uint2 loads!
+__device__ __forceinline__ __fp16 df_nf2_code_to_fp16(uint32_t code, __fp16 sc_pos, __fp16 sc_neg) {
+    const __fp16 mag = (code & 1u) ? static_cast<__fp16>(1.5104176f) : static_cast<__fp16>(0.45278004f);
+    return mag * ((code & 2u) ? sc_neg : sc_pos);
+}
+
+__global__ void __launch_bounds__(128, 4)
+k_gemm_nf2g32_rdna3_wmma_m16(const float* __restrict__ A,
+                             const uint2* __restrict__ Qs,
+                             const half* __restrict__ Sc,
+                             float* __restrict__ C,
+                             uint32_t M,
+                             uint32_t N,
+                             uint32_t K,
+                             float alpha) {
+#if SI_DF_RDNA3
+    using v16hf = __fp16 __attribute__((ext_vector_type(16)));
+    using v8f   = float __attribute__((ext_vector_type(8)));
+
+    const uint32_t tid    = threadIdx.x;
+    const uint32_t warp   = tid >> 5u;    // 0..3
+    const uint32_t lane   = tid & 31u;
+    const uint32_t r16    = lane & 15u;
+    const uint32_t half_w = lane >> 4u;
+
+    const uint32_t n0   = (blockIdx.x * 4u + warp) * 16u;
+    const uint32_t row  = n0 + r16;
+    const bool r_ok     = (row < N);
+    const uint32_t tile = row >> 3u;
+    const uint32_t rloc = row & 7u;
+    const uint32_t ng32 = K >> 5u;
+    const std::size_t tb = static_cast<std::size_t>(r_ok ? tile : 0u) * ng32;
+
+    __shared__ alignas(16) __fp16 s_A[16][36];
+    v8f acc = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+    const uint32_t m_ld = tid >> 3u;         // 0..15
+    const uint32_t c_ld = (tid & 7u) * 4u;   // 0, 4, ..., 28
+
+    for (uint32_t g = 0u; g < ng32; ++g) {
+        const uint32_t k0 = g << 5u;
+        if (m_ld < M) {
+            const float4 v = *reinterpret_cast<const float4*>(A + static_cast<std::size_t>(m_ld) * K + k0 + c_ld);
+            s_A[m_ld][c_ld + 0u] = static_cast<__fp16>(v.x);
+            s_A[m_ld][c_ld + 1u] = static_cast<__fp16>(v.y);
+            s_A[m_ld][c_ld + 2u] = static_cast<__fp16>(v.z);
+            s_A[m_ld][c_ld + 3u] = static_cast<__fp16>(v.w);
+        } else {
+            s_A[m_ld][c_ld + 0u] = static_cast<__fp16>(0.0f);
+            s_A[m_ld][c_ld + 1u] = static_cast<__fp16>(0.0f);
+            s_A[m_ld][c_ld + 2u] = static_cast<__fp16>(0.0f);
+            s_A[m_ld][c_ld + 3u] = static_cast<__fp16>(0.0f);
+        }
+        __syncthreads();
+
+        uint2 qw = make_uint2(0u, 0u);
+        __fp16 sc_p = static_cast<__fp16>(0.0f);
+        if (r_ok) {
+            const std::size_t idx = (tb + g) * 8u + rloc;
+            qw = Qs[idx];
+            sc_p = static_cast<__fp16>(__half2float(Sc[idx]));
+        }
+        const __fp16 sc_n = -sc_p;
+
+        v16hf a_lo, a_hi, b_lo, b_hi;
+        const uint2* sa_lo = reinterpret_cast<const uint2*>(&s_A[r16][0]);
+        const uint2* sa_hi = reinterpret_cast<const uint2*>(&s_A[r16][16]);
+        uint2 u_lo[4] = {sa_lo[0], sa_lo[1], sa_lo[2], sa_lo[3]};
+        uint2 u_hi[4] = {sa_hi[0], sa_hi[1], sa_hi[2], sa_hi[3]};
+        __builtin_memcpy(&a_lo, u_lo, sizeof(a_lo));
+        __builtin_memcpy(&a_hi, u_hi, sizeof(a_hi));
+#pragma unroll
+        for (uint32_t i = 0u; i < 16u; ++i) {
+            b_lo[i] = df_nf2_code_to_fp16(qw.x >> (i * 2u), sc_p, sc_n);
+            b_hi[i] = df_nf2_code_to_fp16(qw.y >> (i * 2u), sc_p, sc_n);
+        }
+        acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a_lo, b_lo, acc);
+        acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a_hi, b_hi, acc);
+        __syncthreads();
+    }
+
+    if (r_ok) {
+#pragma unroll
+        for (uint32_t ei = 0u; ei < 8u; ++ei) {
+            const uint32_t m = 2u * ei + half_w;
+            if (m < M) C[static_cast<std::size_t>(m) * N + row] = acc[ei] * alpha;
+        }
+    }
+#else
+    (void)A; (void)Qs; (void)Sc; (void)C; (void)M; (void)N; (void)K; (void)alpha;
+#endif
+}
+
+__global__ void __launch_bounds__(128, 4)
+k_fused_gate_up_silu_nf2g32_rdna3_wmma_m16(const float* __restrict__ A,
+                                           const uint2* __restrict__ Qs_g,
+                                           const half* __restrict__ Sc_g,
+                                           const uint2* __restrict__ Qs_u,
+                                           const half* __restrict__ Sc_u,
+                                           float* __restrict__ C_act,
+                                           uint32_t M,
+                                           uint32_t N,
+                                           uint32_t K) {
+#if SI_DF_RDNA3
+    using v16hf = __fp16 __attribute__((ext_vector_type(16)));
+    using v8f   = float __attribute__((ext_vector_type(8)));
+
+    const uint32_t tid    = threadIdx.x;
+    const uint32_t warp   = tid >> 5u;
+    const uint32_t lane   = tid & 31u;
+    const uint32_t r16    = lane & 15u;
+    const uint32_t half_w = lane >> 4u;
+
+    const uint32_t n0   = (blockIdx.x * 4u + warp) * 16u;
+    const uint32_t row  = n0 + r16;
+    const bool r_ok     = (row < N);
+    const uint32_t tile = row >> 3u;
+    const uint32_t rloc = row & 7u;
+    const uint32_t ng32 = K >> 5u;
+    const std::size_t tb = static_cast<std::size_t>(r_ok ? tile : 0u) * ng32;
+
+    __shared__ alignas(16) __fp16 s_A[16][36];
+    v8f g_acc = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    v8f u_acc = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+    const uint32_t m_ld = tid >> 3u;
+    const uint32_t c_ld = (tid & 7u) * 4u;
+
+    for (uint32_t g = 0u; g < ng32; ++g) {
+        const uint32_t k0 = g << 5u;
+        if (m_ld < M) {
+            const float4 v = *reinterpret_cast<const float4*>(A + static_cast<std::size_t>(m_ld) * K + k0 + c_ld);
+            s_A[m_ld][c_ld + 0u] = static_cast<__fp16>(v.x);
+            s_A[m_ld][c_ld + 1u] = static_cast<__fp16>(v.y);
+            s_A[m_ld][c_ld + 2u] = static_cast<__fp16>(v.z);
+            s_A[m_ld][c_ld + 3u] = static_cast<__fp16>(v.w);
+        } else {
+            s_A[m_ld][c_ld + 0u] = static_cast<__fp16>(0.0f);
+            s_A[m_ld][c_ld + 1u] = static_cast<__fp16>(0.0f);
+            s_A[m_ld][c_ld + 2u] = static_cast<__fp16>(0.0f);
+            s_A[m_ld][c_ld + 3u] = static_cast<__fp16>(0.0f);
+        }
+        __syncthreads();
+
+        uint2 qg = make_uint2(0u, 0u), qu = make_uint2(0u, 0u);
+        __fp16 sgp = static_cast<__fp16>(0.0f), sup = static_cast<__fp16>(0.0f);
+        if (r_ok) {
+            const std::size_t idx = (tb + g) * 8u + rloc;
+            qg  = Qs_g[idx];
+            sgp = static_cast<__fp16>(__half2float(Sc_g[idx]));
+            qu  = Qs_u[idx];
+            sup = static_cast<__fp16>(__half2float(Sc_u[idx]));
+        }
+        const __fp16 sgn = -sgp;
+        const __fp16 sun = -sup;
+
+        v16hf a_lo, a_hi, b_lo, b_hi;
+        const uint2* sa_lo = reinterpret_cast<const uint2*>(&s_A[r16][0]);
+        const uint2* sa_hi = reinterpret_cast<const uint2*>(&s_A[r16][16]);
+        uint2 u_lo[4] = {sa_lo[0], sa_lo[1], sa_lo[2], sa_lo[3]};
+        uint2 u_hi[4] = {sa_hi[0], sa_hi[1], sa_hi[2], sa_hi[3]};
+        __builtin_memcpy(&a_lo, u_lo, sizeof(a_lo));
+        __builtin_memcpy(&a_hi, u_hi, sizeof(a_hi));
+#pragma unroll
+        for (uint32_t i = 0u; i < 16u; ++i) {
+            b_lo[i] = df_nf2_code_to_fp16(qg.x >> (i * 2u), sgp, sgn);
+            b_hi[i] = df_nf2_code_to_fp16(qg.y >> (i * 2u), sgp, sgn);
+        }
+        g_acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a_lo, b_lo, g_acc);
+        g_acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a_hi, b_hi, g_acc);
+#pragma unroll
+        for (uint32_t i = 0u; i < 16u; ++i) {
+            b_lo[i] = df_nf2_code_to_fp16(qu.x >> (i * 2u), sup, sun);
+            b_hi[i] = df_nf2_code_to_fp16(qu.y >> (i * 2u), sup, sun);
+        }
+        u_acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a_lo, b_lo, u_acc);
+        u_acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a_hi, b_hi, u_acc);
+        __syncthreads();
+    }
+
+    if (r_ok) {
+#pragma unroll
+        for (uint32_t ei = 0u; ei < 8u; ++ei) {
+            const uint32_t m = 2u * ei + half_w;
+            if (m < M) {
+                const float gv = g_acc[ei];
+                const float uv = u_acc[ei];
+                C_act[static_cast<std::size_t>(m) * N + row] = (gv / (1.0f + __expf(-gv))) * uv;
+            }
+        }
+    }
+#else
+    (void)A; (void)Qs_g; (void)Sc_g; (void)Qs_u; (void)Sc_u; (void)C_act; (void)M; (void)N; (void)K;
+#endif
+}
+#endif
 
 } // namespace si::gpu

@@ -14,6 +14,7 @@
 #include "../common/ggml_gpu_kernels.h"
 #include "../common/attn_gpu_kernels.h"
 #include "../common/qwen4_gpu_kernels.h"
+#include "../common/dflash2_gpu_kernels.h"
 
 namespace si::hip {
 
@@ -1923,6 +1924,109 @@ k_rmsnorm(const float* __restrict__ x, const float* __restrict__ w, float* __res
     }
 }
 
+__device__ __forceinline__ float hip_block_sum_f32(float v, float* s_warp) {
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t lane = tid % static_cast<uint32_t>(warpSize);
+    const uint32_t warp = tid / static_cast<uint32_t>(warpSize);
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__))
+    v += __uint_as_float(__builtin_amdgcn_ds_swizzle(__float_as_uint(v), 0x401Fu));
+    v += __uint_as_float(__builtin_amdgcn_ds_swizzle(__float_as_uint(v), 0x201Fu));
+    v += __uint_as_float(__builtin_amdgcn_ds_swizzle(__float_as_uint(v), 0x101Fu));
+    v += __uint_as_float(__builtin_amdgcn_ds_swizzle(__float_as_uint(v), 0x081Fu));
+    v += __uint_as_float(__builtin_amdgcn_ds_swizzle(__float_as_uint(v), 0x041Fu));
+#else
+    for (int off = warpSize >> 1; off > 0; off >>= 1) v += __shfl_xor(v, off);
+#endif
+    if (lane == 0u) s_warp[warp] = v;
+    __syncthreads();
+    const uint32_t nwarps = blockDim.x / static_cast<uint32_t>(warpSize);
+    float total = 0.0f;
+    if (tid == 0u) {
+        for (uint32_t w = 0u; w < nwarps; ++w) total += s_warp[w];
+        s_warp[0] = total;
+    }
+    __syncthreads();
+    return s_warp[0];
+}
+
+__global__ void k_postnorm_add_rmsnorm(const float* __restrict__ a, const float* __restrict__ b,
+                                       const float* __restrict__ w_post, const float* __restrict__ w_next,
+                                       float* __restrict__ h_out, float* __restrict__ y_norm,
+                                       uint32_t rows, uint32_t cols,
+                                       float post_eps, uint32_t post_add_one,
+                                       float next_eps, uint32_t next_add_one) {
+    const uint32_t row = blockIdx.x;
+    if (row >= rows) return;
+    __shared__ float s_warp[16];
+    const uint32_t tid = threadIdx.x;
+    const std::size_t base = static_cast<std::size_t>(row) * cols;
+
+    if ((cols & 3u) == 0u) {
+        const uint32_t c4 = cols >> 2u;
+        const float4* a4  = reinterpret_cast<const float4*>(a + base);
+        const float4* b4  = reinterpret_cast<const float4*>(b + base);
+        const float4* wp4 = reinterpret_cast<const float4*>(w_post);
+        const float4* wn4 = reinterpret_cast<const float4*>(w_next);
+        float4* h4 = reinterpret_cast<float4*>(h_out + base);
+        float4* y4 = reinterpret_cast<float4*>(y_norm + base);
+        float sum_b = 0.0f;
+        for (uint32_t i = tid; i < c4; i += blockDim.x) {
+            const float4 bv = b4[i];
+            sum_b = fmaf(bv.x, bv.x, fmaf(bv.y, bv.y, fmaf(bv.z, bv.z, fmaf(bv.w, bv.w, sum_b))));
+        }
+        const float inv_post = rsqrtf(hip_block_sum_f32(sum_b, s_warp) / static_cast<float>(cols) + post_eps);
+
+        float sum_h = 0.0f;
+        for (uint32_t i = tid; i < c4; i += blockDim.x) {
+            const float4 av = a4[i];
+            const float4 bv = b4[i];
+            const float4 wp = wp4[i];
+            const float p0 = post_add_one ? (1.0f + wp.x) : wp.x;
+            const float p1 = post_add_one ? (1.0f + wp.y) : wp.y;
+            const float p2 = post_add_one ? (1.0f + wp.z) : wp.z;
+            const float p3 = post_add_one ? (1.0f + wp.w) : wp.w;
+            const float4 hv = make_float4(
+                fmaf(bv.x * inv_post, p0, av.x),
+                fmaf(bv.y * inv_post, p1, av.y),
+                fmaf(bv.z * inv_post, p2, av.z),
+                fmaf(bv.w * inv_post, p3, av.w));
+            h4[i] = hv;
+            sum_h = fmaf(hv.x, hv.x, fmaf(hv.y, hv.y, fmaf(hv.z, hv.z, fmaf(hv.w, hv.w, sum_h))));
+        }
+        const float inv_next = rsqrtf(hip_block_sum_f32(sum_h, s_warp) / static_cast<float>(cols) + next_eps);
+
+        for (uint32_t i = tid; i < c4; i += blockDim.x) {
+            const float4 hv = h4[i];
+            const float4 wn = wn4[i];
+            const float n0 = next_add_one ? (1.0f + wn.x) : wn.x;
+            const float n1 = next_add_one ? (1.0f + wn.y) : wn.y;
+            const float n2 = next_add_one ? (1.0f + wn.z) : wn.z;
+            const float n3 = next_add_one ? (1.0f + wn.w) : wn.w;
+            y4[i] = make_float4(hv.x * inv_next * n0, hv.y * inv_next * n1,
+                                hv.z * inv_next * n2, hv.w * inv_next * n3);
+        }
+        return;
+    }
+    float sum_b = 0.0f;
+    for (uint32_t c = tid; c < cols; c += blockDim.x) {
+        const float bv = b[base + c];
+        sum_b = fmaf(bv, bv, sum_b);
+    }
+    const float inv_post = rsqrtf(hip_block_sum_f32(sum_b, s_warp) / static_cast<float>(cols) + post_eps);
+    float sum_h = 0.0f;
+    for (uint32_t c = tid; c < cols; c += blockDim.x) {
+        const float wp = post_add_one ? (1.0f + w_post[c]) : w_post[c];
+        const float hv = fmaf(b[base + c] * inv_post, wp, a[base + c]);
+        h_out[base + c] = hv;
+        sum_h = fmaf(hv, hv, sum_h);
+    }
+    const float inv_next = rsqrtf(hip_block_sum_f32(sum_h, s_warp) / static_cast<float>(cols) + next_eps);
+    for (uint32_t c = tid; c < cols; c += blockDim.x) {
+        const float wn = next_add_one ? (1.0f + w_next[c]) : w_next[c];
+        y_norm[base + c] = h_out[base + c] * inv_next * wn;
+    }
+}
+
 __global__ void __launch_bounds__(256)
 k_add_rmsnorm(const float* __restrict__ a, const float* __restrict__ b,
               const float* __restrict__ w, float* __restrict__ h_out,
@@ -2711,6 +2815,8 @@ public:
         shexp_scale_.reset();
         ple_gv_.reset();
         ple_gvn_.reset();
+        topk_part_ids_.reset();
+        topk_part_vals_.reset();
         if (stream_) (void)stream_->synchronize();
         if (bg_copy_stream_) (void)hipStreamSynchronize(bg_copy_stream_);
         for (uint32_t i = 0; i < kH2DRingSlots; ++i) {
@@ -3597,6 +3703,28 @@ public:
                            static_cast<float*>(h_out.native_handle()),
                            static_cast<float*>(y_norm.native_handle()),
                            p.rows, p.cols, p.eps, p.add_one ? 1u : 0u);
+        preq_invalidate(h_out.native_handle());
+        preq_invalidate(y_norm.native_handle());
+        return check_launch();
+    }
+
+    Status op_postnorm_add_rmsnorm(Stream&, const Buffer& a, const Buffer& b,
+                                   const Buffer& w_post, const Buffer& w_next,
+                                   Buffer& h_out, Buffer& y_norm,
+                                   uint32_t rows, uint32_t cols,
+                                   float post_eps, bool post_add_one,
+                                   float next_eps, bool next_add_one) override {
+        if (rows == 0u || cols == 0u) return Status::ok();
+        (void)hipSetDevice(dev_id_);
+        const uint32_t blk = (cols >= 2048u) ? 512u : 256u;
+        hipLaunchKernelGGL(k_postnorm_add_rmsnorm, dim3(rows), dim3(blk), 0, stream_->handle(),
+                           static_cast<const float*>(a.native_handle()),
+                           static_cast<const float*>(b.native_handle()),
+                           static_cast<const float*>(w_post.native_handle()),
+                           static_cast<const float*>(w_next.native_handle()),
+                           static_cast<float*>(h_out.native_handle()),
+                           static_cast<float*>(y_norm.native_handle()),
+                           rows, cols, post_eps, post_add_one ? 1u : 0u, next_eps, next_add_one ? 1u : 0u);
         preq_invalidate(h_out.native_handle());
         preq_invalidate(y_norm.native_handle());
         return check_launch();
@@ -4967,33 +5095,46 @@ public:
                     else               launch_r1.template operator()<false, true>();
                 }
             } else if (R == 2u || R == 3u) {
+                const bool pre_l2norm_r = (p.seq_len >= 8u);
+                if (pre_l2norm_r) {
+                    dim3 ngrd(p.seq_len, (1u + R) * p.n_k_heads);
+                    hipLaunchKernelGGL(si::gpu::k_gdn_l2norm_qk, ngrd, dim3(64u), 0, stream_->handle(),
+                                       co_ptr, p.seq_len, p.conv_dim, p.n_k_heads, p.head_k_dim, R);
+                    st = check_launch();
+                    if (!st) return st;
+                }
                 dim3 vt_grd(p.n_v_heads, p.head_v_dim >> 2u);
+                auto launch_rx = [&]<uint32_t RF, bool HS, bool FL2>() {
+                    hipLaunchKernelGGL(HIP_KERNEL_NAME(si::gpu::k_gdn_recurrence_prefill_vtile_r<RF, HS, FL2>),
+                                       vt_grd, dim3(128u), 0, stream_->handle(),
+                                       co_ptr,
+                                       static_cast<const float*>(ba.native_handle()), p.ba_stride,
+                                       alpha_sep ? static_cast<const float*>(alpha_sep->native_handle()) : nullptr,
+                                       a_log ? static_cast<const float*>(a_log->native_handle()) : nullptr,
+                                       dt_bias ? static_cast<const float*>(dt_bias->native_handle()) : nullptr,
+                                       static_cast<float*>(ssm_state.native_handle()),
+                                       static_cast<float*>(out.native_handle()),
+                                       p.seq_len, p.conv_dim, p.n_k_heads, p.n_v_heads, p.head_v_dim,
+                                       p.a_is_neg_exp ? 1u : 0u, p.tiled_v_heads ? 1u : 0u, p.decay_min,
+                                       snap_ssm ? static_cast<float*>(snap_ssm->native_handle()) : nullptr,
+                                       ss_stride, FL2 ? 1u : 0u);
+                };
                 if (R == 2u) {
-                    hipLaunchKernelGGL(HIP_KERNEL_NAME(si::gpu::k_gdn_recurrence_prefill_vtile_r<2u>), vt_grd, dim3(128u), 0, stream_->handle(),
-                                       co_ptr,
-                                       static_cast<const float*>(ba.native_handle()), p.ba_stride,
-                                       alpha_sep ? static_cast<const float*>(alpha_sep->native_handle()) : nullptr,
-                                       a_log ? static_cast<const float*>(a_log->native_handle()) : nullptr,
-                                       dt_bias ? static_cast<const float*>(dt_bias->native_handle()) : nullptr,
-                                       static_cast<float*>(ssm_state.native_handle()),
-                                       static_cast<float*>(out.native_handle()),
-                                       p.seq_len, p.conv_dim, p.n_k_heads, p.n_v_heads, p.head_v_dim,
-                                       p.a_is_neg_exp ? 1u : 0u, p.tiled_v_heads ? 1u : 0u, p.decay_min,
-                                       snap_ssm ? static_cast<float*>(snap_ssm->native_handle()) : nullptr,
-                                       ss_stride, 1u);
+                    if (snap_ssm) {
+                        if (pre_l2norm_r) launch_rx.template operator()<2u, true, false>();
+                        else              launch_rx.template operator()<2u, true, true>();
+                    } else {
+                        if (pre_l2norm_r) launch_rx.template operator()<2u, false, false>();
+                        else              launch_rx.template operator()<2u, false, true>();
+                    }
                 } else {
-                    hipLaunchKernelGGL(HIP_KERNEL_NAME(si::gpu::k_gdn_recurrence_prefill_vtile_r<3u>), vt_grd, dim3(128u), 0, stream_->handle(),
-                                       co_ptr,
-                                       static_cast<const float*>(ba.native_handle()), p.ba_stride,
-                                       alpha_sep ? static_cast<const float*>(alpha_sep->native_handle()) : nullptr,
-                                       a_log ? static_cast<const float*>(a_log->native_handle()) : nullptr,
-                                       dt_bias ? static_cast<const float*>(dt_bias->native_handle()) : nullptr,
-                                       static_cast<float*>(ssm_state.native_handle()),
-                                       static_cast<float*>(out.native_handle()),
-                                       p.seq_len, p.conv_dim, p.n_k_heads, p.n_v_heads, p.head_v_dim,
-                                       p.a_is_neg_exp ? 1u : 0u, p.tiled_v_heads ? 1u : 0u, p.decay_min,
-                                       snap_ssm ? static_cast<float*>(snap_ssm->native_handle()) : nullptr,
-                                       ss_stride, 1u);
+                    if (snap_ssm) {
+                        if (pre_l2norm_r) launch_rx.template operator()<3u, true, false>();
+                        else              launch_rx.template operator()<3u, true, true>();
+                    } else {
+                        if (pre_l2norm_r) launch_rx.template operator()<3u, false, false>();
+                        else              launch_rx.template operator()<3u, false, true>();
+                    }
                 }
             } else {
                 dim3 vt_grd(p.n_v_heads, p.head_v_dim >> 3u);
@@ -6436,6 +6577,286 @@ public:
         return Status::ok();
     }
 
+    Status op_dflash_tap_copy(Stream&, const Buffer& residual, Buffer& tap_src,
+                              uint32_t src_row_start, uint32_t rows, uint32_t hidden,
+                              uint32_t tap_idx, uint32_t n_taps) override {
+        if (rows == 0u || hidden == 0u || tap_idx >= n_taps) return Status::ok();
+        (void)hipSetDevice(dev_id_);
+        const uint32_t work = ((hidden & 3u) == 0u) ? (hidden >> 2u) : hidden;
+        dim3 grd((work + 255u) / 256u, rows);
+        hipLaunchKernelGGL(si::gpu::k_dflash_tap_copy, grd, dim3(256u), 0, stream_->handle(),
+                           static_cast<const float*>(residual.native_handle()),
+                           static_cast<float*>(tap_src.native_handle()),
+                           src_row_start, rows, hidden, tap_idx, n_taps);
+        preq_invalidate(tap_src.native_handle());
+        return check_launch();
+    }
+
+    Status op_dflash_conv(Stream&, const Buffer& x, const Buffer& coef,
+                          const Buffer& base_kernel, Buffer& out,
+                          uint32_t rows, uint32_t hidden, uint32_t coef_pitch,
+                          uint32_t coef_col_off, uint32_t base_row_off,
+                          uint32_t taps, uint32_t group_size, uint32_t block_size) override {
+        if (rows == 0u || hidden == 0u) return Status::ok();
+        (void)hipSetDevice(dev_id_);
+        const uint32_t work = ((hidden & 3u) == 0u && (group_size & 3u) == 0u) ? (hidden >> 2u) : hidden;
+        dim3 grd((work + 255u) / 256u, rows);
+        hipLaunchKernelGGL(si::gpu::k_dflash_conv, grd, dim3(256u), 0, stream_->handle(),
+                           static_cast<const float*>(x.native_handle()),
+                           static_cast<const float*>(coef.native_handle()),
+                           static_cast<const float*>(base_kernel.native_handle()),
+                           static_cast<float*>(out.native_handle()),
+                           rows, hidden, coef_pitch, coef_col_off, base_row_off, taps, group_size, block_size);
+        preq_invalidate(out.native_handle());
+        return check_launch();
+    }
+
+    Status op_dflash_conv_add_rmsnorm(Stream&, const Buffer& h, const Buffer& coef,
+                                      const Buffer& base_kernel, Buffer& x_res,
+                                      const Buffer& norm_w, Buffer& y_norm,
+                                      uint32_t rows, uint32_t hidden, uint32_t coef_pitch,
+                                      uint32_t coef_col_off, uint32_t base_row_off,
+                                      uint32_t taps, uint32_t group_size, uint32_t block_size,
+                                      float eps) override {
+        if (rows == 0u || hidden == 0u) return Status::ok();
+        (void)hipSetDevice(dev_id_);
+        hipLaunchKernelGGL(si::gpu::k_dflash_conv_add_rmsnorm, dim3(rows), dim3(256u), 0, stream_->handle(),
+                           static_cast<const float*>(h.native_handle()),
+                           static_cast<const float*>(coef.native_handle()),
+                           static_cast<const float*>(base_kernel.native_handle()),
+                           static_cast<float*>(x_res.native_handle()),
+                           static_cast<const float*>(norm_w.native_handle()),
+                           static_cast<float*>(y_norm.native_handle()),
+                           rows, hidden, coef_pitch, coef_col_off, base_row_off, taps, group_size, block_size, eps);
+        preq_invalidate(x_res.native_handle());
+        preq_invalidate(y_norm.native_handle());
+        return check_launch();
+    }
+
+    Status op_dflash_kv_store(Stream&, const Buffer& k_f32, const Buffer& v_f32,
+                              Buffer& ctx_k_f16, Buffer& ctx_v_f16,
+                              uint32_t rows, uint32_t kv_dim,
+                              uint32_t pos_start, uint32_t window) override {
+        if (rows == 0u || kv_dim == 0u || window == 0u) return Status::ok();
+        (void)hipSetDevice(dev_id_);
+        dim3 grd((kv_dim + 255u) / 256u, rows);
+        hipLaunchKernelGGL(si::gpu::k_dflash_kv_store_f16, grd, dim3(256u), 0, stream_->handle(),
+                           static_cast<const float*>(k_f32.native_handle()),
+                           static_cast<const float*>(v_f32.native_handle()),
+                           static_cast<half*>(ctx_k_f16.native_handle()),
+                           static_cast<half*>(ctx_v_f16.native_handle()),
+                           rows, kv_dim, pos_start, window);
+        return check_launch();
+    }
+
+    Status op_dflash_attn(Stream&, const Buffer& q_f32,
+                          const Buffer& ctx_k_f16, const Buffer& ctx_v_f16,
+                          const Buffer& blk_k_f32, const Buffer& blk_v_f32,
+                          Buffer& out_f32, uint32_t rows,
+                          uint32_t ctx_start_pos, uint32_t ctx_end_pos,
+                          uint32_t q_pos_start, uint32_t window,
+                          uint32_t n_heads, uint32_t n_kv_heads, uint32_t head_dim,
+                          float scale) override {
+        if (rows == 0u || n_heads == 0u || n_kv_heads == 0u) return Status::ok();
+        if (head_dim != 64u && head_dim != 128u && head_dim != 256u) {
+            return Status::unimplemented("hip op_dflash_attn supports head_dim 64/128/256");
+        }
+        (void)hipSetDevice(dev_id_);
+        const uint32_t win_lo = (window > 0u && q_pos_start + 1u > window) ? (q_pos_start + 1u - window) : 0u;
+        const uint32_t p_lo = std::max(win_lo, ctx_start_pos);
+        const uint32_t n_ctx = (ctx_end_pos > p_lo) ? (ctx_end_pos - p_lo) : 0u;
+        const uint32_t total_kv = n_ctx + rows;
+        const uint32_t num_splits = (total_kv >= 256u)
+            ? std::min<uint32_t>(16u, std::max<uint32_t>(2u, total_kv / 128u))
+            : 1u;
+
+        if (num_splits > 1u) {
+            const std::size_t need_po = static_cast<std::size_t>(rows) * n_heads * num_splits * head_dim * sizeof(float);
+            const std::size_t need_ml = static_cast<std::size_t>(rows) * n_heads * num_splits * 2u * sizeof(float);
+            if (!splitk_po_ || splitk_po_->size_bytes() < need_po) {
+                auto bo = allocate(need_po, MemDomain::DeviceLocal);
+                if (!bo) return bo.status();
+                splitk_po_ = std::move(*bo);
+            }
+            if (!splitk_ml_ || splitk_ml_->size_bytes() < need_ml) {
+                auto bm = allocate(need_ml, MemDomain::DeviceLocal);
+                if (!bm) return bm.status();
+                splitk_ml_ = std::move(*bm);
+            }
+            dim3 sk_grd(n_heads, rows * num_splits);
+            auto launch_sk = [&]<uint32_t HD>() {
+                hipLaunchKernelGGL(HIP_KERNEL_NAME(si::gpu::k_dflash_attn_f16_splitk<HD>), sk_grd, dim3(128u), 0, stream_->handle(),
+                                   static_cast<const float*>(q_f32.native_handle()),
+                                   static_cast<const half*>(ctx_k_f16.native_handle()),
+                                   static_cast<const half*>(ctx_v_f16.native_handle()),
+                                   static_cast<const float*>(blk_k_f32.native_handle()),
+                                   static_cast<const float*>(blk_v_f32.native_handle()),
+                                   static_cast<float*>(splitk_po_->native_handle()),
+                                   static_cast<float*>(splitk_ml_->native_handle()),
+                                   rows, ctx_start_pos, ctx_end_pos, q_pos_start, window,
+                                   n_heads, n_kv_heads, scale, num_splits);
+            };
+            if (head_dim == 128u)      launch_sk.template operator()<128u>();
+            else if (head_dim == 64u)  launch_sk.template operator()<64u>();
+            else                       launch_sk.template operator()<256u>();
+            Status st = check_launch();
+            if (!st) return st;
+            dim3 red_grd(n_heads, rows);
+            hipLaunchKernelGGL(si::gpu::k_attention_reduce, red_grd, dim3(64u), 0, stream_->handle(),
+                               static_cast<const float*>(splitk_po_->native_handle()),
+                               static_cast<const float*>(splitk_ml_->native_handle()),
+                               static_cast<float*>(out_f32.native_handle()),
+                               n_heads, head_dim, num_splits, 0u);
+            preq_invalidate(out_f32.native_handle());
+            return check_launch();
+        }
+
+        dim3 grd(n_heads, rows);
+        auto launch_1 = [&]<uint32_t HD>() {
+            hipLaunchKernelGGL(HIP_KERNEL_NAME(si::gpu::k_dflash_attn_f16<HD>), grd, dim3(128u), 0, stream_->handle(),
+                               static_cast<const float*>(q_f32.native_handle()),
+                               static_cast<const half*>(ctx_k_f16.native_handle()),
+                               static_cast<const half*>(ctx_v_f16.native_handle()),
+                               static_cast<const float*>(blk_k_f32.native_handle()),
+                               static_cast<const float*>(blk_v_f32.native_handle()),
+                               static_cast<float*>(out_f32.native_handle()),
+                               rows, ctx_start_pos, ctx_end_pos, q_pos_start, window, n_heads, n_kv_heads, scale);
+        };
+        if (head_dim == 128u)      launch_1.template operator()<128u>();
+        else if (head_dim == 64u)  launch_1.template operator()<64u>();
+        else                       launch_1.template operator()<256u>();
+        preq_invalidate(out_f32.native_handle());
+        return check_launch();
+    }
+
+    Status op_row_topk(Stream&, const Buffer& logits,
+                       Buffer& out_ids, Buffer& out_vals,
+                       uint32_t rows, uint32_t cols, uint32_t k) override {
+        if (rows == 0u || cols == 0u || k == 0u || k > 32u) {
+            return Status::invalid_argument("hip op_row_topk invalid shape");
+        }
+        const uint32_t blocks = (cols + 2047u) / 2048u;
+        const uint32_t n_cand = blocks * k;
+        if (n_cand > 4096u) {
+            return Status::unimplemented("hip op_row_topk: blocks*k exceeds 4096");
+        }
+        const std::size_t part_id_b  = static_cast<std::size_t>(rows) * n_cand * sizeof(int32_t);
+        const std::size_t part_val_b = static_cast<std::size_t>(rows) * n_cand * sizeof(float);
+        if (!topk_part_ids_ || topk_part_ids_->size_bytes() < part_id_b) {
+            auto b = allocate(part_id_b, MemDomain::DeviceLocal);
+            if (!b) return b.status();
+            topk_part_ids_ = std::move(*b);
+        }
+        if (!topk_part_vals_ || topk_part_vals_->size_bytes() < part_val_b) {
+            auto b = allocate(part_val_b, MemDomain::DeviceLocal);
+            if (!b) return b.status();
+            topk_part_vals_ = std::move(*b);
+        }
+        (void)hipSetDevice(dev_id_);
+        dim3 g1(blocks, rows);
+        hipLaunchKernelGGL(si::gpu::k_row_topk_stage1, g1, dim3(256u), 0, stream_->handle(),
+                           static_cast<const float*>(logits.native_handle()),
+                           static_cast<int32_t*>(topk_part_ids_->native_handle()),
+                           static_cast<float*>(topk_part_vals_->native_handle()),
+                           rows, cols, k, blocks);
+        Status st = check_launch();
+        if (!st) return st;
+        dim3 g2(1u, rows);
+        hipLaunchKernelGGL(si::gpu::k_row_topk_stage2, g2, dim3(256u), 0, stream_->handle(),
+                           static_cast<const int32_t*>(topk_part_ids_->native_handle()),
+                           static_cast<const float*>(topk_part_vals_->native_handle()),
+                           static_cast<int32_t*>(out_ids.native_handle()),
+                           static_cast<float*>(out_vals.native_handle()),
+                           rows, n_cand, k);
+        return check_launch();
+    }
+
+    Status op_gemm_nf2g32(Stream&, const Buffer& a, const Buffer& b_nf2,
+                          Buffer& c, uint32_t M, uint32_t N, uint32_t K,
+                          std::size_t sc_offset, float alpha = 1.0f) override {
+        if (M == 0u || N == 0u || K == 0u || (K & 31u) != 0u) {
+            return Status::invalid_argument("hip op_gemm_nf2g32 invalid shape");
+        }
+        (void)hipSetDevice(dev_id_);
+        const auto* a_base = static_cast<const float*>(a.native_handle());
+        const auto* qs_u8  = static_cast<const uint8_t*>(b_nf2.native_handle());
+        const auto* qs     = static_cast<const uint2*>(b_nf2.native_handle());
+        const auto* sc     = reinterpret_cast<const half*>(qs_u8 + sc_offset);
+        auto* c_base       = static_cast<float*>(c.native_handle());
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)) || defined(__HIP_PLATFORM_AMD__)
+        if (mma_kind_ == si::gpu::GpuMmaKind::Rdna3Wmma && M >= 2u) {
+            const uint32_t grd_wmma = (N + 63u) / 64u;
+            uint32_t m0 = 0u;
+            while (m0 < M) {
+                const uint32_t chunk = std::min<uint32_t>(16u, M - m0);
+                hipLaunchKernelGGL(si::gpu::k_gemm_nf2g32_rdna3_wmma_m16, dim3(grd_wmma), dim3(128u), 0, stream_->handle(),
+                                   a_base + static_cast<std::size_t>(m0) * K, qs, sc,
+                                   c_base + static_cast<std::size_t>(m0) * N, chunk, N, K, alpha);
+                Status st = check_launch();
+                if (!st) return st;
+                m0 += chunk;
+            }
+            preq_invalidate(c.native_handle());
+            return Status::ok();
+        }
+#endif
+        const uint32_t grd = (N + 3u) / 4u;
+        uint32_t m0 = 0u;
+        while (m0 < M) {
+            const uint32_t chunk = std::min<uint32_t>(16u, M - m0);
+            const float* ap = a_base + static_cast<std::size_t>(m0) * K;
+            float* cp = c_base + static_cast<std::size_t>(m0) * N;
+            auto go = [&]<uint32_t MB>() {
+                hipLaunchKernelGGL(HIP_KERNEL_NAME(si::gpu::k_gemm_nf2g32_mb<MB>), dim3(grd), dim3(128u), 0, stream_->handle(),
+                                   ap, qs, sc, cp, N, K, alpha);
+            };
+            switch (chunk) {
+                case 1u:  go.template operator()<1u>();  break;
+                case 2u:  go.template operator()<2u>();  break;
+                case 3u:  go.template operator()<3u>();  break;
+                case 4u:  go.template operator()<4u>();  break;
+                case 5u:  go.template operator()<5u>();  break;
+                case 6u:  go.template operator()<6u>();  break;
+                case 7u:  go.template operator()<7u>();  break;
+                case 8u:  go.template operator()<8u>();  break;
+                case 9u:  go.template operator()<9u>();  break;
+                case 10u: go.template operator()<10u>(); break;
+                case 11u: go.template operator()<11u>(); break;
+                case 12u: go.template operator()<12u>(); break;
+                case 13u: go.template operator()<13u>(); break;
+                case 14u: go.template operator()<14u>(); break;
+                case 15u: go.template operator()<15u>(); break;
+                case 16u: go.template operator()<16u>(); break;
+                default: break;
+            }
+            Status st = check_launch();
+            if (!st) return st;
+            m0 += chunk;
+        }
+        preq_invalidate(c.native_handle());
+        return Status::ok();
+    }
+
+    Status op_fused_gate_up_silu_nf2g32(Stream&, const Buffer& a,
+                                        const Buffer& w_gate, std::size_t sc_off_g,
+                                        const Buffer& w_up, std::size_t sc_off_u,
+                                        Buffer& act_out, uint32_t M, uint32_t N, uint32_t K) override {
+        if (mma_kind_ != si::gpu::GpuMmaKind::Rdna3Wmma || M == 0u || M > 16u || N == 0u || (K & 31u) != 0u) {
+            return Status::unimplemented("hip op_fused_gate_up_silu_nf2g32 requires RDNA3 WMMA");
+        }
+        (void)hipSetDevice(dev_id_);
+        const auto* qg = static_cast<const uint2*>(w_gate.native_handle());
+        const auto* sg = reinterpret_cast<const half*>(static_cast<const uint8_t*>(w_gate.native_handle()) + sc_off_g);
+        const auto* qu = static_cast<const uint2*>(w_up.native_handle());
+        const auto* su = reinterpret_cast<const half*>(static_cast<const uint8_t*>(w_up.native_handle()) + sc_off_u);
+        const uint32_t grd = (N + 63u) / 64u;
+        hipLaunchKernelGGL(si::gpu::k_fused_gate_up_silu_nf2g32_rdna3_wmma_m16, dim3(grd), dim3(128u), 0, stream_->handle(),
+                           static_cast<const float*>(a.native_handle()), qg, sg, qu, su,
+                           static_cast<float*>(act_out.native_handle()), M, N, K);
+        preq_invalidate(act_out.native_handle());
+        return check_launch();
+    }
+
 private:
     static constexpr std::size_t kPinnedH2DBytes = 64u * 1024u;
     static constexpr std::size_t kLargePinnedH2DBytes = 2u * 1024u * 1024u;
@@ -6573,6 +6994,8 @@ private:
     BufferPtr shexp_scale_;
     BufferPtr ple_gv_;
     BufferPtr ple_gvn_;
+    BufferPtr topk_part_ids_;
+    BufferPtr topk_part_vals_;
     static constexpr uint32_t kMaxGraphSlots = 16u;
     hipGraphExec_t decode_graph_exec_[kMaxGraphSlots]{};
     bool capturing_graph_ = false;
