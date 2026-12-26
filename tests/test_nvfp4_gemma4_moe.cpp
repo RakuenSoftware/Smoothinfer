@@ -113,7 +113,7 @@ static float rel_l2(const std::vector<float>& ref, const std::vector<float>& got
     return static_cast<float>(std::sqrt(num / std::max(den, 1e-12)));
 }
 
-static bool test_nvfp4_split_parity(si::Device* cpu, si::Device* hip, si::Device* vk, si::Device* xdna) {
+static bool test_nvfp4_split_parity(si::Device* cpu, si::Device* cuda, si::Device* hip, si::Device* vk, si::Device* xdna) {
     std::mt19937 rng(12345);
     std::uniform_real_distribution<float> dist(-0.8f, 0.8f);
 
@@ -153,7 +153,7 @@ static bool test_nvfp4_split_parity(si::Device* cpu, si::Device* hip, si::Device
             std::vector<float> ref;
             if (!run_dev(cpu, ref)) return false;
 
-            for (si::Device* dev : {hip, vk, xdna}) {
+            for (si::Device* dev : {cuda, hip, vk, xdna}) {
                 if (!dev) continue;
                 std::vector<float> got;
                 if (!run_dev(dev, got)) return false;
@@ -167,7 +167,7 @@ static bool test_nvfp4_split_parity(si::Device* cpu, si::Device* hip, si::Device
             }
         }
     }
-    std::cout << "  [OK] NVFP4_SPLIT cross-backend parity (M=1/6/72, K=288/320 across cpu/hip/vulkan/xdna)\n";
+    std::cout << "  [OK] NVFP4_SPLIT cross-backend parity (M=1/6/72, K=288/320 across cpu/cuda/hip/vulkan/xdna)\n";
     return true;
 }
 
@@ -293,7 +293,7 @@ static bool test_gpu_nvfp4_moe(si::Device* dev) {
     return true;
 }
 
-static bool test_nvfp4_kv_hd_and_vnorm(si::Device* cpu, si::Device* hip, si::Device* vk) {
+static bool test_nvfp4_kv_hd_and_vnorm(si::Device* cpu, si::Device* cuda, si::Device* hip, si::Device* vk) {
     std::mt19937 rng(4242);
     std::uniform_real_distribution<float> dist(-0.7f, 0.7f);
 
@@ -360,7 +360,8 @@ static bool test_nvfp4_kv_hd_and_vnorm(si::Device* cpu, si::Device* hip, si::Dev
             return dev->copy_from_device(out_dec.data(), *b_o1, 0, out_dec.size() * sizeof(float)).is_ok();
         };
 
-        std::vector<float> hip_pre, hip_dec, vk_pre, vk_dec;
+        std::vector<float> cuda_pre, cuda_dec, hip_pre, hip_dec, vk_pre, vk_dec;
+        if (cuda && !run_gpu_pipeline(cuda, cuda_pre, cuda_dec)) return false;
         if (hip && !run_gpu_pipeline(hip, hip_pre, hip_dec)) return false;
         if (vk && !run_gpu_pipeline(vk, vk_pre, vk_dec)) return false;
 
@@ -377,9 +378,9 @@ static bool test_nvfp4_kv_hd_and_vnorm(si::Device* cpu, si::Device* hip, si::Dev
             }
         }
 
-        // Verify CPU AVX-512 KVDType::NVFP4 op_attention matches hip:0/vulkan:0 on the exact same quantized KV bytes!
-        if (cpu && (hip || vk)) {
-            si::Device* gdev = hip ? hip : vk;
+        // Verify CPU AVX-512 KVDType::NVFP4 op_attention matches cuda:0/hip:0/vulkan:0 on the exact same quantized KV bytes!
+        if (cpu && (cuda || hip || vk)) {
+            si::Device* gdev = cuda ? cuda : (hip ? hip : vk);
             auto b_q = *gdev->allocate(q_h.size() * sizeof(float));
             auto b_k = *gdev->allocate(k_h.size() * sizeof(float));
             auto b_qw = *gdev->allocate(qw_h.size() * sizeof(float));
@@ -417,7 +418,7 @@ static bool test_nvfp4_kv_hd_and_vnorm(si::Device* cpu, si::Device* hip, si::Dev
                                     .kv_dtype = si::KVDType::NVFP4})) return false;
             std::vector<float> cpu_pre(seq_q * n_heads * hd);
             (void)cpu->copy_from_device(cpu_pre.data(), *c_o, 0, cpu_pre.size() * sizeof(float));
-            const auto& g_pre = hip ? hip_pre : vk_pre;
+            const auto& g_pre = cuda ? cuda_pre : (hip ? hip_pre : vk_pre);
             const float diff = max_abs_diff(cpu_pre, g_pre);
             const float rl = rel_l2(cpu_pre, g_pre);
             std::cout << "  [NVFP4 KV HD=" << hd << "] cpu_avx512 vs " << gdev->info().id
@@ -456,7 +457,7 @@ static bool test_nvfp4_kv_hd_and_vnorm(si::Device* cpu, si::Device* hip, si::Dev
             }
         }
     }
-    std::cout << "  [OK] KVDType::NVFP4 HD=128/256/512 + v_norm + k_eq_v parity across cpu/hip/vulkan\n";
+    std::cout << "  [OK] KVDType::NVFP4 HD=128/256/512 + v_norm + k_eq_v parity across cpu/cuda/hip/vulkan\n";
     return true;
 }
 
@@ -494,7 +495,7 @@ static bool write_safetensors_file(const fs::path& path, const std::vector<StTen
     return f.good();
 }
 
-static bool test_gemma4_nvfp4_moe_e2e(si::Device* cpu, si::Device* hip, si::Device* vk) {
+static bool test_gemma4_nvfp4_moe_e2e(si::Device* cpu, si::Device* cuda, si::Device* hip, si::Device* vk) {
     const fs::path dir = fs::temp_directory_path() / "si_test_gemma4_nvfp4_moe";
     std::error_code ec;
     fs::remove_all(dir, ec);
@@ -697,7 +698,7 @@ static bool test_gemma4_nvfp4_moe_e2e(si::Device* cpu, si::Device* hip, si::Devi
         std::vector<float> cpu_p, cpu_d;
         if (!run_e2e(cpu, kvdt, cpu_p, cpu_d)) { fs::remove_all(dir, ec); return false; }
         const char* kv_s = (kvdt == si::KVDType::F32) ? "f32" : "nvfp4";
-        for (si::Device* dev : {hip, vk}) {
+        for (si::Device* dev : {cuda, hip, vk}) {
             if (!dev) continue;
             std::vector<float> gp, gd;
             if (!run_e2e(dev, kvdt, gp, gd)) { fs::remove_all(dir, ec); return false; }
@@ -726,6 +727,299 @@ static bool test_gemma4_nvfp4_moe_e2e(si::Device* cpu, si::Device* hip, si::Devi
     return true;
 }
 
+
+static bool test_f32_to_f16_rounding_carry() {
+    // Regression: bitwise OR of (exp << 10) | ((frac + 0x1000) >> 13) swallowed carry on odd exponents,
+    // cutting values like 1.9999f in half (1.0f instead of 2.0f) in CPU F16 KV cache & DFlash2 scales!
+    struct Case { float in; float expected; };
+    const Case cases[] = {
+        {1.9999f, 2.0f}, {-1.9999f, -2.0f},
+        {0.49999f, 0.5f}, {7.999f, 8.0f},
+        {0.9999f, 1.0f}, {3.9999f, 4.0f},
+        {6.1035156e-5f, 6.1035156e-5f}, // smallest normal
+        {6.102e-5f, 6.1035156e-5f},     // subnormal rounding up to smallest normal
+    };
+    for (const auto& c : cases) {
+        const float got = si::f16_to_f32(si::f32_to_f16(c.in));
+        if (std::fabs(got - c.expected) > 1e-6f * std::max(1.0f, std::fabs(c.expected))) {
+            std::cerr << "[FAIL] f32_to_f16(" << c.in << ") -> " << got << " expected " << c.expected << "\n";
+            return false;
+        }
+    }
+    if (si::f32_to_f16(65520.0f) != 0x7C00u || si::f32_to_f16(-65520.0f) != 0xFC00u) {
+        std::cerr << "[FAIL] f32_to_f16 overflow to Inf mismatch\n";
+        return false;
+    }
+    std::cout << "  [OK] IEEE-754 RNE f32_to_f16 odd-exponent mantissa carry & subnormal boundary\n";
+    return true;
+}
+
+static bool test_gemma4_proportional_rope_parity(si::Device* cpu, si::Device* cuda) {
+    constexpr uint32_t hd = 512u;
+    constexpr uint32_t rope_dim = 128u;
+    constexpr uint32_t half_r = rope_dim / 2u;   // 64
+    constexpr uint32_t half_hd = hd / 2u;        // 256
+    constexpr uint32_t n_qh = 4u, n_kvh = 2u, seq = 5u, pos_off = 17u;
+    constexpr float theta = 1000000.0f;
+
+    std::mt19937 rng(9876);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    std::vector<float> q0(seq * n_qh * hd), k0(seq * n_kvh * hd);
+    for (float& v : q0) v = dist(rng);
+    for (float& v : k0) v = dist(rng);
+
+    std::vector<float> q_ref = q0, k_ref = k0;
+    auto apply_ref = [&](std::vector<float>& buf, uint32_t nh) {
+        for (uint32_t t = 0; t < seq; ++t) {
+            const float pos = static_cast<float>(pos_off + t);
+            for (uint32_t h = 0; h < nh; ++h) {
+                float* v = buf.data() + (static_cast<std::size_t>(t) * nh + h) * hd;
+                for (uint32_t i = 0; i < half_r; ++i) {
+                    const float freq = std::pow(theta, -2.0f * static_cast<float>(i) / static_cast<float>(hd));
+                    const float c = std::cos(pos * freq);
+                    const float s = std::sin(pos * freq);
+                    const float x0 = v[i], x1 = v[i + half_hd];
+                    v[i]           = x0 * c - x1 * s;
+                    v[i + half_hd] = x0 * s + x1 * c;
+                }
+            }
+        }
+    };
+    apply_ref(q_ref, n_qh);
+    apply_ref(k_ref, n_kvh);
+
+    for (si::Device* dev : {cpu, cuda}) {
+        if (!dev) continue;
+        auto bq = *dev->allocate(q0.size() * sizeof(float));
+        auto bk = *dev->allocate(k0.size() * sizeof(float));
+        if (!dev->copy_to_device(*bq, 0, q0.data(), q0.size() * sizeof(float))) return false;
+        if (!dev->copy_to_device(*bk, 0, k0.data(), k0.size() * sizeof(float))) return false;
+        si::Status st = dev->op_qk_norm_rope(
+            dev->default_stream(), *bq, *bk, nullptr, nullptr,
+            {.tokens = seq, .n_q_heads = n_qh, .n_kv_heads = n_kvh, .head_dim = hd,
+             .pos_offset = pos_off, .theta = theta, .eps = 1e-6f, .neox_style = true,
+             .add_one = false, .rope_dim = rope_dim, .rope_proportional = true});
+        if (!st || !dev->synchronize()) {
+            std::cerr << "[FAIL] proportional op_qk_norm_rope failed on " << dev->info().id << "\n";
+            return false;
+        }
+        std::vector<float> q_got(q0.size()), k_got(k0.size());
+        if (!dev->copy_from_device(q_got.data(), *bq, 0, q_got.size() * sizeof(float))) return false;
+        if (!dev->copy_from_device(k_got.data(), *bk, 0, k_got.size() * sizeof(float))) return false;
+        const float qd = max_abs_diff(q_ref, q_got);
+        const float kd = max_abs_diff(k_ref, k_got);
+        if (qd > 1e-5f || kd > 1e-5f) {
+            std::cerr << "[FAIL] proportional op_qk_norm_rope mismatch on " << dev->info().id
+                      << " qd=" << qd << " kd=" << kd << "\n";
+            return false;
+        }
+        for (uint32_t d = half_r; d < half_hd; ++d) {
+            if (q_got[d] != q0[d] || q_got[d + half_hd] != q0[d + half_hd]) {
+                std::cerr << "[FAIL] proportional RoPE mutated nope dim " << d << " on " << dev->info().id << "\n";
+                return false;
+            }
+        }
+        if (dev == cuda) {
+            if (!dev->copy_to_device(*bq, 0, q0.data(), q0.size() * sizeof(float))) return false;
+            if (!dev->copy_to_device(*bk, 0, k0.data(), k0.size() * sizeof(float))) return false;
+            auto bkdst = *dev->allocate((pos_off + seq) * n_kvh * hd * sizeof(float));
+            auto bvdst = *dev->allocate((pos_off + seq) * n_kvh * hd * sizeof(float));
+            st = dev->op_qk_norm_rope_kv_store(
+                dev->default_stream(), *bq, *bk, *bk, nullptr, nullptr, *bkdst, *bvdst,
+                {.tokens = seq, .n_q_heads = n_qh, .n_kv_heads = n_kvh, .head_dim = hd,
+                 .pos_offset = pos_off, .theta = theta, .eps = 1e-6f, .neox_style = true,
+                 .add_one = false, .rope_dim = rope_dim, .v_norm = false, .rope_proportional = true},
+                si::KVDType::F32);
+            if (!st || !dev->synchronize()) return false;
+            if (!dev->copy_from_device(q_got.data(), *bq, 0, q_got.size() * sizeof(float))) return false;
+            if (!dev->copy_from_device(k_got.data(), *bkdst, pos_off * n_kvh * hd * sizeof(float), k_got.size() * sizeof(float))) return false;
+            if (max_abs_diff(q_ref, q_got) > 1e-5f || max_abs_diff(k_ref, k_got) > 1e-5f) {
+                std::cerr << "[FAIL] proportional op_qk_norm_rope_kv_store mismatch on cuda:0\n";
+                return false;
+            }
+        }
+    }
+    std::cout << "  [OK] Gemma 4 proportional RoPE (HD=512, rot=128, pair (i, i+256), denom=512) parity\n";
+    return true;
+}
+
+static bool test_gemma4_e2b_shared_kv_ple_e2e(si::Device* cpu, si::Device* cuda) {
+    const fs::path dir = fs::temp_directory_path() / "si_test_gemma4_e2b_ple";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    fs::create_directories(dir);
+
+    constexpr uint32_t V = 64u, H = 128u, FF = 128u, L = 4u, PLE_D = 32u;
+    constexpr uint32_t n_heads = 4u, n_kv_sl = 2u, n_kv_gl = 1u;
+    constexpr uint32_t hd_sl = 256u, hd_gl = 512u;
+
+    {
+        std::ofstream cfg(dir / "config.json");
+        cfg << R"({
+  "model_type": "gemma4_unified",
+  "text_config": {
+    "model_type": "gemma4_unified_text",
+    "vocab_size": 64,
+    "hidden_size": 128,
+    "intermediate_size": 128,
+    "num_hidden_layers": 4,
+    "num_attention_heads": 4,
+    "num_key_value_heads": 2,
+    "num_global_key_value_heads": 1,
+    "head_dim": 256,
+    "global_head_dim": 512,
+    "attention_k_eq_v": true,
+    "num_kv_shared_layers": 2,
+    "hidden_size_per_layer_input": 32,
+    "use_double_wide_mlp": true,
+    "sliding_window": 16,
+    "layer_types": ["sliding_attention", "full_attention", "sliding_attention", "full_attention"],
+    "rope_parameters": {
+      "sliding_attention": {"rope_theta": 10000.0, "rope_type": "default"},
+      "full_attention": {"rope_theta": 1000000.0, "partial_rotary_factor": 0.25, "rope_type": "proportional"}
+    },
+    "rms_norm_eps": 1e-6,
+    "final_logit_softcapping": 30.0,
+    "tie_word_embeddings": true,
+    "max_position_embeddings": 64
+  }
+})";
+    }
+
+    std::mt19937 rng(20264);
+    std::uniform_real_distribution<float> dist(-0.2f, 0.2f);
+    std::vector<StTensorEntry> tensors;
+    auto add_f32 = [&](const std::string& name, std::vector<int64_t> shape, const std::vector<float>& v) {
+        std::vector<uint8_t> b(v.size() * sizeof(float));
+        std::memcpy(b.data(), v.data(), b.size());
+        tensors.push_back({name, "F32", std::move(shape), std::move(b)});
+    };
+    auto rand_vec = [&](std::size_t n) {
+        std::vector<float> v(n);
+        for (float& x : v) x = dist(rng);
+        return v;
+    };
+
+    add_f32("model.language_model.embed_tokens.weight", {V, H}, rand_vec(V * H));
+    add_f32("model.language_model.norm.weight", {H}, std::vector<float>(H, 1.0f));
+    add_f32("model.language_model.embed_tokens_per_layer.weight", {V, L * PLE_D}, rand_vec(V * L * PLE_D));
+    add_f32("model.language_model.per_layer_model_projection.weight", {L * PLE_D, H}, rand_vec(L * PLE_D * H));
+    add_f32("model.language_model.per_layer_projection_norm.weight", {PLE_D}, std::vector<float>(PLE_D, 1.0f));
+
+    for (uint32_t l = 0; l < L; ++l) {
+        const bool full = (l == 1u || l == 3u);
+        const bool own_kv = (l < 2u);
+        const uint32_t hd = full ? hd_gl : hd_sl;
+        const uint32_t kvh = full ? n_kv_gl : n_kv_sl;
+        const uint32_t lff = own_kv ? FF : (2u * FF);
+        const std::string p = "model.language_model.layers." + std::to_string(l) + ".";
+        add_f32(p + "input_layernorm.weight", {H}, std::vector<float>(H, 1.0f));
+        add_f32(p + "post_attention_layernorm.weight", {H}, std::vector<float>(H, 1.0f));
+        add_f32(p + "pre_feedforward_layernorm.weight", {H}, std::vector<float>(H, 1.0f));
+        add_f32(p + "post_feedforward_layernorm.weight", {H}, std::vector<float>(H, 1.0f));
+        add_f32(p + "self_attn.q_norm.weight", {hd}, std::vector<float>(hd, 1.0f));
+        add_f32(p + "self_attn.q_proj.weight", {n_heads * hd, H}, rand_vec(n_heads * hd * H));
+        if (own_kv) {
+            add_f32(p + "self_attn.k_norm.weight", {hd}, std::vector<float>(hd, 1.0f));
+            add_f32(p + "self_attn.k_proj.weight", {kvh * hd, H}, rand_vec(kvh * hd * H));
+            if (!full) {
+                add_f32(p + "self_attn.v_proj.weight", {kvh * hd, H}, rand_vec(kvh * hd * H));
+            }
+        }
+        add_f32(p + "self_attn.o_proj.weight", {H, n_heads * hd}, rand_vec(H * n_heads * hd));
+        add_f32(p + "mlp.gate_proj.weight", {lff, H}, rand_vec(lff * H));
+        add_f32(p + "mlp.up_proj.weight", {lff, H}, rand_vec(lff * H));
+        add_f32(p + "mlp.down_proj.weight", {H, lff}, rand_vec(H * lff));
+        add_f32(p + "per_layer_input_gate.weight", {PLE_D, H}, rand_vec(PLE_D * H));
+        add_f32(p + "per_layer_projection.weight", {H, PLE_D}, rand_vec(H * PLE_D));
+        add_f32(p + "post_per_layer_input_norm.weight", {H}, std::vector<float>(H, 1.0f));
+        add_f32(p + "layer_scalar", {1}, {0.92f});
+    }
+
+    if (!write_safetensors_file(dir / "model.safetensors", tensors)) { fs::remove_all(dir, ec); return false; }
+
+    auto arch_or = si::load_safetensors(dir.string());
+    if (!arch_or) {
+        std::cerr << "[FAIL] load_safetensors Gemma 4 E2B/E4B failed: " << arch_or.status().message() << "\n";
+        fs::remove_all(dir, ec);
+        return false;
+    }
+    const auto& cfg = (*arch_or)->config;
+    if (cfg.arch != "gemma4" || cfg.num_kv_shared_layers != 2u || cfg.gemma4_ple_dim != PLE_D ||
+        !cfg.layer_has_kv(0) || !cfg.layer_has_kv(1) || cfg.layer_has_kv(2) || cfg.layer_has_kv(3) ||
+        cfg.layer_kv_src(2) != 0u || cfg.layer_kv_src(3) != 1u ||
+        cfg.layer_dense_ffn(0) != FF || cfg.layer_dense_ffn(2) != 2u * FF ||
+        !cfg.layer_is_rope_proportional(1) || !cfg.layer_is_rope_proportional(3) ||
+        cfg.layer_is_rope_proportional(0)) {
+        std::cerr << "[FAIL] Gemma 4 E2B/E4B config metadata mismatch!\n";
+        fs::remove_all(dir, ec);
+        return false;
+    }
+
+    auto run_dev = [&](si::Device* dev, std::vector<float>& lp, std::vector<float>& ld) -> bool {
+        auto plan_or = si::PlacementPlanner::plan(cfg, {dev});
+        if (!plan_or) return false;
+        auto m_or = si::TransformerModel::load(**arch_or, *plan_or, 64u, si::KVDType::F16);
+        if (!m_or) {
+            std::cerr << "[FAIL] TransformerModel::load Gemma 4 E2B failed on " << dev->info().id
+                      << ": " << m_or.status().message() << "\n";
+            return false;
+        }
+        const std::vector<int32_t> prompt = {1, 7, 13, 29, 41};
+        auto p_or = (*m_or)->forward(prompt, 0u);
+        if (!p_or) { std::cerr << "[FAIL] E2B prefill failed on " << dev->info().id << "\n"; return false; }
+        lp = std::move(*p_or);
+        for (uint32_t s = 0; s < 3u; ++s) {
+            const std::vector<int32_t> tok = {static_cast<int32_t>(3 + s * 5)};
+            auto d_or = (*m_or)->forward(tok, 5u + s);
+            if (!d_or) { std::cerr << "[FAIL] E2B decode " << s << " failed on " << dev->info().id << "\n"; return false; }
+            if (s == 2u) ld = std::move(*d_or);
+        }
+        return true;
+    };
+
+    std::vector<float> cpu_p, cpu_d;
+    if (!run_dev(cpu, cpu_p, cpu_d)) { fs::remove_all(dir, ec); return false; }
+
+    {
+        auto plan_or = si::PlacementPlanner::plan(cfg, {cpu});
+        auto m_or = si::TransformerModel::load(**arch_or, *plan_or, 64u, si::KVDType::F16);
+        if (!m_or) { fs::remove_all(dir, ec); return false; }
+        const std::vector<int32_t> prompt = {1, 7, 13, 29, 41};
+        std::vector<float> step_p;
+        for (uint32_t i = 0; i < prompt.size(); ++i) {
+            const std::vector<int32_t> one = {prompt[i]};
+            auto r_or = (*m_or)->forward(one, i);
+            if (!r_or) { fs::remove_all(dir, ec); return false; }
+            if (i + 1u == prompt.size()) step_p = std::move(*r_or);
+        }
+        const float prune_diff = rel_l2(step_p, cpu_p);
+        if (prune_diff > 1e-4f) {
+            std::cerr << "[FAIL] Shared-KV prefill pruning diverged from sequential decode: rel=" << prune_diff << "\n";
+            fs::remove_all(dir, ec);
+            return false;
+        }
+    }
+
+    if (cuda) {
+        std::vector<float> gpu_p, gpu_d;
+        if (!run_dev(cuda, gpu_p, gpu_d)) { fs::remove_all(dir, ec); return false; }
+        const float pr = rel_l2(cpu_p, gpu_p);
+        const float dr = rel_l2(cpu_d, gpu_d);
+        std::cout << "  [Gemma4 E2B/E4B Shared-KV+PLE E2E] cuda:0 prefill_rel=" << pr
+                  << " decode_rel=" << dr << "\n";
+        if (pr > 5e-3f || dr > 5e-3f) {
+            std::cerr << "[FAIL] Gemma 4 E2B/E4B CUDA parity mismatch!\n";
+            fs::remove_all(dir, ec);
+            return false;
+        }
+    }
+
+    fs::remove_all(dir, ec);
+    std::cout << "  [OK] Gemma 4 E2B/E4B E2E (shared-KV + prefill pruning + PLE + double-wide MLP + proportional RoPE + CUDA Graph)\n";
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -736,6 +1030,7 @@ int main() {
         return 1;
     }
     si::Device* cpu  = reg.find_device("cpu:0");
+    si::Device* cuda = reg.find_device("cuda:0");
     si::Device* hip  = reg.find_device("hip:0");
     si::Device* vk   = reg.find_device("vulkan:0");
     si::Device* xdna = reg.find_device("xdna:0");
@@ -744,11 +1039,15 @@ int main() {
         return 1;
     }
 
-    if (!test_nvfp4_split_parity(cpu, hip, vk, xdna)) return 1;
+    if (!test_f32_to_f16_rounding_carry()) return 1;
+    if (!test_nvfp4_split_parity(cpu, cuda, hip, vk, xdna)) return 1;
+    if (!test_gpu_nvfp4_moe(cuda)) return 1;
     if (!test_gpu_nvfp4_moe(hip)) return 1;
     if (!test_gpu_nvfp4_moe(vk)) return 1;
-    if (!test_nvfp4_kv_hd_and_vnorm(cpu, hip, vk)) return 1;
-    if (!test_gemma4_nvfp4_moe_e2e(cpu, hip, vk)) return 1;
+    if (!test_nvfp4_kv_hd_and_vnorm(cpu, cuda, hip, vk)) return 1;
+    if (!test_gemma4_proportional_rope_parity(cpu, cuda)) return 1;
+    if (!test_gemma4_nvfp4_moe_e2e(cpu, cuda, hip, vk)) return 1;
+    if (!test_gemma4_e2b_shared_kv_ple_e2e(cpu, cuda)) return 1;
 
     std::cout << "PASS test_nvfp4_gemma4_moe\n";
     return 0;

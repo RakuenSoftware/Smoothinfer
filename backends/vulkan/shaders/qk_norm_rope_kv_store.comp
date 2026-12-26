@@ -96,6 +96,9 @@ void main() {
     bool do_v_norm  = (pc.flags & 64u) != 0u;
     uint rot     = (pc.rope_dim > 0u && pc.rope_dim <= pc.head_dim) ? pc.rope_dim : pc.head_dim;
     uint half_d  = rot >> 1u;
+    bool prop    = ((pc.flags & 128u) != 0u) && (rot < pc.head_dim);
+    uint freq_denom  = prop ? pc.head_dim : rot;
+    uint pair_stride = (prop && neox) ? (pc.head_dim >> 1u) : half_d;
 
     if (hh < pc.n_q_heads) {
         uint base = (tok * pc.n_q_heads + hh) * pc.head_dim;
@@ -122,19 +125,24 @@ void main() {
         }
         float pos = float(dst_pos);
         for (uint i = tid; i < half_d; i += 32u) {
-            float ang = pos * pow(pc.theta, -2.0 * float(i) / float(rot));
+            float ang = pos * pow(pc.theta, -2.0 * float(i) / float(freq_denom));
             float cs = cos(ang), sn = sin(ang);
             if (neox) {
-                float x0 = s_head[i], x1 = s_head[i + half_d];
-                Q[base + i]          = x0 * cs - x1 * sn;
-                Q[base + i + half_d] = x0 * sn + x1 * cs;
+                float x0 = s_head[i], x1 = s_head[i + pair_stride];
+                Q[base + i]               = x0 * cs - x1 * sn;
+                Q[base + i + pair_stride] = x0 * sn + x1 * cs;
             } else {
                 float x0 = s_head[2u * i], x1 = s_head[2u * i + 1u];
                 Q[base + 2u * i]      = x0 * cs - x1 * sn;
                 Q[base + 2u * i + 1u] = x0 * sn + x1 * cs;
             }
         }
-        if (rot < pc.head_dim) {
+        if (prop && neox) {
+            for (uint i = half_d + tid; i < pair_stride; i += 32u) {
+                Q[base + i]               = s_head[i];
+                Q[base + i + pair_stride] = s_head[i + pair_stride];
+            }
+        } else if (rot < pc.head_dim) {
             for (uint d = rot + tid; d < pc.head_dim; d += 32u) Q[base + d] = s_head[d];
         }
         return;
@@ -167,12 +175,12 @@ void main() {
         if (pc.theta > 0.0 && !skip_rope) {
             float pos = float(dst_pos);
             for (uint i = tid; i < half_d; i += 32u) {
-                float ang = pos * pow(pc.theta, -2.0 * float(i) / float(rot));
+                float ang = pos * pow(pc.theta, -2.0 * float(i) / float(freq_denom));
                 float cs = cos(ang), sn = sin(ang);
                 if (neox) {
-                    float x0 = s_head[i], x1 = s_head[i + half_d];
-                    s_head[i]          = x0 * cs - x1 * sn;
-                    s_head[i + half_d] = x0 * sn + x1 * cs;
+                    float x0 = s_head[i], x1 = s_head[i + pair_stride];
+                    s_head[i]               = x0 * cs - x1 * sn;
+                    s_head[i + pair_stride] = x0 * sn + x1 * cs;
                 } else {
                     float x0 = s_head[2u * i], x1 = s_head[2u * i + 1u];
                     s_head[2u * i]      = x0 * cs - x1 * sn;

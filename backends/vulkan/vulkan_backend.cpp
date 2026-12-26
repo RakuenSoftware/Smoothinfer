@@ -482,7 +482,7 @@ public:
         if (!(st = create_pipeline(spirv::silu_mul_f16_spv, spirv::silu_mul_f16_spv_words, 4, 8, pipe_silu_mul_f16_))) return st;
         if (!(st = create_pipeline(spirv::rmsnorm_spv, spirv::rmsnorm_spv_words, 3, 16, pipe_rmsnorm_, w32))) return st;
         if (!(st = create_pipeline(spirv::softmax_spv, spirv::softmax_spv_words, 2, 8, pipe_softmax_))) return st;
-        if (!(st = create_pipeline(spirv::rope_spv, spirv::rope_spv_words, 2, 24, pipe_rope_))) return st;
+        if (!(st = create_pipeline(spirv::rope_spv, spirv::rope_spv_words, 2, 28, pipe_rope_))) return st;
         if (!(st = create_pipeline(spirv::gemm_spv, spirv::gemm_spv_words, 3, 24, pipe_gemm_))) return st;
         if (!(st = create_pipeline(spirv::gemm_quant_spv, spirv::gemm_quant_spv_words, 3, 24, pipe_gemm_quant_, w32))) return st;
         if (has_subgroup_size_32_) {
@@ -1125,14 +1125,16 @@ public:
 
     Status op_rope(Stream&, const Buffer& x, Buffer& y, const RopeParams& p) override {
         if (p.tokens == 0 || p.n_heads == 0 || p.head_dim == 0) return Status::ok();
+        const uint32_t flags = (p.neox_style ? 1u : 0u) | (p.rope_proportional ? 2u : 0u);
         struct Push {
             uint32_t tokens;
             uint32_t n_heads;
             uint32_t head_dim;
             uint32_t pos_offset;
             float theta;
-            uint32_t neox_style;
-        } pc{p.tokens, p.n_heads, p.head_dim, p.pos_offset, p.theta, p.neox_style ? 1u : 0u};
+            uint32_t flags;
+            uint32_t rope_dim;
+        } pc{p.tokens, p.n_heads, p.head_dim, p.pos_offset, p.theta, flags, p.rope_dim};
         const uint32_t total_pairs = p.tokens * p.n_heads * (p.head_dim / 2u);
         const uint32_t gx = (total_pairs + 255u) / 256u;
         return dispatch_compute(pipe_rope_, {&x, &y}, &pc, sizeof(pc), gx, 1, 1, 1u << 1);
@@ -1362,7 +1364,8 @@ public:
             return Status::invalid_argument("vulkan op_qk_norm_rope supports head_dim <= 512");
         }
         uint32_t flags = (p.neox_style ? 1u : 0u) | (p.add_one ? 2u : 0u) |
-                         (q_norm_w ? 4u : 0u) | (k_norm_w ? 8u : 0u);
+                         (q_norm_w ? 4u : 0u) | (k_norm_w ? 8u : 0u) |
+                         (p.skip_rope ? 32u : 0u) | (p.rope_proportional ? 128u : 0u);
         struct Push {
             uint32_t tokens;
             uint32_t n_q_heads;
@@ -1394,7 +1397,7 @@ public:
         const uint32_t flags = (p.neox_style ? 1u : 0u) | (p.add_one ? 2u : 0u) |
                                (q_norm_w ? 4u : 0u) | (k_norm_w ? 8u : 0u) |
                                (p.weightless_qk_norm ? 16u : 0u) | (p.skip_rope ? 32u : 0u) |
-                               (p.v_norm ? 64u : 0u);
+                               (p.v_norm ? 64u : 0u) | (p.rope_proportional ? 128u : 0u);
         struct Push {
             uint32_t tokens, n_q_heads, n_kv_heads, head_dim, pos_offset;
             float theta, eps;

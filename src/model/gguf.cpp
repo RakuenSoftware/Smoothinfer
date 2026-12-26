@@ -153,7 +153,8 @@ bool read_meta_value(Cursor& cur, GgufValType t, const std::string& key, MetaVal
                  key.find(".compress_ratios") != std::string::npos ||
                  key.find(".head_count_kv") != std::string::npos ||
                  key.find(".feed_forward_length") != std::string::npos ||
-                 key.find(".expert_feed_forward_length") != std::string::npos);
+                 key.find(".expert_feed_forward_length") != std::string::npos ||
+                 key.find(".sliding_window_pattern") != std::string::npos);
 
             if (keep_strings && elem_type == GgufValType::String) {
                 std::vector<std::string> arr;
@@ -502,6 +503,36 @@ StatusOr<std::unique_ptr<ModelArchive>> load_gguf(const std::string& path) {
         cfg.rope_dim = cfg.qk_rope_head_dim;
     }
     if (p == "gemma4" && cfg.num_layers > 0) {
+        if (auto it = meta.find(p + ".attention.sliding_window_pattern"); it != meta.end()) {
+            if (auto* arr = std::get_if<std::vector<int64_t>>(&it->second.v)) {
+                cfg.layer_is_full_attn.resize(cfg.num_layers, 0u);
+                for (uint32_t l = 0; l < cfg.num_layers && l < arr->size(); ++l) {
+                    // GGUF gemma4 sliding_window_pattern stores is_swa (1=SWA, 0=full)
+                    cfg.layer_is_full_attn[l] = ((*arr)[l] == 0) ? 1u : 0u;
+                }
+            }
+        }
+        const uint32_t n_kv_shared = get_u32(p + ".attention.shared_kv_layers", 0);
+        if (n_kv_shared > 0u && n_kv_shared < cfg.num_layers) {
+            cfg.num_kv_shared_layers = n_kv_shared;
+            const uint32_t n_own = cfg.num_layers - n_kv_shared;
+            cfg.layer_kv_source.resize(cfg.num_layers);
+            for (uint32_t l = 0; l < cfg.num_layers; ++l) {
+                if (l < n_own) {
+                    cfg.layer_kv_source[l] = l;
+                } else {
+                    const bool want_full = cfg.is_full_attn_layer(l);
+                    uint32_t src = n_own - 1u;
+                    for (int k = static_cast<int>(n_own) - 1; k >= 0; --k) {
+                        if (cfg.is_full_attn_layer(static_cast<uint32_t>(k)) == want_full) {
+                            src = static_cast<uint32_t>(k);
+                            break;
+                        }
+                    }
+                    cfg.layer_kv_source[l] = src;
+                }
+            }
+        }
         const uint32_t hd_swa = get_u32(p + ".attention.key_length_swa", 0);
         const uint32_t hd_full = (key_len > 0) ? key_len : cfg.head_dim;
         const uint32_t kv_swa = get_u32(p + ".attention.head_count_kv_swa", cfg.num_kv_heads);
@@ -509,27 +540,48 @@ StatusOr<std::unique_ptr<ModelArchive>> load_gguf(const std::string& path) {
         const float theta_swa = get_f32(p + ".rope.freq_base_swa", 10000.0f);
         const float theta_full = cfg.rope_theta;
         const uint32_t rdim_swa = get_u32(p + ".rope.dimension_count_swa", hd_swa > 0 ? hd_swa : cfg.head_dim);
-        const uint32_t rdim_full = cfg.qk_rope_head_dim > 0 ? cfg.qk_rope_head_dim : hd_full;
+        uint32_t rdim_full = cfg.qk_rope_head_dim > 0 ? cfg.qk_rope_head_dim : hd_full;
+        // Check rope_freqs.weight (llama.cpp encodes Gemma 4 proportional RoPE with active 1.0f entries then huge nope sentinels!)
+        for (uint32_t l = 0; l < cfg.num_layers; ++l) {
+            if (!cfg.is_full_attn_layer(l)) continue;
+            const WeightTensor* rf = archive->find_tensor("blk." + std::to_string(l) + ".rope_freqs.weight");
+            if (!rf) rf = archive->find_tensor("rope_freqs.weight");
+            if (rf && rf->dtype == DType::F32 && rf->data && rf->nbytes >= (hd_full / 2u) * sizeof(float)) {
+                const auto* fp = static_cast<const float*>(rf->data);
+                const uint32_t half_f = hd_full >> 1u;
+                uint32_t active = 0u;
+                while (active < half_f && std::isfinite(fp[active]) && fp[active] > 0.0f && fp[active] < 1e4f) {
+                    ++active;
+                }
+                if (active > 0u && active < half_f) {
+                    rdim_full = active * 2u;
+                }
+            }
+            break;
+        }
         if (auto it = meta.find(p + ".attention.k_eq_v"); it != meta.end()) {
             cfg.attn_k_eq_v = it->second.as_bool(true);
         } else if (hd_swa > 0 && hd_full > hd_swa) {
             cfg.attn_k_eq_v = true;
         }
-        if (hd_swa > 0 && hd_full != hd_swa) {
-            cfg.head_dim = hd_swa;
-            cfg.layer_head_dim.resize(cfg.num_layers);
-            cfg.layer_kv_heads.resize(cfg.num_layers);
-            cfg.layer_rope_theta.resize(cfg.num_layers);
-            cfg.layer_rope_dim.resize(cfg.num_layers);
-            for (uint32_t l = 0; l < cfg.num_layers; ++l) {
-                const bool full = cfg.is_full_attn_layer(l);
-                cfg.layer_head_dim[l] = full ? hd_full : hd_swa;
-                cfg.layer_kv_heads[l] = full ? kv_full : kv_swa;
-                cfg.layer_rope_theta[l] = full ? theta_full : theta_swa;
-                cfg.layer_rope_dim[l] = full ? rdim_full : rdim_swa;
-            }
-            cfg.num_kv_heads = std::max(kv_swa, kv_full);
+        const uint32_t eff_hd_swa = (hd_swa > 0) ? hd_swa : hd_full;
+        cfg.head_dim = eff_hd_swa;
+        cfg.layer_head_dim.resize(cfg.num_layers);
+        cfg.layer_kv_heads.resize(cfg.num_layers);
+        cfg.layer_rope_theta.resize(cfg.num_layers);
+        cfg.layer_rope_dim.resize(cfg.num_layers);
+        cfg.layer_rope_proportional.resize(cfg.num_layers, 0u);
+        for (uint32_t l = 0; l < cfg.num_layers; ++l) {
+            const bool full = cfg.is_full_attn_layer(l);
+            const uint32_t lhd = full ? hd_full : eff_hd_swa;
+            const uint32_t lrd = full ? rdim_full : rdim_swa;
+            cfg.layer_head_dim[l] = lhd;
+            cfg.layer_kv_heads[l] = full ? kv_full : kv_swa;
+            cfg.layer_rope_theta[l] = full ? theta_full : theta_swa;
+            cfg.layer_rope_dim[l] = lrd;
+            cfg.layer_rope_proportional[l] = (full && lrd < lhd) ? 1u : 0u;
         }
+        cfg.num_kv_heads = std::max(kv_swa, kv_full);
     }
     if (cfg.is_mla()) {
         if (cfg.qk_rope_head_dim == 0) cfg.qk_rope_head_dim = cfg.head_dim / 2;
@@ -583,7 +635,11 @@ StatusOr<std::unique_ptr<ModelArchive>> load_gguf(const std::string& path) {
     cfg.ple_ngram_size = get_u32(p + ".ple.ngram_size", 0);
     cfg.ple_heads_per_ngram = get_u32(p + ".ple.heads_per_ngram", 0);
     cfg.ple_conv_kernel = get_u32(p + ".ple.conv_kernel", 0);
-    cfg.ple_embed_dim = get_u32(p + ".embedding_length_per_layer_input", 0);
+    if (p == "gemma4") {
+        cfg.gemma4_ple_dim = get_u32(p + ".embedding_length_per_layer_input", 0);
+    } else {
+        cfg.ple_embed_dim = get_u32(p + ".embedding_length_per_layer_input", 0);
+    }
     if (auto it = meta.find(p + ".ple.eos_token_id"); it != meta.end()) {
         cfg.ple_eos_token_id = static_cast<int32_t>(it->second.as_i64(-1));
     }

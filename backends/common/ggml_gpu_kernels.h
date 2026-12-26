@@ -750,7 +750,7 @@ __device__ __forceinline__ uint32_t si_shfl32_u32(uint32_t v, int src_lane) {
 #if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
     return static_cast<uint32_t>(__shfl(static_cast<int>(v), src_lane, 32));
 #else
-    return __shfl_sync(0xFFFFFFFFu, v, src_lane);
+    return __shfl_sync(__activemask(), v, src_lane);
 #endif
 }
 
@@ -5463,6 +5463,29 @@ k_dequant_ggml_to_f16(const uint8_t* __restrict__ src, half* __restrict__ dst,
     }
 }
 
+__global__ void __launch_bounds__(256)
+k_dequant_nvfp4_split_to_f16(const uint8_t* __restrict__ src, half* __restrict__ dst,
+                             uint32_t N, uint32_t K) {
+    const uint32_t nb16 = K >> 4u;
+    const std::size_t total_blks = static_cast<std::size_t>(N) * nb16;
+    const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * 256u + threadIdx.x;
+    if (idx >= total_blks) return;
+    const uint32_t row = static_cast<uint32_t>(idx / nb16);
+    const uint32_t blk = static_cast<uint32_t>(idx % nb16);
+    const std::size_t rb = (K >> 1u) + nb16;
+    const uint8_t* rp = src + static_cast<std::size_t>(row) * rb;
+    const float sc = 0.5f * fp8_e4m3_to_f32(rp[(K >> 1u) + blk]);
+    const uint8_t* bp = rp + static_cast<std::size_t>(blk) * 8u;
+    half* out = dst + (static_cast<std::size_t>(row) * K + (static_cast<std::size_t>(blk) << 4u));
+    #pragma unroll
+    for (uint32_t j = 0u; j < 8u; ++j) {
+        const uint8_t pk = bp[j];
+        const float v0 = static_cast<float>(mxfp4_nib_to_i8(pk & 0x0Fu)) * sc;
+        const float v1 = static_cast<float>(mxfp4_nib_to_i8(pk >> 4u)) * sc;
+        *reinterpret_cast<half2*>(out + (j << 1u)) = __floats2half2_rn(v0, v1);
+    }
+}
+
 template <typename StreamT>
 inline bool launch_dequant_to_f16(DType dt, StreamT stream, const uint8_t* src, half* dst,
                                   uint32_t N, uint32_t K) {
@@ -5483,6 +5506,12 @@ inline bool launch_dequant_to_f16(DType dt, StreamT stream, const uint8_t* src, 
         const std::size_t n_blk = total_elems >> 6;
         k_dequant_nvfp4_to_f16<<<static_cast<uint32_t>((n_blk + 255u) / 256u), 256u, 0, stream>>>(
             src, dst, n_blk);
+        return true;
+    }
+    if (dt == DType::NVFP4_SPLIT && (K & 15u) == 0u) {
+        const std::size_t n_blk16 = total_elems >> 4;
+        k_dequant_nvfp4_split_to_f16<<<static_cast<uint32_t>((n_blk16 + 255u) / 256u), 256u, 0, stream>>>(
+            src, dst, N, K);
         return true;
     }
     const int rad_ty = dtype_to_rad_ggml(dt);

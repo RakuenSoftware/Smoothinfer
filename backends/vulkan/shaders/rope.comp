@@ -10,31 +10,51 @@ layout(push_constant) uniform Push {
     uint head_dim;
     uint pos_offset;
     float theta;
-    uint neox_style;
+    uint flags;     // bit0=neox_style, bit1=rope_proportional
+    uint rope_dim;
 } pc;
 
 void main() {
-    uint half_dim = pc.head_dim >> 1u;
-    uint total_pairs = pc.tokens * pc.n_heads * half_dim;
+    uint full_half = pc.head_dim >> 1u;
+    uint total_pairs = pc.tokens * pc.n_heads * full_half;
     uint idx = gl_GlobalInvocationID.x;
     if (idx >= total_pairs) return;
 
-    uint pair = idx % half_dim;
-    uint head_linear = idx / half_dim;
-    uint token = head_linear / pc.n_heads;
+    uint pair = idx % full_half;
+    uint head_linear = idx / full_half;
+    uint base = head_linear * pc.head_dim;
 
+    bool neox = (pc.flags & 1u) != 0u;
+    uint rot = (pc.rope_dim > 0u && pc.rope_dim <= pc.head_dim) ? pc.rope_dim : pc.head_dim;
+    uint half_d = rot >> 1u;
+    bool prop = ((pc.flags & 2u) != 0u) && (rot < pc.head_dim);
+    uint freq_denom = prop ? pc.head_dim : rot;
+    uint pair_stride = (prop && neox) ? full_half : half_d;
+
+    if (pair >= half_d) {
+        if (prop && neox) {
+            Y[base + pair] = X[base + pair];
+            Y[base + pair + full_half] = X[base + pair + full_half];
+        } else {
+            uint d0 = rot + (pair - half_d) * 2u;
+            if (d0 < pc.head_dim) Y[base + d0] = X[base + d0];
+            if (d0 + 1u < pc.head_dim) Y[base + d0 + 1u] = X[base + d0 + 1u];
+        }
+        return;
+    }
+
+    uint token = head_linear / pc.n_heads;
     float pos = float(pc.pos_offset + token);
-    float freq = pow(pc.theta, -2.0 * float(pair) / float(pc.head_dim));
+    float freq = pow(pc.theta, -2.0 * float(pair) / float(freq_denom));
     float angle = pos * freq;
     float cs = cos(angle);
     float sn = sin(angle);
 
-    uint base = head_linear * pc.head_dim;
-    if (pc.neox_style != 0u) {
+    if (neox) {
         float x0 = X[base + pair];
-        float x1 = X[base + pair + half_dim];
+        float x1 = X[base + pair + pair_stride];
         Y[base + pair] = x0 * cs - x1 * sn;
-        Y[base + pair + half_dim] = x0 * sn + x1 * cs;
+        Y[base + pair + pair_stride] = x0 * sn + x1 * cs;
     } else {
         float x0 = X[base + 2u * pair];
         float x1 = X[base + 2u * pair + 1u];

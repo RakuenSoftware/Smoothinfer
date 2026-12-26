@@ -505,7 +505,7 @@ StatusOr<std::unique_ptr<TransformerModel>> TransformerModel::load(
     // so we strictly enforce Regime 1 (All-in-VRAM) -> Regime 2 (Full-RAM + Hot-VRAM) -> Regime 3 (NVMe + RAM/VRAM caches).
     uint64_t total_archive_bytes = 0u;
     for (const auto& [tname, wt] : archive.tensors) {
-        if (tname == "per_layer_token_embd.weight") continue;
+        if (tname == "per_layer_token_embd.weight" || tname == "model.embed_tokens_per_layer.weight") continue;
         total_archive_bytes += wt.nbytes;
     }
     const bool emb_dev_is_gpu = (plan.embed_device->info().kind != DeviceKind::Cpu);
@@ -567,7 +567,7 @@ StatusOr<std::unique_ptr<TransformerModel>> TransformerModel::load(
     // 1b. Optional Qwen4-Exp Per-Layer Embedding (PLE) n-gram table:
     //     Offload directly into Host RAM (0 MiB VRAM, 0 NVMe page-faults during inference!),
     //     falling back to zero-copy host mmap only when free host RAM is insufficient.
-    if (const WeightTensor* ple_wt = archive.find_tensor("per_layer_token_embd.weight")) {
+    if (const WeightTensor* ple_wt = find_any(archive, {"per_layer_token_embd.weight", "model.embed_tokens_per_layer.weight"})) {
         auto query_host_avail_bytes = []() -> uint64_t {
             std::ifstream f("/proc/meminfo");
             std::string key;
@@ -612,17 +612,38 @@ StatusOr<std::unique_ptr<TransformerModel>> TransformerModel::load(
             model->ple_table_.num_rows = nrows;
             model->ple_table_.row_dim = rdim;
             model->ple_table_.row_bytes = dtype_nbytes(ple_wt->dtype, rdim);
-            model->ple_state_.init(cfg);
-            SI_LOG_INFO("Offloaded Qwen4 PLE n-gram table to host RAM (%.2f GiB, %llu rows x %u, dtype=%s, 0 MiB VRAM)",
+            if (cfg.gemma4_ple_dim == 0u) model->ple_state_.init(cfg);
+            SI_LOG_INFO("Offloaded PLE table to host RAM (%.2f GiB, %llu rows x %u, dtype=%s, 0 MiB VRAM)",
                         static_cast<double>(ple_wt->nbytes) / (1024.0 * 1024.0 * 1024.0),
                         static_cast<unsigned long long>(model->ple_table_.num_rows),
                         model->ple_table_.row_dim, dtype_name(model->ple_table_.dtype));
         } else if (retain_mmap_view(*ple_wt, model->ple_table_)) {
-            model->ple_state_.init(cfg);
-            SI_LOG_INFO("Mapped Qwen4 PLE n-gram table via host mmap (%.2f GiB, %llu rows x %u, dtype=%s, 0 MiB VRAM)",
+            if (cfg.gemma4_ple_dim == 0u) model->ple_state_.init(cfg);
+            SI_LOG_INFO("Mapped PLE table via host mmap (%.2f GiB, %llu rows x %u, dtype=%s, 0 MiB VRAM)",
                         static_cast<double>(ple_wt->nbytes) / (1024.0 * 1024.0 * 1024.0),
                         static_cast<unsigned long long>(model->ple_table_.num_rows),
                         model->ple_table_.row_dim, dtype_name(model->ple_table_.dtype));
+        }
+    }
+
+    if (cfg.gemma4_ple_dim > 0u && model->ple_table_.valid()) {
+        if (const WeightTensor* mp = find_any(archive, {"per_layer_model_proj.weight", "model.per_layer_model_projection.weight"})) {
+            auto mp_or = upload_tensor(*plan.embed_device, *mp, false);
+            if (!mp_or) return mp_or.status();
+            model->g4_ple_model_proj_ = std::move(*mp_or);
+        }
+        if (const WeightTensor* pn = find_any(archive, {"per_layer_proj_norm.weight", "model.per_layer_projection_norm.weight"})) {
+            const uint32_t pd = cfg.gemma4_ple_dim;
+            std::vector<float> pnv(pd, 1.0f);
+            dequantize_row(pn->dtype, pn->data, pnv.data(), pd);
+            const float inv_sq2 = 1.0f / std::sqrt(2.0f);
+            for (float& v : pnv) v *= inv_sq2;
+            auto pnb = plan.embed_device->allocate(static_cast<std::size_t>(pd) * sizeof(float), MemDomain::DeviceLocal);
+            if (!pnb) return pnb.status();
+            if (!(st = plan.embed_device->copy_to_device(**pnb, 0, pnv.data(), static_cast<std::size_t>(pd) * sizeof(float)))) return st;
+            model->g4_ple_proj_norm_.device = plan.embed_device;
+            model->g4_ple_proj_norm_.buf = std::move(*pnb);
+            model->g4_ple_proj_norm_.dtype = DType::F32;
         }
     }
 
@@ -711,6 +732,7 @@ StatusOr<std::unique_ptr<TransformerModel>> TransformerModel::load(
         const WeightTensor* stacked_gate = nullptr;
         const WeightTensor* stacked_up = nullptr;
         const WeightTensor* stacked_down = nullptr;
+        const WeightTensor* stacked_gate_up = nullptr;
     };
     std::vector<DeferredMoeLayer> deferred_moe_layers;
 
@@ -1066,14 +1088,17 @@ StatusOr<std::unique_ptr<TransformerModel>> TransformerModel::load(
             if (find_any(archive, {h_pre + "self_attn.gate_proj.weight"})) {
                 if (!(st = load_linear(*lw.attn_dev, lw.prefill_npu_dev, {h_pre + "self_attn.gate_proj.weight"}, lw.attn_gate))) return st;
             }
-            if (!(st = load_linear(*lw.attn_dev, lw.prefill_npu_dev, {g_pre + "attn_k.weight", h_pre + "self_attn.k_proj.weight"}, lw.wk))) return st;
-            const WeightTensor* wv_wt = find_any(archive, {g_pre + "attn_v.weight", h_pre + "self_attn.v_proj.weight"});
-            if (wv_wt) {
-                if (!(st = load_linear(*lw.attn_dev, lw.prefill_npu_dev, {g_pre + "attn_v.weight", h_pre + "self_attn.v_proj.weight"}, lw.wv))) return st;
-            } else if (cfg.attn_k_eq_v) {
-                lw.attn_k_eq_v = true;
-            } else {
-                return Status::not_found("Missing attn_v weight for layer " + std::to_string(l));
+            lw.has_own_kv = cfg.layer_has_kv(l);
+            if (lw.has_own_kv) {
+                if (!(st = load_linear(*lw.attn_dev, lw.prefill_npu_dev, {g_pre + "attn_k.weight", h_pre + "self_attn.k_proj.weight"}, lw.wk))) return st;
+                const WeightTensor* wv_wt = find_any(archive, {g_pre + "attn_v.weight", h_pre + "self_attn.v_proj.weight"});
+                if (wv_wt) {
+                    if (!(st = load_linear(*lw.attn_dev, lw.prefill_npu_dev, {g_pre + "attn_v.weight", h_pre + "self_attn.v_proj.weight"}, lw.wv))) return st;
+                } else if (cfg.attn_k_eq_v) {
+                    lw.attn_k_eq_v = true;
+                } else {
+                    return Status::not_found("Missing attn_v weight for layer " + std::to_string(l));
+                }
             }
             if (!(st = load_linear(*lw.attn_dev, lw.prefill_npu_dev, {g_pre + "attn_output.weight", h_pre + "self_attn.o_proj.weight"}, lw.wo))) return st;
         }
@@ -1137,19 +1162,24 @@ StatusOr<std::unique_ptr<TransformerModel>> TransformerModel::load(
             if (!(st = load_linear(*lw.ffn_dev, lw.prefill_npu_dev, {g_pre + "ffn_down.weight", h_pre + "mlp.down_proj.weight"}, lw.ffn_down))) return st;
             {
                 std::vector<float> ls_v;
-                load_host_f32({h_pre + "layer_scalar", h_pre + "layer_scalar.weight", g_pre + "layer_scalar"}, ls_v);
+                load_host_f32({h_pre + "layer_scalar", h_pre + "layer_scalar.weight", g_pre + "layer_scalar", g_pre + "layer_output_scale.weight"}, ls_v);
                 if (!ls_v.empty()) lw.layer_scalar = ls_v[0];
+            }
+            if (cfg.gemma4_ple_dim > 0u) {
+                if (!(st = load_opt(*lw.ffn_dev, {g_pre + "inp_gate.weight", h_pre + "per_layer_input_gate.weight"}, false, lw.g4_ple_inp_gate))) return st;
+                if (!(st = load_opt(*lw.ffn_dev, {g_pre + "proj.weight", h_pre + "per_layer_projection.weight"}, false, lw.g4_ple_proj))) return st;
+                if (!(st = load_opt(*lw.ffn_dev, {g_pre + "post_norm.weight", h_pre + "post_per_layer_input_norm.weight"}, true, lw.g4_ple_post_norm))) return st;
             }
         } else {
             if (!(st = load_opt(*lw.ffn_dev, {h_pre + "post_feedforward_layernorm_1.weight", g_pre + "post_ffw_norm_1.weight"}, true, lw.post_ffn_norm_1))) return st;
-            if (!(st = load_opt(*lw.ffn_dev, {h_pre + "pre_feedforward_layernorm_2.weight", g_pre + "ffn_norm_2.weight"}, true, lw.pre_ffn_norm_2))) return st;
+            if (!(st = load_opt(*lw.ffn_dev, {h_pre + "pre_feedforward_layernorm_2.weight", g_pre + "pre_ffw_norm_2.weight", g_pre + "ffn_norm_2.weight"}, true, lw.pre_ffn_norm_2))) return st;
             if (!(st = load_opt(*lw.ffn_dev, {h_pre + "post_feedforward_layernorm_2.weight", g_pre + "post_ffw_norm_2.weight"}, true, lw.post_ffn_norm_2))) return st;
             if (!(st = load_req(*lw.ffn_dev, {g_pre + "ffn_gate_inp.weight", h_pre + "mlp.gate.weight",
                                               h_pre + "router.proj.weight", h_pre + "mlp.router.proj.weight"}, false, lw.moe_router))) return st;
             if (cfg.gemma4_router) {
                 std::vector<float> rscale_h;
                 load_host_f32({h_pre + "router.scale", h_pre + "router.scale.weight",
-                               h_pre + "mlp.router.scale", g_pre + "ffn_gate_inp_scale.weight"}, rscale_h);
+                               h_pre + "mlp.router.scale", g_pre + "ffn_gate_inp.scale", g_pre + "ffn_gate_inp_scale.weight"}, rscale_h);
                 if (rscale_h.size() < cfg.hidden_size) rscale_h.assign(cfg.hidden_size, 1.0f);
                 const float inv_sq_h = 1.0f / std::sqrt(static_cast<float>(cfg.hidden_size));
                 for (float& v : rscale_h) v *= inv_sq_h;
@@ -1164,7 +1194,7 @@ StatusOr<std::unique_ptr<TransformerModel>> TransformerModel::load(
                                                   h_pre + "mlp.router.scale", g_pre + "ffn_gate_inp_scale.weight"}, true, lw.moe_router_scale))) return st;
             }
             load_host_f32({h_pre + "router.per_expert_scale", h_pre + "router.per_expert_scale.weight",
-                           h_pre + "mlp.router.per_expert_scale", g_pre + "ffn_exp_scale.weight"}, lw.moe_per_expert_scale);
+                           h_pre + "mlp.router.per_expert_scale", g_pre + "ffn_down_exps.scale", g_pre + "ffn_exp_scale.weight"}, lw.moe_per_expert_scale);
             if (!lw.moe_per_expert_scale.empty()) {
                 auto pesb = lw.ffn_dev->allocate(lw.moe_per_expert_scale.size() * sizeof(float), MemDomain::DeviceLocal);
                 if (!pesb) return pesb.status();
@@ -1175,7 +1205,7 @@ StatusOr<std::unique_ptr<TransformerModel>> TransformerModel::load(
             }
             {
                 std::vector<float> ls_v;
-                load_host_f32({h_pre + "layer_scalar", h_pre + "layer_scalar.weight", g_pre + "layer_scalar"}, ls_v);
+                load_host_f32({h_pre + "layer_scalar", h_pre + "layer_scalar.weight", g_pre + "layer_scalar", g_pre + "layer_output_scale.weight"}, ls_v);
                 if (!ls_v.empty()) lw.layer_scalar = ls_v[0];
             }
             if (archive.find_tensor(g_pre + "exp_probs_b.bias")) {
@@ -1208,7 +1238,8 @@ StatusOr<std::unique_ptr<TransformerModel>> TransformerModel::load(
             const WeightTensor* stacked_gate = archive.find_tensor(g_pre + "ffn_gate_exps.weight");
             const WeightTensor* stacked_up   = archive.find_tensor(g_pre + "ffn_up_exps.weight");
             const WeightTensor* stacked_down = archive.find_tensor(g_pre + "ffn_down_exps.weight");
-            deferred_moe_layers.push_back(DeferredMoeLayer{l, stacked_gate, stacked_up, stacked_down});
+            const WeightTensor* stacked_gu   = (!stacked_gate && !stacked_up) ? archive.find_tensor(g_pre + "ffn_gate_up_exps.weight") : nullptr;
+            deferred_moe_layers.push_back(DeferredMoeLayer{l, stacked_gate, stacked_up, stacked_down, stacked_gu});
         }
     }
 
@@ -1277,14 +1308,16 @@ StatusOr<std::unique_ptr<TransformerModel>> TransformerModel::load(
         const auto& lp = plan.layers[l];
         const auto& lw = model->layers_[l];
         const bool is_gpu = (lw.ffn_dev && lw.ffn_dev->info().kind != DeviceKind::Cpu);
-        const bool has_pair = (dm.stacked_up && dm.stacked_down);
-        const bool gated = (dm.stacked_gate != nullptr);
+        const bool has_pair = ((dm.stacked_up || dm.stacked_gate_up) && dm.stacked_down);
+        const bool gated = (dm.stacked_gate != nullptr || dm.stacked_gate_up != nullptr);
+        const DType g_dt = dm.stacked_gate ? dm.stacked_gate->dtype : (dm.stacked_gate_up ? dm.stacked_gate_up->dtype : (dm.stacked_up ? dm.stacked_up->dtype : DType::F32));
+        const DType u_dt = dm.stacked_up ? dm.stacked_up->dtype : (dm.stacked_gate_up ? dm.stacked_gate_up->dtype : DType::F32);
         bool all_co = is_gpu && has_pair;
         if (all_co) {
             const uint64_t sq = lw.ffn_dev->info().supported_quants;
-            if ((sq & dtype_to_quant_bit(dm.stacked_up->dtype)) == 0 ||
+            if ((sq & dtype_to_quant_bit(u_dt)) == 0 ||
                 (sq & dtype_to_quant_bit(dm.stacked_down->dtype)) == 0 ||
-                (gated && (sq & dtype_to_quant_bit(dm.stacked_gate->dtype)) == 0)) {
+                (gated && (sq & dtype_to_quant_bit(g_dt)) == 0)) {
                 all_co = false;
             }
         }
@@ -1298,14 +1331,14 @@ StatusOr<std::unique_ptr<TransformerModel>> TransformerModel::load(
         const uint32_t ff = lw.layer_moe_ffn_dim > 0 ? lw.layer_moe_ffn_dim
                                                      : (cfg.moe_intermediate_size > 0 ? cfg.moe_intermediate_size : cfg.intermediate_size);
         const uint32_t exp_in_dim = (cfg.moe_latent_size > 0 && lw.moe_latent_down.buf) ? cfg.moe_latent_size : cfg.hidden_size;
-        const std::size_t gate_eb = gated ? (static_cast<std::size_t>(ff) * dtype_nbytes(dm.stacked_gate->dtype, exp_in_dim)) : 0u;
-        const std::size_t up_eb   = static_cast<std::size_t>(ff) * dtype_nbytes(dm.stacked_up->dtype, exp_in_dim);
+        const std::size_t gate_eb = gated ? (static_cast<std::size_t>(ff) * dtype_nbytes(g_dt, exp_in_dim)) : 0u;
+        const std::size_t up_eb   = static_cast<std::size_t>(ff) * dtype_nbytes(u_dt, exp_in_dim);
         const std::size_t dn_eb   = static_cast<std::size_t>(exp_in_dim) * dtype_nbytes(dm.stacked_down->dtype, ff);
         if (!cache_dev) {
             cache_dev = lw.ffn_dev;
             cache_is_gated = gated;
-            cache_gate_dt = gated ? dm.stacked_gate->dtype : dm.stacked_up->dtype;
-            cache_up_dt = dm.stacked_up->dtype;
+            cache_gate_dt = gated ? g_dt : u_dt;
+            cache_up_dt = u_dt;
             cache_dn_dt = dm.stacked_down->dtype;
             cache_lat_dim = exp_in_dim;
             cache_ff_dim = ff;
@@ -1313,13 +1346,15 @@ StatusOr<std::unique_ptr<TransformerModel>> TransformerModel::load(
             cache_up_exp_bytes = up_eb;
             cache_dn_exp_bytes = dn_eb;
         } else if (cache_dev != lw.ffn_dev || cache_is_gated != gated ||
-                   cache_gate_dt != (gated ? dm.stacked_gate->dtype : dm.stacked_up->dtype) ||
-                   cache_up_dt != dm.stacked_up->dtype || cache_dn_dt != dm.stacked_down->dtype ||
+                   cache_gate_dt != (gated ? g_dt : u_dt) ||
+                   cache_up_dt != u_dt || cache_dn_dt != dm.stacked_down->dtype ||
                    cache_lat_dim != exp_in_dim || cache_ff_dim != ff) {
             uniform_gpu_moe = false;
             break;
         }
-        total_moe_bytes += (gated ? dm.stacked_gate->nbytes : 0u) + dm.stacked_up->nbytes + dm.stacked_down->nbytes;
+        const uint64_t gu_bytes = dm.stacked_gate_up ? dm.stacked_gate_up->nbytes
+                                                     : ((dm.stacked_gate ? dm.stacked_gate->nbytes : 0u) + dm.stacked_up->nbytes);
+        total_moe_bytes += gu_bytes + dm.stacked_down->nbytes;
     }
 
     bool use_unified_gpu_cache = false;
@@ -1460,8 +1495,9 @@ StatusOr<std::unique_ptr<TransformerModel>> TransformerModel::load(
                                                      : (cfg.moe_intermediate_size > 0 ? cfg.moe_intermediate_size : cfg.intermediate_size);
         const uint32_t exp_in_dim = (cfg.moe_latent_size > 0 && lw.moe_latent_down.buf) ? cfg.moe_latent_size : cfg.hidden_size;
 
-        const bool non_gated_stacked = (!dm.stacked_gate && dm.stacked_up && dm.stacked_down);
-        bool all_on_ffn_dev = ((dm.stacked_gate && dm.stacked_up && dm.stacked_down) || non_gated_stacked);
+        const bool fused_gu_stacked = (dm.stacked_gate_up != nullptr && dm.stacked_down != nullptr);
+        const bool non_gated_stacked = (!dm.stacked_gate && !dm.stacked_gate_up && dm.stacked_up && dm.stacked_down);
+        bool all_on_ffn_dev = ((dm.stacked_gate && dm.stacked_up && dm.stacked_down) || fused_gu_stacked || non_gated_stacked);
         if (all_on_ffn_dev) {
             for (uint32_t e = 0; e < cfg.num_experts; ++e) {
                 Device* edev = (e < lp.expert_devices.size() && lp.expert_devices[e]) ? lp.expert_devices[e] : lw.ffn_dev;
@@ -1469,13 +1505,36 @@ StatusOr<std::unique_ptr<TransformerModel>> TransformerModel::load(
             }
         }
 
+        auto split_fused_gu_to_ram = [&](const WeightTensor& gu_wt, const uint8_t*& out_g, const uint8_t*& out_u, bool pin_reg) {
+            const std::size_t rb = dtype_nbytes(gu_wt.dtype, exp_in_dim);
+            const std::size_t half_eb = static_cast<std::size_t>(ff) * rb;
+            const std::size_t total_half = static_cast<std::size_t>(cfg.num_experts) * half_eb;
+            auto gb = std::make_unique_for_overwrite<uint8_t[]>(total_half);
+            auto ub = std::make_unique_for_overwrite<uint8_t[]>(total_half);
+            const auto* src = static_cast<const uint8_t*>(gu_wt.data);
+            for (uint32_t e = 0; e < cfg.num_experts; ++e) {
+                std::memcpy(gb.get() + static_cast<std::size_t>(e) * half_eb, src + static_cast<std::size_t>(e) * 2u * half_eb, half_eb);
+                std::memcpy(ub.get() + static_cast<std::size_t>(e) * half_eb, src + (static_cast<std::size_t>(e) * 2u + 1u) * half_eb, half_eb);
+            }
+            if (pin_reg && cache_dev && cache_dev->info().kind != DeviceKind::Cpu) {
+                if (cache_dev->register_host_memory(gb.get(), total_half)) model->pinned_ram_regs_.emplace_back(cache_dev, gb.get());
+                else model->ram_full_pinned_ = false;
+                if (cache_dev->register_host_memory(ub.get(), total_half)) model->pinned_ram_regs_.emplace_back(cache_dev, ub.get());
+                else model->ram_full_pinned_ = false;
+            }
+            out_g = gb.get();
+            out_u = ub.get();
+            model->ram_full_bufs_.push_back(std::move(gb));
+            model->ram_full_bufs_.push_back(std::move(ub));
+        };
+
         if (all_on_ffn_dev) {
-            const uint64_t needed_bytes = (dm.stacked_gate ? dm.stacked_gate->nbytes : 0u) +
-                                          dm.stacked_up->nbytes + dm.stacked_down->nbytes;
+            const uint64_t needed_bytes = (fused_gu_stacked ? dm.stacked_gate_up->nbytes : ((dm.stacked_gate ? dm.stacked_gate->nbytes : 0u) + dm.stacked_up->nbytes)) +
+                                          dm.stacked_down->nbytes;
             const bool is_gpu = (lw.ffn_dev->info().kind != DeviceKind::Cpu);
             const uint64_t vram_reserve = 256ULL * 1024ULL * 1024ULL;
             const uint64_t free_vram = is_gpu ? lw.ffn_dev->query_free_mem_bytes() : 0u;
-            const bool can_host_backed = (dm.stacked_up && dm.stacked_down);
+            const bool can_host_backed = ((dm.stacked_up || fused_gu_stacked) && dm.stacked_down);
 
             const bool dev_uses_cache = use_unified_gpu_cache;
             if (is_gpu && can_host_backed && (dev_uses_cache || free_vram < needed_bytes + vram_reserve)) {
@@ -1483,9 +1542,8 @@ StatusOr<std::unique_ptr<TransformerModel>> TransformerModel::load(
                 const uint8_t* p_up = nullptr;
                 const uint8_t* p_dn = nullptr;
                 bool ram_res = false;
-                if (use_full_ram_regime) {
+                if (use_full_ram_regime || fused_gu_stacked) {
                     auto retain_or_preload = [&](const WeightTensor& wt) -> const uint8_t* {
-                        // Zero-copy retain for already-packed host RAM tensors (e.g. Safetensors NVFP4/MXFP4 experts)
                         if (const uint8_t* owned = retain_owned_ram_ptr(wt)) {
                             if (cache_dev && cache_dev->info().kind != DeviceKind::Cpu) {
                                 if (cache_dev->register_host_memory(const_cast<uint8_t*>(owned), wt.nbytes)) {
@@ -1498,24 +1556,30 @@ StatusOr<std::unique_ptr<TransformerModel>> TransformerModel::load(
                         }
                         return preload_tensor_to_ram(wt);
                     };
-                    if (dm.stacked_gate) p_gt = retain_or_preload(*dm.stacked_gate);
-                    p_up = retain_or_preload(*dm.stacked_up);
-                    p_dn = retain_or_preload(*dm.stacked_down);
-                    ram_res = (p_up && p_dn && (!dm.stacked_gate || p_gt));
+                    if (fused_gu_stacked) {
+                        split_fused_gu_to_ram(*dm.stacked_gate_up, p_gt, p_up, use_full_ram_regime);
+                    } else {
+                        if (dm.stacked_gate) p_gt = retain_or_preload(*dm.stacked_gate);
+                        p_up = retain_or_preload(*dm.stacked_up);
+                    }
+                    p_dn = use_full_ram_regime ? retain_or_preload(*dm.stacked_down) : retain_mmap_ptr(*dm.stacked_down);
+                    ram_res = (use_full_ram_regime && p_up && p_dn && ((!dm.stacked_gate && !fused_gu_stacked) || p_gt));
                 }
-                if (!ram_res) {
+                if (!ram_res && !fused_gu_stacked) {
                     if (dm.stacked_gate) p_gt = retain_mmap_ptr(*dm.stacked_gate);
                     p_up = retain_mmap_ptr(*dm.stacked_up);
                     p_dn = retain_mmap_ptr(*dm.stacked_down);
                 }
-                if (p_up && p_dn && (!dm.stacked_gate || p_gt)) {
-                    if (dm.stacked_gate) {
-                        const std::size_t gt_rb = dtype_nbytes(dm.stacked_gate->dtype, exp_in_dim);
-                        lw.host_moe_gate_exps = HostStackedExps{p_gt, dm.stacked_gate->dtype, gt_rb, static_cast<std::size_t>(ff) * gt_rb, ram_res};
+                if (p_up && p_dn && ((!dm.stacked_gate && !fused_gu_stacked) || p_gt)) {
+                    const DType g_dt = fused_gu_stacked ? dm.stacked_gate_up->dtype : (dm.stacked_gate ? dm.stacked_gate->dtype : DType::F32);
+                    const DType u_dt = fused_gu_stacked ? dm.stacked_gate_up->dtype : dm.stacked_up->dtype;
+                    if (dm.stacked_gate || fused_gu_stacked) {
+                        const std::size_t gt_rb = dtype_nbytes(g_dt, exp_in_dim);
+                        lw.host_moe_gate_exps = HostStackedExps{p_gt, g_dt, gt_rb, static_cast<std::size_t>(ff) * gt_rb, ram_res};
                     }
-                    const std::size_t up_rb = dtype_nbytes(dm.stacked_up->dtype, exp_in_dim);
+                    const std::size_t up_rb = dtype_nbytes(u_dt, exp_in_dim);
                     const std::size_t dn_rb = dtype_nbytes(dm.stacked_down->dtype, ff);
-                    lw.host_moe_up_exps = HostStackedExps{p_up, dm.stacked_up->dtype, up_rb, static_cast<std::size_t>(ff) * up_rb, ram_res};
+                    lw.host_moe_up_exps = HostStackedExps{p_up, u_dt, up_rb, static_cast<std::size_t>(ff) * up_rb, ram_res};
                     lw.host_moe_down_exps = HostStackedExps{p_dn, dm.stacked_down->dtype, dn_rb, static_cast<std::size_t>(exp_in_dim) * dn_rb, ram_res};
                     ++moe_host_layers;
                     moe_host_bytes += needed_bytes;
@@ -1523,17 +1587,37 @@ StatusOr<std::unique_ptr<TransformerModel>> TransformerModel::load(
                 }
             }
 
-            if (dm.stacked_gate) {
-                auto ug = upload_tensor(*lw.ffn_dev, *dm.stacked_gate, false); if (!ug) return ug.status();
+            if (fused_gu_stacked) {
+                const DType gu_dt = dm.stacked_gate_up->dtype;
+                const std::size_t rb = dtype_nbytes(gu_dt, exp_in_dim);
+                const std::size_t half_eb = static_cast<std::size_t>(ff) * rb;
+                const std::size_t total_half = static_cast<std::size_t>(cfg.num_experts) * half_eb;
+                std::vector<uint8_t> g_tmp(total_half), u_tmp(total_half);
+                const auto* src = static_cast<const uint8_t*>(dm.stacked_gate_up->data);
+                for (uint32_t e = 0; e < cfg.num_experts; ++e) {
+                    std::memcpy(g_tmp.data() + static_cast<std::size_t>(e) * half_eb, src + static_cast<std::size_t>(e) * 2u * half_eb, half_eb);
+                    std::memcpy(u_tmp.data() + static_cast<std::size_t>(e) * half_eb, src + (static_cast<std::size_t>(e) * 2u + 1u) * half_eb, half_eb);
+                }
+                WeightTensor gwt{g_pre + "ffn_gate_exps.weight", gu_dt, {static_cast<int64_t>(cfg.num_experts), static_cast<int64_t>(ff), static_cast<int64_t>(exp_in_dim)}, g_tmp.data(), g_tmp.size(), dm.stacked_gate_up->tensor_scale};
+                WeightTensor uwt{g_pre + "ffn_up_exps.weight",   gu_dt, {static_cast<int64_t>(cfg.num_experts), static_cast<int64_t>(ff), static_cast<int64_t>(exp_in_dim)}, u_tmp.data(), u_tmp.size(), dm.stacked_gate_up->tensor_scale};
+                auto ug = upload_tensor(*lw.ffn_dev, gwt, false); if (!ug) return ug.status();
+                auto uu = upload_tensor(*lw.ffn_dev, uwt, false); if (!uu) return uu.status();
                 lw.moe_gate_exps = std::move(*ug);
-                if (is_gpu) advise_dontneed(dm.stacked_gate->data, dm.stacked_gate->nbytes);
+                lw.moe_up_exps   = std::move(*uu);
+                if (is_gpu) advise_dontneed(dm.stacked_gate_up->data, dm.stacked_gate_up->nbytes);
+            } else {
+                if (dm.stacked_gate) {
+                    auto ug = upload_tensor(*lw.ffn_dev, *dm.stacked_gate, false); if (!ug) return ug.status();
+                    lw.moe_gate_exps = std::move(*ug);
+                    if (is_gpu) advise_dontneed(dm.stacked_gate->data, dm.stacked_gate->nbytes);
+                }
+                auto uu = upload_tensor(*lw.ffn_dev, *dm.stacked_up, false);   if (!uu) return uu.status();
+                lw.moe_up_exps = std::move(*uu);
+                if (is_gpu) advise_dontneed(dm.stacked_up->data, dm.stacked_up->nbytes);
             }
-            auto uu = upload_tensor(*lw.ffn_dev, *dm.stacked_up, false);   if (!uu) return uu.status();
             auto ud = upload_tensor(*lw.ffn_dev, *dm.stacked_down, false); if (!ud) return ud.status();
-            lw.moe_up_exps   = std::move(*uu);
             lw.moe_down_exps = std::move(*ud);
             if (is_gpu) {
-                advise_dontneed(dm.stacked_up->data, dm.stacked_up->nbytes);
                 advise_dontneed(dm.stacked_down->data, dm.stacked_down->nbytes);
             }
             ++moe_gpu_layers;
@@ -3982,7 +4066,8 @@ Status TransformerModel::run_hybrid_moe(Device& fdev, Stream& fs, DeviceScratch&
 }
 
 StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk(
-    std::span<const int32_t> tokens, uint32_t pos_offset) {
+    std::span<const int32_t> tokens, uint32_t pos_offset,
+    bool prune_shared_kv_to_last, bool skip_shared_kv_layers) {
     if (tokens.empty()) {
         return Status::invalid_argument("forward() called with empty token span");
     }
@@ -4040,22 +4125,64 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk(
         if (!st) return st;
     }
 
-    return forward_trunk_from_embeddings(cur_dev, std::move(h_buf), seq_q, pos_offset, tokens);
+    return forward_trunk_from_embeddings(cur_dev, std::move(h_buf), seq_q, pos_offset, tokens,
+                                         prune_shared_kv_to_last, skip_shared_kv_layers);
 }
 
 StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_embeddings(
     Device* cur_dev, BufferPtr h_buf, uint32_t seq_q, uint32_t pos_offset,
-    std::span<const int32_t> tokens) {
+    std::span<const int32_t> tokens,
+    bool prune_shared_kv_to_last, bool skip_shared_kv_layers) {
     if (seq_q == 0 || !cur_dev || !h_buf) {
         return Status::invalid_argument("forward_trunk_from_embeddings() requires non-empty hidden state");
     }
+    const uint32_t kv_advance_tokens = seq_q;
     const uint32_t H = cfg_.hidden_size;
     const uint32_t HC = cfg_.is_hc() ? cfg_.hc_count : 1u;
     const uint32_t stream_dim = HC * H;
     const uint32_t Q_dim = cfg_.num_heads * cfg_.head_dim;
-    const std::size_t h_bytes = static_cast<std::size_t>(seq_q) * H * sizeof(float);
-    const std::size_t stream_bytes = static_cast<std::size_t>(seq_q) * stream_dim * sizeof(float);
+    std::size_t h_bytes = static_cast<std::size_t>(seq_q) * H * sizeof(float);
+    std::size_t stream_bytes = static_cast<std::size_t>(seq_q) * stream_dim * sizeof(float);
     Status st = Status::ok();
+
+    // Optional Gemma 4 E2B/E4B Per-Layer Embeddings: project initial embeddings + add scaled token PLE table!
+    BufferPtr g4_ple_all_buf;
+    Device* g4_ple_dev = cur_dev;
+    if (cfg_.gemma4_ple_dim > 0u && ple_table_.valid() && g4_ple_model_proj_.buf && g4_ple_proj_norm_.buf) {
+        const uint32_t pd = cfg_.gemma4_ple_dim;
+        const uint32_t L = cfg_.num_layers;
+        const uint32_t total_pd = L * pd;
+        const std::size_t ple_all_bytes = static_cast<std::size_t>(seq_q) * total_pd * sizeof(float);
+        auto& psc = scratch_for(*cur_dev);
+        auto ptok_or = ensure_scratch(*cur_dev, psc.g4_ple_tok, ple_all_bytes);
+        auto pall_or = ensure_scratch(*cur_dev, psc.g4_ple_all, ple_all_bytes);
+        if (!ptok_or || !pall_or) return Status::out_of_memory("Gemma 4 PLE scratch alloc failed");
+        if (!(pre_uploaded_decode_ && seq_q == 1u)) {
+            std::vector<float> ptok_h(static_cast<std::size_t>(seq_q) * total_pd, 0.0f);
+            const float tok_scale = std::sqrt(static_cast<float>(pd)) / std::sqrt(2.0f);
+            const auto* tb = static_cast<const uint8_t*>(ple_table_.data);
+            for (uint32_t t = 0; t < seq_q; ++t) {
+                const int32_t tid = (t < tokens.size()) ? tokens[t] : 0;
+                if (tid >= 0 && static_cast<uint64_t>(tid) < ple_table_.num_rows) {
+                    float* dst = ptok_h.data() + static_cast<std::size_t>(t) * total_pd;
+                    dequantize_row(ple_table_.dtype, tb + static_cast<uint64_t>(tid) * ple_table_.row_bytes, dst, total_pd);
+                    for (uint32_t i = 0; i < total_pd; ++i) dst[i] *= tok_scale;
+                }
+            }
+            if (!(st = cur_dev->copy_to_device(**ptok_or, 0, ptok_h.data(), ple_all_bytes))) return st;
+        }
+        Stream& ps = cur_dev->default_stream();
+        if (!(st = cur_dev->op_gemm(ps, *h_buf, *g4_ple_model_proj_.buf, **pall_or,
+                                    {.M = seq_q, .N = total_pd, .K = H, .trans_b = true,
+                                     .alpha = g4_ple_model_proj_.tensor_scale, .b_dtype = g4_ple_model_proj_.dtype}))) return st;
+        if (!(st = cur_dev->op_rmsnorm(ps, **pall_or, *g4_ple_proj_norm_.buf, **pall_or,
+                                       {.rows = seq_q * L, .cols = pd,
+                                        .eps = cfg_.rms_norm_eps * static_cast<float>(H),
+                                        .add_one = false}))) return st;
+        if (!(st = cur_dev->op_add(ps, **pall_or, **ptok_or, **pall_or, {.count = seq_q * total_pd}))) return st;
+        g4_ple_all_buf = *pall_or;
+        g4_ple_dev = cur_dev;
+    }
 
     if (tp_full_active_) {
         return forward_trunk_tp2(std::move(h_buf), seq_q, pos_offset, tokens);
@@ -4201,7 +4328,40 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
                                                        sf0.up_host.size(), 1u, sf0.pinned);
     }
     BufferPtr precomputed_attn_norm;
+    const uint32_t first_shared_kv_layer = (cfg_.num_kv_shared_layers > 0u && cfg_.num_kv_shared_layers < cfg_.num_layers)
+                                               ? (cfg_.num_layers - cfg_.num_kv_shared_layers)
+                                               : cfg_.num_layers;
     for (uint32_t l = 0; l < cfg_.num_layers; ++l) {
+        if (l == first_shared_kv_layer && seq_q > 1u && !dflash2_tap_active_) {
+            if (skip_shared_kv_layers) {
+                break;
+            }
+            if (prune_shared_kv_to_last) {
+                if (!(st = flush_pending_hc())) return st;
+                auto& psc = scratch_for(*cur_dev);
+                const std::size_t one_sbytes = static_cast<std::size_t>(stream_dim) * sizeof(float);
+                const std::size_t last_off = static_cast<std::size_t>(seq_q - 1u) * one_sbytes;
+                BufferPtr& alt_slot = (h_buf.get() == psc.h_a.get()) ? psc.h_b : psc.h_a;
+                auto h1_or = ensure_scratch(*cur_dev, alt_slot, one_sbytes);
+                if (!h1_or) return h1_or.status();
+                if (!(st = transfer_buffer(*cur_dev, *h_buf, last_off, *cur_dev, **h1_or, 0, one_sbytes))) return st;
+                h_buf = *h1_or;
+                if (g4_ple_all_buf && g4_ple_dev) {
+                    const std::size_t one_ple_b = static_cast<std::size_t>(cfg_.num_layers) * cfg_.gemma4_ple_dim * sizeof(float);
+                    const std::size_t ple_last_off = static_cast<std::size_t>(seq_q - 1u) * one_ple_b;
+                    auto& gsc = scratch_for(*g4_ple_dev);
+                    auto p1_or = ensure_scratch(*g4_ple_dev, gsc.g4_ple_tok, one_ple_b);
+                    if (!p1_or) return p1_or.status();
+                    if (!(st = transfer_buffer(*g4_ple_dev, *g4_ple_all_buf, ple_last_off, *g4_ple_dev, **p1_or, 0, one_ple_b))) return st;
+                    g4_ple_all_buf = *p1_or;
+                }
+                pos_offset += (seq_q - 1u);
+                seq_q = 1u;
+                h_bytes = static_cast<std::size_t>(H) * sizeof(float);
+                stream_bytes = one_sbytes;
+                precomputed_attn_norm.reset();
+            }
+        }
         auto& lw = layers_[l];
 
         // ---- Weighted Heterogeneous Tensor Parallelism (Hetero-TP) path ----
@@ -5090,7 +5250,7 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
                     if (!(st = adev.copy_to_device(*q_gate_buf, 0, g_h.data(), g_h.size() * sizeof(float)))) return st;
                 }
             } else {
-                const bool use_npu_qkv = lw.attn_k_eq_v || (lw.prefill_npu_dev && (seq_q >= lw.npu_prefill_thresh) &&
+                const bool use_npu_qkv = !lw.has_own_kv || lw.attn_k_eq_v || (lw.prefill_npu_dev && (seq_q >= lw.npu_prefill_thresh) &&
                                          (lw.wq.npu_buf || lw.wk.npu_buf || lw.wv.npu_buf));
                 bool fused_qkv_done = false;
                 static const bool disable_multi_qkv = []() {
@@ -5115,14 +5275,14 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
                     }
                 }
                 if (!fused_qkv_done) {
-                    // Keep QKV 100% on GPU (~0.9-4.2ms on 780M WMMA; offloading stalls GPU);
-                    // focus concurrent 2-way/3-way N-split on the long single-barrier ffn_gate+up window.
                     if (!(st = run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, *norm_buf, lw.wq, *q_buf, seq_q, Q_dim, H))) return st;
-                    if (!(st = run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, *norm_buf, lw.wk, *k_buf, seq_q, layer_kv_dim, H))) return st;
-                    if (lw.attn_k_eq_v) {
-                        v_buf = k_buf;
-                    } else {
-                        if (!(st = run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, *norm_buf, lw.wv, *v_buf, seq_q, layer_kv_dim, H))) return st;
+                    if (lw.has_own_kv) {
+                        if (!(st = run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, *norm_buf, lw.wk, *k_buf, seq_q, layer_kv_dim, H))) return st;
+                        if (lw.attn_k_eq_v) {
+                            v_buf = k_buf;
+                        } else {
+                            if (!(st = run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, *norm_buf, lw.wv, *v_buf, seq_q, layer_kv_dim, H))) return st;
+                        }
                     }
                 }
             }
@@ -5157,56 +5317,73 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
 
             // Fused Q/K RMSNorm + RoPE/NoPE + direct KV-cache quantize/store in ONE dispatch!
             const float layer_theta = cfg_.layer_theta(l);
+            const bool layer_rope_prop = cfg_.layer_is_rope_proportional(l);
             const bool need_qk_op = (layer_theta > 0.0f) || (lw.q_norm.buf != nullptr) || (lw.k_norm.buf != nullptr) || cfg_.has_v_norm;
-            bool fused_qk_kv = false;
-            if (need_qk_op && kv_cache_.shard_device(l) == &adev) {
-                if (!(st = kv_cache_.ensure_blocks_for(pos_offset + seq_q))) return st;
-                Status fk = adev.op_qk_norm_rope_kv_store(
-                    as, *q_buf, *k_buf, *v_buf,
-                    lw.q_norm.buf.get(), lw.k_norm.buf.get(),
-                    kv_cache_.k_buffer_mut(l), kv_cache_.v_buffer_mut(l),
-                    {.tokens = seq_q, .n_q_heads = cfg_.num_heads,
-                     .n_kv_heads = layer_kvh, .head_dim = layer_hd,
-                     .pos_offset = pos_offset, .theta = layer_theta,
-                     .eps = cfg_.rms_norm_eps, .neox_style = cfg_.rope_neox,
-                     .add_one = cfg_.qk_norm_add_one,
-                     .rope_dim = layer_rdim,
-                     .v_norm = cfg_.has_v_norm},
-                    kv_cache_.kv_dtype());
-                if (fk.is_ok()) fused_qk_kv = true;
-            }
-            if (!fused_qk_kv) {
-                // If k_eq_v or v_norm is active on the unfused path, copy/normalize V BEFORE in-place RoPE mutates k_buf!
-                BufferPtr v_norm_buf = v_buf;
-                if (cfg_.has_v_norm || lw.attn_k_eq_v) {
-                    const std::size_t v_elems = static_cast<std::size_t>(seq_q) * layer_kv_dim;
-                    std::vector<float> vh(v_elems);
-                    if (!(st = adev.copy_from_device(vh.data(), *v_buf, 0, v_elems * sizeof(float)))) return st;
-                    if (cfg_.has_v_norm) {
-                        const uint32_t n_vh = seq_q * layer_kvh;
-                        for (uint32_t hi = 0; hi < n_vh; ++hi) {
-                            float* hp = vh.data() + static_cast<std::size_t>(hi) * layer_hd;
-                            double ss = 0.0;
-                            for (uint32_t d = 0; d < layer_hd; ++d) ss += static_cast<double>(hp[d]) * hp[d];
-                            const float inv = 1.0f / std::sqrt(static_cast<float>(ss / layer_hd) + cfg_.rms_norm_eps);
-                            for (uint32_t d = 0; d < layer_hd; ++d) hp[d] *= inv;
-                        }
-                    }
-                    auto vb_or = ensure_scratch(adev, asc.v, v_elems * sizeof(float));
-                    if (!vb_or) return vb_or.status();
-                    v_norm_buf = *vb_or;
-                    if (!(st = adev.copy_to_device(*v_norm_buf, 0, vh.data(), v_elems * sizeof(float)))) return st;
-                }
+            if (!lw.has_own_kv) {
+                // Shared-KV layer (Gemma 4 E2B/E4B): apply Q-norm + RoPE to Q only, reuse earlier layer's KV cache!
                 if (need_qk_op) {
-                    if (!(st = adev.op_qk_norm_rope(as, *q_buf, *k_buf, lw.q_norm.buf.get(), lw.k_norm.buf.get(),
+                    if (!(st = adev.op_qk_norm_rope(as, *q_buf, *q_buf, lw.q_norm.buf.get(), nullptr,
                                                     {.tokens = seq_q, .n_q_heads = cfg_.num_heads,
-                                                     .n_kv_heads = layer_kvh, .head_dim = layer_hd,
+                                                     .n_kv_heads = 0u, .head_dim = layer_hd,
                                                      .pos_offset = pos_offset, .theta = layer_theta,
                                                      .eps = cfg_.rms_norm_eps, .neox_style = cfg_.rope_neox,
                                                      .add_one = cfg_.qk_norm_add_one,
-                                                     .rope_dim = layer_rdim}))) return st;
+                                                     .rope_dim = layer_rdim,
+                                                     .rope_proportional = layer_rope_prop}))) return st;
                 }
-                if (!(st = kv_cache_.append(l, pos_offset, seq_q, *k_buf, *v_norm_buf))) return st;
+            } else {
+                bool fused_qk_kv = false;
+                if (need_qk_op && kv_cache_.shard_device(l) == &adev) {
+                    if (!(st = kv_cache_.ensure_blocks_for(pos_offset + seq_q))) return st;
+                    Status fk = adev.op_qk_norm_rope_kv_store(
+                        as, *q_buf, *k_buf, *v_buf,
+                        lw.q_norm.buf.get(), lw.k_norm.buf.get(),
+                        kv_cache_.k_buffer_mut(l), kv_cache_.v_buffer_mut(l),
+                        {.tokens = seq_q, .n_q_heads = cfg_.num_heads,
+                         .n_kv_heads = layer_kvh, .head_dim = layer_hd,
+                         .pos_offset = pos_offset, .theta = layer_theta,
+                         .eps = cfg_.rms_norm_eps, .neox_style = cfg_.rope_neox,
+                         .add_one = cfg_.qk_norm_add_one,
+                         .rope_dim = layer_rdim,
+                         .v_norm = cfg_.has_v_norm,
+                         .rope_proportional = layer_rope_prop},
+                        kv_cache_.kv_dtype());
+                    if (fk.is_ok()) fused_qk_kv = true;
+                }
+                if (!fused_qk_kv) {
+                    // If k_eq_v or v_norm is active on the unfused path, copy/normalize V BEFORE in-place RoPE mutates k_buf!
+                    BufferPtr v_norm_buf = v_buf;
+                    if (cfg_.has_v_norm || lw.attn_k_eq_v) {
+                        const std::size_t v_elems = static_cast<std::size_t>(seq_q) * layer_kv_dim;
+                        std::vector<float> vh(v_elems);
+                        if (!(st = adev.copy_from_device(vh.data(), *v_buf, 0, v_elems * sizeof(float)))) return st;
+                        if (cfg_.has_v_norm) {
+                            const uint32_t n_vh = seq_q * layer_kvh;
+                            for (uint32_t hi = 0; hi < n_vh; ++hi) {
+                                float* hp = vh.data() + static_cast<std::size_t>(hi) * layer_hd;
+                                double ss = 0.0;
+                                for (uint32_t d = 0; d < layer_hd; ++d) ss += static_cast<double>(hp[d]) * hp[d];
+                                const float inv = 1.0f / std::sqrt(static_cast<float>(ss / layer_hd) + cfg_.rms_norm_eps);
+                                for (uint32_t d = 0; d < layer_hd; ++d) hp[d] *= inv;
+                            }
+                        }
+                        auto vb_or = ensure_scratch(adev, asc.v, v_elems * sizeof(float));
+                        if (!vb_or) return vb_or.status();
+                        v_norm_buf = *vb_or;
+                        if (!(st = adev.copy_to_device(*v_norm_buf, 0, vh.data(), v_elems * sizeof(float)))) return st;
+                    }
+                    if (need_qk_op) {
+                        if (!(st = adev.op_qk_norm_rope(as, *q_buf, *k_buf, lw.q_norm.buf.get(), lw.k_norm.buf.get(),
+                                                        {.tokens = seq_q, .n_q_heads = cfg_.num_heads,
+                                                         .n_kv_heads = layer_kvh, .head_dim = layer_hd,
+                                                         .pos_offset = pos_offset, .theta = layer_theta,
+                                                         .eps = cfg_.rms_norm_eps, .neox_style = cfg_.rope_neox,
+                                                         .add_one = cfg_.qk_norm_add_one,
+                                                         .rope_dim = layer_rdim,
+                                                         .rope_proportional = layer_rope_prop}))) return st;
+                    }
+                    if (!(st = kv_cache_.append(l, pos_offset, seq_q, *k_buf, *v_norm_buf))) return st;
+                }
             }
             tp_mark(adev, tp_attn_proj_ms);
 
@@ -5600,7 +5777,8 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
             tp_mark(fdev, tp_dense_ms);
 
             const bool can_fuse_next_attn_norm =
-                (lw.layer_scalar == 1.0f) &&
+                (lw.layer_scalar == 1.0f) && !lw.g4_ple_inp_gate.buf &&
+                !(l + 1u == first_shared_kv_layer && seq_q > 1u) &&
                 !cfg_.is_hc() && cvecs_.empty() && (l + 1u < cfg_.num_layers) &&
                 layers_[l + 1u].tp_shards.empty() &&
                 (layers_[l + 1u].attn_dev == &fdev) &&
@@ -6125,7 +6303,8 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
                     moe_out_buf = *pfn_or;
                 }
                 const bool can_fuse_next_attn_norm =
-                    (lw.layer_scalar == 1.0f) &&
+                    (lw.layer_scalar == 1.0f) && !lw.g4_ple_inp_gate.buf &&
+                    !(l + 1u == first_shared_kv_layer && seq_q > 1u) &&
                     cvecs_.empty() && (l + 1u < cfg_.num_layers) &&
                     layers_[l + 1u].tp_shards.empty() &&
                     (layers_[l + 1u].attn_dev == &fdev) &&
@@ -6150,6 +6329,41 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
             }
         }
 
+        if (lw.g4_ple_inp_gate.buf && lw.g4_ple_proj.buf && lw.g4_ple_post_norm.buf && g4_ple_all_buf) {
+            const uint32_t pd = cfg_.gemma4_ple_dim;
+            const uint32_t L = cfg_.num_layers;
+            const std::size_t pd_bytes = static_cast<std::size_t>(seq_q) * pd * sizeof(float);
+            auto& lsc = scratch_for(*cur_dev);
+            Stream& ls = cur_dev->default_stream();
+            auto pg_or  = ensure_scratch(*cur_dev, lsc.gate, pd_bytes);
+            auto pl_or  = ensure_scratch(*cur_dev, lsc.g4_ple_layer, pd_bytes);
+            auto pa_or  = ensure_scratch(*cur_dev, lsc.act, pd_bytes);
+            auto po_or  = ensure_scratch(*cur_dev, lsc.proj_out, h_bytes);
+            auto pn_or  = ensure_scratch(*cur_dev, lsc.post_norm, h_bytes);
+            if (!pg_or || !pl_or || !pa_or || !po_or || !pn_or) return Status::out_of_memory("Gemma 4 per-layer PLE scratch failed");
+            if (!(st = cur_dev->op_gemm(ls, *h_buf, *lw.g4_ple_inp_gate.buf, **pg_or,
+                                        {.M = seq_q, .N = pd, .K = H, .trans_b = true,
+                                         .alpha = lw.g4_ple_inp_gate.tensor_scale, .b_dtype = lw.g4_ple_inp_gate.dtype}))) return st;
+            const std::size_t row_b = static_cast<std::size_t>(pd) * sizeof(float);
+            if (seq_q == 1u) {
+                if (!(st = transfer_buffer(*g4_ple_dev, *g4_ple_all_buf, static_cast<std::size_t>(l) * row_b,
+                                           *cur_dev, **pl_or, 0, row_b))) return st;
+            } else {
+                for (uint32_t t = 0; t < seq_q; ++t) {
+                    const std::size_t src_off = (static_cast<std::size_t>(t) * L + l) * row_b;
+                    if (!(st = transfer_buffer(*g4_ple_dev, *g4_ple_all_buf, src_off,
+                                               *cur_dev, **pl_or, static_cast<std::size_t>(t) * row_b, row_b))) return st;
+                }
+            }
+            if (!(st = cur_dev->op_silu_mul(ls, **pg_or, **pl_or, **pa_or, {.count = seq_q * pd, .gelu = true}))) return st;
+            if (!(st = cur_dev->op_gemm(ls, **pa_or, *lw.g4_ple_proj.buf, **po_or,
+                                        {.M = seq_q, .N = H, .K = pd, .trans_b = true,
+                                         .alpha = lw.g4_ple_proj.tensor_scale, .b_dtype = lw.g4_ple_proj.dtype}))) return st;
+            if (!(st = cur_dev->op_rmsnorm(ls, **po_or, *lw.g4_ple_post_norm.buf, **pn_or,
+                                           {.rows = seq_q, .cols = H, .eps = cfg_.rms_norm_eps, .add_one = false}))) return st;
+            if (!(st = cur_dev->op_add(ls, *h_buf, **pn_or, *h_buf, {.count = seq_q * H}))) return st;
+            precomputed_attn_norm.reset();
+        }
         if (lw.layer_scalar != 1.0f) {
             if (!(st = cur_dev->op_scale_add(cur_dev->default_stream(), *h_buf, *h_buf,
                                              {.count = seq_q * H, .scale = lw.layer_scalar - 1.0f}))) return st;
@@ -6183,7 +6397,7 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
                     tp_ple_ms, tp_hc_ms, tp_gdn_proj_ms, tp_gdn_step_ms, tp_gdn_out_ms,
                     tp_attn_proj_ms, tp_attn_sdpa_ms, tp_moe_rtr_ms, tp_moe_ffn_ms, tp_shexp_ms, tp_dense_ms);
     }
-    kv_cache_.advance(seq_q);
+    kv_cache_.advance(kv_advance_tokens);
     return std::make_pair(cur_dev, std::move(h_buf));
 }
 
@@ -6333,6 +6547,21 @@ StatusOr<std::vector<float>> TransformerModel::forward(std::span<const int32_t> 
                                     cfg_.ple_head_offsets, ple_emb_h.data());
             if (!(st = dev.copy_to_device(**pe_or, 0, ple_emb_h.data(), ple_bytes))) return st;
         }
+        if (cfg_.gemma4_ple_dim > 0u && ple_table_.valid() && g4_ple_model_proj_.buf && g4_ple_proj_norm_.buf) {
+            const uint32_t total_pd = cfg_.num_layers * cfg_.gemma4_ple_dim;
+            const std::size_t ple_bytes = static_cast<std::size_t>(total_pd) * sizeof(float);
+            auto pt_or = ensure_scratch(dev, esc.g4_ple_tok, ple_bytes);
+            if (!pt_or) return pt_or.status();
+            std::vector<float> ptok_h(total_pd, 0.0f);
+            const int32_t tid = tokens[0];
+            if (tid >= 0 && static_cast<uint64_t>(tid) < ple_table_.num_rows) {
+                const auto* tb = static_cast<const uint8_t*>(ple_table_.data);
+                dequantize_row(ple_table_.dtype, tb + static_cast<uint64_t>(tid) * ple_table_.row_bytes, ptok_h.data(), total_pd);
+                const float tok_scale = std::sqrt(static_cast<float>(cfg_.gemma4_ple_dim)) / std::sqrt(2.0f);
+                for (uint32_t i = 0; i < total_pd; ++i) ptok_h[i] *= tok_scale;
+            }
+            if (!(st = dev.copy_to_device(**pt_or, 0, ptok_h.data(), ple_bytes))) return st;
+        }
 
         // 2a. Fast replay path: ONE cudaGraphLaunch executes the entire trunk + LM head!
         if (decode_graph_state_ == DecodeGraphState::Captured && esc.logits) {
@@ -6473,22 +6702,28 @@ StatusOr<std::vector<float>> TransformerModel::forward(std::span<const int32_t> 
         while (off < tokens.size()) {
             const uint32_t chunk = static_cast<uint32_t>(
                 std::min<std::size_t>(step_chunk, tokens.size() - off));
+            const bool is_last_chunk = (off + chunk >= tokens.size());
+            const bool do_skip = (!is_last_chunk && cfg_.num_kv_shared_layers > 0u);
+            const bool do_prune = (is_last_chunk && chunk > 1u && cfg_.num_kv_shared_layers > 0u);
             auto trunk_or = forward_trunk(tokens.subspan(off, chunk),
-                                          pos_offset + static_cast<uint32_t>(off));
+                                          pos_offset + static_cast<uint32_t>(off),
+                                          do_prune, do_skip);
             if (!trunk_or) return trunk_or.status();
             last_dev = trunk_or->first;
             last_h = std::move(trunk_or->second);
-            last_len = chunk;
+            last_len = do_prune ? 1u : chunk;
             off += chunk;
         }
         preseed_hot_vram();
         return run_lm_head_last(last_dev, *last_h, last_len);
     }
 
-    auto trunk_or = forward_trunk(tokens, pos_offset);
+    const bool do_prune_single = (tokens.size() > 1u && cfg_.num_kv_shared_layers > 0u);
+    auto trunk_or = forward_trunk(tokens, pos_offset, do_prune_single, false);
     if (!trunk_or) return trunk_or.status();
     preseed_hot_vram();
-    return run_lm_head_last(trunk_or->first, *trunk_or->second, static_cast<uint32_t>(tokens.size()));
+    return run_lm_head_last(trunk_or->first, *trunk_or->second,
+                            do_prune_single ? 1u : static_cast<uint32_t>(tokens.size()));
 }
 
 StatusOr<int32_t> TransformerModel::forward_decode_greedy_fast(int32_t token, uint32_t pos_offset) {
@@ -6534,6 +6769,18 @@ StatusOr<int32_t> TransformerModel::forward_decode_greedy_fast(int32_t token, ui
                                 cfg_.ple_layer_multipliers, cfg_.ple_head_vocab_sizes,
                                 cfg_.ple_head_offsets, ple_emb_h.data());
         if (!(st = dev.copy_to_device(*esc.ple_emb, 0, ple_emb_h.data(), ple_bytes))) return st;
+    }
+    if (cfg_.gemma4_ple_dim > 0u && ple_table_.valid() && g4_ple_model_proj_.buf && g4_ple_proj_norm_.buf) {
+        const uint32_t total_pd = cfg_.num_layers * cfg_.gemma4_ple_dim;
+        const std::size_t ple_bytes = static_cast<std::size_t>(total_pd) * sizeof(float);
+        std::vector<float> ptok_h(total_pd, 0.0f);
+        if (token >= 0 && static_cast<uint64_t>(token) < ple_table_.num_rows) {
+            const auto* tb = static_cast<const uint8_t*>(ple_table_.data);
+            dequantize_row(ple_table_.dtype, tb + static_cast<uint64_t>(token) * ple_table_.row_bytes, ptok_h.data(), total_pd);
+            const float tok_scale = std::sqrt(static_cast<float>(cfg_.gemma4_ple_dim)) / std::sqrt(2.0f);
+            for (uint32_t i = 0; i < total_pd; ++i) ptok_h[i] *= tok_scale;
+        }
+        if (!(st = dev.copy_to_device(*esc.g4_ple_tok, 0, ptok_h.data(), ple_bytes))) return st;
     }
 
     if (!(st = kv_cache_.ensure_blocks_for(pos_offset + 1u))) return st;

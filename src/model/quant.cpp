@@ -43,18 +43,25 @@ uint16_t f32_to_f16(float f) noexcept {
     const uint32_t bits = std::bit_cast<uint32_t>(f);
     const uint32_t sign = (bits >> 16) & 0x8000u;
     const int32_t exp = static_cast<int32_t>((bits >> 23) & 0xFFu) - 127 + 15;
-    uint32_t frac = bits & 0x007FFFFFu;
+    const uint32_t frac = bits & 0x007FFFFFu;
 
     if (exp <= 0) {
         if (exp < -10) return static_cast<uint16_t>(sign);
-        frac = (frac | 0x00800000u) >> (1 - exp);
-        return static_cast<uint16_t>(sign | ((frac + 0x00001000u) >> 13));
+        const uint32_t shift = static_cast<uint32_t>(14 - exp);
+        const uint32_t mant = frac | 0x00800000u;
+        const uint32_t lsb = (mant >> shift) & 1u;
+        const uint32_t round_bias = (1u << (shift - 1u)) - 1u + lsb;
+        return static_cast<uint16_t>(sign | ((mant + round_bias) >> shift));
     }
     if (exp >= 31) {
-        return static_cast<uint16_t>(sign | 0x7C00u | (frac ? 0x0200u : 0u));
+        if ((bits & 0x7F800000u) == 0x7F800000u && frac != 0u) {
+            return static_cast<uint16_t>(sign | 0x7E00u | (frac >> 13));
+        }
+        return static_cast<uint16_t>(sign | 0x7C00u);
     }
-    return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10) |
-                                 ((frac + 0x00001000u) >> 13));
+    const uint32_t lsb = (frac >> 13) & 1u;
+    const uint32_t rounded = (static_cast<uint32_t>(exp) << 10) + ((frac + 0x00000FFFu + lsb) >> 13);
+    return static_cast<uint16_t>(sign | rounded);
 }
 
 float bf16_to_f32(uint16_t b) noexcept {

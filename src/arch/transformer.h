@@ -294,6 +294,9 @@ private:
         bool attn_has_output_gate = false;
         uint32_t layer_head_dim = 0; // Per-layer head_dim (Gemma 4: 256 sliding / 512 global)
         bool attn_k_eq_v = false;    // Gemma 4 global attention: V shares K projection pre-RoPE
+        bool has_own_kv = true;      // False for Gemma 4 E2B/E4B trailing shared-KV layers
+        // Optional Gemma 4 E2B/E4B Per-Layer Embedding (PLE) layer projections
+        WeightBuf g4_ple_inp_gate, g4_ple_proj, g4_ple_post_norm;
 
         // Optional Qwen4-Exp Hyper-Connections (replace attn_norm / ffn_norm & residual adds)
         HcWeights hc_attn;
@@ -388,10 +391,14 @@ private:
 
     // Runs trunk layers [0..num_layers-1] returning final hidden state buffer on cur_dev.
     StatusOr<std::pair<Device*, BufferPtr>> forward_trunk(std::span<const int32_t> tokens,
-                                                          uint32_t pos_offset);
+                                                          uint32_t pos_offset,
+                                                          bool prune_shared_kv_to_last = false,
+                                                          bool skip_shared_kv_layers = false);
     StatusOr<std::pair<Device*, BufferPtr>> forward_trunk_from_embeddings(
         Device* cur_dev, BufferPtr h_buf, uint32_t seq_q, uint32_t pos_offset,
-        std::span<const int32_t> tokens = {});
+        std::span<const int32_t> tokens = {},
+        bool prune_shared_kv_to_last = false,
+        bool skip_shared_kv_layers = false);
     Status run_lm_head_last_device(Device* cur_dev, Buffer& h_buf, uint32_t seq_q,
                                    Device*& out_ldev, BufferPtr& out_logits_buf);
     StatusOr<std::vector<float>> finalize_logits_from_device(Device& ldev, const Buffer& logits_buf);
@@ -634,6 +641,7 @@ private:
         Device* npu_peer_gpu = nullptr;
         // Hyper-Connection & GDN & MoE & PLE scratch
         BufferPtr hc_n, hc_lo_inj, hc_lo, hc_inj, hc_inj_b, hc_gate, hc_x, ple_emb;
+        BufferPtr g4_ple_tok, g4_ple_all, g4_ple_layer;
         BufferPtr gdn_qkvz, gdn_ba, gdn_out;
         BufferPtr moe_logits, moe_out, shexp_gate, shexp_up, shexp_act, shexp_out, shexp_sg;
         BufferPtr moe_shortcut, moe_latent, moe_latent_out, moe_latent_norm;
@@ -891,6 +899,7 @@ private:
     std::vector<std::pair<Device*, void*>> pinned_ram_regs_;
     bool ram_full_pinned_ = false;
     std::vector<uint8_t> ple_ram_buf_;
+    WeightBuf g4_ple_model_proj_, g4_ple_proj_norm_;
     PleTableView ple_table_{};
     PleState ple_state_{};
     PleTableView host_tok_embd_{};  // Non-empty when token_embd is kept zero-copy on host to save VRAM

@@ -19,11 +19,13 @@ Status PagedKVCache::init(const ModelConfig& cfg, const PlacementPlan& plan, uin
     current_len_ = 0;
     block_table_.clear();
     layers_.clear();
+    kv_source_.resize(cfg.num_layers);
+    for (uint32_t l = 0; l < cfg.num_layers; ++l) kv_source_[l] = cfg.layer_kv_src(l);
 
     layers_.resize(cfg.num_layers);
     for (uint32_t l = 0; l < cfg.num_layers; ++l) {
-        // Hybrid GDN / SSM linear-attention layers maintain fixed-size recurrent state, not token KV pools.
-        if (cfg.is_gdn_layer(l) || cfg.layer_num_kv_heads(l) == 0u) continue;
+        // Hybrid GDN / SSM layers and shared-KV layers (Gemma 4 E2B/E4B) do not own token KV pools.
+        if (cfg.is_gdn_layer(l) || cfg.layer_num_kv_heads(l) == 0u || kv_source_[l] != l) continue;
         const uint32_t layer_hd = cfg.layer_hd(l);
         layers_[l].head_dim = layer_hd;
         const std::size_t head_stride = kv_head_stride_bytes(kv_dtype_, layer_hd);
@@ -108,14 +110,15 @@ Status PagedKVCache::ensure_blocks_for(uint32_t required_tokens) {
 
 Status PagedKVCache::append(uint32_t layer, uint32_t pos_offset, uint32_t seq_q,
                             const Buffer& k_new, const Buffer& v_new, uint32_t shard_idx) {
-    if (layer >= layers_.size() || shard_idx >= layers_[layer].shards.size()) {
+    const uint32_t pl = phys_layer(layer);
+    if (pl >= layers_.size() || shard_idx >= layers_[pl].shards.size()) {
         return Status::invalid_argument("PagedKVCache layer/shard out of bounds");
     }
     Status st = ensure_blocks_for(pos_offset + seq_q);
     if (!st) return st;
 
-    auto& lk = layers_[layer].shards[shard_idx];
-    const uint32_t lhd = (layers_[layer].head_dim > 0u) ? layers_[layer].head_dim : head_dim_;
+    auto& lk = layers_[pl].shards[shard_idx];
+    const uint32_t lhd = (layers_[pl].head_dim > 0u) ? layers_[pl].head_dim : head_dim_;
     const std::size_t head_stride = kv_head_stride_bytes(kv_dtype_, lhd);
     const std::size_t dst_token_bytes = static_cast<std::size_t>(lk.n_kv_heads) * head_stride;
 

@@ -104,7 +104,7 @@ void parse_hf_config_json(const JsonValue& root, ModelConfig& cfg) {
         if (m == "qwen3_moe") cfg.arch = "qwen3moe";
         else if (m == "qwen3") cfg.arch = "qwen3";
         else if (m == "qwen2") cfg.arch = "qwen2";
-        else if (m == "gemma4_text" || m == "gemma4") cfg.arch = "gemma4";
+        else if (m == "gemma4_text" || m == "gemma4" || m == "gemma4_unified" || m == "gemma4_unified_text") cfg.arch = "gemma4";
         else if (m == "gemma3_text" || m == "gemma3") cfg.arch = "gemma3";
         else if (m == "gemma2") cfg.arch = "gemma2";
         else if (m == "gemma") cfg.arch = "gemma";
@@ -178,22 +178,36 @@ void parse_hf_config_json(const JsonValue& root, ModelConfig& cfg) {
     if (const auto* v = find_cfg("enable_moe_block"); v && v->is_bool()) {
         enable_moe_block = v->as_bool();
     }
+    uint32_t num_kv_shared = 0u;
+    read_u32("num_kv_shared_layers", num_kv_shared);
+    uint32_t g4_ple_dim = 0u;
+    read_u32("hidden_size_per_layer_input", g4_ple_dim);
+    bool use_double_wide_mlp = false;
+    if (const auto* v = find_cfg("use_double_wide_mlp"); v && v->is_bool()) {
+        use_double_wide_mlp = v->as_bool();
+    }
     float slide_rope_theta = 0.0f;
     float full_rope_theta = 0.0f;
     float slide_rot_frac = 1.0f;
     float full_rot_frac = 1.0f;
+    bool slide_rope_prop = false;
+    bool full_rope_prop = false;
     if (const auto* rp = find_cfg("rope_parameters"); rp && rp->is_object()) {
         if (const auto* sl = rp->find("sliding_attention"); sl && sl->is_object()) {
             if (const auto* rt = sl->find("rope_theta"); rt && rt->is_number())
                 slide_rope_theta = static_cast<float>(rt->as_double());
             if (const auto* pf = sl->find("partial_rotary_factor"); pf && pf->is_number())
                 slide_rot_frac = static_cast<float>(pf->as_double());
+            if (const auto* rty = sl->find("rope_type"); rty && rty->is_string() && rty->as_string() == "proportional")
+                slide_rope_prop = true;
         }
         if (const auto* fl = rp->find("full_attention"); fl && fl->is_object()) {
             if (const auto* rt = fl->find("rope_theta"); rt && rt->is_number())
                 full_rope_theta = static_cast<float>(rt->as_double());
             if (const auto* pf = fl->find("partial_rotary_factor"); pf && pf->is_number())
                 full_rot_frac = static_cast<float>(pf->as_double());
+            if (const auto* rty = fl->find("rope_type"); rty && rty->is_string() && rty->as_string() == "proportional")
+                full_rope_prop = true;
         }
     }
 
@@ -309,12 +323,41 @@ void parse_hf_config_json(const JsonValue& root, ModelConfig& cfg) {
             cfg.layer_kv_heads.resize(cfg.num_layers);
             cfg.layer_rope_theta.resize(cfg.num_layers);
             cfg.layer_rope_dim.resize(cfg.num_layers);
+            cfg.layer_rope_proportional.resize(cfg.num_layers, 0u);
             for (uint32_t l = 0; l < cfg.num_layers; ++l) {
                 const bool full = cfg.is_full_attn_layer(l);
                 cfg.layer_head_dim[l] = full ? gl_hd : sl_hd;
                 cfg.layer_kv_heads[l] = full ? gl_kv : sl_kv;
                 cfg.layer_rope_theta[l] = full ? gl_th : sl_th;
                 cfg.layer_rope_dim[l] = full ? gl_rdim : sl_rdim;
+                cfg.layer_rope_proportional[l] = (full ? (full_rope_prop || gl_rdim < gl_hd) : slide_rope_prop) ? 1u : 0u;
+            }
+            if (g4_ple_dim > 0u) cfg.gemma4_ple_dim = g4_ple_dim;
+            if (num_kv_shared > 0u && num_kv_shared < cfg.num_layers) {
+                cfg.num_kv_shared_layers = num_kv_shared;
+                const uint32_t n_own = cfg.num_layers - num_kv_shared;
+                cfg.layer_kv_source.resize(cfg.num_layers);
+                for (uint32_t l = 0; l < cfg.num_layers; ++l) {
+                    if (l < n_own) {
+                        cfg.layer_kv_source[l] = l;
+                    } else {
+                        const bool want_full = cfg.is_full_attn_layer(l);
+                        uint32_t src = n_own - 1u;
+                        for (int k = static_cast<int>(n_own) - 1; k >= 0; --k) {
+                            if (cfg.is_full_attn_layer(static_cast<uint32_t>(k)) == want_full) {
+                                src = static_cast<uint32_t>(k);
+                                break;
+                            }
+                        }
+                        cfg.layer_kv_source[l] = src;
+                    }
+                }
+                if (use_double_wide_mlp && cfg.intermediate_size > 0u) {
+                    cfg.layer_ffn_len.resize(cfg.num_layers, cfg.intermediate_size);
+                    for (uint32_t l = n_own; l < cfg.num_layers; ++l) {
+                        cfg.layer_ffn_len[l] = cfg.intermediate_size * 2u;
+                    }
+                }
             }
             if (cfg.rope_theta <= 0.0f) cfg.rope_theta = gl_th;
         }

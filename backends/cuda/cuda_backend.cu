@@ -299,36 +299,44 @@ __global__ void k_softmax(const float* x, float* y, uint32_t rows, uint32_t cols
 
 __global__ void k_rope(const float* x, float* y, uint32_t tokens, uint32_t n_heads,
                        uint32_t head_dim, uint32_t pos_offset, float theta, uint32_t neox,
-                       uint32_t rope_dim) {
+                       uint32_t rope_dim, uint32_t proportional = 0u) {
     const uint32_t rot = (rope_dim > 0u && rope_dim <= head_dim) ? rope_dim : head_dim;
     const uint32_t half = rot >> 1u;
-    const uint32_t total = tokens * n_heads * (head_dim >> 1u);
+    const bool prop = (proportional != 0u) && (rot < head_dim);
+    const uint32_t full_half = head_dim >> 1u;
+    const uint32_t freq_denom = prop ? head_dim : rot;
+    const uint32_t pair_stride = (prop && neox) ? full_half : half;
+    const uint32_t total = tokens * n_heads * full_half;
     const uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= total) return;
 
-    const uint32_t full_half = head_dim >> 1u;
     const uint32_t pair = idx % full_half;
     const uint32_t head_lin = idx / full_half;
     const uint32_t base = head_lin * head_dim;
 
     if (pair >= half) {
-        const uint32_t d0 = rot + (pair - half) * 2u;
-        if (d0 < head_dim) y[base + d0] = x[base + d0];
-        if (d0 + 1u < head_dim) y[base + d0 + 1u] = x[base + d0 + 1u];
+        if (prop && neox) {
+            y[base + pair] = x[base + pair];
+            y[base + pair + full_half] = x[base + pair + full_half];
+        } else {
+            const uint32_t d0 = rot + (pair - half) * 2u;
+            if (d0 < head_dim) y[base + d0] = x[base + d0];
+            if (d0 + 1u < head_dim) y[base + d0 + 1u] = x[base + d0 + 1u];
+        }
         return;
     }
 
     const uint32_t tok = head_lin / n_heads;
     const float pos = static_cast<float>(pos_offset + tok);
-    const float freq = powf(theta, -2.0f * static_cast<float>(pair) / static_cast<float>(rot));
+    const float freq = powf(theta, -2.0f * static_cast<float>(pair) / static_cast<float>(freq_denom));
     float sn, cs;
     sincosf(pos * freq, &sn, &cs);
 
     if (neox) {
         const float x0 = x[base + pair];
-        const float x1 = x[base + pair + half];
+        const float x1 = x[base + pair + pair_stride];
         y[base + pair] = x0 * cs - x1 * sn;
-        y[base + pair + half] = x0 * sn + x1 * cs;
+        y[base + pair + pair_stride] = x0 * sn + x1 * cs;
     } else {
         const float x0 = x[base + 2u * pair];
         const float x1 = x[base + 2u * pair + 1u];
@@ -947,7 +955,7 @@ public:
         info_.clock_mhz = clock_khz > 0 ? static_cast<uint32_t>(clock_khz / 1000) : 0u;
         info_.supported_ops = OpBit::CoreM0 | OpBit::MoeRoute;
         info_.supported_quants = QuantBit::F32 | QuantBit::F16 | QuantBit::BF16 |
-                                 QuantBit::FP8_E4M3 | QuantBit::MXFP4 | QuantBit::NVFP4 | QuantBit::AllGgml;
+                                 QuantBit::FP8_E4M3 | QuantBit::MXFP4 | QuantBit::NVFP4 | QuantBit::NVFP4_SPLIT | QuantBit::AllGgml;
         has_tensor_cores_ = (prop.major > 7) || (prop.major == 7 && prop.minor >= 5);
         has_int8_mma_ = (prop.major >= 8);
         has_fp4_tc_ = (prop.major >= 12);
@@ -1680,7 +1688,8 @@ public:
         k_rope<<<(total + 255u) / 256u, 256u, 0, stream_->handle()>>>(
             static_cast<const float*>(x.native_handle()),
             static_cast<float*>(y.native_handle()),
-            p.tokens, p.n_heads, p.head_dim, p.pos_offset, p.theta, p.neox_style ? 1u : 0u, p.rope_dim);
+            p.tokens, p.n_heads, p.head_dim, p.pos_offset, p.theta, p.neox_style ? 1u : 0u, p.rope_dim,
+            p.rope_proportional ? 1u : 0u);
         return check_launch();
     }
 
@@ -2608,7 +2617,9 @@ public:
         if (p.tokens == 0 || p.head_dim == 0 || (p.n_q_heads + p.n_kv_heads) == 0) return Status::ok();
         cudaSetDevice(dev_id_);
         const uint32_t flags = (p.neox_style ? 1u : 0u) | (p.add_one ? 2u : 0u) |
-                               (q_norm_w ? 4u : 0u) | (k_norm_w ? 8u : 0u);
+                               (q_norm_w ? 4u : 0u) | (k_norm_w ? 8u : 0u) |
+                               (p.weightless_qk_norm ? 16u : 0u) | (p.skip_rope ? 32u : 0u) |
+                               (p.rope_proportional ? 128u : 0u);
         dim3 grd(p.tokens, p.n_q_heads + p.n_kv_heads);
         si::gpu::k_qk_norm_rope<<<grd, 64u, 0, stream_->handle()>>>(
             static_cast<float*>(q.native_handle()),
@@ -2632,7 +2643,9 @@ public:
         }
         cudaSetDevice(dev_id_);
         const uint32_t flags = (p.neox_style ? 1u : 0u) | (p.add_one ? 2u : 0u) |
-                               (q_norm_w ? 4u : 0u) | (k_norm_w ? 8u : 0u);
+                               (q_norm_w ? 4u : 0u) | (k_norm_w ? 8u : 0u) |
+                               (p.weightless_qk_norm ? 16u : 0u) | (p.skip_rope ? 32u : 0u) |
+                               (p.v_norm ? 64u : 0u) | (p.rope_proportional ? 128u : 0u);
         dim3 grd(p.tokens, p.n_q_heads + 2u * p.n_kv_heads);
         si::gpu::k_qk_norm_rope_kv_store<<<grd, 64u, 0, stream_->handle()>>>(
             static_cast<float*>(q.native_handle()),
@@ -2805,7 +2818,7 @@ public:
             const uint32_t gqa = (p.n_kv_heads > 0u) ? (p.n_heads / p.n_kv_heads) : 0u;
             const bool use_gqa_fast = (p.seq_q == 1u || p.causal) &&
                 (gqa >= 1u && gqa <= 16u && (p.n_heads % p.n_kv_heads == 0u)) &&
-                (p.head_dim == 64u || p.head_dim == 128u || p.head_dim == 256u) &&
+                (p.head_dim == 64u || p.head_dim == 128u || p.head_dim == 256u || p.head_dim == 512u) &&
                 (kv_dt == 0u || kv_dt == 1u || kv_dt == 2u || kv_dt == 5u);
 
             if (use_gqa_fast) {
@@ -2837,7 +2850,8 @@ public:
                     else if (kv_dt == 1u) launch_gqa.template operator()<HD_V, 1u>();
                     else                  launch_gqa.template operator()<HD_V, 0u>();
                 };
-                if      (p.head_dim == 256u) dispatch_dt.template operator()<256u>();
+                if      (p.head_dim == 512u) dispatch_dt.template operator()<512u>();
+                else if (p.head_dim == 256u) dispatch_dt.template operator()<256u>();
                 else if (p.head_dim == 128u) dispatch_dt.template operator()<128u>();
                 else                         dispatch_dt.template operator()<64u>();
                 Status st = check_launch();
@@ -2875,6 +2889,38 @@ public:
             }
         }
 
+        if (has_tensor_cores_ && p.seq_q >= 8u && p.head_dim == 512u &&
+            (kv_dt == 0u || kv_dt == 1u || kv_dt == 2u || kv_dt == 5u) &&
+            p.n_kv_heads > 0u && (p.n_heads % p.n_kv_heads == 0u)) {
+            const uint32_t gqa = p.n_heads / p.n_kv_heads;
+            const uint32_t g_pack = (gqa >= 8u && (gqa % 8u == 0u)) ? 8u
+                                  : (gqa >= 4u && (gqa % 4u == 0u)) ? 4u : 1u;
+            const uint32_t q_per_blk = 32u / g_pack;
+            const uint32_t g_grps = (g_pack == 1u) ? gqa : (gqa / g_pack);
+            dim3 grd((p.seq_q + q_per_blk - 1u) / q_per_blk, p.n_kv_heads * g_grps);
+            constexpr std::size_t kDynSmem512 = 2u * 32u * (512u + 8u) * sizeof(half);
+            auto launch_512 = [&]<uint32_t GP>() {
+                static bool s_cfg = false;
+                if (!s_cfg) {
+                    (void)cudaFuncSetAttribute(si::gpu::k_attention_prefill_wmma_gqa<512u, GP>,
+                                               cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                               static_cast<int>(kDynSmem512));
+                    s_cfg = true;
+                }
+                si::gpu::k_attention_prefill_wmma_gqa<512u, GP><<<grd, 256u, kDynSmem512, stream_->handle()>>>(
+                    static_cast<const float*>(q.native_handle()),
+                    static_cast<const uint32_t*>(k.native_handle()),
+                    static_cast<const uint32_t*>(v.native_handle()),
+                    static_cast<float*>(out.native_handle()),
+                    p.seq_q, p.seq_kv, p.n_heads, p.n_kv_heads,
+                    p.pos_offset, scale, p.causal ? 1u : 0u, p.sliding_window, p.logit_softcap, kv_dt);
+            };
+            if      (g_pack == 8u) launch_512.template operator()<8u>();
+            else if (g_pack == 4u) launch_512.template operator()<4u>();
+            else                   launch_512.template operator()<1u>();
+            return check_launch();
+        }
+
         if (has_tensor_cores_ && p.seq_q >= 8u &&
             (kv_dt == 0u || kv_dt == 1u || kv_dt == 2u || kv_dt == 5u) &&
             (p.head_dim == 64u || p.head_dim == 128u || p.head_dim == 256u)) {
@@ -2885,7 +2931,7 @@ public:
                 return v && v[0] == '1';
             }();
             if (has_int8_mma_ && (kv_dt == 2u || (kv_dt == 5u && !disable_nvfp4_fa2_i8)) &&
-                p.seq_q >= 16u && (p.n_heads % p.n_kv_heads == 0u)) {
+                p.seq_q >= 32u && (p.n_heads % p.n_kv_heads == 0u)) {
                 const uint32_t g_pack = (gqa >= 16u && (gqa % 16u == 0u)) ? 16u
                                       : (gqa >= 8u && (gqa % 8u == 0u)) ? 8u
                                       : (gqa >= 4u && (gqa % 4u == 0u)) ? 4u : 1u;
@@ -2971,8 +3017,9 @@ public:
                 const uint32_t g_grps = g8 ? (gqa / 8u) : (gqa / 4u);
                 dim3 grd((p.seq_q + q_per_blk - 1u) / q_per_blk, p.n_kv_heads * g_grps);
                 auto launch_gqa_fa2 = [&]<uint32_t HD_V>() {
+                    constexpr std::size_t kDynSmem = 2u * 32u * (HD_V + 8u) * sizeof(half);
                     if (g8) {
-                        si::gpu::k_attention_prefill_wmma_gqa<HD_V, 8u><<<grd, 256u, 0, stream_->handle()>>>(
+                        si::gpu::k_attention_prefill_wmma_gqa<HD_V, 8u><<<grd, 256u, kDynSmem, stream_->handle()>>>(
                             static_cast<const float*>(q.native_handle()),
                             static_cast<const uint32_t*>(k.native_handle()),
                             static_cast<const uint32_t*>(v.native_handle()),
@@ -2980,7 +3027,7 @@ public:
                             p.seq_q, p.seq_kv, p.n_heads, p.n_kv_heads,
                             p.pos_offset, scale, p.causal ? 1u : 0u, p.sliding_window, p.logit_softcap, kv_dt);
                     } else {
-                        si::gpu::k_attention_prefill_wmma_gqa<HD_V, 4u><<<grd, 256u, 0, stream_->handle()>>>(
+                        si::gpu::k_attention_prefill_wmma_gqa<HD_V, 4u><<<grd, 256u, kDynSmem, stream_->handle()>>>(
                             static_cast<const float*>(q.native_handle()),
                             static_cast<const uint32_t*>(k.native_handle()),
                             static_cast<const uint32_t*>(v.native_handle()),
@@ -4084,16 +4131,16 @@ public:
             const char* e = std::getenv("SI_DISABLE_NVFP4_MOE");
             return e && e[0] == '1';
         }();
-        const uint32_t max_grouped_e_alloc = (p.preselected_topk && p.non_gated) ? 4096u : 512u;
+        const uint32_t max_grouped_e_alloc = p.preselected_topk ? 4096u : 512u;
         const bool skip_f32_act_alloc =
             has_fp4_mma_ && !disable_fp4_moe_alloc && !want_shexp && (p.M >= 64u) && !capturing_graph_ &&
             (p.num_experts <= max_grouped_e_alloc) && ((p.H & 255u) == 0u) && ((p.FF & 63u) == 0u) &&
             (p.non_gated ? (p.up_dtype == DType::MXFP4 && (p.FF & 127u) == 0u)
                          : (p.FF <= 512u && si::gpu::moe_dtype_supports_grouped(p.gate_dtype) &&
-                            p.gate_dtype != DType::MXFP4 &&
+                            p.gate_dtype != DType::MXFP4 && p.gate_dtype != DType::NVFP4 &&
                             si::gpu::moe_dtype_supports_grouped(p.up_dtype) &&
-                            p.up_dtype != DType::MXFP4 &&
-                            si::gpu::moe_dtype_supports_grouped(p.down_dtype)));
+                            p.up_dtype != DType::MXFP4 && p.up_dtype != DType::NVFP4 &&
+                            si::gpu::moe_dtype_supports_grouped(p.down_dtype) && p.down_dtype != DType::NVFP4));
 
         const std::size_t act_bytes = static_cast<std::size_t>(p.M) * p.top_k * p.FF * sizeof(float);
         float* act_ptr = nullptr;
@@ -4147,14 +4194,18 @@ public:
                     router_bias ? static_cast<const float*>(router_bias->native_handle()) : nullptr,
                     tids_mut, tw_mut, p.M, p.num_experts, p.top_k,
                     p.norm_topk_prob ? 1u : 0u, p.router_bias_on_logits ? 1u : 0u, p.weights_scale);
-            } else if (p.M == 1u && p.num_experts <= 256u) {
-                si::gpu::k_moe_topk_softmax_m1_warp<<<1u, 32u, 0, stream_->handle()>>>(
-                    static_cast<const float*>(router_logits.native_handle()),
-                    tids_mut, tw_mut, p.num_experts, p.top_k, p.norm_topk_prob ? 1u : 0u);
             } else {
-                si::gpu::k_moe_topk_softmax<<<p.M, 256u, 0, stream_->handle()>>>(
-                    static_cast<const float*>(router_logits.native_handle()),
-                    tids_mut, tw_mut, p.M, p.num_experts, p.top_k, p.norm_topk_prob ? 1u : 0u);
+                const float* ps_ptr = (p.post_topk_expert_scale && router_bias)
+                                          ? static_cast<const float*>(router_bias->native_handle()) : nullptr;
+                if (p.M == 1u && p.num_experts <= 256u) {
+                    si::gpu::k_moe_topk_softmax_m1_warp<<<1u, 32u, 0, stream_->handle()>>>(
+                        static_cast<const float*>(router_logits.native_handle()),
+                        tids_mut, tw_mut, p.num_experts, p.top_k, p.norm_topk_prob ? 1u : 0u, ps_ptr);
+                } else {
+                    si::gpu::k_moe_topk_softmax<<<p.M, 256u, 0, stream_->handle()>>>(
+                        static_cast<const float*>(router_logits.native_handle()),
+                        tids_mut, tw_mut, p.M, p.num_experts, p.top_k, p.norm_topk_prob ? 1u : 0u, ps_ptr);
+                }
             }
             st = check_launch();
             if (!st) return st;
@@ -4173,16 +4224,19 @@ public:
             const char* e = std::getenv("SI_DISABLE_NVFP4_MOE");
             return e && e[0] == '1';
         }();
-        const uint32_t max_grouped_e = (p.preselected_topk && p.non_gated) ? 4096u : 512u;
+        const uint32_t max_grouped_e = p.preselected_topk ? 4096u : 512u;
+        const bool nvfp4_grouped = !p.non_gated && p.gate_dtype == DType::NVFP4 &&
+                                   p.up_dtype == DType::NVFP4 && p.down_dtype == DType::NVFP4 &&
+                                   ((p.H & 63u) == 0u) && ((p.FF & 63u) == 0u);
         const bool likely_fp4_moe =
             has_fp4_mma_ && !disable_fp4_moe_pre && !want_shexp && (p.M >= 64u) &&
             (p.num_experts <= max_grouped_e) && ((p.H & 255u) == 0u) && ((p.FF & 63u) == 0u) &&
             (p.non_gated ? (p.up_dtype == DType::MXFP4 && (p.FF & 127u) == 0u)
                          : (p.FF <= 512u && si::gpu::moe_dtype_supports_grouped(p.gate_dtype) &&
-                            p.gate_dtype != DType::MXFP4 &&
+                            p.gate_dtype != DType::MXFP4 && p.gate_dtype != DType::NVFP4 &&
                             si::gpu::moe_dtype_supports_grouped(p.up_dtype) &&
-                            p.up_dtype != DType::MXFP4 &&
-                            si::gpu::moe_dtype_supports_grouped(p.down_dtype)));
+                            p.up_dtype != DType::MXFP4 && p.up_dtype != DType::NVFP4 &&
+                            si::gpu::moe_dtype_supports_grouped(p.down_dtype) && p.down_dtype != DType::NVFP4));
 
         RadGgmlQ8_1* x_q8_ptr = nullptr;
         if (!likely_fp4_moe && (uses_q8_1(p.gate_dtype, g_rad) || uses_q8_1(p.up_dtype, u_rad) || want_shexp) && (p.H & 31u) == 0u) {
@@ -4216,7 +4270,7 @@ public:
         const bool can_grouped =
             (p.M >= 8u) && !prefer_small_dedup && (p.num_experts <= max_grouped_e) &&
             ((p.H & 31u) == 0u) && ((p.FF & 31u) == 0u) &&
-            (likely_fp4_moe || x_q8_ptr != nullptr) &&
+            (nvfp4_grouped || likely_fp4_moe || x_q8_ptr != nullptr) &&
             (p.non_gated ? (p.up_dtype == DType::MXFP4)
                          : (si::gpu::moe_dtype_supports_grouped(p.gate_dtype) &&
                             p.gate_dtype != DType::MXFP4 &&
@@ -4259,6 +4313,33 @@ public:
                 const char* e = std::getenv("SI_DISABLE_NVFP4_MOE");
                 return e && e[0] == '1';
             }();
+            if (nvfp4_grouped) {
+                const std::size_t gu_rb = dtype_nbytes(DType::NVFP4, p.H);
+                const std::size_t gu_eb = static_cast<std::size_t>(p.FF) * gu_rb;
+                dim3 grd_gu((p.FF + 3u) / 4u, p.num_experts, 1u);
+                si::gpu::k_moe_grouped_gate_up_act_nvfp4<<<grd_gu, 128u, 0, stream_->handle()>>>(
+                    static_cast<const float*>(x.native_handle()), exp_off_ptr, sp_ptr,
+                    static_cast<const uint8_t*>(gate_exps.native_handle()),
+                    static_cast<const uint8_t*>(up_exps.native_handle()),
+                    act_ptr, p.H, p.FF, p.top_k, gu_rb, gu_eb, p.gelu ? 1u : 0u);
+                st = check_launch();
+                if (!st) return st;
+                if (!p.accumulate_out) {
+                    cudaMemsetAsync(out.native_handle(), 0,
+                                    static_cast<std::size_t>(p.M) * p.H * sizeof(float),
+                                    stream_->handle());
+                }
+                const std::size_t dn_rb = dtype_nbytes(DType::NVFP4, p.FF);
+                const std::size_t dn_eb = static_cast<std::size_t>(p.H) * dn_rb;
+                dim3 grd_dn((p.H + 3u) / 4u, p.num_experts, 1u);
+                si::gpu::k_moe_grouped_down_scatter_nvfp4<<<grd_dn, 128u, 0, stream_->handle()>>>(
+                    act_ptr, exp_off_ptr, sp_ptr, top_w,
+                    static_cast<const uint8_t*>(down_exps.native_handle()),
+                    static_cast<float*>(out.native_handle()),
+                    p.H, p.FF, p.top_k, dn_rb, dn_eb);
+                return check_launch();
+            }
+
             const bool use_fp4_moe = has_fp4_mma_ && !disable_fp4_moe && (p.M >= 64u) &&
                                      ((p.H & 255u) == 0u) && ((p.FF & 63u) == 0u);
 

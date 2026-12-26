@@ -78,10 +78,14 @@ __device__ __forceinline__ uint16_t kv_f32_to_f16(float f) {
         if (exp < -10) return static_cast<uint16_t>(sign);
         mant |= 0x00800000u;
         const uint32_t shift = static_cast<uint32_t>(14 - exp);
-        return static_cast<uint16_t>(sign | ((mant + (1u << (shift - 1u))) >> shift));
+        const uint32_t lsb = (mant >> shift) & 1u;
+        const uint32_t round_bias = (1u << (shift - 1u)) - 1u + lsb;
+        return static_cast<uint16_t>(sign | ((mant + round_bias) >> shift));
     }
     if (exp >= 31) return static_cast<uint16_t>(sign | 0x7BFFu);
-    return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10) | ((mant + 0x1000u) >> 13));
+    const uint32_t lsb = (mant >> 13) & 1u;
+    const uint32_t rounded = (static_cast<uint32_t>(exp) << 10) + ((mant + 0x0FFFu + lsb) >> 13);
+    return static_cast<uint16_t>(sign | (rounded > 0x7BFFu ? 0x7BFFu : rounded));
 #endif
 }
 
@@ -1599,17 +1603,20 @@ __global__ void k_qk_norm_rope(float* __restrict__ Q, float* __restrict__ K,
     }
     const uint32_t rot = (rope_dim > 0u && rope_dim <= head_dim) ? rope_dim : head_dim;
     const uint32_t half_d = rot >> 1u;
+    const bool prop = ((flags & 128u) != 0u) && (rot < head_dim);
+    const uint32_t freq_denom = prop ? head_dim : rot;
+    const uint32_t pair_stride = (prop && neox) ? (head_dim >> 1u) : half_d;
     const uint32_t base_pos = d_pos ? *d_pos : pos_offset;
     const float pos = static_cast<float>(base_pos + tok);
     for (uint32_t i = tid; i < half_d; i += 64u) {
-        const float freq = powf(theta, -2.0f * static_cast<float>(i) / static_cast<float>(rot));
+        const float freq = powf(theta, -2.0f * static_cast<float>(i) / static_cast<float>(freq_denom));
         float sn, cs;
         sincosf(pos * freq, &sn, &cs);
         if (neox) {
             const float x0 = s_head[i];
-            const float x1 = s_head[i + half_d];
-            ptr[i]          = x0 * cs - x1 * sn;
-            ptr[i + half_d] = x0 * sn + x1 * cs;
+            const float x1 = s_head[i + pair_stride];
+            ptr[i]               = x0 * cs - x1 * sn;
+            ptr[i + pair_stride] = x0 * sn + x1 * cs;
         } else {
             const float x0 = s_head[2u * i];
             const float x1 = s_head[2u * i + 1u];
@@ -1617,7 +1624,12 @@ __global__ void k_qk_norm_rope(float* __restrict__ Q, float* __restrict__ K,
             ptr[2u * i + 1u] = x0 * sn + x1 * cs;
         }
     }
-    if (rot < head_dim) {
+    if (prop && neox) {
+        for (uint32_t i = half_d + tid; i < pair_stride; i += 64u) {
+            ptr[i]               = s_head[i];
+            ptr[i + pair_stride] = s_head[i + pair_stride];
+        }
+    } else if (rot < head_dim) {
         for (uint32_t d = rot + tid; d < head_dim; d += 64u) {
             ptr[d] = s_head[d];
         }
@@ -1693,22 +1705,30 @@ k_qk_norm_rope_kv_store(float* __restrict__ Q,
         }
         const uint32_t rot = (rope_dim > 0u && rope_dim <= head_dim) ? rope_dim : head_dim;
         const uint32_t half_d = rot >> 1u;
+        const bool prop = ((flags & 128u) != 0u) && (rot < head_dim);
+        const uint32_t freq_denom = prop ? head_dim : rot;
+        const uint32_t pair_stride = (prop && neox) ? (head_dim >> 1u) : half_d;
         const float pos = static_cast<float>(dst_pos);
         for (uint32_t i = tid; i < half_d; i += 64u) {
-            const float freq = powf(theta, -2.0f * static_cast<float>(i) / static_cast<float>(rot));
+            const float freq = powf(theta, -2.0f * static_cast<float>(i) / static_cast<float>(freq_denom));
             float sn, cs;
             sincosf(pos * freq, &sn, &cs);
             if (neox) {
-                const float x0 = s_head[i], x1 = s_head[i + half_d];
-                ptr[i]          = x0 * cs - x1 * sn;
-                ptr[i + half_d] = x0 * sn + x1 * cs;
+                const float x0 = s_head[i], x1 = s_head[i + pair_stride];
+                ptr[i]               = x0 * cs - x1 * sn;
+                ptr[i + pair_stride] = x0 * sn + x1 * cs;
             } else {
                 const float x0 = s_head[2u * i], x1 = s_head[2u * i + 1u];
                 ptr[2u * i]      = x0 * cs - x1 * sn;
                 ptr[2u * i + 1u] = x0 * sn + x1 * cs;
             }
         }
-        if (rot < head_dim) {
+        if (prop && neox) {
+            for (uint32_t i = half_d + tid; i < pair_stride; i += 64u) {
+                ptr[i]               = s_head[i];
+                ptr[i + pair_stride] = s_head[i + pair_stride];
+            }
+        } else if (rot < head_dim) {
             for (uint32_t d = rot + tid; d < head_dim; d += 64u) ptr[d] = s_head[d];
         }
         return;
@@ -1750,16 +1770,19 @@ k_qk_norm_rope_kv_store(float* __restrict__ Q,
         if (theta > 0.0f && !skip_rope) {
             const uint32_t rot = (rope_dim > 0u && rope_dim <= head_dim) ? rope_dim : head_dim;
             const uint32_t half_d = rot >> 1u;
+            const bool prop = ((flags & 128u) != 0u) && (rot < head_dim);
+            const uint32_t freq_denom = prop ? head_dim : rot;
+            const uint32_t pair_stride = (prop && neox) ? (head_dim >> 1u) : half_d;
             const float pos = static_cast<float>(dst_pos);
             // Apply RoPE in-place in s_head (disjoint pairs, safe after __syncthreads!)
             for (uint32_t i = tid; i < half_d; i += 64u) {
-                const float freq = powf(theta, -2.0f * static_cast<float>(i) / static_cast<float>(rot));
+                const float freq = powf(theta, -2.0f * static_cast<float>(i) / static_cast<float>(freq_denom));
                 float sn, cs;
                 sincosf(pos * freq, &sn, &cs);
                 if (neox) {
-                    const float x0 = s_head[i], x1 = s_head[i + half_d];
-                    s_head[i]          = x0 * cs - x1 * sn;
-                    s_head[i + half_d] = x0 * sn + x1 * cs;
+                    const float x0 = s_head[i], x1 = s_head[i + pair_stride];
+                    s_head[i]               = x0 * cs - x1 * sn;
+                    s_head[i + pair_stride] = x0 * sn + x1 * cs;
                 } else {
                     const float x0 = s_head[2u * i], x1 = s_head[2u * i + 1u];
                     s_head[2u * i]      = x0 * cs - x1 * sn;
@@ -3791,8 +3814,8 @@ k_attention_prefill_wmma_gqa(const float* __restrict__ Q, const uint32_t* __rest
                              float scale, uint32_t causal, uint32_t sliding_window,
                              float logit_softcap, uint32_t kv_dtype) {
 #if defined(__CUDACC__) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    constexpr uint32_t kQPerBlk  = 32u / G_PACK;    // 4 (G_PACK=8) or 8 (G_PACK=4)
-    constexpr uint32_t kGShift   = (G_PACK == 8u) ? 3u : 2u;
+    constexpr uint32_t kQPerBlk  = 32u / G_PACK;    // 4 (G_PACK=8), 8 (G_PACK=4), or 32 (G_PACK=1)
+    constexpr uint32_t kGShift   = (G_PACK == 8u) ? 3u : ((G_PACK == 4u) ? 2u : 0u);
     constexpr uint32_t kGMask    = G_PACK - 1u;
     constexpr uint32_t kLdm      = HD + 8u;
     constexpr uint32_t kQuarterD = HD >> 2u;
@@ -3808,16 +3831,17 @@ k_attention_prefill_wmma_gqa(const float* __restrict__ Q, const uint32_t* __rest
 
     const uint32_t q0      = blockIdx.x * kQPerBlk;
     const uint32_t gqa     = n_heads / n_kv_heads;
-    const uint32_t g_grps  = gqa >> kGShift;
-    const uint32_t kv_h    = blockIdx.y / g_grps;
-    const uint32_t hg      = blockIdx.y % g_grps;
-    const uint32_t h_base  = kv_h * gqa + (hg << kGShift);
+    const uint32_t g_grps  = (G_PACK == 1u) ? gqa : (gqa >> kGShift);
+    const uint32_t kv_h    = (G_PACK == 1u) ? (blockIdx.y / gqa) : (blockIdx.y / g_grps);
+    const uint32_t hg      = (G_PACK == 1u) ? (blockIdx.y % gqa) : (blockIdx.y % g_grps);
+    const uint32_t h_base  = kv_h * gqa + ((G_PACK == 1u) ? hg : (hg << kGShift));
     if (q0 >= seq_q || kv_h >= n_kv_heads) return;
 
     const uint32_t h_words = kv_head_words_dev(kv_dtype, HD);
 
-    __shared__ alignas(16) half  s_Q[32][kLdm];
-    __shared__ alignas(16) half  s_KV[32][kLdm];
+    extern __shared__ __align__(16) uint8_t dyn_smem_gqa[];
+    half (*s_Q)[kLdm]  = reinterpret_cast<half (*)[kLdm]>(dyn_smem_gqa);
+    half (*s_KV)[kLdm] = reinterpret_cast<half (*)[kLdm]>(dyn_smem_gqa + 32u * kLdm * sizeof(half));
     __shared__ alignas(16) float s_S[32][36];
     __shared__ alignas(16) half  s_P[32][40];
     __shared__ float s_m[32];

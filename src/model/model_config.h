@@ -60,6 +60,10 @@ struct ModelConfig {
     std::vector<uint8_t> layer_is_full_attn; // Optional per-layer full-attention mask from layer_types
     std::vector<uint32_t> layer_head_dim;  // Optional per-layer head_dim (Gemma 4: 256 sliding / 512 global)
     std::vector<uint32_t> layer_rope_dim;  // Optional per-layer partial RoPE dim (Gemma 4: 256 sliding / 128 global)
+    std::vector<uint8_t> layer_rope_proportional; // Optional per-layer proportional RoPE flag (Gemma 4 global attn)
+    uint32_t num_kv_shared_layers = 0;     // Trailing layers sharing KV cache with earlier layers (Gemma 4 E2B/E4B)
+    std::vector<uint32_t> layer_kv_source; // Per-layer physical KV cache owner (layer_kv_source[l] == l if own KV)
+    uint32_t gemma4_ple_dim = 0;           // Gemma 4 E2B/E4B hidden_size_per_layer_input (0 when absent)
     bool has_v_norm = false;               // Parameter-free per-head RMSNorm on V (Gemma 4)
     bool attn_k_eq_v = false;              // Global full-attention layers tie V = K pre-RoPE (Gemma 4)
     float attn_scale = 0.0f;               // Explicit attention dot-product scale (0 = 1/sqrt(hd); Gemma 4 = 1.0)
@@ -168,6 +172,15 @@ struct ModelConfig {
     }
     uint32_t layer_rdim(uint32_t l) const noexcept {
         return (l < layer_rope_dim.size()) ? layer_rope_dim[l] : rope_dim;
+    }
+    bool layer_is_rope_proportional(uint32_t l) const noexcept {
+        return l < layer_rope_proportional.size() && layer_rope_proportional[l] != 0u;
+    }
+    uint32_t layer_kv_src(uint32_t l) const noexcept {
+        return (l < layer_kv_source.size()) ? layer_kv_source[l] : l;
+    }
+    bool layer_has_kv(uint32_t l) const noexcept {
+        return layer_kv_source.empty() || l >= layer_kv_source.size() || layer_kv_source[l] == l;
     }
     bool is_full_attn_layer(uint32_t l) const noexcept {
         if (l < layer_is_full_attn.size()) return layer_is_full_attn[l] != 0u;

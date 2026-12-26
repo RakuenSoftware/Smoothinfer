@@ -177,6 +177,7 @@ struct RopeParams {
     float theta = 10000.0f;
     bool neox_style = true;  // true: pair (i, i + rot/2); false: interleaved (2i, 2i+1)
     uint32_t rope_dim = 0;   // 0 = full head_dim; >0 = rotate only first rope_dim dims
+    bool rope_proportional = false;  // Gemma 4 proportional RoPE: denom=head_dim, NeoX pair (i, i+head_dim/2)
 };
 
 // Y[i] = (gelu ? gelu_tanh(Gate[i]) : silu(Gate[i])) * Up[i]
@@ -206,6 +207,7 @@ struct QkNormRopeParams {
     bool weightless_qk_norm = false;  // Apply RMSNorm(eps) to Q & K without learned weights (Muse-Glimmer)
     bool skip_rope = false;           // Skip RoPE after QK-norm (NoPE layers)
     bool v_norm = false;              // Apply parameter-free per-head RMSNorm to V before KV store (Gemma 4)
+    bool rope_proportional = false;   // Gemma 4 proportional RoPE: denom=head_dim, NeoX pair (i, i+head_dim/2)
 };
 
 // Scaled dot-product attention (supports GQA: n_heads % n_kv_heads == 0,

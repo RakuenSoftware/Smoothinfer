@@ -374,6 +374,9 @@ void rope_f32(ThreadPool& pool, SimdLevel /*simd*/,
     if (p.tokens == 0 || p.n_heads == 0 || p.head_dim == 0) return;
     const uint32_t rot = (p.rope_dim > 0 && p.rope_dim <= p.head_dim) ? p.rope_dim : p.head_dim;
     const uint32_t half = rot / 2;
+    const bool prop = p.rope_proportional && (rot < p.head_dim);
+    const uint32_t freq_denom = prop ? p.head_dim : rot;
+    const uint32_t pair_stride = (prop && p.neox_style) ? (p.head_dim / 2) : half;
     const std::size_t total_heads = static_cast<std::size_t>(p.tokens) * p.n_heads;
 
     pool.parallel_for(total_heads, [&](std::size_t h_begin, std::size_t h_end) {
@@ -385,18 +388,24 @@ void rope_f32(ThreadPool& pool, SimdLevel /*simd*/,
 
             if (p.neox_style) {
                 for (uint32_t i = 0; i < half; ++i) {
-                    const float freq = std::pow(p.theta, -2.0f * static_cast<float>(i) / static_cast<float>(rot));
+                    const float freq = std::pow(p.theta, -2.0f * static_cast<float>(i) / static_cast<float>(freq_denom));
                     const float angle = pos * freq;
                     const float c = std::cos(angle);
                     const float s = std::sin(angle);
                     const float x0 = xh[i];
-                    const float x1 = xh[i + half];
+                    const float x1 = xh[i + pair_stride];
                     yh[i] = x0 * c - x1 * s;
-                    yh[i + half] = x0 * s + x1 * c;
+                    yh[i + pair_stride] = x0 * s + x1 * c;
+                }
+                if (prop && yh != xh) {
+                    std::memcpy(yh + half, xh + half, static_cast<std::size_t>(pair_stride - half) * sizeof(float));
+                    std::memcpy(yh + pair_stride + half, xh + pair_stride + half, static_cast<std::size_t>(p.head_dim - pair_stride - half) * sizeof(float));
+                } else if (rot < p.head_dim && yh != xh) {
+                    std::memcpy(yh + rot, xh + rot, static_cast<std::size_t>(p.head_dim - rot) * sizeof(float));
                 }
             } else {
                 for (uint32_t i = 0; i < half; ++i) {
-                    const float freq = std::pow(p.theta, -2.0f * static_cast<float>(i) / static_cast<float>(rot));
+                    const float freq = std::pow(p.theta, -2.0f * static_cast<float>(i) / static_cast<float>(freq_denom));
                     const float angle = pos * freq;
                     const float c = std::cos(angle);
                     const float s = std::sin(angle);
@@ -405,9 +414,9 @@ void rope_f32(ThreadPool& pool, SimdLevel /*simd*/,
                     yh[2 * i] = x0 * c - x1 * s;
                     yh[2 * i + 1] = x0 * s + x1 * c;
                 }
-            }
-            if (rot < p.head_dim && yh != xh) {
-                std::memcpy(yh + rot, xh + rot, static_cast<std::size_t>(p.head_dim - rot) * sizeof(float));
+                if (rot < p.head_dim && yh != xh) {
+                    std::memcpy(yh + rot, xh + rot, static_cast<std::size_t>(p.head_dim - rot) * sizeof(float));
+                }
             }
         }
     });
@@ -978,11 +987,14 @@ void qk_norm_rope_f32(ThreadPool& pool, SimdLevel simd,
     const std::size_t total = static_cast<std::size_t>(p.tokens) * total_heads_per_tok;
     const uint32_t rot = (p.rope_dim > 0 && p.rope_dim <= p.head_dim) ? p.rope_dim : p.head_dim;
     const uint32_t half = rot >> 1;
+    const bool prop = p.rope_proportional && (rot < p.head_dim);
+    const uint32_t freq_denom = prop ? p.head_dim : rot;
+    const uint32_t pair_stride = (prop && p.neox_style) ? (p.head_dim >> 1) : half;
     const float inv_hd = 1.0f / static_cast<float>(p.head_dim);
 
     std::vector<float> inv_freq(half);
     for (uint32_t i = 0; i < half; ++i) {
-        inv_freq[i] = std::pow(p.theta, -2.0f * static_cast<float>(i) / static_cast<float>(rot));
+        inv_freq[i] = std::pow(p.theta, -2.0f * static_cast<float>(i) / static_cast<float>(freq_denom));
     }
 
     pool.parallel_for(total, [&](std::size_t begin, std::size_t end) {
@@ -1026,9 +1038,9 @@ void qk_norm_rope_f32(ThreadPool& pool, SimdLevel simd,
                     const float cs = std::cos(ang);
                     const float sn = std::sin(ang);
                     const float x0 = vec[i];
-                    const float x1 = vec[i + half];
-                    vec[i]        = x0 * cs - x1 * sn;
-                    vec[i + half] = x0 * sn + x1 * cs;
+                    const float x1 = vec[i + pair_stride];
+                    vec[i]               = x0 * cs - x1 * sn;
+                    vec[i + pair_stride] = x0 * sn + x1 * cs;
                 }
             } else {
                 for (uint32_t i = 0; i < half; ++i) {

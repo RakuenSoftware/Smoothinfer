@@ -27,18 +27,7 @@ inline float bf16_bits_to_f32(uint16_t b) noexcept {
 }
 
 inline uint16_t f32_to_f16_bits(float v) noexcept {
-    uint32_t u = 0u;
-    std::memcpy(&u, &v, sizeof(float));
-    const uint32_t sign = (u >> 16u) & 0x8000u;
-    int32_t exp = static_cast<int32_t>((u >> 23u) & 0xFFu) - 127 + 15;
-    uint32_t frac = u & 0x7FFFFFu;
-    if (exp <= 0) {
-        if (exp < -10) return static_cast<uint16_t>(sign);
-        frac = (frac | 0x800000u) >> (1 - exp);
-        return static_cast<uint16_t>(sign | ((frac + 0x1000u) >> 13u));
-    }
-    if (exp >= 31) return static_cast<uint16_t>(sign | 0x7C00u);
-    return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10u) | ((frac + 0x1000u) >> 13u));
+    return si::f32_to_f16(v);
 }
 
 // Local FP8 E4M3 & FP4 E2M1 helpers for uniform-scale ModelOpt NVFP4 packing of BF16 conv projections.

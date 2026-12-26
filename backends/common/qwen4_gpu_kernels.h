@@ -4567,7 +4567,8 @@ __global__ void __launch_bounds__(32)
 k_moe_topk_softmax_m1_warp(const float* __restrict__ Logits,
                            int32_t* __restrict__ TopIds,
                            float* __restrict__ TopWeights,
-                           uint32_t E, uint32_t top_k, uint32_t norm_topk) {
+                           uint32_t E, uint32_t top_k, uint32_t norm_topk,
+                           const float* __restrict__ PostScale = nullptr) {
     const uint32_t lane = threadIdx.x;
     float v[8];
     float lmax = -3.402823466e+38f;
@@ -4630,9 +4631,12 @@ k_moe_topk_softmax_m1_warp(const float* __restrict__ Logits,
             if (static_cast<int32_t>(i * 32u + lane) == bi) p[i] = -2.0f;
         }
     }
-    if (lane == 0u && norm_topk && w_sum > 0.0f) {
-        const float inv_w = 1.0f / w_sum;
-        for (uint32_t k = 0u; k < top_k; ++k) TopWeights[k] *= inv_w;
+    if (lane == 0u) {
+        const float inv_w = (norm_topk && w_sum > 0.0f) ? (1.0f / w_sum) : 1.0f;
+        for (uint32_t k = 0u; k < top_k; ++k) {
+            const float ps = PostScale ? PostScale[TopIds[k]] : 1.0f;
+            TopWeights[k] *= (inv_w * ps);
+        }
     }
 }
 

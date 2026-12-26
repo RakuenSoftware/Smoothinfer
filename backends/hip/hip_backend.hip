@@ -2000,36 +2000,44 @@ __global__ void k_softmax(const float* x, float* y, uint32_t rows, uint32_t cols
 
 __global__ void k_rope(const float* x, float* y, uint32_t tokens, uint32_t n_heads,
                        uint32_t head_dim, uint32_t pos_offset, float theta, uint32_t neox,
-                       uint32_t rope_dim) {
+                       uint32_t rope_dim, uint32_t proportional = 0u) {
     const uint32_t rot = (rope_dim > 0u && rope_dim <= head_dim) ? rope_dim : head_dim;
     const uint32_t half = rot >> 1u;
-    const uint32_t total = tokens * n_heads * (head_dim >> 1u);
+    const bool prop = (proportional != 0u) && (rot < head_dim);
+    const uint32_t full_half = head_dim >> 1u;
+    const uint32_t freq_denom = prop ? head_dim : rot;
+    const uint32_t pair_stride = (prop && neox) ? full_half : half;
+    const uint32_t total = tokens * n_heads * full_half;
     const uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= total) return;
 
-    const uint32_t full_half = head_dim >> 1u;
     const uint32_t pair = idx % full_half;
     const uint32_t head_lin = idx / full_half;
     const uint32_t base = head_lin * head_dim;
 
     if (pair >= half) {
-        const uint32_t d0 = rot + (pair - half) * 2u;
-        if (d0 < head_dim) y[base + d0] = x[base + d0];
-        if (d0 + 1u < head_dim) y[base + d0 + 1u] = x[base + d0 + 1u];
+        if (prop && neox) {
+            y[base + pair] = x[base + pair];
+            y[base + pair + full_half] = x[base + pair + full_half];
+        } else {
+            const uint32_t d0 = rot + (pair - half) * 2u;
+            if (d0 < head_dim) y[base + d0] = x[base + d0];
+            if (d0 + 1u < head_dim) y[base + d0 + 1u] = x[base + d0 + 1u];
+        }
         return;
     }
 
     const uint32_t tok = head_lin / n_heads;
     const float pos = static_cast<float>(pos_offset + tok);
-    const float freq = powf(theta, -2.0f * static_cast<float>(pair) / static_cast<float>(rot));
+    const float freq = powf(theta, -2.0f * static_cast<float>(pair) / static_cast<float>(freq_denom));
     float sn, cs;
     sincosf(pos * freq, &sn, &cs);
 
     if (neox) {
         const float x0 = x[base + pair];
-        const float x1 = x[base + pair + half];
+        const float x1 = x[base + pair + pair_stride];
         y[base + pair] = x0 * cs - x1 * sn;
-        y[base + pair + half] = x0 * sn + x1 * cs;
+        y[base + pair + pair_stride] = x0 * sn + x1 * cs;
     } else {
         const float x0 = x[base + 2u * pair];
         const float x1 = x[base + 2u * pair + 1u];
@@ -3728,7 +3736,7 @@ public:
                            static_cast<const float*>(x.native_handle()),
                            static_cast<float*>(y.native_handle()),
                            p.tokens, p.n_heads, p.head_dim, p.pos_offset, p.theta,
-                           p.neox_style ? 1u : 0u, p.rope_dim);
+                           p.neox_style ? 1u : 0u, p.rope_dim, p.rope_proportional ? 1u : 0u);
         return check_launch();
     }
 
@@ -3903,7 +3911,8 @@ public:
         (void)hipSetDevice(dev_id_);
         const uint32_t flags = (p.neox_style ? 1u : 0u) | (p.add_one ? 2u : 0u) |
                                (q_norm_w ? 4u : 0u) | (k_norm_w ? 8u : 0u) |
-                               (p.weightless_qk_norm ? 16u : 0u) | (p.skip_rope ? 32u : 0u);
+                               (p.weightless_qk_norm ? 16u : 0u) | (p.skip_rope ? 32u : 0u) |
+                               (p.rope_proportional ? 128u : 0u);
         hipLaunchKernelGGL(si::gpu::k_qk_norm_rope,
                            dim3(p.tokens, p.n_q_heads + p.n_kv_heads), dim3(64u),
                            0, stream_->handle(),
@@ -3933,7 +3942,7 @@ public:
         const uint32_t flags = (p.neox_style ? 1u : 0u) | (p.add_one ? 2u : 0u) |
                                (q_norm_w ? 4u : 0u) | (k_norm_w ? 8u : 0u) |
                                (p.weightless_qk_norm ? 16u : 0u) | (p.skip_rope ? 32u : 0u) |
-                               (p.v_norm ? 64u : 0u);
+                               (p.v_norm ? 64u : 0u) | (p.rope_proportional ? 128u : 0u);
         hipLaunchKernelGGL(si::gpu::k_qk_norm_rope_kv_store,
                            dim3(p.tokens, p.n_q_heads + 2u * p.n_kv_heads), dim3(64u),
                            0, stream_->handle(),
