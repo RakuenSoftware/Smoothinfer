@@ -721,6 +721,7 @@ __global__ void k_attention_splitk(const float* __restrict__ Q, const uint32_t* 
 //     Reads each K/V vector ONCE from DRAM and shares it across all GQA query heads (8x-16x less KV traffic!),
 //     uses 100% coalesced vectorized loads, TILE_K=8 shared-memory tiling, and warp-shuffle reductions (0 inner barriers!).
 #if defined(__CUDACC__) || defined(__HIPCC__)
+
 __device__ __forceinline__ float attn_gqa_shfl_xor32(float v, int lane_mask) {
 #if defined(__HIPCC__)
     return __shfl_xor(v, lane_mask, 32);
@@ -728,7 +729,15 @@ __device__ __forceinline__ float attn_gqa_shfl_xor32(float v, int lane_mask) {
     return __shfl_xor_sync(0xFFFFFFFFu, v, lane_mask);
 #endif
 }
-template <uint32_t HD, uint32_t KV_DT>
+
+__device__ __forceinline__ uint32_t attn_gqa_shfl_xor32_u32(uint32_t v, int lane_mask) {
+#if defined(__HIPCC__)
+    return __shfl_xor(v, lane_mask, 32);
+#else
+    return __shfl_xor_sync(0xFFFFFFFFu, v, lane_mask);
+#endif
+}
+template <uint32_t HD, uint32_t KV_DT, bool EMIT_Q8 = false>
 __global__ void __launch_bounds__(256)
 k_attention_splitk_gqa(const float* __restrict__ Q, const uint32_t* __restrict__ K,
                        const uint32_t* __restrict__ V, float* __restrict__ PartialO,
@@ -740,7 +749,8 @@ k_attention_splitk_gqa(const float* __restrict__ Q, const uint32_t* __restrict__
                        float* __restrict__ DirectOut = nullptr,
                        uint32_t* __restrict__ SplitDone = nullptr,
                        const float* __restrict__ OutGate = nullptr,
-                       uint16_t* __restrict__ OutF16 = nullptr) {
+                       uint16_t* __restrict__ OutF16 = nullptr,
+                       RadGgmlQ8_1* __restrict__ OutQ8 = nullptr) {
     constexpr uint32_t kEpl = HD >> 5u;   // 2 (HD=64), 4 (HD=128), 8 (HD=256)
     constexpr uint32_t kTileK = 8u;
     constexpr uint32_t kWordsK = (KV_DT == 0u) ? HD
@@ -1076,6 +1086,7 @@ k_attention_splitk_gqa(const float* __restrict__ Q, const uint32_t* __restrict__
         float* dst = DirectOut + base;
         const float* gp = OutGate ? (OutGate + base) : nullptr;
         uint16_t* dst16 = OutF16 ? (OutF16 + base) : nullptr;
+        float vals[kEpl];
         #pragma unroll
         for (uint32_t e = 0u; e < kEpl; ++e) {
             float v = o_arr[e] * inv_l;
@@ -1084,6 +1095,7 @@ k_attention_splitk_gqa(const float* __restrict__ Q, const uint32_t* __restrict__
                 v *= (1.0f / (1.0f + __expf(-g)));
             }
             dst[e] = v;
+            vals[e] = v;
             if (dst16) {
 #if defined(__HIPCC__)
                 const __fp16 hv = static_cast<__fp16>(v);
@@ -1093,6 +1105,114 @@ k_attention_splitk_gqa(const float* __restrict__ Q, const uint32_t* __restrict__
                 dst16[e] = *reinterpret_cast<const uint16_t*>(&hv);
 #endif
             }
+        }
+        if constexpr (EMIT_Q8) {
+        if (OutQ8) {
+            const std::size_t blk_base = (q_off + static_cast<std::size_t>(h) * HD) >> 5u;
+            if constexpr (kEpl == 8u) {
+                const uint32_t sl = lane & 3u;
+                const uint32_t b_idx = lane >> 2u;
+                float am = 0.0f;
+                #pragma unroll
+                for (uint32_t e = 0u; e < 8u; ++e) am = fmaxf(am, fabsf(vals[e]));
+                am = fmaxf(am, attn_gqa_shfl_xor32(am, 2));
+                am = fmaxf(am, attn_gqa_shfl_xor32(am, 1));
+                const float d_sc = am * (1.0f / 127.0f);
+                const float inv_d = (am > 0.0f) ? (127.0f / am) : 0.0f;
+                int qv_arr[8];
+                float qsum = 0.0f;
+                #pragma unroll
+                for (uint32_t e = 0u; e < 8u; ++e) {
+                    int qv = (am > 0.0f) ? static_cast<int>(rintf(vals[e] * inv_d)) : 0;
+                    if (qv > 127) qv = 127;
+                    if (qv < -127) qv = -127;
+                    qv_arr[e] = qv;
+                    qsum += static_cast<float>(qv);
+                }
+                RadGgmlQ8_1* dst_blk = OutQ8 + blk_base + b_idx;
+                const uint32_t p0 = (static_cast<uint32_t>(qv_arr[0]) & 0xFFu)
+                                  | ((static_cast<uint32_t>(qv_arr[1]) & 0xFFu) << 8u)
+                                  | ((static_cast<uint32_t>(qv_arr[2]) & 0xFFu) << 16u)
+                                  | ((static_cast<uint32_t>(qv_arr[3]) & 0xFFu) << 24u);
+                const uint32_t p1 = (static_cast<uint32_t>(qv_arr[4]) & 0xFFu)
+                                  | ((static_cast<uint32_t>(qv_arr[5]) & 0xFFu) << 8u)
+                                  | ((static_cast<uint32_t>(qv_arr[6]) & 0xFFu) << 16u)
+                                  | ((static_cast<uint32_t>(qv_arr[7]) & 0xFFu) << 24u);
+                dst_blk->q[sl * 2u + 0u] = static_cast<int32_t>(p0);
+                dst_blk->q[sl * 2u + 1u] = static_cast<int32_t>(p1);
+                qsum += attn_gqa_shfl_xor32(qsum, 1);
+                const float qsum_hi = attn_gqa_shfl_xor32(qsum, 2);
+                if (sl == 0u) {
+                    dst_blk->d  = d_sc;
+                    dst_blk->s0 = d_sc * qsum;
+                    dst_blk->s1 = d_sc * qsum_hi;
+                }
+            } else if constexpr (kEpl == 4u) {
+                const uint32_t sl = lane & 7u;
+                const uint32_t b_idx = lane >> 3u;
+                float am = fmaxf(fmaxf(fabsf(vals[0]), fabsf(vals[1])), fmaxf(fabsf(vals[2]), fabsf(vals[3])));
+                am = fmaxf(am, attn_gqa_shfl_xor32(am, 4));
+                am = fmaxf(am, attn_gqa_shfl_xor32(am, 2));
+                am = fmaxf(am, attn_gqa_shfl_xor32(am, 1));
+                const float d_sc = am * (1.0f / 127.0f);
+                const float inv_d = (am > 0.0f) ? (127.0f / am) : 0.0f;
+                int qv_arr[4];
+                float qsum = 0.0f;
+                #pragma unroll
+                for (uint32_t e = 0u; e < 4u; ++e) {
+                    int qv = (am > 0.0f) ? static_cast<int>(rintf(vals[e] * inv_d)) : 0;
+                    if (qv > 127) qv = 127;
+                    if (qv < -127) qv = -127;
+                    qv_arr[e] = qv;
+                    qsum += static_cast<float>(qv);
+                }
+                RadGgmlQ8_1* dst_blk = OutQ8 + blk_base + b_idx;
+                const uint32_t p0 = (static_cast<uint32_t>(qv_arr[0]) & 0xFFu)
+                                  | ((static_cast<uint32_t>(qv_arr[1]) & 0xFFu) << 8u)
+                                  | ((static_cast<uint32_t>(qv_arr[2]) & 0xFFu) << 16u)
+                                  | ((static_cast<uint32_t>(qv_arr[3]) & 0xFFu) << 24u);
+                dst_blk->q[sl] = static_cast<int32_t>(p0);
+                qsum += attn_gqa_shfl_xor32(qsum, 2);
+                qsum += attn_gqa_shfl_xor32(qsum, 1);
+                const float qsum_hi = attn_gqa_shfl_xor32(qsum, 4);
+                if (sl == 0u) {
+                    dst_blk->d  = d_sc;
+                    dst_blk->s0 = d_sc * qsum;
+                    dst_blk->s1 = d_sc * qsum_hi;
+                }
+            } else if constexpr (kEpl == 2u) {
+                const uint32_t sl = lane & 15u;
+                const uint32_t b_idx = lane >> 4u;
+                float am = fmaxf(fabsf(vals[0]), fabsf(vals[1]));
+                am = fmaxf(am, attn_gqa_shfl_xor32(am, 8));
+                am = fmaxf(am, attn_gqa_shfl_xor32(am, 4));
+                am = fmaxf(am, attn_gqa_shfl_xor32(am, 2));
+                am = fmaxf(am, attn_gqa_shfl_xor32(am, 1));
+                const float d_sc = am * (1.0f / 127.0f);
+                const float inv_d = (am > 0.0f) ? (127.0f / am) : 0.0f;
+                int qv0 = (am > 0.0f) ? static_cast<int>(rintf(vals[0] * inv_d)) : 0;
+                int qv1 = (am > 0.0f) ? static_cast<int>(rintf(vals[1] * inv_d)) : 0;
+                if (qv0 > 127) qv0 = 127; else if (qv0 < -127) qv0 = -127;
+                if (qv1 > 127) qv1 = 127; else if (qv1 < -127) qv1 = -127;
+                const uint32_t p16 = (static_cast<uint32_t>(qv0) & 0xFFu)
+                                   | ((static_cast<uint32_t>(qv1) & 0xFFu) << 8u);
+                const uint32_t p16_hi = attn_gqa_shfl_xor32_u32(p16, 1);
+                RadGgmlQ8_1* dst_blk = OutQ8 + blk_base + b_idx;
+                if ((sl & 1u) == 0u) {
+                    dst_blk->q[sl >> 1u] = static_cast<int32_t>(p16 | (p16_hi << 16u));
+                }
+                float qsum = static_cast<float>(qv0 + qv1);
+                qsum += attn_gqa_shfl_xor32(qsum, 4);
+                qsum += attn_gqa_shfl_xor32(qsum, 2);
+                qsum += attn_gqa_shfl_xor32(qsum, 1);
+                const float qsum_hi = attn_gqa_shfl_xor32(qsum, 8);
+                if (sl == 0u) {
+                    dst_blk->d  = d_sc;
+                    dst_blk->s0 = d_sc * qsum;
+                    dst_blk->s1 = d_sc * qsum_hi;
+                }
+            }
+        }
         }
     };
 

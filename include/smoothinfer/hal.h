@@ -225,6 +225,7 @@ struct AttentionParams {
     KVDType kv_dtype = KVDType::F32;
     const Buffer* out_gate = nullptr;  // Optional post-attention sigmoid gate [seq_q, n_heads * head_dim]
     bool emit_f16_preq = false;        // Optional inline FP16x2 prequant into backend scratch for next GEMV
+    bool emit_q8_preq  = false;        // Optional inline Q8_1 prequant into backend scratch for next Q8_0 GEMV
 };
 
 // On-device KV quantize/rotate/store: writes F32 k_src/v_src [seq_q, n_kv_heads, head_dim]
@@ -480,6 +481,28 @@ public:
         (void)mix0; (void)mix1; (void)w0; (void)w1;
         (void)tokens; (void)hidden_dim; (void)hc_count;
         return Status::unimplemented(info().id + ": op_allreduce_static_hc_write_peer_pair not implemented");
+    }
+    // Fused 2-GPU P2P BF16 AllReduce + Static HC=3 Write + Next HC=3 Read + RMSNorm + Q8_1 (+ optional secondary shortcut read).
+    virtual Status op_allreduce_static_hc_write_read_peer_pair(
+        Device& peer,
+        Buffer& y0, Buffer& y1,
+        Buffer& h0, Buffer& h1,
+        const Buffer& mix0, const Buffer& mix1,
+        const Buffer& ww0, const Buffer& ww1,
+        const Buffer& wr0, const Buffer& wr1,
+        const Buffer& wn0, const Buffer& wn1,
+        Buffer& xout0, Buffer& xout1,
+        const Buffer* swr0, const Buffer* swr1,
+        const Buffer* swn0, const Buffer* swn1,
+        Buffer* sxout0, Buffer* sxout1,
+        uint32_t tokens, uint32_t hidden_dim, uint32_t hc_count, float eps, bool emit_q8) {
+        (void)peer; (void)y0; (void)y1; (void)h0; (void)h1;
+        (void)mix0; (void)mix1; (void)ww0; (void)ww1;
+        (void)wr0; (void)wr1; (void)wn0; (void)wn1;
+        (void)xout0; (void)xout1; (void)swr0; (void)swr1;
+        (void)swn0; (void)swn1; (void)sxout0; (void)sxout1;
+        (void)tokens; (void)hidden_dim; (void)hc_count; (void)eps; (void)emit_q8;
+        return Status::unimplemented(info().id + ": op_allreduce_static_hc_write_read_peer_pair not implemented");
     }
     // Fused 2-GPU P2P BF16 AllReduce + PostNorm + Residual Add + Next PreNorm (+ optional FP16x2 prequant).
     virtual Status op_allreduce_postnorm_add_prenorm_peer_pair(

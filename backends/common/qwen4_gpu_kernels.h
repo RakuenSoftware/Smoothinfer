@@ -7013,6 +7013,146 @@ k_moe_grouped_gate_up_h2048_msmall(const RadGgmlQ8_1* __restrict__ XQ8,
     }
 }
 
+// Wave H4: Grouped Gate+Up+Act with Fused Direct RadGgmlQ8_1 Output (M <= 8, H == 2048, (FF & 31) == 0).
+// 256 threads = 8 warps x 4 rows/warp = 32 rows/CTA = 1 exact RadGgmlQ8_1 block!
+// Reuses XQ8 4x per warp (8x in registers for cnt == 1), stages 1 KB s_act[8][32] in LDS,
+// quantizes directly to ActQ8 -> eliminates 40 k_quantize_q8_1 launches/step + F32 Act DRAM traffic!
+template <int TG, int TU>
+__global__ void __launch_bounds__(1024)
+k_moe_grouped_gate_up_h2048_msmall_q8out(const RadGgmlQ8_1* __restrict__ XQ8,
+                                         const uint32_t* __restrict__ ExpOff,
+                                         const int32_t* __restrict__ SortedPair,
+                                         const uint8_t* __restrict__ GateExps,
+                                         const uint8_t* __restrict__ UpExps,
+                                         RadGgmlQ8_1* __restrict__ ActQ8,
+                                         uint32_t FF, uint32_t top_k,
+                                         std::size_t g_rb, std::size_t g_eb,
+                                         std::size_t u_rb, std::size_t u_eb, uint32_t gelu,
+                                         const int32_t* __restrict__ ActiveExps = nullptr) {
+    const uint32_t warp   = threadIdx.x >> 5u;
+    const uint32_t lane   = threadIdx.x & 31u;
+    const uint32_t blk_n  = blockIdx.x;
+    const uint32_t n_base = blk_n << 5u;
+    const int32_t raw_eid = ActiveExps ? ActiveExps[blockIdx.y] : static_cast<int32_t>(blockIdx.y);
+    if (n_base >= FF || raw_eid < 0) return;
+    const uint32_t eid   = static_cast<uint32_t>(raw_eid);
+    const uint32_t p_beg = ExpOff[eid];
+    const uint32_t p_end = ExpOff[eid + 1u];
+    if (p_beg == p_end) return;
+
+    __shared__ float s_act[8][32];
+    const uint32_t cnt = (p_end - p_beg < 8u) ? (p_end - p_beg) : 8u;
+    const uint32_t n = n_base + warp;
+    const uint8_t* g_row = GateExps + static_cast<std::size_t>(eid) * g_eb + static_cast<std::size_t>(n) * g_rb;
+    const uint8_t* u_row = UpExps   + static_cast<std::size_t>(eid) * u_eb + static_cast<std::size_t>(n) * u_rb;
+
+    uint32_t pt[8];
+    if (cnt == 1u) {
+        const uint32_t pr = static_cast<uint32_t>(SortedPair[p_beg]);
+        pt[0] = pr;
+        const RadGgmlQ8_1* xm = XQ8 + static_cast<std::size_t>(pr / top_k) * 64u;
+        const RadGgmlQ8_1 x0 = xm[lane];
+        const RadGgmlQ8_1 x1 = xm[lane + 32u];
+        float gv, uv;
+        {
+            RadGgmlW32Q8 w0{}, w1{};
+            rad_ggml_unpack_w32_q8<TG>(g_row, static_cast<int>(lane), &w0);
+            rad_ggml_unpack_w32_q8<TG>(g_row, static_cast<int>(lane + 32u), &w1);
+            gv = subwarp32_sum(moe_w32_dot_q8_1_fast<TG>(w0, x0) + moe_w32_dot_q8_1_fast<TG>(w1, x1));
+        }
+        {
+            RadGgmlW32Q8 w0{}, w1{};
+            rad_ggml_unpack_w32_q8<TU>(u_row, static_cast<int>(lane), &w0);
+            rad_ggml_unpack_w32_q8<TU>(u_row, static_cast<int>(lane + 32u), &w1);
+            uv = subwarp32_sum(moe_w32_dot_q8_1_fast<TU>(w0, x0) + moe_w32_dot_q8_1_fast<TU>(w1, x1));
+        }
+        if (lane == 0u) {
+            float act_v;
+            if (gelu) {
+                constexpr float kSqrt2OverPi = 0.7978845608028654f;
+                act_v = 0.5f * gv * (1.0f + tanhf(kSqrt2OverPi * (gv + 0.044715f * gv * gv * gv))) * uv;
+            } else {
+                act_v = (gv * __frcp_rn(1.0f + __expf(-gv))) * uv;
+            }
+            s_act[0][warp] = act_v;
+        }
+    } else {
+        for (uint32_t t = 0u; t < cnt; ++t) {
+            const uint32_t pr = static_cast<uint32_t>(SortedPair[p_beg + t]);
+            pt[t] = ((pr / top_k) << 16u) | (pr & 0xFFFFu);
+        }
+        float gv_arr[8];
+        {
+            RadGgmlW32Q8 gw0{}, gw1{};
+            rad_ggml_unpack_w32_q8<TG>(g_row, static_cast<int>(lane), &gw0);
+            rad_ggml_unpack_w32_q8<TG>(g_row, static_cast<int>(lane + 32u), &gw1);
+            for (uint32_t t = 0u; t < cnt; ++t) {
+                const RadGgmlQ8_1* xm = XQ8 + static_cast<std::size_t>(pt[t] >> 16u) * 64u;
+                gv_arr[t] = subwarp32_sum(
+                    moe_w32_dot_q8_1_fast<TG>(gw0, xm[lane]) +
+                    moe_w32_dot_q8_1_fast<TG>(gw1, xm[lane + 32u]));
+            }
+        }
+        {
+            RadGgmlW32Q8 uw0{}, uw1{};
+            rad_ggml_unpack_w32_q8<TU>(u_row, static_cast<int>(lane), &uw0);
+            rad_ggml_unpack_w32_q8<TU>(u_row, static_cast<int>(lane + 32u), &uw1);
+            for (uint32_t t = 0u; t < cnt; ++t) {
+                const RadGgmlQ8_1* xm = XQ8 + static_cast<std::size_t>(pt[t] >> 16u) * 64u;
+                const float uv = subwarp32_sum(
+                    moe_w32_dot_q8_1_fast<TU>(uw0, xm[lane]) +
+                    moe_w32_dot_q8_1_fast<TU>(uw1, xm[lane + 32u]));
+                if (lane == 0u) {
+                    const float gv = gv_arr[t];
+                    float act_v;
+                    if (gelu) {
+                        constexpr float kSqrt2OverPi = 0.7978845608028654f;
+                        act_v = 0.5f * gv * (1.0f + tanhf(kSqrt2OverPi * (gv + 0.044715f * gv * gv * gv))) * uv;
+                    } else {
+                        act_v = (gv * __frcp_rn(1.0f + __expf(-gv))) * uv;
+                    }
+                    s_act[t][warp] = act_v;
+                }
+            }
+        }
+    }
+    __syncthreads();
+
+    if (warp < cnt) {
+        const uint32_t pr = pt[warp] & 0xFFFFu;
+        const float v = s_act[warp][lane];
+        float am = fabsf(v);
+        #pragma unroll
+        for (int sh = 16; sh > 0; sh >>= 1) am = fmaxf(am, subwarp32_xor(am, sh));
+        const float d   = am * (1.0f / 127.0f);
+        const float inv = (am > 0.0f) ? (127.0f / am) : 0.0f;
+        int qv = (am > 0.0f) ? static_cast<int>(rintf(v * inv)) : 0;
+        if (qv > 127) qv = 127;
+        if (qv < -127) qv = -127;
+
+        float qf = static_cast<float>(qv);
+        qf += subwarp32_xor(qf, 8);
+        qf += subwarp32_xor(qf, 4);
+        qf += subwarp32_xor(qf, 2);
+        qf += subwarp32_xor(qf, 1);
+
+        const uint32_t qu = static_cast<uint32_t>(qv & 0xFF);
+        const uint32_t b1 = subwarp32_down(qu, 1);
+        const uint32_t b2 = subwarp32_down(qu, 2);
+        const uint32_t b3 = subwarp32_down(qu, 3);
+        RadGgmlQ8_1& dst = ActQ8[static_cast<std::size_t>(pr) * (FF >> 5u) + blk_n];
+        if ((lane & 3u) == 0u) {
+            dst.q[lane >> 2u] = static_cast<int32_t>(qu | (b1 << 8u) | (b2 << 16u) | (b3 << 24u));
+        }
+        if (lane == 0u) {
+            dst.d  = d;
+            dst.s0 = d * qf;
+        } else if (lane == 16u) {
+            dst.s1 = d * qf;
+        }
+    }
+}
+
 // Fused mixed-quant grouped gate+up+activation prefill (e.g. Qwen4 gate=IQ3_XXS, up=IQ4_XS, H=2048):
 // Unpacks gate + up weights ONCE per expert outside the token loop (1.00x GDDR7 weight reads even for
 // hot experts!), shares s_x[8][64] (18 KB) in 1-cycle smem across 8 output rows & BOTH gate+up in a

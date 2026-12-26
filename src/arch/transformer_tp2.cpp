@@ -2673,6 +2673,7 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_tp2(
 
     const uint32_t seq_kv = pos_offset + seq_q;
     bool attn_prenorm_ready = false;
+    bool shortcut_prenorm_ready = false;
 
     for (uint32_t l = 0; l < cfg_.num_layers; ++l) {
         LayerWeights* lws[2] = {&layers_[l], &tp_peer_layers_[l]};
@@ -2753,9 +2754,13 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_tp2(
                     auto sb = ensure_scratch(*devs[r], scs[r]->moe_shortcut, h_bytes);
                     if (!sb) return sb.status();
                     shortcut_b[r] = *sb;
-                    if (!(st = run_static_hc_read(*devs[r], *hs[r], *lws[r]->shc_moe_read.buf, *lws[r]->ffn_pre_exp_norm.buf, *shortcut_b[r], seq_q))) return st;
+                    if (!shortcut_prenorm_ready) {
+                        if (!(st = run_static_hc_read(*devs[r], *hs[r], *lws[r]->shc_moe_read.buf, *lws[r]->ffn_pre_exp_norm.buf, *shortcut_b[r], seq_q))) return st;
+                    }
                 }
-                if (!(st = run_static_hc_read(*devs[r], *hs[r], *lws[r]->shc_attn.read.buf, *lws[r]->attn_norm.buf, *norm_b[r], seq_q))) return st;
+                if (!attn_prenorm_ready) {
+                    if (!(st = run_static_hc_read(*devs[r], *hs[r], *lws[r]->shc_attn.read.buf, *lws[r]->attn_norm.buf, *norm_b[r], seq_q))) return st;
+                }
             } else if (cfg_.is_hc()) {
                 auto inj = ensure_scratch(*devs[r], scs[r]->hc_inj, static_cast<std::size_t>(seq_q) * HC * sizeof(float));
                 if (!inj) return inj.status();
@@ -2770,6 +2775,7 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_tp2(
             }
         }
         attn_prenorm_ready = false;
+        shortcut_prenorm_ready = false;
         tp_mark(tp_hc_ms);
 
         // ---- 2c. Head-Split GDN/GDP OR Attention on BOTH GPUs concurrently ----
@@ -2792,11 +2798,27 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_tp2(
 
                 BufferPtr z_sep, ba_b, a_sep;
                 bool gdn_multi_done = false;
-                if (seq_q <= 6u && has_qkvz && lw.gdn_in_qkvz.dtype == DType::Q8_0) {
+                const bool qkv_is_q8 = has_qkvz ? (lw.gdn_in_qkvz.dtype == DType::Q8_0)
+                                                : (lw.gdn_in_qkv.buf != nullptr && lw.gdn_in_qkv.dtype == DType::Q8_0);
+                if (seq_q <= 6u && qkv_is_q8) {
                     Device::GemmMultiOut mouts[4];
                     uint32_t mcnt = 0u;
-                    mouts[mcnt++] = {lw.gdn_in_qkvz.buf.get(), qkvz_or->get(), qkvz_cols, 0u, qkvz_cols, DType::Q8_0, 1.0f, 0.0f};
+                    if (has_qkvz) {
+                        mouts[mcnt++] = {lw.gdn_in_qkvz.buf.get(), qkvz_or->get(), qkvz_cols, 0u, qkvz_cols, DType::Q8_0, 1.0f, 0.0f};
+                    } else {
+                        mouts[mcnt++] = {lw.gdn_in_qkv.buf.get(), qkvz_or->get(), conv_d, 0u, conv_d, DType::Q8_0, 1.0f, 0.0f};
+                    }
                     bool all_q8 = true;
+                    if (!has_qkvz && lw.gdn_in_z.buf) {
+                        if (lw.gdn_in_z.dtype == DType::Q8_0) {
+                            auto zb = ensure_scratch(*devs[r], scs[r]->q_gate, static_cast<std::size_t>(seq_q) * v_dim * sizeof(float));
+                            if (!zb) return zb.status();
+                            z_sep = *zb;
+                            mouts[mcnt++] = {lw.gdn_in_z.buf.get(), z_sep.get(), v_dim, 0u, v_dim, DType::Q8_0, 1.0f, 0.0f};
+                        } else {
+                            all_q8 = false;
+                        }
+                    }
                     if (has_ba) {
                         if (lw.gdn_in_ba.dtype == DType::Q8_0) {
                             auto bab = ensure_scratch(*devs[r], scs[r]->gdn_ba, static_cast<std::size_t>(seq_q) * ba_cols * sizeof(float));
@@ -3052,6 +3074,7 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_tp2(
                 auto ao = ensure_scratch(*devs[r], scs[r]->attn_out, static_cast<std::size_t>(seq_q) * sq_dim * sizeof(float));
                 if (!ao) return ao.status();
                 const bool wo_f16_preq = (lw.wo.dtype == DType::NVFP4_SPLIT || lw.wo.dtype == DType::MXFP8) && seq_q <= 6u;
+                const bool wo_q8_preq  = (lw.wo.dtype == DType::Q8_0 || lw.wo.dtype == DType::Q6_K || lw.wo.dtype == DType::Q4_K) && seq_q <= 6u;
                 const Buffer* gate_buf = (lw.attn_has_output_gate || lw.attn_gate.buf) ? scs[r]->q_gate.get() : nullptr;
                 if (!(st = devs[r]->op_attention(*streams[r], *scs[r]->q,
                                                  kv_cache_.k_buffer(l, static_cast<uint32_t>(r)),
@@ -3064,9 +3087,10 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_tp2(
                                                   .logit_softcap = cfg_.attn_logit_softcapping,
                                                   .kv_dtype = kv_cache_.kv_dtype(),
                                                   .out_gate = gate_buf,
-                                                  .emit_f16_preq = wo_f16_preq}))) return st;
+                                                  .emit_f16_preq = wo_f16_preq,
+                                                  .emit_q8_preq = wo_q8_preq}))) return st;
                 if (!(st = devs[r]->op_gemm(*streams[r], **ao, *lw.wo.buf, *proj_out[r],
-                                            {.M = seq_q, .N = H, .K = sq_dim, .trans_b = true, .alpha = lw.wo.tensor_scale, .b_dtype = lw.wo.dtype, .reuse_a_preq = wo_f16_preq}))) return st;
+                                            {.M = seq_q, .N = H, .K = sq_dim, .trans_b = true, .alpha = lw.wo.tensor_scale, .b_dtype = lw.wo.dtype, .reuse_a_preq = (wo_f16_preq || wo_q8_preq)}))) return st;
             }
             const bool fuse_attn_shc = (cfg_.is_hc() && cfg_.hc_static && !lws[0]->post_attn_norm.buf);
             const bool fuse_attn_dhc = (cfg_.is_hc() && !cfg_.hc_static && !lws[0]->post_attn_norm.buf &&
@@ -3085,11 +3109,31 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_tp2(
 
         // ---- 2d. Post-Attention Residual / HC Write + Pre-FFN Norm / HC Read ----
         if (cfg_.is_hc() && cfg_.hc_static && !lws[0]->post_attn_norm.buf) {
-            Status fst = dev0.op_allreduce_static_hc_write_peer_pair(
-                dev1, *proj_out[0], *proj_out[1], *hs[0], *hs[1],
-                *lws[0]->shc_attn.mix.buf, *lws[1]->shc_attn.mix.buf,
-                *lws[0]->shc_attn.write.buf, *lws[1]->shc_attn.write.buf,
-                seq_q, H, cfg_.hc_count);
+            Status fst = Status::unimplemented("try fused write+read");
+            if (seq_q <= 8u && cfg_.hc_count == 3u && H <= 4096u && (H & 31u) == 0u &&
+                lws[0]->has_ffn && lws[0]->shc_ffn.read.buf && lws[0]->ffn_norm.buf) {
+                auto fn0 = ensure_scratch(dev0, sc0.norm, h_bytes);
+                auto fn1 = ensure_scratch(dev1, sc1.norm, h_bytes);
+                if (fn0 && fn1) {
+                    fst = dev0.op_allreduce_static_hc_write_read_peer_pair(
+                        dev1, *proj_out[0], *proj_out[1], *hs[0], *hs[1],
+                        *lws[0]->shc_attn.mix.buf, *lws[1]->shc_attn.mix.buf,
+                        *lws[0]->shc_attn.write.buf, *lws[1]->shc_attn.write.buf,
+                        *lws[0]->shc_ffn.read.buf, *lws[1]->shc_ffn.read.buf,
+                        *lws[0]->ffn_norm.buf, *lws[1]->ffn_norm.buf,
+                        **fn0, **fn1,
+                        nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                        seq_q, H, 3u, cfg_.rms_norm_eps, true);
+                    if (fst) attn_prenorm_ready = true;
+                }
+            }
+            if (!fst) {
+                fst = dev0.op_allreduce_static_hc_write_peer_pair(
+                    dev1, *proj_out[0], *proj_out[1], *hs[0], *hs[1],
+                    *lws[0]->shc_attn.mix.buf, *lws[1]->shc_attn.mix.buf,
+                    *lws[0]->shc_attn.write.buf, *lws[1]->shc_attn.write.buf,
+                    seq_q, H, cfg_.hc_count);
+            }
             if (fst) {
                 ++stats_.all_reduce_collectives;
                 stats_.cross_device_bytes += h_bytes * 2u;
@@ -3334,9 +3378,8 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_tp2(
                     if (!li || !lo) return Status::out_of_memory("TP=2 latent MoE scratch failed");
                     lat_in[r] = *li;
                     lat_out[r] = *lo;
-                    const bool can_reuse_rtr = (r == 0 || !use_host_moe) && (lw.moe_router.dtype == lw.moe_latent_down.dtype);
                     if (!(st = devs[r]->op_gemm(*streams[r], routed_in, *lw.moe_latent_down.buf, *lat_in[r],
-                                                {.M = seq_q, .N = exp_dim, .K = H, .trans_b = true, .b_dtype = lw.moe_latent_down.dtype, .reuse_a_preq = can_reuse_rtr}))) return st;
+                                                {.M = seq_q, .N = exp_dim, .K = H, .trans_b = true, .b_dtype = lw.moe_latent_down.dtype, .reuse_a_preq = true}))) return st;
                 }
             }
             tp_mark(tp_moe_rtr_ms);
@@ -3379,7 +3422,7 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_tp2(
                     if (!su || !sa || !so) return Status::out_of_memory("TP=2 shexp scratch failed");
                     shexp_out[r] = *so;
                     if (Status s = devs[r]->op_gemm(*streams[r], *ffn_norm_b[r], *lws[r]->shexp_up.buf, **su,
-                                                    {.M = seq_q, .N = sff, .K = H, .trans_b = true, .b_dtype = lws[r]->shexp_up.dtype}); !s) return s;
+                                                    {.M = seq_q, .N = sff, .K = H, .trans_b = true, .b_dtype = lws[r]->shexp_up.dtype, .reuse_a_preq = true}); !s) return s;
                     if (Status s = run_relu_clamp_sqr(*devs[r], **su, **sa, seq_q * sff); !s) return s;
                     return devs[r]->op_gemm(*streams[r], **sa, *lws[r]->shexp_down.buf, *shexp_out[r],
                                             {.M = seq_q, .N = H, .K = sff, .trans_b = true, .b_dtype = lws[r]->shexp_down.dtype});
@@ -3460,7 +3503,7 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_tp2(
                             if (!su || !sa || !so) return Status::out_of_memory("TP=2 zc shexp scratch failed");
                             shexp_out[r] = *so;
                             if (!(st = devs[r]->op_gemm(*streams[r], *ffn_norm_b[r], *lw.shexp_up.buf, **su,
-                                                        {.M = seq_q, .N = sff, .K = H, .trans_b = true, .b_dtype = lw.shexp_up.dtype}))) return st;
+                                                        {.M = seq_q, .N = sff, .K = H, .trans_b = true, .b_dtype = lw.shexp_up.dtype, .reuse_a_preq = true}))) return st;
                             if (!(st = run_relu_clamp_sqr(*devs[r], **su, **sa, seq_q * sff))) return st;
                             if (!(st = devs[r]->op_gemm(*streams[r], **sa, *lw.shexp_down.buf, *shexp_out[r],
                                                         {.M = seq_q, .N = H, .K = sff, .trans_b = true, .b_dtype = lw.shexp_down.dtype, .reuse_a_preq = true}))) return st;
@@ -3578,7 +3621,7 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_tp2(
                             if (!(st = devs[r]->op_silu_mul(*streams[r], **sg, **su, **sa, {.count = seq_q * sff, .gelu = cfg_.use_gelu}))) return st;
                         } else {
                             if (!(st = devs[r]->op_gemm(*streams[r], *ffn_norm_b[r], *lw.shexp_up.buf, **su,
-                                                        {.M = seq_q, .N = sff, .K = H, .trans_b = true, .b_dtype = lw.shexp_up.dtype}))) return st;
+                                                        {.M = seq_q, .N = sff, .K = H, .trans_b = true, .b_dtype = lw.shexp_up.dtype, .reuse_a_preq = true}))) return st;
                             if (!(st = run_relu_clamp_sqr(*devs[r], **su, **sa, seq_q * sff))) return st;
                         }
                         if (!(st = devs[r]->op_gemm(*streams[r], **sa, *lw.shexp_down.buf, **so,
@@ -3610,11 +3653,50 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_tp2(
 
         // ---- 2f. Post-FFN Residual / HC Write on BOTH GPUs concurrently ----
         if (cfg_.is_hc() && cfg_.hc_static && !lws[0]->post_ffn_norm.buf) {
-            Status fst = dev0.op_allreduce_static_hc_write_peer_pair(
-                dev1, *down_b[0], *down_b[1], *hs[0], *hs[1],
-                *lws[0]->shc_ffn.mix.buf, *lws[1]->shc_ffn.mix.buf,
-                *lws[0]->shc_ffn.write.buf, *lws[1]->shc_ffn.write.buf,
-                seq_q, H, cfg_.hc_count);
+            Status fst = Status::unimplemented("try fused write+read");
+            if (seq_q <= 8u && cfg_.hc_count == 3u && H <= 4096u && (H & 31u) == 0u &&
+                l + 1u < cfg_.num_layers && !layers_[l + 1u].ple.active &&
+                layers_[l + 1u].shc_attn.read.buf && layers_[l + 1u].attn_norm.buf) {
+                auto nn0 = ensure_scratch(dev0, sc0.norm, h_bytes);
+                auto nn1 = ensure_scratch(dev1, sc1.norm, h_bytes);
+                const bool has_next_sc = (layers_[l + 1u].shc_moe_read.buf != nullptr &&
+                                          layers_[l + 1u].ffn_pre_exp_norm.buf != nullptr);
+                BufferPtr nsc0, nsc1;
+                bool sc_ok = true;
+                if (has_next_sc) {
+                    auto sb0 = ensure_scratch(dev0, sc0.moe_shortcut, h_bytes);
+                    auto sb1 = ensure_scratch(dev1, sc1.moe_shortcut, h_bytes);
+                    if (sb0 && sb1) { nsc0 = *sb0; nsc1 = *sb1; }
+                    else sc_ok = false;
+                }
+                if (nn0 && nn1 && sc_ok) {
+                    fst = dev0.op_allreduce_static_hc_write_read_peer_pair(
+                        dev1, *down_b[0], *down_b[1], *hs[0], *hs[1],
+                        *lws[0]->shc_ffn.mix.buf, *lws[1]->shc_ffn.mix.buf,
+                        *lws[0]->shc_ffn.write.buf, *lws[1]->shc_ffn.write.buf,
+                        *layers_[l + 1u].shc_attn.read.buf, *tp_peer_layers_[l + 1u].shc_attn.read.buf,
+                        *layers_[l + 1u].attn_norm.buf, *tp_peer_layers_[l + 1u].attn_norm.buf,
+                        **nn0, **nn1,
+                        has_next_sc ? layers_[l + 1u].shc_moe_read.buf.get() : nullptr,
+                        has_next_sc ? tp_peer_layers_[l + 1u].shc_moe_read.buf.get() : nullptr,
+                        has_next_sc ? layers_[l + 1u].ffn_pre_exp_norm.buf.get() : nullptr,
+                        has_next_sc ? tp_peer_layers_[l + 1u].ffn_pre_exp_norm.buf.get() : nullptr,
+                        has_next_sc ? nsc0.get() : nullptr,
+                        has_next_sc ? nsc1.get() : nullptr,
+                        seq_q, H, 3u, cfg_.rms_norm_eps, true);
+                    if (fst) {
+                        attn_prenorm_ready = true;
+                        shortcut_prenorm_ready = has_next_sc;
+                    }
+                }
+            }
+            if (!fst) {
+                fst = dev0.op_allreduce_static_hc_write_peer_pair(
+                    dev1, *down_b[0], *down_b[1], *hs[0], *hs[1],
+                    *lws[0]->shc_ffn.mix.buf, *lws[1]->shc_ffn.mix.buf,
+                    *lws[0]->shc_ffn.write.buf, *lws[1]->shc_ffn.write.buf,
+                    seq_q, H, cfg_.hc_count);
+            }
             if (fst) {
                 ++stats_.all_reduce_collectives;
                 stats_.cross_device_bytes += h_bytes * 2u;
