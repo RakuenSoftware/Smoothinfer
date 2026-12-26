@@ -13,6 +13,7 @@
 #include "plan/planner.h"
 #include "runtime/gdn.h"
 #include "runtime/qwen4_ple.h"
+#include "smoothinfer/ggml_decode.h"
 
 namespace {
 
@@ -464,12 +465,411 @@ void test_synthetic_qwen4exp_end_to_end() {
     std::filesystem::remove(path);
 }
 
+
+void test_iq4_xs_lop3_e2m1_mapping() {
+    auto lop3 = [](uint32_t a, uint32_t b, uint32_t c, uint32_t imm) -> uint32_t {
+        uint32_t res = 0u;
+        for (uint32_t bit = 0u; bit < 32u; ++bit) {
+            const uint32_t idx = (((a >> bit) & 1u) << 2u) | (((b >> bit) & 1u) << 1u) | ((c >> bit) & 1u);
+            if ((imm >> idx) & 1u) res |= (1u << bit);
+        }
+        return res;
+    };
+    auto iq4_nib_ref = [](uint32_t x) -> uint32_t {
+        return (((x & 8u) ? 0x76654310u : 0x9ACDDEFFu) >> ((x & 7u) << 2u)) & 0xFu;
+    };
+    auto swar_iq4 = [&](uint32_t v) -> uint32_t {
+        const uint32_t b3 = (v >> 3u) & 0x11111111u;
+        const uint32_t b2 = (v >> 2u) & 0x11111111u;
+        const uint32_t b1 = (v >> 1u) & 0x11111111u;
+        const uint32_t b0 =  v        & 0x11111111u;
+        const uint32_t y0 = lop3(b3, lop3(b2, b1, b0, 0x96u), lop3(b2, b1, b0, 0x9bu), 0xcau) & 0x11111111u;
+        const uint32_t y1 = lop3(b3, lop3(b2, b1, b0, 0xe4u), lop3(b2, b1, b0, 0x47u), 0xcau) & 0x11111111u;
+        const uint32_t y2 = lop3(b3, lop3(b2, b1, b0, 0xf8u), lop3(b2, b1, b0, 0x3fu), 0xcau) & 0x11111111u;
+        const uint32_t y3 = (~b3) & 0x11111111u;
+        return (y3 << 3u) | (y2 << 2u) | (y1 << 1u) | y0;
+    };
+    for (uint32_t shift = 0u; shift < 8u; ++shift) {
+        uint32_t v = 0u, exp = 0u;
+        for (uint32_t i = 0u; i < 8u; ++i) {
+            const uint32_t x = (i + shift) & 0xFu;
+            v   |= x << (4u * i);
+            exp |= iq4_nib_ref(x) << (4u * i);
+        }
+        CHECK(swar_iq4(v) == exp, "IQ4_XS SWAR LOP3 matches reference E2M1 mapping");
+    }
+}
+
+void test_cuda_prefill_hc_gdn_moe_parity() {
+    si::DeviceRegistry reg;
+    CHECK(reg.discover().is_ok(), "discover devices ok");
+    si::Device* cuda_dev = nullptr;
+    for (si::Device* d : reg.devices()) {
+        if (d->info().id.rfind("cuda:", 0) == 0) { cuda_dev = d; break; }
+    }
+    if (!cuda_dev) return;
+    auto& st = cuda_dev->default_stream();
+
+    auto f32_to_f16 = [](float x) -> uint16_t {
+        uint32_t u;
+        std::memcpy(&u, &x, sizeof(u));
+        const uint32_t sign = (u >> 16u) & 0x8000u;
+        int32_t exp = static_cast<int32_t>((u >> 23u) & 0xFFu) - 127 + 15;
+        uint32_t mant = (u >> 13u) & 0x03FFu;
+        if (exp <= 0) return static_cast<uint16_t>(sign);
+        if (exp >= 31) return static_cast<uint16_t>(sign | 0x7C00u);
+        return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10u) | mant);
+    };
+    auto quant_q8_0 = [&](const std::vector<float>& src, uint32_t rows, uint32_t cols) {
+        const uint32_t nb = cols / 32u;
+        std::vector<uint8_t> out(static_cast<std::size_t>(rows) * nb * 34u, 0u);
+        for (uint32_t r = 0u; r < rows; ++r) {
+            for (uint32_t b = 0u; b < nb; ++b) {
+                const float* sp = src.data() + static_cast<std::size_t>(r) * cols + b * 32u;
+                float am = 0.0f;
+                for (uint32_t i = 0u; i < 32u; ++i) am = std::max(am, std::fabs(sp[i]));
+                const float d = am / 127.0f;
+                const uint16_t dh = f32_to_f16(d);
+                const float df = rad_ggml_f16_to_f32(dh);
+                const float inv = (df > 0.0f) ? (1.0f / df) : 0.0f;
+                uint8_t* dp = out.data() + (static_cast<std::size_t>(r) * nb + b) * 34u;
+                dp[0] = static_cast<uint8_t>(dh & 0xFFu);
+                dp[1] = static_cast<uint8_t>(dh >> 8u);
+                for (uint32_t i = 0u; i < 32u; ++i) {
+                    int32_t q = static_cast<int32_t>(std::lround(sp[i] * inv));
+                    if (q < -127) q = -127;
+                    if (q > 127) q = 127;
+                    dp[2u + i] = static_cast<uint8_t>(static_cast<int8_t>(q));
+                }
+            }
+        }
+        return out;
+    };
+    auto upload = [&](const void* ptr, std::size_t bytes) {
+        auto b = cuda_dev->allocate(bytes, si::MemDomain::DeviceLocal);
+        CHECK(b.is_ok(), "cuda allocate ok");
+        if (b && ptr) CHECK(cuda_dev->copy_to_device(**b, 0u, ptr, bytes).is_ok(), "cuda h2d ok");
+        return std::move(*b);
+    };
+
+    // (a) op_hc_read_fused M=144 (>= 128, non-multiple of 64) exercises k_q8_to_nvfp4_rowmajor + k_hc_up_mix_nvfp4_tc!
+    {
+        const uint32_t M = 144u, H = 256u, HC = 4u, LR = 256u, HN = HC * H, OUTC = LR + HC;
+        std::vector<float> h(static_cast<std::size_t>(M) * HN);
+        std::vector<float> prev_y(static_cast<std::size_t>(M) * H);
+        std::vector<float> prev_inj(static_cast<std::size_t>(M) * HC);
+        std::vector<float> w_norm(HN);
+        std::vector<float> w_dn_f(static_cast<std::size_t>(OUTC) * HN);
+        std::vector<float> w_up_f(static_cast<std::size_t>(HN) * LR);
+        for (std::size_t i = 0; i < h.size(); ++i) h[i] = 0.3f * std::sin(static_cast<float>(i) * 0.13f);
+        for (std::size_t i = 0; i < prev_y.size(); ++i) prev_y[i] = 0.2f * std::cos(static_cast<float>(i) * 0.17f);
+        for (std::size_t i = 0; i < prev_inj.size(); ++i) prev_inj[i] = 0.4f + 0.1f * std::sin(static_cast<float>(i));
+        for (std::size_t i = 0; i < w_norm.size(); ++i) w_norm[i] = 0.8f + 0.2f * std::cos(static_cast<float>(i) * 0.07f);
+        for (std::size_t i = 0; i < w_dn_f.size(); ++i) w_dn_f[i] = 0.05f * std::sin(static_cast<float>(i) * 0.29f);
+        for (std::size_t i = 0; i < w_up_f.size(); ++i) w_up_f[i] = 0.08f * std::cos(static_cast<float>(i) * 0.23f);
+        auto w_dn_q8 = quant_q8_0(w_dn_f, OUTC, HN);
+        auto w_up_q8 = quant_q8_0(w_up_f, HN, LR);
+
+        std::vector<float> h_ref = h;
+        std::vector<float> n_ref(h.size(), 0.0f);
+        for (uint32_t t = 0u; t < M; ++t) {
+            for (uint32_t c = 0u; c < HC; ++c) {
+                float ss = 0.0f;
+                for (uint32_t d = 0u; d < H; ++d) {
+                    const std::size_t idx = static_cast<std::size_t>(t) * HN + c * H + d;
+                    h_ref[idx] += prev_inj[t * HC + c] * prev_y[t * H + d];
+                    ss += h_ref[idx] * h_ref[idx];
+                }
+                const float inv = 1.0f / std::sqrt(ss / static_cast<float>(H) + 1e-6f);
+                for (uint32_t d = 0u; d < H; ++d) {
+                    const std::size_t idx = static_cast<std::size_t>(t) * HN + c * H + d;
+                    n_ref[idx] = h_ref[idx] * inv * w_norm[c * H + d];
+                }
+            }
+        }
+        auto deq_q8 = [](const std::vector<uint8_t>& q, uint32_t rows, uint32_t cols) {
+            std::vector<float> f(static_cast<std::size_t>(rows) * cols);
+            const std::size_t rb = (cols / 32u) * 34u;
+            for (uint32_t r = 0u; r < rows; ++r) {
+                for (uint32_t u = 0u; u < cols / 32u; ++u) {
+                    rad_ggml_decode32<RAD_GG_Q8_0>(q.data() + r * rb, static_cast<int>(u),
+                                                   f.data() + static_cast<std::size_t>(r) * cols + u * 32u);
+                }
+            }
+            return f;
+        };
+        auto w_dn_deq = deq_q8(w_dn_q8, OUTC, HN);
+        auto w_up_deq = deq_q8(w_up_q8, HN, LR);
+        std::vector<float> lo_ref(static_cast<std::size_t>(M) * LR, 0.0f);
+        std::vector<float> inj_ref(static_cast<std::size_t>(M) * HC, 0.0f);
+        for (uint32_t t = 0u; t < M; ++t) {
+            for (uint32_t r = 0u; r < LR; ++r) {
+                float s = 0.0f;
+                for (uint32_t k = 0u; k < HN; ++k) s += n_ref[t * HN + k] * w_dn_deq[static_cast<std::size_t>(r) * HN + k];
+                lo_ref[t * LR + r] = s;
+            }
+            for (uint32_t c = 0u; c < HC; ++c) {
+                float s = 0.0f;
+                for (uint32_t k = 0u; k < HN; ++k) s += n_ref[t * HN + k] * w_dn_deq[static_cast<std::size_t>(LR + c) * HN + k];
+                inj_ref[t * HC + c] = 1.0f / (1.0f + std::exp(-s));
+            }
+        }
+        std::vector<float> x_ref(static_cast<std::size_t>(M) * H, 0.0f);
+        for (uint32_t t = 0u; t < M; ++t) {
+            for (uint32_t c = 0u; c < HC; ++c) {
+                for (uint32_t d = 0u; d < H; ++d) {
+                    float g = 0.0f;
+                    for (uint32_t k = 0u; k < LR; ++k) g += lo_ref[t * LR + k] * w_up_deq[(static_cast<std::size_t>(c) * H + d) * LR + k];
+                    x_ref[t * H + d] += n_ref[t * HN + c * H + d] * (1.0f / (1.0f + std::exp(-g)));
+                }
+            }
+            for (uint32_t d = 0u; d < H; ++d) x_ref[t * H + d] /= static_cast<float>(HC);
+        }
+
+        auto bh = upload(h.data(), h.size() * sizeof(float));
+        auto bpy = upload(prev_y.data(), prev_y.size() * sizeof(float));
+        auto bpi = upload(prev_inj.data(), prev_inj.size() * sizeof(float));
+        auto bwn = upload(w_norm.data(), w_norm.size() * sizeof(float));
+        auto bwd = upload(w_dn_q8.data(), w_dn_q8.size());
+        auto bwu = upload(w_up_q8.data(), w_up_q8.size());
+        auto bx = upload(nullptr, x_ref.size() * sizeof(float));
+        auto bi = upload(nullptr, inj_ref.size() * sizeof(float));
+        si::HcParams hp{};
+        hp.tokens = M; hp.hidden_dim = H; hp.hc_count = HC; hp.low_rank = LR;
+        hp.eps = 1e-6f; hp.add_one = false;
+        hp.down_inj_dtype = si::DType::Q8_0; hp.up_dtype = si::DType::Q8_0;
+        CHECK(cuda_dev->op_hc_read_fused(st, *bh, bpy.get(), bpi.get(), *bwn, *bwd, *bwu, *bx, *bi, hp).is_ok(),
+              "cuda op_hc_read_fused M=144 ok");
+        CHECK(st.synchronize().is_ok(), "cuda sync hc ok");
+        std::vector<float> x_gpu(x_ref.size()), inj_gpu(inj_ref.size());
+        CHECK(cuda_dev->copy_from_device(x_gpu.data(), *bx, 0u, x_gpu.size() * sizeof(float)).is_ok(), "d2h hc x ok");
+        CHECK(cuda_dev->copy_from_device(inj_gpu.data(), *bi, 0u, inj_gpu.size() * sizeof(float)).is_ok(), "d2h hc inj ok");
+        double num = 0.0, den = 0.0;
+        for (std::size_t i = 0; i < x_ref.size(); ++i) {
+            const double df = x_gpu[i] - x_ref[i];
+            num += df * df; den += static_cast<double>(x_ref[i]) * x_ref[i];
+        }
+        const double rel_x = std::sqrt(num / (den + 1e-12));
+        std::printf("Qwen4Exp cuda:0 op_hc_read_fused M=144 (preconv WUp + coalesced N_f16) rel=%.5f\n", rel_x);
+        CHECK(rel_x < 0.03, "op_hc_read_fused M=144 parity");
+    }
+
+    // (b) op_gdn_step seq_len=48 (head_v_dim=128) exercises ldmatrix k_gdn_chunk16_prep + k_gdn_chunk16_recurrence_v32!
+    {
+        const uint32_t seq_len = 48u, nk = 2u, nv = 4u, hk = 128u, hv = 128u, ck = 4u;
+        const uint32_t conv_dim = nk * hk * 2u + nv * hv;
+        const uint32_t z_dim = nv * hv;
+        const uint32_t qkvz_stride = conv_dim + z_dim;
+        const uint32_t ba_stride = nv * 2u;
+        std::vector<float> qkvz(static_cast<std::size_t>(seq_len) * qkvz_stride);
+        std::vector<float> qkv_cpu(static_cast<std::size_t>(seq_len) * conv_dim);
+        std::vector<float> z_cpu(static_cast<std::size_t>(seq_len) * z_dim);
+        std::vector<float> ba(static_cast<std::size_t>(seq_len) * ba_stride);
+        std::vector<float> beta_cpu(static_cast<std::size_t>(seq_len) * nv);
+        std::vector<float> alpha_cpu(static_cast<std::size_t>(seq_len) * nv);
+        std::vector<float> conv_w(static_cast<std::size_t>(conv_dim) * ck);
+        std::vector<float> a_log(nv), dt_bias(nv), norm_w(hv);
+        for (std::size_t i = 0; i < qkvz.size(); ++i) qkvz[i] = 0.25f * std::sin(static_cast<float>(i) * 0.11f);
+        for (uint32_t t = 0u; t < seq_len; ++t) {
+            std::memcpy(qkv_cpu.data() + static_cast<std::size_t>(t) * conv_dim,
+                        qkvz.data() + static_cast<std::size_t>(t) * qkvz_stride, conv_dim * sizeof(float));
+            std::memcpy(z_cpu.data() + static_cast<std::size_t>(t) * z_dim,
+                        qkvz.data() + static_cast<std::size_t>(t) * qkvz_stride + conv_dim, z_dim * sizeof(float));
+        }
+        for (std::size_t i = 0; i < ba.size(); ++i) ba[i] = 0.2f * std::cos(static_cast<float>(i) * 0.19f);
+        for (uint32_t t = 0u; t < seq_len; ++t) {
+            for (uint32_t h = 0u; h < nv; ++h) {
+                beta_cpu[t * nv + h]  = ba[t * ba_stride + h];
+                alpha_cpu[t * nv + h] = ba[t * ba_stride + nv + h];
+            }
+        }
+        for (std::size_t i = 0; i < conv_w.size(); ++i) conv_w[i] = 0.15f * std::sin(static_cast<float>(i) * 0.31f);
+        for (uint32_t i = 0u; i < nv; ++i) { a_log[i] = -0.5f - 0.1f * i; dt_bias[i] = 0.1f * i; }
+        for (uint32_t i = 0u; i < hv; ++i) norm_w[i] = 0.9f + 0.1f * std::cos(static_cast<float>(i) * 0.2f);
+
+        si::GdnLayerState ref_st{};
+        ref_st.init(conv_dim, ck, nk, nv, hk, hv);
+        std::vector<float> out_ref(static_cast<std::size_t>(seq_len) * z_dim, 0.0f);
+        si::GdnStepInputs gin{};
+        gin.seq_len = seq_len; gin.qkv = qkv_cpu.data(); gin.conv_weight = conv_w.data();
+        gin.alpha = alpha_cpu.data(); gin.a_log = a_log.data(); gin.dt_bias = dt_bias.data();
+        gin.beta_in = beta_cpu.data(); gin.z_gate = z_cpu.data(); gin.norm_weight = norm_w.data();
+        gin.norm_eps = 1e-6f; gin.a_is_neg_exp = true; gin.sigmoid_gate = true;
+        si::gdn_step_sequential_f32(ref_st, gin, out_ref.data());
+
+        std::vector<float> z_cs(static_cast<std::size_t>(conv_dim) * (ck - 1u), 0.0f);
+        std::vector<float> z_ss(static_cast<std::size_t>(nv) * hv * hk, 0.0f);
+        auto bq = upload(qkvz.data(), qkvz.size() * sizeof(float));
+        auto bba = upload(ba.data(), ba.size() * sizeof(float));
+        auto bcw = upload(conv_w.data(), conv_w.size() * sizeof(float));
+        auto bal = upload(a_log.data(), a_log.size() * sizeof(float));
+        auto bdt = upload(dt_bias.data(), dt_bias.size() * sizeof(float));
+        auto bnw = upload(norm_w.data(), norm_w.size() * sizeof(float));
+        auto bcs = upload(z_cs.data(), z_cs.size() * sizeof(float));
+        auto bss = upload(z_ss.data(), z_ss.size() * sizeof(float));
+        auto bo  = upload(nullptr, out_ref.size() * sizeof(float));
+        si::GdnGpuParams gp{};
+        gp.seq_len = seq_len; gp.conv_dim = conv_dim; gp.conv_kernel = ck;
+        gp.n_k_heads = nk; gp.n_v_heads = nv; gp.head_k_dim = hk; gp.head_v_dim = hv;
+        gp.qkvz_stride = qkvz_stride; gp.ba_stride = ba_stride;
+        gp.norm_eps = 1e-6f; gp.a_is_neg_exp = true; gp.sigmoid_gate = true;
+        CHECK(cuda_dev->op_gdn_step(st, *bq, nullptr, *bba, nullptr, *bcw, bal.get(), bdt.get(), bnw.get(),
+                                    *bcs, *bss, *bo, gp).is_ok(), "cuda op_gdn_step seq=48 ok");
+        CHECK(st.synchronize().is_ok(), "sync gdn ok");
+        std::vector<float> out_gpu(out_ref.size()), ss_gpu(z_ss.size());
+        CHECK(cuda_dev->copy_from_device(out_gpu.data(), *bo, 0u, out_gpu.size() * sizeof(float)).is_ok(), "d2h gdn out ok");
+        CHECK(cuda_dev->copy_from_device(ss_gpu.data(), *bss, 0u, ss_gpu.size() * sizeof(float)).is_ok(), "d2h gdn ss ok");
+        double num = 0.0, den = 0.0, snum = 0.0, sden = 0.0;
+        for (std::size_t i = 0; i < out_ref.size(); ++i) {
+            const double d = out_gpu[i] - out_ref[i]; num += d * d; den += static_cast<double>(out_ref[i]) * out_ref[i];
+        }
+        for (std::size_t i = 0; i < ref_st.ssm_state.size(); ++i) {
+            const double d = ss_gpu[i] - ref_st.ssm_state[i]; snum += d * d; sden += static_cast<double>(ref_st.ssm_state[i]) * ref_st.ssm_state[i];
+        }
+        const double rel_o = std::sqrt(num / (den + 1e-12));
+        const double rel_s = std::sqrt(snum / (sden + 1e-12));
+        std::printf("Qwen4Exp cuda:0 op_gdn_step seq=48 (ldmatrix prep + v32 rec) out_rel=%.5f state_rel=%.5f\n", rel_o, rel_s);
+        CHECK(rel_o < 5e-3 && rel_s < 5e-3, "op_gdn_step seq=48 v32+ldmatrix parity");
+    }
+
+    // (c) op_moe_fused_ffn M=80 (skewed counts spanning wy=0/1 boundaries) with IQ3_XXS gate + IQ4_XS up/down!
+    {
+        const uint32_t M = 80u, H = 512u, FF2 = 256u, E = 4u, K = 2u;
+        std::vector<float> x(static_cast<std::size_t>(M) * H);
+        for (std::size_t i = 0; i < x.size(); ++i) x[i] = 0.35f * std::sin(static_cast<float>(i) * 0.17f);
+        // Skewed router logits: expert 0 gets 72 tokens, expert 1 gets 52, expert 2 gets 24, expert 3 gets 12
+        std::vector<float> logits(static_cast<std::size_t>(M) * E, -10.0f);
+        for (uint32_t t = 0u; t < M; ++t) {
+            if (t < 48u)      { logits[t * E + 0u] = 2.0f; logits[t * E + 1u] = 1.0f; }
+            else if (t < 68u) { logits[t * E + 0u] = 2.0f; logits[t * E + 2u] = 1.0f; }
+            else if (t < 72u) { logits[t * E + 0u] = 2.0f; logits[t * E + 3u] = 1.0f; }
+            else if (t < 76u) { logits[t * E + 1u] = 2.0f; logits[t * E + 2u] = 1.0f; }
+            else              { logits[t * E + 3u] = 2.0f; logits[t * E + 2u] = 1.0f; }
+        }
+        const std::size_t g_rb = (H / 256u) * 98u;
+        const std::size_t u_rb = (H / 256u) * 136u;
+        const std::size_t d_rb2 = (FF2 / 256u) * 136u;
+        std::vector<uint8_t> g_raw(static_cast<std::size_t>(E) * FF2 * g_rb, 0u);
+        std::vector<uint8_t> u_raw(static_cast<std::size_t>(E) * FF2 * u_rb, 0u);
+        std::vector<uint8_t> d_raw(static_cast<std::size_t>(E) * H * d_rb2, 0u);
+        const uint16_t dh_g = f32_to_f16(0.001f);
+        const uint16_t dh_u = f32_to_f16(0.0005f);
+        auto fill_iq3 = [&](std::vector<uint8_t>& buf) {
+            const std::size_t nblk = buf.size() / 98u;
+            for (std::size_t b = 0; b < nblk; ++b) {
+                uint8_t* bp = buf.data() + b * 98u;
+                bp[0] = static_cast<uint8_t>(dh_g & 0xFFu); bp[1] = static_cast<uint8_t>(dh_g >> 8u);
+                for (uint32_t j = 2u; j < 98u; ++j) bp[j] = static_cast<uint8_t>((b * 37u + j * 19u + 7u) & 0xFFu);
+            }
+        };
+        auto fill_iq4 = [&](std::vector<uint8_t>& buf) {
+            const std::size_t nblk = buf.size() / 136u;
+            for (std::size_t b = 0; b < nblk; ++b) {
+                uint8_t* bp = buf.data() + b * 136u;
+                bp[0] = static_cast<uint8_t>(dh_u & 0xFFu); bp[1] = static_cast<uint8_t>(dh_u >> 8u);
+                for (uint32_t j = 2u; j < 136u; ++j) bp[j] = static_cast<uint8_t>((b * 53u + j * 29u + 11u) & 0xFFu);
+            }
+        };
+        fill_iq3(g_raw);
+        fill_iq4(u_raw);
+        fill_iq4(d_raw);
+
+        std::vector<float> out_ref(static_cast<std::size_t>(M) * H, 0.0f);
+        std::vector<float> row_w(std::max(H, FF2));
+        for (uint32_t t = 0u; t < M; ++t) {
+            float mx = -1e30f;
+            for (uint32_t e = 0u; e < E; ++e) mx = std::max(mx, logits[t * E + e]);
+            float probs[4], psum = 0.0f;
+            for (uint32_t e = 0u; e < E; ++e) { probs[e] = std::exp(logits[t * E + e] - mx); psum += probs[e]; }
+            for (uint32_t e = 0u; e < E; ++e) probs[e] /= psum;
+            uint32_t top_e[2] = {0u, 1u};
+            float top_w[2] = {-1.0f, -1.0f};
+            for (uint32_t e = 0u; e < E; ++e) {
+                if (probs[e] > top_w[0]) { top_w[1] = top_w[0]; top_e[1] = top_e[0]; top_w[0] = probs[e]; top_e[0] = e; }
+                else if (probs[e] > top_w[1]) { top_w[1] = probs[e]; top_e[1] = e; }
+            }
+            const float wsum = top_w[0] + top_w[1];
+            top_w[0] /= wsum; top_w[1] /= wsum;
+            for (uint32_t ki = 0u; ki < K; ++ki) {
+                const uint32_t e = top_e[ki];
+                std::vector<float> act(FF2, 0.0f);
+                for (uint32_t f = 0u; f < FF2; ++f) {
+                    const uint8_t* gp = g_raw.data() + (static_cast<std::size_t>(e) * FF2 + f) * g_rb;
+                    const uint8_t* up = u_raw.data() + (static_cast<std::size_t>(e) * FF2 + f) * u_rb;
+                    float gv = 0.0f, uv = 0.0f;
+                    for (uint32_t u = 0u; u < H / 32u; ++u) {
+                        rad_ggml_decode32<RAD_GG_IQ3_XXS>(gp, static_cast<int>(u), row_w.data());
+                        for (uint32_t j = 0u; j < 32u; ++j) gv += x[t * H + u * 32u + j] * row_w[j];
+                        rad_ggml_decode32<RAD_GG_IQ4_XS>(up, static_cast<int>(u), row_w.data());
+                        for (uint32_t j = 0u; j < 32u; ++j) uv += x[t * H + u * 32u + j] * row_w[j];
+                    }
+                    act[f] = (gv / (1.0f + std::exp(-gv))) * uv;
+                }
+                for (uint32_t d = 0u; d < H; ++d) {
+                    const uint8_t* dp = d_raw.data() + (static_cast<std::size_t>(e) * H + d) * d_rb2;
+                    float dv = 0.0f;
+                    for (uint32_t u = 0u; u < FF2 / 32u; ++u) {
+                        rad_ggml_decode32<RAD_GG_IQ4_XS>(dp, static_cast<int>(u), row_w.data());
+                        for (uint32_t j = 0u; j < 32u; ++j) dv += act[u * 32u + j] * row_w[j];
+                    }
+                    out_ref[t * H + d] += top_w[ki] * dv;
+                }
+            }
+        }
+
+        auto bx = upload(x.data(), x.size() * sizeof(float));
+        auto bl = upload(logits.data(), logits.size() * sizeof(float));
+        auto bg = upload(g_raw.data(), g_raw.size());
+        auto bu = upload(u_raw.data(), u_raw.size());
+        auto bd = upload(d_raw.data(), d_raw.size());
+        auto bo = upload(nullptr, out_ref.size() * sizeof(float));
+        si::MoeFusedParams mp{};
+        mp.M = M; mp.H = H; mp.FF = FF2; mp.num_experts = E; mp.top_k = K;
+        mp.norm_topk_prob = true; mp.gelu = false;
+        mp.gate_dtype = si::DType::IQ3_XXS; mp.up_dtype = si::DType::IQ4_XS; mp.down_dtype = si::DType::IQ4_XS;
+        CHECK(cuda_dev->op_moe_fused_ffn(st, *bx, *bl, *bg, *bu, *bd, *bo, mp).is_ok(),
+              "cuda op_moe_fused_ffn M=80 IQ3_XXS/IQ4_XS ok");
+        CHECK(st.synchronize().is_ok(), "sync moe ok");
+        std::vector<float> out_gpu(out_ref.size());
+        CHECK(cuda_dev->copy_from_device(out_gpu.data(), *bo, 0u, out_gpu.size() * sizeof(float)).is_ok(), "d2h moe ok");
+        double num = 0.0, den = 0.0, dot = 0.0, ng = 0.0;
+        for (std::size_t i = 0; i < out_ref.size(); ++i) {
+            const double d = out_gpu[i] - out_ref[i];
+            num += d * d;
+            den += static_cast<double>(out_ref[i]) * out_ref[i];
+            dot += static_cast<double>(out_gpu[i]) * out_ref[i];
+            ng  += static_cast<double>(out_gpu[i]) * out_gpu[i];
+        }
+        const double rel_m = std::sqrt(num / (den + 1e-12));
+        const double cos_m = dot / (std::sqrt(den * ng) + 1e-12);
+        // Verify every 16-token bucket (exercising both wy=0 and wy=1 interleaved tiles!) individually
+        double min_tile_cos = 1.0;
+        for (uint32_t tb = 0u; tb < M; tb += 16u) {
+            const uint32_t te = std::min<uint32_t>(tb + 16u, M);
+            double td = 0.0, tr = 0.0, tg = 0.0;
+            for (uint32_t t = tb; t < te; ++t) {
+                for (uint32_t d = 0u; d < H; ++d) {
+                    const double r = out_ref[t * H + d], g = out_gpu[t * H + d];
+                    td += r * g; tr += r * r; tg += g * g;
+                }
+            }
+            min_tile_cos = std::min(min_tile_cos, td / (std::sqrt(tr * tg) + 1e-12));
+        }
+        std::printf("Qwen4Exp cuda:0 op_moe_fused_ffn M=80 (interleaved-wy + LOP3 IQ4_XS + aligned IQ3_XXS) cos=%.5f min_tile_cos=%.5f rel=%.5f\n",
+                    cos_m, min_tile_cos, rel_m);
+        CHECK(den > 1.0, "op_moe_fused_ffn M=80 non-trivial ref norm");
+        CHECK(cos_m > 0.95 && min_tile_cos > 0.93, "op_moe_fused_ffn M=80 NVFP4 per-tile parity");
+    }
+}
+
 } // namespace
 
 int main() {
     test_ple_hash_and_conv();
     test_gdn_qwen4_sigmoid_and_neg_exp();
+    test_iq4_xs_lop3_e2m1_mapping();
     test_synthetic_qwen4exp_end_to_end();
+    test_cuda_prefill_hc_gdn_moe_parity();
     if (g_fails == 0) {
         std::printf("test_qwen4exp: ALL PASSED\n");
         return 0;

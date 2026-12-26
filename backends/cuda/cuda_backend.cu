@@ -3321,7 +3321,7 @@ public:
                 const std::size_t lo_bytes    = align256(static_cast<std::size_t>(m_pad_hc) * p.low_rank * sizeof(float));
                 const std::size_t lo_fp4_b    = align256((static_cast<std::size_t>(m_pad_hc) * p.low_rank) >> 1u);
                 const std::size_t lo_sf_b     = align256(static_cast<std::size_t>(m_pad_hc) * (p.low_rank >> 4u));
-                // Fused k_hc_up_mix_q8_nvfp4_tc eliminates gate_f16 (saves 25 MiB VRAM + 3.15 GB DRAM/chunk)!
+                // Fused k_hc_up_mix_{q8_,}nvfp4_tc eliminates gate_f16 (saves 25 MiB VRAM + 3.15 GB DRAM/chunk)!
                 const std::size_t total_arena = use_fused_up_mix
                     ? (n_f16_bytes + li_bytes + lo_bytes + lo_fp4_b + lo_sf_b)
                     : (n_f16_bytes * 2u + li_bytes + lo_bytes);
@@ -3376,11 +3376,27 @@ public:
                         si::gpu::k_f32_to_nvfp4_rowmajor<<<static_cast<uint32_t>((lo_blks + 255u) / 256u), 256u, 0, stream_->handle()>>>(
                             static_cast<const float*>(view_lo.native_handle()), lo_fp4, lo_sf, p.tokens, p.low_rank);
                         const dim3 grd_um((p.hidden_dim + 63u) / 64u, (p.tokens + 63u) / 64u);
-                        si::gpu::k_hc_up_mix_q8_nvfp4_tc<<<grd_um, 256u, 0, stream_->handle()>>>(
-                            lo_fp4, lo_sf,
-                            static_cast<const uint8_t*>(w_up.native_handle()),
-                            n_f16, static_cast<float*>(x_out.native_handle()),
-                            p.tokens, p.hidden_dim, p.hc_count, p.low_rank);
+                        const std::size_t wup_fp4_b = (static_cast<std::size_t>(hn) * p.low_rank) >> 1u;
+                        const std::size_t wup_sf_b  = static_cast<std::size_t>(hn) * (p.low_rank >> 4u);
+                        if (nvfp4_b_ && nvfp4_b_sf_ &&
+                            nvfp4_b_->size_bytes() >= wup_fp4_b && nvfp4_b_sf_->size_bytes() >= wup_sf_b &&
+                            p.tokens >= 128u) {
+                            auto* wup_fp4 = static_cast<uint32_t*>(nvfp4_b_->native_handle());
+                            auto* wup_sf  = static_cast<uint32_t*>(nvfp4_b_sf_->native_handle());
+                            const uint32_t wup_blks = hn * (p.low_rank >> 5u);
+                            si::gpu::k_q8_to_nvfp4_rowmajor<<<(wup_blks + 255u) / 256u, 256u, 0, stream_->handle()>>>(
+                                static_cast<const uint8_t*>(w_up.native_handle()), wup_fp4, wup_sf, hn, p.low_rank);
+                            si::gpu::k_hc_up_mix_nvfp4_tc<<<grd_um, 256u, 0, stream_->handle()>>>(
+                                lo_fp4, lo_sf, wup_fp4, wup_sf,
+                                n_f16, static_cast<float*>(x_out.native_handle()),
+                                p.tokens, p.hidden_dim, p.hc_count, p.low_rank);
+                        } else {
+                            si::gpu::k_hc_up_mix_q8_nvfp4_tc<<<grd_um, 256u, 0, stream_->handle()>>>(
+                                lo_fp4, lo_sf,
+                                static_cast<const uint8_t*>(w_up.native_handle()),
+                                n_f16, static_cast<float*>(x_out.native_handle()),
+                                p.tokens, p.hidden_dim, p.hc_count, p.low_rank);
+                        }
                         return check_launch();
                     }
                     auto* gate_f16 = reinterpret_cast<__half*>(abase + n_f16_bytes);
@@ -3855,10 +3871,17 @@ public:
                         p.a_is_neg_exp ? 1u : 0u, p.tiled_v_heads ? 1u : 0u, p.decay_min, 1u, R);
                     st = check_launch();
                     if (!st) return st;
-                    si::gpu::k_gdn_chunk16_recurrence<<<dim3(p.n_v_heads, p.head_v_dim >> 4u), 128u, 0, stream_->handle()>>>(
-                        d_w, d_u0, d_qd, d_kd, d_mqk, d_gend,
-                        static_cast<float*>(ssm_state.native_handle()),
-                        out_s, sn, p.n_v_heads, p.head_v_dim, R);
+                    if ((p.head_v_dim & 31u) == 0u) {
+                        si::gpu::k_gdn_chunk16_recurrence_v32<<<dim3(p.n_v_heads, p.head_v_dim >> 5u), 256u, 0, stream_->handle()>>>(
+                            d_w, d_u0, d_qd, d_kd, d_mqk, d_gend,
+                            static_cast<float*>(ssm_state.native_handle()),
+                            out_s, sn, p.n_v_heads, p.head_v_dim, R);
+                    } else {
+                        si::gpu::k_gdn_chunk16_recurrence<<<dim3(p.n_v_heads, p.head_v_dim >> 4u), 128u, 0, stream_->handle()>>>(
+                            d_w, d_u0, d_qd, d_kd, d_mqk, d_gend,
+                            static_cast<float*>(ssm_state.native_handle()),
+                            out_s, sn, p.n_v_heads, p.head_v_dim, R);
+                    }
                     st = check_launch();
                     if (!st) return st;
                     si::gpu::k_gdn_rmsnorm_gate<<<sn * p.n_v_heads, 128u, 0, stream_->handle()>>>(
@@ -5418,7 +5441,7 @@ private:
                     if (cublasLtMatmulPreferenceCreate(&pref) == CUBLAS_STATUS_SUCCESS) {
                         (void)cublasLtMatmulPreferenceSetAttribute(
                             pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_bytes, sizeof(ws_bytes));
-                        constexpr int kMaxHeur = 6;
+                        constexpr int kMaxHeur = 8;
                         cublasLtMatmulHeuristicResult_t heurs[kMaxHeur]{};
                         int found = 0;
                         if (cublasLtMatmulAlgoGetHeuristic(cublaslt_, plan.desc, plan.layA, plan.layB,
@@ -5434,8 +5457,9 @@ private:
                                 const char* v = std::getenv("SI_PROFILE_NVFP4_TUNE");
                                 return v && v[0] == '1';
                             }();
-                            const bool should_tune = (N_pad >= 1024u) &&
-                                                     ((M_pad == 16u || M_pad == 32u) || (M_pad >= 128u && K > N_pad));
+                            // Autotune compute-bound large-M prefill (K > N); DRAM-bound M<=32 uses heurs[0]
+                            // to avoid L2-warm single-matrix autotune bias on cold multi-layer DRAM traffic.
+                            const bool should_tune = (M_pad >= 128u && N_pad >= 1024u && K > N_pad);
                             if (!disable_tune && can_autotune && found > 1 && should_tune &&
                                 a_mat && b_mat && c_mat && cublaslt_ws_) {
                                 cudaEvent_t ev0 = nullptr, ev1 = nullptr;
@@ -5443,12 +5467,14 @@ private:
                                     const float alpha_t = 1.0f, beta_t = 0.0f;
                                     float best_ms = 1e30f;
                                     float h0_ms = -1.0f;
-                                    // Warm clocks/caches once with heuristic 0 before single-shot timing each candidate
-                                    (void)cublasLtMatmul(cublaslt_, plan.desc, &alpha_t,
-                                                         a_mat, plan.layA, b_mat, plan.layB,
-                                                         &beta_t, c_mat, plan.layC, c_mat, plan.layC,
-                                                         &heurs[0].algo, cublaslt_ws_->native_handle(),
-                                                         ws_bytes, stream_->handle());
+                                    // Warm clocks/caches twice with heuristic 0 before single-shot timing each candidate
+                                    for (int wi = 0; wi < 2; ++wi) {
+                                        (void)cublasLtMatmul(cublaslt_, plan.desc, &alpha_t,
+                                                             a_mat, plan.layA, b_mat, plan.layB,
+                                                             &beta_t, c_mat, plan.layC, c_mat, plan.layC,
+                                                             &heurs[0].algo, cublaslt_ws_->native_handle(),
+                                                             ws_bytes, stream_->handle());
+                                    }
                                     for (int hi = 0; hi < found; ++hi) {
                                         if (heurs[hi].workspaceSize > ws_bytes) continue;
                                         cudaEventRecord(ev0, stream_->handle());
