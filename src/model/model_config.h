@@ -5,6 +5,7 @@
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <cmath>
 #include <vector>
 
@@ -177,6 +178,9 @@ struct ModelConfig {
     uint32_t quant_bits = 4;
     uint32_t quant_group_size = 128;
     bool quant_sym = false;
+    bool quant_gptq_v2 = false;          // GPTQ v2 / GPTQModel exact qzeros (no +1 offset)
+    bool quant_config_explicit = false;  // True when config.json supplied quantization_config/quantization
+    std::unordered_map<std::string, std::pair<uint32_t, uint32_t>> quant_layer_overrides; // prefix -> (bits, group_size)
     uint32_t fp8_block_r = 128;
     uint32_t fp8_block_c = 128;
 

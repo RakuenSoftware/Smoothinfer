@@ -288,21 +288,6 @@ std::string node_path(const RawOnnxNode& n) {
     return s;
 }
 
-float onnx_fp8_fnuz_to_f32(uint8_t v, bool is_e5m2) noexcept {
-    if (v == 0x80u || v == 0x00u) return 0.0f;
-    const bool neg = (v & 0x80u) != 0u;
-    const uint32_t ebits = is_e5m2 ? 5u : 4u;
-    const uint32_t mbits = 7u - ebits;
-    const int bias = is_e5m2 ? 16 : 8;
-    const uint32_t e = (v >> mbits) & ((1u << ebits) - 1u);
-    const uint32_t m = v & ((1u << mbits) - 1u);
-    const float mag = (e == 0u)
-        ? std::ldexp(static_cast<float>(m), 1 - bias - static_cast<int>(mbits))
-        : std::ldexp(1.0f + static_cast<float>(m) / static_cast<float>(1u << mbits),
-                     static_cast<int>(e) - bias);
-    return neg ? -mag : mag;
-}
-
 // ONNX TensorProto.DataType values:
 //   1=FLOAT, 2=UINT8, 3=INT8, 4=UINT16, 5=INT16, 6=INT32, 7=INT64, 9=BOOL, 10=FLOAT16, 11=DOUBLE,
 //   12=UINT32, 13=UINT64, 16=BFLOAT16, 17=FLOAT8E4M3FN, 18=FLOAT8E4M3FNUZ, 19=FLOAT8E5M2,
@@ -359,9 +344,9 @@ float read_onnx_scalar_f32(const ResolvedOnnxInit& ri, std::size_t idx) noexcept
         case 13: { uint64_t v = 0; std::memcpy(&v, p + idx * 8u, 8u); return static_cast<float>(v); }
         case 16: { uint16_t h = 0; std::memcpy(&h, p + idx * 2u, 2u); return bf16_to_f32(h); }
         case 17: return fp8_e4m3_to_f32(p[idx]);
-        case 18: return onnx_fp8_fnuz_to_f32(p[idx], false);
+        case 18: return fp8_e4m3fnuz_to_f32(p[idx]);
         case 19: return fp8_e5m2_to_f32(p[idx]);
-        case 20: return onnx_fp8_fnuz_to_f32(p[idx], true);
+        case 20: return fp8_e5m2fnuz_to_f32(p[idx]);
         case 21: {
             const uint8_t nib = static_cast<uint8_t>((p[idx >> 1] >> ((idx & 1u) * 4u)) & 0x0Fu);
             return static_cast<float>(nib);

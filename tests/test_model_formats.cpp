@@ -6272,6 +6272,220 @@ int main() {
         std::cout << "  [OK] Pass-8 audit (0-D scalar scales W8A8/3D-FP8/Quanto/BitNet, F8_E4M3FN alias, RAD metadata/RoPE, ONNX GatherBlockQuantized INT4 non-multiple K) verified\n";
     }
 
+    // ========================================================================
+    // 37. Pass-10 audit:
+    //     - Sibling quantize_config.json bits/group_size override + GPTQ v2 exact qzeros (no +1)
+    //     - MLX mixed-bitrate Safetensors (explicit per-layer override + implicit inferred bits)
+    //     - Safetensors & PyTorch scaled ROCm FP8 FNUZ (F8_E4M3FNUZ / F8_E5M2FNUZ) + non-weight .bin/.pt skip
+    // ========================================================================
+    {
+        // 37a. Sibling quantize_config.json (8-bit GPTQ v2, NO quantization_config in config.json)
+        {
+            const fs::path d = tmp / "st_p10_gptq_v2";
+            fs::create_directories(d);
+            write_text(d / "config.json", R"({"model_type":"llama","hidden_size":32,"num_hidden_layers":1,"num_attention_heads":2})");
+            write_text(d / "quantize_config.json", R"({"quant_method":"gptq","bits":8,"group_size":32,"sym":false,"checkpoint_format":"gptq_v2"})");
+
+            // 8-bit GPTQ: K=32, N=4, pf=4 -> qweight [8, 4] I32, scales [1, 4] F32, qzeros [1, 1] I32
+            std::vector<uint32_t> qw(32u, 0x82828282u);  // all bytes = 130
+            std::vector<float> sc(4u, 0.5f);
+            std::vector<uint32_t> qz(1u, 0x80808080u);   // all bytes = 128 (exact in v2 -> (130-128)*0.5 = 1.0f)
+            std::vector<uint8_t> qw_b(reinterpret_cast<const uint8_t*>(qw.data()),
+                                      reinterpret_cast<const uint8_t*>(qw.data()) + qw.size() * 4u);
+            std::vector<uint8_t> qz_b(reinterpret_cast<const uint8_t*>(qz.data()),
+                                      reinterpret_cast<const uint8_t*>(qz.data()) + qz.size() * 4u);
+            write_safetensors_file(d / "model.safetensors", {
+                {"proj.qweight", "I32", {8, 4}, qw_b},
+                {"proj.scales", "F32", {1, 4}, f32_to_bytes(sc)},
+                {"proj.qzeros", "I32", {1, 1}, qz_b},
+            });
+
+            auto ar = si::load_model_archive(d.string());
+            SI_CHECK(ar.is_ok());
+            SI_CHECK((*ar)->config.quant_bits == 8u && (*ar)->config.quant_group_size == 32u && (*ar)->config.quant_gptq_v2);
+            const auto* w = (*ar)->find_tensor("proj.weight");
+            SI_CHECK(w != nullptr && w->dtype == si::DType::F16 && w->shape == std::vector<int64_t>({4, 32}));
+            std::vector<float> out(128u);
+            SI_CHECK(si::dequantize_row(si::DType::F16, w->data, out.data(), 128u));
+            SI_CHECK(std::fabs(out[0] - 1.0f) < 1e-3f && std::fabs(out[127] - 1.0f) < 1e-3f);
+        }
+
+        // 37b. MLX mixed-bitrate Safetensors (4-bit trunk + implicit 8-bit embed_tokens + explicit 8-bit/gs=16 lm_head)
+        {
+            const fs::path d = tmp / "st_p10_mlx_mixed";
+            fs::create_directories(d);
+            write_text(d / "config.json", R"({
+                "model_type": "llama",
+                "hidden_size": 32,
+                "num_hidden_layers": 1,
+                "num_attention_heads": 2,
+                "quantization": {
+                    "bits": 4,
+                    "group_size": 32,
+                    "lm_head": {"bits": 8, "group_size": 16}
+                }
+            })");
+
+            // trunk: 4-bit, [2, 32], gs=32 -> packed U32 [2, 4], scales/biases [2, 1]
+            std::vector<uint32_t> tr_w(8u, 0x55555555u); // all 4-bit nibbles = 5
+            std::vector<float> tr_s(2u, 0.5f), tr_b(2u, -1.0f); // 5*0.5 - 1.0 = 1.5f
+            // model.embed_tokens: implicit 8-bit (no override), [2, 32], gs=32 -> packed U32 [2, 8], scales/biases [2, 1]
+            std::vector<uint32_t> em_w(16u, 0x0A0A0A0Au); // all 8-bit bytes = 10
+            std::vector<float> em_s(2u, 0.25f), em_b(2u, 0.5f); // 10*0.25 + 0.5 = 3.0f
+            // lm_head: explicit override 8-bit, gs=16, [2, 32] -> packed U32 [2, 8], scales/biases [2, 2]
+            std::vector<uint32_t> lm_w(16u, 0x04040404u); // all 8-bit bytes = 4
+            std::vector<float> lm_s = {0.5f, 1.0f, 0.5f, 1.0f};
+            std::vector<float> lm_b = {0.0f, -1.0f, 0.0f, -1.0f}; // g0: 2.0f, g1: 3.0f
+
+            auto u32_bytes = [](const std::vector<uint32_t>& v) {
+                return std::vector<uint8_t>(reinterpret_cast<const uint8_t*>(v.data()),
+                                            reinterpret_cast<const uint8_t*>(v.data()) + v.size() * 4u);
+            };
+            write_safetensors_file(d / "model.safetensors", {
+                {"trunk.weight", "U32", {2, 4}, u32_bytes(tr_w)},
+                {"trunk.scales", "F32", {2, 1}, f32_to_bytes(tr_s)},
+                {"trunk.biases", "F32", {2, 1}, f32_to_bytes(tr_b)},
+                {"model.embed_tokens.weight", "U32", {2, 8}, u32_bytes(em_w)},
+                {"model.embed_tokens.scales", "F32", {2, 1}, f32_to_bytes(em_s)},
+                {"model.embed_tokens.biases", "F32", {2, 1}, f32_to_bytes(em_b)},
+                {"lm_head.weight", "U32", {2, 8}, u32_bytes(lm_w)},
+                {"lm_head.scales", "F32", {2, 2}, f32_to_bytes(lm_s)},
+                {"lm_head.biases", "F32", {2, 2}, f32_to_bytes(lm_b)},
+            });
+
+            auto ar = si::load_model_archive(d.string());
+            SI_CHECK(ar.is_ok());
+            auto check_mlx = [&](const char* nm, float e0, float e16) -> bool {
+                const auto* t = (*ar)->find_tensor(nm);
+                if (!t || t->dtype != si::DType::F16 || t->shape != std::vector<int64_t>({2, 32})) return false;
+                std::vector<float> out(64u);
+                if (!si::dequantize_row(si::DType::F16, t->data, out.data(), 64u)) return false;
+                return std::fabs(out[0] - e0) < 1e-2f && std::fabs(out[16] - e16) < 1e-2f && std::fabs(out[63] - e16) < 1e-2f;
+            };
+            SI_CHECK(check_mlx("trunk.weight", 1.5f, 1.5f));
+            SI_CHECK(check_mlx("model.embed_tokens.weight", 3.0f, 3.0f));
+            SI_CHECK(check_mlx("lm_head.weight", 2.0f, 3.0f));
+        }
+
+        // 37c. Safetensors & PyTorch ROCm FP8 FNUZ (scaled + bare) + PyTorch non-weight .bin/.pt skip
+        {
+            const fs::path ds = tmp / "st_p10_fnuz";
+            fs::create_directories(ds);
+            // E4M3FNUZ: 0x40=+1.0, 0xC0=-1.0, 0x80=NaN->0.0, 0x48=+2.0
+            const std::vector<uint8_t> e4_fnuz = {0x40u, 0xC0u, 0x80u, 0x48u};
+            // E5M2FNUZ: 0x40=+1.0, 0xC0=-1.0, 0x80=NaN->0.0, 0x44=+2.0
+            const std::vector<uint8_t> e5_fnuz = {0x40u, 0xC0u, 0x80u, 0x44u};
+            write_safetensors_file(ds / "model.safetensors", {
+                {"fnuz4.weight", "F8_E4M3FNUZ", {2, 2}, e4_fnuz},
+                {"fnuz4.weight_scale", "F32", {}, f32_to_bytes({2.0f})},
+                {"fnuz5.weight", "F8_E5M2FNUZ", {2, 2}, e5_fnuz},
+            });
+            auto ars = si::load_model_archive((ds / "model.safetensors").string());
+            SI_CHECK(ars.is_ok());
+            const auto* w4 = (*ars)->find_tensor("fnuz4.weight");
+            const auto* w5 = (*ars)->find_tensor("fnuz5.weight");
+            SI_CHECK(w4 != nullptr && w4->dtype == si::DType::F16);
+            SI_CHECK(w5 != nullptr && w5->dtype == si::DType::F16);
+            std::vector<float> o4(4u), o5(4u);
+            SI_CHECK(si::dequantize_row(si::DType::F16, w4->data, o4.data(), 4u));
+            SI_CHECK(si::dequantize_row(si::DType::F16, w5->data, o5.data(), 4u));
+            SI_CHECK(std::fabs(o4[0] - 2.0f) < 1e-2f && std::fabs(o4[1] - (-2.0f)) < 1e-2f &&
+                     o4[2] == 0.0f && std::fabs(o4[3] - 4.0f) < 1e-2f);
+            SI_CHECK(std::fabs(o5[0] - 1.0f) < 1e-2f && std::fabs(o5[1] - (-1.0f)) < 1e-2f &&
+                     o5[2] == 0.0f && std::fabs(o5[3] - 2.0f) < 1e-2f);
+
+            // PyTorch directory with scaled torch.float8_e4m3fnuz + non-weight training_args.bin & optimizer.pt!
+            const fs::path dp = tmp / "pt_p10_fnuz_dir";
+            fs::create_directories(dp);
+            write_text(dp / "training_args.bin", "not a zip checkpoint");
+            write_text(dp / "optimizer.pt", "not a zip checkpoint");
+
+            std::vector<uint8_t> pkl;
+            auto push_s = [&](const std::string& s) {
+                pkl.push_back(0x8Cu);
+                pkl.push_back(static_cast<uint8_t>(s.size()));
+                pkl.insert(pkl.end(), s.begin(), s.end());
+            };
+            auto push_global = [&](const std::string& m, const std::string& n) {
+                pkl.push_back('c');
+                pkl.insert(pkl.end(), m.begin(), m.end()); pkl.push_back('\n');
+                pkl.insert(pkl.end(), n.begin(), n.end()); pkl.push_back('\n');
+            };
+            pkl.push_back(0x80u); pkl.push_back(0x04u);
+            pkl.push_back('}'); pkl.push_back('(');
+            // Key 1: "w.weight" -> Float8_e4m3fnuzStorage [2, 2]
+            push_s("w.weight");
+            push_global("torch._utils", "_rebuild_tensor_v2");
+            pkl.push_back('(');
+            pkl.push_back('(');
+            push_s("storage"); push_global("torch", "Float8_e4m3fnuzStorage");
+            push_s("0"); push_s("cpu"); pkl.push_back('K'); pkl.push_back(4u);
+            pkl.push_back('t'); pkl.push_back('Q');
+            pkl.push_back('K'); pkl.push_back(0u);
+            pkl.push_back('K'); pkl.push_back(2u); pkl.push_back('K'); pkl.push_back(2u); pkl.push_back(0x86u);
+            pkl.push_back('K'); pkl.push_back(2u); pkl.push_back('K'); pkl.push_back(1u); pkl.push_back(0x86u);
+            pkl.push_back(0x89u);
+            push_global("collections", "OrderedDict"); pkl.push_back(')'); pkl.push_back('R');
+            pkl.push_back('t'); pkl.push_back('R');
+            // Key 2: "w.weight_scale" -> FloatStorage [1] = 2.0f
+            push_s("w.weight_scale");
+            push_global("torch._utils", "_rebuild_tensor_v2");
+            pkl.push_back('(');
+            pkl.push_back('(');
+            push_s("storage"); push_global("torch", "FloatStorage");
+            push_s("1"); push_s("cpu"); pkl.push_back('K'); pkl.push_back(1u);
+            pkl.push_back('t'); pkl.push_back('Q');
+            pkl.push_back('K'); pkl.push_back(0u);
+            pkl.push_back('K'); pkl.push_back(1u); pkl.push_back(0x85u);
+            pkl.push_back('K'); pkl.push_back(1u); pkl.push_back(0x85u);
+            pkl.push_back(0x89u);
+            push_global("collections", "OrderedDict"); pkl.push_back(')'); pkl.push_back('R');
+            pkl.push_back('t'); pkl.push_back('R');
+            pkl.push_back('u'); pkl.push_back('.');
+
+            std::vector<uint8_t> z;
+            auto w16 = [&](uint16_t v) { z.push_back(v & 0xFFu); z.push_back(v >> 8); };
+            auto w32 = [&](uint32_t v) { for (int i = 0; i < 4; ++i) z.push_back((v >> (8 * i)) & 0xFFu); };
+            struct ZRec { std::string nm; uint32_t sz, off; };
+            std::vector<ZRec> recs;
+            auto add_z = [&](const std::string& nm, const std::vector<uint8_t>& dat) {
+                const uint32_t off = static_cast<uint32_t>(z.size());
+                w32(0x04034B50u); w16(20u); w16(0u); w16(0u); w16(0u); w16(0u); w32(0u);
+                w32(static_cast<uint32_t>(dat.size())); w32(static_cast<uint32_t>(dat.size()));
+                w16(static_cast<uint16_t>(nm.size())); w16(0u);
+                z.insert(z.end(), nm.begin(), nm.end());
+                z.insert(z.end(), dat.begin(), dat.end());
+                recs.push_back({nm, static_cast<uint32_t>(dat.size()), off});
+            };
+            add_z("archive/data.pkl", pkl);
+            add_z("archive/data/0", e4_fnuz);
+            add_z("archive/data/1", f32_to_bytes({2.0f}));
+            const uint32_t cd_off = static_cast<uint32_t>(z.size());
+            for (const auto& r : recs) {
+                w32(0x02014B50u); w16(20u); w16(20u); w16(0u); w16(0u); w16(0u); w16(0u); w32(0u);
+                w32(r.sz); w32(r.sz); w16(static_cast<uint16_t>(r.nm.size()));
+                w16(0u); w16(0u); w16(0u); w16(0u); w32(0u); w32(r.off);
+                z.insert(z.end(), r.nm.begin(), r.nm.end());
+            }
+            const uint32_t cd_sz = static_cast<uint32_t>(z.size()) - cd_off;
+            w32(0x06054B50u); w16(0u); w16(0u);
+            w16(static_cast<uint16_t>(recs.size())); w16(static_cast<uint16_t>(recs.size()));
+            w32(cd_sz); w32(cd_off); w16(0u);
+            write_bytes(dp / "shard_001.pt", z.data(), z.size());
+
+            auto arp = si::load_model_archive(dp.string());
+            SI_CHECK(arp.is_ok());
+            const auto* pw = (*arp)->find_tensor("w.weight");
+            SI_CHECK(pw != nullptr && pw->dtype == si::DType::F16 && pw->shape == std::vector<int64_t>({2, 2}));
+            std::vector<float> po(4u);
+            SI_CHECK(si::dequantize_row(si::DType::F16, pw->data, po.data(), 4u));
+            SI_CHECK(std::fabs(po[0] - 2.0f) < 1e-2f && std::fabs(po[1] - (-2.0f)) < 1e-2f &&
+                     po[2] == 0.0f && std::fabs(po[3] - 4.0f) < 1e-2f);
+        }
+
+        std::cout << "  [OK] Pass-10 audit (quantize_config.json override + GPTQ v2 exact qzeros, MLX mixed-bitrate explicit & inferred, Safetensors/PyTorch scaled ROCm FP8 FNUZ + non-weight file skip) verified\n";
+    }
+
     fs::remove_all(tmp);
     std::cout << "PASS test_model_formats\n";
     return 0;

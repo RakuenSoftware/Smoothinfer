@@ -15,6 +15,8 @@ uint16_t f32_to_bf16(float f) noexcept;
 float fp8_e4m3_to_f32(uint8_t v) noexcept;
 uint8_t f32_to_fp8_e4m3(float f) noexcept;
 float fp8_e5m2_to_f32(uint8_t v) noexcept;
+float fp8_e4m3fnuz_to_f32(uint8_t v) noexcept;
+float fp8_e5m2fnuz_to_f32(uint8_t v) noexcept;
 float fp4_e2m1_to_f32(uint8_t nibble) noexcept;
 float ue8m0_to_f32(uint8_t e) noexcept;
 
