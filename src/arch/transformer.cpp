@@ -568,20 +568,13 @@ StatusOr<std::unique_ptr<TransformerModel>> TransformerModel::load(
     //     Offload directly into Host RAM (0 MiB VRAM, 0 NVMe page-faults during inference!),
     //     falling back to zero-copy host mmap only when free host RAM is insufficient.
     if (const WeightTensor* ple_wt = find_any(archive, {"per_layer_token_embd.weight", "model.embed_tokens_per_layer.weight"})) {
-        auto query_host_avail_bytes = []() -> uint64_t {
-            std::ifstream f("/proc/meminfo");
-            std::string key;
-            uint64_t val_kb = 0;
-            std::string unit;
-            while (f >> key >> val_kb >> unit) {
-                if (key == "MemAvailable:") return val_kb * 1024ULL;
-            }
-            return 0;
-        };
-        const uint64_t avail_ram = query_host_avail_bytes();
-        const uint64_t headroom = 2ULL * 1024ULL * 1024ULL * 1024ULL;
-        const bool copy_to_ram = (ple_wt->nbytes <= 64ULL * 1024ULL * 1024ULL) ||
-                                 (avail_ram >= ple_wt->nbytes + headroom);
+        const uint64_t avail_ram = query_host_mem_available_bytes();
+        bool any_uma_gpu = (emb_dev_is_gpu && plan.embed_device->info().unified_memory);
+        for (Device* d : plan.active_devices) {
+            if (d && d->info().kind != DeviceKind::Cpu && d->info().unified_memory) any_uma_gpu = true;
+        }
+        const bool copy_to_ram = should_preload_ple_to_ram(
+            ple_wt->nbytes, avail_ram, total_archive_bytes, free_vram_start, any_uma_gpu);
 
         const uint32_t rdim = static_cast<uint32_t>(ple_wt->shape.back());
         uint64_t nrows = 1;
