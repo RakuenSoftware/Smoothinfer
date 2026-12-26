@@ -504,6 +504,18 @@ public:
         (void)tokens; (void)hidden_dim; (void)hc_count; (void)eps; (void)emit_q8;
         return Status::unimplemented(info().id + ": op_allreduce_static_hc_write_read_peer_pair not implemented");
     }
+    // Fused 2-GPU P2P BF16 AllReduce + RMSNorm + optional Q8_1 (NemoChonk latent MoE routed_norm: eliminates 28 launches/step!).
+    virtual Status op_allreduce_rmsnorm_q8_peer_pair(
+        Device& peer,
+        const Buffer& x0, const Buffer& x1,
+        const Buffer& w0, const Buffer& w1,
+        Buffer& y0, Buffer& y1,
+        uint32_t rows, uint32_t cols,
+        float eps, bool add_one, bool emit_q8) {
+        (void)peer; (void)x0; (void)x1; (void)w0; (void)w1; (void)y0; (void)y1;
+        (void)rows; (void)cols; (void)eps; (void)add_one; (void)emit_q8;
+        return Status::unimplemented(info().id + ": op_allreduce_rmsnorm_q8_peer_pair not implemented");
+    }
     // Fused 2-GPU P2P BF16 AllReduce + PostNorm + Residual Add + Next PreNorm (+ optional FP16x2 prequant).
     virtual Status op_allreduce_postnorm_add_prenorm_peer_pair(
         Device& peer,

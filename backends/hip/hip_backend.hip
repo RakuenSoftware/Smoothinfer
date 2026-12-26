@@ -875,6 +875,177 @@ k_p2p_ar_static_hc_write_read_2rank_bf16(const float* __restrict__ my_y,
     }
 }
 
+// Wave I1: Fused 2-GPU P2P BF16 AllReduce + RMSNorm + Q8_1 (NemoChonk latent MoE routed_norm: cols=768, M<=8!).
+// Grid = (rows), block = 256 (supports cols <= 2048, (cols & 31) == 0).
+__global__ void __launch_bounds__(256)
+k_p2p_ar_rmsnorm_q8_2rank_bf16(const float* __restrict__ my_x,
+                               const float* __restrict__ W_norm,
+                               float* __restrict__ Y_out,
+                               RadGgmlQ8_1* __restrict__ Q8_out,
+                               uint32_t* my_rx_base,
+                               uint32_t* peer_rx_base,
+                               uint32_t* my_flags,
+                               uint32_t* peer_flags,
+                               uint32_t* my_ctrs,
+                               uint32_t rows, uint32_t cols,
+                               float eps, uint32_t add_one, uint32_t slot_stride_u32) {
+    const uint32_t t = blockIdx.x;
+    if (t >= rows) return;
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t warp = tid >> 5u;
+    const uint32_t lane = tid & 31u;
+    const uint32_t q4_count = cols >> 3u; // <= 256 for cols <= 2048
+    const uint32_t h4       = cols >> 2u; // <= 512 for cols <= 2048
+
+    __shared__ uint32_t s_seq;
+    __shared__ uint32_t s_slot;
+    __shared__ uint32_t s_red[8];
+    __shared__ uint32_t s_ok;
+    __shared__ float    s_y[2048];
+    __shared__ float    s_w[8];
+
+    const uint32_t nb = gridDim.x;
+    uint32_t* const par = my_ctrs + kP2pMaxBlocks;
+    if (tid == 0u)  s_seq  = atomicAdd(&my_ctrs[t], 1u) + 1u;
+    if (tid == 32u) s_slot = (atomicAdd(&par[t], 1u) + 1u) & 1u;
+    for (uint32_t j = t + (tid + 1u) * nb; j < kP2pMaxBlocks; j += 256u * nb) {
+        atomicAdd(&par[j], 1u);
+    }
+    p2p_lds_barrier();
+
+    const uint32_t seq  = s_seq;
+    const uint32_t slot = s_slot;
+    uint32_t* tx_dst = peer_rx_base + static_cast<std::size_t>(slot) * slot_stride_u32;
+    const uint32_t* rx_src = my_rx_base + static_cast<std::size_t>(slot) * slot_stride_u32;
+
+    const uint32_t q4_beg = t * q4_count;
+    float4 my_v0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 my_v1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    uint32_t tx_chk = 0u;
+    if (tid < q4_count) {
+        const uint32_t q = q4_beg + tid;
+        const float4* a4 = reinterpret_cast<const float4*>(my_x + (q << 3u));
+        my_v0 = a4[0];
+        my_v1 = a4[1];
+        uint4 pk;
+        pk.x = p2p_f32_to_bf16_bits(my_v0.x) | (p2p_f32_to_bf16_bits(my_v0.y) << 16u);
+        pk.y = p2p_f32_to_bf16_bits(my_v0.z) | (p2p_f32_to_bf16_bits(my_v0.w) << 16u);
+        pk.z = p2p_f32_to_bf16_bits(my_v1.x) | (p2p_f32_to_bf16_bits(my_v1.y) << 16u);
+        pk.w = p2p_f32_to_bf16_bits(my_v1.z) | (p2p_f32_to_bf16_bits(my_v1.w) << 16u);
+        reinterpret_cast<uint4*>(tx_dst)[q] = pk;
+        const uint32_t idx = q << 2u;
+        tx_chk = p2p_mix32(pk.x, idx) + p2p_mix32(pk.y, idx + 1u) +
+                 p2p_mix32(pk.z, idx + 2u) + p2p_mix32(pk.w, idx + 3u);
+    }
+    #pragma unroll
+    for (int sh = 16; sh > 0; sh >>= 1) tx_chk += __shfl_xor(tx_chk, sh, 32);
+    if (lane == 0u) s_red[warp] = tx_chk;
+    p2p_wait_stores();
+    p2p_lds_barrier();
+    if (tid == 0u) {
+        uint32_t tot = 0u;
+        #pragma unroll
+        for (uint32_t w = 0u; w < 8u; ++w) tot += s_red[w];
+        __hip_atomic_store(&peer_flags[kP2pMaxBlocks + slot * kP2pMaxBlocks + t],
+                           tot + seq * kP2pChkSalt, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+    }
+
+    // Overlap W_norm DRAM preload with peer PCIe RTT!
+    const float4* WN_4 = reinterpret_cast<const float4*>(W_norm);
+    const uint32_t i0 = tid;
+    const uint32_t i1 = tid + 256u;
+    float4 nw_a = (i0 < h4) ? WN_4[i0] : make_float4(0,0,0,0);
+    float4 nw_b = (i1 < h4) ? WN_4[i1] : make_float4(0,0,0,0);
+
+    const unsigned long long t0 = wall_clock64();
+    uint4 rx = make_uint4(0u, 0u, 0u, 0u);
+    for (;;) {
+        const uint32_t want = (tid == 0u)
+            ? __hip_atomic_load(&my_flags[kP2pMaxBlocks + slot * kP2pMaxBlocks + t],
+                                __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM)
+            : 0u;
+        uint32_t h_chk = 0u;
+        if (tid < q4_count) {
+            const uint32_t q = q4_beg + tid;
+            rx = p2p_ld_u4_uncached(rx_src, q);
+            const uint32_t idx = q << 2u;
+            h_chk = p2p_mix32(rx.x, idx) + p2p_mix32(rx.y, idx + 1u) +
+                    p2p_mix32(rx.z, idx + 2u) + p2p_mix32(rx.w, idx + 3u);
+        }
+        #pragma unroll
+        for (int sh = 16; sh > 0; sh >>= 1) h_chk += __shfl_xor(h_chk, sh, 32);
+        if (lane == 0u) s_red[warp] = h_chk;
+        p2p_lds_barrier();
+        if (tid == 0u) {
+            uint32_t tot = 0u;
+            #pragma unroll
+            for (uint32_t w = 0u; w < 8u; ++w) tot += s_red[w];
+            const bool ok = ((tot + seq * kP2pChkSalt) == want);
+            if (!ok && (wall_clock64() - t0 > 200000000ull)) __builtin_trap();
+            s_ok = ok ? 1u : 0u;
+        }
+        p2p_lds_barrier();
+        if (s_ok) break;
+        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
+        __builtin_amdgcn_s_sleep(1);
+    }
+
+    if (tid < q4_count) {
+        my_v0.x += p2p_bf16_bits_to_f32(rx.x & 0xFFFFu);
+        my_v0.y += p2p_bf16_bits_to_f32(rx.x >> 16u);
+        my_v0.z += p2p_bf16_bits_to_f32(rx.y & 0xFFFFu);
+        my_v0.w += p2p_bf16_bits_to_f32(rx.y >> 16u);
+        my_v1.x += p2p_bf16_bits_to_f32(rx.z & 0xFFFFu);
+        my_v1.y += p2p_bf16_bits_to_f32(rx.z >> 16u);
+        my_v1.z += p2p_bf16_bits_to_f32(rx.w & 0xFFFFu);
+        my_v1.w += p2p_bf16_bits_to_f32(rx.w >> 16u);
+        float4* sy4 = reinterpret_cast<float4*>(s_y);
+        sy4[tid * 2u + 0u] = my_v0;
+        sy4[tid * 2u + 1u] = my_v1;
+    }
+    p2p_lds_barrier();
+
+    const float4* sy4 = reinterpret_cast<const float4*>(s_y);
+    float4 ya = make_float4(0,0,0,0), yb = make_float4(0,0,0,0);
+    float local_ss = 0.0f;
+    if (i0 < h4) {
+        ya = sy4[i0];
+        local_ss += fmaf(ya.x, ya.x, fmaf(ya.y, ya.y, fmaf(ya.z, ya.z, ya.w * ya.w)));
+    }
+    if (i1 < h4) {
+        yb = sy4[i1];
+        local_ss += fmaf(yb.x, yb.x, fmaf(yb.y, yb.y, fmaf(yb.z, yb.z, yb.w * yb.w)));
+    }
+    #pragma unroll
+    for (int sh = 16; sh > 0; sh >>= 1) local_ss += si::gpu::subwarp32_xor(local_ss, sh);
+    if (lane == 0u) s_w[warp] = local_ss;
+    p2p_lds_barrier();
+
+    float tot = (lane < 8u) ? s_w[lane] : 0.0f;
+    #pragma unroll
+    for (int sh = 16; sh > 0; sh >>= 1) tot += si::gpu::subwarp32_xor(tot, sh);
+    const float inv_rms = rsqrtf(tot / static_cast<float>(cols) + eps);
+    const float wadd = add_one ? 1.0f : 0.0f;
+
+    float4* out_t4 = reinterpret_cast<float4*>(Y_out + static_cast<std::size_t>(t) * cols);
+    const uint32_t n_blks = cols >> 5u;
+    RadGgmlQ8_1* q8_t = Q8_out ? (Q8_out + static_cast<std::size_t>(t) * n_blks) : nullptr;
+    if (i0 < h4) {
+        const float4 ov = make_float4(
+            ya.x * inv_rms * (nw_a.x + wadd), ya.y * inv_rms * (nw_a.y + wadd),
+            ya.z * inv_rms * (nw_a.z + wadd), ya.w * inv_rms * (nw_a.w + wadd));
+        out_t4[i0] = ov;
+        if (q8_t) si::gpu::q8_1_emit_8lane_f4(ov, &q8_t[i0 >> 3u], i0 & 7u);
+    }
+    if (i1 < h4) {
+        const float4 ov = make_float4(
+            yb.x * inv_rms * (nw_b.x + wadd), yb.y * inv_rms * (nw_b.y + wadd),
+            yb.z * inv_rms * (nw_b.z + wadd), yb.w * inv_rms * (nw_b.w + wadd));
+        out_t4[i1] = ov;
+        if (q8_t) si::gpu::q8_1_emit_8lane_f4(ov, &q8_t[i1 >> 3u], i1 & 7u);
+    }
+}
+
 // Direct 2-GPU P2P in-place sum kernel: reads peer BAR via float4, writes sum to both GPUs!
 __global__ void __launch_bounds__(256)
 k_p2p_allreduce_pair_f32(float* __restrict__ a, float* __restrict__ b, uint32_t count) {
@@ -3119,6 +3290,53 @@ public:
         return st;
     }
 
+    Status op_allreduce_rmsnorm_q8_peer_pair(
+        Device& peer_base,
+        const Buffer& x0, const Buffer& x1,
+        const Buffer& w0, const Buffer& w1,
+        Buffer& y0, Buffer& y1,
+        uint32_t rows, uint32_t cols,
+        float eps, bool add_one, bool emit_q8) override {
+        auto* peer = dynamic_cast<HipDevice*>(&peer_base);
+        const uint32_t count = rows * cols;
+        const uint32_t pairs = (count + 1u) >> 1u;
+        if (!peer || !can_access_peer(*peer) || !p2p_rx_bf16_ || !peer->p2p_rx_bf16_ ||
+            !p2p_flags_ || !peer->p2p_flags_ || !p2p_ctrs_ || !peer->p2p_ctrs_ ||
+            rows == 0u || rows > 8u || rows > kP2pMaxBlocks ||
+            cols == 0u || cols > 2048u || (cols & 31u) != 0u ||
+            pairs > kP2pSlotStrideU32) {
+            return Status::unimplemented("HIP fused P2P AR+RMSNorm+Q8 unavailable");
+        }
+        const std::size_t q8_b = static_cast<std::size_t>(rows) * (cols >> 5u) * sizeof(RadGgmlQ8_1);
+        auto launch_rank = [&](HipDevice* d, HipDevice* pr, const Buffer& x, const Buffer& w, Buffer& y) -> Status {
+            (void)hipSetDevice(d->dev_id_);
+            RadGgmlQ8_1* q8_p = nullptr;
+            PreqSlot* s = nullptr;
+            if (emit_q8) {
+                s = d->preq_alloc(y.native_handle(), q8_b);
+                if (s) q8_p = static_cast<RadGgmlQ8_1*>(s->buf->native_handle());
+            }
+            if (!q8_p) d->preq_invalidate(y.native_handle());
+            hipLaunchKernelGGL(k_p2p_ar_rmsnorm_q8_2rank_bf16,
+                               dim3(rows), dim3(256u), 0, d->stream_->handle(),
+                               static_cast<const float*>(x.native_handle()),
+                               static_cast<const float*>(w.native_handle()),
+                               static_cast<float*>(y.native_handle()), q8_p,
+                               d->p2p_rx_bf16_, pr->p2p_rx_bf16_,
+                               d->p2p_flags_, pr->p2p_flags_, d->p2p_ctrs_,
+                               rows, cols, eps, add_one ? 1u : 0u, kP2pSlotStrideU32);
+            Status st = d->check_launch();
+            if (!st) return st;
+            if (q8_p) d->preq_commit(s, y.native_handle(), rows, cols, 1u);
+            return Status::ok();
+        };
+        Status st = launch_rank(this, peer, x0, w0, y0);
+        if (!st) return st;
+        st = launch_rank(peer, this, x1, w1, y1);
+        (void)hipSetDevice(dev_id_);
+        return st;
+    }
+
     Status op_allreduce_postnorm_add_prenorm_peer_pair(
         Device& peer_base,
         Buffer& x0, Buffer& x1,
@@ -4889,7 +5107,18 @@ public:
                                           (p.FF & 31u) == 0u && p.FF <= 2048u;
             uint64_t* act_mask_pre = use_split_mx_pre ? reinterpret_cast<uint64_t*>(
                 reinterpret_cast<uint8_t*>(act_ptr) + ((static_cast<std::size_t>(p.M) * p.top_k * p.FF * sizeof(uint16_t) + 7u) & ~std::size_t(7u))) : nullptr;
+            uint32_t* x_f16x2_pre = nullptr;
+            if (use_split_mx_pre) {
+                const std::size_t xf16_b = static_cast<std::size_t>((p.M * p.H) >> 1u) * sizeof(uint32_t);
+                if (!moe_x_f16_ || moe_x_f16_->size_bytes() < xf16_b) {
+                    auto qb = allocate(xf16_b, MemDomain::DeviceLocal);
+                    if (!qb) return qb.status();
+                    moe_x_f16_ = std::move(*qb);
+                }
+                x_f16x2_pre = static_cast<uint32_t*>(moe_x_f16_->native_handle());
+            }
             bool act_mask_zeroed = false;
+            bool x_f16_ready = false;
             if (fuse_topk_group && p.skip_neg_slots && expert_slot_map != nullptr) {
                 hipLaunchKernelGGL(si::gpu::k_moe_topk_group_cputail_msmall, dim3(1u), dim3(256u), 0, stream_->handle(),
                                    static_cast<const float*>(router_logits.native_handle()),
@@ -4905,8 +5134,9 @@ public:
                                    p.M, p.H, p.num_experts, p.top_k, max_active,
                                    p.sigmoid_gating ? 1u : 0u, p.norm_topk_prob ? 1u : 0u,
                                    p.router_bias_on_logits ? 1u : 0u, p.weights_scale,
-                                   act_mask_pre);
+                                   act_mask_pre, x_f16x2_pre);
                 act_mask_zeroed = (act_mask_pre != nullptr);
+                x_f16_ready = (x_f16x2_pre != nullptr);
             } else if (fuse_topk_group) {
                 hipLaunchKernelGGL(si::gpu::k_moe_topk_group_msmall, dim3(1u), dim3(256u), 0, stream_->handle(),
                                    static_cast<const float*>(router_logits.native_handle()),
@@ -4959,8 +5189,10 @@ public:
                         moe_x_f16_ = std::move(*qb);
                     }
                     uint32_t* x_f16x2 = static_cast<uint32_t*>(moe_x_f16_->native_handle());
-                    hipLaunchKernelGGL(si::gpu::k_f32_to_f16_vec2, dim3((x_pairs + 255u) / 256u), dim3(256u), 0, stream_->handle(),
-                                       static_cast<const float*>(x.native_handle()), x_f16x2, x_pairs);
+                    if (!x_f16_ready) {
+                        hipLaunchKernelGGL(si::gpu::k_f32_to_f16_vec2, dim3((x_pairs + 255u) / 256u), dim3(256u), 0, stream_->handle(),
+                                           static_cast<const float*>(x.native_handle()), x_f16x2, x_pairs);
+                    }
                     if (!act_mask_zeroed) {
                         (void)hipMemsetAsync(act_mask_ptr, 0, static_cast<std::size_t>(p.M) * p.top_k * sizeof(uint64_t), stream_->handle());
                     }

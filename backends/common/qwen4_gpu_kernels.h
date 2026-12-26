@@ -6602,7 +6602,8 @@ k_moe_topk_group_cputail_msmall(const float* __restrict__ Logits,
                                 uint32_t M, uint32_t H, uint32_t E, uint32_t top_k, uint32_t max_active,
                                 uint32_t sigmoid_gating, uint32_t norm_topk,
                                 uint32_t bias_on_logits, float weights_scale,
-                                uint64_t* __restrict__ ActMaskZero = nullptr) {
+                                uint64_t* __restrict__ ActMaskZero = nullptr,
+                                uint32_t* __restrict__ XF16Out = nullptr) {
     const uint32_t tid  = threadIdx.x;
     const uint32_t warp = tid >> 5u;
     const uint32_t lane = tid & 31u;
@@ -6747,6 +6748,15 @@ k_moe_topk_group_cputail_msmall(const float* __restrict__ Logits,
         if (ActMaskZero && ztid < n_pairs) {
             ActMaskZero[ztid] = 0ULL;
         }
+        if (XF16Out) {
+            const uint32_t x_pairs = (M * H) >> 1u;
+            const float2* x2 = reinterpret_cast<const float2*>(X);
+            for (uint32_t i = ztid; i < x_pairs; i += zero_threads) {
+                const float2 fv = x2[i];
+                const half2 hv = __floats2half2_rn(fv.x, fv.y);
+                XF16Out[i] = *reinterpret_cast<const uint32_t*>(&hv);
+            }
+        }
     }
     __syncthreads();
 
@@ -6809,6 +6819,15 @@ k_moe_topk_group_cputail_msmall(const float* __restrict__ Logits,
         }
         if (ActMaskZero && tid < n_pairs) {
             ActMaskZero[tid] = 0ULL;
+        }
+        if (XF16Out) {
+            const uint32_t x_pairs = (M * H) >> 1u;
+            const float2* x2 = reinterpret_cast<const float2*>(X);
+            for (uint32_t i = tid; i < x_pairs; i += 256u) {
+                const float2 fv = x2[i];
+                const half2 hv = __floats2half2_rn(fv.x, fv.y);
+                XF16Out[i] = *reinterpret_cast<const uint32_t*>(&hv);
+            }
         }
     }
 

@@ -6243,6 +6243,61 @@ k_gemv_bf16_a16_rdna3_sk2(const uint4* __restrict__ A8, const uint8_t* __restric
 #endif
 }
 
+// Wave I2: RDNA3 1-Row-Per-Block (256 threads) Small-N (N <= 512) BF16 GEMV reading F32 A directly from L2!
+// Eliminates the separate k_f32_to_bf16_vec8 launch on small routers (e.g. NemoChonk N=128, K=3072: -28 launches/step!).
+template <uint32_t M_FIXED>
+__global__ void __launch_bounds__(256)
+k_gemv_bf16_f32in_rdna3_1row(const float* __restrict__ A, const uint8_t* __restrict__ B, float* __restrict__ C,
+                             uint32_t N, uint32_t K, float alpha, float beta) {
+#if SI_HIP_HAS_RDNA3_FDOT2
+    const uint32_t col = blockIdx.x;
+    if (col >= N) return;
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t warp = tid >> 5u;
+    const uint32_t lane = tid & 31u;
+
+    const uint4* b8 = reinterpret_cast<const uint4*>(
+        reinterpret_cast<const uint16_t*>(B) + static_cast<std::size_t>(col) * K);
+    const float4* a4_base = reinterpret_cast<const float4*>(A);
+    const uint32_t k8 = K >> 3u;
+    const uint32_t k4 = K >> 2u;
+    float acc[M_FIXED];
+    #pragma unroll
+    for (uint32_t m = 0u; m < M_FIXED; ++m) acc[m] = 0.0f;
+
+    for (uint32_t i = tid; i < k8; i += 256u) {
+        const uint4 bv = rdna3_ld_u4_nt(b8 + i);
+        #pragma unroll
+        for (uint32_t m = 0u; m < M_FIXED; ++m) {
+            const float4* am = a4_base + static_cast<std::size_t>(m) * k4 + (i << 1u);
+            const float4 v0 = am[0u];
+            const float4 v1 = am[1u];
+            acc[m] = rdna3_fdot2_bf16_u32(rdna3_f32x2_to_bf16x2(v0.x, v0.y), bv.x, acc[m]);
+            acc[m] = rdna3_fdot2_bf16_u32(rdna3_f32x2_to_bf16x2(v0.z, v0.w), bv.y, acc[m]);
+            acc[m] = rdna3_fdot2_bf16_u32(rdna3_f32x2_to_bf16x2(v1.x, v1.y), bv.z, acc[m]);
+            acc[m] = rdna3_fdot2_bf16_u32(rdna3_f32x2_to_bf16x2(v1.z, v1.w), bv.w, acc[m]);
+        }
+    }
+    __shared__ float s_w[M_FIXED][8];
+    #pragma unroll
+    for (uint32_t m = 0u; m < M_FIXED; ++m) {
+        const float wsum = subwarp32_sum(acc[m]);
+        if (lane == 0u) s_w[m][warp] = wsum;
+    }
+    __syncthreads();
+    if (tid < M_FIXED) {
+        const float sum = ((s_w[tid][0] + s_w[tid][1]) + (s_w[tid][2] + s_w[tid][3])) +
+                          ((s_w[tid][4] + s_w[tid][5]) + (s_w[tid][6] + s_w[tid][7]));
+        const std::size_t oi = static_cast<std::size_t>(tid) * N + col;
+        float val = alpha * sum;
+        if (beta != 0.0f) val += beta * C[oi];
+        C[oi] = val;
+    }
+#else
+    (void)A; (void)B; (void)C; (void)N; (void)K; (void)alpha; (void)beta;
+#endif
+}
+
 // RDNA3 1-Row-Per-Block (256 threads) Small-N (N <= 1024) BF16 GEMV on Pre-Converted BF16 Activations!
 template <uint32_t M_FIXED>
 __global__ void __launch_bounds__(256)
@@ -9458,6 +9513,17 @@ inline bool launch_ggml_gemm(DType dt, StreamT stream, GpuMmaKind mma_kind,
         }
         if ((dt == DType::BF16 || dt == DType::F16) && (K & 7u) == 0u && M < 16u) {
 #if defined(__HIPCC__)
+            if (dt == DType::BF16 && mma_kind == GpuMmaKind::Rdna3Wmma && M >= 1u && M <= 6u && N <= 512u && !skip_a_preq) {
+                auto launch_bf16_f32 = [&]<uint32_t MF>() {
+                    k_gemv_bf16_f32in_rdna3_1row<MF><<<N, 256u, 0, stream>>>(A, B, C, N, K, alpha, beta);
+                };
+                if (M == 1u) { launch_bf16_f32.template operator()<1u>(); return true; }
+                if (M == 2u) { launch_bf16_f32.template operator()<2u>(); return true; }
+                if (M == 3u) { launch_bf16_f32.template operator()<3u>(); return true; }
+                if (M == 4u) { launch_bf16_f32.template operator()<4u>(); return true; }
+                if (M == 5u) { launch_bf16_f32.template operator()<5u>(); return true; }
+                if (M == 6u) { launch_bf16_f32.template operator()<6u>(); return true; }
+            }
             if (dt == DType::BF16 && mma_kind == GpuMmaKind::Rdna3Wmma && q8_scratch != nullptr && M >= 1u && M <= 6u) {
                 uint4* a_bf16 = reinterpret_cast<uint4*>(q8_scratch);
                 if (!skip_a_preq) {

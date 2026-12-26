@@ -3549,12 +3549,34 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_tp2(
             }
             tp_mark(tp_moe_ffn_ms);
 
-            // Latent MoE: P2P AllReduce latent -> BOTH GPUs run RMSNorm + HALF row-split latent_up concurrently -> 2D slice add into shexp_out -> 1 P2P AllReduce H!
+            // Latent MoE: Fused P2P AllReduce+RMSNorm+Q8_1 -> HALF row-split latent_up -> 1 P2P AllReduce H!
             if (is_latent_moe) {
-                std::vector<Buffer*> lat_ar = {lat_out[0].get(), lat_out[1].get()};
-                if (!(st = tp_full_comm_->all_reduce_sum(lat_ar, seq_q * exp_dim))) return st;
-                ++stats_.all_reduce_collectives;
-                stats_.cross_device_bytes += exp_bytes_tok * 2u;
+                BufferPtr lat_norm[2];
+                bool fused_lat_norm = false;
+                if (lws[0]->moe_routed_norm.buf && seq_q <= 8u && exp_dim <= 2048u && (exp_dim & 31u) == 0u) {
+                    auto ln0 = ensure_scratch(dev0, sc0.moe_latent_norm, exp_bytes_tok);
+                    auto ln1 = ensure_scratch(dev1, sc1.moe_latent_norm, exp_bytes_tok);
+                    if (ln0 && ln1) {
+                        Status fst = dev0.op_allreduce_rmsnorm_q8_peer_pair(
+                            dev1, *lat_out[0], *lat_out[1],
+                            *lws[0]->moe_routed_norm.buf, *lws[1]->moe_routed_norm.buf,
+                            **ln0, **ln1, seq_q, exp_dim,
+                            cfg_.rms_norm_eps, cfg_.rms_norm_add_one, true);
+                        if (fst) {
+                            lat_norm[0] = *ln0;
+                            lat_norm[1] = *ln1;
+                            fused_lat_norm = true;
+                            ++stats_.all_reduce_collectives;
+                            stats_.cross_device_bytes += exp_bytes_tok * 2u;
+                        }
+                    }
+                }
+                if (!fused_lat_norm) {
+                    std::vector<Buffer*> lat_ar = {lat_out[0].get(), lat_out[1].get()};
+                    if (!(st = tp_full_comm_->all_reduce_sum(lat_ar, seq_q * exp_dim))) return st;
+                    ++stats_.all_reduce_collectives;
+                    stats_.cross_device_bytes += exp_bytes_tok * 2u;
+                }
 
                 const uint32_t h0 = H / 2u;
                 const uint32_t h_cnts[2] = {h0, H - h0};
@@ -3562,7 +3584,9 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_tp2(
                 for (int r = 0; r < 2; ++r) {
                     auto& lw = *lws[r];
                     Buffer* lu_in = lat_out[r].get();
-                    if (lw.moe_routed_norm.buf) {
+                    if (fused_lat_norm) {
+                        lu_in = lat_norm[r].get();
+                    } else if (lw.moe_routed_norm.buf) {
                         auto ln = ensure_scratch(*devs[r], scs[r]->moe_latent_norm, exp_bytes_tok);
                         if (!ln) return ln.status();
                         if (!(st = devs[r]->op_rmsnorm(*streams[r], *lat_out[r], *lw.moe_routed_norm.buf, **ln,
