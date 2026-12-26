@@ -1,0 +1,133 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+
+// Native Vulkan Stacked-Expert NVFP4 Fused Gate + Up + SiLU/GeLU (2 rows/warp = 8 rows/WG):
+// Grid = ((FF + 7) / 8, top_k, M), local_size = (32, 4, 1).
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer BufX      { vec4  X4[]; };
+layout(set = 0, binding = 1) readonly buffer BufTopIds { int   TopIds[]; };
+layout(set = 0, binding = 2) readonly buffer BufGate   { uvec2 Gate2[]; };
+layout(set = 0, binding = 3) readonly buffer BufUp     { uvec2 Up2[]; };
+layout(set = 0, binding = 4) writeonly buffer BufAct   { float Act[]; };
+
+layout(push_constant) uniform Push {
+    uint M;
+    uint H;
+    uint FF;
+    uint top_k;
+    uint use_gelu;
+} pc;
+
+shared uint sNvfp4Pair[256u];
+const uint kFp4HiByte[8] = uint[8](0x00u, 0x38u, 0x3Cu, 0x3Eu, 0x40u, 0x42u, 0x44u, 0x46u);
+
+uint make_nvfp4_pair(uint b8) {
+    uint lo = b8 & 0x0Fu;
+    uint hi = b8 >> 4u;
+    uint h0 = (kFp4HiByte[lo & 7u] | ((lo & 8u) << 4u)) << 8u;
+    uint h1 = (kFp4HiByte[hi & 7u] | ((hi & 8u) << 4u)) << 24u;
+    return h0 | h1;
+}
+
+vec2 pair_f32(uint b8) {
+    uint u = sNvfp4Pair[b8];
+    return vec2(uint16BitsToFloat16(u16vec2(uint16_t(u & 0xFFFFu), uint16_t(u >> 16u))));
+}
+
+float fp8_e4m3_pos_to_f32(uint u) {
+    uint v = u & 0x7Fu;
+    uint e = (v >> 3u) & 0x0Fu;
+    uint m = v & 0x07u;
+    if (e == 0u) return float(m) * (1.0 / 512.0);
+    return uintBitsToFloat(((e + 120u) << 23u) | (m << 20u));
+}
+
+float dot8_fast(vec4 x0, vec4 x1, uint w) {
+    vec2 s = x0.xy * pair_f32( w         & 0xFFu);
+    s = fma(x0.zw, pair_f32((w >>  8u) & 0xFFu), s);
+    s = fma(x1.xy, pair_f32((w >> 16u) & 0xFFu), s);
+    s = fma(x1.zw, pair_f32( w >> 24u         ), s);
+    return s.x + s.y;
+}
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint ly   = gl_LocalInvocationID.y;
+    uint tid  = ly * 32u + lane;
+    sNvfp4Pair[tid]        = make_nvfp4_pair(tid);
+    sNvfp4Pair[tid + 128u] = make_nvfp4_pair(tid + 128u);
+    barrier();
+
+    uint n0 = (gl_WorkGroupID.x * 4u + ly) * 2u;
+    uint k  = gl_WorkGroupID.y;
+    uint m  = gl_WorkGroupID.z;
+    if (n0 >= pc.FF || k >= pc.top_k || m >= pc.M) return;
+    bool has1 = (n0 + 1u < pc.FF);
+
+    uint out_row = (m * pc.top_k + k) * pc.FF;
+    int eid = TopIds[m * pc.top_k + k];
+    if (eid < 0) {
+        if (lane == 0u) {
+            Act[out_row + n0] = 0.0;
+            if (has1) Act[out_row + n0 + 1u] = 0.0;
+        }
+        return;
+    }
+
+    uint nb64   = pc.H >> 6u;
+    uint row_v2 = nb64 * 5u;
+    uint exp_v2 = pc.FF * row_v2;
+    uint base0  = uint(eid) * exp_v2 + n0 * row_v2;
+    uint base1  = has1 ? (base0 + row_v2) : base0;
+    uint x_base = m * (pc.H >> 2u);
+    uint sb     = lane & 3u;
+    uint grp0   = lane & ~3u;
+
+    float ag0 = 0.0, au0 = 0.0, ag1 = 0.0, au1 = 0.0;
+    for (uint blk = lane >> 2u; blk < nb64; blk += 8u) {
+        uint b0 = base0 + blk * 5u;
+        uint b1 = base1 + blk * 5u;
+        uvec2 hg0 = (sb == 0u) ? Gate2[b0] : uvec2(0u);
+        uvec2 hu0 = (sb == 0u) ? Up2[b0]   : uvec2(0u);
+        uvec2 wg0 = Gate2[b0 + 1u + sb];
+        uvec2 wu0 = Up2[b0 + 1u + sb];
+        uvec2 hg1 = (has1 && sb == 0u) ? Gate2[b1] : uvec2(0u);
+        uvec2 hu1 = (has1 && sb == 0u) ? Up2[b1]   : uvec2(0u);
+        uvec2 wg1 = has1 ? Gate2[b1 + 1u + sb] : uvec2(0u);
+        uvec2 wu1 = has1 ? Up2[b1 + 1u + sb]   : uvec2(0u);
+
+        uint ab = x_base + (blk << 4u) + (sb << 2u);
+        vec4 x0 = X4[ab + 0u], x1 = X4[ab + 1u], x2 = X4[ab + 2u], x3 = X4[ab + 3u];
+
+        float scg0 = uintBitsToFloat(subgroupShuffle(hg0.x, grp0)) * fp8_e4m3_pos_to_f32((subgroupShuffle(hg0.y, grp0) >> (sb * 8u)) & 0xFFu);
+        float scu0 = uintBitsToFloat(subgroupShuffle(hu0.x, grp0)) * fp8_e4m3_pos_to_f32((subgroupShuffle(hu0.y, grp0) >> (sb * 8u)) & 0xFFu);
+        ag0 = fma(dot8_fast(x0, x1, wg0.x) + dot8_fast(x2, x3, wg0.y), scg0, ag0);
+        au0 = fma(dot8_fast(x0, x1, wu0.x) + dot8_fast(x2, x3, wu0.y), scu0, au0);
+
+        if (has1) {
+            float scg1 = uintBitsToFloat(subgroupShuffle(hg1.x, grp0)) * fp8_e4m3_pos_to_f32((subgroupShuffle(hg1.y, grp0) >> (sb * 8u)) & 0xFFu);
+            float scu1 = uintBitsToFloat(subgroupShuffle(hu1.x, grp0)) * fp8_e4m3_pos_to_f32((subgroupShuffle(hu1.y, grp0) >> (sb * 8u)) & 0xFFu);
+            ag1 = fma(dot8_fast(x0, x1, wg1.x) + dot8_fast(x2, x3, wg1.y), scg1, ag1);
+            au1 = fma(dot8_fast(x0, x1, wu1.x) + dot8_fast(x2, x3, wu1.y), scu1, au1);
+        }
+    }
+    float g0 = subgroupAdd(ag0), u0 = subgroupAdd(au0);
+    float g1 = has1 ? subgroupAdd(ag1) : 0.0;
+    float u1 = has1 ? subgroupAdd(au1) : 0.0;
+    if (lane == 0u) {
+        float a0 = (pc.use_gelu != 0u)
+            ? (0.5 * g0 * (1.0 + tanh(0.7978845608 * (g0 + 0.044715 * g0 * g0 * g0))))
+            : (g0 / (1.0 + exp(-g0)));
+        Act[out_row + n0] = a0 * u0;
+        if (has1) {
+            float a1 = (pc.use_gelu != 0u)
+                ? (0.5 * g1 * (1.0 + tanh(0.7978845608 * (g1 + 0.044715 * g1 * g1 * g1))))
+                : (g1 / (1.0 + exp(-g1)));
+            Act[out_row + n0 + 1u] = a1 * u1;
+        }
+    }
+}

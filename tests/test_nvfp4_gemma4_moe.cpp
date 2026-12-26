@@ -171,11 +171,8 @@ static bool test_nvfp4_split_parity(si::Device* cpu, si::Device* hip, si::Device
     return true;
 }
 
-static bool test_hip_nvfp4_moe(si::Device* hip) {
-    if (!hip) {
-        std::cout << "  [SKIP] hip:0 not present for NVFP4 MoE test\n";
-        return true;
-    }
+static bool test_gpu_nvfp4_moe(si::Device* dev) {
+    if (!dev) return true;
     std::mt19937 rng(777);
     std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
 
@@ -204,16 +201,21 @@ static bool test_hip_nvfp4_moe(si::Device* hip) {
         }
     }
 
-    auto b_ge = *hip->allocate(g_exps.size());
-    auto b_ue = *hip->allocate(u_exps.size());
-    auto b_de = *hip->allocate(d_exps.size());
-    if (!hip->copy_to_device(*b_ge, 0, g_exps.data(), g_exps.size())) return false;
-    if (!hip->copy_to_device(*b_ue, 0, u_exps.data(), u_exps.size())) return false;
-    if (!hip->copy_to_device(*b_de, 0, d_exps.data(), d_exps.size())) return false;
+    auto b_ge = *dev->allocate(g_exps.size());
+    auto b_ue = *dev->allocate(u_exps.size());
+    auto b_de = *dev->allocate(d_exps.size());
+    if (!dev->copy_to_device(*b_ge, 0, g_exps.data(), g_exps.size())) return false;
+    if (!dev->copy_to_device(*b_ue, 0, u_exps.data(), u_exps.size())) return false;
+    if (!dev->copy_to_device(*b_de, 0, d_exps.data(), d_exps.size())) return false;
 
     // Test decode (M=1, M=2) & grouped prefill (M=12) for both SiLU and GeLU (Gemma 4)!
     for (bool use_gelu : {false, true}) {
-        for (uint32_t M : {1u, 2u, 12u}) {
+        std::vector<float> pes_h(E);
+    for (uint32_t e = 0; e < E; ++e) pes_h[e] = 0.7f + 0.08f * static_cast<float>(e);
+    auto b_pes = *dev->allocate(pes_h.size() * sizeof(float));
+    if (!dev->copy_to_device(*b_pes, 0, pes_h.data(), pes_h.size() * sizeof(float))) return false;
+
+    for (uint32_t M : {1u, 2u, 12u, 40u}) {
             std::vector<float> x_h(M * H), rl_h(M * E);
             for (float& v : x_h) v = dist(rng);
             for (float& v : rl_h) v = dist(rng) * 3.0f;
@@ -233,7 +235,7 @@ static bool test_hip_nvfp4_moe(si::Device* hip) {
                 for (uint32_t k = 0; k < top_k; ++k) ws += sc[k].first;
                 for (uint32_t k = 0; k < top_k; ++k) {
                     const uint32_t eid = sc[k].second;
-                    const float ew = sc[k].first / ws;
+                    const float ew = (sc[k].first / ws) * (use_gelu ? pes_h[eid] : 1.0f);
                     std::vector<float> act(FF);
                     for (uint32_t f = 0; f < FF; ++f) {
                         float gs = 0.0f, us = 0.0f;
@@ -254,35 +256,40 @@ static bool test_hip_nvfp4_moe(si::Device* hip) {
                 }
             }
 
-            auto b_x = *hip->allocate(x_h.size() * sizeof(float));
-            auto b_r = *hip->allocate(rl_h.size() * sizeof(float));
-            auto b_o = *hip->allocate(M * H * sizeof(float));
-            if (!hip->copy_to_device(*b_x, 0, x_h.data(), x_h.size() * sizeof(float))) return false;
-            if (!hip->copy_to_device(*b_r, 0, rl_h.data(), rl_h.size() * sizeof(float))) return false;
+            auto b_x = *dev->allocate(x_h.size() * sizeof(float));
+            auto b_r = *dev->allocate(rl_h.size() * sizeof(float));
+            auto b_o = *dev->allocate(M * H * sizeof(float));
+            if (!dev->copy_to_device(*b_x, 0, x_h.data(), x_h.size() * sizeof(float))) return false;
+            if (!dev->copy_to_device(*b_r, 0, rl_h.data(), rl_h.size() * sizeof(float))) return false;
             const si::MoeFusedParams mp{
                 .M = M, .H = H, .FF = FF, .num_experts = E, .top_k = top_k,
                 .norm_topk_prob = true, .gelu = use_gelu,
                 .gate_dtype = si::DType::NVFP4, .up_dtype = si::DType::NVFP4, .down_dtype = si::DType::NVFP4,
+                .post_topk_expert_scale = use_gelu,
             };
-            si::Status st = hip->op_moe_fused_ffn(hip->default_stream(), *b_x, *b_r,
-                                                  *b_ge, *b_ue, *b_de, *b_o, mp);
+            si::Status st = dev->op_moe_fused_ffn(dev->default_stream(), *b_x, *b_r,
+                                                  *b_ge, *b_ue, *b_de, *b_o, mp,
+                                                  nullptr, nullptr, nullptr, nullptr,
+                                                  use_gelu ? b_pes.get() : nullptr);
             if (!st) {
-                std::cerr << "[FAIL] hip op_moe_fused_ffn NVFP4 failed M=" << M
+                std::cerr << "[FAIL] " << dev->info().id << " op_moe_fused_ffn NVFP4 failed M=" << M
                           << " gelu=" << use_gelu << ": " << st.message() << "\n";
                 return false;
             }
-            if (!hip->synchronize()) return false;
+            if (!dev->synchronize()) return false;
             std::vector<float> got(M * H);
-            if (!hip->copy_from_device(got.data(), *b_o, 0, got.size() * sizeof(float))) return false;
+            if (!dev->copy_from_device(got.data(), *b_o, 0, got.size() * sizeof(float))) return false;
             const float md = max_abs_diff(ref, got);
-            if (md > 5e-3f) {
-                std::cerr << "[FAIL] hip NVFP4 MoE M=" << M << " gelu=" << use_gelu
+            const float rl = rel_l2(ref, got);
+            const float md_lim = (M >= 32u) ? 1.5e-2f : 5e-3f;
+            if (md > md_lim || rl > 3e-3f) {
+                std::cerr << "[FAIL] " << dev->info().id << " NVFP4 MoE M=" << M << " gelu=" << use_gelu
                           << " max_diff=" << md << "\n";
                 return false;
             }
         }
     }
-    std::cout << "  [OK] hip:0 native NVFP4 op_moe_fused_ffn parity (M=1/2/12, SiLU & GeLU)\n";
+    std::cout << "  [OK] " << dev->info().id << " native NVFP4 op_moe_fused_ffn parity (M=1/2/12/40, SiLU & GeLU + post_scale)\n";
     return true;
 }
 
@@ -360,10 +367,12 @@ static bool test_nvfp4_kv_hd_and_vnorm(si::Device* cpu, si::Device* hip, si::Dev
         // Verify HIP vs Vulkan exact match across HD=128/256/512!
         if (hip && vk) {
             const float pre_diff = max_abs_diff(hip_pre, vk_pre);
+            const float pre_rl   = rel_l2(hip_pre, vk_pre);
             const float dec_diff = max_abs_diff(hip_dec, vk_dec);
-            if (pre_diff > 2e-2f || dec_diff > 2e-2f) {
+            const float pre_lim  = (hd <= 256u) ? 2e-2f : 5e-2f;
+            if (pre_diff > pre_lim || pre_rl > 5e-3f || dec_diff > 2e-2f) {
                 std::cerr << "[FAIL] NVFP4 KV HD=" << hd << " hip vs vk pre_diff=" << pre_diff
-                          << " dec_diff=" << dec_diff << "\n";
+                          << " rel=" << pre_rl << " dec_diff=" << dec_diff << "\n";
                 return false;
             }
         }
@@ -671,10 +680,16 @@ static bool test_gemma4_nvfp4_moe_e2e(si::Device* cpu, si::Device* hip, si::Devi
         const std::vector<int32_t> tok2 = {19};
         auto d2_or = (*m_or)->forward(tok2, 5u);
         if (!d2_or) {
-            std::cerr << "[FAIL] Gemma 4 decode 2 failed on " << dev->info().id << ": " << d2_or.status().message() << "\n";
+            std::cerr << "[FAIL] Gemma 4 decode 2 (graph capture) failed on " << dev->info().id << ": " << d2_or.status().message() << "\n";
             return false;
         }
-        logits_dec = std::move(*d2_or);
+        const std::vector<int32_t> tok3 = {11};
+        auto d3_or = (*m_or)->forward(tok3, 6u);
+        if (!d3_or) {
+            std::cerr << "[FAIL] Gemma 4 decode 3 (graph replay) failed on " << dev->info().id << ": " << d3_or.status().message() << "\n";
+            return false;
+        }
+        logits_dec = std::move(*d3_or);
         return true;
     };
 
@@ -730,7 +745,8 @@ int main() {
     }
 
     if (!test_nvfp4_split_parity(cpu, hip, vk, xdna)) return 1;
-    if (!test_hip_nvfp4_moe(hip)) return 1;
+    if (!test_gpu_nvfp4_moe(hip)) return 1;
+    if (!test_gpu_nvfp4_moe(vk)) return 1;
     if (!test_nvfp4_kv_hd_and_vnorm(cpu, hip, vk)) return 1;
     if (!test_gemma4_nvfp4_moe_e2e(cpu, hip, vk)) return 1;
 

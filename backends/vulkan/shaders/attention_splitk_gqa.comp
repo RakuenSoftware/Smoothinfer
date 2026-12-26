@@ -2,15 +2,15 @@
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_KHR_shader_subgroup_shuffle : require
 
-// GQA-Grouped Zero-Barrier Wave32 Split-K FlashDecoding Stage 1 (seq_q == 1, head_dim <= 128):
-// - 1 Wave32 handles ALL GQA query heads sharing one KV head (kv_h) simultaneously in registers!
-// - Reads K and V cache from DRAM EXACTLY ONCE per KV head instead of GQA times
-//   (4x less KV DRAM bandwidth on Qwen3-8B / Llama-3-8B, 2x less on Qwen3-1.7B!).
-// - ZERO shared memory, ZERO barriers (hardware subgroupAdd per head).
-// - Grid: (n_kv_heads, num_splits, 1), local_size = (32, 1, 1).
+// GQA-Grouped Zero-Barrier Wave32 Split-K FlashDecoding Stage 1 (seq_q == 1, HD <= 512):
+// - 1 Wave32 handles GQA query heads sharing one KV head (kv_h) simultaneously in registers!
+// - Supports sub-grouping (e.g., GQA=4 on HD=512 with 16:2 heads -> 2 WGs/kv_head = 4x fewer KV DRAM reads!).
+// - Vectorized subgroupShuffle NVFP4 header+scale loads & branchless FP4 E2M1 LUT for HD=64/128/256/512!
+// - Grid: (n_heads / GQA, num_splits, 1), local_size = (32, 1, 1).
 layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
 
 layout(constant_id = 0) const uint GQA = 4u;
+layout(constant_id = 1) const uint MAX_STEPS = 4u;
 
 layout(set = 0, binding = 0) readonly buffer BufQ { float Q[]; };
 layout(set = 0, binding = 1) readonly buffer BufK { uint K[]; };
@@ -30,26 +30,17 @@ layout(push_constant) uniform Push {
     uint kv_dtype;
 } pc;
 
+const float kFp4Lut[16] = float[16](
+     0.0,  0.5,  1.0,  1.5,  2.0,  3.0,  4.0,  6.0,
+    -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0
+);
+
 float fp8_e4m3_pos_to_f32(uint u) {
     uint v = u & 0x7Fu;
     uint e = (v >> 3u) & 0xFu;
     uint m = v & 7u;
     if (e == 0u) return float(m) * (1.0 / 512.0);
     return uintBitsToFloat(((e + 120u) << 23u) | (m << 20u));
-}
-
-float fp4_e2m1_to_f32(uint nib) {
-    uint mag = nib & 7u;
-    float v;
-    if      (mag == 0u) v = 0.0;
-    else if (mag == 1u) v = 0.5;
-    else if (mag == 2u) v = 1.0;
-    else if (mag == 3u) v = 1.5;
-    else if (mag == 4u) v = 2.0;
-    else if (mag == 5u) v = 3.0;
-    else if (mag == 6u) v = 4.0;
-    else                v = 6.0;
-    return ((nib & 8u) != 0u) ? -v : v;
 }
 
 uint kv_head_words(uint dt, uint hd) {
@@ -72,15 +63,8 @@ float load_k_elem(uint base_w, uint d, float sc) {
         vec2 h2 = unpackHalf2x16(K[base_w + (d >> 1u)]);
         return ((d & 1u) == 0u) ? h2.x : h2.y;
     }
-    if (pc.kv_dtype == 2u) {
-        int q = bitfieldExtract(int(K[base_w + 1u + (d >> 2u)]), int((d & 3u) * 8u), 8);
-        return float(q) * sc;
-    }
-    uint blk  = d >> 4u;
-    uint sc_w = (((pc.head_dim + 15u) >> 4u) + 3u) >> 2u;
-    uint fp8  = (K[base_w + 1u + (blk >> 2u)] >> ((blk & 3u) * 8u)) & 0xFFu;
-    uint nib  = (K[base_w + 1u + sc_w + (d >> 3u)] >> ((d & 7u) * 4u)) & 0x0Fu;
-    return fp4_e2m1_to_f32(nib) * (sc * fp8_e4m3_pos_to_f32(fp8));
+    int q = bitfieldExtract(int(K[base_w + 1u + (d >> 2u)]), int((d & 3u) * 8u), 8);
+    return float(q) * sc;
 }
 
 float load_v_elem(uint base_w, uint d, float sc) {
@@ -89,33 +73,26 @@ float load_v_elem(uint base_w, uint d, float sc) {
         vec2 h2 = unpackHalf2x16(V[base_w + (d >> 1u)]);
         return ((d & 1u) == 0u) ? h2.x : h2.y;
     }
-    if (pc.kv_dtype == 2u) {
-        int q = bitfieldExtract(int(V[base_w + 1u + (d >> 2u)]), int((d & 3u) * 8u), 8);
-        return float(q) * sc;
-    }
-    uint blk  = d >> 4u;
-    uint sc_w = (((pc.head_dim + 15u) >> 4u) + 3u) >> 2u;
-    uint fp8  = (V[base_w + 1u + (blk >> 2u)] >> ((blk & 3u) * 8u)) & 0xFFu;
-    uint nib  = (V[base_w + 1u + sc_w + (d >> 3u)] >> ((d & 7u) * 4u)) & 0x0Fu;
-    return fp4_e2m1_to_f32(nib) * (sc * fp8_e4m3_pos_to_f32(fp8));
+    int q = bitfieldExtract(int(V[base_w + 1u + (d >> 2u)]), int((d & 3u) * 8u), 8);
+    return float(q) * sc;
 }
 
 void main() {
-    uint kv_h = gl_WorkGroupID.x;
+    uint h0   = gl_WorkGroupID.x * GQA;
     uint sp   = gl_WorkGroupID.y;
-    if (kv_h >= pc.n_kv_heads || sp >= pc.num_splits) return;
+    if (h0 >= pc.n_heads || sp >= pc.num_splits) return;
 
-    uint tid = gl_LocalInvocationID.x;
-    uint h0  = kv_h * GQA;
+    uint tid  = gl_LocalInvocationID.x;
+    uint kv_h = h0 / (pc.n_heads / pc.n_kv_heads);
 
     uint span    = (pc.max_kv > pc.min_kv) ? (pc.max_kv - pc.min_kv) : 0u;
     uint chunk   = (span + pc.num_splits - 1u) / pc.num_splits;
     uint k_start = pc.min_kv + sp * chunk;
     uint k_end   = min(pc.max_kv, k_start + chunk);
 
-    uint n_steps = (pc.head_dim + 31u) >> 5u; // <= 4 for head_dim <= 128
-    float q_reg[GQA][4];
-    float o_acc[GQA][4];
+    uint n_steps = (pc.head_dim + 31u) >> 5u;
+    float q_reg[GQA][MAX_STEPS];
+    float o_acc[GQA][MAX_STEPS];
     float m_run[GQA];
     float l_run[GQA];
 
@@ -123,7 +100,7 @@ void main() {
         uint q_base = (h0 + g) * pc.head_dim;
         m_run[g] = -3.402823466e+38;
         l_run[g] = 0.0;
-        for (uint s = 0u; s < 4u; ++s) {
+        for (uint s = 0u; s < MAX_STEPS; ++s) {
             uint d = tid + s * 32u;
             q_reg[g][s] = (d < pc.head_dim) ? Q[q_base + d] : 0.0;
             o_acc[g][s] = 0.0;
@@ -131,37 +108,34 @@ void main() {
     }
 
     uint h_words = kv_head_words(pc.kv_dtype, pc.head_dim);
+    uint sc_w = (((pc.head_dim + 15u) >> 4u) + 3u) >> 2u;
+    uint w_off = tid >> 3u;
+    uint n_sh  = (tid & 7u) * 4u;
+    uint blk_lo = tid >> 4u;
 
     for (uint tk = k_start; tk < k_end; ++tk) {
         uint kv_base_w = (tk * pc.n_kv_heads + kv_h) * h_words;
 
-        // 1. Load K ONCE for all GQA query heads!
-        float kv[4];
-        float vv[4];
+        float kv[MAX_STEPS];
+        float vv[MAX_STEPS];
         if (pc.kv_dtype == 5u) {
-            uint sc_w = (((pc.head_dim + 15u) >> 4u) + 3u) >> 2u;
             uint k_hdr = (tid <= sc_w) ? K[kv_base_w + tid] : 0u;
             uint v_hdr = (tid <= sc_w) ? V[kv_base_w + tid] : 0u;
             float k_hsc = uintBitsToFloat(subgroupShuffle(k_hdr, 0u));
             float v_hsc = uintBitsToFloat(subgroupShuffle(v_hdr, 0u));
-            uint k_sc0 = subgroupShuffle(k_hdr, 1u);
-            uint k_sc1 = (sc_w > 1u) ? subgroupShuffle(k_hdr, 2u) : 0u;
-            uint v_sc0 = subgroupShuffle(v_hdr, 1u);
-            uint v_sc1 = (sc_w > 1u) ? subgroupShuffle(v_hdr, 2u) : 0u;
             uint dat_base = kv_base_w + 1u + sc_w;
-            uint w_off = tid >> 3u;
-            uint n_sh  = (tid & 7u) * 4u;
-            uint blk_lo = tid >> 4u;
-            for (uint s = 0u; s < 4u; ++s) {
+            for (uint s = 0u; s < MAX_STEPS; ++s) {
                 uint d = tid + s * 32u;
                 if (d < pc.head_dim) {
                     uint blk = (s << 1u) + blk_lo;
-                    uint k_fp8 = (((blk < 4u) ? k_sc0 : k_sc1) >> ((blk & 3u) * 8u)) & 0xFFu;
-                    uint v_fp8 = (((blk < 4u) ? v_sc0 : v_sc1) >> ((blk & 3u) * 8u)) & 0xFFu;
+                    uint sc_lane = 1u + (blk >> 2u);
+                    uint sc_sh = (blk & 3u) * 8u;
+                    uint k_fp8 = (subgroupShuffle(k_hdr, sc_lane) >> sc_sh) & 0xFFu;
+                    uint v_fp8 = (subgroupShuffle(v_hdr, sc_lane) >> sc_sh) & 0xFFu;
                     uint kw = K[dat_base + (s << 2u) + w_off];
                     uint vw = V[dat_base + (s << 2u) + w_off];
-                    kv[s] = fp4_e2m1_to_f32((kw >> n_sh) & 0x0Fu) * (k_hsc * fp8_e4m3_pos_to_f32(k_fp8));
-                    vv[s] = fp4_e2m1_to_f32((vw >> n_sh) & 0x0Fu) * (v_hsc * fp8_e4m3_pos_to_f32(v_fp8));
+                    kv[s] = kFp4Lut[(kw >> n_sh) & 0x0Fu] * (k_hsc * fp8_e4m3_pos_to_f32(k_fp8));
+                    vv[s] = kFp4Lut[(vw >> n_sh) & 0x0Fu] * (v_hsc * fp8_e4m3_pos_to_f32(v_fp8));
                 } else {
                     kv[s] = 0.0;
                     vv[s] = 0.0;
@@ -169,23 +143,22 @@ void main() {
             }
         } else {
             float k_sc = (pc.kv_dtype >= 2u) ? uintBitsToFloat(K[kv_base_w]) : 1.0;
-            for (uint s = 0u; s < 4u; ++s) {
+            for (uint s = 0u; s < MAX_STEPS; ++s) {
                 uint d = tid + s * 32u;
                 kv[s] = (d < pc.head_dim) ? load_k_elem(kv_base_w, d, k_sc) : 0.0;
             }
             float v_sc = (pc.kv_dtype >= 2u) ? uintBitsToFloat(V[kv_base_w]) : 1.0;
-            for (uint s = 0u; s < 4u; ++s) {
+            for (uint s = 0u; s < MAX_STEPS; ++s) {
                 uint d = tid + s * 32u;
                 vv[s] = (d < pc.head_dim) ? load_v_elem(kv_base_w, d, v_sc) : 0.0;
             }
         }
 
-        // 3. Update all GQA heads in registers with ZERO extra DRAM loads!
         for (uint g = 0u; g < GQA; ++g) {
-            float partial = fma(q_reg[g][0], kv[0],
-                            fma(q_reg[g][1], kv[1],
-                            fma(q_reg[g][2], kv[2],
-                                q_reg[g][3] * kv[3])));
+            float partial = 0.0;
+            for (uint s = 0u; s < MAX_STEPS; ++s) {
+                partial = fma(q_reg[g][s], kv[s], partial);
+            }
             float score = subgroupAdd(partial) * pc.scale;
             if (pc.logit_softcap > 0.0) {
                 score = pc.logit_softcap * tanh(score / pc.logit_softcap);
@@ -195,7 +168,7 @@ void main() {
             float p     = exp(score - m_new);
             l_run[g] = fma(l_run[g], alpha, p);
             m_run[g] = m_new;
-            for (uint s = 0u; s < 4u; ++s) {
+            for (uint s = 0u; s < MAX_STEPS; ++s) {
                 o_acc[g][s] = fma(o_acc[g][s], alpha, p * vv[s]);
             }
         }

@@ -29,6 +29,7 @@ set(SI_VK_SHADERS
   attention
   attention_prefill
   attention_prefill_wmma
+  attention_prefill_wmma_hd512
   attention_splitk
   attention_splitk_gqa
   attention_reduce
@@ -37,6 +38,9 @@ set(SI_VK_SHADERS
   qk_norm_rope_kv_store
   embedding
   scale_bias_add
+  moe_topk_softmax
+  moe_gate_up_act_nvfp4
+  moe_down_reduce_nvfp4
 )
 
 set(SI_VK_GEN_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated")
