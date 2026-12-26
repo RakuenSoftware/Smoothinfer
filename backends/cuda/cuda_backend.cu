@@ -1159,6 +1159,7 @@ public:
             if (bg_ev_[i]) cudaEventDestroy(bg_ev_[i]);
             if (bg_compute_ev_[i]) cudaEventDestroy(bg_compute_ev_[i]);
         }
+        if (bg_sync_ev_) cudaEventDestroy(bg_sync_ev_);
         if (bg_h2d_stream_) cudaStreamDestroy(bg_h2d_stream_);
         if (pinned_d2h_) cudaFreeHost(pinned_d2h_);
         if (d_pos_) cudaFree(d_pos_);
@@ -1414,12 +1415,23 @@ public:
                 return copy_to_device(dst, dst_offset, src, bytes);
             }
         }
+        if (!bg_sync_ev_) {
+            (void)cudaEventCreateWithFlags(&bg_sync_ev_, cudaEventBlockingSync | cudaEventDisableTiming);
+        }
+        auto sync_bg = [&]() -> cudaError_t {
+            if (bg_sync_ev_) {
+                cudaError_t er = cudaEventRecord(bg_sync_ev_, bg_h2d_stream_);
+                if (er != cudaSuccess) return er;
+                return cudaEventSynchronize(bg_sync_ev_);
+            }
+            return cudaStreamSynchronize(bg_h2d_stream_);
+        };
         auto* dst_base = static_cast<uint8_t*>(dst.native_handle()) + dst_offset;
         const auto* src_base = static_cast<const uint8_t*>(src);
         if (src_is_pinned) {
             cudaError_t e = cudaMemcpyAsync(dst_base, src_base, bytes, cudaMemcpyHostToDevice, bg_h2d_stream_);
             if (e != cudaSuccess) return Status::device_error(cuda_err_str(e));
-            e = cudaStreamSynchronize(bg_h2d_stream_);
+            e = sync_bg();
             return (e == cudaSuccess) ? Status::ok() : Status::device_error(cuda_err_str(e));
         }
         if (!bg_pinned_h2d_) {
@@ -1435,7 +1447,7 @@ public:
                 cudaError_t e = cudaMemcpyAsync(dst_base + off, bg_pinned_h2d_, chunk,
                                                 cudaMemcpyHostToDevice, bg_h2d_stream_);
                 if (e != cudaSuccess) return Status::device_error(cuda_err_str(e));
-                e = cudaStreamSynchronize(bg_h2d_stream_);
+                e = sync_bg();
                 if (e != cudaSuccess) return Status::device_error(cuda_err_str(e));
                 off += chunk;
             }
@@ -1443,7 +1455,7 @@ public:
         }
         cudaError_t e = cudaMemcpyAsync(dst_base, src_base, bytes, cudaMemcpyHostToDevice, bg_h2d_stream_);
         if (e != cudaSuccess) return Status::device_error(cuda_err_str(e));
-        e = cudaStreamSynchronize(bg_h2d_stream_);
+        e = sync_bg();
         return (e == cudaSuccess) ? Status::ok() : Status::device_error(cuda_err_str(e));
     }
 
@@ -5474,6 +5486,7 @@ private:
     cudaStream_t bg_h2d_stream_ = nullptr;
     cudaEvent_t bg_ev_[4]{};
     cudaEvent_t bg_compute_ev_[4]{};
+    cudaEvent_t bg_sync_ev_ = nullptr;
     void* bg_pinned_h2d_ = nullptr;
     void* pinned_d2h_ = nullptr;
     DeviceInfo info_{};

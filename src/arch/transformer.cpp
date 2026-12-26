@@ -1672,8 +1672,10 @@ StatusOr<std::unique_ptr<TransformerModel>> TransformerModel::load(
                         use_bias_sort && lw.moe_exp_probs_b_host.size() >= cfg.num_experts;
                     if (layer_bias_sorted) {
                         const float* bp = lw.moe_exp_probs_b_host.data();
+                        // Auxiliary-loss-free load balancing assigns negative bias to naturally hot/over-selected
+                        // experts and positive bias to under-used experts, so sort ascending (most negative first).
                         std::sort(order.begin(), order.end(), [bp](uint32_t a, uint32_t b) {
-                            if (bp[a] != bp[b]) return bp[a] > bp[b];
+                            if (bp[a] != bp[b]) return bp[a] < bp[b];
                             return a < b;
                         });
                         sorted_by_bias = true;
@@ -2762,10 +2764,12 @@ void TransformerModel::gpu_promo_worker_loop() {
                     }
                 }
                 gc.clock_hand = (gc.clock_hand + 1u) % gc.capacity;
+                const uint32_t min_promote_heat =
+                    min_vheat + std::max<uint32_t>(2u, min_vheat / 2u);
                 const bool allow_replace =
                     (best_cand >= 0) &&
                     ((min_vheat == 0u && heat >= 1u) ||
-                     (min_vheat > 0u && heat >= 3u && heat >= min_vheat + 2u));
+                     (min_vheat > 0u && heat >= 3u && heat >= min_promote_heat));
                 if (allow_replace) {
                     vslot = best_cand;
                     auto& vm = gc.slots[static_cast<std::size_t>(best_cand)];
@@ -2802,12 +2806,18 @@ void TransformerModel::gpu_promo_worker_loop() {
 
         bool ok = true;
         if (gc.is_gated && sg) {
-            ok = gc.dev->copy_to_device_bg(*gc.gate_buf, static_cast<std::size_t>(uv) * gc.gate_exp_bytes,
-                                           sg, gc.gate_exp_bytes, is_pin).is_ok();
+            ok = is_pin
+                     ? gc.dev->copy_to_device_bg_async(*gc.gate_buf, static_cast<std::size_t>(uv) * gc.gate_exp_bytes,
+                                                       sg, gc.gate_exp_bytes, 3u, true).is_ok()
+                     : gc.dev->copy_to_device_bg(*gc.gate_buf, static_cast<std::size_t>(uv) * gc.gate_exp_bytes,
+                                                 sg, gc.gate_exp_bytes, false).is_ok();
         }
         if (ok) {
-            ok = gc.dev->copy_to_device_bg(*gc.up_buf, static_cast<std::size_t>(uv) * gc.up_exp_bytes,
-                                           su, gc.up_exp_bytes, is_pin).is_ok();
+            ok = is_pin
+                     ? gc.dev->copy_to_device_bg_async(*gc.up_buf, static_cast<std::size_t>(uv) * gc.up_exp_bytes,
+                                                       su, gc.up_exp_bytes, 3u, true).is_ok()
+                     : gc.dev->copy_to_device_bg(*gc.up_buf, static_cast<std::size_t>(uv) * gc.up_exp_bytes,
+                                                 su, gc.up_exp_bytes, false).is_ok();
         }
         if (ok) {
             ok = gc.dev->copy_to_device_bg(*gc.down_buf, static_cast<std::size_t>(uv) * gc.dn_exp_bytes,
@@ -3485,6 +3495,21 @@ Status TransformerModel::run_hybrid_moe(Device& fdev, Stream& fs, DeviceScratch&
                     // tail experts (<= 12 tokens) to CPU AVX-VNNI so CPU never stalls GPU PCIe streaming!
                     std::size_t cap_cpu = 0u;
                     while (cap_cpu < n_cpu && by_exp[active_eids[cap_cpu]].size() <= 12u) ++cap_cpu;
+                    n_cpu = cap_cpu;
+                } else if (stream_mxfp4 && !explicit_pct) {
+                    // Balance CPU AVX-VNNI work against GPU PCIe streaming on large diverse chunks (M=3600..6144)
+                    // so cpu_thr.join() never stalls behind the GPU PCIe stream, while preserving full 35% on
+                    // sparser/skewed prompts.
+                    std::size_t cap_cpu = 0u;
+                    std::size_t cum_pairs = 0u;
+                    const std::size_t n_act = active_eids.size();
+                    while (cap_cpu < n_cpu) {
+                        const std::size_t tok_cnt_e = by_exp[active_eids[cap_cpu]].size();
+                        const std::size_t rem_gpu_exps = n_act - (cap_cpu + 1u);
+                        if (tok_cnt_e > 24u || (cum_pairs + tok_cnt_e) > rem_gpu_exps * 3u) break;
+                        cum_pairs += tok_cnt_e;
+                        ++cap_cpu;
+                    }
                     n_cpu = cap_cpu;
                 }
                 cpu_eids.assign(active_eids.begin(), active_eids.begin() + static_cast<std::ptrdiff_t>(n_cpu));
@@ -6863,7 +6888,7 @@ StatusOr<std::vector<float>> TransformerModel::forward(std::span<const int32_t> 
     if (!tp_cputail_active_ && plan_.embed_device) {
         const uint64_t fv = plan_.embed_device->query_free_mem_bytes();
         if (ram_full_pinned_ && fv >= (1200ULL * 1024ULL * 1024ULL)) {
-            max_prefill_chunk = 4608u;
+            max_prefill_chunk = 6144u;
         } else if (fv >= (1536ULL * 1024ULL * 1024ULL)) {
             max_prefill_chunk = 2048u;
         } else if (fv >= (420ULL * 1024ULL * 1024ULL)) {
@@ -6882,35 +6907,117 @@ StatusOr<std::vector<float>> TransformerModel::forward(std::span<const int32_t> 
         const int v = std::atoi(env_chunk);
         if (v >= 64 && v <= 8192) max_prefill_chunk = static_cast<uint32_t>(v);
     }
-    // After large prefill on host-backed MoE (e.g. NemoChonk), asynchronously pre-seed Tier 1 VRAM
-    // with the hottest experts observed during the prompt so decode starts at 85-90% VRAM hit rate!
+    // After large prefill on host-backed MoE (e.g. NemoChonk), synchronously pipeline the hottest
+    // missed experts into the coldest VRAM slots (single DMA sync at end, ~15-25ms) so decode starts
+    // warm immediately with ZERO background PCIe/GDDR7 contention during tokens 1..32!
     auto preseed_hot_vram = [&]() {
-        if (!gpu_exp_cache_.active() || tokens.size() < 128u) return;
-        const uint32_t E = gpu_exp_cache_.num_experts;
+        static const bool disable_promo = []() {
+            const char* v = std::getenv("SI_DISABLE_VRAM_PROMO");
+            return v && v[0] == '1';
+        }();
+        auto& gc = gpu_exp_cache_;
+        if (disable_promo || !gc.active() || tokens.size() < 256u) return;
+        const uint32_t E = gc.num_experts;
         struct Cand { uint32_t heat; uint32_t l; uint32_t e; };
+        struct Victim { uint32_t heat; uint32_t slot; };
         std::vector<Cand> cands;
-        cands.reserve(4096u);
-        for (uint32_t l = 0u; l < layers_.size(); ++l) {
-            const auto& lw = layers_[l];
-            if (!lw.host_moe_up_exps.valid()) continue;
-            for (uint32_t e = 0u; e < E; ++e) {
-                const uint32_t h = gpu_exp_cache_.hit_counts[static_cast<std::size_t>(l) * E + e];
-                if (h >= 2u && gpu_exp_cache_.slot_map[static_cast<std::size_t>(l) * E + e] < 0) {
-                    cands.push_back({h, l, e});
+        std::vector<Victim> victims;
+        {
+            std::shared_lock<std::shared_mutex> rlock(gc.mu);
+            cands.reserve(2048u);
+            victims.reserve(gc.capacity);
+            for (uint32_t l = 0u; l < layers_.size(); ++l) {
+                const auto& lw = layers_[l];
+                if (!lw.host_moe_up_exps.valid()) continue;
+                for (uint32_t e = 0u; e < E; ++e) {
+                    const std::size_t key = static_cast<std::size_t>(l) * E + e;
+                    const uint32_t h = gc.hit_counts[key];
+                    if (h >= 4u && gc.slot_map[key] < 0) cands.push_back({h, l, e});
                 }
             }
+            for (uint32_t s = 0u; s < gc.used; ++s) {
+                const auto& m = gc.slots[s];
+                const uint32_t vh = m.valid ? gc.hit_counts[static_cast<std::size_t>(m.layer) * E + m.eid] : 0u;
+                victims.push_back({vh, s});
+            }
         }
-        const std::size_t want = std::min<std::size_t>(cands.size(), 512u);
-        if (want > 0u) {
-            std::partial_sort(cands.begin(), cands.begin() + want, cands.end(),
-                              [](const Cand& a, const Cand& b) { return a.heat > b.heat; });
-            for (std::size_t i = 0u; i < want; ++i) {
+        const std::size_t max_swaps = std::min<std::size_t>({cands.size(), victims.size(), 256u});
+        if (max_swaps == 0u) return;
+        std::partial_sort(cands.begin(), cands.begin() + max_swaps, cands.end(),
+                          [](const Cand& a, const Cand& b) { return a.heat > b.heat; });
+        std::partial_sort(victims.begin(), victims.begin() + max_swaps, victims.end(),
+                          [](const Victim& a, const Victim& b) { return a.heat < b.heat; });
+        std::size_t n_swap = 0u;
+        while (n_swap < max_swaps) {
+            const uint32_t vh = victims[n_swap].heat;
+            const uint32_t ch = cands[n_swap].heat;
+            if (vh > 0u && ch < vh + std::max<uint32_t>(2u, vh / 2u)) break;
+            ++n_swap;
+        }
+        if (n_swap == 0u) return;
+        if (!ram_full_pinned_) {
+            for (std::size_t i = 0u; i < n_swap; ++i) {
                 const auto& c = cands[i];
                 const auto& lw = layers_[c.l];
                 enqueue_gpu_expert(c.l, c.e,
-                                   gpu_exp_cache_.is_gated ? (lw.host_moe_gate_exps.data + static_cast<std::size_t>(c.e) * lw.host_moe_gate_exps.exp_bytes) : nullptr,
+                                   gc.is_gated ? (lw.host_moe_gate_exps.data + static_cast<std::size_t>(c.e) * lw.host_moe_gate_exps.exp_bytes) : nullptr,
                                    lw.host_moe_up_exps.data + static_cast<std::size_t>(c.e) * lw.host_moe_up_exps.exp_bytes,
                                    lw.host_moe_down_exps.data + static_cast<std::size_t>(c.e) * lw.host_moe_down_exps.exp_bytes);
+            }
+            return;
+        }
+        std::unique_lock<std::shared_mutex> wlock(gc.mu);
+        struct SwapOp { uint32_t l; uint32_t e; uint32_t uv; };
+        std::vector<SwapOp> ops;
+        ops.reserve(n_swap);
+        for (std::size_t i = 0u; i < n_swap; ++i) {
+            const auto& c = cands[i];
+            const std::size_t ckey = static_cast<std::size_t>(c.l) * E + c.e;
+            if (gc.slot_map[ckey] >= 0) continue;
+            ops.push_back({c.l, c.e, victims[i].slot});
+        }
+        const uint64_t cur_epoch = gc.epoch.load(std::memory_order_acquire);
+        bool ok = true;
+        for (std::size_t i = 0u; i < ops.size() && ok; ++i) {
+            const auto& op = ops[i];
+            const std::size_t ckey = static_cast<std::size_t>(op.l) * E + op.e;
+            auto& vm = gc.slots[op.uv];
+            if (vm.valid) {
+                gc.slot_map[static_cast<std::size_t>(vm.layer) * E + vm.eid] = -1;
+                vm.valid = false;
+                ++gc.total_evictions;
+            }
+            const auto& lw = layers_[op.l];
+            const bool last = (i + 1u == ops.size());
+            if (gc.is_gated && lw.host_moe_gate_exps.valid()) {
+                ok = gc.dev->copy_to_device_bg_async(
+                    *gc.gate_buf, static_cast<std::size_t>(op.uv) * gc.gate_exp_bytes,
+                    lw.host_moe_gate_exps.data + static_cast<std::size_t>(op.e) * lw.host_moe_gate_exps.exp_bytes,
+                    gc.gate_exp_bytes, 3u, true).is_ok();
+            }
+            if (ok) {
+                ok = gc.dev->copy_to_device_bg_async(
+                    *gc.up_buf, static_cast<std::size_t>(op.uv) * gc.up_exp_bytes,
+                    lw.host_moe_up_exps.data + static_cast<std::size_t>(op.e) * lw.host_moe_up_exps.exp_bytes,
+                    gc.up_exp_bytes, 3u, true).is_ok();
+            }
+            if (ok) {
+                if (last) {
+                    ok = gc.dev->copy_to_device_bg(
+                        *gc.down_buf, static_cast<std::size_t>(op.uv) * gc.dn_exp_bytes,
+                        lw.host_moe_down_exps.data + static_cast<std::size_t>(op.e) * lw.host_moe_down_exps.exp_bytes,
+                        gc.dn_exp_bytes, true).is_ok();
+                } else {
+                    ok = gc.dev->copy_to_device_bg_async(
+                        *gc.down_buf, static_cast<std::size_t>(op.uv) * gc.dn_exp_bytes,
+                        lw.host_moe_down_exps.data + static_cast<std::size_t>(op.e) * lw.host_moe_down_exps.exp_bytes,
+                        gc.dn_exp_bytes, 3u, true).is_ok();
+                }
+            }
+            if (ok) {
+                gc.slots[op.uv] = {op.l, op.e, 2u, true, cur_epoch};
+                gc.slot_map[ckey] = static_cast<int32_t>(op.uv);
+                ++stats_.moe_expert_promotions;
             }
         }
     };

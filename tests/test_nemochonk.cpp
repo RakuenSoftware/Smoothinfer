@@ -502,6 +502,43 @@ void test_nemochonk_e2e_and_parity() {
             }
         }
 
+        // Regime 2 Long Prefill (M=280 >= 256): exercises synchronous pipelined preseed_hot_vram(),
+        // ascending bias-sort prewarm, stream_mxfp4 PCIe+CPU hybrid prefill, and blocking-sync bg H2D!
+        {
+            std::vector<int32_t> long_prompt(280);
+            for (std::size_t i = 0; i < long_prompt.size(); ++i) {
+                long_prompt[i] = static_cast<int32_t>((i * 13u + 5u) % V);
+            }
+            auto model_gpu_lp = si::TransformerModel::load(**ar_or, *plan_gpu, 320, si::KVDType::F32);
+            ::setenv("SI_GPU_EXP_CACHE_SLOTS", "3", 1);
+            auto model_r2_lp = si::TransformerModel::load(**ar_or, *plan_gpu, 320, si::KVDType::F32);
+            ::unsetenv("SI_GPU_EXP_CACHE_SLOTS");
+            CHECK(model_gpu_lp.is_ok() && model_r2_lp.is_ok(), "CUDA Regime 2 long-prefill load succeeded");
+            if (model_gpu_lp && model_r2_lp) {
+                auto ref_p = (*model_gpu_lp)->forward(long_prompt, 0);
+                auto ref_d = (*model_gpu_lp)->forward(next_tok, static_cast<uint32_t>(long_prompt.size()));
+                auto r2_p  = (*model_r2_lp)->forward(long_prompt, 0);
+                auto r2_d  = (*model_r2_lp)->forward(next_tok, static_cast<uint32_t>(long_prompt.size()));
+                CHECK(ref_p.is_ok() && ref_d.is_ok() && r2_p.is_ok() && r2_d.is_ok(),
+                      "CUDA Regime 2 long-prefill + preseed_hot_vram + decode succeeded");
+                if (ref_d && r2_d) {
+                    float max_lp_diff = 0.0f;
+                    for (uint32_t i = 0; i < V; ++i) {
+                        max_lp_diff = std::max(max_lp_diff, std::fabs((*r2_d)[i] - (*ref_d)[i]));
+                    }
+                    const auto& st_lp = (*model_r2_lp)->stats();
+                    CHECK(max_lp_diff < 2e-2f, "CUDA Regime 2 long-prefill + preseed_hot_vram parity vs all-VRAM");
+                    CHECK(st_lp.moe_nvme_cache_hits == 0, "Regime 2 long-prefill has ZERO NVMe hits");
+                    std::printf("[PASS] NemoChonk Regime 2 Long-Prefill (M=280) + preseed_hot_vram parity "
+                                "max_diff=%.4e (VRAM=%llu, RAM=%llu, promos=%llu)\n",
+                                max_lp_diff,
+                                static_cast<unsigned long long>(st_lp.moe_gpu_cache_hits),
+                                static_cast<unsigned long long>(st_lp.moe_ram_cache_hits),
+                                static_cast<unsigned long long>(st_lp.moe_expert_promotions));
+                }
+            }
+        }
+
         // Regime 3: NVMe + Async RAM & VRAM Caches (3 VRAM slots + 3 RAM slots out of 8 experts)
         ::setenv("SI_GPU_EXP_CACHE_SLOTS", "3", 1);
         ::setenv("SI_RAM_EXP_CACHE_SLOTS", "3", 1);
