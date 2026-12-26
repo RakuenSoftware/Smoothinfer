@@ -4811,9 +4811,18 @@ public:
                     sa_ptr, sc_ptr, p.H, p.shexp_ff, gu_rb, p.gelu ? 1u : 0u);
                 Status s1 = check_launch();
                 if (!s1) return s1;
-                si::gpu::k_shexp_down_add_q8_0_mb<MB><<<(p.H + 7u) / 8u, 256u, 0, stream_->handle()>>>(
-                    sa_ptr, sc_ptr, static_cast<const uint8_t*>(shexp_down->native_handle()),
-                    static_cast<float*>(out.native_handle()), p.H, p.shexp_ff, dn_rb);
+                if (p.shexp_ff <= p.H && (p.shexp_ff & 31u) == 0u) {
+                    const uint32_t sa_slabs = MB * (p.shexp_ff >> 5u);
+                    si::gpu::k_quantize_q8_1<<<(sa_slabs + 3u) / 4u, 128u, 0, stream_->handle()>>>(
+                        sa_ptr, x_q8_ptr, sa_slabs);
+                    si::gpu::k_shexp_down_add_q8_0_preq_mb<MB><<<(p.H + 3u) / 4u, 128u, 0, stream_->handle()>>>(
+                        x_q8_ptr, sc_ptr, static_cast<const uint8_t*>(shexp_down->native_handle()),
+                        static_cast<float*>(out.native_handle()), p.H, p.shexp_ff, dn_rb);
+                } else {
+                    si::gpu::k_shexp_down_add_q8_0_mb<MB><<<(p.H + 7u) / 8u, 256u, 0, stream_->handle()>>>(
+                        sa_ptr, sc_ptr, static_cast<const uint8_t*>(shexp_down->native_handle()),
+                        static_cast<float*>(out.native_handle()), p.H, p.shexp_ff, dn_rb);
+                }
                 return check_launch();
             };
             switch (p.M) {

@@ -859,6 +859,66 @@ void test_cuda_prefill_hc_gdn_moe_parity() {
                     cos_m, min_tile_cos, rel_m);
         CHECK(den > 1.0, "op_moe_fused_ffn M=80 non-trivial ref norm");
         CHECK(cos_m > 0.95 && min_tile_cos > 0.93, "op_moe_fused_ffn M=80 NVFP4 per-tile parity");
+
+        // 3b. Verify M=3 PRMT IQ4_XS MoE + pre-quantized Q8_0 shared expert (k_shexp_down_add_q8_0_preq_mb<3>)!
+        {
+            const uint32_t M3 = 3u, SFF = 256u;
+            std::vector<float> sg_f(SFF * H), su_f(SFF * H), sd_f(H * SFF), sgi_f(H);
+            uint32_t s3 = 0x517cc1b7u;
+            auto rf3 = [&]() { s3 = s3 * 1664525u + 1013904223u; return (static_cast<float>(s3 >> 8u) / 16777216.0f) * 2.0f - 1.0f; };
+            for (auto& v : sg_f) v = rf3() * 0.1f;
+            for (auto& v : su_f) v = rf3() * 0.1f;
+            for (auto& v : sd_f) v = rf3() * 0.1f;
+            for (auto& v : sgi_f) v = rf3() * 0.05f;
+            auto sg_q = quant_q8_0(sg_f, SFF, H);
+            auto su_q = quant_q8_0(su_f, SFF, H);
+            auto sd_q = quant_q8_0(sd_f, H, SFF);
+            std::vector<float> ref3(M3 * H);
+            std::memcpy(ref3.data(), out_ref.data(), M3 * H * sizeof(float));
+            for (uint32_t t = 0; t < M3; ++t) {
+                float sdot = 0.0f;
+                for (uint32_t d = 0; d < H; ++d) sdot += x[t * H + d] * sgi_f[d];
+                const float sc = 1.0f / (1.0f + std::exp(-sdot));
+                std::vector<float> sa(SFF, 0.0f);
+                for (uint32_t r = 0; r < SFF; ++r) {
+                    float gv = 0.0f, uv = 0.0f;
+                    for (uint32_t d = 0; d < H; ++d) {
+                        gv += x[t * H + d] * sg_f[r * H + d];
+                        uv += x[t * H + d] * su_f[r * H + d];
+                    }
+                    sa[r] = (gv / (1.0f + std::exp(-gv))) * uv;
+                }
+                for (uint32_t d = 0; d < H; ++d) {
+                    float dv = 0.0f;
+                    for (uint32_t r = 0; r < SFF; ++r) dv += sa[r] * sd_f[d * SFF + r];
+                    ref3[t * H + d] += sc * dv;
+                }
+            }
+            auto bsg = upload(sg_q.data(), sg_q.size());
+            auto bsu = upload(su_q.data(), su_q.size());
+            auto bsd = upload(sd_q.data(), sd_q.size());
+            auto bsgi = upload(sgi_f.data(), sgi_f.size() * sizeof(float));
+            auto bo3 = upload(nullptr, M3 * H * sizeof(float));
+            si::MoeFusedParams mp3 = mp;
+            mp3.M = M3;
+            mp3.shexp_ff = SFF;
+            mp3.shexp_dtype = si::DType::Q8_0;
+            CHECK(cuda_dev->op_moe_fused_ffn(st, *bx, *bl, *bg, *bu, *bd, *bo3, mp3,
+                                             bsg.get(), bsu.get(), bsd.get(), bsgi.get()).is_ok(),
+                  "cuda op_moe_fused_ffn M=3 PRMT IQ4_XS + preq Q8_0 shexp ok");
+            CHECK(st.synchronize().is_ok(), "sync moe m3 ok");
+            std::vector<float> got3(M3 * H);
+            CHECK(cuda_dev->copy_from_device(got3.data(), *bo3, 0u, got3.size() * sizeof(float)).is_ok(), "d2h moe m3 ok");
+            double n3 = 0.0, d3 = 0.0;
+            for (std::size_t i = 0; i < ref3.size(); ++i) {
+                const double df = got3[i] - ref3[i];
+                n3 += df * df;
+                d3 += static_cast<double>(ref3[i]) * ref3[i];
+            }
+            const double rel3 = std::sqrt(n3 / (d3 + 1e-12));
+            std::printf("Qwen4Exp cuda:0 op_moe_fused_ffn M=3 (PRMT IQ4_XS + preq Q8_0 shexp) rel=%.5f\n", rel3);
+            CHECK(rel3 < 0.015, "op_moe_fused_ffn M=3 PRMT IQ4_XS + preq shexp parity");
+        }
     }
 }
 

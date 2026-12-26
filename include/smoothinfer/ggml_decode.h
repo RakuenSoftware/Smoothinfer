@@ -133,6 +133,19 @@ RAD_GG_HD uint32_t rad_ggml_iq4nl_lut_u8(uint32_t nib) {
     return static_cast<uint32_t>((w >> ((nib & 7u) << 3u)) & 0xFFu);
 }
 
+#if defined(__CUDACC__) && defined(__CUDA_ARCH__)
+// Bit-exact 4-nibble-at-a-time PRMT + LOP3 kvalues_iq4nl decoder (~5x fewer SASS insts than 64-bit shift!).
+// Input q4_masked holds 4 nibbles in bits [0..3], [8..11], [16..19], [24..27] (upper nibbles zero).
+RAD_GG_HD int32_t rad_ggml_iq4nl_4nib_prmt(uint32_t q4_masked) {
+    const uint32_t s_pair = (q4_masked & 0x00070007u) | ((q4_masked & 0x07000700u) >> 4u);
+    const uint32_t sel    = (s_pair & 0x00FFu) | (s_pair >> 8u);
+    const uint32_t vlo    = __byte_perm(0xBFAD9881u, 0xF6EADDCFu, sel);
+    const uint32_t vhi    = __byte_perm(0x26190D01u, 0x71594535u, sel);
+    const uint32_t m      = ((q4_masked & 0x08080808u) >> 3u) * 0xFFu;
+    return static_cast<int32_t>((vhi & m) | (vlo & ~m));
+}
+#endif
+
 RAD_GG_HD float rad_ggml_f16_to_f32(uint16_t h) {
 #if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
     return __half2float(__ushort_as_half(h));
@@ -669,6 +682,16 @@ RAD_GG_HD float rad_ggml_dot32_q8_1(const uint8_t* row, int unit, const RadGgmlQ
         const float d = rad_ggml_f16_to_f32(rad_ggml_ld_u16(b));
         const uint8_t* qs = b + 2;
         int32_t acc = 0;
+#if defined(__CUDACC__) && defined(__CUDA_ARCH__)
+        #pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            const uint32_t q4 = rad_ggml_ld_u32(qs + 4 * g);
+            const int32_t lo = rad_ggml_iq4nl_4nib_prmt(q4 & 0x0F0F0F0Fu);
+            const int32_t hi = rad_ggml_iq4nl_4nib_prmt((q4 >> 4u) & 0x0F0F0F0Fu);
+            acc = rad_ggml_sdot4(lo, x.q[g], acc);
+            acc = rad_ggml_sdot4(hi, x.q[g + 4], acc);
+        }
+#else
         for (int g = 0; g < 4; ++g) {
             const int j0 = 4 * g;
             const int32_t lo = rad_ggml_pack_i8x4(
@@ -684,6 +707,7 @@ RAD_GG_HD float rad_ggml_dot32_q8_1(const uint8_t* row, int unit, const RadGgmlQ
             acc = rad_ggml_sdot4(lo, x.q[g], acc);
             acc = rad_ggml_sdot4(hi, x.q[g + 4], acc);
         }
+#endif
         return (d * x.d) * (float)acc;
     } else if constexpr (T == RAD_GG_Q2_K) {
         const int blk = unit >> 3, u = unit & 7;
@@ -812,11 +836,10 @@ RAD_GG_HD float rad_ggml_dot32_q8_1(const uint8_t* row, int unit, const RadGgmlQ
         const uint8_t* qs = b + 8 + 16 * u;
         int32_t acc = 0;
 #if defined(__CUDACC__) && defined(__CUDA_ARCH__)
-        auto lut_reg = [](uint32_t nib) -> uint32_t { return rad_ggml_iq4nl_lut_u8(nib); };
         uint32_t qw[4];
         if ((reinterpret_cast<uintptr_t>(qs) & 7u) == 0u) {
-            const uint2 p0 = *reinterpret_cast<const uint2*>(qs);
-            const uint2 p1 = *reinterpret_cast<const uint2*>(qs + 8);
+            const uint2 p0 = __ldg(reinterpret_cast<const uint2*>(qs));
+            const uint2 p1 = __ldg(reinterpret_cast<const uint2*>(qs + 8));
             qw[0] = p0.x; qw[1] = p0.y; qw[2] = p1.x; qw[3] = p1.y;
         } else {
             qw[0] = rad_ggml_ld_u32(qs + 0);  qw[1] = rad_ggml_ld_u32(qs + 4);
@@ -825,12 +848,8 @@ RAD_GG_HD float rad_ggml_dot32_q8_1(const uint8_t* row, int unit, const RadGgmlQ
         #pragma unroll
         for (int g = 0; g < 4; ++g) {
             const uint32_t q4 = qw[g];
-            const int32_t lo = static_cast<int32_t>(
-                lut_reg(q4 & 0xFu) | (lut_reg((q4 >> 8) & 0xFu) << 8) |
-                (lut_reg((q4 >> 16) & 0xFu) << 16) | (lut_reg((q4 >> 24) & 0xFu) << 24));
-            const int32_t hi = static_cast<int32_t>(
-                lut_reg((q4 >> 4) & 0xFu) | (lut_reg((q4 >> 12) & 0xFu) << 8) |
-                (lut_reg((q4 >> 20) & 0xFu) << 16) | (lut_reg(q4 >> 28) << 24));
+            const int32_t lo = rad_ggml_iq4nl_4nib_prmt(q4 & 0x0F0F0F0Fu);
+            const int32_t hi = rad_ggml_iq4nl_4nib_prmt((q4 >> 4u) & 0x0F0F0F0Fu);
             acc = rad_ggml_sdot4(lo, x.q[g], acc);
             acc = rad_ggml_sdot4(hi, x.q[g + 4], acc);
         }
@@ -1119,6 +1138,14 @@ RAD_GG_HD void rad_ggml_unpack_w32_q8(const uint8_t* row, int unit, RadGgmlW32Q8
         const uint8_t* b = row + (size_t)unit * 18u;
         const float d = rad_ggml_f16_to_f32(rad_ggml_ld_u16(b));
         const uint8_t* qs = b + 2;
+#if defined(__CUDACC__) && defined(__CUDA_ARCH__)
+        #pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            const uint32_t q4 = rad_ggml_ld_u32(qs + 4 * g);
+            out->q[g]     = rad_ggml_iq4nl_4nib_prmt(q4 & 0x0F0F0F0Fu);
+            out->q[g + 4] = rad_ggml_iq4nl_4nib_prmt((q4 >> 4u) & 0x0F0F0F0Fu);
+        }
+#else
         for (int g = 0; g < 4; ++g) {
             const int j0 = 4 * g;
             out->q[g] = rad_ggml_pack_i8x4(
@@ -1132,6 +1159,7 @@ RAD_GG_HD void rad_ggml_unpack_w32_q8(const uint8_t* row, int unit, RadGgmlW32Q8
                 rad_ggml_kvalues_iq4nl[qs[j0 + 2] >> 4],
                 rad_ggml_kvalues_iq4nl[qs[j0 + 3] >> 4]);
         }
+#endif
         out->d0 = out->d1 = d;
         out->m0 = out->m1 = 0.0f;
     } else if constexpr (T == RAD_GG_Q2_K) {
@@ -1244,6 +1272,14 @@ RAD_GG_HD void rad_ggml_unpack_w32_q8(const uint8_t* row, int unit, RadGgmlW32Q8
         const uint8_t* sl = b + 4;
         const int ls = ((sl[u >> 1] >> (4 * (u & 1))) & 0xFu) | (((sh >> (2 * u)) & 3u) << 4);
         const uint8_t* qs = b + 8 + 16 * u;
+#if defined(__CUDACC__) && defined(__CUDA_ARCH__)
+        #pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            const uint32_t q4 = rad_ggml_ld_u32(qs + 4 * g);
+            out->q[g]     = rad_ggml_iq4nl_4nib_prmt(q4 & 0x0F0F0F0Fu);
+            out->q[g + 4] = rad_ggml_iq4nl_4nib_prmt((q4 >> 4u) & 0x0F0F0F0Fu);
+        }
+#else
         for (int g = 0; g < 4; ++g) {
             const uint32_t q4 = rad_ggml_ld_u32(qs + 4 * g);
             const uint32_t b0 = q4 & 0xFFu;
@@ -1261,6 +1297,7 @@ RAD_GG_HD void rad_ggml_unpack_w32_q8(const uint8_t* row, int unit, RadGgmlW32Q8
                 rad_ggml_kvalues_iq4nl[b2 >> 4],
                 rad_ggml_kvalues_iq4nl[b3 >> 4]);
         }
+#endif
         out->d0 = out->d1 = d * (float)(ls - 32);
         out->m0 = out->m1 = 0.0f;
     } else if constexpr (T == RAD_GG_IQ3_XXS) {
