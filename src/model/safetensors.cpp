@@ -1914,6 +1914,16 @@ void parse_hf_config_json(const JsonValue& root, ModelConfig& cfg) {
     read_f32("post_norm_eps", cfg.post_norm_eps);
     read_f32("qk_scale_factor", cfg.qk_scale_factor);
     read_f32("output_multiplier", cfg.output_multiplier);
+    read_f32("logit_scale", cfg.output_multiplier);
+    if (const auto* ls = find_cfg("logits_scaling"); ls && ls->is_number() && ls->as_double() > 0.0) {
+        cfg.output_multiplier = static_cast<float>(1.0 / ls->as_double());
+    }
+    if (const auto* em = find_cfg("embedding_multiplier"); em && em->is_number() && em->as_double() > 0.0) {
+        cfg.embedding_scale = static_cast<float>(em->as_double());
+    }
+    if (const auto* am = find_cfg("attention_multiplier"); am && am->is_number() && am->as_double() > 0.0) {
+        cfg.attn_scale = static_cast<float>(am->as_double());
+    }
     read_f32("rope_theta", cfg.rope_theta);
     if (const auto* lrt = find_cfg("layer_rope_theta"); lrt && lrt->is_array()) {
         cfg.layer_rope_theta.clear();
@@ -2237,6 +2247,12 @@ void parse_hf_config_json(const JsonValue& root, ModelConfig& cfg) {
             cfg.eos_token_id = static_cast<int32_t>(v->as_int());
         } else if (v->is_array() && !v->as_array().empty()) {
             cfg.eos_token_id = static_cast<int32_t>(v->as_array()[0].as_int());
+            for (std::size_t i = 1; i < v->as_array().size(); ++i) {
+                if (v->as_array()[i].is_number()) {
+                    const int32_t id = static_cast<int32_t>(v->as_array()[i].as_int());
+                    if (id >= 0 && !cfg.is_eos_token(id)) cfg.eos_token_ids.push_back(id);
+                }
+            }
         }
     }
 
@@ -3183,6 +3199,80 @@ bool parse_sentencepiece_model(const uint8_t* data, std::size_t size, TokenizerS
     return true;
 }
 
+bool parse_tiktoken_model(const uint8_t* data, std::size_t size, TokenizerSpec& tok) {
+    // Tiktoken raw BPE rank format (Meta-Llama-3/4, Kimi-K2, OpenAI): "<base64_bytes> <rank>\n" per line.
+    if (!data || size == 0) return false;
+    const std::string_view text(reinterpret_cast<const char*>(data), size);
+    std::vector<std::pair<std::size_t, std::string>> entries;
+    std::size_t max_id = 0;
+    std::size_t pos = 0;
+    std::size_t valid_lines = 0;
+    std::size_t checked_lines = 0;
+    while (pos < text.size()) {
+        std::size_t nl = text.find('\n', pos);
+        if (nl == std::string_view::npos) nl = text.size();
+        std::string_view line = text.substr(pos, nl - pos);
+        pos = (nl < text.size()) ? (nl + 1u) : text.size();
+        while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.remove_suffix(1);
+        if (line.empty()) continue;
+        ++checked_lines;
+        const std::size_t sp = line.find(' ');
+        if (sp == std::string_view::npos || sp == 0 || sp + 1 >= line.size()) {
+            if (checked_lines <= 4 && valid_lines == 0) return false;
+            continue;
+        }
+        const std::string_view b64 = line.substr(0, sp);
+        const std::string_view rstr = line.substr(sp + 1);
+        std::size_t rank = 0;
+        bool ok_num = !rstr.empty();
+        for (char c : rstr) {
+            if (c < '0' || c > '9') { ok_num = false; break; }
+            rank = rank * 10u + static_cast<std::size_t>(c - '0');
+        }
+        if (!ok_num || rank > 2000000u) {
+            if (checked_lines <= 4 && valid_lines == 0) return false;
+            continue;
+        }
+        std::string raw_tok = decode_base64_str(b64);
+        if (raw_tok.empty()) continue;
+        max_id = std::max(max_id, rank);
+        entries.emplace_back(rank, std::move(raw_tok));
+        ++valid_lines;
+    }
+    if (entries.empty()) return false;
+    tok.model_type = "bpe";
+    tok.vocab.assign(max_id + 1u, std::string{});
+    tok.scores.assign(max_id + 1u, 0.0f);
+    for (auto& [rank, piece] : entries) {
+        tok.vocab[rank] = std::move(piece);
+        tok.scores[rank] = -static_cast<float>(rank);
+    }
+    return true;
+}
+
+void load_sibling_generation_config(const std::string& dir_path, ModelConfig& cfg) {
+    const fs::path dir(dir_path);
+    if (dir.empty() || !fs::is_directory(dir)) return;
+    if (!fs::exists(dir / "generation_config.json")) return;
+    auto txt = read_text_file(dir / "generation_config.json");
+    if (!txt) return;
+    auto gj = parse_json(*txt);
+    if (!gj || !gj->is_object()) return;
+    if (const auto* ev = gj->find("eos_token_id")) {
+        auto add_eos = [&](int32_t id) {
+            if (id < 0) return;
+            if (cfg.eos_token_id < 0) cfg.eos_token_id = id;
+            else if (!cfg.is_eos_token(id)) cfg.eos_token_ids.push_back(id);
+        };
+        if (ev->is_number()) add_eos(static_cast<int32_t>(ev->as_int()));
+        else if (ev->is_array()) {
+            for (const auto& item : ev->as_array()) {
+                if (item.is_number()) add_eos(static_cast<int32_t>(item.as_int()));
+            }
+        }
+    }
+}
+
 void load_sibling_tokenizer(const std::string& dir_path, TokenizerSpec& tok, const ModelConfig& cfg) {
     const fs::path dir(dir_path);
     if (dir.empty() || !fs::is_directory(dir)) return;
@@ -3203,7 +3293,21 @@ void load_sibling_tokenizer(const std::string& dir_path, TokenizerSpec& tok, con
     }
     if (tok.vocab.empty() && fs::exists(dir / "tokenizer.model")) {
         auto mm = MmapFile::open((dir / "tokenizer.model").string());
-        if (mm) parse_sentencepiece_model(mm->data(), mm->size(), tok);
+        if (mm) {
+            if (!parse_sentencepiece_model(mm->data(), mm->size(), tok)) {
+                parse_tiktoken_model(mm->data(), mm->size(), tok);
+            }
+        }
+    }
+    if (tok.vocab.empty()) {
+        std::error_code ec;
+        for (const auto& ent : fs::directory_iterator(dir, ec)) {
+            if (!ent.is_regular_file()) continue;
+            if (ent.path().extension() == ".tiktoken") {
+                auto mm = MmapFile::open(ent.path().string());
+                if (mm && parse_tiktoken_model(mm->data(), mm->size(), tok)) break;
+            }
+        }
     }
     if (tok.vocab.empty() && fs::exists(dir / "vocab.json")) {
         auto vtxt = read_text_file(dir / "vocab.json");
@@ -3410,6 +3514,7 @@ StatusOr<std::unique_ptr<ModelArchive>> load_safetensors(const std::string& path
         post_process_safetensors_archive(*archive);
     }
 
+    load_sibling_generation_config(dir.string(), archive->config);
     load_sibling_tokenizer(dir.string(), archive->tokenizer, archive->config);
     // Also resolve string bos_token / eos_token from tokenizer_config.json when not set in config.json.
     if (fs::exists(dir / "tokenizer_config.json") && !archive->tokenizer.vocab.empty()) {

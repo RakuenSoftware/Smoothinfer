@@ -102,19 +102,26 @@ std::vector<int32_t> Tokenizer::encode_bpe(std::string_view text) const {
         norm = std::string(text);
     }
 
-    // Split into initial UTF-8 codepoint symbols.
+    // Split into initial symbols: single bytes for rank-only byte BPE (Tiktoken/Tekken),
+    // or UTF-8 codepoints for explicit-merges / GPT-2 byte-level BPE.
+    const bool use_rank_bpe = merge_rank_.empty();
     std::vector<std::string> symbols;
-    for (std::size_t i = 0; i < norm.size();) {
-        const std::size_t len = std::min(utf8_char_len(static_cast<unsigned char>(norm[i])),
-                                         norm.size() - i);
-        symbols.emplace_back(norm.substr(i, len));
-        i += len;
+    if (use_rank_bpe && !byte_level_bpe_) {
+        symbols.reserve(norm.size());
+        for (char c : norm) symbols.emplace_back(1, c);
+    } else {
+        for (std::size_t i = 0; i < norm.size();) {
+            const std::size_t len = std::min(utf8_char_len(static_cast<unsigned char>(norm[i])),
+                                             norm.size() - i);
+            symbols.emplace_back(norm.substr(i, len));
+            i += len;
+        }
     }
 
     // Iteratively apply highest-priority (lowest-rank, leftmost on tie) BPE merge
     // in O(N log N) via doubly-linked symbol list + lazy min-heap (bit-identical to O(N^2) scan).
     const std::size_t n = symbols.size();
-    if (n >= 2 && !merge_rank_.empty()) {
+    if (n >= 2) {
         std::vector<int32_t> prev(n), next(n);
         std::vector<uint32_t> ver(n, 0);
         std::vector<uint8_t> alive(n, 1);
@@ -140,13 +147,24 @@ std::vector<int32_t> Tokenizer::encode_bpe(std::string_view text) const {
 
         auto push_pair = [&](int32_t l, int32_t r) {
             if (l < 0 || r < 0) return;
-            key.assign(symbols[static_cast<std::size_t>(l)]);
-            key.push_back(' ');
-            key.append(symbols[static_cast<std::size_t>(r)]);
-            auto it = merge_rank_.find(key);
-            if (it != merge_rank_.end()) {
-                heap.push(MergeCand{it->second, static_cast<uint32_t>(l), static_cast<uint32_t>(r),
-                                    ver[static_cast<std::size_t>(l)], ver[static_cast<std::size_t>(r)]});
+            if (!use_rank_bpe) {
+                key.assign(symbols[static_cast<std::size_t>(l)]);
+                key.push_back(' ');
+                key.append(symbols[static_cast<std::size_t>(r)]);
+                auto it = merge_rank_.find(key);
+                if (it != merge_rank_.end()) {
+                    heap.push(MergeCand{it->second, static_cast<uint32_t>(l), static_cast<uint32_t>(r),
+                                        ver[static_cast<std::size_t>(l)], ver[static_cast<std::size_t>(r)]});
+                }
+            } else {
+                key.assign(symbols[static_cast<std::size_t>(l)]);
+                key.append(symbols[static_cast<std::size_t>(r)]);
+                auto it = piece_to_id_.find(key);
+                if (it != piece_to_id_.end() && it->second >= 0) {
+                    heap.push(MergeCand{static_cast<uint32_t>(it->second), static_cast<uint32_t>(l),
+                                        static_cast<uint32_t>(r),
+                                        ver[static_cast<std::size_t>(l)], ver[static_cast<std::size_t>(r)]});
+                }
             }
         };
 

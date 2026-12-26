@@ -165,6 +165,15 @@ struct ModelConfig {
 
     int32_t bos_token_id = 1;
     int32_t eos_token_id = 2;
+    std::vector<int32_t> eos_token_ids;    // Additional stop/EOS token IDs (Llama-3 eot_id, Qwen im_end, Gemma end_of_turn)
+
+    bool is_eos_token(int32_t tok) const noexcept {
+        if (tok == eos_token_id) return true;
+        for (int32_t id : eos_token_ids) {
+            if (tok == id) return true;
+        }
+        return false;
+    }
 
     bool is_moe() const noexcept { return num_experts > 0 && num_experts_per_tok > 0; }
     bool is_mla() const noexcept { return kv_lora_rank > 0; }

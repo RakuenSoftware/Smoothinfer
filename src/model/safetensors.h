@@ -26,6 +26,7 @@ void parse_tekken_json(const JsonValue& root, TokenizerSpec& tok);
 void parse_vocab_merges(const JsonValue& vocab_obj, std::string_view merges_txt, TokenizerSpec& tok);
 bool parse_sentencepiece_model(const uint8_t* data, std::size_t size, TokenizerSpec& tok);
 void load_sibling_tokenizer(const std::string& dir_path, TokenizerSpec& tok, const ModelConfig& cfg);
+void load_sibling_generation_config(const std::string& dir_path, ModelConfig& cfg);
 
 // Shared ExLlamaV3 (EXL3) mul1 trellis matrix decoder -> row-major F16 [N, K].
 // output_major_tiles=false: Safetensors tile order [K/16, N/16, 8*k2].

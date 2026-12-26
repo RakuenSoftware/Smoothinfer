@@ -2187,6 +2187,148 @@ int main() {
         }
     }
 
+    // Pass-2 CPU regression: split-row MXFP8 & NVFP4_SPLIT K-tiled prefill (M=8, K=1024 > 512)
+    // and AVX-512 VNNI 4-row strided output (ldc=96, c_col_offset=16).
+    if (si::Device* cpu = reg.find_device("cpu:0")) {
+        uint32_t lcg = 0x55AA1234u;
+        auto next_f = [&]() -> float {
+            lcg = lcg * 1664525u + 1013904223u;
+            return (static_cast<float>(lcg & 0xFFFFu) / 32768.0f) - 1.0f;
+        };
+        // 1) MXFP8 K=1024 (2 K-tiles of 512) prefill M=8
+        {
+            const uint32_t M = 8u, N = 32u, K = 1024u;
+            std::vector<float> a_h(M * K);
+            for (float& v : a_h) v = next_f();
+            const std::size_t row_b = K + (K / 32u);
+            std::vector<uint8_t> b_mx8(static_cast<std::size_t>(N) * row_b, 0u);
+            std::vector<float> b_ref(static_cast<std::size_t>(N) * K, 0.0f);
+            for (uint32_t n = 0; n < N; ++n) {
+                uint8_t* brow = b_mx8.data() + static_cast<std::size_t>(n) * row_b;
+                for (uint32_t b = 0; b < K / 32u; ++b) brow[K + b] = static_cast<uint8_t>(124u + ((n + b) % 7u));
+                for (uint32_t k = 0; k < K; ++k) brow[k] = si::f32_to_fp8_e4m3(next_f() * 2.0f);
+                check(si::dequantize_row(si::DType::MXFP8, brow, b_ref.data() + static_cast<std::size_t>(n) * K, K), "cpu mxfp8 k1024 deq");
+            }
+            std::vector<float> c_got(M * N, 0.0f);
+            auto ab = cpu->allocate(a_h.size() * sizeof(float));
+            auto bb = cpu->allocate(b_mx8.size());
+            auto cb = cpu->allocate(c_got.size() * sizeof(float));
+            check(ab.is_ok() && bb.is_ok() && cb.is_ok(), "cpu mxfp8 k1024 alloc");
+            if (ab && bb && cb) {
+                check(cpu->copy_to_device(**ab, 0, a_h.data(), a_h.size() * sizeof(float)).is_ok(), "cpu mxfp8 k1024 cp a");
+                check(cpu->copy_to_device(**bb, 0, b_mx8.data(), b_mx8.size()).is_ok(), "cpu mxfp8 k1024 cp b");
+                check(cpu->op_gemm(cpu->default_stream(), **ab, **bb, **cb,
+                                   {.M = M, .N = N, .K = K, .trans_b = true, .alpha = 1.0f, .b_dtype = si::DType::MXFP8}).is_ok(),
+                      "cpu mxfp8 k1024 gemm");
+                check(cpu->synchronize().is_ok(), "cpu mxfp8 k1024 sync");
+                check(cpu->copy_from_device(c_got.data(), **cb, 0, c_got.size() * sizeof(float)).is_ok(), "cpu mxfp8 k1024 dl");
+                double d2 = 0.0, r2 = 0.0;
+                for (uint32_t m = 0; m < M; ++m) {
+                    for (uint32_t n = 0; n < N; ++n) {
+                        const double ref = ref_dot_f32(a_h.data() + m * K, b_ref.data() + n * K, K);
+                        const double diff = static_cast<double>(c_got[m * N + n]) - ref;
+                        d2 += diff * diff; r2 += ref * ref;
+                    }
+                }
+                const double rel_l2 = std::sqrt(d2) / std::max(1e-6, std::sqrt(r2));
+                std::printf("  [cpu:0 MXFP8 K=1024 M=8] rel_l2=%.6f\n", rel_l2);
+                check(rel_l2 < 5e-3, "cpu MXFP8 K=1024 tiled prefill parity");
+            }
+        }
+        // 2) NVFP4_SPLIT K=1024 prefill M=8
+        {
+            const uint32_t M = 8u, N = 32u, K = 1024u;
+            std::vector<float> a_h(M * K);
+            for (float& v : a_h) v = next_f();
+            const std::size_t row_b = (K / 2u) + (K / 16u);
+            std::vector<uint8_t> b_nv(static_cast<std::size_t>(N) * row_b, 0u);
+            std::vector<float> b_ref(static_cast<std::size_t>(N) * K, 0.0f);
+            for (uint32_t n = 0; n < N; ++n) {
+                uint8_t* brow = b_nv.data() + static_cast<std::size_t>(n) * row_b;
+                for (uint32_t i = 0; i < K / 2u; ++i) {
+                    const uint8_t lo = static_cast<uint8_t>((n + i) & 0x0Fu);
+                    const uint8_t hi = static_cast<uint8_t>((n + i + 5u) & 0x0Fu);
+                    brow[i] = static_cast<uint8_t>(lo | (hi << 4));
+                }
+                for (uint32_t b = 0; b < K / 16u; ++b) {
+                    brow[(K / 2u) + b] = si::f32_to_fp8_e4m3(0.25f + 0.125f * static_cast<float>((n + b) % 6u));
+                }
+                check(si::dequantize_row(si::DType::NVFP4_SPLIT, brow, b_ref.data() + static_cast<std::size_t>(n) * K, K), "cpu nvfp4_split k1024 deq");
+            }
+            std::vector<float> c_got(M * N, 0.0f);
+            auto ab = cpu->allocate(a_h.size() * sizeof(float));
+            auto bb = cpu->allocate(b_nv.size());
+            auto cb = cpu->allocate(c_got.size() * sizeof(float));
+            check(ab.is_ok() && bb.is_ok() && cb.is_ok(), "cpu nvfp4_split k1024 alloc");
+            if (ab && bb && cb) {
+                check(cpu->copy_to_device(**ab, 0, a_h.data(), a_h.size() * sizeof(float)).is_ok(), "cpu nvfp4_split k1024 cp a");
+                check(cpu->copy_to_device(**bb, 0, b_nv.data(), b_nv.size()).is_ok(), "cpu nvfp4_split k1024 cp b");
+                check(cpu->op_gemm(cpu->default_stream(), **ab, **bb, **cb,
+                                   {.M = M, .N = N, .K = K, .trans_b = true, .alpha = 1.0f, .b_dtype = si::DType::NVFP4_SPLIT}).is_ok(),
+                      "cpu nvfp4_split k1024 gemm");
+                check(cpu->synchronize().is_ok(), "cpu nvfp4_split k1024 sync");
+                check(cpu->copy_from_device(c_got.data(), **cb, 0, c_got.size() * sizeof(float)).is_ok(), "cpu nvfp4_split k1024 dl");
+                double d2 = 0.0, r2 = 0.0;
+                for (uint32_t m = 0; m < M; ++m) {
+                    for (uint32_t n = 0; n < N; ++n) {
+                        const double ref = ref_dot_f32(a_h.data() + m * K, b_ref.data() + n * K, K);
+                        const double diff = static_cast<double>(c_got[m * N + n]) - ref;
+                        d2 += diff * diff; r2 += ref * ref;
+                    }
+                }
+                const double rel_l2 = std::sqrt(d2) / std::max(1e-6, std::sqrt(r2));
+                std::printf("  [cpu:0 NVFP4_SPLIT K=1024 M=8] rel_l2=%.6f\n", rel_l2);
+                check(rel_l2 < 5e-3, "cpu NVFP4_SPLIT K=1024 tiled prefill parity");
+            }
+        }
+        // 3) Q8_0 AVX-512 VNNI strided output (M=2, N=64, K=256, ldc=96, c_col_offset=16)
+        {
+            const uint32_t M = 2u, N = 64u, K = 256u, LDC = 96u, COL_OFF = 16u;
+            std::vector<float> a_h(M * K);
+            for (float& v : a_h) v = next_f();
+            const std::size_t row_b = si::dtype_nbytes(si::DType::Q8_0, K);
+            std::vector<uint8_t> b_q8(static_cast<std::size_t>(N) * row_b, 0u);
+            std::vector<float> b_ref(static_cast<std::size_t>(N) * K, 0.0f);
+            for (uint32_t n = 0; n < N; ++n) {
+                std::vector<float> row_f(K);
+                for (float& v : row_f) v = next_f();
+                si::quantize_row_q8_0(row_f.data(), b_q8.data() + static_cast<std::size_t>(n) * row_b, K);
+                check(si::dequantize_row(si::DType::Q8_0, b_q8.data() + static_cast<std::size_t>(n) * row_b,
+                                         b_ref.data() + static_cast<std::size_t>(n) * K, K), "cpu q8 strided deq");
+            }
+            std::vector<float> c_init(M * LDC, -77.0f), c_got(M * LDC, 0.0f);
+            auto ab = cpu->allocate(a_h.size() * sizeof(float));
+            auto bb = cpu->allocate(b_q8.size());
+            auto cb = cpu->allocate(c_init.size() * sizeof(float));
+            check(ab.is_ok() && bb.is_ok() && cb.is_ok(), "cpu q8 strided alloc");
+            if (ab && bb && cb) {
+                check(cpu->copy_to_device(**ab, 0, a_h.data(), a_h.size() * sizeof(float)).is_ok(), "cpu q8 strided cp a");
+                check(cpu->copy_to_device(**bb, 0, b_q8.data(), b_q8.size()).is_ok(), "cpu q8 strided cp b");
+                check(cpu->copy_to_device(**cb, 0, c_init.data(), c_init.size() * sizeof(float)).is_ok(), "cpu q8 strided cp c");
+                check(cpu->op_gemm(cpu->default_stream(), **ab, **bb, **cb,
+                                   {.M = M, .N = N, .K = K, .trans_b = true, .alpha = 1.0f,
+                                    .b_dtype = si::DType::Q8_0, .ldc = LDC, .c_col_offset = COL_OFF}).is_ok(),
+                      "cpu q8 strided gemm");
+                check(cpu->synchronize().is_ok(), "cpu q8 strided sync");
+                check(cpu->copy_from_device(c_got.data(), **cb, 0, c_got.size() * sizeof(float)).is_ok(), "cpu q8 strided dl");
+                double d2 = 0.0, r2 = 0.0;
+                bool sentinels_ok = true;
+                for (uint32_t m = 0; m < M; ++m) {
+                    for (uint32_t col = 0; col < COL_OFF; ++col) if (c_got[m * LDC + col] != -77.0f) sentinels_ok = false;
+                    for (uint32_t col = COL_OFF + N; col < LDC; ++col) if (c_got[m * LDC + col] != -77.0f) sentinels_ok = false;
+                    for (uint32_t n = 0; n < N; ++n) {
+                        const double ref = ref_dot_f32(a_h.data() + m * K, b_ref.data() + n * K, K);
+                        const double diff = static_cast<double>(c_got[m * LDC + COL_OFF + n]) - ref;
+                        d2 += diff * diff; r2 += ref * ref;
+                    }
+                }
+                const double rel_l2 = std::sqrt(d2) / std::max(1e-6, std::sqrt(r2));
+                std::printf("  [cpu:0 Q8_0 VNNI strided ldc=96 off=16] rel_l2=%.6f sentinels=%d\n", rel_l2, sentinels_ok ? 1 : 0);
+                check(sentinels_ok && rel_l2 < 1e-2, "cpu Q8_0 VNNI strided ldc+c_col_offset parity");
+            }
+        }
+    }
+
     if (g_fail == 0) {
         std::printf("[PASS] test_ggml_quants_simd (19 GGUF formats + AVX-512 VNNI/BF16 + Vulkan)\n");
         return 0;

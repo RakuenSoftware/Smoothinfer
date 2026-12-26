@@ -251,7 +251,7 @@ void ContinuousBatchScheduler::loop() {
                                 if (slot.generated_ids.empty()) {
                                     slot.ttft_ms = static_cast<double>(now_us() - slot.start_us) / 1000.0;
                                 }
-                                if (tok == cfg.eos_token_id) {
+                                if (cfg.is_eos_token(tok)) {
                                     stop_reason = "stop";
                                     cancel_flag.store(true, std::memory_order_relaxed);
                                     return;
@@ -414,7 +414,7 @@ void ContinuousBatchScheduler::loop() {
 
             std::string stop_reason;
             std::string matched_stop;
-            if (next_tok == cfg.eos_token_id) {
+            if (cfg.is_eos_token(next_tok)) {
                 stop_reason = "stop";
             } else {
                 slot.generated_ids.push_back(next_tok);

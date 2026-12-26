@@ -22,8 +22,8 @@ Smoothinfer auto-detects model containers via magic bytes, directory markers, di
 - **Smooth-Radiance `.rad` v2**: zero-copy `plain`, zero-loss native `MXFP4`, general `affine` codecs & transforms (`fwhtN`, `perm`, `givens`), and embedded `RadVocabHeader`.
 - **Basalt `.basalt` v2 & v3** (single-file & multi-part `-01.basalt`/`-02.basalt`): `meta`, `gguf` (incl. `F8_E4M3` type 44 & `NVFP4_PLANES` type 45), `dense`/`dense.index`, dense `stq`/`stq.layout`, `experts`/`experts.layout` (v5–v8 incl. NVFP4, EXL3 `160+2K`, and STQ-Trellis `PAIR1` W16/W18 `192..227`), embedded `vision/mmproj` GGUF, and `tokenizer/*`.
 - **Strata `.strata` v1.x & Pack Directories**: 4 KiB & 16 KiB ZSTD containers (`S1_25`..`S8_K` + Hadamard-64, `SF4`, `MX8`, `GGUF_RAW`, native GGML trunk formats) and `strata pack map v1` virtual directories (`dense.bin` + `experts.bin`).
-- **ONNX `.onnx`** (zero-dependency protobuf reader + external `.data` files) & **PyTorch ZIP `.pt`/`.pth`/`.bin`** (single, direct shard-1, & sharded `pytorch_model.bin.index.json`, `params.json`, safe weights-only Pickle VM).
-- **Tokenizers**: GGUF embedded, RAD embedded, HF `tokenizer.json`, `vocab.json`+`merges.txt`, SentencePiece `tokenizer.model`, and Mistral `tekken.json`.
+- **ONNX `.onnx`** (zero-dependency protobuf reader + external `.data` files, incl. opset-21 `UINT4`/`INT4` & opset-23 `FLOAT4E2M1`) & **PyTorch ZIP `.pt`/`.pth`/`.bin`** (single, direct shard-1, & sharded `pytorch_model.bin.index.json`, `params.json`, PyTorch 2.x `Float8_e4m3fn`/`Float8_e5m2` & `_rebuild_tensor_v3`, safe weights-only Pickle VM).
+- **Tokenizers & Stop Tokens**: GGUF embedded, RAD embedded, HF `tokenizer.json`, `vocab.json`+`merges.txt`, SentencePiece `tokenizer.model`, Tiktoken `tokenizer.model`/`*.tiktoken`, and Mistral `tekken.json` (with rank-based BPE merging), plus multi-EOS arrays from `config.json`, `generation_config.json`, and GGUF `eot_token_id`.
 
 ## Quick Start
 
