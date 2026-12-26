@@ -259,7 +259,8 @@ std::pair<bool, int32_t> Sampler::verify_speculative_from_candidates(
     return {false, last_non_draft};
 }
 
-int32_t Sampler::sample(std::span<const float> logits, GrammarConstraint* grammar, int32_t eos_id) {
+int32_t Sampler::sample(std::span<const float> logits, GrammarConstraint* grammar, int32_t eos_id,
+                        std::span<const int32_t> extra_eos_ids) {
     if (!grammar || logits.empty()) {
         return sample(logits);
     }
@@ -267,24 +268,24 @@ int32_t Sampler::sample(std::span<const float> logits, GrammarConstraint* gramma
     // Zero-overhead pass-through when grammar is currently unconstrained (e.g. AutoWatch free text).
     if (grammar->is_unconstrained()) {
         const int32_t tok = sample(logits);
-        grammar->commit_token(tok, eos_id);
+        grammar->commit_token(tok, eos_id, extra_eos_ids);
         return tok;
     }
 
     // Ultra-fast greedy speculative path: check argmax first (~1 us, zero vocab scan!).
     if (cfg_.temperature <= 1e-6f) {
         const int32_t top1 = greedy_argmax(logits);
-        if (grammar->accepts_token(top1, eos_id)) {
-            grammar->commit_token(top1, eos_id);
+        if (grammar->accepts_token(top1, eos_id, extra_eos_ids)) {
+            grammar->commit_token(top1, eos_id, extra_eos_ids);
             return top1;
         }
     }
 
     // Full first-byte-indexed grammar logit masking.
     std::vector<float> masked(logits.begin(), logits.end());
-    grammar->mask_logits(masked, eos_id);
+    grammar->mask_logits(masked, eos_id, extra_eos_ids);
     const int32_t chosen = sample(masked);
-    grammar->commit_token(chosen, eos_id);
+    grammar->commit_token(chosen, eos_id, extra_eos_ids);
     return chosen;
 }
 

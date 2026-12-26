@@ -349,6 +349,7 @@ void populate_config_from_meta_map(const std::unordered_map<std::string, MetaVal
     cfg.final_logit_softcapping = get_f32(p + ".final_logit_softcapping", 0.0f);
     if (const float es = get_f32(p + ".embedding_scale", 0.0f); es > 0.0f) cfg.embedding_scale = es;
     if (const float ls = get_f32(p + ".logit_scale", 0.0f); ls > 0.0f) cfg.output_multiplier = ls;
+    if (const float rs = get_f32(p + ".residual_scale", 0.0f); rs > 0.0f) cfg.residual_multiplier = rs;
     if (const float as = get_f32(p + ".attention.scale", 0.0f); as > 0.0f) cfg.attn_scale = as;
     cfg.kv_lora_rank = get_u32(p + ".attention.kv_lora_rank", 0);
     cfg.q_lora_rank = get_u32(p + ".attention.q_lora_rank", 0);
@@ -421,7 +422,7 @@ void populate_config_from_meta_map(const std::unordered_map<std::string, MetaVal
         const uint32_t rdim_swa = get_u32(p + ".rope.dimension_count_swa", hd_swa > 0 ? hd_swa : cfg.head_dim);
         uint32_t rdim_full = cfg.qk_rope_head_dim > 0 ? cfg.qk_rope_head_dim : hd_full;
         // Check rope_freqs.weight (llama.cpp encodes Gemma 4 proportional RoPE with active 1.0f entries then huge nope sentinels!)
-        for (uint32_t l = 0; l < cfg.num_layers; ++l) {
+        for (uint32_t l = 0; archive && l < cfg.num_layers; ++l) {
             if (!cfg.is_full_attn_layer(l)) continue;
             const WeightTensor* rf = archive->find_tensor("blk." + std::to_string(l) + ".rope_freqs.weight");
             if (!rf) rf = archive->find_tensor("rope_freqs.weight");
@@ -461,6 +462,14 @@ void populate_config_from_meta_map(const std::unordered_map<std::string, MetaVal
             cfg.layer_rope_proportional[l] = (full && lrd < lhd) ? 1u : 0u;
         }
         cfg.num_kv_heads = std::max(kv_swa, kv_full);
+    } else if (p == "gemma3" && cfg.num_layers > 0 && cfg.sliding_window > 0) {
+        const float theta_swa = get_f32(p + ".rope.freq_base_swa", 10000.0f);
+        if (theta_swa > 0.0f && theta_swa != cfg.rope_theta) {
+            cfg.layer_rope_theta.resize(cfg.num_layers);
+            for (uint32_t l = 0; l < cfg.num_layers; ++l) {
+                cfg.layer_rope_theta[l] = cfg.is_full_attn_layer(l) ? cfg.rope_theta : theta_swa;
+            }
+        }
     }
     if (cfg.is_mla()) {
         if (cfg.qk_rope_head_dim == 0) cfg.qk_rope_head_dim = cfg.head_dim / 2;
