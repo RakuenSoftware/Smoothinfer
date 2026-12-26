@@ -172,7 +172,9 @@ StatusOr<WeightBuf> upload_row_slice(Device& dev, const WeightTensor& wt,
     const uint64_t cols = (wt.shape.size() >= 2) ? static_cast<uint64_t>(wt.shape.back()) : 1;
     const std::size_t row_bytes = dtype_nbytes(wt.dtype, static_cast<std::size_t>(cols));
     const auto* base = static_cast<const uint8_t*>(wt.data) + row_start * row_bytes;
-    return upload_raw_slice(dev, wt.dtype, base, row_count, cols, force_f32);
+    auto up = upload_raw_slice(dev, wt.dtype, base, row_count, cols, force_f32);
+    if (up) up->tensor_scale = wt.tensor_scale;
+    return up;
 }
 
 // Slices columns [col_start .. col_start + col_count) from a 2D [rows, total_cols] tensor.
@@ -188,14 +190,31 @@ StatusOr<WeightBuf> upload_col_slice(Device& dev, const WeightTensor& wt,
     if ((col_start % blk_el) == 0 && (col_count % blk_el) == 0) {
         const std::size_t src_row_bytes = dtype_nbytes(wt.dtype, static_cast<std::size_t>(total_cols));
         const std::size_t dst_row_bytes = dtype_nbytes(wt.dtype, static_cast<std::size_t>(col_count));
-        const std::size_t col_byte_off = (col_start / blk_el) * blk_sz;
         std::vector<uint8_t> packed(static_cast<std::size_t>(rows) * dst_row_bytes);
         const auto* src_bytes = static_cast<const uint8_t*>(wt.data);
-        for (uint64_t r = 0; r < rows; ++r) {
-            std::memcpy(packed.data() + r * dst_row_bytes,
-                        src_bytes + r * src_row_bytes + col_byte_off, dst_row_bytes);
+        if (wt.dtype == DType::MXFP8 || wt.dtype == DType::NVFP4_SPLIT) {
+            const bool is_mx8 = (wt.dtype == DType::MXFP8);
+            const std::size_t src_data_b = is_mx8 ? static_cast<std::size_t>(total_cols) : static_cast<std::size_t>(total_cols >> 1u);
+            const std::size_t dst_data_b = is_mx8 ? static_cast<std::size_t>(col_count)  : static_cast<std::size_t>(col_count >> 1u);
+            const std::size_t data_off   = is_mx8 ? static_cast<std::size_t>(col_start)  : static_cast<std::size_t>(col_start >> 1u);
+            const std::size_t sc_off     = is_mx8 ? static_cast<std::size_t>(col_start >> 5u) : static_cast<std::size_t>(col_start >> 4u);
+            const std::size_t sc_cnt     = is_mx8 ? static_cast<std::size_t>(col_count >> 5u) : static_cast<std::size_t>(col_count >> 4u);
+            for (uint64_t r = 0; r < rows; ++r) {
+                const uint8_t* sr = src_bytes + r * src_row_bytes;
+                uint8_t* dr = packed.data() + r * dst_row_bytes;
+                std::memcpy(dr, sr + data_off, dst_data_b);
+                std::memcpy(dr + dst_data_b, sr + src_data_b + sc_off, sc_cnt);
+            }
+        } else {
+            const std::size_t col_byte_off = (col_start / blk_el) * blk_sz;
+            for (uint64_t r = 0; r < rows; ++r) {
+                std::memcpy(packed.data() + r * dst_row_bytes,
+                            src_bytes + r * src_row_bytes + col_byte_off, dst_row_bytes);
+            }
         }
-        return upload_raw_slice(dev, wt.dtype, packed.data(), rows, col_count, false);
+        auto up = upload_raw_slice(dev, wt.dtype, packed.data(), rows, col_count, false);
+        if (up) up->tensor_scale = wt.tensor_scale;
+        return up;
     }
 
     // Sub-block fallback: dequantize each row and extract exact [col_start..col_start+col_count).
@@ -211,7 +230,9 @@ StatusOr<WeightBuf> upload_col_slice(Device& dev, const WeightTensor& wt,
         std::memcpy(sliced.data() + r * col_count, full_row.data() + col_start,
                     static_cast<std::size_t>(col_count) * sizeof(float));
     }
-    return upload_raw_slice(dev, DType::F32, sliced.data(), rows, col_count, false);
+    auto up = upload_raw_slice(dev, DType::F32, sliced.data(), rows, col_count, false);
+    if (up) up->tensor_scale = wt.tensor_scale;
+    return up;
 }
 
 StatusOr<WeightBuf> upload_tensor_with_npu_dmabuf(Device& gpu_dev, Device* npu_dev,
@@ -241,6 +262,7 @@ StatusOr<WeightBuf> upload_tensor_with_npu_dmabuf(Device& gpu_dev, Device* npu_d
                         .device = &gpu_dev,
                         .buf = std::move(*gpu_imp),
                         .dtype = wt.dtype,
+                        .tensor_scale = wt.tensor_scale,
                         .npu_device = npu_dev,
                         .npu_buf = std::move(*npu_bo_or),
                         .lora_target = {},
@@ -857,6 +879,9 @@ StatusOr<std::unique_ptr<TransformerModel>> TransformerModel::load(
                 }
             } else {
                 dequantize_row(wt->dtype, wt->data, dst.data(), static_cast<uint32_t>(n));
+            }
+            if (wt->tensor_scale != 1.0f) {
+                for (float& v : dst) v *= wt->tensor_scale;
             }
             return true;
         };
@@ -2092,8 +2117,6 @@ Status TransformerModel::merge_lora(const LoraAdapter& adapter) {
     }
 
     const uint32_t H = cfg_.hidden_size;
-    const uint32_t Q_dim = cfg_.num_heads * cfg_.head_dim;
-    const uint32_t KV_dim = cfg_.num_kv_heads * cfg_.head_dim;
     const uint32_t FF = cfg_.intermediate_size;
 
     auto merge_one = [&](WeightBuf& wb, uint32_t N, uint32_t K) -> Status {
@@ -2104,7 +2127,7 @@ Status TransformerModel::merge_lora(const LoraAdapter& adapter) {
             return Status::invalid_argument("LoRA merge shape mismatch for " + wb.lora_target);
         }
 
-        // Download & dequantize base weight W[N, K] into F32
+        // Download & dequantize base weight W[N, K] into F32 (folding tensor_scale into W)
         const std::size_t row_bytes = dtype_nbytes(wb.dtype, K);
         std::vector<uint8_t> raw(static_cast<std::size_t>(N) * row_bytes);
         Status st = wb.device->copy_from_device(raw.data(), *wb.buf, 0, raw.size());
@@ -2114,6 +2137,9 @@ Status TransformerModel::merge_lora(const LoraAdapter& adapter) {
         for (uint32_t r = 0; r < N; ++r) {
             dequantize_row(wb.dtype, raw.data() + static_cast<std::size_t>(r) * row_bytes,
                            w_f32.data() + static_cast<std::size_t>(r) * K, K);
+        }
+        if (wb.tensor_scale != 1.0f) {
+            for (float& v : w_f32) v *= wb.tensor_scale;
         }
 
         // Fold W'[n, k] += scale * sum_{r=0..rank-1} B[n, r] * A[r, k]
@@ -2140,19 +2166,25 @@ Status TransformerModel::merge_lora(const LoraAdapter& adapter) {
             .target = &wb,
             .orig_buf = std::move(wb.buf),
             .orig_dtype = wb.dtype,
+            .orig_tensor_scale = wb.tensor_scale,
         });
         wb.buf = std::move(*merged_buf);
         wb.dtype = DType::F32;
+        wb.tensor_scale = 1.0f;
         return Status::ok();
     };
 
-    for (auto& lw : layers_) {
+    for (uint32_t l = 0; l < layers_.size(); ++l) {
+        auto& lw = layers_[l];
+        const uint32_t lhd = (l < cfg_.layer_head_dim.size() && cfg_.layer_head_dim[l] > 0u) ? cfg_.layer_head_dim[l] : cfg_.head_dim;
+        const uint32_t Q_dim = cfg_.num_heads * lhd;
+        const uint32_t KV_dim = cfg_.layer_num_kv_heads(l) * lhd;
         Status st;
         if (!(st = merge_one(lw.wq, Q_dim, H))) return st;
         if (!(st = merge_one(lw.wk, KV_dim, H))) return st;
         if (!(st = merge_one(lw.wv, KV_dim, H))) return st;
         if (!(st = merge_one(lw.wo, H, Q_dim))) return st;
-        if (!cfg_.is_moe()) {
+        if (lw.ffn_gate.buf || lw.ffn_up.buf || lw.ffn_down.buf) {
             if (!(st = merge_one(lw.ffn_gate, FF, H))) return st;
             if (!(st = merge_one(lw.ffn_up, FF, H))) return st;
             if (!(st = merge_one(lw.ffn_down, H, FF))) return st;
@@ -2170,6 +2202,7 @@ Status TransformerModel::unmerge_lora() {
         if (bk.target) {
             bk.target->buf = std::move(bk.orig_buf);
             bk.target->dtype = bk.orig_dtype;
+            bk.target->tensor_scale = bk.orig_tensor_scale;
         }
     }
     merged_lora_backups_.clear();
@@ -4361,7 +4394,7 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk(
                                        .hidden_dim = H,
                                        .vocab_size = cfg_.vocab_size,
                                        .weight_dtype = token_embd_.dtype,
-                                       .scale = cfg_.embedding_scale,
+                                       .scale = token_embd_.tensor_scale * cfg_.embedding_scale,
                                    });
         if (!st) return st;
     }
@@ -7144,8 +7177,9 @@ StatusOr<std::vector<float>> TransformerModel::lookup_embeddings(std::span<const
             float* dst = out.data() + static_cast<std::size_t>(t) * H;
             if (tid >= 0 && static_cast<uint64_t>(tid) < host_tok_embd_.num_rows) {
                 dequantize_row(host_tok_embd_.dtype, tb + static_cast<uint64_t>(tid) * host_tok_embd_.row_bytes, dst, H);
-                if (cfg_.embedding_scale != 1.0f) {
-                    for (uint32_t d = 0u; d < H; ++d) dst[d] *= cfg_.embedding_scale;
+                const float escale = host_tok_embd_scale_ * cfg_.embedding_scale;
+                if (escale != 1.0f) {
+                    for (uint32_t d = 0u; d < H; ++d) dst[d] *= escale;
                 }
             }
         }
@@ -7162,7 +7196,7 @@ StatusOr<std::vector<float>> TransformerModel::lookup_embeddings(std::span<const
     st = dev->op_embedding(dev->default_stream(), *token_embd_.buf, **ids_or, **h_or,
                            EmbeddingParams{
                                .tokens = seq_q, .hidden_dim = H, .vocab_size = cfg_.vocab_size,
-                               .weight_dtype = token_embd_.dtype, .scale = cfg_.embedding_scale,
+                               .weight_dtype = token_embd_.dtype, .scale = token_embd_.tensor_scale * cfg_.embedding_scale,
                            });
     if (!st) return st;
     std::vector<float> out(static_cast<std::size_t>(seq_q) * H);
@@ -7478,7 +7512,7 @@ StatusOr<std::vector<int32_t>> TransformerModel::generate(
         generated.push_back(next_tok);
         ++stats_.generated_tokens;
         if (on_token) on_token(next_tok);
-        if (next_tok == cfg_.eos_token_id || step + 1 == max_new_tokens) {
+        if (cfg_.is_eos_token(next_tok) || step + 1 == max_new_tokens) {
             break;
         }
         if (greedy_fast && tp_full_active_ && cvecs_.empty() && active_lora_ == nullptr) {
@@ -7514,6 +7548,9 @@ Status TransformerModel::lookup_raw_embedding_host(int32_t tok, float* dst) {
         if (tok >= 0 && static_cast<uint64_t>(tok) < host_tok_embd_.num_rows) {
             const auto* tb = static_cast<const uint8_t*>(host_tok_embd_.data);
             dequantize_row(host_tok_embd_.dtype, tb + static_cast<uint64_t>(tok) * host_tok_embd_.row_bytes, dst, H);
+            if (host_tok_embd_scale_ != 1.0f) {
+                for (uint32_t d = 0u; d < H; ++d) dst[d] *= host_tok_embd_scale_;
+            }
         }
         return Status::ok();
     }
@@ -7777,7 +7814,7 @@ StatusOr<std::vector<int32_t>> TransformerModel::generate_dflash2(
     generated.push_back(anchor);
     ++stats_.generated_tokens;
     if (on_token) on_token(anchor);
-    if (anchor == cfg_.eos_token_id || generated.size() >= max_new_tokens ||
+    if (cfg_.is_eos_token(anchor) || generated.size() >= max_new_tokens ||
         (gen_cancel_ && gen_cancel_->load(std::memory_order_relaxed))) {
         stats_.decode_ms = t_decode.elapsed_ms();
         return generated;
@@ -7859,7 +7896,7 @@ StatusOr<std::vector<int32_t>> TransformerModel::generate_dflash2(
             generated.push_back(anchor);
             ++stats_.generated_tokens;
             if (on_token) on_token(anchor);
-            if (anchor == cfg_.eos_token_id) break;
+            if (cfg_.is_eos_token(anchor)) break;
             continue;
         }
 
@@ -7877,7 +7914,7 @@ StatusOr<std::vector<int32_t>> TransformerModel::generate_dflash2(
 
         auto draft_or = dflash2_->draft_block(anchor, pos, block_emb.data(),
                                               *lm_head_.buf, lm_head_.dtype,
-                                              **logits_buf_or, cfg_.output_multiplier);
+                                              **logits_buf_or, lm_head_.tensor_scale * cfg_.output_multiplier);
         if (!draft_or) return draft_or.status();
         const auto& draft = *draft_or;
 
@@ -8013,14 +8050,14 @@ StatusOr<std::vector<int32_t>> TransformerModel::generate_dflash2(
             generated.push_back(tok);
             ++stats_.generated_tokens;
             if (on_token) on_token(tok);
-            if (tok == cfg_.eos_token_id) { done = true; break; }
+            if (cfg_.is_eos_token(tok)) { done = true; break; }
             if (gen_cancel_ && gen_cancel_->load(std::memory_order_relaxed)) { done = true; break; }
         }
         if (!done && generated.size() < max_new_tokens) {
             generated.push_back(next_anchor);
             ++stats_.generated_tokens;
             if (on_token) on_token(next_anchor);
-            if (next_anchor == cfg_.eos_token_id) done = true;
+            if (cfg_.is_eos_token(next_anchor)) done = true;
         }
         if (done || generated.size() >= max_new_tokens) break;
 

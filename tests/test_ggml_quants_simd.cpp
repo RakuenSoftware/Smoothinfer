@@ -2184,6 +2184,40 @@ int main() {
             }
             std::printf("  [vk:0 MXFP8] gemm_err=%.6f ldc_err=%.6f emb_err=%.6f\n", max_c_err, max_ldc_err, max_emb_err);
             check(max_c_err < 1e-3 && max_ldc_err < 1e-3 && max_emb_err < 1e-5, "vk MXFP8 GEMM+ldc+emb parity");
+
+            // Pass-3 Vulkan regression: strided ldc + c_col_offset for both MXFP8 and F32!
+            const uint32_t COL_OFF = 12u, LDC2 = 64u;
+            auto cb_off = vk->allocate(M * LDC2 * sizeof(float));
+            auto bf32_b = vk->allocate(b_ref.size() * sizeof(float));
+            check(cb_off.is_ok() && bf32_b.is_ok(), "vk strided c_col_offset alloc");
+            if (cb_off && bf32_b) {
+                check(vk->copy_to_device(**bf32_b, 0, b_ref.data(), b_ref.size() * sizeof(float)).is_ok(), "vk strided f32 copy");
+                for (si::DType sdt : {si::DType::MXFP8, si::DType::F32}) {
+                    std::vector<float> sentinel(M * LDC2, -77.0f);
+                    check(vk->copy_to_device(**cb_off, 0, sentinel.data(), sentinel.size() * sizeof(float)).is_ok(), "vk strided init");
+                    const si::Buffer& bw = (sdt == si::DType::MXFP8) ? **bb : **bf32_b;
+                    check(vk->op_gemm(vk->default_stream(), **ab, bw, **cb_off,
+                                      {.M = M, .N = N, .K = K, .trans_b = true, .alpha = 1.0f,
+                                       .b_dtype = sdt, .ldc = LDC2, .c_col_offset = COL_OFF}).is_ok(),
+                          "vk strided c_col_offset gemm");
+                    check(vk->synchronize().is_ok(), "vk strided sync");
+                    std::vector<float> got_off(M * LDC2);
+                    check(vk->copy_from_device(got_off.data(), **cb_off, 0, got_off.size() * sizeof(float)).is_ok(), "vk strided dl");
+                    double max_off_err = 0.0;
+                    for (uint32_t m = 0; m < M; ++m) {
+                        for (uint32_t c = 0; c < COL_OFF; ++c) {
+                            check(got_off[m * LDC2 + c] == -77.0f, "vk c_col_offset prefix untouched");
+                        }
+                        for (uint32_t n = 0; n < N; ++n) {
+                            max_off_err = std::max(max_off_err, std::abs(static_cast<double>(got_off[m * LDC2 + COL_OFF + n]) - c_ref[m * N + n]));
+                        }
+                        for (uint32_t c = COL_OFF + N; c < LDC2; ++c) {
+                            check(got_off[m * LDC2 + c] == -77.0f, "vk c_col_offset suffix untouched");
+                        }
+                    }
+                    check(max_off_err < 1e-3, "vk strided c_col_offset numerical parity");
+                }
+            }
         }
     }
 

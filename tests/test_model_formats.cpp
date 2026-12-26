@@ -4787,6 +4787,187 @@ int main() {
         std::cout << "  [OK] Pass-2 audit (Tiktoken rank BPE, multi-EOS, Granite multipliers, ONNX opset-21/23 4-bit, PyTorch 2.x FP8/_rebuild_tensor_v3) verified\n";
     }
 
+    // ------------------------------------------------------------------
+    // 23. Pass-3 Audit: Tekken rank-BPE, full GPT-2 byte-level BPE (\t/\r/UTF-8),
+    //     explicit special tokens (HF/GGUF/Tekken), Sequence ByteLevel & array chat_template,
+    //     MXFP8 UE8M0 0xFF NaN safety, format_quants_bitmask, scaled LoRA merge, multi-EOS generate
+    // ------------------------------------------------------------------
+    {
+        // 23a. Mistral Tekken rank-BPE encode & decode (no SentencePiece ▁ mangling!)
+        const fs::path tk2 = tmp / "tekken_bpe_dir";
+        fs::create_directories(tk2);
+        write_text(tk2 / "params.json", R"({"dim":32,"n_layers":1,"n_heads":2,"hidden_dim":64,"vocab_size":10})");
+        // Single bytes 'h'(aA==), 'i'(aQ==), '!'(IQ==), merged "hi"(aGk=), space ' '(IA==)
+        write_text(tk2 / "tekken.json",
+                   R"({"config":{"default_num_special_tokens":3},"special_tokens":[{"rank":0,"token_str":"<unk>"},{"rank":1,"token_str":"<s>"},{"rank":2,"token_str":"</s>"}],"vocab":[{"rank":0,"token_bytes":"aA=="},{"rank":1,"token_bytes":"aQ=="},{"rank":2,"token_bytes":"IQ=="},{"rank":3,"token_bytes":"aGk="},{"rank":4,"token_bytes":"IA=="}]})");
+        write_safetensors_file(tk2 / "consolidated.00.safetensors", {{"tok_embeddings.weight", "F32", {10, 32}, std::vector<uint8_t>(10 * 32 * 4, 0)}});
+        auto tk2_ar = si::load_model_archive(tk2.string());
+        SI_CHECK(tk2_ar.is_ok());
+        SI_CHECK((*tk2_ar)->tokenizer.model_type == "bpe" && !(*tk2_ar)->tokenizer.byte_level_bpe);
+        si::Tokenizer tk2_tok((*tk2_ar)->tokenizer);
+        const auto tk_ids = tk2_tok.encode("<s> hi!</s>", false);
+        SI_CHECK(tk_ids == (std::vector<int32_t>{1, 7, 6, 5, 2}));
+        SI_CHECK(tk2_tok.decode(tk_ids) == " hi!");
+
+        // 23b. Full GPT-2 256-entry ByteLevel BPE + Sequence pre_tokenizer + added_tokens special + array chat_template
+        const fs::path hf3 = tmp / "hf_bytelevel_seq_dir";
+        fs::create_directories(hf3);
+        write_text(hf3 / "config.json", R"({"model_type":"llama","vocab_size":16,"hidden_size":32,"intermediate_size":32,"num_hidden_layers":1,"num_attention_heads":2})");
+        // GPT-2 bytes_to_unicode: '\t'(0x09)->U+0109(ĉ=\xC4\x89), '\r'(0x0D)->U+010D(č=\xC4\x8D),
+        // '—'(E2 80 94)->U+00E2(â=\xC3\xA2), U+0122(Ģ=\xC4\xA2), U+0136(Ķ=\xC4\xB6)
+        write_text(hf3 / "tokenizer.json",
+                   R"json({"model":{"type":"BPE","vocab":{"a":0,"\u0109":1,"\u010d":2,"\u00e2":3,"\u0122":4,"\u0136":5,"\u00e2\u0122\u0136":6},"merges":["\u00e2 \u0122","\u00e2\u0122 \u0136"]},"added_tokens":[{"id":7,"content":"<\uff5cend\u2581of\u2581sentence\uff5c>","special":true},{"id":8,"content":"CUSTOM_CTRL","special":true}],"pre_tokenizer":{"type":"Sequence","pretokenizers":[{"type":"ByteLevel"}]}})json");
+        write_text(hf3 / "tokenizer_config.json",
+                   R"({"chat_template":[{"name":"alt","template":"ALT"},{"name":"default","template":"DEFAULT_TMPL"}]})");
+        write_safetensors_file(hf3 / "model.safetensors", {{"model.embed_tokens.weight", "F32", {16, 32}, std::vector<uint8_t>(16 * 32 * 4, 0)}});
+        auto hf3_ar = si::load_model_archive(hf3.string());
+        SI_CHECK(hf3_ar.is_ok());
+        SI_CHECK((*hf3_ar)->tokenizer.byte_level_bpe);
+        SI_CHECK((*hf3_ar)->tokenizer.chat_template == "DEFAULT_TMPL");
+        si::Tokenizer hf3_tok((*hf3_ar)->tokenizer);
+        const std::string utf8_in = std::string("a\t\r\xE2\x80\x94") + "<\xEF\xBD\x9C" "end\xE2\x96\x81" "of\xE2\x96\x81" "sentence\xEF\xBD\x9C>CUSTOM_CTRL";
+        const auto hf3_ids = hf3_tok.encode(utf8_in, false);
+        SI_CHECK(hf3_ids == (std::vector<int32_t>{0, 1, 2, 6, 7, 8}));
+        SI_CHECK(hf3_tok.decode_token(1) == "\t" && hf3_tok.decode_token(2) == "\r" && hf3_tok.decode_token(6) == "\xE2\x80\x94");
+        SI_CHECK(hf3_tok.decode_token(7) == "<\xEF\xBD\x9C" "end\xE2\x96\x81" "of\xE2\x96\x81" "sentence\xEF\xBD\x9C>");
+
+        // 23c. CPU MXFP8 UE8M0 0xFF (NaN scale -> 0.0f) safety in dequantize_row & vec_dot_quant_f32
+        {
+            std::vector<uint8_t> mx8_nan(32 + 1, 0);
+            for (int i = 0; i < 32; ++i) mx8_nan[i] = si::f32_to_fp8_e4m3(1.5f);
+            mx8_nan[32] = 0xFFu;
+            std::vector<float> out32(32, 1.0f), act32(32, 1.0f);
+            SI_CHECK(si::dequantize_row(si::DType::MXFP8, mx8_nan.data(), out32.data(), 32));
+            for (float v : out32) SI_CHECK(std::isfinite(v) && v == 0.0f);
+            const float dot = si::vec_dot_quant_f32(si::DType::MXFP8, act32.data(), mx8_nan.data(), 32);
+            SI_CHECK(std::isfinite(dot) && dot == 0.0f);
+        }
+
+        // 23d. format_quants_bitmask reports MXFP8, NVFP4_SPLIT, and IQ2/IQ3/IQ1 entries
+        {
+            const std::string qstr = si::format_quants_bitmask(
+                si::QuantBit::MXFP8 | si::QuantBit::NVFP4_SPLIT | si::QuantBit::IQ2_XS | si::QuantBit::IQ1_M);
+            SI_CHECK(qstr.find("mxfp8") != std::string::npos);
+            SI_CHECK(qstr.find("nvfp4_split") != std::string::npos);
+            SI_CHECK(qstr.find("iq2_xs") != std::string::npos);
+            SI_CHECK(qstr.find("iq1_m") != std::string::npos);
+        }
+
+        // 23e. Scaled tensor_scale embedding + LoRA merge parity + multi-EOS stopping in TransformerModel::generate()
+        {
+            si::DeviceRegistry reg;
+            SI_CHECK(reg.discover(si::EngineConfig{}).is_ok());
+            si::Device* cpu_dev = reg.find_device("cpu:0");
+            SI_CHECK(cpu_dev != nullptr);
+
+            const uint32_t V = 16, H = 32, FF = 32;
+            const fs::path scdir = tmp / "scaled_lora_eos_dir";
+            fs::create_directories(scdir);
+            write_text(scdir / "config.json", R"({
+                "model_type": "llama", "vocab_size": 16, "hidden_size": 32,
+                "intermediate_size": 32, "num_hidden_layers": 1,
+                "num_attention_heads": 2, "num_key_value_heads": 2,
+                "rms_norm_eps": 1e-5, "bos_token_id": 1, "eos_token_id": [2, 7]
+            })");
+            auto make_f32_bytes = [](std::size_t n, float v) {
+                std::vector<uint8_t> b(n * 4);
+                for (std::size_t i = 0; i < n; ++i) {
+                    const float x = v + 0.01f * static_cast<float>(static_cast<int>(i % 7) - 3);
+                    std::memcpy(b.data() + i * 4, &x, 4);
+                }
+                return b;
+            };
+            // Bias lm_head row 7 strongly positive so greedy decode emits secondary EOS token 7 immediately!
+            std::vector<float> lm_f32(V * H, -0.05f);
+            for (uint32_t c = 0; c < H; ++c) lm_f32[7u * H + c] = 2.0f;
+            std::vector<uint8_t> lm_bytes(lm_f32.size() * 4);
+            std::memcpy(lm_bytes.data(), lm_f32.data(), lm_bytes.size());
+
+            // Pack q_proj as NVFP4_SPLIT with outer scale 0.25 (so wb.tensor_scale == 0.25f)
+            std::vector<uint8_t> q_pk(H * (H / 2), 0x22u);
+            std::vector<uint8_t> q_sc(H * (H / 16), si::f32_to_fp8_e4m3(1.0f));
+            float q_s2 = 0.25f;
+            std::vector<uint8_t> q_s2_b(4);
+            std::memcpy(q_s2_b.data(), &q_s2, 4);
+            std::vector<uint8_t> ones(H * 4);
+            for (uint32_t i = 0; i < H; ++i) { float v = 1.0f; std::memcpy(ones.data() + i * 4, &v, 4); }
+            // Keep embed_tokens positive so lm_head row 7 wins
+            std::vector<uint8_t> emb_b(V * H * 4);
+            for (std::size_t i = 0; i < V * H; ++i) { float v = 0.5f; std::memcpy(emb_b.data() + i * 4, &v, 4); }
+
+            write_safetensors_file(scdir / "model.safetensors", {
+                {"model.embed_tokens.weight", "F32", {V, H}, emb_b},
+                {"model.norm.weight", "F32", {H}, ones},
+                {"lm_head.weight", "F32", {V, H}, lm_bytes},
+                {"model.layers.0.input_layernorm.weight", "F32", {H}, ones},
+                {"model.layers.0.post_attention_layernorm.weight", "F32", {H}, ones},
+                {"model.layers.0.self_attn.q_proj.weight", "U8", {H, H / 2}, q_pk},
+                {"model.layers.0.self_attn.q_proj.weight_scale", "F8_E4M3", {H, H / 16}, q_sc},
+                {"model.layers.0.self_attn.q_proj.weight_scale_2", "F32", {1}, q_s2_b},
+                {"model.layers.0.self_attn.k_proj.weight", "F32", {H, H}, make_f32_bytes(H * H, 0.05f)},
+                {"model.layers.0.self_attn.v_proj.weight", "F32", {H, H}, make_f32_bytes(H * H, 0.05f)},
+                {"model.layers.0.self_attn.o_proj.weight", "F32", {H, H}, make_f32_bytes(H * H, 0.05f)},
+                {"model.layers.0.mlp.gate_proj.weight", "F32", {FF, H}, make_f32_bytes(FF * H, 0.05f)},
+                {"model.layers.0.mlp.up_proj.weight", "F32", {FF, H}, make_f32_bytes(FF * H, 0.05f)},
+                {"model.layers.0.mlp.down_proj.weight", "F32", {H, FF}, make_f32_bytes(H * FF, 0.05f)},
+            });
+            auto sc_ar = si::load_model_archive(scdir.string());
+            SI_CHECK(sc_ar.is_ok());
+            const auto* qt = (*sc_ar)->find_tensor("model.layers.0.self_attn.q_proj.weight");
+            SI_CHECK(qt && qt->dtype == si::DType::NVFP4_SPLIT && std::fabs(qt->tensor_scale - 0.25f) < 1e-6f);
+
+            auto plan = si::PlacementPlanner::plan((*sc_ar)->config, {cpu_dev});
+            SI_CHECK(plan.is_ok());
+            auto mdl = si::TransformerModel::load(**sc_ar, *plan, 32);
+            SI_CHECK(mdl.is_ok());
+
+            // Multi-EOS stopping: greedy generate should stop on token 7 after 1 token (not run max_new_tokens=5)!
+            const std::vector<int32_t> ptoks = {1, 3};
+            si::SamplerConfig greedy{}; greedy.temperature = 0.0f;
+            auto gen = (*mdl)->generate(ptoks, 5, greedy);
+            SI_CHECK(gen.is_ok() && gen->size() == 1u && (*gen)[0] == 7);
+
+            // LoRA merge vs runtime LoRA parity on scaled NVFP4_SPLIT q_proj (tensor_scale == 0.25f)
+            const fs::path ldir = tmp / "scaled_lora_adapter";
+            fs::create_directories(ldir);
+            write_text(ldir / "adapter_config.json", R"({"r":2,"lora_alpha":4.0})");
+            write_safetensors_file(ldir / "adapter_model.safetensors", {
+                {"base_model.model.model.layers.0.self_attn.q_proj.lora_A.weight", "F32", {2, H}, make_f32_bytes(2 * H, 0.3f)},
+                {"base_model.model.model.layers.0.self_attn.q_proj.lora_B.weight", "F32", {H, 2}, make_f32_bytes(H * 2, 0.4f)},
+            });
+            auto lora_or = si::LoraAdapter::load(ldir.string());
+            SI_CHECK(lora_or.is_ok());
+            (*mdl)->reset_kv();
+            auto base_l = (*mdl)->forward(ptoks, 0);
+            SI_CHECK(base_l.is_ok());
+            (*mdl)->attach_lora("t", *lora_or);
+            SI_CHECK((*mdl)->set_active_lora("t").is_ok());
+            (*mdl)->reset_kv();
+            auto rt_l = (*mdl)->forward(ptoks, 0);
+            SI_CHECK(rt_l.is_ok());
+            SI_CHECK((*mdl)->merge_lora(**lora_or).is_ok());
+            (*mdl)->reset_kv();
+            auto mg_l = (*mdl)->forward(ptoks, 0);
+            SI_CHECK(mg_l.is_ok());
+            double max_lora_diff = 0.0;
+            for (std::size_t i = 0; i < rt_l->size(); ++i) {
+                max_lora_diff = std::max(max_lora_diff, std::abs(static_cast<double>((*rt_l)[i]) - (*mg_l)[i]));
+            }
+            SI_CHECK(max_lora_diff < 1e-4);
+            SI_CHECK((*mdl)->unmerge_lora().is_ok());
+            (*mdl)->reset_kv();
+            auto unmg_l = (*mdl)->forward(ptoks, 0);
+            SI_CHECK(unmg_l.is_ok());
+            double max_unmg_diff = 0.0;
+            for (std::size_t i = 0; i < base_l->size(); ++i) {
+                max_unmg_diff = std::max(max_unmg_diff, std::abs(static_cast<double>((*base_l)[i]) - (*unmg_l)[i]));
+            }
+            SI_CHECK(max_unmg_diff < 1e-5);
+        }
+
+        std::cout << "  [OK] Pass-3 audit (Tekken BPE, full GPT-2 ByteLevel, Sequence/special tokens, array chat_template, MXFP8 0xFF NaN, quant bitmask, scaled LoRA merge, multi-EOS generate) verified\n";
+    }
+
     fs::remove_all(tmp);
     std::cout << "PASS test_model_formats\n";
     return 0;

@@ -152,9 +152,24 @@ bool read_meta_value(Cursor& cur, GgufValType t, const std::string& key, MetaVal
             // Capture tokenizer arrays and small architecture schedule/PLE metadata arrays; skip unrelated large arrays.
             const bool keep_strings = (key == "tokenizer.ggml.tokens" || key == "tokenizer.ggml.merges");
             const bool keep_floats = (key == "tokenizer.ggml.scores");
+            if (key == "tokenizer.ggml.token_type" &&
+                (elem_type == GgufValType::Int32 || elem_type == GgufValType::Uint32)) {
+                // Collect only CONTROL token IDs (LLAMA_TOKEN_TYPE_CONTROL == 3) to avoid retaining 256K ints.
+                std::vector<int64_t> ctrl_ids;
+                for (uint64_t i = 0; i < count; ++i) {
+                    int32_t tt = 0;
+                    if (!cur.read(tt)) return false;
+                    if (tt == 3) ctrl_ids.push_back(static_cast<int64_t>(i));
+                }
+                out.v = std::move(ctrl_ids);
+                return true;
+            }
             const bool keep_ints =
                 (count <= 4096) &&
-                (key.find(".ple.") != std::string::npos ||
+                (key == "tokenizer.ggml.eos_token_id" ||
+                 key == "tokenizer.ggml.eog_token_id" ||
+                 key == "tokenizer.ggml.eog_token_ids" ||
+                 key.find(".ple.") != std::string::npos ||
                  key.find(".recurrent_layers") != std::string::npos ||
                  key.find(".compress_ratios") != std::string::npos ||
                  key.find(".head_count_kv") != std::string::npos ||
@@ -596,6 +611,14 @@ void populate_config_from_meta_map(const std::unordered_map<std::string, MetaVal
     if (auto it = meta.find("tokenizer.chat_template"); it != meta.end()) {
         tok.chat_template = it->second.as_str();
     }
+    if (auto it = meta.find("tokenizer.ggml.token_type"); it != meta.end()) {
+        if (auto* arr = std::get_if<std::vector<int64_t>>(&it->second.v)) {
+            tok.special_token_ids.reserve(arr->size());
+            for (int64_t cid : *arr) {
+                if (cid >= 0) tok.special_token_ids.push_back(static_cast<int32_t>(cid));
+            }
+        }
+    }
     tok.bos_id = static_cast<int32_t>(get_u32("tokenizer.ggml.bos_token_id", 1));
     tok.eos_id = static_cast<int32_t>(get_u32("tokenizer.ggml.eos_token_id", 2));
     if (auto it = meta.find("tokenizer.ggml.add_bos_token"); it != meta.end()) {
@@ -603,9 +626,28 @@ void populate_config_from_meta_map(const std::unordered_map<std::string, MetaVal
     }
     cfg.bos_token_id = tok.bos_id;
     cfg.eos_token_id = tok.eos_id;
-    if (auto it = meta.find("tokenizer.ggml.eot_token_id"); it != meta.end()) {
-        const int32_t eot = static_cast<int32_t>(it->second.as_i64(-1));
-        if (eot >= 0 && eot != cfg.eos_token_id) cfg.eos_token_ids.push_back(eot);
+    if (auto it = meta.find("tokenizer.ggml.eos_token_id"); it != meta.end()) {
+        if (auto* arr = std::get_if<std::vector<int64_t>>(&it->second.v); arr && !arr->empty()) {
+            cfg.eos_token_id = static_cast<int32_t>((*arr)[0]);
+            tok.eos_id = cfg.eos_token_id;
+            for (std::size_t i = 1; i < arr->size(); ++i) {
+                const int32_t id = static_cast<int32_t>((*arr)[i]);
+                if (id >= 0 && !cfg.is_eos_token(id)) cfg.eos_token_ids.push_back(id);
+            }
+        }
+    }
+    for (const char* ek : {"tokenizer.ggml.eot_token_id", "tokenizer.ggml.eog_token_id", "tokenizer.ggml.eog_token_ids"}) {
+        if (auto it = meta.find(ek); it != meta.end()) {
+            if (auto* arr = std::get_if<std::vector<int64_t>>(&it->second.v)) {
+                for (int64_t v : *arr) {
+                    const int32_t id = static_cast<int32_t>(v);
+                    if (id >= 0 && !cfg.is_eos_token(id)) cfg.eos_token_ids.push_back(id);
+                }
+            } else {
+                const int32_t eot = static_cast<int32_t>(it->second.as_i64(-1));
+                if (eot >= 0 && !cfg.is_eos_token(eot)) cfg.eos_token_ids.push_back(eot);
+            }
+        }
     }
 
     if (archive) {

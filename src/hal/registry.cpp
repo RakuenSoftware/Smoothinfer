@@ -48,7 +48,9 @@ std::string format_quants_bitmask(uint64_t quants) {
         {QuantBit::FP8_E4M3, "fp8"},
         {QuantBit::I8, "i8"},
         {QuantBit::MXFP4, "mxfp4"},
+        {QuantBit::MXFP8, "mxfp8"},
         {QuantBit::NVFP4, "nvfp4"},
+        {QuantBit::NVFP4_SPLIT, "nvfp4_split"},
     };
     std::string out;
     for (const auto& e : kEntries) {
@@ -68,6 +70,10 @@ std::string format_quants_bitmask(uint64_t quants) {
             {QuantBit::Q3_K, "q3_k"}, {QuantBit::Q4_K, "q4_k"},
             {QuantBit::Q5_K, "q5_k"}, {QuantBit::Q6_K, "q6_k"},
             {QuantBit::IQ4_NL, "iq4_nl"}, {QuantBit::IQ4_XS, "iq4_xs"},
+            {QuantBit::IQ2_XXS, "iq2_xxs"}, {QuantBit::IQ2_XS, "iq2_xs"},
+            {QuantBit::IQ2_S, "iq2_s"}, {QuantBit::IQ3_XXS, "iq3_xxs"},
+            {QuantBit::IQ3_S, "iq3_s"}, {QuantBit::IQ1_S, "iq1_s"},
+            {QuantBit::IQ1_M, "iq1_m"},
         };
         for (const auto& e : kGgml) {
             if ((quants & e.bit) != 0) {

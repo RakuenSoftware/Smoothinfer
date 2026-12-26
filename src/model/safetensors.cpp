@@ -2309,17 +2309,36 @@ void parse_hf_tokenizer_json(const JsonValue& root, TokenizerSpec& tok) {
             const auto* idv = item.find("id");
             const auto* content = item.find("content");
             if (idv && content && idv->is_number() && content->is_string()) {
-                const std::size_t id = static_cast<std::size_t>(idv->as_int());
+                const int64_t raw_id = idv->as_int();
+                if (raw_id < 0) continue;
+                const std::size_t id = static_cast<std::size_t>(raw_id);
                 if (id >= tok.vocab.size()) tok.vocab.resize(id + 1);
                 tok.vocab[id] = content->as_string();
+                const auto* sp = item.find("special");
+                if (sp && sp->is_bool() && sp->as_bool()) {
+                    tok.special_token_ids.push_back(static_cast<int32_t>(raw_id));
+                }
             }
         }
     }
 
-    if (const auto* dec = root.find("decoder"); dec && dec->is_object()) {
-        if (const auto* dt = dec->find("type"); dt && dt->is_string() && dt->as_string() == "ByteLevel") {
-            tok.byte_level_bpe = true;
+    auto has_byte_level = [](const auto& self, const JsonValue* node) -> bool {
+        if (!node || !node->is_object()) return false;
+        if (const auto* t = node->find("type"); t && t->is_string() && t->as_string() == "ByteLevel") {
+            return true;
         }
+        for (const char* key : {"pretokenizers", "decoders"}) {
+            if (const auto* arr = node->find(key); arr && arr->is_array()) {
+                for (const auto& sub : arr->as_array()) {
+                    if (self(self, &sub)) return true;
+                }
+            }
+        }
+        return false;
+    };
+    if (has_byte_level(has_byte_level, root.find("decoder")) ||
+        has_byte_level(has_byte_level, root.find("pre_tokenizer"))) {
+        tok.byte_level_bpe = true;
     }
     if (const auto* merges = model->find("merges"); merges && merges->is_array()) {
         tok.merges.reserve(merges->as_array().size());
@@ -2329,12 +2348,6 @@ void parse_hf_tokenizer_json(const JsonValue& root, TokenizerSpec& tok) {
             } else if (m.is_array() && m.as_array().size() == 2) {
                 tok.merges.push_back(m.as_array()[0].as_string() + " " + m.as_array()[1].as_string());
             }
-        }
-    }
-
-    if (const auto* pt = root.find("pre_tokenizer"); pt && pt->is_object()) {
-        if (const auto* ptt = pt->find("type"); ptt && ptt->is_string() && ptt->as_string() == "ByteLevel") {
-            tok.byte_level_bpe = true;
         }
     }
 }
@@ -3078,7 +3091,9 @@ void parse_tekken_json(const JsonValue& root, TokenizerSpec& tok) {
     }
     if (max_id == 0) return;
 
-    tok.model_type = "unigram";
+    tok.model_type = "bpe";
+    tok.byte_level_bpe = false;
+    tok.merges.clear();
     tok.vocab.assign(max_id, "");
     tok.scores.assign(max_id, -1e6f);
 
@@ -3092,6 +3107,7 @@ void parse_tekken_json(const JsonValue& root, TokenizerSpec& tok) {
                 if (id < tok.vocab.size()) {
                     tok.vocab[id] = sv->as_string();
                     tok.scores[id] = 0.0f;
+                    tok.special_token_ids.push_back(static_cast<int32_t>(id));
                 }
             }
         }
@@ -3326,8 +3342,26 @@ void load_sibling_tokenizer(const std::string& dir_path, TokenizerSpec& tok, con
             auto j = parse_json(*txt);
             if (j && j->is_object()) {
                 if (tok.chat_template.empty()) {
-                    if (const auto* ct = j->find("chat_template"); ct && ct->is_string()) {
-                        tok.chat_template = ct->as_string();
+                    if (const auto* ct = j->find("chat_template")) {
+                        if (ct->is_string()) {
+                            tok.chat_template = ct->as_string();
+                        } else if (ct->is_array()) {
+                            std::string first_tmpl;
+                            for (const auto& ent : ct->as_array()) {
+                                if (!ent.is_object()) continue;
+                                const auto* tv = ent.find("template");
+                                if (!tv || !tv->is_string()) continue;
+                                if (first_tmpl.empty()) first_tmpl = tv->as_string();
+                                const auto* nv = ent.find("name");
+                                if (nv && nv->is_string() && nv->as_string() == "default") {
+                                    tok.chat_template = tv->as_string();
+                                    break;
+                                }
+                            }
+                            if (tok.chat_template.empty() && !first_tmpl.empty()) {
+                                tok.chat_template = std::move(first_tmpl);
+                            }
+                        }
                     }
                 }
                 if (const auto* ab = j->find("add_bos_token"); ab && ab->is_bool()) {

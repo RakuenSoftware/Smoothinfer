@@ -4,6 +4,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "model/model_config.h"
@@ -34,6 +35,8 @@ private:
     std::unordered_map<std::string, int32_t> piece_to_id_;
     std::unordered_map<std::string, uint32_t> merge_rank_;
     std::vector<std::pair<std::string, int32_t>> special_tokens_;
+    std::unordered_set<int32_t> special_id_set_;
+    std::string special_first_chars_;
     int32_t bos_id_ = 1;
     int32_t eos_id_ = 2;
     bool byte_level_bpe_ = false;
