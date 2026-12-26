@@ -583,7 +583,7 @@ StatusOr<std::unique_ptr<DFlash2Drafter>> DFlash2Drafter::load(const std::string
     if (!cfg_or) return cfg_or.status();
     DFlash2Config cfg = *cfg_or;
 
-    auto ar_or = load_safetensors(path);
+    auto ar_or = load_model_archive(path);
     if (!ar_or) return ar_or.status();
     const ModelArchive& ar = **ar_or;
 

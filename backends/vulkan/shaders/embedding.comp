@@ -155,7 +155,7 @@ void main() {
         uint j = d % 32u;
         uint boff = (utid * nb + blk) * 17u;
         uint e = read_u8(boff);
-        float sc = uintBitsToFloat((e < 2u) ? (0x00400000u << e) : (e << 23u));
+        float sc = (e == 255u) ? 0.0 : uintBitsToFloat((e < 2u) ? (0x00400000u << e) : (e << 23u));
         uint pk = read_u8(boff + 1u + (j & 15u));
         uint nib = (j < 16u) ? (pk & 0x0Fu) : (pk >> 4u);
         val = kFp4Lut[nib] * sc;

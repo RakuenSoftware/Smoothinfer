@@ -921,9 +921,11 @@ public:
                 for (uint32_t blk = lid; blk < nb; blk += kWg) {
                     const uint8_t* pblk = br + blk * 17u;
                     const uint8_t e = pblk[0];
-                    const uint32_t ebits = (e < 2u) ? (0x00400000u << e) : (static_cast<uint32_t>(e) << 23);
                     float sc = 0.0f;
-                    std::memcpy(&sc, &ebits, sizeof(sc));
+                    if (e != 0xFFu) {
+                        const uint32_t ebits = (e < 2u) ? (0x00400000u << e) : (static_cast<uint32_t>(e) << 23);
+                        std::memcpy(&sc, &ebits, sizeof(sc));
+                    }
                     float s[kRowsPass] = {0.0f, 0.0f, 0.0f, 0.0f};
                     for (uint32_t j = 0; j < 16u; ++j) {
                         const uint8_t pk = pblk[1u + j];
@@ -1057,9 +1059,11 @@ public:
                 const uint32_t nb = p.hidden_dim >> 5;
                 const uint8_t* bp = tp + (static_cast<std::size_t>(ut) * nb + (d >> 5)) * 17u;
                 const uint8_t e = bp[0];
-                const uint32_t ebits = (e < 2u) ? (0x00400000u << e) : (static_cast<uint32_t>(e) << 23);
                 float sc = 0.0f;
-                std::memcpy(&sc, &ebits, sizeof(sc));
+                if (e != 0xFFu) {
+                    const uint32_t ebits = (e < 2u) ? (0x00400000u << e) : (static_cast<uint32_t>(e) << 23);
+                    std::memcpy(&sc, &ebits, sizeof(sc));
+                }
                 const uint32_t j = d & 31u;
                 const uint8_t pk = bp[1u + (j & 15u)];
                 val = fp4_e2m1_to_f32((j < 16u) ? (pk & 0x0Fu) : (pk >> 4)) * sc;

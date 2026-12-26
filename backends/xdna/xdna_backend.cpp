@@ -624,6 +624,16 @@ void xdna_dequantize_row_avx512(DType dt, const uint8_t* src, float* dst, uint32
         case DType::F32:
             std::memcpy(dst, src, static_cast<std::size_t>(n) * sizeof(float));
             return;
+        case DType::I8: {
+            const auto* s8 = reinterpret_cast<const int8_t*>(src);
+            uint32_t i = 0;
+            for (; i + 16 <= n; i += 16) {
+                const __m128i q = _mm_loadu_si128(reinterpret_cast<const __m128i*>(s8 + i));
+                _mm512_storeu_ps(dst + i, _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(q)));
+            }
+            for (; i < n; ++i) dst[i] = static_cast<float>(s8[i]);
+            return;
+        }
         case DType::F16: {
             const auto* h = reinterpret_cast<const uint16_t*>(src);
             for (uint32_t i = 0; i < n; i += 16) {
@@ -924,6 +934,12 @@ float aie2_tiled_dot_scalar(DType b_dt, const float* a, const uint8_t* b_row, ui
             const auto* bf = reinterpret_cast<const float*>(b_row);
             float acc = 0.0f;
             for (uint32_t k = 0; k < K; ++k) acc += a[k] * bf[k];
+            return acc;
+        }
+        case DType::I8: {
+            const auto* b8 = reinterpret_cast<const int8_t*>(b_row);
+            float acc = 0.0f;
+            for (uint32_t k = 0; k < K; ++k) acc += a[k] * static_cast<float>(b8[k]);
             return acc;
         }
         case DType::F16: {
@@ -1484,7 +1500,7 @@ public:
 #if SI_XDNA_X86_64 && (defined(__GNUC__) || defined(__clang__))
         // High-throughput AVX-512_BF16 8x48 outer-product tiled prefill over AMDXDNA_BO_SHMEM / DMA-BUF!
         const bool bf16_dt_ok = (p.b_dtype == DType::F32 || p.b_dtype == DType::F16 ||
-                                 p.b_dtype == DType::BF16 || p.b_dtype == DType::Q8_0 ||
+                                 p.b_dtype == DType::BF16 || p.b_dtype == DType::I8 || p.b_dtype == DType::Q8_0 ||
                                  p.b_dtype == DType::Q4_0 || p.b_dtype == DType::Q4_K ||
                                  p.b_dtype == DType::Q5_K || p.b_dtype == DType::Q6_K || p.b_dtype == DType::MXFP4 || p.b_dtype == DType::NVFP4 || p.b_dtype == DType::NVFP4_SPLIT);
         const uint32_t blk_el = static_cast<uint32_t>(dtype_block_elements(p.b_dtype));
@@ -2225,7 +2241,7 @@ void flush_shmem_range(const void* ptr, std::size_t bytes) const noexcept {
                              uint32_t& out_m_done) {
         out_m_done = 0u;
         const bool dt_ok = (p.b_dtype == DType::F32 || p.b_dtype == DType::F16 ||
-                            p.b_dtype == DType::BF16 || p.b_dtype == DType::Q8_0 ||
+                            p.b_dtype == DType::BF16 || p.b_dtype == DType::I8 || p.b_dtype == DType::Q8_0 ||
                             p.b_dtype == DType::Q4_0 || p.b_dtype == DType::Q4_K ||
                             p.b_dtype == DType::Q5_K || p.b_dtype == DType::Q6_K || p.b_dtype == DType::MXFP4 || p.b_dtype == DType::NVFP4 || p.b_dtype == DType::NVFP4_SPLIT);
         if (!dt_ok) return false;

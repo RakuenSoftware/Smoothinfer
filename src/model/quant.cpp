@@ -129,6 +129,7 @@ constexpr int8_t kValuesMxfp4[16] = {
 };
 
 inline float e8m0_to_f32_half(uint8_t e) noexcept {
+    if (e == 0xFFu) return 0.0f;
     const uint32_t bits = (e < 2u) ? (0x00200000u << e) : (static_cast<uint32_t>(e - 1u) << 23);
     return std::bit_cast<float>(bits);
 }
@@ -1981,7 +1982,8 @@ void vec_dot_mxfp4_q8_1_x4_avx512vnni_impl(const BlockQ8_1* a,
         const __m128i norm_bits = _mm_slli_epi32(_mm_sub_epi32(ev, one32), 23);
         const __m128i sub_bits  = _mm_slli_epi32(_mm_add_epi32(ev, one32), 21);
         const __m128i is_sub    = _mm_cmpgt_epi32(two32, ev);
-        const __m128  e_f32     = _mm_castsi128_ps(_mm_blendv_epi8(norm_bits, sub_bits, is_sub));
+        const __m128i is_nan    = _mm_cmpeq_epi32(ev, _mm_set1_epi32(255));
+        const __m128  e_f32     = _mm_castsi128_ps(_mm_andnot_si128(is_nan, _mm_blendv_epi8(norm_bits, sub_bits, is_sub)));
         const __m128 scales = _mm_mul_ps(e_f32, _mm_set1_ps(da));
         acc = _mm_fmadd_ps(scales, _mm_cvtepi32_ps(dots), acc);
     }
@@ -2082,7 +2084,8 @@ void vec_dot_mxfp4_q8_1_x4_avxvnni_impl(const BlockQ8_1* a,
         const __m128i norm_bits = _mm_slli_epi32(_mm_sub_epi32(ev, one32), 23);
         const __m128i sub_bits  = _mm_slli_epi32(_mm_add_epi32(ev, one32), 21);
         const __m128i is_sub    = _mm_cmpgt_epi32(two32, ev);
-        const __m128  e_f32     = _mm_castsi128_ps(_mm_blendv_epi8(norm_bits, sub_bits, is_sub));
+        const __m128i is_nan    = _mm_cmpeq_epi32(ev, _mm_set1_epi32(255));
+        const __m128  e_f32     = _mm_castsi128_ps(_mm_andnot_si128(is_nan, _mm_blendv_epi8(norm_bits, sub_bits, is_sub)));
         const __m128 scales = _mm_mul_ps(e_f32, _mm_set1_ps(da));
         acc = _mm_fmadd_ps(scales, _mm_cvtepi32_ps(dots), acc);
     }

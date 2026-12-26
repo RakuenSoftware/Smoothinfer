@@ -383,7 +383,7 @@ void main() {
             for (uint blk = tid; blk < nb; blk += 32u) {
                 uint boff = b_row_byte + blk * 17u;
                 uint e = read_u8(boff);
-                float sc = uintBitsToFloat((e < 2u) ? (0x00400000u << e) : (e << 23u));
+                float sc = (e == 255u) ? 0.0 : uintBitsToFloat((e < 2u) ? (0x00400000u << e) : (e << 23u));
                 uint kb = blk << 5u;
                 vec4 s = vec4(0.0);
                 for (uint g = 0u; g < 4u; ++g) {

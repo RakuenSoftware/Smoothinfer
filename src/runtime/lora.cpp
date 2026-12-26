@@ -86,7 +86,20 @@ StatusOr<std::shared_ptr<LoraAdapter>> LoraAdapter::load(const std::string& path
         } else if (fs::exists(p / "adapter_model.bin")) {
             st_path = p / "adapter_model.bin";
         } else {
-            return Status::not_found("No adapter_model.safetensors or adapter_model.bin in LoRA directory: " + path);
+            fs::path found;
+            for (const auto& entry : fs::directory_iterator(p)) {
+                if (!entry.is_regular_file()) continue;
+                const auto ext = entry.path().extension().string();
+                if (ext == ".safetensors" || ext == ".gguf" || ext == ".rad" ||
+                    ext == ".basalt" || ext == ".strata" || ext == ".onnx" ||
+                    ext == ".pt" || ext == ".pth" || ext == ".bin") {
+                    if (found.empty() || entry.path() < found) found = entry.path();
+                }
+            }
+            if (found.empty()) {
+                return Status::not_found("No supported LoRA adapter weights found in directory: " + path);
+            }
+            st_path = std::move(found);
         }
     } else {
         cfg_path = p.parent_path() / "adapter_config.json";
