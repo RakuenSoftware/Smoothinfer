@@ -1798,6 +1798,7 @@ void TransformerModel::invalidate_decode_graph() noexcept {
     qwen4_mtp_.kvref_graph_state[1] = 0;
     qwen4_mtp_.rb_graph_state[0] = 0;
     qwen4_mtp_.rb_graph_state[1] = 0;
+    qwen4_mtp_.rb_graph_state[2] = 0;
 }
 
 void TransformerModel::reset_recurrent_state() noexcept {
@@ -2199,7 +2200,7 @@ StatusOr<BufferPtr> TransformerModel::ensure_scratch(Device& dev, BufferPtr& slo
                      qwen4_mtp_.verify_graph_state == 2 || qwen4_mtp_.verify1_graph_state == 2 ||
                      qwen4_mtp_.suf_graph_state == 2 || qwen4_mtp_.draft_graph_state == 2 ||
                      qwen4_mtp_.kvref_graph_state[0] == 2 || qwen4_mtp_.kvref_graph_state[1] == 2 ||
-                     qwen4_mtp_.rb_graph_state[0] == 2 || qwen4_mtp_.rb_graph_state[1] == 2)) {
+                     qwen4_mtp_.rb_graph_state[0] == 2 || qwen4_mtp_.rb_graph_state[1] == 2 || qwen4_mtp_.rb_graph_state[2] == 2)) {
             invalidate_decode_graph();
         }
         // Keep GPU-only scratch in full-speed DeviceLocal (~79.4 GB/s) when using selective hybrid N-split
@@ -2220,7 +2221,7 @@ StatusOr<BufferPtr> TransformerModel::ensure_scratch_shared(Device& dev, BufferP
                      qwen4_mtp_.verify_graph_state == 2 || qwen4_mtp_.verify1_graph_state == 2 ||
                      qwen4_mtp_.suf_graph_state == 2 || qwen4_mtp_.draft_graph_state == 2 ||
                      qwen4_mtp_.kvref_graph_state[0] == 2 || qwen4_mtp_.kvref_graph_state[1] == 2 ||
-                     qwen4_mtp_.rb_graph_state[0] == 2 || qwen4_mtp_.rb_graph_state[1] == 2)) {
+                     qwen4_mtp_.rb_graph_state[0] == 2 || qwen4_mtp_.rb_graph_state[1] == 2 || qwen4_mtp_.rb_graph_state[2] == 2)) {
             invalidate_decode_graph();
         }
         const bool use_shared =

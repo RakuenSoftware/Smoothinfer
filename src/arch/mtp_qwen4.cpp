@@ -591,8 +591,8 @@ Status TransformerModel::mtp_rollback_gdn(uint32_t accepted_tokens) {
         return Status::ok();
     };
 
-    // CUDA-graph 30-layer GDN + PLE rollback (slots 10/11 for accepted=1,2 -> 1 launch instead of 92!)
-    if ((accepted_tokens == 1u || accepted_tokens == 2u) &&
+    // CUDA/HIP-graph 30-layer GDN + PLE rollback (slots 10/11/12 for accepted=1,2,3 -> 1 launch instead of 92!)
+    if ((accepted_tokens >= 1u && accepted_tokens <= 3u) &&
         single_gpu_graph_eligible_ && dev.supports_decode_graph() && qwen4_mtp_.active) {
         const uint32_t idx = accepted_tokens - 1u;
         const uint32_t rb_slot = 10u + idx;

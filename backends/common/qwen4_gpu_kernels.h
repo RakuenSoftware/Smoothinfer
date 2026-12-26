@@ -5125,6 +5125,22 @@ k_moe_gate_up_act_mixed_ggml(const float* __restrict__ X,
 // Fused gate + up + activation across all top_k experts!
 // Grid = ((FF + 3)/4, top_k, M), block = 128 (4 warps, 1 warp per output neuron).
 template <int T>
+__device__ __noinline__ float moe_dot_row_ggml_f32_cold(const uint8_t* row_ptr,
+                                                        const float* x_f32,
+                                                        uint32_t K, uint32_t lane) {
+    const uint32_t n_units = K >> 5u;
+    float sum = 0.0f;
+    for (uint32_t u = lane; u < n_units; u += 32u) {
+        float wv[32];
+        rad_ggml_decode32<T>(row_ptr, static_cast<int>(u), wv);
+        const float* xp = x_f32 + (u << 5u);
+        #pragma unroll
+        for (uint32_t j = 0u; j < 32u; ++j) sum = fmaf(wv[j], xp[j], sum);
+    }
+    return subwarp32_sum(sum);
+}
+
+template <int T>
 __global__ void __launch_bounds__(128)
 k_moe_gate_up_act_ggml(const float* __restrict__ X,
                        const RadGgmlQ8_1* __restrict__ XQ8,
@@ -5169,8 +5185,8 @@ k_moe_gate_up_act_ggml(const float* __restrict__ X,
             g = subwarp32_sum(gs);
             u = subwarp32_sum(us);
         } else {
-            g = moe_dot_row_ggml<T>(g_row, x_m, nullptr, H, lane);
-            u = moe_dot_row_ggml<T>(u_row, x_m, nullptr, H, lane);
+            g = moe_dot_row_ggml_f32_cold<T>(g_row, x_m, H, lane);
+            u = moe_dot_row_ggml_f32_cold<T>(u_row, x_m, H, lane);
         }
     } else {
         g = moe_dot_row_ggml<T>(g_row, x_m, q8_m, H, lane);
@@ -8236,6 +8252,211 @@ __device__ __forceinline__ float moe_w32_dot_q8_1_fast(const RadGgmlW32Q8& w, co
         return x.d * (w.d0 * static_cast<float>(dp0) + w.d1 * static_cast<float>(dp1));
     } else {
         return moe_w32_dot_q8_1(w, x);
+    }
+}
+
+// Single-pass prefill fused HC write + RMSNorm + packed F16 output (eliminates 2 full H_wide DRAM passes
+// + 2 kernel launches on every HC sublayer during prefill; feeds RDNA3 WMMA a16 cache directly!).
+__global__ void __launch_bounds__(256)
+k_hc_write_norm_f16(float* __restrict__ H_buf,
+                    const float* __restrict__ Prev_y,
+                    const float* __restrict__ Prev_inj,
+                    const float* __restrict__ W_norm,
+                    float* __restrict__ N_out,
+                    uint32_t* __restrict__ N_f16_u32,
+                    uint32_t hidden_dim, uint32_t hc_count,
+                    float eps, uint32_t add_one) {
+    const uint32_t c   = blockIdx.x;
+    const uint32_t t   = blockIdx.y;
+    if (c >= hc_count) return;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t hn  = hc_count * hidden_dim;
+    const std::size_t off = static_cast<std::size_t>(t) * hn + static_cast<std::size_t>(c) * hidden_dim;
+    float* h_row = H_buf + off;
+    float* n_row = N_out + off;
+    const float* w_row = W_norm + static_cast<std::size_t>(c) * hidden_dim;
+
+    const uint32_t d2_end = hidden_dim >> 1u;
+    float ss = 0.0f;
+    if (Prev_y && Prev_inj) {
+        const float inj = Prev_inj[static_cast<std::size_t>(t) * hc_count + c];
+        const float* py = Prev_y + static_cast<std::size_t>(t) * hidden_dim;
+        for (uint32_t d2 = tid; d2 < d2_end; d2 += 256u) {
+            const uint32_t d = d2 << 1u;
+            const float hv0 = fmaf(inj, py[d + 0u], h_row[d + 0u]);
+            const float hv1 = fmaf(inj, py[d + 1u], h_row[d + 1u]);
+            h_row[d + 0u] = hv0;
+            h_row[d + 1u] = hv1;
+            ss = fmaf(hv0, hv0, ss);
+            ss = fmaf(hv1, hv1, ss);
+        }
+    } else {
+        for (uint32_t d2 = tid; d2 < d2_end; d2 += 256u) {
+            const uint32_t d = d2 << 1u;
+            const float hv0 = h_row[d + 0u];
+            const float hv1 = h_row[d + 1u];
+            ss = fmaf(hv0, hv0, ss);
+            ss = fmaf(hv1, hv1, ss);
+        }
+    }
+    const uint32_t warp = tid >> 5u;
+    const uint32_t lane = tid & 31u;
+    #pragma unroll
+    for (int sh = 16; sh > 0; sh >>= 1) ss += subwarp32_xor(ss, sh);
+    __shared__ float s_sum[8];
+    if (lane == 0u) s_sum[warp] = ss;
+    __syncthreads();
+    if (warp == 0u) {
+        float v = (lane < 8u) ? s_sum[lane] : 0.0f;
+        #pragma unroll
+        for (int sh = 4; sh > 0; sh >>= 1) v += subwarp32_xor(v, sh);
+        if (lane == 0u) s_sum[0] = 1.0f / sqrtf(v / static_cast<float>(hidden_dim) + eps);
+    }
+    __syncthreads();
+    const float inv = s_sum[0];
+    const float wadd = add_one ? 1.0f : 0.0f;
+    uint32_t* f16_row = N_f16_u32 ? (N_f16_u32 + (off >> 1u)) : nullptr;
+    for (uint32_t d2 = tid; d2 < d2_end; d2 += 256u) {
+        const uint32_t d = d2 << 1u;
+        const float v0 = h_row[d + 0u] * inv * (w_row[d + 0u] + wadd);
+        const float v1 = h_row[d + 1u] * inv * (w_row[d + 1u] + wadd);
+        n_row[d + 0u] = v0;
+        n_row[d + 1u] = v1;
+        if (f16_row) {
+#if defined(__HIPCC__)
+            using v2hf = __fp16 __attribute__((ext_vector_type(2)));
+            union { v2hf h; uint32_t u; } pk;
+            pk.h = __builtin_amdgcn_cvt_pkrtz(v0, v1);
+            f16_row[d2] = pk.u;
+#else
+            const __half2 h2 = __floats2half2_rn(v0, v1);
+            f16_row[d2] = *reinterpret_cast<const uint32_t*>(&h2);
+#endif
+        }
+    }
+}
+
+// Generic GGML (Q6_K / Q5_K / Q4_K / Q8_0) Fused HC up + sigmoid*N mix + optional fused XQ8 output
+// for hc_count == 4, low_rank == 256, 1 <= M <= 8, hidden_dim % 32 == 0.
+// Grid: (hidden_dim >> 5, 1, 1), Block: 256 threads (8 warps).
+// Each block owns 32 consecutive output columns (1 exact Q8_1 block). Within each warp,
+// all 4 HC streams (c = lane >> 3) x 8 units of lr=256 (u = lane & 7) run in parallel!
+template <int T>
+__global__ void __launch_bounds__(256)
+k_hc_up_mix_ggml_hc4_lr256(const float* __restrict__ Lo,
+                           const float* __restrict__ N_in,
+                           const uint8_t* __restrict__ W_up,
+                           float* __restrict__ X_out,
+                           RadGgmlQ8_1* __restrict__ X_q8_out,
+                           uint32_t M, uint32_t hidden_dim, std::size_t row_bytes) {
+    const uint32_t tid   = threadIdx.x;
+    const uint32_t warp  = tid >> 5u;   // 0..7
+    const uint32_t lane  = tid & 31u;   // 0..31
+    const uint32_t blk_d = blockIdx.x;
+    const uint32_t d_base = blk_d << 5u;
+    if (d_base >= hidden_dim) return;
+
+    __shared__ RadGgmlQ8_1 s_lo[8][8];
+    __shared__ float s_x[8][32];
+
+    // Step 1: Quantize Lo[0..M-1][0..255] -> s_lo[m][0..7] in LDS (8 warps cover all M*8 slabs).
+    const uint32_t total_slabs = M << 3u;
+    for (uint32_t ms = warp; ms < total_slabs; ms += 8u) {
+        const uint32_t m = ms >> 3u;
+        const uint32_t s = ms & 7u;
+        const float v = Lo[static_cast<std::size_t>(m) * 256u + (s << 5u) + lane];
+        float am = fabsf(v);
+        #pragma unroll
+        for (int sh = 16; sh > 0; sh >>= 1) am = fmaxf(am, subwarp32_xor(am, sh));
+        const float d_sc  = am * (1.0f / 127.0f);
+        const float inv_d = (d_sc > 0.0f) ? (1.0f / d_sc) : 0.0f;
+        int32_t q = (d_sc > 0.0f) ? static_cast<int32_t>(rintf(v * inv_d)) : 0;
+        if (q > 127) q = 127;
+        if (q < -127) q = -127;
+        float qf = static_cast<float>(q);
+        qf += subwarp32_xor(qf, 8);
+        qf += subwarp32_xor(qf, 4);
+        qf += subwarp32_xor(qf, 2);
+        qf += subwarp32_xor(qf, 1);
+        const uint32_t qu = static_cast<uint32_t>(q & 0xFF);
+        const uint32_t b1 = subwarp32_down(qu, 1);
+        const uint32_t b2 = subwarp32_down(qu, 2);
+        const uint32_t b3 = subwarp32_down(qu, 3);
+        if ((lane & 3u) == 0u) {
+            s_lo[m][s].q[lane >> 2u] = static_cast<int32_t>(qu | (b1 << 8u) | (b2 << 16u) | (b3 << 24u));
+        }
+        if (lane == 0u) {
+            s_lo[m][s].d  = d_sc;
+            s_lo[m][s].s0 = d_sc * qf;
+        } else if (lane == 16u) {
+            s_lo[m][s].s1 = d_sc * qf;
+        }
+    }
+    __syncthreads();
+
+    // Step 2: Each warp handles 4 columns (col = warp + it*8), reading each W_up row ONCE across all M tokens!
+    const uint32_t c  = lane >> 3u;     // 0..3 (HC stream)
+    const uint32_t u  = lane & 7u;      // 0..7 (32-elem unit of lr=256)
+    const uint32_t hn = 4u * hidden_dim;
+    #pragma unroll
+    for (uint32_t it = 0u; it < 4u; ++it) {
+        const uint32_t col   = warp + (it << 3u);
+        const uint32_t d_col = d_base + col;
+        const uint32_t row   = c * hidden_dim + d_col;
+        const uint8_t* w_row = W_up + static_cast<std::size_t>(row) * row_bytes;
+        RadGgmlW32Q8 w{};
+        rad_ggml_unpack_w32_q8<T>(w_row, static_cast<int>(u), &w);
+        for (uint32_t m = 0u; m < M; ++m) {
+            float gv = moe_w32_dot_q8_1_fast<T>(w, s_lo[m][u]);
+            gv += subwarp32_xor(gv, 4);
+            gv += subwarp32_xor(gv, 2);
+            gv += subwarp32_xor(gv, 1);
+            float term = (u == 0u)
+                ? (__frcp_rn(1.0f + __expf(-gv)) * N_in[static_cast<std::size_t>(m) * hn + row])
+                : 0.0f;
+            term += subwarp32_xor(term, 16);
+            term += subwarp32_xor(term, 8);
+            if (lane == 0u) {
+                const float xv = term * 0.25f;
+                X_out[static_cast<std::size_t>(m) * hidden_dim + d_col] = xv;
+                if (X_q8_out) s_x[m][col] = xv;
+            }
+        }
+    }
+
+    // Step 3: Optionally fuse X_out -> X_q8_out (eliminates k_quantize_q8_1 before next GEMM/MoE!).
+    if (X_q8_out) {
+        __syncthreads();
+        if (warp < M) {
+            const float v = s_x[warp][lane];
+            float am = fabsf(v);
+            #pragma unroll
+            for (int sh = 16; sh > 0; sh >>= 1) am = fmaxf(am, subwarp32_xor(am, sh));
+            const float d_sc  = am * (1.0f / 127.0f);
+            const float inv_d = (d_sc > 0.0f) ? (1.0f / d_sc) : 0.0f;
+            int32_t q = (d_sc > 0.0f) ? static_cast<int32_t>(rintf(v * inv_d)) : 0;
+            if (q > 127) q = 127;
+            if (q < -127) q = -127;
+            float qf = static_cast<float>(q);
+            qf += subwarp32_xor(qf, 8);
+            qf += subwarp32_xor(qf, 4);
+            qf += subwarp32_xor(qf, 2);
+            qf += subwarp32_xor(qf, 1);
+            const uint32_t qu = static_cast<uint32_t>(q & 0xFF);
+            const uint32_t b1 = subwarp32_down(qu, 1);
+            const uint32_t b2 = subwarp32_down(qu, 2);
+            const uint32_t b3 = subwarp32_down(qu, 3);
+            RadGgmlQ8_1& dst = X_q8_out[static_cast<std::size_t>(warp) * (hidden_dim >> 5u) + blk_d];
+            if ((lane & 3u) == 0u) {
+                dst.q[lane >> 2u] = static_cast<int32_t>(qu | (b1 << 8u) | (b2 << 16u) | (b3 << 24u));
+            }
+            if (lane == 0u) {
+                dst.d  = d_sc;
+                dst.s0 = d_sc * qf;
+            } else if (lane == 16u) {
+                dst.s1 = d_sc * qf;
+            }
+        }
     }
 }
 
@@ -12404,7 +12625,7 @@ k_draft_head_2bit_screen_k2048(const float* __restrict__ X,
 
     for (uint32_t v = v_beg + tid; v < v_end; v += 256u) {
         float acc = 0.0f;
-        #pragma unroll 4
+        #pragma unroll 1
         for (uint32_t sg = 0u; sg < 32u; ++sg) {
             const float sc = __half2float(Scales[static_cast<std::size_t>(sg) * V + v]);
             float gsum = 0.0f;

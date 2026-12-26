@@ -837,7 +837,7 @@ private:
         int suf_graph_state = 0;
         int draft_graph_state = 0;
         int kvref_graph_state[2] = {0, 0};
-        int rb_graph_state[2] = {0, 0};
+        int rb_graph_state[3] = {0, 0, 0};
         bool verify_has_batched_argmax = false;
 
         // Persistent scratch buffers
