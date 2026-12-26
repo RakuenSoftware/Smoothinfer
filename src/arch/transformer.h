@@ -33,6 +33,7 @@ struct WeightBuf {
     Device* device = nullptr;
     BufferPtr buf;
     DType dtype = DType::F32;
+    float tensor_scale = 1.0f;  // Per-tensor weight scale (e.g. NVFP4 weight_scale_2)
     // Optional zero-copy DMA-BUF peer handle on an NPU co-processor for hybrid prefill GEMM.
     Device* npu_device = nullptr;
     BufferPtr npu_buf;
@@ -279,6 +280,7 @@ private:
         WeightBuf bq, bk, bv;        // Optional Qwen2 biases
         WeightBuf q_norm, k_norm;    // Optional Qwen3/Gemma3/Qwen4 QK RMSNorm
         WeightBuf post_attn_norm;    // Optional Gemma 2/3 post-attention RMSNorm
+        WeightBuf w_attn_gate;       // Optional separate self_attn.gate_proj (Muse-Glimmer)
         bool attn_has_output_gate = false;
 
         // Optional Qwen4-Exp Hyper-Connections (replace attn_norm / ffn_norm & residual adds)
@@ -851,6 +853,7 @@ private:
     PleTableView ple_table_{};
     PleState ple_state_{};
     PleTableView host_tok_embd_{};  // Non-empty when token_embd is kept zero-copy on host to save VRAM
+    float host_tok_embd_scale_ = 1.0f;
 
     // Single-GPU M==1 CUDA Graph decode capture state
     enum class DecodeGraphState { Cold, Warmed, Captured, Disabled };

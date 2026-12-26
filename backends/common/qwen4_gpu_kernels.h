@@ -2592,6 +2592,17 @@ __global__ void k_sigmoid_mul(const float* __restrict__ Gate, float* __restrict_
     Y[idx] *= (1.0f / (1.0f + expf(-gv)));
 }
 
+#if defined(__HIPCC__)
+__global__ void k_sigmoid_mul_f16(const float* __restrict__ Gate, float* __restrict__ Y,
+                                  __fp16* __restrict__ Y_f16, uint32_t total) {
+    const uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    const float v = Y[idx] / (1.0f + expf(-Gate[idx]));
+    Y[idx] = v;
+    Y_f16[idx] = static_cast<__fp16>(v);
+}
+#endif
+
 // ----------------------------------------------------------------------------
 // 3. On-Device Gated DeltaNet (GDN) Kernels (zero host syncs for decode & prefill!)
 // ----------------------------------------------------------------------------
@@ -7698,27 +7709,27 @@ k_moe_grouped_up_relu_sqr_mxfp4_split_rdna3(const uint32_t* __restrict__ X_f16x2
             const float w_scale = e8m0_to_f32_full_gpu(__builtin_nontemporal_load(sc_row + lane));
             const uint4* x4 = reinterpret_cast<const uint4*>(X_f16x2 + static_cast<std::size_t>(tok_m) * h_pairs + (lane << 4u));
             const uint4 x0 = x4[0], x1 = x4[1], x2 = x4[2], x3 = x4[3];
-            float d0 = 0.0f;
-            d0 = rdna3_fdot2_u32(rdna3_e2m1_pair_to_f16x2( w4.x        & 15u, (w4.x >>  8u) & 15u), x0.x, d0);
-            d0 = rdna3_fdot2_u32(rdna3_e2m1_pair_to_f16x2((w4.x >> 16u) & 15u, (w4.x >> 24u) & 15u), x0.y, d0);
-            d0 = rdna3_fdot2_u32(rdna3_e2m1_pair_to_f16x2( w4.y        & 15u, (w4.y >>  8u) & 15u), x0.z, d0);
-            d0 = rdna3_fdot2_u32(rdna3_e2m1_pair_to_f16x2((w4.y >> 16u) & 15u, (w4.y >> 24u) & 15u), x0.w, d0);
-            d0 = rdna3_fdot2_u32(rdna3_e2m1_pair_to_f16x2( w4.z        & 15u, (w4.z >>  8u) & 15u), x1.x, d0);
-            d0 = rdna3_fdot2_u32(rdna3_e2m1_pair_to_f16x2((w4.z >> 16u) & 15u, (w4.z >> 24u) & 15u), x1.y, d0);
-            d0 = rdna3_fdot2_u32(rdna3_e2m1_pair_to_f16x2( w4.w        & 15u, (w4.w >>  8u) & 15u), x1.z, d0);
-            d0 = rdna3_fdot2_u32(rdna3_e2m1_pair_to_f16x2((w4.w >> 16u) & 15u, (w4.w >> 24u) & 15u), x1.w, d0);
+            float d0 = 0.0f, d1 = 0.0f;
+            d0 = rdna3_fdot2_u32(rdna3_e2m1_strided_pair_s14(w4.x),        x0.x, d0);
+            d1 = rdna3_fdot2_u32(rdna3_e2m1_strided_pair_s14(w4.x >> 16u), x0.y, d1);
+            d0 = rdna3_fdot2_u32(rdna3_e2m1_strided_pair_s14(w4.y),        x0.z, d0);
+            d1 = rdna3_fdot2_u32(rdna3_e2m1_strided_pair_s14(w4.y >> 16u), x0.w, d1);
+            d0 = rdna3_fdot2_u32(rdna3_e2m1_strided_pair_s14(w4.z),        x1.x, d0);
+            d1 = rdna3_fdot2_u32(rdna3_e2m1_strided_pair_s14(w4.z >> 16u), x1.y, d1);
+            d0 = rdna3_fdot2_u32(rdna3_e2m1_strided_pair_s14(w4.w),        x1.z, d0);
+            d1 = rdna3_fdot2_u32(rdna3_e2m1_strided_pair_s14(w4.w >> 16u), x1.w, d1);
 
-            d0 = rdna3_fdot2_u32(rdna3_e2m1_pair_to_f16x2((w4.x >>  4u) & 15u, (w4.x >> 12u) & 15u), x2.x, d0);
-            d0 = rdna3_fdot2_u32(rdna3_e2m1_pair_to_f16x2((w4.x >> 20u) & 15u, (w4.x >> 28u) & 15u), x2.y, d0);
-            d0 = rdna3_fdot2_u32(rdna3_e2m1_pair_to_f16x2((w4.y >>  4u) & 15u, (w4.y >> 12u) & 15u), x2.z, d0);
-            d0 = rdna3_fdot2_u32(rdna3_e2m1_pair_to_f16x2((w4.y >> 20u) & 15u, (w4.y >> 28u) & 15u), x2.w, d0);
-            d0 = rdna3_fdot2_u32(rdna3_e2m1_pair_to_f16x2((w4.z >>  4u) & 15u, (w4.z >> 12u) & 15u), x3.x, d0);
-            d0 = rdna3_fdot2_u32(rdna3_e2m1_pair_to_f16x2((w4.z >> 20u) & 15u, (w4.z >> 28u) & 15u), x3.y, d0);
-            d0 = rdna3_fdot2_u32(rdna3_e2m1_pair_to_f16x2((w4.w >>  4u) & 15u, (w4.w >> 12u) & 15u), x3.z, d0);
-            d0 = rdna3_fdot2_u32(rdna3_e2m1_pair_to_f16x2((w4.w >> 20u) & 15u, (w4.w >> 28u) & 15u), x3.w, d0);
-            acc = w_scale * d0;
+            d0 = rdna3_fdot2_u32(rdna3_e2m1_strided_pair_s14(w4.x >>  4u), x2.x, d0);
+            d1 = rdna3_fdot2_u32(rdna3_e2m1_strided_pair_s14(w4.x >> 20u), x2.y, d1);
+            d0 = rdna3_fdot2_u32(rdna3_e2m1_strided_pair_s14(w4.y >>  4u), x2.z, d0);
+            d1 = rdna3_fdot2_u32(rdna3_e2m1_strided_pair_s14(w4.y >> 20u), x2.w, d1);
+            d0 = rdna3_fdot2_u32(rdna3_e2m1_strided_pair_s14(w4.z >>  4u), x3.x, d0);
+            d1 = rdna3_fdot2_u32(rdna3_e2m1_strided_pair_s14(w4.z >> 20u), x3.y, d1);
+            d0 = rdna3_fdot2_u32(rdna3_e2m1_strided_pair_s14(w4.w >>  4u), x3.z, d0);
+            d1 = rdna3_fdot2_u32(rdna3_e2m1_strided_pair_s14(w4.w >> 20u), x3.w, d1);
+            acc = w_scale * (d0 + d1);
         }
-        const float v = subwarp32_sum(acc);
+        const float v = subwarp32_sum(acc) * 16384.0f;
         if (lane == 0u) {
             const float out_v = relu_clamp_sqr_f32(v, cap);
             const __half hv = __float2half(out_v);
@@ -7781,28 +7792,29 @@ k_moe_grouped_up_relu_sqr_mxfp4_split_rdna3(const uint32_t* __restrict__ X_f16x2
 }
 
 #if SI_HIP_HAS_RDNA3_FDOT2
+// Returns dot(e2m1 * 2^-14, a_f16x2); caller folds 16384.0f into final output scale!
 __device__ __forceinline__ float rdna3_mxfp4_u4_dot_f16x2_4(uint4 w4, const uint4* a4) {
     const uint4 a0 = a4[0];
     const uint4 a1 = a4[1];
     float d0 = 0.0f, d1 = 0.0f;
-    d0 = rdna3_fdot2_u32(rdna3_e2m1_pair_to_f16x2( w4.x        & 15u, (w4.x >>  8u) & 15u), a0.x, d0);
-    d1 = rdna3_fdot2_u32(rdna3_e2m1_pair_to_f16x2((w4.x >> 16u) & 15u, (w4.x >> 24u) & 15u), a0.y, d1);
-    d0 = rdna3_fdot2_u32(rdna3_e2m1_pair_to_f16x2( w4.y        & 15u, (w4.y >>  8u) & 15u), a0.z, d0);
-    d1 = rdna3_fdot2_u32(rdna3_e2m1_pair_to_f16x2((w4.y >> 16u) & 15u, (w4.y >> 24u) & 15u), a0.w, d1);
+    d0 = rdna3_fdot2_u32(rdna3_e2m1_strided_pair_s14(w4.x),        a0.x, d0);
+    d1 = rdna3_fdot2_u32(rdna3_e2m1_strided_pair_s14(w4.x >> 16u), a0.y, d1);
+    d0 = rdna3_fdot2_u32(rdna3_e2m1_strided_pair_s14(w4.y),        a0.z, d0);
+    d1 = rdna3_fdot2_u32(rdna3_e2m1_strided_pair_s14(w4.y >> 16u), a0.w, d1);
     const uint4 a2 = a4[2];
-    d0 = rdna3_fdot2_u32(rdna3_e2m1_pair_to_f16x2( w4.z        & 15u, (w4.z >>  8u) & 15u), a1.x, d0);
-    d1 = rdna3_fdot2_u32(rdna3_e2m1_pair_to_f16x2((w4.z >> 16u) & 15u, (w4.z >> 24u) & 15u), a1.y, d1);
-    d0 = rdna3_fdot2_u32(rdna3_e2m1_pair_to_f16x2( w4.w        & 15u, (w4.w >>  8u) & 15u), a1.z, d0);
-    d1 = rdna3_fdot2_u32(rdna3_e2m1_pair_to_f16x2((w4.w >> 16u) & 15u, (w4.w >> 24u) & 15u), a1.w, d1);
+    d0 = rdna3_fdot2_u32(rdna3_e2m1_strided_pair_s14(w4.z),        a1.x, d0);
+    d1 = rdna3_fdot2_u32(rdna3_e2m1_strided_pair_s14(w4.z >> 16u), a1.y, d1);
+    d0 = rdna3_fdot2_u32(rdna3_e2m1_strided_pair_s14(w4.w),        a1.z, d0);
+    d1 = rdna3_fdot2_u32(rdna3_e2m1_strided_pair_s14(w4.w >> 16u), a1.w, d1);
     const uint4 a3 = a4[3];
-    d0 = rdna3_fdot2_u32(rdna3_e2m1_pair_to_f16x2((w4.x >>  4u) & 15u, (w4.x >> 12u) & 15u), a2.x, d0);
-    d1 = rdna3_fdot2_u32(rdna3_e2m1_pair_to_f16x2((w4.x >> 20u) & 15u, (w4.x >> 28u) & 15u), a2.y, d1);
-    d0 = rdna3_fdot2_u32(rdna3_e2m1_pair_to_f16x2((w4.y >>  4u) & 15u, (w4.y >> 12u) & 15u), a2.z, d0);
-    d1 = rdna3_fdot2_u32(rdna3_e2m1_pair_to_f16x2((w4.y >> 20u) & 15u, (w4.y >> 28u) & 15u), a2.w, d1);
-    d0 = rdna3_fdot2_u32(rdna3_e2m1_pair_to_f16x2((w4.z >>  4u) & 15u, (w4.z >> 12u) & 15u), a3.x, d0);
-    d1 = rdna3_fdot2_u32(rdna3_e2m1_pair_to_f16x2((w4.z >> 20u) & 15u, (w4.z >> 28u) & 15u), a3.y, d1);
-    d0 = rdna3_fdot2_u32(rdna3_e2m1_pair_to_f16x2((w4.w >>  4u) & 15u, (w4.w >> 12u) & 15u), a3.z, d0);
-    d1 = rdna3_fdot2_u32(rdna3_e2m1_pair_to_f16x2((w4.w >> 20u) & 15u, (w4.w >> 28u) & 15u), a3.w, d1);
+    d0 = rdna3_fdot2_u32(rdna3_e2m1_strided_pair_s14(w4.x >>  4u), a2.x, d0);
+    d1 = rdna3_fdot2_u32(rdna3_e2m1_strided_pair_s14(w4.x >> 20u), a2.y, d1);
+    d0 = rdna3_fdot2_u32(rdna3_e2m1_strided_pair_s14(w4.y >>  4u), a2.z, d0);
+    d1 = rdna3_fdot2_u32(rdna3_e2m1_strided_pair_s14(w4.y >> 20u), a2.w, d1);
+    d0 = rdna3_fdot2_u32(rdna3_e2m1_strided_pair_s14(w4.z >>  4u), a3.x, d0);
+    d1 = rdna3_fdot2_u32(rdna3_e2m1_strided_pair_s14(w4.z >> 20u), a3.y, d1);
+    d0 = rdna3_fdot2_u32(rdna3_e2m1_strided_pair_s14(w4.w >>  4u), a3.z, d0);
+    d1 = rdna3_fdot2_u32(rdna3_e2m1_strided_pair_s14(w4.w >> 20u), a3.w, d1);
     return d0 + d1;
 }
 #endif
@@ -7870,7 +7882,7 @@ k_moe_grouped_up_relu_sqr_mxfp4_split_h768_rdna3(const uint32_t* __restrict__ X_
         acc += subwarp32_xor(acc, 1);
 
         if (sl == 0u) {
-            const float out_v = relu_clamp_sqr_f32(acc, cap);
+            const float out_v = relu_clamp_sqr_f32(acc * 16384.0f, cap);
             const __half hv = __float2half(out_v);
             s_out[row_in_blk] = *reinterpret_cast<const uint16_t*>(&hv);
         }
@@ -7959,7 +7971,7 @@ k_moe_grouped_down_mxfp4_split_rdna3(const uint16_t* __restrict__ ActHalf,
         const float dot = subwarp32_sum(acc);
         if (lane == 0u) {
             const uint32_t tok_m = static_cast<uint32_t>(pr) / top_k;
-            atomicAdd(&Out[static_cast<std::size_t>(tok_m) * H + n], TopWeights[pr] * dot);
+            atomicAdd(&Out[static_cast<std::size_t>(tok_m) * H + n], (TopWeights[pr] * 16384.0f) * dot);
         }
         return;
     }
@@ -8018,7 +8030,7 @@ k_moe_grouped_down_mxfp4_split_rdna3(const uint16_t* __restrict__ ActHalf,
             const float dot = subwarp32_sum(acc[t]);
             if (lane == 0u) {
                 const uint32_t tok_m = static_cast<uint32_t>(pairs[t]) / top_k;
-                atomicAdd(&Out[static_cast<std::size_t>(tok_m) * H + n], TopWeights[pairs[t]] * dot);
+                atomicAdd(&Out[static_cast<std::size_t>(tok_m) * H + n], (TopWeights[pairs[t]] * 16384.0f) * dot);
             }
         }
     }

@@ -92,10 +92,15 @@ Status parse_safetensors_file(const MmapFile& mm, ModelArchive& archive) {
     return Status::ok();
 }
 
-void parse_hf_config_json(const JsonValue& root, ModelConfig& cfg) {
-    if (!root.is_object()) return;
+void parse_hf_config_json(const JsonValue& root_in, ModelConfig& cfg) {
+    if (!root_in.is_object()) return;
+    // Unwrap multimodal text_config (e.g. MuseGlimmerForConditionalGeneration, Gemma3ForConditionalGeneration)
+    const JsonValue* tc = root_in.find("text_config");
+    const JsonValue& root = (tc && tc->is_object()) ? *tc : root_in;
 
-    if (const auto* mt = root.find("model_type"); mt && mt->is_string()) {
+    const JsonValue* mt = root_in.find("model_type");
+    if (!mt || !mt->is_string()) mt = root.find("model_type");
+    if (mt && mt->is_string()) {
         const std::string& m = mt->as_string();
         if (m == "qwen3_moe") cfg.arch = "qwen3moe";
         else if (m == "qwen3") cfg.arch = "qwen3";
@@ -105,17 +110,26 @@ void parse_hf_config_json(const JsonValue& root, ModelConfig& cfg) {
         else if (m == "gemma") cfg.arch = "gemma";
         else if (m == "mistral") cfg.arch = "mistral";
         else if (m == "deepseek_v2" || m == "deepseek_v3") cfg.arch = "deepseek2";
+        else if (m == "muse_glimmer" || m == "muse_glimmer_text") cfg.arch = "muse_glimmer";
         else cfg.arch = m;
     }
 
     auto read_u32 = [&](const char* k, uint32_t& dst) {
         if (const auto* v = root.find(k); v && v->is_number()) {
             dst = static_cast<uint32_t>(v->as_int());
+        } else if (&root != &root_in) {
+            if (const auto* v2 = root_in.find(k); v2 && v2->is_number()) {
+                dst = static_cast<uint32_t>(v2->as_int());
+            }
         }
     };
     auto read_f32 = [&](const char* k, float& dst) {
         if (const auto* v = root.find(k); v && v->is_number()) {
             dst = static_cast<float>(v->as_double());
+        } else if (&root != &root_in) {
+            if (const auto* v2 = root_in.find(k); v2 && v2->is_number()) {
+                dst = static_cast<float>(v2->as_double());
+            }
         }
     };
 
@@ -140,6 +154,21 @@ void parse_hf_config_json(const JsonValue& root, ModelConfig& cfg) {
     read_u32("sliding_window_pattern", cfg.sliding_window_pattern);
     read_f32("attn_logit_softcapping", cfg.attn_logit_softcapping);
     read_f32("final_logit_softcapping", cfg.final_logit_softcapping);
+    read_f32("post_norm_eps", cfg.post_norm_eps);
+    read_f32("qk_scale_factor", cfg.qk_scale_factor);
+    read_f32("output_multiplier", cfg.output_multiplier);
+    if (const auto* rp = root.find("rope_parameters"); rp && rp->is_object()) {
+        if (const auto* rt = rp->find("rope_theta"); rt && rt->is_number()) {
+            cfg.rope_theta = static_cast<float>(rt->as_double());
+        }
+    }
+    if (const auto* lrt = root.find("layer_rope_theta"); lrt && lrt->is_array()) {
+        cfg.layer_rope_theta.clear();
+        cfg.layer_rope_theta.reserve(lrt->as_array().size());
+        for (const auto& item : lrt->as_array()) {
+            cfg.layer_rope_theta.push_back(item.is_number() ? static_cast<float>(item.as_double()) : cfg.rope_theta);
+        }
+    }
 
     // DeepSeek MLA fields
     read_u32("kv_lora_rank", cfg.kv_lora_rank);
@@ -156,19 +185,39 @@ void parse_hf_config_json(const JsonValue& root, ModelConfig& cfg) {
     read_u32("linear_value_head_dim", cfg.gdn_head_v_dim);
     if (const auto* lt = root.find("layer_types"); lt && lt->is_array()) {
         cfg.layer_is_gdn.clear();
-        cfg.layer_is_gdn.reserve(lt->as_array().size());
+        bool has_gdn_types = false;
+        std::vector<uint8_t> gdn_sched;
+        gdn_sched.reserve(lt->as_array().size());
+        bool has_sw_types = false;
+        std::vector<uint32_t> sw_sched;
+        sw_sched.reserve(lt->as_array().size());
         for (const auto& item : lt->as_array()) {
-            const std::string s = item.is_string() ? item.as_string() : "";
-            const bool is_lin = (s.find("linear") != std::string::npos ||
-                                 s.find("gdn") != std::string::npos ||
-                                 s.find("deltanet") != std::string::npos ||
-                                 s.find("ssm") != std::string::npos);
-            cfg.layer_is_gdn.push_back(is_lin ? 1u : 0u);
+            const std::string ls = item.is_string() ? item.as_string() : "";
+            const bool is_lin = (ls.find("linear") != std::string::npos ||
+                                 ls.find("gdn") != std::string::npos ||
+                                 ls.find("deltanet") != std::string::npos ||
+                                 ls.find("ssm") != std::string::npos);
+            if (is_lin) has_gdn_types = true;
+            gdn_sched.push_back(is_lin ? 1u : 0u);
+            if (ls.find("sliding") != std::string::npos) {
+                has_sw_types = true;
+                sw_sched.push_back(cfg.sliding_window);
+            } else {
+                sw_sched.push_back(0u);
+            }
+        }
+        if (has_gdn_types) {
+            cfg.layer_is_gdn = std::move(gdn_sched);
+        }
+        if (has_sw_types && cfg.sliding_window > 0u) {
+            cfg.layer_sliding_window = std::move(sw_sched);
         }
     }
 
-    // HuggingFace quantization_config (AWQ / GPTQ / blockwise FP8)
-    if (const auto* qc = root.find("quantization_config"); qc && qc->is_object()) {
+    // HuggingFace quantization_config (AWQ / GPTQ / blockwise FP8 / ModelOpt MXFP8 & NVFP4)
+    const JsonValue* qc = root_in.find("quantization_config");
+    if (!qc || !qc->is_object()) qc = root.find("quantization_config");
+    if (qc && qc->is_object()) {
         if (const auto* qm = qc->find("quant_method"); qm && qm->is_string()) {
             cfg.quant_method = qm->as_string();
         }
@@ -194,6 +243,14 @@ void parse_hf_config_json(const JsonValue& root, ModelConfig& cfg) {
     if (const auto* act = root.find("hidden_activation"); act && act->is_string()) {
         const auto& a = act->as_string();
         if (a.find("gelu") != std::string::npos) cfg.use_gelu = true;
+    }
+
+    if (cfg.arch == "muse_glimmer") {
+        cfg.rms_norm_add_one = true;
+        cfg.embed_rms_norm = true;
+        cfg.qk_norm_weightless = true;
+        cfg.use_gelu = false;
+        cfg.embedding_scale = 1.0f;
     }
 
     if (cfg.arch.rfind("gemma", 0) == 0) {
@@ -286,6 +343,11 @@ void parse_hf_tokenizer_json(const JsonValue& root, TokenizerSpec& tok) {
         }
     }
 
+    if (const auto* dec = root.find("decoder"); dec && dec->is_object()) {
+        if (const auto* dt = dec->find("type"); dt && dt->is_string() && dt->as_string() == "ByteLevel") {
+            tok.byte_level_bpe = true;
+        }
+    }
     if (const auto* merges = model->find("merges"); merges && merges->is_array()) {
         tok.merges.reserve(merges->as_array().size());
         for (const auto& m : merges->as_array()) {
@@ -310,17 +372,110 @@ float read_scalar_f32(const WeightTensor& wt, std::size_t idx) noexcept {
 void unpack_quantized_safetensors(ModelArchive& archive) {
     const auto& cfg = archive.config;
     std::vector<std::string> fp8_targets;
+    std::vector<std::string> mxfp8_targets;
+    std::vector<std::string> nvfp4_targets;
     std::vector<std::string> qweight_targets;
 
     for (const auto& [name, wt] : archive.tensors) {
+        if (cfg.arch == "muse_glimmer" && name.rfind("model.vision_", 0) == 0) continue;
         if (wt.dtype == DType::FP8_E4M3 && name.ends_with(".weight")) {
-            const std::string scale_name = name + "_scale_inv";
-            if (archive.find_tensor(scale_name) != nullptr) {
+            if (archive.find_tensor(name + "_scale_inv") != nullptr) {
                 fp8_targets.push_back(name);
+            } else if (const auto* sc = archive.find_tensor(name + "_scale");
+                       sc && sc->dtype == DType::I8 && wt.shape.size() == 2 && sc->shape.size() == 2 &&
+                       wt.shape[0] == sc->shape[0] && sc->shape[1] * 32 == wt.shape[1]) {
+                mxfp8_targets.push_back(name);
+            }
+        } else if (wt.dtype == DType::I8 && name.ends_with(".weight")) {
+            const auto* sc = archive.find_tensor(name + "_scale");
+            const auto* s2 = archive.find_tensor(name + "_scale_2");
+            if (sc && s2 && sc->dtype == DType::FP8_E4M3 && wt.shape.size() == 2 && sc->shape.size() == 2 &&
+                wt.shape[0] == sc->shape[0] && sc->shape[1] * 8 == wt.shape[1]) {
+                nvfp4_targets.push_back(name);
             }
         } else if (wt.dtype == DType::I32 && name.ends_with(".qweight")) {
             qweight_targets.push_back(name);
         }
+    }
+
+    // 0a. ModelOpt MXFP8 (group=32): pack [N, K] FP8_E4M3 + [N, K/32] U8 E8M0 -> per-row split DType::MXFP8
+    if (!mxfp8_targets.empty()) {
+        std::sort(mxfp8_targets.begin(), mxfp8_targets.end());
+        ThreadPool pool;
+        for (const std::string& wname : mxfp8_targets) {
+            const WeightTensor* w_t = archive.find_tensor(wname);
+            const WeightTensor* s_t = archive.find_tensor(wname + "_scale");
+            if (!w_t || !s_t) continue;
+            const uint32_t N = static_cast<uint32_t>(w_t->shape[0]);
+            const uint32_t K = static_cast<uint32_t>(w_t->shape[1]);
+            const uint32_t sc_cols = K >> 5u;
+            const std::size_t rb = static_cast<std::size_t>(K) + sc_cols;
+            auto sp = std::make_shared<std::vector<uint8_t>>(static_cast<std::size_t>(N) * rb);
+            const auto* w_src = static_cast<const uint8_t*>(w_t->data);
+            const auto* s_src = static_cast<const uint8_t*>(s_t->data);
+            uint8_t* dst = sp->data();
+            pool.parallel_for(N, [&](std::size_t b, std::size_t e) {
+                for (std::size_t r = b; r < e; ++r) {
+                    uint8_t* drow = dst + r * rb;
+                    std::memcpy(drow, w_src + r * K, K);
+                    std::memcpy(drow + K, s_src + r * sc_cols, sc_cols);
+                }
+            });
+            archive.owned_buffers.push_back(sp);
+            WeightTensor packed;
+            packed.name = wname;
+            packed.dtype = DType::MXFP8;
+            packed.shape = {static_cast<int64_t>(N), static_cast<int64_t>(K)};
+            packed.data = sp->data();
+            packed.nbytes = sp->size();
+            packed.tensor_scale = 1.0f;
+            archive.tensors[wname] = std::move(packed);
+            archive.tensors.erase(wname + "_scale");
+        }
+        SI_LOG_INFO("Packed %zu ModelOpt MXFP8 tensors into native per-row split DType::MXFP8", mxfp8_targets.size());
+    }
+
+    // 0b. ModelOpt NVFP4 (group=16): pack [N, K/2] U8 E2M1 + [N, K/16] FP8_E4M3 + F32 scale_2 -> per-row split DType::NVFP4
+    if (!nvfp4_targets.empty()) {
+        std::sort(nvfp4_targets.begin(), nvfp4_targets.end());
+        ThreadPool pool;
+        for (const std::string& wname : nvfp4_targets) {
+            const WeightTensor* w_t = archive.find_tensor(wname);
+            const WeightTensor* s_t = archive.find_tensor(wname + "_scale");
+            const WeightTensor* s2_t = archive.find_tensor(wname + "_scale_2");
+            if (!w_t || !s_t || !s2_t) continue;
+            const uint32_t N = static_cast<uint32_t>(w_t->shape[0]);
+            const uint32_t nib_cols = static_cast<uint32_t>(w_t->shape[1]);
+            const uint32_t K = nib_cols * 2u;
+            const uint32_t sc_cols = K >> 4u;
+            const float s2 = read_scalar_f32(*s2_t, 0);
+            const std::size_t rb = static_cast<std::size_t>(nib_cols) + sc_cols;
+            auto sp = std::make_shared<std::vector<uint8_t>>(static_cast<std::size_t>(N) * rb);
+            const auto* w_src = static_cast<const uint8_t*>(w_t->data);
+            const auto* s_src = static_cast<const uint8_t*>(s_t->data);
+            uint8_t* dst = sp->data();
+            pool.parallel_for(N, [&](std::size_t b, std::size_t e) {
+                for (std::size_t r = b; r < e; ++r) {
+                    uint8_t* drow = dst + r * rb;
+                    std::memcpy(drow, w_src + r * nib_cols, nib_cols);
+                    std::memcpy(drow + nib_cols, s_src + r * sc_cols, sc_cols);
+                }
+            });
+            archive.owned_buffers.push_back(sp);
+            WeightTensor packed;
+            packed.name = wname;
+            packed.dtype = DType::NVFP4;
+            packed.shape = {static_cast<int64_t>(N), static_cast<int64_t>(K)};
+            packed.data = sp->data();
+            packed.nbytes = sp->size();
+            packed.tensor_scale = s2;
+            archive.tensors[wname] = std::move(packed);
+            archive.tensors.erase(wname + "_scale");
+            archive.tensors.erase(wname + "_scale_2");
+            const std::string pfx = wname.substr(0, wname.size() - std::strlen(".weight"));
+            archive.tensors.erase(pfx + ".input_scale");
+        }
+        SI_LOG_INFO("Packed %zu ModelOpt NVFP4 tensors into native per-row split DType::NVFP4", nvfp4_targets.size());
     }
 
     // 1. Blockwise FP8 (DeepSeek-V3 / Qwen3-FP8): W[r, c] = fp8(q[r,c]) * scale_inv[r/br, c/bc]
@@ -446,6 +601,12 @@ void unpack_quantized_safetensors(ModelArchive& archive) {
         archive.tensors.erase(prefix + ".g_idx");
     }
 
+    if (cfg.arch == "muse_glimmer") {
+        for (auto it = archive.tensors.begin(); it != archive.tensors.end(); ) {
+            if (it->first.rfind("model.vision_", 0) == 0) it = archive.tensors.erase(it);
+            else ++it;
+        }
+    }
     if (!fp8_targets.empty() || !qweight_targets.empty()) {
         SI_LOG_INFO("Unpacked Safetensors quantized weights: %zu blockwise-FP8, %zu %s INT4 tensors",
                     fp8_targets.size(), qweight_targets.size(), is_awq ? "AWQ" : "GPTQ");
@@ -1052,7 +1213,23 @@ StatusOr<std::unique_ptr<ModelArchive>> load_safetensors(const std::string& path
         }
     }
 
-    // Unpack AWQ / GPTQ / Blockwise FP8 tensors if present.
+    // Normalize multimodal wrapper prefix model.language_model.* -> model.* (e.g. Muse-Glimmer / Gemma3 VLM)
+    if (archive->find_tensor("model.layers.0.input_layernorm.weight") == nullptr &&
+        archive->find_tensor("model.language_model.layers.0.input_layernorm.weight") != nullptr) {
+        std::vector<std::string> to_rename;
+        for (const auto& [k, _] : archive->tensors) {
+            if (k.rfind("model.language_model.", 0) == 0) to_rename.push_back(k);
+        }
+        for (const std::string& old_k : to_rename) {
+            std::string new_k = "model." + old_k.substr(std::strlen("model.language_model."));
+            auto node = archive->tensors.extract(old_k);
+            node.key() = new_k;
+            node.mapped().name = new_k;
+            archive->tensors.insert(std::move(node));
+        }
+    }
+
+    // Unpack AWQ / GPTQ / Blockwise FP8 / ModelOpt MXFP8 & NVFP4 tensors if present.
     unpack_quantized_safetensors(*archive);
 
     // Load tokenizer.json if present.

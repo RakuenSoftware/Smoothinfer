@@ -388,6 +388,44 @@ bool dequantize_row(DType dt, const void* src, float* dst, uint32_t k) noexcept 
             return true;
         }
 
+        case DType::MXFP8: {
+            // Per-row split layout: [uint8_t fp8[k] | uint8_t e8m0[k/32]]
+            const uint32_t nb = k / 32u;
+            const auto* w = static_cast<const uint8_t*>(src);
+            const uint8_t* sc = w + k;
+            for (uint32_t b = 0; b < nb; ++b) {
+                const float d = 2.0f * e8m0_to_f32_half(sc[b]);
+                const uint8_t* wb = w + b * 32u;
+                float* out = dst + b * 32u;
+                for (uint32_t j = 0; j < 32u; ++j) {
+                    out[j] = fp8_e4m3_to_f32(wb[j]) * d;
+                }
+            }
+            return true;
+        }
+
+        case DType::NVFP4: {
+            // Per-row split layout: [uint8_t packed_e2m1[k/2] | uint8_t fp8_scale[k/16]]
+            static constexpr float kE2m1[16] = {
+                 0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
+                -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
+            };
+            const uint32_t nb = k / 16u;
+            const auto* nibs = static_cast<const uint8_t*>(src);
+            const uint8_t* sc = nibs + (k >> 1u);
+            for (uint32_t b = 0; b < nb; ++b) {
+                const float d = fp8_e4m3_to_f32(sc[b]);
+                const uint8_t* wb = nibs + b * 8u;
+                float* out = dst + b * 16u;
+                for (uint32_t j = 0; j < 8u; ++j) {
+                    const uint8_t v = wb[j];
+                    out[2u * j]      = kE2m1[v & 0x0Fu] * d;
+                    out[2u * j + 1u] = kE2m1[v >> 4u] * d;
+                }
+            }
+            return true;
+        }
+
         case DType::Q6_K: {
             const uint32_t nb = k / 256;
             const auto* blks = static_cast<const BlockQ6_K*>(src);
@@ -1442,6 +1480,43 @@ float vec_dot_quant_f32(DType b_dt, const float* a, const void* b_row, uint32_t 
             const auto* p = static_cast<const uint8_t*>(b_row);
             float sum = 0.0f;
             for (uint32_t i = 0; i < k; ++i) sum += a[i] * fp8_e4m3_to_f32(p[i]);
+            return sum;
+        }
+        case DType::MXFP8: {
+            const uint32_t nb = k / 32u;
+            const auto* w = static_cast<const uint8_t*>(b_row);
+            const uint8_t* sc = w + k;
+            float sum = 0.0f;
+            for (uint32_t b = 0; b < nb; ++b) {
+                const float d = 2.0f * e8m0_to_f32_half(sc[b]);
+                const uint8_t* wb = w + b * 32u;
+                const float* ab = a + b * 32u;
+                float bsum = 0.0f;
+                for (uint32_t j = 0; j < 32u; ++j) bsum += ab[j] * fp8_e4m3_to_f32(wb[j]);
+                sum += bsum * d;
+            }
+            return sum;
+        }
+        case DType::NVFP4: {
+            static constexpr float kE2m1[16] = {
+                 0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
+                -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
+            };
+            const uint32_t nb = k / 16u;
+            const auto* nibs = static_cast<const uint8_t*>(b_row);
+            const uint8_t* sc = nibs + (k >> 1u);
+            float sum = 0.0f;
+            for (uint32_t b = 0; b < nb; ++b) {
+                const float d = fp8_e4m3_to_f32(sc[b]);
+                const uint8_t* wb = nibs + b * 8u;
+                const float* ab = a + b * 16u;
+                float bsum = 0.0f;
+                for (uint32_t j = 0; j < 8u; ++j) {
+                    const uint8_t v = wb[j];
+                    bsum += ab[2u * j] * kE2m1[v & 0x0Fu] + ab[2u * j + 1u] * kE2m1[v >> 4u];
+                }
+                sum += bsum * d;
+            }
             return sum;
         }
         case DType::MXFP4: {

@@ -55,6 +55,8 @@ uint64_t dtype_to_quant_bit(DType dt) noexcept {
         case DType::IQ1_S:    return QuantBit::IQ1_S;
         case DType::IQ1_M:    return QuantBit::IQ1_M;
         case DType::MXFP4:    return QuantBit::MXFP4;
+        case DType::MXFP8:    return QuantBit::MXFP8;
+        case DType::NVFP4:    return QuantBit::NVFP4;
         default:              return QuantBit::None;
     }
 }
@@ -188,7 +190,9 @@ StatusOr<WeightBuf> upload_tensor(Device& dev, const WeightTensor& wt, bool forc
             rows *= static_cast<uint64_t>(wt.shape[i]);
         }
     }
-    return upload_raw_slice(dev, wt.dtype, wt.data, rows, cols, force_f32, pref_domain);
+    auto up = upload_raw_slice(dev, wt.dtype, wt.data, rows, cols, force_f32, pref_domain);
+    if (up) up->tensor_scale = wt.tensor_scale;
+    return up;
 }
 
 // Slices rows [row_start .. row_start + row_count) from a 2D [total_rows, cols] tensor.
@@ -365,7 +369,7 @@ Status TransformerModel::run_linear(Device& gpu_dev, Device* npu_dev, uint32_t n
         }
     } else {
         st = gpu_dev.op_gemm(gpu_dev.default_stream(), a, *w.buf, c,
-                             {.M = M, .N = N, .K = K, .trans_b = true, .b_dtype = w.dtype});
+                             {.M = M, .N = N, .K = K, .trans_b = true, .alpha = w.tensor_scale, .b_dtype = w.dtype});
     }
     if (!st) return st;
 
@@ -512,8 +516,9 @@ StatusOr<std::unique_ptr<TransformerModel>> TransformerModel::load(
     const bool model_exceeds_vram = emb_dev_is_gpu && (total_archive_bytes + vram_headroom_start > free_vram_start);
 
     const bool keep_emb_on_host =
-        model_exceeds_vram &&
-        emb_wt->nbytes >= (256ULL * 1024ULL * 1024ULL);
+        cfg.embed_rms_norm || emb_wt->dtype == DType::NVFP4 || emb_wt->dtype == DType::MXFP8 ||
+        (model_exceeds_vram && emb_wt->nbytes >= (256ULL * 1024ULL * 1024ULL));
+    model->host_tok_embd_scale_ = emb_wt->tensor_scale;
 
     if (keep_emb_on_host) {
         const uint64_t avail_ram = query_host_mem_available_bytes();
@@ -610,10 +615,10 @@ StatusOr<std::unique_ptr<TransformerModel>> TransformerModel::load(
         }
     }
 
-    // Dual-GPU P2P TP=2 for MoE / Qwen4 / NemoChonk models (handled cleanly in transformer_tp2.cpp)
+    // Dual-GPU P2P TP=2 for MoE / Qwen4 / NemoChonk / Muse-Glimmer models (handled cleanly in transformer_tp2.cpp)
     if (plan.parallel_mode == "hetero_tp" && !plan.layers.empty() &&
         plan.layers[0].tp_shards.size() == 2 &&
-        (cfg.is_moe() || cfg.is_hc() || !cfg.layer_is_gdn.empty())) {
+        (cfg.is_moe() || cfg.is_hc() || !cfg.layer_is_gdn.empty() || cfg.arch == "muse_glimmer")) {
         model->tp_full_active_ = true;
         if (const char* pm = std::getenv("SI_PROFILE_MOE"); pm && pm[0] == '1') {
             model->profile_moe_ = true;
@@ -1022,6 +1027,9 @@ StatusOr<std::unique_ptr<TransformerModel>> TransformerModel::load(
             if (!(st = load_linear(*lw.attn_dev, lw.prefill_npu_dev, {g_pre + "attn_k.weight", h_pre + "self_attn.k_proj.weight"}, lw.wk))) return st;
             if (!(st = load_linear(*lw.attn_dev, lw.prefill_npu_dev, {g_pre + "attn_v.weight", h_pre + "self_attn.v_proj.weight"}, lw.wv))) return st;
             if (!(st = load_linear(*lw.attn_dev, lw.prefill_npu_dev, {g_pre + "attn_output.weight", h_pre + "self_attn.o_proj.weight"}, lw.wo))) return st;
+            if (find_any(archive, {h_pre + "self_attn.gate_proj.weight"})) {
+                if (!(st = load_linear(*lw.attn_dev, lw.prefill_npu_dev, {h_pre + "self_attn.gate_proj.weight"}, lw.w_attn_gate))) return st;
+            }
         }
 
         if (!(st = load_opt(*lw.attn_dev, {g_pre + "attn_q.bias", h_pre + "self_attn.q_proj.bias"}, true, lw.bq))) return st;
@@ -3738,8 +3746,15 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk(
                 float* dst = emb_host.data() + static_cast<std::size_t>(t) * H;
                 if (tid >= 0 && static_cast<uint64_t>(tid) < host_tok_embd_.num_rows) {
                     dequantize_row(host_tok_embd_.dtype, tb + static_cast<uint64_t>(tid) * host_tok_embd_.row_bytes, dst, H);
-                    if (cfg_.embedding_scale != 1.0f) {
-                        for (uint32_t d = 0; d < H; ++d) dst[d] *= cfg_.embedding_scale;
+                    const float escale = host_tok_embd_scale_ * cfg_.embedding_scale;
+                    if (escale != 1.0f) {
+                        for (uint32_t d = 0; d < H; ++d) dst[d] *= escale;
+                    }
+                    if (cfg_.embed_rms_norm) {
+                        float ss = 0.0f;
+                        for (uint32_t d = 0; d < H; ++d) ss += dst[d] * dst[d];
+                        const float inv_rms = 1.0f / std::sqrt(ss / static_cast<float>(H) + cfg_.rms_norm_eps);
+                        for (uint32_t d = 0; d < H; ++d) dst[d] *= inv_rms;
                     }
                 }
             }
@@ -4696,6 +4711,12 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
                 if (!(st = run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, *norm_buf, lw.wk, *k_buf, seq_q, layer_kv_dim, H))) return st;
                 if (!(st = run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, *norm_buf, lw.wv, *v_buf, seq_q, layer_kv_dim, H))) return st;
             }
+            if (!lw.attn_has_output_gate && lw.w_attn_gate.buf) {
+                auto qgate_or = ensure_scratch(adev, asc.q_gate, static_cast<std::size_t>(seq_q) * Q_dim * sizeof(float));
+                if (!qgate_or) return qgate_or.status();
+                q_gate_buf = *qgate_or;
+                if (!(st = run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, *norm_buf, lw.w_attn_gate, *q_gate_buf, seq_q, Q_dim, H))) return st;
+            }
 
             if (lw.bq.buf) {
                 if (!(st = adev.op_bias_add(as, *lw.bq.buf, *q_buf, {.rows = seq_q, .cols = Q_dim}))) return st;
@@ -4707,15 +4728,18 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
                 if (!(st = adev.op_bias_add(as, *lw.bv.buf, *v_buf, {.rows = seq_q, .cols = layer_kv_dim}))) return st;
             }
 
-            // Fused in-place optional Q/K RMSNorm + partial/full RoPE (skipped for NemoChonk no-RoPE MQA!).
-            if (!cfg_.no_rope) {
+            // Fused in-place optional Q/K RMSNorm + partial/full RoPE (supports per-layer NoPE + weightless QK-norm!).
+            const bool l_no_rope = cfg_.layer_is_no_rope(l);
+            if (!l_no_rope || cfg_.qk_norm_weightless) {
                 if (!(st = adev.op_qk_norm_rope(as, *q_buf, *k_buf, lw.q_norm.buf.get(), lw.k_norm.buf.get(),
                                                 {.tokens = seq_q, .n_q_heads = cfg_.num_heads,
                                                  .n_kv_heads = layer_kvh, .head_dim = cfg_.head_dim,
-                                                 .pos_offset = pos_offset, .theta = cfg_.rope_theta,
+                                                 .pos_offset = pos_offset, .theta = cfg_.layer_theta(l),
                                                  .eps = cfg_.rms_norm_eps, .neox_style = cfg_.rope_neox,
                                                  .add_one = cfg_.rms_norm_add_one,
-                                                 .rope_dim = cfg_.rope_dim}))) return st;
+                                                 .rope_dim = cfg_.rope_dim,
+                                                 .weightless_qk_norm = cfg_.qk_norm_weightless,
+                                                 .skip_rope = l_no_rope}))) return st;
             }
 
             if (!(st = kv_cache_.append(l, pos_offset, seq_q, *k_buf, *v_buf))) return st;
@@ -4726,8 +4750,8 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
                                          {.seq_q = seq_q, .seq_kv = seq_kv,
                                           .n_heads = cfg_.num_heads, .n_kv_heads = layer_kvh,
                                           .head_dim = cfg_.head_dim, .pos_offset = pos_offset,
-                                          .scale = 0.0f, .causal = true,
-                                          .sliding_window = layer_sliding_window(l),
+                                          .scale = cfg_.effective_attn_scale(), .causal = true,
+                                          .sliding_window = cfg_.layer_sw(l),
                                           .logit_softcap = cfg_.attn_logit_softcapping,
                                           .kv_dtype = kv_cache_.kv_dtype()}))) return st;
             tp_mark(adev, tp_attn_sdpa_ms);
@@ -4753,7 +4777,7 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
             auto pn_or = ensure_scratch(adev, asc.post_norm, h_bytes);
             if (!pn_or) return pn_or.status();
             if (!(st = adev.op_rmsnorm(as, *proj_out, *lw.post_attn_norm.buf, **pn_or,
-                                       {.rows = seq_q, .cols = H, .eps = cfg_.rms_norm_eps,
+                                       {.rows = seq_q, .cols = H, .eps = cfg_.effective_post_norm_eps(),
                                         .add_one = cfg_.rms_norm_add_one}))) return st;
             proj_out = *pn_or;
         }
@@ -4977,7 +5001,7 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
                 auto pfn_or = ensure_scratch(fdev, fsc.post_norm, h_bytes);
                 if (!pfn_or) return pfn_or.status();
                 if (!(st = fdev.op_rmsnorm(fs, *down_buf, *lw.post_ffn_norm.buf, **pfn_or,
-                                           {.rows = seq_q, .cols = H, .eps = cfg_.rms_norm_eps,
+                                           {.rows = seq_q, .cols = H, .eps = cfg_.effective_post_norm_eps(),
                                             .add_one = cfg_.rms_norm_add_one}))) return st;
                 down_buf = *pfn_or;
             }
@@ -5447,13 +5471,13 @@ Status TransformerModel::run_lm_head_last_device(
         (void)ldev.synchronize();
         Timer lm_t;
         if (!(st = ldev.op_gemm(ls, **final_norm_or, *lm_head_.buf, **logits_buf_or,
-                                {.M = 1, .N = cfg_.vocab_size, .K = H, .trans_b = true, .b_dtype = lm_head_.dtype}))) return st;
+                                {.M = 1, .N = cfg_.vocab_size, .K = H, .trans_b = true, .alpha = lm_head_.tensor_scale * cfg_.output_multiplier, .b_dtype = lm_head_.dtype}))) return st;
         (void)ldev.synchronize();
         SI_LOG_INFO("DecodeProfile lm_head(%s N=%u K=%u): %.2fms",
                     dtype_name(lm_head_.dtype), cfg_.vocab_size, H, lm_t.elapsed_ms());
     } else {
         if (!(st = ldev.op_gemm(ls, **final_norm_or, *lm_head_.buf, **logits_buf_or,
-                                {.M = 1, .N = cfg_.vocab_size, .K = H, .trans_b = true, .b_dtype = lm_head_.dtype}))) return st;
+                                {.M = 1, .N = cfg_.vocab_size, .K = H, .trans_b = true, .alpha = lm_head_.tensor_scale * cfg_.output_multiplier, .b_dtype = lm_head_.dtype}))) return st;
     }
 
     out_ldev = &ldev;
@@ -5518,8 +5542,15 @@ StatusOr<std::vector<float>> TransformerModel::forward(std::span<const int32_t> 
             if (tid >= 0 && static_cast<uint64_t>(tid) < host_tok_embd_.num_rows) {
                 const auto* tb = static_cast<const uint8_t*>(host_tok_embd_.data);
                 dequantize_row(host_tok_embd_.dtype, tb + static_cast<uint64_t>(tid) * host_tok_embd_.row_bytes, emb_host.data(), H);
-                if (cfg_.embedding_scale != 1.0f) {
-                    for (uint32_t d = 0; d < H; ++d) emb_host[d] *= cfg_.embedding_scale;
+                const float escale = host_tok_embd_scale_ * cfg_.embedding_scale;
+                if (escale != 1.0f) {
+                    for (uint32_t d = 0; d < H; ++d) emb_host[d] *= escale;
+                }
+                if (cfg_.embed_rms_norm) {
+                    float ss = 0.0f;
+                    for (uint32_t d = 0; d < H; ++d) ss += emb_host[d] * emb_host[d];
+                    const float inv_rms = 1.0f / std::sqrt(ss / static_cast<float>(H) + cfg_.rms_norm_eps);
+                    for (uint32_t d = 0; d < H; ++d) emb_host[d] *= inv_rms;
                 }
             }
             if (!(st = dev.copy_to_device(**h_or, 0, emb_host.data(), h_bytes))) return st;
@@ -5717,8 +5748,15 @@ StatusOr<int32_t> TransformerModel::forward_decode_greedy_fast(int32_t token, ui
         if (token >= 0 && static_cast<uint64_t>(token) < host_tok_embd_.num_rows) {
             const auto* tb = static_cast<const uint8_t*>(host_tok_embd_.data);
             dequantize_row(host_tok_embd_.dtype, tb + static_cast<uint64_t>(token) * host_tok_embd_.row_bytes, emb_host.data(), H);
-            if (cfg_.embedding_scale != 1.0f) {
-                for (uint32_t d = 0; d < H; ++d) emb_host[d] *= cfg_.embedding_scale;
+            const float escale = host_tok_embd_scale_ * cfg_.embedding_scale;
+            if (escale != 1.0f) {
+                for (uint32_t d = 0; d < H; ++d) emb_host[d] *= escale;
+            }
+            if (cfg_.embed_rms_norm) {
+                float ss = 0.0f;
+                for (uint32_t d = 0; d < H; ++d) ss += emb_host[d] * emb_host[d];
+                const float inv_rms = 1.0f / std::sqrt(ss / static_cast<float>(H) + cfg_.rms_norm_eps);
+                for (uint32_t d = 0; d < H; ++d) emb_host[d] *= inv_rms;
             }
         }
         if (!(st = dev.copy_to_device(*esc.h_a, 0, emb_host.data(), h_bytes))) return st;
@@ -5833,7 +5871,7 @@ StatusOr<std::vector<int32_t>> TransformerModel::forward_greedy_batch(
     auto logits_buf_or = ensure_scratch(ldev, lsc.logits, total_logits * sizeof(float));
     if (!logits_buf_or) return logits_buf_or.status();
     if (!(st = ldev.op_gemm(ls, **final_norm_or, *lm_head_.buf, **logits_buf_or,
-                            {.M = seq_q, .N = cfg_.vocab_size, .K = H, .trans_b = true, .b_dtype = lm_head_.dtype}))) return st;
+                            {.M = seq_q, .N = cfg_.vocab_size, .K = H, .trans_b = true, .alpha = lm_head_.tensor_scale * cfg_.output_multiplier, .b_dtype = lm_head_.dtype}))) return st;
 
     // Fast path: on-device batched argmax (returns 4 bytes/row instead of MBs of logits!).
     // Note: tanh softcapping is strictly monotonic, so argmax is invariant under softcapping.
@@ -5908,7 +5946,7 @@ StatusOr<std::vector<std::vector<float>>> TransformerModel::forward_logits_batch
     auto logits_buf_or = ensure_scratch(ldev, lsc.logits, total_logits * sizeof(float));
     if (!logits_buf_or) return logits_buf_or.status();
     if (!(st = ldev.op_gemm(ls, **final_norm_or, *lm_head_.buf, **logits_buf_or,
-                            {.M = seq_q, .N = cfg_.vocab_size, .K = H, .trans_b = true, .b_dtype = lm_head_.dtype}))) return st;
+                            {.M = seq_q, .N = cfg_.vocab_size, .K = H, .trans_b = true, .alpha = lm_head_.tensor_scale * cfg_.output_multiplier, .b_dtype = lm_head_.dtype}))) return st;
 
     std::vector<float> flat(total_logits);
     if (!(st = ldev.copy_from_device(flat.data(), **logits_buf_or, 0, total_logits * sizeof(float)))) {

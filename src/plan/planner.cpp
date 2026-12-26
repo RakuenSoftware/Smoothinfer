@@ -210,7 +210,7 @@ StatusOr<PlacementPlan> PlacementPlanner::plan(const ModelConfig& cfg,
     // Optional cost-based auto decision between Weighted Hetero-TP and Asymmetric PP.
     bool use_hetero_tp = opts.enable_hetero_tp;
     const bool dual_p2p_moe_tp_ok =
-        usable.size() == 2 && (cfg.is_moe() || cfg.is_hc() || (!cfg.layer_is_gdn.empty())) &&
+        usable.size() == 2 && (cfg.is_moe() || cfg.is_hc() || (!cfg.layer_is_gdn.empty()) || cfg.arch == "muse_glimmer") &&
         cfg.num_heads >= 2 && (cfg.num_kv_heads == 1 || cfg.num_kv_heads >= 2) &&
         (!(!cfg.layer_is_gdn.empty()) || (cfg.gdn_num_k_heads >= 2 && (cfg.gdn_num_k_heads % 2 == 0) &&
                             cfg.gdn_num_v_heads >= 2 && (cfg.gdn_num_v_heads % 2 == 0)));

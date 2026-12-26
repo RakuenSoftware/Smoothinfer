@@ -203,6 +203,8 @@ struct QkNormRopeParams {
     bool neox_style = true;
     bool add_one = false;
     uint32_t rope_dim = 0;   // 0 = full head_dim; >0 = partial rotary dim
+    bool weightless_qk_norm = false;  // Apply RMSNorm(eps) to Q & K without learned weights (Muse-Glimmer)
+    bool skip_rope = false;           // Skip RoPE after QK-norm (NoPE layers)
 };
 
 // Scaled dot-product attention (supports GQA: n_heads % n_kv_heads == 0,
@@ -267,6 +269,7 @@ struct SigmoidMulParams {
     uint32_t rows = 0;
     uint32_t cols = 0;
     bool scalar_gate = false;
+    bool emit_f16_preq = false;
 };
 
 // On-device Gated DeltaNet (GDN) / Gated DeltaProduct (GDP) step.
@@ -472,6 +475,24 @@ public:
         (void)tokens; (void)hidden_dim; (void)hc_count;
         return Status::unimplemented(info().id + ": op_allreduce_static_hc_write_peer_pair not implemented");
     }
+    // Fused 2-GPU P2P BF16 AllReduce + PostNorm + Residual Add + Next PreNorm (+ optional FP16x2 prequant).
+    virtual Status op_allreduce_postnorm_add_prenorm_peer_pair(
+        Device& peer,
+        Buffer& x0, Buffer& x1,
+        const Buffer& h_in0, const Buffer& h_in1,
+        const Buffer& w_post0, const Buffer& w_post1,
+        const Buffer& w_pre0, const Buffer& w_pre1,
+        Buffer& h_out0, Buffer& h_out1,
+        Buffer& y_out0, Buffer& y_out1,
+        uint32_t rows, uint32_t cols,
+        float post_eps, float pre_eps, bool add_one, bool emit_f16_preq) {
+        (void)peer; (void)x0; (void)x1; (void)h_in0; (void)h_in1;
+        (void)w_post0; (void)w_post1; (void)w_pre0; (void)w_pre1;
+        (void)h_out0; (void)h_out1; (void)y_out0; (void)y_out1;
+        (void)rows; (void)cols; (void)post_eps; (void)pre_eps; (void)add_one; (void)emit_f16_preq;
+        return Status::unimplemented(info().id + ": op_allreduce_postnorm_add_prenorm_peer_pair not implemented");
+    }
+
     // Fused 2-GPU P2P BF16 AllReduce + Dynamic HC Write + Grouped RMSNorm + Q8_1 (Qwen4: eliminates 80 launches/step!).
     virtual Status op_allreduce_hc_write_norm_q8_peer_pair(
         Device& peer,
@@ -547,6 +568,45 @@ public:
         (void)stream; (void)x; (void)w_gate; (void)w_up; (void)act;
         (void)M; (void)FF; (void)H; (void)gate_dt; (void)up_dt; (void)gelu;
         return Status::unimplemented(info().id + ": op_fused_gate_up_silu not implemented");
+    }
+
+    // Optional fused scaled Gate + Up + SiLU*Mul (+ optional FP16x2 prequant for down_proj).
+    virtual Status op_fused_gate_up_silu_scaled(Stream& stream, const Buffer& x,
+                                                const Buffer& w_gate, const Buffer& w_up, Buffer& act,
+                                                uint32_t M, uint32_t FF, uint32_t H,
+                                                DType dt, float alpha_gate, float alpha_up,
+                                                bool gelu, bool reuse_a_preq, bool emit_f16_preq) {
+        (void)stream; (void)x; (void)w_gate; (void)w_up; (void)act;
+        (void)M; (void)FF; (void)H; (void)dt; (void)alpha_gate; (void)alpha_up;
+        (void)gelu; (void)reuse_a_preq; (void)emit_f16_preq;
+        return Status::unimplemented(info().id + ": op_fused_gate_up_silu_scaled not implemented");
+    }
+
+    // Optional fused Q + (optional Gate) + K + V projection sharing one FP16x2 activation & 1 launch.
+    virtual Status op_fused_qkvg(Stream& stream, const Buffer& x,
+                                 const Buffer& wq, const Buffer* wg, const Buffer& wk, const Buffer& wv,
+                                 Buffer& q, Buffer* gate, Buffer& k, Buffer& v,
+                                 uint32_t M, uint32_t nq, uint32_t ng, uint32_t nk, uint32_t nv, uint32_t K,
+                                 DType dt, float aq, float ag, float ak, float av, bool reuse_a_preq) {
+        (void)stream; (void)x; (void)wq; (void)wg; (void)wk; (void)wv;
+        (void)q; (void)gate; (void)k; (void)v;
+        (void)M; (void)nq; (void)ng; (void)nk; (void)nv; (void)K;
+        (void)dt; (void)aq; (void)ag; (void)ak; (void)av; (void)reuse_a_preq;
+        return Status::unimplemented(info().id + ": op_fused_qkvg not implemented");
+    }
+
+    // Fused sandwich post-norm + residual add + next pre-norm (+ optional FP16x2 prequant).
+    virtual Status op_postnorm_add_prenorm(Stream& stream,
+                                           const Buffer& x, const Buffer& h_in,
+                                           const Buffer& w_post, const Buffer& w_pre,
+                                           Buffer& h_out, Buffer& y_out,
+                                           uint32_t rows, uint32_t cols,
+                                           float post_eps, float pre_eps, bool add_one,
+                                           bool emit_f16_preq) {
+        (void)stream; (void)x; (void)h_in; (void)w_post; (void)w_pre;
+        (void)h_out; (void)y_out; (void)rows; (void)cols;
+        (void)post_eps; (void)pre_eps; (void)add_one; (void)emit_f16_preq;
+        return Status::unimplemented(info().id + ": op_postnorm_add_prenorm not implemented");
     }
 
     // Optional fused Q + K + V projections sharing one input quantization & parallel barrier.
