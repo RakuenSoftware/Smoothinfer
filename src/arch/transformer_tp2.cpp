@@ -3657,9 +3657,10 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_tp2(
                                         (cfg_.parallel_dense_and_moe && lws[0]->shexp_up.buf &&
                                          (lws[0]->shexp_up.dtype == DType::NVFP4_SPLIT || lws[0]->shexp_up.dtype == DType::MXFP8))) &&
                                        seq_q <= 6u);
+                auto is_q8_in_dt = [](DType dt) { return dt == DType::Q8_0 || dt == DType::Q4_K || dt == DType::Q6_K; };
                 const bool emit_q8 = (!emit_f16 && seq_q <= 6u && (H & 31u) == 0u &&
-                                      ((!lws[0]->is_moe_layer && lws[0]->ffn_up.dtype == DType::Q8_0) ||
-                                       (cfg_.parallel_dense_and_moe && lws[0]->shexp_up.buf && lws[0]->shexp_up.dtype == DType::Q8_0)));
+                                      ((!lws[0]->is_moe_layer && is_q8_in_dt(lws[0]->ffn_up.dtype)) ||
+                                       (cfg_.parallel_dense_and_moe && lws[0]->shexp_up.buf && is_q8_in_dt(lws[0]->shexp_up.dtype))));
                 const bool want_g4_rtr = (cfg_.parallel_dense_and_moe && cfg_.gemma4_router && lws[0]->moe_router_scale.buf && lws[1]->moe_router_scale.buf);
                 const bool want_g4_pre2 = (cfg_.parallel_dense_and_moe && lws[0]->pre_ffn_norm_2.buf && lws[1]->pre_ffn_norm_2.buf);
                 const bool emit_exp_q8  = (want_g4_pre2 && seq_q <= 6u && (H & 31u) == 0u && lws[0]->moe_up_exps.dtype == DType::Q8_0);
@@ -3858,7 +3859,7 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_tp2(
                             if (!(st = devs[r]->op_gemm(*streams[r], *ffn_norm_b[r], *lw.ffn_up.buf, **ub,
                                                         {.M = seq_q, .N = ff, .K = H, .trans_b = true, .alpha = lw.ffn_up.tensor_scale, .b_dtype = lw.ffn_up.dtype, .reuse_a_preq = true}))) return st;
                         }
-                        const bool silu_q8 = (seq_q <= 6u && lw.ffn_down.dtype == DType::Q8_0 && (ff & 31u) == 0u);
+                        const bool silu_q8 = (seq_q <= 6u && (lw.ffn_down.dtype == DType::Q8_0 || lw.ffn_down.dtype == DType::Q4_K || lw.ffn_down.dtype == DType::Q6_K) && (ff & 31u) == 0u);
                         if (!(st = devs[r]->op_silu_mul(*streams[r], **gb, **ub, **ab,
                                                         {.count = seq_q * ff, .gelu = cfg_.use_gelu,
                                                          .emit_q8_preq = silu_q8, .preq_rows = seq_q, .preq_cols = ff}))) return st;
@@ -4137,6 +4138,7 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_tp2(
 
             bool shexp_fused = false;
             bool shexp_async = false;
+            bool shexp_aux_active[2] = {false, false};
             BufferPtr shexp_out[2];
 
             const bool use_cputail_gpu = tp_cputail_active_ && cputail_armed_ && seq_q <= 8u && lws[0]->zc_moe_slot_map != nullptr;
@@ -4236,6 +4238,26 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_tp2(
                         uint32_t* ct_hits0 = (ct_layer && r == 0 && cputail_hits_buf_)
                             ? (static_cast<uint32_t*>(cputail_hits_buf_->native_handle()) + static_cast<std::size_t>(l) * E)
                             : nullptr;
+                        // 2-stream overlap for NemoChonk latent MoE: fork aux_stream right before MoE (ffn_norm_b is ready!),
+                        // enqueue longer MoE arm FIRST on streams[r] (q=1), then enqueue shexp_up->relu_clamp_sqr->shexp_down
+                        // on aux_stream (q=2) so 100% of shexp (~53us/layer) overlaps with MoE + cputail + P2P AR+RMSNorm!
+                        Stream* sh_stream = streams[r];
+                        const bool want_lat_shexp = (is_latent_moe && has_shexp && !shexp_gated);
+                        BufferPtr sh_su, sh_sa;
+                        if (want_lat_shexp) {
+                            const std::size_t sff_b = static_cast<std::size_t>(seq_q) * sff * sizeof(float);
+                            auto su = ensure_scratch(*devs[r], scs[r]->shexp_up, sff_b);
+                            auto sa = ensure_scratch(*devs[r], scs[r]->shexp_act, sff_b);
+                            auto so = ensure_scratch(*devs[r], scs[r]->shexp_out, h_bytes);
+                            if (!su || !sa || !so) return Status::out_of_memory("TP=2 zc shexp scratch failed");
+                            sh_su = *su;
+                            sh_sa = *sa;
+                            shexp_out[r] = *so;
+                            if (seq_q <= 8u && devs[r]->aux_stream() && devs[r]->fork_aux_stream().is_ok()) {
+                                sh_stream = devs[r]->aux_stream();
+                                shexp_aux_active[r] = true;
+                            }
+                        }
                         if (!(st = devs[r]->op_moe_fused_ffn(*streams[r], *ein, *r_logits[r],
                                                              up_buf, up_buf, dn_buf, *eout, mp,
                                                              nullptr, nullptr, nullptr, nullptr,
@@ -4246,17 +4268,15 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_tp2(
                                                              (ct_layer && r == 0) ? ct_slot0 : nullptr,
                                                              (ct_layer && r == 0) ? ct_dseq0 : nullptr,
                                                              ct_hits0))) return st;
-                        if (is_latent_moe && has_shexp && !shexp_gated) {
-                            const std::size_t sff_b = static_cast<std::size_t>(seq_q) * sff * sizeof(float);
-                            auto su = ensure_scratch(*devs[r], scs[r]->shexp_up, sff_b);
-                            auto sa = ensure_scratch(*devs[r], scs[r]->shexp_act, sff_b);
-                            auto so = ensure_scratch(*devs[r], scs[r]->shexp_out, h_bytes);
-                            if (!su || !sa || !so) return Status::out_of_memory("TP=2 zc shexp scratch failed");
-                            shexp_out[r] = *so;
-                            if (!(st = devs[r]->op_gemm(*streams[r], *ffn_norm_b[r], *lw.shexp_up.buf, **su,
+                        if (want_lat_shexp) {
+                            if (!(st = devs[r]->op_gemm(*sh_stream, *ffn_norm_b[r], *lw.shexp_up.buf, *sh_su,
                                                         {.M = seq_q, .N = sff, .K = H, .trans_b = true, .alpha = lw.shexp_up.tensor_scale, .b_dtype = lw.shexp_up.dtype, .reuse_a_preq = true}))) return st;
-                            if (!(st = run_relu_clamp_sqr(*devs[r], **su, **sa, seq_q * sff))) return st;
-                            if (!(st = devs[r]->op_gemm(*streams[r], **sa, *lw.shexp_down.buf, *shexp_out[r],
+                            if (shexp_aux_active[r]) {
+                                if (!(st = devs[r]->op_relu_clamp_sqr(*sh_stream, *sh_su, *sh_sa, seq_q * sff, cfg_.relu_clamp))) return st;
+                            } else {
+                                if (!(st = run_relu_clamp_sqr(*devs[r], *sh_su, *sh_sa, seq_q * sff))) return st;
+                            }
+                            if (!(st = devs[r]->op_gemm(*sh_stream, *sh_sa, *lw.shexp_down.buf, *shexp_out[r],
                                                         {.M = seq_q, .N = H, .K = sff, .trans_b = true, .alpha = lw.shexp_down.tensor_scale, .b_dtype = lw.shexp_down.dtype, .reuse_a_preq = true}))) return st;
                             if (r == 1) shexp_async = true;
                         }
@@ -4343,6 +4363,10 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_tp2(
                         if (!(st = devs[r]->op_rmsnorm(*streams[r], *lat_out[r], *lw.moe_routed_norm.buf, **ln,
                                                        {.rows = seq_q, .cols = exp_dim, .eps = cfg_.rms_norm_eps, .add_one = cfg_.rms_norm_add_one}))) return st;
                         lu_in = ln->get();
+                    }
+                    if (shexp_aux_active[r]) {
+                        if (!(st = devs[r]->join_aux_stream())) return st;
+                        shexp_aux_active[r] = false;
                     }
                     if (has_shexp && shexp_async) {
                         const Device::GemmMultiOut lu_out{
@@ -4547,7 +4571,7 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_tp2(
                 LayerWeights* nlws[2] = {&layers_[l + 1u], &tp_peer_layers_[l + 1u]};
                 const bool emit_f16 = ((nlws[0]->wq.dtype == DType::NVFP4_SPLIT || nlws[0]->wq.dtype == DType::MXFP8) &&
                                        seq_q <= 6u);
-                const bool emit_q8  = (!emit_f16 && seq_q <= 6u && (H & 31u) == 0u && nlws[0]->wq.dtype == DType::Q8_0);
+                const bool emit_q8  = (!emit_f16 && seq_q <= 6u && (H & 31u) == 0u && (nlws[0]->wq.dtype == DType::Q8_0 || nlws[0]->wq.dtype == DType::Q4_K || nlws[0]->wq.dtype == DType::Q6_K));
                 const bool deferred_ar = (!lws[0]->is_moe_layer && seq_q >= 1u && seq_q <= 6u && H <= 8192u && (H & 7u) == 0u);
                 if (deferred_ar) {
                     BufferPtr hn_b[2], nb_b[2];
@@ -4650,7 +4674,7 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_tp2(
             const bool next_f16 = (has_next_attn && seq_q <= 6u &&
                                    (nlws[0]->wq.dtype == DType::NVFP4_SPLIT || nlws[0]->wq.dtype == DType::MXFP8));
             const bool next_q8  = (has_next_attn && !next_f16 && seq_q <= 6u && (H & 31u) == 0u &&
-                                   nlws[0]->wq.dtype == DType::Q8_0);
+                                   (nlws[0]->wq.dtype == DType::Q8_0 || nlws[0]->wq.dtype == DType::Q4_K || nlws[0]->wq.dtype == DType::Q6_K));
             bool ple_post_fused_all = true;
             for (int r = 0; r < 2; ++r) {
                 auto& lw = *lws[r];

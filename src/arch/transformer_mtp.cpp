@@ -1175,6 +1175,7 @@ Status TransformerModel::mtp_run_block_tp2(std::span<const int32_t> next_tokens,
     const std::size_t exp_bytes_tok = static_cast<std::size_t>(post_m) * exp_dim * sizeof(float);
 
     BufferPtr moe_out[2], lat_out[2], shexp_out[2];
+    bool mtp_shexp_aux[2] = {false, false};
     for (int r = 0; r < 2; ++r) {
         auto& lw = mtp_.layer[r];
         auto rl = ensure_scratch(*devs[r], scs[r]->moe_logits, static_cast<std::size_t>(post_m) * E * sizeof(float));
@@ -1204,13 +1205,8 @@ Status TransformerModel::mtp_run_block_tp2(std::span<const int32_t> next_tokens,
                 .weights_scale = cfg_.expert_weights_scale,
                 .split_mxfp4 = lw.moe_split_mxfp4,
             };
-            if (!(st = devs[r]->op_moe_fused_ffn(*streams[r], **li, **rl,
-                                                 *lw.moe_up_exps.buf, *lw.moe_up_exps.buf,
-                                                 *lw.moe_down_exps.buf, *lat_out[r], mp,
-                                                 nullptr, nullptr, nullptr, nullptr,
-                                                 lw.moe_exp_probs_b.buf.get()))) return st;
-
-            // FF-split non-gated shared expert
+            // 2-stream overlap for NemoChonk MTP: fork aux_stream before MoE, run MoE on streams[r] first,
+            // run shexp_up->relu_clamp_sqr->shexp_down on aux_stream concurrently with MoE + P2P AR+RMSNorm!
             const uint32_t sff = lw.tp_shexp_ffn_dim;
             const std::size_t sff_b = static_cast<std::size_t>(post_m) * sff * sizeof(float);
             auto su = ensure_scratch(*devs[r], scs[r]->shexp_up, sff_b);
@@ -1218,10 +1214,25 @@ Status TransformerModel::mtp_run_block_tp2(std::span<const int32_t> next_tokens,
             auto so = ensure_scratch(*devs[r], scs[r]->shexp_out, post_h_bytes);
             if (!su || !sa || !so) return Status::out_of_memory("MTP shexp scratch failed");
             shexp_out[r] = *so;
-            if (!(st = devs[r]->op_gemm(*streams[r], *ffn_norm_b[r], *lw.shexp_up.buf, **su,
+            Stream* sh_stream = streams[r];
+            if (post_m <= 8u && devs[r]->aux_stream() && devs[r]->fork_aux_stream().is_ok()) {
+                sh_stream = devs[r]->aux_stream();
+                mtp_shexp_aux[r] = true;
+            }
+            if (!(st = devs[r]->op_moe_fused_ffn(*streams[r], **li, **rl,
+                                                 *lw.moe_up_exps.buf, *lw.moe_up_exps.buf,
+                                                 *lw.moe_down_exps.buf, *lat_out[r], mp,
+                                                 nullptr, nullptr, nullptr, nullptr,
+                                                 lw.moe_exp_probs_b.buf.get()))) return st;
+
+            if (!(st = devs[r]->op_gemm(*sh_stream, *ffn_norm_b[r], *lw.shexp_up.buf, **su,
                                         {.M = post_m, .N = sff, .K = H, .trans_b = true, .b_dtype = lw.shexp_up.dtype}))) return st;
-            if (!(st = run_relu_clamp_sqr(*devs[r], **su, **sa, post_m * sff))) return st;
-            if (!(st = devs[r]->op_gemm(*streams[r], **sa, *lw.shexp_down.buf, *shexp_out[r],
+            if (mtp_shexp_aux[r]) {
+                if (!(st = devs[r]->op_relu_clamp_sqr(*sh_stream, **su, **sa, post_m * sff, cfg_.relu_clamp))) return st;
+            } else {
+                if (!(st = run_relu_clamp_sqr(*devs[r], **su, **sa, post_m * sff))) return st;
+            }
+            if (!(st = devs[r]->op_gemm(*sh_stream, **sa, *lw.shexp_down.buf, *shexp_out[r],
                                         {.M = post_m, .N = H, .K = sff, .trans_b = true, .b_dtype = lw.shexp_down.dtype}))) return st;
         } else {
             // Qwen4 gated MoE + gated shexp
@@ -1309,6 +1320,10 @@ Status TransformerModel::mtp_run_block_tp2(std::span<const int32_t> next_tokens,
         const uint32_t h_offs[2] = {0u, h_half};
         const uint32_t h_cnts[2] = {h_half, H - h_half};
         for (int r = 0; r < 2; ++r) {
+            if (mtp_shexp_aux[r]) {
+                if (!(st = devs[r]->join_aux_stream())) return st;
+                mtp_shexp_aux[r] = false;
+            }
             auto& lw = mtp_.layer[r];
             const Buffer& lu_in = ln_b[r] ? *ln_b[r] : *lat_out[r];
             const Device::GemmMultiOut lu_out{lw.moe_latent_up.buf.get(), shexp_out[r].get(),

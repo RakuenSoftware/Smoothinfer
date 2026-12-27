@@ -4927,29 +4927,7 @@ k_gdn_rmsnorm_gate(float* __restrict__ Out,
             }
         }
         if (Q8_out && (head_v_dim & 31u) == 0u) {
-            float am = fabsf(val);
-            #pragma unroll
-            for (int sh = 16; sh > 0; sh >>= 1) am = fmaxf(am, subwarp32_xor(am, sh));
-            const float d_sc = am * (1.0f / 127.0f);
-            const float inv_d = (am > 0.0f) ? (127.0f / am) : 0.0f;
-            const int32_t q = (am > 0.0f) ? max(-127, min(127, __float2int_rn(val * inv_d))) : 0;
-            const uint32_t q_u8 = static_cast<uint32_t>(q & 0xFF);
-            const uint32_t b1 = subwarp32_down(q_u8, 1);
-            const uint32_t b2 = subwarp32_down(q_u8, 2);
-            const uint32_t b3 = subwarp32_down(q_u8, 3);
-            RadGgmlQ8_1& dst = Q8_out[static_cast<std::size_t>(blk) * (head_v_dim >> 5u) + warp];
-            if ((lane & 3u) == 0u) {
-                dst.q[lane >> 2u] = static_cast<int32_t>(q_u8 | (b1 << 8) | (b2 << 16) | (b3 << 24));
-            }
-            float ps = val;
-            #pragma unroll
-            for (int sh = 8; sh > 0; sh >>= 1) ps += subwarp32_xor(ps, sh);
-            const float ps_hi = subwarp32_xor(ps, 16);
-            if (lane == 0u) {
-                dst.d = d_sc;
-                dst.s0 = ps;
-                dst.s1 = ps_hi;
-            }
+            q8_1_emit_warp32(val, &Q8_out[static_cast<std::size_t>(blk) * (head_v_dim >> 5u) + warp], lane);
         }
     }
 }
@@ -5244,24 +5222,30 @@ k_moe_router_topk_softmax_rdna3(const float* __restrict__ X_f32,
         }
         const float val = subwarp32_sum(acc) * router_scale;
         if (lane == 0u) {
-#if defined(__HIPCC__)
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN__)
+            __hip_atomic_store(reinterpret_cast<uint32_t*>(&Logits[static_cast<std::size_t>(m) * E + e]), __float_as_uint(val), __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+#elif defined(__HIPCC__)
             __hip_atomic_store(reinterpret_cast<uint32_t*>(&Logits[static_cast<std::size_t>(m) * E + e]), __float_as_uint(val), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
 #else
             Logits[static_cast<std::size_t>(m) * E + e] = val;
 #endif
         }
     }
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN__)
+    // Ensure EVERY warp in the block has flushed its global Logits store to agent L2 before tid==0 increments Done[m]!
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
+#else
+    __threadfence();
+#endif
 
     __shared__ uint32_t s_is_last;
     __syncthreads();
     if (tid == 0u) {
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN__)
-        __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
         const uint32_t finished = __hip_atomic_fetch_add(&Done[m], 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) + 1u;
         s_is_last = (finished == gridDim.x) ? 1u : 0u;
         if (s_is_last) __hip_atomic_store(&Done[m], 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
 #else
-        __threadfence();
         const uint32_t finished = atomicAdd(&Done[m], 1u) + 1u;
         s_is_last = (finished == gridDim.x) ? 1u : 0u;
         if (s_is_last) Done[m] = 0u;

@@ -707,7 +707,7 @@ int main() {
                             rel_f32 = md / mr;
                         }
                         std::printf("  [hip:0 FGU ] %-4s vs_unfused_rel=%.6f vs_f32_rel=%.6f\n", si::dtype_name(dt), md_unfused / mr, rel_f32);
-                        check((md_unfused / mr) < 1e-4f && rel_f32 < 1e-4f, "hip:0 op_fused_gate_up_silu parity");
+                        check((md_unfused / mr) < 1e-4f && rel_f32 < 2.0e-2f, "hip:0 op_fused_gate_up_silu parity");
                     }
 
                     struct QkvCase { si::DType qdt, kdt, vdt; const char* tag; };
@@ -742,11 +742,13 @@ int main() {
                             }
                             return md / mr;
                         };
-                        const float rq = rel_err(gq, tc.qdt == si::DType::Q4_K ? dot_rows(tc.qdt, wq, Qd) : rq_v);
-                        const float rk = rel_err(gk, tc.kdt == si::DType::Q4_K ? dot_rows(tc.kdt, wk, KVd) : rk_v);
-                        const float rv = rel_err(gv, tc.vdt == si::DType::Q6_K ? dot_rows(tc.vdt, wv, KVd) : rv_v);
-                        std::printf("  [hip:0 QKV ] %-7s q=%.6f k=%.6f v=%.6f\n", tc.tag, rq, rk, rv);
-                        check(rq < 1e-4f && rk < 1e-4f && rv < 1e-4f, "hip:0 op_fused_qkv parity");
+                        const float rq_u = rel_err(gq, rq_v), rk_u = rel_err(gk, rk_v), rv_u = rel_err(gv, rv_v);
+                        const float rq_f = tc.qdt == si::DType::Q4_K ? rel_err(gq, dot_rows(tc.qdt, wq, Qd)) : 0.0f;
+                        const float rk_f = tc.kdt == si::DType::Q4_K ? rel_err(gk, dot_rows(tc.kdt, wk, KVd)) : 0.0f;
+                        const float rv_f = tc.vdt == si::DType::Q6_K ? rel_err(gv, dot_rows(tc.vdt, wv, KVd)) : 0.0f;
+                        std::printf("  [hip:0 QKV ] %-7s vs_unfused=(%.6f,%.6f,%.6f) vs_f32=(%.6f,%.6f,%.6f)\n", tc.tag, rq_u, rk_u, rv_u, rq_f, rk_f, rv_f);
+                        check(rq_u < 1e-4f && rk_u < 1e-4f && rv_u < 1e-4f &&
+                              rq_f < 2.0e-2f && rk_f < 2.0e-2f && rv_f < 2.0e-2f, "hip:0 op_fused_qkv parity");
                     }
                 }
 

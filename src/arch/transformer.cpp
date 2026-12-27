@@ -6559,7 +6559,7 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
             if (fuse_post_attn_triple) {
                 const float post_eps = (cfg_.post_norm_eps > 0.0f) ? cfg_.post_norm_eps : cfg_.rms_norm_eps;
                 const bool want_f16_preq = (seq_q <= 6u) && (lw.ffn_gate.dtype == DType::NVFP4_SPLIT || lw.ffn_gate.dtype == DType::MXFP8);
-                const bool want_q8_preq  = !want_f16_preq && (seq_q <= 6u) && ((H & 31u) == 0u) && (lw.ffn_gate.dtype == DType::Q8_0);
+                const bool want_q8_preq  = !want_f16_preq && (seq_q <= 6u) && ((H & 31u) == 0u) && (lw.ffn_gate.dtype == DType::Q8_0 || lw.ffn_gate.dtype == DType::Q4_K || lw.ffn_gate.dtype == DType::Q6_K);
                 if (!((want_f16_preq || want_q8_preq) && adev.op_postnorm_add_prenorm(as, *proj_out, *h_buf,
                                                                     *lw.post_attn_norm.buf, *lw.ffn_norm.buf,
                                                                     **h_after_attn_or, **ffn_norm_out_or,
@@ -7154,7 +7154,7 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
                         const bool want_f16_preq = (seq_q <= 6u) &&
                             (layers_[l + 1u].wq.dtype == DType::NVFP4_SPLIT || layers_[l + 1u].wq.dtype == DType::MXFP8);
                         const bool want_q8_preq  = !want_f16_preq && (seq_q <= 6u) && ((H & 31u) == 0u) &&
-                            (layers_[l + 1u].wq.dtype == DType::Q8_0);
+                            (layers_[l + 1u].wq.dtype == DType::Q8_0 || layers_[l + 1u].wq.dtype == DType::Q4_K || layers_[l + 1u].wq.dtype == DType::Q6_K);
                         if (!((want_f16_preq || want_q8_preq) && fdev.op_postnorm_add_prenorm(fs, *down_buf, *h_buf,
                                                                             *lw.post_ffn_norm.buf, *layers_[l + 1u].attn_norm.buf,
                                                                             **h_next_or, **next_norm_or,
@@ -7839,7 +7839,7 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
             const bool next_f16 = (can_fuse_ple_next && seq_q <= 6u &&
                                    (layers_[l + 1u].wq.dtype == DType::NVFP4_SPLIT || layers_[l + 1u].wq.dtype == DType::MXFP8));
             const bool next_q8  = (can_fuse_ple_next && !next_f16 && seq_q <= 6u && ((H & 31u) == 0u) &&
-                                   layers_[l + 1u].wq.dtype == DType::Q8_0);
+                                   (layers_[l + 1u].wq.dtype == DType::Q8_0 || layers_[l + 1u].wq.dtype == DType::Q4_K || layers_[l + 1u].wq.dtype == DType::Q6_K));
             Status ps = cur_dev->op_postnorm_add_prenorm(
                 ls, **po_or, *h_buf, *lw.g4_ple_post_norm.buf,
                 can_fuse_ple_next ? *layers_[l + 1u].attn_norm.buf : *lw.g4_ple_post_norm.buf,

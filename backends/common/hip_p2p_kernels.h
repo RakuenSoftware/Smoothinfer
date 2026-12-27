@@ -93,6 +93,42 @@ __device__ __forceinline__ void p2p_add_bf16_u4(uint4 rx, float4& v0, float4& v1
     v1.w += p2p_bf16_bits_to_f32(rx.w >> 16u);
 }
 
+__device__ __forceinline__ float p2p_sum_sq_f4(float4 v, float ss) {
+    return fmaf(v.x, v.x, fmaf(v.y, v.y, fmaf(v.z, v.z, fmaf(v.w, v.w, ss))));
+}
+__device__ __forceinline__ float p2p_sum_sq_f4x2(float4 v0, float4 v1, float ss) {
+    return p2p_sum_sq_f4(v1, p2p_sum_sq_f4(v0, ss));
+}
+template <uint32_t WARPS>
+__device__ __forceinline__ float p2p_block_inv_rms(float ss, float* s_flt, uint32_t cols, float eps,
+                                                   uint32_t tid, uint32_t warp, uint32_t lane) {
+    ss = subwarp32_sum(ss);
+    if (lane == 0u) s_flt[warp] = ss;
+    p2p_lds_barrier();
+    if (tid == 0u) {
+        float tot = 0.0f;
+        #pragma unroll
+        for (uint32_t i = 0u; i < WARPS; ++i) tot += s_flt[i];
+        s_flt[0] = rsqrtf(tot / static_cast<float>(cols) + eps);
+    }
+    p2p_lds_barrier();
+    return s_flt[0];
+}
+__device__ __forceinline__ uint2 p2p_pack_f16_u2(float4 v) {
+    const __half2 h0 = __floats2half2_rn(v.x, v.y);
+    const __half2 h1 = __floats2half2_rn(v.z, v.w);
+    return make_uint2(*reinterpret_cast<const uint32_t*>(&h0),
+                      *reinterpret_cast<const uint32_t*>(&h1));
+}
+__device__ __forceinline__ float4 p2p_norm_scale_f4(float4 v, float inv, float4 w, float a1) {
+    return make_float4(v.x * inv * (a1 + w.x), v.y * inv * (a1 + w.y),
+                       v.z * inv * (a1 + w.z), v.w * inv * (a1 + w.w));
+}
+__device__ __forceinline__ float4 p2p_postnorm_add_f4(float4 x, float inv, float4 w, float a1, float4 h) {
+    return make_float4(fmaf(x.x * inv, a1 + w.x, h.x), fmaf(x.y * inv, a1 + w.y, h.y),
+                       fmaf(x.z * inv, a1 + w.z, h.z), fmaf(x.w * inv, a1 + w.w, h.w));
+}
+
 // Advance per-block handshake seq & lockstep global slot parity (LDS-only barrier!).
 template <uint32_t THREADS>
 __device__ __forceinline__ void p2p_advance_counters(uint32_t* my_ctrs, uint32_t b, uint32_t nb,
@@ -1148,27 +1184,17 @@ k_p2p_ar_postnorm_add_prenorm_2rank_bf16(
     }
 
     // 5. Sum local + peer in registers & compute post-norm RMS
+    const float a1 = add_one ? 1.0f : 0.0f;
     float ss_x = 0.0f;
     #pragma unroll
     for (uint32_t k = 0u; k < 2u; ++k) {
         const uint32_t q = tid + k * 512u;
         if (q < q4_row) {
             p2p_add_bf16_u4(rx[k], xv0[k], xv1[k]);
-            ss_x = fmaf(xv0[k].x, xv0[k].x, fmaf(xv0[k].y, xv0[k].y, fmaf(xv0[k].z, xv0[k].z, fmaf(xv0[k].w, xv0[k].w, ss_x))));
-            ss_x = fmaf(xv1[k].x, xv1[k].x, fmaf(xv1[k].y, xv1[k].y, fmaf(xv1[k].z, xv1[k].z, fmaf(xv1[k].w, xv1[k].w, ss_x))));
+            ss_x = p2p_sum_sq_f4x2(xv0[k], xv1[k], ss_x);
         }
     }
-    ss_x = subwarp32_sum(ss_x);
-    if (lane == 0u) s_flt[warp] = ss_x;
-    p2p_lds_barrier();
-    if (tid == 0u) {
-        float tot = 0.0f;
-        #pragma unroll
-        for (uint32_t i = 0u; i < 16u; ++i) tot += s_flt[i];
-        s_flt[0] = rsqrtf(tot / static_cast<float>(cols) + post_eps);
-    }
-    p2p_lds_barrier();
-    const float inv_post = s_flt[0];
+    const float inv_post = p2p_block_inv_rms<16u>(ss_x, s_flt, cols, post_eps, tid, warp, lane);
 
     // 6. Post-norm + Residual add -> store h_out & accumulate pre-norm RMS (uses RTT-preloaded h_in & w_post!)
     float ss_h = 0.0f;
@@ -1178,56 +1204,19 @@ k_p2p_ar_postnorm_add_prenorm_2rank_bf16(
         if (q < q4_row) {
             const uint32_t c0 = q << 1u;
             const uint32_t c1 = c0 + 1u;
-            const float4 wp0 = wp0_pre[k], wp1 = wp1_pre[k];
-            const float4 hv0 = hv0_pre[k], hv1 = hv1_pre[k];
-            if (add_one) {
-                xv0[k] = make_float4(fmaf(xv0[k].x * inv_post, 1.0f + wp0.x, hv0.x),
-                                     fmaf(xv0[k].y * inv_post, 1.0f + wp0.y, hv0.y),
-                                     fmaf(xv0[k].z * inv_post, 1.0f + wp0.z, hv0.z),
-                                     fmaf(xv0[k].w * inv_post, 1.0f + wp0.w, hv0.w));
-                xv1[k] = make_float4(fmaf(xv1[k].x * inv_post, 1.0f + wp1.x, hv1.x),
-                                     fmaf(xv1[k].y * inv_post, 1.0f + wp1.y, hv1.y),
-                                     fmaf(xv1[k].z * inv_post, 1.0f + wp1.z, hv1.z),
-                                     fmaf(xv1[k].w * inv_post, 1.0f + wp1.w, hv1.w));
-            } else {
-                xv0[k] = make_float4(fmaf(xv0[k].x * inv_post, wp0.x, hv0.x),
-                                     fmaf(xv0[k].y * inv_post, wp0.y, hv0.y),
-                                     fmaf(xv0[k].z * inv_post, wp0.z, hv0.z),
-                                     fmaf(xv0[k].w * inv_post, wp0.w, hv0.w));
-                xv1[k] = make_float4(fmaf(xv1[k].x * inv_post, wp1.x, hv1.x),
-                                     fmaf(xv1[k].y * inv_post, wp1.y, hv1.y),
-                                     fmaf(xv1[k].z * inv_post, wp1.z, hv1.z),
-                                     fmaf(xv1[k].w * inv_post, wp1.w, hv1.w));
-            }
+            xv0[k] = p2p_postnorm_add_f4(xv0[k], inv_post, wp0_pre[k], a1, hv0_pre[k]);
+            xv1[k] = p2p_postnorm_add_f4(xv1[k], inv_post, wp1_pre[k], a1, hv1_pre[k]);
             if (layer_scalar != 1.0f) {
                 xv0[k] = make_float4(xv0[k].x * layer_scalar, xv0[k].y * layer_scalar, xv0[k].z * layer_scalar, xv0[k].w * layer_scalar);
                 xv1[k] = make_float4(xv1[k].x * layer_scalar, xv1[k].y * layer_scalar, xv1[k].z * layer_scalar, xv1[k].w * layer_scalar);
             }
             ho4[c0] = xv0[k];
             ho4[c1] = xv1[k];
-            ss_h = fmaf(xv0[k].x, xv0[k].x, fmaf(xv0[k].y, xv0[k].y, fmaf(xv0[k].z, xv0[k].z, fmaf(xv0[k].w, xv0[k].w, ss_h))));
-            ss_h = fmaf(xv1[k].x, xv1[k].x, fmaf(xv1[k].y, xv1[k].y, fmaf(xv1[k].z, xv1[k].z, fmaf(xv1[k].w, xv1[k].w, ss_h))));
+            ss_h = p2p_sum_sq_f4x2(xv0[k], xv1[k], ss_h);
         }
     }
     if (!w_pre || !y_out) return;
-    ss_h = subwarp32_sum(ss_h);
-    if (lane == 0u) s_flt[warp] = ss_h;
-    p2p_lds_barrier();
-    if (tid == 0u) {
-        float tot = 0.0f;
-        #pragma unroll
-        for (uint32_t i = 0u; i < 16u; ++i) tot += s_flt[i];
-        s_flt[0] = rsqrtf(tot / static_cast<float>(cols) + pre_eps);
-    }
-    p2p_lds_barrier();
-    const float inv_pre = s_flt[0];
-
-    auto pk_u2 = [](float4 v) -> uint2 {
-        const __half2 h0 = __floats2half2_rn(v.x, v.y);
-        const __half2 h1 = __floats2half2_rn(v.z, v.w);
-        return make_uint2(*reinterpret_cast<const uint32_t*>(&h0),
-                          *reinterpret_cast<const uint32_t*>(&h1));
-    };
+    const float inv_pre = p2p_block_inv_rms<16u>(ss_h, s_flt, cols, pre_eps, tid, warp, lane);
 
     // 7. Next Pre-norm -> store y_out (+ direct FP16x2 / Q8_1 pack + optional Gemma4 router/pre2 norms!)
     const uint32_t n_q8_blks = cols >> 5u;
@@ -1244,58 +1233,23 @@ k_p2p_ar_postnorm_add_prenorm_2rank_bf16(
         if (q < q4_row) {
             const uint32_t c0 = q << 1u;
             const uint32_t c1 = c0 + 1u;
-            const float4 wn0 = wn4[c0], wn1 = wn4[c1];
-            float4 y0, y1;
-            if (add_one) {
-                y0 = make_float4(xv0[k].x * inv_pre * (1.0f + wn0.x), xv0[k].y * inv_pre * (1.0f + wn0.y),
-                                 xv0[k].z * inv_pre * (1.0f + wn0.z), xv0[k].w * inv_pre * (1.0f + wn0.w));
-                y1 = make_float4(xv1[k].x * inv_pre * (1.0f + wn1.x), xv1[k].y * inv_pre * (1.0f + wn1.y),
-                                 xv1[k].z * inv_pre * (1.0f + wn1.z), xv1[k].w * inv_pre * (1.0f + wn1.w));
-            } else {
-                y0 = make_float4(xv0[k].x * inv_pre * wn0.x, xv0[k].y * inv_pre * wn0.y,
-                                 xv0[k].z * inv_pre * wn0.z, xv0[k].w * inv_pre * wn0.w);
-                y1 = make_float4(xv1[k].x * inv_pre * wn1.x, xv1[k].y * inv_pre * wn1.y,
-                                 xv1[k].z * inv_pre * wn1.z, xv1[k].w * inv_pre * wn1.w);
-            }
+            const float4 y0 = p2p_norm_scale_f4(xv0[k], inv_pre, wn4[c0], a1);
+            const float4 y1 = p2p_norm_scale_f4(xv1[k], inv_pre, wn4[c1], a1);
             yo4[c0] = y0;
             yo4[c1] = y1;
-            if (f16_row) {
-                f16_row[c0] = pk_u2(y0);
-                f16_row[c1] = pk_u2(y1);
-            }
-            if (y_q8_row) {
-                q8_1_emit_4lane_f4x2(y0, y1, &y_q8_row[q >> 2u], q & 3u);
-            }
+            if (f16_row) { f16_row[c0] = p2p_pack_f16_u2(y0); f16_row[c1] = p2p_pack_f16_u2(y1); }
+            if (y_q8_row) q8_1_emit_4lane_f4x2(y0, y1, &y_q8_row[q >> 2u], q & 3u);
             if (wr4 && ro4) {
-                const float4 wr0 = wr4[c0], wr1 = wr4[c1];
-                ro4[c0] = make_float4(xv0[k].x * inv_pre * wr0.x, xv0[k].y * inv_pre * wr0.y,
-                                      xv0[k].z * inv_pre * wr0.z, xv0[k].w * inv_pre * wr0.w);
-                ro4[c1] = make_float4(xv1[k].x * inv_pre * wr1.x, xv1[k].y * inv_pre * wr1.y,
-                                      xv1[k].z * inv_pre * wr1.z, xv1[k].w * inv_pre * wr1.w);
+                ro4[c0] = p2p_norm_scale_f4(xv0[k], inv_pre, wr4[c0], 0.0f);
+                ro4[c1] = p2p_norm_scale_f4(xv1[k], inv_pre, wr4[c1], 0.0f);
             }
             if (w2_4 && eo4) {
-                const float4 wp0 = w2_4[c0], wp1 = w2_4[c1];
-                float4 e0, e1;
-                if (add_one) {
-                    e0 = make_float4(xv0[k].x * inv_pre * (1.0f + wp0.x), xv0[k].y * inv_pre * (1.0f + wp0.y),
-                                     xv0[k].z * inv_pre * (1.0f + wp0.z), xv0[k].w * inv_pre * (1.0f + wp0.w));
-                    e1 = make_float4(xv1[k].x * inv_pre * (1.0f + wp1.x), xv1[k].y * inv_pre * (1.0f + wp1.y),
-                                     xv1[k].z * inv_pre * (1.0f + wp1.z), xv1[k].w * inv_pre * (1.0f + wp1.w));
-                } else {
-                    e0 = make_float4(xv0[k].x * inv_pre * wp0.x, xv0[k].y * inv_pre * wp0.y,
-                                     xv0[k].z * inv_pre * wp0.z, xv0[k].w * inv_pre * wp0.w);
-                    e1 = make_float4(xv1[k].x * inv_pre * wp1.x, xv1[k].y * inv_pre * wp1.y,
-                                     xv1[k].z * inv_pre * wp1.z, xv1[k].w * inv_pre * wp1.w);
-                }
+                const float4 e0 = p2p_norm_scale_f4(xv0[k], inv_pre, w2_4[c0], a1);
+                const float4 e1 = p2p_norm_scale_f4(xv1[k], inv_pre, w2_4[c1], a1);
                 eo4[c0] = e0;
                 eo4[c1] = e1;
-                if (e_f16_row) {
-                    e_f16_row[c0] = pk_u2(e0);
-                    e_f16_row[c1] = pk_u2(e1);
-                }
-                if (e_q8_row) {
-                    q8_1_emit_4lane_f4x2(e0, e1, &e_q8_row[q >> 2u], q & 3u);
-                }
+                if (e_f16_row) { e_f16_row[c0] = p2p_pack_f16_u2(e0); e_f16_row[c1] = p2p_pack_f16_u2(e1); }
+                if (e_q8_row) q8_1_emit_4lane_f4x2(e0, e1, &e_q8_row[q >> 2u], q & 3u);
             }
         }
     }
@@ -1374,12 +1328,7 @@ k_p2p_ar_dual_postnorm_add_prenorm_2rank_bf16(
         const uint4 pkb = p2p_pack_bf16_u4(bv0, bv1);
         p2p_st_u4_uncached(tx_dst, gqa, pka);
         p2p_st_u4_uncached(tx_dst, gqb, pkb);
-        const uint32_t ia = gqa << 2u;
-        const uint32_t ib = gqb << 2u;
-        h_put += p2p_mix32(pka.x, ia) + p2p_mix32(pka.y, ia + 1u) +
-                 p2p_mix32(pka.z, ia + 2u) + p2p_mix32(pka.w, ia + 3u) +
-                 p2p_mix32(pkb.x, ib) + p2p_mix32(pkb.y, ib + 1u) +
-                 p2p_mix32(pkb.z, ib + 2u) + p2p_mix32(pkb.w, ib + 3u);
+        h_put += p2p_hash_u4(pka, gqa) + p2p_hash_u4(pkb, gqb);
     }
     p2p_publish_checksum<16u>(h_put, s_red, peer_flags, slot, b, seq, tid, warp, lane);
 
@@ -1415,12 +1364,7 @@ k_p2p_ar_dual_postnorm_add_prenorm_2rank_bf16(
             const uint32_t gqb = q4_off_b + tid;
             rxa = p2p_ld_u4_uncached(rx_src, gqa);
             rxb = p2p_ld_u4_uncached(rx_src, gqb);
-            const uint32_t ia = gqa << 2u;
-            const uint32_t ib = gqb << 2u;
-            h_chk += p2p_mix32(rxa.x, ia) + p2p_mix32(rxa.y, ia + 1u) +
-                     p2p_mix32(rxa.z, ia + 2u) + p2p_mix32(rxa.w, ia + 3u) +
-                     p2p_mix32(rxb.x, ib) + p2p_mix32(rxb.y, ib + 1u) +
-                     p2p_mix32(rxb.z, ib + 2u) + p2p_mix32(rxb.w, ib + 3u);
+            h_chk += p2p_hash_u4(rxa, gqa) + p2p_hash_u4(rxb, gqb);
         }
         if (p2p_check_rx_hash<16u>(h_chk, want, seq, t0, s_red_rx, s_ok, tid, warp, lane)) break;
         __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
@@ -1468,61 +1412,26 @@ k_p2p_ar_dual_postnorm_add_prenorm_2rank_bf16(
         ss_m = fmaf(mv0.x, mv0.x, fmaf(mv0.y, mv0.y, fmaf(mv0.z, mv0.z, fmaf(mv0.w, mv0.w, ss_m))));
         ss_m = fmaf(mv1.x, mv1.x, fmaf(mv1.y, mv1.y, fmaf(mv1.z, mv1.z, fmaf(mv1.w, mv1.w, ss_m))));
     }
-    ss_m = subwarp32_sum(ss_m);
-    if (lane == 0u) s_flt[warp] = ss_m;
-    p2p_lds_barrier();
-    if (tid == 0u) {
-        float tm = 0.0f;
-        #pragma unroll
-        for (uint32_t i = 0u; i < 16u; ++i) tm += s_flt[i];
-        s_flt[0] = rsqrtf(tm / static_cast<float>(cols) + post_eps);
-    }
-    p2p_lds_barrier();
-    const float inv_post = s_flt[0];
+    const float inv_post = p2p_block_inv_rms<16u>(ss_m, s_flt, cols, post_eps, tid, warp, lane);
 
     // 6. Residual add + optional layer_scalar -> store h_out & optionally compute next attn_norm (+ Q8_1 / FP16)!
     float4* ho4 = reinterpret_cast<float4*>(h_out + row_base);
     float ss_h = 0.0f;
+    const float a1 = add_one ? 1.0f : 0.0f;
     if (tid < q4_row) {
-        const float a1 = add_one ? 1.0f : 0.0f;
-        hv0 = make_float4(fmaf(mv0.x * inv_post, a1 + wpa.x, hv0.x) * layer_scalar,
-                          fmaf(mv0.y * inv_post, a1 + wpa.y, hv0.y) * layer_scalar,
-                          fmaf(mv0.z * inv_post, a1 + wpa.z, hv0.z) * layer_scalar,
-                          fmaf(mv0.w * inv_post, a1 + wpa.w, hv0.w) * layer_scalar);
-        hv1 = make_float4(fmaf(mv1.x * inv_post, a1 + wpb.x, hv1.x) * layer_scalar,
-                          fmaf(mv1.y * inv_post, a1 + wpb.y, hv1.y) * layer_scalar,
-                          fmaf(mv1.z * inv_post, a1 + wpb.z, hv1.z) * layer_scalar,
-                          fmaf(mv1.w * inv_post, a1 + wpb.w, hv1.w) * layer_scalar);
+        hv0 = p2p_postnorm_add_f4(mv0, inv_post, wpa, a1, hv0);
+        hv1 = p2p_postnorm_add_f4(mv1, inv_post, wpb, a1, hv1);
+        hv0 = make_float4(hv0.x * layer_scalar, hv0.y * layer_scalar, hv0.z * layer_scalar, hv0.w * layer_scalar);
+        hv1 = make_float4(hv1.x * layer_scalar, hv1.y * layer_scalar, hv1.z * layer_scalar, hv1.w * layer_scalar);
         const uint32_t c0 = tid << 1u;
         const uint32_t c1 = c0 + 1u;
         ho4[c0] = hv0;
         ho4[c1] = hv1;
-        if (w_next_pre && y_out) {
-            ss_h = fmaf(hv0.x, hv0.x, fmaf(hv0.y, hv0.y, fmaf(hv0.z, hv0.z, fmaf(hv0.w, hv0.w, ss_h))));
-            ss_h = fmaf(hv1.x, hv1.x, fmaf(hv1.y, hv1.y, fmaf(hv1.z, hv1.z, fmaf(hv1.w, hv1.w, ss_h))));
-        }
+        if (w_next_pre && y_out) ss_h = p2p_sum_sq_f4x2(hv0, hv1, ss_h);
     }
     if (!w_next_pre || !y_out) return;
 
-    ss_h = subwarp32_sum(ss_h);
-    if (lane == 0u) s_flt[warp] = ss_h;
-    p2p_lds_barrier();
-    if (tid == 0u) {
-        float th = 0.0f;
-        #pragma unroll
-        for (uint32_t i = 0u; i < 16u; ++i) th += s_flt[i];
-        s_flt[0] = rsqrtf(th / static_cast<float>(cols) + rms_eps);
-    }
-    p2p_lds_barrier();
-    const float inv_pre = s_flt[0];
-
-    auto pk_u2 = [](float4 v) -> uint2 {
-        const __half2 h0 = __floats2half2_rn(v.x, v.y);
-        const __half2 h1 = __floats2half2_rn(v.z, v.w);
-        return make_uint2(*reinterpret_cast<const uint32_t*>(&h0),
-                          *reinterpret_cast<const uint32_t*>(&h1));
-    };
-
+    const float inv_pre = p2p_block_inv_rms<16u>(ss_h, s_flt, cols, rms_eps, tid, warp, lane);
     const float4* wn4 = reinterpret_cast<const float4*>(w_next_pre);
     float4* yo4 = reinterpret_cast<float4*>(y_out + row_base);
     uint2* f16_row = y_f16_u2 ? (y_f16_u2 + static_cast<std::size_t>(b) * (cols >> 2u)) : nullptr;
@@ -1530,21 +1439,12 @@ k_p2p_ar_dual_postnorm_add_prenorm_2rank_bf16(
     if (tid < q4_row) {
         const uint32_t c0 = tid << 1u;
         const uint32_t c1 = c0 + 1u;
-        const float4 wn0 = wn4[c0], wn1 = wn4[c1];
-        const float a1 = add_one ? 1.0f : 0.0f;
-        const float4 y0 = make_float4(hv0.x * inv_pre * (a1 + wn0.x), hv0.y * inv_pre * (a1 + wn0.y),
-                                      hv0.z * inv_pre * (a1 + wn0.z), hv0.w * inv_pre * (a1 + wn0.w));
-        const float4 y1 = make_float4(hv1.x * inv_pre * (a1 + wn1.x), hv1.y * inv_pre * (a1 + wn1.y),
-                                      hv1.z * inv_pre * (a1 + wn1.z), hv1.w * inv_pre * (a1 + wn1.w));
+        const float4 y0 = p2p_norm_scale_f4(hv0, inv_pre, wn4[c0], a1);
+        const float4 y1 = p2p_norm_scale_f4(hv1, inv_pre, wn4[c1], a1);
         yo4[c0] = y0;
         yo4[c1] = y1;
-        if (f16_row) {
-            f16_row[c0] = pk_u2(y0);
-            f16_row[c1] = pk_u2(y1);
-        }
-        if (q8_row) {
-            q8_1_emit_4lane_f4x2(y0, y1, &q8_row[tid >> 2u], tid & 3u);
-        }
+        if (f16_row) { f16_row[c0] = p2p_pack_f16_u2(y0); f16_row[c1] = p2p_pack_f16_u2(y1); }
+        if (q8_row) q8_1_emit_4lane_f4x2(y0, y1, &q8_row[tid >> 2u], tid & 3u);
     }
 }
 
