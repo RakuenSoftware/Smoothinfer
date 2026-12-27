@@ -328,6 +328,9 @@ int main() {
             SI_CHECK(got == expected_tokens);
             SI_CHECK(spec.stats().acceptance_rate() > 0.99);
             SI_CHECK(spec.stats().bonus_tokens >= 2);
+            SI_CHECK(spec.stats().prompt_tokens == prompt.size());
+            SI_CHECK(spec.stats().prefill_ms > 0.0);
+            SI_CHECK(spec.stats().decode_ms > 0.0);
             std::cout << "  [OK] Speculative decode (match draft on cpu:0 + target on "
                       << target_dev->info().id << "): accept=" << (spec.stats().acceptance_rate() * 100.0)
                       << "% bonus=" << spec.stats().bonus_tokens << "\n";

@@ -245,6 +245,7 @@ public:
             destroy_pipeline(pipe_moe_topk_softmax_);
             destroy_pipeline(pipe_moe_gate_up_act_nvfp4_);
             destroy_pipeline(pipe_moe_down_reduce_nvfp4_);
+            if (pipe_cache_ != VK_NULL_HANDLE) vkDestroyPipelineCache(device_, pipe_cache_, nullptr);
             if (fence_ != VK_NULL_HANDLE) vkDestroyFence(device_, fence_, nullptr);
             if (desc_pool_ != VK_NULL_HANDLE) vkDestroyDescriptorPool(device_, desc_pool_, nullptr);
             if (cmd_pool_ != VK_NULL_HANDLE) vkDestroyCommandPool(device_, cmd_pool_, nullptr);
@@ -457,6 +458,10 @@ public:
         if ((r = vkCreateFence(device_, &fci, nullptr, &fence_)) != VK_SUCCESS) {
             return Status::device_error("vkCreateFence failed: " + vk_result_str(r));
         }
+
+        VkPipelineCacheCreateInfo pcci{};
+        pcci.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
+        (void)vkCreatePipelineCache(device_, &pcci, nullptr, &pipe_cache_);
 
         // Descriptor pool supporting batched multi-layer command recording without per-op frees.
         VkDescriptorPoolSize pool_size{};
@@ -1755,7 +1760,7 @@ private:
         }
         cpci.layout = out.layout;
 
-        r = vkCreateComputePipelines(device_, VK_NULL_HANDLE, 1, &cpci, nullptr, &out.pipeline);
+        r = vkCreateComputePipelines(device_, pipe_cache_, 1, &cpci, nullptr, &out.pipeline);
         vkDestroyShaderModule(device_, mod, nullptr);
         if (r != VK_SUCCESS) {
             return Status::device_error("vkCreateComputePipelines failed: " + vk_result_str(r));
@@ -2066,6 +2071,7 @@ private:
     VkCommandBuffer cmd_buf_ = VK_NULL_HANDLE;
     VkDescriptorPool desc_pool_ = VK_NULL_HANDLE;
     VkFence fence_ = VK_NULL_HANDLE;
+    VkPipelineCache pipe_cache_ = VK_NULL_HANDLE;
     VkPhysicalDeviceMemoryProperties mem_props_{};
 
     bool supports_dmabuf_ = false;

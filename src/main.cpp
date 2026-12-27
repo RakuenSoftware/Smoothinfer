@@ -937,12 +937,13 @@ int main(int argc, char** argv) {
             std::cerr << "Speculative generation failed: " << gen_or.status().to_string() << "\n";
             return 1;
         }
-        const double spec_s = spec_timer.elapsed_ms() / 1000.0;
+        (void)spec_timer;
         const auto& ss = spec.stats();
-        const double spec_tps = spec_s > 0.0 ? (static_cast<double>(ss.total_generated) / spec_s) : 0.0;
-        std::cerr << "\n[speculative] generated=" << ss.total_generated
-                  << " (" << std::fixed << std::setprecision(1) << spec_tps << " tok/s)"
-                  << " rounds=" << ss.verify_rounds
+        const double sp_pp = ss.prefill_ms > 0.0 ? (static_cast<double>(ss.prompt_tokens) * 1000.0 / ss.prefill_ms) : 0.0;
+        const double sp_tg = ss.decode_ms > 0.0 ? (static_cast<double>(ss.total_generated) * 1000.0 / ss.decode_ms) : 0.0;
+        std::cerr << "\n[speculative] prompt=" << ss.prompt_tokens << " tok (" << std::fixed
+                  << std::setprecision(1) << sp_pp << " tok/s), generated=" << ss.total_generated
+                  << " tok (" << sp_tg << " tok/s), rounds=" << ss.verify_rounds
                   << " accepted=" << ss.draft_accepted << "/" << ss.draft_proposed
                   << " (" << (ss.acceptance_rate() * 100.0)
                   << "%) bonus=" << ss.bonus_tokens << "\n";

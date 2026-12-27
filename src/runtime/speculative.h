@@ -16,6 +16,9 @@ struct SpeculativeStats {
     uint32_t draft_accepted = 0;
     uint32_t bonus_tokens = 0;
     uint32_t total_generated = 0;
+    uint32_t prompt_tokens = 0;
+    double prefill_ms = 0.0;
+    double decode_ms = 0.0;
 
     double acceptance_rate() const noexcept {
         return draft_proposed > 0

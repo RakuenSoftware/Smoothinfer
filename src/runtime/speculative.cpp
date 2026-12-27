@@ -1,6 +1,7 @@
 #include "runtime/speculative.h"
 
 #include <algorithm>
+#include <chrono>
 #include <future>
 #include <limits>
 
@@ -38,6 +39,9 @@ StatusOr<std::vector<int32_t>> SpeculativeDecoder::generate(
     generated.reserve(max_new_tokens);
     if (max_new_tokens == 0) return generated;
 
+    stats_.prompt_tokens = static_cast<uint32_t>(prompt_tokens.size());
+    const auto t_prefill_start = std::chrono::steady_clock::now();
+
     // 1. Prefill both target and draft models (concurrently when on disjoint devices!).
     const bool disjoint_devs =
         (target_.plan().embed_device != draft_.plan().embed_device) &&
@@ -55,11 +59,19 @@ StatusOr<std::vector<int32_t>> SpeculativeDecoder::generate(
     if (!t_logits_or) return t_logits_or.status();
     if (!d_logits_or) return d_logits_or.status();
 
+    const auto t_decode_start = std::chrono::steady_clock::now();
+    stats_.prefill_ms = std::chrono::duration<double, std::milli>(t_decode_start - t_prefill_start).count();
+    auto finish_timing = [&] {
+        stats_.decode_ms = std::chrono::duration<double, std::milli>(
+                               std::chrono::steady_clock::now() - t_decode_start).count();
+    };
+
     int32_t last_tok = argmax_token(*t_logits_or);
     generated.push_back(last_tok);
     ++stats_.total_generated;
     if (on_token) on_token(last_tok);
     if (target_.config().is_eos_token(last_tok) || generated.size() >= max_new_tokens) {
+        finish_timing();
         return generated;
     }
 
@@ -130,6 +142,7 @@ StatusOr<std::vector<int32_t>> SpeculativeDecoder::generate(
                 ++stats_.total_generated;
                 if (on_token) on_token(t_tok);
                 if (target_.config().is_eos_token(t_tok) || generated.size() >= max_new_tokens) {
+                    finish_timing();
                     return generated;
                 }
             } else {
@@ -163,6 +176,7 @@ StatusOr<std::vector<int32_t>> SpeculativeDecoder::generate(
         }
     }
 
+    finish_timing();
     return generated;
 }
 
