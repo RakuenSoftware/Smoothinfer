@@ -826,7 +826,7 @@ StatusOr<std::unique_ptr<ModelArchive>> load_rad(const std::string& path) {
         }
         const RadEncoding& enc = encs[ent.enc];
         if (ent.n_planes != static_cast<uint32_t>(enc.n_planes) ||
-            ent.plane_first + ent.n_planes > hdr.plane_count) {
+            ent.plane_first > hdr.plane_count || ent.n_planes > hdr.plane_count - ent.plane_first) {
             return Status::invalid_argument("RAD weight '" + *name_or + "' has invalid plane range");
         }
 
@@ -834,8 +834,16 @@ StatusOr<std::unique_ptr<ModelArchive>> load_rad(const std::string& path) {
         shape.reserve(ent.rank);
         int64_t rows = 1;
         for (uint32_t d = 0; d < ent.rank; ++d) {
+            if (ent.shape[d] <= 0) {
+                return Status::invalid_argument("RAD weight '" + *name_or + "' has non-positive dimension");
+            }
             shape.push_back(ent.shape[d]);
-            if (d + 1 < ent.rank) rows *= ent.shape[d];
+            if (d + 1 < ent.rank) {
+                if (rows > std::numeric_limits<int64_t>::max() / ent.shape[d]) {
+                    return Status::invalid_argument("RAD weight '" + *name_or + "' shape overflow");
+                }
+                rows *= ent.shape[d];
+            }
         }
         const int64_t cols = ent.shape[ent.rank - 1];
 

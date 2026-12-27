@@ -78,7 +78,8 @@ public:
     Cursor(const uint8_t* data, std::size_t size) : data_(data), size_(size) {}
 
     std::size_t pos() const noexcept { return pos_; }
-    bool remaining(std::size_t n) const noexcept { return pos_ + n <= size_; }
+    std::size_t bytes_left() const noexcept { return size_ - pos_; }
+    bool remaining(std::size_t n) const noexcept { return n <= size_ - pos_; }
 
     template <typename T>
     bool read(T& out) noexcept {
@@ -129,7 +130,8 @@ bool skip_scalar(Cursor& cur, GgufValType t) {
     }
 }
 
-bool read_meta_value(Cursor& cur, GgufValType t, const std::string& key, MetaVal& out) {
+bool read_meta_value(Cursor& cur, GgufValType t, const std::string& key, MetaVal& out, int depth = 0) {
+    if (depth > 8) return false;
     switch (t) {
         case GgufValType::Uint8:   { uint8_t x;  if (!cur.read(x)) return false; out.v = uint64_t{x}; return true; }
         case GgufValType::Int8:    { int8_t x;   if (!cur.read(x)) return false; out.v = int64_t{x}; return true; }
@@ -179,6 +181,7 @@ bool read_meta_value(Cursor& cur, GgufValType t, const std::string& key, MetaVal
                  key.find(".sliding_window_pattern") != std::string::npos);
 
             if (keep_strings && elem_type == GgufValType::String) {
+                if (count > cur.bytes_left() / 8u) return false;
                 std::vector<std::string> arr;
                 arr.reserve(static_cast<std::size_t>(count));
                 for (uint64_t i = 0; i < count; ++i) {
@@ -190,6 +193,7 @@ bool read_meta_value(Cursor& cur, GgufValType t, const std::string& key, MetaVal
                 return true;
             }
             if (keep_floats && elem_type == GgufValType::Float32) {
+                if (count > cur.bytes_left() / 4u) return false;
                 std::vector<float> arr;
                 arr.reserve(static_cast<std::size_t>(count));
                 for (uint64_t i = 0; i < count; ++i) {
@@ -206,11 +210,12 @@ bool read_meta_value(Cursor& cur, GgufValType t, const std::string& key, MetaVal
                  elem_type == GgufValType::Int16 || elem_type == GgufValType::Uint32 ||
                  elem_type == GgufValType::Int32 || elem_type == GgufValType::Uint64 ||
                  elem_type == GgufValType::Int64)) {
+                if (count > cur.bytes_left()) return false;
                 std::vector<int64_t> arr;
                 arr.reserve(static_cast<std::size_t>(count));
                 for (uint64_t i = 0; i < count; ++i) {
                     MetaVal elem;
-                    if (!read_meta_value(cur, elem_type, "", elem)) return false;
+                    if (!read_meta_value(cur, elem_type, "", elem, depth + 1)) return false;
                     if (elem_type == GgufValType::Bool) {
                         arr.push_back(elem.as_bool(false) ? 1 : 0);
                     } else {
@@ -220,10 +225,11 @@ bool read_meta_value(Cursor& cur, GgufValType t, const std::string& key, MetaVal
                 out.v = std::move(arr);
                 return true;
             }
+            if (count > cur.bytes_left()) return false;
             for (uint64_t i = 0; i < count; ++i) {
                 if (elem_type == GgufValType::Array) {
                     MetaVal dummy;
-                    if (!read_meta_value(cur, elem_type, "", dummy)) return false;
+                    if (!read_meta_value(cur, elem_type, "", dummy, depth + 1)) return false;
                 } else {
                     if (!skip_scalar(cur, elem_type)) return false;
                 }
@@ -721,6 +727,9 @@ Status parse_gguf_buffer(const uint8_t* data, std::size_t size, const std::strin
         return Status::unimplemented("Unsupported GGUF version " + std::to_string(version));
     }
 
+    if (n_kv > cur.bytes_left() / 12u) {
+        return Status::invalid_argument("GGUF n_kv exceeds file size in " + label);
+    }
     for (uint64_t i = 0; i < n_kv; ++i) {
         std::string key;
         uint32_t vtype = 0;
@@ -734,6 +743,9 @@ Status parse_gguf_buffer(const uint8_t* data, std::size_t size, const std::strin
         meta.emplace(std::move(key), std::move(val));
     }
 
+    if (n_tensors > cur.bytes_left() / 24u) {
+        return Status::invalid_argument("GGUF n_tensors exceeds file size in " + label);
+    }
     struct RawTensorInfo {
         std::string name;
         std::vector<int64_t> shape;
@@ -753,12 +765,17 @@ Status parse_gguf_buffer(const uint8_t* data, std::size_t size, const std::strin
             return Status::invalid_argument("Corrupt GGUF tensor header");
         }
         std::vector<int64_t> ggml_dims(n_dims);
-        std::size_t numel = 1;
+        uint64_t numel = 1;
         for (uint32_t d = 0; d < n_dims; ++d) {
             uint64_t dim = 0;
-            if (!cur.read(dim)) return Status::invalid_argument("Truncated GGUF tensor dims");
+            if (!cur.read(dim) || dim > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+                return Status::invalid_argument("Invalid GGUF tensor dimension");
+            }
+            if (dim > 0 && numel > std::numeric_limits<uint64_t>::max() / dim) {
+                return Status::invalid_argument("GGUF tensor element count overflow");
+            }
             ggml_dims[d] = static_cast<int64_t>(dim);
-            numel *= static_cast<std::size_t>(dim);
+            numel *= dim;
         }
         // Strip GGUF 4D trailing singleton dims (e.g. (3072, 262144, 1, 1) -> (3072, 262144))
         while (ggml_dims.size() > 1 && ggml_dims.back() == 1) {
