@@ -104,6 +104,9 @@ Status load_basalt_dense(const SectionSlice& dense_sec,
         else if (kind == 5) dt = DType::F16;
         else continue;
 
+        if (ne0 <= 0) {
+            return Status::invalid_argument("Basalt dense tensor '" + name + "' has non-positive dimension");
+        }
         if (src_off > dense_sec.bytes || src_bytes > dense_sec.bytes - src_off) {
             return Status::invalid_argument("Basalt dense tensor '" + name + "' extends past `dense` section");
         }
@@ -115,8 +118,17 @@ Status load_basalt_dense(const SectionSlice& dense_sec,
         } else {
             wt.shape = {ne1, ne0};  // Reverse GGML (ne0=cols, ne1=rows) -> row-major [rows, cols]
         }
-        wt.data = dense_sec.data + src_off;
-        wt.nbytes = static_cast<std::size_t>(src_bytes);
+        const uint8_t* raw_p = dense_sec.data + src_off;
+        const std::size_t nbs = static_cast<std::size_t>(src_bytes);
+        const std::size_t req_align = (dt == DType::F32 || dt == DType::I32) ? 4u
+                                    : (dt == DType::F16 || dt == DType::BF16) ? 2u : 1u;
+        if ((reinterpret_cast<std::uintptr_t>(raw_p) & (req_align - 1u)) != 0u && nbs > 0u) {
+            archive.owned_buffers.push_back(std::make_shared<std::vector<uint8_t>>(raw_p, raw_p + nbs));
+            wt.data = archive.owned_buffers.back()->data();
+        } else {
+            wt.data = raw_p;
+        }
+        wt.nbytes = nbs;
         archive.tensors.emplace(wt.name, std::move(wt));
         ++n_loaded;
     }

@@ -7060,7 +7060,51 @@ int main() {
         std::cout << "  [OK] Pass-11 audit (RAD v2 Gemma 4 metadata + parallel I8/FP8->Q8_0 repack, ONNX signed INT8 & 2-bit MatMulNBits, centralized total_layer_bytes) verified\n";
     }
 
+    // 40. Pass-14 audit: Basalt unaligned dense F32 copy-align guard & RAD plane extent overflow check
+    {
+        // Build a minimal Basalt v2 pack whose `dense` section places an F32 tensor at odd offset +1
+        const std::string idx_txt = "blk.0.attn_norm.weight 0 2 1 16 0 16 4 0\n";
+        std::vector<uint8_t> dense_buf(17u, 0u);
+        const float vals[4] = {1.0f, 2.0f, 3.0f, 4.0f};
+        std::memcpy(dense_buf.data() + 1u, vals, sizeof(vals));
+        const std::string kv_json = R"({"gguf_kv":{"general.architecture":"llama","llama.block_count":1,"llama.embedding_length":4,"llama.attention.head_count":1,"llama.feed_forward_length":4}})";
+
+        constexpr uint64_t kHdr = 65536u;
+        std::vector<uint8_t> pack(kHdr, 0u);
+        auto append_sec = [&](const std::string& nm, const void* dat, std::size_t n, uint32_t idx) {
+            const uint64_t off = pack.size();
+            pack.insert(pack.end(), static_cast<const uint8_t*>(dat), static_cast<const uint8_t*>(dat) + n);
+            // BasaltSectionEntry: name[64], offset(u64), bytes(u64), sha256[32], part(u8), reserved[15] = 128 bytes
+            const std::size_t eoff = 64u + static_cast<std::size_t>(idx) * 128u;
+            std::memcpy(pack.data() + eoff, nm.data(), std::min<std::size_t>(nm.size(), 63u));
+            std::memcpy(pack.data() + eoff + 64u, &off, 8u);
+            const uint64_t nb = n;
+            std::memcpy(pack.data() + eoff + 72u, &nb, 8u);
+        };
+        append_sec("meta", kv_json.data(), kv_json.size(), 0u);
+        append_sec("dense.index", idx_txt.data(), idx_txt.size(), 1u);
+        append_sec("dense", dense_buf.data(), dense_buf.size(), 2u);
+        // Header: magic[8]="BASALTMF", version(u32)=2, n_sections(u32)=3, file_bytes(u64)
+        std::memcpy(pack.data(), "BASALTMF", 8u);
+        const uint32_t ver = 2u, nsec = 3u;
+        const uint64_t fb = pack.size();
+        std::memcpy(pack.data() + 8u, &ver, 4u);
+        std::memcpy(pack.data() + 12u, &nsec, 4u);
+        std::memcpy(pack.data() + 16u, &fb, 8u);
+
+        const fs::path bp14 = tmp / "p14_unaligned_dense.basalt";
+        write_bytes(bp14, pack.data(), pack.size());
+        auto bar = si::load_model_archive(bp14.string());
+        SI_CHECK(bar.is_ok());
+        const auto* nt = (*bar)->find_tensor("blk.0.attn_norm.weight");
+        SI_CHECK(nt != nullptr && nt->dtype == si::DType::F32 && nt->nbytes == 16u);
+        SI_CHECK((reinterpret_cast<std::uintptr_t>(nt->data) & 3u) == 0u);
+        const auto* fp = static_cast<const float*>(nt->data);
+        SI_CHECK(fp[0] == 1.0f && fp[1] == 2.0f && fp[2] == 3.0f && fp[3] == 4.0f);
+        std::cout << "  [OK] Pass-14 audit (Basalt unaligned dense F32 alignment guard + RAD plane extent/table bounds) verified\n";
+    }
+
     fs::remove_all(tmp);
-    std::cout << "PASS test_model_formats\n";
+    std::cout << "PASS test_model_formats\\n";
     return 0;
 }

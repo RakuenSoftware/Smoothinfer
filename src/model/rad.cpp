@@ -991,8 +991,11 @@ StatusOr<std::unique_ptr<ModelArchive>> load_rad(const std::string& path) {
                 pr = (ep.block[0] > 0) ? ((rows + ep.block[0] - 1) / ep.block[0]) : 1;
                 pc = (ep.block[1] > 0) ? ((cols + ep.block[1] - 1) / ep.block[1]) : 1;
             }
+            if (pr <= 0 || pc <= 0) {
+                return Status::invalid_argument("RAD plane has non-positive extent for weight '" + *name_or + "'");
+            }
             const int64_t rb = rad_dtype_row_bytes(ep.dtype, pc);
-            if (pr * rb > static_cast<int64_t>(pl.bytes)) {
+            if (rb < 0 || (rb > 0 && static_cast<uint64_t>(pr) > pl.bytes / static_cast<uint64_t>(rb))) {
                 return Status::invalid_argument("RAD plane too small for weight '" + *name_or + "'");
             }
             views[k].data = mm.data() + pl.offset;
@@ -1030,7 +1033,7 @@ StatusOr<std::unique_ptr<ModelArchive>> load_rad(const std::string& path) {
 
         // Fast Path B2: Affine MXFP8 (codes=F8E4M3 [1x1], scale=E8M0 [1x32], no transform) -> ZERO-LOSS native MXFP8!
         if (is_affine && enc.n_planes == 2 && enc.transform[0] == '\0' &&
-            enc.plane[0].dtype == RAD_F8E4M3 && enc.plane[0].block[0] == 1 && enc.plane[0].block[1] == 1 &&
+            enc.plane[0].kind != RAD_PLANE_TABLE && enc.plane[1].kind != RAD_PLANE_TABLE && views[0].rows >= rows && views[0].cols >= cols && enc.plane[0].dtype == RAD_F8E4M3 && enc.plane[0].block[0] == 1 && enc.plane[0].block[1] == 1 &&
             std::strncmp(enc.plane[1].role, "scale", kRadEncStr) == 0 &&
             enc.plane[1].dtype == RAD_E8M0 && enc.plane[1].block[0] == 1 && enc.plane[1].block[1] == 32 &&
             cols > 0 && (cols % 32) == 0) {
@@ -1056,7 +1059,7 @@ StatusOr<std::unique_ptr<ModelArchive>> load_rad(const std::string& path) {
 
         // Fast Path B: Affine MXFP4 (codes=FP4E2M1 [1x1], scale=E8M0 [1x32], no transform) -> ZERO-LOSS native MXFP4!
         if (is_affine && enc.n_planes == 2 && enc.transform[0] == '\0' &&
-            enc.plane[0].dtype == RAD_FP4E2M1 && enc.plane[0].block[0] == 1 && enc.plane[0].block[1] == 1 &&
+            enc.plane[0].kind != RAD_PLANE_TABLE && enc.plane[1].kind != RAD_PLANE_TABLE && views[0].rows >= rows && views[0].cols >= cols && enc.plane[0].dtype == RAD_FP4E2M1 && enc.plane[0].block[0] == 1 && enc.plane[0].block[1] == 1 &&
             std::strncmp(enc.plane[1].role, "scale", kRadEncStr) == 0 &&
             enc.plane[1].dtype == RAD_E8M0 && enc.plane[1].block[0] == 1 && enc.plane[1].block[1] == 32 &&
             cols > 0 && (cols % 32) == 0) {
@@ -1083,7 +1086,7 @@ StatusOr<std::unique_ptr<ModelArchive>> load_rad(const std::string& path) {
         // Fast Path B3: Affine symmetric INT8 (codes=I8 [1x1], scale=BF16/F16/F32 [br, bc] with bc%32==0, no transform)
         // -> LOSSLESS parallel repack directly to native Q8_0 (1.06 B/elem, zero requant error, 2x smaller than F16)!
         if (is_affine && enc.n_planes == 2 && enc.transform[0] == '\0' && shape.size() >= 2 &&
-            enc.plane[0].dtype == RAD_I8 && enc.plane[0].block[0] == 1 && enc.plane[0].block[1] == 1 &&
+            enc.plane[0].kind != RAD_PLANE_TABLE && enc.plane[1].kind != RAD_PLANE_TABLE && views[0].rows >= rows && views[0].cols >= cols && enc.plane[0].dtype == RAD_I8 && enc.plane[0].block[0] == 1 && enc.plane[0].block[1] == 1 &&
             std::strncmp(enc.plane[1].role, "scale", kRadEncStr) == 0 &&
             (enc.plane[1].dtype == RAD_BF16 || enc.plane[1].dtype == RAD_F16 || enc.plane[1].dtype == RAD_F32) &&
             (enc.plane[1].block[1] == 0 || (enc.plane[1].block[1] >= 32 && (enc.plane[1].block[1] % 32) == 0)) &&
@@ -1128,7 +1131,7 @@ StatusOr<std::unique_ptr<ModelArchive>> load_rad(const std::string& path) {
         // Fast Path B4: Affine block-scaled FP8 E4M3 (codes=F8E4M3 [1x1], scale=BF16/F16/F32 [br, bc] with bc%32==0)
         // -> Parallel repack directly to native Q8_0 (1.06 B/elem, 7-bit mantissa > FP8 3-bit, 2x smaller than F16)!
         if (is_affine && enc.n_planes == 2 && enc.transform[0] == '\0' && shape.size() >= 2 &&
-            enc.plane[0].dtype == RAD_F8E4M3 && enc.plane[0].block[0] == 1 && enc.plane[0].block[1] == 1 &&
+            enc.plane[0].kind != RAD_PLANE_TABLE && enc.plane[1].kind != RAD_PLANE_TABLE && views[0].rows >= rows && views[0].cols >= cols && enc.plane[0].dtype == RAD_F8E4M3 && enc.plane[0].block[0] == 1 && enc.plane[0].block[1] == 1 &&
             std::strncmp(enc.plane[1].role, "scale", kRadEncStr) == 0 &&
             (enc.plane[1].dtype == RAD_BF16 || enc.plane[1].dtype == RAD_F16 || enc.plane[1].dtype == RAD_F32) &&
             (enc.plane[1].block[1] == 0 || (enc.plane[1].block[1] >= 32 && (enc.plane[1].block[1] % 32) == 0)) &&
