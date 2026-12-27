@@ -2573,69 +2573,6 @@ k_gemv_q8_0_m1(const RadGgmlQ8_1* __restrict__ q8_a, const uint8_t* __restrict__
     }
 }
 
-// Weight-reusing small-M Q8_0 GEMM (2 <= M <= 8, e.g. MTP verify batches M=2..5):
-// Loads each 34-byte Q8_0 weight block ONCE and dots against all M activation rows in registers!
-__global__ void __launch_bounds__(128)
-k_gemv_q8_0_msmall(const RadGgmlQ8_1* __restrict__ q8_a, const uint8_t* __restrict__ B,
-                   float* __restrict__ C, uint32_t M, uint32_t N, uint32_t K,
-                   std::size_t row_bytes, float alpha, float beta) {
-    const uint32_t warp  = threadIdx.x >> 5u;
-    const uint32_t lane  = threadIdx.x & 31u;
-    const uint32_t n_col = blockIdx.x * 4u + warp;
-    if (n_col >= N) return;
-
-    const uint32_t n_u   = K >> 5u;
-    const uint8_t* w_row = B + static_cast<std::size_t>(n_col) * row_bytes;
-    float acc[8];
-    #pragma unroll
-    for (uint32_t m = 0u; m < 8u; ++m) acc[m] = 0.0f;
-
-#if defined(__HIP_DEVICE_COMPILE__)
-    const uint32_t sub  = lane >> 1u;
-    const uint32_t half = lane & 1u;
-    const uint32_t g0   = half << 2u;
-    for (uint32_t u = sub; u < n_u; u += 16u) {
-        const uint8_t* b = w_row + static_cast<std::size_t>(u) * 34u;
-        const float d = rad_ggml_f16_to_f32(rad_ggml_ld_u16(b));
-        const uint4 w4 = q8_ld_u32x4(b + 2u + (half << 4u));
-        const int32_t wx = static_cast<int32_t>(w4.x);
-        const int32_t wy = static_cast<int32_t>(w4.y);
-        const int32_t wz = static_cast<int32_t>(w4.z);
-        const int32_t ww = static_cast<int32_t>(w4.w);
-        for (uint32_t m = 0u; m < M; ++m) {
-            const RadGgmlQ8_1& x = q8_a[static_cast<std::size_t>(m) * n_u + u];
-            int32_t dp = rad_ggml_sdot4(wx, x.q[g0 + 0u], 0);
-            dp = rad_ggml_sdot4(wy, x.q[g0 + 1u], dp);
-            dp = rad_ggml_sdot4(wz, x.q[g0 + 2u], dp);
-            dp = rad_ggml_sdot4(ww, x.q[g0 + 3u], dp);
-            acc[m] = fmaf(d * x.d, static_cast<float>(dp), acc[m]);
-        }
-    }
-#else
-    const uint32_t sub = lane >> 3u;
-    const uint32_t g   = lane & 7u;
-    for (uint32_t u = sub; u < n_u; u += 4u) {
-        const uint8_t* b = w_row + static_cast<std::size_t>(u) * 34u;
-        const float d = rad_ggml_f16_to_f32(rad_ggml_ld_u16(b));
-        const int32_t wp = static_cast<int32_t>(q6k_ld_u32_aligned2(b + 2u + (g << 2u)));
-        for (uint32_t m = 0u; m < M; ++m) {
-            const RadGgmlQ8_1& x = q8_a[static_cast<std::size_t>(m) * n_u + u];
-            const int32_t dp = rad_ggml_sdot4(wp, x.q[g], 0);
-            acc[m] = fmaf(d * x.d, static_cast<float>(dp), acc[m]);
-        }
-    }
-#endif
-    for (uint32_t m = 0u; m < M; ++m) {
-        const float sum = subwarp32_sum(acc[m]);
-        if (lane == 0u) {
-            float val = alpha * sum;
-            const std::size_t idx = static_cast<std::size_t>(m) * N + n_col;
-            if (beta != 0.0f) val += beta * C[idx];
-            C[idx] = val;
-        }
-    }
-}
-
 #if defined(__HIPCC__)
 // RDNA3 Zero-LDS 2-row/warp Q8_0 M=1 decode GEMV (for huge N >= 32768 like lm_head):
 // 0 KB LDS, 0 __syncthreads(), q8_a hits 32 KB L0 vector cache at 100%, 2 rows/warp doubles MLP!
@@ -3265,66 +3202,6 @@ k_gemv_q8_0_msmall_1row_3w(const RadGgmlQ8_1* __restrict__ q8_a, const uint8_t* 
     }
 }
 #endif
-
-__global__ void __launch_bounds__(128)
-k_gemv_q6_k_msmall(const RadGgmlQ8_1* __restrict__ q8_a, const uint8_t* __restrict__ B,
-                   float* __restrict__ C, uint32_t M, uint32_t N, uint32_t K,
-                   std::size_t row_bytes, float alpha, float beta) {
-    const uint32_t warp  = threadIdx.x >> 5u;
-    const uint32_t lane  = threadIdx.x & 31u;
-    const uint32_t n_col = blockIdx.x * 4u + warp;
-    if (n_col >= N) return;
-
-    const uint32_t n     = lane >> 4u;
-    const uint32_t is_hi = (lane >> 3u) & 1u;
-    const uint32_t g     = lane & 7u;
-    const uint32_t t0    = is_hi;
-    const uint32_t t1    = is_hi + 2u;
-    const uint32_t n_blks = K >> 8u;
-    const uint32_t n_u    = K >> 5u;
-    const uint8_t* w_row  = B + static_cast<std::size_t>(n_col) * row_bytes;
-
-    float acc[8];
-    #pragma unroll
-    for (uint32_t m = 0u; m < 8u; ++m) acc[m] = 0.0f;
-
-    for (uint32_t blk = 0u; blk < n_blks; ++blk) {
-        const uint8_t* b    = w_row + static_cast<std::size_t>(blk) * 210u;
-        const uint32_t ql_w = q6k_ld_u32_aligned2(b + (lane << 2u));
-        const uint32_t qh_w = q6k_ld_u32_aligned2(b + 128u + (n << 5u) + (g << 2u));
-        const int8_t* sc    = reinterpret_cast<const int8_t*>(b + 192u);
-        const float d       = rad_ggml_f16_to_f32(rad_ggml_ld_u16(b + 208u));
-        const int32_t q6_0  = static_cast<int32_t>((ql_w & 0x0F0F0F0Fu) | (((qh_w >> (2u * t0)) & 0x03030303u) << 4u));
-        const int32_t q6_1  = static_cast<int32_t>(((ql_w >> 4u) & 0x0F0F0F0Fu) | (((qh_w >> (2u * t1)) & 0x03030303u) << 4u));
-        const int s0 = static_cast<int>(sc[8u * n + 2u * t0 + (g >> 2u)]);
-        const int s1 = static_cast<int>(sc[8u * n + 2u * t1 + (g >> 2u)]);
-        const uint32_t u0 = blk * 8u + 4u * n + t0;
-        const uint32_t u1 = blk * 8u + 4u * n + t1;
-        for (uint32_t m = 0u; m < M; ++m) {
-            const RadGgmlQ8_1& x0 = q8_a[static_cast<std::size_t>(m) * n_u + u0];
-            const RadGgmlQ8_1& x1 = q8_a[static_cast<std::size_t>(m) * n_u + u1];
-            const int32_t dp0 = rad_ggml_sdot4(q6_0, x0.q[g], 0);
-            const int32_t dp1 = rad_ggml_sdot4(q6_1, x1.q[g], 0);
-            acc[m] = fmaf(d * x0.d, static_cast<float>(s0 * dp0), acc[m]);
-            acc[m] = fmaf(d * x1.d, static_cast<float>(s1 * dp1), acc[m]);
-            if ((g & 3u) == 0u) {
-                const float xs0 = (g == 0u) ? x0.s0 : x0.s1;
-                const float xs1 = (g == 0u) ? x1.s0 : x1.s1;
-                acc[m] = fmaf(-32.0f * d * static_cast<float>(s0), xs0, acc[m]);
-                acc[m] = fmaf(-32.0f * d * static_cast<float>(s1), xs1, acc[m]);
-            }
-        }
-    }
-    for (uint32_t m = 0u; m < M; ++m) {
-        const float sum = subwarp32_sum(acc[m]);
-        if (lane == 0u) {
-            float val = alpha * sum;
-            const std::size_t idx = static_cast<std::size_t>(m) * N + n_col;
-            if (beta != 0.0f) val += beta * C[idx];
-            C[idx] = val;
-        }
-    }
-}
 
 // 2-warp-per-block Q8_0 decode GEMV for small-N projections (e.g. attn_k/v 512x2048) -> 2x SM occupancy!
 __global__ void __launch_bounds__(64)
