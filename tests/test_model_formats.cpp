@@ -6522,7 +6522,316 @@ int main() {
     }
 
     // ========================================================================
-    // 37. Pass-11 Audit:
+    // 38. Pass-12 real-world interop & hardening audit:
+    //     - ONNX DequantizeLinear output naming, QDQ DequantizeLinear->MatMul [K,N]->[N,K] transpose,
+    //       MatMul / Gemm(transB=0 vs 1) transpose semantics, and cross-format total_layer_bytes/lm_head_bytes
+    //     - PyTorch pickle protocol-2 safe container globals (__builtin__.set, _codecs.encode, defaultdict, torch.device)
+    //     - HF Metaspace BPE add_space_prefix (prepend_scheme="always" vs Gemma Replace) & decode_token Ġ/Ċ guard
+    //     - 64-bit header overflow & negative-offset/shape rejection (.rad, .strata, .safetensors, .gguf)
+    // ========================================================================
+    {
+        // 38a. ONNX DequantizeLinear output naming + QDQ MatMul transpose + MatMul/Gemm transpose + planner bytes
+        {
+            auto pb_varint = [](std::vector<uint8_t>& b, uint64_t v) {
+                while (v >= 0x80u) { b.push_back(static_cast<uint8_t>((v & 0x7Fu) | 0x80u)); v >>= 7; }
+                b.push_back(static_cast<uint8_t>(v));
+            };
+            auto pb_bytes = [&](std::vector<uint8_t>& b, uint32_t field, const void* d, std::size_t n) {
+                pb_varint(b, (static_cast<uint64_t>(field) << 3) | 2u);
+                pb_varint(b, n);
+                b.insert(b.end(), static_cast<const uint8_t*>(d), static_cast<const uint8_t*>(d) + n);
+            };
+            auto pb_str = [&](std::vector<uint8_t>& b, uint32_t field, const std::string& str) {
+                pb_bytes(b, field, str.data(), str.size());
+            };
+            auto pb_u64 = [&](std::vector<uint8_t>& b, uint32_t field, uint64_t v) {
+                pb_varint(b, (static_cast<uint64_t>(field) << 3) | 0u);
+                pb_varint(b, v);
+            };
+            auto make_tp = [&](const std::string& nm, uint64_t dt, const std::vector<int64_t>& dims,
+                               const void* raw, std::size_t nb) {
+                std::vector<uint8_t> t;
+                for (int64_t d : dims) pb_u64(t, 1, static_cast<uint64_t>(d));
+                pb_u64(t, 2, dt);
+                pb_str(t, 8, nm);
+                pb_bytes(t, 9, raw, nb);
+                return t;
+            };
+            auto make_attr_i = [&](const std::string& nm, int64_t v) {
+                std::vector<uint8_t> a;
+                pb_str(a, 1, nm);
+                pb_u64(a, 3, static_cast<uint64_t>(v));
+                pb_u64(a, 20, 2u);
+                return a;
+            };
+
+            std::vector<uint8_t> graph;
+            // 1) Direct DequantizeLinear (no slash node_path; name comes from n.outputs[0])
+            // x_q [2, 3] = [[2,4,6],[8,10,12]], scale=0.5 -> [[1,2,3],[4,5,6]]
+            std::vector<int8_t> d1_q = {2, 4, 6, 8, 10, 12};
+            float d1_s = 0.5f;
+            {
+                std::vector<uint8_t> nd;
+                pb_str(nd, 1, "model.layers.0.self_attn.q_proj.weight_q");
+                pb_str(nd, 1, "model.layers.0.self_attn.q_proj.weight_s");
+                pb_str(nd, 2, "model.layers.0.self_attn.q_proj.weight");
+                pb_str(nd, 4, "DequantizeLinear");
+                pb_bytes(graph, 1, nd.data(), nd.size());
+            }
+            // 2) QDQ DequantizeLinear -> MatMul: stored as [K=3, N=2] = [[1,2],[3,4],[5,6]], scale=1.0
+            //    Must be named model.layers.0.self_attn.k_proj.weight AND transposed to [N=2, K=3] = [[1,3,5],[2,4,6]]!
+            std::vector<int8_t> d2_q = {1, 2, 3, 4, 5, 6};
+            float d2_s = 1.0f;
+            {
+                std::vector<uint8_t> nd;
+                pb_str(nd, 1, "k_q"); pb_str(nd, 1, "k_s");
+                pb_str(nd, 2, "k_deq");
+                pb_str(nd, 4, "DequantizeLinear");
+                pb_bytes(graph, 1, nd.data(), nd.size());
+            }
+            {
+                std::vector<uint8_t> mm;
+                pb_str(mm, 1, "act_x"); pb_str(mm, 1, "k_deq");
+                pb_str(mm, 2, "k_out");
+                pb_str(mm, 3, "/model/layers/0/self_attn/k_proj/MatMul");
+                pb_str(mm, 4, "MatMul");
+                pb_bytes(graph, 1, mm.data(), mm.size());
+            }
+            // 3) Plain MatMul weight [K=3, N=2] = [[10,20],[30,40],[50,60]] -> transposed [2, 3] = [[10,30,50],[20,40,60]]
+            std::vector<float> mm_w = {10.f, 20.f, 30.f, 40.f, 50.f, 60.f};
+            {
+                std::vector<uint8_t> mm;
+                pb_str(mm, 1, "act_x"); pb_str(mm, 1, "onnx::MatMul_77");
+                pb_str(mm, 2, "v_out");
+                pb_str(mm, 3, "/model/layers/0/self_attn/v_proj/MatMul");
+                pb_str(mm, 4, "MatMul");
+                pb_bytes(graph, 1, mm.data(), mm.size());
+            }
+            // 4) Gemm with transB=1: weight [N=2, K=3] must NOT be transposed
+            std::vector<float> gm_w = {1.f, 2.f, 3.f, 4.f, 5.f, 6.f};
+            {
+                std::vector<uint8_t> gm;
+                pb_str(gm, 1, "act_x"); pb_str(gm, 1, "lm_head.weight");
+                pb_str(gm, 2, "logits");
+                pb_str(gm, 4, "Gemm");
+                auto ab = make_attr_i("transB", 1);
+                pb_bytes(gm, 5, ab.data(), ab.size());
+                pb_bytes(graph, 1, gm.data(), gm.size());
+            }
+
+            auto t_d1q = make_tp("model.layers.0.self_attn.q_proj.weight_q", 3, {2, 3}, d1_q.data(), d1_q.size());
+            auto t_d1s = make_tp("model.layers.0.self_attn.q_proj.weight_s", 1, {}, &d1_s, sizeof(d1_s));
+            auto t_d2q = make_tp("k_q", 3, {3, 2}, d2_q.data(), d2_q.size());
+            auto t_d2s = make_tp("k_s", 1, {}, &d2_s, sizeof(d2_s));
+            auto t_mm  = make_tp("onnx::MatMul_77", 1, {3, 2}, mm_w.data(), mm_w.size() * sizeof(float));
+            auto t_gm  = make_tp("lm_head.weight", 1, {2, 3}, gm_w.data(), gm_w.size() * sizeof(float));
+            for (const auto& t : {t_d1q, t_d1s, t_d2q, t_d2s, t_mm, t_gm}) pb_bytes(graph, 5, t.data(), t.size());
+
+            std::vector<uint8_t> model_pb;
+            pb_u64(model_pb, 1, 9u);
+            pb_bytes(model_pb, 7, graph.data(), graph.size());
+            const fs::path op38 = tmp / "p12_onnx_qdq.onnx";
+            write_bytes(op38, model_pb.data(), model_pb.size());
+
+            auto oar = si::load_model_archive(op38.string());
+            SI_CHECK(oar.is_ok());
+            // Check planner byte accounting populated for ONNX too
+            SI_CHECK((*oar)->config.total_layer_bytes > 0u);
+            SI_CHECK((*oar)->config.lm_head_bytes == gm_w.size() * sizeof(float));
+
+            const auto* qw = (*oar)->find_tensor("model.layers.0.self_attn.q_proj.weight");
+            SI_CHECK(qw != nullptr && qw->shape == std::vector<int64_t>({2, 3}));
+            std::vector<float> qf(6u);
+            SI_CHECK(si::dequantize_row(qw->dtype, qw->data, qf.data(), 6u));
+            SI_CHECK(std::fabs(qf[0] - 1.f) < 1e-2f && std::fabs(qf[5] - 6.f) < 1e-2f);
+
+            const auto* kw = (*oar)->find_tensor("model.layers.0.self_attn.k_proj.weight");
+            SI_CHECK(kw != nullptr && kw->shape == std::vector<int64_t>({2, 3}));
+            std::vector<float> kf(6u);
+            SI_CHECK(si::dequantize_row(kw->dtype, kw->data, kf.data(), 6u));
+            SI_CHECK(std::fabs(kf[0] - 1.f) < 1e-2f && std::fabs(kf[1] - 3.f) < 1e-2f && std::fabs(kf[2] - 5.f) < 1e-2f &&
+                     std::fabs(kf[3] - 2.f) < 1e-2f && std::fabs(kf[4] - 4.f) < 1e-2f && std::fabs(kf[5] - 6.f) < 1e-2f);
+
+            const auto* vw = (*oar)->find_tensor("model.layers.0.self_attn.v_proj.weight");
+            SI_CHECK(vw != nullptr && vw->dtype == si::DType::F32 && vw->shape == std::vector<int64_t>({2, 3}));
+            const auto* vp = static_cast<const float*>(vw->data);
+            SI_CHECK(vp[0] == 10.f && vp[1] == 30.f && vp[2] == 50.f && vp[3] == 20.f && vp[4] == 40.f && vp[5] == 60.f);
+
+            const auto* lw = (*oar)->find_tensor("lm_head.weight");
+            SI_CHECK(lw != nullptr && lw->shape == std::vector<int64_t>({2, 3}));
+            const auto* lp = static_cast<const float*>(lw->data);
+            SI_CHECK(lp[0] == 1.f && lp[1] == 2.f && lp[2] == 3.f);
+        }
+
+        // 38b. PyTorch pickle protocol-2 safe container globals (__builtin__.set, _codecs.encode, defaultdict, torch.device)
+        {
+            std::vector<uint8_t> pkl;
+            auto push_s = [&](const std::string& st) {
+                pkl.push_back('X');
+                const uint32_t l = static_cast<uint32_t>(st.size());
+                for (int i = 0; i < 4; ++i) pkl.push_back((l >> (8 * i)) & 0xFFu);
+                pkl.insert(pkl.end(), st.begin(), st.end());
+            };
+            auto push_global = [&](const std::string& mod, const std::string& nm) {
+                pkl.push_back('c');
+                pkl.insert(pkl.end(), mod.begin(), mod.end()); pkl.push_back('\n');
+                pkl.insert(pkl.end(), nm.begin(), nm.end()); pkl.push_back('\n');
+            };
+            pkl.push_back(0x80u); pkl.push_back(2u);
+            pkl.push_back('}'); pkl.push_back('(');
+            // "tags": __builtin__.set(["a"])
+            push_s("tags");
+            push_global("__builtin__", "set");
+            pkl.push_back(']'); pkl.push_back('('); push_s("a"); pkl.push_back('e');
+            pkl.push_back(0x85u); pkl.push_back('R');
+            // "raw": _codecs.encode("ok", "latin1")
+            push_s("raw");
+            push_global("_codecs", "encode");
+            push_s("ok"); push_s("latin1"); pkl.push_back(0x86u); pkl.push_back('R');
+            // "dev": torch.device("cpu")
+            push_s("dev");
+            push_global("torch", "device");
+            push_s("cpu"); pkl.push_back(0x85u); pkl.push_back('R');
+            // "dd": collections.defaultdict()
+            push_s("dd");
+            push_global("collections", "defaultdict");
+            pkl.push_back(')'); pkl.push_back('R');
+            // "state_dict": {"w.weight": FloatTensor([1.5, 2.5])}
+            push_s("state_dict");
+            pkl.push_back('}'); pkl.push_back('(');
+            push_s("w.weight");
+            push_global("torch._utils", "_rebuild_tensor_v2");
+            pkl.push_back('(');
+            pkl.push_back('(');
+            push_s("storage"); push_global("torch", "FloatStorage");
+            push_s("0"); push_s("cpu"); pkl.push_back('K'); pkl.push_back(2u);
+            pkl.push_back('t'); pkl.push_back('Q');
+            pkl.push_back('K'); pkl.push_back(0u);
+            pkl.push_back('K'); pkl.push_back(2u); pkl.push_back(0x85u);
+            pkl.push_back('K'); pkl.push_back(1u); pkl.push_back(0x85u);
+            pkl.push_back(0x89u);
+            push_global("collections", "OrderedDict"); pkl.push_back(')'); pkl.push_back('R');
+            pkl.push_back('t'); pkl.push_back('R');
+            pkl.push_back('u');
+            pkl.push_back('u'); pkl.push_back('.');
+
+            std::vector<uint8_t> z;
+            auto w16 = [&](uint16_t v) { z.push_back(v & 0xFFu); z.push_back(v >> 8); };
+            auto w32 = [&](uint32_t v) { for (int i = 0; i < 4; ++i) z.push_back((v >> (8 * i)) & 0xFFu); };
+            struct ZRec { std::string nm; uint32_t sz, off; };
+            std::vector<ZRec> recs;
+            auto add_z = [&](const std::string& nm, const std::vector<uint8_t>& dat) {
+                const uint32_t off = static_cast<uint32_t>(z.size());
+                w32(0x04034B50u); w16(20u); w16(0u); w16(0u); w16(0u); w16(0u); w32(0u);
+                w32(static_cast<uint32_t>(dat.size())); w32(static_cast<uint32_t>(dat.size()));
+                w16(static_cast<uint16_t>(nm.size())); w16(0u);
+                z.insert(z.end(), nm.begin(), nm.end());
+                z.insert(z.end(), dat.begin(), dat.end());
+                recs.push_back({nm, static_cast<uint32_t>(dat.size()), off});
+            };
+            add_z("ckpt/data.pkl", pkl);
+            add_z("ckpt/data/0", f32_to_bytes({1.5f, 2.5f}));
+            const uint32_t cd_off = static_cast<uint32_t>(z.size());
+            for (const auto& r : recs) {
+                w32(0x02014B50u); w16(20u); w16(20u); w16(0u); w16(0u); w16(0u); w16(0u); w32(0u);
+                w32(r.sz); w32(r.sz); w16(static_cast<uint16_t>(r.nm.size()));
+                w16(0u); w16(0u); w16(0u); w16(0u); w32(0u); w32(r.off);
+                z.insert(z.end(), r.nm.begin(), r.nm.end());
+            }
+            const uint32_t cd_sz = static_cast<uint32_t>(z.size()) - cd_off;
+            w32(0x06054B50u); w16(0u); w16(0u);
+            w16(static_cast<uint16_t>(recs.size())); w16(static_cast<uint16_t>(recs.size()));
+            w32(cd_sz); w32(cd_off); w16(0u);
+            const fs::path ptp12 = tmp / "p12_ckpt_set.pt";
+            write_bytes(ptp12, z.data(), z.size());
+
+            auto ar = si::load_model_archive(ptp12.string());
+            SI_CHECK(ar.is_ok());
+            const auto* ww = (*ar)->find_tensor("w.weight");
+            SI_CHECK(ww != nullptr && ww->dtype == si::DType::F32 && ww->nbytes == 8u);
+            const auto* wp = static_cast<const float*>(ww->data);
+            SI_CHECK(wp[0] == 1.5f && wp[1] == 2.5f);
+        }
+
+        // 38c. HF Metaspace BPE add_space_prefix & decode_token Ġ/Ċ Maltese preservation
+        {
+            const std::string meta_json = R"({
+                "pre_tokenizer": {"type": "Metaspace", "replacement": "\u2581", "prepend_scheme": "always"},
+                "decoder": {"type": "Metaspace", "replacement": "\u2581", "prepend_scheme": "always"},
+                "model": {
+                    "type": "BPE",
+                    "vocab": {"<unk>": 0, "<s>": 1, "</s>": 2, "\u2581": 3, "h": 4, "i": 5, "\u2581h": 6, "\u2581hi": 7, "\u0120": 8},
+                    "merges": [["\u2581", "h"], ["\u2581h", "i"]]
+                }
+            })";
+            auto j = si::parse_json(meta_json);
+            SI_CHECK(j.is_ok());
+            si::TokenizerSpec sp;
+            si::parse_hf_tokenizer_json(*j, sp);
+            SI_CHECK(sp.spm_space_bpe && sp.add_space_prefix == 1);
+            si::Tokenizer tok(sp);
+            const auto ids = tok.encode("hi", false);
+            SI_CHECK(ids.size() == 1u && ids[0] == 7);
+            SI_CHECK(tok.decode(ids) == "hi");
+            // Maltese 'Ġ' (U+0120) must NOT be corrupted into ASCII space in spm_space_bpe mode!
+            SI_CHECK(tok.decode_token(8) == "\xC4\xA0");
+        }
+
+        // 38d. 64-bit header overflow & negative-offset rejection across .rad, .strata, .safetensors, .gguf
+        {
+            // Safetensors header_len = ~0ULL - 3 (would wrap 8 + header_len to 4!)
+            std::vector<uint8_t> bad_st(32, 0);
+            uint64_t wrap_len = ~uint64_t(3);
+            std::memcpy(bad_st.data(), &wrap_len, 8);
+            const fs::path p_st = tmp / "p12_wrap.safetensors";
+            write_bytes(p_st, bad_st.data(), bad_st.size());
+            SI_CHECK(!si::load_model_archive(p_st.string()).is_ok());
+
+            // Safetensors negative data_offsets
+            const std::string neg_hdr = R"({"w":{"dtype":"F32","shape":[2],"data_offsets":[-8,0]}})";
+            std::vector<uint8_t> bad_st2(8 + neg_hdr.size() + 16, 0);
+            uint64_t nh = neg_hdr.size();
+            std::memcpy(bad_st2.data(), &nh, 8);
+            std::memcpy(bad_st2.data() + 8, neg_hdr.data(), nh);
+            const fs::path p_st2 = tmp / "p12_neg.safetensors";
+            write_bytes(p_st2, bad_st2.data(), bad_st2.size());
+            SI_CHECK(!si::load_model_archive(p_st2.string()).is_ok());
+
+            // RAD meta_count multiplication overflow (1ULL << 60)
+            std::vector<uint8_t> bad_rad(256, 0);
+            uint32_t rad_magic = 0x31444152u; // "RAD1"
+            uint32_t rad_ver = 2u;
+            uint64_t fbytes = 256u, str_off = 200u, str_bytes = 4u, meta_off = 208u, meta_cnt = (1ULL << 60);
+            std::memcpy(bad_rad.data() + 0, &rad_magic, 4);
+            std::memcpy(bad_rad.data() + 4, &rad_ver, 4);
+            std::memcpy(bad_rad.data() + 8, &fbytes, 8);
+            std::memcpy(bad_rad.data() + 32, &str_off, 8);
+            std::memcpy(bad_rad.data() + 40, &str_bytes, 8);
+            std::memcpy(bad_rad.data() + 48, &meta_off, 8);
+            std::memcpy(bad_rad.data() + 56, &meta_cnt, 8);
+            const fs::path p_rad = tmp / "p12_wrap.rad";
+            write_bytes(p_rad, bad_rad.data(), bad_rad.size());
+            SI_CHECK(!si::load_model_archive(p_rad.string()).is_ok());
+
+            // GGUF n_tensors = 0xFF00000000000015ULL (must return error, never throw std::length_error)
+            std::vector<uint8_t> bad_gguf(32, 0);
+            std::memcpy(bad_gguf.data(), "GGUF", 4);
+            uint32_t gver = 3u;
+            uint64_t bad_nt = 0xFF00000000000015ULL;
+            uint64_t zero_kv = 0u;
+            std::memcpy(bad_gguf.data() + 4, &gver, 4);
+            std::memcpy(bad_gguf.data() + 8, &bad_nt, 8);
+            std::memcpy(bad_gguf.data() + 16, &zero_kv, 8);
+            const fs::path p_gguf = tmp / "p13_bad_ntensors.gguf";
+            write_bytes(p_gguf, bad_gguf.data(), bad_gguf.size());
+            SI_CHECK(!si::load_model_archive(p_gguf.string()).is_ok());
+        }
+
+        std::cout << "  [OK] Pass-12 audit (ONNX DQL output/QDQ+MatMul transpose + planner bytes, PyTorch p2 safe containers, HF Metaspace BPE + Ġ guard, 64-bit overflow hardening) verified\n";
+    }
+
+    // ========================================================================
+    // 40. Pass-11 Audit (RAD v2 Gemma 4 + ONNX signed/2-bit MatMulNBits):
     //     - RAD v2 Gemma 4 metadata (layer_types, attention_k_eq_v, global_head_dim,
     //       num_global_key_value_heads, proportional RoPE, multi-EOS, spm_space_bpe)
     //       + fast-path RAD_I8 (group=128 BF16 scale) & RAD_F8E4M3 (128x128 BF16 scale) -> Q8_0

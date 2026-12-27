@@ -132,7 +132,8 @@ Tokenizer::Tokenizer(const TokenizerSpec& spec)
       bos_id_(spec.bos_id),
       eos_id_(spec.eos_id),
       byte_level_bpe_(spec.byte_level_bpe),
-      spm_space_bpe_(spec.spm_space_bpe) {
+      spm_space_bpe_(spec.spm_space_bpe),
+      add_space_prefix_(spec.add_space_prefix >= 0 ? (spec.add_space_prefix != 0) : (spec.model_type == "unigram")) {
     piece_to_id_.reserve(vocab_.size());
     for (std::size_t i = 0; i < vocab_.size(); ++i) {
         if (!vocab_[i].empty()) {
@@ -203,7 +204,10 @@ std::vector<int32_t> Tokenizer::encode_bpe(std::string_view text) const {
     if (byte_level_bpe_) {
         norm = gpt2_bytes_to_unicode(text);
     } else if (spm_space_bpe_) {
-        norm = replace_all(text, " ", kSpmSpace);
+        if (add_space_prefix_ && !text.empty() && text.front() != ' ') {
+            norm.append(kSpmSpace);
+        }
+        norm.append(replace_all(text, " ", kSpmSpace));
     } else {
         norm = std::string(text);
     }
@@ -332,7 +336,7 @@ std::vector<int32_t> Tokenizer::encode_bpe(std::string_view text) const {
 std::vector<int32_t> Tokenizer::encode_unigram(std::string_view text) const {
     // SentencePiece-style: prepend "▁" and replace spaces with "▁".
     std::string norm;
-    if (!text.empty() && text.front() != ' ') {
+    if (add_space_prefix_ && !text.empty() && text.front() != ' ') {
         norm.append(kSpmSpace);
     }
     norm.append(replace_all(text, " ", kSpmSpace));
@@ -453,8 +457,10 @@ std::string Tokenizer::decode_token(int32_t id) const {
         return gpt2_unicode_to_bytes(p);
     }
     std::string s = replace_all(p, kSpmSpace, " ");
-    s = replace_all(s, kGpt2Space, " ");
-    s = replace_all(s, kGpt2Newline, "\n");
+    if (!spm_space_bpe_) {
+        s = replace_all(s, kGpt2Space, " ");
+        s = replace_all(s, kGpt2Newline, "\n");
+    }
     return s;
 }
 
@@ -464,7 +470,7 @@ std::string Tokenizer::decode(const std::vector<int32_t>& ids) const {
         if (id == bos_id_ || id == eos_id_) continue;
         out += decode_token(id);
     }
-    if (model_type_ == "unigram" && !out.empty() && out.front() == ' ') {
+    if (add_space_prefix_ && !out.empty() && out.front() == ' ') {
         out.erase(out.begin());
     }
     return out;

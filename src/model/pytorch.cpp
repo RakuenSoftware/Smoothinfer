@@ -314,7 +314,23 @@ const char* storage_to_hf_dtype(PtStorageType st) noexcept {
 
 bool allowed_global(const std::string& g) noexcept {
     return g == "collections.OrderedDict" ||
+           g == "collections.defaultdict" ||
+           g == "__builtin__.set" || g == "builtins.set" ||
+           g == "__builtin__.frozenset" || g == "builtins.frozenset" ||
+           g == "__builtin__.bytearray" || g == "builtins.bytearray" ||
+           g == "__builtin__.slice" || g == "builtins.slice" ||
+           g == "__builtin__.complex" || g == "builtins.complex" ||
+           g == "__builtin__.int" || g == "builtins.int" || g == "__builtin__.long" ||
+           g == "__builtin__.float" || g == "builtins.float" ||
+           g == "__builtin__.bool" || g == "builtins.bool" ||
+           g == "__builtin__.str" || g == "builtins.str" || g == "__builtin__.unicode" ||
+           g == "__builtin__.bytes" || g == "builtins.bytes" ||
+           g == "__builtin__.list" || g == "builtins.list" ||
+           g == "__builtin__.dict" || g == "builtins.dict" ||
+           g == "__builtin__.tuple" || g == "builtins.tuple" ||
+           g == "_codecs.encode" ||
            g == "torch.Size" ||
+           g == "torch.device" ||
            g == "torch._utils._rebuild_tensor_v3" ||
            g == "torch._utils._rebuild_tensor_v2" ||
            g == "torch._utils._rebuild_tensor" ||
@@ -808,6 +824,52 @@ private:
                 return fail("Invalid _rebuild_parameter operand");
             }
             return push(a[0]);
+        }
+        if (g == "__builtin__.set" || g == "builtins.set" ||
+            g == "__builtin__.frozenset" || g == "builtins.frozenset") {
+            PickleVal lst;
+            lst.kind = PickleVal::List;
+            if (a.size() == 1 && (pool_[a[0]].kind == PickleVal::List || pool_[a[0]].kind == PickleVal::Tuple)) {
+                lst.items = pool_[a[0]].items;
+            }
+            return push(add(std::move(lst)));
+        }
+        if (g == "collections.defaultdict") {
+            PickleVal d;
+            d.kind = PickleVal::Dict;
+            return push(add(std::move(d)));
+        }
+        if (g == "_codecs.encode" || g == "__builtin__.bytearray" || g == "builtins.bytearray") {
+            PickleVal b;
+            b.kind = PickleVal::Bytes;
+            if (!a.empty() && (pool_[a[0]].kind == PickleVal::Str || pool_[a[0]].kind == PickleVal::Bytes)) {
+                b.s = pool_[a[0]].s;
+            }
+            return push(add(std::move(b)));
+        }
+        if (g == "__builtin__.list" || g == "builtins.list") {
+            PickleVal lst; lst.kind = PickleVal::List;
+            if (a.size() == 1 && (pool_[a[0]].kind == PickleVal::List || pool_[a[0]].kind == PickleVal::Tuple)) lst.items = pool_[a[0]].items;
+            return push(add(std::move(lst)));
+        }
+        if (g == "__builtin__.tuple" || g == "builtins.tuple") {
+            PickleVal tup; tup.kind = PickleVal::Tuple;
+            if (a.size() == 1 && (pool_[a[0]].kind == PickleVal::List || pool_[a[0]].kind == PickleVal::Tuple)) tup.items = pool_[a[0]].items;
+            return push(add(std::move(tup)));
+        }
+        if (g == "__builtin__.dict" || g == "builtins.dict") {
+            PickleVal d; d.kind = PickleVal::Dict;
+            return push(add(std::move(d)));
+        }
+        if (g == "__builtin__.slice" || g == "builtins.slice" ||
+            g == "__builtin__.complex" || g == "builtins.complex" ||
+            g == "__builtin__.int" || g == "builtins.int" || g == "__builtin__.long" ||
+            g == "__builtin__.float" || g == "builtins.float" ||
+            g == "__builtin__.bool" || g == "builtins.bool" ||
+            g == "__builtin__.str" || g == "builtins.str" || g == "__builtin__.unicode" ||
+            g == "__builtin__.bytes" || g == "builtins.bytes" ||
+            g == "torch.device") {
+            return push(add(PickleVal{}));
         }
         return fail("Unsupported REDUCE target: " + g);
     }
