@@ -500,11 +500,14 @@ StatusOr<std::unique_ptr<ModelArchive>> load_onnx(const std::string& path) {
     std::unordered_map<std::string, LinearConsumer> matmul_consumer;
     std::unordered_map<std::string, int> non_matmul_uses;
     std::unordered_map<std::string, std::string> transpose_in_to_out;
+    std::unordered_map<std::string, std::string> gather_out_to_in;
 
     for (const auto& n : nodes) {
         const std::string np = node_path(n);
         if (n.op_type == "Transpose" && !n.inputs.empty() && !n.outputs.empty()) {
             transpose_in_to_out[n.inputs[0]] = n.outputs[0];
+        } else if (n.op_type == "Gather" && !n.inputs.empty() && !n.outputs.empty()) {
+            gather_out_to_in[n.outputs[0]] = n.inputs[0];
         }
         for (std::size_t i = 0; i < n.inputs.size(); ++i) {
             const std::string& inp = n.inputs[i];
@@ -778,8 +781,67 @@ StatusOr<std::unique_ptr<ModelArchive>> load_onnx(const std::string& path) {
             consumed.insert(n.inputs[2]);
             if (zt) consumed.insert(n.inputs[3]);
             ++n_nbits;
+        } else if (n.op_type == "MatMulInteger" && n.inputs.size() >= 2) {
+            // ONNX Runtime dynamic INT8/UINT8 quantized MatMul:
+            //   inputs[1] = weight_quantized [K, N] (INT8/UINT8), inputs[3] = optional weight_zero_point
+            //   scale initializer = <base>_scale (replacing trailing "_quantized" on inputs[1])
+            auto bit = resolved.find(n.inputs[1]);
+            if (bit == resolved.end() || bit->second.dims.size() != 2) continue;
+            const ResolvedOnnxInit& bt = bit->second;
+            const uint64_t K = static_cast<uint64_t>(bt.dims[0]);
+            const uint64_t N = static_cast<uint64_t>(bt.dims[1]);
+            if (K == 0 || N == 0) continue;
+            const ResolvedOnnxInit* zt = nullptr;
+            if (n.inputs.size() >= 4 && !n.inputs[3].empty()) {
+                auto zit = resolved.find(n.inputs[3]);
+                if (zit != resolved.end()) zt = &zit->second;
+            }
+            std::string sc_name;
+            const ResolvedOnnxInit* st = nullptr;
+            const std::string& bname = n.inputs[1];
+            if (bname.ends_with("_quantized")) {
+                sc_name = bname.substr(0, bname.size() - std::strlen("_quantized")) + "_scale";
+            } else {
+                sc_name = bname + "_scale";
+            }
+            if (auto sit = resolved.find(sc_name); sit != resolved.end()) {
+                st = &sit->second;
+            }
+            std::vector<uint8_t> f16_buf(static_cast<std::size_t>(N * K) * sizeof(uint16_t));
+            auto* dst16 = reinterpret_cast<uint16_t*>(f16_buf.data());
+            for (uint64_t r = 0; r < K; ++r) {
+                for (uint64_t c = 0; c < N; ++c) {
+                    const float qv = read_onnx_scalar_f32(bt, static_cast<std::size_t>(r * N + c));
+                    const float sc = st ? read_onnx_scalar_f32(*st, (st->numel >= N) ? static_cast<std::size_t>(c) : 0u) : 1.0f;
+                    const float zp = zt ? read_onnx_scalar_f32(*zt, (zt->numel >= N) ? static_cast<std::size_t>(c) : 0u) : 0.0f;
+                    // Transpose [K, N] -> [N, K] for Smoothinfer row-major weight layout
+                    dst16[static_cast<std::size_t>(c * K + r)] = f32_to_f16((qv - zp) * sc);
+                }
+            }
+            std::string out_name = node_path(n);
+            if (!out_name.empty()) {
+                out_name += ".weight";
+            } else if (bname.ends_with("_quantized")) {
+                out_name = bname.substr(0, bname.size() - std::strlen("_quantized"));
+            } else {
+                out_name = bname;
+            }
+            push_owned(out_name, DType::F16, {static_cast<int64_t>(N), static_cast<int64_t>(K)}, std::move(f16_buf));
+            consumed.insert(n.inputs[1]);
+            if (st) consumed.insert(sc_name);
+            if (zt) consumed.insert(n.inputs[3]);
+            ++n_deq;
         } else if (n.op_type == "DequantizeLinear" && n.inputs.size() >= 2) {
-            auto xit = resolved.find(n.inputs[0]);
+            std::string x_init_name = n.inputs[0];
+            bool from_gather = false;
+            auto xit = resolved.find(x_init_name);
+            if (xit == resolved.end()) {
+                if (auto git = gather_out_to_in.find(n.inputs[0]); git != gather_out_to_in.end()) {
+                    x_init_name = git->second;
+                    xit = resolved.find(x_init_name);
+                    from_gather = (xit != resolved.end());
+                }
+            }
             auto sit = resolved.find(n.inputs[1]);
             if (xit == resolved.end() || sit == resolved.end()) continue;
             const ResolvedOnnxInit& xt = xit->second;
@@ -835,10 +897,15 @@ StatusOr<std::unique_ptr<ModelArchive>> load_onnx(const std::string& path) {
                 f32[static_cast<std::size_t>(idx)] = (xval - zp) * sc;
             }
 
-            std::string out_name = n.inputs[0];
+            std::string out_name = x_init_name;
             bool do_transpose = false;
             bool named_from_consumer = false;
-            if (!n.outputs.empty() && !n.outputs[0].empty()) {
+            if (from_gather) {
+                if (out_name.ends_with("_quantized")) {
+                    out_name.resize(out_name.size() - std::strlen("_quantized"));
+                }
+                named_from_consumer = true;
+            } else if (!n.outputs.empty() && !n.outputs[0].empty()) {
                 const std::string& y = n.outputs[0];
                 if (auto mc = matmul_consumer.find(y); mc != matmul_consumer.end() && non_matmul_uses[y] == 0) {
                     do_transpose = (rank == 2 && mc->second.needs_transpose);
@@ -889,7 +956,7 @@ StatusOr<std::unique_ptr<ModelArchive>> load_onnx(const std::string& path) {
                 for (std::size_t i = 0; i < f32.size(); ++i) dst16[i] = f32_to_f16(f32[i]);
                 push_owned(out_name, DType::F16, std::move(out_dims), std::move(f16_buf));
             }
-            consumed.insert(n.inputs[0]);
+            consumed.insert(x_init_name);
             consumed.insert(n.inputs[1]);
             if (zt) consumed.insert(n.inputs[2]);
             ++n_deq;

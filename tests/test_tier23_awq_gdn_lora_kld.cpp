@@ -119,7 +119,8 @@ int main() {
                        "num_hidden_layers":1,"num_attention_heads":2,"num_key_value_heads":2,
                        "quantization_config":{"quant_method":"awq","bits":4,"group_size":16}})";
         }
-        static constexpr uint32_t kAwqOrder[8] = {0, 2, 4, 6, 1, 3, 5, 7};
+        // Real AutoAWQ GEMM packing: channel `sub` is packed into nibble kAwqPackShift[sub]
+        static constexpr uint32_t kAwqOrder[8] = {0, 4, 1, 5, 2, 6, 3, 7};
         std::vector<uint32_t> qweight(32 * 2, 0u);  // [K=32, N/8=2]
         std::vector<uint32_t> qzeros(2 * 2, 0u);    // [K/16=2, N/8=2]
         std::vector<uint16_t> scales(2 * 16);       // [2, 16] F16

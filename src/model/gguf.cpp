@@ -80,6 +80,8 @@ public:
     std::size_t pos() const noexcept { return pos_; }
     std::size_t bytes_left() const noexcept { return size_ - pos_; }
     bool remaining(std::size_t n) const noexcept { return n <= size_ - pos_; }
+    void set_v1(bool v1) noexcept { v1_ = v1; }
+    bool is_v1() const noexcept { return v1_; }
 
     template <typename T>
     bool read(T& out) noexcept {
@@ -89,9 +91,19 @@ public:
         return true;
     }
 
+    bool read_count(uint64_t& out) noexcept {
+        if (v1_) {
+            uint32_t v32 = 0;
+            if (!read(v32)) return false;
+            out = v32;
+            return true;
+        }
+        return read(out);
+    }
+
     bool read_string(std::string& out) {
         uint64_t len = 0;
-        if (!read(len) || !remaining(static_cast<std::size_t>(len))) return false;
+        if (!read_count(len) || !remaining(static_cast<std::size_t>(len))) return false;
         out.assign(reinterpret_cast<const char*>(data_ + pos_), static_cast<std::size_t>(len));
         pos_ += static_cast<std::size_t>(len);
         return true;
@@ -107,6 +119,7 @@ private:
     const uint8_t* data_ = nullptr;
     std::size_t size_ = 0;
     std::size_t pos_ = 0;
+    bool v1_ = false;
 };
 
 bool skip_scalar(Cursor& cur, GgufValType t) {
@@ -124,7 +137,7 @@ bool skip_scalar(Cursor& cur, GgufValType t) {
         case GgufValType::Float64: return cur.skip(8);
         case GgufValType::String: {
             uint64_t len = 0;
-            return cur.read(len) && cur.skip(static_cast<std::size_t>(len));
+            return cur.read_count(len) && cur.skip(static_cast<std::size_t>(len));
         }
         default: return false;
     }
@@ -148,7 +161,7 @@ bool read_meta_value(Cursor& cur, GgufValType t, const std::string& key, MetaVal
         case GgufValType::Array: {
             uint32_t elem_type_raw = 0;
             uint64_t count = 0;
-            if (!cur.read(elem_type_raw) || !cur.read(count)) return false;
+            if (!cur.read(elem_type_raw) || !cur.read_count(count)) return false;
             const auto elem_type = static_cast<GgufValType>(elem_type_raw);
 
             // Capture tokenizer arrays and small architecture schedule/PLE metadata arrays; skip unrelated large arrays.
@@ -715,19 +728,24 @@ Status parse_gguf_buffer(const uint8_t* data, std::size_t size, const std::strin
 
     uint32_t magic = 0;
     uint32_t version = 0;
-    uint64_t n_tensors = 0;
-    uint64_t n_kv = 0;
-    if (!cur.read(magic) || !cur.read(version) || !cur.read(n_tensors) || !cur.read(n_kv)) {
+    if (!cur.read(magic) || !cur.read(version)) {
         return Status::invalid_argument("Truncated GGUF header in " + label);
     }
     if (magic != kGgufMagic) {
         return Status::invalid_argument("Invalid GGUF magic in " + label);
     }
-    if (version < 2 || version > 3) {
+    if (version < 1 || version > 3) {
         return Status::unimplemented("Unsupported GGUF version " + std::to_string(version));
     }
+    cur.set_v1(version == 1);
+    uint64_t n_tensors = 0;
+    uint64_t n_kv = 0;
+    if (!cur.read_count(n_tensors) || !cur.read_count(n_kv)) {
+        return Status::invalid_argument("Truncated GGUF header counts in " + label);
+    }
 
-    if (n_kv > cur.bytes_left() / 12u) {
+    const uint64_t min_kv_bytes = cur.is_v1() ? 8u : 12u;
+    if (n_kv > cur.bytes_left() / min_kv_bytes) {
         return Status::invalid_argument("GGUF n_kv exceeds file size in " + label);
     }
     for (uint64_t i = 0; i < n_kv; ++i) {
@@ -743,7 +761,8 @@ Status parse_gguf_buffer(const uint8_t* data, std::size_t size, const std::strin
         meta.emplace(std::move(key), std::move(val));
     }
 
-    if (n_tensors > cur.bytes_left() / 24u) {
+    const uint64_t min_t_bytes = cur.is_v1() ? 20u : 24u;
+    if (n_tensors > cur.bytes_left() / min_t_bytes) {
         return Status::invalid_argument("GGUF n_tensors exceeds file size in " + label);
     }
     struct RawTensorInfo {
@@ -768,7 +787,7 @@ Status parse_gguf_buffer(const uint8_t* data, std::size_t size, const std::strin
         uint64_t numel = 1;
         for (uint32_t d = 0; d < n_dims; ++d) {
             uint64_t dim = 0;
-            if (!cur.read(dim) || dim > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+            if (!cur.read_count(dim) || dim > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
                 return Status::invalid_argument("Invalid GGUF tensor dimension");
             }
             if (dim > 0 && numel > std::numeric_limits<uint64_t>::max() / dim) {
