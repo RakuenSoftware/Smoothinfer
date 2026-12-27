@@ -8243,6 +8243,9 @@ StatusOr<std::vector<int32_t>> TransformerModel::generate(
     if (!use_penalties && dflash2_ && cvecs_.empty() && active_lora_ == nullptr && max_new_tokens > 1u) {
         return generate_dflash2(prompt_tokens, max_new_tokens, sampler_cfg, on_token);
     }
+    if (!use_penalties && g4_asst_ && cvecs_.empty() && active_lora_ == nullptr && max_new_tokens > 1u) {
+        return generate_gemma4_assistant(prompt_tokens, max_new_tokens, sampler_cfg, on_token);
+    }
     if (!use_penalties && qwen4_mtp_.active && mtp_draft_k_ > 0u && sampler_cfg.temperature <= 0.0f &&
         cvecs_.empty() && active_lora_ == nullptr && max_new_tokens > 1u) {
         return generate_qwen4_mtp(prompt_tokens, max_new_tokens, sampler_cfg, on_token);
@@ -8484,6 +8487,357 @@ Status TransformerModel::load_dflash2_model(const std::string& path) {
     }
     SI_LOG_INFO("DFlash2 ready (free_vram=%.2f GiB)", static_cast<double>(dev.query_free_mem_bytes()) / (1024.0 * 1024.0 * 1024.0));
     return Status::ok();
+}
+
+Status TransformerModel::load_gemma4_assistant_model(const std::string& path, uint32_t draft_k, Device* cpu_fallback) {
+    Device* prefer_dev = plan_.lm_head_device ? plan_.lm_head_device : plan_.embed_device;
+    if (!prefer_dev) return Status::invalid_argument("Model has no active device for Gemma4 assistant");
+    Device* cpu_dev = cpu_fallback;
+    if (!cpu_dev) {
+        if (plan_.embed_device && plan_.embed_device->info().kind == DeviceKind::Cpu) cpu_dev = plan_.embed_device;
+        else if (plan_.lm_head_device && plan_.lm_head_device->info().kind == DeviceKind::Cpu) cpu_dev = plan_.lm_head_device;
+        else {
+            for (const auto& lw : layers_) {
+                if (lw.attn_dev && lw.attn_dev->info().kind == DeviceKind::Cpu) { cpu_dev = lw.attn_dev; break; }
+                if (lw.ffn_dev && lw.ffn_dev->info().kind == DeviceKind::Cpu) { cpu_dev = lw.ffn_dev; break; }
+            }
+        }
+    }
+    if (!cpu_dev) cpu_dev = prefer_dev;
+    auto dr_or = Gemma4AssistantDrafter::load(path, cfg_, *prefer_dev, *cpu_dev);
+    if (!dr_or) return dr_or.status();
+    g4_asst_ = std::move(*dr_or);
+    g4_asst_k_ = std::max<uint32_t>(1u, std::min<uint32_t>(8u, draft_k));
+    return Status::ok();
+}
+
+StatusOr<std::vector<int32_t>> TransformerModel::generate_gemma4_assistant(
+    std::span<const int32_t> prompt_tokens,
+    uint32_t max_new_tokens,
+    const SamplerConfig& sampler_cfg,
+    const std::function<void(int32_t)>& on_token) {
+    if (!g4_asst_) return Status::invalid_argument("Gemma4 assistant drafter not loaded");
+    if (prompt_tokens.empty()) return Status::invalid_argument("generate_gemma4_assistant requires prompt tokens");
+
+    g4_asst_->reset_stats();
+    auto& gstats = g4_asst_->mutable_stats();
+    Sampler sampler(sampler_cfg);
+    std::mt19937 rng(sampler_cfg.seed != 0 ? sampler_cfg.seed : 42u);
+    std::uniform_real_distribution<float> u01(0.0f, 1.0f);
+    std::vector<int32_t> generated;
+    generated.reserve(max_new_tokens);
+
+    const uint32_t H = cfg_.hidden_size;
+    const uint32_t V = cfg_.vocab_size;
+    const bool greedy = (sampler_cfg.temperature <= 0.0f);
+    Device& ldev = *plan_.lm_head_device;
+    auto& lsc = scratch_for(ldev);
+
+    auto run_norm_and_lm = [&](Device* cur_dev, BufferPtr& h_buf, uint32_t rows,
+                               BufferPtr& out_norm_buf, BufferPtr& out_logits_buf) -> Status {
+        const std::size_t h_bytes = static_cast<std::size_t>(rows) * H * sizeof(float);
+        Stream& ls = ldev.default_stream();
+        Buffer* norm_in = h_buf.get();
+        Status r = Status::ok();
+        if (cur_dev != &ldev) {
+            auto all_h_or = ensure_scratch(ldev, lsc.lm_h, h_bytes);
+            if (!all_h_or) return all_h_or.status();
+            if (!(r = transfer_buffer(*cur_dev, *h_buf, 0, ldev, **all_h_or, 0, h_bytes))) return r;
+            norm_in = all_h_or->get();
+        }
+        auto fn_or = ensure_scratch(ldev, lsc.lm_norm, h_bytes);
+        if (!fn_or) return fn_or.status();
+        if (!(r = ldev.op_rmsnorm(ls, *norm_in, *output_norm_.buf, **fn_or,
+                                  {.rows = rows, .cols = H, .eps = cfg_.rms_norm_eps,
+                                   .add_one = cfg_.final_norm_add_one}))) return r;
+        auto lb_or = ensure_scratch(ldev, lsc.logits, static_cast<std::size_t>(rows) * V * sizeof(float));
+        if (!lb_or) return lb_or.status();
+        if (!(r = ldev.op_gemm(ls, **fn_or, *lm_head_.buf, **lb_or,
+                               {.M = rows, .N = V, .K = H, .trans_b = true,
+                                .alpha = lm_head_.tensor_scale * cfg_.output_multiplier,
+                                .b_dtype = lm_head_.dtype}))) return r;
+        out_norm_buf = fn_or.value();
+        out_logits_buf = lb_or.value();
+        return Status::ok();
+    };
+
+    // 1. Chunked prefill (keeps full GPU-streamed dense offload throughput on long prompts)
+    const auto tp0 = std::chrono::steady_clock::now();
+    uint32_t max_chunk = 512u;
+    if (plan_.embed_device) {
+        const uint64_t fv = plan_.embed_device->query_free_mem_bytes();
+        if (dense_prefill_gpu_ != nullptr) {
+            if (fv >= (800ULL * 1024ULL * 1024ULL))      max_chunk = 1024u;
+            else if (fv >= (450ULL * 1024ULL * 1024ULL)) max_chunk = 512u;
+            else if (fv >= (256ULL * 1024ULL * 1024ULL)) max_chunk = 256u;
+            else                                         max_chunk = 128u;
+        } else if (fv >= (1536ULL * 1024ULL * 1024ULL)) {
+            max_chunk = 2048u;
+        }
+    }
+    Device* prefill_dev = nullptr;
+    BufferPtr prefill_h;
+    uint32_t last_chunk_len = 0u;
+    std::size_t off = 0u;
+    while (off < prompt_tokens.size()) {
+        const uint32_t chunk = static_cast<uint32_t>(std::min<std::size_t>(max_chunk, prompt_tokens.size() - off));
+        const bool is_last = (off + chunk >= prompt_tokens.size());
+        const bool do_skip = (!is_last && cfg_.num_kv_shared_layers > 0u);
+        const bool do_prune = (is_last && chunk > 1u && cfg_.num_kv_shared_layers > 0u);
+        auto tr_or = forward_trunk(prompt_tokens.subspan(off, chunk), static_cast<uint32_t>(off), do_prune, do_skip);
+        if (!tr_or) return tr_or.status();
+        prefill_dev = tr_or->first;
+        prefill_h = std::move(tr_or->second);
+        last_chunk_len = do_prune ? 1u : chunk;
+        off += chunk;
+    }
+
+    // Extract last token's pre-norm hidden state, compute post-norm hidden state + first anchor logits.
+    std::vector<float> last_h_norm(H, 0.0f);
+    int32_t anchor = 0;
+    {
+        const std::size_t row_bytes = static_cast<std::size_t>(H) * sizeof(float);
+        const std::size_t last_off = static_cast<std::size_t>(last_chunk_len - 1u) * row_bytes;
+        auto last_in_or = ensure_scratch(ldev, lsc.lm_h, row_bytes);
+        if (!last_in_or) return last_in_or.status();
+        Status st = Status::ok();
+        if (prefill_dev != &ldev) {
+            if (!(st = transfer_buffer(*prefill_dev, *prefill_h, last_off, ldev, **last_in_or, 0, row_bytes))) return st;
+        } else {
+            if (!(st = ldev.copy_buffer(ldev.default_stream(), *prefill_h, last_off, **last_in_or, 0, row_bytes))) return st;
+        }
+        auto fn_or = ensure_scratch(ldev, lsc.lm_norm, row_bytes);
+        if (!fn_or) return fn_or.status();
+        Stream& ls = ldev.default_stream();
+        if (!(st = ldev.op_rmsnorm(ls, **last_in_or, *output_norm_.buf, **fn_or,
+                                   {.rows = 1u, .cols = H, .eps = cfg_.rms_norm_eps,
+                                    .add_one = cfg_.final_norm_add_one}))) return st;
+        if (!(st = ldev.copy_from_device(last_h_norm.data(), **fn_or, 0, row_bytes))) return st;
+
+        auto lb_or = ensure_scratch(ldev, lsc.logits, static_cast<std::size_t>(V) * sizeof(float));
+        if (!lb_or) return lb_or.status();
+        if (!(st = ldev.op_gemm(ls, **fn_or, *lm_head_.buf, **lb_or,
+                                {.M = 1u, .N = V, .K = H, .trans_b = true,
+                                 .alpha = lm_head_.tensor_scale * cfg_.output_multiplier,
+                                 .b_dtype = lm_head_.dtype}))) return st;
+        std::vector<float> first_logits(V);
+        if (!(st = ldev.copy_from_device(first_logits.data(), **lb_or, 0, static_cast<std::size_t>(V) * sizeof(float)))) return st;
+        if (cfg_.final_logit_softcapping > 0.0f) {
+            const float cap = cfg_.final_logit_softcapping;
+            const float inv = 1.0f / cap;
+            for (float& x : first_logits) x = cap * std::tanh(x * inv);
+        }
+        anchor = sampler.sample(first_logits);
+    }
+
+    stats_.prompt_tokens += static_cast<uint64_t>(prompt_tokens.size());
+    stats_.prefill_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count();
+
+    generated.push_back(anchor);
+    ++stats_.generated_tokens;
+    if (on_token) on_token(anchor);
+    if (cfg_.is_eos_token(anchor) || generated.size() >= max_new_tokens) {
+        return generated;
+    }
+
+    const uint32_t s_phys = kv_cache_.phys_layer(g4_asst_->last_sliding_trunk_layer());
+    const uint32_t f_phys = kv_cache_.phys_layer(g4_asst_->last_full_trunk_layer());
+    Device* s_kv_dev = (s_phys < layers_.size()) ? layers_[s_phys].attn_dev : nullptr;
+    Device* f_kv_dev = (f_phys < layers_.size()) ? layers_[f_phys].attn_dev : nullptr;
+
+    auto lookup_scaled_emb = [&](int32_t tok, float* dst) -> Status {
+        Status r = lookup_raw_embedding_host(tok, dst);
+        if (!r) return r;
+        if (cfg_.embedding_scale != 1.0f) {
+            const float sc = cfg_.embedding_scale;
+            for (uint32_t d = 0u; d < H; ++d) dst[d] *= sc;
+        }
+        return Status::ok();
+    };
+
+    auto softmax_temp = [](const float* logits, uint32_t n, float temp, float softcap, std::vector<float>& probs) {
+        probs.resize(n);
+        const float inv_t = (temp > 1e-6f) ? (1.0f / temp) : 1.0f;
+        float mx = -std::numeric_limits<float>::infinity();
+        if (softcap > 0.0f) {
+            const float inv_c = 1.0f / softcap;
+            for (uint32_t i = 0u; i < n; ++i) {
+                const float v = softcap * std::tanh(logits[i] * inv_c) * inv_t;
+                probs[i] = v;
+                if (v > mx) mx = v;
+            }
+        } else {
+            for (uint32_t i = 0u; i < n; ++i) {
+                const float v = logits[i] * inv_t;
+                probs[i] = v;
+                if (v > mx) mx = v;
+            }
+        }
+        double sum = 0.0;
+        for (uint32_t i = 0u; i < n; ++i) {
+            const float e = std::exp(probs[i] - mx);
+            probs[i] = e;
+            sum += e;
+        }
+        const float inv_s = (sum > 0.0) ? static_cast<float>(1.0 / sum) : 0.0f;
+        for (uint32_t i = 0u; i < n; ++i) probs[i] *= inv_s;
+    };
+
+    uint32_t pos = static_cast<uint32_t>(prompt_tokens.size());
+    const auto td0 = std::chrono::steady_clock::now();
+    std::vector<int32_t> verify_tokens;
+    std::vector<std::vector<float>> draft_logits;
+    std::vector<float> p_target, p_draft;
+
+    while (generated.size() < max_new_tokens) {
+        if (gen_cancel_ && gen_cancel_->load(std::memory_order_relaxed)) break;
+        const uint32_t rem_gen = static_cast<uint32_t>(max_new_tokens - generated.size());
+        const uint32_t rem_kv = (pos < kv_cache_.max_seq_len()) ? (kv_cache_.max_seq_len() - pos) : 0u;
+        if (rem_kv == 0u) break;
+
+        const uint32_t K = std::min<uint32_t>(g4_asst_k_, std::min<uint32_t>(rem_gen > 1u ? (rem_gen - 1u) : 0u, rem_kv > 1u ? (rem_kv - 1u) : 0u));
+        if (K == 0u) {
+            int32_t one[1] = {anchor};
+            auto l_or = forward(one, pos);
+            if (!l_or) return l_or.status();
+            anchor = sampler.sample(*l_or);
+            ++pos;
+            generated.push_back(anchor);
+            ++stats_.generated_tokens;
+            if (on_token) on_token(anchor);
+            if (cfg_.is_eos_token(anchor)) break;
+            continue;
+        }
+
+        auto draft_or = g4_asst_->draft_tokens(
+            anchor, last_h_norm.data(), pos - 1u, pos, K, lookup_scaled_emb,
+            kv_cache_, s_kv_dev, f_kv_dev,
+            greedy ? nullptr : &draft_logits,
+            greedy ? std::function<int32_t(const std::vector<float>&)>{}
+                   : std::function<int32_t(const std::vector<float>&)>([&](const std::vector<float>& dl) {
+                         return sampler.sample(dl);
+                     }));
+        if (!draft_or) return draft_or.status();
+        const auto& draft = *draft_or;
+
+        const uint32_t B = K + 1u;
+        verify_tokens.resize(B);
+        verify_tokens[0] = anchor;
+        for (uint32_t i = 0u; i < K; ++i) verify_tokens[i + 1u] = draft[i];
+
+        const auto tv0 = std::chrono::steady_clock::now();
+        auto tr_or = forward_trunk(verify_tokens, pos);
+        if (!tr_or) return tr_or.status();
+        BufferPtr fn_buf;
+        BufferPtr lg_buf;
+        Status st = run_norm_and_lm(tr_or->first, tr_or->second, B, fn_buf, lg_buf);
+        if (!st) return st;
+
+        uint32_t accepted = 0u;
+        int32_t next_anchor = 0;
+
+        if (greedy) {
+            Stream& ls = ldev.default_stream();
+            auto pred_or = ldev.op_argmax_rows(ls, *lg_buf, B, V);
+            std::vector<int32_t> pred;
+            if (pred_or) {
+                pred = std::move(*pred_or);
+            } else {
+                std::vector<float> flat(static_cast<std::size_t>(B) * V);
+                if (!(st = ldev.copy_from_device(flat.data(), *lg_buf, 0, flat.size() * sizeof(float)))) return st;
+                pred.resize(B, 0);
+                for (uint32_t t = 0u; t < B; ++t) {
+                    const float* row = flat.data() + static_cast<std::size_t>(t) * V;
+                    int32_t bi = 0;
+                    float bv = -std::numeric_limits<float>::infinity();
+                    for (uint32_t v = 0u; v < V; ++v) {
+                        if (row[v] > bv) { bv = row[v]; bi = static_cast<int32_t>(v); }
+                    }
+                    pred[t] = bi;
+                }
+            }
+            while (accepted < K && pred[accepted] == draft[accepted]) ++accepted;
+            next_anchor = pred[accepted];
+        } else {
+            std::vector<float> flat(static_cast<std::size_t>(B) * V);
+            if (!(st = ldev.copy_from_device(flat.data(), *lg_buf, 0, flat.size() * sizeof(float)))) return st;
+            bool rejected = false;
+            for (uint32_t i = 0u; i < K; ++i) {
+                const float* row = flat.data() + static_cast<std::size_t>(i) * V;
+                softmax_temp(row, V, sampler_cfg.temperature, cfg_.final_logit_softcapping, p_target);
+                softmax_temp(draft_logits[i].data(), V, sampler_cfg.temperature, 0.0f, p_draft);
+                const int32_t dt = draft[i];
+                const float pt = (dt >= 0 && static_cast<uint32_t>(dt) < V) ? p_target[dt] : 0.0f;
+                const float pd = (dt >= 0 && static_cast<uint32_t>(dt) < V) ? p_draft[dt] : 0.0f;
+                if (pd > 0.0f && u01(rng) <= std::min(1.0f, pt / pd)) {
+                    ++accepted;
+                } else {
+                    double rsum = 0.0;
+                    for (uint32_t v = 0u; v < V; ++v) {
+                        const float diff = std::max(0.0f, p_target[v] - p_draft[v]);
+                        p_target[v] = diff;
+                        rsum += diff;
+                    }
+                    if (rsum > 1e-12) {
+                        double r = static_cast<double>(u01(rng)) * rsum;
+                        int32_t pick = 0;
+                        for (uint32_t v = 0u; v < V; ++v) {
+                            r -= p_target[v];
+                            if (r <= 0.0) { pick = static_cast<int32_t>(v); break; }
+                        }
+                        next_anchor = pick;
+                    } else {
+                        std::vector<float> row_v(row, row + V);
+                        next_anchor = sampler.sample(row_v);
+                    }
+                    rejected = true;
+                    break;
+                }
+            }
+            if (!rejected) {
+                const float* row = flat.data() + static_cast<std::size_t>(K) * V;
+                std::vector<float> row_v(row, row + V);
+                if (cfg_.final_logit_softcapping > 0.0f) {
+                    const float cap = cfg_.final_logit_softcapping;
+                    const float inv = 1.0f / cap;
+                    for (float& x : row_v) x = cap * std::tanh(x * inv);
+                }
+                next_anchor = sampler.sample(row_v);
+            }
+        }
+
+        // Save post-final-norm hidden state for row `accepted` (position pos + accepted) for next draft round!
+        const std::size_t row_bytes = static_cast<std::size_t>(H) * sizeof(float);
+        if (!(st = ldev.copy_from_device(last_h_norm.data(), *fn_buf,
+                                         static_cast<std::size_t>(accepted) * row_bytes, row_bytes))) {
+            return st;
+        }
+        gstats.verify_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tv0).count();
+        ++gstats.steps;
+        gstats.proposed += K;
+        gstats.accepted += accepted;
+
+        pos += 1u + accepted;
+        kv_cache_.truncate(pos);
+
+        bool hit_eos = false;
+        for (uint32_t i = 0u; i < accepted && generated.size() < max_new_tokens; ++i) {
+            generated.push_back(draft[i]);
+            ++stats_.generated_tokens;
+            if (on_token) on_token(draft[i]);
+            if (cfg_.is_eos_token(draft[i])) { hit_eos = true; break; }
+        }
+        if (hit_eos || generated.size() >= max_new_tokens) break;
+
+        anchor = next_anchor;
+        generated.push_back(anchor);
+        ++stats_.generated_tokens;
+        if (on_token) on_token(anchor);
+        if (cfg_.is_eos_token(anchor)) break;
+    }
+
+    stats_.decode_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td0).count();
+    return generated;
 }
 
 StatusOr<std::vector<int32_t>> TransformerModel::generate_dflash2(

@@ -233,16 +233,17 @@ StatusOr<PlacementPlan> PlacementPlanner::plan(const ModelConfig& cfg,
             const double layer_bytes_total = layer_params * bpp;
             const double lm_head_bytes = static_cast<double>(cfg.vocab_size) * h * bpp;
             const double est_dense_bytes = layer_bytes_total + lm_head_bytes;
-            const double fit_headroom = (gpu_avail >= (12ULL * 1024ULL * 1024ULL * 1024ULL))
-                                            ? (768.0 * 1024.0 * 1024.0)
-                                            : (static_cast<double>(gpu_avail) * 0.15);
+            const double extra_res = static_cast<double>(opts.extra_vram_reserve_bytes);
+            const double fit_headroom = ((gpu_avail >= (12ULL * 1024ULL * 1024ULL * 1024ULL))
+                                             ? (768.0 * 1024.0 * 1024.0)
+                                             : (static_cast<double>(gpu_avail) * 0.15)) + extra_res;
             if (is_gpu && cpu && !cfg.is_moe() && gpu_avail > 0u &&
                 est_dense_bytes + fit_headroom > static_cast<double>(gpu_avail)) {
                 // Only when a dense model genuinely overflows VRAM (Regime 2 spill), reserve 1280 MiB on >=12 GiB
                 // GPUs so double-buffered PCIe weight staging (2x118-220 MiB) + M=512 prefill scratch never OOM!
-                const double spill_headroom = (gpu_avail >= (12ULL * 1024ULL * 1024ULL * 1024ULL))
-                                                  ? (1280.0 * 1024.0 * 1024.0)
-                                                  : fit_headroom;
+                const double spill_headroom = ((gpu_avail >= (12ULL * 1024ULL * 1024ULL * 1024ULL))
+                                                   ? (1280.0 * 1024.0 * 1024.0)
+                                                   : (static_cast<double>(gpu_avail) * 0.15)) + extra_res;
                 // Keep lm_head on discrete GPU (850+ GB/s vs ~55 GB/s CPU) when it fits with >= 1 layer,
                 // sizing GPU layers from remaining VRAM so zero GPU VRAM is stranded!
                 const double one_layer_b = layer_bytes_total / std::max<double>(1.0, static_cast<double>(cfg.num_layers));

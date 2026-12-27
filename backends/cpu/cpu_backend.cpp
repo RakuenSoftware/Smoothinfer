@@ -179,6 +179,19 @@ public:
         return Status::ok();
     }
 
+    Status copy_buffer(Stream&, const Buffer& src, std::size_t src_offset,
+                       Buffer& dst, std::size_t dst_offset, std::size_t bytes) override {
+        if (!src.host_ptr() || !dst.host_ptr() ||
+            src_offset + bytes > src.size_bytes() || dst_offset + bytes > dst.size_bytes()) {
+            return Status::invalid_argument("cpu:0 copy_buffer out of range");
+        }
+        if (bytes > 0) {
+            std::memmove(static_cast<uint8_t*>(dst.host_ptr()) + dst_offset,
+                         static_cast<const uint8_t*>(src.host_ptr()) + src_offset, bytes);
+        }
+        return Status::ok();
+    }
+
     Stream& default_stream() noexcept override { return stream_; }
     Status synchronize() override { return Status::ok(); }
 

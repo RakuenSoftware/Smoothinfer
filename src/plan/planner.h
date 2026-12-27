@@ -36,6 +36,8 @@ struct PlacementOptions {
     float apu_cpu_prefill_frac = 0.22f;
     // When true, preserve candidate device order instead of auto-sorting by speed/kind.
     bool preserve_device_order = false;
+    // Optional extra GPU VRAM reserve (e.g. co-resident shared-KV assistant drafter).
+    uint64_t extra_vram_reserve_bytes = 0;
 };
 
 struct TPShard {

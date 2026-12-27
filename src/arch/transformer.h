@@ -24,6 +24,7 @@
 #include "runtime/kv_cache.h"
 #include "runtime/lora.h"
 #include "arch/dflash2.h"
+#include "arch/gemma4_assistant.h"
 #include "runtime/qwen4_ple.h"
 #include "runtime/sampler.h"
 #include "smoothinfer/hal.h"
@@ -211,6 +212,14 @@ public:
     bool has_dflash2() const noexcept { return dflash2_ != nullptr; }
     const DFlash2Stats& dflash2_stats() const noexcept { return dflash2_ ? dflash2_->stats() : empty_dflash2_stats_; }
     void reset_dflash2_stats() noexcept { if (dflash2_) dflash2_->reset_stats(); }
+    // Gemma 4 Unified Assistant shared-KV serial MTP drafter.
+    Status load_gemma4_assistant_model(const std::string& path, uint32_t draft_k = 4u, Device* cpu_fallback = nullptr);
+    bool has_gemma4_assistant() const noexcept { return g4_asst_ != nullptr; }
+    const Gemma4AssistantStats& gemma4_assistant_stats() const noexcept {
+        return g4_asst_ ? g4_asst_->stats() : empty_g4_asst_stats_;
+    }
+    void reset_gemma4_assistant_stats() noexcept { if (g4_asst_) g4_asst_->reset_stats(); }
+    void set_gemma4_assistant_draft_k(uint32_t k) noexcept { g4_asst_k_ = std::max<uint32_t>(1u, std::min<uint32_t>(8u, k)); }
     void set_mtp_draft_k(uint32_t k) noexcept { mtp_draft_k_ = k; }
     uint32_t mtp_draft_k() const noexcept { return mtp_draft_k_; }
     bool has_gpu_expert_cache() const noexcept { return gpu_exp_cache_.active() || !gpu_exp_caches_.empty(); }
@@ -1059,6 +1068,15 @@ private:
     void release_dense_stream_scratch() noexcept;
     Status lookup_raw_embedding_host(int32_t tok, float* dst);
     StatusOr<std::vector<int32_t>> generate_dflash2(
+        std::span<const int32_t> prompt_tokens,
+        uint32_t max_new_tokens,
+        const SamplerConfig& sampler_cfg,
+        const std::function<void(int32_t)>& on_token);
+    // Gemma 4 Unified Assistant drafter state
+    std::unique_ptr<Gemma4AssistantDrafter> g4_asst_;
+    Gemma4AssistantStats empty_g4_asst_stats_{};
+    uint32_t g4_asst_k_ = 4u;
+    StatusOr<std::vector<int32_t>> generate_gemma4_assistant(
         std::span<const int32_t> prompt_tokens,
         uint32_t max_new_tokens,
         const SamplerConfig& sampler_cfg,

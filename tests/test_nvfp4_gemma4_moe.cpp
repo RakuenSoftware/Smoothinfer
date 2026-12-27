@@ -1970,6 +1970,214 @@ bool test_bf16_f16_simd_and_gpu_cublas_and_nonmult8_fa2(si::Device* cpu, si::Dev
     return true;
 }
 
+static bool test_gemma4_unified_assistant_speculative(si::Device* cpu, si::Device* cuda) {
+    namespace fs = std::filesystem;
+    const fs::path base_dir = fs::temp_directory_path() / "si_test_g4_asst_spec";
+    const fs::path trunk_dir = base_dir / "trunk";
+    const fs::path asst_dir  = base_dir / "asst";
+    fs::remove_all(base_dir);
+    fs::create_directories(trunk_dir);
+    fs::create_directories(asst_dir);
+
+    auto f32_to_bf16_u16 = [](float v) -> uint16_t {
+        uint32_t b; std::memcpy(&b, &v, 4);
+        return static_cast<uint16_t>(b >> 16u);
+    };
+    struct StEntry { std::string name; std::vector<int64_t> shape; std::vector<uint16_t> data; };
+    auto write_st = [](const fs::path& file, const std::vector<StEntry>& entries) {
+        std::ostringstream hdr;
+        hdr << "{";
+        std::size_t off = 0;
+        for (std::size_t i = 0; i < entries.size(); ++i) {
+            if (i) hdr << ",";
+            const std::size_t nb = entries[i].data.size() * 2u;
+            hdr << "\"" << entries[i].name << "\":{\"dtype\":\"BF16\",\"shape\":[";
+            for (std::size_t j = 0; j < entries[i].shape.size(); ++j) {
+                if (j) hdr << ",";
+                hdr << entries[i].shape[j];
+            }
+            hdr << "],\"data_offsets\":[" << off << "," << (off + nb) << "]}";
+            off += nb;
+        }
+        hdr << "}";
+        std::string hstr = hdr.str();
+        while ((hstr.size() & 7u) != 0u) hstr.push_back(' ');
+        const uint64_t hlen = hstr.size();
+        std::ofstream f(file, std::ios::binary);
+        f.write(reinterpret_cast<const char*>(&hlen), 8);
+        f.write(hstr.data(), static_cast<std::streamsize>(hstr.size()));
+        for (const auto& e : entries) {
+            f.write(reinterpret_cast<const char*>(e.data.data()), static_cast<std::streamsize>(e.data.size() * 2u));
+        }
+    };
+
+    const uint32_t Ht = 128, FFt = 256, Ha = 64, FFa = 128, nh = 4, nkv_s = 2, nkv_f = 1, hd_s = 32, hd_f = 64, V = 64;
+    std::mt19937 rng(777123u);
+    std::normal_distribution<float> nd(0.0f, 0.08f);
+    auto mk_mat = [&](uint32_t r, uint32_t c) {
+        std::vector<uint16_t> out(static_cast<std::size_t>(r) * c);
+        for (auto& x : out) x = f32_to_bf16_u16(nd(rng));
+        return out;
+    };
+    auto mk_ones = [&](uint32_t n, float val = 1.0f) {
+        return std::vector<uint16_t>(n, f32_to_bf16_u16(val));
+    };
+
+    // 1. Write synthetic 2-layer Gemma 4 Unified trunk (layer 0 = sliding, layer 1 = full)
+    {
+        std::ofstream cf(trunk_dir / "config.json");
+        cf << R"({
+  "model_type": "gemma4_unified",
+  "text_config": {
+    "model_type": "gemma4_unified_text",
+    "hidden_size": 128,
+    "intermediate_size": 256,
+    "num_hidden_layers": 2,
+    "num_attention_heads": 4,
+    "num_key_value_heads": 2,
+    "num_global_key_value_heads": 1,
+    "head_dim": 32,
+    "global_head_dim": 64,
+    "sliding_window": 32,
+    "vocab_size": 64,
+    "rms_norm_eps": 1e-6,
+    "attention_k_eq_v": true,
+    "tie_word_embeddings": true,
+    "eos_token_id": 63,
+    "layer_types": ["sliding_attention", "full_attention"],
+    "rope_parameters": {
+      "sliding_attention": {"rope_theta": 10000.0, "rope_type": "default"},
+      "full_attention": {"rope_theta": 1000000.0, "partial_rotary_factor": 0.25, "rope_type": "proportional"}
+    }
+  }
+})";
+        std::vector<StEntry> t;
+        t.push_back({"model.language_model.embed_tokens.weight", {V, Ht}, mk_mat(V, Ht)});
+        t.push_back({"model.language_model.norm.weight", {Ht}, mk_ones(Ht)});
+        for (uint32_t l = 0; l < 2; ++l) {
+            const bool full = (l == 1);
+            const uint32_t hd = full ? hd_f : hd_s;
+            const uint32_t nkv = full ? nkv_f : nkv_s;
+            const std::string p = "model.language_model.layers." + std::to_string(l) + ".";
+            t.push_back({p + "input_layernorm.weight", {Ht}, mk_ones(Ht)});
+            t.push_back({p + "self_attn.q_proj.weight", {nh * hd, Ht}, mk_mat(nh * hd, Ht)});
+            t.push_back({p + "self_attn.k_proj.weight", {nkv * hd, Ht}, mk_mat(nkv * hd, Ht)});
+            t.push_back({p + "self_attn.q_norm.weight", {hd}, mk_ones(hd)});
+            t.push_back({p + "self_attn.k_norm.weight", {hd}, mk_ones(hd)});
+            t.push_back({p + "self_attn.o_proj.weight", {Ht, nh * hd}, mk_mat(Ht, nh * hd)});
+            t.push_back({p + "post_attention_layernorm.weight", {Ht}, mk_ones(Ht)});
+            t.push_back({p + "pre_feedforward_layernorm.weight", {Ht}, mk_ones(Ht)});
+            t.push_back({p + "mlp.gate_proj.weight", {FFt, Ht}, mk_mat(FFt, Ht)});
+            t.push_back({p + "mlp.up_proj.weight", {FFt, Ht}, mk_mat(FFt, Ht)});
+            t.push_back({p + "mlp.down_proj.weight", {Ht, FFt}, mk_mat(Ht, FFt)});
+            t.push_back({p + "post_feedforward_layernorm.weight", {Ht}, mk_ones(Ht)});
+            t.push_back({p + "layer_scalar", {1}, mk_ones(1, 0.95f)});
+        }
+        write_st(trunk_dir / "model.safetensors", t);
+    }
+
+    // 2. Write synthetic 2-layer Gemma 4 Unified Assistant (1 sliding + 1 full)
+    {
+        std::ofstream cf(asst_dir / "config.json");
+        cf << R"({
+  "architectures": ["Gemma4UnifiedAssistantForCausalLM"],
+  "model_type": "gemma4_unified_assistant",
+  "backbone_hidden_size": 128,
+  "text_config": {
+    "hidden_size": 64,
+    "intermediate_size": 128,
+    "num_hidden_layers": 2,
+    "num_attention_heads": 4,
+    "num_key_value_heads": 2,
+    "num_global_key_value_heads": 1,
+    "head_dim": 32,
+    "global_head_dim": 64,
+    "sliding_window": 32,
+    "vocab_size": 64,
+    "rms_norm_eps": 1e-6,
+    "layer_types": ["sliding_attention", "full_attention"],
+    "rope_parameters": {
+      "sliding_attention": {"rope_theta": 10000.0, "rope_type": "default"},
+      "full_attention": {"rope_theta": 1000000.0, "partial_rotary_factor": 0.25, "rope_type": "proportional"}
+    }
+  }
+})";
+        std::vector<StEntry> a;
+        a.push_back({"pre_projection.weight", {Ha, 2 * Ht}, mk_mat(Ha, 2 * Ht)});
+        a.push_back({"post_projection.weight", {Ht, Ha}, mk_mat(Ht, Ha)});
+        a.push_back({"model.norm.weight", {Ha}, mk_ones(Ha)});
+        a.push_back({"model.embed_tokens.weight", {V, Ha}, mk_mat(V, Ha)});
+        for (uint32_t l = 0; l < 2; ++l) {
+            const bool full = (l == 1);
+            const uint32_t hd = full ? hd_f : hd_s;
+            const std::string p = "model.layers." + std::to_string(l) + ".";
+            a.push_back({p + "input_layernorm.weight", {Ha}, mk_ones(Ha)});
+            a.push_back({p + "self_attn.q_proj.weight", {nh * hd, Ha}, mk_mat(nh * hd, Ha)});
+            a.push_back({p + "self_attn.q_norm.weight", {hd}, mk_ones(hd)});
+            a.push_back({p + "self_attn.o_proj.weight", {Ha, nh * hd}, mk_mat(Ha, nh * hd)});
+            a.push_back({p + "post_attention_layernorm.weight", {Ha}, mk_ones(Ha)});
+            a.push_back({p + "pre_feedforward_layernorm.weight", {Ha}, mk_ones(Ha)});
+            a.push_back({p + "mlp.gate_proj.weight", {FFa, Ha}, mk_mat(FFa, Ha)});
+            a.push_back({p + "mlp.up_proj.weight", {FFa, Ha}, mk_mat(FFa, Ha)});
+            a.push_back({p + "mlp.down_proj.weight", {Ha, FFa}, mk_mat(Ha, FFa)});
+            a.push_back({p + "post_feedforward_layernorm.weight", {Ha}, mk_ones(Ha)});
+            a.push_back({p + "layer_scalar", {1}, mk_ones(1, 0.9f)});
+        }
+        write_st(asst_dir / "model.safetensors", a);
+    }
+
+    if (!si::Gemma4AssistantDrafter::is_gemma4_assistant_checkpoint(asst_dir.string())) {
+        std::cerr << "[FAIL] is_gemma4_assistant_checkpoint returned false\n";
+        return false;
+    }
+
+    auto ar_or = si::load_model_archive(trunk_dir.string());
+    if (!ar_or) { std::cerr << "[FAIL] load synthetic trunk: " << ar_or.status().to_string() << "\n"; return false; }
+
+    auto verify_plan = [&](const char* label, const si::PlacementPlan& plan, si::KVDType kv_dt) -> bool {
+        auto m_raw = si::TransformerModel::load(**ar_or, plan, 64, kv_dt);
+        auto m_spec = si::TransformerModel::load(**ar_or, plan, 64, kv_dt);
+        if (!m_raw || !m_spec) { std::cerr << "[FAIL] load model (" << label << ")\n"; return false; }
+        auto dst = (*m_spec)->load_gemma4_assistant_model(asst_dir.string(), 3u, cpu);
+        if (!dst) { std::cerr << "[FAIL] load assistant (" << label << "): " << dst.to_string() << "\n"; return false; }
+
+        const std::vector<int32_t> prompt = {1, 5, 11, 23, 7};
+        si::SamplerConfig sc{}; sc.temperature = 0.0f;
+        auto g_raw  = (*m_raw)->generate(prompt, 10u, sc);
+        auto g_spec = (*m_spec)->generate(prompt, 10u, sc);
+        if (!g_raw || !g_spec) { std::cerr << "[FAIL] generate (" << label << "): raw=" << (g_raw ? "OK" : g_raw.status().to_string()) << " spec=" << (g_spec ? "OK" : g_spec.status().to_string()) << "\n"; return false; }
+        if (*g_raw != *g_spec) {
+            std::cerr << "[FAIL] Gemma4 assistant greedy mismatch (" << label << ")\n";
+            return false;
+        }
+        if ((*m_spec)->gemma4_assistant_stats().steps == 0u) {
+            std::cerr << "[FAIL] Gemma4 assistant took 0 steps (" << label << ")\n";
+            return false;
+        }
+        std::cout << "  [Gemma4-Assistant " << label << "] exact greedy match (" << g_spec->size()
+                  << " tok, steps=" << (*m_spec)->gemma4_assistant_stats().steps << ")\n";
+        return true;
+    };
+
+    // CPU-only plan
+    si::PlacementPlan p_cpu;
+    p_cpu.embed_device = cpu; p_cpu.lm_head_device = cpu;
+    p_cpu.layers.resize(2); p_cpu.layers[0].layer_index=0; p_cpu.layers[0].attn_device=cpu; p_cpu.layers[0].ffn_device=cpu; p_cpu.layers[1].layer_index=1; p_cpu.layers[1].attn_device=cpu; p_cpu.layers[1].ffn_device=cpu;
+    if (!verify_plan("cpu:0 kv=f16", p_cpu, si::KVDType::F16)) return false;
+
+    // Hybrid CUDA+CPU plan (layer 0 on cuda:0, layer 1 on cpu:0, lm_head on cuda:0 -> tests cross-device shared KV!)
+    if (cuda) {
+        si::PlacementPlan p_hyb;
+        p_hyb.embed_device = cuda; p_hyb.lm_head_device = cuda;
+        p_hyb.layers.resize(2); p_hyb.layers[0].layer_index=0; p_hyb.layers[0].attn_device=cuda; p_hyb.layers[0].ffn_device=cuda; p_hyb.layers[1].layer_index=1; p_hyb.layers[1].attn_device=cpu; p_hyb.layers[1].ffn_device=cpu;
+        if (!verify_plan("hybrid(cuda+cpu) kv=nvfp4", p_hyb, si::KVDType::NVFP4)) return false;
+    }
+
+    fs::remove_all(base_dir);
+    std::cout << "  [OK] Gemma 4 Unified Assistant shared-KV speculative parity (CPU + hybrid CUDA/CPU)\n";
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -2003,6 +2211,7 @@ int main() {
     if (!test_gemma4_31b_dense_offload_streaming(cpu, cuda)) return 1;
     if (!test_gemma4_31b_cpu_overflow_gpu_stream(cpu, hip)) return 1;
     if (!test_bf16_f16_simd_and_gpu_cublas_and_nonmult8_fa2(cpu, cuda)) return 1;
+    if (!test_gemma4_unified_assistant_speculative(cpu, cuda)) return 1;
 
     // Multi-token 2x4 / 2x5 CPU BF16 & F16 GEMM parity across M=1,2,3,4,5,7,10 (beta=0 & beta=0.5, odd N=65)
     {
