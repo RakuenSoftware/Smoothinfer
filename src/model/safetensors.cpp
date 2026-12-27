@@ -2591,7 +2591,7 @@ void parse_hf_tokenizer_json(const JsonValue& root, TokenizerSpec& tok) {
             for (const auto& [_, idv] : vocab->as_object()) {
                 max_id = std::max(max_id, idv.as_int());
             }
-            if (max_id >= 0) {
+            if (max_id >= 0 && max_id < 4000000) {
                 tok.vocab.assign(static_cast<std::size_t>(max_id + 1), "");
                 for (const auto& [piece, idv] : vocab->as_object()) {
                     const int64_t id = idv.as_int();
@@ -2625,7 +2625,7 @@ void parse_hf_tokenizer_json(const JsonValue& root, TokenizerSpec& tok) {
             const auto* content = item.find("content");
             if (idv && content && idv->is_number() && content->is_string()) {
                 const int64_t raw_id = idv->as_int();
-                if (raw_id < 0) continue;
+                if (raw_id < 0 || raw_id >= 4000000) continue;
                 const std::size_t id = static_cast<std::size_t>(raw_id);
                 if (id >= tok.vocab.size()) tok.vocab.resize(id + 1);
                 tok.vocab[id] = content->as_string();

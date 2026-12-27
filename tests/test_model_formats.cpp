@@ -6812,6 +6812,19 @@ int main() {
             const fs::path p_rad = tmp / "p12_wrap.rad";
             write_bytes(p_rad, bad_rad.data(), bad_rad.size());
             SI_CHECK(!si::load_model_archive(p_rad.string()).is_ok());
+
+            // GGUF n_tensors = 0xFF00000000000015ULL (must return error, never throw std::length_error)
+            std::vector<uint8_t> bad_gguf(32, 0);
+            std::memcpy(bad_gguf.data(), "GGUF", 4);
+            uint32_t gver = 3u;
+            uint64_t bad_nt = 0xFF00000000000015ULL;
+            uint64_t zero_kv = 0u;
+            std::memcpy(bad_gguf.data() + 4, &gver, 4);
+            std::memcpy(bad_gguf.data() + 8, &bad_nt, 8);
+            std::memcpy(bad_gguf.data() + 16, &zero_kv, 8);
+            const fs::path p_gguf = tmp / "p13_bad_ntensors.gguf";
+            write_bytes(p_gguf, bad_gguf.data(), bad_gguf.size());
+            SI_CHECK(!si::load_model_archive(p_gguf.string()).is_ok());
         }
 
         std::cout << "  [OK] Pass-12 audit (ONNX DQL output/QDQ+MatMul transpose + planner bytes, PyTorch p2 safe containers, HF Metaspace BPE + Ġ guard, 64-bit overflow hardening) verified\n";
