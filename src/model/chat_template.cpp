@@ -120,9 +120,35 @@ ChatRenderResult render_preset(const std::string& arch,
     }
 
     if (arch == "museglimmer") {
-        ss << "<|begin_of_text|>";
+        std::string sys_instr;
         for (const auto& m : messages) {
-            ss << "<|start|>" << m.role << "<|message|>" << m.content << "<|eot|>";
+            if (m.role == "system" || m.role == "developer") {
+                if (!sys_instr.empty()) sys_instr += "\n\n";
+                sys_instr += m.content;
+            }
+        }
+        std::string sys_lower = sys_instr;
+        std::transform(sys_lower.begin(), sys_lower.end(), sys_lower.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        ss << "<|begin_of_text|><|start|>system<|message|>";
+        if (!sys_instr.empty()) {
+            ss << sys_instr << "\n\n";
+        }
+        if (sys_lower.find("reasoning strength:") == std::string::npos) {
+            ss << "Reasoning strength: 512.\n\n";
+        }
+        ss << "Use the appropriate recipient for each message:\n\n"
+           << "- \"self\": private reasoning and tool planning.\n"
+           << "- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n"
+           << "- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n"
+           << "# Valid recipients: \"self\", \"commentary\", \"user\".<|eot|>";
+        for (const auto& m : messages) {
+            if (m.role == "system" || m.role == "developer") continue;
+            if (m.role == "assistant") {
+                ss << "<|start|>assistant to=user<|message|>" << m.content << "<|eot|>";
+            } else {
+                ss << "<|start|>" << m.role << "<|message|>" << m.content << "<|eot|>";
+            }
         }
         if (add_generation_prompt) {
             ss << "<|start|>assistant";
@@ -249,6 +275,7 @@ using JMap = std::unordered_map<std::string, JVal>;
 
 struct JVal {
     std::variant<std::monostate, bool, int64_t, std::string, std::shared_ptr<JList>, std::shared_ptr<JMap>> v;
+    bool undefined = false;
 
     JVal() : v(std::monostate{}) {}
     JVal(bool b) : v(b) {}
@@ -256,6 +283,12 @@ struct JVal {
     JVal(std::string s) : v(std::move(s)) {}
     JVal(std::shared_ptr<JList> l) : v(std::move(l)) {}
     JVal(std::shared_ptr<JMap> m) : v(std::move(m)) {}
+
+    static JVal make_undefined() {
+        JVal x;
+        x.undefined = true;
+        return x;
+    }
 
     bool truthy() const noexcept {
         if (std::holds_alternative<std::monostate>(v)) return false;
@@ -437,6 +470,48 @@ private:
                 lhs = JVal(lhs.equals(parse_concat()));
             } else if (match_op("!=")) {
                 lhs = JVal(!lhs.equals(parse_concat()));
+            } else if (match_op("<=")) {
+                JVal rhs = parse_concat();
+                auto* a = std::get_if<int64_t>(&lhs.v);
+                auto* b = std::get_if<int64_t>(&rhs.v);
+                lhs = JVal(a && b ? (*a <= *b) : (lhs.to_string() <= rhs.to_string()));
+            } else if (match_op(">=")) {
+                JVal rhs = parse_concat();
+                auto* a = std::get_if<int64_t>(&lhs.v);
+                auto* b = std::get_if<int64_t>(&rhs.v);
+                lhs = JVal(a && b ? (*a >= *b) : (lhs.to_string() >= rhs.to_string()));
+            } else if (match_op("<")) {
+                JVal rhs = parse_concat();
+                auto* a = std::get_if<int64_t>(&lhs.v);
+                auto* b = std::get_if<int64_t>(&rhs.v);
+                lhs = JVal(a && b ? (*a < *b) : (lhs.to_string() < rhs.to_string()));
+            } else if (match_op(">")) {
+                JVal rhs = parse_concat();
+                auto* a = std::get_if<int64_t>(&lhs.v);
+                auto* b = std::get_if<int64_t>(&rhs.v);
+                lhs = JVal(a && b ? (*a > *b) : (lhs.to_string() > rhs.to_string()));
+            } else if (match_kw("is")) {
+                const bool neg = match_kw("not");
+                const std::string test = read_ident();
+                bool ok = false;
+                if (test == "defined") {
+                    ok = !lhs.undefined;
+                } else if (test == "undefined") {
+                    ok = lhs.undefined;
+                } else if (test == "none" || test == "None") {
+                    ok = std::holds_alternative<std::monostate>(lhs.v);
+                } else if (test == "string") {
+                    ok = std::holds_alternative<std::string>(lhs.v);
+                } else if (test == "mapping") {
+                    ok = std::holds_alternative<std::shared_ptr<JMap>>(lhs.v);
+                } else if (test == "iterable") {
+                    ok = std::holds_alternative<std::shared_ptr<JList>>(lhs.v) ||
+                         std::holds_alternative<std::shared_ptr<JMap>>(lhs.v) ||
+                         std::holds_alternative<std::string>(lhs.v);
+                } else if (test == "boolean") {
+                    ok = std::holds_alternative<bool>(lhs.v);
+                }
+                lhs = JVal(neg ? !ok : ok);
             } else if (match_kw("in")) {
                 JVal rhs = parse_concat();
                 bool found = false;
@@ -506,6 +581,16 @@ private:
                 std::transform(t.begin(), t.end(), t.begin(),
                                [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
                 val = JVal(std::move(t));
+            } else if (fname == "length") {
+                int64_t len = 0;
+                if (auto* l = std::get_if<std::shared_ptr<JList>>(&val.v); l && *l) {
+                    len = static_cast<int64_t>((*l)->size());
+                } else if (auto* m = std::get_if<std::shared_ptr<JMap>>(&val.v); m && *m) {
+                    len = static_cast<int64_t>((*m)->size());
+                } else if (auto* sv = std::get_if<std::string>(&val.v)) {
+                    len = static_cast<int64_t>(sv->size());
+                }
+                val = JVal(len);
             }
         }
         return val;
@@ -551,18 +636,64 @@ private:
                 }
                 if (auto* m = std::get_if<std::shared_ptr<JMap>>(&cur.v); m && *m) {
                     auto it = (*m)->find(attr);
-                    cur = (it != (*m)->end()) ? it->second : JVal{};
+                    cur = (it != (*m)->end()) ? it->second : JVal::make_undefined();
                 } else {
-                    cur = JVal{};
+                    cur = JVal::make_undefined();
                 }
             } else if (p_ < s_.size() && s_[p_] == '[') {
                 ++p_;
-                JVal idx = parse_or();
                 skip_ws();
+                bool is_slice = false;
+                bool has_start = false;
+                JVal idx;
+                if (p_ < s_.size() && s_[p_] == ':') {
+                    is_slice = true;
+                } else {
+                    idx = parse_or();
+                    has_start = true;
+                    skip_ws();
+                    if (p_ < s_.size() && s_[p_] == ':') is_slice = true;
+                }
+                if (is_slice) {
+                    if (p_ < s_.size() && s_[p_] == ':') ++p_;
+                    skip_ws();
+                    bool has_end = false;
+                    JVal end_idx;
+                    if (p_ < s_.size() && s_[p_] != ']') {
+                        end_idx = parse_or();
+                        has_end = true;
+                    }
+                    skip_ws();
+                    if (p_ < s_.size() && s_[p_] == ']') ++p_;
+                    if (auto* l = std::get_if<std::shared_ptr<JList>>(&cur.v); l && *l) {
+                        const int64_t n = static_cast<int64_t>((*l)->size());
+                        int64_t st = has_start && std::holds_alternative<int64_t>(idx.v) ? std::get<int64_t>(idx.v) : 0;
+                        int64_t en = has_end && std::holds_alternative<int64_t>(end_idx.v) ? std::get<int64_t>(end_idx.v) : n;
+                        if (st < 0) st += n;
+                        if (en < 0) en += n;
+                        st = std::clamp<int64_t>(st, 0, n);
+                        en = std::clamp<int64_t>(en, st, n);
+                        auto sub = std::make_shared<JList>();
+                        for (int64_t k = st; k < en; ++k) sub->push_back((**l)[static_cast<std::size_t>(k)]);
+                        cur = JVal(std::move(sub));
+                    } else if (auto* sv = std::get_if<std::string>(&cur.v)) {
+                        const int64_t n = static_cast<int64_t>(sv->size());
+                        int64_t st = has_start && std::holds_alternative<int64_t>(idx.v) ? std::get<int64_t>(idx.v) : 0;
+                        int64_t en = has_end && std::holds_alternative<int64_t>(end_idx.v) ? std::get<int64_t>(end_idx.v) : n;
+                        if (st < 0) st += n;
+                        if (en < 0) en += n;
+                        st = std::clamp<int64_t>(st, 0, n);
+                        en = std::clamp<int64_t>(en, st, n);
+                        cur = JVal(sv->substr(static_cast<std::size_t>(st), static_cast<std::size_t>(en - st)));
+                    } else {
+                        cur = JVal::make_undefined();
+                    }
+                    continue;
+                }
                 if (p_ < s_.size() && s_[p_] == ']') ++p_;
                 if (auto* m = std::get_if<std::shared_ptr<JMap>>(&cur.v); m && *m) {
                     auto it = (*m)->find(idx.to_string());
-                    cur = (it != (*m)->end()) ? it->second : JVal{};
+                    cur = (it != (*m)->end()) ? it->second : JVal::make_undefined();
                 } else if (auto* l = std::get_if<std::shared_ptr<JList>>(&cur.v); l && *l) {
                     if (auto* iv = std::get_if<int64_t>(&idx.v)) {
                         int64_t i = *iv;
@@ -570,13 +701,13 @@ private:
                         if (i >= 0 && static_cast<std::size_t>(i) < (*l)->size()) {
                             cur = (**l)[static_cast<std::size_t>(i)];
                         } else {
-                            cur = JVal{};
+                            cur = JVal::make_undefined();
                         }
                     } else {
-                        cur = JVal{};
+                        cur = JVal::make_undefined();
                     }
                 } else {
-                    cur = JVal{};
+                    cur = JVal::make_undefined();
                 }
             } else {
                 break;
@@ -672,7 +803,7 @@ private:
         if (id == "false" || id == "False") return JVal(false);
         if (id == "none" || id == "None") return JVal{};
         auto it = env_.find(id);
-        return (it != env_.end()) ? it->second : JVal{};
+        return (it != env_.end()) ? it->second : JVal::make_undefined();
     }
 
     std::string_view s_;

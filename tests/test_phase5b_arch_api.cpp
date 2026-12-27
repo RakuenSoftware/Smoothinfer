@@ -449,7 +449,39 @@ int test_chat_templates() {
     auto r3 = si::ChatTemplateRenderer::render("", "mistral", msgs, true, "<s>");
     SI_CHECK(r3.prompt == "<s>[INST] You are concise.\n\n  Hi there!   [/INST]");
 
-    std::cout << "  [ChatTemplateRenderer] Llama-3 Jinja, Gemma3, Gemma4, and Mistral templates verified\n";
+    // Llama 3.1 Jinja template regression: `not tools is defined`, `tools = none`,
+    // `tools_in_user_message and not tools is none`, `messages[1:]`, and `messages | length`.
+    // Must NOT inject tool-calling instructions when no tools are defined!
+    const std::string llama31_tmpl =
+        "{{- bos_token }}"
+        "{%- if not tools_in_user_message is defined %}{%- set tools_in_user_message = true %}{%- endif %}"
+        "{%- if not tools is defined %}{%- set tools = none %}{%- endif %}"
+        "{%- if messages[0]['role'] == 'system' %}{%- set system_message = messages[0]['content']|trim %}{%- set messages = messages[1:] %}{%- else %}{%- set system_message = \"\" %}{%- endif %}"
+        "{{- \"<|start_header_id|>system<|end_header_id|>\\n\\n\" }}"
+        "{%- if builtin_tools is defined or tools is not none %}{{- \"Environment: ipython\\n\" }}{%- endif %}"
+        "{{- system_message }}{{- \"<|eot_id|>\" }}"
+        "{%- if tools_in_user_message and not tools is none %}"
+        "{%- if messages | length != 0 %}{{- \"Given the following functions\" }}{%- endif %}"
+        "{%- endif %}"
+        "{%- for message in messages %}"
+        "{{- '<|start_header_id|>' + message['role'] + '<|end_header_id|>\\n\\n' + message['content'] | trim + '<|eot_id|>' }}"
+        "{%- endfor %}"
+        "{%- if add_generation_prompt %}{{- '<|start_header_id|>assistant<|end_header_id|>\\n\\n' }}{%- endif %}";
+    auto r_l31 = si::ChatTemplateRenderer::render(llama31_tmpl, "llama", msgs, true, "<|begin_of_text|>", "<|eot_id|>");
+    SI_CHECK(r_l31.prompt.find("Given the following functions") == std::string::npos);
+    SI_CHECK(r_l31.prompt.find("Environment: ipython") == std::string::npos);
+    SI_CHECK(r_l31.prompt == expected_l3);
+
+    // Muse Glimmer 1.5 preset: system recipients + reasoning strength + user turn + assistant header
+    auto r_muse = si::ChatTemplateRenderer::render("", "museglimmer", msgs, true);
+    SI_CHECK(r_muse.prompt.find("<|begin_of_text|><|start|>system<|message|>") == 0);
+    SI_CHECK(r_muse.prompt.find("Reasoning strength: 512.") != std::string::npos);
+    SI_CHECK(r_muse.prompt.find("# Valid recipients: \"self\", \"commentary\", \"user\".") != std::string::npos);
+    SI_CHECK(r_muse.prompt.find("<|start|>user<|message|>  Hi there!  <|eot|>") != std::string::npos);
+    SI_CHECK(r_muse.prompt.ends_with("<|start|>assistant"));
+    SI_CHECK(!r_muse.stop_sequences.empty() && r_muse.stop_sequences[0] == "<|eot|>");
+
+    std::cout << "  [ChatTemplateRenderer] Llama-3/3.1 Jinja, MuseGlimmer, Gemma3, Gemma4, and Mistral templates verified\n";
     return 0;
 }
 
@@ -595,11 +627,39 @@ int test_api_tools_thinking_json(const si::DeviceRegistry& reg, si::Device* cpu)
     });
     SI_CHECK(ink_think_model != nullptr);
 
+    const fs::path dir_muse_think = fs::temp_directory_path() / "si_test_api_muse_think_chain";
+    auto muse_think_model = build_deterministic_chain_model(cpu, dir_muse_think, {
+        " to",
+        "=self<|mes",
+        "sage|>muse step 408<|eo",
+        "m|><|start|>assistant to=us",
+        "er<|message|>408",
+    });
+    SI_CHECK(muse_think_model != nullptr);
+
+    const fs::path dir_muse_direct = fs::temp_directory_path() / "si_test_api_muse_direct_chain";
+    auto muse_direct_model = build_deterministic_chain_model(cpu, dir_muse_direct, {
+        " to=user",
+        "<|message|>Direct 408",
+    });
+    SI_CHECK(muse_direct_model != nullptr);
+
+    const fs::path dir_harm_think = fs::temp_directory_path() / "si_test_api_harm_think_chain";
+    auto harm_think_model = build_deterministic_chain_model(cpu, dir_harm_think, {
+        "<|chan",
+        "nel|>analysis<|message|>harm step<|e",
+        "nd|><|start|>assistant<|channel|>final<|message|>harm 408",
+    });
+    SI_CHECK(harm_think_model != nullptr);
+
     si::FleetScheduler sched;
     SI_CHECK(static_cast<bool>(sched.add_model("tool-model", "chat", std::move(tool_model))));
     SI_CHECK(static_cast<bool>(sched.add_model("json-model", "chat", std::move(json_model))));
     SI_CHECK(static_cast<bool>(sched.add_model("g4-think-model", "chat", std::move(g4_think_model))));
     SI_CHECK(static_cast<bool>(sched.add_model("ink-think-model", "chat", std::move(ink_think_model))));
+    SI_CHECK(static_cast<bool>(sched.add_model("muse-think-model", "chat", std::move(muse_think_model))));
+    SI_CHECK(static_cast<bool>(sched.add_model("muse-direct-model", "chat", std::move(muse_direct_model))));
+    SI_CHECK(static_cast<bool>(sched.add_model("harm-think-model", "chat", std::move(harm_think_model))));
     si::ApiRouter router(reg, sched);
 
     // 1. OpenAI batch JSON with tools + thinking
@@ -731,6 +791,63 @@ int test_api_tools_thinking_json(const si::DeviceRegistry& reg, si::Device* cpu)
         SI_CHECK(msg->find("content")->as_string() == "final 408");
     }
 
+    // 4c. Muse Glimmer 1.5 (to=self<|message|>...<|eom|> + to=user<|message|>) & Harmony (batch + SSE)
+    {
+        si::HttpRequest req;
+        req.method = "POST";
+        req.path = "/v1/chat/completions";
+        req.body = R"({"model":"muse-think-model","max_tokens":16,"messages":[{"role":"user","content":"17*24"}]})";
+        CapturedResponse res;
+        router.handle(req, res);
+        SI_CHECK(res.status == 200);
+        auto j = si::parse_json(res.body);
+        SI_CHECK(static_cast<bool>(j));
+        const auto* msg = j->find("choices")->as_array()[0].find("message");
+        SI_CHECK(msg->find("reasoning_content")->as_string() == "muse step 408");
+        SI_CHECK(msg->find("content")->as_string() == "408");
+    }
+    {
+        si::HttpRequest req;
+        req.method = "POST";
+        req.path = "/v1/chat/completions";
+        req.body = R"({"model":"muse-think-model","max_tokens":16,"stream":true,"messages":[{"role":"user","content":"17*24"}]})";
+        CapturedResponse res;
+        router.handle(req, res);
+        SI_CHECK(res.status == 200 && res.is_sse);
+        SI_CHECK(res.body.find(R"("reasoning_content":"muse step 408")") != std::string::npos);
+        SI_CHECK(res.body.find(R"("content":"408")") != std::string::npos);
+        SI_CHECK(res.body.find("to=user") == std::string::npos);
+        SI_CHECK(res.body.find("to=self") == std::string::npos);
+    }
+    {
+        si::HttpRequest req;
+        req.method = "POST";
+        req.path = "/v1/chat/completions";
+        req.body = R"({"model":"muse-direct-model","max_tokens":16,"messages":[{"role":"user","content":"17*24"}]})";
+        CapturedResponse res;
+        router.handle(req, res);
+        SI_CHECK(res.status == 200);
+        auto j = si::parse_json(res.body);
+        SI_CHECK(static_cast<bool>(j));
+        const auto* msg = j->find("choices")->as_array()[0].find("message");
+        SI_CHECK(msg->find("content")->as_string() == "Direct 408");
+        SI_CHECK(msg->find("reasoning_content") == nullptr);
+    }
+    {
+        si::HttpRequest req;
+        req.method = "POST";
+        req.path = "/v1/chat/completions";
+        req.body = R"({"model":"harm-think-model","max_tokens":16,"messages":[{"role":"user","content":"17*24"}]})";
+        CapturedResponse res;
+        router.handle(req, res);
+        SI_CHECK(res.status == 200);
+        auto j = si::parse_json(res.body);
+        SI_CHECK(static_cast<bool>(j));
+        const auto* msg = j->find("choices")->as_array()[0].find("message");
+        SI_CHECK(msg->find("reasoning_content")->as_string() == "harm step");
+        SI_CHECK(msg->find("content")->as_string() == "harm 408");
+    }
+
     // 5. OpenAI response_format json_object fence stripping
     {
         si::HttpRequest req;
@@ -757,6 +874,11 @@ int test_api_tools_thinking_json(const si::DeviceRegistry& reg, si::Device* cpu)
     sched.shutdown();
     fs::remove_all(dir_tool);
     fs::remove_all(dir_json);
+    fs::remove_all(dir_g4_think);
+    fs::remove_all(dir_ink_think);
+    fs::remove_all(dir_muse_think);
+    fs::remove_all(dir_muse_direct);
+    fs::remove_all(dir_harm_think);
     std::cout << "  [API] OpenAI & Anthropic tool calling, thinking SSE, and JSON mode verified\n";
     return 0;
 }
