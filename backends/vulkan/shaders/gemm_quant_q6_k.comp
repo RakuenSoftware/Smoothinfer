@@ -7,7 +7,7 @@
 // - Unrolled s0 (w=0..3) and s1 (w=4..7) halves (zero inner-loop branches).
 // - 2 output columns per Wave32 (8 cols/WG) reusing vec4 activation loads.
 // - Zero shared memory, zero workgroup barriers (uses hardware subgroupAdd).
-layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+layout(local_size_x = 32, local_size_x_id = 1, local_size_y = 4, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) readonly buffer BufA { vec4 A4[]; };
 layout(set = 0, binding = 1) readonly buffer BufB { uint B[]; };
@@ -44,7 +44,7 @@ void main() {
     float acc0 = 0.0;
     float acc1 = 0.0;
 
-    for (uint unit = lane; unit < n_units; unit += 32u) {
+    for (uint unit = lane; unit < n_units; unit += gl_WorkGroupSize.x) {
         uint blk   = unit >> 3u;
         uint u     = unit & 7u;
         uint n     = u >> 2u;

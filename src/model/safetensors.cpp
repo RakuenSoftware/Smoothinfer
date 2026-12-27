@@ -2079,6 +2079,7 @@ void parse_hf_config_json(const JsonValue& root, ModelConfig& cfg) {
         else if (m == "deepseek_v2" || m == "deepseek_v3" || m == "kimi_k2") cfg.arch = "deepseek2";
         else if (m == "muse_glimmer" || m == "muse_glimmer_text" || m == "museglimmer") cfg.arch = "museglimmer";
         else if (m == "inkling2" || m == "inkling2_loop" || m == "inkling2_text") cfg.arch = "inkling2";
+        else if (m == "hy_v4_flash" || m == "hy_v4_flash_text") cfg.arch = "hy_v4_flash";
         else if (m == "bailing_moe" || m == "bailing_moe_v3") cfg.arch = "deepseek2";
         else if (m == "cohere2") cfg.arch = "cohere";
         else if (m == "granitemoe" || m == "granitemoehybrid") cfg.arch = "granite";
@@ -2256,7 +2257,8 @@ void parse_hf_config_json(const JsonValue& root, ModelConfig& cfg) {
                                  s.find("gdn") != std::string::npos ||
                                  s.find("deltanet") != std::string::npos ||
                                  s.find("ssm") != std::string::npos);
-            const bool is_full = (s == "full_attention");
+            const bool is_full = (s == "full_attention" || s == "deepseek_sparse_attention" ||
+                                  s == "sparse_attention" || s == "indexed_attention");
             if (is_lin) any_lin = true;
             if (s == "sliding_attention") any_win = true;
             lin_vec.push_back(is_lin ? 1u : 0u);
@@ -2534,6 +2536,163 @@ void parse_hf_config_json(const JsonValue& root, ModelConfig& cfg) {
             cfg.layer_head_dim.resize(cfg.num_layers);
             for (uint32_t l = 0u; l < cfg.num_layers; ++l) {
                 cfg.layer_head_dim[l] = cfg.layer_is_full_attn[l] ? full_hd : loc_hd;
+            }
+        }
+    } else if (cfg.arch == "hy_v4_flash") {
+        cfg.rope_neox = false;
+        cfg.expert_gating_sigmoid = true;
+        if (const auto* us = find_cfg("moe_router_use_sigmoid"); us && us->is_bool()) {
+            cfg.expert_gating_sigmoid = us->as_bool();
+        }
+        cfg.norm_topk_prob = true;
+        cfg.router_bias_on_logits = false;
+        cfg.engram_fp8_round_trip = true;
+        read_u32("hc_mult", cfg.hc_count);
+        read_f32("hc_eps", cfg.hc_eps);
+        read_f32("hc_magnitude", cfg.hc_magnitude);
+        read_u32("n_routed_experts", cfg.num_experts);
+        if (cfg.num_experts == 0u) read_u32("num_local_experts", cfg.num_experts);
+        read_u32("num_experts_per_tok", cfg.num_experts_per_tok);
+        read_u32("moe_intermediate_size", cfg.moe_intermediate_size);
+        read_u32("routed_expert_hidden_size", cfg.moe_latent_size);
+        if (cfg.moe_latent_size == 0u) read_u32("moe_hidden_size", cfg.moe_latent_size);
+        read_f32("routed_scaling_factor", cfg.expert_weights_scale);
+        read_f32("swiglu_limit", cfg.swiglu_limit);
+        read_u32("sliding_window", cfg.sliding_window);
+        uint32_t n_shared = 1u;
+        read_u32("n_shared_experts", n_shared);
+        if (n_shared > 0u && cfg.moe_intermediate_size > 0u) {
+            cfg.shared_expert_intermediate_size = n_shared * cfg.moe_intermediate_size;
+        }
+        uint32_t first_k_dense = 0u;
+        read_u32("first_k_dense_replace", first_k_dense);
+        if (cfg.num_layers > 0u) {
+            if (const auto* mt = find_cfg("mlp_layer_types"); mt && mt->is_array()) {
+                cfg.layer_moe_ffn_len.assign(cfg.num_layers, 0u);
+                for (uint32_t l = 0u; l < cfg.num_layers && l < mt->as_array().size(); ++l) {
+                    const std::string t = mt->as_array()[l].is_string() ? mt->as_array()[l].as_string() : "";
+                    cfg.layer_moe_ffn_len[l] = (t == "sparse") ? cfg.moe_intermediate_size : 0u;
+                }
+            } else if (first_k_dense > 0u && cfg.is_moe()) {
+                cfg.layer_moe_ffn_len.assign(cfg.num_layers, cfg.moe_intermediate_size);
+                for (uint32_t l = 0u; l < std::min(first_k_dense, cfg.num_layers); ++l) {
+                    cfg.layer_moe_ffn_len[l] = 0u;
+                }
+            }
+            if (cfg.layer_is_full_attn.empty()) {
+                if (const auto* sp = find_cfg("swa_pattern"); sp && sp->is_array()) {
+                    cfg.layer_is_full_attn.assign(cfg.num_layers, 1u);
+                    for (uint32_t l = 0u; l < cfg.num_layers && l < sp->as_array().size(); ++l) {
+                        cfg.layer_is_full_attn[l] = (sp->as_array()[l].is_number() && sp->as_array()[l].as_int() != 0) ? 0u : 1u;
+                    }
+                }
+            }
+            const uint32_t sparse_heads = cfg.num_heads;
+            uint32_t swa_heads = sparse_heads;
+            read_u32("swa_num_attention_heads", swa_heads);
+            cfg.layer_num_heads.resize(cfg.num_layers);
+            for (uint32_t l = 0u; l < cfg.num_layers; ++l) {
+                cfg.layer_num_heads[l] = cfg.is_full_attn_layer(l) ? sparse_heads : swa_heads;
+            }
+            cfg.num_heads = std::max(sparse_heads, swa_heads);
+
+            float theta_sparse = cfg.rope_theta;
+            float theta_swa = 10000.0f;
+            if (const auto* rp = find_cfg("rope_parameters"); rp && rp->is_object()) {
+                auto read_rp_theta = [&](const char* key, float& out) {
+                    if (const auto* sub = rp->find(key); sub && sub->is_object()) {
+                        if (const auto* rt = sub->find("rope_theta"); rt && rt->is_number()) {
+                            out = static_cast<float>(rt->as_double());
+                        }
+                    }
+                };
+                read_rp_theta("deepseek_sparse_attention", theta_sparse);
+                read_rp_theta("sparse_attention", theta_sparse);
+                read_rp_theta("indexed_attention", theta_sparse);
+                read_rp_theta("sliding_attention", theta_swa);
+            }
+            cfg.rope_theta = theta_sparse;
+            cfg.layer_rope_theta.resize(cfg.num_layers);
+            for (uint32_t l = 0u; l < cfg.num_layers; ++l) {
+                cfg.layer_rope_theta[l] = cfg.is_full_attn_layer(l) ? theta_sparse : theta_swa;
+            }
+        }
+        bool use_dsa = false;
+        bool use_comp_idx = false;
+        if (const auto* v = find_cfg("use_dsa"); v && v->is_bool()) use_dsa = v->as_bool();
+        if (const auto* v = find_cfg("use_compressed_indexer"); v && v->is_bool()) use_comp_idx = v->as_bool();
+        if (use_dsa && use_comp_idx) {
+            read_u32("index_n_heads", cfg.indexer_head_count);
+            if (cfg.indexer_head_count == 0u) read_u32("compressed_indexer_num_attention_heads", cfg.indexer_head_count);
+            read_u32("index_head_dim", cfg.indexer_head_dim);
+            if (cfg.indexer_head_dim == 0u) read_u32("compressed_indexer_head_dim", cfg.indexer_head_dim);
+            read_u32("index_topk", cfg.indexer_top_k);
+            if (cfg.indexer_top_k == 0u) read_u32("compressed_indexer_candidate_topk", cfg.indexer_top_k);
+            read_u32("compressed_indexer_compress_ratio", cfg.indexer_compress_ratio);
+            if (cfg.indexer_compress_ratio == 0u) read_u32("index_kpool", cfg.indexer_compress_ratio);
+            if (cfg.indexer_compress_ratio == 0u) cfg.indexer_compress_ratio = 4u;
+            cfg.indexer_kpool_select_tail = true;
+            cfg.layer_is_indexer_full.resize(cfg.num_layers, 0u);
+            for (uint32_t l = 0u; l < cfg.num_layers; ++l) {
+                cfg.layer_is_indexer_full[l] = cfg.is_full_attn_layer(l) ? 1u : 0u;
+            }
+        }
+        bool engram_enable = true;
+        if (const auto* v = find_cfg("engram_enable"); v && v->is_bool()) engram_enable = v->as_bool();
+        if (engram_enable) {
+            const JsonValue* elids = find_cfg("engram_layer_ids");
+            if (!elids) elids = find_cfg("ple_layer_ids");
+            if (elids && elids->is_array() && !elids->as_array().empty()) {
+                std::vector<uint32_t> ids_1b;
+                for (const auto& item : elids->as_array()) {
+                    if (item.is_number() && item.as_int() >= 1) {
+                        ids_1b.push_back(static_cast<uint32_t>(item.as_int()));
+                    }
+                }
+                std::sort(ids_1b.begin(), ids_1b.end());
+                cfg.ple_layers.clear();
+                for (uint32_t id1 : ids_1b) {
+                    if (id1 >= 1u && id1 <= cfg.num_layers) cfg.ple_layers.push_back(id1 - 1u);
+                }
+                read_u32("engram_max_ngram_size", cfg.ple_ngram_size);
+                if (cfg.ple_ngram_size == 0u) read_u32("ngram_size", cfg.ple_ngram_size);
+                read_u32("engram_n_head_per_ngram", cfg.ple_heads_per_ngram);
+                if (cfg.ple_heads_per_ngram == 0u) read_u32("heads_per_ngram", cfg.ple_heads_per_ngram);
+                uint32_t emb_per_ngram = 0u;
+                read_u32("engram_n_embed_per_ngram", emb_per_ngram);
+                if (emb_per_ngram == 0u) read_u32("ple_embed_dim_per_ngram", emb_per_ngram);
+                if (emb_per_ngram > 0u && cfg.ple_heads_per_ngram > 0u) {
+                    cfg.ple_embed_dim = emb_per_ngram / cfg.ple_heads_per_ngram;
+                }
+                if (const auto* pid = find_cfg("engram_pad_id"); pid && pid->is_number()) {
+                    cfg.engram_pad_id = static_cast<int32_t>(pid->as_int());
+                } else if (const auto* pid2 = find_cfg("ple_pad_id"); pid2 && pid2->is_number()) {
+                    cfg.engram_pad_id = static_cast<int32_t>(pid2->as_int());
+                } else if (const auto* pid3 = find_cfg("pad_token_id"); pid3 && pid3->is_number()) {
+                    cfg.engram_pad_id = static_cast<int32_t>(pid3->as_int());
+                }
+                read_u32("engram_seed", cfg.engram_seed);
+                if (cfg.engram_seed == 0u) read_u32("seed", cfg.engram_seed);
+                const JsonValue* hvs = find_cfg("engram_layer_head_vocab_sizes");
+                if (!hvs) hvs = find_cfg("ple_layer_head_vocab_sizes");
+                if (hvs && hvs->is_object()) {
+                    cfg.ple_head_vocab_sizes.clear();
+                    cfg.ple_head_offsets.clear();
+                    for (uint32_t id1 : ids_1b) {
+                        const auto* grp_arr = hvs->find(std::to_string(id1));
+                        if (!grp_arr || !grp_arr->is_array()) continue;
+                        int64_t layer_off = 0;
+                        for (const auto& order_arr : grp_arr->as_array()) {
+                            if (!order_arr.is_array()) continue;
+                            for (const auto& pval : order_arr.as_array()) {
+                                const int64_t prime = pval.is_number() ? pval.as_int() : 0;
+                                cfg.ple_head_offsets.push_back(layer_off);
+                                cfg.ple_head_vocab_sizes.push_back(prime);
+                                layer_off += prime;
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -3995,6 +4154,7 @@ StatusOr<std::unique_ptr<ModelArchive>> load_safetensors(const std::string& path
         for (const auto& [tn, wt] : archive->tensors) {
             if (tn.rfind("blk.", 0) == 0 || tn.rfind("model.layers.", 0) == 0 ||
                 tn.rfind("model.language_model.layers.", 0) == 0) {
+                if (tn.find(".engram_layer.multi_head_embedding.") != std::string::npos) continue;
                 layer_b += wt.nbytes;
             }
         }

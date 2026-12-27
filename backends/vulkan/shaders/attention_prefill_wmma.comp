@@ -49,25 +49,8 @@ shared float sAlpha[4u * 16u];         //            256 B
 shared float sInvL[4u * 16u];          //            256 B
 shared uint  sNvfp4Pair[256u];         //          1,024 B  -> Total 23,552 B (2 WGs/CU on RDNA3!)
 
-uint pack_f16_rte(vec2 v) {
-    uint lo = uint(float16BitsToUint16(float16_t(v.x)));
-    uint hi = uint(float16BitsToUint16(float16_t(v.y)));
-    return lo | (hi << 16u);
-}
-
-uint nvfp4_nib_to_f16bits(uint nib) {
-    uint m = nib & 7u;
-    uint h = (m == 0u) ? 0u : ((m == 1u) ? 0x3800u : ((m == 2u) ? 0x3C00u : ((m == 3u) ? 0x3E00u : (0x4000u + ((m - 4u) << 9u)))));
-    return h | ((nib & 8u) << 12u);
-}
-
-float fp8_e4m3_pos_to_f32(uint u) {
-    uint v = u & 0x7Fu;
-    uint e = (v >> 3u) & 0x0Fu;
-    uint m = v & 0x07u;
-    if (e == 0u) return float(m) * (1.0 / 512.0);
-    return uintBitsToFloat(((e + 120u) << 23u) | (m << 20u));
-}
+#define SI_VK_FP16_HELPERS
+#include "quant_common.glsl"
 
 uint load_kv_pair_f16(bool is_v, uint base_w, uint pair_idx) {
     if (pc.kv_dtype == 1u) {

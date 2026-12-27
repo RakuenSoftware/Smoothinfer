@@ -5,6 +5,7 @@
 
 #include "comm/transfer.h"
 #include "hal/registry.h"
+#include "smoothinfer/quant.h"
 
 #define SI_CHECK(cond)                                                              \
     do {                                                                            \
@@ -219,6 +220,53 @@ int main() {
         SI_CHECK(cpu->copy_from_device(oc.data(), *co, 0, oc.size() * 4).is_ok());
         SI_CHECK(vk->copy_from_device(ov.data(), *vo, 0, ov.size() * 4).is_ok());
         SI_CHECK(parity_ok(ov, oc, 1e-4f, "op_attention(GQA,causal,hd=128)"));
+    }
+
+    // 9. Quantized GEMM multi-row / tiled M > 8 parity (Q8_0, Q4_K, Q6_K, NVFP4 at M=5, 13, 24)
+    // Exercises both WMMA (when available) and tiled SPEC_M=8 mrow (when SI_VK_DISABLE_WMMA=1 / Intel UHD 770).
+    {
+        const uint32_t N = 41u, K = 512u; // odd N to exercise has1 tail column
+        auto hb_f32 = make_random(N * K, 31);
+        for (si::DType dt : {si::DType::Q8_0, si::DType::Q4_K, si::DType::Q6_K, si::DType::NVFP4}) {
+            const std::size_t rb = si::dtype_nbytes(dt, K);
+            std::vector<uint8_t> wb(static_cast<std::size_t>(N) * rb);
+            for (uint32_t n = 0; n < N; ++n) {
+                const float* src = hb_f32.data() + n * K;
+                uint8_t* dst = wb.data() + n * rb;
+                if (dt == si::DType::Q8_0)       si::quantize_row_q8_0(src, dst, K);
+                else if (dt == si::DType::Q4_K)  si::quantize_row_q4_k(src, dst, K);
+                else if (dt == si::DType::Q6_K)  si::quantize_row_q6_k(src, dst, K);
+                else                             si::quantize_row_nvfp4(src, dst, K);
+            }
+            auto cb = *cpu->allocate(wb.size());
+            auto vb = *vk->allocate(wb.size());
+            SI_CHECK(cpu->copy_to_device(*cb, 0, wb.data(), wb.size()).is_ok());
+            SI_CHECK(vk->copy_to_device(*vb, 0, wb.data(), wb.size()).is_ok());
+            for (uint32_t M : {5u, 13u, 24u}) {
+                auto ha = make_random(M * K, 40 + M);
+                auto ca = *cpu->allocate(ha.size() * 4), cc = *cpu->allocate(static_cast<std::size_t>(M) * N * 4);
+                auto va = *vk->allocate(ha.size() * 4), vc = *vk->allocate(static_cast<std::size_t>(M) * N * 4);
+                SI_CHECK(cpu->copy_to_device(*ca, 0, ha.data(), ha.size() * 4).is_ok());
+                SI_CHECK(vk->copy_to_device(*va, 0, ha.data(), ha.size() * 4).is_ok());
+                const si::GemmParams gp{.M = M, .N = N, .K = K, .trans_b = true,
+                                        .alpha = 1.0f, .beta = 0.0f, .b_dtype = dt};
+                SI_CHECK(cpu->op_gemm(cs, *ca, *cb, *cc, gp).is_ok());
+                SI_CHECK(vk->op_gemm(vs, *va, *vb, *vc, gp).is_ok());
+                std::vector<float> oc(static_cast<std::size_t>(M) * N), ov(static_cast<std::size_t>(M) * N);
+                SI_CHECK(cpu->copy_from_device(oc.data(), *cc, 0, oc.size() * 4).is_ok());
+                SI_CHECK(vk->copy_from_device(ov.data(), *vc, 0, ov.size() * 4).is_ok());
+                double d2 = 0.0, r2 = 0.0;
+                for (std::size_t i = 0; i < oc.size(); ++i) {
+                    const double diff = static_cast<double>(ov[i]) - static_cast<double>(oc[i]);
+                    d2 += diff * diff;
+                    r2 += static_cast<double>(oc[i]) * static_cast<double>(oc[i]);
+                }
+                const double rel = std::sqrt(d2) / std::max(1e-6, std::sqrt(r2));
+                std::cout << "  [parity OK] op_gemm(" << si::dtype_name(dt) << ",M=" << M << ",N=" << N
+                          << ") rel_l2=" << rel << "\n";
+                SI_CHECK(rel < 1.5e-2);
+            }
+        }
     }
 
     std::cout << "PASS test_vulkan_parity\n";

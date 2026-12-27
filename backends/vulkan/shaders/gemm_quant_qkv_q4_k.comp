@@ -6,7 +6,7 @@
 // - Supports both uniform Q4_K (V_IS_Q6K==0) and mixed Q4_K(Q,K) + Q6_K(V) (V_IS_Q6K==1, Qwen3-8B-Q4_K_M!).
 // - Eliminates 2 dispatches/layer (72/token on 8B!) and keeps all 12 CUs saturated across Q, K, and V.
 // - Because Q_dim and KV_dim are multiples of 8, every Wave32 (2 cols) stays 100% uniform inside Q, K, or V!
-layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+layout(local_size_x = 32, local_size_x_id = 1, local_size_y = 4, local_size_z = 1) in;
 
 layout(constant_id = 0) const uint V_IS_Q6K = 0u;
 
@@ -45,7 +45,7 @@ void main() {
         uint row_v4 = nb * 9u;
         uint base0 = col0 * row_v4;
         uint base1 = base0 + row_v4;
-        for (uint unit = lane; unit < n_units; unit += 32u) {
+        for (uint unit = lane; unit < n_units; unit += gl_WorkGroupSize.x) {
             uint blk = unit >> 3u;
             uint u   = unit & 7u;
             uint sh  = (u & 1u) * 4u;
@@ -79,7 +79,7 @@ void main() {
         uint row_v4 = nb * 9u;
         uint base0 = col0 * row_v4;
         uint base1 = base0 + row_v4;
-        for (uint unit = lane; unit < n_units; unit += 32u) {
+        for (uint unit = lane; unit < n_units; unit += gl_WorkGroupSize.x) {
             uint blk = unit >> 3u;
             uint u   = unit & 7u;
             uint sh  = (u & 1u) * 4u;
@@ -114,7 +114,7 @@ void main() {
             uint row_u32 = nb * 36u;
             uint base0 = col0 * row_u32;
             uint base1 = base0 + row_u32;
-            for (uint unit = lane; unit < n_units; unit += 32u) {
+            for (uint unit = lane; unit < n_units; unit += gl_WorkGroupSize.x) {
                 uint blk = unit >> 3u;
                 uint u   = unit & 7u;
                 uint sh  = (u & 1u) * 4u;
@@ -141,7 +141,7 @@ void main() {
             uint row_bytes = nb * 210u;
             uint base0 = col0 * row_bytes;
             uint base1 = base0 + row_bytes;
-            for (uint unit = lane; unit < n_units; unit += 32u) {
+            for (uint unit = lane; unit < n_units; unit += gl_WorkGroupSize.x) {
                 uint blk   = unit >> 3u;
                 uint u     = unit & 7u;
                 uint n     = u >> 2u;

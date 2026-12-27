@@ -5,7 +5,7 @@
 // Fused Wave32 Single-Pass Q+K+V Decode GEMV for Q8_0 (M==1, Q_dim % 8 == 0, KV_dim % 8 == 0, K % 64 == 0):
 // - Eliminates 2 dispatches/layer (56/token on Qwen3-1.7B!) and saturates all 12 CUs across Q, K, and V.
 // - Every Wave32 (2 cols) stays 100% uniform inside Wq, Wk, or Wv with zero inner-loop branch overhead!
-layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+layout(local_size_x = 32, local_size_x_id = 1, local_size_y = 4, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) readonly buffer BufA  { vec4 A4[]; };
 layout(set = 0, binding = 1) readonly buffer BufWq { uint Wq[]; };
@@ -28,7 +28,7 @@ layout(push_constant) uniform Push {
         uint col0 = (COL_EXPR);                                                                            \
         uint base0 = col0 * row_words;                                                                     \
         uint base1 = base0 + row_words;                                                                    \
-        for (uint p = lane; p < nb_pairs; p += 32u) {                                                      \
+        for (uint p = lane; p < nb_pairs; p += gl_WorkGroupSize.x) {                                                      \
             uint ab4 = p << 4u;                                                                            \
             uint wp0 = base0 + p * 17u;                                                                    \
             uint wp1 = base1 + p * 17u;                                                                    \

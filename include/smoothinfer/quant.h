@@ -152,6 +152,20 @@ bool vec_dot_q8_1_quant_x4_simd(DType b_dt, const BlockQ8_1* a_q8,
                                 const void* row2, const void* row3,
                                 uint32_t k, float out[4]) noexcept;
 
+// Multi-token 4x4 Q8_1 x Q8_0 / Q4_K VNNI+AVX2 micro-kernels (reads 4 weight rows ONCE across up to 4 tokens).
+void vec_dot_q8_0_q8_1_4x4(const BlockQ8_1* const a_rows[4], uint32_t m_cnt,
+                           const void* row0, const void* row1,
+                           const void* row2, const void* row3,
+                           uint32_t k, float out[4][4]) noexcept;
+void vec_dot_q4_k_q8_1_4x4(const BlockQ8_1* const a_rows[4], uint32_t m_cnt,
+                           const void* row0, const void* row1,
+                           const void* row2, const void* row3,
+                           uint32_t k, float out[4][4]) noexcept;
+void vec_dot_q6_k_q8_1_4x4(const BlockQ8_1* const a_rows[4], uint32_t m_cnt,
+                           const void* row0, const void* row1,
+                           const void* row2, const void* row3,
+                           uint32_t k, float out[4][4]) noexcept;
+
 // Runtime-dispatched 4-row SIMD F32 x quant dot products (MXFP8, NVFP4_SPLIT, NVFP4, BF16, F16).
 bool vec_dot_quant_f32_x4(DType b_dt, const float* a,
                           const void* row0, const void* row1,

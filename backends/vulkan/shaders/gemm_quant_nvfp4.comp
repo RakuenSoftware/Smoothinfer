@@ -9,7 +9,7 @@
 // - 64-bit uvec2 B2[] loads (BlockNVFP4 = 40 B = 5 x uvec2, 8-byte aligned!).
 // - sb==0 fetches BOTH d and sp in ONE 64-bit load and broadcasts via subgroupShuffle (8x fewer header loads!).
 // - 1 KB shared sNvfp4Pair[256] exact IEEE-754 f16x2 pair table -> 1 LDS load per pair, FP32 accumulation!
-layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+layout(local_size_x = 32, local_size_x_id = 1, local_size_y = 4, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) readonly buffer BufA { vec4 A4[]; };
 layout(set = 0, binding = 1) readonly buffer BufB { uvec2 B2[]; };
@@ -29,9 +29,10 @@ layout(push_constant) uniform Push {
 void main() {
     uint lane = gl_LocalInvocationID.x;
     uint ly   = gl_LocalInvocationID.y;
-    uint tid  = ly * 32u + lane;
-    sNvfp4Pair[tid]        = make_nvfp4_pair(tid);
-    sNvfp4Pair[tid + 128u] = make_nvfp4_pair(tid + 128u);
+    uint tid  = ly * gl_WorkGroupSize.x + lane;
+    for (uint li = tid; li < 256u; li += gl_WorkGroupSize.x * 4u) {
+        sNvfp4Pair[li] = make_nvfp4_pair(li);
+    }
     barrier();
 
     uint row  = gl_WorkGroupID.y;
@@ -52,7 +53,7 @@ void main() {
     float acc0 = 0.0;
     float acc1 = 0.0;
 
-    for (uint blk = lane >> 2u; blk < nb64; blk += 8u) {
+    for (uint blk = lane >> 2u; blk < nb64; blk += (gl_WorkGroupSize.x >> 2u)) {
         uint b0 = base0 + blk * 5u;
         uint b1 = base1 + blk * 5u;
 

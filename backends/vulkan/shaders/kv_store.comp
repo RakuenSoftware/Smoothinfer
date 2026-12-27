@@ -27,46 +27,7 @@ const uint kSigns[16] = uint[16](
 shared float s_vec[512];
 shared uint  s_fp8[32];
 
-uint f32_to_fp8_e4m3_pos(float x) {
-    if (x <= 0.0) return 0u;
-    if (x >= 448.0) return 0x7Eu;
-    if (x < 0.015625) {
-        float sc = x * 512.0;
-        int fl = int(sc);
-        float fr = sc - float(fl);
-        int q = fl + ((fr > 0.5 || (fr == 0.5 && (fl & 1) != 0)) ? 1 : 0);
-        return uint(clamp(q, 0, 8));
-    }
-    uint bits = floatBitsToUint(x);
-    uint rbits = bits + 0x0007FFFFu + ((bits >> 20u) & 1u);
-    uint exp = ((rbits >> 23u) & 0xFFu) - 120u;
-    uint man = (rbits >> 20u) & 7u;
-    uint code = (exp << 3u) | man;
-    return min(code, 0x7Eu);
-}
-
-float fp8_e4m3_pos_to_f32(uint u) {
-    uint v = u & 0x7Fu;
-    uint e = (v >> 3u) & 0xFu;
-    uint m = v & 7u;
-    if (e == 0u) return float(m) * (1.0 / 512.0);
-    return uintBitsToFloat(((e + 120u) << 23u) | (m << 20u));
-}
-
-uint f32_to_fp4_e2m1(float x) {
-    uint sign = (x < 0.0) ? 8u : 0u;
-    float a = abs(x);
-    uint mag;
-    if      (a <= 0.25) mag = 0u;
-    else if (a <  0.75) mag = 1u;
-    else if (a <= 1.25) mag = 2u;
-    else if (a <  1.75) mag = 3u;
-    else if (a <= 2.50) mag = 4u;
-    else if (a <  3.50) mag = 5u;
-    else if (a <= 5.00) mag = 6u;
-    else                mag = 7u;
-    return sign | mag;
-}
+#include "quant_common.glsl"
 
 bool sign_bit(uint d) { return ((kSigns[(d >> 5u) & 15u] >> (d & 31u)) & 1u) != 0u; }
 bool is_pow2(uint n) { return n >= 2u && (n & (n - 1u)) == 0u; }
@@ -88,19 +49,6 @@ void fwht_shared(uint tid, uint n) {
     barrier();
 }
 
-uint kv_head_words(uint dt, uint hd) {
-    if (dt == 0u) return hd;
-    if (dt == 1u) return hd >> 1u;
-    if (dt == 2u) return 1u + ((hd + 3u) >> 2u);
-    uint lo_w = (((hd + 1u) >> 1u) + 3u) >> 2u;
-    if (dt == 3u) return 1u + lo_w;
-    if (dt == 5u) {
-        uint sc_w = (((hd + 15u) >> 4u) + 3u) >> 2u;
-        return 1u + sc_w + lo_w;
-    }
-    uint hi_w = (((hd + 3u) >> 2u) + 3u) >> 2u;
-    return 1u + lo_w + hi_w;
-}
 
 void write_dst(uint is_v, uint word_idx, uint val) {
     if (is_v == 0u) KDst[word_idx] = val;
@@ -109,34 +57,6 @@ void write_dst(uint is_v, uint word_idx, uint val) {
 
 float read_src(uint is_v, uint elem_idx) {
     return (is_v == 0u) ? KSrc[elem_idx] : VSrc[elem_idx];
-}
-
-uint f32_to_f16_rne(float x) {
-    uint bits = floatBitsToUint(x);
-    uint sign = (bits >> 16u) & 0x8000u;
-    uint exp  = (bits >> 23u) & 0xFFu;
-    uint mant = bits & 0x007FFFFFu;
-    if (exp == 0xFFu) return sign | 0x7C00u | ((mant != 0u) ? 0x0200u : 0u);
-    int e = int(exp) - 112;
-    if (e <= 0) {
-        if (e < -10) return sign;
-        uint m = mant | 0x00800000u;
-        uint sh = uint(14 - e);
-        uint half_bit = 1u << (sh - 1u);
-        uint rem = m & ((1u << sh) - 1u);
-        uint res = m >> sh;
-        if (rem > half_bit || (rem == half_bit && (res & 1u) != 0u)) res += 1u;
-        return sign | res;
-    }
-    if (e >= 31) return sign | 0x7C00u;
-    uint res = (uint(e) << 10u) | (mant >> 13u);
-    uint rem = mant & 0x1FFFu;
-    if (rem > 0x1000u || (rem == 0x1000u && (res & 1u) != 0u)) res += 1u;
-    return sign | res;
-}
-
-uint pack_f16_rne(vec2 v) {
-    return f32_to_f16_rne(v.x) | (f32_to_f16_rne(v.y) << 16u);
 }
 
 void main() {

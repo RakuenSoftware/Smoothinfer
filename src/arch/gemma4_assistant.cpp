@@ -1,4 +1,5 @@
 #include "arch/gemma4_assistant.h"
+#include "arch/arch_utils.h"
 
 #include <algorithm>
 #include <chrono>
@@ -32,59 +33,17 @@ std::filesystem::path resolve_config_path(const std::string& path) {
     return fs::is_directory(p) ? (p / "config.json") : (p.parent_path() / "config.json");
 }
 
-const WeightTensor* find_tensor_any(const ModelArchive& ar, std::initializer_list<std::string> names) {
-    for (const auto& name : names) {
-        if (const WeightTensor* wt = ar.find_tensor(name)) return wt;
-    }
-    return nullptr;
+inline const WeightTensor* find_tensor_any(const ModelArchive& ar, std::initializer_list<std::string> names) {
+    return arch_find_tensor(ar, names);
 }
-
-std::size_t wt_numel(const WeightTensor& wt) noexcept {
-    if (wt.shape.empty()) return 0;
-    std::size_t n = 1;
-    for (int64_t d : wt.shape) n *= static_cast<std::size_t>(std::max<int64_t>(0, d));
-    return n;
+inline Status upload_f32_tensor(Device& dev, const WeightTensor& wt, BufferPtr& out_buf) {
+    std::vector<float> f32;
+    if (Status st = arch_decode_tensor_f32(wt, f32); !st) return st;
+    return arch_upload_f32_vec(dev, f32, out_buf);
 }
-
-Status upload_f32_tensor(Device& dev, const WeightTensor& wt, BufferPtr& out_buf) {
-    const std::size_t n = wt_numel(wt);
-    std::vector<float> f32(n);
-    if (wt.dtype == DType::F32) {
-        std::memcpy(f32.data(), wt.data, n * sizeof(float));
-    } else if (wt.dtype == DType::BF16) {
-        const auto* src = static_cast<const uint16_t*>(wt.data);
-        for (std::size_t i = 0; i < n; ++i) f32[i] = bf16_to_f32(src[i]);
-    } else if (wt.dtype == DType::F16) {
-        const auto* src = static_cast<const uint16_t*>(wt.data);
-        for (std::size_t i = 0; i < n; ++i) f32[i] = f16_to_f32(src[i]);
-    } else {
-        dequantize_row(wt.dtype, wt.data, f32.data(), static_cast<uint32_t>(n));
-    }
-    auto b_or = dev.allocate(n * sizeof(float), MemDomain::DeviceLocal);
-    if (!b_or) return b_or.status();
-    Status st = dev.copy_to_device(**b_or, 0, f32.data(), n * sizeof(float));
-    if (!st) return st;
-    out_buf = std::move(*b_or);
-    return Status::ok();
-}
-
-Status upload_linear_tensor(Device& dev, const WeightTensor& wt, BufferPtr& out_buf,
-                            DType& out_dt, float& out_scale) {
-    out_dt = wt.dtype;
-    out_scale = (wt.tensor_scale != 0.0f) ? wt.tensor_scale : 1.0f;
-    const uint32_t rows = wt.shape.size() >= 2 ? static_cast<uint32_t>(wt.shape[0]) : 1u;
-    const uint32_t cols = wt.shape.size() >= 2 ? static_cast<uint32_t>(wt.shape[1]) : static_cast<uint32_t>(wt_numel(wt));
-    auto up_or = dev.upload_quantized_weight(wt.dtype, wt.data, rows, cols, MemDomain::DeviceLocal);
-    if (up_or) {
-        out_buf = std::move(*up_or);
-        return Status::ok();
-    }
-    auto b_or = dev.allocate(wt.nbytes, MemDomain::DeviceLocal);
-    if (!b_or) return b_or.status();
-    Status st = dev.copy_to_device(**b_or, 0, wt.data, wt.nbytes);
-    if (!st) return st;
-    out_buf = std::move(*b_or);
-    return Status::ok();
+inline Status upload_linear_tensor(Device& dev, const WeightTensor& wt, BufferPtr& out_buf,
+                                   DType& out_dt, float& out_scale) {
+    return arch_upload_matrix(dev, wt, out_buf, out_dt, out_scale);
 }
 
 float read_scalar_f32(const WeightTensor& wt) {

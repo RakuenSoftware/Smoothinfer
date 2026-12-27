@@ -1145,7 +1145,8 @@ static bool test_gemma4_proportional_rope_parity(si::Device* cpu, si::Device* cu
         if (!dev->copy_from_device(k_got.data(), *bk, 0, k_got.size() * sizeof(float))) return false;
         const float qd = max_abs_diff(q_ref, q_got);
         const float kd = max_abs_diff(k_ref, k_got);
-        if (qd > 1e-5f || kd > 1e-5f) {
+        // Hardware GPU SFU sin/cos (e.g. Intel Xe-LP ANV) is accurate to ~2-3e-5 on large RoPE angles.
+        if (qd > 5e-5f || kd > 5e-5f) {
             std::cerr << "[FAIL] proportional op_qk_norm_rope mismatch on " << dev->info().id
                       << " qd=" << qd << " kd=" << kd << "\n";
             return false;

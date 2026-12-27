@@ -8,7 +8,7 @@
 //   * B4[base + 1 + (u>>1)*2 + 0..1] loads ALL 32 nibbles in TWO 128-bit instructions!
 // - 2 output columns per Wave32 (8 cols/WG) sharing vec4 activation loads & sub-block sum sa.
 // - Zero shared memory, zero workgroup barriers (uses hardware subgroupAdd).
-layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+layout(local_size_x = 32, local_size_x_id = 1, local_size_y = 4, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) readonly buffer BufA { vec4 A4[]; };
 layout(set = 0, binding = 1) readonly buffer BufB { uvec4 B4[]; };
@@ -45,7 +45,7 @@ void main() {
     float acc0 = 0.0;
     float acc1 = 0.0;
 
-    for (uint unit = lane; unit < n_units; unit += 32u) {
+    for (uint unit = lane; unit < n_units; unit += gl_WorkGroupSize.x) {
         uint blk = unit >> 3u;
         uint u   = unit & 7u;
         uint sh  = (u & 1u) * 4u;

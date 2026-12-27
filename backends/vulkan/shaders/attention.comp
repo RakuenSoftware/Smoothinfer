@@ -4,7 +4,7 @@
 // Zero-barrier Wave32 decode attention (compiled with requiredSubgroupSize=32):
 // - 1 Wave32 per (query_token, head) -> gl_NumSubgroups == 1 -> ZERO barriers in KV loop!
 // - MAX_STEPS specialization constant: 8 for head_dim<=256 (low VGPRs), 16 for head_dim<=512.
-layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+layout(local_size_x = 32, local_size_x_id = 1, local_size_y = 1, local_size_z = 1) in;
 
 layout(constant_id = 0) const uint MAX_STEPS = 8u;
 
@@ -43,7 +43,7 @@ void fwht_shared(uint tid, uint n) {
     for (uint stride = 1u; stride < n; stride <<= 1u) {
         barrier();
         uint pairs = n >> 1u;
-        for (uint p = tid; p < pairs; p += 32u) {
+        for (uint p = tid; p < pairs; p += gl_WorkGroupSize.x) {
             uint block = p / stride;
             uint j = p % stride;
             uint i0 = block * (stride << 1u) + j;
@@ -57,41 +57,7 @@ void fwht_shared(uint tid, uint n) {
     barrier();
 }
 
-float fp8_e4m3_pos_to_f32(uint u) {
-    uint v = u & 0x7Fu;
-    uint e = (v >> 3u) & 0xFu;
-    uint m = v & 7u;
-    if (e == 0u) return float(m) * (1.0 / 512.0);
-    return uintBitsToFloat(((e + 120u) << 23u) | (m << 20u));
-}
-
-float fp4_e2m1_to_f32(uint nib) {
-    uint mag = nib & 7u;
-    float v;
-    if      (mag == 0u) v = 0.0;
-    else if (mag == 1u) v = 0.5;
-    else if (mag == 2u) v = 1.0;
-    else if (mag == 3u) v = 1.5;
-    else if (mag == 4u) v = 2.0;
-    else if (mag == 5u) v = 3.0;
-    else if (mag == 6u) v = 4.0;
-    else                v = 6.0;
-    return ((nib & 8u) != 0u) ? -v : v;
-}
-
-uint kv_head_words(uint dt, uint hd) {
-    if (dt == 0u) return hd;
-    if (dt == 1u) return hd >> 1u;
-    if (dt == 2u) return 1u + ((hd + 3u) >> 2u);
-    uint lo_w = (((hd + 1u) >> 1u) + 3u) >> 2u;
-    if (dt == 3u) return 1u + lo_w;
-    if (dt == 5u) {
-        uint sc_w = (((hd + 15u) >> 4u) + 3u) >> 2u;
-        return 1u + sc_w + lo_w;
-    }
-    uint hi_w = (((hd + 3u) >> 2u) + 3u) >> 2u;
-    return 1u + lo_w + hi_w;
-}
+#include "quant_common.glsl"
 
 float load_k_elem(uint base_w, uint d, float sc) {
     if (pc.kv_dtype == 0u) return uintBitsToFloat(K[base_w + d]);
@@ -162,7 +128,7 @@ void main() {
                       ? (max_kv - pc.sliding_window)
                       : 0u;
 
-    uint n_steps = (pc.head_dim + 31u) >> 5u;
+    uint n_steps = (pc.head_dim + gl_WorkGroupSize.x - 1u) / gl_WorkGroupSize.x;
     float q_reg[MAX_STEPS];
     float o_acc[MAX_STEPS];
     for (uint s = 0u; s < MAX_STEPS; ++s) {
@@ -173,7 +139,7 @@ void main() {
     bool is_rot = (pc.kv_dtype == 3u || pc.kv_dtype == 4u) && is_pow2(pc.head_dim);
     if (is_rot) {
         for (uint s = 0u; s < n_steps; ++s) {
-            uint d = tid + s * 32u;
+            uint d = tid + s * gl_WorkGroupSize.x;
             if (d < pc.head_dim) {
                 float qv = Q[q_base + d];
                 s_vec[d] = sign_bit(d) ? -qv : qv;
@@ -182,12 +148,12 @@ void main() {
         fwht_shared(tid, pc.head_dim);
         float inv_sq = inversesqrt(float(pc.head_dim));
         for (uint s = 0u; s < n_steps; ++s) {
-            uint d = tid + s * 32u;
+            uint d = tid + s * gl_WorkGroupSize.x;
             if (d < pc.head_dim) q_reg[s] = s_vec[d] * inv_sq;
         }
     } else {
         for (uint s = 0u; s < n_steps; ++s) {
-            uint d = tid + s * 32u;
+            uint d = tid + s * gl_WorkGroupSize.x;
             if (d < pc.head_dim) q_reg[s] = Q[q_base + d];
         }
     }
@@ -202,7 +168,7 @@ void main() {
 
         float partial = 0.0;
         for (uint s = 0u; s < n_steps; ++s) {
-            uint d = tid + s * 32u;
+            uint d = tid + s * gl_WorkGroupSize.x;
             if (d < pc.head_dim) {
                 partial = fma(q_reg[s], load_k_elem(kv_base_w, d, k_sc), partial);
             }
@@ -220,7 +186,7 @@ void main() {
         l_run = fma(l_run, alpha, p);
         float v_sc = (pc.kv_dtype >= 2u) ? uintBitsToFloat(V[kv_base_w]) : 1.0;
         for (uint s = 0u; s < n_steps; ++s) {
-            uint d = tid + s * 32u;
+            uint d = tid + s * gl_WorkGroupSize.x;
             if (d < pc.head_dim) {
                 o_acc[s] = fma(o_acc[s], alpha, p * load_v_elem(kv_base_w, d, v_sc));
             }
@@ -231,13 +197,13 @@ void main() {
     float inv_l = (l_run > 0.0) ? (1.0 / l_run) : 0.0;
     if (is_rot) {
         for (uint s = 0u; s < n_steps; ++s) {
-            uint d = tid + s * 32u;
+            uint d = tid + s * gl_WorkGroupSize.x;
             if (d < pc.head_dim) s_vec[d] = o_acc[s] * inv_l;
         }
         fwht_shared(tid, pc.head_dim);
         float inv_sq = inversesqrt(float(pc.head_dim));
         for (uint s = 0u; s < n_steps; ++s) {
-            uint d = tid + s * 32u;
+            uint d = tid + s * gl_WorkGroupSize.x;
             if (d < pc.head_dim) {
                 float ov = s_vec[d] * inv_sq;
                 O[q_base + d] = sign_bit(d) ? -ov : ov;
@@ -245,7 +211,7 @@ void main() {
         }
     } else {
         for (uint s = 0u; s < n_steps; ++s) {
-            uint d = tid + s * 32u;
+            uint d = tid + s * gl_WorkGroupSize.x;
             if (d < pc.head_dim) {
                 O[q_base + d] = o_acc[s] * inv_l;
             }

@@ -9,7 +9,7 @@
 // - Unpacks 16 weights/col ONCE into 8 packed f16vec2 VGPRs (0x64006400u trick, zero v_cvt!),
 //   then runs hardware v_pk_fma_f16 across ALL SPEC_M tokens and accumulates in FP32!
 // - ~56 VGPRs -> 16 waves/SIMD peak occupancy, zero LDS, zero barriers!
-layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+layout(local_size_x = 32, local_size_x_id = 1, local_size_y = 4, local_size_z = 1) in;
 
 layout(constant_id = 0) const uint SPEC_M = 5u;
 
@@ -26,35 +26,15 @@ layout(push_constant) uniform Push {
     float beta;
 } pc;
 
-f16vec2 bits_to_f16x2(uint u) {
-    return uint16BitsToFloat16(u16vec2(uint16_t(u & 0xFFFFu), uint16_t(u >> 16u)));
-}
-
-void get_scale_min_k4_words(uint u, uint w0, uint w1, uint w2, out uint sc, out uint mn) {
-    if (u < 4u) {
-        sc = (w0 >> (u * 8u)) & 63u;
-        mn = (w1 >> (u * 8u)) & 63u;
-    } else {
-        uint j = u - 4u;
-        uint b8 = (w2 >> (j * 8u)) & 0xFFu;
-        uint b0 = (w0 >> (j * 8u)) & 0xFFu;
-        uint b4 = (w1 >> (j * 8u)) & 0xFFu;
-        sc = (b8 & 0x0Fu) | ((b0 >> 6u) << 4u);
-        mn = (b8 >> 4u)   | ((b4 >> 6u) << 4u);
-    }
-}
-
-void unpack_nib_h2(uint pk, f16vec2 hds, f16vec2 hdm, out f16vec2 w01, out f16vec2 w23) {
-    const f16vec2 k1024 = f16vec2(float16_t(1024.0));
-    w01 = fma(bits_to_f16x2(((pk & 0x0Fu) | ((pk & 0x0F00u) << 8u)) | 0x64006400u) - k1024, hds, hdm);
-    w23 = fma(bits_to_f16x2((((pk >> 16u) & 0x0Fu) | ((pk >> 8u) & 0x000F0000u)) | 0x64006400u) - k1024, hds, hdm);
-}
+#define SI_VK_FP16_HELPERS
+#include "quant_common.glsl"
 
 void main() {
     uint lane = gl_LocalInvocationID.x;
     uint ly   = gl_LocalInvocationID.y;
     uint col0 = (gl_WorkGroupID.x * 4u + ly) * 2u;
-    if (col0 >= pc.N) return;
+    uint m_base = gl_WorkGroupID.y * SPEC_M;
+    if (col0 >= pc.N || m_base >= pc.M) return;
     bool has1 = (col0 + 1u < pc.N);
 
     uint n_units = pc.K >> 5u;
@@ -68,7 +48,7 @@ void main() {
     float acc1[SPEC_M];
     for (uint m = 0u; m < SPEC_M; ++m) { acc0[m] = 0.0; acc1[m] = 0.0; }
 
-    for (uint unit = lane; unit < n_units; unit += 32u) {
+    for (uint unit = lane; unit < n_units; unit += gl_WorkGroupSize.x) {
         uint blk = unit >> 3u;
         uint u   = unit & 7u;
         uint sh  = (u & 1u) * 4u;
@@ -102,7 +82,7 @@ void main() {
 
             uint a_base = a_off + (half_i << 1u);
             for (uint m = 0u; m < SPEC_M; ++m) {
-                uint ab = m * k8 + a_base;
+                uint ab = min(m_base + m, pc.M - 1u) * k8 + a_base;
                 uvec4 xv0 = A16[ab + 0u];
                 uvec4 xv1 = A16[ab + 1u];
                 f16vec2 x0 = bits_to_f16x2(xv0.x), x1 = bits_to_f16x2(xv0.y);
@@ -114,7 +94,6 @@ void main() {
                 s0 = fma(vec2(x1), vec2(a1), s0); s0 = fma(vec2(x2), vec2(a2), s0); s0 = fma(vec2(x3), vec2(a3), s0);
                 s0 = fma(vec2(x4), vec2(a4), s0); s0 = fma(vec2(x5), vec2(a5), s0); s0 = fma(vec2(x6), vec2(a6), s0); s0 = fma(vec2(x7), vec2(a7), s0);
                 acc0[m] += s0.x + s0.y;
-
                 vec2 s1 = vec2(x0) * vec2(c0);
                 s1 = fma(vec2(x1), vec2(c1), s1); s1 = fma(vec2(x2), vec2(c2), s1); s1 = fma(vec2(x3), vec2(c3), s1);
                 s1 = fma(vec2(x4), vec2(c4), s1); s1 = fma(vec2(x5), vec2(c5), s1); s1 = fma(vec2(x6), vec2(c6), s1); s1 = fma(vec2(x7), vec2(c7), s1);
@@ -124,10 +103,12 @@ void main() {
     }
 
     for (uint m = 0u; m < SPEC_M; ++m) {
+        uint row_m = m_base + m;
+        if (row_m >= pc.M) break;
         float sum0 = subgroupAdd(acc0[m]);
         float sum1 = subgroupAdd(acc1[m]);
         if (lane == 0u) {
-            uint idx0 = m * pc.N + col0;
+            uint idx0 = row_m * pc.N + col0;
             float r0 = pc.alpha * sum0;
             C[idx0] = (pc.beta == 0.0) ? r0 : fma(pc.beta, C[idx0], r0);
             if (has1) {

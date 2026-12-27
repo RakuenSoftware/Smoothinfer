@@ -28,8 +28,9 @@ Status PagedKVCache::init(const ModelConfig& cfg, const PlacementPlan& plan, uin
     layers_.resize(n_kv_slots);
     for (uint32_t l = 0; l < n_kv_slots; ++l) {
         const uint32_t phys = (cfg.is_inkling2() && cfg.has_loop()) ? cfg.app_to_phys_layer(l) : l;
-        // Hybrid GDN / SSM layers and shared-KV layers (Gemma 4 E2B/E4B) do not own token KV pools.
-        if (cfg.is_gdn_layer(phys) || cfg.layer_num_kv_heads(phys) == 0u || kv_source_[l] != l) continue;
+        // Hybrid GDN / SSM layers, shared-KV layers (Gemma 4 E2B/E4B), and Hy4.1-flash (which manages its own
+        // 56x-smaller compressed MLA latent cache + IndexPool cache) do not own standard uncompressed KV pools.
+        if (cfg.is_hy4_flash() || cfg.is_gdn_layer(phys) || cfg.layer_num_kv_heads(phys) == 0u || kv_source_[l] != l) continue;
         const uint32_t layer_hd = cfg.layer_hd(phys);
         layers_[l].head_dim = layer_hd;
         const std::size_t head_stride = kv_head_stride_bytes(kv_dtype_, layer_hd);

@@ -166,7 +166,8 @@ bool read_meta_value(Cursor& cur, GgufValType t, const std::string& key, MetaVal
 
             // Capture tokenizer arrays and small architecture schedule/PLE metadata arrays; skip unrelated large arrays.
             const bool keep_strings = (key == "tokenizer.ggml.tokens" || key == "tokenizer.ggml.merges");
-            const bool keep_floats = (key == "tokenizer.ggml.scores");
+            const bool keep_floats = (key == "tokenizer.ggml.scores" ||
+                                      (count <= 4096 && key.find(".swiglu_clamp_exp") != std::string::npos));
             if (key == "tokenizer.ggml.token_type" &&
                 (elem_type == GgufValType::Int32 || elem_type == GgufValType::Uint32)) {
                 // Collect only CONTROL token IDs (LLAMA_TOKEN_TYPE_CONTROL == 3) to avoid retaining 256K ints.
@@ -180,18 +181,19 @@ bool read_meta_value(Cursor& cur, GgufValType t, const std::string& key, MetaVal
                 return true;
             }
             const bool keep_ints =
-                (count <= 4096) &&
-                (key == "tokenizer.ggml.eos_token_id" ||
-                 key == "tokenizer.ggml.eog_token_id" ||
-                 key == "tokenizer.ggml.eog_token_ids" ||
-                 key.find(".ple.") != std::string::npos ||
-                 key.find(".recurrent_layers") != std::string::npos ||
-                 key.find(".compress_ratios") != std::string::npos ||
-                 key.find(".head_count_kv") != std::string::npos ||
-                 key.find(".sliding_window_pattern") != std::string::npos ||
-                 key.find(".feed_forward_length") != std::string::npos ||
-                 key.find(".expert_feed_forward_length") != std::string::npos ||
-                 key.find(".sliding_window_pattern") != std::string::npos);
+                ((count <= 2000000) && key.find(".engram.token_map") != std::string::npos) ||
+                ((count <= 4096) &&
+                 (key == "tokenizer.ggml.eos_token_id" ||
+                  key == "tokenizer.ggml.eog_token_id" ||
+                  key == "tokenizer.ggml.eog_token_ids" ||
+                  key.find(".ple.") != std::string::npos ||
+                  key.find(".recurrent_layers") != std::string::npos ||
+                  key.find(".compress_ratios") != std::string::npos ||
+                  key.find(".attention.head_count") != std::string::npos ||
+                  key.find(".indexer.types") != std::string::npos ||
+                  key.find(".sliding_window_pattern") != std::string::npos ||
+                  key.find(".feed_forward_length") != std::string::npos ||
+                  key.find(".expert_feed_forward_length") != std::string::npos));
 
             if (keep_strings && elem_type == GgufValType::String) {
                 if (count > cur.bytes_left() / 8u) return false;
@@ -320,6 +322,17 @@ void populate_config_from_meta_map(const std::unordered_map<std::string, MetaVal
         }
     }
     cfg.num_heads = get_u32(p + ".attention.head_count", 0);
+    if (auto it = meta.find(p + ".attention.head_count"); it != meta.end()) {
+        if (auto* arr = std::get_if<std::vector<int64_t>>(&it->second.v)) {
+            cfg.layer_num_heads.resize(cfg.num_layers, 0);
+            uint32_t mx = 0;
+            for (uint32_t l = 0; l < cfg.num_layers && l < arr->size(); ++l) {
+                cfg.layer_num_heads[l] = static_cast<uint32_t>(std::max<int64_t>(0, (*arr)[l]));
+                mx = std::max(mx, cfg.layer_num_heads[l]);
+            }
+            if (mx > 0) cfg.num_heads = mx;
+        }
+    }
     cfg.num_kv_heads = get_u32(p + ".attention.head_count_kv", cfg.num_heads);
     if (auto it = meta.find(p + ".attention.head_count_kv"); it != meta.end()) {
         if (auto* arr = std::get_if<std::vector<int64_t>>(&it->second.v)) {
@@ -351,8 +364,36 @@ void populate_config_from_meta_map(const std::unordered_map<std::string, MetaVal
         }
     }
     cfg.shared_expert_intermediate_size = get_u32(p + ".expert_shared_feed_forward_length", 0);
+    if (cfg.shared_expert_intermediate_size == 0u) {
+        const uint32_t sh_cnt = get_u32(p + ".expert_shared_count", 0);
+        if (sh_cnt > 0u && cfg.moe_intermediate_size > 0u) {
+            cfg.shared_expert_intermediate_size = sh_cnt * cfg.moe_intermediate_size;
+        }
+    }
+    const uint32_t lead_dense = get_u32(p + ".leading_dense_block_count", 0);
+    if (lead_dense > 0u && cfg.is_moe() && cfg.num_layers > 0u) {
+        if (cfg.layer_moe_ffn_len.empty()) {
+            cfg.layer_moe_ffn_len.assign(cfg.num_layers, cfg.moe_intermediate_size);
+        }
+        for (uint32_t l = 0; l < std::min(lead_dense, cfg.num_layers); ++l) {
+            cfg.layer_moe_ffn_len[l] = 0u;
+        }
+    }
     cfg.moe_latent_size = get_u32(p + ".moe_latent_size", 0);
+    if (cfg.moe_latent_size == 0u) {
+        cfg.moe_latent_size = get_u32(p + ".expert_latent_length", 0);
+    }
     cfg.expert_weights_scale = get_f32(p + ".expert_weights_scale", 1.0f);
+    if (auto it = meta.find(p + ".swiglu_clamp_exp"); it != meta.end()) {
+        if (auto* arr = std::get_if<std::vector<float>>(&it->second.v)) {
+            for (float v : *arr) {
+                if (v > 0.0f) { cfg.swiglu_limit = v; break; }
+            }
+        } else {
+            const float v = static_cast<float>(it->second.as_f64(0.0));
+            if (v > 0.0f) cfg.swiglu_limit = v;
+        }
+    }
     if (auto it = meta.find(p + ".expert_weights_norm"); it != meta.end()) {
         cfg.norm_topk_prob = it->second.as_bool(true);
     }
@@ -374,7 +415,8 @@ void populate_config_from_meta_map(const std::unordered_map<std::string, MetaVal
     cfg.kv_lora_rank = get_u32(p + ".attention.kv_lora_rank", 0);
     cfg.q_lora_rank = get_u32(p + ".attention.q_lora_rank", 0);
     cfg.qk_rope_head_dim = get_u32(p + ".rope.dimension_count", 0);
-    const uint32_t val_len = get_u32(p + ".attention.value_length", 0);
+    uint32_t val_len = get_u32(p + ".attention.value_length", 0);
+    if (val_len == 0u) val_len = get_u32(p + ".attention.value_length_mla", 0);
     if (p.rfind("gemma", 0) == 0) {
         cfg.use_gelu = true;
         if (cfg.hidden_size > 0) cfg.embedding_scale = std::sqrt(static_cast<float>(cfg.hidden_size));
@@ -393,7 +435,8 @@ void populate_config_from_meta_map(const std::unordered_map<std::string, MetaVal
         }
     }
 
-    const uint32_t key_len = get_u32(p + ".attention.key_length", 0);
+    uint32_t key_len = get_u32(p + ".attention.key_length", 0);
+    if (key_len == 0u) key_len = get_u32(p + ".attention.key_length_mla", 0);
     if (key_len > 0) {
         cfg.head_dim = key_len;
     } else if (cfg.num_heads > 0) {
@@ -538,12 +581,28 @@ void populate_config_from_meta_map(const std::unordered_map<std::string, MetaVal
         }
     }
 
-    // Qwen4-Exp Hyper-Connections, QSA Indexer & PLE n-gram metadata
+    // Qwen4-Exp / Hy4.1-flash Hyper-Connections, Indexer & PLE/Engram n-gram metadata
     cfg.hc_count = get_u32(p + ".hyper_connection.count", 0);
     cfg.hc_low_rank = get_u32(p + ".hyper_connection.low_rank", 0);
+    cfg.hc_eps = get_f32(p + ".hyper_connection.epsilon", 1e-6f);
+    cfg.hc_magnitude = get_f32(p + ".hyper_connection.magnitude", 2.0f);
     cfg.indexer_head_count = get_u32(p + ".attention.indexer.head_count", 0);
     cfg.indexer_head_dim = get_u32(p + ".attention.indexer.key_length", 0);
     cfg.indexer_top_k = get_u32(p + ".attention.indexer.top_k", 0);
+    if (const uint32_t kpool = get_u32(p + ".attention.indexer.kpool", 0); kpool > 0u) {
+        cfg.indexer_compress_ratio = kpool;
+    }
+    if (auto it = meta.find(p + ".attention.indexer.kpool_select_tail"); it != meta.end()) {
+        cfg.indexer_kpool_select_tail = it->second.as_bool(true);
+    }
+    if (auto it = meta.find(p + ".attention.indexer.types"); it != meta.end()) {
+        if (auto* arr = std::get_if<std::vector<int64_t>>(&it->second.v)) {
+            cfg.layer_is_indexer_full.resize(cfg.num_layers, 0u);
+            for (uint32_t l = 0; l < cfg.num_layers && l < arr->size(); ++l) {
+                cfg.layer_is_indexer_full[l] = ((*arr)[l] != 0) ? 1u : 0u;
+            }
+        }
+    }
     if (auto it = meta.find(p + ".attention.compress_ratios"); it != meta.end()) {
         if (auto* arr = std::get_if<std::vector<int64_t>>(&it->second.v)) {
             for (int64_t v : *arr) {
@@ -578,6 +637,17 @@ void populate_config_from_meta_map(const std::unordered_map<std::string, MetaVal
     if (auto it = meta.find(p + ".ple.head_vocab_sizes"); it != meta.end()) {
         if (auto* arr = std::get_if<std::vector<int64_t>>(&it->second.v)) cfg.ple_head_vocab_sizes = *arr;
     }
+    if (auto it = meta.find(p + ".engram.pad_token_id"); it != meta.end()) {
+        cfg.engram_pad_id = static_cast<int32_t>(it->second.as_i64(-1));
+    }
+    if (auto it = meta.find(p + ".engram.token_map"); it != meta.end()) {
+        if (auto* arr = std::get_if<std::vector<int64_t>>(&it->second.v)) {
+            cfg.engram_token_map.resize(arr->size());
+            for (std::size_t i = 0; i < arr->size(); ++i) {
+                cfg.engram_token_map[i] = static_cast<int32_t>((*arr)[i]);
+            }
+        }
+    }
     if (p == "qwen4exp" || p == "qwen4moe" || p == "qwen4") {
         cfg.gdn_sigmoid_gate = true;
         cfg.gdn_tiled_v_heads = true;
@@ -597,6 +667,30 @@ void populate_config_from_meta_map(const std::unordered_map<std::string, MetaVal
             for (uint32_t l = 0; l < cfg.num_layers; ++l) {
                 cfg.layer_is_gdn[l] = (cfg.layer_kv_heads[l] == 0u) ? 1u : 0u;
             }
+        }
+    } else if (p == "hy_v4_flash") {
+        cfg.engram_fp8_round_trip = false;
+        if (meta.find(p + ".expert_gating_func") == meta.end()) {
+            cfg.expert_gating_sigmoid = true;
+        }
+        if (auto it = meta.find(p + ".attention.sliding_window_pattern"); it != meta.end()) {
+            if (auto* arr = std::get_if<std::vector<int64_t>>(&it->second.v)) {
+                cfg.layer_is_full_attn.resize(cfg.num_layers, 0u);
+                for (uint32_t l = 0; l < cfg.num_layers && l < arr->size(); ++l) {
+                    // GGUF sliding_window_pattern stores is_swa (1=SWA, 0=sparse/full)
+                    cfg.layer_is_full_attn[l] = ((*arr)[l] == 0) ? 1u : 0u;
+                }
+            }
+        }
+        const float theta_swa = get_f32(p + ".rope.freq_base_swa", 10000.0f);
+        if (cfg.num_layers > 0u) {
+            cfg.layer_rope_theta.resize(cfg.num_layers);
+            for (uint32_t l = 0; l < cfg.num_layers; ++l) {
+                cfg.layer_rope_theta[l] = cfg.is_full_attn_layer(l) ? cfg.rope_theta : theta_swa;
+            }
+        }
+        if (cfg.is_mla() && cfg.qk_rope_head_dim > 0u && cfg.head_dim > cfg.qk_rope_head_dim) {
+            cfg.qk_nope_head_dim = cfg.head_dim - cfg.qk_rope_head_dim;
         }
     }
 
@@ -638,7 +732,8 @@ void populate_config_from_meta_map(const std::unordered_map<std::string, MetaVal
 
     // GGUF RoPE pairing convention: Llama/Mistral/DeepSeek use interleaved pairs (neox=false);
     // Qwen2/Qwen3/Gemma/Phi3/GPT-NeoX/StableLM/StarCoder2 use split-half pairs (neox=true).
-    if (p == "llama" || p == "mistral" || p == "deepseek2" || p == "baichuan" || p == "internlm2") {
+    if (p == "llama" || p == "mistral" || p == "deepseek2" || p == "baichuan" || p == "internlm2" ||
+        p == "hy_v4_flash" || p == "hy_v4") {
         cfg.rope_neox = false;
     } else {
         cfg.rope_neox = true;

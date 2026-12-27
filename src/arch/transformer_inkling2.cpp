@@ -1,4 +1,5 @@
 #include "arch/transformer.h"
+#include "arch/arch_utils.h"
 
 #include <algorithm>
 #include <cmath>
@@ -16,89 +17,22 @@ namespace si {
 
 namespace {
 
-const WeightTensor* find_ik(const ModelArchive& archive, std::initializer_list<std::string> names) {
-    for (const auto& n : names) {
-        if (const WeightTensor* w = archive.find_tensor(n)) return w;
-    }
-    return nullptr;
+inline const WeightTensor* find_ik(const ModelArchive& archive, std::initializer_list<std::string> names) {
+    return arch_find_tensor(archive, names);
 }
-
-std::size_t tensor_numel(const WeightTensor& wt) {
-    std::size_t n = 1;
-    for (uint64_t d : wt.shape) n *= static_cast<std::size_t>(d);
-    return n;
+inline Status decode_tensor_f32(const WeightTensor& wt, std::vector<float>& out) {
+    return arch_decode_tensor_f32(wt, out);
 }
-
-// Convert any supported 1D/2D/3D weight tensor into contiguous F32 host values.
-Status decode_tensor_f32(const WeightTensor& wt, std::vector<float>& out) {
-    if (!wt.data) return Status::invalid_argument("Null weight tensor data: " + wt.name);
-    const std::size_t total = tensor_numel(wt);
-    out.resize(total);
-    if (wt.dtype == DType::F32) {
-        std::memcpy(out.data(), wt.data, total * sizeof(float));
-        return Status::ok();
-    }
-    const uint64_t cols = wt.shape.empty() ? total : wt.shape.back();
-    const uint64_t rows = (cols > 0) ? (total / cols) : 0;
-    const std::size_t rb = dtype_nbytes(wt.dtype, static_cast<uint32_t>(cols));
-    const auto* base = static_cast<const uint8_t*>(wt.data);
-    for (uint64_t r = 0; r < rows; ++r) {
-        dequantize_row(wt.dtype, base + r * rb, out.data() + r * cols, static_cast<uint32_t>(cols));
-    }
-    if (wt.tensor_scale != 1.0f) {
-        for (float& v : out) v *= wt.tensor_scale;
-    }
-    return Status::ok();
+inline StatusOr<WeightBuf> upload_f32_vec_buf(Device& dev, const std::vector<float>& vec) {
+    return arch_upload_f32_vec_wb(dev, vec);
 }
-
-StatusOr<WeightBuf> upload_f32_vec_buf(Device& dev, const std::vector<float>& vec) {
-    const std::size_t bytes = vec.size() * sizeof(float);
-    auto b_or = dev.allocate(bytes, MemDomain::DeviceLocal);
-    if (!b_or) return b_or.status();
-    if (bytes > 0) {
-        Status st = dev.copy_to_device(**b_or, 0, vec.data(), bytes);
-        if (!st) return st;
-    }
-    WeightBuf wb;
-    wb.device = &dev;
-    wb.buf = std::move(*b_or);
-    wb.dtype = DType::F32;
-    wb.tensor_scale = 1.0f;
-    return wb;
-}
-
-StatusOr<WeightBuf> upload_ik_f32(Device& dev, const WeightTensor& wt) {
+inline StatusOr<WeightBuf> upload_ik_f32(Device& dev, const WeightTensor& wt) {
     std::vector<float> vals;
-    Status st = decode_tensor_f32(wt, vals);
-    if (!st) return st;
-    return upload_f32_vec_buf(dev, vals);
+    if (Status st = arch_decode_tensor_f32(wt, vals); !st) return st;
+    return arch_upload_f32_vec_wb(dev, vals);
 }
-
-StatusOr<WeightBuf> upload_ik_matrix(Device& dev, const WeightTensor& wt) {
-    if (!wt.data) return Status::invalid_argument("Null matrix weight: " + wt.name);
-    if (wt.shape.size() == 2u) {
-        auto opt = dev.upload_quantized_weight(wt.dtype, wt.data, wt.shape[0], wt.shape[1], MemDomain::DeviceLocal);
-        if (opt.is_ok()) {
-            WeightBuf wb;
-            wb.device = &dev;
-            wb.buf = std::move(*opt);
-            wb.dtype = wt.dtype;
-            wb.tensor_scale = wt.tensor_scale;
-            return wb;
-        }
-    }
-    auto b_or = dev.allocate(wt.nbytes, MemDomain::DeviceLocal);
-    if (!b_or) return b_or.status();
-    if (wt.nbytes > 0) {
-        Status st = dev.copy_to_device(**b_or, 0, wt.data, wt.nbytes);
-        if (!st) return st;
-    }
-    WeightBuf wb;
-    wb.device = &dev;
-    wb.buf = std::move(*b_or);
-    wb.dtype = wt.dtype;
-    wb.tensor_scale = wt.tensor_scale;
-    return wb;
+inline StatusOr<WeightBuf> upload_ik_matrix(Device& dev, const WeightTensor& wt) {
+    return arch_upload_matrix_wb(dev, wt);
 }
 
 // Normalize Inkling 2 sconv taps into [kconv, C] F32 (row = lag 0..kconv-1):

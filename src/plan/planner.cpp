@@ -23,14 +23,23 @@ int kind_priority(DeviceKind k) noexcept {
     return 0;
 }
 
+double effective_bw_gbps(const Device& d) noexcept {
+    const auto& info = d.info();
+    if (info.bw_read_gbps > 0.0) return info.bw_read_gbps;
+    if (info.kind == DeviceKind::DiscreteGpu)   return 500.0;
+    if (info.kind == DeviceKind::IntegratedGpu) {
+        // Desktop display iGPUs (e.g. Intel UHD 770 Xe-LP, 32 EUs) sustain ~15-20 GB/s vs ~50-90 GB/s desktop CPU.
+        if (info.arch == "xe_lp") return 18.0;
+        return 60.0;
+    }
+    return 30.0;
+}
+
 double device_score(const Device& d) noexcept {
     const auto& info = d.info();
     const double mem_gib = static_cast<double>(info.mem_avail_bytes) / (1024.0 * 1024.0 * 1024.0);
-    const double bw = info.bw_read_gbps > 0.0 ? info.bw_read_gbps :
-                      (info.kind == DeviceKind::DiscreteGpu ? 500.0 :
-                       info.kind == DeviceKind::IntegratedGpu ? 60.0 : 30.0);
     // Score combines bandwidth (decode speed) and available memory capacity.
-    return std::max(1.0, bw) * std::sqrt(std::max(1.0, mem_gib));
+    return std::max(1.0, effective_bw_gbps(d)) * std::sqrt(std::max(1.0, mem_gib));
 }
 
 } // namespace
@@ -171,34 +180,37 @@ StatusOr<PlacementPlan> PlacementPlanner::plan(const ModelConfig& cfg,
     } else if (usable.size() == 1) {
         ratios = {1.0};
     } else {
-        // Default single-host auto heuristic: if all devices are GPU+CPU and the top GPU can
-        // comfortably fit the model, prefer primary GPU unless multiple GPUs are present.
-        uint32_t num_gpus = 0;
+        // Default single-host auto heuristic: distinguish discrete GPUs from integrated GPUs so a
+        // desktop host with 1 dGPU + 1 iGPU + CPU (e.g. RTX 5080 + Intel UHD 770 + i7-14700K) does NOT
+        // split fit-in-VRAM models onto the slower iGPU, and fills dGPU VRAM first on oversized dense models
+        // before spilling overflow to the faster host-RAM accelerator (iGPU vs CPU).
+        uint32_t num_dgpus = 0, num_igpus = 0;
         for (const Device* d : usable) {
-            if (d->info().kind == DeviceKind::DiscreteGpu || d->info().kind == DeviceKind::IntegratedGpu) {
-                ++num_gpus;
-            }
+            if (d->info().kind == DeviceKind::DiscreteGpu) ++num_dgpus;
+            else if (d->info().kind == DeviceKind::IntegratedGpu) ++num_igpus;
         }
-        if (num_gpus >= 2) {
-            // Heterogeneous multi-GPU: distribute proportionally across all GPUs!
+        if (num_dgpus >= 2 || (num_dgpus == 0 && num_igpus >= 2)) {
+            // Multi-dGPU (or multi-iGPU with no dGPU): distribute proportionally across peer GPUs.
+            const DeviceKind target_kind = (num_dgpus >= 2) ? DeviceKind::DiscreteGpu : DeviceKind::IntegratedGpu;
             std::vector<Device*> gpus;
             for (Device* d : usable) {
-                if (d->info().kind == DeviceKind::DiscreteGpu || d->info().kind == DeviceKind::IntegratedGpu) {
-                    gpus.push_back(d);
-                }
+                if (d->info().kind == target_kind) gpus.push_back(d);
             }
             usable = std::move(gpus);
             ratios.reserve(usable.size());
             for (const Device* d : usable) ratios.push_back(device_score(*d));
         } else {
-            // Single GPU + CPU:
-            //   - Regime 1 (All-in-VRAM): if GPU fits the model (or MoE, which uses our 3-tier
+            // Single primary GPU (dGPU or iGPU) + optional secondary iGPU / CPU:
+            //   - Regime 1 (All-in-VRAM): if primary GPU fits the model (or MoE, which uses our 3-tier
             //     VRAM -> RAM -> NVMe expert hierarchy on the GPU), keep everything on the primary GPU.
-            //   - Regime 2/3 for oversized dense models: spill overflow dense layers from VRAM -> RAM (CPU).
+            //   - Regime 2/3 for oversized dense models: fill primary GPU first, then spill overflow layers
+            //     to the faster host-RAM-backed accelerator (secondary iGPU if faster & fits overflow, else CPU).
             Device* gpu = usable[0];
+            Device* igpu = nullptr;
             Device* cpu = nullptr;
             for (std::size_t i = 1; i < usable.size(); ++i) {
-                if (usable[i]->info().kind == DeviceKind::Cpu) { cpu = usable[i]; break; }
+                if (!igpu && usable[i]->info().kind == DeviceKind::IntegratedGpu) igpu = usable[i];
+                if (!cpu  && usable[i]->info().kind == DeviceKind::Cpu)           cpu  = usable[i];
             }
             const bool is_gpu = (gpu->info().kind == DeviceKind::DiscreteGpu ||
                                  gpu->info().kind == DeviceKind::IntegratedGpu);
@@ -248,7 +260,7 @@ StatusOr<PlacementPlan> PlacementPlanner::plan(const ModelConfig& cfg,
             const double fit_headroom = ((gpu_avail >= (12ULL * 1024ULL * 1024ULL * 1024ULL))
                                              ? (768.0 * 1024.0 * 1024.0)
                                              : (static_cast<double>(gpu_avail) * 0.15)) + extra_res;
-            if (is_gpu && cpu && !cfg.is_moe() && gpu_avail > 0u &&
+            if (is_gpu && (cpu || igpu) && !cfg.is_moe() && gpu_avail > 0u &&
                 est_dense_bytes + fit_headroom > static_cast<double>(gpu_avail)) {
                 // Only when a dense model genuinely overflows VRAM (Regime 2 spill), account for per-layer KV cache
                 // (2048 ctx F16; sliding layers bounded by sliding_window on estimate, full 2048 on HIP) plus staging
@@ -275,8 +287,27 @@ StatusOr<PlacementPlan> PlacementPlanner::plan(const ModelConfig& cfg,
                 const double gpu_frac = (per_layer_total > 0.0)
                     ? std::clamp(avail_for_layers / per_layer_total, 0.05, 0.95)
                     : 0.5;
-                usable = {gpu, cpu};
+                const double overflow_bytes =
+                    std::max(0.0, per_layer_total * (1.0 - gpu_frac)) + (keep_lm_on_gpu ? 0.0 : lm_head_bytes);
+                Device* spill = cpu ? cpu : igpu;
+                if (igpu && cpu && gpu->info().kind == DeviceKind::DiscreteGpu) {
+                    const uint64_t igpu_avail = igpu->query_free_mem_bytes();
+                    if (static_cast<double>(igpu_avail) >= overflow_bytes * 1.1 &&
+                        effective_bw_gbps(*igpu) > effective_bw_gbps(*cpu)) {
+                        spill = igpu;
+                    }
+                }
+                usable = {gpu, spill};
                 ratios = {gpu_frac, 1.0 - gpu_frac};
+            } else if (opts.enable_apu_hybrid && gpu->info().kind == DeviceKind::IntegratedGpu &&
+                       cpu && gpu->info().unified_memory &&
+                       gpu->info().coherent_host_group_id != 0 &&
+                       gpu->info().coherent_host_group_id == cpu->info().coherent_host_group_id &&
+                       effective_bw_gbps(*cpu) > effective_bw_gbps(*gpu)) {
+                // Inverted APU hybrid (e.g. Intel i7-14700K CPU > UHD 770 iGPU): keep CPU as primary
+                // for full-speed decode & majority prefill, and attach coherent iGPU as co-prefill accelerator.
+                usable = {cpu};
+                ratios = {1.0};
             } else {
                 usable = {gpu};
                 ratios = {1.0};
@@ -302,7 +333,8 @@ StatusOr<PlacementPlan> PlacementPlanner::plan(const ModelConfig& cfg,
     // Optional cost-based auto decision between Weighted Hetero-TP and Asymmetric PP.
     bool use_hetero_tp = opts.enable_hetero_tp;
     const bool dual_p2p_moe_tp_ok =
-        usable.size() == 2 && (cfg.is_moe() || cfg.is_hc() || (!cfg.layer_is_gdn.empty()) || cfg.arch == "museglimmer" || cfg.arch == "gemma4") &&
+        usable.size() == 2 && !cfg.is_hy4_flash() && !cfg.is_inkling2() &&
+        (cfg.is_moe() || cfg.is_hc() || (!cfg.layer_is_gdn.empty()) || cfg.arch == "museglimmer" || cfg.arch == "gemma4") &&
         cfg.num_heads >= 2 && (cfg.num_kv_heads == 1 || cfg.num_kv_heads >= 2) &&
         (!(!cfg.layer_is_gdn.empty()) || (cfg.gdn_num_k_heads >= 2 && (cfg.gdn_num_k_heads % 2 == 0) &&
                             cfg.gdn_num_v_heads >= 2 && (cfg.gdn_num_v_heads % 2 == 0)));
@@ -317,12 +349,7 @@ StatusOr<PlacementPlan> PlacementPlanner::plan(const ModelConfig& cfg,
             auto probed = cg.probe_all_reduce_us(cfg.hidden_size, 3);
             ar_us = probed ? *probed : 1e6;
         }
-        auto eff_bw_gbps = [](const Device& d) -> double {
-            if (d.info().bw_read_gbps > 0.0) return d.info().bw_read_gbps;
-            if (d.info().kind == DeviceKind::DiscreteGpu) return 500.0;
-            if (d.info().kind == DeviceKind::IntegratedGpu) return 60.0;
-            return 30.0;
-        };
+
         const double h = static_cast<double>(cfg.hidden_size);
         const double qd = static_cast<double>(cfg.num_heads * cfg.head_dim);
         const double kvd = static_cast<double>(cfg.num_kv_heads * cfg.head_dim);
@@ -335,7 +362,7 @@ StatusOr<PlacementPlan> PlacementPlanner::plan(const ModelConfig& cfg,
         double pp_us = 0.0;
         double sum_bw = 0.0;
         for (std::size_t i = 0; i < usable.size(); ++i) {
-            const double bw = std::max(1.0, eff_bw_gbps(*usable[i]));
+            const double bw = std::max(1.0, effective_bw_gbps(*usable[i]));
             sum_bw += bw;
             const double stage_layers = ratios[i] * static_cast<double>(cfg.num_layers);
             pp_us += stage_layers * (layer_bytes / (bw * 1e3));  // bytes / (GB/s * 1e3) == us
@@ -580,7 +607,9 @@ StatusOr<PlacementPlan> PlacementPlanner::plan(const ModelConfig& cfg,
         }
     }
 
-    // Zero-copy Unified-G1 Collaborative APU Prefill (e.g. Radeon 780M WMMA + Zen4 AVX-512 CPU).
+    // Zero-copy Unified-G1 Collaborative APU Prefill:
+    //   - iGPU-primary + CPU co-prefill (e.g. Radeon 780M WMMA + Zen4 AVX-512 CPU)
+    //   - CPU-primary + iGPU co-prefill (e.g. Intel i7-14700K AVX-VNNI + Intel UHD 770 iGPU, including dGPU->CPU spill layers)
     if (opts.enable_apu_hybrid) {
         Device* coherent_cpu = nullptr;
         for (Device* d : candidates) {
@@ -604,10 +633,10 @@ StatusOr<PlacementPlan> PlacementPlanner::plan(const ModelConfig& cfg,
 
     plan.embed_device = plan.layers.empty() ? usable.front() : plan.layers.front().attn_device;
     plan.lm_head_device = plan.layers.empty() ? usable.back() : plan.layers.back().attn_device;
-    // On discrete GPU -> CPU dense spill, keep lm_head on the discrete GPU (saving ~35-70ms/tok on 262K vocab!)
+    // On discrete GPU -> host-RAM (CPU/iGPU) dense spill, keep lm_head on the discrete GPU (saving ~35-70ms/tok on 262K vocab!)
     if (!cfg.is_moe() && usable.size() == 2 &&
         usable[0]->info().kind == DeviceKind::DiscreteGpu &&
-        usable[1]->info().kind == DeviceKind::Cpu &&
+        (usable[1]->info().kind == DeviceKind::Cpu || usable[1]->info().kind == DeviceKind::IntegratedGpu) &&
         plan.lm_head_device == usable[1]) {
         const double bpp = (cfg.weight_bytes_per_param > 0.0f) ? static_cast<double>(cfg.weight_bytes_per_param) : 0.75;
         const double lm_b = static_cast<double>(cfg.vocab_size) * static_cast<double>(cfg.hidden_size) * bpp;

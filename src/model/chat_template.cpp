@@ -198,6 +198,43 @@ ChatRenderResult render_preset(const std::string& arch,
         return res;
     }
 
+    if (arch == "hy_v4_flash" || arch == "hy_v4") {
+        // Native Tencent Hy4.1-flash template (<｜hy_start:opensource｜> / <think:opensource>).
+        static const std::string kHyStart   = "<\xEF\xBD\x9C" "hy_start:opensource" "\xEF\xBD\x9C>";
+        static const std::string kHyMiddle  = "<\xEF\xBD\x9C" "hy_middle:opensource" "\xEF\xBD\x9C>";
+        static const std::string kHyEnd     = "<\xEF\xBD\x9C" "hy_end:opensource" "\xEF\xBD\x9C>";
+        static const std::string kHyReason  = "<\xEF\xBD\x9C" "reasoning_mode:opensource" "\xEF\xBD\x9C>";
+        static const std::string kHyThink   = "<think:opensource>";
+        static const std::string kHyUnthink = "</think:opensource>";
+        const bool has_leading_sys = (!messages.empty() &&
+                                      (messages[0].role == "system" || messages[0].role == "developer"));
+        if (!has_leading_sys) {
+            ss << kHyStart << "system" << kHyMiddle
+               << kHyReason << "reasoning_effort:high" << kHyEnd;
+        }
+        for (std::size_t i = 0; i < messages.size(); ++i) {
+            const auto& m = messages[i];
+            const std::string role = (m.role == "developer") ? "system" : m.role;
+            if (role == "system") {
+                ss << kHyStart << "system" << kHyMiddle << m.content;
+                if (i == 0) ss << kHyReason << "reasoning_effort:high";
+                ss << kHyEnd;
+            } else if (role == "assistant") {
+                ss << kHyStart << "assistant" << kHyMiddle
+                   << kHyThink << kHyUnthink << m.content << kHyEnd;
+            } else {
+                ss << kHyStart << role << kHyMiddle << m.content << kHyEnd;
+            }
+        }
+        if (add_generation_prompt) {
+            ss << kHyStart << "assistant" << kHyMiddle << kHyThink;
+            res.starts_in_thinking = true;
+        }
+        res.prompt = ss.str();
+        res.stop_sequences = {kHyEnd};
+        return res;
+    }
+
     if (bos_token == "<|begin_of_text|>") {
         ss << "<|begin_of_text|>";
         for (const auto& m : messages) {
@@ -1019,12 +1056,18 @@ ChatRenderResult ChatTemplateRenderer::render(const std::string& template_str,
         }
         return fallback;
     }
-    // Detect templates that prefill an open <think> tag at the end of the generation prompt.
+    // Detect templates that prefill an open <think> or <think:opensource> tag at the end of the generation prompt.
     if (add_generation_prompt) {
         const auto last_open  = res.prompt.rfind("<think>");
         const auto last_close = res.prompt.rfind("</think>");
         if (last_open != std::string::npos &&
             (last_close == std::string::npos || last_close < last_open)) {
+            res.starts_in_thinking = true;
+        }
+        const auto hy_open  = res.prompt.rfind("<think:opensource>");
+        const auto hy_close = res.prompt.rfind("</think:opensource>");
+        if (hy_open != std::string::npos &&
+            (hy_close == std::string::npos || hy_close < hy_open)) {
             res.starts_in_thinking = true;
         }
     }

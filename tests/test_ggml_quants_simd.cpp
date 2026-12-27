@@ -1,3 +1,4 @@
+#include <random>
 #include "smoothinfer/ggml_decode.h"
 #include <cmath>
 #include <cstdint>
@@ -284,7 +285,9 @@ int main() {
 
         test_device(cpu, "cpu:0", 5e-3f, 5e-3f);
         if (vk && vk_supports) {
-            test_device(vk, "vk:0", 1e-4f, 1e-4f);
+            // FP16 mrow / WMMA prefill (Q8_0/Q4_K/Q6_K) has ~5e-4 FP16 rounding; F32-path formats stay at 1e-4.
+            const float vk_pre_tol = (dt == si::DType::Q8_0 || dt == si::DType::Q4_K || dt == si::DType::Q6_K) ? 5e-4f : 1e-4f;
+            test_device(vk, "vk:0", vk_pre_tol, 1e-4f);
         }
         if (cuda) {
             test_device(cuda, "cuda:0", 5e-3f, 5e-3f);
@@ -2634,6 +2637,173 @@ int main() {
                 const double rel6 = std::sqrt(d2_6) / std::max(1e-6, std::sqrt(r2_6));
                 std::printf("  [hip:0 Q6_K-2r N=%u beta=0.5] rel_l2=%.6f\n", N, rel6);
                 check(rel6 < 0.01, "hip Q6_K M=1 2r parity");
+            }
+        }
+    }
+
+    // Direct 4x4 Q8_0 & Q4_K VNNI/AVX-VNNI/AVX2 micro-kernel parity (m_cnt=1..4) + op_gemm M=3,6,13
+    {
+        constexpr uint32_t K = 512u;
+        constexpr uint32_t N = 37u; // non-multiple of 4 to test tail rows
+        std::mt19937 rng4(202607);
+        std::uniform_real_distribution<float> dist4(-0.6f, 0.6f);
+        for (si::DType dt : {si::DType::Q8_0, si::DType::Q4_K, si::DType::Q6_K}) {
+            const std::size_t rb = si::dtype_nbytes(dt, K);
+            auto wb = make_valid_ggml_matrix(dt, N, K);
+            std::vector<float> a_f32(4u * K);
+            for (auto& v : a_f32) v = dist4(rng4);
+            std::vector<si::BlockQ8_1> a_q8(4u * (K >> 5));
+            for (uint32_t m = 0; m < 4u; ++m) {
+                si::quantize_row_q8_1(a_f32.data() + m * K, a_q8.data() + m * (K >> 5), K);
+            }
+            const si::BlockQ8_1* ptrs[4] = {
+                a_q8.data() + 0u * (K >> 5), a_q8.data() + 1u * (K >> 5),
+                a_q8.data() + 2u * (K >> 5), a_q8.data() + 3u * (K >> 5),
+            };
+            for (uint32_t mc = 1u; mc <= 4u; ++mc) {
+                float out4[4][4]{};
+                if (dt == si::DType::Q8_0) {
+                    si::vec_dot_q8_0_q8_1_4x4(ptrs, mc, wb.data() + 0 * rb, wb.data() + 1 * rb,
+                                              wb.data() + 2 * rb, wb.data() + 3 * rb, K, out4);
+                } else if (dt == si::DType::Q4_K) {
+                    si::vec_dot_q4_k_q8_1_4x4(ptrs, mc, wb.data() + 0 * rb, wb.data() + 1 * rb,
+                                              wb.data() + 2 * rb, wb.data() + 3 * rb, K, out4);
+                } else {
+                    si::vec_dot_q6_k_q8_1_4x4(ptrs, mc, wb.data() + 0 * rb, wb.data() + 1 * rb,
+                                              wb.data() + 2 * rb, wb.data() + 3 * rb, K, out4);
+                }
+                double d2 = 0.0, r2 = 0.0;
+                for (uint32_t m = 0; m < mc; ++m) {
+                    for (uint32_t r = 0; r < 4u; ++r) {
+                        const float ref = si::vec_dot_quant_f32(dt, a_f32.data() + m * K, wb.data() + r * rb, K);
+                        const double diff = static_cast<double>(out4[m][r]) - static_cast<double>(ref);
+                        d2 += diff * diff;
+                        r2 += static_cast<double>(ref) * static_cast<double>(ref);
+                    }
+                }
+                const double rel = std::sqrt(d2) / std::max(1e-6, std::sqrt(r2));
+                check(rel < 0.015, "4x4 quant kernel parity");
+            }
+            // Also exercise CPU op_gemm at M=3, 6, 13 (covers 4x4 + tail rows + multi-batch)
+            auto db = *cpu->allocate(wb.size());
+            check(cpu->copy_to_device(*db, 0, wb.data(), wb.size()).is_ok(), "4x4 gemm b");
+            for (uint32_t M : {3u, 6u, 13u}) {
+                std::vector<float> ha(M * K);
+                for (auto& v : ha) v = dist4(rng4);
+                auto da = *cpu->allocate(ha.size() * sizeof(float));
+                auto dc = *cpu->allocate(static_cast<std::size_t>(M) * N * sizeof(float));
+                check(cpu->copy_to_device(*da, 0, ha.data(), ha.size() * sizeof(float)).is_ok(), "4x4 gemm a");
+                check(cpu->op_gemm(cpu->default_stream(), *da, *db, *dc,
+                                   {.M = M, .N = N, .K = K, .trans_b = true, .alpha = 1.0f, .beta = 0.0f,
+                                    .b_dtype = dt}).is_ok(), "4x4 cpu op_gemm");
+                std::vector<float> got(static_cast<std::size_t>(M) * N);
+                check(cpu->copy_from_device(got.data(), *dc, 0, got.size() * sizeof(float)).is_ok(), "4x4 gemm c");
+                double d2 = 0.0, r2 = 0.0;
+                for (uint32_t m = 0; m < M; ++m) {
+                    for (uint32_t n = 0; n < N; ++n) {
+                        const float ref = si::vec_dot_quant_f32(dt, ha.data() + m * K, wb.data() + n * rb, K);
+                        const double diff = static_cast<double>(got[m * N + n]) - static_cast<double>(ref);
+                        d2 += diff * diff;
+                        r2 += static_cast<double>(ref) * static_cast<double>(ref);
+                    }
+                }
+                const double rel = std::sqrt(d2) / std::max(1e-6, std::sqrt(r2));
+                std::printf("  [cpu:0 4x4 %s M=%u N=%u] rel_l2=%.6f\n", si::dtype_name(dt), M, N, rel);
+                check(rel < 0.015, "cpu 4x4 op_gemm parity");
+            }
+        }
+    }
+
+    // Verify CPU fused Gate+Up+SiLU/GeGLU and fused QKV at M=1, 3, 5 across Q8_0 / Q4_K / Q6_K / MXFP4 / NVFP4
+    if (cpu) {
+        std::mt19937 rngf(98765);
+        std::uniform_real_distribution<float> distf(-1.0f, 1.0f);
+        constexpr uint32_t H = 256u, FF = 41u, Q_dim = 40u, KV_dim = 24u;
+        const si::DType f_dts[] = {
+            si::DType::Q8_0, si::DType::Q4_K, si::DType::Q6_K, si::DType::MXFP4, si::DType::NVFP4
+        };
+        auto quant_mat = [&](si::DType dt, uint32_t rows, uint32_t cols) {
+            const std::size_t rb = si::dtype_nbytes(dt, cols);
+            std::vector<uint8_t> out(rows * rb);
+            std::vector<float> row(cols);
+            for (uint32_t r = 0; r < rows; ++r) {
+                for (auto& v : row) v = distf(rngf);
+                if (dt == si::DType::Q8_0)       si::quantize_row_q8_0(row.data(), out.data() + r * rb, cols);
+                else if (dt == si::DType::Q4_K)  si::quantize_row_q4_k(row.data(), out.data() + r * rb, cols);
+                else if (dt == si::DType::Q6_K)  si::quantize_row_q6_k(row.data(), out.data() + r * rb, cols);
+                else if (dt == si::DType::MXFP4) si::quantize_row_mxfp4(row.data(), out.data() + r * rb, cols);
+                else                             si::quantize_row_nvfp4(row.data(), out.data() + r * rb, cols);
+            }
+            return out;
+        };
+        for (si::DType dt : f_dts) {
+            const std::size_t rb = si::dtype_nbytes(dt, H);
+            auto wg = quant_mat(dt, FF, H), wu = quant_mat(dt, FF, H);
+            auto wq = quant_mat(dt, Q_dim, H), wk = quant_mat(dt, KV_dim, H), wv = quant_mat(dt, KV_dim, H);
+            auto dbg = *cpu->allocate(wg.size()), dbu = *cpu->allocate(wu.size());
+            auto dbq = *cpu->allocate(wq.size()), dbk = *cpu->allocate(wk.size()), dbv = *cpu->allocate(wv.size());
+            check(cpu->copy_to_device(*dbg, 0, wg.data(), wg.size()).is_ok(), "fused wg");
+            check(cpu->copy_to_device(*dbu, 0, wu.data(), wu.size()).is_ok(), "fused wu");
+            check(cpu->copy_to_device(*dbq, 0, wq.data(), wq.size()).is_ok(), "fused wq");
+            check(cpu->copy_to_device(*dbk, 0, wk.data(), wk.size()).is_ok(), "fused wk");
+            check(cpu->copy_to_device(*dbv, 0, wv.data(), wv.size()).is_ok(), "fused wv");
+            for (uint32_t M : {1u, 3u, 5u}) {
+                std::vector<float> hx(M * H);
+                for (auto& v : hx) v = distf(rngf);
+                auto dx = *cpu->allocate(hx.size() * sizeof(float));
+                check(cpu->copy_to_device(*dx, 0, hx.data(), hx.size() * sizeof(float)).is_ok(), "fused x");
+                auto dact = *cpu->allocate(static_cast<std::size_t>(M) * FF * sizeof(float));
+                for (bool gelu : {false, true}) {
+                    si::Status st = cpu->op_fused_gate_up_silu(cpu->default_stream(), *dx, *dbg, *dbu, *dact,
+                                                               M, FF, H, dt, dt, gelu);
+                    if (st.is_ok()) {
+                        std::vector<float> got(M * FF);
+                        check(cpu->copy_from_device(got.data(), *dact, 0, got.size() * sizeof(float)).is_ok(), "fused act");
+                        double d2 = 0.0, r2 = 0.0;
+                        for (uint32_t m = 0; m < M; ++m) {
+                            for (uint32_t n = 0; n < FF; ++n) {
+                                const float g = si::vec_dot_quant_f32(dt, hx.data() + m * H, wg.data() + n * rb, H);
+                                const float u = si::vec_dot_quant_f32(dt, hx.data() + m * H, wu.data() + n * rb, H);
+                                const float a = gelu
+                                    ? (0.5f * g * (1.0f + std::tanh(0.7978845608028654f * (g + 0.044715f * g * g * g))))
+                                    : (g / (1.0f + std::exp(-g)));
+                                const float ref = a * u;
+                                const double diff = static_cast<double>(got[m * FF + n]) - static_cast<double>(ref);
+                                d2 += diff * diff;
+                                r2 += static_cast<double>(ref) * static_cast<double>(ref);
+                            }
+                        }
+                        const double rel = std::sqrt(d2) / std::max(1e-6, std::sqrt(r2));
+                        check(rel < 0.02, "cpu fused gate+up+act parity");
+                    }
+                }
+                auto dq = *cpu->allocate(static_cast<std::size_t>(M) * Q_dim * sizeof(float));
+                auto dk = *cpu->allocate(static_cast<std::size_t>(M) * KV_dim * sizeof(float));
+                auto dv = *cpu->allocate(static_cast<std::size_t>(M) * KV_dim * sizeof(float));
+                si::Status st_qkv = cpu->op_fused_qkv(cpu->default_stream(), *dx, *dbq, *dbk, *dbv,
+                                                      *dq, *dk, *dv, M, Q_dim, KV_dim, H, dt, dt, dt);
+                if (st_qkv.is_ok()) {
+                    std::vector<float> gq(M * Q_dim), gk(M * KV_dim), gv(M * KV_dim);
+                    check(cpu->copy_from_device(gq.data(), *dq, 0, gq.size() * sizeof(float)).is_ok(), "fused q");
+                    check(cpu->copy_from_device(gk.data(), *dk, 0, gk.size() * sizeof(float)).is_ok(), "fused k");
+                    check(cpu->copy_from_device(gv.data(), *dv, 0, gv.size() * sizeof(float)).is_ok(), "fused v");
+                    auto check_mat = [&](const std::vector<float>& got, const std::vector<uint8_t>& w, uint32_t N) {
+                        double d2 = 0.0, r2 = 0.0;
+                        for (uint32_t m = 0; m < M; ++m) {
+                            for (uint32_t n = 0; n < N; ++n) {
+                                const float ref = si::vec_dot_quant_f32(dt, hx.data() + m * H, w.data() + n * rb, H);
+                                const double diff = static_cast<double>(got[m * N + n]) - static_cast<double>(ref);
+                                d2 += diff * diff;
+                                r2 += static_cast<double>(ref) * static_cast<double>(ref);
+                            }
+                        }
+                        const double rel = std::sqrt(d2) / std::max(1e-6, std::sqrt(r2));
+                        check(rel < 0.015, "cpu fused qkv parity");
+                    };
+                    check_mat(gq, wq, Q_dim);
+                    check_mat(gk, wk, KV_dim);
+                    check_mat(gv, wv, KV_dim);
+                }
             }
         }
     }

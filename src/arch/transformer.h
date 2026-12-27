@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "comm/comm_group.h"
+#include "core/thread_pool.h"
 #include "model/model_config.h"
 #include "model/tokenizer.h"
 #include "plan/planner.h"
@@ -968,6 +969,112 @@ private:
     Status load_inkling2_model(const ModelArchive& archive);
     StatusOr<std::pair<Device*, BufferPtr>> forward_inkling2_trunk(
         Device* cur_dev, BufferPtr h_buf, uint32_t seq_q, uint32_t pos_offset);
+
+    struct Hy4EngramWeights {
+        uint32_t n_ngram = 3u;
+        uint32_t heads_per_ngram = 8u;
+        uint32_t total_heads = 16u;
+        uint32_t head_dim = 96u;
+        PleTableView table{};
+        std::vector<int64_t> multipliers;
+        std::vector<int64_t> head_primes;
+        std::vector<int64_t> head_offsets;
+        std::vector<float> lookup_norm;  // [total_heads, head_dim]
+        WeightBuf kv_w;                  // [(HC + 1) * H, total_heads * head_dim]
+        std::vector<float> kv_b;         // [(HC + 1) * H]
+        std::vector<float> gate_w;       // [HC, H] (norm_key * norm_query)
+        std::vector<float> pre_gamma;    // [H]
+        std::vector<float> hc_scale;     // [HC, H]
+    };
+    struct Hy4LayerWeights {
+        Device* dev = nullptr;
+        Device* ffn_dev = nullptr;
+        bool is_sparse = false;
+        bool is_moe = false;
+        bool has_indexer = false;
+        bool has_engram = false;
+        uint32_t num_heads = 32u;
+        uint32_t window = 0u;
+        float rope_theta = 10000.0f;
+        std::vector<double> rope_inv_freq; // Precomputed [rope_d / 2]
+
+        std::vector<float> attn_hc_fn, attn_hc_base, attn_hc_scale;
+        std::vector<float> ffn_hc_fn, ffn_hc_base, ffn_hc_scale;
+        std::vector<float> input_norm, post_attn_norm, ffn_norm, ffn_post_norm;
+        std::vector<float> q_a_norm, kv_a_norm;
+        std::vector<float> attn_sinks;
+        WeightBuf wq_a, wq_b, wkv_a, w_attn_gate, wo;
+        std::vector<float> k_b_f32;  // [num_heads, kv_lora_rank, qk_nope_head_dim]
+        std::vector<float> v_b_f32;  // [num_heads, v_head_dim, kv_lora_rank]
+
+        // Compressed Indexer (IndexPool)
+        WeightBuf idx_wq_b, idx_wk, idx_weights_proj;
+        std::vector<float> idx_k_norm, idx_kpool_value, idx_kpool_gate, idx_kpool_ape, idx_kpool_norm;
+
+        // Engram layer
+        Hy4EngramWeights engram{};
+
+        // Dense FFN (layer 0) or LatentMoE (layers 1..L-1)
+        WeightBuf w_gate, w_up, w_down;
+        std::vector<float> moe_router_f32;
+        std::vector<float> moe_router_bias;
+        WeightBuf moe_latent_down, moe_latent_up;
+        WeightBuf shexp_gate, shexp_up, shexp_down;
+        std::vector<WeightBuf> gate_exps, up_exps, down_exps;
+        bool host_stacked_exps = false;
+        const void* host_gate_ptr = nullptr;
+        const void* host_up_ptr = nullptr;
+        const void* host_down_ptr = nullptr;
+        DType host_gate_dtype = DType::F32;
+        DType host_up_dtype = DType::F32;
+        DType host_down_dtype = DType::F32;
+        float host_gate_scale = 1.0f;
+        float host_up_scale = 1.0f;
+        float host_down_scale = 1.0f;
+        std::size_t host_gate_eb = 0u;
+        std::size_t host_up_eb = 0u;
+        std::size_t host_down_eb = 0u;
+    };
+    struct Hy4LayerState {
+        std::vector<float> kv_cache;        // [max_seq_len, kv_lora_rank + qk_rope_head_dim]
+        uint32_t kv_len = 0u;
+        std::vector<float> idx_pool_cache;  // [max_groups, idx_hd]
+        std::vector<float> idx_tail_keys;   // [kpool, idx_hd]
+        uint32_t idx_groups = 0u;
+        uint32_t idx_tail_len = 0u;
+        uint32_t idx_tail_start_pos = 0u;
+    };
+    struct Hy4FlashModelData {
+        bool active = false;
+        uint32_t hc_mult = 4u;
+        uint32_t max_seq_len = 0u;
+        std::vector<float> hc_head_fn, hc_head_base;
+        float hc_head_scale = 1.0f;
+        std::vector<int32_t> engram_token_map;
+        int32_t engram_pad_id = 0;
+        std::vector<int32_t> tok_hist;
+        std::vector<Hy4LayerWeights> layers;
+        std::vector<Hy4LayerState> layer_states;
+        std::unordered_map<Device*, BufferPtr> scratch_a;
+        std::unordered_map<Device*, BufferPtr> scratch_c;
+        std::unique_ptr<ThreadPool> pool;
+        struct ForwardScratch {
+            std::vector<float> h_embed, h_streams, sub_in, normed, post_w, sub_out, sub_out_norm;
+            std::vector<float> eng_emb, eng_kv, q_lat, q_resid, q_full, kv_a, attn_gate, q_abs;
+            std::vector<float> iq, ik_raw, ik, iw, attn_ctx;
+            std::vector<float> gate_b, up_b, routed_in, exp_out, e_gate, e_up, e_down, r_probs;
+            std::vector<float> sh_g, sh_u, sh_o, final_h;
+            std::vector<uint8_t> valid_tok;
+            std::vector<std::pair<float, uint32_t>> r_scores;
+            std::vector<std::vector<uint32_t>> selected_keys;
+        } fwd;
+    };
+    Hy4FlashModelData hy4_{};
+    Status load_hy4_flash_model(const ModelArchive& archive);
+    void reset_hy4_flash_state();
+    StatusOr<std::pair<Device*, BufferPtr>> forward_hy4_flash_trunk(
+        Device* cur_dev, BufferPtr h_buf, uint32_t seq_q, uint32_t pos_offset,
+        std::span<const int32_t> tokens);
 
     Qwen4MtpHead qwen4_mtp_{};
     uint32_t mtp_draft_k_ = 3u;

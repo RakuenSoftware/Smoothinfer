@@ -28,10 +28,7 @@ layout(push_constant) uniform Push {
 
 shared vec4 s_sum[4][32];
 
-const float kFp4Lut[16] = float[16](
-    0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
-   -0.0,-0.5,-1.0,-1.5,-2.0,-3.0,-4.0,-6.0
-);
+#include "quant_common.glsl"
 
 const float kIq4NlLut[16] = float[16](
     -127.0, -104.0, -83.0, -65.0, -49.0, -35.0, -22.0, -10.0,
@@ -65,16 +62,6 @@ uint read_u32(uint byte_off) {
 
 float f16_to_f32(uint h) { return unpackHalf2x16(h).x; }
 float bf16_to_f32(uint b) { return uintBitsToFloat(b << 16u); }
-
-float fp8_e4m3_to_f32(uint v) {
-    bool neg = (v & 0x80u) != 0u;
-    uint e = (v >> 3u) & 0x0Fu;
-    uint m = v & 0x07u;
-    float val = (e == 0u)
-        ? (float(m) * (1.0 / 512.0))
-        : ((1.0 + float(m) * 0.125) * exp2(float(int(e) - 7)));
-    return neg ? -val : val;
-}
 
 void get_scale_min_k4(uint j, uint sc_base, out uint d, out uint m) {
     if (j < 4u) {

@@ -30,32 +30,7 @@ layout(push_constant) uniform Push {
     uint kv_dtype;
 } pc;
 
-const float kFp4Lut[16] = float[16](
-     0.0,  0.5,  1.0,  1.5,  2.0,  3.0,  4.0,  6.0,
-    -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0
-);
-
-float fp8_e4m3_pos_to_f32(uint u) {
-    uint v = u & 0x7Fu;
-    uint e = (v >> 3u) & 0xFu;
-    uint m = v & 7u;
-    if (e == 0u) return float(m) * (1.0 / 512.0);
-    return uintBitsToFloat(((e + 120u) << 23u) | (m << 20u));
-}
-
-uint kv_head_words(uint dt, uint hd) {
-    if (dt == 0u) return hd;
-    if (dt == 1u) return hd >> 1u;
-    if (dt == 2u) return 1u + ((hd + 3u) >> 2u);
-    uint lo_w = (((hd + 1u) >> 1u) + 3u) >> 2u;
-    if (dt == 3u) return 1u + lo_w;
-    if (dt == 5u) {
-        uint sc_w = (((hd + 15u) >> 4u) + 3u) >> 2u;
-        return 1u + sc_w + lo_w;
-    }
-    uint hi_w = (((hd + 3u) >> 2u) + 3u) >> 2u;
-    return 1u + lo_w + hi_w;
-}
+#include "quant_common.glsl"
 
 float load_k_elem(uint base_w, uint d, float sc) {
     if (pc.kv_dtype == 0u) return uintBitsToFloat(K[base_w + d]);

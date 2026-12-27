@@ -856,6 +856,122 @@ void test_planner_gemma4_31b_exact_sizing() {
         CHECK(pe4->layers.size() == 42u && pe4->layers.back().attn_device == &cuda);
     }
 
+    // Desktop dGPU + iGPU + CPU (RTX 5080 + Intel UHD 770 Xe-LP + i7-14700K):
+    // 1) Fit-in-dGPU model stays 100% on cuda:0 (must NOT split onto slow iGPU).
+    // 2) Oversized dense model packs cuda:0 first, spilling overflow to faster of {iGPU, CPU}.
+    // 3) Dual dGPU + iGPU + CPU splits across the two dGPUs only (excludes slow iGPU).
+    {
+        si::DeviceInfo igpu_fast{};
+        igpu_fast.id = "vulkan:0";
+        igpu_fast.backend_name = "vulkan";
+        igpu_fast.arch = "xe_lp";
+        igpu_fast.kind = si::DeviceKind::IntegratedGpu;
+        igpu_fast.mem_total_bytes = 36ULL << 30;
+        igpu_fast.mem_avail_bytes = 36ULL << 30;
+        igpu_fast.bw_read_gbps = 65.0; // faster than 50 GB/s CPU
+        igpu_fast.unified_memory = true;
+        igpu_fast.supported_ops = si::OpBit::CoreM0;
+        MockPlanDevice igpu_f(igpu_fast);
+
+        si::DeviceInfo igpu_slow = igpu_fast;
+        igpu_slow.bw_read_gbps = 40.0; // slower than 50 GB/s CPU
+        MockPlanDevice igpu_s(igpu_slow);
+
+        // (1) Fit-in-dGPU model stays 100% on RTX 5080
+        auto p_fit = si::PlacementPlanner::plan(cfg_e4b, {&cuda, &igpu_f, &cpu});
+        CHECK(p_fit.is_ok());
+        if (p_fit) {
+            CHECK(p_fit->cross_device_cuts == 0u);
+            CHECK(p_fit->active_devices.size() == 1u && p_fit->active_devices[0] == &cuda);
+        }
+
+        // (2a) Oversized dense spills overflow to faster iGPU (65 > 50 GB/s)
+        auto p_igpu = si::PlacementPlanner::plan(cfg, {&cuda, &igpu_f, &cpu});
+        CHECK(p_igpu.is_ok());
+        if (p_igpu) {
+            uint32_t n_cuda = 0, n_igpu = 0;
+            for (const auto& lp : p_igpu->layers) {
+                if (lp.attn_device == &cuda) ++n_cuda;
+                else if (lp.attn_device == &igpu_f) ++n_igpu;
+            }
+            CHECK(n_cuda >= 50u && n_igpu > 0u && (n_cuda + n_igpu) == cfg.num_layers);
+        }
+
+        // (2b) Oversized dense spills overflow to faster CPU when iGPU is slower (40 < 50 GB/s)
+        auto p_cpu = si::PlacementPlanner::plan(cfg, {&cuda, &igpu_s, &cpu});
+        CHECK(p_cpu.is_ok());
+        if (p_cpu) {
+            uint32_t n_cuda = 0, n_cpu = 0;
+            for (const auto& lp : p_cpu->layers) {
+                if (lp.attn_device == &cuda) ++n_cuda;
+                else if (lp.attn_device == &cpu) ++n_cpu;
+            }
+            CHECK(n_cuda >= 50u && n_cpu > 0u && (n_cuda + n_cpu) == cfg.num_layers);
+        }
+
+        // (2c) Unprobed (--inspect / --no-probe) Intel UHD 770 (xe_lp) + CPU must spill to cpu:0 & keep lm_head on cuda:0
+        si::DeviceInfo igpu_unprobed = igpu_fast;
+        igpu_unprobed.bw_read_gbps = 0.0;
+        si::DeviceInfo cpu_unprobed = cpu_info;
+        cpu_unprobed.bw_read_gbps = 0.0;
+        MockPlanDevice igpu_u(igpu_unprobed), cpu_u(cpu_unprobed);
+        auto p_unprobed = si::PlacementPlanner::plan(cfg, {&cuda, &igpu_u, &cpu_u});
+        CHECK(p_unprobed.is_ok());
+        if (p_unprobed) {
+            uint32_t n_cuda = 0, n_cpu = 0;
+            for (const auto& lp : p_unprobed->layers) {
+                if (lp.attn_device == &cuda) ++n_cuda;
+                else if (lp.attn_device == &cpu_u) ++n_cpu;
+            }
+            CHECK(n_cuda >= 50u && n_cpu > 0u && (n_cuda + n_cpu) == cfg.num_layers);
+            CHECK(p_unprobed->lm_head_device == &cuda);
+        }
+
+        // (2d) Inverted APU hybrid (i7-14700K CPU > UHD 770 xe_lp) selects cpu:0 primary + vulkan:0 co-prefill,
+        // while AMD APU (780M > Zen 4) stays vulkan:0 primary + cpu:0 co-prefill.
+        {
+            si::DeviceInfo cpu_g1 = cpu_info;
+            cpu_g1.coherent_host_group_id = 1u;
+            cpu_g1.bw_read_gbps = 115.0;
+            si::DeviceInfo uhd_g1 = igpu_fast;
+            uhd_g1.coherent_host_group_id = 1u;
+            uhd_g1.bw_read_gbps = 17.0;
+            MockPlanDevice c_intel(cpu_g1), g_uhd(uhd_g1);
+            si::PlacementOptions apu_opts{};
+            apu_opts.enable_apu_hybrid = true;
+            auto p_inv = si::PlacementPlanner::plan(cfg_e4b, {&g_uhd, &c_intel}, apu_opts);
+            CHECK(p_inv.is_ok());
+            if (p_inv) {
+                CHECK(p_inv->parallel_mode == "single");
+                CHECK(p_inv->layers.front().attn_device == &c_intel);
+                CHECK(p_inv->layers.front().co_prefill_device == nullptr);
+            }
+            si::DeviceInfo cpu_zen4 = cpu_g1; cpu_zen4.bw_read_gbps = 42.0;
+            si::DeviceInfo r780m = uhd_g1; r780m.arch = "gfx1103"; r780m.bw_read_gbps = 71.0;
+            MockPlanDevice c_amd(cpu_zen4), g_780m(r780m);
+            auto p_amd = si::PlacementPlanner::plan(cfg_e4b, {&g_780m, &c_amd}, apu_opts);
+            CHECK(p_amd.is_ok());
+            if (p_amd) {
+                CHECK(p_amd->parallel_mode == "apu_hybrid");
+                CHECK(p_amd->layers.front().attn_device == &g_780m);
+                CHECK(p_amd->layers.front().co_prefill_device == &c_amd);
+            }
+        }
+
+        // (3) Dual dGPU + iGPU + CPU splits across dGPUs only
+        si::DeviceInfo cuda1_info = cuda_info;
+        cuda1_info.id = "cuda:1";
+        cuda1_info.device_index = 1;
+        MockPlanDevice cuda1(cuda1_info);
+        auto p_2dgpu = si::PlacementPlanner::plan(cfg_e4b, {&cuda, &cuda1, &igpu_f, &cpu});
+        CHECK(p_2dgpu.is_ok());
+        if (p_2dgpu) {
+            for (const auto& lp : p_2dgpu->layers) {
+                CHECK(lp.attn_device == &cuda || lp.attn_device == &cuda1);
+            }
+        }
+    }
+
     // HIP 24 GiB dense spill (Gemma 4 31B Q8_0: 29 GiB layers + 1.4 GiB lm_head + F16 KV cache)
     // must reserve per-layer KV + HIP staging headroom so layer uploads never OOM (<= 41 GPU layers).
     si::DeviceInfo hip_info = cuda_info;

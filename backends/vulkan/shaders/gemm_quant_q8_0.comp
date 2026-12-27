@@ -7,7 +7,7 @@
 // - 128-bit vec4 A4[] activation loads (4x fewer load instructions for A).
 // - 2 output columns per Wave32 (8 cols/WG) reusing activation A in registers.
 // - Zero shared memory, zero workgroup barriers (uses hardware subgroupAdd).
-layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+layout(local_size_x = 32, local_size_x_id = 1, local_size_y = 4, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) readonly buffer BufA { vec4 A4[]; };
 layout(set = 0, binding = 1) readonly buffer BufB { uint B[]; };
@@ -43,7 +43,7 @@ void main() {
     float acc0 = 0.0;
     float acc1 = 0.0;
 
-    for (uint p = lane; p < nb_pairs; p += 32u) {
+    for (uint p = lane; p < nb_pairs; p += gl_WorkGroupSize.x) {
         uint ab4 = a4_row + (p << 4u); // p * 16 vec4s = p * 64 floats
         uint wp0 = base0 + p * 17u;
         uint wp1 = base1 + p * 17u;

@@ -1,3 +1,4 @@
+#include <random>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -450,6 +451,104 @@ int main() {
             check(diff_ref < 1e-5f, "fused matches unfused");
             check(diff_gpu_q < 1e-4f && diff_gpu_k < 1e-4f, "GPU QK-Norm-RoPE parity");
         }
+    }
+
+    // CPU AVX2/AVX-512 NVFP4 KV attention (M=6 speculative verify) + vectorized scale_add / bias_add / softmax
+    {
+        const uint32_t seq_q = 6, seq_kv = 24, nh = 8, nkvh = 2, hd = 128;
+        std::mt19937 rng_c(4242);
+        std::uniform_real_distribution<float> dist_c(-0.5f, 0.5f);
+        std::vector<float> hq(seq_q * nh * hd), hk(seq_kv * nkvh * hd), hv(seq_kv * nkvh * hd);
+        for (auto& x : hq) x = dist_c(rng_c);
+        for (auto& x : hk) x = dist_c(rng_c);
+        for (auto& x : hv) x = dist_c(rng_c);
+
+        auto run_attn = [&](si::Device* dev, si::KVDType kv_dt, std::vector<float>& out) {
+            const std::size_t kv_bytes = static_cast<std::size_t>(seq_kv) * nkvh * si::kv_head_stride_bytes(kv_dt, hd);
+            auto bq = *dev->allocate(hq.size() * 4);
+            auto bk_f32 = *dev->allocate(hk.size() * 4);
+            auto bv_f32 = *dev->allocate(hv.size() * 4);
+            auto bk = *dev->allocate(kv_bytes);
+            auto bv = *dev->allocate(kv_bytes);
+            auto bo = *dev->allocate(hq.size() * 4);
+            check(dev->copy_to_device(*bq, 0, hq.data(), bq->size_bytes()).is_ok(), "nvfp4_m6 up q");
+            check(dev->copy_to_device(*bk_f32, 0, hk.data(), bk_f32->size_bytes()).is_ok(), "nvfp4_m6 up k");
+            check(dev->copy_to_device(*bv_f32, 0, hv.data(), bv_f32->size_bytes()).is_ok(), "nvfp4_m6 up v");
+            check(dev->op_kv_store(dev->default_stream(), *bk_f32, *bv_f32, *bk, *bv,
+                                   {.seq_q = seq_kv, .n_kv_heads = nkvh, .head_dim = hd,
+                                    .dst_pos_offset = 0, .kv_dtype = kv_dt}).is_ok(), "nvfp4_m6 kv_store");
+            check(dev->op_attention(dev->default_stream(), *bq, *bk, *bv, *bo,
+                                    {.seq_q = seq_q, .seq_kv = seq_kv, .n_heads = nh, .n_kv_heads = nkvh,
+                                     .head_dim = hd, .pos_offset = seq_kv - seq_q, .scale = 0.0f,
+                                     .causal = true, .kv_dtype = kv_dt}).is_ok(), "nvfp4_m6 attn");
+            check(dev->synchronize().is_ok(), "nvfp4_m6 sync");
+            out.resize(hq.size());
+            check(dev->copy_from_device(out.data(), *bo, 0, bo->size_bytes()).is_ok(), "nvfp4_m6 dl o");
+        };
+
+        std::vector<float> ref_f32, cpu_nvfp4;
+        run_attn(cpu, si::KVDType::F32, ref_f32);
+        run_attn(cpu, si::KVDType::NVFP4, cpu_nvfp4);
+        const float q_err = max_abs_diff(ref_f32, cpu_nvfp4);
+        float gpu_diff = 0.0f;
+        if (gpu) {
+            std::vector<float> gpu_nvfp4;
+            run_attn(gpu, si::KVDType::NVFP4, gpu_nvfp4);
+            gpu_diff = max_abs_diff(cpu_nvfp4, gpu_nvfp4);
+        }
+        std::printf("  [CPU NVFP4 M=6 attn] vs_f32=%.6f cpu_vs_%s=%.6f\n",
+                    q_err, gpu ? gpu->info().id.c_str() : "none", gpu_diff);
+        check(q_err < 0.08f, "CPU NVFP4 M=6 attention matches F32");
+        check(gpu_diff < 1e-3f, "CPU vs GPU NVFP4 M=6 attention parity");
+
+        // Vectorized CPU scale_add, bias_add, and odd-width softmax parity
+        const uint32_t rows = 5, cols = 131;
+        std::vector<float> hx(rows * cols), hy(rows * cols), hb(cols);
+        for (auto& v : hx) v = dist_c(rng_c);
+        for (auto& v : hy) v = dist_c(rng_c);
+        for (auto& v : hb) v = dist_c(rng_c);
+        auto bx = *cpu->allocate(hx.size() * 4);
+        auto by = *cpu->allocate(hy.size() * 4);
+        auto bb = *cpu->allocate(hb.size() * 4);
+        check(cpu->copy_to_device(*bx, 0, hx.data(), bx->size_bytes()).is_ok(), "simd up x");
+        check(cpu->copy_to_device(*by, 0, hy.data(), by->size_bytes()).is_ok(), "simd up y");
+        check(cpu->copy_to_device(*bb, 0, hb.data(), bb->size_bytes()).is_ok(), "simd up b");
+        check(cpu->op_scale_add(cpu->default_stream(), *bx, *by, {.count = static_cast<uint32_t>(hx.size()), .scale = 0.37f}).is_ok(), "scale_add");
+        std::vector<float> got_sa(hx.size());
+        check(cpu->copy_from_device(got_sa.data(), *by, 0, by->size_bytes()).is_ok(), "dl sa");
+        float max_sa = 0.0f;
+        for (std::size_t i = 0; i < hx.size(); ++i) {
+            max_sa = std::max(max_sa, std::fabs(got_sa[i] - (hy[i] + 0.37f * hx[i])));
+        }
+        check(max_sa < 1e-5f, "CPU SIMD scale_add parity");
+
+        check(cpu->op_bias_add(cpu->default_stream(), *bb, *bx, {.rows = rows, .cols = cols}).is_ok(), "bias_add");
+        std::vector<float> got_ba(hx.size());
+        check(cpu->copy_from_device(got_ba.data(), *bx, 0, bx->size_bytes()).is_ok(), "dl ba");
+        float max_ba = 0.0f;
+        for (uint32_t r = 0; r < rows; ++r) {
+            for (uint32_t c = 0; c < cols; ++c) {
+                max_ba = std::max(max_ba, std::fabs(got_ba[r * cols + c] - (hx[r * cols + c] + hb[c])));
+            }
+        }
+        check(max_ba < 1e-5f, "CPU SIMD bias_add parity");
+
+        auto bsm = *cpu->allocate(hx.size() * 4);
+        check(cpu->op_softmax(cpu->default_stream(), *bx, *bsm, {.rows = rows, .cols = cols}).is_ok(), "softmax");
+        std::vector<float> got_sm(hx.size());
+        check(cpu->copy_from_device(got_sm.data(), *bsm, 0, bsm->size_bytes()).is_ok(), "dl sm");
+        float max_sm = 0.0f;
+        for (uint32_t r = 0; r < rows; ++r) {
+            float mx = -1e30f;
+            for (uint32_t c = 0; c < cols; ++c) mx = std::max(mx, got_ba[r * cols + c]);
+            float sum = 0.0f;
+            for (uint32_t c = 0; c < cols; ++c) sum += std::exp(got_ba[r * cols + c] - mx);
+            for (uint32_t c = 0; c < cols; ++c) {
+                const float ref = std::exp(got_ba[r * cols + c] - mx) / sum;
+                max_sm = std::max(max_sm, std::fabs(got_sm[r * cols + c] - ref));
+            }
+        }
+        check(max_sm < 1e-5f, "CPU SIMD softmax parity");
     }
 
     if (g_fail == 0) {

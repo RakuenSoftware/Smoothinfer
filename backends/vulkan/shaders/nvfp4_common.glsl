@@ -3,6 +3,8 @@
 #ifndef SI_VK_NVFP4_COMMON_GLSL
 #define SI_VK_NVFP4_COMMON_GLSL
 
+#include "quant_common.glsl"
+
 shared uint sNvfp4Pair[256u];
 const uint kFp4HiByte[8] = uint[8](0x00u, 0x38u, 0x3Cu, 0x3Eu, 0x40u, 0x42u, 0x44u, 0x46u);
 
@@ -17,14 +19,6 @@ uint make_nvfp4_pair(uint b8) {
 vec2 pair_f32(uint b8) {
     uint u = sNvfp4Pair[b8];
     return vec2(uint16BitsToFloat16(u16vec2(uint16_t(u & 0xFFFFu), uint16_t(u >> 16u))));
-}
-
-float fp8_e4m3_pos_to_f32(uint u) {
-    uint v = u & 0x7Fu;
-    uint e = (v >> 3u) & 0x0Fu;
-    uint m = v & 0x07u;
-    if (e == 0u) return float(m) * (1.0 / 512.0);
-    return uintBitsToFloat(((e + 120u) << 23u) | (m << 20u));
 }
 
 float dot8_fast(vec4 x0, vec4 x1, uint w) {

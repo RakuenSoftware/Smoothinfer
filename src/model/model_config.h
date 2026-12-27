@@ -155,21 +155,33 @@ struct ModelConfig {
     uint32_t hc_count = 0;               // 0 or 1 = standard residual; >1 (e.g. 3 or 4) = HC streams
     uint32_t hc_low_rank = 0;            // Qwen4 dynamic low-rank gate waist (e.g. 256)
     bool hc_static = false;              // NemoChonk static stream read/write/mix matrices
+    float hc_eps = 1e-6f;                // Hy4.1-flash iHC epsilon added to sigmoid pre/post weights
+    float hc_magnitude = 2.0f;           // Hy4.1-flash iHC post-branch sigmoid scale
+    float swiglu_limit = 0.0f;           // Hy4.1-flash routed-expert SwiGLU clamp (>0 enables)
     uint32_t nextn_predict_layers = 0;   // Trailing MTP draft blocks excluded from trunk
 
-    // Qwen4-Exp QSA Sparse Attention Indexer metadata
+    // Per-layer query head counts (Hy4.1-flash: 32 sparse / 64 SWA)
+    std::vector<uint32_t> layer_num_heads;
+
+    // Qwen4-Exp / Hy4.1-flash Sparse Attention Indexer metadata
     uint32_t indexer_head_count = 0;
     uint32_t indexer_head_dim = 0;
     uint32_t indexer_top_k = 0;
     uint32_t indexer_compress_ratio = 0;
+    bool indexer_kpool_select_tail = true;
+    std::vector<uint8_t> layer_is_indexer_full;
 
-    // Qwen4-Exp Per-Layer Embeddings (PLE) n-gram hash table metadata
+    // Qwen4-Exp PLE / Hy4.1-flash Engram n-gram hash table metadata
     std::vector<uint32_t> ple_layers;
     uint32_t ple_ngram_size = 0;
     uint32_t ple_heads_per_ngram = 0;
     uint32_t ple_conv_kernel = 0;
     uint32_t ple_embed_dim = 0;
     int32_t ple_eos_token_id = -1;
+    int32_t engram_pad_id = -1;
+    uint32_t engram_seed = 0;
+    bool engram_fp8_round_trip = false;
+    std::vector<int32_t> engram_token_map;
     std::vector<int64_t> ple_layer_multipliers;
     std::vector<int64_t> ple_head_offsets;
     std::vector<int64_t> ple_head_vocab_sizes;
@@ -200,8 +212,17 @@ struct ModelConfig {
 
     bool is_moe() const noexcept { return num_experts > 0 && num_experts_per_tok > 0; }
     bool is_mla() const noexcept { return kv_lora_rank > 0; }
-    bool is_hc() const noexcept { return hc_count > 1; }
+    bool is_hc() const noexcept { return hc_count > 1 && !is_hy4_flash(); }
     bool is_inkling2() const noexcept { return arch == "inkling2"; }
+    bool is_hy4_flash() const noexcept { return arch == "hy_v4_flash"; }
+    uint32_t layer_n_heads(uint32_t l) const noexcept {
+        return (l < layer_num_heads.size() && layer_num_heads[l] > 0u) ? layer_num_heads[l] : num_heads;
+    }
+    bool layer_has_indexer(uint32_t l) const noexcept {
+        if (indexer_top_k == 0u) return false;
+        if (l < layer_is_indexer_full.size()) return layer_is_indexer_full[l] != 0u;
+        return is_full_attn_layer(l);
+    }
     bool has_loop() const noexcept {
         return loop_num_passes > 1u && loop_core_end > loop_core_start && loop_core_end <= num_layers;
     }

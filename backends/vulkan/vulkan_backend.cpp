@@ -88,6 +88,16 @@ std::string infer_vk_arch(uint32_t vendor_id, uint32_t device_id, const char* de
         if (device_id == 0x150e || (dev_name && std::strstr(dev_name, "STRIX"))) return "gfx1150";
         if (device_id == 0x744c) return "gfx1100";
         if (device_id == 0x66a1 || device_id == 0x66af) return "gfx906";
+    } else if (vendor_id == 0x8086) {
+        if (device_id == 0xA780 || device_id == 0xA782 || device_id == 0xA783 ||
+            device_id == 0xA788 || device_id == 0xA78A || device_id == 0xA78B ||
+            device_id == 0x4680 || device_id == 0x4682 || device_id == 0x4690 || device_id == 0x4692 ||
+            (dev_name && std::strstr(dev_name, "UHD Graphics 7"))) return "xe_lp";
+        if (device_id == 0x7D55 || device_id == 0x7D51 || device_id == 0x7DD5 ||
+            (dev_name && std::strstr(dev_name, "Arc(tm) Graphics"))) return "xe_lpg";
+        if (device_id == 0x56A0 || device_id == 0x56A1 || device_id == 0x56A5 || device_id == 0x56A6 ||
+            device_id == 0xE20B || device_id == 0xE20C ||
+            (dev_name && (std::strstr(dev_name, "Arc(tm) A") || std::strstr(dev_name, "Arc(tm) B")))) return "xe_hpg";
     }
     char buf[48];
     std::snprintf(buf, sizeof(buf), "vk_%04x_%04x", vendor_id, device_id);
@@ -332,12 +342,21 @@ public:
         feat2_q.pNext = &vk11_q;
         vkGetPhysicalDeviceFeatures2(phys_, &feat2_q);
 
-        has_subgroup_size_32_ = dev_vk13 &&
-                                (vk13_q.subgroupSizeControl == VK_TRUE) &&
-                                (vk13_q.computeFullSubgroups == VK_TRUE) &&
+        const bool has_sg_ctrl = dev_vk13 &&
+                                 (vk13_q.subgroupSizeControl == VK_TRUE) &&
+                                 (vk13_q.computeFullSubgroups == VK_TRUE) &&
+                                 ((sg_ctrl_props.requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT) != 0u);
+        has_subgroup_size_32_ = has_sg_ctrl &&
                                 (sg_ctrl_props.minSubgroupSize <= 32u) &&
-                                (sg_ctrl_props.maxSubgroupSize >= 32u) &&
-                                ((sg_ctrl_props.requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT) != 0u);
+                                (sg_ctrl_props.maxSubgroupSize >= 32u);
+        // On Intel Xe-LP/LPG (128 GRFs/thread), forcing SIMD32 spills 60-600 registers/loop;
+        // specialize quant GEMV to SIMD16 and heavy Q6_K/QKV-Q4K/multi-row shaders to SIMD8!
+        const bool is_intel_gpu = (props.vendorID == 0x8086);
+        const bool intel_has_sg8  = is_intel_gpu && has_sg_ctrl && sg_ctrl_props.minSubgroupSize <= 8u  && sg_ctrl_props.maxSubgroupSize >= 8u;
+        const bool intel_has_sg16 = is_intel_gpu && has_sg_ctrl && sg_ctrl_props.minSubgroupSize <= 16u && sg_ctrl_props.maxSubgroupSize >= 16u;
+        gemv_sg_ = intel_has_sg8 ? 8u : (intel_has_sg16 ? 16u : 32u);
+        mrow_sg_ = gemv_sg_;
+        const uint32_t attn_sg = intel_has_sg16 ? 16u : (has_subgroup_size_32_ ? 32u : 0u);
 
         bool enable_coop = false;
         if (has_coop_ext && coop_feat_q.cooperativeMatrix == VK_TRUE &&
@@ -366,10 +385,15 @@ public:
                 }
             }
         }
+        if (const char* dw = std::getenv("SI_VK_DISABLE_WMMA"); dw && dw[0] == '1') {
+            enable_coop = false;
+        }
         if (enable_coop) {
             enabled_exts.push_back(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
         }
         has_wmma_f16_ = enable_coop;
+        has_fp16_storage_ = (vk12_q.shaderFloat16 == VK_TRUE) && (vk11_q.storageBuffer16BitAccess == VK_TRUE);
+        has_fp16_mrow_ = has_subgroup_size_32_ && has_fp16_storage_;
         const bool want_push_desc = (avail_exts.count(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME) > 0);
         if (want_push_desc) {
             enabled_exts.push_back(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
@@ -484,32 +508,43 @@ public:
         if (!(st = create_pipeline(spirv::add_spv, spirv::add_spv_words, 3, 4, pipe_add_))) return st;
         if (!(st = create_pipeline(spirv::add_rmsnorm_spv, spirv::add_rmsnorm_spv_words, 5, 16, pipe_add_rmsnorm_, w32))) return st;
         if (!(st = create_pipeline(spirv::argmax_spv, spirv::argmax_spv_words, 2, 4, pipe_argmax_, w32))) return st;
-        if (!(st = create_pipeline(spirv::f32_to_f16_spv, spirv::f32_to_f16_spv_words, 2, 4, pipe_f32_to_f16_))) return st;
         if (!(st = create_pipeline(spirv::silu_mul_spv, spirv::silu_mul_spv_words, 3, 8, pipe_silu_mul_))) return st;
-        if (!(st = create_pipeline(spirv::silu_mul_f16_spv, spirv::silu_mul_f16_spv_words, 4, 8, pipe_silu_mul_f16_))) return st;
+        if (has_fp16_storage_) {
+            if (!create_pipeline(spirv::f32_to_f16_spv, spirv::f32_to_f16_spv_words, 2, 4, pipe_f32_to_f16_) ||
+                !create_pipeline(spirv::silu_mul_f16_spv, spirv::silu_mul_f16_spv_words, 4, 8, pipe_silu_mul_f16_)) {
+                has_fp16_storage_ = false;
+                has_fp16_mrow_ = false;
+                has_wmma_f16_ = false;
+            }
+        }
         if (!(st = create_pipeline(spirv::rmsnorm_spv, spirv::rmsnorm_spv_words, 3, 16, pipe_rmsnorm_, w32))) return st;
         if (!(st = create_pipeline(spirv::softmax_spv, spirv::softmax_spv_words, 2, 8, pipe_softmax_))) return st;
         if (!(st = create_pipeline(spirv::rope_spv, spirv::rope_spv_words, 2, 28, pipe_rope_))) return st;
         if (!(st = create_pipeline(spirv::gemm_spv, spirv::gemm_spv_words, 3, 24, pipe_gemm_))) return st;
-        if (!(st = create_pipeline(spirv::gemm_quant_spv, spirv::gemm_quant_spv_words, 4, 32, pipe_gemm_quant_, w32))) return st;
+        if (!(st = create_pipeline(spirv::gemm_quant_spv, spirv::gemm_quant_spv_words, 4, 32, pipe_gemm_quant_, is_intel_gpu ? 0u : w32))) return st;
         if (has_subgroup_size_32_) {
-            if (!(st = create_pipeline(spirv::gemm_quant_q8_0_spv, spirv::gemm_quant_q8_0_spv_words, 3, 24, pipe_gemm_quant_q8_0_, 32u))) return st;
-            if (!(st = create_pipeline(spirv::gemm_quant_q4_k_spv, spirv::gemm_quant_q4_k_spv_words, 3, 24, pipe_gemm_quant_q4_k_, 32u))) return st;
-            if (!(st = create_pipeline(spirv::gemm_quant_q6_k_spv, spirv::gemm_quant_q6_k_spv_words, 3, 24, pipe_gemm_quant_q6_k_, 32u))) return st;
-            if (!(st = create_pipeline(spirv::gemm_quant_nvfp4_spv, spirv::gemm_quant_nvfp4_spv_words, 3, 24, pipe_gemm_quant_nvfp4_, 32u))) return st;
-            for (uint32_t m_spec = 4u; m_spec <= 8u; ++m_spec) {
-                if (!(st = create_pipeline(spirv::gemm_quant_q8_0_mrow_spv, spirv::gemm_quant_q8_0_mrow_spv_words, 3, 24, pipe_gemm_quant_q8_0_mrow_[m_spec - 4u], 32u, true, m_spec))) return st;
-                if (!(st = create_pipeline(spirv::gemm_quant_q4_k_mrow_spv, spirv::gemm_quant_q4_k_mrow_spv_words, 3, 24, pipe_gemm_quant_q4_k_mrow_[m_spec - 4u], 32u, true, m_spec))) return st;
-                if (!(st = create_pipeline(spirv::gemm_quant_q6_k_mrow_spv, spirv::gemm_quant_q6_k_mrow_spv_words, 3, 24, pipe_gemm_quant_q6_k_mrow_[m_spec - 4u], 32u, true, m_spec))) return st;
-                if (!(st = create_pipeline(spirv::gemm_quant_nvfp4_mrow_spv, spirv::gemm_quant_nvfp4_mrow_spv_words, 3, 24, pipe_gemm_quant_nvfp4_mrow_[m_spec - 4u], 32u, true, m_spec))) return st;
+            if (!(st = create_pipeline(spirv::gemm_quant_q8_0_spv, spirv::gemm_quant_q8_0_spv_words, 3, 24, pipe_gemm_quant_q8_0_, gemv_sg_, false, 0u, true, gemv_sg_))) return st;
+            if (!(st = create_pipeline(spirv::gemm_quant_q4_k_spv, spirv::gemm_quant_q4_k_spv_words, 3, 24, pipe_gemm_quant_q4_k_, gemv_sg_, false, 0u, true, gemv_sg_))) return st;
+            if (!(st = create_pipeline(spirv::gemm_quant_q6_k_spv, spirv::gemm_quant_q6_k_spv_words, 3, 24, pipe_gemm_quant_q6_k_, mrow_sg_, false, 0u, true, mrow_sg_))) return st;
+            if (!(st = create_pipeline(spirv::gemm_quant_nvfp4_spv, spirv::gemm_quant_nvfp4_spv_words, 3, 24, pipe_gemm_quant_nvfp4_, gemv_sg_, false, 0u, true, gemv_sg_))) return st;
+            if (has_fp16_mrow_) {
+                for (uint32_t m_spec = 4u; m_spec <= 8u; ++m_spec) {
+                    if (!create_pipeline(spirv::gemm_quant_q8_0_mrow_spv, spirv::gemm_quant_q8_0_mrow_spv_words, 3, 24, pipe_gemm_quant_q8_0_mrow_[m_spec - 4u], mrow_sg_, true, m_spec, true, mrow_sg_) ||
+                        !create_pipeline(spirv::gemm_quant_q4_k_mrow_spv, spirv::gemm_quant_q4_k_mrow_spv_words, 3, 24, pipe_gemm_quant_q4_k_mrow_[m_spec - 4u], mrow_sg_, true, m_spec, true, mrow_sg_) ||
+                        !create_pipeline(spirv::gemm_quant_q6_k_mrow_spv, spirv::gemm_quant_q6_k_mrow_spv_words, 3, 24, pipe_gemm_quant_q6_k_mrow_[m_spec - 4u], mrow_sg_, true, m_spec, true, mrow_sg_) ||
+                        !create_pipeline(spirv::gemm_quant_nvfp4_mrow_spv, spirv::gemm_quant_nvfp4_mrow_spv_words, 3, 24, pipe_gemm_quant_nvfp4_mrow_[m_spec - 4u], mrow_sg_, true, m_spec, true, mrow_sg_)) {
+                        has_fp16_mrow_ = false;
+                        break;
+                    }
+                }
             }
-            if (!(st = create_pipeline(spirv::gemm_quant_qkv_q4_k_spv, spirv::gemm_quant_qkv_q4_k_spv_words, 7, 12, pipe_qkv_q4_k_[0], 32u, true, 0u))) return st;
-            if (!(st = create_pipeline(spirv::gemm_quant_qkv_q4_k_spv, spirv::gemm_quant_qkv_q4_k_spv_words, 7, 12, pipe_qkv_q4_k_[1], 32u, true, 1u))) return st;
-            if (!(st = create_pipeline(spirv::gemm_quant_qkv_q8_0_spv, spirv::gemm_quant_qkv_q8_0_spv_words, 7, 12, pipe_qkv_q8_0_, 32u))) return st;
-            if (!(st = create_pipeline(spirv::gemm_quant_gate_up_silu_q4_k_spv, spirv::gemm_quant_gate_up_silu_q4_k_spv_words, 4, 12, pipe_gate_up_silu_q4_k_, 32u))) return st;
-            if (!(st = create_pipeline(spirv::gemm_quant_gate_up_silu_q8_0_spv, spirv::gemm_quant_gate_up_silu_q8_0_spv_words, 4, 12, pipe_gate_up_silu_q8_0_, 32u))) return st;
-            if (!(st = create_pipeline(spirv::gemm_quant_gate_up_silu_nvfp4_spv, spirv::gemm_quant_gate_up_silu_nvfp4_spv_words, 4, 12, pipe_gate_up_silu_nvfp4_, 32u))) return st;
-            if (!(st = create_pipeline(spirv::gemm_quant_qkv_nvfp4_spv, spirv::gemm_quant_qkv_nvfp4_spv_words, 7, 12, pipe_qkv_nvfp4_, 32u))) return st;
+            if (!(st = create_pipeline(spirv::gemm_quant_qkv_q4_k_spv, spirv::gemm_quant_qkv_q4_k_spv_words, 7, 12, pipe_qkv_q4_k_[0], mrow_sg_, true, 0u, true, mrow_sg_))) return st;
+            if (!(st = create_pipeline(spirv::gemm_quant_qkv_q4_k_spv, spirv::gemm_quant_qkv_q4_k_spv_words, 7, 12, pipe_qkv_q4_k_[1], mrow_sg_, true, 1u, true, mrow_sg_))) return st;
+            if (!(st = create_pipeline(spirv::gemm_quant_qkv_q8_0_spv, spirv::gemm_quant_qkv_q8_0_spv_words, 7, 12, pipe_qkv_q8_0_, gemv_sg_, false, 0u, true, gemv_sg_))) return st;
+            if (!(st = create_pipeline(spirv::gemm_quant_gate_up_silu_q4_k_spv, spirv::gemm_quant_gate_up_silu_q4_k_spv_words, 4, 12, pipe_gate_up_silu_q4_k_, gemv_sg_, false, 0u, true, gemv_sg_))) return st;
+            if (!(st = create_pipeline(spirv::gemm_quant_gate_up_silu_q8_0_spv, spirv::gemm_quant_gate_up_silu_q8_0_spv_words, 4, 12, pipe_gate_up_silu_q8_0_, gemv_sg_, false, 0u, true, gemv_sg_))) return st;
+            if (!(st = create_pipeline(spirv::gemm_quant_gate_up_silu_nvfp4_spv, spirv::gemm_quant_gate_up_silu_nvfp4_spv_words, 4, 12, pipe_gate_up_silu_nvfp4_, gemv_sg_, false, 0u, true, gemv_sg_))) return st;
+            if (!(st = create_pipeline(spirv::gemm_quant_qkv_nvfp4_spv, spirv::gemm_quant_qkv_nvfp4_spv_words, 7, 12, pipe_qkv_nvfp4_, gemv_sg_, false, 0u, true, gemv_sg_))) return st;
         }
         if (has_wmma_f16_) {
             for (uint32_t dt = 0u; dt < 12u; ++dt) {
@@ -534,12 +569,16 @@ public:
                              create_pipeline(spirv::attention_prefill_wmma_hd512_spv, spirv::attention_prefill_wmma_hd512_spv_words,
                                              4, 44, pipe_attention_prefill_wmma_512_, 32u).is_ok();
         }
-        if (!(st = create_pipeline(spirv::attention_spv, spirv::attention_spv_words, 4, 44, pipe_attention_, w32, true, 8u))) return st;
-        if (!(st = create_pipeline(spirv::attention_spv, spirv::attention_spv_words, 4, 44, pipe_attention_512_, w32, true, 16u))) return st;
-        if (!(st = create_pipeline(spirv::attention_prefill_spv, spirv::attention_prefill_spv_words, 4, 44, pipe_attention_prefill_, w32))) return st;
-        if (!(st = create_pipeline(spirv::attention_splitk_spv, spirv::attention_splitk_spv_words, 5, 36, pipe_attention_splitk_, w32, true, 8u))) return st;
-        if (!(st = create_pipeline(spirv::attention_splitk_spv, spirv::attention_splitk_spv_words, 5, 36, pipe_attention_splitk_512_, w32, true, 16u))) return st;
-        if (has_subgroup_size_32_) {
+        const uint32_t attn_steps_256 = (attn_sg > 0u) ? (256u / attn_sg) : 8u;
+        const uint32_t attn_steps_512 = (attn_sg > 0u) ? (512u / attn_sg) : 16u;
+        const uint32_t attn_sg_val    = (attn_sg > 0u) ? attn_sg : 32u;
+        if (!(st = create_pipeline(spirv::attention_spv, spirv::attention_spv_words, 4, 44, pipe_attention_, attn_sg, true, attn_steps_256, true, attn_sg_val))) return st;
+        if (!(st = create_pipeline(spirv::attention_spv, spirv::attention_spv_words, 4, 44, pipe_attention_512_, attn_sg, true, attn_steps_512, true, attn_sg_val))) return st;
+        if (!(st = create_pipeline(spirv::attention_prefill_spv, spirv::attention_prefill_spv_words, 4, 44, pipe_attention_prefill_, attn_sg, true, attn_steps_256, true, attn_sg_val))) return st;
+        if (!(st = create_pipeline(spirv::attention_splitk_spv, spirv::attention_splitk_spv_words, 5, 36, pipe_attention_splitk_, attn_sg, true, attn_steps_256, true, attn_sg_val))) return st;
+        if (!(st = create_pipeline(spirv::attention_splitk_spv, spirv::attention_splitk_spv_words, 5, 36, pipe_attention_splitk_512_, attn_sg, true, attn_steps_512, true, attn_sg_val))) return st;
+        // Skip GQA-unrolled SIMD32 splitk on 128-GRF Intel Xe-LP (spills 150-1700 regs vs 0 spills on SIMD16 splitk).
+        if (has_subgroup_size_32_ && !is_intel_gpu) {
             static constexpr uint32_t kGqaVals[3] = {2u, 4u, 8u};
             has_splitk_gqa_ = true;
             for (uint32_t gi = 0u; gi < 3u; ++gi) {
@@ -571,9 +610,9 @@ public:
                 create_pipeline(spirv::moe_topk_softmax_spv, spirv::moe_topk_softmax_spv_words,
                                 4, 28, pipe_moe_topk_softmax_, 32u).is_ok() &&
                 create_pipeline(spirv::moe_gate_up_act_nvfp4_spv, spirv::moe_gate_up_act_nvfp4_spv_words,
-                                5, 20, pipe_moe_gate_up_act_nvfp4_, 32u).is_ok() &&
+                                5, 20, pipe_moe_gate_up_act_nvfp4_, gemv_sg_, false, 0u, true, gemv_sg_).is_ok() &&
                 create_pipeline(spirv::moe_down_reduce_nvfp4_spv, spirv::moe_down_reduce_nvfp4_spv_words,
-                                5, 16, pipe_moe_down_reduce_nvfp4_, 32u).is_ok();
+                                5, 16, pipe_moe_down_reduce_nvfp4_, gemv_sg_, false, 0u, true, gemv_sg_).is_ok();
         }
 
         // Populate DeviceInfo.
@@ -634,7 +673,7 @@ public:
                                  QuantBit::NVFP4 | QuantBit::NVFP4_SPLIT | QuantBit::AllGgml;
 
         char extra[640];
-        std::snprintf(extra, sizeof(extra), "vk=%u.%u.%u driver=%s (%s) dmabuf=%s wmma=%s wave32=%s",
+        std::snprintf(extra, sizeof(extra), "vk=%u.%u.%u driver=%s (%s) dmabuf=%s wmma=%s fp16_mrow=%s wave32=%s sg=%u/%u",
                       VK_API_VERSION_MAJOR(props.apiVersion),
                       VK_API_VERSION_MINOR(props.apiVersion),
                       VK_API_VERSION_PATCH(props.apiVersion),
@@ -642,7 +681,9 @@ public:
                       driver_props.driverInfo,
                       supports_dmabuf_ ? "yes" : "no",
                       has_wmma_f16_ ? "f16" : "no",
-                      has_subgroup_size_32_ ? "yes" : "no");
+                      has_fp16_mrow_ ? "yes" : "no",
+                      has_subgroup_size_32_ ? "yes" : "no",
+                      gemv_sg_, mrow_sg_);
         info_.extra_info = extra;
 
         return Status::ok();
@@ -719,11 +760,27 @@ public:
         if (mem_type == UINT32_MAX &&
             (want_dmabuf || domain == MemDomain::UnifiedShared || domain == MemDomain::HostPinned ||
              info_.unified_memory)) {
-            // Prefer DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT (zero-copy APU / ReBAR).
-            mem_type = find_memory_type(
-                req.memoryTypeBits,
-                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
-                    VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+            // On LLC-coherent UMA iGPUs (e.g. Intel UHD 770 Xe-LP), prefer DEVICE_LOCAL | HOST_VISIBLE |
+            // HOST_COHERENT | HOST_CACHED so CPU reads hit shared LLC instead of uncached WC (~30+ GB/s vs 150 MB/s).
+            // Falls back cleanly to DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT on AMD RADV.
+            if (info_.unified_memory && !want_dmabuf) {
+                mem_type = find_memory_type(
+                    req.memoryTypeBits,
+                    VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                        VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+                if (mem_type != UINT32_MAX) {
+                    fallback_mem_type = find_memory_type(
+                        req.memoryTypeBits,
+                        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                            VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+                }
+            }
+            if (mem_type == UINT32_MAX) {
+                mem_type = find_memory_type(
+                    req.memoryTypeBits,
+                    VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                        VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+            }
             if (mem_type == UINT32_MAX) {
                 mem_type = find_memory_type(
                     req.memoryTypeBits,
@@ -1099,7 +1156,8 @@ public:
     Status op_silu_mul(Stream&, const Buffer& gate, const Buffer& up, Buffer& y,
                        const SiluMulParams& p) override {
         if (p.count == 0) return Status::ok();
-        if (has_wmma_f16_ && p.count >= 8192u && (p.count & 3u) == 0u) {
+        if ((has_wmma_f16_ || has_fp16_mrow_) && pipe_silu_mul_f16_.pipeline != VK_NULL_HANDLE &&
+            p.count >= 8192u && (p.count & 3u) == 0u) {
             const std::size_t f16_bytes = static_cast<std::size_t>(p.count) * sizeof(uint16_t);
             if (!a_f16_buf_ || a_f16_buf_->size_bytes() < f16_bytes) {
                 auto b_or = allocate(f16_bytes, MemDomain::DeviceLocal);
@@ -1211,12 +1269,15 @@ public:
         //    - M = 2..8 (Q4_K/Q8_0/Q6_K): packed-FP16 Wave32 coalesced multi-row GEMV (~80 GB/s DDR5, 16 waves/SIMD!)
         //    - M = 4..16 (other dtypes) & M = 9..16: RDNA3 WMMA 16x64x64
         //    - M > 16: Software-pipelined double-buffered RDNA3 WMMA 64x128x32
-        const bool mrow_ok = has_subgroup_size_32_ && has_wmma_f16_ && p.trans_b && p.ldc == 0u &&
-                             p.c_col_offset == 0u && p.M >= 4u && p.M <= 8u && p.K >= 256u &&
-                             ((p.b_dtype == DType::Q4_K && (p.K & 255u) == 0u) ||
-                              (p.b_dtype == DType::Q8_0 && (p.K & 63u) == 0u) ||
-                              (p.b_dtype == DType::Q6_K && (p.K & 255u) == 0u) ||
-                              (p.b_dtype == DType::NVFP4 && (p.K & 63u) == 0u));
+        const bool mrow_dt_ok =
+            (p.b_dtype == DType::Q4_K && (p.K & 255u) == 0u) ||
+            (p.b_dtype == DType::Q8_0 && (p.K & 63u) == 0u) ||
+            (p.b_dtype == DType::Q6_K && (p.K & 255u) == 0u) ||
+            (p.b_dtype == DType::NVFP4 && (p.K & 63u) == 0u);
+        // Non-WMMA FP16 Wave32 GPUs (e.g. Intel UHD 770 Xe-LP) use tiled SPEC_M=8 mrow for ALL M >= 4 prefill!
+        const bool mrow_ok = has_fp16_mrow_ && p.trans_b && p.ldc == 0u &&
+                             p.c_col_offset == 0u && p.M >= 4u && p.K >= 256u && mrow_dt_ok &&
+                             (p.M <= 8u || !has_wmma_f16_);
         const uint32_t wmma_dt = (dt_code <= 9u) ? dt_code : ((dt_code == 17u) ? 10u : ((dt_code == 18u) ? 11u : 0xFFFFFFFFu));
         if (p.c_col_offset == 0u &&
             (mrow_ok || (has_wmma_f16_ && p.trans_b && p.M >= 4u && p.K >= 256u)) &&
@@ -1259,21 +1320,15 @@ public:
                 } pc{p.M, p.N, p.K, dt_code, p.alpha, p.beta};
                 if (mrow_ok) {
                     const uint32_t gx8 = (p.N + 7u) / 8u;
-                    const uint32_t mi = p.M - 4u;
-                    if (p.b_dtype == DType::Q4_K) {
-                        return dispatch_compute(pipe_gemm_quant_q4_k_mrow_[mi], {a_f16_buf_.get(), &b, &c},
-                                                &pc, sizeof(pc), gx8, 1, 1, 1u << 2, work);
-                    }
-                    if (p.b_dtype == DType::Q8_0) {
-                        return dispatch_compute(pipe_gemm_quant_q8_0_mrow_[mi], {a_f16_buf_.get(), &b, &c},
-                                                &pc, sizeof(pc), gx8, 1, 1, 1u << 2, work);
-                    }
-                    if (p.b_dtype == DType::NVFP4) {
-                        return dispatch_compute(pipe_gemm_quant_nvfp4_mrow_[mi], {a_f16_buf_.get(), &b, &c},
-                                                &pc, sizeof(pc), gx8, 1, 1, 1u << 2, work);
-                    }
-                    return dispatch_compute(pipe_gemm_quant_q6_k_mrow_[mi], {a_f16_buf_.get(), &b, &c},
-                                            &pc, sizeof(pc), gx8, 1, 1, 1u << 2, work);
+                    const uint32_t mi  = (p.M <= 8u) ? (p.M - 4u) : 4u;
+                    const uint32_t gy  = (p.M <= 8u) ? 1u : ((p.M + 7u) / 8u);
+                    const PipelineBundle& mpipe =
+                        (p.b_dtype == DType::Q4_K) ? pipe_gemm_quant_q4_k_mrow_[mi] :
+                        (p.b_dtype == DType::Q8_0) ? pipe_gemm_quant_q8_0_mrow_[mi] :
+                        (p.b_dtype == DType::NVFP4) ? pipe_gemm_quant_nvfp4_mrow_[mi] :
+                        pipe_gemm_quant_q6_k_mrow_[mi];
+                    return dispatch_compute(mpipe, {a_f16_buf_.get(), &b, &c},
+                                            &pc, sizeof(pc), gx8, gy, 1, 1u << 2, work);
                 }
                 struct WmmaPush {
                     uint32_t M, N, K, b_dtype;
@@ -1737,12 +1792,13 @@ private:
 
         uint32_t spec_vals[2] = {spec_val, spec_val1};
         VkSpecializationMapEntry spec_entries[2]{};
-        spec_entries[0] = {0u, 0u, sizeof(uint32_t)};
-        spec_entries[1] = {1u, sizeof(uint32_t), sizeof(uint32_t)};
+        uint32_t spec_cnt = 0u;
+        if (has_spec_const)  spec_entries[spec_cnt++] = {0u, 0u, sizeof(uint32_t)};
+        if (has_spec_const1) spec_entries[spec_cnt++] = {1u, sizeof(uint32_t), sizeof(uint32_t)};
         VkSpecializationInfo spec_info{};
-        spec_info.mapEntryCount = has_spec_const1 ? 2u : 1u;
+        spec_info.mapEntryCount = spec_cnt;
         spec_info.pMapEntries = spec_entries;
-        spec_info.dataSize = has_spec_const1 ? (2u * sizeof(uint32_t)) : sizeof(uint32_t);
+        spec_info.dataSize = sizeof(spec_vals);
         spec_info.pData = spec_vals;
 
         VkComputePipelineCreateInfo cpci{};
@@ -1751,7 +1807,7 @@ private:
         cpci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
         cpci.stage.module = mod;
         cpci.stage.pName = "main";
-        if (has_spec_const) {
+        if (spec_cnt > 0u) {
             cpci.stage.pSpecializationInfo = &spec_info;
         }
         if (req_subgroup_size > 0u) {
@@ -2076,7 +2132,11 @@ private:
 
     bool supports_dmabuf_ = false;
     bool has_subgroup_size_32_ = false;
+    bool has_fp16_storage_ = false;
+    bool has_fp16_mrow_ = false;
     bool has_wmma_f16_ = false;
+    uint32_t gemv_sg_ = 32u;
+    uint32_t mrow_sg_ = 32u;
     bool has_attn_wmma_ = false;
     bool has_attn_wmma_256_ = false;
     bool has_attn_wmma_512_ = false;

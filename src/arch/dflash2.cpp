@@ -1,4 +1,5 @@
 #include "arch/dflash2.h"
+#include "arch/arch_utils.h"
 
 #include <algorithm>
 #include <chrono>
@@ -188,52 +189,15 @@ bool json_find_u32_array(const std::string& json, const std::string& key,
     return !out.empty();
 }
 
-inline std::size_t wt_numel(const WeightTensor& wt) noexcept {
-    std::size_t n = 1u;
-    for (int64_t d : wt.shape) n *= static_cast<std::size_t>(d);
-    return wt.shape.empty() ? 0u : n;
+inline std::size_t wt_numel(const WeightTensor& wt) noexcept { return arch_tensor_numel(wt); }
+inline const WeightTensor* find_tensor_any(const ModelArchive& ar, std::initializer_list<std::string> names) {
+    return arch_find_tensor(ar, names);
 }
-
-const WeightTensor* find_tensor_any(const ModelArchive& ar, std::initializer_list<std::string> names) {
-    for (const auto& n : names) {
-        if (const WeightTensor* tv = ar.find_tensor(n)) return tv;
-    }
-    return nullptr;
+inline Status convert_tensor_to_f32(const WeightTensor& tv, std::vector<float>& out) {
+    return arch_decode_tensor_f32(tv, out);
 }
-
-Status convert_tensor_to_f32(const WeightTensor& tv, std::vector<float>& out) {
-    const std::size_t n = wt_numel(tv);
-    out.resize(n);
-    if (n == 0u) return Status::ok();
-    if (tv.dtype == DType::F32) {
-        std::memcpy(out.data(), tv.data, n * sizeof(float));
-    } else if (tv.shape.size() >= 2u) {
-        const uint64_t cols = static_cast<uint64_t>(tv.shape.back());
-        const uint64_t rows = n / std::max<uint64_t>(1u, cols);
-        const std::size_t rb = dtype_nbytes(tv.dtype, static_cast<std::size_t>(cols));
-        const auto* sb = static_cast<const uint8_t*>(tv.data);
-        for (uint64_t r = 0; r < rows; ++r) {
-            if (!dequantize_row(tv.dtype, sb + r * rb, out.data() + r * cols, static_cast<uint32_t>(cols))) {
-                return Status::invalid_argument("Unsupported DFlash2 F32 conversion dtype for " + tv.name);
-            }
-        }
-    } else if (!dequantize_row(tv.dtype, tv.data, out.data(), static_cast<uint32_t>(n))) {
-        return Status::invalid_argument("Unsupported DFlash2 F32 conversion dtype for " + tv.name);
-    }
-    if (tv.tensor_scale != 1.0f) {
-        for (float& v : out) v *= tv.tensor_scale;
-    }
-    return Status::ok();
-}
-
-Status upload_f32_vec(Device& dev, const std::vector<float>& vec, BufferPtr& dst) {
-    const std::size_t bytes = vec.size() * sizeof(float);
-    auto b_or = dev.allocate(bytes, MemDomain::DeviceLocal);
-    if (!b_or) return b_or.status();
-    Status st = dev.copy_to_device(**b_or, 0, vec.data(), bytes);
-    if (!st) return st;
-    dst = std::move(*b_or);
-    return Status::ok();
+inline Status upload_f32_vec(Device& dev, const std::vector<float>& vec, BufferPtr& dst) {
+    return arch_upload_f32_vec(dev, vec, dst);
 }
 
 

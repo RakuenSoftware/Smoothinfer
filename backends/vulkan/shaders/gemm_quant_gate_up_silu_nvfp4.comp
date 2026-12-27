@@ -5,7 +5,7 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
 
-layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+layout(local_size_x = 32, local_size_x_id = 1, local_size_y = 4, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) readonly buffer BufA  { vec4 A4[]; };
 layout(set = 0, binding = 1) readonly buffer BufWg { uvec2 Wg2[]; };
@@ -24,9 +24,10 @@ layout(push_constant) uniform Push {
 void main() {
     uint lane = gl_LocalInvocationID.x;
     uint ly   = gl_LocalInvocationID.y;
-    uint tid  = ly * 32u + lane;
-    sNvfp4Pair[tid]        = make_nvfp4_pair(tid);
-    sNvfp4Pair[tid + 128u] = make_nvfp4_pair(tid + 128u);
+    uint tid  = ly * gl_WorkGroupSize.x + lane;
+    for (uint li = tid; li < 256u; li += gl_WorkGroupSize.x * 4u) {
+        sNvfp4Pair[li] = make_nvfp4_pair(li);
+    }
     barrier();
 
     uint col  = gl_WorkGroupID.x * 4u + ly;
@@ -39,7 +40,7 @@ void main() {
     uint grp0   = lane & ~3u;
 
     float ag = 0.0, au = 0.0;
-    for (uint blk = lane >> 2u; blk < nb64; blk += 8u) {
+    for (uint blk = lane >> 2u; blk < nb64; blk += (gl_WorkGroupSize.x >> 2u)) {
         uint b = base + blk * 5u;
         uvec2 hg = (sb == 0u) ? Wg2[b] : uvec2(0u);
         uvec2 hu = (sb == 0u) ? Wu2[b] : uvec2(0u);

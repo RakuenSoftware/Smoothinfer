@@ -425,6 +425,7 @@ public:
         ThinkingInkling,
         ThinkingMuse,
         ThinkingHarmony,
+        ThinkingHy4,
         ToolCallXml,
         ToolCallMistral
     };
@@ -502,6 +503,8 @@ private:
     bool process(bool eof) {
         static constexpr std::string_view kThinkOpen       = "<think>";
         static constexpr std::string_view kThinkClose      = "</think>";
+        static constexpr std::string_view kHyThinkOpen     = "<think:opensource>";
+        static constexpr std::string_view kHyThinkClose    = "</think:opensource>";
         static constexpr std::string_view kMThinkOpen      = "[THINK]";
         static constexpr std::string_view kMThinkClose     = "[/THINK]";
         static constexpr std::string_view kG4ThinkOpen     = "<|channel>thought";
@@ -555,6 +558,7 @@ private:
                 }
 
                 const std::size_t p_think      = buf_.find(kThinkOpen);
+                const std::size_t p_hy_think   = buf_.find(kHyThinkOpen);
                 const std::size_t p_mthink     = buf_.find(kMThinkOpen);
                 const std::size_t p_g4think    = buf_.find(kG4ThinkOpen);
                 const std::size_t p_inkthink   = buf_.find(kInkThinkOpen);
@@ -572,7 +576,7 @@ private:
                 const std::size_t p_tool       = buf_.find(kToolOpen);
                 const std::size_t p_mtool      = buf_.find(kMToolOpen);
                 const std::size_t next = std::min({
-                    p_think, p_mthink, p_g4think, p_inkthink,
+                    p_think, p_hy_think, p_mthink, p_g4think, p_inkthink,
                     p_muse_sf, p_muse_sb, p_muse_uf, p_muse_ub, p_muse_cf, p_muse_cb, p_muse_eom,
                     p_harm_tf, p_harm_tb, p_harm_ff, p_harm_fb,
                     p_tool, p_mtool
@@ -585,6 +589,9 @@ private:
                     if (next == p_think) {
                         buf_.erase(0, next + kThinkOpen.size());
                         mode_ = Mode::ThinkingXml;
+                    } else if (next == p_hy_think) {
+                        buf_.erase(0, next + kHyThinkOpen.size());
+                        mode_ = Mode::ThinkingHy4;
                     } else if (next == p_mthink) {
                         buf_.erase(0, next + kMThinkOpen.size());
                         mode_ = Mode::ThinkingMistral;
@@ -650,7 +657,7 @@ private:
                 std::size_t keep = 0;
                 if (!eof) {
                     keep = partial_tag_suffix_len(
-                        buf_, {kThinkOpen, kMThinkOpen, kG4ThinkOpen, kInkThinkOpen,
+                        buf_, {kThinkOpen, kHyThinkOpen, kMThinkOpen, kG4ThinkOpen, kInkThinkOpen,
                                kMuseSelfFull, kMuseUserFull, kMuseCommFull, kMuseEom,
                                kHarmThinkFull, kHarmThinkBare, kHarmFinalFull, kHarmFinalBare,
                                kToolOpen, kMToolOpen});
@@ -673,7 +680,8 @@ private:
                 if (buf_.empty()) break;
             }
 
-            if (mode_ == Mode::ThinkingXml || mode_ == Mode::ThinkingMistral ||
+            if (mode_ == Mode::ThinkingXml || mode_ == Mode::ThinkingHy4 ||
+                mode_ == Mode::ThinkingMistral ||
                 mode_ == Mode::ThinkingGemma4 || mode_ == Mode::ThinkingInkling ||
                 mode_ == Mode::ThinkingMuse || mode_ == Mode::ThinkingHarmony) {
                 if (mode_ == Mode::ThinkingMuse) {
@@ -696,8 +704,28 @@ private:
                     }
                     break;
                 }
+                if (mode_ == Mode::ThinkingXml) {
+                    // Accept both </think> and </think:opensource> when started in thinking mode.
+                    const std::size_t p_std = buf_.find(kThinkClose);
+                    const std::size_t p_hy  = buf_.find(kHyThinkClose);
+                    const std::size_t p_end = std::min(p_std, p_hy);
+                    if (p_end != std::string::npos) {
+                        if (p_end > 0 && !emit_thinking(std::string_view(buf_).substr(0, p_end))) return false;
+                        const std::size_t clen = (p_end == p_std) ? kThinkClose.size() : kHyThinkClose.size();
+                        buf_.erase(0, p_end + clen);
+                        mode_ = Mode::Text;
+                        continue;
+                    }
+                    const std::size_t keep = eof ? 0 : partial_tag_suffix_len(buf_, {kThinkClose, kHyThinkClose});
+                    const std::size_t flush_len = buf_.size() - keep;
+                    if (flush_len > 0) {
+                        if (!emit_thinking(std::string_view(buf_).substr(0, flush_len))) return false;
+                        buf_.erase(0, flush_len);
+                    }
+                    break;
+                }
                 const std::string_view close_tag =
-                    (mode_ == Mode::ThinkingXml)     ? kThinkClose :
+                    (mode_ == Mode::ThinkingHy4)     ? kHyThinkClose :
                     (mode_ == Mode::ThinkingMistral) ? kMThinkClose :
                     (mode_ == Mode::ThinkingGemma4)  ? kG4ThinkClose :
                     (mode_ == Mode::ThinkingInkling) ? kInkThinkClose : kHarmEnd;

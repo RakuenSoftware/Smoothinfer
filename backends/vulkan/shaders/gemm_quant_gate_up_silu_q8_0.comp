@@ -7,7 +7,7 @@
 // - Reuses 128-bit vec4 A4[] activation loads across both W_gate and W_up.
 // - Eliminates silu_mul dispatch, intermediate gate/up DRAM traffic, and a full GPU barrier!
 // - Grid: ((N + 3) / 4, 1, 1), local_size = (32, 4, 1) -> 1 col/Wave32, 4 cols/WG.
-layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+layout(local_size_x = 32, local_size_x_id = 1, local_size_y = 4, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) readonly buffer BufA    { vec4  A4[]; };
 layout(set = 0, binding = 1) readonly buffer BufGate { uint  G[]; };
@@ -34,7 +34,7 @@ void main() {
     float acc_g = 0.0;
     float acc_u = 0.0;
 
-    for (uint p = lane; p < nb_pairs; p += 32u) {
+    for (uint p = lane; p < nb_pairs; p += gl_WorkGroupSize.x) {
         uint ab4 = p << 4u;
         uint wp  = base + p * 17u;
 

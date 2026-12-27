@@ -7,7 +7,7 @@
 // - 2 output columns per Wave32 (8 cols/WG) reading cached FP16 A16[] (2x fewer A loads!).
 // - Bit-exact IEEE-754 FP16 0x64006400u unpack ONCE into f16vec2 + hardware v_pk_fma_f16 across SPEC_M!
 // - Accelerates Q6_K v_proj/ffn_down AND lm_head (510 MB on Qwen3-8B) at ~80 GB/s DDR5 BW!
-layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+layout(local_size_x = 32, local_size_x_id = 1, local_size_y = 4, local_size_z = 1) in;
 
 layout(constant_id = 0) const uint SPEC_M = 5u;
 
@@ -24,22 +24,15 @@ layout(push_constant) uniform Push {
     float beta;
 } pc;
 
-f16vec2 bits_to_f16x2(uint u) {
-    return uint16BitsToFloat16(u16vec2(uint16_t(u & 0xFFFFu), uint16_t(u >> 16u)));
-}
-
-void unpack_q6_h2(uint ql4, uint qh4, uint lo_sh, uint qh_sh, f16vec2 hsc, out f16vec2 w01, out f16vec2 w23) {
-    const f16vec2 k1056 = f16vec2(float16_t(1056.0));
-    uint q6 = ((ql4 >> lo_sh) & 0x0F0F0F0Fu) | (((qh4 >> qh_sh) & 0x03030303u) << 4u);
-    w01 = (bits_to_f16x2(((q6 & 0x3Fu) | ((q6 & 0x3F00u) << 8u)) | 0x64006400u) - k1056) * hsc;
-    w23 = (bits_to_f16x2((((q6 >> 16u) & 0x3Fu) | ((q6 >> 8u) & 0x003F0000u)) | 0x64006400u) - k1056) * hsc;
-}
+#define SI_VK_FP16_HELPERS
+#include "quant_common.glsl"
 
 void main() {
     uint lane = gl_LocalInvocationID.x;
     uint ly   = gl_LocalInvocationID.y;
     uint col0 = (gl_WorkGroupID.x * 4u + ly) * 2u;
-    if (col0 >= pc.N) return;
+    uint m_base = gl_WorkGroupID.y * SPEC_M;
+    if (col0 >= pc.N || m_base >= pc.M) return;
     bool has1 = (col0 + 1u < pc.N);
 
     uint n_units   = pc.K >> 5u;
@@ -53,7 +46,7 @@ void main() {
     float acc1[SPEC_M];
     for (uint m = 0u; m < SPEC_M; ++m) { acc0[m] = 0.0; acc1[m] = 0.0; }
 
-    for (uint unit = lane; unit < n_units; unit += 32u) {
+    for (uint unit = lane; unit < n_units; unit += gl_WorkGroupSize.x) {
         uint blk   = unit >> 3u;
         uint u     = unit & 7u;
         uint n     = u >> 2u;
@@ -122,7 +115,7 @@ void main() {
 
             uint a_base = a_off + (h << 1u);
             for (uint m = 0u; m < SPEC_M; ++m) {
-                uint ab = m * k8 + a_base;
+                uint ab = min(m_base + m, pc.M - 1u) * k8 + a_base;
                 uvec4 xv0 = A16[ab + 0u]; uvec4 xv1 = A16[ab + 1u];
                 f16vec2 x0 = bits_to_f16x2(xv0.x), x1 = bits_to_f16x2(xv0.y);
                 f16vec2 x2 = bits_to_f16x2(xv0.z), x3 = bits_to_f16x2(xv0.w);
@@ -141,10 +134,12 @@ void main() {
     }
 
     for (uint m = 0u; m < SPEC_M; ++m) {
+        uint row_m = m_base + m;
+        if (row_m >= pc.M) break;
         float sum0 = subgroupAdd(acc0[m]);
         float sum1 = subgroupAdd(acc1[m]);
         if (lane == 0u) {
-            uint idx0 = m * pc.N + col0;
+            uint idx0 = row_m * pc.N + col0;
             float r0 = pc.alpha * sum0;
             C[idx0] = (pc.beta == 0.0) ? r0 : fma(pc.beta, C[idx0], r0);
             if (has1) {

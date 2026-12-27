@@ -823,6 +823,7 @@ StatusOr<std::unique_ptr<TransformerModel>> TransformerModel::load(
     // 1b. Optional Qwen4-Exp Per-Layer Embedding (PLE) n-gram table:
     //     Offload directly into Host RAM (0 MiB VRAM, 0 NVMe page-faults during inference!),
     //     falling back to zero-copy host mmap only when free host RAM is insufficient.
+    if (!cfg.is_hy4_flash())
     if (const WeightTensor* ple_wt = find_any(archive, {"per_layer_token_embd.weight", "model.embed_tokens_per_layer.weight"})) {
         const uint64_t avail_ram = query_host_mem_available_bytes();
         bool any_uma_gpu = (emb_dev_is_gpu && plan.embed_device->info().unified_memory);
@@ -976,6 +977,13 @@ StatusOr<std::unique_ptr<TransformerModel>> TransformerModel::load(
 
     if (cfg.is_inkling2()) {
         if (Status ik_st = model->load_inkling2_model(archive); !ik_st) return ik_st;
+        model->single_gpu_graph_eligible_ = false;
+        return model;
+    }
+    if (cfg.is_hy4_flash()) {
+        model->ram_shared_bufs_.insert(model->ram_shared_bufs_.end(),
+                                       archive.owned_buffers.begin(), archive.owned_buffers.end());
+        if (Status hy_st = model->load_hy4_flash_model(archive); !hy_st) return hy_st;
         model->single_gpu_graph_eligible_ = false;
         return model;
     }
@@ -2384,6 +2392,9 @@ void TransformerModel::reset_recurrent_state() noexcept {
     };
     reset_layer_vec(layers_);
     reset_layer_vec(tp_peer_layers_);
+    if (hy4_.active) {
+        reset_hy4_flash_state();
+    }
     if (inkling2_.active) {
         for (auto& as : inkling2_.app_states) {
             if (!as.dev) continue;
@@ -2402,7 +2413,7 @@ void TransformerModel::reset_recurrent_state() noexcept {
 }
 
 bool TransformerModel::has_recurrent_state() const noexcept {
-    if (inkling2_.active) return true;
+    if (inkling2_.active || hy4_.active) return true;
     if (!g4_ple_active_ && ple_table_.valid()) return true;
     for (const auto& lw : layers_) {
         if (lw.is_gdn) return true;
@@ -5083,6 +5094,9 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
     }
     if (cfg_.is_inkling2()) {
         return forward_inkling2_trunk(cur_dev, std::move(h_buf), seq_q, pos_offset);
+    }
+    if (cfg_.is_hy4_flash()) {
+        return forward_hy4_flash_trunk(cur_dev, std::move(h_buf), seq_q, pos_offset, tokens);
     }
     const uint32_t kv_advance_tokens = seq_q;
     const uint32_t H = cfg_.hidden_size;

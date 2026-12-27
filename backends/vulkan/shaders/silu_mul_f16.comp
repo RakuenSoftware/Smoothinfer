@@ -17,11 +17,8 @@ layout(push_constant) uniform Push {
     uint use_gelu;
 } pc;
 
-uint pack_f16_rte(vec2 v) {
-    uint lo = uint(float16BitsToUint16(float16_t(v.x)));
-    uint hi = uint(float16BitsToUint16(float16_t(v.y)));
-    return lo | (hi << 16u);
-}
+#define SI_VK_FP16_HELPERS
+#include "quant_common.glsl"
 
 void main() {
     uint idx = gl_GlobalInvocationID.x;

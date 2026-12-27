@@ -21,6 +21,7 @@ struct CpuFeatures {
     bool has_avx512f = false;
     bool has_avx512_bf16 = false;
     bool has_avx512_vnni = false;
+    bool has_avx_vnni = false;
     std::string arch_name;
     std::string flags_summary;
 };
