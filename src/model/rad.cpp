@@ -555,6 +555,9 @@ StatusOr<std::unique_ptr<ModelArchive>> load_rad(const std::string& path) {
     auto range_ok = [&](uint64_t off, uint64_t bytes) -> bool {
         return off <= mm.size() && bytes <= mm.size() - off;
     };
+    auto table_range_ok = [&](uint64_t off, uint64_t count, uint64_t elem_bytes) -> bool {
+        return elem_bytes > 0 && count <= mm.size() / elem_bytes && range_ok(off, count * elem_bytes);
+    };
     if (hdr.str_bytes == 0 || !range_ok(hdr.str_off, hdr.str_bytes) ||
         mm.data()[hdr.str_off + hdr.str_bytes - 1] != 0) {
         return Status::invalid_argument("Invalid or non-NUL-terminated .rad string table");
@@ -566,10 +569,10 @@ StatusOr<std::unique_ptr<ModelArchive>> load_rad(const std::string& path) {
         return std::string(reinterpret_cast<const char*>(mm.data() + hdr.str_off + off));
     };
 
-    if (!range_ok(hdr.meta_off, hdr.meta_count * sizeof(RadFileKV)) ||
-        !range_ok(hdr.dir_off, hdr.dir_count * sizeof(RadFileEntry)) ||
-        !range_ok(hdr.plane_off, hdr.plane_count * sizeof(RadFilePlane)) ||
-        !range_ok(hdr.enc_off, hdr.enc_count * sizeof(RadEncoding))) {
+    if (!table_range_ok(hdr.meta_off, hdr.meta_count, sizeof(RadFileKV)) ||
+        !table_range_ok(hdr.dir_off, hdr.dir_count, sizeof(RadFileEntry)) ||
+        !table_range_ok(hdr.plane_off, hdr.plane_count, sizeof(RadFilePlane)) ||
+        !table_range_ok(hdr.enc_off, hdr.enc_count, sizeof(RadEncoding))) {
         return Status::invalid_argument("Corrupt .rad table bounds in " + path);
     }
 
@@ -742,7 +745,7 @@ StatusOr<std::unique_ptr<ModelArchive>> load_rad(const std::string& path) {
         }
 
         if (vh.n_tokens > 0 && vh.tok_text_off != 0u) {
-            if (!range_ok(vh.tok_text_off, static_cast<uint64_t>(vh.n_tokens) * sizeof(uint64_t))) {
+            if (!table_range_ok(vh.tok_text_off, vh.n_tokens, sizeof(uint64_t))) {
                 return Status::invalid_argument("Corrupt .rad vocab tok_text array");
             }
             tok.vocab.reserve(vh.n_tokens);
@@ -755,14 +758,14 @@ StatusOr<std::unique_ptr<ModelArchive>> load_rad(const std::string& path) {
             }
         }
         if (vh.n_tokens > 0 && vh.tok_score_off != 0u) {
-            if (!range_ok(vh.tok_score_off, static_cast<uint64_t>(vh.n_tokens) * sizeof(float))) {
+            if (!table_range_ok(vh.tok_score_off, vh.n_tokens, sizeof(float))) {
                 return Status::invalid_argument("Corrupt .rad vocab tok_score array");
             }
             tok.scores.resize(vh.n_tokens);
             std::memcpy(tok.scores.data(), mm.data() + vh.tok_score_off, vh.n_tokens * sizeof(float));
         }
         if (vh.n_tokens > 0 && vh.tok_type_off != 0u &&
-            range_ok(vh.tok_type_off, static_cast<uint64_t>(vh.n_tokens) * sizeof(int32_t))) {
+            table_range_ok(vh.tok_type_off, vh.n_tokens, sizeof(int32_t))) {
             for (uint32_t i = 0; i < vh.n_tokens; ++i) {
                 int32_t tt = 0;
                 std::memcpy(&tt, mm.data() + vh.tok_type_off + i * sizeof(int32_t), sizeof(int32_t));
@@ -770,7 +773,7 @@ StatusOr<std::unique_ptr<ModelArchive>> load_rad(const std::string& path) {
             }
         }
         if (vh.n_merges > 0 && vh.merge_off != 0u) {
-            if (!range_ok(vh.merge_off, static_cast<uint64_t>(vh.n_merges) * 2u * sizeof(uint32_t))) {
+            if (!table_range_ok(vh.merge_off, vh.n_merges, 2u * sizeof(uint32_t))) {
                 return Status::invalid_argument("Corrupt .rad vocab merges array");
             }
             tok.merges.reserve(vh.n_merges);
@@ -783,7 +786,7 @@ StatusOr<std::unique_ptr<ModelArchive>> load_rad(const std::string& path) {
             }
         }
         if (vh.n_steps > 0 && vh.step_off != 0u) {
-            if (!range_ok(vh.step_off, static_cast<uint64_t>(vh.n_steps) * sizeof(RadVocabStep))) {
+            if (!table_range_ok(vh.step_off, vh.n_steps, sizeof(RadVocabStep))) {
                 return Status::invalid_argument("Corrupt .rad vocab steps array");
             }
             for (uint32_t i = 0; i < vh.n_steps; ++i) {

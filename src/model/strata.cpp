@@ -447,7 +447,11 @@ StatusOr<std::string> decompress_strata_manifest(const uint8_t* data, std::size_
     if (rsize == ZSTD_CONTENTSIZE_ERROR) {
         return Status::invalid_argument(".strata Section 0 manifest is not valid ZSTD");
     }
+    constexpr uint64_t kMaxManifestBytes = 256ULL << 20;
     if (rsize != ZSTD_CONTENTSIZE_UNKNOWN) {
+        if (rsize > kMaxManifestBytes) {
+            return Status::invalid_argument(".strata ZSTD manifest exceeds 256 MiB safety limit");
+        }
         std::string out(static_cast<std::size_t>(rsize), '\0');
         const std::size_t dsize = ZSTD_decompress(out.data(), out.size(), data, first_frame);
         if (ZSTD_isError(dsize)) {
@@ -470,6 +474,10 @@ StatusOr<std::string> decompress_strata_manifest(const uint8_t* data, std::size_
             ZSTD_freeDCtx(dctx);
             return Status::invalid_argument(std::string(".strata ZSTD stream decompress failed: ") +
                                             ZSTD_getErrorName(ret));
+        }
+        if (out_b.pos > kMaxManifestBytes || out.size() > kMaxManifestBytes - out_b.pos) {
+            ZSTD_freeDCtx(dctx);
+            return Status::invalid_argument(".strata ZSTD stream manifest exceeds 256 MiB safety limit");
         }
         out.append(chunk.data(), out_b.pos);
     }
@@ -741,7 +749,7 @@ Status load_strata_experts(const MmapFile& mm,
     const auto& s3 = hdr.sections[3];
     const auto& s4 = hdr.sections[4];
     if (s3.byte_length == 0 || s4.byte_length == 0) return Status::ok();
-    if (s3.file_offset + s3.byte_length > mm.size() || s4.file_offset + s4.byte_length > mm.size()) {
+    if (s3.file_offset > mm.size() || s3.byte_length > mm.size() - s3.file_offset || s4.file_offset > mm.size() || s4.byte_length > mm.size() - s4.file_offset) {
         return Status::invalid_argument(".strata Section 3/4 extends past EOF");
     }
 
@@ -1035,7 +1043,7 @@ StatusOr<std::unique_ptr<ModelArchive>> load_strata(const std::string& path) {
     // 1. Decompress & parse Section 0 manifest JSON
     // ------------------------------------------------------------------
     const auto& s0 = hdr.sections[0];
-    if (s0.byte_length == 0 || s0.file_offset + s0.byte_length > mm.size()) {
+    if (s0.byte_length == 0 || s0.file_offset > mm.size() || s0.byte_length > mm.size() - s0.file_offset) {
         return Status::invalid_argument(".strata missing or truncated Section 0 manifest");
     }
     auto man_txt_or = decompress_strata_manifest(mm.data() + s0.file_offset,
@@ -1085,7 +1093,7 @@ StatusOr<std::unique_ptr<ModelArchive>> load_strata(const std::string& path) {
     std::size_t n_zc = 0, n_dec = 0, n_exps = 0;
     const auto& s1 = hdr.sections[1];
     if (s1.byte_length > 0) {
-        if (s1.file_offset + s1.byte_length > mm.size()) {
+        if (s1.file_offset > mm.size() || s1.byte_length > mm.size() - s1.file_offset) {
             return Status::invalid_argument(".strata Section 1 extends past EOF");
         }
         const JsonValue* s1_tbl = manifest.find("trunk_tensors");
@@ -1098,7 +1106,7 @@ StatusOr<std::unique_ptr<ModelArchive>> load_strata(const std::string& path) {
 
     const auto& s2 = hdr.sections[2];
     if (s2.byte_length > 0) {
-        if (s2.file_offset + s2.byte_length > mm.size()) {
+        if (s2.file_offset > mm.size() || s2.byte_length > mm.size() - s2.file_offset) {
             return Status::invalid_argument(".strata Section 2 extends past EOF");
         }
         const JsonValue* s2_tbl = manifest.find("section2_tensors");
