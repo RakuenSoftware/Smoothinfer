@@ -18,6 +18,7 @@
 #include "../common/attn_gpu_kernels.h"
 #include "../common/qwen4_gpu_kernels.h"
 #include "../common/dflash2_gpu_kernels.h"
+#include "../common/core_gpu_kernels.h"
 #include "../common/hip_p2p_kernels.h"
 
 namespace si::hip {
@@ -1728,10 +1729,10 @@ public:
             preq_invalidate(c.native_handle());
             if (p.trans_b && p.M == 1u && p.N <= 512u && (p.K & 3u) == 0u) {
                 si::gpu::k_gemv_f32_tb_1row<4u><<<dim3(p.N), dim3(128u), 0, stream_->handle()>>>(
-                                   static_cast<const float*>(a.native_handle()),
-                                   static_cast<const float*>(b.native_handle()),
-                                   static_cast<float*>(c.native_handle()),
-                                   p.N, p.K, p.alpha, p.beta);
+                    static_cast<const float*>(a.native_handle()),
+                    static_cast<const float*>(b.native_handle()),
+                    static_cast<float*>(c.native_handle()),
+                    p.N, p.K, p.alpha, p.beta);
                 return check_launch();
             }
             if (p.trans_b && p.M >= 2u && p.M <= 6u && p.N <= 1024u && (p.K & 3u) == 0u) {
@@ -1973,7 +1974,7 @@ public:
         const uint32_t kv_dt = static_cast<uint32_t>(p.kv_dtype);
         (void)hipSetDevice(dev_id_);
 
-        if (p.seq_q <= 8u) {
+        if (p.seq_q <= 16u) {
             const std::size_t max_po_bytes = static_cast<std::size_t>(p.seq_q) * p.n_heads * 16u * p.head_dim * sizeof(float);
             const std::size_t max_ml_bytes = static_cast<std::size_t>(p.seq_q) * p.n_heads * 16u * 2u * sizeof(float);
             if (!splitk_po_ || splitk_po_->size_bytes() < max_po_bytes) {
@@ -3367,7 +3368,7 @@ public:
         const dim3 grd((E + 1u) / 2u, M);
         const float* ps_ptr = post_scale ? static_cast<const float*>(post_scale->native_handle()) : nullptr;
         if (router_dtype == DType::BF16) {
-            hipLaunchKernelGGL((si::gpu::k_moe_router_topk_softmax_rdna3<0>), grd, dim3(64u), 0, stream_->handle(),
+            hipLaunchKernelGGL((si::gpu::k_moe_router_topk_softmax<0, 128u>), grd, dim3(64u), 0, stream_->handle(),
                                static_cast<const float*>(x.native_handle()), nullptr,
                                static_cast<const uint8_t*>(router_w.native_handle()),
                                static_cast<float*>(moe_rtr_logits_->native_handle()),
@@ -3376,7 +3377,7 @@ public:
                                static_cast<float*>(top_w.native_handle()),
                                ps_ptr, M, H, E, top_k, rb, router_scale, norm_topk ? 1u : 0u, ep_start, ep_count);
         } else if (router_dtype == DType::Q8_0) {
-            hipLaunchKernelGGL((si::gpu::k_moe_router_topk_softmax_rdna3<1>), grd, dim3(64u), 0, stream_->handle(),
+            hipLaunchKernelGGL((si::gpu::k_moe_router_topk_softmax<1, 128u>), grd, dim3(64u), 0, stream_->handle(),
                                nullptr, x_q8_ptr,
                                static_cast<const uint8_t*>(router_w.native_handle()),
                                static_cast<float*>(moe_rtr_logits_->native_handle()),
@@ -3385,7 +3386,7 @@ public:
                                static_cast<float*>(top_w.native_handle()),
                                ps_ptr, M, H, E, top_k, rb, router_scale, norm_topk ? 1u : 0u, ep_start, ep_count);
         } else {
-            hipLaunchKernelGGL((si::gpu::k_moe_router_topk_softmax_rdna3<2>), grd, dim3(64u), 0, stream_->handle(),
+            hipLaunchKernelGGL((si::gpu::k_moe_router_topk_softmax<2, 128u>), grd, dim3(64u), 0, stream_->handle(),
                                static_cast<const float*>(x.native_handle()), nullptr,
                                static_cast<const uint8_t*>(router_w.native_handle()),
                                static_cast<float*>(moe_rtr_logits_->native_handle()),

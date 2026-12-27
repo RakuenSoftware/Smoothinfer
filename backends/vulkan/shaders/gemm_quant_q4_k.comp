@@ -1,4 +1,5 @@
 #version 450
+#extension GL_GOOGLE_include_directive : enable
 #extension GL_KHR_shader_subgroup_arithmetic : require
 
 // Specialized Wave32 Q4_K decode GEMV with 128-bit uvec4 weight loads:
@@ -22,26 +23,7 @@ layout(push_constant) uniform Push {
     float beta;
 } pc;
 
-void get_scale_min_k4_words(uint u, uint w0, uint w1, uint w2, out uint sc, out uint mn) {
-    if (u < 4u) {
-        sc = (w0 >> (u * 8u)) & 63u;
-        mn = (w1 >> (u * 8u)) & 63u;
-    } else {
-        uint j = u - 4u;
-        uint b8 = (w2 >> (j * 8u)) & 0xFFu;
-        uint b0 = (w0 >> (j * 8u)) & 0xFFu;
-        uint b4 = (w1 >> (j * 8u)) & 0xFFu;
-        sc = (b8 & 0x0Fu) | ((b0 >> 6u) << 4u);
-        mn = (b8 >> 4u)   | ((b4 >> 6u) << 4u);
-    }
-}
-
-float dot4_nib(vec4 xv, uint pk) {
-    return fma(xv.x, float(pk & 0x0Fu),
-           fma(xv.y, float((pk >>  8u) & 0x0Fu),
-           fma(xv.z, float((pk >> 16u) & 0x0Fu),
-               xv.w * float((pk >> 24u) & 0x0Fu))));
-}
+#include "quant_common.glsl"
 
 void main() {
     uint lane = gl_LocalInvocationID.x;

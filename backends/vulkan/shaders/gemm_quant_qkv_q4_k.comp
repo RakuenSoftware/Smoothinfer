@@ -1,4 +1,5 @@
 #version 450
+#extension GL_GOOGLE_include_directive : enable
 #extension GL_KHR_shader_subgroup_arithmetic : require
 
 // Fused Wave32 Single-Pass Q+K+V Decode GEMV (M==1, Q_dim % 8 == 0, KV_dim % 8 == 0, K % 256 == 0):
@@ -23,36 +24,7 @@ layout(push_constant) uniform Push {
     uint K;
 } pc;
 
-void get_scale_min_k4_words(uint u, uint w0, uint w1, uint w2, out uint sc, out uint mn) {
-    if (u < 4u) {
-        sc = (w0 >> (u * 8u)) & 63u;
-        mn = (w1 >> (u * 8u)) & 63u;
-    } else {
-        uint j = u - 4u;
-        uint b8 = (w2 >> (j * 8u)) & 0xFFu;
-        uint b0 = (w0 >> (j * 8u)) & 0xFFu;
-        uint b4 = (w1 >> (j * 8u)) & 0xFFu;
-        sc = (b8 & 0x0Fu) | ((b0 >> 6u) << 4u);
-        mn = (b8 >> 4u)   | ((b4 >> 6u) << 4u);
-    }
-}
-
-float dot4_nib(vec4 xv, uint pk) {
-    return fma(xv.x, float(pk & 0x0Fu),
-           fma(xv.y, float((pk >>  8u) & 0x0Fu),
-           fma(xv.z, float((pk >> 16u) & 0x0Fu),
-               xv.w * float((pk >> 24u) & 0x0Fu))));
-}
-
-float dot_q6_4(vec4 xv, uint ql4, uint qh4, uint lo_sh, uint qh_sh) {
-    uint lo4 = (ql4 >> lo_sh) & 0x0F0F0F0Fu;
-    uint hi4 = ((qh4 >> qh_sh) & 0x03030303u) << 4u;
-    uint q6  = lo4 | hi4;
-    return fma(xv.x, float(int(q6 & 0xFFu) - 32),
-           fma(xv.y, float(int((q6 >>  8u) & 0xFFu) - 32),
-           fma(xv.z, float(int((q6 >> 16u) & 0xFFu) - 32),
-               xv.w * float(int((q6 >> 24u) & 0xFFu) - 32))));
-}
+#include "quant_common.glsl"
 
 void main() {
     uint lane = gl_LocalInvocationID.x;

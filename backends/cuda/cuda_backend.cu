@@ -17,11 +17,11 @@
 #include "smoothinfer/hal.h"
 #include "smoothinfer/quant.h"
 #include "../common/ggml_gpu_kernels.h"
-#include "../common/core_gpu_kernels.h"
 #include "../common/attn_gpu_kernels.h"
 #include "../common/qwen4_gpu_kernels.h"
 #include "../common/dflash2_gpu_kernels.h"
 #include "../common/inkling2_gpu_kernels.h"
+#include "../common/core_gpu_kernels.h"
 
 namespace si::cuda {
 
@@ -30,6 +30,28 @@ namespace {
 std::string cuda_err_str(cudaError_t e) {
     return std::string(cudaGetErrorName(e)) + ": " + cudaGetErrorString(e);
 }
+
+// Core CUDA/HIP kernels unified in backends/common/core_gpu_kernels.h.
+using si::gpu::k_add;
+using si::gpu::k_silu_mul;
+using si::gpu::k_scale_add;
+using si::gpu::k_bias_add;
+using si::gpu::k_rmsnorm;
+using si::gpu::k_add_rmsnorm;
+using si::gpu::k_postnorm_add_rmsnorm;
+using si::gpu::k_softmax;
+using si::gpu::k_rope;
+using si::gpu::k_argmax_stage1;
+using si::gpu::k_argmax_stage2;
+using si::gpu::k_argmax_batch_stage1;
+using si::gpu::k_argmax_batch_stage2;
+using si::gpu::k_logit_filter_stage1;
+using si::gpu::k_logit_filter_stage2;
+using si::gpu::k_gemv_f32_tb_1row;
+using si::gpu::k_gemv_f32_tb_mb;
+using si::gpu::k_gemv_f32_tb;
+using si::gpu::k_gemm_f32_tb_tiled;
+using si::gpu::k_gemm_f32;
 
 // ============================================================================
 // HAL Device / Buffer / Stream implementation
@@ -308,6 +330,10 @@ public:
         }
         prof_recs_.clear();
         q8_act_.reset();
+        q8_preq_buf_.reset();
+        q8_preq_src_ = nullptr;
+        moe_rtr_logits_.reset();
+        moe_rtr_done_.reset();
         splitk_po_.reset();
         splitk_ml_.reset();
         fa2_splitk_po_.reset();
@@ -741,7 +767,7 @@ public:
     Status op_add(Stream&, const Buffer& a, const Buffer& b, Buffer& y, const AddParams& p) override {
         if (p.count == 0) return Status::ok();
         cudaSetDevice(dev_id_);
-        si::gpu::k_add<<<(p.count + 255u) / 256u, 256u, 0, stream_->handle()>>>(
+        k_add<<<(p.count + 255u) / 256u, 256u, 0, stream_->handle()>>>(
             static_cast<const float*>(a.native_handle()),
             static_cast<const float*>(b.native_handle()),
             static_cast<float*>(y.native_handle()), p.count);
@@ -751,7 +777,7 @@ public:
     Status op_silu_mul(Stream&, const Buffer& gate, const Buffer& up, Buffer& y, const SiluMulParams& p) override {
         if (p.count == 0) return Status::ok();
         cudaSetDevice(dev_id_);
-        si::gpu::k_silu_mul<<<(p.count + 255u) / 256u, 256u, 0, stream_->handle()>>>(
+        k_silu_mul<<<(p.count + 255u) / 256u, 256u, 0, stream_->handle()>>>(
             static_cast<const float*>(gate.native_handle()),
             static_cast<const float*>(up.native_handle()),
             static_cast<float*>(y.native_handle()), p.count, p.gelu ? 1u : 0u);
@@ -761,7 +787,7 @@ public:
     Status op_scale_add(Stream&, const Buffer& x, Buffer& y, const ScaleAddParams& p) override {
         if (p.count == 0) return Status::ok();
         cudaSetDevice(dev_id_);
-        si::gpu::k_scale_add<<<(p.count + 255u) / 256u, 256u, 0, stream_->handle()>>>(
+        k_scale_add<<<(p.count + 255u) / 256u, 256u, 0, stream_->handle()>>>(
             static_cast<const float*>(x.native_handle()),
             static_cast<float*>(y.native_handle()), p.count, p.scale);
         return check_launch();
@@ -771,7 +797,7 @@ public:
         const uint32_t total = p.rows * p.cols;
         if (total == 0) return Status::ok();
         cudaSetDevice(dev_id_);
-        si::gpu::k_bias_add<<<(total + 255u) / 256u, 256u, 0, stream_->handle()>>>(
+        k_bias_add<<<(total + 255u) / 256u, 256u, 0, stream_->handle()>>>(
             static_cast<const float*>(bias.native_handle()),
             static_cast<float*>(y.native_handle()), total, p.cols);
         return check_launch();
@@ -866,7 +892,7 @@ public:
         if (p.rows == 0 || p.cols == 0) return Status::ok();
         cudaSetDevice(dev_id_);
         const uint32_t blk = (p.cols >= 2048u) ? 512u : 256u;
-        si::gpu::k_rmsnorm<<<p.rows, blk, 0, stream_->handle()>>>(
+        k_rmsnorm<<<p.rows, blk, 0, stream_->handle()>>>(
             static_cast<const float*>(x.native_handle()),
             static_cast<const float*>(w.native_handle()),
             static_cast<float*>(y.native_handle()), p.rows, p.cols, p.eps, p.add_one ? 1u : 0u);
@@ -879,7 +905,7 @@ public:
         if (p.rows == 0 || p.cols == 0) return Status::ok();
         cudaSetDevice(dev_id_);
         const uint32_t blk = (p.cols >= 2048u) ? 512u : 256u;
-        si::gpu::k_add_rmsnorm<<<p.rows, blk, 0, stream_->handle()>>>(
+        k_add_rmsnorm<<<p.rows, blk, 0, stream_->handle()>>>(
             static_cast<const float*>(a.native_handle()),
             static_cast<const float*>(b.native_handle()),
             static_cast<const float*>(w.native_handle()),
@@ -898,7 +924,7 @@ public:
         if (rows == 0 || cols == 0) return Status::ok();
         cudaSetDevice(dev_id_);
         const uint32_t blk = (cols >= 2048u) ? 512u : 256u;
-        si::gpu::k_postnorm_add_rmsnorm<<<rows, blk, 0, stream_->handle()>>>(
+        k_postnorm_add_rmsnorm<<<rows, blk, 0, stream_->handle()>>>(
             static_cast<const float*>(a.native_handle()),
             static_cast<const float*>(b.native_handle()),
             static_cast<const float*>(w_post.native_handle()),
@@ -912,7 +938,7 @@ public:
     Status op_softmax(Stream&, const Buffer& x, Buffer& y, const SoftmaxParams& p) override {
         if (p.rows == 0 || p.cols == 0) return Status::ok();
         cudaSetDevice(dev_id_);
-        si::gpu::k_softmax<<<p.rows, 256u, 0, stream_->handle()>>>(
+        k_softmax<<<p.rows, 256u, 0, stream_->handle()>>>(
             static_cast<const float*>(x.native_handle()),
             static_cast<float*>(y.native_handle()), p.rows, p.cols);
         return check_launch();
@@ -922,7 +948,7 @@ public:
         const uint32_t total = p.tokens * p.n_heads * (p.head_dim >> 1);
         if (total == 0) return Status::ok();
         cudaSetDevice(dev_id_);
-        si::gpu::k_rope<<<(total + 255u) / 256u, 256u, 0, stream_->handle()>>>(
+        k_rope<<<(total + 255u) / 256u, 256u, 0, stream_->handle()>>>(
             static_cast<const float*>(x.native_handle()),
             static_cast<float*>(y.native_handle()),
             p.tokens, p.n_heads, p.head_dim, p.pos_offset, p.theta, p.neox_style ? 1u : 0u, p.rope_dim,
@@ -1009,7 +1035,7 @@ public:
                 if (cb == CUBLAS_STATUS_SUCCESS) return Status::ok();
             }
             if (p.trans_b && p.M == 1u && p.N <= 512u && (p.K & 3u) == 0u) {
-                si::gpu::k_gemv_f32_tb_1row<8u><<<p.N, 256u, 0, stream_->handle()>>>(
+                k_gemv_f32_tb_1row<8u><<<p.N, 256u, 0, stream_->handle()>>>(
                     static_cast<const float*>(a.native_handle()),
                     static_cast<const float*>(b.native_handle()),
                     static_cast<float*>(c.native_handle()),
@@ -1019,7 +1045,7 @@ public:
             if (p.trans_b && p.M >= 2u && p.M <= 12u && (p.K & 3u) == 0u) {
                 const uint32_t gx = p.N;
                 auto launch_f32_mb = [&]<uint32_t MB>() {
-                    si::gpu::k_gemv_f32_tb_mb<MB, 8u><<<gx, 256u, 0, stream_->handle()>>>(
+                    k_gemv_f32_tb_mb<MB, 8u><<<gx, 256u, 0, stream_->handle()>>>(
                         static_cast<const float*>(a.native_handle()),
                         static_cast<const float*>(b.native_handle()),
                         static_cast<float*>(c.native_handle()),
@@ -1043,7 +1069,7 @@ public:
             }
             if (p.trans_b && p.M < 8u && (p.K & 3u) == 0u) {
                 dim3 grd((p.N + 3u) / 4u, p.M);
-                si::gpu::k_gemv_f32_tb<<<grd, 128u, 0, stream_->handle()>>>(
+                k_gemv_f32_tb<<<grd, 128u, 0, stream_->handle()>>>(
                     static_cast<const float*>(a.native_handle()),
                     static_cast<const float*>(b.native_handle()),
                     static_cast<float*>(c.native_handle()),
@@ -1064,7 +1090,7 @@ public:
                     }
                 }
                 dim3 grd(gx, gy, sk);
-                si::gpu::k_gemm_f32_tb_tiled<<<grd, 256u, 0, stream_->handle()>>>(
+                k_gemm_f32_tb_tiled<<<grd, 256u, 0, stream_->handle()>>>(
                     static_cast<const float*>(a.native_handle()),
                     static_cast<const float*>(b.native_handle()),
                     static_cast<float*>(c.native_handle()),
@@ -1073,7 +1099,7 @@ public:
             }
             if (p.trans_b && p.M < 16u && (p.K & 3u) == 0u) {
                 dim3 grd((p.N + 3u) / 4u, p.M);
-                si::gpu::k_gemv_f32_tb<<<grd, 128u, 0, stream_->handle()>>>(
+                k_gemv_f32_tb<<<grd, 128u, 0, stream_->handle()>>>(
                     static_cast<const float*>(a.native_handle()),
                     static_cast<const float*>(b.native_handle()),
                     static_cast<float*>(c.native_handle()),
@@ -1082,7 +1108,7 @@ public:
             }
             dim3 blk(16, 16);
             dim3 grd((p.N + 15u) / 16u, (p.M + 15u) / 16u);
-            si::gpu::k_gemm_f32<<<grd, blk, 0, stream_->handle()>>>(
+            k_gemm_f32<<<grd, blk, 0, stream_->handle()>>>(
                 static_cast<const float*>(a.native_handle()),
                 static_cast<const float*>(b.native_handle()),
                 static_cast<float*>(c.native_handle()),
@@ -1259,18 +1285,18 @@ public:
         // ZERO 96 MiB cap (handles Gemma 4 12B/31B 118-220 MiB FFNs & 2 GB lm_head!), and exact precision!
         // Gate on M >= 32 or (M >= 16 && N >= 1024) so tiny BF16 projections (e.g. DFlash2 sel_hidden_proj M=15,N=256)
         // stay on zero-overhead k_gemm_bf16 without triggering cuBLAS BF16 kernel lazy-load & ~200 MiB VRAM workspace!
-        if (cublas_ && has_tensor_cores_ && p.trans_b && !capturing_graph_ &&
+        if (cublas_ && has_tensor_cores_ && p.trans_b &&
             (p.M >= 32u || (p.M >= 16u && p.N >= 1024u)) &&
             (p.b_dtype == DType::BF16 || p.b_dtype == DType::F16)) {
             const bool is_bf16 = (p.b_dtype == DType::BF16);
             // Native BF16 Tensor Cores require SM80+ (Ampere/Ada/Hopper/Blackwell).
             if (!is_bf16 || has_int8_mma_) {
                 const std::size_t a_16_bytes = static_cast<std::size_t>(p.M) * p.K * sizeof(uint16_t);
-                if (!cublas_a_f16_ || cublas_a_f16_->size_bytes() < a_16_bytes) {
+                if (!capturing_graph_ && (!cublas_a_f16_ || cublas_a_f16_->size_bytes() < a_16_bytes)) {
                     auto ab = allocate(a_16_bytes, MemDomain::DeviceLocal);
                     if (ab) cublas_a_f16_ = std::move(*ab);
                 }
-                if (cublas_a_f16_) {
+                if (cublas_a_f16_ && cublas_a_f16_->size_bytes() >= a_16_bytes) {
                     const std::size_t a_elems = static_cast<std::size_t>(p.M) * p.K;
                     const uint32_t a_grd = static_cast<uint32_t>(((a_elems + 3u) / 4u + 255u) / 256u);
                     if (is_bf16) {
@@ -1460,8 +1486,19 @@ public:
 
         const auto mma = has_tensor_cores_ ? si::gpu::GpuMmaKind::CudaWmma : si::gpu::GpuMmaKind::None;
         const bool want_q8_int8_mma = (p.b_dtype == DType::Q8_0 && has_int8_mma_ && p.M >= 13u && (p.K & 63u) == 0u);
+        const bool is_q8_preq_consumer = (p.b_dtype == DType::Q8_0 || p.b_dtype == DType::Q4_K ||
+                                          p.b_dtype == DType::Q6_K || p.b_dtype == DType::Q5_K ||
+                                          p.b_dtype == DType::Q4_0 || p.b_dtype == DType::Q4_1 ||
+                                          p.b_dtype == DType::Q5_0 || p.b_dtype == DType::Q5_1 ||
+                                          p.b_dtype == DType::Q3_K || p.b_dtype == DType::Q2_K);
+        const bool can_reuse_q8 = (is_q8_preq_consumer && p.reuse_a_preq && p.M < 16u && (p.K & 31u) == 0u &&
+                                   q8_preq_buf_ && q8_preq_src_ == a.native_handle() &&
+                                   q8_preq_m_ == p.M && q8_preq_k_ == p.K &&
+                                   c.native_handle() != a.native_handle());
         RadGgmlQ8_1* q8_ptr = nullptr;
-        if ((p.M < 16u || want_q8_int8_mma) && (p.K & 31u) == 0u) {
+        if (can_reuse_q8) {
+            q8_ptr = static_cast<RadGgmlQ8_1*>(q8_preq_buf_->native_handle());
+        } else if ((p.M < 16u || want_q8_int8_mma) && (p.K & 31u) == 0u) {
             const std::size_t q8_bytes = static_cast<std::size_t>(p.M) * (p.K >> 5) * sizeof(RadGgmlQ8_1);
             const std::size_t q8_alloc = (p.M <= 12u)
                 ? std::max<std::size_t>(q8_bytes, static_cast<std::size_t>(12u) * (p.K >> 5) * sizeof(RadGgmlQ8_1))
@@ -1472,11 +1509,12 @@ public:
             }
             if (q8_act_) q8_ptr = static_cast<RadGgmlQ8_1*>(q8_act_->native_handle());
         }
+        if (q8_preq_src_ == c.native_handle()) q8_preq_src_ = nullptr;
         if (!si::gpu::launch_ggml_gemm(p.b_dtype, stream_->handle(), mma,
                                        static_cast<const float*>(a.native_handle()),
                                        static_cast<const uint8_t*>(b.native_handle()),
                                        static_cast<float*>(c.native_handle()),
-                                       p.M, p.N, p.K, p.alpha, p.beta, q8_ptr, has_int8_mma_)) {
+                                       p.M, p.N, p.K, p.alpha, p.beta, q8_ptr, has_int8_mma_, can_reuse_q8)) {
             return Status::unimplemented(std::string("cuda op_gemm unsupported b_dtype: ") + dtype_name(p.b_dtype));
         }
         return check_launch();
@@ -1818,8 +1856,79 @@ public:
                                  const Buffer& w_gate, const Buffer& w_up, Buffer& act,
                                  uint32_t M, uint32_t FF, uint32_t H,
                                  DType gate_dt, DType up_dt, bool gelu) override {
-        if (gate_dt != DType::NVFP4 || up_dt != DType::NVFP4 ||
-            M == 0u || M > 8u || FF == 0u || H == 0u || (H & 63u) != 0u) {
+        if (M == 0u || FF == 0u || H == 0u || gate_dt != up_dt) {
+            return Status::unimplemented("cuda op_fused_gate_up_silu unsupported shape/dtype");
+        }
+        if (gate_dt == DType::Q8_0 && M == 1u && (H & 31u) == 0u) {
+            cudaSetDevice(dev_id_);
+            ScopedEv ev_guard(*this, 1, M == prof_m_);
+            const uint32_t total_slabs = H >> 5u;
+            const std::size_t q8_b = static_cast<std::size_t>(total_slabs) * sizeof(RadGgmlQ8_1);
+            if (!q8_act_ || q8_act_->size_bytes() < q8_b) {
+                if (capturing_graph_) return Status::unimplemented("cuda op_fused_gate_up_silu q8_act_ missing in graph");
+                const std::size_t q8_alloc = std::max<std::size_t>(q8_b, static_cast<std::size_t>(12u) * total_slabs * sizeof(RadGgmlQ8_1));
+                auto qb = allocate(q8_alloc, MemDomain::DeviceLocal);
+                if (!qb) return qb.status();
+                q8_act_ = std::move(*qb);
+            }
+            auto* q8_ptr = static_cast<RadGgmlQ8_1*>(q8_act_->native_handle());
+            si::gpu::k_quantize_q8_1<<<(total_slabs + 3u) / 4u, 128u, 0, stream_->handle()>>>(
+                static_cast<const float*>(x.native_handle()), q8_ptr, total_slabs);
+            const std::size_t rb = dtype_nbytes(DType::Q8_0, H);
+            if ((FF & 31u) == 0u && FF > 1152u) {
+                const std::size_t out_q8_b = static_cast<std::size_t>(FF >> 5u) * sizeof(RadGgmlQ8_1);
+                if ((!q8_preq_buf_ || q8_preq_buf_->size_bytes() < out_q8_b) && !capturing_graph_) {
+                    auto ob = allocate(out_q8_b, MemDomain::DeviceLocal);
+                    if (ob) q8_preq_buf_ = std::move(*ob);
+                }
+                RadGgmlQ8_1* out_q8 = (q8_preq_buf_ && q8_preq_buf_->size_bytes() >= out_q8_b)
+                    ? static_cast<RadGgmlQ8_1*>(q8_preq_buf_->native_handle()) : nullptr;
+                if (FF <= 6144u) {
+                    si::gpu::k_fused_gate_up_silu_q8_0_m1_q8out<true><<<FF >> 5u, 512u, 0, stream_->handle()>>>(
+                        q8_ptr,
+                        static_cast<const uint8_t*>(w_gate.native_handle()),
+                        static_cast<const uint8_t*>(w_up.native_handle()),
+                        static_cast<float*>(act.native_handle()),
+                        out_q8, FF, H, rb, gelu ? 1u : 0u);
+                } else {
+                    si::gpu::k_fused_gate_up_silu_q8_0_m1_q8out<false><<<FF >> 5u, 512u, 0, stream_->handle()>>>(
+                        q8_ptr,
+                        static_cast<const uint8_t*>(w_gate.native_handle()),
+                        static_cast<const uint8_t*>(w_up.native_handle()),
+                        static_cast<float*>(act.native_handle()),
+                        out_q8, FF, H, rb, gelu ? 1u : 0u);
+                }
+                if (out_q8) {
+                    q8_preq_src_ = act.native_handle();
+                    q8_preq_m_ = 1u;
+                    q8_preq_k_ = FF;
+                } else {
+                    q8_preq_src_ = nullptr;
+                }
+            } else {
+                si::gpu::k_fused_gate_up_silu_q8_0_m1<<<(FF + 3u) / 4u, 128u, 0, stream_->handle()>>>(
+                    q8_ptr,
+                    static_cast<const uint8_t*>(w_gate.native_handle()),
+                    static_cast<const uint8_t*>(w_up.native_handle()),
+                    static_cast<float*>(act.native_handle()),
+                    FF, H, rb, gelu ? 1u : 0u);
+                q8_preq_src_ = nullptr;
+            }
+            return check_launch();
+        }
+        if (gate_dt == DType::Q4_K && M == 1u && (H & 255u) == 0u) {
+            cudaSetDevice(dev_id_);
+            ScopedEv ev_guard(*this, 1, M == prof_m_);
+            si::gpu::k_fused_gate_up_silu_q4_k_m1<<<(FF + 3u) / 4u, 128u, 0, stream_->handle()>>>(
+                static_cast<const float*>(x.native_handle()),
+                static_cast<const uint8_t*>(w_gate.native_handle()),
+                static_cast<const uint8_t*>(w_up.native_handle()),
+                static_cast<float*>(act.native_handle()),
+                FF, H, gelu ? 1u : 0u);
+            q8_preq_src_ = nullptr;
+            return check_launch();
+        }
+        if (gate_dt != DType::NVFP4 || M > 8u || (H & 63u) != 0u) {
             return Status::unimplemented("cuda op_fused_gate_up_silu unsupported shape/dtype");
         }
         cudaSetDevice(dev_id_);
@@ -1869,8 +1978,52 @@ public:
                         Buffer& q, Buffer& k, Buffer& v,
                         uint32_t M, uint32_t Q_dim, uint32_t KV_dim, uint32_t H,
                         DType q_dt, DType k_dt, DType v_dt) override {
+        if (M == 0u || (Q_dim & 1u) != 0u || (KV_dim & 1u) != 0u) {
+            return Status::unimplemented("cuda op_fused_qkv unsupported shape");
+        }
+        if (M == 1u && q_dt == DType::Q4_K && k_dt == DType::Q4_K &&
+            (v_dt == DType::Q4_K || v_dt == DType::Q6_K) && (H & 255u) == 0u) {
+            cudaSetDevice(dev_id_);
+            ScopedEv ev_guard(*this, 1, M == prof_m_);
+            si::gpu::k_fused_qkv_q4_k_m1<<<(Q_dim + 2u * KV_dim + 7u) / 8u, 128u, 0, stream_->handle()>>>(
+                static_cast<const float*>(x.native_handle()),
+                static_cast<const uint8_t*>(wq.native_handle()),
+                static_cast<const uint8_t*>(wk.native_handle()),
+                static_cast<const uint8_t*>(wv.native_handle()),
+                static_cast<float*>(q.native_handle()),
+                static_cast<float*>(k.native_handle()),
+                static_cast<float*>(v.native_handle()),
+                Q_dim, KV_dim, H, (v_dt == DType::Q6_K) ? 1u : 0u);
+            return check_launch();
+        }
+        if (M == 1u && q_dt == DType::Q8_0 && k_dt == DType::Q8_0 && v_dt == DType::Q8_0 && (H & 31u) == 0u) {
+            cudaSetDevice(dev_id_);
+            ScopedEv ev_guard(*this, 1, M == prof_m_);
+            const uint32_t total_slabs = H >> 5u;
+            const std::size_t q8_b = static_cast<std::size_t>(total_slabs) * sizeof(RadGgmlQ8_1);
+            if (!q8_act_ || q8_act_->size_bytes() < q8_b) {
+                if (capturing_graph_) return Status::unimplemented("cuda op_fused_qkv q8_act_ missing in graph");
+                auto qb = allocate(std::max<std::size_t>(q8_b, static_cast<std::size_t>(12u) * total_slabs * sizeof(RadGgmlQ8_1)), MemDomain::DeviceLocal);
+                if (!qb) return qb.status();
+                q8_act_ = std::move(*qb);
+            }
+            auto* q8_ptr = static_cast<RadGgmlQ8_1*>(q8_act_->native_handle());
+            si::gpu::k_quantize_q8_1<<<(total_slabs + 3u) / 4u, 128u, 0, stream_->handle()>>>(
+                static_cast<const float*>(x.native_handle()), q8_ptr, total_slabs);
+            const std::size_t rb = dtype_nbytes(DType::Q8_0, H);
+            si::gpu::k_fused_qkv_q8_0_m1<<<(Q_dim + 2u * KV_dim + 7u) / 8u, 128u, 0, stream_->handle()>>>(
+                q8_ptr,
+                static_cast<const uint8_t*>(wq.native_handle()),
+                static_cast<const uint8_t*>(wk.native_handle()),
+                static_cast<const uint8_t*>(wv.native_handle()),
+                static_cast<float*>(q.native_handle()),
+                static_cast<float*>(k.native_handle()),
+                static_cast<float*>(v.native_handle()),
+                Q_dim, KV_dim, H, rb);
+            return check_launch();
+        }
         if (q_dt != DType::NVFP4 || k_dt != DType::NVFP4 || v_dt != DType::NVFP4 ||
-            M == 0u || M > 12u || (H & 63u) != 0u || (Q_dim & 1u) != 0u || (KV_dim & 1u) != 0u) {
+            M > 12u || (H & 63u) != 0u) {
             return Status::unimplemented("cuda op_fused_qkv unsupported shape/dtype");
         }
         const auto& cbq = static_cast<const CudaBuffer&>(wq);
@@ -1998,7 +2151,7 @@ public:
                 const char* v = std::getenv("SI_DISABLE_SPLITK_FA2_I8");
                 return v && v[0] == '1';
             }();
-            if (!capturing_graph_ && !disable_splitk_fa2_i8 &&
+            if (!disable_splitk_fa2_i8 &&
                 has_tensor_cores_ && has_int8_mma_ &&
                 p.seq_q >= 8u && p.seq_q <= 16u &&
                 (kv_dt == 2u || (kv_dt == 5u && !disable_nvfp4_fa2_sk)) &&
@@ -2022,23 +2175,33 @@ public:
                 const uint32_t n_tiles_kv = (eff_span + 31u) >> 5u;
                 const uint32_t target_splits = std::min<uint32_t>(
                     32u, std::max<uint32_t>(1u, (84u + base_blks - 1u) / base_blks));
-                const uint32_t num_splits = std::min<uint32_t>(target_splits, std::max<uint32_t>(1u, n_tiles_kv));
+                const uint32_t num_splits = capturing_graph_
+                    ? target_splits
+                    : std::min<uint32_t>(target_splits, std::max<uint32_t>(1u, n_tiles_kv));
+                bool fa2_scratch_ok = true;
                 if (num_splits > 1u) {
                     const std::size_t need_po = static_cast<std::size_t>(p.seq_q) * p.n_heads * num_splits * p.head_dim * sizeof(float);
                     const std::size_t need_ml = static_cast<std::size_t>(p.seq_q) * p.n_heads * num_splits * 2u * sizeof(float);
                     const std::size_t alloc_po = std::max<std::size_t>(need_po, static_cast<std::size_t>(p.seq_q) * p.n_heads * target_splits * p.head_dim * sizeof(float));
                     const std::size_t alloc_ml = std::max<std::size_t>(need_ml, static_cast<std::size_t>(p.seq_q) * p.n_heads * target_splits * 2u * sizeof(float));
                     if (!fa2_splitk_po_ || fa2_splitk_po_->size_bytes() < need_po) {
-                        auto bo = allocate(alloc_po, MemDomain::DeviceLocal);
-                        if (!bo) return bo.status();
-                        fa2_splitk_po_ = std::move(*bo);
+                        if (capturing_graph_) { fa2_scratch_ok = false; }
+                        else {
+                            auto bo = allocate(alloc_po, MemDomain::DeviceLocal);
+                            if (!bo) return bo.status();
+                            fa2_splitk_po_ = std::move(*bo);
+                        }
                     }
-                    if (!fa2_splitk_ml_ || fa2_splitk_ml_->size_bytes() < need_ml) {
-                        auto bm = allocate(alloc_ml, MemDomain::DeviceLocal);
-                        if (!bm) return bm.status();
-                        fa2_splitk_ml_ = std::move(*bm);
+                    if (fa2_scratch_ok && (!fa2_splitk_ml_ || fa2_splitk_ml_->size_bytes() < need_ml)) {
+                        if (capturing_graph_) { fa2_scratch_ok = false; }
+                        else {
+                            auto bm = allocate(alloc_ml, MemDomain::DeviceLocal);
+                            if (!bm) return bm.status();
+                            fa2_splitk_ml_ = std::move(*bm);
+                        }
                     }
                 }
+                if (fa2_scratch_ok) {
                 dim3 grd(q_blks, h_blks, num_splits);
                 auto launch_sk = [&]<uint32_t HD_V, uint32_t GP, uint32_t DT_V, bool SK>() {
                     constexpr std::size_t kDynSmem = (128u + 32u) * (HD_V + 16u) + HD_V * 9u * sizeof(uint32_t);
@@ -2060,7 +2223,8 @@ public:
                         p.pos_offset, scale, p.causal ? 1u : 0u, p.sliding_window, p.logit_softcap,
                         num_splits,
                         SK ? static_cast<float*>(fa2_splitk_po_->native_handle()) : nullptr,
-                        SK ? static_cast<float*>(fa2_splitk_ml_->native_handle()) : nullptr);
+                        SK ? static_cast<float*>(fa2_splitk_ml_->native_handle()) : nullptr,
+                        capturing_graph_ ? d_pos_ : nullptr);
                 };
                 auto dispatch_sk = [&]<uint32_t HD_V, uint32_t GP, uint32_t DT_V>() {
                     if (num_splits > 1u) launch_sk.template operator()<HD_V, GP, DT_V, true>();
@@ -2092,6 +2256,7 @@ public:
                     return check_launch();
                 }
                 return Status::ok();
+                }
                 }
             }
 
@@ -3391,6 +3556,80 @@ public:
         return check_launch();
     }
 
+    Status op_moe_router_topk(Stream&, const Buffer& x, const Buffer& router_w,
+                              Buffer& top_ids, Buffer& top_w,
+                              uint32_t M, uint32_t H, uint32_t E, uint32_t top_k,
+                              DType router_dtype, float router_scale,
+                              bool norm_topk, const Buffer* post_scale,
+                              uint32_t ep_start, uint32_t ep_count) override {
+        if (M == 0u || M > 8u || E == 0u || E > 256u || top_k == 0u || top_k > 32u ||
+            (H & 31u) != 0u ||
+            (router_dtype != DType::BF16 && router_dtype != DType::Q8_0 && router_dtype != DType::F32)) {
+            return Status::unimplemented("cuda op_moe_router_topk unsupported shape/dtype");
+        }
+        cudaSetDevice(dev_id_);
+        ScopedEv ev_guard(*this, 3, M == prof_m_);
+        const std::size_t log_b = std::max<std::size_t>(static_cast<std::size_t>(M) * E * sizeof(float),
+                                                        static_cast<std::size_t>(8u) * 256u * sizeof(float));
+        const std::size_t done_b = static_cast<std::size_t>(8u) * sizeof(uint32_t);
+        if (!moe_rtr_logits_ || moe_rtr_logits_->size_bytes() < log_b) {
+            if (capturing_graph_) return Status::unimplemented("cuda op_moe_router_topk logits missing in graph");
+            auto b = allocate(log_b, MemDomain::DeviceLocal);
+            if (!b) return b.status();
+            moe_rtr_logits_ = std::move(*b);
+        }
+        if (!moe_rtr_done_ || moe_rtr_done_->size_bytes() < done_b) {
+            if (capturing_graph_) return Status::unimplemented("cuda op_moe_router_topk done missing in graph");
+            auto b = allocate(done_b, MemDomain::DeviceLocal);
+            if (!b) return b.status();
+            moe_rtr_done_ = std::move(*b);
+            cudaMemsetAsync(moe_rtr_done_->native_handle(), 0, done_b, stream_->handle());
+        }
+        const RadGgmlQ8_1* x_q8_ptr = nullptr;
+        if (router_dtype == DType::Q8_0) {
+            const uint32_t slabs = M * (H >> 5u);
+            const std::size_t q8_b = static_cast<std::size_t>(slabs) * sizeof(RadGgmlQ8_1);
+            if (!q8_act_ || q8_act_->size_bytes() < q8_b) {
+                if (capturing_graph_) return Status::unimplemented("cuda op_moe_router_topk q8 missing in graph");
+                auto qb = allocate(std::max<std::size_t>(q8_b, static_cast<std::size_t>(12u) * (H >> 5u) * sizeof(RadGgmlQ8_1)), MemDomain::DeviceLocal);
+                if (!qb) return qb.status();
+                q8_act_ = std::move(*qb);
+            }
+            auto* qm = static_cast<RadGgmlQ8_1*>(q8_act_->native_handle());
+            si::gpu::k_quantize_q8_1<<<(slabs + 3u) / 4u, 128u, 0, stream_->handle()>>>(
+                static_cast<const float*>(x.native_handle()), qm, slabs);
+            x_q8_ptr = qm;
+        }
+        const std::size_t rb = dtype_nbytes(router_dtype, H);
+        const dim3 grd((E + 1u) / 2u, M);
+        const float* ps_ptr = post_scale ? static_cast<const float*>(post_scale->native_handle()) : nullptr;
+        auto launch_rtr = [&]<int DT>() {
+            if (E <= 128u) {
+                si::gpu::k_moe_router_topk_softmax<DT, 128u><<<grd, 64u, 0, stream_->handle()>>>(
+                    DT == 1 ? nullptr : static_cast<const float*>(x.native_handle()), x_q8_ptr,
+                    static_cast<const uint8_t*>(router_w.native_handle()),
+                    static_cast<float*>(moe_rtr_logits_->native_handle()),
+                    static_cast<uint32_t*>(moe_rtr_done_->native_handle()),
+                    static_cast<int32_t*>(top_ids.native_handle()),
+                    static_cast<float*>(top_w.native_handle()),
+                    ps_ptr, M, H, E, top_k, rb, router_scale, norm_topk ? 1u : 0u, ep_start, ep_count);
+            } else {
+                si::gpu::k_moe_router_topk_softmax<DT, 256u><<<grd, 64u, 0, stream_->handle()>>>(
+                    DT == 1 ? nullptr : static_cast<const float*>(x.native_handle()), x_q8_ptr,
+                    static_cast<const uint8_t*>(router_w.native_handle()),
+                    static_cast<float*>(moe_rtr_logits_->native_handle()),
+                    static_cast<uint32_t*>(moe_rtr_done_->native_handle()),
+                    static_cast<int32_t*>(top_ids.native_handle()),
+                    static_cast<float*>(top_w.native_handle()),
+                    ps_ptr, M, H, E, top_k, rb, router_scale, norm_topk ? 1u : 0u, ep_start, ep_count);
+            }
+        };
+        if (router_dtype == DType::BF16)      launch_rtr.template operator()<0>();
+        else if (router_dtype == DType::Q8_0) launch_rtr.template operator()<1>();
+        else                                  launch_rtr.template operator()<2>();
+        return check_launch();
+    }
+
     Status op_moe_fused_ffn(Stream&,
                             const Buffer& x, const Buffer& router_logits,
                             const Buffer& gate_exps, const Buffer& up_exps,
@@ -4252,7 +4491,7 @@ public:
         }
         cudaSetDevice(dev_id_);
         const std::size_t rb = dtype_nbytes(DType::Q8_0, K);
-        si::gpu::k_draft_head_2bit_build_ggml<RAD_GG_Q8_0><<<vocab, 64u, 0, stream_->handle()>>>(
+        si::gpu::k_draft_head_2bit_build_q8_0<<<vocab, 64u, 0, stream_->handle()>>>(
             static_cast<const uint8_t*>(lm_head_w.native_handle()),
             static_cast<uint32_t*>(out_signs.native_handle()),
             static_cast<__half*>(out_scales.native_handle()),
@@ -4290,13 +4529,13 @@ public:
         si::gpu::k_quantize_q8_1<<<(slabs + 3u) / 4u, 128u, 0, stream_->handle()>>>(
             static_cast<const float*>(x.native_handle()), x_q8, slabs);
         const std::size_t rb = dtype_nbytes(DType::Q8_0, K);
-        si::gpu::k_draft_head_rerank_ggml<RAD_GG_Q8_0><<<kCands / 4u, 128u, 0, stream_->handle()>>>(
+        si::gpu::k_draft_head_rerank_q8_0<<<kCands / 4u, 128u, 0, stream_->handle()>>>(
             x_q8, static_cast<const uint8_t*>(lm_head_w.native_handle()),
             d_argmax_idx_, d_argmax_val_, kCands, K, rb);
         st = check_launch();
         if (!st) return st;
 
-        si::gpu::k_argmax_batch_stage2<<<dim3(1u, 1u), 128u, 0, stream_->handle()>>>(d_argmax_val_, d_argmax_idx_, d_argmax_out_, static_cast<float*>(nullptr), kCands);
+        k_argmax_stage2<<<1u, 128u, 0, stream_->handle()>>>(d_argmax_val_, d_argmax_idx_, d_argmax_out_, kCands);
         st = check_launch();
         if (!st) return st;
         cudaError_t e = cudaMemcpyAsync(h_argmax_pinned_, d_argmax_out_, sizeof(int32_t),
@@ -4324,11 +4563,11 @@ public:
         cudaSetDevice(dev_id_);
         const uint32_t blocks = std::min<uint32_t>(128u, (count + 255u) / 256u);
         dim3 grd(blocks, rows);
-        si::gpu::k_argmax_batch_stage1<<<grd, 256u, 0, stream_->handle()>>>(
+        k_argmax_batch_stage1<<<grd, 256u, 0, stream_->handle()>>>(
             static_cast<const float*>(x.native_handle()), d_argmax_val_, d_argmax_idx_, count);
         Status st = check_launch();
         if (!st) return st;
-        si::gpu::k_argmax_batch_stage2<<<dim3(1u, rows), 128u, 0, stream_->handle()>>>(
+        k_argmax_batch_stage2<<<dim3(1u, rows), 128u, 0, stream_->handle()>>>(
             d_argmax_val_, d_argmax_idx_, d_argmax_out_, d_argmax_out_val_, blocks);
         st = check_launch();
         if (!st) return st;
@@ -4386,11 +4625,11 @@ public:
         cudaSetDevice(dev_id_);
         const uint32_t blocks = std::min<uint32_t>(64u, (cols + 255u) / 256u);
         dim3 grd(blocks, rows);
-        si::gpu::k_logit_filter_stage1<<<grd, 256u, 0, stream_->handle()>>>(
+        k_logit_filter_stage1<<<grd, 256u, 0, stream_->handle()>>>(
             static_cast<const float*>(x.native_handle()), d_argmax_val_, d_lf_rows_, cols, softcap);
         Status st = check_launch();
         if (!st) return st;
-        si::gpu::k_logit_filter_stage2<<<grd, 256u, 0, stream_->handle()>>>(
+        k_logit_filter_stage2<<<grd, 256u, 0, stream_->handle()>>>(
             static_cast<const float*>(x.native_handle()), d_argmax_val_, d_lf_rows_,
             cols, blocks, inv_temp, keep_delta, tail_delta, softcap);
         return check_launch();
@@ -4422,12 +4661,11 @@ public:
         }
         cudaSetDevice(dev_id_);
         const uint32_t blocks = std::min<uint32_t>(128u, (count + 255u) / 256u);
-        si::gpu::k_argmax_batch_stage1<<<dim3(blocks, 1u), 256u, 0, stream_->handle()>>>(
+        k_argmax_stage1<<<blocks, 256u, 0, stream_->handle()>>>(
             static_cast<const float*>(x.native_handle()) + elem_offset, d_argmax_val_, d_argmax_idx_, count);
         Status st = check_launch();
         if (!st) return st;
-        si::gpu::k_argmax_batch_stage2<<<dim3(1u, 1u), 128u, 0, stream_->handle()>>>(
-            d_argmax_val_, d_argmax_idx_, d_argmax_out_, static_cast<float*>(nullptr), blocks);
+        k_argmax_stage2<<<1u, 128u, 0, stream_->handle()>>>(d_argmax_val_, d_argmax_idx_, d_argmax_out_, blocks);
         st = check_launch();
         if (!st) return st;
         cudaError_t e = cudaMemcpyAsync(h_argmax_pinned_, d_argmax_out_, sizeof(int32_t),
@@ -4689,7 +4927,7 @@ public:
         if (has_tensor_cores_ && has_int8_mma_ && M > 16u) {
             const uint32_t n_blks = (N + 63u) / 64u;
             const uint32_t m_blks = (M + 63u) / 64u;
-            si::gpu::k_gemm_nf2g32_tc_m64<<<dim3(n_blks, m_blks), 256u, 0, stream_->handle()>>>(
+            si::gpu::k_gemm_nf2g32_tc<4u, false><<<dim3(n_blks, m_blks), 256u, 0, stream_->handle()>>>(
                 a_base, qs, sc, c_base, M, N, K, alpha);
             return check_launch();
         }
@@ -4706,10 +4944,10 @@ public:
                 float* c_dst = c_base + static_cast<std::size_t>(m0) * N;
                 if (sk > 1u) {
                     cudaMemsetAsync(c_dst, 0, static_cast<std::size_t>(chunk) * N * sizeof(float), stream_->handle());
-                    si::gpu::k_gemm_nf2g32_tc_m16<true><<<dim3(n_blks, sk), 256u, 0, stream_->handle()>>>(
+                    si::gpu::k_gemm_nf2g32_tc<1u, true><<<dim3(n_blks, sk), 256u, 0, stream_->handle()>>>(
                         a_base + static_cast<std::size_t>(m0) * K, qs, sc, c_dst, chunk, N, K, alpha);
                 } else {
-                    si::gpu::k_gemm_nf2g32_tc_m16<false><<<n_blks, 256u, 0, stream_->handle()>>>(
+                    si::gpu::k_gemm_nf2g32_tc<1u, false><<<n_blks, 256u, 0, stream_->handle()>>>(
                         a_base + static_cast<std::size_t>(m0) * K, qs, sc, c_dst, chunk, N, K, alpha);
                 }
                 Status st = check_launch();
@@ -5067,6 +5305,12 @@ private:
     DeviceInfo info_{};
     std::unique_ptr<CudaStream> stream_;
     BufferPtr q8_act_;
+    BufferPtr q8_preq_buf_;
+    const void* q8_preq_src_ = nullptr;
+    uint32_t q8_preq_m_ = 0u;
+    uint32_t q8_preq_k_ = 0u;
+    BufferPtr moe_rtr_logits_;
+    BufferPtr moe_rtr_done_;
     BufferPtr splitk_po_;
     BufferPtr splitk_ml_;
     BufferPtr fa2_splitk_po_;

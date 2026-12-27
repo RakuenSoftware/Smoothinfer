@@ -1,4 +1,5 @@
 #version 450
+#extension GL_GOOGLE_include_directive : enable
 #extension GL_KHR_shader_subgroup_arithmetic : require
 
 // Specialized Wave32 Q8_0 decode GEMV (M==1, K % 64 == 0):
@@ -21,21 +22,7 @@ layout(push_constant) uniform Push {
     float beta;
 } pc;
 
-float dot_u32_i8(uint w, float a0, float a1, float a2, float a3) {
-    int iw = int(w);
-    return fma(a0, float(bitfieldExtract(iw,  0, 8)),
-           fma(a1, float(bitfieldExtract(iw,  8, 8)),
-           fma(a2, float(bitfieldExtract(iw, 16, 8)),
-               a3 * float(bitfieldExtract(iw, 24, 8)))));
-}
-
-float dot_u32_i8_v4(uint w, vec4 v) {
-    int iw = int(w);
-    return fma(v.x, float(bitfieldExtract(iw,  0, 8)),
-           fma(v.y, float(bitfieldExtract(iw,  8, 8)),
-           fma(v.z, float(bitfieldExtract(iw, 16, 8)),
-               v.w * float(bitfieldExtract(iw, 24, 8)))));
-}
+#include "quant_common.glsl"
 
 void main() {
     uint lane = gl_LocalInvocationID.x;

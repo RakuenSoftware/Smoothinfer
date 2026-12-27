@@ -38,6 +38,22 @@ __device__ __forceinline__ float block_sum_f32(float v, float* s_warp) {
     return s_warp[0];
 }
 
+__device__ __forceinline__ void core_store_f16_x4(uint2* __restrict__ dst, std::size_t idx, float4 yv) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    union { __fp16 h[2]; uint32_t u; } p0, p1;
+    p0.h[0] = static_cast<__fp16>(yv.x); p0.h[1] = static_cast<__fp16>(yv.y);
+    p1.h[0] = static_cast<__fp16>(yv.z); p1.h[1] = static_cast<__fp16>(yv.w);
+    dst[idx] = make_uint2(p0.u, p1.u);
+#else
+    const __half2 h0 = __floats2half2_rn(yv.x, yv.y);
+    const __half2 h1 = __floats2half2_rn(yv.z, yv.w);
+    uint32_t u0, u1;
+    memcpy(&u0, &h0, sizeof(u0));
+    memcpy(&u1, &h1, sizeof(u1));
+    dst[idx] = make_uint2(u0, u1);
+#endif
+}
+
 __global__ void k_add(const float* a, const float* b, float* y, uint32_t count) {
     const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < count) y[i] = a[i] + b[i];
@@ -249,6 +265,64 @@ __global__ void k_postnorm_add_rmsnorm(const float* __restrict__ a, const float*
         const float4* wn4 = reinterpret_cast<const float4*>(w_next);
         float4* h4 = reinterpret_cast<float4*>(h_out + base);
         float4* y4 = reinterpret_cast<float4*>(y_norm + base);
+        // Register-cached fast path (0 redundant HBM reads of b & h_out for cols <= 4 * blockDim.x * 4, e.g. <= 8192 @ 512t).
+        if (c4 <= blockDim.x * 4u) {
+            float4 br[4];
+            float sum_b = 0.0f;
+            #pragma unroll
+            for (uint32_t k = 0u; k < 4u; ++k) {
+                const uint32_t i = tid + k * blockDim.x;
+                if (i < c4) {
+                    const float4 bv = b4[i];
+                    br[k] = bv;
+                    sum_b = fmaf(bv.x, bv.x, fmaf(bv.y, bv.y, fmaf(bv.z, bv.z, fmaf(bv.w, bv.w, sum_b))));
+                }
+            }
+            const float inv_post = rsqrtf(block_sum_f32(sum_b, s_warp) / static_cast<float>(cols) + post_eps);
+
+            float4 hr[4];
+            float sum_h = 0.0f;
+            #pragma unroll
+            for (uint32_t k = 0u; k < 4u; ++k) {
+                const uint32_t i = tid + k * blockDim.x;
+                if (i < c4) {
+                    const float4 av = a4[i];
+                    const float4 bv = br[k];
+                    const float4 wp = wp4[i];
+                    const float p0 = post_add_one ? (1.0f + wp.x) : wp.x;
+                    const float p1 = post_add_one ? (1.0f + wp.y) : wp.y;
+                    const float p2 = post_add_one ? (1.0f + wp.z) : wp.z;
+                    const float p3 = post_add_one ? (1.0f + wp.w) : wp.w;
+                    const float4 hv = make_float4(
+                        fmaf(bv.x * inv_post, p0, av.x),
+                        fmaf(bv.y * inv_post, p1, av.y),
+                        fmaf(bv.z * inv_post, p2, av.z),
+                        fmaf(bv.w * inv_post, p3, av.w));
+                    hr[k] = hv;
+                    h4[i] = hv;
+                    sum_h = fmaf(hv.x, hv.x, fmaf(hv.y, hv.y, fmaf(hv.z, hv.z, fmaf(hv.w, hv.w, sum_h))));
+                }
+            }
+            const float inv_next = rsqrtf(block_sum_f32(sum_h, s_warp) / static_cast<float>(cols) + next_eps);
+
+            #pragma unroll
+            for (uint32_t k = 0u; k < 4u; ++k) {
+                const uint32_t i = tid + k * blockDim.x;
+                if (i < c4) {
+                    const float4 hv = hr[k];
+                    const float4 wn = wn4[i];
+                    const float n0 = next_add_one ? (1.0f + wn.x) : wn.x;
+                    const float n1 = next_add_one ? (1.0f + wn.y) : wn.y;
+                    const float n2 = next_add_one ? (1.0f + wn.z) : wn.z;
+                    const float n3 = next_add_one ? (1.0f + wn.w) : wn.w;
+                    const float4 yv = make_float4(hv.x * inv_next * n0, hv.y * inv_next * n1,
+                                                  hv.z * inv_next * n2, hv.w * inv_next * n3);
+                    y4[i] = yv;
+                    if (y_f16) core_store_f16_x4(y_f16, static_cast<std::size_t>(row) * c4 + i, yv);
+                }
+            }
+            return;
+        }
         float sum_b = 0.0f;
         for (uint32_t i = tid; i < c4; i += blockDim.x) {
             const float4 bv = b4[i];
@@ -285,14 +359,7 @@ __global__ void k_postnorm_add_rmsnorm(const float* __restrict__ a, const float*
             const float4 yv = make_float4(hv.x * inv_next * n0, hv.y * inv_next * n1,
                                           hv.z * inv_next * n2, hv.w * inv_next * n3);
             y4[i] = yv;
-            if (y_f16) {
-#if defined(__HIP_DEVICE_COMPILE__)
-                union { __fp16 h[2]; uint32_t u; } p0, p1;
-                p0.h[0] = static_cast<__fp16>(yv.x); p0.h[1] = static_cast<__fp16>(yv.y);
-                p1.h[0] = static_cast<__fp16>(yv.z); p1.h[1] = static_cast<__fp16>(yv.w);
-                y_f16[static_cast<std::size_t>(row) * c4 + i] = make_uint2(p0.u, p1.u);
-#endif
-            }
+            if (y_f16) core_store_f16_x4(y_f16, static_cast<std::size_t>(row) * c4 + i, yv);
         }
         return;
     }
@@ -315,6 +382,10 @@ __global__ void k_postnorm_add_rmsnorm(const float* __restrict__ a, const float*
         y_norm[base + c] = h_out[base + c] * inv_next * wn;
     }
 }
+
+// ============================================================================
+// Softmax & RoPE
+// ============================================================================
 
 __global__ void k_softmax(const float* x, float* y, uint32_t rows, uint32_t cols) {
     const uint32_t row = blockIdx.x;
@@ -404,6 +475,77 @@ __global__ void k_rope(const float* x, float* y, uint32_t tokens, uint32_t n_hea
 // Unified 2-stage on-device F32 argmax (M >= 1; single-row uses grid.y = 1, OutVal = nullptr).
 // Batched 2-stage F32 argmax over [rows, cols] -> OutIdx[rows], OutVal[rows] (graph-capturable).
 // Launch stage1 with grid=(blocks, rows), stage2 with grid=(1, rows) and n=blocks.
+__global__ void __launch_bounds__(256)
+k_argmax_stage1(const float* __restrict__ X, float* __restrict__ OutVal, int32_t* __restrict__ OutIdx,
+                uint32_t count) {
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t warp = tid >> 5u;
+    const uint32_t lane = tid & 31u;
+    const uint32_t stride = gridDim.x * 256u;
+
+    float bv = -3.402823466e+38f;
+    int32_t bi = 0;
+    bool has = false;
+    for (uint32_t i = blockIdx.x * 256u + tid; i < count; i += stride) {
+        const float v = X[i];
+        if (!has || v > bv || (v == bv && static_cast<int32_t>(i) < bi)) {
+            bv = v; bi = static_cast<int32_t>(i); has = true;
+        }
+    }
+    if (!has) bi = 0x7fffffff;
+
+    #pragma unroll
+    for (int sh = 16; sh > 0; sh >>= 1) {
+        const float ov = subwarp32_xor(bv, sh);
+        const int32_t oi = subwarp32_xor(bi, sh);
+        if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+    }
+    __shared__ float s_v[8];
+    __shared__ int32_t s_i[8];
+    if (lane == 0u) { s_v[warp] = bv; s_i[warp] = bi; }
+    __syncthreads();
+    if (tid == 0u) {
+        float gv = s_v[0]; int32_t gi = s_i[0];
+        #pragma unroll
+        for (uint32_t w = 1u; w < 8u; ++w) {
+            if (s_v[w] > gv || (s_v[w] == gv && s_i[w] < gi)) { gv = s_v[w]; gi = s_i[w]; }
+        }
+        OutVal[blockIdx.x] = gv;
+        OutIdx[blockIdx.x] = gi;
+    }
+}
+
+__global__ void __launch_bounds__(128)
+k_argmax_stage2(const float* __restrict__ InVal, const int32_t* __restrict__ InIdx,
+                int32_t* __restrict__ OutIdx, uint32_t n) {
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t warp = tid >> 5u;
+    const uint32_t lane = tid & 31u;
+    float bv = (tid < n) ? InVal[tid] : -3.402823466e+38f;
+    int32_t bi = (tid < n) ? InIdx[tid] : 0x7fffffff;
+    #pragma unroll
+    for (int sh = 16; sh > 0; sh >>= 1) {
+        const float ov = subwarp32_xor(bv, sh);
+        const int32_t oi = subwarp32_xor(bi, sh);
+        if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+    }
+    __shared__ float s_v[4];
+    __shared__ int32_t s_i[4];
+    if (lane == 0u) { s_v[warp] = bv; s_i[warp] = bi; }
+    __syncthreads();
+    if (tid == 0u) {
+        float gv = s_v[0]; int32_t gi = s_i[0];
+        #pragma unroll
+        for (uint32_t w = 1u; w < 4u; ++w) {
+            if (s_v[w] > gv || (s_v[w] == gv && s_i[w] < gi)) { gv = s_v[w]; gi = s_i[w]; }
+        }
+        *OutIdx = gi;
+#if defined(__HIP_PLATFORM_AMD__)
+        __threadfence_system();
+#endif
+    }
+}
+
 __global__ void __launch_bounds__(256)
 k_argmax_batch_stage1(const float* __restrict__ X, float* __restrict__ TmpVal, int32_t* __restrict__ TmpIdx,
                       uint32_t cols) {

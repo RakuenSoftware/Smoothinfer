@@ -2236,13 +2236,19 @@ void TransformerModel::cputail_begin_step(uint32_t /*seq_q*/) {
                             const uint8_t* blk_base = exp_up_arr[eid] + static_cast<std::size_t>(blk * 32u) * up_rb;
                             for (uint32_t j = 0u; j < 32u; j += 4u) {
                                 const uint8_t* r0 = blk_base + static_cast<std::size_t>(j) * up_rb;
-                                for (uint32_t bi = 0u; bi < B; ++bi) {
-                                    float v4[4];
-                                    vec_dot_mxfp4_q8_1_x4(lat_q8_ptr + static_cast<std::size_t>(batch[bi].tok) * nb_lat,
-                                                          r0, r0 + up_rb, r0 + 2u * up_rb, r0 + 3u * up_rb, lat_dim, v4);
-                                    float* dst = tmp32 + static_cast<std::size_t>(bi) * 32u + j;
-                                    dst[0] = apply_act(v4[0]); dst[1] = apply_act(v4[1]);
-                                    dst[2] = apply_act(v4[2]); dst[3] = apply_act(v4[3]);
+                                for (uint32_t bi0 = 0u; bi0 < B; bi0 += 4u) {
+                                    const uint32_t mc = std::min<uint32_t>(4u, B - bi0);
+                                    const BlockQ8_1* x_ptrs[4];
+                                    for (uint32_t m = 0u; m < mc; ++m) {
+                                        x_ptrs[m] = lat_q8_ptr + static_cast<std::size_t>(batch[bi0 + m].tok) * nb_lat;
+                                    }
+                                    float v44[4][4];
+                                    vec_dot_mxfp4_q8_1_4x4(x_ptrs, mc, r0, r0 + up_rb, r0 + 2u * up_rb, r0 + 3u * up_rb, lat_dim, v44);
+                                    for (uint32_t m = 0u; m < mc; ++m) {
+                                        float* dst = tmp32 + static_cast<std::size_t>(bi0 + m) * 32u + j;
+                                        dst[0] = apply_act(v44[m][0]); dst[1] = apply_act(v44[m][1]);
+                                        dst[2] = apply_act(v44[m][2]); dst[3] = apply_act(v44[m][3]);
+                                    }
                                 }
                             }
                             for (uint32_t bi = 0u; bi < B; ++bi) {
@@ -2508,22 +2514,7 @@ Status TransformerModel::run_hybrid_moe_tp2(
     static thread_local std::vector<BlockQ8_1> lat_q8, act_q8;
 
     auto quantize_32_to_q8_1 = [](const float* src, BlockQ8_1& dst) noexcept {
-        float amax = 0.0f;
-        for (int i = 0; i < 32; ++i) amax = std::max(amax, std::fabs(src[i]));
-        const float d = amax / 127.0f;
-        const float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
-        int32_t s0_v = 0, s1_v = 0;
-        for (int i = 0; i < 32; ++i) {
-            int q = static_cast<int>(std::nearbyint(src[i] * inv));
-            q = std::max(-127, std::min(127, q));
-            dst.qs[i] = static_cast<int8_t>(q);
-            if (i < 16) s0_v += q;
-            else        s1_v += q;
-        }
-        dst.d = d;
-        dst.sum_q0 = s0_v;
-        dst.sum_q1 = s1_v;
-        dst.s = d * static_cast<float>(s0_v + s1_v);
+        quantize_row_q8_1(src, &dst, 32u);
     };
 
     auto apply_act = [cap](float v) noexcept -> float {
