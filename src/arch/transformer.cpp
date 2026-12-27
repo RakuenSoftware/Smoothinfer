@@ -1881,7 +1881,8 @@ StatusOr<std::unique_ptr<TransformerModel>> TransformerModel::load(
             }
 
             const bool pack_nvfp4_split_moe =
-                is_gpu && dm.stacked_gate && dm.stacked_up && dm.stacked_down &&
+                is_gpu && lw.ffn_dev && (lw.ffn_dev->info().backend_name == "hip") &&
+                dm.stacked_gate && dm.stacked_up && dm.stacked_down &&
                 dm.stacked_gate->dtype == DType::NVFP4 && dm.stacked_up->dtype == DType::NVFP4 &&
                 dm.stacked_down->dtype == DType::NVFP4 &&
                 ((lw.ffn_dev->info().supported_quants & QuantBit::NVFP4_SPLIT) != 0) &&

@@ -1138,6 +1138,7 @@ Status TransformerModel::load_tp2_model(const ModelArchive& archive) {
     //   - EP (64+64) fallback only if FF-split NVFP4_SPLIT isn't applicable.
     const bool par_use_nvfp4_split_ff =
         !deferred_moe.empty() && cfg_.parallel_dense_and_moe &&
+        dev0->info().backend_name == "hip" && dev1->info().backend_name == "hip" &&
         deferred_moe[0].gate && deferred_moe[0].up && deferred_moe[0].down &&
         deferred_moe[0].gate->dtype == DType::NVFP4 &&
         deferred_moe[0].up->dtype == DType::NVFP4 &&
