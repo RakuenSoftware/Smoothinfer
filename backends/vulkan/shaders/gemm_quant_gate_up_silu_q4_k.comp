@@ -1,4 +1,5 @@
 #version 450
+#extension GL_GOOGLE_include_directive : enable
 #extension GL_KHR_shader_subgroup_arithmetic : require
 
 // Fused Wave32 Q4_K Decode Gate + Up + SiLU/GELU*Mul (M == 1, K % 256 == 0):
@@ -19,26 +20,7 @@ layout(push_constant) uniform Push {
     uint use_gelu;
 } pc;
 
-void get_scale_min_k4_words(uint u, uint w0, uint w1, uint w2, out uint sc, out uint mn) {
-    if (u < 4u) {
-        sc = (w0 >> (u * 8u)) & 63u;
-        mn = (w1 >> (u * 8u)) & 63u;
-    } else {
-        uint j = u - 4u;
-        uint b8 = (w2 >> (j * 8u)) & 0xFFu;
-        uint b0 = (w0 >> (j * 8u)) & 0xFFu;
-        uint b4 = (w1 >> (j * 8u)) & 0xFFu;
-        sc = (b8 & 0x0Fu) | ((b0 >> 6u) << 4u);
-        mn = (b8 >> 4u)   | ((b4 >> 6u) << 4u);
-    }
-}
-
-float dot4_nib(vec4 xv, uint pk) {
-    return fma(xv.x, float(pk & 0x0Fu),
-           fma(xv.y, float((pk >>  8u) & 0x0Fu),
-           fma(xv.z, float((pk >> 16u) & 0x0Fu),
-               xv.w * float((pk >> 24u) & 0x0Fu))));
-}
+#include "quant_common.glsl"
 
 void main() {
     uint lane = gl_LocalInvocationID.x;
@@ -92,14 +74,5 @@ void main() {
     float g = subgroupAdd(acc_g);
     float u = subgroupAdd(acc_u);
 
-    if (lane == 0u) {
-        float act;
-        if (pc.use_gelu != 0u) {
-            float inner = 0.7978845608028654 * (g + 0.044715 * g * g * g);
-            act = 0.5 * g * (1.0 + tanh(inner));
-        } else {
-            act = g / (1.0 + exp(-g));
-        }
-        Act[col] = act * u;
-    }
+    if (lane == 0u) Act[col] = act_gate_mul(g, u, pc.use_gelu);
 }

@@ -342,10 +342,74 @@ void rmsnorm_f32(ThreadPool& pool, SimdLevel simd,
     });
 }
 
+#if SI_X86_64
+__attribute__((target("avx2,fma")))
+static float add_sum_sq_avx2(const float* a, const float* b, float* h, uint32_t n) noexcept {
+    __m256 acc0 = _mm256_setzero_ps();
+    __m256 acc1 = _mm256_setzero_ps();
+    uint32_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        const __m256 v0 = _mm256_add_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i));
+        const __m256 v1 = _mm256_add_ps(_mm256_loadu_ps(a + i + 8), _mm256_loadu_ps(b + i + 8));
+        _mm256_storeu_ps(h + i, v0);
+        _mm256_storeu_ps(h + i + 8, v1);
+        acc0 = _mm256_fmadd_ps(v0, v0, acc0);
+        acc1 = _mm256_fmadd_ps(v1, v1, acc1);
+    }
+    __m256 acc = _mm256_add_ps(acc0, acc1);
+    for (; i + 8 <= n; i += 8) {
+        const __m256 v = _mm256_add_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i));
+        _mm256_storeu_ps(h + i, v);
+        acc = _mm256_fmadd_ps(v, v, acc);
+    }
+    const __m128 hi = _mm256_extractf128_ps(acc, 1);
+    const __m128 lo = _mm256_castps256_ps128(acc);
+    __m128 sum = _mm_add_ps(lo, hi);
+    sum = _mm_add_ps(sum, _mm_movehl_ps(sum, sum));
+    sum = _mm_add_ss(sum, _mm_shuffle_ps(sum, sum, 1));
+    float res = _mm_cvtss_f32(sum);
+    for (; i < n; ++i) {
+        const float v = a[i] + b[i];
+        h[i] = v;
+        res += v * v;
+    }
+    return res;
+}
+
+__attribute__((target("avx512f")))
+static float add_sum_sq_avx512(const float* a, const float* b, float* h, uint32_t n) noexcept {
+    __m512 acc0 = _mm512_setzero_ps();
+    __m512 acc1 = _mm512_setzero_ps();
+    uint32_t i = 0;
+    for (; i + 32 <= n; i += 32) {
+        const __m512 v0 = _mm512_add_ps(_mm512_loadu_ps(a + i), _mm512_loadu_ps(b + i));
+        const __m512 v1 = _mm512_add_ps(_mm512_loadu_ps(a + i + 16), _mm512_loadu_ps(b + i + 16));
+        _mm512_storeu_ps(h + i, v0);
+        _mm512_storeu_ps(h + i + 16, v1);
+        acc0 = _mm512_fmadd_ps(v0, v0, acc0);
+        acc1 = _mm512_fmadd_ps(v1, v1, acc1);
+    }
+    __m512 acc = _mm512_add_ps(acc0, acc1);
+    for (; i + 16 <= n; i += 16) {
+        const __m512 v = _mm512_add_ps(_mm512_loadu_ps(a + i), _mm512_loadu_ps(b + i));
+        _mm512_storeu_ps(h + i, v);
+        acc = _mm512_fmadd_ps(v, v, acc);
+    }
+    float res = _mm512_reduce_add_ps(acc);
+    for (; i < n; ++i) {
+        const float v = a[i] + b[i];
+        h[i] = v;
+        res += v * v;
+    }
+    return res;
+}
+#endif
+
 void add_rmsnorm_f32(ThreadPool& pool, SimdLevel simd,
                      const float* a, const float* b, const float* w,
                      float* h_out, float* y, const RmsNormParams& p) {
     if (p.rows == 0 || p.cols == 0) return;
+    const float inv_cols = 1.0f / static_cast<float>(p.cols);
     pool.parallel_for(p.rows, [&](std::size_t r_begin, std::size_t r_end) {
         for (std::size_t r = r_begin; r < r_end; ++r) {
             const float* ar = a + r * p.cols;
@@ -353,20 +417,41 @@ void add_rmsnorm_f32(ThreadPool& pool, SimdLevel simd,
             float* hr = h_out + r * p.cols;
             float* yr = y + r * p.cols;
             float ss = 0.0f;
+#if SI_X86_64
+            if (simd == SimdLevel::Avx512F) {
+                ss = add_sum_sq_avx512(ar, br, hr, p.cols);
+            } else if (simd == SimdLevel::Avx2Fma) {
+                ss = add_sum_sq_avx2(ar, br, hr, p.cols);
+            } else {
+                for (uint32_t c = 0; c < p.cols; ++c) {
+                    const float v = ar[c] + br[c];
+                    hr[c] = v;
+                    ss += v * v;
+                }
+            }
+            const float inv = 1.0f / std::sqrt(ss * inv_cols + p.eps);
+            if (simd == SimdLevel::Avx512F) {
+                scale_mul_avx512(hr, w, yr, inv, p.cols, p.add_one);
+            } else if (simd == SimdLevel::Avx2Fma) {
+                scale_mul_avx2(hr, w, yr, inv, p.cols, p.add_one);
+            } else {
+                for (uint32_t c = 0; c < p.cols; ++c) {
+                    yr[c] = hr[c] * inv * (p.add_one ? (1.0f + w[c]) : w[c]);
+                }
+            }
+#else
             for (uint32_t c = 0; c < p.cols; ++c) {
                 const float v = ar[c] + br[c];
                 hr[c] = v;
                 ss += v * v;
             }
-            const float inv = 1.0f / std::sqrt(ss / static_cast<float>(p.cols) + p.eps);
-            if (p.add_one) {
-                for (uint32_t c = 0; c < p.cols; ++c) yr[c] = hr[c] * inv * (1.0f + w[c]);
-            } else {
-                for (uint32_t c = 0; c < p.cols; ++c) yr[c] = hr[c] * inv * w[c];
+            const float inv = 1.0f / std::sqrt(ss * inv_cols + p.eps);
+            for (uint32_t c = 0; c < p.cols; ++c) {
+                yr[c] = hr[c] * inv * (p.add_one ? (1.0f + w[c]) : w[c]);
             }
+#endif
         }
     });
-    (void)simd;
 }
 
 void rope_f32(ThreadPool& pool, SimdLevel /*simd*/,
@@ -1723,15 +1808,17 @@ void gemm_quant_f32(ThreadPool& pool, const CpuFeatures& features,
     const std::size_t out_ldc = (p.ldc > 0u) ? p.ldc : p.N;
 
 #if SI_X86_64
-    // High-bandwidth 4x4 Q8_1 x NVFP4 / NVFP4_SPLIT AVX-VNNI / AVX2 tiled GEMM (Intel i7-14700K Gemma 4 31B offload!):
-    // Decodes each 4-row weight tile ONCE per 4 activation tokens -> 4x fewer weight decodes & 4x higher INT8 MAC throughput!
-    if ((p.b_dtype == DType::NVFP4 || p.b_dtype == DType::NVFP4_SPLIT) &&
-        (p.K & 63u) == 0u && p.K >= 256u && p.N >= 32u &&
+    // Unified 4x4 Q8_1 x (NVFP4 / NVFP4_SPLIT / MXFP4) AVX-512-VNNI / AVX-VNNI / AVX2 tiled GEMM:
+    // Decodes each 4-row FP4 weight tile ONCE per 4 activation tokens -> 4x fewer weight decodes & 4x INT8 MAC throughput!
+    const bool is_fp4_4x4 =
+        ((p.b_dtype == DType::NVFP4 || p.b_dtype == DType::NVFP4_SPLIT) && (p.K & 63u) == 0u) ||
+        (p.b_dtype == DType::MXFP4 && (p.K & 31u) == 0u);
+    if (is_fp4_4x4 && p.K >= 256u && p.N >= 32u &&
         (features.simd == SimdLevel::Avx2Fma || p.M < 4u)) {
         const uint32_t nb_q8 = p.K >> 5;
         std::vector<BlockQ8_1> a_q8(static_cast<std::size_t>(p.M) * nb_q8);
         if (p.M >= 4u) {
-            pool.parallel_for(p.M, [&](std::size_t m_b, std::size_t m_e) {
+            pool.parallel_for_capped(p.M, p.max_threads, [&](std::size_t m_b, std::size_t m_e) {
                 for (std::size_t i = m_b; i < m_e; ++i) {
                     quantize_row_q8_1(a + i * p.K, a_q8.data() + i * nb_q8, p.K);
                 }
@@ -1742,9 +1829,8 @@ void gemm_quant_f32(ThreadPool& pool, const CpuFeatures& features,
                                   a_q8.data() + static_cast<std::size_t>(i) * nb_q8, p.K);
             }
         }
-        const bool is_split = (p.b_dtype == DType::NVFP4_SPLIT);
         const std::size_t n_groups = (p.N + 3u) >> 2;
-        pool.parallel_for(n_groups, [&](std::size_t g_begin, std::size_t g_end) {
+        pool.parallel_for_capped(n_groups, p.max_threads, [&](std::size_t g_begin, std::size_t g_end) {
             const std::size_t n_begin = g_begin << 2;
             const std::size_t n_end = std::min<std::size_t>(p.N, g_end << 2);
             std::size_t j = n_begin;
@@ -1766,7 +1852,9 @@ void gemm_quant_f32(ThreadPool& pool, const CpuFeatures& features,
                         a_q8.data() + static_cast<std::size_t>(i0 + (mc > 3u ? 3u : 0u)) * nb_q8,
                     };
                     float d4x4[4][4];
-                    if (is_split) {
+                    if (p.b_dtype == DType::MXFP4) {
+                        vec_dot_mxfp4_q8_1_4x4(a_ptrs, mc, r0, r1, r2, r3, p.K, d4x4);
+                    } else if (p.b_dtype == DType::NVFP4_SPLIT) {
                         vec_dot_nvfp4_split_q8_1_4x4(a_ptrs, mc, r0, r1, r2, r3, p.K, d4x4);
                     } else {
                         vec_dot_nvfp4_q8_1_4x4(a_ptrs, mc, r0, r1, r2, r3, p.K, d4x4);
@@ -1788,9 +1876,11 @@ void gemm_quant_f32(ThreadPool& pool, const CpuFeatures& features,
             for (; j < n_end; ++j) {
                 const uint8_t* brow = b_bytes + j * row_bytes;
                 for (uint32_t i = 0; i < p.M; ++i) {
-                    const float dot_val = is_split
-                        ? vec_dot_nvfp4_split_q8_1(a_q8.data() + static_cast<std::size_t>(i) * nb_q8, brow, p.K)
-                        : vec_dot_nvfp4_q8_1(a_q8.data() + static_cast<std::size_t>(i) * nb_q8, brow, p.K);
+                    const BlockQ8_1* aq = a_q8.data() + static_cast<std::size_t>(i) * nb_q8;
+                    const float dot_val = (p.b_dtype == DType::MXFP4)
+                        ? vec_dot_mxfp4_q8_1(aq, brow, p.K)
+                        : (p.b_dtype == DType::NVFP4_SPLIT ? vec_dot_nvfp4_split_q8_1(aq, brow, p.K)
+                                                           : vec_dot_nvfp4_q8_1(aq, brow, p.K));
                     const float prod = p.alpha * dot_val;
                     float& dst = c[static_cast<std::size_t>(i) * out_ldc + p.c_col_offset + j];
                     dst = (p.beta == 0.0f) ? prod : (prod + p.beta * dst);
@@ -2038,38 +2128,19 @@ void gemm_quant_f32(ThreadPool& pool, const CpuFeatures& features,
                     }
                     const uint8_t* r0 = b_bytes + (j + 0) * row_bytes;
                     const uint8_t* r1 = b_bytes + (j + 1) * row_bytes;
-                    uint32_t i = 0;
+                    uint32_t i = 0u;
                     while (i < p.M) {
                         const uint32_t rem = p.M - i;
-                        if (rem == 5u || rem >= 9u) {
-                            float o0[5], o1[5];
-                            const float* a0 = a + static_cast<std::size_t>(i + 0) * p.K;
-                            const float* a1 = a + static_cast<std::size_t>(i + 1) * p.K;
-                            const float* a2 = a + static_cast<std::size_t>(i + 2) * p.K;
-                            const float* a3 = a + static_cast<std::size_t>(i + 3) * p.K;
-                            const float* a4 = a + static_cast<std::size_t>(i + 4) * p.K;
-                            if (is_bf16) vec_dot_bf16_f32_2x5(a0, a1, a2, a3, a4, r0, r1, p.K, o0, o1);
-                            else         vec_dot_f16_f32_2x5 (a0, a1, a2, a3, a4, r0, r1, p.K, o0, o1);
-                            for (uint32_t t = 0; t < 5u; ++t) {
-                                float* dst = c + static_cast<std::size_t>(i + t) * out_ldc + p.c_col_offset + j;
-                                if (p.beta == 0.0f) {
-                                    dst[0] = p.alpha * o0[t]; dst[1] = p.alpha * o1[t];
-                                } else {
-                                    dst[0] = p.alpha * o0[t] + p.beta * dst[0];
-                                    dst[1] = p.alpha * o1[t] + p.beta * dst[1];
-                                }
+                        if (rem >= 2u) {
+                            const uint32_t mt = (rem == 7u) ? 4u : std::min<uint32_t>(rem, 6u);
+                            const float* a_ptrs[6];
+                            float o0[6], o1[6];
+                            for (uint32_t t = 0u; t < mt; ++t) {
+                                a_ptrs[t] = a + static_cast<std::size_t>(i + t) * p.K;
                             }
-                            i += 5u;
-                        } else if (rem >= 2u) {
-                            const uint32_t mt = std::min<uint32_t>(rem, 4u);
-                            float o0[4], o1[4];
-                            const float* a0 = a + static_cast<std::size_t>(i + 0) * p.K;
-                            const float* a1 = a + static_cast<std::size_t>(i + 1) * p.K;
-                            const float* a2 = a + static_cast<std::size_t>(i + std::min<uint32_t>(2u, mt - 1u)) * p.K;
-                            const float* a3 = a + static_cast<std::size_t>(i + std::min<uint32_t>(3u, mt - 1u)) * p.K;
-                            if (is_bf16) vec_dot_bf16_f32_2x4(a0, a1, a2, a3, r0, r1, p.K, o0, o1);
-                            else         vec_dot_f16_f32_2x4 (a0, a1, a2, a3, r0, r1, p.K, o0, o1);
-                            for (uint32_t t = 0; t < mt; ++t) {
+                            if (is_bf16) vec_dot_bf16_f32_2xM(a_ptrs, mt, r0, r1, p.K, o0, o1);
+                            else         vec_dot_f16_f32_2xM (a_ptrs, mt, r0, r1, p.K, o0, o1);
+                            for (uint32_t t = 0u; t < mt; ++t) {
                                 float* dst = c + static_cast<std::size_t>(i + t) * out_ldc + p.c_col_offset + j;
                                 if (p.beta == 0.0f) {
                                     dst[0] = p.alpha * o0[t]; dst[1] = p.alpha * o1[t];
@@ -2342,52 +2413,72 @@ bool gemm_fused_gate_up_silu_f32(ThreadPool& pool, const CpuFeatures& features,
                                  uint32_t M, uint32_t FF, uint32_t H,
                                  DType gate_dt, DType up_dt, bool gelu) {
 #if SI_X86_64
-    if (M == 1u && H >= 128u && FF >= 32u &&
+    // Fused M=2..6 BF16/F16 Gate+Up+GeGLU/SiLU with 64-row sequential gate/up bursts (100% DDR5 open-page bursts, 1 barrier, 1.5 KB L1D staging!).
+    if (M >= 2u && M <= 6u && H >= 128u && FF >= 32u &&
         (gate_dt == DType::BF16 || gate_dt == DType::F16) && up_dt == gate_dt &&
         (features.simd == SimdLevel::Avx2Fma || features.simd == SimdLevel::Avx512F)) {
         const bool is_bf16 = (gate_dt == DType::BF16);
         const std::size_t rb = static_cast<std::size_t>(H) * 2u;
         const auto* g_bytes = static_cast<const uint8_t*>(w_gate);
         const auto* u_bytes = static_cast<const uint8_t*>(w_up);
-        const std::size_t n_groups = (FF + 3u) >> 2;
-        pool.parallel_for(n_groups, [&](std::size_t gb, std::size_t ge) {
-            const std::size_t nb = gb << 2;
-            const std::size_t ne = std::min<std::size_t>(FF, ge << 2);
-            std::size_t j = nb;
-            for (; j + 4 <= ne; j += 4) {
-                if (j + 8 < ne) {
-                    __builtin_prefetch(g_bytes + (j + 4) * rb, 0, 1);
-                    __builtin_prefetch(u_bytes + (j + 4) * rb, 0, 1);
-                    __builtin_prefetch(g_bytes + (j + 5) * rb, 0, 1);
-                    __builtin_prefetch(u_bytes + (j + 5) * rb, 0, 1);
+        const float* a_ptrs[6];
+        for (uint32_t t = 0u; t < M; ++t) a_ptrs[t] = x + static_cast<std::size_t>(t) * H;
+        constexpr std::size_t kChunkRows = 64u;
+        const std::size_t n_pairs = (FF + 1u) >> 1;
+        pool.parallel_for(n_pairs, [&](std::size_t pb, std::size_t pe) {
+            const std::size_t nb = pb << 1;
+            const std::size_t ne = std::min<std::size_t>(FF, pe << 1);
+            float g_buf[kChunkRows][6];
+            for (std::size_t j0 = nb; j0 < ne; ) {
+                const std::size_t j_end = std::min<std::size_t>(ne, j0 + kChunkRows);
+                const std::size_t cnt = j_end - j0;
+                const std::size_t cnt_even = cnt & ~std::size_t{1u};
+                // Sequential burst 1: gate rows [j0, j_end)
+                for (std::size_t r = 0u; r < cnt_even; r += 2u) {
+                    const std::size_t j = j0 + r;
+                    if (r + 4u <= cnt_even) {
+                        __builtin_prefetch(g_bytes + (j + 2u) * rb, 0, 1);
+                        __builtin_prefetch(g_bytes + (j + 3u) * rb, 0, 1);
+                    }
+                    if (is_bf16) vec_dot_bf16_f32_2xM(a_ptrs, M, g_bytes + (j + 0u) * rb, g_bytes + (j + 1u) * rb, H, g_buf[r], g_buf[r + 1u]);
+                    else         vec_dot_f16_f32_2xM (a_ptrs, M, g_bytes + (j + 0u) * rb, g_bytes + (j + 1u) * rb, H, g_buf[r], g_buf[r + 1u]);
                 }
-                float gd[4], ud[4];
-                if (is_bf16) {
-                    vec_dot_bf16_f32_x4(x, g_bytes + (j + 0) * rb, g_bytes + (j + 1) * rb,
-                                           g_bytes + (j + 2) * rb, g_bytes + (j + 3) * rb, H, gd);
-                    vec_dot_bf16_f32_x4(x, u_bytes + (j + 0) * rb, u_bytes + (j + 1) * rb,
-                                           u_bytes + (j + 2) * rb, u_bytes + (j + 3) * rb, H, ud);
-                } else {
-                    vec_dot_f16_f32_x4(x, g_bytes + (j + 0) * rb, g_bytes + (j + 1) * rb,
-                                          g_bytes + (j + 2) * rb, g_bytes + (j + 3) * rb, H, gd);
-                    vec_dot_f16_f32_x4(x, u_bytes + (j + 0) * rb, u_bytes + (j + 1) * rb,
-                                          u_bytes + (j + 2) * rb, u_bytes + (j + 3) * rb, H, ud);
+                if (cnt_even < cnt) {
+                    const std::size_t j = j0 + cnt_even;
+                    for (uint32_t t = 0u; t < M; ++t) g_buf[cnt_even][t] = vec_dot_quant_f32(gate_dt, a_ptrs[t], g_bytes + j * rb, H);
                 }
-                for (int r = 0; r < 4; ++r) {
-                    const float g = gd[r];
-                    const float a_val = gelu
-                        ? (0.5f * g * (1.0f + std::tanh(0.7978845608028654f * (g + 0.044715f * g * g * g))))
-                        : (g / (1.0f + std::exp(-g)));
-                    act[j + r] = a_val * ud[r];
+                // Sequential burst 2: up rows [j0, j_end) + fused GeGLU/SiLU write
+                for (std::size_t r = 0u; r < cnt_even; r += 2u) {
+                    const std::size_t j = j0 + r;
+                    if (r + 4u <= cnt_even) {
+                        __builtin_prefetch(u_bytes + (j + 2u) * rb, 0, 1);
+                        __builtin_prefetch(u_bytes + (j + 3u) * rb, 0, 1);
+                    }
+                    float u0[6], u1[6];
+                    if (is_bf16) vec_dot_bf16_f32_2xM(a_ptrs, M, u_bytes + (j + 0u) * rb, u_bytes + (j + 1u) * rb, H, u0, u1);
+                    else         vec_dot_f16_f32_2xM (a_ptrs, M, u_bytes + (j + 0u) * rb, u_bytes + (j + 1u) * rb, H, u0, u1);
+                    for (uint32_t t = 0u; t < M; ++t) {
+                        float* dst = act + static_cast<std::size_t>(t) * FF + j;
+                        const float gv0 = g_buf[r][t], gv1 = g_buf[r + 1u][t];
+                        const float a0 = gelu ? (0.5f * gv0 * (1.0f + std::tanh(0.7978845608028654f * (gv0 + 0.044715f * gv0 * gv0 * gv0))))
+                                              : (gv0 / (1.0f + std::exp(-gv0)));
+                        const float a1 = gelu ? (0.5f * gv1 * (1.0f + std::tanh(0.7978845608028654f * (gv1 + 0.044715f * gv1 * gv1 * gv1))))
+                                              : (gv1 / (1.0f + std::exp(-gv1)));
+                        dst[0] = a0 * u0[t];
+                        dst[1] = a1 * u1[t];
+                    }
                 }
-            }
-            for (; j < ne; ++j) {
-                const float gv = vec_dot_quant_f32(gate_dt, x, g_bytes + j * rb, H);
-                const float uv = vec_dot_quant_f32(up_dt,   x, u_bytes + j * rb, H);
-                const float a_val = gelu
-                    ? (0.5f * gv * (1.0f + std::tanh(0.7978845608028654f * (gv + 0.044715f * gv * gv * gv))))
-                    : (gv / (1.0f + std::exp(-gv)));
-                act[j] = a_val * uv;
+                if (cnt_even < cnt) {
+                    const std::size_t j = j0 + cnt_even;
+                    for (uint32_t t = 0u; t < M; ++t) {
+                        const float gv = g_buf[cnt_even][t];
+                        const float uv = vec_dot_quant_f32(up_dt, a_ptrs[t], u_bytes + j * rb, H);
+                        const float av = gelu ? (0.5f * gv * (1.0f + std::tanh(0.7978845608028654f * (gv + 0.044715f * gv * gv * gv))))
+                                              : (gv / (1.0f + std::exp(-gv)));
+                        act[static_cast<std::size_t>(t) * FF + j] = av * uv;
+                    }
+                }
+                j0 = j_end;
             }
         });
         return true;
@@ -2489,7 +2580,8 @@ bool gemm_fused_qkv_f32(ThreadPool& pool, const CpuFeatures& features,
                         uint32_t M, uint32_t Q_dim, uint32_t KV_dim, uint32_t H,
                         DType q_dt, DType k_dt, DType v_dt) {
 #if SI_X86_64
-    if (M == 1u && H >= 128u && (Q_dim & 3u) == 0u && (KV_dim & 3u) == 0u &&
+    // Fused M=2..6 BF16/F16 QKV using linear full-K 2xM streaming (1 barrier instead of 3!).
+    if (M >= 2u && M <= 6u && H >= 128u && (Q_dim & 1u) == 0u && (KV_dim & 1u) == 0u &&
         (q_dt == DType::BF16 || q_dt == DType::F16) && k_dt == q_dt && v_dt == q_dt &&
         (features.simd == SimdLevel::Avx2Fma || features.simd == SimdLevel::Avx512F)) {
         const bool is_bf16 = (q_dt == DType::BF16);
@@ -2497,27 +2589,31 @@ bool gemm_fused_qkv_f32(ThreadPool& pool, const CpuFeatures& features,
         const auto* qb = static_cast<const uint8_t*>(wq);
         const auto* kb = static_cast<const uint8_t*>(wk);
         const auto* vb = static_cast<const uint8_t*>(wv);
-        const std::size_t gq = Q_dim >> 2;
-        const std::size_t gk = KV_dim >> 2;
-        const std::size_t total_g = gq + gk + gk;
-        pool.parallel_for(total_g, [&](std::size_t gb, std::size_t ge) {
-            for (std::size_t g = gb; g < ge; ++g) {
+        const float* a_ptrs[6];
+        for (uint32_t t = 0u; t < M; ++t) a_ptrs[t] = x + static_cast<std::size_t>(t) * H;
+        const std::size_t pq = Q_dim >> 1;
+        const std::size_t pk = KV_dim >> 1;
+        const std::size_t total_p = pq + pk + pk;
+        pool.parallel_for(total_p, [&](std::size_t pb, std::size_t pe) {
+            for (std::size_t p_idx = pb; p_idx < pe; ++p_idx) {
                 const uint8_t* base = nullptr;
-                float* dst = nullptr;
+                float* out_base = nullptr;
+                std::size_t out_stride = 0;
                 std::size_t j = 0;
-                if (g < gq) {
-                    j = g << 2; base = qb; dst = q + j;
-                } else if (g < gq + gk) {
-                    j = (g - gq) << 2; base = kb; dst = k + j;
+                if (p_idx < pq) {
+                    j = p_idx << 1; base = qb; out_base = q; out_stride = Q_dim;
+                } else if (p_idx < pq + pk) {
+                    j = (p_idx - pq) << 1; base = kb; out_base = k; out_stride = KV_dim;
                 } else {
-                    j = (g - gq - gk) << 2; base = vb; dst = v + j;
+                    j = (p_idx - pq - pk) << 1; base = vb; out_base = v; out_stride = KV_dim;
                 }
-                if (is_bf16) {
-                    vec_dot_bf16_f32_x4(x, base + (j + 0) * rb, base + (j + 1) * rb,
-                                           base + (j + 2) * rb, base + (j + 3) * rb, H, dst);
-                } else {
-                    vec_dot_f16_f32_x4(x, base + (j + 0) * rb, base + (j + 1) * rb,
-                                          base + (j + 2) * rb, base + (j + 3) * rb, H, dst);
+                float o0[6], o1[6];
+                if (is_bf16) vec_dot_bf16_f32_2xM(a_ptrs, M, base + (j + 0) * rb, base + (j + 1) * rb, H, o0, o1);
+                else         vec_dot_f16_f32_2xM (a_ptrs, M, base + (j + 0) * rb, base + (j + 1) * rb, H, o0, o1);
+                for (uint32_t t = 0u; t < M; ++t) {
+                    float* dst = out_base + static_cast<std::size_t>(t) * out_stride + j;
+                    dst[0] = o0[t];
+                    dst[1] = o1[t];
                 }
             }
         });

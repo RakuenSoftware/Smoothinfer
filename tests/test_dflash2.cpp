@@ -526,6 +526,118 @@ void test_dflash2_ops_and_museglimmer_parity() {
             CHECK(dh < 1e-5f && dy < 1e-5f);
         }
     }
+
+    // 5) DFlash2 verify CUDA graph capture/replay parity:
+    //    Pre-warmed BF16 cuBLAS TC GEMM (M=16, N=1024) + multi-token QK-norm/RoPE/KV-store (F16)
+    //    + split-K GQA attention + tap copy + batched argmax replayed across multiple dynamic positions.
+    if (gpu->supports_decode_graph()) {
+        constexpr uint32_t B = 16u, NH = 4u, NKV = 2u, HD = 128u, N_LM = 1024u, K_DIM = NH * HD;
+        constexpr uint32_t MAX_SEQ = 96u, N_TAPS = 2u;
+        constexpr uint32_t kSlot = 1u;
+
+        std::vector<float> q_in(B * NH * HD), k_in(B * NKV * HD), v_in(B * NKV * HD);
+        std::vector<float> qw(HD, 1.0f), kw(HD, 1.0f);
+        std::vector<uint16_t> lm_bf16(static_cast<std::size_t>(N_LM) * K_DIM);
+        for (std::size_t i = 0; i < q_in.size(); ++i) q_in[i] = 0.25f * std::sin(static_cast<float>(i) * 0.037f);
+        for (std::size_t i = 0; i < k_in.size(); ++i) k_in[i] = 0.25f * std::cos(static_cast<float>(i) * 0.043f);
+        for (std::size_t i = 0; i < v_in.size(); ++i) v_in[i] = 0.25f * std::sin(static_cast<float>(i) * 0.029f + 0.5f);
+        for (uint32_t d = 0; d < HD; ++d) {
+            qw[d] = 0.9f + 0.1f * std::cos(static_cast<float>(d) * 0.07f);
+            kw[d] = 0.9f + 0.1f * std::sin(static_cast<float>(d) * 0.09f);
+        }
+        for (std::size_t i = 0; i < lm_bf16.size(); ++i) {
+            lm_bf16[i] = f32_to_bf16(0.08f * std::sin(static_cast<float>(i) * 0.013f));
+        }
+
+        const std::size_t kv_words = static_cast<std::size_t>(MAX_SEQ) * NKV * (HD / 2u);
+        auto gq0 = *gpu->allocate(q_in.size() * 4), gk0 = *gpu->allocate(k_in.size() * 4), gv0 = *gpu->allocate(v_in.size() * 4);
+        auto gq_w = *gpu->allocate(HD * 4), gk_w = *gpu->allocate(HD * 4);
+        auto g_kcache = *gpu->allocate(kv_words * 4), g_vcache = *gpu->allocate(kv_words * 4);
+        auto g_kcache_ref = *gpu->allocate(kv_words * 4), g_vcache_ref = *gpu->allocate(kv_words * 4);
+        auto g_aout = *gpu->allocate(q_in.size() * 4), g_tap = *gpu->allocate(static_cast<std::size_t>(B) * N_TAPS * K_DIM * 4);
+        auto g_lm = *gpu->allocate(lm_bf16.size() * 2), g_logits = *gpu->allocate(static_cast<std::size_t>(B) * N_LM * 4);
+        CHECK(gpu->copy_to_device(*gq_w, 0, qw.data(), HD * 4).is_ok());
+        CHECK(gpu->copy_to_device(*gk_w, 0, kw.data(), HD * 4).is_ok());
+        CHECK(gpu->copy_to_device(*g_lm, 0, lm_bf16.data(), lm_bf16.size() * 2).is_ok());
+
+        std::vector<uint32_t> z_kv(kv_words, 0u);
+        CHECK(gpu->copy_to_device(*g_kcache, 0, z_kv.data(), kv_words * 4).is_ok());
+        CHECK(gpu->copy_to_device(*g_vcache, 0, z_kv.data(), kv_words * 4).is_ok());
+        CHECK(gpu->copy_to_device(*g_kcache_ref, 0, z_kv.data(), kv_words * 4).is_ok());
+        CHECK(gpu->copy_to_device(*g_vcache_ref, 0, z_kv.data(), kv_words * 4).is_ok());
+
+        auto run_body = [&](si::Buffer& kc, si::Buffer& vc, uint32_t pos_off) {
+            si::Stream& s = gpu->default_stream();
+            si::QkNormRopeParams qp{};
+            qp.tokens = B; qp.n_q_heads = NH; qp.n_kv_heads = NKV; qp.head_dim = HD;
+            qp.pos_offset = pos_off; qp.theta = 10000.0f; qp.eps = 1e-6f; qp.neox_style = true;
+            CHECK(gpu->op_qk_norm_rope_kv_store(s, *gq0, *gk0, *gv0, gq_w.get(), gk_w.get(), kc, vc, qp, si::KVDType::F16).is_ok());
+            si::AttentionParams ap{};
+            ap.seq_q = B; ap.seq_kv = pos_off + B; ap.n_heads = NH; ap.n_kv_heads = NKV; ap.head_dim = HD;
+            ap.pos_offset = pos_off; ap.causal = true; ap.kv_dtype = si::KVDType::F16;
+            CHECK(gpu->op_attention(s, *gq0, kc, vc, *g_aout, ap).is_ok());
+            CHECK(gpu->op_dflash_tap_copy(s, *g_aout, *g_tap, 0u, B, K_DIM, 1u, N_TAPS).is_ok());
+            si::GemmParams gp{};
+            gp.M = B; gp.N = N_LM; gp.K = K_DIM; gp.trans_b = true; gp.b_dtype = si::DType::BF16;
+            CHECK(gpu->op_gemm(s, *g_aout, *g_lm, *g_logits, gp).is_ok());
+            CHECK(gpu->op_argmax_batch_launch(s, *g_logits, B, N_LM).is_ok());
+        };
+
+        // Warmup at pos=0 so cuBLAS/splitK scratch buffers are pre-allocated before capture.
+        CHECK(gpu->copy_to_device(*gq0, 0, q_in.data(), q_in.size() * 4).is_ok());
+        CHECK(gpu->copy_to_device(*gk0, 0, k_in.data(), k_in.size() * 4).is_ok());
+        CHECK(gpu->copy_to_device(*gv0, 0, v_in.data(), v_in.size() * 4).is_ok());
+        run_body(*g_kcache, *g_vcache, 0u);
+        CHECK(gpu->copy_to_device(*gq0, 0, q_in.data(), q_in.size() * 4).is_ok());
+        run_body(*g_kcache_ref, *g_vcache_ref, 0u);
+        CHECK(gpu->synchronize().is_ok());
+
+        // Capture graph at pos=16.
+        gpu->invalidate_decode_graph(kSlot);
+        CHECK(gpu->begin_decode_graph_capture(16u, kSlot).is_ok());
+        run_body(*g_kcache, *g_vcache, 16u);
+        CHECK(gpu->end_decode_graph_capture(kSlot).is_ok());
+
+        // Replay graph at two distinct dynamic positions (16 and 32) and compare against eager execution.
+        float worst_logit_diff = 0.0f;
+        float worst_tap_diff = 0.0f;
+        bool all_argmax_exact = true;
+        for (uint32_t pos_step : {16u, 32u}) {
+            CHECK(gpu->copy_to_device(*gq0, 0, q_in.data(), q_in.size() * 4).is_ok());
+            CHECK(gpu->copy_to_device(*gk0, 0, k_in.data(), k_in.size() * 4).is_ok());
+            CHECK(gpu->copy_to_device(*gv0, 0, v_in.data(), v_in.size() * 4).is_ok());
+            CHECK(gpu->launch_decode_graph(pos_step, kSlot).is_ok());
+            std::vector<int32_t> arg_graph(B, -1);
+            CHECK(gpu->read_argmax_results(gpu->default_stream(), arg_graph.data(), B).is_ok());
+            std::vector<float> log_graph(static_cast<std::size_t>(B) * N_LM);
+            std::vector<float> tap_graph(static_cast<std::size_t>(B) * N_TAPS * K_DIM);
+            CHECK(gpu->copy_from_device(log_graph.data(), *g_logits, 0, log_graph.size() * 4).is_ok());
+            CHECK(gpu->copy_from_device(tap_graph.data(), *g_tap, 0, tap_graph.size() * 4).is_ok());
+
+            CHECK(gpu->copy_to_device(*gq0, 0, q_in.data(), q_in.size() * 4).is_ok());
+            CHECK(gpu->copy_to_device(*gk0, 0, k_in.data(), k_in.size() * 4).is_ok());
+            CHECK(gpu->copy_to_device(*gv0, 0, v_in.data(), v_in.size() * 4).is_ok());
+            run_body(*g_kcache_ref, *g_vcache_ref, pos_step);
+            std::vector<int32_t> arg_ref(B, -2);
+            CHECK(gpu->read_argmax_results(gpu->default_stream(), arg_ref.data(), B).is_ok());
+            std::vector<float> log_ref(static_cast<std::size_t>(B) * N_LM);
+            std::vector<float> tap_ref(static_cast<std::size_t>(B) * N_TAPS * K_DIM);
+            CHECK(gpu->copy_from_device(log_ref.data(), *g_logits, 0, log_ref.size() * 4).is_ok());
+            CHECK(gpu->copy_from_device(tap_ref.data(), *g_tap, 0, tap_ref.size() * 4).is_ok());
+
+            worst_logit_diff = std::max(worst_logit_diff, run_vec_diff(log_ref, log_graph));
+            worst_tap_diff = std::max(worst_tap_diff, run_vec_diff(tap_ref, tap_graph));
+            for (uint32_t t = 0u; t < B; ++t) {
+                if (arg_graph[t] != arg_ref[t]) all_argmax_exact = false;
+            }
+        }
+        gpu->invalidate_decode_graph(kSlot);
+        std::printf("  [DFlash2-VerifyGraph %s B=%u] logit_diff=%.6f tap_diff=%.6f argmax_exact=%d\n",
+                    gpu->info().id.c_str(), B, worst_logit_diff, worst_tap_diff, int(all_argmax_exact));
+        CHECK(worst_logit_diff < 5e-4f);
+        CHECK(worst_tap_diff < 5e-4f);
+        CHECK(all_argmax_exact);
+    }
 }
 
 

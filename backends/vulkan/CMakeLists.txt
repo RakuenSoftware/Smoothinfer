@@ -54,8 +54,8 @@ foreach(SHADER ${SI_VK_SHADERS})
 
   add_custom_command(
     OUTPUT "${OUT_SPV}"
-    COMMAND "${GLSLC_EXECUTABLE}" -O --target-env=vulkan1.3 "${SRC_COMP}" -o "${OUT_SPV}"
-    DEPENDS "${SRC_COMP}"
+    COMMAND "${GLSLC_EXECUTABLE}" -O --target-env=vulkan1.3 -I "${CMAKE_CURRENT_SOURCE_DIR}/shaders" "${SRC_COMP}" -o "${OUT_SPV}"
+    DEPENDS "${SRC_COMP}" "${CMAKE_CURRENT_SOURCE_DIR}/shaders/quant_common.glsl" "${CMAKE_CURRENT_SOURCE_DIR}/shaders/nvfp4_common.glsl"
     COMMENT "Compiling Vulkan shader ${SHADER}.comp -> ${SHADER}.spv"
     VERBATIM
   )

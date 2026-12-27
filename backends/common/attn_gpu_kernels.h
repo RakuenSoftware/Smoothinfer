@@ -4743,7 +4743,8 @@ k_attention_prefill_fa2_i8_tc(const float* __restrict__ Q, const uint32_t* __res
                               float logit_softcap,
                               uint32_t num_splits = 1u,
                               float* __restrict__ PartialO = nullptr,
-                              float* __restrict__ PartialML = nullptr) {
+                              float* __restrict__ PartialML = nullptr,
+                              const uint32_t* __restrict__ pos_ptr = nullptr) {
 #if defined(__CUDACC__) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     constexpr uint32_t kBr       = 128u;           // 8 warps x 16 rows -> 2x K/V reuse & 0 tw loop!
     constexpr uint32_t kQPerBlk  = kBr / G_PACK;   // 16 (G_PACK=8), 32 (G_PACK=4), 128 (G_PACK=1)
@@ -4774,9 +4775,11 @@ k_attention_prefill_fa2_i8_tc(const float* __restrict__ Q, const uint32_t* __res
     const uint32_t tq1          = q0 + (r1_w >> kGShift);
     const uint32_t h0           = h_base + (r0_w & kGMask);
     const uint32_t h1           = h_base + (r1_w & kGMask);
+    const uint32_t eff_pos      = pos_ptr ? *pos_ptr : pos_offset;
+    const uint32_t eff_seq_kv   = pos_ptr ? (eff_pos + seq_q) : seq_kv;
     const uint32_t q_last       = min(seq_q - 1u, q0 + kQPerBlk - 1u);
-    const uint32_t wg_max_kv    = causal ? min(seq_kv, pos_offset + q_last + 1u) : seq_kv;
-    const uint32_t q0_max       = causal ? min(seq_kv, pos_offset + q0 + 1u) : seq_kv;
+    const uint32_t wg_max_kv    = causal ? min(eff_seq_kv, eff_pos + q_last + 1u) : eff_seq_kv;
+    const uint32_t q0_max       = causal ? min(eff_seq_kv, eff_pos + q0 + 1u) : eff_seq_kv;
     const uint32_t wg_min_kv    = (sliding_window > 0u && q0_max > sliding_window) ? (q0_max - sliding_window) : 0u;
 
     uint32_t loop_min = wg_min_kv;
@@ -4896,8 +4899,8 @@ k_attention_prefill_fa2_i8_tc(const float* __restrict__ Q, const uint32_t* __res
     float m0 = -3.402823466e+38f, l0 = 0.0f;
     float m1 = -3.402823466e+38f, l1 = 0.0f;
 
-    const uint32_t max_kv0      = causal ? min(seq_kv, pos_offset + tq0 + 1u) : seq_kv;
-    const uint32_t max_kv1      = causal ? min(seq_kv, pos_offset + tq1 + 1u) : seq_kv;
+    const uint32_t max_kv0      = causal ? min(eff_seq_kv, eff_pos + tq0 + 1u) : eff_seq_kv;
+    const uint32_t max_kv1      = causal ? min(eff_seq_kv, eff_pos + tq1 + 1u) : eff_seq_kv;
     const uint32_t min_kv0      = (sliding_window > 0u && max_kv0 > sliding_window) ? (max_kv0 - sliding_window) : 0u;
     const uint32_t min_kv1      = (sliding_window > 0u && max_kv1 > sliding_window) ? (max_kv1 - sliding_window) : 0u;
 
@@ -5173,9 +5176,9 @@ k_attention_prefill_fa2_i8_tc(const float* __restrict__ Q, const uint32_t* __res
         // 4. Register-Resident Online Softmax + V-scale folding -> P_u8[16][32]!
         const bool tile_unmasked =
             (tile_n == 32u) && (q0 + kQPerBlk <= seq_q) && !use_softcap &&
-            (!causal || (t0 + 32u <= pos_offset + q0 + 1u)) &&
-            (sliding_window == 0u || (pos_offset + q_last + 1u <= sliding_window) ||
-             (t0 >= pos_offset + q_last + 1u - sliding_window));
+            (!causal || (t0 + 32u <= eff_pos + q0 + 1u)) &&
+            (sliding_window == 0u || (eff_pos + q_last + 1u <= sliding_window) ||
+             (t0 >= eff_pos + q_last + 1u - sliding_window));
 
         float sf[4][4];
         float rmax0 = -3.402823466e+38f;
@@ -5419,7 +5422,7 @@ k_attention_prefill_fa2_i8_tc(const float* __restrict__ Q, const uint32_t* __res
     }
 #else
     (void)Q; (void)K; (void)V; (void)O; (void)seq_q; (void)seq_kv; (void)n_heads;
-    (void)n_kv_heads; (void)pos_offset; (void)scale; (void)causal; (void)sliding_window;
+    (void)n_kv_heads; (void)pos_offset; (void)scale; (void)causal; (void)sliding_window; (void)pos_ptr;
     (void)logit_softcap; (void)num_splits; (void)PartialO; (void)PartialML;
 #endif
 }

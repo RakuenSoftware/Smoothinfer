@@ -5232,19 +5232,22 @@ k_moe_topk_softmax_w32(const float* __restrict__ Logits,
 // Grid = ((E+3)/4, M), Block = 128 (4 experts/block -> 32 blocks for E=128, 4x less atomic contention,
 // agent-scope L0->L2 fence with ZERO L2->HBM flush!).
 // DT_KIND: 0 = BF16, 1 = Q8_0 (via q8_a), 2 = F32.
-template <int DT_KIND>
+template <int DT_KIND, uint32_t MAX_E = 128u>
 __global__ void __launch_bounds__(64)
-k_moe_router_topk_softmax_rdna3(const float* __restrict__ X_f32,
-                                const RadGgmlQ8_1* __restrict__ X_q8,
-                                const uint8_t* __restrict__ RouterW,
-                                float* __restrict__ Logits,
-                                uint32_t* __restrict__ Done,
-                                int32_t* __restrict__ TopIds,
-                                float* __restrict__ TopWeights,
-                                const float* __restrict__ PostScale,
-                                uint32_t M, uint32_t H, uint32_t E, uint32_t top_k,
-                                std::size_t row_bytes, float router_scale,
-                                uint32_t norm_topk, uint32_t ep_start, uint32_t ep_count) {
+k_moe_router_topk_softmax(const float* __restrict__ X_f32,
+                          const RadGgmlQ8_1* __restrict__ X_q8,
+                          const uint8_t* __restrict__ RouterW,
+                          float* __restrict__ Logits,
+                          uint32_t* __restrict__ Done,
+                          int32_t* __restrict__ TopIds,
+                          float* __restrict__ TopWeights,
+                          const float* __restrict__ PostScale,
+                          uint32_t M, uint32_t H, uint32_t E, uint32_t top_k,
+                          std::size_t row_bytes, float router_scale,
+                          uint32_t norm_topk, uint32_t ep_start, uint32_t ep_count,
+                          float weights_scale = 1.0f) {
+    static_assert(MAX_E == 128u || MAX_E == 256u, "MAX_E must be 128 or 256");
+    constexpr uint32_t kRegs = MAX_E >> 5u;
     const uint32_t tid  = threadIdx.x;
     const uint32_t warp = tid >> 5u;
     const uint32_t lane = tid & 31u;
@@ -5328,15 +5331,15 @@ k_moe_router_topk_softmax_rdna3(const float* __restrict__ X_f32,
     __syncthreads();
     if (!s_is_last || warp != 0u) return;
 
-    // Single-wave Softmax + Top-K + Renorm + PostScale + EP filter (E <= 128)
+    // Single-wave Softmax + Top-K + Renorm + PostScale + EP filter (E <= MAX_E)
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN__)
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
 #endif
     float* row = Logits + static_cast<std::size_t>(m) * E;
-    float v[4];
+    float v[kRegs];
     float lmax = -3.402823466e+38f;
     #pragma unroll
-    for (uint32_t i = 0u; i < 4u; ++i) {
+    for (uint32_t i = 0u; i < kRegs; ++i) {
         const uint32_t idx = lane + (i << 5u);
 #if defined(__HIPCC__)
         v[i] = (idx < E) ? __uint_as_float(__hip_atomic_load(reinterpret_cast<uint32_t*>(&row[idx]), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT)) : -3.402823466e+38f;
@@ -5348,10 +5351,10 @@ k_moe_router_topk_softmax_rdna3(const float* __restrict__ X_f32,
     #pragma unroll
     for (int sh = 16; sh > 0; sh >>= 1) lmax = fmaxf(lmax, subwarp32_xor(lmax, sh));
 
-    float p[4];
+    float p[kRegs];
     float lsum = 0.0f;
     #pragma unroll
-    for (uint32_t i = 0u; i < 4u; ++i) {
+    for (uint32_t i = 0u; i < kRegs; ++i) {
         const uint32_t idx = lane + (i << 5u);
         if (idx < E) { p[i] = __expf(v[i] - lmax); lsum += p[i]; }
         else p[i] = -2.0f;
@@ -5360,7 +5363,7 @@ k_moe_router_topk_softmax_rdna3(const float* __restrict__ X_f32,
     for (int sh = 16; sh > 0; sh >>= 1) lsum += subwarp32_xor(lsum, sh);
     const float inv_sum = (lsum > 0.0f) ? (1.0f / lsum) : 0.0f;
     #pragma unroll
-    for (uint32_t i = 0u; i < 4u; ++i) {
+    for (uint32_t i = 0u; i < kRegs; ++i) {
         if (lane + (i << 5u) < E) p[i] *= inv_sum;
     }
 
@@ -5372,7 +5375,7 @@ k_moe_router_topk_softmax_rdna3(const float* __restrict__ X_f32,
         float bv = p[0];
         int32_t bi = static_cast<int32_t>(lane);
         #pragma unroll
-        for (uint32_t i = 1u; i < 4u; ++i) {
+        for (uint32_t i = 1u; i < kRegs; ++i) {
             if (p[i] > bv) { bv = p[i]; bi = static_cast<int32_t>(lane + (i << 5u)); }
         }
         #pragma unroll
@@ -5384,13 +5387,13 @@ k_moe_router_topk_softmax_rdna3(const float* __restrict__ X_f32,
         if (lane == k) { my_id = bi; my_w = bv; }
         w_sum += bv;
         #pragma unroll
-        for (uint32_t i = 0u; i < 4u; ++i) {
+        for (uint32_t i = 0u; i < kRegs; ++i) {
             if (static_cast<int32_t>(lane + (i << 5u)) == bi) p[i] = -2.0f;
         }
     }
     if (lane < top_k) {
         const float inv_w = (norm_topk && w_sum > 0.0f) ? (1.0f / w_sum) : 1.0f;
-        float w = my_w * inv_w;
+        float w = my_w * inv_w * weights_scale;
         if (PostScale) w *= PostScale[my_id];
         TopWeights[base + lane] = w;
         int32_t out_id = my_id;

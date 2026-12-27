@@ -1016,6 +1016,26 @@ static void test_kv_quant_inkling2_attn(DeviceRegistry& reg) {
             }
         }
     }
+    // Bit-exact CPU AVX2 dequantize_mxfp8_planar_row parity (including 0x7F/0xFF NaN -> 0 and E8M0 edge scales)
+    {
+        constexpr uint32_t DK = 256u;
+        std::vector<uint8_t> dq_w(DK), dq_s(DK >> 5u);
+        for (uint32_t i = 0; i < DK; ++i) dq_w[i] = static_cast<uint8_t>(i); // covers all 256 FP8 E4M3 codes incl. 0x7F/0xFF!
+        const uint8_t edge_e[8] = {0u, 1u, 64u, 127u, 128u, 134u, 254u, 255u};
+        for (uint32_t b = 0; b < 8u; ++b) dq_s[b] = edge_e[b];
+        std::vector<float> got_dq(DK, -1.0f);
+        dequantize_mxfp8_planar_row(dq_w.data(), dq_s.data(), got_dq.data(), DK);
+        for (uint32_t i = 0; i < DK; ++i) {
+            const float sc = ue8m0_to_f32(dq_s[i >> 5u]);
+            const uint8_t q = dq_w[i];
+            const float expected = (((q & 0x7Fu) == 0x7Fu) ? 0.0f : fp8_e4m3_to_f32(q)) * sc;
+            if (std::isinf(expected)) {
+                SI_CHECK(std::isinf(got_dq[i]) && std::signbit(got_dq[i]) == std::signbit(expected));
+            } else {
+                SI_CHECK(std::fabs(got_dq[i] - expected) <= 1e-7f * std::max(1.0f, std::fabs(expected)));
+            }
+        }
+    }
     // Native CUDA MXFP8 GEMV (M=1, 7) & FP16 Tensor Core GEMM (M=19, 128) parity vs CPU
     if (cuda) {
         const uint32_t N = 131, K = 256;

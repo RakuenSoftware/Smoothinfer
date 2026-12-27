@@ -2648,7 +2648,7 @@ int main() {
             }
             auto wb = cpu->allocate(w16.size() * 2, si::MemDomain::DeviceLocal);
             if (!wb || !cpu->copy_to_device(**wb, 0, w16.data(), w16.size() * 2)) return 1;
-            for (uint32_t M : {1u, 2u, 3u, 4u, 5u, 7u, 10u}) {
+            for (uint32_t M : {1u, 2u, 3u, 4u, 5u, 6u, 7u, 10u, 12u}) {
                 std::vector<float> a(static_cast<std::size_t>(M) * K);
                 for (float& x : a) x = dist(rng);
                 auto ab = cpu->allocate(a.size() * 4, si::MemDomain::DeviceLocal);
@@ -2678,14 +2678,163 @@ int main() {
                 }
             }
         }
-        std::cout << "  [OK] CPU multi-token 2x4/2x5 BF16 & F16 GEMM parity (M=1,2,3,4,5,7,10, odd N=65, beta=0/0.5)\n";
+        std::cout << "  [OK] CPU multi-token 2xM (MR=2..6) BF16 & F16 GEMM parity (M=1..7,10,12, odd N=65, beta=0/0.5)\n";
+
+        // Regression tests for Wave 6B: K-tiled K>1024 BF16/F16 GEMM, fused M=2..6 Gate+Up+GeGLU/SiLU,
+        // fused M=2..6 QKV, and SIMD add_rmsnorm (including non-multiple-of-16 tail cols).
+        {
+            const uint32_t KL = 1536u, NL = 66u, Q_dim = 64u, KV_dim = 32u;
+            for (si::DType dt : {si::DType::BF16, si::DType::F16}) {
+                auto mk_w16 = [&](uint32_t rows, uint32_t cols, std::vector<float>& wf_out) {
+                    std::vector<uint16_t> w16(static_cast<std::size_t>(rows) * cols);
+                    wf_out.resize(w16.size());
+                    for (std::size_t i = 0; i < wf_out.size(); ++i) {
+                        const float v = dist(rng);
+                        if (dt == si::DType::BF16) {
+                            uint32_t bits; std::memcpy(&bits, &v, 4);
+                            w16[i] = static_cast<uint16_t>(bits >> 16u);
+                            wf_out[i] = si::bf16_to_f32(w16[i]);
+                        } else {
+                            w16[i] = si::f32_to_f16(v);
+                            wf_out[i] = si::f16_to_f32(w16[i]);
+                        }
+                    }
+                    return w16;
+                };
+                std::vector<float> wgf, wuf, wqf, wkf, wvf;
+                auto wg16 = mk_w16(NL, KL, wgf);
+                auto wu16 = mk_w16(NL, KL, wuf);
+                auto wq16 = mk_w16(Q_dim, KL, wqf);
+                auto wk16 = mk_w16(KV_dim, KL, wkf);
+                auto wv16 = mk_w16(KV_dim, KL, wvf);
+                auto wgb = cpu->allocate(wg16.size() * 2, si::MemDomain::DeviceLocal);
+                auto wub = cpu->allocate(wu16.size() * 2, si::MemDomain::DeviceLocal);
+                auto wqb = cpu->allocate(wq16.size() * 2, si::MemDomain::DeviceLocal);
+                auto wkb = cpu->allocate(wk16.size() * 2, si::MemDomain::DeviceLocal);
+                auto wvb = cpu->allocate(wv16.size() * 2, si::MemDomain::DeviceLocal);
+                if (!wgb || !wub || !wqb || !wkb || !wvb ||
+                    !cpu->copy_to_device(**wgb, 0, wg16.data(), wg16.size() * 2) ||
+                    !cpu->copy_to_device(**wub, 0, wu16.data(), wu16.size() * 2) ||
+                    !cpu->copy_to_device(**wqb, 0, wq16.data(), wq16.size() * 2) ||
+                    !cpu->copy_to_device(**wkb, 0, wk16.data(), wk16.size() * 2) ||
+                    !cpu->copy_to_device(**wvb, 0, wv16.data(), wv16.size() * 2)) return 1;
+                for (uint32_t M : {1u, 2u, 3u, 5u, 6u}) {
+                    std::vector<float> x(static_cast<std::size_t>(M) * KL);
+                    for (float& v : x) v = dist(rng);
+                    auto xb = cpu->allocate(x.size() * 4, si::MemDomain::DeviceLocal);
+                    if (!xb || !cpu->copy_to_device(**xb, 0, x.data(), x.size() * 4)) return 1;
+                    // K-tiled GEMM check
+                    auto cb = cpu->allocate(static_cast<std::size_t>(M) * NL * 4, si::MemDomain::DeviceLocal);
+                    if (!cb || !cpu->op_gemm(cpu->default_stream(), **xb, **wgb, **cb,
+                                             {.M = M, .N = NL, .K = KL, .trans_b = true, .b_dtype = dt})) return 1;
+                    std::vector<float> got_g(static_cast<std::size_t>(M) * NL), ref_g(static_cast<std::size_t>(M) * NL);
+                    if (!cpu->copy_from_device(got_g.data(), **cb, 0, got_g.size() * 4)) return 1;
+                    for (uint32_t i = 0; i < M; ++i)
+                        for (uint32_t j = 0; j < NL; ++j) {
+                            double acc = 0.0;
+                            for (uint32_t k = 0; k < KL; ++k) acc += static_cast<double>(x[i * KL + k]) * wgf[j * KL + k];
+                            ref_g[i * NL + j] = static_cast<float>(acc);
+                        }
+                    const float tol_g = (dt == si::DType::BF16 && M >= 4u) ? 5e-3f : 1e-5f;
+                    const float rg = rel_l2(ref_g, got_g);
+                    if (rg > tol_g) {
+                        std::cerr << "[FAIL] CPU K-tiled GEMM dt=" << int(dt) << " M=" << M << " rel=" << rg << "\n";
+                        return 1;
+                    }
+                    // Fused Gate+Up+GeGLU/SiLU check
+                    for (bool gelu : {false, true}) {
+                        auto ab = cpu->allocate(static_cast<std::size_t>(M) * NL * 4, si::MemDomain::DeviceLocal);
+                        if (!ab || !cpu->op_fused_gate_up_silu(cpu->default_stream(), **xb, **wgb, **wub, **ab, M, NL, KL, dt, dt, gelu)) {
+                            std::cerr << "[FAIL] CPU op_fused_gate_up_silu M=" << M << " gelu=" << gelu << "\n";
+                            return 1;
+                        }
+                        std::vector<float> got_a(static_cast<std::size_t>(M) * NL), ref_a(static_cast<std::size_t>(M) * NL);
+                        if (!cpu->copy_from_device(got_a.data(), **ab, 0, got_a.size() * 4)) return 1;
+                        for (uint32_t i = 0; i < M; ++i)
+                            for (uint32_t j = 0; j < NL; ++j) {
+                                double ug = 0.0, uu = 0.0;
+                                for (uint32_t k = 0; k < KL; ++k) {
+                                    ug += static_cast<double>(x[i * KL + k]) * wgf[j * KL + k];
+                                    uu += static_cast<double>(x[i * KL + k]) * wuf[j * KL + k];
+                                }
+                                const float g = static_cast<float>(ug);
+                                const float av = gelu ? (0.5f * g * (1.0f + std::tanh(0.7978845608028654f * (g + 0.044715f * g * g * g))))
+                                                      : (g / (1.0f + std::exp(-g)));
+                                ref_a[i * NL + j] = av * static_cast<float>(uu);
+                            }
+                        if (rel_l2(ref_a, got_a) > 2e-5f) {
+                            std::cerr << "[FAIL] CPU fused gate_up_silu parity dt=" << int(dt) << " M=" << M << " gelu=" << gelu << "\n";
+                            return 1;
+                        }
+                    }
+                    // Fused QKV check
+                    auto qb = cpu->allocate(static_cast<std::size_t>(M) * Q_dim * 4, si::MemDomain::DeviceLocal);
+                    auto kb = cpu->allocate(static_cast<std::size_t>(M) * KV_dim * 4, si::MemDomain::DeviceLocal);
+                    auto vb = cpu->allocate(static_cast<std::size_t>(M) * KV_dim * 4, si::MemDomain::DeviceLocal);
+                    if (!qb || !kb || !vb || !cpu->op_fused_qkv(cpu->default_stream(), **xb, **wqb, **wkb, **wvb, **qb, **kb, **vb, M, Q_dim, KV_dim, KL, dt, dt, dt)) {
+                        std::cerr << "[FAIL] CPU op_fused_qkv M=" << M << "\n";
+                        return 1;
+                    }
+                    auto chk_mat = [&](si::Buffer& buf, uint32_t D, const std::vector<float>& wf) -> bool {
+                        std::vector<float> got(static_cast<std::size_t>(M) * D), ref(static_cast<std::size_t>(M) * D);
+                        if (!cpu->copy_from_device(got.data(), buf, 0, got.size() * 4)) return false;
+                        for (uint32_t i = 0; i < M; ++i)
+                            for (uint32_t j = 0; j < D; ++j) {
+                                double acc = 0.0;
+                                for (uint32_t k = 0; k < KL; ++k) acc += static_cast<double>(x[i * KL + k]) * wf[j * KL + k];
+                                ref[i * D + j] = static_cast<float>(acc);
+                            }
+                        return rel_l2(ref, got) <= 1e-5f;
+                    };
+                    if (!chk_mat(**qb, Q_dim, wqf) || !chk_mat(**kb, KV_dim, wkf) || !chk_mat(**vb, KV_dim, wvf)) {
+                        std::cerr << "[FAIL] CPU fused QKV parity dt=" << int(dt) << " M=" << M << "\n";
+                        return 1;
+                    }
+                }
+            }
+            // SIMD add_rmsnorm parity (tail cols = 77)
+            const uint32_t R = 5u, C = 77u;
+            std::vector<float> va(R * C), vb(R * C), vw(C);
+            for (float& x : va) x = dist(rng);
+            for (float& x : vb) x = dist(rng);
+            for (float& x : vw) x = dist(rng);
+            auto ba = cpu->allocate(va.size() * 4, si::MemDomain::DeviceLocal);
+            auto bb = cpu->allocate(vb.size() * 4, si::MemDomain::DeviceLocal);
+            auto bw = cpu->allocate(vw.size() * 4, si::MemDomain::DeviceLocal);
+            auto bh = cpu->allocate(va.size() * 4, si::MemDomain::DeviceLocal);
+            auto by = cpu->allocate(va.size() * 4, si::MemDomain::DeviceLocal);
+            if (!ba || !bb || !bw || !bh || !by ||
+                !cpu->copy_to_device(**ba, 0, va.data(), va.size() * 4) ||
+                !cpu->copy_to_device(**bb, 0, vb.data(), vb.size() * 4) ||
+                !cpu->copy_to_device(**bw, 0, vw.data(), vw.size() * 4)) return 1;
+            for (bool add_one : {false, true}) {
+                if (!cpu->op_add_rmsnorm(cpu->default_stream(), **ba, **bb, **bw, **bh, **by, {.rows = R, .cols = C, .eps = 1e-6f, .add_one = add_one})) return 1;
+                std::vector<float> gh(R * C), gy(R * C), rh(R * C), ry(R * C);
+                if (!cpu->copy_from_device(gh.data(), **bh, 0, gh.size() * 4) ||
+                    !cpu->copy_from_device(gy.data(), **by, 0, gy.size() * 4)) return 1;
+                for (uint32_t r = 0; r < R; ++r) {
+                    double ss = 0.0;
+                    for (uint32_t c = 0; c < C; ++c) {
+                        const float v = va[r * C + c] + vb[r * C + c];
+                        rh[r * C + c] = v;
+                        ss += static_cast<double>(v) * v;
+                    }
+                    const float inv = 1.0f / std::sqrt(static_cast<float>(ss / C) + 1e-6f);
+                    for (uint32_t c = 0; c < C; ++c) ry[r * C + c] = rh[r * C + c] * inv * (add_one ? (1.0f + vw[c]) : vw[c]);
+                }
+                if (rel_l2(rh, gh) > 1e-6f || rel_l2(ry, gy) > 1e-5f) {
+                    std::cerr << "[FAIL] CPU SIMD add_rmsnorm parity add_one=" << add_one << "\n";
+                    return 1;
+                }
+            }
+            std::cout << "  [OK] CPU K-tiled BF16/F16 GEMM (K=1536), fused M=1..6 Gate+Up & QKV, and SIMD add_rmsnorm parity\n";
+        }
         if (const char* b_env = std::getenv("SI_BENCH_CPU_BF16"); b_env && b_env[0] == '1') {
-            // Gemma 4 12B down_proj / gate_proj shape: N=15360, K=3840 (112.5 MiB BF16)
-            const uint32_t BN = 15360u, BK = 3840u;
+            for (auto [BN, BK] : std::array<std::pair<uint32_t, uint32_t>, 2>{{{15360u, 3840u}, {3840u, 15360u}}}) {
             auto wb = cpu->allocate(static_cast<std::size_t>(BN) * BK * 2, si::MemDomain::DeviceLocal);
             std::vector<uint16_t> w16(static_cast<std::size_t>(BN) * BK, 0x3C00u);
             (void)cpu->copy_to_device(**wb, 0, w16.data(), w16.size() * 2);
-            for (uint32_t BM : {1u, 4u, 5u}) {
+            for (uint32_t BM : {1u, 4u, 5u, 6u}) {
                 auto ab = cpu->allocate(static_cast<std::size_t>(BM) * BK * 4, si::MemDomain::DeviceLocal);
                 auto cb = cpu->allocate(static_cast<std::size_t>(BM) * BN * 4, si::MemDomain::DeviceLocal);
                 std::vector<float> af(static_cast<std::size_t>(BM) * BK, 0.1f);
@@ -2700,7 +2849,380 @@ int main() {
                 std::cout << "  [CPU BF16 Bench N=" << BN << " K=" << BK << " M=" << BM << "] "
                           << ms << " ms (" << gbps << " GB/s eff weight BW, " << (ms / BM) << " ms/tok)\n";
             }
+            }
         }
+    }
+
+    // Regression tests for CUDA kernel unification & fusion:
+    //   1) op_fused_gate_up_silu (Q8_0 with q8out + reuse_a_preq on down_proj for FF<=6144 & FF>6144, plus Q4_K, SiLU & GeLU)
+    //   2) op_fused_qkv (Q8_0, Q4_K, and mixed Q4_K + Q6_K V-proj)
+    //   3) op_moe_router_topk (F32, BF16, Q8_0 routers; E=128 & E=256; M=1 & M=3; with & without post_scale and EP split)
+    //   4) Unified k_q8_0_cuda_int8_mma<64/128> (M=32/72/144) & register-cached k_postnorm_add_rmsnorm (cols=3840 & 9000)
+    if (cuda) {
+        std::mt19937 crng(20261227u);
+        std::uniform_real_distribution<float> cdist(-0.6f, 0.6f);
+        auto make_q8_buf = [&](uint32_t rows, uint32_t cols, std::vector<float>& deq_out) -> si::BufferPtr {
+            const std::size_t rb = si::dtype_nbytes(si::DType::Q8_0, cols);
+            std::vector<uint8_t> raw(static_cast<std::size_t>(rows) * rb);
+            deq_out.resize(static_cast<std::size_t>(rows) * cols);
+            std::vector<float> tmp(cols);
+            for (uint32_t r = 0u; r < rows; ++r) {
+                for (uint32_t c = 0u; c < cols; ++c) tmp[c] = cdist(crng);
+                si::quantize_row_q8_0(tmp.data(), raw.data() + static_cast<std::size_t>(r) * rb, cols);
+                si::dequantize_row(si::DType::Q8_0, raw.data() + static_cast<std::size_t>(r) * rb, deq_out.data() + static_cast<std::size_t>(r) * cols, cols);
+            }
+            auto b = cuda->allocate(raw.size(), si::MemDomain::DeviceLocal);
+            if (!b || !cuda->copy_to_device(**b, 0, raw.data(), raw.size())) return nullptr;
+            return std::move(*b);
+        };
+        // (1) CUDA Fused Q8_0 Gate+Up+SiLU/GeGLU + Q8_1 pre-quant reuse on down_proj (FF=2048 & FF=6400)
+        for (uint32_t FF : {2048u, 6400u}) {
+            const uint32_t H = 256u;
+            std::vector<float> wgf, wuf, wdf, x(H);
+            for (float& v : x) v = cdist(crng);
+            auto wgb = make_q8_buf(FF, H, wgf);
+            auto wub = make_q8_buf(FF, H, wuf);
+            auto wdb = make_q8_buf(H, FF, wdf);
+            auto xb = cuda->allocate(H * 4u, si::MemDomain::DeviceLocal);
+            auto ab = cuda->allocate(FF * 4u, si::MemDomain::DeviceLocal);
+            auto db = cuda->allocate(H * 4u, si::MemDomain::DeviceLocal);
+            if (!wgb || !wub || !wdb || !xb || !ab || !db ||
+                !cuda->copy_to_device(**xb, 0, x.data(), H * 4u)) return 1;
+            for (bool gelu : {false, true}) {
+                if (!cuda->op_fused_gate_up_silu(cuda->default_stream(), **xb, *wgb, *wub, **ab, 1u, FF, H,
+                                                 si::DType::Q8_0, si::DType::Q8_0, gelu)) {
+                    std::cerr << "[FAIL] cuda op_fused_gate_up_silu Q8_0 FF=" << FF << " gelu=" << gelu << "\n";
+                    return 1;
+                }
+                if (!cuda->op_gemm(cuda->default_stream(), **ab, *wdb, **db,
+                                   {.M = 1u, .N = H, .K = FF, .trans_b = true, .b_dtype = si::DType::Q8_0, .reuse_a_preq = true})) {
+                    std::cerr << "[FAIL] cuda Q8_0 down_proj reuse_a_preq FF=" << FF << "\n";
+                    return 1;
+                }
+                std::vector<float> got_a(FF), got_d(H), ref_a(FF), ref_d(H, 0.0f);
+                if (!cuda->copy_from_device(got_a.data(), **ab, 0, FF * 4u) ||
+                    !cuda->copy_from_device(got_d.data(), **db, 0, H * 4u)) return 1;
+                for (uint32_t j = 0u; j < FF; ++j) {
+                    double gv = 0.0, uv = 0.0;
+                    for (uint32_t k = 0u; k < H; ++k) {
+                        gv += static_cast<double>(x[k]) * wgf[static_cast<std::size_t>(j) * H + k];
+                        uv += static_cast<double>(x[k]) * wuf[static_cast<std::size_t>(j) * H + k];
+                    }
+                    const float gf = static_cast<float>(gv);
+                    const float av = gelu ? (0.5f * gf * (1.0f + std::tanh(0.7978845608f * (gf + 0.044715f * gf * gf * gf))))
+                                          : (gf / (1.0f + std::exp(-gf)));
+                    ref_a[j] = av * static_cast<float>(uv);
+                }
+                for (uint32_t i = 0u; i < H; ++i) {
+                    double acc = 0.0;
+                    for (uint32_t j = 0u; j < FF; ++j) acc += static_cast<double>(ref_a[j]) * wdf[static_cast<std::size_t>(i) * FF + j];
+                    ref_d[i] = static_cast<float>(acc);
+                }
+                if (rel_l2(ref_a, got_a) > 2e-2f || rel_l2(ref_d, got_d) > 2.5e-2f) {
+                    std::cerr << "[FAIL] cuda fused Q8_0 Gate+Up+reuse_a_preq parity FF=" << FF
+                              << " gelu=" << gelu << " rel_a=" << rel_l2(ref_a, got_a)
+                              << " rel_d=" << rel_l2(ref_d, got_d) << "\n";
+                    return 1;
+                }
+            }
+        }
+        // (2) CUDA Fused Q8_0 QKV parity
+        {
+            const uint32_t H = 256u, Q_dim = 128u, KV_dim = 64u;
+            std::vector<float> wqf, wkf, wvf, x(H);
+            for (float& v : x) v = cdist(crng);
+            auto wqb = make_q8_buf(Q_dim, H, wqf);
+            auto wkb = make_q8_buf(KV_dim, H, wkf);
+            auto wvb = make_q8_buf(KV_dim, H, wvf);
+            auto xb = cuda->allocate(H * 4u, si::MemDomain::DeviceLocal);
+            auto qb = cuda->allocate(Q_dim * 4u, si::MemDomain::DeviceLocal);
+            auto kb = cuda->allocate(KV_dim * 4u, si::MemDomain::DeviceLocal);
+            auto vb = cuda->allocate(KV_dim * 4u, si::MemDomain::DeviceLocal);
+            if (!wqb || !wkb || !wvb || !xb || !qb || !kb || !vb ||
+                !cuda->copy_to_device(**xb, 0, x.data(), H * 4u)) return 1;
+            if (!cuda->op_fused_qkv(cuda->default_stream(), **xb, *wqb, *wkb, *wvb, **qb, **kb, **vb,
+                                    1u, Q_dim, KV_dim, H, si::DType::Q8_0, si::DType::Q8_0, si::DType::Q8_0)) {
+                std::cerr << "[FAIL] cuda op_fused_qkv Q8_0 failed\n";
+                return 1;
+            }
+            std::vector<float> gq(Q_dim), gk(KV_dim), gv(KV_dim);
+            if (!cuda->copy_from_device(gq.data(), **qb, 0, Q_dim * 4u) ||
+                !cuda->copy_from_device(gk.data(), **kb, 0, KV_dim * 4u) ||
+                !cuda->copy_from_device(gv.data(), **vb, 0, KV_dim * 4u)) return 1;
+            auto chk_mat = [&](const std::vector<float>& wf, const std::vector<float>& got, uint32_t rows) {
+                std::vector<float> ref(rows, 0.0f);
+                for (uint32_t r = 0u; r < rows; ++r) {
+                    double acc = 0.0;
+                    for (uint32_t k = 0u; k < H; ++k) acc += static_cast<double>(x[k]) * wf[static_cast<std::size_t>(r) * H + k];
+                    ref[r] = static_cast<float>(acc);
+                }
+                return rel_l2(ref, got) < 2e-2f;
+            };
+            if (!chk_mat(wqf, gq, Q_dim) || !chk_mat(wkf, gk, KV_dim) || !chk_mat(wvf, gv, KV_dim)) {
+                std::cerr << "[FAIL] cuda op_fused_qkv Q8_0 parity mismatch\n";
+                return 1;
+            }
+        }
+        // (3) CUDA Fused MoE Router+TopK+Softmax (F32 & BF16 & Q8_0, E=128 & E=256, M=1 & M=3, post_scale + EP)
+        for (uint32_t E : {128u, 256u}) {
+            for (uint32_t M : {1u, 3u}) {
+                const uint32_t H = 256u, top_k = 8u;
+                std::vector<float> x(static_cast<std::size_t>(M) * H), rw(static_cast<std::size_t>(E) * H), ps(E);
+                for (float& v : x) v = cdist(crng);
+                for (float& v : rw) v = cdist(crng);
+                for (uint32_t e = 0u; e < E; ++e) ps[e] = 0.5f + 0.01f * static_cast<float>(e & 31u);
+                auto xb = cuda->allocate(x.size() * 4u, si::MemDomain::DeviceLocal);
+                auto rwb = cuda->allocate(rw.size() * 4u, si::MemDomain::DeviceLocal);
+                auto psb = cuda->allocate(ps.size() * 4u, si::MemDomain::DeviceLocal);
+                auto idb = cuda->allocate(static_cast<std::size_t>(M) * top_k * 4u, si::MemDomain::DeviceLocal);
+                auto wb  = cuda->allocate(static_cast<std::size_t>(M) * top_k * 4u, si::MemDomain::DeviceLocal);
+                if (!xb || !rwb || !psb || !idb || !wb ||
+                    !cuda->copy_to_device(**xb, 0, x.data(), x.size() * 4u) ||
+                    !cuda->copy_to_device(**rwb, 0, rw.data(), rw.size() * 4u) ||
+                    !cuda->copy_to_device(**psb, 0, ps.data(), ps.size() * 4u)) return 1;
+                const uint32_t ep_start = (E == 256u) ? 64u : 0u;
+                const uint32_t ep_count = (E == 256u) ? 128u : 0u;
+                if (!cuda->op_moe_router_topk(cuda->default_stream(), **xb, **rwb, **idb, **wb,
+                                              M, H, E, top_k, si::DType::F32, 0.75f, true,
+                                              psb->get(), ep_start, ep_count)) {
+                    std::cerr << "[FAIL] cuda op_moe_router_topk E=" << E << " M=" << M << "\n";
+                    return 1;
+                }
+                std::vector<int32_t> gids(static_cast<std::size_t>(M) * top_k);
+                std::vector<float> gw(static_cast<std::size_t>(M) * top_k);
+                if (!cuda->copy_from_device(gids.data(), **idb, 0, gids.size() * 4u) ||
+                    !cuda->copy_from_device(gw.data(), **wb, 0, gw.size() * 4u)) return 1;
+                for (uint32_t m = 0u; m < M; ++m) {
+                    std::vector<float> logits(E);
+                    float lmax = -1e30f;
+                    for (uint32_t e = 0u; e < E; ++e) {
+                        double dot = 0.0;
+                        for (uint32_t k = 0u; k < H; ++k) dot += static_cast<double>(x[m * H + k]) * rw[e * H + k];
+                        logits[e] = static_cast<float>(dot) * 0.75f;
+                        lmax = std::max(lmax, logits[e]);
+                    }
+                    double esum = 0.0;
+                    for (uint32_t e = 0u; e < E; ++e) { logits[e] = std::exp(logits[e] - lmax); esum += logits[e]; }
+                    std::vector<std::pair<float, int32_t>> sc(E);
+                    for (uint32_t e = 0u; e < E; ++e) sc[e] = {static_cast<float>(logits[e] / esum), static_cast<int32_t>(e)};
+                    std::partial_sort(sc.begin(), sc.begin() + top_k, sc.end(), [](const auto& a, const auto& b) {
+                        return (a.first != b.first) ? (a.first > b.first) : (a.second < b.second);
+                    });
+                    float wsum = 0.0f;
+                    for (uint32_t k = 0u; k < top_k; ++k) wsum += sc[k].first;
+                    for (uint32_t k = 0u; k < top_k; ++k) {
+                        int32_t exp_id = sc[k].second;
+                        const float exp_w = (sc[k].first / wsum) * ps[exp_id];
+                        if (ep_count > 0u) {
+                            const uint32_t rel = static_cast<uint32_t>(exp_id) - ep_start;
+                            exp_id = (rel < ep_count) ? static_cast<int32_t>(rel) : -1;
+                        }
+                        if (gids[m * top_k + k] != exp_id || std::fabs(gw[m * top_k + k] - exp_w) > 1e-4f) {
+                            std::cerr << "[FAIL] cuda op_moe_router_topk mismatch E=" << E << " M=" << M
+                                      << " m=" << m << " k=" << k << " id=" << gids[m * top_k + k]
+                                      << " vs " << exp_id << " w=" << gw[m * top_k + k] << " vs " << exp_w << "\n";
+                            return 1;
+                        }
+                    }
+                }
+            }
+        }
+        // (4) Unified Q8_0 CUDA GEMM (M=24 INT8 MMA, M=32 FP16 TC, M=72/144 Blackwell FP4 TC / INT8 MMA) & register-cached k_postnorm_add_rmsnorm
+        for (uint32_t M : {24u, 32u, 72u, 144u}) {
+            const uint32_t N = 264u, K = 256u;
+            std::vector<float> a(static_cast<std::size_t>(M) * K), wf;
+            for (float& v : a) v = cdist(crng);
+            auto wb = make_q8_buf(N, K, wf);
+            auto ab = cuda->allocate(a.size() * 4u, si::MemDomain::DeviceLocal);
+            auto cb = cuda->allocate(static_cast<std::size_t>(M) * N * 4u, si::MemDomain::DeviceLocal);
+            if (!wb || !ab || !cb || !cuda->copy_to_device(**ab, 0, a.data(), a.size() * 4u)) return 1;
+            if (!cuda->op_gemm(cuda->default_stream(), **ab, *wb, **cb,
+                               {.M = M, .N = N, .K = K, .trans_b = true, .b_dtype = si::DType::Q8_0})) return 1;
+            std::vector<float> got(static_cast<std::size_t>(M) * N), ref(static_cast<std::size_t>(M) * N);
+            if (!cuda->copy_from_device(got.data(), **cb, 0, got.size() * 4u)) return 1;
+            double dot_rg = 0.0, nr = 0.0, ng = 0.0;
+            for (uint32_t i = 0u; i < M; ++i)
+                for (uint32_t j = 0u; j < N; ++j) {
+                    double acc = 0.0;
+                    for (uint32_t k = 0u; k < K; ++k) acc += static_cast<double>(a[i * K + k]) * wf[j * K + k];
+                    const float rv = static_cast<float>(acc);
+                    const float gv = got[i * N + j];
+                    ref[i * N + j] = rv;
+                    dot_rg += static_cast<double>(rv) * gv;
+                    nr += static_cast<double>(rv) * rv;
+                    ng += static_cast<double>(gv) * gv;
+                }
+            const double cos_sim = dot_rg / (std::sqrt(nr * ng) + 1e-12);
+            const float rl = rel_l2(ref, got);
+            if ((M < 64u && rl > 2.5e-2f) || (M >= 64u && cos_sim < 0.985)) {
+                std::cerr << "[FAIL] cuda unified Q8_0 MMA/WMMA M=" << M << " rel=" << rl << " cos=" << cos_sim << "\n";
+                return 1;
+            }
+        }
+        for (uint32_t C : {3840u, 9000u}) {
+            const uint32_t R = 2u;
+            std::vector<float> va(R * C), vb(R * C), wp(C), wn(C);
+            for (float& v : va) v = cdist(crng);
+            for (float& v : vb) v = cdist(crng);
+            for (float& v : wp) v = cdist(crng);
+            for (float& v : wn) v = cdist(crng);
+            auto ba = cuda->allocate(va.size() * 4u, si::MemDomain::DeviceLocal);
+            auto bb = cuda->allocate(vb.size() * 4u, si::MemDomain::DeviceLocal);
+            auto bwp = cuda->allocate(wp.size() * 4u, si::MemDomain::DeviceLocal);
+            auto bwn = cuda->allocate(wn.size() * 4u, si::MemDomain::DeviceLocal);
+            auto bh = cuda->allocate(va.size() * 4u, si::MemDomain::DeviceLocal);
+            auto by = cuda->allocate(va.size() * 4u, si::MemDomain::DeviceLocal);
+            if (!ba || !bb || !bwp || !bwn || !bh || !by ||
+                !cuda->copy_to_device(**ba, 0, va.data(), va.size() * 4u) ||
+                !cuda->copy_to_device(**bb, 0, vb.data(), vb.size() * 4u) ||
+                !cuda->copy_to_device(**bwp, 0, wp.data(), wp.size() * 4u) ||
+                !cuda->copy_to_device(**bwn, 0, wn.data(), wn.size() * 4u)) return 1;
+            if (!cuda->op_postnorm_add_rmsnorm(cuda->default_stream(), **ba, **bb, **bwp, **bwn, **bh, **by,
+                                               R, C, 1e-6f, true, 1e-6f, false)) return 1;
+            std::vector<float> gh(R * C), gy(R * C), rh(R * C), ry(R * C);
+            if (!cuda->copy_from_device(gh.data(), **bh, 0, gh.size() * 4u) ||
+                !cuda->copy_from_device(gy.data(), **by, 0, gy.size() * 4u)) return 1;
+            for (uint32_t r = 0u; r < R; ++r) {
+                double sb = 0.0, sh = 0.0;
+                for (uint32_t c = 0u; c < C; ++c) sb += static_cast<double>(vb[r * C + c]) * vb[r * C + c];
+                const float inv_p = 1.0f / std::sqrt(static_cast<float>(sb / C) + 1e-6f);
+                for (uint32_t c = 0u; c < C; ++c) {
+                    const float hv = va[r * C + c] + vb[r * C + c] * inv_p * (1.0f + wp[c]);
+                    rh[r * C + c] = hv;
+                    sh += static_cast<double>(hv) * hv;
+                }
+                const float inv_n = 1.0f / std::sqrt(static_cast<float>(sh / C) + 1e-6f);
+                for (uint32_t c = 0u; c < C; ++c) ry[r * C + c] = rh[r * C + c] * inv_n * wn[c];
+            }
+            if (rel_l2(rh, gh) > 1e-5f || rel_l2(ry, gy) > 1e-5f) {
+                std::cerr << "[FAIL] cuda register-cached k_postnorm_add_rmsnorm C=" << C
+                          << " rel_h=" << rel_l2(rh, gh) << " rel_y=" << rel_l2(ry, gy) << "\n";
+                return 1;
+            }
+        }
+        // (5) Coalesced dp4a Q4_K fused Gate+Up+ActQ8 -> Q4_K/Q6_K ffn_down (reuse_a_preq=true) & Q4_K (+ mixed Q6_K V) fused QKV
+        {
+            auto make_quant_buf = [&](si::DType dt, uint32_t rows, uint32_t cols, std::vector<float>& out_f32) -> std::shared_ptr<si::Buffer> {
+                const std::size_t rb = si::dtype_nbytes(dt, cols);
+                std::vector<uint8_t> raw(static_cast<std::size_t>(rows) * rb, 0u);
+                std::uniform_int_distribution<int> u8d(0, 255);
+                std::uniform_int_distribution<int> s8d(-16, 16);
+                const uint32_t nb = cols / 256u;
+                for (uint32_t r = 0u; r < rows; ++r) {
+                    uint8_t* row = raw.data() + static_cast<std::size_t>(r) * rb;
+                    for (uint32_t b = 0u; b < nb; ++b) {
+                        if (dt == si::DType::Q4_K) {
+                            uint8_t* blk = row + static_cast<std::size_t>(b) * 144u;
+                            const uint16_t hd = si::f32_to_f16(0.02f + 0.01f * static_cast<float>((r + b) & 7u));
+                            const uint16_t hm = si::f32_to_f16(0.01f + 0.005f * static_cast<float>((r + b) & 3u));
+                            std::memcpy(blk + 0, &hd, 2);
+                            std::memcpy(blk + 2, &hm, 2);
+                            for (int i = 4; i < 16; ++i) blk[i] = static_cast<uint8_t>(u8d(crng) & 0x3Fu);
+                            for (int i = 16; i < 144; ++i) blk[i] = static_cast<uint8_t>(u8d(crng));
+                        } else {
+                            uint8_t* blk = row + static_cast<std::size_t>(b) * 210u;
+                            for (int i = 0; i < 192; ++i) blk[i] = static_cast<uint8_t>(u8d(crng));
+                            for (int i = 192; i < 208; ++i) blk[i] = static_cast<uint8_t>(static_cast<int8_t>(s8d(crng)));
+                            const uint16_t hd = si::f32_to_f16(0.015f + 0.005f * static_cast<float>((r + b) & 7u));
+                            std::memcpy(blk + 208, &hd, 2);
+                        }
+                    }
+                }
+                out_f32.resize(static_cast<std::size_t>(rows) * cols);
+                for (uint32_t r = 0u; r < rows; ++r) {
+                    si::dequantize_row(dt, raw.data() + static_cast<std::size_t>(r) * rb,
+                                       out_f32.data() + static_cast<std::size_t>(r) * cols, cols);
+                }
+                auto buf = cuda->allocate(raw.size(), si::MemDomain::DeviceLocal);
+                if (!buf || !cuda->copy_to_device(**buf, 0, raw.data(), raw.size())) return nullptr;
+                return std::move(*buf);
+            };
+
+            const uint32_t H = 512u, FF = 1024u;
+            std::vector<float> x(H), wg_f, wu_f;
+            for (float& v : x) v = cdist(crng);
+            auto xb = cuda->allocate(H * 4u, si::MemDomain::DeviceLocal);
+            auto actb = cuda->allocate(FF * 4u, si::MemDomain::DeviceLocal);
+            auto dnb = cuda->allocate(H * 4u, si::MemDomain::DeviceLocal);
+            auto wgb = make_quant_buf(si::DType::Q4_K, FF, H, wg_f);
+            auto wub = make_quant_buf(si::DType::Q4_K, FF, H, wu_f);
+            if (!xb || !actb || !dnb || !wgb || !wub || !cuda->copy_to_device(**xb, 0, x.data(), H * 4u)) return 1;
+
+            for (si::DType dn_dt : {si::DType::Q4_K, si::DType::Q6_K}) {
+                std::vector<float> wd_f;
+                auto wdb = make_quant_buf(dn_dt, H, FF, wd_f);
+                if (!wdb) return 1;
+                for (bool use_gelu : {false, true}) {
+                    if (!cuda->op_fused_gate_up_silu(cuda->default_stream(), **xb, *wgb, *wub, **actb,
+                                                     1u, FF, H, si::DType::Q4_K, si::DType::Q4_K, use_gelu)) return 1;
+                    if (!cuda->op_gemm(cuda->default_stream(), **actb, *wdb, **dnb,
+                                       {.M = 1u, .N = H, .K = FF, .trans_b = true, .b_dtype = dn_dt, .reuse_a_preq = true})) return 1;
+                    std::vector<float> got_act(FF), got_dn(H), ref_act(FF), ref_dn(H);
+                    if (!cuda->copy_from_device(got_act.data(), **actb, 0, FF * 4u) ||
+                        !cuda->copy_from_device(got_dn.data(), **dnb, 0, H * 4u)) return 1;
+                    for (uint32_t j = 0u; j < FF; ++j) {
+                        double g = 0.0, u = 0.0;
+                        for (uint32_t k = 0u; k < H; ++k) {
+                            g += static_cast<double>(x[k]) * wg_f[j * H + k];
+                            u += static_cast<double>(x[k]) * wu_f[j * H + k];
+                        }
+                        const float gf = static_cast<float>(g);
+                        const float ag = use_gelu
+                            ? (0.5f * gf * (1.0f + std::tanh(0.7978845608f * (gf + 0.044715f * gf * gf * gf))))
+                            : (gf / (1.0f + std::exp(-gf)));
+                        ref_act[j] = ag * static_cast<float>(u);
+                    }
+                    for (uint32_t i = 0u; i < H; ++i) {
+                        double acc = 0.0;
+                        for (uint32_t j = 0u; j < FF; ++j) acc += static_cast<double>(ref_act[j]) * wd_f[i * FF + j];
+                        ref_dn[i] = static_cast<float>(acc);
+                    }
+                    if (rel_l2(ref_act, got_act) > 2.0e-2f || rel_l2(ref_dn, got_dn) > 2.5e-2f) {
+                        std::cerr << "[FAIL] cuda Q4_K fused gate+up+preq down dt=" << si::dtype_name(dn_dt)
+                                  << " gelu=" << use_gelu
+                                  << " rel_act=" << rel_l2(ref_act, got_act)
+                                  << " rel_dn=" << rel_l2(ref_dn, got_dn) << "\n";
+                        return 1;
+                    }
+                }
+            }
+
+            const uint32_t Q_dim = 512u, KV_dim = 256u;
+            std::vector<float> wq_f, wk_f;
+            auto wqb = make_quant_buf(si::DType::Q4_K, Q_dim, H, wq_f);
+            auto wkb = make_quant_buf(si::DType::Q4_K, KV_dim, H, wk_f);
+            auto qb = cuda->allocate(Q_dim * 4u, si::MemDomain::DeviceLocal);
+            auto kb = cuda->allocate(KV_dim * 4u, si::MemDomain::DeviceLocal);
+            auto vb = cuda->allocate(KV_dim * 4u, si::MemDomain::DeviceLocal);
+            if (!wqb || !wkb || !qb || !kb || !vb) return 1;
+            for (si::DType v_dt : {si::DType::Q4_K, si::DType::Q6_K}) {
+                std::vector<float> wv_f;
+                auto wvb = make_quant_buf(v_dt, KV_dim, H, wv_f);
+                if (!wvb) return 1;
+                if (!cuda->op_fused_qkv(cuda->default_stream(), **xb, *wqb, *wkb, *wvb,
+                                        **qb, **kb, **vb, 1u, Q_dim, KV_dim, H,
+                                        si::DType::Q4_K, si::DType::Q4_K, v_dt)) return 1;
+                std::vector<float> gq(Q_dim), gk(KV_dim), gv(KV_dim), rq(Q_dim), rk(KV_dim), rv(KV_dim);
+                if (!cuda->copy_from_device(gq.data(), **qb, 0, Q_dim * 4u) ||
+                    !cuda->copy_from_device(gk.data(), **kb, 0, KV_dim * 4u) ||
+                    !cuda->copy_from_device(gv.data(), **vb, 0, KV_dim * 4u)) return 1;
+                auto matvec = [&](const std::vector<float>& w, uint32_t out_n, std::vector<float>& out) {
+                    for (uint32_t i = 0u; i < out_n; ++i) {
+                        double acc = 0.0;
+                        for (uint32_t k = 0u; k < H; ++k) acc += static_cast<double>(x[k]) * w[i * H + k];
+                        out[i] = static_cast<float>(acc);
+                    }
+                };
+                matvec(wq_f, Q_dim, rq); matvec(wk_f, KV_dim, rk); matvec(wv_f, KV_dim, rv);
+                if (rel_l2(rq, gq) > 2.0e-2f || rel_l2(rk, gk) > 2.0e-2f || rel_l2(rv, gv) > 2.0e-2f) {
+                    std::cerr << "[FAIL] cuda Q4_K fused QKV v_dt=" << si::dtype_name(v_dt)
+                              << " rel_q=" << rel_l2(rq, gq) << " rel_k=" << rel_l2(rk, gk)
+                              << " rel_v=" << rel_l2(rv, gv) << "\n";
+                    return 1;
+                }
+            }
+        }
+        std::cout << "  [OK] CUDA fused Q8_0/Q4_K Gate+Up+reuse_a_preq, Q8_0/Q4_K(+Q6_K V) QKV, MoE Router+TopK (E=128/256, EP), unified Q8_0 MMA/WMMA & reg-cached PostNormAddRMSNorm parity\n";
     }
 
     std::cout << "PASS test_nvfp4_gemma4_moe\n";

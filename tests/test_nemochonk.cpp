@@ -883,6 +883,30 @@ static void test_mxfp4_q8_1_x4_transpose_lut_parity() {
         CHECK(std::fabs(out_sp[r] - out_x4[r]) <= 1e-5f * std::max(1.0f, std::fabs(out_x4[r])),
               "vec_dot_mxfp4_q8_1_sparse_x4 must match dense x4 exactly");
     }
+
+    // Regression test for unified 4x4 Q8_1 x MXFP4 kernel (AVX-512-VNNI / AVX-VNNI / AVX2, m=1..4 + sparse zero blocks)
+    std::vector<std::vector<BlockQ8_1>> q8_batch(4, std::vector<BlockQ8_1>(kBlocks));
+    for (uint32_t m = 0; m < 4u; ++m) {
+        std::vector<float> a_m(K, 0.0f);
+        for (uint32_t b = 0; b < kBlocks; ++b) {
+            if (b == 5u || (m > 0u && ((b + m) % 5u == 0u))) continue; // jointly-zero & partially-zero blocks
+            for (uint32_t j = 0; j < 32u; ++j) a_m[b * 32u + j] = dist(rng);
+        }
+        quantize_row_q8_1(a_m.data(), q8_batch[m].data(), K);
+    }
+    const BlockQ8_1* a_ptrs[4] = {q8_batch[0].data(), q8_batch[1].data(), q8_batch[2].data(), q8_batch[3].data()};
+    for (uint32_t mc : {1u, 2u, 3u, 4u}) {
+        float out44[4][4] = {};
+        vec_dot_mxfp4_q8_1_4x4(a_ptrs, mc, rows[0].data(), rows[1].data(), rows[2].data(), rows[3].data(), K, out44);
+        for (uint32_t m = 0; m < mc; ++m) {
+            float ref4[4] = {};
+            vec_dot_mxfp4_q8_1_x4(a_ptrs[m], rows[0].data(), rows[1].data(), rows[2].data(), rows[3].data(), K, ref4);
+            for (int r = 0; r < 4; ++r) {
+                CHECK(std::fabs(out44[m][r] - ref4[r]) <= 1e-4f * std::max(1.0f, std::fabs(ref4[r])),
+                      "vec_dot_mxfp4_q8_1_4x4 must match vec_dot_mxfp4_q8_1_x4");
+            }
+        }
+    }
     // Also verify NemoChonk-95B exact shapes: dense lat_dim=768 (24 blks) and sparse ff_dim=4096 (128 blks, idx+8 prefetch).
     for (uint32_t shape_blks : {24u, 128u}) {
         const uint32_t sK = shape_blks * 32u;
@@ -919,6 +943,43 @@ static void test_mxfp4_q8_1_x4_transpose_lut_parity() {
                   "NemoChonk MXFP4 dense x4 parity failed");
             CHECK(std::fabs(sp4[r] - d4[r]) <= 1e-5f * std::max(1.0f, std::fabs(d4[r])),
                   "NemoChonk MXFP4 sparse x4 parity failed");
+        }
+    }
+    // Regression test for AVX2/AVX-512 quantize_row_q8_1 (all-zero block, edge scales, exact qs/sum_q0/sum_q1/s)
+    {
+        constexpr uint32_t kQ = 128u; // 4 blocks: blk 0 normal, blk 1 all-zero, blk 2 large/neg, blk 3 mixed
+        std::vector<float> src(kQ, 0.0f);
+        for (uint32_t j = 0u; j < 32u; ++j) src[j] = (static_cast<float>(j) - 15.5f) * 0.13f;
+        // blk 1 stays 0.0f
+        for (uint32_t j = 0u; j < 32u; ++j) src[64u + j] = (j % 2u == 0u ? 1.0f : -1.0f) * (10.0f + static_cast<float>(j));
+        for (uint32_t j = 0u; j < 32u; ++j) src[96u + j] = dist(rng);
+        std::vector<BlockQ8_1> got(4);
+        std::memset(got.data(), 0x5A, got.size() * sizeof(BlockQ8_1));
+        quantize_row_q8_1(src.data(), got.data(), kQ);
+        // Block 1 must be exact zero
+        CHECK(got[1].d == 0.0f && got[1].s == 0.0f && got[1].sum_q0 == 0 && got[1].sum_q1 == 0,
+              "quantize_row_q8_1 zero block must clear d/s/sum_q");
+        for (int j = 0; j < 32; ++j) CHECK(got[1].qs[j] == 0, "quantize_row_q8_1 zero block qs must be 0");
+        for (uint32_t b = 0u; b < 4u; ++b) {
+            if (b == 1u) continue;
+            float amax = 0.0f;
+            for (int j = 0; j < 32; ++j) amax = std::max(amax, std::fabs(src[b * 32u + j]));
+            const float ref_d = amax / 127.0f;
+            CHECK(std::fabs(got[b].d - ref_d) <= 1e-6f * std::max(1.0f, ref_d), "quantize_row_q8_1 d mismatch");
+            int32_t s0 = 0, s1 = 0;
+            for (int j = 0; j < 16; ++j) {
+                const float ref_v = got[b].d * static_cast<float>(got[b].qs[j]);
+                CHECK(std::fabs(ref_v - src[b * 32u + j]) <= got[b].d * 0.6f + 1e-5f, "quantize_row_q8_1 q0 value error");
+                s0 += got[b].qs[j];
+            }
+            for (int j = 16; j < 32; ++j) {
+                const float ref_v = got[b].d * static_cast<float>(got[b].qs[j]);
+                CHECK(std::fabs(ref_v - src[b * 32u + j]) <= got[b].d * 0.6f + 1e-5f, "quantize_row_q8_1 q1 value error");
+                s1 += got[b].qs[j];
+            }
+            CHECK(got[b].sum_q0 == s0 && got[b].sum_q1 == s1, "quantize_row_q8_1 sum_q0/sum_q1 must match qs");
+            CHECK(std::fabs(got[b].s - got[b].d * static_cast<float>(s0 + s1)) <= 1e-4f * std::max(1.0f, std::fabs(got[b].s)),
+                  "quantize_row_q8_1 s mismatch");
         }
     }
     std::printf("[PASS] MXFP4 Q8_1 x4/sparse_x4 AVX2/AVX-VNNI transpose-add + NemoChonk 768/4096 parity\n");

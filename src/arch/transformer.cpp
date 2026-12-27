@@ -3495,37 +3495,7 @@ Status TransformerModel::run_hybrid_moe(Device& fdev, Stream& fs, DeviceScratch&
     static thread_local std::vector<float> top_w;
 
     auto quantize_32_to_q8_1 = [](const float* x, BlockQ8_1& dst) noexcept {
-        float amax = 0.0f;
-        for (int j = 0; j < 32; ++j) {
-            const float ax = std::fabs(x[j]);
-            if (ax > amax) amax = ax;
-        }
-        if (amax == 0.0f) {
-            dst.d = 0.0f;
-            dst.sum_q0 = 0;
-            dst.sum_q1 = 0;
-            dst.s = 0.0f;
-            return;
-        }
-        const float d = amax * (1.0f / 127.0f);
-        const float id = 127.0f / amax;
-        int32_t s0 = 0, s1 = 0;
-        for (int j = 0; j < 16; ++j) {
-            const float v = x[j] * id;
-            const int q = std::clamp<int>(static_cast<int>(v + (v >= 0.0f ? 0.5f : -0.5f)), -127, 127);
-            dst.qs[j] = static_cast<int8_t>(q);
-            s0 += q;
-        }
-        for (int j = 16; j < 32; ++j) {
-            const float v = x[j] * id;
-            const int q = std::clamp<int>(static_cast<int>(v + (v >= 0.0f ? 0.5f : -0.5f)), -127, 127);
-            dst.qs[j] = static_cast<int8_t>(q);
-            s1 += q;
-        }
-        dst.d = d;
-        dst.sum_q0 = s0;
-        dst.sum_q1 = s1;
-        dst.s = d * static_cast<float>(s0 + s1);
+        quantize_row_q8_1(x, &dst, 32u);
     };
 
     auto apply_act = [cap](float v) noexcept -> float {
@@ -4077,19 +4047,25 @@ Status TransformerModel::run_hybrid_moe(Device& fdev, Stream& fs, DeviceScratch&
                                 for (uint32_t n = 0u; n < ff_dim; n += 4u) {
                                     const uint8_t* g0 = gt_base + static_cast<std::size_t>(n) * gt_rb;
                                     const uint8_t* u0 = up_base + static_cast<std::size_t>(n) * up_rb;
-                                    for (std::size_t ti_k = 0u; ti_k < nt; ++ti_k) {
-                                        const BlockQ8_1* xq = x_q8_all.data() + static_cast<std::size_t>(toks[ti_k].tok) * x_q8_blocks;
-                                        float g4[4], u4[4];
-                                        vec_dot_nvfp4_q8_1_x4(xq, g0, g0 + gt_rb, g0 + 2u * gt_rb, g0 + 3u * gt_rb, lat_dim, g4);
-                                        vec_dot_nvfp4_q8_1_x4(xq, u0, u0 + up_rb, u0 + 2u * up_rb, u0 + 3u * up_rb, lat_dim, u4);
-                                        float* dst = act_f32.data() + ti_k * ff_dim + n;
-                                        for (int j = 0; j < 4; ++j) {
-                                            const float gv = g4[j];
-                                            if (use_gelu) {
-                                                constexpr float kSqrt2OverPi = 0.7978845608028654f;
-                                                dst[j] = 0.5f * gv * (1.0f + std::tanh(kSqrt2OverPi * (gv + 0.044715f * gv * gv * gv))) * u4[j];
-                                            } else {
-                                                dst[j] = (gv / (1.0f + std::exp(-gv))) * u4[j];
+                                    for (std::size_t ti0 = 0u; ti0 < nt; ti0 += 4u) {
+                                        const uint32_t mc = static_cast<uint32_t>(std::min<std::size_t>(4u, nt - ti0));
+                                        const BlockQ8_1* x_ptrs[4];
+                                        for (uint32_t m = 0u; m < mc; ++m) {
+                                            x_ptrs[m] = x_q8_all.data() + static_cast<std::size_t>(toks[ti0 + m].tok) * x_q8_blocks;
+                                        }
+                                        float g44[4][4], u44[4][4];
+                                        vec_dot_nvfp4_q8_1_4x4(x_ptrs, mc, g0, g0 + gt_rb, g0 + 2u * gt_rb, g0 + 3u * gt_rb, lat_dim, g44);
+                                        vec_dot_nvfp4_q8_1_4x4(x_ptrs, mc, u0, u0 + up_rb, u0 + 2u * up_rb, u0 + 3u * up_rb, lat_dim, u44);
+                                        for (uint32_t m = 0u; m < mc; ++m) {
+                                            float* dst = act_f32.data() + (ti0 + m) * ff_dim + n;
+                                            for (int j = 0; j < 4; ++j) {
+                                                const float gv = g44[m][j];
+                                                if (use_gelu) {
+                                                    constexpr float kSqrt2OverPi = 0.7978845608028654f;
+                                                    dst[j] = 0.5f * gv * (1.0f + std::tanh(kSqrt2OverPi * (gv + 0.044715f * gv * gv * gv))) * u44[m][j];
+                                                } else {
+                                                    dst[j] = (gv / (1.0f + std::exp(-gv))) * u44[m][j];
+                                                }
                                             }
                                         }
                                     }
@@ -4101,14 +4077,18 @@ Status TransformerModel::run_hybrid_moe(Device& fdev, Stream& fs, DeviceScratch&
                                 }
                                 for (uint32_t d = 0u; d < lat_dim; d += 4u) {
                                     const uint8_t* d0 = dn_base + static_cast<std::size_t>(d) * dn_rb;
-                                    for (std::size_t ti_k = 0u; ti_k < nt; ++ti_k) {
-                                        float o4[4];
-                                        vec_dot_nvfp4_q8_1_x4(act_q8.data() + ti_k * ff_q8_blocks,
-                                                              d0, d0 + dn_rb, d0 + 2u * dn_rb, d0 + 3u * dn_rb, ff_dim, o4);
-                                        const float w = toks[ti_k].w;
-                                        float* dst = local_o.data() + ti_k * lat_dim + d;
-                                        dst[0] = o4[0] * w; dst[1] = o4[1] * w;
-                                        dst[2] = o4[2] * w; dst[3] = o4[3] * w;
+                                    for (std::size_t ti0 = 0u; ti0 < nt; ti0 += 4u) {
+                                        const uint32_t mc = static_cast<uint32_t>(std::min<std::size_t>(4u, nt - ti0));
+                                        const BlockQ8_1* a_ptrs[4];
+                                        for (uint32_t m = 0u; m < mc; ++m) a_ptrs[m] = act_q8.data() + (ti0 + m) * ff_q8_blocks;
+                                        float o44[4][4];
+                                        vec_dot_nvfp4_q8_1_4x4(a_ptrs, mc, d0, d0 + dn_rb, d0 + 2u * dn_rb, d0 + 3u * dn_rb, ff_dim, o44);
+                                        for (uint32_t m = 0u; m < mc; ++m) {
+                                            const float w = toks[ti0 + m].w;
+                                            float* dst = local_o.data() + (ti0 + m) * lat_dim + d;
+                                            dst[0] = o44[m][0] * w; dst[1] = o44[m][1] * w;
+                                            dst[2] = o44[m][2] * w; dst[3] = o44[m][3] * w;
+                                        }
                                     }
                                 }
                             } else {
@@ -4117,18 +4097,27 @@ Status TransformerModel::run_hybrid_moe(Device& fdev, Stream& fs, DeviceScratch&
                                     const uint8_t* r1 = up_base + static_cast<std::size_t>(n + 1u) * up_rb;
                                     const uint8_t* r2 = up_base + static_cast<std::size_t>(n + 2u) * up_rb;
                                     const uint8_t* r3 = up_base + static_cast<std::size_t>(n + 3u) * up_rb;
-                                    for (std::size_t ti_k = 0u; ti_k < nt; ++ti_k) {
-                                        float o4[4];
-                                        vec_dot_mxfp4_q8_1_x4(x_q8_all.data() + static_cast<std::size_t>(toks[ti_k].tok) * x_q8_blocks,
-                                                              r0, r1, r2, r3, lat_dim, o4);
-                                        float* dst = act_f32.data() + ti_k * ff_dim + n;
-                                        for (int j = 0; j < 4; ++j) {
-                                            dst[j] = apply_act(o4[j]);
+                                    for (std::size_t ti0 = 0u; ti0 < nt; ti0 += 4u) {
+                                        const uint32_t mc = static_cast<uint32_t>(std::min<std::size_t>(4u, nt - ti0));
+                                        const BlockQ8_1* x_ptrs[4];
+                                        for (uint32_t m = 0u; m < mc; ++m) {
+                                            x_ptrs[m] = x_q8_all.data() + static_cast<std::size_t>(toks[ti0 + m].tok) * x_q8_blocks;
+                                        }
+                                        float o44[4][4];
+                                        vec_dot_mxfp4_q8_1_4x4(x_ptrs, mc, r0, r1, r2, r3, lat_dim, o44);
+                                        for (uint32_t m = 0u; m < mc; ++m) {
+                                            float* dst = act_f32.data() + (ti0 + m) * ff_dim + n;
+                                            for (int j = 0; j < 4; ++j) {
+                                                dst[j] = apply_act(o44[m][j]);
+                                            }
                                         }
                                     }
                                 }
-                                std::vector<uint16_t> act_nz_blks(nt * nb_ff);
-                                std::vector<uint32_t> act_nz_cnt(nt, 0u);
+                                // Keep sparse_x4 on relu^2 down_proj (~80% zero blocks/token!) while using 4x4 on dense up_proj.
+                                thread_local std::vector<uint16_t> act_nz_blks;
+                                thread_local std::vector<uint32_t> act_nz_cnt;
+                                if (act_nz_blks.size() < nt * nb_ff) act_nz_blks.resize(nt * nb_ff);
+                                if (act_nz_cnt.size() < nt) act_nz_cnt.resize(nt);
                                 for (std::size_t ti_k = 0u; ti_k < nt; ++ti_k) {
                                     const float* arow = act_f32.data() + ti_k * ff_dim;
                                     BlockQ8_1* aqrow = act_q8.data() + ti_k * ff_q8_blocks;
@@ -4748,95 +4737,184 @@ Status TransformerModel::run_hybrid_moe(Device& fdev, Stream& fs, DeviceScratch&
                 host_out_ptr[r] = acc;
             }
         } else {
-            // Batched prefill (seq_q > 1): group missed tokens by unique expert eid (2 barriers total!).
+            // Batched MTP verify & small prefill (seq_q > 1): zero-alloc CSR buckets + 4x4 AVX-VNNI + linear expert down_proj streaming!
             std::memset(host_out_ptr, 0, exp_bytes_tok);
             struct TokSlot { uint32_t tok; float w; uint32_t act_slot; };
-            std::vector<std::vector<TokSlot>> by_exp(E);
-            std::vector<const uint8_t*> exp_up_ptr(E, nullptr);
-            std::vector<const uint8_t*> exp_dn_ptr(E, nullptr);
-            std::vector<uint32_t> active_eids;
-            active_eids.reserve(std::min<uint32_t>(E, n_host));
-            uint32_t total_pairs = 0;
+            static thread_local std::vector<uint32_t> exp_cnt;
+            static thread_local std::vector<uint32_t> exp_off;
+            static thread_local std::vector<uint32_t> exp_cur;
+            static thread_local std::vector<const uint8_t*> exp_up_ptr;
+            static thread_local std::vector<const uint8_t*> exp_dn_ptr;
+            static thread_local std::vector<uint32_t> active_eids;
+            static thread_local std::vector<TokSlot> csr_items;
+            exp_cnt.assign(E, 0u);
+            exp_up_ptr.resize(E);
+            exp_dn_ptr.resize(E);
+            active_eids.clear();
             for (const auto& hi : host_items) {
-                if (by_exp[hi.eid].empty()) {
+                if (exp_cnt[hi.eid] == 0u) {
                     active_eids.push_back(hi.eid);
                     exp_up_ptr[hi.eid] = hi.up_ptr;
                     exp_dn_ptr[hi.eid] = hi.dn_ptr;
                 }
-                by_exp[hi.eid].push_back({hi.tok, hi.w, total_pairs++});
+                ++exp_cnt[hi.eid];
+            }
+            const std::size_t n_active_eids = active_eids.size();
+            exp_off.resize(n_active_eids + 1u);
+            exp_cur.resize(n_active_eids);
+            static thread_local std::vector<uint32_t> eid_to_idx;
+            eid_to_idx.resize(E);
+            uint32_t total_pairs = 0u;
+            for (std::size_t ai = 0u; ai < n_active_eids; ++ai) {
+                const uint32_t eid = active_eids[ai];
+                eid_to_idx[eid] = static_cast<uint32_t>(ai);
+                exp_off[ai] = total_pairs;
+                exp_cur[ai] = total_pairs;
+                total_pairs += exp_cnt[eid];
+            }
+            exp_off[n_active_eids] = total_pairs;
+            csr_items.resize(total_pairs);
+            uint32_t slot_seq = 0u;
+            for (const auto& hi : host_items) {
+                const uint32_t ai = eid_to_idx[hi.eid];
+                csr_items[exp_cur[ai]++] = {hi.tok, hi.w, slot_seq++};
             }
 
             act_q8.resize(static_cast<std::size_t>(total_pairs) * nb_ff);
             BlockQ8_1* act_q8_ptr = act_q8.data();
-            const std::size_t n_active_eids = active_eids.size();
+            const TokSlot* csr_ptr = csr_items.data();
+            const uint32_t* active_eids_ptr = active_eids.data();
+            const uint32_t* exp_off_ptr = exp_off.data();
+            const uint8_t* const* exp_up_p = exp_up_ptr.data();
+            const uint8_t* const* exp_dn_p = exp_dn_ptr.data();
 
             moe_pool.parallel_for(n_active_eids * nb_ff, [&](std::size_t b, std::size_t e) {
-                std::vector<float> tmp32;
+                thread_local std::vector<float> tmp32;
                 for (std::size_t task = b; task < e; ++task) {
-                    const uint32_t eid = active_eids[task / nb_ff];
+                    const uint32_t ai  = static_cast<uint32_t>(task / nb_ff);
+                    const uint32_t eid = active_eids_ptr[ai];
                     const uint32_t blk = static_cast<uint32_t>(task % nb_ff);
-                    const auto& batch = by_exp[eid];
-                    const uint32_t B = static_cast<uint32_t>(batch.size());
+                    const uint32_t beg = exp_off_ptr[ai];
+                    const uint32_t B   = exp_off_ptr[ai + 1u] - beg;
+                    const TokSlot* batch = csr_ptr + beg;
                     tmp32.resize(static_cast<std::size_t>(B) * 32u);
-                    const uint8_t* blk_base = exp_up_ptr[eid] + static_cast<std::size_t>(blk * 32u) * up_rb;
-                    for (uint32_t j = 0; j < 32u; j += 4u) {
+                    const uint8_t* blk_base = exp_up_p[eid] + static_cast<std::size_t>(blk * 32u) * up_rb;
+                    for (uint32_t j = 0u; j < 32u; j += 4u) {
                         const uint8_t* r0 = blk_base + static_cast<std::size_t>(j) * up_rb;
                         const uint8_t* r1 = r0 + up_rb;
                         const uint8_t* r2 = r1 + up_rb;
                         const uint8_t* r3 = r2 + up_rb;
-                        for (uint32_t bi = 0; bi < B; ++bi) {
+                        if (j + 4u < 32u) {
+                            __builtin_prefetch(r0 + 4u * up_rb, 0, 1);
+                            __builtin_prefetch(r2 + 4u * up_rb, 0, 1);
+                        }
+                        if (B == 1u) {
                             float v4[4];
                             vec_dot_mxfp4_q8_1_x4(
-                                lat_q8_ptr + static_cast<std::size_t>(batch[bi].tok) * nb_lat,
+                                lat_q8_ptr + static_cast<std::size_t>(batch[0].tok) * nb_lat,
                                 r0, r1, r2, r3, lat_dim, v4);
-                            float* dst = tmp32.data() + static_cast<std::size_t>(bi) * 32u + j;
-                            dst[0] = apply_act(v4[0]);
-                            dst[1] = apply_act(v4[1]);
-                            dst[2] = apply_act(v4[2]);
-                            dst[3] = apply_act(v4[3]);
+                            float* dst = tmp32.data() + j;
+                            dst[0] = apply_act(v4[0]); dst[1] = apply_act(v4[1]);
+                            dst[2] = apply_act(v4[2]); dst[3] = apply_act(v4[3]);
+                        } else {
+                            for (uint32_t bi0 = 0u; bi0 < B; bi0 += 4u) {
+                                const uint32_t mc = std::min<uint32_t>(4u, B - bi0);
+                                const BlockQ8_1* x_ptrs[4];
+                                for (uint32_t m = 0u; m < mc; ++m) {
+                                    x_ptrs[m] = lat_q8_ptr + static_cast<std::size_t>(batch[bi0 + m].tok) * nb_lat;
+                                }
+                                float v44[4][4];
+                                vec_dot_mxfp4_q8_1_4x4(x_ptrs, mc, r0, r1, r2, r3, lat_dim, v44);
+                                for (uint32_t m = 0u; m < mc; ++m) {
+                                    float* dst = tmp32.data() + static_cast<std::size_t>(bi0 + m) * 32u + j;
+                                    dst[0] = apply_act(v44[m][0]); dst[1] = apply_act(v44[m][1]);
+                                    dst[2] = apply_act(v44[m][2]); dst[3] = apply_act(v44[m][3]);
+                                }
+                            }
                         }
                     }
-                    for (uint32_t bi = 0; bi < B; ++bi) {
+                    for (uint32_t bi = 0u; bi < B; ++bi) {
                         quantize_32_to_q8_1(tmp32.data() + static_cast<std::size_t>(bi) * 32u,
                                             act_q8_ptr[static_cast<std::size_t>(batch[bi].act_slot) * nb_ff + blk]);
                     }
                 }
             });
 
-            std::vector<uint16_t> active_blks(static_cast<std::size_t>(total_pairs) * nb_ff);
-            std::vector<uint32_t> active_cnt(total_pairs, 0u);
-            for (uint32_t p = 0; p < total_pairs; ++p) {
+            static thread_local std::vector<uint16_t> active_blks;
+            static thread_local std::vector<uint32_t> active_cnt;
+            active_blks.resize(static_cast<std::size_t>(total_pairs) * nb_ff);
+            active_cnt.resize(total_pairs);
+            for (uint32_t p = 0u; p < total_pairs; ++p) {
                 const BlockQ8_1* aq = act_q8_ptr + static_cast<std::size_t>(p) * nb_ff;
                 uint16_t* dst = active_blks.data() + static_cast<std::size_t>(p) * nb_ff;
-                uint32_t cnt = 0;
-                for (uint32_t blk = 0; blk < nb_ff; ++blk) {
+                uint32_t cnt = 0u;
+                for (uint32_t blk = 0u; blk < nb_ff; ++blk) {
                     if (aq[blk].d != 0.0f) dst[cnt++] = static_cast<uint16_t>(blk);
                 }
                 active_cnt[p] = cnt;
             }
+            const uint16_t* active_blks_ptr = active_blks.data();
+            const uint32_t* active_cnt_ptr = active_cnt.data();
 
+            // Outer loop over expert eid inside each thread's disjoint [bg, eg) slice streams linearly
+            // through each expert's down_proj matrix (zero atomics + full HW prefetch + 4x4 weight reuse!).
             const uint32_t lat_groups = lat_dim >> 2u;
             moe_pool.parallel_for(lat_groups, [&](std::size_t bg, std::size_t eg) {
-                for (std::size_t g = bg; g < eg; ++g) {
-                    const std::size_t r = g << 2u;
-                    for (uint32_t eid : active_eids) {
-                        const auto& batch = by_exp[eid];
-                        const uint8_t* r0 = exp_dn_ptr[eid] + r * dn_rb;
-                        const uint8_t* r1 = r0 + dn_rb;
-                        const uint8_t* r2 = r1 + dn_rb;
-                        const uint8_t* r3 = r2 + dn_rb;
-                        for (const auto& item : batch) {
-                            const uint32_t n_act = active_cnt[item.act_slot];
-                            if (n_act == 0u) continue;
-                            const BlockQ8_1* aq = act_q8_ptr + static_cast<std::size_t>(item.act_slot) * nb_ff;
-                            const uint16_t* ab = active_blks.data() + static_cast<std::size_t>(item.act_slot) * nb_ff;
+                for (std::size_t ai = 0u; ai < n_active_eids; ++ai) {
+                    const uint32_t eid = active_eids_ptr[ai];
+                    const uint32_t beg = exp_off_ptr[ai];
+                    const uint32_t B   = exp_off_ptr[ai + 1u] - beg;
+                    const TokSlot* batch = csr_ptr + beg;
+                    const uint8_t* dn_base = exp_dn_p[eid];
+                    if (B == 1u) {
+                        const uint32_t n_act = active_cnt_ptr[batch[0].act_slot];
+                        if (n_act == 0u) continue;
+                        const BlockQ8_1* aq = act_q8_ptr + static_cast<std::size_t>(batch[0].act_slot) * nb_ff;
+                        const uint16_t* ab = active_blks_ptr + static_cast<std::size_t>(batch[0].act_slot) * nb_ff;
+                        const float w = batch[0].w;
+                        float* tok_out = host_out_ptr + static_cast<std::size_t>(batch[0].tok) * lat_dim;
+                        for (std::size_t g = bg; g < eg; ++g) {
+                            const std::size_t r = g << 2u;
+                            const uint8_t* r0 = dn_base + r * dn_rb;
+                            if (g + 1u < eg) {
+                                __builtin_prefetch(r0 + 4u * dn_rb, 0, 1);
+                                __builtin_prefetch(r0 + 6u * dn_rb, 0, 1);
+                            }
                             float d4[4];
-                            vec_dot_mxfp4_q8_1_sparse_x4(aq, ab, n_act, r0, r1, r2, r3, d4);
-                            float* dst = host_out_ptr + static_cast<std::size_t>(item.tok) * lat_dim + r;
-                            dst[0] += item.w * d4[0];
-                            dst[1] += item.w * d4[1];
-                            dst[2] += item.w * d4[2];
-                            dst[3] += item.w * d4[3];
+                            vec_dot_mxfp4_q8_1_sparse_x4(aq, ab, n_act, r0, r0 + dn_rb, r0 + 2u * dn_rb, r0 + 3u * dn_rb, d4);
+                            tok_out[r + 0u] += w * d4[0];
+                            tok_out[r + 1u] += w * d4[1];
+                            tok_out[r + 2u] += w * d4[2];
+                            tok_out[r + 3u] += w * d4[3];
+                        }
+                    } else {
+                        for (std::size_t g = bg; g < eg; ++g) {
+                            const std::size_t r = g << 2u;
+                            const uint8_t* r0 = dn_base + r * dn_rb;
+                            const uint8_t* r1 = r0 + dn_rb;
+                            const uint8_t* r2 = r1 + dn_rb;
+                            const uint8_t* r3 = r2 + dn_rb;
+                            if (g + 1u < eg) {
+                                __builtin_prefetch(r0 + 4u * dn_rb, 0, 1);
+                                __builtin_prefetch(r2 + 4u * dn_rb, 0, 1);
+                            }
+                            for (uint32_t bi0 = 0u; bi0 < B; bi0 += 4u) {
+                                const uint32_t mc = std::min<uint32_t>(4u, B - bi0);
+                                const BlockQ8_1* a_ptrs[4];
+                                for (uint32_t m = 0u; m < mc; ++m) {
+                                    a_ptrs[m] = act_q8_ptr + static_cast<std::size_t>(batch[bi0 + m].act_slot) * nb_ff;
+                                }
+                                float d44[4][4];
+                                vec_dot_mxfp4_q8_1_4x4(a_ptrs, mc, r0, r1, r2, r3, ff_dim, d44);
+                                for (uint32_t m = 0u; m < mc; ++m) {
+                                    const float w = batch[bi0 + m].w;
+                                    float* dst = host_out_ptr + static_cast<std::size_t>(batch[bi0 + m].tok) * lat_dim + r;
+                                    dst[0] += w * d44[m][0];
+                                    dst[1] += w * d44[m][1];
+                                    dst[2] += w * d44[m][2];
+                                    dst[3] += w * d44[m][3];
+                                }
+                            }
                         }
                     }
                 }
@@ -6264,7 +6342,18 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
                     return v && v[0] == '1';
                 }();
                 if (!fused_qkv_done && !use_npu_qkv) {
-                    if (!disable_multi_qkv && seq_q >= 1u && seq_q <= 12u &&
+                    if (!disable_multi_qkv && seq_q >= 1u && seq_q <= 12u && lw.has_own_kv && lw.attn_k_eq_v &&
+                        lw.wq.dtype == lw.wk.dtype && (lw.wq.dtype == DType::Q8_0 || lw.wq.dtype == DType::NVFP4)) {
+                        const Device::GemmMultiOut mouts[2] = {
+                            {lw.wq.buf.get(), q_buf.get(), Q_dim, 0u, Q_dim, lw.wq.dtype, lw.wq.tensor_scale, 0.0f},
+                            {lw.wk.buf.get(), k_buf.get(), layer_kv_dim, 0u, layer_kv_dim, lw.wk.dtype, lw.wk.tensor_scale, 0.0f},
+                        };
+                        if (adev.op_gemm_multi(as, *norm_buf, mouts, 2u, seq_q, H).is_ok()) {
+                            v_buf = k_buf;
+                            fused_qkv_done = true;
+                        }
+                    }
+                    if (!fused_qkv_done && !disable_multi_qkv && seq_q >= 1u && seq_q <= 12u && lw.has_own_kv && !lw.attn_k_eq_v &&
                         lw.wq.dtype == DType::Q8_0 && lw.wk.dtype == DType::Q8_0 && lw.wv.dtype == DType::Q8_0) {
                         const Device::GemmMultiOut mouts[3] = {
                             {lw.wq.buf.get(), q_buf.get(), Q_dim, 0u, Q_dim, lw.wq.dtype, lw.wq.tensor_scale, 0.0f},
@@ -7081,7 +7170,19 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
                     }
                 }
                 if (!fused_down_done) {
-                    if (!(st = run_linear(fdev, lw.prefill_npu_dev, lw.npu_prefill_thresh, *act_buf_ptr, lw.ffn_down, *down_buf, seq_q, H, FF))) return st;
+                    const bool down_can_reuse_preq =
+                        (lw.ffn_gate.dtype == DType::Q8_0 || lw.ffn_gate.dtype == DType::Q4_K) &&
+                        (lw.ffn_down.dtype == DType::Q8_0 || lw.ffn_down.dtype == DType::Q4_K ||
+                         lw.ffn_down.dtype == DType::Q6_K || lw.ffn_down.dtype == DType::Q5_K);
+                    if (fused_ffn_done && seq_q == 1u && down_can_reuse_preq &&
+                        !use_npu_ffn && !active_lora_) {
+                        if (!(st = fdev.op_gemm(fs, *act_buf_ptr, *lw.ffn_down.buf, *down_buf,
+                                                {.M = seq_q, .N = H, .K = FF, .trans_b = true,
+                                                 .alpha = lw.ffn_down.tensor_scale, .b_dtype = lw.ffn_down.dtype,
+                                                 .reuse_a_preq = true}))) return st;
+                    } else {
+                        if (!(st = run_linear(fdev, lw.prefill_npu_dev, lw.npu_prefill_thresh, *act_buf_ptr, lw.ffn_down, *down_buf, seq_q, H, FF))) return st;
+                    }
                 }
             } else {
                 // Non-gated dense FFN (NemoChonk): alias fsc.gdn_qkvz (dead after GDN!) + in-place relu_clamp_sqr!
@@ -7180,7 +7281,7 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
             Buffer* exp_out_buf = moe_out_buf.get();
             BufferPtr lat_in_ptr, lat_out_ptr;
             bool g4_fused_rtr_ok_outer = false;
-            BufferPtr g4_rtr_ids_outer, g4_rtr_w_outer;
+            BufferPtr g4_rtr_ids_outer, g4_rtr_w_outer, g4_rtr_in_buf_outer;
 
             if (moe_hoisted) {
                 r_logits_buf = hoisted_r_logits;
@@ -7206,6 +7307,7 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
                     auto rb_or = ensure_scratch(fdev, fsc.post_norm, h_bytes);
                     if (!rb_or) return rb_or.status();
                     g4_rtr_in_buf = *rb_or;
+                    g4_rtr_in_buf_outer = *rb_or;
                     if (!(st = fdev.op_rmsnorm(fs, *h_buf, *lw.moe_router_scale.buf, *g4_rtr_in_buf,
                                                {.rows = seq_q, .cols = H, .eps = cfg_.rms_norm_eps,
                                                 .add_one = false}))) return st;
@@ -7223,9 +7325,15 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
                 }
                 bool g4_fused_rtr_ok = false;
                 BufferPtr g4_rtr_ids, g4_rtr_w;
-                if (!lw.host_moe_up_exps.valid() && lw.moe_up_exps.buf && lw.moe_down_exps.buf &&
-                    !lw.moe_per_expert_scale.empty() && lw.moe_per_expert_scale_dev.buf &&
-                    !lw.moe_router_bias.buf && !is_latent_moe && seq_q <= 6u && E <= 128u) {
+                const bool has_pes_dev = !lw.moe_per_expert_scale.empty() && lw.moe_per_expert_scale_dev.buf;
+                const bool can_fused_rtr =
+                    !lw.host_moe_up_exps.valid() && lw.moe_gate_exps.buf && lw.moe_up_exps.buf && lw.moe_down_exps.buf &&
+                    lw.moe_gate_exps.tensor_scale == 1.0f && lw.moe_up_exps.tensor_scale == 1.0f && lw.moe_down_exps.tensor_scale == 1.0f &&
+                    (lw.moe_per_expert_scale.empty() || has_pes_dev) &&
+                    !cfg_.expert_gating_sigmoid && (cfg_.expert_weights_scale == 1.0f) &&
+                    !lw.moe_router_bias.buf && !lw.moe_exp_probs_b.buf && !is_latent_moe &&
+                    seq_q <= 6u && E <= 256u;
+                if (can_fused_rtr) {
                     const std::size_t tb = static_cast<std::size_t>(seq_q) * K_top * sizeof(int32_t);
                     auto tid_or = ensure_scratch(fdev, fsc.moe_gpu_ids, tb);
                     auto tw_or  = ensure_scratch(fdev, fsc.moe_gpu_w, tb);
@@ -7233,7 +7341,7 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
                         Status rs = fdev.op_moe_router_topk(
                             fs, *router_in_ptr, *lw.moe_router.buf, **tid_or, **tw_or,
                             seq_q, H, E, K_top, lw.moe_router.dtype, lw.moe_router.tensor_scale,
-                            cfg_.norm_topk_prob, lw.moe_per_expert_scale_dev.buf.get(), 0u, 0u);
+                            cfg_.norm_topk_prob, has_pes_dev ? lw.moe_per_expert_scale_dev.buf.get() : nullptr, 0u, 0u);
                         if (rs.is_ok()) {
                             g4_rtr_ids_outer = *tid_or;
                             g4_rtr_w_outer = *tw_or;
@@ -7422,17 +7530,19 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
                 if (can_fuse_shexp) {
                     const MoeFusedParams mp_sh{
                         .M = seq_q, .H = H, .FF = FF, .num_experts = E, .top_k = K_top,
-                        .norm_topk_prob = cfg_.norm_topk_prob, .gelu = cfg_.use_gelu,
+                        .norm_topk_prob = g4_fused_rtr_ok_outer ? false : cfg_.norm_topk_prob, .gelu = cfg_.use_gelu,
                         .gate_dtype = lw.moe_gate_exps.dtype,
                         .up_dtype   = lw.moe_up_exps.dtype,
                         .down_dtype = lw.moe_down_exps.dtype,
                         .shexp_ff = sff, .shexp_dtype = lw.shexp_gate.dtype,
+                        .preselected_topk = g4_fused_rtr_ok_outer,
                     };
-                    Status mf_st = fdev.op_moe_fused_ffn(fs, *exp_in_buf, *r_logits_buf,
+                    Status mf_st = fdev.op_moe_fused_ffn(fs, *exp_in_buf, g4_fused_rtr_ok_outer ? *g4_rtr_ids_outer : *r_logits_buf,
                                                          *lw.moe_gate_exps.buf, *lw.moe_up_exps.buf,
                                                          *lw.moe_down_exps.buf, *exp_out_buf, mp_sh,
                                                          lw.shexp_gate.buf.get(), lw.shexp_up.buf.get(),
-                                                         lw.shexp_down.buf.get(), lw.shexp_gate_inp.buf.get());
+                                                         lw.shexp_down.buf.get(), lw.shexp_gate_inp.buf.get(),
+                                                         g4_fused_rtr_ok_outer ? g4_rtr_w_outer.get() : nullptr);
                     if (mf_st.is_ok()) {
                         stats_.moe_expert_dispatches += static_cast<uint64_t>(seq_q) * K_top;
                         moe_ran_fused = true;
@@ -7464,19 +7574,20 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
                     } else {
                         const MoeFusedParams mp{
                             .M = seq_q, .H = exp_dim, .FF = FF, .num_experts = E, .top_k = K_top,
-                            .norm_topk_prob = cfg_.norm_topk_prob, .gelu = cfg_.use_gelu,
+                            .norm_topk_prob = g4_fused_rtr_ok_outer ? false : cfg_.norm_topk_prob, .gelu = cfg_.use_gelu,
                             .gate_dtype = lw.moe_gate_exps.dtype,
                             .up_dtype   = lw.moe_up_exps.dtype,
                             .down_dtype = lw.moe_down_exps.dtype,
                             .sigmoid_gating = cfg_.expert_gating_sigmoid,
                             .router_bias_on_logits = cfg_.router_bias_on_logits,
                             .weights_scale = cfg_.expert_weights_scale,
+                            .preselected_topk = g4_fused_rtr_ok_outer,
                         };
-                        if (fdev.op_moe_fused_ffn(fs, *exp_in_buf, *r_logits_buf,
+                        if (fdev.op_moe_fused_ffn(fs, *exp_in_buf, g4_fused_rtr_ok_outer ? *g4_rtr_ids_outer : *r_logits_buf,
                                                   *lw.moe_gate_exps.buf, *lw.moe_up_exps.buf,
                                                   *lw.moe_down_exps.buf, *exp_out_buf, mp,
                                                   nullptr, nullptr, nullptr, nullptr,
-                                                  lw.moe_exp_probs_b.buf.get()).is_ok()) {
+                                                  g4_fused_rtr_ok_outer ? g4_rtr_w_outer.get() : lw.moe_exp_probs_b.buf.get()).is_ok()) {
                             stats_.moe_expert_dispatches += static_cast<uint64_t>(seq_q) * K_top;
                             moe_ran_fused = true;
                         }
@@ -7485,6 +7596,12 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
             }
 
             if (!moe_ran_fused) {
+                if (g4_fused_rtr_ok_outer) {
+                    const Buffer& rtr_in_fb = g4_rtr_in_buf_outer ? *g4_rtr_in_buf_outer : routed_in;
+                    if (!(st = fdev.op_gemm(fs, rtr_in_fb, *lw.moe_router.buf, *r_logits_buf,
+                                            {.M = seq_q, .N = E, .K = H, .trans_b = true,
+                                             .alpha = lw.moe_router.tensor_scale, .b_dtype = lw.moe_router.dtype}))) return st;
+                }
                 std::vector<float> router_logits_h(static_cast<std::size_t>(seq_q) * E);
                 std::vector<float> router_probs(static_cast<std::size_t>(seq_q) * E);
                 if (cfg_.expert_gating_sigmoid) {
@@ -9435,6 +9552,75 @@ StatusOr<std::vector<int32_t>> TransformerModel::generate_dflash2(
         return est;
     };
 
+    // Single-GPU CUDA Graph capture/replay (slot 1) for DFlash2 M=B verify (eliminates ~420 kernel launches/step!).
+    constexpr uint32_t kDFlashVerifyGraphSlot = 1u;
+    static const bool disable_df_graph = []() {
+        const char* g = std::getenv("SI_NO_GRAPH");
+        const char* d = std::getenv("SI_NO_DFLASH_GRAPH");
+        return (g && g[0] == '1') || (d && d[0] == '1');
+    }();
+    const bool can_graph_verify =
+        single_gpu_graph_eligible_ && !disable_df_graph &&
+        (plan_.lm_head_device == plan_.embed_device) &&
+        !cfg_.is_hc() && cfg_.ple_embed_dim == 0u;
+    int vg_state = 0; // 0=cold, 1=warmed, 2=captured, 3=disabled
+    bool vg_has_batched_argmax = false;
+    BufferPtr vg_ids_pin;
+    BufferPtr vg_emb_pin;
+    if (can_graph_verify) {
+        ldev.invalidate_decode_graph(kDFlashVerifyGraphSlot);
+        if (host_tok_embd_.valid()) {
+            auto pm = ldev.allocate(static_cast<std::size_t>(B) * H * sizeof(float), MemDomain::HostPinned);
+            if (pm && (*pm)->host_ptr()) vg_emb_pin = std::move(*pm);
+        } else {
+            auto pm = ldev.allocate(static_cast<std::size_t>(B) * sizeof(int32_t), MemDomain::HostPinned);
+            if (pm && (*pm)->host_ptr()) vg_ids_pin = std::move(*pm);
+        }
+    }
+    auto pre_upload_df_ids = [&](std::span<const int32_t> vtoks) -> Status {
+        auto& esc = scratch_for(ldev);
+        if (host_tok_embd_.valid()) {
+            const std::size_t hb = vtoks.size() * H * sizeof(float);
+            auto h_or = ensure_scratch(ldev, esc.h_a, hb);
+            if (!h_or) return h_or.status();
+            const bool use_pin = vg_emb_pin && vg_emb_pin->host_ptr() && vg_emb_pin->size_bytes() >= hb;
+            std::vector<float> tmp_emb;
+            float* dst_base = use_pin ? static_cast<float*>(vg_emb_pin->host_ptr())
+                                      : (tmp_emb.assign(vtoks.size() * H, 0.0f), tmp_emb.data());
+            if (use_pin) std::memset(dst_base, 0, hb);
+            const auto* tb = static_cast<const uint8_t*>(host_tok_embd_.data);
+            const float escale = host_tok_embd_scale_ * cfg_.embedding_scale;
+            for (std::size_t t = 0; t < vtoks.size(); ++t) {
+                const int32_t tid = vtoks[t];
+                float* dst = dst_base + t * H;
+                if (tid >= 0 && static_cast<uint64_t>(tid) < host_tok_embd_.num_rows) {
+                    dequantize_row(host_tok_embd_.dtype, tb + static_cast<uint64_t>(tid) * host_tok_embd_.row_bytes, dst, H);
+                    if (escale != 1.0f) {
+                        for (uint32_t d = 0u; d < H; ++d) dst[d] *= escale;
+                    }
+                    if (cfg_.embed_norm) {
+                        float ss = 0.0f;
+                        for (uint32_t d = 0u; d < H; ++d) ss += dst[d] * dst[d];
+                        const float inv_rms = 1.0f / std::sqrt(ss / static_cast<float>(H) + cfg_.rms_norm_eps);
+                        for (uint32_t d = 0u; d < H; ++d) dst[d] *= inv_rms;
+                    }
+                }
+            }
+            if (use_pin) {
+                return ldev.copy_to_device_async(ldev.default_stream(), **h_or, 0, dst_base, hb);
+            }
+            return ldev.copy_to_device(**h_or, 0, dst_base, hb);
+        }
+        auto ids_or = ensure_scratch(ldev, esc.ids, vtoks.size() * sizeof(int32_t));
+        if (!ids_or) return ids_or.status();
+        const std::size_t nb = vtoks.size() * sizeof(int32_t);
+        if (vg_ids_pin && vg_ids_pin->host_ptr() && vg_ids_pin->size_bytes() >= nb) {
+            std::memcpy(vg_ids_pin->host_ptr(), vtoks.data(), nb);
+            return ldev.copy_to_device_async(ldev.default_stream(), **ids_or, 0, vg_ids_pin->host_ptr(), nb);
+        }
+        return ldev.copy_to_device(**ids_or, 0, vtoks.data(), nb);
+    };
+
     while (generated.size() < max_new_tokens) {
         if (gen_cancel_ && gen_cancel_->load(std::memory_order_relaxed)) break;
 
@@ -9473,16 +9659,78 @@ StatusOr<std::vector<int32_t>> TransformerModel::generate_dflash2(
         for (uint32_t i = 0u; i < S; ++i) verify_tokens[i + 1u] = draft[i];
 
         const auto tv0 = std::chrono::steady_clock::now();
-        if (!(st = run_verify_logits(verify_tokens, pos))) return st;
+        bool ran_verify_graph = false;
+        if (can_graph_verify && vg_state == 2) {
+            if (!(st = kv_cache_.ensure_blocks_for(pos + B))) return st;
+            if (!(st = pre_upload_df_ids(verify_tokens))) return st;
+            if (ldev.launch_decode_graph(pos, kDFlashVerifyGraphSlot).is_ok()) {
+                kv_cache_.advance(B);
+                ran_verify_graph = true;
+            } else {
+                vg_state = 1;
+                vg_has_batched_argmax = false;
+            }
+        }
+        if (!ran_verify_graph && can_graph_verify && vg_state == 1) {
+            if (!(st = kv_cache_.ensure_blocks_for(kv_cache_.max_seq_len()))) return st;
+            if (!(st = pre_upload_df_ids(verify_tokens))) return st;
+            if (ldev.begin_decode_graph_capture(pos, kDFlashVerifyGraphSlot).is_ok()) {
+                pre_uploaded_decode_ = true;
+                Status cap_st = run_verify_logits(verify_tokens, pos);
+                bool argmax_ok = false;
+                if (cap_st.is_ok() && greedy) {
+                    argmax_ok = ldev.op_argmax_batch_launch(ldev.default_stream(), *lsc.logits, B, cfg_.vocab_size).is_ok();
+                }
+                pre_uploaded_decode_ = false;
+                Status end_st = ldev.end_decode_graph_capture(kDFlashVerifyGraphSlot);
+                if (cap_st.is_ok() && end_st.is_ok()) {
+                    vg_state = 2;
+                    vg_has_batched_argmax = argmax_ok;
+                    SI_LOG_INFO("DFlash2 Verify CUDA graph captured (slot=%u, B=%u, pos=%u, argmax=%d)",
+                                kDFlashVerifyGraphSlot, B, pos, argmax_ok ? 1 : 0);
+                    if (!(st = ldev.launch_decode_graph(pos, kDFlashVerifyGraphSlot))) return st;
+                    ran_verify_graph = true;
+                } else {
+                    vg_state = 3;
+                    vg_has_batched_argmax = false;
+                    ldev.invalidate_decode_graph(kDFlashVerifyGraphSlot);
+                    SI_LOG_DEBUG("DFlash2 Verify CUDA graph capture skipped: %s / %s",
+                                 cap_st.to_string().c_str(), end_st.to_string().c_str());
+                    if (cap_st.is_ok()) kv_cache_.truncate(pos);
+                }
+            } else {
+                vg_state = 3;
+            }
+        }
+        if (!ran_verify_graph) {
+            if (can_graph_verify && vg_state == 0) {
+                if (!(st = pre_upload_df_ids(verify_tokens))) return st;
+                pre_uploaded_decode_ = true;
+                st = run_verify_logits(verify_tokens, pos);
+                pre_uploaded_decode_ = false;
+                if (!st) return st;
+                vg_state = 1;
+            } else {
+                if (!(st = run_verify_logits(verify_tokens, pos))) return st;
+            }
+        }
         uint32_t accepted = 0u;
         int32_t next_anchor = 0;
 
         if (greedy) {
             Stream& ls = ldev.default_stream();
-            auto pred_or = ldev.op_argmax_rows(ls, *lsc.logits, B, cfg_.vocab_size);
             std::vector<int32_t> pred;
-            if (pred_or) {
-                pred = std::move(*pred_or);
+            if (ran_verify_graph && vg_has_batched_argmax) {
+                pred.resize(B, 0);
+                if (!ldev.read_argmax_results(ls, pred.data(), B).is_ok()) {
+                    pred.clear();
+                }
+            }
+            if (pred.empty()) {
+                auto pred_or = ldev.op_argmax_rows(ls, *lsc.logits, B, cfg_.vocab_size);
+                if (pred_or) pred = std::move(*pred_or);
+            }
+            if (!pred.empty()) {
             } else {
                 const std::size_t total_logits = static_cast<std::size_t>(B) * cfg_.vocab_size;
                 std::vector<float> flat(total_logits);

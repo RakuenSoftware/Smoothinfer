@@ -175,7 +175,14 @@ void vec_dot_f16_f32_x4(const float* a,
                         const void* row2, const void* row3,
                         uint32_t k, float out[4]) noexcept;
 
-// Multi-token 2x4 & 2x5 SIMD micro-kernels for BF16 & F16 (reads weights ONCE across 2..5 tokens; zero AVX2 spills!).
+// Unified multi-token 2xM (m_cnt = 1..6) SIMD micro-kernels for BF16 & F16
+// (reads weights ONCE across up to 6 tokens — single-pass M=6 for Gemma 4 draft_k=5 verify, zero AVX2 spills!).
+void vec_dot_bf16_f32_2xM(const float* const* a_rows, uint32_t m_cnt,
+                          const void* row0, const void* row1,
+                          uint32_t k, float* out0, float* out1) noexcept;
+void vec_dot_f16_f32_2xM(const float* const* a_rows, uint32_t m_cnt,
+                         const void* row0, const void* row1,
+                         uint32_t k, float* out0, float* out1) noexcept;
 void vec_dot_bf16_f32_2x4(const float* a0, const float* a1,
                           const float* a2, const float* a3,
                           const void* row0, const void* row1,
@@ -204,6 +211,10 @@ void vec_dot_mxfp4_q8_1_x4(const BlockQ8_1* a_q8,
                            const void* row0, const void* row1,
                            const void* row2, const void* row3,
                            uint32_t k, float out[4]) noexcept;
+void vec_dot_mxfp4_q8_1_4x4(const BlockQ8_1* const a_rows[4], uint32_t m_cnt,
+                            const void* row0, const void* row1,
+                            const void* row2, const void* row3,
+                            uint32_t k, float out[4][4]) noexcept;
 
 // Sparse 4-row SIMD micro-kernel: iterates only over non-zero active_blks[0..n_active-1] (zero branches!).
 // Packs one MXFP4 expert matrix [N, K] (K % 32 == 0) from interleaved 17B BlockMXFP4 into
