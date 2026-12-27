@@ -244,14 +244,15 @@ StatusOr<PlacementPlan> PlacementPlanner::plan(const ModelConfig& cfg,
                 lm_head_bytes = std::min(lm_head_bytes, static_cast<double>(cfg.vocab_size) * h * 1.0625);
             }
             const double est_dense_bytes = layer_bytes_total + lm_head_bytes;
-            const double fit_headroom = (gpu_avail >= (12ULL * 1024ULL * 1024ULL * 1024ULL))
-                                            ? (768.0 * 1024.0 * 1024.0)
-                                            : (static_cast<double>(gpu_avail) * 0.15);
+            const double extra_res = static_cast<double>(opts.extra_vram_reserve_bytes);
+            const double fit_headroom = ((gpu_avail >= (12ULL * 1024ULL * 1024ULL * 1024ULL))
+                                             ? (768.0 * 1024.0 * 1024.0)
+                                             : (static_cast<double>(gpu_avail) * 0.15)) + extra_res;
             if (is_gpu && cpu && !cfg.is_moe() && gpu_avail > 0u &&
                 est_dense_bytes + fit_headroom > static_cast<double>(gpu_avail)) {
                 // Only when a dense model genuinely overflows VRAM (Regime 2 spill), account for per-layer KV cache
                 // (2048 ctx F16; sliding layers bounded by sliding_window on estimate, full 2048 on HIP) plus staging
-                // & prefill scratch headroom (1280 MiB CUDA / 1792 MiB HIP) so load never OOMs.
+                // & prefill scratch headroom (1280 MiB CUDA / 1792 MiB HIP) + assistant reserve so load never OOMs.
                 double kv_bytes_total = 0.0;
                 for (uint32_t l = 0u; l < cfg.num_layers; ++l) {
                     if (!cfg.layer_has_kv(l)) continue;
@@ -261,9 +262,9 @@ StatusOr<PlacementPlan> PlacementPlanner::plan(const ModelConfig& cfg,
                     const double kv_mult = (cfg.attn_k_eq_v && cfg.is_full_attn_layer(l)) ? 1.0 : 2.0;
                     kv_bytes_total += kv_mult * lkvd * kv_toks * 2.0;
                 }
-                const double spill_headroom = (gpu_avail >= (12ULL * 1024ULL * 1024ULL * 1024ULL))
-                                                  ? ((is_hip ? 1792.0 : 1280.0) * 1024.0 * 1024.0)
-                                                  : fit_headroom;
+                const double spill_headroom = ((gpu_avail >= (12ULL * 1024ULL * 1024ULL * 1024ULL))
+                                                   ? ((is_hip ? 1792.0 : 1280.0) * 1024.0 * 1024.0)
+                                                   : (static_cast<double>(gpu_avail) * 0.15)) + extra_res;
                 // Keep lm_head on discrete GPU (850+ GB/s vs ~55 GB/s CPU) when it fits with >= 1 layer,
                 // sizing GPU layers from remaining VRAM (weights + per-layer KV) so zero GPU VRAM is stranded!
                 const double per_layer_total = layer_bytes_total + kv_bytes_total;

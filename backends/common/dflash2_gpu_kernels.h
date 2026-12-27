@@ -860,16 +860,18 @@ __global__ void k_row_topk_stage1(const float* __restrict__ logits,
 
     const std::size_t out_off = (static_cast<std::size_t>(row) * blocks_per_row + blk) * k;
 
-    for (uint32_t r = 0u; r < k; ++r) {
-        float bv = -3.402823466e+38f;
-        int32_t bi = -1;
+    float my_bv = -3.402823466e+38f;
+    int32_t my_bi = -1;
 #pragma unroll
-        for (uint32_t j = 0u; j < 8u; ++j) {
-            if (li[j] >= 0 && (lv[j] > bv || (lv[j] == bv && (bi < 0 || li[j] < bi)))) {
-                bv = lv[j];
-                bi = li[j];
-            }
+    for (uint32_t j = 0u; j < 8u; ++j) {
+        if (li[j] >= 0 && (lv[j] > my_bv || (lv[j] == my_bv && (my_bi < 0 || li[j] < my_bi)))) {
+            my_bv = lv[j];
+            my_bi = li[j];
         }
+    }
+    for (uint32_t r = 0u; r < k; ++r) {
+        float bv = my_bv;
+        int32_t bi = my_bi;
         dflash_warp_argmax(bv, bi);
         if (lane == 0u) {
             s_wv[warp] = bv;
@@ -888,12 +890,17 @@ __global__ void k_row_topk_stage1(const float* __restrict__ logits,
         }
         __syncthreads();
         const int32_t win = s_win_id;
-        if (win >= 0) {
+        if (win >= 0 && my_bi == win) {
+            my_bv = -3.402823466e+38f;
+            my_bi = -1;
 #pragma unroll
             for (uint32_t j = 0u; j < 8u; ++j) {
                 if (li[j] == win) {
                     lv[j] = -3.402823466e+38f;
                     li[j] = -1;
+                } else if (li[j] >= 0 && (lv[j] > my_bv || (lv[j] == my_bv && (my_bi < 0 || li[j] < my_bi)))) {
+                    my_bv = lv[j];
+                    my_bi = li[j];
                 }
             }
         }
@@ -1209,6 +1216,149 @@ k_gemm_nf2g32_tc_m16(const float* __restrict__ A,
 #endif
 }
 
+
+// 7b2. Multi-token BM=64, BN=64, BK=128 Tensor Core (mma.m16n8k16) W2A16 GEMM for DFlash2 Context Prefill (M > 16).
+//      Grid = ((N + 63)/64, (M + 63)/64), Block = 256 (8 warps x 8 output rows = 64 rows/block).
+//      Reuses each decoded NF2_G32 weight tile across 4 M=16 tiles (4x less GDDR7 weight bandwidth & 0 serial loop!).
+__global__ void __launch_bounds__(256, 2)
+k_gemm_nf2g32_tc_m64(const float* __restrict__ A,
+                     const uint2* __restrict__ Qs,
+                     const half* __restrict__ Sc,
+                     float* __restrict__ C,
+                     uint32_t M,
+                     uint32_t N,
+                     uint32_t K,
+                     float alpha) {
+#if !defined(__HIP_PLATFORM_AMD__) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    const uint32_t tid   = threadIdx.x;
+    const uint32_t warp  = tid >> 5u;    // 0..7 -> 64 output rows per block
+    const uint32_t lane  = tid & 31u;
+    const uint32_t grp   = lane >> 2u;   // 0..7
+    const uint32_t t_in  = lane & 3u;    // 0..3
+    const uint32_t sh    = t_in << 2u;   // 0, 4, 8, 12
+
+    const uint32_t tile  = blockIdx.x * 8u + warp;
+    const uint32_t n0    = tile * 8u;
+    const uint32_t m0    = blockIdx.y * 64u;
+    const uint32_t m_rem = (m0 < M) ? min(64u, M - m0) : 0u;
+    if (m_rem == 0u) return;
+
+    const uint32_t n_tiles_tot = (N + 7u) >> 3u;
+    const bool t_ok      = (tile < n_tiles_tot);
+    const uint32_t ng32  = K >> 5u;
+    const std::size_t tb = static_cast<std::size_t>(t_ok ? tile : 0u) * ng32;
+
+    __shared__ __align__(16) half s_A[2][64][136];
+
+    float d[4][4];
+#pragma unroll
+    for (uint32_t mt = 0u; mt < 4u; ++mt) {
+        d[mt][0] = 0.0f; d[mt][1] = 0.0f; d[mt][2] = 0.0f; d[mt][3] = 0.0f;
+    }
+
+    const uint32_t m_ld_base = tid >> 4u;   // 0..15
+    const uint32_t c_ld      = (tid & 15u) * 8u; // 0, 8, ..., 120
+    const uint32_t a_ld_row  = lane & 15u;
+    const uint32_t a_ld_col  = (lane >> 4u) << 3u;
+
+    auto load_a_tile = [&](uint32_t buf, uint32_t k_t) {
+        const uint32_t k_rem = K - k_t;
+        const uint32_t avail = (c_ld < k_rem) ? min(8u, k_rem - c_ld) : 0u;
+#pragma unroll
+        for (uint32_t r = 0u; r < 4u; ++r) {
+            const uint32_t mr = m_ld_base + r * 16u;
+            __half2* dst_h2 = reinterpret_cast<__half2*>(&s_A[buf][mr][c_ld]);
+            if (mr < m_rem && avail == 8u) {
+                const float* ap = A + static_cast<std::size_t>(m0 + mr) * K + k_t + c_ld;
+                const float4 v0 = *reinterpret_cast<const float4*>(ap);
+                const float4 v1 = *reinterpret_cast<const float4*>(ap + 4u);
+                dst_h2[0] = __floats2half2_rn(v0.x, v0.y);
+                dst_h2[1] = __floats2half2_rn(v0.z, v0.w);
+                dst_h2[2] = __floats2half2_rn(v1.x, v1.y);
+                dst_h2[3] = __floats2half2_rn(v1.z, v1.w);
+            } else if (mr < m_rem && avail > 0u) {
+                const float* ap = A + static_cast<std::size_t>(m0 + mr) * K + k_t + c_ld;
+                for (uint32_t i = 0u; i < 8u; ++i) {
+                    s_A[buf][mr][c_ld + i] = (i < avail) ? __float2half(ap[i]) : __float2half(0.0f);
+                }
+            } else {
+                const __half2 z2 = __floats2half2_rn(0.0f, 0.0f);
+                dst_h2[0] = z2; dst_h2[1] = z2; dst_h2[2] = z2; dst_h2[3] = z2;
+            }
+        }
+    };
+
+    load_a_tile(0u, 0u);
+    __syncthreads();
+    uint32_t buf = 0u;
+
+    for (uint32_t k_tile = 0u; k_tile < K; k_tile += 128u) {
+        const uint32_t k_rem = K - k_tile;
+        const uint32_t ng_tile = (k_rem >= 128u) ? 4u : (k_rem >> 5u);
+        const uint32_t g0 = k_tile >> 5u;
+
+        uint2 qw[4];
+        half  sc[4];
+#pragma unroll
+        for (uint32_t gt = 0u; gt < 4u; ++gt) {
+            if (t_ok && gt < ng_tile) {
+                const std::size_t idx = (tb + g0 + gt) * 8u + grp;
+                qw[gt] = __ldg(Qs + idx);
+                sc[gt] = __ldg(Sc + idx);
+            } else {
+                qw[gt] = make_uint2(0u, 0u);
+                sc[gt] = __float2half(0.0f);
+            }
+        }
+
+        if (k_tile + 128u < K) load_a_tile(buf ^ 1u, k_tile + 128u);
+
+#pragma unroll
+        for (uint32_t gt = 0u; gt < 4u; ++gt) {
+            if (gt >= ng_tile) break;
+            const __half2 sc_h2 = __half2half2(sc[gt]);
+            {
+                const uint32_t b0 = nf2_decode_pair_h2(qw[gt].x >> sh, sc_h2);
+                const uint32_t b1 = nf2_decode_pair_h2(qw[gt].x >> (sh + 16u), sc_h2);
+#pragma unroll
+                for (uint32_t mt = 0u; mt < 4u; ++mt) {
+                    uint32_t a0, a1, a2, a3;
+                    df_ldmatrix_x4(a0, a1, a2, a3, &s_A[buf][mt * 16u + a_ld_row][gt * 32u + a_ld_col]);
+                    df_mma_m16n8k16(d[mt][0], d[mt][1], d[mt][2], d[mt][3], a0, a1, a2, a3, b0, b1);
+                }
+            }
+            {
+                const uint32_t b0 = nf2_decode_pair_h2(qw[gt].y >> sh, sc_h2);
+                const uint32_t b1 = nf2_decode_pair_h2(qw[gt].y >> (sh + 16u), sc_h2);
+#pragma unroll
+                for (uint32_t mt = 0u; mt < 4u; ++mt) {
+                    uint32_t a0, a1, a2, a3;
+                    df_ldmatrix_x4(a0, a1, a2, a3, &s_A[buf][mt * 16u + a_ld_row][gt * 32u + 16u + a_ld_col]);
+                    df_mma_m16n8k16(d[mt][0], d[mt][1], d[mt][2], d[mt][3], a0, a1, a2, a3, b0, b1);
+                }
+            }
+        }
+        buf ^= 1u;
+        __syncthreads();
+    }
+
+    const uint32_t c0 = n0 + t_in * 2u;
+    const uint32_t c1 = c0 + 1u;
+#pragma unroll
+    for (uint32_t mt = 0u; mt < 4u; ++mt) {
+        const uint32_t r0 = mt * 16u + grp;
+        const uint32_t r1 = r0 + 8u;
+        if (r0 < m_rem) {
+            if (c0 < N) C[static_cast<std::size_t>(m0 + r0) * N + c0] = d[mt][0] * alpha;
+            if (c1 < N) C[static_cast<std::size_t>(m0 + r0) * N + c1] = d[mt][1] * alpha;
+        }
+        if (r1 < m_rem) {
+            if (c0 < N) C[static_cast<std::size_t>(m0 + r1) * N + c0] = d[mt][2] * alpha;
+            if (c1 < N) C[static_cast<std::size_t>(m0 + r1) * N + c1] = d[mt][3] * alpha;
+        }
+    }
+#endif
+}
 
 // 7c. Fused Gate+Up+SiLU Tensor Core (mma.m16n8k16) W2A16 GEMM for DFlash2 NF2_G32 MLP!
 //     Loads s_A[16][136] ONCE per 32 output rows, computes both gate and up in registers,

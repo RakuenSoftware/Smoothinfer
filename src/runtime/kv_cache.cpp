@@ -19,18 +19,22 @@ Status PagedKVCache::init(const ModelConfig& cfg, const PlacementPlan& plan, uin
     current_len_ = 0;
     block_table_.clear();
     layers_.clear();
-    kv_source_.resize(cfg.num_layers);
-    for (uint32_t l = 0; l < cfg.num_layers; ++l) kv_source_[l] = cfg.layer_kv_src(l);
+    const uint32_t n_kv_slots = (cfg.is_inkling2() && cfg.has_loop()) ? cfg.num_layer_apps() : cfg.num_layers;
+    kv_source_.resize(n_kv_slots);
+    for (uint32_t l = 0; l < n_kv_slots; ++l) {
+        kv_source_[l] = (cfg.is_inkling2() && cfg.has_loop()) ? l : cfg.layer_kv_src(l);
+    }
 
-    layers_.resize(cfg.num_layers);
-    for (uint32_t l = 0; l < cfg.num_layers; ++l) {
+    layers_.resize(n_kv_slots);
+    for (uint32_t l = 0; l < n_kv_slots; ++l) {
+        const uint32_t phys = (cfg.is_inkling2() && cfg.has_loop()) ? cfg.app_to_phys_layer(l) : l;
         // Hybrid GDN / SSM layers and shared-KV layers (Gemma 4 E2B/E4B) do not own token KV pools.
-        if (cfg.is_gdn_layer(l) || cfg.layer_num_kv_heads(l) == 0u || kv_source_[l] != l) continue;
-        const uint32_t layer_hd = cfg.layer_hd(l);
+        if (cfg.is_gdn_layer(phys) || cfg.layer_num_kv_heads(phys) == 0u || kv_source_[l] != l) continue;
+        const uint32_t layer_hd = cfg.layer_hd(phys);
         layers_[l].head_dim = layer_hd;
         const std::size_t head_stride = kv_head_stride_bytes(kv_dtype_, layer_hd);
-        const uint32_t layer_kvh = cfg.layer_num_kv_heads(l);
-        const auto& lp = plan.layers[l];
+        const uint32_t layer_kvh = cfg.layer_num_kv_heads(phys);
+        const auto& lp = plan.layers[phys];
         if (!lp.tp_shards.empty()) {
             layers_[l].shards.reserve(lp.tp_shards.size());
             for (const auto& sh : lp.tp_shards) {

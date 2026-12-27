@@ -288,21 +288,6 @@ std::string node_path(const RawOnnxNode& n) {
     return s;
 }
 
-float onnx_fp8_fnuz_to_f32(uint8_t v, bool is_e5m2) noexcept {
-    if (v == 0x80u || v == 0x00u) return 0.0f;
-    const bool neg = (v & 0x80u) != 0u;
-    const uint32_t ebits = is_e5m2 ? 5u : 4u;
-    const uint32_t mbits = 7u - ebits;
-    const int bias = is_e5m2 ? 16 : 8;
-    const uint32_t e = (v >> mbits) & ((1u << ebits) - 1u);
-    const uint32_t m = v & ((1u << mbits) - 1u);
-    const float mag = (e == 0u)
-        ? std::ldexp(static_cast<float>(m), 1 - bias - static_cast<int>(mbits))
-        : std::ldexp(1.0f + static_cast<float>(m) / static_cast<float>(1u << mbits),
-                     static_cast<int>(e) - bias);
-    return neg ? -mag : mag;
-}
-
 // ONNX TensorProto.DataType values:
 //   1=FLOAT, 2=UINT8, 3=INT8, 4=UINT16, 5=INT16, 6=INT32, 7=INT64, 9=BOOL, 10=FLOAT16, 11=DOUBLE,
 //   12=UINT32, 13=UINT64, 16=BFLOAT16, 17=FLOAT8E4M3FN, 18=FLOAT8E4M3FNUZ, 19=FLOAT8E5M2,
@@ -359,9 +344,9 @@ float read_onnx_scalar_f32(const ResolvedOnnxInit& ri, std::size_t idx) noexcept
         case 13: { uint64_t v = 0; std::memcpy(&v, p + idx * 8u, 8u); return static_cast<float>(v); }
         case 16: { uint16_t h = 0; std::memcpy(&h, p + idx * 2u, 2u); return bf16_to_f32(h); }
         case 17: return fp8_e4m3_to_f32(p[idx]);
-        case 18: return onnx_fp8_fnuz_to_f32(p[idx], false);
+        case 18: return fp8_e4m3fnuz_to_f32(p[idx]);
         case 19: return fp8_e5m2_to_f32(p[idx]);
-        case 20: return onnx_fp8_fnuz_to_f32(p[idx], true);
+        case 20: return fp8_e5m2fnuz_to_f32(p[idx]);
         case 21: {
             const uint8_t nib = static_cast<uint8_t>((p[idx >> 1] >> ((idx & 1u) * 4u)) & 0x0Fu);
             return static_cast<float>(nib);
@@ -828,9 +813,15 @@ StatusOr<std::unique_ptr<ModelArchive>> load_onnx(const std::string& path) {
             const uint32_t V = static_cast<uint32_t>(st.dims[0]);
             const uint32_t n_blocks = static_cast<uint32_t>(st.dims[1]);
             if (V == 0 || n_blocks == 0 || static_cast<uint32_t>(dt.dims[0]) != V) continue;
-            const uint32_t K = n_blocks * block_size;
-            const uint32_t row_bytes = (K * bits) / 8u;
-            if (dt.nbytes < static_cast<uint64_t>(V) * row_bytes) continue;
+            const bool is_onnx_4b_type = (dt.data_type == 21 || dt.data_type == 22);
+            const uint32_t K = (is_onnx_4b_type && dt.dims.size() == 2 && dt.dims[1] > 0)
+                ? static_cast<uint32_t>(dt.dims[1])
+                : (n_blocks * block_size);
+            if (K == 0 || K > n_blocks * block_size) continue;
+            const uint64_t total_elems = static_cast<uint64_t>(V) * K;
+            const uint64_t need_bytes = (bits == 4u) ? ((total_elems + 1u) / 2u) : total_elems;
+            const uint32_t row_bytes = (bits == 4u) ? ((K + 1u) / 2u) : K;
+            if (dt.nbytes < need_bytes) continue;
 
             const bool signed_q = (dt.data_type == 3 || dt.data_type == 22);
             const float default_zp = signed_q ? 0.0f : ((bits == 4u) ? 8.0f : 128.0f);
@@ -839,7 +830,6 @@ StatusOr<std::unique_ptr<ModelArchive>> load_onnx(const std::string& path) {
             std::vector<uint8_t> f16_buf(static_cast<std::size_t>(V) * K * sizeof(uint16_t));
             auto* dst16 = reinterpret_cast<uint16_t*>(f16_buf.data());
             for (uint32_t r = 0; r < V; ++r) {
-                const uint8_t* rptr = dt.ptr + static_cast<std::size_t>(r) * row_bytes;
                 for (uint32_t b = 0; b < n_blocks; ++b) {
                     const float sc = read_onnx_scalar_f32(st, static_cast<std::size_t>(r) * n_blocks + b);
                     float zp = default_zp;
@@ -861,20 +851,23 @@ StatusOr<std::unique_ptr<ModelArchive>> load_onnx(const std::string& path) {
                             zp = read_onnx_scalar_f32(*zt, static_cast<std::size_t>(r) * n_blocks + b);
                         }
                     }
-                    for (uint32_t j = 0; j < block_size; ++j) {
-                        const uint32_t col = b * block_size + j;
+                    const uint32_t col_start = b * block_size;
+                    const uint32_t j_lim = (col_start < K) ? std::min<uint32_t>(block_size, K - col_start) : 0u;
+                    for (uint32_t j = 0; j < j_lim; ++j) {
+                        const uint32_t col = col_start + j;
                         float qv = 0.0f;
                         if (bits == 4u) {
-                            const uint8_t pk = rptr[col >> 1];
-                            const uint8_t nib = ((col & 1u) == 0u) ? (pk & 0x0Fu) : (pk >> 4);
-                            if (signed_q) {
-                                qv = static_cast<float>((nib & 0x08u) ? static_cast<int8_t>(nib | 0xF0u) : static_cast<int8_t>(nib));
+                            if (is_onnx_4b_type) {
+                                qv = read_onnx_scalar_f32(dt, static_cast<std::size_t>(r) * K + col);
                             } else {
-                                qv = static_cast<float>(nib);
+                                const uint8_t pk = dt.ptr[static_cast<std::size_t>(r) * row_bytes + (col >> 1)];
+                                const uint8_t nib = ((col & 1u) == 0u) ? (pk & 0x0Fu) : (pk >> 4);
+                                qv = signed_q ? static_cast<float>((nib & 0x08u) ? static_cast<int8_t>(nib | 0xF0u) : static_cast<int8_t>(nib))
+                                              : static_cast<float>(nib);
                             }
                         } else {
-                            qv = signed_q ? static_cast<float>(reinterpret_cast<const int8_t*>(rptr)[col])
-                                          : static_cast<float>(rptr[col]);
+                            qv = signed_q ? static_cast<float>(reinterpret_cast<const int8_t*>(dt.ptr)[static_cast<std::size_t>(r) * row_bytes + col])
+                                          : static_cast<float>(dt.ptr[static_cast<std::size_t>(r) * row_bytes + col]);
                         }
                         dst16[static_cast<std::size_t>(r) * K + col] = f32_to_f16((qv - zp) * sc);
                     }

@@ -15,6 +15,8 @@ uint16_t f32_to_bf16(float f) noexcept;
 float fp8_e4m3_to_f32(uint8_t v) noexcept;
 uint8_t f32_to_fp8_e4m3(float f) noexcept;
 float fp8_e5m2_to_f32(uint8_t v) noexcept;
+float fp8_e4m3fnuz_to_f32(uint8_t v) noexcept;
+float fp8_e5m2fnuz_to_f32(uint8_t v) noexcept;
 float fp4_e2m1_to_f32(uint8_t nibble) noexcept;
 float ue8m0_to_f32(uint8_t e) noexcept;
 
@@ -172,6 +174,24 @@ void vec_dot_f16_f32_x4(const float* a,
                         const void* row0, const void* row1,
                         const void* row2, const void* row3,
                         uint32_t k, float out[4]) noexcept;
+
+// Multi-token 2x4 & 2x5 SIMD micro-kernels for BF16 & F16 (reads weights ONCE across 2..5 tokens; zero AVX2 spills!).
+void vec_dot_bf16_f32_2x4(const float* a0, const float* a1,
+                          const float* a2, const float* a3,
+                          const void* row0, const void* row1,
+                          uint32_t k, float out0[4], float out1[4]) noexcept;
+void vec_dot_f16_f32_2x4(const float* a0, const float* a1,
+                         const float* a2, const float* a3,
+                         const void* row0, const void* row1,
+                         uint32_t k, float out0[4], float out1[4]) noexcept;
+void vec_dot_bf16_f32_2x5(const float* a0, const float* a1,
+                          const float* a2, const float* a3, const float* a4,
+                          const void* row0, const void* row1,
+                          uint32_t k, float out0[5], float out1[5]) noexcept;
+void vec_dot_f16_f32_2x5(const float* a0, const float* a1,
+                         const float* a2, const float* a3, const float* a4,
+                         const void* row0, const void* row1,
+                         uint32_t k, float out0[5], float out1[5]) noexcept;
 
 // 4-row SIMD micro-kernel: Q8_1 x Q4_0 AVX-VNNI (fast blk.40 MTP CPU MoE on 14700K!).
 void vec_dot_q4_0_q8_1_x4(const BlockQ8_1* a_q8,

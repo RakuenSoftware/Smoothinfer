@@ -526,6 +526,9 @@ int main(int argc, char** argv) {
         popts.npu_prefill_thresh = npu_prefill_thresh;
         popts.enable_apu_hybrid = enable_apu_hybrid;
         popts.apu_cpu_prefill_frac = apu_cpu_frac;
+        if (!draft_model_path.empty() && si::Gemma4AssistantDrafter::is_gemma4_assistant_checkpoint(draft_model_path)) {
+            popts.extra_vram_reserve_bytes = 896ull * 1024ull * 1024ull;
+        }
         return true;
     };
 
@@ -599,6 +602,12 @@ int main(int argc, char** argv) {
                 si::Status dst = (*m_or)->load_dflash2_model(draft_model_path);
                 if (!dst) {
                     std::cerr << "DFlash2 drafter load failed: " << dst.to_string() << "\n";
+                    return 1;
+                }
+            } else if (!draft_model_path.empty() && si::Gemma4AssistantDrafter::is_gemma4_assistant_checkpoint(draft_model_path)) {
+                si::Status dst = (*m_or)->load_gemma4_assistant_model(draft_model_path, draft_k, registry.find_device("cpu:0"));
+                if (!dst) {
+                    std::cerr << "Gemma4 assistant drafter load failed: " << dst.to_string() << "\n";
                     return 1;
                 }
             } else {
@@ -900,6 +909,13 @@ int main(int argc, char** argv) {
             return 1;
         }
         draft_model_path.clear();
+    } else if (!draft_model_path.empty() && si::Gemma4AssistantDrafter::is_gemma4_assistant_checkpoint(draft_model_path)) {
+        si::Status dst = model.load_gemma4_assistant_model(draft_model_path, draft_k, registry.find_device("cpu:0"));
+        if (!dst) {
+            std::cerr << "Gemma4 assistant drafter load failed: " << dst.to_string() << "\n";
+            return 1;
+        }
+        draft_model_path.clear();
     }
 
     std::cout << plan_or->summary() << "\n" << prompt << std::flush;
@@ -978,6 +994,15 @@ int main(int argc, char** argv) {
                       << "ms ver=" << ds.verify_ms << "ms";
         }
         std::cerr << "]";
+    }
+    if (model.has_gemma4_assistant() && model.gemma4_assistant_stats().steps > 0) {
+        const auto& gs = model.gemma4_assistant_stats();
+        std::cerr << ", g4_asst[steps=" << gs.steps
+                  << " acc=" << gs.accepted << "/" << gs.proposed
+                  << " (" << std::setprecision(1) << (gs.acceptance_rate() * 100.0) << "%)"
+                  << " tok/step=" << std::setprecision(2) << gs.avg_tokens_per_step()
+                  << " draft=" << std::setprecision(1) << gs.draft_ms
+                  << "ms ver=" << gs.verify_ms << "ms]";
     }
     if (model.mtp_stats().verify_steps > 0) {
         const auto& ms = model.mtp_stats();

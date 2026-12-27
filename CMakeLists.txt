@@ -93,9 +93,11 @@ add_library(smoothinfer_core STATIC
   src/runtime/speculative.cpp
   src/arch/transformer.cpp
   src/arch/transformer_tp2.cpp
+  src/arch/transformer_inkling2.cpp
   src/arch/transformer_mtp.cpp
   src/arch/mtp_qwen4.cpp
   src/arch/dflash2.cpp
+  src/arch/gemma4_assistant.cpp
   src/server/http.cpp
   src/server/api.cpp
   backends/cpu/cpu_backend.cpp

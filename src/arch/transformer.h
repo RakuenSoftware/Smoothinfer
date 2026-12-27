@@ -24,6 +24,7 @@
 #include "runtime/kv_cache.h"
 #include "runtime/lora.h"
 #include "arch/dflash2.h"
+#include "arch/gemma4_assistant.h"
 #include "runtime/qwen4_ple.h"
 #include "runtime/sampler.h"
 #include "smoothinfer/hal.h"
@@ -211,6 +212,14 @@ public:
     bool has_dflash2() const noexcept { return dflash2_ != nullptr; }
     const DFlash2Stats& dflash2_stats() const noexcept { return dflash2_ ? dflash2_->stats() : empty_dflash2_stats_; }
     void reset_dflash2_stats() noexcept { if (dflash2_) dflash2_->reset_stats(); }
+    // Gemma 4 Unified Assistant shared-KV serial MTP drafter.
+    Status load_gemma4_assistant_model(const std::string& path, uint32_t draft_k = 4u, Device* cpu_fallback = nullptr);
+    bool has_gemma4_assistant() const noexcept { return g4_asst_ != nullptr; }
+    const Gemma4AssistantStats& gemma4_assistant_stats() const noexcept {
+        return g4_asst_ ? g4_asst_->stats() : empty_g4_asst_stats_;
+    }
+    void reset_gemma4_assistant_stats() noexcept { if (g4_asst_) g4_asst_->reset_stats(); }
+    void set_gemma4_assistant_draft_k(uint32_t k) noexcept { g4_asst_k_ = std::max<uint32_t>(1u, std::min<uint32_t>(8u, k)); }
     void set_mtp_draft_k(uint32_t k) noexcept { mtp_draft_k_ = k; }
     uint32_t mtp_draft_k() const noexcept { return mtp_draft_k_; }
     bool has_gpu_expert_cache() const noexcept { return gpu_exp_cache_.active() || !gpu_exp_caches_.empty(); }
@@ -916,6 +925,50 @@ private:
         const SamplerConfig& sampler_cfg,
         const std::function<void(int32_t)>& on_token);
 
+    struct Inkling2ControllerWeights {
+        uint32_t rank = 0u;
+        WeightBuf down, gain, forget;
+    };
+    struct Inkling2LayerWeights {
+        Device* dev = nullptr;
+        Device* ffn_dev = nullptr;
+        bool is_full = false;
+        uint32_t head_dim = 128u;
+        uint32_t extent = 1024u;
+        uint32_t window = 0u;
+        WeightBuf attn_res_q, mlp_res_q, msg_q;
+        Inkling2ControllerWeights ctrl_attn, ctrl_k, ctrl_v, ctrl_mlp;
+        WeightBuf q_input_norm, k_input_norm, v_input_norm, attn_norm, mlp_norm;
+        WeightBuf wq, wk, wv, wr, w_sink, w_gate, wo;
+        WeightBuf q_l2_scale, r_l2_scale, rel_proj_t;
+        WeightBuf k_sconv_taps, v_sconv_taps, attn_sconv_taps, mlp_sconv_taps;
+        WeightBuf k_sconv_dyn_w, v_sconv_dyn_w;
+        WeightBuf moe_router;
+        std::vector<float> moe_router_bias;
+        std::vector<WeightBuf> gate_exps, up_exps, down_exps;
+    };
+    struct Inkling2AppState {
+        Device* dev = nullptr;
+        std::size_t kv_elems = 0u;
+        std::size_t h_elems = 0u;
+        BufferPtr k_sconv_state, v_sconv_state, attn_sconv_state, mlp_sconv_state;
+    };
+    struct Inkling2ModelData {
+        bool active = false;
+        WeightBuf embed_norm;
+        WeightBuf output_res_q;
+        std::vector<Inkling2LayerWeights> layers;
+        std::vector<Inkling2AppState> app_states;
+    };
+    Inkling2ModelData inkling2_{};
+    uint32_t effective_vocab_size() const noexcept {
+        return (cfg_.unpadded_vocab_size > 0u && cfg_.unpadded_vocab_size < cfg_.vocab_size)
+                   ? cfg_.unpadded_vocab_size : cfg_.vocab_size;
+    }
+    Status load_inkling2_model(const ModelArchive& archive);
+    StatusOr<std::pair<Device*, BufferPtr>> forward_inkling2_trunk(
+        Device* cur_dev, BufferPtr h_buf, uint32_t seq_q, uint32_t pos_offset);
+
     Qwen4MtpHead qwen4_mtp_{};
     uint32_t mtp_draft_k_ = 3u;
     bool mtp_saving_gdn_inputs_ = false;
@@ -1032,6 +1085,8 @@ private:
     BufferPtr dense_ffn_gate_;
     BufferPtr dense_ffn_up_;
     BufferPtr dense_ffn_act_;
+    BufferPtr dense_attn_k_;
+    BufferPtr dense_attn_v_;
     std::unordered_set<const void*> pinned_dense_ptrs_;
     std::unordered_map<const void*, float> dense_nvfp4_uniform_d_;
     bool pin_dense_host_once(Device& gdev, void* ptr, std::size_t bytes);
@@ -1039,6 +1094,15 @@ private:
     void release_dense_stream_scratch() noexcept;
     Status lookup_raw_embedding_host(int32_t tok, float* dst);
     StatusOr<std::vector<int32_t>> generate_dflash2(
+        std::span<const int32_t> prompt_tokens,
+        uint32_t max_new_tokens,
+        const SamplerConfig& sampler_cfg,
+        const std::function<void(int32_t)>& on_token);
+    // Gemma 4 Unified Assistant drafter state
+    std::unique_ptr<Gemma4AssistantDrafter> g4_asst_;
+    Gemma4AssistantStats empty_g4_asst_stats_{};
+    uint32_t g4_asst_k_ = 4u;
+    StatusOr<std::vector<int32_t>> generate_gemma4_assistant(
         std::span<const int32_t> prompt_tokens,
         uint32_t max_new_tokens,
         const SamplerConfig& sampler_cfg,

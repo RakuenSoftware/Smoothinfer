@@ -92,6 +92,19 @@ ChatRenderResult render_preset(const std::string& arch,
         return res;
     }
 
+    if (arch == "inkling2") {
+        for (const auto& m : messages) {
+            const std::string role = (m.role == "assistant") ? "model" : m.role;
+            ss << "<|message_" << role << "|><|content_text|>" << m.content << "<|end_message|>";
+        }
+        if (add_generation_prompt) {
+            ss << "<|message_model|>";
+        }
+        res.prompt = ss.str();
+        res.stop_sequences = {"<|content_model_end_sampling|>"};
+        return res;
+    }
+
     if (arch == "museglimmer") {
         ss << "<|begin_of_text|>";
         for (const auto& m : messages) {
