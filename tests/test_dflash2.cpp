@@ -743,6 +743,29 @@ void test_planner_gemma4_31b_exact_sizing() {
         CHECK(pe4->cross_device_cuts == 0u);
         CHECK(pe4->layers.size() == 42u && pe4->layers.back().attn_device == &cuda);
     }
+
+    // HIP 24 GiB dense spill (Gemma 4 31B Q8_0: 29 GiB layers + 1.4 GiB lm_head + F16 KV cache)
+    // must reserve per-layer KV + HIP staging headroom so layer uploads never OOM (<= 41 GPU layers).
+    si::DeviceInfo hip_info = cuda_info;
+    hip_info.id = "hip:0";
+    hip_info.backend_name = "hip";
+    hip_info.mem_total_bytes = 24ULL << 30;
+    hip_info.mem_avail_bytes = static_cast<uint64_t>(23.5 * 1024.0 * 1024.0 * 1024.0);
+    MockPlanDevice hip(hip_info);
+    si::ModelConfig cfg_q8 = cfg;
+    cfg_q8.weight_bytes_per_param = 1.0625f;
+    cfg_q8.total_layer_bytes = static_cast<uint64_t>(29.0 * 1024.0 * 1024.0 * 1024.0);
+    cfg_q8.lm_head_bytes = static_cast<uint64_t>(1.4 * 1024.0 * 1024.0 * 1024.0);
+    auto p31_hip = si::PlacementPlanner::plan(cfg_q8, {&hip, &cpu});
+    CHECK(p31_hip.is_ok());
+    if (p31_hip) {
+        uint32_t gpu_layers = 0;
+        for (const auto& lp : p31_hip->layers) {
+            if (lp.attn_device == &hip) ++gpu_layers;
+        }
+        CHECK(gpu_layers >= 36u && gpu_layers <= 41u);
+        CHECK(p31_hip->lm_head_device == &hip);
+    }
 }
 
 int main() {

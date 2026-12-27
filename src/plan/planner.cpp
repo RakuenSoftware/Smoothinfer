@@ -230,27 +230,49 @@ StatusOr<PlacementPlan> PlacementPlanner::plan(const ModelConfig& cfg,
                     layer_params += 2.0 * h * static_cast<double>(cfg.gemma4_ple_dim);
                 }
             }
-            const double layer_bytes_total = layer_params * bpp;
-            const double lm_head_bytes = static_cast<double>(cfg.vocab_size) * h * bpp;
+            const bool is_hip = (gpu->info().backend_name == "hip");
+            const bool is_cuda_compact_nvfp4 = (gpu->info().backend_name == "cuda" &&
+                                                std::abs(static_cast<double>(cfg.weight_bytes_per_param) - 0.625) < 1e-4);
+            double layer_bytes_total = (cfg.total_layer_bytes > 0u)
+                ? static_cast<double>(cfg.total_layer_bytes) * (is_cuda_compact_nvfp4 ? (0.5625 / 0.625) : 1.0)
+                : (layer_params * bpp);
+            double lm_head_bytes = (cfg.lm_head_bytes > 0u)
+                ? static_cast<double>(cfg.lm_head_bytes) * (is_cuda_compact_nvfp4 ? (0.5625 / 0.625) : 1.0)
+                : (static_cast<double>(cfg.vocab_size) * h * bpp);
+            if (is_hip && cfg.lm_head_bytes > 0u) {
+                // HIP load-time BF16/F16 -> Q8_0 quantizes 2D lm_head to at most ~1.0625 B/param.
+                lm_head_bytes = std::min(lm_head_bytes, static_cast<double>(cfg.vocab_size) * h * 1.0625);
+            }
             const double est_dense_bytes = layer_bytes_total + lm_head_bytes;
             const double fit_headroom = (gpu_avail >= (12ULL * 1024ULL * 1024ULL * 1024ULL))
                                             ? (768.0 * 1024.0 * 1024.0)
                                             : (static_cast<double>(gpu_avail) * 0.15);
             if (is_gpu && cpu && !cfg.is_moe() && gpu_avail > 0u &&
                 est_dense_bytes + fit_headroom > static_cast<double>(gpu_avail)) {
-                // Only when a dense model genuinely overflows VRAM (Regime 2 spill), reserve 1280 MiB on >=12 GiB
-                // GPUs so double-buffered PCIe weight staging (2x118-220 MiB) + M=512 prefill scratch never OOM!
+                // Only when a dense model genuinely overflows VRAM (Regime 2 spill), account for per-layer KV cache
+                // (2048 ctx F16; sliding layers bounded by sliding_window on estimate, full 2048 on HIP) plus staging
+                // & prefill scratch headroom (1280 MiB CUDA / 1792 MiB HIP) so load never OOMs.
+                double kv_bytes_total = 0.0;
+                for (uint32_t l = 0u; l < cfg.num_layers; ++l) {
+                    if (!cfg.layer_has_kv(l)) continue;
+                    const double lkvd = static_cast<double>(cfg.layer_num_kv_heads(l)) * static_cast<double>(cfg.layer_hd(l));
+                    const bool is_sw = (cfg.sliding_window > 0u && !cfg.is_full_attn_layer(l));
+                    const double kv_toks = (!is_hip && is_sw) ? static_cast<double>(std::min<uint32_t>(2048u, cfg.sliding_window)) : 2048.0;
+                    const double kv_mult = (cfg.attn_k_eq_v && cfg.is_full_attn_layer(l)) ? 1.0 : 2.0;
+                    kv_bytes_total += kv_mult * lkvd * kv_toks * 2.0;
+                }
                 const double spill_headroom = (gpu_avail >= (12ULL * 1024ULL * 1024ULL * 1024ULL))
-                                                  ? (1280.0 * 1024.0 * 1024.0)
+                                                  ? ((is_hip ? 1792.0 : 1280.0) * 1024.0 * 1024.0)
                                                   : fit_headroom;
                 // Keep lm_head on discrete GPU (850+ GB/s vs ~55 GB/s CPU) when it fits with >= 1 layer,
-                // sizing GPU layers from remaining VRAM so zero GPU VRAM is stranded!
-                const double one_layer_b = layer_bytes_total / std::max<double>(1.0, static_cast<double>(cfg.num_layers));
+                // sizing GPU layers from remaining VRAM (weights + per-layer KV) so zero GPU VRAM is stranded!
+                const double per_layer_total = layer_bytes_total + kv_bytes_total;
+                const double one_layer_b = per_layer_total / std::max<double>(1.0, static_cast<double>(cfg.num_layers));
                 const bool keep_lm_on_gpu = (gpu->info().kind == DeviceKind::DiscreteGpu) &&
                                             (static_cast<double>(gpu_avail) >= lm_head_bytes + spill_headroom + one_layer_b);
-                const double avail_for_layers = static_cast<double>(gpu_avail) - spill_headroom - (keep_lm_on_gpu ? lm_head_bytes : 0.0);
-                const double gpu_frac = (layer_bytes_total > 0.0)
-                    ? std::clamp(avail_for_layers / layer_bytes_total, 0.05, 0.95)
+                const double avail_for_layers = std::max(0.0, static_cast<double>(gpu_avail) - spill_headroom - (keep_lm_on_gpu ? lm_head_bytes : 0.0));
+                const double gpu_frac = (per_layer_total > 0.0)
+                    ? std::clamp(avail_for_layers / per_layer_total, 0.05, 0.95)
                     : 0.5;
                 usable = {gpu, cpu};
                 ratios = {gpu_frac, 1.0 - gpu_frac};

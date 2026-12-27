@@ -6,6 +6,7 @@
 #include <cstring>
 #include <fstream>
 #include <memory>
+#include <mutex>
 #include <string>
 
 #include "cpu/cpu_kernels.h"
@@ -700,6 +701,431 @@ public:
                         }
                     }
                     cp[static_cast<std::size_t>(m) * N + row] = (gs / (1.0f + std::exp(-gs))) * us;
+                }
+            }
+        });
+        return Status::ok();
+    }
+
+
+    Status op_moe_fused_ffn(Stream&,
+                            const Buffer& x, const Buffer& router_logits,
+                            const Buffer& gate_exps, const Buffer& up_exps,
+                            const Buffer& down_exps, Buffer& out,
+                            const MoeFusedParams& p,
+                            const Buffer* shexp_gate = nullptr,
+                            const Buffer* shexp_up = nullptr,
+                            const Buffer* shexp_down = nullptr,
+                            const Buffer* shexp_gate_inp = nullptr,
+                            const Buffer* router_bias = nullptr,
+                            const Buffer* expert_slot_map = nullptr,
+                            const Buffer* host_up_exps = nullptr,
+                            const Buffer* host_down_exps = nullptr,
+                            void* cputail_slot_dev = nullptr,
+                            uint32_t* cputail_dseq = nullptr,
+                            uint32_t* cputail_hits = nullptr,
+                            const Buffer* host_gate_exps = nullptr) override {
+        if (shexp_gate || shexp_up || shexp_down || shexp_gate_inp ||
+            expert_slot_map || host_up_exps || host_down_exps || host_gate_exps ||
+            cputail_slot_dev || cputail_dseq || cputail_hits) {
+            return Status::unimplemented("cpu:0 op_moe_fused_ffn unsupported auxiliary args");
+        }
+        if (p.M == 0u || p.H == 0u || p.FF == 0u || p.num_experts == 0u || p.top_k == 0u) {
+            return Status::ok();
+        }
+        if (p.preselected_topk && !router_bias) {
+            return Status::invalid_argument("cpu:0 op_moe_fused_ffn preselected_topk requires top_w in router_bias");
+        }
+        if (p.up_dtype == DType::NVFP4_SPLIT || p.down_dtype == DType::NVFP4_SPLIT ||
+            (!p.non_gated && p.gate_dtype == DType::NVFP4_SPLIT)) {
+            return Status::unimplemented("cpu:0 op_moe_fused_ffn NVFP4_SPLIT stacked experts unsupported");
+        }
+        const auto* x_f32 = static_cast<const float*>(x.host_ptr());
+        auto* out_f32 = static_cast<float*>(out.host_ptr());
+        const auto* up_raw = static_cast<const uint8_t*>(up_exps.host_ptr());
+        const auto* dn_raw = static_cast<const uint8_t*>(down_exps.host_ptr());
+        const auto* gt_raw = p.non_gated ? nullptr : static_cast<const uint8_t*>(gate_exps.host_ptr());
+        if (!x_f32 || !out_f32 || !up_raw || !dn_raw || (!p.non_gated && !gt_raw)) {
+            return Status::invalid_argument("cpu:0 op_moe_fused_ffn null buffer");
+        }
+
+        const uint32_t M = p.M;
+        const uint32_t H = p.H;
+        const uint32_t FF = p.FF;
+        const uint32_t E = p.num_experts;
+        const uint32_t K_top = std::min(p.top_k, E);
+        const std::size_t n_pairs = static_cast<std::size_t>(M) * K_top;
+
+        // 1) Top-K routing selection (or reuse preselected top_ids/top_w)
+        static thread_local std::vector<int32_t> tl_ids;
+        static thread_local std::vector<float> tl_w;
+        tl_ids.resize(n_pairs);
+        tl_w.resize(n_pairs);
+        if (p.preselected_topk) {
+            std::memcpy(tl_ids.data(), router_logits.host_ptr(), n_pairs * sizeof(int32_t));
+            std::memcpy(tl_w.data(), router_bias->host_ptr(), n_pairs * sizeof(float));
+        } else {
+            const auto* rl_all = static_cast<const float*>(router_logits.host_ptr());
+            const auto* bias_p = router_bias ? static_cast<const float*>(router_bias->host_ptr()) : nullptr;
+            if (!rl_all) return Status::invalid_argument("cpu:0 op_moe_fused_ffn null router_logits");
+            std::vector<std::pair<float, uint32_t>> scored;
+            scored.reserve(E);
+            std::vector<float> probs(E);
+            for (uint32_t m = 0u; m < M; ++m) {
+                const float* rl = rl_all + static_cast<std::size_t>(m) * E;
+                scored.clear();
+                if (p.sigmoid_gating) {
+                    for (uint32_t e = 0u; e < E; ++e) {
+                        const float pr = 1.0f / (1.0f + std::exp(-rl[e]));
+                        probs[e] = pr;
+                        const float sel = (p.router_bias_on_logits ? rl[e] : pr) + (bias_p ? bias_p[e] : 0.0f);
+                        scored.emplace_back(sel, e);
+                    }
+                } else {
+                    float mx = rl[0];
+                    for (uint32_t e = 1u; e < E; ++e) mx = std::max(mx, rl[e]);
+                    float psum = 0.0f;
+                    for (uint32_t e = 0u; e < E; ++e) {
+                        probs[e] = std::exp(rl[e] - mx);
+                        psum += probs[e];
+                    }
+                    const float inv_p = (psum > 0.0f) ? (1.0f / psum) : 0.0f;
+                    for (uint32_t e = 0u; e < E; ++e) {
+                        probs[e] *= inv_p;
+                        scored.emplace_back(probs[e], e);
+                    }
+                }
+                std::partial_sort(scored.begin(), scored.begin() + K_top, scored.end(),
+                                  [](const auto& a, const auto& b) {
+                                      return a.first != b.first ? a.first > b.first : a.second < b.second;
+                                  });
+                float wsum = 0.0f;
+                for (uint32_t k = 0u; k < K_top; ++k) wsum += probs[scored[k].second];
+                const float denom = p.norm_topk_prob
+                    ? (p.sigmoid_gating ? std::max(wsum, 6.103515625e-5f) : (wsum > 0.0f ? wsum : 1.0f))
+                    : 1.0f;
+                const float w_mult = p.weights_scale / denom;
+                for (uint32_t k = 0u; k < K_top; ++k) {
+                    const uint32_t eid = scored[k].second;
+                    float w = probs[eid] * w_mult;
+                    if (p.post_topk_expert_scale && bias_p) w *= bias_p[eid];
+                    int32_t out_id = static_cast<int32_t>(eid);
+                    if (p.ep_count > 0u) {
+                        const uint32_t rel = eid - p.ep_start;
+                        out_id = (rel < p.ep_count) ? static_cast<int32_t>(rel) : -1;
+                    }
+                    tl_ids[static_cast<std::size_t>(m) * K_top + k] = out_id;
+                    tl_w[static_cast<std::size_t>(m) * K_top + k] = w;
+                }
+            }
+        }
+
+        const std::size_t gt_rb = p.non_gated ? 0u : dtype_nbytes(p.gate_dtype, H);
+        const std::size_t up_rb = dtype_nbytes(p.up_dtype, H);
+        const std::size_t dn_rb = dtype_nbytes(p.down_dtype, FF);
+        const std::size_t gt_eb = gt_rb * FF;
+        const std::size_t up_eb = up_rb * FF;
+        const std::size_t dn_eb = dn_rb * H;
+
+        auto uses_q8_act = [](DType dt, uint32_t k) noexcept -> bool {
+            if ((k & 31u) != 0u) return false;
+            if (dt == DType::NVFP4) return (k & 63u) == 0u;
+            if (dt == DType::MXFP4) return true;
+            if (dt == DType::Q8_0 || dt == DType::Q4_0 || dt == DType::Q4_K || dt == DType::Q6_K) {
+                return (k % dtype_block_elements(dt)) == 0u;
+            }
+            return false;
+        };
+
+        auto dot_x4 = [](DType dt, const float* af, const BlockQ8_1* aq,
+                         const uint8_t* base, std::size_t rb, uint32_t r0, uint32_t k,
+                         float o4[4]) noexcept {
+            const uint8_t* p0 = base + static_cast<std::size_t>(r0) * rb;
+            const uint8_t* p1 = p0 + rb;
+            const uint8_t* p2 = p1 + rb;
+            const uint8_t* p3 = p2 + rb;
+            if (aq && dt == DType::NVFP4 && (k & 63u) == 0u) {
+                vec_dot_nvfp4_q8_1_x4(aq, p0, p1, p2, p3, k, o4);
+                return;
+            }
+            if (aq && dt == DType::MXFP4 && (k & 31u) == 0u) {
+                vec_dot_mxfp4_q8_1_x4(aq, p0, p1, p2, p3, k, o4);
+                return;
+            }
+            if (aq && (dt == DType::Q8_0 || dt == DType::Q4_0 || dt == DType::Q4_K || dt == DType::Q6_K) &&
+                (k % dtype_block_elements(dt)) == 0u &&
+                vec_dot_q8_1_quant_x4_simd(dt, aq, p0, p1, p2, p3, k, o4)) {
+                return;
+            }
+            if (vec_dot_quant_f32_x4(dt, af, p0, p1, p2, p3, k, o4)) {
+                return;
+            }
+            o4[0] = vec_dot_quant_f32(dt, af, p0, k);
+            o4[1] = vec_dot_quant_f32(dt, af, p1, k);
+            o4[2] = vec_dot_quant_f32(dt, af, p2, k);
+            o4[3] = vec_dot_quant_f32(dt, af, p3, k);
+        };
+
+        auto apply_gated = [gelu = p.gelu](float g, float u) noexcept -> float {
+            if (gelu) {
+                constexpr float kSqrt2OverPi = 0.7978845608028654f;
+                return 0.5f * g * (1.0f + std::tanh(kSqrt2OverPi * (g + 0.044715f * g * g * g))) * u;
+            }
+            return (g / (1.0f + std::exp(-g))) * u;
+        };
+        auto apply_nongated = [cap = p.relu_clamp](float v) noexcept -> float {
+            if (v <= 0.0f) return 0.0f;
+            const float a = (cap > 0.0f) ? std::min(v, cap) : v;
+            return a * a;
+        };
+
+        const bool s1_need_q8 = uses_q8_act(p.up_dtype, H) || (!p.non_gated && uses_q8_act(p.gate_dtype, H));
+        const bool s2_need_q8 = uses_q8_act(p.down_dtype, FF);
+        const uint32_t nb_h  = H >> 5u;
+        const uint32_t nb_ff = FF >> 5u;
+
+        static thread_local std::vector<BlockQ8_1> tl_xq8;
+        const BlockQ8_1* x_q8_all = nullptr;
+        if (s1_need_q8) {
+            tl_xq8.resize(static_cast<std::size_t>(M) * nb_h);
+            BlockQ8_1* x_q8_mut = tl_xq8.data();
+            pool_.parallel_for(M, [&](std::size_t b, std::size_t e) {
+                for (std::size_t m = b; m < e; ++m) {
+                    quantize_row_q8_1(x_f32 + m * H, x_q8_mut + m * nb_h, H);
+                }
+            });
+            x_q8_all = x_q8_mut;
+        }
+
+        if (!p.accumulate_out) {
+            std::memset(out_f32, 0, static_cast<std::size_t>(M) * H * sizeof(float));
+        }
+
+        const int32_t* ids_ptr = tl_ids.data();
+        const float*   w_ptr   = tl_w.data();
+
+        if (M <= 4u) {
+            // Decode / tiny-batch path: parallelize (pair x 4-row tiles) across all CPU cores with zero locks!
+            static thread_local std::vector<float> tl_act;
+            static thread_local std::vector<BlockQ8_1> tl_act_q8;
+            tl_act.resize(n_pairs * FF);
+            if (s2_need_q8) tl_act_q8.resize(n_pairs * nb_ff);
+            float*     act_ptr    = tl_act.data();
+            BlockQ8_1* act_q8_ptr = s2_need_q8 ? tl_act_q8.data() : nullptr;
+
+            const std::size_t ff4 = (FF + 3u) >> 2u;
+            pool_.parallel_for(n_pairs * ff4, [&](std::size_t b, std::size_t e) {
+                for (std::size_t task = b; task < e; ++task) {
+                    const std::size_t pi = task / ff4;
+                    const uint32_t r0 = static_cast<uint32_t>((task % ff4) << 2u);
+                    const int32_t eid = ids_ptr[pi];
+                    if (eid < 0) continue;
+                    const uint32_t m = static_cast<uint32_t>(pi / K_top);
+                    const float* af = x_f32 + static_cast<std::size_t>(m) * H;
+                    const BlockQ8_1* aq = x_q8_all ? (x_q8_all + static_cast<std::size_t>(m) * nb_h) : nullptr;
+                    const uint8_t* u_e = up_raw + static_cast<std::size_t>(eid) * up_eb;
+                    const uint8_t* g_e = p.non_gated ? nullptr : (gt_raw + static_cast<std::size_t>(eid) * gt_eb);
+                    float* dst = act_ptr + pi * FF + r0;
+                    if (r0 + 4u <= FF) {
+                        float u4[4];
+                        dot_x4(p.up_dtype, af, aq, u_e, up_rb, r0, H, u4);
+                        if (p.non_gated) {
+                            for (int j = 0; j < 4; ++j) dst[j] = apply_nongated(u4[j]);
+                        } else {
+                            float g4[4];
+                            dot_x4(p.gate_dtype, af, aq, g_e, gt_rb, r0, H, g4);
+                            for (int j = 0; j < 4; ++j) dst[j] = apply_gated(g4[j], u4[j]);
+                        }
+                    } else {
+                        for (uint32_t r = r0; r < FF; ++r) {
+                            const float uv = vec_dot_quant_f32(p.up_dtype, af, u_e + static_cast<std::size_t>(r) * up_rb, H);
+                            if (p.non_gated) {
+                                dst[r - r0] = apply_nongated(uv);
+                            } else {
+                                const float gv = vec_dot_quant_f32(p.gate_dtype, af, g_e + static_cast<std::size_t>(r) * gt_rb, H);
+                                dst[r - r0] = apply_gated(gv, uv);
+                            }
+                        }
+                    }
+                }
+            });
+
+            if (s2_need_q8) {
+                pool_.parallel_for(n_pairs, [&](std::size_t b, std::size_t e) {
+                    for (std::size_t pi = b; pi < e; ++pi) {
+                        if (ids_ptr[pi] < 0) continue;
+                        quantize_row_q8_1(act_ptr + pi * FF, act_q8_ptr + pi * nb_ff, FF);
+                    }
+                });
+            }
+
+            const std::size_t h4 = (H + 3u) >> 2u;
+            pool_.parallel_for(static_cast<std::size_t>(M) * h4, [&](std::size_t b, std::size_t e) {
+                for (std::size_t task = b; task < e; ++task) {
+                    const uint32_t m = static_cast<uint32_t>(task / h4);
+                    const uint32_t d0 = static_cast<uint32_t>((task % h4) << 2u);
+                    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                    const bool full4 = (d0 + 4u <= H);
+                    for (uint32_t k = 0u; k < K_top; ++k) {
+                        const std::size_t pi = static_cast<std::size_t>(m) * K_top + k;
+                        const int32_t eid = ids_ptr[pi];
+                        if (eid < 0) continue;
+                        const float w = w_ptr[pi];
+                        const uint8_t* d_e = dn_raw + static_cast<std::size_t>(eid) * dn_eb;
+                        const float* af = act_ptr + pi * FF;
+                        const BlockQ8_1* aq = act_q8_ptr ? (act_q8_ptr + pi * nb_ff) : nullptr;
+                        if (full4) {
+                            float o4[4];
+                            dot_x4(p.down_dtype, af, aq, d_e, dn_rb, d0, FF, o4);
+                            acc[0] += w * o4[0]; acc[1] += w * o4[1];
+                            acc[2] += w * o4[2]; acc[3] += w * o4[3];
+                        } else {
+                            for (uint32_t d = d0; d < H; ++d) {
+                                acc[d - d0] += w * vec_dot_quant_f32(p.down_dtype, af, d_e + static_cast<std::size_t>(d) * dn_rb, FF);
+                            }
+                        }
+                    }
+                    float* od = out_f32 + static_cast<std::size_t>(m) * H + d0;
+                    const uint32_t rem = std::min<uint32_t>(4u, H - d0);
+                    for (uint32_t j = 0u; j < rem; ++j) od[j] += acc[j];
+                }
+            });
+            return Status::ok();
+        }
+
+        // Prefill path (M > 4): group tokens by expert so each active expert's weights are read ONCE from RAM!
+        struct TokW { uint32_t tok; float w; };
+        std::vector<std::vector<TokW>> by_exp(E);
+        std::vector<uint32_t> active_eids;
+        active_eids.reserve(std::min<std::size_t>(E, n_pairs));
+        for (uint32_t m = 0u; m < M; ++m) {
+            for (uint32_t k = 0u; k < K_top; ++k) {
+                const int32_t eid = tl_ids[static_cast<std::size_t>(m) * K_top + k];
+                if (eid < 0 || static_cast<uint32_t>(eid) >= E) continue;
+                const uint32_t ue = static_cast<uint32_t>(eid);
+                if (by_exp[ue].empty()) active_eids.push_back(ue);
+                by_exp[ue].push_back({m, tl_w[static_cast<std::size_t>(m) * K_top + k]});
+            }
+        }
+
+        const bool nvfp4_4x4_s1 = !p.non_gated && p.gate_dtype == DType::NVFP4 && p.up_dtype == DType::NVFP4 &&
+                                  ((H & 63u) == 0u) && ((FF & 3u) == 0u) && x_q8_all != nullptr;
+        const bool nvfp4_4x4_s2 = p.down_dtype == DType::NVFP4 && ((FF & 63u) == 0u) && ((H & 3u) == 0u) && s2_need_q8;
+
+        std::mutex merge_mu;
+        pool_.parallel_for(active_eids.size(), [&](std::size_t eb, std::size_t ee) {
+            std::vector<float> act_buf;
+            std::vector<BlockQ8_1> act_q8_buf;
+            std::vector<float> local_o;
+            for (std::size_t idx = eb; idx < ee; ++idx) {
+                const uint32_t eid = active_eids[idx];
+                const auto& toks = by_exp[eid];
+                const std::size_t nt = toks.size();
+                act_buf.resize(nt * FF);
+                if (s2_need_q8) act_q8_buf.resize(nt * nb_ff);
+                local_o.resize(nt * H);
+
+                const uint8_t* u_e = up_raw + static_cast<std::size_t>(eid) * up_eb;
+                const uint8_t* g_e = p.non_gated ? nullptr : (gt_raw + static_cast<std::size_t>(eid) * gt_eb);
+                const uint8_t* d_e = dn_raw + static_cast<std::size_t>(eid) * dn_eb;
+
+                // Stage 1: Gate + Up + Act (4-row weight reuse across all nt tokens routed to this expert!)
+                if (nvfp4_4x4_s1) {
+                    for (uint32_t r0 = 0u; r0 < FF; r0 += 4u) {
+                        const uint8_t* g0 = g_e + static_cast<std::size_t>(r0) * gt_rb;
+                        const uint8_t* u0 = u_e + static_cast<std::size_t>(r0) * up_rb;
+                        for (std::size_t tb = 0u; tb < nt; tb += 4u) {
+                            const uint32_t mc = static_cast<uint32_t>(std::min<std::size_t>(4u, nt - tb));
+                            const BlockQ8_1* arows[4];
+                            for (uint32_t j = 0u; j < mc; ++j) arows[j] = x_q8_all + static_cast<std::size_t>(toks[tb + j].tok) * nb_h;
+                            float g44[4][4], u44[4][4];
+                            vec_dot_nvfp4_q8_1_4x4(arows, mc, g0, g0 + gt_rb, g0 + 2u * gt_rb, g0 + 3u * gt_rb, H, g44);
+                            vec_dot_nvfp4_q8_1_4x4(arows, mc, u0, u0 + up_rb, u0 + 2u * up_rb, u0 + 3u * up_rb, H, u44);
+                            for (uint32_t j = 0u; j < mc; ++j) {
+                                float* dst = act_buf.data() + (tb + j) * FF + r0;
+                                for (int c = 0; c < 4; ++c) dst[c] = apply_gated(g44[j][c], u44[j][c]);
+                            }
+                        }
+                    }
+                } else {
+                    uint32_t r0 = 0u;
+                    for (; r0 + 4u <= FF; r0 += 4u) {
+                        for (std::size_t ti = 0u; ti < nt; ++ti) {
+                            const uint32_t m = toks[ti].tok;
+                            const float* af = x_f32 + static_cast<std::size_t>(m) * H;
+                            const BlockQ8_1* aq = x_q8_all ? (x_q8_all + static_cast<std::size_t>(m) * nb_h) : nullptr;
+                            float u4[4];
+                            dot_x4(p.up_dtype, af, aq, u_e, up_rb, r0, H, u4);
+                            float* dst = act_buf.data() + ti * FF + r0;
+                            if (p.non_gated) {
+                                for (int c = 0; c < 4; ++c) dst[c] = apply_nongated(u4[c]);
+                            } else {
+                                float g4[4];
+                                dot_x4(p.gate_dtype, af, aq, g_e, gt_rb, r0, H, g4);
+                                for (int c = 0; c < 4; ++c) dst[c] = apply_gated(g4[c], u4[c]);
+                            }
+                        }
+                    }
+                    for (; r0 < FF; ++r0) {
+                        for (std::size_t ti = 0u; ti < nt; ++ti) {
+                            const float* af = x_f32 + static_cast<std::size_t>(toks[ti].tok) * H;
+                            const float uv = vec_dot_quant_f32(p.up_dtype, af, u_e + static_cast<std::size_t>(r0) * up_rb, H);
+                            act_buf[ti * FF + r0] = p.non_gated
+                                ? apply_nongated(uv)
+                                : apply_gated(vec_dot_quant_f32(p.gate_dtype, af, g_e + static_cast<std::size_t>(r0) * gt_rb, H), uv);
+                        }
+                    }
+                }
+
+                if (s2_need_q8) {
+                    for (std::size_t ti = 0u; ti < nt; ++ti) {
+                        quantize_row_q8_1(act_buf.data() + ti * FF, act_q8_buf.data() + ti * nb_ff, FF);
+                    }
+                }
+
+                // Stage 2: Down projection with 4-row weight reuse across all nt tokens!
+                if (nvfp4_4x4_s2) {
+                    for (uint32_t d0 = 0u; d0 < H; d0 += 4u) {
+                        const uint8_t* p0 = d_e + static_cast<std::size_t>(d0) * dn_rb;
+                        for (std::size_t tb = 0u; tb < nt; tb += 4u) {
+                            const uint32_t mc = static_cast<uint32_t>(std::min<std::size_t>(4u, nt - tb));
+                            const BlockQ8_1* arows[4];
+                            for (uint32_t j = 0u; j < mc; ++j) arows[j] = act_q8_buf.data() + (tb + j) * nb_ff;
+                            float o44[4][4];
+                            vec_dot_nvfp4_q8_1_4x4(arows, mc, p0, p0 + dn_rb, p0 + 2u * dn_rb, p0 + 3u * dn_rb, FF, o44);
+                            for (uint32_t j = 0u; j < mc; ++j) {
+                                const float w = toks[tb + j].w;
+                                float* dst = local_o.data() + (tb + j) * H + d0;
+                                for (int c = 0; c < 4; ++c) dst[c] = o44[j][c] * w;
+                            }
+                        }
+                    }
+                } else {
+                    uint32_t d0 = 0u;
+                    for (; d0 + 4u <= H; d0 += 4u) {
+                        for (std::size_t ti = 0u; ti < nt; ++ti) {
+                            const float* af = act_buf.data() + ti * FF;
+                            const BlockQ8_1* aq = s2_need_q8 ? (act_q8_buf.data() + ti * nb_ff) : nullptr;
+                            float o4[4];
+                            dot_x4(p.down_dtype, af, aq, d_e, dn_rb, d0, FF, o4);
+                            const float w = toks[ti].w;
+                            float* dst = local_o.data() + ti * H + d0;
+                            for (int c = 0; c < 4; ++c) dst[c] = o4[c] * w;
+                        }
+                    }
+                    for (; d0 < H; ++d0) {
+                        for (std::size_t ti = 0u; ti < nt; ++ti) {
+                            const float v = vec_dot_quant_f32(p.down_dtype, act_buf.data() + ti * FF, d_e + static_cast<std::size_t>(d0) * dn_rb, FF);
+                            local_o[ti * H + d0] = v * toks[ti].w;
+                        }
+                    }
+                }
+
+                std::lock_guard<std::mutex> lk(merge_mu);
+                for (std::size_t ti = 0u; ti < nt; ++ti) {
+                    float* gdst = out_f32 + static_cast<std::size_t>(toks[ti].tok) * H;
+                    const float* lsrc = local_o.data() + ti * H;
+                    for (uint32_t d = 0u; d < H; ++d) gdst[d] += lsrc[d];
                 }
             }
         });

@@ -2190,6 +2190,137 @@ static bool test_hip_router_topk_fused_q8_and_aux_stream(si::Device* hip) {
     return true;
 }
 
+
+static bool test_cpu_moe_fused_ffn_parity(si::Device* cpu) {
+    if (!cpu) return false;
+    auto& strm = cpu->default_stream();
+    auto pack_q8_0_row = [](const float* src, uint8_t* dst, uint32_t n) {
+        for (uint32_t b = 0; b < n / 32u; ++b) {
+            float amax = 0.0f;
+            for (uint32_t i = 0; i < 32u; ++i) amax = std::max(amax, std::fabs(src[b * 32u + i]));
+            const float d = amax / 127.0f;
+            const float id = (d > 0.0f) ? (1.0f / d) : 0.0f;
+            const uint16_t dh = si::f32_to_f16(d);
+            uint8_t* out = dst + b * 34u;
+            std::memcpy(out, &dh, 2);
+            for (uint32_t i = 0; i < 32u; ++i) {
+                int qi = static_cast<int>(std::lrintf(src[b * 32u + i] * id));
+                qi = std::max(-127, std::min(127, qi));
+                out[2u + i] = static_cast<uint8_t>(static_cast<int8_t>(qi));
+            }
+        }
+    };
+
+    const uint32_t H = 128u, FF = 128u, E = 8u, K_top = 2u;
+    std::mt19937 rng(9191);
+    std::uniform_real_distribution<float> dist(-0.4f, 0.4f);
+
+    const std::size_t rb_h = si::dtype_nbytes(si::DType::Q8_0, H);
+    const std::size_t rb_ff = si::dtype_nbytes(si::DType::Q8_0, FF);
+    std::vector<uint8_t> gt_q(E * FF * rb_h), up_q(E * FF * rb_h), dn_q(E * H * rb_ff);
+    std::vector<float> gt_f(E * FF * H), up_f(E * FF * H), dn_f(E * H * FF);
+    for (uint32_t e = 0; e < E; ++e) {
+        for (uint32_t r = 0; r < FF; ++r) {
+            std::vector<float> g(H), u(H);
+            for (uint32_t c = 0; c < H; ++c) { g[c] = dist(rng); u[c] = dist(rng); }
+            uint8_t* gd = gt_q.data() + (e * FF + r) * rb_h;
+            uint8_t* ud = up_q.data() + (e * FF + r) * rb_h;
+            pack_q8_0_row(g.data(), gd, H);
+            pack_q8_0_row(u.data(), ud, H);
+            si::dequantize_row(si::DType::Q8_0, gd, gt_f.data() + (e * FF + r) * H, H);
+            si::dequantize_row(si::DType::Q8_0, ud, up_f.data() + (e * FF + r) * H, H);
+        }
+        for (uint32_t r = 0; r < H; ++r) {
+            std::vector<float> d(FF);
+            for (uint32_t c = 0; c < FF; ++c) d[c] = dist(rng);
+            uint8_t* dd = dn_q.data() + (e * H + r) * rb_ff;
+            pack_q8_0_row(d.data(), dd, FF);
+            si::dequantize_row(si::DType::Q8_0, dd, dn_f.data() + (e * H + r) * FF, FF);
+        }
+    }
+    auto gt_b = cpu->allocate(gt_q.size()), up_b = cpu->allocate(up_q.size()), dn_b = cpu->allocate(dn_q.size());
+    std::memcpy((*gt_b)->host_ptr(), gt_q.data(), gt_q.size());
+    std::memcpy((*up_b)->host_ptr(), up_q.data(), up_q.size());
+    std::memcpy((*dn_b)->host_ptr(), dn_q.data(), dn_q.size());
+
+    std::vector<float> ps_h(E);
+    for (uint32_t e = 0; e < E; ++e) ps_h[e] = 0.6f + 0.1f * static_cast<float>(e);
+    auto ps_b = cpu->allocate(E * sizeof(float));
+    std::memcpy((*ps_b)->host_ptr(), ps_h.data(), E * sizeof(float));
+
+    for (uint32_t M : {1u, 8u}) {
+        std::vector<float> x_h(M * H), rl_h(M * E);
+        for (float& v : x_h) v = dist(rng);
+        for (uint32_t m = 0; m < M; ++m) {
+            for (uint32_t e = 0; e < E; ++e) rl_h[m * E + e] = -1.0f + 0.3f * static_cast<float>((e + m) % E);
+        }
+        auto x_b = cpu->allocate(x_h.size() * sizeof(float));
+        auto rl_b = cpu->allocate(rl_h.size() * sizeof(float));
+        auto o_b = cpu->allocate(M * H * sizeof(float));
+        std::memcpy((*x_b)->host_ptr(), x_h.data(), x_h.size() * sizeof(float));
+        std::memcpy((*rl_b)->host_ptr(), rl_h.data(), rl_h.size() * sizeof(float));
+
+        si::MoeFusedParams mp{
+            .M = M, .H = H, .FF = FF, .num_experts = E, .top_k = K_top,
+            .norm_topk_prob = true, .gelu = true,
+            .gate_dtype = si::DType::Q8_0, .up_dtype = si::DType::Q8_0, .down_dtype = si::DType::Q8_0,
+            .post_topk_expert_scale = true,
+        };
+        auto st = cpu->op_moe_fused_ffn(strm, **x_b, **rl_b, **gt_b, **up_b, **dn_b, **o_b, mp,
+                                        nullptr, nullptr, nullptr, nullptr, ps_b->get());
+        if (!st.is_ok()) {
+            std::cerr << "cpu op_moe_fused_ffn M=" << M << " failed: " << st.message() << "\n";
+            return false;
+        }
+        const auto* got = static_cast<const float*>((*o_b)->host_ptr());
+        std::vector<float> ref(M * H, 0.0f);
+        for (uint32_t m = 0; m < M; ++m) {
+            float mx = -1e30f;
+            for (uint32_t e = 0; e < E; ++e) mx = std::max(mx, rl_h[m * E + e]);
+            std::vector<std::pair<float, uint32_t>> pr(E);
+            float ps = 0.0f;
+            for (uint32_t e = 0; e < E; ++e) { pr[e] = {std::exp(rl_h[m * E + e] - mx), e}; ps += pr[e].first; }
+            for (auto& p : pr) p.first /= ps;
+            std::partial_sort(pr.begin(), pr.begin() + K_top, pr.end(),
+                              [](const auto& a, const auto& b) { return a.first != b.first ? a.first > b.first : a.second < b.second; });
+            float ws = 0.0f;
+            for (uint32_t k = 0; k < K_top; ++k) ws += pr[k].first;
+            for (uint32_t k = 0; k < K_top; ++k) {
+                const uint32_t eid = pr[k].second;
+                const float w = (pr[k].first / ws) * ps_h[eid];
+                std::vector<float> act(FF);
+                for (uint32_t r = 0; r < FF; ++r) {
+                    double g = 0.0, u = 0.0;
+                    for (uint32_t c = 0; c < H; ++c) {
+                        g += x_h[m * H + c] * gt_f[(eid * FF + r) * H + c];
+                        u += x_h[m * H + c] * up_f[(eid * FF + r) * H + c];
+                    }
+                    const float gf = static_cast<float>(g);
+                    act[r] = 0.5f * gf * (1.0f + std::tanh(0.7978845608f * (gf + 0.044715f * gf * gf * gf))) * static_cast<float>(u);
+                }
+                for (uint32_t d = 0; d < H; ++d) {
+                    double a = 0.0;
+                    for (uint32_t c = 0; c < FF; ++c) a += act[c] * dn_f[(eid * H + d) * FF + c];
+                    ref[m * H + d] += w * static_cast<float>(a);
+                }
+            }
+        }
+        double dot = 0.0, na = 0.0, nb = 0.0;
+        for (std::size_t i = 0; i < ref.size(); ++i) {
+            dot += static_cast<double>(got[i]) * ref[i];
+            na  += static_cast<double>(got[i]) * got[i];
+            nb  += static_cast<double>(ref[i]) * ref[i];
+        }
+        const double cos = dot / (std::sqrt(na * nb) + 1e-12);
+        if (cos < 0.999) {
+            std::cerr << "cpu op_moe_fused_ffn M=" << M << " cosine mismatch: cos=" << cos << "\n";
+            return false;
+        }
+    }
+    std::cout << "  [OK] CPU op_moe_fused_ffn (M=1 decode & M=8 grouped prefill, Q8_0+GeLU+post_scale) parity verified\n";
+    return true;
+}
+
 int main() {
     si::DeviceRegistry reg;
     auto st = reg.discover();
@@ -2215,6 +2346,7 @@ int main() {
     if (!test_gpu_nvfp4_moe(vk)) return 1;
     if (!test_hip_pinned_bg_and_moe_accumulate(hip)) return 1;
     if (!test_hip_router_topk_fused_q8_and_aux_stream(hip)) return 1;
+    if (!test_cpu_moe_fused_ffn_parity(cpu)) return 1;
     if (!test_nvfp4_kv_hd_and_vnorm(cpu, cuda, hip, vk)) return 1;
     if (!test_gemma4_proportional_rope_parity(cpu, cuda, hip, vk)) return 1;
     if (!test_gemma4_nvfp4_moe_e2e(cpu, cuda, hip, vk)) return 1;

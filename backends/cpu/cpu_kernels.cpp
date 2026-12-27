@@ -1042,12 +1042,28 @@ void attention_f32(ThreadPool& pool, SimdLevel simd,
         : 0u;
     const uint32_t span_all = (max_kv_all > min_kv_all) ? (max_kv_all - min_kv_all) : 0u;
     const std::size_t cache_elems = static_cast<std::size_t>(p.n_kv_heads) * span_all * p.head_dim;
-    const bool use_predeq = (span_all > 0u) && (p.seq_q >= 2u || gqa_ratio >= 2u) &&
+    const bool has_direct_simd =
+#if SI_X86_64
+        ((simd == SimdLevel::Avx512F || simd == SimdLevel::Avx2Fma) &&
+         (p.kv_dtype == KVDType::F32 || p.kv_dtype == KVDType::F16 || p.kv_dtype == KVDType::I8)) ||
+        (simd == SimdLevel::Avx512F && p.kv_dtype == KVDType::NVFP4 && (p.head_dim & 15u) == 0u);
+#else
+        false;
+#endif
+    // Use pre-dequantized staging for multi-token prefill (seq_q >= 2) or non-SIMD quantized KV with GQA;
+    // for single-token decode (seq_q == 1) with direct SIMD kernels (F32/F16/I8), stream KV directly in registers
+    // to avoid per-layer staging writes/reads and 2x memory traffic.
+    const bool use_predeq = (span_all > 0u) &&
+                            (p.seq_q >= 2u || (!has_direct_simd && gqa_ratio >= 2u)) &&
                             (cache_elems <= (32ull << 20)); // <= 128 MiB per plane (typical 4-16 MiB)
     if (use_predeq) {
         const bool same_kv = (k == v);
-        std::vector<float> k_cache(cache_elems);
-        std::vector<float> v_cache(same_kv ? 0u : cache_elems);
+        static thread_local std::vector<float> tl_k_cache;
+        static thread_local std::vector<float> tl_v_cache;
+        if (tl_k_cache.size() < cache_elems) tl_k_cache.resize(cache_elems);
+        if (!same_kv && tl_v_cache.size() < cache_elems) tl_v_cache.resize(cache_elems);
+        float* const kc_mut = tl_k_cache.data();
+        float* const vc_mut = same_kv ? nullptr : tl_v_cache.data();
         const std::size_t total_kv_rows = static_cast<std::size_t>(p.n_kv_heads) * span_all;
         pool.parallel_for(total_kv_rows, [&](std::size_t kb, std::size_t ke) {
             for (std::size_t r = kb; r < ke; ++r) {
@@ -1057,20 +1073,20 @@ void attention_f32(ThreadPool& pool, SimdLevel simd,
                 const std::size_t src_off = (static_cast<std::size_t>(tk) * p.n_kv_heads + kv_h) * kv_stride;
                 const std::size_t dst_off = r * p.head_dim;
                 if (p.kv_dtype == KVDType::F32) {
-                    std::memcpy(k_cache.data() + dst_off, k_bytes + src_off, static_cast<std::size_t>(p.head_dim) * sizeof(float));
+                    std::memcpy(kc_mut + dst_off, k_bytes + src_off, static_cast<std::size_t>(p.head_dim) * sizeof(float));
                     if (!same_kv) {
-                        std::memcpy(v_cache.data() + dst_off, v_bytes + src_off, static_cast<std::size_t>(p.head_dim) * sizeof(float));
+                        std::memcpy(vc_mut + dst_off, v_bytes + src_off, static_cast<std::size_t>(p.head_dim) * sizeof(float));
                     }
                 } else {
-                    kv_decode_head(p.kv_dtype, k_bytes + src_off, k_cache.data() + dst_off, p.head_dim, false);
+                    kv_decode_head(p.kv_dtype, k_bytes + src_off, kc_mut + dst_off, p.head_dim, false);
                     if (!same_kv) {
-                        kv_decode_head(p.kv_dtype, v_bytes + src_off, v_cache.data() + dst_off, p.head_dim, false);
+                        kv_decode_head(p.kv_dtype, v_bytes + src_off, vc_mut + dst_off, p.head_dim, false);
                     }
                 }
             }
         });
-        const float* const kc_ptr = k_cache.data();
-        const float* const vc_ptr = same_kv ? k_cache.data() : v_cache.data();
+        const float* const kc_ptr = kc_mut;
+        const float* const vc_ptr = same_kv ? kc_mut : vc_mut;
         const bool is_rot = kv_dtype_is_rotated(p.kv_dtype);
         pool.parallel_for(total, [&](std::size_t begin, std::size_t end) {
             thread_local std::vector<float> scores;

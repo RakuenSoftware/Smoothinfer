@@ -3660,6 +3660,21 @@ StatusOr<std::unique_ptr<ModelArchive>> load_safetensors(const std::string& path
     if (archive->config.name.empty()) {
         archive->config.name = dir.filename().string();
     }
+    {
+        uint64_t layer_b = 0;
+        for (const auto& [tn, wt] : archive->tensors) {
+            if (tn.rfind("blk.", 0) == 0 || tn.rfind("model.layers.", 0) == 0 ||
+                tn.rfind("model.language_model.layers.", 0) == 0) {
+                layer_b += wt.nbytes;
+            }
+        }
+        archive->config.total_layer_bytes = layer_b;
+        if (const auto* lm = archive->find_tensor("output.weight")) archive->config.lm_head_bytes = lm->nbytes;
+        else if (const auto* lm2 = archive->find_tensor("lm_head.weight")) archive->config.lm_head_bytes = lm2->nbytes;
+        else if (const auto* em = archive->find_tensor("token_embd.weight")) archive->config.lm_head_bytes = em->nbytes;
+        else if (const auto* em2 = archive->find_tensor("model.embed_tokens.weight")) archive->config.lm_head_bytes = em2->nbytes;
+        else if (const auto* em3 = archive->find_tensor("model.language_model.embed_tokens.weight")) archive->config.lm_head_bytes = em3->nbytes;
+    }
 
     SI_LOG_INFO("Loaded Safetensors '%s': arch=%s layers=%u hidden=%u vocab=%u tensors=%zu (%.1f MiB)",
                 path.c_str(), archive->config.arch.c_str(), archive->config.num_layers,
