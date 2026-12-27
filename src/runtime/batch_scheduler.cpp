@@ -228,8 +228,10 @@ void ContinuousBatchScheduler::loop() {
                     auto& slot = slots_[static_cast<std::size_t>(solo_idx)];
                     const bool want_spec_fast =
                         !slot.in_decode && slot.prefill_pos == 0u &&
-                        !slot.req.grammar && slot.req.max_tokens > 0u &&
+                        !slot.req.grammar && !slot.req.sampler.has_penalties() &&
+                        slot.req.max_tokens > 1u &&
                         (model_.has_dflash2() ||
+                         model_.has_gemma4_assistant() ||
                          (slot.req.sampler.temperature <= 0.0f &&
                           cfg.final_logit_softcapping <= 0.0f &&
                           ((model_.has_native_mtp() && model_.mtp_draft_k() > 0u) ||

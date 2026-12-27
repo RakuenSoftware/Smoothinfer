@@ -1,6 +1,7 @@
 #include "model/rad.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -15,6 +16,7 @@
 
 #include "core/json.h"
 #include "core/log.h"
+#include "core/thread_pool.h"
 #include "model/safetensors.h"
 #include "smoothinfer/quant.h"
 
@@ -555,6 +557,9 @@ StatusOr<std::unique_ptr<ModelArchive>> load_rad(const std::string& path) {
     auto range_ok = [&](uint64_t off, uint64_t bytes) -> bool {
         return off <= mm.size() && bytes <= mm.size() - off;
     };
+    auto table_range_ok = [&](uint64_t off, uint64_t count, uint64_t elem_bytes) -> bool {
+        return elem_bytes > 0 && count <= mm.size() / elem_bytes && range_ok(off, count * elem_bytes);
+    };
     if (hdr.str_bytes == 0 || !range_ok(hdr.str_off, hdr.str_bytes) ||
         mm.data()[hdr.str_off + hdr.str_bytes - 1] != 0) {
         return Status::invalid_argument("Invalid or non-NUL-terminated .rad string table");
@@ -566,10 +571,10 @@ StatusOr<std::unique_ptr<ModelArchive>> load_rad(const std::string& path) {
         return std::string(reinterpret_cast<const char*>(mm.data() + hdr.str_off + off));
     };
 
-    if (!range_ok(hdr.meta_off, hdr.meta_count * sizeof(RadFileKV)) ||
-        !range_ok(hdr.dir_off, hdr.dir_count * sizeof(RadFileEntry)) ||
-        !range_ok(hdr.plane_off, hdr.plane_count * sizeof(RadFilePlane)) ||
-        !range_ok(hdr.enc_off, hdr.enc_count * sizeof(RadEncoding))) {
+    if (!table_range_ok(hdr.meta_off, hdr.meta_count, sizeof(RadFileKV)) ||
+        !table_range_ok(hdr.dir_off, hdr.dir_count, sizeof(RadFileEntry)) ||
+        !table_range_ok(hdr.plane_off, hdr.plane_count, sizeof(RadFilePlane)) ||
+        !table_range_ok(hdr.enc_off, hdr.enc_count, sizeof(RadEncoding))) {
         return Status::invalid_argument("Corrupt .rad table bounds in " + path);
     }
 
@@ -674,9 +679,77 @@ StatusOr<std::unique_ptr<ModelArchive>> load_rad(const std::string& path) {
         cfg.norm_topk_prob = (it2->second != 0);
     }
 
-    if (auto it = kv_s.find("hidden_act"); it != kv_s.end() && it->second.find("gelu") != std::string::npos) {
+    auto read_s = [&](std::initializer_list<const char*> keys) -> std::string {
+        for (const char* k : keys) {
+            if (auto it = kv_s.find(k); it != kv_s.end() && !it->second.empty()) return it->second;
+        }
+        return {};
+    };
+    auto read_bool = [&](std::initializer_list<const char*> keys, bool& dst) {
+        for (const char* k : keys) {
+            if (auto it = kv_i.find(k); it != kv_i.end()) { dst = (it->second != 0); return; }
+            if (auto it = kv_s.find(k); it != kv_s.end()) {
+                if (it->second == "1" || it->second == "true") { dst = true; return; }
+                if (it->second == "0" || it->second == "false") { dst = false; return; }
+            }
+        }
+    };
+
+    if (const std::string ha = read_s({"hidden_act", "hidden_activation", "text_config.hidden_activation"});
+        ha.find("gelu") != std::string::npos) {
         cfg.use_gelu = true;
     }
+
+    // Parse per-layer types (e.g. Gemma 4 "sliding_attention ... full_attention", Qwen3.5/Qwen4 "linear_attention ...")
+    if (const std::string lt = read_s({"layer_types", "text_config.layer_types"}); !lt.empty()) {
+        std::istringstream iss(lt);
+        std::string tok_s;
+        std::vector<uint8_t> lin_vec, full_vec;
+        bool any_lin = false, any_win = false;
+        while (iss >> tok_s) {
+            const bool is_lin = (tok_s == "linear_attention" || tok_s.find("gdn") != std::string::npos ||
+                                 tok_s.find("mamba") != std::string::npos || tok_s.find("ssm") != std::string::npos);
+            const bool is_full = (tok_s == "full_attention");
+            if (is_lin) any_lin = true;
+            if (tok_s == "sliding_attention") any_win = true;
+            lin_vec.push_back(is_lin ? 1u : 0u);
+            full_vec.push_back(is_full ? 1u : 0u);
+        }
+        if (any_lin) cfg.layer_is_gdn = std::move(lin_vec);
+        if (any_win) cfg.layer_is_full_attn = std::move(full_vec);
+    }
+
+    read_bool({"attention_k_eq_v", "text_config.attention_k_eq_v"}, cfg.attn_k_eq_v);
+    bool use_double_wide_mlp = false;
+    read_bool({"use_double_wide_mlp", "text_config.use_double_wide_mlp"}, use_double_wide_mlp);
+    uint32_t global_head_dim = 0u, num_global_kv_heads = 0u, num_kv_shared = 0u, g4_ple_dim = 0u;
+    read_i({"global_head_dim", "text_config.global_head_dim"}, global_head_dim);
+    read_i({"num_global_key_value_heads", "text_config.num_global_key_value_heads"}, num_global_kv_heads);
+    read_i({"num_kv_shared_layers", "text_config.num_kv_shared_layers"}, num_kv_shared);
+    read_i({"hidden_size_per_layer_input", "text_config.hidden_size_per_layer_input"}, g4_ple_dim);
+    bool enable_moe_block = false;
+    read_bool({"enable_moe_block", "text_config.enable_moe_block"}, enable_moe_block);
+
+    float slide_rope_theta = 0.0f, full_rope_theta = 0.0f;
+    float slide_partial_rotary = 0.0f, full_partial_rotary = 0.0f;
+    read_f({"rope_parameters.sliding_attention.rope_theta", "text_config.rope_parameters.sliding_attention.rope_theta"}, slide_rope_theta);
+    read_f({"rope_parameters.full_attention.rope_theta", "text_config.rope_parameters.full_attention.rope_theta"}, full_rope_theta);
+    read_f({"rope_parameters.sliding_attention.partial_rotary_factor", "text_config.rope_parameters.sliding_attention.partial_rotary_factor"}, slide_partial_rotary);
+    read_f({"rope_parameters.full_attention.partial_rotary_factor", "text_config.rope_parameters.full_attention.partial_rotary_factor"}, full_partial_rotary);
+    const bool slide_rope_prop = (read_s({"rope_parameters.sliding_attention.rope_type", "text_config.rope_parameters.sliding_attention.rope_type"}) == "proportional");
+    const bool full_rope_prop  = (read_s({"rope_parameters.full_attention.rope_type", "text_config.rope_parameters.full_attention.rope_type"}) == "proportional");
+
+    // Multi-EOS token IDs (space-separated strings like "1 106" or "1 106 50")
+    for (const char* ek : {"eos_token_id", "text_config.eos_token_id", "generation.eos_token_id"}) {
+        if (auto it = kv_s.find(ek); it != kv_s.end()) {
+            std::istringstream iss(it->second);
+            int32_t eid = -1;
+            while (iss >> eid) {
+                if (eid >= 0 && !cfg.is_eos_token(eid)) cfg.eos_token_ids.push_back(eid);
+            }
+        }
+    }
+
     if (cfg.arch == "gemma4") {
         cfg.use_gelu = true;
         cfg.rms_norm_add_one = false;
@@ -687,10 +760,65 @@ StatusOr<std::unique_ptr<ModelArchive>> load_rad(const std::string& path) {
         if (cfg.hidden_size > 0 && cfg.embedding_scale == 1.0f) {
             cfg.embedding_scale = std::sqrt(static_cast<float>(cfg.hidden_size));
         }
-        if (cfg.sliding_window > 0 && cfg.sliding_window_pattern == 0) cfg.sliding_window_pattern = 6;
-        if (cfg.is_moe()) {
+        if (cfg.sliding_window > 0 && cfg.sliding_window_pattern == 0 && cfg.layer_is_full_attn.empty()) {
+            cfg.sliding_window_pattern = 6;
+        }
+        if (enable_moe_block || cfg.is_moe()) {
             cfg.parallel_dense_and_moe = true;
             cfg.gemma4_router = true;
+            cfg.norm_topk_prob = true;
+        }
+        if (cfg.num_layers > 0u) {
+            const uint32_t sl_hd = (cfg.head_dim > 0u) ? cfg.head_dim : 256u;
+            const uint32_t gl_hd = (global_head_dim > 0u) ? global_head_dim : sl_hd;
+            const uint32_t sl_kv = (cfg.num_kv_heads > 0u) ? cfg.num_kv_heads : cfg.num_heads;
+            const uint32_t gl_kv = (num_global_kv_heads > 0u) ? num_global_kv_heads : sl_kv;
+            const float sl_th = (slide_rope_theta > 0.0f) ? slide_rope_theta : ((cfg.rope_theta > 0.0f) ? cfg.rope_theta : 10000.0f);
+            const float gl_th = (full_rope_theta > 0.0f) ? full_rope_theta : 1000000.0f;
+            const uint32_t sl_rdim = (slide_partial_rotary > 0.0f && slide_partial_rotary < 1.0f)
+                ? static_cast<uint32_t>(std::lround(sl_hd * slide_partial_rotary)) : sl_hd;
+            const uint32_t gl_rdim = (full_partial_rotary > 0.0f && full_partial_rotary < 1.0f)
+                ? static_cast<uint32_t>(std::lround(gl_hd * full_partial_rotary)) : gl_hd;
+            cfg.layer_head_dim.resize(cfg.num_layers);
+            cfg.layer_kv_heads.resize(cfg.num_layers);
+            cfg.layer_rope_theta.resize(cfg.num_layers);
+            cfg.layer_rope_dim.resize(cfg.num_layers);
+            cfg.layer_rope_proportional.resize(cfg.num_layers);
+            for (uint32_t l = 0u; l < cfg.num_layers; ++l) {
+                const bool full = cfg.is_full_attn_layer(l);
+                cfg.layer_head_dim[l] = full ? gl_hd : sl_hd;
+                cfg.layer_kv_heads[l] = full ? gl_kv : sl_kv;
+                cfg.layer_rope_theta[l] = full ? gl_th : sl_th;
+                cfg.layer_rope_dim[l] = full ? gl_rdim : sl_rdim;
+                cfg.layer_rope_proportional[l] = (full ? (full_rope_prop || gl_rdim < gl_hd) : slide_rope_prop) ? 1u : 0u;
+            }
+            if (g4_ple_dim > 0u) cfg.gemma4_ple_dim = g4_ple_dim;
+            if (num_kv_shared > 0u && num_kv_shared < cfg.num_layers) {
+                cfg.num_kv_shared_layers = num_kv_shared;
+                const uint32_t n_own = cfg.num_layers - num_kv_shared;
+                cfg.layer_kv_source.resize(cfg.num_layers);
+                for (uint32_t l = 0u; l < cfg.num_layers; ++l) {
+                    if (l < n_own) {
+                        cfg.layer_kv_source[l] = l;
+                    } else {
+                        const bool want_full = cfg.is_full_attn_layer(l);
+                        uint32_t src = n_own - 1u;
+                        for (int64_t k = static_cast<int64_t>(n_own) - 1; k >= 0; --k) {
+                            if (cfg.is_full_attn_layer(static_cast<uint32_t>(k)) == want_full) {
+                                src = static_cast<uint32_t>(k);
+                                break;
+                            }
+                        }
+                        cfg.layer_kv_source[l] = src;
+                    }
+                }
+                if (use_double_wide_mlp && cfg.intermediate_size > 0u) {
+                    cfg.layer_ffn_len.resize(cfg.num_layers, cfg.intermediate_size);
+                    for (uint32_t l = n_own; l < cfg.num_layers; ++l) {
+                        cfg.layer_ffn_len[l] = cfg.intermediate_size * 2u;
+                    }
+                }
+            }
         }
     } else if (cfg.arch.rfind("gemma", 0) == 0) {
         cfg.use_gelu = true;
@@ -742,7 +870,7 @@ StatusOr<std::unique_ptr<ModelArchive>> load_rad(const std::string& path) {
         }
 
         if (vh.n_tokens > 0 && vh.tok_text_off != 0u) {
-            if (!range_ok(vh.tok_text_off, static_cast<uint64_t>(vh.n_tokens) * sizeof(uint64_t))) {
+            if (!table_range_ok(vh.tok_text_off, vh.n_tokens, sizeof(uint64_t))) {
                 return Status::invalid_argument("Corrupt .rad vocab tok_text array");
             }
             tok.vocab.reserve(vh.n_tokens);
@@ -755,14 +883,14 @@ StatusOr<std::unique_ptr<ModelArchive>> load_rad(const std::string& path) {
             }
         }
         if (vh.n_tokens > 0 && vh.tok_score_off != 0u) {
-            if (!range_ok(vh.tok_score_off, static_cast<uint64_t>(vh.n_tokens) * sizeof(float))) {
+            if (!table_range_ok(vh.tok_score_off, vh.n_tokens, sizeof(float))) {
                 return Status::invalid_argument("Corrupt .rad vocab tok_score array");
             }
             tok.scores.resize(vh.n_tokens);
             std::memcpy(tok.scores.data(), mm.data() + vh.tok_score_off, vh.n_tokens * sizeof(float));
         }
         if (vh.n_tokens > 0 && vh.tok_type_off != 0u &&
-            range_ok(vh.tok_type_off, static_cast<uint64_t>(vh.n_tokens) * sizeof(int32_t))) {
+            table_range_ok(vh.tok_type_off, vh.n_tokens, sizeof(int32_t))) {
             for (uint32_t i = 0; i < vh.n_tokens; ++i) {
                 int32_t tt = 0;
                 std::memcpy(&tt, mm.data() + vh.tok_type_off + i * sizeof(int32_t), sizeof(int32_t));
@@ -770,7 +898,7 @@ StatusOr<std::unique_ptr<ModelArchive>> load_rad(const std::string& path) {
             }
         }
         if (vh.n_merges > 0 && vh.merge_off != 0u) {
-            if (!range_ok(vh.merge_off, static_cast<uint64_t>(vh.n_merges) * 2u * sizeof(uint32_t))) {
+            if (!table_range_ok(vh.merge_off, vh.n_merges, 2u * sizeof(uint32_t))) {
                 return Status::invalid_argument("Corrupt .rad vocab merges array");
             }
             tok.merges.reserve(vh.n_merges);
@@ -783,7 +911,7 @@ StatusOr<std::unique_ptr<ModelArchive>> load_rad(const std::string& path) {
             }
         }
         if (vh.n_steps > 0 && vh.step_off != 0u) {
-            if (!range_ok(vh.step_off, static_cast<uint64_t>(vh.n_steps) * sizeof(RadVocabStep))) {
+            if (!table_range_ok(vh.step_off, vh.n_steps, sizeof(RadVocabStep))) {
                 return Status::invalid_argument("Corrupt .rad vocab steps array");
             }
             for (uint32_t i = 0; i < vh.n_steps; ++i) {
@@ -791,6 +919,9 @@ StatusOr<std::unique_ptr<ModelArchive>> load_rad(const std::string& path) {
                 std::memcpy(&st, mm.data() + vh.step_off + i * sizeof(RadVocabStep), sizeof(st));
                 if (st.kind == kRadPreByteLevel) tok.byte_level_bpe = true;
             }
+        }
+        if (cfg.arch == "gemma4" && !tok.byte_level_bpe) {
+            tok.spm_space_bpe = true;
         }
         cfg.bos_token_id = tok.bos_id;
         cfg.eos_token_id = tok.eos_id;
@@ -823,7 +954,7 @@ StatusOr<std::unique_ptr<ModelArchive>> load_rad(const std::string& path) {
         }
         const RadEncoding& enc = encs[ent.enc];
         if (ent.n_planes != static_cast<uint32_t>(enc.n_planes) ||
-            ent.plane_first + ent.n_planes > hdr.plane_count) {
+            ent.plane_first > hdr.plane_count || ent.n_planes > hdr.plane_count - ent.plane_first) {
             return Status::invalid_argument("RAD weight '" + *name_or + "' has invalid plane range");
         }
 
@@ -831,8 +962,16 @@ StatusOr<std::unique_ptr<ModelArchive>> load_rad(const std::string& path) {
         shape.reserve(ent.rank);
         int64_t rows = 1;
         for (uint32_t d = 0; d < ent.rank; ++d) {
+            if (ent.shape[d] <= 0) {
+                return Status::invalid_argument("RAD weight '" + *name_or + "' has non-positive dimension");
+            }
             shape.push_back(ent.shape[d]);
-            if (d + 1 < ent.rank) rows *= ent.shape[d];
+            if (d + 1 < ent.rank) {
+                if (rows > std::numeric_limits<int64_t>::max() / ent.shape[d]) {
+                    return Status::invalid_argument("RAD weight '" + *name_or + "' shape overflow");
+                }
+                rows *= ent.shape[d];
+            }
         }
         const int64_t cols = ent.shape[ent.rank - 1];
 
@@ -941,6 +1080,116 @@ StatusOr<std::unique_ptr<ModelArchive>> load_rad(const std::string& path) {
             continue;
         }
 
+        // Fast Path B3: Affine symmetric INT8 (codes=I8 [1x1], scale=BF16/F16/F32 [br, bc] with bc%32==0, no transform)
+        // -> LOSSLESS parallel repack directly to native Q8_0 (1.06 B/elem, zero requant error, 2x smaller than F16)!
+        if (is_affine && enc.n_planes == 2 && enc.transform[0] == '\0' && shape.size() >= 2 &&
+            enc.plane[0].dtype == RAD_I8 && enc.plane[0].block[0] == 1 && enc.plane[0].block[1] == 1 &&
+            std::strncmp(enc.plane[1].role, "scale", kRadEncStr) == 0 &&
+            (enc.plane[1].dtype == RAD_BF16 || enc.plane[1].dtype == RAD_F16 || enc.plane[1].dtype == RAD_F32) &&
+            (enc.plane[1].block[1] == 0 || (enc.plane[1].block[1] >= 32 && (enc.plane[1].block[1] % 32) == 0)) &&
+            cols > 0 && (cols % 32) == 0) {
+            const std::size_t nb = static_cast<std::size_t>(cols) >> 5u;
+            const std::size_t row_q8_bytes = nb * sizeof(BlockQ8_0);
+            std::vector<uint8_t> q8_buf(static_cast<std::size_t>(rows) * row_q8_bytes);
+            const PlaneView& codes = views[0];
+            const PlaneView& sc = views[1];
+            const int64_t sbr = sc.desc->block[0];
+            const int64_t sbc = sc.desc->block[1];
+            auto pack_rows = [&](std::size_t rb_i, std::size_t re_i) {
+                for (std::size_t r = rb_i; r < re_i; ++r) {
+                    const int64_t sr = (sbr > 0) ? (static_cast<int64_t>(r) / sbr) : 0;
+                    const uint8_t* src_row = codes.data + static_cast<int64_t>(r) * codes.row_bytes;
+                    auto* dst_b = reinterpret_cast<BlockQ8_0*>(q8_buf.data() + r * row_q8_bytes);
+                    for (std::size_t b = 0; b < nb; ++b) {
+                        const int64_t sc_col = (sbc > 0) ? (static_cast<int64_t>(b * 32u) / sbc) : 0;
+                        dst_b[b].d = f32_to_f16(sc.at(sr, sc_col));
+                        std::memcpy(dst_b[b].qs, src_row + b * 32u, 32u);
+                    }
+                }
+            };
+            if (static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols) >= 65536u) {
+                static ThreadPool rad_pool;
+                rad_pool.parallel_for(static_cast<std::size_t>(rows), pack_rows);
+            } else {
+                pack_rows(0u, static_cast<std::size_t>(rows));
+            }
+            archive->owned_buffers.push_back(std::make_shared<std::vector<uint8_t>>(std::move(q8_buf)));
+            WeightTensor wt;
+            wt.name = *name_or;
+            wt.dtype = DType::Q8_0;
+            wt.shape = std::move(shape);
+            wt.data = archive->owned_buffers.back()->data();
+            wt.nbytes = archive->owned_buffers.back()->size();
+            archive->tensors.emplace(wt.name, std::move(wt));
+            ++n_affine;
+            continue;
+        }
+
+        // Fast Path B4: Affine block-scaled FP8 E4M3 (codes=F8E4M3 [1x1], scale=BF16/F16/F32 [br, bc] with bc%32==0)
+        // -> Parallel repack directly to native Q8_0 (1.06 B/elem, 7-bit mantissa > FP8 3-bit, 2x smaller than F16)!
+        if (is_affine && enc.n_planes == 2 && enc.transform[0] == '\0' && shape.size() >= 2 &&
+            enc.plane[0].dtype == RAD_F8E4M3 && enc.plane[0].block[0] == 1 && enc.plane[0].block[1] == 1 &&
+            std::strncmp(enc.plane[1].role, "scale", kRadEncStr) == 0 &&
+            (enc.plane[1].dtype == RAD_BF16 || enc.plane[1].dtype == RAD_F16 || enc.plane[1].dtype == RAD_F32) &&
+            (enc.plane[1].block[1] == 0 || (enc.plane[1].block[1] >= 32 && (enc.plane[1].block[1] % 32) == 0)) &&
+            cols > 0 && (cols % 32) == 0) {
+            static const std::array<float, 256> fp8_lut = []() {
+                std::array<float, 256> lut{};
+                for (int v = 0; v < 256; ++v) lut[static_cast<std::size_t>(v)] = fp8_e4m3_to_f32(static_cast<uint8_t>(v));
+                return lut;
+            }();
+            const std::size_t nb = static_cast<std::size_t>(cols) >> 5u;
+            const std::size_t row_q8_bytes = nb * sizeof(BlockQ8_0);
+            std::vector<uint8_t> q8_buf(static_cast<std::size_t>(rows) * row_q8_bytes);
+            const PlaneView& codes = views[0];
+            const PlaneView& sc = views[1];
+            const int64_t sbr = sc.desc->block[0];
+            const int64_t sbc = sc.desc->block[1];
+            auto pack_rows = [&](std::size_t rb_i, std::size_t re_i) {
+                for (std::size_t r = rb_i; r < re_i; ++r) {
+                    const int64_t sr = (sbr > 0) ? (static_cast<int64_t>(r) / sbr) : 0;
+                    const uint8_t* src_row = codes.data + static_cast<int64_t>(r) * codes.row_bytes;
+                    auto* dst_b = reinterpret_cast<BlockQ8_0*>(q8_buf.data() + r * row_q8_bytes);
+                    for (std::size_t b = 0; b < nb; ++b) {
+                        const int64_t sc_col = (sbc > 0) ? (static_cast<int64_t>(b * 32u) / sbc) : 0;
+                        const float k = sc.at(sr, sc_col);
+                        const uint8_t* sb = src_row + b * 32u;
+                        float fv[32];
+                        float amax = 0.0f;
+                        for (int j = 0; j < 32; ++j) {
+                            const float v = fp8_lut[sb[j]] * k;
+                            fv[j] = v;
+                            const float av = std::fabs(v);
+                            if (av > amax) amax = av;
+                        }
+                        const float d = amax / 127.0f;
+                        const float id = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+                        dst_b[b].d = f32_to_f16(d);
+                        for (int j = 0; j < 32; ++j) {
+                            const int q = std::clamp<int>(static_cast<int>(std::lround(fv[j] * id)), -127, 127);
+                            dst_b[b].qs[j] = static_cast<int8_t>(q);
+                        }
+                    }
+                }
+            };
+            if (static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols) >= 65536u) {
+                static ThreadPool rad_pool;
+                rad_pool.parallel_for(static_cast<std::size_t>(rows), pack_rows);
+            } else {
+                pack_rows(0u, static_cast<std::size_t>(rows));
+            }
+            archive->owned_buffers.push_back(std::make_shared<std::vector<uint8_t>>(std::move(q8_buf)));
+            WeightTensor wt;
+            wt.name = *name_or;
+            wt.dtype = DType::Q8_0;
+            wt.shape = std::move(shape);
+            wt.data = archive->owned_buffers.back()->data();
+            wt.nbytes = archive->owned_buffers.back()->size();
+            archive->tensors.emplace(wt.name, std::move(wt));
+            ++n_affine;
+            continue;
+        }
+
         // General Path: Plain non-native or Affine encoding -> decode via exact RAD affine decoder!
         if (!is_plain && !is_affine) {
             return Status::unimplemented("Unsupported custom .rad scheme '" +
@@ -1009,6 +1258,21 @@ StatusOr<std::unique_ptr<ModelArchive>> load_rad(const std::string& path) {
     if (archive->tokenizer.vocab.empty()) {
         load_sibling_tokenizer(std::filesystem::path(path).parent_path().string(),
                                archive->tokenizer, cfg);
+    }
+
+    {
+        uint64_t layer_b = 0;
+        for (const auto& [tn, wt] : archive->tensors) {
+            if (tn.rfind("blk.", 0) == 0 || tn.rfind("model.layers.", 0) == 0 ||
+                tn.rfind("model.language_model.layers.", 0) == 0) {
+                layer_b += wt.nbytes;
+            }
+        }
+        cfg.total_layer_bytes = layer_b;
+        if (const auto* lm = archive->find_tensor("output.weight")) cfg.lm_head_bytes = lm->nbytes;
+        else if (const auto* lm2 = archive->find_tensor("lm_head.weight")) cfg.lm_head_bytes = lm2->nbytes;
+        else if (const auto* em = archive->find_tensor("token_embd.weight")) cfg.lm_head_bytes = em->nbytes;
+        else if (const auto* em2 = archive->find_tensor("model.embed_tokens.weight")) cfg.lm_head_bytes = em2->nbytes;
     }
 
     SI_LOG_INFO("Loaded RAD '%s': arch=%s layers=%u hidden=%u vocab=%u tensors=%zu (plain=%zu mxfp4=%zu affine=%zu, %.1f MiB)",

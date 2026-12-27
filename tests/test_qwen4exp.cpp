@@ -417,6 +417,23 @@ void test_synthetic_qwen4exp_end_to_end() {
             std::printf("Qwen4Exp %s vs CPU max logit diff: %.6f\n", dev->info().id.c_str(), gpu_diff);
             CHECK(gpu_diff < 5e-4f, "Qwen4Exp GPU vs CPU exact parity");
         }
+        // Regression test: greedy generate() (temp=0) captures single-GPU decode graph with
+        // op_argmax_batch_launch + op_argmax_batch_read and runs forward_decode_greedy_fast across
+        // >=8 steps. Any missing op_argmax_batch_read or state double-step immediately diverges!
+        {
+            (*m_cpu)->reset_kv();
+            (*m_cpu)->reset_recurrent_state();
+            (*m_gpu)->reset_kv();
+            (*m_gpu)->reset_recurrent_state();
+            si::SamplerConfig greedy{};
+            greedy.temperature = 0.0f;
+            auto cpu_gen = (*m_cpu)->generate(prompt, 10u, greedy);
+            auto gpu_gen = (*m_gpu)->generate(prompt, 10u, greedy);
+            CHECK(cpu_gen.is_ok() && gpu_gen.is_ok(), "Qwen4Exp greedy generate() ok on CPU and GPU");
+            if (cpu_gen && gpu_gen) {
+                CHECK(*cpu_gen == *gpu_gen, "Qwen4Exp GPU graph greedy-fast decode matches CPU token-for-token");
+            }
+        }
         // Verify universal Regime 2 (Full-RAM + Hot-VRAM) and Regime 3 (VRAM -> RAM -> NVMe) on gated MoE!
         if (dev->info().id.rfind("cuda:", 0) == 0) {
             ::setenv("SI_GPU_EXP_CACHE_SLOTS", "2", 1);

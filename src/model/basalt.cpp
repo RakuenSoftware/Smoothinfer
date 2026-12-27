@@ -879,8 +879,17 @@ StatusOr<std::unique_ptr<ModelArchive>> load_basalt(const std::string& path) {
                 auto dt_or = ggml_type_to_dtype(gtype);
                 if (!dt_or) return dt_or.status();
                 wt.dtype = *dt_or;
-                wt.data = gguf_sec->data + off;
-                wt.nbytes = static_cast<std::size_t>(nb);
+                const uint8_t* raw_p = gguf_sec->data + off;
+                const std::size_t nbs = static_cast<std::size_t>(nb);
+                const std::size_t req_align = (wt.dtype == DType::F32 || wt.dtype == DType::I32) ? 4u
+                                            : (wt.dtype == DType::F16 || wt.dtype == DType::BF16) ? 2u : 1u;
+                if ((reinterpret_cast<std::uintptr_t>(raw_p) & (req_align - 1u)) != 0u && nbs > 0u) {
+                    archive->owned_buffers.push_back(std::make_shared<std::vector<uint8_t>>(raw_p, raw_p + nbs));
+                    wt.data = archive->owned_buffers.back()->data();
+                } else {
+                    wt.data = raw_p;
+                }
+                wt.nbytes = nbs;
             }
             archive->tensors.emplace(wt.name, std::move(wt));
             ++n_gguf;

@@ -110,7 +110,8 @@ std::vector<FleetModelInfo> FleetScheduler::list_models() const {
         info.hidden_size = cfg.hidden_size;
         info.vocab_size = cfg.vocab_size;
         info.is_moe = cfg.is_moe();
-        info.has_speculative_draft = (s->draft_model != nullptr);
+        info.has_speculative_draft =
+            (s->draft_model != nullptr || s->model->has_dflash2() || s->model->has_gemma4_assistant());
         info.has_recurrent_state = s->model->has_recurrent_state();
         info.max_seq_len = s->model->kv_cache().max_seq_len();
         info.max_kv_slots = s->session_cache ? cfg_.max_kv_slots : 1u;
@@ -564,13 +565,21 @@ StatusOr<GenerationResult> FleetScheduler::execute_generation(ModelSlot& slot,
         return res;
     }
 
-    // Native single-request speculative fast path (Qwen4 blk.40 GPU-MTP + Hybrid Suffix, NemoChonk Lossless Suffix):
+    // Native single-request speculative fast path (DFlash2, Gemma 4 Unified Assistant,
+    // Qwen4 blk.40 GPU-MTP + Hybrid Suffix, NemoChonk Lossless Suffix):
     // Activates whenever no external draft model, grammar, or multi-session pin is requested.
     const bool use_native_spec =
-        !slot.draft_model && req.session_id.empty() && !req.grammar && max_toks > 0u &&
-        req.sampler.temperature <= 0.0f && cfg.final_logit_softcapping <= 0.0f &&
-        ((model.has_native_mtp() && model.mtp_draft_k() > 0u) || model.has_gpu_expert_cache());
+        !slot.draft_model && req.session_id.empty() && !req.grammar &&
+        !req.sampler.has_penalties() && max_toks > 1u &&
+        (model.has_dflash2() ||
+         model.has_gemma4_assistant() ||
+         (req.sampler.temperature <= 0.0f && cfg.final_logit_softcapping <= 0.0f &&
+          ((model.has_native_mtp() && model.mtp_draft_k() > 0u) || model.has_gpu_expert_cache())));
     if (use_native_spec) {
+        if (slot.session_cache) {
+            Status pst = slot.session_cache->prepare_for_untracked_generate(model);
+            if (!pst) return pst;
+        }
         GenerationResult res;
         res.model_id = slot.id;
         res.prompt_tokens = static_cast<uint32_t>(prompt_ids.size());

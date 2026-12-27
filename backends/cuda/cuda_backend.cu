@@ -461,7 +461,8 @@ k_argmax_batch_stage1(const float* __restrict__ X, float* __restrict__ OutVal, i
 
 __global__ void __launch_bounds__(128)
 k_argmax_batch_stage2(const float* __restrict__ InVal, const int32_t* __restrict__ InIdx,
-                      int32_t* __restrict__ OutIdx, uint32_t rows, uint32_t n) {
+                      int32_t* __restrict__ OutIdx, float* __restrict__ OutVal,
+                      uint32_t rows, uint32_t n) {
     const uint32_t row = blockIdx.x;
     if (row >= rows) return;
     const uint32_t tid  = threadIdx.x;
@@ -487,6 +488,7 @@ k_argmax_batch_stage2(const float* __restrict__ InVal, const int32_t* __restrict
             if (s_v[w] > gv || (s_v[w] == gv && s_i[w] < gi)) { gv = s_v[w]; gi = s_i[w]; }
         }
         OutIdx[row] = gi;
+        if (OutVal) OutVal[row] = gv;
     }
 }
 
@@ -1046,7 +1048,9 @@ public:
         (void)cudaMalloc(&d_argmax_val_, 16u * 128u * sizeof(float));
         (void)cudaMalloc(&d_argmax_idx_, 16u * 128u * sizeof(int32_t));
         (void)cudaMalloc(&d_argmax_out_, 16u * sizeof(int32_t));
+        (void)cudaMalloc(&d_argmax_out_val_, 16u * sizeof(float));
         (void)cudaMallocHost(&h_argmax_pinned_, 16u * sizeof(int32_t));
+        (void)cudaMallocHost(&h_argmax_val_pinned_, 16u * sizeof(float));
         (void)cudaMalloc(&d_lf_rows_, 16u * sizeof(LogitFilterRow));
         (void)cudaMallocHost(&h_lf_rows_pinned_, 16u * sizeof(LogitFilterRow));
 
@@ -1197,7 +1201,9 @@ public:
         if (d_argmax_val_) cudaFree(d_argmax_val_);
         if (d_argmax_idx_) cudaFree(d_argmax_idx_);
         if (d_argmax_out_) cudaFree(d_argmax_out_);
+        if (d_argmax_out_val_) cudaFree(d_argmax_out_val_);
         if (h_argmax_pinned_) cudaFreeHost(h_argmax_pinned_);
+        if (h_argmax_val_pinned_) cudaFreeHost(h_argmax_val_pinned_);
         if (d_lf_rows_) cudaFree(d_lf_rows_);
         if (h_lf_rows_pinned_) cudaFreeHost(h_lf_rows_pinned_);
     }
@@ -5138,7 +5144,8 @@ public:
 
     Status op_argmax_batch_launch(Stream&, const Buffer& x, uint32_t rows, uint32_t count) override {
         if (rows == 0u || rows > 16u || count == 0u ||
-            !d_argmax_val_ || !d_argmax_idx_ || !d_argmax_out_ || !h_argmax_pinned_) {
+            !d_argmax_val_ || !d_argmax_idx_ || !d_argmax_out_ || !d_argmax_out_val_ ||
+            !h_argmax_pinned_ || !h_argmax_val_pinned_) {
             return Status::unimplemented("cuda op_argmax_batch_launch unavailable");
         }
         cudaSetDevice(dev_id_);
@@ -5149,13 +5156,28 @@ public:
         Status st = check_launch();
         if (!st) return st;
         k_argmax_batch_stage2<<<rows, 128u, 0, stream_->handle()>>>(
-            d_argmax_val_, d_argmax_idx_, d_argmax_out_, rows, blocks);
+            d_argmax_val_, d_argmax_idx_, d_argmax_out_, d_argmax_out_val_, rows, blocks);
         st = check_launch();
         if (!st) return st;
         cudaError_t e = cudaMemcpyAsync(h_argmax_pinned_, d_argmax_out_,
                                         static_cast<std::size_t>(rows) * sizeof(int32_t),
                                         cudaMemcpyDeviceToHost, stream_->handle());
+        if (e != cudaSuccess) return Status::device_error(cuda_err_str(e));
+        e = cudaMemcpyAsync(h_argmax_val_pinned_, d_argmax_out_val_,
+                            static_cast<std::size_t>(rows) * sizeof(float),
+                            cudaMemcpyDeviceToHost, stream_->handle());
         return e == cudaSuccess ? Status::ok() : Status::device_error(cuda_err_str(e));
+    }
+
+    Status op_argmax_batch_read(Stream&, uint32_t rows, int32_t* out_ids, float* out_vals) override {
+        if (rows == 0u || rows > 16u || !h_argmax_pinned_ || !h_argmax_val_pinned_) {
+            return Status::invalid_argument("cuda op_argmax_batch_read invalid");
+        }
+        Status st = stream_->synchronize();
+        if (!st) return st;
+        if (out_ids) std::memcpy(out_ids, h_argmax_pinned_, static_cast<std::size_t>(rows) * sizeof(int32_t));
+        if (out_vals) std::memcpy(out_vals, h_argmax_val_pinned_, static_cast<std::size_t>(rows) * sizeof(float));
+        return Status::ok();
     }
 
     Status read_argmax_results(Stream&, int32_t* dst, uint32_t rows) override {
@@ -6061,7 +6083,9 @@ private:
     float* d_argmax_val_ = nullptr;
     int32_t* d_argmax_idx_ = nullptr;
     int32_t* d_argmax_out_ = nullptr;
+    float* d_argmax_out_val_ = nullptr;
     int32_t* h_argmax_pinned_ = nullptr;
+    float* h_argmax_val_pinned_ = nullptr;
     LogitFilterRow* d_lf_rows_ = nullptr;
     LogitFilterRow* h_lf_rows_pinned_ = nullptr;
     static constexpr uint32_t kMaxProfRecs = 1024u;

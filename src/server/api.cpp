@@ -410,7 +410,9 @@ bool parse_tool_call_payload(std::string_view payload, const std::string& id, Pa
 }
 
 // Incremental tag parser handling <think>...</think>, [THINK]...[/THINK],
-// Gemma 4 <|channel>thought...<channel|>, Muse Glimmer to=self<|message|>...<|eom|>,
+// Gemma 4 <|channel>thought...<channel|>, Inkling 2 <|content_thought|>...<|content_text|>,
+// Muse Glimmer (to=self<|message|>...<|eom|>, to=user<|message|>),
+// OpenAI Harmony (<|channel|>analysis<|message|>...<|end|>, <|channel|>final<|message|>),
 // <tool_call>...</tool_call>, and Mistral [TOOL_CALLS][...] cleanly even when tags
 // are split across arbitrary streaming token boundaries.
 class StreamTagParser {
@@ -420,7 +422,9 @@ public:
         ThinkingXml,
         ThinkingMistral,
         ThinkingGemma4,
+        ThinkingInkling,
         ThinkingMuse,
+        ThinkingHarmony,
         ToolCallXml,
         ToolCallMistral
     };
@@ -462,7 +466,9 @@ private:
     }
 
     bool emit_text(std::string_view s) {
-        return s.empty() || !cb_.on_text || cb_.on_text(s);
+        if (s.empty()) return true;
+        at_turn_start_ = false;
+        return !cb_.on_text || cb_.on_text(s);
     }
     bool emit_thinking(std::string_view s) {
         return s.empty() || !cb_.on_thinking || cb_.on_thinking(s);
@@ -500,65 +506,82 @@ private:
         static constexpr std::string_view kMThinkClose     = "[/THINK]";
         static constexpr std::string_view kG4ThinkOpen     = "<|channel>thought";
         static constexpr std::string_view kG4ThinkClose    = "<channel|>";
+        static constexpr std::string_view kInkThinkOpen    = "<|content_thought|>";
+        static constexpr std::string_view kInkThinkClose   = "<|content_text|>";
         static constexpr std::string_view kMuseSelfFull    = "<|start|>assistant to=self<|message|>";
+        static constexpr std::string_view kMuseSelfBare    = "to=self<|message|>";
         static constexpr std::string_view kMuseUserFull    = "<|start|>assistant to=user<|message|>";
+        static constexpr std::string_view kMuseUserBare    = "to=user<|message|>";
         static constexpr std::string_view kMuseCommFull    = "<|start|>assistant to=commentary<|message|>";
+        static constexpr std::string_view kMuseCommBare    = "to=commentary<|message|>";
         static constexpr std::string_view kMuseEom         = "<|eom|>";
         static constexpr std::string_view kMuseEot         = "<|eot|>";
-        static constexpr std::string_view kMuseLeadSelf1   = " to=self<|message|>";
-        static constexpr std::string_view kMuseLeadSelf2   = "to=self<|message|>";
-        static constexpr std::string_view kMuseLeadUser1   = " to=user<|message|>";
-        static constexpr std::string_view kMuseLeadUser2   = "to=user<|message|>";
-        static constexpr std::string_view kMuseLeadComm1   = " to=commentary<|message|>";
-        static constexpr std::string_view kMuseLeadComm2   = "to=commentary<|message|>";
+        static constexpr std::string_view kHarmThinkFull   = "<|start|>assistant<|channel|>analysis<|message|>";
+        static constexpr std::string_view kHarmThinkBare   = "<|channel|>analysis<|message|>";
+        static constexpr std::string_view kHarmFinalFull   = "<|start|>assistant<|channel|>final<|message|>";
+        static constexpr std::string_view kHarmFinalBare   = "<|channel|>final<|message|>";
+        static constexpr std::string_view kHarmEnd         = "<|end|>";
         static constexpr std::string_view kToolOpen        = "<tool_call>";
         static constexpr std::string_view kToolClose       = "</tool_call>";
         static constexpr std::string_view kMToolOpen       = "[TOOL_CALLS]";
 
+        auto all_ws = [](std::string_view sv) {
+            for (char c : sv) {
+                if (c != ' ' && c != '\t' && c != '\r' && c != '\n') return false;
+            }
+            return true;
+        };
+
         while (!buf_.empty()) {
             if (mode_ == Mode::Text) {
-                // At turn/segment start, handle Muse Glimmer's leading " to=<recipient><|message|>"
-                // header without ever delaying trailing spaces in normal prose.
-                if (at_turn_start_) {
-                    constexpr std::string_view kLeadTags[6] = {
-                        kMuseLeadSelf1, kMuseLeadSelf2,
-                        kMuseLeadUser1, kMuseLeadUser2,
-                        kMuseLeadComm1, kMuseLeadComm2,
-                    };
-                    bool matched = false;
-                    bool prefix_pending = false;
-                    for (std::size_t i = 0; i < 6; ++i) {
-                        const std::string_view tag = kLeadTags[i];
-                        if (buf_.size() >= tag.size() && buf_.compare(0, tag.size(), tag) == 0) {
-                            buf_.erase(0, tag.size());
-                            at_turn_start_ = false;
-                            if (i < 2) mode_ = Mode::ThinkingMuse;
-                            matched = true;
+                // At turn start (e.g. immediately after <|start|>assistant or <|eom|>), Muse Glimmer emits
+                // leading space + `to=self<|message|>` or `to=user<|message|>`. Hold leading whitespace
+                // until we see whether it precedes a recipient envelope so we never emit a stray space.
+                if (at_turn_start_ && !eof) {
+                    std::size_t ws = 0;
+                    while (ws < buf_.size() && (buf_[ws] == ' ' || buf_[ws] == '\t')) ++ws;
+                    if (ws == buf_.size()) break;
+                    if (ws > 0) {
+                        const std::string_view rest = std::string_view(buf_).substr(ws);
+                        auto could_be_prefix = [](std::string_view r, std::string_view tag) {
+                            return r.size() < tag.size() && tag.compare(0, r.size(), r) == 0;
+                        };
+                        if (could_be_prefix(rest, kMuseSelfBare) ||
+                            could_be_prefix(rest, kMuseUserBare) ||
+                            could_be_prefix(rest, kMuseCommBare)) {
                             break;
                         }
-                        if (!eof && buf_.size() < tag.size() && tag.compare(0, buf_.size(), buf_) == 0) {
-                            prefix_pending = true;
-                        }
                     }
-                    if (matched) continue;
-                    if (prefix_pending) break;
-                    at_turn_start_ = false;
                 }
 
-                const std::size_t p_think    = buf_.find(kThinkOpen);
-                const std::size_t p_mthink   = buf_.find(kMThinkOpen);
-                const std::size_t p_g4think  = buf_.find(kG4ThinkOpen);
-                const std::size_t p_mself    = buf_.find(kMuseSelfFull);
-                const std::size_t p_muser    = buf_.find(kMuseUserFull);
-                const std::size_t p_mcomm    = buf_.find(kMuseCommFull);
-                const std::size_t p_meom     = buf_.find(kMuseEom);
-                const std::size_t p_tool     = buf_.find(kToolOpen);
-                const std::size_t p_mtool    = buf_.find(kMToolOpen);
+                const std::size_t p_think      = buf_.find(kThinkOpen);
+                const std::size_t p_mthink     = buf_.find(kMThinkOpen);
+                const std::size_t p_g4think    = buf_.find(kG4ThinkOpen);
+                const std::size_t p_inkthink   = buf_.find(kInkThinkOpen);
+                const std::size_t p_muse_sf    = buf_.find(kMuseSelfFull);
+                const std::size_t p_muse_sb    = at_turn_start_ ? buf_.find(kMuseSelfBare) : std::string::npos;
+                const std::size_t p_muse_uf    = buf_.find(kMuseUserFull);
+                const std::size_t p_muse_ub    = at_turn_start_ ? buf_.find(kMuseUserBare) : std::string::npos;
+                const std::size_t p_muse_cf    = buf_.find(kMuseCommFull);
+                const std::size_t p_muse_cb    = at_turn_start_ ? buf_.find(kMuseCommBare) : std::string::npos;
+                const std::size_t p_muse_eom   = buf_.find(kMuseEom);
+                const std::size_t p_harm_tf    = buf_.find(kHarmThinkFull);
+                const std::size_t p_harm_tb    = buf_.find(kHarmThinkBare);
+                const std::size_t p_harm_ff    = buf_.find(kHarmFinalFull);
+                const std::size_t p_harm_fb    = buf_.find(kHarmFinalBare);
+                const std::size_t p_tool       = buf_.find(kToolOpen);
+                const std::size_t p_mtool      = buf_.find(kMToolOpen);
                 const std::size_t next = std::min({
-                    p_think, p_mthink, p_g4think, p_mself, p_muser, p_mcomm, p_meom, p_tool, p_mtool
+                    p_think, p_mthink, p_g4think, p_inkthink,
+                    p_muse_sf, p_muse_sb, p_muse_uf, p_muse_ub, p_muse_cf, p_muse_cb, p_muse_eom,
+                    p_harm_tf, p_harm_tb, p_harm_ff, p_harm_fb,
+                    p_tool, p_mtool
                 });
                 if (next != std::string::npos) {
-                    if (next > 0 && !emit_text(std::string_view(buf_).substr(0, next))) return false;
+                    const bool is_bare_muse = (next == p_muse_sb || next == p_muse_ub || next == p_muse_cb);
+                    if (next > 0 && !(at_turn_start_ && is_bare_muse && all_ws(std::string_view(buf_).substr(0, next)))) {
+                        if (!emit_text(std::string_view(buf_).substr(0, next))) return false;
+                    }
                     if (next == p_think) {
                         buf_.erase(0, next + kThinkOpen.size());
                         mode_ = Mode::ThinkingXml;
@@ -569,16 +592,46 @@ private:
                         buf_.erase(0, next + kG4ThinkOpen.size());
                         eat_g4_nl_ = true;
                         mode_ = Mode::ThinkingGemma4;
-                    } else if (next == p_mself) {
+                    } else if (next == p_inkthink) {
+                        buf_.erase(0, next + kInkThinkOpen.size());
+                        mode_ = Mode::ThinkingInkling;
+                    } else if (next == p_muse_sf) {
                         buf_.erase(0, next + kMuseSelfFull.size());
+                        at_turn_start_ = false;
                         mode_ = Mode::ThinkingMuse;
-                    } else if (next == p_muser) {
+                    } else if (next == p_muse_sb) {
+                        buf_.erase(0, next + kMuseSelfBare.size());
+                        at_turn_start_ = false;
+                        mode_ = Mode::ThinkingMuse;
+                    } else if (next == p_muse_uf) {
                         buf_.erase(0, next + kMuseUserFull.size());
-                    } else if (next == p_mcomm) {
+                        at_turn_start_ = false;
+                    } else if (next == p_muse_ub) {
+                        buf_.erase(0, next + kMuseUserBare.size());
+                        at_turn_start_ = false;
+                    } else if (next == p_muse_cf) {
                         buf_.erase(0, next + kMuseCommFull.size());
-                    } else if (next == p_meom) {
+                        at_turn_start_ = false;
+                    } else if (next == p_muse_cb) {
+                        buf_.erase(0, next + kMuseCommBare.size());
+                        at_turn_start_ = false;
+                    } else if (next == p_muse_eom) {
                         buf_.erase(0, next + kMuseEom.size());
                         at_turn_start_ = true;
+                    } else if (next == p_harm_tf) {
+                        buf_.erase(0, next + kHarmThinkFull.size());
+                        at_turn_start_ = false;
+                        mode_ = Mode::ThinkingHarmony;
+                    } else if (next == p_harm_tb) {
+                        buf_.erase(0, next + kHarmThinkBare.size());
+                        at_turn_start_ = false;
+                        mode_ = Mode::ThinkingHarmony;
+                    } else if (next == p_harm_ff) {
+                        buf_.erase(0, next + kHarmFinalFull.size());
+                        at_turn_start_ = false;
+                    } else if (next == p_harm_fb) {
+                        buf_.erase(0, next + kHarmFinalBare.size());
+                        at_turn_start_ = false;
                     } else if (next == p_tool) {
                         buf_.erase(0, next + kToolOpen.size());
                         tool_buf_.clear();
@@ -594,9 +647,18 @@ private:
                     }
                     continue;
                 }
-                const std::size_t keep = eof ? 0 : partial_tag_suffix_len(
-                    buf_, {kThinkOpen, kMThinkOpen, kG4ThinkOpen, kMuseSelfFull,
-                           kMuseUserFull, kMuseCommFull, kMuseEom, kToolOpen, kMToolOpen});
+                std::size_t keep = 0;
+                if (!eof) {
+                    keep = partial_tag_suffix_len(
+                        buf_, {kThinkOpen, kMThinkOpen, kG4ThinkOpen, kInkThinkOpen,
+                               kMuseSelfFull, kMuseUserFull, kMuseCommFull, kMuseEom,
+                               kHarmThinkFull, kHarmThinkBare, kHarmFinalFull, kHarmFinalBare,
+                               kToolOpen, kMToolOpen});
+                    if (at_turn_start_) {
+                        keep = std::max(keep, partial_tag_suffix_len(
+                            buf_, {kMuseSelfBare, kMuseUserBare, kMuseCommBare}));
+                    }
+                }
                 const std::size_t flush_len = buf_.size() - keep;
                 if (flush_len > 0) {
                     if (!emit_text(std::string_view(buf_).substr(0, flush_len))) return false;
@@ -611,15 +673,39 @@ private:
                 if (buf_.empty()) break;
             }
 
-            if (mode_ == Mode::ThinkingXml || mode_ == Mode::ThinkingMistral || mode_ == Mode::ThinkingGemma4) {
+            if (mode_ == Mode::ThinkingXml || mode_ == Mode::ThinkingMistral ||
+                mode_ == Mode::ThinkingGemma4 || mode_ == Mode::ThinkingInkling ||
+                mode_ == Mode::ThinkingMuse || mode_ == Mode::ThinkingHarmony) {
+                if (mode_ == Mode::ThinkingMuse) {
+                    const std::size_t p_eom = buf_.find(kMuseEom);
+                    const std::size_t p_eot = buf_.find(kMuseEot);
+                    const std::size_t p_end = std::min(p_eom, p_eot);
+                    if (p_end != std::string::npos) {
+                        if (p_end > 0 && !emit_thinking(std::string_view(buf_).substr(0, p_end))) return false;
+                        const std::size_t clen = (p_end == p_eom) ? kMuseEom.size() : kMuseEot.size();
+                        buf_.erase(0, p_end + clen);
+                        mode_ = Mode::Text;
+                        at_turn_start_ = true;
+                        continue;
+                    }
+                    const std::size_t keep = eof ? 0 : partial_tag_suffix_len(buf_, {kMuseEom, kMuseEot});
+                    const std::size_t flush_len = buf_.size() - keep;
+                    if (flush_len > 0) {
+                        if (!emit_thinking(std::string_view(buf_).substr(0, flush_len))) return false;
+                        buf_.erase(0, flush_len);
+                    }
+                    break;
+                }
                 const std::string_view close_tag =
-                    (mode_ == Mode::ThinkingXml)     ? kThinkClose
-                  : (mode_ == Mode::ThinkingMistral) ? kMThinkClose
-                                                     : kG4ThinkClose;
+                    (mode_ == Mode::ThinkingXml)     ? kThinkClose :
+                    (mode_ == Mode::ThinkingMistral) ? kMThinkClose :
+                    (mode_ == Mode::ThinkingGemma4)  ? kG4ThinkClose :
+                    (mode_ == Mode::ThinkingInkling) ? kInkThinkClose : kHarmEnd;
                 const std::size_t p_end = buf_.find(close_tag);
                 if (p_end != std::string::npos) {
                     if (p_end > 0 && !emit_thinking(std::string_view(buf_).substr(0, p_end))) return false;
                     buf_.erase(0, p_end + close_tag.size());
+                    if (mode_ == Mode::ThinkingHarmony) at_turn_start_ = true;
                     mode_ = Mode::Text;
                     continue;
                 }
@@ -632,26 +718,6 @@ private:
                 break;
             }
 
-            if (mode_ == Mode::ThinkingMuse) {
-                const std::size_t p_eom = buf_.find(kMuseEom);
-                const std::size_t p_eot = buf_.find(kMuseEot);
-                const std::size_t p_end = std::min(p_eom, p_eot);
-                if (p_end != std::string::npos) {
-                    const std::size_t tag_len = (p_end == p_eom) ? kMuseEom.size() : kMuseEot.size();
-                    if (p_end > 0 && !emit_thinking(std::string_view(buf_).substr(0, p_end))) return false;
-                    buf_.erase(0, p_end + tag_len);
-                    mode_ = Mode::Text;
-                    at_turn_start_ = true;
-                    continue;
-                }
-                const std::size_t keep = eof ? 0 : partial_tag_suffix_len(buf_, {kMuseEom, kMuseEot});
-                const std::size_t flush_len = buf_.size() - keep;
-                if (flush_len > 0) {
-                    if (!emit_thinking(std::string_view(buf_).substr(0, flush_len))) return false;
-                    buf_.erase(0, flush_len);
-                }
-                break;
-            }
 
             if (mode_ == Mode::ToolCallXml) {
                 const std::size_t p_end = buf_.find(kToolClose);
@@ -746,6 +812,7 @@ private:
     std::string id_prefix_;
     Callbacks cb_;
     Mode mode_ = Mode::Text;
+    bool at_turn_start_ = true;
     std::string buf_;
     std::string tool_buf_;
     uint32_t tool_seq_ = 0;
@@ -753,7 +820,6 @@ private:
     bool mistral_in_str_ = false;
     bool mistral_esc_ = false;
     bool mistral_started_ = false;
-    bool at_turn_start_ = true;
     bool eat_g4_nl_ = false;
 };
 

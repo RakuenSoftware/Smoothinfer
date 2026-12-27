@@ -376,6 +376,31 @@ bool onnx_native_dtype(uint64_t dt, DType& out) noexcept {
     }
 }
 
+bool is_anon_onnx_name(const std::string& s) noexcept {
+    return s.rfind("onnx::", 0) == 0 || s.rfind("val_", 0) == 0;
+}
+
+bool looks_like_weight_name(const std::string& s) noexcept {
+    if (s.empty() || is_anon_onnx_name(s)) return false;
+    return s.ends_with(".weight") || s.ends_with(".bias") ||
+           s.find("layers.") != std::string::npos ||
+           s.find("blk.") != std::string::npos ||
+           s.find("embed") != std::string::npos ||
+           s.find("lm_head") != std::string::npos ||
+           s.find("norm") != std::string::npos;
+}
+
+std::vector<uint8_t> transpose_2d_bytes(const uint8_t* src, uint64_t rows, uint64_t cols, uint32_t esz) {
+    std::vector<uint8_t> dst(static_cast<std::size_t>(rows * cols * esz));
+    for (uint64_t r = 0; r < rows; ++r) {
+        for (uint64_t c = 0; c < cols; ++c) {
+            std::memcpy(dst.data() + static_cast<std::size_t>((c * rows + r) * esz),
+                        src + static_cast<std::size_t>((r * cols + c) * esz), esz);
+        }
+    }
+    return dst;
+}
+
 } // namespace
 
 StatusOr<std::unique_ptr<ModelArchive>> load_onnx(const std::string& path) {
@@ -465,16 +490,36 @@ StatusOr<std::unique_ptr<ModelArchive>> load_onnx(const std::string& path) {
         return Status::invalid_argument("Malformed ONNX GraphProto in " + onnx_path.string());
     }
 
-    // Map anonymous "onnx::*" initializers to readable module names when uniquely consumed.
+    // Map anonymous initializers ("onnx::*", "val_*") and track MatMul/Gemm weight transpose semantics.
+    struct LinearConsumer {
+        std::string path;
+        bool needs_transpose = false;
+    };
     std::unordered_map<std::string, std::string> rename_map;
     std::unordered_map<std::string, int> uses;
+    std::unordered_map<std::string, LinearConsumer> matmul_consumer;
+    std::unordered_map<std::string, int> non_matmul_uses;
+    std::unordered_map<std::string, std::string> transpose_in_to_out;
+
     for (const auto& n : nodes) {
+        const std::string np = node_path(n);
+        if (n.op_type == "Transpose" && !n.inputs.empty() && !n.outputs.empty()) {
+            transpose_in_to_out[n.inputs[0]] = n.outputs[0];
+        }
         for (std::size_t i = 0; i < n.inputs.size(); ++i) {
-            if (n.inputs[i].rfind("onnx::", 0) != 0) continue;
-            ++uses[n.inputs[i]];
-            const std::string np = node_path(n);
-            if ((i == 1 || i == 2) && !np.empty()) {
-                rename_map[n.inputs[i]] = np + (i == 1 ? ".weight" : ".bias");
+            const std::string& inp = n.inputs[i];
+            if (inp.empty()) continue;
+            ++uses[inp];
+            const bool is_mm_w = (n.op_type == "MatMul" && i == 1);
+            const bool is_gemm_w = (n.op_type == "Gemm" && i == 1);
+            if (is_mm_w || is_gemm_w) {
+                const bool trans_b = is_gemm_w && n.int_attrs.count("transB") && n.int_attrs.at("transB") != 0;
+                matmul_consumer[inp] = LinearConsumer{np, !trans_b};
+            } else {
+                ++non_matmul_uses[inp];
+            }
+            if (is_anon_onnx_name(inp) && (i == 1 || i == 2) && !np.empty()) {
+                rename_map[inp] = np + (i == 1 ? ".weight" : ".bias");
             }
         }
     }
@@ -649,15 +694,18 @@ StatusOr<std::unique_ptr<ModelArchive>> load_onnx(const std::string& path) {
             const uint32_t block_size = n.int_attrs.count("block_size") ? static_cast<uint32_t>(n.int_attrs.at("block_size")) : 32u;
             const uint32_t K = n.int_attrs.count("K") ? static_cast<uint32_t>(n.int_attrs.at("K")) : 0u;
             const uint32_t N = n.int_attrs.count("N") ? static_cast<uint32_t>(n.int_attrs.at("N")) : 0u;
-            if ((bits != 4u && bits != 8u) || block_size == 0 || K == 0 || N == 0) continue;
+            if ((bits != 2u && bits != 4u && bits != 8u) || block_size == 0 || K == 0 || N == 0) continue;
             const uint32_t n_blocks = (K + block_size - 1u) / block_size;
             const uint32_t blob_bytes = (block_size * bits) / 8u;
-            if (bt.nbytes < static_cast<uint64_t>(N) * n_blocks * blob_bytes ||
+            if (blob_bytes == 0u ||
+                bt.nbytes < static_cast<uint64_t>(N) * n_blocks * blob_bytes ||
                 st.numel < static_cast<uint64_t>(N) * n_blocks) {
                 continue;
             }
-            const uint32_t zp_bytes_per_row = (bits == 4u) ? ((n_blocks + 1u) / 2u) : n_blocks;
-            const float default_zp = (bits == 4u) ? 8.0f : 128.0f;
+            const bool signed_q = (bt.data_type == 3 || bt.data_type == 22);
+            const uint32_t zp_bytes_per_row = (bits == 2u) ? ((n_blocks + 3u) / 4u)
+                                            : (bits == 4u) ? ((n_blocks + 1u) / 2u) : n_blocks;
+            const float default_zp = signed_q ? 0.0f : ((bits == 2u) ? 2.0f : (bits == 4u) ? 8.0f : 128.0f);
 
             std::vector<uint8_t> f16_buf(static_cast<std::size_t>(N) * K * sizeof(uint16_t));
             auto* dst16 = reinterpret_cast<uint16_t*>(f16_buf.data());
@@ -666,12 +714,23 @@ StatusOr<std::unique_ptr<ModelArchive>> load_onnx(const std::string& path) {
                     const float sc = read_onnx_scalar_f32(st, static_cast<std::size_t>(r) * n_blocks + b);
                     float zp = default_zp;
                     if (zt) {
-                        if (zt->data_type == 2 && zt->nbytes >= static_cast<uint64_t>(N) * zp_bytes_per_row) {
-                            if (bits == 4u) {
+                        if ((zt->data_type == 2 || zt->data_type == 3 || zt->data_type == 21 || zt->data_type == 22) &&
+                            zt->nbytes >= static_cast<uint64_t>(N) * zp_bytes_per_row) {
+                            if (bits == 2u) {
+                                const uint8_t zb = zt->ptr[static_cast<std::size_t>(r) * zp_bytes_per_row + (b >> 2)];
+                                zp = static_cast<float>((zb >> ((b & 3u) * 2u)) & 0x03u);
+                            } else if (bits == 4u) {
                                 const uint8_t zb = zt->ptr[static_cast<std::size_t>(r) * zp_bytes_per_row + (b >> 1)];
-                                zp = static_cast<float>(((b & 1u) == 0u) ? (zb & 0x0Fu) : (zb >> 4));
+                                const uint8_t nib = ((b & 1u) == 0u) ? (zb & 0x0Fu) : (zb >> 4);
+                                if (zt->data_type == 22) {
+                                    zp = static_cast<float>((nib & 0x08u) ? static_cast<int8_t>(nib | 0xF0u) : static_cast<int8_t>(nib));
+                                } else {
+                                    zp = static_cast<float>(nib);
+                                }
                             } else {
-                                zp = static_cast<float>(zt->ptr[static_cast<std::size_t>(r) * zp_bytes_per_row + b]);
+                                zp = (zt->data_type == 3)
+                                    ? static_cast<float>(reinterpret_cast<const int8_t*>(zt->ptr)[static_cast<std::size_t>(r) * zp_bytes_per_row + b])
+                                    : static_cast<float>(zt->ptr[static_cast<std::size_t>(r) * zp_bytes_per_row + b]);
                             }
                         } else if (zt->numel >= static_cast<uint64_t>(N) * n_blocks) {
                             zp = read_onnx_scalar_f32(*zt, static_cast<std::size_t>(r) * n_blocks + b);
@@ -680,15 +739,23 @@ StatusOr<std::unique_ptr<ModelArchive>> load_onnx(const std::string& path) {
                     const uint8_t* blob = bt.ptr + (static_cast<std::size_t>(r) * n_blocks + b) * blob_bytes;
                     const uint32_t k_lim = std::min<uint32_t>(block_size, K - b * block_size);
                     for (uint32_t j = 0; j < k_lim; ++j) {
-                        uint32_t q = 0;
-                        if (bits == 4u) {
+                        float qv = 0.0f;
+                        if (bits == 2u) {
+                            const uint8_t pk = blob[j >> 2];
+                            qv = static_cast<float>((pk >> ((j & 3u) * 2u)) & 0x03u);
+                        } else if (bits == 4u) {
                             const uint8_t pk = blob[j >> 1];
-                            q = ((j & 1u) == 0u) ? (pk & 0x0Fu) : (pk >> 4);
+                            const uint8_t nib = ((j & 1u) == 0u) ? (pk & 0x0Fu) : (pk >> 4);
+                            qv = signed_q
+                                ? static_cast<float>((nib & 0x08u) ? static_cast<int8_t>(nib | 0xF0u) : static_cast<int8_t>(nib))
+                                : static_cast<float>(nib);
                         } else {
-                            q = blob[j];
+                            qv = signed_q
+                                ? static_cast<float>(reinterpret_cast<const int8_t*>(blob)[j])
+                                : static_cast<float>(blob[j]);
                         }
                         dst16[static_cast<std::size_t>(r) * K + b * block_size + j] =
-                            f32_to_f16((static_cast<float>(q) - zp) * sc);
+                            f32_to_f16((qv - zp) * sc);
                     }
                 }
             }
@@ -769,23 +836,58 @@ StatusOr<std::unique_ptr<ModelArchive>> load_onnx(const std::string& path) {
             }
 
             std::string out_name = n.inputs[0];
-            if (auto it = rename_map.find(n.inputs[0]); it != rename_map.end() && uses[n.inputs[0]] == 1) {
-                out_name = it->second;
-            } else {
-                const std::string np = node_path(n);
-                if (!np.empty() && (out_name.rfind("onnx::", 0) == 0 || out_name.find("quantized") != std::string::npos)) {
-                    out_name = np + ".weight";
+            bool do_transpose = false;
+            bool named_from_consumer = false;
+            if (!n.outputs.empty() && !n.outputs[0].empty()) {
+                const std::string& y = n.outputs[0];
+                if (auto mc = matmul_consumer.find(y); mc != matmul_consumer.end() && non_matmul_uses[y] == 0) {
+                    do_transpose = (rank == 2 && mc->second.needs_transpose);
+                    if (!mc->second.path.empty()) {
+                        out_name = mc->second.path + ".weight";
+                        named_from_consumer = true;
+                    }
+                } else if (auto tr = transpose_in_to_out.find(y); tr != transpose_in_to_out.end()) {
+                    if (auto mc2 = matmul_consumer.find(tr->second); mc2 != matmul_consumer.end() && !mc2->second.path.empty()) {
+                        out_name = mc2->second.path + ".weight";
+                        named_from_consumer = true;
+                    }
                 }
+            }
+            if (!named_from_consumer) {
+                if (auto it = rename_map.find(n.inputs[0]); it != rename_map.end() && uses[n.inputs[0]] == 1) {
+                    out_name = it->second;
+                } else {
+                    const std::string np = node_path(n);
+                    if (!np.empty() && (is_anon_onnx_name(out_name) || out_name.find("quantized") != std::string::npos ||
+                                        out_name.ends_with("_q") || out_name.ends_with(".qweight"))) {
+                        out_name = np + ".weight";
+                    } else if (!n.outputs.empty() && looks_like_weight_name(n.outputs[0])) {
+                        out_name = n.outputs[0];
+                    }
+                }
+            }
+            std::vector<int64_t> out_dims = xt.dims;
+            if (do_transpose && rank == 2) {
+                const uint64_t R = static_cast<uint64_t>(xt.dims[0]);
+                const uint64_t C = static_cast<uint64_t>(xt.dims[1]);
+                std::vector<float> f32_t(f32.size());
+                for (uint64_t r = 0; r < R; ++r) {
+                    for (uint64_t c = 0; c < C; ++c) {
+                        f32_t[static_cast<std::size_t>(c * R + r)] = f32[static_cast<std::size_t>(r * C + c)];
+                    }
+                }
+                f32 = std::move(f32_t);
+                out_dims = {xt.dims[1], xt.dims[0]};
             }
             if (rank <= 1) {
                 std::vector<uint8_t> buf(f32.size() * sizeof(float));
                 std::memcpy(buf.data(), f32.data(), buf.size());
-                push_owned(out_name, DType::F32, xt.dims, std::move(buf));
+                push_owned(out_name, DType::F32, std::move(out_dims), std::move(buf));
             } else {
                 std::vector<uint8_t> f16_buf(f32.size() * sizeof(uint16_t));
                 auto* dst16 = reinterpret_cast<uint16_t*>(f16_buf.data());
                 for (std::size_t i = 0; i < f32.size(); ++i) dst16[i] = f32_to_f16(f32[i]);
-                push_owned(out_name, DType::F16, xt.dims, std::move(f16_buf));
+                push_owned(out_name, DType::F16, std::move(out_dims), std::move(f16_buf));
             }
             consumed.insert(n.inputs[0]);
             consumed.insert(n.inputs[1]);
@@ -897,24 +999,39 @@ StatusOr<std::unique_ptr<ModelArchive>> load_onnx(const std::string& path) {
         if (auto it = rename_map.find(rname); it != rename_map.end() && uses[rname] == 1) {
             out_name = it->second;
         }
+        bool do_transpose = false;
+        if (ri.dims.size() == 2) {
+            if (auto mc = matmul_consumer.find(rname); mc != matmul_consumer.end() && non_matmul_uses[rname] == 0) {
+                do_transpose = mc->second.needs_transpose;
+            }
+        }
+        std::vector<int64_t> out_dims = do_transpose ? std::vector<int64_t>{ri.dims[1], ri.dims[0]} : ri.dims;
 
         DType native_dt = DType::F32;
         if (onnx_native_dtype(ri.data_type, native_dt)) {
-            const bool is_scratch = (!ri.scratch.empty());
-            const bool aligned = ((reinterpret_cast<std::uintptr_t>(ri.ptr) & 15u) == 0u);
-            if (!is_scratch && aligned) {
-                WeightTensor wt;
-                wt.name = out_name;
-                wt.dtype = native_dt;
-                wt.shape = ri.dims;
-                wt.data = ri.ptr;
-                wt.nbytes = static_cast<std::size_t>(ri.nbytes);
-                archive->tensors[out_name] = std::move(wt);
+            if (do_transpose) {
+                uint32_t esz = 4;
+                onnx_elem_bytes(ri.data_type, esz);
+                auto tbuf = transpose_2d_bytes(ri.ptr, static_cast<uint64_t>(ri.dims[0]),
+                                               static_cast<uint64_t>(ri.dims[1]), esz);
+                push_owned(out_name, native_dt, std::move(out_dims), std::move(tbuf));
             } else {
-                std::vector<uint8_t> buf = is_scratch
-                    ? std::move(ri.scratch)
-                    : std::vector<uint8_t>(ri.ptr, ri.ptr + ri.nbytes);
-                push_owned(out_name, native_dt, ri.dims, std::move(buf));
+                const bool is_scratch = (!ri.scratch.empty());
+                const bool aligned = ((reinterpret_cast<std::uintptr_t>(ri.ptr) & 15u) == 0u);
+                if (!is_scratch && aligned) {
+                    WeightTensor wt;
+                    wt.name = out_name;
+                    wt.dtype = native_dt;
+                    wt.shape = std::move(out_dims);
+                    wt.data = ri.ptr;
+                    wt.nbytes = static_cast<std::size_t>(ri.nbytes);
+                    archive->tensors[out_name] = std::move(wt);
+                } else {
+                    std::vector<uint8_t> buf = is_scratch
+                        ? std::move(ri.scratch)
+                        : std::vector<uint8_t>(ri.ptr, ri.ptr + ri.nbytes);
+                    push_owned(out_name, native_dt, std::move(out_dims), std::move(buf));
+                }
             }
         } else if (ri.data_type == 18 || ri.data_type == 19 || ri.data_type == 20 || is_nibble_4b) {
             // FLOAT8E4M3FNUZ (18), FLOAT8E5M2 (19), FLOAT8E5M2FNUZ (20), UINT4 (21), INT4 (22), FLOAT4E2M1 (23) -> F16
@@ -923,7 +1040,11 @@ StatusOr<std::unique_ptr<ModelArchive>> load_onnx(const std::string& path) {
             for (std::size_t i = 0; i < ri.numel; ++i) {
                 dst[i] = f32_to_f16(read_onnx_scalar_f32(ri, i));
             }
-            push_owned(out_name, DType::F16, ri.dims, std::move(f16_buf));
+            if (do_transpose) {
+                f16_buf = transpose_2d_bytes(f16_buf.data(), static_cast<uint64_t>(ri.dims[0]),
+                                             static_cast<uint64_t>(ri.dims[1]), sizeof(uint16_t));
+            }
+            push_owned(out_name, DType::F16, std::move(out_dims), std::move(f16_buf));
         } else {
             // Convert UINT8 / UINT16 / INT16 / INT64 / UINT32 / UINT64 / BOOL / DOUBLE -> F32
             std::vector<uint8_t> f32_buf(static_cast<std::size_t>(ri.numel) * sizeof(float));
@@ -931,7 +1052,11 @@ StatusOr<std::unique_ptr<ModelArchive>> load_onnx(const std::string& path) {
             for (std::size_t i = 0; i < ri.numel; ++i) {
                 dst[i] = read_onnx_scalar_f32(ri, i);
             }
-            push_owned(out_name, DType::F32, ri.dims, std::move(f32_buf));
+            if (do_transpose) {
+                f32_buf = transpose_2d_bytes(f32_buf.data(), static_cast<uint64_t>(ri.dims[0]),
+                                             static_cast<uint64_t>(ri.dims[1]), sizeof(float));
+            }
+            push_owned(out_name, DType::F32, std::move(out_dims), std::move(f32_buf));
         }
     }
     if (n_nbits || n_deq) {
