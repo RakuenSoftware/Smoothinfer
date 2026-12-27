@@ -26,10 +26,21 @@ int kind_priority(DeviceKind k) noexcept {
 double effective_bw_gbps(const Device& d) noexcept {
     const auto& info = d.info();
     if (info.bw_read_gbps > 0.0) return info.bw_read_gbps;
-    if (info.kind == DeviceKind::DiscreteGpu)   return 500.0;
+    if (info.kind == DeviceKind::DiscreteGpu) {
+        if (info.arch == "xe_hpg")  return 300.0;  // Intel Arc Alchemist (A380..A770)
+        if (info.arch == "xe2_hpg") return 450.0;  // Intel Arc Battlemage (B570/B580)
+        if (info.arch == "gfx906")  return 800.0;  // AMD Vega-20 HBM2 (MI50/MI60/Radeon VII)
+        if (info.arch == "gfx1010" || info.arch == "gfx1030") return 400.0;
+        if (info.arch == "sm_60" || info.arch == "sm_61" || info.arch == "pascal") return 320.0;
+        if (info.arch == "sm_100" || info.arch == "sm_103" || info.arch == "sm_120" || info.arch == "sm_121" || info.arch == "blackwell") return 850.0;
+        return 500.0;
+    }
     if (info.kind == DeviceKind::IntegratedGpu) {
         // Desktop display iGPUs (e.g. Intel UHD 770 Xe-LP, 32 EUs) sustain ~15-20 GB/s vs ~50-90 GB/s desktop CPU.
-        if (info.arch == "xe_lp") return 18.0;
+        if (info.arch == "xe_lp")   return 18.0;
+        if (info.arch == "xe_lpg")  return 50.0;
+        if (info.arch == "xe2_lpg") return 80.0;
+        if (info.arch == "gfx1150") return 160.0;
         return 60.0;
     }
     return 30.0;

@@ -165,6 +165,10 @@ void vec_dot_q6_k_q8_1_4x4(const BlockQ8_1* const a_rows[4], uint32_t m_cnt,
                            const void* row0, const void* row1,
                            const void* row2, const void* row3,
                            uint32_t k, float out[4][4]) noexcept;
+void vec_dot_q5_k_q8_1_4x4(const BlockQ8_1* const a_rows[4], uint32_t m_cnt,
+                           const void* row0, const void* row1,
+                           const void* row2, const void* row3,
+                           uint32_t k, float out[4][4]) noexcept;
 
 // Runtime-dispatched 4-row SIMD F32 x quant dot products (MXFP8, NVFP4_SPLIT, NVFP4, BF16, F16).
 bool vec_dot_quant_f32_x4(DType b_dt, const float* a,

@@ -24,16 +24,17 @@ layout(push_constant) uniform Push {
     uint kv_dtype;
 } pc;
 
-shared float s_head[512];
+shared float s_vec[512];
 shared uint  s_fp8[32];
-
-
-#include "quant_common.glsl"
 
 void write_dst(bool is_v, uint idx, uint val) {
     if (is_v) V_dst[idx] = val;
     else      K_dst[idx] = val;
 }
+
+#define SI_VK_WG_REDUCE_HELPERS
+#define SI_VK_KV_STORE_I8_NVFP4
+#include "quant_common.glsl"
 
 void main() {
     uint tok = gl_WorkGroupID.x;
@@ -59,21 +60,20 @@ void main() {
         float partial = 0.0;
         for (uint d = tid; d < pc.head_dim; d += 32u) {
             float v = Q[base + d];
-            s_head[d] = v;
+            s_vec[d] = v;
             partial = fma(v, v, partial);
         }
         if (do_norm) {
-            float inv_rms = inversesqrt(subgroupAdd(partial) / float(pc.head_dim) + pc.eps);
+            float inv_rms = inversesqrt(wg_sum_f32(partial) / float(pc.head_dim) + pc.eps);
             for (uint d = tid; d < pc.head_dim; d += 32u) {
                 float w = weightless ? 1.0 : (add_one ? (1.0 + QW[d]) : QW[d]);
-                s_head[d] = s_head[d] * inv_rms * w;
+                s_vec[d] = s_vec[d] * inv_rms * w;
             }
         }
-        subgroupMemoryBarrierShared();
-        subgroupBarrier();
+        barrier();
 
         if (pc.theta <= 0.0 || skip_rope) {
-            for (uint d = tid; d < pc.head_dim; d += 32u) Q[base + d] = s_head[d];
+            for (uint d = tid; d < pc.head_dim; d += 32u) Q[base + d] = s_vec[d];
             return;
         }
         float pos = float(dst_pos);
@@ -81,22 +81,22 @@ void main() {
             float ang = pos * pow(pc.theta, -2.0 * float(i) / float(freq_denom));
             float cs = cos(ang), sn = sin(ang);
             if (neox) {
-                float x0 = s_head[i], x1 = s_head[i + pair_stride];
+                float x0 = s_vec[i], x1 = s_vec[i + pair_stride];
                 Q[base + i]               = x0 * cs - x1 * sn;
                 Q[base + i + pair_stride] = x0 * sn + x1 * cs;
             } else {
-                float x0 = s_head[2u * i], x1 = s_head[2u * i + 1u];
+                float x0 = s_vec[2u * i], x1 = s_vec[2u * i + 1u];
                 Q[base + 2u * i]      = x0 * cs - x1 * sn;
                 Q[base + 2u * i + 1u] = x0 * sn + x1 * cs;
             }
         }
         if (prop && neox) {
             for (uint i = half_d + tid; i < pair_stride; i += 32u) {
-                Q[base + i]               = s_head[i];
-                Q[base + i + pair_stride] = s_head[i + pair_stride];
+                Q[base + i]               = s_vec[i];
+                Q[base + i + pair_stride] = s_vec[i + pair_stride];
             }
         } else if (rot < pc.head_dim) {
-            for (uint d = rot + tid; d < pc.head_dim; d += 32u) Q[base + d] = s_head[d];
+            for (uint d = rot + tid; d < pc.head_dim; d += 32u) Q[base + d] = s_vec[d];
         }
         return;
     }
@@ -112,18 +112,17 @@ void main() {
         float partial = 0.0;
         for (uint d = tid; d < pc.head_dim; d += 32u) {
             float v = K_src[src_base + d];
-            s_head[d] = v;
+            s_vec[d] = v;
             partial = fma(v, v, partial);
         }
         if (do_norm) {
-            float inv_rms = inversesqrt(subgroupAdd(partial) / float(pc.head_dim) + pc.eps);
+            float inv_rms = inversesqrt(wg_sum_f32(partial) / float(pc.head_dim) + pc.eps);
             for (uint d = tid; d < pc.head_dim; d += 32u) {
                 float w = weightless ? 1.0 : (add_one ? (1.0 + KW[d]) : KW[d]);
-                s_head[d] = s_head[d] * inv_rms * w;
+                s_vec[d] = s_vec[d] * inv_rms * w;
             }
         }
-        subgroupMemoryBarrierShared();
-        subgroupBarrier();
+        barrier();
 
         if (pc.theta > 0.0 && !skip_rope) {
             float pos = float(dst_pos);
@@ -131,104 +130,46 @@ void main() {
                 float ang = pos * pow(pc.theta, -2.0 * float(i) / float(freq_denom));
                 float cs = cos(ang), sn = sin(ang);
                 if (neox) {
-                    float x0 = s_head[i], x1 = s_head[i + pair_stride];
-                    s_head[i]               = x0 * cs - x1 * sn;
-                    s_head[i + pair_stride] = x0 * sn + x1 * cs;
+                    float x0 = s_vec[i], x1 = s_vec[i + pair_stride];
+                    s_vec[i]               = x0 * cs - x1 * sn;
+                    s_vec[i + pair_stride] = x0 * sn + x1 * cs;
                 } else {
-                    float x0 = s_head[2u * i], x1 = s_head[2u * i + 1u];
-                    s_head[2u * i]      = x0 * cs - x1 * sn;
-                    s_head[2u * i + 1u] = x0 * sn + x1 * cs;
+                    float x0 = s_vec[2u * i], x1 = s_vec[2u * i + 1u];
+                    s_vec[2u * i]      = x0 * cs - x1 * sn;
+                    s_vec[2u * i + 1u] = x0 * sn + x1 * cs;
                 }
             }
         }
-        subgroupMemoryBarrierShared();
-        subgroupBarrier();
+        barrier();
     } else {
         float partial = 0.0;
         for (uint d = tid; d < pc.head_dim; d += 32u) {
             float v = V_src[src_base + d];
-            s_head[d] = v;
+            s_vec[d] = v;
             partial = fma(v, v, partial);
         }
         if (do_v_norm) {
-            float inv_rms = inversesqrt(subgroupAdd(partial) / float(pc.head_dim) + pc.eps);
-            for (uint d = tid; d < pc.head_dim; d += 32u) s_head[d] *= inv_rms;
+            float inv_rms = inversesqrt(wg_sum_f32(partial) / float(pc.head_dim) + pc.eps);
+            for (uint d = tid; d < pc.head_dim; d += 32u) s_vec[d] *= inv_rms;
         }
-        subgroupMemoryBarrierShared();
-        subgroupBarrier();
+        barrier();
     }
 
     if (pc.kv_dtype == 0u) {
-        for (uint d = tid; d < pc.head_dim; d += 32u) write_dst(is_v, dst_base + d, floatBitsToUint(s_head[d]));
+        for (uint d = tid; d < pc.head_dim; d += 32u) write_dst(is_v, dst_base + d, floatBitsToUint(s_vec[d]));
         return;
     }
     if (pc.kv_dtype == 1u) {
         uint half_hd = pc.head_dim >> 1u;
         for (uint i = tid; i < half_hd; i += 32u) {
-            write_dst(is_v, dst_base + i, pack_f16_rne(vec2(s_head[2u * i], s_head[2u * i + 1u])));
+            write_dst(is_v, dst_base + i, pack_f16_rne(vec2(s_vec[2u * i], s_vec[2u * i + 1u])));
         }
         return;
     }
 
     float am = 0.0;
-    for (uint d = tid; d < pc.head_dim; d += 32u) am = max(am, abs(s_head[d]));
-    float amax = subgroupMax(am);
+    for (uint d = tid; d < pc.head_dim; d += 32u) am = max(am, abs(s_vec[d]));
+    float amax = wg_max_f32(am);
 
-    if (pc.kv_dtype == 2u) {
-        float sc = amax / 127.0;
-        float inv = (sc > 0.0) ? (1.0 / sc) : 0.0;
-        if (tid == 0u) write_dst(is_v, dst_base, floatBitsToUint(sc));
-        uint n_words = (pc.head_dim + 3u) >> 2u;
-        for (uint w = tid; w < n_words; w += 32u) {
-            uint pk = 0u;
-            for (uint k = 0u; k < 4u; ++k) {
-                uint d = (w << 2u) + k;
-                if (d < pc.head_dim) {
-                    int q = clamp(int(round(s_head[d] * inv)), -127, 127);
-                    pk |= (uint(q) & 0xFFu) << (k * 8u);
-                }
-            }
-            write_dst(is_v, dst_base + 1u + w, pk);
-        }
-        return;
-    }
-
-    if (pc.kv_dtype == 5u) {
-        float head_scale = (amax > 0.0) ? (amax / (6.0 * 448.0)) : 0.0;
-        if (tid == 0u) write_dst(is_v, dst_base, floatBitsToUint(head_scale));
-        uint n_blks = (pc.head_dim + 15u) >> 4u;
-        uint sc_w   = (n_blks + 3u) >> 2u;
-        uint dat_w  = (((pc.head_dim + 1u) >> 1u) + 3u) >> 2u;
-        float inv_head_6 = (head_scale > 0.0) ? (1.0 / (6.0 * head_scale)) : 0.0;
-        if (tid < n_blks) {
-            uint d0 = tid << 4u;
-            uint d1 = min(d0 + 16u, pc.head_dim);
-            float bam = 0.0;
-            for (uint d = d0; d < d1; ++d) bam = max(bam, abs(s_head[d]));
-            s_fp8[tid] = (head_scale > 0.0) ? f32_to_fp8_e4m3_pos(bam * inv_head_6) : 0u;
-        }
-        subgroupMemoryBarrierShared();
-        subgroupBarrier();
-        for (uint w = tid; w < sc_w; w += 32u) {
-            uint pk = 0u;
-            for (uint k = 0u; k < 4u; ++k) {
-                uint b = (w << 2u) + k;
-                if (b < n_blks) pk |= (s_fp8[b] & 0xFFu) << (k * 8u);
-            }
-            write_dst(is_v, dst_base + 1u + w, pk);
-        }
-        for (uint w = tid; w < dat_w; w += 32u) {
-            uint d_base = w << 3u;
-            uint b = d_base >> 4u;
-            float eff_s = (b < n_blks) ? (head_scale * fp8_e4m3_pos_to_f32(s_fp8[b])) : 0.0;
-            float inv_s = (eff_s > 0.0) ? (1.0 / eff_s) : 0.0;
-            uint pk = 0u;
-            for (uint j = 0u; j < 8u; ++j) {
-                uint d = d_base + j;
-                uint nib = (d < pc.head_dim) ? f32_to_fp4_e2m1(s_head[d] * inv_s) : 0u;
-                pk |= (nib & 0x0Fu) << (j * 4u);
-            }
-            write_dst(is_v, dst_base + 1u + sc_w + w, pk);
-        }
-    }
+    kv_store_i8_or_nvfp4(is_v, dst_base, tid, amax);
 }

@@ -207,11 +207,13 @@ RAD_GG_HD int32_t rad_ggml_sdot4(int32_t a, int32_t b, int32_t c) {
     return __dp4a(a, b, c);
 #elif defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN__)
 #if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
-    defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__)
+    defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || defined(__gfx1153__) || \
+    defined(__gfx1200__) || defined(__gfx1201__)
     return __builtin_amdgcn_sudot4(true, a, true, b, c, false);
 #elif defined(__gfx906__) || defined(__gfx908__) || defined(__gfx90a__) || defined(__gfx942__) || \
-      defined(__gfx1012__) || defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__) || \
-      defined(__gfx1034__) || defined(__gfx1035__) || defined(__gfx1036__)
+      defined(__gfx950__) || defined(__gfx1012__) || defined(__gfx1030__) || defined(__gfx1031__) || \
+      defined(__gfx1032__) || defined(__gfx1033__) || defined(__gfx1034__) || defined(__gfx1035__) || \
+      defined(__gfx1036__)
     return __builtin_amdgcn_sdot4(a, b, c, false);
 #else
     const int32_t a0 = (int8_t)(a & 0xFF), a1 = (int8_t)((a >> 8) & 0xFF),

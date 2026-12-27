@@ -26,86 +26,13 @@ layout(push_constant) uniform Push {
     uint kv_dtype;
 } pc;
 
-const uint kSigns[16] = uint[16](
-    0xa80e5d37u, 0xa09eeca0u, 0x74da0220u, 0x1e739660u,
-    0x63a4ec35u, 0x42061f18u, 0x392919a2u, 0xb850ed2eu,
-    0x9d1c3a5bu, 0x2f48e163u, 0xc7a904d2u, 0x518b6e0fu,
-    0xe432d987u, 0x7b6510acu, 0x0c9fa374u, 0xd8534be1u
-);
-
 shared float s_vec[512];
 
-bool sign_bit(uint d) { return ((kSigns[(d >> 5u) & 15u] >> (d & 31u)) & 1u) != 0u; }
-bool is_pow2(uint n) { return n >= 2u && (n & (n - 1u)) == 0u; }
-
-void fwht_shared(uint tid, uint n) {
-    for (uint stride = 1u; stride < n; stride <<= 1u) {
-        subgroupMemoryBarrierShared();
-        subgroupBarrier();
-        uint pairs = n >> 1u;
-        for (uint p = tid; p < pairs; p += gl_WorkGroupSize.x) {
-            uint block = p / stride;
-            uint j = p % stride;
-            uint i0 = block * (stride << 1u) + j;
-            uint i1 = i0 + stride;
-            float a = s_vec[i0], b = s_vec[i1];
-            s_vec[i0] = a + b;
-            s_vec[i1] = a - b;
-        }
-    }
-    subgroupMemoryBarrierShared();
-    subgroupBarrier();
-}
-
+#define SI_VK_WG_REDUCE_HELPERS
+#define SI_VK_FWHT_HELPERS
+#define SI_VK_FWHT_SHARED
+#define SI_VK_KV_ELEM_LOADERS
 #include "quant_common.glsl"
-
-float load_k_elem(uint base_w, uint d, float sc) {
-    if (pc.kv_dtype == 0u) return uintBitsToFloat(K[base_w + d]);
-    if (pc.kv_dtype == 1u) {
-        vec2 h2 = unpackHalf2x16(K[base_w + (d >> 1u)]);
-        return ((d & 1u) == 0u) ? h2.x : h2.y;
-    }
-    if (pc.kv_dtype == 2u) {
-        int q = bitfieldExtract(int(K[base_w + 1u + (d >> 2u)]), int((d & 3u) * 8u), 8);
-        return float(q) * sc;
-    }
-    if (pc.kv_dtype == 5u) {
-        uint blk  = d >> 4u;
-        uint sc_w = (((pc.head_dim + 15u) >> 4u) + 3u) >> 2u;
-        uint fp8  = (K[base_w + 1u + (blk >> 2u)] >> ((blk & 3u) * 8u)) & 0xFFu;
-        uint nib  = (K[base_w + 1u + sc_w + (d >> 3u)] >> ((d & 7u) * 4u)) & 0x0Fu;
-        return fp4_e2m1_to_f32(nib) * (sc * fp8_e4m3_pos_to_f32(fp8));
-    }
-    uint nib = (K[base_w + 1u + (d >> 3u)] >> ((d & 7u) * 4u)) & 0x0Fu;
-    if (pc.kv_dtype == 3u) return (float(nib) - 7.5) * sc;
-    uint lo_w = (((pc.head_dim + 1u) >> 1u) + 3u) >> 2u;
-    uint hi2 = (K[base_w + 1u + lo_w + (d >> 4u)] >> ((d & 15u) * 2u)) & 0x03u;
-    return (float(nib | (hi2 << 4u)) - 31.5) * sc;
-}
-
-float load_v_elem(uint base_w, uint d, float sc) {
-    if (pc.kv_dtype == 0u) return uintBitsToFloat(V[base_w + d]);
-    if (pc.kv_dtype == 1u) {
-        vec2 h2 = unpackHalf2x16(V[base_w + (d >> 1u)]);
-        return ((d & 1u) == 0u) ? h2.x : h2.y;
-    }
-    if (pc.kv_dtype == 2u) {
-        int q = bitfieldExtract(int(V[base_w + 1u + (d >> 2u)]), int((d & 3u) * 8u), 8);
-        return float(q) * sc;
-    }
-    if (pc.kv_dtype == 5u) {
-        uint blk  = d >> 4u;
-        uint sc_w = (((pc.head_dim + 15u) >> 4u) + 3u) >> 2u;
-        uint fp8  = (V[base_w + 1u + (blk >> 2u)] >> ((blk & 3u) * 8u)) & 0xFFu;
-        uint nib  = (V[base_w + 1u + sc_w + (d >> 3u)] >> ((d & 7u) * 4u)) & 0x0Fu;
-        return fp4_e2m1_to_f32(nib) * (sc * fp8_e4m3_pos_to_f32(fp8));
-    }
-    uint nib = (V[base_w + 1u + (d >> 3u)] >> ((d & 7u) * 4u)) & 0x0Fu;
-    if (pc.kv_dtype == 3u) return (float(nib) - 7.5) * sc;
-    uint lo_w = (((pc.head_dim + 1u) >> 1u) + 3u) >> 2u;
-    uint hi2 = (V[base_w + 1u + lo_w + (d >> 4u)] >> ((d & 15u) * 2u)) & 0x03u;
-    return (float(nib | (hi2 << 4u)) - 31.5) * sc;
-}
 
 void main() {
     uint h  = gl_WorkGroupID.x;
@@ -167,7 +94,7 @@ void main() {
         }
 
         // Single Wave32 -> hardware subgroupAdd with ZERO barriers!
-        float score = subgroupAdd(partial) * pc.scale;
+        float score = wg_sum_f32(partial) * pc.scale;
         if (pc.logit_softcap > 0.0) {
             score = pc.logit_softcap * tanh(score / pc.logit_softcap);
         }

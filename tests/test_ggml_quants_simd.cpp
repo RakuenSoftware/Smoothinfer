@@ -2647,7 +2647,7 @@ int main() {
         constexpr uint32_t N = 37u; // non-multiple of 4 to test tail rows
         std::mt19937 rng4(202607);
         std::uniform_real_distribution<float> dist4(-0.6f, 0.6f);
-        for (si::DType dt : {si::DType::Q8_0, si::DType::Q4_K, si::DType::Q6_K}) {
+        for (si::DType dt : {si::DType::Q8_0, si::DType::Q4_K, si::DType::Q5_K, si::DType::Q6_K}) {
             const std::size_t rb = si::dtype_nbytes(dt, K);
             auto wb = make_valid_ggml_matrix(dt, N, K);
             std::vector<float> a_f32(4u * K);
@@ -2667,6 +2667,9 @@ int main() {
                                               wb.data() + 2 * rb, wb.data() + 3 * rb, K, out4);
                 } else if (dt == si::DType::Q4_K) {
                     si::vec_dot_q4_k_q8_1_4x4(ptrs, mc, wb.data() + 0 * rb, wb.data() + 1 * rb,
+                                              wb.data() + 2 * rb, wb.data() + 3 * rb, K, out4);
+                } else if (dt == si::DType::Q5_K) {
+                    si::vec_dot_q5_k_q8_1_4x4(ptrs, mc, wb.data() + 0 * rb, wb.data() + 1 * rb,
                                               wb.data() + 2 * rb, wb.data() + 3 * rb, K, out4);
                 } else {
                     si::vec_dot_q6_k_q8_1_4x4(ptrs, mc, wb.data() + 0 * rb, wb.data() + 1 * rb,
@@ -2720,9 +2723,10 @@ int main() {
         std::uniform_real_distribution<float> distf(-1.0f, 1.0f);
         constexpr uint32_t H = 256u, FF = 41u, Q_dim = 40u, KV_dim = 24u;
         const si::DType f_dts[] = {
-            si::DType::Q8_0, si::DType::Q4_K, si::DType::Q6_K, si::DType::MXFP4, si::DType::NVFP4
+            si::DType::Q8_0, si::DType::Q4_K, si::DType::Q5_K, si::DType::Q6_K, si::DType::MXFP4, si::DType::NVFP4
         };
         auto quant_mat = [&](si::DType dt, uint32_t rows, uint32_t cols) {
+            if (dt == si::DType::Q5_K) return make_valid_ggml_matrix(si::DType::Q5_K, rows, cols);
             const std::size_t rb = si::dtype_nbytes(dt, cols);
             std::vector<uint8_t> out(rows * rb);
             std::vector<float> row(cols);
@@ -2806,6 +2810,41 @@ int main() {
                 }
             }
         }
+    }
+
+    // Verify vectorized AVX2/AVX-512 op_silu_mul (SiLU & GeGLU) and op_softmax over wide range [-30, +30]
+    if (cpu) {
+        constexpr uint32_t N_ACT = 1031u;
+        std::vector<float> g(N_ACT), u(N_ACT), y(N_ACT);
+        for (uint32_t i = 0; i < N_ACT; ++i) {
+            g[i] = -30.0f + 60.0f * (static_cast<float>(i) / static_cast<float>(N_ACT - 1u));
+            u[i] = std::cos(static_cast<float>(i) * 0.19f);
+        }
+        auto dg = *cpu->allocate(N_ACT * sizeof(float));
+        auto du = *cpu->allocate(N_ACT * sizeof(float));
+        auto dy = *cpu->allocate(N_ACT * sizeof(float));
+        check(cpu->copy_to_device(*dg, 0, g.data(), N_ACT * sizeof(float)).is_ok(), "act g");
+        check(cpu->copy_to_device(*du, 0, u.data(), N_ACT * sizeof(float)).is_ok(), "act u");
+        for (bool gelu : {false, true}) {
+            check(cpu->op_silu_mul(cpu->default_stream(), *dg, *du, *dy, {.count = N_ACT, .gelu = gelu}).is_ok(), "op_silu_mul");
+            check(cpu->copy_from_device(y.data(), *dy, 0, N_ACT * sizeof(float)).is_ok(), "act y");
+            float max_err = 0.0f;
+            for (uint32_t i = 0; i < N_ACT; ++i) {
+                const float gv = g[i];
+                const float ref = (gelu
+                    ? (0.5f * gv * (1.0f + std::tanh(0.7978845608028654f * (gv + 0.044715f * gv * gv * gv))))
+                    : (gv / (1.0f + std::exp(-gv)))) * u[i];
+                max_err = std::max(max_err, std::fabs(y[i] - ref));
+            }
+            check(max_err < 1e-5f, gelu ? "vectorized GeGLU parity" : "vectorized SiLU parity");
+        }
+        check(cpu->op_softmax(cpu->default_stream(), *dg, *dy, {.rows = 1u, .cols = N_ACT}).is_ok(), "op_softmax");
+        check(cpu->copy_from_device(y.data(), *dy, 0, N_ACT * sizeof(float)).is_ok(), "sm y");
+        float mx = *std::max_element(g.begin(), g.end()), sum = 0.0f;
+        for (float v : g) sum += std::exp(v - mx);
+        float sm_err = 0.0f;
+        for (uint32_t i = 0; i < N_ACT; ++i) sm_err = std::max(sm_err, std::fabs(y[i] - std::exp(g[i] - mx) / sum));
+        check(sm_err < 1e-6f, "vectorized softmax parity");
     }
 
     if (g_fail == 0) {

@@ -154,7 +154,7 @@ __device__ __forceinline__ uint32_t kv_f32_to_fp4_e2m1(float x) {
 
 // Pack 2 floats -> 1 byte of 2x FP4 E2M1 (uses native Blackwell sm_100a/sm_120a PTX when available!).
 __device__ __forceinline__ uint32_t kv_f32x2_to_fp4_e2m1x2(float a, float b) {
-#if defined(__CUDA_ARCH_FEAT_SM100_ALL) || defined(__CUDA_ARCH_FEAT_SM120_ALL)
+#if (defined(__CUDA_ARCH_FEAT_SM100_ALL) || defined(__CUDA_ARCH_FEAT_SM103_ALL) || defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL))
     uint32_t out = 0u;
     asm("{\n\t"
         ".reg .b8 byte0;\n\t"
@@ -742,7 +742,7 @@ __device__ __forceinline__ uint32_t attn_gqa_shfl_xor32_u32(uint32_t v, int lane
 #endif
 }
 __device__ __forceinline__ void kv_nvfp4_8_to_f32(uint32_t pk, float* dst, const float* s_fp4) {
-#if defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM100_ALL)
+#if (defined(__CUDA_ARCH_FEAT_SM100_ALL) || defined(__CUDA_ARCH_FEAT_SM103_ALL) || defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL))
     (void)s_fp4;
     uint32_t h0, h1, h2, h3;
     asm("{\n\t.reg .b8 b0, b1, b2, b3;\n\t"
@@ -764,7 +764,7 @@ __device__ __forceinline__ void kv_nvfp4_8_to_f32(uint32_t pk, float* dst, const
 }
 
 __device__ __forceinline__ void kv_nvfp4_4_to_f32(uint32_t pk16, float* dst, const float* s_fp4) {
-#if defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM100_ALL)
+#if (defined(__CUDA_ARCH_FEAT_SM100_ALL) || defined(__CUDA_ARCH_FEAT_SM103_ALL) || defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL))
     (void)s_fp4;
     uint32_t h0, h1;
     asm("{\n\t.reg .b8 b0, b1;\n\t"
@@ -781,7 +781,7 @@ __device__ __forceinline__ void kv_nvfp4_4_to_f32(uint32_t pk16, float* dst, con
 }
 
 __device__ __forceinline__ void kv_nvfp4_2_to_f32(uint32_t pk8, float* dst, const float* s_fp4) {
-#if defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM100_ALL)
+#if (defined(__CUDA_ARCH_FEAT_SM100_ALL) || defined(__CUDA_ARCH_FEAT_SM103_ALL) || defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL))
     (void)s_fp4;
     uint32_t h0;
     asm("{\n\t.reg .b8 b0;\n\t"
@@ -867,7 +867,7 @@ k_attention_splitk_gqa(const float* __restrict__ Q, const uint32_t* __restrict__
     __shared__ float    s_veff[kTileK][kBlks];
     __shared__ float    s_fp4[16];
 
-#if !defined(__CUDA_ARCH_FEAT_SM120_ALL) && !defined(__CUDA_ARCH_FEAT_SM100_ALL)
+#if !defined(__CUDA_ARCH_FEAT_SM100_ALL) && !defined(__CUDA_ARCH_FEAT_SM103_ALL) && !defined(__CUDA_ARCH_FEAT_SM120_ALL) && !defined(__CUDA_ARCH_FEAT_SM121_ALL)
     if constexpr (KV_DT == 5u) {
         if (tid < 16u) s_fp4[tid] = kv_fp4_e2m1_to_f32(tid);
     }
@@ -880,8 +880,8 @@ k_attention_splitk_gqa(const float* __restrict__ Q, const uint32_t* __restrict__
     const uint32_t d0 = lane * kEpl;
 
     constexpr uint32_t kEpl1 = GQA_GT8 ? kEpl : 1u;
-    constexpr bool kUseF16Dot = false;
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN__)
+    constexpr bool kUseF16Dot = false;
     using attn_v2hf = __fp16 __attribute__((ext_vector_type(2)));
     auto attn_u2h = [](uint32_t u) -> attn_v2hf { union { uint32_t i; attn_v2hf h; } c; c.i = u; return c.h; };
     constexpr uint32_t kQ0F32 = kUseF16Dot ? 1u : kEpl;
@@ -926,7 +926,7 @@ k_attention_splitk_gqa(const float* __restrict__ Q, const uint32_t* __restrict__
     const float scale_l2 = (logit_softcap > 0.0f) ? scale : (scale * kLog2E);
     const bool use_softcap = (logit_softcap > 0.0f);
 
-#if !defined(__CUDA_ARCH_FEAT_SM120_ALL) && !defined(__CUDA_ARCH_FEAT_SM100_ALL)
+#if !defined(__CUDA_ARCH_FEAT_SM100_ALL) && !defined(__CUDA_ARCH_FEAT_SM103_ALL) && !defined(__CUDA_ARCH_FEAT_SM120_ALL) && !defined(__CUDA_ARCH_FEAT_SM121_ALL)
     if constexpr (KV_DT == 5u) {
         __syncthreads();
     }
@@ -2633,7 +2633,7 @@ k_attention_prefill_wmma(const float* __restrict__ Q, const uint32_t* __restrict
                     const float eff_s  = sc * kv_fp8_e4m3_pos_to_f32(fp8);
                     const uint32_t pk  = rp[w];
                     const uint32_t d0  = w << 3u;
-#if defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM100_ALL)
+#if (defined(__CUDA_ARCH_FEAT_SM100_ALL) || defined(__CUDA_ARCH_FEAT_SM103_ALL) || defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL))
                     uint32_t h0, h1, h2, h3;
                     asm("{\n\t.reg .b8 b0, b1, b2, b3;\n\t"
                         "cvt.u8.u32 b0, %4; cvt.rn.f16x2.e2m1x2 %0, b0;\n\t"
@@ -2857,7 +2857,7 @@ k_attention_prefill_wmma(const float* __restrict__ Q, const uint32_t* __restrict
     }
 #elif defined(__HIP_DEVICE_COMPILE__) && \
     (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
-     defined(__gfx1150__) || defined(__gfx1151__))
+     defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || defined(__gfx1153__))
     // High-Occupancy RDNA3 Wave32 Hardware WMMA FlashAttention-2:
     // - For HD=64/128: Br=64 (4 Wave32 warps x 16 Q rows) x Bc=32 KV tokens (2x higher K/V reuse!),
     //   s_Q in LDS (zero q_frag VGPR spill -> ~110 VGPRs, 0 B spill, 32,000 B LDS -> 2 WGs/CU!),
@@ -4069,7 +4069,7 @@ k_attention_prefill_wmma_gqa(const float* __restrict__ Q, const uint32_t* __rest
                     const float eff_s  = sc * kv_fp8_e4m3_pos_to_f32(fp8);
                     const uint32_t pk  = rp[w];
                     const uint32_t d0  = w << 3u;
-#if defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM100_ALL)
+#if (defined(__CUDA_ARCH_FEAT_SM100_ALL) || defined(__CUDA_ARCH_FEAT_SM103_ALL) || defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL))
                     uint32_t h0, h1, h2, h3;
                     asm("{\n\t.reg .b8 b0, b1, b2, b3;\n\t"
                         "cvt.u8.u32 b0, %4; cvt.rn.f16x2.e2m1x2 %0, b0;\n\t"
@@ -4429,7 +4429,7 @@ k_attention_prefill_fa2_br128(const float* __restrict__ Q, const uint32_t* __res
                     const float eff_s  = sc * kv_fp8_e4m3_pos_to_f32(fp8);
                     const uint32_t pk  = rp[w];
                     const uint32_t d0  = w << 3u;
-#if defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM100_ALL)
+#if (defined(__CUDA_ARCH_FEAT_SM100_ALL) || defined(__CUDA_ARCH_FEAT_SM103_ALL) || defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL))
                     uint32_t h0, h1, h2, h3;
                     asm("{\n\t.reg .b8 b0, b1, b2, b3;\n\t"
                         "cvt.u8.u32 b0, %4; cvt.rn.f16x2.e2m1x2 %0, b0;\n\t"
@@ -4661,7 +4661,7 @@ k_attention_prefill_fa2_br128(const float* __restrict__ Q, const uint32_t* __res
 //     - Quantizes Q rows once to INT8 on load; folds per-token V scale into P_u8 before u8*s8 Tensor Core MMA!
 //     - 100% register-resident online softmax (zero s_S, zero s_P, only 2 barriers per 32 KV tokens!).
 __device__ __forceinline__ uint32_t kv_nvfp4_4_to_i8x4(uint32_t nib16, float sc_q) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+#if (defined(__CUDA_ARCH_FEAT_SM100_ALL) || defined(__CUDA_ARCH_FEAT_SM103_ALL) || defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL))
     const half2 sc_h2 = __float2half2_rn(sc_q);
     const uint32_t sc_u = *reinterpret_cast<const uint32_t*>(&sc_h2);
     uint32_t out;
@@ -4694,7 +4694,7 @@ __device__ __forceinline__ uint32_t kv_nvfp4_4_to_i8x4(uint32_t nib16, float sc_
 }
 
 __device__ __forceinline__ uint32_t kv_fp8x2_e4m3_to_f16x2_scaled(uint32_t fp8x2_u32, uint32_t inv_h2_u) {
-#if defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM100_ALL)
+#if (defined(__CUDA_ARCH_FEAT_SM100_ALL) || defined(__CUDA_ARCH_FEAT_SM103_ALL) || defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL))
     uint32_t out;
     asm("{\n\t.reg .b16 p16;\n\t"
         "cvt.u16.u32 p16, %1;\n\t"
@@ -4710,7 +4710,7 @@ __device__ __forceinline__ uint32_t kv_fp8x2_e4m3_to_f16x2_scaled(uint32_t fp8x2
 
 __device__ __forceinline__ void kv_nvfp4_8_to_i8x8(uint32_t pk, uint32_t sc_u, float sc_q,
                                                    uint32_t& out_lo, uint32_t& out_hi) {
-#if defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM100_ALL)
+#if (defined(__CUDA_ARCH_FEAT_SM100_ALL) || defined(__CUDA_ARCH_FEAT_SM103_ALL) || defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL))
     (void)sc_q;
     // IEEE FP16 magic-bias 1536.0 (0x6600): for x in [-127, 127], fma.rn.f16x2(e2m1, sc, 1536.0)
     // computes round_nearest_even(e2m1 * sc) + 1536 whose low byte is EXACT two's-complement int8!
@@ -4956,7 +4956,7 @@ k_attention_prefill_fa2_i8_tc(const float* __restrict__ Q, const uint32_t* __res
                     s_VT[d_base + 2u][tw] = __byte_perm(t01_hi, t23_hi, 0x5410u);
                     s_VT[d_base + 3u][tw] = __byte_perm(t01_hi, t23_hi, 0x7632u);
                 };
-#if defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM100_ALL)
+#if (defined(__CUDA_ARCH_FEAT_SM100_ALL) || defined(__CUDA_ARCH_FEAT_SM103_ALL) || defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL))
                 const half2 kInvH2 = __float2half2_rn(kInv2688);
                 const uint32_t kInvH2U = *reinterpret_cast<const uint32_t*>(&kInvH2);
                 if constexpr (HD == 256u) {

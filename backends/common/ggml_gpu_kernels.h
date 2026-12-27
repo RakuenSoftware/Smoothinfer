@@ -71,7 +71,7 @@ __device__ __forceinline__ float e8m0_to_f32_full_gpu(uint8_t e) {
     return f;
 }
 
-#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__))
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || defined(__gfx1153__) || defined(__gfx1200__) || defined(__gfx1201__))
 #define SI_HIP_HAS_RDNA3_FDOT2 1
 #else
 #define SI_HIP_HAS_RDNA3_FDOT2 0
@@ -337,7 +337,7 @@ template <typename T>
 __device__ __forceinline__ T subwarp32_xor(T v, int mask) {
 #if defined(__CUDACC__)
     return __shfl_xor_sync(0xFFFFFFFFu, v, mask);
-#elif defined(__HIP_DEVICE_COMPILE__) &&     (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) ||      defined(__gfx1150__) || defined(__gfx1151__))
+#elif defined(__HIP_DEVICE_COMPILE__) &&     (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) ||      defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || defined(__gfx1153__))
     if constexpr (sizeof(T) == 4u) {
         if (__builtin_constant_p(mask)) {
             int raw, swz;
@@ -843,7 +843,7 @@ __device__ __forceinline__ float si_nvfp4_dot8_f4_fast(float4 x0, float4 x1, uin
            fmaf(x1.y, static_cast<float>(h2[1]),
            fmaf(x1.z, static_cast<float>(h3[0]),
                 x1.w * static_cast<float>(h3[1]))))))));
-#elif defined(__CUDACC__) && (defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM100_ALL))
+#elif defined(__CUDACC__) && ((defined(__CUDA_ARCH_FEAT_SM100_ALL) || defined(__CUDA_ARCH_FEAT_SM103_ALL) || defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL)))
     uint32_t h0, h1, h2, h3;
     asm("{\n\t.reg .b8 b0, b1, b2, b3;\n\t"
         "cvt.u8.u32 b0, %4; cvt.rn.f16x2.e2m1x2 %0, b0;\n\t"
@@ -1300,7 +1300,7 @@ k_fused_qkv_nvfp4_m1(const float* __restrict__ A,
 //   - Uses native Blackwell sm_120a cvt.rn.f16x2.e2m1x2 hardware FP4 decode when available!
 // ============================================================================
 __device__ __forceinline__ float si_nvfp4_dot8_f4_hw(float4 x0, float4 x1, uint32_t w) {
-#if defined(__CUDACC__) && (defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM100_ALL))
+#if defined(__CUDACC__) && ((defined(__CUDA_ARCH_FEAT_SM100_ALL) || defined(__CUDA_ARCH_FEAT_SM103_ALL) || defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL)))
     uint32_t h0, h1, h2, h3;
     asm("{\n\t.reg .b8 b0, b1, b2, b3;\n\t"
         "cvt.u8.u32 b0, %4;\n\t"
@@ -1331,7 +1331,7 @@ __device__ __forceinline__ float si_nvfp4_dot8_f4_hw(float4 x0, float4 x1, uint3
 }
 
 __device__ __forceinline__ float4 si_nvfp4_unpack4_f4_hw(uint32_t b16, float sc) {
-#if defined(__CUDACC__) && (defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM100_ALL))
+#if defined(__CUDACC__) && ((defined(__CUDA_ARCH_FEAT_SM100_ALL) || defined(__CUDA_ARCH_FEAT_SM103_ALL) || defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL)))
     uint32_t h0, h1;
     asm("{\n\t.reg .b8 b0, b1;\n\t"
         "cvt.u8.u32 b0, %2;\n\t"
@@ -3778,7 +3778,7 @@ k_ggml_gemv_q8(const float* __restrict__ A, const uint8_t* __restrict__ B, float
 // ============================================================================
 #if defined(__HIP_DEVICE_COMPILE__) && \
     (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
-     defined(__gfx1150__) || defined(__gfx1151__))
+     defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || defined(__gfx1153__))
 #define SI_HIP_HAS_RDNA3_WMMA 1
 #else
 #define SI_HIP_HAS_RDNA3_WMMA 0
@@ -3989,7 +3989,7 @@ k_ggml_rdna4_wmma_prefill(const float* __restrict__ A, const uint8_t* __restrict
 //     Wave64 64x64 output tile using __builtin_amdgcn_mfma_i32_16x16x16i8!
 // ============================================================================
 #if defined(__HIP_DEVICE_COMPILE__) && \
-    (defined(__gfx908__) || defined(__gfx90a__) || defined(__gfx942__))
+    (defined(__gfx908__) || defined(__gfx90a__) || defined(__gfx942__) || defined(__gfx950__))
 #define SI_HIP_HAS_CDNA_MFMA 1
 #else
 #define SI_HIP_HAS_CDNA_MFMA 0
@@ -4687,54 +4687,41 @@ k_q8_0_cuda_int8_mma_32x32(const RadGgmlQ8_1* __restrict__ AQ8, const uint8_t* _
 template <typename StreamT>
 inline void launch_q8_0_int8_mma_preq(StreamT stream, const RadGgmlQ8_1* AQ8, const uint8_t* B,
                                       float* C, uint32_t M, uint32_t N, uint32_t K,
-                                      std::size_t rb, float alpha, float beta) {
-    if (M < 48u || N < 64u) {
-        const uint32_t gy = (M + 31u) / 32u;
-        const uint32_t gx = (N + 31u) / 32u;
-        uint32_t sk = 1u;
+                                      std::size_t rb, float alpha, float beta,
+                                      uint32_t num_sms = 84u) {
+    const uint32_t target_blks = std::max<uint32_t>(16u, num_sms);
+    auto compute_sk = [&](uint32_t gx, uint32_t gy) -> uint32_t {
 #if defined(__CUDACC__)
-        if (beta == 0.0f && (gx * gy) < 84u && K >= 512u) {
+        if (beta == 0.0f && (gx * gy) < target_blks && K >= 512u) {
             const uint32_t max_sk = std::min<uint32_t>(8u, K >> 7);
-            sk = std::min<uint32_t>(max_sk, (84u + gx * gy - 1u) / (gx * gy));
+            const uint32_t sk = std::min<uint32_t>(max_sk, (target_blks + gx * gy - 1u) / (gx * gy));
             if (sk > 1u) {
                 cudaMemsetAsync(C, 0, static_cast<std::size_t>(M) * N * sizeof(float), stream);
             }
+            return sk;
         }
+#else
+        (void)gx; (void)gy;
 #endif
-        const dim3 g32(gy, gx, sk);
+        return 1u;
+    };
+    if (M < 48u || N < 64u) {
+        const uint32_t gy = (M + 31u) / 32u;
+        const uint32_t gx = (N + 31u) / 32u;
+        const dim3 g32(gy, gx, compute_sk(gx, gy));
         k_q8_0_cuda_int8_mma_32x32<<<g32, 128u, 0, stream>>>(AQ8, B, C, M, N, K, rb, alpha, beta);
         return;
     }
     if (M >= 128u && N >= 256u) {
         const uint32_t gy = (M + 127u) / 128u;
         const uint32_t gx = (N + 63u) / 64u;
-        uint32_t sk = 1u;
-#if defined(__CUDACC__)
-        if (beta == 0.0f && (gx * gy) < 84u && K >= 512u) {
-            const uint32_t max_sk = std::min<uint32_t>(8u, K >> 7);
-            sk = std::min<uint32_t>(max_sk, (84u + gx * gy - 1u) / (gx * gy));
-            if (sk > 1u) {
-                cudaMemsetAsync(C, 0, static_cast<std::size_t>(M) * N * sizeof(float), stream);
-            }
-        }
-#endif
-        const dim3 g128(gy, gx, sk);
+        const dim3 g128(gy, gx, compute_sk(gx, gy));
         k_q8_0_cuda_int8_mma<128u><<<g128, 256u, 0, stream>>>(AQ8, B, C, M, N, K, rb, alpha, beta);
         return;
     }
     const uint32_t gy = (M + 63u) / 64u;
     const uint32_t gx = (N + 63u) / 64u;
-    uint32_t sk = 1u;
-#if defined(__CUDACC__)
-    if (beta == 0.0f && (gx * gy) < 84u && K >= 512u) {
-        const uint32_t max_sk = std::min<uint32_t>(8u, K >> 7);
-        sk = std::min<uint32_t>(max_sk, (84u + gx * gy - 1u) / (gx * gy));
-        if (sk > 1u) {
-            cudaMemsetAsync(C, 0, static_cast<std::size_t>(M) * N * sizeof(float), stream);
-        }
-    }
-#endif
-    const dim3 g64(gy, gx, sk);
+    const dim3 g64(gy, gx, compute_sk(gx, gy));
     k_q8_0_cuda_int8_mma<64u><<<g64, 256u, 0, stream>>>(AQ8, B, C, M, N, K, rb, alpha, beta);
 }
 
@@ -5413,7 +5400,7 @@ k_f32_to_f16(const float* __restrict__ src, half* __restrict__ dst, std::size_t 
         const float4 v = *reinterpret_cast<const float4*>(src + idx);
 #if defined(__HIP_DEVICE_COMPILE__) && \
     (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
-     defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__))
+     defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || defined(__gfx1153__) || defined(__gfx1200__) || defined(__gfx1201__))
         if constexpr (RTZ) {
             using v2hf = __fp16 __attribute__((ext_vector_type(2)));
             union { v2hf h; uint32_t u; } p0, p1;
@@ -5737,7 +5724,247 @@ inline bool launch_dequant_to_f16(DType dt, StreamT stream, const uint8_t* src, 
 }
 
 // ============================================================================
-// 5c. Blackwell sm_120 Native NVFP4 (E2M1 + Swizzled 128x4 UE4M3 Block-16)
+// 5b-2. Universal Shared-Memory Tiled Fallback Prefill GEMMs (Wave32 + Wave64)
+//       Covers NVIDIA Pascal (sm_60/61), Volta (sm_70), AMD Vega-20 (gfx906),
+//       RDNA1/2 (gfx1010/1030), and non-WMMA dense paths with 32x tile reuse.
+// ============================================================================
+template <int T>
+__global__ void __launch_bounds__(256)
+k_ggml_tiled_sdot4_prefill(const float* __restrict__ A, const uint8_t* __restrict__ B, float* __restrict__ C,
+                           uint32_t M, uint32_t N, uint32_t K, std::size_t row_bytes,
+                           float alpha, float beta) {
+    const uint32_t tid = threadIdx.x;
+    const uint32_t tx  = tid & 15u;
+    const uint32_t ty  = tid >> 4u;
+    const uint32_t n0  = blockIdx.x * 32u;
+    const uint32_t m0  = blockIdx.y * 32u;
+    const int n_units  = static_cast<int>(K >> 5u);
+
+    __shared__ RadGgmlQ8_1  smem_a[32];
+    __shared__ RadGgmlW32Q8 smem_w[32];
+
+    float acc00 = 0.0f, acc01 = 0.0f, acc10 = 0.0f, acc11 = 0.0f;
+    for (int u = 0; u < n_units; ++u) {
+        if (tid < 32u) {
+            if (m0 + tid < M) {
+                rad_ggml_quantize_q8_1(
+                    A + static_cast<std::size_t>(m0 + tid) * K + static_cast<std::size_t>(u) * 32u,
+                    &smem_a[tid]);
+            } else {
+                smem_a[tid] = RadGgmlQ8_1{};
+            }
+        } else if (tid < 64u) {
+            const uint32_t wn = tid - 32u;
+            if (n0 + wn < N) {
+                rad_ggml_unpack_w32_q8<T>(B + static_cast<std::size_t>(n0 + wn) * row_bytes, u, &smem_w[wn]);
+            } else {
+                smem_w[wn] = RadGgmlW32Q8{};
+            }
+        }
+        __syncthreads();
+
+        auto dot_pair = [](const RadGgmlW32Q8& w, const RadGgmlQ8_1& x) -> float {
+            int32_t s0 = 0, s1 = 0;
+            #pragma unroll
+            for (int g = 0; g < 4; ++g) s0 = rad_ggml_sdot4(w.q[g], x.q[g], s0);
+            #pragma unroll
+            for (int g = 4; g < 8; ++g) s1 = rad_ggml_sdot4(w.q[g], x.q[g], s1);
+            return (w.d0 * x.d) * static_cast<float>(s0) + w.m0 * x.s0
+                 + (w.d1 * x.d) * static_cast<float>(s1) + w.m1 * x.s1;
+        };
+        const RadGgmlQ8_1  a0 = smem_a[ty];
+        const RadGgmlQ8_1  a1 = smem_a[ty + 16u];
+        const RadGgmlW32Q8 w0 = smem_w[tx];
+        const RadGgmlW32Q8 w1 = smem_w[tx + 16u];
+        acc00 += dot_pair(w0, a0);
+        acc01 += dot_pair(w1, a0);
+        acc10 += dot_pair(w0, a1);
+        acc11 += dot_pair(w1, a1);
+        __syncthreads();
+    }
+
+    auto store_c = [&](uint32_t mr, uint32_t nc, float v) {
+        if (mr < M && nc < N) {
+            const std::size_t oi = static_cast<std::size_t>(mr) * N + nc;
+            float out_v = alpha * v;
+            if (beta != 0.0f) out_v += beta * C[oi];
+            C[oi] = out_v;
+        }
+    };
+    store_c(m0 + ty,       n0 + tx,       acc00);
+    store_c(m0 + ty,       n0 + tx + 16u, acc01);
+    store_c(m0 + ty + 16u, n0 + tx,       acc10);
+    store_c(m0 + ty + 16u, n0 + tx + 16u, acc11);
+}
+
+__device__ __forceinline__ float dense_load_elem_f32(const uint8_t* B, uint32_t col, uint32_t k,
+                                                     uint32_t K, uint32_t code) {
+    if (code == 1u) {
+        return rad_ggml_f16_to_f32(reinterpret_cast<const uint16_t*>(B)[static_cast<std::size_t>(col) * K + k]);
+    } else if (code == 2u) {
+        return bf16_bits_to_f32(reinterpret_cast<const uint16_t*>(B)[static_cast<std::size_t>(col) * K + k]);
+    } else if (code == 7u) {
+        return fp8_e4m3_to_f32(B[static_cast<std::size_t>(col) * K + k]);
+    } else if (code == 8u) {
+        const uint32_t nb = K >> 5u;
+        const uint32_t blk = k >> 5u;
+        const uint32_t j = k & 31u;
+        const uint8_t* bp = B + (static_cast<std::size_t>(col) * nb + blk) * 17u;
+        const uint8_t pk = bp[1u + (j & 15u)];
+        const uint8_t nib = (j < 16u) ? (pk & 0x0Fu) : (pk >> 4u);
+        return static_cast<float>(mxfp4_nib_to_i8(nib)) * e8m0_to_f32_half_gpu(bp[0]);
+    } else if (code == 9u) {
+        const uint32_t nb64 = K >> 6u;
+        const uint32_t blk = k >> 6u;
+        const uint32_t j = k & 63u;
+        const uint8_t* bp = B + (static_cast<std::size_t>(col) * nb64 + blk) * 40u;
+        float d_blk = 0.0f;
+        memcpy(&d_blk, bp, sizeof(float));
+        const float sc = d_blk * 0.5f * fp8_e4m3_to_f32(bp[4u + (j >> 4u)] & 0x7Fu);
+        const uint8_t pk = bp[8u + (j >> 1u)];
+        const uint8_t nib = (j & 1u) ? (pk >> 4u) : (pk & 0x0Fu);
+        return static_cast<float>(mxfp4_nib_to_i8(nib)) * sc;
+    } else if (code == 10u) {
+        const uint32_t nb = K >> 5u;
+        const uint8_t* row = B + static_cast<std::size_t>(col) * (K + nb);
+        const uint8_t e = row[K + (k >> 5u)];
+        float sc = 0.0f;
+        if (e != 0xFFu) {
+            const uint32_t ebits = (e == 0u) ? 0x00400000u : (static_cast<uint32_t>(e) << 23u);
+            sc = __uint_as_float(ebits);
+        }
+        return fp8_e4m3_to_f32(row[k]) * sc;
+    } else if (code == 11u) {
+        const uint32_t nb16 = K >> 4u;
+        const uint8_t* row = B + static_cast<std::size_t>(col) * ((K >> 1u) + nb16);
+        const float sc = 0.5f * fp8_e4m3_to_f32(row[(K >> 1u) + (k >> 4u)] & 0x7Fu);
+        const uint8_t pk = row[k >> 1u];
+        const uint8_t nib = (k & 1u) ? (pk >> 4u) : (pk & 0x0Fu);
+        return static_cast<float>(mxfp4_nib_to_i8(nib)) * sc;
+    } else if (code == 12u) {
+        return static_cast<float>(reinterpret_cast<const int8_t*>(B)[static_cast<std::size_t>(col) * K + k]);
+    }
+    return 0.0f;
+}
+
+__global__ void __launch_bounds__(256)
+k_gemm_dense_tiled_f32(const float* __restrict__ A, const uint8_t* __restrict__ B, float* __restrict__ C,
+                       uint32_t M, uint32_t N, uint32_t K, uint32_t code, float alpha, float beta) {
+    const uint32_t tid = threadIdx.x;
+    const uint32_t tx  = tid & 15u;
+    const uint32_t ty  = tid >> 4u;
+    const uint32_t n0  = blockIdx.x * 32u;
+    const uint32_t m0  = blockIdx.y * 32u;
+    __shared__ float sA[32][33];
+    __shared__ float sB[32][33];
+    float acc00 = 0.0f, acc01 = 0.0f, acc10 = 0.0f, acc11 = 0.0f;
+    for (uint32_t k0 = 0u; k0 < K; k0 += 32u) {
+        #pragma unroll
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            const uint32_t idx = tid + i * 256u;
+            const uint32_t r = idx >> 5u;
+            const uint32_t c = idx & 31u;
+            const uint32_t kk = k0 + c;
+            sA[r][c] = (m0 + r < M && kk < K) ? A[static_cast<std::size_t>(m0 + r) * K + kk] : 0.0f;
+            sB[r][c] = (n0 + r < N && kk < K) ? dense_load_elem_f32(B, n0 + r, kk, K, code) : 0.0f;
+        }
+        __syncthreads();
+        #pragma unroll
+        for (uint32_t kk = 0u; kk < 32u; ++kk) {
+            const float a0 = sA[ty][kk];
+            const float a1 = sA[ty + 16u][kk];
+            const float b0 = sB[tx][kk];
+            const float b1 = sB[tx + 16u][kk];
+            acc00 = fmaf(a0, b0, acc00);
+            acc01 = fmaf(a0, b1, acc01);
+            acc10 = fmaf(a1, b0, acc10);
+            acc11 = fmaf(a1, b1, acc11);
+        }
+        __syncthreads();
+    }
+    auto store_c = [&](uint32_t mr, uint32_t nc, float v) {
+        if (mr < M && nc < N) {
+            const std::size_t oi = static_cast<std::size_t>(mr) * N + nc;
+            float out_v = alpha * v;
+            if (beta != 0.0f) out_v += beta * C[oi];
+            C[oi] = out_v;
+        }
+    };
+    store_c(m0 + ty,       n0 + tx,       acc00);
+    store_c(m0 + ty,       n0 + tx + 16u, acc01);
+    store_c(m0 + ty + 16u, n0 + tx,       acc10);
+    store_c(m0 + ty + 16u, n0 + tx + 16u, acc11);
+}
+
+// Generic dequant-to-F32 for Pascal sm_61 (GTX 10xx/P40, 1/64-rate FP16) cuBLAS SGEMM prefill.
+__global__ void __launch_bounds__(256)
+k_dequant_dense_to_f32(const uint8_t* __restrict__ src, float* __restrict__ dst,
+                       uint32_t N, uint32_t K, uint32_t code) {
+    const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * 256u + threadIdx.x;
+    const std::size_t total = static_cast<std::size_t>(N) * K;
+    if (idx >= total) return;
+    const uint32_t col = static_cast<uint32_t>(idx / K);
+    const uint32_t k   = static_cast<uint32_t>(idx - static_cast<std::size_t>(col) * K);
+    dst[idx] = dense_load_elem_f32(src, col, k, K, code);
+}
+
+template <int T>
+__global__ void __launch_bounds__(256)
+k_dequant_ggml_to_f32(const uint8_t* __restrict__ src, float* __restrict__ dst,
+                      uint32_t N, uint32_t K, std::size_t row_bytes) {
+    const uint32_t units_per_row = K >> 5u;
+    const std::size_t uid = static_cast<std::size_t>(blockIdx.x) * 256u + threadIdx.x;
+    const std::size_t total_u = static_cast<std::size_t>(N) * units_per_row;
+    if (uid >= total_u) return;
+    const uint32_t r = static_cast<uint32_t>(uid / units_per_row);
+    const uint32_t u = static_cast<uint32_t>(uid % units_per_row);
+    rad_ggml_decode32<T>(src + static_cast<std::size_t>(r) * row_bytes, static_cast<int>(u),
+                         dst + static_cast<std::size_t>(r) * K + (static_cast<std::size_t>(u) << 5u));
+}
+
+template <typename StreamT>
+inline bool launch_dequant_to_f32(DType dt, StreamT stream, const uint8_t* src, float* dst,
+                                  uint32_t N, uint32_t K) {
+    uint32_t code = 0xFFFFFFFFu;
+    if (dt == DType::F16) code = 1u;
+    else if (dt == DType::BF16) code = 2u;
+    else if (dt == DType::FP8_E4M3) code = 7u;
+    else if (dt == DType::MXFP4 && (K & 31u) == 0u) code = 8u;
+    else if (dt == DType::NVFP4 && (K & 63u) == 0u) code = 9u;
+    else if (dt == DType::MXFP8 && (K & 31u) == 0u) code = 10u;
+    else if (dt == DType::NVFP4_SPLIT && (K & 15u) == 0u) code = 11u;
+    else if (dt == DType::I8) code = 12u;
+    if (code != 0xFFFFFFFFu) {
+        const std::size_t total = static_cast<std::size_t>(N) * K;
+        k_dequant_dense_to_f32<<<static_cast<uint32_t>((total + 255u) / 256u), 256u, 0, stream>>>(
+            src, dst, N, K, code);
+        return true;
+    }
+    const int rad_ty = dtype_to_rad_ggml(dt);
+    if (rad_ty < 0 || (K & 31u) != 0u) return false;
+    const std::size_t rb = dtype_nbytes(dt, K);
+    const std::size_t n_units = (static_cast<std::size_t>(N) * K) >> 5u;
+    const uint32_t grd = static_cast<uint32_t>((n_units + 255u) / 256u);
+#define SI_DQ32_CASE(ENUM) \
+    case ENUM: k_dequant_ggml_to_f32<ENUM><<<grd, 256u, 0, stream>>>(src, dst, N, K, rb); return true;
+    switch (rad_ty) {
+        SI_DQ32_CASE(RAD_GG_Q4_0)  SI_DQ32_CASE(RAD_GG_Q4_1)
+        SI_DQ32_CASE(RAD_GG_Q5_0)  SI_DQ32_CASE(RAD_GG_Q5_1)
+        SI_DQ32_CASE(RAD_GG_Q8_0)  SI_DQ32_CASE(RAD_GG_IQ4_NL)
+        SI_DQ32_CASE(RAD_GG_Q2_K)  SI_DQ32_CASE(RAD_GG_Q3_K)
+        SI_DQ32_CASE(RAD_GG_Q4_K)  SI_DQ32_CASE(RAD_GG_Q5_K)
+        SI_DQ32_CASE(RAD_GG_Q6_K)  SI_DQ32_CASE(RAD_GG_IQ4_XS)
+        SI_DQ32_CASE(RAD_GG_IQ2_XXS) SI_DQ32_CASE(RAD_GG_IQ2_XS)
+        SI_DQ32_CASE(RAD_GG_IQ2_S) SI_DQ32_CASE(RAD_GG_IQ3_XXS)
+        SI_DQ32_CASE(RAD_GG_IQ3_S) SI_DQ32_CASE(RAD_GG_IQ1_S)
+        SI_DQ32_CASE(RAD_GG_IQ1_M)
+        default: return false;
+    }
+#undef SI_DQ32_CASE
+}
+
+// ============================================================================
+// 5c. Blackwell sm_100/103/120/121 Native NVFP4 (E2M1 + Swizzled 128x4 UE4M3 Block-16)
 //     Direct quantization from FP32 / GGML (Q8_0, Q5_K, Q4_K, MXFP4, etc.)
 //     into cublasLtMatmul CUDA_R_4F_E2M1 + CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3!
 //     Uses 4x less scratch VRAM than FP16 and executes at ~350-450 TFLOPs on sm_120!
@@ -5812,7 +6039,7 @@ __device__ __forceinline__ uint32_t nvfp4_f32_to_e2m1(float x) {
 }
 
 __device__ __forceinline__ uint8_t nvfp4_pack_pair(float a, float b) {
-#if defined(__CUDA_ARCH_FEAT_SM100_ALL) || defined(__CUDA_ARCH_FEAT_SM120_ALL)
+#if (defined(__CUDA_ARCH_FEAT_SM100_ALL) || defined(__CUDA_ARCH_FEAT_SM103_ALL) || defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL))
     uint32_t out = 0u;
     asm("{\n\t"
         ".reg .b8 byte0;\n\t"
@@ -5829,7 +6056,7 @@ __device__ __forceinline__ uint8_t nvfp4_pack_pair(float a, float b) {
 
 __device__ __forceinline__ uint32_t nvfp4_pack_8(float f0, float f1, float f2, float f3,
                                                  float f4, float f5, float f6, float f7) {
-#if defined(__CUDA_ARCH_FEAT_SM100_ALL) || defined(__CUDA_ARCH_FEAT_SM120_ALL)
+#if (defined(__CUDA_ARCH_FEAT_SM100_ALL) || defined(__CUDA_ARCH_FEAT_SM103_ALL) || defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL))
     uint32_t out = 0u;
     asm("{\n\t"
         ".reg .b8 b0, b1, b2, b3;\n\t"
@@ -9924,7 +10151,9 @@ inline bool launch_ggml_gemm(DType dt, StreamT stream, GpuMmaKind mma_kind,
                              RadGgmlQ8_1* q8_scratch = nullptr,
                              bool use_int8_mma = false,
                              bool skip_a_preq = false,
-                             uint32_t ldc = 0u) {
+                             uint32_t ldc = 0u,
+                             uint32_t num_sms = 84u) {
+    const uint32_t sms = std::max<uint32_t>(16u, num_sms);
     const int rad_ty = dtype_to_rad_ggml(dt);
     const dim3 dense_wmma_grd((N + 31u) / 32u, (M + 31u) / 32u, 1u);
     if (rad_ty < 0) {
@@ -9981,6 +10210,11 @@ inline bool launch_ggml_gemm(DType dt, StreamT stream, GpuMmaKind mma_kind,
                     case 8u: k_gemv_nvfp4_mrow_2r<8u><<<gr, 128u, 0, stream>>>(A, B, C, N, K, alpha, beta, ldc); return true;
                 }
             }
+            if (M >= 16u && ldc == 0u) {
+                k_gemm_dense_tiled_f32<<<dense_wmma_grd, 256u, 0, stream>>>(
+                    A, B, C, M, N, K, 9u, alpha, beta);
+                return true;
+            }
             k_gemv_nvfp4_multi<<<dim3((N + 3u) / 4u, M, 1u), 128u, 0, stream>>>(A, B, C, M, N, K, alpha, beta, ldc);
             return true;
         }
@@ -9999,9 +10233,9 @@ inline bool launch_ggml_gemm(DType dt, StreamT stream, GpuMmaKind mma_kind,
                 const uint32_t gy = (M + 31u) / 32u;
                 uint32_t sk = 1u;
 #if defined(__HIPCC__)
-                if (beta == 0.0f && (gx * gy) < 96u && K >= 512u) {
+                if (beta == 0.0f && (gx * gy) < sms && K >= 512u) {
                     const uint32_t max_sk = std::min<uint32_t>(16u, K >> 7);
-                    sk = std::min<uint32_t>(max_sk, (192u + gx * gy - 1u) / (gx * gy));
+                    sk = std::min<uint32_t>(max_sk, (2u * sms + gx * gy - 1u) / (gx * gy));
                     if (sk > 1u) {
                         (void)hipMemsetAsync(C, 0, static_cast<std::size_t>(M) * N * sizeof(float), stream);
                     }
@@ -10014,9 +10248,9 @@ inline bool launch_ggml_gemm(DType dt, StreamT stream, GpuMmaKind mma_kind,
             const uint32_t gy = (M + 63u) / 64u;
             uint32_t sk = 1u;
 #if defined(__HIPCC__)
-            if (beta == 0.0f && (gx * gy) < 96u && K >= 1024u) {
+            if (beta == 0.0f && (gx * gy) < sms && K >= 1024u) {
                 const uint32_t max_sk = std::min<uint32_t>(8u, K >> 8);
-                sk = std::min<uint32_t>(max_sk, (128u + gx * gy - 1u) / (gx * gy));
+                sk = std::min<uint32_t>(max_sk, ((sms + (sms >> 1u)) + gx * gy - 1u) / (gx * gy));
                 if (sk > 1u) {
                     (void)hipMemsetAsync(C, 0, static_cast<std::size_t>(M) * N * sizeof(float), stream);
                 }
@@ -10150,6 +10384,11 @@ inline bool launch_ggml_gemm(DType dt, StreamT stream, GpuMmaKind mma_kind,
             k_gemv_mxfp4_m1<<<(N + 3u) / 4u, 128u, 0, stream>>>(q8_scratch, B, C, N, K, rb_mx, alpha, beta);
             return true;
         }
+        if (M >= 16u) {
+            k_gemm_dense_tiled_f32<<<dense_wmma_grd, 256u, 0, stream>>>(
+                A, B, C, M, N, K, code, alpha, beta);
+            return true;
+        }
         const dim3 grd((N + 7u) / 8u, 1u, 1u);
         k_gemm_dense_lowp<<<grd, 256u, 0, stream>>>(A, B, C, M, N, K, code, alpha, beta);
         return true;
@@ -10159,17 +10398,19 @@ inline bool launch_ggml_gemm(DType dt, StreamT stream, GpuMmaKind mma_kind,
     const dim3 gemv_grd((N + 7u) / 8u, 1u, 1u);
     const dim3 preq_grd((N + 3u) / 4u, 1u, 1u);
     const dim3 mma64_grd((N + 63u) / 64u, (M + 63u) / 64u, 1u);
-    const bool allow_mma = (M >= 16u && (K & 31u) == 0u);
+    const dim3 tile32_grd((N + 31u) / 32u, (M + 31u) / 32u, 1u);
+    const bool allow_mma = (mma_kind != GpuMmaKind::None && M >= 16u && (K & 31u) == 0u);
+    const bool allow_tiled_fb = (mma_kind == GpuMmaKind::None && M >= 16u && (K & 31u) == 0u);
     const bool is_q8_fmt = (rad_ty >= RAD_GG_Q4_0 && rad_ty <= RAD_GG_IQ4_XS) ||
                            (rad_ty >= RAD_GG_IQ2_XXS && rad_ty <= RAD_GG_IQ3_XXS);
 
-    // Direct 128-bit uint4/float4 M==1 Q4_K decode GEMV on CUDA (RDNA3 uses coalesced Q8_1 sdot4 k_gemv_q4_k_m1_2r!)
-    if (M == 1u && mma_kind == GpuMmaKind::CudaWmma) {
-        if (rad_ty == RAD_GG_Q4_K && (K & 255u) == 0u) {
-            k_gemv_q4_k_m1_f4_2r<<<(N + 7u) / 8u, 128u, 0, stream>>>(A, B, C, N, K, alpha, beta);
-            return true;
-        }
+    // Direct 128-bit uint4/float4 M==1 Q4_K decode GEMV on CUDA (Pascal sm_60+ through Blackwell!)
+#if defined(__CUDACC__)
+    if (M == 1u && rad_ty == RAD_GG_Q4_K && (K & 255u) == 0u) {
+        k_gemv_q4_k_m1_f4_2r<<<(N + 7u) / 8u, 128u, 0, stream>>>(A, B, C, N, K, alpha, beta);
+        return true;
     }
+#endif
     // Fast specialized RDNA3 Wave32 Double-Buffered Software-Pipelined FP16 WMMA (Q8_0, Q6_K, Q4_K)!
 #if defined(__HIPCC__)
     if (mma_kind == GpuMmaKind::Rdna3Wmma && q8_scratch != nullptr &&
@@ -10247,17 +10488,19 @@ inline bool launch_ggml_gemm(DType dt, StreamT stream, GpuMmaKind mma_kind,
         if (use_int8_mma && q8_scratch != nullptr) {
             const uint32_t total_slabs = M * (K >> 5);
             k_quantize_q8_1<<<(total_slabs + 3u) / 4u, 128u, 0, stream>>>(A, q8_scratch, total_slabs);
-            launch_q8_0_int8_mma_preq(stream, q8_scratch, B, C, M, N, K, rb, alpha, beta);
+            launch_q8_0_int8_mma_preq(stream, q8_scratch, B, C, M, N, K, rb, alpha, beta, sms);
             return true;
         }
+        const uint32_t half_sms = std::max<uint32_t>(16u, sms >> 1u);
+        const uint32_t sk_tgt   = std::max<uint32_t>(32u, (sms * 3u) >> 2u);
         if (M < 48u) {
             const uint32_t gx = (N + 31u) / 32u;
             const uint32_t gy = (M + 31u) / 32u;
             uint32_t sk = 1u;
 #if defined(__CUDACC__)
-            if (beta == 0.0f && (gx * gy) < 42u && K >= 1024u) {
+            if (beta == 0.0f && (gx * gy) < half_sms && K >= 1024u) {
                 const uint32_t max_sk = std::min<uint32_t>(8u, K >> 8);
-                sk = std::min<uint32_t>(max_sk, (64u + gx * gy - 1u) / (gx * gy));
+                sk = std::min<uint32_t>(max_sk, (sk_tgt + gx * gy - 1u) / (gx * gy));
                 if (sk > 1u) {
                     cudaMemsetAsync(C, 0, static_cast<std::size_t>(M) * N * sizeof(float), stream);
                 }
@@ -10271,9 +10514,9 @@ inline bool launch_ggml_gemm(DType dt, StreamT stream, GpuMmaKind mma_kind,
         const uint32_t gy = (M + 63u) / 64u;
         uint32_t sk = 1u;
 #if defined(__CUDACC__)
-        if (beta == 0.0f && (gx * gy) < 42u && K >= 1024u) {
+        if (beta == 0.0f && (gx * gy) < half_sms && K >= 1024u) {
             const uint32_t max_sk = std::min<uint32_t>(8u, K >> 8);
-            sk = std::min<uint32_t>(max_sk, (64u + gx * gy - 1u) / (gx * gy));
+            sk = std::min<uint32_t>(max_sk, (sk_tgt + gx * gy - 1u) / (gx * gy));
             if (sk > 1u) {
                 cudaMemsetAsync(C, 0, static_cast<std::size_t>(M) * N * sizeof(float), stream);
             }
@@ -10291,7 +10534,7 @@ inline bool launch_ggml_gemm(DType dt, StreamT stream, GpuMmaKind mma_kind,
         return true;
     }
 #endif
-    const bool use_preq = (q8_scratch != nullptr && !allow_mma && (K & 31u) == 0u && is_q8_fmt);
+    const bool use_preq = (q8_scratch != nullptr && !allow_mma && !allow_tiled_fb && (K & 31u) == 0u && is_q8_fmt);
     if (use_preq && !skip_a_preq) {
         const uint32_t total_slabs = M * (K >> 5);
         k_quantize_q8_1<<<(total_slabs + 3u) / 4u, 128u, 0, stream>>>(A, q8_scratch, total_slabs);
@@ -10304,9 +10547,9 @@ inline bool launch_ggml_gemm(DType dt, StreamT stream, GpuMmaKind mma_kind,
             const uint32_t gy = (M + 63u) / 64u;
             uint32_t sk = 1u;
 #if defined(__HIPCC__)
-            if (ldc == 0u && beta == 0.0f && (gx * gy) < 96u && K >= 1024u) {
+            if (ldc == 0u && beta == 0.0f && (gx * gy) < sms && K >= 1024u) {
                 const uint32_t max_sk = std::min<uint32_t>(4u, K >> 8);
-                sk = std::min<uint32_t>(max_sk, (96u + gx * gy - 1u) / (gx * gy));
+                sk = std::min<uint32_t>(max_sk, (sms + gx * gy - 1u) / (gx * gy));
                 if (sk > 1u) {
                     (void)hipMemsetAsync(C, 0, static_cast<std::size_t>(M) * N * sizeof(float), stream);
                 }
@@ -10476,6 +10719,8 @@ inline bool launch_ggml_gemm(DType dt, StreamT stream, GpuMmaKind mma_kind,
             k_ggml_rdna4_wmma_prefill<ENUM><<<mma64_grd, 256u, 0, stream>>>(A, B, C, M, N, K, rb, alpha, beta); \
         else if (allow_mma && mma_kind == GpuMmaKind::CdnaMfma) \
             k_ggml_cdna_mfma_prefill<ENUM><<<mma64_grd, 256u, 0, stream>>>(A, B, C, M, N, K, rb, alpha, beta); \
+        else if (allow_tiled_fb) \
+            k_ggml_tiled_sdot4_prefill<ENUM><<<tile32_grd, 256u, 0, stream>>>(A, B, C, M, N, K, rb, alpha, beta); \
         else if (use_preq && M == 1u) \
             k_ggml_gemv_q8_m1<ENUM><<<preq_grd, 128u, 0, stream>>>(q8_scratch, B, C, N, K, rb, alpha, beta); \
         else if (use_preq) \

@@ -83,21 +83,34 @@ std::string vendor_name_from_id(uint32_t vendor_id) {
 }
 
 std::string infer_vk_arch(uint32_t vendor_id, uint32_t device_id, const char* dev_name) {
+    auto has_name = [&](const char* sub) { return dev_name && std::strstr(dev_name, sub) != nullptr; };
     if (vendor_id == 0x1002) {
-        if (device_id == 0x15bf || (dev_name && std::strstr(dev_name, "PHOENIX"))) return "gfx1103";
-        if (device_id == 0x150e || (dev_name && std::strstr(dev_name, "STRIX"))) return "gfx1150";
-        if (device_id == 0x744c) return "gfx1100";
-        if (device_id == 0x66a1 || device_id == 0x66af) return "gfx906";
+        if ((device_id >= 0x7550 && device_id <= 0x759F) || has_name("NAVI4") || has_name("9070") || has_name("9060")) return "gfx1201";
+        if (device_id == 0x15bf || device_id == 0x15c8 || has_name("PHOENIX") || has_name("HAWK")) return "gfx1103";
+        if (device_id == 0x150e || device_id == 0x1586 || has_name("STRIX")) return "gfx1150";
+        if (device_id == 0x744c || (device_id >= 0x7470 && device_id <= 0x748F) || has_name("NAVI3")) return "gfx1100";
+        if ((device_id >= 0x73A0 && device_id <= 0x743F) || device_id == 0x1681 || device_id == 0x163F ||
+            has_name("NAVI2") || has_name("REMBRANDT") || has_name("VANGOGH")) return "gfx1030";
+        if ((device_id >= 0x7310 && device_id <= 0x7362) || has_name("NAVI1")) return "gfx1010";
+        if ((device_id >= 0x66A0 && device_id <= 0x66AF) || has_name("VEGA20") || has_name("Radeon VII")) return "gfx906";
     } else if (vendor_id == 0x8086) {
-        if (device_id == 0xA780 || device_id == 0xA782 || device_id == 0xA783 ||
-            device_id == 0xA788 || device_id == 0xA78A || device_id == 0xA78B ||
-            device_id == 0x4680 || device_id == 0x4682 || device_id == 0x4690 || device_id == 0x4692 ||
-            (dev_name && std::strstr(dev_name, "UHD Graphics 7"))) return "xe_lp";
-        if (device_id == 0x7D55 || device_id == 0x7D51 || device_id == 0x7DD5 ||
-            (dev_name && std::strstr(dev_name, "Arc(tm) Graphics"))) return "xe_lpg";
-        if (device_id == 0x56A0 || device_id == 0x56A1 || device_id == 0x56A5 || device_id == 0x56A6 ||
-            device_id == 0xE20B || device_id == 0xE20C ||
-            (dev_name && (std::strstr(dev_name, "Arc(tm) A") || std::strstr(dev_name, "Arc(tm) B")))) return "xe_hpg";
+        if ((device_id >= 0xB080 && device_id <= 0xB0BF) || has_name("Xe3")) return "xe3";
+        if ((device_id >= 0xE202 && device_id <= 0xE223) || has_name("Arc(tm) B") || has_name("BMG")) return "xe2_hpg";
+        if ((device_id >= 0x6420 && device_id <= 0x64B0) || has_name("Lunar Lake") || has_name("Arc(tm) 1")) return "xe2_lpg";
+        if ((device_id >= 0x5690 && device_id <= 0x56C1) || has_name("Arc(tm) A") || has_name("Arc(tm) Pro A") || has_name("DG2")) return "xe_hpg";
+        if ((device_id >= 0x7D40 && device_id <= 0x7DD5) || has_name("Meteor Lake") || has_name("Arrow Lake") || has_name("Arc(tm) Graphics")) return "xe_lpg";
+        if ((device_id >= 0xA780 && device_id <= 0xA7AF) || (device_id >= 0x4680 && device_id <= 0x46DF) ||
+            (device_id >= 0x4C80 && device_id <= 0x4C9F) || (device_id >= 0x9A40 && device_id <= 0x9A7F) ||
+            (device_id >= 0x4905 && device_id <= 0x4909) ||
+            has_name("UHD Graphics 7") || has_name("Iris(R) Xe") || has_name("Xe Graphics") || has_name("DG1")) return "xe_lp";
+    } else if (vendor_id == 0x10DE) {
+        if ((device_id >= 0x2900 && device_id <= 0x2FFF) || has_name("RTX 50") || has_name("PRO 6000") || has_name("B100") || has_name("B200") || has_name("GB10")) return "blackwell";
+        if ((device_id >= 0x2680 && device_id <= 0x28FF) || has_name("RTX 40") || has_name("L40") || has_name("L4")) return "ada";
+        if ((device_id >= 0x2300 && device_id <= 0x23FF) || has_name("H100") || has_name("H200")) return "hopper";
+        if ((device_id >= 0x20B0 && device_id <= 0x25FF) || has_name("RTX 30") || has_name("A100") || has_name("A40") || has_name("A10")) return "ampere";
+        if ((device_id >= 0x1E00 && device_id <= 0x21FF) || has_name("RTX 20") || has_name("GTX 16") || has_name("T4")) return "turing";
+        if (device_id == 0x1D81 || has_name("V100") || has_name("TITAN V")) return "volta";
+        if ((device_id >= 0x15F0 && device_id <= 0x1DFF) || has_name("GTX 10") || has_name("P100") || has_name("P40") || has_name("Quadro P")) return "pascal";
     }
     char buf[48];
     std::snprintf(buf, sizeof(buf), "vk_%04x_%04x", vendor_id, device_id);
@@ -342,26 +355,59 @@ public:
         feat2_q.pNext = &vk11_q;
         vkGetPhysicalDeviceFeatures2(phys_, &feat2_q);
 
-        const bool has_sg_ctrl = dev_vk13 &&
+        const bool disable_fast_sg = []() {
+            const char* v = std::getenv("SI_VK_DISABLE_FAST_SG");
+            return v && v[0] == '1';
+        }();
+        const bool has_sg_ctrl = !disable_fast_sg && dev_vk13 &&
                                  (vk13_q.subgroupSizeControl == VK_TRUE) &&
                                  (vk13_q.computeFullSubgroups == VK_TRUE) &&
                                  ((sg_ctrl_props.requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT) != 0u);
-        has_subgroup_size_32_ = has_sg_ctrl &&
-                                (sg_ctrl_props.minSubgroupSize <= 32u) &&
-                                (sg_ctrl_props.maxSubgroupSize >= 32u);
-        // On Intel Xe-LP/LPG (128 GRFs/thread), forcing SIMD32 spills 60-600 registers/loop;
-        // specialize quant GEMV to SIMD16 and heavy Q6_K/QKV-Q4K/multi-row shaders to SIMD8!
+        auto sg_supported = [&](uint32_t sg) -> bool {
+            return has_sg_ctrl && sg_ctrl_props.minSubgroupSize <= sg && sg_ctrl_props.maxSubgroupSize >= sg;
+        };
+        has_subgroup_size_32_ = sg_supported(32u);
         const bool is_intel_gpu = (props.vendorID == 0x8086);
-        const bool intel_has_sg8  = is_intel_gpu && has_sg_ctrl && sg_ctrl_props.minSubgroupSize <= 8u  && sg_ctrl_props.maxSubgroupSize >= 8u;
-        const bool intel_has_sg16 = is_intel_gpu && has_sg_ctrl && sg_ctrl_props.minSubgroupSize <= 16u && sg_ctrl_props.maxSubgroupSize >= 16u;
-        gemv_sg_ = intel_has_sg8 ? 8u : (intel_has_sg16 ? 16u : 32u);
+        const bool is_intel_dgpu = is_intel_gpu && (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU);
+        // Select optimal subgroup width per architecture:
+        // - Intel Xe-LP/LPG iGPU (128 GRFs): SIMD8 for quant GEMV/mrow (0 spills), SIMD16 for attention.
+        // - Intel Alchemist/Battlemage dGPU (256 GRFs large-GRF, 16-wide EU): SIMD16 for GEMV/mrow & attention.
+        // - AMD RDNA1..4 & NVIDIA Pascal..Blackwell: Wave32/Warp32.
+        // - AMD Vega-20 (gfx906, Wave64-only): Wave64 across all quant GEMV/mrow/attention shaders!
+        uint32_t picked_gemv_sg = 0u;
+        uint32_t picked_attn_sg = 0u;
+        if (is_intel_dgpu) {
+            picked_gemv_sg = sg_supported(16u) ? 16u : (sg_supported(8u) ? 8u : (sg_supported(32u) ? 32u : 0u));
+            picked_attn_sg = sg_supported(16u) ? 16u : (sg_supported(32u) ? 32u : 0u);
+        } else if (is_intel_gpu) {
+            picked_gemv_sg = sg_supported(8u) ? 8u : (sg_supported(16u) ? 16u : (sg_supported(32u) ? 32u : 0u));
+            picked_attn_sg = sg_supported(16u) ? 16u : (sg_supported(8u) ? 8u : (sg_supported(32u) ? 32u : 0u));
+        } else if (has_subgroup_size_32_) {
+            picked_gemv_sg = 32u;
+            picked_attn_sg = 32u;
+        } else if (sg_supported(64u)) {
+            picked_gemv_sg = 64u;
+            picked_attn_sg = 64u;
+        }
+        if (const char* fsg = std::getenv("SI_VK_FORCE_SG"); fsg && fsg[0] != '\0') {
+            const uint32_t fv = static_cast<uint32_t>(std::atoi(fsg));
+            if ((fv == 8u || fv == 16u || fv == 32u || fv == 64u) && sg_supported(fv)) {
+                picked_gemv_sg = fv;
+                picked_attn_sg = fv;
+                if (fv != 32u) has_subgroup_size_32_ = false;
+            }
+        }
+        has_fast_sg_gemv_ = (picked_gemv_sg == 8u || picked_gemv_sg == 16u || picked_gemv_sg == 32u || picked_gemv_sg == 64u);
+        gemv_sg_ = has_fast_sg_gemv_ ? picked_gemv_sg : 32u;
         mrow_sg_ = gemv_sg_;
-        const uint32_t attn_sg = intel_has_sg16 ? 16u : (has_subgroup_size_32_ ? 32u : 0u);
+        const uint32_t attn_sg = picked_attn_sg;
+        const uint32_t max_smem_bytes = props.limits.maxComputeSharedMemorySize;
+        has_attn_prefill_ = (max_smem_bytes >= 24576u);
 
         bool enable_coop = false;
         if (has_coop_ext && coop_feat_q.cooperativeMatrix == VK_TRUE &&
             vk12_q.shaderFloat16 == VK_TRUE && vk11_q.storageBuffer16BitAccess == VK_TRUE &&
-            vk12_q.vulkanMemoryModel == VK_TRUE && has_subgroup_size_32_) {
+            vk12_q.vulkanMemoryModel == VK_TRUE && has_subgroup_size_32_ && max_smem_bytes >= 32768u) {
             auto get_cm_props = reinterpret_cast<PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR>(
                 vkGetInstanceProcAddr(instance_, "vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR"));
             if (get_cm_props) {
@@ -393,7 +439,7 @@ public:
         }
         has_wmma_f16_ = enable_coop;
         has_fp16_storage_ = (vk12_q.shaderFloat16 == VK_TRUE) && (vk11_q.storageBuffer16BitAccess == VK_TRUE);
-        has_fp16_mrow_ = has_subgroup_size_32_ && has_fp16_storage_;
+        has_fp16_mrow_ = has_fast_sg_gemv_ && has_fp16_storage_;
         const bool want_push_desc = (avail_exts.count(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME) > 0);
         if (want_push_desc) {
             enabled_exts.push_back(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
@@ -405,8 +451,9 @@ public:
 
         VkPhysicalDeviceVulkan13Features vk13_en{};
         vk13_en.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
-        vk13_en.subgroupSizeControl = has_subgroup_size_32_ ? VK_TRUE : VK_FALSE;
-        vk13_en.computeFullSubgroups = has_subgroup_size_32_ ? VK_TRUE : VK_FALSE;
+        const bool enable_sg_ctrl = has_sg_ctrl && (has_subgroup_size_32_ || has_fast_sg_gemv_ || attn_sg > 0u);
+        vk13_en.subgroupSizeControl = enable_sg_ctrl ? VK_TRUE : VK_FALSE;
+        vk13_en.computeFullSubgroups = enable_sg_ctrl ? VK_TRUE : VK_FALSE;
         vk13_en.pNext = enable_coop ? &coop_feat_en : nullptr;
 
         VkPhysicalDeviceVulkan12Features vk12_en{};
@@ -522,7 +569,7 @@ public:
         if (!(st = create_pipeline(spirv::rope_spv, spirv::rope_spv_words, 2, 28, pipe_rope_))) return st;
         if (!(st = create_pipeline(spirv::gemm_spv, spirv::gemm_spv_words, 3, 24, pipe_gemm_))) return st;
         if (!(st = create_pipeline(spirv::gemm_quant_spv, spirv::gemm_quant_spv_words, 4, 32, pipe_gemm_quant_, is_intel_gpu ? 0u : w32))) return st;
-        if (has_subgroup_size_32_) {
+        if (has_fast_sg_gemv_) {
             if (!(st = create_pipeline(spirv::gemm_quant_q8_0_spv, spirv::gemm_quant_q8_0_spv_words, 3, 24, pipe_gemm_quant_q8_0_, gemv_sg_, false, 0u, true, gemv_sg_))) return st;
             if (!(st = create_pipeline(spirv::gemm_quant_q4_k_spv, spirv::gemm_quant_q4_k_spv_words, 3, 24, pipe_gemm_quant_q4_k_, gemv_sg_, false, 0u, true, gemv_sg_))) return st;
             if (!(st = create_pipeline(spirv::gemm_quant_q6_k_spv, spirv::gemm_quant_q6_k_spv_words, 3, 24, pipe_gemm_quant_q6_k_, mrow_sg_, false, 0u, true, mrow_sg_))) return st;
@@ -562,10 +609,10 @@ public:
                                              4, 44, pipe_attention_prefill_wmma_[0], 32u, true, 64u).is_ok() &&
                              create_pipeline(spirv::attention_prefill_wmma_spv, spirv::attention_prefill_wmma_spv_words,
                                              4, 44, pipe_attention_prefill_wmma_[1], 32u, true, 128u).is_ok();
-            has_attn_wmma_256_ = has_attn_wmma_ &&
+            has_attn_wmma_256_ = has_attn_wmma_ && max_smem_bytes >= 49152u &&
                              create_pipeline(spirv::attention_prefill_wmma_spv, spirv::attention_prefill_wmma_spv_words,
                                              4, 44, pipe_attention_prefill_wmma_[2], 32u, true, 256u).is_ok();
-            has_attn_wmma_512_ = has_attn_wmma_ &&
+            has_attn_wmma_512_ = has_attn_wmma_ && max_smem_bytes >= 65536u &&
                              create_pipeline(spirv::attention_prefill_wmma_hd512_spv, spirv::attention_prefill_wmma_hd512_spv_words,
                                              4, 44, pipe_attention_prefill_wmma_512_, 32u).is_ok();
         }
@@ -574,7 +621,11 @@ public:
         const uint32_t attn_sg_val    = (attn_sg > 0u) ? attn_sg : 32u;
         if (!(st = create_pipeline(spirv::attention_spv, spirv::attention_spv_words, 4, 44, pipe_attention_, attn_sg, true, attn_steps_256, true, attn_sg_val))) return st;
         if (!(st = create_pipeline(spirv::attention_spv, spirv::attention_spv_words, 4, 44, pipe_attention_512_, attn_sg, true, attn_steps_512, true, attn_sg_val))) return st;
-        if (!(st = create_pipeline(spirv::attention_prefill_spv, spirv::attention_prefill_spv_words, 4, 44, pipe_attention_prefill_, attn_sg, true, attn_steps_256, true, attn_sg_val))) return st;
+        if (has_attn_prefill_) {
+            if (!create_pipeline(spirv::attention_prefill_spv, spirv::attention_prefill_spv_words, 4, 44, pipe_attention_prefill_, attn_sg, true, attn_steps_256, true, attn_sg_val)) {
+                has_attn_prefill_ = false;
+            }
+        }
         if (!(st = create_pipeline(spirv::attention_splitk_spv, spirv::attention_splitk_spv_words, 5, 36, pipe_attention_splitk_, attn_sg, true, attn_steps_256, true, attn_sg_val))) return st;
         if (!(st = create_pipeline(spirv::attention_splitk_spv, spirv::attention_splitk_spv_words, 5, 36, pipe_attention_splitk_512_, attn_sg, true, attn_steps_512, true, attn_sg_val))) return st;
         // Skip GQA-unrolled SIMD32 splitk on 128-GRF Intel Xe-LP (spills 150-1700 regs vs 0 spills on SIMD16 splitk).
@@ -600,19 +651,19 @@ public:
         if (!(st = create_pipeline(spirv::attention_reduce_spv, spirv::attention_reduce_spv_words, 3, 16, pipe_attention_reduce_))) return st;
         if (!(st = create_pipeline(spirv::kv_store_spv, spirv::kv_store_spv_words, 4, 20, pipe_kv_store_, w32))) return st;
         if (!(st = create_pipeline(spirv::qk_norm_rope_spv, spirv::qk_norm_rope_spv_words, 4, 36, pipe_qk_norm_rope_, w32))) return st;
-        if (has_subgroup_size_32_) {
-            if (!(st = create_pipeline(spirv::qk_norm_rope_kv_store_spv, spirv::qk_norm_rope_kv_store_spv_words, 7, 40, pipe_qk_norm_rope_kv_store_, 32u))) return st;
-        }
+        if (!(st = create_pipeline(spirv::qk_norm_rope_kv_store_spv, spirv::qk_norm_rope_kv_store_spv_words, 7, 40, pipe_qk_norm_rope_kv_store_, w32))) return st;
         if (!(st = create_pipeline(spirv::embedding_spv, spirv::embedding_spv_words, 4, 20, pipe_embedding_))) return st;
         if (!(st = create_pipeline(spirv::scale_bias_add_spv, spirv::scale_bias_add_spv_words, 2, 16, pipe_scale_bias_add_))) return st;
-        if (has_subgroup_size_32_) {
+        if (has_fp16_storage_) {
+            const uint32_t moe_req_sg = has_fast_sg_gemv_ ? gemv_sg_ : 0u;
+            const uint32_t moe_wg_x = gemv_sg_;
             has_moe_nvfp4_ =
                 create_pipeline(spirv::moe_topk_softmax_spv, spirv::moe_topk_softmax_spv_words,
-                                4, 28, pipe_moe_topk_softmax_, 32u).is_ok() &&
+                                4, 28, pipe_moe_topk_softmax_, w32).is_ok() &&
                 create_pipeline(spirv::moe_gate_up_act_nvfp4_spv, spirv::moe_gate_up_act_nvfp4_spv_words,
-                                5, 20, pipe_moe_gate_up_act_nvfp4_, gemv_sg_, false, 0u, true, gemv_sg_).is_ok() &&
+                                5, 20, pipe_moe_gate_up_act_nvfp4_, moe_req_sg, false, 0u, true, moe_wg_x).is_ok() &&
                 create_pipeline(spirv::moe_down_reduce_nvfp4_spv, spirv::moe_down_reduce_nvfp4_spv_words,
-                                5, 16, pipe_moe_down_reduce_nvfp4_, gemv_sg_, false, 0u, true, gemv_sg_).is_ok();
+                                5, 16, pipe_moe_down_reduce_nvfp4_, moe_req_sg, false, 0u, true, moe_wg_x).is_ok();
         }
 
         // Populate DeviceInfo.
@@ -673,7 +724,7 @@ public:
                                  QuantBit::NVFP4 | QuantBit::NVFP4_SPLIT | QuantBit::AllGgml;
 
         char extra[640];
-        std::snprintf(extra, sizeof(extra), "vk=%u.%u.%u driver=%s (%s) dmabuf=%s wmma=%s fp16_mrow=%s wave32=%s sg=%u/%u",
+        std::snprintf(extra, sizeof(extra), "vk=%u.%u.%u driver=%s (%s) dmabuf=%s wmma=%s fp16_mrow=%s fast_sg=%s wave32=%s sg=%u/%u smem=%uKB",
                       VK_API_VERSION_MAJOR(props.apiVersion),
                       VK_API_VERSION_MINOR(props.apiVersion),
                       VK_API_VERSION_PATCH(props.apiVersion),
@@ -682,8 +733,9 @@ public:
                       supports_dmabuf_ ? "yes" : "no",
                       has_wmma_f16_ ? "f16" : "no",
                       has_fp16_mrow_ ? "yes" : "no",
+                      has_fast_sg_gemv_ ? "yes" : "no",
                       has_subgroup_size_32_ ? "yes" : "no",
-                      gemv_sg_, mrow_sg_);
+                      gemv_sg_, attn_sg_val, max_smem_bytes / 1024u);
         info_.extra_info = extra;
 
         return Status::ok();
@@ -1097,11 +1149,24 @@ public:
         return out;
     }
 
-    Status op_fused_gate_up_silu(Stream&, const Buffer& x,
+    Status op_fused_gate_up_silu(Stream& s, const Buffer& x,
                                  const Buffer& w_gate, const Buffer& w_up, Buffer& act,
                                  uint32_t M, uint32_t FF, uint32_t H,
                                  DType gate_dt, DType up_dt, bool gelu) override {
-        if (!has_subgroup_size_32_ || M != 1u || gate_dt != up_dt || FF == 0u || H == 0u) {
+        if (M == 0u || FF == 0u || H == 0u) return Status::ok();
+        if (!has_fast_sg_gemv_) {
+            const std::size_t up_bytes = static_cast<std::size_t>(M) * FF * sizeof(float);
+            auto up_buf = allocate(up_bytes, MemDomain::DeviceLocal);
+            if (!up_buf) return up_buf.status();
+            Status st = op_gemm(s, x, w_gate, act, {.M = M, .N = FF, .K = H, .trans_b = true, .b_dtype = gate_dt});
+            if (!st) return st;
+            st = op_gemm(s, x, w_up, **up_buf, {.M = M, .N = FF, .K = H, .trans_b = true, .b_dtype = up_dt});
+            if (!st) return st;
+            st = op_silu_mul(s, act, **up_buf, act, {.count = M * FF, .gelu = gelu});
+            if (!st) return st;
+            return synchronize();
+        }
+        if (M != 1u || gate_dt != up_dt) {
             return Status::unimplemented("vulkan op_fused_gate_up_silu: fallback");
         }
         const uint64_t work = 2ull * static_cast<uint64_t>(FF) * H;
@@ -1122,13 +1187,20 @@ public:
         return Status::unimplemented("vulkan op_fused_gate_up_silu: dtype fallback");
     }
 
-    Status op_fused_qkv(Stream&, const Buffer& x,
+    Status op_fused_qkv(Stream& s, const Buffer& x,
                         const Buffer& wq, const Buffer& wk, const Buffer& wv,
                         Buffer& q, Buffer& k, Buffer& v,
                         uint32_t M, uint32_t Q_dim, uint32_t KV_dim, uint32_t H,
                         DType q_dt, DType k_dt, DType v_dt) override {
-        if (!has_subgroup_size_32_ || M != 1u || Q_dim == 0u || KV_dim == 0u || H == 0u ||
-            (Q_dim & 7u) != 0u || (KV_dim & 7u) != 0u) {
+        if (M == 0u || Q_dim == 0u || KV_dim == 0u || H == 0u) return Status::ok();
+        if (!has_fast_sg_gemv_) {
+            Status st = op_gemm(s, x, wq, q, {.M = M, .N = Q_dim, .K = H, .trans_b = true, .b_dtype = q_dt});
+            if (!st) return st;
+            st = op_gemm(s, x, wk, k, {.M = M, .N = KV_dim, .K = H, .trans_b = true, .b_dtype = k_dt});
+            if (!st) return st;
+            return op_gemm(s, x, wv, v, {.M = M, .N = KV_dim, .K = H, .trans_b = true, .b_dtype = v_dt});
+        }
+        if (M != 1u || (Q_dim & 7u) != 0u || (KV_dim & 7u) != 0u) {
             return Status::unimplemented("vulkan op_fused_qkv: fallback");
         }
         const uint32_t total_n = Q_dim + 2u * KV_dim;
@@ -1379,8 +1451,8 @@ public:
             float beta;
         } pc{p.M, p.N, p.K, dt_code, p.alpha, p.beta};
 
-        // 2. Specialized zero-divergence Wave32 subgroup decode GEMV kernels (2 cols/wave, 8 cols/WG).
-        if (has_subgroup_size_32_ && p.M <= 8u && !has_strided_c) {
+        // 2. Specialized zero-divergence subgroup decode GEMV kernels (SIMD8/16/32/64, 2 cols/subgroup, 8 cols/WG).
+        if (has_fast_sg_gemv_ && p.M <= 8u && !has_strided_c) {
             if (p.b_dtype == DType::Q8_0 && (p.K & 63u) == 0u) {
                 const uint32_t gx = (p.N + 7u) / 8u;
                 return dispatch_compute(pipe_gemm_quant_q8_0_, {&a, &b, &c},
@@ -1488,7 +1560,7 @@ public:
                                     Buffer& k_dst, Buffer& v_dst,
                                     const QkNormRopeParams& p, KVDType kv_dtype) override {
         const uint32_t kv_dt = static_cast<uint32_t>(kv_dtype);
-        if (!has_subgroup_size_32_ || pipe_qk_norm_rope_kv_store_.pipeline == VK_NULL_HANDLE ||
+        if (pipe_qk_norm_rope_kv_store_.pipeline == VK_NULL_HANDLE ||
             kv_dt == 3u || kv_dt == 4u || p.head_dim > 512u) {
             return Status::unimplemented("vulkan op_qk_norm_rope_kv_store: fallback");
         }
@@ -1630,7 +1702,7 @@ public:
                                     &pc, sizeof(pc), gx, p.n_heads, 1, 1u << 3);
         }
         // FlashAttention-2 tiled prefill (Br=4 x Bc=8 shared KV tiles) for multi-token prefill.
-        if (p.seq_q >= 8u && p.head_dim <= 256u) {
+        if (has_attn_prefill_ && p.seq_q >= 8u && p.head_dim <= 256u) {
             const uint32_t gx = (p.seq_q + 3u) / 4u;
             return dispatch_compute(pipe_attention_prefill_, {&q, &k, &v, &out}, &pc, sizeof(pc), gx, p.n_heads, 1, 1u << 3);
         }
@@ -2132,6 +2204,8 @@ private:
 
     bool supports_dmabuf_ = false;
     bool has_subgroup_size_32_ = false;
+    bool has_fast_sg_gemv_ = false;
+    bool has_attn_prefill_ = true;
     bool has_fp16_storage_ = false;
     bool has_fp16_mrow_ = false;
     bool has_wmma_f16_ = false;

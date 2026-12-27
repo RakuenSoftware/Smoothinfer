@@ -1,11 +1,15 @@
 enable_language(CUDA)
 
 if(NOT SI_CUDA_ARCHITECTURES)
-  # Cover Turing (75), Ampere (80/86), Ada (89), Hopper (90), and Blackwell RTX 5080 (120a on CUDA 12.8+).
-  if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL "12.8")
-    set(SI_CUDA_ARCHITECTURES "75;80;86;89;90;120a")
+  # Cover Pascal (60/61), Volta (70), Turing (75), Ampere (80/86/87), Ada (89), Hopper (90),
+  # and all Blackwell SKUs: datacenter (100a/103a), RTX 50-series / PRO (120a), DGX Spark GB10 (121a).
+  # Note: CUDA 13.0+ dropped Pascal/Volta (<75) from nvcc.
+  if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL "13.0")
+    set(SI_CUDA_ARCHITECTURES "75;80;86;87;89;90;100a;103a;120a;121a")
+  elseif(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL "12.8")
+    set(SI_CUDA_ARCHITECTURES "60;61;70;75;80;86;87;89;90;100a;120a;121a")
   else()
-    set(SI_CUDA_ARCHITECTURES "75;80;86;89;90")
+    set(SI_CUDA_ARCHITECTURES "60;61;70;75;80;86;87;89;90")
   endif()
 endif()
 

@@ -149,9 +149,13 @@ public:
             mma_kind_ = si::gpu::GpuMmaKind::Rdna4Wmma;
         } else if (info_.arch.rfind("gfx11", 0) == 0) {
             mma_kind_ = si::gpu::GpuMmaKind::Rdna3Wmma;
-        } else if (info_.arch == "gfx908" || info_.arch == "gfx90a" || info_.arch == "gfx942") {
+        } else if (info_.arch == "gfx908" || info_.arch == "gfx90a" ||
+                   info_.arch == "gfx942" || info_.arch == "gfx950") {
             mma_kind_ = si::gpu::GpuMmaKind::CdnaMfma;
         } else {
+            mma_kind_ = si::gpu::GpuMmaKind::None;
+        }
+        if (const char* fno = std::getenv("SI_HIP_FORCE_NO_MMA"); fno && fno[0] == '1') {
             mma_kind_ = si::gpu::GpuMmaKind::None;
         }
 
@@ -1762,9 +1766,10 @@ public:
                 const uint32_t gx = (p.N + 31u) / 32u;
                 const uint32_t gy = (p.M + 31u) / 32u;
                 uint32_t sk = 1u;
-                if (p.beta == 0.0f && (gx * gy) < 96u && p.K >= 1024u) {
+                const uint32_t cus = std::max<uint32_t>(16u, info_.compute_units);
+                if (p.beta == 0.0f && (gx * gy) < cus && p.K >= 1024u) {
                     const uint32_t max_sk = std::min<uint32_t>(8u, p.K >> 8);
-                    sk = std::min<uint32_t>(max_sk, (96u + gx * gy - 1u) / (gx * gy));
+                    sk = std::min<uint32_t>(max_sk, (cus + gx * gy - 1u) / (gx * gy));
                     if (sk > 1u) {
                         (void)hipMemsetAsync(c.native_handle(), 0,
                                              static_cast<std::size_t>(p.M) * p.N * sizeof(float),
@@ -1866,7 +1871,7 @@ public:
                                        static_cast<const float*>(a_ptr),
                                        static_cast<const uint8_t*>(b.native_handle()),
                                        static_cast<float*>(c.native_handle()),
-                                       p.M, p.N, p.K, p.alpha, p.beta, is_f32in_lds ? nullptr : q8_ptr, false, skip_preq, p.ldc)) {
+                                       p.M, p.N, p.K, p.alpha, p.beta, is_f32in_lds ? nullptr : q8_ptr, false, skip_preq, p.ldc, info_.compute_units)) {
             if (slot) slot->kind = 0u;
             return Status::unimplemented(std::string("hip op_gemm unsupported b_dtype: ") + dtype_name(p.b_dtype));
         }
@@ -5145,12 +5150,24 @@ public:
         return Status::ok();
     }
 
-    Status op_fused_gate_up_silu_nf2g32(Stream&, const Buffer& a,
+    Status op_fused_gate_up_silu_nf2g32(Stream& s, const Buffer& a,
                                         const Buffer& w_gate, std::size_t sc_off_g,
                                         const Buffer& w_up, std::size_t sc_off_u,
                                         Buffer& act_out, uint32_t M, uint32_t N, uint32_t K) override {
-        if (mma_kind_ != si::gpu::GpuMmaKind::Rdna3Wmma || M == 0u || M > 16u || N == 0u || (K & 31u) != 0u) {
-            return Status::unimplemented("hip op_fused_gate_up_silu_nf2g32 requires RDNA3 WMMA");
+        if (M == 0u || N == 0u || K == 0u || (K & 31u) != 0u) {
+            return Status::invalid_argument("hip op_fused_gate_up_silu_nf2g32 invalid shape");
+        }
+        if (mma_kind_ != si::gpu::GpuMmaKind::Rdna3Wmma || M > 16u) {
+            const std::size_t up_bytes = static_cast<std::size_t>(M) * N * sizeof(float);
+            auto ub = allocate(up_bytes, MemDomain::DeviceLocal);
+            if (!ub) return ub.status();
+            Status st = op_gemm_nf2g32(s, a, w_gate, act_out, M, N, K, sc_off_g, 1.0f);
+            if (!st) return st;
+            st = op_gemm_nf2g32(s, a, w_up, **ub, M, N, K, sc_off_u, 1.0f);
+            if (!st) return st;
+            st = op_silu_mul(s, act_out, **ub, act_out, {.count = M * N, .gelu = false});
+            if (!st) return st;
+            return synchronize();
         }
         (void)hipSetDevice(dev_id_);
         const auto* qg = static_cast<const uint2*>(w_gate.native_handle());

@@ -996,12 +996,129 @@ void test_planner_gemma4_31b_exact_sizing() {
     }
 }
 
+void test_planner_multigen_and_skus() {
+    si::ModelConfig cfg{};
+    cfg.arch = "llama";
+    cfg.num_layers = 32;
+    cfg.hidden_size = 4096;
+    cfg.intermediate_size = 14336;
+    cfg.num_heads = 32;
+    cfg.num_kv_heads = 8;
+    cfg.head_dim = 128;
+    cfg.vocab_size = 128256;
+    cfg.weight_bytes_per_param = 0.5625f;
+    cfg.total_layer_bytes = static_cast<uint64_t>(10.0 * 1024.0 * 1024.0 * 1024.0);
+    cfg.lm_head_bytes = static_cast<uint64_t>(0.6 * 1024.0 * 1024.0 * 1024.0);
+
+    si::DeviceInfo cpu_info{};
+    cpu_info.id = "cpu:0";
+    cpu_info.backend_name = "cpu";
+    cpu_info.kind = si::DeviceKind::Cpu;
+    cpu_info.supported_ops = si::OpBit::CoreM0;
+    cpu_info.mem_total_bytes = 64ULL << 30;
+    cpu_info.mem_avail_bytes = 60ULL << 30;
+    cpu_info.bw_read_gbps = 60.0;
+    MockPlanDevice cpu(cpu_info);
+
+    // (1) Intel Arc Alchemist discrete GPU (xe_hpg, unprobed bw=0) + Xe-LP iGPU + CPU:
+    //     Alchemist dGPU must be selected as primary (NOT bypassed like xe_lp iGPU).
+    si::DeviceInfo arc_info{};
+    arc_info.id = "vulkan:0";
+    arc_info.backend_name = "vulkan";
+    arc_info.arch = "xe_hpg";
+    arc_info.kind = si::DeviceKind::DiscreteGpu;
+    arc_info.supported_ops = si::OpBit::CoreM0;
+    arc_info.mem_total_bytes = 16ULL << 30;
+    arc_info.mem_avail_bytes = 15ULL << 30;
+    MockPlanDevice arc_a770(arc_info);
+
+    si::DeviceInfo xelp_info{};
+    xelp_info.id = "vulkan:1";
+    xelp_info.backend_name = "vulkan";
+    xelp_info.arch = "xe_lp";
+    xelp_info.kind = si::DeviceKind::IntegratedGpu;
+    xelp_info.supported_ops = si::OpBit::CoreM0;
+    xelp_info.unified_memory = true;
+    xelp_info.mem_total_bytes = 32ULL << 30;
+    xelp_info.mem_avail_bytes = 32ULL << 30;
+    MockPlanDevice xelp(xelp_info);
+
+    auto p_arc = si::PlacementPlanner::plan(cfg, {&arc_a770, &xelp, &cpu});
+    CHECK(p_arc.is_ok());
+    if (p_arc) {
+        CHECK(p_arc->layers.front().attn_device == &arc_a770);
+        CHECK(p_arc->lm_head_device == &arc_a770);
+    }
+
+    // (2) AMD Vega-20 (gfx906, 16 GiB HBM2, unprobed bw=0) + CPU: full model fits on Vega-20.
+    si::DeviceInfo vega_info{};
+    vega_info.id = "hip:0";
+    vega_info.backend_name = "hip";
+    vega_info.arch = "gfx906";
+    vega_info.kind = si::DeviceKind::DiscreteGpu;
+    vega_info.supported_ops = si::OpBit::CoreM0;
+    vega_info.mem_total_bytes = 16ULL << 30;
+    vega_info.mem_avail_bytes = 15ULL << 30;
+    MockPlanDevice vega20(vega_info);
+    auto p_vega = si::PlacementPlanner::plan(cfg, {&vega20, &cpu});
+    CHECK(p_vega.is_ok());
+    if (p_vega) {
+        CHECK(p_vega->layers.front().attn_device == &vega20);
+        CHECK(p_vega->layers.back().attn_device == &vega20);
+        CHECK(p_vega->lm_head_device == &vega20);
+    }
+
+    // (3) NVIDIA Pascal (sm_61, 8 GiB GTX 1070) & small Blackwell (sm_120, 8 GiB RTX 5060) spill cleanly to CPU,
+    //     while large Blackwell (sm_120, 32 GiB RTX 5090 / sm_100, 192 GiB B200) holds full model on GPU.
+    for (const char* arch : {"sm_61", "sm_120"}) {
+        si::DeviceInfo g8{};
+        g8.id = "cuda:0";
+        g8.backend_name = "cuda";
+        g8.arch = arch;
+        g8.kind = si::DeviceKind::DiscreteGpu;
+        g8.supported_ops = si::OpBit::CoreM0;
+        g8.mem_total_bytes = 8ULL << 30;
+        g8.mem_avail_bytes = static_cast<uint64_t>(7.5 * 1024.0 * 1024.0 * 1024.0);
+        MockPlanDevice dev8(g8);
+        auto p8 = si::PlacementPlanner::plan(cfg, {&dev8, &cpu});
+        CHECK(p8.is_ok());
+        if (p8) {
+            uint32_t gpu_l = 0, cpu_l = 0;
+            for (const auto& lp : p8->layers) {
+                if (lp.attn_device == &dev8) ++gpu_l;
+                else if (lp.attn_device == &cpu) ++cpu_l;
+            }
+            CHECK(gpu_l > 0u && cpu_l > 0u);
+            CHECK(p8->lm_head_device == &dev8);
+        }
+    }
+    for (const auto& [arch, gib] : std::vector<std::pair<const char*, uint64_t>>{{"sm_120", 32ULL}, {"sm_100", 192ULL}}) {
+        si::DeviceInfo gb{};
+        gb.id = "cuda:0";
+        gb.backend_name = "cuda";
+        gb.arch = arch;
+        gb.kind = si::DeviceKind::DiscreteGpu;
+        gb.supported_ops = si::OpBit::CoreM0;
+        gb.mem_total_bytes = gib << 30;
+        gb.mem_avail_bytes = (gib - 2ULL) << 30;
+        MockPlanDevice devb(gb);
+        auto pb = si::PlacementPlanner::plan(cfg, {&devb, &cpu});
+        CHECK(pb.is_ok());
+        if (pb) {
+            CHECK(pb->layers.front().attn_device == &devb);
+            CHECK(pb->layers.back().attn_device == &devb);
+            CHECK(pb->lm_head_device == &devb);
+        }
+    }
+}
+
 int main() {
     test_config_parse();
     test_conv_block_masking();
     test_selector_greedy_walk();
     test_planner_cuda_compact_nvfp4();
     test_planner_gemma4_31b_exact_sizing();
+    test_planner_multigen_and_skus();
     test_dflash_attn_gpu_parity();
     test_dflash2_ops_and_museglimmer_parity();
     test_museglimmer_e2e_gpu_parity();

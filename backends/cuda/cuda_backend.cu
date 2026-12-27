@@ -183,12 +183,43 @@ public:
         info_.supported_quants = QuantBit::F32 | QuantBit::F16 | QuantBit::BF16 |
                                  QuantBit::FP8_E4M3 | QuantBit::I8 | QuantBit::MXFP4 | QuantBit::MXFP8 |
                                  QuantBit::NVFP4 | QuantBit::NVFP4_SPLIT | QuantBit::AllGgml;
-        has_tensor_cores_ = (prop.major > 7) || (prop.major == 7 && prop.minor >= 5);
-        has_int8_mma_ = (prop.major >= 8);
-        has_fp4_tc_ = (prop.major >= 12);
+        cc_major_ = prop.major;
+        cc_minor_ = prop.minor;
+        int optin_smem = 0;
+        if (cudaDeviceGetAttribute(&optin_smem, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev_id_) == cudaSuccess &&
+            optin_smem > 0) {
+            max_optin_smem_ = static_cast<std::size_t>(optin_smem);
+        } else {
+            max_optin_smem_ = prop.sharedMemPerBlock;
+        }
+        // Optional downward capability clamp for testing Pascal/Volta/Turing/Ampere/B200 fallbacks on newer GPUs.
+        if (const char* fcc = std::getenv("SI_CUDA_FORCE_CC"); fcc && fcc[0] != '\0') {
+            const int v = std::atoi(fcc);
+            const int fm = v / 10;
+            const int fn = v % 10;
+            if (fm >= 6 && (fm < cc_major_ || (fm == cc_major_ && fn <= cc_minor_))) {
+                cc_major_ = fm;
+                cc_minor_ = fn;
+                if (cc_major_ <= 6) max_optin_smem_ = std::min<std::size_t>(max_optin_smem_, 49152u);
+                else if (cc_major_ == 7 && cc_minor_ >= 5) max_optin_smem_ = std::min<std::size_t>(max_optin_smem_, 65536u);
+            }
+        }
+        // sm_60 (P100) has fast 2x-rate FP16; sm_61 (GTX 1050..1080 Ti, P40) has 1/64-rate FP16.
+        has_fast_fp16_      = (cc_major_ > 6) || (cc_major_ == 6 && cc_minor_ == 0);
+        has_cublas_fp16_tc_ = (cc_major_ >= 7);  // Volta sm_70+ cuBLAS FP16 Tensor Cores
+        has_tensor_cores_   = (cc_major_ > 7) || (cc_major_ == 7 && cc_minor_ >= 5);  // Turing sm_75+ WMMA
+        has_int8_mma_       = (cc_major_ >= 8);  // Ampere sm_80+ mma.sync / cp.async / BF16 TC
+        has_fp4_tc_         = (cc_major_ >= 10); // All Blackwell: sm_100/103 (B200/B300) + sm_120/121 (RTX 50xx/GB10)
+        // Scale dequant scratch cap with GPU VRAM (16 MiB on 4 GB cards .. 96 MiB on 16+ GB cards).
+        max_deq_scratch_bytes_ = std::clamp<std::size_t>(
+            static_cast<std::size_t>(mem_total / 128ull),
+            16ull * 1024ull * 1024ull,
+            96ull * 1024ull * 1024ull);
         if (cublasCreate(&cublas_) == CUBLAS_STATUS_SUCCESS && cublas_) {
             (void)cublasSetStream(cublas_, stream_->handle());
-            (void)cublasSetMathMode(cublas_, CUBLAS_TENSOR_OP_MATH);
+            if (has_cublas_fp16_tc_) {
+                (void)cublasSetMathMode(cublas_, CUBLAS_TENSOR_OP_MATH);
+            }
             // Pre-warm cuBLAS TF32/FP32 cubin ONCE at init to eliminate ~50ms cold spike on Chunk-1 F32 GEMM (e.g. GDN ba)!
             void* dw = nullptr;
             if (cudaMalloc(&dw, 64u * 64u * 3u * sizeof(float)) == cudaSuccess && dw) {
@@ -200,7 +231,7 @@ public:
                 (void)cublasGemmEx(cublas_, CUBLAS_OP_T, CUBLAS_OP_N, 64, 64, 64, &a1,
                                    wb, CUDA_R_32F, 64, wa, CUDA_R_32F, 64, &b0, wc, CUDA_R_32F, 64,
                                    has_int8_mma_ ? CUBLAS_COMPUTE_32F_FAST_TF32 : CUBLAS_COMPUTE_32F,
-                                   CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+                                   has_cublas_fp16_tc_ ? CUBLAS_GEMM_DEFAULT_TENSOR_OP : CUBLAS_GEMM_DEFAULT);
                 (void)cudaStreamSynchronize(stream_->handle());
                 (void)cudaFree(dw);
             }
@@ -211,15 +242,18 @@ public:
             if (cublasLtCreate(&cublaslt_) != CUBLAS_STATUS_SUCCESS) {
                 cublaslt_ = nullptr;
             }
-            int* d_flag = nullptr;
-            if (cudaMalloc(&d_flag, sizeof(int)) == cudaSuccess && d_flag) {
-                int h_flag = 0;
-                si::gpu::k_probe_sm120a<<<1u, 1u, 0, stream_->handle()>>>(d_flag);
-                if (cudaMemcpyAsync(&h_flag, d_flag, sizeof(int), cudaMemcpyDeviceToHost, stream_->handle()) == cudaSuccess &&
-                    cudaStreamSynchronize(stream_->handle()) == cudaSuccess) {
-                    has_fp4_mma_ = (h_flag == 1);
+            // Warp-level mma.sync.aligned.kind::mxf4nvf4 is sm_120a/sm_121a only (sm_100a/103a use tcgen05/cuBLASLt).
+            if (cc_major_ >= 12) {
+                int* d_flag = nullptr;
+                if (cudaMalloc(&d_flag, sizeof(int)) == cudaSuccess && d_flag) {
+                    int h_flag = 0;
+                    si::gpu::k_probe_sm120a<<<1u, 1u, 0, stream_->handle()>>>(d_flag);
+                    if (cudaMemcpyAsync(&h_flag, d_flag, sizeof(int), cudaMemcpyDeviceToHost, stream_->handle()) == cudaSuccess &&
+                        cudaStreamSynchronize(stream_->handle()) == cudaSuccess) {
+                        has_fp4_mma_ = (h_flag == 1);
+                    }
+                    (void)cudaFree(d_flag);
                 }
-                (void)cudaFree(d_flag);
             }
         }
         int mem_pools = 0;
@@ -249,12 +283,18 @@ public:
         (void)cudaMalloc(&d_lf_rows_, 16u * sizeof(LogitFilterRow));
         (void)cudaMallocHost(&h_lf_rows_pinned_, 16u * sizeof(LogitFilterRow));
 
-        char extra[256];
-        std::snprintf(extra, sizeof(extra), "cc=%d.%d sms=%d mem_bus=%dbit tc_wmma=%d",
-                      prop.major, prop.minor, prop.multiProcessorCount, prop.memoryBusWidth,
-                      has_tensor_cores_ ? 1 : 0);
-        info_.extra_info = extra;
         num_sms_ = static_cast<uint32_t>(prop.multiProcessorCount);
+        if (const char* fsms = std::getenv("SI_CUDA_FORCE_SMS"); fsms && fsms[0] != '\0') {
+            const int v = std::atoi(fsms);
+            if (v >= 1 && v <= 1024) num_sms_ = static_cast<uint32_t>(v);
+        }
+        char extra[320];
+        std::snprintf(extra, sizeof(extra),
+                      "cc=%d.%d sms=%u mem_bus=%dbit smem=%zuKB fp16=%d tc=%d mma80=%d fp4_tc=%d fp4_mma=%d",
+                      cc_major_, cc_minor_, num_sms_, prop.memoryBusWidth, max_optin_smem_ / 1024u,
+                      has_fast_fp16_ ? 1 : 0, has_tensor_cores_ ? 1 : 0, has_int8_mma_ ? 1 : 0,
+                      has_fp4_tc_ ? 1 : 0, has_fp4_mma_ ? 1 : 0);
+        info_.extra_info = extra;
         const char* dis_coop = std::getenv("SI_DISABLE_COOP");
         has_coop_launch_ = (prop.cooperativeLaunch != 0) && !(dis_coop && dis_coop[0] == '1');
         if (has_coop_launch_ && num_sms_ > 0u) {
@@ -264,8 +304,9 @@ public:
 #if defined(CUDART_VERSION) && CUDART_VERSION >= 12080
         // Pre-warm cuBLASLt Blackwell NVFP4 cubin/JIT ONCE at init so Chunk 1 of prefill has ZERO 80ms cold spike!
         if (cublaslt_ && has_fp4_tc_) {
-            constexpr uint32_t kWm = 1024u, kWn = 12288u, kWk = 2048u;
-            constexpr std::size_t kWs = 8ull * 1024ull * 1024ull;
+            // Compact 3 MiB prewarm so even 8 GB Blackwell SKUs (RTX 5050/5060) prewarm cuBLASLt cleanly.
+            constexpr uint32_t kWm = 256u, kWn = 1024u, kWk = 1024u;
+            constexpr std::size_t kWs = 4ull * 1024ull * 1024ull;
             void *da = nullptr, *db = nullptr, *dc = nullptr, *dsa = nullptr, *dsb = nullptr, *dws = nullptr;
             if (cudaMalloc(&da, (kWm * kWk) / 2u) == cudaSuccess &&
                 cudaMalloc(&db, (kWn * kWk) / 2u) == cudaSuccess &&
@@ -353,6 +394,8 @@ public:
         hc_gate_.reset();
         cublas_a_f16_.reset();
         cublas_b_f16_.reset();
+        cublas_b_f32_.reset();
+        nf2_up_scratch_.reset();
         nvfp4_a_.reset();
         nvfp4_a_sf_.reset();
         nvfp4_b_.reset();
@@ -1031,7 +1074,7 @@ public:
                     &beta_v,
                     c.native_handle(), CUDA_R_32F, static_cast<int>(p.N),
                     has_int8_mma_ ? CUBLAS_COMPUTE_32F_FAST_TF32 : CUBLAS_COMPUTE_32F,
-                    CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+                    has_cublas_fp16_tc_ ? CUBLAS_GEMM_DEFAULT_TENSOR_OP : CUBLAS_GEMM_DEFAULT);
                 if (cb == CUBLAS_STATUS_SUCCESS) return Status::ok();
             }
             if (p.trans_b && p.M == 1u && p.N <= 512u && (p.K & 3u) == 0u) {
@@ -1080,9 +1123,11 @@ public:
                 const uint32_t gx = (p.N + 31u) / 32u;
                 const uint32_t gy = (p.M + 31u) / 32u;
                 uint32_t sk = 1u;
-                if (p.beta == 0.0f && (gx * gy) < 42u && p.K >= 1024u) {
+                const uint32_t half_sms = std::max<uint32_t>(16u, num_sms_ >> 1u);
+                const uint32_t sk_tgt   = std::max<uint32_t>(32u, (num_sms_ * 3u) >> 2u);
+                if (p.beta == 0.0f && (gx * gy) < half_sms && p.K >= 1024u) {
                     const uint32_t max_sk = std::min<uint32_t>(8u, p.K >> 8);
-                    sk = std::min<uint32_t>(max_sk, (64u + gx * gy - 1u) / (gx * gy));
+                    sk = std::min<uint32_t>(max_sk, (sk_tgt + gx * gy - 1u) / (gx * gy));
                     if (sk > 1u) {
                         cudaMemsetAsync(c.native_handle(), 0,
                                         static_cast<std::size_t>(p.M) * p.N * sizeof(float),
@@ -1285,7 +1330,8 @@ public:
         // ZERO 96 MiB cap (handles Gemma 4 12B/31B 118-220 MiB FFNs & 2 GB lm_head!), and exact precision!
         // Gate on M >= 32 or (M >= 16 && N >= 1024) so tiny BF16 projections (e.g. DFlash2 sel_hidden_proj M=15,N=256)
         // stay on zero-overhead k_gemm_bf16 without triggering cuBLAS BF16 kernel lazy-load & ~200 MiB VRAM workspace!
-        if (cublas_ && has_tensor_cores_ && p.trans_b &&
+        // Direct zero-weight-copy cuBLAS BF16 (sm_80+) / F16 (sm_60 P100 & sm_70+ Volta/Turing/Ampere/Ada/Hopper/Blackwell).
+        if (cublas_ && has_fast_fp16_ && p.trans_b &&
             (p.M >= 32u || (p.M >= 16u && p.N >= 1024u)) &&
             (p.b_dtype == DType::BF16 || p.b_dtype == DType::F16)) {
             const bool is_bf16 = (p.b_dtype == DType::BF16);
@@ -1319,7 +1365,8 @@ public:
                         cublas_a_f16_->native_handle(), dt16, static_cast<int>(p.K),
                         &beta_v,
                         c.native_handle(), CUDA_R_32F, static_cast<int>(p.N),
-                        CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+                        CUBLAS_COMPUTE_32F,
+                        has_cublas_fp16_tc_ ? CUBLAS_GEMM_DEFAULT_TENSOR_OP : CUBLAS_GEMM_DEFAULT);
                     if (cb == CUBLAS_STATUS_SUCCESS) return check_launch();
                 }
             }
@@ -1434,15 +1481,13 @@ public:
         }
 #endif
 
-        // Ultra-fast cuBLAS Tensor Core FP16 path for quantized/low-precision prefill GEMMs (M >= 32):
-        // Dequantizes B into a small reusable FP16 scratch buffer (~800 GB/s) and runs cuBLAS sm_120
-        // pipelined Tensor Core GEMM (~95+ TFLOPs, 6-8x faster than non-pipelined custom WMMA!).
-        if (cublas_ && has_tensor_cores_ && p.trans_b && p.M >= 32u && !capturing_graph_) {
+        // Fast cuBLAS FP16 path for quantized/low-precision prefill GEMMs (M >= 32) on sm_60 (P100) & sm_70+:
+        // Dequantizes B into a VRAM-scaled reusable FP16 scratch buffer and runs cuBLAS GEMM.
+        if (cublas_ && has_fast_fp16_ && p.trans_b && p.M >= 32u && !capturing_graph_) {
             const std::size_t a_f16_bytes = static_cast<std::size_t>(p.M) * p.K * sizeof(half);
             const std::size_t b_f16_bytes = static_cast<std::size_t>(p.N) * p.K * sizeof(half);
-            constexpr std::size_t kMaxCublasDeqBytes = 96ull * 1024ull * 1024ull;
             const bool direct_f16 = (p.b_dtype == DType::F16);
-            if (direct_f16 || b_f16_bytes <= kMaxCublasDeqBytes) {
+            if (direct_f16 || b_f16_bytes <= max_deq_scratch_bytes_) {
                 if (!cublas_a_f16_ || cublas_a_f16_->size_bytes() < a_f16_bytes) {
                     auto ab = allocate(a_f16_bytes, MemDomain::DeviceLocal);
                     if (ab) cublas_a_f16_ = std::move(*ab);
@@ -1478,7 +1523,36 @@ public:
                         cublas_a_f16_->native_handle(), CUDA_R_16F, static_cast<int>(p.K),
                         &beta_v,
                         c.native_handle(), CUDA_R_32F, static_cast<int>(p.N),
-                        CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+                        CUBLAS_COMPUTE_32F,
+                        has_cublas_fp16_tc_ ? CUBLAS_GEMM_DEFAULT_TENSOR_OP : CUBLAS_GEMM_DEFAULT);
+                    if (cb == CUBLAS_STATUS_SUCCESS) return check_launch();
+                }
+            }
+        }
+
+        // Pascal sm_61 (GTX 1050..1080 Ti / P40) fast FP32 cuBLAS prefill fallback (avoids 1/64-rate FP16):
+        if (cublas_ && !has_fast_fp16_ && p.trans_b && p.M >= 16u && !capturing_graph_) {
+            const std::size_t b_f32_bytes = static_cast<std::size_t>(p.N) * p.K * sizeof(float);
+            if (b_f32_bytes <= max_deq_scratch_bytes_) {
+                if (!cublas_b_f32_ || cublas_b_f32_->size_bytes() < b_f32_bytes) {
+                    auto bb = allocate(b_f32_bytes, MemDomain::DeviceLocal);
+                    if (bb) cublas_b_f32_ = std::move(*bb);
+                }
+                if (cublas_b_f32_ && si::gpu::launch_dequant_to_f32(
+                        p.b_dtype, stream_->handle(),
+                        static_cast<const uint8_t*>(b.native_handle()),
+                        static_cast<float*>(cublas_b_f32_->native_handle()), p.N, p.K)) {
+                    const float alpha_v = p.alpha;
+                    const float beta_v  = p.beta;
+                    const cublasStatus_t cb = cublasGemmEx(
+                        cublas_, CUBLAS_OP_T, CUBLAS_OP_N,
+                        static_cast<int>(p.N), static_cast<int>(p.M), static_cast<int>(p.K),
+                        &alpha_v,
+                        cublas_b_f32_->native_handle(), CUDA_R_32F, static_cast<int>(p.K),
+                        a.native_handle(), CUDA_R_32F, static_cast<int>(p.K),
+                        &beta_v,
+                        c.native_handle(), CUDA_R_32F, static_cast<int>(p.N),
+                        CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
                     if (cb == CUBLAS_STATUS_SUCCESS) return check_launch();
                 }
             }
@@ -1514,7 +1588,7 @@ public:
                                        static_cast<const float*>(a.native_handle()),
                                        static_cast<const uint8_t*>(b.native_handle()),
                                        static_cast<float*>(c.native_handle()),
-                                       p.M, p.N, p.K, p.alpha, p.beta, q8_ptr, has_int8_mma_, can_reuse_q8)) {
+                                       p.M, p.N, p.K, p.alpha, p.beta, q8_ptr, has_int8_mma_, can_reuse_q8, 0u, num_sms_)) {
             return Status::unimplemented(std::string("cuda op_gemm unsupported b_dtype: ") + dtype_name(p.b_dtype));
         }
         return check_launch();
@@ -2151,8 +2225,9 @@ public:
                 const char* v = std::getenv("SI_DISABLE_SPLITK_FA2_I8");
                 return v && v[0] == '1';
             }();
+            const std::size_t fa2_i8_smem = (128u + 32u) * (p.head_dim + 16u) + p.head_dim * 9u * sizeof(uint32_t);
             if (!disable_splitk_fa2_i8 &&
-                has_tensor_cores_ && has_int8_mma_ &&
+                has_tensor_cores_ && has_int8_mma_ && fa2_i8_smem <= max_optin_smem_ &&
                 p.seq_q >= 8u && p.seq_q <= 16u &&
                 (kv_dt == 2u || (kv_dt == 5u && !disable_nvfp4_fa2_sk)) &&
                 (p.head_dim == 64u || p.head_dim == 128u || p.head_dim == 256u) &&
@@ -2174,7 +2249,7 @@ public:
                 if (eff_span >= 128u) {
                 const uint32_t n_tiles_kv = (eff_span + 31u) >> 5u;
                 const uint32_t target_splits = std::min<uint32_t>(
-                    32u, std::max<uint32_t>(1u, (84u + base_blks - 1u) / base_blks));
+                    32u, std::max<uint32_t>(1u, (std::max<uint32_t>(16u, num_sms_) + base_blks - 1u) / base_blks));
                 const uint32_t num_splits = capturing_graph_
                     ? target_splits
                     : std::min<uint32_t>(target_splits, std::max<uint32_t>(1u, n_tiles_kv));
@@ -2356,7 +2431,8 @@ public:
             }
         }
 
-        if (has_tensor_cores_ && p.seq_q >= 8u && p.head_dim == 512u &&
+        constexpr std::size_t kReqDynSmem512 = 2u * 32u * (512u + 8u) * sizeof(half);
+        if (has_int8_mma_ && kReqDynSmem512 <= max_optin_smem_ && p.seq_q >= 8u && p.head_dim == 512u &&
             (kv_dt == 0u || kv_dt == 1u || kv_dt == 2u || kv_dt == 5u) &&
             p.n_kv_heads > 0u && (p.n_heads % p.n_kv_heads == 0u)) {
             const uint32_t gqa = p.n_heads / p.n_kv_heads;
@@ -2388,16 +2464,18 @@ public:
             return check_launch();
         }
 
-        if (has_tensor_cores_ && p.seq_q >= 8u &&
+        // All FA2/WMMA prefill attention kernels use sm_80+ mma.sync.aligned -> gate on has_int8_mma_ & opt-in smem!
+        if (has_int8_mma_ && p.seq_q >= 8u &&
             (kv_dt == 0u || kv_dt == 1u || kv_dt == 2u || kv_dt == 5u) &&
             (p.head_dim == 64u || p.head_dim == 128u || p.head_dim == 256u)) {
             const uint32_t gqa = (p.n_kv_heads > 0u) ? (p.n_heads / p.n_kv_heads) : 0u;
-            // Native INT8 Tensor Core FA2 for I8 and NVFP4 KV caches (450 TFLOPS s8/u8 MMA, 4x faster than FP16-FP32-acc on RTX 5080!):
+            // Native INT8 Tensor Core FA2 for I8 and NVFP4 KV caches (sm_80+ s8/u8 MMA):
             static const bool disable_nvfp4_fa2_i8 = []() {
                 const char* v = std::getenv("SI_DISABLE_NVFP4_FA2_I8");
                 return v && v[0] == '1';
             }();
-            if (has_int8_mma_ && (kv_dt == 2u || (kv_dt == 5u && !disable_nvfp4_fa2_i8)) &&
+            const std::size_t i8_smem_req = (128u + 32u) * (p.head_dim + 16u) + p.head_dim * 9u * sizeof(uint32_t);
+            if (i8_smem_req <= max_optin_smem_ && (kv_dt == 2u || (kv_dt == 5u && !disable_nvfp4_fa2_i8)) &&
                 p.seq_q >= 32u && (p.n_heads % p.n_kv_heads == 0u)) {
                 const uint32_t g_pack = (gqa >= 16u && (gqa % 16u == 0u)) ? 16u
                                       : (gqa >= 8u && (gqa % 8u == 0u)) ? 8u
@@ -2439,7 +2517,8 @@ public:
                 else                         dispatch_gp.template operator()<64u>();
                 return check_launch();
             }
-            const bool use_br128 = (p.seq_q >= 64u) && (p.n_heads % p.n_kv_heads == 0u);
+            const std::size_t br128_smem_req = (128u + 32u) * (p.head_dim + 8u) * sizeof(half);
+            const bool use_br128 = (p.seq_q >= 64u) && (p.n_heads % p.n_kv_heads == 0u) && (br128_smem_req <= max_optin_smem_);
             if (use_br128) {
                 const uint32_t g_pack = (gqa >= 16u && (gqa % 16u == 0u)) ? 16u
                                       : (gqa >= 8u && (gqa % 8u == 0u)) ? 8u
@@ -2476,8 +2555,9 @@ public:
                 else                         dispatch_gp.template operator()<64u>();
                 return check_launch();
             }
+            const std::size_t gqa_smem_req = 2u * 32u * (p.head_dim + 8u) * sizeof(half);
             const bool use_gqa_fa2 = (p.seq_q >= 32u) && (p.n_heads % p.n_kv_heads == 0u) && (gqa >= 4u) &&
-                                     ((gqa % 8u == 0u) || (gqa % 4u == 0u));
+                                     ((gqa % 8u == 0u) || (gqa % 4u == 0u)) && (gqa_smem_req <= max_optin_smem_);
             if (use_gqa_fa2) {
                 const bool g8 = (gqa % 8u == 0u);
                 const uint32_t q_per_blk = g8 ? 4u : 8u;
@@ -3047,7 +3127,7 @@ public:
                     stream_->handle(), n_q8,
                     static_cast<const uint8_t*>(w_down_inj.native_handle()),
                     static_cast<float*>(view_li.native_handle()),
-                    p.tokens, out_cols, hn, down_rb, 1.0f, 0.0f);
+                    p.tokens, out_cols, hn, down_rb, 1.0f, 0.0f, num_sms_);
                 st = check_launch();
                 if (!st) return st;
             } else {
@@ -4461,6 +4541,8 @@ public:
         phase_arena_.reset();
         cublas_a_f16_.reset();
         cublas_b_f16_.reset();
+        cublas_b_f32_.reset();
+        nf2_up_scratch_.reset();
         nvfp4_a_.reset();
         nvfp4_a_sf_.reset();
         nvfp4_b_.reset();
@@ -4806,7 +4888,7 @@ public:
             return v && v[0] == '1';
         }();
         const uint32_t gqa = (n_kv_heads > 0u) ? (n_heads / n_kv_heads) : 0u;
-        if (!disable_df_attn_tc && has_tensor_cores_ && head_dim == 128u && rows <= 16u &&
+        if (!disable_df_attn_tc && has_int8_mma_ && head_dim == 128u && rows <= 16u &&
             (n_heads % n_kv_heads == 0u) && gqa >= 1u && gqa <= 4u) {
             const uint32_t blk_win_lo = (window > 0u && q_pos_start + 1u > window) ? (q_pos_start + 1u - window) : 0u;
             const uint32_t blk_p_lo = std::max(blk_win_lo, ctx_start_pos);
@@ -4814,7 +4896,7 @@ public:
             const uint32_t total_kv = n_ctx_blk + rows;
             const uint32_t n_tiles_kv = (total_kv + 31u) >> 5u;
             const uint32_t target_splits = std::min<uint32_t>(
-                16u, std::max<uint32_t>(1u, (84u + n_kv_heads - 1u) / n_kv_heads));
+                16u, std::max<uint32_t>(1u, (std::max<uint32_t>(16u, num_sms_) + n_kv_heads - 1u) / n_kv_heads));
             const uint32_t num_splits = (n_tiles_kv <= 2u) ? 1u : std::min<uint32_t>(target_splits, n_tiles_kv);
             if (num_splits > 1u) {
                 const std::size_t need_po = static_cast<std::size_t>(rows) * n_heads * num_splits * head_dim * sizeof(float);
@@ -4955,12 +5037,13 @@ public:
                 a_base, qs, sc, c_base, M, N, K, alpha);
             return check_launch();
         }
-        if (has_tensor_cores_ && M >= 2u) {
+        if (has_int8_mma_ && M >= 2u) {
             const uint32_t n_blks = (N + 63u) / 64u;
             const uint32_t n_ktiles = (K + 127u) >> 7u;
+            const uint32_t sms = std::max<uint32_t>(16u, num_sms_);
             uint32_t sk = 1u;
-            if (n_blks < 84u && n_ktiles >= 32u) {
-                sk = std::min<uint32_t>(4u, std::max<uint32_t>(1u, (252u + n_blks - 1u) / n_blks));
+            if (n_blks < sms && n_ktiles >= 32u) {
+                sk = std::min<uint32_t>(4u, std::max<uint32_t>(1u, (3u * sms + n_blks - 1u) / n_blks));
             }
             uint32_t m0 = 0u;
             while (m0 < M) {
@@ -5015,12 +5098,25 @@ public:
         return Status::ok();
     }
 
-    Status op_fused_gate_up_silu_nf2g32(Stream&, const Buffer& a,
+    Status op_fused_gate_up_silu_nf2g32(Stream& s, const Buffer& a,
                                         const Buffer& w_gate, std::size_t sc_off_g,
                                         const Buffer& w_up, std::size_t sc_off_u,
                                         Buffer& act_out, uint32_t M, uint32_t N, uint32_t K) override {
-        if (!has_tensor_cores_ || M == 0u || M > 16u || N == 0u || (K & 31u) != 0u) {
-            return Status::unimplemented("cuda op_fused_gate_up_silu_nf2g32 unsupported");
+        if (M == 0u || N == 0u || K == 0u || (K & 31u) != 0u) {
+            return Status::invalid_argument("cuda op_fused_gate_up_silu_nf2g32 invalid shape");
+        }
+        if (!has_int8_mma_ || M > 16u) {
+            const std::size_t up_bytes = static_cast<std::size_t>(M) * N * sizeof(float);
+            if (!nf2_up_scratch_ || nf2_up_scratch_->size_bytes() < up_bytes) {
+                auto ub = allocate(up_bytes, MemDomain::DeviceLocal);
+                if (!ub) return ub.status();
+                nf2_up_scratch_ = std::move(*ub);
+            }
+            Status st = op_gemm_nf2g32(s, a, w_gate, act_out, M, N, K, sc_off_g, 1.0f);
+            if (!st) return st;
+            st = op_gemm_nf2g32(s, a, w_up, *nf2_up_scratch_, M, N, K, sc_off_u, 1.0f);
+            if (!st) return st;
+            return op_silu_mul(s, act_out, *nf2_up_scratch_, act_out, {.count = M * N, .gelu = false});
         }
         cudaSetDevice(dev_id_);
         const auto* qg = static_cast<const uint2*>(w_gate.native_handle());
@@ -5300,6 +5396,12 @@ private:
     static constexpr uint32_t kH2DRingSlots = 8u;
     static constexpr std::size_t kPinnedD2HBytes = 1024u * 1024u;
     int dev_id_ = 0;
+    int cc_major_ = 0;
+    int cc_minor_ = 0;
+    std::size_t max_optin_smem_ = 49152u;
+    std::size_t max_deq_scratch_bytes_ = 96ull * 1024ull * 1024ull;
+    bool has_fast_fp16_ = false;
+    bool has_cublas_fp16_tc_ = false;
     bool has_tensor_cores_ = false;
     bool has_int8_mma_ = false;
     bool has_fp4_tc_ = false;
@@ -5354,6 +5456,8 @@ private:
     BufferPtr hc_gate_;
     BufferPtr cublas_a_f16_;
     BufferPtr cublas_b_f16_;
+    BufferPtr cublas_b_f32_;
+    BufferPtr nf2_up_scratch_;
     BufferPtr nvfp4_a_;
     BufferPtr nvfp4_a_sf_;
     BufferPtr nvfp4_b_;

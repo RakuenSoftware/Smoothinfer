@@ -589,30 +589,87 @@ static inline float activate_gate_mul(float g, float u, bool gelu) noexcept {
     return a * u;
 }
 
-void silu_mul_f32(ThreadPool& pool, SimdLevel /*simd*/,
-                  const float* gate, const float* up, float* y, const SiluMulParams& p) {
-    if (p.count == 0) return;
-    pool.parallel_for(p.count, [&](std::size_t begin, std::size_t end) {
-        if (p.gelu) {
-            for (std::size_t i = begin; i < end; ++i) y[i] = activate_gate_mul(gate[i], up[i], true);
-        } else {
-            for (std::size_t i = begin; i < end; ++i) y[i] = activate_gate_mul(gate[i], up[i], false);
-        }
-    });
-}
-
 #if SI_X86_64
 __attribute__((target("avx2,fma")))
-static float max_f32_avx2(const float* x, uint32_t n) noexcept {
-    uint32_t i = 0;
-    __m256 vm = _mm256_set1_ps(-std::numeric_limits<float>::infinity());
-    for (; i + 8u <= n; i += 8u) vm = _mm256_max_ps(vm, _mm256_loadu_ps(x + i));
-    __m128 m = _mm_max_ps(_mm256_castps256_ps128(vm), _mm256_extractf128_ps(vm, 1));
-    m = _mm_max_ps(m, _mm_movehl_ps(m, m));
-    m = _mm_max_ss(m, _mm_shuffle_ps(m, m, 1));
-    float res = _mm_cvtss_f32(m);
-    for (; i < n; ++i) if (x[i] > res) res = x[i];
-    return res;
+static inline __m256 fast_exp_avx2(__m256 x) noexcept {
+    x = _mm256_max_ps(_mm256_set1_ps(-87.33654475f), _mm256_min_ps(x, _mm256_set1_ps(88.37626266f)));
+    const __m256 kf = _mm256_round_ps(_mm256_mul_ps(x, _mm256_set1_ps(1.44269504088896341f)),
+                                      _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    __m256 r = _mm256_fnmadd_ps(kf, _mm256_set1_ps(0.693359375f), x);
+    r = _mm256_fnmadd_ps(kf, _mm256_set1_ps(-2.12194440e-4f), r);
+    __m256 p = _mm256_fmadd_ps(r, _mm256_set1_ps(1.9875691500e-4f), _mm256_set1_ps(1.3981999507e-3f));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(8.3334519073e-3f));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(4.1665795894e-2f));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.6666665459e-1f));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(5.0000001201e-1f));
+    p = _mm256_fmadd_ps(p, _mm256_mul_ps(r, r), _mm256_add_ps(r, _mm256_set1_ps(1.0f)));
+    const __m256i pow2k = _mm256_slli_epi32(_mm256_add_epi32(_mm256_cvtps_epi32(kf), _mm256_set1_epi32(127)), 23);
+    return _mm256_mul_ps(p, _mm256_castsi256_ps(pow2k));
+}
+
+__attribute__((target("avx512f,fma")))
+static inline __m512 fast_exp_avx512(__m512 x) noexcept {
+    x = _mm512_max_ps(_mm512_set1_ps(-87.33654475f), _mm512_min_ps(x, _mm512_set1_ps(88.37626266f)));
+    const __m512 kf = _mm512_roundscale_ps(_mm512_mul_ps(x, _mm512_set1_ps(1.44269504088896341f)),
+                                           _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    __m512 r = _mm512_fnmadd_ps(kf, _mm512_set1_ps(0.693359375f), x);
+    r = _mm512_fnmadd_ps(kf, _mm512_set1_ps(-2.12194440e-4f), r);
+    __m512 p = _mm512_fmadd_ps(r, _mm512_set1_ps(1.9875691500e-4f), _mm512_set1_ps(1.3981999507e-3f));
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(8.3334519073e-3f));
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(4.1665795894e-2f));
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(1.6666665459e-1f));
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(5.0000001201e-1f));
+    p = _mm512_fmadd_ps(p, _mm512_mul_ps(r, r), _mm512_add_ps(r, _mm512_set1_ps(1.0f)));
+    const __m512i pow2k = _mm512_slli_epi32(_mm512_add_epi32(_mm512_cvtps_epi32(kf), _mm512_set1_epi32(127)), 23);
+    return _mm512_mul_ps(p, _mm512_castsi512_ps(pow2k));
+}
+
+__attribute__((target("avx2,fma")))
+static void silu_mul_chunk_avx2(const float* gate, const float* up, float* y, std::size_t n, bool gelu) noexcept {
+    const __m256 one = _mm256_set1_ps(1.0f), neg1 = _mm256_set1_ps(-1.0f);
+    const __m256 c_k = _mm256_set1_ps(-1.5957691216057308f), c_a = _mm256_set1_ps(0.044715f);
+    const __m256 c_lo = _mm256_set1_ps(-20.0f), c_hi = _mm256_set1_ps(20.0f);
+    std::size_t i = 0;
+    if (gelu) {
+        for (; i + 8u <= n; i += 8u) {
+            const __m256 g = _mm256_loadu_ps(gate + i);
+            const __m256 gc = _mm256_max_ps(c_lo, _mm256_min_ps(g, c_hi));
+            const __m256 z = _mm256_mul_ps(_mm256_mul_ps(c_k, gc), _mm256_fmadd_ps(c_a, _mm256_mul_ps(gc, gc), one));
+            const __m256 sig = _mm256_div_ps(g, _mm256_add_ps(one, fast_exp_avx2(z)));
+            _mm256_storeu_ps(y + i, _mm256_mul_ps(sig, _mm256_loadu_ps(up + i)));
+        }
+    } else {
+        for (; i + 8u <= n; i += 8u) {
+            const __m256 g = _mm256_loadu_ps(gate + i);
+            const __m256 sig = _mm256_div_ps(g, _mm256_add_ps(one, fast_exp_avx2(_mm256_mul_ps(g, neg1))));
+            _mm256_storeu_ps(y + i, _mm256_mul_ps(sig, _mm256_loadu_ps(up + i)));
+        }
+    }
+    for (; i < n; ++i) y[i] = activate_gate_mul(gate[i], up[i], gelu);
+}
+
+__attribute__((target("avx512f,fma")))
+static void silu_mul_chunk_avx512(const float* gate, const float* up, float* y, std::size_t n, bool gelu) noexcept {
+    const __m512 one = _mm512_set1_ps(1.0f), neg1 = _mm512_set1_ps(-1.0f);
+    const __m512 c_k = _mm512_set1_ps(-1.5957691216057308f), c_a = _mm512_set1_ps(0.044715f);
+    const __m512 c_lo = _mm512_set1_ps(-20.0f), c_hi = _mm512_set1_ps(20.0f);
+    std::size_t i = 0;
+    if (gelu) {
+        for (; i + 16u <= n; i += 16u) {
+            const __m512 g = _mm512_loadu_ps(gate + i);
+            const __m512 gc = _mm512_max_ps(c_lo, _mm512_min_ps(g, c_hi));
+            const __m512 z = _mm512_mul_ps(_mm512_mul_ps(c_k, gc), _mm512_fmadd_ps(c_a, _mm512_mul_ps(gc, gc), one));
+            const __m512 sig = _mm512_div_ps(g, _mm512_add_ps(one, fast_exp_avx512(z)));
+            _mm512_storeu_ps(y + i, _mm512_mul_ps(sig, _mm512_loadu_ps(up + i)));
+        }
+    } else {
+        for (; i + 16u <= n; i += 16u) {
+            const __m512 g = _mm512_loadu_ps(gate + i);
+            const __m512 sig = _mm512_div_ps(g, _mm512_add_ps(one, fast_exp_avx512(_mm512_mul_ps(g, neg1))));
+            _mm512_storeu_ps(y + i, _mm512_mul_ps(sig, _mm512_loadu_ps(up + i)));
+        }
+    }
+    for (; i < n; ++i) y[i] = activate_gate_mul(gate[i], up[i], gelu);
 }
 
 __attribute__((target("avx2,fma")))
@@ -623,14 +680,35 @@ static void mul_scalar_avx2(float* y, float inv, uint32_t n) noexcept {
     for (; i < n; ++i) y[i] *= inv;
 }
 
-__attribute__((target("avx512f,fma")))
-static float max_f32_avx512(const float* x, uint32_t n) noexcept {
+__attribute__((target("avx2,fma")))
+static float exp_sum_sub_avx2(const float* x, float* y, uint32_t n, float max_v) noexcept {
+    const __m256 vmax = _mm256_set1_ps(max_v);
+    __m256 vsum = _mm256_setzero_ps();
     uint32_t i = 0;
-    __m512 vm = _mm512_set1_ps(-std::numeric_limits<float>::infinity());
-    for (; i + 16u <= n; i += 16u) vm = _mm512_max_ps(vm, _mm512_loadu_ps(x + i));
-    float res = _mm512_reduce_max_ps(vm);
-    for (; i < n; ++i) if (x[i] > res) res = x[i];
-    return res;
+    for (; i + 8u <= n; i += 8u) {
+        const __m256 e = fast_exp_avx2(_mm256_sub_ps(_mm256_loadu_ps(x + i), vmax));
+        _mm256_storeu_ps(y + i, e);
+        vsum = _mm256_add_ps(vsum, e);
+    }
+    __m128 s = _mm_add_ps(_mm256_castps256_ps128(vsum), _mm256_extractf128_ps(vsum, 1));
+    s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+    s = _mm_add_ss(s, _mm_shuffle_ps(s, s, 1));
+    float sum = _mm_cvtss_f32(s);
+    for (; i < n; ++i) { const float e = std::exp(x[i] - max_v); y[i] = e; sum += e; }
+    return sum;
+}
+
+__attribute__((target("avx2,fma")))
+static void softmax_row_avx2(const float* x, float* y, uint32_t n) noexcept {
+    uint32_t i = 0;
+    __m256 vm = _mm256_set1_ps(-std::numeric_limits<float>::infinity());
+    for (; i + 8u <= n; i += 8u) vm = _mm256_max_ps(vm, _mm256_loadu_ps(x + i));
+    __m128 m = _mm_max_ps(_mm256_castps256_ps128(vm), _mm256_extractf128_ps(vm, 1));
+    m = _mm_max_ps(m, _mm_movehl_ps(m, m));
+    m = _mm_max_ss(m, _mm_shuffle_ps(m, m, 1));
+    float max_v = _mm_cvtss_f32(m);
+    for (; i < n; ++i) if (x[i] > max_v) max_v = x[i];
+    mul_scalar_avx2(y, 1.0f / exp_sum_sub_avx2(x, y, n, max_v), n);
 }
 
 __attribute__((target("avx512f,fma")))
@@ -640,7 +718,47 @@ static void mul_scalar_avx512(float* y, float inv, uint32_t n) noexcept {
     for (; i + 16u <= n; i += 16u) _mm512_storeu_ps(y + i, _mm512_mul_ps(_mm512_loadu_ps(y + i), vi));
     for (; i < n; ++i) y[i] *= inv;
 }
+
+__attribute__((target("avx512f,fma")))
+static float exp_sum_sub_avx512(const float* x, float* y, uint32_t n, float max_v) noexcept {
+    const __m512 vmax = _mm512_set1_ps(max_v);
+    __m512 vsum = _mm512_setzero_ps();
+    uint32_t i = 0;
+    for (; i + 16u <= n; i += 16u) {
+        const __m512 e = fast_exp_avx512(_mm512_sub_ps(_mm512_loadu_ps(x + i), vmax));
+        _mm512_storeu_ps(y + i, e);
+        vsum = _mm512_add_ps(vsum, e);
+    }
+    float sum = _mm512_reduce_add_ps(vsum);
+    for (; i < n; ++i) { const float e = std::exp(x[i] - max_v); y[i] = e; sum += e; }
+    return sum;
+}
+
+__attribute__((target("avx512f,fma")))
+static void softmax_row_avx512(const float* x, float* y, uint32_t n) noexcept {
+    uint32_t i = 0;
+    __m512 vm = _mm512_set1_ps(-std::numeric_limits<float>::infinity());
+    for (; i + 16u <= n; i += 16u) vm = _mm512_max_ps(vm, _mm512_loadu_ps(x + i));
+    float max_v = _mm512_reduce_max_ps(vm);
+    for (; i < n; ++i) if (x[i] > max_v) max_v = x[i];
+    mul_scalar_avx512(y, 1.0f / exp_sum_sub_avx512(x, y, n, max_v), n);
+}
 #endif
+
+void silu_mul_f32(ThreadPool& pool, SimdLevel simd,
+                  const float* gate, const float* up, float* y, const SiluMulParams& p) {
+    if (p.count == 0) return;
+    pool.parallel_for(p.count, [&](std::size_t begin, std::size_t end) {
+        const std::size_t len = end - begin;
+#if SI_X86_64
+        if (simd == SimdLevel::Avx512F)      { silu_mul_chunk_avx512(gate + begin, up + begin, y + begin, len, p.gelu); return; }
+        if (simd == SimdLevel::Avx2Fma)      { silu_mul_chunk_avx2  (gate + begin, up + begin, y + begin, len, p.gelu); return; }
+#else
+        (void)simd;
+#endif
+        for (std::size_t i = begin; i < end; ++i) y[i] = activate_gate_mul(gate[i], up[i], p.gelu);
+    });
+}
 
 void softmax_f32(ThreadPool& pool, SimdLevel simd,
                  const float* x, float* y, const SoftmaxParams& p) {
@@ -649,17 +767,14 @@ void softmax_f32(ThreadPool& pool, SimdLevel simd,
         for (std::size_t r = r_begin; r < r_end; ++r) {
             const float* xr = x + r * p.cols;
             float* yr = y + r * p.cols;
-            float max_v = -std::numeric_limits<float>::infinity();
 #if SI_X86_64
-            if (simd == SimdLevel::Avx512F)      max_v = max_f32_avx512(xr, p.cols);
-            else if (simd == SimdLevel::Avx2Fma) max_v = max_f32_avx2(xr, p.cols);
-            else
+            if (simd == SimdLevel::Avx512F)      { softmax_row_avx512(xr, yr, p.cols); continue; }
+            if (simd == SimdLevel::Avx2Fma)      { softmax_row_avx2  (xr, yr, p.cols); continue; }
 #else
             (void)simd;
 #endif
-            {
-                for (uint32_t c = 0; c < p.cols; ++c) if (xr[c] > max_v) max_v = xr[c];
-            }
+            float max_v = -std::numeric_limits<float>::infinity();
+            for (uint32_t c = 0; c < p.cols; ++c) if (xr[c] > max_v) max_v = xr[c];
             float sum = 0.0f;
             for (uint32_t c = 0; c < p.cols; ++c) {
                 const float e = std::exp(xr[c] - max_v);
@@ -667,16 +782,21 @@ void softmax_f32(ThreadPool& pool, SimdLevel simd,
                 sum += e;
             }
             const float inv = 1.0f / sum;
-#if SI_X86_64
-            if (simd == SimdLevel::Avx512F)      mul_scalar_avx512(yr, inv, p.cols);
-            else if (simd == SimdLevel::Avx2Fma) mul_scalar_avx2(yr, inv, p.cols);
-            else
-#endif
-            {
-                for (uint32_t c = 0; c < p.cols; ++c) yr[c] *= inv;
-            }
+            for (uint32_t c = 0; c < p.cols; ++c) yr[c] *= inv;
         }
     });
+}
+
+static inline float dispatch_exp_sum_inplace(SimdLevel simd, float* s, uint32_t n, float max_s) noexcept {
+#if SI_X86_64
+    if (simd == SimdLevel::Avx512F) return exp_sum_sub_avx512(s, s, n, max_s);
+    if (simd == SimdLevel::Avx2Fma) return exp_sum_sub_avx2  (s, s, n, max_s);
+#else
+    (void)simd;
+#endif
+    float sum = 0.0f;
+    for (uint32_t i = 0; i < n; ++i) { const float e = std::exp(s[i] - max_s); s[i] = e; sum += e; }
+    return sum;
 }
 
 #if SI_X86_64
@@ -1413,12 +1533,7 @@ void attention_f32(ThreadPool& pool, SimdLevel simd,
                     scores[si] = s;
                     if (s > max_s) max_s = s;
                 }
-                float sum_exp = 0.0f;
-                for (uint32_t si = s_lo; si < s_hi; ++si) {
-                    const float e = std::exp(scores[si] - max_s);
-                    scores[si] = e;
-                    sum_exp += e;
-                }
+                const float sum_exp = dispatch_exp_sum_inplace(simd, scores.data() + s_lo, s_hi - s_lo, max_s);
                 const float inv = 1.0f / sum_exp;
                 std::fill_n(o_vec, p.head_dim, 0.0f);
                 for (uint32_t si = s_lo; si < s_hi; ++si) {
@@ -1525,12 +1640,7 @@ void attention_f32(ThreadPool& pool, SimdLevel simd,
                 }
             }
 
-            float sum_exp = 0.0f;
-            for (uint32_t tk = min_kv; tk < max_kv; ++tk) {
-                const float e = std::exp(scores[tk] - max_s);
-                scores[tk] = e;
-                sum_exp += e;
-            }
+            const float sum_exp = dispatch_exp_sum_inplace(simd, scores.data() + min_kv, max_kv - min_kv, max_s);
             const float inv = 1.0f / sum_exp;
 
 #if SI_X86_64
@@ -2019,6 +2129,7 @@ static inline bool is_q8_1_4x4_dtype(DType dt, uint32_t K) noexcept {
     switch (dt) {
         case DType::Q8_0:        return (K & 31u) == 0u;
         case DType::Q4_K:        return (K & 255u) == 0u;
+        case DType::Q5_K:        return (K & 255u) == 0u;
         case DType::Q6_K:        return (K & 255u) == 0u;
         case DType::MXFP4:       return (K & 31u) == 0u;
         case DType::NVFP4:
@@ -2040,6 +2151,7 @@ static inline void vec_dot_q8_1_4x4_dispatch(DType dt, const BlockQ8_1* const a_
         case DType::NVFP4:       vec_dot_nvfp4_q8_1_4x4(a_ptrs, mc, r0, r1, r2, r3, K, d4x4); break;
         case DType::Q8_0:        vec_dot_q8_0_q8_1_4x4(a_ptrs, mc, r0, r1, r2, r3, K, d4x4); break;
         case DType::Q4_K:        vec_dot_q4_k_q8_1_4x4(a_ptrs, mc, r0, r1, r2, r3, K, d4x4); break;
+        case DType::Q5_K:        vec_dot_q5_k_q8_1_4x4(a_ptrs, mc, r0, r1, r2, r3, K, d4x4); break;
         default:                 vec_dot_q6_k_q8_1_4x4(a_ptrs, mc, r0, r1, r2, r3, K, d4x4); break;
     }
 }
@@ -2065,6 +2177,7 @@ void gemm_quant_f32(ThreadPool& pool, const CpuFeatures& features,
     const bool is_ggml_4x4 =
         ((p.b_dtype == DType::Q8_0 && (p.K & 31u) == 0u) ||
          (p.b_dtype == DType::Q4_K && (p.K & 255u) == 0u) ||
+         (p.b_dtype == DType::Q5_K && (p.K & 255u) == 0u && p.M <= 8u) ||
          (p.b_dtype == DType::Q6_K && (p.K & 255u) == 0u && p.M <= 8u)) &&
         ((p.M >= 2u && p.M <= 3u) ||
          (features.simd == SimdLevel::Avx2Fma && p.M >= 2u && (features.has_avx_vnni || p.M <= 8u)));
@@ -2415,7 +2528,7 @@ void gemm_quant_f32(ThreadPool& pool, const CpuFeatures& features,
     // 4-row blocked Q8_1 integer SIMD decode path (AVX-512 VNNI or AVX2+FMA+F16C):
     // Quantizes activation row(s) ONCE to Q8_1, then shares activation loads across 4 weight rows!
     const bool q8_simd_dtype = (p.b_dtype == DType::Q8_0 || p.b_dtype == DType::Q4_0 ||
-                                p.b_dtype == DType::Q4_K || p.b_dtype == DType::Q6_K);
+                                p.b_dtype == DType::Q4_K || p.b_dtype == DType::Q5_K || p.b_dtype == DType::Q6_K);
     const bool can_q8_simd = (features.has_avx512_vnni || features.simd == SimdLevel::Avx2Fma || features.simd == SimdLevel::Avx512F);
     if (can_q8_simd && q8_simd_dtype && (p.K % dtype_block_elements(p.b_dtype) == 0) &&
         p.K >= 256u && p.N >= 32u) {
@@ -2625,7 +2738,7 @@ bool gemm_fused_gate_up_silu_f32(ThreadPool& pool, const CpuFeatures& features,
     }
     const bool has_simd = (features.has_avx512_vnni || features.simd == SimdLevel::Avx2Fma || features.simd == SimdLevel::Avx512F);
     auto is_q8_dt = [](DType dt) noexcept {
-        return dt == DType::Q8_0 || dt == DType::Q4_0 || dt == DType::Q4_K || dt == DType::Q6_K ||
+        return dt == DType::Q8_0 || dt == DType::Q4_0 || dt == DType::Q4_K || dt == DType::Q5_K || dt == DType::Q6_K ||
                dt == DType::MXFP4 || dt == DType::NVFP4 || dt == DType::NVFP4_SPLIT;
     };
     auto is_f32_x4_dt = [](DType dt) noexcept {
@@ -2813,7 +2926,7 @@ bool gemm_fused_qkv_f32(ThreadPool& pool, const CpuFeatures& features,
     }
     const bool has_simd = (features.has_avx512_vnni || features.simd == SimdLevel::Avx2Fma || features.simd == SimdLevel::Avx512F);
     auto is_q8_dt = [](DType dt) noexcept {
-        return dt == DType::Q8_0 || dt == DType::Q4_0 || dt == DType::Q4_K || dt == DType::Q6_K ||
+        return dt == DType::Q8_0 || dt == DType::Q4_0 || dt == DType::Q4_K || dt == DType::Q5_K || dt == DType::Q6_K ||
                dt == DType::MXFP4 || dt == DType::NVFP4 || dt == DType::NVFP4_SPLIT;
     };
     auto is_f32_x4_dt = [](DType dt) noexcept {

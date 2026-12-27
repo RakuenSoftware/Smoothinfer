@@ -1,8 +1,9 @@
 #version 450
+#extension GL_GOOGLE_include_directive : enable
 #extension GL_KHR_shader_subgroup_arithmetic : require
-#extension GL_KHR_shader_subgroup_shuffle : require
 
-// Single-Wave32 Zero-Barrier Softmax + Top-K + Optional Renorm + Optional Per-Expert Scale (E <= 512):
+// Subgroup-Size-Agnostic Softmax + Top-K + Optional Renorm + Optional Per-Expert Scale (E <= 512):
+// Works identically on SIMD8 (Intel Xe-LP), SIMD16 (Intel Alchemist/Battlemage), Wave32, and Wave64 (AMD Vega-20).
 // Grid = (M, 1, 1), local_size = (32, 1, 1).
 layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
 
@@ -21,6 +22,12 @@ layout(push_constant) uniform Push {
     uint ep_count;
 } pc;
 
+#define SI_VK_WG_REDUCE_HELPERS
+#include "quant_common.glsl"
+
+shared float s_bv[32];
+shared int   s_bi[32];
+
 void main() {
     uint m = gl_WorkGroupID.x;
     if (m >= pc.M) return;
@@ -34,7 +41,7 @@ void main() {
         v[i] = (idx < pc.E) ? Logits[row_base + idx] : -3.402823466e+38;
         lmax = max(lmax, v[i]);
     }
-    lmax = subgroupMax(lmax);
+    lmax = wg_max_f32(lmax);
 
     float p[16];
     float lsum = 0.0;
@@ -47,7 +54,7 @@ void main() {
             p[i] = -2.0;
         }
     }
-    lsum = subgroupAdd(lsum);
+    lsum = wg_sum_f32(lsum);
     float inv_sum = (lsum > 0.0) ? (1.0 / lsum) : 0.0;
     for (uint i = 0u; i < 16u; ++i) {
         if (lane + (i << 5u) < pc.E) p[i] *= inv_sum;
@@ -66,21 +73,31 @@ void main() {
                 bi = int(lane + (i << 5u));
             }
         }
+        s_bv[lane] = bv;
+        s_bi[lane] = bi;
+        barrier();
         for (uint sh = 16u; sh > 0u; sh >>= 1u) {
-            float ov = subgroupShuffleXor(bv, sh);
-            int   oi = subgroupShuffleXor(bi, sh);
-            if (ov > bv || (ov == bv && oi < bi)) {
-                bv = ov;
-                bi = oi;
+            if (lane < sh) {
+                float ov = s_bv[lane + sh];
+                int   oi = s_bi[lane + sh];
+                float cv = s_bv[lane];
+                int   ci = s_bi[lane];
+                if (ov > cv || (ov == cv && oi < ci)) {
+                    s_bv[lane] = ov;
+                    s_bi[lane] = oi;
+                }
             }
+            barrier();
         }
+        int win_id = s_bi[0];
+        float win_v = s_bv[0];
         if (lane == 0u) {
-            sel_id[k] = bi;
-            sel_w[k]  = bv;
-            w_sum += bv;
+            sel_id[k] = win_id;
+            sel_w[k]  = win_v;
+            w_sum += win_v;
         }
-        if ((uint(bi) & 31u) == lane) {
-            uint wi = uint(bi) >> 5u;
+        if ((uint(win_id) & 31u) == lane) {
+            uint wi = uint(win_id) >> 5u;
             for (uint i = 0u; i < 16u; ++i) {
                 if (i == wi) p[i] = -2.0;
             }

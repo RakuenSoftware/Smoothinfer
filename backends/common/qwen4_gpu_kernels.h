@@ -3793,7 +3793,7 @@ k_gdn_chunk16_prep_rdna3(const float* __restrict__ ConvOut,
                          uint32_t do_l2norm = 0u, uint32_t householder_count = 1u) {
 #if defined(__HIP_DEVICE_COMPILE__) && \
     (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
-     defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__))
+     defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || defined(__gfx1153__) || defined(__gfx1200__) || defined(__gfx1201__))
     using v16hf = __fp16 __attribute__((ext_vector_type(16)));
     using v8f   = float  __attribute__((ext_vector_type(8)));
 
@@ -4051,7 +4051,7 @@ k_gdn_chunk16_recurrence_v32_rdna3(const __half* __restrict__ WsW,
                                    uint32_t householder_count = 1u) {
 #if defined(__HIP_DEVICE_COMPILE__) && \
     (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
-     defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__))
+     defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || defined(__gfx1153__) || defined(__gfx1200__) || defined(__gfx1201__))
     using v16hf = __fp16 __attribute__((ext_vector_type(16)));
     using v8f   = float  __attribute__((ext_vector_type(8)));
 
@@ -6856,7 +6856,7 @@ k_moe_down_reduce_nvfp4(const float* __restrict__ Act,
 #if defined(__CUDACC__)
 __device__ __forceinline__ void moe_nvfp4_unpack8_to_h2x4(
     uint32_t pk, __half2 hsc, __half2& o0, __half2& o1, __half2& o2, __half2& o3) {
-#if defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM100_ALL)
+#if (defined(__CUDA_ARCH_FEAT_SM100_ALL) || defined(__CUDA_ARCH_FEAT_SM103_ALL) || defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL))
     uint32_t h0, h1, h2, h3;
     asm("{\n\t.reg .b8 b0, b1, b2, b3;\n\t"
         "cvt.u8.u32 b0, %4; cvt.rn.f16x2.e2m1x2 %0, b0;\n\t"
@@ -8330,7 +8330,7 @@ k_moe_grouped_gate_up_act_nvfp4_wmma_rdna3(const uint4* __restrict__ X_f16,
                                            const uint8_t* __restrict__ HostUpExps = nullptr) {
 #if defined(__HIP_DEVICE_COMPILE__) && \
     (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
-     defined(__gfx1150__) || defined(__gfx1151__))
+     defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || defined(__gfx1153__))
     using v16hf = __fp16 __attribute__((ext_vector_type(16)));
     using v2hf  = __fp16 __attribute__((ext_vector_type(2)));
     using v8f   = float  __attribute__((ext_vector_type(8)));
@@ -8522,7 +8522,7 @@ k_moe_grouped_down_scatter_nvfp4_wmma_rdna3(const uint4* __restrict__ ActHalf,
                                             const uint8_t* __restrict__ HostDownExps = nullptr) {
 #if defined(__HIP_DEVICE_COMPILE__) && \
     (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
-     defined(__gfx1150__) || defined(__gfx1151__))
+     defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || defined(__gfx1153__))
     using v16hf = __fp16 __attribute__((ext_vector_type(16)));
     using v2hf  = __fp16 __attribute__((ext_vector_type(2)));
     using v8f   = float  __attribute__((ext_vector_type(8)));
@@ -8941,7 +8941,7 @@ inline bool launch_moe_down_reduce(DType dt, StreamT stream,
 // - Down:    BK=64 (2 GGML units), threads 0..63 unpack unit 2*blk & 64..127 unpack unit 2*blk+1,
 //   reads __fp16 ActHalf directly (0 k_quantize_q8_1(Act)!), LDS=14 KB -> 4 WGs/CU!
 // ----------------------------------------------------------------------------
-#if defined(__HIP_DEVICE_COMPILE__) &&     (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) ||      defined(__gfx1150__) || defined(__gfx1151__))
+#if defined(__HIP_DEVICE_COMPILE__) &&     (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) ||      defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || defined(__gfx1153__))
 template <int T>
 __device__ __forceinline__ void si_ggml_w32_to_lds_fp16(const uint8_t* row_ptr, int unit, __fp16* dst32) {
     using v2hf = __fp16 __attribute__((ext_vector_type(2)));
@@ -8983,7 +8983,7 @@ static __device__ __forceinline__ uint32_t si_ld_u32_unaligned(const uint8_t* p)
     return reinterpret_cast<const P32*>(p)->v;
 }
 
-#if defined(__HIP_DEVICE_COMPILE__) &&     (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) ||      defined(__gfx1150__) || defined(__gfx1151__))
+#if defined(__HIP_DEVICE_COMPILE__) &&     (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) ||      defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || defined(__gfx1153__))
 static __device__ __forceinline__ void si_emit8_iq2_fp16(
     uint2* dst_u2, uint32_t l, uint64_t g, uint32_t sgn,
     __fp16 __attribute__((ext_vector_type(2))) hd) {
@@ -9023,7 +9023,7 @@ k_moe_grouped_gate_up_act_ggml_wmma_rdna3(const uint4* __restrict__ X_f16,
                                           std::size_t g_rb, std::size_t g_eb,
                                           std::size_t u_rb, std::size_t u_eb, uint32_t gelu,
                                           const int32_t* __restrict__ ActiveExps = nullptr) {
-#if defined(__HIP_DEVICE_COMPILE__) &&     (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) ||      defined(__gfx1150__) || defined(__gfx1151__))
+#if defined(__HIP_DEVICE_COMPILE__) &&     (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) ||      defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || defined(__gfx1153__))
     using v16hf = __fp16 __attribute__((ext_vector_type(16)));
     using v8f   = float  __attribute__((ext_vector_type(8)));
     using v2hf  = __fp16 __attribute__((ext_vector_type(2)));
@@ -9299,7 +9299,7 @@ k_moe_grouped_down_scatter_ggml_wmma_rdna3(const uint4* __restrict__ ActHalf,
                                            uint32_t H, uint32_t FF, uint32_t top_k,
                                            std::size_t row_bytes, std::size_t exp_bytes,
                                            const int32_t* __restrict__ ActiveExps = nullptr) {
-#if defined(__HIP_DEVICE_COMPILE__) &&     (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) ||      defined(__gfx1150__) || defined(__gfx1151__))
+#if defined(__HIP_DEVICE_COMPILE__) &&     (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) ||      defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || defined(__gfx1153__))
     using v16hf = __fp16 __attribute__((ext_vector_type(16)));
     using v8f   = float  __attribute__((ext_vector_type(8)));
     using v2hf  = __fp16 __attribute__((ext_vector_type(2)));
@@ -10791,7 +10791,7 @@ k_hc_up_mix_prefill_rdna3(const float* __restrict__ Lo,
                           uint32_t M, uint32_t hidden_dim) {
 #if defined(__HIP_DEVICE_COMPILE__) && \
     (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
-     defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__))
+     defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || defined(__gfx1153__) || defined(__gfx1200__) || defined(__gfx1201__))
     using v16hf = __fp16 __attribute__((ext_vector_type(16)));
     using v2hf  = __fp16 __attribute__((ext_vector_type(2)));
     using v8f   = float  __attribute__((ext_vector_type(8)));
@@ -13491,7 +13491,7 @@ inline bool launch_moe_grouped_int8_mma_down(DType dt, StreamT stream,
 //    - MXFP4: 0 weight dequant/requant (feeds native GGUF E2M1 + UE8M0 straight to Tensor Cores!)
 // ----------------------------------------------------------------------------
 __global__ void k_probe_sm120a(int* out_flag) {
-#if defined(__CUDACC__) && defined(__CUDA_ARCH__) && defined(__CUDA_ARCH_FEAT_SM120_ALL)
+#if defined(__CUDACC__) && defined(__CUDA_ARCH__) && (defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL))
     *out_flag = 1;
 #else
     *out_flag = 0;
@@ -13708,7 +13708,7 @@ k_moe_grouped_nvfp4_mma_gate_up_mixed(const uint32_t* __restrict__ XFp4,
                                       uint32_t H, uint32_t FF, uint32_t top_k,
                                       std::size_t g_rb, std::size_t g_eb,
                                       std::size_t u_rb, std::size_t u_eb, uint32_t gelu) {
-#if defined(__CUDACC__) && defined(__CUDA_ARCH__) && defined(__CUDA_ARCH_FEAT_SM120_ALL)
+#if defined(__CUDACC__) && defined(__CUDA_ARCH__) && (defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL))
     const uint32_t eid   = blockIdx.y;
     const uint32_t p_beg = ExpOff[eid];
     const uint32_t p_end = ExpOff[eid + 1u];
@@ -13954,7 +13954,7 @@ k_moe_grouped_nvfp4_mma_down_ff512(const uint32_t* __restrict__ ActFp4,
                                    float* __restrict__ Out,
                                    uint32_t H, uint32_t FF, uint32_t top_k,
                                    std::size_t row_bytes, std::size_t exp_bytes) {
-#if defined(__CUDACC__) && defined(__CUDA_ARCH__) && defined(__CUDA_ARCH_FEAT_SM120_ALL)
+#if defined(__CUDACC__) && defined(__CUDA_ARCH__) && (defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL))
     const uint32_t eid   = blockIdx.y;
     const uint32_t p_beg = ExpOff[eid];
     const uint32_t p_end = ExpOff[eid + 1u];
@@ -14140,7 +14140,7 @@ k_hc_up_mix_q8_nvfp4_tc(const uint32_t* __restrict__ LoFp4,
                         const __half* __restrict__ N_f16,
                         float* __restrict__ X_out,
                         uint32_t M, uint32_t H, uint32_t hc_count, uint32_t LR) {
-#if defined(__CUDACC__) && defined(__CUDA_ARCH__) && defined(__CUDA_ARCH_FEAT_SM120_ALL)
+#if defined(__CUDACC__) && defined(__CUDA_ARCH__) && (defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL))
     const uint32_t d0    = blockIdx.x * 64u;
     const uint32_t m0    = blockIdx.y * 64u;
     if (d0 >= H || m0 >= M) return;
@@ -14414,7 +14414,7 @@ k_hc_up_mix_nvfp4_tc(const uint32_t* __restrict__ LoFp4,
                      const __half* __restrict__ N_f16,
                      float* __restrict__ X_out,
                      uint32_t M, uint32_t H, uint32_t hc_count, uint32_t LR) {
-#if defined(__CUDACC__) && defined(__CUDA_ARCH__) && defined(__CUDA_ARCH_FEAT_SM120_ALL)
+#if defined(__CUDACC__) && defined(__CUDA_ARCH__) && (defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL))
     const uint32_t d0    = blockIdx.x * 64u;
     const uint32_t m0    = blockIdx.y * 64u;
     if (d0 >= H || m0 >= M) return;
@@ -14788,7 +14788,7 @@ k_moe_grouped_mxfp4_mma_up_relu_sqr(const uint32_t* __restrict__ XFp4,
                                     uint32_t* __restrict__ ActSf,
                                     uint32_t H, uint32_t FF, uint32_t top_k,
                                     std::size_t rb, std::size_t eb, float relu_clamp) {
-#if defined(__CUDACC__) && defined(__CUDA_ARCH__) && defined(__CUDA_ARCH_FEAT_SM120_ALL)
+#if defined(__CUDACC__) && defined(__CUDA_ARCH__) && (defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL))
     const uint32_t eid   = blockIdx.y;
     const uint32_t p_beg = ExpOff[eid];
     const uint32_t p_end = ExpOff[eid + 1u];
@@ -14978,7 +14978,7 @@ k_moe_grouped_mxfp4_mma_down(const uint32_t* __restrict__ ActFp4,
                              float* __restrict__ Out,
                              uint32_t H, uint32_t FF, uint32_t top_k,
                              std::size_t rb, std::size_t eb) {
-#if defined(__CUDACC__) && defined(__CUDA_ARCH__) && defined(__CUDA_ARCH_FEAT_SM120_ALL)
+#if defined(__CUDACC__) && defined(__CUDA_ARCH__) && (defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL))
     const uint32_t eid   = blockIdx.y;
     const uint32_t p_beg = ExpOff[eid];
     const uint32_t p_end = ExpOff[eid + 1u];

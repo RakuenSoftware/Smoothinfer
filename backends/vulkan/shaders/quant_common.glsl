@@ -202,4 +202,169 @@ void unpack_q6_h2(uint ql4, uint qh4, uint lo_sh, uint qh_sh, f16vec2 hsc, out f
 }
 #endif
 
+#ifdef SI_VK_FWHT_HELPERS
+const uint kSigns[16] = uint[16](
+    0xa80e5d37u, 0xa09eeca0u, 0x74da0220u, 0x1e739660u,
+    0x63a4ec35u, 0x42061f18u, 0x392919a2u, 0xb850ed2eu,
+    0x9d1c3a5bu, 0x2f48e163u, 0xc7a904d2u, 0x518b6e0fu,
+    0xe432d987u, 0x7b6510acu, 0x0c9fa374u, 0xd8534be1u
+);
+
+bool sign_bit(uint d) { return ((kSigns[(d >> 5u) & 15u] >> (d & 31u)) & 1u) != 0u; }
+bool is_pow2(uint n) { return n >= 2u && (n & (n - 1u)) == 0u; }
+
+#ifdef SI_VK_FWHT_SHARED
+void fwht_shared(uint tid, uint n) {
+    for (uint stride = 1u; stride < n; stride <<= 1u) {
+        barrier();
+        uint pairs = n >> 1u;
+        for (uint p = tid; p < pairs; p += gl_WorkGroupSize.x) {
+            uint block = p / stride;
+            uint j = p % stride;
+            uint i0 = block * (stride << 1u) + j;
+            uint i1 = i0 + stride;
+            float a = s_vec[i0], b = s_vec[i1];
+            s_vec[i0] = a + b;
+            s_vec[i1] = a - b;
+        }
+    }
+    barrier();
+}
+#endif
+#endif
+
+#ifdef SI_VK_KV_ELEM_LOADERS
+float load_k_elem(uint base_w, uint d, float sc) {
+    if (pc.kv_dtype == 0u) return uintBitsToFloat(K[base_w + d]);
+    if (pc.kv_dtype == 1u) {
+        vec2 h2 = unpackHalf2x16(K[base_w + (d >> 1u)]);
+        return ((d & 1u) == 0u) ? h2.x : h2.y;
+    }
+    if (pc.kv_dtype == 2u) {
+        int q = bitfieldExtract(int(K[base_w + 1u + (d >> 2u)]), int((d & 3u) * 8u), 8);
+        return float(q) * sc;
+    }
+    if (pc.kv_dtype == 5u) {
+        uint blk  = d >> 4u;
+        uint sc_w = (((pc.head_dim + 15u) >> 4u) + 3u) >> 2u;
+        uint fp8  = (K[base_w + 1u + (blk >> 2u)] >> ((blk & 3u) * 8u)) & 0xFFu;
+        uint nib  = (K[base_w + 1u + sc_w + (d >> 3u)] >> ((d & 7u) * 4u)) & 0x0Fu;
+        return fp4_e2m1_to_f32(nib) * (sc * fp8_e4m3_pos_to_f32(fp8));
+    }
+    uint nib = (K[base_w + 1u + (d >> 3u)] >> ((d & 7u) * 4u)) & 0x0Fu;
+    if (pc.kv_dtype == 3u) return (float(nib) - 7.5) * sc;
+    uint lo_w = (((pc.head_dim + 1u) >> 1u) + 3u) >> 2u;
+    uint hi2 = (K[base_w + 1u + lo_w + (d >> 4u)] >> ((d & 15u) * 2u)) & 0x03u;
+    return (float(nib | (hi2 << 4u)) - 31.5) * sc;
+}
+
+float load_v_elem(uint base_w, uint d, float sc) {
+    if (pc.kv_dtype == 0u) return uintBitsToFloat(V[base_w + d]);
+    if (pc.kv_dtype == 1u) {
+        vec2 h2 = unpackHalf2x16(V[base_w + (d >> 1u)]);
+        return ((d & 1u) == 0u) ? h2.x : h2.y;
+    }
+    if (pc.kv_dtype == 2u) {
+        int q = bitfieldExtract(int(V[base_w + 1u + (d >> 2u)]), int((d & 3u) * 8u), 8);
+        return float(q) * sc;
+    }
+    if (pc.kv_dtype == 5u) {
+        uint blk  = d >> 4u;
+        uint sc_w = (((pc.head_dim + 15u) >> 4u) + 3u) >> 2u;
+        uint fp8  = (V[base_w + 1u + (blk >> 2u)] >> ((blk & 3u) * 8u)) & 0xFFu;
+        uint nib  = (V[base_w + 1u + sc_w + (d >> 3u)] >> ((d & 7u) * 4u)) & 0x0Fu;
+        return fp4_e2m1_to_f32(nib) * (sc * fp8_e4m3_pos_to_f32(fp8));
+    }
+    uint nib = (V[base_w + 1u + (d >> 3u)] >> ((d & 7u) * 4u)) & 0x0Fu;
+    if (pc.kv_dtype == 3u) return (float(nib) - 7.5) * sc;
+    uint lo_w = (((pc.head_dim + 1u) >> 1u) + 3u) >> 2u;
+    uint hi2 = (V[base_w + 1u + lo_w + (d >> 4u)] >> ((d & 15u) * 2u)) & 0x03u;
+    return (float(nib | (hi2 << 4u)) - 31.5) * sc;
+}
+#endif
+
+#ifdef SI_VK_WG_REDUCE_HELPERS
+shared float s_wg_red[8];
+float wg_sum_f32(float v) {
+    float s = subgroupAdd(v);
+    if (gl_NumSubgroups == 1u) return s;
+    if (gl_SubgroupInvocationID == 0u) s_wg_red[gl_SubgroupID] = s;
+    barrier();
+    float tot = 0.0;
+    for (uint i = 0u; i < gl_NumSubgroups; ++i) tot += s_wg_red[i];
+    barrier();
+    return tot;
+}
+float wg_max_f32(float v) {
+    float m = subgroupMax(v);
+    if (gl_NumSubgroups == 1u) return m;
+    if (gl_SubgroupInvocationID == 0u) s_wg_red[gl_SubgroupID] = m;
+    barrier();
+    float best = s_wg_red[0];
+    for (uint i = 1u; i < gl_NumSubgroups; ++i) best = max(best, s_wg_red[i]);
+    barrier();
+    return best;
+}
+#endif
+
+#ifdef SI_VK_KV_STORE_I8_NVFP4
+bool kv_store_i8_or_nvfp4(bool is_v, uint dst_base, uint tid, float amax) {
+    if (pc.kv_dtype == 2u) {
+        float scale = amax / 127.0;
+        float inv = (scale > 0.0) ? (1.0 / scale) : 0.0;
+        if (tid == 0u) write_dst(is_v, dst_base, floatBitsToUint(scale));
+        uint n_words = (pc.head_dim + 3u) >> 2u;
+        for (uint w = tid; w < n_words; w += 32u) {
+            uint pk = 0u;
+            for (uint b = 0u; b < 4u; ++b) {
+                uint d = (w << 2u) + b;
+                int q = (d < pc.head_dim) ? clamp(int(round(s_vec[d] * inv)), -127, 127) : 0;
+                pk |= (uint(q) & 0xFFu) << (b * 8u);
+            }
+            write_dst(is_v, dst_base + 1u + w, pk);
+        }
+        return true;
+    }
+    if (pc.kv_dtype == 5u) {
+        float head_scale = (amax > 0.0) ? (amax / (6.0 * 448.0)) : 0.0;
+        if (tid == 0u) write_dst(is_v, dst_base, floatBitsToUint(head_scale));
+        uint n_blks = (pc.head_dim + 15u) >> 4u;
+        uint sc_w   = (n_blks + 3u) >> 2u;
+        uint dat_w  = (((pc.head_dim + 1u) >> 1u) + 3u) >> 2u;
+        float inv_head_6 = (head_scale > 0.0) ? (1.0 / (6.0 * head_scale)) : 0.0;
+        if (tid < n_blks) {
+            uint d0 = tid << 4u;
+            uint d1 = min(d0 + 16u, pc.head_dim);
+            float bam = 0.0;
+            for (uint d = d0; d < d1; ++d) bam = max(bam, abs(s_vec[d]));
+            s_fp8[tid] = (head_scale > 0.0) ? f32_to_fp8_e4m3_pos(bam * inv_head_6) : 0u;
+        }
+        barrier();
+        for (uint w = tid; w < sc_w; w += 32u) {
+            uint pk = 0u;
+            for (uint k = 0u; k < 4u; ++k) {
+                uint b = (w << 2u) + k;
+                if (b < n_blks) pk |= (s_fp8[b] & 0xFFu) << (k * 8u);
+            }
+            write_dst(is_v, dst_base + 1u + w, pk);
+        }
+        for (uint w = tid; w < dat_w; w += 32u) {
+            uint d_base = w << 3u;
+            uint b = d_base >> 4u;
+            float eff_s = (b < n_blks) ? (head_scale * fp8_e4m3_pos_to_f32(s_fp8[b])) : 0.0;
+            float inv_s = (eff_s > 0.0) ? (1.0 / eff_s) : 0.0;
+            uint pk = 0u;
+            for (uint j = 0u; j < 8u; ++j) {
+                uint d = d_base + j;
+                uint nib = (d < pc.head_dim) ? f32_to_fp4_e2m1(s_vec[d] * inv_s) : 0u;
+                pk |= (nib & 0x0Fu) << (j * 4u);
+            }
+            write_dst(is_v, dst_base + 1u + sc_w + w, pk);
+        }
+        return true;
+    }
+    return false;
+}
+#endif
+
 #endif

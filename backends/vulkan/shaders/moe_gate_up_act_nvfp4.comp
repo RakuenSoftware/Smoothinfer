@@ -6,7 +6,7 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
 
 // Native Vulkan Stacked-Expert NVFP4 Fused Gate + Up + SiLU/GeLU (2 rows/warp = 8 rows/WG):
-// Grid = ((FF + 7) / 8, top_k, M), local_size = (32, 4, 1).
+// Grid = ((FF + 7) / 8, top_k, M), local_size = (local_size_x_id, 4, 1).
 layout(local_size_x = 32, local_size_x_id = 1, local_size_y = 4, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) readonly buffer BufX      { vec4  X4[]; };
@@ -23,6 +23,7 @@ layout(push_constant) uniform Push {
     uint use_gelu;
 } pc;
 
+#define SI_VK_NVFP4_MOE_REDUCE
 #include "nvfp4_common.glsl"
 
 void main() {
@@ -37,60 +38,64 @@ void main() {
     uint n0 = (gl_WorkGroupID.x * 4u + ly) * 2u;
     uint k  = gl_WorkGroupID.y;
     uint m  = gl_WorkGroupID.z;
-    if (n0 >= pc.FF || k >= pc.top_k || m >= pc.M) return;
-    bool has1 = (n0 + 1u < pc.FF);
+    if (k >= pc.top_k || m >= pc.M) return;
 
-    uint out_row = (m * pc.top_k + k) * pc.FF;
-    int eid = TopIds[m * pc.top_k + k];
+    bool valid_row = (n0 < pc.FF);
+    bool has1      = (n0 + 1u < pc.FF);
+    uint out_row   = (m * pc.top_k + k) * pc.FF;
+    int  eid       = TopIds[m * pc.top_k + k];
     if (eid < 0) {
-        if (lane == 0u) {
+        if (valid_row && lane == 0u) {
             Act[out_row + n0] = 0.0;
             if (has1) Act[out_row + n0 + 1u] = 0.0;
         }
         return;
     }
 
-    uint nb64   = pc.H >> 6u;
-    uint row_v2 = nb64 * 5u;
-    uint exp_v2 = pc.FF * row_v2;
-    uint base0  = uint(eid) * exp_v2 + n0 * row_v2;
-    uint base1  = has1 ? (base0 + row_v2) : base0;
-    uint x_base = m * (pc.H >> 2u);
-    uint sb     = lane & 3u;
-    uint grp0   = lane & ~3u;
-
     float ag0 = 0.0, au0 = 0.0, ag1 = 0.0, au1 = 0.0;
-    for (uint blk = lane >> 2u; blk < nb64; blk += (gl_WorkGroupSize.x >> 2u)) {
-        uint b0 = base0 + blk * 5u;
-        uint b1 = base1 + blk * 5u;
-        uvec2 hg0 = (sb == 0u) ? Gate2[b0] : uvec2(0u);
-        uvec2 hu0 = (sb == 0u) ? Up2[b0]   : uvec2(0u);
-        uvec2 wg0 = Gate2[b0 + 1u + sb];
-        uvec2 wu0 = Up2[b0 + 1u + sb];
-        uvec2 hg1 = (has1 && sb == 0u) ? Gate2[b1] : uvec2(0u);
-        uvec2 hu1 = (has1 && sb == 0u) ? Up2[b1]   : uvec2(0u);
-        uvec2 wg1 = has1 ? Gate2[b1 + 1u + sb] : uvec2(0u);
-        uvec2 wu1 = has1 ? Up2[b1 + 1u + sb]   : uvec2(0u);
+    if (valid_row) {
+        uint nb64   = pc.H >> 6u;
+        uint row_v2 = nb64 * 5u;
+        uint exp_v2 = pc.FF * row_v2;
+        uint base0  = uint(eid) * exp_v2 + n0 * row_v2;
+        uint base1  = has1 ? (base0 + row_v2) : base0;
+        uint x_base = m * (pc.H >> 2u);
+        uint sb     = lane & 3u;
+        uint grp0   = gl_SubgroupInvocationID & ~3u;
 
-        uint ab = x_base + (blk << 4u) + (sb << 2u);
-        vec4 x0 = X4[ab + 0u], x1 = X4[ab + 1u], x2 = X4[ab + 2u], x3 = X4[ab + 3u];
+        for (uint blk = lane >> 2u; blk < nb64; blk += (gl_WorkGroupSize.x >> 2u)) {
+            uint b0 = base0 + blk * 5u;
+            uint b1 = base1 + blk * 5u;
+            uvec2 hg0 = (sb == 0u) ? Gate2[b0] : uvec2(0u);
+            uvec2 hu0 = (sb == 0u) ? Up2[b0]   : uvec2(0u);
+            uvec2 wg0 = Gate2[b0 + 1u + sb];
+            uvec2 wu0 = Up2[b0 + 1u + sb];
+            uvec2 hg1 = (has1 && sb == 0u) ? Gate2[b1] : uvec2(0u);
+            uvec2 hu1 = (has1 && sb == 0u) ? Up2[b1]   : uvec2(0u);
+            uvec2 wg1 = has1 ? Gate2[b1 + 1u + sb] : uvec2(0u);
+            uvec2 wu1 = has1 ? Up2[b1 + 1u + sb]   : uvec2(0u);
 
-        float scg0 = uintBitsToFloat(subgroupShuffle(hg0.x, grp0)) * fp8_e4m3_pos_to_f32((subgroupShuffle(hg0.y, grp0) >> (sb * 8u)) & 0xFFu);
-        float scu0 = uintBitsToFloat(subgroupShuffle(hu0.x, grp0)) * fp8_e4m3_pos_to_f32((subgroupShuffle(hu0.y, grp0) >> (sb * 8u)) & 0xFFu);
-        ag0 = fma(dot8_fast(x0, x1, wg0.x) + dot8_fast(x2, x3, wg0.y), scg0, ag0);
-        au0 = fma(dot8_fast(x0, x1, wu0.x) + dot8_fast(x2, x3, wu0.y), scu0, au0);
+            uint ab = x_base + (blk << 4u) + (sb << 2u);
+            vec4 x0 = X4[ab + 0u], x1 = X4[ab + 1u], x2 = X4[ab + 2u], x3 = X4[ab + 3u];
 
-        if (has1) {
-            float scg1 = uintBitsToFloat(subgroupShuffle(hg1.x, grp0)) * fp8_e4m3_pos_to_f32((subgroupShuffle(hg1.y, grp0) >> (sb * 8u)) & 0xFFu);
-            float scu1 = uintBitsToFloat(subgroupShuffle(hu1.x, grp0)) * fp8_e4m3_pos_to_f32((subgroupShuffle(hu1.y, grp0) >> (sb * 8u)) & 0xFFu);
-            ag1 = fma(dot8_fast(x0, x1, wg1.x) + dot8_fast(x2, x3, wg1.y), scg1, ag1);
-            au1 = fma(dot8_fast(x0, x1, wu1.x) + dot8_fast(x2, x3, wu1.y), scu1, au1);
+            float scg0 = uintBitsToFloat(subgroupShuffle(hg0.x, grp0)) * fp8_e4m3_pos_to_f32((subgroupShuffle(hg0.y, grp0) >> (sb * 8u)) & 0xFFu);
+            float scu0 = uintBitsToFloat(subgroupShuffle(hu0.x, grp0)) * fp8_e4m3_pos_to_f32((subgroupShuffle(hu0.y, grp0) >> (sb * 8u)) & 0xFFu);
+            ag0 = fma(dot8_fast(x0, x1, wg0.x) + dot8_fast(x2, x3, wg0.y), scg0, ag0);
+            au0 = fma(dot8_fast(x0, x1, wu0.x) + dot8_fast(x2, x3, wu0.y), scu0, au0);
+
+            if (has1) {
+                float scg1 = uintBitsToFloat(subgroupShuffle(hg1.x, grp0)) * fp8_e4m3_pos_to_f32((subgroupShuffle(hg1.y, grp0) >> (sb * 8u)) & 0xFFu);
+                float scu1 = uintBitsToFloat(subgroupShuffle(hu1.x, grp0)) * fp8_e4m3_pos_to_f32((subgroupShuffle(hu1.y, grp0) >> (sb * 8u)) & 0xFFu);
+                ag1 = fma(dot8_fast(x0, x1, wg1.x) + dot8_fast(x2, x3, wg1.y), scg1, ag1);
+                au1 = fma(dot8_fast(x0, x1, wu1.x) + dot8_fast(x2, x3, wu1.y), scu1, au1);
+            }
         }
     }
-    float g0 = subgroupAdd(ag0), u0 = subgroupAdd(au0);
-    float g1 = has1 ? subgroupAdd(ag1) : 0.0;
-    float u1 = has1 ? subgroupAdd(au1) : 0.0;
-    if (lane == 0u) {
+    float g0 = moe_lane_sum(ag0, ly, lane);
+    float u0 = moe_lane_sum(au0, ly, lane);
+    float g1 = moe_lane_sum(ag1, ly, lane);
+    float u1 = moe_lane_sum(au1, ly, lane);
+    if (valid_row && lane == 0u) {
         float a0 = (pc.use_gelu != 0u)
             ? (0.5 * g0 * (1.0 + tanh(0.7978845608 * (g0 + 0.044715 * g0 * g0 * g0))))
             : (g0 / (1.0 + exp(-g0)));

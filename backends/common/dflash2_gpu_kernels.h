@@ -8,7 +8,7 @@
 #include <cmath>
 #include <cstdint>
 
-#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__))
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || defined(__gfx1153__))
 #define SI_DF_RDNA3 1
 #else
 #define SI_DF_RDNA3 0
@@ -43,7 +43,7 @@ __device__ __forceinline__ int32_t dflash_swizzle_xor_i32(int32_t v, int mask) {
 }
 #endif
 
-__device__ __forceinline__ float dflash_warp_sum(float v) {
+__device__ __forceinline__ float dflash_subwarp32_sum(float v) {
 #if SI_DF_RDNA3
     v += dflash_swizzle_xor_f32(v, 16);
     v += dflash_swizzle_xor_f32(v, 8);
@@ -51,11 +51,22 @@ __device__ __forceinline__ float dflash_warp_sum(float v) {
     v += dflash_swizzle_xor_f32(v, 2);
     v += dflash_swizzle_xor_f32(v, 1);
 #elif defined(__HIP_PLATFORM_AMD__)
-    for (int off = warpSize >> 1; off > 0; off >>= 1) v += __shfl_xor(v, off);
+    for (int off = 16; off > 0; off >>= 1) v += __shfl_xor(v, off, 32);
 #else
     for (int off = 16; off > 0; off >>= 1) v += __shfl_xor_sync(0xFFFFFFFFu, v, off);
 #endif
     return v;
+}
+
+__device__ __forceinline__ float dflash_warp_sum(float v) {
+#if SI_DF_RDNA3
+    return dflash_subwarp32_sum(v);
+#elif defined(__HIP_PLATFORM_AMD__)
+    for (int off = warpSize >> 1; off > 0; off >>= 1) v += __shfl_xor(v, off);
+    return v;
+#else
+    return dflash_subwarp32_sum(v);
+#endif
 }
 
 __device__ __forceinline__ void dflash_warp_argmax(float& v, int32_t& idx) {
@@ -384,7 +395,7 @@ __global__ void k_dflash_attn_f16(const float* __restrict__ q_f32,
         for (uint32_t e = 0u; e < kEpl; ++e) {
             dot = fmaf(q_reg[e], __half2float(kp[lane + e * 32u]), dot);
         }
-        dot = dflash_warp_sum(dot);
+        dot = dflash_subwarp32_sum(dot);
 
         const float m_new = fmaxf(m_val, dot);
         const float alpha = __expf(m_val - m_new);
@@ -408,7 +419,7 @@ __global__ void k_dflash_attn_f16(const float* __restrict__ q_f32,
         for (uint32_t e = 0u; e < kEpl; ++e) {
             dot = fmaf(q_reg[e], kp[lane + e * 32u], dot);
         }
-        dot = dflash_warp_sum(dot);
+        dot = dflash_subwarp32_sum(dot);
 
         const float m_new = fmaxf(m_val, dot);
         const float alpha = __expf(m_val - m_new);
@@ -1051,12 +1062,12 @@ __global__ void k_gemm_nf2g32_mb(const float* __restrict__ A,
 
 #pragma unroll
     for (uint32_t m = 0u; m < MB; ++m) {
-        const float sum = dflash_warp_sum(acc[m]);
+        const float sum = dflash_subwarp32_sum(acc[m]);
         if (lane == 0u) C[static_cast<std::size_t>(m) * N + row] = sum * alpha;
     }
 }
 
-#if !defined(__HIP_PLATFORM_AMD__) && defined(__CUDA_ARCH__)
+#if !defined(__HIP_PLATFORM_AMD__) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
 // Zero-memory register-only half2 decoder for 2 consecutive 2-bit NF2_G32 codes:
 //   bit0: 0 -> 0.45278004 (half 0x373F), 1 -> 1.5104176 (half 0x3E0B)
 //   bit1: 0 -> +, 1 -> - (xor 0x8000)
@@ -1449,7 +1460,7 @@ __global__ void k_dflash_attn_f16_splitk(const float* __restrict__ q_f32,
             for (uint32_t e = 0u; e < kEpl; ++e) {
                 dot = fmaf(q_reg[e], __half2float(kp[lane + e * 32u]), dot);
             }
-            dot = dflash_warp_sum(dot);
+            dot = dflash_subwarp32_sum(dot);
             const float m_new = fmaxf(m_val, dot);
             const float alpha = __expf(m_val - m_new);
             const float p_w   = __expf(dot - m_new);
@@ -1468,7 +1479,7 @@ __global__ void k_dflash_attn_f16_splitk(const float* __restrict__ q_f32,
             for (uint32_t e = 0u; e < kEpl; ++e) {
                 dot = fmaf(q_reg[e], kp[lane + e * 32u], dot);
             }
-            dot = dflash_warp_sum(dot);
+            dot = dflash_subwarp32_sum(dot);
             const float m_new = fmaxf(m_val, dot);
             const float alpha = __expf(m_val - m_new);
             const float p_w   = __expf(dot - m_new);

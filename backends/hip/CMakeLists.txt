@@ -7,8 +7,9 @@ if(NOT hip_FOUND)
 endif()
 
 if(NOT SI_HIP_TARGETS)
-  # Mixed-ISA AMD: MI50 (gfx906), RX 7900 XTX (gfx1100), Radeon 780M (gfx1103), RDNA4 (gfx1201)
-  set(SI_HIP_TARGETS "gfx906;gfx1100;gfx1103;gfx1201")
+  # Mixed-ISA AMD: Vega-20 MI50/MI60/Radeon VII (gfx906), CDNA1/2/3 (gfx908/90a/942),
+  # RDNA2 (gfx1030), RDNA3 desktop+APU (gfx1100..1103, gfx1150/1151), RDNA4 (gfx1200/1201).
+  set(SI_HIP_TARGETS "gfx906;gfx908;gfx90a;gfx942;gfx1030;gfx1100;gfx1101;gfx1102;gfx1103;gfx1150;gfx1151;gfx1200;gfx1201")
 endif()
 
 enable_language(HIP)

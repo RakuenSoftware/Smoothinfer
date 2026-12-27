@@ -28,20 +28,14 @@ layout(push_constant) uniform Push {
     uint kv_dtype;
 } pc;
 
-const uint kSigns[16] = uint[16](
-    0xa80e5d37u, 0xa09eeca0u, 0x74da0220u, 0x1e739660u,
-    0x63a4ec35u, 0x42061f18u, 0x392919a2u, 0xb850ed2eu,
-    0x9d1c3a5bu, 0x2f48e163u, 0xc7a904d2u, 0x518b6e0fu,
-    0xe432d987u, 0x7b6510acu, 0x0c9fa374u, 0xd8534be1u
-);
-
-// 16 KiB shared KV tiles (Bc=8, head_dim<=256) + 4 KiB per-query FWHT scratch.
 shared float s_K[8][256];
+shared float s_dot_fb[4][64];
 shared float s_V[8][256];
 shared float s_qrot[4][256];
 
-bool sign_bit(uint d) { return ((kSigns[(d >> 5u) & 15u] >> (d & 31u)) & 1u) != 0u; }
-bool is_pow2(uint n) { return n >= 2u && (n & (n - 1u)) == 0u; }
+#define SI_VK_FWHT_HELPERS
+#define SI_VK_KV_ELEM_LOADERS
+#include "quant_common.glsl"
 
 void fwht_row(uint ly, uint lane, uint n) {
     for (uint stride = 1u; stride < n; stride <<= 1u) {
@@ -58,54 +52,6 @@ void fwht_row(uint ly, uint lane, uint n) {
         }
     }
     barrier();
-}
-
-#include "quant_common.glsl"
-
-float load_k_elem(uint base_w, uint d, float sc) {
-    if (pc.kv_dtype == 0u) return uintBitsToFloat(K[base_w + d]);
-    if (pc.kv_dtype == 1u) {
-        vec2 h2 = unpackHalf2x16(K[base_w + (d >> 1u)]);
-        return ((d & 1u) == 0u) ? h2.x : h2.y;
-    }
-    if (pc.kv_dtype == 2u) {
-        return float(bitfieldExtract(int(K[base_w + 1u + (d >> 2u)]), int((d & 3u) * 8u), 8)) * sc;
-    }
-    if (pc.kv_dtype == 5u) {
-        uint blk  = d >> 4u;
-        uint sc_w = (((pc.head_dim + 15u) >> 4u) + 3u) >> 2u;
-        uint fp8  = (K[base_w + 1u + (blk >> 2u)] >> ((blk & 3u) * 8u)) & 0xFFu;
-        uint nib  = (K[base_w + 1u + sc_w + (d >> 3u)] >> ((d & 7u) * 4u)) & 0x0Fu;
-        return fp4_e2m1_to_f32(nib) * (sc * fp8_e4m3_pos_to_f32(fp8));
-    }
-    uint lo4 = (K[base_w + 1u + (d >> 3u)] >> ((d & 7u) * 4u)) & 0x0Fu;
-    if (pc.kv_dtype == 3u) return (float(lo4) - 7.5) * sc;
-    uint lo_w = (((pc.head_dim + 1u) >> 1u) + 3u) >> 2u;
-    uint hi2 = (K[base_w + 1u + lo_w + (d >> 4u)] >> ((d & 15u) * 2u)) & 0x03u;
-    return (float(lo4 | (hi2 << 4u)) - 31.5) * sc;
-}
-
-float load_v_elem(uint base_w, uint d, float sc) {
-    if (pc.kv_dtype == 0u) return uintBitsToFloat(V[base_w + d]);
-    if (pc.kv_dtype == 1u) {
-        vec2 h2 = unpackHalf2x16(V[base_w + (d >> 1u)]);
-        return ((d & 1u) == 0u) ? h2.x : h2.y;
-    }
-    if (pc.kv_dtype == 2u) {
-        return float(bitfieldExtract(int(V[base_w + 1u + (d >> 2u)]), int((d & 3u) * 8u), 8)) * sc;
-    }
-    if (pc.kv_dtype == 5u) {
-        uint blk  = d >> 4u;
-        uint sc_w = (((pc.head_dim + 15u) >> 4u) + 3u) >> 2u;
-        uint fp8  = (V[base_w + 1u + (blk >> 2u)] >> ((blk & 3u) * 8u)) & 0xFFu;
-        uint nib  = (V[base_w + 1u + sc_w + (d >> 3u)] >> ((d & 7u) * 4u)) & 0x0Fu;
-        return fp4_e2m1_to_f32(nib) * (sc * fp8_e4m3_pos_to_f32(fp8));
-    }
-    uint lo4 = (V[base_w + 1u + (d >> 3u)] >> ((d & 7u) * 4u)) & 0x0Fu;
-    if (pc.kv_dtype == 3u) return (float(lo4) - 7.5) * sc;
-    uint lo_w = (((pc.head_dim + 1u) >> 1u) + 3u) >> 2u;
-    uint hi2 = (V[base_w + 1u + lo_w + (d >> 4u)] >> ((d & 15u) * 2u)) & 0x03u;
-    return (float(lo4 | (hi2 << 4u)) - 31.5) * sc;
 }
 
 void main() {
@@ -178,17 +124,27 @@ void main() {
         }
         barrier();
 
-        if (q_valid) {
-            for (uint kt = 0u; kt < tile_n; ++kt) {
-                uint tk = t0 + kt;
-                if (tk < my_min_kv || tk >= my_max_kv) continue;
-                float partial = 0.0;
+        for (uint kt = 0u; kt < tile_n; ++kt) {
+            uint tk = t0 + kt;
+            bool is_active = q_valid && (tk >= my_min_kv) && (tk < my_max_kv);
+            float partial = 0.0;
+            if (is_active) {
                 for (uint s = 0u; s < n_steps; ++s) {
                     uint d = lane + s * gl_WorkGroupSize.x;
                     if (d < pc.head_dim) partial = fma(q_reg[s], s_K[kt][d], partial);
                 }
-                // Hardware Wave32 subgroup reduction: ZERO shared memory, ZERO barriers!
-                float dot = subgroupAdd(partial);
+            }
+            float dot;
+            if (gl_SubgroupSize == gl_WorkGroupSize.x) {
+                dot = subgroupAdd(partial);
+            } else {
+                s_dot_fb[ly][lane] = partial;
+                barrier();
+                dot = 0.0;
+                for (uint rl = 0u; rl < gl_WorkGroupSize.x; ++rl) dot += s_dot_fb[ly][rl];
+                barrier();
+            }
+            if (is_active) {
                 float score = dot * pc.scale;
                 if (pc.logit_softcap > 0.0) score = pc.logit_softcap * tanh(score / pc.logit_softcap);
                 float m_new = max(m_run, score);

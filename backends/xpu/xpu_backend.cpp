@@ -282,12 +282,23 @@ public:
         const std::string dname = sdev.get_info<sycl::info::device::name>();
         const bool is_unified = sdev.has(sycl::aspect::usm_host_allocations) &&
                                 sdev.has(sycl::aspect::usm_shared_allocations);
+        auto has_sub = [&](const char* sub) { return dname.find(sub) != std::string::npos; };
+        std::string arch = is_unified ? "xe_lp" : "xe_hpg";
+        if (has_sub("Xe3")) arch = "xe3";
+        else if (has_sub("Arc(tm) B") || has_sub("BMG")) arch = "xe2_hpg";
+        else if (has_sub("Lunar Lake") || has_sub("Arc(tm) 1")) arch = "xe2_lpg";
+        else if (has_sub("Arc(tm) A") || has_sub("Arc(tm) Pro A") || has_sub("DG2")) arch = "xe_hpg";
+        else if (has_sub("Meteor Lake") || has_sub("Arrow Lake") || has_sub("Arc(tm) Graphics")) arch = "xe_lpg";
+        else if (has_sub("UHD Graphics 7") || has_sub("Iris(R) Xe") || has_sub("Xe Graphics") || has_sub("DG1")) arch = "xe_lp";
+        max_wg_size_ = std::max<std::size_t>(16u, sdev.get_info<sycl::info::device::max_work_group_size>());
+        local_mem_bytes_ = sdev.get_info<sycl::info::device::local_mem_size>();
+        has_fp16_ = sdev.has(sycl::aspect::fp16);
 
         info_.id = "xpu:" + std::to_string(index);
         info_.backend_name = "xpu";
         info_.name = dname;
         info_.vendor = "Intel";
-        info_.arch = is_unified ? "xpu_igpu" : "xpu_dgpu";
+        info_.arch = arch;
         info_.kind = is_unified ? DeviceKind::IntegratedGpu : DeviceKind::DiscreteGpu;
         info_.device_index = index;
         info_.mem_total_bytes = sdev.get_info<sycl::info::device::global_mem_size>();
@@ -301,7 +312,10 @@ public:
         info_.supported_quants = QuantBit::F32 | QuantBit::F16 | QuantBit::BF16 |
                                  QuantBit::FP8_E4M3 | QuantBit::I8 | QuantBit::MXFP4 | QuantBit::MXFP8 |
                                  QuantBit::NVFP4 | QuantBit::NVFP4_SPLIT | QuantBit::AllGgml;
-        info_.extra_info = "sycl_driver=" + sdev.get_info<sycl::info::device::driver_version>();
+        info_.extra_info = "sycl_driver=" + sdev.get_info<sycl::info::device::driver_version>() +
+                           " wg=" + std::to_string(max_wg_size_) +
+                           " slm=" + std::to_string(local_mem_bytes_ / 1024u) + "KB" +
+                           " fp16=" + (has_fp16_ ? "1" : "0");
     }
 
     const DeviceInfo& info() const noexcept override { return info_; }
@@ -399,6 +413,40 @@ public:
         auto* yp = static_cast<float*>(y.native_handle());
         const uint32_t cols = p.cols;
         q_.parallel_for(sycl::range<1>(total), [=](sycl::id<1> i) { yp[i] += bp[i % cols]; });
+        return Status::ok();
+    }
+
+    Status op_add_rmsnorm(Stream&, const Buffer& a, const Buffer& b,
+                          const Buffer& w, Buffer& h_out, Buffer& y_norm,
+                          const RmsNormParams& p) override {
+        if (p.rows == 0 || p.cols == 0) return Status::ok();
+        const auto* ap = static_cast<const float*>(a.native_handle());
+        const auto* bp = static_cast<const float*>(b.native_handle());
+        const auto* wp = static_cast<const float*>(w.native_handle());
+        auto* hp = static_cast<float*>(h_out.native_handle());
+        auto* yp = static_cast<float*>(y_norm.native_handle());
+        const uint32_t cols = p.cols;
+        const float eps = p.eps;
+        const bool add_one = p.add_one;
+        constexpr std::size_t kWg = 256;
+        q_.parallel_for(sycl::nd_range<1>(static_cast<std::size_t>(p.rows) * kWg, kWg),
+                        [=](sycl::nd_item<1> item) {
+            const uint32_t row = static_cast<uint32_t>(item.get_group(0));
+            const uint32_t lid = static_cast<uint32_t>(item.get_local_id(0));
+            const std::size_t base = static_cast<std::size_t>(row) * cols;
+            float partial = 0.0f;
+            for (uint32_t c = lid; c < cols; c += kWg) {
+                const float v = ap[base + c] + bp[base + c];
+                hp[base + c] = v;
+                partial += v * v;
+            }
+            const float sum_sq = sycl::reduce_over_group(item.get_group(), partial, sycl::plus<float>{});
+            const float inv = sycl::rsqrt(sum_sq / static_cast<float>(cols) + eps);
+            for (uint32_t c = lid; c < cols; c += kWg) {
+                const float wv = add_one ? (1.0f + wp[c]) : wp[c];
+                yp[base + c] = hp[base + c] * inv * wv;
+            }
+        });
         return Status::ok();
     }
 
@@ -1088,57 +1136,134 @@ public:
         const uint32_t stride_w = kv_stride_words_xpu(kv_dt, p.head_dim);
         const bool rotated = (kv_dt == 3u || kv_dt == 4u);
 
-        q_.parallel_for(sycl::range<1>(static_cast<std::size_t>(p.seq_q) * p.n_heads), [=](sycl::id<1> wid) {
-            const uint32_t w = static_cast<uint32_t>(wid);
-            const uint32_t tq = w / p.n_heads;
-            const uint32_t h = w % p.n_heads;
-            const uint32_t kvh = h / gqa;
-            const uint32_t hd = p.head_dim;
-            const uint32_t q_base = (tq * p.n_heads + h) * hd;
-            const uint32_t max_kv = p.causal ? sycl::min(p.seq_kv, p.pos_offset + tq + 1u) : p.seq_kv;
-            const uint32_t min_kv = (p.sliding_window > 0u && max_kv > p.sliding_window) ? (max_kv - p.sliding_window) : 0u;
+        // Subgroup-cooperative (kWg=16) attention kernel: fits 128-GRF Intel Xe-LP & 256-GRF Alchemist/Battlemage
+        // without 4 KB per-thread private register spills, while coalescing K/V loads across 16 SIMD lanes.
+        constexpr std::size_t kWg = 16;
+        const std::size_t n_heads_tot = static_cast<std::size_t>(p.seq_q) * p.n_heads;
+        q_.submit([&](sycl::handler& cgh) {
+            sycl::local_accessor<float, 1> s_rot(sycl::range<1>(512), cgh);
+            cgh.parallel_for(sycl::nd_range<1>(n_heads_tot * kWg, kWg), [=](sycl::nd_item<1> item) {
+                const uint32_t w = static_cast<uint32_t>(item.get_group(0));
+                const uint32_t lid = static_cast<uint32_t>(item.get_local_id(0));
+                const uint32_t tq = w / p.n_heads;
+                const uint32_t h = w % p.n_heads;
+                const uint32_t kvh = h / gqa;
+                const uint32_t hd = p.head_dim;
+                const uint32_t cap = hd < 512u ? hd : 512u;
+                const uint32_t q_base = (tq * p.n_heads + h) * hd;
+                const uint32_t max_kv = p.causal ? sycl::min(p.seq_kv, p.pos_offset + tq + 1u) : p.seq_kv;
+                const uint32_t min_kv = (p.sliding_window > 0u && max_kv > p.sliding_window) ? (max_kv - p.sliding_window) : 0u;
 
-            float q_buf[512];
-            float acc[512];
-            const uint32_t cap = hd < 512u ? hd : 512u;
-            for (uint32_t d = 0; d < cap; ++d) {
-                q_buf[d] = qp[q_base + d];
-                acc[d] = 0.0f;
-            }
-            if (rotated) fwht_rotate_xpu(q_buf, cap);
-
-            float m_run = -3.402823466e+38f;
-            float l_run = 0.0f;
-
-            for (uint32_t tk = min_kv; tk < max_kv; ++tk) {
-                const uint32_t kv_base_w = (tk * p.n_kv_heads + kvh) * stride_w;
-                float dot = 0.0f;
-                for (uint32_t d = 0; d < cap; ++d) {
-                    dot += q_buf[d] * kv_load_elem_xpu(kp, kv_base_w, d, cap, kv_dt);
+                float q_reg[32];
+                float o_reg[32];
+                const uint32_t steps = (cap + kWg - 1u) / kWg;
+                if (rotated) {
+                    for (uint32_t d = lid; d < cap; d += kWg) s_rot[d] = qp[q_base + d];
+                    sycl::group_barrier(item.get_group());
+                    if (lid == 0u) fwht_rotate_xpu(&s_rot[0], cap);
+                    sycl::group_barrier(item.get_group());
+                    for (uint32_t s = 0; s < steps; ++s) {
+                        const uint32_t d = lid + s * kWg;
+                        q_reg[s] = (d < cap) ? s_rot[d] : 0.0f;
+                        o_reg[s] = 0.0f;
+                    }
+                } else {
+                    for (uint32_t s = 0; s < steps; ++s) {
+                        const uint32_t d = lid + s * kWg;
+                        q_reg[s] = (d < cap) ? qp[q_base + d] : 0.0f;
+                        o_reg[s] = 0.0f;
+                    }
                 }
-                float score = dot * scale;
-                if (p.logit_softcap > 0.0f) score = p.logit_softcap * sycl::tanh(score / p.logit_softcap);
-                const float m_new = sycl::fmax(m_run, score);
-                const float alpha_w = sycl::exp(m_run - m_new);
-                const float pv = sycl::exp(score - m_new);
-                l_run = l_run * alpha_w + pv;
-                for (uint32_t d = 0; d < cap; ++d) {
-                    acc[d] = acc[d] * alpha_w + pv * kv_load_elem_xpu(vp, kv_base_w, d, cap, kv_dt);
-                }
-                m_run = m_new;
-            }
 
-            const float inv = l_run > 0.0f ? (1.0f / l_run) : 0.0f;
-            for (uint32_t d = 0; d < cap; ++d) acc[d] *= inv;
-            if (rotated) fwht_unrotate_xpu(acc, cap);
-            for (uint32_t d = 0; d < cap; ++d) op[q_base + d] = acc[d];
+                float m_run = -3.402823466e+38f;
+                float l_run = 0.0f;
+                auto grp = item.get_group();
+                for (uint32_t tk = min_kv; tk < max_kv; ++tk) {
+                    const uint32_t kv_base_w = (tk * p.n_kv_heads + kvh) * stride_w;
+                    float partial = 0.0f;
+                    for (uint32_t s = 0; s < steps; ++s) {
+                        const uint32_t d = lid + s * kWg;
+                        if (d < cap) partial += q_reg[s] * kv_load_elem_xpu(kp, kv_base_w, d, cap, kv_dt);
+                    }
+                    const float dot = sycl::reduce_over_group(grp, partial, sycl::plus<float>{});
+                    float score = dot * scale;
+                    if (p.logit_softcap > 0.0f) score = p.logit_softcap * sycl::tanh(score / p.logit_softcap);
+                    const float m_new = sycl::fmax(m_run, score);
+                    const float alpha_w = sycl::exp(m_run - m_new);
+                    const float pv = sycl::exp(score - m_new);
+                    l_run = l_run * alpha_w + pv;
+                    for (uint32_t s = 0; s < steps; ++s) {
+                        const uint32_t d = lid + s * kWg;
+                        if (d < cap) o_reg[s] = o_reg[s] * alpha_w + pv * kv_load_elem_xpu(vp, kv_base_w, d, cap, kv_dt);
+                    }
+                    m_run = m_new;
+                }
+
+                const float inv = l_run > 0.0f ? (1.0f / l_run) : 0.0f;
+                if (rotated) {
+                    for (uint32_t s = 0; s < steps; ++s) {
+                        const uint32_t d = lid + s * kWg;
+                        if (d < cap) s_rot[d] = o_reg[s] * inv;
+                    }
+                    sycl::group_barrier(item.get_group());
+                    if (lid == 0u) fwht_unrotate_xpu(&s_rot[0], cap);
+                    sycl::group_barrier(item.get_group());
+                    for (uint32_t d = lid; d < cap; d += kWg) op[q_base + d] = s_rot[d];
+                } else {
+                    for (uint32_t s = 0; s < steps; ++s) {
+                        const uint32_t d = lid + s * kWg;
+                        if (d < cap) op[q_base + d] = o_reg[s] * inv;
+                    }
+                }
+            });
         });
         return Status::ok();
+    }
+
+    StatusOr<int32_t> op_argmax(Stream&, const Buffer& x, uint32_t count) override {
+        if (count == 0u) return Status::invalid_argument("xpu op_argmax count=0");
+        const auto* xp = static_cast<const float*>(x.native_handle());
+        auto* out_idx = sycl::malloc_shared<int32_t>(1, q_);
+        if (!out_idx) return Status::out_of_memory("xpu op_argmax alloc failed");
+        constexpr std::size_t kWg = 256;
+        q_.submit([&](sycl::handler& cgh) {
+            sycl::local_accessor<float, 1> s_val(sycl::range<1>(kWg), cgh);
+            sycl::local_accessor<int32_t, 1> s_idx(sycl::range<1>(kWg), cgh);
+            cgh.parallel_for(sycl::nd_range<1>(kWg, kWg), [=](sycl::nd_item<1> item) {
+                const uint32_t lid = static_cast<uint32_t>(item.get_local_id(0));
+                float bv = -3.402823466e+38f;
+                int32_t bi = 0;
+                for (uint32_t i = lid; i < count; i += kWg) {
+                    const float v = xp[i];
+                    if (v > bv || (v == bv && static_cast<int32_t>(i) < bi)) { bv = v; bi = static_cast<int32_t>(i); }
+                }
+                s_val[lid] = bv;
+                s_idx[lid] = bi;
+                sycl::group_barrier(item.get_group());
+                for (uint32_t s = kWg >> 1u; s > 0u; s >>= 1u) {
+                    if (lid < s) {
+                        const float ov = s_val[lid + s];
+                        const int32_t oi = s_idx[lid + s];
+                        if (ov > s_val[lid] || (ov == s_val[lid] && oi < s_idx[lid])) {
+                            s_val[lid] = ov; s_idx[lid] = oi;
+                        }
+                    }
+                    sycl::group_barrier(item.get_group());
+                }
+                if (lid == 0u) *out_idx = s_idx[0];
+            });
+        }).wait();
+        const int32_t res = *out_idx;
+        sycl::free(out_idx, q_);
+        return res;
     }
 
 private:
     sycl::device sdev_;
     sycl::queue q_;
+    std::size_t max_wg_size_ = 256;
+    std::size_t local_mem_bytes_ = 65536;
+    bool has_fp16_ = true;
     DeviceInfo info_{};
     XpuStream stream_;
 };

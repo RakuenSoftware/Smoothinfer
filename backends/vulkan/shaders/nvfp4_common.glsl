@@ -29,4 +29,24 @@ float dot8_fast(vec4 x0, vec4 x1, uint w) {
     return s.x + s.y;
 }
 
+#ifdef SI_VK_NVFP4_MOE_REDUCE
+// Subgroup-size-agnostic reduction across local_size_x (<= 64) for 4-row MoE workgroups.
+// Fast path when gl_SubgroupSize == gl_WorkGroupSize.x uses subgroupAdd with zero barriers.
+shared float sMoeRed[4u][64u];
+
+float moe_lane_sum(float v, uint ly, uint lane) {
+    if (gl_SubgroupSize == gl_WorkGroupSize.x) {
+        return subgroupAdd(v);
+    }
+    sMoeRed[ly][lane] = v;
+    barrier();
+    float s = 0.0;
+    if (lane == 0u) {
+        for (uint i = 0u; i < gl_WorkGroupSize.x; ++i) s += sMoeRed[ly][i];
+    }
+    barrier();
+    return s;
+}
+#endif
+
 #endif

@@ -122,7 +122,7 @@ void run_hy_linear_host_slice(ThreadPool* pool, DType dtype, const void* w_data,
     const bool q8_simd_ok =
         blk_ok && (K >= 256u) &&
         (dtype == DType::Q8_0 || dtype == DType::Q4_0 || dtype == DType::Q4_K ||
-         dtype == DType::Q6_K || dtype == DType::MXFP4 ||
+         dtype == DType::Q5_K || dtype == DType::Q6_K || dtype == DType::MXFP4 ||
          ((dtype == DType::NVFP4 || dtype == DType::NVFP4_SPLIT) && (K & 63u) == 0u));
     const bool f32_x4_ok =
         !q8_simd_ok && blk_ok &&
