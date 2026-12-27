@@ -4486,16 +4486,28 @@ public:
     Status op_build_draft_head_1bit(Stream&, const Buffer& lm_head_w, DType w_dtype,
                                     uint32_t vocab, uint32_t K,
                                     Buffer& out_signs, Buffer& out_scales) override {
-        if (w_dtype != DType::Q8_0 || K != 2048u || vocab == 0u) {
-            return Status::unimplemented("cuda 2-bit draft head requires Q8_0, K=2048");
+        if (K != 2048u || vocab == 0u) {
+            return Status::unimplemented("cuda 2-bit draft head requires K=2048");
+        }
+        const int rty = si::gpu::dtype_to_rad_ggml(w_dtype);
+        if (rty != RAD_GG_Q8_0 && rty != RAD_GG_Q6_K && rty != RAD_GG_Q5_K &&
+            rty != RAD_GG_Q4_K && rty != RAD_GG_Q4_0) {
+            return Status::unimplemented("cuda 2-bit draft head unsupported dtype");
         }
         cudaSetDevice(dev_id_);
-        const std::size_t rb = dtype_nbytes(DType::Q8_0, K);
-        si::gpu::k_draft_head_2bit_build_q8_0<<<vocab, 64u, 0, stream_->handle()>>>(
-            static_cast<const uint8_t*>(lm_head_w.native_handle()),
-            static_cast<uint32_t*>(out_signs.native_handle()),
-            static_cast<__half*>(out_scales.native_handle()),
-            vocab, K, rb);
+        const std::size_t rb = dtype_nbytes(w_dtype, K);
+        auto launch = [&]<int T>() {
+            si::gpu::k_draft_head_2bit_build_ggml<T><<<vocab, 64u, 0, stream_->handle()>>>(
+                static_cast<const uint8_t*>(lm_head_w.native_handle()),
+                static_cast<uint32_t*>(out_signs.native_handle()),
+                static_cast<__half*>(out_scales.native_handle()),
+                vocab, K, rb);
+        };
+        if (rty == RAD_GG_Q8_0)      launch.template operator()<RAD_GG_Q8_0>();
+        else if (rty == RAD_GG_Q6_K) launch.template operator()<RAD_GG_Q6_K>();
+        else if (rty == RAD_GG_Q5_K) launch.template operator()<RAD_GG_Q5_K>();
+        else if (rty == RAD_GG_Q4_K) launch.template operator()<RAD_GG_Q4_K>();
+        else                         launch.template operator()<RAD_GG_Q4_0>();
         return check_launch();
     }
 
@@ -4503,9 +4515,14 @@ public:
                                             const Buffer& signs, const Buffer& scales,
                                             const Buffer& lm_head_w, DType w_dtype,
                                             uint32_t vocab, uint32_t K) override {
-        if (w_dtype != DType::Q8_0 || K != 2048u || vocab == 0u ||
+        if (K != 2048u || vocab == 0u ||
             !d_argmax_val_ || !d_argmax_idx_ || !d_argmax_out_ || !h_argmax_pinned_) {
             return Status::unimplemented("cuda 2-bit draft head argmax unavailable");
+        }
+        const int rty = si::gpu::dtype_to_rad_ggml(w_dtype);
+        if (rty != RAD_GG_Q8_0 && rty != RAD_GG_Q6_K && rty != RAD_GG_Q5_K &&
+            rty != RAD_GG_Q4_K && rty != RAD_GG_Q4_0) {
+            return Status::unimplemented("cuda 2-bit draft head argmax unsupported dtype");
         }
         cudaSetDevice(dev_id_);
         constexpr uint32_t kCands = 128u;
@@ -4528,10 +4545,17 @@ public:
         auto* x_q8 = static_cast<RadGgmlQ8_1*>(q8_act_->native_handle());
         si::gpu::k_quantize_q8_1<<<(slabs + 3u) / 4u, 128u, 0, stream_->handle()>>>(
             static_cast<const float*>(x.native_handle()), x_q8, slabs);
-        const std::size_t rb = dtype_nbytes(DType::Q8_0, K);
-        si::gpu::k_draft_head_rerank_q8_0<<<kCands / 4u, 128u, 0, stream_->handle()>>>(
-            x_q8, static_cast<const uint8_t*>(lm_head_w.native_handle()),
-            d_argmax_idx_, d_argmax_val_, kCands, K, rb);
+        const std::size_t rb = dtype_nbytes(w_dtype, K);
+        auto launch_rr = [&]<int T>() {
+            si::gpu::k_draft_head_rerank_ggml<T><<<kCands / 4u, 128u, 0, stream_->handle()>>>(
+                x_q8, static_cast<const uint8_t*>(lm_head_w.native_handle()),
+                d_argmax_idx_, d_argmax_val_, kCands, K, rb);
+        };
+        if (rty == RAD_GG_Q8_0)      launch_rr.template operator()<RAD_GG_Q8_0>();
+        else if (rty == RAD_GG_Q6_K) launch_rr.template operator()<RAD_GG_Q6_K>();
+        else if (rty == RAD_GG_Q5_K) launch_rr.template operator()<RAD_GG_Q5_K>();
+        else if (rty == RAD_GG_Q4_K) launch_rr.template operator()<RAD_GG_Q4_K>();
+        else                         launch_rr.template operator()<RAD_GG_Q4_0>();
         st = check_launch();
         if (!st) return st;
 
