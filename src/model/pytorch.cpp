@@ -595,12 +595,20 @@ public:
                         k = rd_u32(p_ + at_);
                         at_ += 4;
                     }
-                    if (k > 8 || !need(k)) return fail("Invalid LONG width");
-                    uint64_t v = 0;
-                    for (uint64_t j = 0; j < k; ++j) v |= static_cast<uint64_t>(p_[at_ + j]) << (8u * j);
-                    if (k > 0 && k < 8 && (p_[at_ + k - 1] & 0x80u)) v |= ~0ULL << (8u * k);
-                    at_ += k;
-                    st = push_int(static_cast<int64_t>(v));
+                    if (k > 64 || !need(k)) return fail("Invalid LONG width");
+                    if (k > 8) {
+                        PickleVal bv;
+                        bv.kind = PickleVal::Bytes;
+                        bv.s.assign(reinterpret_cast<const char*>(p_ + at_), static_cast<std::size_t>(k));
+                        at_ += k;
+                        st = push(add(std::move(bv)));
+                    } else {
+                        uint64_t v = 0;
+                        for (uint64_t j = 0; j < k; ++j) v |= static_cast<uint64_t>(p_[at_ + j]) << (8u * j);
+                        if (k > 0 && k < 8 && (p_[at_ + k - 1] & 0x80u)) v |= ~0ULL << (8u * k);
+                        at_ += k;
+                        st = push_int(static_cast<int64_t>(v));
+                    }
                     break;
                 }
                 case 'I': { // Text INT / BOOL (protocol 0/1/2)
@@ -664,6 +672,7 @@ public:
 
     const PickleVal& at(std::size_t i) const noexcept { return pool_[i]; }
     std::size_t pool_size() const noexcept { return pool_.size(); }
+    uint64_t pos() const noexcept { return at_; }
 
 private:
     static constexpr std::size_t kMaxPool = 1u << 23;
@@ -733,7 +742,7 @@ private:
         std::size_t pid = 0;
         if (!pop(pid)) return fail("BINPERSID underflow");
         const PickleVal& t = pool_[pid];
-        if (t.kind != PickleVal::Tuple || t.items.size() != 5 ||
+        if (t.kind != PickleVal::Tuple || (t.items.size() != 5 && t.items.size() != 6) ||
             pool_[t.items[0]].kind != PickleVal::Str || pool_[t.items[0]].s != "storage" ||
             pool_[t.items[1]].kind != PickleVal::Global ||
             pool_[t.items[2]].kind != PickleVal::Str ||
@@ -910,40 +919,125 @@ Status walk_state_dict(const SafePickleVM& vm, std::size_t idx, const std::strin
     return Status::ok();
 }
 
+bool is_legacy_pytorch_pickle(const uint8_t* b, uint64_t n) noexcept {
+    static constexpr uint8_t kMagic[14] = {
+        0x80, 0x02, 0x8A, 0x0A, 0x6C, 0xFC, 0x9C, 0x46, 0xF9, 0x20, 0x6A, 0xA8, 0x50, 0x19
+    };
+    return n >= 15 && std::memcmp(b, kMagic, 14) == 0;
+}
+
 Status parse_pytorch_shard(const MmapFile& mm, ModelArchive& archive,
                            std::unordered_map<std::string, RawHfTensor>& raw_out) {
     std::unordered_map<std::string, ZipEntry> entries;
-    Status st = parse_zip_entries(mm.data(), mm.size(), entries, archive.owned_buffers);
-    if (!st) return st;
-
     std::string dir_prefix;
-    int n_pkl = 0;
-    for (const auto& [name, _] : entries) {
-        const std::size_t sl = name.find('/');
-        if (sl != std::string::npos && name.compare(sl, std::string::npos, "/data.pkl") == 0) {
-            dir_prefix = name.substr(0, sl + 1);
-            ++n_pkl;
-        } else if (name == "data.pkl") {
-            dir_prefix.clear();
-            ++n_pkl;
-        }
-    }
-    if (n_pkl != 1) {
-        return Status::invalid_argument("Expected exactly one data.pkl in PyTorch ZIP: " + mm.path());
-    }
-    if (auto it = entries.find(dir_prefix + "byteorder"); it != entries.end()) {
-        const std::string bo(reinterpret_cast<const char*>(it->second.data),
-                             static_cast<std::size_t>(it->second.bytes));
-        if (bo != "little") {
-            return Status::unimplemented("Big-endian PyTorch checkpoint unsupported: " + mm.path());
-        }
-    }
-
-    const ZipEntry& pkl = entries.at(dir_prefix + "data.pkl");
-    SafePickleVM vm(pkl.data, pkl.bytes);
+    std::unique_ptr<SafePickleVM> vm_ptr;
     std::size_t root = 0;
-    st = vm.run(root);
-    if (!st) return st;
+    Status st = Status::ok();
+
+    if (is_legacy_pytorch_pickle(mm.data(), mm.size())) {
+        // Legacy pre-PyTorch-1.6 format: 5 sequential pickle streams + raw <i64 n_elems><bytes> storages.
+        uint64_t off = 0;
+        const uint8_t* base = mm.data();
+        const uint64_t total = mm.size();
+        // Stream 0: MAGIC_NUMBER, Stream 1: PROTOCOL_VERSION, Stream 2: sys_info
+        for (int s_idx = 0; s_idx < 3; ++s_idx) {
+            SafePickleVM svm(base + off, total - off);
+            std::size_t sroot = 0;
+            st = svm.run(sroot);
+            if (!st) return st;
+            if (s_idx == 2 && svm.at(sroot).kind == PickleVal::Dict) {
+                const PickleVal& si_d = svm.at(sroot);
+                for (std::size_t j = 0; j + 1 < si_d.items.size(); j += 2) {
+                    const PickleVal& k = svm.at(si_d.items[j]);
+                    const PickleVal& v = svm.at(si_d.items[j + 1]);
+                    if (k.kind == PickleVal::Str && k.s == "little_endian" &&
+                        v.kind == PickleVal::Bool && v.i == 0) {
+                        return Status::unimplemented("Big-endian legacy PyTorch checkpoint unsupported: " + mm.path());
+                    }
+                }
+            }
+            off += svm.pos();
+        }
+        // Stream 3: pickled state_dict / tensor object
+        vm_ptr = std::make_unique<SafePickleVM>(base + off, total - off);
+        st = vm_ptr->run(root);
+        if (!st) return st;
+        off += vm_ptr->pos();
+
+        // Collect storage element sizes referenced by Stream 3
+        std::unordered_map<std::string, uint32_t> key_esz;
+        for (std::size_t i = 0; i < vm_ptr->pool_size(); ++i) {
+            const PickleVal& pv = vm_ptr->at(i);
+            if (pv.kind == PickleVal::Storage && !pv.s.empty()) {
+                const uint32_t eb = storage_elem_bytes(pv.storage_type);
+                key_esz[pv.s] = (eb > 0) ? eb : 1u;
+            }
+        }
+
+        // Stream 4: serialized_storage_keys (list of storage key strings)
+        SafePickleVM kvm(base + off, total - off);
+        std::size_t kroot = 0;
+        st = kvm.run(kroot);
+        if (!st) return st;
+        off += kvm.pos();
+        if (kvm.at(kroot).kind != PickleVal::List && kvm.at(kroot).kind != PickleVal::Tuple) {
+            return Status::invalid_argument("Legacy PyTorch missing serialized_storage_keys list: " + mm.path());
+        }
+        for (std::size_t ki : kvm.at(kroot).items) {
+            const PickleVal& kv = kvm.at(ki);
+            if (kv.kind != PickleVal::Str) {
+                return Status::invalid_argument("Legacy PyTorch non-string storage key: " + mm.path());
+            }
+            if (total - off < 8u) {
+                return Status::invalid_argument("Truncated legacy PyTorch storage header for key '" + kv.s + "'");
+            }
+            int64_t n_elems = 0;
+            std::memcpy(&n_elems, base + off, 8u);
+            off += 8u;
+            if (n_elems < 0) {
+                return Status::invalid_argument("Negative legacy PyTorch storage length for key '" + kv.s + "'");
+            }
+            const uint32_t eb = key_esz.count(kv.s) ? key_esz[kv.s] : 1u;
+            const uint64_t u_elems = static_cast<uint64_t>(n_elems);
+            if (u_elems > (total - off) / eb) {
+                return Status::invalid_argument("Legacy PyTorch storage payload extends past EOF for key '" + kv.s + "'");
+            }
+            const uint64_t byte_len = u_elems * eb;
+            entries.emplace("data/" + kv.s, ZipEntry{base + off, byte_len});
+            off += byte_len;
+        }
+    } else {
+        st = parse_zip_entries(mm.data(), mm.size(), entries, archive.owned_buffers);
+        if (!st) return st;
+
+        int n_pkl = 0;
+        for (const auto& [name, _] : entries) {
+            const std::size_t sl = name.find('/');
+            if (sl != std::string::npos && name.compare(sl, std::string::npos, "/data.pkl") == 0) {
+                dir_prefix = name.substr(0, sl + 1);
+                ++n_pkl;
+            } else if (name == "data.pkl") {
+                dir_prefix.clear();
+                ++n_pkl;
+            }
+        }
+        if (n_pkl != 1) {
+            return Status::invalid_argument("Expected exactly one data.pkl in PyTorch ZIP: " + mm.path());
+        }
+        if (auto it = entries.find(dir_prefix + "byteorder"); it != entries.end()) {
+            const std::string bo(reinterpret_cast<const char*>(it->second.data),
+                                 static_cast<std::size_t>(it->second.bytes));
+            if (bo != "little") {
+                return Status::unimplemented("Big-endian PyTorch checkpoint unsupported: " + mm.path());
+            }
+        }
+
+        const ZipEntry& pkl = entries.at(dir_prefix + "data.pkl");
+        vm_ptr = std::make_unique<SafePickleVM>(pkl.data, pkl.bytes);
+        st = vm_ptr->run(root);
+        if (!st) return st;
+    }
+    const SafePickleVM& vm = *vm_ptr;
 
     std::vector<std::pair<std::string, std::size_t>> found;
     if (vm.at(root).kind == PickleVal::Tensor) {

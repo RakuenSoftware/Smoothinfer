@@ -28,7 +28,7 @@ namespace fs = std::filesystem;
 ModelFormat sniff_file_magic(const fs::path& p) noexcept {
     std::ifstream f(p, std::ios::binary);
     if (!f) return ModelFormat::Unknown;
-    std::array<uint8_t, 8> hdr{};
+    std::array<uint8_t, 16> hdr{};
     f.read(reinterpret_cast<char*>(hdr.data()), static_cast<std::streamsize>(hdr.size()));
     const std::streamsize got = f.gcount();
     if (got >= 4) {
@@ -44,6 +44,13 @@ ModelFormat sniff_file_magic(const fs::path& p) noexcept {
         static constexpr uint8_t kStrataMagic[8] = {'S', 'T', 'R', 'A', 'T', 'A', 0x00, 0x01};
         if (std::memcmp(hdr.data(), kStrataMagic, 8) == 0) return ModelFormat::Strata;
         if (std::memcmp(hdr.data(), "BASALTMF", 8) == 0) return ModelFormat::Basalt;
+    }
+    if (got >= 14) {
+        // Legacy pre-PyTorch-1.6 non-ZIP pickle checkpoint (PROTO 2 + LONG1 10B MAGIC_NUMBER).
+        static constexpr uint8_t kLegacyPtMagic[14] = {
+            0x80, 0x02, 0x8A, 0x0A, 0x6C, 0xFC, 0x9C, 0x46, 0xF9, 0x20, 0x6A, 0xA8, 0x50, 0x19
+        };
+        if (std::memcmp(hdr.data(), kLegacyPtMagic, 14) == 0) return ModelFormat::PyTorch;
     }
     return ModelFormat::Unknown;
 }

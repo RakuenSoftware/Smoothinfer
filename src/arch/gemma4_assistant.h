@@ -126,7 +126,7 @@ private:
     Gemma4AssistantConfig cfg_{};
     Device& body_dev_;
     Device& lm_dev_;
-    Device& cpu_dev_;
+    [[maybe_unused]] Device& cpu_dev_;
     uint32_t last_sliding_layer_ = 0;
     uint32_t last_full_layer_ = 0;
 

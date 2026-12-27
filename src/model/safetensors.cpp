@@ -1319,7 +1319,9 @@ Status materialize_hf_raw_tensors(const std::unordered_map<std::string, RawHfTen
     // ------------------------------------------------------------------
     // 7. AWQ & GPTQ INT4: <prefix>.qweight (I32/U32) + scales + optional qzeros / g_idx
     // ------------------------------------------------------------------
-    static constexpr uint32_t kAwqOrder[8] = {0, 2, 4, 6, 1, 3, 5, 7};
+    // AutoAWQ GEMM packs channel order_map[i] = {0, 2, 4, 6, 1, 3, 5, 7}[i] into nibble i;
+    // therefore channel `sub` lives at nibble kAwqUnpackNibble[sub]:
+    static constexpr uint32_t kAwqUnpackNibble[8] = {0, 4, 1, 5, 2, 6, 3, 7};
     const bool is_awq = (cfg.quant_method == "awq" || cfg.quant_method == "AWQ" ||
                          cfg.quant_method == "awq_marlin" ||
                          ((cfg.quant_method == "auto-round" || cfg.quant_method == "auto_round") &&
@@ -1362,7 +1364,7 @@ Status materialize_hf_raw_tensors(const std::unordered_map<std::string, RawHfTen
         for (uint32_t n = 0; n < N; ++n) {
             const uint32_t word_col = n / pf;
             const uint32_t sub = n % pf;
-            const uint32_t awq_shift = (qbits == 4u) ? (kAwqOrder[sub] * 4u) : (sub * qbits);
+            const uint32_t awq_shift = (qbits == 4u) ? (kAwqUnpackNibble[sub] * 4u) : (sub * qbits);
 
             for (uint32_t k = 0; k < K; ++k) {
                 const uint32_t g = std::min(gidx ? static_cast<uint32_t>(read_unaligned<int32_t>(gidx->data, k))
