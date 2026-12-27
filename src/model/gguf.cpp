@@ -663,6 +663,9 @@ void populate_config_from_meta_map(const std::unordered_map<std::string, MetaVal
     if (auto it = meta.find("tokenizer.ggml.add_bos_token"); it != meta.end()) {
         tok.add_bos = it->second.as_bool(true);
     }
+    if (auto it = meta.find("tokenizer.ggml.add_space_prefix"); it != meta.end()) {
+        tok.add_space_prefix = it->second.as_bool(false) ? 1 : 0;
+    }
     cfg.bos_token_id = tok.bos_id;
     cfg.eos_token_id = tok.eos_id;
     if (auto it = meta.find("tokenizer.ggml.eos_token_id"); it != meta.end()) {
@@ -784,19 +787,20 @@ Status parse_gguf_buffer(const uint8_t* data, std::size_t size, const std::strin
     uint64_t alignment = 32;
     if (auto it = meta.find("general.alignment"); it != meta.end()) {
         const uint64_t a = it->second.as_u64(32);
-        if (a > 0 && (a & (a - 1)) == 0) alignment = a;
+        if (a > 0 && a <= (1ULL << 20) && (a & (a - 1)) == 0) alignment = a;
     }
 
-    const std::size_t data_base = ((cur.pos() + alignment - 1) / alignment) * alignment;
-    if (data_base > size) {
+    const uint64_t data_base_u64 = ((static_cast<uint64_t>(cur.pos()) + alignment - 1u) / alignment) * alignment;
+    if (data_base_u64 > size) {
         return Status::invalid_argument("GGUF tensor data section exceeds file size");
     }
+    const std::size_t data_base = static_cast<std::size_t>(data_base_u64);
 
     for (auto& ti : raw_tensors) {
-        const std::size_t abs_off = data_base + static_cast<std::size_t>(ti.offset);
-        if (abs_off + ti.nbytes > size) {
+        if (ti.offset > size - data_base || ti.nbytes > size - data_base - ti.offset) {
             return Status::invalid_argument("GGUF tensor '" + ti.name + "' extends past EOF");
         }
+        const std::size_t abs_off = data_base + static_cast<std::size_t>(ti.offset);
         WeightTensor wt;
         wt.name = ti.name;
         wt.shape = std::move(ti.shape);

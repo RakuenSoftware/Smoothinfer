@@ -314,6 +314,7 @@ struct TokenizerSpec {
     bool add_bos = true;
     bool byte_level_bpe = false;
     bool spm_space_bpe = false;
+    int8_t add_space_prefix = -1;    // -1=auto (true for unigram, false for BPE), 0=never, 1=prepend '▁'
 };
 
 struct ModelArchive {

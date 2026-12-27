@@ -583,6 +583,62 @@ void normalize_archive_tensors(ModelArchive& archive) {
                 static_cast<float>(static_cast<double>(tot_bytes) / static_cast<double>(tot_params));
         }
     }
+
+    // 5. Split any fused 3D blk.{l}.ffn_gate_up_exps.weight [E, 2*FF, H] across all formats (matching GGUF).
+    for (uint32_t l = 0; l < archive.config.num_layers; ++l) {
+        const std::string bp = "blk." + std::to_string(l) + ".";
+        const WeightTensor* gu = archive.find_tensor(bp + "ffn_gate_up_exps.weight");
+        if (gu && gu->data && gu->shape.size() == 3 && gu->shape[0] > 0 && gu->shape[1] > 0 &&
+            (gu->shape[1] % 2) == 0 && gu->shape[2] > 0 &&
+            !archive.find_tensor(bp + "ffn_gate_exps.weight") && !archive.find_tensor(bp + "ffn_up_exps.weight")) {
+            const std::size_t E = static_cast<std::size_t>(gu->shape[0]);
+            const std::size_t ff = static_cast<std::size_t>(gu->shape[1] / 2);
+            const std::size_t H = static_cast<std::size_t>(gu->shape[2]);
+            const std::size_t total_rows = E * 2u * ff;
+            if (total_rows > 0 && (gu->nbytes % total_rows) == 0) {
+                const std::size_t half_eb = ff * (gu->nbytes / total_rows);
+                auto g_sp = std::make_shared<std::vector<uint8_t>>(E * half_eb);
+                auto u_sp = std::make_shared<std::vector<uint8_t>>(E * half_eb);
+                const auto* src_p = static_cast<const uint8_t*>(gu->data);
+                for (std::size_t e = 0; e < E; ++e) {
+                    std::memcpy(g_sp->data() + e * half_eb, src_p + e * 2u * half_eb, half_eb);
+                    std::memcpy(u_sp->data() + e * half_eb, src_p + (e * 2u + 1u) * half_eb, half_eb);
+                }
+                archive.owned_buffers.push_back(g_sp);
+                archive.owned_buffers.push_back(u_sp);
+                const std::vector<int64_t> esh{static_cast<int64_t>(E), static_cast<int64_t>(ff), static_cast<int64_t>(H)};
+                WeightTensor gw{bp + "ffn_gate_exps.weight", gu->dtype, esh, g_sp->data(), g_sp->size(), gu->tensor_scale};
+                WeightTensor uw{bp + "ffn_up_exps.weight",   gu->dtype, esh, u_sp->data(), u_sp->size(), gu->tensor_scale};
+                archive.tensors[gw.name] = std::move(gw);
+                archive.tensors[uw.name] = std::move(uw);
+                archive.tensors.erase(bp + "ffn_gate_up_exps.weight");
+            }
+        }
+    }
+
+    // 6. Populate exact planner byte budgets (total_layer_bytes & lm_head_bytes) for all 7 model formats.
+    if (archive.config.total_layer_bytes == 0u) {
+        uint64_t layer_b = 0u;
+        for (const auto& [tn, wt] : archive.tensors) {
+            if (tn.find("vision_tower") != std::string::npos || tn.find("embed_vision") != std::string::npos ||
+                tn == "per_layer_token_embd.weight" || tn == "model.embed_tokens_per_layer.weight") {
+                continue;
+            }
+            if (tn.rfind("blk.", 0) == 0 || tn.rfind("model.layers.", 0) == 0 ||
+                tn.rfind("model.language_model.layers.", 0) == 0) {
+                layer_b += wt.nbytes;
+            }
+        }
+        archive.config.total_layer_bytes = layer_b;
+    }
+    if (archive.config.lm_head_bytes == 0u) {
+        const WeightTensor* lm = archive.find_tensor("output.weight");
+        if (!lm) lm = archive.find_tensor("lm_head.weight");
+        if (!lm) lm = archive.find_tensor("token_embd.weight");
+        if (!lm) lm = archive.find_tensor("model.embed_tokens.weight");
+        if (!lm) lm = archive.find_tensor("model.language_model.embed_tokens.weight");
+        if (lm) archive.config.lm_head_bytes = lm->nbytes;
+    }
 }
 
 StatusOr<std::unique_ptr<ModelArchive>> load_model_archive(const std::string& path) {

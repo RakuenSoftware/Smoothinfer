@@ -60,7 +60,7 @@ Status parse_safetensors_file_raw(const MmapFile& mm,
     }
     uint64_t header_len = 0;
     std::memcpy(&header_len, mm.data(), sizeof(uint64_t));
-    if (8 + header_len > mm.size()) {
+    if (header_len > mm.size() - 8u) {
         return Status::invalid_argument("Safetensors header_len exceeds file size: " + mm.path());
     }
 
@@ -91,17 +91,24 @@ Status parse_safetensors_file_raw(const MmapFile& mm,
             return Status::unimplemented("Unsupported safetensors dtype: " + raw_dt);
         }
 
-        const uint64_t begin = static_cast<uint64_t>(offsets_v->as_array()[0].as_int());
-        const uint64_t end = static_cast<uint64_t>(offsets_v->as_array()[1].as_int());
-        if (end < begin || data_base + end > mm.size()) {
+        const int64_t begin_i = offsets_v->as_array()[0].as_int();
+        const int64_t end_i = offsets_v->as_array()[1].as_int();
+        if (begin_i < 0 || end_i < begin_i ||
+            static_cast<uint64_t>(end_i) > mm.size() - data_base) {
             return Status::invalid_argument("Safetensors data_offsets out of bounds for " + name);
         }
+        const uint64_t begin = static_cast<uint64_t>(begin_i);
+        const uint64_t end = static_cast<uint64_t>(end_i);
 
         RawStTensor rt;
         rt.name = name;
         rt.raw_dtype = raw_dt;
         for (const auto& dv : shape_v->as_array()) {
-            rt.shape.push_back(dv.as_int());
+            const int64_t d = dv.as_int();
+            if (d < 0) {
+                return Status::invalid_argument("Negative safetensors shape dimension for " + name);
+            }
+            rt.shape.push_back(d);
         }
         rt.data = mm.data() + data_base + begin;
         rt.nbytes = static_cast<std::size_t>(end - begin);
@@ -2669,6 +2676,34 @@ void parse_hf_tokenizer_json(const JsonValue& root, TokenizerSpec& tok) {
         }
         return false;
     };
+    auto detect_spm_prepend = [](const auto& self, const JsonValue* node) -> int8_t {
+        if (!node || !node->is_object()) return -1;
+        if (const auto* t = node->find("type"); t && t->is_string()) {
+            const std::string& ts = t->as_string();
+            if (ts == "Prepend") {
+                if (const auto* ps = node->find("prepend"); ps && ps->is_string() && ps->as_string() == "\xe2\x96\x81") {
+                    return 1;
+                }
+            } else if (ts == "Metaspace") {
+                if (const auto* ps = node->find("prepend_scheme"); ps && ps->is_string()) {
+                    return (ps->as_string() == "never") ? 0 : 1;
+                }
+                if (const auto* aps = node->find("add_prefix_space"); aps && aps->is_bool()) {
+                    return aps->as_bool() ? 1 : 0;
+                }
+                return 1;
+            }
+        }
+        for (const char* key : {"pretokenizers", "normalizers"}) {
+            if (const auto* arr = node->find(key); arr && arr->is_array()) {
+                for (const auto& sub : arr->as_array()) {
+                    const int8_t r = self(self, &sub);
+                    if (r >= 0) return r;
+                }
+            }
+        }
+        return -1;
+    };
     if (has_byte_level(has_byte_level, root.find("decoder")) ||
         has_byte_level(has_byte_level, root.find("pre_tokenizer"))) {
         tok.byte_level_bpe = true;
@@ -2676,6 +2711,9 @@ void parse_hf_tokenizer_json(const JsonValue& root, TokenizerSpec& tok) {
                has_spm_space(has_spm_space, root.find("decoder")) ||
                has_spm_space(has_spm_space, root.find("pre_tokenizer"))) {
         tok.spm_space_bpe = true;
+        int8_t prep = detect_spm_prepend(detect_spm_prepend, root.find("pre_tokenizer"));
+        if (prep < 0) prep = detect_spm_prepend(detect_spm_prepend, root.find("normalizer"));
+        if (prep >= 0) tok.add_space_prefix = prep;
     }
     if (const auto* merges = model->find("merges"); merges && merges->is_array()) {
         tok.merges.reserve(merges->as_array().size());
