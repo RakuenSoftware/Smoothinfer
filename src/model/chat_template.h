@@ -13,6 +13,7 @@ struct ChatMessage {
 struct ChatRenderResult {
     std::string prompt;
     std::vector<std::string> stop_sequences;
+    bool starts_in_thinking = false;
 };
 
 // Lightweight Jinja2 chat template evaluator supporting GGUF `tokenizer.chat_template`,

@@ -391,7 +391,19 @@ std::vector<int32_t> Tokenizer::encode_unigram(std::string_view text) const {
 
 std::vector<int32_t> Tokenizer::encode(std::string_view text, bool add_bos) const {
     std::vector<int32_t> out;
-    if (add_bos && bos_id_ >= 0) {
+    bool text_starts_with_bos = false;
+    if (add_bos && bos_id_ >= 0 && static_cast<std::size_t>(bos_id_) < vocab_.size()) {
+        const std::string& bos_str = vocab_[static_cast<std::size_t>(bos_id_)];
+        if (!bos_str.empty() && text.starts_with(bos_str)) {
+            for (const auto& [tok, id] : special_tokens_) {
+                if (id == bos_id_ && tok == bos_str) {
+                    text_starts_with_bos = true;
+                    break;
+                }
+            }
+        }
+    }
+    if (add_bos && bos_id_ >= 0 && !text_starts_with_bos) {
         out.push_back(bos_id_);
     }
     if (text.empty()) return out;

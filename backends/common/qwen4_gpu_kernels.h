@@ -5409,7 +5409,8 @@ k_moe_topk_sigmoid_w32(const float* __restrict__ Logits,
                        int32_t* __restrict__ TopIds,
                        float* __restrict__ TopWeights,
                        uint32_t M, uint32_t E, uint32_t top_k,
-                       uint32_t norm_topk, uint32_t bias_on_logits, float weights_scale) {
+                       uint32_t norm_topk, uint32_t bias_on_logits, float weights_scale,
+                       uint32_t ep_start = 0u, uint32_t ep_count = 0u) {
     const uint32_t m = blockIdx.x;
     if (m >= M) return;
     const uint32_t lane = threadIdx.x & 31u;
@@ -5471,7 +5472,12 @@ k_moe_topk_sigmoid_w32(const float* __restrict__ Logits,
     }
     if (lane < top_k) {
         const float scale = norm_topk ? (weights_scale / fmaxf(w_sum, 6.103515625e-5f)) : weights_scale;
-        TopIds[base + lane] = my_id;
+        int32_t out_id = my_id;
+        if (ep_count > 0u) {
+            const uint32_t rel = static_cast<uint32_t>(my_id) - ep_start;
+            out_id = (rel < ep_count) ? static_cast<int32_t>(rel) : -1;
+        }
+        TopIds[base + lane] = out_id;
         TopWeights[base + lane] = my_w * scale;
     }
 }
@@ -5483,7 +5489,8 @@ k_moe_topk_softmax_m1_warp(const float* __restrict__ Logits,
                            int32_t* __restrict__ TopIds,
                            float* __restrict__ TopWeights,
                            uint32_t E, uint32_t top_k, uint32_t norm_topk,
-                           const float* __restrict__ PostScale = nullptr) {
+                           const float* __restrict__ PostScale = nullptr,
+                           uint32_t ep_start = 0u, uint32_t ep_count = 0u) {
     const uint32_t lane = threadIdx.x;
     float v[8];
     float lmax = -3.402823466e+38f;
@@ -5549,8 +5556,13 @@ k_moe_topk_softmax_m1_warp(const float* __restrict__ Logits,
     if (lane == 0u) {
         const float inv_w = (norm_topk && w_sum > 0.0f) ? (1.0f / w_sum) : 1.0f;
         for (uint32_t k = 0u; k < top_k; ++k) {
-            const float ps = PostScale ? PostScale[TopIds[k]] : 1.0f;
+            const int32_t gid = TopIds[k];
+            const float ps = PostScale ? PostScale[gid] : 1.0f;
             TopWeights[k] *= (inv_w * ps);
+            if (ep_count > 0u) {
+                const uint32_t rel = static_cast<uint32_t>(gid) - ep_start;
+                TopIds[k] = (rel < ep_count) ? static_cast<int32_t>(rel) : -1;
+            }
         }
     }
 }
@@ -5565,7 +5577,8 @@ k_moe_topk_sigmoid(const float* __restrict__ Logits,
                    int32_t* __restrict__ TopIds,
                    float* __restrict__ TopWeights,
                    uint32_t M, uint32_t E, uint32_t top_k,
-                   uint32_t norm_topk, uint32_t bias_on_logits, float weights_scale) {
+                   uint32_t norm_topk, uint32_t bias_on_logits, float weights_scale,
+                   uint32_t ep_start = 0u, uint32_t ep_count = 0u) {
     const uint32_t m = blockIdx.x;
     if (m >= M) return;
     const uint32_t tid  = threadIdx.x;
@@ -5640,6 +5653,11 @@ k_moe_topk_sigmoid(const float* __restrict__ Logits,
         const float mult = weights_scale / denom;
         for (uint32_t k = 0u; k < top_k; ++k) {
             TopWeights[base + k] *= mult;
+            if (ep_count > 0u) {
+                const int32_t gid = TopIds[base + k];
+                const uint32_t rel = static_cast<uint32_t>(gid) - ep_start;
+                TopIds[base + k] = (rel < ep_count) ? static_cast<int32_t>(rel) : -1;
+            }
         }
     }
 }

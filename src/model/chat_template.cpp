@@ -23,6 +23,36 @@ ChatRenderResult render_preset(const std::string& arch,
     ChatRenderResult res;
     std::ostringstream ss;
 
+    if (arch == "gemma4") {
+        // Native Gemma 4 turn + thinking template (<|turn>...<turn|>, <|think|> in system turn).
+        std::string sys_text;
+        for (const auto& m : messages) {
+            if (m.role == "system" || m.role == "developer") {
+                if (!sys_text.empty()) sys_text += "\n\n";
+                sys_text += m.content;
+            }
+        }
+        const bool include_think = add_generation_prompt || !bos_token.empty();
+        if (include_think || !sys_text.empty()) {
+            ss << "<|turn>system\n";
+            if (include_think) ss << "<|think|>\n";
+            if (!sys_text.empty()) ss << sys_text;
+            ss << "<turn|>\n";
+        }
+        for (const auto& m : messages) {
+            if (m.role == "system" || m.role == "developer") continue;
+            const std::string role = (m.role == "assistant") ? "model"
+                                   : (m.role == "tool") ? "user" : m.role;
+            ss << "<|turn>" << role << "\n" << m.content << "<turn|>\n";
+        }
+        if (add_generation_prompt) {
+            ss << "<|turn>model\n";
+        }
+        res.prompt = ss.str();
+        res.stop_sequences = {"<turn|>", "<eos>"};
+        return res;
+    }
+
     if (arch.rfind("gemma", 0) == 0) {
         std::string pending_sys;
         for (const auto& m : messages) {
@@ -106,15 +136,64 @@ ChatRenderResult render_preset(const std::string& arch,
     }
 
     if (arch == "museglimmer") {
-        ss << "<|begin_of_text|>";
+        // Native Muse Glimmer 1.5 recipient-routed template (self -> <|eom|>, user -> <|eot|>).
+        if (!bos_token.empty()) ss << bos_token;
+        else if (add_generation_prompt) ss << "<|begin_of_text|>";
+
+        std::string user_sys;
         for (const auto& m : messages) {
-            ss << "<|start|>" << m.role << "<|message|>" << m.content << "<|eot|>";
+            if (m.role == "system" || m.role == "developer") {
+                if (!user_sys.empty()) user_sys += "\n\n";
+                user_sys += m.content;
+            }
+        }
+        const bool emit_default_sys = add_generation_prompt || !bos_token.empty();
+        if (emit_default_sys) {
+            std::string lower_sys = user_sys;
+            std::transform(lower_sys.begin(), lower_sys.end(), lower_sys.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            ss << "<|start|>system<|message|>"
+               << "You are an open source large language model trained by Meta Superintelligence Labs\n\n"
+               << "Knowledge cutoff: 2026-02-28.";
+            if (!user_sys.empty()) ss << "\n\n" << user_sys;
+            if (lower_sys.find("reasoning strength:") == std::string::npos) {
+                ss << "\n\nReasoning strength: 32.";
+            }
+            ss << "\n\nUse the appropriate recipient for each message:\n\n"
+               << "- \"self\": private reasoning and tool planning.\n"
+               << "- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n"
+               << "- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n"
+               << "# Valid recipients: \"self\", \"commentary\", \"user\".<|eot|>";
+        } else if (!user_sys.empty()) {
+            ss << "<|start|>system<|message|>" << user_sys << "<|eot|>";
+        }
+        for (const auto& m : messages) {
+            if (m.role == "system" || m.role == "developer") continue;
+            if (m.role == "assistant") {
+                ss << "<|start|>assistant to=user<|message|>" << m.content << "<|eot|>";
+            } else {
+                ss << "<|start|>" << m.role << "<|message|>" << m.content << "<|eot|>";
+            }
         }
         if (add_generation_prompt) {
             ss << "<|start|>assistant";
         }
         res.prompt = ss.str();
         res.stop_sequences = {"<|eot|>", "<|end_of_text|>"};
+        return res;
+    }
+
+    if (arch == "qwen4exp") {
+        for (const auto& m : messages) {
+            const std::string role = (m.role == "developer") ? "system" : m.role;
+            ss << "<|im_start|>" << role << "\n" << m.content << "<|im_end|>\n";
+        }
+        if (add_generation_prompt) {
+            ss << "<|im_start|>assistant\n<think>";
+            res.starts_in_thinking = true;
+        }
+        res.prompt = ss.str();
+        res.stop_sequences = {"<|im_end|>"};
         return res;
     }
 
@@ -211,6 +290,7 @@ std::vector<std::string> infer_stops_from_template(const std::string& tmpl) {
     check("<|eot_id|>");
     check("<|eot|>");
     check("<|end_of_text|>");
+    check("<turn|>");
     check("<end_of_turn>");
     check("<|end|>");
     check("<|endoftext|>");
@@ -831,6 +911,15 @@ ChatRenderResult ChatTemplateRenderer::render(const std::string& template_str,
             fallback.stop_sequences = std::move(res.stop_sequences);
         }
         return fallback;
+    }
+    // Detect templates that prefill an open <think> tag at the end of the generation prompt.
+    if (add_generation_prompt) {
+        const auto last_open  = res.prompt.rfind("<think>");
+        const auto last_close = res.prompt.rfind("</think>");
+        if (last_open != std::string::npos &&
+            (last_close == std::string::npos || last_close < last_open)) {
+            res.starts_in_thinking = true;
+        }
     }
     return res;
 }

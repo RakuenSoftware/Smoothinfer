@@ -564,7 +564,7 @@ public:
         if (has_subgroup_size_32_) {
             has_moe_nvfp4_ =
                 create_pipeline(spirv::moe_topk_softmax_spv, spirv::moe_topk_softmax_spv_words,
-                                4, 20, pipe_moe_topk_softmax_, 32u).is_ok() &&
+                                4, 28, pipe_moe_topk_softmax_, 32u).is_ok() &&
                 create_pipeline(spirv::moe_gate_up_act_nvfp4_spv, spirv::moe_gate_up_act_nvfp4_spv_words,
                                 5, 20, pipe_moe_gate_up_act_nvfp4_, 32u).is_ok() &&
                 create_pipeline(spirv::moe_down_reduce_nvfp4_spv, spirv::moe_down_reduce_nvfp4_spv_words,
@@ -1609,6 +1609,9 @@ public:
         if (p.preselected_topk && router_bias == nullptr) {
             return Status::invalid_argument("vulkan op_moe_fused_ffn preselected_topk requires top_weights in router_bias");
         }
+        if (p.preselected_topk && p.ep_count > 0u) {
+            return Status::unimplemented("vulkan op_moe_fused_ffn preselected_topk with ep_count requires pre-remapped IDs");
+        }
 
         const Buffer* top_ids_buf = &router_logits;
         const Buffer* top_w_buf   = router_bias;
@@ -1625,9 +1628,10 @@ public:
                 if (!b) return b.status();
                 moe_top_w_ = std::move(*b);
             }
-            struct TopKPush { uint32_t M, E, top_k, norm_topk, post_scale; } tpc{
+            struct TopKPush { uint32_t M, E, top_k, norm_topk, post_scale, ep_start, ep_count; } tpc{
                 p.M, p.num_experts, p.top_k, p.norm_topk_prob ? 1u : 0u,
-                (p.post_topk_expert_scale && router_bias != nullptr) ? 1u : 0u
+                (p.post_topk_expert_scale && router_bias != nullptr) ? 1u : 0u,
+                p.ep_start, p.ep_count
             };
             const Buffer* ps_buf = (p.post_topk_expert_scale && router_bias != nullptr) ? router_bias : &router_logits;
             Status st = dispatch_compute(pipe_moe_topk_softmax_,

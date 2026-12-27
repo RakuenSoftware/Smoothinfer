@@ -437,7 +437,28 @@ int test_chat_templates() {
     auto r3 = si::ChatTemplateRenderer::render("", "mistral", msgs, true, "<s>");
     SI_CHECK(r3.prompt == "<s>[INST] You are concise.\n\n  Hi there!   [/INST]");
 
-    std::cout << "  [ChatTemplateRenderer] Llama-3 Jinja, Gemma3, and Mistral templates verified\n";
+    // Gemma 4 preset fallback (<|turn>system\n<|think|>\n...<turn|>\n, stop <turn|>)
+    auto r4 = si::ChatTemplateRenderer::render("", "gemma4", msgs, true, "<bos>");
+    SI_CHECK(r4.prompt.find("<|turn>system\n<|think|>\nYou are concise.<turn|>\n") != std::string::npos);
+    SI_CHECK(r4.prompt.find("<|turn>user\n  Hi there!  <turn|>\n") != std::string::npos);
+    SI_CHECK(r4.prompt.ends_with("<|turn>model\n"));
+    SI_CHECK(!r4.stop_sequences.empty() && r4.stop_sequences[0] == "<turn|>");
+    SI_CHECK(!r4.starts_in_thinking);
+
+    // Muse Glimmer 1.5 preset fallback (recipient instructions + Reasoning strength + <|eot|> stop, not <|eom|>)
+    auto r5 = si::ChatTemplateRenderer::render("", "museglimmer", msgs, true, "<|begin_of_text|>");
+    SI_CHECK(r5.prompt.find("# Valid recipients: \"self\", \"commentary\", \"user\".") != std::string::npos);
+    SI_CHECK(r5.prompt.find("Reasoning strength: 32.") != std::string::npos);
+    SI_CHECK(r5.prompt.ends_with("<|start|>assistant"));
+    SI_CHECK(!r5.stop_sequences.empty() && r5.stop_sequences[0] == "<|eot|>");
+
+    // Qwen4 preset fallback (prefilled <think> with starts_in_thinking = true)
+    auto r6 = si::ChatTemplateRenderer::render("", "qwen4exp", msgs, true);
+    SI_CHECK(r6.prompt.ends_with("<|im_start|>assistant\n<think>"));
+    SI_CHECK(r6.starts_in_thinking);
+    SI_CHECK(!r6.stop_sequences.empty() && r6.stop_sequences[0] == "<|im_end|>");
+
+    std::cout << "  [ChatTemplateRenderer] Llama-3 Jinja, Gemma3/4, Muse, Qwen4, and Mistral templates verified\n";
     return 0;
 }
 
@@ -542,8 +563,11 @@ std::unique_ptr<si::TransformerModel> build_deterministic_chain_model(
 }
 
 int test_api_tools_thinking_json(const si::DeviceRegistry& reg, si::Device* cpu) {
-    const fs::path dir_tool = fs::temp_directory_path() / "si_test_api_tool_chain";
-    const fs::path dir_json = fs::temp_directory_path() / "si_test_api_json_chain";
+    const fs::path dir_tool   = fs::temp_directory_path() / "si_test_api_tool_chain";
+    const fs::path dir_json   = fs::temp_directory_path() / "si_test_api_json_chain";
+    const fs::path dir_gemma4 = fs::temp_directory_path() / "si_test_api_gemma4_chain";
+    const fs::path dir_muse   = fs::temp_directory_path() / "si_test_api_muse_chain";
+    const fs::path dir_qwen4  = fs::temp_directory_path() / "si_test_api_qwen4_chain";
 
     // Intentionally split <think>, </think>, <tool_call>, </tool_call> across token boundaries!
     auto tool_model = build_deterministic_chain_model(cpu, dir_tool, {
@@ -565,9 +589,43 @@ int test_api_tools_thinking_json(const si::DeviceRegistry& reg, si::Device* cpu)
     });
     SI_CHECK(json_model != nullptr);
 
+    // Gemma 4 <|channel>thought\n...<channel|> split across arbitrary token boundaries
+    auto gemma4_model = build_deterministic_chain_model(cpu, dir_gemma4, {
+        "<|chan",
+        "nel>thought",
+        "\n17*23=391",
+        "<chan",
+        "nel|>The answer is 391.",
+    });
+    SI_CHECK(gemma4_model != nullptr);
+
+    // Muse Glimmer to=self<|message|>...<|eom|><|start|>assistant to=user<|message|>... split across boundaries
+    auto muse_model = build_deterministic_chain_model(cpu, dir_muse, {
+        " to=se",
+        "lf<|message|>17*23",
+        "=391<|eo",
+        "m|><|start|>assis",
+        "tant to=user<|message|>391",
+    });
+    SI_CHECK(muse_model != nullptr);
+
+    // Prefilled-<think> template (Qwen4 style): output starts inside thinking until </think>
+    const std::string prefill_think_tmpl =
+        "{%- for message in messages -%}<|im_start|>{{ message['role'] }}\n{{ message['content'] }}<|im_end|>\n{%- endfor -%}"
+        "{%- if add_generation_prompt -%}<|im_start|>assistant\n<think>{%- endif -%}";
+    auto qwen4_model = build_deterministic_chain_model(cpu, dir_qwen4, {
+        "step 1: 340+51",
+        "</th",
+        "ink>391",
+    }, prefill_think_tmpl);
+    SI_CHECK(qwen4_model != nullptr);
+
     si::FleetScheduler sched;
     SI_CHECK(static_cast<bool>(sched.add_model("tool-model", "chat", std::move(tool_model))));
     SI_CHECK(static_cast<bool>(sched.add_model("json-model", "chat", std::move(json_model))));
+    SI_CHECK(static_cast<bool>(sched.add_model("gemma4-model", "chat", std::move(gemma4_model))));
+    SI_CHECK(static_cast<bool>(sched.add_model("muse-model", "chat", std::move(muse_model))));
+    SI_CHECK(static_cast<bool>(sched.add_model("qwen4-model", "chat", std::move(qwen4_model))));
     si::ApiRouter router(reg, sched);
 
     // 1. OpenAI batch JSON with tools + thinking
@@ -681,9 +739,63 @@ int test_api_tools_thinking_json(const si::DeviceRegistry& reg, si::Device* cpu)
         SI_CHECK(parsed_inner->find("val")->as_int() == 42);
     }
 
+    // 6. Gemma 4 <|channel>thought, Muse to=self/to=user, and Qwen4 prefilled <think> (batch + SSE)
+    auto check_thinking_model = [&](const std::string& mid, const std::string& exp_think, const std::string& exp_text) -> bool {
+        // Batch OpenAI
+        {
+            si::HttpRequest req;
+            req.method = "POST";
+            req.path = "/v1/chat/completions";
+            req.body = R"({"model":")" + mid + R"(","max_tokens":16,"messages":[{"role":"user","content":"17*23?"}]})";
+            CapturedResponse res;
+            router.handle(req, res);
+            if (res.status != 200) return false;
+            auto j = si::parse_json(res.body);
+            if (!j) return false;
+            const auto* msg = j->find("choices")->as_array()[0].find("message");
+            if (!msg->find("reasoning_content") || msg->find("reasoning_content")->as_string() != exp_think) return false;
+            if (!msg->find("content") || msg->find("content")->as_string() != exp_text) return false;
+        }
+        // SSE OpenAI
+        {
+            si::HttpRequest req;
+            req.method = "POST";
+            req.path = "/v1/chat/completions";
+            req.body = R"({"model":")" + mid + R"(","max_tokens":16,"stream":true,"messages":[{"role":"user","content":"17*23?"}]})";
+            CapturedResponse res;
+            router.handle(req, res);
+            if (res.status != 200 || !res.is_sse) return false;
+            if (res.body.find("\"reasoning_content\"") == std::string::npos) return false;
+            if (res.body.find("\"content\":\"" + exp_text + "\"") == std::string::npos) return false;
+        }
+        // Batch Anthropic
+        {
+            si::HttpRequest req;
+            req.method = "POST";
+            req.path = "/v1/messages";
+            req.body = R"({"model":")" + mid + R"(","max_tokens":16,"messages":[{"role":"user","content":"17*23?"}]})";
+            CapturedResponse res;
+            router.handle(req, res);
+            if (res.status != 200) return false;
+            auto j = si::parse_json(res.body);
+            if (!j) return false;
+            const auto& blocks = j->find("content")->as_array();
+            if (blocks.size() != 2) return false;
+            if (blocks[0].find("type")->as_string() != "thinking" || blocks[0].find("thinking")->as_string() != exp_think) return false;
+            if (blocks[1].find("type")->as_string() != "text" || blocks[1].find("text")->as_string() != exp_text) return false;
+        }
+        return true;
+    };
+    SI_CHECK(check_thinking_model("gemma4-model", "17*23=391", "The answer is 391."));
+    SI_CHECK(check_thinking_model("muse-model", "17*23=391", "391"));
+    SI_CHECK(check_thinking_model("qwen4-model", "step 1: 340+51", "391"));
+
     sched.shutdown();
     fs::remove_all(dir_tool);
     fs::remove_all(dir_json);
+    fs::remove_all(dir_gemma4);
+    fs::remove_all(dir_muse);
+    fs::remove_all(dir_qwen4);
     std::cout << "  [API] OpenAI & Anthropic tool calling, thinking SSE, and JSON mode verified\n";
     return 0;
 }

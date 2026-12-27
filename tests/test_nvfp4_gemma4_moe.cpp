@@ -289,7 +289,70 @@ static bool test_gpu_nvfp4_moe(si::Device* dev) {
             }
         }
     }
-    std::cout << "  [OK] " << dev->info().id << " native NVFP4 op_moe_fused_ffn parity (M=1/2/12/40/72, SiLU & GeLU + post_scale)\n";
+    // Regression: Expert-Parallel (ep_start / ep_count) shard split must sum to full single-shard reference
+    // on EVERY backend (CPU, HIP, CUDA, Vulkan) for both decode (M=1) and grouped prefill (M=12).
+    {
+        const uint32_t e0 = E / 2u;
+        const uint32_t e1 = E - e0;
+        auto b_ge0 = *dev->allocate(e0 * g_eb), b_ge1 = *dev->allocate(e1 * g_eb);
+        auto b_ue0 = *dev->allocate(e0 * g_eb), b_ue1 = *dev->allocate(e1 * g_eb);
+        auto b_de0 = *dev->allocate(e0 * d_eb), b_de1 = *dev->allocate(e1 * d_eb);
+        if (!dev->copy_to_device(*b_ge0, 0, g_exps.data(), e0 * g_eb)) return false;
+        if (!dev->copy_to_device(*b_ge1, 0, g_exps.data() + e0 * g_eb, e1 * g_eb)) return false;
+        if (!dev->copy_to_device(*b_ue0, 0, u_exps.data(), e0 * g_eb)) return false;
+        if (!dev->copy_to_device(*b_ue1, 0, u_exps.data() + e0 * g_eb, e1 * g_eb)) return false;
+        if (!dev->copy_to_device(*b_de0, 0, d_exps.data(), e0 * d_eb)) return false;
+        if (!dev->copy_to_device(*b_de1, 0, d_exps.data() + e0 * d_eb, e1 * d_eb)) return false;
+
+        std::vector<float> pes_h(E);
+        for (uint32_t e = 0; e < E; ++e) pes_h[e] = 0.7f + 0.08f * static_cast<float>(e);
+        auto b_pes = *dev->allocate(pes_h.size() * sizeof(float));
+        if (!dev->copy_to_device(*b_pes, 0, pes_h.data(), pes_h.size() * sizeof(float))) return false;
+
+        for (uint32_t M : {1u, 12u}) {
+            std::vector<float> x_h(M * H), rl_h(M * E);
+            for (float& v : x_h) v = dist(rng);
+            for (float& v : rl_h) v = dist(rng) * 3.0f;
+            auto b_x = *dev->allocate(x_h.size() * sizeof(float));
+            auto b_r = *dev->allocate(rl_h.size() * sizeof(float));
+            auto b_full = *dev->allocate(M * H * sizeof(float));
+            auto b_o0 = *dev->allocate(M * H * sizeof(float));
+            auto b_o1 = *dev->allocate(M * H * sizeof(float));
+            if (!dev->copy_to_device(*b_x, 0, x_h.data(), x_h.size() * sizeof(float))) return false;
+            if (!dev->copy_to_device(*b_r, 0, rl_h.data(), rl_h.size() * sizeof(float))) return false;
+
+            const si::MoeFusedParams mp_full{
+                .M = M, .H = H, .FF = FF, .num_experts = E, .top_k = top_k,
+                .norm_topk_prob = true, .gelu = true,
+                .gate_dtype = si::DType::NVFP4, .up_dtype = si::DType::NVFP4, .down_dtype = si::DType::NVFP4,
+                .post_topk_expert_scale = true,
+            };
+            si::MoeFusedParams mp0 = mp_full; mp0.ep_start = 0u; mp0.ep_count = e0;
+            si::MoeFusedParams mp1 = mp_full; mp1.ep_start = e0; mp1.ep_count = e1;
+
+            if (!dev->op_moe_fused_ffn(dev->default_stream(), *b_x, *b_r, *b_ge, *b_ue, *b_de, *b_full, mp_full,
+                                       nullptr, nullptr, nullptr, nullptr, b_pes.get())) return false;
+            if (!dev->op_moe_fused_ffn(dev->default_stream(), *b_x, *b_r, *b_ge0, *b_ue0, *b_de0, *b_o0, mp0,
+                                       nullptr, nullptr, nullptr, nullptr, b_pes.get())) return false;
+            if (!dev->op_moe_fused_ffn(dev->default_stream(), *b_x, *b_r, *b_ge1, *b_ue1, *b_de1, *b_o1, mp1,
+                                       nullptr, nullptr, nullptr, nullptr, b_pes.get())) return false;
+            if (!dev->synchronize()) return false;
+
+            std::vector<float> full(M * H), o0(M * H), o1(M * H), sum(M * H);
+            if (!dev->copy_from_device(full.data(), *b_full, 0, full.size() * sizeof(float))) return false;
+            if (!dev->copy_from_device(o0.data(), *b_o0, 0, o0.size() * sizeof(float))) return false;
+            if (!dev->copy_from_device(o1.data(), *b_o1, 0, o1.size() * sizeof(float))) return false;
+            for (std::size_t i = 0; i < sum.size(); ++i) sum[i] = o0[i] + o1[i];
+            const float md = max_abs_diff(full, sum);
+            const float rl = rel_l2(full, sum);
+            if (md > 1e-3f || rl > 1e-3f) {
+                std::cerr << "[FAIL] " << dev->info().id << " NVFP4 EP split M=" << M
+                          << " max_diff=" << md << " rel=" << rl << "\n";
+                return false;
+            }
+        }
+    }
+    std::cout << "  [OK] " << dev->info().id << " native NVFP4 op_moe_fused_ffn parity (M=1/2/12/40/72 + EP split, SiLU & GeLU + post_scale)\n";
     return true;
 }
 

@@ -4316,18 +4316,21 @@ public:
                     static_cast<const float*>(router_logits.native_handle()),
                     router_bias ? static_cast<const float*>(router_bias->native_handle()) : nullptr,
                     tids_mut, tw_mut, p.M, p.num_experts, p.top_k,
-                    p.norm_topk_prob ? 1u : 0u, p.router_bias_on_logits ? 1u : 0u, p.weights_scale);
+                    p.norm_topk_prob ? 1u : 0u, p.router_bias_on_logits ? 1u : 0u, p.weights_scale,
+                    p.ep_start, p.ep_count);
             } else {
                 const float* ps_ptr = (p.post_topk_expert_scale && router_bias)
                                           ? static_cast<const float*>(router_bias->native_handle()) : nullptr;
                 if (p.M == 1u && p.num_experts <= 256u) {
                     si::gpu::k_moe_topk_softmax_m1_warp<<<1u, 32u, 0, stream_->handle()>>>(
                         static_cast<const float*>(router_logits.native_handle()),
-                        tids_mut, tw_mut, p.num_experts, p.top_k, p.norm_topk_prob ? 1u : 0u, ps_ptr);
+                        tids_mut, tw_mut, p.num_experts, p.top_k, p.norm_topk_prob ? 1u : 0u, ps_ptr,
+                        p.ep_start, p.ep_count);
                 } else {
                     si::gpu::k_moe_topk_softmax<<<p.M, 256u, 0, stream_->handle()>>>(
                         static_cast<const float*>(router_logits.native_handle()),
-                        tids_mut, tw_mut, p.M, p.num_experts, p.top_k, p.norm_topk_prob ? 1u : 0u, ps_ptr);
+                        tids_mut, tw_mut, p.M, p.num_experts, p.top_k, p.norm_topk_prob ? 1u : 0u, ps_ptr,
+                        p.ep_start, p.ep_count);
                 }
             }
             st = check_launch();
@@ -4402,9 +4405,10 @@ public:
             si::gpu::moe_dtype_supports_grouped(p.down_dtype);
 
         if (can_grouped) {
+            const uint32_t eff_E = (p.ep_count > 0u) ? p.ep_count : p.num_experts;
             const uint32_t n_pairs = p.M * p.top_k;
             const std::size_t off_bytes = std::max<std::size_t>(
-                static_cast<std::size_t>(p.num_experts + 1u) * sizeof(uint32_t), 512u * sizeof(uint32_t));
+                static_cast<std::size_t>(eff_E + 1u) * sizeof(uint32_t), 512u * sizeof(uint32_t));
             const std::size_t sp_bytes  = static_cast<std::size_t>(n_pairs) * sizeof(int32_t);
             const std::size_t alloc_sp  = (p.M <= 12u)
                 ? std::max<std::size_t>(sp_bytes, static_cast<std::size_t>(12u) * p.top_k * sizeof(int32_t))
@@ -4422,12 +4426,12 @@ public:
             auto* exp_off_ptr = static_cast<uint32_t*>(moe_exp_off_->native_handle());
             auto* sp_ptr      = static_cast<int32_t*>(moe_sorted_pair_->native_handle());
 
-            if (p.num_experts > 512u) {
+            if (eff_E > 512u) {
                 si::gpu::k_moe_group_by_expert_large<<<1u, 256u, 0, stream_->handle()>>>(
-                    top_ids, exp_off_ptr, sp_ptr, n_pairs, p.num_experts);
+                    top_ids, exp_off_ptr, sp_ptr, n_pairs, eff_E);
             } else {
                 si::gpu::k_moe_group_by_expert<<<1u, 256u, 0, stream_->handle()>>>(
-                    top_ids, exp_off_ptr, sp_ptr, n_pairs, p.num_experts);
+                    top_ids, exp_off_ptr, sp_ptr, n_pairs, eff_E);
             }
             st = check_launch();
             if (!st) return st;
@@ -4441,10 +4445,10 @@ public:
                 const std::size_t gu_eb = static_cast<std::size_t>(p.FF) * gu_rb;
                 const std::size_t dn_rb = dtype_nbytes(DType::NVFP4, p.FF);
                 const std::size_t dn_eb = static_cast<std::size_t>(p.H) * dn_rb;
-                const uint64_t eff_e = p.preselected_topk ? std::min<uint64_t>(p.num_experts, 128u) : static_cast<uint64_t>(p.num_experts);
+                const uint64_t eff_e = p.preselected_topk ? std::min<uint64_t>(eff_E, 128u) : static_cast<uint64_t>(eff_E);
                 if (has_tensor_cores_ && has_int8_mma_ && p.M >= 16u &&
                     static_cast<uint64_t>(p.M) * p.top_k >= eff_e * 3u) {
-                    dim3 grd_gu((p.FF + 63u) / 64u, p.num_experts, 1u);
+                    dim3 grd_gu((p.FF + 63u) / 64u, eff_E, 1u);
                     si::gpu::k_moe_grouped_nvfp4_f16_tc_gate_up<<<grd_gu, 256u, 0, stream_->handle()>>>(
                         static_cast<const float*>(x.native_handle()), exp_off_ptr, sp_ptr,
                         static_cast<const uint8_t*>(gate_exps.native_handle()),
@@ -4457,7 +4461,7 @@ public:
                                         static_cast<std::size_t>(p.M) * p.H * sizeof(float),
                                         stream_->handle());
                     }
-                    dim3 grd_dn((p.H + 63u) / 64u, p.num_experts, 1u);
+                    dim3 grd_dn((p.H + 63u) / 64u, eff_E, 1u);
                     si::gpu::k_moe_grouped_nvfp4_f16_tc_down<<<grd_dn, 256u, 0, stream_->handle()>>>(
                         act_ptr, exp_off_ptr, sp_ptr, top_w,
                         static_cast<const uint8_t*>(down_exps.native_handle()),
@@ -4465,7 +4469,7 @@ public:
                         p.H, p.FF, p.top_k, dn_rb, dn_eb);
                     return check_launch();
                 }
-                dim3 grd_gu((p.FF + 3u) / 4u, p.num_experts, 1u);
+                dim3 grd_gu((p.FF + 3u) / 4u, eff_E, 1u);
                 si::gpu::k_moe_grouped_gate_up_act_nvfp4<<<grd_gu, 128u, 0, stream_->handle()>>>(
                     static_cast<const float*>(x.native_handle()), exp_off_ptr, sp_ptr,
                     static_cast<const uint8_t*>(gate_exps.native_handle()),
@@ -4478,7 +4482,7 @@ public:
                                     static_cast<std::size_t>(p.M) * p.H * sizeof(float),
                                     stream_->handle());
                 }
-                dim3 grd_dn((p.H + 3u) / 4u, p.num_experts, 1u);
+                dim3 grd_dn((p.H + 3u) / 4u, eff_E, 1u);
                 si::gpu::k_moe_grouped_down_scatter_nvfp4<<<grd_dn, 128u, 0, stream_->handle()>>>(
                     act_ptr, exp_off_ptr, sp_ptr, top_w,
                     static_cast<const uint8_t*>(down_exps.native_handle()),
@@ -4514,7 +4518,7 @@ public:
                     const uint32_t x_blks = p.M * (p.H >> 5u);
                     si::gpu::k_f32_to_mxfp4_rowmajor<<<(x_blks + 255u) / 256u, 256u, 0, stream_->handle()>>>(
                         static_cast<const float*>(x.native_handle()), x_fp4_ptr, x_sf_ptr, p.M, p.H);
-                    dim3 grd((p.FF + 63u) / 64u, p.num_experts, 1u);
+                    dim3 grd((p.FF + 63u) / 64u, eff_E, 1u);
                     const uint32_t a_rows = p.M * p.top_k;
                     const std::size_t a_fp4_b = (static_cast<std::size_t>(a_rows) * (p.FF >> 1u) + 255u) & ~std::size_t{255u};
                     const std::size_t a_sf_b  = (static_cast<std::size_t>(a_rows) * (p.FF >> 6u) * sizeof(uint32_t) + 255u) & ~std::size_t{255u};
@@ -4541,7 +4545,7 @@ public:
                     }
                     const std::size_t drb = dtype_nbytes(DType::MXFP4, p.FF);
                     const std::size_t deb = static_cast<std::size_t>(p.H) * drb;
-                    dim3 dgrd((p.H + 63u) / 64u, p.num_experts, 1u);
+                    dim3 dgrd((p.H + 63u) / 64u, eff_E, 1u);
                     si::gpu::k_moe_grouped_mxfp4_mma_down<<<dgrd, 256u, 0, stream_->handle()>>>(
                         a_fp4_ptr, a_sf_ptr, exp_off_ptr, sp_ptr, top_w,
                         static_cast<const uint8_t*>(down_exps.native_handle()),
@@ -4549,7 +4553,7 @@ public:
                         p.H, p.FF, p.top_k, drb, deb);
                     return check_launch();
                 }
-                dim3 grd((p.FF + 3u) / 4u, p.num_experts, 1u);
+                dim3 grd((p.FF + 3u) / 4u, eff_E, 1u);
                 si::gpu::k_moe_grouped_up_relu_sqr_mxfp4<<<grd, 128u, 0, stream_->handle()>>>(
                     x_q8_ptr, exp_off_ptr, sp_ptr,
                     static_cast<const uint8_t*>(up_exps.native_handle()),
@@ -4596,7 +4600,7 @@ public:
                         x_fp4_ptr, x_sf_ptr, exp_off_ptr, sp_ptr,
                         static_cast<const uint8_t*>(gate_exps.native_handle()),
                         static_cast<const uint8_t*>(up_exps.native_handle()),
-                        act_ptr, p.num_experts, p.H, p.FF, p.top_k, p.gelu,
+                        act_ptr, eff_E, p.H, p.FF, p.top_k, p.gelu,
                         fused_a_fp4_ptr, fused_a_sf_ptr);
                     if (did_gu && fused_a_fp4_ptr && fused_a_sf_ptr) fused_act_fp4 = true;
                 }
@@ -4606,21 +4610,21 @@ public:
                         x_q8_ptr, exp_off_ptr, sp_ptr,
                         static_cast<const uint8_t*>(gate_exps.native_handle()),
                         static_cast<const uint8_t*>(up_exps.native_handle()),
-                        act_ptr, p.num_experts, p.H, p.FF, p.top_k, p.gelu);
+                        act_ptr, eff_E, p.H, p.FF, p.top_k, p.gelu);
                 }
                 if (!did_gu && p.gate_dtype == p.up_dtype) {
                     did_gu = si::gpu::launch_moe_grouped_gate_up_act(
                         p.gate_dtype, stream_->handle(), x_q8_ptr, exp_off_ptr, sp_ptr,
                         static_cast<const uint8_t*>(gate_exps.native_handle()),
                         static_cast<const uint8_t*>(up_exps.native_handle()),
-                        act_ptr, p.num_experts, p.H, p.FF, p.top_k, p.gelu);
+                        act_ptr, eff_E, p.H, p.FF, p.top_k, p.gelu);
                 }
                 if (!did_gu && p.H == 2048u && p.gate_dtype == DType::IQ3_XXS && p.up_dtype == DType::IQ4_XS) {
                     const std::size_t g_rb = dtype_nbytes(DType::IQ3_XXS, 2048u);
                     const std::size_t g_eb = static_cast<std::size_t>(p.FF) * g_rb;
                     const std::size_t u_rb = dtype_nbytes(DType::IQ4_XS, 2048u);
                     const std::size_t u_eb = static_cast<std::size_t>(p.FF) * u_rb;
-                    dim3 grd((p.FF + 7u) / 8u, p.num_experts, 1u);
+                    dim3 grd((p.FF + 7u) / 8u, eff_E, 1u);
                     si::gpu::k_moe_grouped_gate_up_mixed_h2048<RAD_GG_IQ3_XXS, RAD_GG_IQ4_XS>
                         <<<grd, 256u, 0, stream_->handle()>>>(
                             x_q8_ptr, exp_off_ptr, sp_ptr,
@@ -4639,7 +4643,7 @@ public:
                     if (!si::gpu::launch_moe_grouped_single_proj(
                             p.gate_dtype, stream_->handle(), x_q8_ptr, exp_off_ptr, sp_ptr,
                             static_cast<const uint8_t*>(gate_exps.native_handle()),
-                            g_ptr, nullptr, p.num_experts, p.H, p.FF, p.top_k, false, false)) {
+                            g_ptr, nullptr, eff_E, p.H, p.FF, p.top_k, false, false)) {
                         return Status::unimplemented("cuda grouped MoE unsupported gate dtype");
                     }
                     st = check_launch();
@@ -4647,7 +4651,7 @@ public:
                     if (!si::gpu::launch_moe_grouped_single_proj(
                             p.up_dtype, stream_->handle(), x_q8_ptr, exp_off_ptr, sp_ptr,
                             static_cast<const uint8_t*>(up_exps.native_handle()),
-                            act_ptr, g_ptr, p.num_experts, p.H, p.FF, p.top_k, true, p.gelu)) {
+                            act_ptr, g_ptr, eff_E, p.H, p.FF, p.top_k, true, p.gelu)) {
                         return Status::unimplemented("cuda grouped MoE unsupported up dtype");
                     }
                 }
@@ -4690,7 +4694,7 @@ public:
                         p.down_dtype, stream_->handle(), a_fp4_ptr, a_sf_ptr, exp_off_ptr, sp_ptr, top_w,
                         static_cast<const uint8_t*>(down_exps.native_handle()),
                         static_cast<float*>(out.native_handle()),
-                        p.num_experts, p.H, p.FF, p.top_k)) {
+                        eff_E, p.H, p.FF, p.top_k)) {
                     return check_launch();
                 }
             }
@@ -4718,12 +4722,12 @@ public:
                     p.down_dtype, stream_->handle(), act_q8_ptr, exp_off_ptr, sp_ptr, top_w,
                     static_cast<const uint8_t*>(down_exps.native_handle()),
                     static_cast<float*>(out.native_handle()),
-                    p.num_experts, p.H, p.FF, p.top_k);
+                    eff_E, p.H, p.FF, p.top_k);
             if (!did_imma_dn && !si::gpu::launch_moe_grouped_down_scatter(
                     p.down_dtype, stream_->handle(), act_q8_ptr, exp_off_ptr, sp_ptr, top_w,
                     static_cast<const uint8_t*>(down_exps.native_handle()),
                     static_cast<float*>(out.native_handle()),
-                    p.num_experts, p.H, p.FF, p.top_k)) {
+                    eff_E, p.H, p.FF, p.top_k)) {
                 return Status::unimplemented("cuda grouped MoE unsupported down dtype");
             }
             st = check_launch();

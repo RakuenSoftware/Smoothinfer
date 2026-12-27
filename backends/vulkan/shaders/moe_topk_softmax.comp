@@ -17,6 +17,8 @@ layout(push_constant) uniform Push {
     uint top_k;
     uint norm_topk;
     uint post_scale;
+    uint ep_start;
+    uint ep_count;
 } pc;
 
 void main() {
@@ -91,7 +93,12 @@ void main() {
             int eid = sel_id[k];
             float w = sel_w[k] * inv_w;
             if (pc.post_scale != 0u) w *= PostScale[uint(eid)];
-            TopIds[out_base + k] = eid;
+            int out_id = eid;
+            if (pc.ep_count > 0u) {
+                uint rel = uint(eid) - pc.ep_start;
+                out_id = (rel < pc.ep_count) ? int(rel) : -1;
+            }
+            TopIds[out_base + k] = out_id;
             TopW[out_base + k]   = w;
         }
     }

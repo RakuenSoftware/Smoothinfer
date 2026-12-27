@@ -6428,13 +6428,15 @@ public:
                                            static_cast<const float*>(router_logits.native_handle()),
                                            router_bias ? static_cast<const float*>(router_bias->native_handle()) : nullptr,
                                            tids_mut, tw_mut, p.M, p.num_experts, p.top_k,
-                                           p.norm_topk_prob ? 1u : 0u, p.router_bias_on_logits ? 1u : 0u, p.weights_scale);
+                                           p.norm_topk_prob ? 1u : 0u, p.router_bias_on_logits ? 1u : 0u, p.weights_scale,
+                                           p.ep_start, p.ep_count);
                     } else {
                         hipLaunchKernelGGL(si::gpu::k_moe_topk_sigmoid, dim3(p.M), dim3(256u), 0, stream_->handle(),
                                            static_cast<const float*>(router_logits.native_handle()),
                                            router_bias ? static_cast<const float*>(router_bias->native_handle()) : nullptr,
                                            tids_mut, tw_mut, p.M, p.num_experts, p.top_k,
-                                           p.norm_topk_prob ? 1u : 0u, p.router_bias_on_logits ? 1u : 0u, p.weights_scale);
+                                           p.norm_topk_prob ? 1u : 0u, p.router_bias_on_logits ? 1u : 0u, p.weights_scale,
+                                           p.ep_start, p.ep_count);
                     }
                 } else {
                     const float* ps_ptr = (p.post_topk_expert_scale && router_bias)
