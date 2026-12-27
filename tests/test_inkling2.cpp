@@ -1016,7 +1016,47 @@ static void test_kv_quant_inkling2_attn(DeviceRegistry& reg) {
             }
         }
     }
-    std::cout << "  [OK] Inkling 2 L2-clip + V-norm + KV-quant (F32/F16/I8/NVFP4) + rel-bias/sink + Split-K + Tiled Prefill parity\n";
+    // Native CUDA MXFP8 GEMV (M=1, 7) & FP16 Tensor Core GEMM (M=19, 128) parity vs CPU
+    if (cuda) {
+        const uint32_t N = 131, K = 256;
+        const std::size_t rb = K + (K >> 5u);
+        std::vector<uint8_t> w_mxfp8(static_cast<std::size_t>(N) * rb);
+        std::uniform_int_distribution<int> bdist(0, 255);
+        std::uniform_int_distribution<int> edist(120, 130);
+        for (uint32_t r = 0; r < N; ++r) {
+            uint8_t* row = w_mxfp8.data() + static_cast<std::size_t>(r) * rb;
+            for (uint32_t k = 0; k < K; ++k) {
+                uint8_t q = static_cast<uint8_t>(bdist(rng));
+                if ((q & 0x7Fu) == 0x7Fu) q = 0x38u;
+                row[k] = q;
+            }
+            for (uint32_t b = 0; b < (K >> 5u); ++b) row[K + b] = static_cast<uint8_t>(edist(rng));
+        }
+        auto wc = cpu->allocate(w_mxfp8.size(), MemDomain::DeviceLocal); SI_CHECK(wc.is_ok());
+        auto wg = cuda->allocate(w_mxfp8.size(), MemDomain::DeviceLocal); SI_CHECK(wg.is_ok());
+        SI_CHECK(cpu->copy_to_device(**wc, 0, w_mxfp8.data(), w_mxfp8.size()).is_ok());
+        SI_CHECK(cuda->copy_to_device(**wg, 0, w_mxfp8.data(), w_mxfp8.size()).is_ok());
+        for (uint32_t M_t : {1u, 7u, 19u, 128u}) {
+            auto a_v = mk(static_cast<std::size_t>(M_t) * K);
+            auto ac = cpu->allocate(a_v.size() * 4, MemDomain::DeviceLocal); SI_CHECK(ac.is_ok());
+            auto ag = cuda->allocate(a_v.size() * 4, MemDomain::DeviceLocal); SI_CHECK(ag.is_ok());
+            auto cc = cpu->allocate(static_cast<std::size_t>(M_t) * N * 4, MemDomain::DeviceLocal); SI_CHECK(cc.is_ok());
+            auto cg = cuda->allocate(static_cast<std::size_t>(M_t) * N * 4, MemDomain::DeviceLocal); SI_CHECK(cg.is_ok());
+            SI_CHECK(cpu->copy_to_device(**ac, 0, a_v.data(), a_v.size() * 4).is_ok());
+            SI_CHECK(cuda->copy_to_device(**ag, 0, a_v.data(), a_v.size() * 4).is_ok());
+            GemmParams gp{.M = M_t, .N = N, .K = K, .trans_b = true, .alpha = 0.75f, .beta = 0.0f, .b_dtype = DType::MXFP8};
+            SI_CHECK(cpu->op_gemm(cpu->default_stream(), **ac, **wc, **cc, gp).is_ok());
+            SI_CHECK(cuda->op_gemm(cuda->default_stream(), **ag, **wg, **cg, gp).is_ok());
+            SI_CHECK(cuda->synchronize().is_ok());
+            std::vector<float> ref(static_cast<std::size_t>(M_t) * N), got(static_cast<std::size_t>(M_t) * N);
+            SI_CHECK(cpu->copy_from_device(ref.data(), **cc, 0, ref.size() * 4).is_ok());
+            SI_CHECK(cuda->copy_from_device(got.data(), **cg, 0, got.size() * 4).is_ok());
+            const double drel = rel_l2(got, ref);
+            std::cout << "  [Inkling2 MXFP8 GEMM M=" << M_t << " N=" << N << " K=" << K << "] cuda_vs_cpu=" << drel << "\n";
+            SI_CHECK(drel < 3e-3);
+        }
+    }
+    std::cout << "  [OK] Inkling 2 L2-clip + V-norm + KV-quant (F32/F16/I8/NVFP4) + rel-bias/sink + Split-K + FA2 TC Prefill + MXFP8 parity\n";
 }
 
 // Optional full-shape Inkling 2 Mini RTX 5080 kernel throughput microbenchmark (SI_BENCH_INKLING2=1)
@@ -1174,6 +1214,58 @@ static void bench_inkling2_full_shape(DeviceRegistry& reg) {
         const double ms_hyb = t62.elapsed_ms();
         std::cout << "[Inkling2-Mini Bench NVFP4 MoE H=2048 FF=1536 top_k=8 M=1] 48x(8gpu)=" << ms_gpu8
                   << "ms  48x(6gpu+2cpu)=" << ms_hyb << "ms\n";
+
+        // Full-shape MXFP8 (4 coda layers) M=1 decode & M=512 prefill + Hybrid 56gpu+8cpu M=512 prefill benchmark
+        const std::size_t mx_g = static_cast<std::size_t>(FF) * (H + (H >> 5u));
+        const std::size_t mx_d = static_cast<std::size_t>(H) * (FF + (FF >> 5u));
+        auto mk_mxfp8 = [&](Device* d, std::size_t bytes) {
+            auto b = d->allocate(bytes, MemDomain::DeviceLocal); SI_CHECK(b.is_ok());
+            std::vector<uint8_t> raw(bytes, 0x38);
+            SI_CHECK(d->copy_to_device(**b, 0, raw.data(), bytes).is_ok());
+            return std::move(*b);
+        };
+        auto mxg_g = mk_mxfp8(dev, mx_g), mxu_g = mk_mxfp8(dev, mx_g), mxd_g = mk_mxfp8(dev, mx_d);
+        auto mxg_c = mk_mxfp8(cpu, mx_g), mxu_c = mk_mxfp8(cpu, mx_g), mxd_c = mk_mxfp8(cpu, mx_d);
+        const uint32_t M_exp = 64u;
+        auto xmg = alloc_f(static_cast<std::size_t>(M_exp) * H);
+        auto gmg = alloc_f(static_cast<std::size_t>(M_exp) * FF);
+        auto umg = alloc_f(static_cast<std::size_t>(M_exp) * FF);
+        auto amg = alloc_f(static_cast<std::size_t>(M_exp) * FF);
+        auto ymg = alloc_f(static_cast<std::size_t>(M_exp) * H);
+        auto xmc = cpu->allocate(static_cast<std::size_t>(M_exp) * H * 4, MemDomain::DeviceLocal); SI_CHECK(xmc.is_ok());
+        auto gmc = cpu->allocate(static_cast<std::size_t>(M_exp) * FF * 4, MemDomain::DeviceLocal); SI_CHECK(gmc.is_ok());
+        auto umc = cpu->allocate(static_cast<std::size_t>(M_exp) * FF * 4, MemDomain::DeviceLocal); SI_CHECK(umc.is_ok());
+        auto amc = cpu->allocate(static_cast<std::size_t>(M_exp) * FF * 4, MemDomain::DeviceLocal); SI_CHECK(amc.is_ok());
+        auto ymc = cpu->allocate(static_cast<std::size_t>(M_exp) * H * 4, MemDomain::DeviceLocal); SI_CHECK(ymc.is_ok());
+        std::vector<float> zM(static_cast<std::size_t>(M_exp) * H, 0.05f);
+        SI_CHECK(cpu->copy_to_device(**xmc, 0, zM.data(), zM.size() * 4).is_ok());
+
+        auto run_mx_layer = [&](uint32_t me, int ng, int nc) {
+            for (int e = 0; e < ng; ++e) {
+                SI_CHECK(dev->op_gemm(dev->default_stream(), *xmg, *mxg_g, *gmg, {.M=me,.N=FF,.K=H,.trans_b=true,.b_dtype=DType::MXFP8}).is_ok());
+                SI_CHECK(dev->op_gemm(dev->default_stream(), *xmg, *mxu_g, *umg, {.M=me,.N=FF,.K=H,.trans_b=true,.b_dtype=DType::MXFP8}).is_ok());
+                SI_CHECK(dev->op_inkling2_situ_mul(dev->default_stream(), *gmg, *umg, *amg, static_cast<std::size_t>(me) * FF, 20.0f, 20.0f).is_ok());
+                SI_CHECK(dev->op_gemm(dev->default_stream(), *amg, *mxd_g, *ymg, {.M=me,.N=H,.K=FF,.trans_b=true,.b_dtype=DType::MXFP8}).is_ok());
+            }
+            for (int e = 0; e < nc; ++e) {
+                SI_CHECK(cpu->op_gemm(cpu->default_stream(), **xmc, *mxg_c, **gmc, {.M=me,.N=FF,.K=H,.trans_b=true,.b_dtype=DType::MXFP8}).is_ok());
+                SI_CHECK(cpu->op_gemm(cpu->default_stream(), **xmc, *mxu_c, **umc, {.M=me,.N=FF,.K=H,.trans_b=true,.b_dtype=DType::MXFP8}).is_ok());
+                SI_CHECK(cpu->op_inkling2_situ_mul(cpu->default_stream(), **gmc, **umc, **amc, static_cast<std::size_t>(me) * FF, 20.0f, 20.0f).is_ok());
+                SI_CHECK(cpu->op_gemm(cpu->default_stream(), **amc, *mxd_c, **ymc, {.M=me,.N=H,.K=FF,.trans_b=true,.b_dtype=DType::MXFP8}).is_ok());
+            }
+            dev->synchronize();
+        };
+        run_mx_layer(1u, 8, 0);
+        Timer tmx1; for (int i = 0; i < 4; ++i) run_mx_layer(1u, 8, 0);
+        const double mx1_ms = tmx1.elapsed_ms();
+        run_mx_layer(M_exp, 64, 0);
+        Timer tmx512; for (int i = 0; i < 4; ++i) run_mx_layer(M_exp, 64, 0);
+        const double mx512_gpu = tmx512.elapsed_ms();
+        run_mx_layer(M_exp, 56, 8);
+        Timer tmx512h; for (int i = 0; i < 4; ++i) run_mx_layer(M_exp, 56, 8);
+        const double mx512_hyb = tmx512h.elapsed_ms();
+        std::cout << "[Inkling2-Mini Bench MXFP8 MoE (4 coda layers, H=2048 FF=1536)] M=1(8gpu)=" << mx1_ms
+                  << "ms  M=512(64gpu)=" << mx512_gpu << "ms  M=512(56gpu+8cpu hybrid)=" << mx512_hyb << "ms\n";
     }
 }
 

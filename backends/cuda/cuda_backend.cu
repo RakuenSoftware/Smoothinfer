@@ -2058,6 +2058,23 @@ public:
             }
         }
 
+        // Native CUDA MXFP8 GEMM: Blackwell/SM80+ FP16 Tensor Core BM=64,BN=64 (M >= 16) + fast vectorized GEMV (M < 16)
+        if (p.trans_b && p.b_dtype == DType::MXFP8 && (p.K & 31u) == 0u && p.ldc == 0u && p.c_col_offset == 0u) {
+            const auto* a_ptr = static_cast<const float*>(a.native_handle());
+            const auto* b_ptr = static_cast<const uint8_t*>(b.native_handle());
+            auto* c_ptr       = static_cast<float*>(c.native_handle());
+            if (has_tensor_cores_ && has_int8_mma_ && p.M >= 16u && (p.K & 63u) == 0u) {
+                const dim3 grd((p.N + 63u) / 64u, (p.M + 63u) / 64u);
+                si::gpu::k_gemm_mxfp8_f16_tc<<<grd, 256u, 0, stream_->handle()>>>(
+                    a_ptr, b_ptr, c_ptr, p.M, p.N, p.K, p.alpha, p.beta);
+                return check_launch();
+            }
+            const dim3 grd((p.N + 3u) / 4u, p.M);
+            si::gpu::k_gemv_mxfp8_cuda<<<grd, 128u, 0, stream_->handle()>>>(
+                a_ptr, b_ptr, c_ptr, p.M, p.N, p.K, p.alpha, p.beta);
+            return check_launch();
+        }
+
         // Direct zero-weight-copy cuBLAS Tensor Core BF16 / F16 GEMM (M >= 8):
         // Converts ONLY A (M*K*2 B) and passes B directly to cublasGemmEx with ZERO weight copy,
         // ZERO 96 MiB cap (handles Gemma 4 12B/31B 118-220 MiB FFNs & 2 GB lm_head!), and exact precision!
@@ -5469,6 +5486,13 @@ public:
         const auto* qs = static_cast<const uint2*>(b_nf2.native_handle());
         const auto* sc = reinterpret_cast<const half*>(qs_u8 + sc_offset);
         auto* c_base = static_cast<float*>(c.native_handle());
+        if (has_tensor_cores_ && has_int8_mma_ && M > 16u) {
+            const uint32_t n_blks = (N + 63u) / 64u;
+            const uint32_t m_blks = (M + 63u) / 64u;
+            si::gpu::k_gemm_nf2g32_tc_m64<<<dim3(n_blks, m_blks), 256u, 0, stream_->handle()>>>(
+                a_base, qs, sc, c_base, M, N, K, alpha);
+            return check_launch();
+        }
         if (has_tensor_cores_ && M >= 2u) {
             const uint32_t n_blks = (N + 63u) / 64u;
             const uint32_t n_ktiles = (K + 127u) >> 7u;
@@ -5693,6 +5717,29 @@ public:
             }
         }
 
+        if (has_tensor_cores_ && has_int8_mma_ && M >= 16u && hd <= 128u && (hd & 15u) == 0u) {
+            const dim3 fgrid((M + 63u) / 64u, nh, 1u);
+            switch (kv_dtype) {
+                case KVDType::F32:
+                    si::gpu::k_inkling2_attn_rel_sink_fa2_tc<0u><<<fgrid, 128u, 0, stream_->handle()>>>(
+                        qp, kcp, vcp, rp, relp, sinkp, gatep, op, M, seq_kv, pos_offset, nh, nkv, hd, d_rel, extent, window);
+                    break;
+                case KVDType::F16:
+                    si::gpu::k_inkling2_attn_rel_sink_fa2_tc<1u><<<fgrid, 128u, 0, stream_->handle()>>>(
+                        qp, kcp, vcp, rp, relp, sinkp, gatep, op, M, seq_kv, pos_offset, nh, nkv, hd, d_rel, extent, window);
+                    break;
+                case KVDType::I8:
+                    si::gpu::k_inkling2_attn_rel_sink_fa2_tc<2u><<<fgrid, 128u, 0, stream_->handle()>>>(
+                        qp, kcp, vcp, rp, relp, sinkp, gatep, op, M, seq_kv, pos_offset, nh, nkv, hd, d_rel, extent, window);
+                    break;
+                case KVDType::NVFP4:
+                    si::gpu::k_inkling2_attn_rel_sink_fa2_tc<5u><<<fgrid, 128u, 0, stream_->handle()>>>(
+                        qp, kcp, vcp, rp, relp, sinkp, gatep, op, M, seq_kv, pos_offset, nh, nkv, hd, d_rel, extent, window);
+                    break;
+                default: break;
+            }
+            return check_launch();
+        }
         if (M >= 16u && hd <= 128u) {
             const dim3 pgrid((M + 3u) / 4u, nh, 1u);
             switch (kv_dtype) {

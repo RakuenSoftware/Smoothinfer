@@ -457,7 +457,7 @@ void test_dflash2_ops_and_museglimmer_parity() {
         CHECK(cpu->copy_to_device(*c_wu, 0, wu.data(), wu.size()).is_ok());
         CHECK(gpu->copy_to_device(*g_wu, 0, wu.data(), wu.size()).is_ok());
 
-        for (uint32_t M : {1u, 4u, 16u, 37u}) {
+        for (uint32_t M : {1u, 4u, 16u, 37u, 131u}) {
             std::vector<float> a(M * K);
             for (std::size_t i = 0; i < a.size(); ++i) a[i] = std::sin(static_cast<float>(i) * 0.067f) * 0.7f;
             auto ca = *cpu->allocate(a.size() * 4), ga = *gpu->allocate(a.size() * 4);

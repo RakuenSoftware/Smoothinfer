@@ -1566,7 +1566,8 @@ void gemm_quant_f32(ThreadPool& pool, const CpuFeatures& features,
     // Smooth-Radiance libavx 6x16 AVX2+FMA outer-product tiled prefill driver (Intel i7-14700K etc.)
     // Skip for BF16/F16 at M <= 16: our zero-pack 2x4/2x5 AVX2 streaming kernel hits full DDR5 BW (~50 GB/s) without dequant+pack overhead!
     if (features.simd == SimdLevel::Avx2Fma && p.M >= 4 && p.K >= 256 &&
-        !((p.b_dtype == DType::BF16 || p.b_dtype == DType::F16) && p.M <= 16u)) {
+        !((p.b_dtype == DType::BF16 || p.b_dtype == DType::F16) && p.M <= 16u) &&
+        !(p.b_dtype == DType::MXFP4 && p.M <= 8u)) {
         constexpr uint32_t NR = 16;
         const uint32_t blk_el = static_cast<uint32_t>(dtype_block_elements(p.b_dtype));
         const uint32_t blk_sz = static_cast<uint32_t>(dtype_block_bytes(p.b_dtype));

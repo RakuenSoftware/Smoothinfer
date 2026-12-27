@@ -765,6 +765,11 @@ Status DFlash2Drafter::run_w_gemm(Stream& s, const Buffer& a, const Weight& w, B
 
 Status DFlash2Drafter::run_context_pass(uint32_t n_rows, uint32_t pos_start) {
     if (n_rows == 0u) return Status::ok();
+    static const bool prof = []() {
+        const char* v = std::getenv("SI_PROFILE_DFLASH");
+        return v && v[0] == '1';
+    }();
+    if (prof) (void)dev_.synchronize();
     const auto t0 = std::chrono::steady_clock::now();
 
     Stream& s = dev_.default_stream();
@@ -810,10 +815,6 @@ Status DFlash2Drafter::run_context_pass(uint32_t n_rows, uint32_t pos_start) {
     ctx_end_pos_ = pos_start + n_rows;
     ctx_start_pos_ = (ctx_end_pos_ > cfg_.sliding_window) ? (ctx_end_pos_ - cfg_.sliding_window) : 0u;
 
-    static const bool prof = []() {
-        const char* v = std::getenv("SI_PROFILE_DFLASH");
-        return v && v[0] == '1';
-    }();
     if (prof) {
         (void)dev_.synchronize();
         stats_.context_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
