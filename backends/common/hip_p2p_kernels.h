@@ -1209,6 +1209,7 @@ k_p2p_ar_postnorm_add_prenorm_2rank_bf16(
             ss_h = fmaf(xv1[k].x, xv1[k].x, fmaf(xv1[k].y, xv1[k].y, fmaf(xv1[k].z, xv1[k].z, fmaf(xv1[k].w, xv1[k].w, ss_h))));
         }
     }
+    if (!w_pre || !y_out) return;
     ss_h = subwarp32_sum(ss_h);
     if (lane == 0u) s_flt[warp] = ss_h;
     p2p_lds_barrier();

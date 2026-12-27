@@ -1051,7 +1051,8 @@ public:
         Buffer* rtr_out0 = nullptr, Buffer* rtr_out1 = nullptr,
         const Buffer* w_pre2_0 = nullptr, const Buffer* w_pre2_1 = nullptr,
         Buffer* exp_out0 = nullptr, Buffer* exp_out1 = nullptr,
-        bool emit_exp_q8 = false, bool emit_exp_f16 = false, float layer_scalar = 1.0f) override {
+        bool emit_exp_q8 = false, bool emit_exp_f16 = false, float layer_scalar = 1.0f,
+        bool skip_prenorm = false) override {
         auto* peer = dynamic_cast<HipDevice*>(&peer_base);
         const uint32_t count = rows * cols;
         const uint32_t pairs = (count + 1u) >> 1u;
@@ -1086,9 +1087,9 @@ public:
         preq_invalidate(h_out0.native_handle());
         if (rtr_out0) preq_invalidate(rtr_out0->native_handle());
         uint2* f16_0 = nullptr; RadGgmlQ8_1* q8_0 = nullptr;
-        prep_preq(*this, y_out0, emit_f16_preq, emit_q8_preq, f16_0, q8_0);
+        if (!skip_prenorm) prep_preq(*this, y_out0, emit_f16_preq, emit_q8_preq, f16_0, q8_0);
         uint2* ef16_0 = nullptr; RadGgmlQ8_1* eq8_0 = nullptr;
-        if (exp_out0) prep_preq(*this, *exp_out0, emit_exp_f16, emit_exp_q8, ef16_0, eq8_0);
+        if (!skip_prenorm && exp_out0) prep_preq(*this, *exp_out0, emit_exp_f16, emit_exp_q8, ef16_0, eq8_0);
         hipLaunchKernelGGL(si::gpu::k_p2p_ar_postnorm_add_prenorm_2rank_bf16,
                            dim3(rows), dim3(512u), 0, stream_->handle(),
                            static_cast<const float*>(x0.native_handle()),
@@ -1096,9 +1097,9 @@ public:
                            p2p_flags_, peer->p2p_flags_, p2p_ctrs_,
                            static_cast<const float*>(h_in0.native_handle()),
                            static_cast<const float*>(w_post0.native_handle()),
-                           static_cast<const float*>(w_pre0.native_handle()),
+                           skip_prenorm ? nullptr : static_cast<const float*>(w_pre0.native_handle()),
                            static_cast<float*>(h_out0.native_handle()),
-                           static_cast<float*>(y_out0.native_handle()),
+                           skip_prenorm ? nullptr : static_cast<float*>(y_out0.native_handle()),
                            f16_0, q8_0,
                            w_rtr0 ? static_cast<const float*>(w_rtr0->native_handle()) : nullptr,
                            rtr_out0 ? static_cast<float*>(rtr_out0->native_handle()) : nullptr,
@@ -1113,9 +1114,9 @@ public:
         peer->preq_invalidate(h_out1.native_handle());
         if (rtr_out1) peer->preq_invalidate(rtr_out1->native_handle());
         uint2* f16_1 = nullptr; RadGgmlQ8_1* q8_1 = nullptr;
-        prep_preq(*peer, y_out1, emit_f16_preq, emit_q8_preq, f16_1, q8_1);
+        if (!skip_prenorm) prep_preq(*peer, y_out1, emit_f16_preq, emit_q8_preq, f16_1, q8_1);
         uint2* ef16_1 = nullptr; RadGgmlQ8_1* eq8_1 = nullptr;
-        if (exp_out1) prep_preq(*peer, *exp_out1, emit_exp_f16, emit_exp_q8, ef16_1, eq8_1);
+        if (!skip_prenorm && exp_out1) prep_preq(*peer, *exp_out1, emit_exp_f16, emit_exp_q8, ef16_1, eq8_1);
         hipLaunchKernelGGL(si::gpu::k_p2p_ar_postnorm_add_prenorm_2rank_bf16,
                            dim3(rows), dim3(512u), 0, peer->stream_->handle(),
                            static_cast<const float*>(x1.native_handle()),
@@ -1123,9 +1124,9 @@ public:
                            peer->p2p_flags_, p2p_flags_, peer->p2p_ctrs_,
                            static_cast<const float*>(h_in1.native_handle()),
                            static_cast<const float*>(w_post1.native_handle()),
-                           static_cast<const float*>(w_pre1.native_handle()),
+                           skip_prenorm ? nullptr : static_cast<const float*>(w_pre1.native_handle()),
                            static_cast<float*>(h_out1.native_handle()),
-                           static_cast<float*>(y_out1.native_handle()),
+                           skip_prenorm ? nullptr : static_cast<float*>(y_out1.native_handle()),
                            f16_1, q8_1,
                            w_rtr1 ? static_cast<const float*>(w_rtr1->native_handle()) : nullptr,
                            rtr_out1 ? static_cast<float*>(rtr_out1->native_handle()) : nullptr,
@@ -2678,31 +2679,67 @@ public:
                                    Buffer& h_out, Buffer& y_out,
                                    uint32_t rows, uint32_t cols,
                                    float post_eps, float pre_eps, bool add_one,
-                                   bool emit_f16_preq) override {
+                                   bool emit_f16_preq,
+                                   float layer_scalar = 1.0f,
+                                   bool emit_q8_preq = false,
+                                   bool skip_prenorm = false,
+                                   int post_add_one_override = -1) override {
         if (rows == 0 || cols == 0) return Status::ok();
         (void)hipSetDevice(dev_id_);
         uint2* f16_ptr = nullptr;
+        RadGgmlQ8_1* q8_ptr = nullptr;
         PreqSlot* s = nullptr;
-        if (emit_f16_preq && mma_kind_ == si::gpu::GpuMmaKind::Rdna3Wmma &&
-            rows >= 1u && rows <= 6u && (cols & 31u) == 0u) {
-            const std::size_t need_b = static_cast<std::size_t>(rows) * cols * sizeof(uint16_t);
-            s = preq_alloc(y_out.native_handle(), need_b);
-            if (s) f16_ptr = static_cast<uint2*>(s->buf->native_handle());
+        if (!skip_prenorm) {
+            if (emit_f16_preq && mma_kind_ == si::gpu::GpuMmaKind::Rdna3Wmma &&
+                rows >= 1u && rows <= 6u && (cols & 31u) == 0u) {
+                const std::size_t need_b = static_cast<std::size_t>(rows) * cols * sizeof(uint16_t);
+                s = preq_alloc(y_out.native_handle(), need_b);
+                if (s) f16_ptr = static_cast<uint2*>(s->buf->native_handle());
+            } else if (emit_q8_preq && rows >= 1u && rows <= 6u &&
+                       (cols & 31u) == 0u && cols <= 8192u) {
+                const std::size_t need_b = static_cast<std::size_t>(rows) * (cols >> 5u) * sizeof(RadGgmlQ8_1);
+                s = preq_alloc(y_out.native_handle(), need_b);
+                if (s) q8_ptr = static_cast<RadGgmlQ8_1*>(s->buf->native_handle());
+            }
         }
+        const uint32_t post_a1 = (post_add_one_override >= 0) ? (post_add_one_override != 0 ? 1u : 0u) : (add_one ? 1u : 0u);
+        const uint32_t pre_a1  = add_one ? 1u : 0u;
         hipLaunchKernelGGL(si::gpu::k_postnorm_add_prenorm, dim3(rows), dim3(512u), 0, stream_->handle(),
                            static_cast<const float*>(x.native_handle()),
                            static_cast<const float*>(h_in.native_handle()),
                            static_cast<const float*>(w_post.native_handle()),
-                           static_cast<const float*>(w_pre.native_handle()),
+                           skip_prenorm ? nullptr : static_cast<const float*>(w_pre.native_handle()),
                            static_cast<float*>(h_out.native_handle()),
-                           static_cast<float*>(y_out.native_handle()),
-                           f16_ptr, rows, cols, post_eps, pre_eps, add_one ? 1u : 0u);
+                           skip_prenorm ? nullptr : static_cast<float*>(y_out.native_handle()),
+                           f16_ptr, q8_ptr, rows, cols, post_eps, pre_eps, post_a1, pre_a1, layer_scalar);
         preq_invalidate(h_out.native_handle());
-        if (f16_ptr) {
-            preq_commit(s, y_out.native_handle(), rows, cols, 3u);
-        } else {
-            preq_invalidate(y_out.native_handle());
+        if (!skip_prenorm) {
+            if (f16_ptr) {
+                preq_commit(s, y_out.native_handle(), rows, cols, 3u);
+            } else if (q8_ptr) {
+                preq_commit(s, y_out.native_handle(), rows, cols, 1u);
+            } else {
+                preq_invalidate(y_out.native_handle());
+            }
         }
+        return check_launch();
+    }
+
+    Status op_gemv_f32_gelu_mul(Stream&,
+                                const Buffer& a, const Buffer& b,
+                                const Buffer& u, uint32_t u_off, uint32_t u_stride,
+                                Buffer& out, uint32_t M, uint32_t N, uint32_t K) override {
+        if (M == 0u || M > 8u || N == 0u || K == 0u || (K & 3u) != 0u) {
+            return Status::unimplemented("hip op_gemv_f32_gelu_mul fallback");
+        }
+        (void)hipSetDevice(dev_id_);
+        preq_invalidate(out.native_handle());
+        hipLaunchKernelGGL(si::gpu::k_gemv_f32_gelu_mul, dim3(N, M), dim3(128u), 0, stream_->handle(),
+                           static_cast<const float*>(a.native_handle()),
+                           static_cast<const float*>(b.native_handle()),
+                           static_cast<const float*>(u.native_handle()),
+                           static_cast<float*>(out.native_handle()),
+                           N, K, u_off, u_stride);
         return check_launch();
     }
 
@@ -3523,6 +3560,31 @@ public:
             int32_t* act_exp_ptr = use_compact ? static_cast<int32_t*>(moe_active_exp_->native_handle()) : nullptr;
             const uint32_t gy_exps = use_compact ? max_active : eff_E;
 
+            // Prepare 2-stream overlap for Qwen4-35B shared-expert gate+up+silu || MoE!
+            // Record aux_fork_ev_ right now (after x_q8_ptr is ready on stream_, before MoE starts),
+            // enqueue MoE first on stream_ (longer arm), then enqueue shexp_gu on aux_stream_ (shorter arm),
+            // and join aux_stream_ right before shexp_down_add writes into out.
+            bool shexp_aux_forked = false;
+            hipStream_t shexp_gu_stream = stream_->handle();
+            if (want_shexp && x_q8_ptr && x.native_handle() != out.native_handle() &&
+                p.M >= 2u && p.M <= 8u && p.shexp_ff <= 512u) {
+                const std::size_t sa_bytes = static_cast<std::size_t>(p.M) * p.shexp_ff * sizeof(float);
+                if (!shexp_act_ || shexp_act_->size_bytes() < sa_bytes) {
+                    auto b = allocate(sa_bytes, MemDomain::DeviceLocal);
+                    if (!b) return b.status();
+                    shexp_act_ = std::move(*b);
+                }
+                if (!shexp_scale_) {
+                    auto b = allocate(64u, MemDomain::DeviceLocal);
+                    if (!b) return b.status();
+                    shexp_scale_ = std::move(*b);
+                }
+                if (aux_stream() && fork_aux_stream().is_ok()) {
+                    shexp_aux_forked = true;
+                    shexp_gu_stream = aux_stream_->handle();
+                }
+            }
+
             const bool use_split_mx_pre = p.split_mxfp4 && p.non_gated && !host_up_exps && !host_down_exps &&
                                           mma_kind_ == si::gpu::GpuMmaKind::Rdna3Wmma && p.H <= 1024u && (p.H & 31u) == 0u &&
                                           (p.FF & 31u) == 0u && p.FF <= 2048u;
@@ -4040,7 +4102,7 @@ public:
                 if (p.M >= 2u && p.M <= 8u && p.shexp_ff <= 512u) {
                     if (p.M >= 2u && p.M <= 6u) {
                         auto launch_sh4w = [&]<uint32_t MF>() {
-                            si::gpu::k_shexp_gu_silu_sg_q8_0_msmall_4w<MF><<<dim3(p.shexp_ff + 1u), dim3(128u), 0, stream_->handle()>>>(
+                            si::gpu::k_shexp_gu_silu_sg_q8_0_msmall_4w<MF><<<dim3(p.shexp_ff + 1u), dim3(128u), 0, shexp_gu_stream>>>(
                                 x_q8_ptr, static_cast<const float*>(x.native_handle()),
                                 static_cast<const uint8_t*>(shexp_gate->native_handle()),
                                 static_cast<const uint8_t*>(shexp_up->native_handle()),
@@ -4054,7 +4116,7 @@ public:
                         else launch_sh4w.template operator()<6u>();
                     } else {
                         hipLaunchKernelGGL(si::gpu::k_shexp_gu_silu_sg_q8_0_msmall,
-                                           dim3(((p.shexp_ff + 1u) / 2u) + 1u), dim3(64u), 0, stream_->handle(),
+                                           dim3(((p.shexp_ff + 1u) / 2u) + 1u), dim3(64u), 0, shexp_gu_stream,
                                            x_q8_ptr, static_cast<const float*>(x.native_handle()),
                                            static_cast<const uint8_t*>(shexp_gate->native_handle()),
                                            static_cast<const uint8_t*>(shexp_up->native_handle()),
@@ -4063,6 +4125,10 @@ public:
                     }
                     st = check_launch();
                     if (!st) return st;
+                    if (shexp_aux_forked) {
+                        st = join_aux_stream();
+                        if (!st) return st;
+                    }
                     if (p.M >= 2u && p.M <= 6u && p.shexp_ff == 256u) {
                         auto launch_shdn = [&]<uint32_t MF>() {
                             si::gpu::k_shexp_down_add_q8_0_msmall_sff256<MF><<<dim3((p.H + 15u) / 16u), dim3(256u), 0, stream_->handle()>>>(

@@ -558,14 +558,15 @@ public:
         Buffer* rtr_out0 = nullptr, Buffer* rtr_out1 = nullptr,
         const Buffer* w_pre2_0 = nullptr, const Buffer* w_pre2_1 = nullptr,
         Buffer* exp_out0 = nullptr, Buffer* exp_out1 = nullptr,
-        bool emit_exp_q8 = false, bool emit_exp_f16 = false, float layer_scalar = 1.0f) {
+        bool emit_exp_q8 = false, bool emit_exp_f16 = false, float layer_scalar = 1.0f,
+        bool skip_prenorm = false) {
         (void)peer; (void)x0; (void)x1; (void)h_in0; (void)h_in1;
         (void)w_post0; (void)w_post1; (void)w_pre0; (void)w_pre1;
         (void)h_out0; (void)h_out1; (void)y_out0; (void)y_out1;
         (void)rows; (void)cols; (void)post_eps; (void)pre_eps; (void)add_one; (void)emit_f16_preq;
         (void)emit_q8_preq; (void)w_rtr0; (void)w_rtr1; (void)rtr_out0; (void)rtr_out1;
         (void)w_pre2_0; (void)w_pre2_1; (void)exp_out0; (void)exp_out1; (void)emit_exp_q8;
-        (void)emit_exp_f16; (void)layer_scalar;
+        (void)emit_exp_f16; (void)layer_scalar; (void)skip_prenorm;
         return Status::unimplemented(info().id + ": op_allreduce_postnorm_add_prenorm_peer_pair not implemented");
     }
 
@@ -752,18 +753,33 @@ public:
         return Status::unimplemented(info().id + ": op_fused_qkvg not implemented");
     }
 
-    // Fused sandwich post-norm + residual add + next pre-norm (+ optional FP16x2 prequant).
+    // Fused sandwich post-norm + residual add (+ optional layer_scalar) + optional next pre-norm (+ FP16x2/Q8_1 prequant).
     virtual Status op_postnorm_add_prenorm(Stream& stream,
                                            const Buffer& x, const Buffer& h_in,
                                            const Buffer& w_post, const Buffer& w_pre,
                                            Buffer& h_out, Buffer& y_out,
                                            uint32_t rows, uint32_t cols,
                                            float post_eps, float pre_eps, bool add_one,
-                                           bool emit_f16_preq) {
+                                           bool emit_f16_preq,
+                                           float layer_scalar = 1.0f,
+                                           bool emit_q8_preq = false,
+                                           bool skip_prenorm = false,
+                                           int post_add_one_override = -1) {
         (void)stream; (void)x; (void)h_in; (void)w_post; (void)w_pre;
         (void)h_out; (void)y_out; (void)rows; (void)cols;
         (void)post_eps; (void)pre_eps; (void)add_one; (void)emit_f16_preq;
+        (void)layer_scalar; (void)emit_q8_preq; (void)skip_prenorm; (void)post_add_one_override;
         return Status::unimplemented(info().id + ": op_postnorm_add_prenorm not implemented");
+    }
+
+    // Fused F32 GEMV + GeLU(gate) * strided U slice (eliminates PLE slice copy + gate GEMV + GeLU*mul).
+    virtual Status op_gemv_f32_gelu_mul(Stream& stream,
+                                        const Buffer& a, const Buffer& b,
+                                        const Buffer& u, uint32_t u_off, uint32_t u_stride,
+                                        Buffer& out, uint32_t M, uint32_t N, uint32_t K) {
+        (void)stream; (void)a; (void)b; (void)u; (void)u_off; (void)u_stride;
+        (void)out; (void)M; (void)N; (void)K;
+        return Status::unimplemented(info().id + ": op_gemv_f32_gelu_mul not implemented");
     }
 
     // Optional fused Q + K + V projections sharing one input quantization & parallel barrier.

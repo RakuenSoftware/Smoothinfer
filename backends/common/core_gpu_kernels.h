@@ -688,6 +688,40 @@ k_gemv_f32_tb_mb(const float* __restrict__ A, const float* __restrict__ B, float
     }
 }
 
+// Fused F32 GEMV + GeLU(gate) * strided U slice (Gemma 4 PLE: eliminates slice copy + gate GEMV + GeLU*mul).
+// Grid = (N, M), block = 128 (4 warps per row), K % 4 == 0.
+__global__ void __launch_bounds__(128)
+k_gemv_f32_gelu_mul(const float* __restrict__ A, const float* __restrict__ B,
+                    const float* __restrict__ U, float* __restrict__ C,
+                    uint32_t N, uint32_t K, uint32_t u_off, uint32_t u_stride) {
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t warp = tid >> 5u;
+    const uint32_t lane = tid & 31u;
+    const uint32_t col  = blockIdx.x;
+    const uint32_t m    = blockIdx.y;
+    if (col >= N) return;
+    const uint32_t k4 = K >> 2u;
+    const float4* a4 = reinterpret_cast<const float4*>(A + static_cast<std::size_t>(m) * K);
+    const float4* b4 = reinterpret_cast<const float4*>(B + static_cast<std::size_t>(col) * K);
+    float acc = 0.0f;
+    for (uint32_t i = tid; i < k4; i += 128u) {
+        const float4 av = a4[i];
+        const float4 bv = b4[i];
+        acc = fmaf(av.x, bv.x, fmaf(av.y, bv.y, fmaf(av.z, bv.z, fmaf(av.w, bv.w, acc))));
+    }
+    acc = subwarp32_sum(acc);
+    __shared__ float s_w[4];
+    if (lane == 0u) s_w[warp] = acc;
+    __syncthreads();
+    if (tid == 0u) {
+        const float g = s_w[0] + s_w[1] + s_w[2] + s_w[3];
+        const float inner = 0.7978845608028654f * (g + 0.044715f * g * g * g);
+        const float act = 0.5f * g * (1.0f + tanhf(inner));
+        C[static_cast<std::size_t>(m) * N + col] =
+            act * U[static_cast<std::size_t>(m) * u_stride + u_off + col];
+    }
+}
+
 // Warp-coalesced float4 F32 GEMV for decode / small-M (trans_b=true, K%4==0).
 __global__ void __launch_bounds__(128)
 k_gemv_f32_tb(const float* __restrict__ A, const float* __restrict__ B, float* __restrict__ C,
@@ -960,8 +994,11 @@ k_postnorm_add_prenorm(const float* __restrict__ x, const float* __restrict__ h_
                        const float* __restrict__ w_post, const float* __restrict__ w_pre,
                        float* __restrict__ h_out, float* __restrict__ y_out,
                        uint2* __restrict__ y_f16_u2,
+                       RadGgmlQ8_1* __restrict__ y_q8,
                        uint32_t rows, uint32_t cols,
-                       float post_eps, float pre_eps, uint32_t add_one) {
+                       float post_eps, float pre_eps,
+                       uint32_t post_add_one, uint32_t pre_add_one,
+                       float layer_scalar = 1.0f) {
     const uint32_t row = blockIdx.x;
     if (row >= rows) return;
     __shared__ float s_warp[16];
@@ -975,8 +1012,9 @@ k_postnorm_add_prenorm(const float* __restrict__ x, const float* __restrict__ h_
     const float4* wp4 = reinterpret_cast<const float4*>(w_post);
     const float4* wn4 = reinterpret_cast<const float4*>(w_pre);
     float4* ho4 = reinterpret_cast<float4*>(h_out + base);
-    float4* yo4 = reinterpret_cast<float4*>(y_out + base);
+    float4* yo4 = y_out ? reinterpret_cast<float4*>(y_out + base) : nullptr;
     uint2* f16_row = y_f16_u2 ? (y_f16_u2 + static_cast<std::size_t>(row) * c4) : nullptr;
+    RadGgmlQ8_1* q8_row = y_q8 ? (y_q8 + static_cast<std::size_t>(row) * (cols >> 5u)) : nullptr;
 
     auto pk_u2 = [](float4 v) -> uint2 {
         const __half2 h0 = __floats2half2_rn(v.x, v.y);
@@ -1019,7 +1057,7 @@ k_postnorm_add_prenorm(const float* __restrict__ x, const float* __restrict__ h_
                 const float4 hv = h4[c];
                 const float4 wp = wp4[c];
                 float4 nh;
-                if (add_one) {
+                if (post_add_one) {
                     nh = make_float4(fmaf(xv.x * inv_post, 1.0f + wp.x, hv.x),
                                      fmaf(xv.y * inv_post, 1.0f + wp.y, hv.y),
                                      fmaf(xv.z * inv_post, 1.0f + wp.z, hv.z),
@@ -1030,11 +1068,16 @@ k_postnorm_add_prenorm(const float* __restrict__ x, const float* __restrict__ h_
                                      fmaf(xv.z * inv_post, wp.z, hv.z),
                                      fmaf(xv.w * inv_post, wp.w, hv.w));
                 }
+                if (layer_scalar != 1.0f) {
+                    nh = make_float4(nh.x * layer_scalar, nh.y * layer_scalar,
+                                     nh.z * layer_scalar, nh.w * layer_scalar);
+                }
                 hr[k] = nh;
                 ho4[c] = nh;
                 ss_h = fmaf(nh.x, nh.x, fmaf(nh.y, nh.y, fmaf(nh.z, nh.z, fmaf(nh.w, nh.w, ss_h))));
             }
         }
+        if (!w_pre || !y_out) return;
         ss_h = subwarp32_sum(ss_h);
         if (lane == 0u) s_warp[warp] = ss_h;
         __syncthreads();
@@ -1054,7 +1097,7 @@ k_postnorm_add_prenorm(const float* __restrict__ x, const float* __restrict__ h_
                 const float4 nh = hr[k];
                 const float4 wn = wn4[c];
                 float4 yv;
-                if (add_one) {
+                if (pre_add_one) {
                     yv = make_float4(nh.x * inv_pre * (1.0f + wn.x), nh.y * inv_pre * (1.0f + wn.y),
                                      nh.z * inv_pre * (1.0f + wn.z), nh.w * inv_pre * (1.0f + wn.w));
                 } else {
@@ -1063,6 +1106,7 @@ k_postnorm_add_prenorm(const float* __restrict__ x, const float* __restrict__ h_
                 }
                 yo4[c] = yv;
                 if (f16_row) f16_row[c] = pk_u2(yv);
+                if (q8_row) q8_1_emit_8lane_f4(yv, &q8_row[c >> 3u], c & 7u);
             }
         }
         return;
@@ -1086,11 +1130,13 @@ k_postnorm_add_prenorm(const float* __restrict__ x, const float* __restrict__ h_
 
     float ss_h = 0.0f;
     for (uint32_t c = tid; c < cols; c += 512u) {
-        const float wp = add_one ? (1.0f + w_post[c]) : w_post[c];
-        const float nh = fmaf(x[base + c] * inv_post, wp, h_in[base + c]);
+        const float wp = post_add_one ? (1.0f + w_post[c]) : w_post[c];
+        float nh = fmaf(x[base + c] * inv_post, wp, h_in[base + c]);
+        if (layer_scalar != 1.0f) nh *= layer_scalar;
         h_out[base + c] = nh;
         ss_h = fmaf(nh, nh, ss_h);
     }
+    if (!w_pre || !y_out) return;
     ss_h = subwarp32_sum(ss_h);
     if (lane == 0u) s_warp[warp] = ss_h;
     __syncthreads();
@@ -1103,7 +1149,7 @@ k_postnorm_add_prenorm(const float* __restrict__ x, const float* __restrict__ h_
     const float inv_pre = s_warp[0];
 
     for (uint32_t c = tid; c < cols; c += 512u) {
-        const float wn = add_one ? (1.0f + w_pre[c]) : w_pre[c];
+        const float wn = pre_add_one ? (1.0f + w_pre[c]) : w_pre[c];
         const float yv = h_out[base + c] * inv_pre * wn;
         y_out[base + c] = yv;
         if (y_f16_u2) reinterpret_cast<__half*>(y_f16_u2)[base + c] = __float2half(yv);

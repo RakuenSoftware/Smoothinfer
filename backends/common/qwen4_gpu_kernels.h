@@ -12594,26 +12594,7 @@ k_moe_grouped_up_relu_sqr_mxfp4_split_rdna3(const uint32_t* __restrict__ X_f16x2
             const uint4 w4 = rdna3_ld_u4_nt(nib_row + lane);
             const float w_scale = e8m0_to_f32_full_gpu(__builtin_nontemporal_load(sc_row + lane));
             const uint4* x4 = reinterpret_cast<const uint4*>(X_f16x2 + static_cast<std::size_t>(tok_m) * h_pairs + (lane << 4u));
-            const uint4 x0 = x4[0], x1 = x4[1], x2 = x4[2], x3 = x4[3];
-            float d0 = 0.0f, d1 = 0.0f;
-            d0 = rdna3_fdot2_u32(rdna3_e2m1_strided_pair_s14(w4.x),        x0.x, d0);
-            d1 = rdna3_fdot2_u32(rdna3_e2m1_strided_pair_s14(w4.x >> 16u), x0.y, d1);
-            d0 = rdna3_fdot2_u32(rdna3_e2m1_strided_pair_s14(w4.y),        x0.z, d0);
-            d1 = rdna3_fdot2_u32(rdna3_e2m1_strided_pair_s14(w4.y >> 16u), x0.w, d1);
-            d0 = rdna3_fdot2_u32(rdna3_e2m1_strided_pair_s14(w4.z),        x1.x, d0);
-            d1 = rdna3_fdot2_u32(rdna3_e2m1_strided_pair_s14(w4.z >> 16u), x1.y, d1);
-            d0 = rdna3_fdot2_u32(rdna3_e2m1_strided_pair_s14(w4.w),        x1.z, d0);
-            d1 = rdna3_fdot2_u32(rdna3_e2m1_strided_pair_s14(w4.w >> 16u), x1.w, d1);
-
-            d0 = rdna3_fdot2_u32(rdna3_e2m1_strided_pair_s14(w4.x >>  4u), x2.x, d0);
-            d1 = rdna3_fdot2_u32(rdna3_e2m1_strided_pair_s14(w4.x >> 20u), x2.y, d1);
-            d0 = rdna3_fdot2_u32(rdna3_e2m1_strided_pair_s14(w4.y >>  4u), x2.z, d0);
-            d1 = rdna3_fdot2_u32(rdna3_e2m1_strided_pair_s14(w4.y >> 20u), x2.w, d1);
-            d0 = rdna3_fdot2_u32(rdna3_e2m1_strided_pair_s14(w4.z >>  4u), x3.x, d0);
-            d1 = rdna3_fdot2_u32(rdna3_e2m1_strided_pair_s14(w4.z >> 20u), x3.y, d1);
-            d0 = rdna3_fdot2_u32(rdna3_e2m1_strided_pair_s14(w4.w >>  4u), x3.z, d0);
-            d1 = rdna3_fdot2_u32(rdna3_e2m1_strided_pair_s14(w4.w >> 20u), x3.w, d1);
-            acc = w_scale * (d0 + d1);
+            acc = w_scale * rdna3_mxfp4_dot32_f16x2_s14_regs(w4, x4[0], x4[1], x4[2], x4[3]);
         }
         const float v = subwarp32_sum(acc) * 16384.0f;
         if (lane == 0u) {
@@ -12680,28 +12661,7 @@ k_moe_grouped_up_relu_sqr_mxfp4_split_rdna3(const uint32_t* __restrict__ X_f16x2
 #if SI_HIP_HAS_RDNA3_FDOT2
 // Returns dot(e2m1 * 2^-14, a_f16x2); caller folds 16384.0f into final output scale!
 __device__ __forceinline__ float rdna3_mxfp4_u4_dot_f16x2_4(uint4 w4, const uint4* a4) {
-    const uint4 a0 = a4[0];
-    const uint4 a1 = a4[1];
-    float d0 = 0.0f, d1 = 0.0f;
-    d0 = rdna3_fdot2_u32(rdna3_e2m1_strided_pair_s14(w4.x),        a0.x, d0);
-    d1 = rdna3_fdot2_u32(rdna3_e2m1_strided_pair_s14(w4.x >> 16u), a0.y, d1);
-    d0 = rdna3_fdot2_u32(rdna3_e2m1_strided_pair_s14(w4.y),        a0.z, d0);
-    d1 = rdna3_fdot2_u32(rdna3_e2m1_strided_pair_s14(w4.y >> 16u), a0.w, d1);
-    const uint4 a2 = a4[2];
-    d0 = rdna3_fdot2_u32(rdna3_e2m1_strided_pair_s14(w4.z),        a1.x, d0);
-    d1 = rdna3_fdot2_u32(rdna3_e2m1_strided_pair_s14(w4.z >> 16u), a1.y, d1);
-    d0 = rdna3_fdot2_u32(rdna3_e2m1_strided_pair_s14(w4.w),        a1.z, d0);
-    d1 = rdna3_fdot2_u32(rdna3_e2m1_strided_pair_s14(w4.w >> 16u), a1.w, d1);
-    const uint4 a3 = a4[3];
-    d0 = rdna3_fdot2_u32(rdna3_e2m1_strided_pair_s14(w4.x >>  4u), a2.x, d0);
-    d1 = rdna3_fdot2_u32(rdna3_e2m1_strided_pair_s14(w4.x >> 20u), a2.y, d1);
-    d0 = rdna3_fdot2_u32(rdna3_e2m1_strided_pair_s14(w4.y >>  4u), a2.z, d0);
-    d1 = rdna3_fdot2_u32(rdna3_e2m1_strided_pair_s14(w4.y >> 20u), a2.w, d1);
-    d0 = rdna3_fdot2_u32(rdna3_e2m1_strided_pair_s14(w4.z >>  4u), a3.x, d0);
-    d1 = rdna3_fdot2_u32(rdna3_e2m1_strided_pair_s14(w4.z >> 20u), a3.y, d1);
-    d0 = rdna3_fdot2_u32(rdna3_e2m1_strided_pair_s14(w4.w >>  4u), a3.z, d0);
-    d1 = rdna3_fdot2_u32(rdna3_e2m1_strided_pair_s14(w4.w >> 20u), a3.w, d1);
-    return d0 + d1;
+    return rdna3_mxfp4_dot32_f16x2_s14_regs(w4, a4[0], a4[1], a4[2], a4[3]);
 }
 #endif
 
