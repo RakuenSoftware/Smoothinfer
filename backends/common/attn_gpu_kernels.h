@@ -795,7 +795,7 @@ __device__ __forceinline__ void kv_nvfp4_2_to_f32(uint32_t pk8, float* dst, cons
 #endif
 }
 
-template <uint32_t HD, uint32_t KV_DT, bool EMIT_Q8 = false>
+template <uint32_t HD, uint32_t KV_DT, bool EMIT_Q8 = false, bool GQA_GT8 = true>
 __global__ void __launch_bounds__(256)
 k_attention_splitk_gqa(const float* __restrict__ Q, const uint32_t* __restrict__ K,
                        const uint32_t* __restrict__ V, float* __restrict__ PartialO,
@@ -874,20 +874,50 @@ k_attention_splitk_gqa(const float* __restrict__ Q, const uint32_t* __restrict__
 #endif
 
     const bool has_h0 = (warp < gqa);
-    const bool has_h1 = (warp + 8u < gqa);
+    const bool has_h1 = GQA_GT8 && (warp + 8u < gqa);
     const uint32_t h0 = kv_h * gqa + warp;
     const uint32_t h1 = h0 + 8u;
     const uint32_t d0 = lane * kEpl;
 
-    float q0[kEpl], q1[kEpl];
-    float o0[kEpl], o1[kEpl];
+    constexpr uint32_t kEpl1 = GQA_GT8 ? kEpl : 1u;
+    constexpr bool kUseF16Dot = false;
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN__)
+    using attn_v2hf = __fp16 __attribute__((ext_vector_type(2)));
+    auto attn_u2h = [](uint32_t u) -> attn_v2hf { union { uint32_t i; attn_v2hf h; } c; c.i = u; return c.h; };
+    constexpr uint32_t kQ0F32 = kUseF16Dot ? 1u : kEpl;
+    constexpr uint32_t kQ0H2  = kUseF16Dot ? (kEpl >> 1u) : 1u;
+    float q0[kQ0F32];
+    attn_v2hf q0_h[kQ0H2];
+#else
+    float q0[kEpl];
+#endif
+    float q1[kEpl1];
+    float o0[kEpl], o1[kEpl1];
     #pragma unroll
     for (uint32_t e = 0u; e < kEpl; ++e) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN__)
+        if constexpr (!kUseF16Dot) {
+            q0[e] = has_h0 ? Q[q_off + static_cast<std::size_t>(h0) * HD + d0 + e] : 0.0f;
+        }
+#else
         q0[e] = has_h0 ? Q[q_off + static_cast<std::size_t>(h0) * HD + d0 + e] : 0.0f;
-        q1[e] = has_h1 ? Q[q_off + static_cast<std::size_t>(h1) * HD + d0 + e] : 0.0f;
+#endif
+        if constexpr (GQA_GT8) {
+            q1[e] = has_h1 ? Q[q_off + static_cast<std::size_t>(h1) * HD + d0 + e] : 0.0f;
+            o1[e] = 0.0f;
+        }
         o0[e] = 0.0f;
-        o1[e] = 0.0f;
     }
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN__)
+    if constexpr (kUseF16Dot) {
+        #pragma unroll
+        for (uint32_t p = 0u; p < (kEpl >> 1u); ++p) {
+            const float a0 = has_h0 ? Q[q_off + static_cast<std::size_t>(h0) * HD + d0 + p * 2u + 0u] : 0.0f;
+            const float a1 = has_h0 ? Q[q_off + static_cast<std::size_t>(h0) * HD + d0 + p * 2u + 1u] : 0.0f;
+            q0_h[p] = attn_v2hf{static_cast<__fp16>(a0), static_cast<__fp16>(a1)};
+        }
+    }
+#endif
 
     float m0 = -3.402823466e+38f, l0 = 0.0f;
     float m1 = -3.402823466e+38f, l1 = 0.0f;
@@ -1005,17 +1035,22 @@ k_attention_splitk_gqa(const float* __restrict__ Q, const uint32_t* __restrict__
                         kv_nvfp4_2_to_f32(pk, kv_reg, s_fp4);
                     }
                 } else if constexpr (KV_DT == 1u) {
-                    #pragma unroll
-                    for (uint32_t p = 0u; p < (kEpl >> 1u); ++p) {
-                        const uint32_t pk = s_K[kt][lane * (kEpl >> 1u) + p];
-#if defined(__HIPCC__)
-                        const float2 f2 = make_float2(kv_f16_to_f32(pk & 0xFFFFu), kv_f16_to_f32(pk >> 16u));
-#else
-                        const half2 h2 = *reinterpret_cast<const half2*>(&pk);
-                        const float2 f2 = __half22float2(h2);
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN__)
+                    if constexpr (!kUseF16Dot || GQA_GT8)
 #endif
-                        kv_reg[p * 2u + 0u] = f2.x;
-                        kv_reg[p * 2u + 1u] = f2.y;
+                    {
+                        #pragma unroll
+                        for (uint32_t p = 0u; p < (kEpl >> 1u); ++p) {
+                            const uint32_t pk = s_K[kt][lane * (kEpl >> 1u) + p];
+#if defined(__HIPCC__)
+                            const float2 f2 = make_float2(kv_f16_to_f32(pk & 0xFFFFu), kv_f16_to_f32(pk >> 16u));
+#else
+                            const half2 h2 = *reinterpret_cast<const half2*>(&pk);
+                            const float2 f2 = __half22float2(h2);
+#endif
+                            kv_reg[p * 2u + 0u] = f2.x;
+                            kv_reg[p * 2u + 1u] = f2.y;
+                        }
                     }
                 } else {
                     #pragma unroll
@@ -1026,10 +1061,29 @@ k_attention_splitk_gqa(const float* __restrict__ Q, const uint32_t* __restrict__
 
                 float d0_acc = 0.0f;
                 float d1_acc = 0.0f;
-                #pragma unroll
-                for (uint32_t e = 0u; e < kEpl; ++e) {
-                    d0_acc = fmaf(q0[e], kv_reg[e], d0_acc);
-                    if (has_h1) d1_acc = fmaf(q1[e], kv_reg[e], d1_acc);
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN__)
+                if constexpr (kUseF16Dot) {
+                    #pragma unroll
+                    for (uint32_t p = 0u; p < (kEpl >> 1u); ++p) {
+                        const uint32_t pk = s_K[kt][lane * (kEpl >> 1u) + p];
+                        d0_acc = __builtin_amdgcn_fdot2(q0_h[p], attn_u2h(pk), d0_acc, false);
+                    }
+                    if constexpr (GQA_GT8) {
+                        if (has_h1) {
+                            #pragma unroll
+                            for (uint32_t e = 0u; e < kEpl; ++e) d1_acc = fmaf(q1[e], kv_reg[e], d1_acc);
+                        }
+                    }
+                } else
+#endif
+                {
+                    #pragma unroll
+                    for (uint32_t e = 0u; e < kEpl; ++e) {
+                        d0_acc = fmaf(q0[e], kv_reg[e], d0_acc);
+                        if constexpr (GQA_GT8) {
+                            if (has_h1) d1_acc = fmaf(q1[e], kv_reg[e], d1_acc);
+                        }
+                    }
                 }
                 if constexpr (KV_DT == 5u) {
                     const float eff_s = s_keff[kt][d0 >> 4u];
@@ -1156,7 +1210,7 @@ k_attention_splitk_gqa(const float* __restrict__ Q, const uint32_t* __restrict__
                 #pragma unroll
                 for (uint32_t e = 0u; e < kEpl; ++e) {
                     o0[e] = fmaf(o0[e], a0_w, p0_v * kv_reg[e]);
-                    if (has_h1) o1[e] = fmaf(o1[e], a1_w, p1_v * kv_reg[e]);
+                    if constexpr (GQA_GT8) { if (has_h1) o1[e] = fmaf(o1[e], a1_w, p1_v * kv_reg[e]); }
                 }
             }
         }
@@ -1334,7 +1388,7 @@ k_attention_splitk_gqa(const float* __restrict__ Q, const uint32_t* __restrict__
 
     if (single_pass) {
         if (has_h0) store_head(h0, o0, (l0 > 0.0f) ? (1.0f / l0) : 0.0f);
-        if (has_h1) store_head(h1, o1, (l1 > 0.0f) ? (1.0f / l1) : 0.0f);
+        if constexpr (GQA_GT8) { if (has_h1) store_head(h1, o1, (l1 > 0.0f) ? (1.0f / l1) : 0.0f); }
         return;
     }
 
@@ -1365,7 +1419,7 @@ k_attention_splitk_gqa(const float* __restrict__ Q, const uint32_t* __restrict__
             }
         }
     }
-    if (has_h1) {
+    if constexpr (GQA_GT8) if (has_h1) {
         const std::size_t slot1 = slot_off + static_cast<std::size_t>(h1) * num_splits + sp;
         if (lane == 0u) {
             PartialML[slot1 * 2u + 0u] = (l1 > 0.0f) ? (use_softcap ? m1 : (m1 * kLn2)) : -3.402823466e+38f;

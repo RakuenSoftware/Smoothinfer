@@ -3645,7 +3645,8 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_tp2(
                                        (cfg_.parallel_dense_and_moe && lws[0]->shexp_up.buf && lws[0]->shexp_up.dtype == DType::Q8_0)));
                 const bool want_g4_rtr = (cfg_.parallel_dense_and_moe && cfg_.gemma4_router && lws[0]->moe_router_scale.buf && lws[1]->moe_router_scale.buf);
                 const bool want_g4_pre2 = (cfg_.parallel_dense_and_moe && lws[0]->pre_ffn_norm_2.buf && lws[1]->pre_ffn_norm_2.buf);
-                const bool emit_exp_q8 = (want_g4_pre2 && seq_q <= 6u && (H & 31u) == 0u && lws[0]->moe_up_exps.dtype == DType::Q8_0);
+                const bool emit_exp_q8  = (want_g4_pre2 && seq_q <= 6u && (H & 31u) == 0u && lws[0]->moe_up_exps.dtype == DType::Q8_0);
+                const bool emit_exp_f16 = (want_g4_pre2 && seq_q <= 6u && (H & 31u) == 0u && lws[0]->moe_up_exps.dtype == DType::NVFP4_SPLIT);
                 const bool deferred_ar = (!lws[0]->is_gdn && seq_q >= 1u && seq_q <= 6u && H <= 8192u && (H & 7u) == 0u);
                 if (deferred_ar) {
                     BufferPtr hn_b[2], fn_b[2], rb_b[2], eb_b[2];
@@ -3682,7 +3683,7 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_tp2(
                         want_g4_pre2 ? lws[1]->pre_ffn_norm_2.buf.get() : nullptr,
                         want_g4_pre2 ? eb_b[0].get() : nullptr,
                         want_g4_pre2 ? eb_b[1].get() : nullptr,
-                        emit_exp_q8);
+                        emit_exp_q8, emit_exp_f16);
                     if (fst.is_ok()) {
                         ++stats_.all_reduce_collectives;
                         stats_.cross_device_bytes += h_bytes * 2u;
@@ -3814,6 +3815,15 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_tp2(
                         if (fg.is_ok()) fused_gu_done = true;
                         else if (fg.code() != StatusCode::Unimplemented) return fg;
                     }
+                    if (!fused_gu_done && seq_q == 1u && lw.ffn_gate.dtype == lw.ffn_up.dtype &&
+                        (lw.ffn_gate.dtype == DType::Q8_0 || lw.ffn_gate.dtype == DType::Q4_K) &&
+                        lw.ffn_gate.tensor_scale == 1.0f && lw.ffn_up.tensor_scale == 1.0f) {
+                        Status fg = devs[r]->op_fused_gate_up_silu(
+                            *streams[r], *ffn_norm_b[r], *lw.ffn_gate.buf, *lw.ffn_up.buf, **ab,
+                            1u, ff, H, lw.ffn_gate.dtype, lw.ffn_up.dtype, cfg_.use_gelu);
+                        if (fg.is_ok()) fused_gu_done = true;
+                        else if (fg.code() != StatusCode::Unimplemented) return fg;
+                    }
                     if (!fused_gu_done) {
                         auto gb = ensure_scratch(*devs[r], scs[r]->gate, ff_bytes);
                         if (!gb) return gb.status();
@@ -3845,7 +3855,7 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_tp2(
                                             {.M = seq_q, .N = H, .K = ff, .trans_b = true, .alpha = lw.ffn_down.tensor_scale, .b_dtype = lw.ffn_down.dtype, .reuse_a_preq = true}))) return st;
             }
             const bool fuse_ffn_shc = (cfg_.is_hc() && cfg_.hc_static && !lws[0]->post_ffn_norm.buf);
-            const bool try_fuse_ffn_p2p_sand = (!cfg_.is_hc() && !g4_ple_active_ && (lws[0]->layer_scalar == 1.0f) &&
+            const bool try_fuse_ffn_p2p_sand = (!cfg_.is_hc() && !g4_ple_active_ &&
                                                 lws[0]->post_ffn_norm.buf &&
                                                 (l + 1u < cfg_.num_layers) && !layers_[l + 1u].ple.active &&
                                                 layers_[l + 1u].attn_norm.buf &&
@@ -3876,29 +3886,17 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_tp2(
                 dense_out[r] = *so;
                 moe_out[r] = *mo;
 
-                // 1) TP-split dense MLP arm on ffn_norm_b[r]
-                bool multi_sgu = false;
-                if (seq_q <= 6u && lw.shexp_gate.dtype == DType::Q8_0 && lw.shexp_up.dtype == DType::Q8_0) {
-                    const Device::GemmMultiOut mouts[2] = {
-                        {lw.shexp_gate.buf.get(), sg->get(), sff, 0u, sff, DType::Q8_0, lw.shexp_gate.tensor_scale, 0.0f},
-                        {lw.shexp_up.buf.get(),   su->get(), sff, 0u, sff, DType::Q8_0, lw.shexp_up.tensor_scale,   0.0f},
-                    };
-                    if (devs[r]->op_gemm_multi(*streams[r], *ffn_norm_b[r], mouts, 2u, seq_q, H).is_ok()) multi_sgu = true;
+                // Fork aux_stream BEFORE launching MoE on primary stream so HIP Graph keeps the longer
+                // MoE arm on queue 1 (0 cross-queue fork/join delay!) and hides the shorter dense MLP arm on queue 2!
+                Stream* aux_s = nullptr;
+                if (seq_q == 1u && g4_rtr_pre2_fused && sff <= 1152u &&
+                    lw.shexp_gate.dtype == DType::Q8_0 && lw.shexp_up.dtype == DType::Q8_0 && lw.shexp_down.dtype == DType::Q8_0 &&
+                    lw.shexp_gate.tensor_scale == 1.0f && lw.shexp_up.tensor_scale == 1.0f &&
+                    devs[r]->aux_stream() != nullptr && devs[r]->fork_aux_stream().is_ok()) {
+                    aux_s = devs[r]->aux_stream();
                 }
-                if (!multi_sgu) {
-                    if (!(st = devs[r]->op_gemm(*streams[r], *ffn_norm_b[r], *lw.shexp_gate.buf, **sg,
-                                                {.M = seq_q, .N = sff, .K = H, .trans_b = true, .alpha = lw.shexp_gate.tensor_scale, .b_dtype = lw.shexp_gate.dtype, .reuse_a_preq = ffn_prenorm_done}))) return st;
-                    if (!(st = devs[r]->op_gemm(*streams[r], *ffn_norm_b[r], *lw.shexp_up.buf, **su,
-                                                {.M = seq_q, .N = sff, .K = H, .trans_b = true, .alpha = lw.shexp_up.tensor_scale, .b_dtype = lw.shexp_up.dtype, .reuse_a_preq = true}))) return st;
-                }
-                const bool silu_q8 = (seq_q <= 6u && lw.shexp_down.dtype == DType::Q8_0 && (sff & 31u) == 0u);
-                if (!(st = devs[r]->op_silu_mul(*streams[r], **sg, **su, **sa,
-                                                {.count = seq_q * sff, .gelu = cfg_.use_gelu,
-                                                 .emit_q8_preq = silu_q8, .preq_rows = seq_q, .preq_cols = sff}))) return st;
-                if (!(st = devs[r]->op_gemm(*streams[r], **sa, *lw.shexp_down.buf, *dense_out[r],
-                                            {.M = seq_q, .N = H, .K = sff, .trans_b = true, .alpha = lw.shexp_down.tensor_scale, .b_dtype = lw.shexp_down.dtype, .reuse_a_preq = silu_q8}))) return st;
 
-                // 2) Gemma 4 router on un-normed hs[r] + pre_ffn_norm_2 for MoE input (reuses fused attn P2P outputs when ready!)
+                // 1) Gemma 4 MoE arm FIRST on primary stream (critical path -> stays on primary HW queue!)
                 Buffer* rtr_in = ffn_norm_b[r].get();
                 Buffer* exp_in = ffn_norm_b[r].get();
                 if (cfg_.gemma4_router && lw.moe_router_scale.buf) {
@@ -3923,22 +3921,79 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_tp2(
                         exp_in = en2->get();
                     }
                 }
-                if (!(st = devs[r]->op_gemm(*streams[r], *rtr_in, *lw.moe_router.buf, **rl,
-                                            {.M = seq_q, .N = E, .K = H, .trans_b = true, .alpha = lw.moe_router.tensor_scale, .b_dtype = lw.moe_router.dtype}))) return st;
-
-                // 3) Expert-Parallel MoE (local 64 experts on each GPU!)
+                bool fused_rtr_ok = false;
+                BufferPtr r_tids, r_tw;
+                if (seq_q <= 6u && E <= 128u && !lw.moe_router_bias.buf) {
+                    const std::size_t tb = static_cast<std::size_t>(seq_q) * K_top * sizeof(int32_t);
+                    auto tid_or = ensure_scratch(*devs[r], scs[r]->moe_gpu_ids, tb);
+                    auto tw_or  = ensure_scratch(*devs[r], scs[r]->moe_gpu_w, tb);
+                    if (tid_or && tw_or) {
+                        Status rs = devs[r]->op_moe_router_topk(
+                            *streams[r], *rtr_in, *lw.moe_router.buf, **tid_or, **tw_or,
+                            seq_q, H, E, K_top, lw.moe_router.dtype, lw.moe_router.tensor_scale,
+                            cfg_.norm_topk_prob, lw.moe_per_expert_scale_dev.buf.get(),
+                            lw.tp_ep_start, lw.tp_ep_count);
+                        if (rs.is_ok()) {
+                            r_tids = *tid_or;
+                            r_tw = *tw_or;
+                            fused_rtr_ok = true;
+                        } else if (rs.code() != StatusCode::Unimplemented) return rs;
+                    }
+                }
+                if (!fused_rtr_ok) {
+                    if (!(st = devs[r]->op_gemm(*streams[r], *rtr_in, *lw.moe_router.buf, **rl,
+                                                {.M = seq_q, .N = E, .K = H, .trans_b = true, .alpha = lw.moe_router.tensor_scale, .b_dtype = lw.moe_router.dtype}))) return st;
+                }
                 const MoeFusedParams mp{
                     .M = seq_q, .H = H, .FF = lw.layer_moe_ffn_dim, .num_experts = E, .top_k = K_top,
-                    .norm_topk_prob = cfg_.norm_topk_prob, .gelu = cfg_.use_gelu,
+                    .norm_topk_prob = fused_rtr_ok ? false : cfg_.norm_topk_prob, .gelu = cfg_.use_gelu,
                     .gate_dtype = lw.moe_gate_exps.dtype, .up_dtype = lw.moe_up_exps.dtype, .down_dtype = lw.moe_down_exps.dtype,
-                    .post_topk_expert_scale = !lw.moe_per_expert_scale.empty(),
-                    .ep_start = lw.tp_ep_start, .ep_count = lw.tp_ep_count,
+                    .preselected_topk = fused_rtr_ok,
+                    .post_topk_expert_scale = fused_rtr_ok ? false : !lw.moe_per_expert_scale.empty(),
+                    .ep_start = fused_rtr_ok ? 0u : lw.tp_ep_start, .ep_count = fused_rtr_ok ? 0u : lw.tp_ep_count,
                 };
-                if (!(st = devs[r]->op_moe_fused_ffn(*streams[r], *exp_in, **rl,
+                if (!(st = devs[r]->op_moe_fused_ffn(*streams[r], *exp_in, fused_rtr_ok ? *r_tids : **rl,
                                                      *lw.moe_gate_exps.buf, *lw.moe_up_exps.buf,
                                                      *lw.moe_down_exps.buf, *moe_out[r], mp,
                                                      nullptr, nullptr, nullptr, nullptr,
-                                                     lw.moe_per_expert_scale_dev.buf.get()))) return st;
+                                                     fused_rtr_ok ? r_tw.get() : lw.moe_per_expert_scale_dev.buf.get()))) return st;
+
+                // 2) TP-split dense MLP arm SECOND on aux_stream (100% hidden behind MoE!)
+                Stream& shexp_s = aux_s ? *aux_s : *streams[r];
+                bool fused_sgu = false;
+                if (seq_q == 1u && lw.shexp_gate.dtype == DType::Q8_0 && lw.shexp_up.dtype == DType::Q8_0 &&
+                    lw.shexp_gate.tensor_scale == 1.0f && lw.shexp_up.tensor_scale == 1.0f) {
+                    Status fg = devs[r]->op_fused_gate_up_silu(
+                        shexp_s, *ffn_norm_b[r], *lw.shexp_gate.buf, *lw.shexp_up.buf, **sa,
+                        1u, sff, H, DType::Q8_0, DType::Q8_0, cfg_.use_gelu);
+                    if (fg.is_ok()) fused_sgu = true;
+                    else if (fg.code() != StatusCode::Unimplemented) return fg;
+                }
+                const bool silu_q8 = (seq_q <= 6u && lw.shexp_down.dtype == DType::Q8_0 && (sff & 31u) == 0u);
+                if (!fused_sgu) {
+                    bool multi_sgu = false;
+                    if (seq_q <= 6u && lw.shexp_gate.dtype == DType::Q8_0 && lw.shexp_up.dtype == DType::Q8_0) {
+                        const Device::GemmMultiOut mouts[2] = {
+                            {lw.shexp_gate.buf.get(), sg->get(), sff, 0u, sff, DType::Q8_0, lw.shexp_gate.tensor_scale, 0.0f},
+                            {lw.shexp_up.buf.get(),   su->get(), sff, 0u, sff, DType::Q8_0, lw.shexp_up.tensor_scale,   0.0f},
+                        };
+                        if (devs[r]->op_gemm_multi(shexp_s, *ffn_norm_b[r], mouts, 2u, seq_q, H).is_ok()) multi_sgu = true;
+                    }
+                    if (!multi_sgu) {
+                        if (!(st = devs[r]->op_gemm(shexp_s, *ffn_norm_b[r], *lw.shexp_gate.buf, **sg,
+                                                    {.M = seq_q, .N = sff, .K = H, .trans_b = true, .alpha = lw.shexp_gate.tensor_scale, .b_dtype = lw.shexp_gate.dtype, .reuse_a_preq = ffn_prenorm_done}))) return st;
+                        if (!(st = devs[r]->op_gemm(shexp_s, *ffn_norm_b[r], *lw.shexp_up.buf, **su,
+                                                    {.M = seq_q, .N = sff, .K = H, .trans_b = true, .alpha = lw.shexp_up.tensor_scale, .b_dtype = lw.shexp_up.dtype, .reuse_a_preq = true}))) return st;
+                    }
+                    if (!(st = devs[r]->op_silu_mul(shexp_s, **sg, **su, **sa,
+                                                    {.count = seq_q * sff, .gelu = cfg_.use_gelu,
+                                                     .emit_q8_preq = silu_q8, .preq_rows = seq_q, .preq_cols = sff}))) return st;
+                }
+                if (!(st = devs[r]->op_gemm(shexp_s, **sa, *lw.shexp_down.buf, *dense_out[r],
+                                            {.M = seq_q, .N = H, .K = sff, .trans_b = true, .alpha = lw.shexp_down.tensor_scale, .b_dtype = lw.shexp_down.dtype, .reuse_a_preq = silu_q8 && !aux_s}))) return st;
+                if (aux_s) {
+                    if (!(st = devs[r]->join_aux_stream())) return st;
+                }
             }
             stats_.moe_expert_dispatches += static_cast<uint64_t>(seq_q) * K_top;
 
@@ -4352,6 +4407,7 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_tp2(
         }
 
         // ---- 2f. Post-FFN Residual / HC Write on BOTH GPUs concurrently ----
+        bool layer_scalar_applied = false;
         if (cfg_.is_hc() && cfg_.hc_static && !lws[0]->post_ffn_norm.buf) {
             Status fst = Status::unimplemented("try fused write+read");
             if (seq_q <= 8u && cfg_.hc_count == 3u && H <= 4096u && (H & 31u) == 0u &&
@@ -4433,7 +4489,7 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_tp2(
             }
         } else {
             bool fused_next_ok = false;
-            if (!cfg_.is_hc() && !g4_ple_active_ && (lws[0]->layer_scalar == 1.0f) &&
+            if (!cfg_.is_hc() && !g4_ple_active_ &&
                 lws[0]->post_ffn_norm.buf && (l + 1u < cfg_.num_layers) &&
                 !layers_[l + 1u].ple.active && layers_[l + 1u].attn_norm.buf) {
                 LayerWeights* nlws[2] = {&layers_[l + 1u], &tp_peer_layers_[l + 1u]};
@@ -4457,12 +4513,15 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_tp2(
                         *nlws[0]->attn_norm.buf, *nlws[1]->attn_norm.buf,
                         *hn_b[0], *hn_b[1], *nb_b[0], *nb_b[1],
                         seq_q, H, cfg_.effective_post_norm_eps(), cfg_.rms_norm_eps,
-                        cfg_.rms_norm_add_one, emit_f16, emit_q8);
+                        cfg_.rms_norm_add_one, emit_f16, emit_q8,
+                        nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                        false, false, lws[0]->layer_scalar);
                     if (fst.is_ok()) {
                         ++stats_.all_reduce_collectives;
                         stats_.cross_device_bytes += h_bytes * 2u;
                         hs[0] = hn_b[0]; hs[1] = hn_b[1];
                         fused_next_ok = true;
+                        layer_scalar_applied = true;
                         attn_prenorm_ready = true;
                     } else {
                         if (fst.code() != StatusCode::Unimplemented) return fst;
@@ -4472,7 +4531,7 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_tp2(
                         stats_.cross_device_bytes += h_bytes * 2u;
                     }
                 }
-                if (!fused_next_ok) {
+                if (!fused_next_ok && lws[0]->layer_scalar == 1.0f) {
                     bool ok_both = true;
                     for (int r = 0; r < 2; ++r) {
                         auto& lw = *lws[r];
@@ -4560,7 +4619,7 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_tp2(
             }
             attn_prenorm_ready = false;
         }
-        if (lws[0]->layer_scalar != 1.0f) {
+        if (!layer_scalar_applied && lws[0]->layer_scalar != 1.0f) {
             for (int r = 0; r < 2; ++r) {
                 if (!(st = devs[r]->op_scale_add(*streams[r], *hs[r], *hs[r],
                                                  {.count = seq_q * H, .scale = lws[r]->layer_scalar - 1.0f}))) return st;
@@ -4742,9 +4801,18 @@ StatusOr<int32_t> TransformerModel::forward_decode_greedy_tp2(int32_t token, uin
             } else {
                 for (int r = 0; r < 2; ++r) {
                     auto& sc = scratch_for(*devs[r]);
-                    auto id_b = ensure_scratch(*devs[r], sc.ids, sizeof(int32_t));
-                    if (!id_b) return id_b.status();
-                    if (!(st = devs[r]->copy_to_device_async(devs[r]->default_stream(), **id_b, 0, one, sizeof(int32_t)))) return st;
+                    if (!sc.ids || sc.ids->size_bytes() < sizeof(int32_t) || !sc.ids->host_ptr()) {
+                        auto pb = devs[r]->allocate(64u, MemDomain::HostPinned);
+                        if (pb && (*pb)->host_ptr()) sc.ids = std::move(*pb);
+                    }
+                    if (sc.ids && sc.ids->host_ptr()) {
+                        *static_cast<int32_t*>(sc.ids->host_ptr()) = token;
+                        std::atomic_thread_fence(std::memory_order_release);
+                    } else {
+                        auto id_b = ensure_scratch(*devs[r], sc.ids, sizeof(int32_t));
+                        if (!id_b) return id_b.status();
+                        if (!(st = devs[r]->copy_to_device_async(devs[r]->default_stream(), **id_b, 0, one, sizeof(int32_t)))) return st;
+                    }
                 }
             }
             if (g4_ple_active_ && ple_table_.valid()) {

@@ -558,14 +558,28 @@ public:
         Buffer* rtr_out0 = nullptr, Buffer* rtr_out1 = nullptr,
         const Buffer* w_pre2_0 = nullptr, const Buffer* w_pre2_1 = nullptr,
         Buffer* exp_out0 = nullptr, Buffer* exp_out1 = nullptr,
-        bool emit_exp_q8 = false) {
+        bool emit_exp_q8 = false, bool emit_exp_f16 = false, float layer_scalar = 1.0f) {
         (void)peer; (void)x0; (void)x1; (void)h_in0; (void)h_in1;
         (void)w_post0; (void)w_post1; (void)w_pre0; (void)w_pre1;
         (void)h_out0; (void)h_out1; (void)y_out0; (void)y_out1;
         (void)rows; (void)cols; (void)post_eps; (void)pre_eps; (void)add_one; (void)emit_f16_preq;
         (void)emit_q8_preq; (void)w_rtr0; (void)w_rtr1; (void)rtr_out0; (void)rtr_out1;
         (void)w_pre2_0; (void)w_pre2_1; (void)exp_out0; (void)exp_out1; (void)emit_exp_q8;
+        (void)emit_exp_f16; (void)layer_scalar;
         return Status::unimplemented(info().id + ": op_allreduce_postnorm_add_prenorm_peer_pair not implemented");
+    }
+
+    // Fused single-launch MoE Router GEMV + Softmax + Top-K + Renorm + optional PostScale/EP filter.
+    virtual Status op_moe_router_topk(Stream& s, const Buffer& x, const Buffer& router_w,
+                                      Buffer& top_ids, Buffer& top_w,
+                                      uint32_t M, uint32_t H, uint32_t E, uint32_t top_k,
+                                      DType router_dtype, float router_scale,
+                                      bool norm_topk, const Buffer* post_scale = nullptr,
+                                      uint32_t ep_start = 0u, uint32_t ep_count = 0u) {
+        (void)s; (void)x; (void)router_w; (void)top_ids; (void)top_w;
+        (void)M; (void)H; (void)E; (void)top_k; (void)router_dtype; (void)router_scale;
+        (void)norm_topk; (void)post_scale; (void)ep_start; (void)ep_count;
+        return Status::unimplemented(info().id + ": op_moe_router_topk not implemented");
     }
 
     // Fused 2-GPU P2P Dual-Arm BF16 AllReduce + PostNorm1 + PostNorm2 + Add + PostNorm + Residual + LayerScalar + optional Next PreNorm (+ Q8_1/FP16).
@@ -607,6 +621,9 @@ public:
     }
 
     virtual Stream& default_stream() noexcept = 0;
+    virtual Stream* aux_stream() noexcept { return nullptr; }
+    virtual Status fork_aux_stream() { return Status::unimplemented("aux_stream unsupported"); }
+    virtual Status join_aux_stream() { return Status::unimplemented("aux_stream unsupported"); }
     // Optional opt-in bounded active-spin hint for CPU devices during active hybrid GPU+CPU decode steps.
     virtual void set_active_spin(bool on) noexcept { (void)on; }
     virtual Status synchronize() = 0;

@@ -1972,6 +1972,224 @@ bool test_bf16_f16_simd_and_gpu_cublas_and_nonmult8_fa2(si::Device* cpu, si::Dev
 
 } // namespace
 
+
+static bool test_hip_router_topk_fused_q8_and_aux_stream(si::Device* hip) {
+    if (!hip) {
+        std::cout << "  [SKIP] HIP router_topk/fused_q8/aux_stream regression test (no HIP device)\n";
+        return true;
+    }
+    auto& strm = hip->default_stream();
+    auto pack_q8_0_row = [](const float* src, uint8_t* dst, uint32_t n) {
+        for (uint32_t b = 0; b < n / 32u; ++b) {
+            float amax = 0.0f;
+            for (uint32_t i = 0; i < 32u; ++i) amax = std::max(amax, std::fabs(src[b * 32u + i]));
+            const float d = amax / 127.0f;
+            const float id = (d > 0.0f) ? (1.0f / d) : 0.0f;
+            const uint16_t dh = si::f32_to_f16(d);
+            uint8_t* out = dst + b * 34u;
+            std::memcpy(out, &dh, 2);
+            for (uint32_t i = 0; i < 32u; ++i) {
+                int qi = static_cast<int>(std::lrintf(src[b * 32u + i] * id));
+                qi = std::max(-127, std::min(127, qi));
+                out[2u + i] = static_cast<uint8_t>(static_cast<int8_t>(qi));
+            }
+        }
+    };
+
+    // 1. op_moe_router_topk parity vs CPU reference across BF16, Q8_0, and F32 (E=128, H=256, K=8, with post_scale & EP filter)
+    {
+        const uint32_t M = 2u, H = 256u, E = 128u, K_top = 8u;
+        const float rscale = 0.75f;
+        std::mt19937 rng(4242);
+        std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+        std::vector<float> x_h(M * H), w_f32(E * H), ps_h(E);
+        for (float& v : x_h) v = dist(rng);
+        for (float& v : w_f32) v = dist(rng) * 0.1f;
+        // Give 10 experts spanning inside and outside EP window [32,96) distinct, well-separated dot products
+        const uint32_t hot_e[10] = {5u, 33u, 40u, 55u, 70u, 88u, 95u, 110u, 12u, 64u};
+        for (uint32_t hi = 0; hi < 10u; ++hi) {
+            const float gain = 0.25f + 0.08f * static_cast<float>(hi);
+            for (uint32_t k = 0; k < H; ++k) w_f32[hot_e[hi] * H + k] += gain * x_h[(hi & 1u) * H + k];
+        }
+        for (uint32_t e = 0; e < E; ++e) ps_h[e] = 0.5f + 0.01f * static_cast<float>(e);
+
+        auto x_dev = hip->allocate(x_h.size() * sizeof(float));
+        auto ps_dev = hip->allocate(ps_h.size() * sizeof(float));
+        auto ids_dev = hip->allocate(M * K_top * sizeof(int32_t));
+        auto w_dev = hip->allocate(M * K_top * sizeof(float));
+        if (!x_dev || !ps_dev || !ids_dev || !w_dev) return false;
+        if (!hip->copy_to_device(**x_dev, 0, x_h.data(), x_h.size() * sizeof(float)).is_ok()) return false;
+        if (!hip->copy_to_device(**ps_dev, 0, ps_h.data(), ps_h.size() * sizeof(float)).is_ok()) return false;
+
+        for (si::DType rdt : {si::DType::F32, si::DType::BF16, si::DType::Q8_0}) {
+            std::vector<uint8_t> w_raw(E * si::dtype_nbytes(rdt, H));
+            std::vector<float> w_deq(E * H);
+            const std::size_t rb = si::dtype_nbytes(rdt, H);
+            for (uint32_t e = 0; e < E; ++e) {
+                const float* row = w_f32.data() + e * H;
+                uint8_t* dst = w_raw.data() + e * rb;
+                if (rdt == si::DType::F32) {
+                    std::memcpy(dst, row, rb);
+                } else if (rdt == si::DType::BF16) {
+                    for (uint32_t k = 0; k < H; ++k) {
+                        uint32_t bits; std::memcpy(&bits, &row[k], 4);
+                        uint16_t bf = static_cast<uint16_t>((bits + 0x7FFFu + ((bits >> 16) & 1u)) >> 16);
+                        std::memcpy(dst + k * 2u, &bf, 2);
+                    }
+                } else {
+                    pack_q8_0_row(row, dst, H);
+                }
+                if (!si::dequantize_row(rdt, dst, w_deq.data() + e * H, H)) return false;
+            }
+            auto rw_dev = hip->allocate(w_raw.size());
+            if (!rw_dev || !hip->copy_to_device(**rw_dev, 0, w_raw.data(), w_raw.size()).is_ok()) return false;
+
+            auto rs = hip->op_moe_router_topk(strm, **x_dev, **rw_dev, **ids_dev, **w_dev,
+                                              M, H, E, K_top, rdt, rscale, true, ps_dev->get(), 32u, 64u);
+            if (!rs.is_ok()) {
+                std::cerr << "op_moe_router_topk failed for " << si::dtype_name(rdt) << ": " << rs.message() << "\n";
+                return false;
+            }
+            std::vector<int32_t> got_ids(M * K_top);
+            std::vector<float> got_w(M * K_top);
+            if (!hip->copy_from_device(got_ids.data(), **ids_dev, 0, got_ids.size() * sizeof(int32_t)).is_ok()) return false;
+            if (!hip->copy_from_device(got_w.data(), **w_dev, 0, got_w.size() * sizeof(float)).is_ok()) return false;
+
+            for (uint32_t m = 0; m < M; ++m) {
+                std::vector<float> logits(E, 0.0f);
+                float mx = -1e30f;
+                for (uint32_t e = 0; e < E; ++e) {
+                    double acc = 0.0;
+                    for (uint32_t k = 0; k < H; ++k) acc += static_cast<double>(x_h[m * H + k]) * w_deq[e * H + k];
+                    logits[e] = static_cast<float>(acc) * rscale;
+                    mx = std::max(mx, logits[e]);
+                }
+                std::vector<std::pair<float, uint32_t>> probs(E);
+                double psum = 0.0;
+                for (uint32_t e = 0; e < E; ++e) { probs[e] = {std::exp(logits[e] - mx), e}; psum += probs[e].first; }
+                for (auto& pr : probs) pr.first /= static_cast<float>(psum);
+                std::partial_sort(probs.begin(), probs.begin() + K_top, probs.end(),
+                                  [](const auto& a, const auto& b) { return a.first != b.first ? a.first > b.first : a.second < b.second; });
+                float tsum = 0.0f;
+                for (uint32_t k = 0; k < K_top; ++k) tsum += probs[k].first;
+                for (uint32_t k = 0; k < K_top; ++k) {
+                    const uint32_t eid = probs[k].second;
+                    const int32_t exp_id = (eid >= 32u && eid < 96u) ? static_cast<int32_t>(eid - 32u) : -1;
+                    const float exp_w = (probs[k].first / tsum) * ps_h[eid];
+                    if (got_ids[m * K_top + k] != exp_id) {
+                        std::cerr << "op_moe_router_topk id mismatch (" << si::dtype_name(rdt) << ") m=" << m << " k=" << k
+                                  << " got=" << got_ids[m * K_top + k] << " exp=" << exp_id << "\n";
+                        return false;
+                    }
+                    if (std::fabs(got_w[m * K_top + k] - exp_w) > 2e-2f) {
+                        std::cerr << "op_moe_router_topk weight mismatch (" << si::dtype_name(rdt) << ") m=" << m << " k=" << k
+                                  << " got=" << got_w[m * K_top + k] << " exp=" << exp_w << "\n";
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Fused Q8_0 Gate+Up+GeGLU (FF=1056 -> m1 + f32in LDS down; FF=2112 -> q8out<true>; FF=6400 -> q8out<false>) + aux_stream HIP Graph capture
+    {
+        const uint32_t H = 1024u;
+        std::mt19937 rng(7777);
+        std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+        std::vector<float> x_h(H);
+        for (float& v : x_h) v = dist(rng);
+        auto x_dev = hip->allocate(H * sizeof(float));
+        if (!x_dev || !hip->copy_to_device(**x_dev, 0, x_h.data(), H * sizeof(float)).is_ok()) return false;
+
+        for (uint32_t FF : {1056u, 2112u, 6400u}) {
+            const std::size_t rb_h = si::dtype_nbytes(si::DType::Q8_0, H);
+            const std::size_t rb_ff = si::dtype_nbytes(si::DType::Q8_0, FF);
+            std::vector<uint8_t> wg_q(FF * rb_h), wu_q(FF * rb_h), wd_q(H * rb_ff);
+            std::vector<float> wg_f(FF * H), wu_f(FF * H), wd_f(H * FF);
+            for (uint32_t r = 0; r < FF; ++r) {
+                std::vector<float> tmp_g(H), tmp_u(H);
+                for (uint32_t c = 0; c < H; ++c) { tmp_g[c] = dist(rng) * 0.25f; tmp_u[c] = dist(rng) * 0.25f; }
+                pack_q8_0_row(tmp_g.data(), wg_q.data() + r * rb_h, H);
+                pack_q8_0_row(tmp_u.data(), wu_q.data() + r * rb_h, H);
+                si::dequantize_row(si::DType::Q8_0, wg_q.data() + r * rb_h, wg_f.data() + r * H, H);
+                si::dequantize_row(si::DType::Q8_0, wu_q.data() + r * rb_h, wu_f.data() + r * H, H);
+            }
+            for (uint32_t r = 0; r < H; ++r) {
+                std::vector<float> tmp_d(FF);
+                for (uint32_t c = 0; c < FF; ++c) tmp_d[c] = dist(rng) * 0.2f;
+                pack_q8_0_row(tmp_d.data(), wd_q.data() + r * rb_ff, FF);
+                si::dequantize_row(si::DType::Q8_0, wd_q.data() + r * rb_ff, wd_f.data() + r * FF, FF);
+            }
+
+            std::vector<float> ref_act(FF), ref_out(H, 0.0f);
+            for (uint32_t r = 0; r < FF; ++r) {
+                double g = 0.0, u = 0.0;
+                for (uint32_t c = 0; c < H; ++c) { g += x_h[c] * wg_f[r * H + c]; u += x_h[c] * wu_f[r * H + c]; }
+                const float gf = static_cast<float>(g);
+                const float gelu_g = 0.5f * gf * (1.0f + std::tanh(0.7978845608f * (gf + 0.044715f * gf * gf * gf)));
+                ref_act[r] = gelu_g * static_cast<float>(u);
+            }
+            for (uint32_t r = 0; r < H; ++r) {
+                double acc = 0.0;
+                for (uint32_t c = 0; c < FF; ++c) acc += ref_act[c] * wd_f[r * FF + c];
+                ref_out[r] = static_cast<float>(acc);
+            }
+
+            auto wg_d = hip->allocate(wg_q.size()), wu_d = hip->allocate(wu_q.size()), wd_d = hip->allocate(wd_q.size());
+            auto act_d = hip->allocate(FF * sizeof(float)), out_d = hip->allocate(H * sizeof(float));
+            if (!wg_d || !wu_d || !wd_d || !act_d || !out_d) return false;
+            if (!hip->copy_to_device(**wg_d, 0, wg_q.data(), wg_q.size()).is_ok()) return false;
+            if (!hip->copy_to_device(**wu_d, 0, wu_q.data(), wu_q.size()).is_ok()) return false;
+            if (!hip->copy_to_device(**wd_d, 0, wd_q.data(), wd_q.size()).is_ok()) return false;
+
+            const bool test_graph = (FF == 1056u && hip->aux_stream() != nullptr && hip->supports_decode_graph());
+            auto run_mlp = [&](si::Stream& s) -> si::Status {
+                auto st1 = hip->op_fused_gate_up_silu(s, **x_dev, **wg_d, **wu_d, **act_d,
+                                                      1u, FF, H, si::DType::Q8_0, si::DType::Q8_0, true);
+                if (!st1) return st1;
+                return hip->op_gemm(s, **act_d, **wd_d, **out_d,
+                                    {.M = 1u, .N = H, .K = FF, .trans_b = true, .b_dtype = si::DType::Q8_0, .reuse_a_preq = (FF > 1152u)});
+            };
+
+            if (test_graph) {
+                // Warmup + capture 2-stream fork/join inside HIP Graph + replay!
+                if (!hip->fork_aux_stream().is_ok() || !run_mlp(*hip->aux_stream()).is_ok() || !hip->join_aux_stream().is_ok()) return false;
+                if (!hip->begin_decode_graph_capture(0u, 15u).is_ok()) return false;
+                auto gst = hip->fork_aux_stream();
+                if (gst.is_ok()) gst = run_mlp(*hip->aux_stream());
+                if (gst.is_ok()) gst = hip->join_aux_stream();
+                auto est = hip->end_decode_graph_capture(15u);
+                if (!gst.is_ok() || !est.is_ok()) {
+                    hip->invalidate_decode_graph(15u);
+                    std::cerr << "aux_stream HIP Graph capture failed: " << gst.message() << " / " << est.message() << "\n";
+                    return false;
+                }
+                if (!hip->launch_decode_graph(1u, 15u).is_ok()) return false;
+                hip->invalidate_decode_graph(15u);
+            } else {
+                if (!run_mlp(strm).is_ok()) return false;
+            }
+
+            std::vector<float> got_out(H);
+            if (!hip->copy_from_device(got_out.data(), **out_d, 0, H * sizeof(float)).is_ok()) return false;
+            double dot = 0.0, na = 0.0, nb = 0.0;
+            for (uint32_t i = 0; i < H; ++i) {
+                dot += static_cast<double>(got_out[i]) * ref_out[i];
+                na  += static_cast<double>(got_out[i]) * got_out[i];
+                nb  += static_cast<double>(ref_out[i]) * ref_out[i];
+            }
+            const double cos = dot / (std::sqrt(na * nb) + 1e-12);
+            if (cos < 0.999) {
+                std::cerr << "fused Q8_0 MLP FF=" << FF << " cosine mismatch: cos=" << cos << "\n";
+                return false;
+            }
+        }
+    }
+
+    std::cout << "  [OK] HIP op_moe_router_topk (F32/BF16/Q8_0+EP) + fused Q8_0 GeGLU/f32in (FF=1056/2112/6400) + aux_stream HIP Graph verified\n";
+    return true;
+}
+
 int main() {
     si::DeviceRegistry reg;
     auto st = reg.discover();
@@ -1996,6 +2214,7 @@ int main() {
     if (!test_gpu_nvfp4_moe(hip)) return 1;
     if (!test_gpu_nvfp4_moe(vk)) return 1;
     if (!test_hip_pinned_bg_and_moe_accumulate(hip)) return 1;
+    if (!test_hip_router_topk_fused_q8_and_aux_stream(hip)) return 1;
     if (!test_nvfp4_kv_hd_and_vnorm(cpu, cuda, hip, vk)) return 1;
     if (!test_gemma4_proportional_rope_parity(cpu, cuda, hip, vk)) return 1;
     if (!test_gemma4_nvfp4_moe_e2e(cpu, cuda, hip, vk)) return 1;

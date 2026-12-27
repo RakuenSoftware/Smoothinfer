@@ -1436,12 +1436,14 @@ k_p2p_ar_postnorm_add_prenorm_2rank_bf16(
     const float* __restrict__ w_pre2,
     float* __restrict__ exp_out,
     RadGgmlQ8_1* __restrict__ exp_q8,
+    uint2* __restrict__ exp_f16_u2,
     uint32_t rows,
     uint32_t cols,
     uint32_t slot_stride_u32,
     float post_eps,
     float pre_eps,
-    uint32_t add_one) {
+    uint32_t add_one,
+    float layer_scalar = 1.0f) {
     const uint32_t b    = blockIdx.x;   // row index (0..rows-1)
     const uint32_t nb   = gridDim.x;    // == rows (<= 6 <= kP2pMaxBlocks)
     const uint32_t tid  = threadIdx.x;
@@ -1633,6 +1635,10 @@ k_p2p_ar_postnorm_add_prenorm_2rank_bf16(
                                      fmaf(xv1[k].z * inv_post, wp1.z, hv1.z),
                                      fmaf(xv1[k].w * inv_post, wp1.w, hv1.w));
             }
+            if (layer_scalar != 1.0f) {
+                xv0[k] = make_float4(xv0[k].x * layer_scalar, xv0[k].y * layer_scalar, xv0[k].z * layer_scalar, xv0[k].w * layer_scalar);
+                xv1[k] = make_float4(xv1[k].x * layer_scalar, xv1[k].y * layer_scalar, xv1[k].z * layer_scalar, xv1[k].w * layer_scalar);
+            }
             ho4[c0] = xv0[k];
             ho4[c1] = xv1[k];
             ss_h = fmaf(xv0[k].x, xv0[k].x, fmaf(xv0[k].y, xv0[k].y, fmaf(xv0[k].z, xv0[k].z, fmaf(xv0[k].w, xv0[k].w, ss_h))));
@@ -1666,6 +1672,7 @@ k_p2p_ar_postnorm_add_prenorm_2rank_bf16(
     const float4* w2_4 = w_pre2 ? reinterpret_cast<const float4*>(w_pre2) : nullptr;
     float4* eo4 = exp_out ? reinterpret_cast<float4*>(exp_out + row_base) : nullptr;
     RadGgmlQ8_1* e_q8_row = exp_q8 ? (exp_q8 + static_cast<std::size_t>(b) * n_q8_blks) : nullptr;
+    uint2* e_f16_row = exp_f16_u2 ? (exp_f16_u2 + static_cast<std::size_t>(b) * (cols >> 2u)) : nullptr;
     #pragma unroll
     for (uint32_t k = 0u; k < 2u; ++k) {
         const uint32_t q = tid + k * 512u;
@@ -1717,6 +1724,10 @@ k_p2p_ar_postnorm_add_prenorm_2rank_bf16(
                 }
                 eo4[c0] = e0;
                 eo4[c1] = e1;
+                if (e_f16_row) {
+                    e_f16_row[c0] = pk_u2(e0);
+                    e_f16_row[c1] = pk_u2(e1);
+                }
                 if (e_q8_row) {
                     si::gpu::q8_1_emit_4lane_f4x2(e0, e1, &e_q8_row[q >> 2u], q & 3u);
                 }
@@ -3121,6 +3132,13 @@ public:
         (void)hipHostMalloc(&pinned_d2h_, kPinnedD2HBytes);
         (void)hipMalloc(&d_pos_, sizeof(uint32_t));
         (void)hipHostMalloc(&h_pos_pinned_, sizeof(uint32_t) * kH2DRingSlots);
+        if (h_pos_pinned_) {
+            void* dp = nullptr;
+            if (hipHostGetDevicePointer(&dp, h_pos_pinned_, 0) == hipSuccess && dp) {
+                d_pos_host_ = static_cast<uint32_t*>(dp);
+            }
+        }
+
         (void)hipMalloc(&d_argmax_val_, kMaxArgmaxBatch * 128u * sizeof(float));
         (void)hipMalloc(&d_argmax_idx_, kMaxArgmaxBatch * 128u * sizeof(int32_t));
         (void)hipMalloc(&d_argmax_out_, kMaxArgmaxBatch * sizeof(int32_t));
@@ -3197,6 +3215,8 @@ public:
         gdn_c16_ws_.reset();
         moe_top_ids_.reset();
         moe_top_w_.reset();
+        moe_rtr_logits_.reset();
+        moe_rtr_done_.reset();
         moe_gate_tmp_.reset();
         moe_act_.reset();
         moe_q8_act_.reset();
@@ -3225,6 +3245,9 @@ public:
             if (bg_compute_ev_[i]) (void)hipEventDestroy(bg_compute_ev_[i]);
         }
         splitk_done_.reset();
+        if (aux_fork_ev_) (void)hipEventDestroy(aux_fork_ev_);
+        if (aux_join_ev_) (void)hipEventDestroy(aux_join_ev_);
+        aux_stream_.reset();
         if (bg_copy_stream_) (void)hipStreamDestroy(bg_copy_stream_);
         if (p2p_ev_) (void)hipEventDestroy(p2p_ev_);
         if (p2p_rx_bf16_) (void)hipFree(p2p_rx_bf16_);
@@ -3771,6 +3794,35 @@ public:
     }
 
     Stream& default_stream() noexcept override { return *stream_; }
+    Stream* aux_stream() noexcept override {
+        if (!aux_stream_ && !aux_stream_init_tried_) {
+            aux_stream_init_tried_ = true;
+            (void)hipSetDevice(dev_id_);
+            hipStream_t aux_s = nullptr;
+            if (hipStreamCreateWithFlags(&aux_s, hipStreamNonBlocking) == hipSuccess && aux_s) {
+                aux_stream_ = std::make_unique<HipStream>(*this, dev_id_, aux_s);
+                (void)hipEventCreateWithFlags(&aux_fork_ev_, hipEventDisableTiming);
+                (void)hipEventCreateWithFlags(&aux_join_ev_, hipEventDisableTiming);
+            }
+        }
+        return (aux_stream_ && aux_fork_ev_ && aux_join_ev_) ? aux_stream_.get() : nullptr;
+    }
+    Status fork_aux_stream() override {
+        if (!aux_stream_ || !aux_fork_ev_) return Status::unimplemented("aux_stream unavailable");
+        (void)hipSetDevice(dev_id_);
+        hipError_t e = hipEventRecord(aux_fork_ev_, stream_->handle());
+        if (e != hipSuccess) return Status::device_error(hip_err_str(e));
+        e = hipStreamWaitEvent(aux_stream_->handle(), aux_fork_ev_, 0);
+        return e == hipSuccess ? Status::ok() : Status::device_error(hip_err_str(e));
+    }
+    Status join_aux_stream() override {
+        if (!aux_stream_ || !aux_join_ev_) return Status::unimplemented("aux_stream unavailable");
+        (void)hipSetDevice(dev_id_);
+        hipError_t e = hipEventRecord(aux_join_ev_, aux_stream_->handle());
+        if (e != hipSuccess) return Status::device_error(hip_err_str(e));
+        e = hipStreamWaitEvent(stream_->handle(), aux_join_ev_, 0);
+        return e == hipSuccess ? Status::ok() : Status::device_error(hip_err_str(e));
+    }
     Status synchronize() override { return stream_->synchronize(); }
 
     Status fill_zero(Stream&, Buffer& dst, std::size_t offset, std::size_t bytes) override {
@@ -3969,7 +4021,7 @@ public:
         Buffer* rtr_out0 = nullptr, Buffer* rtr_out1 = nullptr,
         const Buffer* w_pre2_0 = nullptr, const Buffer* w_pre2_1 = nullptr,
         Buffer* exp_out0 = nullptr, Buffer* exp_out1 = nullptr,
-        bool emit_exp_q8 = false) override {
+        bool emit_exp_q8 = false, bool emit_exp_f16 = false, float layer_scalar = 1.0f) override {
         auto* peer = dynamic_cast<HipDevice*>(&peer_base);
         const uint32_t count = rows * cols;
         const uint32_t pairs = (count + 1u) >> 1u;
@@ -4006,7 +4058,7 @@ public:
         uint2* f16_0 = nullptr; RadGgmlQ8_1* q8_0 = nullptr;
         prep_preq(*this, y_out0, emit_f16_preq, emit_q8_preq, f16_0, q8_0);
         uint2* ef16_0 = nullptr; RadGgmlQ8_1* eq8_0 = nullptr;
-        if (exp_out0) prep_preq(*this, *exp_out0, false, emit_exp_q8, ef16_0, eq8_0);
+        if (exp_out0) prep_preq(*this, *exp_out0, emit_exp_f16, emit_exp_q8, ef16_0, eq8_0);
         hipLaunchKernelGGL(k_p2p_ar_postnorm_add_prenorm_2rank_bf16,
                            dim3(rows), dim3(512u), 0, stream_->handle(),
                            static_cast<const float*>(x0.native_handle()),
@@ -4022,8 +4074,8 @@ public:
                            rtr_out0 ? static_cast<float*>(rtr_out0->native_handle()) : nullptr,
                            w_pre2_0 ? static_cast<const float*>(w_pre2_0->native_handle()) : nullptr,
                            exp_out0 ? static_cast<float*>(exp_out0->native_handle()) : nullptr,
-                           eq8_0,
-                           rows, cols, kP2pSlotStrideU32, post_eps, pre_eps, add_one ? 1u : 0u);
+                           eq8_0, ef16_0,
+                           rows, cols, kP2pSlotStrideU32, post_eps, pre_eps, add_one ? 1u : 0u, layer_scalar);
         Status st = check_launch();
         if (!st) return st;
 
@@ -4033,7 +4085,7 @@ public:
         uint2* f16_1 = nullptr; RadGgmlQ8_1* q8_1 = nullptr;
         prep_preq(*peer, y_out1, emit_f16_preq, emit_q8_preq, f16_1, q8_1);
         uint2* ef16_1 = nullptr; RadGgmlQ8_1* eq8_1 = nullptr;
-        if (exp_out1) prep_preq(*peer, *exp_out1, false, emit_exp_q8, ef16_1, eq8_1);
+        if (exp_out1) prep_preq(*peer, *exp_out1, emit_exp_f16, emit_exp_q8, ef16_1, eq8_1);
         hipLaunchKernelGGL(k_p2p_ar_postnorm_add_prenorm_2rank_bf16,
                            dim3(rows), dim3(512u), 0, peer->stream_->handle(),
                            static_cast<const float*>(x1.native_handle()),
@@ -4049,8 +4101,8 @@ public:
                            rtr_out1 ? static_cast<float*>(rtr_out1->native_handle()) : nullptr,
                            w_pre2_1 ? static_cast<const float*>(w_pre2_1->native_handle()) : nullptr,
                            exp_out1 ? static_cast<float*>(exp_out1->native_handle()) : nullptr,
-                           eq8_1,
-                           rows, cols, kP2pSlotStrideU32, post_eps, pre_eps, add_one ? 1u : 0u);
+                           eq8_1, ef16_1,
+                           rows, cols, kP2pSlotStrideU32, post_eps, pre_eps, add_one ? 1u : 0u, layer_scalar);
         st = peer->check_launch();
         (void)hipSetDevice(dev_id_);
         return st;
@@ -4404,7 +4456,7 @@ public:
         return check_launch();
     }
 
-    Status op_fused_gate_up_silu(Stream&, const Buffer& x,
+    Status op_fused_gate_up_silu(Stream& s_arg, const Buffer& x,
                                  const Buffer& w_gate, const Buffer& w_up, Buffer& act,
                                  uint32_t M, uint32_t FF, uint32_t H,
                                  DType gate_dt, DType up_dt, bool gelu) override {
@@ -4457,23 +4509,51 @@ public:
             return check_launch();
         }
         if (gate_dt == DType::Q8_0 && (H & 31u) == 0u && mma_kind_ == si::gpu::GpuMmaKind::Rdna3Wmma) {
+            hipStream_t hs_run = static_cast<HipStream&>(s_arg).handle();
             const std::size_t q8_b = static_cast<std::size_t>(H >> 5u) * sizeof(RadGgmlQ8_1);
-            if (!hc_q8_act_ || hc_q8_act_->size_bytes() < q8_b) {
-                auto qb = allocate(q8_b, MemDomain::DeviceLocal);
-                if (!qb) return qb.status();
-                hc_q8_act_ = std::move(*qb);
+            PreqSlot* s_in = (x.domain() == MemDomain::DeviceLocal) ? preq_find(x.native_handle(), 1u, H, 1u) : nullptr;
+            RadGgmlQ8_1* q8_ptr = nullptr;
+            if (s_in) {
+                q8_ptr = static_cast<RadGgmlQ8_1*>(s_in->buf->native_handle());
+            } else {
+                s_in = preq_alloc(x.native_handle(), q8_b);
+                if (!s_in) return Status::out_of_memory("hip op_fused_gate_up_silu Q8_0 preq alloc failed");
+                q8_ptr = static_cast<RadGgmlQ8_1*>(s_in->buf->native_handle());
+                const uint32_t total_slabs = H >> 5u;
+                si::gpu::k_quantize_q8_1<<<(total_slabs + 3u) / 4u, 128u, 0, hs_run>>>(
+                    static_cast<const float*>(x.native_handle()), q8_ptr, total_slabs);
+                preq_commit(s_in, x.native_handle(), 1u, H, 1u);
             }
-            auto* q8_ptr = static_cast<RadGgmlQ8_1*>(hc_q8_act_->native_handle());
-            const uint32_t total_slabs = H >> 5u;
-            si::gpu::k_quantize_q8_1<<<(total_slabs + 3u) / 4u, 128u, 0, stream_->handle()>>>(
-                static_cast<const float*>(x.native_handle()), q8_ptr, total_slabs);
             const std::size_t rb = dtype_nbytes(DType::Q8_0, H);
-            si::gpu::k_fused_gate_up_silu_q8_0_m1<<<dim3((FF + 3u) / 4u), dim3(128u), 0, stream_->handle()>>>(
-                q8_ptr,
-                static_cast<const uint8_t*>(w_gate.native_handle()),
-                static_cast<const uint8_t*>(w_up.native_handle()),
-                static_cast<float*>(act.native_handle()), FF, H, rb, gelu ? 1u : 0u);
-            preq_invalidate(act.native_handle());
+            if ((FF & 31u) == 0u && FF > 1152u) {
+                const std::size_t out_q8_b = static_cast<std::size_t>(FF >> 5u) * sizeof(RadGgmlQ8_1);
+                PreqSlot* s_out = preq_alloc(act.native_handle(), out_q8_b, x.native_handle());
+                RadGgmlQ8_1* out_q8 = s_out ? static_cast<RadGgmlQ8_1*>(s_out->buf->native_handle()) : nullptr;
+                if (FF <= 6144u) {
+                    si::gpu::k_fused_gate_up_silu_q8_0_m1_q8out<true><<<dim3(FF >> 5u), dim3(512u), 0, hs_run>>>(
+                        q8_ptr,
+                        static_cast<const uint8_t*>(w_gate.native_handle()),
+                        static_cast<const uint8_t*>(w_up.native_handle()),
+                        static_cast<float*>(act.native_handle()),
+                        out_q8, FF, H, rb, gelu ? 1u : 0u);
+                } else {
+                    si::gpu::k_fused_gate_up_silu_q8_0_m1_q8out<false><<<dim3(FF >> 5u), dim3(512u), 0, hs_run>>>(
+                        q8_ptr,
+                        static_cast<const uint8_t*>(w_gate.native_handle()),
+                        static_cast<const uint8_t*>(w_up.native_handle()),
+                        static_cast<float*>(act.native_handle()),
+                        out_q8, FF, H, rb, gelu ? 1u : 0u);
+                }
+                if (out_q8) preq_commit(s_out, act.native_handle(), 1u, FF, 1u);
+                else preq_invalidate(act.native_handle());
+            } else {
+                si::gpu::k_fused_gate_up_silu_q8_0_m1<<<dim3((FF + 3u) / 4u), dim3(128u), 0, hs_run>>>(
+                    q8_ptr,
+                    static_cast<const uint8_t*>(w_gate.native_handle()),
+                    static_cast<const uint8_t*>(w_up.native_handle()),
+                    static_cast<float*>(act.native_handle()), FF, H, rb, gelu ? 1u : 0u);
+                preq_invalidate(act.native_handle());
+            }
             return check_launch();
         }
         return Status::unimplemented("hip op_fused_gate_up_silu unsupported dtype");
@@ -4568,7 +4648,7 @@ public:
         return check_launch();
     }
 
-    Status op_gemm(Stream&, const Buffer& a, const Buffer& b, Buffer& c, const GemmParams& p) override {
+    Status op_gemm(Stream& s_arg, const Buffer& a, const Buffer& b, Buffer& c, const GemmParams& p) override {
         if (p.M == 0 || p.N == 0 || p.K == 0) return Status::ok();
         (void)hipSetDevice(dev_id_);
         if (p.b_dtype == DType::F32) {
@@ -4709,15 +4789,18 @@ public:
         if (p.ldc != 0u && p.ldc != p.N && !(rdna3_wmma_a16 && q8_ptr != nullptr) && !nvfp4_ldc_ok) {
             return Status::unimplemented("hip op_gemm ldc unsupported for this dtype/shape");
         }
-        if (!si::gpu::launch_ggml_gemm(p.b_dtype, stream_->handle(), mma_kind_,
+        hipStream_t hs_run = static_cast<HipStream&>(s_arg).handle();
+        const bool is_f32in_lds = (p.b_dtype == DType::Q8_0 && p.M == 1u && !skip_preq &&
+                                   (p.K & 31u) == 0u && p.K > 0u && p.K <= 1152u && p.N >= 1024u && p.N < 32768u);
+        if (!si::gpu::launch_ggml_gemm(p.b_dtype, hs_run, mma_kind_,
                                        static_cast<const float*>(a_ptr),
                                        static_cast<const uint8_t*>(b.native_handle()),
                                        static_cast<float*>(c.native_handle()),
-                                       p.M, p.N, p.K, p.alpha, p.beta, q8_ptr, false, skip_preq, p.ldc)) {
+                                       p.M, p.N, p.K, p.alpha, p.beta, is_f32in_lds ? nullptr : q8_ptr, false, skip_preq, p.ldc)) {
             if (slot) slot->kind = 0u;
             return Status::unimplemented(std::string("hip op_gemm unsupported b_dtype: ") + dtype_name(p.b_dtype));
         }
-        if (slot && (preq_kind == 1u || preq_kind == 3u) && c_ptr != a_ptr) {
+        if (slot && !is_f32in_lds && (preq_kind == 1u || preq_kind == 3u) && c_ptr != a_ptr) {
             if (!skip_preq) preq_commit(slot, a_ptr, p.M, p.K, preq_kind);
         }
         preq_invalidate(c_ptr);
@@ -4757,7 +4840,7 @@ public:
                            q_norm_w ? static_cast<const float*>(q_norm_w->native_handle()) : nullptr,
                            k_norm_w ? static_cast<const float*>(k_norm_w->native_handle()) : nullptr,
                            p.tokens, p.n_q_heads, p.n_kv_heads, p.head_dim, p.pos_offset, p.theta, p.eps, flags,
-                           p.rope_dim, capturing_graph_ ? d_pos_ : nullptr);
+                           p.rope_dim, capturing_graph_ ? (d_pos_host_ ? d_pos_host_ : d_pos_) : nullptr);
         return check_launch();
     }
 
@@ -4791,7 +4874,7 @@ public:
                            static_cast<uint32_t*>(v_dst.native_handle()),
                            p.tokens, p.n_q_heads, p.n_kv_heads, p.head_dim,
                            p.pos_offset, p.theta, p.eps, flags, p.rope_dim, kv_dt,
-                           capturing_graph_ ? d_pos_ : nullptr);
+                           capturing_graph_ ? (d_pos_host_ ? d_pos_host_ : d_pos_) : nullptr);
         return check_launch();
     }
 
@@ -4807,7 +4890,7 @@ public:
                            static_cast<uint32_t*>(k_dst.native_handle()),
                            static_cast<uint32_t*>(v_dst.native_handle()),
                            p.seq_q, p.n_kv_heads, p.head_dim, p.dst_pos_offset, static_cast<uint32_t>(p.kv_dtype),
-                           capturing_graph_ ? d_pos_ : nullptr);
+                           capturing_graph_ ? (d_pos_host_ ? d_pos_host_ : d_pos_) : nullptr);
         return check_launch();
     }
 
@@ -4871,9 +4954,9 @@ public:
                         if (out_slot) out_q8_ptr = static_cast<RadGgmlQ8_1*>(out_slot->buf->native_handle());
                     }
                     const float* gate_ptr = p.out_gate ? static_cast<const float*>(p.out_gate->native_handle()) : nullptr;
-                    auto launch_gqa = [&]<uint32_t HD_V, uint32_t DT_V>() {
+                    auto launch_gqa_gt = [&]<uint32_t HD_V, uint32_t DT_V, bool GT8>() {
                         if (out_q8_ptr) {
-                            si::gpu::k_attention_splitk_gqa<HD_V, DT_V, true>
+                            si::gpu::k_attention_splitk_gqa<HD_V, DT_V, true, GT8>
                                 <<<dim3(p.n_kv_heads, num_splits, p.seq_q), dim3(256u), 0, stream_->handle()>>>(
                                     static_cast<const float*>(q.native_handle()),
                                     static_cast<const uint32_t*>(k.native_handle()),
@@ -4882,12 +4965,12 @@ public:
                                     static_cast<float*>(splitk_ml_->native_handle()),
                                     min_kv, max_kv, p.n_heads, p.n_kv_heads, num_splits,
                                     scale, p.logit_softcap, p.sliding_window,
-                                    capturing_graph_ ? d_pos_ : nullptr,
+                                    capturing_graph_ ? (d_pos_host_ ? d_pos_host_ : d_pos_) : nullptr,
                                     static_cast<float*>(out.native_handle()),
                                     static_cast<uint32_t*>(splitk_done_->native_handle()),
                                     gate_ptr, out_f16_ptr, out_q8_ptr);
                         } else {
-                            si::gpu::k_attention_splitk_gqa<HD_V, DT_V, false>
+                            si::gpu::k_attention_splitk_gqa<HD_V, DT_V, false, GT8>
                                 <<<dim3(p.n_kv_heads, num_splits, p.seq_q), dim3(256u), 0, stream_->handle()>>>(
                                     static_cast<const float*>(q.native_handle()),
                                     static_cast<const uint32_t*>(k.native_handle()),
@@ -4896,11 +4979,15 @@ public:
                                     static_cast<float*>(splitk_ml_->native_handle()),
                                     min_kv, max_kv, p.n_heads, p.n_kv_heads, num_splits,
                                     scale, p.logit_softcap, p.sliding_window,
-                                    capturing_graph_ ? d_pos_ : nullptr,
+                                    capturing_graph_ ? (d_pos_host_ ? d_pos_host_ : d_pos_) : nullptr,
                                     static_cast<float*>(out.native_handle()),
                                     static_cast<uint32_t*>(splitk_done_->native_handle()),
                                     gate_ptr, out_f16_ptr, nullptr);
                         }
+                    };
+                    auto launch_gqa = [&]<uint32_t HD_V, uint32_t DT_V>() {
+                        if (gqa > 8u) launch_gqa_gt.template operator()<HD_V, DT_V, true>();
+                        else          launch_gqa_gt.template operator()<HD_V, DT_V, false>();
                     };
                     auto disp_dt = [&]<uint32_t HD_V>() {
                         if (kv_dt == 0u) launch_gqa.template operator()<HD_V, 0u>();
@@ -4927,7 +5014,7 @@ public:
                         static_cast<float*>(splitk_ml_->native_handle()),
                         min_kv, max_kv, p.n_heads, p.n_kv_heads, num_splits,
                         scale, p.logit_softcap, p.sliding_window,
-                        capturing_graph_ ? d_pos_ : nullptr,
+                        capturing_graph_ ? (d_pos_host_ ? d_pos_host_ : d_pos_) : nullptr,
                         p.seq_kv, p.causal ? 1u : 0u,
                         static_cast<float*>(out.native_handle()));
                 } else if (kv_dt == 1u && p.head_dim == 128u) {
@@ -4939,7 +5026,7 @@ public:
                         static_cast<float*>(splitk_ml_->native_handle()),
                         min_kv, max_kv, p.n_heads, p.n_kv_heads, num_splits,
                         scale, p.logit_softcap, p.sliding_window,
-                        capturing_graph_ ? d_pos_ : nullptr,
+                        capturing_graph_ ? (d_pos_host_ ? d_pos_host_ : d_pos_) : nullptr,
                         p.seq_kv, p.causal ? 1u : 0u,
                         static_cast<float*>(out.native_handle()));
                 } else {
@@ -4952,7 +5039,7 @@ public:
                                        static_cast<float*>(splitk_ml_->native_handle()),
                                        min_kv, max_kv, p.n_heads, p.n_kv_heads, p.head_dim, num_splits,
                                        scale, p.logit_softcap, kv_dt, p.sliding_window,
-                                       capturing_graph_ ? d_pos_ : nullptr,
+                                       capturing_graph_ ? (d_pos_host_ ? d_pos_host_ : d_pos_) : nullptr,
                                        p.seq_kv, p.causal ? 1u : 0u,
                                        static_cast<float*>(out.native_handle()));
                 }
@@ -6128,6 +6215,82 @@ public:
     }
 
     // (invalidates last_preq_kind_)
+    Status op_moe_router_topk(Stream&, const Buffer& x, const Buffer& router_w,
+                              Buffer& top_ids, Buffer& top_w,
+                              uint32_t M, uint32_t H, uint32_t E, uint32_t top_k,
+                              DType router_dtype, float router_scale,
+                              bool norm_topk, const Buffer* post_scale = nullptr,
+                              uint32_t ep_start = 0u, uint32_t ep_count = 0u) override {
+        if (M == 0u || M > 6u || E == 0u || E > 128u || top_k == 0u || top_k > 16u || (H & 31u) != 0u) {
+            return Status::unimplemented("hip op_moe_router_topk: unsupported shape");
+        }
+        if (router_dtype != DType::BF16 && router_dtype != DType::Q8_0 && router_dtype != DType::F32) {
+            return Status::unimplemented("hip op_moe_router_topk: unsupported router_dtype");
+        }
+        (void)hipSetDevice(dev_id_);
+        const std::size_t log_b = static_cast<std::size_t>(M) * E * sizeof(float);
+        if (!moe_rtr_logits_ || moe_rtr_logits_->size_bytes() < log_b) {
+            auto b = allocate(std::max<std::size_t>(log_b, 4096u), MemDomain::DeviceLocal);
+            if (!b) return b.status();
+            moe_rtr_logits_ = std::move(*b);
+        }
+        if (!moe_rtr_done_) {
+            auto b = allocate(64u * sizeof(uint32_t), MemDomain::DeviceLocal);
+            if (!b) return b.status();
+            (void)hipMemset((*b)->native_handle(), 0, 64u * sizeof(uint32_t));
+            moe_rtr_done_ = std::move(*b);
+        }
+        const RadGgmlQ8_1* x_q8_ptr = nullptr;
+        if (router_dtype == DType::Q8_0) {
+            const uint32_t slabs = M * (H >> 5u);
+            const std::size_t q8_b = static_cast<std::size_t>(slabs) * sizeof(RadGgmlQ8_1);
+            PreqSlot* xs = (x.domain() == MemDomain::DeviceLocal) ? preq_find(x.native_handle(), M, H, 1u) : nullptr;
+            if (xs) {
+                x_q8_ptr = static_cast<const RadGgmlQ8_1*>(xs->buf->native_handle());
+            } else {
+                xs = preq_alloc(x.native_handle(), q8_b);
+                if (!xs) return Status::out_of_memory("hip op_moe_router_topk Q8_1 alloc failed");
+                auto* qm = static_cast<RadGgmlQ8_1*>(xs->buf->native_handle());
+                hipLaunchKernelGGL(si::gpu::k_quantize_q8_1, dim3((slabs + 3u) / 4u), dim3(128u), 0, stream_->handle(),
+                                   static_cast<const float*>(x.native_handle()), qm, slabs);
+                preq_commit(xs, x.native_handle(), M, H, 1u);
+                x_q8_ptr = qm;
+            }
+        }
+        const std::size_t rb = dtype_nbytes(router_dtype, H);
+        const dim3 grd((E + 1u) / 2u, M);
+        const float* ps_ptr = post_scale ? static_cast<const float*>(post_scale->native_handle()) : nullptr;
+        if (router_dtype == DType::BF16) {
+            hipLaunchKernelGGL((si::gpu::k_moe_router_topk_softmax_rdna3<0>), grd, dim3(64u), 0, stream_->handle(),
+                               static_cast<const float*>(x.native_handle()), nullptr,
+                               static_cast<const uint8_t*>(router_w.native_handle()),
+                               static_cast<float*>(moe_rtr_logits_->native_handle()),
+                               static_cast<uint32_t*>(moe_rtr_done_->native_handle()),
+                               static_cast<int32_t*>(top_ids.native_handle()),
+                               static_cast<float*>(top_w.native_handle()),
+                               ps_ptr, M, H, E, top_k, rb, router_scale, norm_topk ? 1u : 0u, ep_start, ep_count);
+        } else if (router_dtype == DType::Q8_0) {
+            hipLaunchKernelGGL((si::gpu::k_moe_router_topk_softmax_rdna3<1>), grd, dim3(64u), 0, stream_->handle(),
+                               nullptr, x_q8_ptr,
+                               static_cast<const uint8_t*>(router_w.native_handle()),
+                               static_cast<float*>(moe_rtr_logits_->native_handle()),
+                               static_cast<uint32_t*>(moe_rtr_done_->native_handle()),
+                               static_cast<int32_t*>(top_ids.native_handle()),
+                               static_cast<float*>(top_w.native_handle()),
+                               ps_ptr, M, H, E, top_k, rb, router_scale, norm_topk ? 1u : 0u, ep_start, ep_count);
+        } else {
+            hipLaunchKernelGGL((si::gpu::k_moe_router_topk_softmax_rdna3<2>), grd, dim3(64u), 0, stream_->handle(),
+                               static_cast<const float*>(x.native_handle()), nullptr,
+                               static_cast<const uint8_t*>(router_w.native_handle()),
+                               static_cast<float*>(moe_rtr_logits_->native_handle()),
+                               static_cast<uint32_t*>(moe_rtr_done_->native_handle()),
+                               static_cast<int32_t*>(top_ids.native_handle()),
+                               static_cast<float*>(top_w.native_handle()),
+                               ps_ptr, M, H, E, top_k, rb, router_scale, norm_topk ? 1u : 0u, ep_start, ep_count);
+        }
+        return check_launch();
+    }
+
     Status op_moe_fused_ffn(Stream&,
                             const Buffer& x, const Buffer& router_logits,
                             const Buffer& gate_exps, const Buffer& up_exps,
@@ -6618,16 +6781,24 @@ public:
                 else                              st = launch_h2048_iq2.template operator()<RAD_GG_IQ2_XXS>();
                 if (!st) return st;
             } else if (is_nvfp4_split_gated) {
-                const uint32_t x_pairs = (p.M * p.H) >> 1u;
-                const std::size_t xf16_b = static_cast<std::size_t>(x_pairs) * sizeof(uint32_t);
-                if (!moe_x_f16_ || moe_x_f16_->size_bytes() < xf16_b) {
-                    auto qb = allocate(xf16_b, MemDomain::DeviceLocal);
-                    if (!qb) return qb.status();
-                    moe_x_f16_ = std::move(*qb);
+                uint32_t* x_f16x2 = nullptr;
+                if (x.domain() == MemDomain::DeviceLocal && x.native_handle() != out.native_handle()) {
+                    if (PreqSlot* xs = preq_find(x.native_handle(), p.M, p.H, 3u)) {
+                        x_f16x2 = static_cast<uint32_t*>(xs->buf->native_handle());
+                    }
                 }
-                auto* x_f16x2 = static_cast<uint32_t*>(moe_x_f16_->native_handle());
-                hipLaunchKernelGGL(si::gpu::k_f32_to_f16_vec2, dim3((x_pairs + 255u) / 256u), dim3(256u), 0, stream_->handle(),
-                                   static_cast<const float*>(x.native_handle()), x_f16x2, x_pairs);
+                if (!x_f16x2) {
+                    const uint32_t x_pairs = (p.M * p.H) >> 1u;
+                    const std::size_t xf16_b = static_cast<std::size_t>(x_pairs) * sizeof(uint32_t);
+                    if (!moe_x_f16_ || moe_x_f16_->size_bytes() < xf16_b) {
+                        auto qb = allocate(xf16_b, MemDomain::DeviceLocal);
+                        if (!qb) return qb.status();
+                        moe_x_f16_ = std::move(*qb);
+                    }
+                    x_f16x2 = static_cast<uint32_t*>(moe_x_f16_->native_handle());
+                    hipLaunchKernelGGL(si::gpu::k_f32_to_f16_vec2, dim3((x_pairs + 255u) / 256u), dim3(256u), 0, stream_->handle(),
+                                       static_cast<const float*>(x.native_handle()), x_f16x2, x_pairs);
+                }
                 auto* act_fp16 = reinterpret_cast<__fp16*>(act_ptr);
                 dim3 grd((p.FF + 3u) / 4u, gy_exps, 1u);
                 hipLaunchKernelGGL(si::gpu::k_moe_grouped_gate_up_act_nvfp4_split_fdot2_rdna3, grd, dim3(128u), 0, stream_->handle(),
@@ -6902,16 +7073,24 @@ public:
         const uint8_t* h_up_ung = host_up_exps ? static_cast<const uint8_t*>(host_up_exps->native_handle()) : nullptr;
         const uint8_t* h_dn_ung = host_down_exps ? static_cast<const uint8_t*>(host_down_exps->native_handle()) : nullptr;
         if (is_nvfp4_split_gated) {
-            const uint32_t x_pairs = (p.M * p.H) >> 1u;
-            const std::size_t xf16_b = static_cast<std::size_t>(x_pairs) * sizeof(uint32_t);
-            if (!moe_x_f16_ || moe_x_f16_->size_bytes() < xf16_b) {
-                auto qb = allocate(xf16_b, MemDomain::DeviceLocal);
-                if (!qb) return qb.status();
-                moe_x_f16_ = std::move(*qb);
+            uint32_t* x_f16x2 = nullptr;
+            if (x.domain() == MemDomain::DeviceLocal && x.native_handle() != out.native_handle()) {
+                if (PreqSlot* xs = preq_find(x.native_handle(), p.M, p.H, 3u)) {
+                    x_f16x2 = static_cast<uint32_t*>(xs->buf->native_handle());
+                }
             }
-            auto* x_f16x2 = static_cast<uint32_t*>(moe_x_f16_->native_handle());
-            hipLaunchKernelGGL(si::gpu::k_f32_to_f16_vec2, dim3((x_pairs + 255u) / 256u), dim3(256u), 0, stream_->handle(),
-                               static_cast<const float*>(x.native_handle()), x_f16x2, x_pairs);
+            if (!x_f16x2) {
+                const uint32_t x_pairs = (p.M * p.H) >> 1u;
+                const std::size_t xf16_b = static_cast<std::size_t>(x_pairs) * sizeof(uint32_t);
+                if (!moe_x_f16_ || moe_x_f16_->size_bytes() < xf16_b) {
+                    auto qb = allocate(xf16_b, MemDomain::DeviceLocal);
+                    if (!qb) return qb.status();
+                    moe_x_f16_ = std::move(*qb);
+                }
+                x_f16x2 = static_cast<uint32_t*>(moe_x_f16_->native_handle());
+                hipLaunchKernelGGL(si::gpu::k_f32_to_f16_vec2, dim3((x_pairs + 255u) / 256u), dim3(256u), 0, stream_->handle(),
+                                   static_cast<const float*>(x.native_handle()), x_f16x2, x_pairs);
+            }
             auto* act_fp16 = reinterpret_cast<__fp16*>(act_ptr);
             hipLaunchKernelGGL(si::gpu::k_moe_gate_up_act_nvfp4_split_rdna3,
                                dim3((p.FF + 3u) / 4u, p.top_k, p.M), dim3(128u), 0, stream_->handle(),
@@ -7226,11 +7405,17 @@ public:
             auto qb = allocate(16u * 1024u, MemDomain::DeviceLocal);
             if (qb) hc_lo_ = std::move(*qb);
         }
-        const uint32_t pslot = pos_slot_++ & (kH2DRingSlots - 1u);
-        h_pos_pinned_[pslot] = pos_offset;
-        hipError_t e = hipMemcpyAsync(d_pos_, &h_pos_pinned_[pslot], sizeof(uint32_t),
-                                      hipMemcpyHostToDevice, stream_->handle());
-        if (e != hipSuccess) return Status::device_error(hip_err_str(e));
+        hipError_t e = hipSuccess;
+        if (d_pos_host_) {
+            h_pos_pinned_[0] = pos_offset;
+            std::atomic_thread_fence(std::memory_order_release);
+        } else {
+            const uint32_t pslot = pos_slot_++ & (kH2DRingSlots - 1u);
+            h_pos_pinned_[pslot] = pos_offset;
+            e = hipMemcpyAsync(d_pos_, &h_pos_pinned_[pslot], sizeof(uint32_t),
+                               hipMemcpyHostToDevice, stream_->handle());
+            if (e != hipSuccess) return Status::device_error(hip_err_str(e));
+        }
         e = hipStreamBeginCapture(stream_->handle(), hipStreamCaptureModeRelaxed);
         if (e != hipSuccess) return Status::device_error(hip_err_str(e));
         capturing_graph_ = true;
@@ -7275,11 +7460,17 @@ public:
         hc_norm_ready_h_ = nullptr;
         hc_norm_ready_wn_ = nullptr;
         hc_norm_ready_tokens_ = 0u;
-        const uint32_t pslot = pos_slot_++ & (kH2DRingSlots - 1u);
-        h_pos_pinned_[pslot] = pos_offset;
-        hipError_t e = hipMemcpyAsync(d_pos_, &h_pos_pinned_[pslot], sizeof(uint32_t),
-                                      hipMemcpyHostToDevice, stream_->handle());
-        if (e != hipSuccess) return Status::device_error(hip_err_str(e));
+        hipError_t e = hipSuccess;
+        if (d_pos_host_) {
+            h_pos_pinned_[0] = pos_offset;
+            std::atomic_thread_fence(std::memory_order_release);
+        } else {
+            const uint32_t pslot = pos_slot_++ & (kH2DRingSlots - 1u);
+            h_pos_pinned_[pslot] = pos_offset;
+            e = hipMemcpyAsync(d_pos_, &h_pos_pinned_[pslot], sizeof(uint32_t),
+                               hipMemcpyHostToDevice, stream_->handle());
+            if (e != hipSuccess) return Status::device_error(hip_err_str(e));
+        }
         e = hipGraphLaunch(decode_graph_exec_[gslot], stream_->handle());
         return e == hipSuccess ? Status::ok() : Status::device_error(hip_err_str(e));
     }
@@ -7963,6 +8154,8 @@ private:
     BufferPtr gdn_c16_ws_;
     BufferPtr moe_top_ids_;
     BufferPtr moe_top_w_;
+    BufferPtr moe_rtr_logits_;
+    BufferPtr moe_rtr_done_;
     BufferPtr moe_gate_tmp_;
     BufferPtr moe_act_;
     BufferPtr moe_q8_act_;
@@ -7984,7 +8177,12 @@ private:
     bool capturing_graph_ = false;
     uint32_t capturing_slot_ = 0u;
     uint32_t* d_pos_ = nullptr;
+    uint32_t* d_pos_host_ = nullptr;
     uint32_t* h_pos_pinned_ = nullptr;
+    std::unique_ptr<HipStream> aux_stream_;
+    hipEvent_t aux_fork_ev_ = nullptr;
+    hipEvent_t aux_join_ev_ = nullptr;
+    bool aux_stream_init_tried_ = false;
     uint32_t pos_slot_ = 0u;
     static constexpr uint32_t kMaxArgmaxBatch = 16u;
     float* d_argmax_val_ = nullptr;
