@@ -4252,7 +4252,7 @@ public:
         }
         cudaSetDevice(dev_id_);
         const std::size_t rb = dtype_nbytes(DType::Q8_0, K);
-        si::gpu::k_draft_head_2bit_build_q8_0<<<vocab, 64u, 0, stream_->handle()>>>(
+        si::gpu::k_draft_head_2bit_build_ggml<RAD_GG_Q8_0><<<vocab, 64u, 0, stream_->handle()>>>(
             static_cast<const uint8_t*>(lm_head_w.native_handle()),
             static_cast<uint32_t*>(out_signs.native_handle()),
             static_cast<__half*>(out_scales.native_handle()),
@@ -4290,13 +4290,13 @@ public:
         si::gpu::k_quantize_q8_1<<<(slabs + 3u) / 4u, 128u, 0, stream_->handle()>>>(
             static_cast<const float*>(x.native_handle()), x_q8, slabs);
         const std::size_t rb = dtype_nbytes(DType::Q8_0, K);
-        si::gpu::k_draft_head_rerank_q8_0<<<kCands / 4u, 128u, 0, stream_->handle()>>>(
+        si::gpu::k_draft_head_rerank_ggml<RAD_GG_Q8_0><<<kCands / 4u, 128u, 0, stream_->handle()>>>(
             x_q8, static_cast<const uint8_t*>(lm_head_w.native_handle()),
             d_argmax_idx_, d_argmax_val_, kCands, K, rb);
         st = check_launch();
         if (!st) return st;
 
-        si::gpu::k_argmax_stage2<<<1u, 128u, 0, stream_->handle()>>>(d_argmax_val_, d_argmax_idx_, d_argmax_out_, kCands);
+        si::gpu::k_argmax_batch_stage2<<<dim3(1u, 1u), 128u, 0, stream_->handle()>>>(d_argmax_val_, d_argmax_idx_, d_argmax_out_, static_cast<float*>(nullptr), kCands);
         st = check_launch();
         if (!st) return st;
         cudaError_t e = cudaMemcpyAsync(h_argmax_pinned_, d_argmax_out_, sizeof(int32_t),
@@ -4422,11 +4422,12 @@ public:
         }
         cudaSetDevice(dev_id_);
         const uint32_t blocks = std::min<uint32_t>(128u, (count + 255u) / 256u);
-        si::gpu::k_argmax_stage1<<<blocks, 256u, 0, stream_->handle()>>>(
+        si::gpu::k_argmax_batch_stage1<<<dim3(blocks, 1u), 256u, 0, stream_->handle()>>>(
             static_cast<const float*>(x.native_handle()) + elem_offset, d_argmax_val_, d_argmax_idx_, count);
         Status st = check_launch();
         if (!st) return st;
-        si::gpu::k_argmax_stage2<<<1u, 128u, 0, stream_->handle()>>>(d_argmax_val_, d_argmax_idx_, d_argmax_out_, blocks);
+        si::gpu::k_argmax_batch_stage2<<<dim3(1u, 1u), 128u, 0, stream_->handle()>>>(
+            d_argmax_val_, d_argmax_idx_, d_argmax_out_, static_cast<float*>(nullptr), blocks);
         st = check_launch();
         if (!st) return st;
         cudaError_t e = cudaMemcpyAsync(h_argmax_pinned_, d_argmax_out_, sizeof(int32_t),

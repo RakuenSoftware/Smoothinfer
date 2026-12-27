@@ -390,64 +390,6 @@ k_hc_static_write(float* __restrict__ H,
     }
 }
 
-// Helper: quantize 4 floats per thread across 8 consecutive lanes (32 floats = 1 RadGgmlQ8_1 block), 0 LDS!
-__device__ __forceinline__ void q8_1_emit_8lane_f4(float4 v, RadGgmlQ8_1* dst_blk, uint32_t sl) {
-    float am = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
-    am = fmaxf(am, subwarp32_xor(am, 4));
-    am = fmaxf(am, subwarp32_xor(am, 2));
-    am = fmaxf(am, subwarp32_xor(am, 1));
-    const float d_sc = am * (1.0f / 127.0f);
-    const float inv_d = (am > 0.0f) ? (127.0f / am) : 0.0f;
-    const int32_t q0 = (am > 0.0f) ? max(-127, min(127, __float2int_rn(v.x * inv_d))) : 0;
-    const int32_t q1 = (am > 0.0f) ? max(-127, min(127, __float2int_rn(v.y * inv_d))) : 0;
-    const int32_t q2 = (am > 0.0f) ? max(-127, min(127, __float2int_rn(v.z * inv_d))) : 0;
-    const int32_t q3 = (am > 0.0f) ? max(-127, min(127, __float2int_rn(v.w * inv_d))) : 0;
-    const uint32_t pack = (static_cast<uint32_t>(q0) & 0xFFu)
-                        | ((static_cast<uint32_t>(q1) & 0xFFu) << 8u)
-                        | ((static_cast<uint32_t>(q2) & 0xFFu) << 16u)
-                        | ((static_cast<uint32_t>(q3) & 0xFFu) << 24u);
-    dst_blk->q[sl] = static_cast<int32_t>(pack);
-    float ps = (v.x + v.y) + (v.z + v.w);
-    ps += subwarp32_xor(ps, 2);
-    ps += subwarp32_xor(ps, 1);
-    const float ps_hi = subwarp32_xor(ps, 4);
-    if (sl == 0u) {
-        dst_blk->d  = d_sc;
-        dst_blk->s0 = ps;
-        dst_blk->s1 = ps_hi;
-    }
-}
-
-// 4 consecutive lanes each holding 8 consecutive floats (float4 v0, float4 v1) -> 1 RadGgmlQ8_1 block (0 LDS, 2 shuffles!).
-__device__ __forceinline__ void q8_1_emit_4lane_f4x2(float4 v0, float4 v1, RadGgmlQ8_1* dst_blk, uint32_t sl4) {
-    float am = fmaxf(fmaxf(fmaxf(fabsf(v0.x), fabsf(v0.y)), fmaxf(fabsf(v0.z), fabsf(v0.w))),
-                     fmaxf(fmaxf(fabsf(v1.x), fabsf(v1.y)), fmaxf(fabsf(v1.z), fabsf(v1.w))));
-    am = fmaxf(am, subwarp32_xor(am, 2));
-    am = fmaxf(am, subwarp32_xor(am, 1));
-    const float d_sc = am * (1.0f / 127.0f);
-    const float inv_d = (am > 0.0f) ? (127.0f / am) : 0.0f;
-    auto pk4 = [&](float4 v) -> int32_t {
-        const int32_t q0 = (am > 0.0f) ? max(-127, min(127, __float2int_rn(v.x * inv_d))) : 0;
-        const int32_t q1 = (am > 0.0f) ? max(-127, min(127, __float2int_rn(v.y * inv_d))) : 0;
-        const int32_t q2 = (am > 0.0f) ? max(-127, min(127, __float2int_rn(v.z * inv_d))) : 0;
-        const int32_t q3 = (am > 0.0f) ? max(-127, min(127, __float2int_rn(v.w * inv_d))) : 0;
-        const uint32_t p = (static_cast<uint32_t>(q0) & 0xFFu)
-                         | ((static_cast<uint32_t>(q1) & 0xFFu) << 8u)
-                         | ((static_cast<uint32_t>(q2) & 0xFFu) << 16u)
-                         | ((static_cast<uint32_t>(q3) & 0xFFu) << 24u);
-        return static_cast<int32_t>(p);
-    };
-    dst_blk->q[sl4 * 2u + 0u] = pk4(v0);
-    dst_blk->q[sl4 * 2u + 1u] = pk4(v1);
-    float ps = ((v0.x + v0.y) + (v0.z + v0.w)) + ((v1.x + v1.y) + (v1.z + v1.w));
-    ps += subwarp32_xor(ps, 1);
-    const float ps_hi = subwarp32_xor(ps, 2);
-    if (sl4 == 0u) {
-        dst_blk->d  = d_sc;
-        dst_blk->s0 = ps;
-        dst_blk->s1 = ps_hi;
-    }
-}
 
 // Dedicated zero-spill HC=3 static read + RMSNorm + optional fused Q8_1 quantization!
 // Grid = (tokens), block = 1024 (supports hidden_dim <= 4096, multiple of 32).
@@ -6544,18 +6486,18 @@ k_moe_gate_up_act_dense(const float* __restrict__ X,
     }
 }
 
-// Single-projection MoE kernel for mixed gate_dtype != up_dtype layers (mode 0 = write gate, mode 1 = act(gate)*up -> act).
-template <int T>
+// Unified single-projection MoE kernel for mixed gate_dtype != up_dtype layers (GGML or Dense).
+template <int T, bool IS_DENSE = false>
 __global__ void __launch_bounds__(128)
-k_moe_single_proj_ggml(const float* __restrict__ X,
-                       const RadGgmlQ8_1* __restrict__ XQ8,
-                       const int32_t* __restrict__ TopIds,
-                       const uint8_t* __restrict__ Exps,
-                       float* __restrict__ OutBuf,
-                       const float* __restrict__ GateIn,
-                       uint32_t M, uint32_t H, uint32_t FF, uint32_t top_k,
-                       std::size_t row_bytes, std::size_t exp_bytes,
-                       uint32_t fuse_act, uint32_t gelu) {
+k_moe_single_proj(const float* __restrict__ X,
+                  const RadGgmlQ8_1* __restrict__ XQ8,
+                  const int32_t* __restrict__ TopIds,
+                  const uint8_t* __restrict__ Exps,
+                  float* __restrict__ OutBuf,
+                  const float* __restrict__ GateIn,
+                  uint32_t M, uint32_t H, uint32_t FF, uint32_t top_k,
+                  std::size_t row_bytes, std::size_t exp_bytes,
+                  uint32_t dense_code, uint32_t fuse_act, uint32_t gelu) {
     const uint32_t warp = threadIdx.x >> 5u;
     const uint32_t lane = threadIdx.x & 31u;
     const uint32_t n = blockIdx.x * 4u + warp;
@@ -6570,51 +6512,14 @@ k_moe_single_proj_ggml(const float* __restrict__ X,
     }
     const uint8_t* w_row = Exps + static_cast<std::size_t>(eid) * exp_bytes + static_cast<std::size_t>(n) * row_bytes;
     const float* x_m = X + static_cast<std::size_t>(m) * H;
-    const RadGgmlQ8_1* q8_m = XQ8 ? (XQ8 + static_cast<std::size_t>(m) * (H >> 5u)) : nullptr;
 
-    const float v = moe_dot_row_ggml<T>(w_row, x_m, q8_m, H, lane);
-    if (lane == 0u) {
-        const std::size_t oi = (static_cast<std::size_t>(m) * top_k + k) * FF + n;
-        if (!fuse_act) {
-            OutBuf[oi] = v;
-        } else {
-            const float g = GateIn[oi];
-            float act_v;
-            if (gelu) {
-                constexpr float kSqrt2OverPi = 0.7978845608028654f;
-                act_v = 0.5f * g * (1.0f + tanhf(kSqrt2OverPi * (g + 0.044715f * g * g * g))) * v;
-            } else {
-                act_v = (g / (1.0f + expf(-g))) * v;
-            }
-            OutBuf[oi] = act_v;
-        }
+    float v;
+    if constexpr (IS_DENSE) {
+        v = moe_dot_row_dense(w_row, x_m, H, dense_code, lane);
+    } else {
+        const RadGgmlQ8_1* q8_m = XQ8 ? (XQ8 + static_cast<std::size_t>(m) * (H >> 5u)) : nullptr;
+        v = moe_dot_row_ggml<T>(w_row, x_m, q8_m, H, lane);
     }
-}
-
-__global__ void __launch_bounds__(128)
-k_moe_single_proj_dense(const float* __restrict__ X,
-                        const int32_t* __restrict__ TopIds,
-                        const uint8_t* __restrict__ Exps,
-                        float* __restrict__ OutBuf,
-                        const float* __restrict__ GateIn,
-                        uint32_t M, uint32_t H, uint32_t FF, uint32_t top_k,
-                        std::size_t row_bytes, std::size_t exp_bytes,
-                        uint32_t dense_code, uint32_t fuse_act, uint32_t gelu) {
-    const uint32_t warp = threadIdx.x >> 5u;
-    const uint32_t lane = threadIdx.x & 31u;
-    const uint32_t n = blockIdx.x * 4u + warp;
-    const uint32_t k = blockIdx.y;
-    const uint32_t m = blockIdx.z;
-    if (n >= FF || k >= top_k || m >= M) return;
-
-    const int32_t eid = TopIds[static_cast<std::size_t>(m) * top_k + k];
-    if (eid < 0) {
-        if (lane == 0u) OutBuf[(static_cast<std::size_t>(m) * top_k + k) * FF + n] = 0.0f;
-        return;
-    }
-    const uint8_t* w_row = Exps + static_cast<std::size_t>(eid) * exp_bytes + static_cast<std::size_t>(n) * row_bytes;
-    const float* x_m = X + static_cast<std::size_t>(m) * H;
-    const float v = moe_dot_row_dense(w_row, x_m, H, dense_code, lane);
     if (lane == 0u) {
         const std::size_t oi = (static_cast<std::size_t>(m) * top_k + k) * FF + n;
         if (!fuse_act) {
@@ -8875,15 +8780,14 @@ inline bool launch_moe_single_proj(DType dt, StreamT stream,
         else if (dt == DType::F16) code = 1u;
         else if (dt == DType::BF16) code = 2u;
         else return false;
-        k_moe_single_proj_dense<<<grd, 128u, 0, stream>>>(
-            X, TopIds, Exps, OutBuf, GateIn, M, H, FF, top_k, rb, eb, code, fa, gf);
+        k_moe_single_proj<RAD_GG_Q8_0, true><<<grd, 128u, 0, stream>>>(X, nullptr, TopIds, Exps, OutBuf, GateIn, M, H, FF, top_k, rb, eb, code, fa, gf);
         return true;
     }
 
 #define SI_MOE_SP_CASE(ENUM) \
     case ENUM: \
-        k_moe_single_proj_ggml<ENUM><<<grd, 128u, 0, stream>>>( \
-            X, XQ8, TopIds, Exps, OutBuf, GateIn, M, H, FF, top_k, rb, eb, fa, gf); \
+        k_moe_single_proj<ENUM, false><<<grd, 128u, 0, stream>>>(\
+            X, XQ8, TopIds, Exps, OutBuf, GateIn, M, H, FF, top_k, rb, eb, 0u, fa, gf); \
         return true;
 
     switch (rad_ty) {
@@ -12644,15 +12548,6 @@ k_moe_grouped_down_mxfp4_rdna3(const float* __restrict__ Act,
 // Up writes ActHalf [M*top_k, FF] in FP16 (2x smaller!) + ActMask [M*top_k] uint64_t active 32-block mask!
 // Down skips zero 32-blocks in 1 cycle BEFORE touching HBM weights or ActHalf!
 // ============================================================================
-__global__ void __launch_bounds__(256)
-k_f32_to_f16_vec2(const float* __restrict__ X, uint32_t* __restrict__ X_f16x2, uint32_t n_pairs) {
-    const uint32_t i = blockIdx.x * 256u + threadIdx.x;
-    if (i < n_pairs) {
-        const float2 fv = reinterpret_cast<const float2*>(X)[i];
-        const half2 hv = __floats2half2_rn(fv.x, fv.y);
-        X_f16x2[i] = *reinterpret_cast<const uint32_t*>(&hv);
-    }
-}
 
 // Fast 1-row/warp Zero-LDS Split-Plane MXFP4 Up + ReLU^2 + FP16 Act + 64-bit ActMask!
 // Grid = ((FF + 7) / 8, gy_exps), Block = 256 (8 warps = 8 rows/block -> 4x higher CU saturation!).
@@ -15720,51 +15615,6 @@ inline uint32_t coop_grid_size(const void* fn, uint32_t blk_threads, uint32_t nu
 //    Layout: Codes[K/16][V] (100% coalesced uint32, 16x 2-bit codes/word) + Scales[K/64][V] (half)
 //    For V_draft=131,072, K=2048: 72 MiB VRAM -> 0.09 ms latency & 99.6%+ exact argmax agreement!
 // ----------------------------------------------------------------------------
-__global__ void __launch_bounds__(256)
-k_draft_head_2bit_build_q8_0(const uint8_t* __restrict__ W_q8_0,
-                             uint32_t* __restrict__ Codes,
-                             __half* __restrict__ Scales,
-                             uint32_t V, uint32_t K, std::size_t row_bytes) {
-#if defined(__CUDACC__)
-    const uint32_t v = blockIdx.x;
-    if (v >= V) return;
-    const uint32_t tid = threadIdx.x;  // 0..63 (1 thread per Q8_0 32-elem block!)
-    const uint32_t n_u = K >> 5u;
-    if (tid >= n_u) return;
-    const uint8_t* b = W_q8_0 + static_cast<std::size_t>(v) * row_bytes + static_cast<std::size_t>(tid) * 34u;
-    const float d = rad_ggml_f16_to_f32(rad_ggml_ld_u16(b));
-    float vals[32];
-    float amax = 0.0f;
-    #pragma unroll
-    for (uint32_t j = 0u; j < 32u; ++j) {
-        const float w = d * static_cast<float>(static_cast<int8_t>(b[2u + j]));
-        vals[j] = w;
-        amax = fmaxf(amax, fabsf(w));
-    }
-    // Pair of 32-elem blocks = 64-elem scale group
-    amax = fmaxf(amax, subwarp32_xor( amax, 1));
-    // Optimal 2-bit symmetric levels {-3, -1, +1, +3} * step, where step = amax / 3.0f
-    const float step = amax * (1.0f / 3.0f);
-    const float inv_step = (step > 0.0f) ? (1.0f / step) : 0.0f;
-    if ((tid & 1u) == 0u) {
-        Scales[static_cast<std::size_t>(tid >> 1u) * V + v] = __float2half(step);
-    }
-    uint32_t c0 = 0u, c1 = 0u;
-    #pragma unroll
-    for (uint32_t j = 0u; j < 16u; ++j) {
-        const float s0 = vals[j] * inv_step;
-        const uint32_t q0 = (s0 < -2.0f) ? 0u : ((s0 < 0.0f) ? 1u : ((s0 < 2.0f) ? 2u : 3u));
-        c0 |= (q0 << (j * 2u));
-        const float s1 = vals[16u + j] * inv_step;
-        const uint32_t q1 = (s1 < -2.0f) ? 0u : ((s1 < 0.0f) ? 1u : ((s1 < 2.0f) ? 2u : 3u));
-        c1 |= (q1 << (j * 2u));
-    }
-    Codes[static_cast<std::size_t>(tid * 2u + 0u) * V + v] = c0;
-    Codes[static_cast<std::size_t>(tid * 2u + 1u) * V + v] = c1;
-#else
-    (void)W_q8_0; (void)Codes; (void)Scales; (void)V; (void)K; (void)row_bytes;
-#endif
-}
 
 // Stage 1: Grid = 128 blocks, block = 256 threads. 4-bit LUT over pairs of 2-bit weights (1024 pairs x 16 = 64KB -> use 2-pass 1024x2 = 32KB!).
 template <int T>
@@ -15936,37 +15786,5 @@ k_draft_head_2bit_screen_k2048(const float* __restrict__ X,
 
 // Stage 2: Exact Q8_0 rerank on the 256 screened candidates -> exact argmax!
 // Grid = 1 block, block = 256 threads? Better: Grid = 64 blocks (4 warps/block = 256 warps = 1 warp per candidate!)
-__global__ void __launch_bounds__(128)
-k_draft_head_rerank_q8_0(const RadGgmlQ8_1* __restrict__ X_q8,
-                         const uint8_t* __restrict__ W_q8_0,
-                         const int32_t* __restrict__ CandIdx,
-                         float* __restrict__ CandVal,
-                         uint32_t n_cand, uint32_t K, std::size_t row_bytes) {
-#if defined(__CUDACC__)
-    const uint32_t tid  = threadIdx.x;
-    const uint32_t warp = tid >> 5u;
-    const uint32_t lane = tid & 31u;
-    const uint32_t ci   = blockIdx.x * 4u + warp;
-    if (ci >= n_cand) return;
-    const uint32_t v    = static_cast<uint32_t>(CandIdx[ci]);
-    const uint32_t sub  = lane >> 3u;
-    const uint32_t g    = lane & 7u;
-    const uint32_t n_u  = K >> 5u;
-    const uint8_t* w_row = W_q8_0 + static_cast<std::size_t>(v) * row_bytes;
-    float acc = 0.0f;
-    for (uint32_t u = sub; u < n_u; u += 4u) {
-        const uint8_t* b = w_row + static_cast<std::size_t>(u) * 34u;
-        const float d = rad_ggml_f16_to_f32(rad_ggml_ld_u16(b));
-        const int32_t wp = static_cast<int32_t>(q6k_ld_u32_aligned2(b + 2u + (g << 2u)));
-        const RadGgmlQ8_1& x = X_q8[u];
-        const int32_t dp = rad_ggml_sdot4(wp, x.q[g], 0);
-        acc = fmaf(d * x.d, static_cast<float>(dp), acc);
-    }
-    const float sum = subwarp32_sum(acc);
-    if (lane == 0u) CandVal[ci] = sum;
-#else
-    (void)X_q8; (void)W_q8_0; (void)CandIdx; (void)CandVal; (void)n_cand; (void)K; (void)row_bytes;
-#endif
-}
 
 } // namespace si::gpu
