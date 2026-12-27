@@ -557,12 +557,20 @@ Status load_strata_section_table(const JsonValue* arr,
         else if (fmt == "IQ1_M")                  { native_dt = DType::IQ1_M; is_native = true; }
 
         if (is_native) {
+            const std::size_t nb = static_cast<std::size_t>(bytes);
+            const std::size_t req_align = (native_dt == DType::F32 || native_dt == DType::I32) ? 4u
+                                        : (native_dt == DType::F16 || native_dt == DType::BF16) ? 2u : 1u;
             WeightTensor wt;
             wt.name = name;
             wt.dtype = native_dt;
             wt.shape = std::move(shape);
-            wt.data = ptr;
-            wt.nbytes = static_cast<std::size_t>(bytes);
+            if ((reinterpret_cast<std::uintptr_t>(ptr) & (req_align - 1u)) != 0u && nb > 0u) {
+                archive.owned_buffers.push_back(std::make_shared<std::vector<uint8_t>>(ptr, ptr + nb));
+                wt.data = archive.owned_buffers.back()->data();
+            } else {
+                wt.data = ptr;
+            }
+            wt.nbytes = nb;
             archive.tensors.emplace(wt.name, std::move(wt));
             ++n_zero_copy;
             continue;

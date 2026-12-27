@@ -6521,6 +6521,236 @@ int main() {
         std::cout << "  [OK] Pass-10 audit (quantize_config.json override + GPTQ v2 exact qzeros, MLX mixed-bitrate explicit & inferred, Safetensors/PyTorch scaled ROCm FP8 FNUZ + non-weight file skip) verified\n";
     }
 
+    // ========================================================================
+    // 37. Pass-11 Audit:
+    //     - RAD v2 Gemma 4 metadata (layer_types, attention_k_eq_v, global_head_dim,
+    //       num_global_key_value_heads, proportional RoPE, multi-EOS, spm_space_bpe)
+    //       + fast-path RAD_I8 (group=128 BF16 scale) & RAD_F8E4M3 (128x128 BF16 scale) -> Q8_0
+    //     - ONNX MatMulNBits signed INT8 (data_type=3) & 2-bit (bits=2) unpacking
+    // ========================================================================
+    {
+        // 37a. RAD v2 Gemma 4 + fast-path I8/FP8 -> Q8_0 repack
+        {
+            std::string stab(1, '\0');
+            auto add_s = [&](const std::string& s) -> uint64_t {
+                const uint64_t o = stab.size();
+                stab.append(s);
+                stab.push_back('\0');
+                return o;
+            };
+            const uint64_t s_arch = add_s("gemma4");
+            const uint64_t s_name = add_s("gemma4-rad-test");
+            const uint64_t s_t0 = add_s("<bos>");
+            const uint64_t s_t1 = add_s("<eos>");
+            const uint64_t s_t2 = add_s("<turn|>");
+
+            std::vector<TestRadKV> kvs;
+            auto add_ki = [&](const char* k, int64_t v) {
+                TestRadKV kv{}; kv.key = add_s(k); kv.type = 1u; kv.v.i = v; kvs.push_back(kv);
+            };
+            auto add_ks = [&](const char* k, const char* v) {
+                TestRadKV kv{}; kv.key = add_s(k); kv.type = 2u; kv.v.s = add_s(v); kvs.push_back(kv);
+            };
+            add_ki("n_layers", 2);
+            add_ki("n_embd", 128);
+            add_ki("n_head", 2);
+            add_ki("n_head_kv", 2);
+            add_ki("head_dim", 64);
+            add_ki("n_ff", 256);
+            add_ki("n_vocab", 3);
+            add_ks("attention_k_eq_v", "1");
+            add_ks("global_head_dim", "128");
+            add_ks("num_global_key_value_heads", "1");
+            add_ks("layer_types", "sliding_attention full_attention");
+            add_ks("rope_parameters.sliding_attention.rope_theta", "10000");
+            add_ks("rope_parameters.full_attention.rope_theta", "1000000");
+            add_ks("rope_parameters.full_attention.partial_rotary_factor", "0.25");
+            add_ks("rope_parameters.full_attention.rope_type", "proportional");
+            add_ks("eos_token_id", "1 2");
+
+            // enc[0]: symmetric INT8 group=128 BF16 scale; enc[1]: FP8 E4M3 128x128 BF16 scale
+            std::vector<TestRadEnc> encs(2);
+            std::strncpy(encs[0].scheme, "affine", 23); encs[0].n_planes = 2;
+            std::strncpy(encs[0].plane[0].role, "codes", 23); encs[0].plane[0].dtype = 8u;
+            encs[0].plane[0].block[0] = 1; encs[0].plane[0].block[1] = 1;
+            std::strncpy(encs[0].plane[1].role, "scale", 23); encs[0].plane[1].dtype = 3u;
+            encs[0].plane[1].block[0] = 1; encs[0].plane[1].block[1] = 128;
+
+            std::strncpy(encs[1].scheme, "affine", 23); encs[1].n_planes = 2;
+            std::strncpy(encs[1].plane[0].role, "codes", 23); encs[1].plane[0].dtype = 4u;
+            encs[1].plane[0].block[0] = 1; encs[1].plane[0].block[1] = 1;
+            std::strncpy(encs[1].plane[1].role, "scale", 23); encs[1].plane[1].dtype = 3u;
+            encs[1].plane[1].block[0] = 128; encs[1].plane[1].block[1] = 128;
+
+            // Tensor 0: output.weight [2, 128] I8 (row0=+4, row1=-6), BF16 scales [2, 1] = {0.25, 0.5} -> exact {+1.0, -3.0}
+            std::vector<uint8_t> i8_codes(256u);
+            for (std::size_t c = 0; c < 128u; ++c) {
+                i8_codes[c] = static_cast<uint8_t>(static_cast<int8_t>(4));
+                i8_codes[128u + c] = static_cast<uint8_t>(static_cast<int8_t>(-6));
+            }
+            const uint16_t bf_025 = si::f32_to_bf16(0.25f), bf_05 = si::f32_to_bf16(0.5f), bf_20 = si::f32_to_bf16(2.0f);
+            std::vector<uint8_t> i8_sc(4u);
+            std::memcpy(i8_sc.data(), &bf_025, 2u); std::memcpy(i8_sc.data() + 2u, &bf_05, 2u);
+
+            // Tensor 1: blk.0.attn_output.weight [2, 128] FP8 E4M3 (0x38=1.0f, 0xBC=-1.5f), BF16 scale [1, 1] = {2.0} -> {2.0, -3.0}
+            std::vector<uint8_t> fp8_codes(256u);
+            for (std::size_t c = 0; c < 128u; ++c) {
+                fp8_codes[c] = 0x38u;        // +1.0
+                fp8_codes[128u + c] = 0xBCu; // -1.5
+            }
+            std::vector<uint8_t> fp8_sc(2u);
+            std::memcpy(fp8_sc.data(), &bf_20, 2u);
+
+            std::vector<uint8_t> blob(sizeof(TestRadHeader), 0u);
+            auto append = [&](const void* p, std::size_t n) -> uint64_t {
+                while (blob.size() % 8u != 0u) blob.push_back(0u);
+                const uint64_t off = blob.size();
+                blob.insert(blob.end(), static_cast<const uint8_t*>(p), static_cast<const uint8_t*>(p) + n);
+                return off;
+            };
+            const uint64_t str_off = append(stab.data(), stab.size());
+            const uint64_t meta_off = append(kvs.data(), kvs.size() * sizeof(TestRadKV));
+            const uint64_t enc_off = append(encs.data(), encs.size() * sizeof(TestRadEnc));
+            const uint64_t p0_c = append(i8_codes.data(), i8_codes.size());
+            const uint64_t p0_s = append(i8_sc.data(), i8_sc.size());
+            const uint64_t p1_c = append(fp8_codes.data(), fp8_codes.size());
+            const uint64_t p1_s = append(fp8_sc.data(), fp8_sc.size());
+            std::vector<TestRadPlane> planes = {
+                {p0_c, i8_codes.size()}, {p0_s, i8_sc.size()},
+                {p1_c, fp8_codes.size()}, {p1_s, fp8_sc.size()},
+            };
+            const uint64_t plane_off = append(planes.data(), planes.size() * sizeof(TestRadPlane));
+            TestRadEntry e0{}; e0.name = add_s("output.weight");
+            TestRadEntry e1{}; e1.name = add_s("blk.0.attn_output.weight");
+            // Re-append updated string table with tensor names
+            const uint64_t str_off2 = append(stab.data(), stab.size());
+            e0.enc = 0; e0.rank = 2; e0.shape[0] = 2; e0.shape[1] = 128; e0.n_planes = 2; e0.plane_first = 0;
+            e1.enc = 1; e1.rank = 2; e1.shape[0] = 2; e1.shape[1] = 128; e1.n_planes = 2; e1.plane_first = 2;
+            std::vector<TestRadEntry> dirs = {e0, e1};
+            const uint64_t dir_off = append(dirs.data(), dirs.size() * sizeof(TestRadEntry));
+
+            std::vector<uint64_t> toffs = {s_t0, s_t1, s_t2};
+            const uint64_t toff_pos = append(toffs.data(), toffs.size() * sizeof(uint64_t));
+            TestRadVocabHdr vh{};
+            vh.kind = 1; vh.n_tokens = 3; vh.tok_text_off = toff_pos; vh.bos = 0; vh.eos = 1; vh.eot = 2;
+            const uint64_t vocab_off = append(&vh, sizeof(vh));
+
+            TestRadHeader hdr{};
+            hdr.file_bytes = blob.size();
+            hdr.arch_id = s_arch; hdr.model_name = s_name;
+            hdr.str_off = str_off2; hdr.str_bytes = stab.size();
+            hdr.meta_off = meta_off; hdr.meta_count = kvs.size();
+            hdr.dir_off = dir_off; hdr.dir_count = dirs.size();
+            hdr.plane_off = plane_off; hdr.plane_count = planes.size();
+            hdr.enc_off = enc_off; hdr.enc_count = encs.size();
+            hdr.vocab_off = vocab_off; hdr.vocab_bytes = sizeof(vh);
+            hdr.data_off = p0_c; hdr.data_bytes = blob.size() - p0_c;
+            std::memcpy(blob.data(), &hdr, sizeof(hdr));
+            (void)str_off;
+
+            const fs::path rp = tmp / "gemma4_p11.rad";
+            write_bytes(rp, blob.data(), blob.size());
+            auto ar = si::load_model_archive(rp.string());
+            SI_CHECK(ar.is_ok());
+            const auto& cfg = (*ar)->config;
+            SI_CHECK(cfg.arch == "gemma4" && cfg.attn_k_eq_v);
+            SI_CHECK(cfg.layer_head_dim.size() == 2u && cfg.layer_head_dim[0] == 64u && cfg.layer_head_dim[1] == 128u);
+            SI_CHECK(cfg.layer_kv_heads.size() == 2u && cfg.layer_kv_heads[0] == 2u && cfg.layer_kv_heads[1] == 1u);
+            SI_CHECK(cfg.layer_rope_proportional.size() == 2u && cfg.layer_rope_proportional[1] == 1u);
+            SI_CHECK(cfg.layer_rope_dim.size() == 2u && cfg.layer_rope_dim[1] == 32u);
+            SI_CHECK(cfg.is_eos_token(1) && cfg.is_eos_token(2));
+            SI_CHECK((*ar)->tokenizer.spm_space_bpe);
+            SI_CHECK(cfg.total_layer_bytes > 0u && cfg.lm_head_bytes > 0u);
+
+            const auto* t_out = (*ar)->find_tensor("output.weight");
+            const auto* t_ao  = (*ar)->find_tensor("blk.0.attn_output.weight");
+            SI_CHECK(t_out != nullptr && t_out->dtype == si::DType::Q8_0);
+            SI_CHECK(t_ao  != nullptr && t_ao->dtype  == si::DType::Q8_0);
+            std::vector<float> r0(128u), r1(128u);
+            const std::size_t q8_rb = si::dtype_nbytes(si::DType::Q8_0, 128u);
+            SI_CHECK(si::dequantize_row(si::DType::Q8_0, t_out->data, r0.data(), 128u));
+            SI_CHECK(si::dequantize_row(si::DType::Q8_0, static_cast<const uint8_t*>(t_out->data) + q8_rb, r1.data(), 128u));
+            SI_CHECK(std::fabs(r0[0] - 1.0f) < 1e-3f && std::fabs(r1[0] - (-3.0f)) < 1e-3f);
+            SI_CHECK(si::dequantize_row(si::DType::Q8_0, t_ao->data, r0.data(), 128u));
+            SI_CHECK(si::dequantize_row(si::DType::Q8_0, static_cast<const uint8_t*>(t_ao->data) + q8_rb, r1.data(), 128u));
+            SI_CHECK(std::fabs(r0[0] - 2.0f) < 2e-2f && std::fabs(r1[0] - (-3.0f)) < 3e-2f);
+        }
+
+        // 37b. ONNX MatMulNBits signed INT8 (data_type=3) & 2-bit (bits=2) unpacking
+        {
+            auto pb_varint = [](std::vector<uint8_t>& b, uint64_t v) {
+                while (v >= 0x80u) { b.push_back(static_cast<uint8_t>((v & 0x7Fu) | 0x80u)); v >>= 7; }
+                b.push_back(static_cast<uint8_t>(v));
+            };
+            auto pb_bytes = [&](std::vector<uint8_t>& b, uint32_t field, const void* d, std::size_t n) {
+                pb_varint(b, (static_cast<uint64_t>(field) << 3) | 2u);
+                pb_varint(b, n);
+                b.insert(b.end(), static_cast<const uint8_t*>(d), static_cast<const uint8_t*>(d) + n);
+            };
+            auto pb_str = [&](std::vector<uint8_t>& b, uint32_t field, const std::string& s) { pb_bytes(b, field, s.data(), s.size()); };
+            auto pb_u64 = [&](std::vector<uint8_t>& b, uint32_t field, uint64_t v) { pb_varint(b, (static_cast<uint64_t>(field) << 3) | 0u); pb_varint(b, v); };
+            auto make_init = [&](const std::string& nm, uint64_t dt, const std::vector<int64_t>& dims, const void* raw, std::size_t nb) {
+                std::vector<uint8_t> t;
+                for (int64_t d : dims) pb_u64(t, 1, static_cast<uint64_t>(d));
+                pb_u64(t, 2, dt);
+                pb_str(t, 8, nm);
+                pb_bytes(t, 9, raw, nb);
+                return t;
+            };
+            auto make_attr_i = [&](const std::string& nm, int64_t val) {
+                std::vector<uint8_t> a;
+                pb_str(a, 1, nm); pb_u64(a, 3, static_cast<uint64_t>(val)); pb_u64(a, 20, 2);
+                return a;
+            };
+            std::vector<uint8_t> g;
+            // Signed INT8 MatMulNBits: N=1, K=32, bits=8, block_size=32, B=[-4, +8, ...], scale=0.5 -> [-2.0, +4.0, ...]
+            std::vector<int8_t> b_i8(32, 0); b_i8[0] = -4; b_i8[1] = 8;
+            const float sc_i8 = 0.5f;
+            auto t_bi8 = make_init("s8_b", 3, {1, 1, 32}, b_i8.data(), b_i8.size());
+            auto t_si8 = make_init("s8_s", 1, {1, 1}, &sc_i8, sizeof(sc_i8));
+            std::vector<uint8_t> n1;
+            pb_str(n1, 1, "x"); pb_str(n1, 1, "s8_b"); pb_str(n1, 1, "s8_s");
+            pb_str(n1, 2, "y1"); pb_str(n1, 3, "/model/layers.0/self_attn/q_proj/MatMulNBits"); pb_str(n1, 4, "MatMulNBits");
+            for (auto& a : {make_attr_i("K", 32), make_attr_i("N", 1), make_attr_i("bits", 8), make_attr_i("block_size", 32)}) pb_bytes(n1, 5, a.data(), a.size());
+
+            // 2-bit MatMulNBits: N=1, K=32, bits=2, block_size=32, B=[0,1,2,3 -> 0xE4], default_zp=2, scale=1.0 -> [-2,-1,0,+1]
+            std::vector<uint8_t> b_2b(8, 0xE4u);
+            const float sc_2b = 1.0f;
+            auto t_b2b = make_init("q2_b", 2, {1, 1, 8}, b_2b.data(), b_2b.size());
+            auto t_s2b = make_init("q2_s", 1, {1, 1}, &sc_2b, sizeof(sc_2b));
+            std::vector<uint8_t> n2;
+            pb_str(n2, 1, "x"); pb_str(n2, 1, "q2_b"); pb_str(n2, 1, "q2_s");
+            pb_str(n2, 2, "y2"); pb_str(n2, 3, "/model/layers.0/self_attn/k_proj/MatMulNBits"); pb_str(n2, 4, "MatMulNBits");
+            for (auto& a : {make_attr_i("K", 32), make_attr_i("N", 1), make_attr_i("bits", 2), make_attr_i("block_size", 32)}) pb_bytes(n2, 5, a.data(), a.size());
+
+            pb_bytes(g, 1, n1.data(), n1.size());
+            pb_bytes(g, 1, n2.data(), n2.size());
+            pb_bytes(g, 5, t_bi8.data(), t_bi8.size());
+            pb_bytes(g, 5, t_si8.data(), t_si8.size());
+            pb_bytes(g, 5, t_b2b.data(), t_b2b.size());
+            pb_bytes(g, 5, t_s2b.data(), t_s2b.size());
+            std::vector<uint8_t> m;
+            pb_u64(m, 1, 9);
+            pb_bytes(m, 7, g.data(), g.size());
+            const fs::path op = tmp / "p11_nbits.onnx";
+            write_bytes(op, m.data(), m.size());
+            auto aro = si::load_model_archive(op.string());
+            SI_CHECK(aro.is_ok());
+            SI_CHECK((*aro)->config.total_layer_bytes > 0u);
+            const auto* wq = (*aro)->find_tensor("model.layers.0.self_attn.q_proj.weight");
+            const auto* wk = (*aro)->find_tensor("model.layers.0.self_attn.k_proj.weight");
+            SI_CHECK(wq != nullptr && wq->dtype == si::DType::F16);
+            SI_CHECK(wk != nullptr && wk->dtype == si::DType::F16);
+            std::vector<float> vq(32u), vk(32u);
+            SI_CHECK(si::dequantize_row(si::DType::F16, wq->data, vq.data(), 32u));
+            SI_CHECK(si::dequantize_row(si::DType::F16, wk->data, vk.data(), 32u));
+            SI_CHECK(std::fabs(vq[0] - (-2.0f)) < 1e-2f && std::fabs(vq[1] - 4.0f) < 1e-2f);
+            SI_CHECK(std::fabs(vk[0] - (-2.0f)) < 1e-2f && std::fabs(vk[1] - (-1.0f)) < 1e-2f &&
+                     std::fabs(vk[2] - 0.0f) < 1e-2f && std::fabs(vk[3] - 1.0f) < 1e-2f);
+        }
+        std::cout << "  [OK] Pass-11 audit (RAD v2 Gemma 4 metadata + parallel I8/FP8->Q8_0 repack, ONNX signed INT8 & 2-bit MatMulNBits, centralized total_layer_bytes) verified\n";
+    }
+
     fs::remove_all(tmp);
     std::cout << "PASS test_model_formats\n";
     return 0;

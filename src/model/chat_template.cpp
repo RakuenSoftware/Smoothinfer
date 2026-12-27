@@ -23,6 +23,20 @@ ChatRenderResult render_preset(const std::string& arch,
     ChatRenderResult res;
     std::ostringstream ss;
 
+    if (arch == "gemma4") {
+        ss << (!bos_token.empty() ? bos_token : "<bos>");
+        for (const auto& m : messages) {
+            const std::string role = (m.role == "assistant") ? "model" : m.role;
+            ss << "<|turn>" << role << "\n" << m.content << "<turn|>\n";
+        }
+        if (add_generation_prompt) {
+            ss << "<|turn>model\n";
+        }
+        res.prompt = ss.str();
+        res.stop_sequences = {"<turn|>"};
+        return res;
+    }
+
     if (arch.rfind("gemma", 0) == 0) {
         std::string pending_sys;
         for (const auto& m : messages) {
@@ -211,7 +225,9 @@ std::vector<std::string> infer_stops_from_template(const std::string& tmpl) {
     check("<|eot_id|>");
     check("<|eot|>");
     check("<|end_of_text|>");
+    check("<turn|>");
     check("<end_of_turn>");
+    check("<|content_model_end_sampling|>");
     check("<|end|>");
     check("<|endoftext|>");
     check("<|return|>");

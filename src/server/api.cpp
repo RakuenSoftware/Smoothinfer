@@ -410,11 +410,12 @@ bool parse_tool_call_payload(std::string_view payload, const std::string& id, Pa
 }
 
 // Incremental tag parser handling <think>...</think>, [THINK]...[/THINK],
+// Gemma 4 <|channel>thought...<channel|>, Inkling 2 <|content_thought|>...<|content_text|>,
 // <tool_call>...</tool_call>, and Mistral [TOOL_CALLS][...] cleanly even when tags
 // are split across arbitrary streaming token boundaries.
 class StreamTagParser {
 public:
-    enum class Mode { Text, ThinkingXml, ThinkingMistral, ToolCallXml, ToolCallMistral };
+    enum class Mode { Text, ThinkingXml, ThinkingMistral, ThinkingGemma4, ThinkingInkling, ToolCallXml, ToolCallMistral };
 
     struct Callbacks {
         std::function<bool(std::string_view)> on_text;
@@ -487,17 +488,23 @@ private:
         static constexpr std::string_view kThinkClose    = "</think>";
         static constexpr std::string_view kMThinkOpen    = "[THINK]";
         static constexpr std::string_view kMThinkClose   = "[/THINK]";
+        static constexpr std::string_view kG4ThinkOpen   = "<|channel>thought";
+        static constexpr std::string_view kG4ThinkClose  = "<channel|>";
+        static constexpr std::string_view kInkThinkOpen  = "<|content_thought|>";
+        static constexpr std::string_view kInkThinkClose = "<|content_text|>";
         static constexpr std::string_view kToolOpen      = "<tool_call>";
         static constexpr std::string_view kToolClose     = "</tool_call>";
         static constexpr std::string_view kMToolOpen     = "[TOOL_CALLS]";
 
         while (!buf_.empty()) {
             if (mode_ == Mode::Text) {
-                const std::size_t p_think  = buf_.find(kThinkOpen);
-                const std::size_t p_mthink = buf_.find(kMThinkOpen);
-                const std::size_t p_tool   = buf_.find(kToolOpen);
-                const std::size_t p_mtool  = buf_.find(kMToolOpen);
-                const std::size_t next = std::min({p_think, p_mthink, p_tool, p_mtool});
+                const std::size_t p_think    = buf_.find(kThinkOpen);
+                const std::size_t p_mthink   = buf_.find(kMThinkOpen);
+                const std::size_t p_g4think  = buf_.find(kG4ThinkOpen);
+                const std::size_t p_inkthink = buf_.find(kInkThinkOpen);
+                const std::size_t p_tool     = buf_.find(kToolOpen);
+                const std::size_t p_mtool    = buf_.find(kMToolOpen);
+                const std::size_t next = std::min({p_think, p_mthink, p_g4think, p_inkthink, p_tool, p_mtool});
                 if (next != std::string::npos) {
                     if (next > 0 && !emit_text(std::string_view(buf_).substr(0, next))) return false;
                     if (next == p_think) {
@@ -506,6 +513,14 @@ private:
                     } else if (next == p_mthink) {
                         buf_.erase(0, next + kMThinkOpen.size());
                         mode_ = Mode::ThinkingMistral;
+                    } else if (next == p_g4think) {
+                        std::size_t eat = next + kG4ThinkOpen.size();
+                        if (eat < buf_.size() && buf_[eat] == '\n') ++eat;
+                        buf_.erase(0, eat);
+                        mode_ = Mode::ThinkingGemma4;
+                    } else if (next == p_inkthink) {
+                        buf_.erase(0, next + kInkThinkOpen.size());
+                        mode_ = Mode::ThinkingInkling;
                     } else if (next == p_tool) {
                         buf_.erase(0, next + kToolOpen.size());
                         tool_buf_.clear();
@@ -522,7 +537,7 @@ private:
                     continue;
                 }
                 const std::size_t keep = eof ? 0 : partial_tag_suffix_len(
-                    buf_, {kThinkOpen, kMThinkOpen, kToolOpen, kMToolOpen});
+                    buf_, {kThinkOpen, kMThinkOpen, kG4ThinkOpen, kInkThinkOpen, kToolOpen, kMToolOpen});
                 const std::size_t flush_len = buf_.size() - keep;
                 if (flush_len > 0) {
                     if (!emit_text(std::string_view(buf_).substr(0, flush_len))) return false;
@@ -531,9 +546,12 @@ private:
                 break;
             }
 
-            if (mode_ == Mode::ThinkingXml || mode_ == Mode::ThinkingMistral) {
+            if (mode_ == Mode::ThinkingXml || mode_ == Mode::ThinkingMistral ||
+                mode_ == Mode::ThinkingGemma4 || mode_ == Mode::ThinkingInkling) {
                 const std::string_view close_tag =
-                    (mode_ == Mode::ThinkingXml) ? kThinkClose : kMThinkClose;
+                    (mode_ == Mode::ThinkingXml)     ? kThinkClose :
+                    (mode_ == Mode::ThinkingMistral) ? kMThinkClose :
+                    (mode_ == Mode::ThinkingGemma4)  ? kG4ThinkClose : kInkThinkClose;
                 const std::size_t p_end = buf_.find(close_tag);
                 if (p_end != std::string::npos) {
                     if (p_end > 0 && !emit_thinking(std::string_view(buf_).substr(0, p_end))) return false;

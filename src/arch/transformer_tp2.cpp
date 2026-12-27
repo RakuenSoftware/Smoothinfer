@@ -981,7 +981,7 @@ Status TransformerModel::load_tp2_model(const ModelArchive& archive) {
             if (has_pre_ffn_ln) {
                 if (!(st = load_opt({h_pre + "post_attention_layernorm.weight"}, true, lw.post_attn_norm))) return st;
             } else {
-                if (!(st = load_opt({g_pre + "post_attention_norm.weight"}, true, lw.post_attn_norm))) return st;
+                if (!(st = load_opt({g_pre + "post_attention_norm.weight", g_pre + "attn_post_norm.weight"}, true, lw.post_attn_norm))) return st;
             }
             if (!lw.has_ffn) continue;
 
@@ -1005,7 +1005,7 @@ Status TransformerModel::load_tp2_model(const ModelArchive& archive) {
             } else {
                 if (!(st = load_req({g_pre + "ffn_norm.weight", h_pre + "post_attention_layernorm.weight"}, true, lw.ffn_norm))) return st;
             }
-            if (!(st = load_opt({g_pre + "post_ffw_norm.weight", h_pre + "post_feedforward_layernorm.weight"}, true, lw.post_ffn_norm))) return st;
+            if (!(st = load_opt({g_pre + "post_ffw_norm.weight", g_pre + "ffn_post_norm.weight", h_pre + "post_feedforward_layernorm.weight"}, true, lw.post_ffn_norm))) return st;
 
             {
                 std::vector<float> ls_v;
@@ -1168,17 +1168,23 @@ Status TransformerModel::load_tp2_model(const ModelArchive& archive) {
             lw0.tp_ep_start = 0u; lw0.tp_ep_count = 0u;
             lw1.tp_ep_start = 0u; lw1.tp_ep_count = 0u;
             auto g0 = tp2_upload_stacked_exps_nvfp4_split(*dev0, *dm.gate, E, dm.total_ff, dm.exp_in_dim, sh0.moe_ffn_start, mf0, 0u, dm.exp_in_dim);
-            if (!g0) return g0.status(); b0 += g0->buf->size_bytes(); lw0.moe_gate_exps = std::move(*g0);
+            if (!g0) return g0.status();
+            b0 += g0->buf->size_bytes(); lw0.moe_gate_exps = std::move(*g0);
             auto g1 = tp2_upload_stacked_exps_nvfp4_split(*dev1, *dm.gate, E, dm.total_ff, dm.exp_in_dim, sh1.moe_ffn_start, mf1, 0u, dm.exp_in_dim);
-            if (!g1) return g1.status(); b1 += g1->buf->size_bytes(); lw1.moe_gate_exps = std::move(*g1);
+            if (!g1) return g1.status();
+            b1 += g1->buf->size_bytes(); lw1.moe_gate_exps = std::move(*g1);
             auto u0 = tp2_upload_stacked_exps_nvfp4_split(*dev0, *dm.up, E, dm.total_ff, dm.exp_in_dim, sh0.moe_ffn_start, mf0, 0u, dm.exp_in_dim);
-            if (!u0) return u0.status(); b0 += u0->buf->size_bytes(); lw0.moe_up_exps = std::move(*u0);
+            if (!u0) return u0.status();
+            b0 += u0->buf->size_bytes(); lw0.moe_up_exps = std::move(*u0);
             auto u1 = tp2_upload_stacked_exps_nvfp4_split(*dev1, *dm.up, E, dm.total_ff, dm.exp_in_dim, sh1.moe_ffn_start, mf1, 0u, dm.exp_in_dim);
-            if (!u1) return u1.status(); b1 += u1->buf->size_bytes(); lw1.moe_up_exps = std::move(*u1);
+            if (!u1) return u1.status();
+            b1 += u1->buf->size_bytes(); lw1.moe_up_exps = std::move(*u1);
             auto d0 = tp2_upload_stacked_exps_nvfp4_split(*dev0, *dm.down, E, dm.exp_in_dim, dm.total_ff, 0u, dm.exp_in_dim, sh0.moe_ffn_start, mf0);
-            if (!d0) return d0.status(); b0 += d0->buf->size_bytes(); lw0.moe_down_exps = std::move(*d0);
+            if (!d0) return d0.status();
+            b0 += d0->buf->size_bytes(); lw0.moe_down_exps = std::move(*d0);
             auto d1 = tp2_upload_stacked_exps_nvfp4_split(*dev1, *dm.down, E, dm.exp_in_dim, dm.total_ff, 0u, dm.exp_in_dim, sh1.moe_ffn_start, mf1);
-            if (!d1) return d1.status(); b1 += d1->buf->size_bytes(); lw1.moe_down_exps = std::move(*d1);
+            if (!d1) return d1.status();
+            b1 += d1->buf->size_bytes(); lw1.moe_down_exps = std::move(*d1);
         }
         SI_LOG_INFO("TP=2 FF-Split NVFP4_SPLIT MoE (All-in-VRAM): 100%% of %zu layers (FF=%u+%u, %.2f + %.2f GiB VRAM)",
                     deferred_moe.size(), mf0, mf1, b0 / 1073741824.0, b1 / 1073741824.0);

@@ -433,11 +433,23 @@ int test_chat_templates() {
     SI_CHECK(r2.prompt.ends_with("<start_of_turn>model\n"));
     SI_CHECK(!r2.stop_sequences.empty() && r2.stop_sequences[0] == "<end_of_turn>");
 
+    // Gemma 4 preset fallback (<|turn>...<turn|>) & stop inference
+    auto r_g4 = si::ChatTemplateRenderer::render("", "gemma4", msgs, true, "<bos>");
+    SI_CHECK(r_g4.prompt.find("<bos><|turn>system\nYou are concise.<turn|>\n<|turn>user\n  Hi there!  <turn|>\n") != std::string::npos);
+    SI_CHECK(r_g4.prompt.ends_with("<|turn>model\n"));
+    SI_CHECK(!r_g4.stop_sequences.empty() && r_g4.stop_sequences[0] == "<turn|>");
+
+    // Jinja stop inference for Gemma 4 (<turn|>) and Inkling 2 (<|content_model_end_sampling|>)
+    auto r_g4_j = si::ChatTemplateRenderer::render(
+        "{% for m in messages %}<|turn>{{ m['role'] }}\n{{ m['content'] }}<turn|>\n{% endfor %}<|turn>model\n",
+        "gemma4", msgs, true);
+    SI_CHECK(std::find(r_g4_j.stop_sequences.begin(), r_g4_j.stop_sequences.end(), "<turn|>") != r_g4_j.stop_sequences.end());
+
     // Mistral preset fallback
     auto r3 = si::ChatTemplateRenderer::render("", "mistral", msgs, true, "<s>");
     SI_CHECK(r3.prompt == "<s>[INST] You are concise.\n\n  Hi there!   [/INST]");
 
-    std::cout << "  [ChatTemplateRenderer] Llama-3 Jinja, Gemma3, and Mistral templates verified\n";
+    std::cout << "  [ChatTemplateRenderer] Llama-3 Jinja, Gemma3, Gemma4, and Mistral templates verified\n";
     return 0;
 }
 
@@ -565,9 +577,29 @@ int test_api_tools_thinking_json(const si::DeviceRegistry& reg, si::Device* cpu)
     });
     SI_CHECK(json_model != nullptr);
 
+    // Split Gemma 4 (<|channel>thought ... <channel|>) & Inkling 2 (<|content_thought|> ... <|content_text|>) tags
+    const fs::path dir_g4_think = fs::temp_directory_path() / "si_test_api_g4_think_chain";
+    auto g4_think_model = build_deterministic_chain_model(cpu, dir_g4_think, {
+        "<|chan",
+        "nel>thou",
+        "ght\n17*24=408<chan",
+        "nel|>408",
+    });
+    SI_CHECK(g4_think_model != nullptr);
+
+    const fs::path dir_ink_think = fs::temp_directory_path() / "si_test_api_ink_think_chain";
+    auto ink_think_model = build_deterministic_chain_model(cpu, dir_ink_think, {
+        "<|content_",
+        "thought|>ink step<|content_",
+        "text|>final 408",
+    });
+    SI_CHECK(ink_think_model != nullptr);
+
     si::FleetScheduler sched;
     SI_CHECK(static_cast<bool>(sched.add_model("tool-model", "chat", std::move(tool_model))));
     SI_CHECK(static_cast<bool>(sched.add_model("json-model", "chat", std::move(json_model))));
+    SI_CHECK(static_cast<bool>(sched.add_model("g4-think-model", "chat", std::move(g4_think_model))));
+    SI_CHECK(static_cast<bool>(sched.add_model("ink-think-model", "chat", std::move(ink_think_model))));
     si::ApiRouter router(reg, sched);
 
     // 1. OpenAI batch JSON with tools + thinking
@@ -656,6 +688,47 @@ int test_api_tools_thinking_json(const si::DeviceRegistry& reg, si::Device* cpu)
         SI_CHECK(res.body.find(R"("type":"tool_use")") != std::string::npos);
         SI_CHECK(res.body.find(R"("type":"input_json_delta","partial_json":"{\"city\":\"Tokyo\"}")") != std::string::npos);
         SI_CHECK(res.body.find(R"("stop_reason":"tool_use")") != std::string::npos);
+    }
+
+    // 4b. Gemma 4 <|channel>thought...<channel|> & Inkling 2 <|content_thought|>...<|content_text|> (batch + SSE)
+    {
+        si::HttpRequest req;
+        req.method = "POST";
+        req.path = "/v1/chat/completions";
+        req.body = R"({"model":"g4-think-model","max_tokens":16,"messages":[{"role":"user","content":"17*24"}]})";
+        CapturedResponse res;
+        router.handle(req, res);
+        SI_CHECK(res.status == 200);
+        auto j = si::parse_json(res.body);
+        SI_CHECK(static_cast<bool>(j));
+        const auto* msg = j->find("choices")->as_array()[0].find("message");
+        SI_CHECK(msg->find("reasoning_content")->as_string() == "17*24=408");
+        SI_CHECK(msg->find("content")->as_string() == "408");
+    }
+    {
+        si::HttpRequest req;
+        req.method = "POST";
+        req.path = "/v1/chat/completions";
+        req.body = R"({"model":"g4-think-model","max_tokens":16,"stream":true,"messages":[{"role":"user","content":"17*24"}]})";
+        CapturedResponse res;
+        router.handle(req, res);
+        SI_CHECK(res.status == 200 && res.is_sse);
+        SI_CHECK(res.body.find(R"("reasoning_content":"17*24=408")") != std::string::npos);
+        SI_CHECK(res.body.find(R"("content":"408")") != std::string::npos);
+    }
+    {
+        si::HttpRequest req;
+        req.method = "POST";
+        req.path = "/v1/chat/completions";
+        req.body = R"({"model":"ink-think-model","max_tokens":16,"messages":[{"role":"user","content":"17*24"}]})";
+        CapturedResponse res;
+        router.handle(req, res);
+        SI_CHECK(res.status == 200);
+        auto j = si::parse_json(res.body);
+        SI_CHECK(static_cast<bool>(j));
+        const auto* msg = j->find("choices")->as_array()[0].find("message");
+        SI_CHECK(msg->find("reasoning_content")->as_string() == "ink step");
+        SI_CHECK(msg->find("content")->as_string() == "final 408");
     }
 
     // 5. OpenAI response_format json_object fence stripping

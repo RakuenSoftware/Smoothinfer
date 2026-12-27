@@ -1427,9 +1427,9 @@ StatusOr<std::unique_ptr<TransformerModel>> TransformerModel::load(
             if (!(st = load_req(*lw.ffn_dev, {h_pre + "pre_feedforward_layernorm.weight"}, true, lw.ffn_norm))) return st;
             if (!(st = load_opt(*lw.ffn_dev, {h_pre + "post_feedforward_layernorm.weight"}, true, lw.post_ffn_norm))) return st;
         } else {
-            if (!(st = load_opt(*lw.attn_dev, {g_pre + "post_attention_norm.weight"}, true, lw.post_attn_norm))) return st;
+            if (!(st = load_opt(*lw.attn_dev, {g_pre + "post_attention_norm.weight", g_pre + "attn_post_norm.weight"}, true, lw.post_attn_norm))) return st;
             if (!(st = load_req(*lw.ffn_dev, {g_pre + "ffn_norm.weight", h_pre + "post_attention_layernorm.weight"}, true, lw.ffn_norm))) return st;
-            if (!(st = load_opt(*lw.ffn_dev, {g_pre + "post_ffw_norm.weight"}, true, lw.post_ffn_norm))) return st;
+            if (!(st = load_opt(*lw.ffn_dev, {g_pre + "post_ffw_norm.weight", g_pre + "ffn_post_norm.weight"}, true, lw.post_ffn_norm))) return st;
         }
 
         if (!lw.is_moe_layer) {
@@ -3456,11 +3456,11 @@ Status TransformerModel::run_hybrid_moe(Device& fdev, Stream& fs, DeviceScratch&
             if (cnt > 0 && static_cast<std::size_t>(cnt) > hw) hw = static_cast<std::size_t>(cnt);
         }
 #endif
-        const std::size_t phys = ThreadPool::physical_core_count();
-        // Saturate multi-channel DDR4/DDR5 across all physical cores (up to 32 on 32C Threadripper 3970X,
-        // 20 on i7-14700K), while leaving 2 vCPUs headroom on small 8-16 vCPU hosts.
+        const std::size_t phys = std::min(ThreadPool::physical_core_count(), hw);
+        // Saturate multi-channel DDR4/DDR5 across all available physical cores (up to 32 on 32C Threadripper 3970X,
+        // 20 on bare-metal i7-14700K), while leaving headroom on 8-16 vCPU containers/hosts to avoid CFS thrash.
         if (phys >= 20u) return std::min<std::size_t>(phys, 32u);
-        if (hw >= 24u) return 20u;
+        if (hw >= 24u && phys >= 16u) return 20u;
         if (hw >= 10u && hw <= 14u) return 8u;
         if (hw >= 8u && hw <= 16u) return hw - 2u;
         return std::max<std::size_t>(4u, std::min<std::size_t>(hw > 0 ? hw : 16u, 20u));
@@ -7389,7 +7389,7 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
                 if (!(st = run_hybrid_moe(fdev, fs, fsc, lw, l, *exp_in_buf, *exp_out_buf,
                                           lat_ptr, rl_ptr, out_ptr, seq_q, exp_dim, FF))) return st;
                 moe_ran_fused = true;
-            } else if (is_non_gated_exps) {
+            } else if (is_non_gated_exps && lw.moe_up_exps.tensor_scale == 1.0f && lw.moe_down_exps.tensor_scale == 1.0f) {
                 const MoeFusedParams mp{
                     .M = seq_q, .H = exp_dim, .FF = FF, .num_experts = E, .top_k = K_top,
                     .norm_topk_prob = cfg_.norm_topk_prob, .gelu = false,
@@ -7409,7 +7409,9 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
                     stats_.moe_expert_dispatches += static_cast<uint64_t>(seq_q) * K_top;
                     moe_ran_fused = true;
                 }
-            } else if (lw.moe_gate_exps.buf && lw.moe_up_exps.buf && lw.moe_down_exps.buf) {
+            } else if (lw.moe_gate_exps.buf && lw.moe_up_exps.buf && lw.moe_down_exps.buf &&
+                       lw.moe_gate_exps.tensor_scale == 1.0f && lw.moe_up_exps.tensor_scale == 1.0f &&
+                       lw.moe_down_exps.tensor_scale == 1.0f) {
                 const bool can_fuse_shexp = has_shexp && shexp_gated && seq_q >= 1u && seq_q <= 12u && !is_latent_moe &&
                     !cfg_.parallel_dense_and_moe && lw.moe_per_expert_scale.empty() &&
                     !lw.post_ffn_norm_1.buf && !lw.post_ffn_norm_2.buf &&
@@ -7644,8 +7646,8 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
                     auto sa_or = ensure_scratch(fdev, fsc.k, sff_bytes);
                     auto so_or = ensure_scratch(fdev, fsc.gdn_qkvz, h_bytes);
                     if (!su_or || !sa_or || !so_or) return Status::out_of_memory("shared expert scratch failed");
+                    bool fused_sh_gu = false;
                     if (shexp_gated) {
-                        bool fused_sh_gu = false;
                         if (seq_q == 1u && lw.shexp_gate.tensor_scale == 1.0f && lw.shexp_up.tensor_scale == 1.0f) {
                             fused_sh_gu = fdev.op_fused_gate_up_silu(fs, *ffn_norm_out,
                                                                      *lw.shexp_gate.buf, *lw.shexp_up.buf, **sa_or,
@@ -7668,7 +7670,7 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
                         if (!(st = run_relu_clamp_sqr(fdev, **su_or, **sa_or, seq_q * sff))) return st;
                     }
                     if (!(st = fdev.op_gemm(fs, **sa_or, *lw.shexp_down.buf, **so_or,
-                                            {.M = seq_q, .N = H, .K = sff, .trans_b = true, .alpha = lw.shexp_down.tensor_scale, .b_dtype = lw.shexp_down.dtype, .reuse_a_preq = (seq_q == 1u)}))) return st;
+                                            {.M = seq_q, .N = H, .K = sff, .trans_b = true, .alpha = lw.shexp_down.tensor_scale, .b_dtype = lw.shexp_down.dtype, .reuse_a_preq = fused_sh_gu}))) return st;
                     if (lw.shexp_gate_inp.buf) {
                         auto sc_or = ensure_scratch(fdev, fsc.shexp_sg, static_cast<std::size_t>(seq_q) * sizeof(float));
                         if (!sc_or) return sc_or.status();
@@ -8037,7 +8039,7 @@ StatusOr<std::vector<float>> TransformerModel::forward(std::span<const int32_t> 
                 if (cap_st.is_ok()) {
                     cap_st = run_lm_head_last_device(trunk_or->first, *trunk_or->second, 1u, ldev, logits_buf);
                     if (cap_st.is_ok() && ldev == &dev && logits_buf) {
-                        argmax_in_graph = dev.op_argmax_batch_launch(dev.default_stream(), *logits_buf, 1u, cfg_.vocab_size).is_ok();
+                        argmax_in_graph = dev.op_argmax_batch_launch(dev.default_stream(), *logits_buf, 1u, effective_vocab_size()).is_ok();
                     }
                 }
                 pre_uploaded_decode_ = false;
@@ -8301,6 +8303,9 @@ StatusOr<int32_t> TransformerModel::forward_decode_greedy_fast(int32_t token, ui
             }
         }
         if (!(st = dev.copy_to_device_async(dev.default_stream(), *esc.h_a, 0, emb_host.data(), h_bytes))) return st;
+    } else if (esc.ids && esc.ids->host_ptr()) {
+        *static_cast<int32_t*>(esc.ids->host_ptr()) = token;
+        std::atomic_thread_fence(std::memory_order_release);
     } else {
         if (!(st = dev.copy_to_device_async(dev.default_stream(), *esc.ids, 0, one, sizeof(int32_t)))) return st;
     }
@@ -8339,8 +8344,11 @@ StatusOr<int32_t> TransformerModel::forward_decode_greedy_fast(int32_t token, ui
     if (single_gpu_argmax_batched_) {
         int32_t tok = 0;
         float val = 0.0f;
-        if (!(st = dev.op_argmax_batch_read(dev.default_stream(), 1u, &tok, &val))) return st;
-        return tok;
+        st = dev.op_argmax_batch_read(dev.default_stream(), 1u, &tok, &val);
+        if (st.is_ok()) return tok;
+        if (st.code() != StatusCode::Unimplemented) return st;
+        // Graph already executed & mutated KV/recurrent state: fall back to op_argmax on esc.logits rather than re-running forward()!
+        single_gpu_argmax_batched_ = false;
     }
     return dev.op_argmax(dev.default_stream(), *esc.logits, effective_vocab_size());
 }

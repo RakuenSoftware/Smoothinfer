@@ -250,9 +250,10 @@ void normalize_archive_tensors(ModelArchive& archive) {
                 const bool is_bias = (tail == "attn_qkv.bias");
                 const std::string sfx = is_bias ? ".bias" : ".weight";
                 if (archive.find_tensor(g_pre + "attn_q" + sfx) == nullptr) {
-                    const uint64_t q_rows = static_cast<uint64_t>(cfg.num_heads) * cfg.head_dim;
+                    const uint32_t lhd = (layer < cfg.layer_head_dim.size() && cfg.layer_head_dim[layer] > 0u) ? cfg.layer_head_dim[layer] : cfg.head_dim;
+                    const uint64_t q_rows = static_cast<uint64_t>(cfg.num_heads) * lhd;
                     const uint32_t nkv = cfg.layer_num_kv_heads(layer);
-                    const uint64_t kv_rows = static_cast<uint64_t>(nkv > 0 ? nkv : cfg.num_heads) * cfg.head_dim;
+                    const uint64_t kv_rows = static_cast<uint64_t>(nkv > 0 ? nkv : cfg.num_heads) * lhd;
                     const uint64_t total_rows = q_rows + 2u * kv_rows;
                     if (static_cast<uint64_t>(t.shape[0]) == total_rows && (t.nbytes % total_rows) == 0) {
                         const std::size_t row_bytes = t.nbytes / static_cast<std::size_t>(total_rows);
@@ -309,9 +310,10 @@ void normalize_archive_tensors(ModelArchive& archive) {
             const std::string sfx = is_bias ? ".bias" : ".weight";
             if (archive.find_tensor(h_pre + "self_attn.q_proj" + sfx) != nullptr) continue;
 
-            const uint64_t q_rows = static_cast<uint64_t>(cfg.num_heads) * cfg.head_dim;
+            const uint32_t lhd = (layer < cfg.layer_head_dim.size() && cfg.layer_head_dim[layer] > 0u) ? cfg.layer_head_dim[layer] : cfg.head_dim;
+            const uint64_t q_rows = static_cast<uint64_t>(cfg.num_heads) * lhd;
             const uint32_t nkv = cfg.layer_num_kv_heads(layer);
-            const uint64_t kv_rows = static_cast<uint64_t>(nkv > 0 ? nkv : cfg.num_heads) * cfg.head_dim;
+            const uint64_t kv_rows = static_cast<uint64_t>(nkv > 0 ? nkv : cfg.num_heads) * lhd;
             const uint64_t total_rows = q_rows + 2u * kv_rows;
             if (static_cast<uint64_t>(t.shape[0]) != total_rows || (t.nbytes % total_rows) != 0) continue;
 
@@ -582,6 +584,23 @@ void normalize_archive_tensors(ModelArchive& archive) {
             archive.config.weight_bytes_per_param =
                 static_cast<float>(static_cast<double>(tot_bytes) / static_cast<double>(tot_params));
         }
+    }
+    if (archive.config.total_layer_bytes == 0u) {
+        uint64_t layer_b = 0u;
+        for (const auto& [tn, wt] : archive.tensors) {
+            if (tn.rfind("blk.", 0) == 0 || tn.rfind("model.layers.", 0) == 0 ||
+                tn.rfind("model.language_model.layers.", 0) == 0) {
+                layer_b += wt.nbytes;
+            }
+        }
+        archive.config.total_layer_bytes = layer_b;
+    }
+    if (archive.config.lm_head_bytes == 0u) {
+        if (const auto* lm = archive.find_tensor("output.weight")) archive.config.lm_head_bytes = lm->nbytes;
+        else if (const auto* lm2 = archive.find_tensor("lm_head.weight")) archive.config.lm_head_bytes = lm2->nbytes;
+        else if (const auto* em = archive.find_tensor("token_embd.weight")) archive.config.lm_head_bytes = em->nbytes;
+        else if (const auto* em2 = archive.find_tensor("model.embed_tokens.weight")) archive.config.lm_head_bytes = em2->nbytes;
+        else if (const auto* em3 = archive.find_tensor("model.language_model.embed_tokens.weight")) archive.config.lm_head_bytes = em3->nbytes;
     }
 }
 

@@ -649,15 +649,18 @@ StatusOr<std::unique_ptr<ModelArchive>> load_onnx(const std::string& path) {
             const uint32_t block_size = n.int_attrs.count("block_size") ? static_cast<uint32_t>(n.int_attrs.at("block_size")) : 32u;
             const uint32_t K = n.int_attrs.count("K") ? static_cast<uint32_t>(n.int_attrs.at("K")) : 0u;
             const uint32_t N = n.int_attrs.count("N") ? static_cast<uint32_t>(n.int_attrs.at("N")) : 0u;
-            if ((bits != 4u && bits != 8u) || block_size == 0 || K == 0 || N == 0) continue;
+            if ((bits != 2u && bits != 4u && bits != 8u) || block_size == 0 || K == 0 || N == 0) continue;
             const uint32_t n_blocks = (K + block_size - 1u) / block_size;
             const uint32_t blob_bytes = (block_size * bits) / 8u;
-            if (bt.nbytes < static_cast<uint64_t>(N) * n_blocks * blob_bytes ||
+            if (blob_bytes == 0u ||
+                bt.nbytes < static_cast<uint64_t>(N) * n_blocks * blob_bytes ||
                 st.numel < static_cast<uint64_t>(N) * n_blocks) {
                 continue;
             }
-            const uint32_t zp_bytes_per_row = (bits == 4u) ? ((n_blocks + 1u) / 2u) : n_blocks;
-            const float default_zp = (bits == 4u) ? 8.0f : 128.0f;
+            const bool signed_q = (bt.data_type == 3 || bt.data_type == 22);
+            const uint32_t zp_bytes_per_row = (bits == 2u) ? ((n_blocks + 3u) / 4u)
+                                            : (bits == 4u) ? ((n_blocks + 1u) / 2u) : n_blocks;
+            const float default_zp = signed_q ? 0.0f : ((bits == 2u) ? 2.0f : (bits == 4u) ? 8.0f : 128.0f);
 
             std::vector<uint8_t> f16_buf(static_cast<std::size_t>(N) * K * sizeof(uint16_t));
             auto* dst16 = reinterpret_cast<uint16_t*>(f16_buf.data());
@@ -666,12 +669,23 @@ StatusOr<std::unique_ptr<ModelArchive>> load_onnx(const std::string& path) {
                     const float sc = read_onnx_scalar_f32(st, static_cast<std::size_t>(r) * n_blocks + b);
                     float zp = default_zp;
                     if (zt) {
-                        if (zt->data_type == 2 && zt->nbytes >= static_cast<uint64_t>(N) * zp_bytes_per_row) {
-                            if (bits == 4u) {
+                        if ((zt->data_type == 2 || zt->data_type == 3 || zt->data_type == 21 || zt->data_type == 22) &&
+                            zt->nbytes >= static_cast<uint64_t>(N) * zp_bytes_per_row) {
+                            if (bits == 2u) {
+                                const uint8_t zb = zt->ptr[static_cast<std::size_t>(r) * zp_bytes_per_row + (b >> 2)];
+                                zp = static_cast<float>((zb >> ((b & 3u) * 2u)) & 0x03u);
+                            } else if (bits == 4u) {
                                 const uint8_t zb = zt->ptr[static_cast<std::size_t>(r) * zp_bytes_per_row + (b >> 1)];
-                                zp = static_cast<float>(((b & 1u) == 0u) ? (zb & 0x0Fu) : (zb >> 4));
+                                const uint8_t nib = ((b & 1u) == 0u) ? (zb & 0x0Fu) : (zb >> 4);
+                                if (zt->data_type == 22) {
+                                    zp = static_cast<float>((nib & 0x08u) ? static_cast<int8_t>(nib | 0xF0u) : static_cast<int8_t>(nib));
+                                } else {
+                                    zp = static_cast<float>(nib);
+                                }
                             } else {
-                                zp = static_cast<float>(zt->ptr[static_cast<std::size_t>(r) * zp_bytes_per_row + b]);
+                                zp = (zt->data_type == 3)
+                                    ? static_cast<float>(reinterpret_cast<const int8_t*>(zt->ptr)[static_cast<std::size_t>(r) * zp_bytes_per_row + b])
+                                    : static_cast<float>(zt->ptr[static_cast<std::size_t>(r) * zp_bytes_per_row + b]);
                             }
                         } else if (zt->numel >= static_cast<uint64_t>(N) * n_blocks) {
                             zp = read_onnx_scalar_f32(*zt, static_cast<std::size_t>(r) * n_blocks + b);
@@ -680,15 +694,23 @@ StatusOr<std::unique_ptr<ModelArchive>> load_onnx(const std::string& path) {
                     const uint8_t* blob = bt.ptr + (static_cast<std::size_t>(r) * n_blocks + b) * blob_bytes;
                     const uint32_t k_lim = std::min<uint32_t>(block_size, K - b * block_size);
                     for (uint32_t j = 0; j < k_lim; ++j) {
-                        uint32_t q = 0;
-                        if (bits == 4u) {
+                        float qv = 0.0f;
+                        if (bits == 2u) {
+                            const uint8_t pk = blob[j >> 2];
+                            qv = static_cast<float>((pk >> ((j & 3u) * 2u)) & 0x03u);
+                        } else if (bits == 4u) {
                             const uint8_t pk = blob[j >> 1];
-                            q = ((j & 1u) == 0u) ? (pk & 0x0Fu) : (pk >> 4);
+                            const uint8_t nib = ((j & 1u) == 0u) ? (pk & 0x0Fu) : (pk >> 4);
+                            qv = signed_q
+                                ? static_cast<float>((nib & 0x08u) ? static_cast<int8_t>(nib | 0xF0u) : static_cast<int8_t>(nib))
+                                : static_cast<float>(nib);
                         } else {
-                            q = blob[j];
+                            qv = signed_q
+                                ? static_cast<float>(reinterpret_cast<const int8_t*>(blob)[j])
+                                : static_cast<float>(blob[j]);
                         }
                         dst16[static_cast<std::size_t>(r) * K + b * block_size + j] =
-                            f32_to_f16((static_cast<float>(q) - zp) * sc);
+                            f32_to_f16((qv - zp) * sc);
                     }
                 }
             }

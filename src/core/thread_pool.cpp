@@ -8,6 +8,9 @@
 #include <set>
 #include <string>
 #include <utility>
+#if defined(__linux__)
+#include <sched.h>
+#endif
 #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__)
 #include <immintrin.h>
 #endif
@@ -31,6 +34,38 @@ std::size_t ThreadPool::physical_core_count() noexcept {
 #if defined(__linux__)
     namespace fs = std::filesystem;
     std::error_code ec;
+    cpu_set_t cpuset;
+    CPU_ZERO(&cpuset);
+    const bool has_aff = (::sched_getaffinity(0, sizeof(cpuset), &cpuset) == 0);
+    std::size_t avail_cap = 0u;
+    if (has_aff) {
+        const int cnt = CPU_COUNT(&cpuset);
+        if (cnt > 0) avail_cap = static_cast<std::size_t>(cnt);
+    }
+    // Check Linux cgroup v2 (/sys/fs/cgroup/cpu.max) and v1 (cpu.cfs_quota_us / cpu.cfs_period_us)
+    // so containers (LXC/Docker/K8s) never oversubscribe spinning worker pools beyond their vCPU quota.
+    {
+        std::ifstream f_v2("/sys/fs/cgroup/cpu.max");
+        std::string quota_s;
+        long long period_us = 0;
+        if ((f_v2 >> quota_s >> period_us) && quota_s != "max" && period_us > 0) {
+            try {
+                const long long quota_us = std::stoll(quota_s);
+                if (quota_us > 0) {
+                    const std::size_t cg = static_cast<std::size_t>(std::max<long long>(1, (quota_us + period_us - 1) / period_us));
+                    avail_cap = (avail_cap > 0u) ? std::min(avail_cap, cg) : cg;
+                }
+            } catch (...) {}
+        } else {
+            std::ifstream fq("/sys/fs/cgroup/cpu/cpu.cfs_quota_us");
+            std::ifstream fp("/sys/fs/cgroup/cpu/cpu.cfs_period_us");
+            long long quota_us = -1, p_us = 0;
+            if ((fq >> quota_us) && (fp >> p_us) && quota_us > 0 && p_us > 0) {
+                const std::size_t cg = static_cast<std::size_t>(std::max<long long>(1, (quota_us + p_us - 1) / p_us));
+                avail_cap = (avail_cap > 0u) ? std::min(avail_cap, cg) : cg;
+            }
+        }
+    }
     const fs::path cpu_root("/sys/devices/system/cpu");
     if (fs::exists(cpu_root, ec) && fs::is_directory(cpu_root, ec)) {
         std::set<std::pair<int, int>> unique_cores;
@@ -38,6 +73,10 @@ std::size_t ThreadPool::physical_core_count() noexcept {
             const std::string name = entry.path().filename().string();
             if (name.size() <= 3 || name.compare(0, 3, "cpu") != 0 ||
                 !std::isdigit(static_cast<unsigned char>(name[3]))) {
+                continue;
+            }
+            const int cpu_id = std::atoi(name.c_str() + 3);
+            if (has_aff && (cpu_id < 0 || cpu_id >= CPU_SETSIZE || !CPU_ISSET(cpu_id, &cpuset))) {
                 continue;
             }
             const fs::path topo = entry.path() / "topology";
@@ -51,9 +90,11 @@ std::size_t ThreadPool::physical_core_count() noexcept {
             }
         }
         if (!unique_cores.empty()) {
-            return unique_cores.size();
+            const std::size_t phys = unique_cores.size();
+            return (avail_cap > 0u) ? std::min(phys, avail_cap) : phys;
         }
     }
+    if (avail_cap > 0u) return avail_cap;
 #endif
 
     const unsigned hw = std::thread::hardware_concurrency();
