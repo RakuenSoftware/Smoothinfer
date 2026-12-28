@@ -3,9 +3,8 @@
 #extension GL_KHR_shader_subgroup_arithmetic : require
 
 // Specialized Subgroup IQ3_XXS GEMV (2 cols/subgroup, 8 cols/WG, SIMD8/16/32/64):
-// - Caches iq3xxs_grid[256] (1 KiB) + ksigns_iq2xs[128] (128 B) in shared memory once per WG.
-// - vec4 activation loads shared across 2 output columns (2x fewer A reads).
-// - 32-bit packed qs reads + branchless IEEE-754 sign-bit XOR + subgroupAdd reduction.
+// - Shares sGrid[256] + sKsign[32] SLM LUTs and SI_DEFINE_IQ3XXS_UNIT_DOT from quant_common.glsl.
+// - vec4 activation loads shared across 2 output columns (2x fewer A reads) + subgroupAdd reduction.
 layout(local_size_x = 32, local_size_x_id = 1, local_size_y = 4, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) readonly buffer BufA { vec4 A4[]; };
@@ -22,54 +21,13 @@ layout(push_constant) uniform Push {
     float beta;
 } pc;
 
-#include "quant_common.glsl"
-
 shared uint sGrid[256];
 shared uint sKsign[32];
 
-uint read_u16(uint byte_off) {
-    uint wi = byte_off >> 2u;
-    uint sh = (byte_off & 3u) * 8u;
-    if (sh <= 16u) return (B[wi] >> sh) & 0xFFFFu;
-    return (B[wi] >> 24u) | ((B[wi + 1u] & 0xFFu) << 8u);
-}
+#define SI_VK_QUANT_UNIT_HELPERS
+#include "quant_common.glsl"
 
-uint read_u32(uint byte_off) {
-    uint wi = byte_off >> 2u;
-    uint sh = (byte_off & 3u) * 8u;
-    if (sh == 0u) return B[wi];
-    return (B[wi] >> sh) | (B[wi + 1u] << (32u - sh));
-}
-
-uint get_ksign(uint idx) {
-    return (sKsign[idx >> 2u] >> ((idx & 3u) * 8u)) & 0xFFu;
-}
-
-float iq3xxs_unit(uint boff, uint u,
-                  vec4 x0, vec4 x1, vec4 x2, vec4 x3,
-                  vec4 x4, vec4 x5, vec4 x6, vec4 x7) {
-    float d = unpackHalf2x16(read_u16(boff)).x;
-    uint aux = read_u32(boff + 66u + (u << 2u));
-    float db = d * (0.5 + float(aux >> 28u)) * 0.5;
-    uint q0 = read_u32(boff + 2u + (u << 3u));
-    uint q1 = read_u32(boff + 6u + (u << 3u));
-
-    uint s0 = get_ksign(aux & 127u);
-    uint s1 = get_ksign((aux >> 7u) & 127u);
-    uint s2 = get_ksign((aux >> 14u) & 127u);
-    uint s3 = get_ksign((aux >> 21u) & 127u);
-
-    float sq =
-        dot4_grid(x0, sGrid[q0 & 0xFFu],          s0)        +
-        dot4_grid(x1, sGrid[(q0 >> 8u) & 0xFFu],  s0 >> 4u)  +
-        dot4_grid(x2, sGrid[(q0 >> 16u) & 0xFFu], s1)        +
-        dot4_grid(x3, sGrid[q0 >> 24u],           s1 >> 4u)  +
-        dot4_grid(x4, sGrid[q1 & 0xFFu],          s2)        +
-        dot4_grid(x5, sGrid[(q1 >> 8u) & 0xFFu],  s2 >> 4u)  +
-        dot4_grid(x6, sGrid[(q1 >> 16u) & 0xFFu], s3)        +
-        dot4_grid(x7, sGrid[q1 >> 24u],           s3 >> 4u);
-    return sq * db;
-}
+SI_DEFINE_IQ3XXS_UNIT_DOT(iq3xxs_unit, B)
 
 void main() {
     uint lane = gl_LocalInvocationID.x;
@@ -107,18 +65,12 @@ void main() {
         vec4 x0 = A4[ab + 0u], x1 = A4[ab + 1u], x2 = A4[ab + 2u], x3 = A4[ab + 3u];
         vec4 x4 = A4[ab + 4u], x5 = A4[ab + 5u], x6 = A4[ab + 6u], x7 = A4[ab + 7u];
 
-        uint blk = unit >> 3u;
-        uint u   = unit & 7u;
-        uint blk_off = blk * 98u;
-
-        acc0 += iq3xxs_unit(base0 + blk_off, u, x0, x1, x2, x3, x4, x5, x6, x7);
-        if (has1) {
-            acc1 += iq3xxs_unit(base1 + blk_off, u, x0, x1, x2, x3, x4, x5, x6, x7);
-        }
+        acc0 += iq3xxs_unit(base0, unit, x0, x1, x2, x3, x4, x5, x6, x7);
+        acc1 += iq3xxs_unit(base1, unit, x0, x1, x2, x3, x4, x5, x6, x7);
     }
 
     float sum0 = subgroupAdd(acc0);
-    float sum1 = has1 ? subgroupAdd(acc1) : 0.0;
+    float sum1 = subgroupAdd(acc1);
     if (lane == 0u) {
         uint idx0 = row * pc.N + col0;
         float v0 = pc.alpha * sum0;

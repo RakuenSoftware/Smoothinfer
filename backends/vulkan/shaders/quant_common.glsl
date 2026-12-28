@@ -27,11 +27,7 @@ uint f32_to_fp4_e2m1(float x) {
 }
 
 float fp8_e4m3_pos_to_f32(uint u) {
-    uint v = u & 0x7Fu;
-    uint e = (v >> 3u) & 0x0Fu;
-    uint m = v & 0x07u;
-    if (e == 0u) return float(m) * (1.0 / 512.0);
-    return uintBitsToFloat(((e + 120u) << 23u) | (m << 20u));
+    return unpackHalf2x16((u & 0x7Fu) << 7u).x * 256.0;
 }
 
 uint f32_to_fp8_e4m3_pos(float x) {
@@ -53,13 +49,8 @@ uint f32_to_fp8_e4m3_pos(float x) {
 }
 
 float fp8_e4m3_to_f32(uint v) {
-    bool neg = (v & 0x80u) != 0u;
-    uint e = (v >> 3u) & 0x0Fu;
-    uint m = v & 0x07u;
-    float val = (e == 0u)
-        ? (float(m) * (1.0 / 512.0))
-        : ((1.0 + float(m) * 0.125) * exp2(float(int(e) - 7)));
-    return neg ? -val : val;
+    uint u = v & 0xFFu;
+    return unpackHalf2x16((u + (u & 0x80u)) << 7u).x * 256.0;
 }
 
 uint kv_head_words(uint dt, uint hd) {
@@ -397,6 +388,81 @@ bool kv_store_i8_or_nvfp4(bool is_v, uint dst_base, uint tid, float amax) {
 }
 #endif
 
+#if defined(SI_VK_QUANT_UNIT_HELPERS) || defined(SI_VK_MOE_QUANT_UNIT)
+#define SI_DEFINE_UNALIGNED_READERS(PREFIX, BUF) \
+uint PREFIX##_u16(uint byte_off) { \
+    uint wi = byte_off >> 2u; \
+    uint sh = (byte_off & 3u) * 8u; \
+    if (sh <= 16u) return (BUF[wi] >> sh) & 0xFFFFu; \
+    return (BUF[wi] >> 24u) | ((BUF[wi + 1u] & 0xFFu) << 8u); \
+} \
+uint PREFIX##_u32(uint byte_off) { \
+    uint wi = byte_off >> 2u; \
+    uint sh = (byte_off & 3u) * 8u; \
+    if (sh == 0u) return BUF[wi]; \
+    return (BUF[wi] >> sh) | (BUF[wi + 1u] << (32u - sh)); \
+}
+
+#define SI_DEFINE_IQ3XXS_UNIT_DOT(FN_NAME, BUF) \
+SI_DEFINE_UNALIGNED_READERS(FN_NAME, BUF) \
+float FN_NAME(uint row_base, uint unit, \
+              vec4 x0, vec4 x1, vec4 x2, vec4 x3, \
+              vec4 x4, vec4 x5, vec4 x6, vec4 x7) { \
+    uint boff = row_base + (unit >> 3u) * 98u; \
+    uint u = unit & 7u; \
+    float d = unpackHalf2x16(FN_NAME##_u16(boff)).x; \
+    uint aux = FN_NAME##_u32(boff + 66u + (u << 2u)); \
+    float db = d * (0.5 + float(aux >> 28u)) * 0.5; \
+    uint q0 = FN_NAME##_u32(boff + 2u + (u << 3u)); \
+    uint q1 = FN_NAME##_u32(boff + 6u + (u << 3u)); \
+    uint k0 = aux & 127u; \
+    uint s0 = (sKsign[k0 >> 2u] >> ((k0 & 3u) * 8u)) & 0xFFu; \
+    uint k1 = (aux >> 7u) & 127u; \
+    uint s1 = (sKsign[k1 >> 2u] >> ((k1 & 3u) * 8u)) & 0xFFu; \
+    uint k2 = (aux >> 14u) & 127u; \
+    uint s2 = (sKsign[k2 >> 2u] >> ((k2 & 3u) * 8u)) & 0xFFu; \
+    uint k3 = (aux >> 21u) & 127u; \
+    uint s3 = (sKsign[k3 >> 2u] >> ((k3 & 3u) * 8u)) & 0xFFu; \
+    float sq = dot4_grid(x0, sGrid[q0 & 0xFFu], s0) + \
+               dot4_grid(x1, sGrid[(q0 >> 8u) & 0xFFu], s0 >> 4u) + \
+               dot4_grid(x2, sGrid[(q0 >> 16u) & 0xFFu], s1) + \
+               dot4_grid(x3, sGrid[q0 >> 24u], s1 >> 4u) + \
+               dot4_grid(x4, sGrid[q1 & 0xFFu], s2) + \
+               dot4_grid(x5, sGrid[(q1 >> 8u) & 0xFFu], s2 >> 4u) + \
+               dot4_grid(x6, sGrid[(q1 >> 16u) & 0xFFu], s3) + \
+               dot4_grid(x7, sGrid[q1 >> 24u], s3 >> 4u); \
+    return sq * db; \
+}
+
+#define SI_DEFINE_IQ4XS_UNIT_DOT(FN_NAME, BUF) \
+float FN_NAME##_q(uint q, vec4 xlo, vec4 xhi) { \
+    return fma(xlo.x, sIq4Nl[q & 0xFu], \
+           fma(xlo.y, sIq4Nl[(q >> 8u) & 0xFu], \
+           fma(xlo.z, sIq4Nl[(q >> 16u) & 0xFu], \
+           fma(xlo.w, sIq4Nl[(q >> 24u) & 0xFu], \
+           fma(xhi.x, sIq4Nl[(q >> 4u) & 0xFu], \
+           fma(xhi.y, sIq4Nl[(q >> 12u) & 0xFu], \
+           fma(xhi.z, sIq4Nl[(q >> 20u) & 0xFu], \
+               xhi.w * sIq4Nl[q >> 28u]))))))); \
+} \
+float FN_NAME(uint row_base, uint unit, \
+              vec4 x0, vec4 x1, vec4 x2, vec4 x3, \
+              vec4 x4, vec4 x5, vec4 x6, vec4 x7) { \
+    uint w_base = (row_base + (unit >> 3u) * 136u) >> 2u; \
+    uint u = unit & 7u; \
+    uint h0 = BUF[w_base], h1 = BUF[w_base + 1u]; \
+    float d = unpackHalf2x16(h0 & 0xFFFFu).x; \
+    uint sl_b = (h1 >> ((u >> 1u) * 8u)) & 0xFFu; \
+    uint ls = ((sl_b >> ((u & 1u) * 4u)) & 0x0Fu) | ((((h0 >> 16u) >> (2u * u)) & 3u) << 4u); \
+    uint qw = w_base + 2u + (u << 2u); \
+    float sq = FN_NAME##_q(BUF[qw + 0u], x0, x4) + \
+               FN_NAME##_q(BUF[qw + 1u], x1, x5) + \
+               FN_NAME##_q(BUF[qw + 2u], x2, x6) + \
+               FN_NAME##_q(BUF[qw + 3u], x3, x7); \
+    return sq * (d * float(int(ls) - 32)); \
+}
+#endif
+
 #ifdef SI_VK_MOE_QUANT_UNIT
 uint quant_row_bytes(uint dt, uint K) {
     if (dt == 3u)  return (K >> 5u) * 34u;   // Q8_0
@@ -408,68 +474,13 @@ uint quant_row_bytes(uint dt, uint K) {
 }
 
 #define SI_DEFINE_QUANT_UNIT_DOT(FN_NAME, BUF) \
-uint FN_NAME##_u16(uint byte_off) { \
-    uint wi = byte_off >> 2u; \
-    uint sh = (byte_off & 3u) * 8u; \
-    if (sh <= 16u) return (BUF[wi] >> sh) & 0xFFFFu; \
-    return (BUF[wi] >> 24u) | ((BUF[wi + 1u] & 0xFFu) << 8u); \
-} \
-uint FN_NAME##_u32(uint byte_off) { \
-    uint wi = byte_off >> 2u; \
-    uint sh = (byte_off & 3u) * 8u; \
-    if (sh == 0u) return BUF[wi]; \
-    return (BUF[wi] >> sh) | (BUF[wi + 1u] << (32u - sh)); \
-} \
+SI_DEFINE_IQ3XXS_UNIT_DOT(FN_NAME##_iq3, BUF) \
+SI_DEFINE_IQ4XS_UNIT_DOT(FN_NAME##_iq4, BUF) \
 float FN_NAME(uint dt, uint row_base, uint unit, \
               vec4 x0, vec4 x1, vec4 x2, vec4 x3, \
               vec4 x4, vec4 x5, vec4 x6, vec4 x7, float sa) { \
-    if (dt == 22u) { /* IQ3_XXS: 98B / 256 */ \
-        uint boff = row_base + (unit >> 3u) * 98u; \
-        uint u = unit & 7u; \
-        float d = unpackHalf2x16(FN_NAME##_u16(boff)).x; \
-        uint aux = FN_NAME##_u32(boff + 66u + (u << 2u)); \
-        float db = d * (0.5 + float(aux >> 28u)) * 0.5; \
-        uint q0 = FN_NAME##_u32(boff + 2u + (u << 3u)); \
-        uint q1 = FN_NAME##_u32(boff + 6u + (u << 3u)); \
-        uint k0 = aux & 127u; \
-        uint s0 = (sKsign[k0 >> 2u] >> ((k0 & 3u) * 8u)) & 0xFFu; \
-        uint k1 = (aux >> 7u) & 127u; \
-        uint s1 = (sKsign[k1 >> 2u] >> ((k1 & 3u) * 8u)) & 0xFFu; \
-        uint k2 = (aux >> 14u) & 127u; \
-        uint s2 = (sKsign[k2 >> 2u] >> ((k2 & 3u) * 8u)) & 0xFFu; \
-        uint k3 = (aux >> 21u) & 127u; \
-        uint s3 = (sKsign[k3 >> 2u] >> ((k3 & 3u) * 8u)) & 0xFFu; \
-        float sq = dot4_grid(x0, sGrid[q0 & 0xFFu], s0) + \
-                   dot4_grid(x1, sGrid[(q0 >> 8u) & 0xFFu], s0 >> 4u) + \
-                   dot4_grid(x2, sGrid[(q0 >> 16u) & 0xFFu], s1) + \
-                   dot4_grid(x3, sGrid[q0 >> 24u], s1 >> 4u) + \
-                   dot4_grid(x4, sGrid[q1 & 0xFFu], s2) + \
-                   dot4_grid(x5, sGrid[(q1 >> 8u) & 0xFFu], s2 >> 4u) + \
-                   dot4_grid(x6, sGrid[(q1 >> 16u) & 0xFFu], s3) + \
-                   dot4_grid(x7, sGrid[q1 >> 24u], s3 >> 4u); \
-        return sq * db; \
-    } \
-    if (dt == 16u) { /* IQ4_XS: 136B / 256 (4-byte aligned) */ \
-        uint w_base = (row_base + (unit >> 3u) * 136u) >> 2u; \
-        uint u = unit & 7u; \
-        uint h0 = BUF[w_base], h1 = BUF[w_base + 1u]; \
-        float d = unpackHalf2x16(h0 & 0xFFFFu).x; \
-        uint sl_b = (h1 >> ((u >> 1u) * 8u)) & 0xFFu; \
-        uint ls = ((sl_b >> ((u & 1u) * 4u)) & 0x0Fu) | ((((h0 >> 16u) >> (2u * u)) & 3u) << 4u); \
-        uint qw = w_base + 2u + (u << 2u); \
-        uint q0 = BUF[qw], q1 = BUF[qw + 1u], q2 = BUF[qw + 2u], q3 = BUF[qw + 3u]; \
-        vec4 lo0 = vec4(kIq4Nl[q0 & 0xFu], kIq4Nl[(q0 >> 8u) & 0xFu], kIq4Nl[(q0 >> 16u) & 0xFu], kIq4Nl[(q0 >> 24u) & 0xFu]); \
-        vec4 lo1 = vec4(kIq4Nl[q1 & 0xFu], kIq4Nl[(q1 >> 8u) & 0xFu], kIq4Nl[(q1 >> 16u) & 0xFu], kIq4Nl[(q1 >> 24u) & 0xFu]); \
-        vec4 lo2 = vec4(kIq4Nl[q2 & 0xFu], kIq4Nl[(q2 >> 8u) & 0xFu], kIq4Nl[(q2 >> 16u) & 0xFu], kIq4Nl[(q2 >> 24u) & 0xFu]); \
-        vec4 lo3 = vec4(kIq4Nl[q3 & 0xFu], kIq4Nl[(q3 >> 8u) & 0xFu], kIq4Nl[(q3 >> 16u) & 0xFu], kIq4Nl[(q3 >> 24u) & 0xFu]); \
-        vec4 hi0 = vec4(kIq4Nl[(q0 >> 4u) & 0xFu], kIq4Nl[(q0 >> 12u) & 0xFu], kIq4Nl[(q0 >> 20u) & 0xFu], kIq4Nl[q0 >> 28u]); \
-        vec4 hi1 = vec4(kIq4Nl[(q1 >> 4u) & 0xFu], kIq4Nl[(q1 >> 12u) & 0xFu], kIq4Nl[(q1 >> 20u) & 0xFu], kIq4Nl[q1 >> 28u]); \
-        vec4 hi2 = vec4(kIq4Nl[(q2 >> 4u) & 0xFu], kIq4Nl[(q2 >> 12u) & 0xFu], kIq4Nl[(q2 >> 20u) & 0xFu], kIq4Nl[q2 >> 28u]); \
-        vec4 hi3 = vec4(kIq4Nl[(q3 >> 4u) & 0xFu], kIq4Nl[(q3 >> 12u) & 0xFu], kIq4Nl[(q3 >> 20u) & 0xFu], kIq4Nl[q3 >> 28u]); \
-        float sq = dot(x0, lo0) + dot(x1, lo1) + dot(x2, lo2) + dot(x3, lo3) + \
-                   dot(x4, hi0) + dot(x5, hi1) + dot(x6, hi2) + dot(x7, hi3); \
-        return sq * (d * float(int(ls) - 32)); \
-    } \
+    if (dt == 22u) return FN_NAME##_iq3(row_base, unit, x0, x1, x2, x3, x4, x5, x6, x7); \
+    if (dt == 16u) return FN_NAME##_iq4(row_base, unit, x0, x1, x2, x3, x4, x5, x6, x7); \
     if (dt == 5u) { /* Q4_K: 144B / 256 (4-byte aligned) */ \
         uint w0 = (row_base + (unit >> 3u) * 144u) >> 2u; \
         uint u = unit & 7u; \
@@ -512,27 +523,27 @@ float FN_NAME(uint dt, uint row_base, uint unit, \
         uint qh_sh = t * 2u; \
         uint ql_off = bo + n * 64u + (t & 1u) * 32u; \
         uint qh_off = bo + 128u + n * 32u; \
-        uint sc_w = FN_NAME##_u16(bo + 192u + n * 8u + t * 2u); \
-        float d = unpackHalf2x16(FN_NAME##_u16(bo + 208u)).x; \
+        uint sc_w = FN_NAME##_iq3_u16(bo + 192u + n * 8u + t * 2u); \
+        float d = unpackHalf2x16(FN_NAME##_iq3_u16(bo + 208u)).x; \
         float d0 = d * float(bitfieldExtract(int(sc_w), 0, 8)); \
         float d1 = d * float(bitfieldExtract(int(sc_w), 8, 8)); \
-        float s0 = dot_q6_4(x0, FN_NAME##_u32(ql_off +  0u), FN_NAME##_u32(qh_off +  0u), lo_sh, qh_sh) + \
-                   dot_q6_4(x1, FN_NAME##_u32(ql_off +  4u), FN_NAME##_u32(qh_off +  4u), lo_sh, qh_sh) + \
-                   dot_q6_4(x2, FN_NAME##_u32(ql_off +  8u), FN_NAME##_u32(qh_off +  8u), lo_sh, qh_sh) + \
-                   dot_q6_4(x3, FN_NAME##_u32(ql_off + 12u), FN_NAME##_u32(qh_off + 12u), lo_sh, qh_sh); \
-        float s1 = dot_q6_4(x4, FN_NAME##_u32(ql_off + 16u), FN_NAME##_u32(qh_off + 16u), lo_sh, qh_sh) + \
-                   dot_q6_4(x5, FN_NAME##_u32(ql_off + 20u), FN_NAME##_u32(qh_off + 20u), lo_sh, qh_sh) + \
-                   dot_q6_4(x6, FN_NAME##_u32(ql_off + 24u), FN_NAME##_u32(qh_off + 24u), lo_sh, qh_sh) + \
-                   dot_q6_4(x7, FN_NAME##_u32(ql_off + 28u), FN_NAME##_u32(qh_off + 28u), lo_sh, qh_sh); \
+        float s0 = dot_q6_4(x0, FN_NAME##_iq3_u32(ql_off +  0u), FN_NAME##_iq3_u32(qh_off +  0u), lo_sh, qh_sh) + \
+                   dot_q6_4(x1, FN_NAME##_iq3_u32(ql_off +  4u), FN_NAME##_iq3_u32(qh_off +  4u), lo_sh, qh_sh) + \
+                   dot_q6_4(x2, FN_NAME##_iq3_u32(ql_off +  8u), FN_NAME##_iq3_u32(qh_off +  8u), lo_sh, qh_sh) + \
+                   dot_q6_4(x3, FN_NAME##_iq3_u32(ql_off + 12u), FN_NAME##_iq3_u32(qh_off + 12u), lo_sh, qh_sh); \
+        float s1 = dot_q6_4(x4, FN_NAME##_iq3_u32(ql_off + 16u), FN_NAME##_iq3_u32(qh_off + 16u), lo_sh, qh_sh) + \
+                   dot_q6_4(x5, FN_NAME##_iq3_u32(ql_off + 20u), FN_NAME##_iq3_u32(qh_off + 20u), lo_sh, qh_sh) + \
+                   dot_q6_4(x6, FN_NAME##_iq3_u32(ql_off + 24u), FN_NAME##_iq3_u32(qh_off + 24u), lo_sh, qh_sh) + \
+                   dot_q6_4(x7, FN_NAME##_iq3_u32(ql_off + 28u), FN_NAME##_iq3_u32(qh_off + 28u), lo_sh, qh_sh); \
         return fma(s0, d0, s1 * d1); \
     } \
     /* Q8_0 (3u): 34B / 32 */ \
     uint bo = row_base + unit * 34u; \
-    float d = unpackHalf2x16(FN_NAME##_u16(bo)).x; \
-    float s = dot_u32_i8_v4(FN_NAME##_u32(bo +  2u), x0) + dot_u32_i8_v4(FN_NAME##_u32(bo +  6u), x1) + \
-              dot_u32_i8_v4(FN_NAME##_u32(bo + 10u), x2) + dot_u32_i8_v4(FN_NAME##_u32(bo + 14u), x3) + \
-              dot_u32_i8_v4(FN_NAME##_u32(bo + 18u), x4) + dot_u32_i8_v4(FN_NAME##_u32(bo + 22u), x5) + \
-              dot_u32_i8_v4(FN_NAME##_u32(bo + 26u), x6) + dot_u32_i8_v4(FN_NAME##_u32(bo + 30u), x7); \
+    float d = unpackHalf2x16(FN_NAME##_iq3_u16(bo)).x; \
+    float s = dot_u32_i8_v4(FN_NAME##_iq3_u32(bo +  2u), x0) + dot_u32_i8_v4(FN_NAME##_iq3_u32(bo +  6u), x1) + \
+              dot_u32_i8_v4(FN_NAME##_iq3_u32(bo + 10u), x2) + dot_u32_i8_v4(FN_NAME##_iq3_u32(bo + 14u), x3) + \
+              dot_u32_i8_v4(FN_NAME##_iq3_u32(bo + 18u), x4) + dot_u32_i8_v4(FN_NAME##_iq3_u32(bo + 22u), x5) + \
+              dot_u32_i8_v4(FN_NAME##_iq3_u32(bo + 26u), x6) + dot_u32_i8_v4(FN_NAME##_iq3_u32(bo + 30u), x7); \
     return s * d; \
 }
 #endif

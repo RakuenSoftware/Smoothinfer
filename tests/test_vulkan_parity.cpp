@@ -496,6 +496,47 @@ int main() {
             std::cout << "  [parity OK] op_moe_fused_ffn(" << tc.name << ") rel_l2=" << rel << "\n";
             SI_CHECK(rel < 2.5e-2);
         }
+
+        // 13. Short-K Q8_0 (SPEC_SHORT_K=1, K=256) and deduplicated IQ3_XXS / IQ4_XS subgroup GEMV (odd N=41, beta!=0)
+        struct SqCase { si::DType dt; uint32_t K; };
+        for (const auto& sc : std::vector<SqCase>{{si::DType::Q8_0, 256u}, {si::DType::IQ3_XXS, 512u}, {si::DType::IQ4_XS, 512u}}) {
+            const uint32_t N = 41u, K = sc.K;
+            auto wb = pack_stacked(sc.dt, 1u, N, K, 401u + static_cast<uint32_t>(sc.dt));
+            auto cb = *cpu->allocate(wb.size());
+            auto vb = *vk->allocate(wb.size());
+            SI_CHECK(cpu->copy_to_device(*cb, 0, wb.data(), wb.size()).is_ok());
+            SI_CHECK(vk->copy_to_device(*vb, 0, wb.data(), wb.size()).is_ok());
+            for (uint32_t M : {1u, 3u}) {
+                auto ha = make_random(M * K, 420u + M);
+                auto hc_init = make_random(M * N, 430u + M);
+                auto ca = *cpu->allocate(ha.size() * 4), cc = *cpu->allocate(hc_init.size() * 4);
+                auto va = *vk->allocate(ha.size() * 4),  vc = *vk->allocate(hc_init.size() * 4);
+                SI_CHECK(cpu->copy_to_device(*ca, 0, ha.data(), ha.size() * 4).is_ok());
+                SI_CHECK(vk->copy_to_device(*va, 0, ha.data(), ha.size() * 4).is_ok());
+                for (float beta : {0.0f, 0.35f}) {
+                    SI_CHECK(cpu->copy_to_device(*cc, 0, hc_init.data(), hc_init.size() * 4).is_ok());
+                    SI_CHECK(vk->copy_to_device(*vc, 0, hc_init.data(), hc_init.size() * 4).is_ok());
+                    const si::GemmParams gp{.M = M, .N = N, .K = K, .trans_b = true,
+                                            .alpha = 0.75f, .beta = beta, .b_dtype = sc.dt};
+                    SI_CHECK(cpu->op_gemm(cs, *ca, *cb, *cc, gp).is_ok());
+                    SI_CHECK(vk->op_gemm(vs, *va, *vb, *vc, gp).is_ok());
+                    std::vector<float> oc(static_cast<std::size_t>(M) * N), ov(static_cast<std::size_t>(M) * N);
+                    SI_CHECK(cpu->copy_from_device(oc.data(), *cc, 0, oc.size() * 4).is_ok());
+                    SI_CHECK(vk->copy_from_device(ov.data(), *vc, 0, ov.size() * 4).is_ok());
+                    double d2 = 0.0, r2 = 0.0;
+                    for (std::size_t i = 0; i < oc.size(); ++i) {
+                        const double diff = static_cast<double>(ov[i]) - static_cast<double>(oc[i]);
+                        d2 += diff * diff;
+                        r2 += static_cast<double>(oc[i]) * static_cast<double>(oc[i]);
+                    }
+                    const double rel = std::sqrt(d2) / std::max(1e-6, std::sqrt(r2));
+                    std::cout << "  [parity OK] op_gemm(" << si::dtype_name(sc.dt) << ",M=" << M
+                              << ",K=" << K << ",beta=" << (beta == 0.0f ? "0" : "0.35")
+                              << ") rel_l2=" << rel << "\n";
+                    SI_CHECK(rel < 1.5e-2);
+                }
+            }
+        }
     }
 
     std::cout << "PASS test_vulkan_parity\n";

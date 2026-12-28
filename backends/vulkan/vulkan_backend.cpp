@@ -246,6 +246,7 @@ public:
             for (auto& gp : pipe_gemm_dense_gemv_) destroy_pipeline(gp);
             destroy_pipeline(pipe_gemm_quant_);
             destroy_pipeline(pipe_gemm_quant_q8_0_);
+            destroy_pipeline(pipe_gemm_quant_q8_0_shortk_);
             destroy_pipeline(pipe_gemm_quant_q4_k_);
             destroy_pipeline(pipe_gemm_quant_q5_k_);
             destroy_pipeline(pipe_gemm_quant_q6_k_);
@@ -598,7 +599,8 @@ public:
                 if (!(st = create_pipeline(spirv::gemm_dense_gemv_spv, spirv::gemm_dense_gemv_spv_words,
                                            3, 24, pipe_gemm_dense_gemv_[gd], gemv_sg_, {{0u, gd}, {1u, gemv_sg_}}))) return st;
             }
-            if (!(st = create_pipeline(spirv::gemm_quant_q8_0_spv, spirv::gemm_quant_q8_0_spv_words, 3, 24, pipe_gemm_quant_q8_0_, gemv_sg_, {{1u, gemv_sg_}}))) return st;
+            if (!(st = create_pipeline(spirv::gemm_quant_q8_0_spv, spirv::gemm_quant_q8_0_spv_words, 3, 24, pipe_gemm_quant_q8_0_, gemv_sg_, {{1u, gemv_sg_}, {2u, 0u}}))) return st;
+            if (!(st = create_pipeline(spirv::gemm_quant_q8_0_spv, spirv::gemm_quant_q8_0_spv_words, 3, 24, pipe_gemm_quant_q8_0_shortk_, gemv_sg_, {{1u, gemv_sg_}, {2u, 1u}}))) return st;
             if (!(st = create_pipeline(spirv::gemm_quant_q4_k_spv, spirv::gemm_quant_q4_k_spv_words, 3, 24, pipe_gemm_quant_q4_k_, gemv_sg_, {{1u, gemv_sg_}}))) return st;
             if (!(st = create_pipeline(spirv::gemm_quant_q5_k_spv, spirv::gemm_quant_q5_k_spv_words, 3, 24, pipe_gemm_quant_q5_k_, gemv_sg_, {{1u, gemv_sg_}}))) return st;
             if (!(st = create_pipeline(spirv::gemm_quant_q6_k_spv, spirv::gemm_quant_q6_k_spv_words, 3, 24, pipe_gemm_quant_q6_k_, mrow_sg_, {{1u, mrow_sg_}}))) return st;
@@ -1492,8 +1494,9 @@ public:
                                         &pc, sizeof(pc), gx, p.M, 1, 1u << 2, work);
             }
             if (p.b_dtype == DType::Q8_0 && (p.K & 63u) == 0u) {
-                const uint32_t gx = (p.N + 7u) / 8u;
-                return dispatch_compute(pipe_gemm_quant_q8_0_, {&a, &b, &c},
+                const bool short_k = (p.K >> 6u) < gemv_sg_;
+                const uint32_t gx  = (p.N + 7u) / 8u;
+                return dispatch_compute(short_k ? pipe_gemm_quant_q8_0_shortk_ : pipe_gemm_quant_q8_0_, {&a, &b, &c},
                                         &pc, sizeof(pc), gx, p.M, 1, 1u << 2, work);
             }
             if (p.b_dtype == DType::Q4_K && (p.K & 255u) == 0u) {
@@ -2384,6 +2387,7 @@ private:
     PipelineBundle pipe_gemm_dense_gemv_[4]{};
     PipelineBundle pipe_gemm_quant_{};
     PipelineBundle pipe_gemm_quant_q8_0_{};
+    PipelineBundle pipe_gemm_quant_q8_0_shortk_{};
     PipelineBundle pipe_gemm_quant_q4_k_{};
     PipelineBundle pipe_gemm_quant_q5_k_{};
     PipelineBundle pipe_gemm_quant_q6_k_{};
