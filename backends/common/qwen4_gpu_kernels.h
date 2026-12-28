@@ -2524,6 +2524,8 @@ __global__ void k_q_gate_split(const float* __restrict__ QG,
     const uint32_t total = tokens * q_dim;
     const uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= total) return;
+    si_pdl_launch_dependents();
+    si_pdl_wait();
     const uint32_t t = idx / q_dim;
     const uint32_t rem = idx % q_dim;
     const uint32_t h = rem / head_dim;
@@ -15375,7 +15377,8 @@ k_gdn_m1_coop(const float* __restrict__ QKVZ, uint32_t qkvz_stride,
     __shared__ float s_k[128];
     __shared__ float s_red[4];
 
-    // Phase 1: Conv1d + SiLU across all blocks
+    // Phase 1: Conv1d + SiLU across all blocks (wait for upstream QKVZ/BA GEMVs under PDL)
+    si_pdl_wait();
     for (uint32_t c = blockIdx.x * 128u + tid; c < conv_dim; c += gridDim.x * 128u) {
         float* ch_hist = ConvState + static_cast<std::size_t>(c) * hist_len;
         const float* w_c = ConvW + static_cast<std::size_t>(c) * conv_w_k;
@@ -15523,6 +15526,8 @@ k_gdn_m1_coop(const float* __restrict__ QKVZ, uint32_t qkvz_stride,
         __syncthreads();
     }
     grid.sync();
+    // Launch dependent gdn_out GEMV on idle SMs while Phase 4 normalizes & emits OutQ8.
+    si_pdl_launch_dependents();
 
     // Phase 4: Per-head RMSNorm + Gate (blocks 0 .. n_v_heads - 1)
     for (uint32_t vh = blockIdx.x; vh < n_v_heads; vh += gridDim.x) {

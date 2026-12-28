@@ -821,6 +821,8 @@ k_attention_splitk_gqa(const float* __restrict__ Q, const uint32_t* __restrict__
     const uint32_t sp   = blockIdx.y;
     const uint32_t qi   = blockIdx.z;
     if (kv_h >= n_kv_heads || sp >= num_splits) return;
+    si_pdl_launch_dependents();
+    si_pdl_wait();
 
     if (d_pos != nullptr) {
         max_kv = (*d_pos) + 1u + qi;
@@ -1544,6 +1546,8 @@ __global__ void k_attention_reduce(const float* __restrict__ PartialO,
     const uint32_t h  = blockIdx.x;
     const uint32_t qi = blockIdx.y;
     if (h >= n_heads) return;
+    si_pdl_launch_dependents();
+    si_pdl_wait();
     __shared__ float s_vec[512];
     __shared__ float s_m[64];
     __shared__ float s_l[64];
@@ -1782,6 +1786,8 @@ k_qk_norm_rope_kv_store(float* __restrict__ Q,
     const uint32_t hh  = blockIdx.y;
     const uint32_t total_h = n_q_heads + 2u * n_kv_heads;
     if (tok >= tokens || hh >= total_h) return;
+    si_pdl_launch_dependents();
+    si_pdl_wait();
 
     __shared__ float s_head[512];
     __shared__ float s_red[64];

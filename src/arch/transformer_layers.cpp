@@ -550,60 +550,61 @@ Status TransformerModel::run_layer_gdn(uint32_t l, LayerWeights& lw, Device& ade
     }
 
     if (!ran_on_device) {
-        std::vector<float> qkv_h(static_cast<std::size_t>(seq_q) * conv_d);
-        std::vector<float> z_h;
+        static thread_local std::vector<float> tl_qkvz, tl_z, tl_ba, tl_a, tl_out;
+        GdnStepInputs gin{};
+        gin.seq_len = seq_q;
         if (has_merged_qkvz) {
-            std::vector<float> merged(static_cast<std::size_t>(seq_q) * qkvz_cols);
-            if (!(st = adev.copy_from_device(merged.data(), **qkvz_or, 0, merged.size() * sizeof(float)))) return st;
-            z_h.resize(static_cast<std::size_t>(seq_q) * v_dim);
-            for (uint32_t t = 0; t < seq_q; ++t) {
-                const float* row = merged.data() + static_cast<std::size_t>(t) * qkvz_cols;
-                std::memcpy(qkv_h.data() + static_cast<std::size_t>(t) * conv_d, row, conv_d * sizeof(float));
-                std::memcpy(z_h.data() + static_cast<std::size_t>(t) * v_dim, row + conv_d, v_dim * sizeof(float));
-            }
+            const std::size_t need = static_cast<std::size_t>(seq_q) * qkvz_cols;
+            if (tl_qkvz.size() < need) tl_qkvz.resize(need);
+            if (!(st = adev.copy_from_device(tl_qkvz.data(), **qkvz_or, 0, need * sizeof(float)))) return st;
+            gin.qkv        = tl_qkvz.data();
+            gin.qkv_stride = qkvz_cols;
+            gin.z_gate     = tl_qkvz.data() + conv_d;
+            gin.z_stride   = qkvz_cols;
         } else {
-            if (!(st = adev.copy_from_device(qkv_h.data(), **qkvz_or, 0, qkv_h.size() * sizeof(float)))) return st;
+            const std::size_t need_qkv = static_cast<std::size_t>(seq_q) * conv_d;
+            if (tl_qkvz.size() < need_qkv) tl_qkvz.resize(need_qkv);
+            if (!(st = adev.copy_from_device(tl_qkvz.data(), **qkvz_or, 0, need_qkv * sizeof(float)))) return st;
+            gin.qkv = tl_qkvz.data();
             if (z_sep_buf) {
-                z_h.resize(static_cast<std::size_t>(seq_q) * v_dim);
-                if (!(st = adev.copy_from_device(z_h.data(), *z_sep_buf, 0, z_h.size() * sizeof(float)))) return st;
+                const std::size_t need_z = static_cast<std::size_t>(seq_q) * v_dim;
+                if (tl_z.size() < need_z) tl_z.resize(need_z);
+                if (!(st = adev.copy_from_device(tl_z.data(), *z_sep_buf, 0, need_z * sizeof(float)))) return st;
+                gin.z_gate = tl_z.data();
             }
         }
 
-        std::vector<float> a_h, b_h;
         if (has_merged_ba) {
-            std::vector<float> ba_h(static_cast<std::size_t>(seq_q) * ba_cols);
-            if (!(st = adev.copy_from_device(ba_h.data(), *ba_buf, 0, ba_h.size() * sizeof(float)))) return st;
-            b_h.resize(static_cast<std::size_t>(seq_q) * nv);
-            a_h.resize(static_cast<std::size_t>(seq_q) * nv);
-            for (uint32_t t = 0; t < seq_q; ++t) {
-                const float* row = ba_h.data() + static_cast<std::size_t>(t) * ba_cols;
-                std::memcpy(b_h.data() + static_cast<std::size_t>(t) * nv, row, nv * sizeof(float));
-                std::memcpy(a_h.data() + static_cast<std::size_t>(t) * nv, row + nv, nv * sizeof(float));
-            }
+            const std::size_t need_ba = static_cast<std::size_t>(seq_q) * ba_cols;
+            if (tl_ba.size() < need_ba) tl_ba.resize(need_ba);
+            if (!(st = adev.copy_from_device(tl_ba.data(), *ba_buf, 0, need_ba * sizeof(float)))) return st;
+            gin.beta_in      = tl_ba.data();
+            gin.beta_stride  = ba_cols;
+            gin.alpha        = tl_ba.data() + nv;
+            gin.alpha_stride = ba_cols;
         } else {
             if (ba_buf) {
-                b_h.resize(static_cast<std::size_t>(seq_q) * R * nv);
-                if (!(st = adev.copy_from_device(b_h.data(), *ba_buf, 0, b_h.size() * sizeof(float)))) return st;
+                const std::size_t need_b = static_cast<std::size_t>(seq_q) * R * nv;
+                if (tl_ba.size() < need_b) tl_ba.resize(need_b);
+                if (!(st = adev.copy_from_device(tl_ba.data(), *ba_buf, 0, need_b * sizeof(float)))) return st;
+                gin.beta_in = tl_ba.data();
             }
             if (a_sep_buf) {
                 const uint32_t a_cols = lw.gdn_is_kda ? (nv * hk) : nv;
-                a_h.resize(static_cast<std::size_t>(seq_q) * a_cols);
-                if (!(st = adev.copy_from_device(a_h.data(), *a_sep_buf, 0, a_h.size() * sizeof(float)))) return st;
+                const std::size_t need_a = static_cast<std::size_t>(seq_q) * a_cols;
+                if (tl_a.size() < need_a) tl_a.resize(need_a);
+                if (!(st = adev.copy_from_device(tl_a.data(), *a_sep_buf, 0, need_a * sizeof(float)))) return st;
+                gin.alpha = tl_a.data();
             }
         }
 
-        std::vector<float> gdn_out_h(static_cast<std::size_t>(seq_q) * v_dim);
-        GdnStepInputs gin{};
-        gin.seq_len = seq_q;
-        gin.qkv = qkv_h.data();
+        const std::size_t out_elems = static_cast<std::size_t>(seq_q) * v_dim;
+        if (tl_out.size() < out_elems) tl_out.resize(out_elems);
         gin.conv_weight = lw.gdn_conv_w.empty() ? nullptr : lw.gdn_conv_w.data();
         gin.conv_bias   = lw.gdn_conv_b.empty() ? nullptr : lw.gdn_conv_b.data();
-        gin.alpha       = a_h.empty() ? nullptr : a_h.data();
         gin.a_log       = lw.gdn_a_log.empty() ? nullptr : lw.gdn_a_log.data();
         gin.dt_bias     = lw.gdn_dt_bias.empty() ? nullptr : lw.gdn_dt_bias.data();
         gin.a_is_neg_exp = lw.gdn_a_is_neg_exp;
-        gin.beta_in     = b_h.empty() ? nullptr : b_h.data();
-        gin.z_gate      = z_h.empty() ? nullptr : z_h.data();
         gin.norm_weight = lw.gdn_norm_w.empty() ? nullptr : lw.gdn_norm_w.data();
         gin.norm_eps    = cfg_.rms_norm_eps;
         gin.sigmoid_gate = cfg_.gdn_sigmoid_gate;
@@ -613,9 +614,9 @@ Status TransformerModel::run_layer_gdn(uint32_t l, LayerWeights& lw, Device& ade
         gin.gate_before_norm = cfg_.gdn_gate_before_norm;
         gin.channel_wise_decay = lw.gdn_is_kda;
         gin.dt_bias_per_channel = lw.gdn_is_kda && (lw.gdn_dt_bias.size() >= static_cast<std::size_t>(nv) * hk);
-        gdn_step_f32(lw.gdn_state, gin, gdn_out_h.data());
+        gdn_step_f32(lw.gdn_state, gin, tl_out.data());
 
-        if (!(st = adev.copy_to_device(**gdn_o_or, 0, gdn_out_h.data(), gdn_out_h.size() * sizeof(float)))) return st;
+        if (!(st = adev.copy_to_device(**gdn_o_or, 0, tl_out.data(), out_elems * sizeof(float)))) return st;
     }
     prof.mark(adev, prof.gdn_step_ms);
     if (!(st = run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, **gdn_o_or, lw.gdn_out, proj_out,

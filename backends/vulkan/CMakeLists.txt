@@ -48,6 +48,7 @@ set(SI_VK_SHADERS
   scale_bias_add
   hc_ops
   hc_fused_q8_0
+  hc_fused_q8_0_dp4a
   moe_topk_softmax
   moe_gate_up_act_nvfp4
   moe_down_reduce_nvfp4

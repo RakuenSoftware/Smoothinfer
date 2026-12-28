@@ -50,22 +50,11 @@ void main() {
         uint wp1   = base1 + p * 17u;
         uint a_off = p << 2u;
 
-        // Block 0 (elems 0..31): words 0..8 (16-bit shifted)
-        uint x0 = B[wp0 + 0u], x1 = B[wp0 + 1u], x2 = B[wp0 + 2u], x3 = B[wp0 + 3u], x4 = B[wp0 + 4u];
-        uint x5 = B[wp0 + 5u], x6 = B[wp0 + 6u], x7 = B[wp0 + 7u], x8 = B[wp0 + 8u];
-        uint y0 = B[wp1 + 0u], y1 = B[wp1 + 1u], y2 = B[wp1 + 2u], y3 = B[wp1 + 3u], y4 = B[wp1 + 4u];
-        uint y5 = B[wp1 + 5u], y6 = B[wp1 + 6u], y7 = B[wp1 + 7u], y8 = B[wp1 + 8u];
-
-        float d0a = unpackHalf2x16(x0).x;
-        float d1a = unpackHalf2x16(y0).x;
-        uvec4 b0a = uvec4((x0 >> 16u) | (x1 << 16u), (x1 >> 16u) | (x2 << 16u),
-                          (x2 >> 16u) | (x3 << 16u), (x3 >> 16u) | (x4 << 16u));
-        uvec4 b0b = uvec4((x4 >> 16u) | (x5 << 16u), (x5 >> 16u) | (x6 << 16u),
-                          (x6 >> 16u) | (x7 << 16u), (x7 >> 16u) | (x8 << 16u));
-        uvec4 b1a = uvec4((y0 >> 16u) | (y1 << 16u), (y1 >> 16u) | (y2 << 16u),
-                          (y2 >> 16u) | (y3 << 16u), (y3 >> 16u) | (y4 << 16u));
-        uvec4 b1b = uvec4((y4 >> 16u) | (y5 << 16u), (y5 >> 16u) | (y6 << 16u),
-                          (y6 >> 16u) | (y7 << 16u), (y7 >> 16u) | (y8 << 16u));
+        float d0a, d1a, d0b, d1b;
+        uvec4 b0a, b0b, b1a, b1b;
+        uint x8, y8;
+        SI_VK_Q8_0_UNPACK_BLK0(B, wp0, d0a, b0a, b0b, x8);
+        SI_VK_Q8_0_UNPACK_BLK0(B, wp1, d1a, b1a, b1b, y8);
 
         for (uint m = 0u; m < SPEC_M; ++m) {
             uint mr   = min(m_base + m, pc.M - 1u);
@@ -77,13 +66,8 @@ void main() {
             acc1[m] = fma(float(dp4a_blk(b1a, b1b, av0, av1)), d1a * da, acc1[m]);
         }
 
-        // Block 1 (elems 32..63): words 9..16 (32-bit aligned, zero shifts!)
-        float d0b = unpackHalf2x16(x8).y;
-        float d1b = unpackHalf2x16(y8).y;
-        b0a = uvec4(B[wp0 +  9u], B[wp0 + 10u], B[wp0 + 11u], B[wp0 + 12u]);
-        b0b = uvec4(B[wp0 + 13u], B[wp0 + 14u], B[wp0 + 15u], B[wp0 + 16u]);
-        b1a = uvec4(B[wp1 +  9u], B[wp1 + 10u], B[wp1 + 11u], B[wp1 + 12u]);
-        b1b = uvec4(B[wp1 + 13u], B[wp1 + 14u], B[wp1 + 15u], B[wp1 + 16u]);
+        SI_VK_Q8_0_LOAD_BLK1(B, wp0, x8, d0b, b0a, b0b);
+        SI_VK_Q8_0_LOAD_BLK1(B, wp1, y8, d1b, b1a, b1b);
 
         for (uint m = 0u; m < SPEC_M; ++m) {
             uint mr   = min(m_base + m, pc.M - 1u);

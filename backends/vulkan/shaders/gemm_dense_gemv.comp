@@ -2,13 +2,16 @@
 #extension GL_GOOGLE_include_directive : enable
 #extension GL_KHR_shader_subgroup_arithmetic : require
 
-// Specialized zero-divergence subgroup GEMV for dense weights (F32, F16, BF16, FP8_E4M3) at M <= 8:
+// Specialized zero-divergence multi-row subgroup GEMV for dense weights (F32, F16, BF16, FP8_E4M3):
 // - constant_id=0 selects B dtype (0=F32, 1=F16, 2=BF16, 3=FP8_E4M3) -> zero runtime dtype branches.
 // - constant_id=1 selects subgroup width (SIMD8/16/32/64).
-// - 2 output rows per subgroup (8 rows/WG), 128-bit vec4 A4[] loads, hardware subgroupAdd.
+// - constant_id=2 selects SPEC_M tile height (1, 4, 8) -> reuses B loads across SPEC_M tokens.
+// - local_size_y_id=4 selects subgroups per workgroup (8 on Intel Xe, 4 on AMD/NVIDIA).
+// - 2 output rows per subgroup, 128-bit vec4 A4[] loads, shared SI_VK_MROW_STORE_2COL epilogue.
 // Requires trans_b == true, K % 4 == 0, contiguous C (ldc == 0 || ldc == N).
-layout(local_size_x = 32, local_size_x_id = 1, local_size_y = 4, local_size_z = 1) in;
+layout(local_size_x = 32, local_size_x_id = 1, local_size_y = 4, local_size_y_id = 4, local_size_z = 1) in;
 layout(constant_id = 0) const uint SPEC_B_DTYPE = 0u;
+layout(constant_id = 2) const uint SPEC_M = 1u;
 
 layout(set = 0, binding = 0) readonly buffer BufA { vec4 A4[]; };
 layout(set = 0, binding = 1) readonly buffer BufB { uint B[]; };
@@ -51,13 +54,11 @@ vec4 load_b4(uint row_base_u32, uint k4) {
 }
 
 void main() {
-    uint lane = gl_LocalInvocationID.x;
-    uint ly   = gl_LocalInvocationID.y;
-    uint row  = gl_WorkGroupID.y;
-    if (row >= pc.M) return;
-
-    uint col0 = (gl_WorkGroupID.x * 4u + ly) * 2u;
-    if (col0 >= pc.N) return;
+    uint lane   = gl_LocalInvocationID.x;
+    uint ly     = gl_LocalInvocationID.y;
+    uint col0   = (gl_WorkGroupID.x * gl_WorkGroupSize.y + ly) * 2u;
+    uint m_base = gl_WorkGroupID.y * SPEC_M;
+    if (col0 >= pc.N || m_base >= pc.M) return;
     bool has1 = (col0 + 1u < pc.N);
 
     uint k4_cnt    = pc.K >> 2u;
@@ -65,28 +66,24 @@ void main() {
                    : ((SPEC_B_DTYPE <= 2u) ? (pc.K >> 1u) : k4_cnt);
     uint base0     = col0 * row_words;
     uint base1     = has1 ? (base0 + row_words) : base0;
-    uint a4_row    = row * k4_cnt;
 
-    float acc0 = 0.0;
-    float acc1 = 0.0;
+    float acc0[SPEC_M];
+    float acc1[SPEC_M];
+    for (uint m = 0u; m < SPEC_M; ++m) {
+        acc0[m] = 0.0;
+        acc1[m] = 0.0;
+    }
 
     for (uint k4 = lane; k4 < k4_cnt; k4 += gl_WorkGroupSize.x) {
-        vec4 av = A4[a4_row + k4];
-        acc0 += dot(av, load_b4(base0, k4));
-        acc1 += dot(av, load_b4(base1, k4));
-    }
-
-    float sum0 = subgroupAdd(acc0);
-    float sum1 = subgroupAdd(acc1);
-
-    if (lane == 0u) {
-        uint idx0 = row * pc.N + col0;
-        float r0 = pc.alpha * sum0;
-        C[idx0] = (pc.beta == 0.0) ? r0 : fma(pc.beta, C[idx0], r0);
-        if (has1) {
-            uint idx1 = idx0 + 1u;
-            float r1 = pc.alpha * sum1;
-            C[idx1] = (pc.beta == 0.0) ? r1 : fma(pc.beta, C[idx1], r1);
+        vec4 b0 = load_b4(base0, k4);
+        vec4 b1 = load_b4(base1, k4);
+        for (uint m = 0u; m < SPEC_M; ++m) {
+            uint mr = min(m_base + m, pc.M - 1u);
+            vec4 av = A4[mr * k4_cnt + k4];
+            acc0[m] += dot(av, b0);
+            acc1[m] += dot(av, b1);
         }
     }
+
+    SI_VK_MROW_STORE_2COL(acc0, acc1, m_base, col0, has1, lane);
 }
