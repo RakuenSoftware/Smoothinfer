@@ -857,6 +857,30 @@ void populate_config_from_meta_map(const std::unordered_map<std::string, MetaVal
             if (vc.spatial_merge_size <= 1u) vc.spatial_merge_size = 2u;
         } else if (pt.find("gemma4uv") != std::string::npos) {
             vc.family = ModelConfig::VisionFamily::Gemma4Unified;
+        } else if (pt.find("muse_glimmer") != std::string::npos) {
+            vc.family = ModelConfig::VisionFamily::MuseGlimmer;
+            vc.gelu_tanh = false;
+            if (vc.spatial_merge_size <= 1u) vc.spatial_merge_size = 2u;
+        } else if (pt.find("llama4") != std::string::npos) {
+            vc.family = ModelConfig::VisionFamily::Llama4;
+            vc.has_class_embedding = true;
+            if (vc.spatial_merge_size <= 1u) vc.spatial_merge_size = 2u;
+        } else if (pt.find("glm4v") != std::string::npos || pt.find("glm5v") != std::string::npos) {
+            vc.family = ModelConfig::VisionFamily::Glm4V;
+            vc.use_rmsnorm = true;
+            if (vc.spatial_merge_size <= 1u) vc.spatial_merge_size = 2u;
+        } else if (pt.find("deepseek") != std::string::npos) {
+            vc.family = ModelConfig::VisionFamily::DeepSeek4V;
+            vc.use_rmsnorm = true;
+            if (vc.spatial_merge_size <= 1u) vc.spatial_merge_size = 3u;
+        } else if (pt.find("minimax") != std::string::npos) {
+            vc.family = ModelConfig::VisionFamily::MiniMaxM3V;
+            vc.gelu_tanh = false;
+            if (vc.spatial_merge_size <= 1u) vc.spatial_merge_size = 2u;
+        } else if (pt.find("internvl") != std::string::npos) {
+            vc.family = ModelConfig::VisionFamily::InternVL;
+            vc.has_class_embedding = true;
+            if (vc.spatial_merge_size <= 1u) vc.spatial_merge_size = 2u;
         } else if (pt.find("siglip") != std::string::npos || pt.find("gemma") != std::string::npos) {
             vc.family = ModelConfig::VisionFamily::Siglip;
         } else {

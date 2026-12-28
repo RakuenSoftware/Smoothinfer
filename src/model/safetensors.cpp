@@ -3323,7 +3323,41 @@ void parse_hf_config_json(const JsonValue& root, ModelConfig& cfg) {
             vc.image_mean[0] = 0.0f; vc.image_mean[1] = 0.0f; vc.image_mean[2] = 0.0f;
             vc.image_std[0]  = 1.0f; vc.image_std[1]  = 1.0f; vc.image_std[2]  = 1.0f;
         } else if (vc.depth > 0u && vc.hidden_size > 0u) {
-            if (vmt.find("pixtral") != std::string::npos || cfg.arch == "nemochonk") {
+            if (vmt.find("muse_glimmer") != std::string::npos || cfg.arch == "museglimmer") {
+                vc.family = ModelConfig::VisionFamily::MuseGlimmer;
+                vc.use_rmsnorm = false;
+                vc.gelu_tanh = false;
+                if (vc.patch_size == 0u) vc.patch_size = 14u;
+                if (vc.spatial_merge_size <= 1u) vc.spatial_merge_size = 2u;
+                vc.image_mean[0] = 0.5f; vc.image_mean[1] = 0.5f; vc.image_mean[2] = 0.5f;
+                vc.image_std[0]  = 0.5f; vc.image_std[1]  = 0.5f; vc.image_std[2]  = 0.5f;
+            } else if (vmt.find("llama4") != std::string::npos || cfg.arch == "llama4") {
+                vc.family = ModelConfig::VisionFamily::Llama4;
+                vc.use_rmsnorm = false;
+                vc.has_class_embedding = true;
+                if (vc.spatial_merge_size <= 1u) vc.spatial_merge_size = 2u;
+                vc.image_mean[0] = 0.5f; vc.image_mean[1] = 0.5f; vc.image_mean[2] = 0.5f;
+                vc.image_std[0]  = 0.5f; vc.image_std[1]  = 0.5f; vc.image_std[2]  = 0.5f;
+            } else if (vmt.find("glm4v") != std::string::npos || vmt.find("glm5v") != std::string::npos) {
+                vc.family = ModelConfig::VisionFamily::Glm4V;
+                vc.use_rmsnorm = true;
+                if (vc.temporal_patch_size <= 1u) vc.temporal_patch_size = 2u;
+                if (vc.spatial_merge_size <= 1u) vc.spatial_merge_size = 2u;
+            } else if (vmt.find("deepseek") != std::string::npos) {
+                vc.family = ModelConfig::VisionFamily::DeepSeek4V;
+                vc.use_rmsnorm = true;
+                if (vc.spatial_merge_size <= 1u) vc.spatial_merge_size = 3u;
+            } else if (vmt.find("minimax") != std::string::npos) {
+                vc.family = ModelConfig::VisionFamily::MiniMaxM3V;
+                vc.use_rmsnorm = false;
+                vc.gelu_tanh = false;
+                if (vc.temporal_patch_size <= 1u) vc.temporal_patch_size = 2u;
+                if (vc.spatial_merge_size <= 1u) vc.spatial_merge_size = 2u;
+            } else if (vmt.find("intern") != std::string::npos) {
+                vc.family = ModelConfig::VisionFamily::InternVL;
+                vc.has_class_embedding = true;
+                if (vc.spatial_merge_size <= 1u) vc.spatial_merge_size = 2u;
+            } else if (vmt.find("pixtral") != std::string::npos || cfg.arch == "nemochonk") {
                 vc.family = ModelConfig::VisionFamily::Pixtral;
                 vc.use_rmsnorm = true;
                 vc.pixtral_rope_neox = false;
@@ -3357,6 +3391,47 @@ void parse_hf_config_json(const JsonValue& root, ModelConfig& cfg) {
         top_i32({"image_end_token_id"}, vc.image_end_token_id);
         top_i32({"vision_start_token_id", "boi_token_id", "boi_token_index"}, vc.vision_start_token_id);
         top_i32({"vision_end_token_id", "eoi_token_id", "eoi_token_index"}, vc.vision_end_token_id);
+    }
+
+    // Unified multimodal audio_config parsing (Gemma 4 Unified Audio, Whisper/Conformer audio towers)
+    if (const auto* ac_j = root.find("audio_config"); ac_j && ac_j->is_object()) {
+        auto& ac = cfg.audio;
+        auto a_u32 = [&](const char* k, uint32_t& dst) {
+            if (const auto* x = ac_j->find(k); x && x->is_number() && x->as_int() >= 0) dst = static_cast<uint32_t>(x->as_int());
+        };
+        auto a_f32 = [&](const char* k, float& dst) {
+            if (const auto* x = ac_j->find(k); x && x->is_number()) dst = static_cast<float>(x->as_double());
+        };
+        a_u32("hidden_size", ac.hidden_size);
+        if (ac.hidden_size == 0u) a_u32("d_model", ac.hidden_size);
+        if (ac.hidden_size == 0u) a_u32("audio_embed_dim", ac.hidden_size);
+        a_u32("audio_samples_per_token", ac.samples_per_token);
+        a_u32("sampling_rate", ac.sample_rate);
+        a_u32("num_hidden_layers", ac.depth);
+        if (ac.depth == 0u) a_u32("encoder_layers", ac.depth);
+        a_u32("encoder_attention_heads", ac.num_heads);
+        if (ac.num_heads == 0u) a_u32("num_attention_heads", ac.num_heads);
+        a_u32("encoder_ffn_dim", ac.intermediate_size);
+        if (ac.intermediate_size == 0u) a_u32("intermediate_size", ac.intermediate_size);
+        a_u32("num_mel_bins", ac.n_mels);
+        a_u32("output_proj_dims", ac.out_hidden_size);
+        a_f32("rms_norm_eps", ac.eps);
+        std::string amt;
+        if (const auto* mt = ac_j->find("model_type"); mt && mt->is_string()) amt = mt->as_string();
+        if (amt.find("gemma4_unified") != std::string::npos || (ac.depth == 0u && ac.samples_per_token > 0u)) {
+            ac.family = ModelConfig::AudioFamily::Gemma4Unified;
+            if (ac.out_hidden_size == ac.hidden_size) ac.out_hidden_size = cfg.hidden_size;
+        } else if (ac.depth > 0u && ac.hidden_size > 0u) {
+            ac.family = ModelConfig::AudioFamily::WhisperMel;
+        }
+        auto top_a = [&](std::initializer_list<const char*> keys, int32_t& dst) {
+            for (const char* k : keys) {
+                if (const auto* x = root.find(k); x && x->is_number()) { dst = static_cast<int32_t>(x->as_int()); return; }
+            }
+        };
+        top_a({"boa_token_id", "audio_start_token_id"}, ac.boa_token_id);
+        top_a({"audio_token_id", "audio_token_index"}, ac.audio_token_id);
+        top_a({"eoa_token_index", "eoa_token_id", "audio_end_token_id"}, ac.eoa_token_id);
     }
     if (const auto* v = find_cfg("norm_topk_prob"); v && v->is_bool()) {
         cfg.norm_topk_prob = v->as_bool();
@@ -4137,14 +4212,11 @@ void post_process_safetensors_archive(ModelArchive& archive) {
     const auto& cfg = archive.config;
     if (cfg.arch == "museglimmer" || cfg.arch == "gemma4" || cfg.arch == "gemma3") {
         const bool keep_vision = cfg.vision.enabled();
+        const bool keep_audio  = cfg.audio.enabled();
         for (auto it = archive.tensors.begin(); it != archive.tensors.end(); ) {
-            const bool is_audio = (it->first.rfind("model.audio_", 0) == 0 ||
-                                   it->first.rfind("model.embed_audio.", 0) == 0 ||
-                                   it->first.rfind("audio_tower.", 0) == 0);
-            const bool is_vis = (it->first.rfind("model.vision_", 0) == 0 ||
-                                 it->first.rfind("model.embed_vision.", 0) == 0 ||
-                                 it->first.rfind("vision_tower.", 0) == 0);
-            if (is_audio || (is_vis && !keep_vision)) {
+            const bool is_audio = is_audio_tensor_name(it->first);
+            const bool is_vis   = is_vision_tensor_name(it->first);
+            if ((is_audio && !keep_audio) || (is_vis && !keep_vision)) {
                 it = archive.tensors.erase(it);
             } else {
                 ++it;

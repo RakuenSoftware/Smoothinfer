@@ -112,8 +112,10 @@ void print_usage() {
         << "  --lora <path>         Attach & activate a hot-swappable PEFT LoRA adapter\n"
         << "  --lora-merge          Permanently fold --lora weights into base weights (0 overhead)\n"
         << "  --cvec <spec>         Attach control vector: <path>[:<scale>[:project|add]]\n"
-        << "  --mmproj <path>       Load multimodal vision projector (GGUF/Safetensors/RAD: Qwen-VL, Pixtral, CLIP, SigLIP)\n"
+        << "  --mmproj <path>       Load multimodal vision/audio projector (GGUF/Safetensors/RAD)\n"
         << "  --image <path>        Image file (PNG/JPEG/BMP/PPM) to encode and splice into prompt (repeatable)\n"
+        << "  --audio <path>        Audio file (WAV PCM/float) to encode and splice into prompt (repeatable)\n"
+        << "  --video-frame <path>  Video frame image (repeatable to form a multi-frame video sequence)\n"
         << "  --kld                 Evaluate KL-divergence & perplexity vs reference backend\n"
         << "  --ref-devices <list>  Reference devices for --kld (default: cpu:0)\n"
         << "  --ref-kv-dtype <fmt>  Reference KV cache dtype for --kld (default: f32)\n"
@@ -358,6 +360,8 @@ int main(int argc, char** argv) {
     std::vector<std::string> cvec_specs;
     std::string mmproj_path;
     std::vector<std::string> image_paths;
+    std::vector<std::string> audio_paths;
+    std::vector<std::string> video_frame_paths;
     bool run_kld = false;
     std::string ref_devices_csv = "cpu:0";
     si::KVDType ref_kv_dtype = si::KVDType::F32;
@@ -500,6 +504,10 @@ int main(int argc, char** argv) {
             mmproj_path = argv[++i];
         } else if (arg == "--image" && i + 1 < argc) {
             image_paths.push_back(argv[++i]);
+        } else if (arg == "--audio" && i + 1 < argc) {
+            audio_paths.push_back(argv[++i]);
+        } else if (arg == "--video-frame" && i + 1 < argc) {
+            video_frame_paths.push_back(argv[++i]);
         } else if (arg == "--kld") {
             run_kld = true;
         } else if (arg == "--ref-devices" && i + 1 < argc) {
@@ -699,20 +707,37 @@ int main(int argc, char** argv) {
             };
             if (!mmproj_path.empty()) {
                 si::Device* vdev = resolve_vision_dev();
+                bool loaded_any = false;
                 auto venc_or = si::VisionEncoder::load(mmproj_path, *vdev);
-                if (!venc_or) {
-                    std::cerr << "VisionEncoder (--mmproj) load failed: " << venc_or.status().to_string() << "\n";
+                if (venc_or) {
+                    (*m_or)->set_vision_encoder(std::move(*venc_or));
+                    loaded_any = true;
+                }
+                auto aenc_or = si::AudioEncoder::load(mmproj_path, *vdev);
+                if (aenc_or) {
+                    (*m_or)->set_audio_encoder(std::move(*aenc_or));
+                    loaded_any = true;
+                }
+                if (!loaded_any) {
+                    std::cerr << "Multimodal (--mmproj) load failed: vision=(" << venc_or.status().to_string()
+                              << "), audio=(" << aenc_or.status().to_string() << ")\n";
                     return 1;
                 }
-                (*m_or)->set_vision_encoder(std::move(*venc_or));
-            } else if (!(*m_or)->has_vision() && si::VisionEncoder::archive_has_vision_tower(**ar_or)) {
-                if (si::Device* vdev = resolve_vision_dev()) {
-                    auto venc_or = si::VisionEncoder::load_embedded(**ar_or, *vdev);
-                    if (venc_or) {
-                        (*m_or)->set_vision_encoder(std::move(*venc_or));
-                    } else {
-                        std::cerr << "Warning: embedded VisionEncoder load failed on " << vdev->info().id
-                                  << ": " << venc_or.status().to_string() << "\n";
+            } else {
+                if (!(*m_or)->has_vision() && si::VisionEncoder::archive_has_vision_tower(**ar_or)) {
+                    if (si::Device* vdev = resolve_vision_dev()) {
+                        auto venc_or = si::VisionEncoder::load_embedded(**ar_or, *vdev);
+                        if (venc_or) (*m_or)->set_vision_encoder(std::move(*venc_or));
+                        else std::cerr << "Warning: embedded VisionEncoder load failed on " << vdev->info().id
+                                       << ": " << venc_or.status().to_string() << "\n";
+                    }
+                }
+                if (!(*m_or)->has_audio() && si::AudioEncoder::archive_has_audio_tower(**ar_or)) {
+                    if (si::Device* adev = resolve_vision_dev()) {
+                        auto aenc_or = si::AudioEncoder::load_embedded(**ar_or, *adev);
+                        if (aenc_or) (*m_or)->set_audio_encoder(std::move(*aenc_or));
+                        else std::cerr << "Warning: embedded AudioEncoder load failed on " << adev->info().id
+                                       << ": " << aenc_or.status().to_string() << "\n";
                     }
                 }
             }
@@ -1024,7 +1049,7 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    if (!image_paths.empty()) {
+    if (!image_paths.empty() || !audio_paths.empty() || !video_frame_paths.empty()) {
         auto resolve_cli_vdev = [&]() -> si::Device* {
             if (const char* vd = std::getenv("SI_VISION_DEVICE"); vd && *vd) {
                 if (si::Device* d = registry.find_device(vd)) return d;
@@ -1038,17 +1063,34 @@ int main(int argc, char** argv) {
         };
         if (!mmproj_path.empty()) {
             si::Device* vdev = resolve_cli_vdev();
+            bool loaded_any = false;
             auto venc_or = si::VisionEncoder::load(mmproj_path, *vdev);
-            if (!venc_or) { std::cerr << "VisionEncoder load failed: " << venc_or.status().to_string() << "\n"; return 1; }
-            model.set_vision_encoder(std::move(*venc_or));
-        } else if (!model.has_vision() && si::VisionEncoder::archive_has_vision_tower(ar)) {
-            si::Device* vdev = resolve_cli_vdev();
-            auto venc_or = si::VisionEncoder::load_embedded(ar, *vdev);
-            if (!venc_or) { std::cerr << "Embedded VisionEncoder load failed: " << venc_or.status().to_string() << "\n"; return 1; }
-            model.set_vision_encoder(std::move(*venc_or));
+            if (venc_or) { model.set_vision_encoder(std::move(*venc_or)); loaded_any = true; }
+            auto aenc_or = si::AudioEncoder::load(mmproj_path, *vdev);
+            if (aenc_or) { model.set_audio_encoder(std::move(*aenc_or)); loaded_any = true; }
+            if (!loaded_any) {
+                std::cerr << "Multimodal (--mmproj) load failed: vision=(" << venc_or.status().to_string()
+                          << "), audio=(" << aenc_or.status().to_string() << ")\n";
+                return 1;
+            }
+        } else {
+            if (!model.has_vision() && si::VisionEncoder::archive_has_vision_tower(ar)) {
+                si::Device* vdev = resolve_cli_vdev();
+                auto venc_or = si::VisionEncoder::load_embedded(ar, *vdev);
+                if (venc_or) model.set_vision_encoder(std::move(*venc_or));
+            }
+            if (!model.has_audio() && si::AudioEncoder::archive_has_audio_tower(ar)) {
+                si::Device* adev = resolve_cli_vdev();
+                auto aenc_or = si::AudioEncoder::load_embedded(ar, *adev);
+                if (aenc_or) model.set_audio_encoder(std::move(*aenc_or));
+            }
         }
-        if (!model.has_vision()) {
+        if ((!image_paths.empty() || !video_frame_paths.empty()) && !model.has_vision()) {
             std::cerr << "Model has no embedded vision tower; pass --mmproj <path>\n";
+            return 1;
+        }
+        if (!audio_paths.empty() && !model.has_audio()) {
+            std::cerr << "Model has no embedded audio tower; pass --mmproj <path>\n";
             return 1;
         }
         std::vector<si::RgbImage> imgs;
@@ -1058,11 +1100,31 @@ int main(int argc, char** argv) {
             if (!img_or) { std::cerr << "Image load failed (" << ip << "): " << img_or.status().to_string() << "\n"; return 1; }
             imgs.push_back(std::move(*img_or));
         }
-        auto mm_or = model.prepare_multimodal_prompt(prompt, imgs, ar.tokenizer.add_bos);
+        std::vector<si::AudioClip> auds;
+        auds.reserve(audio_paths.size());
+        for (const auto& ap : audio_paths) {
+            auto aud_or = si::AudioClip::load_file(ap);
+            if (!aud_or) { std::cerr << "Audio load failed (" << ap << "): " << aud_or.status().to_string() << "\n"; return 1; }
+            auds.push_back(std::move(*aud_or));
+        }
+        std::vector<std::vector<si::RgbImage>> vids;
+        if (!video_frame_paths.empty()) {
+            std::vector<si::RgbImage> vf;
+            vf.reserve(video_frame_paths.size());
+            for (const auto& fp : video_frame_paths) {
+                auto img_or = si::RgbImage::load_file(fp);
+                if (!img_or) { std::cerr << "Video frame load failed (" << fp << "): " << img_or.status().to_string() << "\n"; return 1; }
+                vf.push_back(std::move(*img_or));
+            }
+            vids.push_back(std::move(vf));
+        }
+        auto mm_or = model.prepare_multimodal_prompt(prompt, imgs, ar.tokenizer.add_bos, auds, vids);
         if (!mm_or) { std::cerr << "Multimodal preparation failed: " << mm_or.status().to_string() << "\n"; return 1; }
 
-        std::cout << "[vision] encoded " << mm_or->vision_tokens << " image tokens (" << mm_or->total_tokens
-                  << " total) on " << model.vision_encoder()->device().info().id << "\n" << std::flush;
+        std::cout << "[multimodal] encoded image=" << mm_or->vision_tokens
+                  << " audio=" << mm_or->audio_tokens
+                  << " video=" << mm_or->video_tokens
+                  << " (" << mm_or->total_tokens << " total)\n" << std::flush;
         model.reset_kv();
         model.reset_recurrent_state();
         auto logits_or = model.forward_embeddings_with_tokens(mm_or->embeddings, mm_or->tokens, 0);

@@ -33,7 +33,9 @@ struct GenerationRequest {
     std::string generation_suffix_prompt;
     std::string prompt_text;
     std::vector<int32_t> prompt_tokens;  // If empty, tokenized from prompt_text
-    std::vector<RgbImage> images;        // Optional decoded multimodal images (spliced at <image> markers)
+    std::vector<RgbImage> images;                    // Optional decoded multimodal images (<image> markers)
+    std::vector<AudioClip> audios;                   // Optional decoded multimodal audio clips (<audio> markers)
+    std::vector<std::vector<RgbImage>> videos;       // Optional multi-frame video sequences (<video> markers)
     // Optional shared prefix text or token count to checkpoint KV + recurrent state.
     std::string checkpoint_prefix_text;
     uint32_t checkpoint_prefix_tokens = 0;
@@ -110,6 +112,7 @@ struct FleetModelInfo {
     bool has_speculative_draft = false;
     bool has_recurrent_state = false;
     bool has_vision = false;
+    bool has_audio = false;
     uint32_t max_seq_len = 0;
     uint32_t max_kv_slots = 1;
     std::vector<std::string> devices;

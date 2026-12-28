@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <span>
 #include <string>
@@ -44,6 +45,8 @@ struct VisionConfig {
     uint32_t projection_dim = 2048;  // Output LLM hidden_size
     uint32_t num_position_embeddings = 0;
     uint32_t max_soft_tokens = 280;
+    uint32_t sparse_factor = 4;      // MuseGlimmer global attention stride
+    uint32_t window_size = 8;        // MuseGlimmer local window size (patches)
     bool use_gelu = true;
     bool gelu_tanh = true;
     bool use_rmsnorm = false;
@@ -66,7 +69,7 @@ struct VisionConfig {
     static VisionConfig from_model_config(const ModelConfig::VisionTowerConfig& vc, uint32_t llm_hidden);
 };
 
-// Output of VisionEncoder::encode_image() carrying post-merge grid dimensions for structured token splicing.
+// Output of VisionEncoder::encode_image() / encode_video() carrying post-merge grid dimensions.
 struct EncodedImage {
     std::vector<float> embeddings;  // [num_tokens * projection_dim] F32
     uint32_t num_tokens = 0;        // Total visual tokens emitted
@@ -76,8 +79,15 @@ struct EncodedImage {
 
 // Unified Multimodal Vision Encoder supporting:
 //   - CLIP / SigLIP / LLaVA / Gemma 3-4 mmproj ViT + MLP projector
+//   - Gemma 4 Unified encoder-free patch embedder
 //   - Pixtral / NemoChonk-Nano / Mistral-Large-5 (RMSNorm, 2D Pixtral RoPE, SwiGLU, 2x2 F.unfold patch merger)
 //   - Qwen-VL / Qwen3-VL / Qwen3.5 / Qwen4-35B (Conv3D temporal patch, bilinear grid_embed, 2D Axial RoPE, 2x2 merger)
+//   - Muse-Glimmer-1.5 (window + global attention ViT, 2D RoPE, 2x2 pixel-shuffle, 3-linear exact-GELU adapter)
+//   - Llama-4 Vision (unfold conv, trailing [CLS], 2D RoPE, 2x2 pixel-shuffle, 2-layer MLP + projector)
+//   - GLM-4.1V / GLM-4.6V / GLM-5V (Conv3D temporal, RMSNorm, 2D Axial RoPE, SwiGLU ViT, 2x2 Conv2d merger + SwiGLU proj)
+//   - DeepSeek-V4-V (native-res RMSNorm/SwiGLU/2D-RoPE ViT, zero-padded 3x3 unfold aligner, sentinel tokens)
+//   - MiniMax-M3-VL (Conv3D temporal, 3-axis NeoX RoPE, LN+GELU ViT, pre-merge MLP, 2x2 merge, post-merge MLP)
+//   - InternVL 2.5/3/3.5 (leading [CLS], LN/RMSNorm ViT, 2x2 pixel-shuffle, 2-layer MLP projector)
 class VisionEncoder {
 public:
     // Loads a standalone mmproj / vision archive (GGUF, Safetensors, or vision-only .rad container).
@@ -96,6 +106,10 @@ public:
 
     // Encodes an RGB image into [num_tokens, projection_dim] F32 embeddings + post-merge (grid_h, grid_w).
     StatusOr<EncodedImage> encode_image(const RgbImage& image);
+
+    // Encodes a sequence of RGB video frames. Uses true T=2 temporal Conv3D pairing for
+    // QwenVL / Glm4V / MiniMaxM3V when temporal_patch_size >= 2, and frame-wise concat for other families.
+    StatusOr<EncodedImage> encode_video(const std::vector<RgbImage>& frames);
 
     // Convenience wrapper returning flat embeddings + optional token count.
     StatusOr<std::vector<float>> encode(const RgbImage& image, uint32_t* out_num_tokens = nullptr);
@@ -123,16 +137,26 @@ private:
     Status run_bidirectional_attn(const std::vector<float>& q, const std::vector<float>& k,
                                   const std::vector<float>& v, std::vector<float>& out,
                                   uint32_t seq, uint32_t n_heads, uint32_t head_dim);
+    Status run_vit_block(uint32_t layer_idx, std::vector<float>& h, uint32_t seq,
+                         bool use_rmsnorm, bool gelu_tanh,
+                         const std::function<void(std::vector<float>&)>& apply_rope,
+                         const std::vector<std::vector<uint32_t>>* windows = nullptr);
 
     StatusOr<EncodedImage> encode_clip_siglip(const RgbImage& image);
     StatusOr<EncodedImage> encode_pixtral(const RgbImage& image);
-    StatusOr<EncodedImage> encode_qwen_vl(const RgbImage& image);
+    StatusOr<EncodedImage> encode_qwen_vl_frames(const std::vector<RgbImage>& frames);
     StatusOr<EncodedImage> encode_gemma4_unified(const RgbImage& image);
+    StatusOr<EncodedImage> encode_muse_glimmer(const RgbImage& image);
+    StatusOr<EncodedImage> encode_llama4(const RgbImage& image);
+    StatusOr<EncodedImage> encode_glm4v_frames(const std::vector<RgbImage>& frames);
+    StatusOr<EncodedImage> encode_deepseek4v(const RgbImage& image);
+    StatusOr<EncodedImage> encode_minimax_m3v_frames(const std::vector<RgbImage>& frames);
+    StatusOr<EncodedImage> encode_internvl(const RgbImage& image);
 
     VisionConfig cfg_{};
     Device* dev_ = nullptr;
 
-    // Patch embedding [hidden_size, patch_in_dim] (kept on device for fast Pixtral/Qwen-VL GEMM!)
+    // Patch embedding [hidden_size, patch_in_dim] (kept on device for fast GEMM)
     DevMat patch_w_dev_;
     std::vector<float> patch_b_;
     uint32_t patch_in_dim_ = 0;
@@ -148,20 +172,37 @@ private:
 
     std::vector<ViTLayer> layers_;
 
-    // Optional Pixtral patch_merger.merging_layer [hidden_size, hidden_size * merge^2]
+    // Optional spatial patch merger [out, in] (Pixtral patch_merger / Glm4V Conv2d downsample)
     DevMat patch_merger_w_;
     std::vector<float> patch_merger_b_;
     uint32_t patch_merger_in_dim_ = 0;
     uint32_t patch_merger_out_dim_ = 0;
 
-    // Multimodal projector: 1-layer (mm0) or 2-layer MLP (mm0 -> GELU -> mm2)
+    // Multimodal projector weights (1-layer, 2-layer, 3-layer MuseGlimmer/Llama4, 4-layer MiniMaxM3V, or Glm4V SwiGLU)
     DevMat mm0_w_;
     std::vector<float> mm0_b_;
     uint32_t mm0_in_dim_ = 0;
     uint32_t mm0_out_dim_ = 0;
+    DevMat mm1_w_;
+    std::vector<float> mm1_b_;
+    uint32_t mm1_out_dim_ = 0;
     DevMat mm2_w_;
     std::vector<float> mm2_b_;
+    uint32_t mm2_in_dim_ = 0;
     uint32_t mm2_out_dim_ = 0;
+    DevMat mm3_w_;
+    std::vector<float> mm3_b_;
+    uint32_t mm3_out_dim_ = 0;
+
+    // Glm4V / InternVL projector LayerNorm + Glm4V SwiGLU projector
+    std::vector<float> mm_norm_w_, mm_norm_b_;
+    DevMat mm_gate_w_, mm_up_w_, mm_down_w_;
+    std::vector<float> mm_gate_b_, mm_up_b_, mm_down_b_;
+    uint32_t mm_ffn_dim_ = 0;
+    uint32_t mm_down_out_dim_ = 0;
+
+    // DeepSeek4V sentinel token embeddings ([START], [NEWLINE], [END])
+    std::vector<float> img_start_emb_, img_newline_emb_, img_end_emb_;
 
     // Persistent device scratch buffers (reused across layers and calls)
     BufferPtr sc_a_, sc_c_, sc_q_, sc_k_, sc_v_, sc_o_;
