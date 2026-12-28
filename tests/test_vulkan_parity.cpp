@@ -773,6 +773,42 @@ int main() {
             std::cout << "  [parity OK] op_moe_fused_ffn(Q8_0,M=5,H=256,FF=256,E=4,K=2) rel_l2=" << rel << "\n";
             SI_CHECK(rel < 2.5e-2);
         }
+        // DP4A Q8_0 M=11 (SPEC_M=12 tail) & M=13 (gy=2 multi-tile) with odd N=41 & beta=0/0.35
+        for (uint32_t Md : {11u, 13u}) {
+            const uint32_t Nd = 41u, Kd = 256u;
+            auto ha = make_random(Md * Kd, 811u + Md);
+            auto hbf = make_random(Nd * Kd, 812u + Md);
+            auto hc0 = make_random(Md * Nd, 813u + Md);
+            const std::size_t rb = si::dtype_nbytes(si::DType::Q8_0, Kd);
+            std::vector<uint8_t> hbq(static_cast<std::size_t>(Nd) * rb);
+            for (uint32_t r = 0u; r < Nd; ++r) {
+                si::quantize_row_q8_0(hbf.data() + static_cast<std::size_t>(r) * Kd, hbq.data() + static_cast<std::size_t>(r) * rb, Kd);
+            }
+            auto ca = *cpu->allocate(ha.size() * 4), cb = *cpu->allocate(hbq.size()), cc = *cpu->allocate(hc0.size() * 4);
+            auto va = *vk->allocate(ha.size() * 4),  vb = *vk->allocate(hbq.size()),  vc = *vk->allocate(hc0.size() * 4);
+            SI_CHECK(cpu->copy_to_device(*ca, 0, ha.data(), ha.size() * 4).is_ok());
+            SI_CHECK(cpu->copy_to_device(*cb, 0, hbq.data(), hbq.size()).is_ok());
+            SI_CHECK(vk->copy_to_device(*va, 0, ha.data(), ha.size() * 4).is_ok());
+            SI_CHECK(vk->copy_to_device(*vb, 0, hbq.data(), hbq.size()).is_ok());
+            for (float beta : {0.0f, 0.35f}) {
+                SI_CHECK(cpu->copy_to_device(*cc, 0, hc0.data(), hc0.size() * 4).is_ok());
+                SI_CHECK(vk->copy_to_device(*vc, 0, hc0.data(), hc0.size() * 4).is_ok());
+                const si::GemmParams gp{.M = Md, .N = Nd, .K = Kd, .trans_b = true, .alpha = 0.85f, .beta = beta, .b_dtype = si::DType::Q8_0};
+                SI_CHECK(cpu->op_gemm(cs, *ca, *cb, *cc, gp).is_ok());
+                SI_CHECK(vk->op_gemm(vs, *va, *vb, *vc, gp).is_ok());
+                std::vector<float> oc(Md * Nd), ov(Md * Nd);
+                SI_CHECK(cpu->copy_from_device(oc.data(), *cc, 0, oc.size() * 4).is_ok());
+                SI_CHECK(vk->copy_from_device(ov.data(), *vc, 0, ov.size() * 4).is_ok());
+                double d2 = 0.0, r2 = 0.0;
+                for (std::size_t i = 0; i < oc.size(); ++i) {
+                    const double df = static_cast<double>(ov[i]) - static_cast<double>(oc[i]);
+                    d2 += df * df; r2 += static_cast<double>(oc[i]) * static_cast<double>(oc[i]);
+                }
+                const double rel = std::sqrt(d2) / std::max(1e-6, std::sqrt(r2));
+                std::cout << "  [parity OK] op_gemm(q8_0,M=" << Md << ",N=41,beta=" << (beta == 0.0f ? "0" : "0.35") << ") rel_l2=" << rel << "\n";
+                SI_CHECK(rel < 1.5e-2);
+            }
+        }
         // Small-N F32 GEMV routing (N=1, 5, M=8, trans_b -> gemm_dense_gemv instead of 64x64 tiled gemm.comp)
         for (uint32_t Ns : {1u, 5u}) {
             const uint32_t Ms = 8u, Ks = 256u;

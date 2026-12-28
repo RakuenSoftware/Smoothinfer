@@ -256,6 +256,22 @@ void unpack_q6_h2(uint ql4, uint qh4, uint lo_sh, uint qh_sh, f16vec2 hsc, out f
     w01 = (bits_to_f16x2(((q6 & 0x3Fu) | ((q6 & 0x3F00u) << 8u)) | 0x64006400u) - k1056) * hsc;
     w23 = (bits_to_f16x2((((q6 >> 16u) & 0x3Fu) | ((q6 >> 8u) & 0x003F0000u)) | 0x64006400u) - k1056) * hsc;
 }
+
+#define SI_MROW_DOT16_F32(AB_IDX, M_IDX) do { \
+    uvec4 _xv0 = A16[(AB_IDX) + 0u]; uvec4 _xv1 = A16[(AB_IDX) + 1u]; \
+    f16vec2 _x0 = bits_to_f16x2(_xv0.x), _x1 = bits_to_f16x2(_xv0.y); \
+    f16vec2 _x2 = bits_to_f16x2(_xv0.z), _x3 = bits_to_f16x2(_xv0.w); \
+    f16vec2 _x4 = bits_to_f16x2(_xv1.x), _x5 = bits_to_f16x2(_xv1.y); \
+    f16vec2 _x6 = bits_to_f16x2(_xv1.z), _x7 = bits_to_f16x2(_xv1.w); \
+    vec2 _s0 = vec2(_x0) * vec2(a0); \
+    _s0 = fma(vec2(_x1), vec2(a1), _s0); _s0 = fma(vec2(_x2), vec2(a2), _s0); _s0 = fma(vec2(_x3), vec2(a3), _s0); \
+    _s0 = fma(vec2(_x4), vec2(a4), _s0); _s0 = fma(vec2(_x5), vec2(a5), _s0); _s0 = fma(vec2(_x6), vec2(a6), _s0); _s0 = fma(vec2(_x7), vec2(a7), _s0); \
+    acc0[(M_IDX)] += _s0.x + _s0.y; \
+    vec2 _s1 = vec2(_x0) * vec2(c0); \
+    _s1 = fma(vec2(_x1), vec2(c1), _s1); _s1 = fma(vec2(_x2), vec2(c2), _s1); _s1 = fma(vec2(_x3), vec2(c3), _s1); \
+    _s1 = fma(vec2(_x4), vec2(c4), _s1); _s1 = fma(vec2(_x5), vec2(c5), _s1); _s1 = fma(vec2(_x6), vec2(c6), _s1); _s1 = fma(vec2(_x7), vec2(c7), _s1); \
+    acc1[(M_IDX)] += _s1.x + _s1.y; \
+} while (false)
 #endif
 
 #ifdef SI_VK_FWHT_HELPERS

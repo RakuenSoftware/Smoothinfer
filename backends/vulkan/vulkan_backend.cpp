@@ -32,6 +32,8 @@
 #include "attention_spv.hpp"
 #include "embedding_spv.hpp"
 #include "f32_to_f16_spv.hpp"
+#include "f32_to_q8_1_spv.hpp"
+#include "f32_to_q8_1_spv.hpp"
 #include "gemm_quant_wmma_m16_spv.hpp"
 #include "gemm_quant_q4_k_spv.hpp"
 #include "gemm_quant_q5_k_spv.hpp"
@@ -48,6 +50,8 @@
 #include "gemm_quant_q4_k_mrow_spv.hpp"
 #include "gemm_quant_q5_k_mrow_spv.hpp"
 #include "gemm_quant_q8_0_mrow_spv.hpp"
+#include "gemm_quant_q8_0_dp4a_spv.hpp"
+#include "gemm_quant_q8_0_dp4a_spv.hpp"
 #include "gemm_quant_q8_0_spv.hpp"
 #include "gemm_quant_qkv_q4_k_spv.hpp"
 #include "gemm_quant_qkv_q8_0_spv.hpp"
@@ -223,6 +227,8 @@ public:
             iq_lut_buf_.reset();
             argmax_buf_.reset();
             a_f16_buf_.reset();
+            a_q8_buf_.reset();
+            a_q8_d_buf_.reset();
             attn_po_buf_.reset();
             attn_ml_buf_.reset();
             moe_top_ids_.reset();
@@ -243,6 +249,7 @@ public:
             destroy_pipeline(pipe_add_rmsnorm_);
             destroy_pipeline(pipe_argmax_);
             destroy_pipeline(pipe_f32_to_f16_);
+            destroy_pipeline(pipe_f32_to_q8_1_);
             destroy_pipeline(pipe_silu_mul_);
             destroy_pipeline(pipe_silu_mul_f16_);
             destroy_pipeline(pipe_rmsnorm_);
@@ -260,6 +267,7 @@ public:
             destroy_pipeline(pipe_gemm_quant_iq3_xxs_);
             destroy_pipeline(pipe_gemm_quant_iq4_xs_);
             for (auto& mp : pipe_gemm_quant_q8_0_mrow_) destroy_pipeline(mp);
+            for (auto& dp : pipe_gemm_quant_q8_0_dp4a_) destroy_pipeline(dp);
             for (auto& mp : pipe_gemm_quant_q4_k_mrow_) destroy_pipeline(mp);
             for (auto& mp : pipe_gemm_quant_q5_k_mrow_) destroy_pipeline(mp);
             for (auto& mp : pipe_gemm_quant_q6_k_mrow_) destroy_pipeline(mp);
@@ -362,9 +370,12 @@ public:
         const bool dev_vk13 = (props.apiVersion >= VK_API_VERSION_1_3);
         const bool has_coop_ext = dev_vk13 && (avail_exts.count(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME) > 0);
 
-        // Query Vulkan 1.1 / 1.2 / 1.3 + Cooperative Matrix features and Subgroup Size Control properties.
+        // Query Vulkan 1.1 / 1.2 / 1.3 + Cooperative Matrix features, Subgroup Size Control, and DP4A properties.
+        VkPhysicalDeviceShaderIntegerDotProductProperties dot_props{};
+        dot_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_PROPERTIES;
         VkPhysicalDeviceSubgroupSizeControlProperties sg_ctrl_props{};
         sg_ctrl_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES;
+        sg_ctrl_props.pNext = &dot_props;
         VkPhysicalDeviceProperties2 sg_props2{};
         sg_props2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
         sg_props2.pNext = dev_vk13 ? &sg_ctrl_props : nullptr;
@@ -471,6 +482,13 @@ public:
         has_wmma_f16_ = enable_coop;
         has_fp16_storage_ = (vk12_q.shaderFloat16 == VK_TRUE) && (vk11_q.storageBuffer16BitAccess == VK_TRUE);
         has_fp16_mrow_ = has_fast_sg_gemv_ && has_fp16_storage_;
+        const bool disable_dp4a = []() {
+            const char* v = std::getenv("SI_VK_DISABLE_DP4A");
+            return v && v[0] == '1';
+        }();
+        has_dp4a_q8_ = !disable_dp4a && has_fast_sg_gemv_ && dev_vk13 &&
+                       (vk13_q.shaderIntegerDotProduct == VK_TRUE) &&
+                       (dot_props.integerDotProduct4x8BitPackedSignedAccelerated == VK_TRUE);
         const bool want_push_desc = (avail_exts.count(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME) > 0);
         if (want_push_desc) {
             enabled_exts.push_back(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
@@ -485,6 +503,7 @@ public:
         const bool enable_sg_ctrl = has_sg_ctrl && (has_subgroup_size_32_ || has_fast_sg_gemv_ || attn_sg > 0u);
         vk13_en.subgroupSizeControl = enable_sg_ctrl ? VK_TRUE : VK_FALSE;
         vk13_en.computeFullSubgroups = enable_sg_ctrl ? VK_TRUE : VK_FALSE;
+        vk13_en.shaderIntegerDotProduct = has_dp4a_q8_ ? VK_TRUE : VK_FALSE;
         vk13_en.pNext = enable_coop ? &coop_feat_en : nullptr;
 
         VkPhysicalDeviceVulkan12Features vk12_en{};
@@ -615,6 +634,23 @@ public:
             if (!(st = create_pipeline(spirv::gemm_quant_nvfp4_spv, spirv::gemm_quant_nvfp4_spv_words, 3, 24, pipe_gemm_quant_nvfp4_, gemv_sg_, {{1u, gemv_sg_}}))) return st;
             if (!(st = create_pipeline(spirv::gemm_quant_iq3_xxs_spv, spirv::gemm_quant_iq3_xxs_spv_words, 4, 24, pipe_gemm_quant_iq3_xxs_, gemv_sg_, {{1u, gemv_sg_}}))) return st;
             if (!(st = create_pipeline(spirv::gemm_quant_iq4_xs_spv, spirv::gemm_quant_iq4_xs_spv_words, 3, 24, pipe_gemm_quant_iq4_xs_, gemv_sg_, {{1u, gemv_sg_}}))) return st;
+            if (has_dp4a_q8_) {
+                if (!create_pipeline(spirv::f32_to_q8_1_spv, spirv::f32_to_q8_1_spv_words, 3, 4, pipe_f32_to_q8_1_)) {
+                    has_dp4a_q8_ = false;
+                } else {
+                    static constexpr uint32_t kDp4aM[6] = {4u, 5u, 6u, 7u, 8u, 12u};
+                    const uint32_t wg_y = moe_quant_wg_y();
+                    for (uint32_t di = 0u; di < 6u; ++di) {
+                        const auto sc = std::initializer_list<std::pair<uint32_t, uint32_t>>{
+                            {0u, kDp4aM[di]}, {1u, mrow_sg_}, {4u, wg_y}};
+                        if (!create_pipeline(spirv::gemm_quant_q8_0_dp4a_spv, spirv::gemm_quant_q8_0_dp4a_spv_words,
+                                             4, 24, pipe_gemm_quant_q8_0_dp4a_[di], mrow_sg_, sc)) {
+                            has_dp4a_q8_ = false;
+                            break;
+                        }
+                    }
+                }
+            }
             if (has_fp16_mrow_) {
                 for (uint32_t m_spec = 4u; m_spec <= 8u; ++m_spec) {
                     const auto sc = std::initializer_list<std::pair<uint32_t, uint32_t>>{{0u, m_spec}, {1u, mrow_sg_}};
@@ -1022,10 +1058,7 @@ public:
 
     void release_buffer(VkAllocHandle h) noexcept {
         std::lock_guard<std::mutex> lock(queue_mutex_);
-        if (h.buf == cached_a_f16_src_) {
-            cached_a_f16_src_ = VK_NULL_HANDLE;
-            cached_a_f16_elems_ = 0;
-        }
+        invalidate_a_caches_locked(h.buf);
         if (recording_) {
             // Defer destruction/recycling until the open command buffer finishes executing!
             pending_retire_bytes_ += h.alloc_size;
@@ -1044,8 +1077,7 @@ public:
         if (dst.host_ptr()) {
             {
                 std::lock_guard<std::mutex> lock(queue_mutex_);
-                cached_a_f16_src_ = VK_NULL_HANDLE;
-                cached_a_f16_elems_ = 0;
+                invalidate_a_caches_locked();
                 if (recording_) {
                     Status st = flush_batch_locked();
                     if (!st) return st;
@@ -1357,6 +1389,57 @@ public:
             (p.b_dtype == DType::Q6_K && (p.K & 255u) == 0u) ||
             (p.b_dtype == DType::NVFP4 && (p.K & 63u) == 0u);
         // Non-WMMA FP16 Wave32 GPUs (e.g. Intel UHD 770 Xe-LP) use tiled SPEC_M=8 mrow for ALL M >= 4 prefill!
+        // Hardware DP4A Q8_0 prefill GEMM (M >= 4): zero weight unpack, 2x smaller int8 activation cache,
+        // SPEC_M up to 12 (1 weight pass for M=9..12!), and full top-down scheduling on Intel Xe / RDNA / Vega-20.
+        const bool dp4a_q8_ok = has_dp4a_q8_ && p.b_dtype == DType::Q8_0 && p.trans_b &&
+                                p.ldc == 0u && p.c_col_offset == 0u &&
+                                p.M >= 4u && (p.K & 63u) == 0u && p.K >= 256u &&
+                                (p.M <= 12u || !has_wmma_f16_);
+        if (dp4a_q8_ok) {
+            const std::size_t elems   = static_cast<std::size_t>(p.M) * p.K;
+            const std::size_t slabs   = elems >> 5u;
+            const std::size_t q_bytes = elems;
+            const std::size_t d_bytes = slabs * sizeof(float);
+            if (!a_q8_buf_ || a_q8_buf_->size_bytes() < q_bytes ||
+                !a_q8_d_buf_ || a_q8_d_buf_->size_bytes() < d_bytes) {
+                if (Status st = ensure_buf(a_q8_buf_, q_bytes); !st) return st;
+                if (Status st = ensure_buf(a_q8_d_buf_, d_bytes); !st) return st;
+                std::lock_guard<std::mutex> lock(queue_mutex_);
+                cached_a_q8_src_ = VK_NULL_HANDLE;
+                cached_a_q8_elems_ = 0;
+            }
+            const auto* av = dynamic_cast<const VulkanBuffer*>(&a);
+            const VkBuffer vk_a = av ? av->vk_buffer() : VK_NULL_HANDLE;
+            bool need_q = true;
+            {
+                std::lock_guard<std::mutex> lock(queue_mutex_);
+                if (vk_a != VK_NULL_HANDLE && cached_a_q8_src_ == vk_a && cached_a_q8_elems_ == elems) {
+                    need_q = false;
+                }
+            }
+            if (need_q) {
+                struct QPush { uint32_t num_slabs; } qpc{static_cast<uint32_t>(slabs)};
+                const uint32_t qgx = (qpc.num_slabs + 63u) / 64u;
+                Status qst = dispatch_compute(pipe_f32_to_q8_1_, {&a, a_q8_buf_.get(), a_q8_d_buf_.get()},
+                                              &qpc, sizeof(qpc), qgx, 1, 1, (1u << 1) | (1u << 2));
+                if (!qst) return qst;
+                std::lock_guard<std::mutex> lock(queue_mutex_);
+                cached_a_q8_src_ = vk_a;
+                cached_a_q8_elems_ = elems;
+            }
+            struct Push {
+                uint32_t M, N, K, b_dtype;
+                float alpha, beta;
+            } pc{p.M, p.N, p.K, dt_code, p.alpha, p.beta};
+            const uint32_t rows_wg = moe_quant_wg_y() * 2u;
+            const uint32_t gx = (p.N + rows_wg - 1u) / rows_wg;
+            const uint32_t di = (p.M <= 8u) ? (p.M - 4u) : 5u;
+            const uint32_t gy = (p.M <= 12u) ? 1u : ((p.M + 11u) / 12u);
+            return dispatch_compute(pipe_gemm_quant_q8_0_dp4a_[di],
+                                    {a_q8_buf_.get(), a_q8_d_buf_.get(), &b, &c},
+                                    &pc, sizeof(pc), gx, gy, 1, 1u << 3, work);
+        }
+
         const bool mrow_ok = has_fp16_mrow_ && p.trans_b && p.ldc == 0u &&
                              p.c_col_offset == 0u && p.M >= 4u && p.K >= 256u && mrow_dt_ok &&
                              (p.M <= 8u || !has_wmma_f16_);
@@ -2183,8 +2266,7 @@ private:
         batch_work_units_ = 0;
         dirty_write_bufs_.clear();
         pending_read_bufs_.clear();
-        cached_a_f16_src_ = VK_NULL_HANDLE;
-        cached_a_f16_elems_ = 0;
+        invalidate_a_caches_locked();
         if (r != VK_SUCCESS) {
             if (!has_push_desc_) vkResetDescriptorPool(device_, desc_pool_, 0);
             for (const auto& h : pending_retire_) recycle_or_destroy_locked(h);
@@ -2236,10 +2318,7 @@ private:
             pending_read_bufs_.clear();
         }
 
-        if (dst.vk_buffer() == cached_a_f16_src_) {
-            cached_a_f16_src_ = VK_NULL_HANDLE;
-            cached_a_f16_elems_ = 0;
-        }
+        invalidate_a_caches_locked(dst.vk_buffer());
         VkBufferCopy region{};
         region.srcOffset = src_off;
         region.dstOffset = dst_off;
@@ -2368,10 +2447,7 @@ private:
         for (std::size_t i = 0; i < buffers.size(); ++i) {
             const VkBuffer vk_b = buf_infos[i].buffer;
             if (((write_mask >> i) & 1u) != 0u) {
-                if (vk_b == cached_a_f16_src_) {
-                    cached_a_f16_src_ = VK_NULL_HANDLE;
-                    cached_a_f16_elems_ = 0;
-                }
+                invalidate_a_caches_locked(vk_b);
                 if (!contains_buf(dirty_write_bufs_, vk_b)) dirty_write_bufs_.push_back(vk_b);
             } else {
                 if (!contains_buf(pending_read_bufs_, vk_b)) pending_read_bufs_.push_back(vk_b);
@@ -2428,6 +2504,7 @@ private:
     bool has_attn_prefill_ = true;
     bool has_fp16_storage_ = false;
     bool has_fp16_mrow_ = false;
+    bool has_dp4a_q8_ = false;
     bool has_wmma_f16_ = false;
     uint32_t gemv_sg_ = 32u;
     uint32_t mrow_sg_ = 32u;
@@ -2447,13 +2524,29 @@ private:
     BufferPtr a_f16_buf_;
     BufferPtr attn_po_buf_;
     BufferPtr attn_ml_buf_;
+    void invalidate_a_caches_locked(VkBuffer buf = VK_NULL_HANDLE) noexcept {
+        if (buf == VK_NULL_HANDLE || buf == cached_a_f16_src_) {
+            cached_a_f16_src_ = VK_NULL_HANDLE;
+            cached_a_f16_elems_ = 0;
+        }
+        if (buf == VK_NULL_HANDLE || buf == cached_a_q8_src_) {
+            cached_a_q8_src_ = VK_NULL_HANDLE;
+            cached_a_q8_elems_ = 0;
+        }
+    }
+
+    BufferPtr a_q8_buf_;
+    BufferPtr a_q8_d_buf_;
     VkBuffer cached_a_f16_src_ = VK_NULL_HANDLE;
     std::size_t cached_a_f16_elems_ = 0;
+    VkBuffer cached_a_q8_src_ = VK_NULL_HANDLE;
+    std::size_t cached_a_q8_elems_ = 0;
 
     PipelineBundle pipe_add_{};
     PipelineBundle pipe_add_rmsnorm_{};
     PipelineBundle pipe_argmax_{};
     PipelineBundle pipe_f32_to_f16_{};
+    PipelineBundle pipe_f32_to_q8_1_{};
     PipelineBundle pipe_silu_mul_{};
     PipelineBundle pipe_silu_mul_f16_{};
     PipelineBundle pipe_rmsnorm_{};
@@ -2471,6 +2564,7 @@ private:
     PipelineBundle pipe_gemm_quant_iq3_xxs_{};
     PipelineBundle pipe_gemm_quant_iq4_xs_{};
     PipelineBundle pipe_gemm_quant_q8_0_mrow_[5]{};
+    PipelineBundle pipe_gemm_quant_q8_0_dp4a_[6]{};
     PipelineBundle pipe_gemm_quant_q4_k_mrow_[5]{};
     PipelineBundle pipe_gemm_quant_q5_k_mrow_[5]{};
     PipelineBundle pipe_gemm_quant_q6_k_mrow_[5]{};

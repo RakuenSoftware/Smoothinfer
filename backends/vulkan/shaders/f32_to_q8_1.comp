@@ -1,0 +1,40 @@
+#version 450
+
+// Planar Q8_1 activation quantizer (32 floats -> 8 packed int8x4 words + 1 FP32 scale).
+// 1 thread per 32-element slab, zero barriers, subgroup-size-agnostic.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer BufA  { vec4  A4[]; };
+layout(set = 0, binding = 1) writeonly buffer BufAq { uvec4 Aq4[]; };
+layout(set = 0, binding = 2) writeonly buffer BufAd { float Ad[]; };
+
+layout(push_constant) uniform Push {
+    uint num_slabs;
+} pc;
+
+void main() {
+    uint slab = gl_GlobalInvocationID.x;
+    if (slab >= pc.num_slabs) return;
+
+    uint base = slab << 3u;
+    vec4 v0 = A4[base + 0u]; vec4 v1 = A4[base + 1u];
+    vec4 v2 = A4[base + 2u]; vec4 v3 = A4[base + 3u];
+    vec4 v4 = A4[base + 4u]; vec4 v5 = A4[base + 5u];
+    vec4 v6 = A4[base + 6u]; vec4 v7 = A4[base + 7u];
+
+    vec4 m0 = max(max(abs(v0), abs(v1)), max(abs(v2), abs(v3)));
+    vec4 m1 = max(max(abs(v4), abs(v5)), max(abs(v6), abs(v7)));
+    vec4 mv = max(m0, m1);
+    float amax = max(max(mv.x, mv.y), max(mv.z, mv.w));
+    float d = amax * (1.0 / 127.0);
+    float inv_amax = (amax > 0.0) ? (1.0 / amax) : 0.0;
+
+    Ad[slab] = d;
+    uint qbase = slab << 1u;
+    Aq4[qbase + 0u] = uvec4(
+        packSnorm4x8(v0 * inv_amax), packSnorm4x8(v1 * inv_amax),
+        packSnorm4x8(v2 * inv_amax), packSnorm4x8(v3 * inv_amax));
+    Aq4[qbase + 1u] = uvec4(
+        packSnorm4x8(v4 * inv_amax), packSnorm4x8(v5 * inv_amax),
+        packSnorm4x8(v6 * inv_amax), packSnorm4x8(v7 * inv_amax));
+}

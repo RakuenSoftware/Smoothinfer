@@ -83,21 +83,7 @@ void main() {
             uint a_base = a_off + (half_i << 1u);
             for (uint m = 0u; m < SPEC_M; ++m) {
                 uint ab = min(m_base + m, pc.M - 1u) * k8 + a_base;
-                uvec4 xv0 = A16[ab + 0u];
-                uvec4 xv1 = A16[ab + 1u];
-                f16vec2 x0 = bits_to_f16x2(xv0.x), x1 = bits_to_f16x2(xv0.y);
-                f16vec2 x2 = bits_to_f16x2(xv0.z), x3 = bits_to_f16x2(xv0.w);
-                f16vec2 x4 = bits_to_f16x2(xv1.x), x5 = bits_to_f16x2(xv1.y);
-                f16vec2 x6 = bits_to_f16x2(xv1.z), x7 = bits_to_f16x2(xv1.w);
-
-                vec2 s0 = vec2(x0) * vec2(a0);
-                s0 = fma(vec2(x1), vec2(a1), s0); s0 = fma(vec2(x2), vec2(a2), s0); s0 = fma(vec2(x3), vec2(a3), s0);
-                s0 = fma(vec2(x4), vec2(a4), s0); s0 = fma(vec2(x5), vec2(a5), s0); s0 = fma(vec2(x6), vec2(a6), s0); s0 = fma(vec2(x7), vec2(a7), s0);
-                acc0[m] += s0.x + s0.y;
-                vec2 s1 = vec2(x0) * vec2(c0);
-                s1 = fma(vec2(x1), vec2(c1), s1); s1 = fma(vec2(x2), vec2(c2), s1); s1 = fma(vec2(x3), vec2(c3), s1);
-                s1 = fma(vec2(x4), vec2(c4), s1); s1 = fma(vec2(x5), vec2(c5), s1); s1 = fma(vec2(x6), vec2(c6), s1); s1 = fma(vec2(x7), vec2(c7), s1);
-                acc1[m] += s1.x + s1.y;
+                SI_MROW_DOT16_F32(ab, m);
             }
         }
     }
