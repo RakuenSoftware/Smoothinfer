@@ -2,12 +2,12 @@
 #extension GL_GOOGLE_include_directive : enable
 #extension GL_KHR_shader_subgroup_arithmetic : require
 
-// Specialized Wave32 Q8_0 decode GEMV (M==1, K % 64 == 0):
-// - 2 Q8_0 blocks = 68 bytes = 17 EXACTLY 4-byte-aligned uint32 words (zero misalignment branches!).
-// - 128-bit vec4 A4[] activation loads (4x fewer load instructions for A).
-// - 2 output columns per Wave32 (8 cols/WG) reusing activation A in registers.
-// - Zero shared memory, zero workgroup barriers (uses hardware subgroupAdd).
+// Specialized Subgroup Q8_0 decode GEMV (M <= 8, K % 64 == 0, SIMD8/16/32/64):
+// - Pair path (SPEC_SHORT_K == 0): 2 Q8_0 blocks = 68 bytes = 17 uint32 words (zero misalignment).
+// - Short-K path (SPEC_SHORT_K == 1, K < 64 * SG, e.g. HC K=256): branchless 1-block/lane doubling active subgroup lanes.
+// - 2 output columns per subgroup (8 cols/WG), branchless inner loop, zero shared memory, hardware subgroupAdd.
 layout(local_size_x = 32, local_size_x_id = 1, local_size_y = 4, local_size_z = 1) in;
+layout(constant_id = 2) const uint SPEC_SHORT_K = 0u;
 
 layout(set = 0, binding = 0) readonly buffer BufA { vec4 A4[]; };
 layout(set = 0, binding = 1) readonly buffer BufB { uint B[]; };
@@ -43,50 +43,86 @@ void main() {
     float acc0 = 0.0;
     float acc1 = 0.0;
 
-    for (uint p = lane; p < nb_pairs; p += gl_WorkGroupSize.x) {
-        uint ab4 = a4_row + (p << 4u); // p * 16 vec4s = p * 64 floats
-        uint wp0 = base0 + p * 17u;
-        uint wp1 = base1 + p * 17u;
-
-        // Block 0 (elements 0..31): w[0] has d0 (lo16) + q[0..1] (hi16),
-        // w[1..7] have q[2..29], w[8] has q[30..31] (lo16) + d1 (hi16).
-        uint x0 = B[wp0 + 0u];
-        uint y0 = B[wp1 + 0u];
-        float d0_a = unpackHalf2x16(x0).x;
-        float d1_a = unpackHalf2x16(y0).x;
-
-        vec4 v0 = A4[ab4 + 0u];
-        float s0 = fma(v0.x, float(bitfieldExtract(int(x0), 16, 8)), v0.y * float(bitfieldExtract(int(x0), 24, 8)));
-        float s1 = fma(v0.x, float(bitfieldExtract(int(y0), 16, 8)), v0.y * float(bitfieldExtract(int(y0), 24, 8)));
-
-        vec4 prev = v0;
-        for (uint g = 1u; g <= 7u; ++g) {
-            vec4 cur = A4[ab4 + g];
-            s0 += dot_u32_i8(B[wp0 + g], prev.z, prev.w, cur.x, cur.y);
-            s1 += dot_u32_i8(B[wp1 + g], prev.z, prev.w, cur.x, cur.y);
-            prev = cur;
+    if (SPEC_SHORT_K != 0u) {
+        // Branchless 1-block (32 elems) per lane: fills 100% of SIMD8 at K=256 and doubles SIMD16/32/64 occupancy.
+        uint nb_blocks = pc.K >> 5u;
+        for (uint blk = lane; blk < nb_blocks; blk += gl_WorkGroupSize.x) {
+            uint p      = blk >> 1u;
+            bool is_odd = (blk & 1u) != 0u;
+            uint ab4    = a4_row + (blk << 3u);
+            uint wp0    = base0 + p * 17u;
+            uint wp1    = base1 + p * 17u;
+            uint dw0    = B[wp0 + (is_odd ? 8u : 0u)];
+            uint dw1    = B[wp1 + (is_odd ? 8u : 0u)];
+            float d0    = is_odd ? unpackHalf2x16(dw0).y : unpackHalf2x16(dw0).x;
+            float d1    = is_odd ? unpackHalf2x16(dw1).y : unpackHalf2x16(dw1).x;
+            uint q0_b   = wp0 + (is_odd ? 9u : 0u);
+            uint q1_b   = wp1 + (is_odd ? 9u : 0u);
+            uint cur0   = B[q0_b];
+            uint cur1   = B[q1_b];
+            float s0    = 0.0;
+            float s1    = 0.0;
+            for (uint g = 0u; g < 8u; ++g) {
+                vec4 v    = A4[ab4 + g];
+                uint step = (g == 7u && is_odd) ? 7u : (g + 1u);
+                uint nxt0 = B[q0_b + step];
+                uint nxt1 = B[q1_b + step];
+                uint w0   = is_odd ? cur0 : ((cur0 >> 16u) | (nxt0 << 16u));
+                uint w1   = is_odd ? cur1 : ((cur1 >> 16u) | (nxt1 << 16u));
+                s0       += dot_u32_i8_v4(w0, v);
+                s1       += dot_u32_i8_v4(w1, v);
+                cur0      = nxt0;
+                cur1      = nxt1;
+            }
+            acc0 = fma(s0, d0, acc0);
+            acc1 = fma(s1, d1, acc1);
         }
+    } else {
+        for (uint p = lane; p < nb_pairs; p += gl_WorkGroupSize.x) {
+            uint ab4 = a4_row + (p << 4u); // p * 16 vec4s = p * 64 floats
+            uint wp0 = base0 + p * 17u;
+            uint wp1 = base1 + p * 17u;
 
-        uint x8 = B[wp0 + 8u];
-        uint y8 = B[wp1 + 8u];
-        s0 = fma(prev.z, float(bitfieldExtract(int(x8), 0, 8)), fma(prev.w, float(bitfieldExtract(int(x8), 8, 8)), s0));
-        s1 = fma(prev.z, float(bitfieldExtract(int(y8), 0, 8)), fma(prev.w, float(bitfieldExtract(int(y8), 8, 8)), s1));
+            // Block 0 (elements 0..31): w[0] has d0 (lo16) + q[0..1] (hi16),
+            // w[1..7] have q[2..29], w[8] has q[30..31] (lo16) + d1 (hi16).
+            uint x0    = B[wp0 + 0u];
+            uint y0    = B[wp1 + 0u];
+            float d0_a = unpackHalf2x16(x0).x;
+            float d1_a = unpackHalf2x16(y0).x;
 
-        acc0 = fma(s0, d0_a, acc0);
-        acc1 = fma(s1, d1_a, acc1);
+            vec4 v0  = A4[ab4 + 0u];
+            float s0 = fma(v0.x, float(bitfieldExtract(int(x0), 16, 8)), v0.y * float(bitfieldExtract(int(x0), 24, 8)));
+            float s1 = fma(v0.x, float(bitfieldExtract(int(y0), 16, 8)), v0.y * float(bitfieldExtract(int(y0), 24, 8)));
 
-        // Block 1 (elements 32..63): d1 in hi16 of w[8], q[0..31] in w[9..16] (fully aligned!).
-        float d0_b = unpackHalf2x16(x8).y;
-        float d1_b = unpackHalf2x16(y8).y;
-        float t0 = 0.0;
-        float t1 = 0.0;
-        for (uint g = 0u; g < 8u; ++g) {
-            vec4 v = A4[ab4 + 8u + g];
-            t0 += dot_u32_i8_v4(B[wp0 + 9u + g], v);
-            t1 += dot_u32_i8_v4(B[wp1 + 9u + g], v);
+            vec4 prev = v0;
+            for (uint g = 1u; g <= 7u; ++g) {
+                vec4 cur = A4[ab4 + g];
+                s0 += dot_u32_i8(B[wp0 + g], prev.z, prev.w, cur.x, cur.y);
+                s1 += dot_u32_i8(B[wp1 + g], prev.z, prev.w, cur.x, cur.y);
+                prev = cur;
+            }
+
+            uint x8 = B[wp0 + 8u];
+            uint y8 = B[wp1 + 8u];
+            s0 = fma(prev.z, float(bitfieldExtract(int(x8), 0, 8)), fma(prev.w, float(bitfieldExtract(int(x8), 8, 8)), s0));
+            s1 = fma(prev.z, float(bitfieldExtract(int(y8), 0, 8)), fma(prev.w, float(bitfieldExtract(int(y8), 8, 8)), s1));
+
+            acc0 = fma(s0, d0_a, acc0);
+            acc1 = fma(s1, d1_a, acc1);
+
+            // Block 1 (elements 32..63): d1 in hi16 of w[8], q[0..31] in w[9..16] (fully aligned!).
+            float d0_b = unpackHalf2x16(x8).y;
+            float d1_b = unpackHalf2x16(y8).y;
+            float t0   = 0.0;
+            float t1   = 0.0;
+            for (uint g = 0u; g < 8u; ++g) {
+                vec4 v = A4[ab4 + 8u + g];
+                t0 += dot_u32_i8_v4(B[wp0 + 9u + g], v);
+                t1 += dot_u32_i8_v4(B[wp1 + 9u + g], v);
+            }
+            acc0 = fma(t0, d0_b, acc0);
+            acc1 = fma(t1, d1_b, acc1);
         }
-        acc0 = fma(t0, d0_b, acc0);
-        acc1 = fma(t1, d1_b, acc1);
     }
 
     float sum0 = subgroupAdd(acc0);
@@ -94,12 +130,12 @@ void main() {
 
     if (lane == 0u) {
         uint idx0 = row * pc.N + col0;
-        float r0 = pc.alpha * sum0;
-        C[idx0] = (pc.beta == 0.0) ? r0 : fma(pc.beta, C[idx0], r0);
+        float r0  = pc.alpha * sum0;
+        C[idx0]   = (pc.beta == 0.0) ? r0 : fma(pc.beta, C[idx0], r0);
         if (has1) {
             uint idx1 = idx0 + 1u;
-            float r1 = pc.alpha * sum1;
-            C[idx1] = (pc.beta == 0.0) ? r1 : fma(pc.beta, C[idx1], r1);
+            float r1  = pc.alpha * sum1;
+            C[idx1]   = (pc.beta == 0.0) ? r1 : fma(pc.beta, C[idx1], r1);
         }
     }
 }

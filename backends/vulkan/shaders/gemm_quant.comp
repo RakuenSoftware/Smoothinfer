@@ -30,11 +30,6 @@ shared vec4 s_sum[4][32];
 
 #include "quant_common.glsl"
 
-const float kIq4NlLut[16] = float[16](
-    -127.0, -104.0, -83.0, -65.0, -49.0, -35.0, -22.0, -10.0,
-       1.0,   13.0,  25.0,  38.0,  53.0,  69.0,  89.0, 113.0
-);
-
 uint read_u8(uint byte_off) {
     uint w = B[byte_off >> 2u];
     return (w >> ((byte_off & 3u) * 8u)) & 0xFFu;
@@ -597,8 +592,8 @@ void main() {
                 vec4 sq = vec4(0.0);
                 for (uint j = 0u; j < 16u; ++j) {
                     uint pk = read_u8(boff + 2u + j);
-                    float q0 = kIq4NlLut[pk & 0x0Fu];
-                    float q1 = kIq4NlLut[pk >> 4u];
+                    float q0 = kIq4Nl[pk & 0x0Fu];
+                    float q1 = kIq4Nl[pk >> 4u];
                     uint k0 = kb + j, k1 = kb + j + 16u;
                     if (m_cnt == 1u) {
                         sq.x = fma(A[a0 + k0], q0, fma(A[a0 + k1], q1, sq.x));
@@ -629,8 +624,8 @@ void main() {
                 vec4 sq = vec4(0.0);
                 for (uint j = 0u; j < 16u; ++j) {
                     uint pk = read_u8(qs_base + j);
-                    float q0 = kIq4NlLut[pk & 0x0Fu];
-                    float q1 = kIq4NlLut[pk >> 4u];
+                    float q0 = kIq4Nl[pk & 0x0Fu];
+                    float q1 = kIq4Nl[pk >> 4u];
                     uint k0 = kb + j, k1 = kb + j + 16u;
                     if (m_cnt == 1u) {
                         sq.x = fma(A[a0 + k0], q0, fma(A[a0 + k1], q1, sq.x));

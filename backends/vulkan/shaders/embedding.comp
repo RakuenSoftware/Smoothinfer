@@ -20,11 +20,6 @@ layout(push_constant) uniform Push {
 
 #include "quant_common.glsl"
 
-const float kIq4NlLut[16] = float[16](
-    -127.0, -104.0, -83.0, -65.0, -49.0, -35.0, -22.0, -10.0,
-       1.0,   13.0,  25.0,  38.0,  53.0,  69.0,  89.0, 113.0
-);
-
 uint read_u8(uint byte_off) {
     uint w = Table[byte_off >> 2u];
     return (w >> ((byte_off & 3u) * 8u)) & 0xFFu;
@@ -226,7 +221,7 @@ void main() {
         float bd = unpackHalf2x16(read_u16(boff)).x;
         uint pk = read_u8(boff + 2u + (j & 15u));
         uint nib = (j < 16u) ? (pk & 0x0Fu) : (pk >> 4u);
-        val = bd * kIq4NlLut[nib];
+        val = bd * kIq4Nl[nib];
     } else if (pc.weight_dtype == 16u) {
         // Native IQ4_XS (136B / 256)
         uint nb = pc.hidden_dim / 256u;
@@ -239,7 +234,7 @@ void main() {
         int ls = int(((sl >> (4u * (u & 1u))) & 0x0Fu) | (((sh >> (2u * u)) & 3u) << 4u)) - 32;
         uint pk = read_u8(boff + 8u + 16u * u + (j & 15u));
         uint nib = (j < 16u) ? (pk & 0x0Fu) : (pk >> 4u);
-        val = bd * float(ls) * kIq4NlLut[nib];
+        val = bd * float(ls) * kIq4Nl[nib];
     } else if (pc.weight_dtype == 17u) {
         // Native NVFP4 (40B / 64 elems)
         uint nb = pc.hidden_dim >> 6u;

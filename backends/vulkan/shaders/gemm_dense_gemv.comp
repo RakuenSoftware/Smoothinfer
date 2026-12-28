@@ -73,11 +73,11 @@ void main() {
     for (uint k4 = lane; k4 < k4_cnt; k4 += gl_WorkGroupSize.x) {
         vec4 av = A4[a4_row + k4];
         acc0 += dot(av, load_b4(base0, k4));
-        if (has1) acc1 += dot(av, load_b4(base1, k4));
+        acc1 += dot(av, load_b4(base1, k4));
     }
 
     float sum0 = subgroupAdd(acc0);
-    float sum1 = has1 ? subgroupAdd(acc1) : 0.0;
+    float sum1 = subgroupAdd(acc1);
 
     if (lane == 0u) {
         uint idx0 = row * pc.N + col0;
