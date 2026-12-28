@@ -94,6 +94,7 @@ add_library(smoothinfer_core STATIC
   src/runtime/disagg.cpp
   src/runtime/speculative.cpp
   src/arch/transformer.cpp
+  src/arch/transformer_layers.cpp
   src/arch/transformer_tp2.cpp
   src/arch/transformer_inkling2.cpp
   src/arch/transformer_hy4_flash.cpp

@@ -16,6 +16,7 @@
 
 #include "comm/comm_group.h"
 #include "core/thread_pool.h"
+#include "core/timer.h"
 #include "model/model_config.h"
 #include "model/tokenizer.h"
 #include "plan/planner.h"
@@ -626,6 +627,41 @@ private:
                                const Buffer& y, uint32_t seq_q);
     Status run_relu_clamp_sqr(Device& dev, const Buffer& x, Buffer& y, uint32_t count);
     struct DeviceScratch;
+    struct TrunkProfile {
+        bool enabled = false;
+        Timer total;
+        Timer stage;
+        double ple_ms = 0.0, hc_ms = 0.0, gdn_proj_ms = 0.0, gdn_step_ms = 0.0;
+        double gdn_out_ms = 0.0, attn_proj_ms = 0.0, attn_sdpa_ms = 0.0;
+        double moe_rtr_ms = 0.0, moe_ffn_ms = 0.0, shexp_ms = 0.0, dense_ms = 0.0;
+
+        void mark(Device& d, double& acc) {
+            if (!enabled) return;
+            (void)d.synchronize();
+            acc += stage.elapsed_ms();
+            stage.reset();
+        }
+    };
+
+    // Per-layer execution helpers (implemented in transformer_layers.cpp).
+    Status run_layer_hetero_tp(uint32_t l, LayerWeights& lw, Device*& cur_dev,
+                               BufferPtr& h_buf, BufferPtr& precomputed_attn_norm,
+                               uint32_t seq_q, uint32_t pos_offset, std::size_t h_bytes);
+    Status run_layer_qwen4_ple(LayerWeights& lw, Device& adev, DeviceScratch& asc,
+                               Buffer& h_buf, std::span<const int32_t> tokens,
+                               uint32_t seq_q, std::size_t h_bytes, std::size_t stream_bytes);
+    Status run_layer_gdn(uint32_t l, LayerWeights& lw, Device& adev, DeviceScratch& asc,
+                         Buffer& norm_buf, Buffer& proj_out, uint32_t seq_q, TrunkProfile& prof);
+    Status run_layer_mla(uint32_t l, uint32_t app, uint32_t kv_slot, LayerWeights& lw,
+                         Device& adev, DeviceScratch& asc, Buffer& norm_buf, Buffer& proj_out,
+                         uint32_t seq_q, uint32_t pos_offset,
+                         const std::vector<uint32_t>& phys_first_app,
+                         std::vector<std::vector<std::vector<uint32_t>>>& dsa_app_sel);
+    Status run_layer_standard_attn(uint32_t l, uint32_t kv_slot, LayerWeights& lw,
+                                   Device& adev, DeviceScratch& asc, Buffer& norm_buf,
+                                   Buffer& proj_out, uint32_t seq_q, uint32_t pos_offset,
+                                   const std::vector<std::pair<uint32_t, uint32_t>>& mm_bidir_spans,
+                                   TrunkProfile& prof);
     Status run_hybrid_moe(Device& fdev, Stream& fs, DeviceScratch& fsc,
                           const LayerWeights& lw, uint32_t layer_idx,
                           const Buffer& exp_in_buf, Buffer& exp_out_buf,
