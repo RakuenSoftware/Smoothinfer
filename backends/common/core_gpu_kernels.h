@@ -99,7 +99,8 @@ __global__ void k_bias_add(const float* bias, float* y, uint32_t total, uint32_t
 __global__ void k_rmsnorm(const float* __restrict__ x, const float* __restrict__ w, float* __restrict__ y,
                           uint32_t rows, uint32_t cols, float eps, uint32_t add_one,
                           uint32_t slice_off = 0u, uint32_t slice_cols = 0u,
-                          uint2* __restrict__ y_f16 = nullptr) {
+                          uint2* __restrict__ y_f16 = nullptr,
+                          RadGgmlQ8_1* __restrict__ y_q8 = nullptr) {
     const uint32_t row = blockIdx.x;
     if (row >= rows) return;
     __shared__ float s_warp[16];
@@ -171,6 +172,9 @@ __global__ void k_rmsnorm(const float* __restrict__ x, const float* __restrict__
                 y_f16[static_cast<std::size_t>(row) * c4 + c] = make_uint2(p0.u, p1.u);
 #endif
             }
+            if (y_q8) {
+                q8_1_emit_8lane_f4(wy, &y_q8[static_cast<std::size_t>(row) * (cols >> 5u) + (c >> 3u)], c & 7u);
+            }
         }
     } else {
         for (uint32_t c = tid; c < cols; c += blockDim.x) {
@@ -183,7 +187,8 @@ __global__ void k_rmsnorm(const float* __restrict__ x, const float* __restrict__
 __global__ void k_add_rmsnorm(const float* __restrict__ a, const float* __restrict__ b,
                               const float* __restrict__ w, float* __restrict__ h_out,
                               float* __restrict__ y_norm, uint32_t rows, uint32_t cols,
-                              float eps, uint32_t add_one, uint2* __restrict__ y_f16 = nullptr) {
+                              float eps, uint32_t add_one, uint2* __restrict__ y_f16 = nullptr,
+                              RadGgmlQ8_1* __restrict__ y_q8 = nullptr) {
     const uint32_t row = blockIdx.x;
     if (row >= rows) return;
     __shared__ float s_warp[16];
@@ -223,6 +228,9 @@ __global__ void k_add_rmsnorm(const float* __restrict__ a, const float* __restri
                 y_f16[static_cast<std::size_t>(row) * c4 + c] = make_uint2(p0.u, p1.u);
 #endif
             }
+            if (y_q8) {
+                q8_1_emit_8lane_f4(yv, &y_q8[static_cast<std::size_t>(row) * (cols >> 5u) + (c >> 3u)], c & 7u);
+            }
         }
         return;
     }
@@ -250,7 +258,8 @@ __global__ void k_postnorm_add_rmsnorm(const float* __restrict__ a, const float*
                                        uint32_t rows, uint32_t cols,
                                        float post_eps, uint32_t post_add_one,
                                        float next_eps, uint32_t next_add_one,
-                                       uint2* __restrict__ y_f16 = nullptr) {
+                                       uint2* __restrict__ y_f16 = nullptr,
+                                       RadGgmlQ8_1* __restrict__ y_q8 = nullptr) {
     const uint32_t row = blockIdx.x;
     if (row >= rows) return;
     __shared__ float s_warp[16];
@@ -319,6 +328,7 @@ __global__ void k_postnorm_add_rmsnorm(const float* __restrict__ a, const float*
                                                   hv.z * inv_next * n2, hv.w * inv_next * n3);
                     y4[i] = yv;
                     if (y_f16) core_store_f16_x4(y_f16, static_cast<std::size_t>(row) * c4 + i, yv);
+                    if (y_q8) q8_1_emit_8lane_f4(yv, &y_q8[static_cast<std::size_t>(row) * (cols >> 5u) + (i >> 3u)], i & 7u);
                 }
             }
             return;
@@ -360,6 +370,7 @@ __global__ void k_postnorm_add_rmsnorm(const float* __restrict__ a, const float*
                                           hv.z * inv_next * n2, hv.w * inv_next * n3);
             y4[i] = yv;
             if (y_f16) core_store_f16_x4(y_f16, static_cast<std::size_t>(row) * c4 + i, yv);
+            if (y_q8) q8_1_emit_8lane_f4(yv, &y_q8[static_cast<std::size_t>(row) * (cols >> 5u) + (i >> 3u)], i & 7u);
         }
         return;
     }

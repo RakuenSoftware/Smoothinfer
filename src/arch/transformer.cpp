@@ -1515,13 +1515,7 @@ StatusOr<std::unique_ptr<TransformerModel>> TransformerModel::load(
 
             // Stage GDN weights & recurrent state onto attn_dev for zero-sync GPU GDN execution!
             auto upload_f32_vec = [&](const std::vector<float>& v, BufferPtr& dst) -> Status {
-                if (v.empty()) return Status::ok();
-                auto b = lw.attn_dev->allocate(v.size() * sizeof(float), MemDomain::DeviceLocal);
-                if (!b) return b.status();
-                Status r = lw.attn_dev->copy_to_device(**b, 0, v.data(), v.size() * sizeof(float));
-                if (!r) return r;
-                dst = std::move(*b);
-                return Status::ok();
+                return v.empty() ? Status::ok() : arch_upload_f32_vec(*lw.attn_dev, v, dst);
             };
             if (!(st = upload_f32_vec(lw.gdn_conv_w, lw.gdn_conv_w_dev))) return st;
             if (!(st = upload_f32_vec(lw.gdn_a_log, lw.gdn_a_log_dev))) return st;

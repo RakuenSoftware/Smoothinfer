@@ -6015,12 +6015,101 @@ k_moe_down_reduce_mxfp4(const RadGgmlQ8_1* __restrict__ ActQ8,
 }
 
 // Generic warp-per-row dot product helper for any GGML or dense dtype (F32/F16/BF16).
+// Ultra-fast shared-memory LUT IQ3_XXS / IQ4_XS dot32 (eliminates 32-way constant-cache serialization!)
+__device__ __forceinline__ float moe_dot32_iq3xxs_smem(const uint8_t* row, uint32_t unit,
+                                                       const RadGgmlQ8_1& x,
+                                                       const uint32_t* s_iq3_grid) {
+    const uint32_t blk = unit >> 3u, u = unit & 7u;
+    const uint8_t* b   = row + static_cast<std::size_t>(blk) * 98u;
+    const float d      = rad_ggml_f16_to_f32(rad_ggml_ld_u16(b));
+    const uint8_t* qs  = b + 2u + 8u * u;
+    const uint32_t aux = static_cast<uint32_t>(rad_ggml_ld_u16(b + 66u + 4u * u))
+                       | (static_cast<uint32_t>(rad_ggml_ld_u16(b + 68u + 4u * u)) << 16u);
+    const float db     = d * (0.5f + static_cast<float>(aux >> 28u)) * 0.5f;
+    int32_t dp = 0;
+    #pragma unroll
+    for (int l = 0; l < 4; ++l) {
+        const uint32_t s7  = (aux >> (7 * l)) & 127u;
+        const uint32_t sgn = s7 | ((static_cast<uint32_t>(__popc(s7)) & 1u) << 7u);
+        const uint16_t qp  = rad_ggml_ld_u16(qs + 2u * l);
+        const uint32_t g1  = s_iq3_grid[qp & 0xFFu];
+        const uint32_t g2  = s_iq3_grid[qp >> 8u];
+        const uint32_t m1  = ((sgn & 1u) ? 0x000000FFu : 0u) | ((sgn & 2u) ? 0x0000FF00u : 0u) |
+                             ((sgn & 4u) ? 0x00FF0000u : 0u) | ((sgn & 8u) ? 0xFF000000u : 0u);
+        const uint32_t m2  = ((sgn & 16u) ? 0x000000FFu : 0u) | ((sgn & 32u) ? 0x0000FF00u : 0u) |
+                             ((sgn & 64u) ? 0x00FF0000u : 0u) | ((sgn & 128u) ? 0xFF000000u : 0u);
+        const int32_t w0 = static_cast<int32_t>((g1 ^ m1) + (m1 & 0x01010101u));
+        const int32_t w1 = static_cast<int32_t>((g2 ^ m2) + (m2 & 0x01010101u));
+        dp = rad_ggml_sdot4(w0, x.q[2 * l + 0], dp);
+        dp = rad_ggml_sdot4(w1, x.q[2 * l + 1], dp);
+    }
+    return (db * x.d) * static_cast<float>(dp);
+}
+
+__device__ __forceinline__ float moe_dot32_iq4xs_smem(const uint8_t* row, uint32_t unit,
+                                                      const RadGgmlQ8_1& x,
+                                                      const int8_t* /*s_iq4nl*/) {
+    const uint32_t blk = unit >> 3u, u = unit & 7u;
+    const uint8_t* b   = row + static_cast<std::size_t>(blk) * 136u;
+    const float d      = rad_ggml_f16_to_f32(rad_ggml_ld_u16(b));
+    const uint16_t sh  = rad_ggml_ld_u16(b + 2u);
+    const uint8_t* sl  = b + 4u;
+    const int ls       = static_cast<int>(((sl[u >> 1u] >> (4u * (u & 1u))) & 0xFu)
+                                          | (((sh >> (2u * u)) & 3u) << 4u));
+    const float db     = d * static_cast<float>(ls - 32);
+    const uint8_t* qs  = b + 8u + 16u * u;
+    constexpr uint64_t kIq4Lo = 0xF6EADDCFBFAD9881ULL;
+    constexpr uint64_t kIq4Hi = 0x7159453526190D01ULL;
+    auto lut_reg = [](uint32_t nib) -> uint32_t {
+        const uint64_t w = (nib & 8u) ? kIq4Hi : kIq4Lo;
+        return static_cast<uint32_t>((w >> ((nib & 7u) << 3u)) & 0xFFu);
+    };
+    uint32_t qw[4];
+    if ((reinterpret_cast<uintptr_t>(qs) & 7u) == 0u) {
+        const uint2 p0 = *reinterpret_cast<const uint2*>(qs);
+        const uint2 p1 = *reinterpret_cast<const uint2*>(qs + 8);
+        qw[0] = p0.x; qw[1] = p0.y; qw[2] = p1.x; qw[3] = p1.y;
+    } else {
+        qw[0] = rad_ggml_ld_u32(qs + 0);  qw[1] = rad_ggml_ld_u32(qs + 4);
+        qw[2] = rad_ggml_ld_u32(qs + 8);  qw[3] = rad_ggml_ld_u32(qs + 12);
+    }
+    int32_t dp = 0;
+    #pragma unroll
+    for (int g = 0; g < 4; ++g) {
+        const uint32_t q4 = qw[g];
+        const int32_t w0 = static_cast<int32_t>(
+            lut_reg(q4 & 0xFu) | (lut_reg((q4 >> 8) & 0xFu) << 8) |
+            (lut_reg((q4 >> 16) & 0xFu) << 16) | (lut_reg((q4 >> 24) & 0xFu) << 24));
+        const int32_t w1 = static_cast<int32_t>(
+            lut_reg((q4 >> 4) & 0xFu) | (lut_reg((q4 >> 12) & 0xFu) << 8) |
+            (lut_reg((q4 >> 20) & 0xFu) << 16) | (lut_reg(q4 >> 28) << 24));
+        dp = rad_ggml_sdot4(w0, x.q[g], dp);
+        dp = rad_ggml_sdot4(w1, x.q[g + 4], dp);
+    }
+    return (db * x.d) * static_cast<float>(dp);
+}
+
+template <int T>
+__device__ __forceinline__ float moe_dot32_fast(const uint8_t* row, uint32_t unit,
+                                                const RadGgmlQ8_1& x,
+                                                const uint32_t* s_iq3_grid) {
+    if constexpr (T == RAD_GG_IQ3_XXS) {
+        return s_iq3_grid ? moe_dot32_iq3xxs_smem(row, unit, x, s_iq3_grid)
+                          : rad_ggml_dot32_q8_1<T>(row, static_cast<int>(unit), x);
+    } else if constexpr (T == RAD_GG_IQ4_XS) {
+        return moe_dot32_iq4xs_smem(row, unit, x, nullptr);
+    } else {
+        return rad_ggml_dot32_q8_1<T>(row, static_cast<int>(unit), x);
+    }
+}
+
 template <int T>
 __device__ __forceinline__ float moe_dot_row_ggml(const uint8_t* row_ptr,
                                                   const float* x_f32,
                                                   const RadGgmlQ8_1* x_q8,
                                                   uint32_t K, uint32_t lane,
-                                                  uint32_t stride = 32u) {
+                                                  uint32_t stride = 32u,
+                                                  const uint32_t* s_iq3_grid = nullptr) {
     const uint32_t n_units = K >> 5u;
     float sum = 0.0f;
     if constexpr (T == RAD_GG_Q8_0) {
@@ -6106,7 +6195,7 @@ __device__ __forceinline__ float moe_dot_row_ggml(const uint8_t* row_ptr,
                   (T >= RAD_GG_IQ2_XXS && T <= RAD_GG_IQ3_XXS)) {
         if (x_q8) {
             for (uint32_t u = lane; u < n_units; u += stride) {
-                sum += rad_ggml_dot32_q8_1<T>(row_ptr, static_cast<int>(u), x_q8[u]);
+                sum += moe_dot32_fast<T>(row_ptr, u, x_q8[u], s_iq3_grid);
             }
             return (stride == 32u) ? subwarp32_sum(sum) : sum;
         }
@@ -6138,49 +6227,6 @@ __device__ __forceinline__ float moe_dot_row_dense(const uint8_t* row_ptr,
     return subwarp32_sum(sum);
 }
 
-// Fused mixed-dtype gate (TG) + up (TU) + activation across all top_k experts (e.g. Qwen4 Q6_K gate + Q8_0 up!).
-template <int TG, int TU>
-__global__ void __launch_bounds__(128)
-k_moe_gate_up_act_mixed_ggml(const float* __restrict__ X,
-                             const RadGgmlQ8_1* __restrict__ XQ8,
-                             const int32_t* __restrict__ TopIds,
-                             const uint8_t* __restrict__ GateExps,
-                             const uint8_t* __restrict__ UpExps,
-                             float* __restrict__ Act,
-                             uint32_t M, uint32_t H, uint32_t FF, uint32_t top_k,
-                             std::size_t g_rb, std::size_t g_eb,
-                             std::size_t u_rb, std::size_t u_eb, uint32_t gelu) {
-    const uint32_t warp = threadIdx.x >> 5u;
-    const uint32_t lane = threadIdx.x & 31u;
-    const uint32_t n = blockIdx.x * 4u + warp;
-    const uint32_t k = blockIdx.y;
-    const uint32_t m = blockIdx.z;
-    if (n >= FF || k >= top_k || m >= M) return;
-
-    const int32_t eid = TopIds[static_cast<std::size_t>(m) * top_k + k];
-    if (eid < 0) {
-        if (lane == 0u) Act[(static_cast<std::size_t>(m) * top_k + k) * FF + n] = 0.0f;
-        return;
-    }
-    const uint8_t* g_row = GateExps + static_cast<std::size_t>(eid) * g_eb + static_cast<std::size_t>(n) * g_rb;
-    const uint8_t* u_row = UpExps   + static_cast<std::size_t>(eid) * u_eb + static_cast<std::size_t>(n) * u_rb;
-    const float* x_m = X + static_cast<std::size_t>(m) * H;
-    const RadGgmlQ8_1* q8_m = XQ8 ? (XQ8 + static_cast<std::size_t>(m) * (H >> 5u)) : nullptr;
-
-    const float g = moe_dot_row_ggml<TG>(g_row, x_m, q8_m, H, lane);
-    const float u = moe_dot_row_ggml<TU>(u_row, x_m, q8_m, H, lane);
-    if (lane == 0u) {
-        float act_v;
-        if (gelu) {
-            constexpr float kSqrt2OverPi = 0.7978845608028654f;
-            act_v = 0.5f * g * (1.0f + tanhf(kSqrt2OverPi * (g + 0.044715f * g * g * g))) * u;
-        } else {
-            act_v = (g / (1.0f + expf(-g))) * u;
-        }
-        Act[(static_cast<std::size_t>(m) * top_k + k) * FF + n] = act_v;
-    }
-}
-
 // Fused gate + up + activation across all top_k experts!
 // Grid = ((FF + 3)/4, top_k, M), block = 128 (4 warps, 1 warp per output neuron).
 template <int T>
@@ -6209,6 +6255,12 @@ k_moe_gate_up_act_ggml(const float* __restrict__ X,
                        float* __restrict__ Act,
                        uint32_t M, uint32_t H, uint32_t FF, uint32_t top_k,
                        std::size_t row_bytes, std::size_t exp_bytes, uint32_t gelu) {
+    __shared__ uint32_t s_iq3_grid[(T == RAD_GG_IQ3_XXS) ? 256u : 1u];
+    if constexpr (T == RAD_GG_IQ3_XXS) {
+        s_iq3_grid[threadIdx.x]        = rad_ggml_tbl::rad_ggml_iq3xxs_grid[threadIdx.x];
+        s_iq3_grid[threadIdx.x + 128u] = rad_ggml_tbl::rad_ggml_iq3xxs_grid[threadIdx.x + 128u];
+        __syncthreads();
+    }
     const uint32_t warp = threadIdx.x >> 5u;
     const uint32_t lane = threadIdx.x & 31u;
     const uint32_t n = blockIdx.x * 4u + warp;
@@ -6238,8 +6290,8 @@ k_moe_gate_up_act_ggml(const float* __restrict__ X,
             float gs = 0.0f, us = 0.0f;
             for (uint32_t unit = u_init; unit < n_units; unit += 32u) {
                 const RadGgmlQ8_1 x = q8_m[unit];
-                gs += rad_ggml_dot32_q8_1<T>(g_row, static_cast<int>(unit), x);
-                us += rad_ggml_dot32_q8_1<T>(u_row, static_cast<int>(unit), x);
+                gs += moe_dot32_fast<T>(g_row, unit, x, s_iq3_grid);
+                us += moe_dot32_fast<T>(u_row, unit, x, s_iq3_grid);
             }
             g = subwarp32_sum(gs);
             u = subwarp32_sum(us);
@@ -6263,79 +6315,6 @@ k_moe_gate_up_act_ggml(const float* __restrict__ X,
     }
 }
 
-// Ultra-fast shared-memory LUT IQ3_XXS / IQ4_XS dot32 (eliminates 32-way constant-cache serialization!)
-__device__ __forceinline__ float moe_dot32_iq3xxs_smem(const uint8_t* row, uint32_t unit,
-                                                       const RadGgmlQ8_1& x,
-                                                       const uint32_t* s_iq3_grid) {
-    const uint32_t blk = unit >> 3u, u = unit & 7u;
-    const uint8_t* b   = row + static_cast<std::size_t>(blk) * 98u;
-    const float d      = rad_ggml_f16_to_f32(rad_ggml_ld_u16(b));
-    const uint8_t* qs  = b + 2u + 8u * u;
-    const uint32_t aux = static_cast<uint32_t>(rad_ggml_ld_u16(b + 66u + 4u * u))
-                       | (static_cast<uint32_t>(rad_ggml_ld_u16(b + 68u + 4u * u)) << 16u);
-    const float db     = d * (0.5f + static_cast<float>(aux >> 28u)) * 0.5f;
-    int32_t dp = 0;
-    #pragma unroll
-    for (int l = 0; l < 4; ++l) {
-        const uint32_t s7  = (aux >> (7 * l)) & 127u;
-        const uint32_t sgn = s7 | ((static_cast<uint32_t>(__popc(s7)) & 1u) << 7u);
-        const uint16_t qp  = rad_ggml_ld_u16(qs + 2u * l);
-        const uint32_t g1  = s_iq3_grid[qp & 0xFFu];
-        const uint32_t g2  = s_iq3_grid[qp >> 8u];
-        const uint32_t m1  = ((sgn & 1u) ? 0x000000FFu : 0u) | ((sgn & 2u) ? 0x0000FF00u : 0u) |
-                             ((sgn & 4u) ? 0x00FF0000u : 0u) | ((sgn & 8u) ? 0xFF000000u : 0u);
-        const uint32_t m2  = ((sgn & 16u) ? 0x000000FFu : 0u) | ((sgn & 32u) ? 0x0000FF00u : 0u) |
-                             ((sgn & 64u) ? 0x00FF0000u : 0u) | ((sgn & 128u) ? 0xFF000000u : 0u);
-        const int32_t w0 = static_cast<int32_t>((g1 ^ m1) + (m1 & 0x01010101u));
-        const int32_t w1 = static_cast<int32_t>((g2 ^ m2) + (m2 & 0x01010101u));
-        dp = rad_ggml_sdot4(w0, x.q[2 * l + 0], dp);
-        dp = rad_ggml_sdot4(w1, x.q[2 * l + 1], dp);
-    }
-    return (db * x.d) * static_cast<float>(dp);
-}
-
-__device__ __forceinline__ float moe_dot32_iq4xs_smem(const uint8_t* row, uint32_t unit,
-                                                      const RadGgmlQ8_1& x,
-                                                      const int8_t* /*s_iq4nl*/) {
-    const uint32_t blk = unit >> 3u, u = unit & 7u;
-    const uint8_t* b   = row + static_cast<std::size_t>(blk) * 136u;
-    const float d      = rad_ggml_f16_to_f32(rad_ggml_ld_u16(b));
-    const uint16_t sh  = rad_ggml_ld_u16(b + 2u);
-    const uint8_t* sl  = b + 4u;
-    const int ls       = static_cast<int>(((sl[u >> 1u] >> (4u * (u & 1u))) & 0xFu)
-                                          | (((sh >> (2u * u)) & 3u) << 4u));
-    const float db     = d * static_cast<float>(ls - 32);
-    const uint8_t* qs  = b + 8u + 16u * u;
-    constexpr uint64_t kIq4Lo = 0xF6EADDCFBFAD9881ULL;
-    constexpr uint64_t kIq4Hi = 0x7159453526190D01ULL;
-    auto lut_reg = [](uint32_t nib) -> uint32_t {
-        const uint64_t w = (nib & 8u) ? kIq4Hi : kIq4Lo;
-        return static_cast<uint32_t>((w >> ((nib & 7u) << 3u)) & 0xFFu);
-    };
-    uint32_t qw[4];
-    if ((reinterpret_cast<uintptr_t>(qs) & 7u) == 0u) {
-        const uint2 p0 = *reinterpret_cast<const uint2*>(qs);
-        const uint2 p1 = *reinterpret_cast<const uint2*>(qs + 8);
-        qw[0] = p0.x; qw[1] = p0.y; qw[2] = p1.x; qw[3] = p1.y;
-    } else {
-        qw[0] = rad_ggml_ld_u32(qs + 0);  qw[1] = rad_ggml_ld_u32(qs + 4);
-        qw[2] = rad_ggml_ld_u32(qs + 8);  qw[3] = rad_ggml_ld_u32(qs + 12);
-    }
-    int32_t dp = 0;
-    #pragma unroll
-    for (int g = 0; g < 4; ++g) {
-        const uint32_t q4 = qw[g];
-        const int32_t w0 = static_cast<int32_t>(
-            lut_reg(q4 & 0xFu) | (lut_reg((q4 >> 8) & 0xFu) << 8) |
-            (lut_reg((q4 >> 16) & 0xFu) << 16) | (lut_reg((q4 >> 24) & 0xFu) << 24));
-        const int32_t w1 = static_cast<int32_t>(
-            lut_reg((q4 >> 4) & 0xFu) | (lut_reg((q4 >> 12) & 0xFu) << 8) |
-            (lut_reg((q4 >> 20) & 0xFu) << 16) | (lut_reg(q4 >> 28) << 24));
-        dp = rad_ggml_sdot4(w0, x.q[g], dp);
-        dp = rad_ggml_sdot4(w1, x.q[g + 4], dp);
-    }
-    return (db * x.d) * static_cast<float>(dp);
-}
 
 // Lightweight zero-smem fused mixed-dtype Gate+Up+Activation (eliminates double-launch on mixed Qwen4 layers!)
 template <int TG, int TU>
@@ -6349,6 +6328,13 @@ k_moe_gate_up_act_ggml_mixed(const float* __restrict__ X,
                              uint32_t M, uint32_t H, uint32_t FF, uint32_t top_k,
                              std::size_t g_rb, std::size_t g_eb,
                              std::size_t u_rb, std::size_t u_eb, uint32_t gelu) {
+    constexpr bool kNeedIq3 = (TG == RAD_GG_IQ3_XXS || TU == RAD_GG_IQ3_XXS);
+    __shared__ uint32_t s_iq3_grid[kNeedIq3 ? 256u : 1u];
+    if constexpr (kNeedIq3) {
+        s_iq3_grid[threadIdx.x]        = rad_ggml_tbl::rad_ggml_iq3xxs_grid[threadIdx.x];
+        s_iq3_grid[threadIdx.x + 128u] = rad_ggml_tbl::rad_ggml_iq3xxs_grid[threadIdx.x + 128u];
+        __syncthreads();
+    }
     const uint32_t warp = threadIdx.x >> 5u;
     const uint32_t lane = threadIdx.x & 31u;
     const uint32_t n = blockIdx.x * 4u + warp;
@@ -6377,8 +6363,8 @@ k_moe_gate_up_act_ggml_mixed(const float* __restrict__ X,
             float gs = 0.0f, us = 0.0f;
             for (uint32_t unit = u_init; unit < n_units; unit += 32u) {
                 const RadGgmlQ8_1 x = q8_m[unit];
-                gs += rad_ggml_dot32_q8_1<TG>(g_row, static_cast<int>(unit), x);
-                us += rad_ggml_dot32_q8_1<TU>(u_row, static_cast<int>(unit), x);
+                gs += moe_dot32_fast<TG>(g_row, unit, x, s_iq3_grid);
+                us += moe_dot32_fast<TU>(u_row, unit, x, s_iq3_grid);
             }
             g = subwarp32_sum(gs);
             u = subwarp32_sum(us);
@@ -6538,6 +6524,12 @@ k_moe_down_reduce_ggml(const float* __restrict__ Act,
                        float* __restrict__ Out,
                        uint32_t M, uint32_t H, uint32_t FF, uint32_t top_k,
                        std::size_t row_bytes, std::size_t exp_bytes) {
+    __shared__ uint32_t s_iq3_grid[(T == RAD_GG_IQ3_XXS) ? 256u : 1u];
+    if constexpr (T == RAD_GG_IQ3_XXS) {
+        s_iq3_grid[threadIdx.x]        = rad_ggml_tbl::rad_ggml_iq3xxs_grid[threadIdx.x];
+        s_iq3_grid[threadIdx.x + 128u] = rad_ggml_tbl::rad_ggml_iq3xxs_grid[threadIdx.x + 128u];
+        __syncthreads();
+    }
     const uint32_t warp = threadIdx.x >> 5u;
     const uint32_t lane = threadIdx.x & 31u;
     const uint32_t n = blockIdx.x * 4u + warp;
@@ -6557,7 +6549,7 @@ k_moe_down_reduce_ggml(const float* __restrict__ Act,
             const uint8_t* d_row = DownExps + static_cast<std::size_t>(eid) * exp_bytes + static_cast<std::size_t>(n) * row_bytes;
             const float* act_mk = Act + (static_cast<std::size_t>(m) * top_k + k) * FF;
             const RadGgmlQ8_1* q8_mk = ActQ8 ? (ActQ8 + (static_cast<std::size_t>(m) * top_k + k) * n_units) : nullptr;
-            const float part = moe_dot_row_ggml<T>(d_row, act_mk, q8_mk, FF, sub_l, 8u);
+            const float part = moe_dot_row_ggml<T>(d_row, act_mk, q8_mk, FF, sub_l, 8u, s_iq3_grid);
             local_weighted = fmaf(ew, part, local_weighted);
         }
         const float total = subwarp32_sum(local_weighted);
@@ -6576,7 +6568,7 @@ k_moe_down_reduce_ggml(const float* __restrict__ Act,
             const uint8_t* d_row = DownExps + static_cast<std::size_t>(eid) * exp_bytes + static_cast<std::size_t>(n) * row_bytes;
             const float* act_mk = Act + (static_cast<std::size_t>(m) * top_k + k) * FF;
             const RadGgmlQ8_1* q8_mk = ActQ8 ? (ActQ8 + (static_cast<std::size_t>(m) * top_k + k) * n_units) : nullptr;
-            const float part = moe_dot_row_ggml<T>(d_row, act_mk, q8_mk, FF, sub_l, 16u);
+            const float part = moe_dot_row_ggml<T>(d_row, act_mk, q8_mk, FF, sub_l, 16u, s_iq3_grid);
             local_weighted = fmaf(ew, part, local_weighted);
         }
         const float total = subwarp32_sum(local_weighted);
@@ -6592,7 +6584,7 @@ k_moe_down_reduce_ggml(const float* __restrict__ Act,
         const uint8_t* d_row = DownExps + static_cast<std::size_t>(eid) * exp_bytes + static_cast<std::size_t>(n) * row_bytes;
         const float* act_mk = Act + (static_cast<std::size_t>(m) * top_k + k) * FF;
         const RadGgmlQ8_1* q8_mk = ActQ8 ? (ActQ8 + (static_cast<std::size_t>(m) * top_k + k) * n_units) : nullptr;
-        const float dot = moe_dot_row_ggml<T>(d_row, act_mk, q8_mk, FF, lane);
+        const float dot = moe_dot_row_ggml<T>(d_row, act_mk, q8_mk, FF, lane, 32u, s_iq3_grid);
         total = fmaf(ew, dot, total);
     }
     if (lane == 0u) Out[static_cast<std::size_t>(m) * H + n] = total;

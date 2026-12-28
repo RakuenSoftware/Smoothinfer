@@ -2883,6 +2883,174 @@ int main() {
         check(sm_err < 1e-6f, "vectorized softmax parity");
     }
 
+    // Verify CUDA vectorized uint4 FP8_E4M3 GEMV (1row/1w/2r/msmall + M=32 cuBLAS FP16 dequant)
+    // and unified q8_preq_ norm-fusion, cache-hit, buffer-overwrite invalidation, and CUDA Graph capture.
+    if (cuda) {
+        constexpr uint32_t K_FP8 = 512u;
+        const std::pair<uint32_t, uint32_t> fp8_shapes[] = {
+            {1u, 256u}, {1u, 1536u}, {1u, 2048u}, {5u, 256u}, {5u, 1536u}, {32u, 256u}
+        };
+        for (const auto& [M, N] : fp8_shapes) {
+            std::vector<float> h_a(static_cast<std::size_t>(M) * K_FP8);
+            std::vector<uint8_t> h_b(static_cast<std::size_t>(N) * K_FP8);
+            std::vector<float> h_c_init(static_cast<std::size_t>(M) * N);
+            for (std::size_t i = 0; i < h_a.size(); ++i) h_a[i] = 0.05f * std::sin(static_cast<float>(i) * 0.13f + 0.3f);
+            for (std::size_t i = 0; i < h_b.size(); ++i) {
+                uint8_t code = static_cast<uint8_t>((i * 37u + 11u) & 0xFFu);
+                if ((code & 0x7Fu) == 0x7Fu) code = 0x7Eu; // all 254 finite E4M3FN values (+0/-0/subnormals/normals)
+                h_b[i] = code;
+            }
+            for (std::size_t i = 0; i < h_c_init.size(); ++i) h_c_init[i] = 0.1f * std::cos(static_cast<float>(i) * 0.17f);
+            const float alpha = 0.75f, beta = 0.25f;
+
+            std::vector<float> ref(static_cast<std::size_t>(M) * N, 0.0f);
+            std::vector<float> brow(K_FP8);
+            for (uint32_t n = 0; n < N; ++n) {
+                si::dequantize_row(si::DType::FP8_E4M3, h_b.data() + static_cast<std::size_t>(n) * K_FP8, brow.data(), K_FP8);
+                for (uint32_t m = 0; m < M; ++m) {
+                    double acc = 0.0;
+                    const float* ar = h_a.data() + static_cast<std::size_t>(m) * K_FP8;
+                    for (uint32_t k = 0; k < K_FP8; ++k) acc += static_cast<double>(ar[k]) * static_cast<double>(brow[k]);
+                    ref[static_cast<std::size_t>(m) * N + n] = alpha * static_cast<float>(acc) + beta * h_c_init[static_cast<std::size_t>(m) * N + n];
+                }
+            }
+            auto da = *cuda->allocate(h_a.size() * sizeof(float));
+            auto db = *cuda->allocate(h_b.size());
+            auto dc = *cuda->allocate(h_c_init.size() * sizeof(float));
+            check(cuda->copy_to_device(*da, 0, h_a.data(), h_a.size() * sizeof(float)).is_ok(), "fp8 da");
+            check(cuda->copy_to_device(*db, 0, h_b.data(), h_b.size()).is_ok(), "fp8 db");
+            check(cuda->copy_to_device(*dc, 0, h_c_init.data(), h_c_init.size() * sizeof(float)).is_ok(), "fp8 dc");
+            check(cuda->op_gemm(cuda->default_stream(), *da, *db, *dc,
+                                {.M = M, .N = N, .K = K_FP8, .trans_b = true, .alpha = alpha, .beta = beta,
+                                 .b_dtype = si::DType::FP8_E4M3}).is_ok(), "cuda fp8 gemm");
+            std::vector<float> got(ref.size());
+            check(cuda->copy_from_device(got.data(), *dc, 0, got.size() * sizeof(float)).is_ok(), "fp8 out");
+            double d2 = 0.0, r2 = 0.0;
+            for (std::size_t i = 0; i < ref.size(); ++i) {
+                const double e = static_cast<double>(got[i]) - static_cast<double>(ref[i]);
+                d2 += e * e;
+                r2 += static_cast<double>(ref[i]) * static_cast<double>(ref[i]);
+            }
+            const double rel = std::sqrt(d2) / std::max(1e-6, std::sqrt(r2));
+            std::printf("  [cuda:0 FP8_E4M3 M=%u N=%u K=%u] rel=%.6f\n", M, N, K_FP8, rel);
+            check(rel < (M >= 32u ? 2e-3 : 5e-5), "cuda vectorized FP8_E4M3 GEMV/cuBLAS parity");
+        }
+
+        // Unified q8_preq_ norm-fusion, cache reuse, overwrite invalidation, and CUDA Graph capture test
+        {
+            constexpr uint32_t H = 512u, FF = 1536u, N_OUT = 256u;
+            std::vector<float> h_x(H), h_b_res(H), h_w1(H), h_w2(H), h_x2(H);
+            for (uint32_t i = 0; i < H; ++i) {
+                h_x[i]     = 0.4f * std::sin(static_cast<float>(i) * 0.11f + 0.2f);
+                h_b_res[i] = 0.2f * std::cos(static_cast<float>(i) * 0.07f);
+                h_w1[i]    = 0.8f + 0.1f * std::sin(static_cast<float>(i) * 0.05f);
+                h_w2[i]    = 0.9f + 0.1f * std::cos(static_cast<float>(i) * 0.09f);
+                h_x2[i]    = -0.5f * std::cos(static_cast<float>(i) * 0.17f - 0.4f);
+            }
+            auto q_g  = make_valid_ggml_matrix(si::DType::Q8_0, FF, H);
+            auto q_u  = make_valid_ggml_matrix(si::DType::Q8_0, FF, H);
+            auto q_dn = make_valid_ggml_matrix(si::DType::Q8_0, H, FF);
+            auto q_o  = make_valid_ggml_matrix(si::DType::Q8_0, N_OUT, H);
+
+            auto dx = *cuda->allocate(H * sizeof(float));
+            auto db = *cuda->allocate(H * sizeof(float));
+            auto dw1 = *cuda->allocate(H * sizeof(float));
+            auto dw2 = *cuda->allocate(H * sizeof(float));
+            auto dh = *cuda->allocate(H * sizeof(float));
+            auto dy = *cuda->allocate(H * sizeof(float));
+            auto dact = *cuda->allocate(FF * sizeof(float));
+            auto ddn = *cuda->allocate(H * sizeof(float));
+            auto dout = *cuda->allocate(N_OUT * sizeof(float));
+            auto dwg = *cuda->allocate(q_g.size());
+            auto dwu = *cuda->allocate(q_u.size());
+            auto dwd = *cuda->allocate(q_dn.size());
+            auto dwo = *cuda->allocate(q_o.size());
+            check(cuda->copy_to_device(*dx, 0, h_x.data(), H * sizeof(float)).is_ok(), "preq dx");
+            check(cuda->copy_to_device(*db, 0, h_b_res.data(), H * sizeof(float)).is_ok(), "preq db");
+            check(cuda->copy_to_device(*dw1, 0, h_w1.data(), H * sizeof(float)).is_ok(), "preq dw1");
+            check(cuda->copy_to_device(*dw2, 0, h_w2.data(), H * sizeof(float)).is_ok(), "preq dw2");
+            check(cuda->copy_to_device(*dwg, 0, q_g.data(), q_g.size()).is_ok(), "preq dwg");
+            check(cuda->copy_to_device(*dwu, 0, q_u.data(), q_u.size()).is_ok(), "preq dwu");
+            check(cuda->copy_to_device(*dwd, 0, q_dn.data(), q_dn.size()).is_ok(), "preq dwd");
+            check(cuda->copy_to_device(*dwo, 0, q_o.data(), q_o.size()).is_ok(), "preq dwo");
+
+            auto& cs = cuda->default_stream();
+            // 1) op_postnorm_add_rmsnorm -> op_fused_gate_up_silu (hit_x + double-buffer out_q8) -> op_gemm (hit_act)
+            check(cuda->op_postnorm_add_rmsnorm(cs, *dx, *db, *dw1, *dw2, *dh, *dy, 1u, H, 1e-5f, false, 1e-5f, false).is_ok(), "preq postnorm");
+            check(cuda->op_fused_gate_up_silu(cs, *dy, *dwg, *dwu, *dact, 1u, FF, H, si::DType::Q8_0, si::DType::Q8_0, false).is_ok(), "preq fgu");
+            check(cuda->op_gemm(cs, *dact, *dwd, *ddn, {.M = 1u, .N = H, .K = FF, .trans_b = true, .b_dtype = si::DType::Q8_0}).is_ok(), "preq down");
+            std::vector<float> got_eager(H);
+            check(cuda->copy_from_device(got_eager.data(), *ddn, 0, H * sizeof(float)).is_ok(), "preq eager read");
+
+            // Compare against CPU reference for the exact same chain!
+            std::vector<float> y_host(H), act_host(FF), ref_dn(H);
+            check(cuda->copy_from_device(y_host.data(), *dy, 0, H * sizeof(float)).is_ok(), "preq y_host");
+            check(cuda->copy_from_device(act_host.data(), *dact, 0, FF * sizeof(float)).is_ok(), "preq act_host");
+            std::vector<float> deq_row(FF);
+            double d2 = 0.0, r2 = 0.0;
+            for (uint32_t r = 0; r < H; ++r) {
+                si::dequantize_row(si::DType::Q8_0, q_dn.data() + static_cast<std::size_t>(r) * si::dtype_nbytes(si::DType::Q8_0, FF), deq_row.data(), FF);
+                double acc = 0.0;
+                for (uint32_t k = 0; k < FF; ++k) acc += static_cast<double>(act_host[k]) * static_cast<double>(deq_row[k]);
+                const double e = static_cast<double>(got_eager[r]) - acc;
+                d2 += e * e;
+                r2 += acc * acc;
+            }
+            const double preq_rel = std::sqrt(d2) / std::max(1e-6, std::sqrt(r2));
+            // Also verify fused q8_preq_ matches fresh k_quantize_q8_1 on the exact same inputs to < 1e-4!
+            check(cuda->copy_to_device(*dy, 0, y_host.data(), H * sizeof(float)).is_ok(), "preq fresh dy");
+            check(cuda->op_fused_gate_up_silu(cs, *dy, *dwg, *dwu, *dact, 1u, FF, H, si::DType::Q8_0, si::DType::Q8_0, false).is_ok(), "preq fresh fgu");
+            check(cuda->copy_to_device(*dact, 0, act_host.data(), FF * sizeof(float)).is_ok(), "preq fresh dact");
+            check(cuda->op_gemm(cs, *dact, *dwd, *ddn, {.M = 1u, .N = H, .K = FF, .trans_b = true, .b_dtype = si::DType::Q8_0}).is_ok(), "preq fresh down");
+            std::vector<float> got_fresh(H);
+            check(cuda->copy_from_device(got_fresh.data(), *ddn, 0, H * sizeof(float)).is_ok(), "preq fresh read");
+            double fd2 = 0.0, fr2 = 0.0;
+            for (uint32_t i = 0; i < H; ++i) {
+                const double e = static_cast<double>(got_eager[i]) - static_cast<double>(got_fresh[i]);
+                fd2 += e * e;
+                fr2 += static_cast<double>(got_fresh[i]) * static_cast<double>(got_fresh[i]);
+            }
+            const double fresh_rel = std::sqrt(fd2) / std::max(1e-6, std::sqrt(fr2));
+            std::printf("  [cuda:0 q8_preq postnorm->fgu->down] fp32_rel=%.6f fused_vs_fresh_rel=%.6f\n", preq_rel, fresh_rel);
+            check(preq_rel < 1e-2 && fresh_rel < 1e-4, "cuda q8_preq postnorm->fgu->down parity");
+
+            // 2) Buffer overwrite invalidation check: rmsnorm populates cache for dy, then copy_to_device overwrites dy -> op_gemm MUST reflect h_x2!
+            check(cuda->op_rmsnorm(cs, *dx, *dw1, *dy, {.rows = 1u, .cols = H, .eps = 1e-5f}).is_ok(), "preq rmsnorm");
+            check(cuda->copy_to_device(*dy, 0, h_x2.data(), H * sizeof(float)).is_ok(), "preq overwrite dy");
+            check(cuda->op_gemm(cs, *dy, *dwo, *dout, {.M = 1u, .N = N_OUT, .K = H, .trans_b = true, .b_dtype = si::DType::Q8_0}).is_ok(), "preq after overwrite");
+            std::vector<float> got_inv(N_OUT);
+            check(cuda->copy_from_device(got_inv.data(), *dout, 0, N_OUT * sizeof(float)).is_ok(), "preq inv read");
+            std::vector<float> deq_o(H);
+            d2 = 0.0; r2 = 0.0;
+            for (uint32_t r = 0; r < N_OUT; ++r) {
+                si::dequantize_row(si::DType::Q8_0, q_o.data() + static_cast<std::size_t>(r) * si::dtype_nbytes(si::DType::Q8_0, H), deq_o.data(), H);
+                double acc = 0.0;
+                for (uint32_t k = 0; k < H; ++k) acc += static_cast<double>(h_x2[k]) * static_cast<double>(deq_o[k]);
+                const double e = static_cast<double>(got_inv[r]) - acc;
+                d2 += e * e;
+                r2 += acc * acc;
+            }
+            check(std::sqrt(d2) / std::max(1e-6, std::sqrt(r2)) < 5e-3, "cuda q8_preq overwrite invalidation parity");
+
+            // 3) CUDA Graph capture + replay with fused norm + double-buffered FGU + down GEMM
+            if (cuda->supports_decode_graph()) {
+                check(cuda->begin_decode_graph_capture(0u, 0u).is_ok(), "preq graph begin");
+                check(cuda->op_postnorm_add_rmsnorm(cs, *dx, *db, *dw1, *dw2, *dh, *dy, 1u, H, 1e-5f, false, 1e-5f, false).is_ok(), "preq graph postnorm");
+                check(cuda->op_fused_gate_up_silu(cs, *dy, *dwg, *dwu, *dact, 1u, FF, H, si::DType::Q8_0, si::DType::Q8_0, false).is_ok(), "preq graph fgu");
+                check(cuda->op_gemm(cs, *dact, *dwd, *ddn, {.M = 1u, .N = H, .K = FF, .trans_b = true, .b_dtype = si::DType::Q8_0}).is_ok(), "preq graph down");
+                check(cuda->end_decode_graph_capture(0u).is_ok(), "preq graph end");
+                check(cuda->fill_zero(cs, *ddn, 0, H * sizeof(float)).is_ok(), "preq graph zero");
+                check(cuda->launch_decode_graph(0u, 0u).is_ok(), "preq graph replay");
+                std::vector<float> got_graph(H);
+                check(cuda->copy_from_device(got_graph.data(), *ddn, 0, H * sizeof(float)).is_ok(), "preq graph read");
+                float max_gd = 0.0f;
+                for (uint32_t i = 0; i < H; ++i) max_gd = std::max(max_gd, std::fabs(got_graph[i] - got_eager[i]));
+                std::printf("  [cuda:0 q8_preq Graph] eager_vs_graph_max_diff=%.6f\n", max_gd);
+                check(max_gd < 1e-5f, "cuda q8_preq CUDA Graph capture+replay parity");
+            }
+        }
+    }
+
     if (g_fail == 0) {
         std::printf("[PASS] test_ggml_quants_simd (19 GGUF formats + AVX-512 VNNI/BF16 + Vulkan)\n");
         return 0;
