@@ -599,88 +599,7 @@ float FN_NAME(uint dt, uint row_base, uint unit, \
 }
 #endif
 
-#ifdef SI_VK_MOE_DP4A_UNIT
-int dot4_grid_dp4a(int a, uint g, uint sm4) {
-    // Spread 4 sign bits into byte LSBs {0,8,16,24} via single multiply (max lower-byte sum 227 < 256, zero carry).
-    // Every IQ3_XXS grid byte is in {1,3,5,7,9,11,13,15} (>= 1), so (g^(ones*255))+ones is exact int8 negation.
-    uint ones = ((sm4 & 15u) * 0x00204081u) & 0x01010101u;
-    return dotPacked4x8EXT(int((g ^ (ones * 255u)) + ones), a);
-}
-
-int dot8_iq4_dp4a(uint q, int alo, int ahi) {
-    // sIq4Pair[byte] = u8(kIq4Nl[lo]) | (u8(kIq4Nl[hi]) << 16): halves SLM loads from 8 to 4 per uint32.
-    uint p0 = sIq4Pair[q & 0xFFu];
-    uint p1 = sIq4Pair[(q >> 8u) & 0xFFu];
-    uint p2 = sIq4Pair[(q >> 16u) & 0xFFu];
-    uint p3 = sIq4Pair[q >> 24u];
-    uint lo01_hi01 = p0 | (p1 << 8u);
-    uint lo23_hi23 = p2 | (p3 << 8u);
-    uint wlo = (lo01_hi01 & 0xFFFFu) | (lo23_hi23 << 16u);
-    uint whi = (lo01_hi01 >> 16u) | (lo23_hi23 & 0xFFFF0000u);
-    return dotPacked4x8EXT(int(wlo), alo) + dotPacked4x8EXT(int(whi), ahi);
-}
-
-#define SI_LOAD_DP4A_MOE_LUTS(NEED_IQ3, NEED_IQ4, LANE, LY)     if ((NEED_IQ3) || (NEED_IQ4)) {         uint tid = (LY) * gl_WorkGroupSize.x + (LANE);         uint wg_n = gl_WorkGroupSize.x * gl_WorkGroupSize.y;         if (NEED_IQ3) {             for (uint i = tid; i < 256u; i += wg_n) sGrid[i] = LUT[3616u + i];             if (tid < 32u) sKsign[tid] = LUT[tid];         }         if (NEED_IQ4) {             for (uint i = tid; i < 256u; i += wg_n) {                 uint lo = uint(int(kIq4Nl[i & 15u])) & 0xFFu;                 uint hi = uint(int(kIq4Nl[i >> 4u])) & 0xFFu;                 sIq4Pair[i] = lo | (hi << 16u);             }         }         barrier();     }
-
-#define SI_DEFINE_DP4A_MOE_UNIT_DOT(FN_NAME, BUF) \
-SI_DEFINE_UNALIGNED_READERS(FN_NAME, BUF) \
-float FN_NAME(uint dt, uint row_base, uint unit, uvec4 av0, uvec4 av1, float da) { \
-    if (dt == 22u) { /* IQ3_XXS: 98B / 256 */ \
-        uint boff = row_base + (unit >> 3u) * 98u; \
-        uint u = unit & 7u; \
-        float d = unpackHalf2x16(FN_NAME##_u16(boff)).x; \
-        uint aux = FN_NAME##_u32(boff + 66u + (u << 2u)); \
-        float db = d * (0.5 + float(aux >> 28u)) * 0.5 * da; \
-        uint q0 = FN_NAME##_u32(boff + 2u + (u << 3u)); \
-        uint q1 = FN_NAME##_u32(boff + 6u + (u << 3u)); \
-        uint k0 = aux & 127u; \
-        uint s0 = (sKsign[k0 >> 2u] >> ((k0 & 3u) * 8u)) & 0xFFu; \
-        uint k1 = (aux >> 7u) & 127u; \
-        uint s1 = (sKsign[k1 >> 2u] >> ((k1 & 3u) * 8u)) & 0xFFu; \
-        uint k2 = (aux >> 14u) & 127u; \
-        uint s2 = (sKsign[k2 >> 2u] >> ((k2 & 3u) * 8u)) & 0xFFu; \
-        uint k3 = (aux >> 21u) & 127u; \
-        uint s3 = (sKsign[k3 >> 2u] >> ((k3 & 3u) * 8u)) & 0xFFu; \
-        int sq = dot4_grid_dp4a(int(av0.x), sGrid[q0 & 0xFFu], s0) + \
-                 dot4_grid_dp4a(int(av0.y), sGrid[(q0 >> 8u) & 0xFFu], s0 >> 4u) + \
-                 dot4_grid_dp4a(int(av0.z), sGrid[(q0 >> 16u) & 0xFFu], s1) + \
-                 dot4_grid_dp4a(int(av0.w), sGrid[q0 >> 24u], s1 >> 4u) + \
-                 dot4_grid_dp4a(int(av1.x), sGrid[q1 & 0xFFu], s2) + \
-                 dot4_grid_dp4a(int(av1.y), sGrid[(q1 >> 8u) & 0xFFu], s2 >> 4u) + \
-                 dot4_grid_dp4a(int(av1.z), sGrid[(q1 >> 16u) & 0xFFu], s3) + \
-                 dot4_grid_dp4a(int(av1.w), sGrid[q1 >> 24u], s3 >> 4u); \
-        return float(sq) * db; \
-    } \
-    if (dt == 16u) { /* IQ4_XS: 136B / 256 (4-byte aligned) */ \
-        uint w_base = (row_base + (unit >> 3u) * 136u) >> 2u; \
-        uint u = unit & 7u; \
-        uint h0 = BUF[w_base], h1 = BUF[w_base + 1u]; \
-        float d = unpackHalf2x16(h0 & 0xFFFFu).x; \
-        uint sl_b = (h1 >> ((u >> 1u) * 8u)) & 0xFFu; \
-        uint ls = ((sl_b >> ((u & 1u) * 4u)) & 0x0Fu) | ((((h0 >> 16u) >> (2u * u)) & 3u) << 4u); \
-        uint qw = w_base + 2u + (u << 2u); \
-        int sq = dot8_iq4_dp4a(BUF[qw + 0u], int(av0.x), int(av1.x)) + \
-                 dot8_iq4_dp4a(BUF[qw + 1u], int(av0.y), int(av1.y)) + \
-                 dot8_iq4_dp4a(BUF[qw + 2u], int(av0.z), int(av1.z)) + \
-                 dot8_iq4_dp4a(BUF[qw + 3u], int(av0.w), int(av1.w)); \
-        return float(sq) * (d * float(int(ls) - 32) * da); \
-    } \
-    /* Q8_0 (3u): 34B / 32 */ \
-    uint bo = row_base + unit * 34u; \
-    float d = unpackHalf2x16(FN_NAME##_u16(bo)).x; \
-    int sq = dotPacked4x8EXT(int(FN_NAME##_u32(bo +  2u)), int(av0.x)) + \
-             dotPacked4x8EXT(int(FN_NAME##_u32(bo +  6u)), int(av0.y)) + \
-             dotPacked4x8EXT(int(FN_NAME##_u32(bo + 10u)), int(av0.z)) + \
-             dotPacked4x8EXT(int(FN_NAME##_u32(bo + 14u)), int(av0.w)) + \
-             dotPacked4x8EXT(int(FN_NAME##_u32(bo + 18u)), int(av1.x)) + \
-             dotPacked4x8EXT(int(FN_NAME##_u32(bo + 22u)), int(av1.y)) + \
-             dotPacked4x8EXT(int(FN_NAME##_u32(bo + 26u)), int(av1.z)) + \
-             dotPacked4x8EXT(int(FN_NAME##_u32(bo + 30u)), int(av1.w)); \
-    return float(sq) * (d * da); \
-}
-#endif
-
-#ifdef SI_VK_DP4A_BLK
+#if defined(SI_VK_DP4A_BLK) || defined(SI_VK_MOE_DP4A_UNIT)
 int dp4a_half(uvec4 b, uvec4 a) {
     int s = dotPacked4x8EXT(int(b.x), int(a.x));
     s += dotPacked4x8EXT(int(b.y), int(a.y));
@@ -691,6 +610,134 @@ int dp4a_half(uvec4 b, uvec4 a) {
 int dp4a_blk(uvec4 b0, uvec4 b1, uvec4 a0, uvec4 a1) {
     return dp4a_half(b0, a0) + dp4a_half(b1, a1);
 }
+#endif
+
+#ifdef SI_VK_MOE_DP4A_UNIT
+uint grid_neg4_dp4a(uint g, uint sm4) {
+    // Spread 4 sign bits into byte LSBs {0,8,16,24} via single multiply (max lower-byte sum 227 < 256, zero carry).
+    // Every IQ3_XXS grid byte is in {1,3,5,7,9,11,13,15} (>= 1), so (g^(ones*255))+ones is exact int8 negation.
+    uint ones = ((sm4 & 15u) * 0x00204081u) & 0x01010101u;
+    return (g ^ (ones * 255u)) + ones;
+}
+
+void unpack_iq4_pair_dp4a(uint q, out uint wlo, out uint whi) {
+    // sIq4Pair[byte] = u8(kIq4Nl[lo]) | (u8(kIq4Nl[hi]) << 16): halves SLM loads from 8 to 4 per uint32.
+    uint p0 = sIq4Pair[q & 0xFFu];
+    uint p1 = sIq4Pair[(q >> 8u) & 0xFFu];
+    uint p2 = sIq4Pair[(q >> 16u) & 0xFFu];
+    uint p3 = sIq4Pair[q >> 24u];
+    uint lo01_hi01 = p0 | (p1 << 8u);
+    uint lo23_hi23 = p2 | (p3 << 8u);
+    wlo = (lo01_hi01 & 0xFFFFu) | (lo23_hi23 << 16u);
+    whi = (lo01_hi01 >> 16u) | (lo23_hi23 & 0xFFFF0000u);
+}
+
+#define SI_LOAD_DP4A_MOE_LUTS(NEED_IQ3, NEED_IQ4, LANE, LY) \
+    if ((NEED_IQ3) || (NEED_IQ4)) { \
+        uint tid = (LY) * gl_WorkGroupSize.x + (LANE); \
+        uint wg_n = gl_WorkGroupSize.x * gl_WorkGroupSize.y; \
+        if (NEED_IQ3) { \
+            for (uint i = tid; i < 256u; i += wg_n) sGrid[i] = LUT[3616u + i]; \
+            if (tid < 32u) sKsign[tid] = LUT[tid]; \
+        } \
+        if (NEED_IQ4) { \
+            for (uint i = tid; i < 256u; i += wg_n) { \
+                uint lo = uint(int(kIq4Nl[i & 15u])) & 0xFFu; \
+                uint hi = uint(int(kIq4Nl[i >> 4u])) & 0xFFu; \
+                sIq4Pair[i] = lo | (hi << 16u); \
+            } \
+        } \
+        barrier(); \
+    }
+
+#define SI_DEFINE_DP4A_MOE_UNIT_UNPACK(FN_NAME, BUF) \
+SI_DEFINE_UNALIGNED_READERS(FN_NAME, BUF) \
+void FN_NAME(uint dt, uint row_base, uint unit, out uvec4 w0, out uvec4 w1, out float dw) { \
+    if (dt == 22u) { /* IQ3_XXS: 98B / 256 */ \
+        uint boff = row_base + (unit >> 3u) * 98u; \
+        uint u = unit & 7u; \
+        float d = unpackHalf2x16(FN_NAME##_u16(boff)).x; \
+        uint aux = FN_NAME##_u32(boff + 66u + (u << 2u)); \
+        dw = d * (0.5 + float(aux >> 28u)) * 0.5; \
+        uint q0 = FN_NAME##_u32(boff + 2u + (u << 3u)); \
+        uint q1 = FN_NAME##_u32(boff + 6u + (u << 3u)); \
+        uint k0 = aux & 127u; \
+        uint s0 = (sKsign[k0 >> 2u] >> ((k0 & 3u) * 8u)) & 0xFFu; \
+        uint k1 = (aux >> 7u) & 127u; \
+        uint s1 = (sKsign[k1 >> 2u] >> ((k1 & 3u) * 8u)) & 0xFFu; \
+        uint k2 = (aux >> 14u) & 127u; \
+        uint s2 = (sKsign[k2 >> 2u] >> ((k2 & 3u) * 8u)) & 0xFFu; \
+        uint k3 = (aux >> 21u) & 127u; \
+        uint s3 = (sKsign[k3 >> 2u] >> ((k3 & 3u) * 8u)) & 0xFFu; \
+        w0 = uvec4(grid_neg4_dp4a(sGrid[q0 & 0xFFu], s0), \
+                   grid_neg4_dp4a(sGrid[(q0 >> 8u) & 0xFFu], s0 >> 4u), \
+                   grid_neg4_dp4a(sGrid[(q0 >> 16u) & 0xFFu], s1), \
+                   grid_neg4_dp4a(sGrid[q0 >> 24u], s1 >> 4u)); \
+        w1 = uvec4(grid_neg4_dp4a(sGrid[q1 & 0xFFu], s2), \
+                   grid_neg4_dp4a(sGrid[(q1 >> 8u) & 0xFFu], s2 >> 4u), \
+                   grid_neg4_dp4a(sGrid[(q1 >> 16u) & 0xFFu], s3), \
+                   grid_neg4_dp4a(sGrid[q1 >> 24u], s3 >> 4u)); \
+        return; \
+    } \
+    if (dt == 16u) { /* IQ4_XS: 136B / 256 (4-byte aligned) */ \
+        uint w_base = (row_base + (unit >> 3u) * 136u) >> 2u; \
+        uint u = unit & 7u; \
+        uint h0 = BUF[w_base], h1 = BUF[w_base + 1u]; \
+        float d = unpackHalf2x16(h0 & 0xFFFFu).x; \
+        uint sl_b = (h1 >> ((u >> 1u) * 8u)) & 0xFFu; \
+        uint ls = ((sl_b >> ((u & 1u) * 4u)) & 0x0Fu) | ((((h0 >> 16u) >> (2u * u)) & 3u) << 4u); \
+        dw = d * float(int(ls) - 32); \
+        uint qw = w_base + 2u + (u << 2u); \
+        unpack_iq4_pair_dp4a(BUF[qw + 0u], w0.x, w1.x); \
+        unpack_iq4_pair_dp4a(BUF[qw + 1u], w0.y, w1.y); \
+        unpack_iq4_pair_dp4a(BUF[qw + 2u], w0.z, w1.z); \
+        unpack_iq4_pair_dp4a(BUF[qw + 3u], w0.w, w1.w); \
+        return; \
+    } \
+    /* Q8_0 (3u): 34B / 32 */ \
+    uint bo = row_base + unit * 34u; \
+    dw = unpackHalf2x16(FN_NAME##_u16(bo)).x; \
+    w0 = uvec4(FN_NAME##_u32(bo +  2u), FN_NAME##_u32(bo +  6u), \
+               FN_NAME##_u32(bo + 10u), FN_NAME##_u32(bo + 14u)); \
+    w1 = uvec4(FN_NAME##_u32(bo + 18u), FN_NAME##_u32(bo + 22u), \
+               FN_NAME##_u32(bo + 26u), FN_NAME##_u32(bo + 30u)); \
+}
+
+#define SI_DEFINE_DP4A_MOE_UNIT_DOT(FN_NAME, BUF) \
+SI_DEFINE_DP4A_MOE_UNIT_UNPACK(FN_NAME##_unpack, BUF) \
+float FN_NAME(uint dt, uint row_base, uint unit, uvec4 av0, uvec4 av1, float da) { \
+    uvec4 _w0, _w1; \
+    float _dw; \
+    FN_NAME##_unpack(dt, row_base, unit, _w0, _w1, _dw); \
+    return float(dp4a_blk(_w0, _w1, av0, av1)) * (_dw * da); \
+}
+
+#define SI_VK_DP4A_ACCUM4_PAIR(AQ4, AD, WA0, WA1, DWA, WB0, WB1, DWB, UNIT, CNT, B0, B1, B2, B3, AA0, AA1, AA2, AA3, AB0, AB1, AB2, AB3) do { \
+    { \
+        uint _i0 = (B0) + (UNIT); uint _q0 = _i0 << 1u; \
+        uvec4 _x0 = (AQ4)[_q0], _x1 = (AQ4)[_q0 + 1u]; float _da = (AD)[_i0]; \
+        (AA0) = fma(float(dp4a_blk((WA0), (WA1), _x0, _x1)), (DWA) * _da, (AA0)); \
+        (AB0) = fma(float(dp4a_blk((WB0), (WB1), _x0, _x1)), (DWB) * _da, (AB0)); \
+    } \
+    if ((CNT) > 1u) { \
+        uint _i1 = (B1) + (UNIT); uint _q1 = _i1 << 1u; \
+        uvec4 _x0 = (AQ4)[_q1], _x1 = (AQ4)[_q1 + 1u]; float _da = (AD)[_i1]; \
+        (AA1) = fma(float(dp4a_blk((WA0), (WA1), _x0, _x1)), (DWA) * _da, (AA1)); \
+        (AB1) = fma(float(dp4a_blk((WB0), (WB1), _x0, _x1)), (DWB) * _da, (AB1)); \
+    } \
+    if ((CNT) > 2u) { \
+        uint _i2 = (B2) + (UNIT); uint _q2 = _i2 << 1u; \
+        uvec4 _x0 = (AQ4)[_q2], _x1 = (AQ4)[_q2 + 1u]; float _da = (AD)[_i2]; \
+        (AA2) = fma(float(dp4a_blk((WA0), (WA1), _x0, _x1)), (DWA) * _da, (AA2)); \
+        (AB2) = fma(float(dp4a_blk((WB0), (WB1), _x0, _x1)), (DWB) * _da, (AB2)); \
+    } \
+    if ((CNT) > 3u) { \
+        uint _i3 = (B3) + (UNIT); uint _q3 = _i3 << 1u; \
+        uvec4 _x0 = (AQ4)[_q3], _x1 = (AQ4)[_q3 + 1u]; float _da = (AD)[_i3]; \
+        (AA3) = fma(float(dp4a_blk((WA0), (WA1), _x0, _x1)), (DWA) * _da, (AA3)); \
+        (AB3) = fma(float(dp4a_blk((WB0), (WB1), _x0, _x1)), (DWB) * _da, (AB3)); \
+    } \
+} while (false)
 #endif
 
 

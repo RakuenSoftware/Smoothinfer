@@ -1458,6 +1458,7 @@ k_gemv_nvfp4_planar_m1_2r(const float* __restrict__ A,
                           const uint32_t* __restrict__ Sf,
                           float* __restrict__ C,
                           uint32_t N, uint32_t K, float alpha_s2, float beta) {
+    si_pdl_launch_dependents();
     const uint32_t tid  = threadIdx.x;
     const uint32_t warp = tid >> 5u;
     const uint32_t lane = tid & 31u;
@@ -1476,6 +1477,7 @@ k_gemv_nvfp4_planar_m1_2r(const float* __restrict__ A,
     const uint32_t grp0 = lane & ~3u;
     const uint32_t nb64_8 = nb64 & ~7u;
     float acc0 = 0.0f, acc1 = 0.0f;
+    si_pdl_wait();
     for (uint32_t blk = lane >> 2u; blk < nb64_8; blk += 8u) {
         const uint32_t q_off = (blk << 2u) + sb;
         const uint2 w0 = Qs[base0 + q_off];
@@ -1535,6 +1537,7 @@ k_gemv_nvfp4_planar_m1_1r(const float* __restrict__ A,
                           const uint32_t* __restrict__ Sf,
                           float* __restrict__ C,
                           uint32_t N, uint32_t K, float alpha_s2, float beta) {
+    si_pdl_launch_dependents();
     const uint32_t col = blockIdx.x;
     if (col >= N) return;
     const uint32_t tid  = threadIdx.x;
@@ -1546,6 +1549,7 @@ k_gemv_nvfp4_planar_m1_1r(const float* __restrict__ A,
     const uint32_t nb64 = K >> 6u;
     const std::size_t base = static_cast<std::size_t>(col) * (K >> 4u);
     const auto* A4 = reinterpret_cast<const float4*>(A);
+    si_pdl_wait();
 
     float acc = 0.0f;
     for (uint32_t blk = tid >> 2u; blk < nb64; blk += 32u) {
@@ -6692,6 +6696,7 @@ __device__ __forceinline__ float dt16_fma8(float acc, float4 va0, float4 va1, co
 __global__ void __launch_bounds__(128)
 k_gemv_dt16_m1_1row(const float* __restrict__ A, const uint8_t* __restrict__ B, float* __restrict__ C,
                     uint32_t N, uint32_t K, uint32_t b_is_bf16, float alpha, float beta) {
+    si_pdl_launch_dependents();
     const uint32_t tid  = threadIdx.x;
     const uint32_t warp = tid >> 5u;
     const uint32_t lane = tid & 31u;
@@ -6702,6 +6707,7 @@ k_gemv_dt16_m1_1row(const float* __restrict__ A, const uint8_t* __restrict__ B, 
     const uint4*  b8 = reinterpret_cast<const uint4*>(
         reinterpret_cast<const uint16_t*>(B) + static_cast<std::size_t>(col) * K);
     const uint32_t k8 = K >> 3u;
+    si_pdl_wait();
     float acc = 0.0f;
     for (uint32_t i = tid; i < k8; i += 128u) {
         float w[8];
@@ -6723,6 +6729,7 @@ k_gemv_dt16_m1_1row(const float* __restrict__ A, const uint8_t* __restrict__ B, 
 __global__ void __launch_bounds__(128)
 k_gemv_dt16_m1(const float* __restrict__ A, const uint8_t* __restrict__ B, float* __restrict__ C,
                uint32_t N, uint32_t K, uint32_t b_is_bf16, float alpha, float beta) {
+    si_pdl_launch_dependents();
     const uint32_t warp = threadIdx.x >> 5u;
     const uint32_t lane = threadIdx.x & 31u;
     const uint32_t col  = blockIdx.x * 4u + warp;
@@ -6732,6 +6739,7 @@ k_gemv_dt16_m1(const float* __restrict__ A, const uint8_t* __restrict__ B, float
     const uint4*  b8 = reinterpret_cast<const uint4*>(
         reinterpret_cast<const uint16_t*>(B) + static_cast<std::size_t>(col) * K);
     const uint32_t k8 = K >> 3u;
+    si_pdl_wait();
     float acc = 0.0f;
     for (uint32_t i = lane; i < k8; i += 32u) {
         float w[8];
@@ -6749,6 +6757,7 @@ k_gemv_dt16_m1(const float* __restrict__ A, const uint8_t* __restrict__ B, float
 __global__ void __launch_bounds__(128)
 k_gemv_dt16_m1_2r(const float* __restrict__ A, const uint8_t* __restrict__ B, float* __restrict__ C,
                   uint32_t N, uint32_t K, uint32_t b_is_bf16, float alpha, float beta) {
+    si_pdl_launch_dependents();
     const uint32_t warp = threadIdx.x >> 5u;
     const uint32_t lane = threadIdx.x & 31u;
     const uint32_t col0 = (blockIdx.x * 4u + warp) * 2u;
@@ -6760,6 +6769,7 @@ k_gemv_dt16_m1_2r(const float* __restrict__ A, const uint8_t* __restrict__ B, fl
     const uint4* b8_0 = reinterpret_cast<const uint4*>(b_base + static_cast<std::size_t>(col0) * K);
     const uint4* b8_1 = has1 ? reinterpret_cast<const uint4*>(b_base + static_cast<std::size_t>(col0 + 1u) * K) : b8_0;
     const uint32_t k8 = K >> 3u;
+    si_pdl_wait();
     float acc0 = 0.0f, acc1 = 0.0f;
     for (uint32_t i = lane; i < k8; i += 32u) {
         const float4 va0 = a4[i * 2u + 0u];
@@ -6877,6 +6887,7 @@ k_gemv_dt16_msmall(const float* __restrict__ A, const uint8_t* __restrict__ B, f
 __global__ void __launch_bounds__(128)
 k_gemv_fp8_m1_1row(const float* __restrict__ A, const uint8_t* __restrict__ B, float* __restrict__ C,
                    uint32_t N, uint32_t K, float alpha, float beta) {
+    si_pdl_launch_dependents();
     const uint32_t tid  = threadIdx.x;
     const uint32_t warp = tid >> 5u;
     const uint32_t lane = tid & 31u;
@@ -6886,6 +6897,7 @@ k_gemv_fp8_m1_1row(const float* __restrict__ A, const uint8_t* __restrict__ B, f
     const float4* a4 = reinterpret_cast<const float4*>(A);
     const uint4* b16 = reinterpret_cast<const uint4*>(B + static_cast<std::size_t>(col) * K);
     const uint32_t k16 = K >> 4u;
+    si_pdl_wait();
     float acc = 0.0f;
     for (uint32_t i = tid; i < k16; i += 128u) {
         const uint32_t ai = i << 2u;
@@ -6906,6 +6918,7 @@ k_gemv_fp8_m1_1row(const float* __restrict__ A, const uint8_t* __restrict__ B, f
 __global__ void __launch_bounds__(128)
 k_gemv_fp8_m1(const float* __restrict__ A, const uint8_t* __restrict__ B, float* __restrict__ C,
               uint32_t N, uint32_t K, float alpha, float beta) {
+    si_pdl_launch_dependents();
     const uint32_t warp = threadIdx.x >> 5u;
     const uint32_t lane = threadIdx.x & 31u;
     const uint32_t col  = blockIdx.x * 4u + warp;
@@ -6914,6 +6927,7 @@ k_gemv_fp8_m1(const float* __restrict__ A, const uint8_t* __restrict__ B, float*
     const float4* a4 = reinterpret_cast<const float4*>(A);
     const uint4* b16 = reinterpret_cast<const uint4*>(B + static_cast<std::size_t>(col) * K);
     const uint32_t k16 = K >> 4u;
+    si_pdl_wait();
     float acc = 0.0f;
     for (uint32_t i = lane; i < k16; i += 32u) {
         const uint32_t ai = i << 2u;
@@ -6930,6 +6944,7 @@ k_gemv_fp8_m1(const float* __restrict__ A, const uint8_t* __restrict__ B, float*
 __global__ void __launch_bounds__(128)
 k_gemv_fp8_m1_2r(const float* __restrict__ A, const uint8_t* __restrict__ B, float* __restrict__ C,
                  uint32_t N, uint32_t K, float alpha, float beta) {
+    si_pdl_launch_dependents();
     const uint32_t warp = threadIdx.x >> 5u;
     const uint32_t lane = threadIdx.x & 31u;
     const uint32_t col0 = (blockIdx.x * 4u + warp) * 2u;
@@ -6940,6 +6955,7 @@ k_gemv_fp8_m1_2r(const float* __restrict__ A, const uint8_t* __restrict__ B, flo
     const uint4* b16_0 = reinterpret_cast<const uint4*>(B + static_cast<std::size_t>(col0) * K);
     const uint4* b16_1 = has1 ? reinterpret_cast<const uint4*>(B + static_cast<std::size_t>(col0 + 1u) * K) : b16_0;
     const uint32_t k16 = K >> 4u;
+    si_pdl_wait();
     float acc0 = 0.0f, acc1 = 0.0f;
     for (uint32_t i = lane; i < k16; i += 32u) {
         const uint32_t ai = i << 2u;
@@ -10657,11 +10673,11 @@ inline bool launch_ggml_gemm(DType dt, StreamT stream, GpuMmaKind mma_kind,
             const uint32_t is_bf = (dt == DType::BF16) ? 1u : 0u;
             if (M == 1u) {
                 if (N <= 1024u) {
-                    k_gemv_dt16_m1_1row<<<N, 128u, 0, stream>>>(A, B, C, N, K, is_bf, alpha, beta);
+                    si_launch_pdl(use_pdl, dim3(N), dim3(128u), stream, k_gemv_dt16_m1_1row, A, B, C, N, K, is_bf, alpha, beta);
                 } else if (N >= 2048u) {
-                    k_gemv_dt16_m1_2r<<<(N + 7u) / 8u, 128u, 0, stream>>>(A, B, C, N, K, is_bf, alpha, beta);
+                    si_launch_pdl(use_pdl, dim3((N + 7u) / 8u), dim3(128u), stream, k_gemv_dt16_m1_2r, A, B, C, N, K, is_bf, alpha, beta);
                 } else {
-                    k_gemv_dt16_m1<<<(N + 3u) / 4u, 128u, 0, stream>>>(A, B, C, N, K, is_bf, alpha, beta);
+                    si_launch_pdl(use_pdl, dim3((N + 3u) / 4u), dim3(128u), stream, k_gemv_dt16_m1, A, B, C, N, K, is_bf, alpha, beta);
                 }
                 return true;
             }
@@ -10676,11 +10692,11 @@ inline bool launch_ggml_gemm(DType dt, StreamT stream, GpuMmaKind mma_kind,
             ((reinterpret_cast<uintptr_t>(A) | reinterpret_cast<uintptr_t>(B)) & 15u) == 0u) {
             if (M == 1u) {
                 if (N <= 1024u) {
-                    k_gemv_fp8_m1_1row<<<N, 128u, 0, stream>>>(A, B, C, N, K, alpha, beta);
+                    si_launch_pdl(use_pdl, dim3(N), dim3(128u), stream, k_gemv_fp8_m1_1row, A, B, C, N, K, alpha, beta);
                 } else if (N >= 2048u) {
-                    k_gemv_fp8_m1_2r<<<(N + 7u) / 8u, 128u, 0, stream>>>(A, B, C, N, K, alpha, beta);
+                    si_launch_pdl(use_pdl, dim3((N + 7u) / 8u), dim3(128u), stream, k_gemv_fp8_m1_2r, A, B, C, N, K, alpha, beta);
                 } else {
-                    k_gemv_fp8_m1<<<(N + 3u) / 4u, 128u, 0, stream>>>(A, B, C, N, K, alpha, beta);
+                    si_launch_pdl(use_pdl, dim3((N + 3u) / 4u), dim3(128u), stream, k_gemv_fp8_m1, A, B, C, N, K, alpha, beta);
                 }
                 return true;
             }

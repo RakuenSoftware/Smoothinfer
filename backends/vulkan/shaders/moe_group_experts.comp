@@ -1,0 +1,132 @@
+#version 450
+
+// GPU-side Expert Grouping for Grouped DP4A MoE Prefill (E <= 512, 1 WG of 256 threads, 0 host syncs):
+// - Groups valid (m, k) slots by expert ID into fixed-size batches of up to 4 slots per task.
+// - Writes TaskBuf[task * 6 + {0..5}] = { eid, cnt, s0, s1, s2, s3 } and 24-byte VkDispatchIndirectCommand[2].
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer BufTopIds    { int  TopIds[]; };
+layout(set = 0, binding = 1) buffer BufSlotList           { uint SlotList[]; };
+layout(set = 0, binding = 2) writeonly buffer BufTasks    { uint TaskBuf[]; };
+layout(set = 0, binding = 3) writeonly buffer BufIndirect { uint IndirectBuf[]; };
+
+layout(push_constant) uniform Push {
+    uint M;
+    uint E;
+    uint top_k;
+    uint gx_gu;
+    uint gx_dn;
+} pc;
+
+shared uint s_cnt[512];
+shared uint s_off[512];
+shared uint s_cur[512];
+shared uint s_toff[512];
+shared uint s_blk_c[16];
+shared uint s_blk_t[16];
+shared uint s_total_tasks;
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint total_slots = pc.M * pc.top_k;
+
+    // 1. Clear per-expert histogram (512 entries across 256 threads).
+    s_cnt[tid]        = 0u;
+    s_cnt[tid + 256u] = 0u;
+    barrier();
+
+    // 2. Count occurrences of each expert ID.
+    for (uint i = tid; i < total_slots; i += 256u) {
+        int e = TopIds[i];
+        if (e >= 0 && uint(e) < pc.E) {
+            atomicAdd(s_cnt[uint(e)], 1u);
+        }
+    }
+    barrier();
+
+    // 3. Subgroup-size-agnostic 2-level exclusive prefix sum over 512 experts (16 blocks of 32).
+    if (tid < 16u) {
+        uint base = tid * 32u;
+        uint sc = 0u;
+        uint st = 0u;
+        for (uint j = 0u; j < 32u; ++j) {
+            uint c = s_cnt[base + j];
+            sc += c;
+            st += (c + 3u) >> 2u;
+        }
+        s_blk_c[tid] = sc;
+        s_blk_t[tid] = st;
+    }
+    barrier();
+
+    if (tid == 0u) {
+        uint ac = 0u;
+        uint at = 0u;
+        for (uint b = 0u; b < 16u; ++b) {
+            uint c = s_blk_c[b];
+            uint t = s_blk_t[b];
+            s_blk_c[b] = ac;
+            s_blk_t[b] = at;
+            ac += c;
+            at += t;
+        }
+        s_total_tasks = at;
+    }
+    barrier();
+
+    if (tid < 16u) {
+        uint base = tid * 32u;
+        uint ac = s_blk_c[tid];
+        uint at = s_blk_t[tid];
+        for (uint j = 0u; j < 32u; ++j) {
+            uint idx = base + j;
+            uint c = s_cnt[idx];
+            s_off[idx]  = ac;
+            s_cur[idx]  = ac;
+            s_toff[idx] = at;
+            ac += c;
+            at += (c + 3u) >> 2u;
+        }
+    }
+    barrier();
+
+    // 4. Scatter slot indices grouped by expert into SlotList[].
+    for (uint i = tid; i < total_slots; i += 256u) {
+        int e = TopIds[i];
+        if (e >= 0 && uint(e) < pc.E) {
+            uint pos = atomicAdd(s_cur[uint(e)], 1u);
+            SlotList[pos] = i;
+        }
+    }
+    barrier();
+
+    // 5. Emit up-to-4-token tasks per expert.
+    for (uint e = tid; e < pc.E; e += 256u) {
+        uint c = s_cnt[e];
+        if (c == 0u) continue;
+        uint base = s_off[e];
+        uint tb   = s_toff[e];
+        uint nt   = (c + 3u) >> 2u;
+        for (uint j = 0u; j < nt; ++j) {
+            uint start = j * 4u;
+            uint n = min(4u, c - start);
+            uint o = (tb + j) * 6u;
+            TaskBuf[o + 0u] = e;
+            TaskBuf[o + 1u] = n;
+            TaskBuf[o + 2u] = SlotList[base + start + 0u];
+            TaskBuf[o + 3u] = (n > 1u) ? SlotList[base + start + 1u] : 0u;
+            TaskBuf[o + 4u] = (n > 2u) ? SlotList[base + start + 2u] : 0u;
+            TaskBuf[o + 5u] = (n > 3u) ? SlotList[base + start + 3u] : 0u;
+        }
+    }
+
+    if (tid == 0u) {
+        uint nt = s_total_tasks;
+        IndirectBuf[0u] = pc.gx_gu;
+        IndirectBuf[1u] = nt;
+        IndirectBuf[2u] = 1u;
+        IndirectBuf[3u] = pc.gx_dn;
+        IndirectBuf[4u] = nt;
+        IndirectBuf[5u] = 1u;
+    }
+}

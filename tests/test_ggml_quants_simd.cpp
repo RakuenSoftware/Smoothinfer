@@ -3881,6 +3881,66 @@ int main() {
                     const double ry = rel_err(cy6, gy6), rh = rel_err(ch, gh);
                     std::printf("  [cuda PDL M=1 dependent chain (3x HC+Q8+F32+MoE+Q5+Sig+Q6)] y_rel=%.2e h_rel=%.2e\n", ry, rh);
                     check(ry < 3e-2 && rh < 3e-2, "cuda PDL dependent chain parity");
+
+                    // Persistent CUDA PDL M=1 dense FP8 + BF16 + norms + silu_mul dependent chain parity test:
+                    // Chains op_rmsnorm -> op_gemm(FP8_E4M3) gate/up -> op_silu_mul -> op_gemm(FP8_E4M3) down ->
+                    // op_postnorm_add_rmsnorm -> op_gemm(BF16) -> op_add_rmsnorm across 3 iterations!
+                    {
+                        const uint32_t Hf = 512u, FFf = 1024u;
+                        std::vector<float> h0(Hf), wp(Hf), wn(Hf);
+                        for (auto& v : h0) v = dp(rngp);
+                        for (auto& v : wp) v = 0.8f + dp(rngp) * 0.2f;
+                        for (auto& v : wn) v = 0.8f + dp(rngp) * 0.2f;
+                        std::vector<uint8_t> wg_fp8(static_cast<std::size_t>(FFf) * Hf);
+                        std::vector<uint8_t> wu_fp8(static_cast<std::size_t>(FFf) * Hf);
+                        std::vector<uint8_t> wd_fp8(static_cast<std::size_t>(Hf) * FFf);
+                        std::vector<uint16_t> wo_bf16(static_cast<std::size_t>(Hf) * Hf);
+                        for (std::size_t i = 0; i < wg_fp8.size(); ++i) {
+                            wg_fp8[i] = static_cast<uint8_t>((i * 29u + 7u) & 0x5Fu);
+                            wu_fp8[i] = static_cast<uint8_t>((i * 43u + 13u) & 0x5Fu);
+                        }
+                        for (std::size_t i = 0; i < wd_fp8.size(); ++i) wd_fp8[i] = static_cast<uint8_t>((i * 19u + 3u) & 0x5Fu);
+                        for (std::size_t i = 0; i < wo_bf16.size(); ++i) {
+                            float v = dp(rngp) * 0.25f;
+                            uint32_t u; std::memcpy(&u, &v, 4);
+                            wo_bf16[i] = static_cast<uint16_t>(u >> 16);
+                        }
+                        auto run_fp8_chain = [&](si::Device& dev, std::vector<float>& out_h, std::vector<float>& out_y) {
+                            auto& st = dev.default_stream();
+                            auto bh = *dev.allocate(Hf * 4), bhn = *dev.allocate(Hf * 4), by = *dev.allocate(Hf * 4);
+                            auto bwp = *dev.allocate(Hf * 4), bwn = *dev.allocate(Hf * 4);
+                            auto bg = *dev.allocate(FFf * 4), bu = *dev.allocate(FFf * 4), ba = *dev.allocate(FFf * 4);
+                            auto bd = *dev.allocate(Hf * 4), bo = *dev.allocate(Hf * 4);
+                            auto bwg = *dev.allocate(wg_fp8.size()), bwu = *dev.allocate(wu_fp8.size());
+                            auto bwd = *dev.allocate(wd_fp8.size()), bwo = *dev.allocate(wo_bf16.size() * 2);
+                            check(dev.copy_to_device(*bh, 0, h0.data(), Hf * 4).is_ok(), "pdl fp8 h0");
+                            check(dev.copy_to_device(*bwp, 0, wp.data(), Hf * 4).is_ok(), "pdl fp8 wp");
+                            check(dev.copy_to_device(*bwn, 0, wn.data(), Hf * 4).is_ok(), "pdl fp8 wn");
+                            check(dev.copy_to_device(*bwg, 0, wg_fp8.data(), wg_fp8.size()).is_ok(), "pdl fp8 wg");
+                            check(dev.copy_to_device(*bwu, 0, wu_fp8.data(), wu_fp8.size()).is_ok(), "pdl fp8 wu");
+                            check(dev.copy_to_device(*bwd, 0, wd_fp8.data(), wd_fp8.size()).is_ok(), "pdl fp8 wd");
+                            check(dev.copy_to_device(*bwo, 0, wo_bf16.data(), wo_bf16.size() * 2).is_ok(), "pdl fp8 wo");
+                            check(dev.op_rmsnorm(st, *bh, *bwn, *by, {.rows = 1u, .cols = Hf, .eps = 1e-6f, .add_one = true}).is_ok(), "pdl fp8 rms0");
+                            for (int rep = 0; rep < 3; ++rep) {
+                                check(dev.op_gemm(st, *by, *bwg, *bg, {.M = 1u, .N = FFf, .K = Hf, .trans_b = true, .alpha = 0.05f, .b_dtype = si::DType::FP8_E4M3}).is_ok(), "pdl fp8 g");
+                                check(dev.op_gemm(st, *by, *bwu, *bu, {.M = 1u, .N = FFf, .K = Hf, .trans_b = true, .alpha = 0.05f, .b_dtype = si::DType::FP8_E4M3}).is_ok(), "pdl fp8 u");
+                                check(dev.op_silu_mul(st, *bg, *bu, *ba, {.count = FFf, .gelu = (rep == 1)}).is_ok(), "pdl fp8 act");
+                                check(dev.op_gemm(st, *ba, *bwd, *bd, {.M = 1u, .N = Hf, .K = FFf, .trans_b = true, .alpha = 0.05f, .b_dtype = si::DType::FP8_E4M3}).is_ok(), "pdl fp8 d");
+                                check(dev.op_postnorm_add_rmsnorm(st, *bh, *bd, *bwp, *bwn, *bhn, *by, 1u, Hf, 1e-6f, true, 1e-6f, true).is_ok(), "pdl fp8 postnorm");
+                                check(dev.op_gemm(st, *by, *bwo, *bo, {.M = 1u, .N = Hf, .K = Hf, .trans_b = true, .b_dtype = si::DType::BF16}).is_ok(), "pdl fp8 bf16");
+                                check(dev.op_add_rmsnorm(st, *bhn, *bo, *bwn, *bh, *by, {.rows = 1u, .cols = Hf, .eps = 1e-6f, .add_one = false}).is_ok(), "pdl fp8 addrms");
+                            }
+                            out_h.resize(Hf); out_y.resize(Hf);
+                            check(dev.copy_from_device(out_h.data(), *bh, 0, Hf * 4).is_ok(), "pdl fp8 rh");
+                            check(dev.copy_from_device(out_y.data(), *by, 0, Hf * 4).is_ok(), "pdl fp8 ry");
+                        };
+                        std::vector<float> chf, cyf, ghf, gyf;
+                        run_fp8_chain(*cpu, chf, cyf);
+                        run_fp8_chain(*cuda, ghf, gyf);
+                        const double rhf = rel_err(chf, ghf), ryf = rel_err(cyf, gyf);
+                        std::printf("  [cuda PDL M=1 dense FP8+BF16+norms chain] h_rel=%.2e y_rel=%.2e\n", rhf, ryf);
+                        check(rhf < 1e-4 && ryf < 1e-4, "cuda PDL FP8+BF16+norms chain parity");
+                    }
                 }
             }
         }

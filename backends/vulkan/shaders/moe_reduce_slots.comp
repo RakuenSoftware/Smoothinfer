@@ -1,0 +1,33 @@
+#version 450
+
+// Vectorized vec4 Top-K Slot Reduction for Grouped MoE Down-Proj (H divisible by 4):
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer BufTopIds { int  TopIds[]; };
+layout(set = 0, binding = 1) readonly buffer BufTmp    { vec4 TmpOut4[]; };
+layout(set = 0, binding = 2) buffer BufOut             { vec4 Out4[]; };
+
+layout(push_constant) uniform Push {
+    uint M;
+    uint H4;
+    uint top_k;
+    uint accumulate;
+} pc;
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    uint total = pc.M * pc.H4;
+    if (idx >= total) return;
+
+    uint m  = idx / pc.H4;
+    uint h4 = idx - m * pc.H4;
+    vec4 sum = vec4(0.0);
+    uint slot_base = m * pc.top_k;
+    for (uint k = 0u; k < pc.top_k; ++k) {
+        uint slot = slot_base + k;
+        if (TopIds[slot] >= 0) {
+            sum += TmpOut4[slot * pc.H4 + h4];
+        }
+    }
+    Out4[idx] = (pc.accumulate != 0u) ? (Out4[idx] + sum) : sum;
+}

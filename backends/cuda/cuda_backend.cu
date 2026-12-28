@@ -846,7 +846,8 @@ public:
         if ((p.count & 31u) == 0u && p.count <= 12u * 32768u) {
             if (RadGgmlQ8_1* y_q8 = q8_preq_prepare(p.count)) {
                 const uint32_t count4 = p.count >> 2u;
-                si::gpu::k_silu_mul_q8<<<(count4 + 255u) / 256u, 256u, 0, stream_->handle()>>>(
+                si::gpu::si_launch_pdl(has_pdl_ && p.count <= 65536u, dim3((count4 + 255u) / 256u), dim3(256u), stream_->handle(),
+                    si::gpu::k_silu_mul_q8,
                     static_cast<const float*>(gate.native_handle()),
                     static_cast<const float*>(up.native_handle()),
                     static_cast<float*>(y.native_handle()), y_q8, count4, p.gelu ? 1u : 0u);
@@ -855,7 +856,8 @@ public:
             }
         }
         q8_preq_invalidate(y);
-        k_silu_mul<<<(p.count + 255u) / 256u, 256u, 0, stream_->handle()>>>(
+        si::gpu::si_launch_pdl(has_pdl_ && p.count <= 65536u, dim3((p.count + 255u) / 256u), dim3(256u), stream_->handle(),
+            k_silu_mul,
             static_cast<const float*>(gate.native_handle()),
             static_cast<const float*>(up.native_handle()),
             static_cast<float*>(y.native_handle()), p.count, p.gelu ? 1u : 0u);
@@ -978,11 +980,12 @@ public:
         if (p.rows <= 12u && (p.cols & 31u) == 0u) {
             y_q8 = q8_preq_prepare(elems);
         }
-        k_rmsnorm<<<p.rows, blk, 0, stream_->handle()>>>(
+        si::gpu::si_launch_pdl(has_pdl_ && p.rows == 1u, dim3(p.rows), dim3(blk), stream_->handle(),
+            k_rmsnorm,
             static_cast<const float*>(x.native_handle()),
             static_cast<const float*>(w.native_handle()),
             static_cast<float*>(y.native_handle()), p.rows, p.cols, p.eps, p.add_one ? 1u : 0u,
-            0u, 0u, nullptr, y_q8);
+            0u, 0u, static_cast<uint2*>(nullptr), y_q8);
         if (y_q8) q8_preq_commit(y, elems);
         else q8_preq_invalidate(y);
         return check_launch();
@@ -1000,13 +1003,14 @@ public:
             h_out.native_handle() != y_norm.native_handle()) {
             y_q8 = q8_preq_prepare(elems);
         }
-        k_add_rmsnorm<<<p.rows, blk, 0, stream_->handle()>>>(
+        si::gpu::si_launch_pdl(has_pdl_ && p.rows == 1u, dim3(p.rows), dim3(blk), stream_->handle(),
+            k_add_rmsnorm,
             static_cast<const float*>(a.native_handle()),
             static_cast<const float*>(b.native_handle()),
             static_cast<const float*>(w.native_handle()),
             static_cast<float*>(h_out.native_handle()),
             static_cast<float*>(y_norm.native_handle()),
-            p.rows, p.cols, p.eps, p.add_one ? 1u : 0u, nullptr, y_q8);
+            p.rows, p.cols, p.eps, p.add_one ? 1u : 0u, static_cast<uint2*>(nullptr), y_q8);
         q8_preq_invalidate(h_out);
         if (y_q8) q8_preq_commit(y_norm, elems);
         else q8_preq_invalidate(y_norm);
@@ -1027,7 +1031,8 @@ public:
         if (rows <= 12u && (cols & 31u) == 0u && h_out.native_handle() != y_norm.native_handle()) {
             y_q8 = q8_preq_prepare(elems);
         }
-        k_postnorm_add_rmsnorm<<<rows, blk, 0, stream_->handle()>>>(
+        si::gpu::si_launch_pdl(has_pdl_ && rows == 1u, dim3(rows), dim3(blk), stream_->handle(),
+            k_postnorm_add_rmsnorm,
             static_cast<const float*>(a.native_handle()),
             static_cast<const float*>(b.native_handle()),
             static_cast<const float*>(w_post.native_handle()),
@@ -1035,7 +1040,7 @@ public:
             static_cast<float*>(h_out.native_handle()),
             static_cast<float*>(y_norm.native_handle()),
             rows, cols, post_eps, post_add_one ? 1u : 0u, next_eps, next_add_one ? 1u : 0u,
-            nullptr, y_q8);
+            static_cast<uint2*>(nullptr), y_q8);
         q8_preq_invalidate(h_out);
         if (y_q8) q8_preq_commit(y_norm, elems);
         else q8_preq_invalidate(y_norm);
@@ -1273,10 +1278,12 @@ public:
                 auto* c_ptr = static_cast<float*>(c.native_handle());
                 if (p.M == 1u) {
                     if (p.N <= 512u) {
-                        si::gpu::k_gemv_nvfp4_planar_m1_1r<<<p.N, 128u, 0, stream_->handle()>>>(
+                        si::gpu::si_launch_pdl(has_pdl_, dim3(p.N), dim3(128u), stream_->handle(),
+                            si::gpu::k_gemv_nvfp4_planar_m1_1r,
                             a_ptr, cb.nvfp4_qs_ptr(), cb.nvfp4_sf_ptr(), c_ptr, p.N, p.K, alpha_s2, p.beta);
                     } else {
-                        si::gpu::k_gemv_nvfp4_planar_m1_2r<<<(p.N + 7u) / 8u, 128u, 0, stream_->handle()>>>(
+                        si::gpu::si_launch_pdl(has_pdl_, dim3((p.N + 7u) / 8u), dim3(128u), stream_->handle(),
+                            si::gpu::k_gemv_nvfp4_planar_m1_2r,
                             a_ptr, cb.nvfp4_qs_ptr(), cb.nvfp4_sf_ptr(), c_ptr, p.N, p.K, alpha_s2, p.beta);
                     }
                     return check_launch();

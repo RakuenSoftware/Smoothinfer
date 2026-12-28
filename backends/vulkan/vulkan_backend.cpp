@@ -75,6 +75,10 @@
 #include "moe_down_reduce_quant_spv.hpp"
 #include "moe_gate_up_act_dp4a_spv.hpp"
 #include "moe_down_reduce_dp4a_spv.hpp"
+#include "moe_group_experts_spv.hpp"
+#include "moe_gate_up_grouped_dp4a_spv.hpp"
+#include "moe_down_grouped_dp4a_spv.hpp"
+#include "moe_reduce_slots_spv.hpp"
 #include "silu_mul_f16_spv.hpp"
 #include "silu_mul_spv.hpp"
 #include "softmax_spv.hpp"
@@ -239,6 +243,10 @@ public:
             moe_act_.reset();
             moe_act_q8_.reset();
             moe_act_d_.reset();
+            moe_slot_list_.reset();
+            moe_task_buf_.reset();
+            moe_indirect_buf_.reset();
+            moe_tmp_out_.reset();
             shexp_top_ids_.reset();
             shexp_top_w_.reset();
             shexp_act_.reset();
@@ -309,16 +317,22 @@ public:
             destroy_pipeline(pipe_hc_down_inj_split_q8_0_);
             destroy_pipeline(pipe_hc_up_mix_q8_0_);
             destroy_pipeline(pipe_moe_topk_softmax_);
+            destroy_pipeline(pipe_moe_group_experts_);
+            destroy_pipeline(pipe_moe_reduce_slots_);
             destroy_pipeline(pipe_moe_gate_up_act_nvfp4_);
             destroy_pipeline(pipe_moe_down_reduce_nvfp4_);
             for (auto& [_, p] : moe_gu_quant_pipes_) destroy_pipeline(p);
             for (auto& [_, p] : moe_dn_quant_pipes_) destroy_pipeline(p);
             for (auto& [_, p] : moe_gu_dp4a_pipes_) destroy_pipeline(p);
             for (auto& [_, p] : moe_dn_dp4a_pipes_) destroy_pipeline(p);
+            for (auto& [_, p] : moe_gu_grp_dp4a_pipes_) destroy_pipeline(p);
+            for (auto& [_, p] : moe_dn_grp_dp4a_pipes_) destroy_pipeline(p);
             moe_gu_quant_pipes_.clear();
             moe_dn_quant_pipes_.clear();
             moe_gu_dp4a_pipes_.clear();
             moe_dn_dp4a_pipes_.clear();
+            moe_gu_grp_dp4a_pipes_.clear();
+            moe_dn_grp_dp4a_pipes_.clear();
             if (pipe_cache_ != VK_NULL_HANDLE) vkDestroyPipelineCache(device_, pipe_cache_, nullptr);
             if (fence_ != VK_NULL_HANDLE) vkDestroyFence(device_, fence_, nullptr);
             if (desc_pool_ != VK_NULL_HANDLE) vkDestroyDescriptorPool(device_, desc_pool_, nullptr);
@@ -769,6 +783,11 @@ public:
                                 5, 16, pipe_moe_down_reduce_nvfp4_, moe_req_sg, {{1u, moe_wg_x}}).is_ok();
         }
         has_moe_quant_ = has_moe_topk && has_fast_sg_gemv_;
+        has_moe_grouped_ = has_moe_quant_ && has_dp4a_q8_ &&
+            create_pipeline(spirv::moe_group_experts_spv, spirv::moe_group_experts_spv_words,
+                            4, 20, pipe_moe_group_experts_).is_ok() &&
+            create_pipeline(spirv::moe_reduce_slots_spv, spirv::moe_reduce_slots_spv_words,
+                            3, 16, pipe_moe_reduce_slots_).is_ok();
 
         // Populate DeviceInfo.
         info_.id = "vulkan:" + std::to_string(index_);
@@ -2023,7 +2042,13 @@ public:
         const bool use_dp4a_dn = has_dp4a_q8_ && is_dp4a_moe_dt(p.down_dtype);
         const bool use_dp4a_sh = has_shexp && has_dp4a_q8_ && is_dp4a_moe_dt(p.shexp_dtype);
 
-        const uint32_t moe_rows_wg = moe_quant_wg_y() * 2u;
+        const uint32_t moe_wg_y = moe_quant_wg_y();
+        const uint32_t moe_rows_wg = moe_wg_y * 2u;
+        static const bool disable_moe_group = []() {
+            const char* v = std::getenv("SI_VK_DISABLE_MOE_GROUP");
+            return v && v[0] == '1';
+        }();
+        const bool use_grouped_dp4a = !disable_moe_group && has_moe_grouped_ && use_dp4a_gu && use_dp4a_dn && (p.M >= 4u);
         struct QGuPush { uint32_t M, H, FF, top_k, gate_dt, up_dt, use_gelu; } qgpc{
             p.M, p.H, p.FF, p.top_k, g_dt, u_dt, p.gelu ? 1u : 0u
         };
@@ -2032,7 +2057,31 @@ public:
             st = ensure_a_q8_1(x, static_cast<std::size_t>(p.M) * p.H);
             if (!st) return st;
         }
-        if (use_dp4a_gu) {
+        if (use_grouped_dp4a) {
+            const std::size_t total_slots = static_cast<std::size_t>(p.M) * p.top_k;
+            if (Status est = ensure_buf(moe_slot_list_, total_slots * sizeof(uint32_t)); !est) return est;
+            if (Status est = ensure_buf(moe_task_buf_, total_slots * 6u * sizeof(uint32_t)); !est) return est;
+            if (Status est = ensure_buf(moe_indirect_buf_, 6u * sizeof(uint32_t)); !est) return est;
+            const uint32_t gx_gu = (p.FF + moe_rows_wg - 1u) / moe_rows_wg;
+            const uint32_t gx_dn = (p.H + moe_rows_wg - 1u) / moe_rows_wg;
+            struct GrpPush { uint32_t M, E, top_k, gx_gu, gx_dn; } grp_pc{
+                p.M, p.num_experts, p.top_k, gx_gu, gx_dn
+            };
+            st = dispatch_compute(pipe_moe_group_experts_,
+                                  {top_ids_buf, moe_slot_list_.get(), moe_task_buf_.get(), moe_indirect_buf_.get()},
+                                  &grp_pc, sizeof(grp_pc), 1u, 1u, 1u, (1u << 1) | (1u << 2) | (1u << 3));
+            if (!st) return st;
+
+            auto gu_pipe_or = get_or_create_moe_gu_grp_dp4a_pipe(g_dt, u_dt);
+            if (!gu_pipe_or) return gu_pipe_or.status();
+            struct GrpGuPush { uint32_t H, FF, top_k, gate_dt, up_dt, use_gelu; } ggpc{
+                p.H, p.FF, p.top_k, g_dt, u_dt, p.gelu ? 1u : 0u
+            };
+            st = dispatch_compute(**gu_pipe_or,
+                                  {a_q8_buf_.get(), a_q8_d_buf_.get(), moe_task_buf_.get(), &gate_exps, &up_exps,
+                                   moe_act_.get(), iq_lut_buf_.get()},
+                                  &ggpc, sizeof(ggpc), 0u, 0u, 0u, 1u << 5, 0u, moe_indirect_buf_.get(), 0u);
+        } else if (use_dp4a_gu) {
             auto gu_pipe_or = get_or_create_moe_gu_dp4a_pipe(g_dt, u_dt);
             if (!gu_pipe_or) return gu_pipe_or.status();
             st = dispatch_compute(**gu_pipe_or,
@@ -2095,7 +2144,28 @@ public:
         struct QDnPush { uint32_t M, H, FF, top_k, down_dt, accumulate; } qdpc{
             p.M, p.H, p.FF, p.top_k, d_dt, p.accumulate_out ? 1u : 0u
         };
-        if (use_dp4a_dn) {
+        if (use_grouped_dp4a) {
+            const std::size_t act_elems = static_cast<std::size_t>(p.M) * p.top_k * p.FF;
+            const std::size_t tmp_bytes = static_cast<std::size_t>(p.M) * p.top_k * p.H * sizeof(float);
+            if (Status qst = quantize_buf_q8_1(*moe_act_, act_elems, moe_act_q8_, moe_act_d_); !qst) return qst;
+            if (Status est = ensure_buf(moe_tmp_out_, tmp_bytes); !est) return est;
+            auto dn_pipe_or = get_or_create_moe_dn_grp_dp4a_pipe(d_dt);
+            if (!dn_pipe_or) return dn_pipe_or.status();
+            struct GrpDnPush { uint32_t H, FF, down_dt; } gdpc{ p.H, p.FF, d_dt };
+            st = dispatch_compute(**dn_pipe_or,
+                                  {moe_act_q8_.get(), moe_act_d_.get(), moe_task_buf_.get(), top_w_buf, &down_exps,
+                                   moe_tmp_out_.get(), iq_lut_buf_.get()},
+                                  &gdpc, sizeof(gdpc), 0u, 0u, 0u, 1u << 5, 0u,
+                                  moe_indirect_buf_.get(), 3u * sizeof(uint32_t));
+            if (!st) return st;
+            const uint32_t H4 = p.H >> 2u;
+            struct RedPush { uint32_t M, H4, top_k, accumulate; } rpc{
+                p.M, H4, p.top_k, p.accumulate_out ? 1u : 0u
+            };
+            st = dispatch_compute(pipe_moe_reduce_slots_,
+                                  {top_ids_buf, moe_tmp_out_.get(), &out},
+                                  &rpc, sizeof(rpc), (p.M * H4 + 255u) / 256u, 1u, 1u, 1u << 2);
+        } else if (use_dp4a_dn) {
             const std::size_t act_elems = static_cast<std::size_t>(p.M) * p.top_k * p.FF;
             if (Status qst = quantize_buf_q8_1(*moe_act_, act_elems, moe_act_q8_, moe_act_d_); !qst) return qst;
             auto dn_pipe_or = get_or_create_moe_dn_dp4a_pipe(d_dt);
@@ -2398,7 +2468,9 @@ private:
                             const void* push_data, uint32_t push_size,
                             uint32_t gx, uint32_t gy, uint32_t gz,
                             uint32_t write_mask = 0xFFFFFFFFu,
-                            uint64_t work_units = 0) {
+                            uint64_t work_units = 0,
+                            const Buffer* indirect_buf = nullptr,
+                            VkDeviceSize indirect_offset = 0) {
         if (buffers.size() != pipe.num_bindings) {
             return Status::invalid_argument("Vulkan dispatch binding count mismatch");
         }
@@ -2458,15 +2530,27 @@ private:
             vkUpdateDescriptorSets(device_, static_cast<uint32_t>(buffers.size()), writes, 0, nullptr);
         }
 
+        VkBuffer vk_ind = VK_NULL_HANDLE;
+        if (indirect_buf != nullptr) {
+            const auto* ivb = dynamic_cast<const VulkanBuffer*>(indirect_buf);
+            if (!ivb) return Status::invalid_argument("Non-Vulkan indirect buffer passed to VulkanDevice");
+            vk_ind = ivb->vk_buffer();
+            if (contains_buf(dirty_write_bufs_, vk_ind)) need_barrier = true;
+        }
+
         // Emit compute barrier ONLY on actual RAW/WAW/WAR buffer hazards so independent Q/K/V and gate/up GEMMs overlap!
         if (need_barrier) {
             VkMemoryBarrier mb{};
             mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
             mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-            mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+            mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+                               (vk_ind != VK_NULL_HANDLE ? VkAccessFlags(VK_ACCESS_INDIRECT_COMMAND_READ_BIT) : VkAccessFlags(0u));
+            const VkPipelineStageFlags dst_stage =
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+                (vk_ind != VK_NULL_HANDLE ? VkPipelineStageFlags(VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT) : VkPipelineStageFlags(0u));
             vkCmdPipelineBarrier(cmd_buf_,
                                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                 dst_stage,
                                  0, 1, &mb, 0, nullptr, 0, nullptr);
             dirty_write_bufs_.clear();
             pending_read_bufs_.clear();
@@ -2487,7 +2571,12 @@ private:
             vkCmdPushConstants(cmd_buf_, pipe.layout, VK_SHADER_STAGE_COMPUTE_BIT,
                                0, push_size, push_data);
         }
-        vkCmdDispatch(cmd_buf_, gx, gy, gz);
+        if (vk_ind != VK_NULL_HANDLE) {
+            vkCmdDispatchIndirect(cmd_buf_, vk_ind, indirect_offset);
+            if (!contains_buf(pending_read_bufs_, vk_ind)) pending_read_bufs_.push_back(vk_ind);
+        } else {
+            vkCmdDispatch(cmd_buf_, gx, gy, gz);
+        }
 
         for (std::size_t i = 0; i < buffers.size(); ++i) {
             const VkBuffer vk_b = buf_infos[i].buffer;
@@ -2646,12 +2735,16 @@ private:
     PipelineBundle pipe_hc_down_inj_split_q8_0_{};
     PipelineBundle pipe_hc_up_mix_q8_0_{};
     PipelineBundle pipe_moe_topk_softmax_{};
+    PipelineBundle pipe_moe_group_experts_{};
+    PipelineBundle pipe_moe_reduce_slots_{};
     PipelineBundle pipe_moe_gate_up_act_nvfp4_{};
     PipelineBundle pipe_moe_down_reduce_nvfp4_{};
     std::unordered_map<uint64_t, PipelineBundle> moe_gu_quant_pipes_;
     std::unordered_map<uint32_t, PipelineBundle> moe_dn_quant_pipes_;
     std::unordered_map<uint64_t, PipelineBundle> moe_gu_dp4a_pipes_;
     std::unordered_map<uint32_t, PipelineBundle> moe_dn_dp4a_pipes_;
+    std::unordered_map<uint64_t, PipelineBundle> moe_gu_grp_dp4a_pipes_;
+    std::unordered_map<uint32_t, PipelineBundle> moe_dn_grp_dp4a_pipes_;
 
     uint32_t moe_quant_wg_y() const noexcept {
         // 8 subgroups/WG on SIMD8/16 Intel Xe hits 100% subslice thread occupancy (56/8=7 WGs) and halves SLM LUT reloads.
@@ -2669,7 +2762,8 @@ private:
         bci.size = size;
         bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
                     VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
-                    VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+                    VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                    VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
         bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
 
         const VkResult r = vkCreateBuffer(device_, &bci, nullptr, &out_buf);
@@ -2761,13 +2855,31 @@ private:
             moe_dn_dp4a_pipes_, d_dt, spirv::moe_down_reduce_dp4a_spv, spirv::moe_down_reduce_dp4a_spv_words,
             7, 24, {{1u, gemv_sg_}, {2u, d_dt}, {4u, moe_quant_wg_y()}});
     }
+
+    StatusOr<const PipelineBundle*> get_or_create_moe_gu_grp_dp4a_pipe(uint32_t g_dt, uint32_t u_dt) {
+        const uint64_t key = (static_cast<uint64_t>(g_dt) << 32u) | u_dt;
+        return get_or_create_cached_pipe(
+            moe_gu_grp_dp4a_pipes_, key, spirv::moe_gate_up_grouped_dp4a_spv, spirv::moe_gate_up_grouped_dp4a_spv_words,
+            7, 24, {{1u, gemv_sg_}, {2u, g_dt}, {3u, u_dt}, {4u, moe_quant_wg_y()}});
+    }
+
+    StatusOr<const PipelineBundle*> get_or_create_moe_dn_grp_dp4a_pipe(uint32_t d_dt) {
+        return get_or_create_cached_pipe(
+            moe_dn_grp_dp4a_pipes_, d_dt, spirv::moe_down_grouped_dp4a_spv, spirv::moe_down_grouped_dp4a_spv_words,
+            7, 12, {{1u, gemv_sg_}, {2u, d_dt}, {4u, moe_quant_wg_y()}});
+    }
     bool has_moe_nvfp4_ = false;
     bool has_moe_quant_ = false;
+    bool has_moe_grouped_ = false;
     BufferPtr moe_top_ids_;
     BufferPtr moe_top_w_;
     BufferPtr moe_act_;
     BufferPtr moe_act_q8_;
     BufferPtr moe_act_d_;
+    BufferPtr moe_slot_list_;
+    BufferPtr moe_task_buf_;
+    BufferPtr moe_indirect_buf_;
+    BufferPtr moe_tmp_out_;
     BufferPtr shexp_top_ids_;
     BufferPtr shexp_top_w_;
     BufferPtr shexp_act_;
