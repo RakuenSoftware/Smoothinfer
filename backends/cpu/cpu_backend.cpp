@@ -735,27 +735,10 @@ public:
     }
 
     Status op_hc_norm(Stream&, const Buffer& h, const Buffer& w, Buffer& n_out, const HcParams& p) override {
-        if (p.tokens == 0u || p.hidden_dim == 0u || p.hc_count == 0u) return Status::ok();
-        const auto* hp = static_cast<const float*>(h.host_ptr());
-        const auto* wp = static_cast<const float*>(w.host_ptr());
-        auto* np = static_cast<float*>(n_out.host_ptr());
-        const uint32_t H = p.hidden_dim, HC = p.hc_count;
-        const float bias = p.add_one ? 1.0f : 0.0f;
-        const std::size_t total = static_cast<std::size_t>(p.tokens) * HC;
-        auto work = [&](std::size_t b, std::size_t e) {
-            for (std::size_t tc = b; tc < e; ++tc) {
-                const uint32_t c = static_cast<uint32_t>(tc % HC);
-                const float* hr = hp + tc * H;
-                const float* wr = wp + static_cast<std::size_t>(c) * H;
-                float* nr = np + tc * H;
-                double ss = 0.0;
-                for (uint32_t d = 0u; d < H; ++d) ss += static_cast<double>(hr[d]) * hr[d];
-                const float inv = 1.0f / std::sqrt(static_cast<float>(ss / static_cast<double>(H)) + p.eps);
-                for (uint32_t d = 0u; d < H; ++d) nr[d] = hr[d] * inv * (wr[d] + bias);
-            }
-        };
-        if (total >= 8u && H >= 1024u) pool_.parallel_for(total, work);
-        else work(0u, total);
+        cpu::hc_norm_f32(pool_, features_.simd,
+                         static_cast<const float*>(h.host_ptr()),
+                         static_cast<const float*>(w.host_ptr()),
+                         static_cast<float*>(n_out.host_ptr()), p);
         return Status::ok();
     }
 
@@ -788,46 +771,18 @@ public:
     }
 
     Status op_hc_mix(Stream&, const Buffer& n_in, const Buffer& gate, Buffer& x_out, const HcParams& p) override {
-        if (p.tokens == 0u || p.hidden_dim == 0u || p.hc_count == 0u) return Status::ok();
-        const auto* np = static_cast<const float*>(n_in.host_ptr());
-        const auto* gp = static_cast<const float*>(gate.host_ptr());
-        auto* xp = static_cast<float*>(x_out.host_ptr());
-        const uint32_t H = p.hidden_dim, HC = p.hc_count, HN = HC * H;
-        const float inv_hc = 1.0f / static_cast<float>(HC);
-        auto work = [&](std::size_t tb, std::size_t te) {
-            for (std::size_t t = tb; t < te; ++t) {
-                const float* nr = np + t * HN;
-                const float* gr = gp + t * HN;
-                float* xr = xp + t * H;
-                for (uint32_t d = 0u; d < H; ++d) {
-                    float acc = 0.0f;
-                    for (uint32_t c = 0u; c < HC; ++c) {
-                        const std::size_t idx = static_cast<std::size_t>(c) * H + d;
-                        acc += (1.0f / (1.0f + std::exp(-gr[idx]))) * nr[idx];
-                    }
-                    xr[d] = acc * inv_hc;
-                }
-            }
-        };
-        if (p.tokens >= 4u) pool_.parallel_for(p.tokens, work);
-        else work(0u, p.tokens);
+        cpu::hc_mix_f32(pool_, features_.simd,
+                        static_cast<const float*>(n_in.host_ptr()),
+                        static_cast<const float*>(gate.host_ptr()),
+                        static_cast<float*>(x_out.host_ptr()), p);
         return Status::ok();
     }
 
     Status op_hc_write(Stream&, const Buffer& y, const Buffer& inj, Buffer& h, const HcParams& p) override {
-        if (p.tokens == 0u || p.hidden_dim == 0u || p.hc_count == 0u) return Status::ok();
-        const auto* yp = static_cast<const float*>(y.host_ptr());
-        const auto* ip = static_cast<const float*>(inj.host_ptr());
-        auto* hp = static_cast<float*>(h.host_ptr());
-        const uint32_t H = p.hidden_dim, HC = p.hc_count, HN = HC * H;
-        for (uint32_t t = 0u; t < p.tokens; ++t) {
-            const float* yt = yp + static_cast<std::size_t>(t) * H;
-            for (uint32_t c = 0u; c < HC; ++c) {
-                const float gain = ip[static_cast<std::size_t>(t) * HC + c];
-                float* ht = hp + static_cast<std::size_t>(t) * HN + static_cast<std::size_t>(c) * H;
-                for (uint32_t d = 0u; d < H; ++d) ht[d] += gain * yt[d];
-            }
-        }
+        cpu::hc_write_f32(pool_, features_.simd,
+                          static_cast<const float*>(y.host_ptr()),
+                          static_cast<const float*>(inj.host_ptr()),
+                          static_cast<float*>(h.host_ptr()), p);
         return Status::ok();
     }
 
@@ -847,21 +802,12 @@ public:
     }
 
     Status op_sigmoid_mul(Stream&, const Buffer& gate, Buffer& y, const SigmoidMulParams& p) override {
-        if (p.rows == 0u || p.cols == 0u || p.emit_f16_preq) {
-            return p.emit_f16_preq ? Status::unimplemented("cpu op_sigmoid_mul emit_f16_preq unsupported") : Status::ok();
+        if (p.emit_f16_preq) {
+            return Status::unimplemented("cpu op_sigmoid_mul emit_f16_preq unsupported");
         }
-        const auto* gp = static_cast<const float*>(gate.host_ptr());
-        auto* yp = static_cast<float*>(y.host_ptr());
-        if (p.scalar_gate) {
-            for (uint32_t r = 0u; r < p.rows; ++r) {
-                const float s = 1.0f / (1.0f + std::exp(-gp[r]));
-                float* yr = yp + static_cast<std::size_t>(r) * p.cols;
-                for (uint32_t c = 0u; c < p.cols; ++c) yr[c] *= s;
-            }
-        } else {
-            const std::size_t n = static_cast<std::size_t>(p.rows) * p.cols;
-            for (std::size_t i = 0u; i < n; ++i) yp[i] *= 1.0f / (1.0f + std::exp(-gp[i]));
-        }
+        cpu::sigmoid_mul_f32(pool_, features_.simd,
+                             static_cast<const float*>(gate.host_ptr()),
+                             static_cast<float*>(y.host_ptr()), p);
         return Status::ok();
     }
 
@@ -1104,11 +1050,18 @@ public:
         if (s1_need_q8) {
             tl_xq8.resize(static_cast<std::size_t>(M) * nb_h);
             BlockQ8_1* x_q8_mut = tl_xq8.data();
-            pool_.parallel_for(M, [&](std::size_t b, std::size_t e) {
-                for (std::size_t m = b; m < e; ++m) {
-                    quantize_row_q8_1(x_f32 + m * H, x_q8_mut + m * nb_h, H);
+            if (M >= 4u) {
+                pool_.parallel_for(M, [&](std::size_t b, std::size_t e) {
+                    for (std::size_t m = b; m < e; ++m) {
+                        quantize_row_q8_1(x_f32 + m * H, x_q8_mut + m * nb_h, H);
+                    }
+                });
+            } else {
+                for (uint32_t m = 0u; m < M; ++m) {
+                    quantize_row_q8_1(x_f32 + static_cast<std::size_t>(m) * H,
+                                      x_q8_mut + static_cast<std::size_t>(m) * nb_h, H);
                 }
-            });
+            }
             x_q8_all = x_q8_mut;
         }
 
@@ -1166,12 +1119,19 @@ public:
             });
 
             if (s2_need_q8) {
-                pool_.parallel_for(n_pairs, [&](std::size_t b, std::size_t e) {
-                    for (std::size_t pi = b; pi < e; ++pi) {
+                if (n_pairs * FF >= 16384u) {
+                    pool_.parallel_for(n_pairs, [&](std::size_t b, std::size_t e) {
+                        for (std::size_t pi = b; pi < e; ++pi) {
+                            if (ids_ptr[pi] < 0) continue;
+                            quantize_row_q8_1(act_ptr + pi * FF, act_q8_ptr + pi * nb_ff, FF);
+                        }
+                    });
+                } else {
+                    for (std::size_t pi = 0u; pi < n_pairs; ++pi) {
                         if (ids_ptr[pi] < 0) continue;
                         quantize_row_q8_1(act_ptr + pi * FF, act_q8_ptr + pi * nb_ff, FF);
                     }
-                });
+                }
             }
 
             const std::size_t h4 = (H + 3u) >> 2u;
@@ -1223,47 +1183,62 @@ public:
             }
         }
 
-        const bool nvfp4_4x4_s1 = !p.non_gated && p.gate_dtype == DType::NVFP4 && p.up_dtype == DType::NVFP4 &&
-                                  ((H & 63u) == 0u) && ((FF & 3u) == 0u) && x_q8_all != nullptr;
-        const bool nvfp4_4x4_s2 = p.down_dtype == DType::NVFP4 && ((FF & 63u) == 0u) && ((H & 3u) == 0u) && s2_need_q8;
+        // LPT ordering (heaviest experts first) avoids tail stragglers across worker threads.
+        std::sort(active_eids.begin(), active_eids.end(), [&](uint32_t a, uint32_t b) {
+            return by_exp[a].size() > by_exp[b].size();
+        });
+
+        const bool use_4x4_s1 = x_q8_all != nullptr && dtype_supports_q8_1_4x4(p.up_dtype, H) &&
+                                (p.non_gated || dtype_supports_q8_1_4x4(p.gate_dtype, H));
+        const bool use_4x4_s2 = s2_need_q8 && dtype_supports_q8_1_4x4(p.down_dtype, FF);
 
         std::mutex merge_mu;
         pool_.parallel_for(active_eids.size(), [&](std::size_t eb, std::size_t ee) {
-            std::vector<float> act_buf;
-            std::vector<BlockQ8_1> act_q8_buf;
-            std::vector<float> local_o;
+            static thread_local std::vector<float> act_buf;
+            static thread_local std::vector<BlockQ8_1> act_q8_buf;
+            static thread_local std::vector<float> local_o;
             for (std::size_t idx = eb; idx < ee; ++idx) {
                 const uint32_t eid = active_eids[idx];
                 const auto& toks = by_exp[eid];
                 const std::size_t nt = toks.size();
-                act_buf.resize(nt * FF);
-                if (s2_need_q8) act_q8_buf.resize(nt * nb_ff);
-                local_o.resize(nt * H);
+                if (act_buf.size() < nt * FF) act_buf.resize(nt * FF);
+                if (s2_need_q8 && act_q8_buf.size() < nt * nb_ff) act_q8_buf.resize(nt * nb_ff);
+                if (local_o.size() < nt * H) local_o.resize(nt * H);
 
                 const uint8_t* u_e = up_raw + static_cast<std::size_t>(eid) * up_eb;
                 const uint8_t* g_e = p.non_gated ? nullptr : (gt_raw + static_cast<std::size_t>(eid) * gt_eb);
                 const uint8_t* d_e = dn_raw + static_cast<std::size_t>(eid) * dn_eb;
 
-                // Stage 1: Gate + Up + Act (4-row weight reuse across all nt tokens routed to this expert!)
-                if (nvfp4_4x4_s1) {
-                    for (uint32_t r0 = 0u; r0 < FF; r0 += 4u) {
-                        const uint8_t* g0 = g_e + static_cast<std::size_t>(r0) * gt_rb;
+                // Stage 1: Gate + Up + Act (unified 4x4 weight reuse across all quant dtypes when nt >= 2!)
+                uint32_t r0 = 0u;
+                if (use_4x4_s1 && nt >= 2u) {
+                    for (; r0 + 4u <= FF; r0 += 4u) {
                         const uint8_t* u0 = u_e + static_cast<std::size_t>(r0) * up_rb;
+                        const uint8_t* g0 = p.non_gated ? nullptr : (g_e + static_cast<std::size_t>(r0) * gt_rb);
                         for (std::size_t tb = 0u; tb < nt; tb += 4u) {
                             const uint32_t mc = static_cast<uint32_t>(std::min<std::size_t>(4u, nt - tb));
                             const BlockQ8_1* arows[4];
-                            for (uint32_t j = 0u; j < mc; ++j) arows[j] = x_q8_all + static_cast<std::size_t>(toks[tb + j].tok) * nb_h;
-                            float g44[4][4], u44[4][4];
-                            vec_dot_nvfp4_q8_1_4x4(arows, mc, g0, g0 + gt_rb, g0 + 2u * gt_rb, g0 + 3u * gt_rb, H, g44);
-                            vec_dot_nvfp4_q8_1_4x4(arows, mc, u0, u0 + up_rb, u0 + 2u * up_rb, u0 + 3u * up_rb, H, u44);
                             for (uint32_t j = 0u; j < mc; ++j) {
-                                float* dst = act_buf.data() + (tb + j) * FF + r0;
-                                for (int c = 0; c < 4; ++c) dst[c] = apply_gated(g44[j][c], u44[j][c]);
+                                arows[j] = x_q8_all + static_cast<std::size_t>(toks[tb + j].tok) * nb_h;
+                            }
+                            float u44[4][4];
+                            vec_dot_q8_1_quant_4x4_simd(p.up_dtype, arows, mc, u0, u0 + up_rb, u0 + 2u * up_rb, u0 + 3u * up_rb, H, u44);
+                            if (p.non_gated) {
+                                for (uint32_t j = 0u; j < mc; ++j) {
+                                    float* dst = act_buf.data() + (tb + j) * FF + r0;
+                                    for (int c = 0; c < 4; ++c) dst[c] = apply_nongated(u44[j][c]);
+                                }
+                            } else {
+                                float g44[4][4];
+                                vec_dot_q8_1_quant_4x4_simd(p.gate_dtype, arows, mc, g0, g0 + gt_rb, g0 + 2u * gt_rb, g0 + 3u * gt_rb, H, g44);
+                                for (uint32_t j = 0u; j < mc; ++j) {
+                                    float* dst = act_buf.data() + (tb + j) * FF + r0;
+                                    for (int c = 0; c < 4; ++c) dst[c] = apply_gated(g44[j][c], u44[j][c]);
+                                }
                             }
                         }
                     }
                 } else {
-                    uint32_t r0 = 0u;
                     for (; r0 + 4u <= FF; r0 += 4u) {
                         for (std::size_t ti = 0u; ti < nt; ++ti) {
                             const uint32_t m = toks[ti].tok;
@@ -1281,14 +1256,14 @@ public:
                             }
                         }
                     }
-                    for (; r0 < FF; ++r0) {
-                        for (std::size_t ti = 0u; ti < nt; ++ti) {
-                            const float* af = x_f32 + static_cast<std::size_t>(toks[ti].tok) * H;
-                            const float uv = vec_dot_quant_f32(p.up_dtype, af, u_e + static_cast<std::size_t>(r0) * up_rb, H);
-                            act_buf[ti * FF + r0] = p.non_gated
-                                ? apply_nongated(uv)
-                                : apply_gated(vec_dot_quant_f32(p.gate_dtype, af, g_e + static_cast<std::size_t>(r0) * gt_rb, H), uv);
-                        }
+                }
+                for (; r0 < FF; ++r0) {
+                    for (std::size_t ti = 0u; ti < nt; ++ti) {
+                        const float* af = x_f32 + static_cast<std::size_t>(toks[ti].tok) * H;
+                        const float uv = vec_dot_quant_f32(p.up_dtype, af, u_e + static_cast<std::size_t>(r0) * up_rb, H);
+                        act_buf[ti * FF + r0] = p.non_gated
+                            ? apply_nongated(uv)
+                            : apply_gated(vec_dot_quant_f32(p.gate_dtype, af, g_e + static_cast<std::size_t>(r0) * gt_rb, H), uv);
                     }
                 }
 
@@ -1298,16 +1273,17 @@ public:
                     }
                 }
 
-                // Stage 2: Down projection with 4-row weight reuse across all nt tokens!
-                if (nvfp4_4x4_s2) {
-                    for (uint32_t d0 = 0u; d0 < H; d0 += 4u) {
+                // Stage 2: Down projection with unified 4x4 weight reuse across all nt tokens!
+                uint32_t d0 = 0u;
+                if (use_4x4_s2 && nt >= 2u) {
+                    for (; d0 + 4u <= H; d0 += 4u) {
                         const uint8_t* p0 = d_e + static_cast<std::size_t>(d0) * dn_rb;
                         for (std::size_t tb = 0u; tb < nt; tb += 4u) {
                             const uint32_t mc = static_cast<uint32_t>(std::min<std::size_t>(4u, nt - tb));
                             const BlockQ8_1* arows[4];
                             for (uint32_t j = 0u; j < mc; ++j) arows[j] = act_q8_buf.data() + (tb + j) * nb_ff;
                             float o44[4][4];
-                            vec_dot_nvfp4_q8_1_4x4(arows, mc, p0, p0 + dn_rb, p0 + 2u * dn_rb, p0 + 3u * dn_rb, FF, o44);
+                            vec_dot_q8_1_quant_4x4_simd(p.down_dtype, arows, mc, p0, p0 + dn_rb, p0 + 2u * dn_rb, p0 + 3u * dn_rb, FF, o44);
                             for (uint32_t j = 0u; j < mc; ++j) {
                                 const float w = toks[tb + j].w;
                                 float* dst = local_o.data() + (tb + j) * H + d0;
@@ -1316,7 +1292,6 @@ public:
                         }
                     }
                 } else {
-                    uint32_t d0 = 0u;
                     for (; d0 + 4u <= H; d0 += 4u) {
                         for (std::size_t ti = 0u; ti < nt; ++ti) {
                             const float* af = act_buf.data() + ti * FF;
@@ -1328,11 +1303,11 @@ public:
                             for (int c = 0; c < 4; ++c) dst[c] = o4[c] * w;
                         }
                     }
-                    for (; d0 < H; ++d0) {
-                        for (std::size_t ti = 0u; ti < nt; ++ti) {
-                            const float v = vec_dot_quant_f32(p.down_dtype, act_buf.data() + ti * FF, d_e + static_cast<std::size_t>(d0) * dn_rb, FF);
-                            local_o[ti * H + d0] = v * toks[ti].w;
-                        }
+                }
+                for (; d0 < H; ++d0) {
+                    for (std::size_t ti = 0u; ti < nt; ++ti) {
+                        const float v = vec_dot_quant_f32(p.down_dtype, act_buf.data() + ti * FF, d_e + static_cast<std::size_t>(d0) * dn_rb, FF);
+                        local_o[ti * H + d0] = v * toks[ti].w;
                     }
                 }
 

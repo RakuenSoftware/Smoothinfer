@@ -47,6 +47,10 @@ void mm_layer_norm_f32(const float* x, const std::vector<float>& w, const std::v
 void mm_rms_norm_f32(const float* x, const std::vector<float>& w,
                      float* y, uint32_t rows, uint32_t cols, float eps) noexcept;
 
+void mm_add_inplace_f32(float* dst, const float* src, std::size_t n) noexcept;
+void mm_swiglu_inplace_f32(float* gate, const float* up, std::size_t n) noexcept;
+void mm_act_inplace_f32(float* x, std::size_t n, bool use_gelu, bool gelu_tanh) noexcept;
+
 // Decodes standard or URL-safe base64 bytes (strips optional data:...;base64, prefix and whitespace).
 StatusOr<std::vector<uint8_t>> mm_decode_base64_bytes(std::string_view input);
 

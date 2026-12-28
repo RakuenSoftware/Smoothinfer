@@ -298,7 +298,8 @@ public:
         const char* dis_coop = std::getenv("SI_DISABLE_COOP");
         has_coop_launch_ = (prop.cooperativeLaunch != 0) && !(dis_coop && dis_coop[0] == '1');
         if (has_coop_launch_ && num_sms_ > 0u) {
-            gdn_coop_grd_ = si::gpu::coop_grid_size(reinterpret_cast<const void*>(si::gpu::k_gdn_m1_coop), 128u, num_sms_, 2u);
+            gdn_coop_grd_   = si::gpu::coop_grid_size(reinterpret_cast<const void*>(si::gpu::k_gdn_m1_coop<false>), 128u, num_sms_, 4u);
+            gdn_coop_grd_r_ = si::gpu::coop_grid_size(reinterpret_cast<const void*>(si::gpu::k_gdn_m1_coop<true>), 128u, num_sms_, 4u);
             gdn_mb_coop_grd_ = si::gpu::coop_grid_size(reinterpret_cast<const void*>(si::gpu::k_gdn_mb_coop), 128u, num_sms_, 2u);
         }
 #if defined(CUDART_VERSION) && CUDART_VERSION >= 12080
@@ -3177,10 +3178,21 @@ public:
     }
 
     Status op_sigmoid_mul(Stream&, const Buffer& gate, Buffer& y, const SigmoidMulParams& p) override {
-        q8_preq_invalidate(y);
         const uint32_t total = p.rows * p.cols;
         if (total == 0) return Status::ok();
         cudaSetDevice(dev_id_);
+        if (p.rows == 1u && (p.cols & 31u) == 0u) {
+            if (RadGgmlQ8_1* y_q8 = q8_preq_prepare(total)) {
+                const uint32_t n_slabs = total >> 5u;
+                si::gpu::k_sigmoid_mul_q8out<<<(n_slabs + 3u) / 4u, 128u, 0, stream_->handle()>>>(
+                    static_cast<const float*>(gate.native_handle()),
+                    static_cast<float*>(y.native_handle()),
+                    y_q8, n_slabs, p.scalar_gate ? 1u : 0u);
+                q8_preq_commit(y, total);
+                return check_launch();
+            }
+        }
+        q8_preq_invalidate(y);
         si::gpu::k_sigmoid_mul<<<(total + 255u) / 256u, 256u, 0, stream_->handle()>>>(
             static_cast<const float*>(gate.native_handle()),
             static_cast<float*>(y.native_handle()),
@@ -3241,9 +3253,10 @@ public:
             co_ptr = static_cast<float*>(gdn_conv_out_->native_handle());
         }
 
-        // Cooperative single-launch M==1 GDN mega-kernel (conv1d + l2norm + 4-way split recurrence + rmsnorm_gate):
+        // Cooperative single-launch M==1 GDN mega-kernel (conv1d + l2norm + 8-lane 128B recurrence + rmsnorm_gate):
         uint32_t R_coop = std::max<uint32_t>(1u, p.householder_count);
-        if (has_coop_launch_ && gdn_coop_grd_ >= 4u && p.seq_len == 1u &&
+        const uint32_t coop_cap = (R_coop == 1u) ? gdn_coop_grd_ : gdn_coop_grd_r_;
+        if (has_coop_launch_ && coop_cap >= 4u && p.seq_len == 1u &&
             p.head_k_dim == 128u && (p.head_v_dim & 31u) == 0u && p.head_v_dim <= 128u) {
             const float* qkvz_p = static_cast<const float*>(qkvz.native_handle());
             uint32_t qkvz_s     = p.qkvz_stride;
@@ -3277,9 +3290,14 @@ public:
                 &cdim, &cwk, &nkh, &nvh, &hvd, &neps, &aneg, &sgate, &tv, &dmin, &gbn, &R_coop,
                 &out_q8_p
             };
+            const uint32_t need_blks = std::max(p.n_v_heads * (p.head_v_dim >> 4u),
+                                                std::max((p.conv_dim + 127u) / 128u, p.n_v_heads));
+            const uint32_t launch_grd = std::min(coop_cap, need_blks);
+            const void* k_fn = (R_coop == 1u)
+                ? reinterpret_cast<const void*>(si::gpu::k_gdn_m1_coop<false>)
+                : reinterpret_cast<const void*>(si::gpu::k_gdn_m1_coop<true>);
             cudaError_t ce = cudaLaunchCooperativeKernel(
-                reinterpret_cast<const void*>(si::gpu::k_gdn_m1_coop),
-                dim3(gdn_coop_grd_), dim3(128u), args, 0, stream_->handle());
+                k_fn, dim3(launch_grd), dim3(128u), args, 0, stream_->handle());
             if (ce == cudaSuccess) {
                 if (out_q8_p) q8_preq_commit(out, out_elems);
                 return Status::ok();
@@ -5285,6 +5303,7 @@ private:
     bool has_coop_launch_ = false;
     uint32_t num_sms_ = 0u;
     uint32_t gdn_coop_grd_ = 0u;
+    uint32_t gdn_coop_grd_r_ = 0u;
     uint32_t gdn_mb_coop_grd_ = 0u;
     cublasHandle_t cublas_ = nullptr;
     cublasLtHandle_t cublaslt_ = nullptr;

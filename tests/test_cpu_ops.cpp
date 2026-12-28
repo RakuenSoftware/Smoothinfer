@@ -263,6 +263,133 @@ int main() {
         }
     }
 
+    // SIMD op_hc_norm, op_hc_mix, op_hc_write, op_sigmoid_mul (odd H=2051 tail, M=1 & M=5)
+    {
+        const uint32_t H = 2051u, HC = 4u;
+        for (uint32_t T : {1u, 5u}) {
+            const std::size_t hn_elems = static_cast<std::size_t>(T) * HC * H;
+            const std::size_t h_elems  = static_cast<std::size_t>(T) * H;
+            std::vector<float> hh(hn_elems), hw(static_cast<std::size_t>(HC) * H), hg(hn_elems), hy(h_elems), hinj(static_cast<std::size_t>(T) * HC);
+            for (std::size_t i = 0; i < hh.size(); ++i) {
+                hh[i] = 0.6f * std::sin(static_cast<float>(i) * 0.031f + 0.2f);
+                hg[i] = 1.5f * std::cos(static_cast<float>(i) * 0.017f - 0.1f);
+            }
+            for (std::size_t i = 0; i < hw.size(); ++i) hw[i] = 0.7f + 0.3f * std::sin(static_cast<float>(i) * 0.05f);
+            for (std::size_t i = 0; i < hy.size(); ++i) hy[i] = 0.4f * std::cos(static_cast<float>(i) * 0.023f);
+            for (std::size_t i = 0; i < hinj.size(); ++i) hinj[i] = 0.5f + 0.15f * static_cast<float>(i % 7u);
+
+            auto bh = *cpu->allocate(hh.size() * 4), bw = *cpu->allocate(hw.size() * 4), bn = *cpu->allocate(hh.size() * 4);
+            auto bg = *cpu->allocate(hg.size() * 4), bx = *cpu->allocate(hy.size() * 4);
+            auto by = *cpu->allocate(hy.size() * 4), binj = *cpu->allocate(hinj.size() * 4);
+            SI_CHECK(cpu->copy_to_device(*bh, 0, hh.data(), hh.size() * 4).is_ok());
+            SI_CHECK(cpu->copy_to_device(*bw, 0, hw.data(), hw.size() * 4).is_ok());
+            SI_CHECK(cpu->copy_to_device(*bg, 0, hg.data(), hg.size() * 4).is_ok());
+            SI_CHECK(cpu->copy_to_device(*by, 0, hy.data(), hy.size() * 4).is_ok());
+            SI_CHECK(cpu->copy_to_device(*binj, 0, hinj.data(), hinj.size() * 4).is_ok());
+
+            const si::HcParams hp{.tokens = T, .hidden_dim = H, .hc_count = HC, .low_rank = 256u, .eps = 1e-6f, .add_one = (T == 5u)};
+            SI_CHECK(cpu->op_hc_norm(stream, *bh, *bw, *bn, hp).is_ok());
+            SI_CHECK(cpu->op_hc_mix(stream, *bn, *bg, *bx, hp).is_ok());
+            SI_CHECK(cpu->op_hc_write(stream, *by, *binj, *bh, hp).is_ok());
+
+            std::vector<float> got_n(hn_elems), got_x(h_elems), got_h(hn_elems);
+            SI_CHECK(cpu->copy_from_device(got_n.data(), *bn, 0, got_n.size() * 4).is_ok());
+            SI_CHECK(cpu->copy_from_device(got_x.data(), *bx, 0, got_x.size() * 4).is_ok());
+            SI_CHECK(cpu->copy_from_device(got_h.data(), *bh, 0, got_h.size() * 4).is_ok());
+
+            std::vector<float> ref_n(hn_elems), ref_x(h_elems), ref_h = hh;
+            const float bias = hp.add_one ? 1.0f : 0.0f;
+            for (uint32_t t = 0; t < T; ++t) {
+                for (uint32_t c = 0; c < HC; ++c) {
+                    const std::size_t off = (static_cast<std::size_t>(t) * HC + c) * H;
+                    double ss = 0.0;
+                    for (uint32_t d = 0; d < H; ++d) ss += static_cast<double>(hh[off + d]) * hh[off + d];
+                    const float inv = 1.0f / std::sqrt(static_cast<float>(ss / H) + hp.eps);
+                    for (uint32_t d = 0; d < H; ++d) {
+                        ref_n[off + d] = hh[off + d] * inv * (hw[static_cast<std::size_t>(c) * H + d] + bias);
+                        ref_h[off + d] += hinj[static_cast<std::size_t>(t) * HC + c] * hy[static_cast<std::size_t>(t) * H + d];
+                    }
+                }
+                for (uint32_t d = 0; d < H; ++d) {
+                    float acc = 0.0f;
+                    for (uint32_t c = 0; c < HC; ++c) {
+                        const std::size_t off = (static_cast<std::size_t>(t) * HC + c) * H + d;
+                        acc += (1.0f / (1.0f + std::exp(-hg[off]))) * ref_n[off];
+                    }
+                    ref_x[static_cast<std::size_t>(t) * H + d] = acc / static_cast<float>(HC);
+                }
+            }
+            SI_CHECK(approx_equal(got_n, ref_n, 1e-5f, "cpu_hc_norm"));
+            SI_CHECK(approx_equal(got_x, ref_x, 1e-5f, "cpu_hc_mix"));
+            SI_CHECK(approx_equal(got_h, ref_h, 1e-5f, "cpu_hc_write"));
+
+            for (bool sg : {false, true}) {
+                std::vector<float> sy = hy, ref_sy = hy;
+                std::vector<float> sgate(sg ? T : h_elems);
+                for (std::size_t i = 0; i < sgate.size(); ++i) sgate[i] = 1.2f * std::sin(static_cast<float>(i) * 0.09f);
+                auto bsg = *cpu->allocate(sgate.size() * 4);
+                SI_CHECK(cpu->copy_to_device(*bsg, 0, sgate.data(), sgate.size() * 4).is_ok());
+                SI_CHECK(cpu->copy_to_device(*by, 0, sy.data(), sy.size() * 4).is_ok());
+                SI_CHECK(cpu->op_sigmoid_mul(stream, *bsg, *by, {.rows = T, .cols = H, .scalar_gate = sg}).is_ok());
+                SI_CHECK(cpu->copy_from_device(sy.data(), *by, 0, sy.size() * 4).is_ok());
+                for (uint32_t t = 0; t < T; ++t) {
+                    for (uint32_t d = 0; d < H; ++d) {
+                        const float gv = sg ? sgate[t] : sgate[static_cast<std::size_t>(t) * H + d];
+                        ref_sy[static_cast<std::size_t>(t) * H + d] *= 1.0f / (1.0f + std::exp(-gv));
+                    }
+                }
+                SI_CHECK(approx_equal(sy, ref_sy, 1e-5f, sg ? "cpu_sigmoid_mul_scalar" : "cpu_sigmoid_mul_elem"));
+            }
+        }
+    }
+
+    // Parallel 4-row SIMD gemm_f32 (trans_b=true): M=1,3,9, small/odd N=64,259, odd K=263, ldc & c_col_offset, beta=0/0.35
+    {
+        for (uint32_t N : {64u, 259u}) {
+            const uint32_t K = 263u;
+            std::vector<float> hb(static_cast<std::size_t>(N) * K);
+            for (std::size_t i = 0; i < hb.size(); ++i) hb[i] = 0.25f * std::cos(static_cast<float>(i) * 0.013f + 0.1f);
+            auto bb = *cpu->allocate(hb.size() * 4);
+            SI_CHECK(cpu->copy_to_device(*bb, 0, hb.data(), hb.size() * 4).is_ok());
+
+            for (uint32_t M : {1u, 3u, 9u}) {
+                const uint32_t ldc = N + 11u;
+                const uint32_t col_off = 5u;
+                std::vector<float> ha(static_cast<std::size_t>(M) * K);
+                std::vector<float> hc(static_cast<std::size_t>(M) * ldc, 0.4f);
+                for (std::size_t i = 0; i < ha.size(); ++i) ha[i] = 0.3f * std::sin(static_cast<float>(i) * 0.021f - 0.2f);
+                for (std::size_t i = 0; i < hc.size(); ++i) hc[i] = 0.15f * std::sin(static_cast<float>(i) * 0.07f);
+                auto ba = *cpu->allocate(ha.size() * 4), bc = *cpu->allocate(hc.size() * 4);
+                SI_CHECK(cpu->copy_to_device(*ba, 0, ha.data(), ha.size() * 4).is_ok());
+
+                for (float beta : {0.0f, 0.35f}) {
+                    std::vector<float> ref = hc;
+                    const float alpha = 0.75f;
+                    for (uint32_t m = 0; m < M; ++m) {
+                        for (uint32_t j = 0; j < N; ++j) {
+                            double acc = 0.0;
+                            for (uint32_t k = 0; k < K; ++k) {
+                                acc += static_cast<double>(ha[static_cast<std::size_t>(m) * K + k]) *
+                                       static_cast<double>(hb[static_cast<std::size_t>(j) * K + k]);
+                            }
+                            const std::size_t idx = static_cast<std::size_t>(m) * ldc + col_off + j;
+                            ref[idx] = (beta == 0.0f) ? (alpha * static_cast<float>(acc))
+                                                      : (alpha * static_cast<float>(acc) + beta * ref[idx]);
+                        }
+                    }
+                    SI_CHECK(cpu->copy_to_device(*bc, 0, hc.data(), hc.size() * 4).is_ok());
+                    SI_CHECK(cpu->op_gemm(stream, *ba, *bb, *bc, {
+                        .M = M, .N = N, .K = K, .trans_b = true, .alpha = alpha, .beta = beta,
+                        .b_dtype = si::DType::F32, .ldc = ldc, .c_col_offset = col_off
+                    }).is_ok());
+                    std::vector<float> got(hc.size());
+                    SI_CHECK(cpu->copy_from_device(got.data(), *bc, 0, got.size() * 4).is_ok());
+                    SI_CHECK(approx_equal(got, ref, 1e-4f, "cpu_gemm_f32_trans_b_x4"));
+                }
+            }
+        }
+    }
+
     std::cout << "PASS test_cpu_ops\n";
     return 0;
 }

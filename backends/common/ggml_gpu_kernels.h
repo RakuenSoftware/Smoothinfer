@@ -3350,14 +3350,18 @@ __device__ __forceinline__ float q5k_sdot4_blk_row(
     const float dmin = rad_ggml_f16_to_f32(static_cast<uint16_t>(hdr.x >> 16u));
     uint32_t sc0, mn0, sc1, mn1;
     q5k_unpack_scales_pair(hdr, pair, sc0, mn0, sc1, mn1);
-    int32_t dp0 = rad_ggml_sdot4(static_cast<int32_t>((ql4.x & 0x0F0F0F0Fu) | (((qh4.x >> u0) & 0x01010101u) << 4u)), x0q0, 0);
-    dp0 = rad_ggml_sdot4(static_cast<int32_t>((ql4.y & 0x0F0F0F0Fu) | (((qh4.y >> u0) & 0x01010101u) << 4u)), x0q1, dp0);
-    dp0 = rad_ggml_sdot4(static_cast<int32_t>((ql4.z & 0x0F0F0F0Fu) | (((qh4.z >> u0) & 0x01010101u) << 4u)), x0q2, dp0);
-    dp0 = rad_ggml_sdot4(static_cast<int32_t>((ql4.w & 0x0F0F0F0Fu) | (((qh4.w >> u0) & 0x01010101u) << 4u)), x0q3, dp0);
-    int32_t dp1 = rad_ggml_sdot4(static_cast<int32_t>(((ql4.x >> 4u) & 0x0F0F0F0Fu) | (((qh4.x >> u1) & 0x01010101u) << 4u)), x1q0, 0);
-    dp1 = rad_ggml_sdot4(static_cast<int32_t>(((ql4.y >> 4u) & 0x0F0F0F0Fu) | (((qh4.y >> u1) & 0x01010101u) << 4u)), x1q1, dp1);
-    dp1 = rad_ggml_sdot4(static_cast<int32_t>(((ql4.z >> 4u) & 0x0F0F0F0Fu) | (((qh4.z >> u1) & 0x01010101u) << 4u)), x1q2, dp1);
-    dp1 = rad_ggml_sdot4(static_cast<int32_t>(((ql4.w >> 4u) & 0x0F0F0F0Fu) | (((qh4.w >> u1) & 0x01010101u) << 4u)), x1q3, dp1);
+    // Single shift directly to bit 4 of each byte (LOP3-friendly: saves 8 shift instructions/superblock).
+    auto q5k_hbit = [](uint32_t v, uint32_t u) -> uint32_t {
+        return (u <= 4u) ? ((v << (4u - u)) & 0x10101010u) : ((v >> (u - 4u)) & 0x10101010u);
+    };
+    int32_t dp0 = rad_ggml_sdot4(static_cast<int32_t>((ql4.x & 0x0F0F0F0Fu) | q5k_hbit(qh4.x, u0)), x0q0, 0);
+    dp0 = rad_ggml_sdot4(static_cast<int32_t>((ql4.y & 0x0F0F0F0Fu) | q5k_hbit(qh4.y, u0)), x0q1, dp0);
+    dp0 = rad_ggml_sdot4(static_cast<int32_t>((ql4.z & 0x0F0F0F0Fu) | q5k_hbit(qh4.z, u0)), x0q2, dp0);
+    dp0 = rad_ggml_sdot4(static_cast<int32_t>((ql4.w & 0x0F0F0F0Fu) | q5k_hbit(qh4.w, u0)), x0q3, dp0);
+    int32_t dp1 = rad_ggml_sdot4(static_cast<int32_t>(((ql4.x >> 4u) & 0x0F0F0F0Fu) | q5k_hbit(qh4.x, u1)), x1q0, 0);
+    dp1 = rad_ggml_sdot4(static_cast<int32_t>(((ql4.y >> 4u) & 0x0F0F0F0Fu) | q5k_hbit(qh4.y, u1)), x1q1, dp1);
+    dp1 = rad_ggml_sdot4(static_cast<int32_t>(((ql4.z >> 4u) & 0x0F0F0F0Fu) | q5k_hbit(qh4.z, u1)), x1q2, dp1);
+    dp1 = rad_ggml_sdot4(static_cast<int32_t>(((ql4.w >> 4u) & 0x0F0F0F0Fu) | q5k_hbit(qh4.w, u1)), x1q3, dp1);
     float acc = fmaf((d * static_cast<float>(sc0)) * x0d, static_cast<float>(dp0),
                      ((d * static_cast<float>(sc1)) * x1d) * static_cast<float>(dp1));
     acc = fmaf(-dmin * static_cast<float>(mn0), x0s, acc);
@@ -10904,11 +10908,16 @@ inline bool launch_ggml_gemm(DType dt, StreamT stream, GpuMmaKind mma_kind,
             return true;
         }
         if (use_preq && M == 1u) {
+#if defined(__HIPCC__)
             if (N >= 1024u) {
                 k_gemv_q5_k_m1_2r<<<(N + 7u) / 8u, 128u, 0, stream>>>(q8_scratch, B, C, N, K, rb, alpha, beta);
             } else {
                 k_gemv_q5_k_m1<<<preq_grd, 128u, 0, stream>>>(q8_scratch, B, C, N, K, rb, alpha, beta);
             }
+#else
+            // Higher-occupancy 1-row/warp (56 vs 62 regs, 2x blocks) beats 2r on NVIDIA SM architectures.
+            k_gemv_q5_k_m1<<<preq_grd, 128u, 0, stream>>>(q8_scratch, B, C, N, K, rb, alpha, beta);
+#endif
             return true;
         }
         if (use_preq && M >= 2u && M <= 12u) {
@@ -10930,11 +10939,15 @@ inline bool launch_ggml_gemm(DType dt, StreamT stream, GpuMmaKind mma_kind,
     }
     if (rad_ty == RAD_GG_Q6_K && (K & 255u) == 0u && use_preq) {
         if (M == 1u) {
+#if defined(__HIPCC__)
             if (N >= 1024u) {
                 k_gemv_q6_k_m1_2r<<<(N + 7u) / 8u, 128u, 0, stream>>>(q8_scratch, B, C, N, K, rb, alpha, beta);
             } else {
                 k_gemv_q6_k_m1<<<preq_grd, 128u, 0, stream>>>(q8_scratch, B, C, N, K, rb, alpha, beta);
             }
+#else
+            k_gemv_q6_k_m1<<<preq_grd, 128u, 0, stream>>>(q8_scratch, B, C, N, K, rb, alpha, beta);
+#endif
             return true;
         }
         if (M >= 2u && M <= 12u) {

@@ -1533,7 +1533,30 @@ int test_mm_ops_parallel_norms() {
     }
     SI_CHECK(ln_err < 1e-6f, "parallel mm_layer_norm_f32 parity failed");
     SI_CHECK(rms_err < 1e-6f, "parallel mm_rms_norm_f32 parity failed");
-    std::cout << "[PASS] parallel mm_layer_norm_f32/mm_rms_norm_f32 (256x256, max_err=" << std::max(ln_err, rms_err) << ")\n";
+    // Also test parallel mm_add_inplace_f32, mm_swiglu_inplace_f32, mm_act_inplace_f32 (n > 32768 + odd tail)
+    constexpr std::size_t kN = 65536u + 7u;
+    std::vector<float> a(kN), b2(kN);
+    for (std::size_t i = 0; i < kN; ++i) {
+        a[i]  = 0.8f * std::sin(static_cast<float>(i) * 0.013f + 0.3f);
+        b2[i] = 0.5f * std::cos(static_cast<float>(i) * 0.029f - 0.1f);
+    }
+    std::vector<float> add_got = a, swi_got = a, silu_got = a, gt_got = a, ge_got = a;
+    si::mm_add_inplace_f32(add_got.data(), b2.data(), kN);
+    si::mm_swiglu_inplace_f32(swi_got.data(), b2.data(), kN);
+    si::mm_act_inplace_f32(silu_got.data(), kN, false, false);
+    si::mm_act_inplace_f32(gt_got.data(), kN, true, true);
+    si::mm_act_inplace_f32(ge_got.data(), kN, true, false);
+    float elem_err = 0.0f;
+    for (std::size_t i = 0; i < kN; ++i) {
+        elem_err = std::max(elem_err, std::fabs(add_got[i] - (a[i] + b2[i])));
+        elem_err = std::max(elem_err, std::fabs(swi_got[i] - (si::mm_silu_f32(a[i]) * b2[i])));
+        elem_err = std::max(elem_err, std::fabs(silu_got[i] - si::mm_silu_f32(a[i])));
+        elem_err = std::max(elem_err, std::fabs(gt_got[i] - si::mm_gelu_tanh_f32(a[i])));
+        elem_err = std::max(elem_err, std::fabs(ge_got[i] - si::mm_gelu_exact_f32(a[i])));
+    }
+    SI_CHECK(elem_err < 1e-6f, "parallel mm_add/swiglu/act parity failed");
+    std::cout << "[PASS] parallel mm_ops (norms 256x256 + add/swiglu/act 65543, max_err="
+              << std::max({ln_err, rms_err, elem_err}) << ")\n";
     return 0;
 }
 

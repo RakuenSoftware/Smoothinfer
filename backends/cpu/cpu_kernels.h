@@ -82,4 +82,16 @@ void scale_add_f32(ThreadPool& pool,
 void bias_add_f32(ThreadPool& pool,
                   const float* bias, float* y, const BiasAddParams& p);
 
+void hc_norm_f32(ThreadPool& pool, SimdLevel simd,
+                 const float* h, const float* w, float* n_out, const HcParams& p);
+
+void hc_mix_f32(ThreadPool& pool, SimdLevel simd,
+                const float* n_in, const float* gate, float* x_out, const HcParams& p);
+
+void hc_write_f32(ThreadPool& pool, SimdLevel simd,
+                  const float* y, const float* inj, float* h, const HcParams& p);
+
+void sigmoid_mul_f32(ThreadPool& pool, SimdLevel simd,
+                     const float* gate, float* y, const SigmoidMulParams& p);
+
 } // namespace si::cpu
