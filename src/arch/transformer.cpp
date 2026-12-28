@@ -487,7 +487,7 @@ void TransformerModel::release_dense_stream_scratch() noexcept {
 
 Status TransformerModel::run_linear(Device& gpu_dev, Device* npu_dev, uint32_t npu_thresh,
                                     const Buffer& a, const WeightBuf& w, Buffer& c,
-                                    uint32_t M, uint32_t N, uint32_t K) {
+                                    uint32_t M, uint32_t N, uint32_t K, bool reuse_a_preq) {
     Status st;
     // Pinned-RAM PCIe -> discrete GPU Tensor Core prefill streaming for CPU-offloaded dense layers (e.g. Gemma 4 31B!):
     // Decode (M < 32) stays on CPU DDR5 AVX-VNNI (50.9 GB/s > 24 GB/s PCIe); prefill (M >= 32) streams to GPU Tensor Cores!
@@ -620,11 +620,11 @@ Status TransformerModel::run_linear(Device& gpu_dev, Device* npu_dev, uint32_t n
             if (st) st = gdev.copy_from_device(c.host_ptr(), **gc_or, 0u, c_bytes);
         } else {
             st = gpu_dev.op_gemm(gpu_dev.default_stream(), a, *w.buf, c,
-                                 {.M = M, .N = N, .K = K, .trans_b = true, .alpha = w.tensor_scale, .b_dtype = w.dtype});
+                                 {.M = M, .N = N, .K = K, .trans_b = true, .alpha = w.tensor_scale, .b_dtype = w.dtype, .reuse_a_preq = reuse_a_preq});
         }
     } else {
         st = gpu_dev.op_gemm(gpu_dev.default_stream(), a, *w.buf, c,
-                             {.M = M, .N = N, .K = K, .trans_b = true, .alpha = w.tensor_scale, .b_dtype = w.dtype});
+                             {.M = M, .N = N, .K = K, .trans_b = true, .alpha = w.tensor_scale, .b_dtype = w.dtype, .reuse_a_preq = reuse_a_preq});
     }
     if (!st) return st;
 
@@ -9901,6 +9901,390 @@ int32_t TransformerModel::resolve_task_id(std::string_view task) const noexcept 
     return -1;
 }
 
+bool TransformerModel::can_batched_packed_rerank() const noexcept {
+    if (const char* dis = std::getenv("SI_DISABLE_RERANK_BATCH"); dis && dis[0] == '1') {
+        return false;
+    }
+    if (!plan_.embed_device || plan_.cross_device_cuts != 0u || tp_full_active_) return false;
+    if (plan_.lm_head_device && plan_.lm_head_device != plan_.embed_device) return false;
+    if (cfg_.num_layers == 0u || layers_.size() != cfg_.num_layers) return false;
+    if (cfg_.is_moe() || cfg_.is_mla() || has_recurrent_state() ||
+        cfg_.is_hc() || cfg_.is_mhc() || cfg_.is_inkling2() || cfg_.is_hy4_flash() ||
+        cfg_.use_layernorm || cfg_.has_abs_pos_emb || cfg_.has_token_type_emb ||
+        cfg_.has_embed_layernorm || cfg_.non_gated_gelu_ffn || cfg_.post_layernorm ||
+        cfg_.embed_norm || !cvecs_.empty() || active_task_id_ >= 0 || active_lora_) {
+        return false;
+    }
+    Device* dev = plan_.embed_device;
+    for (const auto& lw : layers_) {
+        if (lw.attn_dev != dev || lw.ffn_dev != dev) return false;
+        if (!lw.tp_shards.empty() || lw.is_moe_layer || lw.is_gdn || !lw.has_ffn || !lw.has_own_kv) return false;
+        if (lw.attn_has_output_gate || lw.attn_gate.buf || lw.attn_k_eq_v ||
+            lw.post_attn_norm.buf || lw.post_ffn_norm.buf || lw.qk_norm_full ||
+            lw.layer_scalar != 1.0f || lw.g4_ple_inp_gate.buf || lw.ple.active ||
+            lw.dsa_idx.active || lw.msa_idx.active || !lw.attn_res_q.empty()) {
+            return false;
+        }
+        if (!lw.attn_norm.buf || !lw.ffn_norm.buf ||
+            !lw.wq.buf || !lw.wk.buf || !lw.wv.buf || !lw.wo.buf ||
+            !lw.ffn_gate.buf || !lw.ffn_up.buf || !lw.ffn_down.buf) {
+            return false;
+        }
+    }
+    return true;
+}
+
+Status TransformerModel::ensure_yes_no_head_rows(int32_t yes_id, int32_t no_id) {
+    if (cached_yes_no_ids_[0] == yes_id && cached_yes_no_ids_[1] == no_id &&
+        cached_yes_no_w_[0].size() == cfg_.hidden_size &&
+        cached_yes_no_w_[1].size() == cfg_.hidden_size) {
+        return Status::ok();
+    }
+    if (!lm_head_.buf || !plan_.lm_head_device) {
+        return Status::invalid_argument("lm_head buffer unavailable");
+    }
+    const uint32_t H = cfg_.hidden_size;
+    const std::size_t row_bytes = dtype_nbytes(lm_head_.dtype, H);
+    if (row_bytes == 0u ||
+        lm_head_.buf->size_bytes() < static_cast<std::size_t>(cfg_.vocab_size) * row_bytes) {
+        return Status::unimplemented("lm_head layout not row-addressable for 2-row scoring");
+    }
+    // Verify dequantize_row supports this dtype (standard dense & GGML/MXFP4/NVFP4 row formats)
+    if (lm_head_.dtype == DType::NVFP4_SPLIT ||
+        lm_head_.dtype == DType::FP8_E4M3) {
+        return Status::unimplemented("lm_head dtype defers to full GEMM");
+    }
+    const int32_t ids[2] = {yes_id, no_id};
+    std::vector<uint8_t> raw(row_bytes);
+    for (int k = 0; k < 2; ++k) {
+        if (ids[k] < 0 || static_cast<uint32_t>(ids[k]) >= cfg_.vocab_size) {
+            return Status::invalid_argument("yes/no token ID out of vocab range");
+        }
+        const std::size_t off = static_cast<std::size_t>(ids[k]) * row_bytes;
+        Status st = plan_.lm_head_device->copy_from_device(raw.data(), *lm_head_.buf, off, row_bytes);
+        if (!st) return st;
+        cached_yes_no_w_[k].resize(H);
+        dequantize_row(lm_head_.dtype, raw.data(), cached_yes_no_w_[k].data(), H);
+        if (lm_head_.tensor_scale != 1.0f) {
+            for (float& v : cached_yes_no_w_[k]) v *= lm_head_.tensor_scale;
+        }
+    }
+    cached_yes_no_ids_[0] = yes_id;
+    cached_yes_no_ids_[1] = no_id;
+    return Status::ok();
+}
+
+bool TransformerModel::score_yes_no_cached(const float* normed_h, int32_t yes_id, int32_t no_id,
+                                           float& out_yes, float& out_no) const noexcept {
+    const uint32_t H = cfg_.hidden_size;
+    if (cached_yes_no_ids_[0] != yes_id || cached_yes_no_ids_[1] != no_id ||
+        cached_yes_no_w_[0].size() != H || cached_yes_no_w_[1].size() != H) {
+        return false;
+    }
+    double sy = 0.0, sn = 0.0;
+    const float* wy = cached_yes_no_w_[0].data();
+    const float* wn = cached_yes_no_w_[1].data();
+    for (uint32_t d = 0u; d < H; ++d) {
+        const double hv = static_cast<double>(normed_h[d]);
+        sy += hv * static_cast<double>(wy[d]);
+        sn += hv * static_cast<double>(wn[d]);
+    }
+    float fy = static_cast<float>(sy);
+    float fn = static_cast<float>(sn);
+    if (cfg_.final_logit_softcapping > 0.0f) {
+        const float cap = cfg_.final_logit_softcapping;
+        fy = cap * std::tanh(fy / cap);
+        fn = cap * std::tanh(fn / cap);
+    }
+    out_yes = fy;
+    out_no = fn;
+    return true;
+}
+
+StatusOr<std::vector<float>> TransformerModel::forward_batched_prefix_tails(
+    std::span<const int32_t> prefix_ids,
+    const std::vector<std::vector<int32_t>>& tails) {
+    if (tails.empty()) return std::vector<float>{};
+    if (!can_batched_packed_rerank()) {
+        return Status::unimplemented("Model architecture does not support batched packed rerank");
+    }
+
+    Device& dev = *plan_.embed_device;
+    Stream& s = dev.default_stream();
+    DeviceScratch& sc = scratch_for(dev);
+
+    const uint32_t H = cfg_.hidden_size;
+    const uint32_t P = static_cast<uint32_t>(prefix_ids.size());
+    const uint32_t n_heads = cfg_.num_heads;
+    const uint32_t n_kv_heads = cfg_.num_kv_heads;
+    uint32_t max_hd = cfg_.head_dim;
+    for (uint32_t l = 0u; l < cfg_.num_layers; ++l) max_hd = std::max(max_hd, cfg_.layer_hd(l));
+    const uint32_t max_q_dim = n_heads * max_hd;
+    const uint32_t max_kv_dim = n_kv_heads * max_hd;
+    uint32_t max_ff = cfg_.intermediate_size;
+    for (const auto& lw : layers_) {
+        if (lw.layer_ffn_dim > max_ff) max_ff = lw.layer_ffn_dim;
+    }
+
+    // Bound packed chunk token count by SI_RERANK_BATCH_TOKENS (default 6144) and available VRAM
+    // (including already-allocated persistent scratch buffers so budget never self-shrinks across calls).
+    uint32_t max_packed_tokens = 6144u;
+    if (const char* env_bt = std::getenv("SI_RERANK_BATCH_TOKENS"); env_bt && *env_bt) {
+        const unsigned long v = std::strtoul(env_bt, nullptr, 10);
+        if (v > 0ul) max_packed_tokens = static_cast<uint32_t>(v);
+    }
+    if (dev.info().kind != DeviceKind::Cpu) {
+        std::size_t existing_sc = 0u;
+        auto add_sz = [&](const BufferPtr& bp) { if (bp) existing_sc += bp->size_bytes(); };
+        add_sz(sc.h_a); add_sz(sc.norm); add_sz(sc.proj_out);
+        add_sz(sc.q); add_sz(sc.k); add_sz(sc.v); add_sz(sc.attn_out);
+        add_sz(sc.gate); add_sz(sc.up);
+        const std::size_t avail_b = dev.query_free_mem_bytes() + existing_sc;
+        const std::size_t bytes_per_tok =
+            (static_cast<std::size_t>(3u) * H + 2u * max_q_dim + 2u * max_kv_dim + 2u * max_ff) * sizeof(float);
+        const std::size_t budget = (avail_b > (512ull << 20)) ? ((avail_b - (512ull << 20)) * 3u / 4u) : (256ull << 20);
+        if (bytes_per_tok > 0u) {
+            const uint32_t vram_cap = static_cast<uint32_t>(std::max<std::size_t>(256u, budget / bytes_per_tok));
+            max_packed_tokens = std::min(max_packed_tokens, vram_cap);
+        }
+    }
+
+    // If all docs exceed one chunk and P > 0, prefill the shared prefix ONCE into kv_cache_[0..P)
+    // so multi-chunk long-document groups NEVER recompute the prefix!
+    uint64_t sum_tail_tokens = 0u;
+    uint32_t global_max_tail = 0u;
+    for (const auto& t : tails) {
+        if (t.empty()) return Status::invalid_argument("forward_batched_prefix_tails() received empty tail");
+        sum_tail_tokens += t.size();
+        global_max_tail = std::max<uint32_t>(global_max_tail, static_cast<uint32_t>(t.size()));
+    }
+    const bool use_kv_prefix_multi =
+        (P > 0u && tails.size() > 1u && (P + sum_tail_tokens > max_packed_tokens) &&
+         kv_cache_.max_seq_len() >= P + global_max_tail);
+    if (use_kv_prefix_multi) {
+        kv_cache_.reset();
+        cached_prefix_tokens_.clear();
+        auto pt_or = forward_trunk(prefix_ids, 0u);
+        if (!pt_or) { kv_cache_.reset(); return pt_or.status(); }
+    }
+
+    std::vector<float> all_final_rows(tails.size() * H, 0.0f);
+    std::size_t doc_start = 0u;
+    while (doc_start < tails.size()) {
+        const uint32_t inline_P = use_kv_prefix_multi ? 0u : P;
+        std::size_t doc_end = doc_start;
+        uint32_t chunk_tokens = inline_P;
+        uint32_t max_tail_len = 0u;
+        while (doc_end < tails.size()) {
+            const uint32_t tl = static_cast<uint32_t>(tails[doc_end].size());
+            if (doc_end > doc_start && chunk_tokens + tl > max_packed_tokens) break;
+            chunk_tokens += tl;
+            if (tl > max_tail_len) max_tail_len = tl;
+            ++doc_end;
+        }
+        const std::size_t B = doc_end - doc_start;
+        const uint32_t total_M = chunk_tokens;
+
+        std::vector<int32_t> packed_ids;
+        packed_ids.reserve(total_M);
+        if (inline_P > 0u) packed_ids.insert(packed_ids.end(), prefix_ids.begin(), prefix_ids.end());
+        std::vector<uint32_t> tail_offs(B);
+        std::vector<uint32_t> tail_lens(B);
+        for (std::size_t j = 0u; j < B; ++j) {
+            tail_offs[j] = static_cast<uint32_t>(packed_ids.size());
+            tail_lens[j] = static_cast<uint32_t>(tails[doc_start + j].size());
+            packed_ids.insert(packed_ids.end(), tails[doc_start + j].begin(), tails[doc_start + j].end());
+        }
+
+        const std::size_t h_bytes    = static_cast<std::size_t>(total_M) * H * sizeof(float);
+        const std::size_t q_bytes    = static_cast<std::size_t>(total_M) * max_q_dim * sizeof(float);
+        const std::size_t kv_bytes   = static_cast<std::size_t>(total_M) * max_kv_dim * sizeof(float);
+        const std::size_t ff_bytes   = static_cast<std::size_t>(total_M) * max_ff * sizeof(float);
+        const uint32_t max_seg_q     = std::max(P, max_tail_len);
+        const uint32_t max_seg_kv    = P + max_tail_len;
+        const std::size_t sq_bytes   = static_cast<std::size_t>(max_seg_q) * max_q_dim * sizeof(float);
+        const std::size_t skt_bytes  = static_cast<std::size_t>(max_tail_len) * max_kv_dim * sizeof(float);
+        const std::size_t skv_bytes  = static_cast<std::size_t>(max_seg_kv) * max_kv_dim * sizeof(float);
+        const std::size_t lm_bytes   = B * H * sizeof(float);
+
+        auto h_or        = ensure_scratch(dev, sc.h_a, h_bytes);
+        auto norm_or     = ensure_scratch(dev, sc.norm, h_bytes);
+        auto proj_or     = ensure_scratch(dev, sc.proj_out, h_bytes);
+        auto q_or        = ensure_scratch(dev, sc.q, q_bytes);
+        auto k_or        = ensure_scratch(dev, sc.k, kv_bytes);
+        auto v_or        = ensure_scratch(dev, sc.v, kv_bytes);
+        auto ao_or       = ensure_scratch(dev, sc.attn_out, q_bytes);
+        auto gate_or     = ensure_scratch(dev, sc.gate, ff_bytes);
+        auto up_or       = ensure_scratch(dev, sc.up, ff_bytes);
+        auto seg_q_or    = ensure_scratch(dev, sc.rr_seg_q, sq_bytes);
+        auto seg_kt_or   = ensure_scratch(dev, sc.rr_seg_k_tail, skt_bytes);
+        auto seg_k_or    = ensure_scratch(dev, sc.rr_seg_k, skv_bytes);
+        auto seg_v_or    = ensure_scratch(dev, sc.rr_seg_v, skv_bytes);
+        auto seg_o_or    = ensure_scratch(dev, sc.rr_seg_o, sq_bytes);
+        auto lm_h_or     = ensure_scratch(dev, sc.lm_h, lm_bytes);
+        auto lm_norm_or  = ensure_scratch(dev, sc.lm_norm, lm_bytes);
+        if (!h_or || !norm_or || !proj_or || !q_or || !k_or || !v_or || !ao_or ||
+            !gate_or || !up_or || !seg_q_or || !seg_kt_or || !seg_k_or || !seg_v_or ||
+            !seg_o_or || !lm_h_or || !lm_norm_or) {
+            return Status::out_of_memory("Batched rerank scratch allocation failed");
+        }
+
+        // 1. Embedding lookup for all packed tokens in one call
+        Status st = Status::ok();
+        if (host_tok_embd_.valid()) {
+            std::vector<float> emb_host(static_cast<std::size_t>(total_M) * H, 0.0f);
+            const auto* tb = static_cast<const uint8_t*>(host_tok_embd_.data);
+            const float escale = host_tok_embd_scale_ * cfg_.embedding_scale;
+            for (uint32_t t = 0u; t < total_M; ++t) {
+                const int32_t tid = packed_ids[t];
+                float* dst = emb_host.data() + static_cast<std::size_t>(t) * H;
+                if (tid >= 0 && static_cast<uint64_t>(tid) < host_tok_embd_.num_rows) {
+                    dequantize_row(host_tok_embd_.dtype, tb + static_cast<uint64_t>(tid) * host_tok_embd_.row_bytes, dst, H);
+                    if (escale != 1.0f) {
+                        for (uint32_t d = 0u; d < H; ++d) dst[d] *= escale;
+                    }
+                }
+            }
+            if (!(st = dev.copy_to_device(**h_or, 0u, emb_host.data(), h_bytes))) return st;
+        } else {
+            auto ids_or = ensure_scratch(dev, sc.ids, static_cast<std::size_t>(total_M) * sizeof(int32_t));
+            if (!ids_or) return ids_or.status();
+            if (!(st = dev.copy_to_device(**ids_or, 0u, packed_ids.data(),
+                                          static_cast<std::size_t>(total_M) * sizeof(int32_t)))) return st;
+            if (!(st = dev.op_embedding(s, *token_embd_.buf, **ids_or, **h_or,
+                                        EmbeddingParams{
+                                            .tokens = total_M,
+                                            .hidden_dim = H,
+                                            .vocab_size = cfg_.vocab_size,
+                                            .weight_dtype = token_embd_.dtype,
+                                            .scale = token_embd_.tensor_scale * cfg_.embedding_scale,
+                                        }))) return st;
+        }
+
+        // 2. Single-sweep transformer trunk: every linear GEMM runs ONCE across all packed tokens!
+        const bool is_causal = cfg_.is_causal_attn();
+        const bool use_gelu = (cfg_.effective_ffn_act() == ModelConfig::FfnActKind::GeGLU);
+        for (uint32_t l = 0u; l < cfg_.num_layers; ++l) {
+            const auto& lw = layers_[l];
+            const uint32_t hd = (lw.layer_head_dim > 0u) ? lw.layer_head_dim : cfg_.head_dim;
+            const uint32_t Q_dim = n_heads * hd;
+            const uint32_t KV_dim = n_kv_heads * hd;
+            const uint32_t FF = (lw.layer_ffn_dim > 0u) ? lw.layer_ffn_dim : cfg_.intermediate_size;
+            const float l_theta = cfg_.layer_theta(l);
+            const uint32_t l_rdim = cfg_.layer_rdim(l);
+            const bool l_rprop = cfg_.layer_is_rope_proportional(l);
+            const bool l_nope = (l_theta <= 0.0f);
+            const uint32_t l_sw = cfg_.layer_window(l);
+            const float l_scale = (cfg_.attn_scale > 0.0f) ? cfg_.attn_scale : 0.0f;
+
+            // Attention pre-norm + batched Q/K/V projections across ALL total_M tokens
+            if (!(st = dev.op_rmsnorm(s, **h_or, *lw.attn_norm.buf, **norm_or,
+                                      {.rows = total_M, .cols = H, .eps = cfg_.rms_norm_eps,
+                                       .add_one = cfg_.rms_norm_add_one}))) return st;
+            if (!(st = run_linear(dev, nullptr, 0u, **norm_or, lw.wq, **q_or, total_M, Q_dim, H, false))) return st;
+            if (!(st = run_linear(dev, nullptr, 0u, **norm_or, lw.wk, **k_or, total_M, KV_dim, H, true))) return st;
+            if (!(st = run_linear(dev, nullptr, 0u, **norm_or, lw.wv, **v_or, total_M, KV_dim, H, true))) return st;
+            if (lw.bq.buf && !(st = dev.op_bias_add(s, *lw.bq.buf, **q_or, {.rows = total_M, .cols = Q_dim}))) return st;
+            if (lw.bk.buf && !(st = dev.op_bias_add(s, *lw.bk.buf, **k_or, {.rows = total_M, .cols = KV_dim}))) return st;
+            if (lw.bv.buf && !(st = dev.op_bias_add(s, *lw.bv.buf, **v_or, {.rows = total_M, .cols = KV_dim}))) return st;
+
+            const std::size_t q_row_b  = static_cast<std::size_t>(Q_dim) * sizeof(float);
+            const std::size_t kv_row_b = static_cast<std::size_t>(KV_dim) * sizeof(float);
+
+            // 2a. Inline shared prefix segment [0..P) when running single-chunk (leaves K/V prefix resident in seg_k/seg_v[0..P))
+            if (inline_P > 0u) {
+                if (!(st = dev.copy_buffer(s, **q_or, 0u, **seg_q_or, 0u, inline_P * q_row_b))) return st;
+                if (!(st = dev.copy_buffer(s, **k_or, 0u, **seg_k_or, 0u, inline_P * kv_row_b))) return st;
+                if (!(st = dev.copy_buffer(s, **v_or, 0u, **seg_v_or, 0u, inline_P * kv_row_b))) return st;
+                if (!(st = dev.op_qk_norm_rope(s, **seg_q_or, **seg_k_or, lw.q_norm.buf.get(), lw.k_norm.buf.get(),
+                                               {.tokens = inline_P, .n_q_heads = n_heads, .n_kv_heads = n_kv_heads,
+                                                .head_dim = hd, .pos_offset = 0u, .theta = l_theta,
+                                                .eps = cfg_.rms_norm_eps, .neox_style = cfg_.rope_neox,
+                                                .add_one = cfg_.rms_norm_add_one, .rope_dim = l_rdim,
+                                                .skip_rope = l_nope, .rope_proportional = l_rprop}))) return st;
+                if (!(st = dev.op_attention(s, **seg_q_or, **seg_k_or, **seg_v_or, **seg_o_or,
+                                            {.seq_q = inline_P, .seq_kv = inline_P, .n_heads = n_heads, .n_kv_heads = n_kv_heads,
+                                             .head_dim = hd, .pos_offset = 0u, .scale = l_scale,
+                                             .causal = is_causal, .sliding_window = l_sw,
+                                             .logit_softcap = cfg_.attn_logit_softcapping,
+                                             .kv_dtype = KVDType::F32}))) return st;
+                if (!(st = dev.copy_buffer(s, **seg_o_or, 0u, **ao_or, 0u, inline_P * q_row_b))) return st;
+            }
+
+            // 2b. Per-document tail segments: isolated attention over [prefix (0..P) | tail_j (P..P+L_j)]
+            for (std::size_t j = 0u; j < B; ++j) {
+                const uint32_t off_t = tail_offs[j];
+                const uint32_t len_t = tail_lens[j];
+                if (!(st = dev.copy_buffer(s, **q_or, off_t * q_row_b, **seg_q_or, 0u, len_t * q_row_b))) return st;
+                if (!(st = dev.copy_buffer(s, **k_or, off_t * kv_row_b, **seg_kt_or, 0u, len_t * kv_row_b))) return st;
+                if (!(st = dev.op_qk_norm_rope(s, **seg_q_or, **seg_kt_or, lw.q_norm.buf.get(), lw.k_norm.buf.get(),
+                                               {.tokens = len_t, .n_q_heads = n_heads, .n_kv_heads = n_kv_heads,
+                                                .head_dim = hd, .pos_offset = P, .theta = l_theta,
+                                                .eps = cfg_.rms_norm_eps, .neox_style = cfg_.rope_neox,
+                                                .add_one = cfg_.rms_norm_add_one, .rope_dim = l_rdim,
+                                                .skip_rope = l_nope, .rope_proportional = l_rprop}))) return st;
+                if (use_kv_prefix_multi) {
+                    if (!(st = dev.copy_buffer(s, **v_or, off_t * kv_row_b, **seg_v_or, 0u, len_t * kv_row_b))) return st;
+                    if (!(st = kv_cache_.append(l, P, len_t, **seg_kt_or, **seg_v_or))) return st;
+                    if (!(st = dev.op_attention(s, **seg_q_or, kv_cache_.k_buffer(l), kv_cache_.v_buffer(l), **seg_o_or,
+                                                {.seq_q = len_t, .seq_kv = P + len_t, .n_heads = n_heads, .n_kv_heads = n_kv_heads,
+                                                 .head_dim = hd, .pos_offset = P, .scale = l_scale,
+                                                 .causal = is_causal, .sliding_window = l_sw,
+                                                 .logit_softcap = cfg_.attn_logit_softcapping,
+                                                 .kv_dtype = kv_cache_.kv_dtype()}))) return st;
+                } else {
+                    if (!(st = dev.copy_buffer(s, **seg_kt_or, 0u, **seg_k_or, P * kv_row_b, len_t * kv_row_b))) return st;
+                    if (!(st = dev.copy_buffer(s, **v_or, off_t * kv_row_b, **seg_v_or, P * kv_row_b, len_t * kv_row_b))) return st;
+                    if (!(st = dev.op_attention(s, **seg_q_or, **seg_k_or, **seg_v_or, **seg_o_or,
+                                                {.seq_q = len_t, .seq_kv = P + len_t, .n_heads = n_heads, .n_kv_heads = n_kv_heads,
+                                                 .head_dim = hd, .pos_offset = P, .scale = l_scale,
+                                                 .causal = is_causal, .sliding_window = l_sw,
+                                                 .logit_softcap = cfg_.attn_logit_softcapping,
+                                                 .kv_dtype = KVDType::F32}))) return st;
+                }
+                if (!(st = dev.copy_buffer(s, **seg_o_or, 0u, **ao_or, off_t * q_row_b, len_t * q_row_b))) return st;
+            }
+
+            // O-proj + residual add across ALL total_M tokens
+            if (!(st = run_linear(dev, nullptr, 0u, **ao_or, lw.wo, **proj_or, total_M, H, Q_dim))) return st;
+            if (lw.bo.buf && !(st = dev.op_bias_add(s, *lw.bo.buf, **proj_or, {.rows = total_M, .cols = H}))) return st;
+            if (!(st = dev.op_add(s, **h_or, **proj_or, **h_or, {.count = total_M * H}))) return st;
+
+            // FFN norm + batched Gate/Up/SiLU/Down + residual add across ALL total_M tokens
+            if (!(st = dev.op_rmsnorm(s, **h_or, *lw.ffn_norm.buf, **norm_or,
+                                      {.rows = total_M, .cols = H, .eps = cfg_.rms_norm_eps,
+                                       .add_one = cfg_.rms_norm_add_one}))) return st;
+            if (!(st = run_linear(dev, nullptr, 0u, **norm_or, lw.ffn_gate, **gate_or, total_M, FF, H, false))) return st;
+            if (lw.b_ffn_gate.buf && !(st = dev.op_bias_add(s, *lw.b_ffn_gate.buf, **gate_or, {.rows = total_M, .cols = FF}))) return st;
+            if (!(st = run_linear(dev, nullptr, 0u, **norm_or, lw.ffn_up, **up_or, total_M, FF, H, true))) return st;
+            if (lw.b_ffn_up.buf && !(st = dev.op_bias_add(s, *lw.b_ffn_up.buf, **up_or, {.rows = total_M, .cols = FF}))) return st;
+            if (!(st = dev.op_silu_mul(s, **gate_or, **up_or, **gate_or, {.count = total_M * FF, .gelu = use_gelu}))) return st;
+            if (!(st = run_linear(dev, nullptr, 0u, **gate_or, lw.ffn_down, **proj_or, total_M, H, FF))) return st;
+            if (lw.b_ffn_down.buf && !(st = dev.op_bias_add(s, *lw.b_ffn_down.buf, **proj_or, {.rows = total_M, .cols = H}))) return st;
+            if (!(st = dev.op_add(s, **h_or, **proj_or, **h_or, {.count = total_M * H}))) return st;
+        }
+
+        // 3. Gather ONLY the B final-token rows (off_j + len_j - 1), apply output_norm, copy B*H floats to host!
+        const std::size_t h_row_b = static_cast<std::size_t>(H) * sizeof(float);
+        for (std::size_t j = 0u; j < B; ++j) {
+            const uint32_t last_row = tail_offs[j] + tail_lens[j] - 1u;
+            if (!(st = dev.copy_buffer(s, **h_or, last_row * h_row_b, **lm_h_or, j * h_row_b, h_row_b))) return st;
+        }
+        Buffer* out_buf = lm_h_or->get();
+        if (output_norm_.buf) {
+            if (!(st = dev.op_rmsnorm(s, **lm_h_or, *output_norm_.buf, **lm_norm_or,
+                                      {.rows = static_cast<uint32_t>(B), .cols = H, .eps = cfg_.rms_norm_eps,
+                                       .add_one = cfg_.final_norm_add_one}))) return st;
+            out_buf = lm_norm_or->get();
+        }
+        if (!(st = dev.copy_from_device(all_final_rows.data() + doc_start * H, *out_buf, 0u, lm_bytes))) return st;
+        doc_start = doc_end;
+    }
+
+    if (use_kv_prefix_multi) kv_cache_.reset();
+    return all_final_rows;
+}
+
 StatusOr<std::vector<float>> TransformerModel::forward_trunk_final_norm_host(std::span<const int32_t> tokens) {
     if (tokens.empty()) {
         return Status::invalid_argument("forward_trunk_final_norm_host() called with empty token span");
@@ -10403,19 +10787,7 @@ StatusOr<TransformerModel::RerankOutput> TransformerModel::rerank(
             if (prefix_ids.size() > keep_p) prefix_ids.resize(keep_p);
         }
 
-        // Reuse shared [system + instruct + query] KV prefix across all docs in the group (strictly causal -> bit-exact!)
-        const bool can_reuse_prefix = (documents.size() > 1u && !has_recurrent_state() &&
-                                       !prefix_ids.empty() && !cfg_.use_bidirectional_attn &&
-                                       (eff_max_len == 0u || prefix_ids.size() + suffix_ids.size() + 1u <= eff_max_len));
-        kv_cache_.reset();
-        cached_prefix_tokens_.clear();
-        if (can_reuse_prefix) {
-            auto p_or = forward(prefix_ids, 0);
-            if (!p_or) { kv_cache_.reset(); return p_or.status(); }
-            out.total_tokens += static_cast<uint32_t>(prefix_ids.size());
-        }
-
-        const uint32_t prefix_len = static_cast<uint32_t>(prefix_ids.size());
+        std::vector<std::vector<int32_t>> tails(documents.size());
         for (std::size_t i = 0u; i < documents.size(); ++i) {
             const std::string doc_with_sp = " " + documents[i];
             std::vector<int32_t> doc_ids = tokenizer_.valid()
@@ -10426,37 +10798,70 @@ StatusOr<TransformerModel::RerankOutput> TransformerModel::rerank(
                     ? (eff_max_len - prefix_ids.size() - suffix_ids.size()) : 0u;
                 if (doc_ids.size() > doc_budget) doc_ids.resize(doc_budget);
             }
-
-            std::vector<float> lg;
-            if (can_reuse_prefix) {
-                std::vector<int32_t> tail;
-                tail.reserve(doc_ids.size() + suffix_ids.size());
-                tail.insert(tail.end(), doc_ids.begin(), doc_ids.end());
-                tail.insert(tail.end(), suffix_ids.begin(), suffix_ids.end());
-                out.total_tokens += static_cast<uint32_t>(tail.size());
-                kv_cache_.truncate(prefix_len);
-                auto logits_or = forward(tail, prefix_len);
-                if (!logits_or) { kv_cache_.reset(); return logits_or.status(); }
-                lg = std::move(*logits_or);
-            } else {
-                std::vector<int32_t> ids;
-                ids.reserve(prefix_ids.size() + doc_ids.size() + suffix_ids.size());
-                ids.insert(ids.end(), prefix_ids.begin(), prefix_ids.end());
-                ids.insert(ids.end(), doc_ids.begin(), doc_ids.end());
-                ids.insert(ids.end(), suffix_ids.begin(), suffix_ids.end());
-                out.total_tokens += static_cast<uint32_t>(ids.size());
-                kv_cache_.reset();
-                cached_prefix_tokens_.clear();
-                auto logits_or = forward(ids, 0);
-                if (!logits_or) { kv_cache_.reset(); return logits_or.status(); }
-                lg = std::move(*logits_or);
-            }
-            const float raw = lg[static_cast<std::size_t>(yes_id)] - lg[static_cast<std::size_t>(no_id)];
-            raw_scores[i] = raw;
-            scores[i] = opts.apply_sigmoid ? arch_sigmoid_f32(raw) : raw;
+            tails[i].reserve(doc_ids.size() + suffix_ids.size());
+            tails[i].insert(tails[i].end(), doc_ids.begin(), doc_ids.end());
+            tails[i].insert(tails[i].end(), suffix_ids.begin(), suffix_ids.end());
         }
-        kv_cache_.reset();
-        cached_prefix_tokens_.clear();
+
+        // Fast path: Single-sweep prefix-shared packed batched prefill + 2-row yes/no LM-head dot product!
+        // Reads trunk weights ONCE across all documents (instead of D+1 times) and skips reading the 151k-row lm_head.
+        const bool fast_2row_ok = ensure_yes_no_head_rows(yes_id, no_id).is_ok();
+        if (can_batched_packed_rerank() && fast_2row_ok && !prefix_ids.empty() && !cfg_.use_bidirectional_attn) {
+            kv_cache_.reset();
+            cached_prefix_tokens_.clear();
+            auto rows_or = forward_batched_prefix_tails(prefix_ids, tails);
+            if (!rows_or) return rows_or.status();
+            out.total_tokens += static_cast<uint32_t>(prefix_ids.size());
+            const uint32_t H = cfg_.hidden_size;
+            for (std::size_t i = 0u; i < documents.size(); ++i) {
+                out.total_tokens += static_cast<uint32_t>(tails[i].size());
+                float y_lg = 0.0f, n_lg = 0.0f;
+                score_yes_no_cached(rows_or->data() + i * H, yes_id, no_id, y_lg, n_lg);
+                const float raw = y_lg - n_lg;
+                raw_scores[i] = raw;
+                scores[i] = opts.apply_sigmoid ? arch_sigmoid_f32(raw) : raw;
+            }
+        } else {
+            // General fallback (multi-GPU PP/TP, MoE, LoRA, non-row-addressable lm_head): reuse shared prefix KV cache
+            const bool can_reuse_prefix = (documents.size() > 1u && !has_recurrent_state() &&
+                                           !prefix_ids.empty() && !cfg_.use_bidirectional_attn &&
+                                           (eff_max_len == 0u || prefix_ids.size() + suffix_ids.size() + 1u <= eff_max_len));
+            kv_cache_.reset();
+            cached_prefix_tokens_.clear();
+            if (can_reuse_prefix) {
+                auto p_or = forward(prefix_ids, 0);
+                if (!p_or) { kv_cache_.reset(); return p_or.status(); }
+                out.total_tokens += static_cast<uint32_t>(prefix_ids.size());
+            }
+
+            const uint32_t prefix_len = static_cast<uint32_t>(prefix_ids.size());
+            for (std::size_t i = 0u; i < documents.size(); ++i) {
+                std::vector<float> lg;
+                if (can_reuse_prefix) {
+                    out.total_tokens += static_cast<uint32_t>(tails[i].size());
+                    kv_cache_.truncate(prefix_len);
+                    auto logits_or = forward(tails[i], prefix_len);
+                    if (!logits_or) { kv_cache_.reset(); return logits_or.status(); }
+                    lg = std::move(*logits_or);
+                } else {
+                    std::vector<int32_t> ids;
+                    ids.reserve(prefix_ids.size() + tails[i].size());
+                    ids.insert(ids.end(), prefix_ids.begin(), prefix_ids.end());
+                    ids.insert(ids.end(), tails[i].begin(), tails[i].end());
+                    out.total_tokens += static_cast<uint32_t>(ids.size());
+                    kv_cache_.reset();
+                    cached_prefix_tokens_.clear();
+                    auto logits_or = forward(ids, 0);
+                    if (!logits_or) { kv_cache_.reset(); return logits_or.status(); }
+                    lg = std::move(*logits_or);
+                }
+                const float raw = lg[static_cast<std::size_t>(yes_id)] - lg[static_cast<std::size_t>(no_id)];
+                raw_scores[i] = raw;
+                scores[i] = opts.apply_sigmoid ? arch_sigmoid_f32(raw) : raw;
+            }
+            kv_cache_.reset();
+            cached_prefix_tokens_.clear();
+        }
     } else if (eff_mode == ModelConfig::RerankMode::CrossEncoder) {
         if (!cls_head_.active) {
             return Status::invalid_argument("CrossEncoder reranker requires classifier/score/cls.output head");
@@ -10544,25 +10949,61 @@ StatusOr<TransformerModel::RerankOutput> TransformerModel::rerank(
         if (!opts.instruction.empty()) {
             q_text = "Instruct: " + opts.instruction + "\nQuery: " + q_text;
         }
-        EmbedOptions q_opts;
-        q_opts.task = !opts.task.empty() ? opts.task
-            : (!cfg_.lora_task_names.empty() ? "retrieval.query" : "");
-        auto q_ids = encode_str(q_text, !cfg_.use_bidirectional_attn);
-        out.total_tokens += static_cast<uint32_t>(q_ids.size());
-        auto q_emb = embed_ex(q_ids, q_opts);
-        if (!q_emb) return q_emb.status();
+        const bool can_batch_bi = (documents.size() > 1u && can_batched_packed_rerank() &&
+                                   cfg_.effective_pooling_type() == ModelConfig::PoolingType::Last &&
+                                   !cfg_.use_bidirectional_attn && !dense_head_.active &&
+                                   opts.task.empty() && cfg_.lora_task_names.empty());
+        if (can_batch_bi) {
+            auto prep_embed_ids = [&](std::string_view txt) -> std::vector<int32_t> {
+                auto ids = encode_str(txt, true);
+                const bool want_eos = cfg_.append_eos_for_embed && cfg_.eos_token_id >= 0 &&
+                                      ids.back() != cfg_.eos_token_id;
+                if (eff_max_len > 0u) {
+                    const std::size_t max_body = want_eos ? (eff_max_len > 1u ? eff_max_len - 1u : 1u) : eff_max_len;
+                    if (ids.size() > max_body) ids.resize(max_body);
+                }
+                if (want_eos && (eff_max_len == 0u || ids.size() < eff_max_len)) ids.push_back(cfg_.eos_token_id);
+                return ids;
+            };
+            std::vector<std::vector<int32_t>> seqs;
+            seqs.reserve(documents.size() + 1u);
+            seqs.push_back(prep_embed_ids(q_text));
+            for (const auto& doc : documents) seqs.push_back(prep_embed_ids(doc));
+            for (const auto& sq : seqs) out.total_tokens += static_cast<uint32_t>(sq.size());
+            auto rows_or = forward_batched_prefix_tails({}, seqs);
+            if (!rows_or) return rows_or.status();
+            const uint32_t H = cfg_.hidden_size;
+            const uint32_t dim = (cfg_.default_embed_dim > 0u && cfg_.default_embed_dim < H) ? cfg_.default_embed_dim : H;
+            std::vector<float> q_vec(rows_or->data(), rows_or->data() + dim);
+            if (cfg_.embed_normalize) arch_l2_normalize(q_vec);
+            for (std::size_t i = 0u; i < documents.size(); ++i) {
+                std::vector<float> d_vec(rows_or->data() + (i + 1u) * H, rows_or->data() + (i + 1u) * H + dim);
+                if (cfg_.embed_normalize) arch_l2_normalize(d_vec);
+                const float cs = arch_cosine_similarity(q_vec.data(), d_vec.data(), dim);
+                scores[i] = cs;
+                raw_scores[i] = cs;
+            }
+        } else {
+            EmbedOptions q_opts;
+            q_opts.task = !opts.task.empty() ? opts.task
+                : (!cfg_.lora_task_names.empty() ? "retrieval.query" : "");
+            auto q_ids = encode_str(q_text, !cfg_.use_bidirectional_attn);
+            out.total_tokens += static_cast<uint32_t>(q_ids.size());
+            auto q_emb = embed_ex(q_ids, q_opts);
+            if (!q_emb) return q_emb.status();
 
-        EmbedOptions d_opts;
-        d_opts.task = !cfg_.lora_task_names.empty() ? "retrieval.passage" : "";
-        for (std::size_t i = 0u; i < documents.size(); ++i) {
-            auto d_ids = encode_str(documents[i], !cfg_.use_bidirectional_attn);
-            out.total_tokens += static_cast<uint32_t>(d_ids.size());
-            auto d_emb = embed_ex(d_ids, d_opts);
-            if (!d_emb) return d_emb.status();
-            const float cs = arch_cosine_similarity(q_emb->embedding.data(), d_emb->embedding.data(),
-                                                    std::min(q_emb->embedding.size(), d_emb->embedding.size()));
-            scores[i] = cs;
-            raw_scores[i] = cs;
+            EmbedOptions d_opts;
+            d_opts.task = !cfg_.lora_task_names.empty() ? "retrieval.passage" : "";
+            for (std::size_t i = 0u; i < documents.size(); ++i) {
+                auto d_ids = encode_str(documents[i], !cfg_.use_bidirectional_attn);
+                out.total_tokens += static_cast<uint32_t>(d_ids.size());
+                auto d_emb = embed_ex(d_ids, d_opts);
+                if (!d_emb) return d_emb.status();
+                const float cs = arch_cosine_similarity(q_emb->embedding.data(), d_emb->embedding.data(),
+                                                        std::min(q_emb->embedding.size(), d_emb->embedding.size()));
+                scores[i] = cs;
+                raw_scores[i] = cs;
+            }
         }
     }
 

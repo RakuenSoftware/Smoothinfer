@@ -654,8 +654,70 @@ int test_qwen3_reranker(const fs::path& tmp, const std::vector<si::Device*>& dev
             SI_CHECK(std::fabs(item.score - ref_raw[item.index]) < 1e-3f, "raw_scores must return raw log-odds");
             SI_CHECK(std::fabs(item.score - item.raw_score) < 1e-6f, "score must equal raw_score when apply_sigmoid=false");
         }
-        std::cout << "  [OK] Qwen3-Reranker yes/no + raw_scores + prefix-KV (" << d->info().id
-                  << "): max_diff=" << max_d << " raw_diff=" << max_raw_d << "\n";
+        // Verify 11-document varying-length single-sweep packed batching + multi-chunk batching
+        // against exact mathematical oracle AND against sequential fallback (SI_DISABLE_RERANK_BATCH=1)!
+        const std::vector<std::string> docs11 = {
+            "paris france",
+            "berlin germany",
+            "paris is the capital of france in europe",
+            "tokyo japan",
+            "france capital city paris river seine",
+            "london uk",
+            "madrid spain",
+            "rome italy ancient history",
+            "paris france capital",
+            "lisbon portugal",
+            "vienna austria music"
+        };
+        std::vector<float> ref_raw11(docs11.size());
+        for (std::size_t i = 0; i < docs11.size(); ++i) {
+            std::string prompt =
+                "<|im_start|>system\nJudge whether the Document meets the requirements based on the Query and the Instruct provided. Note that the answer can only be \"yes\" or \"no\".<|im_end|>\n"
+                "<|im_start|>user\n<Instruct>: " + inst + "\n<Query>: " + query + "\n<Document>: " + docs11[i] +
+                "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
+            auto ids = tok.encode(prompt, false);
+            auto rh = w.ref_hidden(ids);
+            std::vector<float> last_h(rh.begin() + (ids.size() - 1u) * w.H, rh.end());
+            auto lg = ref_linear(last_h, w.lm_head, nullptr, 1, w.V, w.H);
+            ref_raw11[i] = static_cast<float>(static_cast<double>(lg[yes_id]) - static_cast<double>(lg[no_id]));
+        }
+        ro.apply_sigmoid = false;
+        unsetenv("SI_DISABLE_RERANK_BATCH");
+        setenv("SI_RERANK_BATCH_TOKENS", "4096", 1);
+        auto b11_or = (*m_or)->rerank(query, docs11, ro);
+        SI_CHECK(b11_or.is_ok() && b11_or->results.size() == 11u, "Qwen3-Reranker 11-doc single-sweep batch failed");
+        float max_b11 = 0.0f;
+        for (const auto& item : b11_or->results) {
+            max_b11 = std::max(max_b11, std::fabs(item.raw_score - ref_raw11[item.index]));
+        }
+        SI_CHECK(max_b11 < 1e-3f, "Qwen3-Reranker 11-doc batched oracle mismatch on " + d->info().id + ": " + std::to_string(max_b11));
+
+        // Force multi-chunk batching (small token budget -> multiple packed chunks)
+        setenv("SI_RERANK_BATCH_TOKENS", "96", 1);
+        auto mc11_or = (*m_or)->rerank(query, docs11, ro);
+        SI_CHECK(mc11_or.is_ok() && mc11_or->results.size() == 11u, "Qwen3-Reranker 11-doc multi-chunk batch failed");
+        float max_mc11 = 0.0f;
+        for (const auto& item : mc11_or->results) {
+            max_mc11 = std::max(max_mc11, std::fabs(item.raw_score - ref_raw11[item.index]));
+        }
+        SI_CHECK(max_mc11 < 1e-3f, "Qwen3-Reranker 11-doc multi-chunk mismatch on " + d->info().id + ": " + std::to_string(max_mc11));
+
+        // Verify sequential fallback matches batched 11-doc scores
+        unsetenv("SI_RERANK_BATCH_TOKENS");
+        setenv("SI_DISABLE_RERANK_BATCH", "1", 1);
+        auto seq11_or = (*m_or)->rerank(query, docs11, ro);
+        unsetenv("SI_DISABLE_RERANK_BATCH");
+        SI_CHECK(seq11_or.is_ok() && seq11_or->results.size() == 11u, "Qwen3-Reranker 11-doc sequential fallback failed");
+        std::vector<float> by_idx_b(11), by_idx_s(11);
+        for (const auto& it : b11_or->results) by_idx_b[it.index] = it.raw_score;
+        for (const auto& it : seq11_or->results) by_idx_s[it.index] = it.raw_score;
+        float batch_vs_seq = 0.0f;
+        for (std::size_t i = 0; i < 11u; ++i) batch_vs_seq = std::max(batch_vs_seq, std::fabs(by_idx_b[i] - by_idx_s[i]));
+        SI_CHECK(batch_vs_seq < 1e-3f, "Batched vs sequential rerank mismatch on " + d->info().id + ": " + std::to_string(batch_vs_seq));
+
+        std::cout << "  [OK] Qwen3-Reranker yes/no + raw_scores + 11-doc single-sweep batch (" << d->info().id
+                  << "): max_diff=" << max_d << " raw11=" << max_b11 << " mchunk=" << max_mc11
+                  << " vs_seq=" << batch_vs_seq << "\n";
     }
     return 0;
 }
