@@ -83,9 +83,11 @@ struct RerankRequest {
     std::string model_id;             // Empty -> default rerank model (or fallback to embeddings/first model)
     std::string query;
     std::vector<std::string> documents;
-    std::string instruction;          // Optional instruction (Qwen3-Reranker)
+    std::string instruction;          // Optional instruction (Qwen3-Reranker / Jina-Reranker)
     std::string task;                 // Optional task hint for bi-encoder fallback
     uint32_t top_n = 0;               // 0 = return all documents
+    uint32_t max_length = 0;          // Optional per-pair / per-block token cap (0 = model max_seq_len)
+    bool raw_scores = false;          // Return raw pre-sigmoid log-odds in relevance_score
     bool return_documents = true;
     ModelConfig::RerankMode mode = ModelConfig::RerankMode::Auto;
 };

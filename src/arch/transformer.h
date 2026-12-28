@@ -230,15 +230,17 @@ public:
 
     struct RerankOptions {
         ModelConfig::RerankMode mode = ModelConfig::RerankMode::Auto;
-        std::string instruction;          // Optional instruction (Qwen3-Reranker)
+        std::string instruction;          // Optional instruction (Qwen3-Reranker / Jina-Reranker)
         uint32_t top_n = 0;               // 0 = return all documents
+        uint32_t max_length = 0;          // Optional per-pair / per-block token limit (0 = kv_cache max)
         std::string task;                 // Optional task hint for bi-encoder fallback
-        bool apply_sigmoid = true;        // Sigmoid on 1-logit cross-encoder scores
+        bool apply_sigmoid = true;        // Sigmoid on QwenYesNo / CrossEncoder logits (false = raw log-odds)
     };
 
     struct RerankItem {
         uint32_t index = 0;
         float score = 0.0f;
+        float raw_score = 0.0f;           // Unsaturated pre-sigmoid logit / cosine score
     };
 
     struct RerankOutput {
