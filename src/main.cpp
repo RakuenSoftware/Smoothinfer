@@ -112,8 +112,8 @@ void print_usage() {
         << "  --lora <path>         Attach & activate a hot-swappable PEFT LoRA adapter\n"
         << "  --lora-merge          Permanently fold --lora weights into base weights (0 overhead)\n"
         << "  --cvec <spec>         Attach control vector: <path>[:<scale>[:project|add]]\n"
-        << "  --mmproj <path>       Load multimodal vision projector (CLIP/SigLIP/Qwen-VL mmproj)\n"
-        << "  --image <path>        PPM RGB image to encode with --mmproj and splice before prompt\n"
+        << "  --mmproj <path>       Load multimodal vision projector (GGUF/Safetensors/RAD: Qwen-VL, Pixtral, CLIP, SigLIP)\n"
+        << "  --image <path>        Image file (PNG/JPEG/BMP/PPM) to encode and splice into prompt (repeatable)\n"
         << "  --kld                 Evaluate KL-divergence & perplexity vs reference backend\n"
         << "  --ref-devices <list>  Reference devices for --kld (default: cpu:0)\n"
         << "  --ref-kv-dtype <fmt>  Reference KV cache dtype for --kld (default: f32)\n"
@@ -357,7 +357,7 @@ int main(int argc, char** argv) {
     bool lora_merge = false;
     std::vector<std::string> cvec_specs;
     std::string mmproj_path;
-    std::string image_path;
+    std::vector<std::string> image_paths;
     bool run_kld = false;
     std::string ref_devices_csv = "cpu:0";
     si::KVDType ref_kv_dtype = si::KVDType::F32;
@@ -499,7 +499,7 @@ int main(int argc, char** argv) {
         } else if (arg == "--mmproj" && i + 1 < argc) {
             mmproj_path = argv[++i];
         } else if (arg == "--image" && i + 1 < argc) {
-            image_path = argv[++i];
+            image_paths.push_back(argv[++i]);
         } else if (arg == "--kld") {
             run_kld = true;
         } else if (arg == "--ref-devices" && i + 1 < argc) {
@@ -685,10 +685,43 @@ int main(int argc, char** argv) {
                 if (!stem.empty()) return stem;
                 return fallback.empty() ? std::string("model") : fallback;
             };
+            // Attach external --mmproj OR fall back to CPU for embedded vision when GPU VRAM was tight
+            auto resolve_vision_dev = [&]() -> si::Device* {
+                if (const char* vd = std::getenv("SI_VISION_DEVICE"); vd && *vd) {
+                    if (si::Device* d = registry.find_device(vd)) return d;
+                }
+                if (plan_or->embed_device && plan_or->embed_device->info().kind != si::DeviceKind::Cpu) {
+                    const std::size_t fb = plan_or->embed_device->query_free_mem_bytes();
+                    if (fb == 0u || fb >= (2048ull << 20)) return plan_or->embed_device;
+                }
+                if (si::Device* cpu = registry.find_device("cpu:0")) return cpu;
+                return plan_or->embed_device ? plan_or->embed_device : cands.front();
+            };
+            if (!mmproj_path.empty()) {
+                si::Device* vdev = resolve_vision_dev();
+                auto venc_or = si::VisionEncoder::load(mmproj_path, *vdev);
+                if (!venc_or) {
+                    std::cerr << "VisionEncoder (--mmproj) load failed: " << venc_or.status().to_string() << "\n";
+                    return 1;
+                }
+                (*m_or)->set_vision_encoder(std::move(*venc_or));
+            } else if (!(*m_or)->has_vision() && si::VisionEncoder::archive_has_vision_tower(**ar_or)) {
+                if (si::Device* vdev = resolve_vision_dev()) {
+                    auto venc_or = si::VisionEncoder::load_embedded(**ar_or, *vdev);
+                    if (venc_or) {
+                        (*m_or)->set_vision_encoder(std::move(*venc_or));
+                    } else {
+                        std::cerr << "Warning: embedded VisionEncoder load failed on " << vdev->info().id
+                                  << ": " << venc_or.status().to_string() << "\n";
+                    }
+                }
+            }
+
             const std::string mid = !model_alias.empty()
                                         ? model_alias
                                         : default_model_id(model_path, (*ar_or)->config.name);
-            std::cout << "Loaded chat model '" << mid << "'\n" << plan_or->summary();
+            std::cout << "Loaded chat model '" << mid << "'" << ((*m_or)->has_vision() ? " [vision]" : "")
+                      << "\n" << plan_or->summary();
             st = scheduler.add_model(mid, "chat", std::move(*m_or), std::move(draft_ptr), draft_k);
             if (!st) {
                 std::cerr << st.to_string() << "\n";
@@ -991,31 +1024,52 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    if (!mmproj_path.empty() && !image_path.empty()) {
-        si::Device* vdev = plan_or->embed_device ? plan_or->embed_device : candidates.front();
-        auto venc_or = si::VisionEncoder::load(mmproj_path, *vdev);
-        if (!venc_or) { std::cerr << "VisionEncoder load failed: " << venc_or.status().to_string() << "\n"; return 1; }
-        auto img_or = si::RgbImage::load_file(image_path);
-        if (!img_or) { std::cerr << "Image load failed: " << img_or.status().to_string() << "\n"; return 1; }
-        uint32_t vis_toks = 0;
-        auto vis_emb = (*venc_or)->encode(*img_or, &vis_toks);
-        if (!vis_emb) { std::cerr << "Vision encode failed: " << vis_emb.status().to_string() << "\n"; return 1; }
-        auto txt_emb = model.lookup_embeddings(prompt_ids);
-        if (!txt_emb) { std::cerr << "Embedding lookup failed: " << txt_emb.status().to_string() << "\n"; return 1; }
+    if (!image_paths.empty()) {
+        auto resolve_cli_vdev = [&]() -> si::Device* {
+            if (const char* vd = std::getenv("SI_VISION_DEVICE"); vd && *vd) {
+                if (si::Device* d = registry.find_device(vd)) return d;
+            }
+            if (plan_or->embed_device && plan_or->embed_device->info().kind != si::DeviceKind::Cpu) {
+                const std::size_t fb = plan_or->embed_device->query_free_mem_bytes();
+                if (fb == 0u || fb >= (2048ull << 20)) return plan_or->embed_device;
+            }
+            if (si::Device* cpu = registry.find_device("cpu:0")) return cpu;
+            return plan_or->embed_device ? plan_or->embed_device : candidates.front();
+        };
+        if (!mmproj_path.empty()) {
+            si::Device* vdev = resolve_cli_vdev();
+            auto venc_or = si::VisionEncoder::load(mmproj_path, *vdev);
+            if (!venc_or) { std::cerr << "VisionEncoder load failed: " << venc_or.status().to_string() << "\n"; return 1; }
+            model.set_vision_encoder(std::move(*venc_or));
+        } else if (!model.has_vision() && si::VisionEncoder::archive_has_vision_tower(ar)) {
+            si::Device* vdev = resolve_cli_vdev();
+            auto venc_or = si::VisionEncoder::load_embedded(ar, *vdev);
+            if (!venc_or) { std::cerr << "Embedded VisionEncoder load failed: " << venc_or.status().to_string() << "\n"; return 1; }
+            model.set_vision_encoder(std::move(*venc_or));
+        }
+        if (!model.has_vision()) {
+            std::cerr << "Model has no embedded vision tower; pass --mmproj <path>\n";
+            return 1;
+        }
+        std::vector<si::RgbImage> imgs;
+        imgs.reserve(image_paths.size());
+        for (const auto& ip : image_paths) {
+            auto img_or = si::RgbImage::load_file(ip);
+            if (!img_or) { std::cerr << "Image load failed (" << ip << "): " << img_or.status().to_string() << "\n"; return 1; }
+            imgs.push_back(std::move(*img_or));
+        }
+        auto mm_or = model.prepare_multimodal_prompt(prompt, imgs, ar.tokenizer.add_bos);
+        if (!mm_or) { std::cerr << "Multimodal preparation failed: " << mm_or.status().to_string() << "\n"; return 1; }
 
-        std::vector<float> spliced;
-        spliced.reserve(vis_emb->size() + txt_emb->size());
-        spliced.insert(spliced.end(), vis_emb->begin(), vis_emb->end());
-        spliced.insert(spliced.end(), txt_emb->begin(), txt_emb->end());
-
-        std::cout << "[vision] encoded " << vis_toks << " image tokens on " << vdev->info().id << "\n"
-                  << prompt << std::flush;
+        std::cout << "[vision] encoded " << mm_or->vision_tokens << " image tokens (" << mm_or->total_tokens
+                  << " total) on " << model.vision_encoder()->device().info().id << "\n" << std::flush;
         model.reset_kv();
-        auto logits_or = model.forward_embeddings(spliced, 0);
+        model.reset_recurrent_state();
+        auto logits_or = model.forward_embeddings_with_tokens(mm_or->embeddings, mm_or->tokens, 0);
         if (!logits_or) { std::cerr << "Multimodal prefill failed: " << logits_or.status().to_string() << "\n"; return 1; }
         si::Sampler sampler(sampler_cfg);
         int32_t next_tok = sampler.sample(*logits_or);
-        uint32_t pos = vis_toks + static_cast<uint32_t>(prompt_ids.size());
+        uint32_t pos = mm_or->total_tokens;
         for (uint32_t step = 0; step < max_tokens; ++step) {
             if (mc.is_eos_token(next_tok)) break;
             std::cout << model.tokenizer().decode_token(next_tok) << std::flush;

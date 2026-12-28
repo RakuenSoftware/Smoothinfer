@@ -113,6 +113,7 @@ std::vector<FleetModelInfo> FleetScheduler::list_models() const {
         info.has_speculative_draft =
             (s->draft_model != nullptr || s->model->has_dflash2() || s->model->has_gemma4_assistant());
         info.has_recurrent_state = s->model->has_recurrent_state();
+        info.has_vision = s->model->has_vision();
         info.max_seq_len = s->model->kv_cache().max_seq_len();
         info.max_kv_slots = s->session_cache ? cfg_.max_kv_slots : 1u;
         info.cross_device_cuts = plan.cross_device_cuts;
@@ -179,7 +180,7 @@ StatusOr<GenerationResult> FleetScheduler::run_generation(GenerationRequest req)
 
     // Continuous batching fast path when enabled (--max-batch-size > 1) and no pinned session_id
     // requires persistent multi-turn SessionCache retention.
-    if (slot->batch_scheduler && req.session_id.empty()) {
+    if (slot->batch_scheduler && req.session_id.empty() && req.images.empty()) {
         requests_total_.fetch_add(1, std::memory_order_relaxed);
         requests_active_.fetch_add(1, std::memory_order_relaxed);
         req.model_id = slot->id;
@@ -485,7 +486,7 @@ StatusOr<GenerationResult> FleetScheduler::execute_generation(ModelSlot& slot,
 
     // Native built-in MTP speculative decoding path (Qwen4-35B & NemoChonk-Nano-95B on TP=2)!
     // Supports both exact greedy (temperature == 0) and exact lossless speculative rejection sampling (temperature > 0).
-    if (model.has_mtp() && !req.grammar && !req.sampler.has_penalties()) {
+    if (req.images.empty() && model.has_mtp() && !req.grammar && !req.sampler.has_penalties()) {
         if (slot.session_cache) {
             Status pst = slot.session_cache->prepare_for_untracked_generate(model);
             if (!pst) return pst;
@@ -540,7 +541,7 @@ StatusOr<GenerationResult> FleetScheduler::execute_generation(ModelSlot& slot,
     }
 
     // Heterogeneous speculative decoding path when slot has a draft model, greedy sampling, and no grammar.
-    if (slot.draft_model && req.sampler.temperature <= 0.0f && !req.grammar) {
+    if (req.images.empty() && slot.draft_model && req.sampler.temperature <= 0.0f && !req.grammar) {
         SpeculativeDecoder spec(model, *slot.draft_model, slot.draft_k);
         GenerationResult res;
         res.model_id = slot.id;
@@ -595,7 +596,7 @@ StatusOr<GenerationResult> FleetScheduler::execute_generation(ModelSlot& slot,
     // Qwen4 blk.40 GPU-MTP + Hybrid Suffix, NemoChonk Lossless Suffix):
     // Activates whenever no external draft model, grammar, or multi-session pin is requested.
     const bool use_native_spec =
-        !slot.draft_model && req.session_id.empty() && !req.grammar &&
+        req.images.empty() && !slot.draft_model && req.session_id.empty() && !req.grammar &&
         !req.sampler.has_penalties() && max_toks > 1u &&
         (model.has_dflash2() ||
          model.has_gemma4_assistant() ||
@@ -663,7 +664,23 @@ StatusOr<GenerationResult> FleetScheduler::execute_generation(ModelSlot& slot,
     bool ckpt_saved = false;
     std::vector<float> cur_logits;
 
-    if (slot.session_cache) {
+    if (!req.images.empty()) {
+        if (!model.has_vision()) {
+            return Status::invalid_argument("Model '" + slot.id + "' has no vision encoder loaded");
+        }
+        if (slot.session_cache) {
+            Status pst = slot.session_cache->prepare_for_untracked_generate(model);
+            if (!pst) return pst;
+        }
+        auto mm_or = model.prepare_multimodal_prompt(req.prompt_text, req.images, true);
+        if (!mm_or) return mm_or.status();
+        model.reset_kv();
+        model.reset_recurrent_state();
+        auto logits_or = model.forward_embeddings_with_tokens(mm_or->embeddings, mm_or->tokens, 0);
+        if (!logits_or) return logits_or.status();
+        cur_logits = std::move(*logits_or);
+        prompt_ids = std::move(mm_or->tokens);
+    } else if (slot.session_cache) {
         auto pref_or = slot.session_cache->prefill_session(model, req.session_id, prompt_ids, ckpt_len);
         if (!pref_or) return pref_or.status();
         cur_logits = std::move(pref_or->logits);

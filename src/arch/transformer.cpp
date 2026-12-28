@@ -2560,6 +2560,36 @@ StatusOr<std::unique_ptr<TransformerModel>> TransformerModel::load(
         }
     }
 
+    // Auto-load embedded multimodal vision tower when present (with automatic VRAM headroom check
+    // so full-VRAM GPU models cleanly defer to CPU attachment without risking OOM).
+    if (VisionEncoder::archive_has_vision_tower(archive)) {
+        std::size_t vis_bytes = 0u;
+        for (const auto& [tn, wt] : archive.tensors) {
+            if (is_vision_tensor_name(tn)) vis_bytes += wt.nbytes;
+        }
+        Device* vdev = plan.embed_device;
+        if (vdev && vdev->info().kind != DeviceKind::Cpu) {
+            const std::size_t free_b = vdev->query_free_mem_bytes();
+            const std::size_t need_b = vis_bytes + (512ull << 20);
+            if (free_b > 0u && free_b < need_b) {
+                Device* cpu_fb = nullptr;
+                for (Device* d : plan.active_devices) {
+                    if (d && d->info().kind == DeviceKind::Cpu) { cpu_fb = d; break; }
+                }
+                vdev = cpu_fb; // May be nullptr if plan is GPU-only; caller (main.cpp) can attach on cpu:0
+            }
+        }
+        if (vdev) {
+            auto venc_or = VisionEncoder::load_embedded(archive, *vdev);
+            if (venc_or) {
+                model->vision_encoder_ = std::move(*venc_or);
+            } else {
+                SI_LOG_WARN("Embedded VisionEncoder load skipped on %s: %s",
+                            vdev->info().id.c_str(), venc_or.status().message().c_str());
+            }
+        }
+    }
+
     return model;
 }
 
@@ -9498,11 +9528,13 @@ StatusOr<std::vector<float>> TransformerModel::lookup_embeddings(std::span<const
     return out;
 }
 
-StatusOr<std::vector<float>> TransformerModel::forward_embeddings(
-    std::span<const float> embeddings, uint32_t pos_offset) {
+StatusOr<std::vector<float>> TransformerModel::forward_embeddings_with_tokens(
+    std::span<const float> embeddings,
+    std::span<const int32_t> tokens,
+    uint32_t pos_offset) {
     const uint32_t H = cfg_.hidden_size;
     if (embeddings.empty() || H == 0 || (embeddings.size() % H) != 0) {
-        return Status::invalid_argument("forward_embeddings() requires non-empty multiple of hidden_size");
+        return Status::invalid_argument("forward_embeddings_with_tokens() requires non-empty multiple of hidden_size");
     }
     const uint32_t seq_q = static_cast<uint32_t>(embeddings.size() / H);
     Device* cur_dev = plan_.embed_device;
@@ -9511,9 +9543,167 @@ StatusOr<std::vector<float>> TransformerModel::forward_embeddings(
     Status st = cur_dev->copy_to_device(**h_or, 0, embeddings.data(), (*h_or)->size_bytes());
     if (!st) return st;
 
-    auto trunk_or = forward_trunk_from_embeddings(cur_dev, std::move(*h_or), seq_q, pos_offset);
+    auto trunk_or = forward_trunk_from_embeddings(cur_dev, std::move(*h_or), seq_q, pos_offset, tokens);
     if (!trunk_or) return trunk_or.status();
     return run_lm_head_last(trunk_or->first, *trunk_or->second, seq_q);
+}
+
+StatusOr<std::vector<float>> TransformerModel::forward_embeddings(
+    std::span<const float> embeddings, uint32_t pos_offset) {
+    return forward_embeddings_with_tokens(embeddings, {}, pos_offset);
+}
+
+StatusOr<TransformerModel::MultimodalPrompt> TransformerModel::prepare_multimodal_prompt(
+    std::string_view prompt_text,
+    const std::vector<RgbImage>& images,
+    bool add_bos) {
+    if (!vision_encoder_) {
+        return Status::invalid_argument("Model has no VisionEncoder attached");
+    }
+    const uint32_t H = cfg_.hidden_size;
+    const auto& vcfg = vision_encoder_->config();
+    if (vcfg.projection_dim > 0u && vcfg.projection_dim != H) {
+        return Status::invalid_argument("VisionEncoder projection_dim (" + std::to_string(vcfg.projection_dim) +
+                                        ") does not match LLM hidden_size (" + std::to_string(H) + ")");
+    }
+
+    // Split prompt_text on "<image>" placeholders; if none exist, prepend images before prompt_text.
+    static constexpr std::string_view kMarker = "<image>";
+    std::vector<std::string_view> segments;
+    std::size_t pos = 0;
+    while (pos <= prompt_text.size()) {
+        const std::size_t hit = prompt_text.find(kMarker, pos);
+        if (hit == std::string_view::npos) {
+            segments.push_back(prompt_text.substr(pos));
+            break;
+        }
+        segments.push_back(prompt_text.substr(pos, hit - pos));
+        pos = hit + kMarker.size();
+    }
+    const bool has_markers = (segments.size() > 1u);
+
+    auto resolve_tok = [&](int32_t vc_id, int32_t cfg_id, std::initializer_list<std::string_view> names) -> int32_t {
+        if (vc_id >= 0 && static_cast<uint32_t>(vc_id) < cfg_.vocab_size) return vc_id;
+        if (cfg_id >= 0 && static_cast<uint32_t>(cfg_id) < cfg_.vocab_size) return cfg_id;
+        if (tokenizer_.valid()) {
+            for (std::string_view nm : names) {
+                const int32_t id = tokenizer_.token_to_id(nm);
+                if (id >= 0 && static_cast<uint32_t>(id) < cfg_.vocab_size) return id;
+            }
+        }
+        return -1;
+    };
+
+    const int32_t img_tok = resolve_tok(vcfg.image_token_id, cfg_.vision.image_token_id,
+                                        {"[IMG]", "<|image_pad|>", "<|image|>", "<image_soft_token>", "<|vision_pad|>"});
+    const int32_t brk_tok = resolve_tok(vcfg.image_break_token_id, cfg_.vision.image_break_token_id, {"[IMG_BREAK]"});
+    const int32_t end_tok = resolve_tok(vcfg.image_end_token_id, cfg_.vision.image_end_token_id, {"[IMG_END]"});
+    const int32_t vs_tok  = resolve_tok(vcfg.vision_start_token_id, cfg_.vision.vision_start_token_id,
+                                        {"<|vision_start|>", "<|image>", "<start_of_image>"});
+    const int32_t ve_tok  = resolve_tok(vcfg.vision_end_token_id, cfg_.vision.vision_end_token_id,
+                                        {"<|vision_end|>", "<image|>", "<end_of_image>"});
+
+    MultimodalPrompt out;
+    auto append_token_ids = [&](std::span<const int32_t> tids) -> Status {
+        if (tids.empty()) return Status::ok();
+        auto emb_or = lookup_embeddings(tids);
+        if (!emb_or) return emb_or.status();
+        out.embeddings.insert(out.embeddings.end(), emb_or->begin(), emb_or->end());
+        out.tokens.insert(out.tokens.end(), tids.begin(), tids.end());
+        return Status::ok();
+    };
+    auto append_single_tok = [&](int32_t tid) -> Status {
+        if (tid < 0) return Status::ok();
+        return append_token_ids(std::span<const int32_t>(&tid, 1));
+    };
+    auto append_text = [&](std::string_view sv, bool bos) -> Status {
+        if (sv.empty() && !bos) return Status::ok();
+        std::vector<int32_t> ids;
+        if (tokenizer_.valid()) {
+            ids = tokenizer_.encode(sv, bos);
+        } else if (bos && cfg_.vocab_size > 0u) {
+            ids.push_back(std::clamp<int32_t>(cfg_.bos_token_id, 0, static_cast<int32_t>(cfg_.vocab_size - 1u)));
+        }
+        return append_token_ids(ids);
+    };
+    auto append_image = [&](const RgbImage& img) -> Status {
+        auto enc_or = vision_encoder_->encode_image(img);
+        if (!enc_or) return enc_or.status();
+        const auto& enc = *enc_or;
+        const int32_t fill_tok = (img_tok >= 0) ? img_tok : 0;
+
+        if (vcfg.family == ModelConfig::VisionFamily::Pixtral) {
+            // Pixtral / NemoChonk-Nano: emit row-by-row visual tokens + [IMG_BREAK] / [IMG_END]
+            const uint32_t gh = (enc.grid_h > 0u) ? enc.grid_h : 1u;
+            const uint32_t gw = (enc.grid_w > 0u) ? enc.grid_w : enc.num_tokens;
+            for (uint32_t r = 0u; r < gh; ++r) {
+                const std::size_t row_off = static_cast<std::size_t>(r) * gw * H;
+                const std::size_t row_cnt = std::min<std::size_t>(gw, enc.num_tokens - std::min(enc.num_tokens, r * gw));
+                out.embeddings.insert(out.embeddings.end(),
+                                      enc.embeddings.begin() + row_off,
+                                      enc.embeddings.begin() + row_off + row_cnt * H);
+                out.tokens.insert(out.tokens.end(), row_cnt, fill_tok);
+                out.vision_tokens += static_cast<uint32_t>(row_cnt);
+                if (r + 1u < gh) {
+                    Status st = append_single_tok(brk_tok);
+                    if (!st) return st;
+                } else {
+                    Status st = append_single_tok(end_tok);
+                    if (!st) return st;
+                }
+            }
+        } else if (vcfg.family == ModelConfig::VisionFamily::QwenVL ||
+                   vcfg.family == ModelConfig::VisionFamily::Siglip ||
+                   vcfg.family == ModelConfig::VisionFamily::Gemma4Unified) {
+            // Qwen2.5/3/3.5/4-VL & Gemma3/4 SigLIP: <|vision_start|> + visual rows (image_token_id for PLE!) + <|vision_end|>
+            Status st = append_single_tok(vs_tok);
+            if (!st) return st;
+            out.embeddings.insert(out.embeddings.end(), enc.embeddings.begin(), enc.embeddings.end());
+            out.tokens.insert(out.tokens.end(), enc.num_tokens, fill_tok);
+            out.vision_tokens += enc.num_tokens;
+            if (!(st = append_single_tok(ve_tok))) return st;
+        } else {
+            // CLIP / LLaVA: direct splice
+            out.embeddings.insert(out.embeddings.end(), enc.embeddings.begin(), enc.embeddings.end());
+            out.tokens.insert(out.tokens.end(), enc.num_tokens, fill_tok);
+            out.vision_tokens += enc.num_tokens;
+        }
+        return Status::ok();
+    };
+
+    if (!has_markers) {
+        // Prepend BOS (if requested), then all images, then full prompt text
+        if (add_bos && cfg_.bos_token_id >= 0 && tokenizer_.valid()) {
+            Status st = append_single_tok(cfg_.bos_token_id);
+            if (!st) return st;
+        }
+        for (const auto& img : images) {
+            Status st = append_image(img);
+            if (!st) return st;
+        }
+        Status st = append_text(prompt_text, false);
+        if (!st) return st;
+    } else {
+        std::size_t img_i = 0;
+        for (std::size_t si = 0; si < segments.size(); ++si) {
+            Status st = append_text(segments[si], (si == 0u) && add_bos);
+            if (!st) return st;
+            if (si + 1u < segments.size() && img_i < images.size()) {
+                st = append_image(images[img_i++]);
+                if (!st) return st;
+            }
+        }
+        while (img_i < images.size()) {
+            Status st = append_image(images[img_i++]);
+            if (!st) return st;
+        }
+    }
+
+    out.total_tokens = static_cast<uint32_t>(out.tokens.size());
+    if (out.total_tokens == 0u) {
+        return Status::invalid_argument("prepare_multimodal_prompt() produced zero tokens");
+    }
+    return out;
 }
 
 StatusOr<std::vector<int32_t>> TransformerModel::forward_greedy_batch(

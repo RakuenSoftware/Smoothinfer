@@ -60,7 +60,7 @@ void send_json_error(HttpResponseWriter& res, int code, const std::string& type,
     res.send_response(code, "application/json", ss.str());
 }
 
-std::string extract_content_text(const JsonValue& content) {
+std::string extract_content_text(const JsonValue& content, std::vector<std::string>* out_images = nullptr) {
     if (content.is_string()) return content.as_string();
     if (content.is_array()) {
         std::string out;
@@ -75,10 +75,32 @@ std::string extract_content_text(const JsonValue& content) {
                     out += "<tool_call>{\"name\":\"" + json_esc(name) + "\",\"arguments\":" + inp + "}</tool_call>";
                 } else if (btype && btype->is_string() && btype->as_string() == "tool_result") {
                     const auto* c = block.find("content");
-                    out += "<tool_response>" + (c ? extract_content_text(*c) : "") + "</tool_response>";
+                    out += "<tool_response>" + (c ? extract_content_text(*c, out_images) : "") + "</tool_response>";
                 } else if (btype && btype->is_string() &&
-                           (btype->as_string() == "image_url" || btype->as_string() == "image")) {
+                           (btype->as_string() == "image_url" || btype->as_string() == "image" ||
+                            btype->as_string() == "input_image")) {
                     out += "<image>";
+                    if (out_images) {
+                        std::string url;
+                        if (const auto* iu = block.find("image_url")) {
+                            if (iu->is_string()) {
+                                url = iu->as_string();
+                            } else if (iu->is_object()) {
+                                if (const auto* u = iu->find("url"); u && u->is_string()) url = u->as_string();
+                            }
+                        } else if (const auto* src = block.find("source"); src && src->is_object()) {
+                            if (const auto* d = src->find("data"); d && d->is_string()) {
+                                const auto* mt = src->find("media_type");
+                                const std::string mime = (mt && mt->is_string()) ? mt->as_string() : "image/png";
+                                url = "data:" + mime + ";base64," + d->as_string();
+                            } else if (const auto* u = src->find("url"); u && u->is_string()) {
+                                url = u->as_string();
+                            }
+                        } else if (const auto* u = block.find("url"); u && u->is_string()) {
+                            url = u->as_string();
+                        }
+                        if (!url.empty()) out_images->push_back(std::move(url));
+                    }
                 } else if (const auto* t = block.find("text"); t && t->is_string()) {
                     out += t->as_string();
                 } else if (const auto* c = block.find("content"); c && c->is_string()) {
@@ -176,7 +198,8 @@ std::string strip_json_code_fence(std::string s) {
 
 std::vector<ChatMessage> extract_chat_messages(const std::string& system_prompt,
                                                const JsonValue* messages_v,
-                                               const std::string& extra_system) {
+                                               const std::string& extra_system,
+                                               std::vector<std::string>* out_images = nullptr) {
     std::vector<ChatMessage> msgs;
     std::string combined_sys = system_prompt;
     if (messages_v && messages_v->is_array()) {
@@ -185,7 +208,7 @@ std::vector<ChatMessage> extract_chat_messages(const std::string& system_prompt,
             const auto* role_v = m.find("role");
             const auto* content_v = m.find("content");
             const std::string role = role_v ? role_v->as_string() : "user";
-            std::string text = content_v ? extract_content_text(*content_v) : "";
+            std::string text = content_v ? extract_content_text(*content_v, out_images) : "";
 
             // Include assistant tool_calls from multi-turn OpenAI history
             if (const auto* tc_v = m.find("tool_calls"); tc_v && tc_v->is_array()) {
@@ -998,6 +1021,7 @@ void ApiRouter::handle_models(HttpResponseWriter& res) {
            << R"(","max_model_len":)" << m.max_seq_len
            << R"(,"layers":)" << m.num_layers
            << R"(,"is_moe":)" << (m.is_moe ? "true" : "false")
+           << R"(,"vision":)" << (m.has_vision ? "true" : "false")
            << R"(,"speculative":)" << (m.has_speculative_draft ? "true" : "false")
            << R"(,"cross_device_cuts":)" << m.cross_device_cuts
            << R"(,"devices":[)";
@@ -1143,7 +1167,16 @@ void ApiRouter::handle_chat_completions(const HttpRequest& req, HttpResponseWrit
     extra_sys += build_response_format_instruction(rf_v, want_json);
 
     const auto tmpl_info = scheduler_.model_template_info(greq.model_id);
-    const auto chat_msgs = extract_chat_messages("", j.find("messages"), extra_sys);
+    std::vector<std::string> image_urls;
+    const auto chat_msgs = extract_chat_messages("", j.find("messages"), extra_sys, &image_urls);
+    for (const auto& url : image_urls) {
+        auto img_or = RgbImage::load_data_url(url);
+        if (!img_or) {
+            send_json_error(res, 400, "invalid_request_error", "Failed to decode image: " + img_or.status().to_string());
+            return;
+        }
+        greq.images.push_back(std::move(*img_or));
+    }
     const std::string effective_bos = greq.native_bank_id.empty() ? tmpl_info.bos_token : std::string{};
     const auto rendered = ChatTemplateRenderer::render(
         tmpl_info.chat_template, tmpl_info.arch, chat_msgs, true,
@@ -1685,7 +1718,16 @@ void ApiRouter::handle_anthropic_messages(const HttpRequest& req, HttpResponseWr
                                       : "";
 
     const auto tmpl_info = scheduler_.model_template_info(greq.model_id);
-    const auto chat_msgs = extract_chat_messages(sys_text, j.find("messages"), extra_sys);
+    std::vector<std::string> image_urls;
+    const auto chat_msgs = extract_chat_messages(sys_text, j.find("messages"), extra_sys, &image_urls);
+    for (const auto& url : image_urls) {
+        auto img_or = RgbImage::load_data_url(url);
+        if (!img_or) {
+            send_json_error(res, 400, "invalid_request_error", "Failed to decode image: " + img_or.status().to_string());
+            return;
+        }
+        greq.images.push_back(std::move(*img_or));
+    }
     const std::string effective_bos = greq.native_bank_id.empty() ? tmpl_info.bos_token : std::string{};
     const auto rendered = ChatTemplateRenderer::render(
         tmpl_info.chat_template, tmpl_info.arch, chat_msgs, true,

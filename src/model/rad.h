@@ -14,4 +14,8 @@ namespace si {
 // and FWHT / permutation / Givens inverse transforms) plus embedded RadVocabHeader.
 StatusOr<std::unique_ptr<ModelArchive>> load_rad(const std::string& path);
 
+// Loads only RAD metadata + vision tower weights (skipping LLM weights and custom LLM encodings
+// such as trellis), enabling standalone --mmproj loading from any multimodal .rad container.
+StatusOr<std::unique_ptr<ModelArchive>> load_rad_vision_only(const std::string& path);
+
 } // namespace si
