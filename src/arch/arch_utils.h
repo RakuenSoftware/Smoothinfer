@@ -719,6 +719,23 @@ private:
     std::size_t bytes_ = 0;
 };
 
+inline bool dtype_supports_dense_gpu_stream(DType dt) noexcept {
+    switch (dt) {
+        case DType::NVFP4:
+        case DType::NVFP4_SPLIT:
+        case DType::MXFP4:
+        case DType::Q8_0:
+        case DType::Q4_K:
+        case DType::Q5_K:
+        case DType::Q6_K:
+        case DType::F16:
+        case DType::BF16:
+            return true;
+        default:
+            return false;
+    }
+}
+
 inline uint32_t dense_gpu_stream_min_m() noexcept {
     static const uint32_t val = []() -> uint32_t {
         if (const char* dis = std::getenv("SI_DISABLE_DENSE_GPU_STREAM"); dis && dis[0] == '1') {
