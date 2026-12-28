@@ -1,0 +1,433 @@
+#version 450
+#extension GL_GOOGLE_include_directive : enable
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+// On-Device Gated DeltaNet (GDN) & Gated DeltaProduct (GDP, R=3) Compute Shader (SIMD8/16/32/64 agnostic):
+//   SPEC_PASS == 0 (local_size_x=64):  Causal depthwise conv1d + SiLU + optional SnapConv.
+//   SPEC_PASS == 1 (local_size_x=64):  In-place L2-norm of Q (* 1/sqrt(hk)) and K[0..R-1] in ConvOut.
+//   SPEC_PASS == 2 (local_size_x=128): V-tiled (8 rows/WG x 16 lanes/row) register-resident recurrence
+//                                      with 4-token SLM chunking + subgroupShuffleXor (SPEC_SHUF16=1)
+//                                      and s_row_red fallback (SPEC_SHUF16=0), + optional SnapSsm.
+//   SPEC_PASS == 3 (local_size_x=64):  Per-head RMSNorm + SiLU/Sigmoid gate in-place on Out.
+layout(local_size_x = 64, local_size_x_id = 1, local_size_y = 1, local_size_z = 1) in;
+layout(constant_id = 0) const uint SPEC_PASS = 0u;
+layout(constant_id = 2) const uint SPEC_SHUF16 = 0u;
+
+layout(set = 0, binding = 0) readonly buffer Buf0 { float B0[]; };
+layout(set = 0, binding = 1) readonly buffer Buf1 { float B1[]; };
+layout(set = 0, binding = 2) buffer Buf2          { float B2[]; };
+layout(set = 0, binding = 3) buffer Buf3          { float B3[]; };
+layout(set = 0, binding = 4) buffer Buf4          { float B4[]; };
+layout(set = 0, binding = 5) buffer Buf5          { float B5[]; };
+layout(set = 0, binding = 6) buffer Buf6          { float B6[]; };
+layout(set = 0, binding = 7) writeonly buffer Buf7 { float B7[]; };
+
+layout(push_constant) uniform Push {
+    uint  seq_len;
+    uint  conv_dim;
+    uint  conv_kernel;
+    uint  n_k_heads;
+    uint  n_v_heads;
+    uint  head_k_dim;
+    uint  head_v_dim;
+    uint  qkvz_stride;
+    uint  ba_stride;
+    uint  householder_count;
+    uint  flags;
+    float norm_eps;
+    float decay_min;
+    uint  snap_conv_stride;
+    uint  snap_ssm_stride;
+    uint  pad0;
+} pc;
+
+#define SI_VK_WG_REDUCE_HELPERS
+#include "quant_common.glsl"
+
+// Shared memory: 4-token chunk buffers for fast R==1 hk==128 path (4 KiB), aliased by generic paths.
+shared float s_q[512];
+shared float s_k[512];
+shared float s_v[32];
+shared float s_dec[4];
+shared float s_bet[4];
+shared float s_row_red[128];
+
+float gdn_reduce16(float v) {
+    v += subgroupShuffleXor(v, 1u);
+    v += subgroupShuffleXor(v, 2u);
+    v += subgroupShuffleXor(v, 4u);
+    v += subgroupShuffleXor(v, 8u);
+    return v;
+}
+
+float gdn_compute_decay(uint t, uint vh, uint R, bool has_alpha_sep, bool has_ba,
+                        float bias_v, float neg_a_exp) {
+    if (!has_alpha_sep && !(has_ba && R == 1u && pc.ba_stride >= 2u * pc.n_v_heads)) return 1.0;
+    float a_raw = has_alpha_sep
+        ? B1[t * pc.n_v_heads + vh]
+        : B0[t * pc.ba_stride + pc.n_v_heads + vh];
+    float x_sp = a_raw + bias_v;
+    float sp = (x_sp > 20.0) ? x_sp
+             : ((x_sp > 0.0) ? (x_sp + log(1.0 + exp(-x_sp))) : log(1.0 + exp(x_sp)));
+    float g = neg_a_exp * sp;
+    if (pc.decay_min < 0.0) g = clamp(g, pc.decay_min, 0.0);
+    return exp(g);
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint R   = (pc.householder_count > 0u) ? pc.householder_count : 1u;
+
+    if (SPEC_PASS == 0u) {
+        // B0=QKVZ, B1=ConvW, B2=ConvState, B3=ConvOut, B4=SnapConv
+        uint c = gl_WorkGroupID.x * gl_WorkGroupSize.x + tid;
+        if (c >= pc.conv_dim) return;
+        uint W        = pc.conv_kernel;
+        uint hist_len = (W > 1u) ? (W - 1u) : 1u;
+        uint ch_base  = c * hist_len;
+        uint w_base   = c * W;
+        bool has_snap = ((pc.flags & (1u << 9u)) != 0u);
+
+        float h0 = (W > 1u) ? B2[ch_base + 0u] : 0.0;
+        float h1 = (W > 2u) ? B2[ch_base + 1u] : 0.0;
+        float h2 = (W > 3u) ? B2[ch_base + 2u] : 0.0;
+        float w0 = B1[w_base + 0u];
+        float w1 = (W > 1u) ? B1[w_base + 1u] : 0.0;
+        float w2 = (W > 2u) ? B1[w_base + 2u] : 0.0;
+        float w3 = (W > 3u) ? B1[w_base + 3u] : 0.0;
+
+        for (uint t = 0u; t < pc.seq_len; ++t) {
+            float x = B0[t * pc.qkvz_stride + c];
+            float acc = 0.0;
+            if (W == 4u) {
+                acc = fma(h0, w0, fma(h1, w1, fma(h2, w2, x * w3)));
+                h0 = h1; h1 = h2; h2 = x;
+            } else if (W == 3u) {
+                acc = fma(h0, w0, fma(h1, w1, x * w2));
+                h0 = h1; h1 = x;
+            } else if (W == 2u) {
+                acc = fma(h0, w0, x * w1);
+                h0 = x;
+            } else {
+                acc = x * w0;
+            }
+            B3[t * pc.conv_dim + c] = acc / (1.0 + exp(-acc));
+            if (has_snap && (t + 1u < pc.seq_len)) {
+                uint sb = t * pc.snap_conv_stride + ch_base;
+                if (W > 1u) B4[sb + 0u] = h0;
+                if (W > 2u) B4[sb + 1u] = h1;
+                if (W > 3u) B4[sb + 2u] = h2;
+            }
+        }
+        if (W > 1u) B2[ch_base + 0u] = h0;
+        if (W > 2u) B2[ch_base + 1u] = h1;
+        if (W > 3u) B2[ch_base + 2u] = h2;
+        return;
+    }
+
+    if (SPEC_PASS == 1u) {
+        // B3=ConvOut (in-place L2 norm of Q and K[0..R-1]). Grid = (seq_len, (1+R)*n_k_heads, 1).
+        uint t  = gl_WorkGroupID.x;
+        uint hh = gl_WorkGroupID.y;
+        if (t >= pc.seq_len || hh >= (1u + R) * pc.n_k_heads) return;
+        uint base = t * pc.conv_dim + hh * pc.head_k_dim;
+        float local = 0.0;
+        for (uint d = tid; d < pc.head_k_dim; d += gl_WorkGroupSize.x) {
+            float v = B3[base + d];
+            local = fma(v, v, local);
+        }
+        float tot = wg_sum_f32(local);
+        float inv = inversesqrt(tot + 1e-6);
+        if (hh < pc.n_k_heads) inv *= inversesqrt(float(pc.head_k_dim));
+        for (uint d = tid; d < pc.head_k_dim; d += gl_WorkGroupSize.x) {
+            B3[base + d] *= inv;
+        }
+        return;
+    }
+
+    if (SPEC_PASS == 2u) {
+        // B0=BA, B1=AlphaSep, B2=ALog, B3=ConvOut, B4=DtBias, B5=SsmState, B6=Out, B7=SnapSsm
+        // Grid = (n_v_heads, ceil(head_v_dim / 8), 1), local_size_x = 128 (8 V-rows x 16 lanes/row).
+        uint vh = gl_WorkGroupID.x;
+        if (vh >= pc.n_v_heads) return;
+        uint row_id  = tid >> 4u;
+        uint lane16  = tid & 15u;
+        uint iv_base = gl_WorkGroupID.y * 8u;
+        uint iv      = iv_base + row_id;
+        bool row_ok  = (iv < pc.head_v_dim);
+
+        bool has_alpha_sep = ((pc.flags & (1u << 1u)) != 0u);
+        bool has_a_log     = ((pc.flags & (1u << 2u)) != 0u);
+        bool has_dt_bias   = ((pc.flags & (1u << 3u)) != 0u);
+        bool a_is_neg_exp  = ((pc.flags & (1u << 5u)) != 0u);
+        bool tiled_v_heads = ((pc.flags & (1u << 7u)) != 0u);
+        bool has_snap_ssm  = ((pc.flags & (1u << 10u)) != 0u);
+        bool has_ba        = ((pc.flags & (1u << 11u)) != 0u);
+
+        uint kv_rep = (pc.n_k_heads > 0u) ? (pc.n_v_heads / pc.n_k_heads) : 1u;
+        uint kh     = (tiled_v_heads && pc.n_k_heads > 0u) ? (vh % pc.n_k_heads)
+                                                           : (vh / max(kv_rep, 1u));
+        uint hk     = pc.head_k_dim;
+        uint q_dim  = pc.n_k_heads * hk;
+        float bias_v    = has_dt_bias ? B4[vh] : 0.0;
+        float neg_a_exp = has_a_log ? (a_is_neg_exp ? B2[vh] : -exp(B2[vh])) : -1.0;
+
+        uint s_head = vh * pc.head_v_dim * hk;
+        uint s_row  = s_head + min(iv, pc.head_v_dim - 1u) * hk;
+
+        // Fast path: R == 1 && hk == 128 with 8 explicit scalar registers (0-spill) + 4-token SLM chunking!
+        if (SPEC_SHUF16 == 2u) {
+            float s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0, s4 = 0.0, s5 = 0.0, s6 = 0.0, s7 = 0.0;
+            if (row_ok) {
+                s0 = B5[s_row + lane16 +   0u]; s1 = B5[s_row + lane16 +  16u];
+                s2 = B5[s_row + lane16 +  32u]; s3 = B5[s_row + lane16 +  48u];
+                s4 = B5[s_row + lane16 +  64u]; s5 = B5[s_row + lane16 +  80u];
+                s6 = B5[s_row + lane16 +  96u]; s7 = B5[s_row + lane16 + 112u];
+            }
+            uint kh_off = kh * 128u;
+            uint k_base_rel = q_dim + kh_off;
+            uint v_base_rel = 2u * q_dim + vh * pc.head_v_dim;
+            for (uint t0 = 0u; t0 < pc.seq_len; t0 += 4u) {
+                uint cnt = min(4u, pc.seq_len - t0);
+                // Cooperatively load cnt tokens of Q[128], K[128], V[8], decay, beta with 1 barrier!
+                for (uint ct = 0u; ct < cnt; ++ct) {
+                    uint c_row = (t0 + ct) * pc.conv_dim;
+                    s_q[ct * 128u + tid] = B3[c_row + kh_off + tid];
+                    s_k[ct * 128u + tid] = B3[c_row + k_base_rel + tid];
+                }
+                if (tid < cnt * 8u) {
+                    uint ct = tid >> 3u;
+                    uint vr = tid & 7u;
+                    uint iv_l = iv_base + vr;
+                    s_v[tid] = (iv_l < pc.head_v_dim) ? B3[(t0 + ct) * pc.conv_dim + v_base_rel + iv_l] : 0.0;
+                }
+                if (tid < cnt) {
+                    uint t = t0 + tid;
+                    s_dec[tid] = gdn_compute_decay(t, vh, 1u, has_alpha_sep, has_ba, bias_v, neg_a_exp);
+                    float b_raw = has_ba ? B0[t * pc.ba_stride + vh] : 0.0;
+                    s_bet[tid] = has_ba ? (1.0 / (1.0 + exp(-b_raw))) : 1.0;
+                }
+                barrier();
+
+                for (uint ct = 0u; ct < cnt; ++ct) {
+                    uint t  = t0 + ct;
+                    uint kb = ct * 128u + lane16;
+                    float decay = s_dec[ct];
+                    float beta  = s_bet[ct];
+                    float k0 = s_k[kb +  0u], k1 = s_k[kb +  16u], k2 = s_k[kb +  32u], k3 = s_k[kb +  48u];
+                    float k4 = s_k[kb + 64u], k5 = s_k[kb +  80u], k6 = s_k[kb +  96u], k7 = s_k[kb + 112u];
+                    s0 *= decay; s1 *= decay; s2 *= decay; s3 *= decay;
+                    s4 *= decay; s5 *= decay; s6 *= decay; s7 *= decay;
+                    float pred_p = fma(s0, k0, fma(s1, k1, fma(s2, k2, fma(s3, k3,
+                                   fma(s4, k4, fma(s5, k5, fma(s6, k6, s7 * k7)))))));
+                    float pred  = gdn_reduce16(pred_p);
+                    float delta = beta * (s_v[ct * 8u + row_id] - pred);
+                    s0 = fma(delta, k0, s0); s1 = fma(delta, k1, s1);
+                    s2 = fma(delta, k2, s2); s3 = fma(delta, k3, s3);
+                    s4 = fma(delta, k4, s4); s5 = fma(delta, k5, s5);
+                    s6 = fma(delta, k6, s6); s7 = fma(delta, k7, s7);
+                    float out_p = fma(s0, s_q[kb +  0u], fma(s1, s_q[kb +  16u],
+                                  fma(s2, s_q[kb + 32u], fma(s3, s_q[kb +  48u],
+                                  fma(s4, s_q[kb + 64u], fma(s5, s_q[kb +  80u],
+                                  fma(s6, s_q[kb + 96u], s7 * s_q[kb + 112u])))))));
+                    float oh = gdn_reduce16(out_p);
+                    if (lane16 == 0u && row_ok) {
+                        B6[(t * pc.n_v_heads + vh) * pc.head_v_dim + iv] = oh;
+                    }
+                    if (has_snap_ssm && (t + 1u < pc.seq_len) && row_ok) {
+                        uint dst = t * pc.snap_ssm_stride + s_row + lane16;
+                        B7[dst +   0u] = s0; B7[dst +  16u] = s1; B7[dst +  32u] = s2; B7[dst +  48u] = s3;
+                        B7[dst +  64u] = s4; B7[dst +  80u] = s5; B7[dst +  96u] = s6; B7[dst + 112u] = s7;
+                    }
+                }
+                barrier();
+            }
+            if (row_ok) {
+                B5[s_row + lane16 +   0u] = s0; B5[s_row + lane16 +  16u] = s1;
+                B5[s_row + lane16 +  32u] = s2; B5[s_row + lane16 +  48u] = s3;
+                B5[s_row + lane16 +  64u] = s4; B5[s_row + lane16 +  80u] = s5;
+                B5[s_row + lane16 +  96u] = s6; B5[s_row + lane16 + 112u] = s7;
+            }
+            return;
+        }
+
+        // General path (R > 1 GDP, hk != 128, or SIMD8 without SHUF16):
+        bool fast_128 = (hk == 128u);
+        bool fast_64  = (hk == 64u);
+        float s_reg[8];
+        if (row_ok) {
+            if (fast_128) {
+                for (uint j = 0u; j < 8u; ++j) s_reg[j] = B5[s_row + lane16 + j * 16u];
+            } else if (fast_64) {
+                for (uint j = 0u; j < 4u; ++j) s_reg[j] = B5[s_row + lane16 + j * 16u];
+            }
+        }
+
+        uint rb = row_id << 4u;
+        for (uint t = 0u; t < pc.seq_len; ++t) {
+            uint c_row = t * pc.conv_dim;
+            for (uint d = tid; d < hk; d += 128u) s_q[d] = B3[c_row + kh * hk + d];
+            float decay0 = gdn_compute_decay(t, vh, R, has_alpha_sep, has_ba, bias_v, neg_a_exp);
+
+            for (uint step = 0u; step < R; ++step) {
+                float decay = (step == 0u) ? decay0 : 1.0;
+                uint k_off  = c_row + q_dim + (step * pc.n_k_heads + kh) * hk;
+                uint v_off  = c_row + (1u + R) * q_dim + (step * pc.n_v_heads + vh) * pc.head_v_dim;
+                bool is_last = (step + 1u == R);
+
+                for (uint d = tid; d < hk; d += 128u) s_k[d] = B3[k_off + d];
+                barrier();
+
+                float beta = 1.0;
+                if (has_ba) {
+                    float b_raw = B0[t * pc.ba_stride + step * pc.n_v_heads + vh];
+                    beta = 1.0 / (1.0 + exp(-b_raw));
+                }
+
+                float pred_part = 0.0;
+                if (row_ok) {
+                    if (fast_128) {
+                        for (uint j = 0u; j < 8u; ++j) {
+                            s_reg[j] *= decay;
+                            pred_part = fma(s_reg[j], s_k[lane16 + j * 16u], pred_part);
+                        }
+                    } else if (fast_64) {
+                        for (uint j = 0u; j < 4u; ++j) {
+                            s_reg[j] *= decay;
+                            pred_part = fma(s_reg[j], s_k[lane16 + j * 16u], pred_part);
+                        }
+                    } else {
+                        for (uint ik = lane16; ik < hk; ik += 16u) {
+                            float sv = B5[s_row + ik] * decay;
+                            B5[s_row + ik] = sv;
+                            pred_part = fma(sv, s_k[ik], pred_part);
+                        }
+                    }
+                }
+
+                float pred;
+                if (SPEC_SHUF16 != 0u) {
+                    pred = gdn_reduce16(pred_part);
+                } else {
+                    s_row_red[tid] = pred_part;
+                    barrier();
+                    pred = 0.0;
+                    for (uint j = 0u; j < 16u; ++j) pred += s_row_red[rb + j];
+                }
+                float v_val = row_ok ? B3[v_off + iv] : 0.0;
+                float delta = beta * (v_val - pred);
+
+                float out_part = 0.0;
+                if (row_ok) {
+                    if (fast_128) {
+                        for (uint j = 0u; j < 8u; ++j) {
+                            uint ik = lane16 + j * 16u;
+                            s_reg[j] = fma(delta, s_k[ik], s_reg[j]);
+                            if (is_last) out_part = fma(s_reg[j], s_q[ik], out_part);
+                        }
+                    } else if (fast_64) {
+                        for (uint j = 0u; j < 4u; ++j) {
+                            uint ik = lane16 + j * 16u;
+                            s_reg[j] = fma(delta, s_k[ik], s_reg[j]);
+                            if (is_last) out_part = fma(s_reg[j], s_q[ik], out_part);
+                        }
+                    } else {
+                        for (uint ik = lane16; ik < hk; ik += 16u) {
+                            float upd = fma(delta, s_k[ik], B5[s_row + ik]);
+                            B5[s_row + ik] = upd;
+                            if (is_last) out_part = fma(upd, s_q[ik], out_part);
+                        }
+                    }
+                }
+                if (is_last) {
+                    if (SPEC_SHUF16 != 0u) {
+                        float oh = gdn_reduce16(out_part);
+                        if (lane16 == 0u && row_ok) {
+                            B6[(t * pc.n_v_heads + vh) * pc.head_v_dim + iv] = oh;
+                        }
+                    } else {
+                        s_row_red[tid] = out_part;
+                        barrier();
+                        if (lane16 == 0u && row_ok) {
+                            float oh = 0.0;
+                            for (uint j = 0u; j < 16u; ++j) oh += s_row_red[rb + j];
+                            B6[(t * pc.n_v_heads + vh) * pc.head_v_dim + iv] = oh;
+                        }
+                    }
+                    if (has_snap_ssm && (t + 1u < pc.seq_len) && row_ok) {
+                        uint dst_row = t * pc.snap_ssm_stride + s_row;
+                        if (fast_128) {
+                            for (uint j = 0u; j < 8u; ++j) B7[dst_row + lane16 + j * 16u] = s_reg[j];
+                        } else if (fast_64) {
+                            for (uint j = 0u; j < 4u; ++j) B7[dst_row + lane16 + j * 16u] = s_reg[j];
+                        } else {
+                            for (uint ik = lane16; ik < hk; ik += 16u) B7[dst_row + ik] = B5[s_row + ik];
+                        }
+                    }
+                }
+                barrier();
+            }
+        }
+
+        if (row_ok) {
+            if (fast_128) {
+                for (uint j = 0u; j < 8u; ++j) B5[s_row + lane16 + j * 16u] = s_reg[j];
+            } else if (fast_64) {
+                for (uint j = 0u; j < 4u; ++j) B5[s_row + lane16 + j * 16u] = s_reg[j];
+            }
+        }
+        return;
+    }
+
+    // SPEC_PASS == 3u: Per-head RMSNorm + SiLU/Sigmoid gate in-place on Out (B6).
+    // B0=QKVZ, B1=ZSep, B2=NormW, B6=Out. Grid = (seq_len, n_v_heads, 1), local_size_x = 64.
+    uint t  = gl_WorkGroupID.x;
+    uint vh = gl_WorkGroupID.y;
+    if (t >= pc.seq_len || vh >= pc.n_v_heads) return;
+
+    bool has_z_sep        = ((pc.flags & (1u << 0u)) != 0u);
+    bool has_norm_w       = ((pc.flags & (1u << 4u)) != 0u);
+    bool sigmoid_gate     = ((pc.flags & (1u << 6u)) != 0u);
+    bool gate_before_norm = ((pc.flags & (1u << 8u)) != 0u);
+    bool has_z            = has_z_sep || (pc.qkvz_stride > pc.conv_dim);
+
+    uint hv     = pc.head_v_dim;
+    uint o_base = (t * pc.n_v_heads + vh) * hv;
+    uint z_base = has_z_sep ? o_base : (t * pc.qkvz_stride + pc.conv_dim + vh * hv);
+
+    for (uint d = tid; d < hv; d += gl_WorkGroupSize.x) {
+        float val = B6[o_base + d];
+        if (gate_before_norm && has_z) {
+            float zv  = has_z_sep ? B1[z_base + d] : B0[z_base + d];
+            float sig = 1.0 / (1.0 + exp(-zv));
+            val *= sigmoid_gate ? sig : (zv * sig);
+        }
+        s_q[d] = val;
+    }
+    barrier();
+
+    float inv_rms = 1.0;
+    if (has_norm_w || gate_before_norm) {
+        float ss = 0.0;
+        for (uint d = tid; d < hv; d += gl_WorkGroupSize.x) {
+            float v = s_q[d];
+            ss = fma(v, v, ss);
+        }
+        float tot = wg_sum_f32(ss);
+        inv_rms = inversesqrt(tot / float(hv) + pc.norm_eps);
+    }
+
+    uint nw_base = gate_before_norm ? (vh * hv) : 0u;
+    for (uint d = tid; d < hv; d += gl_WorkGroupSize.x) {
+        float val = s_q[d];
+        if (has_norm_w) val = val * inv_rms * B2[nw_base + d];
+        else if (gate_before_norm) val *= inv_rms;
+        if (!gate_before_norm && has_z) {
+            float zv  = has_z_sep ? B1[z_base + d] : B0[z_base + d];
+            float sig = 1.0 / (1.0 + exp(-zv));
+            val *= sigmoid_gate ? sig : (zv * sig);
+        }
+        B6[o_base + d] = val;
+    }
+}

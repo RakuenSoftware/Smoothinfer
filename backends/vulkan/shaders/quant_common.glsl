@@ -610,21 +610,19 @@ int dp4a_half(uvec4 b, uvec4 a) {
 int dp4a_blk(uvec4 b0, uvec4 b1, uvec4 a0, uvec4 a1) {
     return dp4a_half(b0, a0) + dp4a_half(b1, a1);
 }
-#define SI_VK_Q8_0_UNPACK_BLK0(BUF, WP, SC_OUT, W0_OUT, W1_OUT, W8_OUT) do { \
-    uint _q0 = (BUF)[(WP) + 0u], _q1 = (BUF)[(WP) + 1u], _q2 = (BUF)[(WP) + 2u], \
-         _q3 = (BUF)[(WP) + 3u], _q4 = (BUF)[(WP) + 4u], _q5 = (BUF)[(WP) + 5u], \
-         _q6 = (BUF)[(WP) + 6u], _q7 = (BUF)[(WP) + 7u], _q8 = (BUF)[(WP) + 8u]; \
-    (SC_OUT) = unpackHalf2x16(_q0).x; \
-    (W0_OUT) = uvec4((_q0 >> 16u) | (_q1 << 16u), (_q1 >> 16u) | (_q2 << 16u), \
-                     (_q2 >> 16u) | (_q3 << 16u), (_q3 >> 16u) | (_q4 << 16u)); \
-    (W1_OUT) = uvec4((_q4 >> 16u) | (_q5 << 16u), (_q5 >> 16u) | (_q6 << 16u), \
-                     (_q6 >> 16u) | (_q7 << 16u), (_q7 >> 16u) | (_q8 << 16u)); \
-    (W8_OUT) = _q8; \
-} while (false)
-#define SI_VK_Q8_0_LOAD_BLK1(BUF, WP, W8_IN, SC_OUT, W0_OUT, W1_OUT) do { \
-    (SC_OUT) = unpackHalf2x16((W8_IN)).y; \
-    (W0_OUT) = uvec4((BUF)[(WP) +  9u], (BUF)[(WP) + 10u], (BUF)[(WP) + 11u], (BUF)[(WP) + 12u]); \
-    (W1_OUT) = uvec4((BUF)[(WP) + 13u], (BUF)[(WP) + 14u], (BUF)[(WP) + 15u], (BUF)[(WP) + 16u]); \
+// Coalesced 8-lane-per-pair (68B = 17 uint = 2 Q8_0 blocks = 64 elements) loader for SIMD8/16/32/64.
+// Adjacent lanes (lane8 = 0..7) read 2 contiguous 32B bursts (B[wp+0..7], B[wp+9..16]) + 1 uniform word B[wp+8],
+// eliminating 8-way cache-line scatter and cutting live weight registers 4x vs per-lane 17-word loads.
+#define SI_VK_Q8_0_LOAD_PAIR_COALESCED(BUF, WP, LANE8, SUB_BASE, DA_OUT, DB_OUT, WA_OUT, WB_OUT) do { \
+    uint _u0   = (BUF)[(WP) + (LANE8)]; \
+    uint _u8   = (BUF)[(WP) + 8u]; \
+    uint _u1   = (BUF)[(WP) + 9u + (LANE8)]; \
+    uint _next = subgroupShuffle(_u0, (SUB_BASE) + (((LANE8) + 1u) & 7u)); \
+    uint _hi0  = ((LANE8) == 7u) ? _u8 : _next; \
+    (DA_OUT)   = unpackHalf2x16(subgroupShuffle(_u0, (SUB_BASE))).x; \
+    (DB_OUT)   = unpackHalf2x16(_u8).y; \
+    (WA_OUT)   = (_u0 >> 16u) | (_hi0 << 16u); \
+    (WB_OUT)   = _u1; \
 } while (false)
 #endif
 

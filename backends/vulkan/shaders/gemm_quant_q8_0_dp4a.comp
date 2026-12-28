@@ -1,16 +1,18 @@
 #version 450
 #extension GL_GOOGLE_include_directive : enable
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
 #extension GL_EXT_integer_dot_product : require
 
-// Hardware DP4A Multi-Row Q8_0 Prefill GEMM (VK_KHR_shader_integer_dot_product):
+// Hardware DP4A Coalesced Multi-Row Q8_0 GEMM (VK_KHR_shader_integer_dot_product):
 // - 2 output columns per subgroup (2 * local_size_y cols/WG), SIMD8/16/32/64 via local_size_x_id=1.
-// - Reads planar int8x4 Q8_1 activations + paired vec2 Ad2[] scales (0 spills, 0 weight unpack).
+// - 8 adjacent lanes cooperatively load 1 Q8_0 pair (2x32B coalesced bursts + 1 uniform word) and
+//   2x32B coalesced Aq words, eliminating 8-way cache-line scatter and cutting weight GRFs 4x.
 layout(local_size_x = 32, local_size_x_id = 1, local_size_y = 4, local_size_y_id = 4, local_size_z = 1) in;
 
 layout(constant_id = 0) const uint SPEC_M = 8u;
 
-layout(set = 0, binding = 0) readonly buffer BufAq { uvec4 Aq4[]; };
+layout(set = 0, binding = 0) readonly buffer BufAq { uint  Aq[]; };
 layout(set = 0, binding = 1) readonly buffer BufAd { vec2  Ad2[]; };
 layout(set = 0, binding = 2) readonly buffer BufB  { uint  B[]; };
 layout(set = 0, binding = 3) buffer BufC           { float C[]; };
@@ -36,47 +38,40 @@ void main() {
     bool has1 = (col0 + 1u < pc.N);
 
     uint nb_pairs  = pc.K >> 6u;
-    uint k_q4      = pc.K >> 4u;
+    uint k_u32     = pc.K >> 2u;
     uint row_words = nb_pairs * 17u;
     uint base0     = col0 * row_words;
     uint base1     = has1 ? (base0 + row_words) : base0;
+
+    uint lane8    = lane & 7u;
+    uint sub_id   = lane >> 3u;
+    uint sub_base = lane & ~7u;
+    uint sg_pairs = gl_WorkGroupSize.x >> 3u;
 
     float acc0[SPEC_M];
     float acc1[SPEC_M];
     for (uint m = 0u; m < SPEC_M; ++m) { acc0[m] = 0.0; acc1[m] = 0.0; }
 
-    for (uint p = lane; p < nb_pairs; p += gl_WorkGroupSize.x) {
+    for (uint p = sub_id; p < nb_pairs; p += sg_pairs) {
         uint wp0   = base0 + p * 17u;
         uint wp1   = base1 + p * 17u;
-        uint a_off = p << 2u;
+        uint a_off = (p << 4u) + lane8;
 
-        float d0a, d1a, d0b, d1b;
-        uvec4 b0a, b0b, b1a, b1b;
-        uint x8, y8;
-        SI_VK_Q8_0_UNPACK_BLK0(B, wp0, d0a, b0a, b0b, x8);
-        SI_VK_Q8_0_UNPACK_BLK0(B, wp1, d1a, b1a, b1b, y8);
-
-        for (uint m = 0u; m < SPEC_M; ++m) {
-            uint mr   = min(m_base + m, pc.M - 1u);
-            uint ab   = mr * k_q4 + a_off;
-            float da  = Ad2[mr * nb_pairs + p].x;
-            uvec4 av0 = Aq4[ab + 0u];
-            uvec4 av1 = Aq4[ab + 1u];
-            acc0[m] = fma(float(dp4a_blk(b0a, b0b, av0, av1)), d0a * da, acc0[m]);
-            acc1[m] = fma(float(dp4a_blk(b1a, b1b, av0, av1)), d1a * da, acc1[m]);
-        }
-
-        SI_VK_Q8_0_LOAD_BLK1(B, wp0, x8, d0b, b0a, b0b);
-        SI_VK_Q8_0_LOAD_BLK1(B, wp1, y8, d1b, b1a, b1b);
+        float d0a, d0b, d1a, d1b;
+        uint w0a, w0b, w1a, w1b;
+        SI_VK_Q8_0_LOAD_PAIR_COALESCED(B, wp0, lane8, sub_base, d0a, d0b, w0a, w0b);
+        SI_VK_Q8_0_LOAD_PAIR_COALESCED(B, wp1, lane8, sub_base, d1a, d1b, w1a, w1b);
 
         for (uint m = 0u; m < SPEC_M; ++m) {
-            uint mr   = min(m_base + m, pc.M - 1u);
-            uint ab   = mr * k_q4 + a_off + 2u;
-            float db  = Ad2[mr * nb_pairs + p].y;
-            uvec4 av0 = Aq4[ab + 0u];
-            uvec4 av1 = Aq4[ab + 1u];
-            acc0[m] = fma(float(dp4a_blk(b0a, b0b, av0, av1)), d0b * db, acc0[m]);
-            acc1[m] = fma(float(dp4a_blk(b1a, b1b, av0, av1)), d1b * db, acc1[m]);
+            uint mr  = min(m_base + m, pc.M - 1u);
+            uint ab  = mr * k_u32 + a_off;
+            vec2 ad  = Ad2[mr * nb_pairs + p];
+            uint aa  = Aq[ab];
+            uint abw = Aq[ab + 8u];
+            acc0[m] = fma(float(dotPacked4x8EXT(int(w0a), int(aa))),  d0a * ad.x, acc0[m]);
+            acc1[m] = fma(float(dotPacked4x8EXT(int(w1a), int(aa))),  d1a * ad.x, acc1[m]);
+            acc0[m] = fma(float(dotPacked4x8EXT(int(w0b), int(abw))), d0b * ad.y, acc0[m]);
+            acc1[m] = fma(float(dotPacked4x8EXT(int(w1b), int(abw))), d1b * ad.y, acc1[m]);
         }
     }
 

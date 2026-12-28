@@ -67,6 +67,7 @@
 #include "rope_spv.hpp"
 #include "scale_bias_add_spv.hpp"
 #include "hc_ops_spv.hpp"
+#include "gdn_step_spv.hpp"
 #include "hc_fused_q8_0_spv.hpp"
 #include "hc_fused_q8_0_dp4a_spv.hpp"
 #include "moe_topk_softmax_spv.hpp"
@@ -254,6 +255,7 @@ public:
             hc_n_.reset();
             hc_lo_.reset();
             hc_lo_inj_.reset();
+            gdn_conv_out_.reset();
             {
                 std::lock_guard<std::mutex> lock(queue_mutex_);
                 (void)flush_batch_locked();
@@ -316,6 +318,7 @@ public:
             destroy_pipeline(pipe_embedding_);
             destroy_pipeline(pipe_scale_bias_add_);
             destroy_pipeline(pipe_hc_ops_);
+            for (auto& gp : pipe_gdn_step_) destroy_pipeline(gp);
             destroy_pipeline(pipe_hc_down_inj_split_q8_0_);
             destroy_pipeline(pipe_hc_up_mix_q8_0_);
             destroy_pipeline(pipe_hc_down_inj_split_q8_0_dp4a_);
@@ -406,9 +409,12 @@ public:
         VkPhysicalDeviceSubgroupSizeControlProperties sg_ctrl_props{};
         sg_ctrl_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES;
         sg_ctrl_props.pNext = &dot_props;
+        VkPhysicalDeviceSubgroupProperties sg_props{};
+        sg_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES;
+        sg_props.pNext = dev_vk13 ? static_cast<void*>(&sg_ctrl_props) : nullptr;
         VkPhysicalDeviceProperties2 sg_props2{};
         sg_props2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
-        sg_props2.pNext = dev_vk13 ? &sg_ctrl_props : nullptr;
+        sg_props2.pNext = &sg_props;
         vkGetPhysicalDeviceProperties2(phys_, &sg_props2);
 
         VkPhysicalDeviceCooperativeMatrixFeaturesKHR coop_feat_q{};
@@ -518,7 +524,8 @@ public:
         }();
         has_dp4a_q8_ = !disable_dp4a && has_fast_sg_gemv_ && dev_vk13 &&
                        (vk13_q.shaderIntegerDotProduct == VK_TRUE) &&
-                       (dot_props.integerDotProduct4x8BitPackedSignedAccelerated == VK_TRUE);
+                       (dot_props.integerDotProduct4x8BitPackedSignedAccelerated == VK_TRUE) &&
+                       ((sg_props.supportedOperations & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) != 0u);
         const bool want_push_desc = (avail_exts.count(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME) > 0);
         if (want_push_desc) {
             enabled_exts.push_back(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
@@ -673,11 +680,11 @@ public:
                 if (!create_pipeline(spirv::f32_to_q8_1_spv, spirv::f32_to_q8_1_spv_words, 3, 4, pipe_f32_to_q8_1_)) {
                     has_dp4a_q8_ = false;
                 } else {
-                    static constexpr uint32_t kDp4aM[7] = {1u, 4u, 5u, 6u, 7u, 8u, 12u};
+                    static constexpr uint32_t kDp4aM[8] = {1u, 4u, 5u, 6u, 7u, 8u, 12u, 16u};
                     const uint32_t wg_y = moe_quant_wg_y();
                     auto init_dp4a_family = [&](const uint32_t* spv, std::size_t words,
-                                                PipelineBundle* arr, uint32_t spec_dt) {
-                        for (uint32_t di = 0u; di < 7u && has_dp4a_q8_; ++di) {
+                                                PipelineBundle* arr, uint32_t spec_dt, uint32_t cnt = 7u) {
+                        for (uint32_t di = 0u; di < cnt && has_dp4a_q8_; ++di) {
                             const Status pst = (spec_dt == 0u)
                                 ? create_pipeline(spv, words, 4, 24, arr[di], mrow_sg_,
                                                   {{0u, kDp4aM[di]}, {1u, mrow_sg_}, {4u, wg_y}})
@@ -686,7 +693,7 @@ public:
                             if (!pst) has_dp4a_q8_ = false;
                         }
                     };
-                    init_dp4a_family(spirv::gemm_quant_q8_0_dp4a_spv, spirv::gemm_quant_q8_0_dp4a_spv_words, pipe_gemm_quant_q8_0_dp4a_, 0u);
+                    init_dp4a_family(spirv::gemm_quant_q8_0_dp4a_spv, spirv::gemm_quant_q8_0_dp4a_spv_words, pipe_gemm_quant_q8_0_dp4a_, 0u, 8u);
                     init_dp4a_family(spirv::gemm_quant_k_dp4a_spv, spirv::gemm_quant_k_dp4a_spv_words, pipe_gemm_quant_q4_k_dp4a_, 5u);
                     init_dp4a_family(spirv::gemm_quant_k_dp4a_spv, spirv::gemm_quant_k_dp4a_spv_words, pipe_gemm_quant_q5_k_dp4a_, 9u);
                     init_dp4a_family(spirv::gemm_quant_k_dp4a_spv, spirv::gemm_quant_k_dp4a_spv_words, pipe_gemm_quant_q6_k_dp4a_, 6u);
@@ -777,6 +784,30 @@ public:
         if (!(st = create_pipeline(spirv::embedding_spv, spirv::embedding_spv_words, 4, 20, pipe_embedding_))) return st;
         if (!(st = create_pipeline(spirv::scale_bias_add_spv, spirv::scale_bias_add_spv_words, 2, 16, pipe_scale_bias_add_))) return st;
         if (!(st = create_pipeline(spirv::hc_ops_spv, spirv::hc_ops_spv_words, 5, 28, pipe_hc_ops_))) return st;
+        const bool disable_gdn = []() {
+            const char* v = std::getenv("SI_VK_DISABLE_GDN");
+            return v && v[0] == '1';
+        }();
+        has_gdn_ = !disable_gdn;
+        if (has_gdn_) {
+            has_gdn_shuf16_ = (attn_sg >= 16u) &&
+                              ((sg_props.supportedOperations & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) != 0u);
+            static constexpr uint32_t kGdnLx[4] = {64u, 64u, 128u, 64u};
+            for (uint32_t pass = 0u; pass < 4u && has_gdn_; ++pass) {
+                const uint32_t req_sg = (pass == 2u && has_gdn_shuf16_) ? attn_sg : 0u;
+                const uint32_t shuf_c = (pass == 2u && has_gdn_shuf16_) ? 1u : 0u;
+                if (!create_pipeline(spirv::gdn_step_spv, spirv::gdn_step_spv_words, 8, 64,
+                                     pipe_gdn_step_[pass], req_sg, {{0u, pass}, {1u, kGdnLx[pass]}, {2u, shuf_c}})) {
+                    has_gdn_ = false;
+                }
+            }
+            if (has_gdn_ && has_gdn_shuf16_) {
+                if (!create_pipeline(spirv::gdn_step_spv, spirv::gdn_step_spv_words, 8, 64,
+                                     pipe_gdn_step_[4], attn_sg, {{0u, 2u}, {1u, 128u}, {2u, 2u}})) {
+                    has_gdn_shuf16_ = false;
+                }
+            }
+        }
         if (has_fast_sg_gemv_) {
             if (!(st = create_pipeline(spirv::hc_fused_q8_0_spv, spirv::hc_fused_q8_0_spv_words, 4, 16, pipe_hc_down_inj_split_q8_0_, gemv_sg_, {{1u, gemv_sg_}, {2u, 0u}}))) return st;
             if (!(st = create_pipeline(spirv::hc_fused_q8_0_spv, spirv::hc_fused_q8_0_spv_words, 4, 16, pipe_hc_up_mix_q8_0_, gemv_sg_, {{1u, gemv_sg_}, {2u, 1u}}))) return st;
@@ -1457,7 +1488,7 @@ public:
         // SPEC_M up to 12 (1 weight pass for M=9..12!), and full top-down scheduling on Intel Xe / RDNA / Vega-20.
         const bool dp4a_q8_ok = has_dp4a_q8_ && p.b_dtype == DType::Q8_0 && p.trans_b &&
                                 p.ldc == 0u && p.c_col_offset == 0u &&
-                                p.M >= 4u && (p.K & 63u) == 0u && p.K >= 256u &&
+                                (p.K & 63u) == 0u && p.K >= 256u &&
                                 (p.M <= 12u || !has_wmma_f16_);
         const bool dp4a_k_ok  = has_dp4a_q8_ && p.trans_b &&
                                 p.ldc == 0u && p.c_col_offset == 0u &&
@@ -1474,9 +1505,10 @@ public:
             } pc{p.M, p.N, p.K, dt_code, p.alpha, p.beta};
             const uint32_t rows_wg = moe_quant_wg_y() * 2u;
             const uint32_t gx = (p.N + rows_wg - 1u) / rows_wg;
-            // Index into kDp4aM[7] = {1, 4, 5, 6, 7, 8, 12} (0-spill max tile on Intel Gen12):
-            const uint32_t di = (p.M < 4u) ? 0u : ((p.M <= 8u) ? (p.M - 3u) : 6u);
-            const uint32_t gy = (p.M < 4u) ? p.M : ((p.M <= 12u) ? 1u : ((p.M + 11u) / 12u));
+            // Index into kDp4aM[8] = {1, 4, 5, 6, 7, 8, 12, 16}; Q8_0 coalesced uses 0-spill SPEC_M=16 for M > 12:
+            const bool use_m16 = (p.b_dtype == DType::Q8_0 && p.M > 12u);
+            const uint32_t di = (p.M < 4u) ? 0u : ((p.M <= 8u) ? (p.M - 3u) : (use_m16 ? 7u : 6u));
+            const uint32_t gy = (p.M < 4u) ? p.M : (use_m16 ? ((p.M + 15u) / 16u) : ((p.M <= 12u) ? 1u : ((p.M + 11u) / 12u)));
             const PipelineBundle* family =
                 (p.b_dtype == DType::Q8_0) ? pipe_gemm_quant_q8_0_dp4a_ :
                 (p.b_dtype == DType::Q4_K) ? pipe_gemm_quant_q4_k_dp4a_ :
@@ -1975,6 +2007,84 @@ public:
         return dispatch_compute(pipe_hc_up_mix_q8_0_,
                                 {hc_lo_.get(), &w_up, hc_n_.get(), &x_out},
                                 &fpc, sizeof(fpc), (p.hidden_dim + 3u) / 4u, p.tokens, 1u, 1u << 3);
+    }
+
+    Status op_gdn_step(Stream&,
+                       const Buffer& qkvz, const Buffer* z_sep,
+                       const Buffer& ba, const Buffer* alpha_sep,
+                       const Buffer& conv_w, const Buffer* a_log,
+                       const Buffer* dt_bias, const Buffer* norm_w,
+                       Buffer& conv_state, Buffer& ssm_state,
+                       Buffer& out, const GdnGpuParams& p,
+                       Buffer* snap_conv = nullptr, Buffer* snap_ssm = nullptr) override {
+        if (!has_gdn_ || p.seq_len == 0u || p.conv_dim == 0u || p.n_v_heads == 0u ||
+            p.head_k_dim == 0u || p.head_v_dim == 0u || p.head_k_dim > 256u ||
+            p.head_v_dim > 256u || p.conv_kernel == 0u || p.conv_kernel > 4u) {
+            return Status::unimplemented("vulkan op_gdn_step unsupported shape");
+        }
+        const std::size_t conv_out_bytes = static_cast<std::size_t>(p.seq_len) * p.conv_dim * sizeof(float);
+        if (Status st = ensure_buf(gdn_conv_out_, conv_out_bytes); !st) return st;
+
+        const uint32_t R = (p.householder_count > 0u) ? p.householder_count : 1u;
+        const uint32_t hist_len = (p.conv_kernel > 1u) ? (p.conv_kernel - 1u) : 1u;
+        uint32_t flags = 0u;
+        if (z_sep)              flags |= (1u << 0u);
+        if (alpha_sep)          flags |= (1u << 1u);
+        if (a_log)              flags |= (1u << 2u);
+        if (dt_bias)            flags |= (1u << 3u);
+        if (norm_w)             flags |= (1u << 4u);
+        if (p.a_is_neg_exp)     flags |= (1u << 5u);
+        if (p.sigmoid_gate)     flags |= (1u << 6u);
+        if (p.tiled_v_heads)    flags |= (1u << 7u);
+        if (p.gate_before_norm) flags |= (1u << 8u);
+        if (snap_conv)          flags |= (1u << 9u);
+        if (snap_ssm)           flags |= (1u << 10u);
+        if (p.ba_stride > 0u)   flags |= (1u << 11u);
+
+        struct GdnPush {
+            uint32_t seq_len, conv_dim, conv_kernel, n_k_heads, n_v_heads;
+            uint32_t head_k_dim, head_v_dim, qkvz_stride, ba_stride, householder_count, flags;
+            float    norm_eps, decay_min;
+            uint32_t snap_conv_stride, snap_ssm_stride, pad0;
+        } pc{
+            p.seq_len, p.conv_dim, p.conv_kernel, p.n_k_heads, p.n_v_heads,
+            p.head_k_dim, p.head_v_dim, p.qkvz_stride, p.ba_stride, R, flags,
+            p.norm_eps, p.decay_min,
+            p.conv_dim * hist_len,
+            p.n_v_heads * p.head_v_dim * p.head_k_dim,
+            0u
+        };
+
+        // Pass 0: Causal depthwise conv1d + SiLU + optional SnapConv.
+        const uint32_t wmask0 = (1u << 2u) | (1u << 3u) | (snap_conv ? (1u << 4u) : 0u);
+        Status st = dispatch_compute(
+            pipe_gdn_step_[0],
+            {&qkvz, &conv_w, &conv_state, gdn_conv_out_.get(), snap_conv ? snap_conv : &out, &out, &out, &out},
+            &pc, sizeof(pc), (p.conv_dim + 63u) / 64u, 1u, 1u, wmask0);
+        if (!st) return st;
+
+        // Pass 1: In-place L2-norm of Q and K[0..R-1] in ConvOut.
+        st = dispatch_compute(
+            pipe_gdn_step_[1],
+            {&out, &out, &out, gdn_conv_out_.get(), &out, &out, &out, &out},
+            &pc, sizeof(pc), p.seq_len, (1u + R) * p.n_k_heads, 1u, 1u << 3u);
+        if (!st) return st;
+
+        // Pass 2: V-tiled register-resident GDN/GDP recurrence + optional SnapSsm.
+        const uint32_t wmask2 = (1u << 5u) | (1u << 6u) | (snap_ssm ? (1u << 7u) : 0u);
+        const bool use_fast128 = has_gdn_shuf16_ && (R == 1u) && (p.head_k_dim == 128u);
+        st = dispatch_compute(
+            pipe_gdn_step_[use_fast128 ? 4 : 2],
+            {&ba, alpha_sep ? alpha_sep : &out, a_log ? a_log : &out, gdn_conv_out_.get(),
+             dt_bias ? dt_bias : &out, &ssm_state, &out, snap_ssm ? snap_ssm : &out},
+            &pc, sizeof(pc), p.n_v_heads, (p.head_v_dim + 7u) / 8u, 1u, wmask2);
+        if (!st) return st;
+
+        // Pass 3: Per-head RMSNorm + SiLU/Sigmoid gate in-place on Out.
+        return dispatch_compute(
+            pipe_gdn_step_[3],
+            {&qkvz, z_sep ? z_sep : &out, norm_w ? norm_w : &out, &out, &out, &out, &out, &out},
+            &pc, sizeof(pc), p.seq_len, p.n_v_heads, 1u, 1u << 6u);
     }
 
     Status op_q_gate_split(Stream&, const Buffer& qg, Buffer& q, Buffer& gate, const QGateSplitParams& p) override {
@@ -2758,7 +2868,7 @@ private:
     PipelineBundle pipe_gemm_quant_iq3_xxs_{};
     PipelineBundle pipe_gemm_quant_iq4_xs_{};
     PipelineBundle pipe_gemm_quant_q8_0_mrow_[5]{};
-    PipelineBundle pipe_gemm_quant_q8_0_dp4a_[7]{};
+    PipelineBundle pipe_gemm_quant_q8_0_dp4a_[8]{};
     PipelineBundle pipe_gemm_quant_q4_k_dp4a_[7]{};
     PipelineBundle pipe_gemm_quant_q5_k_dp4a_[7]{};
     PipelineBundle pipe_gemm_quant_q6_k_dp4a_[7]{};
@@ -2792,6 +2902,9 @@ private:
     PipelineBundle pipe_embedding_{};
     PipelineBundle pipe_scale_bias_add_{};
     PipelineBundle pipe_hc_ops_{};
+    PipelineBundle pipe_gdn_step_[5]{};
+    bool has_gdn_ = false;
+    bool has_gdn_shuf16_ = false;
     PipelineBundle pipe_hc_down_inj_split_q8_0_{};
     PipelineBundle pipe_hc_up_mix_q8_0_{};
     PipelineBundle pipe_hc_down_inj_split_q8_0_dp4a_{};
@@ -2948,6 +3061,7 @@ private:
     BufferPtr hc_n_;
     BufferPtr hc_lo_;
     BufferPtr hc_lo_inj_;
+    BufferPtr gdn_conv_out_;
 
     DeviceInfo info_{};
     VulkanStream stream_;

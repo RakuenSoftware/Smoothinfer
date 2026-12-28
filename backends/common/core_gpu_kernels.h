@@ -758,26 +758,40 @@ k_gemv_f32_tb_1row(const float* __restrict__ A, const float* __restrict__ B, flo
     const uint32_t lane = tid & 31u;
     const uint32_t col  = blockIdx.x;
     if (col >= N) return;
-    si_pdl_wait();
-    si_pdl_launch_dependents();
-
+    // Early-trigger PDL: prefetch first 2 immutable weight float4s (covers 100% of K<=2048!)
+    // while upstream kernel completes before waiting for dynamic activation A.
     const float4* a4 = reinterpret_cast<const float4*>(A);
     const float4* b4 = reinterpret_cast<const float4*>(B + static_cast<std::size_t>(col) * K);
     const uint32_t k4 = K >> 2u;
+    const float4 pre_b0 = (tid < k4) ? core_ldg_f4(b4 + tid) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    const float4 pre_b1 = (tid + NT < k4) ? core_ldg_f4(b4 + tid + NT) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    si_pdl_launch_dependents();
+    si_pdl_wait();
+
     float acc0 = 0.0f, acc1 = 0.0f;
     uint32_t i = tid;
-    for (; i + NT < k4; i += NT * 2u) {
-        const float4 vb0 = core_ldg_f4(b4 + i);
-        const float4 vb1 = core_ldg_f4(b4 + i + NT);
+    if (i + NT < k4) {
         const float4 va0 = a4[i];
         const float4 va1 = a4[i + NT];
-        acc0 = fmaf(va0.x, vb0.x, fmaf(va0.y, vb0.y, fmaf(va0.z, vb0.z, fmaf(va0.w, vb0.w, acc0))));
-        acc1 = fmaf(va1.x, vb1.x, fmaf(va1.y, vb1.y, fmaf(va1.z, vb1.z, fmaf(va1.w, vb1.w, acc1))));
-    }
-    if (i < k4) {
-        const float4 vb0 = core_ldg_f4(b4 + i);
+        acc0 = fmaf(va0.x, pre_b0.x, fmaf(va0.y, pre_b0.y, fmaf(va0.z, pre_b0.z, fmaf(va0.w, pre_b0.w, acc0))));
+        acc1 = fmaf(va1.x, pre_b1.x, fmaf(va1.y, pre_b1.y, fmaf(va1.z, pre_b1.z, fmaf(va1.w, pre_b1.w, acc1))));
+        i += NT * 2u;
+        for (; i + NT < k4; i += NT * 2u) {
+            const float4 vb0 = core_ldg_f4(b4 + i);
+            const float4 vb1 = core_ldg_f4(b4 + i + NT);
+            const float4 wa0 = a4[i];
+            const float4 wa1 = a4[i + NT];
+            acc0 = fmaf(wa0.x, vb0.x, fmaf(wa0.y, vb0.y, fmaf(wa0.z, vb0.z, fmaf(wa0.w, vb0.w, acc0))));
+            acc1 = fmaf(wa1.x, vb1.x, fmaf(wa1.y, vb1.y, fmaf(wa1.z, vb1.z, fmaf(wa1.w, vb1.w, acc1))));
+        }
+        if (i < k4) {
+            const float4 vb0 = core_ldg_f4(b4 + i);
+            const float4 wa0 = a4[i];
+            acc0 = fmaf(wa0.x, vb0.x, fmaf(wa0.y, vb0.y, fmaf(wa0.z, vb0.z, fmaf(wa0.w, vb0.w, acc0))));
+        }
+    } else if (i < k4) {
         const float4 va0 = a4[i];
-        acc0 = fmaf(va0.x, vb0.x, fmaf(va0.y, vb0.y, fmaf(va0.z, vb0.z, fmaf(va0.w, vb0.w, acc0))));
+        acc0 = fmaf(va0.x, pre_b0.x, fmaf(va0.y, pre_b0.y, fmaf(va0.z, pre_b0.z, fmaf(va0.w, pre_b0.w, acc0))));
     }
     const float acc = subwarp32_allreduce_sum(acc0 + acc1);
     __shared__ float s_w[NW];
