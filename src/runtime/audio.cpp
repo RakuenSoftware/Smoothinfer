@@ -503,15 +503,15 @@ StatusOr<EncodedAudio> AudioEncoder::encode_whisper_mel(const AudioClip& clip) {
         if (!(st = run_linear(ln1, ly.wv, ly.bv, v, T2, H, H))) return st;
         if (!(st = run_bidirectional_attn(q, k, v, ao, T2, nh, hd))) return st;
         if (!(st = run_linear(ao, ly.wo, ly.bo, o, T2, H, H))) return st;
-        for (std::size_t i = 0; i < h.size(); ++i) h[i] += o[i];
+        mm_add_inplace_f32(h.data(), o.data(), h.size());
 
         std::vector<float> ln2(h.size());
         mm_layer_norm_f32(h.data(), ly.ln2_w, ly.ln2_b, ln2.data(), T2, H, 1e-5f);
         std::vector<float> f1, f2;
         if (!(st = run_linear(ln2, ly.fc1, ly.b1, f1, T2, cfg_.intermediate_size, H))) return st;
-        for (float& x : f1) x = mm_gelu_exact_f32(x);
+        mm_act_inplace_f32(f1.data(), f1.size(), true, false);
         if (!(st = run_linear(f1, ly.fc2, ly.b2, f2, T2, H, cfg_.intermediate_size))) return st;
-        for (std::size_t i = 0; i < h.size(); ++i) h[i] += f2[i];
+        mm_add_inplace_f32(h.data(), f2.data(), h.size());
     }
     if (!post_ln_w_.empty()) {
         std::vector<float> tmp(h.size());
@@ -523,7 +523,7 @@ StatusOr<EncodedAudio> AudioEncoder::encode_whisper_mel(const AudioClip& clip) {
         Status st = run_linear(h, mm0_w_, mm0_b_, m0, T2, mm0_out_, mm0_in_);
         if (!st) return st;
         if (mm2_w_.valid()) {
-            for (float& x : m0) x = mm_gelu_exact_f32(x);
+            mm_act_inplace_f32(m0.data(), m0.size(), true, false);
             std::vector<float> m2;
             if (!(st = run_linear(m0, mm2_w_, mm2_b_, m2, T2, mm2_out_, mm0_out_))) return st;
             h.swap(m2);

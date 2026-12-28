@@ -3336,8 +3336,35 @@ int main() {
                 fr2 += static_cast<double>(got_fresh[i]) * static_cast<double>(got_fresh[i]);
             }
             const double gdn_rel = std::sqrt(fd2) / std::max(1e-6, std::sqrt(fr2));
-            std::printf("  [cuda:0 gdn_m1_coop OutQ8->Q8_0] fused_vs_fresh_rel=%.6f\n", gdn_rel);
+            // Also verify 8-lane 128B k_gdn_m1_coop output & SsmState match CPU reference directly!
+            std::vector<float> got_ss(h_sstate.size());
+            check(cuda->copy_from_device(got_ss.data(), *dss, 0, got_ss.size() * sizeof(float)).is_ok(), "gdnq8 read ss");
+            auto cqkvz = *cpu->allocate(h_qkvz.size() * 4), cba = *cpu->allocate(h_ba.size() * 4);
+            auto ccw = *cpu->allocate(h_cw.size() * 4), calog = *cpu->allocate(h_alog.size() * 4);
+            auto cdt = *cpu->allocate(h_dt.size() * 4), cnw = *cpu->allocate(h_nw.size() * 4);
+            auto ccs = *cpu->allocate(h_cstate.size() * 4), css = *cpu->allocate(h_sstate.size() * 4);
+            auto cgout = *cpu->allocate(OUT_D * 4);
+            check(cpu->copy_to_device(*cqkvz, 0, h_qkvz.data(), h_qkvz.size() * 4).is_ok(), "cpu gdn qkvz");
+            check(cpu->copy_to_device(*cba, 0, h_ba.data(), h_ba.size() * 4).is_ok(), "cpu gdn ba");
+            check(cpu->copy_to_device(*ccw, 0, h_cw.data(), h_cw.size() * 4).is_ok(), "cpu gdn cw");
+            check(cpu->copy_to_device(*calog, 0, h_alog.data(), h_alog.size() * 4).is_ok(), "cpu gdn alog");
+            check(cpu->copy_to_device(*cdt, 0, h_dt.data(), h_dt.size() * 4).is_ok(), "cpu gdn dt");
+            check(cpu->copy_to_device(*cnw, 0, h_nw.data(), h_nw.size() * 4).is_ok(), "cpu gdn nw");
+            check(cpu->copy_to_device(*ccs, 0, h_cstate.data(), h_cstate.size() * 4).is_ok(), "cpu gdn cs");
+            check(cpu->copy_to_device(*css, 0, h_sstate.data(), h_sstate.size() * 4).is_ok(), "cpu gdn ss");
+            check(cpu->op_gdn_step(cpu->default_stream(), *cqkvz, nullptr, *cba, nullptr, *ccw,
+                                   calog.get(), cdt.get(), cnw.get(), *ccs, *css, *cgout, gp).is_ok(),
+                  "cpu op_gdn_step ref");
+            std::vector<float> ref_gout(OUT_D), ref_ss(h_sstate.size());
+            check(cpu->copy_from_device(ref_gout.data(), *cgout, 0, OUT_D * 4).is_ok(), "cpu gdn out");
+            check(cpu->copy_from_device(ref_ss.data(), *css, 0, ref_ss.size() * 4).is_ok(), "cpu gdn ss");
+            float gdn_out_max = 0.0f, gdn_ss_max = 0.0f;
+            for (uint32_t i = 0; i < OUT_D; ++i) gdn_out_max = std::max(gdn_out_max, std::fabs(g_host[i] - ref_gout[i]));
+            for (std::size_t i = 0; i < ref_ss.size(); ++i) gdn_ss_max = std::max(gdn_ss_max, std::fabs(got_ss[i] - ref_ss[i]));
+            std::printf("  [cuda:0 gdn_m1_coop 8-lane OutQ8->Q8_0] fused_vs_fresh_rel=%.6f out_max=%.2e ss_max=%.2e\n",
+                        gdn_rel, gdn_out_max, gdn_ss_max);
             check(gdn_rel < 1e-4, "cuda gdn_m1_coop OutQ8 -> Q8_0 parity");
+            check(gdn_out_max < 1e-4f && gdn_ss_max < 1e-4f, "cuda 8-lane gdn_m1_coop vs cpu parity");
         }
 
         // 7) 8-warp/expert op_moe_router_topk (BLOCK_EXPS=1) parity for E=128 & E=256 (F32 + Q8_0)
@@ -3421,6 +3448,148 @@ int main() {
             }
             std::printf("  [cuda:0 router Q8_0 E=256 preq] max_w_diff=%.6f\n", max_qw);
             check(max_qw < 1e-5f, "cuda router Q8_0 preq vs fresh parity");
+        }
+
+        // 8) CUDA fused op_sigmoid_mul Q8_1 emission -> Q8_0 GEMM parity (elem + scalar_gate) & 1-row Q5_K/Q6_K M==1 parity
+        {
+            auto& cs = cuda->default_stream();
+            const uint32_t K = 512u, N = 1024u;
+            std::vector<float> hy(K), hgate(K);
+            for (uint32_t i = 0; i < K; ++i) {
+                hy[i]    = 0.45f * std::sin(static_cast<float>(i) * 0.037f + 0.1f);
+                hgate[i] = 1.1f  * std::cos(static_cast<float>(i) * 0.023f - 0.2f);
+            }
+            auto qw8 = make_valid_ggml_matrix(si::DType::Q8_0, N, K);
+            auto dy = *cuda->allocate(K * 4), dg = *cuda->allocate(K * 4);
+            auto dw8 = *cuda->allocate(qw8.size()), do1 = *cuda->allocate(N * 4), do2 = *cuda->allocate(N * 4);
+            check(cuda->copy_to_device(*dg, 0, hgate.data(), K * 4).is_ok(), "sigq8 dg");
+            check(cuda->copy_to_device(*dw8, 0, qw8.data(), qw8.size()).is_ok(), "sigq8 dw8");
+            for (bool sg : {false, true}) {
+                check(cuda->copy_to_device(*dy, 0, hy.data(), K * 4).is_ok(), "sigq8 dy");
+                check(cuda->op_sigmoid_mul(cs, *dg, *dy, {.rows = 1u, .cols = K, .scalar_gate = sg}).is_ok(), "cuda op_sigmoid_mul q8out");
+                check(cuda->op_gemm(cs, *dy, *dw8, *do1, {.M = 1u, .N = N, .K = K, .trans_b = true, .b_dtype = si::DType::Q8_0}).is_ok(), "cuda sigq8 fused gemm");
+                std::vector<float> y_after(K), g1(N), g2(N);
+                check(cuda->copy_from_device(y_after.data(), *dy, 0, K * 4).is_ok(), "sigq8 read y");
+                check(cuda->copy_from_device(g1.data(), *do1, 0, N * 4).is_ok(), "sigq8 read g1");
+                // Invalidate q8_preq_ via copy_to_device and rerun GEMM for fresh quantization comparison
+                check(cuda->copy_to_device(*dy, 0, y_after.data(), K * 4).is_ok(), "sigq8 inv");
+                check(cuda->op_gemm(cs, *dy, *dw8, *do2, {.M = 1u, .N = N, .K = K, .trans_b = true, .b_dtype = si::DType::Q8_0}).is_ok(), "cuda sigq8 fresh gemm");
+                check(cuda->copy_from_device(g2.data(), *do2, 0, N * 4).is_ok(), "sigq8 read g2");
+                double d2 = 0.0, r2 = 0.0;
+                for (uint32_t i = 0; i < N; ++i) {
+                    const double df = g1[i] - g2[i];
+                    d2 += df * df; r2 += static_cast<double>(g2[i]) * g2[i];
+                }
+                const double rel = std::sqrt(d2) / std::max(1e-6, std::sqrt(r2));
+                std::printf("  [cuda:0 sigmoid_mul(%s) q8out->Q8_0] fused_vs_fresh_rel=%.6f\n",
+                            sg ? "scalar" : "elem", rel);
+                check(rel < 1e-5, "cuda sigmoid_mul q8out parity");
+            }
+            for (si::DType qdt : {si::DType::Q5_K, si::DType::Q6_K}) {
+                auto qw = make_valid_ggml_matrix(qdt, N, K);
+                auto dw = *cuda->allocate(qw.size());
+                check(cuda->copy_to_device(*dw, 0, qw.data(), qw.size()).is_ok(), "q56 dw");
+                check(cuda->copy_to_device(*dy, 0, hy.data(), K * 4).is_ok(), "q56 dy");
+                check(cuda->op_gemm(cs, *dy, *dw, *do1, {.M = 1u, .N = N, .K = K, .trans_b = true, .b_dtype = qdt}).is_ok(), "cuda 1r q56 gemm");
+                std::vector<float> got(N);
+                check(cuda->copy_from_device(got.data(), *do1, 0, N * 4).is_ok(), "q56 read");
+                const std::size_t rb = si::dtype_nbytes(qdt, K);
+                double d2 = 0.0, r2 = 0.0;
+                for (uint32_t n = 0; n < N; ++n) {
+                    const float ref = si::vec_dot_quant_f32(qdt, hy.data(), qw.data() + static_cast<std::size_t>(n) * rb, K);
+                    const double df = got[n] - ref;
+                    d2 += df * df; r2 += static_cast<double>(ref) * ref;
+                }
+                const double rel = std::sqrt(d2) / std::max(1e-6, std::sqrt(r2));
+                std::printf("  [cuda:0 1r-GEMV %s N=%u K=%u] rel_l2=%.6f\n", si::dtype_name(qdt), N, K, rel);
+                check(rel < 0.015, "cuda 1r Q5_K/Q6_K parity");
+            }
+        }
+    }
+
+    // CPU 4x4 IQ3_XXS / IQ4_XS micro-kernels + unified CpuDevice::op_moe_fused_ffn M=6 prefill parity
+    {
+        const uint32_t K = 512u, nb = K >> 5u;
+        std::vector<float> ax(4u * K);
+        for (std::size_t i = 0; i < ax.size(); ++i) ax[i] = 0.4f * std::sin(static_cast<float>(i) * 0.029f + 0.3f);
+        std::vector<si::BlockQ8_1> aq(4u * nb);
+        const si::BlockQ8_1* arows[4];
+        for (uint32_t m = 0; m < 4u; ++m) {
+            si::quantize_row_q8_1(ax.data() + static_cast<std::size_t>(m) * K, aq.data() + static_cast<std::size_t>(m) * nb, K);
+            arows[m] = aq.data() + static_cast<std::size_t>(m) * nb;
+        }
+        for (si::DType dt : {si::DType::IQ3_XXS, si::DType::IQ4_XS}) {
+            auto w = make_valid_ggml_matrix(dt, 4u, K);
+            const std::size_t rb = si::dtype_nbytes(dt, K);
+            check(si::dtype_supports_q8_1_4x4(dt, K), "dtype_supports_q8_1_4x4");
+            for (uint32_t mc : {1u, 2u, 3u, 4u}) {
+                float got[4][4]{};
+                check(si::vec_dot_q8_1_quant_4x4_simd(dt, arows, mc, w.data(), w.data() + rb,
+                                                      w.data() + 2u * rb, w.data() + 3u * rb, K, got),
+                      "vec_dot_q8_1_quant_4x4_simd");
+                float max_d = 0.0f;
+                for (uint32_t m = 0; m < mc; ++m) {
+                    float ref[4]{};
+                    check(si::vec_dot_q8_1_quant_x4_simd(dt, arows[m], w.data(), w.data() + rb,
+                                                         w.data() + 2u * rb, w.data() + 3u * rb, K, ref),
+                          "vec_dot_q8_1_quant_x4_simd ref");
+                    for (int r = 0; r < 4; ++r) max_d = std::max(max_d, std::fabs(got[m][r] - ref[r]));
+                }
+                check(max_d < 1e-4f, "cpu 4x4 IQ3_XXS/IQ4_XS vs x4 exact parity");
+            }
+            std::printf("  [cpu 4x4 %s mc=1..4] parity OK\n", si::dtype_name(dt));
+        }
+
+        // CpuDevice::op_moe_fused_ffn M=6 prefill (IQ3_XXS gate + IQ4_XS up/down)
+        if (cpu) {
+            const uint32_t M = 6u, H = 256u, FF = 256u, E = 8u, TK = 2u;
+            std::vector<float> hx(M * H), hrl(M * E);
+            for (std::size_t i = 0; i < hx.size(); ++i) hx[i] = 0.35f * std::sin(static_cast<float>(i) * 0.041f);
+            for (uint32_t m = 0; m < M; ++m) {
+                for (uint32_t e = 0; e < E; ++e) hrl[m * E + e] = (e == (m % 3u) || e == ((m % 3u) + 1u)) ? 3.0f : -2.0f;
+            }
+            auto wg = make_valid_ggml_matrix(si::DType::IQ3_XXS, E * FF, H);
+            auto wu = make_valid_ggml_matrix(si::DType::IQ4_XS,  E * FF, H);
+            auto wd = make_valid_ggml_matrix(si::DType::IQ4_XS,  E * H,  FF);
+            auto bx = *cpu->allocate(hx.size() * 4), brl = *cpu->allocate(hrl.size() * 4);
+            auto bg = *cpu->allocate(wg.size()), bu = *cpu->allocate(wu.size()), bd = *cpu->allocate(wd.size());
+            auto bo = *cpu->allocate(M * H * 4);
+            check(cpu->copy_to_device(*bx, 0, hx.data(), hx.size() * 4).is_ok(), "cpu moe x");
+            check(cpu->copy_to_device(*brl, 0, hrl.data(), hrl.size() * 4).is_ok(), "cpu moe rl");
+            check(cpu->copy_to_device(*bg, 0, wg.data(), wg.size()).is_ok(), "cpu moe g");
+            check(cpu->copy_to_device(*bu, 0, wu.data(), wu.size()).is_ok(), "cpu moe u");
+            check(cpu->copy_to_device(*bd, 0, wd.data(), wd.size()).is_ok(), "cpu moe d");
+            si::MoeFusedParams mp{};
+            mp.M = M; mp.H = H; mp.FF = FF; mp.num_experts = E; mp.top_k = TK;
+            mp.gate_dtype = si::DType::IQ3_XXS; mp.up_dtype = si::DType::IQ4_XS; mp.down_dtype = si::DType::IQ4_XS;
+            mp.norm_topk_prob = true;
+            check(cpu->op_moe_fused_ffn(cpu->default_stream(), *bx, *brl, *bg, *bu, *bd, *bo, mp).is_ok(), "cpu moe M=6");
+            std::vector<float> got(M * H);
+            check(cpu->copy_from_device(got.data(), *bo, 0, got.size() * 4).is_ok(), "cpu moe read");
+
+            // Reference using M=1 single-token calls (which use the M<=4 x4 path)
+            std::vector<float> ref(M * H, 0.0f);
+            auto bx1 = *cpu->allocate(H * 4), brl1 = *cpu->allocate(E * 4), bo1 = *cpu->allocate(H * 4);
+            si::MoeFusedParams mp1 = mp; mp1.M = 1u;
+            for (uint32_t m = 0; m < M; ++m) {
+                check(cpu->copy_to_device(*bx1, 0, hx.data() + m * H, H * 4).is_ok(), "cpu moe1 x");
+                check(cpu->copy_to_device(*brl1, 0, hrl.data() + m * E, E * 4).is_ok(), "cpu moe1 rl");
+                check(cpu->op_moe_fused_ffn(cpu->default_stream(), *bx1, *brl1, *bg, *bu, *bd, *bo1, mp1).is_ok(), "cpu moe1");
+                check(cpu->copy_from_device(ref.data() + m * H, *bo1, 0, H * 4).is_ok(), "cpu moe1 read");
+            }
+            double d2 = 0.0, r2 = 0.0;
+            float max_d = 0.0f, max_r = 0.0f;
+            for (std::size_t i = 0; i < got.size(); ++i) {
+                const double df = static_cast<double>(got[i]) - static_cast<double>(ref[i]);
+                d2 += df * df;
+                r2 += static_cast<double>(ref[i]) * static_cast<double>(ref[i]);
+                max_d = std::max(max_d, std::fabs(got[i] - ref[i]));
+                max_r = std::max(max_r, std::fabs(ref[i]));
+            }
+            const double rel = std::sqrt(d2) / std::max(1e-6, std::sqrt(r2));
+            std::printf("  [cpu op_moe_fused_ffn M=6 4x4 IQ3_XXS/IQ4_XS vs M=1] rel_l2=%.2e max_diff=%.2e max_ref=%.2e\n",
+                        rel, max_d, max_r);
+            check(rel < 1e-5, "cpu op_moe_fused_ffn M=6 4x4 parity");
         }
     }
 

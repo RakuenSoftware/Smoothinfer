@@ -1208,7 +1208,7 @@ Status VisionEncoder::run_vit_block(uint32_t layer_idx, std::vector<float>& h, u
 
     std::vector<float> proj;
     if (!(st = run_linear(attn_out, vl.wo, vl.bo, proj, seq, H, H))) return st;
-    for (std::size_t i = 0; i < h.size(); ++i) h[i] += proj[i];
+    mm_add_inplace_f32(h.data(), proj.data(), h.size());
 
     if (use_rmsnorm) {
         mm_rms_norm_f32(h.data(), vl.ln2_w, norm.data(), seq, H, cfg_.layer_norm_eps);
@@ -1220,17 +1220,14 @@ Status VisionEncoder::run_vit_block(uint32_t layer_idx, std::vector<float>& h, u
     if (vl.ffn_gate.valid()) {
         if (!(st = run_linear(norm, vl.ffn_gate, vl.ffn_gate_b, g_buf, seq, FF, H))) return st;
         if (!(st = run_linear(norm, vl.ffn_up, vl.ffn_up_b, u_buf, seq, FF, H))) return st;
-        for (std::size_t i = 0; i < g_buf.size(); ++i) g_buf[i] = mm_silu_f32(g_buf[i]) * u_buf[i];
+        mm_swiglu_inplace_f32(g_buf.data(), u_buf.data(), g_buf.size());
         if (!(st = run_linear(g_buf, vl.ffn_down, vl.ffn_down_b, ffn_o, seq, H, FF))) return st;
     } else {
         if (!(st = run_linear(norm, vl.ffn_up, vl.ffn_up_b, u_buf, seq, FF, H))) return st;
-        for (float& x : u_buf) {
-            if (!cfg_.use_gelu) x = mm_silu_f32(x);
-            else x = gelu_tanh ? mm_gelu_tanh_f32(x) : mm_gelu_exact_f32(x);
-        }
+        mm_act_inplace_f32(u_buf.data(), u_buf.size(), cfg_.use_gelu, gelu_tanh);
         if (!(st = run_linear(u_buf, vl.ffn_down, vl.ffn_down_b, ffn_o, seq, H, FF))) return st;
     }
-    for (std::size_t i = 0; i < h.size(); ++i) h[i] += ffn_o[i];
+    mm_add_inplace_f32(h.data(), ffn_o.data(), h.size());
     return Status::ok();
 }
 
@@ -1968,7 +1965,7 @@ Status VisionEncoder::run_mlp_projector(std::vector<float>& cur, uint32_t R, uin
                                         bool gelu_tanh, bool use_mm1) {
     if (!mm0_w_.valid()) return Status::ok();
     auto act = [&](std::vector<float>& v) {
-        for (float& x : v) x = gelu_tanh ? mm_gelu_tanh_f32(x) : mm_gelu_exact_f32(x);
+        mm_act_inplace_f32(v.data(), v.size(), true, gelu_tanh);
     };
     std::vector<float> a0;
     Status st = run_linear(cur, mm0_w_, mm0_b_, a0, R, mm0_out_dim_, in_dim);
@@ -2020,7 +2017,7 @@ StatusOr<EncodedImage> VisionEncoder::encode_clip_siglip(const RgbImage& image) 
     std::memcpy(h.data() + static_cast<std::size_t>(tok_off) * H, patch_emb.data(), patch_emb.size() * sizeof(float));
 
     if (pos_embd_.size() >= static_cast<std::size_t>(seq) * H) {
-        for (std::size_t i = 0; i < h.size(); ++i) h[i] += pos_embd_[i];
+        mm_add_inplace_f32(h.data(), pos_embd_.data(), h.size());
     }
     if (!pre_ln_w_.empty()) {
         std::vector<float> tmp(h.size());
@@ -2044,7 +2041,7 @@ StatusOr<EncodedImage> VisionEncoder::encode_clip_siglip(const RgbImage& image) 
         std::vector<float> p0;
         if (!(st = run_linear(projected, mm0_w_, mm0_b_, p0, n_patches, mm0_out_dim_, H))) return st;
         if (mm2_w_.valid()) {
-            for (float& x : p0) x = mm_gelu_tanh_f32(x);
+            mm_act_inplace_f32(p0.data(), p0.size(), true, true);
             std::vector<float> p2;
             if (!(st = run_linear(p0, mm2_w_, mm2_b_, p2, n_patches, mm2_out_dim_, mm0_out_dim_))) return st;
             projected = std::move(p2);
@@ -2113,7 +2110,7 @@ StatusOr<EncodedImage> VisionEncoder::encode_pixtral(const RgbImage& image) {
         std::vector<float> a0;
         if (!(st = run_linear(cur, mm0_w_, mm0_b_, a0, R, mm0_out_dim_, cur_dim))) return st;
         if (mm2_w_.valid()) {
-            for (float& x : a0) x = cfg_.gelu_tanh ? mm_gelu_tanh_f32(x) : mm_gelu_exact_f32(x);
+            mm_act_inplace_f32(a0.data(), a0.size(), true, cfg_.gelu_tanh);
             std::vector<float> a2;
             if (!(st = run_linear(a0, mm2_w_, mm2_b_, a2, R, mm2_out_dim_, mm0_out_dim_))) return st;
             cur = std::move(a2);
@@ -2176,7 +2173,7 @@ StatusOr<EncodedImage> VisionEncoder::encode_qwen_vl_frames(const std::vector<Rg
         std::vector<float> m1;
         if (!(st = run_linear(out, mm0_w_, mm0_b_, m1, R, mm0_out_dim_, merged_dim))) return st;
         if (mm2_w_.valid()) {
-            for (float& x : m1) x = mm_gelu_exact_f32(x);
+            mm_act_inplace_f32(m1.data(), m1.size(), true, false);
             std::vector<float> m2;
             if (!(st = run_linear(m1, mm2_w_, mm2_b_, m2, R, mm2_out_dim_, mm0_out_dim_))) return st;
             out = std::move(m2);
@@ -2381,7 +2378,7 @@ StatusOr<EncodedImage> VisionEncoder::encode_llama4(const RgbImage& image) {
         std::memcpy(h.data() + static_cast<std::size_t>(n_patches) * H, class_embd_.data(), H * sizeof(float));
     }
     if (pos_embd_.size() >= static_cast<std::size_t>(seq) * H) {
-        for (std::size_t i = 0; i < h.size(); ++i) h[i] += pos_embd_[i];
+        mm_add_inplace_f32(h.data(), pos_embd_.data(), h.size());
     }
     if (!pre_ln_w_.empty()) {
         std::vector<float> tmp(h.size());
@@ -2506,15 +2503,15 @@ StatusOr<EncodedImage> VisionEncoder::encode_glm4v_frames(const std::vector<RgbI
         cur.swap(tmp);
     }
     if (mm_gate_w_.valid() && mm_up_w_.valid() && mm_down_w_.valid()) {
-        for (float& x : cur) x = mm_gelu_exact_f32(x);
+        mm_act_inplace_f32(cur.data(), cur.size(), true, false);
         std::vector<float> g_buf, u_buf, d_buf;
         if (!(st = run_linear(cur, mm_gate_w_, mm_gate_b_, g_buf, R, mm_ffn_dim_, cur_dim))) return st;
         if (!(st = run_linear(cur, mm_up_w_, mm_up_b_, u_buf, R, mm_ffn_dim_, cur_dim))) return st;
-        for (std::size_t i = 0; i < g_buf.size(); ++i) g_buf[i] = mm_silu_f32(g_buf[i]) * u_buf[i];
+        mm_swiglu_inplace_f32(g_buf.data(), u_buf.data(), g_buf.size());
         if (!(st = run_linear(g_buf, mm_down_w_, mm_down_b_, d_buf, R, mm_down_out_dim_, mm_ffn_dim_))) return st;
         cur = std::move(d_buf);
     } else if (mm2_w_.valid()) {
-        for (float& x : cur) x = mm_gelu_exact_f32(x);
+        mm_act_inplace_f32(cur.data(), cur.size(), true, false);
         std::vector<float> m2;
         if (!(st = run_linear(cur, mm2_w_, mm2_b_, m2, R, mm2_out_dim_, cur_dim))) return st;
         cur = std::move(m2);
@@ -2582,7 +2579,7 @@ StatusOr<EncodedImage> VisionEncoder::encode_deepseek4v(const RgbImage& image) {
         std::vector<float> a0;
         if (!(st = run_linear(cur, mm0_w_, mm0_b_, a0, R, mm0_out_dim_, cur_dim))) return st;
         if (mm2_w_.valid()) {
-            for (float& x : a0) x = mm_gelu_exact_f32(x);
+            mm_act_inplace_f32(a0.data(), a0.size(), true, false);
             std::vector<float> a2;
             if (!(st = run_linear(a0, mm2_w_, mm2_b_, a2, R, mm2_out_dim_, mm0_out_dim_))) return st;
             cur = std::move(a2);
@@ -2663,7 +2660,7 @@ StatusOr<EncodedImage> VisionEncoder::encode_minimax_m3v_frames(const std::vecto
     if (mm0_w_.valid() && mm1_w_.valid()) {
         std::vector<float> a0, a1;
         if (!(st = run_linear(h, mm0_w_, mm0_b_, a0, P, mm0_out_dim_, cur_dim))) return st;
-        for (float& x : a0) x = mm_gelu_exact_f32(x);
+        mm_act_inplace_f32(a0.data(), a0.size(), true, false);
         if (!(st = run_linear(a0, mm1_w_, mm1_b_, a1, P, mm1_out_dim_, mm0_out_dim_))) return st;
         h = std::move(a1);
         cur_dim = mm1_out_dim_;
@@ -2675,7 +2672,7 @@ StatusOr<EncodedImage> VisionEncoder::encode_minimax_m3v_frames(const std::vecto
         std::vector<float> p2;
         if (!(st = run_linear(h, mm2_w_, mm2_b_, p2, R, mm2_out_dim_, merged_dim))) return st;
         if (mm3_w_.valid()) {
-            for (float& x : p2) x = mm_gelu_exact_f32(x);
+            mm_act_inplace_f32(p2.data(), p2.size(), true, false);
             std::vector<float> p3;
             if (!(st = run_linear(p2, mm3_w_, mm3_b_, p3, R, mm3_out_dim_, mm2_out_dim_))) return st;
             h = std::move(p3);
@@ -2712,7 +2709,7 @@ StatusOr<EncodedImage> VisionEncoder::encode_internvl(const RgbImage& image) {
     std::memcpy(h.data() + static_cast<std::size_t>(tok_off) * H, patch_emb.data(), patch_emb.size() * sizeof(float));
 
     if (pos_embd_.size() >= static_cast<std::size_t>(seq) * H) {
-        for (std::size_t i = 0; i < h.size(); ++i) h[i] += pos_embd_[i];
+        mm_add_inplace_f32(h.data(), pos_embd_.data(), h.size());
     }
 
     for (uint32_t l = 0; l < cfg_.num_layers; ++l) {
@@ -2744,7 +2741,7 @@ StatusOr<EncodedImage> VisionEncoder::encode_internvl(const RgbImage& image) {
         std::vector<float> p0;
         if (!(st = run_linear(cur, mm0_w_, mm0_b_, p0, R, mm0_out_dim_, merged_dim))) return st;
         if (mm2_w_.valid()) {
-            for (float& x : p0) x = mm_gelu_exact_f32(x);
+            mm_act_inplace_f32(p0.data(), p0.size(), true, false);
             std::vector<float> p2;
             if (!(st = run_linear(p0, mm2_w_, mm2_b_, p2, R, mm2_out_dim_, mm0_out_dim_))) return st;
             cur = std::move(p2);

@@ -58,6 +58,43 @@ void mm_layer_norm_f32(const float* x, const std::vector<float>& w, const std::v
     });
 }
 
+template <typename Fn>
+static void mm_parallel_elems(std::size_t n, Fn&& fn) noexcept {
+    constexpr std::size_t kChunk = 4096u;
+    if (n >= 32768u) {
+        const std::size_t chunks = (n + kChunk - 1u) / kChunk;
+        mm_pool().parallel_for(chunks, [&](std::size_t cb, std::size_t ce) {
+            fn(cb * kChunk, std::min(n, ce * kChunk));
+        });
+    } else {
+        fn(0u, n);
+    }
+}
+
+void mm_add_inplace_f32(float* dst, const float* src, std::size_t n) noexcept {
+    mm_parallel_elems(n, [&](std::size_t b, std::size_t e) {
+        for (std::size_t i = b; i < e; ++i) dst[i] += src[i];
+    });
+}
+
+void mm_swiglu_inplace_f32(float* gate, const float* up, std::size_t n) noexcept {
+    mm_parallel_elems(n, [&](std::size_t b, std::size_t e) {
+        for (std::size_t i = b; i < e; ++i) gate[i] = mm_silu_f32(gate[i]) * up[i];
+    });
+}
+
+void mm_act_inplace_f32(float* x, std::size_t n, bool use_gelu, bool gelu_tanh) noexcept {
+    mm_parallel_elems(n, [&](std::size_t b, std::size_t e) {
+        if (!use_gelu) {
+            for (std::size_t i = b; i < e; ++i) x[i] = mm_silu_f32(x[i]);
+        } else if (gelu_tanh) {
+            for (std::size_t i = b; i < e; ++i) x[i] = mm_gelu_tanh_f32(x[i]);
+        } else {
+            for (std::size_t i = b; i < e; ++i) x[i] = mm_gelu_exact_f32(x[i]);
+        }
+    });
+}
+
 void mm_rms_norm_f32(const float* x, const std::vector<float>& w,
                      float* y, uint32_t rows, uint32_t cols, float eps) noexcept {
     const float* wp = w.empty() ? nullptr : w.data();
