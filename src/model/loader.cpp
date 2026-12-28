@@ -136,6 +136,18 @@ std::string canonicalize_tensor_name(const std::string& raw) {
             if (tail == "mlp.shared_expert.down_proj.weight" || tail == "mlp.shared_experts.down_proj.weight" ||
                 tail == "feed_forward.shared_expert.down_proj.weight") return g_pre + "ffn_down_shexp.weight";
             if (tail == "mlp.shared_expert_gate.weight") return g_pre + "ffn_gate_inp_shexp.weight";
+            if (tail == "block_sparse_moe.shared_expert.gate_proj.weight" ||
+                tail == "block_sparse_moe.shared_expert.w1.weight") return g_pre + "ffn_gate_shexp.weight";
+            if (tail == "block_sparse_moe.shared_expert.up_proj.weight" ||
+                tail == "block_sparse_moe.shared_expert.w3.weight") return g_pre + "ffn_up_shexp.weight";
+            if (tail == "block_sparse_moe.shared_expert.down_proj.weight" ||
+                tail == "block_sparse_moe.shared_expert.w2.weight") return g_pre + "ffn_down_shexp.weight";
+            if (tail == "mlp.fc1_latent.weight" || tail == "mlp.latent_down_proj.weight" ||
+                tail == "mlp.routed_down_proj.weight") return g_pre + "ffn_latent_down.weight";
+            if (tail == "mlp.fc2_latent.weight" || tail == "mlp.latent_up_proj.weight" ||
+                tail == "mlp.routed_up_proj.weight") return g_pre + "ffn_latent_up.weight";
+            if (tail == "mlp.routed_norm.weight" || tail == "mlp.latent_norm.weight") return g_pre + "ffn_routed_norm.weight";
+            if (tail == "self_attn.o_gate.weight" || tail == "self_attn.o_gate_proj.weight") return g_pre + "attn_gate.weight";
             if (tail == "feed_forward.router.weight")    return g_pre + "ffn_gate_inp.weight";
             if (tail == "feed_forward.gate_proj.weight") return g_pre + "ffn_gate.weight";
             if (tail == "feed_forward.up_proj.weight")   return g_pre + "ffn_up.weight";

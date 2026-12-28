@@ -263,7 +263,7 @@ ChatRenderResult render_preset(const std::string& arch,
         return res;
     }
 
-    if (arch == "deepseek2") {
+    if (arch == "deepseek2" || arch == "deepseek_v41") {
         ss << "<\xEF\xBD\x9C" "begin\xE2\x96\x81" "of\xE2\x96\x81" "sentence\xEF\xBD\x9C>";
         for (const auto& m : messages) {
             if (m.role == "system") {
@@ -309,7 +309,7 @@ ChatRenderResult render_preset(const std::string& arch,
         return res;
     }
 
-    if (arch == "glm4moe" || arch == "glm4") {
+    if (arch == "glm4moe" || arch == "glm4" || arch == "glm5_next" || arch == "glm_loop") {
         ss << "[gMASK]<sop>";
         for (const auto& m : messages) {
             ss << "<|" << m.role << "|>\n" << m.content;
@@ -322,7 +322,23 @@ ChatRenderResult render_preset(const std::string& arch,
         return res;
     }
 
-    if (arch == "minimax_m2") {
+    if (arch == "kimi_k3") {
+        // Moonshot AI Kimi-K3 / Kimi-K2.5 chat format (<|im_system|>/<|im_user|>/<|im_assistant|> + <|im_middle|>/<|im_end|>)
+        for (const auto& m : messages) {
+            const std::string rtag = (m.role == "system" || m.role == "developer") ? "system"
+                                   : (m.role == "assistant") ? "assistant"
+                                   : (m.role == "tool") ? "tool" : "user";
+            ss << "<|im_" << rtag << "|>" << rtag << "<|im_middle|>" << m.content << "<|im_end|>";
+        }
+        if (add_generation_prompt) {
+            ss << "<|im_assistant|>assistant<|im_middle|>";
+        }
+        res.prompt = ss.str();
+        res.stop_sequences = {"<|im_end|>", "<|eot|>"};
+        return res;
+    }
+
+    if (arch == "minimax_m2" || arch == "minimax_m3" || arch == "minimax_m4") {
         for (const auto& m : messages) {
             ss << "<|im_start|>" << m.role << "\n" << m.content << "<|im_end|>\n";
         }

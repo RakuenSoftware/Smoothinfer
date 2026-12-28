@@ -19,15 +19,15 @@ Status PagedKVCache::init(const ModelConfig& cfg, const PlacementPlan& plan, uin
     current_len_ = 0;
     block_table_.clear();
     layers_.clear();
-    const uint32_t n_kv_slots = (cfg.is_inkling2() && cfg.has_loop()) ? cfg.num_layer_apps() : cfg.num_layers;
+    const uint32_t n_kv_slots = cfg.has_loop() ? cfg.num_layer_apps() : cfg.num_layers;
     kv_source_.resize(n_kv_slots);
     for (uint32_t l = 0; l < n_kv_slots; ++l) {
-        kv_source_[l] = (cfg.is_inkling2() && cfg.has_loop()) ? l : cfg.layer_kv_src(l);
+        kv_source_[l] = cfg.has_loop() ? l : cfg.layer_kv_src(l);
     }
 
     layers_.resize(n_kv_slots);
     for (uint32_t l = 0; l < n_kv_slots; ++l) {
-        const uint32_t phys = (cfg.is_inkling2() && cfg.has_loop()) ? cfg.app_to_phys_layer(l) : l;
+        const uint32_t phys = cfg.has_loop() ? cfg.app_to_phys_layer(l) : l;
         // Hybrid GDN / SSM layers, shared-KV layers (Gemma 4 E2B/E4B), and Hy4.1-flash (which manages its own
         // 56x-smaller compressed MLA latent cache + IndexPool cache) do not own standard uncompressed KV pools.
         if (cfg.is_hy4_flash() || cfg.is_gdn_layer(phys) || cfg.layer_num_kv_heads(phys) == 0u || kv_source_[l] != l) continue;

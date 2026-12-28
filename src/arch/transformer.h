@@ -267,6 +267,21 @@ private:
         bool valid() const noexcept { return read.buf && write.buf && mix.buf; }
     };
 
+    // DeepSeek-V4.1 / GLM-5.3 Single-Pass Manifold-Constrained Hyper-Connections (Sinkhorn-Knopp mHC)
+    struct MhcWeights {
+        bool active = false;
+        std::vector<float> rms_w;    // optional [n*H]
+        std::vector<float> phi_pre;  // [n, n*H]
+        std::vector<float> phi_post; // [n, n*H]
+        std::vector<float> phi_res;  // [n*n, n*H]
+        float alpha_pre = 0.01f;
+        float alpha_post = 0.01f;
+        float alpha_res = 0.01f;
+        std::vector<float> b_pre;    // [n]
+        std::vector<float> b_post;   // [n]
+        std::vector<float> b_res;    // [n*n]
+    };
+
     struct HostStackedExps {
         const uint8_t* data = nullptr;  // Pointer into ram_full_bufs_ (Regime 2) or host_mmaps_ (Regime 3)
         DType dtype = DType::MXFP4;
@@ -316,6 +331,14 @@ private:
         // Optional NemoChonk static multi-stream Hyper-Connections
         StaticHcWeights shc_attn;
         StaticHcWeights shc_ffn;
+
+        // Optional DeepSeek-V4.1 / GLM-5.3 Single-Pass Sinkhorn-Knopp mHC
+        MhcWeights mhc_attn;
+        MhcWeights mhc_ffn;
+
+        // Optional Kimi-K3 Block Attention Residuals pseudo-queries & norms
+        std::vector<float> attn_res_q, attn_res_norm;
+        std::vector<float> ffn_res_q, ffn_res_norm;
         WeightBuf shc_moe_read;       // [hc_count] F32 shortcut read before attn
         WeightBuf ffn_pre_exp_norm;   // [H] F32 shortcut RMSNorm
 
@@ -352,12 +375,25 @@ private:
             std::vector<float> k_cache;  // [max_seq_len * index_head_dim]
         } dsa_idx;
 
-        // Optional Hybrid Gated DeltaNet (GDN / Qwen3.5 / Qwen3-Next / Qwen4-Exp) linear-attention layer
+        // Optional MiniMax-M3 / MiniMax-M4 (MSA / MSA2) GQA block-sparse indexer
+        struct MsaIndexer {
+            bool active = false;
+            WeightBuf q_proj;            // [inh * ihd, H]
+            WeightBuf k_proj;            // [inh * ihd, H]
+            std::vector<float> k_cache;  // [max_seq_len * inh * ihd]
+        } msa_idx;
+
+        // Optional Hybrid Gated DeltaNet / Kimi Delta Attention (GDN / GDP / KDA) linear-attention layer
         bool is_gdn = false;
+        bool gdn_is_kda = false;
         bool gdn_a_is_neg_exp = false;
         WeightBuf gdn_in_qkvz;  // Merged [conv_dim + v_dim, H] (GGUF attn_qkv_gate)
         WeightBuf gdn_in_ba;    // Merged [2 * n_v_heads, H] (GGUF ssm_beta_alpha)
         WeightBuf gdn_in_qkv, gdn_in_a, gdn_in_b, gdn_in_z, gdn_out;
+        WeightBuf gdn_f_a, gdn_f_b;      // KDA low-rank channel-wise forget gate [rank, H] & [nv*hk, rank]
+        WeightBuf gdn_g_a, gdn_g_b;      // KDA low-rank output gate [rank, H] & [nv*hv, rank]
+        uint32_t gdn_f_rank = 0;
+        uint32_t gdn_g_rank = 0;
         std::vector<float> gdn_conv_w, gdn_conv_b, gdn_a_log, gdn_dt_bias, gdn_norm_w;
         // On-device GPU GDN weights & recurrent state (zero host syncs when backend implements op_gdn_step!)
         BufferPtr gdn_conv_w_dev, gdn_a_log_dev, gdn_dt_bias_dev, gdn_norm_w_dev;
@@ -1118,6 +1154,11 @@ private:
 
     WeightBuf token_embd_;
     WeightBuf output_norm_;
+    std::vector<float> output_attn_res_q_;
+    std::vector<float> output_attn_res_norm_;
+    std::vector<std::vector<float>> dsa_app_k_caches_;
+    Status run_gated_act(Device& dev, Stream& s, const Buffer& gate, const Buffer& up,
+                         Buffer& out, std::size_t count) const;
     WeightBuf hc_head_read_;        // NemoChonk static HC head read [hc_count]
     HcWeights output_hc_;           // Qwen4-Exp final HC collapse (replaces output_norm_)
     WeightBuf lm_head_;

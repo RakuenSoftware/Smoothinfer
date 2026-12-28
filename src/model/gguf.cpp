@@ -727,11 +727,42 @@ void populate_config_from_meta_map(const std::unordered_map<std::string, MetaVal
         }
     } else if (p == "olmo2" || p == "olmo3") {
         cfg.post_norm_only = true;
-    } else if (p == "glm4moe" || p == "glm4_moe" || p == "glm4_moe_lite" || p == "glm_moe_dsa") {
+    } else if (p == "glm4moe" || p == "glm4_moe" || p == "glm4_moe_lite" || p == "glm_moe_dsa" || p == "glm5") {
         cfg.arch = "glm4moe";
+        if (meta.find(p + ".expert_gating_func") == meta.end()) cfg.expert_gating_sigmoid = true;
+    } else if (p == "glm5_next" || p == "glm_loop") {
+        cfg.arch = p;
+        if (p == "glm5_next") cfg.gdn_channel_wise_decay = true;
+        if (meta.find(p + ".expert_gating_func") == meta.end()) cfg.expert_gating_sigmoid = true;
+        cfg.loop_core_start = get_u32(p + ".loop_core_start", cfg.loop_core_start);
+        cfg.loop_core_end   = get_u32(p + ".loop_core_end",   cfg.loop_core_end);
+        cfg.loop_num_passes = get_u32(p + ".loop_num_passes", cfg.loop_num_passes);
+    } else if (p == "deepseek_v41" || p == "deepseek_v4") {
+        cfg.arch = "deepseek_v41";
+        cfg.rope_neox = false;
+        if (meta.find(p + ".expert_gating_func") == meta.end()) {
+            cfg.expert_gating_func = ModelConfig::MoEGatingFunc::SqrtSoftplus;
+        }
+        cfg.indexer_local_window = get_u32(p + ".attention.window_size", 0);
+    } else if (p == "kimi_k3" || p == "kimi-k3" || p == "kimi_linear") {
+        cfg.arch = "kimi_k3";
+        cfg.gdn_channel_wise_decay = true;
+        cfg.mla_use_output_gate = true;
+        cfg.ffn_act = ModelConfig::FfnActKind::SiTU;
+        cfg.situ_beta1 = get_f32(p + ".activation_situ_beta", 4.0f);
+        cfg.situ_beta2 = get_f32(p + ".activation_situ_linear_beta", 25.0f);
+        cfg.attn_res_block_size = get_u32(p + ".attn_res_block_size", 0);
         if (meta.find(p + ".expert_gating_func") == meta.end()) cfg.expert_gating_sigmoid = true;
     } else if (p == "minimax_m2" || p == "minimax-m2") {
         cfg.arch = "minimax_m2";
+        if (meta.find(p + ".expert_gating_func") == meta.end()) cfg.expert_gating_sigmoid = true;
+    } else if (p == "minimax_m3" || p == "minimax-m3" || p == "minimax_m4" || p == "minimax-m4") {
+        cfg.arch = (p.find("m4") != std::string::npos) ? "minimax_m4" : "minimax_m3";
+        cfg.ffn_act = ModelConfig::FfnActKind::SwiGLUOAI;
+        cfg.rms_norm_add_one = true;
+        cfg.final_norm_add_one = true;
+        cfg.msa_block_size = get_u32(p + ".attention.index_block_size", cfg.arch == "minimax_m4" ? 16u : 128u);
+        cfg.msa_topk_blocks = get_u32(p + ".attention.index_topk_blocks", cfg.arch == "minimax_m4" ? 128u : 16u);
         if (meta.find(p + ".expert_gating_func") == meta.end()) cfg.expert_gating_sigmoid = true;
     }
 

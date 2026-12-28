@@ -20,6 +20,12 @@ struct GdnLayerState {
     std::vector<float> conv_state;
     // Recurrent delta-rule state matrix [n_v_heads, head_v_dim, head_k_dim]
     std::vector<float> ssm_state;
+    // Persistent zero-alloc decode scratch buffers (reused across tokens)
+    std::vector<float> scratch_conv;
+    std::vector<float> scratch_q;
+    std::vector<float> scratch_k;
+    std::vector<float> scratch_v_pred;
+    std::vector<float> scratch_decay;
 
     void init(uint32_t conv_d, uint32_t k_width, uint32_t nk, uint32_t nv,
               uint32_t hk, uint32_t hv) {
@@ -69,6 +75,11 @@ struct GdnStepInputs {
     uint32_t householder_count = 1;
     float decay_min = 0.0f;
     bool gate_before_norm = false;
+    // Kimi Delta Attention (KDA: Kimi-K3, GLM-5.3-Flash) channel-wise decay gate:
+    //   alpha has shape [seq_len, n_v_heads, head_k_dim] (instead of [seq_len, n_v_heads]),
+    //   dt_bias has shape [n_v_heads * head_k_dim] (if dt_bias_per_channel) or [n_v_heads].
+    bool channel_wise_decay = false;
+    bool dt_bias_per_channel = false;
 };
 
 // Exact token-by-token sequential GDN recurrence (decode path & reference oracle).

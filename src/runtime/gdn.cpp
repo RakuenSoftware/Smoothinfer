@@ -85,10 +85,16 @@ void gdn_step_sequential_f32(GdnLayerState& st, const GdnStepInputs& in, float* 
     const uint32_t kv_repeat = (st.n_k_heads > 0) ? std::max<uint32_t>(1u, st.n_v_heads / st.n_k_heads) : 1u;
     const float q_scale = 1.0f / std::sqrt(static_cast<float>(st.head_k_dim));
 
-    std::vector<float> conv_out(st.conv_dim);
-    std::vector<float> q_buf(q_dim);
-    std::vector<float> k_buf(k_dim);
-    std::vector<float> v_pred(st.head_v_dim);
+    if (st.scratch_conv.size() < st.conv_dim) st.scratch_conv.resize(st.conv_dim);
+    if (st.scratch_q.size() < q_dim) st.scratch_q.resize(q_dim);
+    if (st.scratch_k.size() < k_dim) st.scratch_k.resize(k_dim);
+    if (st.scratch_v_pred.size() < st.head_v_dim) st.scratch_v_pred.resize(st.head_v_dim);
+    if (in.channel_wise_decay && st.scratch_decay.size() < st.head_k_dim) st.scratch_decay.resize(st.head_k_dim);
+    float* conv_out = st.scratch_conv.data();
+    float* q_buf = st.scratch_q.data();
+    float* k_buf = st.scratch_k.data();
+    float* v_pred = st.scratch_v_pred.data();
+    float* decay_vec = st.scratch_decay.data();
 
     for (uint32_t t = 0; t < in.seq_len; ++t) {
         const float* x_t = in.qkv + static_cast<std::size_t>(t) * st.conv_dim;
@@ -114,33 +120,44 @@ void gdn_step_sequential_f32(GdnLayerState& st, const GdnStepInputs& in, float* 
         }
 
         // 2. Split Q, K[R], V[R] and L2-normalize Q and each K[step] per head.
-        std::memcpy(q_buf.data(), conv_out.data(), q_dim * sizeof(float));
-        std::memcpy(k_buf.data(), conv_out.data() + q_dim, k_dim * sizeof(float));
-        const float* v_t = conv_out.data() + q_dim + k_dim;
+        std::memcpy(q_buf, conv_out, q_dim * sizeof(float));
+        std::memcpy(k_buf, conv_out + q_dim, k_dim * sizeof(float));
+        const float* v_t = conv_out + q_dim + k_dim;
 
         for (uint32_t kh = 0; kh < st.n_k_heads; ++kh) {
-            float* qh = q_buf.data() + static_cast<std::size_t>(kh) * st.head_k_dim;
+            float* qh = q_buf + static_cast<std::size_t>(kh) * st.head_k_dim;
             l2_norm_inplace(qh, st.head_k_dim, 1e-6f);
             for (uint32_t d = 0; d < st.head_k_dim; ++d) qh[d] *= q_scale;
             for (uint32_t step = 0; step < R; ++step) {
-                float* kh_p = k_buf.data() + (static_cast<std::size_t>(step) * st.n_k_heads + kh) * st.head_k_dim;
+                float* kh_p = k_buf + (static_cast<std::size_t>(step) * st.n_k_heads + kh) * st.head_k_dim;
                 l2_norm_inplace(kh_p, st.head_k_dim, 1e-6f);
             }
         }
 
-        // 3. Per-v-head gated delta-rule / Householder DeltaProduct recurrent update.
+        // 3. Per-v-head gated delta-rule / KDA channel-wise decay / Householder DeltaProduct recurrent update.
         float* o_t = out + static_cast<std::size_t>(t) * v_dim;
         for (uint32_t vh = 0; vh < st.n_v_heads; ++vh) {
             const uint32_t kh = (in.tiled_v_heads && st.n_k_heads > 0) ? (vh % st.n_k_heads) : (vh / kv_repeat);
-            const float* qh = q_buf.data() + static_cast<std::size_t>(kh) * st.head_k_dim;
+            const float* qh = q_buf + static_cast<std::size_t>(kh) * st.head_k_dim;
 
+            const float neg_a_exp = in.a_log
+                ? (in.a_is_neg_exp ? in.a_log[vh] : -std::exp(in.a_log[vh]))
+                : -1.0f;
             float decay0 = 1.0f;
-            if (in.alpha) {
+            const bool kda_ch = (in.channel_wise_decay && in.alpha != nullptr);
+            if (kda_ch) {
+                const float* a_row = in.alpha + (static_cast<std::size_t>(t) * st.n_v_heads + vh) * st.head_k_dim;
+                for (uint32_t ik = 0; ik < st.head_k_dim; ++ik) {
+                    const float bias_v = in.dt_bias
+                        ? (in.dt_bias_per_channel ? in.dt_bias[static_cast<std::size_t>(vh) * st.head_k_dim + ik] : in.dt_bias[vh])
+                        : 0.0f;
+                    float g = neg_a_exp * softplus_f32(a_row[ik] + bias_v);
+                    if (in.decay_min < 0.0f) g = std::clamp(g, in.decay_min, 0.0f);
+                    decay_vec[ik] = std::exp(g);
+                }
+            } else if (in.alpha) {
                 const float a_val = in.alpha[static_cast<std::size_t>(t) * st.n_v_heads + vh];
                 const float bias_v = in.dt_bias ? in.dt_bias[vh] : 0.0f;
-                const float neg_a_exp = in.a_log
-                    ? (in.a_is_neg_exp ? in.a_log[vh] : -std::exp(in.a_log[vh]))
-                    : -1.0f;
                 float g = neg_a_exp * softplus_f32(a_val + bias_v);
                 if (in.decay_min < 0.0f) g = std::clamp(g, in.decay_min, 0.0f);
                 decay0 = std::exp(g);
@@ -152,7 +169,8 @@ void gdn_step_sequential_f32(GdnLayerState& st, const GdnStepInputs& in, float* 
 
             for (uint32_t step = 0; step < R; ++step) {
                 const float decay = (step == 0u) ? decay0 : 1.0f;
-                const float* kh_p = k_buf.data() + (static_cast<std::size_t>(step) * st.n_k_heads + kh) * st.head_k_dim;
+                const bool use_ch_decay = (kda_ch && step == 0u);
+                const float* kh_p = k_buf + (static_cast<std::size_t>(step) * st.n_k_heads + kh) * st.head_k_dim;
                 const float* vh_p = v_t + (static_cast<std::size_t>(step) * st.n_v_heads + vh) * st.head_v_dim;
                 const float beta = in.beta_in
                     ? sigmoid_f32(in.beta_in[(static_cast<std::size_t>(t) * R + step) * st.n_v_heads + vh])
@@ -161,10 +179,18 @@ void gdn_step_sequential_f32(GdnLayerState& st, const GdnStepInputs& in, float* 
                 for (uint32_t iv = 0; iv < st.head_v_dim; ++iv) {
                     float* s_row = S + static_cast<std::size_t>(iv) * st.head_k_dim;
                     float pred = 0.0f;
-                    for (uint32_t ik = 0; ik < st.head_k_dim; ++ik) {
-                        const float decayed = s_row[ik] * decay;
-                        s_row[ik] = decayed;
-                        pred += decayed * kh_p[ik];
+                    if (use_ch_decay) {
+                        for (uint32_t ik = 0; ik < st.head_k_dim; ++ik) {
+                            const float decayed = s_row[ik] * decay_vec[ik];
+                            s_row[ik] = decayed;
+                            pred += decayed * kh_p[ik];
+                        }
+                    } else {
+                        for (uint32_t ik = 0; ik < st.head_k_dim; ++ik) {
+                            const float decayed = s_row[ik] * decay;
+                            s_row[ik] = decayed;
+                            pred += decayed * kh_p[ik];
+                        }
                     }
                     v_pred[iv] = pred;
                 }
@@ -193,7 +219,7 @@ void gdn_step_sequential_f32(GdnLayerState& st, const GdnStepInputs& in, float* 
 void gdn_prefill_chunked_f32(GdnLayerState& st, const GdnStepInputs& in, float* out,
                              uint32_t chunk_size) noexcept {
     if (in.seq_len == 0 || st.n_v_heads == 0 || st.head_k_dim == 0 || st.head_v_dim == 0) return;
-    if (in.householder_count > 1u || in.gate_before_norm || in.decay_min < 0.0f) {
+    if (in.householder_count > 1u || in.gate_before_norm || in.decay_min < 0.0f || in.channel_wise_decay) {
         gdn_step_sequential_f32(st, in, out);
         return;
     }

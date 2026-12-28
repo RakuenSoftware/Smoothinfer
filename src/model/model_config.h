@@ -58,8 +58,16 @@ struct ModelConfig {
     bool has_qk_norm = false;
     bool has_qkv_bias = false;
 
+    enum class FfnActKind : uint8_t { SwiGLU = 0, GeGLU = 1, SiTU = 2, SwiGLUOAI = 3 };
+    enum class MoEGatingFunc : uint8_t { Softmax = 0, Sigmoid = 1, SqrtSoftplus = 2 };
+
     // Gemma / Mistral / Muse Glimmer architecture extensions
     bool use_gelu = false;                 // GeGLU activation (Gemma 2/3/4)
+    FfnActKind ffn_act = FfnActKind::SwiGLU;
+    float situ_beta1 = 4.0f;               // Kimi-K3 SiTU-GLU gate softcap (beta_1=4)
+    float situ_beta2 = 25.0f;              // Kimi-K3 SiTU-GLU up softcap (beta_2=25)
+    float swiglu_alpha = 1.702f;           // MiniMax-M3/M4 SwiGLU-OAI alpha
+    float swiglu_oai_limit = 7.0f;         // MiniMax-M3/M4 SwiGLU-OAI clamp limit
     bool rms_norm_add_one = false;         // (1 + w) RMSNorm scaling (HF Gemma / Muse Glimmer layer norms)
     bool final_norm_add_one = false;       // (1 + w) on final output norm (Gemma=true, Muse Glimmer=false)
     bool qk_norm_add_one = false;          // (1 + w) on Q/K norms (Gemma=true, Muse Glimmer=false)
@@ -140,6 +148,7 @@ struct ModelConfig {
     uint32_t moe_latent_size = 0;        // NemoChonk latent MoE bottleneck (e.g. 768)
     float expert_weights_scale = 1.0f;   // NemoChonk routed weight multiplier (e.g. 3.16)
     bool expert_gating_sigmoid = false;  // true when expert_gating_func == 2 (sigmoid)
+    MoEGatingFunc expert_gating_func = MoEGatingFunc::Softmax; // Softmax / Sigmoid / SqrtSoftplus (DeepSeek-V4.1)
     bool router_bias_on_logits = false;  // true -> bias on logits; false -> bias on sigmoid score
     float relu_clamp = 0.0f;             // >0 -> soft-tanh clamped ReLU^2: relu(cap*tanh(x/cap))^2
     float layer_norm_eps = 1e-6f;        // Standard LayerNorm eps (indexer norms)
@@ -166,11 +175,15 @@ struct ModelConfig {
     bool gdn_gate_before_norm = false;   // NemoChonk GDP: silu(z) -> RMSNorm -> * ssm_norm[v*h]
     bool gdn_sigmoid_gate = false;       // Qwen4-Exp uses sigmoid(z); Qwen3.5/NemoChonk use silu(z)
     bool gdn_tiled_v_heads = false;      // GGUF _LinearAttentionVReorderBase stores V heads tiled: kh = vh % nk
+    bool gdn_channel_wise_decay = false; // Kimi Delta Attention (KDA: Kimi-K3, GLM-5.3-Flash) channel-wise decay gate
+    bool mla_use_output_gate = false;    // Kimi-K3 Gated MLA (sigmoid o_gate on MLA output before wo)
+    uint32_t attn_res_block_size = 0;    // Kimi-K3 Block Attention Residuals block size (e.g. 12)
 
     // Hyper-Connections (HC) — wide multi-stream residual (hc_count * hidden_size)
     uint32_t hc_count = 0;               // 0 or 1 = standard residual; >1 (e.g. 3 or 4) = HC streams
     uint32_t hc_low_rank = 0;            // Qwen4 dynamic low-rank gate waist (e.g. 256)
     bool hc_static = false;              // NemoChonk static stream read/write/mix matrices
+    bool hc_mhc = false;                 // DeepSeek-V4.1 / GLM-5.3 Single-Pass Sinkhorn-Knopp mHC
     float hc_eps = 1e-6f;                // Hy4.1-flash iHC epsilon added to sigmoid pre/post weights
     float hc_magnitude = 2.0f;           // Hy4.1-flash iHC post-branch sigmoid scale
     float swiglu_limit = 0.0f;           // Hy4.1-flash routed-expert SwiGLU clamp (>0 enables)
@@ -179,13 +192,26 @@ struct ModelConfig {
     // Per-layer query head counts (Hy4.1-flash: 32 sparse / 64 SWA)
     std::vector<uint32_t> layer_num_heads;
 
-    // Qwen4-Exp / Hy4.1-flash Sparse Attention Indexer metadata
+    // Qwen4-Exp / Hy4.1-flash / DeepSeek-V3.2/V4.1 / GLM-5.3/5.4 Sparse Attention Indexer & CSA2/IndexShare metadata
     uint32_t indexer_head_count = 0;
     uint32_t indexer_head_dim = 0;
     uint32_t indexer_top_k = 0;
     uint32_t indexer_compress_ratio = 0;
     bool indexer_kpool_select_tail = true;
     std::vector<uint8_t> layer_is_indexer_full;
+    std::vector<uint32_t> layer_index_source;     // Cross-layer IndexShare (DeepSeek-V4.1 / GLM-5.3/5.4)
+    uint32_t indexer_local_window = 0;            // DeepSeek-V4.1 CSA2 local sliding window unioned with top-K (e.g. 128)
+    uint32_t indexer_candidate_block_size = 0;    // DeepSeek-V4.1 hierarchical sparse indexer block size (e.g. 8)
+    uint32_t indexer_candidate_topk_blocks = 0;   // DeepSeek-V4.1 hierarchical candidate block pre-filter (e.g. 2048)
+    bool index_share_across_loops = false;        // GLM-5.4 Loop Transformer: reuse pass-0 sparse indices across loop passes
+
+    // MiniMax-M3 / M3-VL / M4 Block-Sparse Attention (MSA / MSA2) metadata
+    uint32_t msa_block_size = 0;                  // 128 for M3, 16 for M4 MSA2
+    uint32_t msa_topk_blocks = 0;                 // 16 for M3, 128 for M4 MSA2
+    uint32_t msa_local_blocks = 1;                // Always-included trailing local blocks
+    uint32_t msa_init_blocks = 1;                 // Always-included initial sink blocks
+    uint32_t msa_lookahead = 0;                   // 2 for M4 MSA2 lookahead
+    std::vector<uint8_t> layer_is_msa;            // Per-layer MSA/MSA2 mask (empty -> all layers if msa_block_size > 0)
 
     // Qwen4-Exp PLE / Hy4.1-flash Engram n-gram hash table metadata
     std::vector<uint32_t> ple_layers;
@@ -228,7 +254,23 @@ struct ModelConfig {
 
     bool is_moe() const noexcept { return num_experts > 0 && num_experts_per_tok > 0; }
     bool is_mla() const noexcept { return kv_lora_rank > 0; }
-    bool is_hc() const noexcept { return hc_count > 1 && !is_hy4_flash(); }
+    bool is_hc() const noexcept { return hc_count > 1 && !is_hy4_flash() && !hc_mhc; }
+    bool is_mhc() const noexcept { return hc_count > 1 && hc_mhc; }
+    FfnActKind effective_ffn_act() const noexcept {
+        if (ffn_act != FfnActKind::SwiGLU) return ffn_act;
+        return use_gelu ? FfnActKind::GeGLU : FfnActKind::SwiGLU;
+    }
+    MoEGatingFunc effective_moe_gating() const noexcept {
+        if (expert_gating_func != MoEGatingFunc::Softmax) return expert_gating_func;
+        return expert_gating_sigmoid ? MoEGatingFunc::Sigmoid : MoEGatingFunc::Softmax;
+    }
+    uint32_t layer_index_src(uint32_t l) const noexcept {
+        return (l < layer_index_source.size()) ? layer_index_source[l] : l;
+    }
+    bool layer_has_msa(uint32_t l) const noexcept {
+        if (msa_block_size == 0u || msa_topk_blocks == 0u) return false;
+        return layer_is_msa.empty() ? true : (l < layer_is_msa.size() && layer_is_msa[l] != 0u);
+    }
     bool is_inkling2() const noexcept { return arch == "inkling2"; }
     bool is_hy4_flash() const noexcept { return arch == "hy_v4_flash"; }
     uint32_t layer_n_heads(uint32_t l) const noexcept {

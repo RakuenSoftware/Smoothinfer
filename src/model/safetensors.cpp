@@ -50,7 +50,7 @@ bool is_known_raw_safetensors_dtype(const std::string& s) noexcept {
            s == "U64" || s == "F64" || s == "BOOL" ||
            s == "F8_E5M2" || s == "FP8_E5M2" || s == "F8_E5M2FN" || s == "FP8_E5M2FN" ||
            s == "F8_E4M3FNUZ" || s == "FP8_E4M3FNUZ" || s == "F8_E5M2FNUZ" || s == "FP8_E5M2FNUZ" ||
-           s == "F8_E8M0" || s == "FP8_E8M0";
+           s == "F8_E8M0" || s == "FP8_E8M0" || s == "UE8M0";
 }
 
 Status parse_safetensors_file_raw(const MmapFile& mm,
@@ -1190,15 +1190,18 @@ Status materialize_hf_raw_tensors(const std::unordered_map<std::string, RawHfTen
         const RawStTensor* s_t = s_inv ? s_inv : s_reg;
         if (!s_t && is_e4m3) continue;  // Unscaled E4M3 stays zero-copy DType::FP8_E4M3
 
-        // ModelOpt / Quark MXFP8 (group=32, 2D dense & 3D MoE): F8_E4M3 [..., K] + U8/F8_E8M0 [..., K/32] -> native DType::MXFP8!
-        if (is_e4m3 && s_reg && !s_inv &&
-            (s_reg->raw_dtype == "U8" || s_reg->raw_dtype == "F8_E8M0" || s_reg->raw_dtype == "FP8_E8M0") &&
-            (wt.shape.size() == 2 || wt.shape.size() == 3) && s_reg->shape.size() == wt.shape.size() &&
-            s_reg->shape.back() * 32 == wt.shape.back()) {
+        // ModelOpt / Quark / Z.ai GLM-5.4 MXFP8 (group=32, 2D dense & 3D MoE):
+        // F8_E4M3 [..., K] + U8/F8_E8M0/UE8M0 [..., K/32] (weight_scale OR weight_scale_inv) -> native DType::MXFP8!
+        const RawStTensor* s_mx8 = s_reg ? s_reg : s_inv;
+        if (is_e4m3 && s_mx8 &&
+            (s_mx8->raw_dtype == "U8" || s_mx8->raw_dtype == "F8_E8M0" ||
+             s_mx8->raw_dtype == "FP8_E8M0" || s_mx8->raw_dtype == "UE8M0") &&
+            (wt.shape.size() == 2 || wt.shape.size() == 3) && s_mx8->shape.size() == wt.shape.size() &&
+            s_mx8->shape.back() * 32 == wt.shape.back()) {
             bool dims_eq = true;
             std::size_t rows = 1u;
             for (std::size_t i = 0; i + 1 < wt.shape.size(); ++i) {
-                if (wt.shape[i] != s_reg->shape[i]) { dims_eq = false; break; }
+                if (wt.shape[i] != s_mx8->shape[i]) { dims_eq = false; break; }
                 rows *= static_cast<std::size_t>(wt.shape[i]);
             }
             if (dims_eq && rows > 0u) {
@@ -1207,15 +1210,23 @@ Status materialize_hf_raw_tensors(const std::unordered_map<std::string, RawHfTen
                 const std::size_t rb = static_cast<std::size_t>(K) + sc_cols;
                 std::vector<uint8_t> mx8_buf(rows * rb);
                 const auto* w_src = static_cast<const uint8_t*>(wt.data);
-                const auto* s_src = static_cast<const uint8_t*>(s_reg->data);
-                for (std::size_t r = 0; r < rows; ++r) {
-                    uint8_t* drow = mx8_buf.data() + r * rb;
-                    std::memcpy(drow, w_src + r * K, K);
-                    std::memcpy(drow + K, s_src + r * sc_cols, sc_cols);
+                const auto* s_src = static_cast<const uint8_t*>(s_mx8->data);
+                auto pack_rows = [&](std::size_t r0, std::size_t r1) {
+                    for (std::size_t r = r0; r < r1; ++r) {
+                        uint8_t* drow = mx8_buf.data() + r * rb;
+                        std::memcpy(drow, w_src + r * K, K);
+                        std::memcpy(drow + K, s_src + r * sc_cols, sc_cols);
+                    }
+                };
+                if (rows * rb >= 262144u && rows >= 64u) {
+                    static ThreadPool mx8_pool;
+                    mx8_pool.parallel_for(rows, pack_rows);
+                } else {
+                    pack_rows(0u, rows);
                 }
                 push_owned(name, DType::MXFP8, wt.shape, std::move(mx8_buf));
                 consumed.insert(name);
-                consumed.insert(name + "_scale");
+                consumed.insert(s_reg ? (name + "_scale") : (name + "_scale_inv"));
                 ++n_fp8;
                 continue;
             }
@@ -2068,9 +2079,15 @@ void parse_hf_config_json(const JsonValue& root, ModelConfig& cfg) {
         else if (m == "gemma") cfg.arch = "gemma";
         else if (m == "mistral" || m == "mixtral" || m == "mistral3" || m == "ministral" || m == "ministral3") cfg.arch = "mistral";
         else if (m == "llama4" || m == "llama4_text") cfg.arch = "llama4";
-        else if (m == "glm4_moe" || m == "glm4_moe_lite" || m == "glm_moe_dsa") cfg.arch = "glm4moe";
-        else if (m == "deepseek_v2" || m == "deepseek_v3" || m == "deepseek_v32" || m == "deepseek_r1" || m == "kimi_k2") cfg.arch = "deepseek2";
+        else if (m == "glm4_moe" || m == "glm4_moe_lite" || m == "glm_moe_dsa" || m == "glm5") cfg.arch = "glm4moe";
+        else if (m == "glm5_next" || m == "glm_5_3" || m == "glm_5_3_flash" || m == "glm5_3") cfg.arch = "glm5_next";
+        else if (m == "glm_loop" || m == "glm_5_4" || m == "glm5_4") cfg.arch = "glm_loop";
+        else if (m == "deepseek_v4" || m == "deepseek_v41" || m == "deepseek_v4_1") cfg.arch = "deepseek_v41";
+        else if (m == "deepseek_v2" || m == "deepseek_v3" || m == "deepseek_v32" || m == "deepseek_r1" || m == "kimi_k2" || m == "kimi_k2_5") cfg.arch = "deepseek2";
+        else if (m == "kimi_k3" || m == "kimi-k3" || m == "kimi_linear") cfg.arch = "kimi_k3";
         else if (m == "minimax_m2" || m == "minimax_text_01" || m == "minimax") cfg.arch = "minimax_m2";
+        else if (m == "minimax_m3" || m == "minimax_m3_vl" || m == "minimax_m3_sparse") cfg.arch = "minimax_m3";
+        else if (m == "minimax_m4" || m == "minimax_m4_vl" || m == "msa2") cfg.arch = "minimax_m4";
         else if (m == "olmo2") cfg.arch = "olmo2";
         else if (m == "olmo3") cfg.arch = "olmo3";
         else if (m == "ernie4_5" || m == "ernie4_5_moe") cfg.arch = "ernie4_5";
@@ -2111,9 +2128,13 @@ void parse_hf_config_json(const JsonValue& root, ModelConfig& cfg) {
     };
 
     read_u32("vocab_size", cfg.vocab_size);
+    read_u32("dim", cfg.hidden_size);
     read_u32("hidden_size", cfg.hidden_size);
     read_u32("intermediate_size", cfg.intermediate_size);
+    read_u32("dense_intermediate_size", cfg.intermediate_size);
+    read_u32("n_layers", cfg.num_layers);
     read_u32("num_hidden_layers", cfg.num_layers);
+    read_u32("n_heads", cfg.num_heads);
     read_u32("num_attention_heads", cfg.num_heads);
     read_u32("num_key_value_heads", cfg.num_kv_heads);
     read_u32("head_dim", cfg.head_dim);
@@ -2183,20 +2204,35 @@ void parse_hf_config_json(const JsonValue& root, ModelConfig& cfg) {
     read_u32("num_local_experts", cfg.num_experts);
     read_u32("n_routed_experts", cfg.num_experts);
     read_u32("num_experts_per_tok", cfg.num_experts_per_tok);
+    read_u32("n_activated_experts", cfg.num_experts_per_tok);
     read_u32("top_k_experts", cfg.num_experts_per_tok);
     read_u32("n_group", cfg.moe_n_group);
     read_u32("topk_group", cfg.moe_topk_group);
     read_u32("moe_intermediate_size", cfg.moe_intermediate_size);
+    read_u32("moe_inter_dim", cfg.moe_intermediate_size);
     read_u32("shared_expert_intermediate_size", cfg.shared_expert_intermediate_size);
+    read_u32("shared_intermediate_size", cfg.shared_expert_intermediate_size);
     read_u32("moe_shared_expert_intermediate_size", cfg.shared_expert_intermediate_size);
+    read_u32("moe_latent_size", cfg.moe_latent_size);
+    if (cfg.moe_latent_size == 0u) read_u32("moe_latent_dim", cfg.moe_latent_size);
+    if (cfg.moe_latent_size == 0u) read_u32("latent_dim", cfg.moe_latent_size);
     uint32_t n_shared_experts = 0u;
     read_u32("n_shared_experts", n_shared_experts);
     if (n_shared_experts > 0u && cfg.shared_expert_intermediate_size == 0u) {
         const uint32_t eff_moe_ff = (cfg.moe_intermediate_size > 0u) ? cfg.moe_intermediate_size : cfg.intermediate_size;
         if (eff_moe_ff > 0u) cfg.shared_expert_intermediate_size = n_shared_experts * eff_moe_ff;
     }
-    if (const auto* sf = find_cfg("scoring_func"); sf && sf->is_string() && sf->as_string() == "sigmoid") {
-        cfg.expert_gating_sigmoid = true;
+    const JsonValue* sf = find_cfg("scoring_func");
+    if (!sf) sf = find_cfg("score_func");
+    if (sf && sf->is_string()) {
+        const auto& sfs = sf->as_string();
+        if (sfs == "sigmoid") {
+            cfg.expert_gating_sigmoid = true;
+            cfg.expert_gating_func = ModelConfig::MoEGatingFunc::Sigmoid;
+        } else if (sfs == "sqrtsoftplus") {
+            cfg.expert_gating_sigmoid = false;
+            cfg.expert_gating_func = ModelConfig::MoEGatingFunc::SqrtSoftplus;
+        }
     }
     if (const auto* rsf = find_cfg("routed_scaling_factor"); rsf && rsf->is_number() && rsf->as_double() > 0.0) {
         cfg.expert_weights_scale = static_cast<float>(rsf->as_double());
@@ -2275,9 +2311,14 @@ void parse_hf_config_json(const JsonValue& root, ModelConfig& cfg) {
             const bool is_lin = (s.find("linear") != std::string::npos ||
                                  s.find("gdn") != std::string::npos ||
                                  s.find("deltanet") != std::string::npos ||
+                                 s.find("kda") != std::string::npos ||
+                                 s.find("kimi_delta") != std::string::npos ||
                                  s.find("ssm") != std::string::npos);
+            const bool is_msa = (s.find("minimax_m3_sparse") != std::string::npos ||
+                                 s == "msa" || s == "msa2");
             const bool is_full = (s == "full_attention" || s == "deepseek_sparse_attention" ||
-                                  s == "sparse_attention" || s == "indexed_attention");
+                                  s == "sparse_attention" || s == "indexed_attention" ||
+                                  s == "mla" || s == "dsa" || is_msa);
             if (is_lin) any_lin = true;
             if (s == "sliding_attention") any_win = true;
             lin_vec.push_back(is_lin ? 1u : 0u);
@@ -2394,13 +2435,27 @@ void parse_hf_config_json(const JsonValue& root, ModelConfig& cfg) {
         }
     }
 
-    if (const auto* act = find_cfg("hidden_act"); act && act->is_string()) {
-        const auto& a = act->as_string();
-        if (a.find("gelu") != std::string::npos) cfg.use_gelu = true;
+    auto parse_act = [&](const std::string& a) {
+        if (a.find("gelu") != std::string::npos) {
+            cfg.use_gelu = true;
+            cfg.ffn_act = ModelConfig::FfnActKind::GeGLU;
+        } else if (a == "situ" || a == "situ_glu" || a == "situglu") {
+            cfg.ffn_act = ModelConfig::FfnActKind::SiTU;
+        } else if (a == "swigluoai" || a == "swiglu_oai") {
+            cfg.ffn_act = ModelConfig::FfnActKind::SwiGLUOAI;
+        }
+    };
+    if (const auto* act = find_cfg("hidden_act"); act && act->is_string()) parse_act(act->as_string());
+    if (const auto* act = find_cfg("hidden_activation"); act && act->is_string()) parse_act(act->as_string());
+    read_f32("activation_situ_beta", cfg.situ_beta1);
+    read_f32("activation_situ_linear_beta", cfg.situ_beta2);
+    read_f32("swiglu_alpha", cfg.swiglu_alpha);
+    if (cfg.ffn_act == ModelConfig::FfnActKind::SwiGLUOAI) {
+        read_f32("swiglu_limit", cfg.swiglu_oai_limit);
     }
-    if (const auto* act = find_cfg("hidden_activation"); act && act->is_string()) {
-        const auto& a = act->as_string();
-        if (a.find("gelu") != std::string::npos) cfg.use_gelu = true;
+    if (const auto* ugn = find_cfg("use_gemma_norm"); ugn && ugn->is_bool() && ugn->as_bool()) {
+        cfg.rms_norm_add_one = true;
+        cfg.final_norm_add_one = true;
     }
 
     if (cfg.arch == "gemma4") {
@@ -2804,11 +2859,179 @@ void parse_hf_config_json(const JsonValue& root, ModelConfig& cfg) {
         // OLMo 2 / OLMo 3: post-norm-only residual topology (no pre-attn / pre-FFN norms) + full-vector QK RMSNorm.
         cfg.post_norm_only = true;
         cfg.has_qk_norm = true;
+    } else if (cfg.arch == "glm5_next" || cfg.arch == "glm_loop") {
+        // GLM-5.3 / GLM-5.3-Flash (glm5_next: KDA + DSA/MLA + mHC + IndexShare) &
+        // GLM-5.4 (glm_loop: Loop Transformer prelude/loop/coda + MLA + DSA + IndexShare + MXFP8).
+        if (cfg.is_mla()) cfg.rope_neox = false;
+        if (find_cfg("scoring_func") == nullptr && find_cfg("score_func") == nullptr) {
+            cfg.expert_gating_sigmoid = true;
+            cfg.expert_gating_func = ModelConfig::MoEGatingFunc::Sigmoid;
+        }
+        if (cfg.arch == "glm5_next") {
+            cfg.gdn_channel_wise_decay = true;
+        }
+        read_u32("hc_mult", cfg.hc_count);
+        if (cfg.hc_count > 1u) cfg.hc_mhc = true;
+        read_u32("index_n_heads", cfg.indexer_head_count);
+        read_u32("index_head_dim", cfg.indexer_head_dim);
+        read_u32("index_topk", cfg.indexer_top_k);
+        if (const auto* is = find_cfg("index_share"); is && is->is_bool()) cfg.index_share_across_loops = is->as_bool();
+        if (const auto* ism = find_cfg("index_share_for_mtp_iteration"); ism && ism->is_bool() && ism->as_bool()) {
+            cfg.index_share_across_loops = true;
+        }
+        // Loop Transformer schedule (glm_loop): supports loop_config, loop_start_layer/end/num_loops, OR prelude/loop/coda counts
+        if (const auto* lc = find_cfg("loop_config"); lc && lc->is_object()) {
+            if (const auto* cs = lc->find("core_start"); cs && cs->is_number()) cfg.loop_core_start = static_cast<uint32_t>(cs->as_int());
+            if (const auto* ce = lc->find("core_end"); ce && ce->is_number()) cfg.loop_core_end = static_cast<uint32_t>(ce->as_int());
+            if (const auto* np = lc->find("num_passes"); np && np->is_number()) cfg.loop_num_passes = static_cast<uint32_t>(np->as_int());
+            if (const auto* nl = lc->find("num_loops"); nl && nl->is_number()) cfg.loop_num_passes = static_cast<uint32_t>(nl->as_int());
+        } else {
+            read_u32("loop_start_layer", cfg.loop_core_start);
+            read_u32("loop_end_layer", cfg.loop_core_end);
+            read_u32("num_loops", cfg.loop_num_passes);
+            if (cfg.loop_num_passes <= 1u) read_u32("loop_count", cfg.loop_num_passes);
+            uint32_t n_pre = 0u, n_loop = 0u;
+            read_u32("num_prelude_layers", n_pre);
+            read_u32("num_loop_layers", n_loop);
+            if (n_loop > 0u && cfg.loop_core_end == 0u) {
+                cfg.loop_core_start = n_pre;
+                cfg.loop_core_end = n_pre + n_loop;
+                if (cfg.loop_num_passes <= 1u) cfg.loop_num_passes = 2u;
+            }
+        }
+        // Cross-layer IndexShare source list
+        if (const auto* isl = find_cfg("index_source_layers"); isl && isl->is_array() && cfg.num_layers > 0u) {
+            const auto& arr = isl->as_array();
+            cfg.layer_index_source.resize(cfg.num_layers);
+            if (arr.size() == cfg.num_layers) {
+                for (uint32_t l = 0u; l < cfg.num_layers; ++l) {
+                    cfg.layer_index_source[l] = arr[l].is_number() ? static_cast<uint32_t>(arr[l].as_int()) : l;
+                }
+            } else {
+                std::vector<uint8_t> is_src(cfg.num_layers, 0u);
+                for (const auto& iv : arr) {
+                    if (iv.is_number() && iv.as_int() >= 0 && static_cast<uint32_t>(iv.as_int()) < cfg.num_layers) {
+                        is_src[static_cast<uint32_t>(iv.as_int())] = 1u;
+                    }
+                }
+                uint32_t last_src = 0u;
+                bool have_src = false;
+                for (uint32_t l = 0u; l < cfg.num_layers; ++l) {
+                    if (is_src[l]) { last_src = l; have_src = true; cfg.layer_index_source[l] = l; }
+                    else { cfg.layer_index_source[l] = have_src ? last_src : l; }
+                }
+            }
+        }
+    } else if (cfg.arch == "deepseek_v41") {
+        // DeepSeek-V4.1 / DeepSeek-V4.1-Flash: Single-Pass mHC (Sinkhorn-Knopp) + CSA2 (window_size + kv_source_layers +
+        // index_source_layers + hierarchical block indexer) + sqrtsoftplus/noaux_tc MoE + Engram.
+        cfg.rope_neox = false;
+        read_u32("rope_head_dim", cfg.qk_rope_head_dim);
+        if (cfg.qk_nope_head_dim == 0u && cfg.head_dim > cfg.qk_rope_head_dim) {
+            cfg.qk_nope_head_dim = cfg.head_dim - cfg.qk_rope_head_dim;
+        }
+        read_u32("original_seq_len", cfg.rope_orig_max_seq_len);
+        float rf = 0.0f;
+        read_f32("rope_factor", rf);
+        if (rf > 1.0f && cfg.rope_yarn_factor <= 1.0f) cfg.rope_yarn_factor = rf;
+        read_u32("hc_mult", cfg.hc_count);
+        if (cfg.hc_count > 1u) cfg.hc_mhc = true;
+        read_u32("window_size", cfg.indexer_local_window);
+        read_u32("index_n_heads", cfg.indexer_head_count);
+        read_u32("index_head_dim", cfg.indexer_head_dim);
+        read_u32("index_topk", cfg.indexer_top_k);
+        read_u32("candidate_block_size", cfg.indexer_candidate_block_size);
+        read_u32("candidate_topk_blocks", cfg.indexer_candidate_topk_blocks);
+        if (find_cfg("scoring_func") == nullptr && find_cfg("score_func") == nullptr) {
+            cfg.expert_gating_func = ModelConfig::MoEGatingFunc::SqrtSoftplus;
+        }
+        auto build_source_map = [&](const char* key, std::vector<uint32_t>& out_map) {
+            if (const auto* sl = find_cfg(key); sl && sl->is_array() && cfg.num_layers > 0u) {
+                const auto& arr = sl->as_array();
+                out_map.resize(cfg.num_layers);
+                if (arr.size() == cfg.num_layers) {
+                    for (uint32_t l = 0u; l < cfg.num_layers; ++l) {
+                        out_map[l] = arr[l].is_number() ? static_cast<uint32_t>(arr[l].as_int()) : l;
+                    }
+                } else {
+                    std::vector<uint8_t> is_src(cfg.num_layers, 0u);
+                    for (const auto& iv : arr) {
+                        if (iv.is_number() && iv.as_int() >= 0 && static_cast<uint32_t>(iv.as_int()) < cfg.num_layers) {
+                            is_src[static_cast<uint32_t>(iv.as_int())] = 1u;
+                        }
+                    }
+                    uint32_t last_src = 0u;
+                    bool have_src = false;
+                    for (uint32_t l = 0u; l < cfg.num_layers; ++l) {
+                        if (is_src[l]) { last_src = l; have_src = true; out_map[l] = l; }
+                        else { out_map[l] = have_src ? last_src : l; }
+                    }
+                }
+            }
+        };
+        build_source_map("kv_source_layers", cfg.layer_kv_source);
+        build_source_map("index_source_layers", cfg.layer_index_source);
+    } else if (cfg.arch == "kimi_k3") {
+        // Moonshot AI Kimi-K3: Hybrid KDA (channel-wise forget gate) + Gated MLA (o_gate) +
+        // Block Attention Residuals (attn_res_block_size) + Stable LatentMoE + SiTU-GLU (beta1=4, beta2=25).
+        cfg.gdn_channel_wise_decay = true;
+        if (cfg.is_mla()) cfg.rope_neox = false;
+        read_u32("attn_res_block_size", cfg.attn_res_block_size);
+        if (const auto* og = find_cfg("mla_use_output_gate"); og && og->is_bool()) {
+            cfg.mla_use_output_gate = og->as_bool();
+        } else {
+            cfg.mla_use_output_gate = true;
+        }
+        if (find_cfg("hidden_act") == nullptr && find_cfg("hidden_activation") == nullptr) {
+            cfg.ffn_act = ModelConfig::FfnActKind::SiTU;
+        }
+        if (find_cfg("scoring_func") == nullptr && find_cfg("score_func") == nullptr) {
+            cfg.expert_gating_sigmoid = true;
+            cfg.expert_gating_func = ModelConfig::MoEGatingFunc::Sigmoid;
+        }
     } else if (cfg.arch == "minimax_m2") {
         // MiniMax-M2 / M2.5: sigmoid MoE + e_score_correction_bias + full-vector QK RMSNorm + partial RoPE.
         cfg.expert_gating_sigmoid = true;
+        cfg.expert_gating_func = ModelConfig::MoEGatingFunc::Sigmoid;
         cfg.norm_topk_prob = true;
         cfg.has_qk_norm = true;
+    } else if (cfg.arch == "minimax_m3" || cfg.arch == "minimax_m4") {
+        // MiniMax-M3 / M3-VL (MSA block-sparse GQA, block=128) & MiniMax-M4 (MSA2 block-sparse GQA, block=16 + lookahead):
+        // Gemma (1+w) RMSNorm, SwiGLU-OAI, per-head QK-norm, partial RoPE, sigmoid MoE + routing bias.
+        cfg.expert_gating_sigmoid = true;
+        cfg.expert_gating_func = ModelConfig::MoEGatingFunc::Sigmoid;
+        cfg.norm_topk_prob = true;
+        if (const auto* uq = find_cfg("use_qk_norm"); uq && uq->is_bool()) cfg.has_qk_norm = uq->as_bool();
+        else cfg.has_qk_norm = true;
+        if (find_cfg("hidden_act") == nullptr && find_cfg("hidden_activation") == nullptr) {
+            cfg.ffn_act = ModelConfig::FfnActKind::SwiGLUOAI;
+        }
+        read_u32("index_block_size", cfg.msa_block_size);
+        read_u32("index_topk_blocks", cfg.msa_topk_blocks);
+        read_u32("index_local_blocks", cfg.msa_local_blocks);
+        read_u32("index_init_blocks", cfg.msa_init_blocks);
+        read_u32("index_lookahead", cfg.msa_lookahead);
+        read_u32("indexer_num_heads", cfg.indexer_head_count);
+        if (cfg.indexer_head_count == 0u) read_u32("index_n_heads", cfg.indexer_head_count);
+        read_u32("indexer_head_dim", cfg.indexer_head_dim);
+        if (cfg.indexer_head_dim == 0u) read_u32("index_head_dim", cfg.indexer_head_dim);
+        if (cfg.arch == "minimax_m4") {
+            if (cfg.msa_block_size == 0u) cfg.msa_block_size = 16u;
+            if (cfg.msa_topk_blocks == 0u) cfg.msa_topk_blocks = 128u;
+            if (cfg.msa_lookahead == 0u) cfg.msa_lookahead = 2u;
+        } else {
+            if (cfg.msa_block_size == 0u) cfg.msa_block_size = 128u;
+            if (cfg.msa_topk_blocks == 0u) cfg.msa_topk_blocks = 16u;
+        }
+        if (const auto* lt = find_cfg("layer_types"); lt && lt->is_array() && cfg.num_layers > 0u) {
+            cfg.layer_is_msa.assign(cfg.num_layers, 0u);
+            for (uint32_t l = 0u; l < cfg.num_layers && l < lt->as_array().size(); ++l) {
+                const std::string t = lt->as_array()[l].is_string() ? lt->as_array()[l].as_string() : "";
+                if (t.find("minimax_m3_sparse") != std::string::npos || t == "msa" || t == "msa2") {
+                    cfg.layer_is_msa[l] = 1u;
+                }
+            }
+        }
     }
 
     // Global leading dense layers before MoE (DeepSeek-V2/V3/R1/V3.2, Kimi-K2, GLM-4.5/4.7/5, etc.)

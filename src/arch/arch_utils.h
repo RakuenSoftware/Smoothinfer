@@ -271,9 +271,19 @@ inline void arch_select_moe_topk(const float* router_logits, uint32_t seq_q, uin
         return (a.first != b.first) ? (a.first > b.first) : (a.second < b.second);
     };
 
+    const auto gfunc = cfg.effective_moe_gating();
     for (uint32_t t = 0; t < seq_q; ++t) {
         const float* rl = router_logits + static_cast<std::size_t>(t) * E;
-        if (cfg.expert_gating_sigmoid) {
+        if (gfunc == ModelConfig::MoEGatingFunc::SqrtSoftplus) {
+            // DeepSeek-V4.1 sqrt(softplus(x)) gating + optional e_score_correction_bias
+            for (uint32_t e = 0; e < E; ++e) {
+                const float x = rl[e];
+                const float sp = (x > 20.0f) ? x : (x > 0.0f ? (x + std::log1p(std::exp(-x))) : std::log1p(std::exp(x)));
+                const float pr = std::sqrt(std::max(sp, 0.0f));
+                probs[e] = pr;
+                choice[e] = (cfg.router_bias_on_logits ? rl[e] : pr) + (bias_p ? bias_p[e] : 0.0f);
+            }
+        } else if (gfunc == ModelConfig::MoEGatingFunc::Sigmoid) {
             for (uint32_t e = 0; e < E; ++e) {
                 const float pr = arch_sigmoid_f32(rl[e]);
                 probs[e] = pr;
@@ -346,6 +356,304 @@ inline void arch_select_moe_topk(const float* router_logits, uint32_t seq_q, uin
             const float pes = (per_expert_scale && eid < per_expert_scale_len) ? per_expert_scale[eid] : 1.0f;
             out_w[static_cast<std::size_t>(t) * K_top + k] *= mult * pes;
         }
+    }
+}
+
+
+// MiniMax-M3 / MiniMax-M4 SwiGLU-OAI activation:
+//   g = min(gate, limit), u = clamp(up, -limit, limit)
+//   out = (u + 1) * g * sigmoid(alpha * g)
+inline void arch_swigluoai_mul_f32(const float* gate, const float* up, float* out,
+                                   std::size_t n, float alpha = 1.702f, float limit = 7.0f) noexcept {
+    for (std::size_t i = 0; i < n; ++i) {
+        const float g = (limit > 0.0f) ? std::min(gate[i], limit) : gate[i];
+        const float u = (limit > 0.0f) ? std::clamp(up[i], -limit, limit) : up[i];
+        out[i] = (u + 1.0f) * g * arch_sigmoid_f32(alpha * g);
+    }
+}
+
+// Sinkhorn-Knopp projection of a positive n x n matrix onto the Birkhoff polytope (doubly stochastic).
+inline void arch_sinkhorn_knopp_inplace(float* mat, uint32_t n, uint32_t iters = 20u) noexcept {
+    if (n == 0u) return;
+    double max_v = static_cast<double>(mat[0]);
+    for (uint32_t i = 1; i < n * n; ++i) max_v = std::max(max_v, static_cast<double>(mat[i]));
+    for (uint32_t i = 0; i < n * n; ++i) {
+        mat[i] = static_cast<float>(std::exp(static_cast<double>(mat[i]) - max_v));
+    }
+    for (uint32_t it = 0; it < iters; ++it) {
+        for (uint32_t r = 0; r < n; ++r) {
+            float rs = 0.0f;
+            for (uint32_t c = 0; c < n; ++c) rs += mat[r * n + c];
+            const float inv = (rs > 1e-12f) ? (1.0f / rs) : 0.0f;
+            for (uint32_t c = 0; c < n; ++c) mat[r * n + c] *= inv;
+        }
+        for (uint32_t c = 0; c < n; ++c) {
+            float cs = 0.0f;
+            for (uint32_t r = 0; r < n; ++r) cs += mat[r * n + c];
+            const float inv = (cs > 1e-12f) ? (1.0f / cs) : 0.0f;
+            for (uint32_t r = 0; r < n; ++r) mat[r * n + c] *= inv;
+        }
+    }
+}
+
+// DeepSeek-V4.1 / GLM-5.3 Single-Pass mHC (Manifold-Constrained Hyper-Connections):
+// Computes per-token dynamic gates H_pre[M, n], H_post[M, n], H_res[M, n, n] from RMSNorm(X_flat[M, n*H]),
+// and produces collapsed pre-branch input x_in[M, H] = sum_i H_pre[t, i] * X[t, i, :].
+inline void arch_mhc_pre_f32(const float* x_streams, uint32_t seq_q, uint32_t n_streams, uint32_t H,
+                             const float* rms_w, float eps,
+                             const float* phi_pre, const float* phi_post, const float* phi_res,
+                             float alpha_pre, float alpha_post, float alpha_res,
+                             const float* b_pre, const float* b_post, const float* b_res,
+                             float* out_x_in, float* out_h_post, float* out_h_res,
+                             uint32_t sinkhorn_iters = 20u) {
+    const uint32_t S = n_streams * H;
+    std::vector<float> x_norm(S);
+    std::vector<float> h_pre(n_streams);
+    for (uint32_t t = 0; t < seq_q; ++t) {
+        const float* xt = x_streams + static_cast<std::size_t>(t) * S;
+        // RMSNorm over flattened n*H vector
+        float ss = 0.0f;
+        for (uint32_t i = 0; i < S; ++i) ss += xt[i] * xt[i];
+        const float inv_rms = 1.0f / std::sqrt(ss / static_cast<float>(S) + eps);
+        for (uint32_t i = 0; i < S; ++i) {
+            x_norm[i] = xt[i] * inv_rms * (rms_w ? rms_w[i] : 1.0f);
+        }
+        // H_pre = sigmoid(alpha_pre * (x_norm @ phi_pre^T) + b_pre)
+        for (uint32_t i = 0; i < n_streams; ++i) {
+            float dot = 0.0f;
+            if (phi_pre) {
+                const float* row = phi_pre + static_cast<std::size_t>(i) * S;
+                for (uint32_t j = 0; j < S; ++j) dot += x_norm[j] * row[j];
+            }
+            const float raw = alpha_pre * dot + (b_pre ? b_pre[i] : 0.0f);
+            h_pre[i] = arch_sigmoid_f32(raw);
+        }
+        // H_post = 2 * sigmoid(alpha_post * (x_norm @ phi_post^T) + b_post)
+        float* hp_t = out_h_post + static_cast<std::size_t>(t) * n_streams;
+        for (uint32_t i = 0; i < n_streams; ++i) {
+            float dot = 0.0f;
+            if (phi_post) {
+                const float* row = phi_post + static_cast<std::size_t>(i) * S;
+                for (uint32_t j = 0; j < S; ++j) dot += x_norm[j] * row[j];
+            }
+            const float raw = alpha_post * dot + (b_post ? b_post[i] : 0.0f);
+            hp_t[i] = 2.0f * arch_sigmoid_f32(raw);
+        }
+        // H_res = SinkhornKnopp(exp(alpha_res * (x_norm @ phi_res^T) + b_res))
+        float* hr_t = out_h_res + static_cast<std::size_t>(t) * n_streams * n_streams;
+        for (uint32_t i = 0; i < n_streams * n_streams; ++i) {
+            float dot = 0.0f;
+            if (phi_res) {
+                const float* row = phi_res + static_cast<std::size_t>(i) * S;
+                for (uint32_t j = 0; j < S; ++j) dot += x_norm[j] * row[j];
+            }
+            hr_t[i] = alpha_res * dot + (b_res ? b_res[i] : 0.0f);
+        }
+        arch_sinkhorn_knopp_inplace(hr_t, n_streams, sinkhorn_iters);
+
+        // Collapse streams into single H-dim sublayer input: x_in = sum_i H_pre[i] * X[i]
+        float* dst = out_x_in + static_cast<std::size_t>(t) * H;
+        std::memset(dst, 0, static_cast<std::size_t>(H) * sizeof(float));
+        for (uint32_t i = 0; i < n_streams; ++i) {
+            const float w = h_pre[i];
+            const float* si = xt + static_cast<std::size_t>(i) * H;
+            for (uint32_t d = 0; d < H; ++d) dst[d] += w * si[d];
+        }
+    }
+}
+
+// Single-Pass mHC post-branch update: X'[t, i, d] = sum_j H_res[t, i, j] * X[t, j, d] + H_post[t, i] * y[t, d]
+inline void arch_mhc_post_res_f32(float* x_streams, const float* branch_y,
+                                  const float* h_post, const float* h_res,
+                                  uint32_t seq_q, uint32_t n_streams, uint32_t H) {
+    const uint32_t S = n_streams * H;
+    std::vector<float> tmp(S);
+    for (uint32_t t = 0; t < seq_q; ++t) {
+        float* xt = x_streams + static_cast<std::size_t>(t) * S;
+        const float* yt = branch_y + static_cast<std::size_t>(t) * H;
+        const float* hp = h_post + static_cast<std::size_t>(t) * n_streams;
+        const float* hr = h_res + static_cast<std::size_t>(t) * n_streams * n_streams;
+        for (uint32_t i = 0; i < n_streams; ++i) {
+            float* dst = tmp.data() + static_cast<std::size_t>(i) * H;
+            const float wp = hp[i];
+            for (uint32_t d = 0; d < H; ++d) dst[d] = wp * yt[d];
+            for (uint32_t j = 0; j < n_streams; ++j) {
+                const float wr = hr[i * n_streams + j];
+                const float* sj = xt + static_cast<std::size_t>(j) * H;
+                for (uint32_t d = 0; d < H; ++d) dst[d] += wr * sj[d];
+            }
+        }
+        std::memcpy(xt, tmp.data(), static_cast<std::size_t>(S) * sizeof(float));
+    }
+}
+
+// Kimi-K3 Block Attention Residuals (AttnRes):
+// Aggregates historical block summaries V = [v_0, ..., v_{n-1}] via depth softmax over RMSNorm(v_i):
+//   k_i = RMSNorm(v_i, norm_w, eps), score_i = dot(query, k_i) / sqrt(H)
+//   alpha = softmax(score), out = sum_i alpha_i * v_i
+inline void arch_block_attn_res_mix_f32(const float* const* states, uint32_t n_states,
+                                        const float* query, const float* norm_w,
+                                        float* out, uint32_t seq_q, uint32_t H, float eps) {
+    if (n_states == 0u || seq_q == 0u || H == 0u) return;
+    const float inv_sqrt_h = 1.0f / std::sqrt(static_cast<float>(H));
+    std::vector<float> scores(n_states);
+    for (uint32_t t = 0; t < seq_q; ++t) {
+        float mx = -3.402823466e+38f;
+        for (uint32_t i = 0; i < n_states; ++i) {
+            const float* srow = states[i] + static_cast<std::size_t>(t) * H;
+            float ss = 0.0f;
+            for (uint32_t d = 0; d < H; ++d) ss += srow[d] * srow[d];
+            const float inv_rms = 1.0f / std::sqrt(ss / static_cast<float>(H) + eps);
+            float dot = 0.0f;
+            for (uint32_t d = 0; d < H; ++d) {
+                const float kn = srow[d] * inv_rms * (norm_w ? norm_w[d] : 1.0f);
+                dot += query[d] * kn;
+            }
+            const float sc = dot * inv_sqrt_h;
+            scores[i] = sc;
+            if (sc > mx) mx = sc;
+        }
+        float sum = 0.0f;
+        for (uint32_t i = 0; i < n_states; ++i) {
+            scores[i] = std::exp(scores[i] - mx);
+            sum += scores[i];
+        }
+        const float inv_sum = (sum > 0.0f) ? (1.0f / sum) : 0.0f;
+        float* dst = out + static_cast<std::size_t>(t) * H;
+        std::memset(dst, 0, static_cast<std::size_t>(H) * sizeof(float));
+        for (uint32_t i = 0; i < n_states; ++i) {
+            const float w = scores[i] * inv_sum;
+            const float* srow = states[i] + static_cast<std::size_t>(t) * H;
+            for (uint32_t d = 0; d < H; ++d) dst[d] += w * srow[d];
+        }
+    }
+}
+
+// DeepSeek-V3.2 / DeepSeek-V4.1 CSA2 / GLM-5.3 / GLM-5.4 Lightning Indexer token selection:
+// Scores causal positions [0, q_pos] via sum_ih w[ih] * ReLU(q_idx[ih] . k_idx[p]),
+// with optional hierarchical block pre-filter (candidate_block_size / candidate_topk_blocks)
+// and optional mandatory local sliding window union (local_window, e.g. DeepSeek-V4.1 window_size=128).
+inline void arch_dsa_select_tokens_f32(const float* q_t, const float* w_t, const float* k_cache,
+                                       uint32_t q_pos, uint32_t inh, uint32_t ihd, uint32_t top_k,
+                                       uint32_t local_window, uint32_t cand_blk_sz, uint32_t cand_topk_blks,
+                                       std::vector<uint32_t>& out_sel) {
+    out_sel.clear();
+    const uint32_t n_cand = q_pos + 1u;
+    if (n_cand == 0u) return;
+    const uint32_t win_start = (local_window > 0u && n_cand > local_window) ? (n_cand - local_window) : n_cand;
+    const uint32_t sparse_end = (local_window > 0u) ? win_start : n_cand;
+
+    if (sparse_end <= top_k) {
+        out_sel.resize(n_cand);
+        for (uint32_t p = 0; p < n_cand; ++p) out_sel[p] = p;
+        return;
+    }
+
+    auto score_pos = [&](uint32_t p) -> float {
+        const float* k_p = k_cache + static_cast<std::size_t>(p) * ihd;
+        float sc_sum = 0.0f;
+        for (uint32_t ih = 0; ih < inh; ++ih) {
+            const float* qh = q_t + static_cast<std::size_t>(ih) * ihd;
+            float dp = 0.0f;
+            for (uint32_t d = 0; d < ihd; ++d) dp += qh[d] * k_p[d];
+            if (dp > 0.0f) sc_sum += w_t[ih] * dp;
+        }
+        return sc_sum;
+    };
+
+    auto cmp_desc = [](const std::pair<float, uint32_t>& a, const std::pair<float, uint32_t>& b) noexcept {
+        return (a.first != b.first) ? (a.first > b.first) : (a.second < b.second);
+    };
+
+    std::vector<std::pair<float, uint32_t>> iscores;
+    if (cand_blk_sz > 1u && cand_topk_blks > 0u && sparse_end > cand_blk_sz * cand_topk_blks) {
+        // Two-stage hierarchical block pre-filter (DeepSeek-V4.1 CSA2): max score per block -> top blocks -> token top-K
+        const uint32_t n_blks = (sparse_end + cand_blk_sz - 1u) / cand_blk_sz;
+        std::vector<std::pair<float, uint32_t>> bscores(n_blks);
+        for (uint32_t b = 0; b < n_blks; ++b) {
+            const uint32_t p0 = b * cand_blk_sz;
+            const uint32_t p1 = std::min(sparse_end, p0 + cand_blk_sz);
+            float bmax = -3.402823466e+38f;
+            for (uint32_t p = p0; p < p1; ++p) bmax = std::max(bmax, score_pos(p));
+            bscores[b] = {bmax, b};
+        }
+        const uint32_t take_b = std::min(cand_topk_blks, n_blks);
+        std::partial_sort(bscores.begin(), bscores.begin() + take_b, bscores.end(), cmp_desc);
+        iscores.reserve(static_cast<std::size_t>(take_b) * cand_blk_sz);
+        for (uint32_t bi = 0; bi < take_b; ++bi) {
+            const uint32_t p0 = bscores[bi].second * cand_blk_sz;
+            const uint32_t p1 = std::min(sparse_end, p0 + cand_blk_sz);
+            for (uint32_t p = p0; p < p1; ++p) iscores.emplace_back(score_pos(p), p);
+        }
+    } else {
+        iscores.resize(sparse_end);
+        for (uint32_t p = 0; p < sparse_end; ++p) iscores[p] = {score_pos(p), p};
+    }
+
+    const uint32_t take = std::min<uint32_t>(top_k, static_cast<uint32_t>(iscores.size()));
+    std::partial_sort(iscores.begin(), iscores.begin() + take, iscores.end(), cmp_desc);
+    out_sel.reserve(take + (n_cand - sparse_end));
+    for (uint32_t i = 0; i < take; ++i) out_sel.push_back(iscores[i].second);
+    // Union mandatory local sliding window [sparse_end, n_cand)
+    for (uint32_t p = sparse_end; p < n_cand; ++p) out_sel.push_back(p);
+    std::sort(out_sel.begin(), out_sel.end());
+}
+
+// MiniMax-M3 / MiniMax-M4 (MSA / MSA2) block-sparse indexer:
+// Max-pools scaled dot-products over blocks of size block_size across index heads,
+// selects topk_blocks union init_blocks union local_blocks, returning sorted unique token indices.
+inline void arch_msa_select_blocks_f32(const float* q_t, const float* k_cache,
+                                       uint32_t q_pos, uint32_t inh, uint32_t ihd,
+                                       uint32_t block_size, uint32_t topk_blocks,
+                                       uint32_t init_blocks, uint32_t local_blocks,
+                                       std::vector<uint32_t>& out_sel) {
+    out_sel.clear();
+    const uint32_t n_cand = q_pos + 1u;
+    if (n_cand == 0u || block_size == 0u) return;
+    const uint32_t n_blks = (n_cand + block_size - 1u) / block_size;
+    if (n_blks <= topk_blocks + init_blocks + local_blocks) {
+        out_sel.resize(n_cand);
+        for (uint32_t p = 0; p < n_cand; ++p) out_sel[p] = p;
+        return;
+    }
+    const float scale = 1.0f / std::sqrt(static_cast<float>(ihd));
+    const uint32_t first_loc = (n_blks > local_blocks) ? (n_blks - local_blocks) : 0u;
+    std::vector<uint8_t> keep(n_blks, 0u);
+    for (uint32_t b = 0; b < std::min(init_blocks, n_blks); ++b) keep[b] = 1u;
+    for (uint32_t b = first_loc; b < n_blks; ++b) keep[b] = 1u;
+
+    std::vector<std::pair<float, uint32_t>> bscores;
+    bscores.reserve(n_blks);
+    for (uint32_t b = 0; b < n_blks; ++b) {
+        if (keep[b]) continue;
+        const uint32_t p0 = b * block_size;
+        const uint32_t p1 = std::min(n_cand, p0 + block_size);
+        float bmax = -3.402823466e+38f;
+        for (uint32_t p = p0; p < p1; ++p) {
+            const float* kp_base = k_cache + static_cast<std::size_t>(p) * inh * ihd;
+            float head_sum = 0.0f;
+            for (uint32_t ih = 0; ih < inh; ++ih) {
+                const float* qh = q_t + static_cast<std::size_t>(ih) * ihd;
+                const float* kh = kp_base + static_cast<std::size_t>(ih) * ihd;
+                float dp = 0.0f;
+                for (uint32_t d = 0; d < ihd; ++d) dp += qh[d] * kh[d];
+                head_sum += dp * scale;
+            }
+            if (head_sum > bmax) bmax = head_sum;
+        }
+        bscores.emplace_back(bmax, b);
+    }
+    const uint32_t take = std::min<uint32_t>(topk_blocks, static_cast<uint32_t>(bscores.size()));
+    std::partial_sort(bscores.begin(), bscores.begin() + take, bscores.end(),
+                      [](const auto& a, const auto& b) noexcept {
+                          return (a.first != b.first) ? (a.first > b.first) : (a.second < b.second);
+                      });
+    for (uint32_t i = 0; i < take; ++i) keep[bscores[i].second] = 1u;
+    for (uint32_t b = 0; b < n_blks; ++b) {
+        if (!keep[b]) continue;
+        const uint32_t p0 = b * block_size;
+        const uint32_t p1 = std::min(n_cand, p0 + block_size);
+        for (uint32_t p = p0; p < p1; ++p) out_sel.push_back(p);
     }
 }
 
