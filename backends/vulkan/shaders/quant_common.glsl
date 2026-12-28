@@ -680,4 +680,18 @@ float FN_NAME(uint dt, uint row_base, uint unit, uvec4 av0, uvec4 av1, float da)
 }
 #endif
 
+#ifdef SI_VK_DP4A_BLK
+int dp4a_blk(uvec4 b0, uvec4 b1, uvec4 a0, uvec4 a1) {
+    int s = dotPacked4x8EXT(int(b0.x), int(a0.x));
+    s += dotPacked4x8EXT(int(b0.y), int(a0.y));
+    s += dotPacked4x8EXT(int(b0.z), int(a0.z));
+    s += dotPacked4x8EXT(int(b0.w), int(a0.w));
+    s += dotPacked4x8EXT(int(b1.x), int(a1.x));
+    s += dotPacked4x8EXT(int(b1.y), int(a1.y));
+    s += dotPacked4x8EXT(int(b1.z), int(a1.z));
+    s += dotPacked4x8EXT(int(b1.w), int(a1.w));
+    return s;
+}
+#endif
+
 #endif

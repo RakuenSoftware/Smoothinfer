@@ -21,6 +21,7 @@ set(SI_VK_SHADERS
   gemm_quant_iq4_xs
   gemm_quant_q8_0_mrow
   gemm_quant_q8_0_dp4a
+  gemm_quant_k_dp4a
   gemm_quant_q4_k_mrow
   gemm_quant_q5_k_mrow
   gemm_quant_q6_k_mrow

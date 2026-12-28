@@ -897,6 +897,55 @@ int main() {
             std::cout << "  [parity OK] op_moe_fused_ffn(dp4a,M=" << Mm << ",gelu=" << (Mm == 7u ? 1 : 0) << ",acc=1) rel_l2=" << rel << "\n";
             SI_CHECK(rel < 2.0e-2);
         }
+        // DP4A Q4_K / Q5_K GEMV (M=1,3) & prefill (M=11 SPEC_M=12 tail, M=13 gy=2) with odd N=41 & beta=0/0.35
+        for (si::DType kdt : {si::DType::Q4_K, si::DType::Q5_K}) {
+            for (uint32_t Mk : {1u, 3u, 11u, 13u}) {
+                const uint32_t Nk = 41u, Kk = 256u;
+                auto ha = make_random(Mk * Kk, 961u + Mk + static_cast<uint32_t>(kdt));
+                auto hbf = make_random(Nk * Kk, 962u + Mk + static_cast<uint32_t>(kdt));
+                auto hc0 = make_random(Mk * Nk, 963u + Mk + static_cast<uint32_t>(kdt));
+                const std::size_t rb = si::dtype_nbytes(kdt, Kk);
+                std::vector<uint8_t> hbq(static_cast<std::size_t>(Nk) * rb);
+                for (uint32_t r = 0u; r < Nk; ++r) {
+                    const float* row = hbf.data() + static_cast<std::size_t>(r) * Kk;
+                    uint8_t* dst = hbq.data() + static_cast<std::size_t>(r) * rb;
+                    if (kdt == si::DType::Q4_K) {
+                        si::quantize_row_q4_k(row, dst, Kk);
+                    } else {
+                        const uint16_t d16 = si::f32_to_f16(0.02f), dm16 = si::f32_to_f16(0.01f);
+                        for (uint32_t b = 0u; b < Kk / 256u; ++b) {
+                            uint8_t* p = dst + b * 176u;
+                            std::memcpy(p, &d16, 2); std::memcpy(p + 2, &dm16, 2);
+                            for (uint32_t i = 4u; i < 176u; ++i) p[i] = static_cast<uint8_t>((r * 31u + b * 17u + i * 7u + Mk) & 0xFFu);
+                        }
+                    }
+                }
+                auto ca = *cpu->allocate(ha.size() * 4), cb = *cpu->allocate(hbq.size()), cc = *cpu->allocate(hc0.size() * 4);
+                auto va = *vk->allocate(ha.size() * 4),  vb = *vk->allocate(hbq.size()),  vc = *vk->allocate(hc0.size() * 4);
+                SI_CHECK(cpu->copy_to_device(*ca, 0, ha.data(), ha.size() * 4).is_ok());
+                SI_CHECK(cpu->copy_to_device(*cb, 0, hbq.data(), hbq.size()).is_ok());
+                SI_CHECK(vk->copy_to_device(*va, 0, ha.data(), ha.size() * 4).is_ok());
+                SI_CHECK(vk->copy_to_device(*vb, 0, hbq.data(), hbq.size()).is_ok());
+                for (float beta : {0.0f, 0.35f}) {
+                    SI_CHECK(cpu->copy_to_device(*cc, 0, hc0.data(), hc0.size() * 4).is_ok());
+                    SI_CHECK(vk->copy_to_device(*vc, 0, hc0.data(), hc0.size() * 4).is_ok());
+                    const si::GemmParams gp{.M = Mk, .N = Nk, .K = Kk, .trans_b = true, .alpha = 0.85f, .beta = beta, .b_dtype = kdt};
+                    SI_CHECK(cpu->op_gemm(cs, *ca, *cb, *cc, gp).is_ok());
+                    SI_CHECK(vk->op_gemm(vs, *va, *vb, *vc, gp).is_ok());
+                    std::vector<float> oc(Mk * Nk), ov(Mk * Nk);
+                    SI_CHECK(cpu->copy_from_device(oc.data(), *cc, 0, oc.size() * 4).is_ok());
+                    SI_CHECK(vk->copy_from_device(ov.data(), *vc, 0, ov.size() * 4).is_ok());
+                    double d2 = 0.0, r2 = 0.0;
+                    for (std::size_t i = 0; i < oc.size(); ++i) {
+                        const double df = static_cast<double>(ov[i]) - static_cast<double>(oc[i]);
+                        d2 += df * df; r2 += static_cast<double>(oc[i]) * static_cast<double>(oc[i]);
+                    }
+                    const double rel = std::sqrt(d2) / std::max(1e-6, std::sqrt(r2));
+                    std::cout << "  [parity OK] op_gemm(" << si::dtype_name(kdt) << ",M=" << Mk << ",N=41,beta=" << (beta == 0.0f ? "0" : "0.35") << ") rel_l2=" << rel << "\n";
+                    SI_CHECK(rel < 1.5e-2);
+                }
+            }
+        }
     }
 
     std::cout << "PASS test_vulkan_parity\n";

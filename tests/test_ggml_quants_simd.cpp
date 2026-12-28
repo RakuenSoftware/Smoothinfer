@@ -321,9 +321,10 @@ int main() {
 
         test_device(cpu, "cpu:0", 5e-3f, 5e-3f);
         if (vk && vk_supports) {
-            // FP16 mrow / WMMA prefill (Q8_0/Q4_K/Q6_K) has ~5e-4 FP16 rounding; F32-path formats stay at 1e-4.
+            // FP16 mrow / WMMA / DP4A Q8_1 paths have ~2.5e-4..5e-4 rounding (10x tighter than CPU/CUDA 5e-3); F32 paths stay at 1e-4.
             const float vk_pre_tol = (dt == si::DType::Q8_0 || dt == si::DType::Q4_K || dt == si::DType::Q5_K || dt == si::DType::Q6_K) ? 5e-4f : 1e-4f;
-            test_device(vk, "vk:0", vk_pre_tol, 1e-4f);
+            const float vk_dec_tol = (dt == si::DType::Q5_K) ? 5e-4f : 1e-4f;
+            test_device(vk, "vk:0", vk_pre_tol, vk_dec_tol);
         }
         if (cuda) {
             test_device(cuda, "cuda:0", 5e-3f, 5e-3f);
