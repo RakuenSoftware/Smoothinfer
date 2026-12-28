@@ -3657,6 +3657,48 @@ int main() {
                     check(rel_c < 1.5e-2, "cpu op_gemm Q8_0 M=19 mx4 parity");
                 }
                 std::printf("  [cpu op_gemm Q8_0 M=19 N=37 beta=0/0.35] parity OK\n");
+
+                // Regression: vec_dot_q8_1_quant_4x4_simd parity across m_cnt=1,2,3,4 for all GGML 4x4 dtypes
+                {
+                    const uint32_t K4 = 512u, nb4 = K4 >> 5;
+                    std::mt19937 rng4(4049u);
+                    std::uniform_real_distribution<float> dist4(-1.0f, 1.0f);
+                    std::vector<float> a4f(4u * K4);
+                    std::vector<si::BlockQ8_1> a4q(4u * nb4);
+                    for (float& v : a4f) v = dist4(rng4);
+                    for (uint32_t m = 0u; m < 4u; ++m) si::quantize_row_q8_1(a4f.data() + m * K4, a4q.data() + m * nb4, K4);
+                    const si::BlockQ8_1* a4_ptrs[4] = {
+                        a4q.data(), a4q.data() + nb4, a4q.data() + 2u * nb4, a4q.data() + 3u * nb4
+                    };
+                    const si::DType dts4[] = {
+                        si::DType::Q8_0, si::DType::Q4_K, si::DType::Q5_K, si::DType::Q6_K,
+                        si::DType::IQ3_XXS, si::DType::IQ4_XS
+                    };
+                    for (si::DType dt4 : dts4) {
+                        const std::size_t rb4 = si::dtype_nbytes(dt4, K4);
+                        const std::vector<uint8_t> rows4 = make_valid_ggml_matrix(dt4, 4u, K4);
+                        const uint8_t* r0 = rows4.data();
+                        const uint8_t* r1 = r0 + rb4;
+                        const uint8_t* r2 = r0 + 2u * rb4;
+                        const uint8_t* r3 = r0 + 3u * rb4;
+                        for (uint32_t mc : {1u, 2u, 3u, 4u}) {
+                            float got[4][4]{};
+                            check(si::vec_dot_q8_1_quant_4x4_simd(dt4, a4_ptrs, mc, r0, r1, r2, r3, K4, got),
+                                  "4x4 dispatch succeeded");
+                            float max_d = 0.0f;
+                            for (uint32_t m = 0u; m < mc; ++m) {
+                                float ref[4]{};
+                                check(si::vec_dot_q8_1_quant_x4_simd(dt4, a4_ptrs[m], r0, r1, r2, r3, K4, ref),
+                                      "x4 reference succeeded");
+                                for (int j = 0; j < 4; ++j) {
+                                    max_d = std::max(max_d, std::fabs(got[m][j] - ref[j]));
+                                }
+                            }
+                            check(max_d < 1e-3f, "4x4 vs x4 exact parity across mc=1..4");
+                        }
+                    }
+                    std::printf("  [cpu 4x4 mc=1,2,3,4 Q8_0/Q4_K/Q5_K/Q6_K/IQ3_XXS/IQ4_XS] parity OK\n");
+                }
             }
         }
     }

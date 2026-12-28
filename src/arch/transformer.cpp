@@ -4263,6 +4263,18 @@ Status TransformerModel::run_hybrid_moe(Device& fdev, Stream& fs, DeviceScratch&
             }
         }
         const DType tile_dt = stream_nvfp4 ? DType::NVFP4 : DType::MXFP4;
+        auto make_tile_moe_params = [&](uint32_t cnt, uint32_t tile_max_k, bool accum) -> MoeFusedParams {
+            return MoeFusedParams{
+                .M = seq_q, .H = lat_dim, .FF = ff_dim,
+                .num_experts = cnt, .top_k = tile_max_k,
+                .norm_topk_prob = false, .gelu = stream_nvfp4 ? cfg_.use_gelu : false,
+                .gate_dtype = tile_dt, .up_dtype = tile_dt, .down_dtype = tile_dt,
+                .non_gated = !stream_nvfp4, .relu_clamp = stream_nvfp4 ? 0.0f : cap,
+                .sigmoid_gating = false, .router_bias_on_logits = false, .weights_scale = 1.0f,
+                .preselected_topk = true,
+                .accumulate_out = accum,
+            };
+        };
         if (alloc_ok && host_is_full_ram && ram_full_pinned_) {
             // Ultra-fast Zero-Copy Missed-Only PCIe Streaming + CPU/GPU Hybrid Co-Execution (Regime 2 pinned RAM!):
             // Streams densest missed experts over PCIe to RTX 5080 MXFP4/NVFP4 Tensor Cores while the host CPU (AVX-VNNI)
@@ -4577,16 +4589,7 @@ Status TransformerModel::run_hybrid_moe(Device& fdev, Stream& fs, DeviceScratch&
                     all_tiles_ok = false;
                     break;
                 }
-                const MoeFusedParams mp_tile{
-                    .M = seq_q, .H = lat_dim, .FF = ff_dim,
-                    .num_experts = cnt, .top_k = tile_max_k,
-                    .norm_topk_prob = false, .gelu = stream_nvfp4 ? cfg_.use_gelu : false,
-                    .gate_dtype = tile_dt, .up_dtype = tile_dt, .down_dtype = tile_dt,
-                    .non_gated = !stream_nvfp4, .relu_clamp = stream_nvfp4 ? 0.0f : cap,
-                    .sigmoid_gating = false, .router_bias_on_logits = false, .weights_scale = 1.0f,
-                    .preselected_topk = true,
-                    .accumulate_out = (gpu_launched || ti > 0u),
-                };
+                const MoeFusedParams mp_tile = make_tile_moe_params(cnt, tile_max_k, gpu_launched || ti > 0u);
                 if (!fdev.op_moe_fused_ffn(fs, exp_in_buf, **ids_or,
                                            *(stream_nvfp4 ? fsc.moe_stream_gate[bank] : fsc.moe_stream_up[bank]),
                                            *fsc.moe_stream_up[bank],
@@ -4703,16 +4706,7 @@ Status TransformerModel::run_hybrid_moe(Device& fdev, Stream& fs, DeviceScratch&
                     break;
                 }
 
-                const MoeFusedParams mp_tile{
-                    .M = seq_q, .H = lat_dim, .FF = ff_dim,
-                    .num_experts = cnt, .top_k = tile_max_k,
-                    .norm_topk_prob = false, .gelu = stream_nvfp4 ? cfg_.use_gelu : false,
-                    .gate_dtype = tile_dt, .up_dtype = tile_dt, .down_dtype = tile_dt,
-                    .non_gated = !stream_nvfp4, .relu_clamp = stream_nvfp4 ? 0.0f : cap,
-                    .sigmoid_gating = false, .router_bias_on_logits = false, .weights_scale = 1.0f,
-                    .preselected_topk = true,
-                    .accumulate_out = (gpu_launched || ti > 0u),
-                };
+                const MoeFusedParams mp_tile = make_tile_moe_params(cnt, tile_max_k, gpu_launched || ti > 0u);
                 if (!fdev.op_moe_fused_ffn(fs, exp_in_buf, **ids_or,
                                            *(stream_nvfp4 ? fsc.moe_stream_gate[bank] : fsc.moe_stream_up[bank]),
                                            *fsc.moe_stream_up[bank],
@@ -10807,6 +10801,27 @@ StatusOr<std::vector<float>> TransformerModel::embed(std::span<const int32_t> to
     return std::move(out_or->embedding);
 }
 
+std::vector<float> TransformerModel::project_jina_vec(const float* row) const {
+    const uint32_t H = cfg_.hidden_size;
+    if (!jina_proj_.active || jina_proj_.in_dim != H) {
+        return std::vector<float>(row, row + H);
+    }
+    std::vector<float> mid(jina_proj_.hid_dim);
+    arch_linear_vec_f32(row, jina_proj_.w0.data(),
+                        jina_proj_.b0.empty() ? nullptr : jina_proj_.b0.data(),
+                        mid.data(), jina_proj_.hid_dim, jina_proj_.in_dim);
+    if (cfg_.jina_projector_use_gelu) {
+        arch_gelu_f32_inplace(mid.data(), mid.size(), false);
+    } else {
+        for (float& x : mid) x = std::max(0.0f, x);
+    }
+    std::vector<float> out(jina_proj_.out_dim);
+    arch_linear_vec_f32(mid.data(), jina_proj_.w2.data(),
+                        jina_proj_.b2.empty() ? nullptr : jina_proj_.b2.data(),
+                        out.data(), jina_proj_.out_dim, jina_proj_.hid_dim);
+    return out;
+}
+
 StatusOr<std::vector<float>> TransformerModel::rerank_jina_lbnl_tokens(
     std::span<const int32_t> tokens,
     std::span<const uint32_t> doc_positions,
@@ -10823,33 +10838,11 @@ StatusOr<std::vector<float>> TransformerModel::rerank_jina_lbnl_tokens(
     if (!host_h_or) return host_h_or.status();
     const auto& host_h = *host_h_or;
     const uint32_t H = cfg_.hidden_size;
-
-    auto project = [&](uint32_t pos) -> std::vector<float> {
-        const float* row = host_h.data() + static_cast<std::size_t>(pos) * H;
-        if (!jina_proj_.active || jina_proj_.in_dim != H) {
-            return std::vector<float>(row, row + H);
-        }
-        std::vector<float> mid(jina_proj_.hid_dim);
-        arch_linear_vec_f32(row, jina_proj_.w0.data(),
-                            jina_proj_.b0.empty() ? nullptr : jina_proj_.b0.data(),
-                            mid.data(), jina_proj_.hid_dim, jina_proj_.in_dim);
-        if (cfg_.jina_projector_use_gelu) {
-            arch_gelu_f32_inplace(mid.data(), mid.size(), false);
-        } else {
-            for (float& x : mid) x = std::max(0.0f, x);
-        }
-        std::vector<float> out(jina_proj_.out_dim);
-        arch_linear_vec_f32(mid.data(), jina_proj_.w2.data(),
-                            jina_proj_.b2.empty() ? nullptr : jina_proj_.b2.data(),
-                            out.data(), jina_proj_.out_dim, jina_proj_.hid_dim);
-        return out;
-    };
-
-    const std::vector<float> q_emb = project(query_pos);
+    const std::vector<float> q_emb = project_jina_vec(host_h.data() + static_cast<std::size_t>(query_pos) * H);
     std::vector<float> scores;
     scores.reserve(doc_positions.size());
     for (uint32_t dp : doc_positions) {
-        const std::vector<float> d_emb = project(dp);
+        const std::vector<float> d_emb = project_jina_vec(host_h.data() + static_cast<std::size_t>(dp) * H);
         scores.push_back(arch_cosine_similarity(q_emb.data(), d_emb.data(), q_emb.size()));
     }
     return scores;
@@ -10919,24 +10912,7 @@ StatusOr<TransformerModel::RerankOutput> TransformerModel::rerank(
         };
 
         auto project_jina = [&](const float* row) -> std::vector<float> {
-            const uint32_t H = cfg_.hidden_size;
-            if (!jina_proj_.active || jina_proj_.in_dim != H) {
-                return std::vector<float>(row, row + H);
-            }
-            std::vector<float> mid(jina_proj_.hid_dim);
-            arch_linear_vec_f32(row, jina_proj_.w0.data(),
-                                jina_proj_.b0.empty() ? nullptr : jina_proj_.b0.data(),
-                                mid.data(), jina_proj_.hid_dim, jina_proj_.in_dim);
-            if (cfg_.jina_projector_use_gelu) {
-                arch_gelu_f32_inplace(mid.data(), mid.size(), false);
-            } else {
-                for (float& x : mid) x = std::max(0.0f, x);
-            }
-            std::vector<float> proj(jina_proj_.out_dim);
-            arch_linear_vec_f32(mid.data(), jina_proj_.w2.data(),
-                                jina_proj_.b2.empty() ? nullptr : jina_proj_.b2.data(),
-                                proj.data(), jina_proj_.out_dim, jina_proj_.hid_dim);
-            return proj;
+            return project_jina_vec(row);
         };
 
         const std::string clean_q = sanitize_jina(query);

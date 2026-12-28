@@ -1258,43 +1258,12 @@ public:
                             static_cast<uint8_t*>(nvfp4_a_->native_handle()),
                             static_cast<uint8_t*>(nvfp4_a_sf_->native_handle()), p.M, M_pad, p.K);
 
-                        void* c_dst_tune = need_pad ? nvfp4_c_pad_->native_handle() : c.native_handle();
-                        const bool tune_ok = (need_pad || p.beta == 0.0f);
-                        if (Nvfp4Plan* plan_ptr = get_or_create_nvfp4_plan(
-                                M_pad, N_pad, p.K, false,
-                                cb.native_handle(), cb.nvfp4_sf_raw(),
-                                nvfp4_a_->native_handle(), nvfp4_a_sf_->native_handle(),
-                                c_dst_tune, kWsBytes, tune_ok)) {
-                            Nvfp4Plan& plan = *plan_ptr;
-                            const void* a_sc_ptr = cb.nvfp4_sf_raw();
-                            const void* b_sc_ptr = nvfp4_a_sf_->native_handle();
-                            if (plan.a_sf_ptr != a_sc_ptr) {
-                                (void)cublasLtMatmulDescSetAttribute(plan.desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &a_sc_ptr, sizeof(a_sc_ptr));
-                                plan.a_sf_ptr = a_sc_ptr;
-                            }
-                            if (plan.b_sf_ptr != b_sc_ptr) {
-                                (void)cublasLtMatmulDescSetAttribute(plan.desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &b_sc_ptr, sizeof(b_sc_ptr));
-                                plan.b_sf_ptr = b_sc_ptr;
-                            }
-                            const float alpha_v = p.alpha * pm.scale2;
-                            const float beta_v  = need_pad ? 0.0f : p.beta;
-                            void* c_dst = need_pad ? nvfp4_c_pad_->native_handle() : c.native_handle();
-                            if (cublasLtMatmul(cublaslt_, plan.desc, &alpha_v,
-                                               cb.native_handle(), plan.layA,
-                                               nvfp4_a_->native_handle(), plan.layB,
-                                               &beta_v,
-                                               c_dst, plan.layC, c_dst, plan.layC,
-                                               &plan.algo, cublaslt_ws_->native_handle(), kWsBytes,
-                                               stream_->handle()) == CUBLAS_STATUS_SUCCESS) {
-                                if (need_pad) {
-                                    const std::size_t out_n = static_cast<std::size_t>(p.M) * p.N;
-                                    si::gpu::k_copy_unpad_f32<<<static_cast<uint32_t>((out_n + 255u) / 256u), 256u, 0, stream_->handle()>>>(
-                                        static_cast<const float*>(c_dst),
-                                        static_cast<float*>(c.native_handle()),
-                                        p.M, p.N, N_pad, p.beta);
-                                }
-                                return check_launch();
-                            }
+                        if (execute_nvfp4_plan(p.M, M_pad, p.N, N_pad, p.K, false,
+                                               cb.native_handle(), cb.nvfp4_sf_raw(),
+                                               nvfp4_a_->native_handle(), nvfp4_a_sf_->native_handle(),
+                                               c.native_handle(), p.alpha * pm.scale2, p.beta,
+                                               need_pad, kWsBytes)) {
+                            return check_launch();
                         }
                     }
                 }
@@ -1459,48 +1428,15 @@ public:
                     static_cast<uint8_t*>(nvfp4_a_->native_handle()),
                     static_cast<uint8_t*>(nvfp4_a_sf_->native_handle()), p.M, M_pad, p.K);
 
-                void* c_dst_tune = need_pad ? nvfp4_c_pad_->native_handle() : c.native_handle();
-                const bool tune_ok = (need_pad || p.beta == 0.0f);
-                Nvfp4Plan* plan_ptr = get_or_create_nvfp4_plan(
-                    M_pad, N_pad, p.K, false,
-                    nvfp4_b_->native_handle(), nvfp4_b_sf_->native_handle(),
-                    nvfp4_a_->native_handle(), nvfp4_a_sf_->native_handle(),
-                    c_dst_tune, kWsBytes, tune_ok);
-                bool ok_lt = false;
-                if (plan_ptr != nullptr) {
-                    Nvfp4Plan& plan = *plan_ptr;
-                    const void* a_sc_ptr = nvfp4_b_sf_->native_handle();
-                    const void* b_sc_ptr = nvfp4_a_sf_->native_handle();
-                    if (plan.a_sf_ptr != a_sc_ptr) {
-                        (void)cublasLtMatmulDescSetAttribute(plan.desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &a_sc_ptr, sizeof(a_sc_ptr));
-                        plan.a_sf_ptr = a_sc_ptr;
-                    }
-                    if (plan.b_sf_ptr != b_sc_ptr) {
-                        (void)cublasLtMatmulDescSetAttribute(plan.desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &b_sc_ptr, sizeof(b_sc_ptr));
-                        plan.b_sf_ptr = b_sc_ptr;
-                    }
-                    const float alpha_v = (p.b_dtype == DType::NVFP4 && p.nvfp4_uniform_d > 0.0f)
-                                              ? (p.alpha * p.nvfp4_uniform_d) : p.alpha;
-                    const float beta_v  = need_pad ? 0.0f : p.beta;
-                    void* c_dst = need_pad ? nvfp4_c_pad_->native_handle() : c.native_handle();
-                    if (cublasLtMatmul(cublaslt_, plan.desc, &alpha_v,
-                                       nvfp4_b_->native_handle(), plan.layA,
-                                       nvfp4_a_->native_handle(), plan.layB,
-                                       &beta_v,
-                                       c_dst, plan.layC, c_dst, plan.layC,
-                                       &plan.algo, cublaslt_ws_->native_handle(), kWsBytes,
-                                       stream_->handle()) == CUBLAS_STATUS_SUCCESS) {
-                        if (need_pad) {
-                            const std::size_t out_n = static_cast<std::size_t>(p.M) * p.N;
-                            si::gpu::k_copy_unpad_f32<<<static_cast<uint32_t>((out_n + 255u) / 256u), 256u, 0, stream_->handle()>>>(
-                                static_cast<const float*>(c_dst),
-                                static_cast<float*>(c.native_handle()),
-                                p.M, p.N, N_pad, p.beta);
-                        }
-                        ok_lt = true;
-                    }
+                const float alpha_v = (p.b_dtype == DType::NVFP4 && p.nvfp4_uniform_d > 0.0f)
+                                          ? (p.alpha * p.nvfp4_uniform_d) : p.alpha;
+                if (execute_nvfp4_plan(p.M, M_pad, p.N, N_pad, p.K, false,
+                                       nvfp4_b_->native_handle(), nvfp4_b_sf_->native_handle(),
+                                       nvfp4_a_->native_handle(), nvfp4_a_sf_->native_handle(),
+                                       c.native_handle(), alpha_v, p.beta,
+                                       need_pad, kWsBytes)) {
+                    return check_launch();
                 }
-                if (ok_lt) return check_launch();
             }
         }
 #endif
@@ -1697,43 +1633,12 @@ public:
                         const bool can_dir = (N_pad == outs[i].N) && (outs[i].beta == 0.0f) &&
                                              (outs[i].c->size_bytes() >= static_cast<std::size_t>(M_pad) * outs[i].N * sizeof(float));
                         const bool need_pad = !can_dir && (M_pad != M || N_pad != outs[i].N);
-                        void* c_dst_tune = need_pad ? nvfp4_c_pad_->native_handle() : outs[i].c->native_handle();
-                        const bool tune_ok = (need_pad || outs[i].beta == 0.0f);
-                        Nvfp4Plan* plan_ptr = get_or_create_nvfp4_plan(
-                            M_pad, N_pad, K, false,
-                            cb.native_handle(), cb.nvfp4_sf_raw(),
-                            nvfp4_a_->native_handle(), nvfp4_a_sf_->native_handle(),
-                            c_dst_tune, kWsBytes, tune_ok);
-                        if (!plan_ptr) { all_lt_ok = false; break; }
-                        Nvfp4Plan& plan = *plan_ptr;
-                        const void* a_sc_ptr = cb.nvfp4_sf_raw();
-                        const void* b_sc_ptr = nvfp4_a_sf_->native_handle();
-                        if (plan.a_sf_ptr != a_sc_ptr) {
-                            (void)cublasLtMatmulDescSetAttribute(plan.desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &a_sc_ptr, sizeof(a_sc_ptr));
-                            plan.a_sf_ptr = a_sc_ptr;
-                        }
-                        if (plan.b_sf_ptr != b_sc_ptr) {
-                            (void)cublasLtMatmulDescSetAttribute(plan.desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &b_sc_ptr, sizeof(b_sc_ptr));
-                            plan.b_sf_ptr = b_sc_ptr;
-                        }
-                        const float alpha_v = outs[i].alpha * pm.scale2;
-                        const float beta_v  = need_pad ? 0.0f : outs[i].beta;
-                        void* c_dst = need_pad ? nvfp4_c_pad_->native_handle() : outs[i].c->native_handle();
-                        if (cublasLtMatmul(cublaslt_, plan.desc, &alpha_v,
-                                           cb.native_handle(), plan.layA,
-                                           nvfp4_a_->native_handle(), plan.layB,
-                                           &beta_v,
-                                           c_dst, plan.layC, c_dst, plan.layC,
-                                           &plan.algo, cublaslt_ws_->native_handle(), kWsBytes,
-                                           stream_->handle()) != CUBLAS_STATUS_SUCCESS) {
+                        if (!execute_nvfp4_plan(M, M_pad, outs[i].N, N_pad, K, false,
+                                                cb.native_handle(), cb.nvfp4_sf_raw(),
+                                                nvfp4_a_->native_handle(), nvfp4_a_sf_->native_handle(),
+                                                outs[i].c->native_handle(), outs[i].alpha * pm.scale2, outs[i].beta,
+                                                need_pad, kWsBytes)) {
                             all_lt_ok = false; break;
-                        }
-                        if (need_pad) {
-                            const std::size_t out_n = static_cast<std::size_t>(M) * outs[i].N;
-                            si::gpu::k_copy_unpad_f32<<<static_cast<uint32_t>((out_n + 255u) / 256u), 256u, 0, stream_->handle()>>>(
-                                static_cast<const float*>(c_dst),
-                                static_cast<float*>(outs[i].c->native_handle()),
-                                M, outs[i].N, N_pad, outs[i].beta);
                         }
                     }
                     if (all_lt_ok) return check_launch();
@@ -1886,41 +1791,12 @@ public:
             static_cast<uint8_t*>(nvfp4_a_->native_handle()),
             static_cast<uint8_t*>(nvfp4_a_sf_->native_handle()),
             M, M_pad, K, gelu ? 1u : 0u);
-        void* c_dst_tune = need_pad ? nvfp4_c_pad_->native_handle() : out.native_handle();
-        Nvfp4Plan* plan_ptr = get_or_create_nvfp4_plan(
-            M_pad, N_pad, K, false,
-            cb.native_handle(), cb.nvfp4_sf_raw(),
-            nvfp4_a_->native_handle(), nvfp4_a_sf_->native_handle(),
-            c_dst_tune, kWsBytes, true);
-        if (!plan_ptr) return Status::unimplemented("cuda op_silu_mul_gemm plan creation failed");
-        Nvfp4Plan& plan = *plan_ptr;
-        const void* a_sc_ptr = cb.nvfp4_sf_raw();
-        const void* b_sc_ptr = nvfp4_a_sf_->native_handle();
-        if (plan.a_sf_ptr != a_sc_ptr) {
-            (void)cublasLtMatmulDescSetAttribute(plan.desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &a_sc_ptr, sizeof(a_sc_ptr));
-            plan.a_sf_ptr = a_sc_ptr;
-        }
-        if (plan.b_sf_ptr != b_sc_ptr) {
-            (void)cublasLtMatmulDescSetAttribute(plan.desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &b_sc_ptr, sizeof(b_sc_ptr));
-            plan.b_sf_ptr = b_sc_ptr;
-        }
-        const float alpha_v = alpha * pm.scale2;
-        const float beta_v  = 0.0f;
-        void* c_dst = need_pad ? nvfp4_c_pad_->native_handle() : out.native_handle();
-        if (cublasLtMatmul(cublaslt_, plan.desc, &alpha_v,
-                           cb.native_handle(), plan.layA,
-                           nvfp4_a_->native_handle(), plan.layB,
-                           &beta_v,
-                           c_dst, plan.layC, c_dst, plan.layC,
-                           &plan.algo, cublaslt_ws_->native_handle(), kWsBytes,
-                           stream_->handle()) != CUBLAS_STATUS_SUCCESS) {
+        if (!execute_nvfp4_plan(M, M_pad, N, N_pad, K, false,
+                                cb.native_handle(), cb.nvfp4_sf_raw(),
+                                nvfp4_a_->native_handle(), nvfp4_a_sf_->native_handle(),
+                                out.native_handle(), alpha * pm.scale2, 0.0f,
+                                need_pad, kWsBytes)) {
             return Status::device_error("cuda op_silu_mul_gemm cublasLtMatmul failed");
-        }
-        if (need_pad) {
-            const std::size_t out_n = static_cast<std::size_t>(M) * N;
-            si::gpu::k_copy_unpad_f32<<<static_cast<uint32_t>((out_n + 255u) / 256u), 256u, 0, stream_->handle()>>>(
-                static_cast<const float*>(c_dst), static_cast<float*>(out.native_handle()),
-                M, N, N_pad, 0.0f);
         }
         return check_launch();
 #else
@@ -2817,50 +2693,10 @@ public:
                     static_cast<uint8_t*>(nvfp4_a_sf_->native_handle()), M, M_pad, K);
             }
         }
-        void* c_dst_tune = need_pad ? nvfp4_c_pad_->native_handle() : c_ptr;
-        const bool tune_ok = (need_pad || beta_v == 0.0f);
-        Nvfp4Plan* plan_ptr = get_or_create_nvfp4_plan(
-            M_pad, N_pad, K, c_is_f16,
-            nvfp4_b_->native_handle(), nvfp4_b_sf_->native_handle(),
-            nvfp4_a_->native_handle(), nvfp4_a_sf_->native_handle(),
-            c_dst_tune, kWsBytes, tune_ok);
-        if (!plan_ptr) return false;
-        Nvfp4Plan& plan = *plan_ptr;
-        const void* a_sc_ptr = nvfp4_b_sf_->native_handle();
-        const void* b_sc_ptr = nvfp4_a_sf_->native_handle();
-        if (plan.a_sf_ptr != a_sc_ptr) {
-            (void)cublasLtMatmulDescSetAttribute(plan.desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &a_sc_ptr, sizeof(a_sc_ptr));
-            plan.a_sf_ptr = a_sc_ptr;
-        }
-        if (plan.b_sf_ptr != b_sc_ptr) {
-            (void)cublasLtMatmulDescSetAttribute(plan.desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &b_sc_ptr, sizeof(b_sc_ptr));
-            plan.b_sf_ptr = b_sc_ptr;
-        }
-        const float eff_beta = need_pad ? 0.0f : beta_v;
-        void* c_dst = need_pad ? nvfp4_c_pad_->native_handle() : c_ptr;
-        if (cublasLtMatmul(cublaslt_, plan.desc, &alpha_v,
-                           nvfp4_b_->native_handle(), plan.layA,
-                           nvfp4_a_->native_handle(), plan.layB,
-                           &eff_beta,
-                           c_dst, plan.layC, c_dst, plan.layC,
-                           &plan.algo, cublaslt_ws_->native_handle(), kWsBytes,
-                           stream_->handle()) != CUBLAS_STATUS_SUCCESS) {
-            return false;
-        }
-        if (need_pad) {
-            if (c_is_f16) {
-                // Only M was padded (N = hn is multiple of 64), so first M*N half elements are contiguous!
-                cudaMemcpyAsync(c_ptr, c_dst, static_cast<std::size_t>(M) * N * sizeof(__half),
-                                cudaMemcpyDeviceToDevice, stream_->handle());
-            } else {
-                const std::size_t out_n = static_cast<std::size_t>(M) * N;
-                si::gpu::k_copy_unpad_f32<<<static_cast<uint32_t>((out_n + 255u) / 256u), 256u, 0, stream_->handle()>>>(
-                    static_cast<const float*>(c_dst),
-                    static_cast<float*>(c_ptr),
-                    M, N, N_pad, beta_v);
-            }
-        }
-        return true;
+        return execute_nvfp4_plan(M, M_pad, N, N_pad, K, c_is_f16,
+                                  nvfp4_b_->native_handle(), nvfp4_b_sf_->native_handle(),
+                                  nvfp4_a_->native_handle(), nvfp4_a_sf_->native_handle(),
+                                  c_ptr, alpha_v, beta_v, need_pad, kWsBytes);
     }
 #endif
 
@@ -5557,6 +5393,48 @@ private:
         if (plan.layA) cublasLtMatrixLayoutDestroy(plan.layA);
         if (plan.desc) cublasLtMatmulDescDestroy(plan.desc);
         return nullptr;
+    }
+
+    bool execute_nvfp4_plan(uint32_t M, uint32_t M_pad, uint32_t N, uint32_t N_pad, uint32_t K,
+                            bool c_is_f16,
+                            const void* a_mat, const void* a_sc_ptr,
+                            const void* b_mat, const void* b_sc_ptr,
+                            void* c_ptr, float alpha_v, float beta_v,
+                            bool need_pad, std::size_t ws_bytes) {
+        void* c_dst = need_pad ? nvfp4_c_pad_->native_handle() : c_ptr;
+        const bool tune_ok = (need_pad || beta_v == 0.0f);
+        Nvfp4Plan* plan_ptr = get_or_create_nvfp4_plan(
+            M_pad, N_pad, K, c_is_f16, a_mat, a_sc_ptr, b_mat, b_sc_ptr, c_dst, ws_bytes, tune_ok);
+        if (!plan_ptr) return false;
+        Nvfp4Plan& plan = *plan_ptr;
+        if (plan.a_sf_ptr != a_sc_ptr) {
+            (void)cublasLtMatmulDescSetAttribute(plan.desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &a_sc_ptr, sizeof(a_sc_ptr));
+            plan.a_sf_ptr = a_sc_ptr;
+        }
+        if (plan.b_sf_ptr != b_sc_ptr) {
+            (void)cublasLtMatmulDescSetAttribute(plan.desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &b_sc_ptr, sizeof(b_sc_ptr));
+            plan.b_sf_ptr = b_sc_ptr;
+        }
+        const float eff_beta = need_pad ? 0.0f : beta_v;
+        if (cublasLtMatmul(cublaslt_, plan.desc, &alpha_v,
+                           a_mat, plan.layA, b_mat, plan.layB, &eff_beta,
+                           c_dst, plan.layC, c_dst, plan.layC,
+                           &plan.algo, cublaslt_ws_->native_handle(), ws_bytes,
+                           stream_->handle()) != CUBLAS_STATUS_SUCCESS) {
+            return false;
+        }
+        if (need_pad) {
+            if (c_is_f16) {
+                cudaMemcpyAsync(c_ptr, c_dst, static_cast<std::size_t>(M) * N * sizeof(__half),
+                                cudaMemcpyDeviceToDevice, stream_->handle());
+            } else {
+                const std::size_t out_n = static_cast<std::size_t>(M) * N;
+                si::gpu::k_copy_unpad_f32<<<static_cast<uint32_t>((out_n + 255u) / 256u), 256u, 0, stream_->handle()>>>(
+                    static_cast<const float*>(c_dst), static_cast<float*>(c_ptr),
+                    M, N, N_pad, beta_v);
+            }
+        }
+        return true;
     }
 #endif
     std::unordered_map<uint64_t, Nvfp4Plan> nvfp4_plan_cache_;

@@ -10920,21 +10920,23 @@ inline bool launch_ggml_gemm(DType dt, StreamT stream, GpuMmaKind mma_kind,
 #endif
             return true;
         }
+#define SI_LAUNCH_MB_2_12(M_VAL, KERNEL, GRD, BLK, STRM, ...) \
+    switch (M_VAL) { \
+        case 2u:  KERNEL<2u><<<GRD, BLK, 0, STRM>>>(__VA_ARGS__); return true; \
+        case 3u:  KERNEL<3u><<<GRD, BLK, 0, STRM>>>(__VA_ARGS__); return true; \
+        case 4u:  KERNEL<4u><<<GRD, BLK, 0, STRM>>>(__VA_ARGS__); return true; \
+        case 5u:  KERNEL<5u><<<GRD, BLK, 0, STRM>>>(__VA_ARGS__); return true; \
+        case 6u:  KERNEL<6u><<<GRD, BLK, 0, STRM>>>(__VA_ARGS__); return true; \
+        case 7u:  KERNEL<7u><<<GRD, BLK, 0, STRM>>>(__VA_ARGS__); return true; \
+        case 8u:  KERNEL<8u><<<GRD, BLK, 0, STRM>>>(__VA_ARGS__); return true; \
+        case 9u:  KERNEL<9u><<<GRD, BLK, 0, STRM>>>(__VA_ARGS__); return true; \
+        case 10u: KERNEL<10u><<<GRD, BLK, 0, STRM>>>(__VA_ARGS__); return true; \
+        case 11u: KERNEL<11u><<<GRD, BLK, 0, STRM>>>(__VA_ARGS__); return true; \
+        case 12u: KERNEL<12u><<<GRD, BLK, 0, STRM>>>(__VA_ARGS__); return true; \
+        default: break; \
+    }
         if (use_preq && M >= 2u && M <= 12u) {
-            switch (M) {
-                case 2u:  k_gemv_q5_k_mb<2u><<<preq_grd, 128u, 0, stream>>>(q8_scratch, B, C, N, K, rb, alpha, beta); return true;
-                case 3u:  k_gemv_q5_k_mb<3u><<<preq_grd, 128u, 0, stream>>>(q8_scratch, B, C, N, K, rb, alpha, beta); return true;
-                case 4u:  k_gemv_q5_k_mb<4u><<<preq_grd, 128u, 0, stream>>>(q8_scratch, B, C, N, K, rb, alpha, beta); return true;
-                case 5u:  k_gemv_q5_k_mb<5u><<<preq_grd, 128u, 0, stream>>>(q8_scratch, B, C, N, K, rb, alpha, beta); return true;
-                case 6u:  k_gemv_q5_k_mb<6u><<<preq_grd, 128u, 0, stream>>>(q8_scratch, B, C, N, K, rb, alpha, beta); return true;
-                case 7u:  k_gemv_q5_k_mb<7u><<<preq_grd, 128u, 0, stream>>>(q8_scratch, B, C, N, K, rb, alpha, beta); return true;
-                case 8u:  k_gemv_q5_k_mb<8u><<<preq_grd, 128u, 0, stream>>>(q8_scratch, B, C, N, K, rb, alpha, beta); return true;
-                case 9u:  k_gemv_q5_k_mb<9u><<<preq_grd, 128u, 0, stream>>>(q8_scratch, B, C, N, K, rb, alpha, beta); return true;
-                case 10u: k_gemv_q5_k_mb<10u><<<preq_grd, 128u, 0, stream>>>(q8_scratch, B, C, N, K, rb, alpha, beta); return true;
-                case 11u: k_gemv_q5_k_mb<11u><<<preq_grd, 128u, 0, stream>>>(q8_scratch, B, C, N, K, rb, alpha, beta); return true;
-                case 12u: k_gemv_q5_k_mb<12u><<<preq_grd, 128u, 0, stream>>>(q8_scratch, B, C, N, K, rb, alpha, beta); return true;
-                default: break;
-            }
+            SI_LAUNCH_MB_2_12(M, k_gemv_q5_k_mb, preq_grd, 128u, stream, q8_scratch, B, C, N, K, rb, alpha, beta)
         }
     }
     if (rad_ty == RAD_GG_Q6_K && (K & 255u) == 0u && use_preq) {
@@ -10951,38 +10953,15 @@ inline bool launch_ggml_gemm(DType dt, StreamT stream, GpuMmaKind mma_kind,
             return true;
         }
         if (M >= 2u && M <= 12u) {
-            switch (M) {
-                case 2u:  k_gemv_q6_k_mb<2u><<<preq_grd, 128u, 0, stream>>>(q8_scratch, B, C, N, K, rb, alpha, beta); return true;
-                case 3u:  k_gemv_q6_k_mb<3u><<<preq_grd, 128u, 0, stream>>>(q8_scratch, B, C, N, K, rb, alpha, beta); return true;
-                case 4u:  k_gemv_q6_k_mb<4u><<<preq_grd, 128u, 0, stream>>>(q8_scratch, B, C, N, K, rb, alpha, beta); return true;
-                case 5u:  k_gemv_q6_k_mb<5u><<<preq_grd, 128u, 0, stream>>>(q8_scratch, B, C, N, K, rb, alpha, beta); return true;
-                case 6u:  k_gemv_q6_k_mb<6u><<<preq_grd, 128u, 0, stream>>>(q8_scratch, B, C, N, K, rb, alpha, beta); return true;
-                case 7u:  k_gemv_q6_k_mb<7u><<<preq_grd, 128u, 0, stream>>>(q8_scratch, B, C, N, K, rb, alpha, beta); return true;
-                case 8u:  k_gemv_q6_k_mb<8u><<<preq_grd, 128u, 0, stream>>>(q8_scratch, B, C, N, K, rb, alpha, beta); return true;
-                case 9u:  k_gemv_q6_k_mb<9u><<<preq_grd, 128u, 0, stream>>>(q8_scratch, B, C, N, K, rb, alpha, beta); return true;
-                case 10u: k_gemv_q6_k_mb<10u><<<preq_grd, 128u, 0, stream>>>(q8_scratch, B, C, N, K, rb, alpha, beta); return true;
-                case 11u: k_gemv_q6_k_mb<11u><<<preq_grd, 128u, 0, stream>>>(q8_scratch, B, C, N, K, rb, alpha, beta); return true;
-                case 12u: k_gemv_q6_k_mb<12u><<<preq_grd, 128u, 0, stream>>>(q8_scratch, B, C, N, K, rb, alpha, beta); return true;
-                default: break;
-            }
+            SI_LAUNCH_MB_2_12(M, k_gemv_q6_k_mb, preq_grd, 128u, stream, q8_scratch, B, C, N, K, rb, alpha, beta)
         }
     }
     if (rad_ty == RAD_GG_Q4_0 && (K & 31u) == 0u && use_preq && M >= 1u && M <= 12u) {
-        switch (M) {
-            case 1u:  k_gemv_q4_0_mb<1u><<<preq_grd, 128u, 0, stream>>>(q8_scratch, B, C, N, K, rb, alpha, beta); return true;
-            case 2u:  k_gemv_q4_0_mb<2u><<<preq_grd, 128u, 0, stream>>>(q8_scratch, B, C, N, K, rb, alpha, beta); return true;
-            case 3u:  k_gemv_q4_0_mb<3u><<<preq_grd, 128u, 0, stream>>>(q8_scratch, B, C, N, K, rb, alpha, beta); return true;
-            case 4u:  k_gemv_q4_0_mb<4u><<<preq_grd, 128u, 0, stream>>>(q8_scratch, B, C, N, K, rb, alpha, beta); return true;
-            case 5u:  k_gemv_q4_0_mb<5u><<<preq_grd, 128u, 0, stream>>>(q8_scratch, B, C, N, K, rb, alpha, beta); return true;
-            case 6u:  k_gemv_q4_0_mb<6u><<<preq_grd, 128u, 0, stream>>>(q8_scratch, B, C, N, K, rb, alpha, beta); return true;
-            case 7u:  k_gemv_q4_0_mb<7u><<<preq_grd, 128u, 0, stream>>>(q8_scratch, B, C, N, K, rb, alpha, beta); return true;
-            case 8u:  k_gemv_q4_0_mb<8u><<<preq_grd, 128u, 0, stream>>>(q8_scratch, B, C, N, K, rb, alpha, beta); return true;
-            case 9u:  k_gemv_q4_0_mb<9u><<<preq_grd, 128u, 0, stream>>>(q8_scratch, B, C, N, K, rb, alpha, beta); return true;
-            case 10u: k_gemv_q4_0_mb<10u><<<preq_grd, 128u, 0, stream>>>(q8_scratch, B, C, N, K, rb, alpha, beta); return true;
-            case 11u: k_gemv_q4_0_mb<11u><<<preq_grd, 128u, 0, stream>>>(q8_scratch, B, C, N, K, rb, alpha, beta); return true;
-            case 12u: k_gemv_q4_0_mb<12u><<<preq_grd, 128u, 0, stream>>>(q8_scratch, B, C, N, K, rb, alpha, beta); return true;
-            default: break;
+        if (M == 1u) {
+            k_gemv_q4_0_mb<1u><<<preq_grd, 128u, 0, stream>>>(q8_scratch, B, C, N, K, rb, alpha, beta);
+            return true;
         }
+        SI_LAUNCH_MB_2_12(M, k_gemv_q4_0_mb, preq_grd, 128u, stream, q8_scratch, B, C, N, K, rb, alpha, beta)
     }
     if (rad_ty == RAD_GG_Q8_0 && (K & 31u) == 0u && use_preq) {
         if (M == 1u) {
@@ -11024,20 +11003,7 @@ inline bool launch_ggml_gemm(DType dt, StreamT stream, GpuMmaKind mma_kind,
             }
 #endif
 
-            switch (M) {
-                case 2u:  k_gemv_q8_0_mb<2u><<<preq_grd, 128u, 0, stream>>>(q8_scratch, B, C, N, K, rb, alpha, beta); return true;
-                case 3u:  k_gemv_q8_0_mb<3u><<<preq_grd, 128u, 0, stream>>>(q8_scratch, B, C, N, K, rb, alpha, beta); return true;
-                case 4u:  k_gemv_q8_0_mb<4u><<<preq_grd, 128u, 0, stream>>>(q8_scratch, B, C, N, K, rb, alpha, beta); return true;
-                case 5u:  k_gemv_q8_0_mb<5u><<<preq_grd, 128u, 0, stream>>>(q8_scratch, B, C, N, K, rb, alpha, beta); return true;
-                case 6u:  k_gemv_q8_0_mb<6u><<<preq_grd, 128u, 0, stream>>>(q8_scratch, B, C, N, K, rb, alpha, beta); return true;
-                case 7u:  k_gemv_q8_0_mb<7u><<<preq_grd, 128u, 0, stream>>>(q8_scratch, B, C, N, K, rb, alpha, beta); return true;
-                case 8u:  k_gemv_q8_0_mb<8u><<<preq_grd, 128u, 0, stream>>>(q8_scratch, B, C, N, K, rb, alpha, beta); return true;
-                case 9u:  k_gemv_q8_0_mb<9u><<<preq_grd, 128u, 0, stream>>>(q8_scratch, B, C, N, K, rb, alpha, beta); return true;
-                case 10u: k_gemv_q8_0_mb<10u><<<preq_grd, 128u, 0, stream>>>(q8_scratch, B, C, N, K, rb, alpha, beta); return true;
-                case 11u: k_gemv_q8_0_mb<11u><<<preq_grd, 128u, 0, stream>>>(q8_scratch, B, C, N, K, rb, alpha, beta); return true;
-                case 12u: k_gemv_q8_0_mb<12u><<<preq_grd, 128u, 0, stream>>>(q8_scratch, B, C, N, K, rb, alpha, beta); return true;
-                default: break;
-            }
+            SI_LAUNCH_MB_2_12(M, k_gemv_q8_0_mb, preq_grd, 128u, stream, q8_scratch, B, C, N, K, rb, alpha, beta)
         }
     }
 
@@ -11114,21 +11080,13 @@ inline bool launch_ggml_q8_0_multi(StreamT stream, const float* A,
     }
     const std::size_t rb = static_cast<std::size_t>(n_u) * 34u;
     const uint32_t grd = (total_N + 3u) / 4u;
-    switch (M) {
-        case 1u:  k_gemv_q8_0_multi_m1<<<grd, 128u, 0, stream>>>(q8_scratch, desc, K, rb); return true;
-        case 2u:  k_gemv_q8_0_multi_mb<2u><<<grd, 128u, 0, stream>>>(q8_scratch, desc, K, rb); return true;
-        case 3u:  k_gemv_q8_0_multi_mb<3u><<<grd, 128u, 0, stream>>>(q8_scratch, desc, K, rb); return true;
-        case 4u:  k_gemv_q8_0_multi_mb<4u><<<grd, 128u, 0, stream>>>(q8_scratch, desc, K, rb); return true;
-        case 5u:  k_gemv_q8_0_multi_mb<5u><<<grd, 128u, 0, stream>>>(q8_scratch, desc, K, rb); return true;
-        case 6u:  k_gemv_q8_0_multi_mb<6u><<<grd, 128u, 0, stream>>>(q8_scratch, desc, K, rb); return true;
-        case 7u:  k_gemv_q8_0_multi_mb<7u><<<grd, 128u, 0, stream>>>(q8_scratch, desc, K, rb); return true;
-        case 8u:  k_gemv_q8_0_multi_mb<8u><<<grd, 128u, 0, stream>>>(q8_scratch, desc, K, rb); return true;
-        case 9u:  k_gemv_q8_0_multi_mb<9u><<<grd, 128u, 0, stream>>>(q8_scratch, desc, K, rb); return true;
-        case 10u: k_gemv_q8_0_multi_mb<10u><<<grd, 128u, 0, stream>>>(q8_scratch, desc, K, rb); return true;
-        case 11u: k_gemv_q8_0_multi_mb<11u><<<grd, 128u, 0, stream>>>(q8_scratch, desc, K, rb); return true;
-        case 12u: k_gemv_q8_0_multi_mb<12u><<<grd, 128u, 0, stream>>>(q8_scratch, desc, K, rb); return true;
-        default:  return false;
+    if (M == 1u) {
+        k_gemv_q8_0_multi_m1<<<grd, 128u, 0, stream>>>(q8_scratch, desc, K, rb);
+        return true;
     }
+    SI_LAUNCH_MB_2_12(M, k_gemv_q8_0_multi_mb, grd, 128u, stream, q8_scratch, desc, K, rb)
+    return false;
+#undef SI_LAUNCH_MB_2_12
 }
 
 template <typename StreamT>

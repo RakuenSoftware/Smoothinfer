@@ -818,24 +818,8 @@ public:
             }
         }
 
-        VkExternalMemoryBufferCreateInfo ext_buf_info{};
-        ext_buf_info.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO;
-        ext_buf_info.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
-
-        VkBufferCreateInfo bci{};
-        bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-        bci.pNext = want_dmabuf ? &ext_buf_info : nullptr;
-        bci.size = vk_alloc_size;
-        bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
-                    VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
-                    VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-        bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-
         VkBuffer buf = VK_NULL_HANDLE;
-        VkResult r = vkCreateBuffer(device_, &bci, nullptr, &buf);
-        if (r != VK_SUCCESS) {
-            return Status::out_of_memory("vkCreateBuffer failed: " + vk_result_str(r));
-        }
+        if (Status cst = create_vk_buffer(vk_alloc_size, want_dmabuf, buf, nullptr); !cst) return cst;
 
         VkMemoryRequirements req{};
         vkGetBufferMemoryRequirements(device_, buf, &req);
@@ -918,7 +902,7 @@ public:
         }
 
         VkDeviceMemory mem = VK_NULL_HANDLE;
-        r = vkAllocateMemory(device_, &mai, nullptr, &mem);
+        VkResult r = vkAllocateMemory(device_, &mai, nullptr, &mem);
         if (r != VK_SUCCESS && fallback_mem_type != UINT32_MAX && fallback_mem_type != mem_type) {
             mai.memoryTypeIndex = fallback_mem_type;
             r = vkAllocateMemory(device_, &mai, nullptr, &mem);
@@ -971,24 +955,10 @@ public:
             return Status::device_error("vkGetMemoryFdPropertiesKHR failed: " + vk_result_str(r));
         }
 
-        VkExternalMemoryBufferCreateInfo ext_buf_info{};
-        ext_buf_info.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO;
-        ext_buf_info.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
-
-        VkBufferCreateInfo bci{};
-        bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-        bci.pNext = &ext_buf_info;
-        bci.size = bytes;
-        bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
-                    VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
-                    VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-        bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-
         VkBuffer buf = VK_NULL_HANDLE;
-        r = vkCreateBuffer(device_, &bci, nullptr, &buf);
-        if (r != VK_SUCCESS) {
+        if (Status cst = create_vk_buffer(bytes, true, buf, "import_dmabuf"); !cst) {
             ::close(dup_fd);
-            return Status::device_error("vkCreateBuffer (import_dmabuf) failed: " + vk_result_str(r));
+            return cst;
         }
 
         VkMemoryRequirements req{};
@@ -1972,12 +1942,13 @@ public:
         auto dn_pipe_or = get_or_create_moe_dn_pipe(d_dt);
         if (!dn_pipe_or) return dn_pipe_or.status();
 
+        const uint32_t moe_rows_wg = moe_quant_wg_y() * 2u;
         struct QGuPush { uint32_t M, H, FF, top_k, gate_dt, up_dt, use_gelu; } qgpc{
             p.M, p.H, p.FF, p.top_k, g_dt, u_dt, p.gelu ? 1u : 0u
         };
         Status st = dispatch_compute(**gu_pipe_or,
                                      {&x, top_ids_buf, &gate_exps, &up_exps, moe_act_.get(), iq_lut_buf_.get()},
-                                     &qgpc, sizeof(qgpc), (p.FF + 7u) / 8u, p.top_k, p.M, 1u << 4);
+                                     &qgpc, sizeof(qgpc), (p.FF + moe_rows_wg - 1u) / moe_rows_wg, p.top_k, p.M, 1u << 4);
         if (!st) return st;
 
         const uint32_t sh_dt = has_shexp ? shader_dtype_code(p.shexp_dtype) : 0u;
@@ -2011,7 +1982,7 @@ public:
                 QGuPush sh_qgpc{p.M, p.H, p.shexp_ff, 1u, sh_dt, sh_dt, p.gelu ? 1u : 0u};
                 st = dispatch_compute(**sh_gu_or,
                                       {&x, shexp_top_ids_.get(), shexp_gate, shexp_up, shexp_act_.get(), iq_lut_buf_.get()},
-                                      &sh_qgpc, sizeof(sh_qgpc), (p.shexp_ff + 7u) / 8u, 1u, p.M, 1u << 4);
+                                      &sh_qgpc, sizeof(sh_qgpc), (p.shexp_ff + moe_rows_wg - 1u) / moe_rows_wg, 1u, p.M, 1u << 4);
             }
             if (!st) return st;
         }
@@ -2021,7 +1992,7 @@ public:
         };
         st = dispatch_compute(**dn_pipe_or,
                               {moe_act_.get(), top_ids_buf, top_w_buf, &down_exps, &out, iq_lut_buf_.get()},
-                              &qdpc, sizeof(qdpc), (p.H + 7u) / 8u, p.M, 1u, 1u << 4);
+                              &qdpc, sizeof(qdpc), (p.H + moe_rows_wg - 1u) / moe_rows_wg, p.M, 1u, 1u << 4);
         if (!st || !has_shexp) return st;
 
         auto sh_dn_or = get_or_create_moe_dn_pipe(sh_dt);
@@ -2029,7 +2000,7 @@ public:
         QDnPush sh_qdpc{p.M, p.H, p.shexp_ff, 1u, sh_dt, 1u};
         return dispatch_compute(**sh_dn_or,
                                 {shexp_act_.get(), shexp_top_ids_.get(), shexp_top_w_.get(), shexp_down, &out, iq_lut_buf_.get()},
-                                &sh_qdpc, sizeof(sh_qdpc), (p.H + 7u) / 8u, p.M, 1u, 1u << 4);
+                                &sh_qdpc, sizeof(sh_qdpc), (p.H + moe_rows_wg - 1u) / moe_rows_wg, p.M, 1u, 1u << 4);
     }
 
 private:
@@ -2538,13 +2509,42 @@ private:
     std::unordered_map<uint64_t, PipelineBundle> moe_gu_quant_pipes_;
     std::unordered_map<uint32_t, PipelineBundle> moe_dn_quant_pipes_;
 
+    uint32_t moe_quant_wg_y() const noexcept {
+        // 8 subgroups/WG on SIMD8/16 Intel Xe hits 100% subslice thread occupancy (56/8=7 WGs) and halves SLM LUT reloads.
+        return (gemv_sg_ <= 16u) ? 8u : 4u;
+    }
+
+    Status create_vk_buffer(std::size_t size, bool want_dmabuf, VkBuffer& out_buf, const char* err_ctx) const {
+        VkExternalMemoryBufferCreateInfo ext_buf_info{};
+        ext_buf_info.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO;
+        ext_buf_info.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+
+        VkBufferCreateInfo bci{};
+        bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        bci.pNext = want_dmabuf ? &ext_buf_info : nullptr;
+        bci.size = size;
+        bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                    VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                    VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+
+        const VkResult r = vkCreateBuffer(device_, &bci, nullptr, &out_buf);
+        if (r != VK_SUCCESS) {
+            if (err_ctx) {
+                return Status::device_error(std::string("vkCreateBuffer (") + err_ctx + ") failed: " + vk_result_str(r));
+            }
+            return Status::out_of_memory("vkCreateBuffer failed: " + vk_result_str(r));
+        }
+        return Status::ok();
+    }
+
     StatusOr<const PipelineBundle*> get_or_create_moe_gu_pipe(uint32_t g_dt, uint32_t u_dt) {
         const uint64_t key = (static_cast<uint64_t>(g_dt) << 32u) | u_dt;
         std::lock_guard<std::mutex> lock(queue_mutex_);
         if (auto it = moe_gu_quant_pipes_.find(key); it != moe_gu_quant_pipes_.end()) return &it->second;
         PipelineBundle pb{};
         Status st = create_pipeline(spirv::moe_gate_up_act_quant_spv, spirv::moe_gate_up_act_quant_spv_words,
-                                    6, 28, pb, gemv_sg_, {{1u, gemv_sg_}, {2u, g_dt}, {3u, u_dt}});
+                                    6, 28, pb, gemv_sg_, {{1u, gemv_sg_}, {2u, g_dt}, {3u, u_dt}, {4u, moe_quant_wg_y()}});
         if (!st) return st;
         auto [it, _] = moe_gu_quant_pipes_.emplace(key, pb);
         return &it->second;
@@ -2555,7 +2555,7 @@ private:
         if (auto it = moe_dn_quant_pipes_.find(d_dt); it != moe_dn_quant_pipes_.end()) return &it->second;
         PipelineBundle pb{};
         Status st = create_pipeline(spirv::moe_down_reduce_quant_spv, spirv::moe_down_reduce_quant_spv_words,
-                                    6, 24, pb, gemv_sg_, {{1u, gemv_sg_}, {2u, d_dt}});
+                                    6, 24, pb, gemv_sg_, {{1u, gemv_sg_}, {2u, d_dt}, {4u, moe_quant_wg_y()}});
         if (!st) return st;
         auto [it, _] = moe_dn_quant_pipes_.emplace(d_dt, pb);
         return &it->second;

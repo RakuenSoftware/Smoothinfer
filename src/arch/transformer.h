@@ -605,6 +605,7 @@ private:
         std::span<const int32_t> tokens, uint32_t pos_offset);
     StatusOr<BufferPtr> forward_logits_device_batch(
         std::span<const int32_t> tokens, uint32_t pos_offset);
+    std::vector<float> project_jina_vec(const float* row) const;
 
     // Hyper-Connection read/write helpers (on-device GPU fast path + automatic CPU fallback).
     Status run_hc_read(Device& dev, Buffer& h_wide, const HcWeights& hc,

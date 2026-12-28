@@ -7,7 +7,7 @@
 // - Shares 8x vec4 activation loads across 2 output columns; reduces all top_k experts in registers.
 // - Caches IQ3_XXS / IQ4_XS LUTs in shared memory only when specialized dtype needs them.
 // Grid = ((H + 7) / 8, M, 1).
-layout(local_size_x = 32, local_size_x_id = 1, local_size_y = 4, local_size_z = 1) in;
+layout(local_size_x = 32, local_size_x_id = 1, local_size_y = 4, local_size_y_id = 4, local_size_z = 1) in;
 layout(constant_id = 2) const uint SPEC_DOWN_DT = 0u;
 
 layout(set = 0, binding = 0) readonly buffer BufAct    { vec4  Act4[]; };
@@ -44,7 +44,7 @@ void main() {
     if (need_iq3 || need_iq4) {
         uint tid  = ly * gl_WorkGroupSize.x + lane;
         if (need_iq3) {
-            uint wg_n = gl_WorkGroupSize.x * 4u;
+            uint wg_n = gl_WorkGroupSize.x * gl_WorkGroupSize.y;
             for (uint i = tid; i < 256u; i += wg_n) sGrid[i] = LUT[3616u + i];
             if (tid < 32u) sKsign[tid] = LUT[tid];
         }
@@ -52,7 +52,7 @@ void main() {
         barrier();
     }
 
-    uint n0 = (gl_WorkGroupID.x * 4u + ly) * 2u;
+    uint n0 = (gl_WorkGroupID.x * gl_WorkGroupSize.y + ly) * 2u;
     uint m  = gl_WorkGroupID.y;
     if (n0 >= pc.H || m >= pc.M) return;
 
