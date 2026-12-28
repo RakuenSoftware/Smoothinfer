@@ -1,0 +1,92 @@
+#version 450
+#extension GL_GOOGLE_include_directive : enable
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Unified Vulkan Stacked-Expert Quantized Down-Proj + Weighted Top-K Reduction (Q8_0/Q4_K/Q5_K/Q6_K/IQ4_XS/IQ3_XXS):
+// - 2 output rows per subgroup (8 rows/WG), SIMD8/16/32/64 via specialization constant local_size_x_id=1.
+// - Shares 8x vec4 activation loads across 2 output columns; reduces all top_k experts in registers.
+// Grid = ((H + 7) / 8, M, 1).
+layout(local_size_x = 32, local_size_x_id = 1, local_size_y = 4, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer BufAct    { vec4  Act4[]; };
+layout(set = 0, binding = 1) readonly buffer BufTopIds { int   TopIds[]; };
+layout(set = 0, binding = 2) readonly buffer BufTopW   { float TopW[]; };
+layout(set = 0, binding = 3) readonly buffer BufDown   { uint  Down[]; };
+layout(set = 0, binding = 4) buffer BufOut             { float Out[]; };
+layout(set = 0, binding = 5) readonly buffer BufLut    { uint  LUT[]; };
+
+layout(push_constant) uniform Push {
+    uint M;
+    uint H;
+    uint FF;
+    uint top_k;
+    uint down_dt;
+    uint accumulate;
+} pc;
+
+shared uint sGrid[256];
+shared uint sKsign[32];
+
+#define SI_VK_MOE_QUANT_UNIT
+#include "quant_common.glsl"
+
+SI_DEFINE_QUANT_UNIT_DOT(dot_down_unit, Down)
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint ly   = gl_LocalInvocationID.y;
+    if (pc.down_dt == 22u) {
+        uint tid  = ly * gl_WorkGroupSize.x + lane;
+        uint wg_n = gl_WorkGroupSize.x * 4u;
+        for (uint i = tid; i < 256u; i += wg_n) sGrid[i] = LUT[3616u + i];
+        if (tid < 32u) sKsign[tid] = LUT[tid];
+        barrier();
+    }
+
+    uint n0 = (gl_WorkGroupID.x * 4u + ly) * 2u;
+    uint m  = gl_WorkGroupID.y;
+    if (n0 >= pc.H || m >= pc.M) return;
+
+    bool has1    = (n0 + 1u < pc.H);
+    uint d_rb    = quant_row_bytes(pc.down_dt, pc.FF);
+    uint n_units = pc.FF >> 5u;
+    uint ff4     = pc.FF >> 2u;
+    bool need_sa = (pc.down_dt == 5u || pc.down_dt == 9u);
+
+    float tot0 = 0.0, tot1 = 0.0;
+    for (uint k = 0u; k < pc.top_k; ++k) {
+        int eid = TopIds[m * pc.top_k + k];
+        if (eid < 0) continue;
+        float ew = TopW[m * pc.top_k + k];
+        uint base0 = (uint(eid) * pc.H + n0) * d_rb;
+        uint base1 = has1 ? (base0 + d_rb) : base0;
+        uint a_row = (m * pc.top_k + k) * ff4;
+
+        float acc0 = 0.0, acc1 = 0.0;
+        for (uint unit = lane; unit < n_units; unit += gl_WorkGroupSize.x) {
+            uint ab = a_row + (unit << 3u);
+            vec4 x0 = Act4[ab + 0u], x1 = Act4[ab + 1u], x2 = Act4[ab + 2u], x3 = Act4[ab + 3u];
+            vec4 x4 = Act4[ab + 4u], x5 = Act4[ab + 5u], x6 = Act4[ab + 6u], x7 = Act4[ab + 7u];
+            float sa = 0.0;
+            if (need_sa) {
+                vec4 xs = (x0 + x1) + (x2 + x3) + (x4 + x5) + (x6 + x7);
+                sa = (xs.x + xs.y) + (xs.z + xs.w);
+            }
+            acc0 += dot_down_unit(pc.down_dt, base0, unit, x0, x1, x2, x3, x4, x5, x6, x7, sa);
+            if (has1) {
+                acc1 += dot_down_unit(pc.down_dt, base1, unit, x0, x1, x2, x3, x4, x5, x6, x7, sa);
+            }
+        }
+        tot0 = fma(ew, subgroupAdd(acc0), tot0);
+        if (has1) tot1 = fma(ew, subgroupAdd(acc1), tot1);
+    }
+
+    if (lane == 0u) {
+        uint idx0 = m * pc.H + n0;
+        Out[idx0] = (pc.accumulate != 0u) ? (Out[idx0] + tot0) : tot0;
+        if (has1) {
+            uint idx1 = idx0 + 1u;
+            Out[idx1] = (pc.accumulate != 0u) ? (Out[idx1] + tot1) : tot1;
+        }
+    }
+}

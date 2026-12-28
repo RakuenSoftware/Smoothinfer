@@ -1,0 +1,120 @@
+#version 450
+#extension GL_GOOGLE_include_directive : enable
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+
+// Peak-Bandwidth Packed-FP16 Multi-Row Q5_K GEMV (M = 4..8 on WMMA GPUs; all M >= 4 on non-WMMA GPUs):
+// - 2 cols/subgroup coalesced 128-bit uvec4 B4[] (11 uvec4/block = 176B).
+// - Unpacks 16 Q5_K weights/col ONCE into 8 packed f16vec2 via 0x64006400u trick, then FMAs across SPEC_M.
+layout(local_size_x = 32, local_size_x_id = 1, local_size_y = 4, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint SPEC_M = 5u;
+
+layout(set = 0, binding = 0) readonly buffer BufA { uvec4 A16[]; };
+layout(set = 0, binding = 1) readonly buffer BufB { uvec4 B4[]; };
+layout(set = 0, binding = 2) buffer BufC { float C[]; };
+
+layout(push_constant) uniform Push {
+    uint M;
+    uint N;
+    uint K;
+    uint b_dtype;
+    float alpha;
+    float beta;
+} pc;
+
+#define SI_VK_FP16_HELPERS
+#include "quant_common.glsl"
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint ly   = gl_LocalInvocationID.y;
+    uint col0 = (gl_WorkGroupID.x * 4u + ly) * 2u;
+    uint m_base = gl_WorkGroupID.y * SPEC_M;
+    if (col0 >= pc.N || m_base >= pc.M) return;
+    bool has1 = (col0 + 1u < pc.N);
+
+    uint n_units = pc.K >> 5u;
+    uint nb      = pc.K >> 8u;
+    uint k8      = pc.K >> 3u;
+    uint row_v4  = nb * 11u;
+    uint base0   = col0 * row_v4;
+    uint base1   = has1 ? (base0 + row_v4) : base0;
+
+    float acc0[SPEC_M];
+    float acc1[SPEC_M];
+    for (uint m = 0u; m < SPEC_M; ++m) { acc0[m] = 0.0; acc1[m] = 0.0; }
+
+    for (uint unit = lane; unit < n_units; unit += gl_WorkGroupSize.x) {
+        uint blk = unit >> 3u;
+        uint u   = unit & 7u;
+        uint sh  = (u & 1u) * 4u;
+        uint b0  = base0 + blk * 11u;
+        uint b1  = base1 + blk * 11u;
+
+        uvec4 h0 = B4[b0]; uvec4 h1 = B4[b1];
+        vec2 dd0 = unpackHalf2x16(h0.x); vec2 dd1 = unpackHalf2x16(h1.x);
+        uint sc0, mn0, sc1, mn1;
+        get_scale_min_k4_words(u, h0.y, h0.z, h0.w, sc0, mn0);
+        get_scale_min_k4_words(u, h1.y, h1.z, h1.w, sc1, mn1);
+        f16vec2 hds0 = f16vec2(float16_t(dd0.x * float(sc0)));
+        f16vec2 hdm0 = f16vec2(float16_t(-dd0.y * float(mn0)));
+        f16vec2 hds1 = f16vec2(float16_t(dd1.x * float(sc1)));
+        f16vec2 hdm1 = f16vec2(float16_t(-dd1.y * float(mn1)));
+
+        uint q_off = 3u + (u >> 1u) * 2u;
+        uint a_off = unit << 2u;
+
+        for (uint half_i = 0u; half_i < 2u; ++half_i) {
+            uvec4 q0  = B4[b0 + q_off + half_i] >> sh;
+            uvec4 q1  = B4[b1 + q_off + half_i] >> sh;
+            uvec4 qh0 = B4[b0 + 1u + half_i];
+            uvec4 qh1 = B4[b1 + 1u + half_i];
+
+            f16vec2 a0, a1, a2, a3, a4, a5, a6, a7;
+            f16vec2 c0, c1, c2, c3, c4, c5, c6, c7;
+            unpack_q5_h2(q0.x, qh0.x, u, hds0, hdm0, a0, a1); unpack_q5_h2(q0.y, qh0.y, u, hds0, hdm0, a2, a3);
+            unpack_q5_h2(q0.z, qh0.z, u, hds0, hdm0, a4, a5); unpack_q5_h2(q0.w, qh0.w, u, hds0, hdm0, a6, a7);
+            unpack_q5_h2(q1.x, qh1.x, u, hds1, hdm1, c0, c1); unpack_q5_h2(q1.y, qh1.y, u, hds1, hdm1, c2, c3);
+            unpack_q5_h2(q1.z, qh1.z, u, hds1, hdm1, c4, c5); unpack_q5_h2(q1.w, qh1.w, u, hds1, hdm1, c6, c7);
+
+            uint a_base = a_off + (half_i << 1u);
+            for (uint m = 0u; m < SPEC_M; ++m) {
+                uint ab = min(m_base + m, pc.M - 1u) * k8 + a_base;
+                uvec4 xv0 = A16[ab + 0u];
+                uvec4 xv1 = A16[ab + 1u];
+                f16vec2 x0 = bits_to_f16x2(xv0.x), x1 = bits_to_f16x2(xv0.y);
+                f16vec2 x2 = bits_to_f16x2(xv0.z), x3 = bits_to_f16x2(xv0.w);
+                f16vec2 x4 = bits_to_f16x2(xv1.x), x5 = bits_to_f16x2(xv1.y);
+                f16vec2 x6 = bits_to_f16x2(xv1.z), x7 = bits_to_f16x2(xv1.w);
+
+                vec2 s0 = vec2(x0) * vec2(a0);
+                s0 = fma(vec2(x1), vec2(a1), s0); s0 = fma(vec2(x2), vec2(a2), s0); s0 = fma(vec2(x3), vec2(a3), s0);
+                s0 = fma(vec2(x4), vec2(a4), s0); s0 = fma(vec2(x5), vec2(a5), s0); s0 = fma(vec2(x6), vec2(a6), s0); s0 = fma(vec2(x7), vec2(a7), s0);
+                acc0[m] += s0.x + s0.y;
+                vec2 s1 = vec2(x0) * vec2(c0);
+                s1 = fma(vec2(x1), vec2(c1), s1); s1 = fma(vec2(x2), vec2(c2), s1); s1 = fma(vec2(x3), vec2(c3), s1);
+                s1 = fma(vec2(x4), vec2(c4), s1); s1 = fma(vec2(x5), vec2(c5), s1); s1 = fma(vec2(x6), vec2(c6), s1); s1 = fma(vec2(x7), vec2(c7), s1);
+                acc1[m] += s1.x + s1.y;
+            }
+        }
+    }
+
+    for (uint m = 0u; m < SPEC_M; ++m) {
+        uint row_m = m_base + m;
+        if (row_m >= pc.M) break;
+        float sum0 = subgroupAdd(acc0[m]);
+        float sum1 = subgroupAdd(acc1[m]);
+        if (lane == 0u) {
+            uint idx0 = row_m * pc.N + col0;
+            float r0 = pc.alpha * sum0;
+            C[idx0] = (pc.beta == 0.0) ? r0 : fma(pc.beta, C[idx0], r0);
+            if (has1) {
+                uint idx1 = idx0 + 1u;
+                float r1 = pc.alpha * sum1;
+                C[idx1] = (pc.beta == 0.0) ? r1 : fma(pc.beta, C[idx1], r1);
+            }
+        }
+    }
+}

@@ -2528,7 +2528,8 @@ void gemm_quant_f32(ThreadPool& pool, const CpuFeatures& features,
     // 4-row blocked Q8_1 integer SIMD decode path (AVX-512 VNNI or AVX2+FMA+F16C):
     // Quantizes activation row(s) ONCE to Q8_1, then shares activation loads across 4 weight rows!
     const bool q8_simd_dtype = (p.b_dtype == DType::Q8_0 || p.b_dtype == DType::Q4_0 ||
-                                p.b_dtype == DType::Q4_K || p.b_dtype == DType::Q5_K || p.b_dtype == DType::Q6_K);
+                                p.b_dtype == DType::Q4_K || p.b_dtype == DType::Q5_K || p.b_dtype == DType::Q6_K ||
+                                p.b_dtype == DType::IQ3_XXS || p.b_dtype == DType::IQ4_XS);
     const bool can_q8_simd = (features.has_avx512_vnni || features.simd == SimdLevel::Avx2Fma || features.simd == SimdLevel::Avx512F);
     if (can_q8_simd && q8_simd_dtype && (p.K % dtype_block_elements(p.b_dtype) == 0) &&
         p.K >= 256u && p.N >= 32u) {
@@ -2739,7 +2740,7 @@ bool gemm_fused_gate_up_silu_f32(ThreadPool& pool, const CpuFeatures& features,
     const bool has_simd = (features.has_avx512_vnni || features.simd == SimdLevel::Avx2Fma || features.simd == SimdLevel::Avx512F);
     auto is_q8_dt = [](DType dt) noexcept {
         return dt == DType::Q8_0 || dt == DType::Q4_0 || dt == DType::Q4_K || dt == DType::Q5_K || dt == DType::Q6_K ||
-               dt == DType::MXFP4 || dt == DType::NVFP4 || dt == DType::NVFP4_SPLIT;
+               dt == DType::IQ3_XXS || dt == DType::IQ4_XS || dt == DType::MXFP4 || dt == DType::NVFP4 || dt == DType::NVFP4_SPLIT;
     };
     auto is_f32_x4_dt = [](DType dt) noexcept {
         return dt == DType::MXFP8 || dt == DType::BF16 || dt == DType::F16;
@@ -2927,7 +2928,7 @@ bool gemm_fused_qkv_f32(ThreadPool& pool, const CpuFeatures& features,
     const bool has_simd = (features.has_avx512_vnni || features.simd == SimdLevel::Avx2Fma || features.simd == SimdLevel::Avx512F);
     auto is_q8_dt = [](DType dt) noexcept {
         return dt == DType::Q8_0 || dt == DType::Q4_0 || dt == DType::Q4_K || dt == DType::Q5_K || dt == DType::Q6_K ||
-               dt == DType::MXFP4 || dt == DType::NVFP4 || dt == DType::NVFP4_SPLIT;
+               dt == DType::IQ3_XXS || dt == DType::IQ4_XS || dt == DType::MXFP4 || dt == DType::NVFP4 || dt == DType::NVFP4_SPLIT;
     };
     auto is_f32_x4_dt = [](DType dt) noexcept {
         return dt == DType::MXFP8 || dt == DType::BF16 || dt == DType::F16;

@@ -1,0 +1,108 @@
+#version 450
+#extension GL_GOOGLE_include_directive : enable
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Specialized Subgroup IQ4_XS GEMV (2 cols/subgroup, 8 cols/WG, SIMD8/16/32/64):
+// - BlockIQ4_XS = 136 bytes per 256 elements (8 units of 32): d(fp16) + scales_h(u16) + scales_l(4B) + qs(128B).
+// - Uses shared kIq4Nl[16] register LUT from quant_common.glsl (0 global LUT loads).
+// - vec4 activation loads shared across 2 output columns (2x fewer A reads) + subgroupAdd reduction.
+layout(local_size_x = 32, local_size_x_id = 1, local_size_y = 4, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer BufA { vec4 A4[]; };
+layout(set = 0, binding = 1) readonly buffer BufB { uint B[]; };
+layout(set = 0, binding = 2) buffer BufC { float C[]; };
+
+layout(push_constant) uniform Push {
+    uint M;
+    uint N;
+    uint K;
+    uint b_dtype;
+    float alpha;
+    float beta;
+} pc;
+
+#include "quant_common.glsl"
+
+float iq4xs_unit(uint boff, uint u,
+                 vec4 x0, vec4 x1, vec4 x2, vec4 x3,
+                 vec4 x4, vec4 x5, vec4 x6, vec4 x7) {
+    // Header bytes [0..7] are always 4-byte aligned (136 % 4 == 0).
+    uint w_base = boff >> 2u;
+    uint h0 = B[w_base];
+    uint h1 = B[w_base + 1u];
+    float d = unpackHalf2x16(h0 & 0xFFFFu).x;
+    uint sh = h0 >> 16u;
+    uint sl_byte = (h1 >> ((u >> 1u) * 8u)) & 0xFFu;
+    uint ls = ((sl_byte >> ((u & 1u) * 4u)) & 0x0Fu) | (((sh >> (2u * u)) & 3u) << 4u);
+    float dl = d * float(int(ls) - 32);
+
+    uint qw = w_base + 2u + (u << 2u);
+    uint q0 = B[qw + 0u];
+    uint q1 = B[qw + 1u];
+    uint q2 = B[qw + 2u];
+    uint q3 = B[qw + 3u];
+
+    vec4 lo0 = vec4(kIq4Nl[q0 & 0xFu], kIq4Nl[(q0 >> 8u) & 0xFu], kIq4Nl[(q0 >> 16u) & 0xFu], kIq4Nl[(q0 >> 24u) & 0xFu]);
+    vec4 lo1 = vec4(kIq4Nl[q1 & 0xFu], kIq4Nl[(q1 >> 8u) & 0xFu], kIq4Nl[(q1 >> 16u) & 0xFu], kIq4Nl[(q1 >> 24u) & 0xFu]);
+    vec4 lo2 = vec4(kIq4Nl[q2 & 0xFu], kIq4Nl[(q2 >> 8u) & 0xFu], kIq4Nl[(q2 >> 16u) & 0xFu], kIq4Nl[(q2 >> 24u) & 0xFu]);
+    vec4 lo3 = vec4(kIq4Nl[q3 & 0xFu], kIq4Nl[(q3 >> 8u) & 0xFu], kIq4Nl[(q3 >> 16u) & 0xFu], kIq4Nl[(q3 >> 24u) & 0xFu]);
+
+    vec4 hi0 = vec4(kIq4Nl[(q0 >> 4u) & 0xFu], kIq4Nl[(q0 >> 12u) & 0xFu], kIq4Nl[(q0 >> 20u) & 0xFu], kIq4Nl[q0 >> 28u]);
+    vec4 hi1 = vec4(kIq4Nl[(q1 >> 4u) & 0xFu], kIq4Nl[(q1 >> 12u) & 0xFu], kIq4Nl[(q1 >> 20u) & 0xFu], kIq4Nl[q1 >> 28u]);
+    vec4 hi2 = vec4(kIq4Nl[(q2 >> 4u) & 0xFu], kIq4Nl[(q2 >> 12u) & 0xFu], kIq4Nl[(q2 >> 20u) & 0xFu], kIq4Nl[q2 >> 28u]);
+    vec4 hi3 = vec4(kIq4Nl[(q3 >> 4u) & 0xFu], kIq4Nl[(q3 >> 12u) & 0xFu], kIq4Nl[(q3 >> 20u) & 0xFu], kIq4Nl[q3 >> 28u]);
+
+    float sq = dot(x0, lo0) + dot(x1, lo1) + dot(x2, lo2) + dot(x3, lo3) +
+               dot(x4, hi0) + dot(x5, hi1) + dot(x6, hi2) + dot(x7, hi3);
+    return sq * dl;
+}
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint ly   = gl_LocalInvocationID.y;
+
+    uint row = gl_WorkGroupID.y;
+    if (row >= pc.M) return;
+
+    uint col0 = (gl_WorkGroupID.x * 4u + ly) * 2u;
+    if (col0 >= pc.N) return;
+    bool has1 = (col0 + 1u < pc.N);
+
+    uint nb = pc.K >> 8u;
+    uint n_units = pc.K >> 5u;
+    uint row_bytes = nb * 136u;
+    uint base0 = col0 * row_bytes;
+    uint base1 = has1 ? (base0 + row_bytes) : base0;
+    uint a4_row = (row * pc.K) >> 2u;
+
+    float acc0 = 0.0;
+    float acc1 = 0.0;
+
+    for (uint unit = lane; unit < n_units; unit += gl_WorkGroupSize.x) {
+        uint ab = a4_row + (unit << 3u);
+        vec4 x0 = A4[ab + 0u], x1 = A4[ab + 1u], x2 = A4[ab + 2u], x3 = A4[ab + 3u];
+        vec4 x4 = A4[ab + 4u], x5 = A4[ab + 5u], x6 = A4[ab + 6u], x7 = A4[ab + 7u];
+
+        uint blk = unit >> 3u;
+        uint u   = unit & 7u;
+        uint blk_off = blk * 136u;
+
+        acc0 += iq4xs_unit(base0 + blk_off, u, x0, x1, x2, x3, x4, x5, x6, x7);
+        if (has1) {
+            acc1 += iq4xs_unit(base1 + blk_off, u, x0, x1, x2, x3, x4, x5, x6, x7);
+        }
+    }
+
+    float sum0 = subgroupAdd(acc0);
+    float sum1 = has1 ? subgroupAdd(acc1) : 0.0;
+    if (lane == 0u) {
+        uint idx0 = row * pc.N + col0;
+        float v0 = pc.alpha * sum0;
+        C[idx0] = (pc.beta == 0.0) ? v0 : fma(pc.beta, C[idx0], v0);
+        if (has1) {
+            uint idx1 = idx0 + 1u;
+            float v1 = pc.alpha * sum1;
+            C[idx1] = (pc.beta == 0.0) ? v1 : fma(pc.beta, C[idx1], v1);
+        }
+    }
+}

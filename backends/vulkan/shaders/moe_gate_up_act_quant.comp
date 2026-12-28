@@ -1,0 +1,103 @@
+#version 450
+#extension GL_GOOGLE_include_directive : enable
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Unified Vulkan Stacked-Expert Quantized Fused Gate + Up + SiLU/GeLU (Q8_0/Q4_K/Q5_K/Q6_K/IQ4_XS/IQ3_XXS):
+// - 2 output rows per subgroup (8 rows/WG), SIMD8/16/32/64 via specialization constant local_size_x_id=1.
+// - Shares 8x vec4 activation loads across BOTH Gate & Up AND BOTH output rows (4x activation reuse).
+// - Caches IQ3_XXS LUTs in shared memory only when gate_dt or up_dt is IQ3_XXS (uniform branch).
+// Grid = ((FF + 7) / 8, top_k, M).
+layout(local_size_x = 32, local_size_x_id = 1, local_size_y = 4, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer BufX      { vec4  X4[]; };
+layout(set = 0, binding = 1) readonly buffer BufTopIds { int   TopIds[]; };
+layout(set = 0, binding = 2) readonly buffer BufGate   { uint  Gate[]; };
+layout(set = 0, binding = 3) readonly buffer BufUp     { uint  Up[]; };
+layout(set = 0, binding = 4) writeonly buffer BufAct   { float Act[]; };
+layout(set = 0, binding = 5) readonly buffer BufLut    { uint  LUT[]; };
+
+layout(push_constant) uniform Push {
+    uint M;
+    uint H;
+    uint FF;
+    uint top_k;
+    uint gate_dt;
+    uint up_dt;
+    uint use_gelu;
+} pc;
+
+shared uint sGrid[256];
+shared uint sKsign[32];
+
+#define SI_VK_MOE_QUANT_UNIT
+#include "quant_common.glsl"
+
+SI_DEFINE_QUANT_UNIT_DOT(dot_gate_unit, Gate)
+SI_DEFINE_QUANT_UNIT_DOT(dot_up_unit, Up)
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint ly   = gl_LocalInvocationID.y;
+    if (pc.gate_dt == 22u || pc.up_dt == 22u) {
+        uint tid  = ly * gl_WorkGroupSize.x + lane;
+        uint wg_n = gl_WorkGroupSize.x * 4u;
+        for (uint i = tid; i < 256u; i += wg_n) sGrid[i] = LUT[3616u + i];
+        if (tid < 32u) sKsign[tid] = LUT[tid];
+        barrier();
+    }
+
+    uint n0 = (gl_WorkGroupID.x * 4u + ly) * 2u;
+    uint k  = gl_WorkGroupID.y;
+    uint m  = gl_WorkGroupID.z;
+    if (n0 >= pc.FF || k >= pc.top_k || m >= pc.M) return;
+
+    bool has1    = (n0 + 1u < pc.FF);
+    uint out_row = (m * pc.top_k + k) * pc.FF;
+    int  eid     = TopIds[m * pc.top_k + k];
+    if (eid < 0) {
+        if (lane == 0u) {
+            Act[out_row + n0] = 0.0;
+            if (has1) Act[out_row + n0 + 1u] = 0.0;
+        }
+        return;
+    }
+
+    uint g_rb = quant_row_bytes(pc.gate_dt, pc.H);
+    uint u_rb = quant_row_bytes(pc.up_dt, pc.H);
+    uint g_base0 = (uint(eid) * pc.FF + n0) * g_rb;
+    uint g_base1 = has1 ? (g_base0 + g_rb) : g_base0;
+    uint u_base0 = (uint(eid) * pc.FF + n0) * u_rb;
+    uint u_base1 = has1 ? (u_base0 + u_rb) : u_base0;
+
+    uint n_units = pc.H >> 5u;
+    uint x4_row  = (m * pc.H) >> 2u;
+    bool need_sa = (pc.gate_dt == 5u || pc.gate_dt == 9u || pc.up_dt == 5u || pc.up_dt == 9u);
+
+    float ag0 = 0.0, au0 = 0.0, ag1 = 0.0, au1 = 0.0;
+    for (uint unit = lane; unit < n_units; unit += gl_WorkGroupSize.x) {
+        uint ab = x4_row + (unit << 3u);
+        vec4 x0 = X4[ab + 0u], x1 = X4[ab + 1u], x2 = X4[ab + 2u], x3 = X4[ab + 3u];
+        vec4 x4 = X4[ab + 4u], x5 = X4[ab + 5u], x6 = X4[ab + 6u], x7 = X4[ab + 7u];
+        float sa = 0.0;
+        if (need_sa) {
+            vec4 xs = (x0 + x1) + (x2 + x3) + (x4 + x5) + (x6 + x7);
+            sa = (xs.x + xs.y) + (xs.z + xs.w);
+        }
+        ag0 += dot_gate_unit(pc.gate_dt, g_base0, unit, x0, x1, x2, x3, x4, x5, x6, x7, sa);
+        au0 += dot_up_unit(pc.up_dt, u_base0, unit, x0, x1, x2, x3, x4, x5, x6, x7, sa);
+        if (has1) {
+            ag1 += dot_gate_unit(pc.gate_dt, g_base1, unit, x0, x1, x2, x3, x4, x5, x6, x7, sa);
+            au1 += dot_up_unit(pc.up_dt, u_base1, unit, x0, x1, x2, x3, x4, x5, x6, x7, sa);
+        }
+    }
+
+    float g0 = subgroupAdd(ag0);
+    float u0 = subgroupAdd(au0);
+    float g1 = has1 ? subgroupAdd(ag1) : 0.0;
+    float u1 = has1 ? subgroupAdd(au1) : 0.0;
+
+    if (lane == 0u) {
+        Act[out_row + n0] = act_gate_mul(g0, u0, pc.use_gelu);
+        if (has1) Act[out_row + n0 + 1u] = act_gate_mul(g1, u1, pc.use_gelu);
+    }
+}

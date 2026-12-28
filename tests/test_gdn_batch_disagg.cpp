@@ -274,6 +274,77 @@ int main() {
               "I6R disaggregated KV transfer is significantly smaller than F32");
     }
 
+    // 4. Verify CpuDevice::op_gdn_step (zero-copy shared ThreadPool, strided qkvz/ba) vs gdn_step_sequential_f32
+    {
+        si::Device* cpu = reg.find_device("cpu:0");
+        check(cpu != nullptr, "cpu:0 available for op_gdn_step parity");
+        if (cpu) {
+            const uint32_t nk = 4u, nv = 8u, hk = 32u, hv = 32u, W = 4u;
+            const uint32_t conv_d = 2u * nk * hk + nv * hv;
+            const uint32_t v_dim = nv * hv;
+            const uint32_t qkvz_stride = conv_d + v_dim;
+            const uint32_t ba_stride = 2u * nv;
+            for (uint32_t T : {1u, 12u, 20u}) {
+                si::GdnLayerState st_ref;
+                st_ref.init(conv_d, W, nk, nv, hk, hv);
+                std::vector<float> qkvz(static_cast<std::size_t>(T) * qkvz_stride);
+                std::vector<float> ba(static_cast<std::size_t>(T) * ba_stride);
+                std::vector<float> qkv_c(static_cast<std::size_t>(T) * conv_d), z_c(static_cast<std::size_t>(T) * v_dim);
+                std::vector<float> b_c(static_cast<std::size_t>(T) * nv), a_c(static_cast<std::size_t>(T) * nv);
+                for (std::size_t i = 0; i < qkvz.size(); ++i) qkvz[i] = std::sin(static_cast<float>(i + T * 7u) * 0.031f) * 0.4f;
+                for (std::size_t i = 0; i < ba.size(); ++i) ba[i] = std::cos(static_cast<float>(i + T * 3u) * 0.071f) * 0.5f;
+                for (uint32_t t = 0; t < T; ++t) {
+                    std::memcpy(qkv_c.data() + t * conv_d, qkvz.data() + t * qkvz_stride, conv_d * sizeof(float));
+                    std::memcpy(z_c.data() + t * v_dim, qkvz.data() + t * qkvz_stride + conv_d, v_dim * sizeof(float));
+                    std::memcpy(b_c.data() + t * nv, ba.data() + t * ba_stride, nv * sizeof(float));
+                    std::memcpy(a_c.data() + t * nv, ba.data() + t * ba_stride + nv, nv * sizeof(float));
+                }
+                std::vector<float> cw(static_cast<std::size_t>(conv_d) * W, 0.25f);
+                std::vector<float> alog(nv, -0.5f), dtb(nv, 0.1f), nw(hv, 1.0f);
+                std::vector<float> out_ref(static_cast<std::size_t>(T) * v_dim, 0.0f);
+                si::GdnStepInputs gin{};
+                gin.seq_len = T; gin.qkv = qkv_c.data(); gin.conv_weight = cw.data();
+                gin.alpha = a_c.data(); gin.a_log = alog.data(); gin.dt_bias = dtb.data();
+                gin.a_is_neg_exp = true; gin.beta_in = b_c.data(); gin.z_gate = z_c.data();
+                gin.norm_weight = nw.data(); gin.norm_eps = 1e-6f; gin.sigmoid_gate = true;
+                si::gdn_step_sequential_f32(st_ref, gin, out_ref.data());
+
+                auto b_qkvz = *cpu->allocate(qkvz.size() * 4), b_ba = *cpu->allocate(ba.size() * 4);
+                auto b_cw = *cpu->allocate(cw.size() * 4), b_al = *cpu->allocate(alog.size() * 4);
+                auto b_dt = *cpu->allocate(dtb.size() * 4), b_nw = *cpu->allocate(nw.size() * 4);
+                auto b_cs = *cpu->allocate(st_ref.conv_state.size() * 4), b_ss = *cpu->allocate(st_ref.ssm_state.size() * 4);
+                auto b_out = *cpu->allocate(out_ref.size() * 4);
+                (void)cpu->copy_to_device(*b_qkvz, 0, qkvz.data(), qkvz.size() * 4);
+                (void)cpu->copy_to_device(*b_ba, 0, ba.data(), ba.size() * 4);
+                (void)cpu->copy_to_device(*b_cw, 0, cw.data(), cw.size() * 4);
+                (void)cpu->copy_to_device(*b_al, 0, alog.data(), alog.size() * 4);
+                (void)cpu->copy_to_device(*b_dt, 0, dtb.data(), dtb.size() * 4);
+                (void)cpu->copy_to_device(*b_nw, 0, nw.data(), nw.size() * 4);
+                (void)cpu->fill_zero(cpu->default_stream(), *b_cs, 0, st_ref.conv_state.size() * 4);
+                (void)cpu->fill_zero(cpu->default_stream(), *b_ss, 0, st_ref.ssm_state.size() * 4);
+
+                const si::GdnGpuParams gp{
+                    .seq_len = T, .conv_dim = conv_d, .conv_kernel = W,
+                    .n_k_heads = nk, .n_v_heads = nv, .head_k_dim = hk, .head_v_dim = hv,
+                    .qkvz_stride = qkvz_stride, .ba_stride = ba_stride,
+                    .norm_eps = 1e-6f, .a_is_neg_exp = true, .sigmoid_gate = true,
+                };
+                check(cpu->op_gdn_step(cpu->default_stream(), *b_qkvz, nullptr, *b_ba, nullptr,
+                                       *b_cw, b_al.get(), b_dt.get(), b_nw.get(), *b_cs, *b_ss, *b_out, gp).is_ok(),
+                      "cpu op_gdn_step ok");
+                std::vector<float> out_got(out_ref.size()), ss_got(st_ref.ssm_state.size());
+                (void)cpu->copy_from_device(out_got.data(), *b_out, 0, out_got.size() * 4);
+                (void)cpu->copy_from_device(ss_got.data(), *b_ss, 0, ss_got.size() * 4);
+                float max_od = 0.0f, max_sd = 0.0f;
+                for (std::size_t i = 0; i < out_ref.size(); ++i) max_od = std::max(max_od, std::fabs(out_ref[i] - out_got[i]));
+                for (std::size_t i = 0; i < ss_got.size(); ++i) max_sd = std::max(max_sd, std::fabs(st_ref.ssm_state[i] - ss_got[i]));
+                std::printf("  [CPU op_gdn_step T=%-2u] out_diff=%.2e state_diff=%.2e\n", T, max_od, max_sd);
+                check(max_od < 1e-4f, "cpu op_gdn_step output parity");
+                check(max_sd < 1e-4f, "cpu op_gdn_step state parity");
+            }
+        }
+    }
+
     if (g_fail == 0) {
         std::printf("[PASS] test_gdn_batch_disagg (Chunked WY GDN + Continuous Batching + Disagg Prefill/Decode)\n");
         return 0;

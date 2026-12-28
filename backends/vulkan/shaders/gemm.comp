@@ -1,8 +1,14 @@
 #version 450
+#extension GL_GOOGLE_include_directive : enable
+
+// Register-tiled 64x64x16 FP32-compute GEMM (4x4 outputs/thread, 16x16 = 256 threads/WG).
+// Specialized via constant_id=0 (0=F32, 1=F16, 2=BF16, 3=FP8_E4M3) so the GPU compiler
+// emits zero dtype branches and stays in full SIMD16/Wave32 with minimal register pressure.
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+layout(constant_id = 0) const uint SPEC_B_DTYPE = 0u;
 
 layout(set = 0, binding = 0) readonly buffer BufA { float A[]; };
-layout(set = 0, binding = 1) readonly buffer BufB { float B[]; };
+layout(set = 0, binding = 1) readonly buffer BufB { uint B[]; };
 layout(set = 0, binding = 2) buffer BufC { float C[]; };
 
 layout(push_constant) uniform Push {
@@ -14,53 +20,123 @@ layout(push_constant) uniform Push {
     float beta;
 } pc;
 
-shared float As[16][16];
-shared float Bs[16][16];
+#include "quant_common.glsl"
+
+shared float As[16][65];
+shared float Bs[16][65];
+
+void store_row(uint mg, uint col0, uint lx, vec4 acc) {
+    if (mg >= pc.M) return;
+    uint row_off = mg * pc.N;
+    vec4 rv = acc * pc.alpha;
+    uint c0 = col0 + lx;
+    if (c0 < pc.N) { uint i = row_off + c0; C[i] = (pc.beta == 0.0) ? rv.x : fma(pc.beta, C[i], rv.x); }
+    uint c1 = c0 + 16u;
+    if (c1 < pc.N) { uint i = row_off + c1; C[i] = (pc.beta == 0.0) ? rv.y : fma(pc.beta, C[i], rv.y); }
+    uint c2 = c0 + 32u;
+    if (c2 < pc.N) { uint i = row_off + c2; C[i] = (pc.beta == 0.0) ? rv.z : fma(pc.beta, C[i], rv.z); }
+    uint c3 = c0 + 48u;
+    if (c3 < pc.N) { uint i = row_off + c3; C[i] = (pc.beta == 0.0) ? rv.w : fma(pc.beta, C[i], rv.w); }
+}
 
 void main() {
-    uint row = gl_WorkGroupID.y * 16u + gl_LocalInvocationID.y;
-    uint col = gl_WorkGroupID.x * 16u + gl_LocalInvocationID.x;
+    uint lx  = gl_LocalInvocationID.x;  // 0..15
+    uint ly  = gl_LocalInvocationID.y;  // 0..15
+    uint tid = ly * 16u + lx;           // 0..255
 
-    uint ly = gl_LocalInvocationID.y;
-    uint lx = gl_LocalInvocationID.x;
+    uint row0 = gl_WorkGroupID.y * 64u;
+    uint col0 = gl_WorkGroupID.x * 64u;
 
-    float acc = 0.0;
-    uint num_tiles = (pc.K + 15u) / 16u;
+    vec4 acc0 = vec4(0.0);
+    vec4 acc1 = vec4(0.0);
+    vec4 acc2 = vec4(0.0);
+    vec4 acc3 = vec4(0.0);
 
+    uint a_k  = tid & 15u;
+    uint a_m0 = tid >> 4u;  // 0..15
+
+    uint num_tiles = (pc.K + 15u) >> 4u;
     for (uint t = 0u; t < num_tiles; ++t) {
-        uint k_a = t * 16u + lx;
-        if (row < pc.M && k_a < pc.K) {
-            As[ly][lx] = A[row * pc.K + k_a];
-        } else {
-            As[ly][lx] = 0.0;
+        uint k_base = t << 4u;
+        uint k_a = k_base + a_k;
+
+        for (uint i = 0u; i < 4u; ++i) {
+            uint ml = a_m0 + (i << 4u);
+            uint mg = row0 + ml;
+            As[a_k][ml] = (mg < pc.M && k_a < pc.K) ? A[mg * pc.K + k_a] : 0.0;
         }
 
-        uint k_b = t * 16u + ly;
-        if (col < pc.N && k_b < pc.K) {
+        if (SPEC_B_DTYPE == 0u) {
             if (pc.trans_b != 0u) {
-                Bs[ly][lx] = B[col * pc.K + k_b];
+                for (uint i = 0u; i < 4u; ++i) {
+                    uint nl = a_m0 + (i << 4u);
+                    uint ng = col0 + nl;
+                    Bs[a_k][nl] = (ng < pc.N && k_a < pc.K) ? uintBitsToFloat(B[ng * pc.K + k_a]) : 0.0;
+                }
             } else {
-                Bs[ly][lx] = B[k_b * pc.N + col];
+                uint bn_k0 = tid >> 6u;
+                uint bn_n  = tid & 63u;
+                uint ng = col0 + bn_n;
+                for (uint i = 0u; i < 4u; ++i) {
+                    uint kl = bn_k0 + (i << 2u);
+                    uint kg = k_base + kl;
+                    Bs[kl][bn_n] = (kg < pc.K && ng < pc.N) ? uintBitsToFloat(B[kg * pc.N + ng]) : 0.0;
+                }
+            }
+        } else if (SPEC_B_DTYPE == 1u) {
+            for (uint i = 0u; i < 4u; ++i) {
+                uint nl = a_m0 + (i << 4u);
+                uint ng = col0 + nl;
+                float bv = 0.0;
+                if (ng < pc.N && k_a < pc.K) {
+                    uint idx = ng * pc.K + k_a;
+                    uint w = B[idx >> 1u];
+                    bv = unpackHalf2x16(((idx & 1u) == 0u) ? (w & 0xFFFFu) : (w >> 16u)).x;
+                }
+                Bs[a_k][nl] = bv;
+            }
+        } else if (SPEC_B_DTYPE == 2u) {
+            for (uint i = 0u; i < 4u; ++i) {
+                uint nl = a_m0 + (i << 4u);
+                uint ng = col0 + nl;
+                float bv = 0.0;
+                if (ng < pc.N && k_a < pc.K) {
+                    uint idx = ng * pc.K + k_a;
+                    uint w = B[idx >> 1u];
+                    uint h = ((idx & 1u) == 0u) ? (w & 0xFFFFu) : (w >> 16u);
+                    bv = uintBitsToFloat(h << 16u);
+                }
+                Bs[a_k][nl] = bv;
             }
         } else {
-            Bs[ly][lx] = 0.0;
+            for (uint i = 0u; i < 4u; ++i) {
+                uint nl = a_m0 + (i << 4u);
+                uint ng = col0 + nl;
+                float bv = 0.0;
+                if (ng < pc.N && k_a < pc.K) {
+                    uint idx = ng * pc.K + k_a;
+                    uint b = (B[idx >> 2u] >> ((idx & 3u) * 8u)) & 0xFFu;
+                    bv = fp8_e4m3_to_f32(b);
+                }
+                Bs[a_k][nl] = bv;
+            }
         }
 
         barrier();
 
         for (uint k = 0u; k < 16u; ++k) {
-            acc = fma(As[ly][k], Bs[k][lx], acc);
+            vec4 bv = vec4(Bs[k][lx], Bs[k][lx + 16u], Bs[k][lx + 32u], Bs[k][lx + 48u]);
+            acc0 = fma(vec4(As[k][ly]),       bv, acc0);
+            acc1 = fma(vec4(As[k][ly + 16u]), bv, acc1);
+            acc2 = fma(vec4(As[k][ly + 32u]), bv, acc2);
+            acc3 = fma(vec4(As[k][ly + 48u]), bv, acc3);
         }
 
         barrier();
     }
 
-    if (row < pc.M && col < pc.N) {
-        uint out_idx = row * pc.N + col;
-        float val = pc.alpha * acc;
-        if (pc.beta != 0.0) {
-            val += pc.beta * C[out_idx];
-        }
-        C[out_idx] = val;
-    }
+    store_row(row0 + ly,        col0, lx, acc0);
+    store_row(row0 + ly + 16u,  col0, lx, acc1);
+    store_row(row0 + ly + 32u,  col0, lx, acc2);
+    store_row(row0 + ly + 48u,  col0, lx, acc3);
 }
