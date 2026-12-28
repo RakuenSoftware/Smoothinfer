@@ -1136,6 +1136,168 @@ int main() {
             std::cout << "  [parity OK] op_gemm(dense_mrow,M=23,N=" << N_d << ",f32/f16/bf16/fp8,beta=0/0.35)\n";
         }
 
+        // 19. Vulkan native op_gdn_step parity vs CPU (Qwen4 GDN M=1/13 + snap + NemoChonk GDP R=3 M=7)
+        {
+            struct VkGdnCase {
+                const char* name;
+                uint32_t seq, nk, nv, hk, hv, R;
+                bool sep_za, gate_before_norm, sigmoid_gate, with_snap;
+                float decay_min;
+            };
+            for (const auto& gc : std::vector<VkGdnCase>{
+                    {"gdn_m1_hk128",  1u,  2u, 4u, 128u, 128u, 1u, false, false, false, false, 0.0f},
+                    {"gdn_m13_snap", 13u,  2u, 4u, 128u, 128u, 1u, false, false, true,  true,  0.0f},
+                    {"gdp_r3_m7_64",  7u,  2u, 4u,  64u,  64u, 3u, true,  true,  false, true, -2.0f}}) {
+                const uint32_t ck = 4u;
+                const uint32_t qdim = gc.nk * gc.hk;
+                const uint32_t vdim = gc.nv * gc.hv;
+                const uint32_t cdim = (1u + gc.R) * qdim + gc.R * vdim;
+                const uint32_t qkvz_stride = gc.sep_za ? cdim : (cdim + vdim);
+                const uint32_t ba_stride   = gc.sep_za ? (gc.R * gc.nv) : ((gc.R + 1u) * gc.nv);
+                std::mt19937 rngg(2026101u + gc.seq * 31u + gc.R * 7u);
+                std::uniform_real_distribution<float> gd(-0.4f, 0.4f);
+                auto mk = [&](std::size_t n, float bias = 0.0f, float sc = 1.0f) {
+                    std::vector<float> v(n);
+                    for (auto& x : v) x = bias + gd(rngg) * sc;
+                    return v;
+                };
+                auto h_qkvz = mk(static_cast<std::size_t>(gc.seq) * qkvz_stride);
+                auto h_zsep = mk(static_cast<std::size_t>(gc.seq) * vdim);
+                auto h_ba   = mk(static_cast<std::size_t>(gc.seq) * ba_stride);
+                auto h_asep = mk(static_cast<std::size_t>(gc.seq) * gc.nv);
+                auto h_cw   = mk(static_cast<std::size_t>(cdim) * ck);
+                auto h_alog = mk(gc.nv, -0.5f, 0.3f);
+                auto h_dtb  = mk(gc.nv, -0.2f, 0.2f);
+                auto h_nw   = mk(gc.gate_before_norm ? vdim : gc.hv, 0.9f, 0.2f);
+                auto h_cs0  = mk(static_cast<std::size_t>(cdim) * (ck - 1u), 0.0f, 0.2f);
+                auto h_ss0  = mk(static_cast<std::size_t>(gc.nv) * gc.hv * gc.hk, 0.0f, 0.1f);
+                const std::size_t snap_c_n = static_cast<std::size_t>(gc.seq) * cdim * (ck - 1u);
+                const std::size_t snap_s_n = static_cast<std::size_t>(gc.seq) * gc.nv * gc.hv * gc.hk;
+
+                auto run_gdn = [&](si::Device& dev, bool want_snap, std::vector<float>& out, std::vector<float>& cs_out,
+                                   std::vector<float>& ss_out, std::vector<float>& sc_out, std::vector<float>& ssnp_out) -> bool {
+                    auto& st = dev.default_stream();
+                    auto bqkvz = *dev.allocate(h_qkvz.size() * 4);
+                    auto bzsep = *dev.allocate(h_zsep.size() * 4);
+                    auto bba   = *dev.allocate(h_ba.size() * 4);
+                    auto basep = *dev.allocate(h_asep.size() * 4);
+                    auto bcw   = *dev.allocate(h_cw.size() * 4);
+                    auto balog = *dev.allocate(h_alog.size() * 4);
+                    auto bdtb  = *dev.allocate(h_dtb.size() * 4);
+                    auto bnw   = *dev.allocate(h_nw.size() * 4);
+                    auto bcs   = *dev.allocate(h_cs0.size() * 4);
+                    auto bss   = *dev.allocate(h_ss0.size() * 4);
+                    auto bout  = *dev.allocate(static_cast<std::size_t>(gc.seq) * vdim * 4);
+                    auto bsc   = want_snap ? *dev.allocate(snap_c_n * 4) : si::BufferPtr{};
+                    auto bssnp = want_snap ? *dev.allocate(snap_s_n * 4) : si::BufferPtr{};
+                    SI_CHECK(dev.copy_to_device(*bqkvz, 0, h_qkvz.data(), h_qkvz.size() * 4).is_ok());
+                    SI_CHECK(dev.copy_to_device(*bzsep, 0, h_zsep.data(), h_zsep.size() * 4).is_ok());
+                    SI_CHECK(dev.copy_to_device(*bba,   0, h_ba.data(),   h_ba.size() * 4).is_ok());
+                    SI_CHECK(dev.copy_to_device(*basep, 0, h_asep.data(), h_asep.size() * 4).is_ok());
+                    SI_CHECK(dev.copy_to_device(*bcw,   0, h_cw.data(),   h_cw.size() * 4).is_ok());
+                    SI_CHECK(dev.copy_to_device(*balog, 0, h_alog.data(), h_alog.size() * 4).is_ok());
+                    SI_CHECK(dev.copy_to_device(*bdtb,  0, h_dtb.data(),  h_dtb.size() * 4).is_ok());
+                    SI_CHECK(dev.copy_to_device(*bnw,   0, h_nw.data(),   h_nw.size() * 4).is_ok());
+                    SI_CHECK(dev.copy_to_device(*bcs,   0, h_cs0.data(),  h_cs0.size() * 4).is_ok());
+                    SI_CHECK(dev.copy_to_device(*bss,   0, h_ss0.data(),  h_ss0.size() * 4).is_ok());
+                    si::GdnGpuParams gp{
+                        .seq_len = gc.seq, .conv_dim = cdim, .conv_kernel = ck,
+                        .n_k_heads = gc.nk, .n_v_heads = gc.nv, .head_k_dim = gc.hk, .head_v_dim = gc.hv,
+                        .qkvz_stride = qkvz_stride, .ba_stride = ba_stride,
+                        .norm_eps = 1e-6f, .a_is_neg_exp = true, .sigmoid_gate = gc.sigmoid_gate,
+                        .tiled_v_heads = false, .householder_count = gc.R, .decay_min = gc.decay_min,
+                        .gate_before_norm = gc.gate_before_norm
+                    };
+                    si::Status rst = dev.op_gdn_step(st, *bqkvz, gc.sep_za ? bzsep.get() : nullptr,
+                                                     *bba, gc.sep_za ? basep.get() : nullptr,
+                                                     *bcw, balog.get(), bdtb.get(), bnw.get(),
+                                                     *bcs, *bss, *bout, gp,
+                                                     want_snap ? bsc.get() : nullptr,
+                                                     want_snap ? bssnp.get() : nullptr);
+                    if (!rst.is_ok()) return false;
+                    out.resize(static_cast<std::size_t>(gc.seq) * vdim);
+                    cs_out.resize(h_cs0.size());
+                    ss_out.resize(h_ss0.size());
+                    SI_CHECK(dev.copy_from_device(out.data(), *bout, 0, out.size() * 4).is_ok());
+                    SI_CHECK(dev.copy_from_device(cs_out.data(), *bcs, 0, cs_out.size() * 4).is_ok());
+                    SI_CHECK(dev.copy_from_device(ss_out.data(), *bss, 0, ss_out.size() * 4).is_ok());
+                    if (want_snap) {
+                        sc_out.resize(snap_c_n);
+                        ssnp_out.resize(snap_s_n);
+                        SI_CHECK(dev.copy_from_device(sc_out.data(), *bsc, 0, sc_out.size() * 4).is_ok());
+                        SI_CHECK(dev.copy_from_device(ssnp_out.data(), *bssnp, 0, ssnp_out.size() * 4).is_ok());
+                    }
+                    return true;
+                };
+                std::vector<float> co, ccs, css, csc, cssn, vo, vcs, vss, vsc, vssn;
+                SI_CHECK(run_gdn(*cpu, false, co, ccs, css, csc, cssn));
+                if (gc.with_snap && gc.seq > 1u) {
+                    // Build CPU reference snapshots by running seq_len single-token steps.
+                    csc.resize(snap_c_n); cssn.resize(snap_s_n);
+                    auto& cst = cpu->default_stream();
+                    auto bcs1 = *cpu->allocate(h_cs0.size() * 4), bss1 = *cpu->allocate(h_ss0.size() * 4);
+                    auto bcw1 = *cpu->allocate(h_cw.size() * 4), balog1 = *cpu->allocate(h_alog.size() * 4);
+                    auto bdtb1 = *cpu->allocate(h_dtb.size() * 4), bnw1 = *cpu->allocate(h_nw.size() * 4);
+                    auto bq1 = *cpu->allocate(qkvz_stride * 4), bz1 = *cpu->allocate(vdim * 4);
+                    auto bba1 = *cpu->allocate(ba_stride * 4), ba1 = *cpu->allocate(gc.nv * 4);
+                    auto bo1 = *cpu->allocate(vdim * 4);
+                    SI_CHECK(cpu->copy_to_device(*bcs1, 0, h_cs0.data(), h_cs0.size() * 4).is_ok());
+                    SI_CHECK(cpu->copy_to_device(*bss1, 0, h_ss0.data(), h_ss0.size() * 4).is_ok());
+                    SI_CHECK(cpu->copy_to_device(*bcw1, 0, h_cw.data(), h_cw.size() * 4).is_ok());
+                    SI_CHECK(cpu->copy_to_device(*balog1, 0, h_alog.data(), h_alog.size() * 4).is_ok());
+                    SI_CHECK(cpu->copy_to_device(*bdtb1, 0, h_dtb.data(), h_dtb.size() * 4).is_ok());
+                    SI_CHECK(cpu->copy_to_device(*bnw1, 0, h_nw.data(), h_nw.size() * 4).is_ok());
+                    si::GdnGpuParams gp1{
+                        .seq_len = 1u, .conv_dim = cdim, .conv_kernel = ck,
+                        .n_k_heads = gc.nk, .n_v_heads = gc.nv, .head_k_dim = gc.hk, .head_v_dim = gc.hv,
+                        .qkvz_stride = qkvz_stride, .ba_stride = ba_stride,
+                        .norm_eps = 1e-6f, .a_is_neg_exp = true, .sigmoid_gate = gc.sigmoid_gate,
+                        .tiled_v_heads = false, .householder_count = gc.R, .decay_min = gc.decay_min,
+                        .gate_before_norm = gc.gate_before_norm
+                    };
+                    for (uint32_t t = 0u; t + 1u < gc.seq; ++t) {
+                        SI_CHECK(cpu->copy_to_device(*bq1, 0, h_qkvz.data() + static_cast<std::size_t>(t) * qkvz_stride, qkvz_stride * 4).is_ok());
+                        SI_CHECK(cpu->copy_to_device(*bz1, 0, h_zsep.data() + static_cast<std::size_t>(t) * vdim, vdim * 4).is_ok());
+                        SI_CHECK(cpu->copy_to_device(*bba1, 0, h_ba.data() + static_cast<std::size_t>(t) * ba_stride, ba_stride * 4).is_ok());
+                        SI_CHECK(cpu->copy_to_device(*ba1, 0, h_asep.data() + static_cast<std::size_t>(t) * gc.nv, gc.nv * 4).is_ok());
+                        SI_CHECK(cpu->op_gdn_step(cst, *bq1, gc.sep_za ? bz1.get() : nullptr,
+                                                  *bba1, gc.sep_za ? ba1.get() : nullptr,
+                                                  *bcw1, balog1.get(), bdtb1.get(), bnw1.get(),
+                                                  *bcs1, *bss1, *bo1, gp1).is_ok());
+                        SI_CHECK(cpu->copy_from_device(csc.data() + static_cast<std::size_t>(t) * h_cs0.size(), *bcs1, 0, h_cs0.size() * 4).is_ok());
+                        SI_CHECK(cpu->copy_from_device(cssn.data() + static_cast<std::size_t>(t) * h_ss0.size(), *bss1, 0, h_ss0.size() * 4).is_ok());
+                    }
+                }
+                const char* dis_gdn = std::getenv("SI_VK_DISABLE_GDN");
+                const bool gdn_off = (dis_gdn && dis_gdn[0] == '1');
+                const bool vk_ok = run_gdn(*vk, gc.with_snap, vo, vcs, vss, vsc, vssn);
+                if (gdn_off) {
+                    SI_CHECK(!vk_ok);
+                } else {
+                    SI_CHECK(vk_ok);
+                    auto rel = [](const std::vector<float>& a, const std::vector<float>& b, std::size_t n) {
+                        double d2 = 0.0, r2 = 0.0;
+                        for (std::size_t i = 0; i < n; ++i) {
+                            const double df = static_cast<double>(b[i]) - static_cast<double>(a[i]);
+                            d2 += df * df; r2 += static_cast<double>(a[i]) * static_cast<double>(a[i]);
+                        }
+                        return std::sqrt(d2) / std::max(1e-6, std::sqrt(r2));
+                    };
+                    const double ro  = rel(co, vo, co.size());
+                    const double rcs = rel(ccs, vcs, ccs.size());
+                    const double rss = rel(css, vss, css.size());
+                    double rsc = 0.0, rssn = 0.0;
+                    if (gc.with_snap && gc.seq > 1u) {
+                        rsc  = rel(csc,  vsc,  static_cast<std::size_t>(gc.seq - 1u) * cdim * (ck - 1u));
+                        rssn = rel(cssn, vssn, static_cast<std::size_t>(gc.seq - 1u) * gc.nv * gc.hv * gc.hk);
+                    }
+                    std::cout << "  [parity OK] op_gdn_step(" << gc.name << ") out=" << ro
+                              << " cs=" << rcs << " ss=" << rss << " snap=" << std::max(rsc, rssn) << "\n";
+                    SI_CHECK(ro < 1e-4 && rcs < 1e-5 && rss < 1e-4 && rsc < 1e-5 && rssn < 1e-4);
+                }
+            }
+        }
+
     std::cout << "PASS test_vulkan_parity\n";
     return 0;
 }
