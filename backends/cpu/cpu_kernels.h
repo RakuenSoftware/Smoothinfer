@@ -91,6 +91,11 @@ void hc_mix_f32(ThreadPool& pool, SimdLevel simd,
 void hc_write_f32(ThreadPool& pool, SimdLevel simd,
                   const float* y, const float* inj, float* h, const HcParams& p);
 
+bool hc_read_fused_f32(ThreadPool& pool, const CpuFeatures& features,
+                       float* h, const float* prev_y, const float* prev_inj,
+                       const float* w_norm, const void* w_down_inj, const void* w_up,
+                       float* x_out, float* inj_out, const HcParams& p);
+
 void sigmoid_mul_f32(ThreadPool& pool, SimdLevel simd,
                      const float* gate, float* y, const SigmoidMulParams& p);
 

@@ -3406,6 +3406,190 @@ void hc_write_f32(ThreadPool& pool, SimdLevel simd,
     else work(0u, total);
 }
 
+bool hc_read_fused_f32(ThreadPool& pool, const CpuFeatures& features,
+                       float* h, const float* prev_y, const float* prev_inj,
+                       const float* w_norm, const void* w_down_inj, const void* w_up,
+                       float* x_out, float* inj_out, const HcParams& p) {
+    if (p.tokens == 0u || p.hidden_dim == 0u || p.hc_count == 0u) return true;
+    const uint32_t M = p.tokens, H = p.hidden_dim, HC = p.hc_count, LR = p.low_rank;
+    const uint32_t HN = HC * H;
+#if !SI_X86_64
+    (void)pool; (void)features; (void)h; (void)prev_y; (void)prev_inj;
+    (void)w_norm; (void)w_down_inj; (void)w_up; (void)x_out; (void)inj_out;
+    return false;
+#else
+    if (features.simd == SimdLevel::Scalar || M > 4u || LR == 0u ||
+        p.down_inj_dtype != DType::Q8_0 || p.up_dtype != DType::Q8_0 ||
+        (HN & 31u) != 0u || (LR & 31u) != 0u) {
+        return false;
+    }
+    const SimdLevel simd = features.simd;
+    const bool has_prev = (prev_y != nullptr && prev_inj != nullptr);
+    const uint32_t nb_hn = HN >> 5u;
+    const uint32_t nb_lr = LR >> 5u;
+    const bool h_q8_aligned = ((H & 31u) == 0u);
+    const uint32_t nb_h = H >> 5u;
+
+    static thread_local std::vector<float> tl_n;
+    static thread_local std::vector<BlockQ8_1> tl_n_q8;
+    static thread_local std::vector<float> tl_lo;
+    static thread_local std::vector<BlockQ8_1> tl_lo_q8;
+    const std::size_t n_elems = static_cast<std::size_t>(M) * HN;
+    const std::size_t lo_elems = static_cast<std::size_t>(M) * LR;
+    if (tl_n.size() < n_elems) tl_n.resize(n_elems);
+    if (tl_n_q8.size() < static_cast<std::size_t>(M) * nb_hn) tl_n_q8.resize(static_cast<std::size_t>(M) * nb_hn);
+    if (tl_lo.size() < lo_elems) tl_lo.resize(lo_elems);
+    if (tl_lo_q8.size() < static_cast<std::size_t>(M) * nb_lr) tl_lo_q8.resize(static_cast<std::size_t>(M) * nb_lr);
+    float* const n_ptr = tl_n.data();
+    BlockQ8_1* const n_q8_ptr = tl_n_q8.data();
+    float* const lo_ptr = tl_lo.data();
+    BlockQ8_1* const lo_q8_ptr = tl_lo_q8.data();
+
+    // Stage 1: Fused optional prev hc_write + hc_norm + L1-hot Q8_1 quantization per (t, c) stream.
+    const std::size_t total_tc = static_cast<std::size_t>(M) * HC;
+    auto stage1 = [&](std::size_t b, std::size_t e) {
+        for (std::size_t tc = b; tc < e; ++tc) {
+            const std::size_t t = tc / HC;
+            const uint32_t c = static_cast<uint32_t>(tc % HC);
+            float* ht = h + tc * H;
+            if (has_prev) {
+                const float gain = prev_inj[tc];
+                const float* yt = prev_y + t * H;
+                if (simd == SimdLevel::Avx512F) axpy_f32_avx512(ht, yt, gain, H);
+                else axpy_f32_avx2(ht, yt, gain, H);
+            }
+            float* nt = n_ptr + tc * H;
+            rmsnorm_row_f32(simd, ht, w_norm + static_cast<std::size_t>(c) * H, nt, H, p.eps, p.add_one);
+            if (h_q8_aligned) {
+                quantize_row_q8_1(nt, n_q8_ptr + tc * nb_h, H);
+            }
+        }
+    };
+    if (total_tc >= 4u && H >= 512u) pool.parallel_for(total_tc, stage1);
+    else stage1(0u, total_tc);
+    if (!h_q8_aligned) {
+        for (uint32_t t = 0u; t < M; ++t) {
+            quantize_row_q8_1(n_ptr + static_cast<std::size_t>(t) * HN,
+                              n_q8_ptr + static_cast<std::size_t>(t) * nb_hn, HN);
+        }
+    }
+
+    // Stage 2: Fused W_down_inj @ Q8_1(N_in) + /HC + SiLU -> Lo and 2*sigmoid -> Inj.
+    const uint32_t n_down = LR + HC;
+    const std::size_t rb_dn = dtype_nbytes(DType::Q8_0, HN);
+    const auto* wdi_b = static_cast<const uint8_t*>(w_down_inj);
+    const float inv_hc = 1.0f / static_cast<float>(HC);
+    const BlockQ8_1* n_ptrs[4] = {
+        n_q8_ptr,
+        n_q8_ptr + static_cast<std::size_t>(M > 1u ? 1u : 0u) * nb_hn,
+        n_q8_ptr + static_cast<std::size_t>(M > 2u ? 2u : 0u) * nb_hn,
+        n_q8_ptr + static_cast<std::size_t>(M > 3u ? 3u : 0u) * nb_hn,
+    };
+    auto store_down = [&](uint32_t t, uint32_t col, float dot_v) {
+        const float v = dot_v * inv_hc;
+        const float s = 1.0f / (1.0f + std::exp(-v));
+        if (col < LR) lo_ptr[static_cast<std::size_t>(t) * LR + col] = v * s;
+        else          inj_out[static_cast<std::size_t>(t) * HC + (col - LR)] = 2.0f * s;
+    };
+    const std::size_t dn_groups = (n_down + 3u) >> 2u;
+    pool.parallel_for(dn_groups, [&](std::size_t gb, std::size_t ge) {
+        const uint32_t j0 = static_cast<uint32_t>(gb << 2u);
+        const uint32_t j1 = std::min<uint32_t>(n_down, static_cast<uint32_t>(ge << 2u));
+        uint32_t j = j0;
+        for (; j + 4u <= j1; j += 4u) {
+            const uint8_t* r0 = wdi_b + static_cast<std::size_t>(j + 0u) * rb_dn;
+            const uint8_t* r1 = wdi_b + static_cast<std::size_t>(j + 1u) * rb_dn;
+            const uint8_t* r2 = wdi_b + static_cast<std::size_t>(j + 2u) * rb_dn;
+            const uint8_t* r3 = wdi_b + static_cast<std::size_t>(j + 3u) * rb_dn;
+            if (M == 1u) {
+                float d4[4];
+                (void)vec_dot_q8_1_quant_x4_simd(DType::Q8_0, n_q8_ptr, r0, r1, r2, r3, HN, d4);
+                for (uint32_t c = 0u; c < 4u; ++c) store_down(0u, j + c, d4[c]);
+            } else {
+                float d44[4][4];
+                vec_dot_q8_0_q8_1_4x4(n_ptrs, M, r0, r1, r2, r3, HN, d44);
+                for (uint32_t t = 0u; t < M; ++t) {
+                    for (uint32_t c = 0u; c < 4u; ++c) store_down(t, j + c, d44[t][c]);
+                }
+            }
+        }
+        for (; j < j1; ++j) {
+            const uint8_t* brow = wdi_b + static_cast<std::size_t>(j) * rb_dn;
+            for (uint32_t t = 0u; t < M; ++t) {
+                float dv = 0.0f;
+                (void)vec_dot_q8_1_quant_simd(DType::Q8_0, n_ptrs[t], brow, HN, dv);
+                store_down(t, j, dv);
+            }
+        }
+    });
+
+    for (uint32_t t = 0u; t < M; ++t) {
+        quantize_row_q8_1(lo_ptr + static_cast<std::size_t>(t) * LR,
+                          lo_q8_ptr + static_cast<std::size_t>(t) * nb_lr, LR);
+    }
+
+    // Stage 3: Fused W_up @ Q8_1(Lo) + sigmoid + HC mix with N_in -> X_out (eliminates Gate buffer).
+    const std::size_t rb_up = dtype_nbytes(DType::Q8_0, LR);
+    const auto* wup_b = static_cast<const uint8_t*>(w_up);
+    const BlockQ8_1* lo_ptrs[4] = {
+        lo_q8_ptr,
+        lo_q8_ptr + static_cast<std::size_t>(M > 1u ? 1u : 0u) * nb_lr,
+        lo_q8_ptr + static_cast<std::size_t>(M > 2u ? 2u : 0u) * nb_lr,
+        lo_q8_ptr + static_cast<std::size_t>(M > 3u ? 3u : 0u) * nb_lr,
+    };
+    constexpr uint32_t kDimTile = 32u;
+    const std::size_t n_tiles = (H + kDimTile - 1u) / kDimTile;
+    pool.parallel_for(n_tiles, [&](std::size_t tb, std::size_t te) {
+        const uint32_t d0 = static_cast<uint32_t>(tb * kDimTile);
+        const uint32_t d1 = std::min<uint32_t>(H, static_cast<uint32_t>(te * kDimTile));
+        if (HC == 4u) {
+            for (uint32_t d = d0; d < d1; ++d) {
+                const uint8_t* r0 = wup_b + static_cast<std::size_t>(d) * rb_up;
+                const uint8_t* r1 = wup_b + static_cast<std::size_t>(H + d) * rb_up;
+                const uint8_t* r2 = wup_b + static_cast<std::size_t>(2u * H + d) * rb_up;
+                const uint8_t* r3 = wup_b + static_cast<std::size_t>(3u * H + d) * rb_up;
+                if (M == 1u) {
+                    float g4[4];
+                    (void)vec_dot_q8_1_quant_x4_simd(DType::Q8_0, lo_q8_ptr, r0, r1, r2, r3, LR, g4);
+                    const float mix = (1.0f / (1.0f + std::exp(-g4[0]))) * n_ptr[d]
+                                    + (1.0f / (1.0f + std::exp(-g4[1]))) * n_ptr[H + d]
+                                    + (1.0f / (1.0f + std::exp(-g4[2]))) * n_ptr[2u * H + d]
+                                    + (1.0f / (1.0f + std::exp(-g4[3]))) * n_ptr[3u * H + d];
+                    x_out[d] = mix * 0.25f;
+                } else {
+                    float g44[4][4];
+                    vec_dot_q8_0_q8_1_4x4(lo_ptrs, M, r0, r1, r2, r3, LR, g44);
+                    for (uint32_t t = 0u; t < M; ++t) {
+                        const float* nt = n_ptr + static_cast<std::size_t>(t) * HN;
+                        const float mix = (1.0f / (1.0f + std::exp(-g44[t][0]))) * nt[d]
+                                        + (1.0f / (1.0f + std::exp(-g44[t][1]))) * nt[H + d]
+                                        + (1.0f / (1.0f + std::exp(-g44[t][2]))) * nt[2u * H + d]
+                                        + (1.0f / (1.0f + std::exp(-g44[t][3]))) * nt[3u * H + d];
+                        x_out[static_cast<std::size_t>(t) * H + d] = mix * 0.25f;
+                    }
+                }
+            }
+        } else {
+            for (uint32_t t = 0u; t < M; ++t) {
+                const float* nt = n_ptr + static_cast<std::size_t>(t) * HN;
+                float* xt = x_out + static_cast<std::size_t>(t) * H;
+                for (uint32_t d = d0; d < d1; ++d) {
+                    float mix = 0.0f;
+                    for (uint32_t c = 0u; c < HC; ++c) {
+                        float g = 0.0f;
+                        (void)vec_dot_q8_1_quant_simd(DType::Q8_0, lo_ptrs[t],
+                                                      wup_b + static_cast<std::size_t>(c * H + d) * rb_up, LR, g);
+                        mix += (1.0f / (1.0f + std::exp(-g))) * nt[static_cast<std::size_t>(c) * H + d];
+                    }
+                    xt[d] = mix * inv_hc;
+                }
+            }
+        }
+    });
+    return true;
+#endif
+}
+
 void sigmoid_mul_f32(ThreadPool& pool, SimdLevel simd,
                      const float* gate, float* y, const SigmoidMulParams& p) {
     if (p.rows == 0u || p.cols == 0u) return;

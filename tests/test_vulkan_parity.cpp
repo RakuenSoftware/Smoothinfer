@@ -630,11 +630,19 @@ int main() {
                 return std::sqrt(d2) / std::max(1e-6, std::sqrt(r2));
             };
             const float dx_vk = vec_mad(xu, xv), di_vk = vec_mad(iu, iv), dh = vec_mad(hc_c, hc_v);
-            const double rel_cpu = vec_rel(xc, xv);
+            const double rel_vk_x = vec_rel(xu, xv), rel_vk_i = vec_rel(iu, iv);
+            const double rel_cpu = vec_rel(xc, xv), rel_cpu_i = vec_rel(ic, iv);
+            const char* no_dp4a = std::getenv("SI_VK_DISABLE_DP4A");
+            const bool dp4a_off = (no_dp4a && no_dp4a[0] == '1');
             std::cout << "  [parity OK] op_hc_read_fused(HC=" << hc.HC << ",M=" << hc.M
-                      << ",prev=" << (hc.with_prev ? 1 : 0) << ") vk_diff x=" << dx_vk
-                      << " inj=" << di_vk << " h=" << dh << " cpu_rel=" << rel_cpu << "\n";
-            SI_CHECK(dx_vk < 1e-5f && di_vk < 1e-5f && dh < 1e-5f && rel_cpu < 3.5e-2);
+                      << ",prev=" << (hc.with_prev ? 1 : 0) << ") vk_rel x=" << rel_vk_x
+                      << " inj=" << rel_vk_i << " h=" << dh << " cpu_rel=" << rel_cpu << "\n";
+            if (dp4a_off) {
+                SI_CHECK(dx_vk < 1e-5f && di_vk < 1e-5f && dh < 1e-5f && rel_cpu < 3.5e-2);
+            } else {
+                SI_CHECK(rel_vk_x < 3.5e-2 && rel_vk_i < 3.5e-2 && dh < 1e-5f &&
+                         rel_cpu < 3.5e-2 && rel_cpu_i < 3.5e-2);
+            }
         }
 
         // Fused MoE + Shared Expert parity (M=1 with shexp_gate_inp & M=3 without, gelu + accumulate)
@@ -1058,6 +1066,66 @@ int main() {
             std::cout << "  [parity OK] op_moe_fused_ffn(grouped_dp4a,tc=" << tc << ",M=" << Mg
                       << ",dt=" << si::dtype_name(gdt) << ",masked=" << (is_masked ? 1 : 0) << ") rel_l2=" << rel << "\n";
             SI_CHECK(rel < 2.0e-2);
+        }
+
+        // 18. Multi-row dense subgroup GEMV prefill (SPEC_M=8, gy>1, small-N router/GDN shapes M=23, N=64/256)
+        for (const uint32_t N_d : {64u, 256u}) {
+            const uint32_t M_d = 23u, K_d = 256u;
+            for (const si::DType dt_d : {si::DType::F32, si::DType::F16, si::DType::BF16, si::DType::FP8_E4M3}) {
+                for (const float beta_d : {0.0f, 0.35f}) {
+                    auto ha = make_random(M_d * K_d, 1201u + N_d + static_cast<uint32_t>(dt_d));
+                    auto hc0 = make_random(M_d * N_d, 1202u + N_d);
+                    auto hb_f32 = make_random(N_d * K_d, 1203u + N_d + static_cast<uint32_t>(dt_d));
+                    std::vector<uint8_t> hb_bytes(si::dtype_nbytes(dt_d, static_cast<std::size_t>(N_d) * K_d));
+                    if (dt_d == si::DType::F32) {
+                        std::memcpy(hb_bytes.data(), hb_f32.data(), hb_bytes.size());
+                    } else if (dt_d == si::DType::F16) {
+                        auto* dst = reinterpret_cast<uint16_t*>(hb_bytes.data());
+                        for (std::size_t i = 0; i < hb_f32.size(); ++i) dst[i] = si::f32_to_f16(hb_f32[i]);
+                    } else if (dt_d == si::DType::BF16) {
+                        auto* dst = reinterpret_cast<uint16_t*>(hb_bytes.data());
+                        for (std::size_t i = 0; i < hb_f32.size(); ++i) {
+                            uint32_t u; std::memcpy(&u, &hb_f32[i], 4);
+                            dst[i] = static_cast<uint16_t>((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+                        }
+                    } else {
+                        for (std::size_t i = 0; i < hb_f32.size(); ++i) hb_bytes[i] = si::f32_to_fp8_e4m3(hb_f32[i]);
+                    }
+                    auto ca = *cpu->allocate(ha.size() * 4), cb = *cpu->allocate(hb_bytes.size()), cc = *cpu->allocate(hc0.size() * 4);
+                    auto va = *vk->allocate(ha.size() * 4),  vb = *vk->allocate(hb_bytes.size()),  vc = *vk->allocate(hc0.size() * 4);
+                    SI_CHECK(cpu->copy_to_device(*ca, 0, ha.data(), ha.size() * 4).is_ok());
+                    SI_CHECK(cpu->copy_to_device(*cb, 0, hb_bytes.data(), hb_bytes.size()).is_ok());
+                    SI_CHECK(cpu->copy_to_device(*cc, 0, hc0.data(), hc0.size() * 4).is_ok());
+                    SI_CHECK(vk->copy_to_device(*va, 0, ha.data(), ha.size() * 4).is_ok());
+                    SI_CHECK(vk->copy_to_device(*vb, 0, hb_bytes.data(), hb_bytes.size()).is_ok());
+                    SI_CHECK(vk->copy_to_device(*vc, 0, hc0.data(), hc0.size() * 4).is_ok());
+                    si::GemmParams gp{.M = M_d, .N = N_d, .K = K_d, .trans_b = true, .alpha = 0.75f, .beta = beta_d, .b_dtype = dt_d};
+                    SI_CHECK(vk->op_gemm(vs, *va, *vb, *vc, gp).is_ok());
+                    std::vector<float> ov(M_d * N_d), b_deq(K_d);
+                    SI_CHECK(vk->copy_from_device(ov.data(), *vc, 0, ov.size() * 4).is_ok());
+                    const std::size_t rb_d = si::dtype_nbytes(dt_d, K_d);
+                    double d2 = 0.0, r2 = 0.0;
+                    float md = 0.0f;
+                    for (uint32_t n = 0u; n < N_d; ++n) {
+                        si::dequantize_row(dt_d, hb_bytes.data() + static_cast<std::size_t>(n) * rb_d, b_deq.data(), K_d);
+                        for (uint32_t m = 0u; m < M_d; ++m) {
+                            double acc = 0.0;
+                            for (uint32_t k = 0u; k < K_d; ++k) acc += static_cast<double>(ha[m * K_d + k]) * b_deq[k];
+                            const float ref = 0.75f * static_cast<float>(acc) + beta_d * hc0[m * N_d + n];
+                            const float got = ov[m * N_d + n];
+                            const double df = static_cast<double>(got) - static_cast<double>(ref);
+                            d2 += df * df; r2 += static_cast<double>(ref) * static_cast<double>(ref);
+                            md = std::max(md, std::fabs(got - ref));
+                        }
+                    }
+                    const double rel = std::sqrt(d2) / std::max(1e-6, std::sqrt(r2));
+                    const char* no_wmma = std::getenv("SI_VK_DISABLE_WMMA");
+                    const bool wmma_off = (no_wmma && no_wmma[0] == '1');
+                    if (wmma_off) SI_CHECK(md < 1e-4f);
+                    else          SI_CHECK(rel < 5e-3);
+                }
+            }
+            std::cout << "  [parity OK] op_gemm(dense_mrow,M=23,N=" << N_d << ",f32/f16/bf16/fp8,beta=0/0.35)\n";
         }
 
     std::cout << "PASS test_vulkan_parity\n";

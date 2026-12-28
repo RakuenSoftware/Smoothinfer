@@ -3762,6 +3762,83 @@ int main() {
                         check(rel < 1e-5, "cpu op_moe_fused_ffn CSR+LPT+LockFree parity");
                     }
                 }
+                // Persistent CPU fused op_hc_read_fused parity test (M=1..3, HC=4 fast path & HC=2 general path, prev=0/1, add_one=0/1)
+                if (cpu) {
+                    auto& cs = cpu->default_stream();
+                    auto hc_rel = [](const std::vector<float>& a, const std::vector<float>& b) {
+                        double d2 = 0.0, r2 = 0.0;
+                        for (std::size_t i = 0; i < a.size(); ++i) {
+                            const double df = static_cast<double>(b[i]) - static_cast<double>(a[i]);
+                            d2 += df * df; r2 += static_cast<double>(a[i]) * static_cast<double>(a[i]);
+                        }
+                        return std::sqrt(d2) / std::max(1e-6, std::sqrt(r2));
+                    };
+                    struct CpuHcCase { uint32_t M, H, HC, LR; bool with_prev, add_one; };
+                    for (const auto& hc : std::vector<CpuHcCase>{
+                            {1u, 256u, 4u, 256u, false, false},
+                            {1u, 256u, 4u, 256u, true,  true},
+                            {3u, 128u, 4u, 256u, true,  false},
+                            {2u, 128u, 2u, 256u, true,  true}}) {
+                        const uint32_t HN = hc.HC * hc.H;
+                        std::mt19937 rngh(9100u + hc.M * 17u + hc.HC * 3u + (hc.with_prev ? 1u : 0u));
+                        std::uniform_real_distribution<float> dist(-0.6f, 0.6f);
+                        std::vector<float> hh(hc.M * HN), hw(HN), hpy(hc.M * hc.H), hpi(hc.M * hc.HC);
+                        for (auto& v : hh) v = dist(rngh);
+                        for (auto& v : hw) v = 0.8f + dist(rngh) * 0.2f;
+                        for (auto& v : hpy) v = dist(rngh);
+                        for (auto& v : hpi) v = 0.5f + dist(rngh) * 0.3f;
+                        auto pack_q8 = [&](uint32_t rows, uint32_t cols) {
+                            std::vector<float> wf(static_cast<std::size_t>(rows) * cols);
+                            for (auto& v : wf) v = dist(rngh);
+                            const std::size_t rb = si::dtype_nbytes(si::DType::Q8_0, cols);
+                            std::vector<uint8_t> out(static_cast<std::size_t>(rows) * rb);
+                            for (uint32_t r = 0u; r < rows; ++r) {
+                                si::quantize_row_q8_0(wf.data() + static_cast<std::size_t>(r) * cols,
+                                                      out.data() + static_cast<std::size_t>(r) * rb, cols);
+                            }
+                            return out;
+                        };
+                        auto wdi = pack_q8(hc.LR + hc.HC, HN);
+                        auto wup = pack_q8(HN, hc.LR);
+                        auto ch_u = *cpu->allocate(hh.size() * 4), ch_f = *cpu->allocate(hh.size() * 4);
+                        auto cw = *cpu->allocate(hw.size() * 4), cpy = *cpu->allocate(hpy.size() * 4), cpi = *cpu->allocate(hpi.size() * 4);
+                        auto cwdi = *cpu->allocate(wdi.size()), cwup = *cpu->allocate(wup.size());
+                        auto cn = *cpu->allocate(hh.size() * 4), cli = *cpu->allocate(static_cast<std::size_t>(hc.M) * (hc.LR + hc.HC) * 4);
+                        auto clo = *cpu->allocate(static_cast<std::size_t>(hc.M) * hc.LR * 4), cgate = *cpu->allocate(hh.size() * 4);
+                        auto cinj_u = *cpu->allocate(static_cast<std::size_t>(hc.M) * hc.HC * 4), cx_u = *cpu->allocate(static_cast<std::size_t>(hc.M) * hc.H * 4);
+                        auto cinj_f = *cpu->allocate(static_cast<std::size_t>(hc.M) * hc.HC * 4), cx_f = *cpu->allocate(static_cast<std::size_t>(hc.M) * hc.H * 4);
+                        check(cpu->copy_to_device(*ch_u, 0, hh.data(), hh.size() * 4).is_ok(), "cpu hc ch_u");
+                        check(cpu->copy_to_device(*ch_f, 0, hh.data(), hh.size() * 4).is_ok(), "cpu hc ch_f");
+                        check(cpu->copy_to_device(*cw, 0, hw.data(), hw.size() * 4).is_ok(), "cpu hc cw");
+                        check(cpu->copy_to_device(*cpy, 0, hpy.data(), hpy.size() * 4).is_ok(), "cpu hc cpy");
+                        check(cpu->copy_to_device(*cpi, 0, hpi.data(), hpi.size() * 4).is_ok(), "cpu hc cpi");
+                        check(cpu->copy_to_device(*cwdi, 0, wdi.data(), wdi.size()).is_ok(), "cpu hc cwdi");
+                        check(cpu->copy_to_device(*cwup, 0, wup.data(), wup.size()).is_ok(), "cpu hc cwup");
+                        const si::HcParams hp{.tokens = hc.M, .hidden_dim = hc.H, .hc_count = hc.HC, .low_rank = hc.LR,
+                                              .eps = 1e-6f, .add_one = hc.add_one,
+                                              .down_inj_dtype = si::DType::Q8_0, .up_dtype = si::DType::Q8_0};
+                        if (hc.with_prev) check(cpu->op_hc_write(cs, *cpy, *cpi, *ch_u, hp).is_ok(), "cpu hc unfused write");
+                        check(cpu->op_hc_norm(cs, *ch_u, *cw, *cn, hp).is_ok(), "cpu hc unfused norm");
+                        check(cpu->op_gemm(cs, *cn, *cwdi, *cli, {.M = hc.M, .N = hc.LR + hc.HC, .K = HN, .trans_b = true, .b_dtype = si::DType::Q8_0}).is_ok(), "cpu hc unfused dn");
+                        check(cpu->op_hc_split_gate(cs, *cli, *clo, cinj_u.get(), hp).is_ok(), "cpu hc unfused split");
+                        check(cpu->op_gemm(cs, *clo, *cwup, *cgate, {.M = hc.M, .N = HN, .K = hc.LR, .trans_b = true, .b_dtype = si::DType::Q8_0}).is_ok(), "cpu hc unfused up");
+                        check(cpu->op_hc_mix(cs, *cn, *cgate, *cx_u, hp).is_ok(), "cpu hc unfused mix");
+                        check(cpu->op_hc_read_fused(cs, *ch_f, hc.with_prev ? cpy.get() : nullptr,
+                                                    hc.with_prev ? cpi.get() : nullptr, *cw, *cwdi, *cwup, *cx_f, *cinj_f, hp).is_ok(),
+                              "cpu op_hc_read_fused ok");
+                        std::vector<float> xu(hc.M * hc.H), xf(hc.M * hc.H), iu(hc.M * hc.HC), inf(hc.M * hc.HC), hu(hh.size()), hf(hh.size());
+                        check(cpu->copy_from_device(xu.data(), *cx_u, 0, xu.size() * 4).is_ok(), "cpu hc rxu");
+                        check(cpu->copy_from_device(xf.data(), *cx_f, 0, xf.size() * 4).is_ok(), "cpu hc rxf");
+                        check(cpu->copy_from_device(iu.data(), *cinj_u, 0, iu.size() * 4).is_ok(), "cpu hc riu");
+                        check(cpu->copy_from_device(inf.data(), *cinj_f, 0, inf.size() * 4).is_ok(), "cpu hc rif");
+                        check(cpu->copy_from_device(hu.data(), *ch_u, 0, hu.size() * 4).is_ok(), "cpu hc rhu");
+                        check(cpu->copy_from_device(hf.data(), *ch_f, 0, hf.size() * 4).is_ok(), "cpu hc rhf");
+                        const double rx = hc_rel(xu, xf), ri = hc_rel(iu, inf), rh = hc_rel(hu, hf);
+                        std::printf("  [cpu op_hc_read_fused HC=%u M=%u prev=%d] x_rel=%.2e inj_rel=%.2e h_rel=%.2e\n",
+                                    hc.HC, hc.M, hc.with_prev ? 1 : 0, rx, ri, rh);
+                        check(rx < 1e-5 && ri < 1e-5 && rh < 1e-6, "cpu op_hc_read_fused parity");
+                    }
+                }
                 // Persistent CUDA Hopper/Blackwell PDL dependent M=1 decode chain parity test:
                 // Chains op_hc_read_fused -> op_gemm(Q8_0,F32) -> op_moe_fused_ffn(IQ3_XXS/IQ4_XS+ShExp) ->
                 // op_hc_read_fused(prev) -> op_gemm(Q5_K) -> op_sigmoid_mul -> op_gemm(Q6_K) back-to-back!

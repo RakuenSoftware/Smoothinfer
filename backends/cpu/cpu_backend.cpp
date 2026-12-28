@@ -786,6 +786,23 @@ public:
         return Status::ok();
     }
 
+    Status op_hc_read_fused(Stream&, Buffer& h,
+                            const Buffer* prev_y, const Buffer* prev_inj,
+                            const Buffer& w_norm, const Buffer& w_down_inj, const Buffer& w_up,
+                            Buffer& x_out, Buffer& inj_out, const HcParams& p) override {
+        if (cpu::hc_read_fused_f32(pool_, features_,
+                                   static_cast<float*>(h.host_ptr()),
+                                   prev_y ? static_cast<const float*>(prev_y->host_ptr()) : nullptr,
+                                   prev_inj ? static_cast<const float*>(prev_inj->host_ptr()) : nullptr,
+                                   static_cast<const float*>(w_norm.host_ptr()),
+                                   w_down_inj.host_ptr(), w_up.host_ptr(),
+                                   static_cast<float*>(x_out.host_ptr()),
+                                   static_cast<float*>(inj_out.host_ptr()), p)) {
+            return Status::ok();
+        }
+        return Status::unimplemented("cpu op_hc_read_fused supports M<=4 Q8_0 HC");
+    }
+
     Status op_q_gate_split(Stream&, const Buffer& qg, Buffer& q, Buffer& gate, const QGateSplitParams& p) override {
         if (p.tokens == 0u || p.n_heads == 0u || p.head_dim == 0u) return Status::ok();
         const auto* src = static_cast<const float*>(qg.host_ptr());
@@ -1227,8 +1244,8 @@ public:
         // eliminates per-expert mutex locks and intermediate local_o copy traffic!
         const bool use_lockfree_accum = (n_workers > 1u) && (n_workers * mh_elems * sizeof(float) <= (16u << 20u));
         static thread_local std::vector<float> tl_worker_accum;
-        if (use_lockfree_accum) {
-            tl_worker_accum.assign(n_workers * mh_elems, 0.0f);
+        if (use_lockfree_accum && tl_worker_accum.size() < n_workers * mh_elems) {
+            tl_worker_accum.resize(n_workers * mh_elems);
         }
         float* worker_accum_all = use_lockfree_accum ? tl_worker_accum.data() : nullptr;
 
@@ -1239,6 +1256,7 @@ public:
             static thread_local std::vector<BlockQ8_1> act_q8_buf;
             static thread_local std::vector<float> local_o;
             float* my_accum = use_lockfree_accum ? (worker_accum_all + wid * mh_elems) : nullptr;
+            if (my_accum) std::memset(my_accum, 0, mh_elems * sizeof(float));
             while (true) {
                 const std::size_t idx = next_exp.fetch_add(1u, std::memory_order_relaxed);
                 if (idx >= n_active) break;

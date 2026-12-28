@@ -68,6 +68,7 @@
 #include "scale_bias_add_spv.hpp"
 #include "hc_ops_spv.hpp"
 #include "hc_fused_q8_0_spv.hpp"
+#include "hc_fused_q8_0_dp4a_spv.hpp"
 #include "moe_topk_softmax_spv.hpp"
 #include "moe_gate_up_act_nvfp4_spv.hpp"
 #include "moe_down_reduce_nvfp4_spv.hpp"
@@ -269,7 +270,7 @@ public:
             destroy_pipeline(pipe_softmax_);
             destroy_pipeline(pipe_rope_);
             for (auto& gp : pipe_gemm_) destroy_pipeline(gp);
-            for (auto& gp : pipe_gemm_dense_gemv_) destroy_pipeline(gp);
+            for (auto& gfam : pipe_gemm_dense_gemv_) for (auto& gp : gfam) destroy_pipeline(gp);
             destroy_pipeline(pipe_gemm_quant_);
             destroy_pipeline(pipe_gemm_quant_q8_0_);
             destroy_pipeline(pipe_gemm_quant_q8_0_shortk_);
@@ -316,6 +317,8 @@ public:
             destroy_pipeline(pipe_hc_ops_);
             destroy_pipeline(pipe_hc_down_inj_split_q8_0_);
             destroy_pipeline(pipe_hc_up_mix_q8_0_);
+            destroy_pipeline(pipe_hc_down_inj_split_q8_0_dp4a_);
+            destroy_pipeline(pipe_hc_up_mix_q8_0_dp4a_);
             destroy_pipeline(pipe_moe_topk_softmax_);
             destroy_pipeline(pipe_moe_group_experts_);
             destroy_pipeline(pipe_moe_reduce_slots_);
@@ -648,9 +651,14 @@ public:
         }
         if (!(st = create_pipeline(spirv::gemm_quant_spv, spirv::gemm_quant_spv_words, 4, 32, pipe_gemm_quant_, is_intel_gpu ? 0u : w32))) return st;
         if (has_fast_sg_gemv_) {
+            static constexpr uint32_t kDenseGemvM[3] = {1u, 4u, 8u};
+            const uint32_t dense_wg_y = moe_quant_wg_y();
             for (uint32_t gd = 0u; gd < 4u; ++gd) {
-                if (!(st = create_pipeline(spirv::gemm_dense_gemv_spv, spirv::gemm_dense_gemv_spv_words,
-                                           3, 24, pipe_gemm_dense_gemv_[gd], gemv_sg_, {{0u, gd}, {1u, gemv_sg_}}))) return st;
+                for (uint32_t mi = 0u; mi < 3u; ++mi) {
+                    if (!(st = create_pipeline(spirv::gemm_dense_gemv_spv, spirv::gemm_dense_gemv_spv_words,
+                                               3, 24, pipe_gemm_dense_gemv_[gd][mi], gemv_sg_,
+                                               {{0u, gd}, {1u, gemv_sg_}, {2u, kDenseGemvM[mi]}, {4u, dense_wg_y}}))) return st;
+                }
             }
             if (!(st = create_pipeline(spirv::gemm_quant_q8_0_spv, spirv::gemm_quant_q8_0_spv_words, 3, 24, pipe_gemm_quant_q8_0_, gemv_sg_, {{1u, gemv_sg_}, {2u, 0u}}))) return st;
             if (!(st = create_pipeline(spirv::gemm_quant_q8_0_spv, spirv::gemm_quant_q8_0_spv_words, 3, 24, pipe_gemm_quant_q8_0_shortk_, gemv_sg_, {{1u, gemv_sg_}, {2u, 1u}}))) return st;
@@ -769,6 +777,18 @@ public:
         if (has_fast_sg_gemv_) {
             if (!(st = create_pipeline(spirv::hc_fused_q8_0_spv, spirv::hc_fused_q8_0_spv_words, 4, 16, pipe_hc_down_inj_split_q8_0_, gemv_sg_, {{1u, gemv_sg_}, {2u, 0u}}))) return st;
             if (!(st = create_pipeline(spirv::hc_fused_q8_0_spv, spirv::hc_fused_q8_0_spv_words, 4, 16, pipe_hc_up_mix_q8_0_, gemv_sg_, {{1u, gemv_sg_}, {2u, 1u}}))) return st;
+            if (has_dp4a_q8_) {
+                const uint32_t hc_wg_y = moe_quant_wg_y();
+                if (!create_pipeline(spirv::hc_fused_q8_0_dp4a_spv, spirv::hc_fused_q8_0_dp4a_spv_words,
+                                     5, 16, pipe_hc_down_inj_split_q8_0_dp4a_, gemv_sg_,
+                                     {{1u, gemv_sg_}, {2u, 0u}, {4u, hc_wg_y}}) ||
+                    !create_pipeline(spirv::hc_fused_q8_0_dp4a_spv, spirv::hc_fused_q8_0_dp4a_spv_words,
+                                     5, 16, pipe_hc_up_mix_q8_0_dp4a_, gemv_sg_,
+                                     {{1u, gemv_sg_}, {2u, 1u}, {4u, hc_wg_y}})) {
+                    destroy_pipeline(pipe_hc_down_inj_split_q8_0_dp4a_);
+                    destroy_pipeline(pipe_hc_up_mix_q8_0_dp4a_);
+                }
+            }
         }
         const bool has_moe_topk =
             create_pipeline(spirv::moe_topk_softmax_spv, spirv::moe_topk_softmax_spv_words,
@@ -1530,7 +1550,30 @@ public:
         }
 
         const bool has_strided_c = (p.ldc != 0u && p.ldc != p.N) || (p.c_col_offset != 0u);
-        const bool tiled_f32_ok = (p.b_dtype == DType::F32) && (!p.trans_b || (p.M >= 4u && !(has_fast_sg_gemv_ && p.M <= 8u && p.N <= 8u && (p.K & 3u) == 0u)));
+        const bool is_dense_dt = (p.b_dtype == DType::F32 || p.b_dtype == DType::F16 ||
+                                  p.b_dtype == DType::BF16 || p.b_dtype == DType::FP8_E4M3);
+        // Multi-row subgroup dense GEMV (SPEC_M=1/4/8): avoids severe EU underutilization when
+        // the 64x64 tiled GEMM would launch < 16 workgroups (e.g. moe_router N=256 -> 4 WGs, gdn ba N=64 -> 1 WG).
+        const uint32_t tiled_wgs = ((p.N + 63u) / 64u) * ((p.M + 63u) / 64u);
+        const bool dense_sg_prefill_ok = has_fast_sg_gemv_ && p.trans_b && !has_strided_c &&
+            is_dense_dt && (p.K & 3u) == 0u &&
+            (p.M <= 8u || (p.M <= 64u && tiled_wgs < 16u && (p.b_dtype == DType::F32 || !has_wmma_f16_)));
+        if (dense_sg_prefill_ok) {
+            struct Push {
+                uint32_t M, N, K, b_dtype;
+                float alpha, beta;
+            } pc{p.M, p.N, p.K, dt_code, p.alpha, p.beta};
+            const uint32_t gd = (p.b_dtype == DType::F32) ? 0u :
+                                (p.b_dtype == DType::F16) ? 1u :
+                                (p.b_dtype == DType::BF16) ? 2u : 3u;
+            const uint32_t rows_wg = moe_quant_wg_y() * 2u;
+            const uint32_t gx = (p.N + rows_wg - 1u) / rows_wg;
+            const uint32_t mi = (p.M < 4u) ? 0u : ((p.M == 4u) ? 1u : 2u);
+            const uint32_t gy = (mi == 0u) ? p.M : ((mi == 1u) ? 1u : ((p.M + 7u) / 8u));
+            return dispatch_compute(pipe_gemm_dense_gemv_[gd][mi], {&a, &b, &c},
+                                    &pc, sizeof(pc), gx, gy, 1, 1u << 2, work);
+        }
+        const bool tiled_f32_ok = (p.b_dtype == DType::F32) && (!p.trans_b || p.M >= 4u);
         const bool tiled_dense_ok = p.trans_b && (p.M >= 8u) &&
             (p.b_dtype == DType::F16 || p.b_dtype == DType::BF16 || p.b_dtype == DType::FP8_E4M3);
         if (!has_strided_c && (tiled_f32_ok || tiled_dense_ok)) {
@@ -1567,15 +1610,6 @@ public:
 
         // 2. Specialized zero-divergence subgroup decode GEMV kernels (SIMD8/16/32/64, 2 cols/subgroup, 8 cols/WG).
         if (has_fast_sg_gemv_ && p.M <= 8u && !has_strided_c) {
-            if ((p.b_dtype == DType::F32 || p.b_dtype == DType::F16 ||
-                 p.b_dtype == DType::BF16 || p.b_dtype == DType::FP8_E4M3) && (p.K & 3u) == 0u) {
-                const uint32_t gd = (p.b_dtype == DType::F32) ? 0u :
-                                    (p.b_dtype == DType::F16) ? 1u :
-                                    (p.b_dtype == DType::BF16) ? 2u : 3u;
-                const uint32_t gx = (p.N + 7u) / 8u;
-                return dispatch_compute(pipe_gemm_dense_gemv_[gd], {&a, &b, &c},
-                                        &pc, sizeof(pc), gx, p.M, 1, 1u << 2, work);
-            }
             if (p.b_dtype == DType::Q8_0 && (p.K & 63u) == 0u) {
                 const bool short_k = (p.K >> 6u) < gemv_sg_;
                 const uint32_t gx  = (p.N + 7u) / 8u;
@@ -1907,6 +1941,18 @@ public:
 
         struct HcFusedPush { uint32_t M, H, hc, lr; } fpc{ p.tokens, p.hidden_dim, p.hc_count, p.low_rank };
         const uint32_t n_down = p.low_rank + p.hc_count;
+        if (has_dp4a_q8_ && p.low_rank <= 1024u && pipe_hc_down_inj_split_q8_0_dp4a_.pipeline != VK_NULL_HANDLE) {
+            if (Status qst = ensure_a_q8_1(*hc_n_, static_cast<std::size_t>(p.tokens) * HN); !qst) return qst;
+            const uint32_t wg_y = moe_quant_wg_y();
+            const uint32_t rows_wg = wg_y * 2u;
+            st = dispatch_compute(pipe_hc_down_inj_split_q8_0_dp4a_,
+                                  {a_q8_buf_.get(), a_q8_d_buf_.get(), &w_down_inj, hc_lo_.get(), &inj_out},
+                                  &fpc, sizeof(fpc), (n_down + rows_wg - 1u) / rows_wg, p.tokens, 1u, (1u << 3) | (1u << 4));
+            if (!st) return st;
+            return dispatch_compute(pipe_hc_up_mix_q8_0_dp4a_,
+                                    {hc_lo_.get(), hc_lo_.get(), &w_up, hc_n_.get(), &x_out},
+                                    &fpc, sizeof(fpc), (p.hidden_dim + wg_y - 1u) / wg_y, p.tokens, 1u, 1u << 4);
+        }
         st = dispatch_compute(pipe_hc_down_inj_split_q8_0_,
                               {hc_n_.get(), &w_down_inj, hc_lo_.get(), &inj_out},
                               &fpc, sizeof(fpc), (n_down + 7u) / 8u, p.tokens, 1u, (1u << 2) | (1u << 3));
@@ -2687,7 +2733,7 @@ private:
     PipelineBundle pipe_softmax_{};
     PipelineBundle pipe_rope_{};
     PipelineBundle pipe_gemm_[4]{};
-    PipelineBundle pipe_gemm_dense_gemv_[4]{};
+    PipelineBundle pipe_gemm_dense_gemv_[4][3]{};
     PipelineBundle pipe_gemm_quant_{};
     PipelineBundle pipe_gemm_quant_q8_0_{};
     PipelineBundle pipe_gemm_quant_q8_0_shortk_{};
@@ -2734,6 +2780,8 @@ private:
     PipelineBundle pipe_hc_ops_{};
     PipelineBundle pipe_hc_down_inj_split_q8_0_{};
     PipelineBundle pipe_hc_up_mix_q8_0_{};
+    PipelineBundle pipe_hc_down_inj_split_q8_0_dp4a_{};
+    PipelineBundle pipe_hc_up_mix_q8_0_dp4a_{};
     PipelineBundle pipe_moe_topk_softmax_{};
     PipelineBundle pipe_moe_group_experts_{};
     PipelineBundle pipe_moe_reduce_slots_{};
