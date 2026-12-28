@@ -723,6 +723,33 @@ int main() {
                       << ",gelu=" << (sc.gelu ? 1 : 0) << ") rel_l2=" << rel << "\n";
             SI_CHECK(rel < 2.5e-2);
         }
+        // Small-N F32 GEMV routing (N=1, 5, M=8, trans_b -> gemm_dense_gemv instead of 64x64 tiled gemm.comp)
+        for (uint32_t Ns : {1u, 5u}) {
+            const uint32_t Ms = 8u, Ks = 256u;
+            auto ha = make_random(Ms * Ks, 701u + Ns);
+            auto hb = make_random(Ns * Ks, 702u + Ns);
+            auto hc0 = make_random(Ms * Ns, 703u + Ns);
+            auto ca = *cpu->allocate(ha.size() * 4), cb = *cpu->allocate(hb.size() * 4), cc = *cpu->allocate(hc0.size() * 4);
+            auto va = *vk->allocate(ha.size() * 4),  vb = *vk->allocate(hb.size() * 4),  vc = *vk->allocate(hc0.size() * 4);
+            SI_CHECK(cpu->copy_to_device(*ca, 0, ha.data(), ha.size() * 4).is_ok());
+            SI_CHECK(cpu->copy_to_device(*cb, 0, hb.data(), hb.size() * 4).is_ok());
+            SI_CHECK(vk->copy_to_device(*va, 0, ha.data(), ha.size() * 4).is_ok());
+            SI_CHECK(vk->copy_to_device(*vb, 0, hb.data(), hb.size() * 4).is_ok());
+            for (float beta : {0.0f, 0.35f}) {
+                SI_CHECK(cpu->copy_to_device(*cc, 0, hc0.data(), hc0.size() * 4).is_ok());
+                SI_CHECK(vk->copy_to_device(*vc, 0, hc0.data(), hc0.size() * 4).is_ok());
+                const si::GemmParams gp{.M = Ms, .N = Ns, .K = Ks, .trans_b = true, .alpha = 0.75f, .beta = beta, .b_dtype = si::DType::F32};
+                SI_CHECK(cpu->op_gemm(cs, *ca, *cb, *cc, gp).is_ok());
+                SI_CHECK(vk->op_gemm(vs, *va, *vb, *vc, gp).is_ok());
+                std::vector<float> oc(Ms * Ns), ov(Ms * Ns);
+                SI_CHECK(cpu->copy_from_device(oc.data(), *cc, 0, oc.size() * 4).is_ok());
+                SI_CHECK(vk->copy_from_device(ov.data(), *vc, 0, ov.size() * 4).is_ok());
+                float md = 0.0f;
+                for (std::size_t i = 0; i < oc.size(); ++i) md = std::max(md, std::fabs(oc[i] - ov[i]));
+                std::cout << "  [parity OK] op_gemm(f32,M=8,N=" << Ns << ",beta=" << (beta == 0.0f ? "0" : "0.35") << ") max_diff=" << md << "\n";
+                SI_CHECK(md < 1e-4f);
+            }
+        }
     }
 
     std::cout << "PASS test_vulkan_parity\n";

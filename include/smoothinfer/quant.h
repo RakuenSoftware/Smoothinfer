@@ -157,6 +157,12 @@ void vec_dot_q8_0_q8_1_4x4(const BlockQ8_1* const a_rows[4], uint32_t m_cnt,
                            const void* row0, const void* row1,
                            const void* row2, const void* row3,
                            uint32_t k, float out[4][4]) noexcept;
+// Block-major multi-token (mc <= 16) Q8_1 x Q8_0 micro-kernel: reads 4 weight rows ONCE across mc tokens.
+// a_blk_major layout: [nb][m_stride] where block b for token m is at a_blk_major[b * m_stride + m].
+void vec_dot_q8_0_q8_1_mx4(const BlockQ8_1* a_blk_major, uint32_t m_stride, uint32_t m_cnt,
+                           const void* row0, const void* row1,
+                           const void* row2, const void* row3,
+                           uint32_t k, float out[][4]) noexcept;
 void vec_dot_q4_k_q8_1_4x4(const BlockQ8_1* const a_rows[4], uint32_t m_cnt,
                            const void* row0, const void* row1,
                            const void* row2, const void* row3,

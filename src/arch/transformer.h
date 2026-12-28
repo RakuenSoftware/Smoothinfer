@@ -603,6 +603,8 @@ private:
     StatusOr<int32_t> forward_decode_greedy_tp2(int32_t token, uint32_t pos_offset);
     StatusOr<std::vector<std::vector<float>>> forward_logits_batch_tp2(
         std::span<const int32_t> tokens, uint32_t pos_offset);
+    StatusOr<BufferPtr> forward_logits_device_batch(
+        std::span<const int32_t> tokens, uint32_t pos_offset);
 
     // Hyper-Connection read/write helpers (on-device GPU fast path + automatic CPU fallback).
     Status run_hc_read(Device& dev, Buffer& h_wide, const HcWeights& hc,
