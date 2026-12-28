@@ -719,4 +719,18 @@ private:
     std::size_t bytes_ = 0;
 };
 
+inline uint32_t dense_gpu_stream_min_m() noexcept {
+    static const uint32_t val = []() -> uint32_t {
+        if (const char* dis = std::getenv("SI_DISABLE_DENSE_GPU_STREAM"); dis && dis[0] == '1') {
+            return 0xFFFFFFFFu;
+        }
+        if (const char* v = std::getenv("SI_DENSE_GPU_STREAM_MIN_M")) {
+            const int n = std::atoi(v);
+            if (n >= 1) return static_cast<uint32_t>(n);
+        }
+        return 32u;
+    }();
+    return val;
+}
+
 } // namespace si

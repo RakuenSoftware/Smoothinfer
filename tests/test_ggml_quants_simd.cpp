@@ -3699,12 +3699,71 @@ int main() {
                     }
                     std::printf("  [cpu 4x4 mc=1,2,3,4 Q8_0/Q4_K/Q5_K/Q6_K/IQ3_XXS/IQ4_XS] parity OK\n");
                 }
+                // Regression: skewed multi-expert CPU MoE CSR + dynamic 1-expert LPT work-stealing (M=17, E=16, K=4 vs M=1)
+                {
+                    auto& cs = cpu->default_stream();
+                    constexpr uint32_t Mm = 17u, Hm = 256u, FFm = 256u, Em = 16u, Kt = 4u;
+                    std::mt19937 rngm(7331u);
+                    std::uniform_real_distribution<float> distm(-0.5f, 0.5f);
+                    std::vector<float> hx(Mm * Hm), hrl(Mm * Em), ho0(Mm * Hm);
+                    for (auto& v : hx) v = distm(rngm);
+                    for (auto& v : ho0) v = distm(rngm);
+                    for (uint32_t m = 0u; m < Mm; ++m) {
+                        for (uint32_t e = 0u; e < Em; ++e) {
+                            hrl[m * Em + e] = (e < 2u) ? (3.0f + distm(rngm) * 0.2f) : distm(rngm);
+                        }
+                    }
+                    auto wg = make_valid_ggml_matrix(si::DType::IQ3_XXS, Em * FFm, Hm);
+                    auto wu = make_valid_ggml_matrix(si::DType::IQ4_XS,  Em * FFm, Hm);
+                    auto wd = make_valid_ggml_matrix(si::DType::IQ4_XS,  Em * Hm, FFm);
+                    auto bx = *cpu->allocate(hx.size() * 4);
+                    auto brl = *cpu->allocate(hrl.size() * 4);
+                    auto bg = *cpu->allocate(wg.size());
+                    auto bu = *cpu->allocate(wu.size());
+                    auto bd = *cpu->allocate(wd.size());
+                    auto bo = *cpu->allocate(ho0.size() * 4);
+                    check(cpu->copy_to_device(*bx, 0, hx.data(), hx.size() * 4).is_ok(), "csr moe x");
+                    check(cpu->copy_to_device(*brl, 0, hrl.data(), hrl.size() * 4).is_ok(), "csr moe rl");
+                    check(cpu->copy_to_device(*bg, 0, wg.data(), wg.size()).is_ok(), "csr moe g");
+                    check(cpu->copy_to_device(*bu, 0, wu.data(), wu.size()).is_ok(), "csr moe u");
+                    check(cpu->copy_to_device(*bd, 0, wd.data(), wd.size()).is_ok(), "csr moe d");
+                    check(cpu->copy_to_device(*bo, 0, ho0.data(), ho0.size() * 4).is_ok(), "csr moe o0");
+                    si::MoeFusedParams mp{.M = Mm, .H = Hm, .FF = FFm, .num_experts = Em, .top_k = Kt,
+                                          .norm_topk_prob = true, .gelu = false,
+                                          .gate_dtype = si::DType::IQ3_XXS, .up_dtype = si::DType::IQ4_XS,
+                                          .down_dtype = si::DType::IQ4_XS, .accumulate_out = true};
+                    check(cpu->op_moe_fused_ffn(cs, *bx, *brl, *bg, *bu, *bd, *bo, mp).is_ok(), "csr moe run");
+                    std::vector<float> got(Mm * Hm);
+                    check(cpu->copy_from_device(got.data(), *bo, 0, got.size() * 4).is_ok(), "csr moe read");
+
+                    auto bx1 = *cpu->allocate(Hm * 4);
+                    auto brl1 = *cpu->allocate(Em * 4);
+                    auto bo1 = *cpu->allocate(Hm * 4);
+                    si::MoeFusedParams mp1 = mp;
+                    mp1.M = 1u;
+                    double d2 = 0.0, r2 = 0.0;
+                    std::vector<float> ref1(Hm);
+                    for (uint32_t m = 0u; m < Mm; ++m) {
+                        check(cpu->copy_to_device(*bx1, 0, hx.data() + m * Hm, Hm * 4).is_ok(), "csr ref x");
+                        check(cpu->copy_to_device(*brl1, 0, hrl.data() + m * Em, Em * 4).is_ok(), "csr ref rl");
+                        check(cpu->copy_to_device(*bo1, 0, ho0.data() + m * Hm, Hm * 4).is_ok(), "csr ref o0");
+                        check(cpu->op_moe_fused_ffn(cs, *bx1, *brl1, *bg, *bu, *bd, *bo1, mp1).is_ok(), "csr ref run");
+                        check(cpu->copy_from_device(ref1.data(), *bo1, 0, Hm * 4).is_ok(), "csr ref read");
+                        for (uint32_t d = 0u; d < Hm; ++d) {
+                            const double df = static_cast<double>(got[m * Hm + d]) - static_cast<double>(ref1[d]);
+                            d2 += df * df; r2 += static_cast<double>(ref1[d]) * static_cast<double>(ref1[d]);
+                        }
+                    }
+                    const double rel = std::sqrt(d2) / std::max(1e-6, std::sqrt(r2));
+                    std::printf("  [cpu op_moe_fused_ffn CSR+LPT M=17 E=16 K=4 acc=1] rel_l2=%.2e\n", rel);
+                    check(rel < 1e-5, "cpu op_moe_fused_ffn CSR+LPT parity");
+                }
             }
         }
     }
 
     if (g_fail == 0) {
-        std::printf("[PASS] test_ggml_quants_simd (19 GGUF formats + AVX-512 VNNI/BF16 + Vulkan)\n");
+    std::printf("[PASS] test_ggml_quants_simd (19 GGUF formats + AVX-512 VNNI/BF16 + Vulkan)\n");
         return 0;
     }
     std::fprintf(stderr, "[FAIL] test_ggml_quants_simd had %d failures\n", g_fail);

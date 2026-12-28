@@ -27,6 +27,16 @@ namespace si::cuda {
 
 namespace {
 
+template <uint32_t Lo, uint32_t Hi, typename Fn>
+inline auto dispatch_const_range(uint32_t v, Fn&& fn) {
+    if constexpr (Lo == Hi) {
+        return fn.template operator()<Lo>();
+    } else {
+        if (v == Lo) return fn.template operator()<Lo>();
+        return dispatch_const_range<Lo + 1u, Hi>(v, std::forward<Fn>(fn));
+    }
+}
+
 std::string cuda_err_str(cudaError_t e) {
     return std::string(cudaGetErrorName(e)) + ": " + cudaGetErrorString(e);
 }
@@ -1149,20 +1159,7 @@ public:
                         static_cast<float*>(c.native_handle()),
                         p.N, p.K, p.alpha, p.beta);
                 };
-                switch (p.M) {
-                    case 2u:  launch_f32_mb.template operator()<2u>(); break;
-                    case 3u:  launch_f32_mb.template operator()<3u>(); break;
-                    case 4u:  launch_f32_mb.template operator()<4u>(); break;
-                    case 5u:  launch_f32_mb.template operator()<5u>(); break;
-                    case 6u:  launch_f32_mb.template operator()<6u>(); break;
-                    case 7u:  launch_f32_mb.template operator()<7u>(); break;
-                    case 8u:  launch_f32_mb.template operator()<8u>(); break;
-                    case 9u:  launch_f32_mb.template operator()<9u>(); break;
-                    case 10u: launch_f32_mb.template operator()<10u>(); break;
-                    case 11u: launch_f32_mb.template operator()<11u>(); break;
-                    case 12u: launch_f32_mb.template operator()<12u>(); break;
-                    default: break;
-                }
+                dispatch_const_range<2u, 12u>(p.M, launch_f32_mb);
                 return check_launch();
             }
             if (p.trans_b && p.M < 8u && (p.K & 3u) == 0u) {
@@ -1287,24 +1284,7 @@ public:
                         si::gpu::k_gemv_nvfp4_planar_mb<MB><<<gx, 128u, 0, stream_->handle()>>>(
                             a_ptr, cb.nvfp4_qs_ptr(), cb.nvfp4_sf_ptr(), c_ptr, p.N, p.K, alpha_s2, p.beta);
                     };
-                    switch (p.M) {
-                        case 2u:  launch_mb.template operator()<2u>(); break;
-                        case 3u:  launch_mb.template operator()<3u>(); break;
-                        case 4u:  launch_mb.template operator()<4u>(); break;
-                        case 5u:  launch_mb.template operator()<5u>(); break;
-                        case 6u:  launch_mb.template operator()<6u>(); break;
-                        case 7u:  launch_mb.template operator()<7u>(); break;
-                        case 8u:  launch_mb.template operator()<8u>(); break;
-                        case 9u:  launch_mb.template operator()<9u>(); break;
-                        case 10u: launch_mb.template operator()<10u>(); break;
-                        case 11u: launch_mb.template operator()<11u>(); break;
-                        case 12u: launch_mb.template operator()<12u>(); break;
-                        case 13u: launch_mb.template operator()<13u>(); break;
-                        case 14u: launch_mb.template operator()<14u>(); break;
-                        case 15u: launch_mb.template operator()<15u>(); break;
-                        case 16u: launch_mb.template operator()<16u>(); break;
-                        default: break;
-                    }
+                    dispatch_const_range<2u, 16u>(p.M, launch_mb);
                     return check_launch();
                 }
                 si::gpu::k_gemv_nvfp4_planar_multi_m<<<dim3((p.N + 3u) / 4u, p.M), 128u, 0, stream_->handle()>>>(
@@ -1679,21 +1659,7 @@ public:
                 auto launch_m = [&]<uint32_t MB>() {
                     si::gpu::k_gemv_nvfp4_planar_multi_out<MB><<<gx, 128u, 0, stream_->handle()>>>(a_ptr, desc, K);
                 };
-                switch (M) {
-                    case 1u:  launch_m.template operator()<1u>(); break;
-                    case 2u:  launch_m.template operator()<2u>(); break;
-                    case 3u:  launch_m.template operator()<3u>(); break;
-                    case 4u:  launch_m.template operator()<4u>(); break;
-                    case 5u:  launch_m.template operator()<5u>(); break;
-                    case 6u:  launch_m.template operator()<6u>(); break;
-                    case 7u:  launch_m.template operator()<7u>(); break;
-                    case 8u:  launch_m.template operator()<8u>(); break;
-                    case 9u:  launch_m.template operator()<9u>(); break;
-                    case 10u: launch_m.template operator()<10u>(); break;
-                    case 11u: launch_m.template operator()<11u>(); break;
-                    case 12u: launch_m.template operator()<12u>(); break;
-                    default: break;
-                }
+                dispatch_const_range<1u, 12u>(M, launch_m);
                 return check_launch();
             }
             return Status::unimplemented("cuda op_gemm_multi NVFP4 requires planar weights with even N");
@@ -1903,17 +1869,7 @@ public:
                     cbu.nvfp4_qs_ptr(), cbu.nvfp4_sf_ptr(), pmu.scale2,
                     act_ptr, FF, H, gf);
             };
-            switch (M) {
-                case 1u: launch_gu.template operator()<1u>(); break;
-                case 2u: launch_gu.template operator()<2u>(); break;
-                case 3u: launch_gu.template operator()<3u>(); break;
-                case 4u: launch_gu.template operator()<4u>(); break;
-                case 5u: launch_gu.template operator()<5u>(); break;
-                case 6u: launch_gu.template operator()<6u>(); break;
-                case 7u: launch_gu.template operator()<7u>(); break;
-                case 8u: launch_gu.template operator()<8u>(); break;
-                default: break;
-            }
+            dispatch_const_range<1u, 8u>(M, launch_gu);
             return check_launch();
         }
         if (M == 1u && !pmg.active && !pmu.active) {
@@ -2859,20 +2815,7 @@ public:
                         static_cast<float*>(x_out.native_handle()), p.hidden_dim);
                     return check_launch();
                 };
-                switch (p.tokens) {
-                    case 2u:  return launch_mb.template operator()<2u>();
-                    case 3u:  return launch_mb.template operator()<3u>();
-                    case 4u:  return launch_mb.template operator()<4u>();
-                    case 5u:  return launch_mb.template operator()<5u>();
-                    case 6u:  return launch_mb.template operator()<6u>();
-                    case 7u:  return launch_mb.template operator()<7u>();
-                    case 8u:  return launch_mb.template operator()<8u>();
-                    case 9u:  return launch_mb.template operator()<9u>();
-                    case 10u: return launch_mb.template operator()<10u>();
-                    case 11u: return launch_mb.template operator()<11u>();
-                    case 12u: return launch_mb.template operator()<12u>();
-                    default: break;
-                }
+                return dispatch_const_range<2u, 12u>(p.tokens, launch_mb);
             }
 
             const bool use_preq_int8 = (p.down_inj_dtype == DType::Q8_0 && has_int8_mma_ &&
@@ -4158,20 +4101,7 @@ public:
                 }
                 return check_launch();
             };
-            switch (p.M) {
-                case 2u:  return launch_sh_mb.template operator()<2u>();
-                case 3u:  return launch_sh_mb.template operator()<3u>();
-                case 4u:  return launch_sh_mb.template operator()<4u>();
-                case 5u:  return launch_sh_mb.template operator()<5u>();
-                case 6u:  return launch_sh_mb.template operator()<6u>();
-                case 7u:  return launch_sh_mb.template operator()<7u>();
-                case 8u:  return launch_sh_mb.template operator()<8u>();
-                case 9u:  return launch_sh_mb.template operator()<9u>();
-                case 10u: return launch_sh_mb.template operator()<10u>();
-                case 11u: return launch_sh_mb.template operator()<11u>();
-                case 12u: return launch_sh_mb.template operator()<12u>();
-                default: break;
-            }
+            return dispatch_const_range<2u, 12u>(p.M, launch_sh_mb);
         }
         return Status::ok();
     }
@@ -4784,25 +4714,7 @@ public:
             auto go = [&]<uint32_t MB>() {
                 si::gpu::k_gemm_nf2g32_mb<MB><<<grd, 128u, 0, stream_->handle()>>>(ap, qs, sc, cp, N, K, alpha);
             };
-            switch (chunk) {
-                case 1u:  go.template operator()<1u>();  break;
-                case 2u:  go.template operator()<2u>();  break;
-                case 3u:  go.template operator()<3u>();  break;
-                case 4u:  go.template operator()<4u>();  break;
-                case 5u:  go.template operator()<5u>();  break;
-                case 6u:  go.template operator()<6u>();  break;
-                case 7u:  go.template operator()<7u>();  break;
-                case 8u:  go.template operator()<8u>();  break;
-                case 9u:  go.template operator()<9u>();  break;
-                case 10u: go.template operator()<10u>(); break;
-                case 11u: go.template operator()<11u>(); break;
-                case 12u: go.template operator()<12u>(); break;
-                case 13u: go.template operator()<13u>(); break;
-                case 14u: go.template operator()<14u>(); break;
-                case 15u: go.template operator()<15u>(); break;
-                case 16u: go.template operator()<16u>(); break;
-                default: break;
-            }
+            dispatch_const_range<1u, 16u>(chunk, go);
             Status st = check_launch();
             if (!st) return st;
             m0 += chunk;
