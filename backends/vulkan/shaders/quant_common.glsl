@@ -693,4 +693,24 @@ int dp4a_blk(uvec4 b0, uvec4 b1, uvec4 a0, uvec4 a1) {
 }
 #endif
 
+
+// Shared 2-column SPEC_M subgroup reduction and alpha/beta output store epilogue.
+// Safe across SIMD8/16/32/64: m_base and m are subgroup-uniform, so early break preserves subgroupAdd convergence.
+#define SI_VK_MROW_STORE_2COL(ACC0, ACC1, M_BASE, COL0, HAS1, LANE) do { \
+    for (uint _m = 0u; _m < SPEC_M; ++_m) { \
+        uint _row_m = (M_BASE) + _m; \
+        if (_row_m >= pc.M) break; \
+        float _r0 = subgroupAdd((ACC0)[_m]) * pc.alpha; \
+        float _r1 = subgroupAdd((ACC1)[_m]) * pc.alpha; \
+        if ((LANE) == 0u) { \
+            uint _idx0 = _row_m * pc.N + (COL0); \
+            C[_idx0] = (pc.beta == 0.0) ? _r0 : fma(pc.beta, C[_idx0], _r0); \
+            if (HAS1) { \
+                uint _idx1 = _idx0 + 1u; \
+                C[_idx1] = (pc.beta == 0.0) ? _r1 : fma(pc.beta, C[_idx1], _r1); \
+            } \
+        } \
+    } \
+} while (false)
+
 #endif
