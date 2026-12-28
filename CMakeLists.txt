@@ -100,6 +100,7 @@ add_library(smoothinfer_core STATIC
   src/arch/transformer_embed.cpp
   src/arch/transformer_speculative.cpp
   src/arch/transformer_moe.cpp
+  src/arch/transformer_load.cpp
   src/arch/transformer_mtp.cpp
   src/arch/mtp_qwen4.cpp
   src/arch/dflash2.cpp

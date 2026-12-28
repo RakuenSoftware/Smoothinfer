@@ -1168,39 +1168,72 @@ public:
             return Status::ok();
         }
 
-        // Prefill path (M > 4): group tokens by expert so each active expert's weights are read ONCE from RAM!
+        // Prefill path (M > 4): group tokens by expert in a zero-alloc thread_local CSR
+        // so each active expert's weights are read ONCE from RAM with zero per-layer heap churn!
         struct TokW { uint32_t tok; float w; };
-        std::vector<std::vector<TokW>> by_exp(E);
-        std::vector<uint32_t> active_eids;
-        active_eids.reserve(std::min<std::size_t>(E, n_pairs));
+        static thread_local std::vector<uint32_t> tl_exp_cnt;
+        static thread_local std::vector<uint32_t> tl_exp_off;
+        static thread_local std::vector<uint32_t> tl_exp_cur;
+        static thread_local std::vector<TokW>     tl_exp_toks;
+        static thread_local std::vector<uint32_t> tl_active_eids;
+
+        tl_exp_cnt.assign(E, 0u);
+        for (std::size_t pi = 0u; pi < n_pairs; ++pi) {
+            const int32_t eid = tl_ids[pi];
+            if (eid >= 0 && static_cast<uint32_t>(eid) < E) {
+                ++tl_exp_cnt[static_cast<uint32_t>(eid)];
+            }
+        }
+        tl_exp_off.resize(static_cast<std::size_t>(E) + 1u);
+        tl_active_eids.clear();
+        uint32_t csr_tot = 0u;
+        for (uint32_t e = 0u; e < E; ++e) {
+            tl_exp_off[e] = csr_tot;
+            const uint32_t c = tl_exp_cnt[e];
+            if (c > 0u) tl_active_eids.push_back(e);
+            csr_tot += c;
+        }
+        tl_exp_off[E] = csr_tot;
+        tl_exp_cur.assign(tl_exp_off.begin(), tl_exp_off.begin() + E);
+        tl_exp_toks.resize(csr_tot);
         for (uint32_t m = 0u; m < M; ++m) {
             for (uint32_t k = 0u; k < K_top; ++k) {
-                const int32_t eid = tl_ids[static_cast<std::size_t>(m) * K_top + k];
+                const std::size_t pi = static_cast<std::size_t>(m) * K_top + k;
+                const int32_t eid = tl_ids[pi];
                 if (eid < 0 || static_cast<uint32_t>(eid) >= E) continue;
                 const uint32_t ue = static_cast<uint32_t>(eid);
-                if (by_exp[ue].empty()) active_eids.push_back(ue);
-                by_exp[ue].push_back({m, tl_w[static_cast<std::size_t>(m) * K_top + k]});
+                tl_exp_toks[tl_exp_cur[ue]++] = {m, tl_w[pi]};
             }
         }
 
-        // LPT ordering (heaviest experts first) avoids tail stragglers across worker threads.
-        std::sort(active_eids.begin(), active_eids.end(), [&](uint32_t a, uint32_t b) {
-            return by_exp[a].size() > by_exp[b].size();
+        // LPT ordering (heaviest experts first) paired with strict 1-expert atomic work stealing
+        // prevents multi-heavy-expert static chunk clumping on Thread 0!
+        std::sort(tl_active_eids.begin(), tl_active_eids.end(), [&](uint32_t a, uint32_t b) {
+            return tl_exp_cnt[a] > tl_exp_cnt[b];
         });
 
         const bool use_4x4_s1 = x_q8_all != nullptr && dtype_supports_q8_1_4x4(p.up_dtype, H) &&
                                 (p.non_gated || dtype_supports_q8_1_4x4(p.gate_dtype, H));
         const bool use_4x4_s2 = s2_need_q8 && dtype_supports_q8_1_4x4(p.down_dtype, FF);
 
+        const std::size_t n_active = tl_active_eids.size();
+        const uint32_t* active_eids_p = tl_active_eids.data();
+        const uint32_t* exp_off_p     = tl_exp_off.data();
+        const uint32_t* exp_cnt_p     = tl_exp_cnt.data();
+        const TokW*     exp_toks_p    = tl_exp_toks.data();
+        const std::size_t n_workers = std::min(n_active, pool_.num_threads());
+        std::atomic<std::size_t> next_exp{0u};
         std::mutex merge_mu;
-        pool_.parallel_for(active_eids.size(), [&](std::size_t eb, std::size_t ee) {
+        pool_.parallel_for_static(n_workers, [&](std::size_t, std::size_t) {
             static thread_local std::vector<float> act_buf;
             static thread_local std::vector<BlockQ8_1> act_q8_buf;
             static thread_local std::vector<float> local_o;
-            for (std::size_t idx = eb; idx < ee; ++idx) {
-                const uint32_t eid = active_eids[idx];
-                const auto& toks = by_exp[eid];
-                const std::size_t nt = toks.size();
+            while (true) {
+                const std::size_t idx = next_exp.fetch_add(1u, std::memory_order_relaxed);
+                if (idx >= n_active) break;
+                const uint32_t eid = active_eids_p[idx];
+                const TokW* toks = exp_toks_p + exp_off_p[eid];
+                const std::size_t nt = exp_cnt_p[eid];
                 if (act_buf.size() < nt * FF) act_buf.resize(nt * FF);
                 if (s2_need_q8 && act_q8_buf.size() < nt * nb_ff) act_q8_buf.resize(nt * nb_ff);
                 if (local_o.size() < nt * H) local_o.resize(nt * H);
