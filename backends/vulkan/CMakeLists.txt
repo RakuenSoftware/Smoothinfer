@@ -55,6 +55,10 @@ set(SI_VK_SHADERS
   moe_down_reduce_quant
   moe_gate_up_act_dp4a
   moe_down_reduce_dp4a
+  moe_group_experts
+  moe_gate_up_grouped_dp4a
+  moe_down_grouped_dp4a
+  moe_reduce_slots
 )
 
 set(SI_VK_GEN_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated")

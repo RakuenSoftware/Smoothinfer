@@ -950,6 +950,116 @@ int main() {
         }
     }
 
+        // Grouped-by-expert DP4A MoE prefill parity (M=17, E=6, K=3 -> experts with cnt=1..4 & >4 multi-task splits,
+        // plus preselected_topk with masked eid=-1, testing both IQ3_XXS+IQ4_XS and Q8_0, gelu=0/1, acc=0/1).
+        for (int tc = 0; tc < 3; ++tc) {
+            const uint32_t Mg = (tc == 0) ? 17u : ((tc == 1) ? 13u : 9u);
+            const uint32_t Hg = 256u, FFg = 256u, Eg = 6u, Kg = 3u;
+            const bool is_q8 = (tc == 1);
+            const bool is_masked = (tc == 2);
+            const bool use_gelu = (tc == 1);
+            const bool acc_out = (tc != 0);
+            const si::DType gdt = is_q8 ? si::DType::Q8_0 : si::DType::IQ3_XXS;
+            const si::DType ddt = is_q8 ? si::DType::Q8_0 : si::DType::IQ4_XS;
+            auto hx = make_random(Mg * Hg, 1101u + static_cast<uint32_t>(tc));
+            auto ho0 = make_random(Mg * Hg, 1102u + static_cast<uint32_t>(tc));
+            const std::size_t g_eb = static_cast<std::size_t>(FFg) * si::dtype_nbytes(gdt, Hg);
+            const std::size_t d_eb = static_cast<std::size_t>(Hg) * si::dtype_nbytes(ddt, FFg);
+            std::vector<uint8_t> hg(Eg * g_eb), hu(Eg * g_eb), hd(Eg * d_eb);
+            for (uint32_t e = 0u; e < Eg; ++e) {
+                auto fg = make_random(FFg * Hg, 1200u + e * 3u + static_cast<uint32_t>(tc));
+                auto fu = make_random(FFg * Hg, 1201u + e * 3u + static_cast<uint32_t>(tc));
+                auto fd = make_random(Hg * FFg, 1202u + e * 3u + static_cast<uint32_t>(tc));
+                if (is_q8) {
+                    for (uint32_t r = 0u; r < FFg; ++r) {
+                        si::quantize_row_q8_0(fg.data() + r * Hg, hg.data() + e * g_eb + r * si::dtype_nbytes(gdt, Hg), Hg);
+                        si::quantize_row_q8_0(fu.data() + r * Hg, hu.data() + e * g_eb + r * si::dtype_nbytes(gdt, Hg), Hg);
+                    }
+                    for (uint32_t r = 0u; r < Hg; ++r) {
+                        si::quantize_row_q8_0(fd.data() + r * FFg, hd.data() + e * d_eb + r * si::dtype_nbytes(ddt, FFg), FFg);
+                    }
+                } else {
+                    for (std::size_t i = 0; i < g_eb; ++i) {
+                        hg[e * g_eb + i] = static_cast<uint8_t>((e * 53u + i * 17u + 11u) & 0xFFu);
+                        hu[e * g_eb + i] = static_cast<uint8_t>((e * 41u + i * 29u + 7u) & 0xFFu);
+                    }
+                    const uint16_t d16 = si::f32_to_f16(0.015f);
+                    for (uint32_t r = 0u; r < FFg; ++r) {
+                        std::memcpy(hg.data() + e * g_eb + r * si::dtype_nbytes(gdt, Hg), &d16, 2);
+                        std::memcpy(hu.data() + e * g_eb + r * si::dtype_nbytes(gdt, Hg), &d16, 2);
+                    }
+                    for (std::size_t i = 0; i < d_eb; ++i) {
+                        hd[e * d_eb + i] = static_cast<uint8_t>((e * 67u + i * 23u + 13u) & 0xFFu);
+                    }
+                    for (uint32_t r = 0u; r < Hg; ++r) {
+                        std::memcpy(hd.data() + e * d_eb + r * si::dtype_nbytes(ddt, FFg), &d16, 2);
+                    }
+                }
+            }
+            auto cx = *cpu->allocate(hx.size() * 4), cg = *cpu->allocate(hg.size()), cu = *cpu->allocate(hu.size()), cd = *cpu->allocate(hd.size()), co = *cpu->allocate(ho0.size() * 4);
+            auto vx = *vk->allocate(hx.size() * 4),  vg = *vk->allocate(hg.size()),  vu = *vk->allocate(hu.size()),  vd = *vk->allocate(hd.size()),  vo = *vk->allocate(ho0.size() * 4);
+            SI_CHECK(cpu->copy_to_device(*cx, 0, hx.data(), hx.size() * 4).is_ok());
+            SI_CHECK(cpu->copy_to_device(*cg, 0, hg.data(), hg.size()).is_ok());
+            SI_CHECK(cpu->copy_to_device(*cu, 0, hu.data(), hu.size()).is_ok());
+            SI_CHECK(cpu->copy_to_device(*cd, 0, hd.data(), hd.size()).is_ok());
+            SI_CHECK(cpu->copy_to_device(*co, 0, ho0.data(), ho0.size() * 4).is_ok());
+            SI_CHECK(vk->copy_to_device(*vx, 0, hx.data(), hx.size() * 4).is_ok());
+            SI_CHECK(vk->copy_to_device(*vg, 0, hg.data(), hg.size()).is_ok());
+            SI_CHECK(vk->copy_to_device(*vu, 0, hu.data(), hu.size()).is_ok());
+            SI_CHECK(vk->copy_to_device(*vd, 0, hd.data(), hd.size()).is_ok());
+            SI_CHECK(vk->copy_to_device(*vo, 0, ho0.data(), ho0.size() * 4).is_ok());
+
+            si::MoeFusedParams mp{
+                .M = Mg, .H = Hg, .FF = FFg, .num_experts = Eg, .top_k = Kg,
+                .norm_topk_prob = !is_masked, .gelu = use_gelu,
+                .gate_dtype = gdt, .up_dtype = gdt, .down_dtype = ddt,
+                .preselected_topk = is_masked, .accumulate_out = acc_out
+            };
+            if (is_masked) {
+                // Force a mix of masked (-1), single-token, multi-token, and >4-token (expert 0) assignments.
+                std::vector<int32_t> tids(Mg * Kg);
+                std::vector<float> tw(Mg * Kg);
+                for (uint32_t m = 0u; m < Mg; ++m) {
+                    tids[m * Kg + 0u] = (m == 4u) ? -1 : 0;                  // expert 0 gets 8 tokens (2 tasks of 4)
+                    tids[m * Kg + 1u] = (m % 3u == 0u) ? -1 : int32_t((m % 4u) + 1u);
+                    tids[m * Kg + 2u] = (m == 0u) ? 5 : -1;                  // expert 5 gets 1 token
+                    tw[m * Kg + 0u] = 0.5f; tw[m * Kg + 1u] = 0.35f; tw[m * Kg + 2u] = 0.15f;
+                }
+                auto ci = *cpu->allocate(tids.size() * 4), cw = *cpu->allocate(tw.size() * 4);
+                auto vi = *vk->allocate(tids.size() * 4),  vw = *vk->allocate(tw.size() * 4);
+                SI_CHECK(cpu->copy_to_device(*ci, 0, tids.data(), tids.size() * 4).is_ok());
+                SI_CHECK(cpu->copy_to_device(*cw, 0, tw.data(), tw.size() * 4).is_ok());
+                SI_CHECK(vk->copy_to_device(*vi, 0, tids.data(), tids.size() * 4).is_ok());
+                SI_CHECK(vk->copy_to_device(*vw, 0, tw.data(), tw.size() * 4).is_ok());
+                SI_CHECK(cpu->op_moe_fused_ffn(cs, *cx, *ci, *cg, *cu, *cd, *co, mp, nullptr, nullptr, nullptr, nullptr, cw.get()).is_ok());
+                SI_CHECK(vk->op_moe_fused_ffn(vs, *vx, *vi, *vg, *vu, *vd, *vo, mp, nullptr, nullptr, nullptr, nullptr, vw.get()).is_ok());
+            } else {
+                // Skewed router logits so expert 0/1 exceed 4 tokens (multiple tasks) while others hit 1..3 tokens.
+                auto hr = make_random(Mg * Eg, 1103u + static_cast<uint32_t>(tc));
+                for (uint32_t m = 0u; m < Mg; ++m) {
+                    hr[m * Eg + 0u] += 3.0f;
+                    if (m < 9u) hr[m * Eg + 1u] += 2.2f;
+                }
+                auto cr = *cpu->allocate(hr.size() * 4), vr = *vk->allocate(hr.size() * 4);
+                SI_CHECK(cpu->copy_to_device(*cr, 0, hr.data(), hr.size() * 4).is_ok());
+                SI_CHECK(vk->copy_to_device(*vr, 0, hr.data(), hr.size() * 4).is_ok());
+                SI_CHECK(cpu->op_moe_fused_ffn(cs, *cx, *cr, *cg, *cu, *cd, *co, mp).is_ok());
+                SI_CHECK(vk->op_moe_fused_ffn(vs, *vx, *vr, *vg, *vu, *vd, *vo, mp).is_ok());
+            }
+            std::vector<float> oc(Mg * Hg), ov(Mg * Hg);
+            SI_CHECK(cpu->copy_from_device(oc.data(), *co, 0, oc.size() * 4).is_ok());
+            SI_CHECK(vk->copy_from_device(ov.data(), *vo, 0, ov.size() * 4).is_ok());
+            double d2 = 0.0, r2 = 0.0;
+            for (std::size_t i = 0; i < oc.size(); ++i) {
+                const double df = static_cast<double>(ov[i]) - static_cast<double>(oc[i]);
+                d2 += df * df; r2 += static_cast<double>(oc[i]) * static_cast<double>(oc[i]);
+            }
+            const double rel = std::sqrt(d2) / std::max(1e-6, std::sqrt(r2));
+            std::cout << "  [parity OK] op_moe_fused_ffn(grouped_dp4a,tc=" << tc << ",M=" << Mg
+                      << ",dt=" << si::dtype_name(gdt) << ",masked=" << (is_masked ? 1 : 0) << ") rel_l2=" << rel << "\n";
+            SI_CHECK(rel < 2.0e-2);
+        }
+
     std::cout << "PASS test_vulkan_parity\n";
     return 0;
 }

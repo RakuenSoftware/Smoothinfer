@@ -72,7 +72,9 @@ __global__ void k_add_col_slice(const float* a, const float* b, float* y,
 }
 
 __global__ void k_silu_mul(const float* gate, const float* up, float* y, uint32_t count, uint32_t use_gelu) {
+    si_pdl_launch_dependents();
     const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    si_pdl_wait();
     if (i < count) {
         const float g = gate[i];
         float act;
@@ -101,8 +103,10 @@ __global__ void k_rmsnorm(const float* __restrict__ x, const float* __restrict__
                           uint32_t slice_off = 0u, uint32_t slice_cols = 0u,
                           uint2* __restrict__ y_f16 = nullptr,
                           RadGgmlQ8_1* __restrict__ y_q8 = nullptr) {
+    si_pdl_launch_dependents();
     const uint32_t row = blockIdx.x;
     if (row >= rows) return;
+    si_pdl_wait();
     __shared__ float s_warp[16];
     const uint32_t tid = threadIdx.x;
     const std::size_t base = static_cast<std::size_t>(row) * cols;
@@ -189,8 +193,10 @@ __global__ void k_add_rmsnorm(const float* __restrict__ a, const float* __restri
                               float* __restrict__ y_norm, uint32_t rows, uint32_t cols,
                               float eps, uint32_t add_one, uint2* __restrict__ y_f16 = nullptr,
                               RadGgmlQ8_1* __restrict__ y_q8 = nullptr) {
+    si_pdl_launch_dependents();
     const uint32_t row = blockIdx.x;
     if (row >= rows) return;
+    si_pdl_wait();
     __shared__ float s_warp[16];
     const uint32_t tid = threadIdx.x;
     const std::size_t off = static_cast<std::size_t>(row) * cols;
@@ -260,8 +266,10 @@ __global__ void k_postnorm_add_rmsnorm(const float* __restrict__ a, const float*
                                        float next_eps, uint32_t next_add_one,
                                        uint2* __restrict__ y_f16 = nullptr,
                                        RadGgmlQ8_1* __restrict__ y_q8 = nullptr) {
+    si_pdl_launch_dependents();
     const uint32_t row = blockIdx.x;
     if (row >= rows) return;
+    si_pdl_wait();
     __shared__ float s_warp[16];
     const uint32_t tid = threadIdx.x;
     const std::size_t base = static_cast<std::size_t>(row) * cols;
@@ -1088,8 +1096,10 @@ __global__ void __launch_bounds__(256)
 k_silu_mul_q8(const float* __restrict__ gate, const float* __restrict__ up,
               float* __restrict__ y, RadGgmlQ8_1* __restrict__ q8_out,
               uint32_t count4, uint32_t use_gelu) {
+    si_pdl_launch_dependents();
     const uint32_t idx = blockIdx.x * 256u + threadIdx.x;
     if (idx >= count4) return;
+    si_pdl_wait();
     const float4 g = reinterpret_cast<const float4*>(gate)[idx];
     const float4 u = reinterpret_cast<const float4*>(up)[idx];
     auto act_fn = [&](float v) -> float {

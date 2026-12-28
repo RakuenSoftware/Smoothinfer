@@ -1,0 +1,115 @@
+#version 450
+#extension GL_GOOGLE_include_directive : enable
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_integer_dot_product : require
+
+// Grouped-by-Expert Hardware DP4A Down-Proj (IQ3_XXS / IQ4_XS / Q8_0):
+// - Unpacks each Down weight row unit ONCE and reuses it across up to 4 slots sharing the same expert!
+// - 2 output rows per subgroup (8 float accumulators -> 0 spills on Gen12), writes weighted TmpOut[slot * H + n].
+layout(local_size_x = 32, local_size_x_id = 1, local_size_y = 4, local_size_y_id = 4, local_size_z = 1) in;
+layout(constant_id = 2) const uint SPEC_DOWN_DT = 0u;
+
+layout(set = 0, binding = 0) readonly buffer BufActQ  { uvec4 ActQ4[]; };
+layout(set = 0, binding = 1) readonly buffer BufActD  { float ActD[]; };
+layout(set = 0, binding = 2) readonly buffer BufTasks { uint  TaskBuf[]; };
+layout(set = 0, binding = 3) readonly buffer BufTopW  { float TopW[]; };
+layout(set = 0, binding = 4) readonly buffer BufDown  { uint  Down[]; };
+layout(set = 0, binding = 5) writeonly buffer BufTmp  { float TmpOut[]; };
+layout(set = 0, binding = 6) readonly buffer BufLut   { uint  LUT[]; };
+
+layout(push_constant) uniform Push {
+    uint H;
+    uint FF;
+    uint down_dt;
+} pc;
+
+shared uint sGrid[256];
+shared uint sKsign[32];
+shared uint sIq4Pair[256];
+
+#define SI_VK_MOE_QUANT_UNIT
+#define SI_VK_MOE_DP4A_UNIT
+#include "quant_common.glsl"
+
+SI_DEFINE_DP4A_MOE_UNIT_UNPACK(unpack_down_dp4a, Down)
+
+void main() {
+    const uint down_dt = (SPEC_DOWN_DT != 0u) ? SPEC_DOWN_DT : pc.down_dt;
+    uint lane = gl_LocalInvocationID.x;
+    uint ly   = gl_LocalInvocationID.y;
+    const bool need_iq3 = (down_dt == 22u);
+    const bool need_iq4 = (down_dt == 16u);
+    SI_LOAD_DP4A_MOE_LUTS(need_iq3, need_iq4, lane, ly);
+
+    uint n0 = (gl_WorkGroupID.x * gl_WorkGroupSize.y + ly) * 2u;
+    if (n0 >= pc.H) return;
+    bool has1 = (n0 + 1u < pc.H);
+
+    uint tb  = gl_WorkGroupID.y * 6u;
+    uint eid = TaskBuf[tb + 0u];
+    uint cnt = TaskBuf[tb + 1u];
+    uint s0  = TaskBuf[tb + 2u];
+    uint s1  = TaskBuf[tb + 3u];
+    uint s2  = TaskBuf[tb + 4u];
+    uint s3  = TaskBuf[tb + 5u];
+
+    uint n_units = pc.FF >> 5u;
+    uint ad0 = s0 * n_units;
+    uint ad1 = s1 * n_units;
+    uint ad2 = s2 * n_units;
+    uint ad3 = s3 * n_units;
+
+    uint d_rb  = quant_row_bytes(down_dt, pc.FF);
+    uint base0 = (eid * pc.H + n0) * d_rb;
+    uint base1 = has1 ? (base0 + d_rb) : base0;
+
+    float a0_0 = 0.0, a0_1 = 0.0, a0_2 = 0.0, a0_3 = 0.0;
+    float a1_0 = 0.0, a1_1 = 0.0, a1_2 = 0.0, a1_3 = 0.0;
+
+    for (uint unit = lane; unit < n_units; unit += gl_WorkGroupSize.x) {
+        uvec4 wa0, wa1, wb0, wb1;
+        float dwa, dwb;
+
+        unpack_down_dp4a(down_dt, base0, unit, wa0, wa1, dwa);
+        unpack_down_dp4a(down_dt, base1, unit, wb0, wb1, dwb);
+        SI_VK_DP4A_ACCUM4_PAIR(ActQ4, ActD, wa0, wa1, dwa, wb0, wb1, dwb, unit, cnt,
+                               ad0, ad1, ad2, ad3, a0_0, a0_1, a0_2, a0_3, a1_0, a1_1, a1_2, a1_3);
+    }
+
+    {
+        float r0 = subgroupAdd(a0_0) * TopW[s0];
+        float r1 = subgroupAdd(a1_0) * TopW[s0];
+        if (lane == 0u) {
+            uint o = s0 * pc.H + n0;
+            TmpOut[o] = r0;
+            if (has1) TmpOut[o + 1u] = r1;
+        }
+    }
+    if (cnt > 1u) {
+        float r0 = subgroupAdd(a0_1) * TopW[s1];
+        float r1 = subgroupAdd(a1_1) * TopW[s1];
+        if (lane == 0u) {
+            uint o = s1 * pc.H + n0;
+            TmpOut[o] = r0;
+            if (has1) TmpOut[o + 1u] = r1;
+        }
+    }
+    if (cnt > 2u) {
+        float r0 = subgroupAdd(a0_2) * TopW[s2];
+        float r1 = subgroupAdd(a1_2) * TopW[s2];
+        if (lane == 0u) {
+            uint o = s2 * pc.H + n0;
+            TmpOut[o] = r0;
+            if (has1) TmpOut[o + 1u] = r1;
+        }
+    }
+    if (cnt > 3u) {
+        float r0 = subgroupAdd(a0_3) * TopW[s3];
+        float r1 = subgroupAdd(a1_3) * TopW[s3];
+        if (lane == 0u) {
+            uint o = s3 * pc.H + n0;
+            TmpOut[o] = r0;
+            if (has1) TmpOut[o + 1u] = r1;
+        }
+    }
+}
