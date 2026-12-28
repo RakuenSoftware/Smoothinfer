@@ -3049,6 +3049,379 @@ int main() {
                 check(max_gd < 1e-5f, "cuda q8_preq CUDA Graph capture+replay parity");
             }
         }
+
+        // 4) High-occupancy 1-row/warp M==1 fused MoE (IQ3_XXS gate + IQ4_XS up/down, w/ & w/o Q8_0 shared expert, SiLU/GeLU, acc)
+        {
+            const uint32_t H = 512u, FF = 256u, E = 16u, TK = 4u;
+            std::vector<float> h_x(H), h_rlogits(E), h_sh_ginp(H), h_init_out(H);
+            for (uint32_t i = 0; i < H; ++i) {
+                h_x[i]        = 0.35f * std::sin(static_cast<float>(i) * 0.13f + 0.2f);
+                h_sh_ginp[i]  = 0.20f * std::cos(static_cast<float>(i) * 0.09f - 0.1f);
+                h_init_out[i] = 0.25f * std::sin(static_cast<float>(i) * 0.05f + 0.7f);
+            }
+            for (uint32_t e = 0; e < E; ++e) {
+                h_rlogits[e] = 0.8f * std::sin(static_cast<float>(e) * 1.17f + 0.3f);
+            }
+            auto q_g   = make_valid_ggml_matrix(si::DType::IQ3_XXS, E * FF, H);
+            auto q_u   = make_valid_ggml_matrix(si::DType::IQ4_XS,  E * FF, H);
+            auto q_dn  = make_valid_ggml_matrix(si::DType::IQ4_XS,  E * H,  FF);
+            auto q_shg = make_valid_ggml_matrix(si::DType::Q8_0,    FF,     H);
+            auto q_shu = make_valid_ggml_matrix(si::DType::Q8_0,    FF,     H);
+            auto q_shd = make_valid_ggml_matrix(si::DType::Q8_0,    H,      FF);
+
+            // Exact FP32 CPU reference
+            float lmax = h_rlogits[0];
+            for (uint32_t e = 1; e < E; ++e) lmax = std::max(lmax, h_rlogits[e]);
+            std::vector<float> probs(E);
+            double lsum = 0.0;
+            for (uint32_t e = 0; e < E; ++e) { probs[e] = std::exp(h_rlogits[e] - lmax); lsum += probs[e]; }
+            for (uint32_t e = 0; e < E; ++e) probs[e] = static_cast<float>(probs[e] / lsum);
+            std::vector<uint32_t> order(E);
+            for (uint32_t e = 0; e < E; ++e) order[e] = e;
+            std::partial_sort(order.begin(), order.begin() + TK, order.end(),
+                              [&](uint32_t a, uint32_t b) { return probs[a] > probs[b]; });
+            double wsum = 0.0;
+            for (uint32_t k = 0; k < TK; ++k) wsum += probs[order[k]];
+
+            std::vector<double> ref(H, 0.0);
+            std::vector<float> row_h(H), row_ff(FF), act_ff(FF);
+            const std::size_t g_rb = si::dtype_nbytes(si::DType::IQ3_XXS, H);
+            const std::size_t u_rb = si::dtype_nbytes(si::DType::IQ4_XS,  H);
+            const std::size_t d_rb = si::dtype_nbytes(si::DType::IQ4_XS,  FF);
+            const std::size_t sh_grb = si::dtype_nbytes(si::DType::Q8_0, H);
+            const std::size_t sh_drb = si::dtype_nbytes(si::DType::Q8_0, FF);
+            for (uint32_t k = 0; k < TK; ++k) {
+                const uint32_t eid = order[k];
+                const double ew = static_cast<double>(probs[eid]) / wsum;
+                for (uint32_t f = 0; f < FF; ++f) {
+                    si::dequantize_row(si::DType::IQ3_XXS, q_g.data() + static_cast<std::size_t>(eid * FF + f) * g_rb, row_h.data(), H);
+                    double gacc = 0.0;
+                    for (uint32_t j = 0; j < H; ++j) gacc += static_cast<double>(h_x[j]) * row_h[j];
+                    si::dequantize_row(si::DType::IQ4_XS,  q_u.data() + static_cast<std::size_t>(eid * FF + f) * u_rb, row_h.data(), H);
+                    double uacc = 0.0;
+                    for (uint32_t j = 0; j < H; ++j) uacc += static_cast<double>(h_x[j]) * row_h[j];
+                    act_ff[f] = static_cast<float>((gacc / (1.0 + std::exp(-gacc))) * uacc);
+                }
+                for (uint32_t o = 0; o < H; ++o) {
+                    si::dequantize_row(si::DType::IQ4_XS, q_dn.data() + static_cast<std::size_t>(eid * H + o) * d_rb, row_ff.data(), FF);
+                    double dacc = 0.0;
+                    for (uint32_t f = 0; f < FF; ++f) dacc += static_cast<double>(act_ff[f]) * row_ff[f];
+                    ref[o] += ew * dacc;
+                }
+            }
+            double sh_gate_dot = 0.0;
+            for (uint32_t j = 0; j < H; ++j) sh_gate_dot += static_cast<double>(h_x[j]) * h_sh_ginp[j];
+            const double sh_scale = 1.0 / (1.0 + std::exp(-sh_gate_dot));
+            for (uint32_t f = 0; f < FF; ++f) {
+                si::dequantize_row(si::DType::Q8_0, q_shg.data() + static_cast<std::size_t>(f) * sh_grb, row_h.data(), H);
+                double gacc = 0.0;
+                for (uint32_t j = 0; j < H; ++j) gacc += static_cast<double>(h_x[j]) * row_h[j];
+                si::dequantize_row(si::DType::Q8_0, q_shu.data() + static_cast<std::size_t>(f) * sh_grb, row_h.data(), H);
+                double uacc = 0.0;
+                for (uint32_t j = 0; j < H; ++j) uacc += static_cast<double>(h_x[j]) * row_h[j];
+                act_ff[f] = static_cast<float>((gacc / (1.0 + std::exp(-gacc))) * uacc);
+            }
+            for (uint32_t o = 0; o < H; ++o) {
+                si::dequantize_row(si::DType::Q8_0, q_shd.data() + static_cast<std::size_t>(o) * sh_drb, row_ff.data(), FF);
+                double dacc = 0.0;
+                for (uint32_t f = 0; f < FF; ++f) dacc += static_cast<double>(act_ff[f]) * row_ff[f];
+                ref[o] += sh_scale * dacc;
+            }
+
+            auto dx   = *cuda->allocate(H * sizeof(float));
+            auto drl  = *cuda->allocate(E * sizeof(float));
+            auto dg   = *cuda->allocate(q_g.size());
+            auto du   = *cuda->allocate(q_u.size());
+            auto ddn  = *cuda->allocate(q_dn.size());
+            auto dshg = *cuda->allocate(q_shg.size());
+            auto dshu = *cuda->allocate(q_shu.size());
+            auto dshd = *cuda->allocate(q_shd.size());
+            auto dshi = *cuda->allocate(H * sizeof(float));
+            auto dout = *cuda->allocate(H * sizeof(float));
+            check(cuda->copy_to_device(*dx, 0, h_x.data(), H * sizeof(float)).is_ok(), "moe2l dx");
+            check(cuda->copy_to_device(*drl, 0, h_rlogits.data(), E * sizeof(float)).is_ok(), "moe2l drl");
+            check(cuda->copy_to_device(*dg, 0, q_g.data(), q_g.size()).is_ok(), "moe2l dg");
+            check(cuda->copy_to_device(*du, 0, q_u.data(), q_u.size()).is_ok(), "moe2l du");
+            check(cuda->copy_to_device(*ddn, 0, q_dn.data(), q_dn.size()).is_ok(), "moe2l ddn");
+            check(cuda->copy_to_device(*dshg, 0, q_shg.data(), q_shg.size()).is_ok(), "moe2l dshg");
+            check(cuda->copy_to_device(*dshu, 0, q_shu.data(), q_shu.size()).is_ok(), "moe2l dshu");
+            check(cuda->copy_to_device(*dshd, 0, q_shd.data(), q_shd.size()).is_ok(), "moe2l dshd");
+            check(cuda->copy_to_device(*dshi, 0, h_sh_ginp.data(), H * sizeof(float)).is_ok(), "moe2l dshi");
+
+            auto& cs = cuda->default_stream();
+            for (bool acc_out : {false, true}) {
+                check(cuda->copy_to_device(*dout, 0, h_init_out.data(), H * sizeof(float)).is_ok(), "moe2l init out");
+                si::MoeFusedParams mp{};
+                mp.M = 1u; mp.H = H; mp.FF = FF; mp.num_experts = E; mp.top_k = TK;
+                mp.norm_topk_prob = true; mp.gelu = false;
+                mp.gate_dtype = si::DType::IQ3_XXS; mp.up_dtype = si::DType::IQ4_XS; mp.down_dtype = si::DType::IQ4_XS;
+                mp.shexp_ff = FF; mp.shexp_dtype = si::DType::Q8_0;
+                mp.accumulate_out = acc_out;
+                check(cuda->op_moe_fused_ffn(cs, *dx, *drl, *dg, *du, *ddn, *dout, mp,
+                                             dshg.get(), dshu.get(), dshd.get(), dshi.get()).is_ok(),
+                      "cuda 2-launch MoE+ShExp");
+                std::vector<float> got(H);
+                check(cuda->copy_from_device(got.data(), *dout, 0, H * sizeof(float)).is_ok(), "moe2l read");
+                double d2 = 0.0, r2 = 0.0;
+                for (uint32_t o = 0; o < H; ++o) {
+                    const double expect = ref[o] + (acc_out ? static_cast<double>(h_init_out[o]) : 0.0);
+                    const double e = static_cast<double>(got[o]) - expect;
+                    d2 += e * e;
+                    r2 += expect * expect;
+                }
+                const double rel = std::sqrt(d2) / std::max(1e-6, std::sqrt(r2));
+                std::printf("  [cuda:0 1r-MoE+ShExp IQ3_XXS/IQ4_XS acc=%d] rel_l2=%.6f\n", acc_out ? 1 : 0, rel);
+                check(rel < 2e-2, "cuda 1r-MoE+ShExp parity");
+            }
+            // Also verify routed-only (ShGate=nullptr) with GeLU activation
+            {
+                std::vector<double> ref_g(H, 0.0);
+                for (uint32_t k = 0; k < TK; ++k) {
+                    const uint32_t eid = order[k];
+                    const double ew = static_cast<double>(probs[eid]) / wsum;
+                    for (uint32_t f = 0; f < FF; ++f) {
+                        si::dequantize_row(si::DType::IQ3_XXS, q_g.data() + static_cast<std::size_t>(eid * FF + f) * g_rb, row_h.data(), H);
+                        double gacc = 0.0;
+                        for (uint32_t j = 0; j < H; ++j) gacc += static_cast<double>(h_x[j]) * row_h[j];
+                        si::dequantize_row(si::DType::IQ4_XS, q_u.data() + static_cast<std::size_t>(eid * FF + f) * u_rb, row_h.data(), H);
+                        double uacc = 0.0;
+                        for (uint32_t j = 0; j < H; ++j) uacc += static_cast<double>(h_x[j]) * row_h[j];
+                        const double g_act = 0.5 * gacc * (1.0 + std::tanh(0.7978845608028654 * (gacc + 0.044715 * gacc * gacc * gacc)));
+                        act_ff[f] = static_cast<float>(g_act * uacc);
+                    }
+                    for (uint32_t o = 0; o < H; ++o) {
+                        si::dequantize_row(si::DType::IQ4_XS, q_dn.data() + static_cast<std::size_t>(eid * H + o) * d_rb, row_ff.data(), FF);
+                        double dacc = 0.0;
+                        for (uint32_t f = 0; f < FF; ++f) dacc += static_cast<double>(act_ff[f]) * row_ff[f];
+                        ref_g[o] += ew * dacc;
+                    }
+                }
+                si::MoeFusedParams mp{};
+                mp.M = 1u; mp.H = H; mp.FF = FF; mp.num_experts = E; mp.top_k = TK;
+                mp.norm_topk_prob = true; mp.gelu = true;
+                mp.gate_dtype = si::DType::IQ3_XXS; mp.up_dtype = si::DType::IQ4_XS; mp.down_dtype = si::DType::IQ4_XS;
+                check(cuda->op_moe_fused_ffn(cs, *dx, *drl, *dg, *du, *ddn, *dout, mp).is_ok(),
+                      "cuda 1r-MoE routed-only GeLU");
+                std::vector<float> got_g(H);
+                check(cuda->copy_from_device(got_g.data(), *dout, 0, H * sizeof(float)).is_ok(), "moe1r gelu read");
+                double d2 = 0.0, r2 = 0.0;
+                for (uint32_t o = 0; o < H; ++o) {
+                    const double e = static_cast<double>(got_g[o]) - ref_g[o];
+                    d2 += e * e; r2 += ref_g[o] * ref_g[o];
+                }
+                const double rel_g = std::sqrt(d2) / std::max(1e-6, std::sqrt(r2));
+                std::printf("  [cuda:0 1r-MoE routed-only GeLU] rel_l2=%.6f\n", rel_g);
+                check(rel_g < 2e-2, "cuda 1r-MoE routed-only GeLU parity");
+            }
+        }
+
+        // 5) Fused op_hc_read_fused (M=1, hc4, lr256) -> Q5_K GEMM (verifies fused q8out emission)
+        {
+            const uint32_t H = 512u, HC = 4u, LR = 256u, N_OUT = 256u;
+            const uint32_t HN = H * HC;
+            std::vector<float> h_streams(HN), h_wn(HN);
+            for (uint32_t i = 0; i < HN; ++i) {
+                h_streams[i] = 0.4f * std::sin(static_cast<float>(i) * 0.07f + 0.1f);
+                h_wn[i]      = 0.8f + 0.2f * std::cos(static_cast<float>(i) * 0.05f);
+            }
+            auto q_down = make_valid_ggml_matrix(si::DType::Q8_0, LR + HC, HN);
+            auto q_up   = make_valid_ggml_matrix(si::DType::Q8_0, HN, LR);
+            auto q_q5k  = make_valid_ggml_matrix(si::DType::Q5_K, N_OUT, H);
+
+            auto dh    = *cuda->allocate(HN * sizeof(float));
+            auto dwn   = *cuda->allocate(HN * sizeof(float));
+            auto dwd   = *cuda->allocate(q_down.size());
+            auto dwu   = *cuda->allocate(q_up.size());
+            auto dwq5  = *cuda->allocate(q_q5k.size());
+            auto dxout = *cuda->allocate(H * sizeof(float));
+            auto dinj  = *cuda->allocate(HC * sizeof(float));
+            auto dout  = *cuda->allocate(N_OUT * sizeof(float));
+            check(cuda->copy_to_device(*dh,   0, h_streams.data(), HN * sizeof(float)).is_ok(), "hcq8 dh");
+            check(cuda->copy_to_device(*dwn,  0, h_wn.data(),      HN * sizeof(float)).is_ok(), "hcq8 dwn");
+            check(cuda->copy_to_device(*dwd,  0, q_down.data(),    q_down.size()).is_ok(), "hcq8 dwd");
+            check(cuda->copy_to_device(*dwu,  0, q_up.data(),      q_up.size()).is_ok(), "hcq8 dwu");
+            check(cuda->copy_to_device(*dwq5, 0, q_q5k.data(),     q_q5k.size()).is_ok(), "hcq8 dwq5");
+
+            auto& cs = cuda->default_stream();
+            si::HcParams hp{};
+            hp.tokens = 1u; hp.hidden_dim = H; hp.hc_count = HC; hp.low_rank = LR;
+            hp.eps = 1e-6f; hp.add_one = false;
+            hp.down_inj_dtype = si::DType::Q8_0; hp.up_dtype = si::DType::Q8_0;
+            check(cuda->op_hc_read_fused(cs, *dh, nullptr, nullptr, *dwn, *dwd, *dwu, *dxout, *dinj, hp).is_ok(),
+                  "cuda op_hc_read_fused M=1");
+            check(cuda->op_gemm(cs, *dxout, *dwq5, *dout,
+                                {.M = 1u, .N = N_OUT, .K = H, .trans_b = true, .b_dtype = si::DType::Q5_K}).is_ok(),
+                  "cuda hc q8out -> Q5_K gemm");
+            std::vector<float> got_fused(N_OUT), x_host(H);
+            check(cuda->copy_from_device(got_fused.data(), *dout, 0, N_OUT * sizeof(float)).is_ok(), "hcq8 read fused");
+            check(cuda->copy_from_device(x_host.data(), *dxout, 0, H * sizeof(float)).is_ok(), "hcq8 read x");
+            // Invalidate q8_preq_ via copy_to_device of identical x_host and re-run Q5_K GEMM via fresh k_quantize_q8_1
+            check(cuda->copy_to_device(*dxout, 0, x_host.data(), H * sizeof(float)).is_ok(), "hcq8 fresh x");
+            check(cuda->op_gemm(cs, *dxout, *dwq5, *dout,
+                                {.M = 1u, .N = N_OUT, .K = H, .trans_b = true, .b_dtype = si::DType::Q5_K}).is_ok(),
+                  "cuda hc fresh -> Q5_K gemm");
+            std::vector<float> got_fresh(N_OUT);
+            check(cuda->copy_from_device(got_fresh.data(), *dout, 0, N_OUT * sizeof(float)).is_ok(), "hcq8 read fresh");
+            double fd2 = 0.0, fr2 = 0.0;
+            for (uint32_t i = 0; i < N_OUT; ++i) {
+                const double e = static_cast<double>(got_fused[i]) - static_cast<double>(got_fresh[i]);
+                fd2 += e * e;
+                fr2 += static_cast<double>(got_fresh[i]) * static_cast<double>(got_fresh[i]);
+            }
+            const double hc_rel = std::sqrt(fd2) / std::max(1e-6, std::sqrt(fr2));
+            std::printf("  [cuda:0 hc_read_fused q8out->Q5_K] fused_vs_fresh_rel=%.6f\n", hc_rel);
+            check(hc_rel < 1e-4, "cuda hc_read_fused q8out -> Q5_K parity");
+        }
+
+        // 6) Fused k_gdn_m1_coop OutQ8 -> Q8_0 GEMM parity
+        {
+            const uint32_t NKH = 4u, NVH = 8u, HKD = 128u, HVD = 128u, CK = 4u;
+            const uint32_t CDIM = NKH * HKD * 2u + NVH * HVD;
+            const uint32_t QKVZ = CDIM + NVH * HVD;
+            const uint32_t OUT_D = NVH * HVD, N_OUT = 256u;
+            std::vector<float> h_qkvz(QKVZ), h_ba(NVH * 2u), h_cw(CDIM * CK), h_alog(NVH), h_dt(NVH), h_nw(HVD);
+            std::vector<float> h_cstate(CDIM * (CK - 1u), 0.0f), h_sstate(NVH * HKD * HVD, 0.0f);
+            for (uint32_t i = 0; i < QKVZ; ++i) h_qkvz[i] = 0.25f * std::sin(static_cast<float>(i) * 0.11f);
+            for (uint32_t i = 0; i < NVH * 2u; ++i) h_ba[i] = 0.1f * std::cos(static_cast<float>(i) * 0.3f);
+            for (uint32_t i = 0; i < CDIM * CK; ++i) h_cw[i] = 0.2f * std::sin(static_cast<float>(i) * 0.07f);
+            for (uint32_t i = 0; i < NVH; ++i) { h_alog[i] = -0.5f; h_dt[i] = 0.1f; }
+            for (uint32_t i = 0; i < HVD; ++i) h_nw[i] = 1.0f;
+            auto q_o = make_valid_ggml_matrix(si::DType::Q8_0, N_OUT, OUT_D);
+
+            auto dqkvz = *cuda->allocate(QKVZ * sizeof(float));
+            auto dba   = *cuda->allocate(NVH * 2u * sizeof(float));
+            auto dcw   = *cuda->allocate(CDIM * CK * sizeof(float));
+            auto dalog = *cuda->allocate(NVH * sizeof(float));
+            auto ddt   = *cuda->allocate(NVH * sizeof(float));
+            auto dnw   = *cuda->allocate(HVD * sizeof(float));
+            auto dcs   = *cuda->allocate(h_cstate.size() * sizeof(float));
+            auto dss   = *cuda->allocate(h_sstate.size() * sizeof(float));
+            auto dgout = *cuda->allocate(OUT_D * sizeof(float));
+            auto dwo   = *cuda->allocate(q_o.size());
+            auto dpout = *cuda->allocate(N_OUT * sizeof(float));
+            check(cuda->copy_to_device(*dqkvz, 0, h_qkvz.data(), h_qkvz.size() * sizeof(float)).is_ok(), "gdnq8 qkvz");
+            check(cuda->copy_to_device(*dba,   0, h_ba.data(),   h_ba.size() * sizeof(float)).is_ok(), "gdnq8 ba");
+            check(cuda->copy_to_device(*dcw,   0, h_cw.data(),   h_cw.size() * sizeof(float)).is_ok(), "gdnq8 cw");
+            check(cuda->copy_to_device(*dalog, 0, h_alog.data(), h_alog.size() * sizeof(float)).is_ok(), "gdnq8 alog");
+            check(cuda->copy_to_device(*ddt,   0, h_dt.data(),   h_dt.size() * sizeof(float)).is_ok(), "gdnq8 dt");
+            check(cuda->copy_to_device(*dnw,   0, h_nw.data(),   h_nw.size() * sizeof(float)).is_ok(), "gdnq8 nw");
+            check(cuda->copy_to_device(*dcs,   0, h_cstate.data(), h_cstate.size() * sizeof(float)).is_ok(), "gdnq8 cs");
+            check(cuda->copy_to_device(*dss,   0, h_sstate.data(), h_sstate.size() * sizeof(float)).is_ok(), "gdnq8 ss");
+            check(cuda->copy_to_device(*dwo,   0, q_o.data(),    q_o.size()).is_ok(), "gdnq8 wo");
+
+            auto& cs = cuda->default_stream();
+            si::GdnGpuParams gp{};
+            gp.seq_len = 1u; gp.conv_dim = CDIM; gp.conv_kernel = CK;
+            gp.n_k_heads = NKH; gp.n_v_heads = NVH; gp.head_k_dim = HKD; gp.head_v_dim = HVD;
+            gp.qkvz_stride = QKVZ; gp.ba_stride = NVH * 2u; gp.norm_eps = 1e-6f;
+            gp.a_is_neg_exp = true; gp.sigmoid_gate = false;
+            check(cuda->op_gdn_step(cs, *dqkvz, nullptr, *dba, nullptr, *dcw, dalog.get(), ddt.get(), dnw.get(),
+                                    *dcs, *dss, *dgout, gp).is_ok(), "cuda op_gdn_step M=1");
+            check(cuda->op_gemm(cs, *dgout, *dwo, *dpout,
+                                {.M = 1u, .N = N_OUT, .K = OUT_D, .trans_b = true, .b_dtype = si::DType::Q8_0}).is_ok(),
+                  "cuda gdn OutQ8 -> Q8_0 gemm");
+            std::vector<float> got_fused(N_OUT), g_host(OUT_D);
+            check(cuda->copy_from_device(got_fused.data(), *dpout, 0, N_OUT * sizeof(float)).is_ok(), "gdnq8 read fused");
+            check(cuda->copy_from_device(g_host.data(), *dgout, 0, OUT_D * sizeof(float)).is_ok(), "gdnq8 read out");
+            check(cuda->copy_to_device(*dgout, 0, g_host.data(), OUT_D * sizeof(float)).is_ok(), "gdnq8 fresh out");
+            check(cuda->op_gemm(cs, *dgout, *dwo, *dpout,
+                                {.M = 1u, .N = N_OUT, .K = OUT_D, .trans_b = true, .b_dtype = si::DType::Q8_0}).is_ok(),
+                  "cuda gdn fresh -> Q8_0 gemm");
+            std::vector<float> got_fresh(N_OUT);
+            check(cuda->copy_from_device(got_fresh.data(), *dpout, 0, N_OUT * sizeof(float)).is_ok(), "gdnq8 read fresh");
+            double fd2 = 0.0, fr2 = 0.0;
+            for (uint32_t i = 0; i < N_OUT; ++i) {
+                const double e = static_cast<double>(got_fused[i]) - static_cast<double>(got_fresh[i]);
+                fd2 += e * e;
+                fr2 += static_cast<double>(got_fresh[i]) * static_cast<double>(got_fresh[i]);
+            }
+            const double gdn_rel = std::sqrt(fd2) / std::max(1e-6, std::sqrt(fr2));
+            std::printf("  [cuda:0 gdn_m1_coop OutQ8->Q8_0] fused_vs_fresh_rel=%.6f\n", gdn_rel);
+            check(gdn_rel < 1e-4, "cuda gdn_m1_coop OutQ8 -> Q8_0 parity");
+        }
+
+        // 7) 8-warp/expert op_moe_router_topk (BLOCK_EXPS=1) parity for E=128 & E=256 (F32 + Q8_0)
+        {
+            const uint32_t H = 512u, TK = 8u;
+            std::vector<float> h_x(H), h_wn(H, 1.0f);
+            for (uint32_t i = 0; i < H; ++i) h_x[i] = 0.3f * std::sin(static_cast<float>(i) * 0.19f + 0.4f);
+            auto dx = *cuda->allocate(H * sizeof(float));
+            auto dwn = *cuda->allocate(H * sizeof(float));
+            auto dy = *cuda->allocate(H * sizeof(float));
+            auto dids = *cuda->allocate(TK * sizeof(int32_t));
+            auto dtw  = *cuda->allocate(TK * sizeof(float));
+            check(cuda->copy_to_device(*dx, 0, h_x.data(), H * sizeof(float)).is_ok(), "rtr dx");
+            check(cuda->copy_to_device(*dwn, 0, h_wn.data(), H * sizeof(float)).is_ok(), "rtr dwn");
+            auto& cs = cuda->default_stream();
+            for (uint32_t E : {128u, 256u}) {
+                // F32 router
+                std::vector<float> h_rw(E * H);
+                for (uint32_t e = 0; e < E; ++e) {
+                    for (uint32_t j = 0; j < H; ++j) {
+                        h_rw[e * H + j] = 0.15f * std::cos(static_cast<float>(e * 37u + j) * 0.03f);
+                    }
+                }
+                auto drw = *cuda->allocate(h_rw.size() * sizeof(float));
+                check(cuda->copy_to_device(*drw, 0, h_rw.data(), h_rw.size() * sizeof(float)).is_ok(), "rtr drw");
+                check(cuda->op_moe_router_topk(cs, *dx, *drw, *dids, *dtw, 1u, H, E, TK,
+                                               si::DType::F32, 1.0f, true).is_ok(), "cuda router F32");
+                std::vector<int32_t> got_ids(TK);
+                std::vector<float> got_w(TK);
+                check(cuda->copy_from_device(got_ids.data(), *dids, 0, TK * sizeof(int32_t)).is_ok(), "rtr ids");
+                check(cuda->copy_from_device(got_w.data(),   *dtw,  0, TK * sizeof(float)).is_ok(), "rtr w");
+
+                std::vector<float> ref_lg(E, 0.0f);
+                float lmax = -1e30f;
+                for (uint32_t e = 0; e < E; ++e) {
+                    double s = 0.0;
+                    for (uint32_t j = 0; j < H; ++j) s += static_cast<double>(h_x[j]) * h_rw[e * H + j];
+                    ref_lg[e] = static_cast<float>(s);
+                    lmax = std::max(lmax, ref_lg[e]);
+                }
+                std::vector<float> ref_p(E);
+                double ps = 0.0;
+                for (uint32_t e = 0; e < E; ++e) { ref_p[e] = std::exp(ref_lg[e] - lmax); ps += ref_p[e]; }
+                for (uint32_t e = 0; e < E; ++e) ref_p[e] = static_cast<float>(ref_p[e] / ps);
+                std::vector<uint32_t> ord(E);
+                for (uint32_t e = 0; e < E; ++e) ord[e] = e;
+                std::partial_sort(ord.begin(), ord.begin() + TK, ord.end(),
+                                  [&](uint32_t a, uint32_t b) { return ref_p[a] > ref_p[b]; });
+                double ws = 0.0;
+                for (uint32_t k = 0; k < TK; ++k) ws += ref_p[ord[k]];
+                float max_wd = 0.0f;
+                for (uint32_t k = 0; k < TK; ++k) {
+                    check(got_ids[k] == static_cast<int32_t>(ord[k]), "cuda router F32 topk id match");
+                    max_wd = std::max(max_wd, std::fabs(got_w[k] - static_cast<float>(ref_p[ord[k]] / ws)));
+                }
+                std::printf("  [cuda:0 router F32 E=%u BLOCK_EXPS=1] max_w_diff=%.6f\n", E, max_wd);
+                check(max_wd < 1e-4f, "cuda router F32 topk weight parity");
+            }
+            // Q8_0 router with q8_preq_ hit from op_rmsnorm
+            const uint32_t E = 256u;
+            auto q_rw = make_valid_ggml_matrix(si::DType::Q8_0, E, H);
+            auto dqrw = *cuda->allocate(q_rw.size());
+            check(cuda->copy_to_device(*dqrw, 0, q_rw.data(), q_rw.size()).is_ok(), "rtr dqrw");
+            check(cuda->op_rmsnorm(cs, *dx, *dwn, *dy, {.rows = 1u, .cols = H, .eps = 1e-5f}).is_ok(), "rtr rmsnorm");
+            check(cuda->op_moe_router_topk(cs, *dy, *dqrw, *dids, *dtw, 1u, H, E, TK,
+                                           si::DType::Q8_0, 1.0f, true).is_ok(), "cuda router Q8_0 preq");
+            std::vector<int32_t> ids_preq(TK), ids_fresh(TK);
+            std::vector<float> w_preq(TK), w_fresh(TK), y_host(H);
+            check(cuda->copy_from_device(ids_preq.data(), *dids, 0, TK * sizeof(int32_t)).is_ok(), "rtr q8 ids1");
+            check(cuda->copy_from_device(w_preq.data(),   *dtw,  0, TK * sizeof(float)).is_ok(), "rtr q8 w1");
+            check(cuda->copy_from_device(y_host.data(),   *dy,   0, H * sizeof(float)).is_ok(), "rtr q8 y");
+            check(cuda->copy_to_device(*dy, 0, y_host.data(), H * sizeof(float)).is_ok(), "rtr q8 inv");
+            check(cuda->op_moe_router_topk(cs, *dy, *dqrw, *dids, *dtw, 1u, H, E, TK,
+                                           si::DType::Q8_0, 1.0f, true).is_ok(), "cuda router Q8_0 fresh");
+            check(cuda->copy_from_device(ids_fresh.data(), *dids, 0, TK * sizeof(int32_t)).is_ok(), "rtr q8 ids2");
+            check(cuda->copy_from_device(w_fresh.data(),   *dtw,  0, TK * sizeof(float)).is_ok(), "rtr q8 w2");
+            float max_qw = 0.0f;
+            for (uint32_t k = 0; k < TK; ++k) {
+                check(ids_preq[k] == ids_fresh[k], "cuda router Q8_0 preq vs fresh id");
+                max_qw = std::max(max_qw, std::fabs(w_preq[k] - w_fresh[k]));
+            }
+            std::printf("  [cuda:0 router Q8_0 E=256 preq] max_w_diff=%.6f\n", max_qw);
+            check(max_qw < 1e-5f, "cuda router Q8_0 preq vs fresh parity");
+        }
     }
 
     if (g_fail == 0) {

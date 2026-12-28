@@ -570,6 +570,8 @@ __device__ __forceinline__ float si_act_gate_mul(float g, float u, uint32_t gelu
 }
 
 // Unified 32-lane warp -> 1 RadGgmlQ8_1 block quantizer (1 float per lane, 0 LDS!).
+// Set WithSums=false for Q8_0-only consumers (skips s0/s1 half-warp sum shuffles).
+template <bool WithSums = true>
 __device__ __forceinline__ void q8_1_emit_warp32(float v, RadGgmlQ8_1* dst, uint32_t lane) {
     float amax = fabsf(v);
     #pragma unroll
@@ -582,17 +584,25 @@ __device__ __forceinline__ void q8_1_emit_warp32(float v, RadGgmlQ8_1* dst, uint
     const uint32_t q1 = subwarp32_xor(qb, 1);
     const uint32_t q2 = subwarp32_xor(qb, 2);
     const uint32_t q3 = subwarp32_xor(q1, 2);
-    int32_t s_half = qi;
-    #pragma unroll
-    for (int sh = 8; sh > 0; sh >>= 1) s_half += subwarp32_xor(s_half, sh);
-    const int32_t sum1 = subwarp32_xor(s_half, 16);
     if ((lane & 3u) == 0u) {
         dst->q[lane >> 2u] = static_cast<int32_t>(qb | (q1 << 8u) | (q2 << 16u) | (q3 << 24u));
     }
-    if (lane == 0u) {
-        dst->d  = d;
-        dst->s0 = d * static_cast<float>(s_half);
-        dst->s1 = d * static_cast<float>(sum1);
+    if constexpr (WithSums) {
+        int32_t s_half = qi;
+        #pragma unroll
+        for (int sh = 8; sh > 0; sh >>= 1) s_half += subwarp32_xor(s_half, sh);
+        const int32_t sum1 = subwarp32_xor(s_half, 16);
+        if (lane == 0u) {
+            dst->d  = d;
+            dst->s0 = d * static_cast<float>(s_half);
+            dst->s1 = d * static_cast<float>(sum1);
+        }
+    } else {
+        if (lane == 0u) {
+            dst->d  = d;
+            dst->s0 = 0.0f;
+            dst->s1 = 0.0f;
+        }
     }
 }
 
@@ -2895,22 +2905,7 @@ k_gemv_q8_0_m1_2r_f32in(const float* __restrict__ A, const uint8_t* __restrict__
 
     __shared__ RadGgmlQ8_1 s_q8[36];
     for (uint32_t u = warp; u < n_u; u += 4u) {
-        const float v = A[(u << 5u) + lane];
-        float amax = fabsf(v);
-        #pragma unroll
-        for (int sh = 16; sh > 0; sh >>= 1) amax = fmaxf(amax, subwarp32_xor(amax, sh));
-        const float d  = amax * (1.0f / 127.0f);
-        const float id = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
-        int qi = __float2int_rn(v * id);
-        qi = (qi < -127) ? -127 : ((qi > 127) ? 127 : qi);
-        const uint32_t qb = static_cast<uint32_t>(static_cast<int8_t>(qi)) & 0xFFu;
-        const uint32_t q1 = subwarp32_xor(qb, 1);
-        const uint32_t q2 = subwarp32_xor(qb, 2);
-        const uint32_t q3 = subwarp32_xor(q1, 2);
-        if ((lane & 3u) == 0u) {
-            s_q8[u].q[lane >> 2u] = static_cast<int32_t>(qb | (q1 << 8u) | (q2 << 16u) | (q3 << 24u));
-        }
-        if (lane == 0u) s_q8[u].d = d;
+        q8_1_emit_warp32<false>(A[(u << 5u) + lane], &s_q8[u], lane);
     }
     __syncthreads();
 
