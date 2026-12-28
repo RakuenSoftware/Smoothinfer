@@ -51,6 +51,7 @@
 #include "gemm_quant_q5_k_mrow_spv.hpp"
 #include "gemm_quant_q8_0_mrow_spv.hpp"
 #include "gemm_quant_q8_0_dp4a_spv.hpp"
+#include "gemm_quant_k_dp4a_spv.hpp"
 #include "gemm_quant_q8_0_dp4a_spv.hpp"
 #include "gemm_quant_q8_0_spv.hpp"
 #include "gemm_quant_qkv_q4_k_spv.hpp"
@@ -272,6 +273,8 @@ public:
             destroy_pipeline(pipe_gemm_quant_iq4_xs_);
             for (auto& mp : pipe_gemm_quant_q8_0_mrow_) destroy_pipeline(mp);
             for (auto& dp : pipe_gemm_quant_q8_0_dp4a_) destroy_pipeline(dp);
+            for (auto& dp : pipe_gemm_quant_q4_k_dp4a_) destroy_pipeline(dp);
+            for (auto& dp : pipe_gemm_quant_q5_k_dp4a_) destroy_pipeline(dp);
             for (auto& mp : pipe_gemm_quant_q4_k_mrow_) destroy_pipeline(mp);
             for (auto& mp : pipe_gemm_quant_q5_k_mrow_) destroy_pipeline(mp);
             for (auto& mp : pipe_gemm_quant_q6_k_mrow_) destroy_pipeline(mp);
@@ -647,14 +650,27 @@ public:
                     has_dp4a_q8_ = false;
                 } else {
                     static constexpr uint32_t kDp4aM[6] = {4u, 5u, 6u, 7u, 8u, 12u};
+                    static constexpr uint32_t kDp4aKM[7] = {1u, 4u, 5u, 6u, 7u, 8u, 12u};
                     const uint32_t wg_y = moe_quant_wg_y();
-                    for (uint32_t di = 0u; di < 6u; ++di) {
-                        const auto sc = std::initializer_list<std::pair<uint32_t, uint32_t>>{
-                            {0u, kDp4aM[di]}, {1u, mrow_sg_}, {4u, wg_y}};
+                    for (uint32_t di = 0u; di < 6u && has_dp4a_q8_; ++di) {
                         if (!create_pipeline(spirv::gemm_quant_q8_0_dp4a_spv, spirv::gemm_quant_q8_0_dp4a_spv_words,
-                                             4, 24, pipe_gemm_quant_q8_0_dp4a_[di], mrow_sg_, sc)) {
+                                             4, 24, pipe_gemm_quant_q8_0_dp4a_[di], mrow_sg_,
+                                             {{0u, kDp4aM[di]}, {1u, mrow_sg_}, {4u, wg_y}})) {
                             has_dp4a_q8_ = false;
-                            break;
+                        }
+                    }
+                    for (uint32_t di = 0u; di < 6u && has_dp4a_q8_; ++di) {
+                        if (!create_pipeline(spirv::gemm_quant_k_dp4a_spv, spirv::gemm_quant_k_dp4a_spv_words,
+                                             4, 24, pipe_gemm_quant_q4_k_dp4a_[di], mrow_sg_,
+                                             {{0u, kDp4aM[di]}, {1u, mrow_sg_}, {2u, 5u}, {4u, wg_y}})) {
+                            has_dp4a_q8_ = false;
+                        }
+                    }
+                    for (uint32_t di = 0u; di < 7u && has_dp4a_q8_; ++di) {
+                        if (!create_pipeline(spirv::gemm_quant_k_dp4a_spv, spirv::gemm_quant_k_dp4a_spv_words,
+                                             4, 24, pipe_gemm_quant_q5_k_dp4a_[di], mrow_sg_,
+                                             {{0u, kDp4aKM[di]}, {1u, mrow_sg_}, {2u, 9u}, {4u, wg_y}})) {
+                            has_dp4a_q8_ = false;
                         }
                     }
                 }
@@ -1403,7 +1419,12 @@ public:
                                 p.ldc == 0u && p.c_col_offset == 0u &&
                                 p.M >= 4u && (p.K & 63u) == 0u && p.K >= 256u &&
                                 (p.M <= 12u || !has_wmma_f16_);
-        if (dp4a_q8_ok) {
+        const bool dp4a_k_ok  = has_dp4a_q8_ && p.trans_b &&
+                                p.ldc == 0u && p.c_col_offset == 0u &&
+                                (p.K & 255u) == 0u && p.K >= 256u &&
+                                (p.M <= 12u || !has_wmma_f16_) &&
+                                (p.b_dtype == DType::Q5_K || (p.b_dtype == DType::Q4_K && p.M >= 4u));
+        if (dp4a_q8_ok || dp4a_k_ok) {
             if (Status qst = ensure_a_q8_1(a, static_cast<std::size_t>(p.M) * p.K); !qst) return qst;
             struct Push {
                 uint32_t M, N, K, b_dtype;
@@ -1411,10 +1432,18 @@ public:
             } pc{p.M, p.N, p.K, dt_code, p.alpha, p.beta};
             const uint32_t rows_wg = moe_quant_wg_y() * 2u;
             const uint32_t gx = (p.N + rows_wg - 1u) / rows_wg;
+            if (p.b_dtype == DType::Q5_K) {
+                const uint32_t ki = (p.M < 4u) ? 0u : ((p.M <= 8u) ? (p.M - 3u) : 6u);
+                const uint32_t gy = (p.M < 4u) ? p.M : ((p.M <= 12u) ? 1u : ((p.M + 11u) / 12u));
+                return dispatch_compute(pipe_gemm_quant_q5_k_dp4a_[ki],
+                                        {a_q8_buf_.get(), a_q8_d_buf_.get(), &b, &c},
+                                        &pc, sizeof(pc), gx, gy, 1, 1u << 3, work);
+            }
             const uint32_t di = (p.M <= 8u) ? (p.M - 4u) : 5u;
             const uint32_t gy = (p.M <= 12u) ? 1u : ((p.M + 11u) / 12u);
-            return dispatch_compute(pipe_gemm_quant_q8_0_dp4a_[di],
-                                    {a_q8_buf_.get(), a_q8_d_buf_.get(), &b, &c},
+            const PipelineBundle& dpipe = (p.b_dtype == DType::Q8_0)
+                ? pipe_gemm_quant_q8_0_dp4a_[di] : pipe_gemm_quant_q4_k_dp4a_[di];
+            return dispatch_compute(dpipe, {a_q8_buf_.get(), a_q8_d_buf_.get(), &b, &c},
                                     &pc, sizeof(pc), gx, gy, 1, 1u << 3, work);
         }
 
@@ -2589,6 +2618,8 @@ private:
     PipelineBundle pipe_gemm_quant_iq4_xs_{};
     PipelineBundle pipe_gemm_quant_q8_0_mrow_[5]{};
     PipelineBundle pipe_gemm_quant_q8_0_dp4a_[6]{};
+    PipelineBundle pipe_gemm_quant_q4_k_dp4a_[6]{};
+    PipelineBundle pipe_gemm_quant_q5_k_dp4a_[7]{};
     PipelineBundle pipe_gemm_quant_q4_k_mrow_[5]{};
     PipelineBundle pipe_gemm_quant_q5_k_mrow_[5]{};
     PipelineBundle pipe_gemm_quant_q6_k_mrow_[5]{};
@@ -2665,7 +2696,7 @@ private:
     Status quantize_buf_q8_1(const Buffer& src, std::size_t elems, BufferPtr& q8_buf, BufferPtr& d_buf) {
         const std::size_t slabs = elems >> 5u;
         if (Status st = ensure_buf(q8_buf, elems); !st) return st;
-        if (Status st = ensure_buf(d_buf, slabs * sizeof(float)); !st) return st;
+        if (Status st = ensure_buf(d_buf, slabs * 2u * sizeof(float)); !st) return st;
         struct QPush { uint32_t num_slabs; } qpc{static_cast<uint32_t>(slabs)};
         const uint32_t qgx = (qpc.num_slabs + 63u) / 64u;
         return dispatch_compute(pipe_f32_to_q8_1_, {&src, q8_buf.get(), d_buf.get()},
@@ -2674,7 +2705,7 @@ private:
 
     Status ensure_a_q8_1(const Buffer& a, std::size_t elems) {
         const std::size_t slabs = elems >> 5u;
-        const std::size_t d_bytes = slabs * sizeof(float);
+        const std::size_t d_bytes = slabs * 2u * sizeof(float);
         if (!a_q8_buf_ || a_q8_buf_->size_bytes() < elems ||
             !a_q8_d_buf_ || a_q8_d_buf_->size_bytes() < d_bytes) {
             if (Status st = ensure_buf(a_q8_buf_, elems); !st) return st;

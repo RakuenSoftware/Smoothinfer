@@ -1,0 +1,122 @@
+#version 450
+#extension GL_GOOGLE_include_directive : enable
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_integer_dot_product : require
+
+// Hardware DP4A Q4_K / Q5_K GEMV & Multi-Row Prefill GEMM (VK_KHR_shader_integer_dot_product):
+// - SPEC_DT == 5u (Q4_K, 144B/256) or 9u (Q5_K, 176B/256), SPEC_M in {1, 4, 5, 6, 7, 8, 12}.
+// - 2 output columns per subgroup (2 * local_size_y cols/WG), SIMD8/16/32/64 via local_size_x_id=1.
+// - Reads planar int8x4 Q8_1 activations + vec2(d, sum) scales, zero FP16 weight unpack!
+layout(local_size_x = 32, local_size_x_id = 1, local_size_y = 4, local_size_y_id = 4, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint SPEC_M  = 8u;
+layout(constant_id = 2) const uint SPEC_DT = 9u;
+
+layout(set = 0, binding = 0) readonly buffer BufAq { uvec4 Aq4[]; };
+layout(set = 0, binding = 1) readonly buffer BufAd { float Ad[]; };
+layout(set = 0, binding = 2) readonly buffer BufB  { uint  B[]; };
+layout(set = 0, binding = 3) buffer BufC           { float C[]; };
+
+layout(push_constant) uniform Push {
+    uint M;
+    uint N;
+    uint K;
+    uint b_dtype;
+    float alpha;
+    float beta;
+} pc;
+
+#define SI_VK_DP4A_BLK
+#include "quant_common.glsl"
+
+void unpack_k_unit(uint w0, uint u, uint sh, out uvec4 b0, out uvec4 b1, out float ds, out float dm) {
+    vec2 dd = unpackHalf2x16(B[w0]);
+    uint sc, mn;
+    get_scale_min_k4_words(u, B[w0 + 1u], B[w0 + 2u], B[w0 + 3u], sc, mn);
+    ds = dd.x * float(sc);
+    dm = -dd.y * float(mn);
+    if (SPEC_DT == 9u) {
+        uint qhb = w0 + 4u;
+        uint qb  = w0 + 12u + (u >> 1u) * 8u;
+        b0 = uvec4(
+            ((B[qb + 0u] >> sh) & 0x0F0F0F0Fu) | (((B[qhb + 0u] >> u) & 0x01010101u) << 4u),
+            ((B[qb + 1u] >> sh) & 0x0F0F0F0Fu) | (((B[qhb + 1u] >> u) & 0x01010101u) << 4u),
+            ((B[qb + 2u] >> sh) & 0x0F0F0F0Fu) | (((B[qhb + 2u] >> u) & 0x01010101u) << 4u),
+            ((B[qb + 3u] >> sh) & 0x0F0F0F0Fu) | (((B[qhb + 3u] >> u) & 0x01010101u) << 4u));
+        b1 = uvec4(
+            ((B[qb + 4u] >> sh) & 0x0F0F0F0Fu) | (((B[qhb + 4u] >> u) & 0x01010101u) << 4u),
+            ((B[qb + 5u] >> sh) & 0x0F0F0F0Fu) | (((B[qhb + 5u] >> u) & 0x01010101u) << 4u),
+            ((B[qb + 6u] >> sh) & 0x0F0F0F0Fu) | (((B[qhb + 6u] >> u) & 0x01010101u) << 4u),
+            ((B[qb + 7u] >> sh) & 0x0F0F0F0Fu) | (((B[qhb + 7u] >> u) & 0x01010101u) << 4u));
+    } else {
+        uint qb = w0 + 4u + (u >> 1u) * 8u;
+        b0 = uvec4(
+            (B[qb + 0u] >> sh) & 0x0F0F0F0Fu,
+            (B[qb + 1u] >> sh) & 0x0F0F0F0Fu,
+            (B[qb + 2u] >> sh) & 0x0F0F0F0Fu,
+            (B[qb + 3u] >> sh) & 0x0F0F0F0Fu);
+        b1 = uvec4(
+            (B[qb + 4u] >> sh) & 0x0F0F0F0Fu,
+            (B[qb + 5u] >> sh) & 0x0F0F0F0Fu,
+            (B[qb + 6u] >> sh) & 0x0F0F0F0Fu,
+            (B[qb + 7u] >> sh) & 0x0F0F0F0Fu);
+    }
+}
+
+void main() {
+    uint lane   = gl_LocalInvocationID.x;
+    uint ly     = gl_LocalInvocationID.y;
+    uint col0   = (gl_WorkGroupID.x * gl_WorkGroupSize.y + ly) * 2u;
+    uint m_base = gl_WorkGroupID.y * SPEC_M;
+    if (col0 >= pc.N || m_base >= pc.M) return;
+    bool has1 = (col0 + 1u < pc.N);
+
+    uint n_units   = pc.K >> 5u;
+    uint tot_slabs = pc.M * n_units;
+    uint k_q4      = pc.K >> 4u;
+    uint blk_words = (SPEC_DT == 9u) ? 44u : 36u;
+    uint row_words = (pc.K >> 8u) * blk_words;
+    uint base0     = col0 * row_words;
+    uint base1     = has1 ? (base0 + row_words) : base0;
+
+    float acc0[SPEC_M];
+    float acc1[SPEC_M];
+    for (uint m = 0u; m < SPEC_M; ++m) { acc0[m] = 0.0; acc1[m] = 0.0; }
+
+    for (uint unit = lane; unit < n_units; unit += gl_WorkGroupSize.x) {
+        uint blk = unit >> 3u;
+        uint u   = unit & 7u;
+        uint sh  = (u & 1u) * 4u;
+
+        uvec4 b0a, b0b, b1a, b1b;
+        float ds0, dm0, ds1, dm1;
+        unpack_k_unit(base0 + blk * blk_words, u, sh, b0a, b0b, ds0, dm0);
+        unpack_k_unit(base1 + blk * blk_words, u, sh, b1a, b1b, ds1, dm1);
+
+        for (uint m = 0u; m < SPEC_M; ++m) {
+            uint mr   = min(m_base + m, pc.M - 1u);
+            uint ab   = mr * k_q4 + (unit << 1u);
+            uint sidx = mr * n_units + unit;
+            float da  = Ad[sidx];
+            float sa  = Ad[tot_slabs + sidx];
+            uvec4 av0 = Aq4[ab + 0u];
+            uvec4 av1 = Aq4[ab + 1u];
+            acc0[m] = fma(float(dp4a_blk(b0a, b0b, av0, av1)), ds0 * da, fma(dm0, sa, acc0[m]));
+            acc1[m] = fma(float(dp4a_blk(b1a, b1b, av0, av1)), ds1 * da, fma(dm1, sa, acc1[m]));
+        }
+    }
+
+    for (uint m = 0u; m < SPEC_M; ++m) {
+        uint row_m = m_base + m;
+        float r0 = subgroupAdd(acc0[m]) * pc.alpha;
+        float r1 = subgroupAdd(acc1[m]) * pc.alpha;
+        if (lane == 0u && row_m < pc.M) {
+            uint idx0 = row_m * pc.N + col0;
+            C[idx0] = (pc.beta == 0.0) ? r0 : fma(pc.beta, C[idx0], r0);
+            if (has1) {
+                uint idx1 = idx0 + 1u;
+                C[idx1] = (pc.beta == 0.0) ? r1 : fma(pc.beta, C[idx1], r1);
+            }
+        }
+    }
+}
