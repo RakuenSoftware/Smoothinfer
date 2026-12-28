@@ -8,6 +8,8 @@
 // - Caches IQ3_XXS LUTs in shared memory only when gate_dt or up_dt is IQ3_XXS (uniform branch).
 // Grid = ((FF + 7) / 8, top_k, M).
 layout(local_size_x = 32, local_size_x_id = 1, local_size_y = 4, local_size_z = 1) in;
+layout(constant_id = 2) const uint SPEC_GATE_DT = 0u;
+layout(constant_id = 3) const uint SPEC_UP_DT   = 0u;
 
 layout(set = 0, binding = 0) readonly buffer BufX      { vec4  X4[]; };
 layout(set = 0, binding = 1) readonly buffer BufTopIds { int   TopIds[]; };
@@ -36,9 +38,11 @@ SI_DEFINE_QUANT_UNIT_DOT(dot_gate_unit, Gate)
 SI_DEFINE_QUANT_UNIT_DOT(dot_up_unit, Up)
 
 void main() {
+    const uint gate_dt = (SPEC_GATE_DT != 0u) ? SPEC_GATE_DT : pc.gate_dt;
+    const uint up_dt   = (SPEC_UP_DT   != 0u) ? SPEC_UP_DT   : pc.up_dt;
     uint lane = gl_LocalInvocationID.x;
     uint ly   = gl_LocalInvocationID.y;
-    if (pc.gate_dt == 22u || pc.up_dt == 22u) {
+    if (gate_dt == 22u || up_dt == 22u) {
         uint tid  = ly * gl_WorkGroupSize.x + lane;
         uint wg_n = gl_WorkGroupSize.x * 4u;
         for (uint i = tid; i < 256u; i += wg_n) sGrid[i] = LUT[3616u + i];
@@ -62,8 +66,8 @@ void main() {
         return;
     }
 
-    uint g_rb = quant_row_bytes(pc.gate_dt, pc.H);
-    uint u_rb = quant_row_bytes(pc.up_dt, pc.H);
+    uint g_rb = quant_row_bytes(gate_dt, pc.H);
+    uint u_rb = quant_row_bytes(up_dt, pc.H);
     uint g_base0 = (uint(eid) * pc.FF + n0) * g_rb;
     uint g_base1 = has1 ? (g_base0 + g_rb) : g_base0;
     uint u_base0 = (uint(eid) * pc.FF + n0) * u_rb;
@@ -71,7 +75,7 @@ void main() {
 
     uint n_units = pc.H >> 5u;
     uint x4_row  = (m * pc.H) >> 2u;
-    bool need_sa = (pc.gate_dt == 5u || pc.gate_dt == 9u || pc.up_dt == 5u || pc.up_dt == 9u);
+    bool need_sa = (gate_dt == 5u || gate_dt == 9u || up_dt == 5u || up_dt == 9u);
 
     float ag0 = 0.0, au0 = 0.0, ag1 = 0.0, au1 = 0.0;
     for (uint unit = lane; unit < n_units; unit += gl_WorkGroupSize.x) {
@@ -83,11 +87,11 @@ void main() {
             vec4 xs = (x0 + x1) + (x2 + x3) + (x4 + x5) + (x6 + x7);
             sa = (xs.x + xs.y) + (xs.z + xs.w);
         }
-        ag0 += dot_gate_unit(pc.gate_dt, g_base0, unit, x0, x1, x2, x3, x4, x5, x6, x7, sa);
-        au0 += dot_up_unit(pc.up_dt, u_base0, unit, x0, x1, x2, x3, x4, x5, x6, x7, sa);
+        ag0 += dot_gate_unit(gate_dt, g_base0, unit, x0, x1, x2, x3, x4, x5, x6, x7, sa);
+        au0 += dot_up_unit(up_dt, u_base0, unit, x0, x1, x2, x3, x4, x5, x6, x7, sa);
         if (has1) {
-            ag1 += dot_gate_unit(pc.gate_dt, g_base1, unit, x0, x1, x2, x3, x4, x5, x6, x7, sa);
-            au1 += dot_up_unit(pc.up_dt, u_base1, unit, x0, x1, x2, x3, x4, x5, x6, x7, sa);
+            ag1 += dot_gate_unit(gate_dt, g_base1, unit, x0, x1, x2, x3, x4, x5, x6, x7, sa);
+            au1 += dot_up_unit(up_dt, u_base1, unit, x0, x1, x2, x3, x4, x5, x6, x7, sa);
         }
     }
 

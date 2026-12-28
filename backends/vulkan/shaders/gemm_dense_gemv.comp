@@ -1,0 +1,92 @@
+#version 450
+#extension GL_GOOGLE_include_directive : enable
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Specialized zero-divergence subgroup GEMV for dense weights (F32, F16, BF16, FP8_E4M3) at M <= 8:
+// - constant_id=0 selects B dtype (0=F32, 1=F16, 2=BF16, 3=FP8_E4M3) -> zero runtime dtype branches.
+// - constant_id=1 selects subgroup width (SIMD8/16/32/64).
+// - 2 output rows per subgroup (8 rows/WG), 128-bit vec4 A4[] loads, hardware subgroupAdd.
+// Requires trans_b == true, K % 4 == 0, contiguous C (ldc == 0 || ldc == N).
+layout(local_size_x = 32, local_size_x_id = 1, local_size_y = 4, local_size_z = 1) in;
+layout(constant_id = 0) const uint SPEC_B_DTYPE = 0u;
+
+layout(set = 0, binding = 0) readonly buffer BufA { vec4 A4[]; };
+layout(set = 0, binding = 1) readonly buffer BufB { uint B[]; };
+layout(set = 0, binding = 2) buffer BufC { float C[]; };
+
+layout(push_constant) uniform Push {
+    uint M;
+    uint N;
+    uint K;
+    uint b_dtype;
+    float alpha;
+    float beta;
+} pc;
+
+#include "quant_common.glsl"
+
+vec4 load_b4(uint row_base_u32, uint k4) {
+    if (SPEC_B_DTYPE == 0u) {
+        uint p = row_base_u32 + (k4 << 2u);
+        return vec4(uintBitsToFloat(B[p + 0u]), uintBitsToFloat(B[p + 1u]),
+                    uintBitsToFloat(B[p + 2u]), uintBitsToFloat(B[p + 3u]));
+    } else if (SPEC_B_DTYPE == 1u) {
+        uint p = row_base_u32 + (k4 << 1u);
+        vec2 lo = unpackHalf2x16(B[p + 0u]);
+        vec2 hi = unpackHalf2x16(B[p + 1u]);
+        return vec4(lo.x, lo.y, hi.x, hi.y);
+    } else if (SPEC_B_DTYPE == 2u) {
+        uint p = row_base_u32 + (k4 << 1u);
+        uint w0 = B[p + 0u];
+        uint w1 = B[p + 1u];
+        return vec4(uintBitsToFloat((w0 & 0xFFFFu) << 16u), uintBitsToFloat(w0 & 0xFFFF0000u),
+                    uintBitsToFloat((w1 & 0xFFFFu) << 16u), uintBitsToFloat(w1 & 0xFFFF0000u));
+    } else {
+        uint w = B[row_base_u32 + k4];
+        return vec4(fp8_e4m3_to_f32(w & 0xFFu),
+                    fp8_e4m3_to_f32((w >> 8u) & 0xFFu),
+                    fp8_e4m3_to_f32((w >> 16u) & 0xFFu),
+                    fp8_e4m3_to_f32(w >> 24u));
+    }
+}
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint ly   = gl_LocalInvocationID.y;
+    uint row  = gl_WorkGroupID.y;
+    if (row >= pc.M) return;
+
+    uint col0 = (gl_WorkGroupID.x * 4u + ly) * 2u;
+    if (col0 >= pc.N) return;
+    bool has1 = (col0 + 1u < pc.N);
+
+    uint k4_cnt    = pc.K >> 2u;
+    uint row_words = (SPEC_B_DTYPE == 0u) ? pc.K
+                   : ((SPEC_B_DTYPE <= 2u) ? (pc.K >> 1u) : k4_cnt);
+    uint base0     = col0 * row_words;
+    uint base1     = has1 ? (base0 + row_words) : base0;
+    uint a4_row    = row * k4_cnt;
+
+    float acc0 = 0.0;
+    float acc1 = 0.0;
+
+    for (uint k4 = lane; k4 < k4_cnt; k4 += gl_WorkGroupSize.x) {
+        vec4 av = A4[a4_row + k4];
+        acc0 += dot(av, load_b4(base0, k4));
+        if (has1) acc1 += dot(av, load_b4(base1, k4));
+    }
+
+    float sum0 = subgroupAdd(acc0);
+    float sum1 = has1 ? subgroupAdd(acc1) : 0.0;
+
+    if (lane == 0u) {
+        uint idx0 = row * pc.N + col0;
+        float r0 = pc.alpha * sum0;
+        C[idx0] = (pc.beta == 0.0) ? r0 : fma(pc.beta, C[idx0], r0);
+        if (has1) {
+            uint idx1 = idx0 + 1u;
+            float r1 = pc.alpha * sum1;
+            C[idx1] = (pc.beta == 0.0) ? r1 : fma(pc.beta, C[idx1], r1);
+        }
+    }
+}

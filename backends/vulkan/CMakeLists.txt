@@ -9,6 +9,7 @@ set(SI_VK_SHADERS
   softmax
   rope
   gemm
+  gemm_dense_gemv
   gemm_quant
   gemm_quant_q8_0
   gemm_quant_q4_k

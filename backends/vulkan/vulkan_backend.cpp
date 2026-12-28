@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <initializer_list>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -52,6 +53,7 @@
 #include "gemm_quant_qkv_q8_0_spv.hpp"
 #include "gemm_quant_spv.hpp"
 #include "gemm_quant_wmma_spv.hpp"
+#include "gemm_dense_gemv_spv.hpp"
 #include "gemm_spv.hpp"
 #include "kv_store_spv.hpp"
 #include "qk_norm_rope_spv.hpp"
@@ -218,15 +220,18 @@ public:
     ~VulkanDevice() override {
         if (device_ != VK_NULL_HANDLE) {
             iq_lut_buf_.reset();
+            argmax_buf_.reset();
+            a_f16_buf_.reset();
+            attn_po_buf_.reset();
+            attn_ml_buf_.reset();
+            moe_top_ids_.reset();
+            moe_top_w_.reset();
+            moe_act_.reset();
             {
                 std::lock_guard<std::mutex> lock(queue_mutex_);
                 (void)flush_batch_locked();
                 destroy_pooled_buffers_locked();
             }
-            argmax_buf_.reset();
-            a_f16_buf_.reset();
-            attn_po_buf_.reset();
-            attn_ml_buf_.reset();
             vkDeviceWaitIdle(device_);
             destroy_pipeline(pipe_add_);
             destroy_pipeline(pipe_add_rmsnorm_);
@@ -238,6 +243,7 @@ public:
             destroy_pipeline(pipe_softmax_);
             destroy_pipeline(pipe_rope_);
             for (auto& gp : pipe_gemm_) destroy_pipeline(gp);
+            for (auto& gp : pipe_gemm_dense_gemv_) destroy_pipeline(gp);
             destroy_pipeline(pipe_gemm_quant_);
             destroy_pipeline(pipe_gemm_quant_q8_0_);
             destroy_pipeline(pipe_gemm_quant_q4_k_);
@@ -280,8 +286,10 @@ public:
             destroy_pipeline(pipe_moe_topk_softmax_);
             destroy_pipeline(pipe_moe_gate_up_act_nvfp4_);
             destroy_pipeline(pipe_moe_down_reduce_nvfp4_);
-            destroy_pipeline(pipe_moe_gate_up_act_quant_);
-            destroy_pipeline(pipe_moe_down_reduce_quant_);
+            for (auto& [_, p] : moe_gu_quant_pipes_) destroy_pipeline(p);
+            for (auto& [_, p] : moe_dn_quant_pipes_) destroy_pipeline(p);
+            moe_gu_quant_pipes_.clear();
+            moe_dn_quant_pipes_.clear();
             if (pipe_cache_ != VK_NULL_HANDLE) vkDestroyPipelineCache(device_, pipe_cache_, nullptr);
             if (fence_ != VK_NULL_HANDLE) vkDestroyFence(device_, fence_, nullptr);
             if (desc_pool_ != VK_NULL_HANDLE) vkDestroyDescriptorPool(device_, desc_pool_, nullptr);
@@ -582,43 +590,48 @@ public:
         if (!(st = create_pipeline(spirv::softmax_spv, spirv::softmax_spv_words, 2, 8, pipe_softmax_))) return st;
         if (!(st = create_pipeline(spirv::rope_spv, spirv::rope_spv_words, 2, 28, pipe_rope_))) return st;
         for (uint32_t gd = 0u; gd < 4u; ++gd) {
-            if (!(st = create_pipeline(spirv::gemm_spv, spirv::gemm_spv_words, 3, 24, pipe_gemm_[gd], 0u, true, gd))) return st;
+            if (!(st = create_pipeline(spirv::gemm_spv, spirv::gemm_spv_words, 3, 24, pipe_gemm_[gd], 0u, {{0u, gd}}))) return st;
         }
         if (!(st = create_pipeline(spirv::gemm_quant_spv, spirv::gemm_quant_spv_words, 4, 32, pipe_gemm_quant_, is_intel_gpu ? 0u : w32))) return st;
         if (has_fast_sg_gemv_) {
-            if (!(st = create_pipeline(spirv::gemm_quant_q8_0_spv, spirv::gemm_quant_q8_0_spv_words, 3, 24, pipe_gemm_quant_q8_0_, gemv_sg_, false, 0u, true, gemv_sg_))) return st;
-            if (!(st = create_pipeline(spirv::gemm_quant_q4_k_spv, spirv::gemm_quant_q4_k_spv_words, 3, 24, pipe_gemm_quant_q4_k_, gemv_sg_, false, 0u, true, gemv_sg_))) return st;
-            if (!(st = create_pipeline(spirv::gemm_quant_q5_k_spv, spirv::gemm_quant_q5_k_spv_words, 3, 24, pipe_gemm_quant_q5_k_, gemv_sg_, false, 0u, true, gemv_sg_))) return st;
-            if (!(st = create_pipeline(spirv::gemm_quant_q6_k_spv, spirv::gemm_quant_q6_k_spv_words, 3, 24, pipe_gemm_quant_q6_k_, mrow_sg_, false, 0u, true, mrow_sg_))) return st;
-            if (!(st = create_pipeline(spirv::gemm_quant_nvfp4_spv, spirv::gemm_quant_nvfp4_spv_words, 3, 24, pipe_gemm_quant_nvfp4_, gemv_sg_, false, 0u, true, gemv_sg_))) return st;
-            if (!(st = create_pipeline(spirv::gemm_quant_iq3_xxs_spv, spirv::gemm_quant_iq3_xxs_spv_words, 4, 24, pipe_gemm_quant_iq3_xxs_, gemv_sg_, false, 0u, true, gemv_sg_))) return st;
-            if (!(st = create_pipeline(spirv::gemm_quant_iq4_xs_spv, spirv::gemm_quant_iq4_xs_spv_words, 3, 24, pipe_gemm_quant_iq4_xs_, gemv_sg_, false, 0u, true, gemv_sg_))) return st;
+            for (uint32_t gd = 0u; gd < 4u; ++gd) {
+                if (!(st = create_pipeline(spirv::gemm_dense_gemv_spv, spirv::gemm_dense_gemv_spv_words,
+                                           3, 24, pipe_gemm_dense_gemv_[gd], gemv_sg_, {{0u, gd}, {1u, gemv_sg_}}))) return st;
+            }
+            if (!(st = create_pipeline(spirv::gemm_quant_q8_0_spv, spirv::gemm_quant_q8_0_spv_words, 3, 24, pipe_gemm_quant_q8_0_, gemv_sg_, {{1u, gemv_sg_}}))) return st;
+            if (!(st = create_pipeline(spirv::gemm_quant_q4_k_spv, spirv::gemm_quant_q4_k_spv_words, 3, 24, pipe_gemm_quant_q4_k_, gemv_sg_, {{1u, gemv_sg_}}))) return st;
+            if (!(st = create_pipeline(spirv::gemm_quant_q5_k_spv, spirv::gemm_quant_q5_k_spv_words, 3, 24, pipe_gemm_quant_q5_k_, gemv_sg_, {{1u, gemv_sg_}}))) return st;
+            if (!(st = create_pipeline(spirv::gemm_quant_q6_k_spv, spirv::gemm_quant_q6_k_spv_words, 3, 24, pipe_gemm_quant_q6_k_, mrow_sg_, {{1u, mrow_sg_}}))) return st;
+            if (!(st = create_pipeline(spirv::gemm_quant_nvfp4_spv, spirv::gemm_quant_nvfp4_spv_words, 3, 24, pipe_gemm_quant_nvfp4_, gemv_sg_, {{1u, gemv_sg_}}))) return st;
+            if (!(st = create_pipeline(spirv::gemm_quant_iq3_xxs_spv, spirv::gemm_quant_iq3_xxs_spv_words, 4, 24, pipe_gemm_quant_iq3_xxs_, gemv_sg_, {{1u, gemv_sg_}}))) return st;
+            if (!(st = create_pipeline(spirv::gemm_quant_iq4_xs_spv, spirv::gemm_quant_iq4_xs_spv_words, 3, 24, pipe_gemm_quant_iq4_xs_, gemv_sg_, {{1u, gemv_sg_}}))) return st;
             if (has_fp16_mrow_) {
                 for (uint32_t m_spec = 4u; m_spec <= 8u; ++m_spec) {
-                    if (!create_pipeline(spirv::gemm_quant_q8_0_mrow_spv, spirv::gemm_quant_q8_0_mrow_spv_words, 3, 24, pipe_gemm_quant_q8_0_mrow_[m_spec - 4u], mrow_sg_, true, m_spec, true, mrow_sg_) ||
-                        !create_pipeline(spirv::gemm_quant_q4_k_mrow_spv, spirv::gemm_quant_q4_k_mrow_spv_words, 3, 24, pipe_gemm_quant_q4_k_mrow_[m_spec - 4u], mrow_sg_, true, m_spec, true, mrow_sg_) ||
-                        !create_pipeline(spirv::gemm_quant_q5_k_mrow_spv, spirv::gemm_quant_q5_k_mrow_spv_words, 3, 24, pipe_gemm_quant_q5_k_mrow_[m_spec - 4u], mrow_sg_, true, m_spec, true, mrow_sg_) ||
-                        !create_pipeline(spirv::gemm_quant_q6_k_mrow_spv, spirv::gemm_quant_q6_k_mrow_spv_words, 3, 24, pipe_gemm_quant_q6_k_mrow_[m_spec - 4u], mrow_sg_, true, m_spec, true, mrow_sg_) ||
-                        !create_pipeline(spirv::gemm_quant_nvfp4_mrow_spv, spirv::gemm_quant_nvfp4_mrow_spv_words, 3, 24, pipe_gemm_quant_nvfp4_mrow_[m_spec - 4u], mrow_sg_, true, m_spec, true, mrow_sg_)) {
+                    const auto sc = std::initializer_list<std::pair<uint32_t, uint32_t>>{{0u, m_spec}, {1u, mrow_sg_}};
+                    if (!create_pipeline(spirv::gemm_quant_q8_0_mrow_spv, spirv::gemm_quant_q8_0_mrow_spv_words, 3, 24, pipe_gemm_quant_q8_0_mrow_[m_spec - 4u], mrow_sg_, sc) ||
+                        !create_pipeline(spirv::gemm_quant_q4_k_mrow_spv, spirv::gemm_quant_q4_k_mrow_spv_words, 3, 24, pipe_gemm_quant_q4_k_mrow_[m_spec - 4u], mrow_sg_, sc) ||
+                        !create_pipeline(spirv::gemm_quant_q5_k_mrow_spv, spirv::gemm_quant_q5_k_mrow_spv_words, 3, 24, pipe_gemm_quant_q5_k_mrow_[m_spec - 4u], mrow_sg_, sc) ||
+                        !create_pipeline(spirv::gemm_quant_q6_k_mrow_spv, spirv::gemm_quant_q6_k_mrow_spv_words, 3, 24, pipe_gemm_quant_q6_k_mrow_[m_spec - 4u], mrow_sg_, sc) ||
+                        !create_pipeline(spirv::gemm_quant_nvfp4_mrow_spv, spirv::gemm_quant_nvfp4_mrow_spv_words, 3, 24, pipe_gemm_quant_nvfp4_mrow_[m_spec - 4u], mrow_sg_, sc)) {
                         has_fp16_mrow_ = false;
                         break;
                     }
                 }
             }
-            if (!(st = create_pipeline(spirv::gemm_quant_qkv_q4_k_spv, spirv::gemm_quant_qkv_q4_k_spv_words, 7, 12, pipe_qkv_q4_k_[0], mrow_sg_, true, 0u, true, mrow_sg_))) return st;
-            if (!(st = create_pipeline(spirv::gemm_quant_qkv_q4_k_spv, spirv::gemm_quant_qkv_q4_k_spv_words, 7, 12, pipe_qkv_q4_k_[1], mrow_sg_, true, 1u, true, mrow_sg_))) return st;
-            if (!(st = create_pipeline(spirv::gemm_quant_qkv_q8_0_spv, spirv::gemm_quant_qkv_q8_0_spv_words, 7, 12, pipe_qkv_q8_0_, gemv_sg_, false, 0u, true, gemv_sg_))) return st;
-            if (!(st = create_pipeline(spirv::gemm_quant_gate_up_silu_q4_k_spv, spirv::gemm_quant_gate_up_silu_q4_k_spv_words, 4, 12, pipe_gate_up_silu_q4_k_, gemv_sg_, false, 0u, true, gemv_sg_))) return st;
-            if (!(st = create_pipeline(spirv::gemm_quant_gate_up_silu_q8_0_spv, spirv::gemm_quant_gate_up_silu_q8_0_spv_words, 4, 12, pipe_gate_up_silu_q8_0_, gemv_sg_, false, 0u, true, gemv_sg_))) return st;
-            if (!(st = create_pipeline(spirv::gemm_quant_gate_up_silu_nvfp4_spv, spirv::gemm_quant_gate_up_silu_nvfp4_spv_words, 4, 12, pipe_gate_up_silu_nvfp4_, gemv_sg_, false, 0u, true, gemv_sg_))) return st;
-            if (!(st = create_pipeline(spirv::gemm_quant_qkv_nvfp4_spv, spirv::gemm_quant_qkv_nvfp4_spv_words, 7, 12, pipe_qkv_nvfp4_, gemv_sg_, false, 0u, true, gemv_sg_))) return st;
+            if (!(st = create_pipeline(spirv::gemm_quant_qkv_q4_k_spv, spirv::gemm_quant_qkv_q4_k_spv_words, 7, 12, pipe_qkv_q4_k_[0], mrow_sg_, {{0u, 0u}, {1u, mrow_sg_}}))) return st;
+            if (!(st = create_pipeline(spirv::gemm_quant_qkv_q4_k_spv, spirv::gemm_quant_qkv_q4_k_spv_words, 7, 12, pipe_qkv_q4_k_[1], mrow_sg_, {{0u, 1u}, {1u, mrow_sg_}}))) return st;
+            if (!(st = create_pipeline(spirv::gemm_quant_qkv_q8_0_spv, spirv::gemm_quant_qkv_q8_0_spv_words, 7, 12, pipe_qkv_q8_0_, gemv_sg_, {{1u, gemv_sg_}}))) return st;
+            if (!(st = create_pipeline(spirv::gemm_quant_gate_up_silu_q4_k_spv, spirv::gemm_quant_gate_up_silu_q4_k_spv_words, 4, 12, pipe_gate_up_silu_q4_k_, gemv_sg_, {{1u, gemv_sg_}}))) return st;
+            if (!(st = create_pipeline(spirv::gemm_quant_gate_up_silu_q8_0_spv, spirv::gemm_quant_gate_up_silu_q8_0_spv_words, 4, 12, pipe_gate_up_silu_q8_0_, gemv_sg_, {{1u, gemv_sg_}}))) return st;
+            if (!(st = create_pipeline(spirv::gemm_quant_gate_up_silu_nvfp4_spv, spirv::gemm_quant_gate_up_silu_nvfp4_spv_words, 4, 12, pipe_gate_up_silu_nvfp4_, gemv_sg_, {{1u, gemv_sg_}}))) return st;
+            if (!(st = create_pipeline(spirv::gemm_quant_qkv_nvfp4_spv, spirv::gemm_quant_qkv_nvfp4_spv_words, 7, 12, pipe_qkv_nvfp4_, gemv_sg_, {{1u, gemv_sg_}}))) return st;
         }
         if (has_wmma_f16_) {
             for (uint32_t dt = 0u; dt < 12u; ++dt) {
                 if (!create_pipeline(spirv::gemm_quant_wmma_spv, spirv::gemm_quant_wmma_spv_words,
-                                     3, 28, pipe_gemm_quant_wmma_[dt], 32u, true, dt) ||
+                                     3, 28, pipe_gemm_quant_wmma_[dt], 32u, {{0u, dt}}) ||
                     !create_pipeline(spirv::gemm_quant_wmma_m16_spv, spirv::gemm_quant_wmma_m16_spv_words,
-                                     3, 28, pipe_gemm_quant_wmma_m16_[dt], 32u, true, dt)) {
+                                     3, 28, pipe_gemm_quant_wmma_m16_[dt], 32u, {{0u, dt}})) {
                     has_wmma_f16_ = false;
                     break;
                 }
@@ -626,12 +639,12 @@ public:
         }
         if (has_wmma_f16_) {
             has_attn_wmma_ = create_pipeline(spirv::attention_prefill_wmma_spv, spirv::attention_prefill_wmma_spv_words,
-                                             4, 44, pipe_attention_prefill_wmma_[0], 32u, true, 64u).is_ok() &&
+                                             4, 44, pipe_attention_prefill_wmma_[0], 32u, {{0u, 64u}}).is_ok() &&
                              create_pipeline(spirv::attention_prefill_wmma_spv, spirv::attention_prefill_wmma_spv_words,
-                                             4, 44, pipe_attention_prefill_wmma_[1], 32u, true, 128u).is_ok();
+                                             4, 44, pipe_attention_prefill_wmma_[1], 32u, {{0u, 128u}}).is_ok();
             has_attn_wmma_256_ = has_attn_wmma_ && max_smem_bytes >= 49152u &&
                              create_pipeline(spirv::attention_prefill_wmma_spv, spirv::attention_prefill_wmma_spv_words,
-                                             4, 44, pipe_attention_prefill_wmma_[2], 32u, true, 256u).is_ok();
+                                             4, 44, pipe_attention_prefill_wmma_[2], 32u, {{0u, 256u}}).is_ok();
             has_attn_wmma_512_ = has_attn_wmma_ && max_smem_bytes >= 65536u &&
                              create_pipeline(spirv::attention_prefill_wmma_hd512_spv, spirv::attention_prefill_wmma_hd512_spv_words,
                                              4, 44, pipe_attention_prefill_wmma_512_, 32u).is_ok();
@@ -639,34 +652,34 @@ public:
         const uint32_t attn_steps_256 = (attn_sg > 0u) ? (256u / attn_sg) : 8u;
         const uint32_t attn_steps_512 = (attn_sg > 0u) ? (512u / attn_sg) : 16u;
         const uint32_t attn_sg_val    = (attn_sg > 0u) ? attn_sg : 32u;
-        if (!(st = create_pipeline(spirv::attention_spv, spirv::attention_spv_words, 4, 44, pipe_attention_, attn_sg, true, attn_steps_256, true, attn_sg_val))) return st;
-        if (!(st = create_pipeline(spirv::attention_spv, spirv::attention_spv_words, 4, 44, pipe_attention_512_, attn_sg, true, attn_steps_512, true, attn_sg_val))) return st;
+        if (!(st = create_pipeline(spirv::attention_spv, spirv::attention_spv_words, 4, 44, pipe_attention_, attn_sg, {{0u, attn_steps_256}, {1u, attn_sg_val}}))) return st;
+        if (!(st = create_pipeline(spirv::attention_spv, spirv::attention_spv_words, 4, 44, pipe_attention_512_, attn_sg, {{0u, attn_steps_512}, {1u, attn_sg_val}}))) return st;
         if (has_attn_prefill_) {
-            if (!create_pipeline(spirv::attention_prefill_spv, spirv::attention_prefill_spv_words, 4, 44, pipe_attention_prefill_, attn_sg, true, attn_steps_256, true, attn_sg_val)) {
+            if (!create_pipeline(spirv::attention_prefill_spv, spirv::attention_prefill_spv_words, 4, 44, pipe_attention_prefill_, attn_sg, {{0u, attn_steps_256}, {1u, attn_sg_val}})) {
                 has_attn_prefill_ = false;
             }
         }
-        if (!(st = create_pipeline(spirv::attention_splitk_spv, spirv::attention_splitk_spv_words, 5, 36, pipe_attention_splitk_, attn_sg, true, attn_steps_256, true, attn_sg_val))) return st;
-        if (!(st = create_pipeline(spirv::attention_splitk_spv, spirv::attention_splitk_spv_words, 5, 36, pipe_attention_splitk_512_, attn_sg, true, attn_steps_512, true, attn_sg_val))) return st;
+        if (!(st = create_pipeline(spirv::attention_splitk_spv, spirv::attention_splitk_spv_words, 5, 36, pipe_attention_splitk_, attn_sg, {{0u, attn_steps_256}, {1u, attn_sg_val}}))) return st;
+        if (!(st = create_pipeline(spirv::attention_splitk_spv, spirv::attention_splitk_spv_words, 5, 36, pipe_attention_splitk_512_, attn_sg, {{0u, attn_steps_512}, {1u, attn_sg_val}}))) return st;
         // Skip GQA-unrolled SIMD32 splitk on 128-GRF Intel Xe-LP (spills 150-1700 regs vs 0 spills on SIMD16 splitk).
         if (has_subgroup_size_32_ && !is_intel_gpu) {
             static constexpr uint32_t kGqaVals[3] = {2u, 4u, 8u};
             has_splitk_gqa_ = true;
             for (uint32_t gi = 0u; gi < 3u; ++gi) {
                 if (!create_pipeline(spirv::attention_splitk_gqa_spv, spirv::attention_splitk_gqa_spv_words,
-                                     5, 36, pipe_attention_splitk_gqa_[gi], 32u, true, kGqaVals[gi], true, 4u)) {
+                                     5, 36, pipe_attention_splitk_gqa_[gi], 32u, {{0u, kGqaVals[gi]}, {1u, 4u}})) {
                     has_splitk_gqa_ = false;
                     break;
                 }
             }
             has_splitk_gqa_256_ = has_splitk_gqa_ &&
                 create_pipeline(spirv::attention_splitk_gqa_spv, spirv::attention_splitk_gqa_spv_words,
-                                5, 36, pipe_attention_splitk_gqa_256_g2_, 32u, true, 2u, true, 8u).is_ok();
+                                5, 36, pipe_attention_splitk_gqa_256_g2_, 32u, {{0u, 2u}, {1u, 8u}}).is_ok();
             has_splitk_gqa_512_ = has_splitk_gqa_ &&
                 create_pipeline(spirv::attention_splitk_gqa_spv, spirv::attention_splitk_gqa_spv_words,
-                                5, 36, pipe_attention_splitk_gqa_512_g2_, 32u, true, 2u, true, 16u).is_ok() &&
+                                5, 36, pipe_attention_splitk_gqa_512_g2_, 32u, {{0u, 2u}, {1u, 16u}}).is_ok() &&
                 create_pipeline(spirv::attention_splitk_gqa_spv, spirv::attention_splitk_gqa_spv_words,
-                                5, 36, pipe_attention_splitk_gqa_512_g4_, 32u, true, 4u, true, 16u).is_ok();
+                                5, 36, pipe_attention_splitk_gqa_512_g4_, 32u, {{0u, 4u}, {1u, 16u}}).is_ok();
         }
         if (!(st = create_pipeline(spirv::attention_reduce_spv, spirv::attention_reduce_spv_words, 3, 16, pipe_attention_reduce_))) return st;
         if (!(st = create_pipeline(spirv::kv_store_spv, spirv::kv_store_spv_words, 4, 20, pipe_kv_store_, w32))) return st;
@@ -683,17 +696,11 @@ public:
             const uint32_t moe_wg_x = gemv_sg_;
             has_moe_nvfp4_ =
                 create_pipeline(spirv::moe_gate_up_act_nvfp4_spv, spirv::moe_gate_up_act_nvfp4_spv_words,
-                                5, 20, pipe_moe_gate_up_act_nvfp4_, moe_req_sg, false, 0u, true, moe_wg_x).is_ok() &&
+                                5, 20, pipe_moe_gate_up_act_nvfp4_, moe_req_sg, {{1u, moe_wg_x}}).is_ok() &&
                 create_pipeline(spirv::moe_down_reduce_nvfp4_spv, spirv::moe_down_reduce_nvfp4_spv_words,
-                                5, 16, pipe_moe_down_reduce_nvfp4_, moe_req_sg, false, 0u, true, moe_wg_x).is_ok();
+                                5, 16, pipe_moe_down_reduce_nvfp4_, moe_req_sg, {{1u, moe_wg_x}}).is_ok();
         }
-        if (has_moe_topk && has_fast_sg_gemv_) {
-            has_moe_quant_ =
-                create_pipeline(spirv::moe_gate_up_act_quant_spv, spirv::moe_gate_up_act_quant_spv_words,
-                                6, 28, pipe_moe_gate_up_act_quant_, gemv_sg_, false, 0u, true, gemv_sg_).is_ok() &&
-                create_pipeline(spirv::moe_down_reduce_quant_spv, spirv::moe_down_reduce_quant_spv_words,
-                                6, 24, pipe_moe_down_reduce_quant_, gemv_sg_, false, 0u, true, gemv_sg_).is_ok();
-        }
+        has_moe_quant_ = has_moe_topk && has_fast_sg_gemv_;
 
         // Populate DeviceInfo.
         info_.id = "vulkan:" + std::to_string(index_);
@@ -1475,6 +1482,15 @@ public:
 
         // 2. Specialized zero-divergence subgroup decode GEMV kernels (SIMD8/16/32/64, 2 cols/subgroup, 8 cols/WG).
         if (has_fast_sg_gemv_ && p.M <= 8u && !has_strided_c) {
+            if ((p.b_dtype == DType::F32 || p.b_dtype == DType::F16 ||
+                 p.b_dtype == DType::BF16 || p.b_dtype == DType::FP8_E4M3) && (p.K & 3u) == 0u) {
+                const uint32_t gd = (p.b_dtype == DType::F32) ? 0u :
+                                    (p.b_dtype == DType::F16) ? 1u :
+                                    (p.b_dtype == DType::BF16) ? 2u : 3u;
+                const uint32_t gx = (p.N + 7u) / 8u;
+                return dispatch_compute(pipe_gemm_dense_gemv_[gd], {&a, &b, &c},
+                                        &pc, sizeof(pc), gx, p.M, 1, 1u << 2, work);
+            }
             if (p.b_dtype == DType::Q8_0 && (p.K & 63u) == 0u) {
                 const uint32_t gx = (p.N + 7u) / 8u;
                 return dispatch_compute(pipe_gemm_quant_q8_0_, {&a, &b, &c},
@@ -1884,21 +1900,26 @@ public:
                                     &dpc, sizeof(dpc), (p.H + 7u) / 8u, p.M, 1u, 1u << 4);
         }
 
+        const uint32_t g_dt = shader_dtype_code(p.gate_dtype);
+        const uint32_t u_dt = shader_dtype_code(p.up_dtype);
+        const uint32_t d_dt = shader_dtype_code(p.down_dtype);
+        auto gu_pipe_or = get_or_create_moe_gu_pipe(g_dt, u_dt);
+        if (!gu_pipe_or) return gu_pipe_or.status();
+        auto dn_pipe_or = get_or_create_moe_dn_pipe(d_dt);
+        if (!dn_pipe_or) return dn_pipe_or.status();
+
         struct QGuPush { uint32_t M, H, FF, top_k, gate_dt, up_dt, use_gelu; } qgpc{
-            p.M, p.H, p.FF, p.top_k,
-            shader_dtype_code(p.gate_dtype), shader_dtype_code(p.up_dtype),
-            p.gelu ? 1u : 0u
+            p.M, p.H, p.FF, p.top_k, g_dt, u_dt, p.gelu ? 1u : 0u
         };
-        Status st = dispatch_compute(pipe_moe_gate_up_act_quant_,
+        Status st = dispatch_compute(**gu_pipe_or,
                                      {&x, top_ids_buf, &gate_exps, &up_exps, moe_act_.get(), iq_lut_buf_.get()},
                                      &qgpc, sizeof(qgpc), (p.FF + 7u) / 8u, p.top_k, p.M, 1u << 4);
         if (!st) return st;
 
         struct QDnPush { uint32_t M, H, FF, top_k, down_dt, accumulate; } qdpc{
-            p.M, p.H, p.FF, p.top_k,
-            shader_dtype_code(p.down_dtype), p.accumulate_out ? 1u : 0u
+            p.M, p.H, p.FF, p.top_k, d_dt, p.accumulate_out ? 1u : 0u
         };
-        return dispatch_compute(pipe_moe_down_reduce_quant_,
+        return dispatch_compute(**dn_pipe_or,
                                 {moe_act_.get(), top_ids_buf, top_w_buf, &down_exps, &out, iq_lut_buf_.get()},
                                 &qdpc, sizeof(qdpc), (p.H + 7u) / 8u, p.M, 1u, 1u << 4);
     }
@@ -1917,8 +1938,7 @@ private:
     Status create_pipeline(const uint32_t* code, std::size_t words,
                            uint32_t num_bindings, uint32_t push_size,
                            PipelineBundle& out, uint32_t req_subgroup_size = 0,
-                           bool has_spec_const = false, uint32_t spec_val = 0,
-                           bool has_spec_const1 = false, uint32_t spec_val1 = 0) {
+                           std::initializer_list<std::pair<uint32_t, uint32_t>> spec_consts = {}) {
         out.num_bindings = num_bindings;
         out.push_size = push_size;
 
@@ -1970,15 +1990,19 @@ private:
         sg_info.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO;
         sg_info.requiredSubgroupSize = req_subgroup_size;
 
-        uint32_t spec_vals[2] = {spec_val, spec_val1};
-        VkSpecializationMapEntry spec_entries[2]{};
+        uint32_t spec_vals[4]{};
+        VkSpecializationMapEntry spec_entries[4]{};
         uint32_t spec_cnt = 0u;
-        if (has_spec_const)  spec_entries[spec_cnt++] = {0u, 0u, sizeof(uint32_t)};
-        if (has_spec_const1) spec_entries[spec_cnt++] = {1u, sizeof(uint32_t), sizeof(uint32_t)};
+        for (const auto& [cid, cval] : spec_consts) {
+            if (spec_cnt >= 4u) break;
+            spec_vals[spec_cnt] = cval;
+            spec_entries[spec_cnt] = {cid, spec_cnt * static_cast<uint32_t>(sizeof(uint32_t)), sizeof(uint32_t)};
+            ++spec_cnt;
+        }
         VkSpecializationInfo spec_info{};
         spec_info.mapEntryCount = spec_cnt;
         spec_info.pMapEntries = spec_entries;
-        spec_info.dataSize = sizeof(spec_vals);
+        spec_info.dataSize = spec_cnt * sizeof(uint32_t);
         spec_info.pData = spec_vals;
 
         VkComputePipelineCreateInfo cpci{};
@@ -2357,6 +2381,7 @@ private:
     PipelineBundle pipe_softmax_{};
     PipelineBundle pipe_rope_{};
     PipelineBundle pipe_gemm_[4]{};
+    PipelineBundle pipe_gemm_dense_gemv_[4]{};
     PipelineBundle pipe_gemm_quant_{};
     PipelineBundle pipe_gemm_quant_q8_0_{};
     PipelineBundle pipe_gemm_quant_q4_k_{};
@@ -2399,8 +2424,31 @@ private:
     PipelineBundle pipe_moe_topk_softmax_{};
     PipelineBundle pipe_moe_gate_up_act_nvfp4_{};
     PipelineBundle pipe_moe_down_reduce_nvfp4_{};
-    PipelineBundle pipe_moe_gate_up_act_quant_{};
-    PipelineBundle pipe_moe_down_reduce_quant_{};
+    std::unordered_map<uint64_t, PipelineBundle> moe_gu_quant_pipes_;
+    std::unordered_map<uint32_t, PipelineBundle> moe_dn_quant_pipes_;
+
+    StatusOr<const PipelineBundle*> get_or_create_moe_gu_pipe(uint32_t g_dt, uint32_t u_dt) {
+        const uint64_t key = (static_cast<uint64_t>(g_dt) << 32u) | u_dt;
+        std::lock_guard<std::mutex> lock(queue_mutex_);
+        if (auto it = moe_gu_quant_pipes_.find(key); it != moe_gu_quant_pipes_.end()) return &it->second;
+        PipelineBundle pb{};
+        Status st = create_pipeline(spirv::moe_gate_up_act_quant_spv, spirv::moe_gate_up_act_quant_spv_words,
+                                    6, 28, pb, gemv_sg_, {{1u, gemv_sg_}, {2u, g_dt}, {3u, u_dt}});
+        if (!st) return st;
+        auto [it, _] = moe_gu_quant_pipes_.emplace(key, pb);
+        return &it->second;
+    }
+
+    StatusOr<const PipelineBundle*> get_or_create_moe_dn_pipe(uint32_t d_dt) {
+        std::lock_guard<std::mutex> lock(queue_mutex_);
+        if (auto it = moe_dn_quant_pipes_.find(d_dt); it != moe_dn_quant_pipes_.end()) return &it->second;
+        PipelineBundle pb{};
+        Status st = create_pipeline(spirv::moe_down_reduce_quant_spv, spirv::moe_down_reduce_quant_spv_words,
+                                    6, 24, pb, gemv_sg_, {{1u, gemv_sg_}, {2u, d_dt}});
+        if (!st) return st;
+        auto [it, _] = moe_dn_quant_pipes_.emplace(d_dt, pb);
+        return &it->second;
+    }
     bool has_moe_nvfp4_ = false;
     bool has_moe_quant_ = false;
     BufferPtr moe_top_ids_;

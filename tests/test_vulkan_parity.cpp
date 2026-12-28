@@ -279,19 +279,19 @@ int main() {
         }
     }
 
-    // 10. Register-tiled dense GEMM (F16, BF16, FP8_E4M3) at M=13, N=77, K=132 (non-mult-of-64 + beta!=0)
+    // 10. Dense subgroup GEMV (M=1,3,5) + register-tiled GEMM (M=13) for F32/F16/BF16/FP8_E4M3 (odd N=77, beta!=0)
     {
-        const uint32_t M = 13u, N = 77u, K = 132u;
-        auto ha = make_random(M * K, 101);
+        const uint32_t N = 77u, K = 132u;
         auto hb = make_random(N * K, 102);
-        auto hc_init = make_random(M * N, 103);
-        for (si::DType dt : {si::DType::F16, si::DType::BF16, si::DType::FP8_E4M3}) {
+        for (si::DType dt : {si::DType::F32, si::DType::F16, si::DType::BF16, si::DType::FP8_E4M3}) {
             const std::size_t rb = si::dtype_nbytes(dt, K);
             std::vector<uint8_t> wb(static_cast<std::size_t>(N) * rb);
             for (uint32_t n = 0; n < N; ++n) {
                 const float* src = hb.data() + n * K;
                 uint8_t* dst = wb.data() + n * rb;
-                if (dt == si::DType::F16) {
+                if (dt == si::DType::F32) {
+                    std::memcpy(dst, src, K * sizeof(float));
+                } else if (dt == si::DType::F16) {
                     auto* p16 = reinterpret_cast<uint16_t*>(dst);
                     for (uint32_t k = 0; k < K; ++k) p16[k] = si::f32_to_f16(src[k]);
                 } else if (dt == si::DType::BF16) {
@@ -301,23 +301,29 @@ int main() {
                     for (uint32_t k = 0; k < K; ++k) dst[k] = si::f32_to_fp8_e4m3(src[k]);
                 }
             }
-            auto ca = *cpu->allocate(ha.size() * 4), cb = *cpu->allocate(wb.size()), cc = *cpu->allocate(hc_init.size() * 4);
-            auto va = *vk->allocate(ha.size() * 4),  vb = *vk->allocate(wb.size()),  vc = *vk->allocate(hc_init.size() * 4);
-            SI_CHECK(cpu->copy_to_device(*ca, 0, ha.data(), ha.size() * 4).is_ok());
+            auto cb = *cpu->allocate(wb.size());
+            auto vb = *vk->allocate(wb.size());
             SI_CHECK(cpu->copy_to_device(*cb, 0, wb.data(), wb.size()).is_ok());
-            SI_CHECK(vk->copy_to_device(*va, 0, ha.data(), ha.size() * 4).is_ok());
             SI_CHECK(vk->copy_to_device(*vb, 0, wb.data(), wb.size()).is_ok());
-            for (float beta : {0.0f, 0.35f}) {
-                SI_CHECK(cpu->copy_to_device(*cc, 0, hc_init.data(), hc_init.size() * 4).is_ok());
-                SI_CHECK(vk->copy_to_device(*vc, 0, hc_init.data(), hc_init.size() * 4).is_ok());
-                const si::GemmParams gp{.M = M, .N = N, .K = K, .trans_b = true, .alpha = 0.75f, .beta = beta, .b_dtype = dt};
-                SI_CHECK(cpu->op_gemm(cs, *ca, *cb, *cc, gp).is_ok());
-                SI_CHECK(vk->op_gemm(vs, *va, *vb, *vc, gp).is_ok());
-                std::vector<float> oc(M * N), ov(M * N);
-                SI_CHECK(cpu->copy_from_device(oc.data(), *cc, 0, oc.size() * 4).is_ok());
-                SI_CHECK(vk->copy_from_device(ov.data(), *vc, 0, ov.size() * 4).is_ok());
-                const std::string lbl = std::string("op_gemm(") + si::dtype_name(dt) + ",M=13,beta=" + (beta == 0.0f ? "0" : "0.35") + ")";
-                SI_CHECK(parity_ok(ov, oc, 2e-3f, lbl.c_str()));
+            for (uint32_t M : {1u, 3u, 5u, 13u}) {
+                auto ha = make_random(M * K, 101u + M);
+                auto hc_init = make_random(M * N, 103u + M);
+                auto ca = *cpu->allocate(ha.size() * 4), cc = *cpu->allocate(hc_init.size() * 4);
+                auto va = *vk->allocate(ha.size() * 4),  vc = *vk->allocate(hc_init.size() * 4);
+                SI_CHECK(cpu->copy_to_device(*ca, 0, ha.data(), ha.size() * 4).is_ok());
+                SI_CHECK(vk->copy_to_device(*va, 0, ha.data(), ha.size() * 4).is_ok());
+                for (float beta : {0.0f, 0.35f}) {
+                    SI_CHECK(cpu->copy_to_device(*cc, 0, hc_init.data(), hc_init.size() * 4).is_ok());
+                    SI_CHECK(vk->copy_to_device(*vc, 0, hc_init.data(), hc_init.size() * 4).is_ok());
+                    const si::GemmParams gp{.M = M, .N = N, .K = K, .trans_b = true, .alpha = 0.75f, .beta = beta, .b_dtype = dt};
+                    SI_CHECK(cpu->op_gemm(cs, *ca, *cb, *cc, gp).is_ok());
+                    SI_CHECK(vk->op_gemm(vs, *va, *vb, *vc, gp).is_ok());
+                    std::vector<float> oc(M * N), ov(M * N);
+                    SI_CHECK(cpu->copy_from_device(oc.data(), *cc, 0, oc.size() * 4).is_ok());
+                    SI_CHECK(vk->copy_from_device(ov.data(), *vc, 0, ov.size() * 4).is_ok());
+                    const std::string lbl = std::string("op_gemm(") + si::dtype_name(dt) + ",M=" + std::to_string(M) + ",beta=" + (beta == 0.0f ? "0" : "0.35") + ")";
+                    SI_CHECK(parity_ok(ov, oc, 2e-3f, lbl.c_str()));
+                }
             }
         }
     }
