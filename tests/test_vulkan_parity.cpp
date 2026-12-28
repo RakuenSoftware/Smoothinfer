@@ -723,6 +723,56 @@ int main() {
                       << ",gelu=" << (sc.gelu ? 1 : 0) << ") rel_l2=" << rel << "\n";
             SI_CHECK(rel < 2.5e-2);
         }
+        // Non-multiple-of-16 FF/H MoE tail parity (exercises specialized moe_wg_y=8 on Intel Xe & wg_y=4 on AMD/NV)
+        {
+            const uint32_t M = 5u, H = 256u, FF = 256u, E = 4u, Ktop = 2u;
+            auto hx  = make_random(M * H, 731u);
+            auto hrl = make_random(M * E, 732u);
+            auto hgf = make_random(E * FF * H, 733u);
+            auto huf = make_random(E * FF * H, 734u);
+            auto hdf = make_random(E * H * FF, 735u);
+            auto pack_q8 = [](const std::vector<float>& src, uint32_t rows, uint32_t cols) {
+                const std::size_t rb = si::dtype_nbytes(si::DType::Q8_0, cols);
+                std::vector<uint8_t> dst(static_cast<std::size_t>(rows) * rb);
+                for (uint32_t r = 0u; r < rows; ++r) {
+                    si::quantize_row_q8_0(src.data() + static_cast<std::size_t>(r) * cols, dst.data() + static_cast<std::size_t>(r) * rb, cols);
+                }
+                return dst;
+            };
+            auto hgq = pack_q8(hgf, E * FF, H);
+            auto huq = pack_q8(huf, E * FF, H);
+            auto hdq = pack_q8(hdf, E * H, FF);
+            auto cx = *cpu->allocate(hx.size() * 4), crl = *cpu->allocate(hrl.size() * 4);
+            auto cg = *cpu->allocate(hgq.size()), cu = *cpu->allocate(huq.size()), cd = *cpu->allocate(hdq.size()), co = *cpu->allocate(M * H * 4);
+            auto vx = *vk->allocate(hx.size() * 4), vrl = *vk->allocate(hrl.size() * 4);
+            auto vg = *vk->allocate(hgq.size()), vu = *vk->allocate(huq.size()), vd = *vk->allocate(hdq.size()), vo = *vk->allocate(M * H * 4);
+            SI_CHECK(cpu->copy_to_device(*cx, 0, hx.data(), hx.size() * 4).is_ok());
+            SI_CHECK(cpu->copy_to_device(*crl, 0, hrl.data(), hrl.size() * 4).is_ok());
+            SI_CHECK(cpu->copy_to_device(*cg, 0, hgq.data(), hgq.size()).is_ok());
+            SI_CHECK(cpu->copy_to_device(*cu, 0, huq.data(), huq.size()).is_ok());
+            SI_CHECK(cpu->copy_to_device(*cd, 0, hdq.data(), hdq.size()).is_ok());
+            SI_CHECK(vk->copy_to_device(*vx, 0, hx.data(), hx.size() * 4).is_ok());
+            SI_CHECK(vk->copy_to_device(*vrl, 0, hrl.data(), hrl.size() * 4).is_ok());
+            SI_CHECK(vk->copy_to_device(*vg, 0, hgq.data(), hgq.size()).is_ok());
+            SI_CHECK(vk->copy_to_device(*vu, 0, huq.data(), huq.size()).is_ok());
+            SI_CHECK(vk->copy_to_device(*vd, 0, hdq.data(), hdq.size()).is_ok());
+            const si::MoeFusedParams mp{.M = M, .H = H, .FF = FF, .num_experts = E, .top_k = Ktop,
+                                        .norm_topk_prob = true, .gelu = false,
+                                        .gate_dtype = si::DType::Q8_0, .up_dtype = si::DType::Q8_0, .down_dtype = si::DType::Q8_0};
+            SI_CHECK(cpu->op_moe_fused_ffn(cs, *cx, *crl, *cg, *cu, *cd, *co, mp).is_ok());
+            SI_CHECK(vk->op_moe_fused_ffn(vs, *vx, *vrl, *vg, *vu, *vd, *vo, mp).is_ok());
+            std::vector<float> oc(M * H), ov(M * H);
+            SI_CHECK(cpu->copy_from_device(oc.data(), *co, 0, oc.size() * 4).is_ok());
+            SI_CHECK(vk->copy_from_device(ov.data(), *vo, 0, ov.size() * 4).is_ok());
+            double d2 = 0.0, r2 = 0.0;
+            for (std::size_t i = 0; i < oc.size(); ++i) {
+                const double df = static_cast<double>(ov[i]) - static_cast<double>(oc[i]);
+                d2 += df * df; r2 += static_cast<double>(oc[i]) * static_cast<double>(oc[i]);
+            }
+            const double rel = std::sqrt(d2) / std::max(1e-6, std::sqrt(r2));
+            std::cout << "  [parity OK] op_moe_fused_ffn(Q8_0,M=5,H=256,FF=256,E=4,K=2) rel_l2=" << rel << "\n";
+            SI_CHECK(rel < 2.5e-2);
+        }
         // Small-N F32 GEMV routing (N=1, 5, M=8, trans_b -> gemm_dense_gemv instead of 64x64 tiled gemm.comp)
         for (uint32_t Ns : {1u, 5u}) {
             const uint32_t Ms = 8u, Ks = 256u;
