@@ -64,12 +64,36 @@ struct GenerationResult {
 struct EmbeddingRequest {
     std::string model_id;  // Empty -> default embedding model (or fallback to first model)
     std::vector<std::string> inputs;
+    ModelConfig::PoolingType pooling = ModelConfig::PoolingType::Auto;
+    uint32_t dimensions = 0;          // Optional Matryoshka (MRL) dimension truncation before L2 norm
+    int8_t normalize = -1;            // -1 = model default, 0 = false, 1 = true
+    std::string task;                 // Optional Jina-v3 task LoRA adapter name
+    std::string instruction;          // Optional Qwen3-Embedding instruction prefix
+    std::string encoding_format = "float"; // "float" | "base64"
 };
 
 struct EmbeddingResult {
     std::string model_id;
     std::vector<std::vector<float>> embeddings;
+    std::vector<std::vector<std::vector<float>>> token_embeddings; // Populated when pooling == None
     uint32_t prompt_tokens = 0;
+};
+
+struct RerankRequest {
+    std::string model_id;             // Empty -> default rerank model (or fallback to embeddings/first model)
+    std::string query;
+    std::vector<std::string> documents;
+    std::string instruction;          // Optional instruction (Qwen3-Reranker)
+    std::string task;                 // Optional task hint for bi-encoder fallback
+    uint32_t top_n = 0;               // 0 = return all documents
+    bool return_documents = true;
+    ModelConfig::RerankMode mode = ModelConfig::RerankMode::Auto;
+};
+
+struct RerankResult {
+    std::string model_id;
+    std::vector<TransformerModel::RerankItem> results;
+    uint32_t total_tokens = 0;
 };
 
 struct FleetModelInfo {
@@ -148,6 +172,7 @@ public:
 
     StatusOr<GenerationResult> run_generation(GenerationRequest req);
     StatusOr<EmbeddingResult> run_embedding(EmbeddingRequest req);
+    StatusOr<RerankResult> run_rerank(RerankRequest req);
 
     // Aimee Native named bank API (/v1/native/banks, /v1/native/banks/delete).
     // Supports true chained 3-slot banks: Slot 0 (persona) -> Slot 1 (native tools via parent_bank_id)
@@ -168,7 +193,7 @@ public:
     FleetMetricsSnapshot metrics() const;
 
 private:
-    enum class TaskKind : uint8_t { Generation = 0, Embedding, Warmup, PinSession, EvictSession };
+    enum class TaskKind : uint8_t { Generation = 0, Embedding, Rerank, Warmup, PinSession, EvictSession };
 
     struct PendingTask {
         TaskKind kind = TaskKind::Generation;
@@ -176,6 +201,8 @@ private:
         std::promise<StatusOr<GenerationResult>> gen_promise;
         EmbeddingRequest emb_req;
         std::promise<StatusOr<EmbeddingResult>> emb_promise;
+        RerankRequest rerank_req;
+        std::promise<StatusOr<RerankResult>> rerank_promise;
 
         // Native bank control fields
         std::string session_id;
@@ -215,6 +242,7 @@ private:
     void worker_loop(ModelSlot* slot);
     StatusOr<GenerationResult> execute_generation(ModelSlot& slot, GenerationRequest& req);
     StatusOr<EmbeddingResult> execute_embedding(ModelSlot& slot, EmbeddingRequest& req);
+    StatusOr<RerankResult> execute_rerank(ModelSlot& slot, RerankRequest& req);
     StatusOr<SessionSlotInfo> execute_warmup(ModelSlot& slot, const std::string& bank_id,
                                              const std::string& revision,
                                              const std::string& prefix_text,

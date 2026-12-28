@@ -920,6 +920,8 @@ void ApiRouter::handle(const HttpRequest& req, HttpResponseWriter& res) {
         handle_completions(req, res);
     } else if (req.method == "POST" && req.path == "/v1/embeddings") {
         handle_embeddings(req, res);
+    } else if (req.method == "POST" && (req.path == "/v1/rerank" || req.path == "/rerank")) {
+        handle_rerank(req, res);
     } else if (req.method == "POST" && req.path == "/v1/messages") {
         handle_anthropic_messages(req, res);
     } else if (req.method == "GET" && req.path == "/v1/native/banks") {
@@ -1436,6 +1438,37 @@ void ApiRouter::handle_completions(const HttpRequest& req, HttpResponseWriter& r
     res.send_response(200, "application/json", ss.str());
 }
 
+namespace {
+
+std::string encode_f32_base64(const std::vector<float>& vec) {
+    static constexpr char kB64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const auto* bytes = reinterpret_cast<const uint8_t*>(vec.data());
+    const std::size_t len = vec.size() * sizeof(float);
+    std::string out;
+    out.reserve(((len + 2u) / 3u) * 4u);
+    for (std::size_t i = 0; i < len; i += 3u) {
+        const uint32_t b0 = bytes[i];
+        const uint32_t b1 = (i + 1u < len) ? bytes[i + 1u] : 0u;
+        const uint32_t b2 = (i + 2u < len) ? bytes[i + 2u] : 0u;
+        const uint32_t tri = (b0 << 16) | (b1 << 8) | b2;
+        out.push_back(kB64[(tri >> 18) & 0x3Fu]);
+        out.push_back(kB64[(tri >> 12) & 0x3Fu]);
+        out.push_back((i + 1u < len) ? kB64[(tri >> 6) & 0x3Fu] : '=');
+        out.push_back((i + 2u < len) ? kB64[tri & 0x3Fu] : '=');
+    }
+    return out;
+}
+
+ModelConfig::PoolingType parse_pooling_str(std::string_view s) noexcept {
+    if (s == "mean") return ModelConfig::PoolingType::Mean;
+    if (s == "cls")  return ModelConfig::PoolingType::Cls;
+    if (s == "last") return ModelConfig::PoolingType::Last;
+    if (s == "none") return ModelConfig::PoolingType::None;
+    return ModelConfig::PoolingType::Auto;
+}
+
+} // namespace
+
 void ApiRouter::handle_embeddings(const HttpRequest& req, HttpResponseWriter& res) {
     auto json_or = parse_json(req.body);
     if (!json_or || !json_or->is_object()) {
@@ -1446,6 +1479,17 @@ void ApiRouter::handle_embeddings(const HttpRequest& req, HttpResponseWriter& re
 
     EmbeddingRequest ereq;
     if (const auto* m = j.find("model"); m && m->is_string()) ereq.model_id = m->as_string();
+    if (const auto* d = j.find("dimensions"); d && d->is_number() && d->as_int() > 0) {
+        ereq.dimensions = static_cast<uint32_t>(d->as_int());
+    }
+    if (const auto* pl = j.find("pooling"); pl && pl->is_string()) {
+        ereq.pooling = parse_pooling_str(pl->as_string());
+    }
+    if (const auto* tk = j.find("task"); tk && tk->is_string()) ereq.task = tk->as_string();
+    if (const auto* ins = j.find("instruction"); ins && ins->is_string()) ereq.instruction = ins->as_string();
+    if (const auto* nm = j.find("normalize"); nm && nm->is_bool()) ereq.normalize = nm->as_bool() ? 1 : 0;
+    if (const auto* ef = j.find("encoding_format"); ef && ef->is_string()) ereq.encoding_format = ef->as_string();
+
     const auto* inp = j.find("input");
     if (!inp) {
         send_json_error(res, 400, "invalid_request_error", "Missing 'input' field");
@@ -1463,26 +1507,120 @@ void ApiRouter::handle_embeddings(const HttpRequest& req, HttpResponseWriter& re
         return;
     }
 
+    const bool as_b64 = (ereq.encoding_format == "base64");
     auto out_or = scheduler_.run_embedding(std::move(ereq));
     if (!out_or) {
         send_json_error(res, 500, "server_error", out_or.status().to_string());
         return;
     }
     const auto& out = *out_or;
+    const bool multi_vec = !out.token_embeddings.empty();
     std::ostringstream ss;
     ss << R"({"object":"list","model":")" << json_esc(out.model_id) << R"(","data":[)";
     for (std::size_t i = 0; i < out.embeddings.size(); ++i) {
         if (i > 0) ss << ",";
-        ss << R"({"object":"embedding","index":)" << i << R"(,"embedding":[)";
-        const auto& vec = out.embeddings[i];
-        for (std::size_t d = 0; d < vec.size(); ++d) {
-            if (d > 0) ss << ",";
-            ss << std::fixed << std::setprecision(6) << vec[d];
+        ss << R"({"object":"embedding","index":)" << i << R"(,"embedding":)";
+        if (multi_vec && i < out.token_embeddings.size()) {
+            ss << "[";
+            const auto& toks = out.token_embeddings[i];
+            for (std::size_t t = 0; t < toks.size(); ++t) {
+                if (t > 0) ss << ",";
+                ss << "[";
+                for (std::size_t d = 0; d < toks[t].size(); ++d) {
+                    if (d > 0) ss << ",";
+                    ss << std::fixed << std::setprecision(6) << toks[t][d];
+                }
+                ss << "]";
+            }
+            ss << "]";
+        } else if (as_b64) {
+            ss << "\"" << encode_f32_base64(out.embeddings[i]) << "\"";
+        } else {
+            ss << "[";
+            const auto& vec = out.embeddings[i];
+            for (std::size_t d = 0; d < vec.size(); ++d) {
+                if (d > 0) ss << ",";
+                ss << std::fixed << std::setprecision(6) << vec[d];
+            }
+            ss << "]";
         }
-        ss << "]}";
+        ss << "}";
     }
     ss << R"(],"usage":{"prompt_tokens":)" << out.prompt_tokens
        << R"(,"total_tokens":)" << out.prompt_tokens << "}}";
+    res.send_response(200, "application/json", ss.str());
+}
+
+void ApiRouter::handle_rerank(const HttpRequest& req, HttpResponseWriter& res) {
+    auto json_or = parse_json(req.body);
+    if (!json_or || !json_or->is_object()) {
+        send_json_error(res, 400, "invalid_request_error", "Invalid JSON body");
+        return;
+    }
+    const JsonValue& j = *json_or;
+
+    RerankRequest rreq;
+    if (const auto* m = j.find("model"); m && m->is_string()) rreq.model_id = m->as_string();
+    const auto* qv = j.find("query");
+    if (!qv || !qv->is_string() || qv->as_string().empty()) {
+        send_json_error(res, 400, "invalid_request_error", "Missing or empty 'query' field");
+        return;
+    }
+    rreq.query = qv->as_string();
+
+    const auto* dv = j.find("documents");
+    if (!dv || !dv->is_array()) {
+        send_json_error(res, 400, "invalid_request_error", "Missing 'documents' array");
+        return;
+    }
+    for (const auto& item : dv->as_array()) {
+        if (item.is_string()) {
+            rreq.documents.push_back(item.as_string());
+        } else if (item.is_object()) {
+            if (const auto* tx = item.find("text"); tx && tx->is_string()) {
+                rreq.documents.push_back(tx->as_string());
+            }
+        }
+    }
+    if (rreq.documents.empty()) {
+        send_json_error(res, 400, "invalid_request_error", "Empty 'documents' array");
+        return;
+    }
+    if (const auto* tn = j.find("top_n"); tn && tn->is_number() && tn->as_int() > 0) {
+        rreq.top_n = static_cast<uint32_t>(tn->as_int());
+    }
+    if (const auto* rd = j.find("return_documents"); rd && rd->is_bool()) {
+        rreq.return_documents = rd->as_bool();
+    }
+    if (const auto* ins = j.find("instruction"); ins && ins->is_string()) {
+        rreq.instruction = ins->as_string();
+    }
+    if (const auto* tk = j.find("task"); tk && tk->is_string()) {
+        rreq.task = tk->as_string();
+    }
+    const std::vector<std::string> docs_copy = rreq.return_documents ? rreq.documents : std::vector<std::string>{};
+    const bool ret_docs = rreq.return_documents;
+
+    auto out_or = scheduler_.run_rerank(std::move(rreq));
+    if (!out_or) {
+        send_json_error(res, 500, "server_error", out_or.status().to_string());
+        return;
+    }
+    const auto& out = *out_or;
+    std::ostringstream ss;
+    ss << R"({"id":")" << next_request_id("rerank")
+       << R"(","model":")" << json_esc(out.model_id) << R"(","results":[)";
+    for (std::size_t i = 0; i < out.results.size(); ++i) {
+        if (i > 0) ss << ",";
+        const auto& item = out.results[i];
+        ss << R"({"index":)" << item.index
+           << R"(,"relevance_score":)" << std::fixed << std::setprecision(6) << item.score;
+        if (ret_docs && item.index < docs_copy.size()) {
+            ss << R"(,"document":{"text":")" << json_esc(docs_copy[item.index]) << R"("})";
+        }
+        ss << "}";
+    }
+    ss << R"(],"usage":{"total_tokens":)" << out.total_tokens << "}}";
     res.send_response(200, "application/json", ss.str());
 }
 

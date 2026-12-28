@@ -28,6 +28,7 @@ private:
     void handle_chat_completions(const HttpRequest& req, HttpResponseWriter& res);
     void handle_completions(const HttpRequest& req, HttpResponseWriter& res);
     void handle_embeddings(const HttpRequest& req, HttpResponseWriter& res);
+    void handle_rerank(const HttpRequest& req, HttpResponseWriter& res);
     void handle_anthropic_messages(const HttpRequest& req, HttpResponseWriter& res);
     void handle_native_banks_list(const HttpRequest& req, HttpResponseWriter& res);
     void handle_native_banks_prepare(const HttpRequest& req, HttpResponseWriter& res);

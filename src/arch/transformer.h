@@ -33,6 +33,16 @@
 
 namespace si {
 
+struct TaskLoraWeights {
+    uint32_t num_tasks = 0;
+    uint32_t rank = 0;
+    uint32_t in_dim = 0;
+    uint32_t out_dim = 0;
+    float scale = 1.0f;
+    std::vector<float> a; // [num_tasks, rank, in_dim]
+    std::vector<float> b; // [num_tasks, out_dim, rank]
+};
+
 struct WeightBuf {
     Device* device = nullptr;
     BufferPtr buf;
@@ -46,6 +56,7 @@ struct WeightBuf {
     // NPU/CPU run concurrent N-split while 100% of GPU weights stay in full-speed DeviceLocal!
     std::vector<uint8_t> co_tail_host = {};
     uint32_t co_tail_row_start = 0;
+    std::shared_ptr<TaskLoraWeights> task_lora = {}; // Jina Embeddings v3 inline multi-task LoRA
 };
 
 struct ExecStats {
@@ -203,8 +214,58 @@ public:
     // Single-token decode step keeping prefix cache metadata synchronized.
     StatusOr<std::vector<float>> forward_decode_step(int32_t token, uint32_t pos);
 
-    // Computes an L2-normalized mean-pooled embedding vector [hidden_size] for input tokens.
+    struct EmbedOptions {
+        ModelConfig::PoolingType pooling = ModelConfig::PoolingType::Auto;
+        uint32_t dimensions = 0;          // Optional Matryoshka (MRL) truncation dim (applied BEFORE L2 norm)
+        int8_t normalize = -1;            // -1 = model default, 0 = false, 1 = true
+        std::string task;                 // Optional task LoRA adapter name (Jina Embeddings v3)
+        bool append_eos = true;           // Append EOS for Qwen3-Embedding last-token pooling
+    };
+
+    struct EmbedOutput {
+        std::vector<float> embedding;                    // Pooled embedding [dim]
+        std::vector<std::vector<float>> token_embeddings; // Per-token embeddings [seq, dim] when pooling==None
+        uint32_t num_tokens = 0;
+    };
+
+    struct RerankOptions {
+        ModelConfig::RerankMode mode = ModelConfig::RerankMode::Auto;
+        std::string instruction;          // Optional instruction (Qwen3-Reranker)
+        uint32_t top_n = 0;               // 0 = return all documents
+        std::string task;                 // Optional task hint for bi-encoder fallback
+        bool apply_sigmoid = true;        // Sigmoid on 1-logit cross-encoder scores
+    };
+
+    struct RerankItem {
+        uint32_t index = 0;
+        float score = 0.0f;
+    };
+
+    struct RerankOutput {
+        std::vector<RerankItem> results;
+        uint32_t total_tokens = 0;
+    };
+
+    // Computes an L2-normalized embedding vector for input tokens (uses model's effective pooling mode).
     StatusOr<std::vector<float>> embed(std::span<const int32_t> tokens);
+
+    // Full-featured embedding API supporting Mean/CLS/Last/None pooling, MRL dimensions, 2_Dense head, and Jina-v3 task LoRA.
+    StatusOr<EmbedOutput> embed_ex(std::span<const int32_t> tokens, const EmbedOptions& opts);
+    StatusOr<EmbedOutput> embed_ex(std::span<const int32_t> tokens) { return embed_ex(tokens, EmbedOptions{}); }
+
+    // Full-featured reranking API supporting Jina Reranker v3/v3.5 (LBNL), Qwen3-Reranker (yes/no), Cross-Encoder, and Bi-Encoder.
+    StatusOr<RerankOutput> rerank(std::string_view query,
+                                  const std::vector<std::string>& documents,
+                                  const RerankOptions& opts);
+    StatusOr<RerankOutput> rerank(std::string_view query,
+                                  const std::vector<std::string>& documents) {
+        return rerank(query, documents, RerankOptions{});
+    }
+
+    // Low-level Jina LBNL single-pass token scorer (useful for direct token-level evaluation & tests).
+    StatusOr<std::vector<float>> rerank_jina_lbnl_tokens(std::span<const int32_t> tokens,
+                                                         std::span<const uint32_t> doc_positions,
+                                                         uint32_t query_pos);
 
     // Native Qwen4 blk.40 MTP speculative decoding control (0 = disabled, 1..5 = draft depth).
     bool has_native_mtp() const noexcept { return qwen4_mtp_.active; }
@@ -409,6 +470,12 @@ private:
         std::vector<float> moe_per_expert_scale; // Optional Gemma 4 per-expert scale [E] F32
         WeightBuf moe_per_expert_scale_dev;      // Device copy of moe_per_expert_scale [E] F32 (zero-sync GPU top-K!)
         float layer_scalar = 1.0f;   // Optional Gemma 4 per-layer residual scale
+        // Optional LayerNorm host weights/biases & FFN biases (BERT / RoBERTa / XLM-R / Jina-v3 / ModernBERT)
+        std::vector<float> attn_norm_w, attn_norm_b;
+        std::vector<float> post_attn_norm_w, post_attn_norm_b;
+        std::vector<float> ffn_norm_w, ffn_norm_b;
+        std::vector<float> post_ffn_norm_w, post_ffn_norm_b;
+        WeightBuf b_ffn_gate, b_ffn_up, b_ffn_down;
         // Dense FFN
         WeightBuf ffn_gate, ffn_up, ffn_down;
         // Optional pinned-RAM async-streamed planar NVFP4 FFN (for 16GB VRAM + DFlash2 headroom)
@@ -1153,6 +1220,44 @@ private:
     bool single_gpu_argmax_batched_ = false;
 
     WeightBuf token_embd_;
+    // Encoder embeddings & post-pooling heads (BERT/RoBERTa/XLM-R/Jina-v3/Jina-Reranker-v3.5/ModernBERT/Qwen3-Embedding)
+    std::vector<float> pos_embd_host_;
+    uint32_t pos_embd_rows_ = 0u;
+    std::vector<float> token_type_embd_host_;
+    uint32_t token_type_embd_rows_ = 0u;
+    std::vector<float> embed_ln_w_, embed_ln_b_;
+    std::vector<float> output_norm_w_, output_norm_b_;
+    std::vector<int32_t> active_token_type_ids_; // Optional segment IDs (0=query, 1=doc) for cross-encoder pairs
+    int32_t active_task_id_ = -1;                // Jina-v3 active task LoRA adapter index (-1 = disabled)
+
+    struct JinaProjector {
+        bool active = false;
+        uint32_t in_dim = 0u, hid_dim = 0u, out_dim = 0u;
+        std::vector<float> w0, b0, w2, b2;
+    } jina_proj_;
+
+    struct DenseHead {
+        bool active = false;
+        uint32_t in_dim = 0u, out_dim = 0u;
+        bool use_tanh = false;
+        std::vector<float> w, b;
+    } dense_head_;
+
+    struct ClassifierHead {
+        bool active = false;
+        bool roberta_style = false; // classifier.dense + tanh + classifier.out_proj
+        uint32_t in_dim = 0u, hid_dim = 0u, out_dim = 0u;
+        std::vector<float> pool_w, pool_b;
+        std::vector<float> dense_w, dense_b;
+        std::vector<float> out_w, out_b;
+    } cls_head_;
+
+    Status run_layernorm_buf(Device& dev, const Buffer& in,
+                             const std::vector<float>& w, const std::vector<float>& b,
+                             Buffer& out, uint32_t rows, uint32_t cols, float eps) const;
+    StatusOr<std::vector<float>> forward_trunk_final_norm_host(std::span<const int32_t> tokens);
+    int32_t resolve_task_id(std::string_view task) const noexcept;
+
     WeightBuf output_norm_;
     std::vector<float> output_attn_res_q_;
     std::vector<float> output_attn_res_norm_;

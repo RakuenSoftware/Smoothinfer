@@ -72,7 +72,7 @@ bool parse_uint_prefix(std::string_view s, uint32_t& num_out, std::string_view& 
 // Canonicalizes VLM wrapper prefixes (language_model.model.*, model.language_model.*),
 // Meta-Llama / Mistral native consolidated names (tok_embeddings, layers.L.attention.wq,
 // layers.L.feed_forward.w1/w2/w3, experts.E.w1/w2/w3), and GPT-style top-level aliases.
-std::string canonicalize_tensor_name(const std::string& raw) {
+std::string canonicalize_tensor_name(const std::string& raw, const std::string& arch) {
     std::string s = raw;
 
     // 0. Strip PyTorch DistributedDataParallel (DDP) wrapper prefix.
@@ -81,7 +81,21 @@ std::string canonicalize_tensor_name(const std::string& raw) {
         s.erase(0, kDdp.size());
     }
 
-    // 1. Strip VLM / multimodal text wrapper prefixes.
+    // 0. Strip PyTorch parametrize wrappers used by Jina Embeddings v3 task-LoRA models.
+    {
+        static constexpr std::string_view kParamOrig = ".parametrizations.weight.original";
+        static constexpr std::string_view kParamA    = ".parametrizations.weight.0.lora_A";
+        static constexpr std::string_view kParamB    = ".parametrizations.weight.0.lora_B";
+        if (s.size() > kParamOrig.size() && s.ends_with(kParamOrig)) {
+            s.replace(s.size() - kParamOrig.size(), kParamOrig.size(), ".weight");
+        } else if (s.size() > kParamA.size() && s.ends_with(kParamA)) {
+            s.replace(s.size() - kParamA.size(), kParamA.size(), ".lora_A");
+        } else if (s.size() > kParamB.size() && s.ends_with(kParamB)) {
+            s.replace(s.size() - kParamB.size(), kParamB.size(), ".lora_B");
+        }
+    }
+
+    // 1. Strip VLM / multimodal / encoder wrapper prefixes.
     static constexpr std::string_view kLmModel  = "language_model.model.";
     static constexpr std::string_view kModelLm  = "model.language_model.";
     static constexpr std::string_view kModelLlm = "model.llm.";
@@ -94,6 +108,102 @@ std::string canonicalize_tensor_name(const std::string& raw) {
         s = "model." + s.substr(kModelLlm.size());
     } else if (s.rfind(kLmHead, 0) == 0) {
         s = "lm_head." + s.substr(kLmHead.size());
+    }
+
+    // 1a. Encoder / Embedder / Reranker canonicalization (BERT / RoBERTa / XLM-RoBERTa / Jina-v3 / Jina-Reranker-v3.5 / ModernBERT / 2_Dense)
+    {
+        std::string_view sv = s;
+        for (std::string_view pfx : {"bert.", "roberta.", "xlm_roberta.", "electra.", "mpnet.", "backbone."}) {
+            if (sv.rfind(pfx, 0) == 0) { sv.remove_prefix(pfx.size()); break; }
+        }
+        // Jina Reranker v3/v3.5 projector & Sentence-Transformers 2_Dense
+        if (sv == "model.projector.0.weight" || sv == "projector.0.weight") return "projector.0.weight";
+        if (sv == "model.projector.0.bias"   || sv == "projector.0.bias")   return "projector.0.bias";
+        if (sv == "model.projector.2.weight" || sv == "projector.2.weight") return "projector.2.weight";
+        if (sv == "model.projector.2.bias"   || sv == "projector.2.bias")   return "projector.2.bias";
+        if (sv == "dense_head.linear.weight" || sv == "dense_head.weight")  return "dense_head.weight";
+        if (sv == "dense_head.linear.bias"   || sv == "dense_head.bias")    return "dense_head.bias";
+
+        // Encoder embeddings (BERT / RoBERTa / XLM-R / Jina-v3 / ModernBERT)
+        if (sv == "embeddings.word_embeddings.weight" || sv == "embeddings.tok_embeddings.weight" ||
+            sv == "model.embeddings.tok_embeddings.weight" || sv == "tok_embeddings.weight") {
+            return "token_embd.weight";
+        }
+        if (sv == "embeddings.position_embeddings.weight" || sv == "position_embd.weight") {
+            return "position_embd.weight";
+        }
+        if (sv == "embeddings.token_type_embeddings.weight" || sv == "token_types.weight") {
+            return "token_type_embd.weight";
+        }
+        if (sv == "embeddings.LayerNorm.weight" || sv == "embeddings.norm.weight" ||
+            sv == "model.embeddings.norm.weight" || sv == "emb_ln.weight" || sv == "token_embd_norm.weight") {
+            return "token_embd_norm.weight";
+        }
+        if (sv == "embeddings.LayerNorm.bias" || sv == "embeddings.norm.bias" ||
+            sv == "model.embeddings.norm.bias" || sv == "emb_ln.bias" || sv == "token_embd_norm.bias") {
+            return "token_embd_norm.bias";
+        }
+        if (sv == "final_norm.weight" || sv == "model.final_norm.weight") return "output_norm.weight";
+        if (sv == "final_norm.bias"   || sv == "model.final_norm.bias")   return "output_norm.bias";
+        if (sv == "pooler.dense.weight" || sv == "pooler.dense.bias") return std::string(sv);
+        if (sv == "classifier.weight" || sv == "classifier.bias" ||
+            sv == "classifier.dense.weight" || sv == "classifier.dense.bias" ||
+            sv == "classifier.out_proj.weight" || sv == "classifier.out_proj.bias" ||
+            sv == "score.weight" || sv == "score.bias" ||
+            sv == "cls.output.weight" || sv == "cls.output.bias" ||
+            sv == "cls.weight" || sv == "cls.bias") {
+            return std::string(sv);
+        }
+
+        auto map_enc_layer = [&](std::string_view pfx) -> std::string {
+            if (sv.rfind(pfx, 0) != 0) return {};
+            uint32_t l = 0;
+            std::string_view tail;
+            if (!parse_uint_prefix(sv.substr(pfx.size()), l, tail)) return {};
+            const std::string g = "blk." + std::to_string(l) + ".";
+            // Helper to preserve .weight / .bias / .lora_A / .lora_B suffix
+            auto match_sfx = [&](std::string_view stem, std::string_view dst_stem) -> std::string {
+                if (tail.rfind(stem, 0) != 0) return {};
+                std::string_view sfx = tail.substr(stem.size());
+                if (sfx == ".weight" || sfx == ".bias" || sfx == ".lora_A" || sfx == ".lora_B") {
+                    return g + std::string(dst_stem) + std::string(sfx);
+                }
+                return {};
+            };
+            // Standard BERT / RoBERTa / XLM-RoBERTa
+            if (auto r = match_sfx("attention.self.query", "attn_q"); !r.empty()) return r;
+            if (auto r = match_sfx("attention.self.key", "attn_k"); !r.empty()) return r;
+            if (auto r = match_sfx("attention.self.value", "attn_v"); !r.empty()) return r;
+            if (auto r = match_sfx("attention.output.dense", "attn_output"); !r.empty()) return r;
+            if (auto r = match_sfx("attention.output.LayerNorm", "attn_output_norm"); !r.empty()) return r;
+            if (auto r = match_sfx("intermediate.dense", "ffn_up"); !r.empty()) return r;
+            if (auto r = match_sfx("output.dense", "ffn_down"); !r.empty()) return r;
+            if (auto r = match_sfx("output.LayerNorm", "layer_output_norm"); !r.empty()) return r;
+            // Jina Embeddings v3 / Flash-BERT / Nomic-BERT
+            if (auto r = match_sfx("mixer.Wqkv", "attn_qkv"); !r.empty()) return r;
+            if (auto r = match_sfx("mixer.out_proj", "attn_output"); !r.empty()) return r;
+            if (auto r = match_sfx("norm1", "attn_output_norm"); !r.empty()) return r;
+            if (auto r = match_sfx("norm2", "layer_output_norm"); !r.empty()) return r;
+            if (auto r = match_sfx("mlp.gated_layers", "ffn_gate_up"); !r.empty()) return r;
+            if (auto r = match_sfx("mlp.wo", "ffn_down"); !r.empty()) return r;
+            if (auto r = match_sfx("mlp.fc1", "ffn_up"); !r.empty()) return r;
+            if (auto r = match_sfx("mlp.fc2", "ffn_down"); !r.empty()) return r;
+            if (auto r = match_sfx("mlp.fc11", "ffn_up"); !r.empty()) return r;
+            if (auto r = match_sfx("mlp.fc12", "ffn_gate"); !r.empty()) return r;
+            // ModernBERT (scoped to arch=="modernbert" so Inkling 2's mlp_norm.weight is untouched)
+            if (arch == "modernbert") {
+                if (auto r = match_sfx("attn_norm", "attn_norm"); !r.empty()) return r;
+                if (auto r = match_sfx("attn.Wqkv", "attn_qkv"); !r.empty()) return r;
+                if (auto r = match_sfx("attn.Wo", "attn_output"); !r.empty()) return r;
+                if (auto r = match_sfx("mlp_norm", "ffn_norm"); !r.empty()) return r;
+                if (auto r = match_sfx("mlp.Wi", "ffn_gate_up"); !r.empty()) return r;
+                if (auto r = match_sfx("mlp.Wo", "ffn_down"); !r.empty()) return r;
+            }
+            return {};
+        };
+        for (std::string_view pfx : {"encoder.layer.", "encoder.layers.", "model.layers.", "layers."}) {
+            if (auto mapped = map_enc_layer(pfx); !mapped.empty()) return mapped;
+        }
     }
 
     // 2. Meta-Llama / Mistral native consolidated names & GPT-style aliases.
@@ -221,7 +331,7 @@ void normalize_archive_tensors(ModelArchive& archive) {
 
         std::size_t n_renamed = 0;
         for (const std::string& old_k : keys) {
-            const std::string new_k = canonicalize_tensor_name(old_k);
+            const std::string new_k = canonicalize_tensor_name(old_k, archive.config.arch);
             if (new_k == old_k || archive.find_tensor(new_k) != nullptr) continue;
             auto it = archive.tensors.find(old_k);
             if (it == archive.tensors.end()) continue;
@@ -306,14 +416,100 @@ void normalize_archive_tensors(ModelArchive& archive) {
             ++n_gu;
         };
 
-        // 2a-gguf. Fused GGUF/Basalt QKV (non-GDN layers only) & fused ffn_gate_up
+        // 2a-gguf. Fused GGUF/Basalt/Encoder QKV (non-GDN layers only), fused ffn_gate_up & Jina-v3 task-LoRA splits
         if (is_gguf_name) {
+            const bool jina_up_first = (cfg.arch == "jina_v3" || cfg.arch == "jina_bert");
             if ((tail == "attn_qkv.weight" || tail == "attn_qkv.bias") && !cfg.is_gdn_layer(layer)) {
                 const std::string sfx = (tail == "attn_qkv.bias") ? ".bias" : ".weight";
                 split_qkv_rows(g_pre + "attn_q" + sfx, g_pre + "attn_k" + sfx, g_pre + "attn_v" + sfx);
+            } else if (tail == "attn_qkv.lora_A" && !cfg.is_gdn_layer(layer)) {
+                for (const char* dst : {"attn_q.lora_A", "attn_k.lora_A", "attn_v.lora_A"}) {
+                    if (archive.find_tensor(g_pre + dst) == nullptr) {
+                        WeightTensor wt = t; wt.name = g_pre + dst;
+                        archive.tensors[wt.name] = std::move(wt);
+                    }
+                }
+                archive.tensors.erase(name);
+            } else if (tail == "attn_qkv.lora_B" && !cfg.is_gdn_layer(layer) && t.shape.size() == 3) {
+                // [T, Q+2*KV, r] -> slice axis 1 into q, k, v lora_B
+                const std::size_t T = static_cast<std::size_t>(t.shape[0]);
+                const uint32_t lhd = cfg.layer_hd(layer);
+                const std::size_t q_r = static_cast<std::size_t>(cfg.num_heads) * lhd;
+                const uint32_t nkv = cfg.layer_num_kv_heads(layer);
+                const std::size_t kv_r = static_cast<std::size_t>(nkv > 0 ? nkv : cfg.num_heads) * lhd;
+                const std::size_t tot_r = q_r + 2u * kv_r;
+                const std::size_t rank = static_cast<std::size_t>(t.shape[2]);
+                if (T > 0 && rank > 0 && static_cast<std::size_t>(t.shape[1]) == tot_r && (t.nbytes % (T * tot_r * rank)) == 0) {
+                    const std::size_t esz = t.nbytes / (T * tot_r * rank);
+                    const auto* src = static_cast<const uint8_t*>(t.data);
+                    auto emit_3d = [&](const std::string& out_n, std::size_t r_off, std::size_t r_cnt) {
+                        if (archive.find_tensor(out_n) != nullptr) return;
+                        auto buf = std::make_shared<std::vector<uint8_t>>(T * r_cnt * rank * esz);
+                        for (std::size_t ti = 0; ti < T; ++ti) {
+                            std::memcpy(buf->data() + ti * r_cnt * rank * esz,
+                                        src + (ti * tot_r + r_off) * rank * esz,
+                                        r_cnt * rank * esz);
+                        }
+                        archive.owned_buffers.push_back(buf);
+                        WeightTensor wt = t;
+                        wt.name = out_n;
+                        wt.shape = {static_cast<int64_t>(T), static_cast<int64_t>(r_cnt), static_cast<int64_t>(rank)};
+                        wt.data = buf->data();
+                        wt.nbytes = buf->size();
+                        archive.tensors[out_n] = std::move(wt);
+                    };
+                    emit_3d(g_pre + "attn_q.lora_B", 0, q_r);
+                    emit_3d(g_pre + "attn_k.lora_B", q_r, kv_r);
+                    emit_3d(g_pre + "attn_v.lora_B", q_r + kv_r, kv_r);
+                    archive.tensors.erase(name);
+                }
             } else if (tail == "ffn_gate_up.weight" || tail == "ffn_gate_up.bias") {
                 const std::string sfx = (tail == "ffn_gate_up.bias") ? ".bias" : ".weight";
-                split_gate_up_rows(g_pre + "ffn_gate" + sfx, g_pre + "ffn_up" + sfx);
+                if (jina_up_first) {
+                    split_gate_up_rows(g_pre + "ffn_up" + sfx, g_pre + "ffn_gate" + sfx);
+                } else {
+                    split_gate_up_rows(g_pre + "ffn_gate" + sfx, g_pre + "ffn_up" + sfx);
+                }
+            } else if (tail == "ffn_gate_up.lora_A") {
+                for (const char* dst : {"ffn_gate.lora_A", "ffn_up.lora_A"}) {
+                    if (archive.find_tensor(g_pre + dst) == nullptr) {
+                        WeightTensor wt = t; wt.name = g_pre + dst;
+                        archive.tensors[wt.name] = std::move(wt);
+                    }
+                }
+                archive.tensors.erase(name);
+            } else if (tail == "ffn_gate_up.lora_B" && t.shape.size() == 3 && (t.shape[1] % 2 == 0)) {
+                const std::size_t T = static_cast<std::size_t>(t.shape[0]);
+                const std::size_t half = static_cast<std::size_t>(t.shape[1] / 2);
+                const std::size_t rank = static_cast<std::size_t>(t.shape[2]);
+                if (T > 0 && half > 0 && rank > 0 && (t.nbytes % (T * 2u * half * rank)) == 0) {
+                    const std::size_t esz = t.nbytes / (T * 2u * half * rank);
+                    const auto* src = static_cast<const uint8_t*>(t.data);
+                    auto emit_half = [&](const std::string& out_n, std::size_t off) {
+                        if (archive.find_tensor(out_n) != nullptr) return;
+                        auto buf = std::make_shared<std::vector<uint8_t>>(T * half * rank * esz);
+                        for (std::size_t ti = 0; ti < T; ++ti) {
+                            std::memcpy(buf->data() + ti * half * rank * esz,
+                                        src + (ti * 2u * half + off) * rank * esz,
+                                        half * rank * esz);
+                        }
+                        archive.owned_buffers.push_back(buf);
+                        WeightTensor wt = t;
+                        wt.name = out_n;
+                        wt.shape = {static_cast<int64_t>(T), static_cast<int64_t>(half), static_cast<int64_t>(rank)};
+                        wt.data = buf->data();
+                        wt.nbytes = buf->size();
+                        archive.tensors[out_n] = std::move(wt);
+                    };
+                    if (jina_up_first) {
+                        emit_half(g_pre + "ffn_up.lora_B", 0);
+                        emit_half(g_pre + "ffn_gate.lora_B", half);
+                    } else {
+                        emit_half(g_pre + "ffn_gate.lora_B", 0);
+                        emit_half(g_pre + "ffn_up.lora_B", half);
+                    }
+                    archive.tensors.erase(name);
+                }
             }
             continue;
         }
@@ -593,7 +789,41 @@ void normalize_archive_tensors(ModelArchive& archive) {
                 break;
             }
         }
-        if (archive.find_tensor("lm_head.weight") == nullptr &&
+        if (archive.find_tensor("position_embd.weight") != nullptr) acfg.has_abs_pos_emb = true;
+        if (archive.find_tensor("token_type_embd.weight") != nullptr) acfg.has_token_type_emb = true;
+        if (archive.find_tensor("token_embd_norm.weight") != nullptr) acfg.has_embed_layernorm = true;
+        if (archive.find_tensor("projector.0.weight") != nullptr && archive.find_tensor("projector.2.weight") != nullptr) {
+            acfg.has_jina_projector = true;
+            acfg.is_encoder_only = true;
+            if (acfg.rerank_mode == ModelConfig::RerankMode::Auto) acfg.rerank_mode = ModelConfig::RerankMode::JinaLbnl;
+        }
+        if (archive.find_tensor("dense_head.weight") != nullptr) {
+            acfg.has_dense_head = true;
+            acfg.is_encoder_only = true;
+        }
+        if (archive.find_tensor("classifier.weight") != nullptr ||
+            archive.find_tensor("classifier.out_proj.weight") != nullptr ||
+            archive.find_tensor("score.weight") != nullptr ||
+            archive.find_tensor("cls.output.weight") != nullptr ||
+            archive.find_tensor("cls.weight") != nullptr) {
+            acfg.has_classifier_head = true;
+            acfg.is_encoder_only = true;
+            if (acfg.rerank_mode == ModelConfig::RerankMode::Auto) acfg.rerank_mode = ModelConfig::RerankMode::CrossEncoder;
+        }
+        if (archive.find_tensor("blk.0.attn_output_norm.weight") != nullptr &&
+            archive.find_tensor("blk.0.attn_norm.weight") == nullptr &&
+            archive.find_tensor("model.layers.0.input_layernorm.weight") == nullptr) {
+            acfg.use_layernorm = true;
+            acfg.post_layernorm = true;
+        }
+        if (acfg.is_encoder_only &&
+            archive.find_tensor("blk.0.ffn_gate.weight") == nullptr &&
+            archive.find_tensor("model.layers.0.mlp.gate_proj.weight") == nullptr &&
+            archive.find_tensor("blk.0.ffn_up.weight") != nullptr) {
+            acfg.non_gated_gelu_ffn = true;
+        }
+        if (!acfg.is_encoder_only &&
+            archive.find_tensor("lm_head.weight") == nullptr &&
             archive.find_tensor("output.weight") == nullptr) {
             acfg.tie_word_embeddings = true;
         }

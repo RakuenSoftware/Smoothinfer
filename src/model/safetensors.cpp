@@ -2101,6 +2101,14 @@ void parse_hf_config_json(const JsonValue& root, ModelConfig& cfg) {
         else if (m == "bailing_moe" || m == "bailing_moe_v3") cfg.arch = "deepseek2";
         else if (m == "cohere2") cfg.arch = "cohere";
         else if (m == "granitemoe" || m == "granitemoehybrid") cfg.arch = "granite";
+        else if (m == "bert" || m == "electra" || m == "mpnet" || m == "distilbert") cfg.arch = "bert";
+        else if (m == "roberta" || m == "camembert") cfg.arch = "roberta";
+        else if (m == "xlm-roberta" || m == "xlm_roberta") cfg.arch = "xlm-roberta";
+        else if (m == "xlm-roberta-lora" || m == "xlm_roberta_lora" || m == "jina_embeddings_v3") cfg.arch = "jina_v3";
+        else if (m == "jina_bert" || m == "jina-bert" || m == "jina_bert_v2") cfg.arch = "jina_bert";
+        else if (m == "nomic_bert" || m == "nomic-bert" || m == "gte" || m == "new") cfg.arch = "nomic_bert";
+        else if (m == "modernbert" || m == "modern_bert") cfg.arch = "modernbert";
+        else if (m == "jina_reranker_v3" || m == "jina_for_ranking") cfg.arch = "qwen3";
         else cfg.arch = m;
     };
     if (text_cfg) {
@@ -2143,6 +2151,10 @@ void parse_hf_config_json(const JsonValue& root, ModelConfig& cfg) {
     read_u32("head_dim", cfg.head_dim);
     read_u32("max_position_embeddings", cfg.max_seq_len);
     read_f32("rms_norm_eps", cfg.rms_norm_eps);
+    read_f32("layer_norm_eps", cfg.layer_norm_eps);
+    if (find_cfg("rms_norm_eps") == nullptr && cfg.layer_norm_eps > 0.0f) {
+        cfg.rms_norm_eps = cfg.layer_norm_eps;
+    }
     read_f32("post_norm_eps", cfg.post_norm_eps);
     read_f32("qk_scale_factor", cfg.qk_scale_factor);
     read_f32("output_multiplier", cfg.output_multiplier);
@@ -2329,7 +2341,7 @@ void parse_hf_config_json(const JsonValue& root, ModelConfig& cfg) {
                                   s == "sparse_attention" || s == "indexed_attention" ||
                                   s == "mla" || s == "dsa" || is_msa);
             if (is_lin) any_lin = true;
-            if (s == "sliding_attention") any_win = true;
+            if (s == "sliding_attention" || s == "sliding_window_attention" || s == "local_attention") any_win = true;
             lin_vec.push_back(is_lin ? 1u : 0u);
             full_vec.push_back(is_full ? 1u : 0u);
         }
@@ -3079,6 +3091,134 @@ void parse_hf_config_json(const JsonValue& root, ModelConfig& cfg) {
         }
     }
 
+    // Encoder / Embedder / Reranker configuration (Jina-v3, Jina-Reranker-v3/v3.5, Qwen3-Embedding/Reranker, BERT/RoBERTa/XLM-R/BGE/E5/Nomic/ModernBERT)
+    {
+        std::string arch_cls;
+        if (const auto* av = root.find("architectures"); av && av->is_array() && !av->as_array().empty() && av->as_array()[0].is_string()) {
+            arch_cls = av->as_array()[0].as_string();
+        }
+        // Detect Jina Embeddings v3 (XLM-RoBERTa + RoPE + GeGLU + task-specific inline LoRA)
+        const bool has_jina_lora = (find_cfg("lora_adaptations") != nullptr && find_cfg("lora_adaptations")->is_array());
+        if (cfg.arch == "xlm-roberta" && (has_jina_lora || find_cfg("rotary_emb_base") != nullptr)) {
+            cfg.arch = "jina_v3";
+        }
+        if (cfg.arch == "bert" || cfg.arch == "roberta" || cfg.arch == "xlm-roberta") {
+            cfg.is_encoder_only = true;
+            cfg.use_bidirectional_attn = true;
+            cfg.use_layernorm = true;
+            cfg.post_layernorm = true;
+            cfg.has_abs_pos_emb = true;
+            cfg.has_embed_layernorm = true;
+            cfg.non_gated_gelu_ffn = true;
+            cfg.ffn_gelu_exact = true;
+            cfg.no_rope = true;
+            uint32_t tvs = 0u;
+            read_u32("type_vocab_size", tvs);
+            if (tvs > 0u) cfg.has_token_type_emb = true;
+            if (cfg.arch == "roberta" || cfg.arch == "xlm-roberta") {
+                uint32_t pad_id = 1u;
+                read_u32("pad_token_id", pad_id);
+                cfg.pos_emb_offset = pad_id + 1u;
+            }
+            if (const auto* ha = find_cfg("hidden_act"); ha && ha->is_string()) {
+                const auto& has = ha->as_string();
+                if (has == "gelu_new" || has == "gelu_pytorch_tanh" || has == "gelu_fast") {
+                    cfg.ffn_gelu_exact = false;
+                }
+            }
+        } else if (cfg.arch == "jina_v3" || cfg.arch == "jina_bert" || cfg.arch == "nomic_bert") {
+            cfg.is_encoder_only = true;
+            cfg.use_bidirectional_attn = true;
+            cfg.use_layernorm = true;
+            cfg.post_layernorm = true;
+            cfg.has_embed_layernorm = true;
+            cfg.no_rope = false;
+            cfg.has_abs_pos_emb = false;
+            cfg.use_gelu = true;
+            cfg.ffn_gelu_exact = true;
+            float reb = 0.0f;
+            read_f32("rotary_emb_base", reb);
+            if (reb > 0.0f) cfg.rope_theta = reb;
+            if (const auto* prf = find_cfg("rotary_emb_fraction"); prf && prf->is_number() && cfg.head_dim > 0) {
+                const float f = static_cast<float>(prf->as_double());
+                if (f > 0.0f && f < 1.0f) cfg.rope_dim = static_cast<uint32_t>(std::lround(cfg.head_dim * f));
+            }
+            if (const auto* la = find_cfg("lora_adaptations"); la && la->is_array()) {
+                cfg.lora_task_names.clear();
+                for (const auto& item : la->as_array()) {
+                    if (item.is_string()) cfg.lora_task_names.push_back(item.as_string());
+                }
+            }
+            read_u32("lora_rank", cfg.lora_rank);
+            read_f32("lora_alpha", cfg.lora_alpha);
+            if (const auto* lb = find_cfg("lora_main_params_trainable"); lb && cfg.lora_rank == 0u) {
+                cfg.lora_rank = 4u;
+            }
+            if (const auto* ha = find_cfg("hidden_act"); ha && ha->is_string() && ha->as_string() == "silu") {
+                cfg.use_gelu = false;
+            }
+        } else if (cfg.arch == "modernbert") {
+            cfg.is_encoder_only = true;
+            cfg.use_bidirectional_attn = true;
+            cfg.use_layernorm = true;
+            cfg.post_layernorm = false;
+            cfg.has_embed_layernorm = true;
+            cfg.no_rope = false;
+            cfg.has_abs_pos_emb = false;
+            cfg.use_gelu = true;
+            cfg.ffn_gelu_exact = true;
+            read_f32("norm_eps", cfg.layer_norm_eps);
+            if (cfg.layer_norm_eps > 0.0f) cfg.rms_norm_eps = cfg.layer_norm_eps;
+            float g_th = 160000.0f, l_th = 10000.0f;
+            read_f32("global_rope_theta", g_th);
+            read_f32("local_rope_theta", l_th);
+            cfg.rope_theta = g_th;
+            uint32_t loc_win = 0u, g_every = 3u;
+            read_u32("local_attention", loc_win);
+            read_u32("global_attn_every_n_layers", g_every);
+            if (loc_win > 0u) {
+                cfg.sliding_window = loc_win;
+                cfg.sliding_window_pattern = g_every;
+            }
+            if (cfg.num_layers > 0u && g_every > 0u) {
+                cfg.layer_is_full_attn.resize(cfg.num_layers, 0u);
+                cfg.layer_rope_theta.resize(cfg.num_layers, l_th);
+                for (uint32_t l = 0u; l < cfg.num_layers; ++l) {
+                    const bool full = ((l % g_every) == 0u);
+                    cfg.layer_is_full_attn[l] = full ? 1u : 0u;
+                    cfg.layer_rope_theta[l] = full ? g_th : l_th;
+                }
+            }
+        }
+
+        // Jina Reranker v3 / v3.5 (JinaForRanking / Qwen3-0.6B + 3L2G SWA/global + LBNL projector)
+        if (const auto* dv = find_cfg("doc_embed_token_id"); dv && dv->is_number()) {
+            cfg.jina_doc_emb_token_id = static_cast<int32_t>(dv->as_int());
+        } else if (const auto* dv2 = find_cfg("doc_emb_token_id"); dv2 && dv2->is_number()) {
+            cfg.jina_doc_emb_token_id = static_cast<int32_t>(dv2->as_int());
+        }
+        if (const auto* qv = find_cfg("query_embed_token_id"); qv && qv->is_number()) {
+            cfg.jina_query_emb_token_id = static_cast<int32_t>(qv->as_int());
+        } else if (const auto* qv2 = find_cfg("query_emb_token_id"); qv2 && qv2->is_number()) {
+            cfg.jina_query_emb_token_id = static_cast<int32_t>(qv2->as_int());
+        }
+        if (arch_cls.find("JinaForRanking") != std::string::npos ||
+            arch_cls.find("JinaReranker") != std::string::npos ||
+            cfg.jina_doc_emb_token_id >= 0 || cfg.jina_query_emb_token_id >= 0) {
+            cfg.is_encoder_only = true;
+            cfg.has_jina_projector = true;
+            cfg.rerank_mode = ModelConfig::RerankMode::JinaLbnl;
+        }
+        if (arch_cls.find("ForSequenceClassification") != std::string::npos) {
+            cfg.is_encoder_only = true;
+            cfg.has_classifier_head = true;
+            cfg.rerank_mode = ModelConfig::RerankMode::CrossEncoder;
+        }
+        if (const auto* md = find_cfg("matryoshka_dimensions"); md && md->is_array() && !md->as_array().empty() && md->as_array()[0].is_number()) {
+            cfg.default_embed_dim = static_cast<uint32_t>(md->as_array()[0].as_int());
+        }
+    }
+
     // Global leading dense layers & moe_layer_freq schedules (DeepSeek-V2..V4.1, Kimi-K2/K3, GLM-4.5..5.4, MiniMax-M3.1-Flash)
     if (cfg.is_moe() && cfg.num_layers > 0u && cfg.layer_moe_ffn_len.empty()) {
         const uint32_t eff_moe_ff = (cfg.moe_intermediate_size > 0u) ? cfg.moe_intermediate_size : cfg.intermediate_size;
@@ -3154,7 +3294,9 @@ void parse_hf_tokenizer_json(const JsonValue& root, TokenizerSpec& tok) {
     if (!model || !model->is_object()) return;
 
     if (const auto* t = model->find("type"); t && t->is_string()) {
-        tok.model_type = (t->as_string() == "Unigram") ? "unigram" : "bpe";
+        if (t->as_string() == "Unigram") tok.model_type = "unigram";
+        else if (t->as_string() == "WordPiece") tok.model_type = "wordpiece";
+        else tok.model_type = "bpe";
     }
 
     if (const auto* vocab = model->find("vocab")) {
@@ -4319,6 +4461,21 @@ void load_sibling_tokenizer(const std::string& dir_path, TokenizerSpec& tok, con
             if (vj) parse_vocab_merges(*vj, mtxt, tok);
         }
     }
+    if (tok.vocab.empty() && fs::exists(dir / "vocab.txt")) {
+        auto vtxt = read_text_file(dir / "vocab.txt");
+        if (vtxt) {
+            tok.model_type = "wordpiece";
+            std::size_t pos = 0;
+            while (pos < vtxt->size()) {
+                std::size_t nl = vtxt->find('\n', pos);
+                if (nl == std::string::npos) nl = vtxt->size();
+                std::string line = vtxt->substr(pos, nl - pos);
+                if (!line.empty() && line.back() == '\r') line.pop_back();
+                tok.vocab.push_back(std::move(line));
+                pos = nl + 1;
+            }
+        }
+    }
     if (fs::exists(dir / "tokenizer_config.json")) {
         auto txt = read_text_file(dir / "tokenizer_config.json");
         if (txt) {
@@ -4461,6 +4618,87 @@ StatusOr<std::unique_ptr<ModelArchive>> load_safetensors(const std::string& path
         Status st = parse_safetensors_file_raw(archive->mapped_files.back(), raw_tensors);
         if (!st) return st;
     }
+    // Auto-load Jina Reranker v3 / v3.5 sibling projector.safetensors if present and not already in shard_paths.
+    auto load_sidecar_st = [&](const fs::path& sp, const std::string& key_prefix) {
+        if (!fs::exists(sp)) return false;
+        for (const auto& existing : shard_paths) {
+            std::error_code ec;
+            if (fs::equivalent(existing, sp, ec)) return true;
+        }
+        auto mm_or = MmapFile::open(sp.string());
+        if (!mm_or) return false;
+        archive->mapped_files.push_back(std::move(*mm_or));
+        std::unordered_map<std::string, RawStTensor> sub;
+        if (!parse_safetensors_file_raw(archive->mapped_files.back(), sub)) return false;
+        for (auto& [k, v] : sub) {
+            std::string full_k = (key_prefix.empty() || k.rfind(key_prefix, 0) == 0) ? k : (key_prefix + k);
+            raw_tensors.emplace(std::move(full_k), std::move(v));
+        }
+        return true;
+    };
+    const bool loaded_jina_proj = load_sidecar_st(dir / "projector.safetensors", "projector.");
+    if (loaded_jina_proj) {
+        archive->config.has_jina_projector = true;
+        archive->config.is_encoder_only = true;
+        archive->config.rerank_mode = ModelConfig::RerankMode::JinaLbnl;
+    }
+    // Parse Sentence-Transformers modules.json / 1_Pooling/config.json / 2_Dense/model.safetensors
+    std::string st_pooling_dir = "1_Pooling";
+    std::string st_dense_dir = "2_Dense";
+    if (fs::exists(dir / "modules.json")) {
+        if (auto mtxt = read_text_file(dir / "modules.json")) {
+            if (auto mj = parse_json(*mtxt); mj && mj->is_array()) {
+                for (const auto& mod : mj->as_array()) {
+                    if (!mod.is_object()) continue;
+                    const auto* tp = mod.find("type");
+                    const auto* pp = mod.find("path");
+                    if (!tp || !tp->is_string() || !pp || !pp->is_string()) continue;
+                    if (tp->as_string().find("Pooling") != std::string::npos && !pp->as_string().empty()) {
+                        st_pooling_dir = pp->as_string();
+                    } else if (tp->as_string().find("Dense") != std::string::npos && !pp->as_string().empty()) {
+                        st_dense_dir = pp->as_string();
+                    } else if (tp->as_string().find("Normalize") != std::string::npos) {
+                        archive->config.embed_normalize = true;
+                    }
+                }
+            }
+        }
+    }
+    if (fs::exists(dir / st_pooling_dir / "config.json")) {
+        if (auto ptxt = read_text_file(dir / st_pooling_dir / "config.json")) {
+            if (auto pj = parse_json(*ptxt); pj && pj->is_object()) {
+                auto is_true = [&](const char* k) {
+                    const auto* v = pj->find(k);
+                    return v && v->is_bool() && v->as_bool();
+                };
+                if (is_true("pooling_mode_lasttoken")) {
+                    archive->config.pooling_type = ModelConfig::PoolingType::Last;
+                } else if (is_true("pooling_mode_cls_token")) {
+                    archive->config.pooling_type = ModelConfig::PoolingType::Cls;
+                } else if (is_true("pooling_mode_mean_tokens") || is_true("pooling_mode_mean_sqrt_len_tokens")) {
+                    archive->config.pooling_type = ModelConfig::PoolingType::Mean;
+                }
+                archive->config.is_encoder_only = true;
+            }
+        }
+    }
+    if (load_sidecar_st(dir / st_dense_dir / "model.safetensors", "dense_head.")) {
+        archive->config.has_dense_head = true;
+        archive->config.is_encoder_only = true;
+        if (fs::exists(dir / st_dense_dir / "config.json")) {
+            if (auto dtxt = read_text_file(dir / st_dense_dir / "config.json")) {
+                if (auto dj = parse_json(*dtxt); dj && dj->is_object()) {
+                    if (const auto* af = dj->find("activation_function"); af && af->is_string() &&
+                        af->as_string().find("Tanh") != std::string::npos) {
+                        archive->config.dense_head_use_tanh = true;
+                    }
+                    if (const auto* of = dj->find("out_features"); of && of->is_number()) {
+                        archive->config.default_embed_dim = static_cast<uint32_t>(of->as_int());
+                    }
+                }
+            }
+        }
+    }
 
     // Load config.json or params.json (NemoChonk hybrid vs Mistral native) + optional quantize_config.json.
     bool mapped_nemochonk = false;
@@ -4559,7 +4797,30 @@ StatusOr<std::unique_ptr<ModelArchive>> load_safetensors(const std::string& path
         archive->find_tensor("model.layers.0.self_attn.gate_proj.weight") != nullptr) {
         archive->config.separate_attn_gate = true;
     }
-    if (!mapped_nemochonk &&
+    if (archive->config.name.empty()) {
+        archive->config.name = dir.filename().string();
+    }
+    // Auto-detect Qwen3-Embedding (append EOS + last-token pooling) and Qwen3-Reranker (yes/no logit scoring)
+    {
+        std::string lname = archive->config.name;
+        for (char& c : lname) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        if ((archive->config.arch == "qwen3" || archive->config.arch == "qwen2") &&
+            (archive->config.pooling_type == ModelConfig::PoolingType::Last ||
+             lname.find("embedding") != std::string::npos)) {
+            archive->config.is_encoder_only = true;
+            if (archive->config.pooling_type == ModelConfig::PoolingType::Auto) {
+                archive->config.pooling_type = ModelConfig::PoolingType::Last;
+            }
+            archive->config.append_eos_for_embed = true;
+        }
+        if (archive->config.rerank_mode == ModelConfig::RerankMode::Auto &&
+            !archive->config.has_jina_projector && !archive->config.has_classifier_head &&
+            (archive->config.arch == "qwen3" || archive->config.arch == "qwen2") &&
+            lname.find("reranker") != std::string::npos) {
+            archive->config.rerank_mode = ModelConfig::RerankMode::QwenYesNo;
+        }
+    }
+    if (!mapped_nemochonk && !archive->config.is_encoder_only &&
         archive->find_tensor("lm_head.weight") == nullptr &&
         archive->find_tensor("output.weight") == nullptr) {
         archive->config.tie_word_embeddings = true;

@@ -24,10 +24,12 @@ public:
     std::vector<int32_t> encode(std::string_view text, bool add_bos = true) const;
     std::string decode(const std::vector<int32_t>& ids) const;
     std::string decode_token(int32_t id) const;
+    int32_t token_to_id(std::string_view piece) const noexcept;
 
 private:
     std::vector<int32_t> encode_bpe(std::string_view text) const;
     std::vector<int32_t> encode_unigram(std::string_view text) const;
+    std::vector<int32_t> encode_wordpiece(std::string_view text) const;
 
     std::string model_type_ = "bpe";
     std::vector<std::string> vocab_;

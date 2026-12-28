@@ -172,7 +172,8 @@ Tokenizer::Tokenizer(const TokenizerSpec& spec)
                    p == "[SYSTEM_PROMPT]" || p == "[/SYSTEM_PROMPT]" ||
                    p == "[THINK]" || p == "[/THINK]" ||
                    p == "[AVAILABLE_TOOLS]" || p == "[/AVAILABLE_TOOLS]" ||
-                   p == "[TOOL_CALLS]" || p == "[TOOL_RESULTS]" || p == "[/TOOL_RESULTS]";
+                   p == "[TOOL_CALLS]" || p == "[TOOL_RESULTS]" || p == "[/TOOL_RESULTS]" ||
+                   p == "[CLS]" || p == "[SEP]" || p == "[PAD]" || p == "[UNK]" || p == "[MASK]";
         }
         return false;
     };
@@ -393,6 +394,73 @@ std::vector<int32_t> Tokenizer::encode_unigram(std::string_view text) const {
     return ids;
 }
 
+int32_t Tokenizer::token_to_id(std::string_view piece) const noexcept {
+    if (piece.empty()) return -1;
+    auto it = piece_to_id_.find(std::string(piece));
+    if (it != piece_to_id_.end()) return it->second;
+    for (const auto& [tok, id] : special_tokens_) {
+        if (tok == piece) return id;
+    }
+    return -1;
+}
+
+std::vector<int32_t> Tokenizer::encode_wordpiece(std::string_view text) const {
+    std::vector<int32_t> ids;
+    const int32_t unk_id = [&]() -> int32_t {
+        if (auto it = piece_to_id_.find("[UNK]"); it != piece_to_id_.end()) return it->second;
+        if (auto it = piece_to_id_.find("<unk>"); it != piece_to_id_.end()) return it->second;
+        return 0;
+    }();
+    auto is_punct = [](unsigned char c) noexcept {
+        return (c >= 33 && c <= 47) || (c >= 58 && c <= 64) || (c >= 91 && c <= 96) || (c >= 123 && c <= 126);
+    };
+    const bool do_lower = (piece_to_id_.find("The") == piece_to_id_.end() && piece_to_id_.find("the") != piece_to_id_.end());
+    std::vector<std::string> words;
+    std::string cur;
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        const unsigned char c = static_cast<unsigned char>(text[i]);
+        if (c <= 32) {
+            if (!cur.empty()) { words.push_back(std::move(cur)); cur.clear(); }
+        } else if (is_punct(c)) {
+            if (!cur.empty()) { words.push_back(std::move(cur)); cur.clear(); }
+            words.emplace_back(1, static_cast<char>(c));
+        } else {
+            const char ch = (do_lower && c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : static_cast<char>(c);
+            cur.push_back(ch);
+        }
+    }
+    if (!cur.empty()) words.push_back(std::move(cur));
+
+    for (const std::string& w : words) {
+        if (auto exact = piece_to_id_.find(w); exact != piece_to_id_.end()) {
+            ids.push_back(exact->second);
+            continue;
+        }
+        std::size_t start = 0;
+        std::vector<int32_t> sub_ids;
+        bool bad = false;
+        while (start < w.size()) {
+            std::size_t end = w.size();
+            int32_t found_id = -1;
+            while (end > start) {
+                std::string cand = (start > 0 ? "##" : "") + w.substr(start, end - start);
+                auto it = piece_to_id_.find(cand);
+                if (it != piece_to_id_.end()) {
+                    found_id = it->second;
+                    break;
+                }
+                --end;
+            }
+            if (found_id < 0) { bad = true; break; }
+            sub_ids.push_back(found_id);
+            start = end;
+        }
+        if (bad) ids.push_back(unk_id);
+        else ids.insert(ids.end(), sub_ids.begin(), sub_ids.end());
+    }
+    return ids;
+}
+
 std::vector<int32_t> Tokenizer::encode(std::string_view text, bool add_bos) const {
     std::vector<int32_t> out;
     bool text_starts_with_bos = false;
@@ -414,7 +482,9 @@ std::vector<int32_t> Tokenizer::encode(std::string_view text, bool add_bos) cons
 
     auto encode_chunk = [&](std::string_view chunk) {
         if (chunk.empty()) return;
-        auto body = (model_type_ == "unigram") ? encode_unigram(chunk) : encode_bpe(chunk);
+        auto body = (model_type_ == "wordpiece") ? encode_wordpiece(chunk)
+                  : (model_type_ == "unigram")   ? encode_unigram(chunk)
+                                                 : encode_bpe(chunk);
         out.insert(out.end(), body.begin(), body.end());
     };
 

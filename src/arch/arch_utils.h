@@ -111,6 +111,50 @@ inline StatusOr<WeightBuf> arch_upload_matrix_wb(Device& dev, const WeightTensor
     return wb;
 }
 
+inline float arch_gelu_f32(float x, bool exact_erf) noexcept {
+    if (exact_erf) {
+        return 0.5f * x * (1.0f + std::erff(x * 0.7071067811865475244f));
+    }
+    constexpr float kSqrt2OverPi = 0.7978845608028654f;
+    return 0.5f * x * (1.0f + std::tanh(kSqrt2OverPi * (x + 0.044715f * x * x * x)));
+}
+
+inline void arch_gelu_f32_inplace(float* x, std::size_t n, bool exact_erf) noexcept {
+    for (std::size_t i = 0; i < n; ++i) x[i] = arch_gelu_f32(x[i], exact_erf);
+}
+
+inline void arch_l2_normalize(std::vector<float>& v) noexcept {
+    double sq = 0.0;
+    for (float x : v) sq += static_cast<double>(x) * x;
+    if (sq > 1e-24) {
+        const float inv = static_cast<float>(1.0 / std::sqrt(sq));
+        for (float& x : v) x *= inv;
+    }
+}
+
+inline float arch_cosine_similarity(const float* a, const float* b, std::size_t n) noexcept {
+    double dot = 0.0, na = 0.0, nb = 0.0;
+    for (std::size_t i = 0; i < n; ++i) {
+        dot += static_cast<double>(a[i]) * b[i];
+        na  += static_cast<double>(a[i]) * a[i];
+        nb  += static_cast<double>(b[i]) * b[i];
+    }
+    const double denom = std::sqrt(na * nb);
+    return (denom > 1e-24) ? static_cast<float>(dot / denom) : 0.0f;
+}
+
+inline void arch_linear_vec_f32(const float* x, const float* w, const float* b,
+                                float* out, uint32_t out_dim, uint32_t in_dim) noexcept {
+    for (uint32_t r = 0u; r < out_dim; ++r) {
+        const float* wr = w + static_cast<std::size_t>(r) * in_dim;
+        double acc = b ? static_cast<double>(b[r]) : 0.0;
+        for (uint32_t c = 0u; c < in_dim; ++c) {
+            acc += static_cast<double>(wr[c]) * x[c];
+        }
+        out[r] = static_cast<float>(acc);
+    }
+}
+
 inline float arch_sigmoid_f32(float x) noexcept {
     if (x >= 0.0f) {
         const float z = std::exp(-x);

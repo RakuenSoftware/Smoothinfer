@@ -406,6 +406,60 @@ void populate_config_from_meta_map(const std::unordered_map<std::string, MetaVal
         cfg.router_bias_on_logits = (it->second.as_str() == "logit");
     }
 
+    // Encoder / Embedder / Reranker GGUF metadata (llama.cpp pooling_type + BERT/RoBERTa/XLM-R/Jina/Nomic/ModernBERT/Qwen3)
+    const uint32_t gguf_pool = get_u32(p + ".pooling_type", 0);
+    switch (gguf_pool) {
+        case 1u: cfg.pooling_type = ModelConfig::PoolingType::Mean; break;
+        case 2u: cfg.pooling_type = ModelConfig::PoolingType::Cls;  break;
+        case 3u: cfg.pooling_type = ModelConfig::PoolingType::Last; break;
+        case 4u: cfg.pooling_type = ModelConfig::PoolingType::Rank; break;
+        default: break;
+    }
+    if (auto it = meta.find(p + ".attention.causal"); it != meta.end() && !it->second.as_bool(true)) {
+        cfg.use_bidirectional_attn = true;
+    }
+    const bool is_gguf_bert_like =
+        (p == "bert" || p == "bge" || p == "roberta" || p == "xlm-roberta" || p == "xlm_roberta" ||
+         p == "nomic-bert" || p == "nomic-bert-moe" || p == "jina-bert-v2" || p == "jina-bert-v3" ||
+         p == "modern-bert" || p == "modernbert" || p == "gte");
+    if (is_gguf_bert_like) {
+        cfg.is_encoder_only = true;
+        cfg.use_bidirectional_attn = true;
+        cfg.use_layernorm = true;
+        cfg.has_embed_layernorm = true;
+        if (p == "bert" || p == "bge" || p == "roberta" || p == "xlm-roberta" || p == "xlm_roberta") {
+            cfg.post_layernorm = true;
+            cfg.has_abs_pos_emb = true;
+            cfg.non_gated_gelu_ffn = true;
+            cfg.ffn_gelu_exact = true;
+            cfg.no_rope = true;
+            if (p == "roberta" || p == "xlm-roberta" || p == "xlm_roberta") {
+                cfg.pos_emb_offset = get_u32("tokenizer.ggml.padding_token_id", 1) + 1u;
+            }
+        } else if (p == "modern-bert" || p == "modernbert") {
+            cfg.post_layernorm = false;
+            cfg.no_rope = false;
+            cfg.use_gelu = true;
+            cfg.ffn_gelu_exact = true;
+        } else {
+            // nomic-bert, jina-bert-v2, jina-bert-v3, gte
+            cfg.post_layernorm = true;
+            cfg.no_rope = false;
+            cfg.use_gelu = true;
+            cfg.ffn_gelu_exact = true;
+        }
+    }
+    if (cfg.pooling_type == ModelConfig::PoolingType::Rank ||
+        (archive && (archive->find_tensor("cls.output.weight") != nullptr ||
+                     archive->find_tensor("cls.weight") != nullptr))) {
+        cfg.is_encoder_only = true;
+        cfg.has_classifier_head = true;
+        cfg.rerank_mode = ModelConfig::RerankMode::CrossEncoder;
+    } else if (p == "qwen3" && cfg.pooling_type == ModelConfig::PoolingType::Last) {
+        cfg.is_encoder_only = true;
+        cfg.append_eos_for_embed = true;
+    }
+
     // Gemma / Mistral / DeepSeek MLA / Qwen4-Exp metadata
     cfg.sliding_window = get_u32(p + ".attention.sliding_window", 0);
     cfg.attn_logit_softcapping = get_f32(p + ".attn_logit_softcapping", 0.0f);

@@ -81,6 +81,17 @@ void print_usage() {
         << "  --alias <name>        Served model ID alias (with --serve)\n"
         << "  --embed-model <path>  Optional secondary embedding model for fleet routing\n"
         << "  --embed-devices <csv> Target device IDs for the embedding model\n"
+        << "  --rerank-model <path> Optional secondary reranker model for /v1/rerank fleet routing\n"
+        << "  --rerank-devices <c>  Target device IDs for the reranker model\n"
+        << "  --embed               Run CLI embedding mode on --prompt (prints JSON vector)\n"
+        << "  --rerank              Run CLI reranking mode on --query and --doc <text> (repeatable)\n"
+        << "  --query <text>        Query text for --rerank\n"
+        << "  --doc <text>          Candidate document for --rerank (may be passed multiple times)\n"
+        << "  --pooling <mode>      Pooling mode for --embed: auto, mean, cls, last, none\n"
+        << "  --dimensions <N>      Matryoshka (MRL) embedding truncation dimension\n"
+        << "  --task <name>         Task LoRA adapter name (e.g. retrieval.query for Jina-v3)\n"
+        << "  --instruction <text>  Instruction prefix for Qwen3-Embedding / Qwen3-Reranker\n"
+        << "  --top-n <N>           Limit top-N results for --rerank\n"
         << "  --draft-model <path>  Optional draft model for heterogeneous speculative decoding\n"
         << "  --draft-devices <csv> Target device IDs for the draft model (e.g. cpu:0)\n"
         << "  --draft-k <N>         Draft tokens proposed per verify step (default: 4)\n"
@@ -304,6 +315,17 @@ int main(int argc, char** argv) {
     std::string model_alias;
     std::string embed_model_path;
     std::string embed_devices_csv;
+    std::string rerank_model_path;
+    std::string rerank_devices_csv;
+    bool cli_embed_mode = false;
+    bool cli_rerank_mode = false;
+    std::string cli_query;
+    std::vector<std::string> cli_docs;
+    std::string cli_pooling;
+    uint32_t cli_dimensions = 0u;
+    std::string cli_task;
+    std::string cli_instruction;
+    uint32_t cli_top_n = 0u;
     std::string draft_model_path;
     std::string draft_devices_csv;
     uint32_t draft_k = 4;
@@ -369,6 +391,28 @@ int main(int argc, char** argv) {
             embed_model_path = argv[++i];
         } else if (arg == "--embed-devices" && i + 1 < argc) {
             embed_devices_csv = argv[++i];
+        } else if (arg == "--rerank-model" && i + 1 < argc) {
+            rerank_model_path = argv[++i];
+        } else if (arg == "--rerank-devices" && i + 1 < argc) {
+            rerank_devices_csv = argv[++i];
+        } else if (arg == "--embed") {
+            cli_embed_mode = true;
+        } else if (arg == "--rerank") {
+            cli_rerank_mode = true;
+        } else if (arg == "--query" && i + 1 < argc) {
+            cli_query = argv[++i];
+        } else if (arg == "--doc" && i + 1 < argc) {
+            cli_docs.push_back(argv[++i]);
+        } else if (arg == "--pooling" && i + 1 < argc) {
+            cli_pooling = argv[++i];
+        } else if (arg == "--dimensions" && i + 1 < argc) {
+            cli_dimensions = static_cast<uint32_t>(std::stoul(argv[++i]));
+        } else if (arg == "--task" && i + 1 < argc) {
+            cli_task = argv[++i];
+        } else if (arg == "--instruction" && i + 1 < argc) {
+            cli_instruction = argv[++i];
+        } else if (arg == "--top-n" && i + 1 < argc) {
+            cli_top_n = static_cast<uint32_t>(std::stoul(argv[++i]));
         } else if (arg == "--draft-model" && i + 1 < argc) {
             draft_model_path = argv[++i];
         } else if (arg == "--draft-devices" && i + 1 < argc) {
@@ -664,6 +708,35 @@ int main(int argc, char** argv) {
                 return 1;
             }
         }
+        if (!rerank_model_path.empty()) {
+            auto rar_or = si::load_model_archive(rerank_model_path);
+            if (!rar_or) {
+                std::cerr << "Failed to load reranker model: " << rar_or.status().to_string() << "\n";
+                return 1;
+            }
+            std::vector<si::Device*> rcands;
+            si::PlacementOptions rpopts{};
+            if (!resolve_candidates_and_opts(rerank_devices_csv, "", rcands, rpopts)) return 1;
+            auto rplan_or = si::PlacementPlanner::plan((*rar_or)->config, rcands, rpopts);
+            if (!rplan_or) {
+                std::cerr << "Reranker placement failed: " << rplan_or.status().to_string() << "\n";
+                return 1;
+            }
+            auto rm_or = si::TransformerModel::load(**rar_or, *rplan_or, max_seq_len);
+            if (!rm_or) {
+                std::cerr << "Reranker load failed: " << rm_or.status().to_string() << "\n";
+                return 1;
+            }
+            std::string cleaned_rp = rerank_model_path;
+            while (cleaned_rp.size() > 1 && cleaned_rp.back() == '/') cleaned_rp.pop_back();
+            const std::string rid = std::filesystem::path(cleaned_rp).stem().string();
+            std::cout << "Loaded reranker model '" << rid << "'\n" << rplan_or->summary();
+            st = scheduler.add_model(rid, "rerank", std::move(*rm_or));
+            if (!st) {
+                std::cerr << st.to_string() << "\n";
+                return 1;
+            }
+        }
 
         si::ApiRouter router(registry, scheduler);
         if (!unix_socket_path.empty()) {
@@ -698,7 +771,7 @@ int main(int argc, char** argv) {
         if (!unix_socket_path.empty()) {
             std::cout << " unix://" << unix_socket_path;
         }
-        std::cout << "\n  OpenAI:       /v1/chat/completions, /v1/completions, /v1/embeddings, /v1/models"
+        std::cout << "\n  OpenAI:       /v1/chat/completions, /v1/completions, /v1/embeddings, /v1/rerank, /v1/models"
                   << "\n  Anthropic:    /v1/messages"
                   << "\n  Aimee Native: /v1/native/banks, /v1/native/banks/delete (native_bank_id)"
                   << "\n  Ops:          /health, /metrics, /v1/devices\n" << std::flush;
@@ -823,6 +896,52 @@ int main(int argc, char** argv) {
         }
         model.attach_control_vector(*cv_or);
     }
+    if (cli_embed_mode) {
+        std::string txt = cli_instruction.empty() ? prompt : ("Instruct: " + cli_instruction + "\nQuery: " + prompt);
+        std::vector<int32_t> eids = model.tokenizer().encode(txt, !mc.use_bidirectional_attn && !mc.append_eos_for_embed);
+        if (mc.use_bidirectional_attn) {
+            const int32_t cls_id = model.tokenizer().token_to_id("[CLS]") >= 0
+                ? model.tokenizer().token_to_id("[CLS]") : model.tokenizer().token_to_id("<s>");
+            const int32_t sep_id = model.tokenizer().token_to_id("[SEP]") >= 0
+                ? model.tokenizer().token_to_id("[SEP]") : model.tokenizer().token_to_id("</s>");
+            if (cls_id >= 0 && (eids.empty() || eids.front() != cls_id)) eids.insert(eids.begin(), cls_id);
+            if (sep_id >= 0 && (eids.empty() || eids.back() != sep_id)) eids.push_back(sep_id);
+        }
+        si::TransformerModel::EmbedOptions eo;
+        if (cli_pooling == "mean") eo.pooling = si::ModelConfig::PoolingType::Mean;
+        else if (cli_pooling == "cls") eo.pooling = si::ModelConfig::PoolingType::Cls;
+        else if (cli_pooling == "last") eo.pooling = si::ModelConfig::PoolingType::Last;
+        else if (cli_pooling == "none") eo.pooling = si::ModelConfig::PoolingType::None;
+        eo.dimensions = cli_dimensions;
+        eo.task = cli_task;
+        auto eout_or = model.embed_ex(eids, eo);
+        if (!eout_or) { std::cerr << "Embedding failed: " << eout_or.status().to_string() << "\n"; return 1; }
+        std::cout << "[";
+        for (std::size_t i = 0; i < eout_or->embedding.size(); ++i) {
+            if (i > 0) std::cout << ",";
+            std::cout << std::fixed << std::setprecision(6) << eout_or->embedding[i];
+        }
+        std::cout << "]\n";
+        return 0;
+    }
+    if (cli_rerank_mode) {
+        if (cli_query.empty() || cli_docs.empty()) {
+            std::cerr << "--rerank requires --query <text> and at least one --doc <text>\n";
+            return 1;
+        }
+        si::TransformerModel::RerankOptions ro;
+        ro.instruction = cli_instruction;
+        ro.top_n = cli_top_n;
+        ro.task = cli_task;
+        auto rout_or = model.rerank(cli_query, cli_docs, ro);
+        if (!rout_or) { std::cerr << "Rerank failed: " << rout_or.status().to_string() << "\n"; return 1; }
+        for (const auto& item : rout_or->results) {
+            std::cout << "[" << item.index << "] score=" << std::fixed << std::setprecision(6)
+                      << item.score << " | " << cli_docs[item.index] << "\n";
+        }
+        return 0;
+    }
+
     const auto prompt_ids = model.tokenizer().encode(prompt, ar.tokenizer.add_bos);
     if (prompt_ids.empty()) {
         std::cerr << "Tokenizer produced empty prompt token sequence\n";

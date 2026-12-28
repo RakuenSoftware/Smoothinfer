@@ -229,6 +229,26 @@ StatusOr<EmbeddingResult> FleetScheduler::run_embedding(EmbeddingRequest req) {
     return fut.get();
 }
 
+StatusOr<RerankResult> FleetScheduler::run_rerank(RerankRequest req) {
+    ModelSlot* slot = resolve_slot(req.model_id, "rerank");
+    if (!slot) {
+        return Status::not_found("No model loaded in Smoothinfer fleet");
+    }
+
+    auto task = std::make_unique<PendingTask>();
+    task->kind = TaskKind::Rerank;
+    task->rerank_req = std::move(req);
+    auto fut = task->rerank_promise.get_future();
+
+    {
+        std::lock_guard<std::mutex> lock(slot->mu);
+        if (slot->stop) return Status::internal("Model scheduler is shutting down");
+        slot->queue.push_back(std::move(task));
+    }
+    slot->cv.notify_one();
+    return fut.get();
+}
+
 StatusOr<SessionSlotInfo> FleetScheduler::prepare_native_bank(const std::string& model_id,
                                                               const std::string& bank_id,
                                                               const std::string& revision,
@@ -346,6 +366,12 @@ void FleetScheduler::worker_loop(ModelSlot* slot) {
                 requests_total_.fetch_add(1, std::memory_order_relaxed);
                 requests_active_.fetch_add(1, std::memory_order_relaxed);
                 task->emb_promise.set_value(execute_embedding(*slot, task->emb_req));
+                requests_active_.fetch_sub(1, std::memory_order_relaxed);
+                break;
+            case TaskKind::Rerank:
+                requests_total_.fetch_add(1, std::memory_order_relaxed);
+                requests_active_.fetch_add(1, std::memory_order_relaxed);
+                task->rerank_promise.set_value(execute_rerank(*slot, task->rerank_req));
                 requests_active_.fetch_sub(1, std::memory_order_relaxed);
                 break;
             case TaskKind::Warmup:
@@ -782,22 +808,68 @@ StatusOr<EmbeddingResult> FleetScheduler::execute_embedding(ModelSlot& slot,
     res.model_id = slot.id;
     res.embeddings.reserve(req.inputs.size());
 
-    for (const auto& text : req.inputs) {
+    const int32_t cls_tok = model.tokenizer().valid()
+        ? (model.tokenizer().token_to_id("[CLS]") >= 0 ? model.tokenizer().token_to_id("[CLS]") : model.tokenizer().token_to_id("<s>"))
+        : -1;
+    const int32_t sep_tok = model.tokenizer().valid()
+        ? (model.tokenizer().token_to_id("[SEP]") >= 0 ? model.tokenizer().token_to_id("[SEP]") : model.tokenizer().token_to_id("</s>"))
+        : -1;
+
+    TransformerModel::EmbedOptions eopts;
+    eopts.pooling = req.pooling;
+    eopts.dimensions = req.dimensions;
+    eopts.normalize = req.normalize;
+    eopts.task = req.task;
+
+    for (const auto& raw_text : req.inputs) {
+        std::string text = req.instruction.empty()
+            ? raw_text
+            : ("Instruct: " + req.instruction + "\nQuery: " + raw_text);
         std::vector<int32_t> ids;
         if (model.tokenizer().valid()) {
-            ids = model.tokenizer().encode(text, true);
+            if (cfg.use_bidirectional_attn) {
+                auto body = model.tokenizer().encode(text, false);
+                if (cls_tok >= 0 && (body.empty() || body.front() != cls_tok)) ids.push_back(cls_tok);
+                ids.insert(ids.end(), body.begin(), body.end());
+                if (sep_tok >= 0 && (ids.empty() || ids.back() != sep_tok)) ids.push_back(sep_tok);
+            } else {
+                ids = model.tokenizer().encode(text, !cfg.append_eos_for_embed);
+            }
         }
         if (ids.empty()) {
             ids.push_back(std::clamp<int32_t>(cfg.bos_token_id, 0,
                                               static_cast<int32_t>(cfg.vocab_size - 1)));
         }
-        res.prompt_tokens += static_cast<uint32_t>(ids.size());
-        prompt_tokens_total_.fetch_add(ids.size(), std::memory_order_relaxed);
 
-        auto emb_or = model.embed(ids);
+        auto emb_or = model.embed_ex(ids, eopts);
         if (!emb_or) return emb_or.status();
-        res.embeddings.push_back(std::move(*emb_or));
+        res.prompt_tokens += emb_or->num_tokens;
+        prompt_tokens_total_.fetch_add(emb_or->num_tokens, std::memory_order_relaxed);
+        res.embeddings.push_back(std::move(emb_or->embedding));
+        if (!emb_or->token_embeddings.empty()) {
+            res.token_embeddings.push_back(std::move(emb_or->token_embeddings));
+        }
     }
+    return res;
+}
+
+StatusOr<RerankResult> FleetScheduler::execute_rerank(ModelSlot& slot,
+                                                      RerankRequest& req) {
+    TransformerModel& model = *slot.model;
+    TransformerModel::RerankOptions ropts;
+    ropts.mode = req.mode;
+    ropts.instruction = req.instruction;
+    ropts.top_n = req.top_n;
+    ropts.task = req.task;
+
+    auto out_or = model.rerank(req.query, req.documents, ropts);
+    if (!out_or) return out_or.status();
+
+    prompt_tokens_total_.fetch_add(out_or->total_tokens, std::memory_order_relaxed);
+    RerankResult res;
+    res.model_id = slot.id;
+    res.results = std::move(out_or->results);
+    res.total_tokens = out_or->total_tokens;
     return res;
 }
 

@@ -60,6 +60,8 @@ struct ModelConfig {
 
     enum class FfnActKind : uint8_t { SwiGLU = 0, GeGLU = 1, SiTU = 2, SwiGLUOAI = 3 };
     enum class MoEGatingFunc : uint8_t { Softmax = 0, Sigmoid = 1, SqrtSoftplus = 2 };
+    enum class PoolingType : uint8_t { Auto = 0, None = 1, Mean = 2, Cls = 3, Last = 4, Rank = 5 };
+    enum class RerankMode : uint8_t { Auto = 0, CrossEncoder = 1, QwenYesNo = 2, JinaLbnl = 3, BiEncoder = 4 };
 
     // Gemma / Mistral / Muse Glimmer architecture extensions
     bool use_gelu = false;                 // GeGLU activation (Gemma 2/3/4)
@@ -240,6 +242,34 @@ struct ModelConfig {
     uint32_t fp8_block_r = 128;
     uint32_t fp8_block_c = 128;
 
+    // Encoder / Embedder / Reranker metadata (Jina-v3/v3.5/v5, Qwen3-Embedding/Reranker, BERT/RoBERTa/XLM-R/BGE/E5/Nomic/ModernBERT)
+    PoolingType pooling_type = PoolingType::Auto;
+    RerankMode rerank_mode = RerankMode::Auto;
+    bool is_encoder_only = false;          // Encoder/embedder/reranker: lm_head optional
+    bool use_bidirectional_attn = false;   // Non-causal bidirectional self-attention (causal = false)
+    bool use_layernorm = false;            // Standard LayerNorm (mean-centered + bias) instead of RMSNorm
+    bool post_layernorm = false;           // Post-LN residual: x = LN(x + sublayer(x)) (BERT/RoBERTa/XLM-R/Jina-v3)
+    bool has_abs_pos_emb = false;          // Learned absolute position embeddings (position_embd.weight)
+    uint32_t pos_emb_offset = 0;           // RoBERTa/XLM-R pad_token_id + 1 offset into position_embd
+    bool has_token_type_emb = false;       // Learned token_type_embd.weight (segment embeddings)
+    bool has_embed_layernorm = false;      // Post-embedding LayerNorm (embeddings.LayerNorm / emb_ln)
+    bool non_gated_gelu_ffn = false;       // Standard 2-linear GELU FFN: down(gelu(up(x)+b_up))+b_down
+    bool ffn_gelu_exact = false;           // Exact erf GELU (BERT/RoBERTa/Jina-v3) vs tanh approx GELU
+    bool embed_normalize = true;           // Default L2-normalize pooled embeddings
+    bool append_eos_for_embed = false;     // Qwen3-Embedding appends EOS before last-token pooling
+    uint32_t default_embed_dim = 0;        // Optional default MRL/dense output dim
+    std::vector<std::string> lora_task_names; // Jina-Embeddings-v3 inline task LoRA adapters
+    float lora_alpha = 1.0f;               // Jina-v3 inline LoRA alpha (effective scale = alpha / rank)
+    uint32_t lora_rank = 0;
+    int32_t jina_doc_emb_token_id = -1;    // Jina Reranker v3/v3.5 <|doc_emb|> token ID
+    int32_t jina_query_emb_token_id = -1;  // Jina Reranker v3/v3.5 <|query_emb|> token ID
+    bool jina_projector_use_gelu = false;  // Jina Reranker v3/v3.5 projector uses ReLU (default) or GELU
+    bool dense_head_use_tanh = false;      // Sentence-Transformers 2_Dense optional Tanh activation
+    bool has_dense_head = false;           // Post-pooling Dense head (2_Dense/model.safetensors)
+    bool has_classifier_head = false;      // Cross-encoder classifier/score/cls.output head
+    bool has_jina_projector = false;       // Jina Reranker v3/v3.5 2-layer MLP projector
+    std::string default_rerank_instruction; // Optional default rerank instruction (Qwen3-Reranker)
+
     int32_t bos_token_id = 1;
     int32_t eos_token_id = 2;
     std::vector<int32_t> eos_token_ids;    // Additional stop/EOS token IDs (Llama-3 eot_id, Qwen im_end, Gemma end_of_turn)
@@ -253,6 +283,14 @@ struct ModelConfig {
     }
 
     bool is_moe() const noexcept { return num_experts > 0 && num_experts_per_tok > 0; }
+    bool is_causal_attn() const noexcept { return !use_bidirectional_attn; }
+    float effective_layer_norm_eps() const noexcept { return layer_norm_eps > 0.0f ? layer_norm_eps : rms_norm_eps; }
+    PoolingType effective_pooling_type() const noexcept {
+        if (pooling_type != PoolingType::Auto) return pooling_type;
+        if (append_eos_for_embed) return PoolingType::Last;
+        if (has_classifier_head && use_bidirectional_attn) return PoolingType::Cls;
+        return PoolingType::Mean;
+    }
     bool is_mla() const noexcept { return kv_lora_rank > 0; }
     bool is_hc() const noexcept { return hc_count > 1 && !is_hy4_flash() && !hc_mhc; }
     bool is_mhc() const noexcept { return hc_count > 1 && hc_mhc; }
