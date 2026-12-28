@@ -836,6 +836,67 @@ int main() {
                 SI_CHECK(md < 1e-4f);
             }
         }
+        // DP4A MoE regression: all-IQ4_XS (M=7, gelu, acc=1) and IQ3_XXS+IQ4_XS (M=3, acc=1)
+        for (uint32_t Mm : {3u, 7u}) {
+            const uint32_t Hm = 256u, FFm = 256u, Em = 4u, Km = 2u;
+            auto hx = make_random(Mm * Hm, 911u + Mm);
+            auto hrl = make_random(Mm * Em, 912u + Mm);
+            auto ho0 = make_random(Mm * Hm, 916u + Mm);
+            auto pack_iq = [](si::DType dt, uint32_t rows, uint32_t cols, uint32_t seed) {
+                const std::size_t rb = si::dtype_nbytes(dt, cols);
+                std::vector<uint8_t> out(static_cast<std::size_t>(rows) * rb);
+                uint32_t s = seed * 2654435761u + 17u;
+                for (auto& b : out) { s = s * 1664525u + 1013904223u; b = static_cast<uint8_t>((s >> 24) & 0xFFu); }
+                const std::size_t nb = cols / 256u;
+                const std::size_t bs = (dt == si::DType::IQ3_XXS) ? 98u : 136u;
+                const uint16_t d16 = si::f32_to_f16(0.015f);
+                for (std::size_t r = 0; r < rows; ++r)
+                    for (std::size_t b = 0; b < nb; ++b)
+                        std::memcpy(out.data() + r * rb + b * bs, &d16, 2);
+                return out;
+            };
+            const si::DType gdt = (Mm == 7u) ? si::DType::IQ4_XS : si::DType::IQ3_XXS;
+            auto hgq = pack_iq(gdt, Em * FFm, Hm, 913u + Mm);
+            auto huq = pack_iq(si::DType::IQ4_XS, Em * FFm, Hm, 914u + Mm);
+            auto hdq = pack_iq(si::DType::IQ4_XS, Em * Hm, FFm, 915u + Mm);
+
+            auto cx = *cpu->allocate(hx.size() * 4), crl = *cpu->allocate(hrl.size() * 4);
+            auto cg = *cpu->allocate(hgq.size()), cu = *cpu->allocate(huq.size()), cd = *cpu->allocate(hdq.size()), co = *cpu->allocate(ho0.size() * 4);
+            auto vx = *vk->allocate(hx.size() * 4), vrl = *vk->allocate(hrl.size() * 4);
+            auto vg = *vk->allocate(hgq.size()), vu = *vk->allocate(huq.size()), vd = *vk->allocate(hdq.size()), vo = *vk->allocate(ho0.size() * 4);
+            SI_CHECK(cpu->copy_to_device(*cx, 0, hx.data(), hx.size() * 4).is_ok());
+            SI_CHECK(cpu->copy_to_device(*crl, 0, hrl.data(), hrl.size() * 4).is_ok());
+            SI_CHECK(cpu->copy_to_device(*cg, 0, hgq.data(), hgq.size()).is_ok());
+            SI_CHECK(cpu->copy_to_device(*cu, 0, huq.data(), huq.size()).is_ok());
+            SI_CHECK(cpu->copy_to_device(*cd, 0, hdq.data(), hdq.size()).is_ok());
+            SI_CHECK(cpu->copy_to_device(*co, 0, ho0.data(), ho0.size() * 4).is_ok());
+            SI_CHECK(vk->copy_to_device(*vx, 0, hx.data(), hx.size() * 4).is_ok());
+            SI_CHECK(vk->copy_to_device(*vrl, 0, hrl.data(), hrl.size() * 4).is_ok());
+            SI_CHECK(vk->copy_to_device(*vg, 0, hgq.data(), hgq.size()).is_ok());
+            SI_CHECK(vk->copy_to_device(*vu, 0, huq.data(), huq.size()).is_ok());
+            SI_CHECK(vk->copy_to_device(*vd, 0, hdq.data(), hdq.size()).is_ok());
+            SI_CHECK(vk->copy_to_device(*vo, 0, ho0.data(), ho0.size() * 4).is_ok());
+
+            const si::MoeFusedParams mp{
+                .M = Mm, .H = Hm, .FF = FFm, .num_experts = Em, .top_k = Km,
+                .norm_topk_prob = true, .gelu = (Mm == 7u),
+                .gate_dtype = gdt, .up_dtype = si::DType::IQ4_XS, .down_dtype = si::DType::IQ4_XS,
+                .accumulate_out = true
+            };
+            SI_CHECK(cpu->op_moe_fused_ffn(cs, *cx, *crl, *cg, *cu, *cd, *co, mp).is_ok());
+            SI_CHECK(vk->op_moe_fused_ffn(vs, *vx, *vrl, *vg, *vu, *vd, *vo, mp).is_ok());
+            std::vector<float> oc(Mm * Hm), ov(Mm * Hm);
+            SI_CHECK(cpu->copy_from_device(oc.data(), *co, 0, oc.size() * 4).is_ok());
+            SI_CHECK(vk->copy_from_device(ov.data(), *vo, 0, ov.size() * 4).is_ok());
+            double d2 = 0.0, r2 = 0.0;
+            for (std::size_t i = 0; i < oc.size(); ++i) {
+                const double df = static_cast<double>(ov[i]) - static_cast<double>(oc[i]);
+                d2 += df * df; r2 += static_cast<double>(oc[i]) * static_cast<double>(oc[i]);
+            }
+            const double rel = std::sqrt(d2) / std::max(1e-6, std::sqrt(r2));
+            std::cout << "  [parity OK] op_moe_fused_ffn(dp4a,M=" << Mm << ",gelu=" << (Mm == 7u ? 1 : 0) << ",acc=1) rel_l2=" << rel << "\n";
+            SI_CHECK(rel < 2.0e-2);
+        }
     }
 
     std::cout << "PASS test_vulkan_parity\n";

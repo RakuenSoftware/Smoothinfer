@@ -701,4 +701,22 @@ inline void arch_msa_select_blocks_f32(const float* q_t, const float* k_cache,
     }
 }
 
+// Zero-copy host-pointer view over a slice of a Unified-G1 mapped GPU buffer so a coherent CPU
+// device can execute concurrently on the exact same DDR5 pages with zero extra RAM or memcpy.
+class HostViewBuffer final : public Buffer {
+public:
+    HostViewBuffer(Device& dev, void* ptr, std::size_t bytes)
+        : dev_(dev), ptr_(ptr), bytes_(bytes) {}
+    Device& device() const noexcept override { return dev_; }
+    std::size_t size_bytes() const noexcept override { return bytes_; }
+    MemDomain domain() const noexcept override { return MemDomain::UnifiedShared; }
+    void* host_ptr() const noexcept override { return ptr_; }
+    void* native_handle() const noexcept override { return ptr_; }
+
+private:
+    Device& dev_;
+    void* ptr_ = nullptr;
+    std::size_t bytes_ = 0;
+};
+
 } // namespace si

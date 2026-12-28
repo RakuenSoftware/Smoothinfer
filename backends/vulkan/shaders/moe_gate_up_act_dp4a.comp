@@ -1,0 +1,99 @@
+#version 450
+#extension GL_GOOGLE_include_directive : enable
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_integer_dot_product : require
+
+// Hardware DP4A Stacked-Expert Quantized Fused Gate + Up + SiLU/GeLU (IQ3_XXS / IQ4_XS / Q8_0):
+// - Reads planar int8x4 Q8_1 activations (4x smaller activation traffic than FP32) + hardware dp4a!
+// - 2 output rows per subgroup (2 * local_size_y rows/WG), SIMD8/16/32/64 via local_size_x_id=1.
+layout(local_size_x = 32, local_size_x_id = 1, local_size_y = 4, local_size_y_id = 4, local_size_z = 1) in;
+layout(constant_id = 2) const uint SPEC_GATE_DT = 0u;
+layout(constant_id = 3) const uint SPEC_UP_DT   = 0u;
+
+layout(set = 0, binding = 0) readonly buffer BufXq     { uvec4 Xq4[]; };
+layout(set = 0, binding = 1) readonly buffer BufXd     { float Xd[]; };
+layout(set = 0, binding = 2) readonly buffer BufTopIds { int   TopIds[]; };
+layout(set = 0, binding = 3) readonly buffer BufGate   { uint  Gate[]; };
+layout(set = 0, binding = 4) readonly buffer BufUp     { uint  Up[]; };
+layout(set = 0, binding = 5) writeonly buffer BufAct   { float Act[]; };
+layout(set = 0, binding = 6) readonly buffer BufLut    { uint  LUT[]; };
+
+layout(push_constant) uniform Push {
+    uint M;
+    uint H;
+    uint FF;
+    uint top_k;
+    uint gate_dt;
+    uint up_dt;
+    uint use_gelu;
+} pc;
+
+shared uint sGrid[256];
+shared uint sKsign[32];
+shared uint sIq4Pair[256];
+
+#define SI_VK_MOE_QUANT_UNIT
+#define SI_VK_MOE_DP4A_UNIT
+#include "quant_common.glsl"
+
+SI_DEFINE_DP4A_MOE_UNIT_DOT(dot_gate_dp4a, Gate)
+SI_DEFINE_DP4A_MOE_UNIT_DOT(dot_up_dp4a, Up)
+
+void main() {
+    const uint gate_dt = (SPEC_GATE_DT != 0u) ? SPEC_GATE_DT : pc.gate_dt;
+    const uint up_dt   = (SPEC_UP_DT   != 0u) ? SPEC_UP_DT   : pc.up_dt;
+    uint lane = gl_LocalInvocationID.x;
+    uint ly   = gl_LocalInvocationID.y;
+    const bool need_iq3 = (gate_dt == 22u || up_dt == 22u);
+    const bool need_iq4 = (gate_dt == 16u || up_dt == 16u);
+    SI_LOAD_DP4A_MOE_LUTS(need_iq3, need_iq4, lane, ly);
+
+    uint n0 = (gl_WorkGroupID.x * gl_WorkGroupSize.y + ly) * 2u;
+    uint k  = gl_WorkGroupID.y;
+    uint m  = gl_WorkGroupID.z;
+    if (n0 >= pc.FF || k >= pc.top_k || m >= pc.M) return;
+
+    bool has1    = (n0 + 1u < pc.FF);
+    uint out_row = (m * pc.top_k + k) * pc.FF;
+    int  eid     = TopIds[m * pc.top_k + k];
+    if (eid < 0) {
+        if (lane == 0u) {
+            Act[out_row + n0] = 0.0;
+            if (has1) Act[out_row + n0 + 1u] = 0.0;
+        }
+        return;
+    }
+
+    uint g_rb = quant_row_bytes(gate_dt, pc.H);
+    uint u_rb = quant_row_bytes(up_dt, pc.H);
+    uint g_base0 = (uint(eid) * pc.FF + n0) * g_rb;
+    uint g_base1 = has1 ? (g_base0 + g_rb) : g_base0;
+    uint u_base0 = (uint(eid) * pc.FF + n0) * u_rb;
+    uint u_base1 = has1 ? (u_base0 + u_rb) : u_base0;
+
+    uint n_units = pc.H >> 5u;
+    uint xd_row  = m * n_units;
+    uint xq_row  = xd_row << 1u;
+
+    float ag0 = 0.0, au0 = 0.0, ag1 = 0.0, au1 = 0.0;
+    for (uint unit = lane; unit < n_units; unit += gl_WorkGroupSize.x) {
+        uint qb   = xq_row + (unit << 1u);
+        uvec4 av0 = Xq4[qb + 0u];
+        uvec4 av1 = Xq4[qb + 1u];
+        float da  = Xd[xd_row + unit];
+        ag0 += dot_gate_dp4a(gate_dt, g_base0, unit, av0, av1, da);
+        au0 += dot_up_dp4a(up_dt, u_base0, unit, av0, av1, da);
+        ag1 += dot_gate_dp4a(gate_dt, g_base1, unit, av0, av1, da);
+        au1 += dot_up_dp4a(up_dt, u_base1, unit, av0, av1, da);
+    }
+
+    float g0 = subgroupAdd(ag0);
+    float u0 = subgroupAdd(au0);
+    float g1 = subgroupAdd(ag1);
+    float u1 = subgroupAdd(au1);
+
+    if (lane == 0u) {
+        Act[out_row + n0] = act_gate_mul(g0, u0, pc.use_gelu);
+        if (has1) Act[out_row + n0 + 1u] = act_gate_mul(g1, u1, pc.use_gelu);
+    }
+}

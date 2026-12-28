@@ -1,0 +1,85 @@
+#version 450
+#extension GL_GOOGLE_include_directive : enable
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_integer_dot_product : require
+
+// Hardware DP4A Stacked-Expert Quantized Down-Proj + Weighted Top-K Reduction (IQ3_XXS / IQ4_XS / Q8_0):
+// - Reads planar int8x4 Q8_1 activations + hardware dp4a!
+layout(local_size_x = 32, local_size_x_id = 1, local_size_y = 4, local_size_y_id = 4, local_size_z = 1) in;
+layout(constant_id = 2) const uint SPEC_DOWN_DT = 0u;
+
+layout(set = 0, binding = 0) readonly buffer BufActQ   { uvec4 ActQ4[]; };
+layout(set = 0, binding = 1) readonly buffer BufActD   { float ActD[]; };
+layout(set = 0, binding = 2) readonly buffer BufTopIds { int   TopIds[]; };
+layout(set = 0, binding = 3) readonly buffer BufTopW   { float TopW[]; };
+layout(set = 0, binding = 4) readonly buffer BufDown   { uint  Down[]; };
+layout(set = 0, binding = 5) buffer BufOut             { float Out[]; };
+layout(set = 0, binding = 6) readonly buffer BufLut    { uint  LUT[]; };
+
+layout(push_constant) uniform Push {
+    uint M;
+    uint H;
+    uint FF;
+    uint top_k;
+    uint down_dt;
+    uint accumulate;
+} pc;
+
+shared uint sGrid[256];
+shared uint sKsign[32];
+shared uint sIq4Pair[256];
+
+#define SI_VK_MOE_QUANT_UNIT
+#define SI_VK_MOE_DP4A_UNIT
+#include "quant_common.glsl"
+
+SI_DEFINE_DP4A_MOE_UNIT_DOT(dot_down_dp4a, Down)
+
+void main() {
+    const uint down_dt = (SPEC_DOWN_DT != 0u) ? SPEC_DOWN_DT : pc.down_dt;
+    uint lane = gl_LocalInvocationID.x;
+    uint ly   = gl_LocalInvocationID.y;
+    const bool need_iq3 = (down_dt == 22u);
+    const bool need_iq4 = (down_dt == 16u);
+    SI_LOAD_DP4A_MOE_LUTS(need_iq3, need_iq4, lane, ly);
+
+    uint n0 = (gl_WorkGroupID.x * gl_WorkGroupSize.y + ly) * 2u;
+    uint m  = gl_WorkGroupID.y;
+    if (n0 >= pc.H || m >= pc.M) return;
+
+    bool has1    = (n0 + 1u < pc.H);
+    uint d_rb    = quant_row_bytes(down_dt, pc.FF);
+    uint n_units = pc.FF >> 5u;
+
+    float tot0 = 0.0, tot1 = 0.0;
+    for (uint k = 0u; k < pc.top_k; ++k) {
+        int eid = TopIds[m * pc.top_k + k];
+        if (eid < 0) continue;
+        float ew   = TopW[m * pc.top_k + k];
+        uint base0 = (uint(eid) * pc.H + n0) * d_rb;
+        uint base1 = has1 ? (base0 + d_rb) : base0;
+        uint ad_row = (m * pc.top_k + k) * n_units;
+        uint aq_row = ad_row << 1u;
+
+        float acc0 = 0.0, acc1 = 0.0;
+        for (uint unit = lane; unit < n_units; unit += gl_WorkGroupSize.x) {
+            uint qb   = aq_row + (unit << 1u);
+            uvec4 av0 = ActQ4[qb + 0u];
+            uvec4 av1 = ActQ4[qb + 1u];
+            float da  = ActD[ad_row + unit];
+            acc0 += dot_down_dp4a(down_dt, base0, unit, av0, av1, da);
+            acc1 += dot_down_dp4a(down_dt, base1, unit, av0, av1, da);
+        }
+        tot0 = fma(ew, subgroupAdd(acc0), tot0);
+        tot1 = fma(ew, subgroupAdd(acc1), tot1);
+    }
+
+    if (lane == 0u) {
+        uint idx0 = m * pc.H + n0;
+        Out[idx0] = (pc.accumulate != 0u) ? (Out[idx0] + tot0) : tot0;
+        if (has1) {
+            uint idx1 = idx0 + 1u;
+            Out[idx1] = (pc.accumulate != 0u) ? (Out[idx1] + tot1) : tot1;
+        }
+    }
+}
