@@ -946,9 +946,10 @@ public:
             const auto* rl_all = static_cast<const float*>(router_logits.host_ptr());
             const auto* bias_p = router_bias ? static_cast<const float*>(router_bias->host_ptr()) : nullptr;
             if (!rl_all) return Status::invalid_argument("cpu:0 op_moe_fused_ffn null router_logits");
-            std::vector<std::pair<float, uint32_t>> scored;
-            scored.reserve(E);
-            std::vector<float> probs(E);
+            static thread_local std::vector<std::pair<float, uint32_t>> scored;
+            static thread_local std::vector<float> probs;
+            if (scored.capacity() < E) scored.reserve(E);
+            if (probs.size() < E) probs.resize(E);
             for (uint32_t m = 0u; m < M; ++m) {
                 const float* rl = rl_all + static_cast<std::size_t>(m) * E;
                 scored.clear();
@@ -1015,9 +1016,9 @@ public:
             return false;
         };
 
-        auto dot_x4 = [](DType dt, const float* af, const BlockQ8_1* aq,
-                         const uint8_t* base, std::size_t rb, uint32_t r0, uint32_t k,
-                         float o4[4]) noexcept {
+        auto dot_x4 = [&](DType dt, const float* af, const BlockQ8_1* aq,
+                          const uint8_t* base, std::size_t rb, uint32_t r0, uint32_t k,
+                          float o4[4]) noexcept {
             const uint8_t* p0 = base + static_cast<std::size_t>(r0) * rb;
             const uint8_t* p1 = p0 + rb;
             const uint8_t* p2 = p1 + rb;
@@ -1030,8 +1031,7 @@ public:
                 vec_dot_mxfp4_q8_1_x4(aq, p0, p1, p2, p3, k, o4);
                 return;
             }
-            if (aq && (dt == DType::Q8_0 || dt == DType::Q4_0 || dt == DType::Q4_K || dt == DType::Q5_K || dt == DType::Q6_K || dt == DType::IQ3_XXS || dt == DType::IQ4_XS) &&
-                (k % dtype_block_elements(dt)) == 0u &&
+            if (aq && uses_q8_act(dt, k) &&
                 vec_dot_q8_1_quant_x4_simd(dt, aq, p0, p1, p2, p3, k, o4)) {
                 return;
             }

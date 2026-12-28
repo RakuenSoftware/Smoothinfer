@@ -692,17 +692,19 @@ public:
                 }
             }
             if (has_fp16_mrow_) {
-                for (uint32_t m_spec = 4u; m_spec <= 8u; ++m_spec) {
-                    const auto sc = std::initializer_list<std::pair<uint32_t, uint32_t>>{{0u, m_spec}, {1u, mrow_sg_}};
-                    if (!create_pipeline(spirv::gemm_quant_q8_0_mrow_spv, spirv::gemm_quant_q8_0_mrow_spv_words, 3, 24, pipe_gemm_quant_q8_0_mrow_[m_spec - 4u], mrow_sg_, sc) ||
-                        !create_pipeline(spirv::gemm_quant_q4_k_mrow_spv, spirv::gemm_quant_q4_k_mrow_spv_words, 3, 24, pipe_gemm_quant_q4_k_mrow_[m_spec - 4u], mrow_sg_, sc) ||
-                        !create_pipeline(spirv::gemm_quant_q5_k_mrow_spv, spirv::gemm_quant_q5_k_mrow_spv_words, 3, 24, pipe_gemm_quant_q5_k_mrow_[m_spec - 4u], mrow_sg_, sc) ||
-                        !create_pipeline(spirv::gemm_quant_q6_k_mrow_spv, spirv::gemm_quant_q6_k_mrow_spv_words, 3, 24, pipe_gemm_quant_q6_k_mrow_[m_spec - 4u], mrow_sg_, sc) ||
-                        !create_pipeline(spirv::gemm_quant_nvfp4_mrow_spv, spirv::gemm_quant_nvfp4_mrow_spv_words, 3, 24, pipe_gemm_quant_nvfp4_mrow_[m_spec - 4u], mrow_sg_, sc)) {
-                        has_fp16_mrow_ = false;
-                        break;
+                auto init_mrow_family = [&](const uint32_t* spv, std::size_t words, PipelineBundle* arr) {
+                    for (uint32_t m_spec = 4u; m_spec <= 8u && has_fp16_mrow_; ++m_spec) {
+                        if (!create_pipeline(spv, words, 3, 24, arr[m_spec - 4u], mrow_sg_,
+                                             {{0u, m_spec}, {1u, mrow_sg_}})) {
+                            has_fp16_mrow_ = false;
+                        }
                     }
-                }
+                };
+                init_mrow_family(spirv::gemm_quant_q8_0_mrow_spv, spirv::gemm_quant_q8_0_mrow_spv_words, pipe_gemm_quant_q8_0_mrow_);
+                init_mrow_family(spirv::gemm_quant_q4_k_mrow_spv, spirv::gemm_quant_q4_k_mrow_spv_words, pipe_gemm_quant_q4_k_mrow_);
+                init_mrow_family(spirv::gemm_quant_q5_k_mrow_spv, spirv::gemm_quant_q5_k_mrow_spv_words, pipe_gemm_quant_q5_k_mrow_);
+                init_mrow_family(spirv::gemm_quant_q6_k_mrow_spv, spirv::gemm_quant_q6_k_mrow_spv_words, pipe_gemm_quant_q6_k_mrow_);
+                init_mrow_family(spirv::gemm_quant_nvfp4_mrow_spv, spirv::gemm_quant_nvfp4_mrow_spv_words, pipe_gemm_quant_nvfp4_mrow_);
             }
             if (!(st = create_pipeline(spirv::gemm_quant_qkv_q4_k_spv, spirv::gemm_quant_qkv_q4_k_spv_words, 7, 12, pipe_qkv_q4_k_[0], mrow_sg_, {{0u, 0u}, {1u, mrow_sg_}}))) return st;
             if (!(st = create_pipeline(spirv::gemm_quant_qkv_q4_k_spv, spirv::gemm_quant_qkv_q4_k_spv_words, 7, 12, pipe_qkv_q4_k_[1], mrow_sg_, {{0u, 1u}, {1u, mrow_sg_}}))) return st;
@@ -1610,40 +1612,27 @@ public:
 
         // 2. Specialized zero-divergence subgroup decode GEMV kernels (SIMD8/16/32/64, 2 cols/subgroup, 8 cols/WG).
         if (has_fast_sg_gemv_ && p.M <= 8u && !has_strided_c) {
-            if (p.b_dtype == DType::Q8_0 && (p.K & 63u) == 0u) {
-                const bool short_k = (p.K >> 6u) < gemv_sg_;
-                const uint32_t gx  = (p.N + 7u) / 8u;
-                return dispatch_compute(short_k ? pipe_gemm_quant_q8_0_shortk_ : pipe_gemm_quant_q8_0_, {&a, &b, &c},
-                                        &pc, sizeof(pc), gx, p.M, 1, 1u << 2, work);
+            const PipelineBundle* decode_pipe = nullptr;
+            bool needs_iq_lut = false;
+            switch (p.b_dtype) {
+                case DType::Q8_0:
+                    if ((p.K & 63u) == 0u) decode_pipe = ((p.K >> 6u) < gemv_sg_) ? &pipe_gemm_quant_q8_0_shortk_ : &pipe_gemm_quant_q8_0_;
+                    break;
+                case DType::Q4_K:    if ((p.K & 255u) == 0u) decode_pipe = &pipe_gemm_quant_q4_k_; break;
+                case DType::Q5_K:    if ((p.K & 255u) == 0u) decode_pipe = &pipe_gemm_quant_q5_k_; break;
+                case DType::Q6_K:    if ((p.K & 255u) == 0u) decode_pipe = &pipe_gemm_quant_q6_k_; break;
+                case DType::NVFP4:   if ((p.K & 63u)  == 0u) decode_pipe = &pipe_gemm_quant_nvfp4_; break;
+                case DType::IQ3_XXS: if ((p.K & 255u) == 0u) { decode_pipe = &pipe_gemm_quant_iq3_xxs_; needs_iq_lut = true; } break;
+                case DType::IQ4_XS:  if ((p.K & 255u) == 0u) decode_pipe = &pipe_gemm_quant_iq4_xs_; break;
+                default: break;
             }
-            if (p.b_dtype == DType::Q4_K && (p.K & 255u) == 0u) {
+            if (decode_pipe) {
                 const uint32_t gx = (p.N + 7u) / 8u;
-                return dispatch_compute(pipe_gemm_quant_q4_k_, {&a, &b, &c},
-                                        &pc, sizeof(pc), gx, p.M, 1, 1u << 2, work);
-            }
-            if (p.b_dtype == DType::Q5_K && (p.K & 255u) == 0u) {
-                const uint32_t gx = (p.N + 7u) / 8u;
-                return dispatch_compute(pipe_gemm_quant_q5_k_, {&a, &b, &c},
-                                        &pc, sizeof(pc), gx, p.M, 1, 1u << 2, work);
-            }
-            if (p.b_dtype == DType::Q6_K && (p.K & 255u) == 0u) {
-                const uint32_t gx = (p.N + 7u) / 8u;
-                return dispatch_compute(pipe_gemm_quant_q6_k_, {&a, &b, &c},
-                                        &pc, sizeof(pc), gx, p.M, 1, 1u << 2, work);
-            }
-            if (p.b_dtype == DType::NVFP4 && (p.K & 63u) == 0u) {
-                const uint32_t gx = (p.N + 7u) / 8u;
-                return dispatch_compute(pipe_gemm_quant_nvfp4_, {&a, &b, &c},
-                                        &pc, sizeof(pc), gx, p.M, 1, 1u << 2, work);
-            }
-            if (p.b_dtype == DType::IQ3_XXS && (p.K & 255u) == 0u) {
-                const uint32_t gx = (p.N + 7u) / 8u;
-                return dispatch_compute(pipe_gemm_quant_iq3_xxs_, {&a, &b, &c, iq_lut_buf_.get()},
-                                        &pc, sizeof(pc), gx, p.M, 1, 1u << 2, work);
-            }
-            if (p.b_dtype == DType::IQ4_XS && (p.K & 255u) == 0u) {
-                const uint32_t gx = (p.N + 7u) / 8u;
-                return dispatch_compute(pipe_gemm_quant_iq4_xs_, {&a, &b, &c},
+                if (needs_iq_lut) {
+                    return dispatch_compute(*decode_pipe, {&a, &b, &c, iq_lut_buf_.get()},
+                                            &pc, sizeof(pc), gx, p.M, 1, 1u << 2, work);
+                }
+                return dispatch_compute(*decode_pipe, {&a, &b, &c},
                                         &pc, sizeof(pc), gx, p.M, 1, 1u << 2, work);
             }
         }

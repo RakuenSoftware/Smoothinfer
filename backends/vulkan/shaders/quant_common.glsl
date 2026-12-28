@@ -610,6 +610,22 @@ int dp4a_half(uvec4 b, uvec4 a) {
 int dp4a_blk(uvec4 b0, uvec4 b1, uvec4 a0, uvec4 a1) {
     return dp4a_half(b0, a0) + dp4a_half(b1, a1);
 }
+#define SI_VK_Q8_0_UNPACK_BLK0(BUF, WP, SC_OUT, W0_OUT, W1_OUT, W8_OUT) do { \
+    uint _q0 = (BUF)[(WP) + 0u], _q1 = (BUF)[(WP) + 1u], _q2 = (BUF)[(WP) + 2u], \
+         _q3 = (BUF)[(WP) + 3u], _q4 = (BUF)[(WP) + 4u], _q5 = (BUF)[(WP) + 5u], \
+         _q6 = (BUF)[(WP) + 6u], _q7 = (BUF)[(WP) + 7u], _q8 = (BUF)[(WP) + 8u]; \
+    (SC_OUT) = unpackHalf2x16(_q0).x; \
+    (W0_OUT) = uvec4((_q0 >> 16u) | (_q1 << 16u), (_q1 >> 16u) | (_q2 << 16u), \
+                     (_q2 >> 16u) | (_q3 << 16u), (_q3 >> 16u) | (_q4 << 16u)); \
+    (W1_OUT) = uvec4((_q4 >> 16u) | (_q5 << 16u), (_q5 >> 16u) | (_q6 << 16u), \
+                     (_q6 >> 16u) | (_q7 << 16u), (_q7 >> 16u) | (_q8 << 16u)); \
+    (W8_OUT) = _q8; \
+} while (false)
+#define SI_VK_Q8_0_LOAD_BLK1(BUF, WP, W8_IN, SC_OUT, W0_OUT, W1_OUT) do { \
+    (SC_OUT) = unpackHalf2x16((W8_IN)).y; \
+    (W0_OUT) = uvec4((BUF)[(WP) +  9u], (BUF)[(WP) + 10u], (BUF)[(WP) + 11u], (BUF)[(WP) + 12u]); \
+    (W1_OUT) = uvec4((BUF)[(WP) + 13u], (BUF)[(WP) + 14u], (BUF)[(WP) + 15u], (BUF)[(WP) + 16u]); \
+} while (false)
 #endif
 
 #ifdef SI_VK_MOE_DP4A_UNIT
