@@ -96,17 +96,5 @@ void main() {
         }
     }
 
-    for (uint m = 0u; m < SPEC_M; ++m) {
-        uint row_m = m_base + m;
-        float r0 = subgroupAdd(acc0[m]) * pc.alpha;
-        float r1 = subgroupAdd(acc1[m]) * pc.alpha;
-        if (lane == 0u && row_m < pc.M) {
-            uint idx0 = row_m * pc.N + col0;
-            C[idx0] = (pc.beta == 0.0) ? r0 : fma(pc.beta, C[idx0], r0);
-            if (has1) {
-                uint idx1 = idx0 + 1u;
-                C[idx1] = (pc.beta == 0.0) ? r1 : fma(pc.beta, C[idx1], r1);
-            }
-        }
-    }
+    SI_VK_MROW_STORE_2COL(acc0, acc1, m_base, col0, has1, lane);
 }

@@ -662,6 +662,23 @@ private:
                                    Buffer& proj_out, uint32_t seq_q, uint32_t pos_offset,
                                    const std::vector<std::pair<uint32_t, uint32_t>>& mm_bidir_spans,
                                    TrunkProfile& prof);
+    struct HoistedMoeState {
+        bool active = false;
+        uint32_t pin_slot = 0u;
+        BufferPtr router_logits;
+        BufferPtr latent_in;
+        float* rl_ptr = nullptr;
+        float* lat_ptr = nullptr;
+    };
+    // Per-layer FFN / MoE execution helpers (implemented in transformer_ffn.cpp).
+    Status run_layer_dense_ffn(LayerWeights& lw, Device& fdev, DeviceScratch& fsc,
+                               Buffer& ffn_norm_out, BufferPtr& down_buf,
+                               uint32_t seq_q, std::size_t h_bytes, bool want_ffn_coh,
+                               uint32_t& streamed_ffn_cursor, TrunkProfile& prof);
+    Status run_layer_moe_ffn(uint32_t l, LayerWeights& lw, Device& fdev, DeviceScratch& fsc,
+                             const Buffer& h_buf, Buffer& ffn_norm_out, Buffer* shortcut_buf,
+                             BufferPtr& moe_out_buf, uint32_t seq_q, std::size_t h_bytes,
+                             const HoistedMoeState& hoisted, TrunkProfile& prof);
     Status run_hybrid_moe(Device& fdev, Stream& fs, DeviceScratch& fsc,
                           const LayerWeights& lw, uint32_t layer_idx,
                           const Buffer& exp_in_buf, Buffer& exp_out_buf,

@@ -736,6 +736,14 @@ inline bool dtype_supports_dense_gpu_stream(DType dt) noexcept {
     }
 }
 
+inline float* ensure_pinned_f32(Device& dev, BufferPtr& slot, std::size_t bytes) {
+    if (!slot || slot->size_bytes() < bytes) {
+        auto p_or = dev.allocate(bytes, MemDomain::HostPinned);
+        if (p_or && (*p_or)->host_ptr()) slot = std::move(*p_or);
+    }
+    return (slot && slot->host_ptr()) ? static_cast<float*>(slot->host_ptr()) : nullptr;
+}
+
 inline uint32_t dense_gpu_stream_min_m() noexcept {
     static const uint32_t val = []() -> uint32_t {
         if (const char* dis = std::getenv("SI_DISABLE_DENSE_GPU_STREAM"); dis && dis[0] == '1') {
