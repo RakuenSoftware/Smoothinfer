@@ -1144,11 +1144,7 @@ public:
 
     StatusOr<int32_t> op_argmax(Stream&, const Buffer& x, uint32_t count) override {
         if (count == 0) return 0;
-        if (!argmax_buf_) {
-            auto b_or = allocate(64, MemDomain::HostPinned);
-            if (!b_or) return b_or.status();
-            argmax_buf_ = std::move(*b_or);
-        }
+        if (Status st = ensure_buf(argmax_buf_, 64u, MemDomain::HostPinned); !st) return st;
         struct Push { uint32_t count; } pc{count};
         Status st = dispatch_compute(pipe_argmax_, {&x, argmax_buf_.get()},
                                      &pc, sizeof(pc), 1, 1, 1, 1u << 1);
@@ -1164,11 +1160,7 @@ public:
         std::vector<int32_t> out(rows, 0);
         if (rows == 0 || cols == 0) return out;
         const std::size_t need = static_cast<std::size_t>(rows) * sizeof(int32_t);
-        if (!argmax_buf_ || argmax_buf_->size_bytes() < need) {
-            auto b_or = allocate(std::max<std::size_t>(64, need), MemDomain::HostPinned);
-            if (!b_or) return b_or.status();
-            argmax_buf_ = std::move(*b_or);
-        }
+        if (Status st = ensure_buf(argmax_buf_, need, MemDomain::HostPinned, 64u); !st) return st;
         struct Push { uint32_t count; } pc{cols};
         Status st = dispatch_compute(pipe_argmax_, {&x, argmax_buf_.get()},
                                      &pc, sizeof(pc), 1, rows, 1, 1u << 1);
@@ -1260,13 +1252,10 @@ public:
         if ((has_wmma_f16_ || has_fp16_mrow_) && pipe_silu_mul_f16_.pipeline != VK_NULL_HANDLE &&
             p.count >= 8192u && (p.count & 3u) == 0u) {
             const std::size_t f16_bytes = static_cast<std::size_t>(p.count) * sizeof(uint16_t);
-            if (!a_f16_buf_ || a_f16_buf_->size_bytes() < f16_bytes) {
-                auto b_or = allocate(f16_bytes, MemDomain::DeviceLocal);
-                if (b_or) {
-                    a_f16_buf_ = std::move(*b_or);
-                    cached_a_f16_src_ = VK_NULL_HANDLE;
-                    cached_a_f16_elems_ = 0;
-                }
+            if ((!a_f16_buf_ || a_f16_buf_->size_bytes() < f16_bytes) &&
+                ensure_buf(a_f16_buf_, f16_bytes).is_ok()) {
+                cached_a_f16_src_ = VK_NULL_HANDLE;
+                cached_a_f16_elems_ = 0;
             }
             if (a_f16_buf_ && a_f16_buf_->size_bytes() >= f16_bytes) {
                 struct Push4 { uint32_t count4; uint32_t use_gelu; } pc{p.count >> 2u, p.gelu ? 1u : 0u};
@@ -1391,9 +1380,7 @@ public:
                 const std::size_t elems = static_cast<std::size_t>(p.M) * p.K;
                 const std::size_t f16_bytes = elems * sizeof(uint16_t);
                 if (!a_f16_buf_ || a_f16_buf_->size_bytes() < f16_bytes) {
-                    auto b_or = allocate(f16_bytes, MemDomain::DeviceLocal);
-                    if (!b_or) return b_or.status();
-                    a_f16_buf_ = std::move(*b_or);
+                    if (Status st = ensure_buf(a_f16_buf_, f16_bytes); !st) return st;
                     cached_a_f16_src_ = VK_NULL_HANDLE;
                     cached_a_f16_elems_ = 0;
                 }
@@ -1671,16 +1658,8 @@ public:
                 const uint32_t num_splits = std::min<uint32_t>(16u, (span + 31u) / 32u);
                 const std::size_t po_bytes = static_cast<std::size_t>(p.n_heads) * num_splits * p.head_dim * sizeof(float);
                 const std::size_t ml_bytes = static_cast<std::size_t>(p.n_heads) * num_splits * 2u * sizeof(float);
-                if (!attn_po_buf_ || attn_po_buf_->size_bytes() < po_bytes) {
-                    auto po_or = allocate(po_bytes, MemDomain::DeviceLocal);
-                    if (!po_or) return po_or.status();
-                    attn_po_buf_ = std::move(*po_or);
-                }
-                if (!attn_ml_buf_ || attn_ml_buf_->size_bytes() < ml_bytes) {
-                    auto ml_or = allocate(ml_bytes, MemDomain::DeviceLocal);
-                    if (!ml_or) return ml_or.status();
-                    attn_ml_buf_ = std::move(*ml_or);
-                }
+                if (Status st = ensure_buf(attn_po_buf_, po_bytes); !st) return st;
+                if (Status st = ensure_buf(attn_ml_buf_, ml_bytes); !st) return st;
 
                 struct SplitPush {
                     uint32_t min_kv, max_kv, n_heads, n_kv_heads, head_dim, num_splits;
@@ -1871,16 +1850,8 @@ public:
         if (!p.preselected_topk) {
             const std::size_t ids_b = static_cast<std::size_t>(p.M) * p.top_k * sizeof(int32_t);
             const std::size_t w_b   = static_cast<std::size_t>(p.M) * p.top_k * sizeof(float);
-            if (!moe_top_ids_ || moe_top_ids_->size_bytes() < ids_b) {
-                auto b = allocate(ids_b, MemDomain::DeviceLocal);
-                if (!b) return b.status();
-                moe_top_ids_ = std::move(*b);
-            }
-            if (!moe_top_w_ || moe_top_w_->size_bytes() < w_b) {
-                auto b = allocate(w_b, MemDomain::DeviceLocal);
-                if (!b) return b.status();
-                moe_top_w_ = std::move(*b);
-            }
+            if (Status st = ensure_buf(moe_top_ids_, ids_b); !st) return st;
+            if (Status st = ensure_buf(moe_top_w_, w_b); !st) return st;
             struct TopKPush { uint32_t M, E, top_k, norm_topk, post_scale, ep_start, ep_count; } tpc{
                 p.M, p.num_experts, p.top_k, p.norm_topk_prob ? 1u : 0u,
                 (p.post_topk_expert_scale && router_bias != nullptr) ? 1u : 0u,
@@ -1896,11 +1867,7 @@ public:
         }
 
         const std::size_t act_b = static_cast<std::size_t>(p.M) * p.top_k * p.FF * sizeof(float);
-        if (!moe_act_ || moe_act_->size_bytes() < act_b) {
-            auto b = allocate(act_b, MemDomain::DeviceLocal);
-            if (!b) return b.status();
-            moe_act_ = std::move(*b);
-        }
+        if (Status st = ensure_buf(moe_act_, act_b); !st) return st;
 
         if (nvfp4_moe_ok) {
             struct GuPush { uint32_t M, H, FF, top_k, use_gelu; } gpc{
@@ -2335,6 +2302,15 @@ private:
     VkDevice device_ = VK_NULL_HANDLE;
     VkQueue queue_ = VK_NULL_HANDLE;
     uint32_t queue_family_ = 0;
+    Status ensure_buf(BufferPtr& slot, std::size_t need_bytes,
+                      MemDomain domain = MemDomain::DeviceLocal,
+                      std::size_t min_alloc = 0u) {
+        if (slot && slot->size_bytes() >= need_bytes) return Status::ok();
+        auto b = allocate(std::max(need_bytes, min_alloc), domain);
+        if (!b) return b.status();
+        slot = std::move(*b);
+        return Status::ok();
+    }
     BufferPtr iq_lut_buf_;
     VkCommandPool cmd_pool_ = VK_NULL_HANDLE;
     VkCommandBuffer cmd_buf_ = VK_NULL_HANDLE;

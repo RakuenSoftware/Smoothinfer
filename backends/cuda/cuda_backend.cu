@@ -1103,11 +1103,7 @@ public:
 
     Status op_gemm(Stream&, const Buffer& a, const Buffer& b, Buffer& c, const GemmParams& p) override {
         if (p.M == 0 || p.N == 0 || p.K == 0) return Status::ok();
-        struct InvalidateOut {
-            CudaDevice* d;
-            const Buffer* out;
-            ~InvalidateOut() { d->q8_preq_invalidate(*out); }
-        } inv_c_guard{this, &c};
+        ScopedQ8Invalidate inv_c_guard{this, &c};
         cudaSetDevice(dev_id_);
         const int prof_tag = (p.N >= 100000u) ? 5
                            : (p.b_dtype == DType::F32) ? 3
@@ -1244,29 +1240,10 @@ public:
                     const uint64_t key = (static_cast<uint64_t>(M_pad) << 40) |
                                          (static_cast<uint64_t>(N_pad) << 20) |
                                          static_cast<uint64_t>(p.K);
-                    if (!capturing_graph_) {
-                        const std::size_t alloc_a_b  = std::max<std::size_t>(a_fp4_b, (16u * 33280u) >> 1u);
-                        const std::size_t alloc_sf_b = std::max<std::size_t>(a_sf_b, si::gpu::nvfp4_sf_bytes(16u, 33280u));
-                        if (!nvfp4_a_ || nvfp4_a_->size_bytes() < a_fp4_b) {
-                            if (nvfp4_a_) invalidate_decode_graph();
-                            auto x = allocate(alloc_a_b, MemDomain::DeviceLocal);
-                            if (x) nvfp4_a_ = std::move(*x);
-                        }
-                        if (!nvfp4_a_sf_ || nvfp4_a_sf_->size_bytes() < a_sf_b) {
-                            if (nvfp4_a_sf_) invalidate_decode_graph();
-                            auto x = allocate(alloc_sf_b, MemDomain::DeviceLocal);
-                            if (x) nvfp4_a_sf_ = std::move(*x);
-                        }
-                        if (!cublaslt_ws_) {
-                            auto x = allocate(kWsBytes, MemDomain::DeviceLocal);
-                            if (x) cublaslt_ws_ = std::move(*x);
-                        }
-                        if (need_pad && (!nvfp4_c_pad_ || nvfp4_c_pad_->size_bytes() < c_pad_b)) {
-                            if (nvfp4_c_pad_) invalidate_decode_graph();
-                            auto x = allocate(c_pad_b, MemDomain::DeviceLocal);
-                            if (x) nvfp4_c_pad_ = std::move(*x);
-                        }
-                    }
+                    ensure_dev_buf_opt(nvfp4_a_, a_fp4_b, (16u * 33280u) >> 1u, true);
+                    ensure_dev_buf_opt(nvfp4_a_sf_, a_sf_b, si::gpu::nvfp4_sf_bytes(16u, 33280u), true);
+                    ensure_dev_buf_opt(cublaslt_ws_, kWsBytes);
+                    if (need_pad) ensure_dev_buf_opt(nvfp4_c_pad_, c_pad_b, 0u, true);
                     const bool lt_ready = nvfp4_a_ && nvfp4_a_->size_bytes() >= a_fp4_b &&
                                           nvfp4_a_sf_ && nvfp4_a_sf_->size_bytes() >= a_sf_b &&
                                           cublaslt_ws_ &&
@@ -1396,10 +1373,7 @@ public:
             // Native BF16 Tensor Cores require SM80+ (Ampere/Ada/Hopper/Blackwell).
             if (!is_bf16 || has_int8_mma_) {
                 const std::size_t a_16_bytes = static_cast<std::size_t>(p.M) * p.K * sizeof(uint16_t);
-                if (!capturing_graph_ && (!cublas_a_f16_ || cublas_a_f16_->size_bytes() < a_16_bytes)) {
-                    auto ab = allocate(a_16_bytes, MemDomain::DeviceLocal);
-                    if (ab) cublas_a_f16_ = std::move(*ab);
-                }
+                ensure_dev_buf_opt(cublas_a_f16_, a_16_bytes);
                 if (cublas_a_f16_ && cublas_a_f16_->size_bytes() >= a_16_bytes) {
                     const bool reuse_hit = p.reuse_a_preq &&
                         (cublas_a_last_ptr_ == a.native_handle()) &&
@@ -1463,32 +1437,13 @@ public:
             const std::size_t a_sf_b  = si::gpu::nvfp4_sf_bytes(M_pad, p.K);
             const std::size_t b_sf_b  = si::gpu::nvfp4_sf_bytes(N_pad, p.K);
             constexpr std::size_t kWsBytes = 8ull * 1024ull * 1024ull;
-            if (!nvfp4_a_ || nvfp4_a_->size_bytes() < a_fp4_b) {
-                auto x = allocate(a_fp4_b, MemDomain::DeviceLocal);
-                if (x) nvfp4_a_ = std::move(*x);
-            }
-            if (!nvfp4_a_sf_ || nvfp4_a_sf_->size_bytes() < a_sf_b) {
-                auto x = allocate(a_sf_b, MemDomain::DeviceLocal);
-                if (x) nvfp4_a_sf_ = std::move(*x);
-            }
-            if (!nvfp4_b_ || nvfp4_b_->size_bytes() < b_fp4_b) {
-                auto x = allocate(b_fp4_b, MemDomain::DeviceLocal);
-                if (x) nvfp4_b_ = std::move(*x);
-            }
-            if (!nvfp4_b_sf_ || nvfp4_b_sf_->size_bytes() < b_sf_b) {
-                auto x = allocate(b_sf_b, MemDomain::DeviceLocal);
-                if (x) nvfp4_b_sf_ = std::move(*x);
-            }
-            if (!cublaslt_ws_) {
-                auto x = allocate(kWsBytes, MemDomain::DeviceLocal);
-                if (x) cublaslt_ws_ = std::move(*x);
-            }
+            ensure_dev_buf_opt(nvfp4_a_, a_fp4_b);
+            ensure_dev_buf_opt(nvfp4_a_sf_, a_sf_b);
+            ensure_dev_buf_opt(nvfp4_b_, b_fp4_b);
+            ensure_dev_buf_opt(nvfp4_b_sf_, b_sf_b);
+            ensure_dev_buf_opt(cublaslt_ws_, kWsBytes);
             if (need_pad) {
-                const std::size_t c_pad_b = static_cast<std::size_t>(M_pad) * N_pad * sizeof(float);
-                if (!nvfp4_c_pad_ || nvfp4_c_pad_->size_bytes() < c_pad_b) {
-                    auto x = allocate(c_pad_b, MemDomain::DeviceLocal);
-                    if (x) nvfp4_c_pad_ = std::move(*x);
-                }
+                ensure_dev_buf_opt(nvfp4_c_pad_, static_cast<std::size_t>(M_pad) * N_pad * sizeof(float));
             }
             if (nvfp4_a_ && nvfp4_a_sf_ && nvfp4_b_ && nvfp4_b_sf_ && cublaslt_ws_ &&
                 (!need_pad || nvfp4_c_pad_) &&
@@ -1556,17 +1511,11 @@ public:
             const std::size_t b_f16_bytes = static_cast<std::size_t>(p.N) * p.K * sizeof(half);
             const bool direct_f16 = (p.b_dtype == DType::F16);
             if (direct_f16 || b_f16_bytes <= max_deq_scratch_bytes_) {
-                if (!cublas_a_f16_ || cublas_a_f16_->size_bytes() < a_f16_bytes) {
-                    auto ab = allocate(a_f16_bytes, MemDomain::DeviceLocal);
-                    if (ab) cublas_a_f16_ = std::move(*ab);
-                }
+                ensure_dev_buf_opt(cublas_a_f16_, a_f16_bytes);
                 bool b_ready = direct_f16;
                 const void* b_f16_ptr = direct_f16 ? b.native_handle() : nullptr;
                 if (!direct_f16 && cublas_a_f16_) {
-                    if (!cublas_b_f16_ || cublas_b_f16_->size_bytes() < b_f16_bytes) {
-                        auto bb = allocate(b_f16_bytes, MemDomain::DeviceLocal);
-                        if (bb) cublas_b_f16_ = std::move(*bb);
-                    }
+                    ensure_dev_buf_opt(cublas_b_f16_, b_f16_bytes);
                     if (cublas_b_f16_) {
                         auto* b_dst = static_cast<half*>(cublas_b_f16_->native_handle());
                         b_ready = si::gpu::launch_dequant_to_f16(
@@ -1602,10 +1551,7 @@ public:
         if (cublas_ && !has_fast_fp16_ && p.trans_b && p.M >= 16u && !capturing_graph_) {
             const std::size_t b_f32_bytes = static_cast<std::size_t>(p.N) * p.K * sizeof(float);
             if (b_f32_bytes <= max_deq_scratch_bytes_) {
-                if (!cublas_b_f32_ || cublas_b_f32_->size_bytes() < b_f32_bytes) {
-                    auto bb = allocate(b_f32_bytes, MemDomain::DeviceLocal);
-                    if (bb) cublas_b_f32_ = std::move(*bb);
-                }
+                ensure_dev_buf_opt(cublas_b_f32_, b_f32_bytes);
                 if (cublas_b_f32_ && si::gpu::launch_dequant_to_f32(
                         p.b_dtype, stream_->handle(),
                         static_cast<const uint8_t*>(b.native_handle()),
@@ -1653,11 +1599,9 @@ public:
             const std::size_t q8_alloc = (p.M <= 12u)
                 ? std::max<std::size_t>(q8_bytes, static_cast<std::size_t>(12u) * (p.K >> 5) * sizeof(RadGgmlQ8_1))
                 : q8_bytes;
-            if (!q8_act_ || q8_act_->size_bytes() < q8_bytes) {
-                auto qb = allocate(q8_alloc, MemDomain::DeviceLocal);
-                if (qb) q8_act_ = std::move(*qb);
+            if (ensure_dev_buf_opt(q8_act_, q8_bytes, q8_alloc)) {
+                q8_ptr = static_cast<RadGgmlQ8_1*>(q8_act_->native_handle());
             }
-            if (q8_act_) q8_ptr = static_cast<RadGgmlQ8_1*>(q8_act_->native_handle());
         }
         if (!si::gpu::launch_ggml_gemm(p.b_dtype, stream_->handle(), mma,
                                        static_cast<const float*>(a.native_handle()),
@@ -1728,29 +1672,10 @@ public:
                     if (!can_dir && (M_pad != M || pm.N_pad != outs[i].N)) any_pad = true;
                 }
                 const std::size_t c_pad_b = any_pad ? (static_cast<std::size_t>(M_pad) * max_n_pad * sizeof(float)) : 0u;
-                if (!capturing_graph_) {
-                    const std::size_t alloc_a_b  = std::max<std::size_t>(a_fp4_b, (16u * 33280u) >> 1u);
-                    const std::size_t alloc_sf_b = std::max<std::size_t>(a_sf_b, si::gpu::nvfp4_sf_bytes(16u, 33280u));
-                    if (!nvfp4_a_ || nvfp4_a_->size_bytes() < a_fp4_b) {
-                        if (nvfp4_a_) invalidate_decode_graph();
-                        auto x = allocate(alloc_a_b, MemDomain::DeviceLocal);
-                        if (x) nvfp4_a_ = std::move(*x);
-                    }
-                    if (!nvfp4_a_sf_ || nvfp4_a_sf_->size_bytes() < a_sf_b) {
-                        if (nvfp4_a_sf_) invalidate_decode_graph();
-                        auto x = allocate(alloc_sf_b, MemDomain::DeviceLocal);
-                        if (x) nvfp4_a_sf_ = std::move(*x);
-                    }
-                    if (!cublaslt_ws_) {
-                        auto x = allocate(kWsBytes, MemDomain::DeviceLocal);
-                        if (x) cublaslt_ws_ = std::move(*x);
-                    }
-                    if (any_pad && (!nvfp4_c_pad_ || nvfp4_c_pad_->size_bytes() < c_pad_b)) {
-                        if (nvfp4_c_pad_) invalidate_decode_graph();
-                        auto x = allocate(c_pad_b, MemDomain::DeviceLocal);
-                        if (x) nvfp4_c_pad_ = std::move(*x);
-                    }
-                }
+                ensure_dev_buf_opt(nvfp4_a_, a_fp4_b, (16u * 33280u) >> 1u, true);
+                ensure_dev_buf_opt(nvfp4_a_sf_, a_sf_b, si::gpu::nvfp4_sf_bytes(16u, 33280u), true);
+                ensure_dev_buf_opt(cublaslt_ws_, kWsBytes);
+                if (any_pad) ensure_dev_buf_opt(nvfp4_c_pad_, c_pad_b, 0u, true);
                 const bool multi_lt_ready = nvfp4_a_ && nvfp4_a_->size_bytes() >= a_fp4_b &&
                                             nvfp4_a_sf_ && nvfp4_a_sf_->size_bytes() >= a_sf_b &&
                                             cublaslt_ws_ &&
@@ -1900,11 +1825,7 @@ public:
                 const std::size_t q8_bytes = static_cast<std::size_t>(M) * (K >> 5) * sizeof(RadGgmlQ8_1);
                 const std::size_t q8_alloc = std::max<std::size_t>(
                     q8_bytes, static_cast<std::size_t>(12u) * (K >> 5) * sizeof(RadGgmlQ8_1));
-                if (!q8_act_ || q8_act_->size_bytes() < q8_bytes) {
-                    auto qb = allocate(q8_alloc, MemDomain::DeviceLocal);
-                    if (!qb) return qb.status();
-                    q8_act_ = std::move(*qb);
-                }
+                if (Status st = ensure_dev_buf(q8_act_, q8_bytes, q8_alloc); !st) return st;
                 q8_ptr = static_cast<RadGgmlQ8_1*>(q8_act_->native_handle());
             }
         }
@@ -1947,29 +1868,10 @@ public:
         const std::size_t a_sf_b  = si::gpu::nvfp4_sf_bytes(M_pad, K);
         const std::size_t c_pad_b = need_pad ? (static_cast<std::size_t>(M_pad) * N_pad * sizeof(float)) : 0u;
         constexpr std::size_t kWsBytes = 8ull * 1024ull * 1024ull;
-        if (!capturing_graph_) {
-            const std::size_t alloc_a_b  = std::max<std::size_t>(a_fp4_b, (16u * 33280u) >> 1u);
-            const std::size_t alloc_sf_b = std::max<std::size_t>(a_sf_b, si::gpu::nvfp4_sf_bytes(16u, 33280u));
-            if (!nvfp4_a_ || nvfp4_a_->size_bytes() < a_fp4_b) {
-                if (nvfp4_a_) invalidate_decode_graph();
-                auto x = allocate(alloc_a_b, MemDomain::DeviceLocal);
-                if (x) nvfp4_a_ = std::move(*x);
-            }
-            if (!nvfp4_a_sf_ || nvfp4_a_sf_->size_bytes() < a_sf_b) {
-                if (nvfp4_a_sf_) invalidate_decode_graph();
-                auto x = allocate(alloc_sf_b, MemDomain::DeviceLocal);
-                if (x) nvfp4_a_sf_ = std::move(*x);
-            }
-            if (!cublaslt_ws_) {
-                auto x = allocate(kWsBytes, MemDomain::DeviceLocal);
-                if (x) cublaslt_ws_ = std::move(*x);
-            }
-            if (need_pad && (!nvfp4_c_pad_ || nvfp4_c_pad_->size_bytes() < c_pad_b)) {
-                if (nvfp4_c_pad_) invalidate_decode_graph();
-                auto x = allocate(c_pad_b, MemDomain::DeviceLocal);
-                if (x) nvfp4_c_pad_ = std::move(*x);
-            }
-        }
+        ensure_dev_buf_opt(nvfp4_a_, a_fp4_b, (16u * 33280u) >> 1u, true);
+        ensure_dev_buf_opt(nvfp4_a_sf_, a_sf_b, si::gpu::nvfp4_sf_bytes(16u, 33280u), true);
+        ensure_dev_buf_opt(cublaslt_ws_, kWsBytes);
+        if (need_pad) ensure_dev_buf_opt(nvfp4_c_pad_, c_pad_b, 0u, true);
         if (!nvfp4_a_ || nvfp4_a_->size_bytes() < a_fp4_b ||
             !nvfp4_a_sf_ || nvfp4_a_sf_->size_bytes() < a_sf_b ||
             !cublaslt_ws_ || (need_pad && (!nvfp4_c_pad_ || nvfp4_c_pad_->size_bytes() < c_pad_b))) {
@@ -2044,13 +1946,9 @@ public:
             } else {
                 const uint32_t total_slabs = H >> 5u;
                 const std::size_t q8_b = static_cast<std::size_t>(total_slabs) * sizeof(RadGgmlQ8_1);
-                if (!q8_act_ || q8_act_->size_bytes() < q8_b) {
-                    if (capturing_graph_) return Status::unimplemented("cuda op_fused_gate_up_silu q8_act_ missing in graph");
-                    const std::size_t q8_alloc = std::max<std::size_t>(q8_b, static_cast<std::size_t>(12u) * total_slabs * sizeof(RadGgmlQ8_1));
-                    auto qb = allocate(q8_alloc, MemDomain::DeviceLocal);
-                    if (!qb) return qb.status();
-                    q8_act_ = std::move(*qb);
-                }
+                if (Status st = ensure_dev_buf(q8_act_, q8_b,
+                        static_cast<std::size_t>(12u) * total_slabs * sizeof(RadGgmlQ8_1),
+                        "cuda op_fused_gate_up_silu q8_act_ missing in graph"); !st) return st;
                 q8_ptr = static_cast<RadGgmlQ8_1*>(q8_act_->native_handle());
                 si::gpu::k_quantize_q8_1<<<(total_slabs + 3u) / 4u, 128u, 0, stream_->handle()>>>(
                     static_cast<const float*>(x.native_handle()), q8_ptr, total_slabs);
@@ -2060,12 +1958,8 @@ public:
                 const std::size_t out_q8_b = static_cast<std::size_t>(FF >> 5u) * sizeof(RadGgmlQ8_1);
                 // Double-buffer output Q8_1 so out_q8 never aliases q8_ptr when hit_x is true!
                 BufferPtr& dst_slot = hit_x ? q8_act_ : q8_preq_buf_;
-                if ((!dst_slot || dst_slot->size_bytes() < out_q8_b) && !capturing_graph_) {
-                    auto ob = allocate(std::max<std::size_t>(out_q8_b, static_cast<std::size_t>(12u) * 1024u * sizeof(RadGgmlQ8_1)),
-                                       MemDomain::DeviceLocal);
-                    if (ob) dst_slot = std::move(*ob);
-                }
-                RadGgmlQ8_1* out_q8 = (dst_slot && dst_slot->size_bytes() >= out_q8_b)
+                RadGgmlQ8_1* out_q8 = ensure_dev_buf_opt(dst_slot, out_q8_b,
+                        static_cast<std::size_t>(12u) * 1024u * sizeof(RadGgmlQ8_1))
                     ? static_cast<RadGgmlQ8_1*>(dst_slot->native_handle()) : nullptr;
                 if (FF <= 6144u) {
                     si::gpu::k_fused_gate_up_silu_q8_0_m1_q8out<true><<<FF >> 5u, 512u, 0, stream_->handle()>>>(
@@ -2162,11 +2056,7 @@ public:
                         Buffer& q, Buffer& k, Buffer& v,
                         uint32_t M, uint32_t Q_dim, uint32_t KV_dim, uint32_t H,
                         DType q_dt, DType k_dt, DType v_dt) override {
-        struct InvalidateQkv {
-            CudaDevice* d;
-            const Buffer *q, *k, *v;
-            ~InvalidateQkv() { d->q8_preq_invalidate(*q); d->q8_preq_invalidate(*k); d->q8_preq_invalidate(*v); }
-        } inv_qkv_guard{this, &q, &k, &v};
+        ScopedQ8Invalidate inv_qkv_guard{this, &q, &k, &v};
         if (M == 0u || (Q_dim & 1u) != 0u || (KV_dim & 1u) != 0u) {
             return Status::unimplemented("cuda op_fused_qkv unsupported shape");
         }
@@ -2194,12 +2084,9 @@ public:
             } else {
                 const uint32_t total_slabs = H >> 5u;
                 const std::size_t q8_b = static_cast<std::size_t>(total_slabs) * sizeof(RadGgmlQ8_1);
-                if (!q8_act_ || q8_act_->size_bytes() < q8_b) {
-                    if (capturing_graph_) return Status::unimplemented("cuda op_fused_qkv q8_act_ missing in graph");
-                    auto qb = allocate(std::max<std::size_t>(q8_b, static_cast<std::size_t>(12u) * total_slabs * sizeof(RadGgmlQ8_1)), MemDomain::DeviceLocal);
-                    if (!qb) return qb.status();
-                    q8_act_ = std::move(*qb);
-                }
+                if (Status st = ensure_dev_buf(q8_act_, q8_b,
+                        static_cast<std::size_t>(12u) * total_slabs * sizeof(RadGgmlQ8_1),
+                        "cuda op_fused_qkv q8_act_ missing in graph"); !st) return st;
                 q8_ptr = static_cast<RadGgmlQ8_1*>(q8_act_->native_handle());
                 si::gpu::k_quantize_q8_1<<<(total_slabs + 3u) / 4u, 128u, 0, stream_->handle()>>>(
                     static_cast<const float*>(x.native_handle()), q8_ptr, total_slabs);
@@ -2383,22 +2270,8 @@ public:
                     const std::size_t need_ml = static_cast<std::size_t>(p.seq_q) * p.n_heads * num_splits * 2u * sizeof(float);
                     const std::size_t alloc_po = std::max<std::size_t>(need_po, static_cast<std::size_t>(p.seq_q) * p.n_heads * target_splits * p.head_dim * sizeof(float));
                     const std::size_t alloc_ml = std::max<std::size_t>(need_ml, static_cast<std::size_t>(p.seq_q) * p.n_heads * target_splits * 2u * sizeof(float));
-                    if (!fa2_splitk_po_ || fa2_splitk_po_->size_bytes() < need_po) {
-                        if (capturing_graph_) { fa2_scratch_ok = false; }
-                        else {
-                            auto bo = allocate(alloc_po, MemDomain::DeviceLocal);
-                            if (!bo) return bo.status();
-                            fa2_splitk_po_ = std::move(*bo);
-                        }
-                    }
-                    if (fa2_scratch_ok && (!fa2_splitk_ml_ || fa2_splitk_ml_->size_bytes() < need_ml)) {
-                        if (capturing_graph_) { fa2_scratch_ok = false; }
-                        else {
-                            auto bm = allocate(alloc_ml, MemDomain::DeviceLocal);
-                            if (!bm) return bm.status();
-                            fa2_splitk_ml_ = std::move(*bm);
-                        }
-                    }
+                    fa2_scratch_ok = ensure_dev_buf_opt(fa2_splitk_po_, need_po, alloc_po) &&
+                                     ensure_dev_buf_opt(fa2_splitk_ml_, need_ml, alloc_ml);
                 }
                 if (fa2_scratch_ok) {
                 dim3 grd(q_blks, h_blks, num_splits);
@@ -2466,16 +2339,8 @@ public:
             const std::size_t max_ml_bytes = static_cast<std::size_t>(split_q) * p.n_heads * kMaxSplits * 2u * sizeof(float);
             const std::size_t alloc_po_b = std::max<std::size_t>(max_po_bytes, static_cast<std::size_t>(12u * 16u) * p.n_heads * p.head_dim * sizeof(float));
             const std::size_t alloc_ml_b = std::max<std::size_t>(max_ml_bytes, static_cast<std::size_t>(12u * 16u) * p.n_heads * 2u * sizeof(float));
-            if (!splitk_po_ || splitk_po_->size_bytes() < max_po_bytes) {
-                auto bo = allocate(alloc_po_b, MemDomain::DeviceLocal);
-                if (!bo) return bo.status();
-                splitk_po_ = std::move(*bo);
-            }
-            if (!splitk_ml_ || splitk_ml_->size_bytes() < max_ml_bytes) {
-                auto bm = allocate(alloc_ml_b, MemDomain::DeviceLocal);
-                if (!bm) return bm.status();
-                splitk_ml_ = std::move(*bm);
-            }
+            if (Status st = ensure_dev_buf(splitk_po_, max_po_bytes, alloc_po_b); !st) return st;
+            if (Status st = ensure_dev_buf(splitk_ml_, max_ml_bytes, alloc_ml_b); !st) return st;
 
             const uint32_t max_kv = p.causal ? std::min<uint32_t>(p.seq_kv, p.pos_offset + 1u) : p.seq_kv;
             const uint32_t min_kv = (p.sliding_window > 0u && max_kv > p.sliding_window)
@@ -2918,32 +2783,13 @@ public:
         const std::size_t a_sf_b  = si::gpu::nvfp4_sf_bytes(M_pad, K);
         const std::size_t b_sf_b  = si::gpu::nvfp4_sf_bytes(N_pad, K);
         constexpr std::size_t kWsBytes = 8ull * 1024ull * 1024ull;
-        if (!nvfp4_a_ || nvfp4_a_->size_bytes() < a_fp4_b) {
-            auto x = allocate(a_fp4_b, MemDomain::DeviceLocal);
-            if (x) nvfp4_a_ = std::move(*x);
-        }
-        if (!nvfp4_a_sf_ || nvfp4_a_sf_->size_bytes() < a_sf_b) {
-            auto x = allocate(a_sf_b, MemDomain::DeviceLocal);
-            if (x) nvfp4_a_sf_ = std::move(*x);
-        }
-        if (!nvfp4_b_ || nvfp4_b_->size_bytes() < b_fp4_b) {
-            auto x = allocate(b_fp4_b, MemDomain::DeviceLocal);
-            if (x) nvfp4_b_ = std::move(*x);
-        }
-        if (!nvfp4_b_sf_ || nvfp4_b_sf_->size_bytes() < b_sf_b) {
-            auto x = allocate(b_sf_b, MemDomain::DeviceLocal);
-            if (x) nvfp4_b_sf_ = std::move(*x);
-        }
-        if (!cublaslt_ws_) {
-            auto x = allocate(kWsBytes, MemDomain::DeviceLocal);
-            if (x) cublaslt_ws_ = std::move(*x);
-        }
+        ensure_dev_buf_opt(nvfp4_a_, a_fp4_b);
+        ensure_dev_buf_opt(nvfp4_a_sf_, a_sf_b);
+        ensure_dev_buf_opt(nvfp4_b_, b_fp4_b);
+        ensure_dev_buf_opt(nvfp4_b_sf_, b_sf_b);
+        ensure_dev_buf_opt(cublaslt_ws_, kWsBytes);
         if (need_pad) {
-            const std::size_t c_pad_b = static_cast<std::size_t>(M_pad) * N_pad * sizeof(float);
-            if (!nvfp4_c_pad_ || nvfp4_c_pad_->size_bytes() < c_pad_b) {
-                auto x = allocate(c_pad_b, MemDomain::DeviceLocal);
-                if (x) nvfp4_c_pad_ = std::move(*x);
-            }
+            ensure_dev_buf_opt(nvfp4_c_pad_, static_cast<std::size_t>(M_pad) * N_pad * sizeof(float));
         }
         if (!nvfp4_a_ || !nvfp4_a_sf_ || !nvfp4_b_ || !nvfp4_b_sf_ || !cublaslt_ws_ ||
             (need_pad && !nvfp4_c_pad_)) {
@@ -3052,23 +2898,12 @@ public:
                 const std::size_t total_arena = use_fused_up_mix
                     ? (n_f16_bytes + li_bytes + lo_bytes + lo_fp4_b + lo_sf_b)
                     : (n_f16_bytes * 2u + li_bytes + lo_bytes);
-                if (!phase_arena_ || phase_arena_->size_bytes() < total_arena) {
-                    phase_arena_.reset();
-                    auto b = allocate(total_arena, MemDomain::DeviceLocal);
-                    if (!b) return b.status();
-                    phase_arena_ = std::move(*b);
-                }
+                if (Status st = ensure_dev_buf(phase_arena_, total_arena, 0u, nullptr, true); !st) return st;
                 // Pre-ensure nvfp4_a_ / nvfp4_a_sf_ so k_hc_write_norm_f16_batched emits NVFP4 directly!
                 const std::size_t a_fp4_b = (static_cast<std::size_t>(m_pad_hc) * hn) >> 1u;
                 const std::size_t a_sf_b  = si::gpu::nvfp4_sf_bytes(m_pad_hc, hn);
-                if (!nvfp4_a_ || nvfp4_a_->size_bytes() < a_fp4_b) {
-                    auto x = allocate(a_fp4_b, MemDomain::DeviceLocal);
-                    if (x) nvfp4_a_ = std::move(*x);
-                }
-                if (!nvfp4_a_sf_ || nvfp4_a_sf_->size_bytes() < a_sf_b) {
-                    auto x = allocate(a_sf_b, MemDomain::DeviceLocal);
-                    if (x) nvfp4_a_sf_ = std::move(*x);
-                }
+                ensure_dev_buf_opt(nvfp4_a_, a_fp4_b);
+                ensure_dev_buf_opt(nvfp4_a_sf_, a_sf_b);
                 const bool direct_fp4 = (nvfp4_a_ && nvfp4_a_sf_ &&
                                          nvfp4_a_->size_bytes() >= a_fp4_b &&
                                          nvfp4_a_sf_->size_bytes() >= a_sf_b &&
@@ -3149,21 +2984,9 @@ public:
                 const std::size_t n_alloc  = std::max<std::size_t>(n_bytes,  static_cast<std::size_t>(12u) * hn * sizeof(float));
                 const std::size_t q8_alloc = std::max<std::size_t>(q8_bytes, static_cast<std::size_t>(12u) * (hn >> 5u) * sizeof(RadGgmlQ8_1));
                 const std::size_t lo_alloc = std::max<std::size_t>(lo_bytes, static_cast<std::size_t>(12u) * p.low_rank * sizeof(float));
-                if (!hc_n_ || hc_n_->size_bytes() < n_bytes) {
-                    auto b = allocate(n_alloc, MemDomain::DeviceLocal);
-                    if (!b) return b.status();
-                    hc_n_ = std::move(*b);
-                }
-                if (!q8_act_ || q8_act_->size_bytes() < q8_bytes) {
-                    auto b = allocate(q8_alloc, MemDomain::DeviceLocal);
-                    if (!b) return b.status();
-                    q8_act_ = std::move(*b);
-                }
-                if (!hc_lo_ || hc_lo_->size_bytes() < lo_bytes) {
-                    auto b = allocate(lo_alloc, MemDomain::DeviceLocal);
-                    if (!b) return b.status();
-                    hc_lo_ = std::move(*b);
-                }
+                if (Status st = ensure_dev_buf(hc_n_, n_bytes, n_alloc); !st) return st;
+                if (Status st = ensure_dev_buf(q8_act_, q8_bytes, q8_alloc); !st) return st;
+                if (Status st = ensure_dev_buf(hc_lo_, lo_bytes, lo_alloc); !st) return st;
                 auto* n_ptr  = static_cast<float*>(hc_n_->native_handle());
                 auto* n_q8   = static_cast<RadGgmlQ8_1*>(q8_act_->native_handle());
                 auto* lo_ptr = static_cast<float*>(hc_lo_->native_handle());
@@ -3221,12 +3044,7 @@ public:
             const std::size_t li_bytes = align256(static_cast<std::size_t>(p.tokens) * out_cols * sizeof(float));
             const std::size_t lo_bytes = align256(static_cast<std::size_t>(p.tokens) * p.low_rank * sizeof(float));
             const std::size_t total_arena = n_bytes * 2u + li_bytes + lo_bytes;
-            if (!phase_arena_ || phase_arena_->size_bytes() < total_arena) {
-                phase_arena_.reset();
-                auto b = allocate(total_arena, MemDomain::DeviceLocal);
-                if (!b) return b.status();
-                phase_arena_ = std::move(*b);
-            }
+            if (Status st = ensure_dev_buf(phase_arena_, total_arena, 0u, nullptr, true); !st) return st;
             auto* abase = static_cast<uint8_t*>(phase_arena_->native_handle());
             CudaBuffer view_n(*this, dev_id_, abase, n_bytes, MemDomain::DeviceLocal, false, false, nullptr, false);
             CudaBuffer view_gate(*this, dev_id_, abase + n_bytes, n_bytes, MemDomain::DeviceLocal, false, false, nullptr, false);
@@ -3236,11 +3054,7 @@ public:
             RadGgmlQ8_1* n_q8 = nullptr;
             if (use_preq_int8) {
                 const std::size_t q8_bytes = static_cast<std::size_t>(p.tokens) * (hn >> 5u) * sizeof(RadGgmlQ8_1);
-                if (!q8_act_ || q8_act_->size_bytes() < q8_bytes) {
-                    auto b = allocate(q8_bytes, MemDomain::DeviceLocal);
-                    if (!b) return b.status();
-                    q8_act_ = std::move(*b);
-                }
+                if (Status st = ensure_dev_buf(q8_act_, q8_bytes); !st) return st;
                 n_q8 = static_cast<RadGgmlQ8_1*>(q8_act_->native_handle());
             }
 
@@ -3289,21 +3103,9 @@ public:
         const std::size_t n_alloc  = static_cast<std::size_t>(12u) * n_bytes;
         const std::size_t q8_alloc = static_cast<std::size_t>(12u) * q8_bytes;
         const std::size_t lo_alloc = static_cast<std::size_t>(12u) * lo_bytes;
-        if (!hc_n_ || hc_n_->size_bytes() < n_bytes) {
-            auto b = allocate(n_alloc, MemDomain::DeviceLocal);
-            if (!b) return b.status();
-            hc_n_ = std::move(*b);
-        }
-        if (!q8_act_ || q8_act_->size_bytes() < q8_bytes) {
-            auto b = allocate(q8_alloc, MemDomain::DeviceLocal);
-            if (!b) return b.status();
-            q8_act_ = std::move(*b);
-        }
-        if (!hc_lo_ || hc_lo_->size_bytes() < lo_bytes) {
-            auto b = allocate(lo_alloc, MemDomain::DeviceLocal);
-            if (!b) return b.status();
-            hc_lo_ = std::move(*b);
-        }
+        if (Status st = ensure_dev_buf(hc_n_, n_bytes, n_alloc); !st) return st;
+        if (Status st = ensure_dev_buf(q8_act_, q8_bytes, q8_alloc); !st) return st;
+        if (Status st = ensure_dev_buf(hc_lo_, lo_bytes, lo_alloc); !st) return st;
 
         auto* n_ptr  = static_cast<float*>(hc_n_->native_handle());
         auto* n_q8   = static_cast<RadGgmlQ8_1*>(q8_act_->native_handle());
@@ -3328,7 +3130,7 @@ public:
         Status st = check_launch();
         if (!st) return st;
 
-        // 2. hc_down_inject (Q8_0) + silu/2*sigmoid split (8 warps/row = 24% faster on RTX 5080!)
+        // 2. hc_down_inject (Q8_0) + silu/2*sigmoid split (8 warps/row)
         const uint32_t out_cols = p.low_rank + p.hc_count;
         const std::size_t down_rb = dtype_nbytes(DType::Q8_0, hn);
         si::gpu::k_hc_down_inj_split_q8_0_m1_256<<<out_cols, 256u, 0, stream_->handle()>>>(
@@ -3338,8 +3140,16 @@ public:
         st = check_launch();
         if (!st) return st;
 
-        // 3. Shared-mem Lo Q8_1 quantize + hc_up (Q8_0) + sigmoid*N stream average in 1 launch
+        // 3. Shared-mem Lo Q8_1 quantize + hc_up (Q8_0) + sigmoid*N + fused X_q8_out emission into q8_preq_buf_!
         if (p.hc_count == 4u && p.low_rank == 256u) {
+            if ((p.hidden_dim & 31u) == 0u) {
+                RadGgmlQ8_1* x_q8_out = q8_preq_prepare(p.hidden_dim);
+                si::gpu::k_hc_up_mix_q8_0_m1_hc4_lr256_q8out<<<p.hidden_dim >> 5u, 1024u, 0, stream_->handle()>>>(
+                    lo_ptr, n_ptr, static_cast<const uint8_t*>(w_up.native_handle()),
+                    static_cast<float*>(x_out.native_handle()), x_q8_out, p.hidden_dim);
+                if (x_q8_out) q8_preq_commit(x_out, p.hidden_dim);
+                return check_launch();
+            }
             si::gpu::k_hc_up_mix_q8_0_m1_hc4_lr256<<<(p.hidden_dim + 7u) / 8u, 256u, 0, stream_->handle()>>>(
                 lo_ptr, n_ptr, static_cast<const uint8_t*>(w_up.native_handle()),
                 static_cast<float*>(x_out.native_handle()), p.hidden_dim);
@@ -3419,12 +3229,7 @@ public:
         }
         if (p.seq_len > 12u && !capturing_graph_) {
             const std::size_t need = co_aligned + c16_ws_bytes;
-            if (!phase_arena_ || phase_arena_->size_bytes() < need) {
-                phase_arena_.reset();
-                auto b = allocate(need, MemDomain::DeviceLocal);
-                if (!b) return b.status();
-                phase_arena_ = std::move(*b);
-            }
+            if (Status st = ensure_dev_buf(phase_arena_, need, 0u, nullptr, true); !st) return st;
             auto* ab = static_cast<uint8_t*>(phase_arena_->native_handle());
             co_ptr = reinterpret_cast<float*>(ab);
             c16_ws_base = ab + co_aligned;
@@ -3432,11 +3237,7 @@ public:
             const std::size_t alloc_co = (p.seq_len <= 12u)
                 ? std::max<std::size_t>(co_bytes, static_cast<std::size_t>(12u) * p.conv_dim * sizeof(float))
                 : co_bytes;
-            if (!gdn_conv_out_ || gdn_conv_out_->size_bytes() < co_bytes) {
-                auto b = allocate(alloc_co, MemDomain::DeviceLocal);
-                if (!b) return b.status();
-                gdn_conv_out_ = std::move(*b);
-            }
+            if (Status st = ensure_dev_buf(gdn_conv_out_, co_bytes, alloc_co); !st) return st;
             co_ptr = static_cast<float*>(gdn_conv_out_->native_handle());
         }
 
@@ -3468,15 +3269,21 @@ public:
             uint32_t tv         = p.tiled_v_heads ? 1u : 0u;
             float dmin          = p.decay_min;
             uint32_t gbn        = p.gate_before_norm ? 1u : 0u;
+            const uint32_t out_elems = p.n_v_heads * p.head_v_dim;
+            RadGgmlQ8_1* out_q8_p = q8_preq_prepare(out_elems);
             void* args[] = {
                 &qkvz_p, &qkvz_s, &zsep_p, &ba_p, &ba_s, &asep_p,
                 &cw_p, &alog_p, &dtb_p, &nw_p, &cstate_p, &co_ptr, &sstate_p, &out_p,
-                &cdim, &cwk, &nkh, &nvh, &hvd, &neps, &aneg, &sgate, &tv, &dmin, &gbn, &R_coop
+                &cdim, &cwk, &nkh, &nvh, &hvd, &neps, &aneg, &sgate, &tv, &dmin, &gbn, &R_coop,
+                &out_q8_p
             };
             cudaError_t ce = cudaLaunchCooperativeKernel(
                 reinterpret_cast<const void*>(si::gpu::k_gdn_m1_coop),
                 dim3(gdn_coop_grd_), dim3(128u), args, 0, stream_->handle());
-            if (ce == cudaSuccess) return Status::ok();
+            if (ce == cudaSuccess) {
+                if (out_q8_p) q8_preq_commit(out, out_elems);
+                return Status::ok();
+            }
         }
         if (has_coop_launch_ && gdn_mb_coop_grd_ >= 4u && p.seq_len >= 2u && p.seq_len <= 12u && R_coop == 1u &&
             p.head_k_dim == 128u && (p.head_v_dim & 31u) == 0u && p.head_v_dim <= 128u) {
@@ -3531,11 +3338,9 @@ public:
                 max_n_blk * sizeof(float) + 256u;
             uint8_t* c16_base = c16_ws_base;
             if (!c16_base) {
-                if (!gdn_c16_ws_ || gdn_c16_ws_->size_bytes() < max_ws_bytes) {
-                    auto b = allocate(max_ws_bytes, MemDomain::DeviceLocal);
-                    if (b) gdn_c16_ws_ = std::move(*b);
+                if (ensure_dev_buf_opt(gdn_c16_ws_, max_ws_bytes)) {
+                    c16_base = static_cast<uint8_t*>(gdn_c16_ws_->native_handle());
                 }
-                if (gdn_c16_ws_) c16_base = static_cast<uint8_t*>(gdn_c16_ws_->native_handle());
             }
             if (c16_base) {
                 const auto* qkvz_base = static_cast<const float*>(qkvz.native_handle());
@@ -3629,11 +3434,7 @@ public:
         // Non-c16 fallback requires full-length co_ptr!
         if (gdn_slice_len < p.seq_len) {
             const std::size_t full_co = static_cast<std::size_t>(p.seq_len) * p.conv_dim * sizeof(float);
-            if (!gdn_conv_out_ || gdn_conv_out_->size_bytes() < full_co) {
-                auto b = allocate(full_co, MemDomain::DeviceLocal);
-                if (!b) return b.status();
-                gdn_conv_out_ = std::move(*b);
-            }
+            if (Status st = ensure_dev_buf(gdn_conv_out_, full_co); !st) return st;
             co_ptr = static_cast<float*>(gdn_conv_out_->native_handle());
         }
         if (p.seq_len >= 16u && p.conv_kernel <= 4u) {
@@ -3727,12 +3528,7 @@ public:
         float* gv_ptr = nullptr;
         float* gvn_ptr = nullptr;
         if (p.seq_len > 12u && !capturing_graph_) {
-            if (!phase_arena_ || phase_arena_->size_bytes() < 2u * buf_bytes) {
-                phase_arena_.reset();
-                auto b = allocate(2u * buf_bytes, MemDomain::DeviceLocal);
-                if (!b) return b.status();
-                phase_arena_ = std::move(*b);
-            }
+            if (Status st = ensure_dev_buf(phase_arena_, 2u * buf_bytes, 0u, nullptr, true); !st) return st;
             auto* ab = static_cast<uint8_t*>(phase_arena_->native_handle());
             gv_ptr  = reinterpret_cast<float*>(ab);
             gvn_ptr = reinterpret_cast<float*>(ab + buf_bytes);
@@ -3740,16 +3536,8 @@ public:
             const std::size_t alloc_ple_b = (p.seq_len <= 12u)
                 ? std::max<std::size_t>(buf_bytes, static_cast<std::size_t>(12u) * p.hc_count * p.hidden_dim * sizeof(float))
                 : buf_bytes;
-            if (!ple_gv_ || ple_gv_->size_bytes() < buf_bytes) {
-                auto b = allocate(alloc_ple_b, MemDomain::DeviceLocal);
-                if (!b) return b.status();
-                ple_gv_ = std::move(*b);
-            }
-            if (!ple_gvn_ || ple_gvn_->size_bytes() < buf_bytes) {
-                auto b = allocate(alloc_ple_b, MemDomain::DeviceLocal);
-                if (!b) return b.status();
-                ple_gvn_ = std::move(*b);
-            }
+            if (Status st = ensure_dev_buf(ple_gv_, buf_bytes, alloc_ple_b); !st) return st;
+            if (Status st = ensure_dev_buf(ple_gvn_, buf_bytes, alloc_ple_b); !st) return st;
             gv_ptr  = static_cast<float*>(ple_gv_->native_handle());
             gvn_ptr = static_cast<float*>(ple_gvn_->native_handle());
         }
@@ -3790,12 +3578,8 @@ public:
         const std::size_t log_b = std::max<std::size_t>(static_cast<std::size_t>(M) * E * sizeof(float),
                                                         static_cast<std::size_t>(8u) * 256u * sizeof(float));
         const std::size_t done_b = static_cast<std::size_t>(8u) * sizeof(uint32_t);
-        if (!moe_rtr_logits_ || moe_rtr_logits_->size_bytes() < log_b) {
-            if (capturing_graph_) return Status::unimplemented("cuda op_moe_router_topk logits missing in graph");
-            auto b = allocate(log_b, MemDomain::DeviceLocal);
-            if (!b) return b.status();
-            moe_rtr_logits_ = std::move(*b);
-        }
+        if (Status st = ensure_dev_buf(moe_rtr_logits_, log_b, 0u,
+                "cuda op_moe_router_topk logits missing in graph"); !st) return st;
         if (!moe_rtr_done_ || moe_rtr_done_->size_bytes() < done_b) {
             if (capturing_graph_) return Status::unimplemented("cuda op_moe_router_topk done missing in graph");
             auto b = allocate(done_b, MemDomain::DeviceLocal);
@@ -3805,25 +3589,26 @@ public:
         }
         const RadGgmlQ8_1* x_q8_ptr = nullptr;
         if (router_dtype == DType::Q8_0) {
-            const uint32_t slabs = M * (H >> 5u);
-            const std::size_t q8_b = static_cast<std::size_t>(slabs) * sizeof(RadGgmlQ8_1);
-            if (!q8_act_ || q8_act_->size_bytes() < q8_b) {
-                if (capturing_graph_) return Status::unimplemented("cuda op_moe_router_topk q8 missing in graph");
-                auto qb = allocate(std::max<std::size_t>(q8_b, static_cast<std::size_t>(12u) * (H >> 5u) * sizeof(RadGgmlQ8_1)), MemDomain::DeviceLocal);
-                if (!qb) return qb.status();
-                q8_act_ = std::move(*qb);
+            if (q8_preq_match(x, M * H)) {
+                x_q8_ptr = static_cast<const RadGgmlQ8_1*>(q8_preq_buf_->native_handle());
+            } else {
+                const uint32_t slabs = M * (H >> 5u);
+                const std::size_t q8_b = static_cast<std::size_t>(slabs) * sizeof(RadGgmlQ8_1);
+                if (Status st = ensure_dev_buf(q8_act_, q8_b,
+                        static_cast<std::size_t>(12u) * (H >> 5u) * sizeof(RadGgmlQ8_1),
+                        "cuda op_moe_router_topk q8 missing in graph"); !st) return st;
+                auto* qm = static_cast<RadGgmlQ8_1*>(q8_act_->native_handle());
+                si::gpu::k_quantize_q8_1<<<(slabs + 3u) / 4u, 128u, 0, stream_->handle()>>>(
+                    static_cast<const float*>(x.native_handle()), qm, slabs);
+                x_q8_ptr = qm;
             }
-            auto* qm = static_cast<RadGgmlQ8_1*>(q8_act_->native_handle());
-            si::gpu::k_quantize_q8_1<<<(slabs + 3u) / 4u, 128u, 0, stream_->handle()>>>(
-                static_cast<const float*>(x.native_handle()), qm, slabs);
-            x_q8_ptr = qm;
         }
         const std::size_t rb = dtype_nbytes(router_dtype, H);
-        const dim3 grd((E + 1u) / 2u, M);
+        const dim3 grd(E, M);
         const float* ps_ptr = post_scale ? static_cast<const float*>(post_scale->native_handle()) : nullptr;
         auto launch_rtr = [&]<int DT>() {
             if (E <= 128u) {
-                si::gpu::k_moe_router_topk_softmax<DT, 128u><<<grd, 64u, 0, stream_->handle()>>>(
+                si::gpu::k_moe_router_topk_softmax<DT, 128u, 1u><<<grd, 256u, 0, stream_->handle()>>>(
                     DT == 1 ? nullptr : static_cast<const float*>(x.native_handle()), x_q8_ptr,
                     static_cast<const uint8_t*>(router_w.native_handle()),
                     static_cast<float*>(moe_rtr_logits_->native_handle()),
@@ -3832,7 +3617,7 @@ public:
                     static_cast<float*>(top_w.native_handle()),
                     ps_ptr, M, H, E, top_k, rb, router_scale, norm_topk ? 1u : 0u, ep_start, ep_count);
             } else {
-                si::gpu::k_moe_router_topk_softmax<DT, 256u><<<grd, 64u, 0, stream_->handle()>>>(
+                si::gpu::k_moe_router_topk_softmax<DT, 256u, 1u><<<grd, 256u, 0, stream_->handle()>>>(
                     DT == 1 ? nullptr : static_cast<const float*>(x.native_handle()), x_q8_ptr,
                     static_cast<const uint8_t*>(router_w.native_handle()),
                     static_cast<float*>(moe_rtr_logits_->native_handle()),
@@ -3905,21 +3690,12 @@ public:
         float* act_ptr = nullptr;
         if (!skip_f32_act_alloc) {
             if (p.M > 12u && !capturing_graph_) {
-                if (!phase_arena_ || phase_arena_->size_bytes() < act_bytes) {
-                    phase_arena_.reset();
-                    auto b = allocate(act_bytes, MemDomain::DeviceLocal);
-                    if (!b) return b.status();
-                    phase_arena_ = std::move(*b);
-                }
+                if (Status st = ensure_dev_buf(phase_arena_, act_bytes, 0u, nullptr, true); !st) return st;
                 act_ptr = static_cast<float*>(phase_arena_->native_handle());
             } else {
                 const std::size_t alloc_act_b = std::max<std::size_t>(
                     act_bytes, static_cast<std::size_t>(12u) * p.top_k * p.FF * sizeof(float));
-                if (!moe_act_ || moe_act_->size_bytes() < act_bytes) {
-                    auto b = allocate(alloc_act_b, MemDomain::DeviceLocal);
-                    if (!b) return b.status();
-                    moe_act_ = std::move(*b);
-                }
+                if (Status st = ensure_dev_buf(moe_act_, act_bytes, alloc_act_b); !st) return st;
                 act_ptr = static_cast<float*>(moe_act_->native_handle());
             }
         }
@@ -3935,16 +3711,8 @@ public:
             const std::size_t w_bytes   = static_cast<std::size_t>(p.M) * p.top_k * sizeof(float);
             const std::size_t alloc_ids = (p.M <= 12u) ? std::max<std::size_t>(ids_bytes, static_cast<std::size_t>(12u) * p.top_k * sizeof(int32_t)) : ids_bytes;
             const std::size_t alloc_w   = (p.M <= 12u) ? std::max<std::size_t>(w_bytes,   static_cast<std::size_t>(12u) * p.top_k * sizeof(float))   : w_bytes;
-            if (!moe_top_ids_ || moe_top_ids_->size_bytes() < ids_bytes) {
-                auto b = allocate(alloc_ids, MemDomain::DeviceLocal);
-                if (!b) return b.status();
-                moe_top_ids_ = std::move(*b);
-            }
-            if (!moe_top_w_ || moe_top_w_->size_bytes() < w_bytes) {
-                auto b = allocate(alloc_w, MemDomain::DeviceLocal);
-                if (!b) return b.status();
-                moe_top_w_ = std::move(*b);
-            }
+            if (Status st = ensure_dev_buf(moe_top_ids_, ids_bytes, alloc_ids); !st) return st;
+            if (Status st = ensure_dev_buf(moe_top_w_, w_bytes, alloc_w); !st) return st;
             auto* tids_mut = static_cast<int32_t*>(moe_top_ids_->native_handle());
             auto* tw_mut   = static_cast<float*>(moe_top_w_->native_handle());
             if (p.sigmoid_gating) {
@@ -4000,11 +3768,7 @@ public:
                             p.up_dtype != DType::MXFP4 && p.up_dtype != DType::NVFP4 &&
                             si::gpu::moe_dtype_supports_grouped(p.down_dtype) && p.down_dtype != DType::NVFP4));
 
-        struct InvalidateMoeOut {
-            CudaDevice* d;
-            const Buffer* out;
-            ~InvalidateMoeOut() { d->q8_preq_invalidate(*out); }
-        } inv_moe_out{this, &out};
+        ScopedQ8Invalidate inv_moe_out{this, &out};
         RadGgmlQ8_1* x_q8_ptr = nullptr;
         const bool moe_hit_preq = (!likely_fp4_moe &&
             (uses_q8_1(p.gate_dtype, g_rad) || uses_q8_1(p.up_dtype, u_rad) || want_shexp) &&
@@ -4017,11 +3781,7 @@ public:
             const std::size_t q8_alloc = (p.M <= 12u)
                 ? std::max<std::size_t>(q8_b, static_cast<std::size_t>(12u) * (p.H >> 5u) * sizeof(RadGgmlQ8_1))
                 : q8_b;
-            if (!q8_act_ || q8_act_->size_bytes() < q8_b) {
-                auto b = allocate(q8_alloc, MemDomain::DeviceLocal);
-                if (b) q8_act_ = std::move(*b);
-            }
-            if (q8_act_) {
+            if (ensure_dev_buf_opt(q8_act_, q8_b, q8_alloc)) {
                 x_q8_ptr = static_cast<RadGgmlQ8_1*>(q8_act_->native_handle());
                 si::gpu::k_quantize_q8_1<<<(slabs + 3u) / 4u, 128u, 0, stream_->handle()>>>(
                     static_cast<const float*>(x.native_handle()), x_q8_ptr, slabs);
@@ -4059,16 +3819,8 @@ public:
             const std::size_t alloc_sp  = (p.M <= 12u)
                 ? std::max<std::size_t>(sp_bytes, static_cast<std::size_t>(12u) * p.top_k * sizeof(int32_t))
                 : sp_bytes;
-            if (!moe_exp_off_ || moe_exp_off_->size_bytes() < off_bytes) {
-                auto b = allocate(off_bytes, MemDomain::DeviceLocal);
-                if (!b) return b.status();
-                moe_exp_off_ = std::move(*b);
-            }
-            if (!moe_sorted_pair_ || moe_sorted_pair_->size_bytes() < sp_bytes) {
-                auto b = allocate(alloc_sp, MemDomain::DeviceLocal);
-                if (!b) return b.status();
-                moe_sorted_pair_ = std::move(*b);
-            }
+            if (Status st = ensure_dev_buf(moe_exp_off_, off_bytes); !st) return st;
+            if (Status st = ensure_dev_buf(moe_sorted_pair_, sp_bytes, alloc_sp); !st) return st;
             auto* exp_off_ptr = static_cast<uint32_t*>(moe_exp_off_->native_handle());
             auto* sp_ptr      = static_cast<int32_t*>(moe_sorted_pair_->native_handle());
 
@@ -4149,16 +3901,8 @@ public:
                 if (use_fp4_moe && (p.FF & 127u) == 0u) {
                     const std::size_t x_fp4_b = static_cast<std::size_t>(p.M) * (p.H >> 1u);
                     const std::size_t x_sf_b  = static_cast<std::size_t>(p.M) * (p.H >> 6u) * sizeof(uint32_t);
-                    if (!nvfp4_a_ || nvfp4_a_->size_bytes() < x_fp4_b) {
-                        auto b = allocate(x_fp4_b, MemDomain::DeviceLocal);
-                        if (!b) return b.status();
-                        nvfp4_a_ = std::move(*b);
-                    }
-                    if (!nvfp4_a_sf_ || nvfp4_a_sf_->size_bytes() < x_sf_b) {
-                        auto b = allocate(x_sf_b, MemDomain::DeviceLocal);
-                        if (!b) return b.status();
-                        nvfp4_a_sf_ = std::move(*b);
-                    }
+                    if (Status st = ensure_dev_buf(nvfp4_a_, x_fp4_b); !st) return st;
+                    if (Status st = ensure_dev_buf(nvfp4_a_sf_, x_sf_b); !st) return st;
                     auto* x_fp4_ptr = static_cast<uint32_t*>(nvfp4_a_->native_handle());
                     auto* x_sf_ptr  = static_cast<uint32_t*>(nvfp4_a_sf_->native_handle());
                     const uint32_t x_blks = p.M * (p.H >> 5u);
@@ -4169,12 +3913,7 @@ public:
                     const std::size_t a_fp4_b = (static_cast<std::size_t>(a_rows) * (p.FF >> 1u) + 255u) & ~std::size_t{255u};
                     const std::size_t a_sf_b  = (static_cast<std::size_t>(a_rows) * (p.FF >> 6u) * sizeof(uint32_t) + 255u) & ~std::size_t{255u};
                     const std::size_t need_act_arena = a_fp4_b + a_sf_b;
-                    if (!phase_arena_ || phase_arena_->size_bytes() < need_act_arena) {
-                        phase_arena_.reset();
-                        auto b = allocate(need_act_arena, MemDomain::DeviceLocal);
-                        if (!b) return b.status();
-                        phase_arena_ = std::move(*b);
-                    }
+                    if (Status st = ensure_dev_buf(phase_arena_, need_act_arena, 0u, nullptr, true); !st) return st;
                     auto* arena_b   = static_cast<uint8_t*>(phase_arena_->native_handle());
                     auto* a_fp4_ptr = reinterpret_cast<uint32_t*>(arena_b);
                     auto* a_sf_ptr  = reinterpret_cast<uint32_t*>(arena_b + a_fp4_b);
@@ -4209,16 +3948,8 @@ public:
                 if (use_fp4_moe) {
                     const std::size_t x_fp4_b = static_cast<std::size_t>(p.M) * (p.H >> 1u);
                     const std::size_t x_sf_b  = static_cast<std::size_t>(p.M) * (p.H >> 6u) * sizeof(uint32_t);
-                    if (!nvfp4_a_ || nvfp4_a_->size_bytes() < x_fp4_b) {
-                        auto b = allocate(x_fp4_b, MemDomain::DeviceLocal);
-                        if (!b) return b.status();
-                        nvfp4_a_ = std::move(*b);
-                    }
-                    if (!nvfp4_a_sf_ || nvfp4_a_sf_->size_bytes() < x_sf_b) {
-                        auto b = allocate(x_sf_b, MemDomain::DeviceLocal);
-                        if (!b) return b.status();
-                        nvfp4_a_sf_ = std::move(*b);
-                    }
+                    if (Status st = ensure_dev_buf(nvfp4_a_, x_fp4_b); !st) return st;
+                    if (Status st = ensure_dev_buf(nvfp4_a_sf_, x_sf_b); !st) return st;
                     auto* x_fp4_ptr = static_cast<uint32_t*>(nvfp4_a_->native_handle());
                     auto* x_sf_ptr  = static_cast<uint32_t*>(nvfp4_a_sf_->native_handle());
                     const uint32_t x_blks = p.M * (p.H >> 4u);
@@ -4228,15 +3959,7 @@ public:
                         const uint32_t a_rows = p.M * p.top_k;
                         const std::size_t a_fp4_b = static_cast<std::size_t>(a_rows) * (p.FF >> 1u);
                         const std::size_t a_sf_b  = static_cast<std::size_t>(a_rows) * (p.FF >> 6u) * sizeof(uint32_t);
-                        if (!nvfp4_b_ || nvfp4_b_->size_bytes() < a_fp4_b) {
-                            auto b = allocate(a_fp4_b, MemDomain::DeviceLocal);
-                            if (b) nvfp4_b_ = std::move(*b);
-                        }
-                        if (!nvfp4_b_sf_ || nvfp4_b_sf_->size_bytes() < a_sf_b) {
-                            auto b = allocate(a_sf_b, MemDomain::DeviceLocal);
-                            if (b) nvfp4_b_sf_ = std::move(*b);
-                        }
-                        if (nvfp4_b_ && nvfp4_b_sf_ && nvfp4_b_->size_bytes() >= a_fp4_b && nvfp4_b_sf_->size_bytes() >= a_sf_b) {
+                        if (ensure_dev_buf_opt(nvfp4_b_, a_fp4_b) && ensure_dev_buf_opt(nvfp4_b_sf_, a_sf_b)) {
                             fused_a_fp4_ptr = static_cast<uint32_t*>(nvfp4_b_->native_handle());
                             fused_a_sf_ptr  = static_cast<uint32_t*>(nvfp4_b_sf_->native_handle());
                         }
@@ -4280,11 +4003,7 @@ public:
                     did_gu = true;
                 }
                 if (!did_gu) {
-                    if (!moe_gate_tmp_ || moe_gate_tmp_->size_bytes() < act_bytes) {
-                        auto b = allocate(act_bytes, MemDomain::DeviceLocal);
-                        if (!b) return b.status();
-                        moe_gate_tmp_ = std::move(*b);
-                    }
+                    if (Status st = ensure_dev_buf(moe_gate_tmp_, act_bytes); !st) return st;
                     auto* g_ptr = static_cast<float*>(moe_gate_tmp_->native_handle());
                     if (!si::gpu::launch_moe_grouped_single_proj(
                             p.gate_dtype, stream_->handle(), x_q8_ptr, exp_off_ptr, sp_ptr,
@@ -4315,16 +4034,8 @@ public:
                     const uint32_t a_rows = p.M * p.top_k;
                     const std::size_t a_fp4_b = static_cast<std::size_t>(a_rows) * (p.FF >> 1u);
                     const std::size_t a_sf_b  = static_cast<std::size_t>(a_rows) * (p.FF >> 6u) * sizeof(uint32_t);
-                    if (!nvfp4_a_ || nvfp4_a_->size_bytes() < a_fp4_b) {
-                        auto b = allocate(a_fp4_b, MemDomain::DeviceLocal);
-                        if (!b) return b.status();
-                        nvfp4_a_ = std::move(*b);
-                    }
-                    if (!nvfp4_a_sf_ || nvfp4_a_sf_->size_bytes() < a_sf_b) {
-                        auto b = allocate(a_sf_b, MemDomain::DeviceLocal);
-                        if (!b) return b.status();
-                        nvfp4_a_sf_ = std::move(*b);
-                    }
+                    if (Status st = ensure_dev_buf(nvfp4_a_, a_fp4_b); !st) return st;
+                    if (Status st = ensure_dev_buf(nvfp4_a_sf_, a_sf_b); !st) return st;
                     a_fp4_ptr = static_cast<uint32_t*>(nvfp4_a_->native_handle());
                     a_sf_ptr  = static_cast<uint32_t*>(nvfp4_a_sf_->native_handle());
                     const uint32_t a_blks = a_rows * (p.FF >> 4u);
@@ -4347,11 +4058,7 @@ public:
 
             const uint32_t slabs = p.M * p.top_k * (p.FF >> 5u);
             const std::size_t q8_b = static_cast<std::size_t>(slabs) * sizeof(RadGgmlQ8_1);
-            if (!moe_q8_act_ || moe_q8_act_->size_bytes() < q8_b) {
-                auto b = allocate(q8_b, MemDomain::DeviceLocal);
-                if (!b) return b.status();
-                moe_q8_act_ = std::move(*b);
-            }
+            if (Status st = ensure_dev_buf(moe_q8_act_, q8_b); !st) return st;
             auto* act_q8_ptr = static_cast<RadGgmlQ8_1*>(moe_q8_act_->native_handle());
             si::gpu::k_quantize_q8_1<<<(slabs + 3u) / 4u, 128u, 0, stream_->handle()>>>(
                 act_ptr, act_q8_ptr, slabs);
@@ -4383,16 +4090,60 @@ public:
 
         RadGgmlQ8_1* act_q8_ptr = nullptr;
         if (uses_q8_1(p.down_dtype, d_rad) && (p.FF & 31u) == 0u) {
-            const uint32_t slabs = p.M * p.top_k * (p.FF >> 5u);
+            const uint32_t extra_sh = (p.M == 1u && want_shexp && p.shexp_ff == p.FF) ? 1u : 0u;
+            const uint32_t slabs = (p.M * p.top_k + extra_sh) * (p.FF >> 5u);
             const std::size_t q8_b = static_cast<std::size_t>(slabs) * sizeof(RadGgmlQ8_1);
             const std::size_t q8_alloc = (p.M <= 12u)
-                ? std::max<std::size_t>(q8_b, static_cast<std::size_t>(12u) * p.top_k * (p.FF >> 5u) * sizeof(RadGgmlQ8_1))
+                ? std::max<std::size_t>(q8_b, static_cast<std::size_t>(12u * p.top_k + 1u) * (p.FF >> 5u) * sizeof(RadGgmlQ8_1))
                 : q8_b;
-            if (!moe_q8_act_ || moe_q8_act_->size_bytes() < q8_b) {
-                auto b = allocate(q8_alloc, MemDomain::DeviceLocal);
-                if (b) moe_q8_act_ = std::move(*b);
+            if (ensure_dev_buf_opt(moe_q8_act_, q8_b, q8_alloc)) {
+                act_q8_ptr = static_cast<RadGgmlQ8_1*>(moe_q8_act_->native_handle());
             }
-            if (moe_q8_act_) act_q8_ptr = static_cast<RadGgmlQ8_1*>(moe_q8_act_->native_handle());
+        }
+
+        // High-occupancy 1-row/warp M==1 fused MoE (+ optional Q8_0 shared expert):
+        // Launch 1: 1-row/warp Routed Gate+Up+Act (+ ShExp Gate+Up+Act + ShScale) -> ActF32 (L2-resident)
+        // Launch 2: k_quantize_q8_1 (ActF32 -> ActQ8 in L2)
+        // Launch 3: 1-row/warp Routed Down+Reduce (+ ShExp Down+Scale+Add)
+        if (p.M == 1u && !p.non_gated && x_q8_ptr && act_q8_ptr &&
+            (p.H & 31u) == 0u && (p.FF & 31u) == 0u &&
+            si::gpu::moe_supports_q8_down_m1(p.down_dtype)) {
+            const bool fuse_sh = want_shexp && (p.shexp_ff == p.FF);
+            float* sc_ptr = nullptr;
+            if (fuse_sh && ensure_dev_buf_opt(shexp_scale_, 64u)) {
+                sc_ptr = static_cast<float*>(shexp_scale_->native_handle());
+            }
+            const bool use_sh = fuse_sh && (sc_ptr != nullptr);
+            const uint32_t total_exps = p.top_k + (use_sh ? 1u : 0u);
+            const std::size_t f32_act_b = static_cast<std::size_t>(total_exps) * p.FF * sizeof(float);
+            float* m1_act_ptr = ensure_dev_buf_opt(moe_act_, f32_act_b,
+                    static_cast<std::size_t>(12u * p.top_k + 1u) * p.FF * sizeof(float))
+                ? static_cast<float*>(moe_act_->native_handle()) : nullptr;
+            if (m1_act_ptr && (!want_shexp || use_sh) &&
+                si::gpu::launch_moe_gate_up_f32_shexp_m1(
+                    p.gate_dtype, p.up_dtype, stream_->handle(),
+                    static_cast<const float*>(x.native_handle()), x_q8_ptr, top_ids,
+                    static_cast<const uint8_t*>(gate_exps.native_handle()),
+                    static_cast<const uint8_t*>(up_exps.native_handle()),
+                    use_sh ? static_cast<const uint8_t*>(shexp_gate->native_handle()) : nullptr,
+                    use_sh ? static_cast<const uint8_t*>(shexp_up->native_handle()) : nullptr,
+                    (use_sh && shexp_gate_inp) ? static_cast<const float*>(shexp_gate_inp->native_handle()) : nullptr,
+                    m1_act_ptr, sc_ptr, p.H, p.FF, p.top_k, p.gelu)) {
+                const uint32_t q_slabs = total_exps * (p.FF >> 5u);
+                si::gpu::k_quantize_q8_1<<<(q_slabs + 3u) >> 2u, 128u, 0, stream_->handle()>>>(
+                    m1_act_ptr, act_q8_ptr, q_slabs);
+                st = check_launch();
+                if (!st) return st;
+                if (si::gpu::launch_moe_down_reduce_shexp_m1(
+                        p.down_dtype, stream_->handle(),
+                        act_q8_ptr, top_ids, top_w,
+                        static_cast<const uint8_t*>(down_exps.native_handle()),
+                        use_sh ? static_cast<const uint8_t*>(shexp_down->native_handle()) : nullptr,
+                        sc_ptr, static_cast<float*>(out.native_handle()),
+                        p.H, p.FF, p.top_k, p.accumulate_out)) {
+                    return check_launch();
+                }
+            }
         }
 
         // Small-batch (2 <= M <= 6) deduplicated-expert path ON by default (opt-out via SI_DISABLE_SMALL_DEDUP_MOE=1)
@@ -4406,11 +4157,7 @@ public:
             (p.H & 31u) == 0u && (p.FF & 31u) == 0u) {
             const uint32_t np = p.M * p.top_k;
             const std::size_t sm_bytes = 512u * sizeof(uint32_t); // UniqEid[96]+UniqOff[97]+UniqPairs[96]+UniqCnt[1]
-            if (!moe_exp_off_ || moe_exp_off_->size_bytes() < sm_bytes) {
-                auto b = allocate(sm_bytes, MemDomain::DeviceLocal);
-                if (b) moe_exp_off_ = std::move(*b);
-            }
-            if (moe_exp_off_) {
+            if (ensure_dev_buf_opt(moe_exp_off_, sm_bytes)) {
                 auto* base = static_cast<uint32_t*>(moe_exp_off_->native_handle());
                 int32_t*  u_eid   = reinterpret_cast<int32_t*>(base);
                 uint32_t* u_off   = base + 128u;
@@ -4484,11 +4231,7 @@ public:
             const std::size_t alloc_gt = (p.M <= 12u)
                 ? std::max<std::size_t>(act_bytes, static_cast<std::size_t>(12u) * p.top_k * p.FF * sizeof(float))
                 : act_bytes;
-            if (!moe_gate_tmp_ || moe_gate_tmp_->size_bytes() < act_bytes) {
-                auto b = allocate(alloc_gt, MemDomain::DeviceLocal);
-                if (!b) return b.status();
-                moe_gate_tmp_ = std::move(*b);
-            }
+            if (Status st = ensure_dev_buf(moe_gate_tmp_, act_bytes, alloc_gt); !st) return st;
             auto* g_ptr = static_cast<float*>(moe_gate_tmp_->native_handle());
             if (!si::gpu::launch_moe_single_proj(p.gate_dtype, stream_->handle(),
                                                  static_cast<const float*>(x.native_handle()), x_q8_ptr,
@@ -4534,16 +4277,8 @@ public:
             const std::size_t alloc_sa = (p.M <= 12u)
                 ? std::max<std::size_t>(sa_bytes, static_cast<std::size_t>(12u) * p.shexp_ff * sizeof(float))
                 : sa_bytes;
-            if (!shexp_act_ || shexp_act_->size_bytes() < sa_bytes) {
-                auto b = allocate(alloc_sa, MemDomain::DeviceLocal);
-                if (!b) return b.status();
-                shexp_act_ = std::move(*b);
-            }
-            if (!shexp_scale_) {
-                auto b = allocate(64u, MemDomain::DeviceLocal);
-                if (!b) return b.status();
-                shexp_scale_ = std::move(*b);
-            }
+            if (Status st = ensure_dev_buf(shexp_act_, sa_bytes, alloc_sa); !st) return st;
+            if (Status st = ensure_dev_buf(shexp_scale_, 64u); !st) return st;
             auto* sa_ptr = static_cast<float*>(shexp_act_->native_handle());
             auto* sc_ptr = static_cast<float*>(shexp_scale_->native_handle());
             const std::size_t gu_rb = dtype_nbytes(DType::Q8_0, p.H);
@@ -4630,14 +4365,8 @@ public:
         if (e != cudaSuccess) return Status::device_error(cuda_err_str(e));
         q8_preq_invalidate_all();
         const std::size_t pre_q8_b = static_cast<std::size_t>(12u) * 1024u * sizeof(RadGgmlQ8_1);
-        if (!q8_preq_buf_ || q8_preq_buf_->size_bytes() < pre_q8_b) {
-            auto b = allocate(pre_q8_b, MemDomain::DeviceLocal);
-            if (b) q8_preq_buf_ = std::move(*b);
-        }
-        if (!q8_act_ || q8_act_->size_bytes() < pre_q8_b) {
-            auto b = allocate(pre_q8_b, MemDomain::DeviceLocal);
-            if (b) q8_act_ = std::move(*b);
-        }
+        ensure_dev_buf_opt(q8_preq_buf_, pre_q8_b);
+        ensure_dev_buf_opt(q8_act_, pre_q8_b);
         e = cudaStreamBeginCapture(stream_->handle(), cudaStreamCaptureModeThreadLocal);
         if (e != cudaSuccess) return Status::device_error(cuda_err_str(e));
         capturing_graph_ = true;
@@ -4785,11 +4514,7 @@ public:
         const uint32_t slabs = K >> 5u;
         const std::size_t q8_b = static_cast<std::size_t>(slabs) * sizeof(RadGgmlQ8_1);
         const std::size_t q8_alloc = std::max<std::size_t>(q8_b, static_cast<std::size_t>(12u) * slabs * sizeof(RadGgmlQ8_1));
-        if (!q8_act_ || q8_act_->size_bytes() < q8_b) {
-            auto b = allocate(q8_alloc, MemDomain::DeviceLocal);
-            if (!b) return b.status();
-            q8_act_ = std::move(*b);
-        }
+        if (Status st = ensure_dev_buf(q8_act_, q8_b, q8_alloc); !st) return st;
         auto* x_q8 = static_cast<RadGgmlQ8_1*>(q8_act_->native_handle());
         si::gpu::k_quantize_q8_1<<<(slabs + 3u) / 4u, 128u, 0, stream_->handle()>>>(
             static_cast<const float*>(x.native_handle()), x_q8, slabs);
@@ -5071,16 +4796,8 @@ public:
             if (num_splits > 1u) {
                 const std::size_t need_po = static_cast<std::size_t>(rows) * n_heads * num_splits * head_dim * sizeof(float);
                 const std::size_t need_ml = static_cast<std::size_t>(rows) * n_heads * num_splits * 2u * sizeof(float);
-                if (!fa2_splitk_po_ || fa2_splitk_po_->size_bytes() < need_po) {
-                    auto bo = allocate(need_po, MemDomain::DeviceLocal);
-                    if (!bo) return bo.status();
-                    fa2_splitk_po_ = std::move(*bo);
-                }
-                if (!fa2_splitk_ml_ || fa2_splitk_ml_->size_bytes() < need_ml) {
-                    auto bm = allocate(need_ml, MemDomain::DeviceLocal);
-                    if (!bm) return bm.status();
-                    fa2_splitk_ml_ = std::move(*bm);
-                }
+                if (Status st = ensure_dev_buf(fa2_splitk_po_, need_po); !st) return st;
+                if (Status st = ensure_dev_buf(fa2_splitk_ml_, need_ml); !st) return st;
                 dim3 tc_grd(n_kv_heads, num_splits);
                 si::gpu::k_dflash_attn_f16_tc<128u, true><<<tc_grd, 128u, 0, stream_->handle()>>>(
                     static_cast<const float*>(q_f32.native_handle()),
@@ -5159,16 +4876,8 @@ public:
         }
         const std::size_t part_id_b = static_cast<std::size_t>(rows) * n_cand * sizeof(int32_t);
         const std::size_t part_val_b = static_cast<std::size_t>(rows) * n_cand * sizeof(float);
-        if (!topk_part_ids_ || topk_part_ids_->size_bytes() < part_id_b) {
-            auto b = allocate(part_id_b, MemDomain::DeviceLocal);
-            if (!b) return b.status();
-            topk_part_ids_ = std::move(*b);
-        }
-        if (!topk_part_vals_ || topk_part_vals_->size_bytes() < part_val_b) {
-            auto b = allocate(part_val_b, MemDomain::DeviceLocal);
-            if (!b) return b.status();
-            topk_part_vals_ = std::move(*b);
-        }
+        if (Status st = ensure_dev_buf(topk_part_ids_, part_id_b); !st) return st;
+        if (Status st = ensure_dev_buf(topk_part_vals_, part_val_b); !st) return st;
         cudaSetDevice(dev_id_);
         dim3 g1(blocks, rows);
         si::gpu::k_row_topk_stage1<<<g1, 256u, 0, stream_->handle()>>>(
@@ -5279,11 +4988,7 @@ public:
         }
         if (!has_int8_mma_ || M > 16u) {
             const std::size_t up_bytes = static_cast<std::size_t>(M) * N * sizeof(float);
-            if (!nf2_up_scratch_ || nf2_up_scratch_->size_bytes() < up_bytes) {
-                auto ub = allocate(up_bytes, MemDomain::DeviceLocal);
-                if (!ub) return ub.status();
-                nf2_up_scratch_ = std::move(*ub);
-            }
+            if (Status st = ensure_dev_buf(nf2_up_scratch_, up_bytes); !st) return st;
             Status st = op_gemm_nf2g32(s, a, w_gate, act_out, M, N, K, sc_off_g, 1.0f);
             if (!st) return st;
             st = op_gemm_nf2g32(s, a, w_up, *nf2_up_scratch_, M, N, K, sc_off_u, 1.0f);
@@ -5412,16 +5117,8 @@ public:
             if (n_splits >= 2u) {
                 const std::size_t need_po = static_cast<std::size_t>(M) * nh * n_splits * hd * sizeof(float);
                 const std::size_t need_ml = static_cast<std::size_t>(M) * nh * n_splits * 2u * sizeof(float);
-                if (!splitk_po_ || splitk_po_->size_bytes() < need_po) {
-                    auto bo = allocate(need_po, MemDomain::DeviceLocal);
-                    if (!bo) return bo.status();
-                    splitk_po_ = std::move(*bo);
-                }
-                if (!splitk_ml_ || splitk_ml_->size_bytes() < need_ml) {
-                    auto bm = allocate(need_ml, MemDomain::DeviceLocal);
-                    if (!bm) return bm.status();
-                    splitk_ml_ = std::move(*bm);
-                }
+                if (Status st = ensure_dev_buf(splitk_po_, need_po); !st) return st;
+                if (Status st = ensure_dev_buf(splitk_ml_, need_ml); !st) return st;
                 const dim3 g1(n_splits, nh, M);
                 auto* po = static_cast<float*>(splitk_po_->native_handle());
                 auto* ml = static_cast<float*>(splitk_ml_->native_handle());
@@ -5638,16 +5335,46 @@ private:
         const std::size_t need = static_cast<std::size_t>(elems >> 5u) * sizeof(RadGgmlQ8_1);
         return q8_preq_buf_->size_bytes() >= need;
     }
+    struct ScopedQ8Invalidate {
+        CudaDevice* dev;
+        const Buffer* b0;
+        const Buffer* b1 = nullptr;
+        const Buffer* b2 = nullptr;
+        ~ScopedQ8Invalidate() {
+            if (b0) dev->q8_preq_invalidate(*b0);
+            if (b1) dev->q8_preq_invalidate(*b1);
+            if (b2) dev->q8_preq_invalidate(*b2);
+        }
+    };
+    Status ensure_dev_buf(BufferPtr& slot, std::size_t need_bytes,
+                          std::size_t alloc_bytes = 0u,
+                          const char* graph_err = nullptr,
+                          bool reset_first = false) {
+        if (slot && slot->size_bytes() >= need_bytes) return Status::ok();
+        if (graph_err && capturing_graph_) return Status::unimplemented(graph_err);
+        if (reset_first) slot.reset();
+        auto b = allocate(std::max(need_bytes, alloc_bytes), MemDomain::DeviceLocal);
+        if (!b) return b.status();
+        slot = std::move(*b);
+        return Status::ok();
+    }
+    bool ensure_dev_buf_opt(BufferPtr& slot, std::size_t need_bytes,
+                            std::size_t alloc_bytes = 0u,
+                            bool invalidate_graph = false) {
+        if (slot && slot->size_bytes() >= need_bytes) return true;
+        if (capturing_graph_) return false;
+        if (invalidate_graph && slot) invalidate_decode_graph();
+        auto b = allocate(std::max(need_bytes, alloc_bytes), MemDomain::DeviceLocal);
+        if (!b) return false;
+        slot = std::move(*b);
+        return true;
+    }
     RadGgmlQ8_1* q8_preq_prepare(uint32_t elems) {
         if (elems == 0u || (elems & 31u) != 0u) return nullptr;
         const std::size_t need = static_cast<std::size_t>(elems >> 5u) * sizeof(RadGgmlQ8_1);
-        if (!q8_preq_buf_ || q8_preq_buf_->size_bytes() < need) {
-            if (capturing_graph_) return nullptr;
-            const std::size_t alloc_b = std::max<std::size_t>(
-                need, static_cast<std::size_t>(12u) * 1024u * sizeof(RadGgmlQ8_1));
-            auto b = allocate(alloc_b, MemDomain::DeviceLocal);
-            if (!b) return nullptr;
-            q8_preq_buf_ = std::move(*b);
+        if (!ensure_dev_buf_opt(q8_preq_buf_, need,
+                                static_cast<std::size_t>(12u) * 1024u * sizeof(RadGgmlQ8_1))) {
+            return nullptr;
         }
         return static_cast<RadGgmlQ8_1*>(q8_preq_buf_->native_handle());
     }
