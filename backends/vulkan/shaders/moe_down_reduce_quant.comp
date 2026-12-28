@@ -7,6 +7,7 @@
 // - Shares 8x vec4 activation loads across 2 output columns; reduces all top_k experts in registers.
 // Grid = ((H + 7) / 8, M, 1).
 layout(local_size_x = 32, local_size_x_id = 1, local_size_y = 4, local_size_z = 1) in;
+layout(constant_id = 2) const uint SPEC_DOWN_DT = 0u;
 
 layout(set = 0, binding = 0) readonly buffer BufAct    { vec4  Act4[]; };
 layout(set = 0, binding = 1) readonly buffer BufTopIds { int   TopIds[]; };
@@ -33,9 +34,10 @@ shared uint sKsign[32];
 SI_DEFINE_QUANT_UNIT_DOT(dot_down_unit, Down)
 
 void main() {
+    const uint down_dt = (SPEC_DOWN_DT != 0u) ? SPEC_DOWN_DT : pc.down_dt;
     uint lane = gl_LocalInvocationID.x;
     uint ly   = gl_LocalInvocationID.y;
-    if (pc.down_dt == 22u) {
+    if (down_dt == 22u) {
         uint tid  = ly * gl_WorkGroupSize.x + lane;
         uint wg_n = gl_WorkGroupSize.x * 4u;
         for (uint i = tid; i < 256u; i += wg_n) sGrid[i] = LUT[3616u + i];
@@ -48,10 +50,10 @@ void main() {
     if (n0 >= pc.H || m >= pc.M) return;
 
     bool has1    = (n0 + 1u < pc.H);
-    uint d_rb    = quant_row_bytes(pc.down_dt, pc.FF);
+    uint d_rb    = quant_row_bytes(down_dt, pc.FF);
     uint n_units = pc.FF >> 5u;
     uint ff4     = pc.FF >> 2u;
-    bool need_sa = (pc.down_dt == 5u || pc.down_dt == 9u);
+    bool need_sa = (down_dt == 5u || down_dt == 9u);
 
     float tot0 = 0.0, tot1 = 0.0;
     for (uint k = 0u; k < pc.top_k; ++k) {
@@ -72,9 +74,9 @@ void main() {
                 vec4 xs = (x0 + x1) + (x2 + x3) + (x4 + x5) + (x6 + x7);
                 sa = (xs.x + xs.y) + (xs.z + xs.w);
             }
-            acc0 += dot_down_unit(pc.down_dt, base0, unit, x0, x1, x2, x3, x4, x5, x6, x7, sa);
+            acc0 += dot_down_unit(down_dt, base0, unit, x0, x1, x2, x3, x4, x5, x6, x7, sa);
             if (has1) {
-                acc1 += dot_down_unit(pc.down_dt, base1, unit, x0, x1, x2, x3, x4, x5, x6, x7, sa);
+                acc1 += dot_down_unit(down_dt, base1, unit, x0, x1, x2, x3, x4, x5, x6, x7, sa);
             }
         }
         tot0 = fma(ew, subgroupAdd(acc0), tot0);
