@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "model/model_config.h"
+#include "runtime/mm_ops.h"
 #include "smoothinfer/hal.h"
 #include "smoothinfer/status.h"
 
@@ -115,28 +116,27 @@ public:
     StatusOr<std::vector<float>> encode(const RgbImage& image, uint32_t* out_num_tokens = nullptr);
 
 private:
-    struct DevMat {
-        BufferPtr buf;
-        DType dtype = DType::F32;
-        float scale = 1.0f;
-        bool valid() const noexcept { return buf != nullptr; }
-    };
-
     struct ViTLayer {
         std::vector<float> ln1_w, ln1_b;
-        DevMat wq, wk, wv, wqkv, wo;
+        MmDevMat wq, wk, wv, wqkv, wo;
         std::vector<float> bq, bk, bv, bqkv, bo;
         std::vector<float> ln2_w, ln2_b;
-        DevMat ffn_up, ffn_gate, ffn_down;  // SwiGLU uses ffn_gate (w1), ffn_up (w3), ffn_down (w2)
+        MmDevMat ffn_up, ffn_gate, ffn_down;  // SwiGLU uses ffn_gate (w1), ffn_up (w3), ffn_down (w2)
         std::vector<float> ffn_up_b, ffn_gate_b, ffn_down_b;
     };
 
-    Status run_linear(const std::vector<float>& a_host, const DevMat& w,
+    Status run_linear(const std::vector<float>& a_host, const MmDevMat& w,
                       const std::vector<float>& bias, std::vector<float>& c_host,
-                      uint32_t M, uint32_t N, uint32_t K);
+                      uint32_t M, uint32_t N, uint32_t K) {
+        return mm_run_linear(*dev_, sc_, a_host, w, bias, c_host, M, N, K);
+    }
     Status run_bidirectional_attn(const std::vector<float>& q, const std::vector<float>& k,
                                   const std::vector<float>& v, std::vector<float>& out,
-                                  uint32_t seq, uint32_t n_heads, uint32_t head_dim);
+                                  uint32_t seq, uint32_t n_heads, uint32_t head_dim) {
+        return mm_run_bidirectional_attn(*dev_, sc_, q, k, v, out, seq, n_heads, head_dim);
+    }
+    Status run_mlp_projector(std::vector<float>& cur, uint32_t R, uint32_t in_dim,
+                             bool gelu_tanh, bool use_mm1 = false);
     Status run_vit_block(uint32_t layer_idx, std::vector<float>& h, uint32_t seq,
                          bool use_rmsnorm, bool gelu_tanh,
                          const std::function<void(std::vector<float>&)>& apply_rope,
@@ -157,7 +157,7 @@ private:
     Device* dev_ = nullptr;
 
     // Patch embedding [hidden_size, patch_in_dim] (kept on device for fast GEMM)
-    DevMat patch_w_dev_;
+    MmDevMat patch_w_dev_;
     std::vector<float> patch_b_;
     uint32_t patch_in_dim_ = 0;
 
@@ -173,30 +173,30 @@ private:
     std::vector<ViTLayer> layers_;
 
     // Optional spatial patch merger [out, in] (Pixtral patch_merger / Glm4V Conv2d downsample)
-    DevMat patch_merger_w_;
+    MmDevMat patch_merger_w_;
     std::vector<float> patch_merger_b_;
     uint32_t patch_merger_in_dim_ = 0;
     uint32_t patch_merger_out_dim_ = 0;
 
     // Multimodal projector weights (1-layer, 2-layer, 3-layer MuseGlimmer/Llama4, 4-layer MiniMaxM3V, or Glm4V SwiGLU)
-    DevMat mm0_w_;
+    MmDevMat mm0_w_;
     std::vector<float> mm0_b_;
     uint32_t mm0_in_dim_ = 0;
     uint32_t mm0_out_dim_ = 0;
-    DevMat mm1_w_;
+    MmDevMat mm1_w_;
     std::vector<float> mm1_b_;
     uint32_t mm1_out_dim_ = 0;
-    DevMat mm2_w_;
+    MmDevMat mm2_w_;
     std::vector<float> mm2_b_;
     uint32_t mm2_in_dim_ = 0;
     uint32_t mm2_out_dim_ = 0;
-    DevMat mm3_w_;
+    MmDevMat mm3_w_;
     std::vector<float> mm3_b_;
     uint32_t mm3_out_dim_ = 0;
 
     // Glm4V / InternVL projector LayerNorm + Glm4V SwiGLU projector
     std::vector<float> mm_norm_w_, mm_norm_b_;
-    DevMat mm_gate_w_, mm_up_w_, mm_down_w_;
+    MmDevMat mm_gate_w_, mm_up_w_, mm_down_w_;
     std::vector<float> mm_gate_b_, mm_up_b_, mm_down_b_;
     uint32_t mm_ffn_dim_ = 0;
     uint32_t mm_down_out_dim_ = 0;
@@ -205,7 +205,7 @@ private:
     std::vector<float> img_start_emb_, img_newline_emb_, img_end_emb_;
 
     // Persistent device scratch buffers (reused across layers and calls)
-    BufferPtr sc_a_, sc_c_, sc_q_, sc_k_, sc_v_, sc_o_;
+    MmScratch sc_;
 };
 
 } // namespace si

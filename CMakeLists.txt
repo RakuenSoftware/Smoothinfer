@@ -83,6 +83,7 @@ add_library(smoothinfer_core STATIC
   src/runtime/lora.cpp
   src/runtime/cvec.cpp
   src/runtime/vision.cpp
+  src/runtime/mm_ops.cpp
   src/runtime/audio.cpp
   src/runtime/kld.cpp
   src/runtime/grammar.cpp

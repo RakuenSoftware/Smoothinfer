@@ -5417,6 +5417,55 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk(
                                          prune_shared_kv_to_last, skip_shared_kv_layers);
 }
 
+static Status run_symmetric_swa_attn(Device& dev,
+                                     const Buffer& qb, const Buffer& kb, const Buffer& vb, Buffer& ob,
+                                     uint32_t sq, uint32_t skv, uint32_t poff,
+                                     uint32_t n_heads, uint32_t n_kv_heads, uint32_t hd,
+                                     float scale, uint32_t sliding_window) {
+    const uint32_t half_w = sliding_window / 2u;
+    const float eff_scale = (scale > 0.0f) ? scale : (1.0f / std::sqrt(static_cast<float>(hd)));
+    const uint32_t gqa_rep = std::max<uint32_t>(1u, n_heads / std::max<uint32_t>(1u, n_kv_heads));
+    const std::size_t q_dim = static_cast<std::size_t>(n_heads) * hd;
+    const std::size_t kv_dim = static_cast<std::size_t>(n_kv_heads) * hd;
+    std::vector<float> qh(static_cast<std::size_t>(sq) * q_dim);
+    std::vector<float> kh(static_cast<std::size_t>(skv) * kv_dim);
+    std::vector<float> vh(static_cast<std::size_t>(skv) * kv_dim);
+    std::vector<float> oh(static_cast<std::size_t>(sq) * q_dim, 0.0f);
+    Status st = dev.copy_from_device(qh.data(), qb, 0u, qh.size() * sizeof(float));
+    if (!st) return st;
+    if (!(st = dev.copy_from_device(kh.data(), kb, 0u, kh.size() * sizeof(float)))) return st;
+    if (!(st = dev.copy_from_device(vh.data(), vb, 0u, vh.size() * sizeof(float)))) return st;
+    std::vector<float> sc(skv);
+    for (uint32_t tq = 0u; tq < sq; ++tq) {
+        const uint32_t qp = poff + tq;
+        const uint32_t lo = (qp > half_w) ? (qp - half_w) : 0u;
+        const uint32_t hi = std::min<uint32_t>(skv, qp + half_w + 1u);
+        for (uint32_t h = 0u; h < n_heads; ++h) {
+            const uint32_t kvh = h / gqa_rep;
+            const float* qv = qh.data() + (static_cast<std::size_t>(tq) * n_heads + h) * hd;
+            float mx = -3.402823466e+38f;
+            for (uint32_t tk = lo; tk < hi; ++tk) {
+                const float* kv = kh.data() + (static_cast<std::size_t>(tk) * n_kv_heads + kvh) * hd;
+                float dp = 0.0f;
+                for (uint32_t d = 0u; d < hd; ++d) dp += qv[d] * kv[d];
+                dp *= eff_scale;
+                sc[tk] = dp;
+                if (dp > mx) mx = dp;
+            }
+            float es = 0.0f;
+            for (uint32_t tk = lo; tk < hi; ++tk) { sc[tk] = std::exp(sc[tk] - mx); es += sc[tk]; }
+            const float inv_e = 1.0f / std::max(es, 1e-12f);
+            float* ov = oh.data() + (static_cast<std::size_t>(tq) * n_heads + h) * hd;
+            for (uint32_t tk = lo; tk < hi; ++tk) {
+                const float pr = sc[tk] * inv_e;
+                const float* vv = vh.data() + (static_cast<std::size_t>(tk) * n_kv_heads + kvh) * hd;
+                for (uint32_t d = 0u; d < hd; ++d) ov[d] += pr * vv[d];
+            }
+        }
+    }
+    return dev.copy_to_device(ob, 0u, oh.data(), oh.size() * sizeof(float));
+}
+
 StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_embeddings(
     Device* cur_dev, BufferPtr h_buf, uint32_t seq_q, uint32_t pos_offset,
     std::span<const int32_t> tokens,
@@ -7397,46 +7446,11 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
                         ? ((pos_offset % l4_chunk) + 1u)
                         : layer_sliding_window(l);
                     if (!cfg_.is_causal_attn() && eff_sw > 0u && seq_kv > eff_sw && kv_cache_.kv_dtype() == KVDType::F32) {
-                        // Symmetric bidirectional local sliding-window attention (ModernBERT: |tq - tk| <= eff_sw / 2)
-                        const uint32_t half_w = eff_sw / 2u;
-                        const float eff_scale = (cfg_.attn_scale > 0.0f) ? cfg_.attn_scale : (1.0f / std::sqrt(static_cast<float>(layer_hd)));
-                        const uint32_t gqa_rep = std::max<uint32_t>(1u, cfg_.num_heads / std::max<uint32_t>(1u, layer_kvh));
-                        std::vector<float> q_h(static_cast<std::size_t>(seq_q) * Q_dim);
-                        std::vector<float> k_h(static_cast<std::size_t>(seq_kv) * layer_kv_dim);
-                        std::vector<float> v_h(static_cast<std::size_t>(seq_kv) * layer_kv_dim);
-                        std::vector<float> o_h(static_cast<std::size_t>(seq_q) * Q_dim, 0.0f);
-                        if (!(st = adev.copy_from_device(q_h.data(), *q_buf, 0, q_h.size() * sizeof(float)))) return st;
-                        if (!(st = adev.copy_from_device(k_h.data(), kv_cache_.k_buffer(kv_layer), 0, k_h.size() * sizeof(float)))) return st;
-                        if (!(st = adev.copy_from_device(v_h.data(), kv_cache_.v_buffer(kv_layer), 0, v_h.size() * sizeof(float)))) return st;
-                        std::vector<float> sc(seq_kv);
-                        for (uint32_t tq = 0u; tq < seq_q; ++tq) {
-                            const uint32_t qp = pos_offset + tq;
-                            const uint32_t lo = (qp > half_w) ? (qp - half_w) : 0u;
-                            const uint32_t hi = std::min<uint32_t>(seq_kv, qp + half_w + 1u);
-                            for (uint32_t h = 0u; h < cfg_.num_heads; ++h) {
-                                const uint32_t kvh = h / gqa_rep;
-                                const float* qv = q_h.data() + (static_cast<std::size_t>(tq) * cfg_.num_heads + h) * layer_hd;
-                                float mx = -3.402823466e+38f;
-                                for (uint32_t tk = lo; tk < hi; ++tk) {
-                                    const float* kv = k_h.data() + (static_cast<std::size_t>(tk) * layer_kvh + kvh) * layer_hd;
-                                    float dp = 0.0f;
-                                    for (uint32_t d = 0u; d < layer_hd; ++d) dp += qv[d] * kv[d];
-                                    dp *= eff_scale;
-                                    sc[tk] = dp;
-                                    if (dp > mx) mx = dp;
-                                }
-                                float es = 0.0f;
-                                for (uint32_t tk = lo; tk < hi; ++tk) { sc[tk] = std::exp(sc[tk] - mx); es += sc[tk]; }
-                                const float inv_e = 1.0f / std::max(es, 1e-12f);
-                                float* ov = o_h.data() + (static_cast<std::size_t>(tq) * cfg_.num_heads + h) * layer_hd;
-                                for (uint32_t tk = lo; tk < hi; ++tk) {
-                                    const float pr = sc[tk] * inv_e;
-                                    const float* vv = v_h.data() + (static_cast<std::size_t>(tk) * layer_kvh + kvh) * layer_hd;
-                                    for (uint32_t d = 0u; d < layer_hd; ++d) ov[d] += pr * vv[d];
-                                }
-                            }
-                        }
-                        if (!(st = adev.copy_to_device(*attn_out, 0, o_h.data(), o_h.size() * sizeof(float)))) return st;
+                        if (!(st = run_symmetric_swa_attn(adev, *q_buf, kv_cache_.k_buffer(kv_layer),
+                                                          kv_cache_.v_buffer(kv_layer), *attn_out,
+                                                          seq_q, seq_kv, pos_offset,
+                                                          cfg_.num_heads, layer_kvh, layer_hd,
+                                                          cfg_.attn_scale, eff_sw))) return st;
                     } else {
                         if (!(st = adev.op_attention(as, *q_buf, kv_cache_.k_buffer(kv_layer), kv_cache_.v_buffer(kv_layer), *attn_out,
                                                      {.seq_q = seq_q, .seq_kv = seq_kv,
@@ -10420,47 +10434,8 @@ StatusOr<std::vector<float>> TransformerModel::forward_batched_packed(
             auto run_seg_attn = [&](const Buffer& qb, const Buffer& kb, const Buffer& vb, Buffer& ob,
                                     uint32_t sq, uint32_t skv, uint32_t poff, KVDType kdt) -> Status {
                 if (!is_causal && l_sw > 0u && skv > l_sw && kdt == KVDType::F32) {
-                    // ModernBERT symmetric bidirectional local sliding-window attention (|tq - tk| <= l_sw / 2)
-                    const uint32_t half_w = l_sw / 2u;
-                    const float eff_s = (l_scale > 0.0f) ? l_scale : (1.0f / std::sqrt(static_cast<float>(hd)));
-                    const uint32_t gqa_rep = std::max<uint32_t>(1u, n_heads / std::max<uint32_t>(1u, n_kv_heads));
-                    std::vector<float> qh(static_cast<std::size_t>(sq) * Q_dim);
-                    std::vector<float> kh(static_cast<std::size_t>(skv) * KV_dim);
-                    std::vector<float> vh(static_cast<std::size_t>(skv) * KV_dim);
-                    std::vector<float> oh(static_cast<std::size_t>(sq) * Q_dim, 0.0f);
-                    Status r = dev.copy_from_device(qh.data(), qb, 0u, qh.size() * sizeof(float));
-                    if (!r) return r;
-                    if (!(r = dev.copy_from_device(kh.data(), kb, 0u, kh.size() * sizeof(float)))) return r;
-                    if (!(r = dev.copy_from_device(vh.data(), vb, 0u, vh.size() * sizeof(float)))) return r;
-                    std::vector<float> sc_row(skv);
-                    for (uint32_t tq = 0u; tq < sq; ++tq) {
-                        const uint32_t qp = poff + tq;
-                        const uint32_t lo = (qp > half_w) ? (qp - half_w) : 0u;
-                        const uint32_t hi = std::min<uint32_t>(skv, qp + half_w + 1u);
-                        for (uint32_t h = 0u; h < n_heads; ++h) {
-                            const uint32_t kvh = h / gqa_rep;
-                            const float* qv = qh.data() + (static_cast<std::size_t>(tq) * n_heads + h) * hd;
-                            float mx = -3.402823466e+38f;
-                            for (uint32_t tk = lo; tk < hi; ++tk) {
-                                const float* kv = kh.data() + (static_cast<std::size_t>(tk) * n_kv_heads + kvh) * hd;
-                                float dp = 0.0f;
-                                for (uint32_t d = 0u; d < hd; ++d) dp += qv[d] * kv[d];
-                                dp *= eff_s;
-                                sc_row[tk] = dp;
-                                if (dp > mx) mx = dp;
-                            }
-                            float es = 0.0f;
-                            for (uint32_t tk = lo; tk < hi; ++tk) { sc_row[tk] = std::exp(sc_row[tk] - mx); es += sc_row[tk]; }
-                            const float inv_e = 1.0f / std::max(es, 1e-12f);
-                            float* ov = oh.data() + (static_cast<std::size_t>(tq) * n_heads + h) * hd;
-                            for (uint32_t tk = lo; tk < hi; ++tk) {
-                                const float pr = sc_row[tk] * inv_e;
-                                const float* vv = vh.data() + (static_cast<std::size_t>(tk) * n_kv_heads + kvh) * hd;
-                                for (uint32_t d = 0u; d < hd; ++d) ov[d] += pr * vv[d];
-                            }
-                        }
-                    }
-                    return dev.copy_to_device(ob, 0u, oh.data(), oh.size() * sizeof(float));
+                    return run_symmetric_swa_attn(dev, qb, kb, vb, ob, sq, skv, poff,
+                                                  n_heads, n_kv_heads, hd, l_scale, l_sw);
                 }
                 return dev.op_attention(s, qb, kb, vb, ob,
                                         {.seq_q = sq, .seq_kv = skv, .n_heads = n_heads, .n_kv_heads = n_kv_heads,
@@ -10704,11 +10679,8 @@ StatusOr<std::vector<float>> TransformerModel::forward_trunk_final_norm_host(std
     return host_h;
 }
 
-StatusOr<TransformerModel::EmbedOutput> TransformerModel::embed_ex(
-    std::span<const int32_t> tokens, const EmbedOptions& opts) {
-    if (tokens.empty()) {
-        return Status::invalid_argument("embed_ex() called with empty token span");
-    }
+std::vector<int32_t> TransformerModel::prepare_embed_tokens(
+    std::span<const int32_t> tokens, const EmbedOptions& opts) const {
     std::vector<int32_t> eff_tokens(tokens.begin(), tokens.end());
     const uint32_t kv_cap = kv_cache_.max_seq_len();
     const bool want_eos = opts.append_eos && cfg_.append_eos_for_embed && cfg_.eos_token_id >= 0 &&
@@ -10727,6 +10699,37 @@ StatusOr<TransformerModel::EmbedOutput> TransformerModel::embed_ex(
     if (want_eos && (kv_cap == 0u || eff_tokens.size() < kv_cap)) {
         eff_tokens.push_back(cfg_.eos_token_id);
     }
+    return eff_tokens;
+}
+
+void TransformerModel::postprocess_embed_vec(std::vector<float>& v, const EmbedOptions& opts) const {
+    if (dense_head_.active && v.size() == dense_head_.in_dim) {
+        std::vector<float> proj(dense_head_.out_dim);
+        arch_linear_vec_f32(v.data(), dense_head_.w.data(),
+                            dense_head_.b.empty() ? nullptr : dense_head_.b.data(),
+                            proj.data(), dense_head_.out_dim, dense_head_.in_dim);
+        if (dense_head_.use_tanh) {
+            for (float& x : proj) x = std::tanh(x);
+        }
+        v = std::move(proj);
+    }
+    // Matryoshka (MRL) truncation MUST happen BEFORE L2 normalization!
+    const uint32_t mrl_dim = (opts.dimensions > 0u) ? opts.dimensions : cfg_.default_embed_dim;
+    if (mrl_dim > 0u && mrl_dim < v.size()) {
+        v.resize(mrl_dim);
+    }
+    const bool want_norm = (opts.normalize >= 0) ? (opts.normalize != 0) : cfg_.embed_normalize;
+    if (want_norm) {
+        arch_l2_normalize(v);
+    }
+}
+
+StatusOr<TransformerModel::EmbedOutput> TransformerModel::embed_ex(
+    std::span<const int32_t> tokens, const EmbedOptions& opts) {
+    if (tokens.empty()) {
+        return Status::invalid_argument("embed_ex() called with empty token span");
+    }
+    std::vector<int32_t> eff_tokens = prepare_embed_tokens(tokens, opts);
 
     const int32_t prev_task = active_task_id_;
     active_task_id_ = resolve_task_id(opts.task);
@@ -10740,28 +10743,6 @@ StatusOr<TransformerModel::EmbedOutput> TransformerModel::embed_ex(
     const auto eff_pool = (opts.pooling != ModelConfig::PoolingType::Auto)
                               ? opts.pooling
                               : cfg_.effective_pooling_type();
-    const bool want_norm = (opts.normalize >= 0) ? (opts.normalize != 0) : cfg_.embed_normalize;
-    const uint32_t mrl_dim = (opts.dimensions > 0u) ? opts.dimensions : cfg_.default_embed_dim;
-
-    auto postprocess_vec = [&](std::vector<float>& v) {
-        if (dense_head_.active && v.size() == dense_head_.in_dim) {
-            std::vector<float> proj(dense_head_.out_dim);
-            arch_linear_vec_f32(v.data(), dense_head_.w.data(),
-                                dense_head_.b.empty() ? nullptr : dense_head_.b.data(),
-                                proj.data(), dense_head_.out_dim, dense_head_.in_dim);
-            if (dense_head_.use_tanh) {
-                for (float& x : proj) x = std::tanh(x);
-            }
-            v = std::move(proj);
-        }
-        // Matryoshka (MRL) truncation MUST happen BEFORE L2 normalization!
-        if (mrl_dim > 0u && mrl_dim < v.size()) {
-            v.resize(mrl_dim);
-        }
-        if (want_norm) {
-            arch_l2_normalize(v);
-        }
-    };
 
     EmbedOutput out;
     out.num_tokens = seq_q;
@@ -10770,7 +10751,7 @@ StatusOr<TransformerModel::EmbedOutput> TransformerModel::embed_ex(
         for (uint32_t t = 0u; t < seq_q; ++t) {
             const float* row = host_h.data() + static_cast<std::size_t>(t) * H;
             std::vector<float> v(row, row + H);
-            postprocess_vec(v);
+            postprocess_embed_vec(v, opts);
             out.token_embeddings[t] = std::move(v);
         }
         if (!out.token_embeddings.empty()) out.embedding = out.token_embeddings.back();
@@ -10784,14 +10765,13 @@ StatusOr<TransformerModel::EmbedOutput> TransformerModel::embed_ex(
         const float* row = host_h.data() + static_cast<std::size_t>(seq_q - 1u) * H;
         std::memcpy(emb.data(), row, static_cast<std::size_t>(H) * sizeof(float));
     } else {
-        // Mean pooling across sequence tokens
         const float inv_seq = 1.0f / static_cast<float>(seq_q);
         for (uint32_t t = 0u; t < seq_q; ++t) {
             const float* row = host_h.data() + static_cast<std::size_t>(t) * H;
             for (uint32_t d = 0u; d < H; ++d) emb[d] += row[d] * inv_seq;
         }
     }
-    postprocess_vec(emb);
+    postprocess_embed_vec(emb, opts);
     out.embedding = std::move(emb);
     return out;
 }
@@ -10810,38 +10790,18 @@ StatusOr<std::vector<TransformerModel::EmbedOutput>> TransformerModel::embed_bat
         return outs;
     }
 
-    const uint32_t kv_cap = kv_cache_.max_seq_len();
     std::vector<std::vector<int32_t>> eff_seqs;
     eff_seqs.reserve(token_seqs.size());
     for (const auto& tokens : token_seqs) {
         if (tokens.empty()) {
             return Status::invalid_argument("embed_batch_ex() received empty token sequence");
         }
-        std::vector<int32_t> eff_tokens(tokens.begin(), tokens.end());
-        const bool want_eos = opts.append_eos && cfg_.append_eos_for_embed && cfg_.eos_token_id >= 0 &&
-                              eff_tokens.back() != cfg_.eos_token_id;
-        if (kv_cap > 0u) {
-            const std::size_t max_body = want_eos ? (kv_cap > 1u ? static_cast<std::size_t>(kv_cap - 1u) : 1u)
-                                                  : static_cast<std::size_t>(kv_cap);
-            if (eff_tokens.size() > max_body) {
-                const int32_t tail_tok = eff_tokens.back();
-                eff_tokens.resize(max_body);
-                if (!want_eos && cfg_.use_bidirectional_attn && max_body >= 2u) {
-                    eff_tokens.back() = tail_tok;
-                }
-            }
-        }
-        if (want_eos && (kv_cap == 0u || eff_tokens.size() < kv_cap)) {
-            eff_tokens.push_back(cfg_.eos_token_id);
-        }
-        eff_seqs.push_back(std::move(eff_tokens));
+        eff_seqs.push_back(prepare_embed_tokens(tokens, opts));
     }
 
     const auto eff_pool = (opts.pooling != ModelConfig::PoolingType::Auto)
                               ? opts.pooling
                               : cfg_.effective_pooling_type();
-    const bool want_norm = (opts.normalize >= 0) ? (opts.normalize != 0) : cfg_.embed_normalize;
-    const uint32_t mrl_dim = (opts.dimensions > 0u) ? opts.dimensions : cfg_.default_embed_dim;
     const uint32_t H = cfg_.hidden_size;
 
     PackedReadout ro = PackedReadout::Mean;
@@ -10856,25 +10816,6 @@ StatusOr<std::vector<TransformerModel::EmbedOutput>> TransformerModel::embed_bat
     if (!rows_or) return rows_or.status();
     const auto& rows = *rows_or;
 
-    auto postprocess_vec = [&](std::vector<float>& v) {
-        if (dense_head_.active && v.size() == dense_head_.in_dim) {
-            std::vector<float> proj(dense_head_.out_dim);
-            arch_linear_vec_f32(v.data(), dense_head_.w.data(),
-                                dense_head_.b.empty() ? nullptr : dense_head_.b.data(),
-                                proj.data(), dense_head_.out_dim, dense_head_.in_dim);
-            if (dense_head_.use_tanh) {
-                for (float& x : proj) x = std::tanh(x);
-            }
-            v = std::move(proj);
-        }
-        if (mrl_dim > 0u && mrl_dim < v.size()) {
-            v.resize(mrl_dim);
-        }
-        if (want_norm) {
-            arch_l2_normalize(v);
-        }
-    };
-
     std::vector<EmbedOutput> outs(eff_seqs.size());
     std::size_t tok_cursor = 0u;
     for (std::size_t i = 0u; i < eff_seqs.size(); ++i) {
@@ -10885,7 +10826,7 @@ StatusOr<std::vector<TransformerModel::EmbedOutput>> TransformerModel::embed_bat
             for (uint32_t t = 0u; t < out.num_tokens; ++t) {
                 const float* row = rows.data() + (tok_cursor + t) * H;
                 std::vector<float> v(row, row + H);
-                postprocess_vec(v);
+                postprocess_embed_vec(v, opts);
                 out.token_embeddings[t] = std::move(v);
             }
             if (!out.token_embeddings.empty()) out.embedding = out.token_embeddings.back();
@@ -10893,7 +10834,7 @@ StatusOr<std::vector<TransformerModel::EmbedOutput>> TransformerModel::embed_bat
         } else {
             const float* row = rows.data() + i * H;
             std::vector<float> emb(row, row + H);
-            postprocess_vec(emb);
+            postprocess_embed_vec(emb, opts);
             out.embedding = std::move(emb);
         }
     }

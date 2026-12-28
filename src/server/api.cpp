@@ -66,6 +66,40 @@ struct ExtractedMedia {
     std::vector<std::vector<std::string>> videos;
 };
 
+
+bool decode_extracted_media(const ExtractedMedia& media, GenerationRequest& greq, HttpResponseWriter& res) {
+    for (const auto& url : media.images) {
+        auto img_or = RgbImage::load_data_url(url);
+        if (!img_or) {
+            send_json_error(res, 400, "invalid_request_error", "Failed to decode image: " + img_or.status().to_string());
+            return false;
+        }
+        greq.images.push_back(std::move(*img_or));
+    }
+    for (const auto& aud : media.audios) {
+        auto aud_or = AudioClip::load_base64(aud);
+        if (!aud_or) {
+            send_json_error(res, 400, "invalid_request_error", "Failed to decode audio: " + aud_or.status().to_string());
+            return false;
+        }
+        greq.audios.push_back(std::move(*aud_or));
+    }
+    for (const auto& vframes : media.videos) {
+        std::vector<RgbImage> decoded_frames;
+        decoded_frames.reserve(vframes.size());
+        for (const auto& furl : vframes) {
+            auto img_or = RgbImage::load_data_url(furl);
+            if (!img_or) {
+                send_json_error(res, 400, "invalid_request_error", "Failed to decode video frame: " + img_or.status().to_string());
+                return false;
+            }
+            decoded_frames.push_back(std::move(*img_or));
+        }
+        greq.videos.push_back(std::move(decoded_frames));
+    }
+    return true;
+}
+
 std::string extract_content_text(const JsonValue& content, ExtractedMedia* out_media = nullptr) {
     if (content.is_string()) return content.as_string();
     if (content.is_array()) {
@@ -1228,35 +1262,7 @@ void ApiRouter::handle_chat_completions(const HttpRequest& req, HttpResponseWrit
     const auto tmpl_info = scheduler_.model_template_info(greq.model_id);
     ExtractedMedia media;
     const auto chat_msgs = extract_chat_messages("", j.find("messages"), extra_sys, &media);
-    for (const auto& url : media.images) {
-        auto img_or = RgbImage::load_data_url(url);
-        if (!img_or) {
-            send_json_error(res, 400, "invalid_request_error", "Failed to decode image: " + img_or.status().to_string());
-            return;
-        }
-        greq.images.push_back(std::move(*img_or));
-    }
-    for (const auto& aud : media.audios) {
-        auto aud_or = AudioClip::load_base64(aud);
-        if (!aud_or) {
-            send_json_error(res, 400, "invalid_request_error", "Failed to decode audio: " + aud_or.status().to_string());
-            return;
-        }
-        greq.audios.push_back(std::move(*aud_or));
-    }
-    for (const auto& vframes : media.videos) {
-        std::vector<RgbImage> decoded_frames;
-        decoded_frames.reserve(vframes.size());
-        for (const auto& furl : vframes) {
-            auto img_or = RgbImage::load_data_url(furl);
-            if (!img_or) {
-                send_json_error(res, 400, "invalid_request_error", "Failed to decode video frame: " + img_or.status().to_string());
-                return;
-            }
-            decoded_frames.push_back(std::move(*img_or));
-        }
-        greq.videos.push_back(std::move(decoded_frames));
-    }
+    if (!decode_extracted_media(media, greq, res)) return;
     const std::string effective_bos = greq.native_bank_id.empty() ? tmpl_info.bos_token : std::string{};
     const auto rendered = ChatTemplateRenderer::render(
         tmpl_info.chat_template, tmpl_info.arch, chat_msgs, true,
@@ -1800,35 +1806,7 @@ void ApiRouter::handle_anthropic_messages(const HttpRequest& req, HttpResponseWr
     const auto tmpl_info = scheduler_.model_template_info(greq.model_id);
     ExtractedMedia media;
     const auto chat_msgs = extract_chat_messages(sys_text, j.find("messages"), extra_sys, &media);
-    for (const auto& url : media.images) {
-        auto img_or = RgbImage::load_data_url(url);
-        if (!img_or) {
-            send_json_error(res, 400, "invalid_request_error", "Failed to decode image: " + img_or.status().to_string());
-            return;
-        }
-        greq.images.push_back(std::move(*img_or));
-    }
-    for (const auto& aud : media.audios) {
-        auto aud_or = AudioClip::load_base64(aud);
-        if (!aud_or) {
-            send_json_error(res, 400, "invalid_request_error", "Failed to decode audio: " + aud_or.status().to_string());
-            return;
-        }
-        greq.audios.push_back(std::move(*aud_or));
-    }
-    for (const auto& vframes : media.videos) {
-        std::vector<RgbImage> decoded_frames;
-        decoded_frames.reserve(vframes.size());
-        for (const auto& furl : vframes) {
-            auto img_or = RgbImage::load_data_url(furl);
-            if (!img_or) {
-                send_json_error(res, 400, "invalid_request_error", "Failed to decode video frame: " + img_or.status().to_string());
-                return;
-            }
-            decoded_frames.push_back(std::move(*img_or));
-        }
-        greq.videos.push_back(std::move(decoded_frames));
-    }
+    if (!decode_extracted_media(media, greq, res)) return;
     const std::string effective_bos = greq.native_bank_id.empty() ? tmpl_info.bos_token : std::string{};
     const auto rendered = ChatTemplateRenderer::render(
         tmpl_info.chat_template, tmpl_info.arch, chat_msgs, true,

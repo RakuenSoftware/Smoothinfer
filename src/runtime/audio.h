@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "model/model_config.h"
+#include "runtime/mm_ops.h"
 #include "smoothinfer/hal.h"
 #include "smoothinfer/status.h"
 
@@ -71,28 +72,25 @@ public:
     StatusOr<EncodedAudio> encode_audio(const AudioClip& clip);
 
 private:
-    struct DevMat {
-        BufferPtr buf;
-        DType dtype = DType::F32;
-        float scale = 1.0f;
-        bool valid() const noexcept { return buf != nullptr; }
-    };
-
     struct EncLayer {
         std::vector<float> ln1_w, ln1_b;
-        DevMat wq, wk, wv, wo;
+        MmDevMat wq, wk, wv, wo;
         std::vector<float> bq, bk, bv, bo;
         std::vector<float> ln2_w, ln2_b;
-        DevMat fc1, fc2;
+        MmDevMat fc1, fc2;
         std::vector<float> b1, b2;
     };
 
-    Status run_linear(const std::vector<float>& a_host, const DevMat& w,
+    Status run_linear(const std::vector<float>& a_host, const MmDevMat& w,
                       const std::vector<float>& bias, std::vector<float>& c_host,
-                      uint32_t M, uint32_t N, uint32_t K);
+                      uint32_t M, uint32_t N, uint32_t K) {
+        return mm_run_linear(*dev_, sc_, a_host, w, bias, c_host, M, N, K);
+    }
     Status run_bidirectional_attn(const std::vector<float>& q, const std::vector<float>& k,
                                   const std::vector<float>& v, std::vector<float>& out,
-                                  uint32_t seq, uint32_t n_heads, uint32_t head_dim);
+                                  uint32_t seq, uint32_t n_heads, uint32_t head_dim) {
+        return mm_run_bidirectional_attn(*dev_, sc_, q, k, v, out, seq, n_heads, head_dim);
+    }
 
     StatusOr<EncodedAudio> encode_gemma4_unified(const AudioClip& clip);
     StatusOr<EncodedAudio> encode_whisper_mel(const AudioClip& clip);
@@ -101,7 +99,7 @@ private:
     Device* dev_ = nullptr;
 
     // Gemma 4 Unified Audio projection [projection_dim, samples_per_token]
-    DevMat proj_w_;
+    MmDevMat proj_w_;
     std::vector<float> proj_b_;
     uint32_t proj_in_dim_ = 0;
     uint32_t proj_out_dim_ = 0;
@@ -115,11 +113,11 @@ private:
     uint32_t pos_max_len_ = 0;
     std::vector<EncLayer> layers_;
     std::vector<float> post_ln_w_, post_ln_b_;
-    DevMat mm0_w_, mm2_w_;
+    MmDevMat mm0_w_, mm2_w_;
     std::vector<float> mm0_b_, mm2_b_;
     uint32_t mm0_in_ = 0, mm0_out_ = 0, mm2_out_ = 0;
 
-    BufferPtr sc_a_, sc_c_, sc_q_, sc_k_, sc_v_, sc_o_;
+    MmScratch sc_;
 };
 
 } // namespace si
