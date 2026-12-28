@@ -235,6 +235,20 @@ ChatRenderResult render_preset(const std::string& arch,
         return res;
     }
 
+    if (arch == "llama4") {
+        ss << "<|begin_of_text|>";
+        for (const auto& m : messages) {
+            ss << "<|header_start|>" << m.role << "<|header_end|>\n\n"
+               << m.content << "<|eot|>";
+        }
+        if (add_generation_prompt) {
+            ss << "<|header_start|>assistant<|header_end|>\n\n";
+        }
+        res.prompt = ss.str();
+        res.stop_sequences = {"<|eot|>", "<|eom|>", "<|end_of_text|>"};
+        return res;
+    }
+
     if (bos_token == "<|begin_of_text|>") {
         ss << "<|begin_of_text|>";
         for (const auto& m : messages) {
@@ -295,6 +309,45 @@ ChatRenderResult render_preset(const std::string& arch,
         return res;
     }
 
+    if (arch == "glm4moe" || arch == "glm4") {
+        ss << "[gMASK]<sop>";
+        for (const auto& m : messages) {
+            ss << "<|" << m.role << "|>\n" << m.content;
+        }
+        if (add_generation_prompt) {
+            ss << "<|assistant|>\n";
+        }
+        res.prompt = ss.str();
+        res.stop_sequences = {"<|user|>", "<|endoftext|>", "<|observation|>"};
+        return res;
+    }
+
+    if (arch == "minimax_m2") {
+        for (const auto& m : messages) {
+            ss << "<|im_start|>" << m.role << "\n" << m.content << "<|im_end|>\n";
+        }
+        if (add_generation_prompt) {
+            ss << "<|im_start|>assistant\n<think>\n";
+            res.starts_in_thinking = true;
+        }
+        res.prompt = ss.str();
+        res.stop_sequences = {"<|im_end|>", "<|endoftext|>"};
+        return res;
+    }
+
+    if (arch == "olmo2" || arch == "olmo3") {
+        ss << "<|endoftext|>";
+        for (const auto& m : messages) {
+            ss << "<|" << m.role << "|>\n" << m.content << "\n";
+        }
+        if (add_generation_prompt) {
+            ss << "<|assistant|>\n";
+        }
+        res.prompt = ss.str();
+        res.stop_sequences = {"<|endoftext|>", "<|user|>"};
+        return res;
+    }
+
     if (arch == "granite") {
         for (const auto& m : messages) {
             ss << "<|start_of_role|>" << m.role << "<|end_of_role|>" << m.content << "<|end_of_text|>\n";
@@ -327,6 +380,8 @@ std::vector<std::string> infer_stops_from_template(const std::string& tmpl) {
     check("<|im_end|>");
     check("<|eot_id|>");
     check("<|eot|>");
+    check("<|eom|>");
+    check("<|observation|>");
     check("<|end_of_text|>");
     check("<turn|>");
     check("<end_of_turn>");

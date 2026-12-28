@@ -1,4 +1,5 @@
 #include "arch/transformer.h"
+#include "arch/arch_utils.h"
 
 #include <algorithm>
 #include <cmath>
@@ -30,10 +31,7 @@ namespace {
 
 
 const WeightTensor* find_any(const ModelArchive& ar, std::initializer_list<std::string> names) {
-    for (const auto& n : names) {
-        if (const auto* t = ar.find_tensor(n)) return t;
-    }
-    return nullptr;
+    return arch_find_tensor(ar, names);
 }
 
 uint64_t query_host_mem_available_bytes() {
@@ -1160,28 +1158,7 @@ StatusOr<std::unique_ptr<TransformerModel>> TransformerModel::load(
 
         auto load_host_f32 = [&](std::initializer_list<std::string> names,
                                  std::vector<float>& dst) -> bool {
-            const WeightTensor* wt = find_any(archive, names);
-            if (!wt) return false;
-            std::size_t n = 1;
-            for (int64_t d : wt->shape) n *= static_cast<std::size_t>(d);
-            dst.resize(n);
-            if (wt->dtype == DType::F32) {
-                std::memcpy(dst.data(), wt->data, n * sizeof(float));
-            } else if (wt->shape.size() >= 2) {
-                const uint64_t cols = static_cast<uint64_t>(wt->shape.back());
-                const uint64_t rows = n / cols;
-                const std::size_t rb = dtype_nbytes(wt->dtype, static_cast<std::size_t>(cols));
-                const auto* sb = static_cast<const uint8_t*>(wt->data);
-                for (uint64_t r = 0; r < rows; ++r) {
-                    dequantize_row(wt->dtype, sb + r * rb, dst.data() + r * cols, static_cast<uint32_t>(cols));
-                }
-            } else {
-                dequantize_row(wt->dtype, wt->data, dst.data(), static_cast<uint32_t>(n));
-            }
-            if (wt->tensor_scale != 1.0f) {
-                for (float& v : dst) v *= wt->tensor_scale;
-            }
-            return true;
+            return arch_load_host_f32(archive, names, dst);
         };
 
         // Optional Qwen4-Exp Per-Layer Embedding (PLE) projections & norms
@@ -1229,6 +1206,8 @@ StatusOr<std::unique_ptr<TransformerModel>> TransformerModel::load(
                 if (!(st = load_req(*lw.attn_dev, {g_pre + "hc_attn_down.weight"}, false, lw.hc_attn.down))) return st;
                 if (!(st = load_req(*lw.attn_dev, {g_pre + "hc_attn_inject.weight"}, false, lw.hc_attn.inject))) return st;
             }
+        } else if (cfg.post_norm_only) {
+            if (!(st = load_opt(*lw.attn_dev, {g_pre + "attn_norm.weight", h_pre + "input_layernorm.weight"}, true, lw.attn_norm))) return st;
         } else {
             if (!(st = load_req(*lw.attn_dev, {g_pre + "attn_norm.weight", h_pre + "input_layernorm.weight"}, true, lw.attn_norm))) return st;
         }
@@ -1359,6 +1338,18 @@ StatusOr<std::unique_ptr<TransformerModel>> TransformerModel::load(
             if (!(st = load_opt(*lw.attn_dev, {g_pre + "attn_kv_a_norm.weight", h_pre + "self_attn.kv_a_layernorm.weight"}, true, lw.kv_a_norm))) return st;
             if (!(st = load_linear(*lw.attn_dev, lw.prefill_npu_dev, {g_pre + "attn_kv_b.weight", h_pre + "self_attn.kv_b_proj.weight"}, lw.wkv_b))) return st;
             if (!(st = load_linear(*lw.attn_dev, lw.prefill_npu_dev, {g_pre + "attn_output.weight", h_pre + "self_attn.o_proj.weight"}, lw.wo))) return st;
+            if (cfg.indexer_head_count > 0u && cfg.indexer_head_dim > 0u && cfg.indexer_top_k > 0u &&
+                find_any(archive, {h_pre + "self_attn.indexer.wq_b.weight", g_pre + "attn_idx_q_b.weight"}) &&
+                find_any(archive, {h_pre + "self_attn.indexer.wk.weight", g_pre + "attn_idx_k.weight"}) &&
+                find_any(archive, {h_pre + "self_attn.indexer.weights_proj.weight", g_pre + "attn_idx_weights_proj.weight"})) {
+                if (!(st = load_linear(*lw.attn_dev, nullptr, {h_pre + "self_attn.indexer.wq_b.weight", g_pre + "attn_idx_q_b.weight"}, lw.dsa_idx.wq_b))) return st;
+                if (!(st = load_linear(*lw.attn_dev, nullptr, {h_pre + "self_attn.indexer.wk.weight", g_pre + "attn_idx_k.weight"}, lw.dsa_idx.wk))) return st;
+                if (!(st = load_linear(*lw.attn_dev, nullptr, {h_pre + "self_attn.indexer.weights_proj.weight", g_pre + "attn_idx_weights_proj.weight"}, lw.dsa_idx.weights_proj))) return st;
+                load_host_f32({h_pre + "self_attn.indexer.k_norm.weight", g_pre + "attn_idx_k_norm.weight"}, lw.dsa_idx.k_norm_w);
+                load_host_f32({h_pre + "self_attn.indexer.k_norm.bias", g_pre + "attn_idx_k_norm.bias"}, lw.dsa_idx.k_norm_b);
+                lw.dsa_idx.k_cache.assign(static_cast<std::size_t>(max_seq_len) * cfg.indexer_head_dim, 0.0f);
+                lw.dsa_idx.active = true;
+            }
         } else {
             lw.layer_head_dim = cfg.layer_hd(l);
             if (const WeightTensor* wq_wt = find_any(archive, {g_pre + "attn_q.weight", h_pre + "self_attn.q_proj.weight"})) {
@@ -1394,10 +1385,18 @@ StatusOr<std::unique_ptr<TransformerModel>> TransformerModel::load(
         }
         if (!(st = load_opt(*lw.attn_dev, {g_pre + "attn_output.bias", h_pre + "self_attn.o_proj.bias"}, true, lw.bo))) return st;
         if (!(st = load_opt(*lw.attn_dev, {g_pre + "attn_q_norm.weight", h_pre + "self_attn.q_norm.weight"}, true, lw.q_norm))) return st;
-        if (cfg.weightless_qk_norm && (!lw.q_norm.buf || !lw.k_norm.buf)) {
+        if (const WeightTensor* qn_wt = find_any(archive, {g_pre + "attn_q_norm.weight", h_pre + "self_attn.q_norm.weight"})) {
+            const uint32_t eff_hd = (lw.layer_head_dim > 0u) ? lw.layer_head_dim : cfg.head_dim;
+            if (eff_hd > 0u && arch_tensor_numel(*qn_wt) > eff_hd) {
+                lw.qk_norm_full = true;
+            }
+        }
+        const bool want_weightless_qk = cfg.weightless_qk_norm || (cfg.use_qk_norm_rope_only && !cfg.layer_is_no_rope(l));
+        if (want_weightless_qk && (!lw.q_norm.buf || !lw.k_norm.buf)) {
             auto& pair = weightless_qk_bufs[lw.attn_dev];
             if (!pair.first) {
-                std::vector<float> qv(cfg.head_dim, cfg.qk_scale_factor);
+                const float q_sc = cfg.weightless_qk_norm ? cfg.qk_scale_factor : 1.0f;
+                std::vector<float> qv(cfg.head_dim, q_sc);
                 std::vector<float> kv(cfg.head_dim, 1.0f);
                 auto qb = lw.attn_dev->allocate(qv.size() * sizeof(float), MemDomain::DeviceLocal);
                 if (!qb) return qb.status();
@@ -1430,6 +1429,10 @@ StatusOr<std::unique_ptr<TransformerModel>> TransformerModel::load(
                 if (!(st = load_req(*lw.ffn_dev, {g_pre + "hc_ffn_down.weight"}, false, lw.hc_ffn.down))) return st;
                 if (!(st = load_req(*lw.ffn_dev, {g_pre + "hc_ffn_inject.weight"}, false, lw.hc_ffn.inject))) return st;
             }
+        } else if (cfg.post_norm_only) {
+            if (!(st = load_opt(*lw.attn_dev, {h_pre + "post_attention_layernorm.weight", g_pre + "post_attention_norm.weight", g_pre + "attn_post_norm.weight"}, true, lw.post_attn_norm))) return st;
+            if (!(st = load_opt(*lw.ffn_dev, {h_pre + "pre_feedforward_layernorm.weight", g_pre + "ffn_norm.weight"}, true, lw.ffn_norm))) return st;
+            if (!(st = load_opt(*lw.ffn_dev, {h_pre + "post_feedforward_layernorm.weight", g_pre + "post_ffw_norm.weight", g_pre + "ffn_post_norm.weight"}, true, lw.post_ffn_norm))) return st;
         } else if (find_any(archive, {h_pre + "pre_feedforward_layernorm.weight"})) {
             if (!(st = load_opt(*lw.attn_dev, {h_pre + "post_attention_layernorm.weight"}, true, lw.post_attn_norm))) return st;
             if (!(st = load_req(*lw.ffn_dev, {h_pre + "pre_feedforward_layernorm.weight"}, true, lw.ffn_norm))) return st;
@@ -2167,11 +2170,13 @@ StatusOr<std::unique_ptr<TransformerModel>> TransformerModel::load(
     // Determine whether single-GPU M==1 decode CUDA Graph capture is eligible.
     model->ple_layer_count_ = 0u;
     bool single_ok = (plan.embed_device != nullptr && plan.embed_device == plan.lm_head_device &&
-                      plan.embed_device->supports_decode_graph() && moe_host_layers == 0u);
+                      plan.embed_device->supports_decode_graph() && moe_host_layers == 0u &&
+                      !cfg.is_mla() && !(cfg.moe_n_group > 1u && cfg.moe_topk_group > 0u) &&
+                      !cfg.attn_temperature_tuning && cfg.attention_chunk_size == 0u);
     for (const auto& lw : model->layers_) {
         if (lw.ple.active) ++model->ple_layer_count_;
         if (lw.attn_dev != plan.embed_device || lw.ffn_dev != plan.embed_device ||
-            !lw.tp_shards.empty() || lw.host_moe_up_exps.valid()) {
+            !lw.tp_shards.empty() || lw.host_moe_up_exps.valid() || !lw.experts.empty()) {
             single_ok = false;
         }
     }
@@ -3496,7 +3501,6 @@ Status TransformerModel::run_hybrid_moe(Device& fdev, Stream& fs, DeviceScratch&
     // Persistent thread-local scratch buffers eliminate per-layer heap allocs on decode!
     static thread_local std::vector<BlockQ8_1> lat_q8;
     static thread_local std::vector<BlockQ8_1> act_q8;
-    static thread_local std::vector<std::pair<float, uint32_t>> scored;
     static thread_local std::vector<uint32_t> top_ids;
     static thread_local std::vector<float> top_w;
 
@@ -3510,73 +3514,17 @@ Status TransformerModel::run_hybrid_moe(Device& fdev, Stream& fs, DeviceScratch&
         return a * a;
     };
 
-    // 1. Exact top-K routing selection on CPU for all seq_q tokens (supports both sigmoid & softmax routers!).
+    // 1. Exact top-K routing selection on CPU (supports softmax, sigmoid, bias & DeepSeek Noaux-TC groups)
     top_ids.resize(static_cast<std::size_t>(seq_q) * K_top);
     top_w.resize(static_cast<std::size_t>(seq_q) * K_top);
-    scored.reserve(E);
-
-    for (uint32_t t = 0; t < seq_q; ++t) {
-        const float* rl = router_logits_host + static_cast<std::size_t>(t) * E;
-        scored.clear();
-        if (cfg_.expert_gating_sigmoid) {
-            for (uint32_t e = 0; e < E; ++e) {
-                const float prob = 1.0f / (1.0f + std::exp(-rl[e]));
-                const float sel = (cfg_.router_bias_on_logits ? rl[e] : prob) + (bias_p ? bias_p[e] : 0.0f);
-                scored.emplace_back(sel, e);
-            }
-            std::partial_sort(scored.begin(), scored.begin() + K_top, scored.end(),
-                              [](const auto& a, const auto& b) {
-                                  if (a.first != b.first) return a.first > b.first;
-                                  return a.second < b.second;
-                              });
-            float w_sum = 0.0f;
-            for (uint32_t k = 0; k < K_top; ++k) {
-                const uint32_t eid = scored[k].second;
-                top_ids[static_cast<std::size_t>(t) * K_top + k] = eid;
-                const float prob = 1.0f / (1.0f + std::exp(-rl[eid]));
-                top_w[static_cast<std::size_t>(t) * K_top + k] = prob;
-                w_sum += prob;
-            }
-            const float denom = cfg_.norm_topk_prob ? std::max(w_sum, 6.103515625e-5f) : 1.0f;
-            const float mult = cfg_.expert_weights_scale / denom;
-            for (uint32_t k = 0; k < K_top; ++k) {
-                top_w[static_cast<std::size_t>(t) * K_top + k] *= mult;
-                moe_heat_.record_hit(layer_idx, top_ids[static_cast<std::size_t>(t) * K_top + k],
-                                     top_w[static_cast<std::size_t>(t) * K_top + k]);
-            }
-        } else {
-            float max_l = rl[0];
-            for (uint32_t e = 1; e < E; ++e) max_l = std::max(max_l, rl[e]);
-            double exp_sum = 0.0;
-            for (uint32_t e = 0; e < E; ++e) exp_sum += std::exp(static_cast<double>(rl[e] - max_l));
-            const float inv_sum = 1.0f / static_cast<float>(std::max(exp_sum, 1e-12));
-            for (uint32_t e = 0; e < E; ++e) {
-                const float p = std::exp(rl[e] - max_l) * inv_sum;
-                scored.emplace_back(p, e);
-            }
-            std::partial_sort(scored.begin(), scored.begin() + K_top, scored.end(),
-                              [](const auto& a, const auto& b) {
-                                  if (a.first != b.first) return a.first > b.first;
-                                  return a.second < b.second;
-                              });
-            float w_sum = 0.0f;
-            for (uint32_t k = 0; k < K_top; ++k) {
-                top_ids[static_cast<std::size_t>(t) * K_top + k] = scored[k].second;
-                top_w[static_cast<std::size_t>(t) * K_top + k] = scored[k].first;
-                w_sum += scored[k].first;
-            }
-            const float denom = cfg_.norm_topk_prob ? std::max(w_sum, 1e-6f) : 1.0f;
-            const float mult = cfg_.expert_weights_scale / denom;
-            for (uint32_t k = 0; k < K_top; ++k) {
-                const uint32_t eid = static_cast<uint32_t>(top_ids[static_cast<std::size_t>(t) * K_top + k]);
-                const float pes = (eid < lw.moe_per_expert_scale.size()) ? lw.moe_per_expert_scale[eid] : 1.0f;
-                top_w[static_cast<std::size_t>(t) * K_top + k] *= (mult * pes);
-                moe_heat_.record_hit(layer_idx, top_ids[static_cast<std::size_t>(t) * K_top + k],
-                                     top_w[static_cast<std::size_t>(t) * K_top + k]);
-            }
-        }
-        stats_.moe_expert_dispatches += K_top;
+    arch_select_moe_topk(router_logits_host, seq_q, E, K_top, cfg_, bias_p,
+                         lw.moe_per_expert_scale.empty() ? nullptr : lw.moe_per_expert_scale.data(),
+                         static_cast<uint32_t>(lw.moe_per_expert_scale.size()),
+                         top_ids.data(), top_w.data());
+    for (std::size_t i = 0; i < top_ids.size(); ++i) {
+        moe_heat_.record_hit(layer_idx, top_ids[i], top_w[i]);
     }
+    stats_.moe_expert_dispatches += static_cast<uint64_t>(seq_q) * K_top;
 
     // 2. Strict 3-tier lookup: Tier 1 (VRAM) -> Tier 2 (RAM / Regime 2 Full RAM) -> Tier 3 (NVMe mmap)!
     GpuExpertCache* gc_ptr = gpu_exp_cache_.active() ? &gpu_exp_cache_ : gpu_cache_for(&fdev);
@@ -5685,6 +5633,8 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
             pending_hc_inj.reset();
         } else if (precomputed_attn_norm) {
             norm_buf = std::move(precomputed_attn_norm);
+        } else if (!lw.attn_norm.buf) {
+            norm_buf = h_buf;
         } else {
             if (!(st = adev.op_rmsnorm(as, *h_buf, *lw.attn_norm.buf, *norm_buf,
                                        {.rows = seq_q, .cols = H, .eps = cfg_.rms_norm_eps,
@@ -5991,24 +5941,33 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
                                   seq_q, H, v_dim))) return st;
             tp_mark(adev, tp_gdn_out_ms);
         } else if (lw.wkv_a.buf) {
-            // DeepSeek Multi-Head Latent Attention (MLA):
-            // Compressed KV latent -> kv_a_layernorm -> kv_b_proj expansion + decoupled RoPE.
+            // DeepSeek-V2/V3/R1/V3.1/V3.2 / Kimi-K2 / GLM-4.5-Lite / GLM-5 Multi-Head Latent Attention (MLA):
+            // Zero-alloc persistent scratch, YaRN RoPE + mscale_all_dim softmax scaling, & optional DSA Lightning Indexer.
             const uint32_t nope_d = cfg_.qk_nope_head_dim;
             const uint32_t rope_d = cfg_.qk_rope_head_dim;
             const uint32_t v_d = cfg_.v_head_dim;
             const uint32_t qk_d = nope_d + rope_d;  // == cfg_.head_dim
+            const std::size_t q_bytes = static_cast<std::size_t>(seq_q) * Q_dim * sizeof(float);
 
-            auto q_buf = *adev.allocate(static_cast<std::size_t>(seq_q) * Q_dim * sizeof(float));
+            auto q_buf_or = ensure_scratch(adev, asc.q, q_bytes);
+            if (!q_buf_or) return q_buf_or.status();
+            BufferPtr q_buf = *q_buf_or;
+            BufferPtr q_lat_saved;
             if (lw.wq_a.buf) {
-                auto q_lat = *adev.allocate(static_cast<std::size_t>(seq_q) * cfg_.q_lora_rank * sizeof(float));
+                const std::size_t ql_bytes = static_cast<std::size_t>(seq_q) * cfg_.q_lora_rank * sizeof(float);
+                auto q_lat_or = ensure_scratch(adev, asc.gate, ql_bytes);
+                if (!q_lat_or) return q_lat_or.status();
+                BufferPtr q_lat = *q_lat_or;
                 if (!(st = run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, *norm_buf, lw.wq_a, *q_lat,
                                       seq_q, cfg_.q_lora_rank, H))) return st;
                 if (lw.q_a_norm.buf) {
-                    auto q_lat_n = *adev.allocate(q_lat->size_bytes());
-                    if (!(st = adev.op_rmsnorm(as, *q_lat, *lw.q_a_norm.buf, *q_lat_n,
+                    auto q_lat_n_or = ensure_scratch(adev, asc.up, ql_bytes);
+                    if (!q_lat_n_or) return q_lat_n_or.status();
+                    if (!(st = adev.op_rmsnorm(as, *q_lat, *lw.q_a_norm.buf, **q_lat_n_or,
                                                {.rows = seq_q, .cols = cfg_.q_lora_rank, .eps = cfg_.rms_norm_eps}))) return st;
-                    q_lat = std::move(q_lat_n);
+                    q_lat = *q_lat_n_or;
                 }
+                q_lat_saved = q_lat;
                 if (!(st = run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, *q_lat, lw.wq_b, *q_buf,
                                       seq_q, Q_dim, cfg_.q_lora_rank))) return st;
             } else {
@@ -6017,13 +5976,14 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
             }
 
             const uint32_t kv_a_dim = cfg_.kv_lora_rank + rope_d;
-            auto kv_a_buf = *adev.allocate(static_cast<std::size_t>(seq_q) * kv_a_dim * sizeof(float));
-            if (!(st = run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, *norm_buf, lw.wkv_a, *kv_a_buf,
+            const std::size_t kva_bytes = static_cast<std::size_t>(seq_q) * kv_a_dim * sizeof(float);
+            auto kv_a_or = ensure_scratch(adev, asc.k, kva_bytes);
+            if (!kv_a_or) return kv_a_or.status();
+            if (!(st = run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, *norm_buf, lw.wkv_a, **kv_a_or,
                                   seq_q, kv_a_dim, H))) return st;
 
-            // Split kv_a into c_kv [seq_q, kv_lora_rank] and shared k_pe [seq_q, rope_d].
             std::vector<float> kv_a_host(static_cast<std::size_t>(seq_q) * kv_a_dim);
-            if (!(st = adev.copy_from_device(kv_a_host.data(), *kv_a_buf, 0, kv_a_buf->size_bytes()))) return st;
+            if (!(st = adev.copy_from_device(kv_a_host.data(), **kv_a_or, 0, kva_bytes))) return st;
 
             std::vector<float> c_kv_host(static_cast<std::size_t>(seq_q) * cfg_.kv_lora_rank);
             std::vector<float> k_pe_host(static_cast<std::size_t>(seq_q) * rope_d);
@@ -6035,37 +5995,31 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
                             row + cfg_.kv_lora_rank, rope_d * sizeof(float));
             }
 
-            auto c_kv_buf = *adev.allocate(c_kv_host.size() * sizeof(float));
-            if (!(st = adev.copy_to_device(*c_kv_buf, 0, c_kv_host.data(), c_kv_buf->size_bytes()))) return st;
+            const std::size_t ckv_bytes = c_kv_host.size() * sizeof(float);
+            auto c_kv_or = ensure_scratch(adev, asc.v, ckv_bytes);
+            if (!c_kv_or) return c_kv_or.status();
+            BufferPtr c_kv_buf = *c_kv_or;
+            if (!(st = adev.copy_to_device(*c_kv_buf, 0, c_kv_host.data(), ckv_bytes))) return st;
             if (lw.kv_a_norm.buf) {
-                auto c_kv_n = *adev.allocate(c_kv_buf->size_bytes());
-                if (!(st = adev.op_rmsnorm(as, *c_kv_buf, *lw.kv_a_norm.buf, *c_kv_n,
+                auto c_kv_n_or = ensure_scratch(adev, asc.act, ckv_bytes);
+                if (!c_kv_n_or) return c_kv_n_or.status();
+                if (!(st = adev.op_rmsnorm(as, *c_kv_buf, *lw.kv_a_norm.buf, **c_kv_n_or,
                                            {.rows = seq_q, .cols = cfg_.kv_lora_rank, .eps = cfg_.rms_norm_eps}))) return st;
-                c_kv_buf = std::move(c_kv_n);
+                c_kv_buf = *c_kv_n_or;
             }
 
             const uint32_t kv_b_dim = cfg_.num_heads * (nope_d + v_d);
-            auto kv_b_buf = *adev.allocate(static_cast<std::size_t>(seq_q) * kv_b_dim * sizeof(float));
-            if (!(st = run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, *c_kv_buf, lw.wkv_b, *kv_b_buf,
+            const std::size_t kvb_bytes = static_cast<std::size_t>(seq_q) * kv_b_dim * sizeof(float);
+            auto kv_b_or = ensure_scratch(adev, asc.gdn_qkvz, kvb_bytes);
+            if (!kv_b_or) return kv_b_or.status();
+            if (!(st = run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, *c_kv_buf, lw.wkv_b, **kv_b_or,
                                   seq_q, kv_b_dim, cfg_.kv_lora_rank))) return st;
 
-            // Apply RoPE to shared k_pe [seq_q, 1, rope_d].
-            auto k_pe_in = *adev.allocate(k_pe_host.size() * sizeof(float));
-            auto k_pe_rot = *adev.allocate(k_pe_host.size() * sizeof(float));
-            if (!(st = adev.copy_to_device(*k_pe_in, 0, k_pe_host.data(), k_pe_in->size_bytes()))) return st;
-            if (!(st = adev.op_rope(as, *k_pe_in, *k_pe_rot,
-                                    {.tokens = seq_q, .n_heads = 1, .head_dim = rope_d,
-                                     .pos_offset = pos_offset, .theta = cfg_.rope_theta, .neox_style = cfg_.rope_neox}))) return st;
-
-            // Apply RoPE to the rope_d slice of each Q head and assemble full K & V tensors.
             std::vector<float> q_host(static_cast<std::size_t>(seq_q) * Q_dim);
             std::vector<float> kv_b_host(static_cast<std::size_t>(seq_q) * kv_b_dim);
-            std::vector<float> k_pe_rot_host(static_cast<std::size_t>(seq_q) * rope_d);
-            if (!(st = adev.copy_from_device(q_host.data(), *q_buf, 0, q_buf->size_bytes()))) return st;
-            if (!(st = adev.copy_from_device(kv_b_host.data(), *kv_b_buf, 0, kv_b_buf->size_bytes()))) return st;
-            if (!(st = adev.copy_from_device(k_pe_rot_host.data(), *k_pe_rot, 0, k_pe_rot->size_bytes()))) return st;
+            if (!(st = adev.copy_from_device(q_host.data(), *q_buf, 0, q_bytes))) return st;
+            if (!(st = adev.copy_from_device(kv_b_host.data(), **kv_b_or, 0, kvb_bytes))) return st;
 
-            // Extract q_pe [seq_q, n_heads, rope_d], run device op_rope, write back.
             std::vector<float> q_pe_host(static_cast<std::size_t>(seq_q) * cfg_.num_heads * rope_d);
             for (uint32_t t = 0; t < seq_q; ++t) {
                 for (uint32_t h = 0; h < cfg_.num_heads; ++h) {
@@ -6074,24 +6028,23 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
                                 qh + nope_d, rope_d * sizeof(float));
                 }
             }
-            auto q_pe_in = *adev.allocate(q_pe_host.size() * sizeof(float));
-            auto q_pe_rot = *adev.allocate(q_pe_host.size() * sizeof(float));
-            if (!(st = adev.copy_to_device(*q_pe_in, 0, q_pe_host.data(), q_pe_in->size_bytes()))) return st;
-            if (!(st = adev.op_rope(as, *q_pe_in, *q_pe_rot,
-                                    {.tokens = seq_q, .n_heads = cfg_.num_heads, .head_dim = rope_d,
-                                     .pos_offset = pos_offset, .theta = cfg_.rope_theta, .neox_style = cfg_.rope_neox}))) return st;
-            if (!(st = adev.copy_from_device(q_pe_host.data(), *q_pe_rot, 0, q_pe_rot->size_bytes()))) return st;
+            arch_apply_rope_yarn_f32(k_pe_host.data(), seq_q, 1u, rope_d, rope_d, pos_offset,
+                                     cfg_.rope_theta, cfg_.rope_neox, cfg_.rope_yarn_factor,
+                                     cfg_.rope_orig_max_seq_len, cfg_.rope_yarn_beta_fast, cfg_.rope_yarn_beta_slow,
+                                     cfg_.rope_yarn_mscale, cfg_.rope_yarn_mscale_all_dim);
+            arch_apply_rope_yarn_f32(q_pe_host.data(), seq_q, cfg_.num_heads, rope_d, rope_d, pos_offset,
+                                     cfg_.rope_theta, cfg_.rope_neox, cfg_.rope_yarn_factor,
+                                     cfg_.rope_orig_max_seq_len, cfg_.rope_yarn_beta_fast, cfg_.rope_yarn_beta_slow,
+                                     cfg_.rope_yarn_mscale, cfg_.rope_yarn_mscale_all_dim);
 
             std::vector<float> k_full(static_cast<std::size_t>(seq_q) * Q_dim, 0.0f);
             std::vector<float> v_full(static_cast<std::size_t>(seq_q) * Q_dim, 0.0f);
             for (uint32_t t = 0; t < seq_q; ++t) {
-                const float* kpe = k_pe_rot_host.data() + static_cast<std::size_t>(t) * rope_d;
+                const float* kpe = k_pe_host.data() + static_cast<std::size_t>(t) * rope_d;
                 for (uint32_t h = 0; h < cfg_.num_heads; ++h) {
                     const std::size_t h_idx = static_cast<std::size_t>(t) * cfg_.num_heads + h;
-                    // Write rotated q_pe back into q_host
                     std::memcpy(q_host.data() + h_idx * qk_d + nope_d,
                                 q_pe_host.data() + h_idx * rope_d, rope_d * sizeof(float));
-                    // Assemble k = [k_nope, shared k_pe] and v = [v_head, zero-pad]
                     const float* kv_h = kv_b_host.data() + h_idx * (nope_d + v_d);
                     std::memcpy(k_full.data() + h_idx * qk_d, kv_h, nope_d * sizeof(float));
                     std::memcpy(k_full.data() + h_idx * qk_d + nope_d, kpe, rope_d * sizeof(float));
@@ -6100,31 +6053,147 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
                 }
             }
 
-            auto q_ready = *adev.allocate(q_host.size() * sizeof(float));
-            auto k_ready = *adev.allocate(k_full.size() * sizeof(float));
-            auto v_ready = *adev.allocate(v_full.size() * sizeof(float));
-            auto attn_out = *adev.allocate(q_host.size() * sizeof(float));
-            if (!(st = adev.copy_to_device(*q_ready, 0, q_host.data(), q_ready->size_bytes()))) return st;
-            if (!(st = adev.copy_to_device(*k_ready, 0, k_full.data(), k_ready->size_bytes()))) return st;
-            if (!(st = adev.copy_to_device(*v_ready, 0, v_full.data(), v_ready->size_bytes()))) return st;
+            auto k_ready_or = ensure_scratch(adev, asc.k, q_bytes);
+            auto v_ready_or = ensure_scratch(adev, asc.v, q_bytes);
+            auto attn_out_or = ensure_scratch(adev, asc.attn_out, q_bytes);
+            if (!k_ready_or || !v_ready_or || !attn_out_or) return Status::out_of_memory("MLA scratch failed");
+            BufferPtr k_ready = *k_ready_or, v_ready = *v_ready_or, attn_out = *attn_out_or;
+            if (!(st = adev.copy_to_device(*q_buf, 0, q_host.data(), q_bytes))) return st;
+            if (!(st = adev.copy_to_device(*k_ready, 0, k_full.data(), q_bytes))) return st;
+            if (!(st = adev.copy_to_device(*v_ready, 0, v_full.data(), q_bytes))) return st;
 
             if (!(st = kv_cache_.append(l, pos_offset, seq_q, *k_ready, *v_ready))) return st;
             const uint32_t seq_kv = pos_offset + seq_q;
-            if (!(st = adev.op_attention(as, *q_ready, kv_cache_.k_buffer(l), kv_cache_.v_buffer(l), *attn_out,
-                                         {.seq_q = seq_q, .seq_kv = seq_kv,
-                                          .n_heads = cfg_.num_heads, .n_kv_heads = cfg_.num_heads,
-                                          .head_dim = qk_d, .pos_offset = pos_offset,
-                                          .scale = 0.0f, .causal = true,
-                                          .sliding_window = layer_sliding_window(l),
-                                          .logit_softcap = cfg_.attn_logit_softcapping,
-                                          .kv_dtype = kv_cache_.kv_dtype()}))) return st;
+            const float mla_scale = cfg_.mla_attn_scale();
+
+            bool dsa_sparse_done = false;
+            if (lw.dsa_idx.active && q_lat_saved) {
+                const uint32_t inh = cfg_.indexer_head_count;
+                const uint32_t ihd = cfg_.indexer_head_dim;
+                const uint32_t itk = cfg_.indexer_top_k;
+                const std::size_t qi_b = static_cast<std::size_t>(seq_q) * inh * ihd * sizeof(float);
+                const std::size_t ki_b = static_cast<std::size_t>(seq_q) * ihd * sizeof(float);
+                const std::size_t wi_b = static_cast<std::size_t>(seq_q) * inh * sizeof(float);
+                auto qi_or = ensure_scratch(adev, asc.gdn_out, qi_b);
+                auto ki_or = ensure_scratch(adev, asc.gdn_ba, ki_b);
+                auto wi_or = ensure_scratch(adev, asc.act, wi_b);
+                if (!qi_or || !ki_or || !wi_or) return Status::out_of_memory("DSA indexer scratch failed");
+                if (!(st = adev.op_gemm(as, *q_lat_saved, *lw.dsa_idx.wq_b.buf, **qi_or,
+                                        {.M = seq_q, .N = inh * ihd, .K = cfg_.q_lora_rank, .trans_b = true, .b_dtype = lw.dsa_idx.wq_b.dtype}))) return st;
+                if (!(st = adev.op_gemm(as, *norm_buf, *lw.dsa_idx.wk.buf, **ki_or,
+                                        {.M = seq_q, .N = ihd, .K = H, .trans_b = true, .b_dtype = lw.dsa_idx.wk.dtype}))) return st;
+                if (!(st = adev.op_gemm(as, *norm_buf, *lw.dsa_idx.weights_proj.buf, **wi_or,
+                                        {.M = seq_q, .N = inh, .K = H, .trans_b = true, .b_dtype = lw.dsa_idx.weights_proj.dtype}))) return st;
+                std::vector<float> qi_h(static_cast<std::size_t>(seq_q) * inh * ihd);
+                std::vector<float> ki_h(static_cast<std::size_t>(seq_q) * ihd);
+                std::vector<float> wi_h(static_cast<std::size_t>(seq_q) * inh);
+                if (!(st = adev.copy_from_device(qi_h.data(), **qi_or, 0, qi_b))) return st;
+                if (!(st = adev.copy_from_device(ki_h.data(), **ki_or, 0, ki_b))) return st;
+                if (!(st = adev.copy_from_device(wi_h.data(), **wi_or, 0, wi_b))) return st;
+                if (!lw.dsa_idx.k_norm_w.empty()) {
+                    arch_layernorm_f32_rows(ki_h.data(), lw.dsa_idx.k_norm_w.data(),
+                                            lw.dsa_idx.k_norm_b.empty() ? nullptr : lw.dsa_idx.k_norm_b.data(),
+                                            ki_h.data(), seq_q, ihd, cfg_.layer_norm_eps);
+                }
+                const uint32_t idx_rdim = std::min(rope_d, ihd);
+                arch_apply_rope_yarn_f32(qi_h.data(), seq_q, inh, ihd, idx_rdim, pos_offset,
+                                         cfg_.rope_theta, cfg_.rope_neox, cfg_.rope_yarn_factor,
+                                         cfg_.rope_orig_max_seq_len, cfg_.rope_yarn_beta_fast, cfg_.rope_yarn_beta_slow,
+                                         cfg_.rope_yarn_mscale, cfg_.rope_yarn_mscale_all_dim);
+                arch_apply_rope_yarn_f32(ki_h.data(), seq_q, 1u, ihd, idx_rdim, pos_offset,
+                                         cfg_.rope_theta, cfg_.rope_neox, cfg_.rope_yarn_factor,
+                                         cfg_.rope_orig_max_seq_len, cfg_.rope_yarn_beta_fast, cfg_.rope_yarn_beta_slow,
+                                         cfg_.rope_yarn_mscale, cfg_.rope_yarn_mscale_all_dim);
+                if (lw.dsa_idx.k_cache.size() < static_cast<std::size_t>(seq_kv) * ihd) {
+                    lw.dsa_idx.k_cache.resize(static_cast<std::size_t>(seq_kv) * ihd, 0.0f);
+                }
+                std::memcpy(lw.dsa_idx.k_cache.data() + static_cast<std::size_t>(pos_offset) * ihd,
+                            ki_h.data(), ki_b);
+
+                if (seq_kv > itk && kv_cache_.kv_dtype() == KVDType::F32) {
+                    const std::size_t kv_tot = static_cast<std::size_t>(seq_kv) * Q_dim;
+                    std::vector<float> k_all(kv_tot), v_all(kv_tot);
+                    if (!(st = adev.copy_from_device(k_all.data(), kv_cache_.k_buffer(l), 0, kv_tot * sizeof(float)))) return st;
+                    if (!(st = adev.copy_from_device(v_all.data(), kv_cache_.v_buffer(l), 0, kv_tot * sizeof(float)))) return st;
+                    std::vector<float> ao_sparse(static_cast<std::size_t>(seq_q) * Q_dim, 0.0f);
+                    std::vector<std::pair<float, uint32_t>> iscores;
+                    std::vector<uint32_t> sel;
+                    std::vector<float> logits_buf;
+                    for (uint32_t t = 0; t < seq_q; ++t) {
+                        const uint32_t q_pos = pos_offset + t;
+                        const uint32_t n_cand = q_pos + 1u;
+                        sel.clear();
+                        if (n_cand <= itk) {
+                            sel.resize(n_cand);
+                            for (uint32_t p = 0; p < n_cand; ++p) sel[p] = p;
+                        } else {
+                            iscores.resize(n_cand);
+                            const float* q_t = qi_h.data() + static_cast<std::size_t>(t) * inh * ihd;
+                            const float* w_t = wi_h.data() + static_cast<std::size_t>(t) * inh;
+                            for (uint32_t p = 0; p < n_cand; ++p) {
+                                const float* k_p = lw.dsa_idx.k_cache.data() + static_cast<std::size_t>(p) * ihd;
+                                float sc_sum = 0.0f;
+                                for (uint32_t ih = 0; ih < inh; ++ih) {
+                                    const float* qh = q_t + static_cast<std::size_t>(ih) * ihd;
+                                    float dp = 0.0f;
+                                    for (uint32_t d = 0; d < ihd; ++d) dp += qh[d] * k_p[d];
+                                    if (dp > 0.0f) sc_sum += w_t[ih] * dp;
+                                }
+                                iscores[p] = {sc_sum, p};
+                            }
+                            std::partial_sort(iscores.begin(), iscores.begin() + itk, iscores.end(),
+                                              [](const auto& a, const auto& b) {
+                                                  return a.first != b.first ? a.first > b.first : a.second < b.second;
+                                              });
+                            sel.resize(itk);
+                            for (uint32_t i = 0; i < itk; ++i) sel[i] = iscores[i].second;
+                        }
+                        const uint32_t ns = static_cast<uint32_t>(sel.size());
+                        logits_buf.resize(ns);
+                        for (uint32_t h = 0; h < cfg_.num_heads; ++h) {
+                            const float* qh = q_host.data() + (static_cast<std::size_t>(t) * cfg_.num_heads + h) * qk_d;
+                            float mx = -3.402823466e+38f;
+                            for (uint32_t si = 0; si < ns; ++si) {
+                                const float* kh = k_all.data() + (static_cast<std::size_t>(sel[si]) * cfg_.num_heads + h) * qk_d;
+                                float dp = 0.0f;
+                                for (uint32_t d = 0; d < qk_d; ++d) dp += qh[d] * kh[d];
+                                dp *= mla_scale;
+                                logits_buf[si] = dp;
+                                if (dp > mx) mx = dp;
+                            }
+                            float es = 0.0f;
+                            for (uint32_t si = 0; si < ns; ++si) { logits_buf[si] = std::exp(logits_buf[si] - mx); es += logits_buf[si]; }
+                            const float inv_e = 1.0f / std::max(es, 1e-12f);
+                            float* oh = ao_sparse.data() + (static_cast<std::size_t>(t) * cfg_.num_heads + h) * qk_d;
+                            for (uint32_t si = 0; si < ns; ++si) {
+                                const float pr = logits_buf[si] * inv_e;
+                                const float* vh = v_all.data() + (static_cast<std::size_t>(sel[si]) * cfg_.num_heads + h) * qk_d;
+                                for (uint32_t d = 0; d < std::min(v_d, qk_d); ++d) oh[d] += pr * vh[d];
+                            }
+                        }
+                    }
+                    if (!(st = adev.copy_to_device(*attn_out, 0, ao_sparse.data(), q_bytes))) return st;
+                    dsa_sparse_done = true;
+                }
+            }
+
+            if (!dsa_sparse_done) {
+                if (!(st = adev.op_attention(as, *q_buf, kv_cache_.k_buffer(l), kv_cache_.v_buffer(l), *attn_out,
+                                             {.seq_q = seq_q, .seq_kv = seq_kv,
+                                              .n_heads = cfg_.num_heads, .n_kv_heads = cfg_.num_heads,
+                                              .head_dim = qk_d, .pos_offset = pos_offset,
+                                              .scale = mla_scale, .causal = true,
+                                              .sliding_window = layer_sliding_window(l),
+                                              .logit_softcap = cfg_.attn_logit_softcapping,
+                                              .kv_dtype = kv_cache_.kv_dtype()}))) return st;
+            }
 
             if (v_d == qk_d) {
                 if (!(st = run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, *attn_out, lw.wo, *proj_out,
                                       seq_q, H, cfg_.num_heads * v_d))) return st;
             } else {
                 std::vector<float> ao_host(static_cast<std::size_t>(seq_q) * Q_dim);
-                if (!(st = adev.copy_from_device(ao_host.data(), *attn_out, 0, attn_out->size_bytes()))) return st;
+                if (!(st = adev.copy_from_device(ao_host.data(), *attn_out, 0, q_bytes))) return st;
                 std::vector<float> ao_packed(static_cast<std::size_t>(seq_q) * cfg_.num_heads * v_d);
                 for (uint32_t t = 0; t < seq_q; ++t) {
                     for (uint32_t h = 0; h < cfg_.num_heads; ++h) {
@@ -6133,9 +6202,11 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
                                     ao_host.data() + h_idx * qk_d, v_d * sizeof(float));
                     }
                 }
-                auto ao_v = *adev.allocate(ao_packed.size() * sizeof(float));
-                if (!(st = adev.copy_to_device(*ao_v, 0, ao_packed.data(), ao_v->size_bytes()))) return st;
-                if (!(st = run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, *ao_v, lw.wo, *proj_out,
+                const std::size_t aov_b = ao_packed.size() * sizeof(float);
+                auto ao_v_or = ensure_scratch(adev, asc.q, aov_b);
+                if (!ao_v_or) return ao_v_or.status();
+                if (!(st = adev.copy_to_device(**ao_v_or, 0, ao_packed.data(), aov_b))) return st;
+                if (!(st = run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, **ao_v_or, lw.wo, *proj_out,
                                       seq_q, H, cfg_.num_heads * v_d))) return st;
             }
         } else {
@@ -6419,15 +6490,30 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
                 if (!(st = adev.op_bias_add(as, *lw.bv.buf, *v_buf, {.rows = seq_q, .cols = layer_kv_dim}))) return st;
             }
 
+            // Full-vector QK RMSNorm (OLMo 2/3 & MiniMax-M2: q_norm[Q_dim], k_norm[KV_dim])
+            if (lw.qk_norm_full) {
+                if (lw.q_norm.buf) {
+                    if (!(st = adev.op_rmsnorm(as, *q_buf, *lw.q_norm.buf, *q_buf,
+                                               {.rows = seq_q, .cols = Q_dim, .eps = cfg_.rms_norm_eps,
+                                                .add_one = cfg_.qk_norm_add_one}))) return st;
+                }
+                if (lw.has_own_kv && lw.k_norm.buf) {
+                    if (!(st = adev.op_rmsnorm(as, *k_buf, *lw.k_norm.buf, *k_buf,
+                                               {.rows = seq_q, .cols = layer_kv_dim, .eps = cfg_.rms_norm_eps,
+                                                .add_one = cfg_.qk_norm_add_one}))) return st;
+                }
+            }
+            const Buffer* qk_qn_buf = lw.qk_norm_full ? nullptr : lw.q_norm.buf.get();
+            const Buffer* qk_kn_buf = lw.qk_norm_full ? nullptr : lw.k_norm.buf.get();
+
             // Fused Q/K RMSNorm + RoPE/NoPE + direct KV-cache quantize/store in ONE dispatch!
             const uint32_t kv_layer = cfg_.layer_kv_src(l);
             const float layer_theta = cfg_.layer_theta(l);
             const bool layer_rope_prop = cfg_.layer_is_rope_proportional(l);
-            const bool need_qk_op = (layer_theta > 0.0f) || (lw.q_norm.buf != nullptr) || (lw.k_norm.buf != nullptr) || cfg_.has_v_norm;
+            const bool need_qk_op = (layer_theta > 0.0f) || (qk_qn_buf != nullptr) || (qk_kn_buf != nullptr) || cfg_.has_v_norm;
             if (!lw.has_own_kv) {
-                // Shared-KV layer (Gemma 4 E2B/E4B): apply Q-norm + RoPE to Q only, reuse earlier layer's KV cache!
                 if (need_qk_op) {
-                    if (!(st = adev.op_qk_norm_rope(as, *q_buf, *q_buf, lw.q_norm.buf.get(), nullptr,
+                    if (!(st = adev.op_qk_norm_rope(as, *q_buf, *q_buf, qk_qn_buf, nullptr,
                                                     {.tokens = seq_q, .n_q_heads = cfg_.num_heads,
                                                      .n_kv_heads = 0u, .head_dim = layer_hd,
                                                      .pos_offset = pos_offset, .theta = layer_theta,
@@ -6442,7 +6528,7 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
                     if (!(st = kv_cache_.ensure_blocks_for(pos_offset + seq_q))) return st;
                     Status fk = adev.op_qk_norm_rope_kv_store(
                         as, *q_buf, *k_buf, *v_buf,
-                        lw.q_norm.buf.get(), lw.k_norm.buf.get(),
+                        qk_qn_buf, qk_kn_buf,
                         kv_cache_.k_buffer_mut(l), kv_cache_.v_buffer_mut(l),
                         {.tokens = seq_q, .n_q_heads = cfg_.num_heads,
                          .n_kv_heads = layer_kvh, .head_dim = layer_hd,
@@ -6456,7 +6542,6 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
                     if (fk.is_ok()) fused_qk_kv = true;
                 }
                 if (!fused_qk_kv) {
-                    // If k_eq_v or v_norm is active on the unfused path, copy/normalize V BEFORE in-place RoPE mutates k_buf!
                     BufferPtr v_norm_buf = v_buf;
                     if (cfg_.has_v_norm || lw.attn_k_eq_v) {
                         const std::size_t v_elems = static_cast<std::size_t>(seq_q) * layer_kv_dim;
@@ -6496,7 +6581,7 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
                         }
                     }
                     if (need_qk_op) {
-                        if (!(st = adev.op_qk_norm_rope(as, *q_buf, *k_buf, lw.q_norm.buf.get(), lw.k_norm.buf.get(),
+                        if (!(st = adev.op_qk_norm_rope(as, *q_buf, *k_buf, qk_qn_buf, qk_kn_buf,
                                                         {.tokens = seq_q, .n_q_heads = cfg_.num_heads,
                                                          .n_kv_heads = layer_kvh, .head_dim = layer_hd,
                                                          .pos_offset = pos_offset, .theta = layer_theta,
@@ -6508,12 +6593,37 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
                     if (!(st = kv_cache_.append(l, pos_offset, seq_q, *k_buf, *v_norm_buf))) return st;
                 }
             }
+            // Llama 4 NoPE layer position-dependent attention temperature tuning
+            if (cfg_.attn_temperature_tuning && layer_theta <= 0.0f &&
+                cfg_.llama4_temp_scale(pos_offset + seq_q - 1u) != 1.0f) {
+                const std::size_t q_elems = static_cast<std::size_t>(seq_q) * Q_dim;
+                if (adev.info().kind == DeviceKind::Cpu && q_buf->host_ptr()) {
+                    auto* qp = static_cast<float*>(q_buf->host_ptr());
+                    for (uint32_t t = 0; t < seq_q; ++t) {
+                        const float ts = cfg_.llama4_temp_scale(pos_offset + t);
+                        if (ts == 1.0f) continue;
+                        float* row = qp + static_cast<std::size_t>(t) * Q_dim;
+                        for (uint32_t d = 0; d < Q_dim; ++d) row[d] *= ts;
+                    }
+                } else {
+                    std::vector<float> qh(q_elems);
+                    if (!(st = adev.copy_from_device(qh.data(), *q_buf, 0, q_elems * sizeof(float)))) return st;
+                    for (uint32_t t = 0; t < seq_q; ++t) {
+                        const float ts = cfg_.llama4_temp_scale(pos_offset + t);
+                        if (ts == 1.0f) continue;
+                        float* row = qh.data() + static_cast<std::size_t>(t) * Q_dim;
+                        for (uint32_t d = 0; d < Q_dim; ++d) row[d] *= ts;
+                    }
+                    if (!(st = adev.copy_to_device(*q_buf, 0, qh.data(), q_elems * sizeof(float)))) return st;
+                }
+            }
             tp_mark(adev, tp_attn_proj_ms);
 
             const uint32_t seq_kv = pos_offset + seq_q;
             bool gpu_attn_done = false;
             bool gpu_wo_done = false;
             if (adev.info().kind == DeviceKind::Cpu && dense_prefill_gpu_ != nullptr &&
+                !(cfg_.attention_chunk_size > 0u && !cfg_.is_full_attn_layer(l) && pos_offset + seq_q > cfg_.attention_chunk_size) &&
                 seq_q >= dense_gpu_stream_min_m() &&
                 q_buf->host_ptr() && attn_out->host_ptr() &&
                 kv_cache_.k_buffer(kv_layer).host_ptr() && kv_cache_.v_buffer(kv_layer).host_ptr()) {
@@ -6596,14 +6706,40 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
                 }
             }
             if (!gpu_attn_done) {
-                if (!(st = adev.op_attention(as, *q_buf, kv_cache_.k_buffer(kv_layer), kv_cache_.v_buffer(kv_layer), *attn_out,
-                                             {.seq_q = seq_q, .seq_kv = seq_kv,
-                                              .n_heads = cfg_.num_heads, .n_kv_heads = layer_kvh,
-                                              .head_dim = layer_hd, .pos_offset = pos_offset,
-                                              .scale = cfg_.attn_scale, .causal = true,
-                                              .sliding_window = layer_sliding_window(l),
-                                              .logit_softcap = cfg_.attn_logit_softcapping,
-                                              .kv_dtype = kv_cache_.kv_dtype()}))) return st;
+                const uint32_t l4_chunk = (cfg_.attention_chunk_size > 0u && !cfg_.is_full_attn_layer(l))
+                    ? cfg_.attention_chunk_size : 0u;
+                if (l4_chunk > 0u && seq_q > 1u && pos_offset + seq_q > l4_chunk) {
+                    const std::size_t q1_b = static_cast<std::size_t>(Q_dim) * sizeof(float);
+                    auto q1_or = ensure_scratch(adev, asc.gate, q1_b);
+                    auto o1_or = ensure_scratch(adev, asc.up, q1_b);
+                    if (!q1_or || !o1_or) return Status::out_of_memory("chunked attn scratch failed");
+                    for (uint32_t t = 0; t < seq_q; ++t) {
+                        const uint32_t p = pos_offset + t;
+                        const uint32_t c_win = (p % l4_chunk) + 1u;
+                        if (!(st = transfer_buffer(adev, *q_buf, static_cast<std::size_t>(t) * q1_b, adev, **q1_or, 0, q1_b))) return st;
+                        if (!(st = adev.op_attention(as, **q1_or, kv_cache_.k_buffer(kv_layer), kv_cache_.v_buffer(kv_layer), **o1_or,
+                                                     {.seq_q = 1u, .seq_kv = p + 1u,
+                                                      .n_heads = cfg_.num_heads, .n_kv_heads = layer_kvh,
+                                                      .head_dim = layer_hd, .pos_offset = p,
+                                                      .scale = cfg_.attn_scale, .causal = true,
+                                                      .sliding_window = c_win,
+                                                      .logit_softcap = cfg_.attn_logit_softcapping,
+                                                      .kv_dtype = kv_cache_.kv_dtype()}))) return st;
+                        if (!(st = transfer_buffer(adev, **o1_or, 0, adev, *attn_out, static_cast<std::size_t>(t) * q1_b, q1_b))) return st;
+                    }
+                } else {
+                    const uint32_t eff_sw = (l4_chunk > 0u && seq_q == 1u)
+                        ? ((pos_offset % l4_chunk) + 1u)
+                        : layer_sliding_window(l);
+                    if (!(st = adev.op_attention(as, *q_buf, kv_cache_.k_buffer(kv_layer), kv_cache_.v_buffer(kv_layer), *attn_out,
+                                                 {.seq_q = seq_q, .seq_kv = seq_kv,
+                                                  .n_heads = cfg_.num_heads, .n_kv_heads = layer_kvh,
+                                                  .head_dim = layer_hd, .pos_offset = pos_offset,
+                                                  .scale = cfg_.attn_scale, .causal = true,
+                                                  .sliding_window = eff_sw,
+                                                  .logit_softcap = cfg_.attn_logit_softcapping,
+                                                  .kv_dtype = kv_cache_.kv_dtype()}))) return st;
+                }
                 tp_mark(adev, tp_attn_sdpa_ms);
             }
 
@@ -6746,6 +6882,8 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
                                        pending_hc_y.get(), pending_hc_inj.get()))) return st;
                 pending_hc_y.reset();
                 pending_hc_inj.reset();
+            } else if (!lw.ffn_norm.buf) {
+                ffn_norm_out = h_buf;
             } else {
                 if (!(st = fdev.op_rmsnorm(fs, *h_buf, *lw.ffn_norm.buf, *ffn_norm_out,
                                            {.rows = seq_q, .cols = H, .eps = cfg_.rms_norm_eps,
@@ -7557,7 +7695,7 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
                 const bool can_fuse_shexp = has_shexp && shexp_gated && seq_q >= 1u && seq_q <= 12u && !is_latent_moe &&
                     !cfg_.parallel_dense_and_moe && lw.moe_per_expert_scale.empty() &&
                     !lw.post_ffn_norm_1.buf && !lw.post_ffn_norm_2.buf &&
-                    !cfg_.expert_gating_sigmoid && (cfg_.expert_weights_scale == 1.0f) && !lw.moe_exp_probs_b.buf &&
+                    !cfg_.expert_gating_sigmoid && (cfg_.expert_weights_scale == 1.0f) && !lw.moe_exp_probs_b.buf && (cfg_.moe_n_group <= 1u) &&
                     lw.shexp_gate.dtype == DType::Q8_0 && lw.shexp_up.dtype == DType::Q8_0 &&
                     lw.shexp_down.dtype == DType::Q8_0 &&
                     (!lw.shexp_gate_inp.buf || lw.shexp_gate_inp.dtype == DType::F32);
@@ -7605,6 +7743,39 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
                             stats_.moe_expert_dispatches += static_cast<uint64_t>(seq_q) * K_top;
                             moe_ran_fused = true;
                         }
+                    } else if (cfg_.moe_n_group > 1u && cfg_.moe_topk_group > 0u && !g4_fused_rtr_ok_outer) {
+                        std::vector<float> rl_grp(static_cast<std::size_t>(seq_q) * E);
+                        if (!(st = fdev.copy_from_device(rl_grp.data(), *r_logits_buf, 0, rl_grp.size() * sizeof(float)))) return st;
+                        std::vector<uint32_t> grp_ids(static_cast<std::size_t>(seq_q) * K_top);
+                        std::vector<float> grp_w(static_cast<std::size_t>(seq_q) * K_top);
+                        arch_select_moe_topk(rl_grp.data(), seq_q, E, K_top, cfg_,
+                                             lw.moe_exp_probs_b_host.empty() ? nullptr : lw.moe_exp_probs_b_host.data(),
+                                             lw.moe_per_expert_scale.empty() ? nullptr : lw.moe_per_expert_scale.data(),
+                                             static_cast<uint32_t>(lw.moe_per_expert_scale.size()),
+                                             grp_ids.data(), grp_w.data());
+                        const std::size_t ids_b = grp_ids.size() * sizeof(uint32_t);
+                        const std::size_t w_b   = grp_w.size() * sizeof(float);
+                        auto ids_or = ensure_scratch(fdev, fsc.moe_gpu_ids, ids_b);
+                        auto w_or   = ensure_scratch(fdev, fsc.moe_gpu_w, w_b);
+                        if (ids_or && w_or &&
+                            fdev.copy_to_device(**ids_or, 0, grp_ids.data(), ids_b).is_ok() &&
+                            fdev.copy_to_device(**w_or, 0, grp_w.data(), w_b).is_ok()) {
+                            const MoeFusedParams mp_grp{
+                                .M = seq_q, .H = exp_dim, .FF = FF, .num_experts = E, .top_k = K_top,
+                                .norm_topk_prob = false, .gelu = cfg_.use_gelu,
+                                .gate_dtype = lw.moe_gate_exps.dtype,
+                                .up_dtype   = lw.moe_up_exps.dtype,
+                                .down_dtype = lw.moe_down_exps.dtype,
+                                .preselected_topk = true,
+                            };
+                            if (fdev.op_moe_fused_ffn(fs, *exp_in_buf, **ids_or,
+                                                      *lw.moe_gate_exps.buf, *lw.moe_up_exps.buf,
+                                                      *lw.moe_down_exps.buf, *exp_out_buf, mp_grp,
+                                                      nullptr, nullptr, nullptr, nullptr, w_or->get()).is_ok()) {
+                                stats_.moe_expert_dispatches += static_cast<uint64_t>(seq_q) * K_top;
+                                moe_ran_fused = true;
+                            }
+                        }
                     } else {
                         const MoeFusedParams mp{
                             .M = seq_q, .H = exp_dim, .FF = FF, .num_experts = E, .top_k = K_top,
@@ -7637,21 +7808,15 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
                                              .alpha = lw.moe_router.tensor_scale, .b_dtype = lw.moe_router.dtype}))) return st;
                 }
                 std::vector<float> router_logits_h(static_cast<std::size_t>(seq_q) * E);
-                std::vector<float> router_probs(static_cast<std::size_t>(seq_q) * E);
-                if (cfg_.expert_gating_sigmoid) {
-                    if (!(st = fdev.copy_from_device(router_logits_h.data(), *r_logits_buf, 0,
-                                                     router_logits_h.size() * sizeof(float)))) return st;
-                    for (std::size_t i = 0; i < router_logits_h.size(); ++i) {
-                        router_probs[i] = 1.0f / (1.0f + std::exp(-router_logits_h[i]));
-                    }
-                } else {
-                    auto r_probs_or = fdev.allocate(static_cast<std::size_t>(seq_q) * E * sizeof(float));
-                if (!r_probs_or) return r_probs_or.status();
-                auto r_probs_buf = std::move(*r_probs_or);
-                    if (!(st = fdev.op_softmax(fs, *r_logits_buf, *r_probs_buf, {.rows = seq_q, .cols = E}))) return st;
-                    if (!(st = fdev.copy_from_device(router_probs.data(), *r_probs_buf, 0,
-                                                     router_probs.size() * sizeof(float)))) return st;
-                }
+                if (!(st = fdev.copy_from_device(router_logits_h.data(), *r_logits_buf, 0,
+                                                 router_logits_h.size() * sizeof(float)))) return st;
+                std::vector<uint32_t> fb_top_ids(static_cast<std::size_t>(seq_q) * K_top);
+                std::vector<float> fb_top_w(static_cast<std::size_t>(seq_q) * K_top);
+                arch_select_moe_topk(router_logits_h.data(), seq_q, E, K_top, cfg_,
+                                     lw.moe_exp_probs_b_host.empty() ? nullptr : lw.moe_exp_probs_b_host.data(),
+                                     lw.moe_per_expert_scale.empty() ? nullptr : lw.moe_per_expert_scale.data(),
+                                     static_cast<uint32_t>(lw.moe_per_expert_scale.size()),
+                                     fb_top_ids.data(), fb_top_w.data());
 
                 std::vector<float> moe_accum_host(static_cast<std::size_t>(seq_q) * exp_dim, 0.0f);
                 const std::size_t tok_in_bytes = static_cast<std::size_t>(exp_dim) * sizeof(float);
@@ -7663,8 +7828,6 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
                 const std::size_t g_eb = lw.moe_gate_exps.buf ? (static_cast<std::size_t>(FF) * dtype_nbytes(lw.moe_gate_exps.dtype, exp_dim)) : 0u;
                 const std::size_t u_eb = lw.moe_up_exps.buf   ? (static_cast<std::size_t>(FF) * dtype_nbytes(lw.moe_up_exps.dtype, exp_dim)) : 0u;
                 const std::size_t d_eb = lw.moe_down_exps.buf ? (static_cast<std::size_t>(exp_dim) * dtype_nbytes(lw.moe_down_exps.dtype, FF)) : 0u;
-                const float* bias_p = lw.moe_exp_probs_b_host.empty() ? nullptr : lw.moe_exp_probs_b_host.data();
-
                 // Reuse per-call expert scratch buffers across all tokens & experts (zero per-expert allocate churn!).
                 BufferPtr fb_in, fb_g, fb_u, fb_d, fb_egate, fb_eup, fb_eact, fb_eout;
                 if (use_stacked_fallback) {
@@ -7688,32 +7851,9 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
                 }
 
                 for (uint32_t t = 0; t < seq_q; ++t) {
-                    std::vector<std::pair<float, uint32_t>> scored;
-                    scored.reserve(E);
-                    for (uint32_t e = 0; e < E; ++e) {
-                        float sel = router_probs[t * E + e];
-                        if (cfg_.expert_gating_sigmoid) {
-                            sel = (cfg_.router_bias_on_logits ? router_logits_h[t * E + e] : sel) + (bias_p ? bias_p[e] : 0.0f);
-                        }
-                        scored.emplace_back(sel, e);
-                    }
-                    std::partial_sort(scored.begin(), scored.begin() + K_top, scored.end(),
-                                      [](const auto& a, const auto& b) {
-                                          if (a.first != b.first) return a.first > b.first;
-                                          return a.second < b.second;
-                                      });
-
-                    float w_sum = 0.0f;
-                    for (uint32_t k = 0; k < K_top; ++k) w_sum += router_probs[t * E + scored[k].second];
-                    const float denom = cfg_.norm_topk_prob
-                        ? (cfg_.expert_gating_sigmoid ? std::max(w_sum, 6.103515625e-5f) : (w_sum > 0.0f ? w_sum : 1.0f))
-                        : 1.0f;
-                    const float w_mult = cfg_.expert_weights_scale / denom;
-
                     for (uint32_t k = 0; k < K_top; ++k) {
-                        const uint32_t eid = scored[k].second;
-                        const float pes = (eid < lw.moe_per_expert_scale.size()) ? lw.moe_per_expert_scale[eid] : 1.0f;
-                        const float eweight = router_probs[t * E + eid] * w_mult * pes;
+                        const uint32_t eid = fb_top_ids[static_cast<std::size_t>(t) * K_top + k];
+                        const float eweight = fb_top_w[static_cast<std::size_t>(t) * K_top + k];
                         moe_heat_.record_hit(l, eid, eweight);
                         ++stats_.moe_expert_dispatches;
 

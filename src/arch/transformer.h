@@ -335,9 +335,22 @@ private:
         // Optional Qwen4-Exp Per-Layer Embedding (PLE) layer weights
         PleLayerWeights ple;
 
+        // Full-projection QK RMSNorm flag (OLMo 2/3 & MiniMax-M2: q_norm[Q_dim], k_norm[KV_dim])
+        bool qk_norm_full = false;
+
         // Optional DeepSeek Multi-Head Latent Attention (MLA) projections
         WeightBuf wq_a, q_a_norm, wq_b;
         WeightBuf wkv_a, kv_a_norm, wkv_b;
+        // Optional DeepSeek-V3.2 / GLM-5 Lightning Indexer (DSA) for sparse MLA KV selection
+        struct DsaIndexer {
+            bool active = false;
+            WeightBuf wq_b;              // [index_n_heads * index_head_dim, q_lora_rank]
+            WeightBuf wk;                // [index_head_dim, H]
+            std::vector<float> k_norm_w; // [index_head_dim] LayerNorm weight
+            std::vector<float> k_norm_b; // [index_head_dim] LayerNorm bias
+            WeightBuf weights_proj;      // [index_n_heads, H]
+            std::vector<float> k_cache;  // [max_seq_len * index_head_dim]
+        } dsa_idx;
 
         // Optional Hybrid Gated DeltaNet (GDN / Qwen3.5 / Qwen3-Next / Qwen4-Exp) linear-attention layer
         bool is_gdn = false;

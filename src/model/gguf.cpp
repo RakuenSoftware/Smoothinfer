@@ -351,6 +351,8 @@ void populate_config_from_meta_map(const std::unordered_map<std::string, MetaVal
     cfg.rope_theta = get_f32(p + ".rope.freq_base", 10000.0f);
     cfg.num_experts = get_u32(p + ".expert_count", 0);
     cfg.num_experts_per_tok = get_u32(p + ".expert_used_count", 0);
+    cfg.moe_n_group = get_u32(p + ".expert_group_count", 0);
+    cfg.moe_topk_group = get_u32(p + ".expert_group_used_count", 0);
     cfg.moe_intermediate_size = get_u32(p + ".expert_feed_forward_length", cfg.intermediate_size);
     if (auto it = meta.find(p + ".expert_feed_forward_length"); it != meta.end()) {
         if (auto* arr = std::get_if<std::vector<int64_t>>(&it->second.v)) {
@@ -414,6 +416,13 @@ void populate_config_from_meta_map(const std::unordered_map<std::string, MetaVal
     if (const float as = get_f32(p + ".attention.scale", 0.0f); as > 0.0f) cfg.attn_scale = as;
     cfg.kv_lora_rank = get_u32(p + ".attention.kv_lora_rank", 0);
     cfg.q_lora_rank = get_u32(p + ".attention.q_lora_rank", 0);
+    if (auto it = meta.find(p + ".rope.scaling.type"); it != meta.end() && it->second.as_str() == "yarn") {
+        cfg.rope_yarn_factor = get_f32(p + ".rope.scaling.factor", 1.0f);
+        cfg.rope_orig_max_seq_len = get_u32(p + ".rope.scaling.original_context_length", 0);
+        const float ylm = get_f32(p + ".rope.scaling.yarn_log_multiplier", 0.0f);
+        if (ylm > 0.0f) cfg.rope_yarn_mscale_all_dim = ylm * 10.0f;
+        else if (cfg.rope_yarn_factor > 1.0f && p == "deepseek2") cfg.rope_yarn_mscale_all_dim = 1.0f;
+    }
     cfg.qk_rope_head_dim = get_u32(p + ".rope.dimension_count", 0);
     uint32_t val_len = get_u32(p + ".attention.value_length", 0);
     if (val_len == 0u) val_len = get_u32(p + ".attention.value_length_mla", 0);
@@ -692,6 +701,38 @@ void populate_config_from_meta_map(const std::unordered_map<std::string, MetaVal
         if (cfg.is_mla() && cfg.qk_rope_head_dim > 0u && cfg.head_dim > cfg.qk_rope_head_dim) {
             cfg.qk_nope_head_dim = cfg.head_dim - cfg.qk_rope_head_dim;
         }
+    } else if (p == "llama4") {
+        cfg.expert_gating_sigmoid = true;
+        if (meta.find(p + ".expert_weights_norm") == meta.end()) cfg.norm_topk_prob = false;
+        cfg.use_qk_norm_rope_only = true;
+        cfg.attention_chunk_size = get_u32(p + ".attention.chunk_size", 8192);
+        const float tlen = get_f32(p + ".attention.temperature_length", 8192.0f);
+        const float tsc  = get_f32(p + ".attention.temperature_scale", 0.1f);
+        if (tlen > 0.0f && tsc > 0.0f) {
+            cfg.attn_temperature_tuning = true;
+            cfg.attn_temp_floor_scale = tlen;
+            cfg.attn_temp_scale = tsc;
+        }
+        const uint32_t nope_int = get_u32(p + ".attention.no_rope_layer_interval", 4);
+        if (cfg.num_layers > 0u && nope_int > 0u) {
+            cfg.layer_rope_theta.resize(cfg.num_layers, cfg.rope_theta);
+            cfg.layer_is_full_attn.resize(cfg.num_layers, 0u);
+            for (uint32_t l = 0u; l < cfg.num_layers; ++l) {
+                const bool is_nope = (((l + 1u) % nope_int) == 0u);
+                if (is_nope) {
+                    cfg.layer_rope_theta[l] = 0.0f;
+                    cfg.layer_is_full_attn[l] = 1u;
+                }
+            }
+        }
+    } else if (p == "olmo2" || p == "olmo3") {
+        cfg.post_norm_only = true;
+    } else if (p == "glm4moe" || p == "glm4_moe" || p == "glm4_moe_lite" || p == "glm_moe_dsa") {
+        cfg.arch = "glm4moe";
+        if (meta.find(p + ".expert_gating_func") == meta.end()) cfg.expert_gating_sigmoid = true;
+    } else if (p == "minimax_m2" || p == "minimax-m2") {
+        cfg.arch = "minimax_m2";
+        if (meta.find(p + ".expert_gating_func") == meta.end()) cfg.expert_gating_sigmoid = true;
     }
 
     if (archive) {
@@ -732,8 +773,8 @@ void populate_config_from_meta_map(const std::unordered_map<std::string, MetaVal
 
     // GGUF RoPE pairing convention: Llama/Mistral/DeepSeek use interleaved pairs (neox=false);
     // Qwen2/Qwen3/Gemma/Phi3/GPT-NeoX/StableLM/StarCoder2 use split-half pairs (neox=true).
-    if (p == "llama" || p == "mistral" || p == "deepseek2" || p == "baichuan" || p == "internlm2" ||
-        p == "hy_v4_flash" || p == "hy_v4") {
+    if (p == "llama" || p == "llama4" || p == "mistral" || p == "deepseek2" || p == "baichuan" || p == "internlm2" ||
+        p == "hy_v4_flash" || p == "hy_v4" || ((cfg.arch == "glm4moe") && cfg.is_mla())) {
         cfg.rope_neox = false;
     } else {
         cfg.rope_neox = true;

@@ -108,12 +108,26 @@ struct ModelConfig {
     uint32_t loop_core_end = 0;            // loop_config.core_end (e.g. 18)
     uint32_t loop_num_passes = 1;          // loop_config.num_passes (e.g. 3)
 
-    // DeepSeek Multi-Head Latent Attention (MLA) parameters (0 when standard MHA/GQA)
+    // DeepSeek Multi-Head Latent Attention (MLA) & YaRN RoPE parameters (0 when standard MHA/GQA)
     uint32_t kv_lora_rank = 0;
     uint32_t q_lora_rank = 0;
     uint32_t qk_nope_head_dim = 0;
     uint32_t qk_rope_head_dim = 0;
     uint32_t v_head_dim = 0;
+    float rope_yarn_factor = 1.0f;           // YaRN scaling factor (>1 enables YaRN frequency ramp & mscale)
+    float rope_yarn_mscale = 1.0f;           // YaRN mscale parameter
+    float rope_yarn_mscale_all_dim = 0.0f;   // DeepSeek-V2/V3/R1/V3.2 mscale_all_dim for softmax_scale
+    float rope_yarn_beta_fast = 32.0f;       // YaRN high-frequency boundary
+    float rope_yarn_beta_slow = 1.0f;        // YaRN low-frequency boundary
+    uint32_t rope_orig_max_seq_len = 0;      // YaRN original_max_position_embeddings (e.g. 4096)
+
+    // Llama 4 (iRoPE, chunked attention, temperature tuning) & OLMo 2/3 (post-norm-only)
+    bool post_norm_only = false;             // OLMo 2/3: no pre-attn/pre-FFN norm; post-attn/post-FFN norms before residual add
+    bool attn_temperature_tuning = false;    // Llama 4: position-dependent Q scale on NoPE layers
+    float attn_temp_floor_scale = 8192.0f;   // Llama 4 floor_scale
+    float attn_temp_scale = 0.1f;            // Llama 4 attn_scale (temperature multiplier)
+    uint32_t attention_chunk_size = 0;       // Llama 4 chunked local attention size on RoPE layers (e.g. 8192)
+    bool use_qk_norm_rope_only = false;      // Llama 4: weightless QK RMSNorm on RoPE layers only
 
     // MoE parameters (0 when dense)
     uint32_t num_experts = 0;
@@ -121,6 +135,8 @@ struct ModelConfig {
     uint32_t moe_intermediate_size = 0;
     uint32_t shared_expert_intermediate_size = 0;
     bool norm_topk_prob = true;
+    uint32_t moe_n_group = 0;            // DeepSeek-V2/V3/R1/V3.2/GLM-4.5/5 expert group count (e.g. 8)
+    uint32_t moe_topk_group = 0;         // DeepSeek-V2/V3/R1/V3.2/GLM-4.5/5 selected groups per token (e.g. 4)
     uint32_t moe_latent_size = 0;        // NemoChonk latent MoE bottleneck (e.g. 768)
     float expert_weights_scale = 1.0f;   // NemoChonk routed weight multiplier (e.g. 3.16)
     bool expert_gating_sigmoid = false;  // true when expert_gating_func == 2 (sigmoid)
@@ -299,6 +315,22 @@ struct ModelConfig {
         return (qk_scale_factor > 0.0f && head_dim > 0u)
             ? (qk_scale_factor / std::sqrt(static_cast<float>(head_dim)))
             : 0.0f;
+    }
+    float mla_attn_scale() const noexcept {
+        if (attn_scale > 0.0f) return attn_scale;
+        const uint32_t qk_d = (qk_nope_head_dim + qk_rope_head_dim > 0u) ? (qk_nope_head_dim + qk_rope_head_dim) : head_dim;
+        if (qk_d == 0u) return 0.0f;
+        float sc = 1.0f / std::sqrt(static_cast<float>(qk_d));
+        if (rope_yarn_factor > 1.0f && rope_yarn_mscale_all_dim > 0.0f) {
+            const float ms = 0.1f * rope_yarn_mscale_all_dim * std::log(rope_yarn_factor) + 1.0f;
+            sc *= ms * ms;
+        }
+        return sc;
+    }
+    float llama4_temp_scale(uint32_t pos) const noexcept {
+        if (!attn_temperature_tuning || attn_temp_floor_scale <= 0.0f) return 1.0f;
+        const float fl = std::floor(static_cast<float>(pos + 1u) / attn_temp_floor_scale);
+        return std::log(fl + 1.0f) * attn_temp_scale + 1.0f;
     }
     bool layer_is_no_rope(uint32_t l) const noexcept {
         return layer_theta(l) <= 0.0f;

@@ -120,6 +120,8 @@ std::string canonicalize_tensor_name(const std::string& raw) {
             const std::string h_pre = "model.layers." + std::to_string(l) + ".";
             if (tail == "block_sparse_moe.gate.weight") return g_pre + "ffn_gate_inp.weight";
             if (tail == "block_sparse_moe.gate.bias")   return g_pre + "ffn_gate_inp.bias";
+            if (tail == "block_sparse_moe.e_score_correction_bias" ||
+                tail == "block_sparse_moe.gate.e_score_correction_bias") return g_pre + "exp_probs_b.bias";
             if (tail == "mlp.gate.bias")                return g_pre + "ffn_gate_inp.bias";
             if (tail == "mlp.gate.e_score_correction_bias") return g_pre + "exp_probs_b.bias";
             if (tail == "mlp.experts.w13_weight")       return h_pre + "mlp.experts.gate_up_proj.weight";
@@ -135,6 +137,9 @@ std::string canonicalize_tensor_name(const std::string& raw) {
                 tail == "feed_forward.shared_expert.down_proj.weight") return g_pre + "ffn_down_shexp.weight";
             if (tail == "mlp.shared_expert_gate.weight") return g_pre + "ffn_gate_inp_shexp.weight";
             if (tail == "feed_forward.router.weight")    return g_pre + "ffn_gate_inp.weight";
+            if (tail == "feed_forward.gate_proj.weight") return g_pre + "ffn_gate.weight";
+            if (tail == "feed_forward.up_proj.weight")   return g_pre + "ffn_up.weight";
+            if (tail == "feed_forward.down_proj.weight") return g_pre + "ffn_down.weight";
             if (tail == "feed_forward.experts.gate_up_proj" || tail == "feed_forward.experts.gate_up_proj.weight")
                 return h_pre + "mlp.experts.gate_up_proj.weight";
             if (tail == "feed_forward.experts.down_proj" || tail == "feed_forward.experts.down_proj.weight")
@@ -250,139 +255,123 @@ void normalize_archive_tensors(ModelArchive& archive) {
         const std::string g_pre = "blk." + std::to_string(layer) + ".";
         const WeightTensor t = it->second;
 
-        // 2a-gguf. Fused GGUF/Basalt QKV (non-GDN layers only) & fused ffn_gate_up
-        if (is_gguf_name) {
-            if ((tail == "attn_qkv.weight" || tail == "attn_qkv.bias") &&
-                !cfg.is_gdn_layer(layer) && !t.shape.empty() && cfg.num_heads > 0 && cfg.head_dim > 0) {
-                const bool is_bias = (tail == "attn_qkv.bias");
-                const std::string sfx = is_bias ? ".bias" : ".weight";
-                if (archive.find_tensor(g_pre + "attn_q" + sfx) == nullptr) {
-                    const uint32_t lhd = (layer < cfg.layer_head_dim.size() && cfg.layer_head_dim[layer] > 0u) ? cfg.layer_head_dim[layer] : cfg.head_dim;
-                    const uint64_t q_rows = static_cast<uint64_t>(cfg.num_heads) * lhd;
-                    const uint32_t nkv = cfg.layer_num_kv_heads(layer);
-                    const uint64_t kv_rows = static_cast<uint64_t>(nkv > 0 ? nkv : cfg.num_heads) * lhd;
-                    const uint64_t total_rows = q_rows + 2u * kv_rows;
-                    if (static_cast<uint64_t>(t.shape[0]) == total_rows && (t.nbytes % total_rows) == 0) {
-                        const std::size_t row_bytes = t.nbytes / static_cast<std::size_t>(total_rows);
-                        const auto* base = static_cast<const uint8_t*>(t.data);
-                        auto make_gslice = [&](const std::string& out_name, uint64_t row_off, uint64_t nrows) {
-                            WeightTensor wt;
-                            wt.name = out_name;
-                            wt.dtype = t.dtype;
-                            wt.shape = t.shape;
-                            wt.shape[0] = static_cast<int64_t>(nrows);
-                            wt.data = base + row_off * row_bytes;
-                            wt.nbytes = static_cast<std::size_t>(nrows) * row_bytes;
-                            wt.tensor_scale = t.tensor_scale;
-                            archive.tensors[out_name] = std::move(wt);
-                        };
-                        make_gslice(g_pre + "attn_q" + sfx, 0, q_rows);
-                        make_gslice(g_pre + "attn_k" + sfx, q_rows, kv_rows);
-                        make_gslice(g_pre + "attn_v" + sfx, q_rows + kv_rows, kv_rows);
-                        archive.tensors.erase(name);
-                        ++n_qkv;
-                    }
-                }
-            } else if ((tail == "ffn_gate_up.weight" || tail == "ffn_gate_up.bias") &&
-                       !t.shape.empty() && (t.shape[0] % 2 == 0) && (t.nbytes % 2u == 0)) {
-                const bool is_bias = (tail == "ffn_gate_up.bias");
-                const std::string sfx = is_bias ? ".bias" : ".weight";
-                if (archive.find_tensor(g_pre + "ffn_gate" + sfx) == nullptr) {
-                    const int64_t half_rows = t.shape[0] / 2;
-                    const std::size_t half_bytes = t.nbytes / 2u;
-                    const auto* base = static_cast<const uint8_t*>(t.data);
-                    WeightTensor wg = t;
-                    wg.name = g_pre + "ffn_gate" + sfx;
-                    wg.shape[0] = half_rows;
-                    wg.data = base;
-                    wg.nbytes = half_bytes;
-                    WeightTensor wu = t;
-                    wu.name = g_pre + "ffn_up" + sfx;
-                    wu.shape[0] = half_rows;
-                    wu.data = base + half_bytes;
-                    wu.nbytes = half_bytes;
-                    archive.tensors[wg.name] = std::move(wg);
-                    archive.tensors[wu.name] = std::move(wu);
-                    archive.tensors.erase(name);
-                    ++n_gu;
-                }
-            }
-            continue;
-        }
-
-        // 2a. Fused QKV projection (Phi-3 / vLLM / InternLM2): self_attn.qkv_proj.{weight,bias}
-        if ((tail == "self_attn.qkv_proj.weight" || tail == "self_attn.qkv_proj.bias") &&
-            !t.shape.empty() && cfg.num_heads > 0 && cfg.head_dim > 0) {
-            const bool is_bias = (tail == "self_attn.qkv_proj.bias");
-            const std::string sfx = is_bias ? ".bias" : ".weight";
-            if (archive.find_tensor(h_pre + "self_attn.q_proj" + sfx) != nullptr) continue;
-
+        auto split_qkv_rows = [&](const std::string& q_name, const std::string& k_name, const std::string& v_name) {
+            if (t.shape.empty() || cfg.num_heads == 0 || cfg.head_dim == 0) return;
+            if (archive.find_tensor(q_name) != nullptr) return;
             const uint32_t lhd = (layer < cfg.layer_head_dim.size() && cfg.layer_head_dim[layer] > 0u) ? cfg.layer_head_dim[layer] : cfg.head_dim;
             const uint64_t q_rows = static_cast<uint64_t>(cfg.num_heads) * lhd;
             const uint32_t nkv = cfg.layer_num_kv_heads(layer);
             const uint64_t kv_rows = static_cast<uint64_t>(nkv > 0 ? nkv : cfg.num_heads) * lhd;
             const uint64_t total_rows = q_rows + 2u * kv_rows;
-            if (static_cast<uint64_t>(t.shape[0]) != total_rows || (t.nbytes % total_rows) != 0) continue;
-
+            if (static_cast<uint64_t>(t.shape[0]) != total_rows || (t.nbytes % total_rows) != 0) return;
             const std::size_t row_bytes = t.nbytes / static_cast<std::size_t>(total_rows);
             const auto* base = static_cast<const uint8_t*>(t.data);
-
-            auto make_slice = [&](const std::string& out_name, uint64_t row_off, uint64_t nrows) {
-                WeightTensor wt;
+            auto emit = [&](const std::string& out_name, uint64_t row_off, uint64_t nrows) {
+                WeightTensor wt = t;
                 wt.name = out_name;
-                wt.dtype = t.dtype;
-                wt.shape = t.shape;
                 wt.shape[0] = static_cast<int64_t>(nrows);
                 wt.data = base + row_off * row_bytes;
                 wt.nbytes = static_cast<std::size_t>(nrows) * row_bytes;
-                wt.tensor_scale = t.tensor_scale;
                 archive.tensors[out_name] = std::move(wt);
             };
-
-            make_slice(h_pre + "self_attn.q_proj" + sfx, 0, q_rows);
-            make_slice(h_pre + "self_attn.k_proj" + sfx, q_rows, kv_rows);
-            make_slice(h_pre + "self_attn.v_proj" + sfx, q_rows + kv_rows, kv_rows);
+            emit(q_name, 0, q_rows);
+            emit(k_name, q_rows, kv_rows);
+            emit(v_name, q_rows + kv_rows, kv_rows);
             archive.tensors.erase(name);
             ++n_qkv;
-            continue;
-        }
-
-        // 2b. Fused dense MLP gate_up_proj.{weight,bias}
-        if ((tail == "mlp.gate_up_proj.weight" || tail == "mlp.gate_up_proj.bias") &&
-            !t.shape.empty() && (t.shape[0] % 2 == 0) && (t.nbytes % 2u == 0)) {
-            const bool is_bias = (tail == "mlp.gate_up_proj.bias");
-            const std::string sfx = is_bias ? ".bias" : ".weight";
-            if (archive.find_tensor(h_pre + "mlp.gate_proj" + sfx) != nullptr) continue;
-
+        };
+        auto split_gate_up_rows = [&](const std::string& g_name, const std::string& u_name) {
+            if (t.shape.empty() || (t.shape[0] % 2 != 0) || (t.nbytes % 2u != 0)) return;
+            if (archive.find_tensor(g_name) != nullptr) return;
             const int64_t half_rows = t.shape[0] / 2;
             const std::size_t half_bytes = t.nbytes / 2u;
             const auto* base = static_cast<const uint8_t*>(t.data);
-
-            WeightTensor wg = t;
-            wg.name = h_pre + "mlp.gate_proj" + sfx;
-            wg.shape[0] = half_rows;
-            wg.data = base;
-            wg.nbytes = half_bytes;
-
-            WeightTensor wu = t;
-            wu.name = h_pre + "mlp.up_proj" + sfx;
-            wu.shape[0] = half_rows;
-            wu.data = base + half_bytes;
-            wu.nbytes = half_bytes;
-
+            WeightTensor wg = t; wg.name = g_name; wg.shape[0] = half_rows; wg.data = base; wg.nbytes = half_bytes;
+            WeightTensor wu = t; wu.name = u_name; wu.shape[0] = half_rows; wu.data = base + half_bytes; wu.nbytes = half_bytes;
             archive.tensors[wg.name] = std::move(wg);
             archive.tensors[wu.name] = std::move(wu);
             archive.tensors.erase(name);
             ++n_gu;
+        };
+
+        // 2a-gguf. Fused GGUF/Basalt QKV (non-GDN layers only) & fused ffn_gate_up
+        if (is_gguf_name) {
+            if ((tail == "attn_qkv.weight" || tail == "attn_qkv.bias") && !cfg.is_gdn_layer(layer)) {
+                const std::string sfx = (tail == "attn_qkv.bias") ? ".bias" : ".weight";
+                split_qkv_rows(g_pre + "attn_q" + sfx, g_pre + "attn_k" + sfx, g_pre + "attn_v" + sfx);
+            } else if (tail == "ffn_gate_up.weight" || tail == "ffn_gate_up.bias") {
+                const std::string sfx = (tail == "ffn_gate_up.bias") ? ".bias" : ".weight";
+                split_gate_up_rows(g_pre + "ffn_gate" + sfx, g_pre + "ffn_up" + sfx);
+            }
+            continue;
+        }
+
+        // 2a. Fused QKV projection (Phi-3 / vLLM / InternLM2): self_attn.qkv_proj.{weight,bias}
+        if (tail == "self_attn.qkv_proj.weight" || tail == "self_attn.qkv_proj.bias") {
+            const std::string sfx = (tail == "self_attn.qkv_proj.bias") ? ".bias" : ".weight";
+            split_qkv_rows(h_pre + "self_attn.q_proj" + sfx, h_pre + "self_attn.k_proj" + sfx, h_pre + "self_attn.v_proj" + sfx);
+            continue;
+        }
+
+        // 2b. Fused dense MLP gate_up_proj.{weight,bias}
+        if (tail == "mlp.gate_up_proj.weight" || tail == "mlp.gate_up_proj.bias") {
+            const std::string sfx = (tail == "mlp.gate_up_proj.bias") ? ".bias" : ".weight";
+            split_gate_up_rows(h_pre + "mlp.gate_proj" + sfx, h_pre + "mlp.up_proj" + sfx);
             continue;
         }
 
         // 2c. Fused 3D MoE experts: mlp.experts.gate_up_proj[.weight] -> blk.L.ffn_{gate,up}_exps.weight
+        //     Supports both standard [E, 2*FF, H] and Llama 4 transposed [E, H, 2*FF] layouts.
         if ((tail == "mlp.experts.gate_up_proj" || tail == "mlp.experts.gate_up_proj.weight" ||
              tail == "experts.gate_up_proj" || tail == "experts.gate_up_proj.weight") &&
-            t.shape.size() == 3 && t.shape[0] > 0 && t.shape[1] > 0 && (t.shape[1] % 2 == 0) && t.shape[2] > 0) {
+            t.shape.size() == 3 && t.shape[0] > 0 && t.shape[1] > 0 && t.shape[2] > 0) {
             if (archive.find_tensor(g_pre + "ffn_gate_exps.weight") != nullptr) continue;
             const std::size_t E = static_cast<std::size_t>(t.shape[0]);
+            const bool is_transposed_gu =
+                (cfg.arch == "llama4" && (t.shape[2] % 2 == 0) &&
+                 (cfg.hidden_size == 0u || static_cast<uint64_t>(t.shape[1]) == cfg.hidden_size));
+
+            auto add_buf = [&](const std::string& out_name, std::vector<uint8_t>&& buf, const std::vector<int64_t>& shape) {
+                archive.owned_buffers.push_back(std::make_shared<std::vector<uint8_t>>(std::move(buf)));
+                WeightTensor wt;
+                wt.name = out_name;
+                wt.dtype = t.dtype;
+                wt.shape = shape;
+                wt.data = archive.owned_buffers.back()->data();
+                wt.nbytes = archive.owned_buffers.back()->size();
+                wt.tensor_scale = t.tensor_scale;
+                archive.tensors[out_name] = std::move(wt);
+            };
+
+            if (is_transposed_gu) {
+                const std::size_t H_dim = static_cast<std::size_t>(t.shape[1]);
+                const std::size_t M = static_cast<std::size_t>(t.shape[2] / 2);
+                const std::size_t total_elems = E * H_dim * (2u * M);
+                if (total_elems == 0 || (t.nbytes % total_elems) != 0) continue;
+                const std::size_t esz = t.nbytes / total_elems;
+                const auto* src = static_cast<const uint8_t*>(t.data);
+                std::vector<uint8_t> gate_buf(E * M * H_dim * esz);
+                std::vector<uint8_t> up_buf(E * M * H_dim * esz);
+                for (std::size_t e = 0; e < E; ++e) {
+                    const uint8_t* esrc = src + e * H_dim * (2u * M) * esz;
+                    uint8_t* gdst = gate_buf.data() + e * M * H_dim * esz;
+                    uint8_t* udst = up_buf.data() + e * M * H_dim * esz;
+                    for (std::size_t k = 0; k < H_dim; ++k) {
+                        const uint8_t* srow = esrc + k * (2u * M) * esz;
+                        for (std::size_t r = 0; r < M; ++r) {
+                            std::memcpy(gdst + (r * H_dim + k) * esz, srow + r * esz, esz);
+                            std::memcpy(udst + (r * H_dim + k) * esz, srow + (M + r) * esz, esz);
+                        }
+                    }
+                }
+                const std::vector<int64_t> exp_shape = {t.shape[0], static_cast<int64_t>(M), t.shape[1]};
+                add_buf(g_pre + "ffn_gate_exps.weight", std::move(gate_buf), exp_shape);
+                add_buf(g_pre + "ffn_up_exps.weight", std::move(up_buf), exp_shape);
+                archive.tensors.erase(name);
+                ++n_moe_fused;
+                continue;
+            }
+            if (t.shape[1] % 2 != 0) continue;
             const std::size_t M = static_cast<std::size_t>(t.shape[1] / 2);
             const std::size_t total_rows = E * 2u * M;
             if (total_rows == 0 || (t.nbytes % total_rows) != 0) continue;
@@ -412,19 +401,8 @@ void normalize_archive_tensors(ModelArchive& archive) {
             }
 
             const std::vector<int64_t> exp_shape = {t.shape[0], static_cast<int64_t>(M), t.shape[2]};
-            auto add_buf = [&](const std::string& out_name, std::vector<uint8_t>&& buf) {
-                archive.owned_buffers.push_back(std::make_shared<std::vector<uint8_t>>(std::move(buf)));
-                WeightTensor wt;
-                wt.name = out_name;
-                wt.dtype = t.dtype;
-                wt.shape = exp_shape;
-                wt.data = archive.owned_buffers.back()->data();
-                wt.nbytes = archive.owned_buffers.back()->size();
-                wt.tensor_scale = t.tensor_scale;
-                archive.tensors[out_name] = std::move(wt);
-            };
-            add_buf(g_pre + "ffn_gate_exps.weight", std::move(gate_buf));
-            add_buf(g_pre + "ffn_up_exps.weight", std::move(up_buf));
+            add_buf(g_pre + "ffn_gate_exps.weight", std::move(gate_buf), exp_shape);
+            add_buf(g_pre + "ffn_up_exps.weight", std::move(up_buf), exp_shape);
             archive.tensors.erase(name);
             ++n_moe_fused;
             continue;
@@ -496,6 +474,40 @@ void normalize_archive_tensors(ModelArchive& archive) {
                 target = g_pre + "ffn_up_exps.weight";
             }
             if (!target.empty() && archive.find_tensor(target) == nullptr) {
+                const bool is_transposed_down =
+                    (target == g_pre + "ffn_down_exps.weight") &&
+                    (cfg.arch == "llama4") && t.shape[0] > 0 && t.shape[1] > 0 && t.shape[2] > 0 &&
+                    (cfg.hidden_size == 0u || static_cast<uint64_t>(t.shape[2]) == cfg.hidden_size);
+                if (is_transposed_down) {
+                    const std::size_t E = static_cast<std::size_t>(t.shape[0]);
+                    const std::size_t FF_d = static_cast<std::size_t>(t.shape[1]);
+                    const std::size_t H_d = static_cast<std::size_t>(t.shape[2]);
+                    const std::size_t total_elems = E * FF_d * H_d;
+                    if (total_elems > 0 && (t.nbytes % total_elems) == 0) {
+                        const std::size_t esz = t.nbytes / total_elems;
+                        const auto* src = static_cast<const uint8_t*>(t.data);
+                        std::vector<uint8_t> d_buf(t.nbytes);
+                        for (std::size_t e = 0; e < E; ++e) {
+                            const uint8_t* esrc = src + e * FF_d * H_d * esz;
+                            uint8_t* edst = d_buf.data() + e * H_d * FF_d * esz;
+                            for (std::size_t f = 0; f < FF_d; ++f) {
+                                for (std::size_t h = 0; h < H_d; ++h) {
+                                    std::memcpy(edst + (h * FF_d + f) * esz, esrc + (f * H_d + h) * esz, esz);
+                                }
+                            }
+                        }
+                        archive.owned_buffers.push_back(std::make_shared<std::vector<uint8_t>>(std::move(d_buf)));
+                        WeightTensor wt = t;
+                        wt.name = target;
+                        wt.shape = {t.shape[0], t.shape[2], t.shape[1]};
+                        wt.data = archive.owned_buffers.back()->data();
+                        wt.nbytes = archive.owned_buffers.back()->size();
+                        archive.tensors[target] = std::move(wt);
+                        archive.tensors.erase(name);
+                        ++n_moe_fused;
+                        continue;
+                    }
+                }
                 WeightTensor wt = t;
                 wt.name = target;
                 archive.tensors[target] = std::move(wt);

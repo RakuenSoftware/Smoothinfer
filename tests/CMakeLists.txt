@@ -47,6 +47,7 @@ si_add_test(test_aimee_native           test_aimee_native.cpp)
 si_add_test(test_nvfp4_gemma4_moe       test_nvfp4_gemma4_moe.cpp)
 si_add_test(test_inkling2               test_inkling2.cpp)
 si_add_test(test_hy4_flash              test_hy4_flash.cpp)
+si_add_test(test_major_models           test_major_models.cpp)
 
 add_test(NAME test_cli_devices
   COMMAND $<TARGET_FILE:smoothinfer> --devices --no-probe

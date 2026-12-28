@@ -1226,87 +1226,80 @@ Status materialize_hf_raw_tensors(const std::unordered_map<std::string, RawHfTen
         auto* dst16 = reinterpret_cast<uint16_t*>(f16_buf.data());
         const auto* src = static_cast<const uint8_t*>(wt.data);
 
-        auto decode_fp8 = [&](uint8_t q) noexcept -> float {
-            if (is_e4m3) return fp8_e4m3_to_f32(q);
-            if (is_e5m2) return fp8_e5m2_to_f32(q);
-            if (is_e4m3_fnuz) return fp8_e4m3fnuz_to_f32(q);
-            return fp8_e5m2fnuz_to_f32(q);
-        };
-        if (!s_t) {
-            for (std::size_t i = 0; i < numel; ++i) {
-                dst16[i] = f32_to_f16(decode_fp8(src[i]));
-            }
-        } else if (wt.shape.size() == 2) {
-            const uint32_t N = static_cast<uint32_t>(wt.shape[0]);
-            const uint32_t K = static_cast<uint32_t>(wt.shape[1]);
-            const bool is_scalar = (s_t->numel() == 1u);
-            const bool is_per_row = (!is_scalar && (s_t->shape.size() == 1u ||
-                                     (s_t->shape.size() == 2u && s_t->shape[0] == N && s_t->shape[1] == 1)));
-            const uint32_t sb_r = (s_t->shape.size() >= 2) ? static_cast<uint32_t>(s_t->shape[0]) : 1u;
-            const uint32_t sb_c = (s_t->shape.size() >= 2) ? static_cast<uint32_t>(s_t->shape[1]) : 1u;
-            const uint32_t br = (!is_scalar && !is_per_row && sb_r > 0)
-                ? ((cfg.fp8_block_r > 0 && (N + cfg.fp8_block_r - 1u) / cfg.fp8_block_r == sb_r)
-                       ? cfg.fp8_block_r
-                       : std::max<uint32_t>(1u, (N + sb_r - 1u) / sb_r))
-                : std::max<uint32_t>(1u, cfg.fp8_block_r);
-            const uint32_t bc = (!is_scalar && !is_per_row && sb_c > 0)
-                ? ((cfg.fp8_block_c > 0 && (K + cfg.fp8_block_c - 1u) / cfg.fp8_block_c == sb_c)
-                       ? cfg.fp8_block_c
-                       : std::max<uint32_t>(1u, (K + sb_c - 1u) / sb_c))
-                : std::max<uint32_t>(1u, cfg.fp8_block_c);
-            const float scalar_scale = is_scalar ? read_raw_scalar_f32(*s_t, 0) : 1.0f;
+        std::array<float, 256> fp8_lut{};
+        for (uint32_t q = 0; q < 256u; ++q) {
+            if (is_e4m3) fp8_lut[q] = fp8_e4m3_to_f32(static_cast<uint8_t>(q));
+            else if (is_e5m2) fp8_lut[q] = fp8_e5m2_to_f32(static_cast<uint8_t>(q));
+            else if (is_e4m3_fnuz) fp8_lut[q] = fp8_e4m3fnuz_to_f32(static_cast<uint8_t>(q));
+            else fp8_lut[q] = fp8_e5m2fnuz_to_f32(static_cast<uint8_t>(q));
+        }
 
-            for (uint32_t r = 0; r < N; ++r) {
-                const uint32_t sr = std::min(r / br, sb_r - 1u);
-                const float row_scale = is_per_row ? read_raw_scalar_f32(*s_t, r) : scalar_scale;
-                for (uint32_t c = 0; c < K; ++c) {
-                    const float sc = (is_scalar || is_per_row)
-                        ? row_scale
-                        : read_raw_scalar_f32(*s_t, static_cast<std::size_t>(sr) * sb_c +
-                                                    std::min(c / bc, sb_c - 1u));
-                    const uint8_t q = src[static_cast<std::size_t>(r) * K + c];
-                    const float fv = decode_fp8(q);
-                    dst16[static_cast<std::size_t>(r) * K + c] = f32_to_f16(fv * sc);
-                }
-            }
-        } else if (wt.shape.size() == 3) {
-            const uint32_t E = static_cast<uint32_t>(wt.shape[0]);
-            const uint32_t N = static_cast<uint32_t>(wt.shape[1]);
-            const uint32_t K = static_cast<uint32_t>(wt.shape[2]);
-            const bool is_scalar = (s_t->numel() == 1u);
-            const bool is_per_exp = (!is_scalar && s_t->numel() == E);
-            const uint32_t sb_r = (s_t->shape.size() >= 2) ? static_cast<uint32_t>(s_t->shape[1]) : 1u;
-            const uint32_t sb_c = (s_t->shape.size() >= 3) ? static_cast<uint32_t>(s_t->shape[2]) : 1u;
-            const uint32_t br = (sb_r > 0)
-                ? ((cfg.fp8_block_r > 0 && (N + cfg.fp8_block_r - 1u) / cfg.fp8_block_r == sb_r)
-                       ? cfg.fp8_block_r : std::max<uint32_t>(1u, (N + sb_r - 1u) / sb_r))
-                : std::max<uint32_t>(1u, cfg.fp8_block_r);
-            const uint32_t bc = (sb_c > 0)
-                ? ((cfg.fp8_block_c > 0 && (K + cfg.fp8_block_c - 1u) / cfg.fp8_block_c == sb_c)
-                       ? cfg.fp8_block_c : std::max<uint32_t>(1u, (K + sb_c - 1u) / sb_c))
-                : std::max<uint32_t>(1u, cfg.fp8_block_c);
-            const float scalar_sc = is_scalar ? read_raw_scalar_f32(*s_t, 0) : 1.0f;
-            for (uint32_t e = 0; e < E; ++e) {
-                const float exp_sc = is_per_exp ? read_raw_scalar_f32(*s_t, e) : scalar_sc;
-                for (uint32_t r = 0; r < N; ++r) {
-                    const uint32_t sr = std::min(r / br, sb_r - 1u);
-                    for (uint32_t c = 0; c < K; ++c) {
-                        const float sc = (is_scalar || is_per_exp)
-                            ? exp_sc
-                            : read_raw_scalar_f32(*s_t, (static_cast<std::size_t>(e) * sb_r + sr) * sb_c +
-                                                        std::min(c / bc, sb_c - 1u));
-                        const std::size_t idx = (static_cast<std::size_t>(e) * N + r) * K + c;
-                        const float fv = decode_fp8(src[idx]);
-                        dst16[idx] = f32_to_f16(fv * sc);
+        auto infer_block = [](uint32_t dim, uint32_t sdim, uint32_t cfg_b) noexcept -> uint32_t {
+            if (sdim == 0u) return std::max<uint32_t>(1u, cfg_b);
+            if (cfg_b > 0u && (dim + cfg_b - 1u) / cfg_b == sdim) return cfg_b;
+            return std::max<uint32_t>(1u, (dim + sdim - 1u) / sdim);
+        };
+        auto decode_scales = [&](const RawStTensor& st) {
+            const std::size_t sn = st.numel();
+            std::vector<float> v(sn);
+            for (std::size_t i = 0; i < sn; ++i) v[i] = read_raw_scalar_f32(st, i);
+            return v;
+        };
+        static ThreadPool fp8_pool;
+
+        if (!s_t) {
+            for (std::size_t i = 0; i < numel; ++i) dst16[i] = f32_to_f16(fp8_lut[src[i]]);
+        } else if (wt.shape.size() == 2 || wt.shape.size() == 3) {
+            const bool is_3d = (wt.shape.size() == 3);
+            const uint32_t E = is_3d ? static_cast<uint32_t>(wt.shape[0]) : 1u;
+            const uint32_t N = static_cast<uint32_t>(wt.shape[is_3d ? 1 : 0]);
+            const uint32_t K = static_cast<uint32_t>(wt.shape[is_3d ? 2 : 1]);
+            const std::vector<float> scales = decode_scales(*s_t);
+            const bool is_scalar = (scales.size() == 1u);
+            const bool is_per_row = (!is_3d && !is_scalar && (s_t->shape.size() == 1u ||
+                                     (s_t->shape.size() == 2u && s_t->shape[0] == N && s_t->shape[1] == 1)));
+            const bool is_per_exp = (is_3d && !is_scalar && scales.size() == E);
+            const uint32_t sb_r = (!is_3d ? ((s_t->shape.size() >= 2) ? static_cast<uint32_t>(s_t->shape[0]) : 1u)
+                                          : ((s_t->shape.size() >= 2) ? static_cast<uint32_t>(s_t->shape[1]) : 1u));
+            const uint32_t sb_c = (!is_3d ? ((s_t->shape.size() >= 2) ? static_cast<uint32_t>(s_t->shape[1]) : 1u)
+                                          : ((s_t->shape.size() >= 3) ? static_cast<uint32_t>(s_t->shape[2]) : 1u));
+            const uint32_t br = (!is_scalar && !is_per_row && !is_per_exp) ? infer_block(N, sb_r, cfg.fp8_block_r) : std::max<uint32_t>(1u, cfg.fp8_block_r);
+            const uint32_t bc = (!is_scalar && !is_per_row && !is_per_exp) ? infer_block(K, sb_c, cfg.fp8_block_c) : std::max<uint32_t>(1u, cfg.fp8_block_c);
+            const float scalar_sc = scales.empty() ? 1.0f : scales[0];
+            const std::size_t total_rows = static_cast<std::size_t>(E) * N;
+
+            auto run_rows = [&](std::size_t rb, std::size_t re) {
+                for (std::size_t gr = rb; gr < re; ++gr) {
+                    const uint32_t e = is_3d ? static_cast<uint32_t>(gr / N) : 0u;
+                    const uint32_t r = is_3d ? static_cast<uint32_t>(gr - static_cast<std::size_t>(e) * N)
+                                             : static_cast<uint32_t>(gr);
+                    const uint8_t* srow = src + gr * K;
+                    uint16_t* drow = dst16 + gr * K;
+                    if (is_scalar || is_per_row || is_per_exp) {
+                        const float sc = is_per_row ? scales[r] : (is_per_exp ? scales[e] : scalar_sc);
+                        for (uint32_t c = 0; c < K; ++c) drow[c] = f32_to_f16(fp8_lut[srow[c]] * sc);
+                    } else {
+                        const uint32_t sr = std::min(r / br, sb_r - 1u);
+                        const std::size_t sbase = (static_cast<std::size_t>(e) * sb_r + sr) * sb_c;
+                        for (uint32_t cb = 0; cb < K; cb += bc) {
+                            const uint32_t sc_idx = std::min(cb / bc, sb_c - 1u);
+                            const float sc = scales[sbase + sc_idx];
+                            const uint32_t c_end = std::min(K, cb + bc);
+                            for (uint32_t c = cb; c < c_end; ++c) {
+                                drow[c] = f32_to_f16(fp8_lut[srow[c]] * sc);
+                            }
+                        }
                     }
                 }
+            };
+            if (numel >= 262144u && total_rows >= 16u) {
+                fp8_pool.parallel_for(total_rows, run_rows);
+            } else {
+                run_rows(0u, total_rows);
             }
         } else {
             const float sc = read_raw_scalar_f32(*s_t, 0);
-            for (std::size_t i = 0; i < numel; ++i) {
-                const float fv = decode_fp8(src[i]);
-                dst16[i] = f32_to_f16(fv * sc);
-            }
+            for (std::size_t i = 0; i < numel; ++i) dst16[i] = f32_to_f16(fp8_lut[src[i]] * sc);
         }
 
         push_owned(name, DType::F16, wt.shape, std::move(f16_buf));
@@ -2075,8 +2068,14 @@ void parse_hf_config_json(const JsonValue& root, ModelConfig& cfg) {
         else if (m == "gemma") cfg.arch = "gemma";
         else if (m == "mistral" || m == "mixtral" || m == "mistral3" || m == "ministral" || m == "ministral3") cfg.arch = "mistral";
         else if (m == "llama4" || m == "llama4_text") cfg.arch = "llama4";
-        else if (m == "glm4_moe" || m == "glm4_moe_lite") cfg.arch = "glm4moe";
-        else if (m == "deepseek_v2" || m == "deepseek_v3" || m == "kimi_k2") cfg.arch = "deepseek2";
+        else if (m == "glm4_moe" || m == "glm4_moe_lite" || m == "glm_moe_dsa") cfg.arch = "glm4moe";
+        else if (m == "deepseek_v2" || m == "deepseek_v3" || m == "deepseek_v32" || m == "deepseek_r1" || m == "kimi_k2") cfg.arch = "deepseek2";
+        else if (m == "minimax_m2" || m == "minimax_text_01" || m == "minimax") cfg.arch = "minimax_m2";
+        else if (m == "olmo2") cfg.arch = "olmo2";
+        else if (m == "olmo3") cfg.arch = "olmo3";
+        else if (m == "ernie4_5" || m == "ernie4_5_moe") cfg.arch = "ernie4_5";
+        else if (m == "exaone4") cfg.arch = "exaone4";
+        else if (m == "seed_oss") cfg.arch = "llama";
         else if (m == "muse_glimmer" || m == "muse_glimmer_text" || m == "museglimmer") cfg.arch = "museglimmer";
         else if (m == "inkling2" || m == "inkling2_loop" || m == "inkling2_text") cfg.arch = "inkling2";
         else if (m == "hy_v4_flash" || m == "hy_v4_flash_text") cfg.arch = "hy_v4_flash";
@@ -2161,12 +2160,32 @@ void parse_hf_config_json(const JsonValue& root, ModelConfig& cfg) {
         const float f = static_cast<float>(prf->as_double());
         if (f > 0.0f && f < 1.0f) cfg.rope_dim = static_cast<uint32_t>(std::lround(cfg.head_dim * f));
     }
+    if (cfg.rope_dim == 0) {
+        read_u32("rotary_dim", cfg.rope_dim);
+    }
+
+    // YaRN RoPE scaling (DeepSeek-V2/V3/R1/V3.1/V3.2, Kimi-K2, GLM-5, Qwen)
+    if (const auto* rs = find_cfg("rope_scaling"); rs && rs->is_object()) {
+        std::string rtype;
+        if (const auto* rt = rs->find("type"); rt && rt->is_string()) rtype = rt->as_string();
+        else if (const auto* rt2 = rs->find("rope_type"); rt2 && rt2->is_string()) rtype = rt2->as_string();
+        if (rtype == "yarn") {
+            if (const auto* f = rs->find("factor"); f && f->is_number()) cfg.rope_yarn_factor = static_cast<float>(f->as_double());
+            if (const auto* bf = rs->find("beta_fast"); bf && bf->is_number()) cfg.rope_yarn_beta_fast = static_cast<float>(bf->as_double());
+            if (const auto* bs = rs->find("beta_slow"); bs && bs->is_number()) cfg.rope_yarn_beta_slow = static_cast<float>(bs->as_double());
+            if (const auto* ms = rs->find("mscale"); ms && ms->is_number()) cfg.rope_yarn_mscale = static_cast<float>(ms->as_double());
+            if (const auto* msa = rs->find("mscale_all_dim"); msa && msa->is_number()) cfg.rope_yarn_mscale_all_dim = static_cast<float>(msa->as_double());
+            if (const auto* om = rs->find("original_max_position_embeddings"); om && om->is_number()) cfg.rope_orig_max_seq_len = static_cast<uint32_t>(om->as_int());
+        }
+    }
 
     read_u32("num_experts", cfg.num_experts);
     read_u32("num_local_experts", cfg.num_experts);
     read_u32("n_routed_experts", cfg.num_experts);
     read_u32("num_experts_per_tok", cfg.num_experts_per_tok);
     read_u32("top_k_experts", cfg.num_experts_per_tok);
+    read_u32("n_group", cfg.moe_n_group);
+    read_u32("topk_group", cfg.moe_topk_group);
     read_u32("moe_intermediate_size", cfg.moe_intermediate_size);
     read_u32("shared_expert_intermediate_size", cfg.shared_expert_intermediate_size);
     read_u32("moe_shared_expert_intermediate_size", cfg.shared_expert_intermediate_size);
@@ -2693,6 +2712,114 @@ void parse_hf_config_json(const JsonValue& root, ModelConfig& cfg) {
                         }
                     }
                 }
+            }
+        }
+    } else if (cfg.arch == "deepseek2" || cfg.arch == "glm4moe") {
+        // DeepSeek-V2/V3/R1/V3.1/V3.2, Kimi-K2, GLM-4.5-Lite & GLM-5 MLA use interleaved (non-NeoX) RoPE;
+        // GLM-4.5/4.7 GQA uses NeoX partial RoPE.
+        if (cfg.arch == "deepseek2" || cfg.is_mla()) {
+            cfg.rope_neox = false;
+        }
+        if (cfg.arch == "glm4moe" && find_cfg("scoring_func") == nullptr) {
+            cfg.expert_gating_sigmoid = true;
+        }
+        // DeepSeek-V3.2 / GLM-5 Lightning Indexer (DSA) metadata
+        read_u32("index_n_heads", cfg.indexer_head_count);
+        read_u32("index_head_dim", cfg.indexer_head_dim);
+        read_u32("index_topk", cfg.indexer_top_k);
+    } else if (cfg.arch == "llama4") {
+        // Llama 4 (Scout 17B-16E, Maverick 17B-128E): iRoPE (every Nth layer NoPE), chunked local attention on RoPE layers,
+        // weightless L2/RMS QK-norm on RoPE layers only, position-dependent temperature tuning on NoPE layers,
+        // and interleaved sigmoid top-1 MoE (norm_topk_prob=false) + shared expert.
+        cfg.rope_neox = false;
+        cfg.expert_gating_sigmoid = true;
+        cfg.norm_topk_prob = false;
+        // HF Llama4TextConfig: intermediate_size = MoE & shared_expert width; intermediate_size_mlp = dense FFN width.
+        if (cfg.moe_intermediate_size == 0u && cfg.intermediate_size > 0u) {
+            cfg.moe_intermediate_size = cfg.intermediate_size;
+        }
+        if (cfg.shared_expert_intermediate_size == 0u && cfg.moe_intermediate_size > 0u) {
+            cfg.shared_expert_intermediate_size = cfg.moe_intermediate_size;
+        }
+        uint32_t dense_mlp_ff = 0u;
+        read_u32("intermediate_size_mlp", dense_mlp_ff);
+        if (dense_mlp_ff > 0u) {
+            cfg.intermediate_size = dense_mlp_ff;
+        }
+        if (const auto* uq = find_cfg("use_qk_norm"); uq && uq->is_bool()) {
+            cfg.use_qk_norm_rope_only = uq->as_bool();
+        } else {
+            cfg.use_qk_norm_rope_only = true;
+        }
+        read_u32("attention_chunk_size", cfg.attention_chunk_size);
+        if (const auto* tt = find_cfg("attn_temperature_tuning"); tt) {
+            if (tt->is_bool()) cfg.attn_temperature_tuning = tt->as_bool();
+            else if (tt->is_number()) cfg.attn_temperature_tuning = (tt->as_int() != 0);
+        } else {
+            cfg.attn_temperature_tuning = true;
+        }
+        read_f32("floor_scale", cfg.attn_temp_floor_scale);
+        read_f32("attn_scale", cfg.attn_temp_scale);
+        if (cfg.num_layers > 0u) {
+            uint32_t nope_int = 4u;
+            read_u32("no_rope_layer_interval", nope_int);
+            cfg.layer_rope_theta.assign(cfg.num_layers, cfg.rope_theta);
+            cfg.layer_is_full_attn.assign(cfg.num_layers, 0u);
+            if (const auto* nrl = find_cfg("no_rope_layers"); nrl && nrl->is_array() && !nrl->as_array().empty()) {
+                for (uint32_t l = 0u; l < cfg.num_layers && l < nrl->as_array().size(); ++l) {
+                    const bool has_rope = (nrl->as_array()[l].is_number() && nrl->as_array()[l].as_int() != 0);
+                    cfg.layer_rope_theta[l] = has_rope ? cfg.rope_theta : 0.0f;
+                    cfg.layer_is_full_attn[l] = has_rope ? 0u : 1u;
+                }
+            } else if (nope_int > 0u) {
+                for (uint32_t l = 0u; l < cfg.num_layers; ++l) {
+                    const bool is_nope = (((l + 1u) % nope_int) == 0u);
+                    cfg.layer_rope_theta[l] = is_nope ? 0.0f : cfg.rope_theta;
+                    cfg.layer_is_full_attn[l] = is_nope ? 1u : 0u;
+                }
+            }
+            if (cfg.is_moe()) {
+                const uint32_t eff_moe_ff = (cfg.moe_intermediate_size > 0u) ? cfg.moe_intermediate_size : cfg.intermediate_size;
+                uint32_t moe_step = 1u;
+                read_u32("interleave_moe_layer_step", moe_step);
+                if (const auto* ml = find_cfg("moe_layers"); ml && ml->is_array() && !ml->as_array().empty()) {
+                    cfg.layer_moe_ffn_len.assign(cfg.num_layers, 0u);
+                    for (const auto& iv : ml->as_array()) {
+                        if (iv.is_number()) {
+                            const int64_t idx = iv.as_int();
+                            if (idx >= 0 && static_cast<uint32_t>(idx) < cfg.num_layers) {
+                                cfg.layer_moe_ffn_len[static_cast<uint32_t>(idx)] = eff_moe_ff;
+                            }
+                        }
+                    }
+                } else if (moe_step > 1u) {
+                    cfg.layer_moe_ffn_len.assign(cfg.num_layers, 0u);
+                    for (uint32_t l = 0u; l < cfg.num_layers; ++l) {
+                        if (((l + 1u) % moe_step) == 0u) cfg.layer_moe_ffn_len[l] = eff_moe_ff;
+                    }
+                }
+            }
+        }
+    } else if (cfg.arch == "olmo2" || cfg.arch == "olmo3") {
+        // OLMo 2 / OLMo 3: post-norm-only residual topology (no pre-attn / pre-FFN norms) + full-vector QK RMSNorm.
+        cfg.post_norm_only = true;
+        cfg.has_qk_norm = true;
+    } else if (cfg.arch == "minimax_m2") {
+        // MiniMax-M2 / M2.5: sigmoid MoE + e_score_correction_bias + full-vector QK RMSNorm + partial RoPE.
+        cfg.expert_gating_sigmoid = true;
+        cfg.norm_topk_prob = true;
+        cfg.has_qk_norm = true;
+    }
+
+    // Global leading dense layers before MoE (DeepSeek-V2/V3/R1/V3.2, Kimi-K2, GLM-4.5/4.7/5, etc.)
+    if (cfg.is_moe() && cfg.num_layers > 0u && cfg.layer_moe_ffn_len.empty()) {
+        uint32_t first_k_dense = 0u;
+        read_u32("first_k_dense_replace", first_k_dense);
+        if (first_k_dense > 0u) {
+            const uint32_t eff_moe_ff = (cfg.moe_intermediate_size > 0u) ? cfg.moe_intermediate_size : cfg.intermediate_size;
+            cfg.layer_moe_ffn_len.assign(cfg.num_layers, eff_moe_ff);
+            for (uint32_t l = 0u; l < std::min(first_k_dense, cfg.num_layers); ++l) {
+                cfg.layer_moe_ffn_len[l] = 0u;
             }
         }
     }

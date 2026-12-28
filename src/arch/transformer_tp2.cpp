@@ -1,4 +1,5 @@
 #include "arch/transformer.h"
+#include "arch/arch_utils.h"
 
 #include <algorithm>
 #include <cmath>
@@ -40,10 +41,7 @@ uint64_t tp2_query_host_avail_bytes() noexcept {
 }
 
 const WeightTensor* tp2_find_any(const ModelArchive& archive, std::initializer_list<std::string> names) {
-    for (const auto& name : names) {
-        if (const auto* t = archive.find_tensor(name)) return t;
-    }
-    return nullptr;
+    return arch_find_tensor(archive, names);
 }
 
 enum class Tp2UploadMode : uint8_t {
@@ -591,28 +589,7 @@ Status TransformerModel::load_tp2_model(const ModelArchive& archive) {
 
     // Helper: load host F32 vector from archive tensor
     auto load_host_f32 = [&](std::initializer_list<std::string> names, std::vector<float>& dst) -> bool {
-        const WeightTensor* wt = tp2_find_any(archive, names);
-        if (!wt) return false;
-        std::size_t n = 1;
-        for (int64_t d : wt->shape) n *= static_cast<std::size_t>(d);
-        dst.resize(n);
-        if (wt->dtype == DType::F32) {
-            std::memcpy(dst.data(), wt->data, n * sizeof(float));
-        } else if (wt->shape.size() >= 2) {
-            const uint64_t cols = static_cast<uint64_t>(wt->shape.back());
-            const uint64_t rows = n / cols;
-            const std::size_t rb = dtype_nbytes(wt->dtype, static_cast<std::size_t>(cols));
-            const auto* sb = static_cast<const uint8_t*>(wt->data);
-            for (uint64_t r = 0; r < rows; ++r) {
-                dequantize_row(wt->dtype, sb + r * rb, dst.data() + r * cols, static_cast<uint32_t>(cols));
-            }
-        } else {
-            dequantize_row(wt->dtype, wt->data, dst.data(), static_cast<uint32_t>(n));
-        }
-        if (wt->tensor_scale != 1.0f) {
-            for (float& v : dst) v *= wt->tensor_scale;
-        }
-        return true;
+        return arch_load_host_f32(archive, names, dst);
     };
 
     layers_.resize(cfg_.num_layers);
@@ -2510,7 +2487,6 @@ Status TransformerModel::run_hybrid_moe_tp2(
 
     static thread_local std::vector<uint32_t> top_ids;
     static thread_local std::vector<float> top_w;
-    static thread_local std::vector<std::pair<float, uint32_t>> scored;
     static thread_local std::vector<BlockQ8_1> lat_q8, act_q8;
 
     auto quantize_32_to_q8_1 = [](const float* src, BlockQ8_1& dst) noexcept {
@@ -2523,51 +2499,14 @@ Status TransformerModel::run_hybrid_moe_tp2(
         return a * a;
     };
 
-    // 1. Exact Top-K routing on CPU
+    // 1. Exact Top-K routing on CPU (supports softmax, sigmoid, bias & DeepSeek Noaux-TC groups)
     top_ids.resize(static_cast<std::size_t>(seq_q) * K_top);
     top_w.resize(static_cast<std::size_t>(seq_q) * K_top);
-    scored.reserve(E);
-    for (uint32_t t = 0; t < seq_q; ++t) {
-        const float* rl = router_logits_host + static_cast<std::size_t>(t) * E;
-        scored.clear();
-        if (cfg_.expert_gating_sigmoid) {
-            for (uint32_t e = 0; e < E; ++e) {
-                const float prob = 1.0f / (1.0f + std::exp(-rl[e]));
-                const float sel = (cfg_.router_bias_on_logits ? rl[e] : prob) + (bias_p ? bias_p[e] : 0.0f);
-                scored.emplace_back(sel, e);
-            }
-            std::partial_sort(scored.begin(), scored.begin() + K_top, scored.end(),
-                              [](const auto& a, const auto& b) { return a.first != b.first ? a.first > b.first : a.second < b.second; });
-            float w_sum = 0.0f;
-            for (uint32_t k = 0; k < K_top; ++k) {
-                const uint32_t eid = scored[k].second;
-                top_ids[static_cast<std::size_t>(t) * K_top + k] = eid;
-                const float prob = 1.0f / (1.0f + std::exp(-rl[eid]));
-                top_w[static_cast<std::size_t>(t) * K_top + k] = prob;
-                w_sum += prob;
-            }
-            const float mult = cfg_.expert_weights_scale / (cfg_.norm_topk_prob ? std::max(w_sum, 6.103515625e-5f) : 1.0f);
-            for (uint32_t k = 0; k < K_top; ++k) top_w[static_cast<std::size_t>(t) * K_top + k] *= mult;
-        } else {
-            float max_l = rl[0];
-            for (uint32_t e = 1; e < E; ++e) max_l = std::max(max_l, rl[e]);
-            double exp_sum = 0.0;
-            for (uint32_t e = 0; e < E; ++e) exp_sum += std::exp(static_cast<double>(rl[e] - max_l));
-            const float inv_sum = 1.0f / static_cast<float>(std::max(exp_sum, 1e-12));
-            for (uint32_t e = 0; e < E; ++e) scored.emplace_back(std::exp(rl[e] - max_l) * inv_sum, e);
-            std::partial_sort(scored.begin(), scored.begin() + K_top, scored.end(),
-                              [](const auto& a, const auto& b) { return a.first != b.first ? a.first > b.first : a.second < b.second; });
-            float w_sum = 0.0f;
-            for (uint32_t k = 0; k < K_top; ++k) {
-                top_ids[static_cast<std::size_t>(t) * K_top + k] = scored[k].second;
-                top_w[static_cast<std::size_t>(t) * K_top + k] = scored[k].first;
-                w_sum += scored[k].first;
-            }
-            const float mult = cfg_.expert_weights_scale / (cfg_.norm_topk_prob ? std::max(w_sum, 1e-6f) : 1.0f);
-            for (uint32_t k = 0; k < K_top; ++k) top_w[static_cast<std::size_t>(t) * K_top + k] *= mult;
-        }
-        stats_.moe_expert_dispatches += K_top;
-    }
+    arch_select_moe_topk(router_logits_host, seq_q, E, K_top, cfg_, bias_p,
+                         lw0.moe_per_expert_scale.empty() ? nullptr : lw0.moe_per_expert_scale.data(),
+                         static_cast<uint32_t>(lw0.moe_per_expert_scale.size()),
+                         top_ids.data(), top_w.data());
+    stats_.moe_expert_dispatches += static_cast<uint64_t>(seq_q) * K_top;
 
     // 2. Synchronized 2-GPU VRAM cache lookup
     GpuExpertCache* gc0 = gpu_cache_for(&dev0);
