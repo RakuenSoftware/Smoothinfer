@@ -21,6 +21,7 @@
 #include "plan/planner.h"
 #include "runtime/scheduler.h"
 #include "runtime/audio.h"
+#include "runtime/mm_ops.h"
 #include "runtime/vision.h"
 #include "server/api.h"
 
@@ -1508,6 +1509,34 @@ int test_six_new_vlm_families(const fs::path& tmp, const std::vector<si::Device*
     return 0;
 }
 
+int test_mm_ops_parallel_norms() {
+    constexpr uint32_t R = 256u, C = 256u;
+    std::vector<float> x(static_cast<std::size_t>(R) * C), w(C), b(C);
+    for (std::size_t i = 0; i < x.size(); ++i) x[i] = 0.3f * std::sin(static_cast<float>(i) * 0.07f + 0.1f);
+    for (uint32_t c = 0; c < C; ++c) {
+        w[c] = 0.8f + 0.2f * std::cos(static_cast<float>(c) * 0.13f);
+        b[c] = 0.05f * std::sin(static_cast<float>(c) * 0.19f);
+    }
+    std::vector<float> ln_got(x.size()), ln_ref(x.size()), rms_got(x.size()), rms_ref(x.size());
+    si::mm_layer_norm_f32(x.data(), w, b, ln_got.data(), R, C, 1e-5f);
+    si::mm_rms_norm_f32(x.data(), w, rms_got.data(), R, C, 1e-5f);
+    for (uint32_t r = 0; r < R; ++r) {
+        si::mm_layer_norm_f32(x.data() + static_cast<std::size_t>(r) * C, w, b,
+                              ln_ref.data() + static_cast<std::size_t>(r) * C, 1u, C, 1e-5f);
+        si::mm_rms_norm_f32(x.data() + static_cast<std::size_t>(r) * C, w,
+                            rms_ref.data() + static_cast<std::size_t>(r) * C, 1u, C, 1e-5f);
+    }
+    float ln_err = 0.0f, rms_err = 0.0f;
+    for (std::size_t i = 0; i < x.size(); ++i) {
+        ln_err = std::max(ln_err, std::fabs(ln_got[i] - ln_ref[i]));
+        rms_err = std::max(rms_err, std::fabs(rms_got[i] - rms_ref[i]));
+    }
+    SI_CHECK(ln_err < 1e-6f, "parallel mm_layer_norm_f32 parity failed");
+    SI_CHECK(rms_err < 1e-6f, "parallel mm_rms_norm_f32 parity failed");
+    std::cout << "[PASS] parallel mm_layer_norm_f32/mm_rms_norm_f32 (256x256, max_err=" << std::max(ln_err, rms_err) << ")\n";
+    return 0;
+}
+
 } // namespace
 
 int main() {
@@ -1532,6 +1561,7 @@ int main() {
     fs::remove_all(tmp, ec);
     fs::create_directories(tmp);
 
+    if (int rc = test_mm_ops_parallel_norms(); rc != 0) return rc;
     if (int rc = test_image_decoders(); rc != 0) return rc;
     if (int rc = test_pixtral_nemochonk_oracle(tmp, devs); rc != 0) return rc;
     if (int rc = test_qwenvl_qwen4_oracle_and_http(tmp, devs, reg); rc != 0) return rc;

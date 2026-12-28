@@ -18,7 +18,6 @@
 #include "../common/attn_gpu_kernels.h"
 #include "../common/qwen4_gpu_kernels.h"
 #include "../common/dflash2_gpu_kernels.h"
-#include "../common/core_gpu_kernels.h"
 #include "../common/hip_p2p_kernels.h"
 
 namespace si::hip {
@@ -4298,7 +4297,7 @@ public:
             const std::size_t u_rb = dtype_nbytes(DType::Q8_0, p.H);
             const std::size_t u_eb = static_cast<std::size_t>(p.FF) * u_rb;
             const dim3 grd((p.FF + 3u) / 4u, p.top_k, p.M);
-            si::gpu::k_moe_gate_up_act_mixed_ggml<RAD_GG_Q6_K, RAD_GG_Q8_0>
+            si::gpu::k_moe_gate_up_act_ggml_mixed<RAD_GG_Q6_K, RAD_GG_Q8_0>
                 <<<grd, 128u, 0, stream_->handle()>>>(
                     static_cast<const float*>(x.native_handle()), x_q8_ptr, top_ids,
                     static_cast<const uint8_t*>(gate_exps.native_handle()),

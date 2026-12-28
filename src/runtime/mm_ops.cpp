@@ -1,48 +1,80 @@
 #include "runtime/mm_ops.h"
 
+#include <algorithm>
 #include <cctype>
 #include <cstring>
 
+#include "core/thread_pool.h"
 #include "smoothinfer/quant.h"
 
 namespace si {
 
+namespace {
+
+ThreadPool& mm_pool() {
+    static ThreadPool pool(std::max<std::size_t>(1u, std::min<std::size_t>(8u, ThreadPool::physical_core_count())));
+    return pool;
+}
+
+template <typename Fn>
+void mm_parallel_rows(std::size_t rows, std::size_t cols, Fn&& fn) {
+    if (rows == 0u || cols == 0u) return;
+    if (rows >= 8u && rows * cols >= 32768u && mm_pool().num_threads() > 1u) {
+        mm_pool().parallel_for_static(rows, [&](std::size_t r0, std::size_t r1) {
+            fn(r0, r1);
+        });
+    } else {
+        fn(0u, rows);
+    }
+}
+
+} // namespace
+
 void mm_layer_norm_f32(const float* x, const std::vector<float>& w, const std::vector<float>& b,
                        float* y, uint32_t rows, uint32_t cols, float eps) noexcept {
-    for (uint32_t r = 0; r < rows; ++r) {
-        const float* xr = x + static_cast<std::size_t>(r) * cols;
-        float* yr = y + static_cast<std::size_t>(r) * cols;
-        double mean = 0.0;
-        for (uint32_t c = 0; c < cols; ++c) mean += xr[c];
-        mean /= static_cast<double>(cols);
-        double var = 0.0;
-        for (uint32_t c = 0; c < cols; ++c) {
-            const double d = static_cast<double>(xr[c]) - mean;
-            var += d * d;
+    const float* wp = w.empty() ? nullptr : w.data();
+    const float* bp = b.empty() ? nullptr : b.data();
+    mm_parallel_rows(rows, cols, [&](std::size_t r0, std::size_t r1) {
+        for (std::size_t r = r0; r < r1; ++r) {
+            const float* xr = x + r * cols;
+            float* yr = y + r * cols;
+            double mean = 0.0;
+            for (uint32_t c = 0; c < cols; ++c) mean += xr[c];
+            mean /= static_cast<double>(cols);
+            double var = 0.0;
+            for (uint32_t c = 0; c < cols; ++c) {
+                const double d = static_cast<double>(xr[c]) - mean;
+                var += d * d;
+            }
+            const float inv = static_cast<float>(1.0 / std::sqrt(var / static_cast<double>(cols) + static_cast<double>(eps)));
+            const float mf = static_cast<float>(mean);
+            for (uint32_t c = 0; c < cols; ++c) {
+                float v = (xr[c] - mf) * inv;
+                if (wp) v *= wp[c];
+                if (bp) v += bp[c];
+                yr[c] = v;
+            }
         }
-        const float inv = static_cast<float>(1.0 / std::sqrt(var / static_cast<double>(cols) + static_cast<double>(eps)));
-        const float mf = static_cast<float>(mean);
-        for (uint32_t c = 0; c < cols; ++c) {
-            float v = (xr[c] - mf) * inv;
-            if (!w.empty()) v *= w[c];
-            if (!b.empty()) v += b[c];
-            yr[c] = v;
-        }
-    }
+    });
 }
 
 void mm_rms_norm_f32(const float* x, const std::vector<float>& w,
                      float* y, uint32_t rows, uint32_t cols, float eps) noexcept {
-    for (uint32_t r = 0; r < rows; ++r) {
-        const float* xr = x + static_cast<std::size_t>(r) * cols;
-        float* yr = y + static_cast<std::size_t>(r) * cols;
-        double ss = 0.0;
-        for (uint32_t c = 0; c < cols; ++c) ss += static_cast<double>(xr[c]) * static_cast<double>(xr[c]);
-        const float inv = static_cast<float>(1.0 / std::sqrt(ss / static_cast<double>(cols) + static_cast<double>(eps)));
-        for (uint32_t c = 0; c < cols; ++c) {
-            yr[c] = xr[c] * inv * (w.empty() ? 1.0f : w[c]);
+    const float* wp = w.empty() ? nullptr : w.data();
+    mm_parallel_rows(rows, cols, [&](std::size_t r0, std::size_t r1) {
+        for (std::size_t r = r0; r < r1; ++r) {
+            const float* xr = x + r * cols;
+            float* yr = y + r * cols;
+            double ss = 0.0;
+            for (uint32_t c = 0; c < cols; ++c) ss += static_cast<double>(xr[c]) * static_cast<double>(xr[c]);
+            const float inv = static_cast<float>(1.0 / std::sqrt(ss / static_cast<double>(cols) + static_cast<double>(eps)));
+            if (wp) {
+                for (uint32_t c = 0; c < cols; ++c) yr[c] = xr[c] * inv * wp[c];
+            } else {
+                for (uint32_t c = 0; c < cols; ++c) yr[c] = xr[c] * inv;
+            }
         }
-    }
+    });
 }
 
 StatusOr<std::vector<uint8_t>> mm_decode_base64_bytes(std::string_view input) {
@@ -106,13 +138,17 @@ std::vector<float> mm_decode_tensor_f32(const WeightTensor& wt) {
     const uint64_t rows = (cols > 0) ? (n / cols) : 0;
     const std::size_t rb = dtype_nbytes(wt.dtype, static_cast<std::size_t>(cols));
     const auto* src = static_cast<const uint8_t*>(wt.data);
-    for (uint64_t r = 0; r < rows; ++r) {
-        dequantize_row(wt.dtype, src + static_cast<std::size_t>(r) * rb,
-                       out.data() + static_cast<std::size_t>(r) * cols, static_cast<uint32_t>(cols));
-    }
-    if (wt.tensor_scale != 1.0f) {
-        for (float& v : out) v *= wt.tensor_scale;
-    }
+    const float scale = wt.tensor_scale;
+    mm_parallel_rows(static_cast<std::size_t>(rows), static_cast<std::size_t>(cols),
+                     [&](std::size_t r0, std::size_t r1) {
+        for (std::size_t r = r0; r < r1; ++r) {
+            float* dst_row = out.data() + r * static_cast<std::size_t>(cols);
+            dequantize_row(wt.dtype, src + r * rb, dst_row, static_cast<uint32_t>(cols));
+            if (scale != 1.0f) {
+                for (uint64_t c = 0; c < cols; ++c) dst_row[c] *= scale;
+            }
+        }
+    });
     return out;
 }
 
@@ -163,10 +199,13 @@ Status mm_run_linear(Device& dev, MmScratch& sc,
     c_host.resize(static_cast<std::size_t>(M) * N);
     if (!(st = dev.copy_from_device(c_host.data(), *sc.c, 0, c_bytes))) return st;
     if (!bias.empty()) {
-        for (uint32_t m = 0; m < M; ++m) {
-            float* row = c_host.data() + static_cast<std::size_t>(m) * N;
-            for (uint32_t n = 0; n < N; ++n) row[n] += bias[n];
-        }
+        const float* bp = bias.data();
+        mm_parallel_rows(M, N, [&](std::size_t r0, std::size_t r1) {
+            for (std::size_t m = r0; m < r1; ++m) {
+                float* row = c_host.data() + m * N;
+                for (uint32_t n = 0; n < N; ++n) row[n] += bp[n];
+            }
+        });
     }
     return Status::ok();
 }
