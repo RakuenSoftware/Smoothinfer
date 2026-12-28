@@ -843,6 +843,8 @@ StatusOr<EmbeddingResult> FleetScheduler::execute_embedding(ModelSlot& slot,
     eopts.normalize = req.normalize;
     eopts.task = req.task;
 
+    std::vector<std::vector<int32_t>> token_seqs;
+    token_seqs.reserve(req.inputs.size());
     for (const auto& raw_text : req.inputs) {
         std::string text = req.instruction.empty()
             ? raw_text
@@ -862,14 +864,17 @@ StatusOr<EmbeddingResult> FleetScheduler::execute_embedding(ModelSlot& slot,
             ids.push_back(std::clamp<int32_t>(cfg.bos_token_id, 0,
                                               static_cast<int32_t>(cfg.vocab_size - 1)));
         }
+        token_seqs.push_back(std::move(ids));
+    }
 
-        auto emb_or = model.embed_ex(ids, eopts);
-        if (!emb_or) return emb_or.status();
-        res.prompt_tokens += emb_or->num_tokens;
-        prompt_tokens_total_.fetch_add(emb_or->num_tokens, std::memory_order_relaxed);
-        res.embeddings.push_back(std::move(emb_or->embedding));
-        if (!emb_or->token_embeddings.empty()) {
-            res.token_embeddings.push_back(std::move(emb_or->token_embeddings));
+    auto embs_or = model.embed_batch_ex(token_seqs, eopts);
+    if (!embs_or) return embs_or.status();
+    for (auto& emb : *embs_or) {
+        res.prompt_tokens += emb.num_tokens;
+        prompt_tokens_total_.fetch_add(emb.num_tokens, std::memory_order_relaxed);
+        res.embeddings.push_back(std::move(emb.embedding));
+        if (!emb.token_embeddings.empty()) {
+            res.token_embeddings.push_back(std::move(emb.token_embeddings));
         }
     }
     return res;

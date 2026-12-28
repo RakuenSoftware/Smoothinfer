@@ -230,7 +230,7 @@ std::vector<si::Device*> collect_test_devices(si::DeviceRegistry& reg) {
     for (si::Device* d : reg.devices()) {
         if (!d) continue;
         if (d->info().backend_name == "cpu" || d->info().backend_name == "vulkan" ||
-            d->info().backend_name == "cuda") {
+            d->info().backend_name == "cuda" || d->info().backend_name == "hip") {
             out.push_back(d);
         }
     }
@@ -482,12 +482,53 @@ int test_qwen3_embedding(const fs::path& tmp, const std::vector<si::Device*>& de
         SI_CHECK(mv_or.is_ok() && mv_or->token_embeddings.size() == toks_eos.size(), "Multi-vector pooling failed");
         SI_CHECK(max_abs_diff(mv_or->token_embeddings.back(), ref_full) < 1e-4f, "Multi-vector last token mismatch");
 
-        // 4. Calling forward() without lm_head returns crisp error (no crash)
+        // 4. Packed multi-sequence embed_batch_ex parity (Last, Mean, None + multi-chunk split!)
+        const float btol = (d->info().id.rfind("cuda:", 0) == 0) ? 2.5e-3f : 1e-4f;
+        const std::vector<std::vector<int32_t>> bseqs = {
+            toks, {4, 7, 11}, {5, 6, 8, 9, 10, 12}, {3, 14, 15, 16, 17}, {6, 9}
+        };
+        float b_last_d = 0.0f, b_mean_d = 0.0f, b_none_d = 0.0f, b_mc_d = 0.0f;
+        for (auto pm : {si::ModelConfig::PoolingType::Last, si::ModelConfig::PoolingType::Mean, si::ModelConfig::PoolingType::None}) {
+            si::TransformerModel::EmbedOptions bo;
+            bo.pooling = pm;
+            if (pm == si::ModelConfig::PoolingType::Last) bo.dimensions = 8;
+            auto bat = m.embed_batch_ex(bseqs, bo);
+            SI_CHECK(bat.is_ok() && bat->size() == bseqs.size(), "Qwen3 embed_batch_ex failed");
+            for (std::size_t i = 0; i < bseqs.size(); ++i) {
+                auto seq = m.embed_ex(bseqs[i], bo);
+                SI_CHECK(seq.is_ok(), "Qwen3 sequential embed_ex failed");
+                if (pm == si::ModelConfig::PoolingType::None) {
+                    SI_CHECK((*bat)[i].token_embeddings.size() == seq->token_embeddings.size(), "Qwen3 batch None token count mismatch");
+                    for (std::size_t t = 0; t < seq->token_embeddings.size(); ++t) {
+                        b_none_d = std::max(b_none_d, max_abs_diff((*bat)[i].token_embeddings[t], seq->token_embeddings[t]));
+                    }
+                } else {
+                    const float md = max_abs_diff((*bat)[i].embedding, seq->embedding);
+                    if (pm == si::ModelConfig::PoolingType::Last) b_last_d = std::max(b_last_d, md);
+                    else b_mean_d = std::max(b_mean_d, md);
+                }
+            }
+        }
+        // Multi-chunk split verification (forces 3 packed chunks!)
+        setenv("SI_RERANK_BATCH_TOKENS", "10", 1);
+        auto bat_mc = m.embed_batch_ex(bseqs);
+        unsetenv("SI_RERANK_BATCH_TOKENS");
+        SI_CHECK(bat_mc.is_ok() && bat_mc->size() == bseqs.size(), "Qwen3 multi-chunk embed_batch_ex failed");
+        for (std::size_t i = 0; i < bseqs.size(); ++i) {
+            auto seq = m.embed_ex(bseqs[i]);
+            SI_CHECK(seq.is_ok(), "Qwen3 seq failed");
+            b_mc_d = std::max(b_mc_d, max_abs_diff((*bat_mc)[i].embedding, seq->embedding));
+        }
+        SI_CHECK(b_last_d < btol && b_mean_d < btol && b_none_d < btol && b_mc_d < btol,
+                 "Qwen3 embed_batch_ex parity mismatch on " + d->info().id);
+
+        // 5. Calling forward() without lm_head returns crisp error (no crash)
         auto fwd_or = m.forward(toks, 0);
         SI_CHECK(!fwd_or.is_ok(), "forward() on encoder-only model without lm_head should return error");
 
         std::cout << "  [OK] Qwen3-Embedding (" << d->info().id << "): full_diff=" << diff
-                  << " mrl8_diff=" << mrl_diff << "\n";
+                  << " mrl8_diff=" << mrl_diff << " batch(last=" << b_last_d << ",mean=" << b_mean_d
+                  << ",none=" << b_none_d << ",mchunk=" << b_mc_d << ")\n";
     }
 
     // 5. Verify GGUF qwen3.pooling_type = 3 parsing
@@ -858,8 +899,23 @@ int test_jina_embeddings_v3(const fs::path& tmp, const std::vector<si::Device*>&
         SI_CHECK(db < 1e-4f && dq < 1e-4f && dp < 1e-4f,
                  "Jina-v3 oracle mismatch on " + d->info().id + " (" + std::to_string(db) + "," + std::to_string(dq) + "," + std::to_string(dp) + ")");
         SI_CHECK(max_abs_diff(eq->embedding, ep->embedding) > 1e-2f, "Jina-v3 task LoRA had no effect");
+
+        // Packed multi-sequence embed_batch_ex parity with inline Jina-v3 Task LoRA (Post-LN + non-gated GELU)
+        const float btol = (d->info().id.rfind("cuda:", 0) == 0) ? 2.5e-3f : 1e-4f;
+        const std::vector<std::vector<int32_t>> jseqs = {toks, {1, 5, 9, 2}, {1, 4, 6, 7, 8, 10, 2}, {1, 11, 12, 2}};
+        float jb_diff = 0.0f;
+        for (const auto& opts_t : {o_q, o_p}) {
+            auto jb = m.embed_batch_ex(jseqs, opts_t);
+            SI_CHECK(jb.is_ok() && jb->size() == jseqs.size(), "Jina-v3 embed_batch_ex failed");
+            for (std::size_t i = 0; i < jseqs.size(); ++i) {
+                auto js = m.embed_ex(jseqs[i], opts_t);
+                SI_CHECK(js.is_ok(), "Jina-v3 seq embed_ex failed");
+                jb_diff = std::max(jb_diff, max_abs_diff((*jb)[i].embedding, js->embedding));
+            }
+        }
+        SI_CHECK(jb_diff < btol, "Jina-v3 embed_batch_ex parity mismatch on " + d->info().id + ": " + std::to_string(jb_diff));
         std::cout << "  [OK] Jina-Embeddings-v3 (" << d->info().id << "): base=" << db
-                  << " query=" << dq << " passage=" << dp << "\n";
+                  << " query=" << dq << " passage=" << dp << " batch_lora=" << jb_diff << "\n";
     }
     return 0;
 }
@@ -1006,8 +1062,38 @@ int test_bert_and_modernbert(const fs::path& tmp, const std::vector<si::Device*>
             SI_CHECK(rr.is_ok() && rr->results.size() == 1u, "BERT Cross-Encoder rerank failed");
             const float cdiff = std::fabs(rr->results[0].score - ref_ce_score);
             SI_CHECK(cdiff < 1e-4f, "BERT Cross-Encoder oracle mismatch on " + d->info().id + ": " + std::to_string(cdiff));
+
+            // Packed multi-sequence BERT embed_batch_ex (CLS + 2_Dense) & 5-doc Cross-Encoder rerank parity!
+            const float btol = (d->info().id.rfind("cuda:", 0) == 0) ? 2.5e-3f : 1e-4f;
+            const std::vector<std::vector<int32_t>> b_seqs = {t1, t2, {1, 4, 6, 2}, {1, 5, 7, 8, 9, 2}};
+            auto b_bat = m.embed_batch_ex(b_seqs);
+            SI_CHECK(b_bat.is_ok() && b_bat->size() == b_seqs.size(), "BERT embed_batch_ex failed");
+            float be_diff = 0.0f;
+            for (std::size_t i = 0; i < b_seqs.size(); ++i) {
+                auto b_seq = m.embed_ex(b_seqs[i]);
+                SI_CHECK(b_seq.is_ok(), "BERT seq embed_ex failed");
+                be_diff = std::max(be_diff, max_abs_diff((*b_bat)[i].embedding, b_seq->embedding));
+            }
+            SI_CHECK(be_diff < btol, "BERT embed_batch_ex parity mismatch on " + d->info().id + ": " + std::to_string(be_diff));
+
+            const std::vector<std::string> ce_docs = {"paris france", "berlin germany", "capital", "france paris capital", "dog cat"};
+            auto ce_bat = m.rerank("capital france", ce_docs);
+            setenv("SI_DISABLE_RERANK_BATCH", "1", 1);
+            auto ce_seq = m.rerank("capital france", ce_docs);
+            unsetenv("SI_DISABLE_RERANK_BATCH");
+            SI_CHECK(ce_bat.is_ok() && ce_seq.is_ok() && ce_bat->results.size() == ce_docs.size(), "BERT 5-doc Cross-Encoder failed");
+            float ce_bdiff = 0.0f;
+            for (std::size_t i = 0; i < ce_docs.size(); ++i) {
+                for (const auto& s_it : ce_seq->results) {
+                    if (s_it.index == ce_bat->results[i].index) {
+                        ce_bdiff = std::max(ce_bdiff, std::fabs(ce_bat->results[i].raw_score - s_it.raw_score));
+                    }
+                }
+            }
+            SI_CHECK(ce_bdiff < btol, "BERT batched Cross-Encoder parity mismatch on " + d->info().id + ": " + std::to_string(ce_bdiff));
             std::cout << "  [OK] BERT/BGE Cross-Encoder + 2_Dense + WordPiece (" << d->info().id
-                      << "): emb_diff=" << ediff << " ce_diff=" << cdiff << "\n";
+                      << "): emb_diff=" << ediff << " ce_diff=" << cdiff
+                      << " batch_emb=" << be_diff << " batch_ce5=" << ce_bdiff << "\n";
         }
     }
 
@@ -1108,7 +1194,22 @@ int test_bert_and_modernbert(const fs::path& tmp, const std::vector<si::Device*>
             SI_CHECK(e_or.is_ok(), "ModernBERT embed failed");
             const float diff = max_abs_diff(*e_or, ref_mean);
             SI_CHECK(diff < 1e-4f, "ModernBERT Pre-LN+SWA oracle mismatch on " + d->info().id + ": " + std::to_string(diff));
-            std::cout << "  [OK] ModernBERT Pre-LN + symmetric SWA (" << d->info().id << "): diff=" << diff << "\n";
+
+            const float btol = (d->info().id.rfind("cuda:", 0) == 0) ? 2.5e-3f : 1e-4f;
+            const std::vector<std::vector<int32_t>> mseqs = {
+                toks, {1, 3, 5, 2}, {1, 4, 6, 7, 8, 9, 10, 11, 2}, {1, 2, 3, 4, 5, 6, 7, 2}
+            };
+            auto mbat = (*m_or)->embed_batch_ex(mseqs);
+            SI_CHECK(mbat.is_ok() && mbat->size() == mseqs.size(), "ModernBERT embed_batch_ex failed");
+            float mb_diff = 0.0f;
+            for (std::size_t i = 0; i < mseqs.size(); ++i) {
+                auto mseq = (*m_or)->embed_ex(mseqs[i]);
+                SI_CHECK(mseq.is_ok(), "ModernBERT seq embed_ex failed");
+                mb_diff = std::max(mb_diff, max_abs_diff((*mbat)[i].embedding, mseq->embedding));
+            }
+            SI_CHECK(mb_diff < btol, "ModernBERT embed_batch_ex parity mismatch on " + d->info().id + ": " + std::to_string(mb_diff));
+            std::cout << "  [OK] ModernBERT Pre-LN + symmetric SWA (" << d->info().id << "): diff=" << diff
+                      << " batch_swa=" << mb_diff << "\n";
         }
     }
     return 0;

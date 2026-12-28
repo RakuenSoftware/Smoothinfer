@@ -288,6 +288,15 @@ public:
     StatusOr<EmbedOutput> embed_ex(std::span<const int32_t> tokens, const EmbedOptions& opts);
     StatusOr<EmbedOutput> embed_ex(std::span<const int32_t> tokens) { return embed_ex(tokens, EmbedOptions{}); }
 
+    // Packed multi-sequence batched embedding API: runs all linear GEMMs in a single packed sweep
+    // with isolated per-sequence attention (supports Qwen3-Embedding, Jina-v3 task LoRA, BERT/BGE/RoBERTa/ModernBERT).
+    StatusOr<std::vector<EmbedOutput>> embed_batch_ex(
+        const std::vector<std::vector<int32_t>>& token_seqs, const EmbedOptions& opts);
+    StatusOr<std::vector<EmbedOutput>> embed_batch_ex(
+        const std::vector<std::vector<int32_t>>& token_seqs) {
+        return embed_batch_ex(token_seqs, EmbedOptions{});
+    }
+
     // Full-featured reranking API supporting Jina Reranker v3/v3.5 (LBNL), Qwen3-Reranker (yes/no), Cross-Encoder, and Bi-Encoder.
     StatusOr<RerankOutput> rerank(std::string_view query,
                                   const std::vector<std::string>& documents,
@@ -1292,7 +1301,13 @@ private:
                              const std::vector<float>& w, const std::vector<float>& b,
                              Buffer& out, uint32_t rows, uint32_t cols, float eps) const;
     StatusOr<std::vector<float>> forward_trunk_final_norm_host(std::span<const int32_t> tokens);
+    enum class PackedReadout : uint8_t { Last = 0, Cls = 1, Mean = 2, All = 3 };
     bool can_batched_packed_rerank() const noexcept;
+    StatusOr<std::vector<float>> forward_batched_packed(
+        std::span<const int32_t> prefix_ids,
+        const std::vector<std::vector<int32_t>>& seqs,
+        const std::vector<std::vector<int32_t>>* token_type_seqs,
+        PackedReadout readout);
     StatusOr<std::vector<float>> forward_batched_prefix_tails(
         std::span<const int32_t> prefix_ids,
         const std::vector<std::vector<int32_t>>& tails);

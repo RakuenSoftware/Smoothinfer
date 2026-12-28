@@ -10062,9 +10062,8 @@ bool TransformerModel::can_batched_packed_rerank() const noexcept {
     if (cfg_.num_layers == 0u || layers_.size() != cfg_.num_layers) return false;
     if (cfg_.is_moe() || cfg_.is_mla() || has_recurrent_state() ||
         cfg_.is_hc() || cfg_.is_mhc() || cfg_.is_inkling2() || cfg_.is_hy4_flash() ||
-        cfg_.use_layernorm || cfg_.has_abs_pos_emb || cfg_.has_token_type_emb ||
-        cfg_.has_embed_layernorm || cfg_.non_gated_gelu_ffn || cfg_.post_layernorm ||
-        cfg_.embed_norm || !cvecs_.empty() || active_task_id_ >= 0 || active_lora_) {
+        cfg_.post_norm_only || cfg_.embed_norm || cfg_.residual_multiplier != 1.0f ||
+        !cvecs_.empty() || active_lora_) {
         return false;
     }
     Device* dev = plan_.embed_device;
@@ -10077,9 +10076,18 @@ bool TransformerModel::can_batched_packed_rerank() const noexcept {
             lw.dsa_idx.active || lw.msa_idx.active || !lw.attn_res_q.empty()) {
             return false;
         }
-        if (!lw.attn_norm.buf || !lw.ffn_norm.buf ||
-            !lw.wq.buf || !lw.wk.buf || !lw.wv.buf || !lw.wo.buf ||
-            !lw.ffn_gate.buf || !lw.ffn_up.buf || !lw.ffn_down.buf) {
+        if (!cfg_.post_layernorm && cfg_.arch != "modernbert" &&
+            !lw.attn_norm.buf && lw.attn_norm_w.empty()) {
+            return false;
+        }
+        if (!cfg_.post_layernorm && !lw.ffn_norm.buf && lw.ffn_norm_w.empty()) {
+            return false;
+        }
+        if (!lw.wq.buf || !lw.wk.buf || !lw.wv.buf || !lw.wo.buf ||
+            !lw.ffn_up.buf || !lw.ffn_down.buf) {
+            return false;
+        }
+        if (!cfg_.non_gated_gelu_ffn && !lw.ffn_gate.buf) {
             return false;
         }
     }
@@ -10153,12 +10161,14 @@ bool TransformerModel::score_yes_no_cached(const float* normed_h, int32_t yes_id
     return true;
 }
 
-StatusOr<std::vector<float>> TransformerModel::forward_batched_prefix_tails(
+StatusOr<std::vector<float>> TransformerModel::forward_batched_packed(
     std::span<const int32_t> prefix_ids,
-    const std::vector<std::vector<int32_t>>& tails) {
-    if (tails.empty()) return std::vector<float>{};
+    const std::vector<std::vector<int32_t>>& seqs,
+    const std::vector<std::vector<int32_t>>* token_type_seqs,
+    PackedReadout readout) {
+    if (seqs.empty()) return std::vector<float>{};
     if (!can_batched_packed_rerank()) {
-        return Status::unimplemented("Model architecture does not support batched packed rerank");
+        return Status::unimplemented("Model architecture does not support packed batched forward");
     }
 
     Device& dev = *plan_.embed_device;
@@ -10201,18 +10211,18 @@ StatusOr<std::vector<float>> TransformerModel::forward_batched_prefix_tails(
         }
     }
 
-    // If all docs exceed one chunk and P > 0, prefill the shared prefix ONCE into kv_cache_[0..P)
-    // so multi-chunk long-document groups NEVER recompute the prefix!
     uint64_t sum_tail_tokens = 0u;
     uint32_t global_max_tail = 0u;
-    for (const auto& t : tails) {
-        if (t.empty()) return Status::invalid_argument("forward_batched_prefix_tails() received empty tail");
+    for (const auto& t : seqs) {
+        if (t.empty()) return Status::invalid_argument("forward_batched_packed() received empty sequence");
         sum_tail_tokens += t.size();
         global_max_tail = std::max<uint32_t>(global_max_tail, static_cast<uint32_t>(t.size()));
     }
+    // Multi-chunk prefix caching in KV cache (only for causal/RMSNorm prefix-shared rerankers)
     const bool use_kv_prefix_multi =
-        (P > 0u && tails.size() > 1u && (P + sum_tail_tokens > max_packed_tokens) &&
-         kv_cache_.max_seq_len() >= P + global_max_tail);
+        (P > 0u && seqs.size() > 1u && (P + sum_tail_tokens > max_packed_tokens) &&
+         kv_cache_.max_seq_len() >= P + global_max_tail && !cfg_.use_layernorm &&
+         !cfg_.post_layernorm && pos_embd_host_.empty() && token_type_embd_host_.empty());
     if (use_kv_prefix_multi) {
         kv_cache_.reset();
         cached_prefix_tokens_.clear();
@@ -10220,15 +10230,23 @@ StatusOr<std::vector<float>> TransformerModel::forward_batched_prefix_tails(
         if (!pt_or) { kv_cache_.reset(); return pt_or.status(); }
     }
 
-    std::vector<float> all_final_rows(tails.size() * H, 0.0f);
+    const std::size_t total_out_rows = (readout == PackedReadout::All)
+        ? static_cast<std::size_t>(sum_tail_tokens)
+        : seqs.size();
+    std::vector<float> all_out(total_out_rows * H, 0.0f);
+    std::size_t all_tok_cursor = 0u;
+
+    const bool is_causal = cfg_.is_causal_attn();
+    const float ln_eps = cfg_.effective_layer_norm_eps();
+
     std::size_t doc_start = 0u;
-    while (doc_start < tails.size()) {
+    while (doc_start < seqs.size()) {
         const uint32_t inline_P = use_kv_prefix_multi ? 0u : P;
         std::size_t doc_end = doc_start;
         uint32_t chunk_tokens = inline_P;
         uint32_t max_tail_len = 0u;
-        while (doc_end < tails.size()) {
-            const uint32_t tl = static_cast<uint32_t>(tails[doc_end].size());
+        while (doc_end < seqs.size()) {
+            const uint32_t tl = static_cast<uint32_t>(seqs[doc_end].size());
             if (doc_end > doc_start && chunk_tokens + tl > max_packed_tokens) break;
             chunk_tokens += tl;
             if (tl > max_tail_len) max_tail_len = tl;
@@ -10244,8 +10262,8 @@ StatusOr<std::vector<float>> TransformerModel::forward_batched_prefix_tails(
         std::vector<uint32_t> tail_lens(B);
         for (std::size_t j = 0u; j < B; ++j) {
             tail_offs[j] = static_cast<uint32_t>(packed_ids.size());
-            tail_lens[j] = static_cast<uint32_t>(tails[doc_start + j].size());
-            packed_ids.insert(packed_ids.end(), tails[doc_start + j].begin(), tails[doc_start + j].end());
+            tail_lens[j] = static_cast<uint32_t>(seqs[doc_start + j].size());
+            packed_ids.insert(packed_ids.end(), seqs[doc_start + j].begin(), seqs[doc_start + j].end());
         }
 
         const std::size_t h_bytes    = static_cast<std::size_t>(total_M) * H * sizeof(float);
@@ -10278,7 +10296,7 @@ StatusOr<std::vector<float>> TransformerModel::forward_batched_prefix_tails(
         if (!h_or || !norm_or || !proj_or || !q_or || !k_or || !v_or || !ao_or ||
             !gate_or || !up_or || !seg_q_or || !seg_kt_or || !seg_k_or || !seg_v_or ||
             !seg_o_or || !lm_h_or || !lm_norm_or) {
-            return Status::out_of_memory("Batched rerank scratch allocation failed");
+            return Status::out_of_memory("Batched packed trunk scratch allocation failed");
         }
 
         // 1. Embedding lookup for all packed tokens in one call
@@ -10313,9 +10331,54 @@ StatusOr<std::vector<float>> TransformerModel::forward_batched_prefix_tails(
                                         }))) return st;
         }
 
+        // 1b. Optional encoder embeddings (learned position_embd + token_type_embd + embeddings.LayerNorm)
+        if (!pos_embd_host_.empty() || !token_type_embd_host_.empty() || !embed_ln_w_.empty()) {
+            std::vector<float> eh(static_cast<std::size_t>(total_M) * H);
+            if (dev.info().kind == DeviceKind::Cpu && (*h_or)->host_ptr()) {
+                std::memcpy(eh.data(), (*h_or)->host_ptr(), h_bytes);
+            } else {
+                if (!(st = dev.copy_from_device(eh.data(), **h_or, 0u, h_bytes))) return st;
+            }
+            auto apply_pos_tt = [&](uint32_t base_off, uint32_t len, uint32_t pos0,
+                                    const std::vector<int32_t>* tt_vec) {
+                if (!pos_embd_host_.empty() && pos_embd_rows_ > 0u) {
+                    for (uint32_t t = 0u; t < len; ++t) {
+                        const uint32_t pid = std::min<uint32_t>(pos0 + t + cfg_.pos_emb_offset, pos_embd_rows_ - 1u);
+                        const float* prow = pos_embd_host_.data() + static_cast<std::size_t>(pid) * H;
+                        float* dst = eh.data() + static_cast<std::size_t>(base_off + t) * H;
+                        for (uint32_t d = 0u; d < H; ++d) dst[d] += prow[d];
+                    }
+                }
+                if (!token_type_embd_host_.empty() && token_type_embd_rows_ > 0u) {
+                    for (uint32_t t = 0u; t < len; ++t) {
+                        const uint32_t tid = (tt_vec && t < tt_vec->size() && (*tt_vec)[t] >= 0)
+                            ? std::min<uint32_t>(static_cast<uint32_t>((*tt_vec)[t]), token_type_embd_rows_ - 1u)
+                            : 0u;
+                        const float* trow = token_type_embd_host_.data() + static_cast<std::size_t>(tid) * H;
+                        float* dst = eh.data() + static_cast<std::size_t>(base_off + t) * H;
+                        for (uint32_t d = 0u; d < H; ++d) dst[d] += trow[d];
+                    }
+                }
+            };
+            if (inline_P > 0u) apply_pos_tt(0u, inline_P, 0u, nullptr);
+            for (std::size_t j = 0u; j < B; ++j) {
+                const std::vector<int32_t>* tt = (token_type_seqs && (doc_start + j) < token_type_seqs->size())
+                    ? &(*token_type_seqs)[doc_start + j] : nullptr;
+                apply_pos_tt(tail_offs[j], tail_lens[j], P, tt);
+            }
+            if (!embed_ln_w_.empty()) {
+                arch_layernorm_f32_rows(eh.data(), embed_ln_w_.data(),
+                                        embed_ln_b_.empty() ? nullptr : embed_ln_b_.data(),
+                                        eh.data(), total_M, H, ln_eps);
+            }
+            if (dev.info().kind == DeviceKind::Cpu && (*h_or)->host_ptr()) {
+                std::memcpy((*h_or)->host_ptr(), eh.data(), h_bytes);
+            } else {
+                if (!(st = dev.copy_to_device(**h_or, 0u, eh.data(), h_bytes))) return st;
+            }
+        }
+
         // 2. Single-sweep transformer trunk: every linear GEMM runs ONCE across all packed tokens!
-        const bool is_causal = cfg_.is_causal_attn();
-        const bool use_gelu = (cfg_.effective_ffn_act() == ModelConfig::FfnActKind::GeGLU);
         for (uint32_t l = 0u; l < cfg_.num_layers; ++l) {
             const auto& lw = layers_[l];
             const uint32_t hd = (lw.layer_head_dim > 0u) ? lw.layer_head_dim : cfg_.head_dim;
@@ -10329,13 +10392,24 @@ StatusOr<std::vector<float>> TransformerModel::forward_batched_prefix_tails(
             const uint32_t l_sw = cfg_.layer_window(l);
             const float l_scale = (cfg_.attn_scale > 0.0f) ? cfg_.attn_scale : 0.0f;
 
-            // Attention pre-norm + batched Q/K/V projections across ALL total_M tokens
-            if (!(st = dev.op_rmsnorm(s, **h_or, *lw.attn_norm.buf, **norm_or,
-                                      {.rows = total_M, .cols = H, .eps = cfg_.rms_norm_eps,
-                                       .add_one = cfg_.rms_norm_add_one}))) return st;
-            if (!(st = run_linear(dev, nullptr, 0u, **norm_or, lw.wq, **q_or, total_M, Q_dim, H, false))) return st;
-            if (!(st = run_linear(dev, nullptr, 0u, **norm_or, lw.wk, **k_or, total_M, KV_dim, H, true))) return st;
-            if (!(st = run_linear(dev, nullptr, 0u, **norm_or, lw.wv, **v_or, total_M, KV_dim, H, true))) return st;
+            // Attention pre-norm (Pre-LN RMSNorm / Pre-LN LayerNorm / identity for Post-LN & ModernBERT layer 0)
+            Buffer* attn_in = h_or->get();
+            if (!cfg_.post_layernorm) {
+                if (cfg_.use_layernorm && !lw.attn_norm_w.empty()) {
+                    if (!(st = run_layernorm_buf(dev, **h_or, lw.attn_norm_w, lw.attn_norm_b,
+                                                 **norm_or, total_M, H, ln_eps))) return st;
+                    attn_in = norm_or->get();
+                } else if (lw.attn_norm.buf) {
+                    if (!(st = dev.op_rmsnorm(s, **h_or, *lw.attn_norm.buf, **norm_or,
+                                              {.rows = total_M, .cols = H, .eps = cfg_.rms_norm_eps,
+                                               .add_one = cfg_.rms_norm_add_one}))) return st;
+                    attn_in = norm_or->get();
+                }
+            }
+
+            if (!(st = run_linear(dev, nullptr, 0u, *attn_in, lw.wq, **q_or, total_M, Q_dim, H, false))) return st;
+            if (!(st = run_linear(dev, nullptr, 0u, *attn_in, lw.wk, **k_or, total_M, KV_dim, H, true))) return st;
+            if (!(st = run_linear(dev, nullptr, 0u, *attn_in, lw.wv, **v_or, total_M, KV_dim, H, true))) return st;
             if (lw.bq.buf && !(st = dev.op_bias_add(s, *lw.bq.buf, **q_or, {.rows = total_M, .cols = Q_dim}))) return st;
             if (lw.bk.buf && !(st = dev.op_bias_add(s, *lw.bk.buf, **k_or, {.rows = total_M, .cols = KV_dim}))) return st;
             if (lw.bv.buf && !(st = dev.op_bias_add(s, *lw.bv.buf, **v_or, {.rows = total_M, .cols = KV_dim}))) return st;
@@ -10343,98 +10417,226 @@ StatusOr<std::vector<float>> TransformerModel::forward_batched_prefix_tails(
             const std::size_t q_row_b  = static_cast<std::size_t>(Q_dim) * sizeof(float);
             const std::size_t kv_row_b = static_cast<std::size_t>(KV_dim) * sizeof(float);
 
-            // 2a. Inline shared prefix segment [0..P) when running single-chunk (leaves K/V prefix resident in seg_k/seg_v[0..P))
+            auto run_seg_attn = [&](const Buffer& qb, const Buffer& kb, const Buffer& vb, Buffer& ob,
+                                    uint32_t sq, uint32_t skv, uint32_t poff, KVDType kdt) -> Status {
+                if (!is_causal && l_sw > 0u && skv > l_sw && kdt == KVDType::F32) {
+                    // ModernBERT symmetric bidirectional local sliding-window attention (|tq - tk| <= l_sw / 2)
+                    const uint32_t half_w = l_sw / 2u;
+                    const float eff_s = (l_scale > 0.0f) ? l_scale : (1.0f / std::sqrt(static_cast<float>(hd)));
+                    const uint32_t gqa_rep = std::max<uint32_t>(1u, n_heads / std::max<uint32_t>(1u, n_kv_heads));
+                    std::vector<float> qh(static_cast<std::size_t>(sq) * Q_dim);
+                    std::vector<float> kh(static_cast<std::size_t>(skv) * KV_dim);
+                    std::vector<float> vh(static_cast<std::size_t>(skv) * KV_dim);
+                    std::vector<float> oh(static_cast<std::size_t>(sq) * Q_dim, 0.0f);
+                    Status r = dev.copy_from_device(qh.data(), qb, 0u, qh.size() * sizeof(float));
+                    if (!r) return r;
+                    if (!(r = dev.copy_from_device(kh.data(), kb, 0u, kh.size() * sizeof(float)))) return r;
+                    if (!(r = dev.copy_from_device(vh.data(), vb, 0u, vh.size() * sizeof(float)))) return r;
+                    std::vector<float> sc_row(skv);
+                    for (uint32_t tq = 0u; tq < sq; ++tq) {
+                        const uint32_t qp = poff + tq;
+                        const uint32_t lo = (qp > half_w) ? (qp - half_w) : 0u;
+                        const uint32_t hi = std::min<uint32_t>(skv, qp + half_w + 1u);
+                        for (uint32_t h = 0u; h < n_heads; ++h) {
+                            const uint32_t kvh = h / gqa_rep;
+                            const float* qv = qh.data() + (static_cast<std::size_t>(tq) * n_heads + h) * hd;
+                            float mx = -3.402823466e+38f;
+                            for (uint32_t tk = lo; tk < hi; ++tk) {
+                                const float* kv = kh.data() + (static_cast<std::size_t>(tk) * n_kv_heads + kvh) * hd;
+                                float dp = 0.0f;
+                                for (uint32_t d = 0u; d < hd; ++d) dp += qv[d] * kv[d];
+                                dp *= eff_s;
+                                sc_row[tk] = dp;
+                                if (dp > mx) mx = dp;
+                            }
+                            float es = 0.0f;
+                            for (uint32_t tk = lo; tk < hi; ++tk) { sc_row[tk] = std::exp(sc_row[tk] - mx); es += sc_row[tk]; }
+                            const float inv_e = 1.0f / std::max(es, 1e-12f);
+                            float* ov = oh.data() + (static_cast<std::size_t>(tq) * n_heads + h) * hd;
+                            for (uint32_t tk = lo; tk < hi; ++tk) {
+                                const float pr = sc_row[tk] * inv_e;
+                                const float* vv = vh.data() + (static_cast<std::size_t>(tk) * n_kv_heads + kvh) * hd;
+                                for (uint32_t d = 0u; d < hd; ++d) ov[d] += pr * vv[d];
+                            }
+                        }
+                    }
+                    return dev.copy_to_device(ob, 0u, oh.data(), oh.size() * sizeof(float));
+                }
+                return dev.op_attention(s, qb, kb, vb, ob,
+                                        {.seq_q = sq, .seq_kv = skv, .n_heads = n_heads, .n_kv_heads = n_kv_heads,
+                                         .head_dim = hd, .pos_offset = poff, .scale = l_scale,
+                                         .causal = is_causal, .sliding_window = is_causal ? l_sw : 0u,
+                                         .logit_softcap = cfg_.attn_logit_softcapping,
+                                         .kv_dtype = kdt});
+            };
+
+            // 2a. Inline shared prefix segment [0..P)
             if (inline_P > 0u) {
                 if (!(st = dev.copy_buffer(s, **q_or, 0u, **seg_q_or, 0u, inline_P * q_row_b))) return st;
                 if (!(st = dev.copy_buffer(s, **k_or, 0u, **seg_k_or, 0u, inline_P * kv_row_b))) return st;
                 if (!(st = dev.copy_buffer(s, **v_or, 0u, **seg_v_or, 0u, inline_P * kv_row_b))) return st;
-                if (!(st = dev.op_qk_norm_rope(s, **seg_q_or, **seg_k_or, lw.q_norm.buf.get(), lw.k_norm.buf.get(),
-                                               {.tokens = inline_P, .n_q_heads = n_heads, .n_kv_heads = n_kv_heads,
-                                                .head_dim = hd, .pos_offset = 0u, .theta = l_theta,
-                                                .eps = cfg_.rms_norm_eps, .neox_style = cfg_.rope_neox,
-                                                .add_one = cfg_.rms_norm_add_one, .rope_dim = l_rdim,
-                                                .skip_rope = l_nope, .rope_proportional = l_rprop}))) return st;
-                if (!(st = dev.op_attention(s, **seg_q_or, **seg_k_or, **seg_v_or, **seg_o_or,
-                                            {.seq_q = inline_P, .seq_kv = inline_P, .n_heads = n_heads, .n_kv_heads = n_kv_heads,
-                                             .head_dim = hd, .pos_offset = 0u, .scale = l_scale,
-                                             .causal = is_causal, .sliding_window = l_sw,
-                                             .logit_softcap = cfg_.attn_logit_softcapping,
-                                             .kv_dtype = KVDType::F32}))) return st;
+                if (!l_nope || lw.q_norm.buf || lw.k_norm.buf) {
+                    if (!(st = dev.op_qk_norm_rope(s, **seg_q_or, **seg_k_or, lw.q_norm.buf.get(), lw.k_norm.buf.get(),
+                                                   {.tokens = inline_P, .n_q_heads = n_heads, .n_kv_heads = n_kv_heads,
+                                                    .head_dim = hd, .pos_offset = 0u, .theta = l_theta,
+                                                    .eps = cfg_.rms_norm_eps, .neox_style = cfg_.rope_neox,
+                                                    .add_one = cfg_.qk_norm_add_one, .rope_dim = l_rdim,
+                                                    .skip_rope = l_nope, .rope_proportional = l_rprop}))) return st;
+                }
+                if (!(st = run_seg_attn(**seg_q_or, **seg_k_or, **seg_v_or, **seg_o_or, inline_P, inline_P, 0u, KVDType::F32))) return st;
                 if (!(st = dev.copy_buffer(s, **seg_o_or, 0u, **ao_or, 0u, inline_P * q_row_b))) return st;
             }
 
-            // 2b. Per-document tail segments: isolated attention over [prefix (0..P) | tail_j (P..P+L_j)]
+            // 2b. Per-sequence segments: isolated attention over [prefix (0..P) | seq_j (P..P+L_j)]
             for (std::size_t j = 0u; j < B; ++j) {
                 const uint32_t off_t = tail_offs[j];
                 const uint32_t len_t = tail_lens[j];
                 if (!(st = dev.copy_buffer(s, **q_or, off_t * q_row_b, **seg_q_or, 0u, len_t * q_row_b))) return st;
                 if (!(st = dev.copy_buffer(s, **k_or, off_t * kv_row_b, **seg_kt_or, 0u, len_t * kv_row_b))) return st;
-                if (!(st = dev.op_qk_norm_rope(s, **seg_q_or, **seg_kt_or, lw.q_norm.buf.get(), lw.k_norm.buf.get(),
-                                               {.tokens = len_t, .n_q_heads = n_heads, .n_kv_heads = n_kv_heads,
-                                                .head_dim = hd, .pos_offset = P, .theta = l_theta,
-                                                .eps = cfg_.rms_norm_eps, .neox_style = cfg_.rope_neox,
-                                                .add_one = cfg_.rms_norm_add_one, .rope_dim = l_rdim,
-                                                .skip_rope = l_nope, .rope_proportional = l_rprop}))) return st;
+                if (!l_nope || lw.q_norm.buf || lw.k_norm.buf) {
+                    if (!(st = dev.op_qk_norm_rope(s, **seg_q_or, **seg_kt_or, lw.q_norm.buf.get(), lw.k_norm.buf.get(),
+                                                   {.tokens = len_t, .n_q_heads = n_heads, .n_kv_heads = n_kv_heads,
+                                                    .head_dim = hd, .pos_offset = P, .theta = l_theta,
+                                                    .eps = cfg_.rms_norm_eps, .neox_style = cfg_.rope_neox,
+                                                    .add_one = cfg_.qk_norm_add_one, .rope_dim = l_rdim,
+                                                    .skip_rope = l_nope, .rope_proportional = l_rprop}))) return st;
+                }
                 if (use_kv_prefix_multi) {
                     if (!(st = dev.copy_buffer(s, **v_or, off_t * kv_row_b, **seg_v_or, 0u, len_t * kv_row_b))) return st;
                     if (!(st = kv_cache_.append(l, P, len_t, **seg_kt_or, **seg_v_or))) return st;
-                    if (!(st = dev.op_attention(s, **seg_q_or, kv_cache_.k_buffer(l), kv_cache_.v_buffer(l), **seg_o_or,
-                                                {.seq_q = len_t, .seq_kv = P + len_t, .n_heads = n_heads, .n_kv_heads = n_kv_heads,
-                                                 .head_dim = hd, .pos_offset = P, .scale = l_scale,
-                                                 .causal = is_causal, .sliding_window = l_sw,
-                                                 .logit_softcap = cfg_.attn_logit_softcapping,
-                                                 .kv_dtype = kv_cache_.kv_dtype()}))) return st;
+                    if (!(st = run_seg_attn(**seg_q_or, kv_cache_.k_buffer(l), kv_cache_.v_buffer(l), **seg_o_or,
+                                            len_t, P + len_t, P, kv_cache_.kv_dtype()))) return st;
                 } else {
                     if (!(st = dev.copy_buffer(s, **seg_kt_or, 0u, **seg_k_or, P * kv_row_b, len_t * kv_row_b))) return st;
                     if (!(st = dev.copy_buffer(s, **v_or, off_t * kv_row_b, **seg_v_or, P * kv_row_b, len_t * kv_row_b))) return st;
-                    if (!(st = dev.op_attention(s, **seg_q_or, **seg_k_or, **seg_v_or, **seg_o_or,
-                                                {.seq_q = len_t, .seq_kv = P + len_t, .n_heads = n_heads, .n_kv_heads = n_kv_heads,
-                                                 .head_dim = hd, .pos_offset = P, .scale = l_scale,
-                                                 .causal = is_causal, .sliding_window = l_sw,
-                                                 .logit_softcap = cfg_.attn_logit_softcapping,
-                                                 .kv_dtype = KVDType::F32}))) return st;
+                    if (!(st = run_seg_attn(**seg_q_or, **seg_k_or, **seg_v_or, **seg_o_or,
+                                            len_t, P + len_t, P, KVDType::F32))) return st;
                 }
                 if (!(st = dev.copy_buffer(s, **seg_o_or, 0u, **ao_or, off_t * q_row_b, len_t * q_row_b))) return st;
             }
 
-            // O-proj + residual add across ALL total_M tokens
+            // O-proj + residual add (+ optional Post-LN) across ALL total_M tokens
             if (!(st = run_linear(dev, nullptr, 0u, **ao_or, lw.wo, **proj_or, total_M, H, Q_dim))) return st;
             if (lw.bo.buf && !(st = dev.op_bias_add(s, *lw.bo.buf, **proj_or, {.rows = total_M, .cols = H}))) return st;
             if (!(st = dev.op_add(s, **h_or, **proj_or, **h_or, {.count = total_M * H}))) return st;
+            if (cfg_.post_layernorm && !lw.post_attn_norm_w.empty()) {
+                if (!(st = run_layernorm_buf(dev, **h_or, lw.post_attn_norm_w, lw.post_attn_norm_b,
+                                             **h_or, total_M, H, ln_eps))) return st;
+            }
 
-            // FFN norm + batched Gate/Up/SiLU/Down + residual add across ALL total_M tokens
-            if (!(st = dev.op_rmsnorm(s, **h_or, *lw.ffn_norm.buf, **norm_or,
-                                      {.rows = total_M, .cols = H, .eps = cfg_.rms_norm_eps,
-                                       .add_one = cfg_.rms_norm_add_one}))) return st;
-            if (!(st = run_linear(dev, nullptr, 0u, **norm_or, lw.ffn_gate, **gate_or, total_M, FF, H, false))) return st;
-            if (lw.b_ffn_gate.buf && !(st = dev.op_bias_add(s, *lw.b_ffn_gate.buf, **gate_or, {.rows = total_M, .cols = FF}))) return st;
-            if (!(st = run_linear(dev, nullptr, 0u, **norm_or, lw.ffn_up, **up_or, total_M, FF, H, true))) return st;
-            if (lw.b_ffn_up.buf && !(st = dev.op_bias_add(s, *lw.b_ffn_up.buf, **up_or, {.rows = total_M, .cols = FF}))) return st;
-            if (!(st = dev.op_silu_mul(s, **gate_or, **up_or, **gate_or, {.count = total_M * FF, .gelu = use_gelu}))) return st;
-            if (!(st = run_linear(dev, nullptr, 0u, **gate_or, lw.ffn_down, **proj_or, total_M, H, FF))) return st;
+            // FFN norm + batched FFN (SwiGLU/GeGLU OR non-gated GELU) + residual (+ optional Post-LN)
+            Buffer* ffn_in = h_or->get();
+            if (!cfg_.post_layernorm) {
+                if (cfg_.use_layernorm && !lw.ffn_norm_w.empty()) {
+                    if (!(st = run_layernorm_buf(dev, **h_or, lw.ffn_norm_w, lw.ffn_norm_b,
+                                                 **norm_or, total_M, H, ln_eps))) return st;
+                    ffn_in = norm_or->get();
+                } else if (lw.ffn_norm.buf) {
+                    if (!(st = dev.op_rmsnorm(s, **h_or, *lw.ffn_norm.buf, **norm_or,
+                                              {.rows = total_M, .cols = H, .eps = cfg_.rms_norm_eps,
+                                               .add_one = cfg_.rms_norm_add_one}))) return st;
+                    ffn_in = norm_or->get();
+                }
+            }
+            if (lw.ffn_gate.buf) {
+                if (!(st = run_linear(dev, nullptr, 0u, *ffn_in, lw.ffn_gate, **gate_or, total_M, FF, H, false))) return st;
+                if (lw.b_ffn_gate.buf && !(st = dev.op_bias_add(s, *lw.b_ffn_gate.buf, **gate_or, {.rows = total_M, .cols = FF}))) return st;
+                if (!(st = run_linear(dev, nullptr, 0u, *ffn_in, lw.ffn_up, **up_or, total_M, FF, H, true))) return st;
+                if (lw.b_ffn_up.buf && !(st = dev.op_bias_add(s, *lw.b_ffn_up.buf, **up_or, {.rows = total_M, .cols = FF}))) return st;
+                if (!(st = run_gated_act(dev, s, **gate_or, **up_or, **gate_or, static_cast<std::size_t>(total_M) * FF))) return st;
+                if (!(st = run_linear(dev, nullptr, 0u, **gate_or, lw.ffn_down, **proj_or, total_M, H, FF))) return st;
+            } else {
+                // Non-gated 2-linear GELU FFN (BERT / RoBERTa / XLM-R / Jina-v3 / BGE)
+                if (!(st = run_linear(dev, nullptr, 0u, *ffn_in, lw.ffn_up, **up_or, total_M, FF, H, false))) return st;
+                if (lw.b_ffn_up.buf && !(st = dev.op_bias_add(s, *lw.b_ffn_up.buf, **up_or, {.rows = total_M, .cols = FF}))) return st;
+                const std::size_t n_ff = static_cast<std::size_t>(total_M) * FF;
+                if (dev.info().kind == DeviceKind::Cpu && (*up_or)->host_ptr()) {
+                    arch_gelu_f32_inplace(static_cast<float*>((*up_or)->host_ptr()), n_ff, cfg_.ffn_gelu_exact);
+                } else {
+                    std::vector<float> uh(n_ff);
+                    if (!(st = dev.copy_from_device(uh.data(), **up_or, 0u, n_ff * sizeof(float)))) return st;
+                    arch_gelu_f32_inplace(uh.data(), n_ff, cfg_.ffn_gelu_exact);
+                    if (!(st = dev.copy_to_device(**up_or, 0u, uh.data(), n_ff * sizeof(float)))) return st;
+                }
+                if (!(st = run_linear(dev, nullptr, 0u, **up_or, lw.ffn_down, **proj_or, total_M, H, FF))) return st;
+            }
             if (lw.b_ffn_down.buf && !(st = dev.op_bias_add(s, *lw.b_ffn_down.buf, **proj_or, {.rows = total_M, .cols = H}))) return st;
             if (!(st = dev.op_add(s, **h_or, **proj_or, **h_or, {.count = total_M * H}))) return st;
+            if (cfg_.post_layernorm && !lw.post_ffn_norm_w.empty()) {
+                if (!(st = run_layernorm_buf(dev, **h_or, lw.post_ffn_norm_w, lw.post_ffn_norm_b,
+                                             **h_or, total_M, H, ln_eps))) return st;
+            }
         }
 
-        // 3. Gather ONLY the B final-token rows (off_j + len_j - 1), apply output_norm, copy B*H floats to host!
+        // 3. Final output norm + readout (Last / Cls / Mean / All)
         const std::size_t h_row_b = static_cast<std::size_t>(H) * sizeof(float);
-        for (std::size_t j = 0u; j < B; ++j) {
-            const uint32_t last_row = tail_offs[j] + tail_lens[j] - 1u;
-            if (!(st = dev.copy_buffer(s, **h_or, last_row * h_row_b, **lm_h_or, j * h_row_b, h_row_b))) return st;
+        if (readout == PackedReadout::Last || readout == PackedReadout::Cls) {
+            for (std::size_t j = 0u; j < B; ++j) {
+                const uint32_t pick_row = (readout == PackedReadout::Cls)
+                    ? tail_offs[j]
+                    : (tail_offs[j] + tail_lens[j] - 1u);
+                if (!(st = dev.copy_buffer(s, **h_or, pick_row * h_row_b, **lm_h_or, j * h_row_b, h_row_b))) return st;
+            }
+            Buffer* out_buf = lm_h_or->get();
+            if (cfg_.use_layernorm && !output_norm_w_.empty()) {
+                if (!(st = run_layernorm_buf(dev, **lm_h_or, output_norm_w_, output_norm_b_,
+                                             **lm_norm_or, static_cast<uint32_t>(B), H, ln_eps))) return st;
+                out_buf = lm_norm_or->get();
+            } else if (output_norm_.buf) {
+                if (!(st = dev.op_rmsnorm(s, **lm_h_or, *output_norm_.buf, **lm_norm_or,
+                                          {.rows = static_cast<uint32_t>(B), .cols = H, .eps = cfg_.rms_norm_eps,
+                                           .add_one = cfg_.final_norm_add_one}))) return st;
+                out_buf = lm_norm_or->get();
+            }
+            if (!(st = dev.copy_from_device(all_out.data() + doc_start * H, *out_buf, 0u, lm_bytes))) return st;
+        } else {
+            // Mean or All: apply final output norm across all packed rows once, copy to host, then pool/slice
+            Buffer* src_buf = h_or->get();
+            if (cfg_.use_layernorm && !output_norm_w_.empty()) {
+                if (!(st = run_layernorm_buf(dev, **h_or, output_norm_w_, output_norm_b_,
+                                             **norm_or, total_M, H, ln_eps))) return st;
+                src_buf = norm_or->get();
+            } else if (output_norm_.buf) {
+                if (!(st = dev.op_rmsnorm(s, **h_or, *output_norm_.buf, **norm_or,
+                                          {.rows = total_M, .cols = H, .eps = cfg_.rms_norm_eps,
+                                           .add_one = cfg_.final_norm_add_one}))) return st;
+                src_buf = norm_or->get();
+            }
+            std::vector<float> host_chunk(static_cast<std::size_t>(total_M) * H);
+            if (!(st = dev.copy_from_device(host_chunk.data(), *src_buf, 0u, h_bytes))) return st;
+            if (readout == PackedReadout::Mean) {
+                for (std::size_t j = 0u; j < B; ++j) {
+                    const uint32_t off_t = tail_offs[j];
+                    const uint32_t len_t = tail_lens[j];
+                    const float inv = 1.0f / static_cast<float>(len_t);
+                    float* dst = all_out.data() + (doc_start + j) * H;
+                    for (uint32_t t = 0u; t < len_t; ++t) {
+                        const float* row = host_chunk.data() + static_cast<std::size_t>(off_t + t) * H;
+                        for (uint32_t d = 0u; d < H; ++d) dst[d] += row[d] * inv;
+                    }
+                }
+            } else {
+                for (std::size_t j = 0u; j < B; ++j) {
+                    const uint32_t off_t = tail_offs[j];
+                    const uint32_t len_t = tail_lens[j];
+                    std::memcpy(all_out.data() + all_tok_cursor * H,
+                                host_chunk.data() + static_cast<std::size_t>(off_t) * H,
+                                static_cast<std::size_t>(len_t) * H * sizeof(float));
+                    all_tok_cursor += len_t;
+                }
+            }
         }
-        Buffer* out_buf = lm_h_or->get();
-        if (output_norm_.buf) {
-            if (!(st = dev.op_rmsnorm(s, **lm_h_or, *output_norm_.buf, **lm_norm_or,
-                                      {.rows = static_cast<uint32_t>(B), .cols = H, .eps = cfg_.rms_norm_eps,
-                                       .add_one = cfg_.final_norm_add_one}))) return st;
-            out_buf = lm_norm_or->get();
-        }
-        if (!(st = dev.copy_from_device(all_final_rows.data() + doc_start * H, *out_buf, 0u, lm_bytes))) return st;
         doc_start = doc_end;
     }
 
     if (use_kv_prefix_multi) kv_cache_.reset();
-    return all_final_rows;
+    return all_out;
+}
+
+StatusOr<std::vector<float>> TransformerModel::forward_batched_prefix_tails(
+    std::span<const int32_t> prefix_ids,
+    const std::vector<std::vector<int32_t>>& tails) {
+    return forward_batched_packed(prefix_ids, tails, nullptr, PackedReadout::Last);
 }
 
 StatusOr<std::vector<float>> TransformerModel::forward_trunk_final_norm_host(std::span<const int32_t> tokens) {
@@ -10592,6 +10794,110 @@ StatusOr<TransformerModel::EmbedOutput> TransformerModel::embed_ex(
     postprocess_vec(emb);
     out.embedding = std::move(emb);
     return out;
+}
+
+StatusOr<std::vector<TransformerModel::EmbedOutput>> TransformerModel::embed_batch_ex(
+    const std::vector<std::vector<int32_t>>& token_seqs, const EmbedOptions& opts) {
+    if (token_seqs.empty()) return std::vector<EmbedOutput>{};
+    if (token_seqs.size() == 1u || !can_batched_packed_rerank()) {
+        std::vector<EmbedOutput> outs;
+        outs.reserve(token_seqs.size());
+        for (const auto& seq : token_seqs) {
+            auto r = embed_ex(seq, opts);
+            if (!r) return r.status();
+            outs.push_back(std::move(*r));
+        }
+        return outs;
+    }
+
+    const uint32_t kv_cap = kv_cache_.max_seq_len();
+    std::vector<std::vector<int32_t>> eff_seqs;
+    eff_seqs.reserve(token_seqs.size());
+    for (const auto& tokens : token_seqs) {
+        if (tokens.empty()) {
+            return Status::invalid_argument("embed_batch_ex() received empty token sequence");
+        }
+        std::vector<int32_t> eff_tokens(tokens.begin(), tokens.end());
+        const bool want_eos = opts.append_eos && cfg_.append_eos_for_embed && cfg_.eos_token_id >= 0 &&
+                              eff_tokens.back() != cfg_.eos_token_id;
+        if (kv_cap > 0u) {
+            const std::size_t max_body = want_eos ? (kv_cap > 1u ? static_cast<std::size_t>(kv_cap - 1u) : 1u)
+                                                  : static_cast<std::size_t>(kv_cap);
+            if (eff_tokens.size() > max_body) {
+                const int32_t tail_tok = eff_tokens.back();
+                eff_tokens.resize(max_body);
+                if (!want_eos && cfg_.use_bidirectional_attn && max_body >= 2u) {
+                    eff_tokens.back() = tail_tok;
+                }
+            }
+        }
+        if (want_eos && (kv_cap == 0u || eff_tokens.size() < kv_cap)) {
+            eff_tokens.push_back(cfg_.eos_token_id);
+        }
+        eff_seqs.push_back(std::move(eff_tokens));
+    }
+
+    const auto eff_pool = (opts.pooling != ModelConfig::PoolingType::Auto)
+                              ? opts.pooling
+                              : cfg_.effective_pooling_type();
+    const bool want_norm = (opts.normalize >= 0) ? (opts.normalize != 0) : cfg_.embed_normalize;
+    const uint32_t mrl_dim = (opts.dimensions > 0u) ? opts.dimensions : cfg_.default_embed_dim;
+    const uint32_t H = cfg_.hidden_size;
+
+    PackedReadout ro = PackedReadout::Mean;
+    if (eff_pool == ModelConfig::PoolingType::Cls) ro = PackedReadout::Cls;
+    else if (eff_pool == ModelConfig::PoolingType::Last) ro = PackedReadout::Last;
+    else if (eff_pool == ModelConfig::PoolingType::None) ro = PackedReadout::All;
+
+    const int32_t prev_task = active_task_id_;
+    active_task_id_ = resolve_task_id(opts.task);
+    auto rows_or = forward_batched_packed({}, eff_seqs, nullptr, ro);
+    active_task_id_ = prev_task;
+    if (!rows_or) return rows_or.status();
+    const auto& rows = *rows_or;
+
+    auto postprocess_vec = [&](std::vector<float>& v) {
+        if (dense_head_.active && v.size() == dense_head_.in_dim) {
+            std::vector<float> proj(dense_head_.out_dim);
+            arch_linear_vec_f32(v.data(), dense_head_.w.data(),
+                                dense_head_.b.empty() ? nullptr : dense_head_.b.data(),
+                                proj.data(), dense_head_.out_dim, dense_head_.in_dim);
+            if (dense_head_.use_tanh) {
+                for (float& x : proj) x = std::tanh(x);
+            }
+            v = std::move(proj);
+        }
+        if (mrl_dim > 0u && mrl_dim < v.size()) {
+            v.resize(mrl_dim);
+        }
+        if (want_norm) {
+            arch_l2_normalize(v);
+        }
+    };
+
+    std::vector<EmbedOutput> outs(eff_seqs.size());
+    std::size_t tok_cursor = 0u;
+    for (std::size_t i = 0u; i < eff_seqs.size(); ++i) {
+        auto& out = outs[i];
+        out.num_tokens = static_cast<uint32_t>(eff_seqs[i].size());
+        if (eff_pool == ModelConfig::PoolingType::None) {
+            out.token_embeddings.resize(out.num_tokens);
+            for (uint32_t t = 0u; t < out.num_tokens; ++t) {
+                const float* row = rows.data() + (tok_cursor + t) * H;
+                std::vector<float> v(row, row + H);
+                postprocess_vec(v);
+                out.token_embeddings[t] = std::move(v);
+            }
+            if (!out.token_embeddings.empty()) out.embedding = out.token_embeddings.back();
+            tok_cursor += out.num_tokens;
+        } else {
+            const float* row = rows.data() + i * H;
+            std::vector<float> emb(row, row + H);
+            postprocess_vec(emb);
+            out.embedding = std::move(emb);
+        }
+    }
+    return outs;
 }
 
 StatusOr<std::vector<float>> TransformerModel::embed(std::span<const int32_t> tokens) {
@@ -11027,14 +11333,16 @@ StatusOr<TransformerModel::RerankOutput> TransformerModel::rerank(
         const bool roberta_double_sep = (cfg_.arch == "roberta" || cfg_.arch == "xlm-roberta" || cfg_.arch == "jina_v3") &&
                                         tokenizer_.valid() && tokenizer_.token_to_id("[SEP]") < 0 && sep_tok >= 0;
         const uint32_t H = cfg_.hidden_size;
+        std::vector<std::vector<int32_t>> pair_ids(documents.size());
+        std::vector<std::vector<int32_t>> pair_segs(documents.size());
+        const auto qids_shared = cfg_.use_bidirectional_attn ? encode_str(query, false) : std::vector<int32_t>{};
         for (std::size_t i = 0u; i < documents.size(); ++i) {
-            std::vector<int32_t> ids;
-            std::vector<int32_t> segs;
+            auto& ids = pair_ids[i];
+            auto& segs = pair_segs[i];
             if (cfg_.use_bidirectional_attn) {
-                auto qids = encode_str(query, false);
                 auto dids = encode_str(documents[i], false);
                 if (cls_tok >= 0) { ids.push_back(cls_tok); segs.push_back(0); }
-                for (int32_t id : qids) { ids.push_back(id); segs.push_back(0); }
+                for (int32_t id : qids_shared) { ids.push_back(id); segs.push_back(0); }
                 if (sep_tok >= 0) {
                     ids.push_back(sep_tok); segs.push_back(0);
                     if (roberta_double_sep) { ids.push_back(sep_tok); segs.push_back(0); }
@@ -11056,14 +11364,9 @@ StatusOr<TransformerModel::RerankOutput> TransformerModel::rerank(
                 if (segs.size() > eff_max_len) segs.resize(eff_max_len);
             }
             out.total_tokens += static_cast<uint32_t>(ids.size());
-            active_token_type_ids_ = cfg_.has_token_type_emb ? segs : std::vector<int32_t>{};
-            auto host_h_or = forward_trunk_final_norm_host(ids);
-            active_token_type_ids_.clear();
-            if (!host_h_or) return host_h_or.status();
-            const auto& hh = *host_h_or;
-            const std::size_t pool_idx = cfg_.use_bidirectional_attn ? 0u : (ids.size() - 1u);
-            std::vector<float> feat(hh.data() + pool_idx * H, hh.data() + (pool_idx + 1u) * H);
+        }
 
+        auto score_cls_feat = [&](std::size_t i, std::vector<float> feat) {
             if (cls_head_.roberta_style) {
                 if (!cls_head_.dense_w.empty()) {
                     std::vector<float> mid(cls_head_.hid_dim);
@@ -11094,65 +11397,78 @@ StatusOr<TransformerModel::RerankOutput> TransformerModel::rerank(
                 raw_scores[i] = logits[0];
                 scores[i] = opts.apply_sigmoid ? arch_sigmoid_f32(logits[0]) : logits[0];
             }
+        };
+
+        if (documents.size() > 1u && can_batched_packed_rerank()) {
+            const PackedReadout ro = cfg_.use_bidirectional_attn ? PackedReadout::Cls : PackedReadout::Last;
+            auto rows_or = forward_batched_packed({}, pair_ids, cfg_.has_token_type_emb ? &pair_segs : nullptr, ro);
+            if (!rows_or) return rows_or.status();
+            for (std::size_t i = 0u; i < documents.size(); ++i) {
+                score_cls_feat(i, std::vector<float>(rows_or->data() + i * H, rows_or->data() + (i + 1u) * H));
+            }
+        } else {
+            for (std::size_t i = 0u; i < documents.size(); ++i) {
+                active_token_type_ids_ = cfg_.has_token_type_emb ? pair_segs[i] : std::vector<int32_t>{};
+                auto host_h_or = forward_trunk_final_norm_host(pair_ids[i]);
+                active_token_type_ids_.clear();
+                if (!host_h_or) return host_h_or.status();
+                const auto& hh = *host_h_or;
+                const std::size_t pool_idx = cfg_.use_bidirectional_attn ? 0u : (pair_ids[i].size() - 1u);
+                score_cls_feat(i, std::vector<float>(hh.data() + pool_idx * H, hh.data() + (pool_idx + 1u) * H));
+            }
         }
     } else {
-        // BiEncoder fallback: embed query and each document and compute cosine similarity
+        // BiEncoder fallback: embed query and batch-embed all documents (works for ALL pooling modes,
+        // architectures, 2_Dense heads, MRL dims, and Jina-v3 task LoRAs!)
         std::string q_text = std::string(query);
         if (!opts.instruction.empty()) {
             q_text = "Instruct: " + opts.instruction + "\nQuery: " + q_text;
         }
-        const bool can_batch_bi = (documents.size() > 1u && can_batched_packed_rerank() &&
-                                   cfg_.effective_pooling_type() == ModelConfig::PoolingType::Last &&
-                                   !cfg_.use_bidirectional_attn && !dense_head_.active &&
-                                   opts.task.empty() && cfg_.lora_task_names.empty());
-        if (can_batch_bi) {
-            auto prep_embed_ids = [&](std::string_view txt) -> std::vector<int32_t> {
-                auto ids = encode_str(txt, true);
-                const bool want_eos = cfg_.append_eos_for_embed && cfg_.eos_token_id >= 0 &&
-                                      ids.back() != cfg_.eos_token_id;
-                if (eff_max_len > 0u) {
-                    const std::size_t max_body = want_eos ? (eff_max_len > 1u ? eff_max_len - 1u : 1u) : eff_max_len;
-                    if (ids.size() > max_body) ids.resize(max_body);
-                }
-                if (want_eos && (eff_max_len == 0u || ids.size() < eff_max_len)) ids.push_back(cfg_.eos_token_id);
-                return ids;
-            };
-            std::vector<std::vector<int32_t>> seqs;
-            seqs.reserve(documents.size() + 1u);
-            seqs.push_back(prep_embed_ids(q_text));
-            for (const auto& doc : documents) seqs.push_back(prep_embed_ids(doc));
-            for (const auto& sq : seqs) out.total_tokens += static_cast<uint32_t>(sq.size());
-            auto rows_or = forward_batched_prefix_tails({}, seqs);
-            if (!rows_or) return rows_or.status();
-            const uint32_t H = cfg_.hidden_size;
-            const uint32_t dim = (cfg_.default_embed_dim > 0u && cfg_.default_embed_dim < H) ? cfg_.default_embed_dim : H;
-            std::vector<float> q_vec(rows_or->data(), rows_or->data() + dim);
-            if (cfg_.embed_normalize) arch_l2_normalize(q_vec);
+        EmbedOptions q_opts;
+        q_opts.task = !opts.task.empty() ? opts.task
+            : (!cfg_.lora_task_names.empty() ? "retrieval.query" : "");
+        EmbedOptions d_opts;
+        d_opts.task = !cfg_.lora_task_names.empty() ? "retrieval.passage" : "";
+
+        const bool add_bos_bi = !cfg_.use_bidirectional_attn;
+        auto q_ids = encode_str(q_text, add_bos_bi);
+        if (eff_max_len > 0u && q_ids.size() > eff_max_len) q_ids.resize(eff_max_len);
+        std::vector<std::vector<int32_t>> d_seqs;
+        d_seqs.reserve(documents.size());
+        for (const auto& doc : documents) {
+            auto d_ids = encode_str(doc, add_bos_bi);
+            if (eff_max_len > 0u && d_ids.size() > eff_max_len) d_ids.resize(eff_max_len);
+            d_seqs.push_back(std::move(d_ids));
+        }
+
+        if (q_opts.task == d_opts.task) {
+            // Same task (or no task LoRA): pack query + all documents into ONE batched sweep!
+            std::vector<std::vector<int32_t>> all_seqs;
+            all_seqs.reserve(documents.size() + 1u);
+            all_seqs.push_back(std::move(q_ids));
+            for (auto& ds : d_seqs) all_seqs.push_back(std::move(ds));
+            auto embs_or = embed_batch_ex(all_seqs, q_opts);
+            if (!embs_or) return embs_or.status();
+            for (const auto& e : *embs_or) out.total_tokens += e.num_tokens;
+            const auto& q_vec = (*embs_or)[0].embedding;
             for (std::size_t i = 0u; i < documents.size(); ++i) {
-                std::vector<float> d_vec(rows_or->data() + (i + 1u) * H, rows_or->data() + (i + 1u) * H + dim);
-                if (cfg_.embed_normalize) arch_l2_normalize(d_vec);
-                const float cs = arch_cosine_similarity(q_vec.data(), d_vec.data(), dim);
+                const auto& d_vec = (*embs_or)[i + 1u].embedding;
+                const float cs = arch_cosine_similarity(q_vec.data(), d_vec.data(),
+                                                        std::min(q_vec.size(), d_vec.size()));
                 scores[i] = cs;
                 raw_scores[i] = cs;
             }
         } else {
-            EmbedOptions q_opts;
-            q_opts.task = !opts.task.empty() ? opts.task
-                : (!cfg_.lora_task_names.empty() ? "retrieval.query" : "");
-            auto q_ids = encode_str(q_text, !cfg_.use_bidirectional_attn);
-            out.total_tokens += static_cast<uint32_t>(q_ids.size());
+            // Distinct query/passage task LoRAs (e.g. Jina-v3): 1 call for query + 1 packed batch for all docs!
             auto q_emb = embed_ex(q_ids, q_opts);
             if (!q_emb) return q_emb.status();
-
-            EmbedOptions d_opts;
-            d_opts.task = !cfg_.lora_task_names.empty() ? "retrieval.passage" : "";
+            out.total_tokens += q_emb->num_tokens;
+            auto d_embs = embed_batch_ex(d_seqs, d_opts);
+            if (!d_embs) return d_embs.status();
             for (std::size_t i = 0u; i < documents.size(); ++i) {
-                auto d_ids = encode_str(documents[i], !cfg_.use_bidirectional_attn);
-                out.total_tokens += static_cast<uint32_t>(d_ids.size());
-                auto d_emb = embed_ex(d_ids, d_opts);
-                if (!d_emb) return d_emb.status();
-                const float cs = arch_cosine_similarity(q_emb->embedding.data(), d_emb->embedding.data(),
-                                                        std::min(q_emb->embedding.size(), d_emb->embedding.size()));
+                out.total_tokens += (*d_embs)[i].num_tokens;
+                const float cs = arch_cosine_similarity(q_emb->embedding.data(), (*d_embs)[i].embedding.data(),
+                                                        std::min(q_emb->embedding.size(), (*d_embs)[i].embedding.size()));
                 scores[i] = cs;
                 raw_scores[i] = cs;
             }
