@@ -304,6 +304,56 @@ void print_devices_table(const si::DeviceRegistry& reg, bool probed) {
 
 } // namespace
 
+
+si::Device* resolve_multimodal_device(si::Device* embed_dev, si::DeviceRegistry& registry,
+                                      const std::vector<si::Device*>& fallback_devs) {
+    if (const char* vd = std::getenv("SI_VISION_DEVICE"); vd && *vd) {
+        if (si::Device* d = registry.find_device(vd)) return d;
+    }
+    if (embed_dev && embed_dev->info().kind != si::DeviceKind::Cpu) {
+        const std::size_t fb = embed_dev->query_free_mem_bytes();
+        if (fb == 0u || fb >= (2048ull << 20)) return embed_dev;
+    }
+    if (si::Device* cpu = registry.find_device("cpu:0")) return cpu;
+    return embed_dev ? embed_dev : (fallback_devs.empty() ? nullptr : fallback_devs.front());
+}
+
+bool attach_multimodal_encoders(si::TransformerModel& model, const si::ModelArchive& ar,
+                                si::Device* embed_dev, si::DeviceRegistry& registry,
+                                const std::vector<si::Device*>& fallback_devs,
+                                const std::string& mmproj_path) {
+    si::Device* mdev = resolve_multimodal_device(embed_dev, registry, fallback_devs);
+    if (!mmproj_path.empty()) {
+        if (!mdev) { std::cerr << "No device available for --mmproj\n"; return false; }
+        bool loaded_any = false;
+        auto venc_or = si::VisionEncoder::load(mmproj_path, *mdev);
+        if (venc_or) { model.set_vision_encoder(std::move(*venc_or)); loaded_any = true; }
+        auto aenc_or = si::AudioEncoder::load(mmproj_path, *mdev);
+        if (aenc_or) { model.set_audio_encoder(std::move(*aenc_or)); loaded_any = true; }
+        if (!loaded_any) {
+            std::cerr << "Multimodal (--mmproj) load failed: vision=(" << venc_or.status().to_string()
+                      << "), audio=(" << aenc_or.status().to_string() << ")\n";
+            return false;
+        }
+        return true;
+    }
+    if (mdev) {
+        if (!model.has_vision() && si::VisionEncoder::archive_has_vision_tower(ar)) {
+            auto venc_or = si::VisionEncoder::load_embedded(ar, *mdev);
+            if (venc_or) model.set_vision_encoder(std::move(*venc_or));
+            else std::cerr << "Warning: embedded VisionEncoder load failed on " << mdev->info().id
+                           << ": " << venc_or.status().to_string() << "\n";
+        }
+        if (!model.has_audio() && si::AudioEncoder::archive_has_audio_tower(ar)) {
+            auto aenc_or = si::AudioEncoder::load_embedded(ar, *mdev);
+            if (aenc_or) model.set_audio_encoder(std::move(*aenc_or));
+            else std::cerr << "Warning: embedded AudioEncoder load failed on " << mdev->info().id
+                           << ": " << aenc_or.status().to_string() << "\n";
+        }
+    }
+    return true;
+}
+
 int main(int argc, char** argv) {
     bool show_devices = false;
     bool json_output = false;
@@ -693,54 +743,7 @@ int main(int argc, char** argv) {
                 if (!stem.empty()) return stem;
                 return fallback.empty() ? std::string("model") : fallback;
             };
-            // Attach external --mmproj OR fall back to CPU for embedded vision when GPU VRAM was tight
-            auto resolve_vision_dev = [&]() -> si::Device* {
-                if (const char* vd = std::getenv("SI_VISION_DEVICE"); vd && *vd) {
-                    if (si::Device* d = registry.find_device(vd)) return d;
-                }
-                if (plan_or->embed_device && plan_or->embed_device->info().kind != si::DeviceKind::Cpu) {
-                    const std::size_t fb = plan_or->embed_device->query_free_mem_bytes();
-                    if (fb == 0u || fb >= (2048ull << 20)) return plan_or->embed_device;
-                }
-                if (si::Device* cpu = registry.find_device("cpu:0")) return cpu;
-                return plan_or->embed_device ? plan_or->embed_device : cands.front();
-            };
-            if (!mmproj_path.empty()) {
-                si::Device* vdev = resolve_vision_dev();
-                bool loaded_any = false;
-                auto venc_or = si::VisionEncoder::load(mmproj_path, *vdev);
-                if (venc_or) {
-                    (*m_or)->set_vision_encoder(std::move(*venc_or));
-                    loaded_any = true;
-                }
-                auto aenc_or = si::AudioEncoder::load(mmproj_path, *vdev);
-                if (aenc_or) {
-                    (*m_or)->set_audio_encoder(std::move(*aenc_or));
-                    loaded_any = true;
-                }
-                if (!loaded_any) {
-                    std::cerr << "Multimodal (--mmproj) load failed: vision=(" << venc_or.status().to_string()
-                              << "), audio=(" << aenc_or.status().to_string() << ")\n";
-                    return 1;
-                }
-            } else {
-                if (!(*m_or)->has_vision() && si::VisionEncoder::archive_has_vision_tower(**ar_or)) {
-                    if (si::Device* vdev = resolve_vision_dev()) {
-                        auto venc_or = si::VisionEncoder::load_embedded(**ar_or, *vdev);
-                        if (venc_or) (*m_or)->set_vision_encoder(std::move(*venc_or));
-                        else std::cerr << "Warning: embedded VisionEncoder load failed on " << vdev->info().id
-                                       << ": " << venc_or.status().to_string() << "\n";
-                    }
-                }
-                if (!(*m_or)->has_audio() && si::AudioEncoder::archive_has_audio_tower(**ar_or)) {
-                    if (si::Device* adev = resolve_vision_dev()) {
-                        auto aenc_or = si::AudioEncoder::load_embedded(**ar_or, *adev);
-                        if (aenc_or) (*m_or)->set_audio_encoder(std::move(*aenc_or));
-                        else std::cerr << "Warning: embedded AudioEncoder load failed on " << adev->info().id
-                                       << ": " << aenc_or.status().to_string() << "\n";
-                    }
-                }
-            }
+            if (!attach_multimodal_encoders(**m_or, **ar_or, plan_or->embed_device, registry, cands, mmproj_path)) return 1;
 
             const std::string mid = !model_alias.empty()
                                         ? model_alias
@@ -1050,41 +1053,7 @@ int main(int argc, char** argv) {
     }
 
     if (!image_paths.empty() || !audio_paths.empty() || !video_frame_paths.empty()) {
-        auto resolve_cli_vdev = [&]() -> si::Device* {
-            if (const char* vd = std::getenv("SI_VISION_DEVICE"); vd && *vd) {
-                if (si::Device* d = registry.find_device(vd)) return d;
-            }
-            if (plan_or->embed_device && plan_or->embed_device->info().kind != si::DeviceKind::Cpu) {
-                const std::size_t fb = plan_or->embed_device->query_free_mem_bytes();
-                if (fb == 0u || fb >= (2048ull << 20)) return plan_or->embed_device;
-            }
-            if (si::Device* cpu = registry.find_device("cpu:0")) return cpu;
-            return plan_or->embed_device ? plan_or->embed_device : candidates.front();
-        };
-        if (!mmproj_path.empty()) {
-            si::Device* vdev = resolve_cli_vdev();
-            bool loaded_any = false;
-            auto venc_or = si::VisionEncoder::load(mmproj_path, *vdev);
-            if (venc_or) { model.set_vision_encoder(std::move(*venc_or)); loaded_any = true; }
-            auto aenc_or = si::AudioEncoder::load(mmproj_path, *vdev);
-            if (aenc_or) { model.set_audio_encoder(std::move(*aenc_or)); loaded_any = true; }
-            if (!loaded_any) {
-                std::cerr << "Multimodal (--mmproj) load failed: vision=(" << venc_or.status().to_string()
-                          << "), audio=(" << aenc_or.status().to_string() << ")\n";
-                return 1;
-            }
-        } else {
-            if (!model.has_vision() && si::VisionEncoder::archive_has_vision_tower(ar)) {
-                si::Device* vdev = resolve_cli_vdev();
-                auto venc_or = si::VisionEncoder::load_embedded(ar, *vdev);
-                if (venc_or) model.set_vision_encoder(std::move(*venc_or));
-            }
-            if (!model.has_audio() && si::AudioEncoder::archive_has_audio_tower(ar)) {
-                si::Device* adev = resolve_cli_vdev();
-                auto aenc_or = si::AudioEncoder::load_embedded(ar, *adev);
-                if (aenc_or) model.set_audio_encoder(std::move(*aenc_or));
-            }
-        }
+        if (!attach_multimodal_encoders(model, ar, plan_or->embed_device, registry, candidates, mmproj_path)) return 1;
         if ((!image_paths.empty() || !video_frame_paths.empty()) && !model.has_vision()) {
             std::cerr << "Model has no embedded vision tower; pass --mmproj <path>\n";
             return 1;

@@ -1315,6 +1315,8 @@ private:
     bool score_yes_no_cached(const float* normed_h, int32_t yes_id, int32_t no_id,
                              float& out_yes, float& out_no) const noexcept;
     int32_t resolve_task_id(std::string_view task) const noexcept;
+    std::vector<int32_t> prepare_embed_tokens(std::span<const int32_t> tokens, const EmbedOptions& opts) const;
+    void postprocess_embed_vec(std::vector<float>& v, const EmbedOptions& opts) const;
 
     std::unique_ptr<VisionEncoder> vision_encoder_;
     std::unique_ptr<AudioEncoder> audio_encoder_;
