@@ -1592,6 +1592,12 @@ void ApiRouter::handle_rerank(const HttpRequest& req, HttpResponseWriter& res) {
     if (const auto* rd = j.find("return_documents"); rd && rd->is_bool()) {
         rreq.return_documents = rd->as_bool();
     }
+    if (const auto* rs = j.find("raw_scores"); rs && rs->is_bool()) {
+        rreq.raw_scores = rs->as_bool();
+    }
+    if (const auto* ml = j.find("max_length"); ml && ml->is_number() && ml->as_int() > 0) {
+        rreq.max_length = static_cast<uint32_t>(ml->as_int());
+    }
     if (const auto* ins = j.find("instruction"); ins && ins->is_string()) {
         rreq.instruction = ins->as_string();
     }
@@ -1614,7 +1620,8 @@ void ApiRouter::handle_rerank(const HttpRequest& req, HttpResponseWriter& res) {
         if (i > 0) ss << ",";
         const auto& item = out.results[i];
         ss << R"({"index":)" << item.index
-           << R"(,"relevance_score":)" << std::fixed << std::setprecision(6) << item.score;
+           << R"(,"relevance_score":)" << std::fixed << std::setprecision(6) << item.score
+           << R"(,"raw_score":)" << std::fixed << std::setprecision(6) << item.raw_score;
         if (ret_docs && item.index < docs_copy.size()) {
             ss << R"(,"document":{"text":")" << json_esc(docs_copy[item.index]) << R"("})";
         }

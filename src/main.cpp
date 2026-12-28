@@ -79,14 +79,18 @@ void print_usage() {
         << "  --inspect <path>      Inspect model (GGUF/Safetensors/vLLM/MXFP4/EXL3/BnB/.rad/.strata/.basalt/.onnx/.pt) & placement\n"
         << "  --model <path>        Load model (GGUF, Safetensors/vLLM/MXFP4/EXL3/BnB/MLX, .rad, .strata, .basalt, .onnx, .pt)\n"
         << "  --alias <name>        Served model ID alias (with --serve)\n"
-        << "  --embed-model <path>  Optional secondary embedding model for fleet routing\n"
-        << "  --embed-devices <csv> Target device IDs for the embedding model\n"
-        << "  --rerank-model <path> Optional secondary reranker model for /v1/rerank fleet routing\n"
-        << "  --rerank-devices <c>  Target device IDs for the reranker model\n"
-        << "  --embed               Run CLI embedding mode on --prompt (prints JSON vector)\n"
+        << "  --embed-model [a=]<p> Dedicated embedding model for /v1/embeddings (repeatable)\n"
+        << "  --embed-alias <name>  Alias for --embed-model when not using alias=path\n"
+        << "  --embed-devices <csv> Target device IDs for the embedding model(s)\n"
+        << "  --rerank-model [a=]<p> Dedicated reranker model for /v1/rerank (repeatable)\n"
+        << "  --rerank-alias <name> Alias for --rerank-model when not using alias=path\n"
+        << "  --rerank-devices <c>  Target device IDs for the reranker model(s)\n"
+        << "  --embed               Run CLI embedding mode on --prompt (or --query) (prints JSON vector)\n"
         << "  --rerank              Run CLI reranking mode on --query and --doc <text> (repeatable)\n"
-        << "  --query <text>        Query text for --rerank\n"
+        << "  --query <text>        Query text for --rerank (or --embed)\n"
         << "  --doc <text>          Candidate document for --rerank (may be passed multiple times)\n"
+        << "  --raw-scores          Return raw pre-sigmoid log-odds scores for --rerank\n"
+        << "  --max-length <N>      Optional per-pair/per-block token limit for --rerank\n"
         << "  --pooling <mode>      Pooling mode for --embed: auto, mean, cls, last, none\n"
         << "  --dimensions <N>      Matryoshka (MRL) embedding truncation dimension\n"
         << "  --task <name>         Task LoRA adapter name (e.g. retrieval.query for Jina-v3)\n"
@@ -313,12 +317,16 @@ int main(int argc, char** argv) {
     std::string inspect_path;
     std::string model_path;
     std::string model_alias;
-    std::string embed_model_path;
+    std::vector<std::string> embed_model_specs;
+    std::string embed_alias;
     std::string embed_devices_csv;
-    std::string rerank_model_path;
+    std::vector<std::string> rerank_model_specs;
+    std::string rerank_alias;
     std::string rerank_devices_csv;
     bool cli_embed_mode = false;
     bool cli_rerank_mode = false;
+    bool cli_raw_scores = false;
+    uint32_t cli_max_length = 0u;
     std::string cli_query;
     std::vector<std::string> cli_docs;
     std::string cli_pooling;
@@ -388,17 +396,25 @@ int main(int argc, char** argv) {
         } else if (arg == "--alias" && i + 1 < argc) {
             model_alias = argv[++i];
         } else if (arg == "--embed-model" && i + 1 < argc) {
-            embed_model_path = argv[++i];
+            embed_model_specs.push_back(argv[++i]);
+        } else if (arg == "--embed-alias" && i + 1 < argc) {
+            embed_alias = argv[++i];
         } else if (arg == "--embed-devices" && i + 1 < argc) {
             embed_devices_csv = argv[++i];
         } else if (arg == "--rerank-model" && i + 1 < argc) {
-            rerank_model_path = argv[++i];
+            rerank_model_specs.push_back(argv[++i]);
+        } else if (arg == "--rerank-alias" && i + 1 < argc) {
+            rerank_alias = argv[++i];
         } else if (arg == "--rerank-devices" && i + 1 < argc) {
             rerank_devices_csv = argv[++i];
         } else if (arg == "--embed") {
             cli_embed_mode = true;
         } else if (arg == "--rerank") {
             cli_rerank_mode = true;
+        } else if (arg == "--raw-scores") {
+            cli_raw_scores = true;
+        } else if (arg == "--max-length" && i + 1 < argc) {
+            cli_max_length = static_cast<uint32_t>(std::stoul(argv[++i]));
         } else if (arg == "--query" && i + 1 < argc) {
             cli_query = argv[++i];
         } else if (arg == "--doc" && i + 1 < argc) {
@@ -679,15 +695,37 @@ int main(int argc, char** argv) {
                 return 1;
             }
         }
-        if (!embed_model_path.empty()) {
-            auto ear_or = si::load_model_archive(embed_model_path);
+        auto parse_spec_alias_path = [](const std::string& spec, const std::string& explicit_alias,
+                                        const std::string& fallback_name) -> std::pair<std::string, std::string> {
+            std::string al;
+            std::string path = spec;
+            const auto eq = spec.find('=');
+            if (eq != std::string::npos && eq > 0 && !std::filesystem::exists(spec)) {
+                al = spec.substr(0, eq);
+                path = spec.substr(eq + 1);
+            }
+            if (al.empty() && !explicit_alias.empty()) al = explicit_alias;
+            if (al.empty()) {
+                std::string cleaned = path;
+                while (cleaned.size() > 1 && cleaned.back() == '/') cleaned.pop_back();
+                al = std::filesystem::path(cleaned).stem().string();
+                if (al.empty()) al = fallback_name;
+            }
+            return {al, path};
+        };
+
+        for (std::size_t ei = 0; ei < embed_model_specs.size(); ++ei) {
+            const std::string use_al = (ei == 0 && !embed_alias.empty()) ? embed_alias
+                : (ei == 0 && model_path.empty() && rerank_model_specs.empty() ? model_alias : std::string{});
+            auto [eid, epath] = parse_spec_alias_path(embed_model_specs[ei], use_al, "embeddings");
+            auto ear_or = si::load_model_archive(epath);
             if (!ear_or) {
-                std::cerr << "Failed to load embedding model: " << ear_or.status().to_string() << "\n";
+                std::cerr << "Failed to load embedding model '" << epath << "': " << ear_or.status().to_string() << "\n";
                 return 1;
             }
             std::vector<si::Device*> ecands;
             si::PlacementOptions epopts{};
-            if (!resolve_candidates_and_opts(embed_devices_csv, "", ecands, epopts)) return 1;
+            if (!resolve_candidates_and_opts(embed_devices_csv.empty() ? devices_use_csv : embed_devices_csv, "", ecands, epopts)) return 1;
             auto eplan_or = si::PlacementPlanner::plan((*ear_or)->config, ecands, epopts);
             if (!eplan_or) {
                 std::cerr << "Embedding placement failed: " << eplan_or.status().to_string() << "\n";
@@ -698,9 +736,6 @@ int main(int argc, char** argv) {
                 std::cerr << "Embedding load failed: " << em_or.status().to_string() << "\n";
                 return 1;
             }
-            std::string cleaned_ep = embed_model_path;
-            while (cleaned_ep.size() > 1 && cleaned_ep.back() == '/') cleaned_ep.pop_back();
-            const std::string eid = std::filesystem::path(cleaned_ep).stem().string();
             std::cout << "Loaded embedding model '" << eid << "'\n" << eplan_or->summary();
             st = scheduler.add_model(eid, "embeddings", std::move(*em_or));
             if (!st) {
@@ -708,15 +743,18 @@ int main(int argc, char** argv) {
                 return 1;
             }
         }
-        if (!rerank_model_path.empty()) {
-            auto rar_or = si::load_model_archive(rerank_model_path);
+        for (std::size_t ri = 0; ri < rerank_model_specs.size(); ++ri) {
+            const std::string use_al = (ri == 0 && !rerank_alias.empty()) ? rerank_alias
+                : (ri == 0 && model_path.empty() && embed_model_specs.empty() ? model_alias : std::string{});
+            auto [rid, rpath] = parse_spec_alias_path(rerank_model_specs[ri], use_al, "rerank");
+            auto rar_or = si::load_model_archive(rpath);
             if (!rar_or) {
-                std::cerr << "Failed to load reranker model: " << rar_or.status().to_string() << "\n";
+                std::cerr << "Failed to load reranker model '" << rpath << "': " << rar_or.status().to_string() << "\n";
                 return 1;
             }
             std::vector<si::Device*> rcands;
             si::PlacementOptions rpopts{};
-            if (!resolve_candidates_and_opts(rerank_devices_csv, "", rcands, rpopts)) return 1;
+            if (!resolve_candidates_and_opts(rerank_devices_csv.empty() ? devices_use_csv : rerank_devices_csv, "", rcands, rpopts)) return 1;
             auto rplan_or = si::PlacementPlanner::plan((*rar_or)->config, rcands, rpopts);
             if (!rplan_or) {
                 std::cerr << "Reranker placement failed: " << rplan_or.status().to_string() << "\n";
@@ -727,9 +765,6 @@ int main(int argc, char** argv) {
                 std::cerr << "Reranker load failed: " << rm_or.status().to_string() << "\n";
                 return 1;
             }
-            std::string cleaned_rp = rerank_model_path;
-            while (cleaned_rp.size() > 1 && cleaned_rp.back() == '/') cleaned_rp.pop_back();
-            const std::string rid = std::filesystem::path(cleaned_rp).stem().string();
             std::cout << "Loaded reranker model '" << rid << "'\n" << rplan_or->summary();
             st = scheduler.add_model(rid, "rerank", std::move(*rm_or));
             if (!st) {
@@ -801,7 +836,8 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    if (!inspect_path.empty() || prompt.empty()) {
+    const bool has_cli_action = !prompt.empty() || cli_embed_mode || cli_rerank_mode;
+    if (!inspect_path.empty() || !has_cli_action) {
         std::cout << "Model: " << (mc.name.empty() ? target_path : mc.name) << "\n"
                   << "  Format: " << si::model_format_name(ar.format)
                   << "  Arch: " << mc.arch << (mc.is_moe() ? " (MoE)" : " (Dense)") << "\n"
@@ -816,7 +852,7 @@ int main(int argc, char** argv) {
         std::cout << "  Tensors: " << ar.tensors.size()
                   << "  Total Weights: " << format_bytes_gib(ar.total_weight_bytes()) << "\n\n"
                   << plan_or->summary();
-        if (model_path.empty() || prompt.empty()) return 0;
+        if (model_path.empty() || !has_cli_action) return 0;
     }
 
     // Disaggregated Prefill / Decode execution mode (--prefill-devices + --decode-devices)
@@ -897,7 +933,12 @@ int main(int argc, char** argv) {
         model.attach_control_vector(*cv_or);
     }
     if (cli_embed_mode) {
-        std::string txt = cli_instruction.empty() ? prompt : ("Instruct: " + cli_instruction + "\nQuery: " + prompt);
+        const std::string embed_input = !prompt.empty() ? prompt : cli_query;
+        if (embed_input.empty()) {
+            std::cerr << "--embed requires --prompt <text> (or --query <text>)\n";
+            return 1;
+        }
+        std::string txt = cli_instruction.empty() ? embed_input : ("Instruct: " + cli_instruction + "\nQuery: " + embed_input);
         std::vector<int32_t> eids = model.tokenizer().encode(txt, !mc.use_bidirectional_attn && !mc.append_eos_for_embed);
         if (mc.use_bidirectional_attn) {
             const int32_t cls_id = model.tokenizer().token_to_id("[CLS]") >= 0
@@ -932,12 +973,14 @@ int main(int argc, char** argv) {
         si::TransformerModel::RerankOptions ro;
         ro.instruction = cli_instruction;
         ro.top_n = cli_top_n;
+        ro.max_length = cli_max_length;
         ro.task = cli_task;
+        ro.apply_sigmoid = !cli_raw_scores;
         auto rout_or = model.rerank(cli_query, cli_docs, ro);
         if (!rout_or) { std::cerr << "Rerank failed: " << rout_or.status().to_string() << "\n"; return 1; }
         for (const auto& item : rout_or->results) {
             std::cout << "[" << item.index << "] score=" << std::fixed << std::setprecision(6)
-                      << item.score << " | " << cli_docs[item.index] << "\n";
+                      << item.score << " raw=" << item.raw_score << " | " << cli_docs[item.index] << "\n";
         }
         return 0;
     }

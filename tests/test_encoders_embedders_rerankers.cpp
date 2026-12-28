@@ -520,7 +520,7 @@ int test_jina_reranker_v35(const fs::path& tmp, const std::vector<si::Device*>& 
         {"0.weight", {P_HID, w.H}, p0},
         {"2.weight", {P_OUT, P_HID}, p2},
     });
-    write_basic_tokenizer(dir, {"<|doc_emb|>", "<|query_emb|>"});
+    write_basic_tokenizer(dir, {"<|embed_token|>", "<|rerank_token|>"});
     write_text(dir / "config.json", R"({
         "architectures": ["JinaForRanking"],
         "model_type": "qwen3",
@@ -529,8 +529,6 @@ int test_jina_reranker_v35(const fs::path& tmp, const std::vector<si::Device*>& 
         "head_dim": 8, "rms_norm_eps": 1e-6, "rope_theta": 10000.0,
         "sliding_window": 4,
         "layer_types": ["sliding_attention", "sliding_attention", "sliding_attention", "full_attention", "full_attention"],
-        "doc_embed_token_id": 57,
-        "query_embed_token_id": 58,
         "tie_word_embeddings": false
     })");
 
@@ -569,11 +567,15 @@ int test_jina_reranker_v35(const fs::path& tmp, const std::vector<si::Device*>& 
         const float diff = max_abs_diff(*sc_or, ref_scores);
         SI_CHECK(diff < 1e-4f, "Jina Reranker v3.5 LBNL oracle mismatch on " + d->info().id + ": " + std::to_string(diff));
 
-        // Also test full string-level rerank() with LBNL prompt template + descending sort + top_n
-        auto rr_or = m.rerank("capital france", {"paris france", "berlin germany", "cat dog"});
+        // Full string-level rerank() with real <|embed_token|>/<|rerank_token|> + sanitization + multi-block chunking
+        auto rr_or = m.rerank("capital france", {"paris <|embed_token|>france", "berlin germany", "cat dog"});
         SI_CHECK(rr_or.is_ok() && rr_or->results.size() == 3u, "Jina Reranker v3.5 string rerank failed: " + rr_or.status().to_string());
         SI_CHECK(rr_or->results[0].score >= rr_or->results[1].score &&
                  rr_or->results[1].score >= rr_or->results[2].score, "Results must be sorted descending");
+        si::TransformerModel::RerankOptions ro_chunk;
+        ro_chunk.max_length = 220;
+        auto rrc_or = m.rerank("capital france", {"paris france", "berlin germany", "cat dog"}, ro_chunk);
+        SI_CHECK(rrc_or.is_ok() && rrc_or->results.size() == 3u, "Jina Reranker v3.5 chunked rerank failed: " + rrc_or.status().to_string());
         std::cout << "  [OK] Jina-Reranker-v3.5 3L2G+LBNL (" << d->info().id << "): score_diff=" << diff << "\n";
     }
     return 0;
@@ -612,6 +614,7 @@ int test_qwen3_reranker(const fs::path& tmp, const std::vector<si::Device*>& dev
     const int32_t no_id = tok.token_to_id("no");
     SI_CHECK(yes_id == 5 && no_id == 6, "Expected yes=5, no=6 in tokenizer");
     std::vector<float> ref_scores(docs.size());
+    std::vector<float> ref_raw(docs.size());
     for (std::size_t i = 0; i < docs.size(); ++i) {
         std::string prompt =
             "<|im_start|>system\nJudge whether the Document meets the requirements based on the Query and the Instruct provided. Note that the answer can only be \"yes\" or \"no\".<|im_end|>\n"
@@ -622,6 +625,7 @@ int test_qwen3_reranker(const fs::path& tmp, const std::vector<si::Device*>& dev
         std::vector<float> last_h(rh.begin() + (ids.size() - 1u) * w.H, rh.end());
         auto lg = ref_linear(last_h, w.lm_head, nullptr, 1, w.V, w.H);
         const double d = static_cast<double>(lg[yes_id]) - static_cast<double>(lg[no_id]);
+        ref_raw[i] = static_cast<float>(d);
         ref_scores[i] = static_cast<float>(1.0 / (1.0 + std::exp(-d)));
     }
 
@@ -633,13 +637,25 @@ int test_qwen3_reranker(const fs::path& tmp, const std::vector<si::Device*>& dev
         ro.instruction = inst;
         auto rr_or = (*m_or)->rerank(query, docs, ro);
         SI_CHECK(rr_or.is_ok() && rr_or->results.size() == 2u, "Qwen3-Reranker rerank failed: " + rr_or.status().to_string());
-        float max_d = 0.0f;
+        float max_d = 0.0f, max_raw_d = 0.0f;
         for (const auto& item : rr_or->results) {
             max_d = std::max(max_d, std::fabs(item.score - ref_scores[item.index]));
+            max_raw_d = std::max(max_raw_d, std::fabs(item.raw_score - ref_raw[item.index]));
         }
         SI_CHECK(max_d < 1e-4f, "Qwen3-Reranker yes/no oracle mismatch on " + d->info().id + ": " + std::to_string(max_d));
+        SI_CHECK(max_raw_d < 1e-3f, "Qwen3-Reranker raw_score mismatch on " + d->info().id + ": " + std::to_string(max_raw_d));
         SI_CHECK(rr_or->results[0].score >= rr_or->results[1].score, "Qwen3-Reranker must sort descending");
-        std::cout << "  [OK] Qwen3-Reranker yes/no (" << d->info().id << "): max_diff=" << max_d << "\n";
+
+        // Verify raw_scores mode (apply_sigmoid = false) returns unsaturated raw log-odds directly in score
+        ro.apply_sigmoid = false;
+        auto rraw_or = (*m_or)->rerank(query, docs, ro);
+        SI_CHECK(rraw_or.is_ok() && rraw_or->results.size() == 2u, "Qwen3-Reranker raw_scores failed");
+        for (const auto& item : rraw_or->results) {
+            SI_CHECK(std::fabs(item.score - ref_raw[item.index]) < 1e-3f, "raw_scores must return raw log-odds");
+            SI_CHECK(std::fabs(item.score - item.raw_score) < 1e-6f, "score must equal raw_score when apply_sigmoid=false");
+        }
+        std::cout << "  [OK] Qwen3-Reranker yes/no + raw_scores + prefix-KV (" << d->info().id
+                  << "): max_diff=" << max_d << " raw_diff=" << max_raw_d << "\n";
     }
     return 0;
 }
@@ -1058,16 +1074,20 @@ int test_http_api(const fs::path& tmp, si::DeviceRegistry& reg) {
 
     auto ear = si::load_model_archive((tmp / "Qwen3-Embedding-8B-tiny").string());
     auto rar = si::load_model_archive((tmp / "jina-reranker-v3.5-tiny").string());
-    SI_CHECK(ear.is_ok() && rar.is_ok(), "API test model load failed");
+    auto qar = si::load_model_archive((tmp / "Qwen3-Reranker-8B-tiny").string());
+    SI_CHECK(ear.is_ok() && rar.is_ok() && qar.is_ok(), "API test model load failed");
     auto eplan = si::PlacementPlanner::plan((*ear)->config, {cpu});
     auto rplan = si::PlacementPlanner::plan((*rar)->config, {cpu});
+    auto qplan = si::PlacementPlanner::plan((*qar)->config, {cpu});
     auto em = si::TransformerModel::load(**ear, *eplan, 128);
     auto rm = si::TransformerModel::load(**rar, *rplan, 1024);
-    SI_CHECK(em.is_ok() && rm.is_ok(), "API TransformerModel load failed");
+    auto qm = si::TransformerModel::load(**qar, *qplan, 1024);
+    SI_CHECK(em.is_ok() && rm.is_ok() && qm.is_ok(), "API TransformerModel load failed");
 
     si::FleetScheduler sched;
     SI_CHECK(sched.add_model("qwen3-embed-8b", "embeddings", std::move(*em)).is_ok(), "add embed model failed");
-    SI_CHECK(sched.add_model("jina-reranker-v3.5", "rerank", std::move(*rm)).is_ok(), "add rerank model failed");
+    SI_CHECK(sched.add_model("jina-reranker-v3.5", "rerank", std::move(*rm)).is_ok(), "add jina rerank model failed");
+    SI_CHECK(sched.add_model("qwen3-reranker-8b", "rerank", std::move(*qm)).is_ok(), "add qwen3 rerank model failed");
     si::ApiRouter router(reg, sched);
 
     // 1. POST /v1/embeddings with batch input + Matryoshka dimensions=12 + instruction
@@ -1119,6 +1139,24 @@ int test_http_api(const fs::path& tmp, si::DeviceRegistry& reg) {
         const double s1 = results->as_array()[1].find("relevance_score")->as_double();
         SI_CHECK(s0 >= s1, "/v1/rerank results must be sorted descending");
         SI_CHECK(results->as_array()[0].find("document") != nullptr, "return_documents=true must include document");
+        SI_CHECK(results->as_array()[0].find("raw_score") != nullptr, "/v1/rerank must include raw_score");
+    }
+
+    // 4. POST /v1/rerank on Qwen3-Reranker with raw_scores=true + max_length
+    {
+        si::HttpRequest req;
+        req.method = "POST";
+        req.path = "/v1/rerank";
+        req.body = R"({"model":"qwen3-reranker-8b","query":"capital france","documents":["paris france","berlin germany"],"raw_scores":true,"max_length":256})";
+        CaptureWriter w;
+        router.handle(req, w);
+        SI_CHECK(w.status == 200, "/v1/rerank raw_scores status != 200: " + w.body);
+        auto j = si::parse_json(w.body);
+        const auto* results = j->find("results");
+        SI_CHECK(results && results->is_array() && results->as_array().size() == 2u, "Expected 2 qwen3 rerank results");
+        const double rel = results->as_array()[0].find("relevance_score")->as_double();
+        const double raw = results->as_array()[0].find("raw_score")->as_double();
+        SI_CHECK(std::fabs(rel - raw) < 1e-5, "raw_scores=true must set relevance_score == raw_score");
     }
 
     sched.shutdown();

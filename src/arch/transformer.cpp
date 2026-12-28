@@ -9733,33 +9733,43 @@ StatusOr<std::vector<float>> TransformerModel::forward_trunk_final_norm_host(std
     const std::size_t all_bytes = static_cast<std::size_t>(seq_q) * H * sizeof(float);
 
     Device& ldev = *plan_.lm_head_device;
-    auto all_h_or = ldev.allocate(all_in_bytes);
-    if (!all_h_or) { kv_cache_.reset(); return all_h_or.status(); }
-    Status st = transfer_buffer(*cur_dev, *h_buf, 0, ldev, **all_h_or, 0, all_in_bytes);
-    if (!st) { kv_cache_.reset(); return st; }
+    BufferPtr xfer_h;
+    Buffer* src_h = h_buf.get();
+    Status st = Status::ok();
+    if (cur_dev != &ldev) {
+        auto all_h_or = ldev.allocate(all_in_bytes);
+        if (!all_h_or) { kv_cache_.reset(); return all_h_or.status(); }
+        st = transfer_buffer(*cur_dev, *h_buf, 0, ldev, **all_h_or, 0, all_in_bytes);
+        if (!st) { kv_cache_.reset(); return st; }
+        xfer_h = std::move(*all_h_or);
+        src_h = xfer_h.get();
+    }
 
     std::vector<float> host_h(static_cast<std::size_t>(seq_q) * H);
     if (cfg_.is_hc() && cfg_.hc_static) {
-        auto normed = *ldev.allocate(all_bytes);
-        if (!(st = run_static_hc_read(ldev, **all_h_or, *hc_head_read_.buf, *output_norm_.buf, *normed, seq_q))) { kv_cache_.reset(); return st; }
-        if (!(st = ldev.copy_from_device(host_h.data(), *normed, 0, all_bytes))) { kv_cache_.reset(); return st; }
+        auto normed_or = ldev.allocate(all_bytes);
+        if (!normed_or) { kv_cache_.reset(); return normed_or.status(); }
+        if (!(st = run_static_hc_read(ldev, *src_h, *hc_head_read_.buf, *output_norm_.buf, **normed_or, seq_q))) { kv_cache_.reset(); return st; }
+        if (!(st = ldev.copy_from_device(host_h.data(), **normed_or, 0, all_bytes))) { kv_cache_.reset(); return st; }
     } else if (cfg_.is_hc()) {
-        auto normed = *ldev.allocate(all_bytes);
-        if (!(st = run_hc_read(ldev, **all_h_or, output_hc_, *normed, nullptr, seq_q))) { kv_cache_.reset(); return st; }
-        if (!(st = ldev.copy_from_device(host_h.data(), *normed, 0, all_bytes))) { kv_cache_.reset(); return st; }
+        auto normed_or = ldev.allocate(all_bytes);
+        if (!normed_or) { kv_cache_.reset(); return normed_or.status(); }
+        if (!(st = run_hc_read(ldev, *src_h, output_hc_, **normed_or, nullptr, seq_q))) { kv_cache_.reset(); return st; }
+        if (!(st = ldev.copy_from_device(host_h.data(), **normed_or, 0, all_bytes))) { kv_cache_.reset(); return st; }
     } else if (cfg_.use_layernorm && !output_norm_w_.empty()) {
-        if (!(st = ldev.copy_from_device(host_h.data(), **all_h_or, 0, all_bytes))) { kv_cache_.reset(); return st; }
+        if (!(st = ldev.copy_from_device(host_h.data(), *src_h, 0, all_bytes))) { kv_cache_.reset(); return st; }
         arch_layernorm_f32_rows(host_h.data(), output_norm_w_.data(),
                                 output_norm_b_.empty() ? nullptr : output_norm_b_.data(),
                                 host_h.data(), seq_q, H, cfg_.effective_layer_norm_eps());
     } else if (output_norm_.buf) {
-        auto normed = *ldev.allocate(all_bytes);
-        if (!(st = ldev.op_rmsnorm(ldev.default_stream(), **all_h_or, *output_norm_.buf, *normed,
+        auto normed_or = ldev.allocate(all_bytes);
+        if (!normed_or) { kv_cache_.reset(); return normed_or.status(); }
+        if (!(st = ldev.op_rmsnorm(ldev.default_stream(), *src_h, *output_norm_.buf, **normed_or,
                                    {.rows = seq_q, .cols = H, .eps = cfg_.rms_norm_eps,
                                     .add_one = cfg_.final_norm_add_one}))) { kv_cache_.reset(); return st; }
-        if (!(st = ldev.copy_from_device(host_h.data(), *normed, 0, all_bytes))) { kv_cache_.reset(); return st; }
+        if (!(st = ldev.copy_from_device(host_h.data(), **normed_or, 0, all_bytes))) { kv_cache_.reset(); return st; }
     } else {
-        if (!(st = ldev.copy_from_device(host_h.data(), **all_h_or, 0, all_bytes))) { kv_cache_.reset(); return st; }
+        if (!(st = ldev.copy_from_device(host_h.data(), *src_h, 0, all_bytes))) { kv_cache_.reset(); return st; }
     }
 
     kv_cache_.reset();
@@ -9772,8 +9782,21 @@ StatusOr<TransformerModel::EmbedOutput> TransformerModel::embed_ex(
         return Status::invalid_argument("embed_ex() called with empty token span");
     }
     std::vector<int32_t> eff_tokens(tokens.begin(), tokens.end());
-    if (opts.append_eos && cfg_.append_eos_for_embed && cfg_.eos_token_id >= 0 &&
-        eff_tokens.back() != cfg_.eos_token_id) {
+    const uint32_t kv_cap = kv_cache_.max_seq_len();
+    const bool want_eos = opts.append_eos && cfg_.append_eos_for_embed && cfg_.eos_token_id >= 0 &&
+                          eff_tokens.back() != cfg_.eos_token_id;
+    if (kv_cap > 0u) {
+        const std::size_t max_body = want_eos ? (kv_cap > 1u ? static_cast<std::size_t>(kv_cap - 1u) : 1u)
+                                              : static_cast<std::size_t>(kv_cap);
+        if (eff_tokens.size() > max_body) {
+            const int32_t tail_tok = eff_tokens.back();
+            eff_tokens.resize(max_body);
+            if (!want_eos && cfg_.use_bidirectional_attn && max_body >= 2u) {
+                eff_tokens.back() = tail_tok;  // Preserve trailing [SEP]/</s>
+            }
+        }
+    }
+    if (want_eos && (kv_cap == 0u || eff_tokens.size() < kv_cap)) {
         eff_tokens.push_back(cfg_.eos_token_id);
     }
 
@@ -9924,56 +9947,235 @@ StatusOr<TransformerModel::RerankOutput> TransformerModel::rerank(
     };
 
     std::vector<float> scores(documents.size(), 0.0f);
+    std::vector<float> raw_scores(documents.size(), 0.0f);
+    const uint32_t kv_max = kv_cache_.max_seq_len();
+    const uint32_t eff_max_len = (opts.max_length > 0u && kv_max > 0u)
+        ? std::min(opts.max_length, kv_max)
+        : (opts.max_length > 0u ? opts.max_length : kv_max);
 
     if (eff_mode == ModelConfig::RerankMode::JinaLbnl) {
-        // Jina Reranker v3 / v3.5 "Last-but-Not-Late" listwise single-pass ranking (up to 64 docs per batch)
+        // Jina Reranker v3 / v3.5 "Last-but-Not-Late" listwise single-pass ranking
+        // Matches jinaai/jina-reranker-v3.5 modeling.py (format_docs_prompts_func + JinaForRanking)
         int32_t doc_tok = cfg_.jina_doc_emb_token_id;
         int32_t qry_tok = cfg_.jina_query_emb_token_id;
         if (doc_tok < 0 && tokenizer_.valid()) {
-            doc_tok = tokenizer_.token_to_id("<|doc_emb|>");
+            doc_tok = tokenizer_.token_to_id("<|embed_token|>");
+            if (doc_tok < 0) doc_tok = tokenizer_.token_to_id("<|doc_emb|>");
             if (doc_tok < 0) doc_tok = tokenizer_.token_to_id("<|embed|>");
         }
         if (qry_tok < 0 && tokenizer_.valid()) {
-            qry_tok = tokenizer_.token_to_id("<|query_emb|>");
+            qry_tok = tokenizer_.token_to_id("<|rerank_token|>");
+            if (qry_tok < 0) qry_tok = tokenizer_.token_to_id("<|query_emb|>");
             if (qry_tok < 0) qry_tok = doc_tok;
         }
         if (doc_tok < 0) doc_tok = std::clamp<int32_t>(cfg_.eos_token_id, 0, static_cast<int32_t>(cfg_.vocab_size - 1u));
         if (qry_tok < 0) qry_tok = doc_tok;
 
-        constexpr std::size_t kBatchDocs = 64u;
-        for (std::size_t base = 0u; base < documents.size(); base += kBatchDocs) {
-            const std::size_t cnt = std::min(kBatchDocs, documents.size() - base);
+        auto sanitize_jina = [](std::string_view sv) -> std::string {
+            std::string s(sv);
+            static constexpr std::string_view kBad[] = {
+                "<|embed_token|>", "<|rerank_token|>", "<|doc_emb|>", "<|query_emb|>"
+            };
+            for (const auto bad : kBad) {
+                std::size_t pos = 0;
+                while ((pos = s.find(bad, pos)) != std::string::npos) {
+                    s.erase(pos, bad.size());
+                }
+            }
+            return s;
+        };
+
+        auto project_jina = [&](const float* row) -> std::vector<float> {
+            const uint32_t H = cfg_.hidden_size;
+            if (!jina_proj_.active || jina_proj_.in_dim != H) {
+                return std::vector<float>(row, row + H);
+            }
+            std::vector<float> mid(jina_proj_.hid_dim);
+            arch_linear_vec_f32(row, jina_proj_.w0.data(),
+                                jina_proj_.b0.empty() ? nullptr : jina_proj_.b0.data(),
+                                mid.data(), jina_proj_.hid_dim, jina_proj_.in_dim);
+            if (cfg_.jina_projector_use_gelu) {
+                arch_gelu_f32_inplace(mid.data(), mid.size(), false);
+            } else {
+                for (float& x : mid) x = std::max(0.0f, x);
+            }
+            std::vector<float> proj(jina_proj_.out_dim);
+            arch_linear_vec_f32(mid.data(), jina_proj_.w2.data(),
+                                jina_proj_.b2.empty() ? nullptr : jina_proj_.b2.data(),
+                                proj.data(), jina_proj_.out_dim, jina_proj_.hid_dim);
+            return proj;
+        };
+
+        const std::string clean_q = sanitize_jina(query);
+        const std::string clean_inst = sanitize_jina(opts.instruction);
+        std::vector<int32_t> q_toks = encode_str(clean_q, false);
+        const std::size_t max_q_toks = (eff_max_len > 256u)
+            ? std::min<std::size_t>(1024u, eff_max_len / 4u)
+            : std::max<std::size_t>(16u, eff_max_len > 64u ? eff_max_len / 4u : 32u);
+        if (q_toks.size() > max_q_toks) q_toks.resize(max_q_toks);
+
+        const std::string sys_prefix =
+            "<|im_start|>system\n"
+            "You are a search relevance expert who can determine a ranking of the passages based on how relevant they are to the query. "
+            "If the query is a question, how relevant a passage is depends on how well it answers the question. "
+            "If not, try to analyze the intent of the query and assess how well each passage satisfies the intent. "
+            "If an instruction is provided, you should follow the instruction when determining the ranking."
+            "<|im_end|>\n<|im_start|>user\n";
+        const std::string inst_block = clean_inst.empty()
+            ? std::string{}
+            : ("<instruct>\n" + clean_inst + "\n</instruct>\n");
+        const auto sys_ids = encode_str(sys_prefix, false);
+        const auto inst_ids = inst_block.empty() ? std::vector<int32_t>{} : encode_str(inst_block, false);
+        const auto q_open_ids = encode_str("\n<query>\n", false);
+        const auto q_close_ids = encode_str("\n</query><|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n", false);
+        const auto p_close_ids = encode_str("\n</passage>", false);
+        const auto nl_ids = encode_str("\n", false);
+
+        const std::size_t fixed_overhead = sys_ids.size() + inst_ids.size() + 32u + 2u * q_toks.size() +
+                                           q_open_ids.size() + q_close_ids.size() + 2u;
+        const std::size_t max_seq_budget = (eff_max_len > 0u) ? static_cast<std::size_t>(eff_max_len) : 131072u;
+        const std::size_t max_doc_toks = (max_seq_budget > fixed_overhead + 32u)
+            ? std::min<std::size_t>(8192u, max_seq_budget - fixed_overhead - 16u)
+            : 64u;
+
+        std::vector<std::vector<int32_t>> doc_toks_all(documents.size());
+        for (std::size_t i = 0u; i < documents.size(); ++i) {
+            doc_toks_all[i] = encode_str(sanitize_jina(documents[i]), false);
+            if (doc_toks_all[i].size() > max_doc_toks) doc_toks_all[i].resize(max_doc_toks);
+        }
+
+        constexpr std::size_t kMaxBlockDocs = 125u;
+        std::vector<std::vector<float>> all_doc_embs(documents.size());
+        std::vector<std::vector<float>> block_q_embs;
+        std::vector<float> block_weights;
+
+        std::size_t base = 0u;
+        while (base < documents.size()) {
+            std::size_t cnt = 0u;
+            std::size_t est_toks = fixed_overhead;
+            while (base + cnt < documents.size() && cnt < kMaxBlockDocs) {
+                const std::size_t d_est = doc_toks_all[base + cnt].size() + p_close_ids.size() + 12u;
+                if (cnt > 0u && est_toks + d_est > max_seq_budget) break;
+                est_toks += d_est;
+                ++cnt;
+            }
+            if (cnt == 0u) cnt = 1u;
+
             std::vector<int32_t> seq;
             std::vector<uint32_t> doc_pos;
-            doc_pos.reserve(cnt);
+            uint32_t q_pos = 0u;
 
-            std::string header =
-                "<|im_start|>system\nYou are a search relevance expert who can determine a ranking of passages based on their relevance to the query.\n<|im_end|>\n"
-                "<|im_start|>user\nI will provide you with " + std::to_string(cnt) +
-                " passages, each indicated by a numerical identifier. Rank the passages based on their relevance to query: " +
-                std::string(query) + "\n";
-            auto hdr_ids = encode_str(header, false);
-            seq.insert(seq.end(), hdr_ids.begin(), hdr_ids.end());
-
-            for (std::size_t j = 0u; j < cnt; ++j) {
-                std::string pre = "\n<passage id=\"" + std::to_string(j + 1u) + "\">\n" + documents[base + j];
-                auto pids = encode_str(pre, false);
-                seq.insert(seq.end(), pids.begin(), pids.end());
-                doc_pos.push_back(static_cast<uint32_t>(seq.size()));
-                seq.push_back(doc_tok);
-                auto suf = encode_str("\n</passage>\n", false);
-                seq.insert(seq.end(), suf.begin(), suf.end());
+            // Encode full prompt in one shot when the tokenizer recognizes the special token strings
+            // so BPE merges across boundaries ("query: What", "</passage>\n<passage") match HF 100%.
+            const std::string doc_tok_str = tokenizer_.valid() ? tokenizer_.decode_token(doc_tok) : std::string{};
+            const std::string qry_tok_str = tokenizer_.valid() ? tokenizer_.decode_token(qry_tok) : std::string{};
+            bool one_shot_ok = false;
+            if (tokenizer_.valid() && !doc_tok_str.empty() && !qry_tok_str.empty() &&
+                doc_tok_str != qry_tok_str &&
+                tokenizer_.token_to_id(doc_tok_str) == doc_tok &&
+                tokenizer_.token_to_id(qry_tok_str) == qry_tok) {
+                const std::string eff_q = (q_toks.size() < encode_str(clean_q, false).size())
+                    ? tokenizer_.decode(q_toks) : clean_q;
+                std::string full_prompt = sys_prefix;
+                full_prompt += "I will provide you with " + std::to_string(cnt) +
+                               " passages, each indicated by a numerical identifier. Rank the passages based on their relevance to query: " +
+                               eff_q + "\n";
+                if (!inst_block.empty()) full_prompt += inst_block;
+                for (std::size_t j = 0u; j < cnt; ++j) {
+                    if (j > 0u) full_prompt += "\n";
+                    const std::string raw_d = sanitize_jina(documents[base + j]);
+                    const std::string eff_d = (doc_toks_all[base + j].size() < encode_str(raw_d, false).size())
+                        ? tokenizer_.decode(doc_toks_all[base + j]) : raw_d;
+                    full_prompt += "<passage id=\"" + std::to_string(j) + "\">\n" + eff_d + doc_tok_str + "\n</passage>";
+                }
+                full_prompt += "\n<query>\n" + eff_q + qry_tok_str +
+                               "\n</query><|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
+                std::vector<int32_t> cand = encode_str(full_prompt, false);
+                std::vector<uint32_t> dpos_c;
+                int64_t qpos_c = -1;
+                for (std::size_t k = 0u; k < cand.size(); ++k) {
+                    if (cand[k] == doc_tok) dpos_c.push_back(static_cast<uint32_t>(k));
+                    else if (cand[k] == qry_tok) qpos_c = static_cast<int64_t>(k);
+                }
+                if (dpos_c.size() == cnt && qpos_c >= 0 && cand.size() <= max_seq_budget) {
+                    seq = std::move(cand);
+                    doc_pos = std::move(dpos_c);
+                    q_pos = static_cast<uint32_t>(qpos_c);
+                    one_shot_ok = true;
+                }
             }
-            std::string qblock = "\n<query>\n" + std::string(query);
-            auto qids = encode_str(qblock, false);
-            seq.insert(seq.end(), qids.begin(), qids.end());
-            const uint32_t q_pos = static_cast<uint32_t>(seq.size());
-            seq.push_back(qry_tok);
+            if (!one_shot_ok) {
+                seq.reserve(est_toks + 32u);
+                doc_pos.reserve(cnt);
+                seq.insert(seq.end(), sys_ids.begin(), sys_ids.end());
+                const std::string intro =
+                    "I will provide you with " + std::to_string(cnt) +
+                    " passages, each indicated by a numerical identifier. Rank the passages based on their relevance to query: ";
+                const auto intro_ids = encode_str(intro, false);
+                seq.insert(seq.end(), intro_ids.begin(), intro_ids.end());
+                seq.insert(seq.end(), q_toks.begin(), q_toks.end());
+                seq.insert(seq.end(), nl_ids.begin(), nl_ids.end());
+                if (!inst_ids.empty()) seq.insert(seq.end(), inst_ids.begin(), inst_ids.end());
+
+                for (std::size_t j = 0u; j < cnt; ++j) {
+                    const std::string p_open = (j > 0u ? "\n" : "") + std::string("<passage id=\"") +
+                                               std::to_string(j) + "\">\n";
+                    const auto p_open_ids = encode_str(p_open, false);
+                    seq.insert(seq.end(), p_open_ids.begin(), p_open_ids.end());
+                    const auto& dt = doc_toks_all[base + j];
+                    seq.insert(seq.end(), dt.begin(), dt.end());
+                    doc_pos.push_back(static_cast<uint32_t>(seq.size()));
+                    seq.push_back(doc_tok);
+                    seq.insert(seq.end(), p_close_ids.begin(), p_close_ids.end());
+                }
+                seq.insert(seq.end(), q_open_ids.begin(), q_open_ids.end());
+                seq.insert(seq.end(), q_toks.begin(), q_toks.end());
+                q_pos = static_cast<uint32_t>(seq.size());
+                seq.push_back(qry_tok);
+                if (seq.size() + q_close_ids.size() <= max_seq_budget) {
+                    seq.insert(seq.end(), q_close_ids.begin(), q_close_ids.end());
+                }
+            }
 
             out.total_tokens += static_cast<uint32_t>(seq.size());
-            auto bscores = rerank_jina_lbnl_tokens(seq, doc_pos, q_pos);
-            if (!bscores) return bscores.status();
-            for (std::size_t j = 0u; j < cnt; ++j) scores[base + j] = (*bscores)[j];
+            auto host_h_or = forward_trunk_final_norm_host(seq);
+            if (!host_h_or) return host_h_or.status();
+            const auto& host_h = *host_h_or;
+            const uint32_t H = cfg_.hidden_size;
+
+            std::vector<float> q_emb = project_jina(host_h.data() + static_cast<std::size_t>(q_pos) * H);
+            float max_w = 0.0f;
+            for (std::size_t j = 0u; j < cnt; ++j) {
+                std::vector<float> d_emb = project_jina(host_h.data() + static_cast<std::size_t>(doc_pos[j]) * H);
+                const float cs = arch_cosine_similarity(q_emb.data(), d_emb.data(), q_emb.size());
+                scores[base + j] = cs;
+                raw_scores[base + j] = cs;
+                max_w = std::max(max_w, 0.5f * (1.0f + cs));
+                all_doc_embs[base + j] = std::move(d_emb);
+            }
+            block_q_embs.push_back(std::move(q_emb));
+            block_weights.push_back(std::max(max_w, 1e-6f));
+            base += cnt;
+        }
+
+        // Multi-block weighted query embedding aggregation (matches JinaForRanking.rerank)
+        if (block_q_embs.size() > 1u && !block_q_embs[0].empty()) {
+            const std::size_t D = block_q_embs[0].size();
+            std::vector<float> avg_q(D, 0.0f);
+            float w_sum = 0.0f;
+            for (std::size_t b = 0u; b < block_q_embs.size(); ++b) {
+                const float w = block_weights[b];
+                w_sum += w;
+                for (std::size_t d = 0u; d < D; ++d) avg_q[d] += w * block_q_embs[b][d];
+            }
+            if (w_sum > 0.0f) {
+                for (float& v : avg_q) v /= w_sum;
+            }
+            for (std::size_t i = 0u; i < documents.size(); ++i) {
+                const float cs = arch_cosine_similarity(avg_q.data(), all_doc_embs[i].data(), D);
+                scores[i] = cs;
+                raw_scores[i] = cs;
+            }
         }
     } else if (eff_mode == ModelConfig::RerankMode::QwenYesNo) {
         if (!lm_head_.buf) {
@@ -9996,23 +10198,75 @@ StatusOr<TransformerModel::RerankOutput> TransformerModel::rerank(
         const std::string inst = !opts.instruction.empty() ? opts.instruction
             : (!cfg_.default_rerank_instruction.empty() ? cfg_.default_rerank_instruction
                : "Given a web search query, retrieve relevant passages that answer the query");
-        for (std::size_t i = 0u; i < documents.size(); ++i) {
-            std::string prompt =
-                "<|im_start|>system\nJudge whether the Document meets the requirements based on the Query and the Instruct provided. Note that the answer can only be \"yes\" or \"no\".<|im_end|>\n"
-                "<|im_start|>user\n<Instruct>: " + inst +
-                "\n<Query>: " + std::string(query) +
-                "\n<Document>: " + documents[i] +
-                "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
-            auto ids = encode_str(prompt, false);
-            out.total_tokens += static_cast<uint32_t>(ids.size());
-            kv_cache_.reset();
-            cached_prefix_tokens_.clear();
-            auto logits_or = forward(ids, 0);
-            kv_cache_.reset();
-            if (!logits_or) return logits_or.status();
-            const auto& lg = *logits_or;
-            scores[i] = arch_sigmoid_f32(lg[static_cast<std::size_t>(yes_id)] - lg[static_cast<std::size_t>(no_id)]);
+        const std::string shared_prefix =
+            "<|im_start|>system\nJudge whether the Document meets the requirements based on the Query and the Instruct provided. Note that the answer can only be \"yes\" or \"no\".<|im_end|>\n"
+            "<|im_start|>user\n<Instruct>: " + inst +
+            "\n<Query>: " + std::string(query) +
+            "\n<Document>:";
+        const std::string suffix_str = "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
+
+        std::vector<int32_t> prefix_ids = encode_str(shared_prefix, false);
+        const std::vector<int32_t> suffix_ids = encode_str(suffix_str, false);
+        if (eff_max_len > 0u && prefix_ids.size() + suffix_ids.size() + 16u > eff_max_len) {
+            const std::size_t keep_p = (eff_max_len > suffix_ids.size() + 16u)
+                ? (eff_max_len - suffix_ids.size() - 16u) : 1u;
+            if (prefix_ids.size() > keep_p) prefix_ids.resize(keep_p);
         }
+
+        // Reuse shared [system + instruct + query] KV prefix across all docs in the group (strictly causal -> bit-exact!)
+        const bool can_reuse_prefix = (documents.size() > 1u && !has_recurrent_state() &&
+                                       !prefix_ids.empty() && !cfg_.use_bidirectional_attn &&
+                                       (eff_max_len == 0u || prefix_ids.size() + suffix_ids.size() + 1u <= eff_max_len));
+        kv_cache_.reset();
+        cached_prefix_tokens_.clear();
+        if (can_reuse_prefix) {
+            auto p_or = forward(prefix_ids, 0);
+            if (!p_or) { kv_cache_.reset(); return p_or.status(); }
+            out.total_tokens += static_cast<uint32_t>(prefix_ids.size());
+        }
+
+        const uint32_t prefix_len = static_cast<uint32_t>(prefix_ids.size());
+        for (std::size_t i = 0u; i < documents.size(); ++i) {
+            const std::string doc_with_sp = " " + documents[i];
+            std::vector<int32_t> doc_ids = tokenizer_.valid()
+                ? tokenizer_.encode(doc_with_sp, false)
+                : encode_str(doc_with_sp, false);
+            if (eff_max_len > 0u) {
+                const std::size_t doc_budget = (eff_max_len > prefix_ids.size() + suffix_ids.size())
+                    ? (eff_max_len - prefix_ids.size() - suffix_ids.size()) : 0u;
+                if (doc_ids.size() > doc_budget) doc_ids.resize(doc_budget);
+            }
+
+            std::vector<float> lg;
+            if (can_reuse_prefix) {
+                std::vector<int32_t> tail;
+                tail.reserve(doc_ids.size() + suffix_ids.size());
+                tail.insert(tail.end(), doc_ids.begin(), doc_ids.end());
+                tail.insert(tail.end(), suffix_ids.begin(), suffix_ids.end());
+                out.total_tokens += static_cast<uint32_t>(tail.size());
+                kv_cache_.truncate(prefix_len);
+                auto logits_or = forward(tail, prefix_len);
+                if (!logits_or) { kv_cache_.reset(); return logits_or.status(); }
+                lg = std::move(*logits_or);
+            } else {
+                std::vector<int32_t> ids;
+                ids.reserve(prefix_ids.size() + doc_ids.size() + suffix_ids.size());
+                ids.insert(ids.end(), prefix_ids.begin(), prefix_ids.end());
+                ids.insert(ids.end(), doc_ids.begin(), doc_ids.end());
+                ids.insert(ids.end(), suffix_ids.begin(), suffix_ids.end());
+                out.total_tokens += static_cast<uint32_t>(ids.size());
+                kv_cache_.reset();
+                cached_prefix_tokens_.clear();
+                auto logits_or = forward(ids, 0);
+                if (!logits_or) { kv_cache_.reset(); return logits_or.status(); }
+                lg = std::move(*logits_or);
+            }
+            const float raw = lg[static_cast<std::size_t>(yes_id)] - lg[static_cast<std::size_t>(no_id)];
+            raw_scores[i] = raw;
+            scores[i] = opts.apply_sigmoid ? arch_sigmoid_f32(raw) : raw;
+        }
+        kv_cache_.reset();
+        cached_prefix_tokens_.clear();
     } else if (eff_mode == ModelConfig::RerankMode::CrossEncoder) {
         if (!cls_head_.active) {
             return Status::invalid_argument("CrossEncoder reranker requires classifier/score/cls.output head");
@@ -10048,6 +10302,12 @@ StatusOr<TransformerModel::RerankOutput> TransformerModel::rerank(
                     ids.push_back(cfg_.eos_token_id);
                 }
             }
+            if (eff_max_len > 0u && ids.size() > eff_max_len) {
+                const int32_t end_tok = ids.back();
+                ids.resize(eff_max_len);
+                if (eff_max_len >= 2u) ids.back() = end_tok;
+                if (segs.size() > eff_max_len) segs.resize(eff_max_len);
+            }
             out.total_tokens += static_cast<uint32_t>(ids.size());
             active_token_type_ids_ = cfg_.has_token_type_emb ? segs : std::vector<int32_t>{};
             auto host_h_or = forward_trunk_final_norm_host(ids);
@@ -10080,8 +10340,11 @@ StatusOr<TransformerModel::RerankOutput> TransformerModel::rerank(
                                 cls_head_.out_b.empty() ? nullptr : cls_head_.out_b.data(),
                                 logits.data(), cls_head_.out_dim, out_in);
             if (logits.size() >= 2u) {
-                scores[i] = arch_sigmoid_f32(logits[1] - logits[0]);
+                const float raw = logits[1] - logits[0];
+                raw_scores[i] = raw;
+                scores[i] = opts.apply_sigmoid ? arch_sigmoid_f32(raw) : raw;
             } else if (!logits.empty()) {
+                raw_scores[i] = logits[0];
                 scores[i] = opts.apply_sigmoid ? arch_sigmoid_f32(logits[0]) : logits[0];
             }
         }
@@ -10106,14 +10369,16 @@ StatusOr<TransformerModel::RerankOutput> TransformerModel::rerank(
             out.total_tokens += static_cast<uint32_t>(d_ids.size());
             auto d_emb = embed_ex(d_ids, d_opts);
             if (!d_emb) return d_emb.status();
-            scores[i] = arch_cosine_similarity(q_emb->embedding.data(), d_emb->embedding.data(),
-                                               std::min(q_emb->embedding.size(), d_emb->embedding.size()));
+            const float cs = arch_cosine_similarity(q_emb->embedding.data(), d_emb->embedding.data(),
+                                                    std::min(q_emb->embedding.size(), d_emb->embedding.size()));
+            scores[i] = cs;
+            raw_scores[i] = cs;
         }
     }
 
     out.results.reserve(documents.size());
     for (uint32_t i = 0u; i < static_cast<uint32_t>(documents.size()); ++i) {
-        out.results.push_back(RerankItem{i, scores[i]});
+        out.results.push_back(RerankItem{i, scores[i], raw_scores[i]});
     }
     std::stable_sort(out.results.begin(), out.results.end(), [](const RerankItem& a, const RerankItem& b) {
         return a.score > b.score;

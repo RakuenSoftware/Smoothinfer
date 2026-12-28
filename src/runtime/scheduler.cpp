@@ -860,7 +860,9 @@ StatusOr<RerankResult> FleetScheduler::execute_rerank(ModelSlot& slot,
     ropts.mode = req.mode;
     ropts.instruction = req.instruction;
     ropts.top_n = req.top_n;
+    ropts.max_length = req.max_length;
     ropts.task = req.task;
+    ropts.apply_sigmoid = !req.raw_scores;
 
     auto out_or = model.rerank(req.query, req.documents, ropts);
     if (!out_or) return out_or.status();
