@@ -50,6 +50,12 @@ si_add_test(test_hy4_flash              test_hy4_flash.cpp)
 si_add_test(test_major_models           test_major_models.cpp)
 si_add_test(test_frontier_2026_models   test_frontier_2026_models.cpp)
 si_add_test(test_encoders_embedders_rerankers test_encoders_embedders_rerankers.cpp)
+si_add_test(test_multimodal_vision            test_multimodal_vision.cpp)
+if(SI_ZLIB_INCLUDE_DIR AND SI_ZLIB_LIBRARY)
+  target_include_directories(test_multimodal_vision PRIVATE "${SI_ZLIB_INCLUDE_DIR}")
+  target_link_libraries(test_multimodal_vision PRIVATE "${SI_ZLIB_LIBRARY}")
+  target_compile_definitions(test_multimodal_vision PRIVATE SI_HAVE_ZLIB=1)
+endif()
 
 add_test(NAME test_cli_devices
   COMMAND $<TARGET_FILE:smoothinfer> --devices --no-probe

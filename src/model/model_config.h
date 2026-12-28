@@ -25,6 +25,24 @@ enum class ModelFormat : uint32_t {
     PyTorch,
 };
 
+inline bool is_vision_tensor_name(std::string_view name) noexcept {
+    return name.rfind("v.", 0) == 0 ||
+           name.rfind("mm.", 0) == 0 ||
+           name.rfind("vision_encoder.", 0) == 0 ||
+           name.rfind("patch_merger.", 0) == 0 ||
+           name.rfind("pre_mm_projector_norm.", 0) == 0 ||
+           name.rfind("vision_language_adapter.", 0) == 0 ||
+           name.rfind("model.visual.", 0) == 0 ||
+           name.rfind("visual.", 0) == 0 ||
+           name.rfind("vision_tower.", 0) == 0 ||
+           name.rfind("model.vision_tower.", 0) == 0 ||
+           name.rfind("vision_model.", 0) == 0 ||
+           name.rfind("multi_modal_projector.", 0) == 0 ||
+           name.rfind("model.multi_modal_projector.", 0) == 0 ||
+           name.rfind("model.embed_vision.", 0) == 0 ||
+           name.rfind("model.vision_embedder.", 0) == 0;
+}
+
 inline const char* model_format_name(ModelFormat fmt) noexcept {
     switch (fmt) {
         case ModelFormat::Gguf:        return "GGUF";
@@ -269,6 +287,46 @@ struct ModelConfig {
     bool has_classifier_head = false;      // Cross-encoder classifier/score/cls.output head
     bool has_jina_projector = false;       // Jina Reranker v3/v3.5 2-layer MLP projector
     std::string default_rerank_instruction; // Optional default rerank instruction (Qwen3-Reranker)
+
+    // Unified multimodal Vision Tower configuration (CLIP, SigLIP/Gemma3-4, Pixtral/NemoChonk, Qwen2.5/3/3.5/4-VL)
+    enum class VisionFamily : uint8_t { None = 0, Clip = 1, Siglip = 2, Pixtral = 3, QwenVL = 4, Gemma4Unified = 5 };
+    struct VisionTowerConfig {
+        VisionFamily family = VisionFamily::None;
+        uint32_t depth = 0;
+        uint32_t hidden_size = 0;
+        uint32_t intermediate_size = 0;
+        uint32_t num_heads = 0;
+        uint32_t patch_size = 14;
+        uint32_t temporal_patch_size = 1;
+        uint32_t num_channels = 3;
+        uint32_t spatial_merge_size = 1;
+        uint32_t image_size = 0;
+        uint32_t max_image_size = 1540;
+        uint32_t out_hidden_size = 0;
+        uint32_t num_position_embeddings = 0;
+        uint32_t max_soft_tokens = 280;
+        float eps = 1e-6f;
+        float rope_theta = 10000.0f;
+        float image_mean[3] = {0.48145466f, 0.4578275f, 0.40821073f};
+        float image_std[3]  = {0.26862954f, 0.26130258f, 0.27577711f};
+        bool use_gelu = true;
+        bool gelu_tanh = true;
+        bool use_rmsnorm = false;
+        bool has_class_embedding = false;
+        bool pixtral_rope_neox = false;        // false=interleaved (2i,2i+1) HF/Safetensors; true=rotate-half RAD v.blk
+        int32_t image_token_id = -1;           // [IMG]=10 (NemoChonk), <|image_pad|>=248056 (Qwen4)
+        int32_t image_break_token_id = -1;     // [IMG_BREAK]=12 (NemoChonk/Pixtral)
+        int32_t image_end_token_id = -1;       // [IMG_END]=13 (NemoChonk/Pixtral)
+        int32_t vision_start_token_id = -1;    // <|vision_start|>=248053 (Qwen4), <start_of_image> (Gemma)
+        int32_t vision_end_token_id = -1;      // <|vision_end|>=248054 (Qwen4), <end_of_image> (Gemma)
+        std::vector<uint32_t> deepstack_layers;
+
+        bool enabled() const noexcept {
+            return family != VisionFamily::None && hidden_size > 0u &&
+                   (depth > 0u || family == VisionFamily::Gemma4Unified);
+        }
+    };
+    VisionTowerConfig vision{};
 
     int32_t bos_token_id = 1;
     int32_t eos_token_id = 2;

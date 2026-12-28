@@ -3259,6 +3259,105 @@ void parse_hf_config_json(const JsonValue& root, ModelConfig& cfg) {
     if (const auto* v = find_cfg("tie_word_embeddings"); v && v->is_bool()) {
         cfg.tie_word_embeddings = v->as_bool();
     }
+
+    // Unified multimodal vision_config parsing (Qwen2.5/3/3.5/4-VL, Pixtral/Mistral3, Gemma3/4 SigLIP, CLIP/LLaVA)
+    if (const auto* vc_j = root.find("vision_config"); vc_j && vc_j->is_object()) {
+        auto& vc = cfg.vision;
+        auto v_u32 = [&](const char* k, uint32_t& dst) {
+            if (const auto* x = vc_j->find(k); x && x->is_number() && x->as_int() >= 0) {
+                dst = static_cast<uint32_t>(x->as_int());
+            }
+        };
+        auto v_f32 = [&](const char* k, float& dst) {
+            if (const auto* x = vc_j->find(k); x && x->is_number()) dst = static_cast<float>(x->as_double());
+        };
+        v_u32("depth", vc.depth);
+        if (vc.depth == 0u) v_u32("num_hidden_layers", vc.depth);
+        v_u32("hidden_size", vc.hidden_size);
+        if (vc.hidden_size == 0u) v_u32("mm_embed_dim", vc.hidden_size);
+        v_u32("intermediate_size", vc.intermediate_size);
+        v_u32("pooling_kernel_size", vc.spatial_merge_size);
+        v_u32("mm_posemb_size", vc.num_position_embeddings);
+        v_u32("num_soft_tokens", vc.max_soft_tokens);
+        v_u32("output_proj_dims", vc.out_hidden_size);
+        v_u32("num_heads", vc.num_heads);
+        if (vc.num_heads == 0u) v_u32("num_attention_heads", vc.num_heads);
+        v_u32("patch_size", vc.patch_size);
+        v_u32("temporal_patch_size", vc.temporal_patch_size);
+        v_u32("in_channels", vc.num_channels);
+        if (const auto* nc = vc_j->find("num_channels"); nc && nc->is_number() && nc->as_int() > 0) {
+            vc.num_channels = static_cast<uint32_t>(nc->as_int());
+        }
+        v_u32("spatial_merge_size", vc.spatial_merge_size);
+        v_u32("image_size", vc.image_size);
+        v_u32("max_image_size", vc.max_image_size);
+        v_u32("out_hidden_size", vc.out_hidden_size);
+        if (vc.out_hidden_size == 0u) vc.out_hidden_size = cfg.hidden_size;
+        v_u32("num_position_embeddings", vc.num_position_embeddings);
+        v_f32("layer_norm_eps", vc.eps);
+        v_f32("rms_norm_eps", vc.eps);
+        v_f32("rope_theta", vc.rope_theta);
+        if (const auto* rp = vc_j->find("rope_parameters"); rp && rp->is_object()) {
+            if (const auto* rt = rp->find("rope_theta"); rt && rt->is_number()) {
+                vc.rope_theta = static_cast<float>(rt->as_double());
+            }
+        }
+        if (const auto* ha = vc_j->find("hidden_act"); ha && ha->is_string()) {
+            vc.gelu_tanh = (ha->as_string() != "gelu");
+        }
+        if (const auto* ds = vc_j->find("deepstack_visual_indexes"); ds && ds->is_array()) {
+            vc.deepstack_layers.clear();
+            for (const auto& it : ds->as_array()) {
+                if (it.is_number() && it.as_int() >= 0) vc.deepstack_layers.push_back(static_cast<uint32_t>(it.as_int()));
+            }
+        }
+        std::string vmt;
+        if (const auto* mt = vc_j->find("model_type"); mt && mt->is_string()) vmt = mt->as_string();
+        if ((vmt.find("gemma4_unified") != std::string::npos || vmt.find("unified_vision") != std::string::npos) &&
+            vc.hidden_size > 0u) {
+            vc.family = ModelConfig::VisionFamily::Gemma4Unified;
+            if (vc.patch_size == 0u) vc.patch_size = 16u;
+            if (vc.spatial_merge_size <= 1u) vc.spatial_merge_size = 3u;
+            if (vc.max_soft_tokens == 0u) vc.max_soft_tokens = 280u;
+            v_f32("rms_norm_eps", vc.eps);
+            vc.image_mean[0] = 0.0f; vc.image_mean[1] = 0.0f; vc.image_mean[2] = 0.0f;
+            vc.image_std[0]  = 1.0f; vc.image_std[1]  = 1.0f; vc.image_std[2]  = 1.0f;
+        } else if (vc.depth > 0u && vc.hidden_size > 0u) {
+            if (vmt.find("pixtral") != std::string::npos || cfg.arch == "nemochonk") {
+                vc.family = ModelConfig::VisionFamily::Pixtral;
+                vc.use_rmsnorm = true;
+                vc.pixtral_rope_neox = false;
+            } else if (vmt.find("qwen") != std::string::npos || vc.temporal_patch_size > 1u ||
+                       vc.num_position_embeddings > 0u ||
+                       cfg.arch == "qwen4exp" || cfg.arch == "qwen35" || cfg.arch == "qwen35moe") {
+                vc.family = ModelConfig::VisionFamily::QwenVL;
+                vc.use_rmsnorm = false;
+                if (vc.temporal_patch_size == 0u) vc.temporal_patch_size = 2u;
+                if (vc.spatial_merge_size == 0u) vc.spatial_merge_size = 2u;
+                vc.image_mean[0] = 0.5f; vc.image_mean[1] = 0.5f; vc.image_mean[2] = 0.5f;
+                vc.image_std[0]  = 0.5f; vc.image_std[1]  = 0.5f; vc.image_std[2]  = 0.5f;
+            } else if (vmt.find("siglip") != std::string::npos || cfg.arch == "gemma3" || cfg.arch == "gemma4") {
+                vc.family = ModelConfig::VisionFamily::Siglip;
+                vc.image_mean[0] = 0.5f; vc.image_mean[1] = 0.5f; vc.image_mean[2] = 0.5f;
+                vc.image_std[0]  = 0.5f; vc.image_std[1]  = 0.5f; vc.image_std[2]  = 0.5f;
+            } else {
+                vc.family = ModelConfig::VisionFamily::Clip;
+            }
+        }
+        auto top_i32 = [&](std::initializer_list<const char*> keys, int32_t& dst) {
+            for (const char* k : keys) {
+                if (const auto* x = root.find(k); x && x->is_number()) {
+                    dst = static_cast<int32_t>(x->as_int());
+                    return;
+                }
+            }
+        };
+        top_i32({"image_token_id", "image_token_index"}, vc.image_token_id);
+        top_i32({"image_break_token_id"}, vc.image_break_token_id);
+        top_i32({"image_end_token_id"}, vc.image_end_token_id);
+        top_i32({"vision_start_token_id", "boi_token_id", "boi_token_index"}, vc.vision_start_token_id);
+        top_i32({"vision_end_token_id", "eoi_token_id", "eoi_token_index"}, vc.vision_end_token_id);
+    }
     if (const auto* v = find_cfg("norm_topk_prob"); v && v->is_bool()) {
         cfg.norm_topk_prob = v->as_bool();
     }
@@ -3978,12 +4077,53 @@ bool load_nemochonk_params_and_map(const JsonValue& root, ModelArchive& archive)
         }
     }
 
-    // Remove raw source/vision/qscale entries so archive.tensors holds only canonical Smoothinfer + mtp.* tensors
+    // Parse embedded Pixtral vision_encoder metadata from params.json (NemoChonk-Nano / Mistral-Large-5)
+    if (const auto* ve = root.find("vision_encoder"); ve && ve->is_object()) {
+        auto& vc = cfg.vision;
+        auto vu = [&](const char* k, uint32_t& dst) {
+            if (const auto* x = ve->find(k); x && x->is_number() && x->as_int() >= 0) {
+                dst = static_cast<uint32_t>(x->as_int());
+            }
+        };
+        auto vi = [&](const char* k, int32_t& dst) {
+            if (const auto* x = ve->find(k); x && x->is_number()) dst = static_cast<int32_t>(x->as_int());
+        };
+        vu("num_hidden_layers", vc.depth);
+        vu("hidden_size", vc.hidden_size);
+        vu("intermediate_size", vc.intermediate_size);
+        vu("num_attention_heads", vc.num_heads);
+        vu("patch_size", vc.patch_size);
+        vu("num_channels", vc.num_channels);
+        vu("spatial_merge_size", vc.spatial_merge_size);
+        vu("image_size", vc.image_size);
+        vu("max_image_size", vc.max_image_size);
+        if (const auto* rt = ve->find("rope_theta"); rt && rt->is_number()) {
+            vc.rope_theta = static_cast<float>(rt->as_double());
+        }
+        if (const auto* gt = ve->find("projector_gelu_tanh_approximate"); gt && gt->is_bool()) {
+            vc.gelu_tanh = gt->as_bool();
+        }
+        vi("image_token_id", vc.image_token_id);
+        vi("image_break_token_id", vc.image_break_token_id);
+        vi("image_end_token_id", vc.image_end_token_id);
+        vc.out_hidden_size = cfg.hidden_size;
+        vc.eps = (cfg.rms_norm_eps > 0.0f) ? cfg.rms_norm_eps : 1e-5f;
+        vc.use_rmsnorm = true;
+        vc.pixtral_rope_neox = false; // Raw Safetensors wq/wk use interleaved (2i, 2i+1) pairs
+        vc.image_mean[0] = 0.48145466f; vc.image_mean[1] = 0.4578275f; vc.image_mean[2] = 0.40821073f;
+        vc.image_std[0]  = 0.26862954f; vc.image_std[1]  = 0.26130258f; vc.image_std[2]  = 0.27577711f;
+        if (vc.depth > 0u && vc.hidden_size > 0u) {
+            vc.family = ModelConfig::VisionFamily::Pixtral;
+        }
+    }
+
+    // Keep canonical Smoothinfer LLM + mtp.* + embedded Pixtral vision tensors; drop raw source/qscale entries
     for (auto it = archive.tensors.begin(); it != archive.tensors.end(); ) {
         const std::string& k = it->first;
         const bool keep = (k.rfind("blk.", 0) == 0 || k.rfind("mtp.", 0) == 0 ||
                            k == "token_embd.weight" || k == "output_norm.weight" ||
-                           k == "output.weight" || k == "hc_head_read.weight");
+                           k == "output.weight" || k == "hc_head_read.weight" ||
+                           is_vision_tensor_name(k));
         if (!keep) it = archive.tensors.erase(it);
         else ++it;
     }
@@ -3996,13 +4136,15 @@ bool load_nemochonk_params_and_map(const JsonValue& root, ModelArchive& archive)
 void post_process_safetensors_archive(ModelArchive& archive) {
     const auto& cfg = archive.config;
     if (cfg.arch == "museglimmer" || cfg.arch == "gemma4" || cfg.arch == "gemma3") {
+        const bool keep_vision = cfg.vision.enabled();
         for (auto it = archive.tensors.begin(); it != archive.tensors.end(); ) {
-            if (it->first.rfind("model.vision_", 0) == 0 ||
-                it->first.rfind("model.audio_", 0) == 0 ||
-                it->first.rfind("model.embed_vision.", 0) == 0 ||
-                it->first.rfind("model.embed_audio.", 0) == 0 ||
-                it->first.rfind("vision_tower.", 0) == 0 ||
-                it->first.rfind("audio_tower.", 0) == 0) {
+            const bool is_audio = (it->first.rfind("model.audio_", 0) == 0 ||
+                                   it->first.rfind("model.embed_audio.", 0) == 0 ||
+                                   it->first.rfind("audio_tower.", 0) == 0);
+            const bool is_vis = (it->first.rfind("model.vision_", 0) == 0 ||
+                                 it->first.rfind("model.embed_vision.", 0) == 0 ||
+                                 it->first.rfind("vision_tower.", 0) == 0);
+            if (is_audio || (is_vis && !keep_vision)) {
                 it = archive.tensors.erase(it);
             } else {
                 ++it;

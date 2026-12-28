@@ -821,6 +821,49 @@ void populate_config_from_meta_map(const std::unordered_map<std::string, MetaVal
         if (meta.find(p + ".expert_gating_func") == meta.end()) cfg.expert_gating_sigmoid = true;
     }
 
+    // Standard llama.cpp GGUF multimodal mmproj metadata (clip.vision.* / clip.projector_type)
+    if (get_u32("clip.vision.block_count", 0) > 0 || get_u32("clip.vision.embedding_length", 0) > 0) {
+        auto& vc = cfg.vision;
+        vc.depth = get_u32("clip.vision.block_count", 0);
+        vc.hidden_size = get_u32("clip.vision.embedding_length", 0);
+        vc.intermediate_size = get_u32("clip.vision.feed_forward_length", 0);
+        vc.num_heads = get_u32("clip.vision.attention.head_count", 0);
+        vc.patch_size = get_u32("clip.vision.patch_size", 14);
+        vc.image_size = get_u32("clip.vision.image_size", 224);
+        vc.out_hidden_size = get_u32("clip.vision.projection_dim", 0);
+        vc.spatial_merge_size = get_u32("clip.vision.spatial_merge_size", 1);
+        vc.eps = get_f32("clip.vision.attention.layer_norm_epsilon", 1e-6f);
+        if (auto it = meta.find("clip.vision.image_mean"); it != meta.end()) {
+            if (auto* arr = std::get_if<std::vector<float>>(&it->second.v); arr && arr->size() >= 3) {
+                for (int i = 0; i < 3; ++i) vc.image_mean[i] = (*arr)[i];
+            }
+        }
+        if (auto it = meta.find("clip.vision.image_std"); it != meta.end()) {
+            if (auto* arr = std::get_if<std::vector<float>>(&it->second.v); arr && arr->size() >= 3) {
+                for (int i = 0; i < 3; ++i) vc.image_std[i] = (*arr)[i];
+            }
+        }
+        std::string pt;
+        if (auto it = meta.find("clip.projector_type"); it != meta.end()) pt = it->second.as_str();
+        if (pt.find("qwen") != std::string::npos) {
+            vc.family = ModelConfig::VisionFamily::QwenVL;
+            vc.use_rmsnorm = false;
+            vc.gelu_tanh = true;
+            if (vc.spatial_merge_size <= 1u) vc.spatial_merge_size = 2u;
+        } else if (pt.find("pixtral") != std::string::npos) {
+            vc.family = ModelConfig::VisionFamily::Pixtral;
+            vc.use_rmsnorm = true;
+            vc.pixtral_rope_neox = false;
+            if (vc.spatial_merge_size <= 1u) vc.spatial_merge_size = 2u;
+        } else if (pt.find("gemma4uv") != std::string::npos) {
+            vc.family = ModelConfig::VisionFamily::Gemma4Unified;
+        } else if (pt.find("siglip") != std::string::npos || pt.find("gemma") != std::string::npos) {
+            vc.family = ModelConfig::VisionFamily::Siglip;
+        } else {
+            vc.family = ModelConfig::VisionFamily::Clip;
+        }
+    }
+
     if (archive) {
         cfg.has_qk_norm = false;
         cfg.has_qkv_bias = false;

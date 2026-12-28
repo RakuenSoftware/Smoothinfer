@@ -528,7 +528,8 @@ Status decode_rad_affine(const RadEncoding& e,
 
 } // namespace
 
-StatusOr<std::unique_ptr<ModelArchive>> load_rad(const std::string& path) {
+namespace {
+StatusOr<std::unique_ptr<ModelArchive>> load_rad_impl(const std::string& path, bool vision_only) {
     auto mm_or = MmapFile::open(path);
     if (!mm_or) return mm_or.status();
 
@@ -849,6 +850,98 @@ StatusOr<std::unique_ptr<ModelArchive>> load_rad(const std::string& path) {
     if (cfg.head_dim == 0 && cfg.num_heads > 0) cfg.head_dim = cfg.hidden_size / cfg.num_heads;
     if (cfg.moe_intermediate_size == 0) cfg.moe_intermediate_size = cfg.intermediate_size;
 
+    // Parse embedded Vision Tower metadata (Qwen4-35B / Qwen3-VL / NemoChonk-Pixtral / Gemma-SigLIP)
+    {
+        auto& vc = cfg.vision;
+        uint32_t v_depth = 0u, v_hidden = 0u;
+        read_i({"vision_config.depth", "vision_config.num_hidden_layers",
+                "vision_encoder.num_hidden_layers", "vision_encoder.depth"}, v_depth);
+        read_i({"vision_config.hidden_size", "vision_encoder.hidden_size"}, v_hidden);
+        if (v_depth > 0u && v_hidden > 0u) {
+            vc.depth = v_depth;
+            vc.hidden_size = v_hidden;
+            read_i({"vision_config.intermediate_size", "vision_encoder.intermediate_size"}, vc.intermediate_size);
+            read_i({"vision_config.num_heads", "vision_config.num_attention_heads",
+                    "vision_encoder.num_attention_heads", "vision_encoder.num_heads"}, vc.num_heads);
+            read_i({"vision_config.patch_size", "vision_encoder.patch_size"}, vc.patch_size);
+            read_i({"vision_config.temporal_patch_size"}, vc.temporal_patch_size);
+            read_i({"vision_config.in_channels", "vision_encoder.num_channels"}, vc.num_channels);
+            read_i({"vision_config.spatial_merge_size", "vision_encoder.spatial_merge_size"}, vc.spatial_merge_size);
+            read_i({"vision_config.image_size", "vision_encoder.image_size"}, vc.image_size);
+            read_i({"vision_encoder.max_image_size", "vision_config.max_image_size"}, vc.max_image_size);
+            read_i({"vision_config.out_hidden_size", "vision_encoder.out_hidden_size"}, vc.out_hidden_size);
+            if (vc.out_hidden_size == 0u) vc.out_hidden_size = cfg.hidden_size;
+            read_i({"vision_config.num_position_embeddings"}, vc.num_position_embeddings);
+            read_f({"vision_config.rope_parameters.rope_theta", "vision_config.rope_theta",
+                    "vision_encoder.rope_theta"}, vc.rope_theta);
+            read_f({"vision_config.layer_norm_eps", "vision_config.rms_norm_eps"}, vc.eps);
+
+            const bool has_pixtral_meta =
+                (kv_i.count("vision_encoder.num_hidden_layers") > 0 ||
+                 kv_s.count("vision_encoder.mm_projector_id") > 0 ||
+                 cfg.arch == "nemochonk" || cfg.arch == "mistrallarge5" || cfg.arch == "mistral3");
+            const bool has_qwen_vl_meta =
+                (vc.temporal_patch_size > 1u || vc.num_position_embeddings > 0u ||
+                 cfg.arch == "qwen4exp" || cfg.arch == "qwen35" || cfg.arch == "qwen35moe" ||
+                 cfg.arch == "qwen3vl" || cfg.arch == "qwen2vl");
+            if (has_pixtral_meta) {
+                vc.family = ModelConfig::VisionFamily::Pixtral;
+                vc.use_rmsnorm = true;
+                vc.eps = (cfg.rms_norm_eps > 0.0f) ? cfg.rms_norm_eps : 1e-5f;
+                vc.pixtral_rope_neox = true; // RAD v.blk.*.qkv is pre-permuted to rotate-half
+                vc.image_mean[0] = 0.48145466f; vc.image_mean[1] = 0.4578275f; vc.image_mean[2] = 0.40821073f;
+                vc.image_std[0]  = 0.26862954f; vc.image_std[1]  = 0.26130258f; vc.image_std[2]  = 0.27577711f;
+            } else if (has_qwen_vl_meta) {
+                vc.family = ModelConfig::VisionFamily::QwenVL;
+                vc.use_rmsnorm = false;
+                vc.eps = 1e-6f;
+                if (vc.temporal_patch_size == 0u) vc.temporal_patch_size = 2u;
+                if (vc.spatial_merge_size == 0u) vc.spatial_merge_size = 2u;
+                vc.image_mean[0] = 0.5f; vc.image_mean[1] = 0.5f; vc.image_mean[2] = 0.5f;
+                vc.image_std[0]  = 0.5f; vc.image_std[1]  = 0.5f; vc.image_std[2]  = 0.5f;
+                const std::string vact = read_s({"vision_config.hidden_act"});
+                vc.gelu_tanh = (vact != "gelu");
+            } else if (cfg.arch == "gemma3" || cfg.arch == "gemma4") {
+                vc.family = ModelConfig::VisionFamily::Siglip;
+                vc.image_mean[0] = 0.5f; vc.image_mean[1] = 0.5f; vc.image_mean[2] = 0.5f;
+                vc.image_std[0]  = 0.5f; vc.image_std[1]  = 0.5f; vc.image_std[2]  = 0.5f;
+            } else {
+                vc.family = ModelConfig::VisionFamily::Clip;
+            }
+
+            auto parse_f3 = [&](const char* key, float dst[3]) {
+                const std::string s = read_s({key});
+                if (s.empty()) return;
+                std::istringstream iss(s);
+                float a = 0, b = 0, c = 0;
+                if (iss >> a >> b >> c) { dst[0] = a; dst[1] = b; dst[2] = c; }
+            };
+            parse_f3("preprocessor.image_mean", vc.image_mean);
+            parse_f3("preprocessor.image_std", vc.image_std);
+
+            auto read_i32 = [&](std::initializer_list<const char*> keys, int32_t& dst) {
+                for (const char* k : keys) {
+                    if (auto it = kv_i.find(k); it != kv_i.end()) {
+                        dst = static_cast<int32_t>(it->second);
+                        return;
+                    }
+                }
+            };
+            read_i32({"image_token_id", "vision_encoder.image_token_id", "image_token_index"}, vc.image_token_id);
+            read_i32({"image_break_token_id", "vision_encoder.image_break_token_id"}, vc.image_break_token_id);
+            read_i32({"image_end_token_id", "vision_encoder.image_end_token_id"}, vc.image_end_token_id);
+            read_i32({"vision_start_token_id", "boi_token_index"}, vc.vision_start_token_id);
+            read_i32({"vision_end_token_id", "eoi_token_index"}, vc.vision_end_token_id);
+
+            const std::string ds = read_s({"vision_config.deepstack_visual_indexes"});
+            if (!ds.empty()) {
+                std::istringstream iss(ds);
+                uint32_t idx = 0u;
+                while (iss >> idx) vc.deepstack_layers.push_back(idx);
+            }
+        }
+    }
+
     // ------------------------------------------------------------------
     // 2. Vocab section -> TokenizerSpec
     // ------------------------------------------------------------------
@@ -946,6 +1039,9 @@ StatusOr<std::unique_ptr<ModelArchive>> load_rad(const std::string& path) {
         std::memcpy(&ent, mm.data() + hdr.dir_off + i * sizeof(RadFileEntry), sizeof(ent));
         auto name_or = get_str(ent.name);
         if (!name_or) return name_or.status();
+        if (vision_only && !is_vision_tensor_name(*name_or)) {
+            continue;
+        }
         if (ent.enc >= encs.size()) {
             return Status::invalid_argument("RAD weight '" + *name_or + "' references invalid encoding index");
         }
@@ -1283,6 +1379,16 @@ StatusOr<std::unique_ptr<ModelArchive>> load_rad(const std::string& path) {
                 archive->tensors.size(), n_plain, n_mxfp4, n_affine,
                 static_cast<double>(archive->total_weight_bytes()) / (1024.0 * 1024.0));
     return archive;
+}
+
+} // namespace
+
+StatusOr<std::unique_ptr<ModelArchive>> load_rad(const std::string& path) {
+    return load_rad_impl(path, /*vision_only=*/false);
+}
+
+StatusOr<std::unique_ptr<ModelArchive>> load_rad_vision_only(const std::string& path) {
+    return load_rad_impl(path, /*vision_only=*/true);
 }
 
 } // namespace si
