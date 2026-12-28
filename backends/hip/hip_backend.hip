@@ -1807,10 +1807,11 @@ public:
                 (rty == RAD_GG_Q4_K && (p.K & 255u) == 0u) ||
                 (rty == RAD_GG_Q5_K && (p.K & 255u) == 0u) ||
                 (rty == RAD_GG_Q6_K && (p.K & 255u) == 0u)) && p.M >= 8u) ||
-              (p.b_dtype == DType::NVFP4 && (p.K & 63u) == 0u && p.M >= 2u)));
+              (p.b_dtype == DType::NVFP4 && (p.K & 63u) == 0u && p.M >= 2u) ||
+              ((p.b_dtype == DType::BF16 || p.b_dtype == DType::F16) && (p.K & 31u) == 0u && p.M >= 32u)));
         if (rdna3_wmma_a16) {
             need_b = static_cast<std::size_t>(p.M) * p.K * sizeof(uint16_t);
-            preq_kind = 3u;
+            preq_kind = (p.b_dtype == DType::BF16) ? 4u : 3u;
         } else if (p.M < 16u && (p.K & 7u) == 0u) {
             if (is_mx_nv_rdna3) {
                 need_b = static_cast<std::size_t>(p.M) * p.K * sizeof(uint16_t);
@@ -1842,14 +1843,14 @@ public:
         // p.reuse_a_preq is explicit so direct CPU writes to host_ptr() cannot hit stale entries.
         const bool auto_reuse_preq =
             (a.domain() == MemDomain::DeviceLocal) &&
-            ((preq_kind == 1u) || ((rdna3_wmma_a16 || is_mx_nv_rdna3) && preq_kind == 3u));
+            ((preq_kind == 1u) || ((rdna3_wmma_a16 || is_mx_nv_rdna3) && (preq_kind == 3u || preq_kind == 4u)));
         if (preq_kind == 2u) {
             if (!bf16_act_ || bf16_act_->size_bytes() < need_b) {
                 auto qb = allocate(need_b, MemDomain::DeviceLocal);
                 if (qb) bf16_act_ = std::move(*qb);
             }
             if (bf16_act_) q8_ptr = static_cast<RadGgmlQ8_1*>(bf16_act_->native_handle());
-        } else if (preq_kind == 1u || preq_kind == 3u) {
+        } else if (preq_kind == 1u || preq_kind == 3u || preq_kind == 4u) {
             if ((p.reuse_a_preq || auto_reuse_preq) && c_ptr != a_ptr) {
                 slot = preq_find(a_ptr, p.M, p.K, preq_kind);
                 if (slot) skip_preq = true;
@@ -1875,7 +1876,7 @@ public:
             if (slot) slot->kind = 0u;
             return Status::unimplemented(std::string("hip op_gemm unsupported b_dtype: ") + dtype_name(p.b_dtype));
         }
-        if (slot && !is_f32in_lds && (preq_kind == 1u || preq_kind == 3u) && c_ptr != a_ptr) {
+        if (slot && !is_f32in_lds && (preq_kind == 1u || preq_kind == 3u || preq_kind == 4u) && c_ptr != a_ptr) {
             if (!skip_preq) preq_commit(slot, a_ptr, p.M, p.K, preq_kind);
         }
         preq_invalidate(c_ptr);

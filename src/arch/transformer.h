@@ -547,7 +547,7 @@ private:
     // Runs linear projection C = A @ W^T, dispatching to NPU when M >= thresh and NPU weight is bound.
     Status run_linear(Device& gpu_dev, Device* npu_dev, uint32_t npu_thresh,
                       const Buffer& a, const WeightBuf& w, Buffer& c,
-                      uint32_t M, uint32_t N, uint32_t K);
+                      uint32_t M, uint32_t N, uint32_t K, bool reuse_a_preq = false);
 
     // Runs trunk layers [0..num_layers-1] returning final hidden state buffer on cur_dev.
     StatusOr<std::pair<Device*, BufferPtr>> forward_trunk(std::span<const int32_t> tokens,
@@ -798,6 +798,7 @@ private:
         BufferPtr qg, q, q_gate, k, v, attn_out;
         BufferPtr gate, up, act, down, co_norm, co_up;
         BufferPtr ids, lm_h, lm_norm, logits;
+        BufferPtr rr_seg_q, rr_seg_k_tail, rr_seg_k, rr_seg_v, rr_seg_o;
         BufferPtr npu_a, npu_c;
         BufferPtr npu_a_gpu, npu_c_gpu;
         Device* npu_peer_gpu = nullptr;
@@ -1283,6 +1284,13 @@ private:
                              const std::vector<float>& w, const std::vector<float>& b,
                              Buffer& out, uint32_t rows, uint32_t cols, float eps) const;
     StatusOr<std::vector<float>> forward_trunk_final_norm_host(std::span<const int32_t> tokens);
+    bool can_batched_packed_rerank() const noexcept;
+    StatusOr<std::vector<float>> forward_batched_prefix_tails(
+        std::span<const int32_t> prefix_ids,
+        const std::vector<std::vector<int32_t>>& tails);
+    Status ensure_yes_no_head_rows(int32_t yes_id, int32_t no_id);
+    bool score_yes_no_cached(const float* normed_h, int32_t yes_id, int32_t no_id,
+                             float& out_yes, float& out_no) const noexcept;
     int32_t resolve_task_id(std::string_view task) const noexcept;
 
     std::unique_ptr<VisionEncoder> vision_encoder_;
@@ -1295,6 +1303,8 @@ private:
     WeightBuf hc_head_read_;        // NemoChonk static HC head read [hc_count]
     HcWeights output_hc_;           // Qwen4-Exp final HC collapse (replaces output_norm_)
     WeightBuf lm_head_;
+    int32_t cached_yes_no_ids_[2] = {-1, -1};
+    std::vector<float> cached_yes_no_w_[2];
     std::vector<LayerWeights> layers_;
     Device* co_prefill_dev_ = nullptr;
     float co_prefill_cpu_frac_ = 0.22f;

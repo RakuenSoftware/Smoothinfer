@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <type_traits>
 
 #if defined(__CUDACC__)
 #include <mma.h>
@@ -781,6 +782,8 @@ k_gemv_q4_k_m1_f4_2r(const float* __restrict__ A, const uint8_t* __restrict__ B,
 //           Uses branchless 0xC8643210u doubled-E2M1 bit-LUT (0 branches, 0 memory LUTs!).
 // ============================================================================
 static constexpr int RAD_GG_NVFP4 = 100;
+static constexpr int RAD_GG_F16   = 101;
+static constexpr int RAD_GG_BF16  = 102;
 
 __device__ __forceinline__ float si_nvfp4_e4m3_pos_f32(uint32_t u) {
     const uint32_t v = u & 0x7Fu;
@@ -9475,8 +9478,11 @@ k_rdna3_wmma_64x128_db(const uint4* __restrict__ A16,
                        float alpha, float beta, uint32_t ldc) {
 #if SI_HIP_HAS_RDNA3_WMMA
     using v16hf = __fp16 __attribute__((ext_vector_type(16)));
+    using v16bf = __bf16 __attribute__((ext_vector_type(16)));
     using v2hf  = __fp16 __attribute__((ext_vector_type(2)));
     using v8f   = float  __attribute__((ext_vector_type(8)));
+    constexpr bool kIsBf16    = (RAD_TY == RAD_GG_BF16);
+    constexpr bool kIsDense16 = (RAD_TY == RAD_GG_F16 || RAD_TY == RAD_GG_BF16);
 
     constexpr uint32_t SA_STRIDE = 18u;             // 18 uint32 = 36 fp16 (gcd(18,32)=2 -> 0 bank conflicts!)
     constexpr uint32_t SB_STRIDE = 18u;
@@ -9526,6 +9532,7 @@ k_rdna3_wmma_64x128_db(const uint4* __restrict__ A16,
     const uint32_t nb32  = K >> 5u;
     const uint32_t nb256 = K >> 8u;
     const std::size_t b_row_bytes =
+        (RAD_TY == RAD_GG_F16 || RAD_TY == RAD_GG_BF16) ? (static_cast<std::size_t>(n_g) * K * 2u) :
         (RAD_TY == RAD_GG_Q4_K)  ? (static_cast<std::size_t>(n_g) * nb256 * 144u) :
         (RAD_TY == RAD_GG_Q5_K)  ? (static_cast<std::size_t>(n_g) * nb256 * 176u) :
         (RAD_TY == RAD_GG_Q6_K)  ? (static_cast<std::size_t>(n_g) * nb256 * 210u) :
@@ -9533,6 +9540,9 @@ k_rdna3_wmma_64x128_db(const uint4* __restrict__ A16,
                                    (static_cast<std::size_t>(n_g) * (nb32 >> 1u) * 40u);
     const uint32_t* B_row = B + (b_row_bytes >> 2u);
     const bool b_row_unal = (b_row_bytes & 2u) != 0u;
+    const uint4* B16 = reinterpret_cast<const uint4*>(B);
+    const std::size_t b16_row = static_cast<std::size_t>(n_g) * (K >> 3u);
+    (void)B_row; (void)b_row_unal; (void)B16; (void)b16_row;
 
     const uint32_t sg_m = (sg >> 1u) * 32u;
     const uint32_t sg_n = (sg & 1u) * 64u;
@@ -9726,52 +9736,67 @@ k_rdna3_wmma_64x128_db(const uint4* __restrict__ A16,
             emit_w(1u, w1, hsc0);
             emit_w(2u, w2, hsc1);
             emit_w(3u, w3, hsc1);
+        } else if constexpr (kIsDense16) {
+            const std::size_t bi = b16_row + (k0 >> 3u);
+            const uint4 v0 = B16[bi + 0u];
+            const uint4 v1 = B16[bi + 1u];
+            const uint4 v2 = B16[bi + 2u];
+            const uint4 v3 = B16[bi + 3u];
+            sB[sb_dst +  0u] = v0.x; sB[sb_dst +  1u] = v0.y; sB[sb_dst +  2u] = v0.z; sB[sb_dst +  3u] = v0.w;
+            sB[sb_dst +  4u] = v1.x; sB[sb_dst +  5u] = v1.y; sB[sb_dst +  6u] = v1.z; sB[sb_dst +  7u] = v1.w;
+            sB[sb_dst +  8u] = v2.x; sB[sb_dst +  9u] = v2.y; sB[sb_dst + 10u] = v2.z; sB[sb_dst + 11u] = v2.w;
+            sB[sb_dst + 12u] = v3.x; sB[sb_dst + 13u] = v3.y; sB[sb_dst + 14u] = v3.z; sB[sb_dst + 15u] = v3.w;
         }
     };
 
-    auto ld_frag = [](const uint32_t* p) -> v16hf {
-        union { uint2 v[4]; v16hf f; } u;
+    using v16t = std::conditional_t<kIsBf16, v16bf, v16hf>;
+    auto ld_frag = [](const uint32_t* p) -> v16t {
+        union { uint2 v[4]; v16t f; } u;
         const auto* p2 = reinterpret_cast<const uint2*>(p);
         u.v[0] = p2[0]; u.v[1] = p2[1]; u.v[2] = p2[2]; u.v[3] = p2[3];
         return u.f;
     };
+    auto mma16 = [](v16t a, v16t b, v8f c) -> v8f {
+        if constexpr (kIsBf16) return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, c);
+        else                   return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
+    };
 
     auto wmma_step = [&](uint32_t sa_rd, uint32_t sb_rd) {
-        v16hf mA0 = ld_frag(&sA[sa_rd + sa_m0]);
-        v16hf mA1 = ld_frag(&sA[sa_rd + sa_m1]);
-        v16hf mB0 = ld_frag(&sB[sb_rd + sb_n0]);
-        v16hf mB1 = ld_frag(&sB[sb_rd + sb_n1]);
-        c00 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(mA0, mB0, c00);
-        c10 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(mA1, mB0, c10);
+        v16t mA0 = ld_frag(&sA[sa_rd + sa_m0]);
+        v16t mA1 = ld_frag(&sA[sa_rd + sa_m1]);
+        v16t mB0 = ld_frag(&sB[sb_rd + sb_n0]);
+        v16t mB1 = ld_frag(&sB[sb_rd + sb_n1]);
+        c00 = mma16(mA0, mB0, c00);
+        c10 = mma16(mA1, mB0, c10);
 
         mB0 = ld_frag(&sB[sb_rd + sb_n2]);
-        c01 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(mA0, mB1, c01);
-        c11 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(mA1, mB1, c11);
+        c01 = mma16(mA0, mB1, c01);
+        c11 = mma16(mA1, mB1, c11);
 
         mB1 = ld_frag(&sB[sb_rd + sb_n3]);
-        c02 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(mA0, mB0, c02);
-        c12 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(mA1, mB0, c12);
+        c02 = mma16(mA0, mB0, c02);
+        c12 = mma16(mA1, mB0, c12);
 
         mB0 = ld_frag(&sB[sb_rd + sb_n0 + 8u]);
-        c03 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(mA0, mB1, c03);
-        c13 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(mA1, mB1, c13);
+        c03 = mma16(mA0, mB1, c03);
+        c13 = mma16(mA1, mB1, c13);
 
         mA0 = ld_frag(&sA[sa_rd + sa_m0 + 8u]);
         mA1 = ld_frag(&sA[sa_rd + sa_m1 + 8u]);
         mB1 = ld_frag(&sB[sb_rd + sb_n1 + 8u]);
-        c00 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(mA0, mB0, c00);
-        c10 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(mA1, mB0, c10);
+        c00 = mma16(mA0, mB0, c00);
+        c10 = mma16(mA1, mB0, c10);
 
         mB0 = ld_frag(&sB[sb_rd + sb_n2 + 8u]);
-        c01 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(mA0, mB1, c01);
-        c11 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(mA1, mB1, c11);
+        c01 = mma16(mA0, mB1, c01);
+        c11 = mma16(mA1, mB1, c11);
 
         mB1 = ld_frag(&sB[sb_rd + sb_n3 + 8u]);
-        c02 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(mA0, mB0, c02);
-        c12 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(mA1, mB0, c12);
+        c02 = mma16(mA0, mB0, c02);
+        c12 = mma16(mA1, mB0, c12);
 
-        c03 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(mA0, mB1, c03);
-        c13 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(mA1, mB1, c13);
+        c03 = mma16(mA0, mB1, c03);
+        c13 = mma16(mA1, mB1, c13);
     };
 
     if (m_ok) {
@@ -9796,13 +9821,32 @@ k_rdna3_wmma_64x128_db(const uint4* __restrict__ A16,
             next_a0 = A16[a_idx];
             next_a1 = A16[a_idx + 1u];
         }
+        uint4 next_b0 = make_uint4(0u, 0u, 0u, 0u);
+        uint4 next_b1 = make_uint4(0u, 0u, 0u, 0u);
+        uint4 next_b2 = make_uint4(0u, 0u, 0u, 0u);
+        uint4 next_b3 = make_uint4(0u, 0u, 0u, 0u);
+        if constexpr (kIsDense16) {
+            if (n_ok) {
+                const std::size_t bi = b16_row + (k0 >> 3u);
+                next_b0 = B16[bi + 0u]; next_b1 = B16[bi + 1u];
+                next_b2 = B16[bi + 2u]; next_b3 = B16[bi + 3u];
+            }
+        }
 
         wmma_step(rd * SA_BUF, rd * SB_BUF);
 
         const uint32_t sa_wr = wr * SA_BUF + sa_base;
         sA[sa_wr + 0u] = next_a0.x; sA[sa_wr + 1u] = next_a0.y; sA[sa_wr + 2u] = next_a0.z; sA[sa_wr + 3u] = next_a0.w;
         sA[sa_wr + 4u] = next_a1.x; sA[sa_wr + 5u] = next_a1.y; sA[sa_wr + 6u] = next_a1.z; sA[sa_wr + 7u] = next_a1.w;
-        dequant_store_b(k0, wr * SB_BUF + sb_base);
+        if constexpr (kIsDense16) {
+            const uint32_t sb_wr = wr * SB_BUF + sb_base;
+            sB[sb_wr +  0u] = next_b0.x; sB[sb_wr +  1u] = next_b0.y; sB[sb_wr +  2u] = next_b0.z; sB[sb_wr +  3u] = next_b0.w;
+            sB[sb_wr +  4u] = next_b1.x; sB[sb_wr +  5u] = next_b1.y; sB[sb_wr +  6u] = next_b1.z; sB[sb_wr +  7u] = next_b1.w;
+            sB[sb_wr +  8u] = next_b2.x; sB[sb_wr +  9u] = next_b2.y; sB[sb_wr + 10u] = next_b2.z; sB[sb_wr + 11u] = next_b2.w;
+            sB[sb_wr + 12u] = next_b3.x; sB[sb_wr + 13u] = next_b3.y; sB[sb_wr + 14u] = next_b3.z; sB[sb_wr + 15u] = next_b3.w;
+        } else {
+            dequant_store_b(k0, wr * SB_BUF + sb_base);
+        }
         __syncthreads();
         rd = wr;
     }
@@ -10227,6 +10271,29 @@ inline bool launch_ggml_gemm(DType dt, StreamT stream, GpuMmaKind mma_kind,
         else if (dt == DType::NVFP4_SPLIT) code = 11u;
         else if (dt == DType::I8) code = 12u;
         else return false;
+#if defined(__HIPCC__)
+        if (mma_kind == GpuMmaKind::Rdna3Wmma && q8_scratch != nullptr &&
+            (dt == DType::BF16 || dt == DType::F16) && M >= 32u && (K & 31u) == 0u) {
+            auto* a16_u4 = reinterpret_cast<uint4*>(q8_scratch);
+            if (!skip_a_preq) {
+                const uint32_t n_vec8 = static_cast<uint32_t>((static_cast<std::size_t>(M) * K) >> 3u);
+                if (dt == DType::BF16) {
+                    k_f32_to_bf16_vec8<<<(n_vec8 + 255u) / 256u, 256u, 0, stream>>>(A, a16_u4, n_vec8);
+                } else {
+                    k_f32_to_f16_vec8<<<(n_vec8 + 255u) / 256u, 256u, 0, stream>>>(A, a16_u4, n_vec8);
+                }
+            }
+            const dim3 grd((N + 127u) / 128u, (M + 63u) / 64u, 1u);
+            if (dt == DType::BF16) {
+                k_rdna3_wmma_64x128_db<RAD_GG_BF16><<<grd, 128u, 0, stream>>>(
+                    a16_u4, reinterpret_cast<const uint32_t*>(B), C, M, N, K, alpha, beta, ldc);
+            } else {
+                k_rdna3_wmma_64x128_db<RAD_GG_F16><<<grd, 128u, 0, stream>>>(
+                    a16_u4, reinterpret_cast<const uint32_t*>(B), C, M, N, K, alpha, beta, ldc);
+            }
+            return true;
+        }
+#endif
         if (mma_kind == GpuMmaKind::Rdna3Wmma && M >= 7u && (K & 63u) == 0u) {
             if (M < 48u || N <= 256u) {
                 const uint32_t gx = (N + 31u) / 32u;

@@ -933,6 +933,7 @@ public:
 
     Status op_rmsnorm(Stream&, const Buffer& x, const Buffer& w, Buffer& y, const RmsNormParams& p) override {
         if (p.rows == 0 || p.cols == 0) return Status::ok();
+        if (cublas_a_last_ptr_ == y.native_handle()) cublas_a_last_ptr_ = nullptr;
         cudaSetDevice(dev_id_);
         const uint32_t blk = (p.cols >= 2048u) ? 512u : 256u;
         k_rmsnorm<<<p.rows, blk, 0, stream_->handle()>>>(
@@ -1343,16 +1344,26 @@ public:
                     if (ab) cublas_a_f16_ = std::move(*ab);
                 }
                 if (cublas_a_f16_ && cublas_a_f16_->size_bytes() >= a_16_bytes) {
-                    const std::size_t a_elems = static_cast<std::size_t>(p.M) * p.K;
-                    const uint32_t a_grd = static_cast<uint32_t>(((a_elems + 3u) / 4u + 255u) / 256u);
-                    if (is_bf16) {
-                        si::gpu::k_f32_to_bf16<<<a_grd, 256u, 0, stream_->handle()>>>(
-                            static_cast<const float*>(a.native_handle()),
-                            static_cast<uint16_t*>(cublas_a_f16_->native_handle()), a_elems);
-                    } else {
-                        si::gpu::k_f32_to_f16<<<a_grd, 256u, 0, stream_->handle()>>>(
-                            static_cast<const float*>(a.native_handle()),
-                            static_cast<half*>(cublas_a_f16_->native_handle()), a_elems);
+                    const bool reuse_hit = p.reuse_a_preq &&
+                        (cublas_a_last_ptr_ == a.native_handle()) &&
+                        (cublas_a_last_m_ == p.M) && (cublas_a_last_k_ == p.K) &&
+                        (cublas_a_last_bf16_ == is_bf16) && (c.native_handle() != a.native_handle());
+                    if (!reuse_hit) {
+                        const std::size_t a_elems = static_cast<std::size_t>(p.M) * p.K;
+                        const uint32_t a_grd = static_cast<uint32_t>(((a_elems + 3u) / 4u + 255u) / 256u);
+                        if (is_bf16) {
+                            si::gpu::k_f32_to_bf16<<<a_grd, 256u, 0, stream_->handle()>>>(
+                                static_cast<const float*>(a.native_handle()),
+                                static_cast<uint16_t*>(cublas_a_f16_->native_handle()), a_elems);
+                        } else {
+                            si::gpu::k_f32_to_f16<<<a_grd, 256u, 0, stream_->handle()>>>(
+                                static_cast<const float*>(a.native_handle()),
+                                static_cast<half*>(cublas_a_f16_->native_handle()), a_elems);
+                        }
+                        cublas_a_last_ptr_ = a.native_handle();
+                        cublas_a_last_m_ = p.M;
+                        cublas_a_last_k_ = p.K;
+                        cublas_a_last_bf16_ = is_bf16;
                     }
                     const float alpha_v = p.alpha;
                     const float beta_v  = p.beta;
@@ -5455,6 +5466,10 @@ private:
     BufferPtr hc_lo_inj_;
     BufferPtr hc_gate_;
     BufferPtr cublas_a_f16_;
+    const void* cublas_a_last_ptr_ = nullptr;
+    uint32_t cublas_a_last_m_ = 0u;
+    uint32_t cublas_a_last_k_ = 0u;
+    bool cublas_a_last_bf16_ = false;
     BufferPtr cublas_b_f16_;
     BufferPtr cublas_b_f32_;
     BufferPtr nf2_up_scratch_;
