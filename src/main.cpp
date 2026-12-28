@@ -731,7 +731,7 @@ int main(int argc, char** argv) {
                 std::cerr << "Embedding placement failed: " << eplan_or.status().to_string() << "\n";
                 return 1;
             }
-            auto em_or = si::TransformerModel::load(**ear_or, *eplan_or, max_seq_len);
+            auto em_or = si::TransformerModel::load(**ear_or, *eplan_or, max_seq_len, kv_dtype);
             if (!em_or) {
                 std::cerr << "Embedding load failed: " << em_or.status().to_string() << "\n";
                 return 1;
@@ -760,7 +760,7 @@ int main(int argc, char** argv) {
                 std::cerr << "Reranker placement failed: " << rplan_or.status().to_string() << "\n";
                 return 1;
             }
-            auto rm_or = si::TransformerModel::load(**rar_or, *rplan_or, max_seq_len);
+            auto rm_or = si::TransformerModel::load(**rar_or, *rplan_or, max_seq_len, kv_dtype);
             if (!rm_or) {
                 std::cerr << "Reranker load failed: " << rm_or.status().to_string() << "\n";
                 return 1;
