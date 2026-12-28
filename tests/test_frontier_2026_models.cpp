@@ -1129,6 +1129,264 @@ bool test_minimax_m3_m4_e2e(const std::vector<si::Device*>& devs) {
 // ============================================================================
 
 // ============================================================================
+
+// ============================================================================
+// 4a. MiniMax-M3.1-Flash E2E (multimodal minimax_m3_vl + text_config.model_type=minimax_m3_text,
+//     first_k_dense=1 + moe_layer_freq=1, dense_intermediate_size=12 vs MoE intermediate_size=8,
+//     hybrid layer_types=["full_attention", "minimax_m3_sparse"], nested sparse_attention_config
+//     with index_topk->msa_topk_blocks derivation, Gemma (1+w) norm, SwiGLU-OAI,
+//     and bundled model-dspark.safetensors sidecar exclusion!)
+// ============================================================================
+bool test_minimax_m31_flash_e2e(const std::vector<si::Device*>& devs) {
+    const uint32_t V = 16, H = 16, nh = 2, nkv = 2, hd = 8, rdim = 4;
+    const uint32_t dense_ff = 12, moe_ff = 8, sh_ff = 8, E = 4, K = 2;
+    const uint32_t inh = 2, ihd = 4, bsz = 2, topk_b = 1, init_b = 1, loc_b = 1;
+    const float eps = 1e-6f, alpha = 1.702f, lim = 7.0f;
+
+    MiniStWriter stw;
+    auto emb = det_vec(V * H, 601, 0.35f);
+    auto out_norm = det_vec(H, 602, 0.15f);
+    auto lm_head = det_vec(V * H, 603, 0.25f);
+    stw.add_f32("model.embed_tokens.weight", {V, H}, emb);
+    stw.add_f32("model.norm.weight", {H}, out_norm);
+    stw.add_f32("lm_head.weight", {V, H}, lm_head);
+
+    // Layer 0: full_attention + Dense SwiGLU-OAI (dense_intermediate_size=12)
+    auto l0_an = det_vec(H, 610, 0.15f);
+    auto l0_fn = det_vec(H, 611, 0.15f);
+    auto l0_wq = det_vec(nh * hd * H, 612);
+    auto l0_wk = det_vec(nkv * hd * H, 613);
+    auto l0_wv = det_vec(nkv * hd * H, 614);
+    auto l0_wo = det_vec(H * nh * hd, 615);
+    auto l0_qn = det_vec(hd, 616, 0.1f); for (auto& v : l0_qn) v += 1.0f;
+    auto l0_kn = det_vec(hd, 617, 0.1f); for (auto& v : l0_kn) v += 1.0f;
+    auto l0_fg = det_vec(dense_ff * H, 618);
+    auto l0_fu = det_vec(dense_ff * H, 619);
+    auto l0_fd = det_vec(H * dense_ff, 620);
+
+    stw.add_f32("model.layers.0.input_layernorm.weight", {H}, l0_an);
+    stw.add_f32("model.layers.0.post_attention_layernorm.weight", {H}, l0_fn);
+    stw.add_f32("model.layers.0.self_attn.q_proj.weight", {nh * hd, H}, l0_wq);
+    stw.add_f32("model.layers.0.self_attn.k_proj.weight", {nkv * hd, H}, l0_wk);
+    stw.add_f32("model.layers.0.self_attn.v_proj.weight", {nkv * hd, H}, l0_wv);
+    stw.add_f32("model.layers.0.self_attn.o_proj.weight", {H, nh * hd}, l0_wo);
+    stw.add_f32("model.layers.0.self_attn.q_norm.weight", {hd}, l0_qn);
+    stw.add_f32("model.layers.0.self_attn.k_norm.weight", {hd}, l0_kn);
+    stw.add_f32("model.layers.0.mlp.gate_proj.weight", {dense_ff, H}, l0_fg);
+    stw.add_f32("model.layers.0.mlp.up_proj.weight", {dense_ff, H}, l0_fu);
+    stw.add_f32("model.layers.0.mlp.down_proj.weight", {H, dense_ff}, l0_fd);
+
+    // Layer 1: minimax_m3_sparse (MSA block-sparse GQA) + MoE SwiGLU-OAI (intermediate_size=8) + shared expert (8)
+    auto l1_an = det_vec(H, 630, 0.15f);
+    auto l1_fn = det_vec(H, 631, 0.15f);
+    auto l1_wq = det_vec(nh * hd * H, 632);
+    auto l1_wk = det_vec(nkv * hd * H, 633);
+    auto l1_wv = det_vec(nkv * hd * H, 634);
+    auto l1_wo = det_vec(H * nh * hd, 635);
+    auto l1_qn = det_vec(hd, 636, 0.1f); for (auto& v : l1_qn) v += 1.0f;
+    auto l1_kn = det_vec(hd, 637, 0.1f); for (auto& v : l1_kn) v += 1.0f;
+    auto l1_iq = det_vec(inh * ihd * H, 638);
+    auto l1_ik = det_vec(inh * ihd * H, 639);
+    auto l1_rtr = det_vec(E * H, 640);
+    auto l1_ebias = det_vec(E, 641, 0.1f);
+    std::vector<std::vector<float>> eg(E), eu(E), ed(E);
+    for (uint32_t e = 0; e < E; ++e) {
+        eg[e] = det_vec(moe_ff * H, 650 + e * 3);
+        eu[e] = det_vec(moe_ff * H, 651 + e * 3);
+        ed[e] = det_vec(H * moe_ff, 652 + e * 3);
+        const std::string ep = "model.layers.1.block_sparse_moe.experts." + std::to_string(e) + ".";
+        stw.add_f32(ep + "w1.weight", {moe_ff, H}, eg[e]);
+        stw.add_f32(ep + "w3.weight", {moe_ff, H}, eu[e]);
+        stw.add_f32(ep + "w2.weight", {H, moe_ff}, ed[e]);
+    }
+    auto shg = det_vec(sh_ff * H, 670), shu = det_vec(sh_ff * H, 671), shd = det_vec(H * sh_ff, 672);
+
+    stw.add_f32("model.layers.1.input_layernorm.weight", {H}, l1_an);
+    stw.add_f32("model.layers.1.post_attention_layernorm.weight", {H}, l1_fn);
+    stw.add_f32("model.layers.1.self_attn.q_proj.weight", {nh * hd, H}, l1_wq);
+    stw.add_f32("model.layers.1.self_attn.k_proj.weight", {nkv * hd, H}, l1_wk);
+    stw.add_f32("model.layers.1.self_attn.v_proj.weight", {nkv * hd, H}, l1_wv);
+    stw.add_f32("model.layers.1.self_attn.o_proj.weight", {H, nh * hd}, l1_wo);
+    stw.add_f32("model.layers.1.self_attn.q_norm.weight", {hd}, l1_qn);
+    stw.add_f32("model.layers.1.self_attn.k_norm.weight", {hd}, l1_kn);
+    stw.add_f32("model.layers.1.self_attn.indexer.q_proj.weight", {inh * ihd, H}, l1_iq);
+    stw.add_f32("model.layers.1.self_attn.indexer.k_proj.weight", {inh * ihd, H}, l1_ik);
+    stw.add_f32("model.layers.1.block_sparse_moe.gate.weight", {E, H}, l1_rtr);
+    stw.add_f32("model.layers.1.block_sparse_moe.e_score_correction_bias", {E}, l1_ebias);
+    stw.add_f32("model.layers.1.block_sparse_moe.shared_expert.w1.weight", {sh_ff, H}, shg);
+    stw.add_f32("model.layers.1.block_sparse_moe.shared_expert.w3.weight", {sh_ff, H}, shu);
+    stw.add_f32("model.layers.1.block_sparse_moe.shared_expert.w2.weight", {H, sh_ff}, shd);
+
+    const std::string cfg_json = R"({
+      "architectures": ["MiniMaxM3SparseForConditionalGeneration"],
+      "model_type": "minimax_m3_vl",
+      "text_config": {
+        "model_type": "minimax_m3_text",
+        "vocab_size": 16, "hidden_size": 16,
+        "intermediate_size": 8, "dense_intermediate_size": 12, "shared_intermediate_size": 8,
+        "num_hidden_layers": 2, "num_attention_heads": 2, "num_key_value_heads": 2, "head_dim": 8,
+        "rotary_dim": 4, "partial_rotary_factor": 0.5, "rope_theta": 5000000.0, "rms_norm_eps": 1e-6,
+        "use_gemma_norm": true, "use_qk_norm": true, "attention_output_gate": false,
+        "hidden_act": "swigluoai", "swiglu_alpha": 1.702, "swiglu_limit": 7.0,
+        "num_local_experts": 4, "num_experts_per_tok": 2, "n_shared_experts": 1,
+        "first_k_dense": 1, "moe_layer_freq": 1,
+        "scoring_func": "sigmoid", "use_routing_bias": true,
+        "layer_types": ["full_attention", "minimax_m3_sparse"],
+        "sparse_attention_config": {
+          "index_block_size": 2, "index_topk": 2, "index_local_blocks": 1, "index_init_blocks": 1,
+          "indexer_num_heads": 2, "indexer_head_dim": 4
+        }
+      }
+    })";
+
+    const fs::path dir = fs::temp_directory_path() / "si_test_minimax_m31_flash";
+    fs::remove_all(dir);
+    CHECK(stw.write(dir, cfg_json), "write minimax_m31_flash checkpoint");
+    // Rename model.safetensors -> model-00001-of-00001.safetensors and drop a dummy model-dspark.safetensors
+    // sidecar to verify the directory scanner excludes bundled DSpark speculative sidecars!
+    fs::rename(dir / "model.safetensors", dir / "model-00001-of-00001.safetensors");
+    {
+        MiniStWriter dspark;
+        dspark.add_f32("model.embed_tokens.weight", {V, H}, std::vector<float>(V * H, 99.0f));
+        CHECK(dspark.write(dir / "_tmp_ds", "{}"), "write dspark tmp");
+        fs::rename(dir / "_tmp_ds" / "model.safetensors", dir / "model-dspark.safetensors");
+        fs::remove_all(dir / "_tmp_ds");
+    }
+
+    auto arch_or = si::load_model_archive(dir.string());
+    CHECK(arch_or.is_ok(), "load minimax_m31_flash archive");
+    const auto& cfg = (*arch_or)->config;
+    CHECK(cfg.arch == "minimax_m3" && cfg.rms_norm_add_one && cfg.final_norm_add_one &&
+          cfg.intermediate_size == dense_ff && cfg.moe_intermediate_size == moe_ff &&
+          cfg.shared_expert_intermediate_size == sh_ff &&
+          !cfg.layer_is_moe(0) && cfg.layer_is_moe(1) &&
+          !cfg.layer_has_msa(0) && cfg.layer_has_msa(1) &&
+          cfg.msa_block_size == 2 && cfg.msa_topk_blocks == 1 &&
+          cfg.effective_ffn_act() == si::ModelConfig::FfnActKind::SwiGLUOAI,
+          "minimax_m31_flash config fields");
+
+    // Independent mathematical reference oracle for 8 tokens (4 blocks of 2)
+    const std::vector<int32_t> toks = {1, 4, 7, 2, 5, 8, 3, 6};
+    const uint32_t T = static_cast<uint32_t>(toks.size());
+    std::vector<float> h(T * H);
+    for (uint32_t t = 0; t < T; ++t) std::memcpy(h.data() + t * H, emb.data() + toks[t] * H, H * sizeof(float));
+    const float ascale = 1.0f / std::sqrt(static_cast<float>(hd));
+
+    // Layer 0: full causal GQA + Dense SwiGLU-OAI
+    {
+        auto xn = ref_rmsnorm(h, l0_an, T, H, eps, true);
+        auto q = ref_rmsnorm(ref_linear(xn, l0_wq, T, nh * hd, H), l0_qn, T * nh, hd, eps, false);
+        auto k = ref_rmsnorm(ref_linear(xn, l0_wk, T, nkv * hd, H), l0_kn, T * nkv, hd, eps, false);
+        auto v = ref_linear(xn, l0_wv, T, nkv * hd, H);
+        si::arch_apply_rope_yarn_f32(q.data(), T, nh, hd, rdim, 0, 5000000.0f, true, 1.0f, 0, 32.0f, 1.0f, 1.0f, 0.0f);
+        si::arch_apply_rope_yarn_f32(k.data(), T, nkv, hd, rdim, 0, 5000000.0f, true, 1.0f, 0, 32.0f, 1.0f, 1.0f, 0.0f);
+        std::vector<float> ao(T * nh * hd, 0.0f);
+        for (uint32_t t = 0; t < T; ++t) {
+            for (uint32_t hi = 0; hi < nh; ++hi) {
+                std::vector<float> lg(t + 1);
+                float mx = -1e30f;
+                for (uint32_t p = 0; p <= t; ++p) {
+                    float dp = 0.0f;
+                    for (uint32_t d = 0; d < hd; ++d) dp += q[(t * nh + hi) * hd + d] * k[(p * nkv + hi) * hd + d];
+                    lg[p] = dp * ascale;
+                    mx = std::max(mx, lg[p]);
+                }
+                float es = 0.0f;
+                for (uint32_t p = 0; p <= t; ++p) { lg[p] = std::exp(lg[p] - mx); es += lg[p]; }
+                for (uint32_t p = 0; p <= t; ++p) {
+                    const float pr = lg[p] / es;
+                    for (uint32_t d = 0; d < hd; ++d) ao[(t * nh + hi) * hd + d] += pr * v[(p * nkv + hi) * hd + d];
+                }
+            }
+        }
+        auto po = ref_linear(ao, l0_wo, T, H, nh * hd);
+        for (std::size_t i = 0; i < h.size(); ++i) h[i] += po[i];
+        auto fn = ref_rmsnorm(h, l0_fn, T, H, eps, true);
+        auto fo = ref_linear(ref_swigluoai(ref_linear(fn, l0_fg, T, dense_ff, H),
+                                           ref_linear(fn, l0_fu, T, dense_ff, H), alpha, lim), l0_fd, T, H, dense_ff);
+        for (std::size_t i = 0; i < h.size(); ++i) h[i] += fo[i];
+    }
+    // Layer 1: minimax_m3_sparse MSA + MoE SwiGLU-OAI + shared expert
+    {
+        auto xn = ref_rmsnorm(h, l1_an, T, H, eps, true);
+        auto q = ref_rmsnorm(ref_linear(xn, l1_wq, T, nh * hd, H), l1_qn, T * nh, hd, eps, false);
+        auto k = ref_rmsnorm(ref_linear(xn, l1_wk, T, nkv * hd, H), l1_kn, T * nkv, hd, eps, false);
+        auto v = ref_linear(xn, l1_wv, T, nkv * hd, H);
+        si::arch_apply_rope_yarn_f32(q.data(), T, nh, hd, rdim, 0, 5000000.0f, true, 1.0f, 0, 32.0f, 1.0f, 1.0f, 0.0f);
+        si::arch_apply_rope_yarn_f32(k.data(), T, nkv, hd, rdim, 0, 5000000.0f, true, 1.0f, 0, 32.0f, 1.0f, 1.0f, 0.0f);
+        auto qi = ref_linear(xn, l1_iq, T, inh * ihd, H);
+        auto ki = ref_linear(xn, l1_ik, T, inh * ihd, H);
+        std::vector<float> ao(T * nh * hd, 0.0f);
+        std::vector<uint32_t> sel;
+        for (uint32_t t = 0; t < T; ++t) {
+            si::arch_msa_select_blocks_f32(qi.data() + t * inh * ihd, ki.data(), t, inh, ihd,
+                                           bsz, topk_b, init_b, loc_b, sel);
+            for (uint32_t hi = 0; hi < nh; ++hi) {
+                std::vector<float> lg(sel.size());
+                float mx = -1e30f;
+                for (std::size_t si = 0; si < sel.size(); ++si) {
+                    float dp = 0.0f;
+                    for (uint32_t d = 0; d < hd; ++d) dp += q[(t * nh + hi) * hd + d] * k[(sel[si] * nkv + hi) * hd + d];
+                    lg[si] = dp * ascale;
+                    mx = std::max(mx, lg[si]);
+                }
+                float es = 0.0f;
+                for (std::size_t si = 0; si < sel.size(); ++si) { lg[si] = std::exp(lg[si] - mx); es += lg[si]; }
+                for (std::size_t si = 0; si < sel.size(); ++si) {
+                    const float pr = lg[si] / es;
+                    for (uint32_t d = 0; d < hd; ++d) ao[(t * nh + hi) * hd + d] += pr * v[(sel[si] * nkv + hi) * hd + d];
+                }
+            }
+        }
+        auto po = ref_linear(ao, l1_wo, T, H, nh * hd);
+        for (std::size_t i = 0; i < h.size(); ++i) h[i] += po[i];
+        auto fn = ref_rmsnorm(h, l1_fn, T, H, eps, true);
+        auto rl = ref_linear(fn, l1_rtr, T, E, H);
+        std::vector<uint32_t> tids(T * K); std::vector<float> tw(T * K);
+        si::arch_select_moe_topk(rl.data(), T, E, K, cfg, l1_ebias.data(), nullptr, 0, tids.data(), tw.data());
+        std::vector<float> fo(T * H, 0.0f);
+        for (uint32_t t = 0; t < T; ++t) {
+            std::vector<float> xt(fn.begin() + t * H, fn.begin() + (t + 1) * H);
+            for (uint32_t k = 0; k < K; ++k) {
+                const uint32_t eid = tids[t * K + k];
+                auto ea = ref_swigluoai(ref_linear(xt, eg[eid], 1, moe_ff, H), ref_linear(xt, eu[eid], 1, moe_ff, H), alpha, lim);
+                auto ed_o = ref_linear(ea, ed[eid], 1, H, moe_ff);
+                for (uint32_t d = 0; d < H; ++d) fo[t * H + d] += tw[t * K + k] * ed_o[d];
+            }
+        }
+        auto sha = ref_swigluoai(ref_linear(fn, shg, T, sh_ff, H), ref_linear(fn, shu, T, sh_ff, H), alpha, lim);
+        auto sho = ref_linear(sha, shd, T, H, sh_ff);
+        for (std::size_t i = 0; i < h.size(); ++i) h[i] += fo[i] + sho[i];
+    }
+    std::vector<float> last_h(h.begin() + (T - 1) * H, h.end());
+    auto ref_logits = ref_linear(ref_rmsnorm(last_h, out_norm, 1, H, eps, true), lm_head, 1, V, H);
+
+    for (si::Device* dev : devs) {
+        auto plan = single_dev_plan(cfg, dev);
+        auto m_or = si::TransformerModel::load(**arch_or, plan, 32, si::KVDType::F32);
+        CHECK(m_or.is_ok(), "load minimax_m31_flash on " + dev->info().id + ": " + m_or.status().message());
+        auto& m = **m_or;
+        auto pref_or = m.forward(toks, 0);
+        CHECK(pref_or.is_ok(), "minimax_m31_flash prefill on " + dev->info().id);
+        const float odiff = max_diff(*pref_or, ref_logits);
+        m.reset_kv();
+        std::vector<float> dec_last;
+        for (uint32_t t = 0; t < T; ++t) {
+            int32_t one = toks[t];
+            auto d_or = m.forward({&one, 1}, t);
+            CHECK(d_or.is_ok(), "minimax_m31_flash decode on " + dev->info().id);
+            dec_last = *d_or;
+        }
+        const float pdiff = max_diff(*pref_or, dec_last);
+        std::cout << "  [OK] MiniMax-M3.1-Flash (" << dev->info().id << "): oracle_diff=" << odiff
+                  << " prefill_vs_dec=" << pdiff << "\n";
+        CHECK(odiff < 5e-4f, "minimax_m31_flash oracle mismatch");
+        CHECK(pdiff < 5e-4f, "minimax_m31_flash prefill_vs_dec mismatch");
+    }
+    fs::remove_all(dir);
+    return true;
+}
+
 // 4b. GLM-5.3-Flash (glm5_next) E2E: Hybrid KDA + DSA/MLA + cross-layer
 //     IndexShare + Single-Pass mHC (Sinkhorn-Knopp)
 // ============================================================================
@@ -1315,7 +1573,38 @@ bool test_mxfp8_and_templates() {
     auto cm4 = si::ChatTemplateRenderer::render("", "minimax_m4", msgs, true, "", "");
     CHECK(cm3.starts_in_thinking && cm3.prompt.find("<think>") != std::string::npos && cm4.starts_in_thinking, "minimax_m3/m4 templates");
 
-    std::cout << "  [OK] GLM-5.3-Flash config + parallel MXFP8 UE8M0 weight_scale_inv (512x512) + 2026 chat templates\n";
+    // GLM-5.3 periodic index_topk_freq=2 IndexShare + mixed MXFP8/NVFP4 QAT check
+    {
+        MiniStWriter qstw;
+        std::vector<uint8_t> mx_w(64 * 64, 0x38u), mx_s(64 * 2, 127u);
+        std::vector<uint8_t> nv_w(64 * 32, 0x22u), nv_s(64 * 4, 0x38u);
+        std::vector<float> nv_gs(1, 1.0f);
+        qstw.add_raw("model.layers.0.mlp.gate_proj.weight", "F8_E4M3", {64, 64}, mx_w);
+        qstw.add_raw("model.layers.0.mlp.gate_proj.weight_scale_inv", "UE8M0", {64, 2}, mx_s);
+        qstw.add_raw("model.layers.1.mlp.experts.0.gate_proj.weight_packed", "U8", {64, 32}, nv_w);
+        qstw.add_raw("model.layers.1.mlp.experts.0.gate_proj.weight_scale", "F8_E4M3", {64, 4}, nv_s);
+        qstw.add_f32("model.layers.1.mlp.experts.0.gate_proj.weight_global_scale", {1}, nv_gs);
+        const std::string g53_json = R"({
+          "model_type": "glm_moe_dsa",
+          "vocab_size": 32, "hidden_size": 64, "intermediate_size": 64,
+          "num_hidden_layers": 4, "num_attention_heads": 4, "num_key_value_heads": 4, "head_dim": 16,
+          "index_n_heads": 2, "index_head_dim": 8, "index_topk": 16, "index_topk_freq": 2
+        })";
+        const fs::path gdir = fs::temp_directory_path() / "si_test_glm53_freq_qat";
+        CHECK(qstw.write(gdir, g53_json), "write glm53_freq_qat");
+        auto ga_or = si::load_model_archive(gdir.string());
+        CHECK(ga_or.is_ok(), "load glm53_freq_qat");
+        const auto& gc = (*ga_or)->config;
+        CHECK(gc.layer_index_src(0) == 0 && gc.layer_index_src(1) == 0 &&
+              gc.layer_index_src(2) == 2 && gc.layer_index_src(3) == 2, "glm5.3 index_topk_freq=2");
+        const auto* wmx = (*ga_or)->find_tensor("model.layers.0.mlp.gate_proj.weight");
+        const auto* wnv = (*ga_or)->find_tensor("model.layers.1.mlp.experts.0.gate_proj.weight");
+        CHECK(wmx && wmx->dtype == si::DType::MXFP8, "mixed QAT dense MXFP8");
+        CHECK(wnv && wnv->dtype == si::DType::NVFP4, "mixed QAT expert NVFP4");
+        fs::remove_all(gdir);
+    }
+
+    std::cout << "  [OK] GLM-5.3/5.3-Flash index_topk_freq + parallel MXFP8 UE8M0 + mixed MXFP8/NVFP4 QAT + 2026 chat templates\n";
     return true;
 }
 
@@ -1342,6 +1631,7 @@ int main() {
     ok = test_glm53_flash_e2e(devs) && ok;
     ok = test_glm54_loop_e2e(devs) && ok;
     ok = test_deepseek_v41_e2e(devs) && ok;
+    ok = test_minimax_m31_flash_e2e(devs) && ok;
     ok = test_minimax_m3_m4_e2e(devs) && ok;
     ok = test_mxfp8_and_templates() && ok;
 

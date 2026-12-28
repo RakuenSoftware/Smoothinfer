@@ -756,7 +756,8 @@ void populate_config_from_meta_map(const std::unordered_map<std::string, MetaVal
     } else if (p == "minimax_m2" || p == "minimax-m2") {
         cfg.arch = "minimax_m2";
         if (meta.find(p + ".expert_gating_func") == meta.end()) cfg.expert_gating_sigmoid = true;
-    } else if (p == "minimax_m3" || p == "minimax-m3" || p == "minimax_m4" || p == "minimax-m4") {
+    } else if (p == "minimax_m3" || p == "minimax-m3" || p == "minimax_m3_1" || p == "minimax-m3.1" ||
+               p == "minimax_m3_flash" || p == "minimax_m4" || p == "minimax-m4") {
         cfg.arch = (p.find("m4") != std::string::npos) ? "minimax_m4" : "minimax_m3";
         cfg.ffn_act = ModelConfig::FfnActKind::SwiGLUOAI;
         cfg.rms_norm_add_one = true;

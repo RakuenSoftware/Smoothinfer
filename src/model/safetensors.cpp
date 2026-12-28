@@ -2079,15 +2079,17 @@ void parse_hf_config_json(const JsonValue& root, ModelConfig& cfg) {
         else if (m == "gemma") cfg.arch = "gemma";
         else if (m == "mistral" || m == "mixtral" || m == "mistral3" || m == "ministral" || m == "ministral3") cfg.arch = "mistral";
         else if (m == "llama4" || m == "llama4_text") cfg.arch = "llama4";
-        else if (m == "glm4_moe" || m == "glm4_moe_lite" || m == "glm_moe_dsa" || m == "glm5") cfg.arch = "glm4moe";
-        else if (m == "glm5_next" || m == "glm_5_3" || m == "glm_5_3_flash" || m == "glm5_3") cfg.arch = "glm5_next";
-        else if (m == "glm_loop" || m == "glm_5_4" || m == "glm5_4") cfg.arch = "glm_loop";
-        else if (m == "deepseek_v4" || m == "deepseek_v41" || m == "deepseek_v4_1") cfg.arch = "deepseek_v41";
+        else if (m == "glm4_moe" || m == "glm4_moe_lite" || m == "glm_moe_dsa" || m == "glm_moe_dsa_text" || m == "glm5") cfg.arch = "glm4moe";
+        else if (m == "glm5_next" || m == "glm5_next_text" || m == "glm_5_3" || m == "glm_5_3_flash" || m == "glm5_3" || m == "glm5_3_flash") cfg.arch = "glm5_next";
+        else if (m == "glm_loop" || m == "glm_loop_text" || m == "glm_5_4" || m == "glm5_4") cfg.arch = "glm_loop";
+        else if (m == "deepseek_v4" || m == "deepseek_v41" || m == "deepseek_v41_text" || m == "deepseek_v4_1") cfg.arch = "deepseek_v41";
         else if (m == "deepseek_v2" || m == "deepseek_v3" || m == "deepseek_v32" || m == "deepseek_r1" || m == "kimi_k2" || m == "kimi_k2_5") cfg.arch = "deepseek2";
-        else if (m == "kimi_k3" || m == "kimi-k3" || m == "kimi_linear") cfg.arch = "kimi_k3";
+        else if (m == "kimi_k3" || m == "kimi-k3" || m == "kimi_k3_text" || m == "kimi_linear") cfg.arch = "kimi_k3";
         else if (m == "minimax_m2" || m == "minimax_text_01" || m == "minimax") cfg.arch = "minimax_m2";
-        else if (m == "minimax_m3" || m == "minimax_m3_vl" || m == "minimax_m3_sparse") cfg.arch = "minimax_m3";
-        else if (m == "minimax_m4" || m == "minimax_m4_vl" || m == "msa2") cfg.arch = "minimax_m4";
+        else if (m == "minimax_m3" || m == "minimax_m3_text" || m == "minimax_m3_vl" || m == "minimax_m3_vl_text" ||
+                 m == "minimax_m3_sparse" || m == "minimax_m3_1" || m == "minimax_m31" ||
+                 m == "minimax_m3_flash" || m == "minimax_m3_1_flash") cfg.arch = "minimax_m3";
+        else if (m == "minimax_m4" || m == "minimax_m4_text" || m == "minimax_m4_vl" || m == "minimax_m4_vl_text" || m == "msa2") cfg.arch = "minimax_m4";
         else if (m == "olmo2") cfg.arch = "olmo2";
         else if (m == "olmo3") cfg.arch = "olmo3";
         else if (m == "ernie4_5" || m == "ernie4_5_moe") cfg.arch = "ernie4_5";
@@ -2131,7 +2133,8 @@ void parse_hf_config_json(const JsonValue& root, ModelConfig& cfg) {
     read_u32("dim", cfg.hidden_size);
     read_u32("hidden_size", cfg.hidden_size);
     read_u32("intermediate_size", cfg.intermediate_size);
-    read_u32("dense_intermediate_size", cfg.intermediate_size);
+    uint32_t explicit_dense_ff = 0u;
+    read_u32("dense_intermediate_size", explicit_dense_ff);
     read_u32("n_layers", cfg.num_layers);
     read_u32("num_hidden_layers", cfg.num_layers);
     read_u32("n_heads", cfg.num_heads);
@@ -2210,6 +2213,12 @@ void parse_hf_config_json(const JsonValue& root, ModelConfig& cfg) {
     read_u32("topk_group", cfg.moe_topk_group);
     read_u32("moe_intermediate_size", cfg.moe_intermediate_size);
     read_u32("moe_inter_dim", cfg.moe_intermediate_size);
+    if (explicit_dense_ff > 0u) {
+        if (cfg.moe_intermediate_size == 0u && cfg.intermediate_size > 0u) {
+            cfg.moe_intermediate_size = cfg.intermediate_size;
+        }
+        cfg.intermediate_size = explicit_dense_ff;
+    }
     read_u32("shared_expert_intermediate_size", cfg.shared_expert_intermediate_size);
     read_u32("shared_intermediate_size", cfg.shared_expert_intermediate_size);
     read_u32("moe_shared_expert_intermediate_size", cfg.shared_expert_intermediate_size);
@@ -2778,10 +2787,19 @@ void parse_hf_config_json(const JsonValue& root, ModelConfig& cfg) {
         if (cfg.arch == "glm4moe" && find_cfg("scoring_func") == nullptr) {
             cfg.expert_gating_sigmoid = true;
         }
-        // DeepSeek-V3.2 / GLM-5 Lightning Indexer (DSA) metadata
+        // DeepSeek-V3.2 / GLM-5 / GLM-5.3 Lightning Indexer (DSA) & periodic IndexShare metadata
         read_u32("index_n_heads", cfg.indexer_head_count);
         read_u32("index_head_dim", cfg.indexer_head_dim);
         read_u32("index_topk", cfg.indexer_top_k);
+        uint32_t idx_freq = 0u;
+        read_u32("index_topk_freq", idx_freq);
+        if (idx_freq == 0u) read_u32("index_share_freq", idx_freq);
+        if (idx_freq > 1u && cfg.num_layers > 0u && cfg.layer_index_source.empty()) {
+            cfg.layer_index_source.resize(cfg.num_layers);
+            for (uint32_t l = 0u; l < cfg.num_layers; ++l) {
+                cfg.layer_index_source[l] = (l / idx_freq) * idx_freq;
+            }
+        }
     } else if (cfg.arch == "llama4") {
         // Llama 4 (Scout 17B-16E, Maverick 17B-128E): iRoPE (every Nth layer NoPE), chunked local attention on RoPE layers,
         // weightless L2/RMS QK-norm on RoPE layers only, position-dependent temperature tuning on NoPE layers,
@@ -2922,6 +2940,15 @@ void parse_hf_config_json(const JsonValue& root, ModelConfig& cfg) {
                 }
             }
         }
+        uint32_t glm5_idx_freq = 0u;
+        read_u32("index_topk_freq", glm5_idx_freq);
+        if (glm5_idx_freq == 0u) read_u32("index_share_freq", glm5_idx_freq);
+        if (glm5_idx_freq > 1u && cfg.num_layers > 0u && cfg.layer_index_source.empty()) {
+            cfg.layer_index_source.resize(cfg.num_layers);
+            for (uint32_t l = 0u; l < cfg.num_layers; ++l) {
+                cfg.layer_index_source[l] = (l / glm5_idx_freq) * glm5_idx_freq;
+            }
+        }
     } else if (cfg.arch == "deepseek_v41") {
         // DeepSeek-V4.1 / DeepSeek-V4.1-Flash: Single-Pass mHC (Sinkhorn-Knopp) + CSA2 (window_size + kv_source_layers +
         // index_source_layers + hierarchical block indexer) + sqrtsoftplus/noaux_tc MoE + Engram.
@@ -3006,22 +3033,40 @@ void parse_hf_config_json(const JsonValue& root, ModelConfig& cfg) {
         if (find_cfg("hidden_act") == nullptr && find_cfg("hidden_activation") == nullptr) {
             cfg.ffn_act = ModelConfig::FfnActKind::SwiGLUOAI;
         }
-        read_u32("index_block_size", cfg.msa_block_size);
-        read_u32("index_topk_blocks", cfg.msa_topk_blocks);
-        read_u32("index_local_blocks", cfg.msa_local_blocks);
-        read_u32("index_init_blocks", cfg.msa_init_blocks);
-        read_u32("index_lookahead", cfg.msa_lookahead);
-        read_u32("indexer_num_heads", cfg.indexer_head_count);
-        if (cfg.indexer_head_count == 0u) read_u32("index_n_heads", cfg.indexer_head_count);
-        read_u32("indexer_head_dim", cfg.indexer_head_dim);
-        if (cfg.indexer_head_dim == 0u) read_u32("index_head_dim", cfg.indexer_head_dim);
+        if (const auto* aog = find_cfg("attention_output_gate"); aog && aog->is_bool()) {
+            cfg.has_attn_output_gate = aog->as_bool();
+        }
+        auto read_msa_u32 = [&](const char* key, uint32_t& dst) {
+            if (const auto* v = find_cfg(key); v && v->is_number()) {
+                dst = static_cast<uint32_t>(v->as_int());
+            } else if (const auto* sac = find_cfg("sparse_attention_config"); sac && sac->is_object()) {
+                if (const auto* sv = sac->find(key); sv && sv->is_number()) {
+                    dst = static_cast<uint32_t>(sv->as_int());
+                }
+            }
+        };
+        read_msa_u32("index_block_size", cfg.msa_block_size);
+        read_msa_u32("index_topk_blocks", cfg.msa_topk_blocks);
+        read_msa_u32("index_local_blocks", cfg.msa_local_blocks);
+        read_msa_u32("index_init_blocks", cfg.msa_init_blocks);
+        read_msa_u32("index_lookahead", cfg.msa_lookahead);
+        read_msa_u32("indexer_num_heads", cfg.indexer_head_count);
+        if (cfg.indexer_head_count == 0u) read_msa_u32("index_n_heads", cfg.indexer_head_count);
+        read_msa_u32("indexer_head_dim", cfg.indexer_head_dim);
+        if (cfg.indexer_head_dim == 0u) read_msa_u32("index_head_dim", cfg.indexer_head_dim);
+        uint32_t msa_idx_topk_tokens = 0u;
+        read_msa_u32("index_topk", msa_idx_topk_tokens);
         if (cfg.arch == "minimax_m4") {
             if (cfg.msa_block_size == 0u) cfg.msa_block_size = 16u;
-            if (cfg.msa_topk_blocks == 0u) cfg.msa_topk_blocks = 128u;
+            if (cfg.msa_topk_blocks == 0u) {
+                cfg.msa_topk_blocks = (msa_idx_topk_tokens > 0u) ? std::max<uint32_t>(1u, msa_idx_topk_tokens / cfg.msa_block_size) : 128u;
+            }
             if (cfg.msa_lookahead == 0u) cfg.msa_lookahead = 2u;
         } else {
             if (cfg.msa_block_size == 0u) cfg.msa_block_size = 128u;
-            if (cfg.msa_topk_blocks == 0u) cfg.msa_topk_blocks = 16u;
+            if (cfg.msa_topk_blocks == 0u) {
+                cfg.msa_topk_blocks = (msa_idx_topk_tokens > 0u) ? std::max<uint32_t>(1u, msa_idx_topk_tokens / cfg.msa_block_size) : 16u;
+            }
         }
         if (const auto* lt = find_cfg("layer_types"); lt && lt->is_array() && cfg.num_layers > 0u) {
             cfg.layer_is_msa.assign(cfg.num_layers, 0u);
@@ -3034,15 +3079,31 @@ void parse_hf_config_json(const JsonValue& root, ModelConfig& cfg) {
         }
     }
 
-    // Global leading dense layers before MoE (DeepSeek-V2/V3/R1/V3.2, Kimi-K2, GLM-4.5/4.7/5, etc.)
+    // Global leading dense layers & moe_layer_freq schedules (DeepSeek-V2..V4.1, Kimi-K2/K3, GLM-4.5..5.4, MiniMax-M3.1-Flash)
     if (cfg.is_moe() && cfg.num_layers > 0u && cfg.layer_moe_ffn_len.empty()) {
+        const uint32_t eff_moe_ff = (cfg.moe_intermediate_size > 0u) ? cfg.moe_intermediate_size : cfg.intermediate_size;
         uint32_t first_k_dense = 0u;
         read_u32("first_k_dense_replace", first_k_dense);
-        if (first_k_dense > 0u) {
-            const uint32_t eff_moe_ff = (cfg.moe_intermediate_size > 0u) ? cfg.moe_intermediate_size : cfg.intermediate_size;
-            cfg.layer_moe_ffn_len.assign(cfg.num_layers, eff_moe_ff);
+        if (first_k_dense == 0u) read_u32("first_k_dense", first_k_dense);
+        const JsonValue* mlf = find_cfg("moe_layer_freq");
+        if (mlf && mlf->is_array() && !mlf->as_array().empty()) {
+            cfg.layer_moe_ffn_len.assign(cfg.num_layers, 0u);
+            for (uint32_t l = 0u; l < cfg.num_layers && l < mlf->as_array().size(); ++l) {
+                if (mlf->as_array()[l].is_number() && mlf->as_array()[l].as_int() != 0) {
+                    cfg.layer_moe_ffn_len[l] = eff_moe_ff;
+                }
+            }
             for (uint32_t l = 0u; l < std::min(first_k_dense, cfg.num_layers); ++l) {
                 cfg.layer_moe_ffn_len[l] = 0u;
+            }
+        } else if (first_k_dense > 0u || (mlf && mlf->is_number() && mlf->as_int() > 1)) {
+            const uint32_t freq = (mlf && mlf->is_number() && mlf->as_int() > 0)
+                                      ? static_cast<uint32_t>(mlf->as_int()) : 1u;
+            cfg.layer_moe_ffn_len.assign(cfg.num_layers, 0u);
+            for (uint32_t l = first_k_dense; l < cfg.num_layers; ++l) {
+                if (freq <= 1u || ((l - first_k_dense) % freq) == 0u) {
+                    cfg.layer_moe_ffn_len[l] = eff_moe_ff;
+                }
             }
         }
     }
@@ -4342,6 +4403,16 @@ StatusOr<std::unique_ptr<ModelArchive>> load_safetensors(const std::string& path
                 }
             }
             std::sort(shard_paths.begin(), shard_paths.end());
+            // Exclude bundled speculative draft sidecars (e.g. model-dspark.safetensors in MiniMax-M3.1-Flash)
+            // when primary trunk safetensors shards are present.
+            if (shard_paths.size() > 1u) {
+                std::vector<fs::path> main_shards;
+                for (const auto& sp : shard_paths) {
+                    const std::string fn = sp.filename().string();
+                    if (fn.find("dspark") == std::string::npos) main_shards.push_back(sp);
+                }
+                if (!main_shards.empty()) shard_paths = std::move(main_shards);
+            }
         }
     } else {
         dir = p.parent_path();
