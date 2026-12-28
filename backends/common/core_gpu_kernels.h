@@ -750,6 +750,8 @@ k_gemv_f32_tb_1row(const float* __restrict__ A, const float* __restrict__ B, flo
     const uint32_t lane = tid & 31u;
     const uint32_t col  = blockIdx.x;
     if (col >= N) return;
+    si_pdl_wait();
+    si_pdl_launch_dependents();
 
     const float4* a4 = reinterpret_cast<const float4*>(A);
     const float4* b4 = reinterpret_cast<const float4*>(B + static_cast<std::size_t>(col) * K);
