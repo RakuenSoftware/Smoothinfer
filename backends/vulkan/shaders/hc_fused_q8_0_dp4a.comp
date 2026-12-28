@@ -4,15 +4,18 @@
 #extension GL_EXT_integer_dot_product : require
 
 // Hardware DP4A Fused Q8_0 Hyper-Connection Projections (SIMD8/16/32/64 via local_size_x_id=1):
-// - SPEC_MODE == 0 (down_inj_split): Q8_1(N_in)[M, HC*H] @ W_down_inj[LR+HC, HC*H]^T
+// - SPEC_MODE == 0 (down_inj_split, SPEC_M == 1): Q8_1(N_in)[M, HC*H] @ W_down_inj[LR+HC, HC*H]^T
 //     -> fused /HC + SiLU -> Lo[M, LR] (C) and 2*sigmoid -> Inj[M, HC] (D).
 //     2 output cols/subgroup (2*local_size_y cols/WG), Grid = (ceil((LR+HC)/(2*wg_y)), M, 1).
-// - SPEC_MODE == 1 (up_mix): cooperatively quantizes Lo[row, 0..LR-1] (LR <= 1024) into SLM Q8_1
+// - SPEC_MODE == 1 (up_mix, SPEC_M in {1, 4, 8}): cooperatively quantizes SPEC_M rows of Lo[row, 0..LR-1]
+//     (SPEC_M * (LR/32) <= 64 slabs -> LR<=2048 @ M=1, LR<=512 @ M=4, LR<=256 @ M=8) into SLM Q8_1
 //     (zero extra dispatch!), computes Lo @ W_up[HC*H, LR]^T via dotPacked4x8EXT + sigmoid +
-//     weighted HC mix with N_in (C) -> X_out[M, H] (D).
-//     1 hidden dim d/subgroup (local_size_y dims/WG), Grid = (ceil(H/wg_y), M, 1).
+//     weighted HC mix with N_in (C) -> X_out[M, H] (D). Eliminates Gate[M, HC*H] DRAM round-trip
+//     and keeps 100% of SIMD8 lanes active at K=LR=256.
+//     1 hidden dim d/subgroup (local_size_y dims/WG), Grid = (ceil(H/wg_y), ceil(M/SPEC_M), 1).
 layout(local_size_x = 32, local_size_x_id = 1, local_size_y = 4, local_size_y_id = 4, local_size_z = 1) in;
 layout(constant_id = 2) const uint SPEC_MODE = 0u;
+layout(constant_id = 3) const uint SPEC_M    = 1u;
 
 layout(set = 0, binding = 0) readonly buffer BufAq { uvec4 Aq4[]; };
 layout(set = 0, binding = 1) readonly buffer BufAd { vec2  Ad2[]; };
@@ -30,29 +33,16 @@ layout(push_constant) uniform Push {
 #define SI_VK_DP4A_BLK
 #include "quant_common.glsl"
 
-shared uvec4 s_lo_q[64];
-shared float s_lo_d[32];
-
-float q8_0_dp4a_blk(uint base, uint blk, uvec4 av0, uvec4 av1, float da) {
-    uint wp = base + (blk >> 1u) * 17u;
-    float sc;
-    uvec4 w0, w1;
-    if ((blk & 1u) == 0u) {
-        uint unused_w8;
-        SI_VK_Q8_0_UNPACK_BLK0(B, wp, sc, w0, w1, unused_w8);
-    } else {
-        SI_VK_Q8_0_LOAD_BLK1(B, wp, B[wp + 8u], sc, w0, w1);
-    }
-    return float(dp4a_blk(w0, w1, av0, av1)) * (sc * da);
-}
+shared uvec4 s_lo_q[128];
+shared float s_lo_d[64];
 
 void main() {
     uint lane = gl_LocalInvocationID.x;
     uint ly   = gl_LocalInvocationID.y;
-    uint row  = gl_WorkGroupID.y;
-    if (row >= pc.M) return;
 
     if (SPEC_MODE == 0u) {
+        uint row = gl_WorkGroupID.y;
+        if (row >= pc.M) return;
         uint N_tot = pc.lr + pc.hc;
         uint col0  = (gl_WorkGroupID.x * gl_WorkGroupSize.y + ly) * 2u;
         if (col0 >= N_tot) return;
@@ -119,13 +109,19 @@ void main() {
         return;
     }
 
-    // SPEC_MODE == 1u: cooperatively quantize Lo[row, 0..lr-1] into SLM Q8_1 (1 thread per 32-elem slab).
-    uint nb_blocks = pc.lr >> 5u;
-    uint tid       = ly * gl_WorkGroupSize.x + lane;
-    uint wg_size   = gl_WorkGroupSize.x * gl_WorkGroupSize.y;
-    uint lo4_row   = (row * pc.lr) >> 2u;
-    for (uint blk = tid; blk < nb_blocks; blk += wg_size) {
-        uint base = lo4_row + (blk << 3u);
+    // SPEC_MODE == 1u: cooperatively quantize SPEC_M rows of Lo[m_base.., 0..lr-1] into SLM Q8_1.
+    uint m_base = gl_WorkGroupID.y * SPEC_M;
+    if (m_base >= pc.M) return;
+
+    uint nb_blocks   = pc.lr >> 5u;
+    uint total_slabs = SPEC_M * nb_blocks;
+    uint tid         = ly * gl_WorkGroupSize.x + lane;
+    uint wg_size     = gl_WorkGroupSize.x * gl_WorkGroupSize.y;
+    for (uint idx = tid; idx < total_slabs; idx += wg_size) {
+        uint m    = idx / nb_blocks;
+        uint blk  = idx % nb_blocks;
+        uint mr   = min(m_base + m, pc.M - 1u);
+        uint base = ((mr * pc.lr) >> 2u) + (blk << 3u);
         vec4 v0 = uintBitsToFloat(Aq4[base + 0u]); vec4 v1 = uintBitsToFloat(Aq4[base + 1u]);
         vec4 v2 = uintBitsToFloat(Aq4[base + 2u]); vec4 v3 = uintBitsToFloat(Aq4[base + 3u]);
         vec4 v4 = uintBitsToFloat(Aq4[base + 4u]); vec4 v5 = uintBitsToFloat(Aq4[base + 5u]);
@@ -134,8 +130,8 @@ void main() {
                       max(max(abs(v4), abs(v5)), max(abs(v6), abs(v7))));
         float amax = max(max(mv.x, mv.y), max(mv.z, mv.w));
         float inv_amax = (amax > 0.0) ? (1.0 / amax) : 0.0;
-        s_lo_d[blk] = amax * (1.0 / 127.0);
-        uint qb = blk << 1u;
+        s_lo_d[idx] = amax * (1.0 / 127.0);
+        uint qb = idx << 1u;
         s_lo_q[qb + 0u] = uvec4(
             packSnorm4x8(v0 * inv_amax), packSnorm4x8(v1 * inv_amax),
             packSnorm4x8(v2 * inv_amax), packSnorm4x8(v3 * inv_amax));
@@ -149,55 +145,50 @@ void main() {
     if (d >= pc.H) return;
 
     uint row_words = (pc.lr >> 6u) * 17u;
+    uint hn        = pc.hc * pc.H;
 
-    if (pc.hc == 4u) {
-        uint b0 = d * row_words;
-        uint b1 = (pc.H + d) * row_words;
-        uint b2 = (2u * pc.H + d) * row_words;
-        uint b3 = (3u * pc.H + d) * row_words;
-        float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
+    float mix_v[SPEC_M];
+    for (uint m = 0u; m < SPEC_M; ++m) mix_v[m] = 0.0;
 
-        for (uint blk = lane; blk < nb_blocks; blk += gl_WorkGroupSize.x) {
-            uint qb   = blk << 1u;
-            uvec4 av0 = s_lo_q[qb + 0u];
-            uvec4 av1 = s_lo_q[qb + 1u];
-            float da  = s_lo_d[blk];
-            a0 += q8_0_dp4a_blk(b0, blk, av0, av1, da);
-            a1 += q8_0_dp4a_blk(b1, blk, av0, av1, da);
-            a2 += q8_0_dp4a_blk(b2, blk, av0, av1, da);
-            a3 += q8_0_dp4a_blk(b3, blk, av0, av1, da);
-        }
-
-        float g0 = subgroupAdd(a0);
-        float g1 = subgroupAdd(a1);
-        float g2 = subgroupAdd(a2);
-        float g3 = subgroupAdd(a3);
-        if (lane == 0u) {
-            uint nb = row * (4u * pc.H) + d;
-            float mix_v = C[nb]             / (1.0 + exp(-g0))
-                        + C[nb + pc.H]      / (1.0 + exp(-g1))
-                        + C[nb + 2u * pc.H] / (1.0 + exp(-g2))
-                        + C[nb + 3u * pc.H] / (1.0 + exp(-g3));
-            D[row * pc.H + d] = mix_v * 0.25;
-        }
-        return;
-    }
-
-    float mix_v = 0.0;
-    uint n_base = row * (pc.hc * pc.H) + d;
     for (uint c = 0u; c < pc.hc; ++c) {
         uint base = (c * pc.H + d) * row_words;
-        float acc = 0.0;
+        float acc[SPEC_M];
+        for (uint m = 0u; m < SPEC_M; ++m) acc[m] = 0.0;
+
         for (uint blk = lane; blk < nb_blocks; blk += gl_WorkGroupSize.x) {
-            uint qb = blk << 1u;
-            acc += q8_0_dp4a_blk(base, blk, s_lo_q[qb + 0u], s_lo_q[qb + 1u], s_lo_d[blk]);
+            uint wp = base + (blk >> 1u) * 17u;
+            float sc;
+            uvec4 w0, w1;
+            if ((blk & 1u) == 0u) {
+                uint unused_w8;
+                SI_VK_Q8_0_UNPACK_BLK0(B, wp, sc, w0, w1, unused_w8);
+            } else {
+                SI_VK_Q8_0_LOAD_BLK1(B, wp, B[wp + 8u], sc, w0, w1);
+            }
+            for (uint m = 0u; m < SPEC_M; ++m) {
+                uint idx = m * nb_blocks + blk;
+                uint qb  = idx << 1u;
+                acc[m] = fma(float(dp4a_blk(w0, w1, s_lo_q[qb + 0u], s_lo_q[qb + 1u])),
+                             sc * s_lo_d[idx], acc[m]);
+            }
         }
-        float gc = subgroupAdd(acc);
-        if (lane == 0u) {
-            mix_v = fma(1.0 / (1.0 + exp(-gc)), C[n_base + c * pc.H], mix_v);
+
+        for (uint m = 0u; m < SPEC_M; ++m) {
+            uint mr = m_base + m;
+            if (mr >= pc.M) break;
+            float gc = subgroupAdd(acc[m]);
+            if (lane == 0u) {
+                mix_v[m] = fma(1.0 / (1.0 + exp(-gc)), C[mr * hn + c * pc.H + d], mix_v[m]);
+            }
         }
     }
+
     if (lane == 0u) {
-        D[row * pc.H + d] = mix_v / float(pc.hc);
+        float inv_hc = 1.0 / float(pc.hc);
+        for (uint m = 0u; m < SPEC_M; ++m) {
+            uint mr = m_base + m;
+            if (mr >= pc.M) break;
+            D[mr * pc.H + d] = mix_v[m] * inv_hc;
+        }
     }
 }

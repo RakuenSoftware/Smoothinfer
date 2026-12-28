@@ -1580,6 +1580,64 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
         }
         return Status::ok();
     };
+    auto run_mhc_pre = [&](Device& dev, Stream& s, const MhcWeights& mhc,
+                           const Buffer* norm_w, Buffer& out_buf,
+                           std::vector<float>& post_v, std::vector<float>& res_v) -> Status {
+        std::vector<float> xs(static_cast<std::size_t>(seq_q) * stream_dim);
+        if (Status r = dev.copy_from_device(xs.data(), *h_buf, 0, stream_bytes); !r) return r;
+        std::vector<float> xin(static_cast<std::size_t>(seq_q) * H);
+        post_v.resize(static_cast<std::size_t>(seq_q) * HC);
+        res_v.resize(static_cast<std::size_t>(seq_q) * HC * HC);
+        arch_mhc_pre_f32(xs.data(), seq_q, HC, H,
+                         mhc.rms_w.empty() ? nullptr : mhc.rms_w.data(), cfg_.rms_norm_eps,
+                         mhc.phi_pre.empty() ? nullptr : mhc.phi_pre.data(),
+                         mhc.phi_post.empty() ? nullptr : mhc.phi_post.data(),
+                         mhc.phi_res.empty() ? nullptr : mhc.phi_res.data(),
+                         mhc.alpha_pre, mhc.alpha_post, mhc.alpha_res,
+                         mhc.b_pre.empty() ? nullptr : mhc.b_pre.data(),
+                         mhc.b_post.empty() ? nullptr : mhc.b_post.data(),
+                         mhc.b_res.empty() ? nullptr : mhc.b_res.data(),
+                         xin.data(), post_v.data(), res_v.data());
+        if (Status r = dev.copy_to_device(out_buf, 0, xin.data(), h_bytes); !r) return r;
+        if (norm_w) {
+            return dev.op_rmsnorm(s, out_buf, *norm_w, out_buf,
+                                  {.rows = seq_q, .cols = H, .eps = cfg_.rms_norm_eps,
+                                   .add_one = cfg_.rms_norm_add_one});
+        }
+        return Status::ok();
+    };
+    auto run_mhc_post = [&](Device& dev, const Buffer& sub_out,
+                            const std::vector<float>& post_v, const std::vector<float>& res_v) -> Status {
+        std::vector<float> xs(static_cast<std::size_t>(seq_q) * stream_dim);
+        std::vector<float> y_h(static_cast<std::size_t>(seq_q) * H);
+        if (Status r = dev.copy_from_device(xs.data(), *h_buf, 0, stream_bytes); !r) return r;
+        if (Status r = dev.copy_from_device(y_h.data(), sub_out, 0, h_bytes); !r) return r;
+        arch_mhc_post_res_f32(xs.data(), y_h.data(), post_v.data(), res_v.data(), seq_q, HC, H);
+        return dev.copy_to_device(*h_buf, 0, xs.data(), stream_bytes);
+    };
+    auto run_fused_add_next_norm = [&](Device& dev, Stream& s, const Buffer& sub_out,
+                                       const Buffer* post_norm_w, const Buffer& next_norm_w,
+                                       DType next_proj_dt, Buffer& h_next, Buffer& norm_next) -> Status {
+        if (post_norm_w) {
+            const float post_eps = (cfg_.post_norm_eps > 0.0f) ? cfg_.post_norm_eps : cfg_.rms_norm_eps;
+            const bool want_f16_preq = (seq_q <= 6u) &&
+                (next_proj_dt == DType::NVFP4_SPLIT || next_proj_dt == DType::MXFP8);
+            const bool want_q8_preq  = !want_f16_preq && (seq_q <= 6u) && ((H & 31u) == 0u) &&
+                (next_proj_dt == DType::Q8_0 || next_proj_dt == DType::Q4_K || next_proj_dt == DType::Q6_K);
+            if ((want_f16_preq || want_q8_preq) &&
+                dev.op_postnorm_add_prenorm(s, sub_out, *h_buf, *post_norm_w, next_norm_w,
+                                            h_next, norm_next, seq_q, H, post_eps, cfg_.rms_norm_eps,
+                                            cfg_.rms_norm_add_one, want_f16_preq, 1.0f, want_q8_preq).is_ok()) {
+                return Status::ok();
+            }
+            return dev.op_postnorm_add_rmsnorm(s, *h_buf, sub_out, *post_norm_w, next_norm_w,
+                                               h_next, norm_next, seq_q, H, post_eps,
+                                               cfg_.rms_norm_add_one, cfg_.rms_norm_eps, cfg_.rms_norm_add_one);
+        }
+        return dev.op_add_rmsnorm(s, *h_buf, sub_out, next_norm_w, h_next, norm_next,
+                                  {.rows = seq_q, .cols = H, .eps = cfg_.rms_norm_eps,
+                                   .add_one = cfg_.rms_norm_add_one});
+    };
 
     const uint32_t n_apps = cfg_.num_layer_apps();
     std::vector<std::vector<std::vector<uint32_t>>> dsa_app_sel(n_apps);
@@ -1723,27 +1781,7 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
             pending_hc_y.reset();
             pending_hc_inj.reset();
         } else if (cfg_.is_mhc() && lw.mhc_attn.active) {
-            std::vector<float> xs(static_cast<std::size_t>(seq_q) * stream_dim);
-            if (!(st = adev.copy_from_device(xs.data(), *h_buf, 0, stream_bytes))) return st;
-            std::vector<float> xin(static_cast<std::size_t>(seq_q) * H);
-            mhc_attn_post.resize(static_cast<std::size_t>(seq_q) * HC);
-            mhc_attn_res.resize(static_cast<std::size_t>(seq_q) * HC * HC);
-            arch_mhc_pre_f32(xs.data(), seq_q, HC, H,
-                             lw.mhc_attn.rms_w.empty() ? nullptr : lw.mhc_attn.rms_w.data(), cfg_.rms_norm_eps,
-                             lw.mhc_attn.phi_pre.empty() ? nullptr : lw.mhc_attn.phi_pre.data(),
-                             lw.mhc_attn.phi_post.empty() ? nullptr : lw.mhc_attn.phi_post.data(),
-                             lw.mhc_attn.phi_res.empty() ? nullptr : lw.mhc_attn.phi_res.data(),
-                             lw.mhc_attn.alpha_pre, lw.mhc_attn.alpha_post, lw.mhc_attn.alpha_res,
-                             lw.mhc_attn.b_pre.empty() ? nullptr : lw.mhc_attn.b_pre.data(),
-                             lw.mhc_attn.b_post.empty() ? nullptr : lw.mhc_attn.b_post.data(),
-                             lw.mhc_attn.b_res.empty() ? nullptr : lw.mhc_attn.b_res.data(),
-                             xin.data(), mhc_attn_post.data(), mhc_attn_res.data());
-            if (!(st = adev.copy_to_device(*norm_buf, 0, xin.data(), h_bytes))) return st;
-            if (lw.attn_norm.buf) {
-                if (!(st = adev.op_rmsnorm(as, *norm_buf, *lw.attn_norm.buf, *norm_buf,
-                                           {.rows = seq_q, .cols = H, .eps = cfg_.rms_norm_eps,
-                                            .add_one = cfg_.rms_norm_add_one}))) return st;
-            }
+            if (!(st = run_mhc_pre(adev, as, lw.mhc_attn, lw.attn_norm.buf.get(), *norm_buf, mhc_attn_post, mhc_attn_res))) return st;
         } else if (ar_blk > 0u && !lw.attn_res_q.empty()) {
             if (!(st = run_block_attn_res(adev, lw.attn_res_q, lw.attn_res_norm, h_buf))) return st;
             if (lw.attn_norm.buf) {
@@ -1808,27 +1846,10 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
             if (!h_after_attn_or || !ffn_norm_out_or) {
                 return Status::out_of_memory("fused add_rmsnorm scratch allocation failed");
             }
-            if (fuse_post_attn_triple) {
-                const float post_eps = (cfg_.post_norm_eps > 0.0f) ? cfg_.post_norm_eps : cfg_.rms_norm_eps;
-                const bool want_f16_preq = (seq_q <= 6u) && (lw.ffn_gate.dtype == DType::NVFP4_SPLIT || lw.ffn_gate.dtype == DType::MXFP8);
-                const bool want_q8_preq  = !want_f16_preq && (seq_q <= 6u) && ((H & 31u) == 0u) && (lw.ffn_gate.dtype == DType::Q8_0 || lw.ffn_gate.dtype == DType::Q4_K || lw.ffn_gate.dtype == DType::Q6_K);
-                if (!((want_f16_preq || want_q8_preq) && adev.op_postnorm_add_prenorm(as, *proj_out, *h_buf,
-                                                                    *lw.post_attn_norm.buf, *lw.ffn_norm.buf,
-                                                                    **h_after_attn_or, **ffn_norm_out_or,
-                                                                    seq_q, H, post_eps, cfg_.rms_norm_eps,
-                                                                    cfg_.rms_norm_add_one, want_f16_preq, 1.0f, want_q8_preq).is_ok())) {
-                    if (!(st = adev.op_postnorm_add_rmsnorm(as, *h_buf, *proj_out,
-                                                            *lw.post_attn_norm.buf, *lw.ffn_norm.buf,
-                                                            **h_after_attn_or, **ffn_norm_out_or,
-                                                            seq_q, H, post_eps, cfg_.rms_norm_add_one,
-                                                            cfg_.rms_norm_eps, cfg_.rms_norm_add_one))) return st;
-                }
-            } else {
-                if (!(st = adev.op_add_rmsnorm(as, *h_buf, *proj_out, *lw.ffn_norm.buf,
-                                               **h_after_attn_or, **ffn_norm_out_or,
-                                               {.rows = seq_q, .cols = H, .eps = cfg_.rms_norm_eps,
-                                                .add_one = cfg_.rms_norm_add_one}))) return st;
-            }
+            if (!(st = run_fused_add_next_norm(adev, as, *proj_out,
+                                               fuse_post_attn_triple ? lw.post_attn_norm.buf.get() : nullptr,
+                                               *lw.ffn_norm.buf, lw.ffn_gate.dtype,
+                                               **h_after_attn_or, **ffn_norm_out_or))) return st;
             h_buf = *h_after_attn_or;
             ffn_norm_out = *ffn_norm_out_or;
         } else if (cfg_.is_hc() && cfg_.hc_static) {
@@ -1841,12 +1862,7 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
                 if (!(st = run_hc_write(adev, *proj_out, *attn_hc_inj, *h_buf, seq_q))) return st;
             }
         } else if (cfg_.is_mhc() && lw.mhc_attn.active) {
-            std::vector<float> xs(static_cast<std::size_t>(seq_q) * stream_dim);
-            std::vector<float> y_h(static_cast<std::size_t>(seq_q) * H);
-            if (!(st = adev.copy_from_device(xs.data(), *h_buf, 0, stream_bytes))) return st;
-            if (!(st = adev.copy_from_device(y_h.data(), *proj_out, 0, h_bytes))) return st;
-            arch_mhc_post_res_f32(xs.data(), y_h.data(), mhc_attn_post.data(), mhc_attn_res.data(), seq_q, HC, H);
-            if (!(st = adev.copy_to_device(*h_buf, 0, xs.data(), stream_bytes))) return st;
+            if (!(st = run_mhc_post(adev, *proj_out, mhc_attn_post, mhc_attn_res))) return st;
         } else if (ar_blk > 0u) {
             if (!(st = update_block_attn_res(adev, *proj_out))) return st;
             if (lw.ffn_res_q.empty()) {
@@ -1916,27 +1932,7 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
                 pending_hc_y.reset();
                 pending_hc_inj.reset();
             } else if (cfg_.is_mhc() && lw.mhc_ffn.active) {
-                std::vector<float> xs(static_cast<std::size_t>(seq_q) * stream_dim);
-                if (!(st = fdev.copy_from_device(xs.data(), *h_buf, 0, stream_bytes))) return st;
-                std::vector<float> xin(static_cast<std::size_t>(seq_q) * H);
-                mhc_ffn_post.resize(static_cast<std::size_t>(seq_q) * HC);
-                mhc_ffn_res.resize(static_cast<std::size_t>(seq_q) * HC * HC);
-                arch_mhc_pre_f32(xs.data(), seq_q, HC, H,
-                                 lw.mhc_ffn.rms_w.empty() ? nullptr : lw.mhc_ffn.rms_w.data(), cfg_.rms_norm_eps,
-                                 lw.mhc_ffn.phi_pre.empty() ? nullptr : lw.mhc_ffn.phi_pre.data(),
-                                 lw.mhc_ffn.phi_post.empty() ? nullptr : lw.mhc_ffn.phi_post.data(),
-                                 lw.mhc_ffn.phi_res.empty() ? nullptr : lw.mhc_ffn.phi_res.data(),
-                                 lw.mhc_ffn.alpha_pre, lw.mhc_ffn.alpha_post, lw.mhc_ffn.alpha_res,
-                                 lw.mhc_ffn.b_pre.empty() ? nullptr : lw.mhc_ffn.b_pre.data(),
-                                 lw.mhc_ffn.b_post.empty() ? nullptr : lw.mhc_ffn.b_post.data(),
-                                 lw.mhc_ffn.b_res.empty() ? nullptr : lw.mhc_ffn.b_res.data(),
-                                 xin.data(), mhc_ffn_post.data(), mhc_ffn_res.data());
-                if (!(st = fdev.copy_to_device(*ffn_norm_out, 0, xin.data(), h_bytes))) return st;
-                if (lw.ffn_norm.buf) {
-                    if (!(st = fdev.op_rmsnorm(fs, *ffn_norm_out, *lw.ffn_norm.buf, *ffn_norm_out,
-                                               {.rows = seq_q, .cols = H, .eps = cfg_.rms_norm_eps,
-                                                .add_one = cfg_.rms_norm_add_one}))) return st;
-                }
+                if (!(st = run_mhc_pre(fdev, fs, lw.mhc_ffn, lw.ffn_norm.buf.get(), *ffn_norm_out, mhc_ffn_post, mhc_ffn_res))) return st;
             } else if (ar_blk > 0u && !lw.ffn_res_q.empty()) {
                 if (!(st = run_block_attn_res(fdev, lw.ffn_res_q, lw.ffn_res_norm, h_buf))) return st;
                 if (lw.ffn_norm.buf) {
@@ -2024,12 +2020,7 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
                 if (!(st = run_hc_write(fdev, *ffn_out, *ffn_hc_inj, *h_buf, seq_q))) return st;
             }
         } else if (cfg_.is_mhc() && lw.mhc_ffn.active) {
-            std::vector<float> xs(static_cast<std::size_t>(seq_q) * stream_dim);
-            std::vector<float> y_h(static_cast<std::size_t>(seq_q) * H);
-            if (!(st = fdev.copy_from_device(xs.data(), *h_buf, 0, stream_bytes))) return st;
-            if (!(st = fdev.copy_from_device(y_h.data(), *ffn_out, 0, h_bytes))) return st;
-            arch_mhc_post_res_f32(xs.data(), y_h.data(), mhc_ffn_post.data(), mhc_ffn_res.data(), seq_q, HC, H);
-            if (!(st = fdev.copy_to_device(*h_buf, 0, xs.data(), stream_bytes))) return st;
+            if (!(st = run_mhc_post(fdev, *ffn_out, mhc_ffn_post, mhc_ffn_res))) return st;
         } else if (ar_blk > 0u) {
             if (!(st = update_block_attn_res(fdev, *ffn_out))) return st;
             if (app + 1u >= n_apps && output_attn_res_q_.empty()) {
@@ -2046,29 +2037,10 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
             if (can_fuse_next_attn_norm) {
                 auto next_norm_or = ensure_scratch(fdev, fsc.norm, h_bytes);
                 if (!next_norm_or) return next_norm_or.status();
-                if (fuse_post_ffn_triple) {
-                    const float post_eps = (cfg_.post_norm_eps > 0.0f) ? cfg_.post_norm_eps : cfg_.rms_norm_eps;
-                    const bool want_f16_preq = (seq_q <= 6u) &&
-                        (layers_[l + 1u].wq.dtype == DType::NVFP4_SPLIT || layers_[l + 1u].wq.dtype == DType::MXFP8);
-                    const bool want_q8_preq  = !want_f16_preq && (seq_q <= 6u) && ((H & 31u) == 0u) &&
-                        (layers_[l + 1u].wq.dtype == DType::Q8_0 || layers_[l + 1u].wq.dtype == DType::Q4_K || layers_[l + 1u].wq.dtype == DType::Q6_K);
-                    if (!((want_f16_preq || want_q8_preq) && fdev.op_postnorm_add_prenorm(fs, *ffn_out, *h_buf,
-                                                                        *lw.post_ffn_norm.buf, *layers_[l + 1u].attn_norm.buf,
-                                                                        **h_next_or, **next_norm_or,
-                                                                        seq_q, H, post_eps, cfg_.rms_norm_eps,
-                                                                        cfg_.rms_norm_add_one, want_f16_preq, 1.0f, want_q8_preq).is_ok())) {
-                        if (!(st = fdev.op_postnorm_add_rmsnorm(fs, *h_buf, *ffn_out,
-                                                                *lw.post_ffn_norm.buf, *layers_[l + 1u].attn_norm.buf,
-                                                                **h_next_or, **next_norm_or,
-                                                                seq_q, H, post_eps, cfg_.rms_norm_add_one,
-                                                                cfg_.rms_norm_eps, cfg_.rms_norm_add_one))) return st;
-                    }
-                } else {
-                    if (!(st = fdev.op_add_rmsnorm(fs, *h_buf, *ffn_out, *layers_[l + 1u].attn_norm.buf,
-                                                   **h_next_or, **next_norm_or,
-                                                   {.rows = seq_q, .cols = H, .eps = cfg_.rms_norm_eps,
-                                                    .add_one = cfg_.rms_norm_add_one}))) return st;
-                }
+                if (!(st = run_fused_add_next_norm(fdev, fs, *ffn_out,
+                                                   fuse_post_ffn_triple ? lw.post_ffn_norm.buf.get() : nullptr,
+                                                   *layers_[l + 1u].attn_norm.buf, layers_[l + 1u].wq.dtype,
+                                                   **h_next_or, **next_norm_or))) return st;
                 h_buf = *h_next_or;
                 precomputed_attn_norm = *next_norm_or;
             } else if (cfg_.residual_multiplier != 1.0f) {

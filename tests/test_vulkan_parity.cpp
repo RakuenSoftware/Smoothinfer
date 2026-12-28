@@ -543,7 +543,9 @@ int main() {
         for (const auto& hc : std::vector<HcFusedCase>{
                 {1u, 128u, 4u, 256u, false, false},
                 {1u, 128u, 4u, 256u, true,  true},
-                {3u,  96u, 2u, 128u, true,  false}}) {
+                {3u,  96u, 2u, 128u, true,  false},
+                {11u, 128u, 4u, 256u, true, true},
+                {5u,  128u, 2u, 512u, true, false}}) {
             const uint32_t HN = hc.HC * hc.H;
             auto hh = make_random(hc.M * HN, 501u + hc.M);
             auto hw = make_random(HN, 502u + hc.HC);
@@ -602,9 +604,15 @@ int main() {
             SI_CHECK(vk->op_gemm(vs, *vlo, *vwup, *vgate, {.M = hc.M, .N = HN, .K = hc.LR, .trans_b = true, .b_dtype = si::DType::Q8_0}).is_ok());
             SI_CHECK(vk->op_hc_mix(vs, *vn, *vgate, *vx_u, hp).is_ok());
 
-            SI_CHECK(vk->op_hc_read_fused(vs, *vh, hc.with_prev ? vpy.get() : nullptr,
-                                          hc.with_prev ? vpi.get() : nullptr,
-                                          *vw, *vwdi, *vwup, *vx, *vinj, hp).is_ok());
+            const si::Status hfst = vk->op_hc_read_fused(vs, *vh, hc.with_prev ? vpy.get() : nullptr,
+                                                         hc.with_prev ? vpi.get() : nullptr,
+                                                         *vw, *vwdi, *vwup, *vx, *vinj, hp);
+            if (!hfst.is_ok()) {
+                // When SI_VK_DISABLE_DP4A=1, M > 3 falls back cleanly to unfused HC in TransformerModel.
+                const char* no_dp4a = std::getenv("SI_VK_DISABLE_DP4A");
+                SI_CHECK(hc.M > 3u && no_dp4a && no_dp4a[0] == '1');
+                continue;
+            }
             std::vector<float> xc(hc.M * hc.H), xu(hc.M * hc.H), xv(hc.M * hc.H);
             std::vector<float> ic(hc.M * hc.HC), iu(hc.M * hc.HC), iv(hc.M * hc.HC);
             std::vector<float> hc_c(hh.size()), hc_v(hh.size());

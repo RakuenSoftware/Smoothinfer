@@ -253,6 +253,7 @@ public:
             shexp_act_.reset();
             hc_n_.reset();
             hc_lo_.reset();
+            hc_lo_inj_.reset();
             {
                 std::lock_guard<std::mutex> lock(queue_mutex_);
                 (void)flush_batch_locked();
@@ -318,7 +319,7 @@ public:
             destroy_pipeline(pipe_hc_down_inj_split_q8_0_);
             destroy_pipeline(pipe_hc_up_mix_q8_0_);
             destroy_pipeline(pipe_hc_down_inj_split_q8_0_dp4a_);
-            destroy_pipeline(pipe_hc_up_mix_q8_0_dp4a_);
+            for (auto& p : pipe_hc_up_mix_q8_0_dp4a_) destroy_pipeline(p);
             destroy_pipeline(pipe_moe_topk_softmax_);
             destroy_pipeline(pipe_moe_group_experts_);
             destroy_pipeline(pipe_moe_reduce_slots_);
@@ -780,15 +781,19 @@ public:
             if (!(st = create_pipeline(spirv::hc_fused_q8_0_spv, spirv::hc_fused_q8_0_spv_words, 4, 16, pipe_hc_down_inj_split_q8_0_, gemv_sg_, {{1u, gemv_sg_}, {2u, 0u}}))) return st;
             if (!(st = create_pipeline(spirv::hc_fused_q8_0_spv, spirv::hc_fused_q8_0_spv_words, 4, 16, pipe_hc_up_mix_q8_0_, gemv_sg_, {{1u, gemv_sg_}, {2u, 1u}}))) return st;
             if (has_dp4a_q8_) {
+                static constexpr uint32_t kHcUpM[3] = {1u, 4u, 8u};
                 const uint32_t hc_wg_y = moe_quant_wg_y();
-                if (!create_pipeline(spirv::hc_fused_q8_0_dp4a_spv, spirv::hc_fused_q8_0_dp4a_spv_words,
-                                     5, 16, pipe_hc_down_inj_split_q8_0_dp4a_, gemv_sg_,
-                                     {{1u, gemv_sg_}, {2u, 0u}, {4u, hc_wg_y}}) ||
-                    !create_pipeline(spirv::hc_fused_q8_0_dp4a_spv, spirv::hc_fused_q8_0_dp4a_spv_words,
-                                     5, 16, pipe_hc_up_mix_q8_0_dp4a_, gemv_sg_,
-                                     {{1u, gemv_sg_}, {2u, 1u}, {4u, hc_wg_y}})) {
+                bool hc_ok = create_pipeline(spirv::hc_fused_q8_0_dp4a_spv, spirv::hc_fused_q8_0_dp4a_spv_words,
+                                             5, 16, pipe_hc_down_inj_split_q8_0_dp4a_, gemv_sg_,
+                                             {{1u, gemv_sg_}, {2u, 0u}, {3u, 1u}, {4u, hc_wg_y}}).is_ok();
+                for (uint32_t mi = 0u; mi < 3u && hc_ok; ++mi) {
+                    hc_ok = create_pipeline(spirv::hc_fused_q8_0_dp4a_spv, spirv::hc_fused_q8_0_dp4a_spv_words,
+                                            5, 16, pipe_hc_up_mix_q8_0_dp4a_[mi], gemv_sg_,
+                                            {{1u, gemv_sg_}, {2u, 1u}, {3u, kHcUpM[mi]}, {4u, hc_wg_y}}).is_ok();
+                }
+                if (!hc_ok) {
                     destroy_pipeline(pipe_hc_down_inj_split_q8_0_dp4a_);
-                    destroy_pipeline(pipe_hc_up_mix_q8_0_dp4a_);
+                    for (auto& p : pipe_hc_up_mix_q8_0_dp4a_) destroy_pipeline(p);
                 }
             }
         }
@@ -1559,7 +1564,7 @@ public:
         const uint32_t tiled_wgs = ((p.N + 63u) / 64u) * ((p.M + 63u) / 64u);
         const bool dense_sg_prefill_ok = has_fast_sg_gemv_ && p.trans_b && !has_strided_c &&
             is_dense_dt && (p.K & 3u) == 0u &&
-            (p.M <= 8u || (p.M <= 64u && tiled_wgs < 16u && (p.b_dtype == DType::F32 || !has_wmma_f16_)));
+            (p.M <= 8u || (p.M <= 128u && tiled_wgs < 16u && (p.b_dtype == DType::F32 || !has_wmma_f16_)));
         if (dense_sg_prefill_ok) {
             struct Push {
                 uint32_t M, N, K, b_dtype;
@@ -1901,17 +1906,20 @@ public:
         return dispatch_compute(pipe_hc_ops_, {&y, &inj, &h, &h, &y}, &pc, sizeof(pc), (total + 255u) / 256u, 1u, 1u, 1u << 2);
     }
 
-    Status op_hc_read_fused(Stream&, Buffer& h,
+    Status op_hc_read_fused(Stream& s, Buffer& h,
                             const Buffer* prev_y, const Buffer* prev_inj,
                             const Buffer& w_norm, const Buffer& w_down_inj, const Buffer& w_up,
                             Buffer& x_out, Buffer& inj_out, const HcParams& p) override {
         if (p.tokens == 0u || p.hidden_dim == 0u || p.hc_count == 0u) return Status::ok();
         const uint32_t HN = p.hc_count * p.hidden_dim;
+        const bool dp4a_hc_ready = has_dp4a_q8_ && pipe_hc_down_inj_split_q8_0_dp4a_.pipeline != VK_NULL_HANDLE;
+        const bool dp4a_prefill_ok = dp4a_hc_ready && p.tokens >= 4u && p.low_rank <= 512u &&
+                                     HN >= 256u && (!has_wmma_f16_ || p.tokens <= 12u);
         const uint32_t max_fused_m = has_fp16_mrow_ ? 3u : 8u;
-        if (!has_fast_sg_gemv_ || p.tokens > max_fused_m ||
+        if (!has_fast_sg_gemv_ || (!dp4a_prefill_ok && p.tokens > max_fused_m) ||
             p.down_inj_dtype != DType::Q8_0 || p.up_dtype != DType::Q8_0 ||
             (HN & 63u) != 0u || (p.low_rank & 63u) != 0u || p.low_rank == 0u) {
-            return Status::unimplemented("vulkan op_hc_read_fused supports M<=8 Q8_0 HC");
+            return Status::unimplemented("vulkan op_hc_read_fused unsupported shape/dtype");
         }
         const std::size_t n_b  = static_cast<std::size_t>(p.tokens) * HN * sizeof(float);
         const std::size_t lo_b = static_cast<std::size_t>(p.tokens) * p.low_rank * sizeof(float);
@@ -1930,7 +1938,24 @@ public:
 
         struct HcFusedPush { uint32_t M, H, hc, lr; } fpc{ p.tokens, p.hidden_dim, p.hc_count, p.low_rank };
         const uint32_t n_down = p.low_rank + p.hc_count;
-        if (has_dp4a_q8_ && p.low_rank <= 1024u && pipe_hc_down_inj_split_q8_0_dp4a_.pipeline != VK_NULL_HANDLE) {
+        if (dp4a_prefill_ok) {
+            // Prefill (M >= 4): reuse SPEC_M=12 DP4A Q8_0 GEMM for W_down_inj, then fused multi-row
+            // DP4A up_mix (SPEC_M=4/8) with SLM Lo quant -> 100% SIMD8 occupancy at K=LR=256 & zero Gate buffer!
+            const std::size_t li_b = static_cast<std::size_t>(p.tokens) * n_down * sizeof(float);
+            if (!(st = ensure_buf(hc_lo_inj_, li_b))) return st;
+            if (!(st = op_gemm(s, *hc_n_, w_down_inj, *hc_lo_inj_,
+                               {.M = p.tokens, .N = n_down, .K = HN, .trans_b = true, .b_dtype = DType::Q8_0}))) return st;
+            if (!(st = op_hc_split_gate(s, *hc_lo_inj_, *hc_lo_, &inj_out, p))) return st;
+            const uint32_t wg_y = moe_quant_wg_y();
+            const bool use_m8 = (p.tokens > 4u && p.low_rank <= 256u);
+            const uint32_t mi = use_m8 ? 2u : 1u;
+            const uint32_t spec_m = use_m8 ? 8u : 4u;
+            return dispatch_compute(pipe_hc_up_mix_q8_0_dp4a_[mi],
+                                    {hc_lo_.get(), hc_lo_.get(), &w_up, hc_n_.get(), &x_out},
+                                    &fpc, sizeof(fpc), (p.hidden_dim + wg_y - 1u) / wg_y,
+                                    (p.tokens + spec_m - 1u) / spec_m, 1u, 1u << 4);
+        }
+        if (dp4a_hc_ready && p.low_rank <= 2048u) {
             if (Status qst = ensure_a_q8_1(*hc_n_, static_cast<std::size_t>(p.tokens) * HN); !qst) return qst;
             const uint32_t wg_y = moe_quant_wg_y();
             const uint32_t rows_wg = wg_y * 2u;
@@ -1938,7 +1963,7 @@ public:
                                   {a_q8_buf_.get(), a_q8_d_buf_.get(), &w_down_inj, hc_lo_.get(), &inj_out},
                                   &fpc, sizeof(fpc), (n_down + rows_wg - 1u) / rows_wg, p.tokens, 1u, (1u << 3) | (1u << 4));
             if (!st) return st;
-            return dispatch_compute(pipe_hc_up_mix_q8_0_dp4a_,
+            return dispatch_compute(pipe_hc_up_mix_q8_0_dp4a_[0],
                                     {hc_lo_.get(), hc_lo_.get(), &w_up, hc_n_.get(), &x_out},
                                     &fpc, sizeof(fpc), (p.hidden_dim + wg_y - 1u) / wg_y, p.tokens, 1u, 1u << 4);
         }
@@ -2770,7 +2795,7 @@ private:
     PipelineBundle pipe_hc_down_inj_split_q8_0_{};
     PipelineBundle pipe_hc_up_mix_q8_0_{};
     PipelineBundle pipe_hc_down_inj_split_q8_0_dp4a_{};
-    PipelineBundle pipe_hc_up_mix_q8_0_dp4a_{};
+    PipelineBundle pipe_hc_up_mix_q8_0_dp4a_[3]{};
     PipelineBundle pipe_moe_topk_softmax_{};
     PipelineBundle pipe_moe_group_experts_{};
     PipelineBundle pipe_moe_reduce_slots_{};
@@ -2922,6 +2947,7 @@ private:
     BufferPtr shexp_act_;
     BufferPtr hc_n_;
     BufferPtr hc_lo_;
+    BufferPtr hc_lo_inj_;
 
     DeviceInfo info_{};
     VulkanStream stream_;
