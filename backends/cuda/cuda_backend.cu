@@ -2029,7 +2029,8 @@ public:
                                (p.weightless_qk_norm ? 16u : 0u) | (p.skip_rope ? 32u : 0u) |
                                (p.v_norm ? 64u : 0u) | (p.rope_proportional ? 128u : 0u);
         dim3 grd(p.tokens, p.n_q_heads + 2u * p.n_kv_heads);
-        si::gpu::k_qk_norm_rope_kv_store<<<grd, 64u, 0, stream_->handle()>>>(
+        si::gpu::si_launch_pdl(has_pdl_ && p.tokens == 1u, grd, dim3(64u), stream_->handle(),
+            si::gpu::k_qk_norm_rope_kv_store,
             static_cast<float*>(q.native_handle()),
             static_cast<const float*>(k_src.native_handle()),
             static_cast<const float*>(v_src.native_handle()),
@@ -2208,7 +2209,8 @@ public:
                     : std::min<uint32_t>(target_splits, std::max<uint32_t>(1u, (eff_span + 31u) / 32u));
                 dim3 grd(p.n_kv_heads, num_splits, p.seq_q);
                 auto launch_gqa = [&]<uint32_t HD_V, uint32_t DT_V>() {
-                    si::gpu::k_attention_splitk_gqa<HD_V, DT_V><<<grd, 256u, 0, stream_->handle()>>>(
+                    si::gpu::si_launch_pdl(has_pdl_ && p.seq_q == 1u, grd, dim3(256u), stream_->handle(),
+                        si::gpu::k_attention_splitk_gqa<HD_V, DT_V>,
                         static_cast<const float*>(q.native_handle()),
                         static_cast<const uint32_t*>(k.native_handle()),
                         static_cast<const uint32_t*>(v.native_handle()),
@@ -2216,7 +2218,10 @@ public:
                         static_cast<float*>(splitk_ml_->native_handle()),
                         min_kv, max_kv, p.n_heads, p.n_kv_heads, num_splits,
                         scale, p.logit_softcap, p.sliding_window,
-                        capturing_graph_ ? d_pos_ : nullptr);
+                        capturing_graph_ ? d_pos_ : nullptr,
+                        static_cast<float*>(nullptr), static_cast<uint32_t*>(nullptr),
+                        static_cast<const float*>(nullptr), static_cast<uint16_t*>(nullptr),
+                        static_cast<RadGgmlQ8_1*>(nullptr));
                 };
                 auto dispatch_dt = [&]<uint32_t HD_V>() {
                     if      (kv_dt == 2u) launch_gqa.template operator()<HD_V, 2u>();
@@ -2232,7 +2237,8 @@ public:
                 if (!st) return st;
                 const uint32_t red_blk = (p.head_dim <= 256u) ? p.head_dim : 256u;
                 dim3 red_grd(p.n_heads, p.seq_q);
-                si::gpu::k_attention_reduce<<<red_grd, red_blk, 0, stream_->handle()>>>(
+                si::gpu::si_launch_pdl(has_pdl_ && p.seq_q == 1u, red_grd, dim3(red_blk), stream_->handle(),
+                    si::gpu::k_attention_reduce,
                     static_cast<const float*>(splitk_po_->native_handle()),
                     static_cast<const float*>(splitk_ml_->native_handle()),
                     static_cast<float*>(out.native_handle()),
@@ -2961,7 +2967,8 @@ public:
         const uint32_t total = p.tokens * p.n_heads * p.head_dim;
         if (total == 0) return Status::ok();
         cudaSetDevice(dev_id_);
-        si::gpu::k_q_gate_split<<<(total + 255u) / 256u, 256u, 0, stream_->handle()>>>(
+        si::gpu::si_launch_pdl(has_pdl_ && p.tokens == 1u, dim3((total + 255u) / 256u), dim3(256u), stream_->handle(),
+            si::gpu::k_q_gate_split,
             static_cast<const float*>(qg.native_handle()),
             static_cast<float*>(q.native_handle()),
             static_cast<float*>(gate.native_handle()),
@@ -3095,7 +3102,7 @@ public:
                 const void* k_fn = (R_coop == 1u)
                     ? reinterpret_cast<const void*>(si::gpu::k_gdn_m1_coop<false>)
                     : reinterpret_cast<const void*>(si::gpu::k_gdn_m1_coop<true>);
-                if (cudaLaunchCooperativeKernel(k_fn, dim3(launch_grd), dim3(128u), args, 0, stream_->handle()) == cudaSuccess) {
+                if (si::gpu::si_launch_coop_pdl(has_pdl_, k_fn, dim3(launch_grd), dim3(128u), args, 0, stream_->handle()) == cudaSuccess) {
                     if (out_q8_p) q8_preq_commit(out, out_elems);
                     return Status::ok();
                 }

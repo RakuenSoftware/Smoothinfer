@@ -4018,6 +4018,113 @@ int main() {
                         std::printf("  [cuda PDL M=1 dense FP8+BF16+norms chain] h_rel=%.2e y_rel=%.2e\n", rhf, ryf);
                         check(rhf < 1e-4 && ryf < 1e-4, "cuda PDL FP8+BF16+norms chain parity");
                     }
+                    // Persistent CUDA PDL M=1 Gated-Attention + GDN cooperative chain parity test:
+                    // Exercises op_q_gate_split -> op_qk_norm_rope_kv_store -> op_attention(GQA) -> op_sigmoid_mul -> op_gemm(Q8_0)
+                    // and op_gemm(Q8_0/F32) -> op_gdn_step(M=1 coop PDL) -> op_gemm(Q8_0) back-to-back!
+                    {
+                        const uint32_t NH = 4u, NKV = 2u, HD = 128u, Qdim = NH * HD, KVdim = NKV * HD, KVmax = 16u;
+                        const uint32_t nkh = 2u, nvh = 4u, hkd = 128u, hvd = 128u, cdim = nkh * hkd * 2u + nvh * hvd;
+                        const uint32_t vdim = nvh * hvd, qkvz_c = cdim + vdim, ba_c = 2u * nvh, ck = 4u;
+                        std::mt19937 rnga(2026100u);
+                        std::uniform_real_distribution<float> da(-0.35f, 0.35f);
+                        std::vector<float> qg0(2u * Qdim), k0(KVdim), v0(KVdim), qw(HD), kw(HD);
+                        std::vector<float> x_gdn(vdim), cw(cdim * ck), alog(nvh), dtb(nvh), nw(hvd);
+                        for (auto& v : qg0) v = da(rnga);
+                        for (auto& v : k0)  v = da(rnga);
+                        for (auto& v : v0)  v = da(rnga);
+                        for (auto& v : qw)  v = 0.8f + da(rnga) * 0.2f;
+                        for (auto& v : kw)  v = 0.8f + da(rnga) * 0.2f;
+                        for (auto& v : x_gdn) v = da(rnga);
+                        for (auto& v : cw)    v = da(rnga) * 0.5f;
+                        for (auto& v : alog)  v = -1.5f + da(rnga);
+                        for (auto& v : dtb)   v = da(rnga);
+                        for (auto& v : nw)    v = 0.8f + da(rnga) * 0.2f;
+                        auto pack_q8m = [&](uint32_t R, uint32_t C) {
+                            std::vector<float> wf(static_cast<std::size_t>(R) * C);
+                            for (auto& v : wf) v = da(rnga);
+                            const std::size_t rb = si::dtype_nbytes(si::DType::Q8_0, C);
+                            std::vector<uint8_t> out(static_cast<std::size_t>(R) * rb);
+                            for (uint32_t r = 0u; r < R; ++r) {
+                                si::quantize_row_q8_0(wf.data() + static_cast<std::size_t>(r) * C,
+                                                      out.data() + static_cast<std::size_t>(r) * rb, C);
+                            }
+                            return out;
+                        };
+                        auto wo_q8   = pack_q8m(Qdim, Qdim);
+                        auto qkvz_q8 = pack_q8m(qkvz_c, vdim);
+                        auto gdn_o_q8 = pack_q8m(vdim, vdim);
+                        std::vector<float> ba_f32(static_cast<std::size_t>(ba_c) * vdim);
+                        for (auto& v : ba_f32) v = da(rnga);
+
+                        auto run_ag_chain = [&](si::Device& dev, std::vector<float>& out_a, std::vector<float>& out_g) {
+                            auto& st = dev.default_stream();
+                            auto bqg = *dev.allocate(qg0.size() * 4), bq = *dev.allocate(Qdim * 4), bg = *dev.allocate(Qdim * 4);
+                            auto bk = *dev.allocate(KVdim * 4), bv = *dev.allocate(KVdim * 4);
+                            auto bqw = *dev.allocate(HD * 4), bkw = *dev.allocate(HD * 4);
+                            auto bkc = *dev.allocate(static_cast<std::size_t>(KVmax) * KVdim * 4);
+                            auto bvc = *dev.allocate(static_cast<std::size_t>(KVmax) * KVdim * 4);
+                            auto bao = *dev.allocate(Qdim * 4), bwo = *dev.allocate(wo_q8.size()), bya = *dev.allocate(Qdim * 4);
+                            auto bxg = *dev.allocate(vdim * 4), bqkvz = *dev.allocate(qkvz_c * 4), bba = *dev.allocate(ba_c * 4);
+                            auto bwqkvz = *dev.allocate(qkvz_q8.size()), bwba = *dev.allocate(ba_f32.size() * 4);
+                            auto bcw = *dev.allocate(cw.size() * 4), balog = *dev.allocate(alog.size() * 4);
+                            auto bdtb = *dev.allocate(dtb.size() * 4), bnw = *dev.allocate(nw.size() * 4);
+                            std::vector<float> z_conv(static_cast<std::size_t>(cdim) * (ck - 1u), 0.0f);
+                            std::vector<float> z_ssm(static_cast<std::size_t>(nvh) * hvd * hkd, 0.0f);
+                            auto bcs = *dev.allocate(z_conv.size() * 4), bss = *dev.allocate(z_ssm.size() * 4);
+                            auto bgo = *dev.allocate(vdim * 4), bwgo = *dev.allocate(gdn_o_q8.size()), byg = *dev.allocate(vdim * 4);
+                            check(dev.copy_to_device(*bqg, 0, qg0.data(), qg0.size() * 4).is_ok(), "pdl ag qg");
+                            check(dev.copy_to_device(*bk, 0, k0.data(), bk->size_bytes()).is_ok(), "pdl ag k");
+                            check(dev.copy_to_device(*bv, 0, v0.data(), bv->size_bytes()).is_ok(), "pdl ag v");
+                            check(dev.copy_to_device(*bqw, 0, qw.data(), bqw->size_bytes()).is_ok(), "pdl ag qw");
+                            check(dev.copy_to_device(*bkw, 0, kw.data(), bkw->size_bytes()).is_ok(), "pdl ag kw");
+                            check(dev.copy_to_device(*bwo, 0, wo_q8.data(), wo_q8.size()).is_ok(), "pdl ag wo");
+                            check(dev.copy_to_device(*bxg, 0, x_gdn.data(), bxg->size_bytes()).is_ok(), "pdl ag xg");
+                            check(dev.copy_to_device(*bwqkvz, 0, qkvz_q8.data(), qkvz_q8.size()).is_ok(), "pdl ag wqkvz");
+                            check(dev.copy_to_device(*bwba, 0, ba_f32.data(), ba_f32.size() * 4).is_ok(), "pdl ag wba");
+                            check(dev.copy_to_device(*bcw, 0, cw.data(), bcw->size_bytes()).is_ok(), "pdl ag cw");
+                            check(dev.copy_to_device(*balog, 0, alog.data(), balog->size_bytes()).is_ok(), "pdl ag alog");
+                            check(dev.copy_to_device(*bdtb, 0, dtb.data(), bdtb->size_bytes()).is_ok(), "pdl ag dtb");
+                            check(dev.copy_to_device(*bnw, 0, nw.data(), bnw->size_bytes()).is_ok(), "pdl ag nw");
+                            check(dev.copy_to_device(*bcs, 0, z_conv.data(), bcs->size_bytes()).is_ok(), "pdl ag cs");
+                            check(dev.copy_to_device(*bss, 0, z_ssm.data(), bss->size_bytes()).is_ok(), "pdl ag ss");
+                            check(dev.copy_to_device(*bwgo, 0, gdn_o_q8.data(), gdn_o_q8.size()).is_ok(), "pdl ag wgo");
+                            for (uint32_t pos = 0u; pos < 3u; ++pos) {
+                                check(dev.op_q_gate_split(st, *bqg, *bq, *bg, {.tokens = 1u, .n_heads = NH, .head_dim = HD}).is_ok(), "pdl ag split");
+                                si::QkNormRopeParams qrp{.tokens = 1u, .n_q_heads = NH, .n_kv_heads = NKV, .head_dim = HD,
+                                                         .pos_offset = pos, .theta = 10000.0f, .eps = 1e-6f, .neox_style = true};
+                                if (!dev.op_qk_norm_rope_kv_store(st, *bq, *bk, *bv, bqw.get(), bkw.get(), *bkc, *bvc, qrp, si::KVDType::F32).is_ok()) {
+                                    auto bkt = *dev.allocate(KVdim * 4);
+                                    check(dev.copy_buffer(st, *bk, 0, *bkt, 0, KVdim * 4).is_ok(), "pdl ag kt");
+                                    check(dev.op_qk_norm_rope(st, *bq, *bkt, bqw.get(), bkw.get(), qrp).is_ok(), "pdl ag qkr");
+                                    check(dev.op_kv_store(st, *bkt, *bv, *bkc, *bvc,
+                                                          {.seq_q = 1u, .n_kv_heads = NKV, .head_dim = HD, .dst_pos_offset = pos, .kv_dtype = si::KVDType::F32}).is_ok(), "pdl ag kvs");
+                                }
+                                check(dev.op_attention(st, *bq, *bkc, *bvc, *bao,
+                                                       {.seq_q = 1u, .seq_kv = pos + 1u, .n_heads = NH, .n_kv_heads = NKV,
+                                                        .head_dim = HD, .pos_offset = pos, .causal = true, .kv_dtype = si::KVDType::F32}).is_ok(), "pdl ag attn");
+                                check(dev.op_sigmoid_mul(st, *bg, *bao, {.rows = 1u, .cols = Qdim}).is_ok(), "pdl ag sig");
+                                check(dev.op_gemm(st, *bao, *bwo, *bya, {.M = 1u, .N = Qdim, .K = Qdim, .trans_b = true, .b_dtype = si::DType::Q8_0}).is_ok(), "pdl ag wo");
+                                check(dev.op_gemm(st, *bxg, *bwqkvz, *bqkvz, {.M = 1u, .N = qkvz_c, .K = vdim, .trans_b = true, .b_dtype = si::DType::Q8_0}).is_ok(), "pdl ag qkvz");
+                                check(dev.op_gemm(st, *bxg, *bwba, *bba, {.M = 1u, .N = ba_c, .K = vdim, .trans_b = true, .b_dtype = si::DType::F32}).is_ok(), "pdl ag ba");
+                                si::GdnGpuParams gp{.seq_len = 1u, .conv_dim = cdim, .conv_kernel = ck,
+                                                    .n_k_heads = nkh, .n_v_heads = nvh, .head_k_dim = hkd, .head_v_dim = hvd,
+                                                    .qkvz_stride = qkvz_c, .ba_stride = ba_c, .norm_eps = 1e-6f};
+                                check(dev.op_gdn_step(st, *bqkvz, nullptr, *bba, nullptr, *bcw, balog.get(), bdtb.get(),
+                                                      bnw.get(), *bcs, *bss, *bgo, gp).is_ok(), "pdl ag gdn");
+                                check(dev.op_gemm(st, *bgo, *bwgo, *byg, {.M = 1u, .N = vdim, .K = vdim, .trans_b = true, .b_dtype = si::DType::Q8_0}).is_ok(), "pdl ag gdn_out");
+                                check(dev.copy_buffer(st, *byg, 0, *bxg, 0, vdim * 4).is_ok(), "pdl ag fb");
+                            }
+                            out_a.resize(Qdim); out_g.resize(vdim);
+                            check(dev.copy_from_device(out_a.data(), *bya, 0, Qdim * 4).is_ok(), "pdl ag ra");
+                            check(dev.copy_from_device(out_g.data(), *byg, 0, vdim * 4).is_ok(), "pdl ag rg");
+                        };
+                        std::vector<float> ca, cg, ga, gg;
+                        run_ag_chain(*cpu, ca, cg);
+                        run_ag_chain(*cuda, ga, gg);
+                        const double ra = rel_err(ca, ga), rg = rel_err(cg, gg);
+                        std::printf("  [cuda PDL M=1 Gated-Attn+GDN-coop chain] attn_rel=%.2e gdn_rel=%.2e\n", ra, rg);
+                        check(ra < 1e-3 && rg < 1e-3, "cuda PDL Gated-Attn+GDN-coop chain parity");
+                    }
                 }
             }
         }

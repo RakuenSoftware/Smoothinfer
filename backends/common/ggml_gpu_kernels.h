@@ -75,6 +75,31 @@ inline void si_launch_pdl(bool use_pdl, dim3 grid, dim3 block, StreamT stream,
     kernel<<<grid, block, 0, stream>>>(args...);
 }
 
+template <typename StreamT>
+inline cudaError_t si_launch_coop_pdl(bool use_pdl, const void* func, dim3 grid, dim3 block,
+                                      void** args, std::size_t smem, StreamT stream) {
+#if !defined(__HIPCC__) && defined(CUDART_VERSION) && CUDART_VERSION >= 12000
+    if (use_pdl) {
+        cudaLaunchAttribute attrs[2];
+        attrs[0].id = cudaLaunchAttributeCooperative;
+        attrs[0].val.cooperative = 1;
+        attrs[1].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+        attrs[1].val.programmaticStreamSerializationAllowed = 1;
+        cudaLaunchConfig_t cfg{};
+        cfg.gridDim          = grid;
+        cfg.blockDim         = block;
+        cfg.dynamicSmemBytes = smem;
+        cfg.stream           = stream;
+        cfg.attrs            = attrs;
+        cfg.numAttrs         = 2;
+        return cudaLaunchKernelExC(&cfg, func, args);
+    }
+#else
+    (void)use_pdl;
+#endif
+    return cudaLaunchCooperativeKernel(func, grid, block, args, smem, stream);
+}
+
 // Bit-exact branchless FP8 E4M3 -> FP32 across all 256 byte values (0, subnormals, normals):
 // Placing (u + (u & 0x80)) << 7 into FP16 yields exact value * 2^(-8) (bias 15 vs 7, mantissa 10 vs 3).
 __device__ __forceinline__ float fp8_e4m3_to_f32(uint8_t v) {
