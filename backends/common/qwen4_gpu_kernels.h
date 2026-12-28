@@ -841,6 +841,8 @@ k_hc_write_norm_q8_1_m1_1024(float* __restrict__ H,
                              float eps, uint32_t add_one) {
     const uint32_t c = blockIdx.x;
     if (c >= hc_count) return;
+    si_pdl_launch_dependents();
+    si_pdl_wait();
     const uint32_t tid     = threadIdx.x;
     const uint32_t warp    = tid >> 5u;   // 0..31
     const uint32_t lane    = tid & 31u;   // 0..31
@@ -1026,9 +1028,35 @@ k_hc_down_inj_split_q8_0_m1_256(const RadGgmlQ8_1* __restrict__ N_q8,
     const uint32_t g0     = half << 2u;
     const uint32_t n_u    = hn >> 5u;
     const uint8_t* w_row  = W_down_inj + static_cast<std::size_t>(row) * row_bytes;
+    si_pdl_launch_dependents();
+
+    // Prefetch first 2 immutable W_down_inj Q8_0 blocks before waiting on write_norm's N_q8!
+    const uint32_t u0 = (warp << 4u) + sub;
+    const uint32_t u1 = u0 + 128u;
+    float d0 = 0.0f, d1 = 0.0f;
+    uint4 w0{}, w1{};
+    if (u0 < n_u) {
+        const uint8_t* b0 = w_row + static_cast<std::size_t>(u0) * 34u;
+        d0 = rad_ggml_f16_to_f32(rad_ggml_ld_u16(b0));
+        w0 = q8_ld_u32x4(b0 + 2u + (half << 4u));
+    }
+    if (u1 < n_u) {
+        const uint8_t* b1 = w_row + static_cast<std::size_t>(u1) * 34u;
+        d1 = rad_ggml_f16_to_f32(rad_ggml_ld_u16(b1));
+        w1 = q8_ld_u32x4(b1 + 2u + (half << 4u));
+    }
+    si_pdl_wait();
 
     float acc = 0.0f;
-    for (uint32_t u = (warp << 4u) + sub; u < n_u; u += 128u) {
+    if (u0 < n_u) {
+        const RadGgmlQ8_1& x = N_q8[u0];
+        acc = q8_0_sdot4_half(d0, w0, x.q[g0 + 0u], x.q[g0 + 1u], x.q[g0 + 2u], x.q[g0 + 3u], x.d, acc);
+    }
+    if (u1 < n_u) {
+        const RadGgmlQ8_1& x = N_q8[u1];
+        acc = q8_0_sdot4_half(d1, w1, x.q[g0 + 0u], x.q[g0 + 1u], x.q[g0 + 2u], x.q[g0 + 3u], x.d, acc);
+    }
+    for (uint32_t u = u0 + 256u; u < n_u; u += 128u) {
         const uint8_t* b = w_row + static_cast<std::size_t>(u) * 34u;
         const RadGgmlQ8_1& x = N_q8[u];
         acc = q8_0_sdot4_half(rad_ggml_f16_to_f32(rad_ggml_ld_u16(b)), q8_ld_u32x4(b + 2u + (half << 4u)),
@@ -1509,10 +1537,29 @@ k_hc_up_mix_q8_0_m1_hc4_lr256_q8out(const float* __restrict__ Lo,
                                     float* __restrict__ X_out,
                                     RadGgmlQ8_1* __restrict__ X_q8_out,
                                     uint32_t hidden_dim) {
+    si_pdl_launch_dependents();
     const uint32_t tid  = threadIdx.x;
     const uint32_t warp = tid >> 5u;  // 0..31 (1 col/warp = 32 cols/CTA)
     const uint32_t lane = tid & 31u;
 
+    const uint32_t c_sub = lane >> 4u;
+    const uint32_t sub   = (((lane & 7u) >> 1u) << 1u) | ((lane & 15u) >> 3u);
+    const uint32_t half  = lane & 1u;
+    const uint32_t g0    = half << 2u;
+    const uint32_t col   = blockIdx.x * 32u + warp;
+
+    // Prefetch BOTH immutable W_up streams before waiting on down_inj's Lo (PDL overlap!).
+    const uint32_t row0 = (0u + c_sub) * hidden_dim + col;
+    const uint8_t* b0   = W_up + static_cast<std::size_t>(row0) * 272u + static_cast<std::size_t>(sub) * 34u;
+    const float d0      = rad_ggml_f16_to_f32(rad_ggml_ld_u16(b0));
+    const uint4 w0      = q8_ld_u32x4(b0 + 2u + (half << 4u));
+
+    const uint32_t row2 = (2u + c_sub) * hidden_dim + col;
+    const uint8_t* b2   = W_up + static_cast<std::size_t>(row2) * 272u + static_cast<std::size_t>(sub) * 34u;
+    const float d2      = rad_ggml_f16_to_f32(rad_ggml_ld_u16(b2));
+    const uint4 w2      = q8_ld_u32x4(b2 + 2u + (half << 4u));
+
+    si_pdl_wait();
     __shared__ RadGgmlQ8_1 s_lo[8];
     __shared__ float s_x[32];
     if (warp < 8u) {
@@ -1520,29 +1567,22 @@ k_hc_up_mix_q8_0_m1_hc4_lr256_q8out(const float* __restrict__ Lo,
     }
     __syncthreads();
 
-    const uint32_t c_sub = lane >> 4u;
-    const uint32_t sub   = (((lane & 7u) >> 1u) << 1u) | ((lane & 15u) >> 3u);
-    const uint32_t half  = lane & 1u;
-    const uint32_t g0    = half << 2u;
     const RadGgmlQ8_1& x = s_lo[sub];
     const int32_t x0 = x.q[g0 + 0u], x1 = x.q[g0 + 1u], x2 = x.q[g0 + 2u], x3 = x.q[g0 + 3u];
     const float xd = x.d;
 
-    const uint32_t col = blockIdx.x * 32u + warp;
     float mix = 0.0f;
-    #pragma unroll
-    for (uint32_t cp = 0u; cp < 4u; cp += 2u) {
-        const uint32_t row = (cp + c_sub) * hidden_dim + col;
-        const uint8_t* b = W_up + static_cast<std::size_t>(row) * 272u + static_cast<std::size_t>(sub) * 34u;
-        float gv = q8_0_sdot4_half(rad_ggml_f16_to_f32(rad_ggml_ld_u16(b)), q8_ld_u32x4(b + 2u + (half << 4u)),
-                                   x0, x1, x2, x3, xd, 0.0f);
-        gv += subwarp32_xor(gv, 8);
-        gv += subwarp32_xor(gv, 4);
-        gv += subwarp32_xor(gv, 2);
-        gv += subwarp32_xor(gv, 1);
-        if ((lane & 15u) == 0u) {
-            mix = fmaf(1.0f / (1.0f + __expf(-gv)), N_in[row], mix);
-        }
+    {
+        float gv = q8_0_sdot4_half(d0, w0, x0, x1, x2, x3, xd, 0.0f);
+        gv += subwarp32_xor(gv, 8); gv += subwarp32_xor(gv, 4);
+        gv += subwarp32_xor(gv, 2); gv += subwarp32_xor(gv, 1);
+        if ((lane & 15u) == 0u) mix = fmaf(1.0f / (1.0f + __expf(-gv)), N_in[row0], mix);
+    }
+    {
+        float gv = q8_0_sdot4_half(d2, w2, x0, x1, x2, x3, xd, 0.0f);
+        gv += subwarp32_xor(gv, 8); gv += subwarp32_xor(gv, 4);
+        gv += subwarp32_xor(gv, 2); gv += subwarp32_xor(gv, 1);
+        if ((lane & 15u) == 0u) mix = fmaf(1.0f / (1.0f + __expf(-gv)), N_in[row2], mix);
     }
     const float other = subwarp32_xor(mix, 16);
     if (lane == 0u) {
@@ -2510,6 +2550,8 @@ k_sigmoid_mul_q8out(const float* __restrict__ Gate, float* __restrict__ Y,
     const uint32_t slab = blockIdx.x * 4u + (threadIdx.x >> 5u);
     const uint32_t lane = threadIdx.x & 31u;
     if (slab >= n_slabs) return;
+    si_pdl_launch_dependents();
+    si_pdl_wait();
     const uint32_t idx = (slab << 5u) + lane;
     const float gv = scalar_gate ? Gate[0] : Gate[idx];
     const float val = Y[idx] * (1.0f / (1.0f + expf(-gv)));
@@ -5025,6 +5067,8 @@ k_moe_router_topk_softmax(const float* __restrict__ X_f32,
     const uint32_t e    = (BLOCK_EXPS == 1u) ? blockIdx.x : (blockIdx.x * 2u + warp);
     const uint32_t m    = blockIdx.y;
     if (m >= M) return;
+    si_pdl_wait();
+    si_pdl_launch_dependents();
 
     auto store_logit = [&](uint32_t ei, float val) {
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN__)
@@ -5289,6 +5333,8 @@ k_moe_topk_softmax_m1_warp(const float* __restrict__ Logits,
                            uint32_t E, uint32_t top_k, uint32_t norm_topk,
                            const float* __restrict__ PostScale = nullptr,
                            uint32_t ep_start = 0u, uint32_t ep_count = 0u) {
+    si_pdl_launch_dependents();
+    si_pdl_wait();
     const uint32_t lane = threadIdx.x;
     float v[8];
     float lmax = -3.402823466e+38f;
@@ -6361,8 +6407,10 @@ k_moe_gate_up_f32_shexp_m1(const float* __restrict__ X_f32,
     const bool is_sh    = (ShGate != nullptr) && (blockIdx.y == 0u);
     const uint32_t k    = (ShGate != nullptr) ? (blockIdx.y - 1u) : blockIdx.y;
     const uint32_t n_u  = H >> 5u;
+    si_pdl_launch_dependents();
 
     if (is_sh) {
+        si_pdl_wait();
         if (col < FF) {
             const uint32_t half_w = lane >> 4u;
             const uint32_t sub    = (((lane & 15u) >> 1u) << 1u) | half_w;
@@ -6412,6 +6460,7 @@ k_moe_gate_up_f32_shexp_m1(const float* __restrict__ X_f32,
         __syncthreads();
     }
     if (col >= FF) return;
+    si_pdl_wait();
 
     const int32_t eid = TopIds[k];
     if (eid < 0) {
@@ -6447,6 +6496,7 @@ k_moe_down_reduce_shexp_m1(const RadGgmlQ8_1* __restrict__ ActQ8,
                            uint32_t H, uint32_t FF, uint32_t top_k,
                            std::size_t d_rb, std::size_t d_eb,
                            std::size_t sh_rb, uint32_t accum_out) {
+    si_pdl_launch_dependents();
     __shared__ uint32_t s_iq3_grid[(TD == RAD_GG_IQ3_XXS) ? 256u : 1u];
     if constexpr (TD == RAD_GG_IQ3_XXS) {
         s_iq3_grid[threadIdx.x]        = rad_ggml_tbl::rad_ggml_iq3xxs_grid[threadIdx.x];
@@ -6458,6 +6508,7 @@ k_moe_down_reduce_shexp_m1(const RadGgmlQ8_1* __restrict__ ActQ8,
     const uint32_t n0   = blockIdx.x * 4u + warp;
     if (n0 >= H) return;
     const uint32_t n_units = FF >> 5u;
+    si_pdl_wait();
 
     float lw = 0.0f;
     if (n_units <= 8u) {
@@ -6533,7 +6584,8 @@ inline bool launch_moe_gate_up_f32_shexp_m1(DType g_dt, DType u_dt, StreamT stre
                                             const uint8_t* ShGate, const uint8_t* ShUp,
                                             const float* ShGateInp,
                                             float* ActF32, float* ShScale,
-                                            uint32_t H, uint32_t FF, uint32_t top_k, bool gelu) {
+                                            uint32_t H, uint32_t FF, uint32_t top_k, bool gelu,
+                                            bool use_pdl = false) {
     if ((FF & 31u) != 0u || (H & 31u) != 0u || !XQ8 || !ActF32) return false;
     const int g_rad = dtype_to_rad_ggml(g_dt);
     const int u_rad = dtype_to_rad_ggml(u_dt);
@@ -6542,7 +6594,7 @@ inline bool launch_moe_gate_up_f32_shexp_m1(DType g_dt, DType u_dt, StreamT stre
     const std::size_t sh_rb = dtype_nbytes(DType::Q8_0, H);
     const dim3 grd((FF + 7u) >> 3u, top_k + (ShGate ? 1u : 0u), 1u);
     const uint32_t gf = gelu ? 1u : 0u;
-#define SI_MOE_F32M1(EG, EU) if (g_rad == (EG) && u_rad == (EU)) { k_moe_gate_up_f32_shexp_m1<EG, EU><<<grd, 256u, 0, stream>>>(X_f32, XQ8, TopIds, GateExps, UpExps, ShGate, ShUp, ShGateInp, ActF32, ShScale, H, FF, top_k, g_rb, g_eb, u_rb, u_eb, sh_rb, gf); return true; }
+#define SI_MOE_F32M1(EG, EU) if (g_rad == (EG) && u_rad == (EU)) { si_launch_pdl(use_pdl, grd, dim3(256u), stream, k_moe_gate_up_f32_shexp_m1<EG, EU>, X_f32, XQ8, TopIds, GateExps, UpExps, ShGate, ShUp, ShGateInp, ActF32, ShScale, H, FF, top_k, g_rb, g_eb, u_rb, u_eb, sh_rb, gf); return true; }
     SI_MOE_F32M1(RAD_GG_IQ3_XXS, RAD_GG_IQ4_XS)
     SI_MOE_F32M1(RAD_GG_IQ4_XS,  RAD_GG_IQ3_XXS)
     SI_MOE_F32M1(RAD_GG_IQ3_XXS, RAD_GG_IQ3_XXS)
@@ -6573,14 +6625,14 @@ inline bool launch_moe_down_reduce_shexp_m1(DType d_dt, StreamT stream,
                                             const uint8_t* DownExps,
                                             const uint8_t* ShDown, const float* ShScale,
                                             float* Out, uint32_t H, uint32_t FF, uint32_t top_k,
-                                            bool accum_out) {
+                                            bool accum_out, bool use_pdl = false) {
     if ((FF & 31u) != 0u || !ActQ8) return false;
     const int d_rad = dtype_to_rad_ggml(d_dt);
     const std::size_t d_rb = dtype_nbytes(d_dt, FF), d_eb = static_cast<std::size_t>(H) * d_rb;
     const std::size_t sh_rb = dtype_nbytes(DType::Q8_0, FF);
     const uint32_t grd = (H + 3u) >> 2u;
     const uint32_t af = accum_out ? 1u : 0u;
-#define SI_MOE_DNM1(ED) if (d_rad == (ED)) { k_moe_down_reduce_shexp_m1<ED><<<grd, 128u, 0, stream>>>(ActQ8, TopIds, TopWeights, DownExps, ShDown, ShScale, Out, H, FF, top_k, d_rb, d_eb, sh_rb, af); return true; }
+#define SI_MOE_DNM1(ED) if (d_rad == (ED)) { si_launch_pdl(use_pdl, dim3(grd), dim3(128u), stream, k_moe_down_reduce_shexp_m1<ED>, ActQ8, TopIds, TopWeights, DownExps, ShDown, ShScale, Out, H, FF, top_k, d_rb, d_eb, sh_rb, af); return true; }
     SI_MOE_DNM1(RAD_GG_IQ4_XS)
     SI_MOE_DNM1(RAD_GG_IQ3_XXS)
     SI_MOE_DNM1(RAD_GG_Q4_K)

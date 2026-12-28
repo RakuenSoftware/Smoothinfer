@@ -3729,35 +3729,158 @@ int main() {
                     check(cpu->copy_to_device(*bu, 0, wu.data(), wu.size()).is_ok(), "csr moe u");
                     check(cpu->copy_to_device(*bd, 0, wd.data(), wd.size()).is_ok(), "csr moe d");
                     check(cpu->copy_to_device(*bo, 0, ho0.data(), ho0.size() * 4).is_ok(), "csr moe o0");
-                    si::MoeFusedParams mp{.M = Mm, .H = Hm, .FF = FFm, .num_experts = Em, .top_k = Kt,
-                                          .norm_topk_prob = true, .gelu = false,
-                                          .gate_dtype = si::DType::IQ3_XXS, .up_dtype = si::DType::IQ4_XS,
-                                          .down_dtype = si::DType::IQ4_XS, .accumulate_out = true};
-                    check(cpu->op_moe_fused_ffn(cs, *bx, *brl, *bg, *bu, *bd, *bo, mp).is_ok(), "csr moe run");
-                    std::vector<float> got(Mm * Hm);
-                    check(cpu->copy_from_device(got.data(), *bo, 0, got.size() * 4).is_ok(), "csr moe read");
-
                     auto bx1 = *cpu->allocate(Hm * 4);
                     auto brl1 = *cpu->allocate(Em * 4);
                     auto bo1 = *cpu->allocate(Hm * 4);
-                    si::MoeFusedParams mp1 = mp;
-                    mp1.M = 1u;
-                    double d2 = 0.0, r2 = 0.0;
-                    std::vector<float> ref1(Hm);
-                    for (uint32_t m = 0u; m < Mm; ++m) {
-                        check(cpu->copy_to_device(*bx1, 0, hx.data() + m * Hm, Hm * 4).is_ok(), "csr ref x");
-                        check(cpu->copy_to_device(*brl1, 0, hrl.data() + m * Em, Em * 4).is_ok(), "csr ref rl");
-                        check(cpu->copy_to_device(*bo1, 0, ho0.data() + m * Hm, Hm * 4).is_ok(), "csr ref o0");
-                        check(cpu->op_moe_fused_ffn(cs, *bx1, *brl1, *bg, *bu, *bd, *bo1, mp1).is_ok(), "csr ref run");
-                        check(cpu->copy_from_device(ref1.data(), *bo1, 0, Hm * 4).is_ok(), "csr ref read");
-                        for (uint32_t d = 0u; d < Hm; ++d) {
-                            const double df = static_cast<double>(got[m * Hm + d]) - static_cast<double>(ref1[d]);
-                            d2 += df * df; r2 += static_cast<double>(ref1[d]) * static_cast<double>(ref1[d]);
+                    for (bool acc : {false, true}) {
+                        check(cpu->copy_to_device(*bo, 0, ho0.data(), ho0.size() * 4).is_ok(), "csr moe o0");
+                        si::MoeFusedParams mp{.M = Mm, .H = Hm, .FF = FFm, .num_experts = Em, .top_k = Kt,
+                                              .norm_topk_prob = true, .gelu = false,
+                                              .gate_dtype = si::DType::IQ3_XXS, .up_dtype = si::DType::IQ4_XS,
+                                              .down_dtype = si::DType::IQ4_XS, .accumulate_out = acc};
+                        check(cpu->op_moe_fused_ffn(cs, *bx, *brl, *bg, *bu, *bd, *bo, mp).is_ok(), "csr moe run");
+                        std::vector<float> got(Mm * Hm);
+                        check(cpu->copy_from_device(got.data(), *bo, 0, got.size() * 4).is_ok(), "csr moe read");
+
+                        si::MoeFusedParams mp1 = mp;
+                        mp1.M = 1u;
+                        double d2 = 0.0, r2 = 0.0;
+                        std::vector<float> ref1(Hm);
+                        for (uint32_t m = 0u; m < Mm; ++m) {
+                            check(cpu->copy_to_device(*bx1, 0, hx.data() + m * Hm, Hm * 4).is_ok(), "csr ref x");
+                            check(cpu->copy_to_device(*brl1, 0, hrl.data() + m * Em, Em * 4).is_ok(), "csr ref rl");
+                            check(cpu->copy_to_device(*bo1, 0, ho0.data() + m * Hm, Hm * 4).is_ok(), "csr ref o0");
+                            check(cpu->op_moe_fused_ffn(cs, *bx1, *brl1, *bg, *bu, *bd, *bo1, mp1).is_ok(), "csr ref run");
+                            check(cpu->copy_from_device(ref1.data(), *bo1, 0, Hm * 4).is_ok(), "csr ref read");
+                            for (uint32_t d = 0u; d < Hm; ++d) {
+                                const double df = static_cast<double>(got[m * Hm + d]) - static_cast<double>(ref1[d]);
+                                d2 += df * df; r2 += static_cast<double>(ref1[d]) * static_cast<double>(ref1[d]);
+                            }
                         }
+                        const double rel = std::sqrt(d2) / std::max(1e-6, std::sqrt(r2));
+                        std::printf("  [cpu op_moe_fused_ffn CSR+LPT+LockFree M=17 E=16 K=4 acc=%d] rel_l2=%.2e\n", acc ? 1 : 0, rel);
+                        check(rel < 1e-5, "cpu op_moe_fused_ffn CSR+LPT+LockFree parity");
                     }
-                    const double rel = std::sqrt(d2) / std::max(1e-6, std::sqrt(r2));
-                    std::printf("  [cpu op_moe_fused_ffn CSR+LPT M=17 E=16 K=4 acc=1] rel_l2=%.2e\n", rel);
-                    check(rel < 1e-5, "cpu op_moe_fused_ffn CSR+LPT parity");
+                }
+                // Persistent CUDA Hopper/Blackwell PDL dependent M=1 decode chain parity test:
+                // Chains op_hc_read_fused -> op_gemm(Q8_0,F32) -> op_moe_fused_ffn(IQ3_XXS/IQ4_XS+ShExp) ->
+                // op_hc_read_fused(prev) -> op_gemm(Q5_K) -> op_sigmoid_mul -> op_gemm(Q6_K) back-to-back!
+                if (cuda) {
+                    auto& ds = cuda->default_stream();
+                    const uint32_t Hp = 256u, HCp = 4u, LRp = 256u, HNp = Hp * HCp;
+                    const uint32_t FFp = 256u, Ep = 8u, Ktp = 2u;
+                    std::mt19937 rngp(2026097u);
+                    std::uniform_real_distribution<float> dp(-0.4f, 0.4f);
+                    std::vector<float> h_init(HNp), w_norm(HNp), w_rtr(Ep * Hp), gate_v(Hp);
+                    for (auto& v : h_init) v = dp(rngp);
+                    for (auto& v : w_norm) v = 0.8f + dp(rngp) * 0.2f;
+                    for (auto& v : w_rtr) v = dp(rngp);
+                    for (auto& v : gate_v) v = dp(rngp);
+                    auto w_dn = make_valid_ggml_matrix(si::DType::Q8_0, LRp + HCp, HNp);
+                    auto w_up = make_valid_ggml_matrix(si::DType::Q8_0, HNp, LRp);
+                    auto w_q8 = make_valid_ggml_matrix(si::DType::Q8_0, Hp, Hp);
+                    auto w_q5 = make_valid_ggml_matrix(si::DType::Q5_K, Hp, Hp);
+                    auto w_q6 = make_valid_ggml_matrix(si::DType::Q6_K, Hp, Hp);
+                    auto eg   = make_valid_ggml_matrix(si::DType::IQ3_XXS, Ep * FFp, Hp);
+                    auto eu   = make_valid_ggml_matrix(si::DType::IQ4_XS,  Ep * FFp, Hp);
+                    auto ed   = make_valid_ggml_matrix(si::DType::IQ4_XS,  Ep * Hp, FFp);
+                    auto shg  = make_valid_ggml_matrix(si::DType::Q8_0, FFp, Hp);
+                    auto shu  = make_valid_ggml_matrix(si::DType::Q8_0, FFp, Hp);
+                    auto shd  = make_valid_ggml_matrix(si::DType::Q8_0, Hp, FFp);
+
+                    auto run_pdl_chain = [&](si::Device& dev, std::vector<float>& out_final, std::vector<float>& out_h) {
+                        auto& st = dev.default_stream();
+                        auto bh = *dev.allocate(HNp * 4), bwn = *dev.allocate(HNp * 4);
+                        auto bwdn = *dev.allocate(w_dn.size()), bwup = *dev.allocate(w_up.size());
+                        auto bwq8 = *dev.allocate(w_q8.size()), bwq5 = *dev.allocate(w_q5.size()), bwq6 = *dev.allocate(w_q6.size());
+                        auto bwr = *dev.allocate(w_rtr.size() * 4), bgv = *dev.allocate(Hp * 4);
+                        auto beg = *dev.allocate(eg.size()), beu = *dev.allocate(eu.size()), bed = *dev.allocate(ed.size());
+                        auto bshg = *dev.allocate(shg.size()), bshu = *dev.allocate(shu.size()), bshd = *dev.allocate(shd.size());
+                        auto bx = *dev.allocate(Hp * 4), binj = *dev.allocate(HCp * 4);
+                        auto by1 = *dev.allocate(Hp * 4), brl = *dev.allocate(Ep * 4), bmoe = *dev.allocate(Hp * 4);
+                        auto by5 = *dev.allocate(Hp * 4), by6 = *dev.allocate(Hp * 4);
+                        check(dev.copy_to_device(*bh, 0, h_init.data(), HNp * 4).is_ok(), "pdl h");
+                        check(dev.copy_to_device(*bwn, 0, w_norm.data(), HNp * 4).is_ok(), "pdl wn");
+                        check(dev.copy_to_device(*bwdn, 0, w_dn.data(), w_dn.size()).is_ok(), "pdl wdn");
+                        check(dev.copy_to_device(*bwup, 0, w_up.data(), w_up.size()).is_ok(), "pdl wup");
+                        check(dev.copy_to_device(*bwq8, 0, w_q8.data(), w_q8.size()).is_ok(), "pdl wq8");
+                        check(dev.copy_to_device(*bwq5, 0, w_q5.data(), w_q5.size()).is_ok(), "pdl wq5");
+                        check(dev.copy_to_device(*bwq6, 0, w_q6.data(), w_q6.size()).is_ok(), "pdl wq6");
+                        check(dev.copy_to_device(*bwr, 0, w_rtr.data(), w_rtr.size() * 4).is_ok(), "pdl wr");
+                        check(dev.copy_to_device(*bgv, 0, gate_v.data(), Hp * 4).is_ok(), "pdl gv");
+                        check(dev.copy_to_device(*beg, 0, eg.data(), eg.size()).is_ok(), "pdl eg");
+                        check(dev.copy_to_device(*beu, 0, eu.data(), eu.size()).is_ok(), "pdl eu");
+                        check(dev.copy_to_device(*bed, 0, ed.data(), ed.size()).is_ok(), "pdl ed");
+                        check(dev.copy_to_device(*bshg, 0, shg.data(), shg.size()).is_ok(), "pdl shg");
+                        check(dev.copy_to_device(*bshu, 0, shu.data(), shu.size()).is_ok(), "pdl shu");
+                        check(dev.copy_to_device(*bshd, 0, shd.data(), shd.size()).is_ok(), "pdl shd");
+
+                        si::HcParams hp{.tokens = 1u, .hidden_dim = Hp, .hc_count = HCp, .low_rank = LRp,
+                                        .eps = 1e-6f, .add_one = false,
+                                        .down_inj_dtype = si::DType::Q8_0, .up_dtype = si::DType::Q8_0};
+                        si::MoeFusedParams mp{.M = 1u, .H = Hp, .FF = FFp, .num_experts = Ep, .top_k = Ktp,
+                                              .norm_topk_prob = true, .gelu = false,
+                                              .gate_dtype = si::DType::IQ3_XXS, .up_dtype = si::DType::IQ4_XS,
+                                              .down_dtype = si::DType::IQ4_XS,
+                                              .shexp_ff = FFp, .shexp_dtype = si::DType::Q8_0,
+                                              .accumulate_out = false};
+                        auto bsh_g = *dev.allocate(FFp * 4), bsh_u = *dev.allocate(FFp * 4);
+                        auto bn_tmp = *dev.allocate(HNp * 4), bli_tmp = *dev.allocate((LRp + HCp) * 4);
+                        auto blo_tmp = *dev.allocate(LRp * 4), bgate_tmp = *dev.allocate(HNp * 4);
+                        auto run_hc = [&](const si::Buffer* py, const si::Buffer* pi, const char* tag) {
+                            if (dev.info().kind == si::DeviceKind::Cpu) {
+                                if (py && pi) check(dev.op_hc_write(st, *py, *pi, *bh, hp).is_ok(), tag);
+                                check(dev.op_hc_norm(st, *bh, *bwn, *bn_tmp, hp).is_ok(), tag);
+                                check(dev.op_gemm(st, *bn_tmp, *bwdn, *bli_tmp, {.M = 1u, .N = LRp + HCp, .K = HNp, .trans_b = true, .b_dtype = si::DType::Q8_0}).is_ok(), tag);
+                                check(dev.op_hc_split_gate(st, *bli_tmp, *blo_tmp, binj.get(), hp).is_ok(), tag);
+                                check(dev.op_gemm(st, *blo_tmp, *bwup, *bgate_tmp, {.M = 1u, .N = HNp, .K = LRp, .trans_b = true, .b_dtype = si::DType::Q8_0}).is_ok(), tag);
+                                check(dev.op_hc_mix(st, *bn_tmp, *bgate_tmp, *bx, hp).is_ok(), tag);
+                            } else {
+                                check(dev.op_hc_read_fused(st, *bh, py, pi, *bwn, *bwdn, *bwup, *bx, *binj, hp).is_ok(), tag);
+                            }
+                        };
+                        for (int rep = 0; rep < 3; ++rep) {
+                            const si::Buffer* py = (rep == 0) ? nullptr : by6.get();
+                            const si::Buffer* pi = (rep == 0) ? nullptr : binj.get();
+                            run_hc(py, pi, "pdl hc1");
+                            check(dev.op_gemm(st, *bx, *bwq8, *by1, {.M = 1u, .N = Hp, .K = Hp, .trans_b = true, .b_dtype = si::DType::Q8_0}).is_ok(), "pdl q8");
+                            check(dev.op_gemm(st, *by1, *bwr, *brl, {.M = 1u, .N = Ep, .K = Hp, .trans_b = true, .b_dtype = si::DType::F32}).is_ok(), "pdl f32");
+                            if (dev.info().kind == si::DeviceKind::Cpu) {
+                                si::MoeFusedParams mp_cpu = mp;
+                                mp_cpu.shexp_ff = 0u;
+                                check(dev.op_moe_fused_ffn(st, *by1, *brl, *beg, *beu, *bed, *bmoe, mp_cpu).is_ok(), "pdl moe cpu");
+                                check(dev.op_gemm(st, *by1, *bshg, *bsh_g, {.M = 1u, .N = FFp, .K = Hp, .trans_b = true, .b_dtype = si::DType::Q8_0}).is_ok(), "pdl shg");
+                                check(dev.op_gemm(st, *by1, *bshu, *bsh_u, {.M = 1u, .N = FFp, .K = Hp, .trans_b = true, .b_dtype = si::DType::Q8_0}).is_ok(), "pdl shu");
+                                check(dev.op_silu_mul(st, *bsh_g, *bsh_u, *bsh_g, {.count = FFp, .gelu = false}).is_ok(), "pdl sha");
+                                check(dev.op_gemm(st, *bsh_g, *bshd, *bmoe, {.M = 1u, .N = Hp, .K = FFp, .trans_b = true, .alpha = 1.0f, .beta = 1.0f, .b_dtype = si::DType::Q8_0}).is_ok(), "pdl shd");
+                            } else {
+                                check(dev.op_moe_fused_ffn(st, *by1, *brl, *beg, *beu, *bed, *bmoe, mp, bshg.get(), bshu.get(), bshd.get()).is_ok(), "pdl moe gpu");
+                            }
+                            run_hc(bmoe.get(), binj.get(), "pdl hc2");
+                            check(dev.op_gemm(st, *bx, *bwq5, *by5, {.M = 1u, .N = Hp, .K = Hp, .trans_b = true, .b_dtype = si::DType::Q5_K}).is_ok(), "pdl q5");
+                            check(dev.op_sigmoid_mul(st, *bgv, *by5, {.rows = 1u, .cols = Hp, .scalar_gate = false}).is_ok(), "pdl sig");
+                            check(dev.op_gemm(st, *by5, *bwq6, *by6, {.M = 1u, .N = Hp, .K = Hp, .trans_b = true, .b_dtype = si::DType::Q6_K}).is_ok(), "pdl q6");
+                        }
+                        out_final.resize(Hp);
+                        out_h.resize(HNp);
+                        check(dev.copy_from_device(out_final.data(), *by6, 0, Hp * 4).is_ok(), "pdl read y6");
+                        check(dev.copy_from_device(out_h.data(), *bh, 0, HNp * 4).is_ok(), "pdl read h");
+                    };
+                    (void)ds;
+                    std::vector<float> cy6, ch, gy6, gh;
+                    run_pdl_chain(*cpu, cy6, ch);
+                    run_pdl_chain(*cuda, gy6, gh);
+                    auto rel_err = [](const std::vector<float>& a, const std::vector<float>& b) {
+                        double d2 = 0.0, r2 = 0.0;
+                        for (std::size_t i = 0u; i < a.size(); ++i) {
+                            const double df = static_cast<double>(b[i]) - static_cast<double>(a[i]);
+                            d2 += df * df; r2 += static_cast<double>(a[i]) * static_cast<double>(a[i]);
+                        }
+                        return std::sqrt(d2) / std::max(1e-6, std::sqrt(r2));
+                    };
+                    const double ry = rel_err(cy6, gy6), rh = rel_err(ch, gh);
+                    std::printf("  [cuda PDL M=1 dependent chain (3x HC+Q8+F32+MoE+Q5+Sig+Q6)] y_rel=%.2e h_rel=%.2e\n", ry, rh);
+                    check(ry < 3e-2 && rh < 3e-2, "cuda PDL dependent chain parity");
                 }
             }
         }

@@ -38,6 +38,43 @@ __device__ __forceinline__ float bf16_bits_to_f32(uint16_t b) {
     return f;
 }
 
+// Hopper/Blackwell (sm_90+) Hardware Programmatic Dependent Launch (PDL) helpers:
+// Compiles to a zero-overhead no-op on NVIDIA < sm_90 and AMD HIP.
+__device__ __forceinline__ void si_pdl_launch_dependents() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+#endif
+}
+
+__device__ __forceinline__ void si_pdl_wait() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.wait;" ::: "memory");
+#endif
+}
+
+template <typename StreamT, typename KernelFn, typename... Args>
+inline void si_launch_pdl(bool use_pdl, dim3 grid, dim3 block, StreamT stream,
+                          KernelFn kernel, Args... args) {
+#if !defined(__HIPCC__) && defined(CUDART_VERSION) && CUDART_VERSION >= 12000
+    if (use_pdl) {
+        cudaLaunchAttribute attr[1];
+        attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+        attr[0].val.programmaticStreamSerializationAllowed = 1;
+        cudaLaunchConfig_t cfg{};
+        cfg.gridDim  = grid;
+        cfg.blockDim = block;
+        cfg.stream   = stream;
+        cfg.attrs    = attr;
+        cfg.numAttrs = 1;
+        (void)cudaLaunchKernelEx(&cfg, kernel, args...);
+        return;
+    }
+#else
+    (void)use_pdl;
+#endif
+    kernel<<<grid, block, 0, stream>>>(args...);
+}
+
 // Bit-exact branchless FP8 E4M3 -> FP32 across all 256 byte values (0, subnormals, normals):
 // Placing (u + (u & 0x80)) << 7 into FP16 yields exact value * 2^(-8) (bias 15 vs 7, mantissa 10 vs 3).
 __device__ __forceinline__ float fp8_e4m3_to_f32(uint8_t v) {
@@ -455,6 +492,8 @@ k_quantize_q8_1(const float* __restrict__ A, RadGgmlQ8_1* __restrict__ q8_out, u
     const uint32_t lane = tid & 31u;
     const uint32_t slab = blockIdx.x * 4u + warp;
     if (slab >= total_slabs) return;
+    si_pdl_wait();
+    si_pdl_launch_dependents();
 
     const float v = A[static_cast<std::size_t>(slab) * 32u + lane];
     float am = fabsf(v);
@@ -2466,6 +2505,8 @@ k_gemv_q6_k_m1(const RadGgmlQ8_1* __restrict__ q8_a, const uint8_t* __restrict__
     const uint32_t n_blks = K >> 8u;
     const uint8_t* w_row  = B + static_cast<std::size_t>(n_col) * row_bytes;
 
+    si_pdl_launch_dependents();
+    si_pdl_wait();
     float acc = 0.0f;
     for (uint32_t blk = blk_id; blk < n_blks; blk += 4u) {
         const RadGgmlQ8_1& x0 = q8_a[blk * 8u + 4u * n + t0];
@@ -2822,16 +2863,25 @@ k_gemv_q8_0_m1(const RadGgmlQ8_1* __restrict__ q8_a, const uint8_t* __restrict__
     const uint32_t sub    = (((lane & 15u) >> 1u) << 1u) | half_w;  // 0..15
     const uint32_t half   = lane & 1u;
     const uint32_t g0     = half << 2u;
-    for (uint32_t u = sub; u < n_u; u += 16u) {
+    si_pdl_launch_dependents();
+    // Prefetch first immutable Q8_0 weight block before waiting on upstream q8_a producer (PDL overlap!).
+    float d_first = 0.0f;
+    uint4 w_first{};
+    if (sub < n_u) {
+        const uint8_t* b = w_row + static_cast<std::size_t>(sub) * 34u;
+        d_first = rad_ggml_f16_to_f32(rad_ggml_ld_u16(b));
+        w_first = q8_ld_u32x4(b + 2u + (half << 4u));
+    }
+    si_pdl_wait();
+    if (sub < n_u) {
+        const RadGgmlQ8_1& x = q8_a[sub];
+        acc = q8_0_sdot4_half(d_first, w_first, x.q[g0 + 0u], x.q[g0 + 1u], x.q[g0 + 2u], x.q[g0 + 3u], x.d, acc);
+    }
+    for (uint32_t u = sub + 16u; u < n_u; u += 16u) {
         const uint8_t* b = w_row + static_cast<std::size_t>(u) * 34u;
-        const float d = rad_ggml_f16_to_f32(rad_ggml_ld_u16(b));
-        const uint4 w4 = q8_ld_u32x4(b + 2u + (half << 4u));
         const RadGgmlQ8_1& x = q8_a[u];
-        int32_t dp = rad_ggml_sdot4(static_cast<int32_t>(w4.x), x.q[g0 + 0u], 0);
-        dp = rad_ggml_sdot4(static_cast<int32_t>(w4.y), x.q[g0 + 1u], dp);
-        dp = rad_ggml_sdot4(static_cast<int32_t>(w4.z), x.q[g0 + 2u], dp);
-        dp = rad_ggml_sdot4(static_cast<int32_t>(w4.w), x.q[g0 + 3u], dp);
-        acc = fmaf(d * x.d, static_cast<float>(dp), acc);
+        acc = q8_0_sdot4_half(rad_ggml_f16_to_f32(rad_ggml_ld_u16(b)), q8_ld_u32x4(b + 2u + (half << 4u)),
+                              x.q[g0 + 0u], x.q[g0 + 1u], x.q[g0 + 2u], x.q[g0 + 3u], x.d, acc);
     }
 #endif
 
@@ -3388,6 +3438,8 @@ k_gemv_q5_k_m1(const RadGgmlQ8_1* __restrict__ q8_a, const uint8_t* __restrict__
     const uint32_t n_blks = K >> 8u;
     const uint8_t* w_row  = B + static_cast<std::size_t>(n_col) * row_bytes;
 
+    si_pdl_launch_dependents();
+    si_pdl_wait();
     float acc = 0.0f;
     for (uint32_t blk = blk_id; blk < n_blks; blk += 4u) {
         const RadGgmlQ8_1& x0 = q8_a[blk * 8u + u0];
@@ -10429,7 +10481,8 @@ inline bool launch_ggml_gemm(DType dt, StreamT stream, GpuMmaKind mma_kind,
                              bool use_int8_mma = false,
                              bool skip_a_preq = false,
                              uint32_t ldc = 0u,
-                             uint32_t num_sms = 84u) {
+                             uint32_t num_sms = 84u,
+                             bool use_pdl = false) {
     const uint32_t sms = std::max<uint32_t>(16u, num_sms);
     const int rad_ty = dtype_to_rad_ggml(dt);
     const dim3 dense_wmma_grd((N + 31u) / 32u, (M + 31u) / 32u, 1u);
@@ -10860,7 +10913,8 @@ inline bool launch_ggml_gemm(DType dt, StreamT stream, GpuMmaKind mma_kind,
     const bool use_preq = (q8_scratch != nullptr && !allow_mma && !allow_tiled_fb && (K & 31u) == 0u && is_q8_fmt);
     if (use_preq && !skip_a_preq) {
         const uint32_t total_slabs = M * (K >> 5);
-        k_quantize_q8_1<<<(total_slabs + 3u) / 4u, 128u, 0, stream>>>(A, q8_scratch, total_slabs);
+        si_launch_pdl(use_pdl && M == 1u, dim3((total_slabs + 3u) / 4u), dim3(128u), stream,
+                      k_quantize_q8_1, A, q8_scratch, total_slabs);
     }
 
     // Fast specialized warp-coalesced & WMMA kernels for Q4_K, Q5_K, Q6_K!
@@ -10916,7 +10970,8 @@ inline bool launch_ggml_gemm(DType dt, StreamT stream, GpuMmaKind mma_kind,
             }
 #else
             // Higher-occupancy 1-row/warp (56 vs 62 regs, 2x blocks) beats 2r on NVIDIA SM architectures.
-            k_gemv_q5_k_m1<<<preq_grd, 128u, 0, stream>>>(q8_scratch, B, C, N, K, rb, alpha, beta);
+            si_launch_pdl(use_pdl, preq_grd, dim3(128u), stream,
+                          k_gemv_q5_k_m1, q8_scratch, B, C, N, K, rb, alpha, beta);
 #endif
             return true;
         }
@@ -10948,7 +11003,8 @@ inline bool launch_ggml_gemm(DType dt, StreamT stream, GpuMmaKind mma_kind,
                 k_gemv_q6_k_m1<<<preq_grd, 128u, 0, stream>>>(q8_scratch, B, C, N, K, rb, alpha, beta);
             }
 #else
-            k_gemv_q6_k_m1<<<preq_grd, 128u, 0, stream>>>(q8_scratch, B, C, N, K, rb, alpha, beta);
+            si_launch_pdl(use_pdl, preq_grd, dim3(128u), stream,
+                          k_gemv_q6_k_m1, q8_scratch, B, C, N, K, rb, alpha, beta);
 #endif
             return true;
         }
@@ -10966,7 +11022,8 @@ inline bool launch_ggml_gemm(DType dt, StreamT stream, GpuMmaKind mma_kind,
     if (rad_ty == RAD_GG_Q8_0 && (K & 31u) == 0u && use_preq) {
         if (M == 1u) {
             if (N <= 1024u) {
-                k_gemv_q8_0_m1<2u><<<(N + 1u) / 2u, 64u, 0, stream>>>(q8_scratch, B, C, N, K, rb, alpha, beta);
+                si_launch_pdl(use_pdl, dim3((N + 1u) / 2u), dim3(64u), stream,
+                              k_gemv_q8_0_m1<2u>, q8_scratch, B, C, N, K, rb, alpha, beta);
             }
 #if defined(__HIPCC__)
             else if (N >= 32768u) {
@@ -10977,7 +11034,8 @@ inline bool launch_ggml_gemm(DType dt, StreamT stream, GpuMmaKind mma_kind,
             }
 #endif
             else {
-                k_gemv_q8_0_m1<4u><<<preq_grd, 128u, 0, stream>>>(q8_scratch, B, C, N, K, rb, alpha, beta);
+                si_launch_pdl(use_pdl, preq_grd, dim3(128u), stream,
+                              k_gemv_q8_0_m1<4u>, q8_scratch, B, C, N, K, rb, alpha, beta);
             }
             return true;
         }

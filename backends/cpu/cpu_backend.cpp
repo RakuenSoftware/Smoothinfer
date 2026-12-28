@@ -1222,12 +1222,23 @@ public:
         const uint32_t* exp_cnt_p     = tl_exp_cnt.data();
         const TokW*     exp_toks_p    = tl_exp_toks.data();
         const std::size_t n_workers = std::min(n_active, pool_.num_threads());
+        const std::size_t mh_elems = static_cast<std::size_t>(M) * H;
+        // Lock-free per-worker accumulators when total footprint fits comfortably in L3 (<= 16 MiB):
+        // eliminates per-expert mutex locks and intermediate local_o copy traffic!
+        const bool use_lockfree_accum = (n_workers > 1u) && (n_workers * mh_elems * sizeof(float) <= (16u << 20u));
+        static thread_local std::vector<float> tl_worker_accum;
+        if (use_lockfree_accum) {
+            tl_worker_accum.assign(n_workers * mh_elems, 0.0f);
+        }
+        float* worker_accum_all = use_lockfree_accum ? tl_worker_accum.data() : nullptr;
+
         std::atomic<std::size_t> next_exp{0u};
         std::mutex merge_mu;
-        pool_.parallel_for_static(n_workers, [&](std::size_t, std::size_t) {
+        pool_.parallel_for_static(n_workers, [&](std::size_t wid, std::size_t) {
             static thread_local std::vector<float> act_buf;
             static thread_local std::vector<BlockQ8_1> act_q8_buf;
             static thread_local std::vector<float> local_o;
+            float* my_accum = use_lockfree_accum ? (worker_accum_all + wid * mh_elems) : nullptr;
             while (true) {
                 const std::size_t idx = next_exp.fetch_add(1u, std::memory_order_relaxed);
                 if (idx >= n_active) break;
@@ -1236,7 +1247,7 @@ public:
                 const std::size_t nt = exp_cnt_p[eid];
                 if (act_buf.size() < nt * FF) act_buf.resize(nt * FF);
                 if (s2_need_q8 && act_q8_buf.size() < nt * nb_ff) act_q8_buf.resize(nt * nb_ff);
-                if (local_o.size() < nt * H) local_o.resize(nt * H);
+                if (!use_lockfree_accum && local_o.size() < nt * H) local_o.resize(nt * H);
 
                 const uint8_t* u_e = up_raw + static_cast<std::size_t>(eid) * up_eb;
                 const uint8_t* g_e = p.non_gated ? nullptr : (gt_raw + static_cast<std::size_t>(eid) * gt_eb);
@@ -1317,10 +1328,18 @@ public:
                             for (uint32_t j = 0u; j < mc; ++j) arows[j] = act_q8_buf.data() + (tb + j) * nb_ff;
                             float o44[4][4];
                             vec_dot_q8_1_quant_4x4_simd(p.down_dtype, arows, mc, p0, p0 + dn_rb, p0 + 2u * dn_rb, p0 + 3u * dn_rb, FF, o44);
-                            for (uint32_t j = 0u; j < mc; ++j) {
-                                const float w = toks[tb + j].w;
-                                float* dst = local_o.data() + (tb + j) * H + d0;
-                                for (int c = 0; c < 4; ++c) dst[c] = o44[j][c] * w;
+                            if (my_accum) {
+                                for (uint32_t j = 0u; j < mc; ++j) {
+                                    const float w = toks[tb + j].w;
+                                    float* dst = my_accum + static_cast<std::size_t>(toks[tb + j].tok) * H + d0;
+                                    for (int c = 0; c < 4; ++c) dst[c] += o44[j][c] * w;
+                                }
+                            } else {
+                                for (uint32_t j = 0u; j < mc; ++j) {
+                                    const float w = toks[tb + j].w;
+                                    float* dst = local_o.data() + (tb + j) * H + d0;
+                                    for (int c = 0; c < 4; ++c) dst[c] = o44[j][c] * w;
+                                }
                             }
                         }
                     }
@@ -1332,26 +1351,45 @@ public:
                             float o4[4];
                             dot_x4(p.down_dtype, af, aq, d_e, dn_rb, d0, FF, o4);
                             const float w = toks[ti].w;
-                            float* dst = local_o.data() + ti * H + d0;
-                            for (int c = 0; c < 4; ++c) dst[c] = o4[c] * w;
+                            if (my_accum) {
+                                float* dst = my_accum + static_cast<std::size_t>(toks[ti].tok) * H + d0;
+                                for (int c = 0; c < 4; ++c) dst[c] += o4[c] * w;
+                            } else {
+                                float* dst = local_o.data() + ti * H + d0;
+                                for (int c = 0; c < 4; ++c) dst[c] = o4[c] * w;
+                            }
                         }
                     }
                 }
                 for (; d0 < H; ++d0) {
                     for (std::size_t ti = 0u; ti < nt; ++ti) {
                         const float v = vec_dot_quant_f32(p.down_dtype, act_buf.data() + ti * FF, d_e + static_cast<std::size_t>(d0) * dn_rb, FF);
-                        local_o[ti * H + d0] = v * toks[ti].w;
+                        if (my_accum) my_accum[static_cast<std::size_t>(toks[ti].tok) * H + d0] += v * toks[ti].w;
+                        else          local_o[ti * H + d0] = v * toks[ti].w;
                     }
                 }
 
-                std::lock_guard<std::mutex> lk(merge_mu);
-                for (std::size_t ti = 0u; ti < nt; ++ti) {
-                    float* gdst = out_f32 + static_cast<std::size_t>(toks[ti].tok) * H;
-                    const float* lsrc = local_o.data() + ti * H;
-                    for (uint32_t d = 0u; d < H; ++d) gdst[d] += lsrc[d];
+                if (!my_accum) {
+                    std::lock_guard<std::mutex> lk(merge_mu);
+                    for (std::size_t ti = 0u; ti < nt; ++ti) {
+                        float* gdst = out_f32 + static_cast<std::size_t>(toks[ti].tok) * H;
+                        const float* lsrc = local_o.data() + ti * H;
+                        for (uint32_t d = 0u; d < H; ++d) gdst[d] += lsrc[d];
+                    }
                 }
             }
         });
+        if (use_lockfree_accum) {
+            pool_.parallel_for(M, [&](std::size_t b, std::size_t e) {
+                for (std::size_t m = b; m < e; ++m) {
+                    float* gdst = out_f32 + m * H;
+                    for (std::size_t wid = 0u; wid < n_workers; ++wid) {
+                        const float* src = worker_accum_all + wid * mh_elems + m * H;
+                        for (uint32_t d = 0u; d < H; ++d) gdst[d] += src[d];
+                    }
+                }
+            });
+        }
         return Status::ok();
     }
 

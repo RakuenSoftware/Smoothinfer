@@ -299,14 +299,16 @@ public:
             if (v >= 1 && v <= 1024) num_sms_ = static_cast<uint32_t>(v);
         }
         char extra[320];
-        std::snprintf(extra, sizeof(extra),
-                      "cc=%d.%d sms=%u mem_bus=%dbit smem=%zuKB fp16=%d tc=%d mma80=%d fp4_tc=%d fp4_mma=%d",
-                      cc_major_, cc_minor_, num_sms_, prop.memoryBusWidth, max_optin_smem_ / 1024u,
-                      has_fast_fp16_ ? 1 : 0, has_tensor_cores_ ? 1 : 0, has_int8_mma_ ? 1 : 0,
-                      has_fp4_tc_ ? 1 : 0, has_fp4_mma_ ? 1 : 0);
-        info_.extra_info = extra;
         const char* dis_coop = std::getenv("SI_DISABLE_COOP");
         has_coop_launch_ = (prop.cooperativeLaunch != 0) && !(dis_coop && dis_coop[0] == '1');
+        const char* dis_pdl = std::getenv("SI_CUDA_DISABLE_PDL");
+        has_pdl_ = (cc_major_ >= 9) && !(dis_pdl && dis_pdl[0] == '1');
+        std::snprintf(extra, sizeof(extra),
+                      "cc=%d.%d sms=%u mem_bus=%dbit smem=%zuKB fp16=%d tc=%d mma80=%d fp4_tc=%d fp4_mma=%d pdl=%d",
+                      cc_major_, cc_minor_, num_sms_, prop.memoryBusWidth, max_optin_smem_ / 1024u,
+                      has_fast_fp16_ ? 1 : 0, has_tensor_cores_ ? 1 : 0, has_int8_mma_ ? 1 : 0,
+                      has_fp4_tc_ ? 1 : 0, has_fp4_mma_ ? 1 : 0, has_pdl_ ? 1 : 0);
+        info_.extra_info = extra;
         if (has_coop_launch_ && num_sms_ > 0u) {
             gdn_coop_grd_   = si::gpu::coop_grid_size(reinterpret_cast<const void*>(si::gpu::k_gdn_m1_coop<false>), 128u, num_sms_, 4u);
             gdn_coop_grd_r_ = si::gpu::coop_grid_size(reinterpret_cast<const void*>(si::gpu::k_gdn_m1_coop<true>), 128u, num_sms_, 4u);
@@ -1143,7 +1145,8 @@ public:
                 if (cb == CUBLAS_STATUS_SUCCESS) return Status::ok();
             }
             if (p.trans_b && p.M == 1u && p.N <= 512u && (p.K & 3u) == 0u) {
-                k_gemv_f32_tb_1row<8u><<<p.N, 256u, 0, stream_->handle()>>>(
+                si::gpu::si_launch_pdl(has_pdl_, dim3(p.N), dim3(256u), stream_->handle(),
+                    k_gemv_f32_tb_1row<8u>,
                     static_cast<const float*>(a.native_handle()),
                     static_cast<const float*>(b.native_handle()),
                     static_cast<float*>(c.native_handle()),
@@ -1524,7 +1527,7 @@ public:
                                        static_cast<const float*>(a.native_handle()),
                                        static_cast<const uint8_t*>(b.native_handle()),
                                        static_cast<float*>(c.native_handle()),
-                                       p.M, p.N, p.K, p.alpha, p.beta, q8_ptr, has_int8_mma_, can_reuse_q8, 0u, num_sms_)) {
+                                       p.M, p.N, p.K, p.alpha, p.beta, q8_ptr, has_int8_mma_, can_reuse_q8, 0u, num_sms_, has_pdl_)) {
             return Status::unimplemented(std::string("cuda op_gemm unsupported b_dtype: ") + dtype_name(p.b_dtype));
         }
         if (populated_preq) q8_preq_commit(a, a_elems);
@@ -2891,9 +2894,10 @@ public:
         auto* n_q8   = static_cast<RadGgmlQ8_1*>(q8_act_->native_handle());
         auto* lo_ptr = static_cast<float*>(hc_lo_->native_handle());
 
-        // 1. Optional prev hc_write + grouped RMSNorm + Q8_1 quantize (1024-thread 2.4x faster path!)
+        // 1. Optional prev hc_write + grouped RMSNorm + Q8_1 quantize (1024-thread + Hopper/Blackwell PDL!)
         if (p.hidden_dim <= 2048u && (p.hidden_dim & 31u) == 0u) {
-            si::gpu::k_hc_write_norm_q8_1_m1_1024<<<p.hc_count, 1024u, 0, stream_->handle()>>>(
+            si::gpu::si_launch_pdl(has_pdl_, dim3(p.hc_count), dim3(1024u), stream_->handle(),
+                si::gpu::k_hc_write_norm_q8_1_m1_1024,
                 static_cast<float*>(h.native_handle()),
                 prev_y ? static_cast<const float*>(prev_y->native_handle()) : nullptr,
                 prev_inj ? static_cast<const float*>(prev_inj->native_handle()) : nullptr,
@@ -2910,10 +2914,11 @@ public:
         Status st = check_launch();
         if (!st) return st;
 
-        // 2. hc_down_inject (Q8_0) + silu/2*sigmoid split (8 warps/row)
+        // 2. hc_down_inject (Q8_0) + silu/2*sigmoid split (8 warps/row + PDL weight prefetch!)
         const uint32_t out_cols = p.low_rank + p.hc_count;
         const std::size_t down_rb = dtype_nbytes(DType::Q8_0, hn);
-        si::gpu::k_hc_down_inj_split_q8_0_m1_256<<<out_cols, 256u, 0, stream_->handle()>>>(
+        si::gpu::si_launch_pdl(has_pdl_, dim3(out_cols), dim3(256u), stream_->handle(),
+            si::gpu::k_hc_down_inj_split_q8_0_m1_256,
             n_q8, static_cast<const uint8_t*>(w_down_inj.native_handle()),
             lo_ptr, static_cast<float*>(inj_out.native_handle()),
             p.low_rank, p.hc_count, hn, down_rb);
@@ -2924,7 +2929,8 @@ public:
         if (p.hc_count == 4u && p.low_rank == 256u) {
             if ((p.hidden_dim & 31u) == 0u) {
                 RadGgmlQ8_1* x_q8_out = q8_preq_prepare(p.hidden_dim);
-                si::gpu::k_hc_up_mix_q8_0_m1_hc4_lr256_q8out<<<p.hidden_dim >> 5u, 1024u, 0, stream_->handle()>>>(
+                si::gpu::si_launch_pdl(has_pdl_, dim3(p.hidden_dim >> 5u), dim3(1024u), stream_->handle(),
+                    si::gpu::k_hc_up_mix_q8_0_m1_hc4_lr256_q8out,
                     lo_ptr, n_ptr, static_cast<const uint8_t*>(w_up.native_handle()),
                     static_cast<float*>(x_out.native_handle()), x_q8_out, p.hidden_dim);
                 if (x_q8_out) q8_preq_commit(x_out, p.hidden_dim);
@@ -2963,7 +2969,8 @@ public:
         if (p.rows == 1u && (p.cols & 31u) == 0u) {
             if (RadGgmlQ8_1* y_q8 = q8_preq_prepare(total)) {
                 const uint32_t n_slabs = total >> 5u;
-                si::gpu::k_sigmoid_mul_q8out<<<(n_slabs + 3u) / 4u, 128u, 0, stream_->handle()>>>(
+                si::gpu::si_launch_pdl(has_pdl_, dim3((n_slabs + 3u) / 4u), dim3(128u), stream_->handle(),
+                    si::gpu::k_sigmoid_mul_q8out,
                     static_cast<const float*>(gate.native_handle()),
                     static_cast<float*>(y.native_handle()),
                     y_q8, n_slabs, p.scalar_gate ? 1u : 0u);
@@ -3382,24 +3389,27 @@ public:
         const dim3 grd(E, M);
         const float* ps_ptr = post_scale ? static_cast<const float*>(post_scale->native_handle()) : nullptr;
         auto launch_rtr = [&]<int DT>() {
+            const bool rtr_pdl = has_pdl_ && (M == 1u);
             if (E <= 128u) {
-                si::gpu::k_moe_router_topk_softmax<DT, 128u, 1u><<<grd, 256u, 0, stream_->handle()>>>(
+                si::gpu::si_launch_pdl(rtr_pdl, grd, dim3(256u), stream_->handle(),
+                    si::gpu::k_moe_router_topk_softmax<DT, 128u, 1u>,
                     DT == 1 ? nullptr : static_cast<const float*>(x.native_handle()), x_q8_ptr,
                     static_cast<const uint8_t*>(router_w.native_handle()),
                     static_cast<float*>(moe_rtr_logits_->native_handle()),
                     static_cast<uint32_t*>(moe_rtr_done_->native_handle()),
                     static_cast<int32_t*>(top_ids.native_handle()),
                     static_cast<float*>(top_w.native_handle()),
-                    ps_ptr, M, H, E, top_k, rb, router_scale, norm_topk ? 1u : 0u, ep_start, ep_count);
+                    ps_ptr, M, H, E, top_k, rb, router_scale, norm_topk ? 1u : 0u, ep_start, ep_count, 1.0f);
             } else {
-                si::gpu::k_moe_router_topk_softmax<DT, 256u, 1u><<<grd, 256u, 0, stream_->handle()>>>(
+                si::gpu::si_launch_pdl(rtr_pdl, grd, dim3(256u), stream_->handle(),
+                    si::gpu::k_moe_router_topk_softmax<DT, 256u, 1u>,
                     DT == 1 ? nullptr : static_cast<const float*>(x.native_handle()), x_q8_ptr,
                     static_cast<const uint8_t*>(router_w.native_handle()),
                     static_cast<float*>(moe_rtr_logits_->native_handle()),
                     static_cast<uint32_t*>(moe_rtr_done_->native_handle()),
                     static_cast<int32_t*>(top_ids.native_handle()),
                     static_cast<float*>(top_w.native_handle()),
-                    ps_ptr, M, H, E, top_k, rb, router_scale, norm_topk ? 1u : 0u, ep_start, ep_count);
+                    ps_ptr, M, H, E, top_k, rb, router_scale, norm_topk ? 1u : 0u, ep_start, ep_count, 1.0f);
             }
         };
         if (router_dtype == DType::BF16)      launch_rtr.template operator()<0>();
@@ -3501,7 +3511,8 @@ public:
                 const float* ps_ptr = (p.post_topk_expert_scale && router_bias)
                                           ? static_cast<const float*>(router_bias->native_handle()) : nullptr;
                 if (p.M == 1u && p.num_experts <= 256u) {
-                    si::gpu::k_moe_topk_softmax_m1_warp<<<1u, 32u, 0, stream_->handle()>>>(
+                    si::gpu::si_launch_pdl(has_pdl_, dim3(1u), dim3(32u), stream_->handle(),
+                        si::gpu::k_moe_topk_softmax_m1_warp,
                         static_cast<const float*>(router_logits.native_handle()),
                         tids_mut, tw_mut, p.num_experts, p.top_k, p.norm_topk_prob ? 1u : 0u, ps_ptr,
                         p.ep_start, p.ep_count);
@@ -3903,10 +3914,10 @@ public:
                     use_sh ? static_cast<const uint8_t*>(shexp_gate->native_handle()) : nullptr,
                     use_sh ? static_cast<const uint8_t*>(shexp_up->native_handle()) : nullptr,
                     (use_sh && shexp_gate_inp) ? static_cast<const float*>(shexp_gate_inp->native_handle()) : nullptr,
-                    m1_act_ptr, sc_ptr, p.H, p.FF, p.top_k, p.gelu)) {
+                    m1_act_ptr, sc_ptr, p.H, p.FF, p.top_k, p.gelu, has_pdl_)) {
                 const uint32_t q_slabs = total_exps * (p.FF >> 5u);
-                si::gpu::k_quantize_q8_1<<<(q_slabs + 3u) >> 2u, 128u, 0, stream_->handle()>>>(
-                    m1_act_ptr, act_q8_ptr, q_slabs);
+                si::gpu::si_launch_pdl(has_pdl_, dim3((q_slabs + 3u) >> 2u), dim3(128u), stream_->handle(),
+                    si::gpu::k_quantize_q8_1, m1_act_ptr, act_q8_ptr, q_slabs);
                 st = check_launch();
                 if (!st) return st;
                 if (si::gpu::launch_moe_down_reduce_shexp_m1(
@@ -3915,7 +3926,7 @@ public:
                         static_cast<const uint8_t*>(down_exps.native_handle()),
                         use_sh ? static_cast<const uint8_t*>(shexp_down->native_handle()) : nullptr,
                         sc_ptr, static_cast<float*>(out.native_handle()),
-                        p.H, p.FF, p.top_k, p.accumulate_out)) {
+                        p.H, p.FF, p.top_k, p.accumulate_out, has_pdl_)) {
                     return check_launch();
                 }
             }
@@ -5026,6 +5037,7 @@ private:
     bool has_int8_mma_ = false;
     bool has_fp4_tc_ = false;
     bool has_fp4_mma_ = false;
+    bool has_pdl_ = false;
     bool has_coop_launch_ = false;
     uint32_t num_sms_ = 0u;
     uint32_t gdn_coop_grd_ = 0u;

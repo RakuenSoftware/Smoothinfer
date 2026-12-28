@@ -650,28 +650,23 @@ public:
                 if (!create_pipeline(spirv::f32_to_q8_1_spv, spirv::f32_to_q8_1_spv_words, 3, 4, pipe_f32_to_q8_1_)) {
                     has_dp4a_q8_ = false;
                 } else {
-                    static constexpr uint32_t kDp4aM[6] = {4u, 5u, 6u, 7u, 8u, 12u};
-                    static constexpr uint32_t kDp4aKM[7] = {1u, 4u, 5u, 6u, 7u, 8u, 12u};
+                    static constexpr uint32_t kDp4aM[7] = {1u, 4u, 5u, 6u, 7u, 8u, 12u};
                     const uint32_t wg_y = moe_quant_wg_y();
-                    for (uint32_t di = 0u; di < 6u && has_dp4a_q8_; ++di) {
-                        if (!create_pipeline(spirv::gemm_quant_q8_0_dp4a_spv, spirv::gemm_quant_q8_0_dp4a_spv_words,
-                                             4, 24, pipe_gemm_quant_q8_0_dp4a_[di], mrow_sg_,
-                                             {{0u, kDp4aM[di]}, {1u, mrow_sg_}, {4u, wg_y}})) {
-                            has_dp4a_q8_ = false;
-                        }
-                    }
-                    auto init_k_dp4a = [&](PipelineBundle* arr, uint32_t cnt, uint32_t spec_dt, const uint32_t* ms) {
-                        for (uint32_t di = 0u; di < cnt && has_dp4a_q8_; ++di) {
-                            if (!create_pipeline(spirv::gemm_quant_k_dp4a_spv, spirv::gemm_quant_k_dp4a_spv_words,
-                                                 4, 24, arr[di], mrow_sg_,
-                                                 {{0u, ms[di]}, {1u, mrow_sg_}, {2u, spec_dt}, {4u, wg_y}})) {
-                                has_dp4a_q8_ = false;
-                            }
+                    auto init_dp4a_family = [&](const uint32_t* spv, std::size_t words,
+                                                PipelineBundle* arr, uint32_t spec_dt) {
+                        for (uint32_t di = 0u; di < 7u && has_dp4a_q8_; ++di) {
+                            const Status pst = (spec_dt == 0u)
+                                ? create_pipeline(spv, words, 4, 24, arr[di], mrow_sg_,
+                                                  {{0u, kDp4aM[di]}, {1u, mrow_sg_}, {4u, wg_y}})
+                                : create_pipeline(spv, words, 4, 24, arr[di], mrow_sg_,
+                                                  {{0u, kDp4aM[di]}, {1u, mrow_sg_}, {2u, spec_dt}, {4u, wg_y}});
+                            if (!pst) has_dp4a_q8_ = false;
                         }
                     };
-                    init_k_dp4a(pipe_gemm_quant_q4_k_dp4a_, 6u, 5u, kDp4aM);
-                    init_k_dp4a(pipe_gemm_quant_q5_k_dp4a_, 7u, 9u, kDp4aKM);
-                    init_k_dp4a(pipe_gemm_quant_q6_k_dp4a_, 7u, 6u, kDp4aKM);
+                    init_dp4a_family(spirv::gemm_quant_q8_0_dp4a_spv, spirv::gemm_quant_q8_0_dp4a_spv_words, pipe_gemm_quant_q8_0_dp4a_, 0u);
+                    init_dp4a_family(spirv::gemm_quant_k_dp4a_spv, spirv::gemm_quant_k_dp4a_spv_words, pipe_gemm_quant_q4_k_dp4a_, 5u);
+                    init_dp4a_family(spirv::gemm_quant_k_dp4a_spv, spirv::gemm_quant_k_dp4a_spv_words, pipe_gemm_quant_q5_k_dp4a_, 9u);
+                    init_dp4a_family(spirv::gemm_quant_k_dp4a_spv, spirv::gemm_quant_k_dp4a_spv_words, pipe_gemm_quant_q6_k_dp4a_, 6u);
                 }
             }
             if (has_fp16_mrow_) {
@@ -1433,20 +1428,14 @@ public:
             } pc{p.M, p.N, p.K, dt_code, p.alpha, p.beta};
             const uint32_t rows_wg = moe_quant_wg_y() * 2u;
             const uint32_t gx = (p.N + rows_wg - 1u) / rows_wg;
-            if (p.b_dtype == DType::Q5_K || p.b_dtype == DType::Q6_K) {
-                const uint32_t ki = (p.M < 4u) ? 0u : ((p.M <= 8u) ? (p.M - 3u) : 6u);
-                const uint32_t gy = (p.M < 4u) ? p.M : ((p.M <= 12u) ? 1u : ((p.M + 11u) / 12u));
-                const PipelineBundle& kpipe = (p.b_dtype == DType::Q5_K)
-                    ? pipe_gemm_quant_q5_k_dp4a_[ki] : pipe_gemm_quant_q6_k_dp4a_[ki];
-                return dispatch_compute(kpipe,
-                                        {a_q8_buf_.get(), a_q8_d_buf_.get(), &b, &c},
-                                        &pc, sizeof(pc), gx, gy, 1, 1u << 3, work);
-            }
-            const uint32_t di = (p.M <= 8u) ? (p.M - 4u) : 5u;
-            const uint32_t gy = (p.M <= 12u) ? 1u : ((p.M + 11u) / 12u);
-            const PipelineBundle& dpipe = (p.b_dtype == DType::Q8_0)
-                ? pipe_gemm_quant_q8_0_dp4a_[di] : pipe_gemm_quant_q4_k_dp4a_[di];
-            return dispatch_compute(dpipe, {a_q8_buf_.get(), a_q8_d_buf_.get(), &b, &c},
+            // Index into kDp4aM[7] = {1, 4, 5, 6, 7, 8, 12} (0-spill max tile on Intel Gen12):
+            const uint32_t di = (p.M < 4u) ? 0u : ((p.M <= 8u) ? (p.M - 3u) : 6u);
+            const uint32_t gy = (p.M < 4u) ? p.M : ((p.M <= 12u) ? 1u : ((p.M + 11u) / 12u));
+            const PipelineBundle* family =
+                (p.b_dtype == DType::Q8_0) ? pipe_gemm_quant_q8_0_dp4a_ :
+                (p.b_dtype == DType::Q4_K) ? pipe_gemm_quant_q4_k_dp4a_ :
+                (p.b_dtype == DType::Q5_K) ? pipe_gemm_quant_q5_k_dp4a_ : pipe_gemm_quant_q6_k_dp4a_;
+            return dispatch_compute(family[di], {a_q8_buf_.get(), a_q8_d_buf_.get(), &b, &c},
                                     &pc, sizeof(pc), gx, gy, 1, 1u << 3, work);
         }
 
@@ -2620,8 +2609,8 @@ private:
     PipelineBundle pipe_gemm_quant_iq3_xxs_{};
     PipelineBundle pipe_gemm_quant_iq4_xs_{};
     PipelineBundle pipe_gemm_quant_q8_0_mrow_[5]{};
-    PipelineBundle pipe_gemm_quant_q8_0_dp4a_[6]{};
-    PipelineBundle pipe_gemm_quant_q4_k_dp4a_[6]{};
+    PipelineBundle pipe_gemm_quant_q8_0_dp4a_[7]{};
+    PipelineBundle pipe_gemm_quant_q4_k_dp4a_[7]{};
     PipelineBundle pipe_gemm_quant_q5_k_dp4a_[7]{};
     PipelineBundle pipe_gemm_quant_q6_k_dp4a_[7]{};
     PipelineBundle pipe_gemm_quant_q4_k_mrow_[5]{};
