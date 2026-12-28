@@ -60,7 +60,13 @@ void send_json_error(HttpResponseWriter& res, int code, const std::string& type,
     res.send_response(code, "application/json", ss.str());
 }
 
-std::string extract_content_text(const JsonValue& content, std::vector<std::string>* out_images = nullptr) {
+struct ExtractedMedia {
+    std::vector<std::string> images;
+    std::vector<std::string> audios;
+    std::vector<std::vector<std::string>> videos;
+};
+
+std::string extract_content_text(const JsonValue& content, ExtractedMedia* out_media = nullptr) {
     if (content.is_string()) return content.as_string();
     if (content.is_array()) {
         std::string out;
@@ -69,18 +75,17 @@ std::string extract_content_text(const JsonValue& content, std::vector<std::stri
                 out += block.as_string();
             } else if (block.is_object()) {
                 const auto* btype = block.find("type");
-                if (btype && btype->is_string() && btype->as_string() == "tool_use") {
+                const std::string bt = (btype && btype->is_string()) ? btype->as_string() : std::string{};
+                if (bt == "tool_use") {
                     const std::string name = block.find("name") ? block.find("name")->as_string() : "";
                     const std::string inp = block.find("input") ? stringify_json(*block.find("input")) : "{}";
                     out += "<tool_call>{\"name\":\"" + json_esc(name) + "\",\"arguments\":" + inp + "}</tool_call>";
-                } else if (btype && btype->is_string() && btype->as_string() == "tool_result") {
+                } else if (bt == "tool_result") {
                     const auto* c = block.find("content");
-                    out += "<tool_response>" + (c ? extract_content_text(*c, out_images) : "") + "</tool_response>";
-                } else if (btype && btype->is_string() &&
-                           (btype->as_string() == "image_url" || btype->as_string() == "image" ||
-                            btype->as_string() == "input_image")) {
+                    out += "<tool_response>" + (c ? extract_content_text(*c, out_media) : "") + "</tool_response>";
+                } else if (bt == "image_url" || bt == "image" || bt == "input_image") {
                     out += "<image>";
-                    if (out_images) {
+                    if (out_media) {
                         std::string url;
                         if (const auto* iu = block.find("image_url")) {
                             if (iu->is_string()) {
@@ -99,7 +104,60 @@ std::string extract_content_text(const JsonValue& content, std::vector<std::stri
                         } else if (const auto* u = block.find("url"); u && u->is_string()) {
                             url = u->as_string();
                         }
-                        if (!url.empty()) out_images->push_back(std::move(url));
+                        if (!url.empty()) out_media->images.push_back(std::move(url));
+                    }
+                } else if (bt == "input_audio" || bt == "audio_url" || bt == "audio") {
+                    out += "<audio>";
+                    if (out_media) {
+                        std::string payload;
+                        if (const auto* ia = block.find("input_audio"); ia && ia->is_object()) {
+                            if (const auto* d = ia->find("data"); d && d->is_string()) payload = d->as_string();
+                            else if (const auto* u = ia->find("url"); u && u->is_string()) payload = u->as_string();
+                        } else if (const auto* au = block.find("audio_url")) {
+                            if (au->is_string()) payload = au->as_string();
+                            else if (au->is_object()) {
+                                if (const auto* u = au->find("url"); u && u->is_string()) payload = u->as_string();
+                                else if (const auto* d = au->find("data"); d && d->is_string()) payload = d->as_string();
+                            }
+                        } else if (const auto* src = block.find("source"); src && src->is_object()) {
+                            if (const auto* d = src->find("data"); d && d->is_string()) payload = d->as_string();
+                            else if (const auto* u = src->find("url"); u && u->is_string()) payload = u->as_string();
+                        } else if (const auto* d = block.find("data"); d && d->is_string()) {
+                            payload = d->as_string();
+                        } else if (const auto* u = block.find("url"); u && u->is_string()) {
+                            payload = u->as_string();
+                        }
+                        if (!payload.empty()) out_media->audios.push_back(std::move(payload));
+                    }
+                } else if (bt == "video_frames" || bt == "video_url" || bt == "video") {
+                    out += "<video>";
+                    if (out_media) {
+                        std::vector<std::string> frames;
+                        auto collect_frames = [&](const JsonValue* arr) {
+                            if (!arr || !arr->is_array()) return;
+                            for (const auto& f : arr->as_array()) {
+                                if (f.is_string()) frames.push_back(f.as_string());
+                                else if (f.is_object()) {
+                                    if (const auto* u = f.find("url"); u && u->is_string()) frames.push_back(u->as_string());
+                                    else if (const auto* d = f.find("data"); d && d->is_string()) frames.push_back(d->as_string());
+                                }
+                            }
+                        };
+                        collect_frames(block.find("video_frames"));
+                        collect_frames(block.find("frames"));
+                        if (frames.empty()) {
+                            if (const auto* vu = block.find("video_url")) {
+                                if (vu->is_string()) frames.push_back(vu->as_string());
+                                else if (vu->is_array()) collect_frames(vu);
+                                else if (vu->is_object()) {
+                                    collect_frames(vu->find("frames"));
+                                    if (frames.empty()) {
+                                        if (const auto* u = vu->find("url"); u && u->is_string()) frames.push_back(u->as_string());
+                                    }
+                                }
+                            }
+                        }
+                        if (!frames.empty()) out_media->videos.push_back(std::move(frames));
                     }
                 } else if (const auto* t = block.find("text"); t && t->is_string()) {
                     out += t->as_string();
@@ -199,7 +257,7 @@ std::string strip_json_code_fence(std::string s) {
 std::vector<ChatMessage> extract_chat_messages(const std::string& system_prompt,
                                                const JsonValue* messages_v,
                                                const std::string& extra_system,
-                                               std::vector<std::string>* out_images = nullptr) {
+                                               ExtractedMedia* out_media = nullptr) {
     std::vector<ChatMessage> msgs;
     std::string combined_sys = system_prompt;
     if (messages_v && messages_v->is_array()) {
@@ -208,7 +266,7 @@ std::vector<ChatMessage> extract_chat_messages(const std::string& system_prompt,
             const auto* role_v = m.find("role");
             const auto* content_v = m.find("content");
             const std::string role = role_v ? role_v->as_string() : "user";
-            std::string text = content_v ? extract_content_text(*content_v, out_images) : "";
+            std::string text = content_v ? extract_content_text(*content_v, out_media) : "";
 
             // Include assistant tool_calls from multi-turn OpenAI history
             if (const auto* tc_v = m.find("tool_calls"); tc_v && tc_v->is_array()) {
@@ -1022,6 +1080,7 @@ void ApiRouter::handle_models(HttpResponseWriter& res) {
            << R"(,"layers":)" << m.num_layers
            << R"(,"is_moe":)" << (m.is_moe ? "true" : "false")
            << R"(,"vision":)" << (m.has_vision ? "true" : "false")
+           << R"(,"audio":)" << (m.has_audio ? "true" : "false")
            << R"(,"speculative":)" << (m.has_speculative_draft ? "true" : "false")
            << R"(,"cross_device_cuts":)" << m.cross_device_cuts
            << R"(,"devices":[)";
@@ -1167,15 +1226,36 @@ void ApiRouter::handle_chat_completions(const HttpRequest& req, HttpResponseWrit
     extra_sys += build_response_format_instruction(rf_v, want_json);
 
     const auto tmpl_info = scheduler_.model_template_info(greq.model_id);
-    std::vector<std::string> image_urls;
-    const auto chat_msgs = extract_chat_messages("", j.find("messages"), extra_sys, &image_urls);
-    for (const auto& url : image_urls) {
+    ExtractedMedia media;
+    const auto chat_msgs = extract_chat_messages("", j.find("messages"), extra_sys, &media);
+    for (const auto& url : media.images) {
         auto img_or = RgbImage::load_data_url(url);
         if (!img_or) {
             send_json_error(res, 400, "invalid_request_error", "Failed to decode image: " + img_or.status().to_string());
             return;
         }
         greq.images.push_back(std::move(*img_or));
+    }
+    for (const auto& aud : media.audios) {
+        auto aud_or = AudioClip::load_base64(aud);
+        if (!aud_or) {
+            send_json_error(res, 400, "invalid_request_error", "Failed to decode audio: " + aud_or.status().to_string());
+            return;
+        }
+        greq.audios.push_back(std::move(*aud_or));
+    }
+    for (const auto& vframes : media.videos) {
+        std::vector<RgbImage> decoded_frames;
+        decoded_frames.reserve(vframes.size());
+        for (const auto& furl : vframes) {
+            auto img_or = RgbImage::load_data_url(furl);
+            if (!img_or) {
+                send_json_error(res, 400, "invalid_request_error", "Failed to decode video frame: " + img_or.status().to_string());
+                return;
+            }
+            decoded_frames.push_back(std::move(*img_or));
+        }
+        greq.videos.push_back(std::move(decoded_frames));
     }
     const std::string effective_bos = greq.native_bank_id.empty() ? tmpl_info.bos_token : std::string{};
     const auto rendered = ChatTemplateRenderer::render(
@@ -1718,15 +1798,36 @@ void ApiRouter::handle_anthropic_messages(const HttpRequest& req, HttpResponseWr
                                       : "";
 
     const auto tmpl_info = scheduler_.model_template_info(greq.model_id);
-    std::vector<std::string> image_urls;
-    const auto chat_msgs = extract_chat_messages(sys_text, j.find("messages"), extra_sys, &image_urls);
-    for (const auto& url : image_urls) {
+    ExtractedMedia media;
+    const auto chat_msgs = extract_chat_messages(sys_text, j.find("messages"), extra_sys, &media);
+    for (const auto& url : media.images) {
         auto img_or = RgbImage::load_data_url(url);
         if (!img_or) {
             send_json_error(res, 400, "invalid_request_error", "Failed to decode image: " + img_or.status().to_string());
             return;
         }
         greq.images.push_back(std::move(*img_or));
+    }
+    for (const auto& aud : media.audios) {
+        auto aud_or = AudioClip::load_base64(aud);
+        if (!aud_or) {
+            send_json_error(res, 400, "invalid_request_error", "Failed to decode audio: " + aud_or.status().to_string());
+            return;
+        }
+        greq.audios.push_back(std::move(*aud_or));
+    }
+    for (const auto& vframes : media.videos) {
+        std::vector<RgbImage> decoded_frames;
+        decoded_frames.reserve(vframes.size());
+        for (const auto& furl : vframes) {
+            auto img_or = RgbImage::load_data_url(furl);
+            if (!img_or) {
+                send_json_error(res, 400, "invalid_request_error", "Failed to decode video frame: " + img_or.status().to_string());
+                return;
+            }
+            decoded_frames.push_back(std::move(*img_or));
+        }
+        greq.videos.push_back(std::move(decoded_frames));
     }
     const std::string effective_bos = greq.native_bank_id.empty() ? tmpl_info.bos_token : std::string{};
     const auto rendered = ChatTemplateRenderer::render(

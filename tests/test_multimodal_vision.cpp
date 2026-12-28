@@ -20,6 +20,7 @@
 #include "model/model_config.h"
 #include "plan/planner.h"
 #include "runtime/scheduler.h"
+#include "runtime/audio.h"
 #include "runtime/vision.h"
 #include "server/api.h"
 
@@ -895,6 +896,618 @@ int test_gemma4_unified_oracle(const fs::path& tmp, const std::vector<si::Device
     return 0;
 }
 
+
+
+void add_tiny_llm_layer(std::vector<TensorRec>& ts, std::mt19937& rng, uint32_t H, uint32_t FF) {
+    ts.push_back({"model.layers.0.input_layernorm.weight", {H}, std::vector<float>(H, 1.0f)});
+    ts.push_back({"model.layers.0.self_attn.q_proj.weight", {H, H}, rand_vec(rng, H * H, 0.08f)});
+    ts.push_back({"model.layers.0.self_attn.k_proj.weight", {H, H}, rand_vec(rng, H * H, 0.08f)});
+    ts.push_back({"model.layers.0.self_attn.v_proj.weight", {H, H}, rand_vec(rng, H * H, 0.08f)});
+    ts.push_back({"model.layers.0.self_attn.o_proj.weight", {H, H}, rand_vec(rng, H * H, 0.08f)});
+    ts.push_back({"model.layers.0.post_attention_layernorm.weight", {H}, std::vector<float>(H, 1.0f)});
+    ts.push_back({"model.layers.0.mlp.gate_proj.weight", {FF, H}, rand_vec(rng, FF * H, 0.08f)});
+    ts.push_back({"model.layers.0.mlp.up_proj.weight",   {FF, H}, rand_vec(rng, FF * H, 0.08f)});
+    ts.push_back({"model.layers.0.mlp.down_proj.weight", {H, FF}, rand_vec(rng, H * FF, 0.08f)});
+}
+
+std::vector<uint8_t> make_wav_pcm16(uint32_t sample_rate, uint16_t channels, const std::vector<int16_t>& pcm) {
+    const uint32_t data_bytes = static_cast<uint32_t>(pcm.size() * sizeof(int16_t));
+    const uint32_t riff_size = 36u + data_bytes;
+    const uint32_t byte_rate = sample_rate * channels * 2u;
+    const uint16_t block_align = static_cast<uint16_t>(channels * 2u);
+    std::vector<uint8_t> buf;
+    buf.reserve(44u + data_bytes);
+    auto push_str = [&](const char* s) { buf.insert(buf.end(), s, s + 4); };
+    auto push_u32 = [&](uint32_t v) { for (int i = 0; i < 4; ++i) buf.push_back(static_cast<uint8_t>((v >> (i * 8)) & 0xFF)); };
+    auto push_u16 = [&](uint16_t v) { buf.push_back(static_cast<uint8_t>(v & 0xFF)); buf.push_back(static_cast<uint8_t>((v >> 8) & 0xFF)); };
+    push_str("RIFF"); push_u32(riff_size); push_str("WAVE");
+    push_str("fmt "); push_u32(16u); push_u16(1u); push_u16(channels);
+    push_u32(sample_rate); push_u32(byte_rate); push_u16(block_align); push_u16(16u);
+    push_str("data"); push_u32(data_bytes);
+    const auto* raw = reinterpret_cast<const uint8_t*>(pcm.data());
+    buf.insert(buf.end(), raw, raw + data_bytes);
+    return buf;
+}
+
+std::vector<uint8_t> make_wav_f32(uint32_t sample_rate, const std::vector<float>& pcm) {
+    const uint32_t data_bytes = static_cast<uint32_t>(pcm.size() * sizeof(float));
+    std::vector<uint8_t> buf;
+    buf.reserve(44u + data_bytes);
+    auto push_str = [&](const char* s) { buf.insert(buf.end(), s, s + 4); };
+    auto push_u32 = [&](uint32_t v) { for (int i = 0; i < 4; ++i) buf.push_back(static_cast<uint8_t>((v >> (i * 8)) & 0xFF)); };
+    auto push_u16 = [&](uint16_t v) { buf.push_back(static_cast<uint8_t>(v & 0xFF)); buf.push_back(static_cast<uint8_t>((v >> 8) & 0xFF)); };
+    push_str("RIFF"); push_u32(36u + data_bytes); push_str("WAVE");
+    push_str("fmt "); push_u32(16u); push_u16(3u); push_u16(1u);
+    push_u32(sample_rate); push_u32(sample_rate * 4u); push_u16(4u); push_u16(32u);
+    push_str("data"); push_u32(data_bytes);
+    const auto* raw = reinterpret_cast<const uint8_t*>(pcm.data());
+    buf.insert(buf.end(), raw, raw + data_bytes);
+    return buf;
+}
+
+int test_audio_wav_gemma4_whisper_and_http(const fs::path& tmp, const std::vector<si::Device*>& devs, si::DeviceRegistry& reg) {
+    std::cout << "[test] WAV decoders + Gemma4Unified Audio + WhisperMel + HTTP input_audio...\n";
+    // 1. WAV PCM16 mono, stereo downmix, IEEE float32, linear resample, base64 data URL
+    {
+        std::vector<int16_t> mono(1280);
+        for (std::size_t i = 0; i < mono.size(); ++i) {
+            mono[i] = static_cast<int16_t>(std::lround(16384.0 * std::sin(2.0 * 3.14159265358979 * 440.0 * i / 16000.0)));
+        }
+        auto wav_mono = make_wav_pcm16(16000, 1, mono);
+        auto c1 = si::AudioClip::load_wav_memory(wav_mono);
+        SI_CHECK(c1.is_ok(), "PCM16 mono WAV decode failed: " + c1.status().to_string());
+        SI_CHECK(c1->sample_rate == 16000u && c1->samples.size() == 1280u, "PCM16 mono size/rate mismatch");
+        SI_CHECK(std::fabs(c1->samples[10] - static_cast<float>(mono[10]) / 32768.0f) < 1e-5f, "PCM16 sample value mismatch");
+
+        std::vector<int16_t> stereo = {16384, -16384, 32767, 0, -32768, 0, 16384, 16384};
+        auto c2 = si::AudioClip::load_wav_memory(make_wav_pcm16(8000, 2, stereo));
+        SI_CHECK(c2.is_ok() && c2->samples.size() == 4u, "Stereo WAV downmix failed");
+        SI_CHECK(std::fabs(c2->samples[0]) < 1e-4f && std::fabs(c2->samples[3] - 0.5f) < 1e-3f, "Stereo downmix math mismatch");
+        auto res = c2->resample_linear(16000u);
+        SI_CHECK(res.sample_rate == 16000u && res.samples.size() == 8u, "Linear resample length mismatch");
+
+        std::vector<float> f32_pcm = {0.0f, 0.25f, -0.5f, 0.75f};
+        auto c3 = si::AudioClip::load_base64("data:audio/wav;base64," + b64_encode(make_wav_f32(16000, f32_pcm)));
+        SI_CHECK(c3.is_ok() && c3->samples.size() == 4u && std::fabs(c3->samples[2] + 0.5f) < 1e-6f, "IEEE-float WAV base64 decode failed");
+    }
+
+    // 2. Gemma4Unified Audio mathematical oracle across ALL devices + HTTP /v1/chat/completions input_audio
+    std::mt19937 rng(4242);
+    const fs::path g4_dir = tmp / "gemma4_audio";
+    fs::create_directories(g4_dir);
+    constexpr uint32_t SPT = 640u, LLM_H = 16u, VOCAB = 32u;
+    auto proj_w = rand_vec(rng, LLM_H * SPT, 0.1f);
+    std::vector<TensorRec> ts;
+    ts.push_back({"model.embed_audio.embedding_projection.weight", {LLM_H, SPT}, proj_w});
+    ts.push_back({"model.embed_tokens.weight", {VOCAB, LLM_H}, rand_vec(rng, VOCAB * LLM_H, 0.1f)});
+    ts.push_back({"model.norm.weight", {LLM_H}, std::vector<float>(LLM_H, 1.0f)});
+    add_tiny_llm_layer(ts, rng, LLM_H, 32u);
+    ts.push_back({"lm_head.weight", {VOCAB, LLM_H}, rand_vec(rng, VOCAB * LLM_H, 0.1f)});
+    write_safetensors(g4_dir / "model.safetensors", ts);
+    write_text(g4_dir / "config.json", R"({
+      "model_type": "gemma4_unified",
+      "boa_token_id": 4, "audio_token_id": 5, "eoa_token_index": 6,
+      "text_config": {
+        "model_type": "gemma4_text",
+        "hidden_size": 16, "intermediate_size": 32, "num_hidden_layers": 1,
+        "num_attention_heads": 2, "num_key_value_heads": 2, "head_dim": 8, "vocab_size": 32,
+        "bos_token_id": 1, "eos_token_id": 2
+      },
+      "audio_config": {
+        "model_type": "gemma4_unified_audio",
+        "sample_rate": 16000, "samples_per_token": 640, "output_proj_dims": 16,
+        "max_audio_tokens": 16, "rms_norm_eps": 1e-6
+      }
+    })");
+
+    // 2.5 frames -> ceil(1600/640) = 3 audio tokens (last padded with zeros)
+    std::vector<int16_t> pcm_a(1600), pcm_b(1600);
+    for (std::size_t i = 0; i < 1600; ++i) {
+        pcm_a[i] = static_cast<int16_t>(std::lround(12000.0 * std::sin(2.0 * 3.14159265358979 * 300.0 * i / 16000.0)));
+        pcm_b[i] = static_cast<int16_t>(std::lround(12000.0 * std::cos(2.0 * 3.14159265358979 * 1200.0 * i / 16000.0)));
+    }
+    auto wav_a = make_wav_pcm16(16000, 1, pcm_a);
+    auto clip_a = si::AudioClip::load_wav_memory(wav_a);
+    auto clip_b = si::AudioClip::load_wav_memory(make_wav_pcm16(16000, 1, pcm_b));
+    SI_CHECK(clip_a.is_ok() && clip_b.is_ok(), "Audio clip creation failed");
+
+    // Analytical Gemma4Unified Audio reference: pad to 3*640 -> RMSNorm(no scale, 1e-6) -> Linear(640 -> 16)
+    std::vector<float> padded_a(3u * SPT, 0.0f);
+    std::memcpy(padded_a.data(), clip_a->samples.data(), clip_a->samples.size() * sizeof(float));
+    std::vector<float> ones(SPT, 1.0f);
+    auto normed_a = ref_rmsnorm(padded_a, ones, 3u, SPT, 1e-6f);
+    auto ref_a = ref_linear(normed_a, proj_w, nullptr, 3u, LLM_H, SPT);
+
+    auto ar_or = si::load_model_archive(g4_dir.string());
+    SI_CHECK(ar_or.is_ok(), "Gemma4 audio archive load failed: " + ar_or.status().to_string());
+    SI_CHECK(si::AudioEncoder::archive_has_audio_tower(**ar_or), "Gemma4 audio tower not detected");
+
+    for (si::Device* d : devs) {
+        auto aenc_or = si::AudioEncoder::load_embedded(**ar_or, *d);
+        SI_CHECK(aenc_or.is_ok(), "Gemma4 AudioEncoder load failed on " + d->info().id);
+        auto ea = (*aenc_or)->encode_audio(*clip_a);
+        auto eb = (*aenc_or)->encode_audio(*clip_b);
+        SI_CHECK(ea.is_ok() && eb.is_ok(), "Gemma4 encode_audio failed on " + d->info().id);
+        SI_CHECK(ea->num_tokens == 3u, "Expected 3 audio tokens");
+        const float diff = max_abs_diff(ea->embeddings, ref_a);
+        const float tol = (d->info().id.rfind("cuda:", 0) == 0) ? 2.5e-3f : 1e-4f;
+        SI_CHECK(diff < tol, "Gemma4 Audio oracle mismatch on " + d->info().id + ": " + std::to_string(diff));
+        SI_CHECK(max_abs_diff(ea->embeddings, eb->embeddings) > 1e-2f, "Distinct audio clips produced identical embeddings");
+        std::cout << "  [OK] Gemma4 Unified Audio Oracle (" << d->info().id << "): tokens=" << ea->num_tokens << " diff=" << diff << "\n";
+    }
+
+    // End-to-end TransformerModel + FleetScheduler + HTTP /v1/models ("audio":true) + /v1/chat/completions (input_audio)
+    {
+        si::Device* cpu = reg.find_device("cpu:0");
+        SI_CHECK(cpu != nullptr, "cpu:0 missing");
+        auto plan = si::PlacementPlanner::plan((*ar_or)->config, {cpu});
+        SI_CHECK(plan.is_ok(), "Plan failed");
+        auto tm_or = si::TransformerModel::load(**ar_or, *plan, 64);
+        SI_CHECK(tm_or.is_ok(), "TransformerModel load failed: " + tm_or.status().to_string());
+        SI_CHECK((*tm_or)->has_audio(), "TransformerModel failed to auto-load embedded AudioEncoder");
+        auto mm_or = (*tm_or)->prepare_multimodal_prompt("<audio> transcribe", {}, true, {*clip_a});
+        SI_CHECK(mm_or.is_ok(), "prepare_multimodal_prompt(audio) failed: " + mm_or.status().to_string());
+        SI_CHECK(mm_or->audio_tokens == 3u, "Expected 3 audio tokens in MultimodalPrompt");
+        // Verify BOA=4, 3x AUD=5, EOA=6 present in token sequence
+        bool found_seq = false;
+        for (std::size_t i = 0; i + 4 < mm_or->tokens.size(); ++i) {
+            if (mm_or->tokens[i] == 4 && mm_or->tokens[i+1] == 5 && mm_or->tokens[i+2] == 5 &&
+                mm_or->tokens[i+3] == 5 && mm_or->tokens[i+4] == 6) {
+                found_seq = true; break;
+            }
+        }
+        SI_CHECK(found_seq, "Missing [BOA, AUD, AUD, AUD, EOA] token sequence in audio MultimodalPrompt");
+
+        si::FleetScheduler sched(si::FleetSchedulerConfig{.max_kv_slots = 2, .max_batch_size = 1});
+        SI_CHECK(sched.add_model("gemma4-audio-test", "chat", std::move(*tm_or)).is_ok(), "add_model failed");
+        si::ApiRouter srv(reg, sched);
+        CaptureWriter w_models;
+        si::HttpRequest req_m; req_m.method = "GET"; req_m.path = "/v1/models";
+        srv.handle(req_m, w_models);
+        SI_CHECK(w_models.status == 200 && w_models.body.find("\"audio\":true") != std::string::npos,
+                 "/v1/models missing audio:true: " + w_models.body);
+
+        si::HttpRequest req_c;
+        req_c.method = "POST";
+        req_c.path = "/v1/chat/completions";
+        req_c.body = std::string(R"({"model":"gemma4-audio-test","max_tokens":4,"temperature":0.0,"messages":[{"role":"user","content":[{"type":"input_audio","input_audio":{"data":")") +
+                     b64_encode(wav_a) + R"(","format":"wav"}},{"type":"text","text":"transcribe"}]}]})";
+        CaptureWriter w_chat;
+        srv.handle(req_c, w_chat);
+        SI_CHECK(w_chat.status == 200, "HTTP input_audio chat completion failed (" + std::to_string(w_chat.status) + "): " + w_chat.body);
+        sched.shutdown();
+        std::cout << "  [OK] HTTP /v1/models (audio:true) + /v1/chat/completions (input_audio) E2E passed\n";
+    }
+
+    // 3. WhisperMel Audio Encoder across ALL devices (frequency discrimination + cross-backend parity)
+    {
+        const fs::path w_dir = tmp / "whisper_audio";
+        fs::create_directories(w_dir);
+        constexpr uint32_t MELS = 16u, H = 16u, FF = 32u, OUT_H = 16u;
+        std::vector<TensorRec> wts;
+        wts.push_back({"audio_tower.conv1.weight", {H, MELS, 3}, rand_vec(rng, H * MELS * 3, 0.15f)});
+        wts.push_back({"audio_tower.conv1.bias", {H}, rand_vec(rng, H, 0.05f)});
+        wts.push_back({"audio_tower.conv2.weight", {H, H, 3}, rand_vec(rng, H * H * 3, 0.15f)});
+        wts.push_back({"audio_tower.conv2.bias", {H}, rand_vec(rng, H, 0.05f)});
+        wts.push_back({"audio_tower.embed_positions.weight", {64, H}, rand_vec(rng, 64 * H, 0.05f)});
+        wts.push_back({"audio_tower.layers.0.self_attn_layer_norm.weight", {H}, rand_pos_vec(rng, H)});
+        wts.push_back({"audio_tower.layers.0.self_attn_layer_norm.bias", {H}, rand_vec(rng, H, 0.02f)});
+        wts.push_back({"audio_tower.layers.0.self_attn.q_proj.weight", {H, H}, rand_vec(rng, H * H, 0.15f)});
+        wts.push_back({"audio_tower.layers.0.self_attn.k_proj.weight", {H, H}, rand_vec(rng, H * H, 0.15f)});
+        wts.push_back({"audio_tower.layers.0.self_attn.v_proj.weight", {H, H}, rand_vec(rng, H * H, 0.15f)});
+        wts.push_back({"audio_tower.layers.0.self_attn.out_proj.weight", {H, H}, rand_vec(rng, H * H, 0.15f)});
+        wts.push_back({"audio_tower.layers.0.final_layer_norm.weight", {H}, rand_pos_vec(rng, H)});
+        wts.push_back({"audio_tower.layers.0.final_layer_norm.bias", {H}, rand_vec(rng, H, 0.02f)});
+        wts.push_back({"audio_tower.layers.0.fc1.weight", {FF, H}, rand_vec(rng, FF * H, 0.15f)});
+        wts.push_back({"audio_tower.layers.0.fc2.weight", {H, FF}, rand_vec(rng, H * FF, 0.15f)});
+        wts.push_back({"audio_tower.layer_norm.weight", {H}, rand_pos_vec(rng, H)});
+        wts.push_back({"audio_tower.layer_norm.bias", {H}, rand_vec(rng, H, 0.02f)});
+        wts.push_back({"audio_projector.linear_1.weight", {OUT_H, H}, rand_vec(rng, OUT_H * H, 0.15f)});
+        wts.push_back({"audio_projector.linear_2.weight", {OUT_H, OUT_H}, rand_vec(rng, OUT_H * OUT_H, 0.15f)});
+        write_safetensors(w_dir / "model.safetensors", wts);
+        write_text(w_dir / "config.json", R"({
+          "model_type": "qwen2_audio",
+          "text_config": {"hidden_size": 16, "num_hidden_layers": 0, "num_attention_heads": 2, "vocab_size": 32},
+          "audio_config": {
+            "model_type": "whisper",
+            "d_model": 16, "encoder_ffn_dim": 32, "encoder_layers": 1, "encoder_attention_heads": 2,
+            "num_mel_bins": 16, "max_source_positions": 64
+          }
+        })");
+        auto war_or = si::load_model_archive(w_dir.string());
+        SI_CHECK(war_or.is_ok(), "WhisperMel archive load failed: " + war_or.status().to_string());
+        std::vector<float> cpu_ref;
+        for (si::Device* d : devs) {
+            auto aenc_or = si::AudioEncoder::load_embedded(**war_or, *d);
+            SI_CHECK(aenc_or.is_ok(), "WhisperMel load failed on " + d->info().id);
+            auto ea = (*aenc_or)->encode_audio(*clip_a);
+            auto eb = (*aenc_or)->encode_audio(*clip_b);
+            SI_CHECK(ea.is_ok() && eb.is_ok() && ea->num_tokens > 0u, "WhisperMel encode failed on " + d->info().id);
+            for (float v : ea->embeddings) SI_CHECK(std::isfinite(v), "Non-finite WhisperMel embedding");
+            SI_CHECK(max_abs_diff(ea->embeddings, eb->embeddings) > 1e-3f, "WhisperMel failed to distinguish tones");
+            if (cpu_ref.empty()) {
+                cpu_ref = ea->embeddings;
+            } else {
+                const float diff = max_abs_diff(ea->embeddings, cpu_ref);
+                const float tol = (d->info().id.rfind("cuda:", 0) == 0) ? 2.5e-3f : 1e-4f;
+                SI_CHECK(diff < tol, "WhisperMel backend parity mismatch on " + d->info().id + ": " + std::to_string(diff));
+            }
+            std::cout << "  [OK] WhisperMel Audio Encoder (" << d->info().id << "): tokens=" << ea->num_tokens << "\n";
+        }
+    }
+    return 0;
+}
+
+int test_multiframe_video_temporal_conv3d(const fs::path& tmp, const std::vector<si::Device*>& devs, si::DeviceRegistry& reg) {
+    std::cout << "[test] Multi-frame Video (T=2 Temporal Conv3D) + HTTP video_frames...\n";
+    std::mt19937 rng(7331);
+    const fs::path dir = tmp / "qwen_video";
+    fs::create_directories(dir);
+    constexpr uint32_t P = 2u, T = 2u, M = 2u, H = 16u, FF = 32u, LLM_H = 16u, VOCAB = 32u;
+    constexpr uint32_t W = 4u, H_IMG = 4u; // 2x2 patches -> 1x1 merged token per frame pair!
+    constexpr uint32_t PIN = 3u * T * P * P;
+    auto pw = rand_vec(rng, H * PIN, 0.15f);
+    auto pb = rand_vec(rng, H, 0.05f);
+    std::vector<TensorRec> ts;
+    ts.push_back({"model.visual.patch_embed.proj.weight", {H, 3, T, P, P}, pw});
+    ts.push_back({"model.visual.patch_embed.proj.bias", {H}, pb});
+    ts.push_back({"model.visual.blocks.0.norm1.weight", {H}, rand_pos_vec(rng, H)});
+    ts.push_back({"model.visual.blocks.0.norm1.bias", {H}, rand_vec(rng, H, 0.02f)});
+    ts.push_back({"model.visual.blocks.0.attn.qkv.weight", {3 * H, H}, rand_vec(rng, 3 * H * H, 0.12f)});
+    ts.push_back({"model.visual.blocks.0.attn.proj.weight", {H, H}, rand_vec(rng, H * H, 0.12f)});
+    ts.push_back({"model.visual.blocks.0.norm2.weight", {H}, rand_pos_vec(rng, H)});
+    ts.push_back({"model.visual.blocks.0.norm2.bias", {H}, rand_vec(rng, H, 0.02f)});
+    ts.push_back({"model.visual.blocks.0.mlp.linear_fc1.weight", {FF, H}, rand_vec(rng, FF * H, 0.12f)});
+    ts.push_back({"model.visual.blocks.0.mlp.linear_fc2.weight", {H, FF}, rand_vec(rng, H * FF, 0.12f)});
+    ts.push_back({"model.visual.merger.norm.weight", {H}, rand_pos_vec(rng, H)});
+    ts.push_back({"model.visual.merger.norm.bias", {H}, rand_vec(rng, H, 0.02f)});
+    ts.push_back({"model.visual.merger.linear_fc1.weight", {H * M * M, H * M * M}, rand_vec(rng, H * M * M * H * M * M, 0.08f)});
+    ts.push_back({"model.visual.merger.linear_fc2.weight", {LLM_H, H * M * M}, rand_vec(rng, LLM_H * H * M * M, 0.08f)});
+    ts.push_back({"model.embed_tokens.weight", {VOCAB, LLM_H}, rand_vec(rng, VOCAB * LLM_H, 0.1f)});
+    ts.push_back({"model.norm.weight", {LLM_H}, std::vector<float>(LLM_H, 1.0f)});
+    add_tiny_llm_layer(ts, rng, LLM_H, 32u);
+    ts.push_back({"lm_head.weight", {VOCAB, LLM_H}, rand_vec(rng, VOCAB * LLM_H, 0.1f)});
+    write_safetensors(dir / "model.safetensors", ts);
+    write_text(dir / "config.json", R"({
+      "model_type": "qwen2_5_vl",
+      "vision_start_token_id": 4, "image_token_id": 5, "vision_end_token_id": 6,
+      "text_config": {
+        "hidden_size": 16, "intermediate_size": 32, "num_hidden_layers": 1,
+        "num_attention_heads": 2, "num_key_value_heads": 2, "head_dim": 8, "vocab_size": 32,
+        "bos_token_id": 1, "eos_token_id": 2
+      },
+      "vision_config": {
+        "depth": 1, "hidden_size": 16, "intermediate_size": 32, "num_heads": 2,
+        "patch_size": 2, "temporal_patch_size": 2, "spatial_merge_size": 2, "out_hidden_size": 16
+      }
+    })");
+
+    // Two visually distinct 4x4 RGB frames (red frame0, blue frame1) + third green frame2
+    std::vector<uint8_t> red_px(W * H_IMG * 3), blue_px(W * H_IMG * 3), green_px(W * H_IMG * 3);
+    for (uint32_t i = 0; i < W * H_IMG; ++i) {
+        red_px[i*3+0] = 240; red_px[i*3+1] = 20;  red_px[i*3+2] = 20;
+        blue_px[i*3+0] = 20; blue_px[i*3+1] = 20; blue_px[i*3+2] = 240;
+        green_px[i*3+0] = 20; green_px[i*3+1] = 240; green_px[i*3+2] = 20;
+    }
+    si::RgbImage f0 = si::RgbImage::from_rgb_u8(W, H_IMG, red_px.data());
+    si::RgbImage f1 = si::RgbImage::from_rgb_u8(W, H_IMG, blue_px.data());
+    si::RgbImage f2 = si::RgbImage::from_rgb_u8(W, H_IMG, green_px.data());
+
+    auto ar_or = si::load_model_archive(dir.string());
+    SI_CHECK(ar_or.is_ok(), "QwenVideo archive load failed");
+    std::vector<float> cpu_pair_ref;
+    for (si::Device* d : devs) {
+        auto venc_or = si::VisionEncoder::load_embedded(**ar_or, *d);
+        SI_CHECK(venc_or.is_ok(), "QwenVideo VisionEncoder load failed on " + d->info().id);
+        auto e_static = (*venc_or)->encode_video({f0, f0});
+        auto e_motion = (*venc_or)->encode_video({f0, f1});
+        auto e_3frame = (*venc_or)->encode_video({f0, f1, f2});
+        SI_CHECK(e_static.is_ok() && e_motion.is_ok() && e_3frame.is_ok(), "encode_video failed on " + d->info().id);
+        SI_CHECK(e_static->num_tokens == 1u && e_motion->num_tokens == 1u && e_3frame->num_tokens == 2u,
+                 "Temporal pair token count mismatch");
+        SI_CHECK(max_abs_diff(e_static->embeddings, e_motion->embeddings) > 1e-2f,
+                 "T=2 Conv3D failed to distinguish dynamic video pair (f0,f1) from static (f0,f0)!");
+        if (cpu_pair_ref.empty()) {
+            cpu_pair_ref = e_motion->embeddings;
+        } else {
+            const float diff = max_abs_diff(e_motion->embeddings, cpu_pair_ref);
+            const float tol = (d->info().id.rfind("cuda:", 0) == 0) ? 2.5e-3f : 1e-4f;
+            SI_CHECK(diff < tol, "Video T=2 Conv3D backend parity mismatch on " + d->info().id + ": " + std::to_string(diff));
+        }
+        std::cout << "  [OK] Multi-frame Video T=2 Conv3D (" << d->info().id << "): 2f->1tok, 3f->2tok\n";
+    }
+
+#ifdef SI_HAVE_ZLIB
+    // HTTP /v1/chat/completions with video_frames base64 PNG array
+    {
+        si::Device* cpu = reg.find_device("cpu:0");
+        auto plan = si::PlacementPlanner::plan((*ar_or)->config, {cpu});
+        auto tm_or = si::TransformerModel::load(**ar_or, *plan, 64);
+        SI_CHECK(tm_or.is_ok() && (*tm_or)->has_vision(), "QwenVideo TransformerModel load failed");
+        si::FleetScheduler sched(si::FleetSchedulerConfig{.max_kv_slots = 2, .max_batch_size = 1});
+        SI_CHECK(sched.add_model("qwen-video-test", "chat", std::move(*tm_or)).is_ok(), "add_model failed");
+        si::ApiRouter srv(reg, sched);
+        const std::string png0 = "data:image/png;base64," + b64_encode(make_png_bytes(W, H_IMG, red_px, 2, 0));
+        const std::string png1 = "data:image/png;base64," + b64_encode(make_png_bytes(W, H_IMG, blue_px, 2, 0));
+        si::HttpRequest req;
+        req.method = "POST"; req.path = "/v1/chat/completions";
+        req.body = R"({"model":"qwen-video-test","max_tokens":4,"temperature":0.0,"messages":[{"role":"user","content":[{"type":"video_frames","video_frames":[")" +
+                   png0 + R"(",")" + png1 + R"("]},{"type":"text","text":"describe motion"}]}]})";
+        CaptureWriter w;
+        srv.handle(req, w);
+        SI_CHECK(w.status == 200, "HTTP video_frames request failed: " + w.body);
+        sched.shutdown();
+        std::cout << "  [OK] HTTP /v1/chat/completions (video_frames) E2E passed\n";
+    }
+#endif
+    return 0;
+}
+
+int test_six_new_vlm_families(const fs::path& tmp, const std::vector<si::Device*>& devs) {
+    std::cout << "[test] 6 New VLM Vision Families (MuseGlimmer, Llama4, Glm4V, DeepSeek4V, MiniMaxM3V, InternVL)...\n";
+    std::mt19937 rng(9901);
+    constexpr uint32_t H = 16u, FF = 32u, LLM_H = 16u;
+
+    auto make_img = [](uint32_t w, uint32_t h, float shift) {
+        si::RgbImage img;
+        img.width = w; img.height = h; img.rgb.resize(w * h * 3u);
+        for (uint32_t y = 0; y < h; ++y)
+            for (uint32_t x = 0; x < w; ++x) {
+                img.rgb[(y * w + x) * 3u + 0u] = std::fmod(0.1f + shift + 0.13f * x, 1.0f);
+                img.rgb[(y * w + x) * 3u + 1u] = std::fmod(0.2f + shift + 0.17f * y, 1.0f);
+                img.rgb[(y * w + x) * 3u + 2u] = std::fmod(0.3f + 0.09f * (x + y), 1.0f);
+            }
+        return img;
+    };
+
+    auto check_family = [&](const std::string& label, const fs::path& dir,
+                            const si::RgbImage& img_a, const si::RgbImage& img_b,
+                            uint32_t expected_tokens, si::ModelConfig::VisionFamily expected_fam,
+                            bool also_check_2f_video = false) -> int {
+        auto ar_or = si::load_model_archive(dir.string());
+        SI_CHECK(ar_or.is_ok(), label + " archive load failed: " + ar_or.status().to_string());
+        SI_CHECK(si::VisionEncoder::archive_has_vision_tower(**ar_or), label + " vision tower not detected");
+        std::vector<float> cpu_ref;
+        for (si::Device* d : devs) {
+            auto venc_or = si::VisionEncoder::load_embedded(**ar_or, *d);
+            SI_CHECK(venc_or.is_ok(), label + " load failed on " + d->info().id + ": " + venc_or.status().to_string());
+            SI_CHECK((*venc_or)->config().family == expected_fam, label + " wrong VisionFamily detected");
+            auto ea = (*venc_or)->encode_image(img_a);
+            auto eb = (*venc_or)->encode_image(img_b);
+            SI_CHECK(ea.is_ok() && eb.is_ok(), label + " encode_image failed on " + d->info().id);
+            SI_CHECK(ea->num_tokens == expected_tokens,
+                     label + " token count mismatch: got " + std::to_string(ea->num_tokens) +
+                     " expected " + std::to_string(expected_tokens));
+            SI_CHECK(ea->embeddings.size() == static_cast<std::size_t>(expected_tokens) * LLM_H, label + " embedding size mismatch");
+            for (float v : ea->embeddings) SI_CHECK(std::isfinite(v), label + " produced non-finite value");
+            SI_CHECK(max_abs_diff(ea->embeddings, eb->embeddings) > 1e-3f, label + " failed to distinguish images");
+            if (also_check_2f_video) {
+                auto ev_static = (*venc_or)->encode_video({img_a, img_a});
+                auto ev_dyn    = (*venc_or)->encode_video({img_a, img_b});
+                auto ev_4f     = (*venc_or)->encode_video({img_a, img_b, img_b, img_a});
+                SI_CHECK(ev_static.is_ok() && ev_dyn.is_ok() && ev_4f.is_ok(), label + " encode_video failed");
+                SI_CHECK(ev_4f->num_tokens == 2u * expected_tokens, label + " 4-frame video token count mismatch");
+                SI_CHECK(max_abs_diff(ev_static->embeddings, ev_dyn->embeddings) > 1e-3f, label + " T=2 video did not respond to frame-1");
+            }
+            if (cpu_ref.empty()) {
+                cpu_ref = ea->embeddings;
+            } else {
+                const float diff = max_abs_diff(ea->embeddings, cpu_ref);
+                const float tol = (d->info().id.rfind("cuda:", 0) == 0) ? 2.5e-3f : 1e-4f;
+                SI_CHECK(diff < tol, label + " backend parity mismatch on " + d->info().id + ": " + std::to_string(diff));
+            }
+        }
+        std::cout << "  [OK] " << label << " passed across " << devs.size() << " backend(s) (tokens=" << expected_tokens << ")\n";
+        return 0;
+    };
+
+    // 1. MuseGlimmer (2 layers: layer 0 windowed 2x2, layer 1 global; 4x4 patch grid -> 2x2 merged = 4 tokens; 3-linear adapter)
+    {
+        const fs::path d = tmp / "fam_muse_glimmer";
+        fs::create_directories(d);
+        std::vector<TensorRec> ts;
+        ts.push_back({"model.vision_tower.patch_embedder.patch_embedding.weight", {H, 3, 2, 2}, rand_vec(rng, H * 12, 0.15f)});
+        ts.push_back({"model.vision_tower.patch_embedder.patch_embedding.bias", {H}, rand_vec(rng, H, 0.03f)});
+        ts.push_back({"model.vision_tower.patch_embedder.position_embedding_table.weight", {9, H}, rand_vec(rng, 9 * H, 0.05f)});
+        ts.push_back({"model.vision_tower.ln_pre.weight", {H}, rand_pos_vec(rng, H)});
+        ts.push_back({"model.vision_tower.ln_pre.bias", {H}, rand_vec(rng, H, 0.02f)});
+        for (int l = 0; l < 2; ++l) {
+            const std::string p = "model.vision_tower.layers." + std::to_string(l) + ".";
+            ts.push_back({p + "norm1.weight", {H}, rand_pos_vec(rng, H)});
+            ts.push_back({p + "norm1.bias", {H}, rand_vec(rng, H, 0.02f)});
+            ts.push_back({p + "attn.q_proj.weight", {H, H}, rand_vec(rng, H * H, 0.12f)});
+            ts.push_back({p + "attn.k_proj.weight", {H, H}, rand_vec(rng, H * H, 0.12f)});
+            ts.push_back({p + "attn.v_proj.weight", {H, H}, rand_vec(rng, H * H, 0.12f)});
+            ts.push_back({p + "attn.proj.weight",   {H, H}, rand_vec(rng, H * H, 0.12f)});
+            ts.push_back({p + "norm2.weight", {H}, rand_pos_vec(rng, H)});
+            ts.push_back({p + "norm2.bias", {H}, rand_vec(rng, H, 0.02f)});
+            ts.push_back({p + "mlp.fc1.weight", {FF, H}, rand_vec(rng, FF * H, 0.12f)});
+            ts.push_back({p + "mlp.fc2.weight", {H, FF}, rand_vec(rng, H * FF, 0.12f)});
+        }
+        ts.push_back({"model.vision_tower.ln_post.weight", {H}, rand_pos_vec(rng, H)});
+        ts.push_back({"model.vision_tower.ln_post.bias", {H}, rand_vec(rng, H, 0.02f)});
+        ts.push_back({"model.vision_adapter.fc1.weight", {24, H * 4}, rand_vec(rng, 24 * H * 4, 0.1f)});
+        ts.push_back({"model.vision_adapter.fc2.weight", {24, 24}, rand_vec(rng, 24 * 24, 0.1f)});
+        ts.push_back({"model.vision_projection.weight",  {LLM_H, 24}, rand_vec(rng, LLM_H * 24, 0.1f)});
+        write_safetensors(d / "model.safetensors", ts);
+        write_text(d / "config.json", R"({
+          "model_type": "muse_glimmer",
+          "text_config": {"hidden_size": 16, "num_hidden_layers": 0, "num_attention_heads": 2, "vocab_size": 32},
+          "vision_config": {
+            "model_type": "muse_glimmer_vision",
+            "hidden_size": 16, "intermediate_size": 32, "num_hidden_layers": 2, "num_attention_heads": 2,
+            "patch_size": 2, "spatial_merge_size": 2, "sparse_factor": 2, "window_size": 2
+          }
+        })");
+        if (int rc = check_family("MuseGlimmer", d, make_img(8, 8, 0.0f), make_img(8, 8, 0.4f), 4u, si::ModelConfig::VisionFamily::MuseGlimmer); rc != 0) return rc;
+    }
+
+    // 2. Llama4 (4x4 patches + trailing [CLS] -> strip [CLS] -> 2x2 pixel-shuffle -> 4 tokens; 3-linear MLP+proj)
+    {
+        const fs::path d = tmp / "fam_llama4";
+        fs::create_directories(d);
+        std::vector<TensorRec> ts;
+        ts.push_back({"vision_model.patch_embedding.linear.weight", {H, 3, 2, 2}, rand_vec(rng, H * 12, 0.15f)});
+        ts.push_back({"vision_model.class_embedding", {H}, rand_vec(rng, H, 0.1f)});
+        ts.push_back({"vision_model.positional_embedding_vlm", {17, H}, rand_vec(rng, 17 * H, 0.05f)});
+        ts.push_back({"vision_model.layernorm_pre.weight", {H}, rand_pos_vec(rng, H)});
+        ts.push_back({"vision_model.model.layers.0.input_layernorm.weight", {H}, rand_pos_vec(rng, H)});
+        ts.push_back({"vision_model.model.layers.0.self_attn.q_proj.weight", {H, H}, rand_vec(rng, H * H, 0.12f)});
+        ts.push_back({"vision_model.model.layers.0.self_attn.k_proj.weight", {H, H}, rand_vec(rng, H * H, 0.12f)});
+        ts.push_back({"vision_model.model.layers.0.self_attn.v_proj.weight", {H, H}, rand_vec(rng, H * H, 0.12f)});
+        ts.push_back({"vision_model.model.layers.0.self_attn.o_proj.weight", {H, H}, rand_vec(rng, H * H, 0.12f)});
+        ts.push_back({"vision_model.model.layers.0.post_attention_layernorm.weight", {H}, rand_pos_vec(rng, H)});
+        ts.push_back({"vision_model.model.layers.0.mlp.fc1.weight", {FF, H}, rand_vec(rng, FF * H, 0.12f)});
+        ts.push_back({"vision_model.model.layers.0.mlp.fc2.weight", {H, FF}, rand_vec(rng, H * FF, 0.12f)});
+        ts.push_back({"vision_model.vision_adapter.mlp.fc1.weight", {24, H * 4}, rand_vec(rng, 24 * H * 4, 0.1f)});
+        ts.push_back({"vision_model.vision_adapter.mlp.fc2.weight", {24, 24}, rand_vec(rng, 24 * 24, 0.1f)});
+        ts.push_back({"multi_modal_projector.linear_2.weight", {LLM_H, 24}, rand_vec(rng, LLM_H * 24, 0.1f)});
+        write_safetensors(d / "model.safetensors", ts);
+        write_text(d / "config.json", R"({
+          "model_type": "llama4",
+          "text_config": {"hidden_size": 16, "num_hidden_layers": 0, "num_attention_heads": 2, "vocab_size": 32},
+          "vision_config": {
+            "model_type": "llama4_vision_model", "image_size": 8,
+            "hidden_size": 16, "intermediate_size": 32, "num_hidden_layers": 1, "num_attention_heads": 2,
+            "patch_size": 2, "spatial_merge_size": 2
+          }
+        })");
+        if (int rc = check_family("Llama4", d, make_img(8, 8, 0.0f), make_img(8, 8, 0.4f), 4u, si::ModelConfig::VisionFamily::Llama4); rc != 0) return rc;
+    }
+
+    // 3. Glm4V (T=2 Conv3D + RMSNorm + SwiGLU ViT + 2x2 Conv2d downsample + fc -> LN -> gelu_erf -> SwiGLU proj + 2f/4f video!)
+    {
+        const fs::path d = tmp / "fam_glm4v";
+        fs::create_directories(d);
+        std::vector<TensorRec> ts;
+        ts.push_back({"model.visual.patch_embed.proj.weight", {H, 3, 2, 2, 2}, rand_vec(rng, H * 24, 0.15f)});
+        ts.push_back({"model.visual.blocks.0.norm1.weight", {H}, rand_pos_vec(rng, H)});
+        ts.push_back({"model.visual.blocks.0.attn.qkv.weight", {3 * H, H}, rand_vec(rng, 3 * H * H, 0.12f)});
+        ts.push_back({"model.visual.blocks.0.attn.proj.weight", {H, H}, rand_vec(rng, H * H, 0.12f)});
+        ts.push_back({"model.visual.blocks.0.norm2.weight", {H}, rand_pos_vec(rng, H)});
+        ts.push_back({"model.visual.blocks.0.mlp.gate_proj.weight", {FF, H}, rand_vec(rng, FF * H, 0.12f)});
+        ts.push_back({"model.visual.blocks.0.mlp.up_proj.weight",   {FF, H}, rand_vec(rng, FF * H, 0.12f)});
+        ts.push_back({"model.visual.blocks.0.mlp.down_proj.weight", {H, FF}, rand_vec(rng, H * FF, 0.12f)});
+        ts.push_back({"model.visual.post_layernorm.weight", {H}, rand_pos_vec(rng, H)});
+        ts.push_back({"model.visual.downsample.weight", {H, H, 2, 2}, rand_vec(rng, H * H * 4, 0.1f)});
+        ts.push_back({"model.visual.downsample.bias", {H}, rand_vec(rng, H, 0.02f)});
+        ts.push_back({"model.visual.merger.proj.weight", {H, H}, rand_vec(rng, H * H, 0.12f)});
+        ts.push_back({"model.visual.merger.post_projection_norm.weight", {H}, rand_pos_vec(rng, H)});
+        ts.push_back({"model.visual.merger.post_projection_norm.bias", {H}, rand_vec(rng, H, 0.02f)});
+        ts.push_back({"model.visual.merger.gate_proj.weight", {FF, H}, rand_vec(rng, FF * H, 0.12f)});
+        ts.push_back({"model.visual.merger.up_proj.weight",   {FF, H}, rand_vec(rng, FF * H, 0.12f)});
+        ts.push_back({"model.visual.merger.down_proj.weight", {LLM_H, FF}, rand_vec(rng, LLM_H * FF, 0.12f)});
+        write_safetensors(d / "model.safetensors", ts);
+        write_text(d / "config.json", R"({
+          "model_type": "glm4v",
+          "text_config": {"hidden_size": 16, "num_hidden_layers": 0, "num_attention_heads": 2, "vocab_size": 32},
+          "vision_config": {
+            "model_type": "glm4v_vision",
+            "hidden_size": 16, "intermediate_size": 32, "depth": 1, "num_heads": 2,
+            "patch_size": 2, "temporal_patch_size": 2, "spatial_merge_size": 2
+          }
+        })");
+        if (int rc = check_family("Glm4V", d, make_img(8, 8, 0.0f), make_img(8, 8, 0.4f), 4u, si::ModelConfig::VisionFamily::Glm4V, true); rc != 0) return rc;
+    }
+
+    // 4. DeepSeek4V (4x4 patches zero-padded for 3x3 unfold -> 2x2 merged + sentinels [START] + 2*(2+[NL]) + [END] = 8 tokens!)
+    {
+        const fs::path d = tmp / "fam_deepseek4v";
+        fs::create_directories(d);
+        std::vector<TensorRec> ts;
+        ts.push_back({"vision.patch_embed.weight", {H, 3, 2, 2}, rand_vec(rng, H * 12, 0.15f)});
+        ts.push_back({"vision.blocks.0.norm1.weight", {H}, rand_pos_vec(rng, H)});
+        ts.push_back({"vision.blocks.0.attn.qkv.weight", {3 * H, H}, rand_vec(rng, 3 * H * H, 0.12f)});
+        ts.push_back({"vision.blocks.0.attn.proj.weight", {H, H}, rand_vec(rng, H * H, 0.12f)});
+        ts.push_back({"vision.blocks.0.norm2.weight", {H}, rand_pos_vec(rng, H)});
+        ts.push_back({"vision.blocks.0.mlp.gate_proj.weight", {FF, H}, rand_vec(rng, FF * H, 0.12f)});
+        ts.push_back({"vision.blocks.0.mlp.up_proj.weight",   {FF, H}, rand_vec(rng, FF * H, 0.12f)});
+        ts.push_back({"vision.blocks.0.mlp.down_proj.weight", {H, FF}, rand_vec(rng, H * FF, 0.12f)});
+        ts.push_back({"aligner.layers.0.weight", {24, H * 9}, rand_vec(rng, 24 * H * 9, 0.08f)});
+        ts.push_back({"aligner.layers.2.weight", {LLM_H, 24}, rand_vec(rng, LLM_H * 24, 0.1f)});
+        ts.push_back({"aligner.img_start",   {LLM_H}, rand_vec(rng, LLM_H, 0.2f)});
+        ts.push_back({"aligner.img_newline", {LLM_H}, rand_vec(rng, LLM_H, 0.2f)});
+        ts.push_back({"aligner.img_end",     {LLM_H}, rand_vec(rng, LLM_H, 0.2f)});
+        write_safetensors(d / "model.safetensors", ts);
+        write_text(d / "config.json", R"({
+          "model_type": "deepseek_vl",
+          "text_config": {"hidden_size": 16, "num_hidden_layers": 0, "num_attention_heads": 2, "vocab_size": 32},
+          "vision_config": {
+            "model_type": "deepseek4v_vision",
+            "hidden_size": 16, "intermediate_size": 32, "num_hidden_layers": 1, "num_attention_heads": 2,
+            "patch_size": 2, "spatial_merge_size": 3
+          }
+        })");
+        if (int rc = check_family("DeepSeek4V", d, make_img(8, 8, 0.0f), make_img(8, 8, 0.4f), 8u, si::ModelConfig::VisionFamily::DeepSeek4V); rc != 0) return rc;
+    }
+
+    // 5. MiniMaxM3V (T=2 Conv3D + 3-axis NeoX RoPE + LN+GELU ViT + pre-merge MLP + 2x2 merge + post-merge MLP + 4-frame video!)
+    {
+        const fs::path d = tmp / "fam_minimax_m3v";
+        fs::create_directories(d);
+        std::vector<TensorRec> ts;
+        ts.push_back({"vision_tower.patch_embed.proj.weight", {H, 3, 2, 2, 2}, rand_vec(rng, H * 24, 0.15f)});
+        ts.push_back({"vision_tower.blocks.0.norm1.weight", {H}, rand_pos_vec(rng, H)});
+        ts.push_back({"vision_tower.blocks.0.norm1.bias", {H}, rand_vec(rng, H, 0.02f)});
+        ts.push_back({"vision_tower.blocks.0.attn.qkv.weight", {3 * H, H}, rand_vec(rng, 3 * H * H, 0.12f)});
+        ts.push_back({"vision_tower.blocks.0.attn.proj.weight", {H, H}, rand_vec(rng, H * H, 0.12f)});
+        ts.push_back({"vision_tower.blocks.0.norm2.weight", {H}, rand_pos_vec(rng, H)});
+        ts.push_back({"vision_tower.blocks.0.norm2.bias", {H}, rand_vec(rng, H, 0.02f)});
+        ts.push_back({"vision_tower.blocks.0.mlp.fc1.weight", {FF, H}, rand_vec(rng, FF * H, 0.12f)});
+        ts.push_back({"vision_tower.blocks.0.mlp.fc2.weight", {H, FF}, rand_vec(rng, H * FF, 0.12f)});
+        ts.push_back({"multi_modal_projector.pre_fc1.weight",  {24, H}, rand_vec(rng, 24 * H, 0.1f)});
+        ts.push_back({"multi_modal_projector.pre_fc2.weight",  {H, 24}, rand_vec(rng, H * 24, 0.1f)});
+        ts.push_back({"multi_modal_projector.post_fc1.weight", {24, H * 4}, rand_vec(rng, 24 * H * 4, 0.1f)});
+        ts.push_back({"multi_modal_projector.post_fc2.weight", {LLM_H, 24}, rand_vec(rng, LLM_H * 24, 0.1f)});
+        write_safetensors(d / "model.safetensors", ts);
+        write_text(d / "config.json", R"({
+          "model_type": "minimax_m3_vl",
+          "text_config": {"hidden_size": 16, "num_hidden_layers": 0, "num_attention_heads": 2, "vocab_size": 32},
+          "vision_config": {
+            "model_type": "minimax_m3_vision",
+            "hidden_size": 16, "intermediate_size": 32, "num_hidden_layers": 1, "num_attention_heads": 2,
+            "patch_size": 2, "temporal_patch_size": 2, "spatial_merge_size": 2
+          }
+        })");
+        if (int rc = check_family("MiniMaxM3V", d, make_img(8, 8, 0.0f), make_img(8, 8, 0.4f), 4u, si::ModelConfig::VisionFamily::MiniMaxM3V, true); rc != 0) return rc;
+    }
+
+    // 6. InternVL (leading [CLS] + pos_embd + LN ViT + strip [CLS] + 2x2 pixel-shuffle + mlp1.{0,1,3} -> 4 tokens)
+    {
+        const fs::path d = tmp / "fam_internvl";
+        fs::create_directories(d);
+        std::vector<TensorRec> ts;
+        ts.push_back({"vision_model.embeddings.patch_embedding.weight", {H, 3, 2, 2}, rand_vec(rng, H * 12, 0.15f)});
+        ts.push_back({"vision_model.embeddings.class_embedding", {H}, rand_vec(rng, H, 0.1f)});
+        ts.push_back({"vision_model.embeddings.position_embedding", {17, H}, rand_vec(rng, 17 * H, 0.05f)});
+        ts.push_back({"vision_model.encoder.layers.0.norm1.weight", {H}, rand_pos_vec(rng, H)});
+        ts.push_back({"vision_model.encoder.layers.0.norm1.bias", {H}, rand_vec(rng, H, 0.02f)});
+        ts.push_back({"vision_model.encoder.layers.0.attn.qkv.weight", {3 * H, H}, rand_vec(rng, 3 * H * H, 0.12f)});
+        ts.push_back({"vision_model.encoder.layers.0.attn.proj.weight", {H, H}, rand_vec(rng, H * H, 0.12f)});
+        ts.push_back({"vision_model.encoder.layers.0.norm2.weight", {H}, rand_pos_vec(rng, H)});
+        ts.push_back({"vision_model.encoder.layers.0.norm2.bias", {H}, rand_vec(rng, H, 0.02f)});
+        ts.push_back({"vision_model.encoder.layers.0.mlp.fc1.weight", {FF, H}, rand_vec(rng, FF * H, 0.12f)});
+        ts.push_back({"vision_model.encoder.layers.0.mlp.fc2.weight", {H, FF}, rand_vec(rng, H * FF, 0.12f)});
+        ts.push_back({"mlp1.0.weight", {H * 4}, rand_pos_vec(rng, H * 4)});
+        ts.push_back({"mlp1.0.bias",   {H * 4}, rand_vec(rng, H * 4, 0.02f)});
+        ts.push_back({"mlp1.1.weight", {24, H * 4}, rand_vec(rng, 24 * H * 4, 0.1f)});
+        ts.push_back({"mlp1.3.weight", {LLM_H, 24}, rand_vec(rng, LLM_H * 24, 0.1f)});
+        write_safetensors(d / "model.safetensors", ts);
+        write_text(d / "config.json", R"({
+          "model_type": "internvl_chat",
+          "text_config": {"hidden_size": 16, "num_hidden_layers": 0, "num_attention_heads": 2, "vocab_size": 32},
+          "vision_config": {
+            "model_type": "intern_vit_6b", "image_size": 8,
+            "hidden_size": 16, "intermediate_size": 32, "num_hidden_layers": 1, "num_attention_heads": 2,
+            "patch_size": 2, "spatial_merge_size": 2
+          }
+        })");
+        if (int rc = check_family("InternVL", d, make_img(8, 8, 0.0f), make_img(8, 8, 0.4f), 4u, si::ModelConfig::VisionFamily::InternVL); rc != 0) return rc;
+    }
+
+    return 0;
+}
+
 } // namespace
 
 int main() {
@@ -923,6 +1536,9 @@ int main() {
     if (int rc = test_pixtral_nemochonk_oracle(tmp, devs); rc != 0) return rc;
     if (int rc = test_qwenvl_qwen4_oracle_and_http(tmp, devs, reg); rc != 0) return rc;
     if (int rc = test_gemma4_unified_oracle(tmp, devs); rc != 0) return rc;
+    if (int rc = test_audio_wav_gemma4_whisper_and_http(tmp, devs, reg); rc != 0) return rc;
+    if (int rc = test_multiframe_video_temporal_conv3d(tmp, devs, reg); rc != 0) return rc;
+    if (int rc = test_six_new_vlm_families(tmp, devs); rc != 0) return rc;
 
     fs::remove_all(tmp, ec);
     std::cout << "ALL MULTIMODAL VISION TESTS PASSED!\n";

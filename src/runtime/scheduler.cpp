@@ -114,6 +114,7 @@ std::vector<FleetModelInfo> FleetScheduler::list_models() const {
             (s->draft_model != nullptr || s->model->has_dflash2() || s->model->has_gemma4_assistant());
         info.has_recurrent_state = s->model->has_recurrent_state();
         info.has_vision = s->model->has_vision();
+        info.has_audio = s->model->has_audio();
         info.max_seq_len = s->model->kv_cache().max_seq_len();
         info.max_kv_slots = s->session_cache ? cfg_.max_kv_slots : 1u;
         info.cross_device_cuts = plan.cross_device_cuts;
@@ -180,7 +181,7 @@ StatusOr<GenerationResult> FleetScheduler::run_generation(GenerationRequest req)
 
     // Continuous batching fast path when enabled (--max-batch-size > 1) and no pinned session_id
     // requires persistent multi-turn SessionCache retention.
-    if (slot->batch_scheduler && req.session_id.empty() && req.images.empty()) {
+    if (slot->batch_scheduler && req.session_id.empty() && req.images.empty() && req.audios.empty() && req.videos.empty()) {
         requests_total_.fetch_add(1, std::memory_order_relaxed);
         requests_active_.fetch_add(1, std::memory_order_relaxed);
         req.model_id = slot->id;
@@ -486,7 +487,8 @@ StatusOr<GenerationResult> FleetScheduler::execute_generation(ModelSlot& slot,
 
     // Native built-in MTP speculative decoding path (Qwen4-35B & NemoChonk-Nano-95B on TP=2)!
     // Supports both exact greedy (temperature == 0) and exact lossless speculative rejection sampling (temperature > 0).
-    if (req.images.empty() && model.has_mtp() && !req.grammar && !req.sampler.has_penalties()) {
+    const bool has_multimodal = !req.images.empty() || !req.audios.empty() || !req.videos.empty();
+    if (!has_multimodal && model.has_mtp() && !req.grammar && !req.sampler.has_penalties()) {
         if (slot.session_cache) {
             Status pst = slot.session_cache->prepare_for_untracked_generate(model);
             if (!pst) return pst;
@@ -541,7 +543,7 @@ StatusOr<GenerationResult> FleetScheduler::execute_generation(ModelSlot& slot,
     }
 
     // Heterogeneous speculative decoding path when slot has a draft model, greedy sampling, and no grammar.
-    if (req.images.empty() && slot.draft_model && req.sampler.temperature <= 0.0f && !req.grammar) {
+    if (!has_multimodal && slot.draft_model && req.sampler.temperature <= 0.0f && !req.grammar) {
         SpeculativeDecoder spec(model, *slot.draft_model, slot.draft_k);
         GenerationResult res;
         res.model_id = slot.id;
@@ -596,7 +598,7 @@ StatusOr<GenerationResult> FleetScheduler::execute_generation(ModelSlot& slot,
     // Qwen4 blk.40 GPU-MTP + Hybrid Suffix, NemoChonk Lossless Suffix):
     // Activates whenever no external draft model, grammar, or multi-session pin is requested.
     const bool use_native_spec =
-        req.images.empty() && !slot.draft_model && req.session_id.empty() && !req.grammar &&
+        !has_multimodal && !slot.draft_model && req.session_id.empty() && !req.grammar &&
         !req.sampler.has_penalties() && max_toks > 1u &&
         (model.has_dflash2() ||
          model.has_gemma4_assistant() ||
@@ -664,15 +666,18 @@ StatusOr<GenerationResult> FleetScheduler::execute_generation(ModelSlot& slot,
     bool ckpt_saved = false;
     std::vector<float> cur_logits;
 
-    if (!req.images.empty()) {
-        if (!model.has_vision()) {
+    if (has_multimodal) {
+        if ((!req.images.empty() || !req.videos.empty()) && !model.has_vision()) {
             return Status::invalid_argument("Model '" + slot.id + "' has no vision encoder loaded");
+        }
+        if (!req.audios.empty() && !model.has_audio()) {
+            return Status::invalid_argument("Model '" + slot.id + "' has no audio encoder loaded");
         }
         if (slot.session_cache) {
             Status pst = slot.session_cache->prepare_for_untracked_generate(model);
             if (!pst) return pst;
         }
-        auto mm_or = model.prepare_multimodal_prompt(req.prompt_text, req.images, true);
+        auto mm_or = model.prepare_multimodal_prompt(req.prompt_text, req.images, true, req.audios, req.videos);
         if (!mm_or) return mm_or.status();
         model.reset_kv();
         model.reset_recurrent_state();

@@ -2589,6 +2589,28 @@ StatusOr<std::unique_ptr<TransformerModel>> TransformerModel::load(
             }
         }
     }
+    if (AudioEncoder::archive_has_audio_tower(archive)) {
+        std::size_t aud_bytes = 0u;
+        for (const auto& [tn, wt] : archive.tensors) {
+            if (is_audio_tensor_name(tn)) aud_bytes += wt.nbytes;
+        }
+        Device* adev = plan.embed_device;
+        if (adev && adev->info().kind != DeviceKind::Cpu) {
+            const std::size_t free_b = adev->query_free_mem_bytes();
+            if (free_b > 0u && free_b < aud_bytes + (256ull << 20)) {
+                adev = nullptr;
+            }
+        }
+        if (adev) {
+            auto aenc_or = AudioEncoder::load_embedded(archive, *adev);
+            if (aenc_or) {
+                model->audio_encoder_ = std::move(*aenc_or);
+            } else {
+                SI_LOG_WARN("Embedded AudioEncoder load skipped on %s: %s",
+                            adev->info().id.c_str(), aenc_or.status().message().c_str());
+            }
+        }
+    }
 
     return model;
 }
@@ -5402,6 +5424,44 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
     if (seq_q == 0 || !cur_dev || !h_buf) {
         return Status::invalid_argument("forward_trunk_from_embeddings() requires non-empty hidden state");
     }
+
+    // Gemma 3 / Gemma 4 Unified bidirectional attention over contiguous image/audio/video spans
+    // (matches HF modeling_gemma4_unified.py use_bidirectional_attention="vision" covering both
+    // mm_token_type_ids == 1 [vision] and == 2 [audio]).
+    std::vector<std::pair<uint32_t, uint32_t>> mm_bidir_spans;
+    if (seq_q > 1u && cfg_.is_causal_attn() && tokens.size() == seq_q &&
+        (has_vision() || has_audio()) &&
+        (cfg_.arch == "gemma4" || cfg_.arch == "gemma3" || cfg_.arch == "gemma4_unified")) {
+        auto resolve_mm = [&](int32_t a, int32_t b, std::initializer_list<std::string_view> names) -> int32_t {
+            if (a >= 0) return a;
+            if (b >= 0) return b;
+            if (tokenizer_.valid()) {
+                for (std::string_view nm : names) {
+                    const int32_t id = tokenizer_.token_to_id(nm);
+                    if (id >= 0) return id;
+                }
+            }
+            return -1;
+        };
+        const int32_t img_id = resolve_mm(vision_encoder_ ? vision_encoder_->config().image_token_id : -1,
+                                          cfg_.vision.image_token_id, {"<|image|>", "<image_soft_token>"});
+        const int32_t aud_id = resolve_mm(audio_encoder_ ? audio_encoder_->config().audio_token_id : -1,
+                                          cfg_.audio.audio_token_id, {"<|audio|>", "<audio_soft_token>"});
+        const int32_t vid_id = resolve_mm(-1, -1, {"<|video|>"});
+        auto is_mm_tok = [&](int32_t t) noexcept -> bool {
+            return (img_id >= 0 && t == img_id) || (aud_id >= 0 && t == aud_id) || (vid_id >= 0 && t == vid_id);
+        };
+        uint32_t i = 0;
+        while (i < seq_q) {
+            if (is_mm_tok(tokens[i])) {
+                const uint32_t start = i;
+                while (i < seq_q && is_mm_tok(tokens[i])) ++i;
+                if (i - start > 1u) mm_bidir_spans.emplace_back(start, i);
+            } else {
+                ++i;
+            }
+        }
+    }
     if (cfg_.is_inkling2()) {
         return forward_inkling2_trunk(cur_dev, std::move(h_buf), seq_q, pos_offset);
     }
@@ -7386,6 +7446,26 @@ StatusOr<std::pair<Device*, BufferPtr>> TransformerModel::forward_trunk_from_emb
                                                       .sliding_window = cfg_.is_causal_attn() ? eff_sw : 0u,
                                                       .logit_softcap = cfg_.attn_logit_softcapping,
                                                       .kv_dtype = kv_cache_.kv_dtype()}))) return st;
+                        if (!mm_bidir_spans.empty()) {
+                            const std::size_t row_b = static_cast<std::size_t>(Q_dim) * sizeof(float);
+                            for (const auto& [sp_s, sp_e] : mm_bidir_spans) {
+                                const uint32_t sp_len = sp_e - sp_s;
+                                const std::size_t sp_b = static_cast<std::size_t>(sp_len) * row_b;
+                                auto qs_or = ensure_scratch(adev, asc.gate, sp_b);
+                                auto os_or = ensure_scratch(adev, asc.up, sp_b);
+                                if (!qs_or || !os_or) return Status::out_of_memory("mm bidir attn scratch failed");
+                                if (!(st = transfer_buffer(adev, *q_buf, static_cast<std::size_t>(sp_s) * row_b, adev, **qs_or, 0, sp_b))) return st;
+                                if (!(st = adev.op_attention(as, **qs_or, kv_cache_.k_buffer(kv_layer), kv_cache_.v_buffer(kv_layer), **os_or,
+                                                             {.seq_q = sp_len, .seq_kv = pos_offset + sp_e,
+                                                              .n_heads = cfg_.num_heads, .n_kv_heads = layer_kvh,
+                                                              .head_dim = layer_hd, .pos_offset = pos_offset + sp_s,
+                                                              .scale = cfg_.attn_scale, .causal = false,
+                                                              .sliding_window = eff_sw,
+                                                              .logit_softcap = cfg_.attn_logit_softcapping,
+                                                              .kv_dtype = kv_cache_.kv_dtype()}))) return st;
+                                if (!(st = transfer_buffer(adev, **os_or, 0, adev, *attn_out, static_cast<std::size_t>(sp_s) * row_b, sp_b))) return st;
+                            }
+                        }
                     }
                 }
                 tp_mark(adev, tp_attn_sdpa_ms);
@@ -9556,34 +9636,35 @@ StatusOr<std::vector<float>> TransformerModel::forward_embeddings(
 StatusOr<TransformerModel::MultimodalPrompt> TransformerModel::prepare_multimodal_prompt(
     std::string_view prompt_text,
     const std::vector<RgbImage>& images,
-    bool add_bos) {
-    if (!vision_encoder_) {
+    bool add_bos,
+    const std::vector<AudioClip>& audios,
+    const std::vector<std::vector<RgbImage>>& videos) {
+    const uint32_t H = cfg_.hidden_size;
+    const bool need_vision = !images.empty() || !videos.empty();
+    const bool need_audio = !audios.empty();
+    if (need_vision && !vision_encoder_) {
         return Status::invalid_argument("Model has no VisionEncoder attached");
     }
-    const uint32_t H = cfg_.hidden_size;
-    const auto& vcfg = vision_encoder_->config();
-    if (vcfg.projection_dim > 0u && vcfg.projection_dim != H) {
-        return Status::invalid_argument("VisionEncoder projection_dim (" + std::to_string(vcfg.projection_dim) +
-                                        ") does not match LLM hidden_size (" + std::to_string(H) + ")");
+    if (need_audio && !audio_encoder_) {
+        return Status::invalid_argument("Model has no AudioEncoder attached");
     }
-
-    // Split prompt_text on "<image>" placeholders; if none exist, prepend images before prompt_text.
-    static constexpr std::string_view kMarker = "<image>";
-    std::vector<std::string_view> segments;
-    std::size_t pos = 0;
-    while (pos <= prompt_text.size()) {
-        const std::size_t hit = prompt_text.find(kMarker, pos);
-        if (hit == std::string_view::npos) {
-            segments.push_back(prompt_text.substr(pos));
-            break;
+    if (need_vision) {
+        const auto& vcfg = vision_encoder_->config();
+        if (vcfg.projection_dim > 0u && vcfg.projection_dim != H) {
+            return Status::invalid_argument("VisionEncoder projection_dim (" + std::to_string(vcfg.projection_dim) +
+                                            ") does not match LLM hidden_size (" + std::to_string(H) + ")");
         }
-        segments.push_back(prompt_text.substr(pos, hit - pos));
-        pos = hit + kMarker.size();
     }
-    const bool has_markers = (segments.size() > 1u);
+    if (need_audio) {
+        const auto& acfg = audio_encoder_->config();
+        if (acfg.projection_dim > 0u && acfg.projection_dim != H) {
+            return Status::invalid_argument("AudioEncoder projection_dim (" + std::to_string(acfg.projection_dim) +
+                                            ") does not match LLM hidden_size (" + std::to_string(H) + ")");
+        }
+    }
 
-    auto resolve_tok = [&](int32_t vc_id, int32_t cfg_id, std::initializer_list<std::string_view> names) -> int32_t {
-        if (vc_id >= 0 && static_cast<uint32_t>(vc_id) < cfg_.vocab_size) return vc_id;
+    auto resolve_tok = [&](int32_t c_id, int32_t cfg_id, std::initializer_list<std::string_view> names) -> int32_t {
+        if (c_id >= 0 && static_cast<uint32_t>(c_id) < cfg_.vocab_size) return c_id;
         if (cfg_id >= 0 && static_cast<uint32_t>(cfg_id) < cfg_.vocab_size) return cfg_id;
         if (tokenizer_.valid()) {
             for (std::string_view nm : names) {
@@ -9594,14 +9675,26 @@ StatusOr<TransformerModel::MultimodalPrompt> TransformerModel::prepare_multimoda
         return -1;
     };
 
+    const VisionConfig empty_vcfg{};
+    const AudioConfig empty_acfg{};
+    const VisionConfig& vcfg = vision_encoder_ ? vision_encoder_->config() : empty_vcfg;
+    const AudioConfig& acfg = audio_encoder_ ? audio_encoder_->config() : empty_acfg;
+
     const int32_t img_tok = resolve_tok(vcfg.image_token_id, cfg_.vision.image_token_id,
                                         {"[IMG]", "<|image_pad|>", "<|image|>", "<image_soft_token>", "<|vision_pad|>"});
+    const int32_t vid_tok = resolve_tok(-1, -1, {"<|video_pad|>", "<|video|>"});
     const int32_t brk_tok = resolve_tok(vcfg.image_break_token_id, cfg_.vision.image_break_token_id, {"[IMG_BREAK]"});
     const int32_t end_tok = resolve_tok(vcfg.image_end_token_id, cfg_.vision.image_end_token_id, {"[IMG_END]"});
     const int32_t vs_tok  = resolve_tok(vcfg.vision_start_token_id, cfg_.vision.vision_start_token_id,
                                         {"<|vision_start|>", "<|image>", "<start_of_image>"});
     const int32_t ve_tok  = resolve_tok(vcfg.vision_end_token_id, cfg_.vision.vision_end_token_id,
                                         {"<|vision_end|>", "<image|>", "<end_of_image>"});
+    const int32_t boa_tok = resolve_tok(acfg.boa_token_id, cfg_.audio.boa_token_id,
+                                        {"<|audio>", "<start_of_audio>", "<|audio_start|>"});
+    const int32_t aud_tok = resolve_tok(acfg.audio_token_id, cfg_.audio.audio_token_id,
+                                        {"<|audio|>", "<audio_soft_token>", "<|AUDIO|>"});
+    const int32_t eoa_tok = resolve_tok(acfg.eoa_token_id, cfg_.audio.eoa_token_id,
+                                        {"<audio|>", "<end_of_audio>", "<|audio_end|>"});
 
     MultimodalPrompt out;
     auto append_token_ids = [&](std::span<const int32_t> tids) -> Status {
@@ -9626,14 +9719,13 @@ StatusOr<TransformerModel::MultimodalPrompt> TransformerModel::prepare_multimoda
         }
         return append_token_ids(ids);
     };
-    auto append_image = [&](const RgbImage& img) -> Status {
-        auto enc_or = vision_encoder_->encode_image(img);
-        if (!enc_or) return enc_or.status();
-        const auto& enc = *enc_or;
-        const int32_t fill_tok = (img_tok >= 0) ? img_tok : 0;
+    auto splice_encoded_visual = [&](const EncodedImage& enc, bool is_video) -> Status {
+        const int32_t fill_tok = is_video
+            ? ((vid_tok >= 0) ? vid_tok : ((img_tok >= 0) ? img_tok : 0))
+            : ((img_tok >= 0) ? img_tok : 0);
+        uint32_t& counter = is_video ? out.video_tokens : out.vision_tokens;
 
         if (vcfg.family == ModelConfig::VisionFamily::Pixtral) {
-            // Pixtral / NemoChonk-Nano: emit row-by-row visual tokens + [IMG_BREAK] / [IMG_END]
             const uint32_t gh = (enc.grid_h > 0u) ? enc.grid_h : 1u;
             const uint32_t gw = (enc.grid_w > 0u) ? enc.grid_w : enc.num_tokens;
             for (uint32_t r = 0u; r < gh; ++r) {
@@ -9643,7 +9735,7 @@ StatusOr<TransformerModel::MultimodalPrompt> TransformerModel::prepare_multimoda
                                       enc.embeddings.begin() + row_off,
                                       enc.embeddings.begin() + row_off + row_cnt * H);
                 out.tokens.insert(out.tokens.end(), row_cnt, fill_tok);
-                out.vision_tokens += static_cast<uint32_t>(row_cnt);
+                counter += static_cast<uint32_t>(row_cnt);
                 if (r + 1u < gh) {
                     Status st = append_single_tok(brk_tok);
                     if (!st) return st;
@@ -9652,51 +9744,111 @@ StatusOr<TransformerModel::MultimodalPrompt> TransformerModel::prepare_multimoda
                     if (!st) return st;
                 }
             }
-        } else if (vcfg.family == ModelConfig::VisionFamily::QwenVL ||
-                   vcfg.family == ModelConfig::VisionFamily::Siglip ||
-                   vcfg.family == ModelConfig::VisionFamily::Gemma4Unified) {
-            // Qwen2.5/3/3.5/4-VL & Gemma3/4 SigLIP: <|vision_start|> + visual rows (image_token_id for PLE!) + <|vision_end|>
+        } else if (vcfg.family == ModelConfig::VisionFamily::Clip ||
+                   vcfg.family == ModelConfig::VisionFamily::DeepSeek4V) {
+            out.embeddings.insert(out.embeddings.end(), enc.embeddings.begin(), enc.embeddings.end());
+            out.tokens.insert(out.tokens.end(), enc.num_tokens, fill_tok);
+            counter += enc.num_tokens;
+        } else {
             Status st = append_single_tok(vs_tok);
             if (!st) return st;
             out.embeddings.insert(out.embeddings.end(), enc.embeddings.begin(), enc.embeddings.end());
             out.tokens.insert(out.tokens.end(), enc.num_tokens, fill_tok);
-            out.vision_tokens += enc.num_tokens;
+            counter += enc.num_tokens;
             if (!(st = append_single_tok(ve_tok))) return st;
-        } else {
-            // CLIP / LLaVA: direct splice
-            out.embeddings.insert(out.embeddings.end(), enc.embeddings.begin(), enc.embeddings.end());
-            out.tokens.insert(out.tokens.end(), enc.num_tokens, fill_tok);
-            out.vision_tokens += enc.num_tokens;
         }
         return Status::ok();
     };
+    auto append_image = [&](const RgbImage& img) -> Status {
+        auto enc_or = vision_encoder_->encode_image(img);
+        if (!enc_or) return enc_or.status();
+        return splice_encoded_visual(*enc_or, false);
+    };
+    auto append_video = [&](const std::vector<RgbImage>& frames) -> Status {
+        if (frames.empty()) return Status::invalid_argument("Empty video frame sequence");
+        if (vcfg.temporal_patch_size < 2u) {
+            // Image-native encoders (Gemma4Unified, Pixtral, MuseGlimmer, Llama4, DeepSeek4V, InternVL, SigLIP, CLIP):
+            // wrap each frame with its own vision delimiter so the LLM distinguishes individual frames.
+            for (const auto& f : frames) {
+                auto enc_or = vision_encoder_->encode_image(f);
+                if (!enc_or) return enc_or.status();
+                Status st = splice_encoded_visual(*enc_or, true);
+                if (!st) return st;
+            }
+            return Status::ok();
+        }
+        auto enc_or = vision_encoder_->encode_video(frames);
+        if (!enc_or) return enc_or.status();
+        return splice_encoded_visual(*enc_or, true);
+    };
+    auto append_audio = [&](const AudioClip& clip) -> Status {
+        auto enc_or = audio_encoder_->encode_audio(clip);
+        if (!enc_or) return enc_or.status();
+        const auto& enc = *enc_or;
+        const int32_t fill_tok = (aud_tok >= 0) ? aud_tok : 0;
+        Status st = append_single_tok(boa_tok);
+        if (!st) return st;
+        out.embeddings.insert(out.embeddings.end(), enc.embeddings.begin(), enc.embeddings.end());
+        out.tokens.insert(out.tokens.end(), enc.num_tokens, fill_tok);
+        out.audio_tokens += enc.num_tokens;
+        return append_single_tok(eoa_tok);
+    };
+
+    // Scan prompt_text for "<image>", "<audio>", and "<video>" markers in order
+    enum class MarkerKind { None, Image, Audio, Video };
+    static constexpr std::string_view kImgM = "<image>";
+    static constexpr std::string_view kAudM = "<audio>";
+    static constexpr std::string_view kVidM = "<video>";
+
+    struct Chunk { std::string_view text; MarkerKind after = MarkerKind::None; };
+    std::vector<Chunk> chunks;
+    std::size_t pos = 0;
+    bool has_markers = false;
+    while (pos <= prompt_text.size()) {
+        const std::size_t hi = prompt_text.find(kImgM, pos);
+        const std::size_t ha = prompt_text.find(kAudM, pos);
+        const std::size_t hv = prompt_text.find(kVidM, pos);
+        std::size_t best = std::string_view::npos;
+        MarkerKind kind = MarkerKind::None;
+        std::size_t mlen = 0;
+        if (hi < best) { best = hi; kind = MarkerKind::Image; mlen = kImgM.size(); }
+        if (ha < best) { best = ha; kind = MarkerKind::Audio; mlen = kAudM.size(); }
+        if (hv < best) { best = hv; kind = MarkerKind::Video; mlen = kVidM.size(); }
+        if (best == std::string_view::npos) {
+            chunks.push_back({prompt_text.substr(pos), MarkerKind::None});
+            break;
+        }
+        has_markers = true;
+        chunks.push_back({prompt_text.substr(pos, best - pos), kind});
+        pos = best + mlen;
+    }
 
     if (!has_markers) {
-        // Prepend BOS (if requested), then all images, then full prompt text
         if (add_bos && cfg_.bos_token_id >= 0 && tokenizer_.valid()) {
             Status st = append_single_tok(cfg_.bos_token_id);
             if (!st) return st;
         }
-        for (const auto& img : images) {
-            Status st = append_image(img);
-            if (!st) return st;
-        }
+        for (const auto& img : images) { Status st = append_image(img); if (!st) return st; }
+        for (const auto& vid : videos) { Status st = append_video(vid); if (!st) return st; }
+        for (const auto& aud : audios) { Status st = append_audio(aud); if (!st) return st; }
         Status st = append_text(prompt_text, false);
         if (!st) return st;
     } else {
-        std::size_t img_i = 0;
-        for (std::size_t si = 0; si < segments.size(); ++si) {
-            Status st = append_text(segments[si], (si == 0u) && add_bos);
+        std::size_t img_i = 0, aud_i = 0, vid_i = 0;
+        for (std::size_t ci = 0; ci < chunks.size(); ++ci) {
+            Status st = append_text(chunks[ci].text, (ci == 0u) && add_bos);
             if (!st) return st;
-            if (si + 1u < segments.size() && img_i < images.size()) {
-                st = append_image(images[img_i++]);
-                if (!st) return st;
+            if (chunks[ci].after == MarkerKind::Image && img_i < images.size()) {
+                if (!(st = append_image(images[img_i++]))) return st;
+            } else if (chunks[ci].after == MarkerKind::Audio && aud_i < audios.size()) {
+                if (!(st = append_audio(audios[aud_i++]))) return st;
+            } else if (chunks[ci].after == MarkerKind::Video && vid_i < videos.size()) {
+                if (!(st = append_video(videos[vid_i++]))) return st;
             }
         }
-        while (img_i < images.size()) {
-            Status st = append_image(images[img_i++]);
-            if (!st) return st;
-        }
+        while (img_i < images.size()) { Status st = append_image(images[img_i++]); if (!st) return st; }
+        while (vid_i < videos.size()) { Status st = append_video(videos[vid_i++]); if (!st) return st; }
+        while (aud_i < audios.size()) { Status st = append_audio(audios[aud_i++]); if (!st) return st; }
     }
 
     out.total_tokens = static_cast<uint32_t>(out.tokens.size());

@@ -40,7 +40,17 @@ inline bool is_vision_tensor_name(std::string_view name) noexcept {
            name.rfind("multi_modal_projector.", 0) == 0 ||
            name.rfind("model.multi_modal_projector.", 0) == 0 ||
            name.rfind("model.embed_vision.", 0) == 0 ||
-           name.rfind("model.vision_embedder.", 0) == 0;
+           name.rfind("model.vision_embedder.", 0) == 0 ||
+           name.rfind("model.vision_adapter.", 0) == 0 ||
+           name.rfind("model.vision_projection.", 0) == 0;
+}
+
+inline bool is_audio_tensor_name(std::string_view name) noexcept {
+    return name.rfind("a.", 0) == 0 ||
+           name.rfind("model.embed_audio.", 0) == 0 ||
+           name.rfind("model.audio_", 0) == 0 ||
+           name.rfind("audio_tower.", 0) == 0 ||
+           name.rfind("audio_projector.", 0) == 0;
 }
 
 inline const char* model_format_name(ModelFormat fmt) noexcept {
@@ -289,7 +299,11 @@ struct ModelConfig {
     std::string default_rerank_instruction; // Optional default rerank instruction (Qwen3-Reranker)
 
     // Unified multimodal Vision Tower configuration (CLIP, SigLIP/Gemma3-4, Pixtral/NemoChonk, Qwen2.5/3/3.5/4-VL)
-    enum class VisionFamily : uint8_t { None = 0, Clip = 1, Siglip = 2, Pixtral = 3, QwenVL = 4, Gemma4Unified = 5 };
+    enum class VisionFamily : uint8_t {
+        None = 0, Clip = 1, Siglip = 2, Pixtral = 3, QwenVL = 4, Gemma4Unified = 5,
+        MuseGlimmer = 6, Llama4 = 7, Glm4V = 8, DeepSeek4V = 9, MiniMaxM3V = 10, InternVL = 11
+    };
+    enum class AudioFamily : uint8_t { None = 0, Gemma4Unified = 1, WhisperMel = 2 };
     struct VisionTowerConfig {
         VisionFamily family = VisionFamily::None;
         uint32_t depth = 0;
@@ -305,6 +319,8 @@ struct ModelConfig {
         uint32_t out_hidden_size = 0;
         uint32_t num_position_embeddings = 0;
         uint32_t max_soft_tokens = 280;
+        uint32_t sparse_factor = 4;
+        uint32_t window_size = 8;
         float eps = 1e-6f;
         float rope_theta = 10000.0f;
         float image_mean[3] = {0.48145466f, 0.4578275f, 0.40821073f};
@@ -327,6 +343,27 @@ struct ModelConfig {
         }
     };
     VisionTowerConfig vision{};
+
+    struct AudioTowerConfig {
+        AudioFamily family = AudioFamily::None;
+        uint32_t sample_rate = 16000;
+        uint32_t samples_per_token = 640;
+        uint32_t hidden_size = 0;
+        uint32_t intermediate_size = 0;
+        uint32_t depth = 0;
+        uint32_t num_heads = 0;
+        uint32_t n_mels = 128;
+        uint32_t max_audio_tokens = 750;
+        uint32_t out_hidden_size = 0;
+        float eps = 1e-6f;
+        int32_t boa_token_id = -1;
+        int32_t audio_token_id = -1;
+        int32_t eoa_token_id = -1;
+        bool enabled() const noexcept {
+            return family != AudioFamily::None && (hidden_size > 0u || samples_per_token > 0u);
+        }
+    };
+    AudioTowerConfig audio{};
 
     int32_t bos_token_id = 1;
     int32_t eos_token_id = 2;

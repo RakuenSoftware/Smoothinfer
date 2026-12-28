@@ -28,6 +28,7 @@
 #include "arch/gemma4_assistant.h"
 #include "runtime/qwen4_ple.h"
 #include "runtime/sampler.h"
+#include "runtime/audio.h"
 #include "runtime/vision.h"
 #include "smoothinfer/hal.h"
 #include "smoothinfer/status.h"
@@ -198,25 +199,32 @@ public:
     // Looks up token embeddings [tokens.size(), hidden_size] in F32 (for multimodal splicing).
     StatusOr<std::vector<float>> lookup_embeddings(std::span<const int32_t> tokens);
 
-    // Multimodal VisionEncoder attachment (auto-loaded for embedded towers or attached via --mmproj).
+    // Multimodal VisionEncoder & AudioEncoder attachment (auto-loaded or attached via --mmproj).
     bool has_vision() const noexcept { return vision_encoder_ != nullptr; }
     VisionEncoder* vision_encoder() const noexcept { return vision_encoder_.get(); }
     void set_vision_encoder(std::unique_ptr<VisionEncoder> enc) noexcept { vision_encoder_ = std::move(enc); }
 
+    bool has_audio() const noexcept { return audio_encoder_ != nullptr; }
+    AudioEncoder* audio_encoder() const noexcept { return audio_encoder_.get(); }
+    void set_audio_encoder(std::unique_ptr<AudioEncoder> enc) noexcept { audio_encoder_ = std::move(enc); }
+
     struct MultimodalPrompt {
         std::vector<float> embeddings;  // [total_tokens * hidden_size] F32
-        std::vector<int32_t> tokens;    // Synthetic token IDs (image_token_id at visual rows for PLE!)
+        std::vector<int32_t> tokens;    // Synthetic token IDs (image/audio/video token IDs for PLE!)
         uint32_t total_tokens = 0;
         uint32_t vision_tokens = 0;
+        uint32_t audio_tokens = 0;
+        uint32_t video_tokens = 0;
     };
 
-    // Encodes images through the attached VisionEncoder and splices per-family visual embeddings
-    // (Pixtral [IMG]/[IMG_BREAK]/[IMG_END], Qwen-VL <|vision_start|>/<|image_pad|>/<|vision_end|>,
-    // SigLIP/Gemma boi/eoi, CLIP/LLaVA) at each "<image>" marker (or prepended if no marker).
+    // Encodes images, audio clips, and multi-frame video sequences through attached VisionEncoder /
+    // AudioEncoder and splices per-family embeddings at "<image>", "<audio>", "<video>" markers.
     StatusOr<MultimodalPrompt> prepare_multimodal_prompt(
         std::string_view prompt_text,
         const std::vector<RgbImage>& images,
-        bool add_bos = true);
+        bool add_bos = true,
+        const std::vector<AudioClip>& audios = {},
+        const std::vector<std::vector<RgbImage>>& videos = {});
 
     // Runs prefill/decode directly on F32 input embeddings [seq_q * hidden_size] (e.g. spliced
     // text + VisionEncoder visual patch tokens), returning F32 logits[vocab_size] for the last token.
@@ -1294,6 +1302,7 @@ private:
     int32_t resolve_task_id(std::string_view task) const noexcept;
 
     std::unique_ptr<VisionEncoder> vision_encoder_;
+    std::unique_ptr<AudioEncoder> audio_encoder_;
     WeightBuf output_norm_;
     std::vector<float> output_attn_res_q_;
     std::vector<float> output_attn_res_norm_;
