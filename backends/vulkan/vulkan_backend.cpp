@@ -62,6 +62,7 @@
 #include "rope_spv.hpp"
 #include "scale_bias_add_spv.hpp"
 #include "hc_ops_spv.hpp"
+#include "hc_fused_q8_0_spv.hpp"
 #include "moe_topk_softmax_spv.hpp"
 #include "moe_gate_up_act_nvfp4_spv.hpp"
 #include "moe_down_reduce_nvfp4_spv.hpp"
@@ -227,6 +228,11 @@ public:
             moe_top_ids_.reset();
             moe_top_w_.reset();
             moe_act_.reset();
+            shexp_top_ids_.reset();
+            shexp_top_w_.reset();
+            shexp_act_.reset();
+            hc_n_.reset();
+            hc_lo_.reset();
             {
                 std::lock_guard<std::mutex> lock(queue_mutex_);
                 (void)flush_batch_locked();
@@ -284,6 +290,8 @@ public:
             destroy_pipeline(pipe_embedding_);
             destroy_pipeline(pipe_scale_bias_add_);
             destroy_pipeline(pipe_hc_ops_);
+            destroy_pipeline(pipe_hc_down_inj_split_q8_0_);
+            destroy_pipeline(pipe_hc_up_mix_q8_0_);
             destroy_pipeline(pipe_moe_topk_softmax_);
             destroy_pipeline(pipe_moe_gate_up_act_nvfp4_);
             destroy_pipeline(pipe_moe_down_reduce_nvfp4_);
@@ -603,7 +611,7 @@ public:
             if (!(st = create_pipeline(spirv::gemm_quant_q8_0_spv, spirv::gemm_quant_q8_0_spv_words, 3, 24, pipe_gemm_quant_q8_0_shortk_, gemv_sg_, {{1u, gemv_sg_}, {2u, 1u}}))) return st;
             if (!(st = create_pipeline(spirv::gemm_quant_q4_k_spv, spirv::gemm_quant_q4_k_spv_words, 3, 24, pipe_gemm_quant_q4_k_, gemv_sg_, {{1u, gemv_sg_}}))) return st;
             if (!(st = create_pipeline(spirv::gemm_quant_q5_k_spv, spirv::gemm_quant_q5_k_spv_words, 3, 24, pipe_gemm_quant_q5_k_, gemv_sg_, {{1u, gemv_sg_}}))) return st;
-            if (!(st = create_pipeline(spirv::gemm_quant_q6_k_spv, spirv::gemm_quant_q6_k_spv_words, 3, 24, pipe_gemm_quant_q6_k_, mrow_sg_, {{1u, mrow_sg_}}))) return st;
+            if (!(st = create_pipeline(spirv::gemm_quant_q6_k_spv, spirv::gemm_quant_q6_k_spv_words, 3, 24, pipe_gemm_quant_q6_k_, gemv_sg_, {{1u, gemv_sg_}}))) return st;
             if (!(st = create_pipeline(spirv::gemm_quant_nvfp4_spv, spirv::gemm_quant_nvfp4_spv_words, 3, 24, pipe_gemm_quant_nvfp4_, gemv_sg_, {{1u, gemv_sg_}}))) return st;
             if (!(st = create_pipeline(spirv::gemm_quant_iq3_xxs_spv, spirv::gemm_quant_iq3_xxs_spv_words, 4, 24, pipe_gemm_quant_iq3_xxs_, gemv_sg_, {{1u, gemv_sg_}}))) return st;
             if (!(st = create_pipeline(spirv::gemm_quant_iq4_xs_spv, spirv::gemm_quant_iq4_xs_spv_words, 3, 24, pipe_gemm_quant_iq4_xs_, gemv_sg_, {{1u, gemv_sg_}}))) return st;
@@ -689,7 +697,11 @@ public:
         if (!(st = create_pipeline(spirv::qk_norm_rope_kv_store_spv, spirv::qk_norm_rope_kv_store_spv_words, 7, 40, pipe_qk_norm_rope_kv_store_, w32))) return st;
         if (!(st = create_pipeline(spirv::embedding_spv, spirv::embedding_spv_words, 4, 20, pipe_embedding_))) return st;
         if (!(st = create_pipeline(spirv::scale_bias_add_spv, spirv::scale_bias_add_spv_words, 2, 16, pipe_scale_bias_add_))) return st;
-        if (!(st = create_pipeline(spirv::hc_ops_spv, spirv::hc_ops_spv_words, 4, 28, pipe_hc_ops_))) return st;
+        if (!(st = create_pipeline(spirv::hc_ops_spv, spirv::hc_ops_spv_words, 5, 28, pipe_hc_ops_))) return st;
+        if (has_fast_sg_gemv_) {
+            if (!(st = create_pipeline(spirv::hc_fused_q8_0_spv, spirv::hc_fused_q8_0_spv_words, 4, 16, pipe_hc_down_inj_split_q8_0_, gemv_sg_, {{1u, gemv_sg_}, {2u, 0u}}))) return st;
+            if (!(st = create_pipeline(spirv::hc_fused_q8_0_spv, spirv::hc_fused_q8_0_spv_words, 4, 16, pipe_hc_up_mix_q8_0_, gemv_sg_, {{1u, gemv_sg_}, {2u, 1u}}))) return st;
+        }
         const bool has_moe_topk =
             create_pipeline(spirv::moe_topk_softmax_spv, spirv::moe_topk_softmax_spv_words,
                             4, 28, pipe_moe_topk_softmax_, w32).is_ok();
@@ -1762,13 +1774,13 @@ public:
         if (p.tokens == 0u || p.hidden_dim == 0u || p.hc_count == 0u) return Status::ok();
         struct Push { uint32_t mode, p0, p1, p2, p3, flags; float eps; } pc{0u, p.tokens, p.hidden_dim, p.hc_count, 0u, 0u, 0.0f};
         const uint32_t total = p.tokens * p.hc_count * p.hidden_dim;
-        return dispatch_compute(pipe_hc_ops_, {&x, &x, &h, &h}, &pc, sizeof(pc), (total + 255u) / 256u, 1u, 1u, 1u << 2);
+        return dispatch_compute(pipe_hc_ops_, {&x, &x, &h, &h, &x}, &pc, sizeof(pc), (total + 255u) / 256u, 1u, 1u, 1u << 2);
     }
 
     Status op_hc_norm(Stream&, const Buffer& h, const Buffer& w, Buffer& n_out, const HcParams& p) override {
         if (p.tokens == 0u || p.hidden_dim == 0u || p.hc_count == 0u) return Status::ok();
         struct Push { uint32_t mode, p0, p1, p2, p3, flags; float eps; } pc{1u, p.tokens, p.hidden_dim, p.hc_count, p.add_one ? 1u : 0u, 0u, p.eps};
-        return dispatch_compute(pipe_hc_ops_, {&h, &w, &n_out, &n_out}, &pc, sizeof(pc), p.tokens * p.hc_count, 1u, 1u, 1u << 2);
+        return dispatch_compute(pipe_hc_ops_, {&h, &w, &n_out, &n_out, &h}, &pc, sizeof(pc), p.tokens * p.hc_count, 1u, 1u, 1u << 2);
     }
 
     Status op_hc_split_gate(Stream&, const Buffer& lo_inj, Buffer& lo, Buffer* inj, const HcParams& p) override {
@@ -1778,28 +1790,67 @@ public:
         struct Push { uint32_t mode, p0, p1, p2, p3, flags; float eps; } pc{2u, p.tokens, p.hidden_dim, p.hc_count, p.low_rank, inj ? 1u : 0u, 0.0f};
         const uint32_t total = p.tokens * in_stride;
         const uint32_t wmask = inj ? ((1u << 2) | (1u << 3)) : (1u << 2);
-        return dispatch_compute(pipe_hc_ops_, {&lo_inj, &lo_inj, &lo, inj ? inj : &lo}, &pc, sizeof(pc), (total + 255u) / 256u, 1u, 1u, wmask);
+        return dispatch_compute(pipe_hc_ops_, {&lo_inj, &lo_inj, &lo, inj ? inj : &lo, &lo_inj}, &pc, sizeof(pc), (total + 255u) / 256u, 1u, 1u, wmask);
     }
 
     Status op_hc_mix(Stream&, const Buffer& n_in, const Buffer& gate, Buffer& x_out, const HcParams& p) override {
         if (p.tokens == 0u || p.hidden_dim == 0u || p.hc_count == 0u) return Status::ok();
         struct Push { uint32_t mode, p0, p1, p2, p3, flags; float eps; } pc{3u, p.tokens, p.hidden_dim, p.hc_count, 0u, 0u, 0.0f};
         const uint32_t total = p.tokens * p.hidden_dim;
-        return dispatch_compute(pipe_hc_ops_, {&n_in, &gate, &x_out, &x_out}, &pc, sizeof(pc), (total + 255u) / 256u, 1u, 1u, 1u << 2);
+        return dispatch_compute(pipe_hc_ops_, {&n_in, &gate, &x_out, &x_out, &n_in}, &pc, sizeof(pc), (total + 255u) / 256u, 1u, 1u, 1u << 2);
     }
 
     Status op_hc_write(Stream&, const Buffer& y, const Buffer& inj, Buffer& h, const HcParams& p) override {
         if (p.tokens == 0u || p.hidden_dim == 0u || p.hc_count == 0u) return Status::ok();
         struct Push { uint32_t mode, p0, p1, p2, p3, flags; float eps; } pc{4u, p.tokens, p.hidden_dim, p.hc_count, 0u, 0u, 0.0f};
         const uint32_t total = p.tokens * p.hc_count * p.hidden_dim;
-        return dispatch_compute(pipe_hc_ops_, {&y, &inj, &h, &h}, &pc, sizeof(pc), (total + 255u) / 256u, 1u, 1u, 1u << 2);
+        return dispatch_compute(pipe_hc_ops_, {&y, &inj, &h, &h, &y}, &pc, sizeof(pc), (total + 255u) / 256u, 1u, 1u, 1u << 2);
+    }
+
+    Status op_hc_read_fused(Stream&, Buffer& h,
+                            const Buffer* prev_y, const Buffer* prev_inj,
+                            const Buffer& w_norm, const Buffer& w_down_inj, const Buffer& w_up,
+                            Buffer& x_out, Buffer& inj_out, const HcParams& p) override {
+        if (p.tokens == 0u || p.hidden_dim == 0u || p.hc_count == 0u) return Status::ok();
+        const uint32_t HN = p.hc_count * p.hidden_dim;
+        const uint32_t max_fused_m = has_fp16_mrow_ ? 3u : 8u;
+        if (!has_fast_sg_gemv_ || p.tokens > max_fused_m ||
+            p.down_inj_dtype != DType::Q8_0 || p.up_dtype != DType::Q8_0 ||
+            (HN & 63u) != 0u || (p.low_rank & 63u) != 0u || p.low_rank == 0u) {
+            return Status::unimplemented("vulkan op_hc_read_fused supports M<=8 Q8_0 HC");
+        }
+        const std::size_t n_b  = static_cast<std::size_t>(p.tokens) * HN * sizeof(float);
+        const std::size_t lo_b = static_cast<std::size_t>(p.tokens) * p.low_rank * sizeof(float);
+        if (Status st = ensure_buf(hc_n_, n_b); !st) return st;
+        if (Status st = ensure_buf(hc_lo_, lo_b); !st) return st;
+
+        const bool has_prev = (prev_y != nullptr && prev_inj != nullptr);
+        struct HcOpsPush { uint32_t mode, p0, p1, p2, p3, flags; float eps; } opc{
+            7u, p.tokens, p.hidden_dim, p.hc_count, p.add_one ? 1u : 0u, has_prev ? 1u : 0u, p.eps
+        };
+        const uint32_t wmask0 = has_prev ? ((1u << 2) | (1u << 3)) : (1u << 3);
+        Status st = dispatch_compute(pipe_hc_ops_,
+                                     {has_prev ? prev_y : &w_norm, &w_norm, &h, hc_n_.get(), has_prev ? prev_inj : &w_norm},
+                                     &opc, sizeof(opc), p.tokens * p.hc_count, 1u, 1u, wmask0);
+        if (!st) return st;
+
+        struct HcFusedPush { uint32_t M, H, hc, lr; } fpc{ p.tokens, p.hidden_dim, p.hc_count, p.low_rank };
+        const uint32_t n_down = p.low_rank + p.hc_count;
+        st = dispatch_compute(pipe_hc_down_inj_split_q8_0_,
+                              {hc_n_.get(), &w_down_inj, hc_lo_.get(), &inj_out},
+                              &fpc, sizeof(fpc), (n_down + 7u) / 8u, p.tokens, 1u, (1u << 2) | (1u << 3));
+        if (!st) return st;
+
+        return dispatch_compute(pipe_hc_up_mix_q8_0_,
+                                {hc_lo_.get(), &w_up, hc_n_.get(), &x_out},
+                                &fpc, sizeof(fpc), (p.hidden_dim + 3u) / 4u, p.tokens, 1u, 1u << 3);
     }
 
     Status op_q_gate_split(Stream&, const Buffer& qg, Buffer& q, Buffer& gate, const QGateSplitParams& p) override {
         if (p.tokens == 0u || p.n_heads == 0u || p.head_dim == 0u) return Status::ok();
         struct Push { uint32_t mode, p0, p1, p2, p3, flags; float eps; } pc{5u, p.tokens, p.n_heads, p.head_dim, 0u, 0u, 0.0f};
         const uint32_t total = p.tokens * p.n_heads * p.head_dim;
-        return dispatch_compute(pipe_hc_ops_, {&qg, &qg, &q, &gate}, &pc, sizeof(pc), (total + 255u) / 256u, 1u, 1u, (1u << 2) | (1u << 3));
+        return dispatch_compute(pipe_hc_ops_, {&qg, &qg, &q, &gate, &qg}, &pc, sizeof(pc), (total + 255u) / 256u, 1u, 1u, (1u << 2) | (1u << 3));
     }
 
     Status op_sigmoid_mul(Stream&, const Buffer& gate, Buffer& y, const SigmoidMulParams& p) override {
@@ -1808,7 +1859,7 @@ public:
         }
         struct Push { uint32_t mode, p0, p1, p2, p3, flags; float eps; } pc{6u, p.rows, p.cols, p.scalar_gate ? 1u : 0u, 0u, 0u, 0.0f};
         const uint32_t total = p.rows * p.cols;
-        return dispatch_compute(pipe_hc_ops_, {&gate, &gate, &y, &y}, &pc, sizeof(pc), (total + 255u) / 256u, 1u, 1u, 1u << 2);
+        return dispatch_compute(pipe_hc_ops_, {&gate, &gate, &y, &y, &gate}, &pc, sizeof(pc), (total + 255u) / 256u, 1u, 1u, 1u << 2);
     }
 
     Status op_moe_fused_ffn(Stream&,
@@ -1828,7 +1879,6 @@ public:
                             uint32_t* cputail_dseq = nullptr,
                             uint32_t* cputail_hits = nullptr,
                             const Buffer* host_gate_exps = nullptr) override {
-        (void)shexp_up; (void)shexp_down; (void)shexp_gate_inp;
         (void)host_up_exps; (void)host_down_exps; (void)host_gate_exps;
         (void)cputail_slot_dev; (void)cputail_dseq; (void)cputail_hits;
         if (p.M == 0u || p.H == 0u || p.FF == 0u || p.num_experts == 0u || p.top_k == 0u) return Status::ok();
@@ -1840,11 +1890,22 @@ public:
             }
             return false;
         };
+        const bool has_shexp = (shexp_gate != nullptr);
+        const uint32_t max_sh_m = has_fp16_mrow_ ? 3u : 8u;
+        const bool shexp_ok = !has_shexp || (
+            p.M <= max_sh_m &&
+            shexp_up != nullptr && shexp_down != nullptr && p.shexp_ff > 0u &&
+            has_moe_quant_ &&
+            moe_quant_dt_ok(p.shexp_dtype, p.H) &&
+            moe_quant_dt_ok(p.shexp_dtype, p.shexp_ff) &&
+            shexp_gate->size_bytes() < 0xFFFFFF00ULL &&
+            shexp_up->size_bytes() < 0xFFFFFF00ULL &&
+            shexp_down->size_bytes() < 0xFFFFFF00ULL);
         const bool common_ok = !p.non_gated && !p.sigmoid_gating && p.weights_scale == 1.0f &&
             (p.post_topk_expert_scale || p.preselected_topk || router_bias == nullptr) &&
-            shexp_gate == nullptr && expert_slot_map == nullptr &&
+            shexp_ok && expert_slot_map == nullptr &&
             p.num_experts <= 512u && p.top_k <= 16u;
-        const bool nvfp4_moe_ok = common_ok && has_moe_nvfp4_ && !p.accumulate_out &&
+        const bool nvfp4_moe_ok = common_ok && has_moe_nvfp4_ && !p.accumulate_out && !has_shexp &&
             p.gate_dtype == DType::NVFP4 && p.up_dtype == DType::NVFP4 && p.down_dtype == DType::NVFP4 &&
             (p.H & 63u) == 0u && (p.FF & 63u) == 0u;
         const bool quant_moe_ok = common_ok && has_moe_quant_ && !nvfp4_moe_ok &&
@@ -1919,12 +1980,56 @@ public:
                                      &qgpc, sizeof(qgpc), (p.FF + 7u) / 8u, p.top_k, p.M, 1u << 4);
         if (!st) return st;
 
+        const uint32_t sh_dt = has_shexp ? shader_dtype_code(p.shexp_dtype) : 0u;
+        if (has_shexp) {
+            const std::size_t sh_meta_b = static_cast<std::size_t>(p.M) * sizeof(float);
+            const std::size_t sh_act_b  = static_cast<std::size_t>(p.M) * p.shexp_ff * sizeof(float);
+            if (Status est = ensure_buf(shexp_top_ids_, sh_meta_b); !est) return est;
+            if (Status est = ensure_buf(shexp_top_w_, sh_meta_b); !est) return est;
+            if (Status est = ensure_buf(shexp_act_, sh_act_b); !est) return est;
+
+            // Overlap shared-expert gate-scalar + gate/up/act with routed MoE gate/up (zero hazard on x!).
+            struct ShGatePush { uint32_t mode, p0, p1, p2, p3, flags; float eps; } sgpc{
+                8u, p.M, p.H, 0u, 0u, shexp_gate_inp ? 1u : 0u, 0.0f
+            };
+            st = dispatch_compute(pipe_hc_ops_,
+                                  {&x, shexp_gate_inp ? shexp_gate_inp : &x, shexp_top_w_.get(), shexp_top_ids_.get(), &x},
+                                  &sgpc, sizeof(sgpc), p.M, 1u, 1u, (1u << 2) | (1u << 3));
+            if (!st) return st;
+
+            if (p.M == 1u && p.shexp_dtype == DType::Q8_0 && (p.H & 63u) == 0u) {
+                struct Push { uint32_t N, K, use_gelu; } fgu{p.shexp_ff, p.H, p.gelu ? 1u : 0u};
+                st = dispatch_compute(pipe_gate_up_silu_q8_0_, {&x, shexp_gate, shexp_up, shexp_act_.get()},
+                                      &fgu, sizeof(fgu), (p.shexp_ff + 3u) / 4u, 1u, 1u, 1u << 3);
+            } else if (p.M == 1u && p.shexp_dtype == DType::Q4_K && (p.H & 255u) == 0u) {
+                struct Push { uint32_t N, K, use_gelu; } fgu{p.shexp_ff, p.H, p.gelu ? 1u : 0u};
+                st = dispatch_compute(pipe_gate_up_silu_q4_k_, {&x, shexp_gate, shexp_up, shexp_act_.get()},
+                                      &fgu, sizeof(fgu), (p.shexp_ff + 3u) / 4u, 1u, 1u, 1u << 3);
+            } else {
+                auto sh_gu_or = get_or_create_moe_gu_pipe(sh_dt, sh_dt);
+                if (!sh_gu_or) return sh_gu_or.status();
+                QGuPush sh_qgpc{p.M, p.H, p.shexp_ff, 1u, sh_dt, sh_dt, p.gelu ? 1u : 0u};
+                st = dispatch_compute(**sh_gu_or,
+                                      {&x, shexp_top_ids_.get(), shexp_gate, shexp_up, shexp_act_.get(), iq_lut_buf_.get()},
+                                      &sh_qgpc, sizeof(sh_qgpc), (p.shexp_ff + 7u) / 8u, 1u, p.M, 1u << 4);
+            }
+            if (!st) return st;
+        }
+
         struct QDnPush { uint32_t M, H, FF, top_k, down_dt, accumulate; } qdpc{
             p.M, p.H, p.FF, p.top_k, d_dt, p.accumulate_out ? 1u : 0u
         };
-        return dispatch_compute(**dn_pipe_or,
-                                {moe_act_.get(), top_ids_buf, top_w_buf, &down_exps, &out, iq_lut_buf_.get()},
-                                &qdpc, sizeof(qdpc), (p.H + 7u) / 8u, p.M, 1u, 1u << 4);
+        st = dispatch_compute(**dn_pipe_or,
+                              {moe_act_.get(), top_ids_buf, top_w_buf, &down_exps, &out, iq_lut_buf_.get()},
+                              &qdpc, sizeof(qdpc), (p.H + 7u) / 8u, p.M, 1u, 1u << 4);
+        if (!st || !has_shexp) return st;
+
+        auto sh_dn_or = get_or_create_moe_dn_pipe(sh_dt);
+        if (!sh_dn_or) return sh_dn_or.status();
+        QDnPush sh_qdpc{p.M, p.H, p.shexp_ff, 1u, sh_dt, 1u};
+        return dispatch_compute(**sh_dn_or,
+                                {shexp_act_.get(), shexp_top_ids_.get(), shexp_top_w_.get(), shexp_down, &out, iq_lut_buf_.get()},
+                                &sh_qdpc, sizeof(sh_qdpc), (p.H + 7u) / 8u, p.M, 1u, 1u << 4);
     }
 
 private:
@@ -2425,6 +2530,8 @@ private:
     PipelineBundle pipe_embedding_{};
     PipelineBundle pipe_scale_bias_add_{};
     PipelineBundle pipe_hc_ops_{};
+    PipelineBundle pipe_hc_down_inj_split_q8_0_{};
+    PipelineBundle pipe_hc_up_mix_q8_0_{};
     PipelineBundle pipe_moe_topk_softmax_{};
     PipelineBundle pipe_moe_gate_up_act_nvfp4_{};
     PipelineBundle pipe_moe_down_reduce_nvfp4_{};
@@ -2458,6 +2565,11 @@ private:
     BufferPtr moe_top_ids_;
     BufferPtr moe_top_w_;
     BufferPtr moe_act_;
+    BufferPtr shexp_top_ids_;
+    BufferPtr shexp_top_w_;
+    BufferPtr shexp_act_;
+    BufferPtr hc_n_;
+    BufferPtr hc_lo_;
 
     DeviceInfo info_{};
     VulkanStream stream_;

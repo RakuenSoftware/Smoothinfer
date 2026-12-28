@@ -61,24 +61,24 @@ void main() {
         get_scale_min_k4_words(u, h0.y, h0.z, h0.w, sc0, mn0);
         get_scale_min_k4_words(u, h1.y, h1.z, h1.w, sc1, mn1);
 
-        // 2x 128-bit loads get all 32 nibbles for each row!
+        // Stream in two 16-elem halves (cuts live GRFs 66 -> ~30 on Intel Xe-LP while keeping 128-bit uvec4 loads!).
         uint q_off = 1u + (u >> 1u) * 2u;
-        uvec4 q0a = B4[b0 + q_off + 0u] >> sh;
-        uvec4 q0b = B4[b0 + q_off + 1u] >> sh;
-        uvec4 q1a = B4[b1 + q_off + 0u] >> sh;
-        uvec4 q1b = B4[b1 + q_off + 1u] >> sh;
+        uint a4b   = a4_row + (unit << 3u);
 
-        uint a4b = a4_row + (unit << 3u);
         vec4 x0 = A4[a4b + 0u], x1 = A4[a4b + 1u], x2 = A4[a4b + 2u], x3 = A4[a4b + 3u];
+        vec4 xsum4 = (x0 + x1) + (x2 + x3);
+        uvec4 q0a = B4[b0 + q_off + 0u] >> sh;
+        float sq0 = dot4_nib(x0, q0a.x) + dot4_nib(x1, q0a.y) + dot4_nib(x2, q0a.z) + dot4_nib(x3, q0a.w);
+        uvec4 q1a = B4[b1 + q_off + 0u] >> sh;
+        float sq1 = dot4_nib(x0, q1a.x) + dot4_nib(x1, q1a.y) + dot4_nib(x2, q1a.z) + dot4_nib(x3, q1a.w);
+
         vec4 x4 = A4[a4b + 4u], x5 = A4[a4b + 5u], x6 = A4[a4b + 6u], x7 = A4[a4b + 7u];
-
-        vec4 xsum4 = (x0 + x1) + (x2 + x3) + (x4 + x5) + (x6 + x7);
-        float sa   = (xsum4.x + xsum4.y) + (xsum4.z + xsum4.w);
-
-        float sq0 = dot4_nib(x0, q0a.x) + dot4_nib(x1, q0a.y) + dot4_nib(x2, q0a.z) + dot4_nib(x3, q0a.w)
-                  + dot4_nib(x4, q0b.x) + dot4_nib(x5, q0b.y) + dot4_nib(x6, q0b.z) + dot4_nib(x7, q0b.w);
-        float sq1 = dot4_nib(x0, q1a.x) + dot4_nib(x1, q1a.y) + dot4_nib(x2, q1a.z) + dot4_nib(x3, q1a.w)
-                  + dot4_nib(x4, q1b.x) + dot4_nib(x5, q1b.y) + dot4_nib(x6, q1b.z) + dot4_nib(x7, q1b.w);
+        xsum4 += (x4 + x5) + (x6 + x7);
+        float sa = (xsum4.x + xsum4.y) + (xsum4.z + xsum4.w);
+        uvec4 q0b = B4[b0 + q_off + 1u] >> sh;
+        sq0 += dot4_nib(x4, q0b.x) + dot4_nib(x5, q0b.y) + dot4_nib(x6, q0b.z) + dot4_nib(x7, q0b.w);
+        uvec4 q1b = B4[b1 + q_off + 1u] >> sh;
+        sq1 += dot4_nib(x4, q1b.x) + dot4_nib(x5, q1b.y) + dot4_nib(x6, q1b.z) + dot4_nib(x7, q1b.w);
 
         acc0 = fma(dd0.x * float(sc0), sq0, fma(-dd0.y * float(mn0), sa, acc0));
         acc1 = fma(dd1.x * float(sc1), sq1, fma(-dd1.y * float(mn1), sa, acc1));

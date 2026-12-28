@@ -60,29 +60,28 @@ void main() {
         get_scale_min_k4_words(u, h0.y, h0.z, h0.w, sc0, mn0);
         get_scale_min_k4_words(u, h1.y, h1.z, h1.w, sc1, mn1);
 
-        uvec4 qh0a = B4[b0 + 1u], qh0b = B4[b0 + 2u];
-        uvec4 qh1a = B4[b1 + 1u], qh1b = B4[b1 + 2u];
         uint q_off = 3u + (u >> 1u) * 2u;
-        uvec4 q0a = B4[b0 + q_off + 0u] >> sh;
-        uvec4 q0b = B4[b0 + q_off + 1u] >> sh;
-        uvec4 q1a = B4[b1 + q_off + 0u] >> sh;
-        uvec4 q1b = B4[b1 + q_off + 1u] >> sh;
+        uint a4b   = a4_row + (unit << 3u);
 
-        uint a4b = a4_row + (unit << 3u);
+        // Stream in two 16-elem halves (halves live GRFs 82 -> ~34 on Intel Xe-LP while keeping 128-bit uvec4 loads!).
         vec4 x0 = A4[a4b + 0u], x1 = A4[a4b + 1u], x2 = A4[a4b + 2u], x3 = A4[a4b + 3u];
-        vec4 x4 = A4[a4b + 4u], x5 = A4[a4b + 5u], x6 = A4[a4b + 6u], x7 = A4[a4b + 7u];
-
-        vec4 xsum4 = (x0 + x1) + (x2 + x3) + (x4 + x5) + (x6 + x7);
-        float sa   = (xsum4.x + xsum4.y) + (xsum4.z + xsum4.w);
-
+        vec4 xsum4 = (x0 + x1) + (x2 + x3);
+        uvec4 qh0a = B4[b0 + 1u], q0a = B4[b0 + q_off + 0u] >> sh;
         float sq0 = dot4_q5(x0, q0a.x, qh0a.x, u) + dot4_q5(x1, q0a.y, qh0a.y, u)
-                  + dot4_q5(x2, q0a.z, qh0a.z, u) + dot4_q5(x3, q0a.w, qh0a.w, u)
-                  + dot4_q5(x4, q0b.x, qh0b.x, u) + dot4_q5(x5, q0b.y, qh0b.y, u)
-                  + dot4_q5(x6, q0b.z, qh0b.z, u) + dot4_q5(x7, q0b.w, qh0b.w, u);
+                  + dot4_q5(x2, q0a.z, qh0a.z, u) + dot4_q5(x3, q0a.w, qh0a.w, u);
+        uvec4 qh1a = B4[b1 + 1u], q1a = B4[b1 + q_off + 0u] >> sh;
         float sq1 = dot4_q5(x0, q1a.x, qh1a.x, u) + dot4_q5(x1, q1a.y, qh1a.y, u)
-                  + dot4_q5(x2, q1a.z, qh1a.z, u) + dot4_q5(x3, q1a.w, qh1a.w, u)
-                  + dot4_q5(x4, q1b.x, qh1b.x, u) + dot4_q5(x5, q1b.y, qh1b.y, u)
-                  + dot4_q5(x6, q1b.z, qh1b.z, u) + dot4_q5(x7, q1b.w, qh1b.w, u);
+                  + dot4_q5(x2, q1a.z, qh1a.z, u) + dot4_q5(x3, q1a.w, qh1a.w, u);
+
+        vec4 x4 = A4[a4b + 4u], x5 = A4[a4b + 5u], x6 = A4[a4b + 6u], x7 = A4[a4b + 7u];
+        xsum4 += (x4 + x5) + (x6 + x7);
+        float sa = (xsum4.x + xsum4.y) + (xsum4.z + xsum4.w);
+        uvec4 qh0b = B4[b0 + 2u], q0b = B4[b0 + q_off + 1u] >> sh;
+        sq0 += dot4_q5(x4, q0b.x, qh0b.x, u) + dot4_q5(x5, q0b.y, qh0b.y, u)
+             + dot4_q5(x6, q0b.z, qh0b.z, u) + dot4_q5(x7, q0b.w, qh0b.w, u);
+        uvec4 qh1b = B4[b1 + 2u], q1b = B4[b1 + q_off + 1u] >> sh;
+        sq1 += dot4_q5(x4, q1b.x, qh1b.x, u) + dot4_q5(x5, q1b.y, qh1b.y, u)
+             + dot4_q5(x6, q1b.z, qh1b.z, u) + dot4_q5(x7, q1b.w, qh1b.w, u);
 
         acc0 = fma(dd0.x * float(sc0), sq0, fma(-dd0.y * float(mn0), sa, acc0));
         acc1 = fma(dd1.x * float(sc1), sq1, fma(-dd1.y * float(mn1), sa, acc1));

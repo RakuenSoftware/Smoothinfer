@@ -10,12 +10,15 @@
 //   mode 4: op_hc_write      (A=Y, B=Inj, C=H, D=unused)
 //   mode 5: op_q_gate_split  (A=QG, B=unused, C=Q, D=Gate)
 //   mode 6: op_sigmoid_mul   (A=Gate, B=unused, C=Y, D=unused)
+//   mode 7: fused prev_write + hc_norm (A=prev_y, B=W, C=H(rw), D=N_out, E=prev_inj)
+//   mode 8: shexp_gate_inp dot+sigmoid -> TopW(C), TopIds(D=0) (A=X, B=W_gate_inp)
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) readonly buffer BufA { float A[]; };
 layout(set = 0, binding = 1) readonly buffer BufB { float B[]; };
 layout(set = 0, binding = 2) buffer BufC          { float C[]; };
 layout(set = 0, binding = 3) buffer BufD          { float D[]; };
+layout(set = 0, binding = 4) readonly buffer BufE { float E[]; };
 
 layout(push_constant) uniform Push {
     uint mode;
@@ -134,10 +137,65 @@ void main() {
         return;
     }
 
-    // mode 6: op_sigmoid_mul
-    uint cols = pc.p1;
-    uint total = pc.p0 * cols;
-    if (gid >= total) return;
-    float g = (pc.p2 != 0u) ? A[gid / cols] : A[gid];
-    C[gid] *= 1.0 / (1.0 + exp(-g));
+    if (pc.mode == 6u) {
+        uint cols = pc.p1;
+        uint total = pc.p0 * cols;
+        if (gid >= total) return;
+        float g = (pc.p2 != 0u) ? A[gid / cols] : A[gid];
+        C[gid] *= 1.0 / (1.0 + exp(-g));
+        return;
+    }
+
+    if (pc.mode == 7u) {
+        // Fused optional prev hc_write (C += E[t,c]*A[t,d]) + hc_norm (D = rmsnorm(C)*B).
+        uint tc = gl_WorkGroupID.x;
+        if (tc >= pc.p0 * pc.p2) return;
+        uint t = tc / pc.p2;
+        uint c = tc % pc.p2;
+        uint H = pc.p1;
+        uint w_off = c * H;
+        uint h_off = t * (pc.p2 * H) + w_off;
+        uint tid = gl_LocalInvocationID.x;
+        bool has_prev = (pc.flags != 0u);
+        float inj = has_prev ? E[t * pc.p2 + c] : 0.0;
+        uint y_off = t * H;
+
+        float local = 0.0;
+        for (uint d = tid; d < H; d += 256u) {
+            float v = C[h_off + d];
+            if (has_prev) {
+                v = fma(inj, A[y_off + d], v);
+                C[h_off + d] = v;
+            }
+            local = fma(v, v, local);
+        }
+        float tot = wg_sum_f32(local);
+        float inv_rms = inversesqrt(tot / float(H) + pc.eps);
+        float bias = (pc.p3 != 0u) ? 1.0 : 0.0;
+        for (uint d = tid; d < H; d += 256u) {
+            D[h_off + d] = C[h_off + d] * inv_rms * (B[w_off + d] + bias);
+        }
+        return;
+    }
+
+    // mode 8: shared-expert gate dot + sigmoid -> C[m]=scale, D[m]=0 (bit-identical int32(0))
+    uint m = gl_WorkGroupID.x;
+    if (m >= pc.p0) return;
+    uint tid = gl_LocalInvocationID.x;
+    if (pc.flags != 0u) {
+        uint H = pc.p1;
+        uint x_off = m * H;
+        float local = 0.0;
+        for (uint d = tid; d < H; d += 256u) {
+            local = fma(A[x_off + d], B[d], local);
+        }
+        float tot = wg_sum_f32(local);
+        if (tid == 0u) {
+            C[m] = 1.0 / (1.0 + exp(-tot));
+            D[m] = 0.0;
+        }
+    } else if (tid == 0u) {
+        C[m] = 1.0;
+        D[m] = 0.0;
+    }
 }
