@@ -897,10 +897,10 @@ int main() {
             std::cout << "  [parity OK] op_moe_fused_ffn(dp4a,M=" << Mm << ",gelu=" << (Mm == 7u ? 1 : 0) << ",acc=1) rel_l2=" << rel << "\n";
             SI_CHECK(rel < 2.0e-2);
         }
-        // DP4A Q4_K / Q5_K GEMV (M=1,3) & prefill (M=11 SPEC_M=12 tail, M=13 gy=2) with odd N=41 & beta=0/0.35
-        for (si::DType kdt : {si::DType::Q4_K, si::DType::Q5_K}) {
+        // DP4A Q4_K / Q5_K / Q6_K GEMV (M=1,3) & prefill (M=11 SPEC_M=12 tail, M=13 gy=2) with odd N=41, K=768 (3 blocks) & beta=0/0.35
+        for (si::DType kdt : {si::DType::Q4_K, si::DType::Q5_K, si::DType::Q6_K}) {
             for (uint32_t Mk : {1u, 3u, 11u, 13u}) {
-                const uint32_t Nk = 41u, Kk = 256u;
+                const uint32_t Nk = 41u, Kk = 768u;
                 auto ha = make_random(Mk * Kk, 961u + Mk + static_cast<uint32_t>(kdt));
                 auto hbf = make_random(Nk * Kk, 962u + Mk + static_cast<uint32_t>(kdt));
                 auto hc0 = make_random(Mk * Nk, 963u + Mk + static_cast<uint32_t>(kdt));
@@ -911,6 +911,8 @@ int main() {
                     uint8_t* dst = hbq.data() + static_cast<std::size_t>(r) * rb;
                     if (kdt == si::DType::Q4_K) {
                         si::quantize_row_q4_k(row, dst, Kk);
+                    } else if (kdt == si::DType::Q6_K) {
+                        si::quantize_row_q6_k(row, dst, Kk);
                     } else {
                         const uint16_t d16 = si::f32_to_f16(0.02f), dm16 = si::f32_to_f16(0.01f);
                         for (uint32_t b = 0u; b < Kk / 256u; ++b) {

@@ -3,10 +3,10 @@
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_EXT_integer_dot_product : require
 
-// Hardware DP4A Q4_K / Q5_K GEMV & Multi-Row Prefill GEMM (VK_KHR_shader_integer_dot_product):
-// - SPEC_DT == 5u (Q4_K, 144B/256) or 9u (Q5_K, 176B/256), SPEC_M in {1, 4, 5, 6, 7, 8, 12}.
+// Hardware DP4A Q4_K / Q5_K / Q6_K GEMV & Multi-Row Prefill GEMM (VK_KHR_shader_integer_dot_product):
+// - SPEC_DT == 5u (Q4_K, 144B/256), 6u (Q6_K, 210B/256), or 9u (Q5_K, 176B/256), SPEC_M in {1,4,5,6,7,8,12}.
 // - 2 output columns per subgroup (2 * local_size_y cols/WG), SIMD8/16/32/64 via local_size_x_id=1.
-// - Reads planar int8x4 Q8_1 activations + vec2(d, sum) scales, zero FP16 weight unpack!
+// - Reads planar int8x4 Q8_1 activations + split-planar Ad[] scales/sums, zero FP16 weight unpack!
 layout(local_size_x = 32, local_size_x_id = 1, local_size_y = 4, local_size_y_id = 4, local_size_z = 1) in;
 
 layout(constant_id = 0) const uint SPEC_M  = 8u;
@@ -29,15 +29,59 @@ layout(push_constant) uniform Push {
 #define SI_VK_DP4A_BLK
 #include "quant_common.glsl"
 
-void unpack_k_unit(uint w0, uint u, uint sh, out uvec4 b0, out uvec4 b1, out float ds, out float dm) {
-    vec2 dd = unpackHalf2x16(B[w0]);
+// Pack 4 signed 6-bit quants (q_u6 - 32 in [-32, +31]) into 4 int8 bytes branchlessly with zero inter-byte carry:
+// qh2 in {0..3} -> (qh2 + 14) in {0x0E..0x11}; shifting left 4 and masking 0xF0 yields {0xE0, 0xF0, 0x00, 0x10}.
+uint q6_pack4(uint ql_w, uint qh_w, uint lo_sh, uint qh_sh) {
+    uint ql4 = (ql_w >> lo_sh) & 0x0F0F0F0Fu;
+    uint qh2 = (qh_w >> qh_sh) & 0x03030303u;
+    return (((qh2 + 0x0E0E0E0Eu) << 4u) & 0xF0F0F0F0u) | ql4;
+}
+
+void unpack_k_unit(uint blk_off, uint u, uint sh, out uvec4 b0, out uvec4 b1, out float ds, out float dm) {
+    if (SPEC_DT == 6u) {
+        // Q6_K (210B/256): blk_off is a 2-byte aligned byte offset; ds=d0 (first 16), dm=d1 (second 16).
+        bool unal   = (blk_off & 2u) != 0u;
+        uint n      = u >> 2u;
+        uint t      = u & 3u;
+        uint lo_sh  = (t & 2u) * 2u;
+        uint qh_sh  = t * 2u;
+        uint ql_off = n * 64u + (t & 1u) * 32u;
+        uint qh_off = 128u + n * 32u;
+        uint sc_off = 192u + n * 8u + t * 2u;
+
+        uint dw = B[(blk_off + 208u) >> 2u];
+        float d = unal ? unpackHalf2x16(dw).y : unpackHalf2x16(dw).x;
+        uint sw = B[(blk_off + sc_off) >> 2u] >> (((blk_off + sc_off) & 2u) * 8u);
+        ds = d * float(bitfieldExtract(int(sw), 0, 8));
+        dm = d * float(bitfieldExtract(int(sw), 8, 8));
+
+        uint ql_wi = (blk_off + ql_off) >> 2u;
+        uint qh_wi = (blk_off + qh_off) >> 2u;
+        uint ql0 = B[ql_wi + 0u], ql1 = B[ql_wi + 1u], ql2 = B[ql_wi + 2u], ql3 = B[ql_wi + 3u], ql4 = B[ql_wi + 4u];
+        uint qh0 = B[qh_wi + 0u], qh1 = B[qh_wi + 1u], qh2 = B[qh_wi + 2u], qh3 = B[qh_wi + 3u], qh4 = B[qh_wi + 4u];
+        b0 = uvec4(
+            q6_pack4(unal ? ((ql0 >> 16u) | (ql1 << 16u)) : ql0, unal ? ((qh0 >> 16u) | (qh1 << 16u)) : qh0, lo_sh, qh_sh),
+            q6_pack4(unal ? ((ql1 >> 16u) | (ql2 << 16u)) : ql1, unal ? ((qh1 >> 16u) | (qh2 << 16u)) : qh1, lo_sh, qh_sh),
+            q6_pack4(unal ? ((ql2 >> 16u) | (ql3 << 16u)) : ql2, unal ? ((qh2 >> 16u) | (qh3 << 16u)) : qh2, lo_sh, qh_sh),
+            q6_pack4(unal ? ((ql3 >> 16u) | (ql4 << 16u)) : ql3, unal ? ((qh3 >> 16u) | (qh4 << 16u)) : qh3, lo_sh, qh_sh));
+        uint ql5 = B[ql_wi + 5u], ql6 = B[ql_wi + 6u], ql7 = B[ql_wi + 7u], ql8 = B[ql_wi + 8u];
+        uint qh5 = B[qh_wi + 5u], qh6 = B[qh_wi + 6u], qh7 = B[qh_wi + 7u], qh8 = B[qh_wi + 8u];
+        b1 = uvec4(
+            q6_pack4(unal ? ((ql4 >> 16u) | (ql5 << 16u)) : ql4, unal ? ((qh4 >> 16u) | (qh5 << 16u)) : qh4, lo_sh, qh_sh),
+            q6_pack4(unal ? ((ql5 >> 16u) | (ql6 << 16u)) : ql5, unal ? ((qh5 >> 16u) | (qh6 << 16u)) : qh5, lo_sh, qh_sh),
+            q6_pack4(unal ? ((ql6 >> 16u) | (ql7 << 16u)) : ql6, unal ? ((qh6 >> 16u) | (qh7 << 16u)) : qh6, lo_sh, qh_sh),
+            q6_pack4(unal ? ((ql7 >> 16u) | (ql8 << 16u)) : ql7, unal ? ((qh7 >> 16u) | (qh8 << 16u)) : qh7, lo_sh, qh_sh));
+        return;
+    }
+
+    vec2 dd = unpackHalf2x16(B[blk_off]);
     uint sc, mn;
-    get_scale_min_k4_words(u, B[w0 + 1u], B[w0 + 2u], B[w0 + 3u], sc, mn);
+    get_scale_min_k4_words(u, B[blk_off + 1u], B[blk_off + 2u], B[blk_off + 3u], sc, mn);
     ds = dd.x * float(sc);
     dm = -dd.y * float(mn);
     if (SPEC_DT == 9u) {
-        uint qhb = w0 + 4u;
-        uint qb  = w0 + 12u + (u >> 1u) * 8u;
+        uint qhb = blk_off + 4u;
+        uint qb  = blk_off + 12u + (u >> 1u) * 8u;
         b0 = uvec4(
             ((B[qb + 0u] >> sh) & 0x0F0F0F0Fu) | (((B[qhb + 0u] >> u) & 0x01010101u) << 4u),
             ((B[qb + 1u] >> sh) & 0x0F0F0F0Fu) | (((B[qhb + 1u] >> u) & 0x01010101u) << 4u),
@@ -49,7 +93,7 @@ void unpack_k_unit(uint w0, uint u, uint sh, out uvec4 b0, out uvec4 b1, out flo
             ((B[qb + 6u] >> sh) & 0x0F0F0F0Fu) | (((B[qhb + 6u] >> u) & 0x01010101u) << 4u),
             ((B[qb + 7u] >> sh) & 0x0F0F0F0Fu) | (((B[qhb + 7u] >> u) & 0x01010101u) << 4u));
     } else {
-        uint qb = w0 + 4u + (u >> 1u) * 8u;
+        uint qb = blk_off + 4u + (u >> 1u) * 8u;
         b0 = uvec4(
             (B[qb + 0u] >> sh) & 0x0F0F0F0Fu,
             (B[qb + 1u] >> sh) & 0x0F0F0F0Fu,
@@ -71,13 +115,13 @@ void main() {
     if (col0 >= pc.N || m_base >= pc.M) return;
     bool has1 = (col0 + 1u < pc.N);
 
-    uint n_units   = pc.K >> 5u;
-    uint tot_slabs = pc.M * n_units;
-    uint k_q4      = pc.K >> 4u;
-    uint blk_words = (SPEC_DT == 9u) ? 44u : 36u;
-    uint row_words = (pc.K >> 8u) * blk_words;
-    uint base0     = col0 * row_words;
-    uint base1     = has1 ? (base0 + row_words) : base0;
+    uint n_units    = pc.K >> 5u;
+    uint tot_slabs  = pc.M * n_units;
+    uint k_q4       = pc.K >> 4u;
+    uint blk_stride = (SPEC_DT == 6u) ? 210u : ((SPEC_DT == 9u) ? 44u : 36u);
+    uint row_stride = (pc.K >> 8u) * blk_stride;
+    uint base0      = col0 * row_stride;
+    uint base1      = has1 ? (base0 + row_stride) : base0;
 
     float acc0[SPEC_M];
     float acc1[SPEC_M];
@@ -90,19 +134,24 @@ void main() {
 
         uvec4 b0a, b0b, b1a, b1b;
         float ds0, dm0, ds1, dm1;
-        unpack_k_unit(base0 + blk * blk_words, u, sh, b0a, b0b, ds0, dm0);
-        unpack_k_unit(base1 + blk * blk_words, u, sh, b1a, b1b, ds1, dm1);
+        unpack_k_unit(base0 + blk * blk_stride, u, sh, b0a, b0b, ds0, dm0);
+        unpack_k_unit(base1 + blk * blk_stride, u, sh, b1a, b1b, ds1, dm1);
 
         for (uint m = 0u; m < SPEC_M; ++m) {
             uint mr   = min(m_base + m, pc.M - 1u);
             uint ab   = mr * k_q4 + (unit << 1u);
             uint sidx = mr * n_units + unit;
             float da  = Ad[sidx];
-            float sa  = Ad[tot_slabs + sidx];
             uvec4 av0 = Aq4[ab + 0u];
             uvec4 av1 = Aq4[ab + 1u];
-            acc0[m] = fma(float(dp4a_blk(b0a, b0b, av0, av1)), ds0 * da, fma(dm0, sa, acc0[m]));
-            acc1[m] = fma(float(dp4a_blk(b1a, b1b, av0, av1)), ds1 * da, fma(dm1, sa, acc1[m]));
+            if (SPEC_DT == 6u) {
+                acc0[m] = fma(float(dp4a_half(b0a, av0)), ds0 * da, fma(float(dp4a_half(b0b, av1)), dm0 * da, acc0[m]));
+                acc1[m] = fma(float(dp4a_half(b1a, av0)), ds1 * da, fma(float(dp4a_half(b1b, av1)), dm1 * da, acc1[m]));
+            } else {
+                float sa = Ad[tot_slabs + sidx];
+                acc0[m] = fma(float(dp4a_blk(b0a, b0b, av0, av1)), ds0 * da, fma(dm0, sa, acc0[m]));
+                acc1[m] = fma(float(dp4a_blk(b1a, b1b, av0, av1)), ds1 * da, fma(dm1, sa, acc1[m]));
+            }
         }
     }
 

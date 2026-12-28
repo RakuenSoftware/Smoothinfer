@@ -275,6 +275,7 @@ public:
             for (auto& dp : pipe_gemm_quant_q8_0_dp4a_) destroy_pipeline(dp);
             for (auto& dp : pipe_gemm_quant_q4_k_dp4a_) destroy_pipeline(dp);
             for (auto& dp : pipe_gemm_quant_q5_k_dp4a_) destroy_pipeline(dp);
+            for (auto& dp : pipe_gemm_quant_q6_k_dp4a_) destroy_pipeline(dp);
             for (auto& mp : pipe_gemm_quant_q4_k_mrow_) destroy_pipeline(mp);
             for (auto& mp : pipe_gemm_quant_q5_k_mrow_) destroy_pipeline(mp);
             for (auto& mp : pipe_gemm_quant_q6_k_mrow_) destroy_pipeline(mp);
@@ -659,20 +660,18 @@ public:
                             has_dp4a_q8_ = false;
                         }
                     }
-                    for (uint32_t di = 0u; di < 6u && has_dp4a_q8_; ++di) {
-                        if (!create_pipeline(spirv::gemm_quant_k_dp4a_spv, spirv::gemm_quant_k_dp4a_spv_words,
-                                             4, 24, pipe_gemm_quant_q4_k_dp4a_[di], mrow_sg_,
-                                             {{0u, kDp4aM[di]}, {1u, mrow_sg_}, {2u, 5u}, {4u, wg_y}})) {
-                            has_dp4a_q8_ = false;
+                    auto init_k_dp4a = [&](PipelineBundle* arr, uint32_t cnt, uint32_t spec_dt, const uint32_t* ms) {
+                        for (uint32_t di = 0u; di < cnt && has_dp4a_q8_; ++di) {
+                            if (!create_pipeline(spirv::gemm_quant_k_dp4a_spv, spirv::gemm_quant_k_dp4a_spv_words,
+                                                 4, 24, arr[di], mrow_sg_,
+                                                 {{0u, ms[di]}, {1u, mrow_sg_}, {2u, spec_dt}, {4u, wg_y}})) {
+                                has_dp4a_q8_ = false;
+                            }
                         }
-                    }
-                    for (uint32_t di = 0u; di < 7u && has_dp4a_q8_; ++di) {
-                        if (!create_pipeline(spirv::gemm_quant_k_dp4a_spv, spirv::gemm_quant_k_dp4a_spv_words,
-                                             4, 24, pipe_gemm_quant_q5_k_dp4a_[di], mrow_sg_,
-                                             {{0u, kDp4aKM[di]}, {1u, mrow_sg_}, {2u, 9u}, {4u, wg_y}})) {
-                            has_dp4a_q8_ = false;
-                        }
-                    }
+                    };
+                    init_k_dp4a(pipe_gemm_quant_q4_k_dp4a_, 6u, 5u, kDp4aM);
+                    init_k_dp4a(pipe_gemm_quant_q5_k_dp4a_, 7u, 9u, kDp4aKM);
+                    init_k_dp4a(pipe_gemm_quant_q6_k_dp4a_, 7u, 6u, kDp4aKM);
                 }
             }
             if (has_fp16_mrow_) {
@@ -1423,7 +1422,9 @@ public:
                                 p.ldc == 0u && p.c_col_offset == 0u &&
                                 (p.K & 255u) == 0u && p.K >= 256u &&
                                 (p.M <= 12u || !has_wmma_f16_) &&
-                                (p.b_dtype == DType::Q5_K || (p.b_dtype == DType::Q4_K && p.M >= 4u));
+                                (p.b_dtype == DType::Q5_K ||
+                                 (p.b_dtype == DType::Q6_K && (p.M >= 4u || p.N >= 32u)) ||
+                                 (p.b_dtype == DType::Q4_K && p.M >= 4u));
         if (dp4a_q8_ok || dp4a_k_ok) {
             if (Status qst = ensure_a_q8_1(a, static_cast<std::size_t>(p.M) * p.K); !qst) return qst;
             struct Push {
@@ -1432,10 +1433,12 @@ public:
             } pc{p.M, p.N, p.K, dt_code, p.alpha, p.beta};
             const uint32_t rows_wg = moe_quant_wg_y() * 2u;
             const uint32_t gx = (p.N + rows_wg - 1u) / rows_wg;
-            if (p.b_dtype == DType::Q5_K) {
+            if (p.b_dtype == DType::Q5_K || p.b_dtype == DType::Q6_K) {
                 const uint32_t ki = (p.M < 4u) ? 0u : ((p.M <= 8u) ? (p.M - 3u) : 6u);
                 const uint32_t gy = (p.M < 4u) ? p.M : ((p.M <= 12u) ? 1u : ((p.M + 11u) / 12u));
-                return dispatch_compute(pipe_gemm_quant_q5_k_dp4a_[ki],
+                const PipelineBundle& kpipe = (p.b_dtype == DType::Q5_K)
+                    ? pipe_gemm_quant_q5_k_dp4a_[ki] : pipe_gemm_quant_q6_k_dp4a_[ki];
+                return dispatch_compute(kpipe,
                                         {a_q8_buf_.get(), a_q8_d_buf_.get(), &b, &c},
                                         &pc, sizeof(pc), gx, gy, 1, 1u << 3, work);
             }
@@ -2620,6 +2623,7 @@ private:
     PipelineBundle pipe_gemm_quant_q8_0_dp4a_[6]{};
     PipelineBundle pipe_gemm_quant_q4_k_dp4a_[6]{};
     PipelineBundle pipe_gemm_quant_q5_k_dp4a_[7]{};
+    PipelineBundle pipe_gemm_quant_q6_k_dp4a_[7]{};
     PipelineBundle pipe_gemm_quant_q4_k_mrow_[5]{};
     PipelineBundle pipe_gemm_quant_q5_k_mrow_[5]{};
     PipelineBundle pipe_gemm_quant_q6_k_mrow_[5]{};
