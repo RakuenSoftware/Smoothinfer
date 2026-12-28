@@ -80,7 +80,14 @@ struct GdnStepInputs {
     //   dt_bias has shape [n_v_heads * head_k_dim] (if dt_bias_per_channel) or [n_v_heads].
     bool channel_wise_decay = false;
     bool dt_bias_per_channel = false;
+    // Optional row strides (0 = tightly packed defaults: conv_dim, nv*hv, R*nv, nv).
+    uint32_t qkv_stride = 0;
+    uint32_t z_stride = 0;
+    uint32_t beta_stride = 0;
+    uint32_t alpha_stride = 0;
 };
+
+class ThreadPool;
 
 // Exact token-by-token sequential GDN recurrence (decode path & reference oracle).
 void gdn_step_sequential_f32(GdnLayerState& state, const GdnStepInputs& in, float* out) noexcept;
@@ -94,5 +101,13 @@ void gdn_prefill_chunked_f32(GdnLayerState& state, const GdnStepInputs& in, floa
 
 // Auto-dispatching entry point: uses chunked WY parallel prefill for seq_len >= 16 and sequential for decode.
 void gdn_step_f32(GdnLayerState& state, const GdnStepInputs& in, float* out) noexcept;
+
+// Zero-copy raw-state entry point (used by CpuDevice::op_gdn_step to share its ThreadPool).
+void gdn_step_raw_f32(float* conv_state, float* ssm_state,
+                      uint32_t conv_dim, uint32_t conv_kernel,
+                      uint32_t n_k_heads, uint32_t n_v_heads,
+                      uint32_t head_k_dim, uint32_t head_v_dim,
+                      const GdnStepInputs& in, float* out,
+                      ThreadPool* pool = nullptr) noexcept;
 
 } // namespace si

@@ -1,4 +1,5 @@
 #include "cpu/cpu_backend.h"
+#include "runtime/gdn.h"
 
 #include <sys/sysinfo.h>
 
@@ -718,6 +719,210 @@ public:
     }
 
 
+    Status op_hc_enter(Stream&, const Buffer& x, Buffer& h, const HcParams& p) override {
+        if (p.tokens == 0u || p.hidden_dim == 0u || p.hc_count == 0u) return Status::ok();
+        const auto* xp = static_cast<const float*>(x.host_ptr());
+        auto* hp = static_cast<float*>(h.host_ptr());
+        const uint32_t H = p.hidden_dim, HC = p.hc_count;
+        for (uint32_t t = 0u; t < p.tokens; ++t) {
+            const float* src = xp + static_cast<std::size_t>(t) * H;
+            float* dst = hp + static_cast<std::size_t>(t) * HC * H;
+            for (uint32_t c = 0u; c < HC; ++c) {
+                std::memcpy(dst + static_cast<std::size_t>(c) * H, src, H * sizeof(float));
+            }
+        }
+        return Status::ok();
+    }
+
+    Status op_hc_norm(Stream&, const Buffer& h, const Buffer& w, Buffer& n_out, const HcParams& p) override {
+        if (p.tokens == 0u || p.hidden_dim == 0u || p.hc_count == 0u) return Status::ok();
+        const auto* hp = static_cast<const float*>(h.host_ptr());
+        const auto* wp = static_cast<const float*>(w.host_ptr());
+        auto* np = static_cast<float*>(n_out.host_ptr());
+        const uint32_t H = p.hidden_dim, HC = p.hc_count;
+        const float bias = p.add_one ? 1.0f : 0.0f;
+        const std::size_t total = static_cast<std::size_t>(p.tokens) * HC;
+        auto work = [&](std::size_t b, std::size_t e) {
+            for (std::size_t tc = b; tc < e; ++tc) {
+                const uint32_t c = static_cast<uint32_t>(tc % HC);
+                const float* hr = hp + tc * H;
+                const float* wr = wp + static_cast<std::size_t>(c) * H;
+                float* nr = np + tc * H;
+                double ss = 0.0;
+                for (uint32_t d = 0u; d < H; ++d) ss += static_cast<double>(hr[d]) * hr[d];
+                const float inv = 1.0f / std::sqrt(static_cast<float>(ss / static_cast<double>(H)) + p.eps);
+                for (uint32_t d = 0u; d < H; ++d) nr[d] = hr[d] * inv * (wr[d] + bias);
+            }
+        };
+        if (total >= 8u && H >= 1024u) pool_.parallel_for(total, work);
+        else work(0u, total);
+        return Status::ok();
+    }
+
+    Status op_hc_split_gate(Stream&, const Buffer& lo_inj, Buffer& lo, Buffer* inj, const HcParams& p) override {
+        if (p.tokens == 0u || p.hc_count == 0u) return Status::ok();
+        const auto* src_all = static_cast<const float*>(lo_inj.host_ptr());
+        auto* lo_p = static_cast<float*>(lo.host_ptr());
+        auto* inj_p = inj ? static_cast<float*>(inj->host_ptr()) : nullptr;
+        const uint32_t LR = p.low_rank, HC = p.hc_count;
+        const uint32_t in_stride = inj_p ? (LR + HC) : LR;
+        const float inv_hc = 1.0f / static_cast<float>(HC);
+        for (uint32_t t = 0u; t < p.tokens; ++t) {
+            const float* src = src_all + static_cast<std::size_t>(t) * in_stride;
+            if (LR > 0u) {
+                float* dst = lo_p + static_cast<std::size_t>(t) * LR;
+                for (uint32_t i = 0u; i < LR; ++i) {
+                    const float v = src[i] * inv_hc;
+                    dst[i] = v / (1.0f + std::exp(-v));
+                }
+            }
+            if (inj_p) {
+                float* dst = inj_p + static_cast<std::size_t>(t) * HC;
+                for (uint32_t c = 0u; c < HC; ++c) {
+                    const float v = src[LR + c] * inv_hc;
+                    dst[c] = 2.0f / (1.0f + std::exp(-v));
+                }
+            }
+        }
+        return Status::ok();
+    }
+
+    Status op_hc_mix(Stream&, const Buffer& n_in, const Buffer& gate, Buffer& x_out, const HcParams& p) override {
+        if (p.tokens == 0u || p.hidden_dim == 0u || p.hc_count == 0u) return Status::ok();
+        const auto* np = static_cast<const float*>(n_in.host_ptr());
+        const auto* gp = static_cast<const float*>(gate.host_ptr());
+        auto* xp = static_cast<float*>(x_out.host_ptr());
+        const uint32_t H = p.hidden_dim, HC = p.hc_count, HN = HC * H;
+        const float inv_hc = 1.0f / static_cast<float>(HC);
+        auto work = [&](std::size_t tb, std::size_t te) {
+            for (std::size_t t = tb; t < te; ++t) {
+                const float* nr = np + t * HN;
+                const float* gr = gp + t * HN;
+                float* xr = xp + t * H;
+                for (uint32_t d = 0u; d < H; ++d) {
+                    float acc = 0.0f;
+                    for (uint32_t c = 0u; c < HC; ++c) {
+                        const std::size_t idx = static_cast<std::size_t>(c) * H + d;
+                        acc += (1.0f / (1.0f + std::exp(-gr[idx]))) * nr[idx];
+                    }
+                    xr[d] = acc * inv_hc;
+                }
+            }
+        };
+        if (p.tokens >= 4u) pool_.parallel_for(p.tokens, work);
+        else work(0u, p.tokens);
+        return Status::ok();
+    }
+
+    Status op_hc_write(Stream&, const Buffer& y, const Buffer& inj, Buffer& h, const HcParams& p) override {
+        if (p.tokens == 0u || p.hidden_dim == 0u || p.hc_count == 0u) return Status::ok();
+        const auto* yp = static_cast<const float*>(y.host_ptr());
+        const auto* ip = static_cast<const float*>(inj.host_ptr());
+        auto* hp = static_cast<float*>(h.host_ptr());
+        const uint32_t H = p.hidden_dim, HC = p.hc_count, HN = HC * H;
+        for (uint32_t t = 0u; t < p.tokens; ++t) {
+            const float* yt = yp + static_cast<std::size_t>(t) * H;
+            for (uint32_t c = 0u; c < HC; ++c) {
+                const float gain = ip[static_cast<std::size_t>(t) * HC + c];
+                float* ht = hp + static_cast<std::size_t>(t) * HN + static_cast<std::size_t>(c) * H;
+                for (uint32_t d = 0u; d < H; ++d) ht[d] += gain * yt[d];
+            }
+        }
+        return Status::ok();
+    }
+
+    Status op_q_gate_split(Stream&, const Buffer& qg, Buffer& q, Buffer& gate, const QGateSplitParams& p) override {
+        if (p.tokens == 0u || p.n_heads == 0u || p.head_dim == 0u) return Status::ok();
+        const auto* src = static_cast<const float*>(qg.host_ptr());
+        auto* qp = static_cast<float*>(q.host_ptr());
+        auto* gp = static_cast<float*>(gate.host_ptr());
+        const std::size_t nh_tot = static_cast<std::size_t>(p.tokens) * p.n_heads;
+        const uint32_t hd = p.head_dim;
+        for (std::size_t idx = 0u; idx < nh_tot; ++idx) {
+            const float* s = src + idx * (2u * hd);
+            std::memcpy(qp + idx * hd, s, hd * sizeof(float));
+            std::memcpy(gp + idx * hd, s + hd, hd * sizeof(float));
+        }
+        return Status::ok();
+    }
+
+    Status op_sigmoid_mul(Stream&, const Buffer& gate, Buffer& y, const SigmoidMulParams& p) override {
+        if (p.rows == 0u || p.cols == 0u || p.emit_f16_preq) {
+            return p.emit_f16_preq ? Status::unimplemented("cpu op_sigmoid_mul emit_f16_preq unsupported") : Status::ok();
+        }
+        const auto* gp = static_cast<const float*>(gate.host_ptr());
+        auto* yp = static_cast<float*>(y.host_ptr());
+        if (p.scalar_gate) {
+            for (uint32_t r = 0u; r < p.rows; ++r) {
+                const float s = 1.0f / (1.0f + std::exp(-gp[r]));
+                float* yr = yp + static_cast<std::size_t>(r) * p.cols;
+                for (uint32_t c = 0u; c < p.cols; ++c) yr[c] *= s;
+            }
+        } else {
+            const std::size_t n = static_cast<std::size_t>(p.rows) * p.cols;
+            for (std::size_t i = 0u; i < n; ++i) yp[i] *= 1.0f / (1.0f + std::exp(-gp[i]));
+        }
+        return Status::ok();
+    }
+
+    Status op_gdn_step(Stream&,
+                       const Buffer& qkvz, const Buffer* z_sep,
+                       const Buffer& ba, const Buffer* alpha_sep,
+                       const Buffer& conv_w, const Buffer* a_log,
+                       const Buffer* dt_bias, const Buffer* norm_w,
+                       Buffer& conv_state, Buffer& ssm_state,
+                       Buffer& out, const GdnGpuParams& p,
+                       Buffer* snap_conv = nullptr, Buffer* snap_ssm = nullptr) override {
+        if (snap_conv || snap_ssm) {
+            return Status::unimplemented("cpu op_gdn_step snapshot capture unsupported");
+        }
+        if (p.seq_len == 0u || p.n_v_heads == 0u || p.head_k_dim == 0u || p.head_v_dim == 0u) return Status::ok();
+        const uint32_t qkvz_stride = p.qkvz_stride ? p.qkvz_stride : p.conv_dim;
+        const uint32_t R = std::max<uint32_t>(1u, p.householder_count);
+        const uint32_t ba_stride = p.ba_stride ? p.ba_stride : (R * p.n_v_heads);
+        const bool merged_z = (z_sep == nullptr && qkvz_stride > p.conv_dim);
+        const bool merged_ba = (alpha_sep == nullptr && ba_stride >= 2u * p.n_v_heads && R == 1u);
+        const auto* qkvz_p = static_cast<const float*>(qkvz.host_ptr());
+        const auto* ba_p = static_cast<const float*>(ba.host_ptr());
+        GdnStepInputs gin{};
+        gin.seq_len = p.seq_len;
+        gin.qkv = qkvz_p;
+        gin.qkv_stride = qkvz_stride;
+        gin.conv_weight = static_cast<const float*>(conv_w.host_ptr());
+        gin.beta_in = ba_p;
+        gin.beta_stride = ba_stride;
+        if (alpha_sep) {
+            gin.alpha = static_cast<const float*>(alpha_sep->host_ptr());
+            gin.alpha_stride = p.n_v_heads;
+        } else if (merged_ba) {
+            gin.alpha = ba_p + p.n_v_heads;
+            gin.alpha_stride = ba_stride;
+        }
+        gin.a_log = a_log ? static_cast<const float*>(a_log->host_ptr()) : nullptr;
+        gin.dt_bias = dt_bias ? static_cast<const float*>(dt_bias->host_ptr()) : nullptr;
+        gin.a_is_neg_exp = p.a_is_neg_exp;
+        if (z_sep) {
+            gin.z_gate = static_cast<const float*>(z_sep->host_ptr());
+            gin.z_stride = p.n_v_heads * p.head_v_dim;
+        } else if (merged_z) {
+            gin.z_gate = qkvz_p + p.conv_dim;
+            gin.z_stride = qkvz_stride;
+        }
+        gin.norm_weight = norm_w ? static_cast<const float*>(norm_w->host_ptr()) : nullptr;
+        gin.norm_eps = p.norm_eps;
+        gin.sigmoid_gate = p.sigmoid_gate;
+        gin.tiled_v_heads = p.tiled_v_heads;
+        gin.householder_count = R;
+        gin.decay_min = p.decay_min;
+        gin.gate_before_norm = p.gate_before_norm;
+        gdn_step_raw_f32(static_cast<float*>(conv_state.host_ptr()),
+                         static_cast<float*>(ssm_state.host_ptr()),
+                         p.conv_dim, p.conv_kernel, p.n_k_heads, p.n_v_heads,
+                         p.head_k_dim, p.head_v_dim, gin,
+                         static_cast<float*>(out.host_ptr()), &pool_);
+        return Status::ok();
+    }
+
     Status op_moe_fused_ffn(Stream&,
                             const Buffer& x, const Buffer& router_logits,
                             const Buffer& gate_exps, const Buffer& up_exps,
@@ -841,7 +1046,7 @@ public:
             if ((k & 31u) != 0u) return false;
             if (dt == DType::NVFP4) return (k & 63u) == 0u;
             if (dt == DType::MXFP4) return true;
-            if (dt == DType::Q8_0 || dt == DType::Q4_0 || dt == DType::Q4_K || dt == DType::Q6_K) {
+            if (dt == DType::Q8_0 || dt == DType::Q4_0 || dt == DType::Q4_K || dt == DType::Q5_K || dt == DType::Q6_K || dt == DType::IQ3_XXS || dt == DType::IQ4_XS) {
                 return (k % dtype_block_elements(dt)) == 0u;
             }
             return false;
@@ -862,7 +1067,7 @@ public:
                 vec_dot_mxfp4_q8_1_x4(aq, p0, p1, p2, p3, k, o4);
                 return;
             }
-            if (aq && (dt == DType::Q8_0 || dt == DType::Q4_0 || dt == DType::Q4_K || dt == DType::Q6_K) &&
+            if (aq && (dt == DType::Q8_0 || dt == DType::Q4_0 || dt == DType::Q4_K || dt == DType::Q5_K || dt == DType::Q6_K || dt == DType::IQ3_XXS || dt == DType::IQ4_XS) &&
                 (k % dtype_block_elements(dt)) == 0u &&
                 vec_dot_q8_1_quant_x4_simd(dt, aq, p0, p1, p2, p3, k, o4)) {
                 return;

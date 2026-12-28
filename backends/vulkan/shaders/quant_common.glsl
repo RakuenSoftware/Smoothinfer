@@ -113,6 +113,29 @@ float dot4_nib(vec4 xv, uint pk) {
                xv.w * float((pk >> 24u) & 0x0Fu))));
 }
 
+float dot4_q5(vec4 xv, uint pk, uint qh4, uint u) {
+    uint q5 = (pk & 0x0F0F0F0Fu) | (((qh4 >> u) & 0x01010101u) << 4u);
+    return fma(xv.x, float(q5 & 0xFFu),
+           fma(xv.y, float((q5 >>  8u) & 0xFFu),
+           fma(xv.z, float((q5 >> 16u) & 0xFFu),
+               xv.w * float(q5 >> 24u))));
+}
+
+const float kIq4Nl[16] = float[16](
+    -127.0, -104.0, -83.0, -65.0, -49.0, -35.0, -22.0, -10.0,
+       1.0,   13.0,  25.0,  38.0,  53.0,  69.0,  89.0, 113.0
+);
+
+float dot4_grid(vec4 x, uint g, uint s4) {
+    vec4 v = vec4(
+        float(g & 0xFFu),
+        float((g >> 8u) & 0xFFu),
+        float((g >> 16u) & 0xFFu),
+        float(g >> 24u));
+    uvec4 sb = uvec4(s4 & 1u, (s4 >> 1u) & 1u, (s4 >> 2u) & 1u, (s4 >> 3u) & 1u) << 31u;
+    return dot(x, uintBitsToFloat(floatBitsToUint(v) ^ sb));
+}
+
 float dot_q6_4(vec4 xv, uint ql4, uint qh4, uint lo_sh, uint qh_sh) {
     uint lo4 = (ql4 >> lo_sh) & 0x0F0F0F0Fu;
     uint hi4 = ((qh4 >> qh_sh) & 0x03030303u) << 4u;
@@ -192,6 +215,13 @@ void unpack_nib_h2(uint pk, f16vec2 hds, f16vec2 hdm, out f16vec2 w01, out f16ve
     const f16vec2 k1024 = f16vec2(float16_t(1024.0));
     w01 = fma(bits_to_f16x2(((pk & 0x0Fu) | ((pk & 0x0F00u) << 8u)) | 0x64006400u) - k1024, hds, hdm);
     w23 = fma(bits_to_f16x2((((pk >> 16u) & 0x0Fu) | ((pk >> 8u) & 0x000F0000u)) | 0x64006400u) - k1024, hds, hdm);
+}
+
+void unpack_q5_h2(uint pk, uint qh4, uint u, f16vec2 hds, f16vec2 hdm, out f16vec2 w01, out f16vec2 w23) {
+    const f16vec2 k1024 = f16vec2(float16_t(1024.0));
+    uint q5 = (pk & 0x0F0F0F0Fu) | (((qh4 >> u) & 0x01010101u) << 4u);
+    w01 = fma(bits_to_f16x2(((q5 & 0x1Fu) | ((q5 & 0x1F00u) << 8u)) | 0x64006400u) - k1024, hds, hdm);
+    w23 = fma(bits_to_f16x2((((q5 >> 16u) & 0x1Fu) | ((q5 >> 8u) & 0x001F0000u)) | 0x64006400u) - k1024, hds, hdm);
 }
 
 void unpack_q6_h2(uint ql4, uint qh4, uint lo_sh, uint qh_sh, f16vec2 hsc, out f16vec2 w01, out f16vec2 w23) {
@@ -284,7 +314,7 @@ float load_v_elem(uint base_w, uint d, float sc) {
 #endif
 
 #ifdef SI_VK_WG_REDUCE_HELPERS
-shared float s_wg_red[8];
+shared float s_wg_red[32];
 float wg_sum_f32(float v) {
     float s = subgroupAdd(v);
     if (gl_NumSubgroups == 1u) return s;
@@ -364,6 +394,146 @@ bool kv_store_i8_or_nvfp4(bool is_v, uint dst_base, uint tid, float amax) {
         return true;
     }
     return false;
+}
+#endif
+
+#ifdef SI_VK_MOE_QUANT_UNIT
+uint quant_row_bytes(uint dt, uint K) {
+    if (dt == 3u)  return (K >> 5u) * 34u;   // Q8_0
+    if (dt == 5u)  return (K >> 8u) * 144u;  // Q4_K
+    if (dt == 6u)  return (K >> 8u) * 210u;  // Q6_K
+    if (dt == 9u)  return (K >> 8u) * 176u;  // Q5_K
+    if (dt == 16u) return (K >> 8u) * 136u;  // IQ4_XS
+    return (K >> 8u) * 98u;                  // IQ3_XXS (22u)
+}
+
+#define SI_DEFINE_QUANT_UNIT_DOT(FN_NAME, BUF) \
+uint FN_NAME##_u16(uint byte_off) { \
+    uint wi = byte_off >> 2u; \
+    uint sh = (byte_off & 3u) * 8u; \
+    if (sh <= 16u) return (BUF[wi] >> sh) & 0xFFFFu; \
+    return (BUF[wi] >> 24u) | ((BUF[wi + 1u] & 0xFFu) << 8u); \
+} \
+uint FN_NAME##_u32(uint byte_off) { \
+    uint wi = byte_off >> 2u; \
+    uint sh = (byte_off & 3u) * 8u; \
+    if (sh == 0u) return BUF[wi]; \
+    return (BUF[wi] >> sh) | (BUF[wi + 1u] << (32u - sh)); \
+} \
+float FN_NAME(uint dt, uint row_base, uint unit, \
+              vec4 x0, vec4 x1, vec4 x2, vec4 x3, \
+              vec4 x4, vec4 x5, vec4 x6, vec4 x7, float sa) { \
+    if (dt == 22u) { /* IQ3_XXS: 98B / 256 */ \
+        uint boff = row_base + (unit >> 3u) * 98u; \
+        uint u = unit & 7u; \
+        float d = unpackHalf2x16(FN_NAME##_u16(boff)).x; \
+        uint aux = FN_NAME##_u32(boff + 66u + (u << 2u)); \
+        float db = d * (0.5 + float(aux >> 28u)) * 0.5; \
+        uint q0 = FN_NAME##_u32(boff + 2u + (u << 3u)); \
+        uint q1 = FN_NAME##_u32(boff + 6u + (u << 3u)); \
+        uint k0 = aux & 127u; \
+        uint s0 = (sKsign[k0 >> 2u] >> ((k0 & 3u) * 8u)) & 0xFFu; \
+        uint k1 = (aux >> 7u) & 127u; \
+        uint s1 = (sKsign[k1 >> 2u] >> ((k1 & 3u) * 8u)) & 0xFFu; \
+        uint k2 = (aux >> 14u) & 127u; \
+        uint s2 = (sKsign[k2 >> 2u] >> ((k2 & 3u) * 8u)) & 0xFFu; \
+        uint k3 = (aux >> 21u) & 127u; \
+        uint s3 = (sKsign[k3 >> 2u] >> ((k3 & 3u) * 8u)) & 0xFFu; \
+        float sq = dot4_grid(x0, sGrid[q0 & 0xFFu], s0) + \
+                   dot4_grid(x1, sGrid[(q0 >> 8u) & 0xFFu], s0 >> 4u) + \
+                   dot4_grid(x2, sGrid[(q0 >> 16u) & 0xFFu], s1) + \
+                   dot4_grid(x3, sGrid[q0 >> 24u], s1 >> 4u) + \
+                   dot4_grid(x4, sGrid[q1 & 0xFFu], s2) + \
+                   dot4_grid(x5, sGrid[(q1 >> 8u) & 0xFFu], s2 >> 4u) + \
+                   dot4_grid(x6, sGrid[(q1 >> 16u) & 0xFFu], s3) + \
+                   dot4_grid(x7, sGrid[q1 >> 24u], s3 >> 4u); \
+        return sq * db; \
+    } \
+    if (dt == 16u) { /* IQ4_XS: 136B / 256 (4-byte aligned) */ \
+        uint w_base = (row_base + (unit >> 3u) * 136u) >> 2u; \
+        uint u = unit & 7u; \
+        uint h0 = BUF[w_base], h1 = BUF[w_base + 1u]; \
+        float d = unpackHalf2x16(h0 & 0xFFFFu).x; \
+        uint sl_b = (h1 >> ((u >> 1u) * 8u)) & 0xFFu; \
+        uint ls = ((sl_b >> ((u & 1u) * 4u)) & 0x0Fu) | ((((h0 >> 16u) >> (2u * u)) & 3u) << 4u); \
+        uint qw = w_base + 2u + (u << 2u); \
+        uint q0 = BUF[qw], q1 = BUF[qw + 1u], q2 = BUF[qw + 2u], q3 = BUF[qw + 3u]; \
+        vec4 lo0 = vec4(kIq4Nl[q0 & 0xFu], kIq4Nl[(q0 >> 8u) & 0xFu], kIq4Nl[(q0 >> 16u) & 0xFu], kIq4Nl[(q0 >> 24u) & 0xFu]); \
+        vec4 lo1 = vec4(kIq4Nl[q1 & 0xFu], kIq4Nl[(q1 >> 8u) & 0xFu], kIq4Nl[(q1 >> 16u) & 0xFu], kIq4Nl[(q1 >> 24u) & 0xFu]); \
+        vec4 lo2 = vec4(kIq4Nl[q2 & 0xFu], kIq4Nl[(q2 >> 8u) & 0xFu], kIq4Nl[(q2 >> 16u) & 0xFu], kIq4Nl[(q2 >> 24u) & 0xFu]); \
+        vec4 lo3 = vec4(kIq4Nl[q3 & 0xFu], kIq4Nl[(q3 >> 8u) & 0xFu], kIq4Nl[(q3 >> 16u) & 0xFu], kIq4Nl[(q3 >> 24u) & 0xFu]); \
+        vec4 hi0 = vec4(kIq4Nl[(q0 >> 4u) & 0xFu], kIq4Nl[(q0 >> 12u) & 0xFu], kIq4Nl[(q0 >> 20u) & 0xFu], kIq4Nl[q0 >> 28u]); \
+        vec4 hi1 = vec4(kIq4Nl[(q1 >> 4u) & 0xFu], kIq4Nl[(q1 >> 12u) & 0xFu], kIq4Nl[(q1 >> 20u) & 0xFu], kIq4Nl[q1 >> 28u]); \
+        vec4 hi2 = vec4(kIq4Nl[(q2 >> 4u) & 0xFu], kIq4Nl[(q2 >> 12u) & 0xFu], kIq4Nl[(q2 >> 20u) & 0xFu], kIq4Nl[q2 >> 28u]); \
+        vec4 hi3 = vec4(kIq4Nl[(q3 >> 4u) & 0xFu], kIq4Nl[(q3 >> 12u) & 0xFu], kIq4Nl[(q3 >> 20u) & 0xFu], kIq4Nl[q3 >> 28u]); \
+        float sq = dot(x0, lo0) + dot(x1, lo1) + dot(x2, lo2) + dot(x3, lo3) + \
+                   dot(x4, hi0) + dot(x5, hi1) + dot(x6, hi2) + dot(x7, hi3); \
+        return sq * (d * float(int(ls) - 32)); \
+    } \
+    if (dt == 5u) { /* Q4_K: 144B / 256 (4-byte aligned) */ \
+        uint w0 = (row_base + (unit >> 3u) * 144u) >> 2u; \
+        uint u = unit & 7u; \
+        uint sh = (u & 1u) * 4u; \
+        vec2 dd = unpackHalf2x16(BUF[w0]); \
+        uint sc, mn; \
+        get_scale_min_k4_words(u, BUF[w0 + 1u], BUF[w0 + 2u], BUF[w0 + 3u], sc, mn); \
+        uint qb = w0 + 4u + (u >> 1u) * 8u; \
+        float sq = dot4_nib(x0, BUF[qb + 0u] >> sh) + dot4_nib(x1, BUF[qb + 1u] >> sh) + \
+                   dot4_nib(x2, BUF[qb + 2u] >> sh) + dot4_nib(x3, BUF[qb + 3u] >> sh) + \
+                   dot4_nib(x4, BUF[qb + 4u] >> sh) + dot4_nib(x5, BUF[qb + 5u] >> sh) + \
+                   dot4_nib(x6, BUF[qb + 6u] >> sh) + dot4_nib(x7, BUF[qb + 7u] >> sh); \
+        return fma(dd.x * float(sc), sq, -dd.y * float(mn) * sa); \
+    } \
+    if (dt == 9u) { /* Q5_K: 176B / 256 (4-byte aligned) */ \
+        uint w0 = (row_base + (unit >> 3u) * 176u) >> 2u; \
+        uint u = unit & 7u; \
+        uint sh = (u & 1u) * 4u; \
+        vec2 dd = unpackHalf2x16(BUF[w0]); \
+        uint sc, mn; \
+        get_scale_min_k4_words(u, BUF[w0 + 1u], BUF[w0 + 2u], BUF[w0 + 3u], sc, mn); \
+        uint qhb = w0 + 4u; \
+        uint qb = w0 + 12u + (u >> 1u) * 8u; \
+        float sq = dot4_q5(x0, BUF[qb + 0u] >> sh, BUF[qhb + 0u], u) + \
+                   dot4_q5(x1, BUF[qb + 1u] >> sh, BUF[qhb + 1u], u) + \
+                   dot4_q5(x2, BUF[qb + 2u] >> sh, BUF[qhb + 2u], u) + \
+                   dot4_q5(x3, BUF[qb + 3u] >> sh, BUF[qhb + 3u], u) + \
+                   dot4_q5(x4, BUF[qb + 4u] >> sh, BUF[qhb + 4u], u) + \
+                   dot4_q5(x5, BUF[qb + 5u] >> sh, BUF[qhb + 5u], u) + \
+                   dot4_q5(x6, BUF[qb + 6u] >> sh, BUF[qhb + 6u], u) + \
+                   dot4_q5(x7, BUF[qb + 7u] >> sh, BUF[qhb + 7u], u); \
+        return fma(dd.x * float(sc), sq, -dd.y * float(mn) * sa); \
+    } \
+    if (dt == 6u) { /* Q6_K: 210B / 256 */ \
+        uint bo = row_base + (unit >> 3u) * 210u; \
+        uint u = unit & 7u; \
+        uint n = u >> 2u; \
+        uint t = u & 3u; \
+        uint lo_sh = (t >= 2u) ? 4u : 0u; \
+        uint qh_sh = t * 2u; \
+        uint ql_off = bo + n * 64u + (t & 1u) * 32u; \
+        uint qh_off = bo + 128u + n * 32u; \
+        uint sc_w = FN_NAME##_u16(bo + 192u + n * 8u + t * 2u); \
+        float d = unpackHalf2x16(FN_NAME##_u16(bo + 208u)).x; \
+        float d0 = d * float(bitfieldExtract(int(sc_w), 0, 8)); \
+        float d1 = d * float(bitfieldExtract(int(sc_w), 8, 8)); \
+        float s0 = dot_q6_4(x0, FN_NAME##_u32(ql_off +  0u), FN_NAME##_u32(qh_off +  0u), lo_sh, qh_sh) + \
+                   dot_q6_4(x1, FN_NAME##_u32(ql_off +  4u), FN_NAME##_u32(qh_off +  4u), lo_sh, qh_sh) + \
+                   dot_q6_4(x2, FN_NAME##_u32(ql_off +  8u), FN_NAME##_u32(qh_off +  8u), lo_sh, qh_sh) + \
+                   dot_q6_4(x3, FN_NAME##_u32(ql_off + 12u), FN_NAME##_u32(qh_off + 12u), lo_sh, qh_sh); \
+        float s1 = dot_q6_4(x4, FN_NAME##_u32(ql_off + 16u), FN_NAME##_u32(qh_off + 16u), lo_sh, qh_sh) + \
+                   dot_q6_4(x5, FN_NAME##_u32(ql_off + 20u), FN_NAME##_u32(qh_off + 20u), lo_sh, qh_sh) + \
+                   dot_q6_4(x6, FN_NAME##_u32(ql_off + 24u), FN_NAME##_u32(qh_off + 24u), lo_sh, qh_sh) + \
+                   dot_q6_4(x7, FN_NAME##_u32(ql_off + 28u), FN_NAME##_u32(qh_off + 28u), lo_sh, qh_sh); \
+        return fma(s0, d0, s1 * d1); \
+    } \
+    /* Q8_0 (3u): 34B / 32 */ \
+    uint bo = row_base + unit * 34u; \
+    float d = unpackHalf2x16(FN_NAME##_u16(bo)).x; \
+    float s = dot_u32_i8_v4(FN_NAME##_u32(bo +  2u), x0) + dot_u32_i8_v4(FN_NAME##_u32(bo +  6u), x1) + \
+              dot_u32_i8_v4(FN_NAME##_u32(bo + 10u), x2) + dot_u32_i8_v4(FN_NAME##_u32(bo + 14u), x3) + \
+              dot_u32_i8_v4(FN_NAME##_u32(bo + 18u), x4) + dot_u32_i8_v4(FN_NAME##_u32(bo + 22u), x5) + \
+              dot_u32_i8_v4(FN_NAME##_u32(bo + 26u), x6) + dot_u32_i8_v4(FN_NAME##_u32(bo + 30u), x7); \
+    return s * d; \
 }
 #endif
 

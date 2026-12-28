@@ -168,6 +168,42 @@ int main() {
         }
     }
 
+    // 2b. Verify x86 Q8_1 SIMD 1-row & 4-row (x4) parity across Q5_K, IQ3_XXS, IQ4_XS (AVX-512 VNNI / AVX-VNNI / AVX2).
+    if (cpu_feat.has_avx512_vnni || cpu_feat.simd == si::cpu::SimdLevel::Avx2Fma || cpu_feat.simd == si::cpu::SimdLevel::Avx512F) {
+        std::vector<si::BlockQ8_1> act_q8(K / 32);
+        si::quantize_row_q8_1(act.data(), act_q8.data(), K);
+        for (si::DType dt : {si::DType::Q5_K, si::DType::IQ3_XXS, si::DType::IQ4_XS}) {
+            auto weights = make_valid_ggml_matrix(dt, 4, K);
+            const std::size_t row_bytes = si::dtype_nbytes(dt, K);
+            float ref4[4] = {}, got1[4] = {}, got4[4] = {};
+            for (uint32_t r = 0; r < 4; ++r) {
+                ref4[r] = si::vec_dot_quant_f32(dt, act.data(), weights.data() + r * row_bytes, K);
+                check(si::vec_dot_q8_1_quant_simd(dt, act_q8.data(), weights.data() + r * row_bytes, K, got1[r]),
+                      "vec_dot_q8_1_quant_simd succeeded");
+            }
+            check(si::vec_dot_q8_1_quant_x4_simd(dt, act_q8.data(),
+                  weights.data() + 0 * row_bytes, weights.data() + 1 * row_bytes,
+                  weights.data() + 2 * row_bytes, weights.data() + 3 * row_bytes, K, got4),
+                  "vec_dot_q8_1_quant_x4_simd succeeded");
+            float a_norm = 0.0f;
+            for (float v : act) a_norm += v * v;
+            a_norm = std::sqrt(a_norm);
+            std::vector<float> deq_row(K);
+            float max_rel = 0.0f, max_x4_rel = 0.0f;
+            for (uint32_t r = 0; r < 4; ++r) {
+                si::dequantize_row(dt, weights.data() + r * row_bytes, deq_row.data(), K);
+                float w_norm = 0.0f;
+                for (float v : deq_row) w_norm += v * v;
+                const float norm_scale = std::max(1e-3f, a_norm * std::sqrt(w_norm));
+                max_rel = std::max(max_rel, std::fabs(ref4[r] - got1[r]) / norm_scale);
+                max_x4_rel = std::max(max_x4_rel, std::fabs(got1[r] - got4[r]) / std::max(1.0f, std::fabs(got1[r])));
+            }
+            std::printf("  [CPU Q8_1 x4] %-8s norm_rel=%.5f x4_vs_1_rel=%.2e\n", si::dtype_name(dt), max_rel, max_x4_rel);
+            check(max_rel < 2e-3f, "CPU Q8_1 SIMD dot accuracy within 0.2% of ||a||*||w||");
+            check(max_x4_rel < 1e-5f, "CPU Q8_1 x4 matches 1-row within 1e-5 rel");
+        }
+    }
+
     // 3. Verify CPU HAL (AVX-512_BF16 prefill + AVX-512_VNNI decode) and Vulkan HAL parity
     //    for all 12 Vulkan-native GGML formats (GEMM decode M=1, GEMM prefill M=6, Embedding).
     si::DeviceRegistry reg;
@@ -286,7 +322,7 @@ int main() {
         test_device(cpu, "cpu:0", 5e-3f, 5e-3f);
         if (vk && vk_supports) {
             // FP16 mrow / WMMA prefill (Q8_0/Q4_K/Q6_K) has ~5e-4 FP16 rounding; F32-path formats stay at 1e-4.
-            const float vk_pre_tol = (dt == si::DType::Q8_0 || dt == si::DType::Q4_K || dt == si::DType::Q6_K) ? 5e-4f : 1e-4f;
+            const float vk_pre_tol = (dt == si::DType::Q8_0 || dt == si::DType::Q4_K || dt == si::DType::Q5_K || dt == si::DType::Q6_K) ? 5e-4f : 1e-4f;
             test_device(vk, "vk:0", vk_pre_tol, 1e-4f);
         }
         if (cuda) {
@@ -371,7 +407,7 @@ int main() {
         check(a_buf && c_buf, "allocate M=5 mrow buffers");
         check(static_cast<bool>(vk->copy_to_device(**a_buf, 0, act_m.data(), act_m.size() * sizeof(float))), "upload A M=5");
 
-        const si::DType kMrow[] = { si::DType::Q8_0, si::DType::Q4_K, si::DType::Q6_K };
+        const si::DType kMrow[] = { si::DType::Q8_0, si::DType::Q4_K, si::DType::Q5_K, si::DType::Q6_K };
         for (si::DType dt : kMrow) {
             auto w_bytes = make_valid_ggml_matrix(dt, Nm, Km);
             const std::size_t rb = si::dtype_nbytes(dt, Km);

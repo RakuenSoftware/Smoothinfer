@@ -33,15 +33,19 @@
 #include "f32_to_f16_spv.hpp"
 #include "gemm_quant_wmma_m16_spv.hpp"
 #include "gemm_quant_q4_k_spv.hpp"
+#include "gemm_quant_q5_k_spv.hpp"
 #include "gemm_quant_gate_up_silu_q4_k_spv.hpp"
 #include "gemm_quant_gate_up_silu_q8_0_spv.hpp"
 #include "gemm_quant_gate_up_silu_nvfp4_spv.hpp"
 #include "gemm_quant_nvfp4_spv.hpp"
+#include "gemm_quant_iq3_xxs_spv.hpp"
+#include "gemm_quant_iq4_xs_spv.hpp"
 #include "gemm_quant_nvfp4_mrow_spv.hpp"
 #include "gemm_quant_qkv_nvfp4_spv.hpp"
 #include "gemm_quant_q6_k_mrow_spv.hpp"
 #include "gemm_quant_q6_k_spv.hpp"
 #include "gemm_quant_q4_k_mrow_spv.hpp"
+#include "gemm_quant_q5_k_mrow_spv.hpp"
 #include "gemm_quant_q8_0_mrow_spv.hpp"
 #include "gemm_quant_q8_0_spv.hpp"
 #include "gemm_quant_qkv_q4_k_spv.hpp"
@@ -55,9 +59,12 @@
 #include "rmsnorm_spv.hpp"
 #include "rope_spv.hpp"
 #include "scale_bias_add_spv.hpp"
+#include "hc_ops_spv.hpp"
 #include "moe_topk_softmax_spv.hpp"
 #include "moe_gate_up_act_nvfp4_spv.hpp"
 #include "moe_down_reduce_nvfp4_spv.hpp"
+#include "moe_gate_up_act_quant_spv.hpp"
+#include "moe_down_reduce_quant_spv.hpp"
 #include "silu_mul_f16_spv.hpp"
 #include "silu_mul_spv.hpp"
 #include "softmax_spv.hpp"
@@ -230,14 +237,18 @@ public:
             destroy_pipeline(pipe_rmsnorm_);
             destroy_pipeline(pipe_softmax_);
             destroy_pipeline(pipe_rope_);
-            destroy_pipeline(pipe_gemm_);
+            for (auto& gp : pipe_gemm_) destroy_pipeline(gp);
             destroy_pipeline(pipe_gemm_quant_);
             destroy_pipeline(pipe_gemm_quant_q8_0_);
             destroy_pipeline(pipe_gemm_quant_q4_k_);
+            destroy_pipeline(pipe_gemm_quant_q5_k_);
             destroy_pipeline(pipe_gemm_quant_q6_k_);
             destroy_pipeline(pipe_gemm_quant_nvfp4_);
+            destroy_pipeline(pipe_gemm_quant_iq3_xxs_);
+            destroy_pipeline(pipe_gemm_quant_iq4_xs_);
             for (auto& mp : pipe_gemm_quant_q8_0_mrow_) destroy_pipeline(mp);
             for (auto& mp : pipe_gemm_quant_q4_k_mrow_) destroy_pipeline(mp);
+            for (auto& mp : pipe_gemm_quant_q5_k_mrow_) destroy_pipeline(mp);
             for (auto& mp : pipe_gemm_quant_q6_k_mrow_) destroy_pipeline(mp);
             for (auto& mp : pipe_gemm_quant_nvfp4_mrow_) destroy_pipeline(mp);
             for (auto& qp : pipe_qkv_q4_k_) destroy_pipeline(qp);
@@ -265,9 +276,12 @@ public:
             destroy_pipeline(pipe_qk_norm_rope_kv_store_);
             destroy_pipeline(pipe_embedding_);
             destroy_pipeline(pipe_scale_bias_add_);
+            destroy_pipeline(pipe_hc_ops_);
             destroy_pipeline(pipe_moe_topk_softmax_);
             destroy_pipeline(pipe_moe_gate_up_act_nvfp4_);
             destroy_pipeline(pipe_moe_down_reduce_nvfp4_);
+            destroy_pipeline(pipe_moe_gate_up_act_quant_);
+            destroy_pipeline(pipe_moe_down_reduce_quant_);
             if (pipe_cache_ != VK_NULL_HANDLE) vkDestroyPipelineCache(device_, pipe_cache_, nullptr);
             if (fence_ != VK_NULL_HANDLE) vkDestroyFence(device_, fence_, nullptr);
             if (desc_pool_ != VK_NULL_HANDLE) vkDestroyDescriptorPool(device_, desc_pool_, nullptr);
@@ -567,17 +581,23 @@ public:
         if (!(st = create_pipeline(spirv::rmsnorm_spv, spirv::rmsnorm_spv_words, 3, 16, pipe_rmsnorm_, w32))) return st;
         if (!(st = create_pipeline(spirv::softmax_spv, spirv::softmax_spv_words, 2, 8, pipe_softmax_))) return st;
         if (!(st = create_pipeline(spirv::rope_spv, spirv::rope_spv_words, 2, 28, pipe_rope_))) return st;
-        if (!(st = create_pipeline(spirv::gemm_spv, spirv::gemm_spv_words, 3, 24, pipe_gemm_))) return st;
+        for (uint32_t gd = 0u; gd < 4u; ++gd) {
+            if (!(st = create_pipeline(spirv::gemm_spv, spirv::gemm_spv_words, 3, 24, pipe_gemm_[gd], 0u, true, gd))) return st;
+        }
         if (!(st = create_pipeline(spirv::gemm_quant_spv, spirv::gemm_quant_spv_words, 4, 32, pipe_gemm_quant_, is_intel_gpu ? 0u : w32))) return st;
         if (has_fast_sg_gemv_) {
             if (!(st = create_pipeline(spirv::gemm_quant_q8_0_spv, spirv::gemm_quant_q8_0_spv_words, 3, 24, pipe_gemm_quant_q8_0_, gemv_sg_, false, 0u, true, gemv_sg_))) return st;
             if (!(st = create_pipeline(spirv::gemm_quant_q4_k_spv, spirv::gemm_quant_q4_k_spv_words, 3, 24, pipe_gemm_quant_q4_k_, gemv_sg_, false, 0u, true, gemv_sg_))) return st;
+            if (!(st = create_pipeline(spirv::gemm_quant_q5_k_spv, spirv::gemm_quant_q5_k_spv_words, 3, 24, pipe_gemm_quant_q5_k_, gemv_sg_, false, 0u, true, gemv_sg_))) return st;
             if (!(st = create_pipeline(spirv::gemm_quant_q6_k_spv, spirv::gemm_quant_q6_k_spv_words, 3, 24, pipe_gemm_quant_q6_k_, mrow_sg_, false, 0u, true, mrow_sg_))) return st;
             if (!(st = create_pipeline(spirv::gemm_quant_nvfp4_spv, spirv::gemm_quant_nvfp4_spv_words, 3, 24, pipe_gemm_quant_nvfp4_, gemv_sg_, false, 0u, true, gemv_sg_))) return st;
+            if (!(st = create_pipeline(spirv::gemm_quant_iq3_xxs_spv, spirv::gemm_quant_iq3_xxs_spv_words, 4, 24, pipe_gemm_quant_iq3_xxs_, gemv_sg_, false, 0u, true, gemv_sg_))) return st;
+            if (!(st = create_pipeline(spirv::gemm_quant_iq4_xs_spv, spirv::gemm_quant_iq4_xs_spv_words, 3, 24, pipe_gemm_quant_iq4_xs_, gemv_sg_, false, 0u, true, gemv_sg_))) return st;
             if (has_fp16_mrow_) {
                 for (uint32_t m_spec = 4u; m_spec <= 8u; ++m_spec) {
                     if (!create_pipeline(spirv::gemm_quant_q8_0_mrow_spv, spirv::gemm_quant_q8_0_mrow_spv_words, 3, 24, pipe_gemm_quant_q8_0_mrow_[m_spec - 4u], mrow_sg_, true, m_spec, true, mrow_sg_) ||
                         !create_pipeline(spirv::gemm_quant_q4_k_mrow_spv, spirv::gemm_quant_q4_k_mrow_spv_words, 3, 24, pipe_gemm_quant_q4_k_mrow_[m_spec - 4u], mrow_sg_, true, m_spec, true, mrow_sg_) ||
+                        !create_pipeline(spirv::gemm_quant_q5_k_mrow_spv, spirv::gemm_quant_q5_k_mrow_spv_words, 3, 24, pipe_gemm_quant_q5_k_mrow_[m_spec - 4u], mrow_sg_, true, m_spec, true, mrow_sg_) ||
                         !create_pipeline(spirv::gemm_quant_q6_k_mrow_spv, spirv::gemm_quant_q6_k_mrow_spv_words, 3, 24, pipe_gemm_quant_q6_k_mrow_[m_spec - 4u], mrow_sg_, true, m_spec, true, mrow_sg_) ||
                         !create_pipeline(spirv::gemm_quant_nvfp4_mrow_spv, spirv::gemm_quant_nvfp4_mrow_spv_words, 3, 24, pipe_gemm_quant_nvfp4_mrow_[m_spec - 4u], mrow_sg_, true, m_spec, true, mrow_sg_)) {
                         has_fp16_mrow_ = false;
@@ -654,16 +674,25 @@ public:
         if (!(st = create_pipeline(spirv::qk_norm_rope_kv_store_spv, spirv::qk_norm_rope_kv_store_spv_words, 7, 40, pipe_qk_norm_rope_kv_store_, w32))) return st;
         if (!(st = create_pipeline(spirv::embedding_spv, spirv::embedding_spv_words, 4, 20, pipe_embedding_))) return st;
         if (!(st = create_pipeline(spirv::scale_bias_add_spv, spirv::scale_bias_add_spv_words, 2, 16, pipe_scale_bias_add_))) return st;
-        if (has_fp16_storage_) {
+        if (!(st = create_pipeline(spirv::hc_ops_spv, spirv::hc_ops_spv_words, 4, 28, pipe_hc_ops_))) return st;
+        const bool has_moe_topk =
+            create_pipeline(spirv::moe_topk_softmax_spv, spirv::moe_topk_softmax_spv_words,
+                            4, 28, pipe_moe_topk_softmax_, w32).is_ok();
+        if (has_moe_topk && has_fp16_storage_) {
             const uint32_t moe_req_sg = has_fast_sg_gemv_ ? gemv_sg_ : 0u;
             const uint32_t moe_wg_x = gemv_sg_;
             has_moe_nvfp4_ =
-                create_pipeline(spirv::moe_topk_softmax_spv, spirv::moe_topk_softmax_spv_words,
-                                4, 28, pipe_moe_topk_softmax_, w32).is_ok() &&
                 create_pipeline(spirv::moe_gate_up_act_nvfp4_spv, spirv::moe_gate_up_act_nvfp4_spv_words,
                                 5, 20, pipe_moe_gate_up_act_nvfp4_, moe_req_sg, false, 0u, true, moe_wg_x).is_ok() &&
                 create_pipeline(spirv::moe_down_reduce_nvfp4_spv, spirv::moe_down_reduce_nvfp4_spv_words,
                                 5, 16, pipe_moe_down_reduce_nvfp4_, moe_req_sg, false, 0u, true, moe_wg_x).is_ok();
+        }
+        if (has_moe_topk && has_fast_sg_gemv_) {
+            has_moe_quant_ =
+                create_pipeline(spirv::moe_gate_up_act_quant_spv, spirv::moe_gate_up_act_quant_spv_words,
+                                6, 28, pipe_moe_gate_up_act_quant_, gemv_sg_, false, 0u, true, gemv_sg_).is_ok() &&
+                create_pipeline(spirv::moe_down_reduce_quant_spv, spirv::moe_down_reduce_quant_spv_words,
+                                6, 24, pipe_moe_down_reduce_quant_, gemv_sg_, false, 0u, true, gemv_sg_).is_ok();
         }
 
         // Populate DeviceInfo.
@@ -1343,6 +1372,7 @@ public:
         //    - M > 16: Software-pipelined double-buffered RDNA3 WMMA 64x128x32
         const bool mrow_dt_ok =
             (p.b_dtype == DType::Q4_K && (p.K & 255u) == 0u) ||
+            (p.b_dtype == DType::Q5_K && (p.K & 255u) == 0u) ||
             (p.b_dtype == DType::Q8_0 && (p.K & 63u) == 0u) ||
             (p.b_dtype == DType::Q6_K && (p.K & 255u) == 0u) ||
             (p.b_dtype == DType::NVFP4 && (p.K & 63u) == 0u);
@@ -1396,6 +1426,7 @@ public:
                     const uint32_t gy  = (p.M <= 8u) ? 1u : ((p.M + 7u) / 8u);
                     const PipelineBundle& mpipe =
                         (p.b_dtype == DType::Q4_K) ? pipe_gemm_quant_q4_k_mrow_[mi] :
+                        (p.b_dtype == DType::Q5_K) ? pipe_gemm_quant_q5_k_mrow_[mi] :
                         (p.b_dtype == DType::Q8_0) ? pipe_gemm_quant_q8_0_mrow_[mi] :
                         (p.b_dtype == DType::NVFP4) ? pipe_gemm_quant_nvfp4_mrow_[mi] :
                         pipe_gemm_quant_q6_k_mrow_[mi];
@@ -1420,23 +1451,27 @@ public:
         }
 
         const bool has_strided_c = (p.ldc != 0u && p.ldc != p.N) || (p.c_col_offset != 0u);
-        if (p.b_dtype == DType::F32) {
-            if (!has_strided_c) {
-                struct Push {
-                    uint32_t M;
-                    uint32_t N;
-                    uint32_t K;
-                    uint32_t trans_b;
-                    float alpha;
-                    float beta;
-                } pc{p.M, p.N, p.K, p.trans_b ? 1u : 0u, p.alpha, p.beta};
-                const uint32_t gx = (p.N + 15u) / 16u;
-                const uint32_t gy = (p.M + 15u) / 16u;
-                return dispatch_compute(pipe_gemm_, {&a, &b, &c}, &pc, sizeof(pc), gx, gy, 1, 1u << 2, work);
-            }
-            if (!p.trans_b) {
-                return Status::unimplemented("vulkan op_gemm strided output requires trans_b=true");
-            }
+        const bool tiled_f32_ok = (p.b_dtype == DType::F32) && (p.M >= 4u || !p.trans_b);
+        const bool tiled_dense_ok = p.trans_b && (p.M >= 8u) &&
+            (p.b_dtype == DType::F16 || p.b_dtype == DType::BF16 || p.b_dtype == DType::FP8_E4M3);
+        if (!has_strided_c && (tiled_f32_ok || tiled_dense_ok)) {
+            struct Push {
+                uint32_t M;
+                uint32_t N;
+                uint32_t K;
+                uint32_t trans_b;
+                float alpha;
+                float beta;
+            } pc{p.M, p.N, p.K, p.trans_b ? 1u : 0u, p.alpha, p.beta};
+            const uint32_t gd = (p.b_dtype == DType::F32) ? 0u :
+                                (p.b_dtype == DType::F16) ? 1u :
+                                (p.b_dtype == DType::BF16) ? 2u : 3u;
+            const uint32_t gx = (p.N + 63u) / 64u;
+            const uint32_t gy = (p.M + 63u) / 64u;
+            return dispatch_compute(pipe_gemm_[gd], {&a, &b, &c}, &pc, sizeof(pc), gx, gy, 1, 1u << 2, work);
+        }
+        if (p.b_dtype == DType::F32 && !p.trans_b) {
+            return Status::unimplemented("vulkan op_gemm strided output requires trans_b=true");
         }
         if (!p.trans_b) {
             return Status::invalid_argument("vulkan quantized op_gemm requires trans_b=true");
@@ -1463,6 +1498,11 @@ public:
                 return dispatch_compute(pipe_gemm_quant_q4_k_, {&a, &b, &c},
                                         &pc, sizeof(pc), gx, p.M, 1, 1u << 2, work);
             }
+            if (p.b_dtype == DType::Q5_K && (p.K & 255u) == 0u) {
+                const uint32_t gx = (p.N + 7u) / 8u;
+                return dispatch_compute(pipe_gemm_quant_q5_k_, {&a, &b, &c},
+                                        &pc, sizeof(pc), gx, p.M, 1, 1u << 2, work);
+            }
             if (p.b_dtype == DType::Q6_K && (p.K & 255u) == 0u) {
                 const uint32_t gx = (p.N + 7u) / 8u;
                 return dispatch_compute(pipe_gemm_quant_q6_k_, {&a, &b, &c},
@@ -1471,6 +1511,16 @@ public:
             if (p.b_dtype == DType::NVFP4 && (p.K & 63u) == 0u) {
                 const uint32_t gx = (p.N + 7u) / 8u;
                 return dispatch_compute(pipe_gemm_quant_nvfp4_, {&a, &b, &c},
+                                        &pc, sizeof(pc), gx, p.M, 1, 1u << 2, work);
+            }
+            if (p.b_dtype == DType::IQ3_XXS && (p.K & 255u) == 0u) {
+                const uint32_t gx = (p.N + 7u) / 8u;
+                return dispatch_compute(pipe_gemm_quant_iq3_xxs_, {&a, &b, &c, iq_lut_buf_.get()},
+                                        &pc, sizeof(pc), gx, p.M, 1, 1u << 2, work);
+            }
+            if (p.b_dtype == DType::IQ4_XS && (p.K & 255u) == 0u) {
+                const uint32_t gx = (p.N + 7u) / 8u;
+                return dispatch_compute(pipe_gemm_quant_iq4_xs_, {&a, &b, &c},
                                         &pc, sizeof(pc), gx, p.M, 1, 1u << 2, work);
             }
         }
@@ -1710,6 +1760,59 @@ public:
         return dispatch_compute(p.head_dim <= 256u ? pipe_attention_ : pipe_attention_512_, {&q, &k, &v, &out}, &pc, sizeof(pc), gx, 1, 1, 1u << 3);
     }
 
+    Status op_hc_enter(Stream&, const Buffer& x, Buffer& h, const HcParams& p) override {
+        if (p.tokens == 0u || p.hidden_dim == 0u || p.hc_count == 0u) return Status::ok();
+        struct Push { uint32_t mode, p0, p1, p2, p3, flags; float eps; } pc{0u, p.tokens, p.hidden_dim, p.hc_count, 0u, 0u, 0.0f};
+        const uint32_t total = p.tokens * p.hc_count * p.hidden_dim;
+        return dispatch_compute(pipe_hc_ops_, {&x, &x, &h, &h}, &pc, sizeof(pc), (total + 255u) / 256u, 1u, 1u, 1u << 2);
+    }
+
+    Status op_hc_norm(Stream&, const Buffer& h, const Buffer& w, Buffer& n_out, const HcParams& p) override {
+        if (p.tokens == 0u || p.hidden_dim == 0u || p.hc_count == 0u) return Status::ok();
+        struct Push { uint32_t mode, p0, p1, p2, p3, flags; float eps; } pc{1u, p.tokens, p.hidden_dim, p.hc_count, p.add_one ? 1u : 0u, 0u, p.eps};
+        return dispatch_compute(pipe_hc_ops_, {&h, &w, &n_out, &n_out}, &pc, sizeof(pc), p.tokens * p.hc_count, 1u, 1u, 1u << 2);
+    }
+
+    Status op_hc_split_gate(Stream&, const Buffer& lo_inj, Buffer& lo, Buffer* inj, const HcParams& p) override {
+        if (p.tokens == 0u || p.hc_count == 0u) return Status::ok();
+        const uint32_t in_stride = inj ? (p.low_rank + p.hc_count) : p.low_rank;
+        if (in_stride == 0u) return Status::ok();
+        struct Push { uint32_t mode, p0, p1, p2, p3, flags; float eps; } pc{2u, p.tokens, p.hidden_dim, p.hc_count, p.low_rank, inj ? 1u : 0u, 0.0f};
+        const uint32_t total = p.tokens * in_stride;
+        const uint32_t wmask = inj ? ((1u << 2) | (1u << 3)) : (1u << 2);
+        return dispatch_compute(pipe_hc_ops_, {&lo_inj, &lo_inj, &lo, inj ? inj : &lo}, &pc, sizeof(pc), (total + 255u) / 256u, 1u, 1u, wmask);
+    }
+
+    Status op_hc_mix(Stream&, const Buffer& n_in, const Buffer& gate, Buffer& x_out, const HcParams& p) override {
+        if (p.tokens == 0u || p.hidden_dim == 0u || p.hc_count == 0u) return Status::ok();
+        struct Push { uint32_t mode, p0, p1, p2, p3, flags; float eps; } pc{3u, p.tokens, p.hidden_dim, p.hc_count, 0u, 0u, 0.0f};
+        const uint32_t total = p.tokens * p.hidden_dim;
+        return dispatch_compute(pipe_hc_ops_, {&n_in, &gate, &x_out, &x_out}, &pc, sizeof(pc), (total + 255u) / 256u, 1u, 1u, 1u << 2);
+    }
+
+    Status op_hc_write(Stream&, const Buffer& y, const Buffer& inj, Buffer& h, const HcParams& p) override {
+        if (p.tokens == 0u || p.hidden_dim == 0u || p.hc_count == 0u) return Status::ok();
+        struct Push { uint32_t mode, p0, p1, p2, p3, flags; float eps; } pc{4u, p.tokens, p.hidden_dim, p.hc_count, 0u, 0u, 0.0f};
+        const uint32_t total = p.tokens * p.hc_count * p.hidden_dim;
+        return dispatch_compute(pipe_hc_ops_, {&y, &inj, &h, &h}, &pc, sizeof(pc), (total + 255u) / 256u, 1u, 1u, 1u << 2);
+    }
+
+    Status op_q_gate_split(Stream&, const Buffer& qg, Buffer& q, Buffer& gate, const QGateSplitParams& p) override {
+        if (p.tokens == 0u || p.n_heads == 0u || p.head_dim == 0u) return Status::ok();
+        struct Push { uint32_t mode, p0, p1, p2, p3, flags; float eps; } pc{5u, p.tokens, p.n_heads, p.head_dim, 0u, 0u, 0.0f};
+        const uint32_t total = p.tokens * p.n_heads * p.head_dim;
+        return dispatch_compute(pipe_hc_ops_, {&qg, &qg, &q, &gate}, &pc, sizeof(pc), (total + 255u) / 256u, 1u, 1u, (1u << 2) | (1u << 3));
+    }
+
+    Status op_sigmoid_mul(Stream&, const Buffer& gate, Buffer& y, const SigmoidMulParams& p) override {
+        if (p.rows == 0u || p.cols == 0u || p.emit_f16_preq) {
+            return p.emit_f16_preq ? Status::unimplemented("vulkan op_sigmoid_mul emit_f16_preq unsupported") : Status::ok();
+        }
+        struct Push { uint32_t mode, p0, p1, p2, p3, flags; float eps; } pc{6u, p.rows, p.cols, p.scalar_gate ? 1u : 0u, 0u, 0u, 0.0f};
+        const uint32_t total = p.rows * p.cols;
+        return dispatch_compute(pipe_hc_ops_, {&gate, &gate, &y, &y}, &pc, sizeof(pc), (total + 255u) / 256u, 1u, 1u, 1u << 2);
+    }
+
     Status op_moe_fused_ffn(Stream&,
                             const Buffer& x, const Buffer& router_logits,
                             const Buffer& gate_exps, const Buffer& up_exps,
@@ -1731,12 +1834,30 @@ public:
         (void)host_up_exps; (void)host_down_exps; (void)host_gate_exps;
         (void)cputail_slot_dev; (void)cputail_dseq; (void)cputail_hits;
         if (p.M == 0u || p.H == 0u || p.FF == 0u || p.num_experts == 0u || p.top_k == 0u) return Status::ok();
-        if (!has_moe_nvfp4_ || p.non_gated || p.sigmoid_gating || p.weights_scale != 1.0f ||
-            (!p.post_topk_expert_scale && !p.preselected_topk && router_bias != nullptr) ||
-            shexp_gate != nullptr || expert_slot_map != nullptr || p.accumulate_out ||
-            p.gate_dtype != DType::NVFP4 || p.up_dtype != DType::NVFP4 || p.down_dtype != DType::NVFP4 ||
-            (p.H & 63u) != 0u || (p.FF & 63u) != 0u || p.num_experts > 512u || p.top_k > 16u) {
-            return Status::unimplemented("vulkan op_moe_fused_ffn supports NVFP4 gated MoE (E<=512, K<=16)");
+        auto moe_quant_dt_ok = [](DType dt, uint32_t k_dim) noexcept -> bool {
+            if (dt == DType::Q8_0) return (k_dim & 31u) == 0u;
+            if (dt == DType::Q4_K || dt == DType::Q5_K || dt == DType::Q6_K ||
+                dt == DType::IQ4_XS || dt == DType::IQ3_XXS) {
+                return (k_dim & 255u) == 0u;
+            }
+            return false;
+        };
+        const bool common_ok = !p.non_gated && !p.sigmoid_gating && p.weights_scale == 1.0f &&
+            (p.post_topk_expert_scale || p.preselected_topk || router_bias == nullptr) &&
+            shexp_gate == nullptr && expert_slot_map == nullptr &&
+            p.num_experts <= 512u && p.top_k <= 16u;
+        const bool nvfp4_moe_ok = common_ok && has_moe_nvfp4_ && !p.accumulate_out &&
+            p.gate_dtype == DType::NVFP4 && p.up_dtype == DType::NVFP4 && p.down_dtype == DType::NVFP4 &&
+            (p.H & 63u) == 0u && (p.FF & 63u) == 0u;
+        const bool quant_moe_ok = common_ok && has_moe_quant_ && !nvfp4_moe_ok &&
+            moe_quant_dt_ok(p.gate_dtype, p.H) &&
+            moe_quant_dt_ok(p.up_dtype, p.H) &&
+            moe_quant_dt_ok(p.down_dtype, p.FF) &&
+            gate_exps.size_bytes() < 0xFFFFFF00ULL &&
+            up_exps.size_bytes() < 0xFFFFFF00ULL &&
+            down_exps.size_bytes() < 0xFFFFFF00ULL;
+        if (!nvfp4_moe_ok && !quant_moe_ok) {
+            return Status::unimplemented("vulkan op_moe_fused_ffn supports NVFP4/GGUF quantized gated MoE (E<=512, K<=16)");
         }
         if (p.preselected_topk && router_bias == nullptr) {
             return Status::invalid_argument("vulkan op_moe_fused_ffn preselected_topk requires top_weights in router_bias");
@@ -1781,18 +1902,38 @@ public:
             moe_act_ = std::move(*b);
         }
 
-        struct GuPush { uint32_t M, H, FF, top_k, use_gelu; } gpc{
-            p.M, p.H, p.FF, p.top_k, p.gelu ? 1u : 0u
+        if (nvfp4_moe_ok) {
+            struct GuPush { uint32_t M, H, FF, top_k, use_gelu; } gpc{
+                p.M, p.H, p.FF, p.top_k, p.gelu ? 1u : 0u
+            };
+            Status st = dispatch_compute(pipe_moe_gate_up_act_nvfp4_,
+                                         {&x, top_ids_buf, &gate_exps, &up_exps, moe_act_.get()},
+                                         &gpc, sizeof(gpc), (p.FF + 7u) / 8u, p.top_k, p.M, 1u << 4);
+            if (!st) return st;
+
+            struct DnPush { uint32_t M, H, FF, top_k; } dpc{ p.M, p.H, p.FF, p.top_k };
+            return dispatch_compute(pipe_moe_down_reduce_nvfp4_,
+                                    {moe_act_.get(), top_ids_buf, top_w_buf, &down_exps, &out},
+                                    &dpc, sizeof(dpc), (p.H + 7u) / 8u, p.M, 1u, 1u << 4);
+        }
+
+        struct QGuPush { uint32_t M, H, FF, top_k, gate_dt, up_dt, use_gelu; } qgpc{
+            p.M, p.H, p.FF, p.top_k,
+            shader_dtype_code(p.gate_dtype), shader_dtype_code(p.up_dtype),
+            p.gelu ? 1u : 0u
         };
-        Status st = dispatch_compute(pipe_moe_gate_up_act_nvfp4_,
-                                     {&x, top_ids_buf, &gate_exps, &up_exps, moe_act_.get()},
-                                     &gpc, sizeof(gpc), (p.FF + 7u) / 8u, p.top_k, p.M, 1u << 4);
+        Status st = dispatch_compute(pipe_moe_gate_up_act_quant_,
+                                     {&x, top_ids_buf, &gate_exps, &up_exps, moe_act_.get(), iq_lut_buf_.get()},
+                                     &qgpc, sizeof(qgpc), (p.FF + 7u) / 8u, p.top_k, p.M, 1u << 4);
         if (!st) return st;
 
-        struct DnPush { uint32_t M, H, FF, top_k; } dpc{ p.M, p.H, p.FF, p.top_k };
-        return dispatch_compute(pipe_moe_down_reduce_nvfp4_,
-                                {moe_act_.get(), top_ids_buf, top_w_buf, &down_exps, &out},
-                                &dpc, sizeof(dpc), (p.H + 7u) / 8u, p.M, 1u, 1u << 4);
+        struct QDnPush { uint32_t M, H, FF, top_k, down_dt, accumulate; } qdpc{
+            p.M, p.H, p.FF, p.top_k,
+            shader_dtype_code(p.down_dtype), p.accumulate_out ? 1u : 0u
+        };
+        return dispatch_compute(pipe_moe_down_reduce_quant_,
+                                {moe_act_.get(), top_ids_buf, top_w_buf, &down_exps, &out, iq_lut_buf_.get()},
+                                &qdpc, sizeof(qdpc), (p.H + 7u) / 8u, p.M, 1u, 1u << 4);
     }
 
 private:
@@ -2239,14 +2380,18 @@ private:
     PipelineBundle pipe_rmsnorm_{};
     PipelineBundle pipe_softmax_{};
     PipelineBundle pipe_rope_{};
-    PipelineBundle pipe_gemm_{};
+    PipelineBundle pipe_gemm_[4]{};
     PipelineBundle pipe_gemm_quant_{};
     PipelineBundle pipe_gemm_quant_q8_0_{};
     PipelineBundle pipe_gemm_quant_q4_k_{};
+    PipelineBundle pipe_gemm_quant_q5_k_{};
     PipelineBundle pipe_gemm_quant_q6_k_{};
     PipelineBundle pipe_gemm_quant_nvfp4_{};
+    PipelineBundle pipe_gemm_quant_iq3_xxs_{};
+    PipelineBundle pipe_gemm_quant_iq4_xs_{};
     PipelineBundle pipe_gemm_quant_q8_0_mrow_[5]{};
     PipelineBundle pipe_gemm_quant_q4_k_mrow_[5]{};
+    PipelineBundle pipe_gemm_quant_q5_k_mrow_[5]{};
     PipelineBundle pipe_gemm_quant_q6_k_mrow_[5]{};
     PipelineBundle pipe_gemm_quant_nvfp4_mrow_[5]{};
     PipelineBundle pipe_qkv_q4_k_[2]{};
@@ -2274,10 +2419,14 @@ private:
     PipelineBundle pipe_qk_norm_rope_kv_store_{};
     PipelineBundle pipe_embedding_{};
     PipelineBundle pipe_scale_bias_add_{};
+    PipelineBundle pipe_hc_ops_{};
     PipelineBundle pipe_moe_topk_softmax_{};
     PipelineBundle pipe_moe_gate_up_act_nvfp4_{};
     PipelineBundle pipe_moe_down_reduce_nvfp4_{};
+    PipelineBundle pipe_moe_gate_up_act_quant_{};
+    PipelineBundle pipe_moe_down_reduce_quant_{};
     bool has_moe_nvfp4_ = false;
+    bool has_moe_quant_ = false;
     BufferPtr moe_top_ids_;
     BufferPtr moe_top_w_;
     BufferPtr moe_act_;
