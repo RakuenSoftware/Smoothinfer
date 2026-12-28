@@ -230,7 +230,7 @@ std::vector<si::Device*> collect_test_devices(si::DeviceRegistry& reg) {
     for (si::Device* d : reg.devices()) {
         if (!d) continue;
         if (d->info().backend_name == "cpu" || d->info().backend_name == "vulkan" ||
-            d->info().backend_name == "cuda") {
+            d->info().backend_name == "cuda" || d->info().backend_name == "hip") {
             out.push_back(d);
         }
     }
