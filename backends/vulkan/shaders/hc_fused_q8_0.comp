@@ -1,0 +1,179 @@
+#version 450
+#extension GL_GOOGLE_include_directive : enable
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Fused Q8_0 Hyper-Connection Projections (SIMD8/16/32/64 via local_size_x_id=1):
+// - SPEC_MODE == 0 (down_inj_split): N_in[M, HC*H] @ W_down_inj[LR+HC, HC*H]^T
+//     -> fused /HC + SiLU -> Lo[M, LR] and 2*sigmoid -> Inj[M, HC].
+//     2 output cols/subgroup (8 cols/WG), Grid = ((LR + HC + 7) / 8, M, 1).
+// - SPEC_MODE == 1 (up_mix): Lo[M, LR] @ W_up[HC*H, LR]^T + sigmoid + weighted HC mix with N_in
+//     -> X_out[M, H]. Eliminates intermediate Gate[M, HC*H] DRAM round-trip & op_hc_mix dispatch!
+//     1 hidden dim d/subgroup (4 dims/WG), Grid = ((H + 3) / 4, M, 1).
+layout(local_size_x = 32, local_size_x_id = 1, local_size_y = 4, local_size_z = 1) in;
+layout(constant_id = 2) const uint SPEC_MODE = 0u;
+
+layout(set = 0, binding = 0) readonly buffer BufA  { vec4  A4[]; };
+layout(set = 0, binding = 1) readonly buffer BufB  { uint  B[]; };
+layout(set = 0, binding = 2) buffer BufC           { float C[]; };
+layout(set = 0, binding = 3) writeonly buffer BufD { float D[]; };
+
+layout(push_constant) uniform Push {
+    uint M;
+    uint H;
+    uint hc;
+    uint lr;
+} pc;
+
+#include "quant_common.glsl"
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint ly   = gl_LocalInvocationID.y;
+    uint row  = gl_WorkGroupID.y;
+    if (row >= pc.M) return;
+
+    if (SPEC_MODE == 0u) {
+        uint N_tot = pc.lr + pc.hc;
+        uint col0  = (gl_WorkGroupID.x * 4u + ly) * 2u;
+        if (col0 >= N_tot) return;
+        bool has1 = (col0 + 1u < N_tot);
+
+        uint K         = pc.hc * pc.H;
+        uint nb_pairs  = K >> 6u;
+        uint row_words = nb_pairs * 17u;
+        uint base0     = col0 * row_words;
+        uint base1     = has1 ? (base0 + row_words) : base0;
+        uint a4_row    = (row * K) >> 2u;
+
+        float acc0 = 0.0;
+        float acc1 = 0.0;
+        for (uint p = lane; p < nb_pairs; p += gl_WorkGroupSize.x) {
+            uint ab4 = a4_row + (p << 4u);
+            uint wp0 = base0 + p * 17u;
+            uint wp1 = base1 + p * 17u;
+            SI_Q8_0_PAIR_STEP(B, B, wp0, wp1, ab4, acc0, acc1);
+        }
+
+        float sum0 = subgroupAdd(acc0);
+        float sum1 = subgroupAdd(acc1);
+
+        if (lane == 0u) {
+            float inv_hc = 1.0 / float(pc.hc);
+            float v0 = sum0 * inv_hc;
+            float s0 = 1.0 / (1.0 + exp(-v0));
+            if (col0 < pc.lr) {
+                C[row * pc.lr + col0] = v0 * s0;
+            } else {
+                D[row * pc.hc + (col0 - pc.lr)] = 2.0 * s0;
+            }
+            if (has1) {
+                uint col1 = col0 + 1u;
+                float v1 = sum1 * inv_hc;
+                float s1 = 1.0 / (1.0 + exp(-v1));
+                if (col1 < pc.lr) {
+                    C[row * pc.lr + col1] = v1 * s1;
+                } else {
+                    D[row * pc.hc + (col1 - pc.lr)] = 2.0 * s1;
+                }
+            }
+        }
+        return;
+    }
+
+    // SPEC_MODE == 1u: fused W_up @ Lo + sigmoid + mix with N_in (C[]) -> X_out (D[])
+    uint d = gl_WorkGroupID.x * 4u + ly;
+    if (d >= pc.H) return;
+
+    uint nb_blocks = pc.lr >> 5u;
+    uint row_words = (pc.lr >> 6u) * 17u;
+    uint a4_row    = (row * pc.lr) >> 2u;
+
+    if (pc.hc == 4u) {
+        uint b0 = d * row_words;
+        uint b1 = (pc.H + d) * row_words;
+        uint b2 = (2u * pc.H + d) * row_words;
+        uint b3 = (3u * pc.H + d) * row_words;
+        float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
+
+        for (uint blk = lane; blk < nb_blocks; blk += gl_WorkGroupSize.x) {
+            uint p      = blk >> 1u;
+            bool is_odd = (blk & 1u) != 0u;
+            uint ab4    = a4_row + (blk << 3u);
+            uint d_off  = p * 17u + (is_odd ? 8u : 0u);
+            uint q_off  = p * 17u + (is_odd ? 9u : 0u);
+
+            uint dw0 = B[b0 + d_off], dw1 = B[b1 + d_off], dw2 = B[b2 + d_off], dw3 = B[b3 + d_off];
+            float d0 = is_odd ? unpackHalf2x16(dw0).y : unpackHalf2x16(dw0).x;
+            float d1 = is_odd ? unpackHalf2x16(dw1).y : unpackHalf2x16(dw1).x;
+            float d2 = is_odd ? unpackHalf2x16(dw2).y : unpackHalf2x16(dw2).x;
+            float d3 = is_odd ? unpackHalf2x16(dw3).y : unpackHalf2x16(dw3).x;
+
+            uint cur0 = B[b0 + q_off], cur1 = B[b1 + q_off], cur2 = B[b2 + q_off], cur3 = B[b3 + q_off];
+            float s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
+            for (uint g = 0u; g < 8u; ++g) {
+                vec4 v    = A4[ab4 + g];
+                uint step = (g == 7u && is_odd) ? 7u : (g + 1u);
+                uint n0 = B[b0 + q_off + step];
+                uint n1 = B[b1 + q_off + step];
+                uint n2 = B[b2 + q_off + step];
+                uint n3 = B[b3 + q_off + step];
+                s0 += dot_u32_i8_v4(is_odd ? cur0 : ((cur0 >> 16u) | (n0 << 16u)), v);
+                s1 += dot_u32_i8_v4(is_odd ? cur1 : ((cur1 >> 16u) | (n1 << 16u)), v);
+                s2 += dot_u32_i8_v4(is_odd ? cur2 : ((cur2 >> 16u) | (n2 << 16u)), v);
+                s3 += dot_u32_i8_v4(is_odd ? cur3 : ((cur3 >> 16u) | (n3 << 16u)), v);
+                cur0 = n0; cur1 = n1; cur2 = n2; cur3 = n3;
+            }
+            a0 = fma(s0, d0, a0);
+            a1 = fma(s1, d1, a1);
+            a2 = fma(s2, d2, a2);
+            a3 = fma(s3, d3, a3);
+        }
+
+        float g0 = subgroupAdd(a0);
+        float g1 = subgroupAdd(a1);
+        float g2 = subgroupAdd(a2);
+        float g3 = subgroupAdd(a3);
+        if (lane == 0u) {
+            uint nb = row * (4u * pc.H) + d;
+            float mix_v = C[nb]            / (1.0 + exp(-g0))
+                        + C[nb + pc.H]     / (1.0 + exp(-g1))
+                        + C[nb + 2u*pc.H]  / (1.0 + exp(-g2))
+                        + C[nb + 3u*pc.H]  / (1.0 + exp(-g3));
+            D[row * pc.H + d] = mix_v * 0.25;
+        }
+        return;
+    }
+
+    float mix_v = 0.0;
+    uint n_base = row * (pc.hc * pc.H) + d;
+    for (uint c = 0u; c < pc.hc; ++c) {
+        uint base = (c * pc.H + d) * row_words;
+        float acc = 0.0;
+        for (uint blk = lane; blk < nb_blocks; blk += gl_WorkGroupSize.x) {
+            uint p      = blk >> 1u;
+            bool is_odd = (blk & 1u) != 0u;
+            uint ab4    = a4_row + (blk << 3u);
+            uint wp     = base + p * 17u;
+            uint dw     = B[wp + (is_odd ? 8u : 0u)];
+            float sc    = is_odd ? unpackHalf2x16(dw).y : unpackHalf2x16(dw).x;
+            uint qb     = wp + (is_odd ? 9u : 0u);
+            uint cur    = B[qb];
+            float s     = 0.0;
+            for (uint g = 0u; g < 8u; ++g) {
+                vec4 v    = A4[ab4 + g];
+                uint step = (g == 7u && is_odd) ? 7u : (g + 1u);
+                uint nxt  = B[qb + step];
+                s += dot_u32_i8_v4(is_odd ? cur : ((cur >> 16u) | (nxt << 16u)), v);
+                cur = nxt;
+            }
+            acc = fma(s, sc, acc);
+        }
+        float gc = subgroupAdd(acc);
+        if (lane == 0u) {
+            mix_v = fma(1.0 / (1.0 + exp(-gc)), C[n_base + c * pc.H], mix_v);
+        }
+    }
+    if (lane == 0u) {
+        D[row * pc.H + d] = mix_v / float(pc.hc);
+    }
+}

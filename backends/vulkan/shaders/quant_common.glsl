@@ -83,6 +83,41 @@ float dot_u32_i8_v4(uint w, vec4 v) {
                v.w * float(bitfieldExtract(iw, 24, 8)))));
 }
 
+// Aligned 17-word (68B = 2 Q8_0 blocks = 64 elements) dual-row dot step shared by
+// gemm_quant_q8_0, gemm_quant_gate_up_silu_q8_0, and hc_fused_q8_0.
+#define SI_Q8_0_PAIR_STEP(BUF0, BUF1, WP0, WP1, AB4, ACC0, ACC1) do { \
+    uint _x0 = BUF0[(WP0) + 0u]; \
+    uint _y0 = BUF1[(WP1) + 0u]; \
+    float _d0a = unpackHalf2x16(_x0).x; \
+    float _d1a = unpackHalf2x16(_y0).x; \
+    vec4 _v0 = A4[(AB4) + 0u]; \
+    float _s0 = fma(_v0.x, float(bitfieldExtract(int(_x0), 16, 8)), _v0.y * float(bitfieldExtract(int(_x0), 24, 8))); \
+    float _s1 = fma(_v0.x, float(bitfieldExtract(int(_y0), 16, 8)), _v0.y * float(bitfieldExtract(int(_y0), 24, 8))); \
+    vec4 _prev = _v0; \
+    for (uint _g = 1u; _g <= 7u; ++_g) { \
+        vec4 _cur = A4[(AB4) + _g]; \
+        _s0 += dot_u32_i8(BUF0[(WP0) + _g], _prev.z, _prev.w, _cur.x, _cur.y); \
+        _s1 += dot_u32_i8(BUF1[(WP1) + _g], _prev.z, _prev.w, _cur.x, _cur.y); \
+        _prev = _cur; \
+    } \
+    uint _x8 = BUF0[(WP0) + 8u]; \
+    uint _y8 = BUF1[(WP1) + 8u]; \
+    _s0 = fma(_prev.z, float(bitfieldExtract(int(_x8), 0, 8)), fma(_prev.w, float(bitfieldExtract(int(_x8), 8, 8)), _s0)); \
+    _s1 = fma(_prev.z, float(bitfieldExtract(int(_y8), 0, 8)), fma(_prev.w, float(bitfieldExtract(int(_y8), 8, 8)), _s1)); \
+    (ACC0) = fma(_s0, _d0a, (ACC0)); \
+    (ACC1) = fma(_s1, _d1a, (ACC1)); \
+    float _d0b = unpackHalf2x16(_x8).y; \
+    float _d1b = unpackHalf2x16(_y8).y; \
+    float _t0 = 0.0, _t1 = 0.0; \
+    for (uint _g = 0u; _g < 8u; ++_g) { \
+        vec4 _v = A4[(AB4) + 8u + _g]; \
+        _t0 += dot_u32_i8_v4(BUF0[(WP0) + 9u + _g], _v); \
+        _t1 += dot_u32_i8_v4(BUF1[(WP1) + 9u + _g], _v); \
+    } \
+    (ACC0) = fma(_t0, _d0b, (ACC0)); \
+    (ACC1) = fma(_t1, _d1b, (ACC1)); \
+} while (false)
+
 void get_scale_min_k4_words(uint u, uint w0, uint w1, uint w2, out uint sc, out uint mn) {
     if (u < 4u) {
         sc = (w0 >> (u * 8u)) & 63u;

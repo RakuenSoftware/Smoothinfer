@@ -79,49 +79,10 @@ void main() {
         }
     } else {
         for (uint p = lane; p < nb_pairs; p += gl_WorkGroupSize.x) {
-            uint ab4 = a4_row + (p << 4u); // p * 16 vec4s = p * 64 floats
+            uint ab4 = a4_row + (p << 4u);
             uint wp0 = base0 + p * 17u;
             uint wp1 = base1 + p * 17u;
-
-            // Block 0 (elements 0..31): w[0] has d0 (lo16) + q[0..1] (hi16),
-            // w[1..7] have q[2..29], w[8] has q[30..31] (lo16) + d1 (hi16).
-            uint x0    = B[wp0 + 0u];
-            uint y0    = B[wp1 + 0u];
-            float d0_a = unpackHalf2x16(x0).x;
-            float d1_a = unpackHalf2x16(y0).x;
-
-            vec4 v0  = A4[ab4 + 0u];
-            float s0 = fma(v0.x, float(bitfieldExtract(int(x0), 16, 8)), v0.y * float(bitfieldExtract(int(x0), 24, 8)));
-            float s1 = fma(v0.x, float(bitfieldExtract(int(y0), 16, 8)), v0.y * float(bitfieldExtract(int(y0), 24, 8)));
-
-            vec4 prev = v0;
-            for (uint g = 1u; g <= 7u; ++g) {
-                vec4 cur = A4[ab4 + g];
-                s0 += dot_u32_i8(B[wp0 + g], prev.z, prev.w, cur.x, cur.y);
-                s1 += dot_u32_i8(B[wp1 + g], prev.z, prev.w, cur.x, cur.y);
-                prev = cur;
-            }
-
-            uint x8 = B[wp0 + 8u];
-            uint y8 = B[wp1 + 8u];
-            s0 = fma(prev.z, float(bitfieldExtract(int(x8), 0, 8)), fma(prev.w, float(bitfieldExtract(int(x8), 8, 8)), s0));
-            s1 = fma(prev.z, float(bitfieldExtract(int(y8), 0, 8)), fma(prev.w, float(bitfieldExtract(int(y8), 8, 8)), s1));
-
-            acc0 = fma(s0, d0_a, acc0);
-            acc1 = fma(s1, d1_a, acc1);
-
-            // Block 1 (elements 32..63): d1 in hi16 of w[8], q[0..31] in w[9..16] (fully aligned!).
-            float d0_b = unpackHalf2x16(x8).y;
-            float d1_b = unpackHalf2x16(y8).y;
-            float t0   = 0.0;
-            float t1   = 0.0;
-            for (uint g = 0u; g < 8u; ++g) {
-                vec4 v = A4[ab4 + 8u + g];
-                t0 += dot_u32_i8_v4(B[wp0 + 9u + g], v);
-                t1 += dot_u32_i8_v4(B[wp1 + 9u + g], v);
-            }
-            acc0 = fma(t0, d0_b, acc0);
-            acc1 = fma(t1, d1_b, acc1);
+            SI_Q8_0_PAIR_STEP(B, B, wp0, wp1, ab4, acc0, acc1);
         }
     }
 

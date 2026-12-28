@@ -279,12 +279,110 @@ int main() {
         si::Device* cpu = reg.find_device("cpu:0");
         check(cpu != nullptr, "cpu:0 available for op_gdn_step parity");
         if (cpu) {
-            const uint32_t nk = 4u, nv = 8u, hk = 32u, hv = 32u, W = 4u;
-            const uint32_t conv_d = 2u * nk * hk + nv * hv;
-            const uint32_t v_dim = nv * hv;
-            const uint32_t qkvz_stride = conv_d + v_dim;
-            const uint32_t ba_stride = 2u * nv;
-            for (uint32_t T : {1u, 12u, 20u}) {
+            // Fast-decay chunked WY parity (G[C-1] < -100: exercises exp_no_subnorm_f32 subnormal-free path)
+            {
+                const uint32_t nk = 4u, nv = 8u, hk = 32u, hv = 32u, W = 4u, T = 45u;
+                const uint32_t conv_d = 2u * nk * hk + nv * hv;
+                const uint32_t v_dim = nv * hv;
+                si::GdnLayerState st_seq, st_chk;
+                st_seq.init(conv_d, W, nk, nv, hk, hv);
+                st_chk.init(conv_d, W, nk, nv, hk, hv);
+                std::vector<float> qkv(static_cast<std::size_t>(T) * conv_d), z(static_cast<std::size_t>(T) * v_dim);
+                std::vector<float> a(static_cast<std::size_t>(T) * nv, 1.8f), b(static_cast<std::size_t>(T) * nv, 0.3f);
+                for (std::size_t i = 0; i < qkv.size(); ++i) qkv[i] = std::sin(static_cast<float>(i) * 0.043f) * 0.4f;
+                for (std::size_t i = 0; i < z.size(); ++i) z[i] = std::cos(static_cast<float>(i) * 0.029f) * 0.4f;
+                std::vector<float> cw(static_cast<std::size_t>(conv_d) * W, 0.25f), alog(nv, -2.5f), dtb(nv, 0.5f), nw(hv, 1.0f);
+                std::vector<float> o_seq(static_cast<std::size_t>(T) * v_dim), o_chk(static_cast<std::size_t>(T) * v_dim);
+                si::GdnStepInputs gin{};
+                gin.seq_len = T; gin.qkv = qkv.data(); gin.conv_weight = cw.data();
+                gin.alpha = a.data(); gin.a_log = alog.data(); gin.dt_bias = dtb.data();
+                gin.a_is_neg_exp = true; gin.beta_in = b.data(); gin.z_gate = z.data();
+                gin.norm_weight = nw.data(); gin.norm_eps = 1e-6f;
+                si::gdn_step_sequential_f32(st_seq, gin, o_seq.data());
+                si::gdn_prefill_chunked_f32(st_chk, gin, o_chk.data(), 64u);
+                float max_od = 0.0f, max_sd = 0.0f;
+                for (std::size_t i = 0; i < o_seq.size(); ++i) {
+                    check(std::isfinite(o_chk[i]), "fast-decay chunked output finite");
+                    max_od = std::max(max_od, std::fabs(o_seq[i] - o_chk[i]));
+                }
+                for (std::size_t i = 0; i < st_seq.ssm_state.size(); ++i) {
+                    max_sd = std::max(max_sd, std::fabs(st_seq.ssm_state[i] - st_chk.ssm_state[i]));
+                }
+                std::printf("  [GDN FastDecay Chunked T=%u] out_diff=%.2e state_diff=%.2e\n", T, max_od, max_sd);
+                check(max_od < 1e-4f && max_sd < 1e-4f, "fast-decay chunked WY matches sequential");
+            }
+
+            // R=3 Householder GDP + non-multiple-of-4 hv (exercises 4-row SIMD tiled + remainder path)
+            {
+                const uint32_t R = 3u, nk = 4u, nv = 8u, hk = 36u, hv = 35u, W = 4u, T = 25u;
+                const uint32_t conv_d = (1u + R) * nk * hk + R * nv * hv;
+                const uint32_t v_dim = nv * hv;
+                const uint32_t qkvz_stride = conv_d + v_dim;
+                const uint32_t ba_stride = R * nv;
+                si::GdnLayerState st_ref;
+                st_ref.init(conv_d, W, nk, nv, hk, hv);
+                std::vector<float> qkvz(static_cast<std::size_t>(T) * qkvz_stride);
+                std::vector<float> b_h(static_cast<std::size_t>(T) * ba_stride), a_h(static_cast<std::size_t>(T) * nv);
+                std::vector<float> qkv_c(static_cast<std::size_t>(T) * conv_d), z_c(static_cast<std::size_t>(T) * v_dim);
+                for (std::size_t i = 0; i < qkvz.size(); ++i) qkvz[i] = std::sin(static_cast<float>(i) * 0.023f) * 0.35f;
+                for (std::size_t i = 0; i < b_h.size(); ++i) b_h[i] = std::cos(static_cast<float>(i) * 0.061f) * 0.5f;
+                for (std::size_t i = 0; i < a_h.size(); ++i) a_h[i] = std::sin(static_cast<float>(i) * 0.083f) * 0.5f;
+                for (uint32_t t = 0; t < T; ++t) {
+                    std::memcpy(qkv_c.data() + t * conv_d, qkvz.data() + t * qkvz_stride, conv_d * sizeof(float));
+                    std::memcpy(z_c.data() + t * v_dim, qkvz.data() + t * qkvz_stride + conv_d, v_dim * sizeof(float));
+                }
+                std::vector<float> cw(static_cast<std::size_t>(conv_d) * W, 0.25f), alog(nv, -0.4f), dtb(nv, 0.1f), nw(static_cast<std::size_t>(nv) * hv, 1.0f);
+                std::vector<float> out_ref(static_cast<std::size_t>(T) * v_dim, 0.0f);
+                si::GdnStepInputs gin{};
+                gin.seq_len = T; gin.qkv = qkv_c.data(); gin.conv_weight = cw.data();
+                gin.alpha = a_h.data(); gin.a_log = alog.data(); gin.dt_bias = dtb.data();
+                gin.a_is_neg_exp = true; gin.beta_in = b_h.data(); gin.z_gate = z_c.data();
+                gin.norm_weight = nw.data(); gin.norm_eps = 1e-6f;
+                gin.householder_count = R; gin.gate_before_norm = true;
+                si::gdn_step_sequential_f32(st_ref, gin, out_ref.data());
+
+                auto b_qkvz = *cpu->allocate(qkvz.size() * 4), b_b = *cpu->allocate(b_h.size() * 4), b_a = *cpu->allocate(a_h.size() * 4);
+                auto b_cw = *cpu->allocate(cw.size() * 4), b_al = *cpu->allocate(alog.size() * 4);
+                auto b_dt = *cpu->allocate(dtb.size() * 4), b_nw = *cpu->allocate(nw.size() * 4);
+                auto b_cs = *cpu->allocate(st_ref.conv_state.size() * 4), b_ss = *cpu->allocate(st_ref.ssm_state.size() * 4);
+                auto b_out = *cpu->allocate(out_ref.size() * 4);
+                (void)cpu->copy_to_device(*b_qkvz, 0, qkvz.data(), qkvz.size() * 4);
+                (void)cpu->copy_to_device(*b_b, 0, b_h.data(), b_h.size() * 4);
+                (void)cpu->copy_to_device(*b_a, 0, a_h.data(), a_h.size() * 4);
+                (void)cpu->copy_to_device(*b_cw, 0, cw.data(), cw.size() * 4);
+                (void)cpu->copy_to_device(*b_al, 0, alog.data(), alog.size() * 4);
+                (void)cpu->copy_to_device(*b_dt, 0, dtb.data(), dtb.size() * 4);
+                (void)cpu->copy_to_device(*b_nw, 0, nw.data(), nw.size() * 4);
+                (void)cpu->fill_zero(cpu->default_stream(), *b_cs, 0, st_ref.conv_state.size() * 4);
+                (void)cpu->fill_zero(cpu->default_stream(), *b_ss, 0, st_ref.ssm_state.size() * 4);
+                const si::GdnGpuParams gp{
+                    .seq_len = T, .conv_dim = conv_d, .conv_kernel = W,
+                    .n_k_heads = nk, .n_v_heads = nv, .head_k_dim = hk, .head_v_dim = hv,
+                    .qkvz_stride = qkvz_stride, .ba_stride = ba_stride,
+                    .norm_eps = 1e-6f, .a_is_neg_exp = true, .sigmoid_gate = false,
+                    .householder_count = R, .gate_before_norm = true,
+                };
+                check(cpu->op_gdn_step(cpu->default_stream(), *b_qkvz, nullptr, *b_b, b_a.get(),
+                                       *b_cw, b_al.get(), b_dt.get(), b_nw.get(), *b_cs, *b_ss, *b_out, gp).is_ok(),
+                      "cpu op_gdn_step R=3 hv=35 ok");
+                std::vector<float> out_got(out_ref.size()), ss_got(st_ref.ssm_state.size());
+                (void)cpu->copy_from_device(out_got.data(), *b_out, 0, out_got.size() * 4);
+                (void)cpu->copy_from_device(ss_got.data(), *b_ss, 0, ss_got.size() * 4);
+                float max_od = 0.0f, max_sd = 0.0f;
+                for (std::size_t i = 0; i < out_ref.size(); ++i) max_od = std::max(max_od, std::fabs(out_ref[i] - out_got[i]));
+                for (std::size_t i = 0; i < ss_got.size(); ++i) max_sd = std::max(max_sd, std::fabs(st_ref.ssm_state[i] - ss_got[i]));
+                std::printf("  [CPU op_gdn_step R=3 hv=35 T=%u] out_diff=%.2e state_diff=%.2e\n", T, max_od, max_sd);
+                check(max_od < 1e-4f && max_sd < 1e-4f, "cpu op_gdn_step R=3 hv=35 parity");
+            }
+
+            struct Cfg { uint32_t hk, hv, T; };
+            for (const Cfg cfg : {Cfg{32u, 32u, 1u}, Cfg{32u, 32u, 12u}, Cfg{32u, 32u, 20u},
+                                  Cfg{32u, 32u, 37u}, Cfg{32u, 32u, 73u}, Cfg{128u, 128u, 37u}}) {
+                const uint32_t nk = 4u, nv = 8u, hk = cfg.hk, hv = cfg.hv, W = 4u, T = cfg.T;
+                const uint32_t conv_d = 2u * nk * hk + nv * hv;
+                const uint32_t v_dim = nv * hv;
+                const uint32_t qkvz_stride = conv_d + v_dim;
+                const uint32_t ba_stride = 2u * nv;
                 si::GdnLayerState st_ref;
                 st_ref.init(conv_d, W, nk, nv, hk, hv);
                 std::vector<float> qkvz(static_cast<std::size_t>(T) * qkvz_stride);

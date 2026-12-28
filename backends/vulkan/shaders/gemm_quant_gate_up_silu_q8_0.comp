@@ -37,43 +37,7 @@ void main() {
     for (uint p = lane; p < nb_pairs; p += gl_WorkGroupSize.x) {
         uint ab4 = p << 4u;
         uint wp  = base + p * 17u;
-
-        uint x0 = G[wp + 0u];
-        uint y0 = U[wp + 0u];
-        float dg_a = unpackHalf2x16(x0).x;
-        float du_a = unpackHalf2x16(y0).x;
-
-        vec4 v0 = A4[ab4 + 0u];
-        float sg = fma(v0.x, float(bitfieldExtract(int(x0), 16, 8)), v0.y * float(bitfieldExtract(int(x0), 24, 8)));
-        float su = fma(v0.x, float(bitfieldExtract(int(y0), 16, 8)), v0.y * float(bitfieldExtract(int(y0), 24, 8)));
-
-        vec4 prev = v0;
-        for (uint g = 1u; g <= 7u; ++g) {
-            vec4 cur = A4[ab4 + g];
-            sg += dot_u32_i8(G[wp + g], prev.z, prev.w, cur.x, cur.y);
-            su += dot_u32_i8(U[wp + g], prev.z, prev.w, cur.x, cur.y);
-            prev = cur;
-        }
-
-        uint x8 = G[wp + 8u];
-        uint y8 = U[wp + 8u];
-        sg = fma(prev.z, float(bitfieldExtract(int(x8), 0, 8)), fma(prev.w, float(bitfieldExtract(int(x8), 8, 8)), sg));
-        su = fma(prev.z, float(bitfieldExtract(int(y8), 0, 8)), fma(prev.w, float(bitfieldExtract(int(y8), 8, 8)), su));
-
-        acc_g = fma(sg, dg_a, acc_g);
-        acc_u = fma(su, du_a, acc_u);
-
-        float dg_b = unpackHalf2x16(x8).y;
-        float du_b = unpackHalf2x16(y8).y;
-        float tg = 0.0;
-        float tu = 0.0;
-        for (uint g = 0u; g < 8u; ++g) {
-            vec4 v = A4[ab4 + 8u + g];
-            tg += dot_u32_i8_v4(G[wp + 9u + g], v);
-            tu += dot_u32_i8_v4(U[wp + 9u + g], v);
-        }
-        acc_g = fma(tg, dg_b, acc_g);
-        acc_u = fma(tu, du_b, acc_u);
+        SI_Q8_0_PAIR_STEP(G, U, wp, wp, ab4, acc_g, acc_u);
     }
 
     float g = subgroupAdd(acc_g);

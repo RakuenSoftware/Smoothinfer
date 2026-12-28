@@ -537,6 +537,192 @@ int main() {
                 }
             }
         }
+        // 14. Fused op_hc_read_fused (HC=4 fast path & HC=2 general path, with/without prev_y/prev_inj, M=1 & M=3)
+        //     and fused shared-expert op_moe_fused_ffn (M=1 with shexp_gate_inp & M=3 without, gelu + accumulate)
+        struct HcFusedCase { uint32_t M, H, HC, LR; bool with_prev, add_one; };
+        for (const auto& hc : std::vector<HcFusedCase>{
+                {1u, 128u, 4u, 256u, false, false},
+                {1u, 128u, 4u, 256u, true,  true},
+                {3u,  96u, 2u, 128u, true,  false}}) {
+            const uint32_t HN = hc.HC * hc.H;
+            auto hh = make_random(hc.M * HN, 501u + hc.M);
+            auto hw = make_random(HN, 502u + hc.HC);
+            auto hpy = make_random(hc.M * hc.H, 503u);
+            auto hpi = make_random(hc.M * hc.HC, 504u);
+            auto wdi = pack_stacked(si::DType::Q8_0, 1u, hc.LR + hc.HC, HN, 505u + hc.HC);
+            auto wup = pack_stacked(si::DType::Q8_0, 1u, HN, hc.LR, 506u + hc.HC);
+
+            auto ch = *cpu->allocate(hh.size() * 4), cw = *cpu->allocate(hw.size() * 4);
+            auto cpy = *cpu->allocate(hpy.size() * 4), cpi = *cpu->allocate(hpi.size() * 4);
+            auto cwdi = *cpu->allocate(wdi.size()), cwup = *cpu->allocate(wup.size());
+            auto cn = *cpu->allocate(hh.size() * 4), cli = *cpu->allocate(static_cast<std::size_t>(hc.M) * (hc.LR + hc.HC) * 4);
+            auto clo = *cpu->allocate(static_cast<std::size_t>(hc.M) * hc.LR * 4);
+            auto cinj = *cpu->allocate(static_cast<std::size_t>(hc.M) * hc.HC * 4);
+            auto cgate = *cpu->allocate(hh.size() * 4), cx = *cpu->allocate(static_cast<std::size_t>(hc.M) * hc.H * 4);
+
+            SI_CHECK(cpu->copy_to_device(*ch, 0, hh.data(), hh.size() * 4).is_ok());
+            SI_CHECK(cpu->copy_to_device(*cw, 0, hw.data(), hw.size() * 4).is_ok());
+            SI_CHECK(cpu->copy_to_device(*cpy, 0, hpy.data(), hpy.size() * 4).is_ok());
+            SI_CHECK(cpu->copy_to_device(*cpi, 0, hpi.data(), hpi.size() * 4).is_ok());
+            SI_CHECK(cpu->copy_to_device(*cwdi, 0, wdi.data(), wdi.size()).is_ok());
+            SI_CHECK(cpu->copy_to_device(*cwup, 0, wup.data(), wup.size()).is_ok());
+
+            const si::HcParams hp{.tokens = hc.M, .hidden_dim = hc.H, .hc_count = hc.HC, .low_rank = hc.LR,
+                                  .eps = 1e-6f, .add_one = hc.add_one,
+                                  .down_inj_dtype = si::DType::Q8_0, .up_dtype = si::DType::Q8_0};
+            if (hc.with_prev) SI_CHECK(cpu->op_hc_write(cs, *cpy, *cpi, *ch, hp).is_ok());
+            SI_CHECK(cpu->op_hc_norm(cs, *ch, *cw, *cn, hp).is_ok());
+            SI_CHECK(cpu->op_gemm(cs, *cn, *cwdi, *cli, {.M = hc.M, .N = hc.LR + hc.HC, .K = HN, .trans_b = true, .b_dtype = si::DType::Q8_0}).is_ok());
+            SI_CHECK(cpu->op_hc_split_gate(cs, *cli, *clo, cinj.get(), hp).is_ok());
+            SI_CHECK(cpu->op_gemm(cs, *clo, *cwup, *cgate, {.M = hc.M, .N = HN, .K = hc.LR, .trans_b = true, .b_dtype = si::DType::Q8_0}).is_ok());
+            SI_CHECK(cpu->op_hc_mix(cs, *cn, *cgate, *cx, hp).is_ok());
+
+            auto vh = *vk->allocate(hh.size() * 4), vh_u = *vk->allocate(hh.size() * 4), vw = *vk->allocate(hw.size() * 4);
+            auto vpy = *vk->allocate(hpy.size() * 4), vpi = *vk->allocate(hpi.size() * 4);
+            auto vwdi = *vk->allocate(wdi.size()), vwup = *vk->allocate(wup.size());
+            auto vx = *vk->allocate(static_cast<std::size_t>(hc.M) * hc.H * 4);
+            auto vinj = *vk->allocate(static_cast<std::size_t>(hc.M) * hc.HC * 4);
+            auto vn = *vk->allocate(hh.size() * 4), vli = *vk->allocate(static_cast<std::size_t>(hc.M) * (hc.LR + hc.HC) * 4);
+            auto vlo = *vk->allocate(static_cast<std::size_t>(hc.M) * hc.LR * 4);
+            auto vinj_u = *vk->allocate(static_cast<std::size_t>(hc.M) * hc.HC * 4);
+            auto vgate = *vk->allocate(hh.size() * 4), vx_u = *vk->allocate(static_cast<std::size_t>(hc.M) * hc.H * 4);
+            SI_CHECK(vk->copy_to_device(*vh, 0, hh.data(), hh.size() * 4).is_ok());
+            SI_CHECK(vk->copy_to_device(*vh_u, 0, hh.data(), hh.size() * 4).is_ok());
+            SI_CHECK(vk->copy_to_device(*vw, 0, hw.data(), hw.size() * 4).is_ok());
+            SI_CHECK(vk->copy_to_device(*vpy, 0, hpy.data(), hpy.size() * 4).is_ok());
+            SI_CHECK(vk->copy_to_device(*vpi, 0, hpi.data(), hpi.size() * 4).is_ok());
+            SI_CHECK(vk->copy_to_device(*vwdi, 0, wdi.data(), wdi.size()).is_ok());
+            SI_CHECK(vk->copy_to_device(*vwup, 0, wup.data(), wup.size()).is_ok());
+
+            // Unfused Vulkan reference (FP32 activations + Q8_0 weights -> exact fusion check)
+            if (hc.with_prev) SI_CHECK(vk->op_hc_write(vs, *vpy, *vpi, *vh_u, hp).is_ok());
+            SI_CHECK(vk->op_hc_norm(vs, *vh_u, *vw, *vn, hp).is_ok());
+            SI_CHECK(vk->op_gemm(vs, *vn, *vwdi, *vli, {.M = hc.M, .N = hc.LR + hc.HC, .K = HN, .trans_b = true, .b_dtype = si::DType::Q8_0}).is_ok());
+            SI_CHECK(vk->op_hc_split_gate(vs, *vli, *vlo, vinj_u.get(), hp).is_ok());
+            SI_CHECK(vk->op_gemm(vs, *vlo, *vwup, *vgate, {.M = hc.M, .N = HN, .K = hc.LR, .trans_b = true, .b_dtype = si::DType::Q8_0}).is_ok());
+            SI_CHECK(vk->op_hc_mix(vs, *vn, *vgate, *vx_u, hp).is_ok());
+
+            SI_CHECK(vk->op_hc_read_fused(vs, *vh, hc.with_prev ? vpy.get() : nullptr,
+                                          hc.with_prev ? vpi.get() : nullptr,
+                                          *vw, *vwdi, *vwup, *vx, *vinj, hp).is_ok());
+            std::vector<float> xc(hc.M * hc.H), xu(hc.M * hc.H), xv(hc.M * hc.H);
+            std::vector<float> ic(hc.M * hc.HC), iu(hc.M * hc.HC), iv(hc.M * hc.HC);
+            std::vector<float> hc_c(hh.size()), hc_v(hh.size());
+            SI_CHECK(cpu->copy_from_device(xc.data(), *cx, 0, xc.size() * 4).is_ok());
+            SI_CHECK(vk->copy_from_device(xu.data(), *vx_u, 0, xu.size() * 4).is_ok());
+            SI_CHECK(vk->copy_from_device(xv.data(), *vx, 0, xv.size() * 4).is_ok());
+            SI_CHECK(cpu->copy_from_device(ic.data(), *cinj, 0, ic.size() * 4).is_ok());
+            SI_CHECK(vk->copy_from_device(iu.data(), *vinj_u, 0, iu.size() * 4).is_ok());
+            SI_CHECK(vk->copy_from_device(iv.data(), *vinj, 0, iv.size() * 4).is_ok());
+            SI_CHECK(cpu->copy_from_device(hc_c.data(), *ch, 0, hc_c.size() * 4).is_ok());
+            SI_CHECK(vk->copy_from_device(hc_v.data(), *vh, 0, hc_v.size() * 4).is_ok());
+            auto vec_mad = [](const std::vector<float>& a, const std::vector<float>& b) {
+                float m = 0.0f;
+                for (std::size_t i = 0; i < a.size(); ++i) m = std::max(m, std::fabs(a[i] - b[i]));
+                return m;
+            };
+            auto vec_rel = [](const std::vector<float>& a, const std::vector<float>& b) {
+                double d2 = 0.0, r2 = 0.0;
+                for (std::size_t i = 0; i < a.size(); ++i) {
+                    const double df = static_cast<double>(b[i]) - static_cast<double>(a[i]);
+                    d2 += df * df; r2 += static_cast<double>(a[i]) * static_cast<double>(a[i]);
+                }
+                return std::sqrt(d2) / std::max(1e-6, std::sqrt(r2));
+            };
+            const float dx_vk = vec_mad(xu, xv), di_vk = vec_mad(iu, iv), dh = vec_mad(hc_c, hc_v);
+            const double rel_cpu = vec_rel(xc, xv);
+            std::cout << "  [parity OK] op_hc_read_fused(HC=" << hc.HC << ",M=" << hc.M
+                      << ",prev=" << (hc.with_prev ? 1 : 0) << ") vk_diff x=" << dx_vk
+                      << " inj=" << di_vk << " h=" << dh << " cpu_rel=" << rel_cpu << "\n";
+            SI_CHECK(dx_vk < 1e-5f && di_vk < 1e-5f && dh < 1e-5f && rel_cpu < 3.5e-2);
+        }
+
+        // Fused MoE + Shared Expert parity (M=1 with shexp_gate_inp & M=3 without, gelu + accumulate)
+        struct ShMoeCase { uint32_t M; bool with_gate_inp, gelu, accum; };
+        for (const auto& sc : std::vector<ShMoeCase>{{1u, true, false, false}, {3u, false, true, true}}) {
+            const uint32_t M = sc.M, H = 256u, FF = 256u, SFF = 128u, E = 6u, K_top = 2u;
+            auto hx = make_random(M * H, 601u + M);
+            auto hrl = make_random(M * E, 602u + M);
+            auto hout_init = make_random(M * H, 603u + M);
+            auto hsgi = make_random(H, 604u + M);
+            auto wg = pack_stacked(si::DType::IQ3_XXS, E, FF, H, 605u);
+            auto wu = pack_stacked(si::DType::IQ4_XS, E, FF, H, 606u);
+            auto wd = pack_stacked(si::DType::IQ4_XS, E, H, FF, 607u);
+            auto shg = pack_stacked(si::DType::Q8_0, 1u, SFF, H, 608u);
+            auto shu = pack_stacked(si::DType::Q8_0, 1u, SFF, H, 609u);
+            auto shd = pack_stacked(si::DType::Q8_0, 1u, H, SFF, 610u);
+
+            auto cx = *cpu->allocate(hx.size() * 4), crl = *cpu->allocate(hrl.size() * 4);
+            auto cg = *cpu->allocate(wg.size()), cu = *cpu->allocate(wu.size()), cd = *cpu->allocate(wd.size());
+            auto cshg = *cpu->allocate(shg.size()), cshu = *cpu->allocate(shu.size()), cshd = *cpu->allocate(shd.size());
+            auto csgi = *cpu->allocate(hsgi.size() * 4), co = *cpu->allocate(hout_init.size() * 4);
+            auto csg = *cpu->allocate(static_cast<std::size_t>(M) * SFF * 4), csu = *cpu->allocate(static_cast<std::size_t>(M) * SFF * 4);
+            auto cso = *cpu->allocate(static_cast<std::size_t>(M) * H * 4), csc = *cpu->allocate(static_cast<std::size_t>(M) * 4);
+
+            SI_CHECK(cpu->copy_to_device(*cx, 0, hx.data(), hx.size() * 4).is_ok());
+            SI_CHECK(cpu->copy_to_device(*crl, 0, hrl.data(), hrl.size() * 4).is_ok());
+            SI_CHECK(cpu->copy_to_device(*cg, 0, wg.data(), wg.size()).is_ok());
+            SI_CHECK(cpu->copy_to_device(*cu, 0, wu.data(), wu.size()).is_ok());
+            SI_CHECK(cpu->copy_to_device(*cd, 0, wd.data(), wd.size()).is_ok());
+            SI_CHECK(cpu->copy_to_device(*cshg, 0, shg.data(), shg.size()).is_ok());
+            SI_CHECK(cpu->copy_to_device(*cshu, 0, shu.data(), shu.size()).is_ok());
+            SI_CHECK(cpu->copy_to_device(*cshd, 0, shd.data(), shd.size()).is_ok());
+            SI_CHECK(cpu->copy_to_device(*csgi, 0, hsgi.data(), hsgi.size() * 4).is_ok());
+            SI_CHECK(cpu->copy_to_device(*co, 0, hout_init.data(), hout_init.size() * 4).is_ok());
+
+            const si::MoeFusedParams mp_ref{
+                .M = M, .H = H, .FF = FF, .num_experts = E, .top_k = K_top,
+                .norm_topk_prob = true, .gelu = sc.gelu,
+                .gate_dtype = si::DType::IQ3_XXS, .up_dtype = si::DType::IQ4_XS, .down_dtype = si::DType::IQ4_XS,
+                .accumulate_out = sc.accum,
+            };
+            SI_CHECK(cpu->op_moe_fused_ffn(cs, *cx, *crl, *cg, *cu, *cd, *co, mp_ref).is_ok());
+            SI_CHECK(cpu->op_gemm(cs, *cx, *cshg, *csg, {.M = M, .N = SFF, .K = H, .trans_b = true, .b_dtype = si::DType::Q8_0}).is_ok());
+            SI_CHECK(cpu->op_gemm(cs, *cx, *cshu, *csu, {.M = M, .N = SFF, .K = H, .trans_b = true, .b_dtype = si::DType::Q8_0}).is_ok());
+            SI_CHECK(cpu->op_silu_mul(cs, *csg, *csu, *csg, {.count = M * SFF, .gelu = sc.gelu}).is_ok());
+            SI_CHECK(cpu->op_gemm(cs, *csg, *cshd, *cso, {.M = M, .N = H, .K = SFF, .trans_b = true, .b_dtype = si::DType::Q8_0}).is_ok());
+            if (sc.with_gate_inp) {
+                SI_CHECK(cpu->op_gemm(cs, *cx, *csgi, *csc, {.M = M, .N = 1u, .K = H, .trans_b = true, .b_dtype = si::DType::F32}).is_ok());
+                SI_CHECK(cpu->op_sigmoid_mul(cs, *csc, *cso, {.rows = M, .cols = H, .scalar_gate = true}).is_ok());
+            }
+            SI_CHECK(cpu->op_add(cs, *co, *cso, *co, {.count = M * H}).is_ok());
+
+            auto vx = *vk->allocate(hx.size() * 4), vrl = *vk->allocate(hrl.size() * 4);
+            auto vg = *vk->allocate(wg.size()), vu = *vk->allocate(wu.size()), vd = *vk->allocate(wd.size());
+            auto vshg = *vk->allocate(shg.size()), vshu = *vk->allocate(shu.size()), vshd = *vk->allocate(shd.size());
+            auto vsgi = *vk->allocate(hsgi.size() * 4), vo = *vk->allocate(hout_init.size() * 4);
+            SI_CHECK(vk->copy_to_device(*vx, 0, hx.data(), hx.size() * 4).is_ok());
+            SI_CHECK(vk->copy_to_device(*vrl, 0, hrl.data(), hrl.size() * 4).is_ok());
+            SI_CHECK(vk->copy_to_device(*vg, 0, wg.data(), wg.size()).is_ok());
+            SI_CHECK(vk->copy_to_device(*vu, 0, wu.data(), wu.size()).is_ok());
+            SI_CHECK(vk->copy_to_device(*vd, 0, wd.data(), wd.size()).is_ok());
+            SI_CHECK(vk->copy_to_device(*vshg, 0, shg.data(), shg.size()).is_ok());
+            SI_CHECK(vk->copy_to_device(*vshu, 0, shu.data(), shu.size()).is_ok());
+            SI_CHECK(vk->copy_to_device(*vshd, 0, shd.data(), shd.size()).is_ok());
+            SI_CHECK(vk->copy_to_device(*vsgi, 0, hsgi.data(), hsgi.size() * 4).is_ok());
+            SI_CHECK(vk->copy_to_device(*vo, 0, hout_init.data(), hout_init.size() * 4).is_ok());
+
+            si::MoeFusedParams mp_vk = mp_ref;
+            mp_vk.shexp_ff = SFF;
+            mp_vk.shexp_dtype = si::DType::Q8_0;
+            SI_CHECK(vk->op_moe_fused_ffn(vs, *vx, *vrl, *vg, *vu, *vd, *vo, mp_vk,
+                                          vshg.get(), vshu.get(), vshd.get(),
+                                          sc.with_gate_inp ? vsgi.get() : nullptr).is_ok());
+            std::vector<float> oc(M * H), ov(M * H);
+            SI_CHECK(cpu->copy_from_device(oc.data(), *co, 0, oc.size() * 4).is_ok());
+            SI_CHECK(vk->copy_from_device(ov.data(), *vo, 0, ov.size() * 4).is_ok());
+            double d2 = 0.0, r2 = 0.0;
+            for (std::size_t i = 0; i < oc.size(); ++i) {
+                const double diff = static_cast<double>(ov[i]) - static_cast<double>(oc[i]);
+                d2 += diff * diff;
+                r2 += static_cast<double>(oc[i]) * static_cast<double>(oc[i]);
+            }
+            const double rel = std::sqrt(d2) / std::max(1e-6, std::sqrt(r2));
+            std::cout << "  [parity OK] op_moe_fused_ffn+shexp(M=" << M
+                      << ",gate_inp=" << (sc.with_gate_inp ? 1 : 0)
+                      << ",gelu=" << (sc.gelu ? 1 : 0) << ") rel_l2=" << rel << "\n";
+            SI_CHECK(rel < 2.5e-2);
+        }
     }
 
     std::cout << "PASS test_vulkan_parity\n";
