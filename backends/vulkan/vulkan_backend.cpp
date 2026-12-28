@@ -1392,7 +1392,7 @@ public:
                              (p.M <= 8u || !has_wmma_f16_);
         const uint32_t wmma_dt = (dt_code <= 9u) ? dt_code : ((dt_code == 17u) ? 10u : ((dt_code == 18u) ? 11u : 0xFFFFFFFFu));
         if (p.c_col_offset == 0u &&
-            (mrow_ok || (has_wmma_f16_ && p.trans_b && p.M >= 4u && p.K >= 256u)) &&
+            (mrow_ok || (has_wmma_f16_ && p.trans_b && p.M >= 4u && p.K >= 256u && !(has_fast_sg_gemv_ && p.M <= 8u && p.N <= 8u && dt_code <= 3u))) &&
             (p.K & 31u) == 0u && wmma_dt <= 11u) {
             const bool k_aligned = (dt_code == 5u || dt_code == 6u || dt_code == 9u)
                                        ? ((p.K & 255u) == 0u)
@@ -1459,7 +1459,7 @@ public:
         }
 
         const bool has_strided_c = (p.ldc != 0u && p.ldc != p.N) || (p.c_col_offset != 0u);
-        const bool tiled_f32_ok = (p.b_dtype == DType::F32) && (p.M >= 4u || !p.trans_b);
+        const bool tiled_f32_ok = (p.b_dtype == DType::F32) && (!p.trans_b || (p.M >= 4u && !(has_fast_sg_gemv_ && p.M <= 8u && p.N <= 8u && (p.K & 3u) == 0u)));
         const bool tiled_dense_ok = p.trans_b && (p.M >= 8u) &&
             (p.b_dtype == DType::F16 || p.b_dtype == DType::BF16 || p.b_dtype == DType::FP8_E4M3);
         if (!has_strided_c && (tiled_f32_ok || tiled_dense_ok)) {

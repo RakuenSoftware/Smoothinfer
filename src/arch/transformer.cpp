@@ -2811,23 +2811,26 @@ Status TransformerModel::restore_recurrent_state(const RecurrentStateSnapshot& s
             }
         }
     }
-    for (const auto& gs : snap.gdn_layers) {
-        if (gs.layer_idx >= layers_.size()) continue;
-        auto& lw = layers_[gs.layer_idx];
-        if (!lw.is_gdn) continue;
-        lw.gdn_state.conv_state = gs.conv_state;
-        lw.gdn_state.ssm_state = gs.ssm_state;
-        if (lw.attn_dev && lw.gdn_conv_state_dev && !gs.conv_state.empty()) {
-            Status st = lw.attn_dev->copy_to_device(*lw.gdn_conv_state_dev, 0,
-                                                    gs.conv_state.data(), gs.conv_state.size() * sizeof(float));
-            if (!st) return st;
+    auto restore_gdn_layers = [](const auto& snaps,
+                                 std::vector<LayerWeights>& target_layers) -> Status {
+        for (const auto& gs : snaps) {
+            if (gs.layer_idx >= target_layers.size()) continue;
+            auto& lw = target_layers[gs.layer_idx];
+            if (!lw.is_gdn) continue;
+            lw.gdn_state.conv_state = gs.conv_state;
+            lw.gdn_state.ssm_state = gs.ssm_state;
+            if (lw.attn_dev && lw.gdn_conv_state_dev && !gs.conv_state.empty()) {
+                if (Status st = lw.attn_dev->copy_to_device(*lw.gdn_conv_state_dev, 0,
+                        gs.conv_state.data(), gs.conv_state.size() * sizeof(float)); !st) return st;
+            }
+            if (lw.attn_dev && lw.gdn_ssm_state_dev && !gs.ssm_state.empty()) {
+                if (Status st = lw.attn_dev->copy_to_device(*lw.gdn_ssm_state_dev, 0,
+                        gs.ssm_state.data(), gs.ssm_state.size() * sizeof(float)); !st) return st;
+            }
         }
-        if (lw.attn_dev && lw.gdn_ssm_state_dev && !gs.ssm_state.empty()) {
-            Status st = lw.attn_dev->copy_to_device(*lw.gdn_ssm_state_dev, 0,
-                                                    gs.ssm_state.data(), gs.ssm_state.size() * sizeof(float));
-            if (!st) return st;
-        }
-    }
+        return Status::ok();
+    };
+    if (Status st = restore_gdn_layers(snap.gdn_layers, layers_); !st) return st;
     for (const auto& [l, buf] : snap.tp_peer_ple_conv_hists) {
         if (l < tp_peer_layers_.size() && tp_peer_layers_[l].ple.active && tp_peer_layers_[l].attn_dev &&
             tp_peer_layers_[l].ple.conv_hist_dev && !buf.empty()) {
@@ -2836,23 +2839,7 @@ Status TransformerModel::restore_recurrent_state(const RecurrentStateSnapshot& s
             if (!st) return st;
         }
     }
-    for (const auto& gs : snap.tp_peer_gdn_layers) {
-        if (gs.layer_idx >= tp_peer_layers_.size()) continue;
-        auto& lw = tp_peer_layers_[gs.layer_idx];
-        if (!lw.is_gdn) continue;
-        lw.gdn_state.conv_state = gs.conv_state;
-        lw.gdn_state.ssm_state = gs.ssm_state;
-        if (lw.attn_dev && lw.gdn_conv_state_dev && !gs.conv_state.empty()) {
-            Status st = lw.attn_dev->copy_to_device(*lw.gdn_conv_state_dev, 0,
-                                                    gs.conv_state.data(), gs.conv_state.size() * sizeof(float));
-            if (!st) return st;
-        }
-        if (lw.attn_dev && lw.gdn_ssm_state_dev && !gs.ssm_state.empty()) {
-            Status st = lw.attn_dev->copy_to_device(*lw.gdn_ssm_state_dev, 0,
-                                                    gs.ssm_state.data(), gs.ssm_state.size() * sizeof(float));
-            if (!st) return st;
-        }
-    }
+    if (Status st = restore_gdn_layers(snap.tp_peer_gdn_layers, tp_peer_layers_); !st) return st;
     return Status::ok();
 }
 
@@ -9866,7 +9853,7 @@ StatusOr<TransformerModel::MultimodalPrompt> TransformerModel::prepare_multimoda
     return out;
 }
 
-StatusOr<std::vector<int32_t>> TransformerModel::forward_greedy_batch(
+StatusOr<BufferPtr> TransformerModel::forward_logits_device_batch(
     std::span<const int32_t> tokens, uint32_t pos_offset) {
     auto trunk_or = forward_trunk(tokens, pos_offset);
     if (!trunk_or) return trunk_or.status();
@@ -9910,6 +9897,19 @@ StatusOr<std::vector<int32_t>> TransformerModel::forward_greedy_batch(
     if (!logits_buf_or) return logits_buf_or.status();
     if (!(st = ldev.op_gemm(ls, **final_norm_or, *lm_head_.buf, **logits_buf_or,
                             {.M = seq_q, .N = cfg_.vocab_size, .K = H, .trans_b = true, .alpha = lm_head_.tensor_scale * cfg_.output_multiplier, .b_dtype = lm_head_.dtype}))) return st;
+    return *logits_buf_or;
+}
+
+StatusOr<std::vector<int32_t>> TransformerModel::forward_greedy_batch(
+    std::span<const int32_t> tokens, uint32_t pos_offset) {
+    auto logits_buf_or = forward_logits_device_batch(tokens, pos_offset);
+    if (!logits_buf_or) return logits_buf_or.status();
+
+    const uint32_t seq_q = static_cast<uint32_t>(tokens.size());
+    const std::size_t total_logits = static_cast<std::size_t>(seq_q) * cfg_.vocab_size;
+    Device& ldev = *plan_.lm_head_device;
+    Stream& ls = ldev.default_stream();
+    Status st = Status::ok();
 
     // Fast path: on-device batched argmax (returns 4 bytes/row instead of MBs of logits!).
     // Note: tanh softcapping is strictly monotonic, so argmax is invariant under softcapping.
@@ -9944,47 +9944,13 @@ StatusOr<std::vector<std::vector<float>>> TransformerModel::forward_logits_batch
     if (tp_full_active_) {
         return forward_logits_batch_tp2(tokens, pos_offset);
     }
-    auto trunk_or = forward_trunk(tokens, pos_offset);
-    if (!trunk_or) return trunk_or.status();
-    Device* cur_dev = trunk_or->first;
-    BufferPtr h_buf = std::move(trunk_or->second);
+    auto logits_buf_or = forward_logits_device_batch(tokens, pos_offset);
+    if (!logits_buf_or) return logits_buf_or.status();
 
     const uint32_t seq_q = static_cast<uint32_t>(tokens.size());
-    const uint32_t H = cfg_.hidden_size;
-    const uint32_t stream_dim = cfg_.is_hc() ? (cfg_.hc_count * H) : H;
-    const std::size_t all_in_bytes = static_cast<std::size_t>(seq_q) * stream_dim * sizeof(float);
-    const std::size_t all_h_bytes = static_cast<std::size_t>(seq_q) * H * sizeof(float);
-
-    Device& ldev = *plan_.lm_head_device;
-    Stream& ls = ldev.default_stream();
-    auto& lsc = scratch_for(ldev);
-    Status st = Status::ok();
-    Buffer* norm_in = h_buf.get();
-    if (cur_dev != &ldev) {
-        auto all_h_or = ensure_scratch(ldev, lsc.lm_h, all_in_bytes);
-        if (!all_h_or) return all_h_or.status();
-        st = transfer_buffer(*cur_dev, *h_buf, 0, ldev, **all_h_or, 0, all_in_bytes);
-        if (!st) return st;
-        norm_in = all_h_or->get();
-    }
-
-    auto final_norm_or = ensure_scratch(ldev, lsc.lm_norm, all_h_bytes);
-    if (!final_norm_or) return final_norm_or.status();
-    if (cfg_.is_hc() && cfg_.hc_static) {
-        if (!(st = run_static_hc_read(ldev, *norm_in, *hc_head_read_.buf, *output_norm_.buf, **final_norm_or, seq_q))) return st;
-    } else if (cfg_.is_hc()) {
-        if (!(st = run_hc_read(ldev, *norm_in, output_hc_, **final_norm_or, nullptr, seq_q))) return st;
-    } else {
-        if (!(st = ldev.op_rmsnorm(ls, *norm_in, *output_norm_.buf, **final_norm_or,
-                                   {.rows = seq_q, .cols = H, .eps = cfg_.rms_norm_eps,
-                                    .add_one = cfg_.final_norm_add_one}))) return st;
-    }
-
     const std::size_t total_logits = static_cast<std::size_t>(seq_q) * cfg_.vocab_size;
-    auto logits_buf_or = ensure_scratch(ldev, lsc.logits, total_logits * sizeof(float));
-    if (!logits_buf_or) return logits_buf_or.status();
-    if (!(st = ldev.op_gemm(ls, **final_norm_or, *lm_head_.buf, **logits_buf_or,
-                            {.M = seq_q, .N = cfg_.vocab_size, .K = H, .trans_b = true, .alpha = lm_head_.tensor_scale * cfg_.output_multiplier, .b_dtype = lm_head_.dtype}))) return st;
+    Device& ldev = *plan_.lm_head_device;
+    Status st = Status::ok();
 
     std::vector<float> flat(total_logits);
     if (!(st = ldev.copy_from_device(flat.data(), **logits_buf_or, 0, total_logits * sizeof(float)))) {

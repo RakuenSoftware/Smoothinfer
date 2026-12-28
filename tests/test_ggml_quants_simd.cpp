@@ -3590,6 +3590,74 @@ int main() {
             std::printf("  [cpu op_moe_fused_ffn M=6 4x4 IQ3_XXS/IQ4_XS vs M=1] rel_l2=%.2e max_diff=%.2e max_ref=%.2e\n",
                         rel, max_d, max_r);
             check(rel < 1e-5, "cpu op_moe_fused_ffn M=6 4x4 parity");
+
+            // Block-major MB=16 Q8_0 VNNI micro-kernel (vec_dot_q8_0_q8_1_mx4) & M=19 odd-N op_gemm parity
+            {
+                const uint32_t Mq = 19u, Nq = 37u, Kq = 512u, nbq = Kq >> 5;
+                std::vector<float> ha(Mq * Kq), hc_init(Mq * Nq);
+                for (std::size_t i = 0; i < ha.size(); ++i) ha[i] = 0.4f * std::sin(static_cast<float>(i) * 0.037f);
+                for (std::size_t i = 0; i < hc_init.size(); ++i) hc_init[i] = 0.25f * std::cos(static_cast<float>(i) * 0.053f);
+                auto wb = make_valid_ggml_matrix(si::DType::Q8_0, Nq, Kq);
+                const std::size_t rb = si::dtype_nbytes(si::DType::Q8_0, Kq);
+
+                // Direct vec_dot_q8_0_q8_1_mx4 vs vec_dot_q8_0_q8_1_4x4 for mc = 1, 2, 7, 16
+                std::vector<si::BlockQ8_1> aq(Mq * nbq), abm(Mq * nbq);
+                for (uint32_t m = 0u; m < Mq; ++m) {
+                    si::quantize_row_q8_1(ha.data() + m * Kq, aq.data() + m * nbq, Kq);
+                    for (uint32_t b = 0u; b < nbq; ++b) abm[b * Mq + m] = aq[m * nbq + b];
+                }
+                for (uint32_t mc : {1u, 2u, 7u, 16u}) {
+                    float got_mx[16][4]{};
+                    si::vec_dot_q8_0_q8_1_mx4(abm.data(), Mq, mc, wb.data(), wb.data() + rb, wb.data() + 2u * rb, wb.data() + 3u * rb, Kq, got_mx);
+                    float max_md = 0.0f;
+                    for (uint32_t m0 = 0u; m0 < mc; m0 += 4u) {
+                        const uint32_t sub = std::min<uint32_t>(4u, mc - m0);
+                        const si::BlockQ8_1* a4[4] = {
+                            aq.data() + (m0 + 0u) * nbq,
+                            aq.data() + (m0 + (sub > 1u ? 1u : 0u)) * nbq,
+                            aq.data() + (m0 + (sub > 2u ? 2u : 0u)) * nbq,
+                            aq.data() + (m0 + (sub > 3u ? 3u : 0u)) * nbq,
+                        };
+                        float ref4[4][4]{};
+                        si::vec_dot_q8_0_q8_1_4x4(a4, sub, wb.data(), wb.data() + rb, wb.data() + 2u * rb, wb.data() + 3u * rb, Kq, ref4);
+                        for (uint32_t i = 0u; i < sub; ++i)
+                            for (int j = 0; j < 4; ++j)
+                                max_md = std::max(max_md, std::fabs(got_mx[m0 + i][j] - ref4[i][j]));
+                    }
+                    check(max_md < 1e-4f, "vec_dot_q8_0_q8_1_mx4 parity");
+                }
+                std::printf("  [cpu mx4 q8_0 mc=1,2,7,16] parity OK\n");
+
+                // End-to-end CpuDevice::op_gemm(Q8_0, M=19, N=37, beta=0/0.35) vs M=1 reference
+                auto ba = *cpu->allocate(ha.size() * 4), bb = *cpu->allocate(wb.size()), bc = *cpu->allocate(hc_init.size() * 4);
+                auto ba1 = *cpu->allocate(Kq * 4), bc1 = *cpu->allocate(Nq * 4);
+                check(cpu->copy_to_device(*ba, 0, ha.data(), ha.size() * 4).is_ok(), "cpu mx4 a");
+                check(cpu->copy_to_device(*bb, 0, wb.data(), wb.size()).is_ok(), "cpu mx4 b");
+                for (float beta : {0.0f, 0.35f}) {
+                    check(cpu->copy_to_device(*bc, 0, hc_init.data(), hc_init.size() * 4).is_ok(), "cpu mx4 c");
+                    check(cpu->op_gemm(cpu->default_stream(), *ba, *bb, *bc,
+                                       {.M = Mq, .N = Nq, .K = Kq, .trans_b = true, .alpha = 0.8f, .beta = beta, .b_dtype = si::DType::Q8_0}).is_ok(),
+                          "cpu mx4 op_gemm");
+                    std::vector<float> got_c(Mq * Nq), ref_c(Mq * Nq);
+                    check(cpu->copy_from_device(got_c.data(), *bc, 0, got_c.size() * 4).is_ok(), "cpu mx4 read");
+                    for (uint32_t m = 0u; m < Mq; ++m) {
+                        check(cpu->copy_to_device(*ba1, 0, ha.data() + m * Kq, Kq * 4).is_ok(), "cpu mx4 a1");
+                        check(cpu->copy_to_device(*bc1, 0, hc_init.data() + m * Nq, Nq * 4).is_ok(), "cpu mx4 c1");
+                        check(cpu->op_gemm(cpu->default_stream(), *ba1, *bb, *bc1,
+                                           {.M = 1u, .N = Nq, .K = Kq, .trans_b = true, .alpha = 0.8f, .beta = beta, .b_dtype = si::DType::Q8_0}).is_ok(),
+                              "cpu mx4 op_gemm1");
+                        check(cpu->copy_from_device(ref_c.data() + m * Nq, *bc1, 0, Nq * 4).is_ok(), "cpu mx4 r1");
+                    }
+                    double d2c = 0.0, r2c = 0.0;
+                    for (std::size_t i = 0; i < got_c.size(); ++i) {
+                        const double df = static_cast<double>(got_c[i]) - static_cast<double>(ref_c[i]);
+                        d2c += df * df; r2c += static_cast<double>(ref_c[i]) * static_cast<double>(ref_c[i]);
+                    }
+                    const double rel_c = std::sqrt(d2c) / std::max(1e-6, std::sqrt(r2c));
+                    check(rel_c < 1.5e-2, "cpu op_gemm Q8_0 M=19 mx4 parity");
+                }
+                std::printf("  [cpu op_gemm Q8_0 M=19 N=37 beta=0/0.35] parity OK\n");
+            }
         }
     }
 

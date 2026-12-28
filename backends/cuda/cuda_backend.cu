@@ -3253,58 +3253,15 @@ public:
             co_ptr = static_cast<float*>(gdn_conv_out_->native_handle());
         }
 
-        // Cooperative single-launch M==1 GDN mega-kernel (conv1d + l2norm + 8-lane 128B recurrence + rmsnorm_gate):
+        // Cooperative single-launch GDN mega-kernel (M==1 8-lane 128B w/ OutQ8 or M=2..12 multi-token):
         uint32_t R_coop = std::max<uint32_t>(1u, p.householder_count);
         const uint32_t coop_cap = (R_coop == 1u) ? gdn_coop_grd_ : gdn_coop_grd_r_;
-        if (has_coop_launch_ && coop_cap >= 4u && p.seq_len == 1u &&
-            p.head_k_dim == 128u && (p.head_v_dim & 31u) == 0u && p.head_v_dim <= 128u) {
-            const float* qkvz_p = static_cast<const float*>(qkvz.native_handle());
-            uint32_t qkvz_s     = p.qkvz_stride;
-            const float* zsep_p = z_sep ? static_cast<const float*>(z_sep->native_handle()) : nullptr;
-            const float* ba_p   = static_cast<const float*>(ba.native_handle());
-            uint32_t ba_s       = p.ba_stride;
-            const float* asep_p = alpha_sep ? static_cast<const float*>(alpha_sep->native_handle()) : nullptr;
-            const float* cw_p   = static_cast<const float*>(conv_w.native_handle());
-            const float* alog_p = a_log ? static_cast<const float*>(a_log->native_handle()) : nullptr;
-            const float* dtb_p  = dt_bias ? static_cast<const float*>(dt_bias->native_handle()) : nullptr;
-            const float* nw_p   = norm_w ? static_cast<const float*>(norm_w->native_handle()) : nullptr;
-            float* cstate_p     = static_cast<float*>(conv_state.native_handle());
-            float* sstate_p     = static_cast<float*>(ssm_state.native_handle());
-            float* out_p        = static_cast<float*>(out.native_handle());
-            uint32_t cdim       = p.conv_dim;
-            uint32_t cwk        = p.conv_kernel;
-            uint32_t nkh        = p.n_k_heads;
-            uint32_t nvh        = p.n_v_heads;
-            uint32_t hvd        = p.head_v_dim;
-            float neps          = p.norm_eps;
-            uint32_t aneg       = p.a_is_neg_exp ? 1u : 0u;
-            uint32_t sgate      = p.sigmoid_gate ? 1u : 0u;
-            uint32_t tv         = p.tiled_v_heads ? 1u : 0u;
-            float dmin          = p.decay_min;
-            uint32_t gbn        = p.gate_before_norm ? 1u : 0u;
-            const uint32_t out_elems = p.n_v_heads * p.head_v_dim;
-            RadGgmlQ8_1* out_q8_p = q8_preq_prepare(out_elems);
-            void* args[] = {
-                &qkvz_p, &qkvz_s, &zsep_p, &ba_p, &ba_s, &asep_p,
-                &cw_p, &alog_p, &dtb_p, &nw_p, &cstate_p, &co_ptr, &sstate_p, &out_p,
-                &cdim, &cwk, &nkh, &nvh, &hvd, &neps, &aneg, &sgate, &tv, &dmin, &gbn, &R_coop,
-                &out_q8_p
-            };
-            const uint32_t need_blks = std::max(p.n_v_heads * (p.head_v_dim >> 4u),
-                                                std::max((p.conv_dim + 127u) / 128u, p.n_v_heads));
-            const uint32_t launch_grd = std::min(coop_cap, need_blks);
-            const void* k_fn = (R_coop == 1u)
-                ? reinterpret_cast<const void*>(si::gpu::k_gdn_m1_coop<false>)
-                : reinterpret_cast<const void*>(si::gpu::k_gdn_m1_coop<true>);
-            cudaError_t ce = cudaLaunchCooperativeKernel(
-                k_fn, dim3(launch_grd), dim3(128u), args, 0, stream_->handle());
-            if (ce == cudaSuccess) {
-                if (out_q8_p) q8_preq_commit(out, out_elems);
-                return Status::ok();
-            }
-        }
-        if (has_coop_launch_ && gdn_mb_coop_grd_ >= 4u && p.seq_len >= 2u && p.seq_len <= 12u && R_coop == 1u &&
-            p.head_k_dim == 128u && (p.head_v_dim & 31u) == 0u && p.head_v_dim <= 128u) {
+        const bool coop_dims_ok = has_coop_launch_ && p.head_k_dim == 128u &&
+                                  (p.head_v_dim & 31u) == 0u && p.head_v_dim <= 128u;
+        const bool coop_m1_ok = coop_dims_ok && coop_cap >= 4u && p.seq_len == 1u;
+        const bool coop_mb_ok = coop_dims_ok && gdn_mb_coop_grd_ >= 4u &&
+                                p.seq_len >= 2u && p.seq_len <= 12u && R_coop == 1u;
+        if (coop_m1_ok || coop_mb_ok) {
             const float* qkvz_p = static_cast<const float*>(qkvz.native_handle());
             uint32_t qkvz_s     = p.qkvz_stride;
             const float* zsep_p = z_sep ? static_cast<const float*>(z_sep->native_handle()) : nullptr;
@@ -3330,15 +3287,36 @@ public:
             uint32_t tv         = p.tiled_v_heads ? 1u : 0u;
             float dmin          = p.decay_min;
             uint32_t gbn        = p.gate_before_norm ? 1u : 0u;
-            void* args[] = {
-                &qkvz_p, &qkvz_s, &zsep_p, &ba_p, &ba_s, &asep_p,
-                &cw_p, &alog_p, &dtb_p, &nw_p, &cstate_p, &co_ptr, &sstate_p, &out_p,
-                &slen, &cdim, &cwk, &nkh, &nvh, &hvd, &neps, &aneg, &sgate, &tv, &dmin, &gbn
-            };
-            cudaError_t ce = cudaLaunchCooperativeKernel(
-                reinterpret_cast<const void*>(si::gpu::k_gdn_mb_coop),
-                dim3(gdn_mb_coop_grd_), dim3(128u), args, 0, stream_->handle());
-            if (ce == cudaSuccess) return Status::ok();
+            if (coop_m1_ok) {
+                const uint32_t out_elems = p.n_v_heads * p.head_v_dim;
+                RadGgmlQ8_1* out_q8_p = q8_preq_prepare(out_elems);
+                void* args[] = {
+                    &qkvz_p, &qkvz_s, &zsep_p, &ba_p, &ba_s, &asep_p,
+                    &cw_p, &alog_p, &dtb_p, &nw_p, &cstate_p, &co_ptr, &sstate_p, &out_p,
+                    &cdim, &cwk, &nkh, &nvh, &hvd, &neps, &aneg, &sgate, &tv, &dmin, &gbn, &R_coop,
+                    &out_q8_p
+                };
+                const uint32_t need_blks = std::max(p.n_v_heads * (p.head_v_dim >> 4u),
+                                                    std::max((p.conv_dim + 127u) / 128u, p.n_v_heads));
+                const uint32_t launch_grd = std::min(coop_cap, need_blks);
+                const void* k_fn = (R_coop == 1u)
+                    ? reinterpret_cast<const void*>(si::gpu::k_gdn_m1_coop<false>)
+                    : reinterpret_cast<const void*>(si::gpu::k_gdn_m1_coop<true>);
+                if (cudaLaunchCooperativeKernel(k_fn, dim3(launch_grd), dim3(128u), args, 0, stream_->handle()) == cudaSuccess) {
+                    if (out_q8_p) q8_preq_commit(out, out_elems);
+                    return Status::ok();
+                }
+            } else {
+                void* args[] = {
+                    &qkvz_p, &qkvz_s, &zsep_p, &ba_p, &ba_s, &asep_p,
+                    &cw_p, &alog_p, &dtb_p, &nw_p, &cstate_p, &co_ptr, &sstate_p, &out_p,
+                    &slen, &cdim, &cwk, &nkh, &nvh, &hvd, &neps, &aneg, &sgate, &tv, &dmin, &gbn
+                };
+                if (cudaLaunchCooperativeKernel(reinterpret_cast<const void*>(si::gpu::k_gdn_mb_coop),
+                        dim3(gdn_mb_coop_grd_), dim3(128u), args, 0, stream_->handle()) == cudaSuccess) {
+                    return Status::ok();
+                }
+            }
         }
         Status st = Status::ok();
         const uint32_t R = (p.householder_count > 0u) ? p.householder_count : 1u;
