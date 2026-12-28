@@ -681,16 +681,15 @@ float FN_NAME(uint dt, uint row_base, uint unit, uvec4 av0, uvec4 av1, float da)
 #endif
 
 #ifdef SI_VK_DP4A_BLK
-int dp4a_blk(uvec4 b0, uvec4 b1, uvec4 a0, uvec4 a1) {
-    int s = dotPacked4x8EXT(int(b0.x), int(a0.x));
-    s += dotPacked4x8EXT(int(b0.y), int(a0.y));
-    s += dotPacked4x8EXT(int(b0.z), int(a0.z));
-    s += dotPacked4x8EXT(int(b0.w), int(a0.w));
-    s += dotPacked4x8EXT(int(b1.x), int(a1.x));
-    s += dotPacked4x8EXT(int(b1.y), int(a1.y));
-    s += dotPacked4x8EXT(int(b1.z), int(a1.z));
-    s += dotPacked4x8EXT(int(b1.w), int(a1.w));
+int dp4a_half(uvec4 b, uvec4 a) {
+    int s = dotPacked4x8EXT(int(b.x), int(a.x));
+    s += dotPacked4x8EXT(int(b.y), int(a.y));
+    s += dotPacked4x8EXT(int(b.z), int(a.z));
+    s += dotPacked4x8EXT(int(b.w), int(a.w));
     return s;
+}
+int dp4a_blk(uvec4 b0, uvec4 b1, uvec4 a0, uvec4 a1) {
+    return dp4a_half(b0, a0) + dp4a_half(b1, a1);
 }
 #endif
 
