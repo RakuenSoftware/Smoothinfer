@@ -9,6 +9,23 @@
 
 namespace si::vk {
 
+namespace {
+
+struct GemmPush {
+    uint32_t M, N, K, b_dtype;
+    float alpha, beta;
+};
+
+struct MoeQGuPush {
+    uint32_t M, H, FF, top_k, gate_dt, up_dt, use_gelu;
+};
+
+struct MoeQDnPush {
+    uint32_t M, H, FF, top_k, down_dt, accumulate;
+};
+
+} // namespace
+
 Status VulkanDevice::op_fused_gate_up_silu(Stream& s, const Buffer& x,
                              const Buffer& w_gate, const Buffer& w_up, Buffer& act,
                              uint32_t M, uint32_t FF, uint32_t H,
@@ -138,10 +155,7 @@ Status VulkanDevice::op_gemm(Stream&, const Buffer& a, const Buffer& b, Buffer& 
                                    : ((dt_code == 17u) ? ((p.K & 63u) == 0u) : true);
         if (k_aligned) {
             if (Status cst = ensure_a_f16(a, static_cast<std::size_t>(p.M) * p.K); !cst) return cst;
-            struct Push {
-                uint32_t M, N, K, b_dtype;
-                float alpha, beta;
-            } pc{p.M, p.N, p.K, dt_code, p.alpha, p.beta};
+            GemmPush pc{p.M, p.N, p.K, dt_code, p.alpha, p.beta};
             if (mrow_ok) {
                 const uint32_t gx8 = (p.N + 7u) / 8u;
                 const uint32_t mi  = (p.M <= 8u) ? (p.M - 4u) : 4u;
@@ -182,10 +196,7 @@ Status VulkanDevice::op_gemm(Stream&, const Buffer& a, const Buffer& b, Buffer& 
         is_dense_dt && (p.K & 3u) == 0u &&
         (p.M <= 8u || p.N <= 2u || (p.M <= 128u && tiled_wgs < 16u && (p.b_dtype == DType::F32 || !has_wmma_f16_)));
     if (dense_sg_prefill_ok) {
-        struct Push {
-            uint32_t M, N, K, b_dtype;
-            float alpha, beta;
-        } pc{p.M, p.N, p.K, dt_code, p.alpha, p.beta};
+        GemmPush pc{p.M, p.N, p.K, dt_code, p.alpha, p.beta};
         const uint32_t gd = dense_dtype_index(p.b_dtype);
         const uint32_t wg_y = moe_quant_wg_y();
         const bool small_n_mpar = (p.N <= 2u && p.M > 1u);
@@ -221,14 +232,7 @@ Status VulkanDevice::op_gemm(Stream&, const Buffer& a, const Buffer& b, Buffer& 
         return Status::invalid_argument("vulkan quantized op_gemm requires trans_b=true");
     }
 
-    struct Push {
-        uint32_t M;
-        uint32_t N;
-        uint32_t K;
-        uint32_t b_dtype;
-        float alpha;
-        float beta;
-    } pc{p.M, p.N, p.K, dt_code, p.alpha, p.beta};
+    GemmPush pc{p.M, p.N, p.K, dt_code, p.alpha, p.beta};
 
     // 2. Specialized zero-divergence subgroup decode GEMV kernels (SIMD8/16/32/64, 2 cols/subgroup, 8 cols/WG).
     if (has_fast_sg_gemv_ && p.M <= 8u && !has_strided_c) {
@@ -274,14 +278,14 @@ Status VulkanDevice::op_gemm(Stream&, const Buffer& a, const Buffer& b, Buffer& 
 
 Status VulkanDevice::op_hc_enter(Stream&, const Buffer& x, Buffer& h, const HcParams& p) {
     if (p.tokens == 0u || p.hidden_dim == 0u || p.hc_count == 0u) return Status::ok();
-    struct Push { uint32_t mode, p0, p1, p2, p3, flags; float eps; } pc{0u, p.tokens, p.hidden_dim, p.hc_count, 0u, 0u, 0.0f};
+    HcOpsPush pc{0u, p.tokens, p.hidden_dim, p.hc_count, 0u, 0u, 0.0f};
     const uint32_t total = p.tokens * p.hc_count * p.hidden_dim;
     return dispatch_compute(pipe_hc_ops_, {&x, &x, &h, &h, &x}, &pc, sizeof(pc), (total + 255u) / 256u, 1u, 1u, 1u << 2);
 }
 
 Status VulkanDevice::op_hc_norm(Stream&, const Buffer& h, const Buffer& w, Buffer& n_out, const HcParams& p) {
     if (p.tokens == 0u || p.hidden_dim == 0u || p.hc_count == 0u) return Status::ok();
-    struct Push { uint32_t mode, p0, p1, p2, p3, flags; float eps; } pc{1u, p.tokens, p.hidden_dim, p.hc_count, p.add_one ? 1u : 0u, 0u, p.eps};
+    HcOpsPush pc{1u, p.tokens, p.hidden_dim, p.hc_count, p.add_one ? 1u : 0u, 0u, p.eps};
     return dispatch_compute(pipe_hc_ops_, {&h, &w, &n_out, &n_out, &h}, &pc, sizeof(pc), p.tokens * p.hc_count, 1u, 1u, 1u << 2);
 }
 
@@ -289,7 +293,7 @@ Status VulkanDevice::op_hc_split_gate(Stream&, const Buffer& lo_inj, Buffer& lo,
     if (p.tokens == 0u || p.hc_count == 0u) return Status::ok();
     const uint32_t in_stride = inj ? (p.low_rank + p.hc_count) : p.low_rank;
     if (in_stride == 0u) return Status::ok();
-    struct Push { uint32_t mode, p0, p1, p2, p3, flags; float eps; } pc{2u, p.tokens, p.hidden_dim, p.hc_count, p.low_rank, inj ? 1u : 0u, 0.0f};
+    HcOpsPush pc{2u, p.tokens, p.hidden_dim, p.hc_count, p.low_rank, inj ? 1u : 0u, 0.0f};
     const uint32_t total = p.tokens * in_stride;
     const uint32_t wmask = inj ? ((1u << 2) | (1u << 3)) : (1u << 2);
     return dispatch_compute(pipe_hc_ops_, {&lo_inj, &lo_inj, &lo, inj ? inj : &lo, &lo_inj}, &pc, sizeof(pc), (total + 255u) / 256u, 1u, 1u, wmask);
@@ -297,14 +301,14 @@ Status VulkanDevice::op_hc_split_gate(Stream&, const Buffer& lo_inj, Buffer& lo,
 
 Status VulkanDevice::op_hc_mix(Stream&, const Buffer& n_in, const Buffer& gate, Buffer& x_out, const HcParams& p) {
     if (p.tokens == 0u || p.hidden_dim == 0u || p.hc_count == 0u) return Status::ok();
-    struct Push { uint32_t mode, p0, p1, p2, p3, flags; float eps; } pc{3u, p.tokens, p.hidden_dim, p.hc_count, 0u, 0u, 0.0f};
+    HcOpsPush pc{3u, p.tokens, p.hidden_dim, p.hc_count, 0u, 0u, 0.0f};
     const uint32_t total = p.tokens * p.hidden_dim;
     return dispatch_compute(pipe_hc_ops_, {&n_in, &gate, &x_out, &x_out, &n_in}, &pc, sizeof(pc), (total + 255u) / 256u, 1u, 1u, 1u << 2);
 }
 
 Status VulkanDevice::op_hc_write(Stream&, const Buffer& y, const Buffer& inj, Buffer& h, const HcParams& p) {
     if (p.tokens == 0u || p.hidden_dim == 0u || p.hc_count == 0u) return Status::ok();
-    struct Push { uint32_t mode, p0, p1, p2, p3, flags; float eps; } pc{4u, p.tokens, p.hidden_dim, p.hc_count, 0u, 0u, 0.0f};
+    HcOpsPush pc{4u, p.tokens, p.hidden_dim, p.hc_count, 0u, 0u, 0.0f};
     const uint32_t total = p.tokens * p.hc_count * p.hidden_dim;
     return dispatch_compute(pipe_hc_ops_, {&y, &inj, &h, &h, &y}, &pc, sizeof(pc), (total + 255u) / 256u, 1u, 1u, 1u << 2);
 }
@@ -355,7 +359,7 @@ Status VulkanDevice::op_hc_read_fused(Stream& s, Buffer& h,
                               &npc, sizeof(npc), p.tokens * p.hc_count, 1u, 1u, wmask0);
         if (!st) return st;
     } else {
-        struct HcOpsPush { uint32_t mode, p0, p1, p2, p3, flags; float eps; } opc{
+        HcOpsPush opc{
             7u, p.tokens, p.hidden_dim, p.hc_count, p.add_one ? 1u : 0u, has_prev ? 1u : 0u, p.eps
         };
         const uint32_t wmask0 = has_prev ? ((1u << 2) | (1u << 3)) : (1u << 3);
@@ -432,22 +436,14 @@ Status VulkanDevice::op_moe_fused_ffn(Stream&,
     (void)host_up_exps; (void)host_down_exps; (void)host_gate_exps;
     (void)cputail_slot_dev; (void)cputail_dseq; (void)cputail_hits;
     if (p.M == 0u || p.H == 0u || p.FF == 0u || p.num_experts == 0u || p.top_k == 0u) return Status::ok();
-    auto moe_quant_dt_ok = [](DType dt, uint32_t k_dim) noexcept -> bool {
-        if (dt == DType::Q8_0) return (k_dim & 31u) == 0u;
-        if (dt == DType::Q4_K || dt == DType::Q5_K || dt == DType::Q6_K ||
-            dt == DType::IQ4_XS || dt == DType::IQ3_XXS) {
-            return (k_dim & 255u) == 0u;
-        }
-        return false;
-    };
     const bool has_shexp = (shexp_gate != nullptr);
     const uint32_t max_sh_m = has_fp16_mrow_ ? 3u : 8u;
     const bool shexp_ok = !has_shexp || (
         p.M <= max_sh_m &&
         shexp_up != nullptr && shexp_down != nullptr && p.shexp_ff > 0u &&
         has_moe_quant_ &&
-        moe_quant_dt_ok(p.shexp_dtype, p.H) &&
-        moe_quant_dt_ok(p.shexp_dtype, p.shexp_ff) &&
+        is_quant_moe_dt(p.shexp_dtype, p.H) &&
+        is_quant_moe_dt(p.shexp_dtype, p.shexp_ff) &&
         shexp_gate->size_bytes() < 0xFFFFFF00ULL &&
         shexp_up->size_bytes() < 0xFFFFFF00ULL &&
         shexp_down->size_bytes() < 0xFFFFFF00ULL);
@@ -459,9 +455,9 @@ Status VulkanDevice::op_moe_fused_ffn(Stream&,
         p.gate_dtype == DType::NVFP4 && p.up_dtype == DType::NVFP4 && p.down_dtype == DType::NVFP4 &&
         (p.H & 63u) == 0u && (p.FF & 63u) == 0u;
     const bool quant_moe_ok = common_ok && has_moe_quant_ && !nvfp4_moe_ok &&
-        moe_quant_dt_ok(p.gate_dtype, p.H) &&
-        moe_quant_dt_ok(p.up_dtype, p.H) &&
-        moe_quant_dt_ok(p.down_dtype, p.FF) &&
+        is_quant_moe_dt(p.gate_dtype, p.H) &&
+        is_quant_moe_dt(p.up_dtype, p.H) &&
+        is_quant_moe_dt(p.down_dtype, p.FF) &&
         gate_exps.size_bytes() < 0xFFFFFF00ULL &&
         up_exps.size_bytes() < 0xFFFFFF00ULL &&
         down_exps.size_bytes() < 0xFFFFFF00ULL;
@@ -517,25 +513,41 @@ Status VulkanDevice::op_moe_fused_ffn(Stream&,
     const uint32_t g_dt = shader_dtype_code(p.gate_dtype);
     const uint32_t u_dt = shader_dtype_code(p.up_dtype);
     const uint32_t d_dt = shader_dtype_code(p.down_dtype);
-    const bool use_dp4a_gu = has_dp4a_q8_ && is_dp4a_moe_dt(p.gate_dtype, p.H) && is_dp4a_moe_dt(p.up_dtype, p.H);
-    const bool use_dp4a_dn = has_dp4a_q8_ && is_dp4a_moe_dt(p.down_dtype, p.FF);
-    const bool use_dp4a_sh = has_shexp && has_dp4a_q8_ && is_dp4a_moe_dt(p.shexp_dtype, p.H) && is_dp4a_moe_dt(p.shexp_dtype, p.shexp_ff);
-
-    const uint32_t moe_wg_y = moe_quant_wg_y();
-    const uint32_t moe_rows_wg = moe_wg_y * 2u;
-    static const bool disable_moe_group = []() {
-        const char* v = std::getenv("SI_VK_DISABLE_MOE_GROUP");
-        return v && v[0] == '1';
-    }();
+    const bool use_dp4a_gu = has_dp4a_q8_ && is_quant_moe_dt(p.gate_dtype, p.H) && is_quant_moe_dt(p.up_dtype, p.H);
+    const bool use_dp4a_dn = has_dp4a_q8_ && is_quant_moe_dt(p.down_dtype, p.FF);
+    const bool use_dp4a_sh = has_shexp && has_dp4a_q8_ &&
+                             is_quant_moe_dt(p.shexp_dtype, p.H) && is_quant_moe_dt(p.shexp_dtype, p.shexp_ff);
+    static const bool disable_moe_group = env_flag_enabled("SI_VK_DISABLE_MOE_GROUP");
     const bool use_grouped_dp4a = !disable_moe_group && has_moe_grouped_ && use_dp4a_gu && use_dp4a_dn && (p.M >= 4u);
-    struct QGuPush { uint32_t M, H, FF, top_k, gate_dt, up_dt, use_gelu; } qgpc{
-        p.M, p.H, p.FF, p.top_k, g_dt, u_dt, p.gelu ? 1u : 0u
-    };
+
     Status st = Status::ok();
     if (use_dp4a_gu || use_dp4a_sh) {
-        st = ensure_a_q8_1(x, static_cast<std::size_t>(p.M) * p.H);
-        if (!st) return st;
+        if (!(st = ensure_a_q8_1(x, static_cast<std::size_t>(p.M) * p.H))) return st;
     }
+    if (!(st = dispatch_moe_routed_gate_up(x, top_ids_buf, gate_exps, up_exps, p, g_dt, u_dt,
+                                           use_dp4a_gu, use_grouped_dp4a))) {
+        return st;
+    }
+    const uint32_t sh_dt = has_shexp ? shader_dtype_code(p.shexp_dtype) : 0u;
+    if (has_shexp) {
+        // Overlap shared-expert gate-scalar + gate/up/act with routed MoE gate/up (zero hazard on x!).
+        if (!(st = dispatch_moe_shexp_gate_up(x, shexp_gate, shexp_up, shexp_gate_inp, p, sh_dt, use_dp4a_sh))) {
+            return st;
+        }
+    }
+    if (!(st = dispatch_moe_routed_down(top_ids_buf, top_w_buf, down_exps, out, p, d_dt,
+                                        use_dp4a_dn, use_grouped_dp4a))) {
+        return st;
+    }
+    if (!has_shexp) return Status::ok();
+    return dispatch_moe_shexp_down(shexp_down, out, p, sh_dt, use_dp4a_sh);
+}
+
+Status VulkanDevice::dispatch_moe_routed_gate_up(const Buffer& x, const Buffer* top_ids_buf,
+                                                 const Buffer& gate_exps, const Buffer& up_exps,
+                                                 const MoeFusedParams& p, uint32_t g_dt, uint32_t u_dt,
+                                                 bool use_dp4a_gu, bool use_grouped_dp4a) {
+    const uint32_t moe_rows_wg = moe_quant_wg_y() * 2u;
     if (use_grouped_dp4a) {
         const std::size_t total_slots = static_cast<std::size_t>(p.M) * p.top_k;
         if (Status est = ensure_buf(moe_slot_list_, total_slots * sizeof(uint32_t)); !est) return est;
@@ -546,83 +558,43 @@ Status VulkanDevice::op_moe_fused_ffn(Stream&,
         struct GrpPush { uint32_t M, E, top_k, gx_gu, gx_dn; } grp_pc{
             p.M, p.num_experts, p.top_k, gx_gu, gx_dn
         };
-        st = dispatch_compute(pipe_moe_group_experts_,
-                              {top_ids_buf, moe_slot_list_.get(), moe_task_buf_.get(), moe_indirect_buf_.get()},
-                              &grp_pc, sizeof(grp_pc), 1u, 1u, 1u, (1u << 1) | (1u << 2) | (1u << 3));
-        if (!st) return st;
-
+        if (Status st = dispatch_compute(pipe_moe_group_experts_,
+                                         {top_ids_buf, moe_slot_list_.get(), moe_task_buf_.get(), moe_indirect_buf_.get()},
+                                         &grp_pc, sizeof(grp_pc), 1u, 1u, 1u, (1u << 1) | (1u << 2) | (1u << 3)); !st) {
+            return st;
+        }
         auto gu_pipe_or = get_or_create_moe_gu_grp_dp4a_pipe(g_dt, u_dt);
         if (!gu_pipe_or) return gu_pipe_or.status();
         struct GrpGuPush { uint32_t H, FF, top_k, gate_dt, up_dt, use_gelu, M; } ggpc{
             p.H, p.FF, p.top_k, g_dt, u_dt, p.gelu ? 1u : 0u, p.M
         };
-        st = dispatch_compute(**gu_pipe_or,
-                              {a_q8_buf_.get(), a_q8_d_buf_.get(), moe_task_buf_.get(), &gate_exps, &up_exps,
-                               moe_act_.get(), iq_lut_buf_.get()},
-                              &ggpc, sizeof(ggpc), 0u, 0u, 0u, 1u << 5, 0u, moe_indirect_buf_.get(), 0u);
-    } else if (use_dp4a_gu) {
+        return dispatch_compute(**gu_pipe_or,
+                                {a_q8_buf_.get(), a_q8_d_buf_.get(), moe_task_buf_.get(), &gate_exps, &up_exps,
+                                 moe_act_.get(), iq_lut_buf_.get()},
+                                &ggpc, sizeof(ggpc), 0u, 0u, 0u, 1u << 5, 0u, moe_indirect_buf_.get(), 0u);
+    }
+    MoeQGuPush qgpc{p.M, p.H, p.FF, p.top_k, g_dt, u_dt, p.gelu ? 1u : 0u};
+    const uint32_t gx = (p.FF + moe_rows_wg - 1u) / moe_rows_wg;
+    if (use_dp4a_gu) {
         auto gu_pipe_or = get_or_create_moe_gu_dp4a_pipe(g_dt, u_dt);
         if (!gu_pipe_or) return gu_pipe_or.status();
-        st = dispatch_compute(**gu_pipe_or,
-                              {a_q8_buf_.get(), a_q8_d_buf_.get(), top_ids_buf, &gate_exps, &up_exps,
-                               moe_act_.get(), iq_lut_buf_.get()},
-                              &qgpc, sizeof(qgpc), (p.FF + moe_rows_wg - 1u) / moe_rows_wg, p.top_k, p.M, 1u << 5);
-    } else {
-        auto gu_pipe_or = get_or_create_moe_gu_pipe(g_dt, u_dt);
-        if (!gu_pipe_or) return gu_pipe_or.status();
-        st = dispatch_compute(**gu_pipe_or,
-                              {&x, top_ids_buf, &gate_exps, &up_exps, moe_act_.get(), iq_lut_buf_.get()},
-                              &qgpc, sizeof(qgpc), (p.FF + moe_rows_wg - 1u) / moe_rows_wg, p.top_k, p.M, 1u << 4);
+        return dispatch_compute(**gu_pipe_or,
+                                {a_q8_buf_.get(), a_q8_d_buf_.get(), top_ids_buf, &gate_exps, &up_exps,
+                                 moe_act_.get(), iq_lut_buf_.get()},
+                                &qgpc, sizeof(qgpc), gx, p.top_k, p.M, 1u << 5);
     }
-    if (!st) return st;
+    auto gu_pipe_or = get_or_create_moe_gu_pipe(g_dt, u_dt);
+    if (!gu_pipe_or) return gu_pipe_or.status();
+    return dispatch_compute(**gu_pipe_or,
+                            {&x, top_ids_buf, &gate_exps, &up_exps, moe_act_.get(), iq_lut_buf_.get()},
+                            &qgpc, sizeof(qgpc), gx, p.top_k, p.M, 1u << 4);
+}
 
-    const uint32_t sh_dt = has_shexp ? shader_dtype_code(p.shexp_dtype) : 0u;
-    if (has_shexp) {
-        const std::size_t sh_meta_b = static_cast<std::size_t>(p.M) * sizeof(float);
-        const std::size_t sh_act_b  = static_cast<std::size_t>(p.M) * p.shexp_ff * sizeof(float);
-        if (Status est = ensure_buf(shexp_top_ids_, sh_meta_b); !est) return est;
-        if (Status est = ensure_buf(shexp_top_w_, sh_meta_b); !est) return est;
-        if (Status est = ensure_buf(shexp_act_, sh_act_b); !est) return est;
-
-        // Overlap shared-expert gate-scalar + gate/up/act with routed MoE gate/up (zero hazard on x!).
-        struct ShGatePush { uint32_t mode, p0, p1, p2, p3, flags; float eps; } sgpc{
-            8u, p.M, p.H, 0u, 0u, shexp_gate_inp ? 1u : 0u, 0.0f
-        };
-        st = dispatch_compute(pipe_hc_ops_,
-                              {&x, shexp_gate_inp ? shexp_gate_inp : &x, shexp_top_w_.get(), shexp_top_ids_.get(), &x},
-                              &sgpc, sizeof(sgpc), p.M, 1u, 1u, (1u << 2) | (1u << 3));
-        if (!st) return st;
-
-        if (use_dp4a_sh) {
-            auto sh_gu_or = get_or_create_moe_gu_dp4a_pipe(sh_dt, sh_dt);
-            if (!sh_gu_or) return sh_gu_or.status();
-            QGuPush sh_qgpc{p.M, p.H, p.shexp_ff, 1u, sh_dt, sh_dt, p.gelu ? 1u : 0u};
-            st = dispatch_compute(**sh_gu_or,
-                                  {a_q8_buf_.get(), a_q8_d_buf_.get(), shexp_top_ids_.get(), shexp_gate, shexp_up,
-                                   shexp_act_.get(), iq_lut_buf_.get()},
-                                  &sh_qgpc, sizeof(sh_qgpc), (p.shexp_ff + moe_rows_wg - 1u) / moe_rows_wg, 1u, p.M, 1u << 5);
-        } else if (p.M == 1u && p.shexp_dtype == DType::Q8_0 && (p.H & 63u) == 0u) {
-            struct Push { uint32_t N, K, use_gelu; } fgu{p.shexp_ff, p.H, p.gelu ? 1u : 0u};
-            st = dispatch_compute(pipe_gate_up_silu_q8_0_, {&x, shexp_gate, shexp_up, shexp_act_.get()},
-                                  &fgu, sizeof(fgu), (p.shexp_ff + 3u) / 4u, 1u, 1u, 1u << 3);
-        } else if (p.M == 1u && p.shexp_dtype == DType::Q4_K && (p.H & 255u) == 0u) {
-            struct Push { uint32_t N, K, use_gelu; } fgu{p.shexp_ff, p.H, p.gelu ? 1u : 0u};
-            st = dispatch_compute(pipe_gate_up_silu_q4_k_, {&x, shexp_gate, shexp_up, shexp_act_.get()},
-                                  &fgu, sizeof(fgu), (p.shexp_ff + 3u) / 4u, 1u, 1u, 1u << 3);
-        } else {
-            auto sh_gu_or = get_or_create_moe_gu_pipe(sh_dt, sh_dt);
-            if (!sh_gu_or) return sh_gu_or.status();
-            QGuPush sh_qgpc{p.M, p.H, p.shexp_ff, 1u, sh_dt, sh_dt, p.gelu ? 1u : 0u};
-            st = dispatch_compute(**sh_gu_or,
-                                  {&x, shexp_top_ids_.get(), shexp_gate, shexp_up, shexp_act_.get(), iq_lut_buf_.get()},
-                                  &sh_qgpc, sizeof(sh_qgpc), (p.shexp_ff + moe_rows_wg - 1u) / moe_rows_wg, 1u, p.M, 1u << 4);
-        }
-        if (!st) return st;
-    }
-
-    struct QDnPush { uint32_t M, H, FF, top_k, down_dt, accumulate; } qdpc{
-        p.M, p.H, p.FF, p.top_k, d_dt, p.accumulate_out ? 1u : 0u
-    };
+Status VulkanDevice::dispatch_moe_routed_down(const Buffer* top_ids_buf, const Buffer* top_w_buf,
+                                              const Buffer& down_exps, Buffer& out,
+                                              const MoeFusedParams& p, uint32_t d_dt,
+                                              bool use_dp4a_dn, bool use_grouped_dp4a) {
+    const uint32_t moe_rows_wg = moe_quant_wg_y() * 2u;
     if (use_grouped_dp4a) {
         const std::size_t act_elems = static_cast<std::size_t>(p.M) * p.top_k * p.FF;
         const std::size_t tmp_bytes = static_cast<std::size_t>(p.M) * p.top_k * p.H * sizeof(float);
@@ -633,38 +605,90 @@ Status VulkanDevice::op_moe_fused_ffn(Stream&,
         struct GrpDnPush { uint32_t H, FF, down_dt, total_slots; } gdpc{
             p.H, p.FF, d_dt, static_cast<uint32_t>(p.M * p.top_k)
         };
-        st = dispatch_compute(**dn_pipe_or,
-                              {moe_act_q8_.get(), moe_act_d_.get(), moe_task_buf_.get(), top_w_buf, &down_exps,
-                               moe_tmp_out_.get(), iq_lut_buf_.get()},
-                              &gdpc, sizeof(gdpc), 0u, 0u, 0u, 1u << 5, 0u,
-                              moe_indirect_buf_.get(), 3u * sizeof(uint32_t));
-        if (!st) return st;
+        if (Status st = dispatch_compute(**dn_pipe_or,
+                                         {moe_act_q8_.get(), moe_act_d_.get(), moe_task_buf_.get(), top_w_buf, &down_exps,
+                                          moe_tmp_out_.get(), iq_lut_buf_.get()},
+                                         &gdpc, sizeof(gdpc), 0u, 0u, 0u, 1u << 5, 0u,
+                                         moe_indirect_buf_.get(), 3u * sizeof(uint32_t)); !st) {
+            return st;
+        }
         const uint32_t H4 = p.H >> 2u;
         struct RedPush { uint32_t M, H4, top_k, accumulate; } rpc{
             p.M, H4, p.top_k, p.accumulate_out ? 1u : 0u
         };
-        st = dispatch_compute(pipe_moe_reduce_slots_,
-                              {top_ids_buf, moe_tmp_out_.get(), &out},
-                              &rpc, sizeof(rpc), (p.M * H4 + 255u) / 256u, 1u, 1u, 1u << 2);
-    } else if (use_dp4a_dn) {
+        return dispatch_compute(pipe_moe_reduce_slots_,
+                                {top_ids_buf, moe_tmp_out_.get(), &out},
+                                &rpc, sizeof(rpc), (p.M * H4 + 255u) / 256u, 1u, 1u, 1u << 2);
+    }
+    MoeQDnPush qdpc{p.M, p.H, p.FF, p.top_k, d_dt, p.accumulate_out ? 1u : 0u};
+    const uint32_t gx = (p.H + moe_rows_wg - 1u) / moe_rows_wg;
+    if (use_dp4a_dn) {
         const std::size_t act_elems = static_cast<std::size_t>(p.M) * p.top_k * p.FF;
         if (Status qst = quantize_buf_q8_1(*moe_act_, act_elems, moe_act_q8_, moe_act_d_); !qst) return qst;
         auto dn_pipe_or = get_or_create_moe_dn_dp4a_pipe(d_dt);
         if (!dn_pipe_or) return dn_pipe_or.status();
-        st = dispatch_compute(**dn_pipe_or,
-                              {moe_act_q8_.get(), moe_act_d_.get(), top_ids_buf, top_w_buf, &down_exps,
-                               &out, iq_lut_buf_.get()},
-                              &qdpc, sizeof(qdpc), (p.H + moe_rows_wg - 1u) / moe_rows_wg, p.M, 1u, 1u << 5);
-    } else {
-        auto dn_pipe_or = get_or_create_moe_dn_pipe(d_dt);
-        if (!dn_pipe_or) return dn_pipe_or.status();
-        st = dispatch_compute(**dn_pipe_or,
-                              {moe_act_.get(), top_ids_buf, top_w_buf, &down_exps, &out, iq_lut_buf_.get()},
-                              &qdpc, sizeof(qdpc), (p.H + moe_rows_wg - 1u) / moe_rows_wg, p.M, 1u, 1u << 4);
+        return dispatch_compute(**dn_pipe_or,
+                                {moe_act_q8_.get(), moe_act_d_.get(), top_ids_buf, top_w_buf, &down_exps,
+                                 &out, iq_lut_buf_.get()},
+                                &qdpc, sizeof(qdpc), gx, p.M, 1u, 1u << 5);
     }
-    if (!st || !has_shexp) return st;
+    auto dn_pipe_or = get_or_create_moe_dn_pipe(d_dt);
+    if (!dn_pipe_or) return dn_pipe_or.status();
+    return dispatch_compute(**dn_pipe_or,
+                            {moe_act_.get(), top_ids_buf, top_w_buf, &down_exps, &out, iq_lut_buf_.get()},
+                            &qdpc, sizeof(qdpc), gx, p.M, 1u, 1u << 4);
+}
 
-    QDnPush sh_qdpc{p.M, p.H, p.shexp_ff, 1u, sh_dt, 1u};
+Status VulkanDevice::dispatch_moe_shexp_gate_up(const Buffer& x, const Buffer* shexp_gate,
+                                                const Buffer* shexp_up, const Buffer* shexp_gate_inp,
+                                                const MoeFusedParams& p, uint32_t sh_dt, bool use_dp4a_sh) {
+    const std::size_t sh_meta_b = static_cast<std::size_t>(p.M) * sizeof(float);
+    const std::size_t sh_act_b  = static_cast<std::size_t>(p.M) * p.shexp_ff * sizeof(float);
+    if (Status est = ensure_buf(shexp_top_ids_, sh_meta_b); !est) return est;
+    if (Status est = ensure_buf(shexp_top_w_, sh_meta_b); !est) return est;
+    if (Status est = ensure_buf(shexp_act_, sh_act_b); !est) return est;
+
+    HcOpsPush sgpc{8u, p.M, p.H, 0u, 0u, shexp_gate_inp ? 1u : 0u, 0.0f};
+    if (Status st = dispatch_compute(pipe_hc_ops_,
+                                     {&x, shexp_gate_inp ? shexp_gate_inp : &x, shexp_top_w_.get(), shexp_top_ids_.get(), &x},
+                                     &sgpc, sizeof(sgpc), p.M, 1u, 1u, (1u << 2) | (1u << 3)); !st) {
+        return st;
+    }
+
+    const uint32_t moe_rows_wg = moe_quant_wg_y() * 2u;
+    const uint32_t gx = (p.shexp_ff + moe_rows_wg - 1u) / moe_rows_wg;
+    if (use_dp4a_sh) {
+        auto sh_gu_or = get_or_create_moe_gu_dp4a_pipe(sh_dt, sh_dt);
+        if (!sh_gu_or) return sh_gu_or.status();
+        MoeQGuPush sh_qgpc{p.M, p.H, p.shexp_ff, 1u, sh_dt, sh_dt, p.gelu ? 1u : 0u};
+        return dispatch_compute(**sh_gu_or,
+                                {a_q8_buf_.get(), a_q8_d_buf_.get(), shexp_top_ids_.get(), shexp_gate, shexp_up,
+                                 shexp_act_.get(), iq_lut_buf_.get()},
+                                &sh_qgpc, sizeof(sh_qgpc), gx, 1u, p.M, 1u << 5);
+    }
+    if (p.M == 1u && p.shexp_dtype == DType::Q8_0 && (p.H & 63u) == 0u) {
+        struct Push { uint32_t N, K, use_gelu; } fgu{p.shexp_ff, p.H, p.gelu ? 1u : 0u};
+        return dispatch_compute(pipe_gate_up_silu_q8_0_, {&x, shexp_gate, shexp_up, shexp_act_.get()},
+                                &fgu, sizeof(fgu), (p.shexp_ff + 3u) / 4u, 1u, 1u, 1u << 3);
+    }
+    if (p.M == 1u && p.shexp_dtype == DType::Q4_K && (p.H & 255u) == 0u) {
+        struct Push { uint32_t N, K, use_gelu; } fgu{p.shexp_ff, p.H, p.gelu ? 1u : 0u};
+        return dispatch_compute(pipe_gate_up_silu_q4_k_, {&x, shexp_gate, shexp_up, shexp_act_.get()},
+                                &fgu, sizeof(fgu), (p.shexp_ff + 3u) / 4u, 1u, 1u, 1u << 3);
+    }
+    auto sh_gu_or = get_or_create_moe_gu_pipe(sh_dt, sh_dt);
+    if (!sh_gu_or) return sh_gu_or.status();
+    MoeQGuPush sh_qgpc{p.M, p.H, p.shexp_ff, 1u, sh_dt, sh_dt, p.gelu ? 1u : 0u};
+    return dispatch_compute(**sh_gu_or,
+                            {&x, shexp_top_ids_.get(), shexp_gate, shexp_up, shexp_act_.get(), iq_lut_buf_.get()},
+                            &sh_qgpc, sizeof(sh_qgpc), gx, 1u, p.M, 1u << 4);
+}
+
+Status VulkanDevice::dispatch_moe_shexp_down(const Buffer* shexp_down, Buffer& out,
+                                             const MoeFusedParams& p, uint32_t sh_dt, bool use_dp4a_sh) {
+    const uint32_t moe_rows_wg = moe_quant_wg_y() * 2u;
+    const uint32_t gx = (p.H + moe_rows_wg - 1u) / moe_rows_wg;
+    MoeQDnPush sh_qdpc{p.M, p.H, p.shexp_ff, 1u, sh_dt, 1u};
     if (use_dp4a_sh) {
         const std::size_t sh_elems = static_cast<std::size_t>(p.M) * p.shexp_ff;
         if (Status qst = quantize_buf_q8_1(*shexp_act_, sh_elems, moe_act_q8_, moe_act_d_); !qst) return qst;
@@ -673,13 +697,13 @@ Status VulkanDevice::op_moe_fused_ffn(Stream&,
         return dispatch_compute(**sh_dn_or,
                                 {moe_act_q8_.get(), moe_act_d_.get(), shexp_top_ids_.get(), shexp_top_w_.get(),
                                  shexp_down, &out, iq_lut_buf_.get()},
-                                &sh_qdpc, sizeof(sh_qdpc), (p.H + moe_rows_wg - 1u) / moe_rows_wg, p.M, 1u, 1u << 5);
+                                &sh_qdpc, sizeof(sh_qdpc), gx, p.M, 1u, 1u << 5);
     }
     auto sh_dn_or = get_or_create_moe_dn_pipe(sh_dt);
     if (!sh_dn_or) return sh_dn_or.status();
     return dispatch_compute(**sh_dn_or,
                             {shexp_act_.get(), shexp_top_ids_.get(), shexp_top_w_.get(), shexp_down, &out, iq_lut_buf_.get()},
-                            &sh_qdpc, sizeof(sh_qdpc), (p.H + moe_rows_wg - 1u) / moe_rows_wg, p.M, 1u, 1u << 4);
+                            &sh_qdpc, sizeof(sh_qdpc), gx, p.M, 1u, 1u << 4);
 }
 
 Status VulkanDevice::quantize_buf_q8_1(const Buffer& src, std::size_t elems, BufferPtr& q8_buf, BufferPtr& d_buf) {
@@ -694,10 +718,7 @@ Status VulkanDevice::quantize_buf_q8_1(const Buffer& src, std::size_t elems, Buf
 
 Status VulkanDevice::dispatch_gemm_dp4a_prequant(const Buffer& b, Buffer& c, const GemmParams& p,
                                    uint32_t dt_code, uint64_t work) {
-    struct Push {
-        uint32_t M, N, K, b_dtype;
-        float alpha, beta;
-    } pc{p.M, p.N, p.K, dt_code, p.alpha, p.beta};
+    GemmPush pc{p.M, p.N, p.K, dt_code, p.alpha, p.beta};
     const uint32_t rows_wg = moe_quant_wg_y() * 2u;
     const uint32_t gx = (p.N + rows_wg - 1u) / rows_wg;
     // Index into kDp4aM[8] = {1, 4, 5, 6, 7, 8, 12, 16}; Q8_0 coalesced uses 0-spill SPEC_M=16 for M > 12:

@@ -145,31 +145,49 @@ std::string vk_result_str(VkResult r) {
     return "VkResult(" + std::to_string(static_cast<int>(r)) + ")";
 }
 
+struct VulkanDevice::InitCaps {
+    std::vector<const char*> enabled_exts;
+    VkPhysicalDeviceVulkan11Features vk11_q{};
+    VkPhysicalDeviceVulkan12Features vk12_q{};
+    bool dev_vk13 = false;
+    bool is_intel_gpu = false;
+    bool has_sg_shuffle = false;
+    bool enable_sg_ctrl = false;
+    bool enable_coop = false;
+    bool want_push_desc = false;
+    uint32_t attn_sg = 0u;
+    uint32_t max_smem_bytes = 0u;
+};
+
+void VulkanDevice::reset_scratch_buffers() noexcept {
+    iq_lut_buf_.reset();
+    argmax_buf_.reset();
+    a_f16_buf_.reset();
+    a_q8_buf_.reset();
+    a_q8_d_buf_.reset();
+    attn_po_buf_.reset();
+    attn_ml_buf_.reset();
+    moe_top_ids_.reset();
+    moe_top_w_.reset();
+    moe_act_.reset();
+    moe_act_q8_.reset();
+    moe_act_d_.reset();
+    moe_slot_list_.reset();
+    moe_task_buf_.reset();
+    moe_indirect_buf_.reset();
+    moe_tmp_out_.reset();
+    shexp_top_ids_.reset();
+    shexp_top_w_.reset();
+    shexp_act_.reset();
+    hc_n_.reset();
+    hc_lo_.reset();
+    hc_lo_inj_.reset();
+    gdn_conv_out_.reset();
+}
+
 VulkanDevice::~VulkanDevice() {
     if (device_ != VK_NULL_HANDLE) {
-        iq_lut_buf_.reset();
-        argmax_buf_.reset();
-        a_f16_buf_.reset();
-        a_q8_buf_.reset();
-        a_q8_d_buf_.reset();
-        attn_po_buf_.reset();
-        attn_ml_buf_.reset();
-        moe_top_ids_.reset();
-        moe_top_w_.reset();
-        moe_act_.reset();
-        moe_act_q8_.reset();
-        moe_act_d_.reset();
-        moe_slot_list_.reset();
-        moe_task_buf_.reset();
-        moe_indirect_buf_.reset();
-        moe_tmp_out_.reset();
-        shexp_top_ids_.reset();
-        shexp_top_w_.reset();
-        shexp_act_.reset();
-        hc_n_.reset();
-        hc_lo_.reset();
-        hc_lo_inj_.reset();
-        gdn_conv_out_.reset();
+        reset_scratch_buffers();
         {
             std::lock_guard<std::mutex> lock(queue_mutex_);
             (void)flush_batch_locked();
@@ -192,17 +210,7 @@ VulkanDevice::~VulkanDevice() {
     }
 }
 
-Status VulkanDevice::init() {
-    VkPhysicalDeviceDriverProperties driver_props{};
-    driver_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES;
-    VkPhysicalDeviceProperties2 props2{};
-    props2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
-    props2.pNext = &driver_props;
-    vkGetPhysicalDeviceProperties2(phys_, &props2);
-    const VkPhysicalDeviceProperties& props = props2.properties;
-
-    vkGetPhysicalDeviceMemoryProperties(phys_, &mem_props_);
-
+Status VulkanDevice::select_compute_queue_family() {
     // Find a compute-capable queue family (prefer dedicated compute if available, else any).
     uint32_t qf_count = 0;
     vkGetPhysicalDeviceQueueFamilyProperties(phys_, &qf_count, nullptr);
@@ -228,7 +236,10 @@ Status VulkanDevice::init() {
     if (queue_family_ == UINT32_MAX) {
         return Status::device_error("Vulkan physical device has no compute queue family");
     }
+    return Status::ok();
+}
 
+void VulkanDevice::probe_capabilities_and_extensions(const VkPhysicalDeviceProperties& props, InitCaps& caps) {
     // Enumerate extensions for DMA-BUF and Cooperative Matrix (WMMA) support.
     uint32_t ext_count = 0;
     vkEnumerateDeviceExtensionProperties(phys_, nullptr, &ext_count, nullptr);
@@ -237,15 +248,14 @@ Status VulkanDevice::init() {
     std::unordered_set<std::string> avail_exts;
     for (const auto& e : exts) avail_exts.insert(e.extensionName);
 
-    std::vector<const char*> enabled_exts;
     const bool has_ext_mem_fd = avail_exts.count(VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME) > 0;
     const bool has_dmabuf = avail_exts.count(VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME) > 0;
-    if (has_ext_mem_fd) enabled_exts.push_back(VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME);
-    if (has_dmabuf) enabled_exts.push_back(VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME);
+    if (has_ext_mem_fd) caps.enabled_exts.push_back(VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME);
+    if (has_dmabuf) caps.enabled_exts.push_back(VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME);
     supports_dmabuf_ = has_ext_mem_fd && has_dmabuf;
 
-    const bool dev_vk13 = (props.apiVersion >= VK_API_VERSION_1_3);
-    const bool has_coop_ext = dev_vk13 && (avail_exts.count(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME) > 0);
+    caps.dev_vk13 = (props.apiVersion >= VK_API_VERSION_1_3);
+    const bool has_coop_ext = caps.dev_vk13 && (avail_exts.count(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME) > 0);
 
     // Query Vulkan 1.1 / 1.2 / 1.3 + Cooperative Matrix features, Subgroup Size Control, and DP4A properties.
     VkPhysicalDeviceShaderIntegerDotProductProperties dot_props{};
@@ -255,7 +265,7 @@ Status VulkanDevice::init() {
     sg_ctrl_props.pNext = &dot_props;
     VkPhysicalDeviceSubgroupProperties sg_props{};
     sg_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES;
-    sg_props.pNext = dev_vk13 ? static_cast<void*>(&sg_ctrl_props) : nullptr;
+    sg_props.pNext = caps.dev_vk13 ? static_cast<void*>(&sg_ctrl_props) : nullptr;
     VkPhysicalDeviceProperties2 sg_props2{};
     sg_props2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
     sg_props2.pNext = &sg_props;
@@ -266,22 +276,16 @@ Status VulkanDevice::init() {
     VkPhysicalDeviceVulkan13Features vk13_q{};
     vk13_q.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
     vk13_q.pNext = has_coop_ext ? &coop_feat_q : nullptr;
-    VkPhysicalDeviceVulkan12Features vk12_q{};
-    vk12_q.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
-    vk12_q.pNext = dev_vk13 ? static_cast<void*>(&vk13_q) : nullptr;
-    VkPhysicalDeviceVulkan11Features vk11_q{};
-    vk11_q.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
-    vk11_q.pNext = &vk12_q;
+    caps.vk12_q.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+    caps.vk12_q.pNext = caps.dev_vk13 ? static_cast<void*>(&vk13_q) : nullptr;
+    caps.vk11_q.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
+    caps.vk11_q.pNext = &caps.vk12_q;
     VkPhysicalDeviceFeatures2 feat2_q{};
     feat2_q.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
-    feat2_q.pNext = &vk11_q;
+    feat2_q.pNext = &caps.vk11_q;
     vkGetPhysicalDeviceFeatures2(phys_, &feat2_q);
 
-    const bool disable_fast_sg = []() {
-        const char* v = std::getenv("SI_VK_DISABLE_FAST_SG");
-        return v && v[0] == '1';
-    }();
-    const bool has_sg_ctrl = !disable_fast_sg && dev_vk13 &&
+    const bool has_sg_ctrl = !env_flag_enabled("SI_VK_DISABLE_FAST_SG") && caps.dev_vk13 &&
                              (vk13_q.subgroupSizeControl == VK_TRUE) &&
                              (vk13_q.computeFullSubgroups == VK_TRUE) &&
                              ((sg_ctrl_props.requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT) != 0u);
@@ -289,8 +293,8 @@ Status VulkanDevice::init() {
         return has_sg_ctrl && sg_ctrl_props.minSubgroupSize <= sg && sg_ctrl_props.maxSubgroupSize >= sg;
     };
     has_subgroup_size_32_ = sg_supported(32u);
-    const bool is_intel_gpu = (props.vendorID == 0x8086);
-    const bool is_intel_dgpu = is_intel_gpu && (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU);
+    caps.is_intel_gpu = (props.vendorID == 0x8086);
+    const bool is_intel_dgpu = caps.is_intel_gpu && (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU);
     // Select optimal subgroup width per architecture:
     // - Intel Xe-LP/LPG iGPU (128 GRFs): SIMD8 for quant GEMV/mrow (0 spills), SIMD16 for attention.
     // - Intel Alchemist/Battlemage dGPU (256 GRFs large-GRF, 16-wide EU): SIMD16 for GEMV/mrow & attention.
@@ -301,7 +305,7 @@ Status VulkanDevice::init() {
     if (is_intel_dgpu) {
         picked_gemv_sg = sg_supported(16u) ? 16u : (sg_supported(8u) ? 8u : (sg_supported(32u) ? 32u : 0u));
         picked_attn_sg = sg_supported(16u) ? 16u : (sg_supported(32u) ? 32u : 0u);
-    } else if (is_intel_gpu) {
+    } else if (caps.is_intel_gpu) {
         picked_gemv_sg = sg_supported(8u) ? 8u : (sg_supported(16u) ? 16u : (sg_supported(32u) ? 32u : 0u));
         picked_attn_sg = sg_supported(16u) ? 16u : (sg_supported(8u) ? 8u : (sg_supported(32u) ? 32u : 0u));
     } else if (has_subgroup_size_32_) {
@@ -322,14 +326,14 @@ Status VulkanDevice::init() {
     has_fast_sg_gemv_ = (picked_gemv_sg == 8u || picked_gemv_sg == 16u || picked_gemv_sg == 32u || picked_gemv_sg == 64u);
     gemv_sg_ = has_fast_sg_gemv_ ? picked_gemv_sg : 32u;
     mrow_sg_ = gemv_sg_;
-    const uint32_t attn_sg = picked_attn_sg;
-    const uint32_t max_smem_bytes = props.limits.maxComputeSharedMemorySize;
-    has_attn_prefill_ = (max_smem_bytes >= 24576u);
+    caps.attn_sg = picked_attn_sg;
+    caps.max_smem_bytes = props.limits.maxComputeSharedMemorySize;
+    has_attn_prefill_ = (caps.max_smem_bytes >= 24576u);
 
     bool enable_coop = false;
     if (has_coop_ext && coop_feat_q.cooperativeMatrix == VK_TRUE &&
-        vk12_q.shaderFloat16 == VK_TRUE && vk11_q.storageBuffer16BitAccess == VK_TRUE &&
-        vk12_q.vulkanMemoryModel == VK_TRUE && has_subgroup_size_32_ && max_smem_bytes >= 32768u) {
+        caps.vk12_q.shaderFloat16 == VK_TRUE && caps.vk11_q.storageBuffer16BitAccess == VK_TRUE &&
+        caps.vk12_q.vulkanMemoryModel == VK_TRUE && has_subgroup_size_32_ && caps.max_smem_bytes >= 32768u) {
         auto get_cm_props = reinterpret_cast<PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR>(
             vkGetInstanceProcAddr(instance_, "vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR"));
         if (get_cm_props) {
@@ -353,50 +357,50 @@ Status VulkanDevice::init() {
             }
         }
     }
-    if (const char* dw = std::getenv("SI_VK_DISABLE_WMMA"); dw && dw[0] == '1') {
+    if (env_flag_enabled("SI_VK_DISABLE_WMMA")) {
         enable_coop = false;
     }
     if (enable_coop) {
-        enabled_exts.push_back(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
+        caps.enabled_exts.push_back(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
     }
+    caps.enable_coop = enable_coop;
     has_wmma_f16_ = enable_coop;
-    has_fp16_storage_ = (vk12_q.shaderFloat16 == VK_TRUE) && (vk11_q.storageBuffer16BitAccess == VK_TRUE);
+    has_fp16_storage_ = (caps.vk12_q.shaderFloat16 == VK_TRUE) && (caps.vk11_q.storageBuffer16BitAccess == VK_TRUE);
     has_fp16_mrow_ = has_fast_sg_gemv_ && has_fp16_storage_;
-    const bool disable_dp4a = []() {
-        const char* v = std::getenv("SI_VK_DISABLE_DP4A");
-        return v && v[0] == '1';
-    }();
-    has_dp4a_q8_ = !disable_dp4a && has_fast_sg_gemv_ && dev_vk13 &&
+    caps.has_sg_shuffle = ((sg_props.supportedOperations & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) != 0u);
+    has_dp4a_q8_ = !env_flag_enabled("SI_VK_DISABLE_DP4A") && has_fast_sg_gemv_ && caps.dev_vk13 &&
                    (vk13_q.shaderIntegerDotProduct == VK_TRUE) &&
                    (dot_props.integerDotProduct4x8BitPackedSignedAccelerated == VK_TRUE) &&
-                   ((sg_props.supportedOperations & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) != 0u);
-    const bool want_push_desc = (avail_exts.count(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME) > 0);
-    if (want_push_desc) {
-        enabled_exts.push_back(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
+                   caps.has_sg_shuffle;
+    caps.want_push_desc = (avail_exts.count(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME) > 0);
+    if (caps.want_push_desc) {
+        caps.enabled_exts.push_back(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
     }
+    caps.enable_sg_ctrl = has_sg_ctrl && (has_subgroup_size_32_ || has_fast_sg_gemv_ || caps.attn_sg > 0u);
+}
 
+Status VulkanDevice::create_logical_device_and_pools(const InitCaps& caps) {
     VkPhysicalDeviceCooperativeMatrixFeaturesKHR coop_feat_en{};
     coop_feat_en.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR;
-    coop_feat_en.cooperativeMatrix = enable_coop ? VK_TRUE : VK_FALSE;
+    coop_feat_en.cooperativeMatrix = caps.enable_coop ? VK_TRUE : VK_FALSE;
 
     VkPhysicalDeviceVulkan13Features vk13_en{};
     vk13_en.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
-    const bool enable_sg_ctrl = has_sg_ctrl && (has_subgroup_size_32_ || has_fast_sg_gemv_ || attn_sg > 0u);
-    vk13_en.subgroupSizeControl = enable_sg_ctrl ? VK_TRUE : VK_FALSE;
-    vk13_en.computeFullSubgroups = enable_sg_ctrl ? VK_TRUE : VK_FALSE;
+    vk13_en.subgroupSizeControl = caps.enable_sg_ctrl ? VK_TRUE : VK_FALSE;
+    vk13_en.computeFullSubgroups = caps.enable_sg_ctrl ? VK_TRUE : VK_FALSE;
     vk13_en.shaderIntegerDotProduct = has_dp4a_q8_ ? VK_TRUE : VK_FALSE;
-    vk13_en.pNext = enable_coop ? &coop_feat_en : nullptr;
+    vk13_en.pNext = caps.enable_coop ? &coop_feat_en : nullptr;
 
     VkPhysicalDeviceVulkan12Features vk12_en{};
     vk12_en.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
-    vk12_en.shaderFloat16 = vk12_q.shaderFloat16;
-    vk12_en.vulkanMemoryModel = vk12_q.vulkanMemoryModel;
-    vk12_en.vulkanMemoryModelDeviceScope = vk12_q.vulkanMemoryModelDeviceScope;
-    vk12_en.pNext = dev_vk13 ? static_cast<void*>(&vk13_en) : nullptr;
+    vk12_en.shaderFloat16 = caps.vk12_q.shaderFloat16;
+    vk12_en.vulkanMemoryModel = caps.vk12_q.vulkanMemoryModel;
+    vk12_en.vulkanMemoryModelDeviceScope = caps.vk12_q.vulkanMemoryModelDeviceScope;
+    vk12_en.pNext = caps.dev_vk13 ? static_cast<void*>(&vk13_en) : nullptr;
 
     VkPhysicalDeviceVulkan11Features vk11_en{};
     vk11_en.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
-    vk11_en.storageBuffer16BitAccess = vk11_q.storageBuffer16BitAccess;
+    vk11_en.storageBuffer16BitAccess = caps.vk11_q.storageBuffer16BitAccess;
     vk11_en.pNext = &vk12_en;
 
     float priority = 1.0f;
@@ -411,8 +415,8 @@ Status VulkanDevice::init() {
     dci.pNext = &vk11_en;
     dci.queueCreateInfoCount = 1;
     dci.pQueueCreateInfos = &qci;
-    dci.enabledExtensionCount = static_cast<uint32_t>(enabled_exts.size());
-    dci.ppEnabledExtensionNames = enabled_exts.data();
+    dci.enabledExtensionCount = static_cast<uint32_t>(caps.enabled_exts.size());
+    dci.ppEnabledExtensionNames = caps.enabled_exts.data();
 
     VkResult r = vkCreateDevice(phys_, &dci, nullptr, &device_);
     if (r != VK_SUCCESS) {
@@ -421,7 +425,7 @@ Status VulkanDevice::init() {
 
     vkGetDeviceQueue(device_, queue_family_, 0, &queue_);
 
-    if (want_push_desc) {
+    if (caps.want_push_desc) {
         push_desc_fn_ = reinterpret_cast<PFN_vkCmdPushDescriptorSetKHR>(
             vkGetDeviceProcAddr(device_, "vkCmdPushDescriptorSetKHR"));
         has_push_desc_ = (push_desc_fn_ != nullptr);
@@ -479,9 +483,10 @@ Status VulkanDevice::init() {
     if ((r = vkCreateDescriptorPool(device_, &dpci, nullptr, &desc_pool_)) != VK_SUCCESS) {
         return Status::device_error("vkCreateDescriptorPool failed: " + vk_result_str(r));
     }
+    return Status::ok();
+}
 
-    // Build compute pipelines (using Wave32 subgroupSizeControl & WMMA where supported).
-    const uint32_t w32 = has_subgroup_size_32_ ? 32u : 0u;
+Status VulkanDevice::init_core_pipelines(uint32_t w32) {
     Status st;
     if (!(st = create_pipeline(spirv::add_spv, spirv::add_spv_words, 3, 4, pipe_add_))) return st;
     if (!(st = create_pipeline(spirv::add_rmsnorm_spv, spirv::add_rmsnorm_spv_words, 5, 16, pipe_add_rmsnorm_, w32))) return st;
@@ -498,12 +503,35 @@ Status VulkanDevice::init() {
     if (!(st = create_pipeline(spirv::rmsnorm_spv, spirv::rmsnorm_spv_words, 3, 16, pipe_rmsnorm_, w32))) return st;
     if (!(st = create_pipeline(spirv::softmax_spv, spirv::softmax_spv_words, 2, 8, pipe_softmax_))) return st;
     if (!(st = create_pipeline(spirv::rope_spv, spirv::rope_spv_words, 2, 28, pipe_rope_))) return st;
-    if (!(st = init_gemm_pipelines(w32, is_intel_gpu))) return st;
-    if (!(st = init_attention_pipelines(w32, attn_sg, max_smem_bytes, is_intel_gpu))) return st;
-    const bool has_sg_shuffle = ((sg_props.supportedOperations & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) != 0u);
-    if (!(st = init_hc_gdn_moe_pipelines(w32, attn_sg, has_sg_shuffle, is_intel_gpu))) return st;
+    return Status::ok();
+}
 
-    // Populate DeviceInfo.
+Status VulkanDevice::upload_iq_lut() {
+    // Upload read-only 33.9 KiB GGML IQ1/IQ2/IQ3 grid LUT buffer once for native GPU decoding.
+    std::vector<uint32_t> lut(8736u, 0u);
+    using namespace rad_ggml_tbl;
+    std::memcpy(lut.data() + 0u,    rad_ggml_ksigns_iq2xs, sizeof(rad_ggml_ksigns_iq2xs));
+    std::memcpy(lut.data() + 32u,   rad_ggml_iq2xxs_grid,  sizeof(rad_ggml_iq2xxs_grid));
+    std::memcpy(lut.data() + 544u,  rad_ggml_iq2xs_grid,   sizeof(rad_ggml_iq2xs_grid));
+    std::memcpy(lut.data() + 1568u, rad_ggml_iq2s_grid,    sizeof(rad_ggml_iq2s_grid));
+    std::memcpy(lut.data() + 3616u, rad_ggml_iq3xxs_grid,  sizeof(rad_ggml_iq3xxs_grid));
+    std::memcpy(lut.data() + 3872u, rad_ggml_iq3s_grid,    sizeof(rad_ggml_iq3s_grid));
+    std::memcpy(lut.data() + 4384u, rad_ggml_iq1s_grid,    sizeof(rad_ggml_iq1s_grid));
+    for (uint32_t i = 0u; i < 256u; ++i) {
+        const uint32_t lo = static_cast<uint32_t>(static_cast<uint8_t>(rad_ggml_kvalues_iq4nl[i & 15u]));
+        const uint32_t hi = static_cast<uint32_t>(static_cast<uint8_t>(rad_ggml_kvalues_iq4nl[i >> 4u]));
+        lut[8480u + i] = lo | (hi << 16u);
+    }
+    auto lb = allocate(lut.size() * sizeof(uint32_t), MemDomain::DeviceLocal);
+    if (!lb) return lb.status();
+    if (Status ust = copy_to_device(**lb, 0, lut.data(), lut.size() * sizeof(uint32_t)); !ust) return ust;
+    iq_lut_buf_ = std::move(*lb);
+    return Status::ok();
+}
+
+void VulkanDevice::populate_device_info(const VkPhysicalDeviceProperties& props,
+                                        const VkPhysicalDeviceDriverProperties& driver_props,
+                                        const InitCaps& caps) {
     info_.id = "vulkan:" + std::to_string(index_);
     info_.backend_name = "vulkan";
     info_.name = props.deviceName;
@@ -539,28 +567,6 @@ Status VulkanDevice::init() {
     info_.supports_dmabuf = supports_dmabuf_;
     info_.coherent_host_group_id = info_.unified_memory ? 1u : 0u;
     info_.supported_ops = OpBit::CoreM0 | OpBit::MoeRoute;
-    // Upload read-only 33.9 KiB GGML IQ1/IQ2/IQ3 grid LUT buffer once for native GPU decoding.
-    {
-        std::vector<uint32_t> lut(8736u, 0u);
-        using namespace rad_ggml_tbl;
-        std::memcpy(lut.data() + 0u,    rad_ggml_ksigns_iq2xs, sizeof(rad_ggml_ksigns_iq2xs));
-        std::memcpy(lut.data() + 32u,   rad_ggml_iq2xxs_grid,  sizeof(rad_ggml_iq2xxs_grid));
-        std::memcpy(lut.data() + 544u,  rad_ggml_iq2xs_grid,   sizeof(rad_ggml_iq2xs_grid));
-        std::memcpy(lut.data() + 1568u, rad_ggml_iq2s_grid,    sizeof(rad_ggml_iq2s_grid));
-        std::memcpy(lut.data() + 3616u, rad_ggml_iq3xxs_grid,  sizeof(rad_ggml_iq3xxs_grid));
-        std::memcpy(lut.data() + 3872u, rad_ggml_iq3s_grid,    sizeof(rad_ggml_iq3s_grid));
-        std::memcpy(lut.data() + 4384u, rad_ggml_iq1s_grid,    sizeof(rad_ggml_iq1s_grid));
-        for (uint32_t i = 0u; i < 256u; ++i) {
-            const uint32_t lo = static_cast<uint32_t>(static_cast<uint8_t>(rad_ggml_kvalues_iq4nl[i & 15u]));
-            const uint32_t hi = static_cast<uint32_t>(static_cast<uint8_t>(rad_ggml_kvalues_iq4nl[i >> 4u]));
-            lut[8480u + i] = lo | (hi << 16u);
-        }
-        auto lb = allocate(lut.size() * sizeof(uint32_t), MemDomain::DeviceLocal);
-        if (!lb) return lb.status();
-        if (Status ust = copy_to_device(**lb, 0, lut.data(), lut.size() * sizeof(uint32_t)); !ust) return ust;
-        iq_lut_buf_ = std::move(*lb);
-    }
-
     info_.supported_quants = QuantBit::F32 | QuantBit::F16 | QuantBit::BF16 |
                              QuantBit::FP8_E4M3 | QuantBit::I8 | QuantBit::MXFP4 | QuantBit::MXFP8 |
                              QuantBit::NVFP4 | QuantBit::NVFP4_SPLIT | QuantBit::AllGgml;
@@ -577,10 +583,37 @@ Status VulkanDevice::init() {
                   has_fp16_mrow_ ? "yes" : "no",
                   has_fast_sg_gemv_ ? "yes" : "no",
                   has_subgroup_size_32_ ? "yes" : "no",
-                  gemv_sg_, (attn_sg > 0u) ? attn_sg : 32u, max_smem_bytes / 1024u);
+                  gemv_sg_, (caps.attn_sg > 0u) ? caps.attn_sg : 32u, caps.max_smem_bytes / 1024u);
     info_.extra_info = extra;
+}
 
-    return Status::ok();
+Status VulkanDevice::init() {
+    VkPhysicalDeviceDriverProperties driver_props{};
+    driver_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES;
+    VkPhysicalDeviceProperties2 props2{};
+    props2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+    props2.pNext = &driver_props;
+    vkGetPhysicalDeviceProperties2(phys_, &props2);
+    const VkPhysicalDeviceProperties& props = props2.properties;
+
+    vkGetPhysicalDeviceMemoryProperties(phys_, &mem_props_);
+
+    Status st;
+    if (!(st = select_compute_queue_family())) return st;
+
+    InitCaps caps{};
+    probe_capabilities_and_extensions(props, caps);
+    if (!(st = create_logical_device_and_pools(caps))) return st;
+
+    // Build compute pipelines (using Wave32 subgroupSizeControl & WMMA where supported).
+    const uint32_t w32 = has_subgroup_size_32_ ? 32u : 0u;
+    if (!(st = init_core_pipelines(w32))) return st;
+    if (!(st = init_gemm_pipelines(w32, caps.is_intel_gpu))) return st;
+    if (!(st = init_attention_pipelines(w32, caps.attn_sg, caps.max_smem_bytes, caps.is_intel_gpu))) return st;
+    if (!(st = init_hc_gdn_moe_pipelines(w32, caps.attn_sg, caps.has_sg_shuffle, caps.is_intel_gpu))) return st;
+
+    populate_device_info(props, driver_props, caps);
+    return upload_iq_lut();
 }
 
 StatusOr<BufferPtr> VulkanDevice::allocate(std::size_t bytes, MemDomain domain) {
@@ -1179,6 +1212,16 @@ void VulkanDevice::destroy_pooled_buffers_locked() noexcept {
     free_pool_bytes_ = 0;
 }
 
+void VulkanDevice::finish_batch_cleanup_locked() noexcept {
+    // Bulk-reset all transient descriptor sets in O(1) (skipped when using push descriptors!)
+    if (!has_push_desc_) vkResetDescriptorPool(device_, desc_pool_, 0);
+    for (const auto& h : pending_retire_) {
+        recycle_or_destroy_locked(h);
+    }
+    pending_retire_.clear();
+    pending_retire_bytes_ = 0;
+}
+
 Status VulkanDevice::begin_batch_locked() {
     if (recording_) return Status::ok();
     vkResetCommandBuffer(cmd_buf_, 0);
@@ -1220,10 +1263,7 @@ Status VulkanDevice::flush_batch_locked() {
     pending_read_bufs_.clear();
     invalidate_a_caches_locked();
     if (r != VK_SUCCESS) {
-        if (!has_push_desc_) vkResetDescriptorPool(device_, desc_pool_, 0);
-        for (const auto& h : pending_retire_) recycle_or_destroy_locked(h);
-        pending_retire_.clear();
-        pending_retire_bytes_ = 0;
+        finish_batch_cleanup_locked();
         return Status::device_error("vkEndCommandBuffer failed: " + vk_result_str(r));
     }
 
@@ -1237,13 +1277,7 @@ Status VulkanDevice::flush_batch_locked() {
         r = vkWaitForFences(device_, 1, &fence_, VK_TRUE, UINT64_MAX);
     }
 
-    // Bulk-reset all transient descriptor sets in O(1) (skipped when using push descriptors!)
-    if (!has_push_desc_) vkResetDescriptorPool(device_, desc_pool_, 0);
-    for (const auto& h : pending_retire_) {
-        recycle_or_destroy_locked(h);
-    }
-    pending_retire_.clear();
-    pending_retire_bytes_ = 0;
+    finish_batch_cleanup_locked();
 
     return r == VK_SUCCESS ? Status::ok()
                            : Status::device_error("Vulkan batch submit/wait failed: " + vk_result_str(r));
@@ -1604,11 +1638,7 @@ Status VulkanDevice::init_hc_gdn_moe_pipelines(uint32_t w32, uint32_t attn_sg, b
     if (!(st = create_pipeline(spirv::embedding_spv, spirv::embedding_spv_words, 4, 20, pipe_embedding_))) return st;
     if (!(st = create_pipeline(spirv::scale_bias_add_spv, spirv::scale_bias_add_spv_words, 2, 16, pipe_scale_bias_add_))) return st;
     if (!(st = create_pipeline(spirv::hc_ops_spv, spirv::hc_ops_spv_words, 5, 28, pipe_hc_ops_))) return st;
-    const bool disable_gdn = []() {
-        const char* v = std::getenv("SI_VK_DISABLE_GDN");
-        return v && v[0] == '1';
-    }();
-    has_gdn_ = !disable_gdn;
+    has_gdn_ = !env_flag_enabled("SI_VK_DISABLE_GDN");
     if (has_gdn_) {
         has_gdn_shuf16_ = (attn_sg >= 16u) && has_sg_shuffle;
         static constexpr uint32_t kGdnLx[4] = {64u, 64u, 128u, 64u};

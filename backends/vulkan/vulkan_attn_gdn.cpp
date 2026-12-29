@@ -271,7 +271,7 @@ Status VulkanDevice::op_gdn_step(Stream&,
 
 Status VulkanDevice::op_q_gate_split(Stream&, const Buffer& qg, Buffer& q, Buffer& gate, const QGateSplitParams& p) {
     if (p.tokens == 0u || p.n_heads == 0u || p.head_dim == 0u) return Status::ok();
-    struct Push { uint32_t mode, p0, p1, p2, p3, flags; float eps; } pc{5u, p.tokens, p.n_heads, p.head_dim, 0u, 0u, 0.0f};
+    HcOpsPush pc{5u, p.tokens, p.n_heads, p.head_dim, 0u, 0u, 0.0f};
     const uint32_t total = p.tokens * p.n_heads * p.head_dim;
     return dispatch_compute(pipe_hc_ops_, {&qg, &qg, &q, &gate, &qg}, &pc, sizeof(pc), (total + 255u) / 256u, 1u, 1u, (1u << 2) | (1u << 3));
 }
@@ -280,7 +280,7 @@ Status VulkanDevice::op_sigmoid_mul(Stream&, const Buffer& gate, Buffer& y, cons
     if (p.rows == 0u || p.cols == 0u || p.emit_f16_preq) {
         return p.emit_f16_preq ? Status::unimplemented("vulkan op_sigmoid_mul emit_f16_preq unsupported") : Status::ok();
     }
-    struct Push { uint32_t mode, p0, p1, p2, p3, flags; float eps; } pc{6u, p.rows, p.cols, p.scalar_gate ? 1u : 0u, 0u, 0u, 0.0f};
+    HcOpsPush pc{6u, p.rows, p.cols, p.scalar_gate ? 1u : 0u, 0u, 0u, 0.0f};
     const uint32_t total = p.rows * p.cols;
     return dispatch_compute(pipe_hc_ops_, {&gate, &gate, &y, &y, &gate}, &pc, sizeof(pc), (total + 255u) / 256u, 1u, 1u, 1u << 2);
 }
