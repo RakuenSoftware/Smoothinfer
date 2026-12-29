@@ -43,7 +43,7 @@ void CudaDevice::init_gemm_moe_runtime() {
             cudaMemsetAsync(dsa, 0, si::gpu::nvfp4_sf_bytes(kWm, kWk), stream_->handle());
             cudaMemsetAsync(dsb, 0, si::gpu::nvfp4_sf_bytes(kWn, kWk), stream_->handle());
             cublasLtMatmulDesc_t desc = nullptr;
-            cublasLtMatrixLayout_t layA = nullptr, layB = nullptr, layC = nullptr;
+            cublasLtMatrixLayout_t layA = nullptr;
             if (cublasLtMatmulDescCreate(&desc, CUBLAS_COMPUTE_32F, CUDA_R_32F) == CUBLAS_STATUS_SUCCESS) {
                 const cublasOperation_t opA = CUBLAS_OP_T, opB = CUBLAS_OP_N;
                 const cublasLtMatmulMatrixScale_t sc = CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3;
@@ -53,25 +53,31 @@ void CudaDevice::init_gemm_moe_runtime() {
                 (void)cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_B_SCALE_MODE, &sc, sizeof(sc));
                 (void)cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &dsb, sizeof(dsb));
                 (void)cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &dsa, sizeof(dsa));
-                if (cublasLtMatrixLayoutCreate(&layA, CUDA_R_4F_E2M1, kWk, kWn, kWk) == CUBLAS_STATUS_SUCCESS &&
-                    cublasLtMatrixLayoutCreate(&layB, CUDA_R_4F_E2M1, kWk, kWm, kWk) == CUBLAS_STATUS_SUCCESS &&
-                    cublasLtMatrixLayoutCreate(&layC, CUDA_R_32F, kWn, kWm, kWn) == CUBLAS_STATUS_SUCCESS) {
+                if (cublasLtMatrixLayoutCreate(&layA, CUDA_R_4F_E2M1, kWk, kWn, kWk) == CUBLAS_STATUS_SUCCESS) {
                     cublasLtMatmulPreference_t pref = nullptr;
                     if (cublasLtMatmulPreferenceCreate(&pref) == CUBLAS_STATUS_SUCCESS) {
                         (void)cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &kWs, sizeof(kWs));
-                        cublasLtMatmulHeuristicResult_t heur{};
-                        int found = 0;
-                        if (cublasLtMatmulAlgoGetHeuristic(cublaslt_, desc, layA, layB, layC, layC, pref, 1, &heur, &found) == CUBLAS_STATUS_SUCCESS && found > 0) {
-                            const float alpha_v = 1.0f, beta_v = 0.0f;
-                            (void)cublasLtMatmul(cublaslt_, desc, &alpha_v, db, layA, da, layB, &beta_v, dc, layC, dc, layC, &heur.algo, dws, kWs, stream_->handle());
-                            (void)cudaStreamSynchronize(stream_->handle());
+                        const float alpha_v = 1.0f, beta_v = 0.0f;
+                        // Pre-warm small-M (16, 48) and large-M (256) Blackwell FP4 TC cubins
+                        // reusing the same 3 MiB scratch so first short or long prompt has zero JIT spike.
+                        for (const uint32_t wm : {16u, 48u, kWm}) {
+                            cublasLtMatrixLayout_t layB = nullptr, layC = nullptr;
+                            if (cublasLtMatrixLayoutCreate(&layB, CUDA_R_4F_E2M1, kWk, wm, kWk) == CUBLAS_STATUS_SUCCESS &&
+                                cublasLtMatrixLayoutCreate(&layC, CUDA_R_32F, kWn, wm, kWn) == CUBLAS_STATUS_SUCCESS) {
+                                cublasLtMatmulHeuristicResult_t heur{};
+                                int found = 0;
+                                if (cublasLtMatmulAlgoGetHeuristic(cublaslt_, desc, layA, layB, layC, layC, pref, 1, &heur, &found) == CUBLAS_STATUS_SUCCESS && found > 0) {
+                                    (void)cublasLtMatmul(cublaslt_, desc, &alpha_v, db, layA, da, layB, &beta_v, dc, layC, dc, layC, &heur.algo, dws, kWs, stream_->handle());
+                                }
+                            }
+                            if (layC) cublasLtMatrixLayoutDestroy(layC);
+                            if (layB) cublasLtMatrixLayoutDestroy(layB);
                         }
+                        (void)cudaStreamSynchronize(stream_->handle());
                         cublasLtMatmulPreferenceDestroy(pref);
                     }
+                    cublasLtMatrixLayoutDestroy(layA);
                 }
-                if (layC) cublasLtMatrixLayoutDestroy(layC);
-                if (layB) cublasLtMatrixLayoutDestroy(layB);
-                if (layA) cublasLtMatrixLayoutDestroy(layA);
                 cublasLtMatmulDescDestroy(desc);
             }
         }
@@ -195,32 +201,18 @@ Status CudaDevice::op_gemm(Stream&, const Buffer& a, const Buffer& b, Buffer& c,
         const auto& pm = cb.nvfp4_meta();
         if (pm.active && pm.N == p.N && pm.K == p.K) {
 #if defined(CUDART_VERSION) && CUDART_VERSION >= 12080
-            static const bool disable_nvfp4_planar_lt = []() {
-                const char* v = std::getenv("SI_DISABLE_NVFP4_GEMM");
-                return v && v[0] == '1';
-            }();
-            if (!disable_nvfp4_planar_lt && cublaslt_ && has_fp4_tc_ &&
-                p.M >= 13u && p.N >= 16u) {
+            if (!nvfp4_lt_disabled() && cublaslt_ && has_fp4_tc_ &&
+                nvfp4_lt_eligible(p.M, p.N, p.K)) {
                 const uint32_t M_pad = (p.M + 15u) & ~15u;
                 const uint32_t N_pad = pm.N_pad;
                 const bool can_write_direct = (N_pad == p.N) && (p.beta == 0.0f) &&
                                               (c.size_bytes() >= static_cast<std::size_t>(M_pad) * p.N * sizeof(float));
                 const bool need_pad = !can_write_direct && (M_pad != p.M || N_pad != p.N);
-                const std::size_t a_fp4_b = (static_cast<std::size_t>(M_pad) * p.K) >> 1u;
-                const std::size_t a_sf_b  = si::gpu::nvfp4_sf_bytes(M_pad, p.K);
                 const std::size_t c_pad_b = need_pad ? (static_cast<std::size_t>(M_pad) * N_pad * sizeof(float)) : 0u;
-                constexpr std::size_t kWsBytes = 8ull * 1024ull * 1024ull;
                 const uint64_t key = (static_cast<uint64_t>(M_pad) << 40) |
                                      (static_cast<uint64_t>(N_pad) << 20) |
                                      static_cast<uint64_t>(p.K);
-                ensure_dev_buf_opt(nvfp4_a_, a_fp4_b, (16u * 33280u) >> 1u, true);
-                ensure_dev_buf_opt(nvfp4_a_sf_, a_sf_b, si::gpu::nvfp4_sf_bytes(16u, 33280u), true);
-                ensure_dev_buf_opt(cublaslt_ws_, kWsBytes);
-                if (need_pad) ensure_dev_buf_opt(nvfp4_c_pad_, c_pad_b, 0u, true);
-                const bool lt_ready = nvfp4_a_ && nvfp4_a_->size_bytes() >= a_fp4_b &&
-                                      nvfp4_a_sf_ && nvfp4_a_sf_->size_bytes() >= a_sf_b &&
-                                      cublaslt_ws_ &&
-                                      (!need_pad || (nvfp4_c_pad_ && nvfp4_c_pad_->size_bytes() >= c_pad_b)) &&
+                const bool lt_ready = ensure_nvfp4_lt_scratch(M_pad, p.K, c_pad_b) &&
                                       (!capturing_graph_ || nvfp4_plan_cache_.find(key) != nvfp4_plan_cache_.end());
                 if (lt_ready) {
                     const uint32_t k_sf_pad = ((p.K >> 4u) + 3u) & ~3u;
@@ -234,7 +226,7 @@ Status CudaDevice::op_gemm(Stream&, const Buffer& a, const Buffer& b, Buffer& c,
                                            cb.native_handle(), cb.nvfp4_sf_raw(),
                                            nvfp4_a_->native_handle(), nvfp4_a_sf_->native_handle(),
                                            c.native_handle(), p.alpha * pm.scale2, p.beta,
-                                           need_pad, kWsBytes)) {
+                                           need_pad, kNvfp4LtWsBytes)) {
                         return check_launch();
                     }
                 }
@@ -513,20 +505,17 @@ Status CudaDevice::op_gemm_multi(Stream&, const Buffer& a,
         }
     } inv_multi_guard{this, outs, count};
 #if defined(CUDART_VERSION) && CUDART_VERSION >= 12080
-    // Prefill / batch (M >= 16) planar NVFP4 multi-output GEMM: quantizes A ONCE -> fires cuBLASLt FP4 TC for all outputs!
-    static const bool disable_nvfp4_multi_lt = []() {
-        const char* v = std::getenv("SI_DISABLE_NVFP4_GEMM");
-        return v && v[0] == '1';
-    }();
+    // Prefill / batch (M >= kNvfp4LtMinM) planar NVFP4 multi-output GEMM: quantizes A ONCE -> cuBLASLt FP4 TC for all outputs!
     ScopedEv ev_multi_guard(*this, 1, M == prof_m_);
-    if (!disable_nvfp4_multi_lt && M >= 16u && cublaslt_ && has_fp4_tc_ &&
-        outs[0].b_dtype == DType::NVFP4 && (K & 63u) == 0u) {
+    if (!nvfp4_lt_disabled() && M >= kNvfp4LtMinM && cublaslt_ && has_fp4_tc_ &&
+        outs[0].b_dtype == DType::NVFP4 && (K & 63u) == 0u &&
+        (M >= 13u || K >= 2048u)) {
         bool all_ok = true;
         uint32_t max_n_pad = 0u;
         const uint32_t M_pad = (M + 15u) & ~15u;
         for (uint32_t i = 0u; i < count; ++i) {
             if (!outs[i].b || !outs[i].c || outs[i].b_dtype != DType::NVFP4 ||
-                outs[i].N < 16u || outs[i].c_col_offset != 0u ||
+                !nvfp4_lt_eligible(M, outs[i].N, K) || outs[i].c_col_offset != 0u ||
                 (outs[i].c_row_stride != 0u && outs[i].c_row_stride != outs[i].N)) {
                 all_ok = false; break;
             }
@@ -543,9 +532,6 @@ Status CudaDevice::op_gemm_multi(Stream&, const Buffer& a,
         }
         if (all_ok) {
             cudaSetDevice(dev_id_);
-            const std::size_t a_fp4_b = (static_cast<std::size_t>(M_pad) * K) >> 1u;
-            const std::size_t a_sf_b  = si::gpu::nvfp4_sf_bytes(M_pad, K);
-            constexpr std::size_t kWsBytes = 8ull * 1024ull * 1024ull;
             bool any_pad = false;
             for (uint32_t i = 0u; i < count; ++i) {
                 const auto& pm = static_cast<const CudaBuffer&>(*outs[i].b).nvfp4_meta();
@@ -554,15 +540,7 @@ Status CudaDevice::op_gemm_multi(Stream&, const Buffer& a,
                 if (!can_dir && (M_pad != M || pm.N_pad != outs[i].N)) any_pad = true;
             }
             const std::size_t c_pad_b = any_pad ? (static_cast<std::size_t>(M_pad) * max_n_pad * sizeof(float)) : 0u;
-            ensure_dev_buf_opt(nvfp4_a_, a_fp4_b, (16u * 33280u) >> 1u, true);
-            ensure_dev_buf_opt(nvfp4_a_sf_, a_sf_b, si::gpu::nvfp4_sf_bytes(16u, 33280u), true);
-            ensure_dev_buf_opt(cublaslt_ws_, kWsBytes);
-            if (any_pad) ensure_dev_buf_opt(nvfp4_c_pad_, c_pad_b, 0u, true);
-            const bool multi_lt_ready = nvfp4_a_ && nvfp4_a_->size_bytes() >= a_fp4_b &&
-                                        nvfp4_a_sf_ && nvfp4_a_sf_->size_bytes() >= a_sf_b &&
-                                        cublaslt_ws_ &&
-                                        (!any_pad || (nvfp4_c_pad_ && nvfp4_c_pad_->size_bytes() >= c_pad_b));
-            if (multi_lt_ready) {
+            if (ensure_nvfp4_lt_scratch(M_pad, K, c_pad_b)) {
                 const uint32_t k_sf_pad = ((K >> 4u) + 3u) & ~3u;
                 dim3 qgrd((k_sf_pad + 255u) / 256u, M);
                 si::gpu::k_f32_to_nvfp4_swizzled_2d<<<qgrd, 256u, 0, stream_->handle()>>>(
@@ -582,7 +560,7 @@ Status CudaDevice::op_gemm_multi(Stream&, const Buffer& a,
                                             cb.native_handle(), cb.nvfp4_sf_raw(),
                                             nvfp4_a_->native_handle(), nvfp4_a_sf_->native_handle(),
                                             outs[i].c->native_handle(), outs[i].alpha * pm.scale2, outs[i].beta,
-                                            need_pad, kWsBytes)) {
+                                            need_pad, kNvfp4LtWsBytes)) {
                         all_lt_ok = false; break;
                     }
                 }
@@ -681,12 +659,8 @@ Status CudaDevice::op_silu_mul_gemm(Stream&, const Buffer& gate, const Buffer& u
                         DType down_dt, float alpha, bool gelu) {
     q8_preq_invalidate(out);
 #if defined(CUDART_VERSION) && CUDART_VERSION >= 12080
-    static const bool disable_nvfp4_lt = []() {
-        const char* v = std::getenv("SI_DISABLE_NVFP4_GEMM");
-        return v && v[0] == '1';
-    }();
-    if (disable_nvfp4_lt || down_dt != DType::NVFP4 || !cublaslt_ || !has_fp4_tc_ ||
-        M < 13u || N < 16u || (K & 63u) != 0u) {
+    if (nvfp4_lt_disabled() || down_dt != DType::NVFP4 || !cublaslt_ || !has_fp4_tc_ ||
+        !nvfp4_lt_eligible(M, N, K) || (K & 63u) != 0u) {
         return Status::unimplemented("cuda op_silu_mul_gemm unsupported");
     }
     const auto& cb = static_cast<const CudaBuffer&>(w_down);
@@ -701,17 +675,8 @@ Status CudaDevice::op_silu_mul_gemm(Stream&, const Buffer& gate, const Buffer& u
     const bool can_write_direct = (N_pad == N) &&
                                   (out.size_bytes() >= static_cast<std::size_t>(M_pad) * N * sizeof(float));
     const bool need_pad = !can_write_direct && (M_pad != M || N_pad != N);
-    const std::size_t a_fp4_b = (static_cast<std::size_t>(M_pad) * K) >> 1u;
-    const std::size_t a_sf_b  = si::gpu::nvfp4_sf_bytes(M_pad, K);
     const std::size_t c_pad_b = need_pad ? (static_cast<std::size_t>(M_pad) * N_pad * sizeof(float)) : 0u;
-    constexpr std::size_t kWsBytes = 8ull * 1024ull * 1024ull;
-    ensure_dev_buf_opt(nvfp4_a_, a_fp4_b, (16u * 33280u) >> 1u, true);
-    ensure_dev_buf_opt(nvfp4_a_sf_, a_sf_b, si::gpu::nvfp4_sf_bytes(16u, 33280u), true);
-    ensure_dev_buf_opt(cublaslt_ws_, kWsBytes);
-    if (need_pad) ensure_dev_buf_opt(nvfp4_c_pad_, c_pad_b, 0u, true);
-    if (!nvfp4_a_ || nvfp4_a_->size_bytes() < a_fp4_b ||
-        !nvfp4_a_sf_ || nvfp4_a_sf_->size_bytes() < a_sf_b ||
-        !cublaslt_ws_ || (need_pad && (!nvfp4_c_pad_ || nvfp4_c_pad_->size_bytes() < c_pad_b))) {
+    if (!ensure_nvfp4_lt_scratch(M_pad, K, c_pad_b)) {
         return Status::unimplemented("cuda op_silu_mul_gemm scratch unavailable");
     }
     const uint32_t k_sf_pad = ((K >> 4u) + 3u) & ~3u;
@@ -726,7 +691,7 @@ Status CudaDevice::op_silu_mul_gemm(Stream&, const Buffer& gate, const Buffer& u
                             cb.native_handle(), cb.nvfp4_sf_raw(),
                             nvfp4_a_->native_handle(), nvfp4_a_sf_->native_handle(),
                             out.native_handle(), alpha * pm.scale2, 0.0f,
-                            need_pad, kWsBytes)) {
+                            need_pad, kNvfp4LtWsBytes)) {
         return Status::device_error("cuda op_silu_mul_gemm cublasLtMatmul failed");
     }
     return check_launch();
@@ -816,6 +781,12 @@ Status CudaDevice::op_fused_gate_up_silu(Stream&, const Buffer& x,
     if (gate_dt != DType::NVFP4 || M > 8u || (H & 63u) != 0u) {
         return Status::unimplemented("cuda op_fused_gate_up_silu unsupported shape/dtype");
     }
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12080
+    // On Blackwell FP4 TC, M >= kNvfp4LtMinM is 2-4.6x faster via op_gemm_multi + op_silu_mul_gemm than SIMT GEMV.
+    if (!nvfp4_lt_disabled() && cublaslt_ && has_fp4_tc_ && nvfp4_lt_eligible(M, FF, H)) {
+        return Status::unimplemented("cuda op_fused_gate_up_silu deferring M>=3 planar NVFP4 to cuBLASLt FP4 TC");
+    }
+#endif
     q8_preq_invalidate(act);
     cudaSetDevice(dev_id_);
     ScopedEv ev_guard(*this, 1, M == prof_m_);
@@ -901,8 +872,7 @@ Status CudaDevice::op_fused_qkv(Stream& s, const Buffer& x,
             Q_dim, KV_dim, H, rb);
         return check_launch();
     }
-    if (q_dt != DType::NVFP4 || k_dt != DType::NVFP4 || v_dt != DType::NVFP4 ||
-        M > 12u || (H & 63u) != 0u) {
+    if (q_dt != DType::NVFP4 || k_dt != DType::NVFP4 || v_dt != DType::NVFP4 || (H & 63u) != 0u) {
         return Status::unimplemented("cuda op_fused_qkv unsupported shape/dtype");
     }
     const auto& cbq = static_cast<const CudaBuffer&>(wq);
@@ -913,6 +883,9 @@ Status CudaDevice::op_fused_qkv(Stream& s, const Buffer& x,
             {&wv, &v, KV_dim, 0u, KV_dim, v_dt, 1.0f, 0.0f},
         };
         return op_gemm_multi(s, x, outs, 3u, M, H);
+    }
+    if (M > 12u) {
+        return Status::unimplemented("cuda op_fused_qkv unsupported M > 12");
     }
     if (M == 1u) {
         cudaSetDevice(dev_id_);
@@ -2690,6 +2663,19 @@ StatusOr<int32_t> CudaDevice::op_draft_head_1bit_argmax(Stream& s, const Buffer&
 }
 
 #if defined(CUDART_VERSION) && CUDART_VERSION >= 12080
+bool CudaDevice::ensure_nvfp4_lt_scratch(uint32_t M_pad, uint32_t K, std::size_t c_pad_b) {
+    const std::size_t a_fp4_b = (static_cast<std::size_t>(M_pad) * K) >> 1u;
+    const std::size_t a_sf_b  = si::gpu::nvfp4_sf_bytes(M_pad, K);
+    ensure_dev_buf_opt(nvfp4_a_, a_fp4_b, (16u * 33280u) >> 1u, true);
+    ensure_dev_buf_opt(nvfp4_a_sf_, a_sf_b, si::gpu::nvfp4_sf_bytes(16u, 33280u), true);
+    ensure_dev_buf_opt(cublaslt_ws_, kNvfp4LtWsBytes);
+    if (c_pad_b > 0u) ensure_dev_buf_opt(nvfp4_c_pad_, c_pad_b, 0u, true);
+    return nvfp4_a_ && nvfp4_a_->size_bytes() >= a_fp4_b &&
+           nvfp4_a_sf_ && nvfp4_a_sf_->size_bytes() >= a_sf_b &&
+           cublaslt_ws_ &&
+           (c_pad_b == 0u || (nvfp4_c_pad_ && nvfp4_c_pad_->size_bytes() >= c_pad_b));
+}
+
 CudaDevice::Nvfp4Plan* CudaDevice::get_or_create_nvfp4_plan(uint32_t M_pad, uint32_t N_pad, uint32_t K,
                                     bool c_is_f16,
                                     const void* a_mat, const void* a_sc_ptr,

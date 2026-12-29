@@ -616,6 +616,28 @@ private:
         bool valid = false;
     };
 #if defined(CUDART_VERSION) && CUDART_VERSION >= 12080
+    static constexpr uint32_t kNvfp4LtMinM = 3u;
+    static constexpr std::size_t kNvfp4LtWsBytes = 8ull * 1024ull * 1024ull;
+
+    // Use Blackwell cuBLASLt FP4 TC for M >= 13 (any N >= 16) and for small batches M >= 3
+    // on real LLM matrices (N >= 256 && K >= 2048) where FP32 SIMT GEMV is 2-4.6x slower,
+    // while keeping tiny models/tests (K < 2048) on exact-FP32-activation SIMT for M <= 12.
+    static constexpr bool nvfp4_lt_eligible(uint32_t M, uint32_t N, uint32_t K) noexcept {
+        return (M >= 13u && N >= 16u) ||
+               (M >= kNvfp4LtMinM && N >= 256u && K >= 2048u &&
+                static_cast<uint64_t>(N) * K >= (1ull << 20));
+    }
+
+    static bool nvfp4_lt_disabled() noexcept {
+        static const bool dis = []() {
+            const char* v = std::getenv("SI_DISABLE_NVFP4_GEMM");
+            return v && v[0] == '1';
+        }();
+        return dis;
+    }
+
+    bool ensure_nvfp4_lt_scratch(uint32_t M_pad, uint32_t K, std::size_t c_pad_b);
+
     static uint32_t nvfp4_m_bucket(uint32_t M_pad) noexcept {
         if (M_pad <= 16u)  return 0u;
         if (M_pad <= 32u)  return 1u;

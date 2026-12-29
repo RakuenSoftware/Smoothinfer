@@ -3223,6 +3223,144 @@ int main() {
                 }
             }
         }
+        // Verify planar NVFP4 small-M crossover (M=1..2 SIMT vs M=3..16 Blackwell cuBLASLt FP4 TC):
+        // op_gemm, op_gemm_multi (Gate+Up), op_fused_qkv, and op_silu_mul_gemm vs exact double reference.
+        {
+            const uint32_t H = 2048u, FF = 2048u, Q_dim = 512u, KV_dim = 512u;
+            const float d_u = 1.0f / 16.0f;
+            uint32_t seed_nv = 0x51a7beefu;
+            auto rand_f32 = [&](std::size_t n) {
+                std::vector<float> v(n);
+                for (std::size_t i = 0u; i < n; ++i) {
+                    seed_nv = seed_nv * 1664525u + 1013904223u;
+                    v[i] = (static_cast<float>(static_cast<int32_t>(seed_nv >> 8u) - (1 << 23)) / static_cast<float>(1 << 23)) * 0.5f;
+                }
+                return v;
+            };
+            auto make_nvfp4_planar = [&](uint32_t N, uint32_t K, std::vector<float>& deq_out) -> si::BufferPtr {
+                auto wf = rand_f32(static_cast<std::size_t>(N) * K);
+                std::vector<uint8_t> q_raw, s_raw;
+                encode_modelopt_nvfp4_raw(wf.data(), N, K, d_u, q_raw, s_raw);
+                const std::size_t rb = si::dtype_nbytes(si::DType::NVFP4, K);
+                std::vector<uint8_t> blk(static_cast<std::size_t>(N) * rb);
+                deq_out.resize(static_cast<std::size_t>(N) * K);
+                for (uint32_t r = 0u; r < N; ++r) {
+                    auto* bp = reinterpret_cast<si::BlockNVFP4*>(blk.data() + r * rb);
+                    for (uint32_t b = 0u; b < (K >> 6u); ++b) {
+                        bp[b].d = d_u;
+                        std::memcpy(bp[b].sc, s_raw.data() + r * (K >> 4u) + b * 4u, 4u);
+                        std::memcpy(bp[b].qs, q_raw.data() + r * (K >> 1u) + b * 32u, 32u);
+                    }
+                    si::dequantize_row(si::DType::NVFP4, blk.data() + r * rb, deq_out.data() + r * K, K);
+                }
+                auto up = cuda->upload_quantized_weight(si::DType::NVFP4, blk.data(), N, K, si::MemDomain::DeviceLocal);
+                if (up) return *up;
+                auto raw = cuda->allocate(blk.size(), si::MemDomain::DeviceLocal);
+                if (!raw || !cuda->copy_to_device(**raw, 0, blk.data(), blk.size())) return nullptr;
+                return *raw;
+            };
+            std::vector<float> wg_f, wu_f, wd_f, wq_f, wk_f, wv_f;
+            auto wgb = make_nvfp4_planar(FF, H, wg_f);
+            auto wub = make_nvfp4_planar(FF, H, wu_f);
+            auto wdb = make_nvfp4_planar(H, FF, wd_f);
+            auto wqb = make_nvfp4_planar(Q_dim, H, wq_f);
+            auto wkb = make_nvfp4_planar(KV_dim, H, wk_f);
+            auto wvb = make_nvfp4_planar(KV_dim, H, wv_f);
+            if (!wgb || !wub || !wdb || !wqb || !wkb || !wvb) return 1;
+            auto ref_mm = [](const std::vector<float>& a, const std::vector<float>& w,
+                             uint32_t M, uint32_t N, uint32_t K, std::vector<float>& out) {
+                out.assign(static_cast<std::size_t>(M) * N, 0.0f);
+                for (uint32_t m = 0u; m < M; ++m)
+                    for (uint32_t n = 0u; n < N; ++n) {
+                        double acc = 0.0;
+                        for (uint32_t k = 0u; k < K; ++k)
+                            acc += static_cast<double>(a[m * K + k]) * w[n * K + k];
+                        out[m * N + n] = static_cast<float>(acc);
+                    }
+            };
+            for (const uint32_t M : {1u, 2u, 3u, 6u, 11u, 15u, 16u}) {
+                auto x = rand_f32(static_cast<std::size_t>(M) * H);
+                auto xb = cuda->allocate(x.size() * 4u, si::MemDomain::DeviceLocal);
+                auto gb = cuda->allocate(static_cast<std::size_t>(M) * FF * 4u, si::MemDomain::DeviceLocal);
+                auto ub = cuda->allocate(static_cast<std::size_t>(M) * FF * 4u, si::MemDomain::DeviceLocal);
+                auto db = cuda->allocate(static_cast<std::size_t>(M) * H * 4u, si::MemDomain::DeviceLocal);
+                auto qb = cuda->allocate(static_cast<std::size_t>(M) * Q_dim * 4u, si::MemDomain::DeviceLocal);
+                auto kb = cuda->allocate(static_cast<std::size_t>(M) * KV_dim * 4u, si::MemDomain::DeviceLocal);
+                auto vb = cuda->allocate(static_cast<std::size_t>(M) * KV_dim * 4u, si::MemDomain::DeviceLocal);
+                if (!xb || !gb || !ub || !db || !qb || !kb || !vb) return 1;
+                if (!cuda->copy_to_device(**xb, 0, x.data(), x.size() * 4u)) return 1;
+
+                // 1) op_gemm (Gate) + op_gemm_multi (Gate, Up)
+                if (!cuda->op_gemm(cuda->default_stream(), **xb, *wgb, **gb,
+                                   {.M = M, .N = FF, .K = H, .trans_b = true, .b_dtype = si::DType::NVFP4})) return 1;
+                std::vector<float> gg1(M * FF), rg, ru;
+                if (!cuda->copy_from_device(gg1.data(), **gb, 0, gg1.size() * 4u)) return 1;
+                ref_mm(x, wg_f, M, FF, H, rg);
+                ref_mm(x, wu_f, M, FF, H, ru);
+                // FP4 activation quant at M>=3 has ~8-11% rel_l2; SIMT FP32 activation at M<=2 has <1e-3.
+                const float tol_act = (M <= 2u) ? 5e-3f : 0.14f;
+                if (rel_l2(rg, gg1) > tol_act) {
+                    std::cerr << "[FAIL] cuda planar NVFP4 op_gemm M=" << M << " rel=" << rel_l2(rg, gg1) << "\n";
+                    return 1;
+                }
+
+                const si::Device::GemmMultiOut mouts[2] = {
+                    {wgb.get(), gb->get(), FF, 0u, FF, si::DType::NVFP4, 1.0f, 0.0f},
+                    {wub.get(), ub->get(), FF, 0u, FF, si::DType::NVFP4, 1.0f, 0.0f},
+                };
+                if (!cuda->op_gemm_multi(cuda->default_stream(), **xb, mouts, 2u, M, H)) return 1;
+                std::vector<float> gg(M * FF), gu(M * FF);
+                if (!cuda->copy_from_device(gg.data(), **gb, 0, gg.size() * 4u) ||
+                    !cuda->copy_from_device(gu.data(), **ub, 0, gu.size() * 4u)) return 1;
+                if (rel_l2(rg, gg) > tol_act || rel_l2(ru, gu) > tol_act || rel_l2(gg1, gg) > 1e-5f) {
+                    std::cerr << "[FAIL] cuda planar NVFP4 op_gemm_multi M=" << M
+                              << " rel_g=" << rel_l2(rg, gg) << " rel_u=" << rel_l2(ru, gu)
+                              << " g_vs_single=" << rel_l2(gg1, gg) << "\n";
+                    return 1;
+                }
+
+                // 2) op_fused_qkv across M=1..16 (including previously dead-zoned M=13..15)
+                if (!cuda->op_fused_qkv(cuda->default_stream(), **xb, *wqb, *wkb, *wvb,
+                                        **qb, **kb, **vb, M, Q_dim, KV_dim, H,
+                                        si::DType::NVFP4, si::DType::NVFP4, si::DType::NVFP4)) return 1;
+                std::vector<float> gq(M * Q_dim), gk(M * KV_dim), gv(M * KV_dim), rq, rk, rv;
+                if (!cuda->copy_from_device(gq.data(), **qb, 0, gq.size() * 4u) ||
+                    !cuda->copy_from_device(gk.data(), **kb, 0, gk.size() * 4u) ||
+                    !cuda->copy_from_device(gv.data(), **vb, 0, gv.size() * 4u)) return 1;
+                ref_mm(x, wq_f, M, Q_dim, H, rq);
+                ref_mm(x, wk_f, M, KV_dim, H, rk);
+                ref_mm(x, wv_f, M, KV_dim, H, rv);
+                if (rel_l2(rq, gq) > tol_act || rel_l2(rk, gk) > tol_act || rel_l2(rv, gv) > tol_act) {
+                    std::cerr << "[FAIL] cuda planar NVFP4 op_fused_qkv M=" << M
+                              << " rel_q=" << rel_l2(rq, gq) << " rel_k=" << rel_l2(rk, gk)
+                              << " rel_v=" << rel_l2(rv, gv) << "\n";
+                    return 1;
+                }
+
+                // 3) op_silu_mul_gemm for M >= 3 (Blackwell cuBLASLt FP4 TC fused SiLU*Up->Down)
+                if (M >= 3u) {
+                    auto st_sm = cuda->op_silu_mul_gemm(cuda->default_stream(), **gb, **ub, *wdb, **db,
+                                                        M, H, FF, si::DType::NVFP4, 1.0f, false);
+                    if (st_sm.is_ok()) {
+                        std::vector<float> gd(M * H), ref_act(M * FF), rd;
+                        if (!cuda->copy_from_device(gd.data(), **db, 0, gd.size() * 4u)) return 1;
+                        for (std::size_t i = 0u; i < ref_act.size(); ++i) {
+                            ref_act[i] = (gg[i] / (1.0f + std::exp(-gg[i]))) * gu[i];
+                        }
+                        ref_mm(ref_act, wd_f, M, H, FF, rd);
+                        if (rel_l2(rd, gd) > 0.14f) {
+                            std::cerr << "[FAIL] cuda planar NVFP4 op_silu_mul_gemm M=" << M
+                                      << " rel=" << rel_l2(rd, gd) << "\n";
+                            return 1;
+                        }
+                    } else if (st_sm.code() != si::StatusCode::Unimplemented) {
+                        std::cerr << "[FAIL] cuda op_silu_mul_gemm error M=" << M << ": " << st_sm.message() << "\n";
+                        return 1;
+                    }
+                }
+            }
+            std::cout << "  [OK] CUDA planar NVFP4 small-M crossover (M=1,2,3,6,11,15,16 op_gemm/multi/qkv/silu_mul_gemm) parity\n";
+        }
         std::cout << "  [OK] CUDA fused Q8_0/Q4_K Gate+Up+reuse_a_preq, Q8_0/Q4_K(+Q6_K V) QKV, MoE Router+TopK (E=128/256, EP), unified Q8_0 MMA/WMMA & reg-cached PostNormAddRMSNorm parity\n";
     }
 

@@ -978,7 +978,7 @@ Status TransformerModel::run_layer_standard_attn(uint32_t l, uint32_t kv_slot, L
         }
         if (!fused_qgkv && !disable_multi_qgkv && !lw.prefill_npu_dev &&
             lw.wq.dtype == lw.attn_gate.dtype && lw.wq.dtype == lw.wk.dtype && lw.wq.dtype == lw.wv.dtype &&
-            ((lw.wq.dtype == DType::NVFP4 && (seq_q <= 12u || seq_q >= 16u)) ||
+            ((lw.wq.dtype == DType::NVFP4 && seq_q >= 1u) ||
              (lw.wq.dtype == DType::Q8_0 && seq_q >= 1u && seq_q <= 12u))) {
             const Device::GemmMultiOut mouts[4] = {
                 {lw.wq.buf.get(),        q_buf.get(),      Q_dim,        0u, Q_dim,        lw.wq.dtype,        lw.wq.tensor_scale,        0.0f},
@@ -1140,8 +1140,9 @@ Status TransformerModel::run_layer_standard_attn(uint32_t l, uint32_t kv_slot, L
             return v && v[0] == '1';
         }();
         if (!fused_qkv_done && !use_npu_qkv && active_task_id_ < 0) {
-            if (!disable_multi_qkv && seq_q >= 1u && seq_q <= 12u && lw.has_own_kv && lw.attn_k_eq_v &&
-                lw.wq.dtype == lw.wk.dtype && (lw.wq.dtype == DType::Q8_0 || lw.wq.dtype == DType::NVFP4)) {
+            if (!disable_multi_qkv && seq_q >= 1u && lw.has_own_kv && lw.attn_k_eq_v &&
+                lw.wq.dtype == lw.wk.dtype &&
+                (lw.wq.dtype == DType::NVFP4 || (lw.wq.dtype == DType::Q8_0 && seq_q <= 12u))) {
                 const Device::GemmMultiOut mouts[2] = {
                     {lw.wq.buf.get(), q_buf.get(), Q_dim, 0u, Q_dim, lw.wq.dtype, lw.wq.tensor_scale, 0.0f},
                     {lw.wk.buf.get(), k_buf.get(), layer_kv_dim, 0u, layer_kv_dim, lw.wk.dtype, lw.wk.tensor_scale, 0.0f},
