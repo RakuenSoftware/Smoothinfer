@@ -405,9 +405,9 @@ void gemm_quant_f32(ThreadPool& pool, const CpuFeatures& features,
                     const uint8_t* r1 = b_bytes + (j + 1) * row_bytes;
                     const uint8_t* r2 = b_bytes + (j + 2) * row_bytes;
                     const uint8_t* r3 = b_bytes + (j + 3) * row_bytes;
-                    for (uint32_t i0 = 0u; i0 < p.M; i0 += 16u) {
-                        const uint32_t mc = std::min<uint32_t>(16u, p.M - i0);
-                        float dmx4[16][4];
+                    for (uint32_t i0 = 0u; i0 < p.M; i0 += 32u) {
+                        const uint32_t mc = std::min<uint32_t>(32u, p.M - i0);
+                        float dmx4[32][4];
                         vec_dot_q8_0_q8_1_mx4(a_bm_ptr + i0, p.M, mc, r0, r1, r2, r3, p.K, dmx4);
                         for (uint32_t m = 0u; m < mc; ++m) {
                             float* dst = c + static_cast<std::size_t>(i0 + m) * out_ldc + p.c_col_offset + j;
