@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <initializer_list>
 #include <memory>
 #include <mutex>
@@ -17,6 +18,21 @@
 namespace si::vk {
 
 std::string vk_result_str(VkResult r);
+
+inline bool env_flag_enabled(const char* name) noexcept {
+    const char* v = std::getenv(name);
+    return v && v[0] == '1';
+}
+
+struct HcOpsPush {
+    uint32_t mode;
+    uint32_t p0;
+    uint32_t p1;
+    uint32_t p2;
+    uint32_t p3;
+    uint32_t flags;
+    float eps;
+};
 
 struct PipelineBundle {
     VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
@@ -277,6 +293,19 @@ public:
                             const Buffer* host_gate_exps = nullptr) override;
 
 private:
+    struct InitCaps;
+
+    Status select_compute_queue_family();
+    void probe_capabilities_and_extensions(const VkPhysicalDeviceProperties& props, InitCaps& caps);
+    Status create_logical_device_and_pools(const InitCaps& caps);
+    Status init_core_pipelines(uint32_t w32);
+    Status upload_iq_lut();
+    void populate_device_info(const VkPhysicalDeviceProperties& props,
+                              const VkPhysicalDeviceDriverProperties& driver_props,
+                              const InitCaps& caps);
+    void reset_scratch_buffers() noexcept;
+    void finish_batch_cleanup_locked() noexcept;
+
     uint32_t find_memory_type(uint32_t type_filter, VkMemoryPropertyFlags required) const noexcept;
 
     Status create_pipeline(const uint32_t* code, std::size_t words,
@@ -489,7 +518,7 @@ private:
 
     Status create_vk_buffer(std::size_t size, bool want_dmabuf, VkBuffer& out_buf, const char* err_ctx) const;
 
-    static bool is_dp4a_moe_dt(DType dt, uint32_t K) noexcept {
+    static bool is_quant_moe_dt(DType dt, uint32_t K) noexcept {
         if (dt == DType::Q8_0) return (K & 31u) == 0u;
         return (K & 255u) == 0u &&
                (dt == DType::IQ3_XXS || dt == DType::IQ4_XS ||
@@ -500,6 +529,23 @@ private:
 
     Status dispatch_gemm_dp4a_prequant(const Buffer& b, Buffer& c, const GemmParams& p,
                                        uint32_t dt_code, uint64_t work);
+
+    Status dispatch_moe_routed_gate_up(const Buffer& x, const Buffer* top_ids_buf,
+                                       const Buffer& gate_exps, const Buffer& up_exps,
+                                       const MoeFusedParams& p, uint32_t g_dt, uint32_t u_dt,
+                                       bool use_dp4a_gu, bool use_grouped_dp4a);
+
+    Status dispatch_moe_routed_down(const Buffer* top_ids_buf, const Buffer* top_w_buf,
+                                    const Buffer& down_exps, Buffer& out,
+                                    const MoeFusedParams& p, uint32_t d_dt,
+                                    bool use_dp4a_dn, bool use_grouped_dp4a);
+
+    Status dispatch_moe_shexp_gate_up(const Buffer& x, const Buffer* shexp_gate,
+                                      const Buffer* shexp_up, const Buffer* shexp_gate_inp,
+                                      const MoeFusedParams& p, uint32_t sh_dt, bool use_dp4a_sh);
+
+    Status dispatch_moe_shexp_down(const Buffer* shexp_down, Buffer& out,
+                                   const MoeFusedParams& p, uint32_t sh_dt, bool use_dp4a_sh);
 
     static uint32_t dense_dtype_index(DType dt) noexcept {
         return (dt == DType::F32) ? 0u : (dt == DType::F16) ? 1u : (dt == DType::BF16) ? 2u : 3u;
