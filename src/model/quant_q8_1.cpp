@@ -43,6 +43,14 @@ static inline __m128i hsum256_x4_epi32_avx2(__m256i r0, __m256i r1, __m256i r2, 
 // on Port 5), removing shuffle-port contention with hsum256_x4_epi32_avx2.
 // Relies on BlockQ8_1 invariant: aq.s == aq.d * float(aq.sum_q0 + aq.sum_q1).
 __attribute__((always_inline, target("avx2,fma")))
+static inline __m128 mul_q8_1_float_bias(__m128 vd, __m128 v_neg_bias,
+                                         __m128i raw_i32, float aq_d, float aq_s) noexcept {
+    const __m128 term = _mm_fmadd_ps(_mm_set1_ps(aq_d), _mm_cvtepi32_ps(raw_i32),
+                                     _mm_mul_ps(v_neg_bias, _mm_set1_ps(aq_s)));
+    return _mm_mul_ps(vd, term);
+}
+
+__attribute__((always_inline, target("avx2,fma")))
 static inline __m128 fmadd_q8_1_float_bias(__m128 acc, __m128 vd, __m128 v_neg_bias,
                                            __m128i raw_i32, float aq_d, float aq_s) noexcept {
     const __m128 term = _mm_fmadd_ps(_mm_set1_ps(aq_d), _mm_cvtepi32_ps(raw_i32),
@@ -178,10 +186,16 @@ SI_DEF_MXFP4_Q8_1(vec_dot_mxfp4_q8_1_avx2, vec_dot_mxfp4_q8_1_x4_avx2_impl, "avx
 #undef SI_DEF_MXFP4_Q8_1
 
 #define SI_DEF_MXFP4_MX4(FN_NAME, TARGET_ATTR, DP_EXPR) \
+template <uint32_t MC> \
 __attribute__((target(TARGET_ATTR))) \
-static void FN_NAME(const BlockQ8_1* const* a_rows, uint32_t m_cnt, uint32_t nb, \
-                    const void* r0, const void* r1, const void* r2, const void* r3, \
-                    float out[][4]) noexcept { \
+static void FN_NAME##_impl(const BlockQ8_1* const* a_rows, uint32_t m_cnt, uint32_t nb, \
+                           const void* r0, const void* r1, const void* r2, const void* r3, \
+                           float out[][4]) noexcept { \
+    const uint32_t eff_m = (MC > 0u) ? MC : m_cnt; \
+    if (nb == 0u || eff_m == 0u) { \
+        for (uint32_t m = 0u; m < eff_m; ++m) _mm_storeu_ps(out[m], _mm_setzero_ps()); \
+        return; \
+    } \
     const auto* b0 = static_cast<const BlockMXFP4*>(r0); \
     const auto* b1 = static_cast<const BlockMXFP4*>(r1); \
     const auto* b2 = static_cast<const BlockMXFP4*>(r2); \
@@ -192,18 +206,29 @@ static void FN_NAME(const BlockQ8_1* const* a_rows, uint32_t m_cnt, uint32_t nb,
     const __m256i zero = _mm256_setzero_si256(); (void)zero; \
     const __m256i ones16 = _mm256_set1_epi16(1); (void)ones16; \
     const __m128 v_neg12 = _mm_set1_ps(-12.0f); \
-    alignas(16) __m128 acc[16]; \
-    for (uint32_t m = 0u; m < m_cnt; ++m) acc[m] = _mm_setzero_ps(); \
+    alignas(16) __m128 acc[(MC > 0u) ? MC : 16u]; \
     auto dec_w = [&](const uint8_t* qp, __m256i& dst) __attribute__((always_inline, target(TARGET_ATTR))) { \
         const __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(qp)); \
         const __m256i nib = _mm256_and_si256(_mm256_set_m128i(_mm_srli_epi16(raw, 4), raw), m_lo); \
         dst = _mm256_shuffle_epi8(lut_u8, nib); \
     }; \
-    for (uint32_t b = 0u; b < nb; ++b) { \
+    { \
+        __m256i w0, w1, w2, w3; \
+        dec_w(b0[0].qs, w0); dec_w(b1[0].qs, w1); dec_w(b2[0].qs, w2); dec_w(b3[0].qs, w3); \
+        const __m128 ef = _mm_set_ps(e_lut[b3[0].e], e_lut[b2[0].e], e_lut[b1[0].e], e_lut[b0[0].e]); \
+        for (uint32_t m = 0u; m < eff_m; ++m) { \
+            const BlockQ8_1& aq = a_rows[m][0]; \
+            if (aq.d == 0.0f) { acc[m] = _mm_setzero_ps(); continue; } \
+            const __m256i av = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(aq.qs)); \
+            const __m256i p0 = DP_EXPR(w0, av), p1 = DP_EXPR(w1, av), p2 = DP_EXPR(w2, av), p3 = DP_EXPR(w3, av); \
+            acc[m] = mul_q8_1_float_bias(ef, v_neg12, hsum256_x4_epi32_avx2(p0, p1, p2, p3), aq.d, aq.s); \
+        } \
+    } \
+    for (uint32_t b = 1u; b < nb; ++b) { \
         __m256i w0, w1, w2, w3; \
         dec_w(b0[b].qs, w0); dec_w(b1[b].qs, w1); dec_w(b2[b].qs, w2); dec_w(b3[b].qs, w3); \
         const __m128 ef = _mm_set_ps(e_lut[b3[b].e], e_lut[b2[b].e], e_lut[b1[b].e], e_lut[b0[b].e]); \
-        for (uint32_t m = 0u; m < m_cnt; ++m) { \
+        for (uint32_t m = 0u; m < eff_m; ++m) { \
             const BlockQ8_1& aq = a_rows[m][b]; \
             if (aq.d == 0.0f) continue; \
             const __m256i av = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(aq.qs)); \
@@ -211,7 +236,17 @@ static void FN_NAME(const BlockQ8_1* const* a_rows, uint32_t m_cnt, uint32_t nb,
             acc[m] = fmadd_q8_1_float_bias(acc[m], ef, v_neg12, hsum256_x4_epi32_avx2(p0, p1, p2, p3), aq.d, aq.s); \
         } \
     } \
-    for (uint32_t m = 0u; m < m_cnt; ++m) _mm_storeu_ps(out[m], acc[m]); \
+    for (uint32_t m = 0u; m < eff_m; ++m) _mm_storeu_ps(out[m], acc[m]); \
+} \
+static void FN_NAME(const BlockQ8_1* const* a_rows, uint32_t m_cnt, uint32_t nb, \
+                    const void* r0, const void* r1, const void* r2, const void* r3, \
+                    float out[][4]) noexcept { \
+    switch (m_cnt) { \
+        case 2u: FN_NAME##_impl<2u>(a_rows, 2u, nb, r0, r1, r2, r3, out); return; \
+        case 3u: FN_NAME##_impl<3u>(a_rows, 3u, nb, r0, r1, r2, r3, out); return; \
+        case 4u: FN_NAME##_impl<4u>(a_rows, 4u, nb, r0, r1, r2, r3, out); return; \
+        default: FN_NAME##_impl<0u>(a_rows, m_cnt, nb, r0, r1, r2, r3, out); return; \
+    } \
 }
 
 SI_DEF_MXFP4_MX4(vec_dot_mxfp4_q8_1_mx4_avx512vnni, "avx512f,avx512bw,avx512vl,avx512vnni,fma", SI_DP_VNNI256)
@@ -1480,6 +1515,10 @@ SI_DEF_Q8_0_4X4(vec_dot_q8_0_q8_1_4x4_avx2, "avx2,fma,f16c", false)
 __attribute__((target(TARGET_ATTR))) \
 static void FN_NAME(const BlockQ8_1* a_blk_major, uint32_t m_stride, uint32_t m_cnt, uint32_t nb, \
                     const void* r0, const void* r1, const void* r2, const void* r3, float out[][4]) noexcept { \
+    if (nb == 0u || m_cnt == 0u) { \
+        for (uint32_t m = 0u; m < m_cnt; ++m) _mm_storeu_ps(out[m], _mm_setzero_ps()); \
+        return; \
+    } \
     const auto* b0 = static_cast<const BlockQ8_0*>(r0); \
     const auto* b1 = static_cast<const BlockQ8_0*>(r1); \
     const auto* b2 = static_cast<const BlockQ8_0*>(r2); \
@@ -1489,8 +1528,33 @@ static void FN_NAME(const BlockQ8_1* a_blk_major, uint32_t m_stride, uint32_t m_
     const __m256i ones16 = _mm256_set1_epi16(1); (void)ones16; \
     const __m128 v_neg128 = _mm_set1_ps(-128.0f); (void)v_neg128; \
     alignas(16) __m128 acc[32]; \
-    for (uint32_t m = 0u; m < m_cnt; ++m) acc[m] = _mm_setzero_ps(); \
-    for (uint32_t b = 0u; b < nb; ++b) { \
+    { \
+        __m256i w0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b0[0].qs)); \
+        __m256i w1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b1[0].qs)); \
+        __m256i w2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b2[0].qs)); \
+        __m256i w3 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b3[0].qs)); \
+        if constexpr (IS_VNNI) { \
+            w0 = _mm256_xor_si256(w0, v_xor); w1 = _mm256_xor_si256(w1, v_xor); \
+            w2 = _mm256_xor_si256(w2, v_xor); w3 = _mm256_xor_si256(w3, v_xor); \
+        } \
+        const __m128 vd = cvt_f16x4_avx2(b0[0].d, b1[0].d, b2[0].d, b3[0].d); \
+        for (uint32_t m = 0u; m < m_cnt; ++m) { \
+            const BlockQ8_1& aq = a_blk_major[m]; \
+            const __m256i av = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(aq.qs)); \
+            if constexpr (IS_VNNI) { \
+                const __m128i raw = hsum256_x4_epi32_avx2( \
+                    _mm256_dpbusd_epi32(zero, w0, av), _mm256_dpbusd_epi32(zero, w1, av), \
+                    _mm256_dpbusd_epi32(zero, w2, av), _mm256_dpbusd_epi32(zero, w3, av)); \
+                acc[m] = mul_q8_1_float_bias(vd, v_neg128, raw, aq.d, aq.s); \
+            } else { \
+                const __m128i d4 = hsum256_x4_epi32_avx2( \
+                    dot_s8_s8_avx2(w0, av, ones16), dot_s8_s8_avx2(w1, av, ones16), \
+                    dot_s8_s8_avx2(w2, av, ones16), dot_s8_s8_avx2(w3, av, ones16)); \
+                acc[m] = _mm_mul_ps(_mm_mul_ps(vd, _mm_set1_ps(aq.d)), _mm_cvtepi32_ps(d4)); \
+            } \
+        } \
+    } \
+    for (uint32_t b = 1u; b < nb; ++b) { \
         __m256i w0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b0[b].qs)); \
         __m256i w1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b1[b].qs)); \
         __m256i w2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b2[b].qs)); \
@@ -2079,10 +2143,16 @@ static void vec_dot_iq4_xs_q8_1_x4_avx2(const BlockQ8_1* a,
 // across all m_cnt tokens and shifts signed [-62..+62] weights by +64 -> [2..126] so the inner m loop
 // runs with ZERO per-token vpsignb (100% overflow-free on both VNNI and AVX2 maddubs: 2*126*127=32004<32767).
 #define SI_DEF_IQ3_XXS_MX4(FN_MX4, TARGET_ATTR, DP_EXPR) \
+template <uint32_t MC> \
 __attribute__((target(TARGET_ATTR))) \
-static void FN_MX4(const BlockQ8_1* const* a_rows, uint32_t m_cnt, uint32_t nb, \
-                   const void* r0, const void* r1, const void* r2, const void* r3, \
-                   float out[][4]) noexcept { \
+static void FN_MX4##_impl(const BlockQ8_1* const* a_rows, uint32_t m_cnt, uint32_t nb, \
+                          const void* r0, const void* r1, const void* r2, const void* r3, \
+                          float out[][4]) noexcept { \
+    const uint32_t eff_m = (MC > 0u) ? MC : m_cnt; \
+    if (nb == 0u || eff_m == 0u) { \
+        for (uint32_t m = 0u; m < eff_m; ++m) _mm_storeu_ps(out[m], _mm_setzero_ps()); \
+        return; \
+    } \
     const auto* bp0 = static_cast<const uint8_t*>(r0); \
     const auto* bp1 = static_cast<const uint8_t*>(r1); \
     const auto* bp2 = static_cast<const uint8_t*>(r2); \
@@ -2097,8 +2167,7 @@ static void FN_MX4(const BlockQ8_1* const* a_rows, uint32_t m_cnt, uint32_t nb, 
     const __m256i ones16 = _mm256_set1_epi16(1); (void)ones16; \
     const __m128 half_v = _mm_set1_ps(0.5f); \
     const __m128 v_neg64 = _mm_set1_ps(-64.0f); \
-    alignas(16) __m128 acc[16]; \
-    for (uint32_t m = 0u; m < m_cnt; ++m) acc[m] = _mm_setzero_ps(); \
+    alignas(16) __m128 acc[(MC > 0u) ? MC : 16u]; \
     auto dec_u = [&](const uint8_t* b, uint32_t u, uint32_t& aux_out) __attribute__((always_inline, target(TARGET_ATTR))) -> __m256i { \
         SI_IQ3_DECODE_UNIT(b, u, aux, u_grid, spm1); \
         aux_out = aux; \
@@ -2112,8 +2181,7 @@ static void FN_MX4(const BlockQ8_1* const* a_rows, uint32_t m_cnt, uint32_t nb, 
         std::memcpy(&d0, b0, 2); std::memcpy(&d1, b1, 2); std::memcpy(&d2, b2, 2); std::memcpy(&d3, b3, 2); \
         const __m128 d4 = _mm_mul_ps(_mm_cvtph_ps(_mm_setr_epi16( \
             static_cast<short>(d0), static_cast<short>(d1), static_cast<short>(d2), static_cast<short>(d3), 0, 0, 0, 0)), half_v); \
-        alignas(16) __m128 ba[16]; \
-        for (uint32_t m = 0u; m < m_cnt; ++m) ba[m] = _mm_setzero_ps(); \
+        alignas(16) __m128 ba[(MC > 0u) ? MC : 16u]; \
         for (uint32_t u = 0u; u < 8u; ++u) { \
             uint32_t a0, a1, a2, a3; \
             const __m256i w0 = dec_u(b0, u, a0), w1 = dec_u(b1, u, a1); \
@@ -2122,17 +2190,41 @@ static void FN_MX4(const BlockQ8_1* const* a_rows, uint32_t m_cnt, uint32_t nb, 
                 static_cast<int>(a0), static_cast<int>(a1), \
                 static_cast<int>(a2), static_cast<int>(a3)), 28)), half_v); \
             const uint32_t bu = (blk << 3) + u; \
-            for (uint32_t m = 0u; m < m_cnt; ++m) { \
-                const BlockQ8_1& aq = a_rows[m][bu]; \
-                const __m256i av = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(aq.qs)); \
-                const __m128i raw = hsum256_x4_epi32_avx2( \
-                    DP_EXPR(w0, av), DP_EXPR(w1, av), DP_EXPR(w2, av), DP_EXPR(w3, av)); \
-                ba[m] = fmadd_q8_1_float_bias(ba[m], sc4, v_neg64, raw, aq.d, aq.s); \
+            if (u == 0u) { \
+                for (uint32_t m = 0u; m < eff_m; ++m) { \
+                    const BlockQ8_1& aq = a_rows[m][bu]; \
+                    const __m256i av = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(aq.qs)); \
+                    const __m128i raw = hsum256_x4_epi32_avx2( \
+                        DP_EXPR(w0, av), DP_EXPR(w1, av), DP_EXPR(w2, av), DP_EXPR(w3, av)); \
+                    ba[m] = mul_q8_1_float_bias(sc4, v_neg64, raw, aq.d, aq.s); \
+                } \
+            } else { \
+                for (uint32_t m = 0u; m < eff_m; ++m) { \
+                    const BlockQ8_1& aq = a_rows[m][bu]; \
+                    const __m256i av = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(aq.qs)); \
+                    const __m128i raw = hsum256_x4_epi32_avx2( \
+                        DP_EXPR(w0, av), DP_EXPR(w1, av), DP_EXPR(w2, av), DP_EXPR(w3, av)); \
+                    ba[m] = fmadd_q8_1_float_bias(ba[m], sc4, v_neg64, raw, aq.d, aq.s); \
+                } \
             } \
         } \
-        for (uint32_t m = 0u; m < m_cnt; ++m) acc[m] = _mm_fmadd_ps(ba[m], d4, acc[m]); \
+        if (blk == 0u) { \
+            for (uint32_t m = 0u; m < eff_m; ++m) acc[m] = _mm_mul_ps(ba[m], d4); \
+        } else { \
+            for (uint32_t m = 0u; m < eff_m; ++m) acc[m] = _mm_fmadd_ps(ba[m], d4, acc[m]); \
+        } \
     } \
-    for (uint32_t m = 0u; m < m_cnt; ++m) _mm_storeu_ps(out[m], acc[m]); \
+    for (uint32_t m = 0u; m < eff_m; ++m) _mm_storeu_ps(out[m], acc[m]); \
+} \
+static void FN_MX4(const BlockQ8_1* const* a_rows, uint32_t m_cnt, uint32_t nb, \
+                   const void* r0, const void* r1, const void* r2, const void* r3, \
+                   float out[][4]) noexcept { \
+    switch (m_cnt) { \
+        case 2u: FN_MX4##_impl<2u>(a_rows, 2u, nb, r0, r1, r2, r3, out); return; \
+        case 3u: FN_MX4##_impl<3u>(a_rows, 3u, nb, r0, r1, r2, r3, out); return; \
+        case 4u: FN_MX4##_impl<4u>(a_rows, 4u, nb, r0, r1, r2, r3, out); return; \
+        default: FN_MX4##_impl<0u>(a_rows, m_cnt, nb, r0, r1, r2, r3, out); return; \
+    } \
 }
 
 #define SI_DP_IQ3_MX4_VNNI(w, av) _mm256_dpbusd_epi32(zero, (w), (av))
@@ -2149,10 +2241,16 @@ SI_DEF_IQ3_XXS_MX4(vec_dot_iq3_xxs_q8_1_mx4_avx2, "avx2,fma,f16c", SI_DP_IQ3_MX4
 // Unified mx4 (1 <= m_cnt <= 16) IQ4_XS VNNI micro-kernel: decodes each 32-elem nibble block ONCE
 // across all m_cnt tokens (<=12 live vector regs, zero transpose, cancellation-free float bias).
 #define SI_DEF_IQ4_XS_MX4_VNNI(FN_MX4, TARGET_ATTR) \
+template <uint32_t MC> \
 __attribute__((target(TARGET_ATTR))) \
-static void FN_MX4(const BlockQ8_1* const* a_rows, uint32_t m_cnt, uint32_t nb, \
-                   const void* r0, const void* r1, const void* r2, const void* r3, \
-                   float out[][4]) noexcept { \
+static void FN_MX4##_impl(const BlockQ8_1* const* a_rows, uint32_t m_cnt, uint32_t nb, \
+                          const void* r0, const void* r1, const void* r2, const void* r3, \
+                          float out[][4]) noexcept { \
+    const uint32_t eff_m = (MC > 0u) ? MC : m_cnt; \
+    if (nb == 0u || eff_m == 0u) { \
+        for (uint32_t m = 0u; m < eff_m; ++m) _mm_storeu_ps(out[m], _mm_setzero_ps()); \
+        return; \
+    } \
     const auto* bp0 = static_cast<const uint8_t*>(r0); \
     const auto* bp1 = static_cast<const uint8_t*>(r1); \
     const auto* bp2 = static_cast<const uint8_t*>(r2); \
@@ -2164,8 +2262,7 @@ static void FN_MX4(const BlockQ8_1* const* a_rows, uint32_t m_cnt, uint32_t nb, 
     const __m256i m_lo_256 = _mm256_set1_epi8(0x0F); \
     const __m256i zero = _mm256_setzero_si256(); \
     const __m128 v_neg128 = _mm_set1_ps(-128.0f); \
-    alignas(16) __m128 acc[16]; \
-    for (uint32_t m = 0u; m < m_cnt; ++m) acc[m] = _mm_setzero_ps(); \
+    alignas(16) __m128 acc[(MC > 0u) ? MC : 16u]; \
     auto dec_w = [&](const uint8_t* qp) __attribute__((always_inline, target(TARGET_ATTR))) -> __m256i { \
         SI_IQ4_DECODE_W256(qp, w256); \
         return w256; \
@@ -2179,8 +2276,7 @@ static void FN_MX4(const BlockQ8_1* const* a_rows, uint32_t m_cnt, uint32_t nb, 
         std::memcpy(&sh0, b0 + 2, 2); std::memcpy(&sh1, b1 + 2, 2); std::memcpy(&sh2, b2 + 2, 2); std::memcpy(&sh3, b3 + 2, 2); \
         const __m128 d4 = _mm_cvtph_ps(_mm_setr_epi16( \
             static_cast<short>(d0), static_cast<short>(d1), static_cast<short>(d2), static_cast<short>(d3), 0, 0, 0, 0)); \
-        alignas(16) __m128 ba[16]; \
-        for (uint32_t m = 0u; m < m_cnt; ++m) ba[m] = _mm_setzero_ps(); \
+        alignas(16) __m128 ba[(MC > 0u) ? MC : 16u]; \
         for (uint32_t u = 0u; u < 8u; ++u) { \
             const uint32_t qoff = 8u + (u << 4); \
             const __m256i w0 = dec_w(b0 + qoff), w1 = dec_w(b1 + qoff); \
@@ -2192,18 +2288,43 @@ static void FN_MX4(const BlockQ8_1* const* a_rows, uint32_t m_cnt, uint32_t nb, 
                 (((b2[sl_i] >> sl_s) & 0x0Fu) | (((sh2 >> sh_s) & 3u) << 4)) - 32, \
                 (((b3[sl_i] >> sl_s) & 0x0Fu) | (((sh3 >> sh_s) & 3u) << 4)) - 32)); \
             const uint32_t bu = (blk << 3) + u; \
-            for (uint32_t m = 0u; m < m_cnt; ++m) { \
-                const BlockQ8_1& aq = a_rows[m][bu]; \
-                const __m256i av = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(aq.qs)); \
-                const __m128i raw = hsum256_x4_epi32_avx2( \
-                    _mm256_dpbusd_epi32(zero, w0, av), _mm256_dpbusd_epi32(zero, w1, av), \
-                    _mm256_dpbusd_epi32(zero, w2, av), _mm256_dpbusd_epi32(zero, w3, av)); \
-                ba[m] = fmadd_q8_1_float_bias(ba[m], sc4, v_neg128, raw, aq.d, aq.s); \
+            if (u == 0u) { \
+                for (uint32_t m = 0u; m < eff_m; ++m) { \
+                    const BlockQ8_1& aq = a_rows[m][bu]; \
+                    const __m256i av = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(aq.qs)); \
+                    const __m128i raw = hsum256_x4_epi32_avx2( \
+                        _mm256_dpbusd_epi32(zero, w0, av), _mm256_dpbusd_epi32(zero, w1, av), \
+                        _mm256_dpbusd_epi32(zero, w2, av), _mm256_dpbusd_epi32(zero, w3, av)); \
+                    ba[m] = mul_q8_1_float_bias(sc4, v_neg128, raw, aq.d, aq.s); \
+                } \
+            } else { \
+                for (uint32_t m = 0u; m < eff_m; ++m) { \
+                    const BlockQ8_1& aq = a_rows[m][bu]; \
+                    const __m256i av = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(aq.qs)); \
+                    const __m128i raw = hsum256_x4_epi32_avx2( \
+                        _mm256_dpbusd_epi32(zero, w0, av), _mm256_dpbusd_epi32(zero, w1, av), \
+                        _mm256_dpbusd_epi32(zero, w2, av), _mm256_dpbusd_epi32(zero, w3, av)); \
+                    ba[m] = fmadd_q8_1_float_bias(ba[m], sc4, v_neg128, raw, aq.d, aq.s); \
+                } \
             } \
         } \
-        for (uint32_t m = 0u; m < m_cnt; ++m) acc[m] = _mm_fmadd_ps(ba[m], d4, acc[m]); \
+        if (blk == 0u) { \
+            for (uint32_t m = 0u; m < eff_m; ++m) acc[m] = _mm_mul_ps(ba[m], d4); \
+        } else { \
+            for (uint32_t m = 0u; m < eff_m; ++m) acc[m] = _mm_fmadd_ps(ba[m], d4, acc[m]); \
+        } \
     } \
-    for (uint32_t m = 0u; m < m_cnt; ++m) _mm_storeu_ps(out[m], acc[m]); \
+    for (uint32_t m = 0u; m < eff_m; ++m) _mm_storeu_ps(out[m], acc[m]); \
+} \
+static void FN_MX4(const BlockQ8_1* const* a_rows, uint32_t m_cnt, uint32_t nb, \
+                   const void* r0, const void* r1, const void* r2, const void* r3, \
+                   float out[][4]) noexcept { \
+    switch (m_cnt) { \
+        case 2u: FN_MX4##_impl<2u>(a_rows, 2u, nb, r0, r1, r2, r3, out); return; \
+        case 3u: FN_MX4##_impl<3u>(a_rows, 3u, nb, r0, r1, r2, r3, out); return; \
+        case 4u: FN_MX4##_impl<4u>(a_rows, 4u, nb, r0, r1, r2, r3, out); return; \
+        default: FN_MX4##_impl<0u>(a_rows, m_cnt, nb, r0, r1, r2, r3, out); return; \
+    } \
 }
 
 SI_DEF_IQ4_XS_MX4_VNNI(vec_dot_iq4_xs_q8_1_mx4_avx512vnni, "avx512f,avx512bw,avx512vl,avx512vnni,fma,f16c")

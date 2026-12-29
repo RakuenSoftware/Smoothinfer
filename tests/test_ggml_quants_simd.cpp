@@ -4307,6 +4307,10 @@ int main() {
         std::vector<float> af(16u * K);
         for (float& v : af) v = dist_m(rng_m);
         std::fill(af.begin() + 5u * K, af.begin() + 6u * K, 0.0f); // zero token row inside mx4 tile
+        // Token 1: block 0 (first 256 elems) zero, block 1 non-zero -> exercises blk==0/b==0 direct-init edge case
+        std::fill(af.begin() + 1u * K, af.begin() + 1u * K + 256u, 0.0f);
+        // Token 2: first 32-elem sub-block (u==0) zero, remaining sub-blocks non-zero -> exercises u==0 direct-init
+        std::fill(af.begin() + 2u * K, af.begin() + 2u * K + 32u, 0.0f);
         std::vector<si::BlockQ8_1> aq(16u * nb);
         const si::BlockQ8_1* ptrs[16];
         for (uint32_t m = 0u; m < 16u; ++m) {
@@ -4354,7 +4358,42 @@ int main() {
                 }
             }
         }
-        std::printf("  [cpu mx4 mc=1..16 IQ3_XXS/IQ4_XS/MXFP4/Q8_0] parity OK\n");
+        // Also exercise block-major vec_dot_q8_0_q8_1_mx4 across mc = 1..32 with zero block-0 token rows.
+        {
+            const std::size_t rb = si::dtype_nbytes(si::DType::Q8_0, K);
+            std::vector<uint8_t> wb = make_valid_ggml_matrix(si::DType::Q8_0, 4u, K);
+            std::vector<float> af32(32u * K);
+            for (float& v : af32) v = dist_m(rng_m);
+            std::fill(af32.begin() + 0u * K, af32.begin() + 0u * K + 32u, 0.0f); // b==0 zero on token 0
+            std::fill(af32.begin() + 7u * K, af32.begin() + 8u * K, 0.0f);       // full zero row
+            std::vector<si::BlockQ8_1> aq32(32u * nb), abm(32u * nb);
+            for (uint32_t m = 0u; m < 32u; ++m) {
+                si::quantize_row_q8_1(af32.data() + m * K, aq32.data() + m * nb, K);
+                for (uint32_t b = 0u; b < nb; ++b) abm[b * 32u + m] = aq32[m * nb + b];
+            }
+            float ref32[32][4]{};
+            for (uint32_t m = 0u; m < 32u; ++m) {
+                check(si::vec_dot_q8_1_quant_x4_simd(si::DType::Q8_0, aq32.data() + m * nb,
+                                                     wb.data(), wb.data() + rb, wb.data() + 2u * rb, wb.data() + 3u * rb,
+                                                     K, ref32[m]), "q8 mx4 ref");
+            }
+            for (uint32_t mc : {1u, 2u, 3u, 4u, 8u, 15u, 16u, 32u}) {
+                float got32[32][4]{};
+                si::vec_dot_q8_0_q8_1_mx4(abm.data(), 32u, mc,
+                                          wb.data(), wb.data() + rb, wb.data() + 2u * rb, wb.data() + 3u * rb,
+                                          K, got32);
+                for (uint32_t m = 0u; m < mc; ++m) {
+                    for (int r = 0; r < 4; ++r) {
+                        const float tol = 1e-4f * std::max(1.0f, std::fabs(ref32[m][r]));
+                        check(std::fabs(got32[m][r] - ref32[m][r]) <= tol, "q8_0 mx4 mc=1..32 parity");
+                    }
+                    if (m == 7u) {
+                        for (int r = 0; r < 4; ++r) check(got32[m][r] == 0.0f, "q8_0 mx4 zero row exact zero");
+                    }
+                }
+            }
+        }
+        std::printf("  [cpu mx4 mc=1..32 IQ3_XXS/IQ4_XS/MXFP4/Q8_0] parity OK\n");
     }
 
     if (g_fail == 0) {
