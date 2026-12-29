@@ -4131,7 +4131,6 @@ int main() {
         }
     }
 
-    if (g_fail == 0) {
     // Verify branchless x4 (including zero-scale activation blocks) + 256-bit vpshufb MXFP4/IQ4_XS/IQ3_XXS parity.
     {
         const uint32_t K = 512u;
@@ -4188,7 +4187,178 @@ int main() {
         std::printf("  [cpu x4+4x4 zero-block IQ3_XXS/IQ4_XS/MXFP4] parity OK\n");
     }
 
-    std::printf("[PASS] test_ggml_quants_simd (19 GGUF formats + AVX-512 VNNI/BF16 + Vulkan)\n");
+    // Regression: BlockQ8_1 float-bias cancellation, extreme scales, and odd-nb tails
+    // across Q8_0 (x4/4x4/mx4), Q4_0 (x4), MXFP4 (x4/4x4), and IQ4_XS (x4/4x4) vs 1-row int32-bias reference.
+    {
+        auto check_fb_dtype = [&](si::DType dt, uint32_t K, bool has_4x4, bool has_mx4) {
+            const uint32_t nb = K >> 5;
+            std::vector<float> a_rows_f(4u * K, 0.0f);
+            // Row 0: all +1.0 (max positive sum_q0+sum_q1 = +4064 per block -> max bias cancellation)
+            std::fill(a_rows_f.begin(), a_rows_f.begin() + K, 1.0f);
+            // Row 1: all -1.0 (max negative sum_q0+sum_q1 = -4064 per block)
+            std::fill(a_rows_f.begin() + K, a_rows_f.begin() + 2u * K, -1.0f);
+            // Row 2: extreme per-block scales (1e-4, 0.0, 1e3)
+            for (uint32_t b = 0u; b < nb; ++b) {
+                const float sc = (b % 3u == 1u) ? 0.0f : ((b & 1u) ? 1e-4f : 1e3f);
+                for (uint32_t i = 0u; i < 32u; ++i) {
+                    a_rows_f[2u * K + b * 32u + i] = sc * ((i & 1u) ? 0.75f : 1.0f);
+                }
+            }
+            // Row 3: varied signed activations
+            for (uint32_t i = 0u; i < K; ++i) {
+                a_rows_f[3u * K + i] = std::sin(static_cast<float>(i) * 0.137f) * 3.5f;
+            }
+            std::vector<si::BlockQ8_1> aq(4u * nb);
+            for (uint32_t m = 0u; m < 4u; ++m) {
+                si::quantize_row_q8_1(a_rows_f.data() + m * K, aq.data() + m * nb, K);
+            }
+            std::vector<uint8_t> wb = make_valid_ggml_matrix(dt, 4u, K);
+            const std::size_t rb = si::dtype_nbytes(dt, K);
+            if (dt == si::DType::Q8_0) {
+                // Zero out qs of row 0 while keeping non-zero fp16 scale: exact cancellation test
+                auto* b0 = reinterpret_cast<si::BlockQ8_0*>(wb.data());
+                for (uint32_t b = 0u; b < nb; ++b) {
+                    b0[b].d = 0x3C00u; // 1.0 in fp16
+                    std::memset(b0[b].qs, 0, sizeof(b0[b].qs));
+                }
+            }
+            const void* r0 = wb.data();
+            const void* r1 = wb.data() + rb;
+            const void* r2 = wb.data() + 2u * rb;
+            const void* r3 = wb.data() + 3u * rb;
+
+            // Float-bias cancellation rounds at ~0.5 ULP of the per-block bias term (bias * |aq.s|).
+            const float bias_mag = (dt == si::DType::Q4_0) ? 8.0f : (dt == si::DType::MXFP4 ? 12.0f : 128.0f);
+            float row_bias_scale[4]{};
+            for (uint32_t m = 0u; m < 4u; ++m) {
+                float sum_s = 0.0f;
+                for (uint32_t b = 0u; b < nb; ++b) sum_s += std::fabs(aq[m * nb + b].s);
+                row_bias_scale[m] = bias_mag * sum_s;
+            }
+            auto row_tol = [&](uint32_t m, float ref) {
+                // 2e-6 * bias_scale covers ~16 ULPs of float32 bias cancellation across K blocks
+                return std::max(1e-4f * std::max(1.0f, std::fabs(ref)), 2e-6f * row_bias_scale[m]);
+            };
+
+            float ref_all[4][4]{};
+            float x4_all[4][4]{};
+            for (uint32_t m = 0u; m < 4u; ++m) {
+                float o4[4]{};
+                check(si::vec_dot_q8_1_quant_x4_simd(dt, aq.data() + m * nb, r0, r1, r2, r3, K, o4), "fb x4");
+                for (uint32_t r = 0u; r < 4u; ++r) {
+                    float ref = 0.0f;
+                    check(si::vec_dot_q8_1_quant_simd(dt, aq.data() + m * nb, wb.data() + r * rb, K, ref), "fb 1r");
+                    ref_all[m][r] = ref;
+                    x4_all[m][r] = o4[r];
+                    check(std::fabs(o4[r] - ref) <= row_tol(m, ref), "fb x4 vs 1r parity");
+                }
+                if (dt == si::DType::Q8_0) {
+                    // Zero-weight row: residual must stay within float32 bias-cancellation ULP bound
+                    check(std::fabs(o4[0]) <= 2e-6f * row_bias_scale[m], "fb Q8_0 zero-weight cancellation");
+                }
+            }
+            if (has_4x4) {
+                const si::BlockQ8_1* a_ptrs[4] = {
+                    aq.data(), aq.data() + nb, aq.data() + 2u * nb, aq.data() + 3u * nb
+                };
+                for (uint32_t mc : {1u, 2u, 3u, 4u}) {
+                    float o44[4][4]{};
+                    check(si::vec_dot_q8_1_quant_4x4_simd(dt, a_ptrs, mc, r0, r1, r2, r3, K, o44), "fb 4x4");
+                    for (uint32_t m = 0u; m < mc; ++m) {
+                        for (uint32_t r = 0u; r < 4u; ++r) {
+                            check(std::fabs(o44[m][r] - ref_all[m][r]) <= row_tol(m, ref_all[m][r]), "fb 4x4 vs 1r parity");
+                            // 4x4 and x4 share identical float-bias cancellation and must agree tightly
+                            check(std::fabs(o44[m][r] - x4_all[m][r]) <= 1e-5f * std::max(1.0f, std::fabs(x4_all[m][r])),
+                                  "fb 4x4 vs x4 tight parity");
+                        }
+                    }
+                }
+            }
+            if (has_mx4) {
+                std::vector<si::BlockQ8_1> abm(4u * nb);
+                for (uint32_t m = 0u; m < 4u; ++m)
+                    for (uint32_t b = 0u; b < nb; ++b)
+                        abm[b * 4u + m] = aq[m * nb + b];
+                float omx[4][4]{};
+                si::vec_dot_q8_0_q8_1_mx4(abm.data(), 4u, 4u, r0, r1, r2, r3, K, omx);
+                for (uint32_t m = 0u; m < 4u; ++m) {
+                    for (uint32_t r = 0u; r < 4u; ++r) {
+                        check(std::fabs(omx[m][r] - ref_all[m][r]) <= row_tol(m, ref_all[m][r]), "fb mx4 vs 1r parity");
+                        check(std::fabs(omx[m][r] - x4_all[m][r]) <= 1e-5f * std::max(1.0f, std::fabs(x4_all[m][r])),
+                              "fb mx4 vs x4 tight parity");
+                    }
+                }
+            }
+        };
+        // Odd nb=5 (K=160) exercises 2-block unrolled AVX-512-VNNI tail paths too
+        check_fb_dtype(si::DType::Q8_0,   160u, true,  true);
+        check_fb_dtype(si::DType::Q4_0,   160u, false, false);
+        check_fb_dtype(si::DType::MXFP4,  160u, true,  false);
+        check_fb_dtype(si::DType::IQ4_XS, 512u, true,  false);
+        std::printf("  [cpu float-bias Q8_0/Q4_0/MXFP4/IQ4_XS edge+tail] parity OK\n");
+    }
+
+    // Regression: unified 16-token mx4 Q8_1 x quant micro-kernels (IQ3_XXS, IQ4_XS, MXFP4, plus 4x4 fallback Q8_0)
+    // across mc = 1, 2, 3, 4, 5, 7, 8, 12, 16 (incl. zero token row) vs exact x4 reference.
+    {
+        const uint32_t K = 512u, nb = K >> 5;
+        std::mt19937 rng_m(11801u);
+        std::uniform_real_distribution<float> dist_m(-1.2f, 1.2f);
+        std::vector<float> af(16u * K);
+        for (float& v : af) v = dist_m(rng_m);
+        std::fill(af.begin() + 5u * K, af.begin() + 6u * K, 0.0f); // zero token row inside mx4 tile
+        std::vector<si::BlockQ8_1> aq(16u * nb);
+        const si::BlockQ8_1* ptrs[16];
+        for (uint32_t m = 0u; m < 16u; ++m) {
+            si::quantize_row_q8_1(af.data() + m * K, aq.data() + m * nb, K);
+            ptrs[m] = aq.data() + m * nb;
+        }
+        check(si::q8_1_mx4_max_m(si::DType::IQ3_XXS, K) == 16u, "q8_1_mx4_max_m IQ3_XXS == 16");
+        check(si::q8_1_mx4_max_m(si::DType::IQ4_XS,  K) == 16u, "q8_1_mx4_max_m IQ4_XS == 16");
+        check(si::q8_1_mx4_max_m(si::DType::MXFP4,   K) == 16u, "q8_1_mx4_max_m MXFP4 == 16");
+        check(si::q8_1_mx4_max_m(si::DType::Q8_0,    K) == 4u,  "q8_1_mx4_max_m Q8_0 == 4");
+        for (si::DType dt : {si::DType::IQ3_XXS, si::DType::IQ4_XS, si::DType::MXFP4, si::DType::Q8_0}) {
+            const std::size_t rb = si::dtype_nbytes(dt, K);
+            std::vector<uint8_t> wb;
+            if (dt == si::DType::MXFP4) {
+                std::vector<float> wf(4u * K);
+                for (float& v : wf) v = dist_m(rng_m);
+                wb.resize(4u * rb);
+                for (uint32_t r = 0u; r < 4u; ++r) si::quantize_row_mxfp4(wf.data() + r * K, wb.data() + r * rb, K);
+            } else {
+                wb = make_valid_ggml_matrix(dt, 4u, K);
+            }
+            const void* r0 = wb.data();
+            const void* r1 = wb.data() + rb;
+            const void* r2 = wb.data() + 2u * rb;
+            const void* r3 = wb.data() + 3u * rb;
+            float ref[16][4]{};
+            for (uint32_t m = 0u; m < 16u; ++m) {
+                if (dt == si::DType::MXFP4) {
+                    si::vec_dot_mxfp4_q8_1_x4(ptrs[m], r0, r1, r2, r3, K, ref[m]);
+                } else {
+                    check(si::vec_dot_q8_1_quant_x4_simd(dt, ptrs[m], r0, r1, r2, r3, K, ref[m]), "mx4 ref x4");
+                }
+            }
+            for (uint32_t mc : {1u, 2u, 3u, 4u, 5u, 7u, 8u, 12u, 16u}) {
+                float got[16][4]{};
+                check(si::vec_dot_q8_1_quant_mx4_simd(dt, ptrs, mc, r0, r1, r2, r3, K, got), "mx4 simd");
+                for (uint32_t m = 0u; m < mc; ++m) {
+                    for (int r = 0; r < 4; ++r) {
+                        const float tol = 1e-4f * std::max(1.0f, std::fabs(ref[m][r]));
+                        check(std::fabs(got[m][r] - ref[m][r]) <= tol, "mx4 vs x4 parity across mc=1..16");
+                    }
+                    if (m == 5u) {
+                        for (int r = 0; r < 4; ++r) check(got[m][r] == 0.0f, "mx4 zero token exact zero");
+                    }
+                }
+            }
+        }
+        std::printf("  [cpu mx4 mc=1..16 IQ3_XXS/IQ4_XS/MXFP4/Q8_0] parity OK\n");
+    }
+
+    if (g_fail == 0) {
+        std::printf("[PASS] test_ggml_quants_simd (19 GGUF formats + AVX-512 VNNI/BF16 + Vulkan)\n");
         return 0;
     }
     std::fprintf(stderr, "[FAIL] test_ggml_quants_simd had %d failures\n", g_fail);

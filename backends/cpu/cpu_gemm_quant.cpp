@@ -424,6 +424,7 @@ void gemm_quant_f32(ThreadPool& pool, const CpuFeatures& features,
                     }
                 }
             }
+            const uint32_t mb_tile = std::max<uint32_t>(4u, q8_1_mx4_max_m(p.b_dtype, p.K));
             for (; j + 4 <= n_end; j += 4) {
                 if (j + 8 < n_end) {
                     __builtin_prefetch(b_bytes + (j + 4) * row_bytes, 0, 1);
@@ -433,26 +434,24 @@ void gemm_quant_f32(ThreadPool& pool, const CpuFeatures& features,
                 const uint8_t* r1 = b_bytes + (j + 1) * row_bytes;
                 const uint8_t* r2 = b_bytes + (j + 2) * row_bytes;
                 const uint8_t* r3 = b_bytes + (j + 3) * row_bytes;
-                for (uint32_t i0 = 0; i0 < p.M; i0 += 4u) {
-                    const uint32_t mc = std::min<uint32_t>(4u, p.M - i0);
-                    const BlockQ8_1* a_ptrs[4] = {
-                        a_q8_ptr + static_cast<std::size_t>(i0 + 0u) * nb_q8,
-                        a_q8_ptr + static_cast<std::size_t>(i0 + (mc > 1u ? 1u : 0u)) * nb_q8,
-                        a_q8_ptr + static_cast<std::size_t>(i0 + (mc > 2u ? 2u : 0u)) * nb_q8,
-                        a_q8_ptr + static_cast<std::size_t>(i0 + (mc > 3u ? 3u : 0u)) * nb_q8,
-                    };
-                    float d4x4[4][4];
-                    vec_dot_q8_1_4x4_dispatch(p.b_dtype, a_ptrs, mc, r0, r1, r2, r3, p.K, d4x4);
+                for (uint32_t i0 = 0; i0 < p.M; i0 += mb_tile) {
+                    const uint32_t mc = std::min<uint32_t>(mb_tile, p.M - i0);
+                    const BlockQ8_1* a_ptrs[16];
+                    for (uint32_t m = 0u; m < mc; ++m) {
+                        a_ptrs[m] = a_q8_ptr + static_cast<std::size_t>(i0 + m) * nb_q8;
+                    }
+                    float dmx4[16][4];
+                    (void)vec_dot_q8_1_quant_mx4_simd(p.b_dtype, a_ptrs, mc, r0, r1, r2, r3, p.K, dmx4);
                     for (uint32_t m = 0; m < mc; ++m) {
                         float* dst = c + static_cast<std::size_t>(i0 + m) * out_ldc + p.c_col_offset + j;
                         if (p.beta == 0.0f) {
-                            dst[0] = p.alpha * d4x4[m][0]; dst[1] = p.alpha * d4x4[m][1];
-                            dst[2] = p.alpha * d4x4[m][2]; dst[3] = p.alpha * d4x4[m][3];
+                            dst[0] = p.alpha * dmx4[m][0]; dst[1] = p.alpha * dmx4[m][1];
+                            dst[2] = p.alpha * dmx4[m][2]; dst[3] = p.alpha * dmx4[m][3];
                         } else {
-                            dst[0] = p.alpha * d4x4[m][0] + p.beta * dst[0];
-                            dst[1] = p.alpha * d4x4[m][1] + p.beta * dst[1];
-                            dst[2] = p.alpha * d4x4[m][2] + p.beta * dst[2];
-                            dst[3] = p.alpha * d4x4[m][3] + p.beta * dst[3];
+                            dst[0] = p.alpha * dmx4[m][0] + p.beta * dst[0];
+                            dst[1] = p.alpha * dmx4[m][1] + p.beta * dst[1];
+                            dst[2] = p.alpha * dmx4[m][2] + p.beta * dst[2];
+                            dst[3] = p.alpha * dmx4[m][3] + p.beta * dst[3];
                         }
                     }
                 }
