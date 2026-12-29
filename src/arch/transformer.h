@@ -587,6 +587,8 @@ private:
     friend struct TrunkRunner;
     friend struct HybridMoeRunner;
     friend struct StandardAttnRunner;
+    friend struct DenseFfnRunner;
+    friend struct MoeFfnRunner;
     friend struct Tp2TrunkRunner;
     friend struct ModelLoader;
     friend struct MtpTp2Runner;
