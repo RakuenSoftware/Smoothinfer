@@ -158,9 +158,11 @@ void ThreadPool::parallel_for_capped(std::size_t count, uint32_t max_threads,
     current_count_ = count;
     current_static_ = false;
     active_worker_cap_ = participants - 1u;
-    // Dynamic work-stealing tile size: ~4 tiles per participating core balances
-    // memory/compute latency without excessive atomic fetch_add contention.
-    current_tile_ = std::max<std::size_t>(1u, count / (participants * 4u));
+    // Guided work-stealing (step = max(1, remaining / (participants * 4))):
+    // preserves large contiguous tiles early for cache/prefetch locality while shrinking
+    // tail chunks down to 1 item to eliminate straggling on hybrid P+E cores (e.g. 14700K).
+    const std::size_t guided_div = participants * 4u;
+    current_guided_div_ = guided_div;
     next_item_.store(0, std::memory_order_relaxed);
     current_fn_ = &fn;
     remaining_.store(static_cast<uint32_t>(workers_.size()), std::memory_order_release);
@@ -171,31 +173,8 @@ void ThreadPool::parallel_for_capped(std::size_t count, uint32_t max_threads,
         generation_.notify_all();
     }
 
-    // Calling thread steals tiles alongside workers until all items are claimed.
-    while (true) {
-        const std::size_t begin = next_item_.fetch_add(current_tile_, std::memory_order_relaxed);
-        if (begin >= count) break;
-        const std::size_t end = std::min(count, begin + current_tile_);
-        fn(begin, end);
-    }
-
-    // Event-driven join with optional short active-spin + Dekker seq_cst guard.
-    uint32_t rem = remaining_.load(std::memory_order_acquire);
-    if (rem != 0u && active_spin_.load(std::memory_order_relaxed)) {
-        for (uint32_t sp = 0u; sp < 65536u && rem != 0u; ++sp) {
-            thread_pool_pause();
-            rem = remaining_.load(std::memory_order_acquire);
-        }
-    }
-    if (rem != 0u) {
-        caller_waiting_.store(true, std::memory_order_seq_cst);
-        rem = remaining_.load(std::memory_order_seq_cst);
-        while (rem != 0u) {
-            remaining_.wait(rem, std::memory_order_acquire);
-            rem = remaining_.load(std::memory_order_acquire);
-        }
-        caller_waiting_.store(false, std::memory_order_relaxed);
-    }
+    drain_guided(fn, count, guided_div);
+    wait_for_workers();
     current_fn_ = nullptr;
 }
 
@@ -222,6 +201,24 @@ void ThreadPool::parallel_for_static(std::size_t count,
     const std::size_t e0 = count / num_threads_;
     if (b0 < e0) fn(b0, e0);
 
+    wait_for_workers();
+    current_fn_ = nullptr;
+}
+
+void ThreadPool::drain_guided(const std::function<void(std::size_t, std::size_t)>& fn,
+                              std::size_t count, std::size_t guided_div) {
+    std::size_t cur = next_item_.load(std::memory_order_relaxed);
+    while (cur < count) {
+        const std::size_t step = std::max<std::size_t>(1u, (count - cur) / guided_div);
+        if (next_item_.compare_exchange_weak(cur, cur + step, std::memory_order_relaxed)) {
+            fn(cur, cur + step);
+            cur = next_item_.load(std::memory_order_relaxed);
+        }
+    }
+}
+
+void ThreadPool::wait_for_workers() {
+    // Event-driven join with optional short active-spin + Dekker seq_cst guard.
     uint32_t rem = remaining_.load(std::memory_order_acquire);
     if (rem != 0u && active_spin_.load(std::memory_order_relaxed)) {
         for (uint32_t sp = 0u; sp < 65536u && rem != 0u; ++sp) {
@@ -238,7 +235,6 @@ void ThreadPool::parallel_for_static(std::size_t count,
         }
         caller_waiting_.store(false, std::memory_order_relaxed);
     }
-    current_fn_ = nullptr;
 }
 
 void ThreadPool::worker_loop(std::size_t worker_idx) {
@@ -269,19 +265,14 @@ void ThreadPool::worker_loop(std::size_t worker_idx) {
 
         const auto* fn = current_fn_;
         const std::size_t count = current_count_;
-        const std::size_t tile = current_tile_;
+        const std::size_t guided_div = current_guided_div_;
         if (fn && count > 0) {
             if (current_static_) {
                 const std::size_t begin = (count * worker_idx) / num_threads_;
                 const std::size_t end   = (count * (worker_idx + 1u)) / num_threads_;
                 if (begin < end) (*fn)(begin, end);
             } else if (worker_idx <= active_worker_cap_) {
-                while (true) {
-                    const std::size_t begin = next_item_.fetch_add(tile, std::memory_order_relaxed);
-                    if (begin >= count) break;
-                    const std::size_t end = std::min(count, begin + tile);
-                    (*fn)(begin, end);
-                }
+                drain_guided(*fn, count, guided_div);
             }
         }
         if (remaining_.fetch_sub(1u, std::memory_order_seq_cst) == 1u) {
