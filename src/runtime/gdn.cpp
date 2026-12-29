@@ -12,6 +12,7 @@
 #endif
 
 #include "core/thread_pool.h"
+#include "smoothinfer/simd_math.h"
 
 namespace si {
 
@@ -622,6 +623,94 @@ void gdn_step_rows_ch_decay(float* S, uint32_t hv, uint32_t hk,
     }
 }
 
+#if SI_GDN_X86_64 && (defined(__GNUC__) || defined(__clang__))
+__attribute__((target("avx512f,fma")))
+void gdn_silu_inplace_avx512(float* y, uint32_t n) noexcept {
+    const __m512 one = _mm512_set1_ps(1.0f), neg1 = _mm512_set1_ps(-1.0f);
+    uint32_t i = 0u;
+    for (; i + 16u <= n; i += 16u) {
+        const __m512 x = _mm512_loadu_ps(y + i);
+        const __m512 r = _mm512_div_ps(x, _mm512_add_ps(one, si::simd::fast_exp_avx512(_mm512_mul_ps(x, neg1))));
+        _mm512_storeu_ps(y + i, r);
+    }
+    for (; i < n; ++i) y[i] = silu_f32(y[i]);
+}
+
+__attribute__((target("avx2,fma")))
+void gdn_silu_inplace_avx2(float* y, uint32_t n) noexcept {
+    const __m256 one = _mm256_set1_ps(1.0f), neg1 = _mm256_set1_ps(-1.0f);
+    uint32_t i = 0u;
+    for (; i + 8u <= n; i += 8u) {
+        const __m256 x = _mm256_loadu_ps(y + i);
+        const __m256 r = _mm256_div_ps(x, _mm256_add_ps(one, si::simd::fast_exp_avx2(_mm256_mul_ps(x, neg1))));
+        _mm256_storeu_ps(y + i, r);
+    }
+    for (; i < n; ++i) y[i] = silu_f32(y[i]);
+}
+
+__attribute__((target("avx512f,fma")))
+void gdn_gate_mul_avx512(float* oh, const float* zh, const float* nw, float inv_rms,
+                         uint32_t n, bool sigmoid_gate) noexcept {
+    const __m512 one = _mm512_set1_ps(1.0f), neg1 = _mm512_set1_ps(-1.0f), vinv = _mm512_set1_ps(inv_rms);
+    uint32_t i = 0u;
+    for (; i + 16u <= n; i += 16u) {
+        __m512 o = _mm512_loadu_ps(oh + i);
+        if (nw) o = _mm512_mul_ps(_mm512_mul_ps(o, vinv), _mm512_loadu_ps(nw + i));
+        const __m512 z = _mm512_loadu_ps(zh + i);
+        const __m512 num = sigmoid_gate ? one : z;
+        const __m512 g = _mm512_div_ps(num, _mm512_add_ps(one, si::simd::fast_exp_avx512(_mm512_mul_ps(z, neg1))));
+        _mm512_storeu_ps(oh + i, _mm512_mul_ps(o, g));
+    }
+    for (; i < n; ++i) {
+        float o = nw ? (oh[i] * inv_rms * nw[i]) : oh[i];
+        oh[i] = o * (sigmoid_gate ? sigmoid_f32(zh[i]) : silu_f32(zh[i]));
+    }
+}
+
+__attribute__((target("avx2,fma")))
+void gdn_gate_mul_avx2(float* oh, const float* zh, const float* nw, float inv_rms,
+                       uint32_t n, bool sigmoid_gate) noexcept {
+    const __m256 one = _mm256_set1_ps(1.0f), neg1 = _mm256_set1_ps(-1.0f), vinv = _mm256_set1_ps(inv_rms);
+    uint32_t i = 0u;
+    for (; i + 8u <= n; i += 8u) {
+        __m256 o = _mm256_loadu_ps(oh + i);
+        if (nw) o = _mm256_mul_ps(_mm256_mul_ps(o, vinv), _mm256_loadu_ps(nw + i));
+        const __m256 z = _mm256_loadu_ps(zh + i);
+        const __m256 num = sigmoid_gate ? one : z;
+        const __m256 g = _mm256_div_ps(num, _mm256_add_ps(one, si::simd::fast_exp_avx2(_mm256_mul_ps(z, neg1))));
+        _mm256_storeu_ps(oh + i, _mm256_mul_ps(o, g));
+    }
+    for (; i < n; ++i) {
+        float o = nw ? (oh[i] * inv_rms * nw[i]) : oh[i];
+        oh[i] = o * (sigmoid_gate ? sigmoid_f32(zh[i]) : silu_f32(zh[i]));
+    }
+}
+#endif
+
+inline void gdn_silu_inplace_f32(float* y, uint32_t n, int simd_tier) noexcept {
+#if SI_GDN_X86_64 && (defined(__GNUC__) || defined(__clang__))
+    if (simd_tier == 2) { gdn_silu_inplace_avx512(y, n); return; }
+    if (simd_tier == 1) { gdn_silu_inplace_avx2(y, n); return; }
+#else
+    (void)simd_tier;
+#endif
+    for (uint32_t i = 0u; i < n; ++i) y[i] = silu_f32(y[i]);
+}
+
+inline void gdn_gate_mul_f32(float* oh, const float* zh, const float* nw, float inv_rms,
+                             uint32_t n, bool sigmoid_gate, int simd_tier) noexcept {
+#if SI_GDN_X86_64 && (defined(__GNUC__) || defined(__clang__))
+    if (simd_tier == 2) { gdn_gate_mul_avx512(oh, zh, nw, inv_rms, n, sigmoid_gate); return; }
+    if (simd_tier == 1) { gdn_gate_mul_avx2(oh, zh, nw, inv_rms, n, sigmoid_gate); return; }
+#else
+    (void)simd_tier;
+#endif
+    for (uint32_t i = 0u; i < n; ++i) {
+        float o = nw ? (oh[i] * inv_rms * nw[i]) : oh[i];
+        oh[i] = o * (sigmoid_gate ? sigmoid_f32(zh[i]) : silu_f32(zh[i]));
+    }
+}
+
 inline void apply_output_gate_norm(float* oh, uint32_t hv, uint32_t t, uint32_t vh,
                                    uint32_t n_v_heads, const GdnStepInputs& in, int simd_tier) noexcept {
     const std::size_t z_stride = in.z_stride ? static_cast<std::size_t>(in.z_stride)
@@ -629,9 +718,7 @@ inline void apply_output_gate_norm(float* oh, uint32_t hv, uint32_t t, uint32_t 
     if (in.gate_before_norm) {
         if (in.z_gate) {
             const float* zh = in.z_gate + static_cast<std::size_t>(t) * z_stride + static_cast<std::size_t>(vh) * hv;
-            for (uint32_t iv = 0; iv < hv; ++iv) {
-                oh[iv] *= in.sigmoid_gate ? sigmoid_f32(zh[iv]) : silu_f32(zh[iv]);
-            }
+            gdn_gate_mul_f32(oh, zh, nullptr, 1.0f, hv, in.sigmoid_gate, simd_tier);
         }
         const float ss = gdn_dot_f32(oh, oh, hv, simd_tier);
         const float inv_rms = 1.0f / std::sqrt(ss / static_cast<float>(hv) + in.norm_eps);
@@ -643,19 +730,17 @@ inline void apply_output_gate_norm(float* oh, uint32_t hv, uint32_t t, uint32_t 
         }
         return;
     }
+    float inv_rms = 1.0f;
     if (in.norm_weight) {
         const float ss = gdn_dot_f32(oh, oh, hv, simd_tier);
-        const float inv_rms = 1.0f / std::sqrt(ss / static_cast<float>(hv) + in.norm_eps);
-        for (uint32_t iv = 0; iv < hv; ++iv) {
-            oh[iv] = oh[iv] * inv_rms * in.norm_weight[iv];
-        }
+        inv_rms = 1.0f / std::sqrt(ss / static_cast<float>(hv) + in.norm_eps);
     }
     if (in.z_gate) {
         const float* zh = in.z_gate + static_cast<std::size_t>(t) * z_stride + static_cast<std::size_t>(vh) * hv;
-        if (in.sigmoid_gate) {
-            for (uint32_t iv = 0; iv < hv; ++iv) oh[iv] *= sigmoid_f32(zh[iv]);
-        } else {
-            for (uint32_t iv = 0; iv < hv; ++iv) oh[iv] *= silu_f32(zh[iv]);
+        gdn_gate_mul_f32(oh, zh, in.norm_weight, inv_rms, hv, in.sigmoid_gate, simd_tier);
+    } else if (in.norm_weight) {
+        for (uint32_t iv = 0; iv < hv; ++iv) {
+            oh[iv] = oh[iv] * inv_rms * in.norm_weight[iv];
         }
     }
 }
@@ -674,50 +759,62 @@ void prepare_qkv_conv_norm(float* conv_state, uint32_t conv_dim, uint32_t conv_k
     const uint32_t qkv_stride = in.qkv_stride ? in.qkv_stride : conv_dim;
     const float q_scale = 1.0f / std::sqrt(static_cast<float>(hk));
 
-    // Unit-stride t-outer, c-inner loop eliminates 48 KB page/TLB striding on in.qkv & q/k/v outputs!
+    const int simd_tier = gdn_simd_tier();
+    // Unit-stride t-outer, contiguous-span conv1d + SIMD SiLU (eliminates per-channel Q/K/V branch
+    // and scalar libm expf() bottleneck across conv_dim * T_len elements).
     auto conv_slice = [&](std::size_t c_begin, std::size_t c_end) {
         const bool has_w = (in.conv_weight != nullptr);
         const bool has_b = (in.conv_bias != nullptr);
+        const std::size_t q_end = q_dim;
+        const std::size_t k_end = static_cast<std::size_t>(q_dim) + k_dim;
+        auto run_span = [&](std::size_t s0, std::size_t s1, const float* x_row, float* dst) {
+            if (s0 >= s1) return;
+            const uint32_t len = static_cast<uint32_t>(s1 - s0);
+            if (!has_w) {
+                std::memcpy(dst, x_row + s0, static_cast<std::size_t>(len) * sizeof(float));
+            } else if (W == 4u && !has_b) {
+                float* ch_hist = conv_state + s0 * 3u;
+                const float* w_c = in.conv_weight + s0 * 4u;
+                const float* xp = x_row + s0;
+                for (uint32_t i = 0u; i < len; ++i, ch_hist += 3u, w_c += 4u) {
+                    const float x_val = xp[i];
+                    const float h0 = ch_hist[0], h1 = ch_hist[1], h2 = ch_hist[2];
+                    dst[i] = h0 * w_c[0] + h1 * w_c[1] + h2 * w_c[2] + x_val * w_c[3];
+                    ch_hist[0] = h1; ch_hist[1] = h2; ch_hist[2] = x_val;
+                }
+            } else {
+                for (std::size_t c = s0; c < s1; ++c) {
+                    const float x_val = x_row[c];
+                    float* ch_hist = conv_state + c * hist_len;
+                    const float* w_c = in.conv_weight + c * W;
+                    float acc = has_b ? in.conv_bias[c] : 0.0f;
+                    for (uint32_t j = 0; j + 1u < W; ++j) acc += ch_hist[j] * w_c[j];
+                    acc += x_val * w_c[W - 1u];
+                    if (W > 1u) {
+                        for (uint32_t j = 0; j + 1u < hist_len; ++j) ch_hist[j] = ch_hist[j + 1u];
+                        ch_hist[hist_len - 1u] = x_val;
+                    }
+                    dst[c - s0] = acc;
+                }
+            }
+            gdn_silu_inplace_f32(dst, len, simd_tier);
+        };
         for (uint32_t t = 0; t < T_len; ++t) {
             const float* x_row = in.qkv + static_cast<std::size_t>(t) * qkv_stride;
             float* q_row = q_all + static_cast<std::size_t>(t) * q_dim;
             float* k_row = k_all + static_cast<std::size_t>(t) * k_dim;
             float* v_row = v_all + static_cast<std::size_t>(t) * v_dim;
-            for (std::size_t c = c_begin; c < c_end; ++c) {
-                const float x_val = x_row[c];
-                float val = x_val;
-                if (has_w) {
-                    float* ch_hist = conv_state + c * hist_len;
-                    const float* w_c = in.conv_weight + c * W;
-                    const float bias = has_b ? in.conv_bias[c] : 0.0f;
-                    if (W == 4u) {
-                        const float h0 = ch_hist[0], h1 = ch_hist[1], h2 = ch_hist[2];
-                        val = bias + h0 * w_c[0] + h1 * w_c[1] + h2 * w_c[2] + x_val * w_c[3];
-                        ch_hist[0] = h1; ch_hist[1] = h2; ch_hist[2] = x_val;
-                    } else {
-                        float acc = bias;
-                        for (uint32_t j = 0; j + 1u < W; ++j) acc += ch_hist[j] * w_c[j];
-                        acc += x_val * w_c[W - 1u];
-                        if (W > 1u) {
-                            for (uint32_t j = 0; j + 1u < hist_len; ++j) ch_hist[j] = ch_hist[j + 1u];
-                            ch_hist[hist_len - 1u] = x_val;
-                        }
-                        val = acc;
-                    }
-                }
-                val = silu_f32(val);
-                if (c < q_dim) {
-                    q_row[c] = val;
-                } else if (c < q_dim + k_dim) {
-                    k_row[c - q_dim] = val;
-                } else {
-                    v_row[c - q_dim - k_dim] = val;
-                }
-            }
+            const std::size_t qs0 = c_begin;
+            const std::size_t qs1 = std::min(c_end, q_end);
+            if (qs0 < qs1) run_span(qs0, qs1, x_row, q_row + qs0);
+            const std::size_t ks0 = std::max(c_begin, q_end);
+            const std::size_t ks1 = std::min(c_end, k_end);
+            if (ks0 < ks1) run_span(ks0, ks1, x_row, k_row + (ks0 - q_end));
+            const std::size_t vs0 = std::max(c_begin, k_end);
+            const std::size_t vs1 = c_end;
+            if (vs0 < vs1) run_span(vs0, vs1, x_row, v_row + (vs0 - k_end));
         }
     };
-
-    const int simd_tier = gdn_simd_tier();
     auto norm_slice = [&](std::size_t b, std::size_t e) {
         for (std::size_t idx = b; idx < e; ++idx) {
             const std::size_t t = idx / nk;
