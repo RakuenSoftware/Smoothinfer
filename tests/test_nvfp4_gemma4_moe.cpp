@@ -3278,7 +3278,7 @@ int main() {
                         out[m * N + n] = static_cast<float>(acc);
                     }
             };
-            for (const uint32_t M : {1u, 2u, 3u, 6u, 11u, 15u, 16u}) {
+            for (const uint32_t M : {1u, 2u, 3u, 6u, 11u, 15u, 16u, 132u}) {
                 auto x = rand_f32(static_cast<std::size_t>(M) * H);
                 auto xb = cuda->allocate(x.size() * 4u, si::MemDomain::DeviceLocal);
                 auto gb = cuda->allocate(static_cast<std::size_t>(M) * FF * 4u, si::MemDomain::DeviceLocal);
@@ -3359,7 +3359,7 @@ int main() {
                     }
                 }
             }
-            std::cout << "  [OK] CUDA planar NVFP4 small-M crossover (M=1,2,3,6,11,15,16 op_gemm/multi/qkv/silu_mul_gemm) parity\n";
+            std::cout << "  [OK] CUDA planar NVFP4 crossover (M=1,2,3,6,11,15,16,132 op_gemm/multi/qkv/silu_mul_gemm) parity\n";
         }
         std::cout << "  [OK] CUDA fused Q8_0/Q4_K Gate+Up+reuse_a_preq, Q8_0/Q4_K(+Q6_K V) QKV, MoE Router+TopK (E=128/256, EP), unified Q8_0 MMA/WMMA & reg-cached PostNormAddRMSNorm parity\n";
     }
