@@ -108,7 +108,7 @@ void print_usage() {
         << "  --prompt <text>       Prompt text for CLI inference\n"
         << "  --max-tokens <N>      Maximum tokens to generate (default: 64)\n"
         << "  --max-seq-len <N>     Maximum KV cache sequence length (default: 2048)\n"
-        << "  --kv-dtype <fmt>      KV cache quantization: f32, f16, i8, i6r, i4r, nvfp4 (default: f32)\n"
+        << "  --kv-dtype <fmt>      KV cache quantization: f32, f16, i8, i6r, i4r, fp8, mxfp8, mxfp4, nvfp4 (default: f32)\n"
         << "  --lora <path>         Attach & activate a hot-swappable PEFT LoRA adapter\n"
         << "  --lora-merge          Permanently fold --lora weights into base weights (0 overhead)\n"
         << "  --cvec <spec>         Attach control vector: <path>[:<scale>[:project|add]]\n"
@@ -541,7 +541,7 @@ int main(int argc, char** argv) {
         } else if (arg == "--kv-dtype" && i + 1 < argc) {
             const std::string kv_s = argv[++i];
             if (!si::parse_kv_dtype(kv_s, kv_dtype)) {
-                std::cerr << "Invalid --kv-dtype '" << kv_s << "' (expected f32, f16, i8, i6r, or i4r)\n";
+                std::cerr << "Invalid --kv-dtype '" << kv_s << "' (expected f32, f16, i8, i6r, i4r, fp8, mxfp8, mxfp4, or nvfp4)\n";
                 return 2;
             }
         } else if (arg == "--lora" && i + 1 < argc) {
@@ -565,7 +565,7 @@ int main(int argc, char** argv) {
         } else if (arg == "--ref-kv-dtype" && i + 1 < argc) {
             const std::string kv_s = argv[++i];
             if (!si::parse_kv_dtype(kv_s, ref_kv_dtype)) {
-                std::cerr << "Invalid --ref-kv-dtype '" << kv_s << "' (expected f32, f16, i8, or i4r)\n";
+                std::cerr << "Invalid --ref-kv-dtype '" << kv_s << "' (expected f32, f16, i8, i6r, i4r, fp8, mxfp8, mxfp4, or nvfp4)\n";
                 return 2;
             }
         } else if (arg == "--temp" && i + 1 < argc) {

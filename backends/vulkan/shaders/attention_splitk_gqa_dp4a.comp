@@ -1,0 +1,512 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_integer_dot_product : require
+
+// Direct Zero-FP16/FP32-Dequant DP4A Split-K GQA FlashDecoding Stage 1 (8-Wave Cooperative LDS)
+// Supports NVFP4 (5), FP8 (6), MXFP8 (7), MXFP4 (8) across HD = 64/128/256/512 and ANY GQA ratio!
+// - 8 Wave32 subgroups (256 threads) share 1 KV head in LDS -> K & V loaded & unpacked ONCE for up to 16 Q heads!
+// - Specialized on (HD, KV_DT, GQA_GT8) so RADV dead-code-eliminates unused formats and minimizes VGPRs.
+// - Single-pass 8-bit dotPacked4x8EXT for standard scaled attention (15-bit split Q gated to scale > 0.25).
+layout(local_size_x = 32, local_size_y = 8, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint HD      = 128u;
+layout(constant_id = 1) const uint KV_DT   = 5u;
+layout(constant_id = 2) const uint GQA_GT8 = 0u;
+
+layout(set = 0, binding = 0) readonly buffer BufQ { float Q[]; };
+layout(set = 0, binding = 1) readonly buffer BufK { uint K[]; };
+layout(set = 0, binding = 2) readonly buffer BufV { uint V[]; };
+layout(set = 0, binding = 3) writeonly buffer BufPartialO { float PartialO[]; };
+layout(set = 0, binding = 4) writeonly buffer BufPartialML { float PartialML[]; };
+
+layout(push_constant) uniform Push {
+    uint min_kv;
+    uint max_kv;
+    uint n_heads;
+    uint n_kv_heads;
+    uint head_dim;
+    uint num_splits;
+    float scale;
+    float logit_softcap;
+    uint kv_dtype;
+    uint sliding_window;
+    uint causal;
+    uint seq_kv;
+} pc;
+
+#include "quant_common.glsl"
+
+const uint EPL      = HD >> 5u;             // 2, 4, 8, 16
+const uint QWORDS   = (EPL + 3u) >> 2u;     // 1, 1, 2, 4
+const uint SC_W16   = (((HD + 15u) >> 4u) + 3u) >> 2u;
+const uint SC_W32   = (((HD + 31u) >> 5u) + 3u) >> 2u;
+const uint BLKS     = (KV_DT == 5u) ? (HD >> 4u) : ((KV_DT == 8u) ? (HD >> 5u) : 1u);
+const uint EFF_COLS = (KV_DT == 6u || KV_DT == 7u) ? 32u : BLKS;
+const uint WORDS_S  = 32u * QWORDS;
+
+shared uint  s_K[8u * WORDS_S];
+shared uint  s_V[8u * WORDS_S];
+shared float s_keff[8u * EFF_COLS];
+shared float s_veff[8u * EFF_COLS];
+
+void unpack_k_to_lds(uint kv_base_w, uint warp, uint lane, uint d0) {
+    uint dst_off = warp * WORDS_S;
+    uint eff_off = warp * EFF_COLS;
+    if (KV_DT == 5u) {
+        uint hdr = (lane <= SC_W16) ? K[kv_base_w + lane] : 0u;
+        float hsc = uintBitsToFloat(subgroupShuffle(hdr, 0u)) * 0.5;
+        if (lane < BLKS) {
+            uint fp8 = (subgroupShuffle(hdr, 1u + (lane >> 2u)) >> ((lane & 3u) * 8u)) & 0xFFu;
+            s_keff[eff_off + lane] = hsc * fp8_e4m3_pos_to_f32(fp8);
+        }
+        uint dat = kv_base_w + 1u + SC_W16;
+        if (EPL == 16u) {
+            uint a, b, c, d;
+            kv_e2m1x8_to_i8x8(K[dat + lane * 2u + 0u], a, b);
+            kv_e2m1x8_to_i8x8(K[dat + lane * 2u + 1u], c, d);
+            s_K[dst_off + lane * 4u + 0u] = a; s_K[dst_off + lane * 4u + 1u] = b;
+            s_K[dst_off + lane * 4u + 2u] = c; s_K[dst_off + lane * 4u + 3u] = d;
+        } else if (EPL == 8u) {
+            uint a, b;
+            kv_e2m1x8_to_i8x8(K[dat + lane], a, b);
+            s_K[dst_off + lane * 2u + 0u] = a; s_K[dst_off + lane * 2u + 1u] = b;
+        } else if (EPL == 4u) {
+            if (lane < 16u) {
+                uint a, b;
+                kv_e2m1x8_to_i8x8(K[dat + lane], a, b);
+                s_K[dst_off + lane * 2u + 0u] = a; s_K[dst_off + lane * 2u + 1u] = b;
+            }
+        } else {
+            if (lane < 8u) {
+                uint a, b;
+                kv_e2m1x8_to_i8x8(K[dat + lane], a, b);
+                s_K[dst_off + lane * 4u + 0u] = a & 0x0000FFFFu;
+                s_K[dst_off + lane * 4u + 1u] = (a >> 16u) & 0x0000FFFFu;
+                s_K[dst_off + lane * 4u + 2u] = b & 0x0000FFFFu;
+                s_K[dst_off + lane * 4u + 3u] = (b >> 16u) & 0x0000FFFFu;
+            }
+        }
+    } else if (KV_DT == 8u) {
+        uint hdr = (lane < SC_W32) ? K[kv_base_w + lane] : 0u;
+        if (lane < BLKS) {
+            uint ue = (subgroupShuffle(hdr, lane >> 2u) >> ((lane & 3u) * 8u)) & 0xFFu;
+            s_keff[eff_off + lane] = 0.5 * kv_ue8m0_to_f32(ue);
+        }
+        uint dat = kv_base_w + SC_W32;
+        if (EPL == 16u) {
+            uint a, b, c, d;
+            kv_e2m1x8_to_i8x8(K[dat + lane * 2u + 0u], a, b);
+            kv_e2m1x8_to_i8x8(K[dat + lane * 2u + 1u], c, d);
+            s_K[dst_off + lane * 4u + 0u] = a; s_K[dst_off + lane * 4u + 1u] = b;
+            s_K[dst_off + lane * 4u + 2u] = c; s_K[dst_off + lane * 4u + 3u] = d;
+        } else if (EPL == 8u) {
+            uint a, b;
+            kv_e2m1x8_to_i8x8(K[dat + lane], a, b);
+            s_K[dst_off + lane * 2u + 0u] = a; s_K[dst_off + lane * 2u + 1u] = b;
+        } else if (EPL == 4u) {
+            if (lane < 16u) {
+                uint a, b;
+                kv_e2m1x8_to_i8x8(K[dat + lane], a, b);
+                s_K[dst_off + lane * 2u + 0u] = a; s_K[dst_off + lane * 2u + 1u] = b;
+            }
+        } else {
+            if (lane < 8u) {
+                uint a, b;
+                kv_e2m1x8_to_i8x8(K[dat + lane], a, b);
+                s_K[dst_off + lane * 4u + 0u] = a & 0x0000FFFFu;
+                s_K[dst_off + lane * 4u + 1u] = (a >> 16u) & 0x0000FFFFu;
+                s_K[dst_off + lane * 4u + 2u] = b & 0x0000FFFFu;
+                s_K[dst_off + lane * 4u + 3u] = (b >> 16u) & 0x0000FFFFu;
+            }
+        }
+    } else {
+        float base_sc;
+        uint dat;
+        if (KV_DT == 6u) {
+            uint h0 = (lane == 0u) ? K[kv_base_w] : 0u;
+            base_sc = uintBitsToFloat(subgroupShuffle(h0, 0u));
+            dat = kv_base_w + 1u;
+        } else {
+            uint hdr = (lane < SC_W32) ? K[kv_base_w + lane] : 0u;
+            uint blk = d0 >> 5u;
+            uint ue  = (subgroupShuffle(hdr, blk >> 2u) >> ((blk & 3u) * 8u)) & 0xFFu;
+            base_sc = kv_ue8m0_to_f32(ue);
+            dat = kv_base_w + SC_W32;
+        }
+        uint emax = 1u;
+        if (EPL >= 4u) {
+            uint raw[QWORDS];
+            for (uint q = 0u; q < QWORDS; ++q) {
+                raw[q] = K[dat + lane * QWORDS + q];
+                emax = max(emax, kv_fp8x4_max_exp(raw[q]));
+            }
+            for (uint q = 0u; q < QWORDS; ++q) {
+                s_K[dst_off + lane * QWORDS + q] = kv_fp8x4_to_i8x4(raw[q], emax);
+            }
+        } else {
+            uint pk = (K[dat + (lane >> 1u)] >> ((lane & 1u) * 16u)) & 0x0000FFFFu;
+            emax = max(1u, kv_fp8x4_max_exp(pk));
+            s_K[dst_off + lane] = kv_fp8x4_to_i8x4(pk, emax) & 0x0000FFFFu;
+        }
+        s_keff[eff_off + lane] = base_sc * kv_exp_eff_to_scale(emax);
+    }
+}
+
+void unpack_v_to_lds(uint kv_base_w, uint warp, uint lane, uint d0) {
+    uint dst_off = warp * WORDS_S;
+    uint eff_off = warp * EFF_COLS;
+    if (KV_DT == 5u) {
+        uint hdr = (lane <= SC_W16) ? V[kv_base_w + lane] : 0u;
+        float hsc = uintBitsToFloat(subgroupShuffle(hdr, 0u)) * 0.5;
+        if (lane < BLKS) {
+            uint fp8 = (subgroupShuffle(hdr, 1u + (lane >> 2u)) >> ((lane & 3u) * 8u)) & 0xFFu;
+            s_veff[eff_off + lane] = hsc * fp8_e4m3_pos_to_f32(fp8);
+        }
+        uint dat = kv_base_w + 1u + SC_W16;
+        if (EPL == 16u) {
+            uint a, b, c, d;
+            kv_e2m1x8_to_i8x8(V[dat + lane * 2u + 0u], a, b);
+            kv_e2m1x8_to_i8x8(V[dat + lane * 2u + 1u], c, d);
+            s_V[dst_off + lane * 4u + 0u] = a; s_V[dst_off + lane * 4u + 1u] = b;
+            s_V[dst_off + lane * 4u + 2u] = c; s_V[dst_off + lane * 4u + 3u] = d;
+        } else if (EPL == 8u) {
+            uint a, b;
+            kv_e2m1x8_to_i8x8(V[dat + lane], a, b);
+            s_V[dst_off + lane * 2u + 0u] = a; s_V[dst_off + lane * 2u + 1u] = b;
+        } else if (EPL == 4u) {
+            if (lane < 16u) {
+                uint a, b;
+                kv_e2m1x8_to_i8x8(V[dat + lane], a, b);
+                s_V[dst_off + lane * 2u + 0u] = a; s_V[dst_off + lane * 2u + 1u] = b;
+            }
+        } else {
+            if (lane < 8u) {
+                uint a, b;
+                kv_e2m1x8_to_i8x8(V[dat + lane], a, b);
+                s_V[dst_off + lane * 4u + 0u] = a & 0x0000FFFFu;
+                s_V[dst_off + lane * 4u + 1u] = (a >> 16u) & 0x0000FFFFu;
+                s_V[dst_off + lane * 4u + 2u] = b & 0x0000FFFFu;
+                s_V[dst_off + lane * 4u + 3u] = (b >> 16u) & 0x0000FFFFu;
+            }
+        }
+    } else if (KV_DT == 8u) {
+        uint hdr = (lane < SC_W32) ? V[kv_base_w + lane] : 0u;
+        if (lane < BLKS) {
+            uint ue = (subgroupShuffle(hdr, lane >> 2u) >> ((lane & 3u) * 8u)) & 0xFFu;
+            s_veff[eff_off + lane] = 0.5 * kv_ue8m0_to_f32(ue);
+        }
+        uint dat = kv_base_w + SC_W32;
+        if (EPL == 16u) {
+            uint a, b, c, d;
+            kv_e2m1x8_to_i8x8(V[dat + lane * 2u + 0u], a, b);
+            kv_e2m1x8_to_i8x8(V[dat + lane * 2u + 1u], c, d);
+            s_V[dst_off + lane * 4u + 0u] = a; s_V[dst_off + lane * 4u + 1u] = b;
+            s_V[dst_off + lane * 4u + 2u] = c; s_V[dst_off + lane * 4u + 3u] = d;
+        } else if (EPL == 8u) {
+            uint a, b;
+            kv_e2m1x8_to_i8x8(V[dat + lane], a, b);
+            s_V[dst_off + lane * 2u + 0u] = a; s_V[dst_off + lane * 2u + 1u] = b;
+        } else if (EPL == 4u) {
+            if (lane < 16u) {
+                uint a, b;
+                kv_e2m1x8_to_i8x8(V[dat + lane], a, b);
+                s_V[dst_off + lane * 2u + 0u] = a; s_V[dst_off + lane * 2u + 1u] = b;
+            }
+        } else {
+            if (lane < 8u) {
+                uint a, b;
+                kv_e2m1x8_to_i8x8(V[dat + lane], a, b);
+                s_V[dst_off + lane * 4u + 0u] = a & 0x0000FFFFu;
+                s_V[dst_off + lane * 4u + 1u] = (a >> 16u) & 0x0000FFFFu;
+                s_V[dst_off + lane * 4u + 2u] = b & 0x0000FFFFu;
+                s_V[dst_off + lane * 4u + 3u] = (b >> 16u) & 0x0000FFFFu;
+            }
+        }
+    } else {
+        float base_sc;
+        uint dat;
+        if (KV_DT == 6u) {
+            uint h0 = (lane == 0u) ? V[kv_base_w] : 0u;
+            base_sc = uintBitsToFloat(subgroupShuffle(h0, 0u));
+            dat = kv_base_w + 1u;
+        } else {
+            uint hdr = (lane < SC_W32) ? V[kv_base_w + lane] : 0u;
+            uint blk = d0 >> 5u;
+            uint ue  = (subgroupShuffle(hdr, blk >> 2u) >> ((blk & 3u) * 8u)) & 0xFFu;
+            base_sc = kv_ue8m0_to_f32(ue);
+            dat = kv_base_w + SC_W32;
+        }
+        uint emax = 1u;
+        if (EPL >= 4u) {
+            uint raw[QWORDS];
+            for (uint q = 0u; q < QWORDS; ++q) {
+                raw[q] = V[dat + lane * QWORDS + q];
+                emax = max(emax, kv_fp8x4_max_exp(raw[q]));
+            }
+            for (uint q = 0u; q < QWORDS; ++q) {
+                s_V[dst_off + lane * QWORDS + q] = kv_fp8x4_to_i8x4(raw[q], emax);
+            }
+        } else {
+            uint pk = (V[dat + (lane >> 1u)] >> ((lane & 1u) * 16u)) & 0x0000FFFFu;
+            emax = max(1u, kv_fp8x4_max_exp(pk));
+            s_V[dst_off + lane] = kv_fp8x4_to_i8x4(pk, emax) & 0x0000FFFFu;
+        }
+        s_veff[eff_off + lane] = base_sc * kv_exp_eff_to_scale(emax);
+    }
+}
+
+void quant_q_lane(uint q_base, bool hi_prec_q, out uint q_hi[QWORDS], out uint q_lo[QWORDS], out float q_sc) {
+    float q_tmp[EPL];
+    float am = 0.0;
+    for (uint e = 0u; e < EPL; ++e) {
+        float v = Q[q_base + e];
+        q_tmp[e] = v;
+        am = max(am, abs(v));
+    }
+    float qs = am * (1.0 / 127.0);
+    float inv = (qs > 0.0) ? (1.0 / qs) : 0.0;
+    float inv_lo = inv * 128.0;
+    q_sc = qs;
+    for (uint q = 0u; q < QWORDS; ++q) {
+        uint ph = 0u, pl = 0u;
+        for (uint j = 0u; j < 4u; ++j) {
+            uint e = q * 4u + j;
+            if (e < EPL) {
+                float v = q_tmp[e];
+                int hi = clamp(int(round(v * inv)), -127, 127);
+                ph |= (uint(hi) & 0xFFu) << (j * 8u);
+                if (hi_prec_q) {
+                    int lo = clamp(int(round((v - float(hi) * qs) * inv_lo)), -127, 127);
+                    pl |= (uint(lo) & 0xFFu) << (j * 8u);
+                }
+            }
+        }
+        q_hi[q] = ph;
+        q_lo[q] = pl;
+    }
+}
+
+void main() {
+    uint h_grp = gl_WorkGroupID.x;
+    uint sp    = gl_WorkGroupID.y;
+    uint qi    = gl_WorkGroupID.z;
+    if (sp >= pc.num_splits) return;
+
+    uint lane = gl_LocalInvocationID.x;
+    uint warp = gl_LocalInvocationID.y;
+    uint d0   = lane * EPL;
+
+    uint gqa = pc.n_heads / pc.n_kv_heads;
+    uint heads_per_wg = (GQA_GT8 != 0u) ? 16u : 8u;
+    uint wgs_per_kvh  = (gqa + heads_per_wg - 1u) / heads_per_wg;
+    uint kv_h         = h_grp / wgs_per_kvh;
+    uint gh_base      = (h_grp % wgs_per_kvh) * heads_per_wg;
+    if (kv_h >= pc.n_kv_heads) return;
+
+    bool has_h0 = (gh_base + warp < gqa);
+    bool has_h1 = (GQA_GT8 != 0u) && (gh_base + warp + 8u < gqa);
+    uint h0     = kv_h * gqa + gh_base + warp;
+    uint h1     = h0 + 8u;
+
+    uint eff_max = (pc.causal != 0u) ? min(pc.seq_kv, pc.max_kv + qi) : pc.max_kv;
+    uint eff_min = (pc.sliding_window > 0u && eff_max > pc.sliding_window) ? (eff_max - pc.sliding_window) : pc.min_kv;
+    uint span    = (eff_max > eff_min) ? (eff_max - eff_min) : 0u;
+    uint chunk   = (span + pc.num_splits - 1u) / pc.num_splits;
+    uint k_start = eff_min + sp * chunk;
+    uint k_end   = min(eff_max, k_start + chunk);
+    uint q_off    = qi * pc.n_heads * HD;
+    uint slot_off = qi * pc.n_heads * pc.num_splits;
+
+    if (k_start >= k_end) {
+        if (lane == 0u) {
+            if (has_h0) {
+                uint sl0 = slot_off + h0 * pc.num_splits + sp;
+                PartialML[sl0 * 2u + 0u] = -3.402823466e+38;
+                PartialML[sl0 * 2u + 1u] = 0.0;
+            }
+            if (GQA_GT8 != 0u && has_h1) {
+                uint sl1 = slot_off + h1 * pc.num_splits + sp;
+                PartialML[sl1 * 2u + 0u] = -3.402823466e+38;
+                PartialML[sl1 * 2u + 1u] = 0.0;
+            }
+        }
+        return;
+    }
+
+    bool hi_prec_q = (pc.scale > 0.25);
+    uint  q0_hi[QWORDS], q0_lo[QWORDS];
+    uint  q1_hi[QWORDS], q1_lo[QWORDS];
+    float q0_sc = 0.0, q1_sc = 0.0;
+    float o0[EPL], o1[EPL];
+    float m0 = -3.402823466e+38, l0 = 0.0;
+    float m1 = -3.402823466e+38, l1 = 0.0;
+
+    for (uint e = 0u; e < EPL; ++e) {
+        o0[e] = 0.0;
+        if (GQA_GT8 != 0u) o1[e] = 0.0;
+    }
+    if (has_h0) quant_q_lane(q_off + h0 * HD + d0, hi_prec_q, q0_hi, q0_lo, q0_sc);
+    if (GQA_GT8 != 0u && has_h1) quant_q_lane(q_off + h1 * HD + d0, hi_prec_q, q1_hi, q1_lo, q1_sc);
+
+    uint h_words = kv_head_words(KV_DT, HD);
+    bool use_softcap = (pc.logit_softcap > 0.0);
+    const float kLog2E = 1.4426950408889634;
+    const float kLn2   = 0.6931471805599453;
+    float scale_l2 = use_softcap ? pc.scale : (pc.scale * kLog2E);
+    uint eff_col = (KV_DT == 5u) ? (d0 >> 4u) : ((KV_DT == 8u) ? (d0 >> 5u) : lane);
+
+    // 8-token tiled cooperative LDS direct-integer DP4A loop (ZERO FP16/FP32 dequant!)
+    for (uint t0 = k_start; t0 < k_end; t0 += 8u) {
+        uint tile_n = min(8u, k_end - t0);
+        if (warp < tile_n) {
+            uint kv_base_w = ((t0 + warp) * pc.n_kv_heads + kv_h) * h_words;
+            unpack_k_to_lds(kv_base_w, warp, lane, d0);
+            unpack_v_to_lds(kv_base_w, warp, lane, d0);
+        }
+        barrier();
+
+        if (has_h0) {
+            float s0_arr[8], s1_arr[8];
+            float rmax0 = -3.402823466e+38, rmax1 = -3.402823466e+38;
+            for (uint kt = 0u; kt < tile_n; ++kt) {
+                uint k_off = kt * WORDS_S + lane * QWORDS;
+                float k_sc = s_keff[kt * EFF_COLS + eff_col];
+                int dh0 = 0, dl0 = 0, dh1 = 0, dl1 = 0;
+                for (uint q = 0u; q < QWORDS; ++q) {
+                    int kv = int(s_K[k_off + q]);
+                    dh0 += dotPacked4x8EXT(int(q0_hi[q]), kv);
+                    if (hi_prec_q) dl0 += dotPacked4x8EXT(int(q0_lo[q]), kv);
+                    if (GQA_GT8 != 0u && has_h1) {
+                        dh1 += dotPacked4x8EXT(int(q1_hi[q]), kv);
+                        if (hi_prec_q) dl1 += dotPacked4x8EXT(int(q1_lo[q]), kv);
+                    }
+                }
+                float d0_v = (hi_prec_q ? (float(dh0) + float(dl0) * (1.0 / 128.0)) : float(dh0)) * (q0_sc * k_sc);
+                float sc0 = subgroupAdd(d0_v) * scale_l2;
+                if (use_softcap) sc0 = pc.logit_softcap * tanh(sc0 / pc.logit_softcap);
+                s0_arr[kt] = sc0;
+                rmax0 = max(rmax0, sc0);
+
+                if (GQA_GT8 != 0u && has_h1) {
+                    float d1_v = (hi_prec_q ? (float(dh1) + float(dl1) * (1.0 / 128.0)) : float(dh1)) * (q1_sc * k_sc);
+                    float sc1 = subgroupAdd(d1_v) * scale_l2;
+                    if (use_softcap) sc1 = pc.logit_softcap * tanh(sc1 / pc.logit_softcap);
+                    s1_arr[kt] = sc1;
+                    rmax1 = max(rmax1, sc1);
+                }
+            }
+
+            // Online softmax once per 8-token tile
+            float p0_arr[8], p1_arr[8];
+            {
+                float mn0 = max(m0, rmax0);
+                float a0  = use_softcap ? exp(m0 - mn0) : exp2(m0 - mn0);
+                float ls0 = 0.0;
+                for (uint kt = 0u; kt < tile_n; ++kt) {
+                    float pw = use_softcap ? exp(s0_arr[kt] - mn0) : exp2(s0_arr[kt] - mn0);
+                    p0_arr[kt] = pw;
+                    ls0 += pw;
+                }
+                l0 = fma(l0, a0, ls0);
+                m0 = mn0;
+                for (uint e = 0u; e < EPL; ++e) o0[e] *= a0;
+            }
+            if (GQA_GT8 != 0u && has_h1) {
+                float mn1 = max(m1, rmax1);
+                float a1  = use_softcap ? exp(m1 - mn1) : exp2(m1 - mn1);
+                float ls1 = 0.0;
+                for (uint kt = 0u; kt < tile_n; ++kt) {
+                    float pw = use_softcap ? exp(s1_arr[kt] - mn1) : exp2(s1_arr[kt] - mn1);
+                    p1_arr[kt] = pw;
+                    ls1 += pw;
+                }
+                l1 = fma(l1, a1, ls1);
+                m1 = mn1;
+                for (uint e = 0u; e < EPL; ++e) o1[e] *= a1;
+            }
+
+            // Phase 2: 4-token tiled P @ V via single-pass dotPacked4x8EXT (computed ONCE outside QWORDS loop!)
+            uint cols = (EPL == 2u) ? 2u : 4u;
+            for (uint g0 = 0u; g0 < tile_n; g0 += 4u) {
+                float ve0 = (g0 + 0u < tile_n) ? s_veff[(g0 + 0u) * EFF_COLS + eff_col] : 0.0;
+                float ve1 = (g0 + 1u < tile_n) ? s_veff[(g0 + 1u) * EFF_COLS + eff_col] : 0.0;
+                float ve2 = (g0 + 2u < tile_n) ? s_veff[(g0 + 2u) * EFF_COLS + eff_col] : 0.0;
+                float ve3 = (g0 + 3u < tile_n) ? s_veff[(g0 + 3u) * EFF_COLS + eff_col] : 0.0;
+
+                float w0_0 = (g0 + 0u < tile_n) ? (p0_arr[g0 + 0u] * ve0) : 0.0;
+                float w0_1 = (g0 + 1u < tile_n) ? (p0_arr[g0 + 1u] * ve1) : 0.0;
+                float w0_2 = (g0 + 2u < tile_n) ? (p0_arr[g0 + 2u] * ve2) : 0.0;
+                float w0_3 = (g0 + 3u < tile_n) ? (p0_arr[g0 + 3u] * ve3) : 0.0;
+                float wm0  = max(max(w0_0, w0_1), max(w0_2, w0_3));
+                float ws0  = wm0 * (1.0 / 127.0);
+                float winv0 = (wm0 > 0.0) ? (127.0 / wm0) : 0.0;
+                int wh0 = int((uint(clamp(int(round(w0_0 * winv0)), 0, 127)) & 0xFFu)
+                           | ((uint(clamp(int(round(w0_1 * winv0)), 0, 127)) & 0xFFu) << 8u)
+                           | ((uint(clamp(int(round(w0_2 * winv0)), 0, 127)) & 0xFFu) << 16u)
+                           | ((uint(clamp(int(round(w0_3 * winv0)), 0, 127)) & 0xFFu) << 24u));
+
+                float ws1 = 0.0;
+                int wh1 = 0;
+                if (GQA_GT8 != 0u && has_h1) {
+                    float w1_0 = (g0 + 0u < tile_n) ? (p1_arr[g0 + 0u] * ve0) : 0.0;
+                    float w1_1 = (g0 + 1u < tile_n) ? (p1_arr[g0 + 1u] * ve1) : 0.0;
+                    float w1_2 = (g0 + 2u < tile_n) ? (p1_arr[g0 + 2u] * ve2) : 0.0;
+                    float w1_3 = (g0 + 3u < tile_n) ? (p1_arr[g0 + 3u] * ve3) : 0.0;
+                    float wm1  = max(max(w1_0, w1_1), max(w1_2, w1_3));
+                    ws1 = wm1 * (1.0 / 127.0);
+                    float winv1 = (wm1 > 0.0) ? (127.0 / wm1) : 0.0;
+                    wh1 = int((uint(clamp(int(round(w1_0 * winv1)), 0, 127)) & 0xFFu)
+                           | ((uint(clamp(int(round(w1_1 * winv1)), 0, 127)) & 0xFFu) << 8u)
+                           | ((uint(clamp(int(round(w1_2 * winv1)), 0, 127)) & 0xFFu) << 16u)
+                           | ((uint(clamp(int(round(w1_3 * winv1)), 0, 127)) & 0xFFu) << 24u));
+                }
+
+                for (uint q = 0u; q < QWORDS; ++q) {
+                    uint v0 = (g0 + 0u < tile_n) ? s_V[(g0 + 0u) * WORDS_S + lane * QWORDS + q] : 0u;
+                    uint v1 = (g0 + 1u < tile_n) ? s_V[(g0 + 1u) * WORDS_S + lane * QWORDS + q] : 0u;
+                    uint v2 = (g0 + 2u < tile_n) ? s_V[(g0 + 2u) * WORDS_S + lane * QWORDS + q] : 0u;
+                    uint v3 = (g0 + 3u < tile_n) ? s_V[(g0 + 3u) * WORDS_S + lane * QWORDS + q] : 0u;
+                    uint vc0, vc1, vc2, vc3;
+                    kv_transpose_4x4_u8(v0, v1, v2, v3, vc0, vc1, vc2, vc3);
+                    if (ws0 > 0.0) {
+                        o0[q * 4u + 0u] = fma(float(dotPacked4x8EXT(wh0, int(vc0))), ws0, o0[q * 4u + 0u]);
+                        o0[q * 4u + 1u] = fma(float(dotPacked4x8EXT(wh0, int(vc1))), ws0, o0[q * 4u + 1u]);
+                        if (cols > 2u) {
+                            o0[q * 4u + 2u] = fma(float(dotPacked4x8EXT(wh0, int(vc2))), ws0, o0[q * 4u + 2u]);
+                            o0[q * 4u + 3u] = fma(float(dotPacked4x8EXT(wh0, int(vc3))), ws0, o0[q * 4u + 3u]);
+                        }
+                    }
+                    if (GQA_GT8 != 0u && has_h1 && ws1 > 0.0) {
+                        o1[q * 4u + 0u] = fma(float(dotPacked4x8EXT(wh1, int(vc0))), ws1, o1[q * 4u + 0u]);
+                        o1[q * 4u + 1u] = fma(float(dotPacked4x8EXT(wh1, int(vc1))), ws1, o1[q * 4u + 1u]);
+                        if (cols > 2u) {
+                            o1[q * 4u + 2u] = fma(float(dotPacked4x8EXT(wh1, int(vc2))), ws1, o1[q * 4u + 2u]);
+                            o1[q * 4u + 3u] = fma(float(dotPacked4x8EXT(wh1, int(vc3))), ws1, o1[q * 4u + 3u]);
+                        }
+                    }
+                }
+            }
+        }
+        barrier();
+    }
+
+    if (has_h0) {
+        uint slot = slot_off + h0 * pc.num_splits + sp;
+        uint po_base = slot * HD + d0;
+        for (uint e = 0u; e < EPL; ++e) PartialO[po_base + e] = o0[e];
+        if (lane == 0u) {
+            PartialML[slot * 2u + 0u] = (use_softcap || m0 < -1.0e30) ? m0 : (m0 * kLn2);
+            PartialML[slot * 2u + 1u] = l0;
+        }
+    }
+    if (GQA_GT8 != 0u && has_h1) {
+        uint slot = slot_off + h1 * pc.num_splits + sp;
+        uint po_base = slot * HD + d0;
+        for (uint e = 0u; e < EPL; ++e) PartialO[po_base + e] = o1[e];
+        if (lane == 0u) {
+            PartialML[slot * 2u + 0u] = (use_softcap || m1 < -1.0e30) ? m1 : (m1 * kLn2);
+            PartialML[slot * 2u + 1u] = l1;
+        }
+    }
+}

@@ -3640,9 +3640,7 @@ k_gdn_chunk16_prep_rdna3(const float* __restrict__ ConvOut,
                          uint32_t n_k_heads, uint32_t n_v_heads, uint32_t head_v_dim,
                          uint32_t a_is_neg_exp, uint32_t tiled_v_heads, float decay_min,
                          uint32_t do_l2norm = 0u, uint32_t householder_count = 1u) {
-#if defined(__HIP_DEVICE_COMPILE__) && \
-    (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
-     defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || defined(__gfx1153__) || defined(__gfx1200__) || defined(__gfx1201__))
+#if SI_HIP_HAS_RDNA3_WMMA
     using v16hf = __fp16 __attribute__((ext_vector_type(16)));
     using v8f   = float  __attribute__((ext_vector_type(8)));
 
@@ -3898,9 +3896,7 @@ k_gdn_chunk16_recurrence_v32_rdna3(const __half* __restrict__ WsW,
                                    float* __restrict__ OutRaw,
                                    uint32_t seq_len, uint32_t n_v_heads, uint32_t head_v_dim,
                                    uint32_t householder_count = 1u) {
-#if defined(__HIP_DEVICE_COMPILE__) && \
-    (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
-     defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || defined(__gfx1153__) || defined(__gfx1200__) || defined(__gfx1201__))
+#if SI_HIP_HAS_RDNA3_WMMA
     using v16hf = __fp16 __attribute__((ext_vector_type(16)));
     using v8f   = float  __attribute__((ext_vector_type(8)));
 
@@ -8519,11 +8515,12 @@ k_moe_grouped_down_scatter_nvfp4_fdot2_rdna3(const uint4* __restrict__ ActHalf,
 #endif
 }
 
-// Large-batch RDNA3 Hardware WMMA Grouped NVFP4 Gate+Up+Act:
+// Large-batch RDNA3 + RDNA4 Hardware WMMA Grouped NVFP4 Gate+Up+Act:
 // - Dynamic BM=32 (2x16 tokens) x BN=64 (4 Wave32 warps x 16 rows) x BK=64 (1 BlockNVFP4)!
-// - Reads Gate+Up NVFP4 weights ONCE per 32 tokens (4x fewer DRAM reads at M=256 vs 4-tok kernel!)
-// - LDS: 4,608 (s_A) + 9,216 (s_B) + 256 = 14,080 B (< 16 KB -> 4 WGs/CU = 16 waves/CU!)
-__global__ void __launch_bounds__(128, 4)
+// - XOR-swizzled uint4 LDS (128-bit ds_load_b128 / ds_store_b128, 20.7 KB total -> 3 WGs/CU!).
+// - Software-pipelined A + Gate + Up register prefetch overlapped with WMMA!
+// - Supports BOTH RDNA3 (gfx11xx, v16hf) and RDNA4 (gfx12xx, v8hf)!
+__global__ void __launch_bounds__(128, 2)
 k_moe_grouped_gate_up_act_nvfp4_wmma_rdna3(const uint4* __restrict__ X_f16,
                                            const uint32_t* __restrict__ ExpOff,
                                            const int32_t* __restrict__ SortedPair,
@@ -8536,12 +8533,9 @@ k_moe_grouped_gate_up_act_nvfp4_wmma_rdna3(const uint4* __restrict__ X_f16,
                                            const int32_t* __restrict__ ActiveExps = nullptr,
                                            const uint8_t* __restrict__ HostGateExps = nullptr,
                                            const uint8_t* __restrict__ HostUpExps = nullptr) {
-#if defined(__HIP_DEVICE_COMPILE__) && \
-    (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
-     defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || defined(__gfx1153__))
-    using v16hf = __fp16 __attribute__((ext_vector_type(16)));
-    using v2hf  = __fp16 __attribute__((ext_vector_type(2)));
-    using v8f   = float  __attribute__((ext_vector_type(8)));
+#if SI_HIP_HAS_RDNA3_WMMA || SI_HIP_HAS_RDNA4_WMMA
+    using v2hf = __fp16 __attribute__((ext_vector_type(2)));
+    using v8f  = float  __attribute__((ext_vector_type(8)));
 
     const int32_t raw_e = ActiveExps ? ActiveExps[blockIdx.y] : static_cast<int32_t>(blockIdx.y);
     if (raw_e < 0) return;
@@ -8551,7 +8545,7 @@ k_moe_grouped_gate_up_act_nvfp4_wmma_rdna3(const uint4* __restrict__ X_f16,
     if (beg >= end) return;
 
     const uint32_t tid    = threadIdx.x;
-    const uint32_t warp   = tid >> 5u;       // 0..3 -> 16 output rows each (64 rows/WG)
+    const uint32_t warp   = tid >> 5u;
     const uint32_t lane   = tid & 31u;
     const uint32_t r16    = lane & 15u;
     const uint32_t half_w = lane >> 4u;
@@ -8575,25 +8569,80 @@ k_moe_grouped_gate_up_act_nvfp4_wmma_rdna3(const uint4* __restrict__ X_f16,
     const uint32_t nb64  = H >> 6u;
     const uint32_t h8    = H >> 3u;
 
-    constexpr uint32_t kStr = 72u; // 64 + 8 fp16 (144 B, 16B aligned)
-    // Dual s_Bg + s_Bu (23.3 KB total LDS -> 2 WGs/CU) cuts barriers 4->2/blk and doubles VMEM ILP!
-    __shared__ alignas(16) __fp16 s_A[32][kStr];
-    __shared__ alignas(16) __fp16 s_Bg[64][kStr];
-    __shared__ alignas(16) __fp16 s_Bu[64][kStr];
+    __shared__ alignas(16) uint4 s_A[32][8];   //  4,096 B
+    __shared__ alignas(16) uint4 s_Bg[64][8];  //  8,192 B
+    __shared__ alignas(16) uint4 s_Bu[64][8];  //  8,192 B -> Total 20,480 B
     __shared__ int32_t  s_pair[32];
     __shared__ uint32_t s_tok[32];
 
     const uint32_t sb    = lane & 3u;
     const uint32_t grp0  = lane & ~3u;
-    const uint32_t row_g = tid >> 2u;    // 0..31 (loads row_g and row_g + 32)
+    const uint32_t row_g = tid >> 2u;    // 0..31
     const uint32_t a_tok0 = tid >> 3u;   // 0..15
-    const uint32_t a_u4   = tid & 7u;    // 0..7 (8 fp16 = uint4)
+    const uint32_t a_u4   = tid & 7u;    // 0..7
+    const uint32_t sw_a0  = a_tok0 & 7u;
+    const uint32_t sw_b   = row_g & 7u;
+    const uint32_t sw_r   = r16 & 7u;
 
-    auto ld_frag_u2 = [](const __fp16* p) -> v16hf {
-        union { uint2 v[4]; v16hf f; } u;
-        const auto* p2 = reinterpret_cast<const uint2*>(p);
-        u.v[0] = p2[0]; u.v[1] = p2[1]; u.v[2] = p2[2]; u.v[3] = p2[3];
+#if SI_HIP_HAS_RDNA4_WMMA
+    using vFrag = __fp16 __attribute__((ext_vector_type(8)));
+    auto ld_f = [&](const uint4 sm[][8], uint32_t row, uint32_t kk2) -> vFrag {
+        union { uint4 v; vFrag f; } u;
+        u.v = sm[row][(kk2 + half_w) ^ sw_r];
         return u.f;
+    };
+    auto mma16 = [](vFrag a, vFrag b, v8f c) -> v8f {
+        return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, c);
+    };
+#else
+    using vFrag = __fp16 __attribute__((ext_vector_type(16)));
+    auto ld_f = [&](const uint4 sm[][8], uint32_t row, uint32_t kk2) -> vFrag {
+        union { uint4 v[2]; vFrag f; } u;
+        u.v[0] = sm[row][(kk2 + 0u) ^ sw_r];
+        u.v[1] = sm[row][(kk2 + 1u) ^ sw_r];
+        return u.f;
+    };
+    auto mma16 = [](vFrag a, vFrag b, v8f c) -> v8f {
+        return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
+    };
+#endif
+
+    const uint32_t gn_r0 = n0 + row_g;
+    const uint32_t gn_r1 = n0 + row_g + 32u;
+    const bool ok_r0 = (gn_r0 < FF);
+    const bool ok_r1 = (gn_r1 < FF);
+    const uint2* Bg0 = ok_r0 ? reinterpret_cast<const uint2*>(g_exp + static_cast<std::size_t>(gn_r0) * row_bytes) : nullptr;
+    const uint2* Bu0 = ok_r0 ? reinterpret_cast<const uint2*>(u_exp + static_cast<std::size_t>(gn_r0) * row_bytes) : nullptr;
+    const uint2* Bg1 = ok_r1 ? reinterpret_cast<const uint2*>(g_exp + static_cast<std::size_t>(gn_r1) * row_bytes) : nullptr;
+    const uint2* Bu1 = ok_r1 ? reinterpret_cast<const uint2*>(u_exp + static_cast<std::size_t>(gn_r1) * row_bytes) : nullptr;
+
+    auto deq_gu = [&](uint32_t rr, uint2 hg, uint2 wg, uint2 hu, uint2 wu, bool ok) {
+        const uint32_t c0 = (sb * 2u + 0u) ^ sw_b;
+        const uint32_t c1 = (sb * 2u + 1u) ^ sw_b;
+        if (!ok) {
+            s_Bg[rr][c0] = make_uint4(0u, 0u, 0u, 0u); s_Bg[rr][c1] = make_uint4(0u, 0u, 0u, 0u);
+            s_Bu[rr][c0] = make_uint4(0u, 0u, 0u, 0u); s_Bu[rr][c1] = make_uint4(0u, 0u, 0u, 0u);
+            return;
+        }
+        const __fp16 esg = static_cast<__fp16>(
+            __uint_as_float(si_shfl32_u32(hg.x, static_cast<int>(grp0))) *
+            si_nvfp4_e4m3_pos_f32((si_shfl32_u32(hg.y, static_cast<int>(grp0)) >> (sb * 8u)) & 0x7Fu));
+        const __fp16 esu = static_cast<__fp16>(
+            __uint_as_float(si_shfl32_u32(hu.x, static_cast<int>(grp0))) *
+            si_nvfp4_e4m3_pos_f32((si_shfl32_u32(hu.y, static_cast<int>(grp0)) >> (sb * 8u)) & 0x7Fu));
+        const v2hf hsg = {esg, esg}, hsu = {esu, esu};
+        auto mul_u = [](uint32_t u, v2hf hsc) -> uint32_t {
+            union { uint32_t i; v2hf f; } c; c.i = u; c.f = c.f * hsc; return c.i;
+        };
+        uint32_t q0, q1, q2, q3;
+        si_nvfp4_w8_to_h2u32x4(wg.x, q0, q1, q2, q3);
+        s_Bg[rr][c0] = make_uint4(mul_u(q0, hsg), mul_u(q1, hsg), mul_u(q2, hsg), mul_u(q3, hsg));
+        si_nvfp4_w8_to_h2u32x4(wg.y, q0, q1, q2, q3);
+        s_Bg[rr][c1] = make_uint4(mul_u(q0, hsg), mul_u(q1, hsg), mul_u(q2, hsg), mul_u(q3, hsg));
+        si_nvfp4_w8_to_h2u32x4(wu.x, q0, q1, q2, q3);
+        s_Bu[rr][c0] = make_uint4(mul_u(q0, hsu), mul_u(q1, hsu), mul_u(q2, hsu), mul_u(q3, hsu));
+        si_nvfp4_w8_to_h2u32x4(wu.y, q0, q1, q2, q3);
+        s_Bu[rr][c1] = make_uint4(mul_u(q0, hsu), mul_u(q1, hsu), mul_u(q2, hsu), mul_u(q3, hsu));
     };
 
     const uint32_t n_warp = warp * 16u + r16;
@@ -8611,79 +8660,77 @@ k_moe_grouped_gate_up_act_nvfp4_wmma_rdna3(const uint4* __restrict__ X_f16,
 
         v8f g0 = {0,0,0,0,0,0,0,0}, g1 = {0,0,0,0,0,0,0,0};
         v8f u0 = {0,0,0,0,0,0,0,0}, u1 = {0,0,0,0,0,0,0,0};
+        const bool a0_ok = (a_tok0 < cnt);
+        const bool a1_ok = (has_m1 && (a_tok0 + 16u < cnt));
+        const std::size_t a0_base = a0_ok ? (static_cast<std::size_t>(s_tok[a_tok0]) * h8 + a_u4) : 0u;
+        const std::size_t a1_base = a1_ok ? (static_cast<std::size_t>(s_tok[a_tok0 + 16u]) * h8 + a_u4) : 0u;
 
-        for (uint32_t blk = 0u; blk < nb64; ++blk) {
-            // Issue A + Gate + Up loads together -> 2x VMEM ILP and HALF the barriers!
-            if (a_tok0 < cnt) {
-                *reinterpret_cast<uint4*>(&s_A[a_tok0][a_u4 << 3u]) =
-                    X_f16[static_cast<std::size_t>(s_tok[a_tok0]) * h8 + (blk << 3u) + a_u4];
-            } else {
-                *reinterpret_cast<uint4*>(&s_A[a_tok0][a_u4 << 3u]) = make_uint4(0u, 0u, 0u, 0u);
-            }
-            if (has_m1) {
-                const uint32_t a_tok1 = a_tok0 + 16u;
-                if (a_tok1 < cnt) {
-                    *reinterpret_cast<uint4*>(&s_A[a_tok1][a_u4 << 3u]) =
-                        X_f16[static_cast<std::size_t>(s_tok[a_tok1]) * h8 + (blk << 3u) + a_u4];
-                } else {
-                    *reinterpret_cast<uint4*>(&s_A[a_tok1][a_u4 << 3u]) = make_uint4(0u, 0u, 0u, 0u);
-                }
-            }
-            #pragma unroll
-            for (uint32_t p = 0u; p < 2u; ++p) {
-                const uint32_t rr = row_g + p * 32u;
-                const uint32_t gn = n0 + rr;
-                if (gn < FF) {
-                    const auto* Bg2 = reinterpret_cast<const uint2*>(g_exp + static_cast<std::size_t>(gn) * row_bytes);
-                    const auto* Bu2 = reinterpret_cast<const uint2*>(u_exp + static_cast<std::size_t>(gn) * row_bytes);
-                    const uint32_t b = blk * 5u;
-                    const uint2 hg = (sb == 0u) ? Bg2[b] : make_uint2(0u, 0u);
-                    const uint2 hu = (sb == 0u) ? Bu2[b] : make_uint2(0u, 0u);
-                    const uint2 wg = Bg2[b + 1u + sb];
-                    const uint2 wu = Bu2[b + 1u + sb];
-                    const __fp16 esg = static_cast<__fp16>(
-                        __uint_as_float(si_shfl32_u32(hg.x, static_cast<int>(grp0))) *
-                        si_nvfp4_e4m3_pos_f32((si_shfl32_u32(hg.y, static_cast<int>(grp0)) >> (sb * 8u)) & 0xFFu));
-                    const __fp16 esu = static_cast<__fp16>(
-                        __uint_as_float(si_shfl32_u32(hu.x, static_cast<int>(grp0))) *
-                        si_nvfp4_e4m3_pos_f32((si_shfl32_u32(hu.y, static_cast<int>(grp0)) >> (sb * 8u)) & 0xFFu));
-                    const v2hf hsg = {esg, esg}, hsu = {esu, esu};
-                    auto store8 = [](__fp16 dst[64][kStr], uint32_t r, uint32_t wk, uint32_t col_off, v2hf hsc) {
-                        uint32_t q0, q1, q2, q3;
-                        si_nvfp4_w8_to_h2u32x4(wk, q0, q1, q2, q3);
-                        auto mul_u = [&](uint32_t u) -> uint32_t {
-                            union { uint32_t i; v2hf f; } c; c.i = u; c.f = c.f * hsc; return c.i;
-                        };
-                        *reinterpret_cast<uint4*>(&dst[r][col_off]) = make_uint4(mul_u(q0), mul_u(q1), mul_u(q2), mul_u(q3));
-                    };
-                    store8(s_Bg, rr, wg.x, (sb << 4u) + 0u, hsg);
-                    store8(s_Bg, rr, wg.y, (sb << 4u) + 8u, hsg);
-                    store8(s_Bu, rr, wu.x, (sb << 4u) + 0u, hsu);
-                    store8(s_Bu, rr, wu.y, (sb << 4u) + 8u, hsu);
-                } else {
-                    *reinterpret_cast<uint4*>(&s_Bg[rr][(sb << 4u) + 0u]) = make_uint4(0u, 0u, 0u, 0u);
-                    *reinterpret_cast<uint4*>(&s_Bg[rr][(sb << 4u) + 8u]) = make_uint4(0u, 0u, 0u, 0u);
-                    *reinterpret_cast<uint4*>(&s_Bu[rr][(sb << 4u) + 0u]) = make_uint4(0u, 0u, 0u, 0u);
-                    *reinterpret_cast<uint4*>(&s_Bu[rr][(sb << 4u) + 8u]) = make_uint4(0u, 0u, 0u, 0u);
-                }
-            }
-            __syncthreads();
+        // Prologue: blk = 0
+        {
+            uint4 xa0 = a0_ok ? X_f16[a0_base] : make_uint4(0u, 0u, 0u, 0u);
+            uint4 xa1 = a1_ok ? X_f16[a1_base] : make_uint4(0u, 0u, 0u, 0u);
+            uint2 hg0 = (ok_r0 && sb == 0u) ? Bg0[0] : make_uint2(0u, 0u);
+            uint2 hu0 = (ok_r0 && sb == 0u) ? Bu0[0] : make_uint2(0u, 0u);
+            uint2 wg0 = ok_r0 ? Bg0[1u + sb] : make_uint2(0u, 0u);
+            uint2 wu0 = ok_r0 ? Bu0[1u + sb] : make_uint2(0u, 0u);
+            uint2 hg1 = (ok_r1 && sb == 0u) ? Bg1[0] : make_uint2(0u, 0u);
+            uint2 hu1 = (ok_r1 && sb == 0u) ? Bu1[0] : make_uint2(0u, 0u);
+            uint2 wg1 = ok_r1 ? Bg1[1u + sb] : make_uint2(0u, 0u);
+            uint2 wu1 = ok_r1 ? Bu1[1u + sb] : make_uint2(0u, 0u);
+            s_A[a_tok0][a_u4 ^ sw_a0] = xa0;
+            if (has_m1) s_A[a_tok0 + 16u][a_u4 ^ sw_a0] = xa1;
+            deq_gu(row_g, hg0, wg0, hu0, wu0, ok_r0);
+            deq_gu(row_g + 32u, hg1, wg1, hu1, wu1, ok_r1);
+        }
+        __syncthreads();
 
-            // Reuse each A fragment across BOTH Gate and Up WMMA (half the s_A LDS reads!)
-            #pragma unroll
-            for (uint32_t kk = 0u; kk < 64u; kk += 16u) {
-                const v16hf a0 = ld_frag_u2(&s_A[r16][kk]);
-                const v16hf bg = ld_frag_u2(&s_Bg[n_warp][kk]);
-                const v16hf bu = ld_frag_u2(&s_Bu[n_warp][kk]);
-                g0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, bg, g0);
-                u0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, bu, u0);
+        for (uint32_t blk = 1u; blk < nb64; ++blk) {
+            const uint32_t b = blk * 5u;
+            uint4 xa0 = a0_ok ? X_f16[a0_base + (blk << 3u)] : make_uint4(0u, 0u, 0u, 0u);
+            uint4 xa1 = a1_ok ? X_f16[a1_base + (blk << 3u)] : make_uint4(0u, 0u, 0u, 0u);
+            uint2 hg0 = (ok_r0 && sb == 0u) ? Bg0[b] : make_uint2(0u, 0u);
+            uint2 hu0 = (ok_r0 && sb == 0u) ? Bu0[b] : make_uint2(0u, 0u);
+            uint2 wg0 = ok_r0 ? Bg0[b + 1u + sb] : make_uint2(0u, 0u);
+            uint2 wu0 = ok_r0 ? Bu0[b + 1u + sb] : make_uint2(0u, 0u);
+            uint2 hg1 = (ok_r1 && sb == 0u) ? Bg1[b] : make_uint2(0u, 0u);
+            uint2 hu1 = (ok_r1 && sb == 0u) ? Bu1[b] : make_uint2(0u, 0u);
+            uint2 wg1 = ok_r1 ? Bg1[b + 1u + sb] : make_uint2(0u, 0u);
+            uint2 wu1 = ok_r1 ? Bu1[b + 1u + sb] : make_uint2(0u, 0u);
+
+            #pragma unroll 1
+            for (uint32_t kk2 = 0u; kk2 < 8u; kk2 += 2u) {
+                const vFrag a0 = ld_f(s_A, r16, kk2);
+                const vFrag bg = ld_f(s_Bg, n_warp, kk2);
+                const vFrag bu = ld_f(s_Bu, n_warp, kk2);
+                g0 = mma16(a0, bg, g0);
+                u0 = mma16(a0, bu, u0);
                 if (has_m1) {
-                    const v16hf a1 = ld_frag_u2(&s_A[16u + r16][kk]);
-                    g1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, bg, g1);
-                    u1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, bu, u1);
+                    const vFrag a1 = ld_f(s_A, 16u + r16, kk2);
+                    g1 = mma16(a1, bg, g1);
+                    u1 = mma16(a1, bu, u1);
                 }
             }
             __syncthreads();
+            s_A[a_tok0][a_u4 ^ sw_a0] = xa0;
+            if (has_m1) s_A[a_tok0 + 16u][a_u4 ^ sw_a0] = xa1;
+            deq_gu(row_g, hg0, wg0, hu0, wu0, ok_r0);
+            deq_gu(row_g + 32u, hg1, wg1, hu1, wu1, ok_r1);
+            __syncthreads();
+        }
+
+        // Epilogue WMMA
+        #pragma unroll 1
+        for (uint32_t kk2 = 0u; kk2 < 8u; kk2 += 2u) {
+            const vFrag a0 = ld_f(s_A, r16, kk2);
+            const vFrag bg = ld_f(s_Bg, n_warp, kk2);
+            const vFrag bu = ld_f(s_Bu, n_warp, kk2);
+            g0 = mma16(a0, bg, g0);
+            u0 = mma16(a0, bu, u0);
+            if (has_m1) {
+                const vFrag a1 = ld_f(s_A, 16u + r16, kk2);
+                g1 = mma16(a1, bg, g1);
+                u1 = mma16(a1, bu, u1);
+            }
         }
 
         if (gn_out < FF) {
@@ -8696,13 +8743,21 @@ k_moe_grouped_gate_up_act_nvfp4_wmma_rdna3(const uint4* __restrict__ X_f16,
             };
             #pragma unroll
             for (uint32_t ei = 0u; ei < 8u; ++ei) {
+#if SI_HIP_HAS_RDNA4_WMMA
+                const uint32_t m0 = half_w * 8u + ei;
+#else
                 const uint32_t m0 = 2u * ei + half_w;
+#endif
                 if (m0 < cnt) emit(m0, g0[ei], u0[ei]);
             }
             if (has_m1) {
                 #pragma unroll
                 for (uint32_t ei = 0u; ei < 8u; ++ei) {
+#if SI_HIP_HAS_RDNA4_WMMA
+                    const uint32_t m1 = 16u + half_w * 8u + ei;
+#else
                     const uint32_t m1 = 16u + 2u * ei + half_w;
+#endif
                     if (m1 < cnt) emit(m1, g1[ei], u1[ei]);
                 }
             }
@@ -8728,12 +8783,9 @@ k_moe_grouped_down_scatter_nvfp4_wmma_rdna3(const uint4* __restrict__ ActHalf,
                                             const int32_t* __restrict__ SlotMap = nullptr,
                                             const int32_t* __restrict__ ActiveExps = nullptr,
                                             const uint8_t* __restrict__ HostDownExps = nullptr) {
-#if defined(__HIP_DEVICE_COMPILE__) && \
-    (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
-     defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || defined(__gfx1153__))
-    using v16hf = __fp16 __attribute__((ext_vector_type(16)));
-    using v2hf  = __fp16 __attribute__((ext_vector_type(2)));
-    using v8f   = float  __attribute__((ext_vector_type(8)));
+#if SI_HIP_HAS_RDNA3_WMMA || SI_HIP_HAS_RDNA4_WMMA
+    using v2hf = __fp16 __attribute__((ext_vector_type(2)));
+    using v8f  = float  __attribute__((ext_vector_type(8)));
 
     const int32_t raw_e = ActiveExps ? ActiveExps[blockIdx.y] : static_cast<int32_t>(blockIdx.y);
     if (raw_e < 0) return;
@@ -8764,24 +8816,70 @@ k_moe_grouped_down_scatter_nvfp4_wmma_rdna3(const uint4* __restrict__ ActHalf,
     const uint32_t nb64  = FF >> 6u;
     const uint32_t ff8   = FF >> 3u;
 
-    constexpr uint32_t kStr = 72u;
-    __shared__ alignas(16) __fp16 s_A[32][kStr];
-    __shared__ alignas(16) __fp16 s_B[64][kStr];
+    __shared__ alignas(16) uint4 s_A[32][8];   // 4,096 B
+    __shared__ alignas(16) uint4 s_B[64][8];   // 8,192 B -> Total 12,288 B (4 WGs/CU!)
     __shared__ int32_t  s_pair[32];
     __shared__ uint32_t s_tok[32];
     __shared__ float    s_w[32];
 
-    const uint32_t sb    = lane & 3u;
-    const uint32_t grp0  = lane & ~3u;
-    const uint32_t row_g = tid >> 2u;
+    const uint32_t sb     = lane & 3u;
+    const uint32_t grp0   = lane & ~3u;
+    const uint32_t row_g  = tid >> 2u;
     const uint32_t a_tok0 = tid >> 3u;
     const uint32_t a_u4   = tid & 7u;
+    const uint32_t sw_a0  = a_tok0 & 7u;
+    const uint32_t sw_b   = row_g & 7u;
+    const uint32_t sw_r   = r16 & 7u;
 
-    auto ld_frag_u2 = [](const __fp16* p) -> v16hf {
-        union { uint2 v[4]; v16hf f; } u;
-        const auto* p2 = reinterpret_cast<const uint2*>(p);
-        u.v[0] = p2[0]; u.v[1] = p2[1]; u.v[2] = p2[2]; u.v[3] = p2[3];
+#if SI_HIP_HAS_RDNA4_WMMA
+    using vFrag = __fp16 __attribute__((ext_vector_type(8)));
+    auto ld_f = [&](const uint4 sm[][8], uint32_t row, uint32_t kk2) -> vFrag {
+        union { uint4 v; vFrag f; } u;
+        u.v = sm[row][(kk2 + half_w) ^ sw_r];
         return u.f;
+    };
+    auto mma16 = [](vFrag a, vFrag b, v8f c) -> v8f {
+        return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, c);
+    };
+#else
+    using vFrag = __fp16 __attribute__((ext_vector_type(16)));
+    auto ld_f = [&](const uint4 sm[][8], uint32_t row, uint32_t kk2) -> vFrag {
+        union { uint4 v[2]; vFrag f; } u;
+        u.v[0] = sm[row][(kk2 + 0u) ^ sw_r];
+        u.v[1] = sm[row][(kk2 + 1u) ^ sw_r];
+        return u.f;
+    };
+    auto mma16 = [](vFrag a, vFrag b, v8f c) -> v8f {
+        return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
+    };
+#endif
+
+    const uint32_t gn_r0 = n0 + row_g;
+    const uint32_t gn_r1 = n0 + row_g + 32u;
+    const bool ok_r0 = (gn_r0 < H);
+    const bool ok_r1 = (gn_r1 < H);
+    const uint2* Bd0 = ok_r0 ? reinterpret_cast<const uint2*>(d_exp + static_cast<std::size_t>(gn_r0) * row_bytes) : nullptr;
+    const uint2* Bd1 = ok_r1 ? reinterpret_cast<const uint2*>(d_exp + static_cast<std::size_t>(gn_r1) * row_bytes) : nullptr;
+
+    auto deq_d = [&](uint32_t rr, uint2 hd, uint2 wd, bool ok) {
+        const uint32_t c0 = (sb * 2u + 0u) ^ sw_b;
+        const uint32_t c1 = (sb * 2u + 1u) ^ sw_b;
+        if (!ok) {
+            s_B[rr][c0] = make_uint4(0u, 0u, 0u, 0u); s_B[rr][c1] = make_uint4(0u, 0u, 0u, 0u);
+            return;
+        }
+        const __fp16 es = static_cast<__fp16>(
+            __uint_as_float(si_shfl32_u32(hd.x, static_cast<int>(grp0))) *
+            si_nvfp4_e4m3_pos_f32((si_shfl32_u32(hd.y, static_cast<int>(grp0)) >> (sb * 8u)) & 0x7Fu));
+        const v2hf hsc = {es, es};
+        auto mul_u = [&](uint32_t u) -> uint32_t {
+            union { uint32_t i; v2hf f; } c; c.i = u; c.f = c.f * hsc; return c.i;
+        };
+        uint32_t q0, q1, q2, q3;
+        si_nvfp4_w8_to_h2u32x4(wd.x, q0, q1, q2, q3);
+        s_B[rr][c0] = make_uint4(mul_u(q0), mul_u(q1), mul_u(q2), mul_u(q3));
+        si_nvfp4_w8_to_h2u32x4(wd.y, q0, q1, q2, q3);
+        s_B[rr][c1] = make_uint4(mul_u(q0), mul_u(q1), mul_u(q2), mul_u(q3));
     };
 
     const uint32_t n_warp = warp * 16u + r16;
@@ -8799,68 +8897,69 @@ k_moe_grouped_down_scatter_nvfp4_wmma_rdna3(const uint4* __restrict__ ActHalf,
         __syncthreads();
 
         v8f d0 = {0,0,0,0,0,0,0,0}, d1 = {0,0,0,0,0,0,0,0};
+        const bool a0_ok = (a_tok0 < cnt);
+        const bool a1_ok = (has_m1 && (a_tok0 + 16u < cnt));
+        const std::size_t a0_base = a0_ok ? (static_cast<std::size_t>(s_pair[a_tok0]) * ff8 + a_u4) : 0u;
+        const std::size_t a1_base = a1_ok ? (static_cast<std::size_t>(s_pair[a_tok0 + 16u]) * ff8 + a_u4) : 0u;
 
-        for (uint32_t blk = 0u; blk < nb64; ++blk) {
-            if (a_tok0 < cnt) {
-                *reinterpret_cast<uint4*>(&s_A[a_tok0][a_u4 << 3u]) =
-                    ActHalf[static_cast<std::size_t>(s_pair[a_tok0]) * ff8 + (blk << 3u) + a_u4];
-            } else {
-                *reinterpret_cast<uint4*>(&s_A[a_tok0][a_u4 << 3u]) = make_uint4(0u, 0u, 0u, 0u);
-            }
-            if (has_m1) {
-                const uint32_t a_tok1 = a_tok0 + 16u;
-                if (a_tok1 < cnt) {
-                    *reinterpret_cast<uint4*>(&s_A[a_tok1][a_u4 << 3u]) =
-                        ActHalf[static_cast<std::size_t>(s_pair[a_tok1]) * ff8 + (blk << 3u) + a_u4];
-                } else {
-                    *reinterpret_cast<uint4*>(&s_A[a_tok1][a_u4 << 3u]) = make_uint4(0u, 0u, 0u, 0u);
-                }
-            }
-            #pragma unroll
-            for (uint32_t p = 0u; p < 2u; ++p) {
-                const uint32_t rr = row_g + p * 32u;
-                const uint32_t gn = n0 + rr;
-                if (gn < H) {
-                    const auto* B2 = reinterpret_cast<const uint2*>(d_exp + static_cast<std::size_t>(gn) * row_bytes);
-                    const uint32_t b = blk * 5u;
-                    const uint2 h = (sb == 0u) ? B2[b] : make_uint2(0u, 0u);
-                    const uint2 w = B2[b + 1u + sb];
-                    const float d = __uint_as_float(si_shfl32_u32(h.x, static_cast<int>(grp0)));
-                    const uint32_t sp = si_shfl32_u32(h.y, static_cast<int>(grp0));
-                    const __fp16 es = static_cast<__fp16>(d * si_nvfp4_e4m3_pos_f32((sp >> (sb * 8u)) & 0xFFu));
-                    const v2hf hsc = {es, es};
-                    auto store8 = [&](uint32_t wk, uint32_t col_off) {
-                        uint32_t q0, q1, q2, q3;
-                        si_nvfp4_w8_to_h2u32x4(wk, q0, q1, q2, q3);
-                        auto mul_u = [&](uint32_t u) -> uint32_t {
-                            union { uint32_t i; v2hf f; } c; c.i = u; c.f = c.f * hsc; return c.i;
-                        };
-                        *reinterpret_cast<uint4*>(&s_B[rr][col_off]) = make_uint4(mul_u(q0), mul_u(q1), mul_u(q2), mul_u(q3));
-                    };
-                    store8(w.x, (sb << 4u) + 0u);
-                    store8(w.y, (sb << 4u) + 8u);
-                } else {
-                    *reinterpret_cast<uint4*>(&s_B[rr][(sb << 4u) + 0u]) = make_uint4(0u, 0u, 0u, 0u);
-                    *reinterpret_cast<uint4*>(&s_B[rr][(sb << 4u) + 8u]) = make_uint4(0u, 0u, 0u, 0u);
-                }
-            }
-            __syncthreads();
+        // Prologue: blk = 0
+        {
+            uint4 xa0 = a0_ok ? ActHalf[a0_base] : make_uint4(0u, 0u, 0u, 0u);
+            uint4 xa1 = a1_ok ? ActHalf[a1_base] : make_uint4(0u, 0u, 0u, 0u);
+            uint2 h0 = (ok_r0 && sb == 0u) ? Bd0[0] : make_uint2(0u, 0u);
+            uint2 w0 = ok_r0 ? Bd0[1u + sb] : make_uint2(0u, 0u);
+            uint2 h1 = (ok_r1 && sb == 0u) ? Bd1[0] : make_uint2(0u, 0u);
+            uint2 w1 = ok_r1 ? Bd1[1u + sb] : make_uint2(0u, 0u);
+            s_A[a_tok0][a_u4 ^ sw_a0] = xa0;
+            if (has_m1) s_A[a_tok0 + 16u][a_u4 ^ sw_a0] = xa1;
+            deq_d(row_g, h0, w0, ok_r0);
+            deq_d(row_g + 32u, h1, w1, ok_r1);
+        }
+        __syncthreads();
 
-            #pragma unroll
-            for (uint32_t kk = 0u; kk < 64u; kk += 16u) {
-                const v16hf bd = ld_frag_u2(&s_B[n_warp][kk]);
-                d0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(ld_frag_u2(&s_A[r16][kk]), bd, d0);
+        for (uint32_t blk = 1u; blk < nb64; ++blk) {
+            const uint32_t b = blk * 5u;
+            uint4 xa0 = a0_ok ? ActHalf[a0_base + (blk << 3u)] : make_uint4(0u, 0u, 0u, 0u);
+            uint4 xa1 = a1_ok ? ActHalf[a1_base + (blk << 3u)] : make_uint4(0u, 0u, 0u, 0u);
+            uint2 h0 = (ok_r0 && sb == 0u) ? Bd0[b] : make_uint2(0u, 0u);
+            uint2 w0 = ok_r0 ? Bd0[b + 1u + sb] : make_uint2(0u, 0u);
+            uint2 h1 = (ok_r1 && sb == 0u) ? Bd1[b] : make_uint2(0u, 0u);
+            uint2 w1 = ok_r1 ? Bd1[b + 1u + sb] : make_uint2(0u, 0u);
+
+            #pragma unroll 1
+            for (uint32_t kk2 = 0u; kk2 < 8u; kk2 += 2u) {
+                const vFrag bd = ld_f(s_B, n_warp, kk2);
+                d0 = mma16(ld_f(s_A, r16, kk2), bd, d0);
                 if (has_m1) {
-                    d1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(ld_frag_u2(&s_A[16u + r16][kk]), bd, d1);
+                    d1 = mma16(ld_f(s_A, 16u + r16, kk2), bd, d1);
                 }
             }
             __syncthreads();
+            s_A[a_tok0][a_u4 ^ sw_a0] = xa0;
+            if (has_m1) s_A[a_tok0 + 16u][a_u4 ^ sw_a0] = xa1;
+            deq_d(row_g, h0, w0, ok_r0);
+            deq_d(row_g + 32u, h1, w1, ok_r1);
+            __syncthreads();
+        }
+
+        // Epilogue WMMA
+        #pragma unroll 1
+        for (uint32_t kk2 = 0u; kk2 < 8u; kk2 += 2u) {
+            const vFrag bd = ld_f(s_B, n_warp, kk2);
+            d0 = mma16(ld_f(s_A, r16, kk2), bd, d0);
+            if (has_m1) {
+                d1 = mma16(ld_f(s_A, 16u + r16, kk2), bd, d1);
+            }
         }
 
         if (gn_out < H) {
             #pragma unroll
             for (uint32_t ei = 0u; ei < 8u; ++ei) {
+#if SI_HIP_HAS_RDNA4_WMMA
+                const uint32_t m0 = half_w * 8u + ei;
+#else
                 const uint32_t m0 = 2u * ei + half_w;
+#endif
                 if (m0 < cnt) {
                     atomicAdd(&Out[static_cast<std::size_t>(s_tok[m0]) * H + gn_out], s_w[m0] * d0[ei]);
                 }
@@ -8868,7 +8967,11 @@ k_moe_grouped_down_scatter_nvfp4_wmma_rdna3(const uint4* __restrict__ ActHalf,
             if (has_m1) {
                 #pragma unroll
                 for (uint32_t ei = 0u; ei < 8u; ++ei) {
+#if SI_HIP_HAS_RDNA4_WMMA
+                    const uint32_t m1 = 16u + half_w * 8u + ei;
+#else
                     const uint32_t m1 = 16u + 2u * ei + half_w;
+#endif
                     if (m1 < cnt) {
                         atomicAdd(&Out[static_cast<std::size_t>(s_tok[m1]) * H + gn_out], s_w[m1] * d1[ei]);
                     }
@@ -10993,9 +11096,7 @@ k_hc_up_mix_prefill_rdna3(const float* __restrict__ Lo,
                           float* __restrict__ X_out,
                           __fp16* __restrict__ X_f16,
                           uint32_t M, uint32_t hidden_dim) {
-#if defined(__HIP_DEVICE_COMPILE__) && \
-    (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
-     defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || defined(__gfx1153__) || defined(__gfx1200__) || defined(__gfx1201__))
+#if SI_HIP_HAS_RDNA3_WMMA
     using v16hf = __fp16 __attribute__((ext_vector_type(16)));
     using v2hf  = __fp16 __attribute__((ext_vector_type(2)));
     using v8f   = float  __attribute__((ext_vector_type(8)));

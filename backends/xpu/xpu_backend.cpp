@@ -138,13 +138,72 @@ inline float xpu_fp4_e2m1_to_f32(uint32_t nib) noexcept {
     return (nib & 8u) ? -v : v;
 }
 
+inline uint32_t xpu_f32_to_fp8_e4m3_signed(float x) noexcept {
+    const uint32_t sign = (x < 0.0f) ? 0x80u : 0x00u;
+    return sign | xpu_f32_to_fp8_e4m3_pos(sycl::fabs(x));
+}
+
+inline uint32_t xpu_ue8m0_from_amax(float amax, float fmt_max) noexcept {
+    if (amax <= 0.0f) return 0u;
+    const float ratio = amax / fmt_max;
+    uint32_t bits = 0u;
+    std::memcpy(&bits, &ratio, sizeof(bits));
+    uint32_t e = (bits >> 23u) & 0xFFu;
+    if ((bits & 0x7FFFFFu) != 0u) ++e;
+    if (e < 1u) e = 1u;
+    if (e > 253u) e = 253u;
+    return e;
+}
+
+inline float xpu_ue8m0_to_f32(uint32_t e) noexcept {
+    if (e == 0u) return 0.0f;
+    const uint32_t bits = e << 23u;
+    float f = 0.0f;
+    std::memcpy(&f, &bits, sizeof(f));
+    return f;
+}
+
+inline float xpu_ue8m0_inv_f32(uint32_t e) noexcept {
+    if (e == 0u) return 0.0f;
+    const uint32_t bits = (254u - e) << 23u;
+    float f = 0.0f;
+    std::memcpy(&f, &bits, sizeof(f));
+    return f;
+}
+
+inline int32_t xpu_e2m1_to_i8(uint32_t nib) noexcept {
+    static constexpr int8_t kLut[16] = {0,1,2,3,4,6,8,12, 0,-1,-2,-3,-4,-6,-8,-12};
+    return static_cast<int32_t>(kLut[nib & 15u]);
+}
+
+inline int32_t xpu_fp8_to_i8(uint32_t b, uint32_t e_eff) noexcept {
+    const uint32_t e = (b >> 3u) & 0xFu;
+    const uint32_t m = b & 7u;
+    const uint32_t e_nz = (e > 0u) ? e : 1u;
+    const uint32_t sig  = (e > 0u) ? (8u | m) : m;
+    const uint32_t sh   = e_eff - e_nz;
+    uint32_t mag = 0u;
+    if (sh == 0u)      mag = sig << 3u;
+    else if (sh <= 7u) mag = ((sig << 3u) + (1u << (sh - 1u))) >> sh;
+    return (b & 0x80u) ? -static_cast<int32_t>(mag) : static_cast<int32_t>(mag);
+}
+
+inline float xpu_exp_eff_to_scale(uint32_t e_eff) noexcept {
+    const uint32_t bits = (e_eff + 114u) << 23u;
+    float f = 0.0f;
+    std::memcpy(&f, &bits, sizeof(f));
+    return f;
+}
+
 inline uint32_t kv_stride_words_xpu(uint32_t kv_dt, uint32_t hd) noexcept {
     if (kv_dt == 0u) return hd;
     if (kv_dt == 1u) return (hd + 1u) >> 1;
-    if (kv_dt == 2u) return 1u + ((hd + 3u) >> 2);
+    if (kv_dt == 2u || kv_dt == 6u) return 1u + ((hd + 3u) >> 2);
     if (kv_dt == 3u) return 1u + ((hd + 7u) >> 3);
     if (kv_dt == 4u) return 1u + ((hd + 7u) >> 3) + ((hd + 15u) >> 4);
     if (kv_dt == 5u) return 1u + ((((hd + 15u) >> 4) + 3u) >> 2) + ((hd + 7u) >> 3);
+    if (kv_dt == 7u) return ((((hd + 31u) >> 5) + 3u) >> 2) + ((hd + 3u) >> 2);
+    if (kv_dt == 8u) return ((((hd + 31u) >> 5) + 3u) >> 2) + ((hd + 7u) >> 3);
     return hd;
 }
 
@@ -714,6 +773,75 @@ public:
                 return;
             }
 
+            if (kv_dt == 6u) {
+                const float scale = (amax > 0.0f) ? (amax / 448.0f) : 0.0f;
+                const float inv = (scale > 0.0f) ? (1.0f / scale) : 0.0f;
+                uint32_t sc_u = 0u;
+                std::memcpy(&sc_u, &scale, sizeof(sc_u));
+                dst[0] = sc_u;
+                const uint32_t nw = (cap + 3u) >> 2u;
+                for (uint32_t w = 0u; w < nw; ++w) {
+                    uint32_t pk = 0u;
+                    for (uint32_t k = 0u; k < 4u; ++k) {
+                        const uint32_t d = (w << 2u) + k;
+                        if (d < cap) pk |= xpu_f32_to_fp8_e4m3_signed(buf[d] * inv) << (k * 8u);
+                    }
+                    dst[1u + w] = pk;
+                }
+                return;
+            }
+
+            if (kv_dt == 7u || kv_dt == 8u) {
+                const uint32_t n_blks = (cap + 31u) >> 5u;
+                const uint32_t sc_w   = (n_blks + 3u) >> 2u;
+                const float fmt_max   = (kv_dt == 7u) ? 448.0f : 6.0f;
+                uint8_t ue_s[16];
+                for (uint32_t b = 0u; b < n_blks; ++b) {
+                    const uint32_t d0 = b << 5u;
+                    const uint32_t d1 = (d0 + 32u < cap) ? (d0 + 32u) : cap;
+                    float bam = 0.0f;
+                    for (uint32_t d = d0; d < d1; ++d) bam = sycl::fmax(bam, sycl::fabs(buf[d]));
+                    ue_s[b] = static_cast<uint8_t>(xpu_ue8m0_from_amax(bam, fmt_max));
+                }
+                for (uint32_t w = 0u; w < sc_w; ++w) {
+                    uint32_t pk = 0u;
+                    for (uint32_t k = 0u; k < 4u; ++k) {
+                        const uint32_t b = (w << 2u) + k;
+                        if (b < n_blks) pk |= static_cast<uint32_t>(ue_s[b]) << (k * 8u);
+                    }
+                    dst[w] = pk;
+                }
+                if (kv_dt == 7u) {
+                    const uint32_t nw = (cap + 3u) >> 2u;
+                    for (uint32_t w = 0u; w < nw; ++w) {
+                        const uint32_t d_base = w << 2u;
+                        const uint32_t b = d_base >> 5u;
+                        const float inv_s = (b < n_blks) ? xpu_ue8m0_inv_f32(ue_s[b]) : 0.0f;
+                        uint32_t pk = 0u;
+                        for (uint32_t k = 0u; k < 4u; ++k) {
+                            const uint32_t d = d_base + k;
+                            if (d < cap) pk |= xpu_f32_to_fp8_e4m3_signed(buf[d] * inv_s) << (k * 8u);
+                        }
+                        dst[sc_w + w] = pk;
+                    }
+                } else {
+                    const uint32_t dat_w = (cap + 7u) >> 3u;
+                    for (uint32_t w = 0u; w < dat_w; ++w) {
+                        const uint32_t d_base = w << 3u;
+                        const uint32_t b = d_base >> 5u;
+                        const float inv_s = (b < n_blks) ? xpu_ue8m0_inv_f32(ue_s[b]) : 0.0f;
+                        uint32_t pk = 0u;
+                        for (uint32_t j = 0u; j < 8u; ++j) {
+                            const uint32_t d = d_base + j;
+                            const uint32_t nib = (d < cap) ? xpu_f32_to_fp4_e2m1(buf[d] * inv_s) : 0u;
+                            pk |= (nib & 0x0Fu) << (j * 4u);
+                        }
+                        dst[sc_w + w] = pk;
+                    }
+                }
+                return;
+            }
+
             // I4R (kv_dt == 3) or I6R (kv_dt == 4) — exact 16-candidate MSE-optimal scale search
             const bool is_6bit = (kv_dt == 4u);
             const float q_min = is_6bit ? -32.0f : -8.0f;
@@ -1135,6 +1263,111 @@ public:
         const uint32_t kv_dt = static_cast<uint32_t>(p.kv_dtype);
         const uint32_t stride_w = kv_stride_words_xpu(kv_dt, p.head_dim);
         const bool rotated = (kv_dt == 3u || kv_dt == 4u);
+
+        // Direct zero-FP16/FP32-dequant integer SIMD attention for NVFP4(5)/FP8(6)/MXFP8(7)/MXFP4(8)!
+        if (kv_dt >= 5u && kv_dt <= 8u && (p.head_dim & 15u) == 0u && p.head_dim <= 512u) {
+            constexpr std::size_t kWg = 16;
+            const std::size_t n_heads_tot = static_cast<std::size_t>(p.seq_q) * p.n_heads;
+            q_.submit([&](sycl::handler& cgh) {
+                cgh.parallel_for(sycl::nd_range<1>(n_heads_tot * kWg, kWg), [=](sycl::nd_item<1> item) {
+                    const uint32_t w = static_cast<uint32_t>(item.get_group(0));
+                    const uint32_t lid = static_cast<uint32_t>(item.get_local_id(0));
+                    const uint32_t tq = w / p.n_heads;
+                    const uint32_t h = w % p.n_heads;
+                    const uint32_t kvh = h / gqa;
+                    const uint32_t hd = p.head_dim;
+                    const uint32_t q_base = (tq * p.n_heads + h) * hd;
+                    const uint32_t max_kv = p.causal ? sycl::min(p.seq_kv, p.pos_offset + tq + 1u) : p.seq_kv;
+                    const uint32_t min_kv = (p.sliding_window > 0u && max_kv > p.sliding_window) ? (max_kv - p.sliding_window) : 0u;
+                    const uint32_t n_blks16 = hd >> 4u;
+                    const uint32_t sc_w16 = (((hd + 15u) >> 4u) + 3u) >> 2u;
+                    const uint32_t sc_w32 = (((hd + 31u) >> 5u) + 3u) >> 2u;
+                    auto grp = item.get_group();
+
+                    // Pre-quantize Q per 16-dim block to exact 15-bit signed int16 (lid owns elem lid of each block!)
+                    int16_t q_s16[32];
+                    float   q_sc[32];
+                    float   o_reg[32];
+                    for (uint32_t b = 0u; b < n_blks16; ++b) {
+                        const float qv = qp[q_base + (b << 4u) + lid];
+                        const float am = sycl::reduce_over_group(grp, sycl::fabs(qv), sycl::maximum<float>{});
+                        const float d  = am * (1.0f / 32767.0f);
+                        const float inv = (am > 0.0f) ? (32767.0f / am) : 0.0f;
+                        q_sc[b] = d;
+                        int32_t qi = static_cast<int32_t>(sycl::round(qv * inv));
+                        if (qi > 32767) qi = 32767;
+                        if (qi < -32767) qi = -32767;
+                        q_s16[b] = static_cast<int16_t>(qi);
+                        o_reg[b] = 0.0f;
+                    }
+
+                    auto load_i8_elem = [&](const uint32_t* buf, uint32_t base_w, uint32_t b16, float& b_sc) -> int32_t {
+                        const uint32_t d = (b16 << 4u) + lid;
+                        if (kv_dt == 5u) {
+                            float hsc = 0.0f; const uint32_t hu = buf[base_w]; std::memcpy(&hsc, &hu, 4);
+                            const uint32_t fp8 = (buf[base_w + 1u + (b16 >> 2u)] >> ((b16 & 3u) * 8u)) & 0xFFu;
+                            b_sc = 0.5f * hsc * xpu_fp8_e4m3_pos_to_f32(fp8);
+                            const uint32_t nib = (buf[base_w + 1u + sc_w16 + (d >> 3u)] >> ((d & 7u) * 4u)) & 0x0Fu;
+                            return xpu_e2m1_to_i8(nib);
+                        } else if (kv_dt == 8u) {
+                            const uint32_t b32 = b16 >> 1u;
+                            const uint32_t ue = (buf[base_w + (b32 >> 2u)] >> ((b32 & 3u) * 8u)) & 0xFFu;
+                            b_sc = 0.5f * xpu_ue8m0_to_f32(ue);
+                            const uint32_t nib = (buf[base_w + sc_w32 + (d >> 3u)] >> ((d & 7u) * 4u)) & 0x0Fu;
+                            return xpu_e2m1_to_i8(nib);
+                        } else {
+                            float base_s = 1.0f;
+                            uint32_t dat_w = base_w + 1u;
+                            if (kv_dt == 6u) {
+                                const uint32_t hu = buf[base_w]; std::memcpy(&base_s, &hu, 4);
+                            } else {
+                                const uint32_t b32 = b16 >> 1u;
+                                const uint32_t ue = (buf[base_w + (b32 >> 2u)] >> ((b32 & 3u) * 8u)) & 0xFFu;
+                                base_s = xpu_ue8m0_to_f32(ue);
+                                dat_w = base_w + sc_w32;
+                            }
+                            const uint32_t byte_v = (buf[dat_w + (d >> 2u)] >> ((d & 3u) * 8u)) & 0xFFu;
+                            const uint32_t e_loc = (byte_v >> 3u) & 0xFu;
+                            const uint32_t e_max = sycl::reduce_over_group(grp, e_loc, sycl::maximum<uint32_t>{});
+                            const uint32_t e_eff = (e_max > 0u) ? e_max : 1u;
+                            b_sc = base_s * xpu_exp_eff_to_scale(e_eff);
+                            return xpu_fp8_to_i8(byte_v, e_eff);
+                        }
+                    };
+
+                    float m_run = -3.402823466e+38f;
+                    float l_run = 0.0f;
+                    for (uint32_t tk = min_kv; tk < max_kv; ++tk) {
+                        const uint32_t kv_base_w = (tk * p.n_kv_heads + kvh) * stride_w;
+                        float dot = 0.0f;
+                        for (uint32_t b = 0u; b < n_blks16; ++b) {
+                            float k_sc = 0.0f;
+                            const int32_t ki = load_i8_elem(kp, kv_base_w, b, k_sc);
+                            const int32_t prod = static_cast<int32_t>(q_s16[b]) * ki;
+                            const int32_t bdot = sycl::reduce_over_group(grp, prod, sycl::plus<int32_t>{});
+                            dot += static_cast<float>(bdot) * (q_sc[b] * k_sc);
+                        }
+                        float score = dot * scale;
+                        if (p.logit_softcap > 0.0f) score = p.logit_softcap * sycl::tanh(score / p.logit_softcap);
+                        const float m_new = sycl::fmax(m_run, score);
+                        const float alpha_w = sycl::exp(m_run - m_new);
+                        const float pv = sycl::exp(score - m_new);
+                        l_run = l_run * alpha_w + pv;
+                        for (uint32_t b = 0u; b < n_blks16; ++b) {
+                            float v_sc = 0.0f;
+                            const int32_t vi = load_i8_elem(vp, kv_base_w, b, v_sc);
+                            o_reg[b] = o_reg[b] * alpha_w + (pv * v_sc) * static_cast<float>(vi);
+                        }
+                        m_run = m_new;
+                    }
+                    const float inv = (l_run > 0.0f) ? (1.0f / l_run) : 0.0f;
+                    for (uint32_t b = 0u; b < n_blks16; ++b) {
+                        op[q_base + (b << 4u) + lid] = o_reg[b] * inv;
+                    }
+                });
+            });
+            return Status::ok();
+        }
 
         // Subgroup-cooperative (kWg=16) attention kernel: fits 128-GRF Intel Xe-LP & 256-GRF Alchemist/Battlemage
         // without 4 KB per-thread private register spills, while coalescing K/V loads across 16 SIMD lanes.

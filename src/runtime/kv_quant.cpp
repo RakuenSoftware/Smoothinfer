@@ -44,6 +44,39 @@ inline uint8_t f32_to_fp8_e4m3_pos(float x) noexcept {
     return static_cast<uint8_t>(code > 0x7Eu ? 0x7Eu : code);
 }
 
+inline uint8_t f32_to_fp8_e4m3_signed(float x) noexcept {
+    const uint8_t sign = (x < 0.0f) ? 0x80u : 0x00u;
+    return static_cast<uint8_t>(sign | f32_to_fp8_e4m3_pos(std::fabs(x)));
+}
+
+inline uint8_t kv_ue8m0_from_amax(float amax, float fmt_max) noexcept {
+    if (amax <= 0.0f) return 0u;
+    const float ratio = amax / fmt_max;
+    uint32_t bits = 0u;
+    std::memcpy(&bits, &ratio, sizeof(bits));
+    uint32_t e = (bits >> 23u) & 0xFFu;
+    if ((bits & 0x7FFFFFu) != 0u) ++e;
+    if (e < 1u) e = 1u;
+    if (e > 253u) e = 253u;
+    return static_cast<uint8_t>(e);
+}
+
+inline float kv_ue8m0_to_f32(uint8_t e) noexcept {
+    if (e == 0u) return 0.0f;
+    const uint32_t bits = static_cast<uint32_t>(e) << 23u;
+    float f = 0.0f;
+    std::memcpy(&f, &bits, sizeof(f));
+    return f;
+}
+
+inline float kv_ue8m0_inv_f32(uint8_t e) noexcept {
+    if (e == 0u) return 0.0f;
+    const uint32_t bits = static_cast<uint32_t>(254u - e) << 23u;
+    float f = 0.0f;
+    std::memcpy(&f, &bits, sizeof(f));
+    return f;
+}
+
 inline float fp8_e4m3_pos_to_f32(uint8_t u) noexcept {
     const uint32_t v = static_cast<uint32_t>(u & 0x7Fu);
     const uint32_t e = (v >> 3u) & 0xFu;
@@ -174,6 +207,72 @@ void kv_encode_heads(KVDType dt, const float* src, uint8_t* dst,
                 sc_p[b] = sc_fp8;
                 const float eff_s = head_scale * fp8_e4m3_pos_to_f32(sc_fp8);
                 const float inv_s = (eff_s > 0.0f) ? (1.0f / eff_s) : 0.0f;
+                for (uint32_t d = d0; d < d1; ++d) {
+                    const uint32_t nib = f32_to_fp4_e2m1(sp[d] * inv_s);
+                    dat_p[d >> 1u] |= static_cast<uint8_t>((nib & 0x0Fu) << ((d & 1u) * 4u));
+                }
+            }
+        }
+        return;
+    }
+    if (dt == KVDType::FP8) {
+        for (uint32_t h = 0; h < n_heads; ++h) {
+            const float* sp = src + static_cast<std::size_t>(h) * head_dim;
+            uint8_t* dp = dst + static_cast<std::size_t>(h) * stride;
+            std::memset(dp, 0, stride);
+            float amax = 0.0f;
+            for (uint32_t d = 0; d < head_dim; ++d) amax = std::max(amax, std::fabs(sp[d]));
+            const float scale = (amax > 0.0f) ? (amax / 448.0f) : 0.0f;
+            const float inv = (scale > 0.0f) ? (1.0f / scale) : 0.0f;
+            std::memcpy(dp, &scale, sizeof(float));
+            uint8_t* qp = dp + 4;
+            for (uint32_t d = 0; d < head_dim; ++d) {
+                qp[d] = f32_to_fp8_e4m3_signed(sp[d] * inv);
+            }
+        }
+        return;
+    }
+    if (dt == KVDType::MXFP8) {
+        const uint32_t n_blks = (head_dim + 31u) >> 5u;
+        const std::size_t sc_bytes = (static_cast<std::size_t>(n_blks) + 3u) & ~std::size_t(3u);
+        for (uint32_t h = 0; h < n_heads; ++h) {
+            const float* sp = src + static_cast<std::size_t>(h) * head_dim;
+            uint8_t* dp = dst + static_cast<std::size_t>(h) * stride;
+            std::memset(dp, 0, stride);
+            uint8_t* sc_p  = dp;
+            uint8_t* dat_p = dp + sc_bytes;
+            for (uint32_t b = 0; b < n_blks; ++b) {
+                const uint32_t d0 = b << 5u;
+                const uint32_t d1 = std::min(d0 + 32u, head_dim);
+                float bam = 0.0f;
+                for (uint32_t d = d0; d < d1; ++d) bam = std::max(bam, std::fabs(sp[d]));
+                const uint8_t e = kv_ue8m0_from_amax(bam, 448.0f);
+                sc_p[b] = e;
+                const float inv_s = kv_ue8m0_inv_f32(e);
+                for (uint32_t d = d0; d < d1; ++d) {
+                    dat_p[d] = f32_to_fp8_e4m3_signed(sp[d] * inv_s);
+                }
+            }
+        }
+        return;
+    }
+    if (dt == KVDType::MXFP4) {
+        const uint32_t n_blks = (head_dim + 31u) >> 5u;
+        const std::size_t sc_bytes = (static_cast<std::size_t>(n_blks) + 3u) & ~std::size_t(3u);
+        for (uint32_t h = 0; h < n_heads; ++h) {
+            const float* sp = src + static_cast<std::size_t>(h) * head_dim;
+            uint8_t* dp = dst + static_cast<std::size_t>(h) * stride;
+            std::memset(dp, 0, stride);
+            uint8_t* sc_p  = dp;
+            uint8_t* dat_p = dp + sc_bytes;
+            for (uint32_t b = 0; b < n_blks; ++b) {
+                const uint32_t d0 = b << 5u;
+                const uint32_t d1 = std::min(d0 + 32u, head_dim);
+                float bam = 0.0f;
+                for (uint32_t d = d0; d < d1; ++d) bam = std::max(bam, std::fabs(sp[d]));
+                const uint8_t e = kv_ue8m0_from_amax(bam, 6.0f);
+                sc_p[b] = e;
+                const float inv_s = kv_ue8m0_inv_f32(e);
                 for (uint32_t d = d0; d < d1; ++d) {
                     const uint32_t nib = f32_to_fp4_e2m1(sp[d] * inv_s);
                     dat_p[d >> 1u] |= static_cast<uint8_t>((nib & 0x0Fu) << ((d & 1u) * 4u));
@@ -313,6 +412,50 @@ void kv_decode_head(KVDType dt, const uint8_t* src, float* dst,
             for (uint32_t d = d0; d < d1; ++d) {
                 const uint32_t nib = (dat_p[d >> 1u] >> ((d & 1u) * 4u)) & 0x0Fu;
                 dst[d] = fp4_e2m1_to_f32_lut(nib) * eff_s;
+            }
+        }
+        return;
+    }
+    if (dt == KVDType::FP8) {
+        float scale = 0.0f;
+        std::memcpy(&scale, src, sizeof(float));
+        const uint8_t* qp = src + 4;
+        for (uint32_t d = 0; d < head_dim; ++d) {
+            const uint8_t u = qp[d];
+            const float v = fp8_e4m3_pos_to_f32(u);
+            dst[d] = ((u & 0x80u) ? -v : v) * scale;
+        }
+        return;
+    }
+    if (dt == KVDType::MXFP8) {
+        const uint32_t n_blks = (head_dim + 31u) >> 5u;
+        const std::size_t sc_bytes = (static_cast<std::size_t>(n_blks) + 3u) & ~std::size_t(3u);
+        const uint8_t* sc_p  = src;
+        const uint8_t* dat_p = src + sc_bytes;
+        for (uint32_t b = 0u; b < n_blks; ++b) {
+            const float sc = kv_ue8m0_to_f32(sc_p[b]);
+            const uint32_t d0 = b << 5u;
+            const uint32_t d1 = std::min(d0 + 32u, head_dim);
+            for (uint32_t d = d0; d < d1; ++d) {
+                const uint8_t u = dat_p[d];
+                const float v = fp8_e4m3_pos_to_f32(u);
+                dst[d] = ((u & 0x80u) ? -v : v) * sc;
+            }
+        }
+        return;
+    }
+    if (dt == KVDType::MXFP4) {
+        const uint32_t n_blks = (head_dim + 31u) >> 5u;
+        const std::size_t sc_bytes = (static_cast<std::size_t>(n_blks) + 3u) & ~std::size_t(3u);
+        const uint8_t* sc_p  = src;
+        const uint8_t* dat_p = src + sc_bytes;
+        for (uint32_t b = 0u; b < n_blks; ++b) {
+            const float sc = kv_ue8m0_to_f32(sc_p[b]);
+            const uint32_t d0 = b << 5u;
+            const uint32_t d1 = std::min(d0 + 32u, head_dim);
+            for (uint32_t d = d0; d < d1; ++d) {
+                const uint32_t nib = (dat_p[d >> 1u] >> ((d & 1u) * 4u)) & 0x0Fu;
+                dst[d] = fp4_e2m1_to_f32_lut(nib) * sc;
             }
         }
         return;

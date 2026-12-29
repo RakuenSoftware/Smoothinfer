@@ -396,11 +396,15 @@ private:
     bool has_fp16_mrow_ = false;
     bool has_dp4a_q8_ = false;
     bool has_wmma_f16_ = false;
+    bool has_wmma_i8_ = false;
     uint32_t gemv_sg_ = 32u;
     uint32_t mrow_sg_ = 32u;
     bool has_attn_wmma_ = false;
     bool has_attn_wmma_256_ = false;
     bool has_attn_wmma_512_ = false;
+    bool has_attn_wmma_i8_[4][2]{};
+    bool has_splitk_gqa_dp4a_ = false;
+    uint32_t max_smem_bytes_ = 0u;
     bool has_splitk_gqa_256_ = false;
     bool has_splitk_gqa_512_ = false;
     bool has_splitk_gqa_ = false;
@@ -452,6 +456,7 @@ private:
     PipelineBundle pipe_gemm_quant_q5_k_{};
     PipelineBundle pipe_gemm_quant_q6_k_{};
     PipelineBundle pipe_gemm_quant_nvfp4_{};
+    PipelineBundle pipe_gemm_quant_nvfp4_split_{};
     PipelineBundle pipe_gemm_quant_iq3_xxs_{};
     PipelineBundle pipe_gemm_quant_iq4_xs_{};
     PipelineBundle pipe_gemm_quant_q8_0_mrow_[5]{};
@@ -462,7 +467,8 @@ private:
     PipelineBundle pipe_gemm_quant_q4_k_mrow_[5]{};
     PipelineBundle pipe_gemm_quant_q5_k_mrow_[5]{};
     PipelineBundle pipe_gemm_quant_q6_k_mrow_[5]{};
-    PipelineBundle pipe_gemm_quant_nvfp4_mrow_[5]{};
+    PipelineBundle pipe_gemm_quant_nvfp4_mrow_[7]{};
+    PipelineBundle pipe_gemm_quant_nvfp4_split_mrow_[7]{};
     PipelineBundle pipe_qkv_q4_k_[2]{};
     PipelineBundle pipe_qkv_q8_0_{};
     PipelineBundle pipe_qkv_nvfp4_{};
@@ -471,6 +477,7 @@ private:
     PipelineBundle pipe_gate_up_silu_nvfp4_{};
     PipelineBundle pipe_gemm_quant_wmma_[12]{};
     PipelineBundle pipe_gemm_quant_wmma_m16_[12]{};
+    PipelineBundle pipe_gemm_quant_nvfp4_wmma_[2]{};
     PipelineBundle pipe_attention_512_{};
     PipelineBundle pipe_attention_{};
     PipelineBundle pipe_attention_prefill_{};
@@ -481,6 +488,8 @@ private:
     PipelineBundle pipe_attention_splitk_{};
     PipelineBundle pipe_attention_splitk_512_{};
     PipelineBundle pipe_attention_splitk_gqa_[3]{};
+    std::unordered_map<uint64_t, PipelineBundle> attn_dp4a_pipes_;
+    std::unordered_map<uint64_t, PipelineBundle> attn_wmma_i8_pipes_;
     PipelineBundle pipe_attention_splitk_gqa_256_g2_{};
     PipelineBundle pipe_attention_splitk_gqa_512_g2_{};
     PipelineBundle pipe_attention_splitk_gqa_512_g4_{};
@@ -504,9 +513,12 @@ private:
     PipelineBundle pipe_hc_up_mix_q8_0_dp4a_tiled_{};
     PipelineBundle pipe_moe_topk_softmax_{};
     PipelineBundle pipe_moe_group_experts_{};
+    PipelineBundle pipe_moe_group_experts_32_{};
     PipelineBundle pipe_moe_reduce_slots_{};
     PipelineBundle pipe_moe_gate_up_act_nvfp4_{};
     PipelineBundle pipe_moe_down_reduce_nvfp4_{};
+    PipelineBundle pipe_moe_gu_grp_nvfp4_wmma_{};
+    PipelineBundle pipe_moe_dn_grp_nvfp4_wmma_{};
     std::unordered_map<uint64_t, PipelineBundle> moe_gu_quant_pipes_;
     std::unordered_map<uint32_t, PipelineBundle> moe_dn_quant_pipes_;
     std::unordered_map<uint64_t, PipelineBundle> moe_gu_dp4a_pipes_;
@@ -591,12 +603,16 @@ private:
     StatusOr<const PipelineBundle*> get_or_create_moe_gu_grp_dp4a_pipe(uint32_t g_dt, uint32_t u_dt);
 
     StatusOr<const PipelineBundle*> get_or_create_moe_dn_grp_dp4a_pipe(uint32_t d_dt);
+    StatusOr<const PipelineBundle*> get_or_create_attn_dp4a_pipe(uint32_t hd, uint32_t kv_dt, bool gt8);
+    StatusOr<const PipelineBundle*> get_or_create_attn_wmma_i8_pipe(uint32_t hd, uint32_t kv_dt, bool hi_prec);
     bool has_moe_nvfp4_ = false;
+    bool has_moe_nvfp4_wmma_ = false;
     bool has_moe_quant_ = false;
     bool has_moe_grouped_ = false;
     BufferPtr moe_top_ids_;
     BufferPtr moe_top_w_;
     BufferPtr moe_act_;
+    BufferPtr moe_act_f16_;
     BufferPtr moe_act_q8_;
     BufferPtr moe_act_d_;
     BufferPtr moe_slot_list_;

@@ -161,7 +161,10 @@ inline constexpr std::size_t dtype_nbytes(DType dt, std::size_t numel) noexcept 
 //   I8:    per-head symmetric int8 with float scale (4 + aligned(head_dim) bytes, ~3.9x savings)
 //   I4R:   FWHT-rotated 4-bit per-head with MSE-optimal scale (4 + aligned(head_dim/2) bytes, ~7.5x savings)
 //   I6R:   FWHT-rotated 6-bit per-head with MSE-optimal scale (4 + aligned(hd/2) + aligned(hd/4), ~5.1x savings)
-//   NVFP4: FP4 E2M1 with per-16-elem FP8 E4M3 micro-scales + per-head FP32 scale (~6.9x savings, zero FWHT!)
+//   NVFP4: FP4 E2M1 with per-16-elem FP8 E4M3 micro-scales + per-head FP32 scale (~6.7x savings, zero FWHT!)
+//   FP8:   FP8 E4M3FN with per-head FP32 scale (4 + aligned(hd) bytes, ~3.9x savings, direct FP8/INT8 TC!)
+//   MXFP8: OCP MXFP8 E4M3FN with per-32-elem UE8M0 scales (aligned(hd/32) + aligned(hd), ~3.9x savings)
+//   MXFP4: OCP MXFP4 E2M1 with per-32-elem UE8M0 scales (aligned(hd/32) + aligned(hd/2), ~7.5x savings)
 enum class KVDType : uint32_t {
     F32   = 0,
     F16   = 1,
@@ -169,6 +172,9 @@ enum class KVDType : uint32_t {
     I4R   = 3,
     I6R   = 4,
     NVFP4 = 5,
+    FP8   = 6,
+    MXFP8 = 7,
+    MXFP4 = 8,
 };
 
 inline constexpr const char* kv_dtype_name(KVDType dt) noexcept {
@@ -179,15 +185,23 @@ inline constexpr const char* kv_dtype_name(KVDType dt) noexcept {
         case KVDType::I4R:   return "i4r";
         case KVDType::I6R:   return "i6r";
         case KVDType::NVFP4: return "nvfp4";
+        case KVDType::FP8:   return "fp8";
+        case KVDType::MXFP8: return "mxfp8";
+        case KVDType::MXFP4: return "mxfp4";
     }
     return "unknown";
+}
+
+inline constexpr bool kv_dtype_is_fp_micro(KVDType dt) noexcept {
+    return dt == KVDType::NVFP4 || dt == KVDType::FP8 || dt == KVDType::MXFP8 || dt == KVDType::MXFP4;
 }
 
 inline constexpr std::size_t kv_head_stride_bytes(KVDType dt, uint32_t head_dim) noexcept {
     switch (dt) {
         case KVDType::F32: return static_cast<std::size_t>(head_dim) * 4u;
         case KVDType::F16: return static_cast<std::size_t>(head_dim) * 2u;
-        case KVDType::I8:  return 4u + ((static_cast<std::size_t>(head_dim) + 3u) & ~std::size_t(3u));
+        case KVDType::I8:
+        case KVDType::FP8: return 4u + ((static_cast<std::size_t>(head_dim) + 3u) & ~std::size_t(3u));
         case KVDType::I4R: return 4u + ((((static_cast<std::size_t>(head_dim) + 1u) / 2u) + 3u) & ~std::size_t(3u));
         case KVDType::I6R: {
             const std::size_t lo = ((((static_cast<std::size_t>(head_dim) + 1u) / 2u) + 3u) & ~std::size_t(3u));
@@ -199,6 +213,18 @@ inline constexpr std::size_t kv_head_stride_bytes(KVDType dt, uint32_t head_dim)
             const std::size_t sc_b   = (n_blks + 3u) & ~std::size_t(3u);
             const std::size_t dat_b  = ((((static_cast<std::size_t>(head_dim) + 1u) / 2u) + 3u) & ~std::size_t(3u));
             return 4u + sc_b + dat_b;
+        }
+        case KVDType::MXFP8: {
+            const std::size_t n_blks = (static_cast<std::size_t>(head_dim) + 31u) / 32u;
+            const std::size_t sc_b   = (n_blks + 3u) & ~std::size_t(3u);
+            const std::size_t dat_b  = (static_cast<std::size_t>(head_dim) + 3u) & ~std::size_t(3u);
+            return sc_b + dat_b;
+        }
+        case KVDType::MXFP4: {
+            const std::size_t n_blks = (static_cast<std::size_t>(head_dim) + 31u) / 32u;
+            const std::size_t sc_b   = (n_blks + 3u) & ~std::size_t(3u);
+            const std::size_t dat_b  = ((((static_cast<std::size_t>(head_dim) + 1u) / 2u) + 3u) & ~std::size_t(3u));
+            return sc_b + dat_b;
         }
     }
     return static_cast<std::size_t>(head_dim) * 4u;

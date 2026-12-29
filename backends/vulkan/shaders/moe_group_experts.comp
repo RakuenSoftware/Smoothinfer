@@ -1,9 +1,13 @@
 #version 450
 
-// GPU-side Expert Grouping for Grouped DP4A MoE Prefill (E <= 512, 1 WG of 256 threads, 0 host syncs):
-// - Groups valid (m, k) slots by expert ID into fixed-size batches of up to 8 slots per task.
-// - Writes TaskBuf[task * 10 + {0..9}] = { eid, cnt, s0..s7 } and 24-byte VkDispatchIndirectCommand[2].
+// GPU-side Expert Grouping for Grouped MoE Prefill (E <= 512, 1 WG of 256 threads, 0 host syncs):
+// - TASK_BATCH == 8 (default, DP4A): writes TaskBuf[task * 10 + {0..9}] = { eid, cnt, s0..s7 }
+// - TASK_BATCH == 32 (WMMA NVFP4):   writes TaskBuf[task * 3 + {0..2}]  = { eid, slot_off, cnt }
+//   (WMMA shader reads SlotList[slot_off .. slot_off + cnt - 1] directly!)
+// - Writes 24-byte VkDispatchIndirectCommand[2] into IndirectBuf[0..5].
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint TASK_BATCH = 8u;
 
 layout(set = 0, binding = 0) readonly buffer BufTopIds    { int  TopIds[]; };
 layout(set = 0, binding = 1) buffer BufSlotList           { uint SlotList[]; };
@@ -52,7 +56,7 @@ void main() {
         for (uint j = 0u; j < 32u; ++j) {
             uint c = s_cnt[base + j];
             sc += c;
-            st += (c + 7u) >> 3u;
+            st += (c + TASK_BATCH - 1u) / TASK_BATCH;
         }
         s_blk_c[tid] = sc;
         s_blk_t[tid] = st;
@@ -85,7 +89,7 @@ void main() {
             s_cur[idx]  = ac;
             s_toff[idx] = at;
             ac += c;
-            at += (c + 7u) >> 3u;
+            at += (c + TASK_BATCH - 1u) / TASK_BATCH;
         }
     }
     barrier();
@@ -100,21 +104,28 @@ void main() {
     }
     barrier();
 
-    // 5. Emit up-to-8-token tasks per expert.
+    // 5. Emit up-to-TASK_BATCH-token tasks per expert.
     for (uint e = tid; e < pc.E; e += 256u) {
         uint c = s_cnt[e];
         if (c == 0u) continue;
         uint base = s_off[e];
         uint tb   = s_toff[e];
-        uint nt   = (c + 7u) >> 3u;
+        uint nt   = (c + TASK_BATCH - 1u) / TASK_BATCH;
         for (uint j = 0u; j < nt; ++j) {
-            uint start = j * 8u;
-            uint n = min(8u, c - start);
-            uint o = (tb + j) * 10u;
-            TaskBuf[o + 0u] = e;
-            TaskBuf[o + 1u] = n;
-            for (uint k = 0u; k < 8u; ++k) {
-                TaskBuf[o + 2u + k] = (k < n) ? SlotList[base + start + k] : 0u;
+            uint start = j * TASK_BATCH;
+            uint n = min(TASK_BATCH, c - start);
+            if (TASK_BATCH == 8u) {
+                uint o = (tb + j) * 10u;
+                TaskBuf[o + 0u] = e;
+                TaskBuf[o + 1u] = n;
+                for (uint k = 0u; k < 8u; ++k) {
+                    TaskBuf[o + 2u + k] = (k < n) ? SlotList[base + start + k] : 0u;
+                }
+            } else {
+                uint o = (tb + j) * 3u;
+                TaskBuf[o + 0u] = e;
+                TaskBuf[o + 1u] = base + start;
+                TaskBuf[o + 2u] = n;
             }
         }
     }

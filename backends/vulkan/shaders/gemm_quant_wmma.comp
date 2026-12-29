@@ -97,9 +97,9 @@ void dequant_store_b(uint k0, uint n_g, bool n_ok, uint sb_dst, uint nb32, uint 
         }
         float d_b = uintBitsToFloat(q4_h0);
         uint sp   = q4_h1 >> (half_idx * 16u);
-        f16vec2 hsc0 = f16vec2(float16_t(d_b * fp8_e4m3_pos_to_f32(sp & 0xFFu)));
-        f16vec2 hsc1 = f16vec2(float16_t(d_b * fp8_e4m3_pos_to_f32((sp >> 8u) & 0xFFu)));
-        store_nvfp4_32(sb_dst, w0, w1, w2, w3, hsc0, hsc1);
+        float sc0 = d_b * fp8_e4m3_pos_to_f32(sp & 0x7Fu);
+        float sc1 = d_b * fp8_e4m3_pos_to_f32((sp >> 8u) & 0x7Fu);
+        store_nvfp4_32(sb_dst, w0, w1, w2, w3, sc0, sc1);
     } else {
         dequant_store_b_shared(k0, n_g, sb_dst, nb32, nb256, ((k0 >> 5u) & 7u) == 0u,
                                q6_d, q6_s0, q6_s1, q6_s2, q6_s3);
@@ -178,11 +178,6 @@ void main() {
     uint m_wg = tile_m * 64u;
     uint n_wg = tile_n * 128u;
     if (m_wg >= pc.M || n_wg >= pc.N) return;
-    if (B_DTYPE == 10u || B_DTYPE == 11u) {
-        sNvfp4Pair[tid]        = make_nvfp4_pair(tid);
-        sNvfp4Pair[tid + 128u] = make_nvfp4_pair(tid + 128u);
-        barrier();
-    }
 
     coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> mC00 =
         coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);

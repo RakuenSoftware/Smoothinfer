@@ -13,13 +13,14 @@ layout(set = 0, binding = 0) readonly buffer BufAct    { vec4  Act4[]; };
 layout(set = 0, binding = 1) readonly buffer BufTopIds { int   TopIds[]; };
 layout(set = 0, binding = 2) readonly buffer BufTopW   { float TopW[]; };
 layout(set = 0, binding = 3) readonly buffer BufDown   { uvec2 Down2[]; };
-layout(set = 0, binding = 4) writeonly buffer BufOut   { float Out[]; };
+layout(set = 0, binding = 4) buffer BufOut             { float Out[]; };
 
 layout(push_constant) uniform Push {
     uint M;
     uint H;
     uint FF;
     uint top_k;
+    uint accumulate;
 } pc;
 
 #define SI_VK_NVFP4_MOE_REDUCE
@@ -28,11 +29,6 @@ layout(push_constant) uniform Push {
 void main() {
     uint lane = gl_LocalInvocationID.x;
     uint ly   = gl_LocalInvocationID.y;
-    uint tid  = ly * gl_WorkGroupSize.x + lane;
-    for (uint li = tid; li < 256u; li += gl_WorkGroupSize.x * 4u) {
-        sNvfp4Pair[li] = make_nvfp4_pair(li);
-    }
-    barrier();
 
     uint n0 = (gl_WorkGroupID.x * 4u + ly) * 2u;
     uint m  = gl_WorkGroupID.y;
@@ -70,11 +66,11 @@ void main() {
                 uint ab = a_base + (blk << 4u) + (sb << 2u);
                 vec4 x0 = Act4[ab + 0u], x1 = Act4[ab + 1u], x2 = Act4[ab + 2u], x3 = Act4[ab + 3u];
 
-                float sc0 = uintBitsToFloat(subgroupShuffle(h0.x, grp0)) * fp8_e4m3_pos_to_f32((subgroupShuffle(h0.y, grp0) >> (sb * 8u)) & 0xFFu);
-                acc0 = fma(dot8_fast(x0, x1, w0.x) + dot8_fast(x2, x3, w0.y), sc0, acc0);
+                float sc0 = (uintBitsToFloat(subgroupShuffle(h0.x, grp0)) * 16384.0) * fp8_e4m3_pos_to_f32((subgroupShuffle(h0.y, grp0) >> (sb * 8u)) & 0xFFu);
+                acc0 = fma(dot8_s14(x0, x1, w0.x) + dot8_s14(x2, x3, w0.y), sc0, acc0);
                 if (has1) {
-                    float sc1 = uintBitsToFloat(subgroupShuffle(h1.x, grp0)) * fp8_e4m3_pos_to_f32((subgroupShuffle(h1.y, grp0) >> (sb * 8u)) & 0xFFu);
-                    acc1 = fma(dot8_fast(x0, x1, w1.x) + dot8_fast(x2, x3, w1.y), sc1, acc1);
+                    float sc1 = (uintBitsToFloat(subgroupShuffle(h1.x, grp0)) * 16384.0) * fp8_e4m3_pos_to_f32((subgroupShuffle(h1.y, grp0) >> (sb * 8u)) & 0xFFu);
+                    acc1 = fma(dot8_s14(x0, x1, w1.x) + dot8_s14(x2, x3, w1.y), sc1, acc1);
                 }
             }
         }
@@ -82,7 +78,10 @@ void main() {
         tot1 = fma(ew, moe_lane_sum(acc1, ly, lane), tot1);
     }
     if (valid_row && lane == 0u) {
-        Out[m * pc.H + n0] = tot0;
-        if (has1) Out[m * pc.H + n0 + 1u] = tot1;
+        uint o = m * pc.H + n0;
+        Out[o] = (pc.accumulate != 0u) ? (Out[o] + tot0) : tot0;
+        if (has1) {
+            Out[o + 1u] = (pc.accumulate != 0u) ? (Out[o + 1u] + tot1) : tot1;
+        }
     }
 }

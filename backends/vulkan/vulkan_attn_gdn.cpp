@@ -93,7 +93,57 @@ Status VulkanDevice::op_attention(Stream&, const Buffer& q, const Buffer& k, con
     const float scale = (p.scale > 0.0f) ? p.scale : (1.0f / std::sqrt(static_cast<float>(p.head_dim)));
     const uint32_t kv_dt = static_cast<uint32_t>(p.kv_dtype);
 
-    // Split-K FlashDecoding fast path for long-context decode (seq_q == 1 && span >= 256).
+    // Direct Zero-FP16/FP32 DP4A Split-K GQA (8-wave cooperative LDS) for NVFP4/FP8/MXFP8/MXFP4
+    // Handles seq_q <= 15 (decode & draft verify) AND seq_q >= 16 fallback when INT8 WMMA isn't available!
+    const bool is_fp_micro = (kv_dt >= 5u && kv_dt <= 8u);
+    const uint32_t hi_fp = (p.head_dim == 64u) ? 0u : ((p.head_dim == 128u) ? 1u : ((p.head_dim == 256u) ? 2u : 3u));
+    const uint32_t hp_fp = (scale > 0.25f) ? 1u : 0u;
+    const bool can_wmma_i8 = (p.seq_q >= 16u) && is_fp_micro &&
+                             (p.head_dim == 64u || p.head_dim == 128u || p.head_dim == 256u || p.head_dim == 512u) &&
+                             has_attn_wmma_i8_[hi_fp][hp_fp];
+    if (is_fp_micro && has_splitk_gqa_dp4a_ && !can_wmma_i8 &&
+        (p.head_dim == 64u || p.head_dim == 128u || p.head_dim == 256u || p.head_dim == 512u)) {
+        const uint32_t max_kv0 = p.causal ? std::min<uint32_t>(p.seq_kv, p.pos_offset + 1u) : p.seq_kv;
+        const uint32_t min_kv0 = (p.sliding_window > 0u && max_kv0 > p.sliding_window)
+                                     ? (max_kv0 - p.sliding_window) : 0u;
+        const uint32_t max_kv_all = p.causal ? std::min<uint32_t>(p.seq_kv, p.pos_offset + p.seq_q) : p.seq_kv;
+        const uint32_t span = (max_kv_all > min_kv0) ? (max_kv_all - min_kv0) : 0u;
+        if (span >= 1u) {
+            const uint32_t gqa_ratio = (p.n_kv_heads > 0u && (p.n_heads % p.n_kv_heads) == 0u)
+                                           ? (p.n_heads / p.n_kv_heads) : 1u;
+            const bool gt8 = (gqa_ratio > 8u && p.head_dim <= 256u);
+            const uint32_t heads_per_wg = gt8 ? 16u : 8u;
+            const uint32_t wgs_per_kvh  = (gqa_ratio + heads_per_wg - 1u) / heads_per_wg;
+            const uint32_t gx = p.n_kv_heads * wgs_per_kvh;
+            const uint32_t max_sp = (p.seq_q == 1u) ? ((gx <= 4u) ? 24u : 12u) : ((p.seq_q <= 16u) ? 4u : 1u);
+            const uint32_t num_splits = std::max<uint32_t>(1u, std::min<uint32_t>(max_sp, (span + 31u) / 32u));
+            const std::size_t po_bytes = static_cast<std::size_t>(p.seq_q) * p.n_heads * num_splits * p.head_dim * sizeof(float);
+            const std::size_t ml_bytes = static_cast<std::size_t>(p.seq_q) * p.n_heads * num_splits * 2u * sizeof(float);
+            if (Status st = ensure_buf(attn_po_buf_, po_bytes); !st) return st;
+            if (Status st = ensure_buf(attn_ml_buf_, ml_bytes); !st) return st;
+
+            auto pipe_or = get_or_create_attn_dp4a_pipe(p.head_dim, kv_dt, gt8);
+            if (!pipe_or) return pipe_or.status();
+
+            struct SplitDp4aPush {
+                uint32_t min_kv, max_kv, n_heads, n_kv_heads, head_dim, num_splits;
+                float scale, logit_softcap;
+                uint32_t kv_dtype, sliding_window, causal, seq_kv;
+            } spc{min_kv0, max_kv0, p.n_heads, p.n_kv_heads, p.head_dim, num_splits,
+                  scale, p.logit_softcap, kv_dt, p.sliding_window, p.causal ? 1u : 0u, p.seq_kv};
+            Status st = dispatch_compute(**pipe_or, {&q, &k, &v, attn_po_buf_.get(), attn_ml_buf_.get()},
+                                         &spc, sizeof(spc), gx, num_splits, p.seq_q, (1u << 3) | (1u << 4));
+            if (!st) return st;
+
+            struct ReducePush {
+                uint32_t n_heads, head_dim, num_splits, kv_dtype;
+            } rpc{p.n_heads, p.head_dim, num_splits, kv_dt};
+            return dispatch_compute(pipe_attention_reduce_, {attn_po_buf_.get(), attn_ml_buf_.get(), &out},
+                                    &rpc, sizeof(rpc), p.n_heads, p.seq_q, 1, 1u << 2);
+        }
+    }
+
+    // Split-K FlashDecoding fast path for long-context decode (seq_q == 1 && span >= 64).
     if (p.seq_q == 1) {
         const uint32_t max_kv = p.causal ? std::min<uint32_t>(p.seq_kv, p.pos_offset + 1u) : p.seq_kv;
         const uint32_t min_kv = (p.sliding_window > 0u && max_kv > p.sliding_window)
@@ -116,7 +166,7 @@ Status VulkanDevice::op_attention(Stream&, const Buffer& q, const Buffer& k, con
             Status st;
             const PipelineBundle* gqa_pipe = nullptr;
             uint32_t gqa_sub = 1u;
-            if (has_splitk_gqa_ && kv_dt != 3u && kv_dt != 4u && gqa_ratio >= 2u) {
+            if (has_splitk_gqa_ && kv_dt <= 2u && gqa_ratio >= 2u) {
                 if (p.head_dim <= 128u) {
                     if ((gqa_ratio % 8u) == 0u)      { gqa_pipe = &pipe_attention_splitk_gqa_[2]; gqa_sub = 8u; }
                     else if ((gqa_ratio % 4u) == 0u) { gqa_pipe = &pipe_attention_splitk_gqa_[1]; gqa_sub = 4u; }
@@ -160,16 +210,26 @@ Status VulkanDevice::op_attention(Stream&, const Buffer& q, const Buffer& k, con
         uint32_t kv_dtype;
     } pc{p.seq_q, p.seq_kv, p.n_heads, p.n_kv_heads, p.head_dim, p.pos_offset, scale,
          p.causal ? 1u : 0u, p.sliding_window, p.logit_softcap, kv_dt};
+    // Direct Zero-FP16/FP32-Dequant Hardware INT8 Cooperative Matrix Prefill for NVFP4/FP8/MXFP8/MXFP4!
+    if (can_wmma_i8) {
+        auto pipe_or = get_or_create_attn_wmma_i8_pipe(p.head_dim, kv_dt, hp_fp != 0u);
+        if (pipe_or) {
+            const uint32_t br = (p.head_dim <= 128u) ? 64u : ((p.head_dim == 256u && hp_fp == 0u) ? 64u : 32u);
+            const uint32_t gx = (p.seq_q + br - 1u) / br;
+            return dispatch_compute(**pipe_or, {&q, &k, &v, &out},
+                                    &pc, sizeof(pc), gx, p.n_heads, 1, 1u << 3);
+        }
+    }
     // Hardware RDNA3 WMMA FlashAttention-2 prefill (Br=64 x Bc=32) for F32/F16/I8 KV!
     if (has_attn_wmma_512_ && p.seq_q >= 4u && p.head_dim == 512u &&
-        (kv_dt <= 2u || kv_dt == 5u)) {
+        (kv_dt <= 2u)) {
         const uint32_t gx = (p.seq_q + 15u) / 16u;
         return dispatch_compute(pipe_attention_prefill_wmma_512_, {&q, &k, &v, &out},
                                 &pc, sizeof(pc), gx, p.n_heads, 1, 1u << 3);
     }
     if (has_attn_wmma_ && p.seq_q >= 16u &&
         (p.head_dim == 64u || p.head_dim == 128u || (p.head_dim == 256u && has_attn_wmma_256_)) &&
-        (kv_dt <= 2u || kv_dt == 5u) && p.logit_softcap == 0.0f) {
+        (kv_dt <= 2u) && p.logit_softcap == 0.0f) {
         const uint32_t gx = (p.seq_q + 63u) / 64u;
         const uint32_t pi = (p.head_dim == 64u) ? 0u : ((p.head_dim == 128u) ? 1u : 2u);
         return dispatch_compute(pipe_attention_prefill_wmma_[pi], {&q, &k, &v, &out},

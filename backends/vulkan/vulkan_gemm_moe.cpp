@@ -118,12 +118,13 @@ Status VulkanDevice::op_gemm(Stream&, const Buffer& a, const Buffer& b, Buffer& 
     //    - M = 2..8 (Q4_K/Q8_0/Q6_K): packed-FP16 Wave32 coalesced multi-row GEMV (~80 GB/s DDR5, 16 waves/SIMD!)
     //    - M = 4..16 (other dtypes) & M = 9..16: RDNA3 WMMA 16x64x64
     //    - M > 16: Software-pipelined double-buffered RDNA3 WMMA 64x128x32
+    const bool is_nvfp4_dt = (p.b_dtype == DType::NVFP4 || p.b_dtype == DType::NVFP4_SPLIT) && (p.K & 63u) == 0u;
     const bool mrow_dt_ok =
         (p.b_dtype == DType::Q4_K && (p.K & 255u) == 0u) ||
         (p.b_dtype == DType::Q5_K && (p.K & 255u) == 0u) ||
         (p.b_dtype == DType::Q8_0 && (p.K & 63u) == 0u) ||
         (p.b_dtype == DType::Q6_K && (p.K & 255u) == 0u) ||
-        (p.b_dtype == DType::NVFP4 && (p.K & 63u) == 0u);
+        is_nvfp4_dt;
     // Non-WMMA FP16 Wave32 GPUs (e.g. Intel UHD 770 Xe-LP) use tiled SPEC_M=8 mrow for ALL M >= 4 prefill!
     // Hardware DP4A Q8_0 prefill GEMM (M >= 4): zero weight unpack, 2x smaller int8 activation cache,
     // SPEC_M up to 12 (1 weight pass for M=9..12!), and full top-down scheduling on Intel Xe / RDNA / Vega-20.
@@ -144,27 +145,35 @@ Status VulkanDevice::op_gemm(Stream&, const Buffer& a, const Buffer& b, Buffer& 
     }
 
     const bool mrow_ok = has_fp16_mrow_ && p.trans_b && p.ldc == 0u &&
-                         p.c_col_offset == 0u && p.M >= 4u && p.K >= 256u && mrow_dt_ok &&
-                         (p.M <= 8u || !has_wmma_f16_);
+                         p.c_col_offset == 0u && p.K >= 256u && mrow_dt_ok &&
+                         ((is_nvfp4_dt && p.M >= 2u && (p.M <= 5u || !has_wmma_f16_)) ||
+                          (!is_nvfp4_dt && p.M >= 4u && (p.M <= 8u || !has_wmma_f16_)));
     const uint32_t wmma_dt = (dt_code <= 9u) ? dt_code : ((dt_code == 17u) ? 10u : ((dt_code == 18u) ? 11u : 0xFFFFFFFFu));
     if (p.c_col_offset == 0u &&
         (mrow_ok || (has_wmma_f16_ && p.trans_b && p.M >= 4u && p.K >= 256u && !(has_fast_sg_gemv_ && (p.N <= 2u || (p.M <= 8u && p.N <= 8u)) && (dt_code <= 2u || dt_code == 7u)))) &&
         (p.K & 31u) == 0u && wmma_dt <= 11u) {
         const bool k_aligned = (dt_code == 5u || dt_code == 6u || dt_code == 9u)
                                    ? ((p.K & 255u) == 0u)
-                                   : ((dt_code == 17u) ? ((p.K & 63u) == 0u) : true);
+                                   : ((dt_code == 17u || dt_code == 18u) ? ((p.K & 63u) == 0u) : true);
         if (k_aligned) {
             if (Status cst = ensure_a_f16(a, static_cast<std::size_t>(p.M) * p.K); !cst) return cst;
             GemmPush pc{p.M, p.N, p.K, dt_code, p.alpha, p.beta};
             if (mrow_ok) {
                 const uint32_t gx8 = (p.N + 7u) / 8u;
-                const uint32_t mi  = (p.M <= 8u) ? (p.M - 4u) : 4u;
                 const uint32_t gy  = (p.M <= 8u) ? 1u : ((p.M + 7u) / 8u);
+                if (is_nvfp4_dt) {
+                    const uint32_t nv_mi = (p.M <= 8u) ? (p.M - 2u) : 6u;
+                    const PipelineBundle& mpipe = (p.b_dtype == DType::NVFP4)
+                        ? pipe_gemm_quant_nvfp4_mrow_[nv_mi]
+                        : pipe_gemm_quant_nvfp4_split_mrow_[nv_mi];
+                    return dispatch_compute(mpipe, {a_f16_buf_.get(), &b, &c},
+                                            &pc, sizeof(pc), gx8, gy, 1, 1u << 2, work);
+                }
+                const uint32_t mi  = (p.M <= 8u) ? (p.M - 4u) : 4u;
                 const PipelineBundle& mpipe =
                     (p.b_dtype == DType::Q4_K) ? pipe_gemm_quant_q4_k_mrow_[mi] :
                     (p.b_dtype == DType::Q5_K) ? pipe_gemm_quant_q5_k_mrow_[mi] :
                     (p.b_dtype == DType::Q8_0) ? pipe_gemm_quant_q8_0_mrow_[mi] :
-                    (p.b_dtype == DType::NVFP4) ? pipe_gemm_quant_nvfp4_mrow_[mi] :
                     pipe_gemm_quant_q6_k_mrow_[mi];
                 return dispatch_compute(mpipe, {a_f16_buf_.get(), &b, &c},
                                         &pc, sizeof(pc), gx8, gy, 1, 1u << 2, work);
@@ -174,6 +183,15 @@ Status VulkanDevice::op_gemm(Stream&, const Buffer& a, const Buffer& b, Buffer& 
                 float alpha, beta;
                 uint32_t ldc;
             } wpc{p.M, p.N, p.K, wmma_dt, p.alpha, p.beta, p.ldc};
+            if (is_nvfp4_dt && p.M >= 64u) {
+                const uint32_t sp = (p.b_dtype == DType::NVFP4_SPLIT) ? 1u : 0u;
+                if (pipe_gemm_quant_nvfp4_wmma_[sp].pipeline != VK_NULL_HANDLE) {
+                    const uint32_t gx = (p.N + 127u) / 128u;
+                    const uint32_t gy = (p.M + 127u) / 128u;
+                    return dispatch_compute(pipe_gemm_quant_nvfp4_wmma_[sp], {a_f16_buf_.get(), &b, &c},
+                                            &wpc, sizeof(wpc), gx, gy, 1, 1u << 2, work);
+                }
+            }
             if (p.M <= 16u && (p.K & 63u) == 0u) {
                 const uint32_t gx16 = (p.N + 63u) / 64u;
                 return dispatch_compute(pipe_gemm_quant_wmma_m16_[wmma_dt], {a_f16_buf_.get(), &b, &c},
@@ -245,7 +263,8 @@ Status VulkanDevice::op_gemm(Stream&, const Buffer& a, const Buffer& b, Buffer& 
             case DType::Q4_K:    if ((p.K & 255u) == 0u) decode_pipe = &pipe_gemm_quant_q4_k_; break;
             case DType::Q5_K:    if ((p.K & 255u) == 0u) decode_pipe = &pipe_gemm_quant_q5_k_; break;
             case DType::Q6_K:    if ((p.K & 255u) == 0u) decode_pipe = &pipe_gemm_quant_q6_k_; break;
-            case DType::NVFP4:   if ((p.K & 63u)  == 0u) decode_pipe = &pipe_gemm_quant_nvfp4_; break;
+            case DType::NVFP4:       if ((p.K & 63u)  == 0u) decode_pipe = &pipe_gemm_quant_nvfp4_; break;
+            case DType::NVFP4_SPLIT: if ((p.K & 63u)  == 0u) decode_pipe = &pipe_gemm_quant_nvfp4_split_; break;
             case DType::IQ3_XXS: if ((p.K & 255u) == 0u) { decode_pipe = &pipe_gemm_quant_iq3_xxs_; needs_iq_lut = true; } break;
             case DType::IQ4_XS:  if ((p.K & 255u) == 0u) decode_pipe = &pipe_gemm_quant_iq4_xs_; break;
             default: break;
@@ -487,7 +506,7 @@ Status VulkanDevice::op_moe_fused_ffn(Stream&,
         (p.post_topk_expert_scale || p.preselected_topk || router_bias == nullptr) &&
         shexp_ok && expert_slot_map == nullptr &&
         p.num_experts <= 512u && p.top_k <= 16u;
-    const bool nvfp4_moe_ok = common_ok && has_moe_nvfp4_ && !p.accumulate_out && !has_shexp &&
+    const bool nvfp4_moe_ok = common_ok && has_moe_nvfp4_ && !has_shexp &&
         p.gate_dtype == DType::NVFP4 && p.up_dtype == DType::NVFP4 && p.down_dtype == DType::NVFP4 &&
         (p.H & 63u) == 0u && (p.FF & 63u) == 0u;
     const bool quant_moe_ok = common_ok && has_moe_quant_ && !nvfp4_moe_ok &&
@@ -528,10 +547,54 @@ Status VulkanDevice::op_moe_fused_ffn(Stream&,
         top_w_buf   = moe_top_w_.get();
     }
 
-    const std::size_t act_b = static_cast<std::size_t>(p.M) * p.top_k * p.FF * sizeof(float);
-    if (Status st = ensure_buf(moe_act_, act_b); !st) return st;
-
+    static const bool disable_moe_group = env_flag_enabled("SI_VK_DISABLE_MOE_GROUP");
     if (nvfp4_moe_ok) {
+        const bool use_nvfp4_wmma = !disable_moe_group && has_moe_nvfp4_wmma_ && (p.M >= 16u);
+        if (use_nvfp4_wmma) {
+            const std::size_t total_slots = static_cast<std::size_t>(p.M) * p.top_k;
+            if (Status st = ensure_a_f16(x, static_cast<std::size_t>(p.M) * p.H); !st) return st;
+            if (Status st = ensure_buf(moe_slot_list_, total_slots * sizeof(uint32_t)); !st) return st;
+            if (Status st = ensure_buf(moe_task_buf_, total_slots * 3u * sizeof(uint32_t)); !st) return st;
+            if (Status st = ensure_buf(moe_indirect_buf_, 6u * sizeof(uint32_t)); !st) return st;
+            if (Status st = ensure_buf(moe_act_f16_, total_slots * p.FF * sizeof(uint16_t)); !st) return st;
+            if (Status st = ensure_buf(moe_tmp_out_, total_slots * p.H * sizeof(float)); !st) return st;
+
+            struct GrpPush { uint32_t M, E, top_k, gx_gu, gx_dn; } grp_pc{
+                p.M, p.num_experts, p.top_k, (p.FF + 63u) / 64u, (p.H + 63u) / 64u
+            };
+            if (Status st = dispatch_compute(pipe_moe_group_experts_32_,
+                                             {top_ids_buf, moe_slot_list_.get(), moe_task_buf_.get(), moe_indirect_buf_.get()},
+                                             &grp_pc, sizeof(grp_pc), 1u, 1u, 1u, (1u << 1) | (1u << 2) | (1u << 3)); !st) {
+                return st;
+            }
+            struct WmmaGuPush { uint32_t H, FF, top_k, use_gelu; } wgpc{
+                p.H, p.FF, p.top_k, p.gelu ? 1u : 0u
+            };
+            if (Status st = dispatch_compute(pipe_moe_gu_grp_nvfp4_wmma_,
+                                             {a_f16_buf_.get(), moe_slot_list_.get(), moe_task_buf_.get(),
+                                              &gate_exps, &up_exps, moe_act_f16_.get()},
+                                             &wgpc, sizeof(wgpc), 0u, 0u, 0u, 1u << 5, 0u,
+                                             moe_indirect_buf_.get(), 0u); !st) {
+                return st;
+            }
+            struct WmmaDnPush { uint32_t H, FF, top_k, pad0; } wdpc{ p.H, p.FF, p.top_k, 0u };
+            if (Status st = dispatch_compute(pipe_moe_dn_grp_nvfp4_wmma_,
+                                             {moe_act_f16_.get(), moe_slot_list_.get(), moe_task_buf_.get(),
+                                              top_w_buf, &down_exps, moe_tmp_out_.get()},
+                                             &wdpc, sizeof(wdpc), 0u, 0u, 0u, 1u << 5, 0u,
+                                             moe_indirect_buf_.get(), 3u * sizeof(uint32_t)); !st) {
+                return st;
+            }
+            const uint32_t H4 = p.H >> 2u;
+            struct RedPush { uint32_t M, H4, top_k, accumulate; } rpc{
+                p.M, H4, p.top_k, p.accumulate_out ? 1u : 0u
+            };
+            return dispatch_compute(pipe_moe_reduce_slots_,
+                                    {top_ids_buf, moe_tmp_out_.get(), &out},
+                                    &rpc, sizeof(rpc), (p.M * H4 + 255u) / 256u, 1u, 1u, 1u << 2);
+        }
+        const std::size_t act_b = static_cast<std::size_t>(p.M) * p.top_k * p.FF * sizeof(float);
+        if (Status st = ensure_buf(moe_act_, act_b); !st) return st;
         struct GuPush { uint32_t M, H, FF, top_k, use_gelu; } gpc{
             p.M, p.H, p.FF, p.top_k, p.gelu ? 1u : 0u
         };
@@ -540,11 +603,16 @@ Status VulkanDevice::op_moe_fused_ffn(Stream&,
                                      &gpc, sizeof(gpc), (p.FF + 7u) / 8u, p.top_k, p.M, 1u << 4);
         if (!st) return st;
 
-        struct DnPush { uint32_t M, H, FF, top_k; } dpc{ p.M, p.H, p.FF, p.top_k };
+        struct DnPush { uint32_t M, H, FF, top_k, accumulate; } dpc{
+            p.M, p.H, p.FF, p.top_k, p.accumulate_out ? 1u : 0u
+        };
         return dispatch_compute(pipe_moe_down_reduce_nvfp4_,
                                 {moe_act_.get(), top_ids_buf, top_w_buf, &down_exps, &out},
                                 &dpc, sizeof(dpc), (p.H + 7u) / 8u, p.M, 1u, 1u << 4);
     }
+
+    const std::size_t act_b = static_cast<std::size_t>(p.M) * p.top_k * p.FF * sizeof(float);
+    if (Status st = ensure_buf(moe_act_, act_b); !st) return st;
 
     const uint32_t g_dt = shader_dtype_code(p.gate_dtype);
     const uint32_t u_dt = shader_dtype_code(p.up_dtype);
@@ -553,7 +621,6 @@ Status VulkanDevice::op_moe_fused_ffn(Stream&,
     const bool use_dp4a_dn = has_dp4a_q8_ && is_quant_moe_dt(p.down_dtype, p.FF);
     const bool use_dp4a_sh = has_shexp && has_dp4a_q8_ &&
                              is_quant_moe_dt(p.shexp_dtype, p.H) && is_quant_moe_dt(p.shexp_dtype, p.shexp_ff);
-    static const bool disable_moe_group = env_flag_enabled("SI_VK_DISABLE_MOE_GROUP");
     const bool use_grouped_dp4a = !disable_moe_group && has_moe_grouped_ && use_dp4a_gu && use_dp4a_dn && (p.M >= 4u);
 
     Status st = Status::ok();

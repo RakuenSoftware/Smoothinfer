@@ -22,12 +22,14 @@ shared float s_vec[512];
 
 void main() {
     uint h = gl_WorkGroupID.x;
+    uint qi = gl_WorkGroupID.y;
     if (h >= pc.n_heads) return;
     uint tid = gl_LocalInvocationID.x;
+    uint slot_off = qi * pc.n_heads * pc.num_splits;
 
     float m_global = -3.402823466e+38;
     for (uint sp = 0u; sp < pc.num_splits; ++sp) {
-        uint slot = h * pc.num_splits + sp;
+        uint slot = slot_off + h * pc.num_splits + sp;
         float ls = PartialML[slot * 2u + 1u];
         if (ls > 0.0) {
             m_global = max(m_global, PartialML[slot * 2u + 0u]);
@@ -39,7 +41,7 @@ void main() {
     for (uint s = 0u; s < 8u; ++s) o_acc[s] = 0.0;
 
     for (uint sp = 0u; sp < pc.num_splits; ++sp) {
-        uint slot = h * pc.num_splits + sp;
+        uint slot = slot_off + h * pc.num_splits + sp;
         float ms = PartialML[slot * 2u + 0u];
         float ls = PartialML[slot * 2u + 1u];
         if (ls > 0.0) {
@@ -56,7 +58,7 @@ void main() {
     }
 
     float inv_l = (l_global > 0.0) ? (1.0 / l_global) : 0.0;
-    uint o_base = h * pc.head_dim;
+    uint o_base = (qi * pc.n_heads + h) * pc.head_dim;
     if ((pc.kv_dtype == 3u || pc.kv_dtype == 4u) && is_pow2(pc.head_dim)) {
         for (uint s = 0u; s < 8u; ++s) {
             uint d = tid + s * 64u;

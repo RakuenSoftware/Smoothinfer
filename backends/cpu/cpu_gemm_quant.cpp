@@ -135,6 +135,70 @@ void f32_to_bf16_pairs_avx512(const float* src, uint32_t* dst_pairs, uint32_t n)
     }
 }
 
+
+static const float* nvfp4_fp8_pos_lut() noexcept {
+    static const auto kLut = []() {
+        std::array<float, 128> t{};
+        for (uint32_t i = 0; i < 127u; ++i) t[i] = fp8_e4m3_to_f32(static_cast<uint8_t>(i));
+        t[127] = 0.0f;
+        return t;
+    }();
+    return kLut.data();
+}
+
+template <bool IS_SPLIT>
+__attribute__((target("avx512f,avx512bw,avx512vl,avx512bf16,fma")))
+void dequant_pack_16_nvfp4_bf16_avx512(const uint8_t* b_rows, std::size_t row_bytes,
+                                       uint32_t full_k, uint32_t k0, uint32_t kc,
+                                       uint32_t sub_cols, uint32_t c0, uint32_t* dst_pairs) noexcept {
+    constexpr uint32_t NR = 48;
+    alignas(64) static constexpr float kE2M1[16] = {
+        0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
+        -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
+    };
+    const __m512 lut = _mm512_loadu_ps(kE2M1);
+    const __m128i m_lo = _mm_set1_epi8(0x0F);
+    const __m512i z512 = _mm512_setzero_si512();
+    const float* fp8 = nvfp4_fp8_pos_lut();
+    const uint32_t kp_total = kc >> 1;
+    const std::size_t q_off_base = static_cast<std::size_t>(k0) >> 1;
+    const std::size_t s_off_base = (static_cast<std::size_t>(full_k) >> 1) + (static_cast<std::size_t>(k0) >> 4);
+    const uint32_t blk0 = k0 >> 6;
+
+    for (uint32_t kp = 0; kp < kp_total; kp += 16) {
+        const uint32_t rel_k = kp << 1; // 32-element step
+        __m512i r[16];
+        for (uint32_t i = 0; i < sub_cols; ++i) {
+            const uint8_t* row = b_rows + static_cast<std::size_t>(i) * row_bytes;
+            const uint8_t* qp = nullptr;
+            float sc0 = 0.0f, sc1 = 0.0f;
+            if constexpr (!IS_SPLIT) {
+                const auto* blk = reinterpret_cast<const BlockNVFP4*>(row) + blk0 + (rel_k >> 6);
+                const uint32_t half = (rel_k >> 5) & 1u;
+                qp = blk->qs + half * 16u;
+                sc0 = blk->d * fp8[blk->sc[half * 2u + 0u] & 0x7Fu];
+                sc1 = blk->d * fp8[blk->sc[half * 2u + 1u] & 0x7Fu];
+            } else {
+                qp = row + q_off_base + (rel_k >> 1);
+                const uint8_t* sp = row + s_off_base + (rel_k >> 4);
+                sc0 = fp8[sp[0] & 0x7Fu];
+                sc1 = fp8[sp[1] & 0x7Fu];
+            }
+            const __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(qp));
+            const __m128i lo_n = _mm_and_si128(raw, m_lo);
+            const __m128i hi_n = _mm_and_si128(_mm_srli_epi16(raw, 4), m_lo);
+            const __m512 v0 = _mm512_mul_ps(_mm512_permutexvar_ps(_mm512_cvtepu8_epi32(_mm_unpacklo_epi8(lo_n, hi_n)), lut), _mm512_set1_ps(sc0));
+            const __m512 v1 = _mm512_mul_ps(_mm512_permutexvar_ps(_mm512_cvtepu8_epi32(_mm_unpackhi_epi8(lo_n, hi_n)), lut), _mm512_set1_ps(sc1));
+            r[i] = reinterpret_cast<__m512i>(_mm512_cvtne2ps_pbh(v1, v0));
+        }
+        for (uint32_t i = sub_cols; i < 16u; ++i) r[i] = z512;
+        tr16_avx512(r);
+        for (uint32_t j = 0; j < 16u; ++j) {
+            _mm512_storeu_si512(dst_pairs + static_cast<std::size_t>(kp + j) * NR + c0, r[j]);
+        }
+    }
+}
+
 __attribute__((target("avx512f,avx512bw,avx512vl,avx512bf16")))
 void pack_subpanel_16_bf16_avx512(const float* src16, uint32_t ld, uint32_t kc,
                                   uint32_t c0, uint32_t* dst_pairs) noexcept {
@@ -481,7 +545,11 @@ bool try_gemm_quant_4x4_q8(ThreadPool& pool, const CpuFeatures& features,
          (p.b_dtype == DType::Q6_K && (p.K & 255u) == 0u && p.M <= 8u)) &&
         ((p.M >= 2u && p.M <= 3u) ||
          (features.simd == SimdLevel::Avx2Fma && p.M >= 2u && (features.has_avx_vnni || p.M <= 8u)));
-    if (!(((is_fp4_4x4 && (features.simd == SimdLevel::Avx2Fma || p.M < 4u)) || is_ggml_4x4) &&
+    const bool is_nvfp4_avx512_vnni =
+        (p.b_dtype == DType::NVFP4 || p.b_dtype == DType::NVFP4_SPLIT) &&
+        (p.K & 63u) == 0u && features.has_avx512_vnni &&
+        (!features.has_avx512_bf16 || p.M <= 32u);
+    if (!(((is_fp4_4x4 && (features.simd == SimdLevel::Avx2Fma || p.M < 4u || is_nvfp4_avx512_vnni)) || is_ggml_4x4) &&
           p.K >= 256u && p.N >= 32u)) {
         return false;
     }
@@ -489,9 +557,43 @@ bool try_gemm_quant_4x4_q8(ThreadPool& pool, const CpuFeatures& features,
     const uint32_t nb_q8 = p.K >> 5u;
     const BlockQ8_1* const a_q8_ptr = a_cache.ensure_q8(pool, a, p.M, p.K, p.max_threads, true);
     const bool use_q8_mx4 = (p.b_dtype == DType::Q8_0 && p.M >= 8u);
+    const bool use_nvfp4_mx4_packed = is_nvfp4_avx512_vnni && (p.M >= 2u);
+    struct alignas(64) BlockNvQs64 { int8_t qs[64]; };
+    struct alignas(32) BlockNvMeta64 { float d[4]; int32_t bias[4]; };
+    thread_local std::vector<BlockNvQs64> a_nv_qs;
+    thread_local std::vector<BlockNvMeta64> a_nv_meta;
     const int8_t* a_qs_ptr = nullptr;
     const float*  a_ds_ptr = nullptr;
-    if (use_q8_mx4) {
+    if (use_nvfp4_mx4_packed) {
+        const uint32_t nb64 = p.K >> 6u;
+        const std::size_t need_nv = static_cast<std::size_t>(p.M) * nb64;
+        if (a_nv_qs.size() < need_nv) a_nv_qs.resize(need_nv);
+        if (a_nv_meta.size() < need_nv) a_nv_meta.resize(need_nv);
+        BlockNvQs64* qs_mut = a_nv_qs.data();
+        BlockNvMeta64* mt_mut = a_nv_meta.data();
+        auto pack_nv_range = [&](std::size_t b_beg, std::size_t b_end) {
+            for (std::size_t b = b_beg; b < b_end; ++b) {
+                const std::size_t dst_base = b * p.M;
+                for (uint32_t i = 0u; i < p.M; ++i) {
+                    const BlockQ8_1& aq0 = a_q8_ptr[static_cast<std::size_t>(i) * nb_q8 + b * 2u + 0u];
+                    const BlockQ8_1& aq1 = a_q8_ptr[static_cast<std::size_t>(i) * nb_q8 + b * 2u + 1u];
+                    int8_t* dq = qs_mut[dst_base + i].qs;
+                    std::memcpy(dq +  0u, aq0.qs +  0u, 16u);
+                    std::memcpy(dq + 16u, aq1.qs +  0u, 16u);
+                    std::memcpy(dq + 32u, aq0.qs + 16u, 16u);
+                    std::memcpy(dq + 48u, aq1.qs + 16u, 16u);
+                    BlockNvMeta64& dm = mt_mut[dst_base + i];
+                    dm.d[0] = aq0.d; dm.d[1] = aq1.d; dm.d[2] = aq0.d; dm.d[3] = aq1.d;
+                    dm.bias[0] = 12 * aq0.sum_q0; dm.bias[1] = 12 * aq1.sum_q0;
+                    dm.bias[2] = 12 * aq0.sum_q1; dm.bias[3] = 12 * aq1.sum_q1;
+                }
+            }
+        };
+        if (need_nv >= 1024u) pool.parallel_for_capped(nb64, p.max_threads, pack_nv_range);
+        else pack_nv_range(0u, nb64);
+        a_qs_ptr = reinterpret_cast<const int8_t*>(qs_mut);
+        a_ds_ptr = reinterpret_cast<const float*>(mt_mut);
+    } else if (use_q8_mx4) {
         std::tie(a_qs_ptr, a_ds_ptr) = a_cache.ensure_q8_bm(pool, a_q8_ptr, p.M, nb_q8, p.max_threads);
     }
 
@@ -516,6 +618,30 @@ bool try_gemm_quant_4x4_q8(ThreadPool& pool, const CpuFeatures& features,
                     vec_dot_q8_0_q8_1_mx4_packed(a_qs_ptr + static_cast<std::size_t>(i0) * 32u,
                                                  a_ds_ptr + static_cast<std::size_t>(i0) * 2u,
                                                  p.M, mc, r0, r1, r2, r3, p.K, dmx4);
+                    for (uint32_t m = 0u; m < mc; ++m) {
+                        store_gemm_vec<4u>(c + static_cast<std::size_t>(i0 + m) * out_ldc + p.c_col_offset + j,
+                                           dmx4[m], p.alpha, p.beta);
+                    }
+                }
+            }
+        }
+        if (use_nvfp4_mx4_packed) {
+            const bool is_split = (p.b_dtype == DType::NVFP4_SPLIT);
+            for (; j + 4u <= n_end; j += 4u) {
+                if (j + 8u < n_end) {
+                    __builtin_prefetch(b_bytes + (j + 4u) * row_bytes, 0, 1);
+                    __builtin_prefetch(b_bytes + (j + 6u) * row_bytes, 0, 1);
+                }
+                const uint8_t* r0 = b_bytes + (j + 0u) * row_bytes;
+                const uint8_t* r1 = b_bytes + (j + 1u) * row_bytes;
+                const uint8_t* r2 = b_bytes + (j + 2u) * row_bytes;
+                const uint8_t* r3 = b_bytes + (j + 3u) * row_bytes;
+                for (uint32_t i0 = 0u; i0 < p.M; i0 += 12u) {
+                    const uint32_t mc = std::min<uint32_t>(12u, p.M - i0);
+                    float dmx4[12][4];
+                    vec_dot_nvfp4_q8_1_mx4_packed(a_qs_ptr + static_cast<std::size_t>(i0) * 64u,
+                                                  a_ds_ptr + static_cast<std::size_t>(i0) * 8u,
+                                                  p.M, mc, is_split, r0, r1, r2, r3, p.K, dmx4);
                     for (uint32_t m = 0u; m < mc; ++m) {
                         store_gemm_vec<4u>(c + static_cast<std::size_t>(i0 + m) * out_ldc + p.c_col_offset + j,
                                            dmx4[m], p.alpha, p.beta);
@@ -661,17 +787,25 @@ bool try_gemm_quant_avx512_panel48(ThreadPool& pool, const CpuFeatures& features
             for (uint32_t k0 = 0u; k0 < p.K; k0 += kc_base) {
                 const uint32_t kc = std::min<uint32_t>(kc_base, p.K - k0);
                 if (use_bf16 && (kc % 32u == 0u)) {
-                    // Dequantize & pack 16 rows at a time in a 16 KB L1D-hot buffer (no 96 KB tmp_rows spill!)
+                    // Dequantize & pack 16 rows at a time (fused zero-buffer for NVFP4/NVFP4_SPLIT!)
                     for (uint32_t c0 = 0u; c0 < NR; c0 += 16u) {
                         const uint32_t sub_cols = (c0 < cols) ? std::min<uint32_t>(16u, cols - c0) : 0u;
-                        for (uint32_t i = 0u; i < sub_cols; ++i) {
-                            dequantize_row_slice(p.b_dtype, b_bytes + (n0 + c0 + i) * row_bytes, p.K, k0,
-                                                 tmp_rows.data() + static_cast<std::size_t>(i) * kc, kc);
+                        if (p.b_dtype == DType::NVFP4 && (k0 & 63u) == 0u) {
+                            dequant_pack_16_nvfp4_bf16_avx512<false>(
+                                b_bytes + (n0 + c0) * row_bytes, row_bytes, p.K, k0, kc, sub_cols, c0, packed_bf16.data());
+                        } else if (p.b_dtype == DType::NVFP4_SPLIT && (k0 & 31u) == 0u) {
+                            dequant_pack_16_nvfp4_bf16_avx512<true>(
+                                b_bytes + (n0 + c0) * row_bytes, row_bytes, p.K, k0, kc, sub_cols, c0, packed_bf16.data());
+                        } else {
+                            for (uint32_t i = 0u; i < sub_cols; ++i) {
+                                dequantize_row_slice(p.b_dtype, b_bytes + (n0 + c0 + i) * row_bytes, p.K, k0,
+                                                     tmp_rows.data() + static_cast<std::size_t>(i) * kc, kc);
+                            }
+                            for (uint32_t i = sub_cols; i < 16u; ++i) {
+                                std::fill_n(tmp_rows.data() + static_cast<std::size_t>(i) * kc, kc, 0.0f);
+                            }
+                            pack_subpanel_16_bf16_avx512(tmp_rows.data(), kc, kc, c0, packed_bf16.data());
                         }
-                        for (uint32_t i = sub_cols; i < 16u; ++i) {
-                            std::fill_n(tmp_rows.data() + static_cast<std::size_t>(i) * kc, kc, 0.0f);
-                        }
-                        pack_subpanel_16_bf16_avx512(tmp_rows.data(), kc, kc, c0, packed_bf16.data());
                     }
                     run_panel_48_bf16_avx512(a_bf16_ptr + (k0 >> 1u), p.M, k_pairs,
                                              packed_bf16.data(), kc >> 1u, c_tile.data());

@@ -125,7 +125,7 @@ static bool test_nvfp4_split_parity(si::Device* cpu, si::Device* cuda, si::Devic
         std::vector<uint8_t> w_split;
         encode_nvfp4_split(w_f32.data(), N, K, w_split);
 
-        for (uint32_t M : {1u, 6u, 72u}) {
+        for (uint32_t M : {1u, 2u, 3u, 6u, 16u, 72u, 128u}) {
             std::vector<float> a_f32(static_cast<std::size_t>(M) * K);
             for (float& v : a_f32) v = dist(rng);
             const float alpha = 0.75f;
@@ -167,7 +167,57 @@ static bool test_nvfp4_split_parity(si::Device* cpu, si::Device* cuda, si::Devic
             }
         }
     }
-    std::cout << "  [OK] NVFP4_SPLIT cross-backend parity (M=1/6/72, K=288/320 across cpu/cuda/hip/vulkan/xdna)\n";
+    // Also verify dense BlockNVFP4 across every tile regime (M=1 decode, M=2/3 mrow, M=6/16/40/128 WMMA & CPU VNNI/BF16)
+    {
+        const uint32_t N = 128u, K = 320u;
+        const std::size_t rb = si::dtype_nbytes(si::DType::NVFP4, K);
+        std::vector<uint8_t> w_nv(static_cast<std::size_t>(N) * rb);
+        std::vector<float> w_deq(static_cast<std::size_t>(N) * K);
+        std::vector<float> row_f32(K);
+        for (uint32_t r = 0; r < N; ++r) {
+            for (float& v : row_f32) v = dist(rng);
+            si::quantize_row_nvfp4(row_f32.data(), w_nv.data() + r * rb, K);
+            si::dequantize_row(si::DType::NVFP4, w_nv.data() + r * rb, w_deq.data() + static_cast<std::size_t>(r) * K, K);
+        }
+        for (uint32_t M : {1u, 2u, 3u, 6u, 16u, 40u, 128u}) {
+            std::vector<float> a_f32(static_cast<std::size_t>(M) * K);
+            for (float& v : a_f32) v = dist(rng);
+            const float alpha = 0.75f;
+            std::vector<float> ref(static_cast<std::size_t>(M) * N, 0.0f);
+            for (uint32_t m = 0; m < M; ++m) {
+                for (uint32_t n = 0; n < N; ++n) {
+                    double acc = 0.0;
+                    for (uint32_t k = 0; k < K; ++k) {
+                        acc += static_cast<double>(a_f32[m * K + k]) * static_cast<double>(w_deq[n * K + k]);
+                    }
+                    ref[m * N + n] = static_cast<float>(alpha * acc);
+                }
+            }
+            for (si::Device* dev : {cpu, cuda, hip, vk}) {
+                if (!dev) continue;
+                auto ab = dev->allocate(a_f32.size() * sizeof(float));
+                auto bb = dev->allocate(w_nv.size());
+                auto cb = dev->allocate(ref.size() * sizeof(float));
+                if (!ab || !bb || !cb) return false;
+                if (!dev->copy_to_device(**ab, 0, a_f32.data(), a_f32.size() * sizeof(float))) return false;
+                if (!dev->copy_to_device(**bb, 0, w_nv.data(), w_nv.size())) return false;
+                si::Status st = dev->op_gemm(dev->default_stream(), **ab, **bb, **cb,
+                                             {.M = M, .N = N, .K = K, .trans_b = true, .alpha = alpha, .beta = 0.0f,
+                                              .dtype = si::DType::F32, .b_dtype = si::DType::NVFP4});
+                if (!st || !dev->synchronize()) return false;
+                std::vector<float> got(ref.size());
+                if (!dev->copy_from_device(got.data(), **cb, 0, got.size() * sizeof(float))) return false;
+                const float rl = rel_l2(ref, got);
+                const float tol = (dev == cpu && M <= 32u) ? 1.5e-2f : 5e-3f;
+                if (rl > tol) {
+                    std::cerr << "[FAIL] NVFP4 dense parity " << dev->info().id
+                              << " M=" << M << " K=" << K << " rel=" << rl << " > " << tol << "\n";
+                    return false;
+                }
+            }
+        }
+    }
+    std::cout << "  [OK] NVFP4 & NVFP4_SPLIT cross-backend parity (M=1/2/3/6/16/40/72/128, K=288/320 across cpu/cuda/hip/vulkan/xdna)\n";
     return true;
 }
 
@@ -352,7 +402,54 @@ static bool test_gpu_nvfp4_moe(si::Device* dev) {
             }
         }
     }
-    std::cout << "  [OK] " << dev->info().id << " native NVFP4 op_moe_fused_ffn parity (M=1/2/12/40/72 + EP split, SiLU & GeLU + post_scale)\n";
+    // Regression: accumulate_out=true across both decode/non-grouped (M=2) and grouped WMMA (M=40)
+    {
+        const uint32_t e0 = E / 2u;
+        const uint32_t e1 = E - e0;
+        auto b_ge0 = *dev->allocate(e0 * g_eb), b_ge1 = *dev->allocate(e1 * g_eb);
+        auto b_ue0 = *dev->allocate(e0 * g_eb), b_ue1 = *dev->allocate(e1 * g_eb);
+        auto b_de0 = *dev->allocate(e0 * d_eb), b_de1 = *dev->allocate(e1 * d_eb);
+        if (!dev->copy_to_device(*b_ge0, 0, g_exps.data(), e0 * g_eb)) return false;
+        if (!dev->copy_to_device(*b_ge1, 0, g_exps.data() + e0 * g_eb, e1 * g_eb)) return false;
+        if (!dev->copy_to_device(*b_ue0, 0, u_exps.data(), e0 * g_eb)) return false;
+        if (!dev->copy_to_device(*b_ue1, 0, u_exps.data() + e0 * g_eb, e1 * g_eb)) return false;
+        if (!dev->copy_to_device(*b_de0, 0, d_exps.data(), e0 * d_eb)) return false;
+        if (!dev->copy_to_device(*b_de1, 0, d_exps.data() + e0 * d_eb, e1 * d_eb)) return false;
+        for (uint32_t M : {2u, 40u}) {
+            std::vector<float> x_h(M * H), rl_h(M * E);
+            for (float& v : x_h) v = dist(rng);
+            for (float& v : rl_h) v = dist(rng) * 3.0f;
+            auto b_x = *dev->allocate(x_h.size() * sizeof(float));
+            auto b_r = *dev->allocate(rl_h.size() * sizeof(float));
+            auto b_full = *dev->allocate(M * H * sizeof(float));
+            auto b_acc  = *dev->allocate(M * H * sizeof(float));
+            if (!dev->copy_to_device(*b_x, 0, x_h.data(), x_h.size() * sizeof(float))) return false;
+            if (!dev->copy_to_device(*b_r, 0, rl_h.data(), rl_h.size() * sizeof(float))) return false;
+            si::MoeFusedParams mp_full{
+                .M = M, .H = H, .FF = FF, .num_experts = E, .top_k = top_k,
+                .norm_topk_prob = true, .gelu = true,
+                .gate_dtype = si::DType::NVFP4, .up_dtype = si::DType::NVFP4, .down_dtype = si::DType::NVFP4,
+                .post_topk_expert_scale = false,
+            };
+            si::MoeFusedParams mp0 = mp_full; mp0.ep_start = 0u; mp0.ep_count = e0; mp0.accumulate_out = false;
+            si::MoeFusedParams mp1 = mp_full; mp1.ep_start = e0; mp1.ep_count = e1; mp1.accumulate_out = true;
+            if (!dev->op_moe_fused_ffn(dev->default_stream(), *b_x, *b_r, *b_ge, *b_ue, *b_de, *b_full, mp_full)) return false;
+            if (!dev->op_moe_fused_ffn(dev->default_stream(), *b_x, *b_r, *b_ge0, *b_ue0, *b_de0, *b_acc, mp0)) return false;
+            if (!dev->op_moe_fused_ffn(dev->default_stream(), *b_x, *b_r, *b_ge1, *b_ue1, *b_de1, *b_acc, mp1)) return false;
+            if (!dev->synchronize()) return false;
+            std::vector<float> full(M * H), acc(M * H);
+            if (!dev->copy_from_device(full.data(), *b_full, 0, full.size() * sizeof(float))) return false;
+            if (!dev->copy_from_device(acc.data(),  *b_acc,  0, acc.size() * sizeof(float))) return false;
+            const float md = max_abs_diff(full, acc);
+            const float rl = rel_l2(full, acc);
+            if (md > 1e-3f || rl > 1e-3f) {
+                std::cerr << "[FAIL] " << dev->info().id << " NVFP4 MoE accumulate_out M=" << M
+                          << " max_diff=" << md << " rel=" << rl << "\n";
+                return false;
+            }
+        }
+    }
+    std::cout << "  [OK] " << dev->info().id << " native NVFP4 op_moe_fused_ffn parity (M=1/2/12/40/72 + EP split + accumulate_out, SiLU & GeLU + post_scale)\n";
     return true;
 }
 
