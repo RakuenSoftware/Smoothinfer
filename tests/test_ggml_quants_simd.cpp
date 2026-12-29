@@ -4132,6 +4132,62 @@ int main() {
     }
 
     if (g_fail == 0) {
+    // Verify branchless x4 (including zero-scale activation blocks) + 256-bit vpshufb MXFP4/IQ4_XS/IQ3_XXS parity.
+    {
+        const uint32_t K = 512u;
+        const uint32_t nb = K / 32u;
+        std::mt19937 rng_z(11301u);
+        std::uniform_real_distribution<float> dist_z(-0.8f, 0.8f);
+        std::vector<float> a_f32(K), a_zero(K, 0.0f);
+        for (uint32_t i = 0; i < K; ++i) a_f32[i] = (i >= 64u && i < 128u) ? 0.0f : dist_z(rng_z);
+        std::vector<si::BlockQ8_1> aq(nb), aq_zero(nb);
+        si::quantize_row_q8_1(a_f32.data(), aq.data(), K);
+        si::quantize_row_q8_1(a_zero.data(), aq_zero.data(), K);
+
+        std::vector<float> wf(4u * K);
+        for (float& v : wf) v = dist_z(rng_z);
+
+        for (si::DType dt : {si::DType::IQ3_XXS, si::DType::IQ4_XS, si::DType::MXFP4}) {
+            const std::size_t rb = si::dtype_nbytes(dt, K);
+            std::vector<uint8_t> wb;
+            if (dt == si::DType::MXFP4) {
+                wb.resize(4u * rb);
+                for (uint32_t r = 0; r < 4u; ++r) si::quantize_row_mxfp4(wf.data() + r * K, wb.data() + r * rb, K);
+            } else {
+                wb = make_valid_ggml_matrix(dt, 4u, K);
+            }
+            const void* r0 = wb.data();
+            const void* r1 = wb.data() + rb;
+            const void* r2 = wb.data() + 2u * rb;
+            const void* r3 = wb.data() + 3u * rb;
+
+            // x4 vs 1r with partial-zero activation + all-zero activation
+            float o4[4]{}, oz[4]{};
+            check(si::vec_dot_q8_1_quant_x4_simd(dt, aq.data(), r0, r1, r2, r3, K, o4), "x4 simd");
+            check(si::vec_dot_q8_1_quant_x4_simd(dt, aq_zero.data(), r0, r1, r2, r3, K, oz), "x4 simd zero");
+            for (uint32_t r = 0; r < 4u; ++r) {
+                float ref = 0.0f;
+                check(si::vec_dot_q8_1_quant_simd(dt, aq.data(), wb.data() + r * rb, K, ref), "1r simd");
+                check(std::fabs(o4[r] - ref) <= 1e-4f * std::max(1.0f, std::fabs(ref)), "x4 vs 1r parity");
+                check(oz[r] == 0.0f, "x4 zero activation exact zero");
+            }
+            // 4x4 (mc=1..4) with mixed normal + zero token rows
+            const si::BlockQ8_1* a_rows[4] = {aq.data(), aq_zero.data(), aq.data(), aq_zero.data()};
+            for (uint32_t mc = 1u; mc <= 4u; ++mc) {
+                float o44[4][4]{};
+                check(si::vec_dot_q8_1_quant_4x4_simd(dt, a_rows, mc, r0, r1, r2, r3, K, o44), "4x4 simd");
+                for (uint32_t m = 0; m < mc; ++m) {
+                    const float* exp_row = (m & 1u) ? oz : o4;
+                    for (uint32_t r = 0; r < 4u; ++r) {
+                        check(std::fabs(o44[m][r] - exp_row[r]) <= 1e-4f * std::max(1.0f, std::fabs(exp_row[r])),
+                              "4x4 vs x4 parity with zero row");
+                    }
+                }
+            }
+        }
+        std::printf("  [cpu x4+4x4 zero-block IQ3_XXS/IQ4_XS/MXFP4] parity OK\n");
+    }
+
     std::printf("[PASS] test_ggml_quants_simd (19 GGUF formats + AVX-512 VNNI/BF16 + Vulkan)\n");
         return 0;
     }
