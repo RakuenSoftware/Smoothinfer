@@ -98,6 +98,8 @@ endforeach()
 
 add_library(si_vulkan MODULE
   vulkan_backend.cpp
+  vulkan_gemm_moe.cpp
+  vulkan_attn_gdn.cpp
   ${SI_VK_GENERATED_HEADERS}
 )
 
