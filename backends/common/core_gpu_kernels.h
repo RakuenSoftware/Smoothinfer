@@ -7,7 +7,7 @@
 #include <cstdint>
 
 #include "smoothinfer/hal.h"
-#include "ggml_gpu_kernels.h"
+#include "gpu_primitives.h"
 
 namespace si::gpu {
 
