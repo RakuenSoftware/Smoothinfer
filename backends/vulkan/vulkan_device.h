@@ -492,13 +492,16 @@ private:
     PipelineBundle pipe_scale_bias_add_{};
     PipelineBundle pipe_hc_ops_{};
     PipelineBundle pipe_hc_norm_q8_{};
+    PipelineBundle pipe_hc_split_gate_q8_{};
     PipelineBundle pipe_gdn_step_[5]{};
     bool has_gdn_ = false;
     bool has_gdn_shuf16_ = false;
     PipelineBundle pipe_hc_down_inj_split_q8_0_{};
     PipelineBundle pipe_hc_up_mix_q8_0_{};
     PipelineBundle pipe_hc_down_inj_split_q8_0_dp4a_{};
-    PipelineBundle pipe_hc_up_mix_q8_0_dp4a_[3]{};
+    PipelineBundle pipe_hc_up_mix_q8_0_dp4a_m1_{};
+    PipelineBundle pipe_hc_up_mix_q8_0_dp4a_preq_[4]{};
+    PipelineBundle pipe_hc_up_mix_q8_0_dp4a_tiled_{};
     PipelineBundle pipe_moe_topk_softmax_{};
     PipelineBundle pipe_moe_group_experts_{};
     PipelineBundle pipe_moe_reduce_slots_{};
