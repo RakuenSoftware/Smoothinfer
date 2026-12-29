@@ -204,6 +204,81 @@ int main() {
         }
     }
 
+    // 2c. Verify x86 Q8_1 4x4 multi-token parity across Q4_K, Q5_K, Q6_K for every m_cnt = 1..4,
+    //     plus F32 x4 parity for NVFP4 & NVFP4_SPLIT (LUT scale path).
+    if (cpu_feat.has_avx512_vnni || cpu_feat.simd == si::cpu::SimdLevel::Avx2Fma || cpu_feat.simd == si::cpu::SimdLevel::Avx512F) {
+        std::vector<float> act4(4u * K);
+        std::vector<si::BlockQ8_1> act4_q8(4u * (K / 32u));
+        for (uint32_t m = 0; m < 4u; ++m) {
+            for (uint32_t i = 0; i < K; ++i) {
+                act4[m * K + i] = std::sin(static_cast<float>(i * (m + 1u) + 7u * m) * 0.031f) * 1.1f;
+            }
+            si::quantize_row_q8_1(act4.data() + m * K, act4_q8.data() + m * (K / 32u), K);
+        }
+        const si::BlockQ8_1* a_rows[4] = {
+            act4_q8.data(), act4_q8.data() + (K / 32u),
+            act4_q8.data() + 2u * (K / 32u), act4_q8.data() + 3u * (K / 32u),
+        };
+        for (si::DType dt : {si::DType::Q4_K, si::DType::Q5_K, si::DType::Q6_K}) {
+            auto weights = make_valid_ggml_matrix(dt, 4, K);
+            const std::size_t row_bytes = si::dtype_nbytes(dt, K);
+            float ref[4][4] = {};
+            for (uint32_t m = 0; m < 4u; ++m) {
+                for (uint32_t r = 0; r < 4u; ++r) {
+                    check(si::vec_dot_q8_1_quant_simd(dt, a_rows[m], weights.data() + r * row_bytes, K, ref[m][r]),
+                          "vec_dot_q8_1_quant_simd 4x4 ref");
+                }
+            }
+            float max_rel = 0.0f;
+            for (uint32_t m_cnt = 1u; m_cnt <= 4u; ++m_cnt) {
+                float got[4][4] = {};
+                check(si::vec_dot_q8_1_quant_4x4_simd(dt, a_rows, m_cnt,
+                      weights.data() + 0 * row_bytes, weights.data() + 1 * row_bytes,
+                      weights.data() + 2 * row_bytes, weights.data() + 3 * row_bytes, K, got),
+                      "vec_dot_q8_1_quant_4x4_simd succeeded");
+                for (uint32_t m = 0; m < m_cnt; ++m) {
+                    for (uint32_t r = 0; r < 4u; ++r) {
+                        max_rel = std::max(max_rel, std::fabs(ref[m][r] - got[m][r]) / std::max(1.0f, std::fabs(ref[m][r])));
+                    }
+                }
+            }
+            std::printf("  [CPU Q8_1 4x4] %-8s m=1..4 max_rel=%.2e\n", si::dtype_name(dt), max_rel);
+            check(max_rel < 1e-5f, "CPU Q8_1 4x4 matches 1-row across m=1..4 within 1e-5 rel");
+        }
+        for (si::DType dt : {si::DType::NVFP4, si::DType::NVFP4_SPLIT}) {
+            const std::size_t row_bytes = si::dtype_nbytes(dt, K);
+            std::vector<uint8_t> weights(4u * row_bytes);
+            for (std::size_t i = 0; i < weights.size(); ++i) weights[i] = static_cast<uint8_t>((i * 37u + 13u) & 0x7Fu);
+            if (dt == si::DType::NVFP4) {
+                for (uint32_t r = 0; r < 4u; ++r) {
+                    auto* blks = reinterpret_cast<si::BlockNVFP4*>(weights.data() + r * row_bytes);
+                    for (uint32_t b = 0; b < K / 64u; ++b) {
+                        blks[b].d = 0.25f * static_cast<float>(1u + ((r + b) & 3u));
+                        for (int sb = 0; sb < 4; ++sb) blks[b].sc[sb] = static_cast<uint8_t>(0x30u + ((r * 7u + b * 3u + sb) & 0x1Fu));
+                    }
+                }
+            } else {
+                const uint32_t half_k = K >> 1;
+                for (uint32_t r = 0; r < 4u; ++r) {
+                    uint8_t* sc = weights.data() + r * row_bytes + half_k;
+                    for (uint32_t b = 0; b < K / 16u; ++b) sc[b] = static_cast<uint8_t>(0x30u + ((r * 5u + b) & 0x1Fu));
+                }
+            }
+            float got4[4] = {};
+            check(si::vec_dot_quant_f32_x4(dt, act.data(),
+                  weights.data() + 0 * row_bytes, weights.data() + 1 * row_bytes,
+                  weights.data() + 2 * row_bytes, weights.data() + 3 * row_bytes, K, got4),
+                  "vec_dot_quant_f32_x4 NVFP4 succeeded");
+            float max_rel = 0.0f;
+            for (uint32_t r = 0; r < 4u; ++r) {
+                const float ref1 = si::vec_dot_quant_f32(dt, act.data(), weights.data() + r * row_bytes, K);
+                max_rel = std::max(max_rel, std::fabs(ref1 - got4[r]) / std::max(1.0f, std::fabs(ref1)));
+            }
+            std::printf("  [CPU F32 x4]  %-11s max_rel=%.2e\n", si::dtype_name(dt), max_rel);
+            check(max_rel < 1e-5f, "CPU F32 x4 NVFP4/NVFP4_SPLIT matches 1-row within 1e-5 rel");
+        }
+    }
+
     // 3. Verify CPU HAL (AVX-512_BF16 prefill + AVX-512_VNNI decode) and Vulkan HAL parity
     //    for all 12 Vulkan-native GGML formats (GEMM decode M=1, GEMM prefill M=6, Embedding).
     si::DeviceRegistry reg;
