@@ -161,10 +161,8 @@ Status CudaDevice::init() {
         if (v >= 1 && v <= 1024) num_sms_ = static_cast<uint32_t>(v);
     }
     char extra[320];
-    const char* dis_coop = std::getenv("SI_DISABLE_COOP");
-    has_coop_launch_ = (prop.cooperativeLaunch != 0) && !(dis_coop && dis_coop[0] == '1');
-    const char* dis_pdl = std::getenv("SI_CUDA_DISABLE_PDL");
-    has_pdl_ = (cc_major_ >= 9) && !(dis_pdl && dis_pdl[0] == '1');
+    has_coop_launch_ = (prop.cooperativeLaunch != 0) && !env_flag_enabled("SI_DISABLE_COOP");
+    has_pdl_ = (cc_major_ >= 9) && !env_flag_enabled("SI_CUDA_DISABLE_PDL");
     init_gemm_moe_runtime();
     std::snprintf(extra, sizeof(extra),
                   "cc=%d.%d sms=%u mem_bus=%dbit smem=%zuKB fp16=%d tc=%d mma80=%d fp4_tc=%d fp4_mma=%d pdl=%d",
