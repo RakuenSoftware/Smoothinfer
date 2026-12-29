@@ -109,6 +109,12 @@ Cross-device communication automatically chooses the fastest path for every `(sr
 
 ---
 
+## Proposed native mixed-precision KV cache
+
+The [Q8/NVFP4 engineering specification](KV_Q8_NVFP4.md) and [research and delivery plan](KV_Q8_NVFP4_RESEARCH.md) propose a portable executable cache with fixed Q8 keys and NVFP4 values, FP16-equivalent fidelity as the qualification target, and 2–3x attention acceleration as a research objective. This proposal is separate from existing symmetric KV modes and tiered expert-weight caching; it does not change current defaults or establish implemented support.
+
+---
+
 ## 4. Phased Implementation Milestones
 
 ### Milestone 0 — Repo Scaffold, Pluggable HAL & Live Local Hardware Discovery
