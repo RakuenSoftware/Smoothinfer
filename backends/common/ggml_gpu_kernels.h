@@ -6216,39 +6216,63 @@ k_silu_mul_to_nvfp4_swizzled_2d(const float* __restrict__ gate, const float* __r
 __global__ void __launch_bounds__(256)
 k_dequant_q8_0_to_nvfp4(const uint8_t* __restrict__ src, uint8_t* __restrict__ dst_fp4,
                         uint8_t* __restrict__ dst_sf, uint32_t N, uint32_t N_pad, uint32_t K) {
-    const uint32_t k_sf     = K >> 4u;
-    const uint32_t k_sf_pad = (k_sf + 3u) & ~3u;
-    const uint32_t r_pad    = (N_pad + 127u) & ~127u;
-    const std::size_t bid   = static_cast<std::size_t>(blockIdx.x) * 256u + threadIdx.x;
-    const std::size_t total = static_cast<std::size_t>(r_pad) * k_sf_pad;
-    if (bid >= total) return;
-    const uint32_t row = static_cast<uint32_t>(bid / k_sf_pad);
-    const uint32_t blk = static_cast<uint32_t>(bid % k_sf_pad);
-    if (row >= N || blk >= k_sf) {
-        dst_sf[nvfp4_sf_swizzle_idx(row, blk, k_sf_pad)] = 0u;
-        if (row < N_pad && blk < k_sf) {
-            const std::size_t fp4_off = (static_cast<std::size_t>(row) * k_sf + blk) * 8u;
-            *reinterpret_cast<uint64_t*>(dst_fp4 + fp4_off) = 0ull;
+    // Division-free 2D grid: 1 thread per 34-byte Q8_0 block (2x 16-elem NVFP4 blocks).
+    // Loads fp16 scale d once, finds integer qmax per 16-elem half (halves FP math),
+    // and writes both packed FP4 blocks in a single coalesced 128-bit uint4 store.
+    const uint32_t q8_per_row = K >> 5u;
+    const uint32_t k_sf       = K >> 4u;
+    const uint32_t k_sf_pad   = (k_sf + 3u) & ~3u;
+    const uint32_t k_q8_pad   = k_sf_pad >> 1u;
+    const uint32_t row        = blockIdx.y;
+    const uint32_t q8_blk     = blockIdx.x * 256u + threadIdx.x;
+    if (q8_blk >= k_q8_pad) return;
+    const uint32_t blk0 = q8_blk << 1u;
+    if (row >= N || q8_blk >= q8_per_row) {
+        dst_sf[nvfp4_sf_swizzle_idx(row, blk0,      k_sf_pad)] = 0u;
+        dst_sf[nvfp4_sf_swizzle_idx(row, blk0 + 1u, k_sf_pad)] = 0u;
+        if (row < N_pad && q8_blk < q8_per_row) {
+            const std::size_t fp4_off = (static_cast<std::size_t>(row) * k_sf + blk0) * 8u;
+            *reinterpret_cast<uint4*>(dst_fp4 + fp4_off) = make_uint4(0u, 0u, 0u, 0u);
         }
         return;
     }
-    const uint32_t q8_blk = blk >> 1u;
-    const uint32_t half16 = blk & 1u;
-    const std::size_t rb = static_cast<std::size_t>(K >> 5u) * 34u;
+    const std::size_t rb = static_cast<std::size_t>(q8_per_row) * 34u;
     const uint8_t* bp = src + static_cast<std::size_t>(row) * rb + static_cast<std::size_t>(q8_blk) * 34u;
     const float d = rad_ggml_f16_to_f32(rad_ggml_ld_u16(bp));
-    const uint8_t* qp = bp + 2u + (half16 << 4u);
-    float v[16];
+    const float abs_d = fabsf(d);
+    uint32_t out_w[4];
     #pragma unroll
-    for (int g = 0; g < 4; ++g) {
-        const uint32_t wp = q6k_ld_u32_aligned2(qp + (g << 2));
-        v[4 * g + 0] = d * static_cast<float>(static_cast<int8_t>(wp & 0xFFu));
-        v[4 * g + 1] = d * static_cast<float>(static_cast<int8_t>((wp >> 8) & 0xFFu));
-        v[4 * g + 2] = d * static_cast<float>(static_cast<int8_t>((wp >> 16) & 0xFFu));
-        v[4 * g + 3] = d * static_cast<float>(static_cast<int8_t>(wp >> 24));
+    for (uint32_t h = 0u; h < 2u; ++h) {
+        const uint8_t* qp = bp + 2u + (h << 4u);
+        int q[16];
+        int qmax = 0;
+        #pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            const uint32_t wp = q6k_ld_u32_aligned2(qp + (g << 2));
+            const int q0 = static_cast<int>(static_cast<int8_t>(wp & 0xFFu));
+            const int q1 = static_cast<int>(static_cast<int8_t>((wp >> 8) & 0xFFu));
+            const int q2 = static_cast<int>(static_cast<int8_t>((wp >> 16) & 0xFFu));
+            const int q3 = static_cast<int>(static_cast<int8_t>(wp >> 24));
+            q[4 * g + 0] = q0; q[4 * g + 1] = q1; q[4 * g + 2] = q2; q[4 * g + 3] = q3;
+            qmax = max(qmax, max(max(abs(q0), abs(q1)), max(abs(q2), abs(q3))));
+        }
+        const uint8_t sf_u8 = nvfp4_f32_to_ue4m3(abs_d * static_cast<float>(qmax) * (1.0f / 6.0f));
+        const float sc_eff  = nvfp4_ue4m3_to_f32(sf_u8);
+        const float scale_q = (sc_eff > 0.0f) ? (d / sc_eff) : 0.0f;
+        dst_sf[nvfp4_sf_swizzle_idx(row, blk0 + h, k_sf_pad)] = sf_u8;
+        out_w[2u * h + 0u] = nvfp4_pack_8(
+            static_cast<float>(q[0]) * scale_q, static_cast<float>(q[1]) * scale_q,
+            static_cast<float>(q[2]) * scale_q, static_cast<float>(q[3]) * scale_q,
+            static_cast<float>(q[4]) * scale_q, static_cast<float>(q[5]) * scale_q,
+            static_cast<float>(q[6]) * scale_q, static_cast<float>(q[7]) * scale_q);
+        out_w[2u * h + 1u] = nvfp4_pack_8(
+            static_cast<float>(q[8])  * scale_q, static_cast<float>(q[9])  * scale_q,
+            static_cast<float>(q[10]) * scale_q, static_cast<float>(q[11]) * scale_q,
+            static_cast<float>(q[12]) * scale_q, static_cast<float>(q[13]) * scale_q,
+            static_cast<float>(q[14]) * scale_q, static_cast<float>(q[15]) * scale_q);
     }
-    const std::size_t fp4_off = (static_cast<std::size_t>(row) * k_sf + blk) * 8u;
-    nvfp4_quantize_16(v, dst_fp4 + fp4_off, dst_sf, row, blk, k_sf_pad);
+    const std::size_t fp4_off = (static_cast<std::size_t>(row) * k_sf + blk0) * 8u;
+    *reinterpret_cast<uint4*>(dst_fp4 + fp4_off) = make_uint4(out_w[0], out_w[1], out_w[2], out_w[3]);
 }
 
 // Fast vectorized Q5_K -> NVFP4 + swizzled UE4M3 (8 threads per 176-byte Q5_K superblock = 2x 16-elem NVFP4 blocks/thread!)
@@ -6481,8 +6505,10 @@ inline bool launch_dequant_to_nvfp4(DType dt, StreamT stream, const uint8_t* src
     const int rad_ty = dtype_to_rad_ggml(dt);
     if (rad_ty < 0) return false;
     if (rad_ty == RAD_GG_Q8_0) {
-        const std::size_t total = si::gpu::nvfp4_sf_bytes(N_pad, K);
-        k_dequant_q8_0_to_nvfp4<<<static_cast<uint32_t>((total + 255u) / 256u), 256u, 0, stream>>>(
+        const uint32_t k_sf_pad = ((K >> 4u) + 3u) & ~3u;
+        const uint32_t k_q8_pad = k_sf_pad >> 1u;
+        dim3 qgrd((k_q8_pad + 255u) / 256u, r_pad);
+        k_dequant_q8_0_to_nvfp4<<<qgrd, 256u, 0, stream>>>(
             src, dst_fp4, dst_sf, N, N_pad, K);
         return true;
     }

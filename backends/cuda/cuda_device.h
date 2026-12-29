@@ -507,6 +507,12 @@ private:
     const void* q8_preq_src_ = nullptr;
     uint32_t q8_preq_elems_ = 0u;
 
+    void cublas_a_invalidate() noexcept {
+        cublas_a_last_ptr_ = nullptr;
+        cublas_a_last_m_ = 0u;
+        cublas_a_last_k_ = 0u;
+        cublas_a_last_bf16_ = false;
+    }
     void nvfp4_a_invalidate() noexcept {
         nvfp4_a_src_ = nullptr;
         nvfp4_a_m_ = 0u;
@@ -526,6 +532,7 @@ private:
         q8_preq_src_ = nullptr;
         q8_preq_elems_ = 0u;
         nvfp4_a_invalidate();
+        cublas_a_invalidate();
     }
     void q8_preq_invalidate_ptr(const void* ptr, std::size_t bytes = 1u) noexcept {
         if (!ptr) { q8_preq_invalidate_all(); return; }
@@ -543,6 +550,11 @@ private:
             const auto s_beg = reinterpret_cast<uintptr_t>(nvfp4_a_src_);
             const auto s_end = s_beg + static_cast<std::size_t>(nvfp4_a_m_) * nvfp4_a_k_ * sizeof(float);
             if (d_beg < s_end && s_beg < d_end) nvfp4_a_invalidate();
+        }
+        if (cublas_a_last_ptr_) {
+            const auto s_beg = reinterpret_cast<uintptr_t>(cublas_a_last_ptr_);
+            const auto s_end = s_beg + static_cast<std::size_t>(cublas_a_last_m_) * cublas_a_last_k_ * sizeof(float);
+            if (d_beg < s_end && s_beg < d_end) cublas_a_invalidate();
         }
     }
     void q8_preq_invalidate(const Buffer& buf) noexcept {
@@ -700,6 +712,8 @@ private:
                                void* c_ptr, const GemmParams& p, cublasGemmAlgo_t algo) const;
     bool try_gemm_nvfp4_planar(const Buffer& a, const Buffer& b, Buffer& c,
                                const GemmParams& p, Status& out_st);
+    bool ensure_cublas_a_dt16(const Buffer& a, const Buffer& c, uint32_t M, uint32_t K,
+                              bool is_bf16, bool reuse_a_preq);
     bool try_gemm_cublas_dt16(const Buffer& a, const Buffer& b, Buffer& c,
                               const GemmParams& p, Status& out_st);
 #if defined(CUDART_VERSION) && CUDART_VERSION >= 12080

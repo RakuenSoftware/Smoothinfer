@@ -98,24 +98,26 @@ Status CudaDevice::init() {
         if (has_cublas_fp16_tc_) {
             (void)cublasSetMathMode(cublas_, CUBLAS_TENSOR_OP_MATH);
         }
-        // Pre-warm cuBLAS TF32/FP32 and FP16 cubins ONCE at init to eliminate ~40-50ms cold module-load spikes!
+        // Pre-warm cuBLAS TF32/FP32 and small/large-K FP16 cubins ONCE at init to eliminate ~40-50ms cold module-load spikes!
         void* dw = nullptr;
-        constexpr std::size_t kWarmBytes = 256u * 256u * 3u * sizeof(float);
+        constexpr std::size_t kWarmBytes = 1024u * 1024u * sizeof(uint16_t) + 1024u * 64u * sizeof(uint16_t) + 1024u * 64u * sizeof(float);
         if (cudaMalloc(&dw, kWarmBytes) == cudaSuccess && dw) {
             cudaMemsetAsync(dw, 0, kWarmBytes, stream_->handle());
-            const float* wa = static_cast<const float*>(dw);
-            const float* wb = wa + 256u * 256u;
-            float* wc = static_cast<float*>(dw) + 2u * 256u * 256u;
+            auto* wb = static_cast<uint8_t*>(dw);
+            auto* wa = wb + 1024u * 1024u * sizeof(uint16_t);
+            auto* wc = wa + 1024u * 64u * sizeof(uint16_t);
             const float a1 = 1.0f, b0 = 0.0f;
+            const cublasGemmAlgo_t tc_algo = has_cublas_fp16_tc_ ? CUBLAS_GEMM_DEFAULT_TENSOR_OP : CUBLAS_GEMM_DEFAULT;
             (void)cublasGemmEx(cublas_, CUBLAS_OP_T, CUBLAS_OP_N, 64, 64, 64, &a1,
                                wb, CUDA_R_32F, 64, wa, CUDA_R_32F, 64, &b0, wc, CUDA_R_32F, 64,
-                               has_int8_mma_ ? CUBLAS_COMPUTE_32F_FAST_TF32 : CUBLAS_COMPUTE_32F,
-                               has_cublas_fp16_tc_ ? CUBLAS_GEMM_DEFAULT_TENSOR_OP : CUBLAS_GEMM_DEFAULT);
+                               has_int8_mma_ ? CUBLAS_COMPUTE_32F_FAST_TF32 : CUBLAS_COMPUTE_32F, tc_algo);
             if (has_fast_fp16_) {
                 (void)cublasGemmEx(cublas_, CUBLAS_OP_T, CUBLAS_OP_N, 256, 64, 256, &a1,
                                    wb, CUDA_R_16F, 256, wa, CUDA_R_16F, 256, &b0, wc, CUDA_R_32F, 256,
-                                   CUBLAS_COMPUTE_32F,
-                                   has_cublas_fp16_tc_ ? CUBLAS_GEMM_DEFAULT_TENSOR_OP : CUBLAS_GEMM_DEFAULT);
+                                   CUBLAS_COMPUTE_32F, tc_algo);
+                (void)cublasGemmEx(cublas_, CUBLAS_OP_T, CUBLAS_OP_N, 1024, 32, 1024, &a1,
+                                   wb, CUDA_R_16F, 1024, wa, CUDA_R_16F, 1024, &b0, wc, CUDA_R_32F, 1024,
+                                   CUBLAS_COMPUTE_32F, tc_algo);
             }
             (void)cudaStreamSynchronize(stream_->handle());
             (void)cudaFree(dw);
@@ -678,7 +680,7 @@ Status CudaDevice::op_bias_add(Stream&, const Buffer& bias, Buffer& y, const Bia
 
 Status CudaDevice::op_rmsnorm(Stream&, const Buffer& x, const Buffer& w, Buffer& y, const RmsNormParams& p) {
     if (p.rows == 0 || p.cols == 0) return Status::ok();
-    if (cublas_a_last_ptr_ == y.native_handle()) cublas_a_last_ptr_ = nullptr;
+    q8_preq_invalidate(y);
     cudaSetDevice(dev_id_);
     const uint32_t blk = (p.cols >= 2048u) ? 512u : 256u;
     RadGgmlQ8_1* y_q8 = nullptr;
@@ -701,6 +703,8 @@ Status CudaDevice::op_add_rmsnorm(Stream&, const Buffer& a, const Buffer& b,
                       const Buffer& w, Buffer& h_out, Buffer& y_norm,
                       const RmsNormParams& p) {
     if (p.rows == 0 || p.cols == 0) return Status::ok();
+    q8_preq_invalidate(h_out);
+    q8_preq_invalidate(y_norm);
     cudaSetDevice(dev_id_);
     const uint32_t blk = (p.cols >= 2048u) ? 512u : 256u;
     RadGgmlQ8_1* y_q8 = nullptr;

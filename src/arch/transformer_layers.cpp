@@ -990,9 +990,9 @@ Status TransformerModel::run_layer_standard_attn(uint32_t l, uint32_t kv_slot, L
         }
         if (!fused_qgkv) {
             if (!(st = run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, norm_buf, lw.wq, *q_buf, seq_q, Q_dim, H))) return st;
-            if (!(st = run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, norm_buf, lw.attn_gate, *q_gate_buf, seq_q, Q_dim, H))) return st;
-            if (!(st = run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, norm_buf, lw.wk, *k_buf, seq_q, layer_kv_dim, H))) return st;
-            if (!(st = run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, norm_buf, lw.wv, *v_buf, seq_q, layer_kv_dim, H))) return st;
+            if (!(st = run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, norm_buf, lw.attn_gate, *q_gate_buf, seq_q, Q_dim, H, /*reuse_a_preq=*/true))) return st;
+            if (!(st = run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, norm_buf, lw.wk, *k_buf, seq_q, layer_kv_dim, H, /*reuse_a_preq=*/true))) return st;
+            if (!(st = run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, norm_buf, lw.wv, *v_buf, seq_q, layer_kv_dim, H, /*reuse_a_preq=*/true))) return st;
         }
     } else if (lw.attn_has_output_gate) {
         auto qg_or = ensure_scratch(adev, asc.gdn_qkvz, static_cast<std::size_t>(seq_q) * 2u * Q_dim * sizeof(float));
@@ -1113,6 +1113,7 @@ Status TransformerModel::run_layer_standard_attn(uint32_t l, uint32_t kv_slot, L
                         if (gst) gst = gdev.op_gemm(gs, *gsc.norm, *dense_stream_stage_[k_slot], *gsc.q,
                                                     {.M = seq_q, .N = layer_kv_dim, .K = H, .trans_b = true,
                                                      .alpha = lw.wk.tensor_scale, .b_dtype = lw.wk.dtype,
+                                                     .reuse_a_preq = true,
                                                      .nvfp4_uniform_d = query_dense_nvfp4_uniform_d(lw.wk)});
                         if (gst) gst = gdev.copy_from_device(k_buf->host_ptr(), *gsc.q, 0u, kv_bytes);
                         if (gst) {
@@ -1126,6 +1127,7 @@ Status TransformerModel::run_layer_standard_attn(uint32_t l, uint32_t kv_slot, L
                                 if (gst) gst = gdev.op_gemm(gs, *gsc.norm, *dense_stream_stage_[0], *gsc.q,
                                                             {.M = seq_q, .N = layer_kv_dim, .K = H, .trans_b = true,
                                                              .alpha = lw.wv.tensor_scale, .b_dtype = lw.wv.dtype,
+                                                             .reuse_a_preq = true,
                                                              .nvfp4_uniform_d = query_dense_nvfp4_uniform_d(lw.wv)});
                                 if (gst) gst = gdev.copy_from_device(v_buf->host_ptr(), *gsc.q, 0u, kv_bytes);
                             }
@@ -1171,11 +1173,11 @@ Status TransformerModel::run_layer_standard_attn(uint32_t l, uint32_t kv_slot, L
         if (!fused_qkv_done) {
             if (!(st = run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, norm_buf, lw.wq, *q_buf, seq_q, Q_dim, H))) return st;
             if (lw.has_own_kv) {
-                if (!(st = run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, norm_buf, lw.wk, *k_buf, seq_q, layer_kv_dim, H))) return st;
+                if (!(st = run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, norm_buf, lw.wk, *k_buf, seq_q, layer_kv_dim, H, /*reuse_a_preq=*/true))) return st;
                 if (lw.attn_k_eq_v) {
                     v_buf = k_buf;
                 } else {
-                    if (!(st = run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, norm_buf, lw.wv, *v_buf, seq_q, layer_kv_dim, H))) return st;
+                    if (!(st = run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, norm_buf, lw.wv, *v_buf, seq_q, layer_kv_dim, H, /*reuse_a_preq=*/true))) return st;
                 }
             }
         }

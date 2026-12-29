@@ -429,13 +429,13 @@ Status TransformerModel::run_layer_dense_ffn(LayerWeights& lw, Device& fdev, Dev
                 }
                 if (!multi_gu) {
                     if (!(st = run_linear(fdev, lw.prefill_npu_dev, lw.npu_prefill_thresh, ffn_norm_out, lw.ffn_gate, **gate_buf_or, seq_q, FF, H))) return st;
-                    if (!(st = run_linear(fdev, lw.prefill_npu_dev, lw.npu_prefill_thresh, ffn_norm_out, lw.ffn_up, **up_buf_or, seq_q, FF, H))) return st;
+                    if (!(st = run_linear(fdev, lw.prefill_npu_dev, lw.npu_prefill_thresh, ffn_norm_out, lw.ffn_up, **up_buf_or, seq_q, FF, H, /*reuse_a_preq=*/true))) return st;
                 }
                 if (lw.b_ffn_gate.buf && !(st = fdev.op_bias_add(fs, *lw.b_ffn_gate.buf, **gate_buf_or, {.rows = seq_q, .cols = FF}))) return st;
                 if (lw.b_ffn_up.buf   && !(st = fdev.op_bias_add(fs, *lw.b_ffn_up.buf,   **up_buf_or,   {.rows = seq_q, .cols = FF}))) return st;
             }
             if (!use_npu_ffn && !active_lora_ && active_task_id_ < 0 && !cfg_.ffn_gelu_exact && !lw.b_ffn_down.buf &&
-                lw.ffn_down.dtype == DType::NVFP4 && seq_q >= 3u) {
+                seq_q >= 3u) {
                 Status fd = fdev.op_silu_mul_gemm(fs, **gate_buf_or, **up_buf_or, *lw.ffn_down.buf, *down_buf,
                                                   seq_q, H, FF, lw.ffn_down.dtype,
                                                   lw.ffn_down.tensor_scale, cfg_.use_gelu);
