@@ -52,6 +52,7 @@ void CudaDevice::init_gemm_runtime() {
                     struct WarmShape { uint32_t m, n, k; };
                     static constexpr WarmShape kShapes[] = {
                         {16u, 1024u, 1024u}, {48u, 1024u, 1024u}, {112u, 1024u, 1024u},
+                        {16u, 256u, 4096u}, {112u, 256u, 4096u}, {112u, 4096u, 1024u},
                         {128u, 2048u, 2048u}, {256u, 2048u, 2048u},
                         {144u, 4096u, 4096u}, {384u, 4096u, 4096u},
                     };
