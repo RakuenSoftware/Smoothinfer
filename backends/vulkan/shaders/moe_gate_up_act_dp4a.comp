@@ -113,15 +113,18 @@ void main() {
         uint g_base1 = has1 ? (g_base0 + g_rb) : g_base0;
         uint u_base0 = (uint(eid) * pc.FF + n0) * u_rb;
         uint u_base1 = has1 ? (u_base0 + u_rb) : u_base0;
+        const bool need_as = (gate_dt == 5u || gate_dt == 9u || up_dt == 5u || up_dt == 9u);
+        uint tot_slabs = pc.M * n_units;
         for (uint unit = lane; unit < n_units; unit += gl_WorkGroupSize.x) {
             uint qb   = xq_row + (unit << 1u);
             uvec4 av0 = Xq4[qb + 0u];
             uvec4 av1 = Xq4[qb + 1u];
             float da  = Xd[xd_row + unit];
-            ag0 += dot_gate_dp4a(gate_dt, g_base0, unit, av0, av1, da);
-            au0 += dot_up_dp4a(up_dt, u_base0, unit, av0, av1, da);
-            ag1 += dot_gate_dp4a(gate_dt, g_base1, unit, av0, av1, da);
-            au1 += dot_up_dp4a(up_dt, u_base1, unit, av0, av1, da);
+            float sa  = need_as ? Xd[tot_slabs + xd_row + unit] : 0.0;
+            ag0 += dot_gate_dp4a(gate_dt, g_base0, unit, av0, av1, da, sa);
+            au0 += dot_up_dp4a(up_dt, u_base0, unit, av0, av1, da, sa);
+            ag1 += dot_gate_dp4a(gate_dt, g_base1, unit, av0, av1, da, sa);
+            au1 += dot_up_dp4a(up_dt, u_base1, unit, av0, av1, da, sa);
         }
     }
 

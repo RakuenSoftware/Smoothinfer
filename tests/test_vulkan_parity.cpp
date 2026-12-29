@@ -971,18 +971,58 @@ int main() {
 
         // Grouped-by-expert DP4A MoE prefill parity (batch-8 tasks: cnt=1..8 & >8 multi-task splits,
         // preselected_topk with masked eid=-1, mixed IQ3_XXS gate + IQ4_XS up/down, and non-mult-32 Q8_0 rows).
-        for (int tc = 0; tc < 5; ++tc) {
-            const uint32_t Mg  = (tc == 0) ? 17u : ((tc == 1 || tc == 3) ? 13u : ((tc == 4) ? 11u : 9u));
-            const uint32_t Hg  = (tc == 4) ? 352u : 256u;
+        auto fill_moe_mat = [](si::DType dt, uint32_t rows, uint32_t cols, uint32_t seed,
+                               const std::vector<float>& src_f, uint8_t* dst) {
+            const std::size_t rb = si::dtype_nbytes(dt, cols);
+            if (dt == si::DType::Q8_0) {
+                for (uint32_t r = 0u; r < rows; ++r) si::quantize_row_q8_0(src_f.data() + r * cols, dst + r * rb, cols);
+            } else if (dt == si::DType::Q6_K) {
+                for (uint32_t r = 0u; r < rows; ++r) si::quantize_row_q6_k(src_f.data() + r * cols, dst + r * rb, cols);
+            } else if (dt == si::DType::Q4_K || dt == si::DType::Q5_K) {
+                const uint32_t bsz = (dt == si::DType::Q5_K) ? 176u : 144u;
+                const uint32_t nb = cols / 256u;
+                const uint16_t d16 = si::f32_to_f16(0.015f), dm16 = si::f32_to_f16(0.008f);
+                for (uint32_t r = 0u; r < rows; ++r) {
+                    for (uint32_t b = 0u; b < nb; ++b) {
+                        uint8_t* qp = dst + static_cast<std::size_t>(r) * rb + b * bsz;
+                        std::memcpy(qp, &d16, 2);
+                        std::memcpy(qp + 2, &dm16, 2);
+                        for (uint32_t i = 4u; i < bsz; ++i) {
+                            qp[i] = static_cast<uint8_t>((seed * 37u + r * 31u + b * 17u + i * 7u) & 0xFFu);
+                        }
+                    }
+                }
+            } else {
+                const std::size_t eb = static_cast<std::size_t>(rows) * rb;
+                for (std::size_t i = 0; i < eb; ++i) {
+                    dst[i] = static_cast<uint8_t>((seed * 53u + i * 17u + 11u) & 0xFFu);
+                }
+                const uint32_t nb = cols / 256u;
+                const uint32_t bsz = static_cast<uint32_t>(rb / nb);
+                const uint16_t d16 = si::f32_to_f16(0.015f);
+                for (uint32_t r = 0u; r < rows; ++r) {
+                    for (uint32_t b = 0u; b < nb; ++b) {
+                        std::memcpy(dst + static_cast<std::size_t>(r) * rb + b * bsz, &d16, 2);
+                    }
+                }
+            }
+        };
+        for (int tc = 0; tc < 8; ++tc) {
+            const uint32_t Mg  = (tc == 0) ? 17u : ((tc == 7) ? 2u : ((tc == 4) ? 11u : ((tc == 2) ? 9u : 13u)));
+            const uint32_t Hg  = (tc == 4) ? 352u : ((tc >= 5) ? 512u : 256u);
             const uint32_t FFg = (tc == 4) ? 288u : 256u;
             const uint32_t Eg = 6u, Kg = 3u;
-            const bool is_q8 = (tc == 1 || tc == 4);
             const bool is_masked = (tc == 2 || tc == 3);
-            const bool use_gelu = (tc == 1 || tc == 3);
-            const bool acc_out = (tc != 0 && tc != 4);
-            const si::DType gdt = is_q8 ? si::DType::Q8_0 : si::DType::IQ3_XXS;
-            const si::DType udt = is_q8 ? si::DType::Q8_0 : ((tc == 3) ? si::DType::IQ4_XS : si::DType::IQ3_XXS);
-            const si::DType ddt = is_q8 ? si::DType::Q8_0 : si::DType::IQ4_XS;
+            const bool use_gelu = (tc == 1 || tc == 3 || tc == 5);
+            const bool acc_out = (tc != 0 && tc != 4 && tc != 6);
+            const si::DType gdt = (tc == 1 || tc == 4) ? si::DType::Q8_0
+                                : ((tc == 5 || tc == 7) ? si::DType::Q4_K : si::DType::IQ3_XXS);
+            const si::DType udt = (tc == 1 || tc == 4) ? si::DType::Q8_0
+                                : ((tc == 5 || tc == 7) ? si::DType::Q5_K
+                                : ((tc == 6) ? si::DType::Q4_K : ((tc == 3) ? si::DType::IQ4_XS : si::DType::IQ3_XXS)));
+            const si::DType ddt = (tc == 1 || tc == 4) ? si::DType::Q8_0
+                                : ((tc == 5 || tc == 7) ? si::DType::Q6_K
+                                : ((tc == 6) ? si::DType::Q5_K : si::DType::IQ4_XS));
             auto hx = make_random(Mg * Hg, 1101u + static_cast<uint32_t>(tc));
             auto ho0 = make_random(Mg * Hg, 1102u + static_cast<uint32_t>(tc));
             const std::size_t g_eb = static_cast<std::size_t>(FFg) * si::dtype_nbytes(gdt, Hg);
@@ -993,33 +1033,9 @@ int main() {
                 auto fg = make_random(FFg * Hg, 1200u + e * 3u + static_cast<uint32_t>(tc));
                 auto fu = make_random(FFg * Hg, 1201u + e * 3u + static_cast<uint32_t>(tc));
                 auto fd = make_random(Hg * FFg, 1202u + e * 3u + static_cast<uint32_t>(tc));
-                if (is_q8) {
-                    for (uint32_t r = 0u; r < FFg; ++r) {
-                        si::quantize_row_q8_0(fg.data() + r * Hg, hg.data() + e * g_eb + r * si::dtype_nbytes(gdt, Hg), Hg);
-                        si::quantize_row_q8_0(fu.data() + r * Hg, hu.data() + e * u_eb + r * si::dtype_nbytes(udt, Hg), Hg);
-                    }
-                    for (uint32_t r = 0u; r < Hg; ++r) {
-                        si::quantize_row_q8_0(fd.data() + r * FFg, hd.data() + e * d_eb + r * si::dtype_nbytes(ddt, FFg), FFg);
-                    }
-                } else {
-                    for (std::size_t i = 0; i < g_eb; ++i) {
-                        hg[e * g_eb + i] = static_cast<uint8_t>((e * 53u + i * 17u + 11u) & 0xFFu);
-                    }
-                    for (std::size_t i = 0; i < u_eb; ++i) {
-                        hu[e * u_eb + i] = static_cast<uint8_t>((e * 41u + i * 29u + 7u) & 0xFFu);
-                    }
-                    const uint16_t d16 = si::f32_to_f16(0.015f);
-                    for (uint32_t r = 0u; r < FFg; ++r) {
-                        std::memcpy(hg.data() + e * g_eb + r * si::dtype_nbytes(gdt, Hg), &d16, 2);
-                        std::memcpy(hu.data() + e * u_eb + r * si::dtype_nbytes(udt, Hg), &d16, 2);
-                    }
-                    for (std::size_t i = 0; i < d_eb; ++i) {
-                        hd[e * d_eb + i] = static_cast<uint8_t>((e * 67u + i * 23u + 13u) & 0xFFu);
-                    }
-                    for (uint32_t r = 0u; r < Hg; ++r) {
-                        std::memcpy(hd.data() + e * d_eb + r * si::dtype_nbytes(ddt, FFg), &d16, 2);
-                    }
-                }
+                fill_moe_mat(gdt, FFg, Hg, e * 3u + 1u + static_cast<uint32_t>(tc), fg, hg.data() + e * g_eb);
+                fill_moe_mat(udt, FFg, Hg, e * 3u + 2u + static_cast<uint32_t>(tc), fu, hu.data() + e * u_eb);
+                fill_moe_mat(ddt, Hg, FFg, e * 3u + 3u + static_cast<uint32_t>(tc), fd, hd.data() + e * d_eb);
             }
             auto cx = *cpu->allocate(hx.size() * 4), cg = *cpu->allocate(hg.size()), cu = *cpu->allocate(hu.size()), cd = *cpu->allocate(hd.size()), co = *cpu->allocate(ho0.size() * 4);
             auto vx = *vk->allocate(hx.size() * 4),  vg = *vk->allocate(hg.size()),  vu = *vk->allocate(hu.size()),  vd = *vk->allocate(hd.size()),  vo = *vk->allocate(ho0.size() * 4);

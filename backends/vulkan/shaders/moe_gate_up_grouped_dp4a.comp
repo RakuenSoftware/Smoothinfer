@@ -26,6 +26,7 @@ layout(push_constant) uniform Push {
     uint gate_dt;
     uint up_dt;
     uint use_gelu;
+    uint M;
 } pc;
 
 shared uint  sGrid[256];
@@ -33,6 +34,7 @@ shared uint  sKsign[32];
 shared uint  sIq4Pair[256];
 shared uvec4 sXq[128];
 shared float sXd[64];
+shared float sXs[64];
 shared uint  sSlot[8];
 shared uint  sBase[8];
 shared uint  sRowG[16];
@@ -91,23 +93,26 @@ void main() {
     float au1_0 = 0.0, au1_1 = 0.0, au1_2 = 0.0, au1_3 = 0.0;
     float au1_4 = 0.0, au1_5 = 0.0, au1_6 = 0.0, au1_7 = 0.0;
 
+    const bool need_as = (gate_dt == 5u || gate_dt == 9u || up_dt == 5u || up_dt == 9u);
+    uint tot_slabs = pc.M * n_units;
+
     if (use_slm) {
         for (uint ubase = 0u; ubase < n_units; ubase += 8u) {
-            SI_VK_DP4A_LOAD_SLM8(Xq4, Xd, sXq, sXd, sBase, lane, ly, cnt, ubase, n_units);
+            SI_VK_DP4A_LOAD_SLM8(Xq4, Xd, sXq, sXd, sXs, sBase, lane, ly, cnt, ubase, n_units, tot_slabs, need_as);
             if (row_ok) {
                 uint unit = ubase + lane;
                 if (unit < n_units) {
                     uvec4 wu0, wu1, wg0, wg1;
-                    float du, dg;
-                    unpack_up_dp4a(up_dt, sRowU[ly], unit, wu0, wu1, du);
-                    unpack_gate_dp4a(gate_dt, sRowG[ly], unit, wg0, wg1, dg);
-                    SI_VK_DP4A_ACCUM8_PAIR_SLM(sXq, sXd, wg0, wg1, dg, wu0, wu1, du, lane, cnt,
+                    float du, dmu, dg, dmg;
+                    unpack_up_dp4a(up_dt, sRowU[ly], unit, wu0, wu1, du, dmu);
+                    unpack_gate_dp4a(gate_dt, sRowG[ly], unit, wg0, wg1, dg, dmg);
+                    SI_VK_DP4A_ACCUM8_PAIR_SLM(gate_dt, up_dt, sXq, sXd, sXs, wg0, wg1, dg, dmg, wu0, wu1, du, dmu, lane, cnt,
                                                ag0_0, ag0_1, ag0_2, ag0_3, ag0_4, ag0_5, ag0_6, ag0_7,
                                                au0_0, au0_1, au0_2, au0_3, au0_4, au0_5, au0_6, au0_7);
                     if (has1) {
-                        unpack_up_dp4a(up_dt, sRowU[ly] + u_rb, unit, wu0, wu1, du);
-                        unpack_gate_dp4a(gate_dt, sRowG[ly] + g_rb, unit, wg0, wg1, dg);
-                        SI_VK_DP4A_ACCUM8_PAIR_SLM(sXq, sXd, wg0, wg1, dg, wu0, wu1, du, lane, cnt,
+                        unpack_up_dp4a(up_dt, sRowU[ly] + u_rb, unit, wu0, wu1, du, dmu);
+                        unpack_gate_dp4a(gate_dt, sRowG[ly] + g_rb, unit, wg0, wg1, dg, dmg);
+                        SI_VK_DP4A_ACCUM8_PAIR_SLM(gate_dt, up_dt, sXq, sXd, sXs, wg0, wg1, dg, dmg, wu0, wu1, du, dmu, lane, cnt,
                                                    ag1_0, ag1_1, ag1_2, ag1_3, ag1_4, ag1_5, ag1_6, ag1_7,
                                                    au1_0, au1_1, au1_2, au1_3, au1_4, au1_5, au1_6, au1_7);
                     }
@@ -118,16 +123,16 @@ void main() {
     } else {
         for (uint unit = lane; unit < n_units; unit += gl_WorkGroupSize.x) {
             uvec4 wg0, wg1, wu0, wu1;
-            float dg, du;
-            unpack_gate_dp4a(gate_dt, sRowG[ly], unit, wg0, wg1, dg);
-            unpack_up_dp4a(up_dt, sRowU[ly], unit, wu0, wu1, du);
-            SI_VK_DP4A_ACCUM8_PAIR(Xq4, Xd, sBase, wg0, wg1, dg, wu0, wu1, du, unit, cnt,
+            float dg, dmg, du, dmu;
+            unpack_gate_dp4a(gate_dt, sRowG[ly], unit, wg0, wg1, dg, dmg);
+            unpack_up_dp4a(up_dt, sRowU[ly], unit, wu0, wu1, du, dmu);
+            SI_VK_DP4A_ACCUM8_PAIR(gate_dt, up_dt, Xq4, Xd, sBase, tot_slabs, wg0, wg1, dg, dmg, wu0, wu1, du, dmu, unit, cnt,
                                    ag0_0, ag0_1, ag0_2, ag0_3, ag0_4, ag0_5, ag0_6, ag0_7,
                                    au0_0, au0_1, au0_2, au0_3, au0_4, au0_5, au0_6, au0_7);
             if (has1) {
-                unpack_gate_dp4a(gate_dt, sRowG[ly] + g_rb, unit, wg0, wg1, dg);
-                unpack_up_dp4a(up_dt, sRowU[ly] + u_rb, unit, wu0, wu1, du);
-                SI_VK_DP4A_ACCUM8_PAIR(Xq4, Xd, sBase, wg0, wg1, dg, wu0, wu1, du, unit, cnt,
+                unpack_gate_dp4a(gate_dt, sRowG[ly] + g_rb, unit, wg0, wg1, dg, dmg);
+                unpack_up_dp4a(up_dt, sRowU[ly] + u_rb, unit, wu0, wu1, du, dmu);
+                SI_VK_DP4A_ACCUM8_PAIR(gate_dt, up_dt, Xq4, Xd, sBase, tot_slabs, wg0, wg1, dg, dmg, wu0, wu1, du, dmu, unit, cnt,
                                        ag1_0, ag1_1, ag1_2, ag1_3, ag1_4, ag1_5, ag1_6, ag1_7,
                                        au1_0, au1_1, au1_2, au1_3, au1_4, au1_5, au1_6, au1_7);
             }
