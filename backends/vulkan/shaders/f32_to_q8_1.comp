@@ -1,13 +1,15 @@
 #version 450
+#extension GL_KHR_shader_subgroup_shuffle : require
 
-// Planar Q8_1 activation quantizer (32 floats -> 8 packed int8x4 words + split-planar d[] and sum_f32[]).
-// Split layout: Ad[0 .. num_slabs-1] = d (keeps vec2 Ad2[] 0-bloat for Q8_0/MoE DP4A),
-//               Ad[num_slabs .. 2*num_slabs-1] = sum_f32 (used by Q4_K/Q5_K min-term DP4A).
-// 1 thread per 32-element slab, zero barriers, subgroup-size-agnostic.
+// Coalesced Planar Q8_1 activation quantizer (8 adjacent lanes cooperatively quantize 1 32-float slab):
+// - Adjacent lanes read 1 contiguous 128B burst (8 x vec4) and write 1 contiguous 32B burst (8 x uint),
+//   eliminating 128B-strided scatter reads/writes while cutting live registers 8x (4 vs 32 floats).
+// - Uses subgroupShuffleXor(1/2/4), which stays strictly inside each 8-lane group on SIMD8/16/32/64.
+// Split layout: Ad[0 .. num_slabs-1] = d, Ad[num_slabs .. 2*num_slabs-1] = sum_f32.
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) readonly buffer BufA  { vec4  A4[]; };
-layout(set = 0, binding = 1) writeonly buffer BufAq { uvec4 Aq4[]; };
+layout(set = 0, binding = 1) writeonly buffer BufAq { uint  Aq[]; };
 layout(set = 0, binding = 2) writeonly buffer BufAd { float Ad[]; };
 
 layout(push_constant) uniform Push {
@@ -15,32 +17,28 @@ layout(push_constant) uniform Push {
 } pc;
 
 void main() {
-    uint slab = gl_GlobalInvocationID.x;
+    uint gid   = gl_GlobalInvocationID.x;
+    uint slab  = gid >> 3u;
+    uint lane8 = gid & 7u;
     if (slab >= pc.num_slabs) return;
 
-    uint base = slab << 3u;
-    vec4 v0 = A4[base + 0u]; vec4 v1 = A4[base + 1u];
-    vec4 v2 = A4[base + 2u]; vec4 v3 = A4[base + 3u];
-    vec4 v4 = A4[base + 4u]; vec4 v5 = A4[base + 5u];
-    vec4 v6 = A4[base + 6u]; vec4 v7 = A4[base + 7u];
+    uint idx = (slab << 3u) + lane8;
+    vec4 v   = A4[idx];
+    vec4 av  = abs(v);
+    float am = max(max(av.x, av.y), max(av.z, av.w));
+    am = max(am, subgroupShuffleXor(am, 1u));
+    am = max(am, subgroupShuffleXor(am, 2u));
+    am = max(am, subgroupShuffleXor(am, 4u));
 
-    vec4 m0 = max(max(abs(v0), abs(v1)), max(abs(v2), abs(v3)));
-    vec4 m1 = max(max(abs(v4), abs(v5)), max(abs(v6), abs(v7)));
-    vec4 mv = max(m0, m1);
-    float amax = max(max(mv.x, mv.y), max(mv.z, mv.w));
-    float d = amax * (1.0 / 127.0);
-    float inv_amax = (amax > 0.0) ? (1.0 / amax) : 0.0;
+    float s = (v.x + v.y) + (v.z + v.w);
+    s += subgroupShuffleXor(s, 1u);
+    s += subgroupShuffleXor(s, 2u);
+    s += subgroupShuffleXor(s, 4u);
 
-    vec4 s4 = ((v0 + v1) + (v2 + v3)) + ((v4 + v5) + (v6 + v7));
-    float sum_x = (s4.x + s4.y) + (s4.z + s4.w);
-
-    Ad[slab] = d;
-    Ad[pc.num_slabs + slab] = sum_x;
-    uint qbase = slab << 1u;
-    Aq4[qbase + 0u] = uvec4(
-        packSnorm4x8(v0 * inv_amax), packSnorm4x8(v1 * inv_amax),
-        packSnorm4x8(v2 * inv_amax), packSnorm4x8(v3 * inv_amax));
-    Aq4[qbase + 1u] = uvec4(
-        packSnorm4x8(v4 * inv_amax), packSnorm4x8(v5 * inv_amax),
-        packSnorm4x8(v6 * inv_amax), packSnorm4x8(v7 * inv_amax));
+    float inv_amax = (am > 0.0) ? (1.0 / am) : 0.0;
+    Aq[idx] = packSnorm4x8(v * inv_amax);
+    if (lane8 == 0u) {
+        Ad[slab] = am * (1.0 / 127.0);
+        Ad[pc.num_slabs + slab] = s;
+    }
 }
