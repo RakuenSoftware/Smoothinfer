@@ -1229,9 +1229,11 @@ public:
             return tl_exp_cnt[a] > tl_exp_cnt[b];
         });
 
-        const bool use_4x4_s1 = x_q8_all != nullptr && dtype_supports_q8_1_4x4(p.up_dtype, H) &&
-                                (p.non_gated || dtype_supports_q8_1_4x4(p.gate_dtype, H));
-        const bool use_4x4_s2 = s2_need_q8 && dtype_supports_q8_1_4x4(p.down_dtype, FF);
+        const uint32_t mb_s1 = (x_q8_all != nullptr)
+            ? std::min(q8_1_mx4_max_m(p.up_dtype, H),
+                       p.non_gated ? 16u : q8_1_mx4_max_m(p.gate_dtype, H))
+            : 0u;
+        const uint32_t mb_s2 = s2_need_q8 ? q8_1_mx4_max_m(p.down_dtype, FF) : 0u;
 
         const std::size_t n_active = tl_active_eids.size();
         const uint32_t* active_eids_p = tl_active_eids.data();
@@ -1271,30 +1273,30 @@ public:
                 const uint8_t* g_e = p.non_gated ? nullptr : (gt_raw + static_cast<std::size_t>(eid) * gt_eb);
                 const uint8_t* d_e = dn_raw + static_cast<std::size_t>(eid) * dn_eb;
 
-                // Stage 1: Gate + Up + Act (unified 4x4 weight reuse across all quant dtypes when nt >= 2!)
+                // Stage 1: Gate + Up + Act (unified mx4 weight reuse up to 16 tokens across quant dtypes when nt >= 2!)
                 uint32_t r0 = 0u;
-                if (use_4x4_s1 && nt >= 2u) {
+                if (mb_s1 > 0u && nt >= 2u) {
                     for (; r0 + 4u <= FF; r0 += 4u) {
                         const uint8_t* u0 = u_e + static_cast<std::size_t>(r0) * up_rb;
                         const uint8_t* g0 = p.non_gated ? nullptr : (g_e + static_cast<std::size_t>(r0) * gt_rb);
-                        for (std::size_t tb = 0u; tb < nt; tb += 4u) {
-                            const uint32_t mc = static_cast<uint32_t>(std::min<std::size_t>(4u, nt - tb));
-                            const BlockQ8_1* arows[4];
+                        for (std::size_t tb = 0u; tb < nt; tb += mb_s1) {
+                            const uint32_t mc = static_cast<uint32_t>(std::min<std::size_t>(mb_s1, nt - tb));
+                            const BlockQ8_1* arows[16];
                             for (uint32_t j = 0u; j < mc; ++j) {
                                 arows[j] = x_q8_all + static_cast<std::size_t>(toks[tb + j].tok) * nb_h;
                             }
-                            float u44[4][4];
-                            vec_dot_q8_1_quant_4x4_simd(p.up_dtype, arows, mc, u0, u0 + up_rb, u0 + 2u * up_rb, u0 + 3u * up_rb, H, u44);
+                            float umx[16][4];
+                            vec_dot_q8_1_quant_mx4_simd(p.up_dtype, arows, mc, u0, u0 + up_rb, u0 + 2u * up_rb, u0 + 3u * up_rb, H, umx);
                             if (p.non_gated) {
                                 for (uint32_t j = 0u; j < mc; ++j) {
                                     float* dst = act_buf.data() + (tb + j) * FF + r0;
-                                    for (int c = 0; c < 4; ++c) dst[c] = apply_nongated(u44[j][c]);
+                                    for (int c = 0; c < 4; ++c) dst[c] = apply_nongated(umx[j][c]);
                                 }
                             } else {
-                                float g44[4][4];
-                                vec_dot_q8_1_quant_4x4_simd(p.gate_dtype, arows, mc, g0, g0 + gt_rb, g0 + 2u * gt_rb, g0 + 3u * gt_rb, H, g44);
+                                float gmx[16][4];
+                                vec_dot_q8_1_quant_mx4_simd(p.gate_dtype, arows, mc, g0, g0 + gt_rb, g0 + 2u * gt_rb, g0 + 3u * gt_rb, H, gmx);
                                 for (uint32_t j = 0u; j < mc; ++j) {
-                                    cpu::fast_silu_mul_x4(g44[j], u44[j], act_buf.data() + (tb + j) * FF + r0, p.gelu);
+                                    cpu::fast_silu_mul_x4(gmx[j], umx[j], act_buf.data() + (tb + j) * FF + r0, p.gelu);
                                 }
                             }
                         }
@@ -1334,28 +1336,28 @@ public:
                     }
                 }
 
-                // Stage 2: Down projection with unified 4x4 weight reuse across all nt tokens!
+                // Stage 2: Down projection with unified mx4 weight reuse up to 16 tokens across all nt tokens!
                 uint32_t d0 = 0u;
-                if (use_4x4_s2 && nt >= 2u) {
+                if (mb_s2 > 0u && nt >= 2u) {
                     for (; d0 + 4u <= H; d0 += 4u) {
                         const uint8_t* p0 = d_e + static_cast<std::size_t>(d0) * dn_rb;
-                        for (std::size_t tb = 0u; tb < nt; tb += 4u) {
-                            const uint32_t mc = static_cast<uint32_t>(std::min<std::size_t>(4u, nt - tb));
-                            const BlockQ8_1* arows[4];
+                        for (std::size_t tb = 0u; tb < nt; tb += mb_s2) {
+                            const uint32_t mc = static_cast<uint32_t>(std::min<std::size_t>(mb_s2, nt - tb));
+                            const BlockQ8_1* arows[16];
                             for (uint32_t j = 0u; j < mc; ++j) arows[j] = act_q8_buf.data() + (tb + j) * nb_ff;
-                            float o44[4][4];
-                            vec_dot_q8_1_quant_4x4_simd(p.down_dtype, arows, mc, p0, p0 + dn_rb, p0 + 2u * dn_rb, p0 + 3u * dn_rb, FF, o44);
+                            float omx[16][4];
+                            vec_dot_q8_1_quant_mx4_simd(p.down_dtype, arows, mc, p0, p0 + dn_rb, p0 + 2u * dn_rb, p0 + 3u * dn_rb, FF, omx);
                             if (my_accum) {
                                 for (uint32_t j = 0u; j < mc; ++j) {
                                     const float w = toks[tb + j].w;
                                     float* dst = my_accum + static_cast<std::size_t>(toks[tb + j].tok) * H + d0;
-                                    for (int c = 0; c < 4; ++c) dst[c] += o44[j][c] * w;
+                                    for (int c = 0; c < 4; ++c) dst[c] += omx[j][c] * w;
                                 }
                             } else {
                                 for (uint32_t j = 0u; j < mc; ++j) {
                                     const float w = toks[tb + j].w;
                                     float* dst = local_o.data() + (tb + j) * H + d0;
-                                    for (int c = 0; c < 4; ++c) dst[c] = o44[j][c] * w;
+                                    for (int c = 0; c < 4; ++c) dst[c] = omx[j][c] * w;
                                 }
                             }
                         }

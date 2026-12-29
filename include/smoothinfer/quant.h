@@ -184,12 +184,19 @@ void vec_dot_iq4_xs_q8_1_4x4(const BlockQ8_1* const a_rows[4], uint32_t m_cnt,
                              const void* row2, const void* row3,
                              uint32_t k, float out[4][4]) noexcept;
 
-// Unified 4x4 Q8_1 x quant dispatcher (Q8_0, Q4_K, Q5_K, Q6_K, IQ3_XXS, IQ4_XS, MXFP4, NVFP4, NVFP4_SPLIT).
+// Unified 4x4 / mx4 Q8_1 x quant dispatchers (Q8_0, Q4_K, Q5_K, Q6_K, IQ3_XXS, IQ4_XS, MXFP4, NVFP4, NVFP4_SPLIT).
 bool dtype_supports_q8_1_4x4(DType b_dt, uint32_t k) noexcept;
+// Maximum token tile width supported natively in a single weight-decode pass (16 for IQ3_XXS/IQ4_XS/MXFP4, 4 for others, 0 if unsupported).
+uint32_t q8_1_mx4_max_m(DType b_dt, uint32_t k) noexcept;
 bool vec_dot_q8_1_quant_4x4_simd(DType b_dt, const BlockQ8_1* const a_rows[4], uint32_t m_cnt,
                                  const void* row0, const void* row1,
                                  const void* row2, const void* row3,
                                  uint32_t k, float out[4][4]) noexcept;
+// Multi-token (1 <= m_cnt <= 16) x 4-row dispatcher: decodes 4 weight rows ONCE across all m_cnt tokens.
+bool vec_dot_q8_1_quant_mx4_simd(DType b_dt, const BlockQ8_1* const* a_rows, uint32_t m_cnt,
+                                 const void* row0, const void* row1,
+                                 const void* row2, const void* row3,
+                                 uint32_t k, float out[][4]) noexcept;
 
 // Runtime-dispatched 4-row SIMD F32 x quant dot products (MXFP8, NVFP4_SPLIT, NVFP4, BF16, F16).
 bool vec_dot_quant_f32_x4(DType b_dt, const float* a,
