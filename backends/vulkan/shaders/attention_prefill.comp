@@ -125,9 +125,11 @@ void main() {
             for (uint kt = 0u; kt < tile_n; ++kt) {
                 uint kv_base_w = ((t0 + kt) * pc.n_kv_heads + kv_h) * h_words;
                 float k_sc = (pc.kv_dtype >= 2u) ? uintBitsToFloat(K[kv_base_w]) : 1.0;
-                float v_sc = (pc.kv_dtype >= 2u) ? uintBitsToFloat(V[kv_base_w]) : 1.0;
                 for (uint d = tid; d < pc.head_dim; d += wg_n) {
                     s_K[kt][d] = load_k_elem(kv_base_w, d, k_sc);
+                }
+                float v_sc = (pc.kv_dtype >= 2u) ? uintBitsToFloat(V[kv_base_w]) : 1.0;
+                for (uint d = tid; d < pc.head_dim; d += wg_n) {
                     s_V[kt][d] = load_v_elem(kv_base_w, d, v_sc);
                 }
             }

@@ -1536,6 +1536,120 @@ int main() {
             SI_CHECK(cpu->copy_from_device(oc.data(), *co, 0, oc.size() * 4).is_ok());
             SI_CHECK(vk->copy_from_device(ov.data(), *vo, 0, ov.size() * 4).is_ok());
             SI_CHECK(parity_ok(ov, oc, 2e-3f, "op_attention(prefill_f16_br4,seq_q=13,hd=256)"));
+
+            // Also verify I4R (FWHT-rotated quantized KV) on general Br=4xBc=4 prefill path.
+            const std::size_t i4r_bytes = static_cast<std::size_t>(seq_kv) * nkvh * si::kv_head_stride_bytes(si::KVDType::I4R, hd);
+            auto ck_i4 = *cpu->allocate(i4r_bytes), cv_i4 = *cpu->allocate(i4r_bytes);
+            auto vk_i4 = *vk->allocate(i4r_bytes),  vv_i4 = *vk->allocate(i4r_bytes);
+            si::KvStoreParams ksp{.seq_q = seq_kv, .n_kv_heads = nkvh, .head_dim = hd,
+                                  .dst_pos_offset = 0u, .kv_dtype = si::KVDType::I4R};
+            SI_CHECK(cpu->op_kv_store(cs, *ck, *cv, *ck_i4, *cv_i4, ksp).is_ok());
+            SI_CHECK(vk->op_kv_store(vs, *vk_b, *vv, *vk_i4, *vv_i4, ksp).is_ok());
+            ap.kv_dtype = si::KVDType::I4R;
+            SI_CHECK(cpu->op_attention(cs, *cq, *ck_i4, *cv_i4, *co, ap).is_ok());
+            SI_CHECK(vk->op_attention(vs, *vq, *vk_i4, *vv_i4, *vo, ap).is_ok());
+            SI_CHECK(cpu->copy_from_device(oc.data(), *co, 0, oc.size() * 4).is_ok());
+            SI_CHECK(vk->copy_from_device(ov.data(), *vo, 0, ov.size() * 4).is_ok());
+            SI_CHECK(parity_ok(ov, oc, 2e-2f, "op_attention(prefill_i4r_br4,seq_q=13,hd=256)"));
+        }
+
+        // 21b. Head-dim=512 decode + Split-K parity (F32, F16, and FWHT-rotated I4R):
+        // Exercises pipe_attention_512_ and pipe_attention_splitk_512_ (including 2-subgroup
+        // local_size_x=32 / MAX_STEPS=16 wg_sum_f32 & fwht_shared on Intel Gen12 SIMD16).
+        {
+            const uint32_t hd = 512u, nh = 2u, nkvh = 2u; // gqa_ratio=1 guarantees pipe_attention_splitk_512_
+            // (a) seq_q=3, seq_kv=19 -> pipe_attention_512_ (F32 + I4R)
+            {
+                const uint32_t seq_q = 3u, seq_kv = 19u;
+                auto hq = make_random(seq_q * nh * hd, 214);
+                auto hk = make_random(seq_kv * nkvh * hd, 215);
+                auto hv = make_random(seq_kv * nkvh * hd, 216);
+                std::vector<float> oc(hq.size()), ov(hq.size());
+                auto cq = *cpu->allocate(hq.size() * 4), ck = *cpu->allocate(hk.size() * 4),
+                     cv = *cpu->allocate(hv.size() * 4), co = *cpu->allocate(oc.size() * 4);
+                auto vq = *vk->allocate(hq.size() * 4), vk_b = *vk->allocate(hk.size() * 4),
+                     vv = *vk->allocate(hv.size() * 4), vo = *vk->allocate(ov.size() * 4);
+                SI_CHECK(cpu->copy_to_device(*cq, 0, hq.data(), hq.size() * 4).is_ok());
+                SI_CHECK(cpu->copy_to_device(*ck, 0, hk.data(), hk.size() * 4).is_ok());
+                SI_CHECK(cpu->copy_to_device(*cv, 0, hv.data(), hv.size() * 4).is_ok());
+                SI_CHECK(vk->copy_to_device(*vq, 0, hq.data(), hq.size() * 4).is_ok());
+                SI_CHECK(vk->copy_to_device(*vk_b, 0, hk.data(), hk.size() * 4).is_ok());
+                SI_CHECK(vk->copy_to_device(*vv, 0, hv.data(), hv.size() * 4).is_ok());
+                si::AttentionParams ap{.seq_q = seq_q, .seq_kv = seq_kv, .n_heads = nh, .n_kv_heads = nkvh,
+                                       .head_dim = hd, .pos_offset = 16u, .scale = 0.0f, .causal = true,
+                                       .kv_dtype = si::KVDType::F32};
+                SI_CHECK(cpu->op_attention(cs, *cq, *ck, *cv, *co, ap).is_ok());
+                SI_CHECK(vk->op_attention(vs, *vq, *vk_b, *vv, *vo, ap).is_ok());
+                SI_CHECK(cpu->copy_from_device(oc.data(), *co, 0, oc.size() * 4).is_ok());
+                SI_CHECK(vk->copy_from_device(ov.data(), *vo, 0, ov.size() * 4).is_ok());
+                SI_CHECK(parity_ok(ov, oc, 1e-4f, "op_attention(hd=512,seq_q=3,f32)"));
+
+                const std::size_t i4r_bytes = static_cast<std::size_t>(seq_kv) * nkvh * si::kv_head_stride_bytes(si::KVDType::I4R, hd);
+                auto ck_i4 = *cpu->allocate(i4r_bytes), cv_i4 = *cpu->allocate(i4r_bytes);
+                auto vk_i4 = *vk->allocate(i4r_bytes),  vv_i4 = *vk->allocate(i4r_bytes);
+                si::KvStoreParams ksp{.seq_q = seq_kv, .n_kv_heads = nkvh, .head_dim = hd,
+                                      .dst_pos_offset = 0u, .kv_dtype = si::KVDType::I4R};
+                SI_CHECK(cpu->op_kv_store(cs, *ck, *cv, *ck_i4, *cv_i4, ksp).is_ok());
+                SI_CHECK(vk->op_kv_store(vs, *vk_b, *vv, *vk_i4, *vv_i4, ksp).is_ok());
+                ap.kv_dtype = si::KVDType::I4R;
+                SI_CHECK(cpu->op_attention(cs, *cq, *ck_i4, *cv_i4, *co, ap).is_ok());
+                SI_CHECK(vk->op_attention(vs, *vq, *vk_i4, *vv_i4, *vo, ap).is_ok());
+                SI_CHECK(cpu->copy_from_device(oc.data(), *co, 0, oc.size() * 4).is_ok());
+                SI_CHECK(vk->copy_from_device(ov.data(), *vo, 0, ov.size() * 4).is_ok());
+                SI_CHECK(parity_ok(ov, oc, 2e-2f, "op_attention(hd=512,seq_q=3,i4r)"));
+            }
+            // (b) seq_q=1, seq_kv=96 -> pipe_attention_splitk_512_ (F16 + I4R)
+            {
+                const uint32_t seq_q = 1u, seq_kv = 96u;
+                auto hq = make_random(seq_q * nh * hd, 217);
+                auto hk = make_random(seq_kv * nkvh * hd, 218);
+                auto hv = make_random(seq_kv * nkvh * hd, 219);
+                std::vector<float> oc(hq.size()), ov(hq.size());
+                auto cq = *cpu->allocate(hq.size() * 4), ck = *cpu->allocate(hk.size() * 4),
+                     cv = *cpu->allocate(hv.size() * 4), co = *cpu->allocate(oc.size() * 4);
+                auto vq = *vk->allocate(hq.size() * 4), vk_b = *vk->allocate(hk.size() * 4),
+                     vv = *vk->allocate(hv.size() * 4), vo = *vk->allocate(ov.size() * 4);
+                SI_CHECK(cpu->copy_to_device(*cq, 0, hq.data(), hq.size() * 4).is_ok());
+                SI_CHECK(cpu->copy_to_device(*ck, 0, hk.data(), hk.size() * 4).is_ok());
+                SI_CHECK(cpu->copy_to_device(*cv, 0, hv.data(), hv.size() * 4).is_ok());
+                SI_CHECK(vk->copy_to_device(*vq, 0, hq.data(), hq.size() * 4).is_ok());
+                SI_CHECK(vk->copy_to_device(*vk_b, 0, hk.data(), hk.size() * 4).is_ok());
+                SI_CHECK(vk->copy_to_device(*vv, 0, hv.data(), hv.size() * 4).is_ok());
+
+                std::vector<uint16_t> hk16(hk.size()), hv16(hv.size());
+                for (std::size_t i = 0; i < hk.size(); ++i) {
+                    hk16[i] = si::f32_to_f16(hk[i]);
+                    hv16[i] = si::f32_to_f16(hv[i]);
+                }
+                auto ck16 = *cpu->allocate(hk16.size() * 2), cv16 = *cpu->allocate(hv16.size() * 2);
+                auto vk16 = *vk->allocate(hk16.size() * 2),  vv16 = *vk->allocate(hv16.size() * 2);
+                SI_CHECK(cpu->copy_to_device(*ck16, 0, hk16.data(), hk16.size() * 2).is_ok());
+                SI_CHECK(cpu->copy_to_device(*cv16, 0, hv16.data(), hv16.size() * 2).is_ok());
+                SI_CHECK(vk->copy_to_device(*vk16, 0, hk16.data(), hk16.size() * 2).is_ok());
+                SI_CHECK(vk->copy_to_device(*vv16, 0, hv16.data(), hv16.size() * 2).is_ok());
+                si::AttentionParams ap{.seq_q = seq_q, .seq_kv = seq_kv, .n_heads = nh, .n_kv_heads = nkvh,
+                                       .head_dim = hd, .pos_offset = seq_kv - 1u, .scale = 0.0f, .causal = true,
+                                       .kv_dtype = si::KVDType::F16};
+                SI_CHECK(cpu->op_attention(cs, *cq, *ck16, *cv16, *co, ap).is_ok());
+                SI_CHECK(vk->op_attention(vs, *vq, *vk16, *vv16, *vo, ap).is_ok());
+                SI_CHECK(cpu->copy_from_device(oc.data(), *co, 0, oc.size() * 4).is_ok());
+                SI_CHECK(vk->copy_from_device(ov.data(), *vo, 0, ov.size() * 4).is_ok());
+                SI_CHECK(parity_ok(ov, oc, 2e-3f, "op_attention(splitk,hd=512,seq_kv=96,f16)"));
+
+                const std::size_t i4r_bytes = static_cast<std::size_t>(seq_kv) * nkvh * si::kv_head_stride_bytes(si::KVDType::I4R, hd);
+                auto ck_i4 = *cpu->allocate(i4r_bytes), cv_i4 = *cpu->allocate(i4r_bytes);
+                auto vk_i4 = *vk->allocate(i4r_bytes),  vv_i4 = *vk->allocate(i4r_bytes);
+                si::KvStoreParams ksp{.seq_q = seq_kv, .n_kv_heads = nkvh, .head_dim = hd,
+                                      .dst_pos_offset = 0u, .kv_dtype = si::KVDType::I4R};
+                SI_CHECK(cpu->op_kv_store(cs, *ck, *cv, *ck_i4, *cv_i4, ksp).is_ok());
+                SI_CHECK(vk->op_kv_store(vs, *vk_b, *vv, *vk_i4, *vv_i4, ksp).is_ok());
+                ap.kv_dtype = si::KVDType::I4R;
+                SI_CHECK(cpu->op_attention(cs, *cq, *ck_i4, *cv_i4, *co, ap).is_ok());
+                SI_CHECK(vk->op_attention(vs, *vq, *vk_i4, *vv_i4, *vo, ap).is_ok());
+                SI_CHECK(cpu->copy_from_device(oc.data(), *co, 0, oc.size() * 4).is_ok());
+                SI_CHECK(vk->copy_from_device(ov.data(), *vo, 0, ov.size() * 4).is_ok());
+                SI_CHECK(parity_ok(ov, oc, 2e-2f, "op_attention(splitk,hd=512,seq_kv=96,i4r)"));
+            }
         }
 
         // 22. M-parallel dense GEMV for N=1 and N=2 across M=19 (e.g. shexp_gate_inp prefill):

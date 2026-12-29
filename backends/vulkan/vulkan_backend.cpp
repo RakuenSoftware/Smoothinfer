@@ -1547,25 +1547,31 @@ Status VulkanDevice::init_attention_pipelines(uint32_t w32, uint32_t attn_sg, ui
                          create_pipeline(spirv::attention_prefill_wmma_hd512_spv, spirv::attention_prefill_wmma_hd512_spv_words,
                                          4, 44, pipe_attention_prefill_wmma_512_, 32u).is_ok();
     }
-    const uint32_t attn_steps_256 = (attn_sg > 0u) ? (256u / attn_sg) : 8u;
-    const uint32_t attn_steps_512 = (attn_sg > 0u) ? (512u / attn_sg) : 16u;
+    // Cap MAX_STEPS <= 16 (q_reg[16] + o_acc[16] = 32 floats) by widening local_size_x to >= 32
+    // for head_dim <= 512 (and >= 16 for head_dim <= 256): eliminates 200+ Gen12 SIMD16 GRF spills
+    // while doubling lane parallelism per head; wg_sum_f32 handles gl_NumSubgroups == 2 cleanly.
     const uint32_t attn_sg_val    = (attn_sg > 0u) ? attn_sg : 32u;
-    if (!(st = create_pipeline(spirv::attention_spv, spirv::attention_spv_words, 4, 44, pipe_attention_, attn_sg, {{0u, attn_steps_256}, {1u, attn_sg_val}}))) return st;
-    if (!(st = create_pipeline(spirv::attention_spv, spirv::attention_spv_words, 4, 44, pipe_attention_512_, attn_sg, {{0u, attn_steps_512}, {1u, attn_sg_val}}))) return st;
+    const uint32_t attn_lx_256    = std::max<uint32_t>(attn_sg_val, 16u);
+    const uint32_t attn_lx_512    = std::max<uint32_t>(attn_sg_val, 32u);
+    const uint32_t attn_steps_256 = 256u / attn_lx_256;
+    const uint32_t attn_steps_512 = 512u / attn_lx_512;
+    const uint32_t prefill_steps  = 256u / attn_sg_val;
+    if (!(st = create_pipeline(spirv::attention_spv, spirv::attention_spv_words, 4, 44, pipe_attention_, attn_sg, {{0u, attn_steps_256}, {1u, attn_lx_256}}))) return st;
+    if (!(st = create_pipeline(spirv::attention_spv, spirv::attention_spv_words, 4, 44, pipe_attention_512_, attn_sg, {{0u, attn_steps_512}, {1u, attn_lx_512}}))) return st;
     if (has_attn_prefill_) {
         const uint32_t exact_sg = (attn_sg > 0u) ? 1u : 0u;
         const uint32_t f32_br   = (attn_sg_val <= 32u) ? 8u : 4u;
         attn_prefill_f32_br_ = f32_br;
         if (!create_pipeline(spirv::attention_prefill_spv, spirv::attention_prefill_spv_words, 4, 44, pipe_attention_prefill_, attn_sg,
-                             {{0u, attn_steps_256}, {1u, attn_sg_val}, {2u, exact_sg}, {3u, 0u}, {4u, 4u}})) {
+                             {{0u, prefill_steps}, {1u, attn_sg_val}, {2u, exact_sg}, {3u, 0u}, {4u, 4u}})) {
             has_attn_prefill_ = false;
         } else {
             (void)create_pipeline(spirv::attention_prefill_spv, spirv::attention_prefill_spv_words, 4, 44, pipe_attention_prefill_f32_, attn_sg,
-                                  {{0u, attn_steps_256}, {1u, attn_sg_val}, {2u, exact_sg}, {3u, 1u}, {4u, f32_br}});
+                                  {{0u, prefill_steps}, {1u, attn_sg_val}, {2u, exact_sg}, {3u, 1u}, {4u, f32_br}});
         }
     }
-    if (!(st = create_pipeline(spirv::attention_splitk_spv, spirv::attention_splitk_spv_words, 5, 36, pipe_attention_splitk_, attn_sg, {{0u, attn_steps_256}, {1u, attn_sg_val}}))) return st;
-    if (!(st = create_pipeline(spirv::attention_splitk_spv, spirv::attention_splitk_spv_words, 5, 36, pipe_attention_splitk_512_, attn_sg, {{0u, attn_steps_512}, {1u, attn_sg_val}}))) return st;
+    if (!(st = create_pipeline(spirv::attention_splitk_spv, spirv::attention_splitk_spv_words, 5, 36, pipe_attention_splitk_, attn_sg, {{0u, attn_steps_256}, {1u, attn_lx_256}}))) return st;
+    if (!(st = create_pipeline(spirv::attention_splitk_spv, spirv::attention_splitk_spv_words, 5, 36, pipe_attention_splitk_512_, attn_sg, {{0u, attn_steps_512}, {1u, attn_lx_512}}))) return st;
     // Skip GQA-unrolled SIMD32 splitk on 128-GRF Intel Xe-LP (spills 150-1700 regs vs 0 spills on SIMD16 splitk).
     if (has_subgroup_size_32_ && !is_intel_gpu) {
         static constexpr uint32_t kGqaVals[3] = {2u, 4u, 8u};
