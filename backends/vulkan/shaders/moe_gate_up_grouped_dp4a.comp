@@ -140,33 +140,37 @@ void main() {
     }
     if (!row_ok) return;
 
-#define EMIT_GU2(K_IDX, AG0, AU0, AG1, AU1) do { \
+    // Lane-distributed subgroup reduction scatter (cnt <= 8, gl_SubgroupSize >= 8):
+    // Lanes 0..cnt-1 receive tokens 0..cnt-1 so act_gate_mul (exp/tanh) and global stores run SIMD-wide!
+    float mg0 = 0.0, mu0 = 0.0, mg1 = 0.0, mu1 = 0.0;
+#define SCATTER_GU2(K_IDX, AG0, AU0, AG1, AU1) do { \
     float _g0 = subgroupAdd((AG0)), _u0 = subgroupAdd((AU0)); \
     float _g1 = subgroupAdd((AG1)), _u1 = subgroupAdd((AU1)); \
-    if (lane == 0u) { \
-        uint _o = sSlot[(K_IDX)] * pc.FF + n0; \
-        Act[_o] = act_gate_mul(_g0, _u0, pc.use_gelu); \
-        if (has1) Act[_o + 1u] = act_gate_mul(_g1, _u1, pc.use_gelu); \
-    } \
+    if (lane == (K_IDX)) { mg0 = _g0; mu0 = _u0; mg1 = _g1; mu1 = _u1; } \
 } while (false)
 
-    EMIT_GU2(0u, ag0_0, au0_0, ag1_0, au1_0);
+    SCATTER_GU2(0u, ag0_0, au0_0, ag1_0, au1_0);
     if (cnt > 1u) {
-        EMIT_GU2(1u, ag0_1, au0_1, ag1_1, au1_1);
+        SCATTER_GU2(1u, ag0_1, au0_1, ag1_1, au1_1);
         if (cnt > 2u) {
-            EMIT_GU2(2u, ag0_2, au0_2, ag1_2, au1_2);
-            if (cnt > 3u) EMIT_GU2(3u, ag0_3, au0_3, ag1_3, au1_3);
+            SCATTER_GU2(2u, ag0_2, au0_2, ag1_2, au1_2);
+            if (cnt > 3u) SCATTER_GU2(3u, ag0_3, au0_3, ag1_3, au1_3);
         }
     }
     if (cnt > 4u) {
-        EMIT_GU2(4u, ag0_4, au0_4, ag1_4, au1_4);
+        SCATTER_GU2(4u, ag0_4, au0_4, ag1_4, au1_4);
         if (cnt > 5u) {
-            EMIT_GU2(5u, ag0_5, au0_5, ag1_5, au1_5);
+            SCATTER_GU2(5u, ag0_5, au0_5, ag1_5, au1_5);
             if (cnt > 6u) {
-                EMIT_GU2(6u, ag0_6, au0_6, ag1_6, au1_6);
-                if (cnt > 7u) EMIT_GU2(7u, ag0_7, au0_7, ag1_7, au1_7);
+                SCATTER_GU2(6u, ag0_6, au0_6, ag1_6, au1_6);
+                if (cnt > 7u) SCATTER_GU2(7u, ag0_7, au0_7, ag1_7, au1_7);
             }
         }
     }
-#undef EMIT_GU2
+#undef SCATTER_GU2
+    if (lane < cnt) {
+        uint _o = sSlot[lane] * pc.FF + n0;
+        Act[_o] = act_gate_mul(mg0, mu0, pc.use_gelu);
+        if (has1) Act[_o + 1u] = act_gate_mul(mg1, mu1, pc.use_gelu);
+    }
 }

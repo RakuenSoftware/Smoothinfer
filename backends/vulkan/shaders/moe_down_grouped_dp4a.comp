@@ -113,34 +113,38 @@ void main() {
     }
     if (!row_ok) return;
 
-#define EMIT_DN(K_IDX, A0, A1) do { \
-    float _tw = sTopW[(K_IDX)]; \
-    float _r0 = subgroupAdd((A0)) * _tw; \
-    float _r1 = subgroupAdd((A1)) * _tw; \
-    if (lane == 0u) { \
-        uint _o = sSlot[(K_IDX)] * pc.H + n0; \
-        TmpOut[_o] = _r0; \
-        if (has1) TmpOut[_o + 1u] = _r1; \
-    } \
+    // Lane-distributed subgroup reduction scatter (cnt <= 8, gl_SubgroupSize >= 8):
+    // Lanes 0..cnt-1 receive tokens 0..cnt-1 so sTopW scaling and global stores run SIMD-wide!
+    float mr0 = 0.0, mr1 = 0.0;
+#define SCATTER_DN(K_IDX, A0, A1) do { \
+    float _r0 = subgroupAdd((A0)); \
+    float _r1 = subgroupAdd((A1)); \
+    if (lane == (K_IDX)) { mr0 = _r0; mr1 = _r1; } \
 } while (false)
 
-    EMIT_DN(0u, a0_0, a1_0);
+    SCATTER_DN(0u, a0_0, a1_0);
     if (cnt > 1u) {
-        EMIT_DN(1u, a0_1, a1_1);
+        SCATTER_DN(1u, a0_1, a1_1);
         if (cnt > 2u) {
-            EMIT_DN(2u, a0_2, a1_2);
-            if (cnt > 3u) EMIT_DN(3u, a0_3, a1_3);
+            SCATTER_DN(2u, a0_2, a1_2);
+            if (cnt > 3u) SCATTER_DN(3u, a0_3, a1_3);
         }
     }
     if (cnt > 4u) {
-        EMIT_DN(4u, a0_4, a1_4);
+        SCATTER_DN(4u, a0_4, a1_4);
         if (cnt > 5u) {
-            EMIT_DN(5u, a0_5, a1_5);
+            SCATTER_DN(5u, a0_5, a1_5);
             if (cnt > 6u) {
-                EMIT_DN(6u, a0_6, a1_6);
-                if (cnt > 7u) EMIT_DN(7u, a0_7, a1_7);
+                SCATTER_DN(6u, a0_6, a1_6);
+                if (cnt > 7u) SCATTER_DN(7u, a0_7, a1_7);
             }
         }
     }
-#undef EMIT_DN
+#undef SCATTER_DN
+    if (lane < cnt) {
+        float _tw = sTopW[lane];
+        uint _o = sSlot[lane] * pc.H + n0;
+        TmpOut[_o] = mr0 * _tw;
+        if (has1) TmpOut[_o + 1u] = mr1 * _tw;
+    }
 }
