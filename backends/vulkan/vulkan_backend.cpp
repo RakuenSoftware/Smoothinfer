@@ -812,12 +812,12 @@ public:
             if (!(st = create_pipeline(spirv::hc_fused_q8_0_spv, spirv::hc_fused_q8_0_spv_words, 4, 16, pipe_hc_down_inj_split_q8_0_, gemv_sg_, {{1u, gemv_sg_}, {2u, 0u}}))) return st;
             if (!(st = create_pipeline(spirv::hc_fused_q8_0_spv, spirv::hc_fused_q8_0_spv_words, 4, 16, pipe_hc_up_mix_q8_0_, gemv_sg_, {{1u, gemv_sg_}, {2u, 1u}}))) return st;
             if (has_dp4a_q8_) {
-                static constexpr uint32_t kHcUpM[3] = {1u, 4u, 8u};
+                static constexpr uint32_t kHcUpM[4] = {1u, 4u, 8u, 16u};
                 const uint32_t hc_wg_y = moe_quant_wg_y();
                 bool hc_ok = create_pipeline(spirv::hc_fused_q8_0_dp4a_spv, spirv::hc_fused_q8_0_dp4a_spv_words,
                                              5, 16, pipe_hc_down_inj_split_q8_0_dp4a_, gemv_sg_,
                                              {{1u, gemv_sg_}, {2u, 0u}, {3u, 1u}, {4u, hc_wg_y}}).is_ok();
-                for (uint32_t mi = 0u; mi < 3u && hc_ok; ++mi) {
+                for (uint32_t mi = 0u; mi < 4u && hc_ok; ++mi) {
                     hc_ok = create_pipeline(spirv::hc_fused_q8_0_dp4a_spv, spirv::hc_fused_q8_0_dp4a_spv_words,
                                             5, 16, pipe_hc_up_mix_q8_0_dp4a_[mi], gemv_sg_,
                                             {{1u, gemv_sg_}, {2u, 1u}, {3u, kHcUpM[mi]}, {4u, hc_wg_y}}).is_ok();
@@ -1514,7 +1514,7 @@ public:
                 (p.b_dtype == DType::Q4_K) ? pipe_gemm_quant_q4_k_dp4a_ :
                 (p.b_dtype == DType::Q5_K) ? pipe_gemm_quant_q5_k_dp4a_ : pipe_gemm_quant_q6_k_dp4a_;
             return dispatch_compute(family[di], {a_q8_buf_.get(), a_q8_d_buf_.get(), &b, &c},
-                                    &pc, sizeof(pc), gx, gy, 1, 1u << 3, work);
+                                    &pc, sizeof(pc), gy, gx, 1, 1u << 3, work);
         }
 
         const bool mrow_ok = has_fp16_mrow_ && p.trans_b && p.ldc == 0u &&
@@ -1945,7 +1945,7 @@ public:
         if (p.tokens == 0u || p.hidden_dim == 0u || p.hc_count == 0u) return Status::ok();
         const uint32_t HN = p.hc_count * p.hidden_dim;
         const bool dp4a_hc_ready = has_dp4a_q8_ && pipe_hc_down_inj_split_q8_0_dp4a_.pipeline != VK_NULL_HANDLE;
-        const bool dp4a_prefill_ok = dp4a_hc_ready && p.tokens >= 4u && p.low_rank <= 512u &&
+        const bool dp4a_prefill_ok = dp4a_hc_ready && p.tokens >= 4u && p.low_rank <= 1024u &&
                                      HN >= 256u && (!has_wmma_f16_ || p.tokens <= 12u);
         const uint32_t max_fused_m = has_fp16_mrow_ ? 3u : 8u;
         if (!has_fast_sg_gemv_ || (!dp4a_prefill_ok && p.tokens > max_fused_m) ||
@@ -1979,13 +1979,13 @@ public:
                                {.M = p.tokens, .N = n_down, .K = HN, .trans_b = true, .b_dtype = DType::Q8_0}))) return st;
             if (!(st = op_hc_split_gate(s, *hc_lo_inj_, *hc_lo_, &inj_out, p))) return st;
             const uint32_t wg_y = moe_quant_wg_y();
-            const bool use_m8 = (p.tokens > 4u && p.low_rank <= 256u);
-            const uint32_t mi = use_m8 ? 2u : 1u;
-            const uint32_t spec_m = use_m8 ? 8u : 4u;
+            const uint32_t mi = (p.tokens > 8u && p.low_rank <= 256u) ? 3u
+                              : ((p.tokens > 4u && p.low_rank <= 512u) ? 2u : 1u);
+            const uint32_t spec_m = (mi == 3u) ? 16u : ((mi == 2u) ? 8u : 4u);
             return dispatch_compute(pipe_hc_up_mix_q8_0_dp4a_[mi],
                                     {hc_lo_.get(), hc_lo_.get(), &w_up, hc_n_.get(), &x_out},
-                                    &fpc, sizeof(fpc), (p.hidden_dim + wg_y - 1u) / wg_y,
-                                    (p.tokens + spec_m - 1u) / spec_m, 1u, 1u << 4);
+                                    &fpc, sizeof(fpc), (p.tokens + spec_m - 1u) / spec_m,
+                                    (p.hidden_dim + wg_y - 1u) / wg_y, 1u, 1u << 4);
         }
         if (dp4a_hc_ready && p.low_rank <= 2048u) {
             if (Status qst = ensure_a_q8_1(*hc_n_, static_cast<std::size_t>(p.tokens) * HN); !qst) return qst;
@@ -1997,7 +1997,7 @@ public:
             if (!st) return st;
             return dispatch_compute(pipe_hc_up_mix_q8_0_dp4a_[0],
                                     {hc_lo_.get(), hc_lo_.get(), &w_up, hc_n_.get(), &x_out},
-                                    &fpc, sizeof(fpc), (p.hidden_dim + wg_y - 1u) / wg_y, p.tokens, 1u, 1u << 4);
+                                    &fpc, sizeof(fpc), p.tokens, (p.hidden_dim + wg_y - 1u) / wg_y, 1u, 1u << 4);
         }
         st = dispatch_compute(pipe_hc_down_inj_split_q8_0_,
                               {hc_n_.get(), &w_down_inj, hc_lo_.get(), &inj_out},
@@ -2908,7 +2908,7 @@ private:
     PipelineBundle pipe_hc_down_inj_split_q8_0_{};
     PipelineBundle pipe_hc_up_mix_q8_0_{};
     PipelineBundle pipe_hc_down_inj_split_q8_0_dp4a_{};
-    PipelineBundle pipe_hc_up_mix_q8_0_dp4a_[3]{};
+    PipelineBundle pipe_hc_up_mix_q8_0_dp4a_[4]{};
     PipelineBundle pipe_moe_topk_softmax_{};
     PipelineBundle pipe_moe_group_experts_{};
     PipelineBundle pipe_moe_reduce_slots_{};

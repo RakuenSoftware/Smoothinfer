@@ -29,6 +29,12 @@ layout(push_constant) uniform Push {
 #define SI_VK_DP4A_BLK
 #include "quant_common.glsl"
 
+// Cooperative SLM activation cache for SIMD8 multi-row prefill (3.75 KB at SPEC_M=12):
+// cuts global Aq4/Ad/As loads 8x across the 8 subgroups in a workgroup.
+shared uvec4 sAq4[SPEC_M * 16u];
+shared float sAd[SPEC_M * 8u];
+shared float sAs[SPEC_M * 8u];
+
 // Pack 4 signed 6-bit quants (q_u6 - 32 in [-32, +31]) into 4 int8 bytes branchlessly with zero inter-byte carry:
 // qh2 in {0..3} -> (qh2 + 14) in {0x0E..0x11}; shifting left 4 and masking 0xF0 yields {0xE0, 0xF0, 0x00, 0x10}.
 uint q6_pack4(uint ql_w, uint qh_w, uint lo_sh, uint qh_sh) {
@@ -110,50 +116,101 @@ void unpack_k_unit(uint blk_off, uint u, uint sh, out uvec4 b0, out uvec4 b1, ou
 void main() {
     uint lane   = gl_LocalInvocationID.x;
     uint ly     = gl_LocalInvocationID.y;
-    uint col0   = (gl_WorkGroupID.x * gl_WorkGroupSize.y + ly) * 2u;
-    uint m_base = gl_WorkGroupID.y * SPEC_M;
-    if (col0 >= pc.N || m_base >= pc.M) return;
-    bool has1 = (col0 + 1u < pc.N);
+    uint m_base = gl_WorkGroupID.x * SPEC_M;
+    uint col0   = (gl_WorkGroupID.y * gl_WorkGroupSize.y + ly) * 2u;
+    if (m_base >= pc.M) return;
+    bool col_ok = (col0 < pc.N);
+    bool has1   = (col0 + 1u < pc.N);
+    const bool use_slm = (gl_WorkGroupSize.x == 8u && SPEC_M >= 4u);
+    if (!use_slm && !col_ok) return;
 
     uint n_units    = pc.K >> 5u;
     uint tot_slabs  = pc.M * n_units;
     uint k_q4       = pc.K >> 4u;
     uint blk_stride = (SPEC_DT == 6u) ? 210u : ((SPEC_DT == 9u) ? 44u : 36u);
     uint row_stride = (pc.K >> 8u) * blk_stride;
-    uint base0      = col0 * row_stride;
+    uint col0_s     = col_ok ? col0 : (pc.N - 1u);
+    uint base0      = col0_s * row_stride;
     uint base1      = has1 ? (base0 + row_stride) : base0;
+    uint tid        = ly * gl_WorkGroupSize.x + lane;
+    uint wg_n       = gl_WorkGroupSize.x * gl_WorkGroupSize.y;
 
     float acc0[SPEC_M];
     float acc1[SPEC_M];
     for (uint m = 0u; m < SPEC_M; ++m) { acc0[m] = 0.0; acc1[m] = 0.0; }
 
-    for (uint unit = lane; unit < n_units; unit += gl_WorkGroupSize.x) {
-        uint blk = unit >> 3u;
-        uint u   = unit & 7u;
-        uint sh  = (u & 1u) * 4u;
+    if (use_slm) {
+        for (uint ubase = 0u; ubase < n_units; ubase += 8u) {
+            uint blk = ubase >> 3u;
+            uint sh  = (lane & 1u) * 4u;
+            for (uint idx = tid; idx < SPEC_M * 16u; idx += wg_n) {
+                uint mm = idx >> 4u;
+                uint u  = (idx >> 1u) & 7u;
+                uint h  = idx & 1u;
+                uint mr = min(m_base + mm, pc.M - 1u);
+                uint gu = ubase + u;
+                sAq4[idx] = Aq4[mr * k_q4 + (gu << 1u) + h];
+                if (h == 0u) {
+                    uint sidx = mr * n_units + gu;
+                    uint so   = (mm << 3u) + u;
+                    sAd[so] = Ad[sidx];
+                    if (SPEC_DT != 6u) sAs[so] = Ad[tot_slabs + sidx];
+                }
+            }
+            uvec4 b0a, b0b, b1a, b1b;
+            float ds0, dm0, ds1, dm1;
+            unpack_k_unit(base0 + blk * blk_stride, lane, sh, b0a, b0b, ds0, dm0);
+            unpack_k_unit(base1 + blk * blk_stride, lane, sh, b1a, b1b, ds1, dm1);
+            barrier();
 
-        uvec4 b0a, b0b, b1a, b1b;
-        float ds0, dm0, ds1, dm1;
-        unpack_k_unit(base0 + blk * blk_stride, u, sh, b0a, b0b, ds0, dm0);
-        unpack_k_unit(base1 + blk * blk_stride, u, sh, b1a, b1b, ds1, dm1);
+            for (uint m = 0u; m < SPEC_M; ++m) {
+                uint so   = (m << 3u) + lane;
+                uint qo   = so << 1u;
+                float da  = sAd[so];
+                uvec4 av0 = sAq4[qo + 0u];
+                uvec4 av1 = sAq4[qo + 1u];
+                if (SPEC_DT == 6u) {
+                    acc0[m] = fma(float(dp4a_half(b0a, av0)), ds0 * da, fma(float(dp4a_half(b0b, av1)), dm0 * da, acc0[m]));
+                    acc1[m] = fma(float(dp4a_half(b1a, av0)), ds1 * da, fma(float(dp4a_half(b1b, av1)), dm1 * da, acc1[m]));
+                } else {
+                    float sa = sAs[so];
+                    acc0[m] = fma(float(dp4a_blk(b0a, b0b, av0, av1)), ds0 * da, fma(dm0, sa, acc0[m]));
+                    acc1[m] = fma(float(dp4a_blk(b1a, b1b, av0, av1)), ds1 * da, fma(dm1, sa, acc1[m]));
+                }
+            }
+            barrier();
+        }
+    } else {
+        for (uint unit = lane; unit < n_units; unit += gl_WorkGroupSize.x) {
+            uint blk = unit >> 3u;
+            uint u   = unit & 7u;
+            uint sh  = (u & 1u) * 4u;
 
-        for (uint m = 0u; m < SPEC_M; ++m) {
-            uint mr   = min(m_base + m, pc.M - 1u);
-            uint ab   = mr * k_q4 + (unit << 1u);
-            uint sidx = mr * n_units + unit;
-            float da  = Ad[sidx];
-            uvec4 av0 = Aq4[ab + 0u];
-            uvec4 av1 = Aq4[ab + 1u];
-            if (SPEC_DT == 6u) {
-                acc0[m] = fma(float(dp4a_half(b0a, av0)), ds0 * da, fma(float(dp4a_half(b0b, av1)), dm0 * da, acc0[m]));
-                acc1[m] = fma(float(dp4a_half(b1a, av0)), ds1 * da, fma(float(dp4a_half(b1b, av1)), dm1 * da, acc1[m]));
-            } else {
-                float sa = Ad[tot_slabs + sidx];
-                acc0[m] = fma(float(dp4a_blk(b0a, b0b, av0, av1)), ds0 * da, fma(dm0, sa, acc0[m]));
-                acc1[m] = fma(float(dp4a_blk(b1a, b1b, av0, av1)), ds1 * da, fma(dm1, sa, acc1[m]));
+            uvec4 b0a, b0b, b1a, b1b;
+            float ds0, dm0, ds1, dm1;
+            unpack_k_unit(base0 + blk * blk_stride, u, sh, b0a, b0b, ds0, dm0);
+            unpack_k_unit(base1 + blk * blk_stride, u, sh, b1a, b1b, ds1, dm1);
+
+            for (uint m = 0u; m < SPEC_M; ++m) {
+                uint mr   = min(m_base + m, pc.M - 1u);
+                uint ab   = mr * k_q4 + (unit << 1u);
+                uint sidx = mr * n_units + unit;
+                float da  = Ad[sidx];
+                uvec4 av0 = Aq4[ab + 0u];
+                uvec4 av1 = Aq4[ab + 1u];
+                if (SPEC_DT == 6u) {
+                    acc0[m] = fma(float(dp4a_half(b0a, av0)), ds0 * da, fma(float(dp4a_half(b0b, av1)), dm0 * da, acc0[m]));
+                    acc1[m] = fma(float(dp4a_half(b1a, av0)), ds1 * da, fma(float(dp4a_half(b1b, av1)), dm1 * da, acc1[m]));
+                } else {
+                    float sa = Ad[tot_slabs + sidx];
+                    acc0[m] = fma(float(dp4a_blk(b0a, b0b, av0, av1)), ds0 * da, fma(dm0, sa, acc0[m]));
+                    acc1[m] = fma(float(dp4a_blk(b1a, b1b, av0, av1)), ds1 * da, fma(dm1, sa, acc1[m]));
+                }
             }
         }
     }
 
-    SI_VK_MROW_STORE_2COL(acc0, acc1, m_base, col0, has1, lane);
+    if (col_ok) {
+        SI_VK_MROW_STORE_2COL(acc0, acc1, m_base, col0, has1, lane);
+    }
 }

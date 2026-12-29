@@ -8,11 +8,11 @@
 // - SPEC_MODE == 0 (down_inj_split, SPEC_M == 1): Q8_1(N_in)[M, HC*H] @ W_down_inj[LR+HC, HC*H]^T
 //     -> fused /HC + SiLU -> Lo[M, LR] (C) and 2*sigmoid -> Inj[M, HC] (D).
 //     2 output cols/subgroup (2*local_size_y cols/WG), Grid = (ceil((LR+HC)/(2*wg_y)), M, 1).
-// - SPEC_MODE == 1 (up_mix, SPEC_M in {1, 4, 8}): cooperatively quantizes SPEC_M rows of Lo[row, 0..LR-1]
-//     (SPEC_M * (LR/32) <= 64 slabs -> LR<=2048 @ M=1, LR<=512 @ M=4, LR<=256 @ M=8) into SLM Q8_1
+// - SPEC_MODE == 1 (up_mix, SPEC_M in {1, 4, 8, 16}): cooperatively quantizes SPEC_M rows of Lo[row, 0..LR-1]
+//     (SPEC_M * (LR/32) <= 128 slabs -> LR<=2048 @ M=1, LR<=1024 @ M=4, LR<=512 @ M=8, LR<=256 @ M=16) into SLM Q8_1
 //     (zero extra dispatch!), computes Lo @ W_up[HC*H, LR]^T via coalesced 8-lane DP4A + sigmoid +
 //     weighted HC mix with N_in (C) -> X_out[M, H] (D). Eliminates Gate[M, HC*H] DRAM round-trip.
-//     1 hidden dim d/subgroup (local_size_y dims/WG), Grid = (ceil(H/wg_y), ceil(M/SPEC_M), 1).
+//     1 hidden dim d/subgroup (local_size_y dims/WG), Grid = (ceil(M/SPEC_M), ceil(H/wg_y), 1).
 layout(local_size_x = 32, local_size_x_id = 1, local_size_y = 4, local_size_y_id = 4, local_size_z = 1) in;
 layout(constant_id = 2) const uint SPEC_MODE = 0u;
 layout(constant_id = 3) const uint SPEC_M    = 1u;
@@ -33,8 +33,8 @@ layout(push_constant) uniform Push {
 #define SI_VK_DP4A_BLK
 #include "quant_common.glsl"
 
-shared uint  s_lo_q[512];
-shared float s_lo_d[64];
+shared uint  s_lo_q[1024];
+shared float s_lo_d[128];
 
 void main() {
     uint lane     = gl_LocalInvocationID.x;
@@ -108,7 +108,7 @@ void main() {
     }
 
     // SPEC_MODE == 1u: cooperatively quantize SPEC_M rows of Lo[m_base.., 0..lr-1] into SLM Q8_1.
-    uint m_base = gl_WorkGroupID.y * SPEC_M;
+    uint m_base = gl_WorkGroupID.x * SPEC_M;
     if (m_base >= pc.M) return;
 
     uint nb_blocks   = pc.lr >> 5u;
@@ -139,7 +139,7 @@ void main() {
     }
     barrier();
 
-    uint d = gl_WorkGroupID.x * gl_WorkGroupSize.y + ly;
+    uint d = gl_WorkGroupID.y * gl_WorkGroupSize.y + ly;
     if (d >= pc.H) return;
 
     uint row_words = nb_pairs * 17u;

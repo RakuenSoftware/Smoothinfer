@@ -1119,7 +1119,7 @@ public:
                         } else {
                             float g4[4];
                             dot_x4(p.gate_dtype, af, aq, g_e, gt_rb, r0, H, g4);
-                            for (int j = 0; j < 4; ++j) dst[j] = apply_gated(g4[j], u4[j]);
+                            cpu::fast_silu_mul_x4(g4, u4, dst, p.gelu);
                         }
                     } else {
                         for (uint32_t r = r0; r < FF; ++r) {
@@ -1294,8 +1294,7 @@ public:
                                 float g44[4][4];
                                 vec_dot_q8_1_quant_4x4_simd(p.gate_dtype, arows, mc, g0, g0 + gt_rb, g0 + 2u * gt_rb, g0 + 3u * gt_rb, H, g44);
                                 for (uint32_t j = 0u; j < mc; ++j) {
-                                    float* dst = act_buf.data() + (tb + j) * FF + r0;
-                                    for (int c = 0; c < 4; ++c) dst[c] = apply_gated(g44[j][c], u44[j][c]);
+                                    cpu::fast_silu_mul_x4(g44[j], u44[j], act_buf.data() + (tb + j) * FF + r0, p.gelu);
                                 }
                             }
                         }
@@ -1314,7 +1313,7 @@ public:
                             } else {
                                 float g4[4];
                                 dot_x4(p.gate_dtype, af, aq, g_e, gt_rb, r0, H, g4);
-                                for (int c = 0; c < 4; ++c) dst[c] = apply_gated(g4[c], u4[c]);
+                                cpu::fast_silu_mul_x4(g4, u4, dst, p.gelu);
                             }
                         }
                     }

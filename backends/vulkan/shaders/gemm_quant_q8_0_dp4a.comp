@@ -29,51 +29,120 @@ layout(push_constant) uniform Push {
 #define SI_VK_DP4A_BLK
 #include "quant_common.glsl"
 
+// 2-pair cooperative SLM activation cache for SIMD8 multi-row prefill (2.25 KB at SPEC_M=16):
+// cuts global Aq loads 8x, Ad2 loads 16x, and halves workgroup barriers across the 8 subgroups.
+shared uint sAq[SPEC_M * 32u];
+shared vec2 sAd[SPEC_M * 2u];
+
 void main() {
     uint lane   = gl_LocalInvocationID.x;
     uint ly     = gl_LocalInvocationID.y;
-    uint col0   = (gl_WorkGroupID.x * gl_WorkGroupSize.y + ly) * 2u;
-    uint m_base = gl_WorkGroupID.y * SPEC_M;
-    if (col0 >= pc.N || m_base >= pc.M) return;
-    bool has1 = (col0 + 1u < pc.N);
+    // Grid = (ceil(M/SPEC_M), ceil(N/(2*wg_y)), 1) so all M-tiles for the same weight rows share L3!
+    uint m_base = gl_WorkGroupID.x * SPEC_M;
+    uint col0   = (gl_WorkGroupID.y * gl_WorkGroupSize.y + ly) * 2u;
+    if (m_base >= pc.M) return;
+    bool col_ok = (col0 < pc.N);
+    bool has1   = (col0 + 1u < pc.N);
+    const bool use_slm = (gl_WorkGroupSize.x == 8u && SPEC_M >= 4u);
+    if (!use_slm && !col_ok) return;
 
     uint nb_pairs  = pc.K >> 6u;
     uint k_u32     = pc.K >> 2u;
     uint row_words = nb_pairs * 17u;
-    uint base0     = col0 * row_words;
+    uint col0_s    = col_ok ? col0 : (pc.N - 1u);
+    uint base0     = col0_s * row_words;
     uint base1     = has1 ? (base0 + row_words) : base0;
 
     uint lane8    = lane & 7u;
     uint sub_id   = lane >> 3u;
     uint sub_base = lane & ~7u;
     uint sg_pairs = gl_WorkGroupSize.x >> 3u;
+    uint tid      = ly * gl_WorkGroupSize.x + lane;
+    uint wg_n     = gl_WorkGroupSize.x * gl_WorkGroupSize.y;
 
     float acc0[SPEC_M];
     float acc1[SPEC_M];
     for (uint m = 0u; m < SPEC_M; ++m) { acc0[m] = 0.0; acc1[m] = 0.0; }
 
-    for (uint p = sub_id; p < nb_pairs; p += sg_pairs) {
-        uint wp0   = base0 + p * 17u;
-        uint wp1   = base1 + p * 17u;
-        uint a_off = (p << 4u) + lane8;
+    if (use_slm) {
+        for (uint p = 0u; p < nb_pairs; p += 2u) {
+            bool has_p1 = (p + 1u < nb_pairs);
+            uint p16    = p << 4u;
+            uint n_load = has_p1 ? (SPEC_M * 32u) : (SPEC_M * 16u);
+            for (uint idx = tid; idx < n_load; idx += wg_n) {
+                uint mm = idx >> 5u;
+                uint lo = idx & 31u;
+                if (!has_p1) { mm = idx >> 4u; lo = idx & 15u; }
+                uint mr = min(m_base + mm, pc.M - 1u);
+                sAq[(mm << 5u) + lo] = Aq[mr * k_u32 + p16 + lo];
+            }
+            uint n_ad = has_p1 ? (SPEC_M * 2u) : SPEC_M;
+            for (uint idx = tid; idx < n_ad; idx += wg_n) {
+                uint mm = has_p1 ? (idx >> 1u) : idx;
+                uint pk = has_p1 ? (idx & 1u) : 0u;
+                uint mr = min(m_base + mm, pc.M - 1u);
+                sAd[(mm << 1u) + pk] = Ad2[mr * nb_pairs + p + pk];
+            }
+            uint wp0 = base0 + p * 17u;
+            uint wp1 = base1 + p * 17u;
+            float d0a, d0b, d1a, d1b;
+            uint w0a, w0b, w1a, w1b;
+            SI_VK_Q8_0_LOAD_PAIR_COALESCED(B, wp0, lane8, sub_base, d0a, d0b, w0a, w0b);
+            SI_VK_Q8_0_LOAD_PAIR_COALESCED(B, wp1, lane8, sub_base, d1a, d1b, w1a, w1b);
+            barrier();
 
-        float d0a, d0b, d1a, d1b;
-        uint w0a, w0b, w1a, w1b;
-        SI_VK_Q8_0_LOAD_PAIR_COALESCED(B, wp0, lane8, sub_base, d0a, d0b, w0a, w0b);
-        SI_VK_Q8_0_LOAD_PAIR_COALESCED(B, wp1, lane8, sub_base, d1a, d1b, w1a, w1b);
+            for (uint m = 0u; m < SPEC_M; ++m) {
+                vec2 ad  = sAd[m << 1u];
+                uint sb  = (m << 5u) + lane8;
+                uint aa  = sAq[sb];
+                uint abw = sAq[sb + 8u];
+                acc0[m] = fma(float(dotPacked4x8EXT(int(w0a), int(aa))),  d0a * ad.x, acc0[m]);
+                acc1[m] = fma(float(dotPacked4x8EXT(int(w1a), int(aa))),  d1a * ad.x, acc1[m]);
+                acc0[m] = fma(float(dotPacked4x8EXT(int(w0b), int(abw))), d0b * ad.y, acc0[m]);
+                acc1[m] = fma(float(dotPacked4x8EXT(int(w1b), int(abw))), d1b * ad.y, acc1[m]);
+            }
+            if (has_p1) {
+                SI_VK_Q8_0_LOAD_PAIR_COALESCED(B, wp0 + 17u, lane8, sub_base, d0a, d0b, w0a, w0b);
+                SI_VK_Q8_0_LOAD_PAIR_COALESCED(B, wp1 + 17u, lane8, sub_base, d1a, d1b, w1a, w1b);
+                for (uint m = 0u; m < SPEC_M; ++m) {
+                    vec2 ad  = sAd[(m << 1u) + 1u];
+                    uint sb  = (m << 5u) + 16u + lane8;
+                    uint aa  = sAq[sb];
+                    uint abw = sAq[sb + 8u];
+                    acc0[m] = fma(float(dotPacked4x8EXT(int(w0a), int(aa))),  d0a * ad.x, acc0[m]);
+                    acc1[m] = fma(float(dotPacked4x8EXT(int(w1a), int(aa))),  d1a * ad.x, acc1[m]);
+                    acc0[m] = fma(float(dotPacked4x8EXT(int(w0b), int(abw))), d0b * ad.y, acc0[m]);
+                    acc1[m] = fma(float(dotPacked4x8EXT(int(w1b), int(abw))), d1b * ad.y, acc1[m]);
+                }
+            }
+            barrier();
+        }
+    } else {
+        for (uint p = sub_id; p < nb_pairs; p += sg_pairs) {
+            uint wp0   = base0 + p * 17u;
+            uint wp1   = base1 + p * 17u;
+            uint a_off = (p << 4u) + lane8;
 
-        for (uint m = 0u; m < SPEC_M; ++m) {
-            uint mr  = min(m_base + m, pc.M - 1u);
-            uint ab  = mr * k_u32 + a_off;
-            vec2 ad  = Ad2[mr * nb_pairs + p];
-            uint aa  = Aq[ab];
-            uint abw = Aq[ab + 8u];
-            acc0[m] = fma(float(dotPacked4x8EXT(int(w0a), int(aa))),  d0a * ad.x, acc0[m]);
-            acc1[m] = fma(float(dotPacked4x8EXT(int(w1a), int(aa))),  d1a * ad.x, acc1[m]);
-            acc0[m] = fma(float(dotPacked4x8EXT(int(w0b), int(abw))), d0b * ad.y, acc0[m]);
-            acc1[m] = fma(float(dotPacked4x8EXT(int(w1b), int(abw))), d1b * ad.y, acc1[m]);
+            float d0a, d0b, d1a, d1b;
+            uint w0a, w0b, w1a, w1b;
+            SI_VK_Q8_0_LOAD_PAIR_COALESCED(B, wp0, lane8, sub_base, d0a, d0b, w0a, w0b);
+            SI_VK_Q8_0_LOAD_PAIR_COALESCED(B, wp1, lane8, sub_base, d1a, d1b, w1a, w1b);
+
+            for (uint m = 0u; m < SPEC_M; ++m) {
+                uint mr  = min(m_base + m, pc.M - 1u);
+                uint ab  = mr * k_u32 + a_off;
+                vec2 ad  = Ad2[mr * nb_pairs + p];
+                uint aa  = Aq[ab];
+                uint abw = Aq[ab + 8u];
+                acc0[m] = fma(float(dotPacked4x8EXT(int(w0a), int(aa))),  d0a * ad.x, acc0[m]);
+                acc1[m] = fma(float(dotPacked4x8EXT(int(w1a), int(aa))),  d1a * ad.x, acc1[m]);
+                acc0[m] = fma(float(dotPacked4x8EXT(int(w0b), int(abw))), d0b * ad.y, acc0[m]);
+                acc1[m] = fma(float(dotPacked4x8EXT(int(w1b), int(abw))), d1b * ad.y, acc1[m]);
+            }
         }
     }
 
-    SI_VK_MROW_STORE_2COL(acc0, acc1, m_base, col0, has1, lane);
+    if (col_ok) {
+        SI_VK_MROW_STORE_2COL(acc0, acc1, m_base, col0, has1, lane);
+    }
 }

@@ -726,6 +726,54 @@ float FN_NAME(uint dt, uint row_base, uint unit, uvec4 av0, uvec4 av1, float da)
     return float(dp4a_blk(_w0, _w1, av0, av1)) * (_dw * da); \
 }
 
+// 2-superblock (16-unit) cooperative SIMD8 SLM loader for grouped DP4A MoE (128 uvec4 + 64 floats = 2.25 KB):
+// Cuts global Xq4/ActQ4 loads 8x-16x and halves workgroup barriers (FF=512 down needs only 1 barrier total!).
+#define SI_VK_DP4A_LOAD_SLM4(AQ4, AD, SXQ, SXD, LANE, LY, CNT, UBASE, N_UNITS, B0, B1, B2, B3) do { \
+    uint _tid  = (LY) * 8u + (LANE); \
+    uint _wgn  = gl_WorkGroupSize.y * 8u; \
+    uint _ulen = min(16u, (N_UNITS) - (UBASE)); \
+    uint _nvec = (CNT) * 32u; \
+    for (uint _idx = _tid; _idx < _nvec; _idx += _wgn) { \
+        uint _tk = _idx >> 5u; \
+        uint _u  = (_idx >> 1u) & 15u; \
+        uint _h  = _idx & 1u; \
+        if (_u < _ulen) { \
+            uint _tb = (_tk == 0u) ? (B0) : ((_tk == 1u) ? (B1) : ((_tk == 2u) ? (B2) : (B3))); \
+            uint _gu = (UBASE) + _u; \
+            (SXQ)[_idx] = (AQ4)[((_tb + _gu) << 1u) + _h]; \
+            if (_h == 0u) (SXD)[(_tk << 4u) + _u] = (AD)[_tb + _gu]; \
+        } \
+    } \
+    barrier(); \
+} while (false)
+
+#define SI_VK_DP4A_ACCUM4_PAIR_SLM(SXQ, SXD, WA0, WA1, DWA, WB0, WB1, DWB, UL, CNT, AA0, AA1, AA2, AA3, AB0, AB1, AB2, AB3) do { \
+    { \
+        uint _q0 = (UL) << 1u; \
+        uvec4 _x0 = (SXQ)[_q0], _x1 = (SXQ)[_q0 + 1u]; float _da = (SXD)[(UL)]; \
+        (AA0) = fma(float(dp4a_blk((WA0), (WA1), _x0, _x1)), (DWA) * _da, (AA0)); \
+        (AB0) = fma(float(dp4a_blk((WB0), (WB1), _x0, _x1)), (DWB) * _da, (AB0)); \
+    } \
+    if ((CNT) > 1u) { \
+        uint _q1 = 32u + ((UL) << 1u); \
+        uvec4 _x0 = (SXQ)[_q1], _x1 = (SXQ)[_q1 + 1u]; float _da = (SXD)[16u + (UL)]; \
+        (AA1) = fma(float(dp4a_blk((WA0), (WA1), _x0, _x1)), (DWA) * _da, (AA1)); \
+        (AB1) = fma(float(dp4a_blk((WB0), (WB1), _x0, _x1)), (DWB) * _da, (AB1)); \
+    } \
+    if ((CNT) > 2u) { \
+        uint _q2 = 64u + ((UL) << 1u); \
+        uvec4 _x0 = (SXQ)[_q2], _x1 = (SXQ)[_q2 + 1u]; float _da = (SXD)[32u + (UL)]; \
+        (AA2) = fma(float(dp4a_blk((WA0), (WA1), _x0, _x1)), (DWA) * _da, (AA2)); \
+        (AB2) = fma(float(dp4a_blk((WB0), (WB1), _x0, _x1)), (DWB) * _da, (AB2)); \
+    } \
+    if ((CNT) > 3u) { \
+        uint _q3 = 96u + ((UL) << 1u); \
+        uvec4 _x0 = (SXQ)[_q3], _x1 = (SXQ)[_q3 + 1u]; float _da = (SXD)[48u + (UL)]; \
+        (AA3) = fma(float(dp4a_blk((WA0), (WA1), _x0, _x1)), (DWA) * _da, (AA3)); \
+        (AB3) = fma(float(dp4a_blk((WB0), (WB1), _x0, _x1)), (DWB) * _da, (AB3)); \
+    } \
+} while (false)
+
 #define SI_VK_DP4A_ACCUM4_PAIR(AQ4, AD, WA0, WA1, DWA, WB0, WB1, DWB, UNIT, CNT, B0, B1, B2, B3, AA0, AA1, AA2, AA3, AB0, AB1, AB2, AB3) do { \
     { \
         uint _i0 = (B0) + (UNIT); uint _q0 = _i0 << 1u; \
