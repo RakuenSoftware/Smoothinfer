@@ -2484,16 +2484,13 @@ k_ple_conv_add(const float* __restrict__ GV,
     float* cs = ConvHist + static_cast<std::size_t>(c) * hlen;
     const float* wc = W_conv1d + static_cast<std::size_t>(c) * wid;
 
-    float hloc[32];
-    for (uint32_t i = 0u; i < hlen && i < 32u; ++i) hloc[i] = cs[i];
-
     for (uint32_t t = 0u; t < seq_len; ++t) {
         float acc = 0.0f;
         for (uint32_t j = 0u; j < wid; ++j) {
             const int32_t src = static_cast<int32_t>(t) - static_cast<int32_t>(hlen) +
                                 static_cast<int32_t>(j * dil);
             const float xv = (src >= 0) ? GVN[static_cast<std::size_t>(src) * hn + c]
-                                        : hloc[static_cast<uint32_t>(src + static_cast<int32_t>(hlen))];
+                                        : cs[static_cast<uint32_t>(src + static_cast<int32_t>(hlen))];
             acc = fmaf(xv, wc[j], acc);
         }
         const float silu_v = acc / (1.0f + expf(-acc));
@@ -2501,15 +2498,14 @@ k_ple_conv_add(const float* __restrict__ GV,
         H_stream[idx] += GV[idx] + silu_v;
     }
 
-    if (hlen > 0u) {
-        float keep[32];
-        for (uint32_t i = 0u; i < hlen && i < 32u; ++i) {
+    if (hlen > 0u && seq_len > 0u) {
+        // Ascending i reads cs[i + seq_len] strictly ahead of cs[i], so in-place shift is race/alias-free.
+        for (uint32_t i = 0u; i < hlen; ++i) {
             const int32_t src = static_cast<int32_t>(seq_len) - static_cast<int32_t>(hlen) +
                                 static_cast<int32_t>(i);
-            keep[i] = (src >= 0) ? GVN[static_cast<std::size_t>(src) * hn + c]
-                                 : hloc[static_cast<uint32_t>(src + static_cast<int32_t>(hlen))];
+            cs[i] = (src >= 0) ? GVN[static_cast<std::size_t>(src) * hn + c]
+                               : cs[static_cast<uint32_t>(src + static_cast<int32_t>(hlen))];
         }
-        for (uint32_t i = 0u; i < hlen && i < 32u; ++i) cs[i] = keep[i];
     }
 }
 
@@ -13833,7 +13829,6 @@ __device__ __forceinline__ uint32_t si_pack_8_lo_nibbles(uint32_t q0, uint32_t q
 template <int T>
 __device__ __forceinline__ void moe_unpack_w32_to_nvfp4(const uint8_t* row, uint32_t unit,
                                                         const uint16_t* s_iq3_e2m1,
-                                                        const uint8_t* s_iq4_e2m1,
                                                         uint32_t out_fp4[4], uint16_t& out_sf16) {
 #if defined(__CUDACC__)
     if constexpr (T == RAD_GG_IQ3_XXS) {
@@ -13883,7 +13878,6 @@ __device__ __forceinline__ void moe_unpack_w32_to_nvfp4(const uint8_t* row, uint
             out_fp4[ll] = ((e1 ^ sm1) | ((e2 ^ sm2) << 16u)) ^ neg_mask;
         }
     } else if constexpr (T == RAD_GG_IQ4_XS) {
-        (void)s_iq4_e2m1;
         const uint32_t blk = unit >> 3u, u = unit & 7u;
         const uint8_t* b   = row + static_cast<std::size_t>(blk) * 136u;
         const float d      = rad_ggml_f16_to_f32(rad_ggml_ld_u16(b));
@@ -13910,7 +13904,7 @@ __device__ __forceinline__ void moe_unpack_w32_to_nvfp4(const uint8_t* row, uint
         out_fp4[2] = si_iq4_xs_8nib_to_e2m1(si_pack_8_lo_nibbles(qw[0] >> 4u, qw[1] >> 4u)) ^ neg_mask;
         out_fp4[3] = si_iq4_xs_8nib_to_e2m1(si_pack_8_lo_nibbles(qw[2] >> 4u, qw[3] >> 4u)) ^ neg_mask;
     } else {
-        (void)s_iq3_e2m1; (void)s_iq4_e2m1;
+        (void)s_iq3_e2m1;
         float wv[32];
         rad_ggml_decode32<T>(row, static_cast<int>(unit), wv);
         float am0 = 0.0f, am1 = 0.0f;
@@ -13938,7 +13932,7 @@ __device__ __forceinline__ void moe_unpack_w32_to_nvfp4(const uint8_t* row, uint
             wv[28] * i1, wv[29] * i1, wv[30] * i1, wv[31] * i1);
     }
 #else
-    (void)row; (void)unit; (void)s_iq3_e2m1; (void)s_iq4_e2m1;
+    (void)row; (void)unit; (void)s_iq3_e2m1;
     out_fp4[0] = out_fp4[1] = out_fp4[2] = out_fp4[3] = 0u;
     out_sf16 = 0u;
 #endif
@@ -14008,7 +14002,6 @@ k_moe_grouped_nvfp4_mma_gate_up_mixed(const uint32_t* __restrict__ XFp4,
     __shared__ int32_t  s_pairs[128];
     __shared__ uint32_t s_tokm[128];
     __shared__ uint16_t s_iq3_e2m1[256];
-    __shared__ uint8_t  s_iq4_e2m1[256];
 
     if constexpr (TG == RAD_GG_IQ3_XXS || TU == RAD_GG_IQ3_XXS) {
         // rad_ggml_iq3xxs_grid bytes are {4,12,20,28,36,44,52,62}; (byte >> 3) & 7 maps bijectively to 0..7!
@@ -14065,8 +14058,8 @@ k_moe_grouped_nvfp4_mma_gate_up_mixed(const uint32_t* __restrict__ XFp4,
             if (g_row) {
                 uint32_t gf[4], uf[4];
                 uint16_t gs16 = 0u, us16 = 0u;
-                moe_unpack_w32_to_nvfp4<TG>(g_row, u_abs, s_iq3_e2m1, s_iq4_e2m1, gf, gs16);
-                moe_unpack_w32_to_nvfp4<TU>(u_row, u_abs, s_iq3_e2m1, s_iq4_e2m1, uf, us16);
+                moe_unpack_w32_to_nvfp4<TG>(g_row, u_abs, s_iq3_e2m1, gf, gs16);
+                moe_unpack_w32_to_nvfp4<TU>(u_row, u_abs, s_iq3_e2m1, uf, us16);
                 #pragma unroll
                 for (uint32_t j = 0u; j < 4u; ++j) {
                     smem.ab.sBg[r_sub][col4 + j] = gf[j];
@@ -14234,7 +14227,6 @@ k_moe_grouped_nvfp4_mma_down_ff512(const uint32_t* __restrict__ ActFp4,
     __shared__ uint32_t s_tokm[32];
     __shared__ float    s_tw[32];
     __shared__ uint16_t s_iq3_e2m1[256];
-    __shared__ uint8_t  s_iq4_e2m1[256];
 
     if constexpr (TD == RAD_GG_IQ3_XXS) {
         // rad_ggml_iq3xxs_grid bytes are {4,12,20,28,36,44,52,62}; (byte >> 3) & 7 maps bijectively to 0..7!
@@ -14261,7 +14253,7 @@ k_moe_grouped_nvfp4_mma_down_ff512(const uint32_t* __restrict__ ActFp4,
                                  + static_cast<std::size_t>(gn) * row_bytes;
             uint32_t bf[4];
             uint16_t bs16 = 0u;
-            moe_unpack_w32_to_nvfp4<TD>(d_row, u_ld, s_iq3_e2m1, s_iq4_e2m1, bf, bs16);
+            moe_unpack_w32_to_nvfp4<TD>(d_row, u_ld, s_iq3_e2m1, bf, bs16);
             const uint32_t col4 = u_ld << 2u;
             sB[r_ld][col4 + 0u] = bf[0];
             sB[r_ld][col4 + 1u] = bf[1];

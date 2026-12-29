@@ -407,7 +407,12 @@ Status CudaDevice::op_gemm(Stream&, const Buffer& a, const Buffer& b, Buffer& c,
 
     // Fast cuBLAS FP16 path for quantized/low-precision prefill GEMMs (M >= 32) on sm_60 (P100) & sm_70+:
     // Dequantizes B into a VRAM-scaled reusable FP16 scratch buffer and runs cuBLAS GEMM.
-    if (cublas_ && has_fast_fp16_ && p.trans_b && p.M >= 32u && !capturing_graph_) {
+    // Skip misaligned-N (N%8!=0) Q8_0 shapes when sm_80+ INT8 MMA is available (avoids 10x non-TC fallback on e.g. N=260).
+    const bool cublas_q8_misaligned_n = (p.b_dtype == DType::Q8_0 && has_int8_mma_ &&
+                                         (p.N & 7u) != 0u && (p.K & 63u) == 0u);
+    if (cublas_ && has_fast_fp16_ && p.trans_b &&
+        (p.M >= 32u || (p.M >= 16u && p.N >= 1024u)) &&
+        !capturing_graph_ && !cublas_q8_misaligned_n) {
         const std::size_t a_f16_bytes = static_cast<std::size_t>(p.M) * p.K * sizeof(half);
         const std::size_t b_f16_bytes = static_cast<std::size_t>(p.N) * p.K * sizeof(half);
         const bool direct_f16 = (p.b_dtype == DType::F16);
@@ -1140,7 +1145,7 @@ Status CudaDevice::op_hc_read_fused(Stream& s, Buffer& h,
 #if defined(CUDART_VERSION) && CUDART_VERSION >= 12080
         // Ultra-fast FP16 intermediate HC path for Blackwell prefill (M >= 64):
         // Cuts HC DRAM traffic & VRAM footprint in HALF (16 MB vs 32 MB at M=1024)!
-        if (cublaslt_ && has_fp4_tc_ && !capturing_graph_ &&
+        if (!nvfp4_gemm_disabled() && cublaslt_ && has_fp4_tc_ && !capturing_graph_ &&
             p.tokens >= 64u &&
             (hn & 63u) == 0u && (p.low_rank & 63u) == 0u && (p.hidden_dim & 15u) == 0u) {
             const uint32_t m_pad_hc = (p.tokens + 15u) & ~15u;
@@ -1284,7 +1289,7 @@ Status CudaDevice::op_hc_read_fused(Stream& s, Buffer& h,
         }
 
         const bool use_preq_int8 = (p.down_inj_dtype == DType::Q8_0 && has_int8_mma_ &&
-                                    p.tokens >= 13u && p.tokens < 32u && (hn & 63u) == 0u);
+                                    p.tokens >= 13u && p.tokens < 64u && (hn & 63u) == 0u);
         const std::size_t n_bytes  = align256(static_cast<std::size_t>(p.tokens) * hn * sizeof(float));
         const std::size_t li_bytes = align256(static_cast<std::size_t>(p.tokens) * out_cols * sizeof(float));
         const std::size_t lo_bytes = align256(static_cast<std::size_t>(p.tokens) * p.low_rank * sizeof(float));
@@ -1956,7 +1961,7 @@ Status CudaDevice::run_moe_grouped(const Buffer& x, const Buffer& gate_exps, con
         return check_launch();
     }
 
-    const bool use_fp4_moe = has_fp4_mma_ && !nvfp4_moe_disabled() && (p.M >= 64u) &&
+    const bool use_fp4_moe = has_fp4_mma_ && !nvfp4_moe_disabled() && (p.M >= 32u) &&
                              ((p.H & 255u) == 0u) && ((p.FF & 63u) == 0u);
 
     bool fused_act_fp4 = false;
@@ -2034,7 +2039,7 @@ Status CudaDevice::run_moe_grouped(const Buffer& x, const Buffer& gate_exps, con
                 fused_a_fp4_ptr, fused_a_sf_ptr);
             if (did_gu && fused_a_fp4_ptr && fused_a_sf_ptr) fused_act_fp4 = true;
         }
-        if (!did_gu && has_int8_mma_ && p.M >= 64u) {
+        if (!did_gu && has_int8_mma_ && p.M >= 32u) {
             did_gu = si::gpu::launch_moe_grouped_int8_mma_gate_up(
                 p.gate_dtype, p.up_dtype, stream_->handle(),
                 x_q8_ptr, exp_off_ptr, sp_ptr,
@@ -2120,7 +2125,7 @@ Status CudaDevice::run_moe_grouped(const Buffer& x, const Buffer& gate_exps, con
     if (Status st = check_launch(); !st) return st;
 
     zero_out_if_needed(out, p.M, p.H, p.accumulate_out);
-    const bool did_imma_dn = (has_int8_mma_ && p.M >= 64u) &&
+    const bool did_imma_dn = (has_int8_mma_ && p.M >= 32u) &&
         si::gpu::launch_moe_grouped_int8_mma_down(
             p.down_dtype, stream_->handle(), act_q8_ptr, exp_off_ptr, sp_ptr, top_w,
             static_cast<const uint8_t*>(down_exps.native_handle()),
@@ -2407,7 +2412,7 @@ Status CudaDevice::op_moe_fused_ffn(Stream&,
 
     const uint32_t max_grouped_e = p.preselected_topk ? 4096u : 512u;
     const bool likely_fp4_moe =
-        has_fp4_mma_ && !nvfp4_moe_disabled() && !want_shexp && (p.M >= 64u) &&
+        has_fp4_mma_ && !nvfp4_moe_disabled() && !want_shexp && (p.M >= 32u) &&
         (p.num_experts <= max_grouped_e) && ((p.H & 255u) == 0u) && ((p.FF & 63u) == 0u) &&
         (p.non_gated ? (p.up_dtype == DType::MXFP4 && (p.FF & 127u) == 0u)
                      : (p.FF <= 512u && si::gpu::moe_dtype_supports_grouped(p.gate_dtype) &&

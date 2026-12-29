@@ -98,18 +98,25 @@ Status CudaDevice::init() {
         if (has_cublas_fp16_tc_) {
             (void)cublasSetMathMode(cublas_, CUBLAS_TENSOR_OP_MATH);
         }
-        // Pre-warm cuBLAS TF32/FP32 cubin ONCE at init to eliminate ~50ms cold spike on Chunk-1 F32 GEMM (e.g. GDN ba)!
+        // Pre-warm cuBLAS TF32/FP32 and FP16 cubins ONCE at init to eliminate ~40-50ms cold module-load spikes!
         void* dw = nullptr;
-        if (cudaMalloc(&dw, 64u * 64u * 3u * sizeof(float)) == cudaSuccess && dw) {
-            cudaMemsetAsync(dw, 0, 64u * 64u * 3u * sizeof(float), stream_->handle());
+        constexpr std::size_t kWarmBytes = 256u * 256u * 3u * sizeof(float);
+        if (cudaMalloc(&dw, kWarmBytes) == cudaSuccess && dw) {
+            cudaMemsetAsync(dw, 0, kWarmBytes, stream_->handle());
             const float* wa = static_cast<const float*>(dw);
-            const float* wb = wa + 64u * 64u;
-            float* wc = static_cast<float*>(dw) + 2u * 64u * 64u;
+            const float* wb = wa + 256u * 256u;
+            float* wc = static_cast<float*>(dw) + 2u * 256u * 256u;
             const float a1 = 1.0f, b0 = 0.0f;
             (void)cublasGemmEx(cublas_, CUBLAS_OP_T, CUBLAS_OP_N, 64, 64, 64, &a1,
                                wb, CUDA_R_32F, 64, wa, CUDA_R_32F, 64, &b0, wc, CUDA_R_32F, 64,
                                has_int8_mma_ ? CUBLAS_COMPUTE_32F_FAST_TF32 : CUBLAS_COMPUTE_32F,
                                has_cublas_fp16_tc_ ? CUBLAS_GEMM_DEFAULT_TENSOR_OP : CUBLAS_GEMM_DEFAULT);
+            if (has_fast_fp16_) {
+                (void)cublasGemmEx(cublas_, CUBLAS_OP_T, CUBLAS_OP_N, 256, 64, 256, &a1,
+                                   wb, CUDA_R_16F, 256, wa, CUDA_R_16F, 256, &b0, wc, CUDA_R_32F, 256,
+                                   CUBLAS_COMPUTE_32F,
+                                   has_cublas_fp16_tc_ ? CUBLAS_GEMM_DEFAULT_TENSOR_OP : CUBLAS_GEMM_DEFAULT);
+            }
             (void)cudaStreamSynchronize(stream_->handle());
             (void)cudaFree(dw);
         }
