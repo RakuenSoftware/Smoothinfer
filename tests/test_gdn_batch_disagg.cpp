@@ -443,6 +443,174 @@ int main() {
         }
     }
 
+    // 5. Independent scalar-reference parity for SIMD conv1d SiLU + output norm/gate
+    //    (covers non-SIMD-multiple hk=19/hv=35 tails, W=4 fast path & W=3+bias, SiLU & sigmoid,
+    //    gate_before_norm=false/true, and extreme +/-120 inputs for clamp/NaN safety).
+    {
+        auto ref_gdn = [](std::vector<float>& conv_st, std::vector<float>& ssm_st,
+                          uint32_t nk, uint32_t nv, uint32_t hk, uint32_t hv, uint32_t W,
+                          const si::GdnStepInputs& in, std::vector<float>& out) {
+            const uint32_t q_dim = nk * hk, k_dim = q_dim, v_dim = nv * hv;
+            const uint32_t conv_d = q_dim + k_dim + v_dim;
+            const uint32_t hist_len = (W > 1u) ? (W - 1u) : 1u;
+            const uint32_t qkv_stride = in.qkv_stride ? in.qkv_stride : conv_d;
+            const uint32_t z_stride = in.z_stride ? in.z_stride : v_dim;
+            const uint32_t b_stride = in.beta_stride ? in.beta_stride : nv;
+            const uint32_t a_stride = in.alpha_stride ? in.alpha_stride : nv;
+            const uint32_t kv_rep = std::max<uint32_t>(1u, nv / nk);
+            const float q_scale = 1.0f / std::sqrt(static_cast<float>(hk));
+            out.assign(static_cast<std::size_t>(in.seq_len) * v_dim, 0.0f);
+            for (uint32_t t = 0u; t < in.seq_len; ++t) {
+                std::vector<float> q(q_dim), k(k_dim), v(v_dim);
+                for (uint32_t c = 0u; c < conv_d; ++c) {
+                    const float x = in.qkv[t * qkv_stride + c];
+                    float val = x;
+                    if (in.conv_weight) {
+                        float* h = conv_st.data() + c * hist_len;
+                        const float* w = in.conv_weight + c * W;
+                        float acc = in.conv_bias ? in.conv_bias[c] : 0.0f;
+                        for (uint32_t j = 0u; j + 1u < W; ++j) acc += h[j] * w[j];
+                        acc += x * w[W - 1u];
+                        for (uint32_t j = 0u; j + 1u < hist_len; ++j) h[j] = h[j + 1u];
+                        if (W > 1u) h[hist_len - 1u] = x;
+                        val = acc;
+                    }
+                    val = val / (1.0f + std::exp(-val));
+                    if (c < q_dim) q[c] = val;
+                    else if (c < q_dim + k_dim) k[c - q_dim] = val;
+                    else v[c - q_dim - k_dim] = val;
+                }
+                for (uint32_t kh = 0u; kh < nk; ++kh) {
+                    float qs = 0.0f, ks = 0.0f;
+                    for (uint32_t i = 0u; i < hk; ++i) {
+                        qs += q[kh * hk + i] * q[kh * hk + i];
+                        ks += k[kh * hk + i] * k[kh * hk + i];
+                    }
+                    const float qi = q_scale / std::sqrt(qs + 1e-6f);
+                    const float ki = 1.0f / std::sqrt(ks + 1e-6f);
+                    for (uint32_t i = 0u; i < hk; ++i) { q[kh * hk + i] *= qi; k[kh * hk + i] *= ki; }
+                }
+                for (uint32_t vh = 0u; vh < nv; ++vh) {
+                    const uint32_t kh = vh / kv_rep;
+                    const float neg_a = in.a_log ? (in.a_is_neg_exp ? in.a_log[vh] : -std::exp(in.a_log[vh])) : -1.0f;
+                    const float bias_v = in.dt_bias ? in.dt_bias[vh] : 0.0f;
+                    float decay = 1.0f;
+                    if (in.alpha) {
+                        const float xsp = in.alpha[t * a_stride + vh] + bias_v;
+                        const float sp = (xsp > 20.0f) ? xsp : (xsp > 0.0f ? xsp + std::log1p(std::exp(-xsp)) : std::log1p(std::exp(xsp)));
+                        const float g = neg_a * sp;
+                        decay = (g < -80.0f) ? 0.0f : std::exp(g);
+                    }
+                    const float beta = in.beta_in ? (1.0f / (1.0f + std::exp(-in.beta_in[t * b_stride + vh]))) : 1.0f;
+                    float* S = ssm_st.data() + static_cast<std::size_t>(vh) * hv * hk;
+                    float* oh = out.data() + (static_cast<std::size_t>(t) * nv + vh) * hv;
+                    for (uint32_t iv = 0u; iv < hv; ++iv) {
+                        float* sr = S + iv * hk;
+                        float pred = 0.0f;
+                        for (uint32_t ik = 0u; ik < hk; ++ik) pred += sr[ik] * k[kh * hk + ik];
+                        const float del = beta * (v[vh * hv + iv] - decay * pred);
+                        float acc = 0.0f;
+                        for (uint32_t ik = 0u; ik < hk; ++ik) {
+                            sr[ik] = sr[ik] * decay + del * k[kh * hk + ik];
+                            acc += sr[ik] * q[kh * hk + ik];
+                        }
+                        oh[iv] = acc;
+                    }
+                    const float* zh = in.z_gate ? (in.z_gate + t * z_stride + vh * hv) : nullptr;
+                    if (in.gate_before_norm) {
+                        if (zh) {
+                            for (uint32_t iv = 0u; iv < hv; ++iv) {
+                                const float z = zh[iv];
+                                oh[iv] *= in.sigmoid_gate ? (1.0f / (1.0f + std::exp(-z))) : (z / (1.0f + std::exp(-z)));
+                            }
+                        }
+                        float ss = 0.0f;
+                        for (uint32_t iv = 0u; iv < hv; ++iv) ss += oh[iv] * oh[iv];
+                        const float inv = 1.0f / std::sqrt(ss / static_cast<float>(hv) + in.norm_eps);
+                        for (uint32_t iv = 0u; iv < hv; ++iv) oh[iv] *= inv * (in.norm_weight ? in.norm_weight[vh * hv + iv] : 1.0f);
+                    } else {
+                        if (in.norm_weight) {
+                            float ss = 0.0f;
+                            for (uint32_t iv = 0u; iv < hv; ++iv) ss += oh[iv] * oh[iv];
+                            const float inv = 1.0f / std::sqrt(ss / static_cast<float>(hv) + in.norm_eps);
+                            for (uint32_t iv = 0u; iv < hv; ++iv) oh[iv] *= inv * in.norm_weight[iv];
+                        }
+                        if (zh) {
+                            for (uint32_t iv = 0u; iv < hv; ++iv) {
+                                const float z = zh[iv];
+                                oh[iv] *= in.sigmoid_gate ? (1.0f / (1.0f + std::exp(-z))) : (z / (1.0f + std::exp(-z)));
+                            }
+                        }
+                    }
+                }
+            }
+        };
+
+        const uint32_t nk = 2u, nv = 4u, hk = 19u, hv = 35u, T = 9u;
+        const uint32_t conv_d = 2u * nk * hk + nv * hv;
+        std::mt19937 rng(5051);
+        std::uniform_real_distribution<float> dist(-1.5f, 1.5f);
+        for (int cfg_i = 0; cfg_i < 4; ++cfg_i) {
+            const uint32_t W = (cfg_i < 2) ? 4u : 3u;
+            const bool use_bias = (cfg_i >= 2);
+            const bool sig_gate = (cfg_i & 1) != 0;
+            const bool gbn = (cfg_i == 3);
+            std::vector<float> qkv(T * conv_d), z(T * nv * hv), beta_v(T * nv), alpha_v(T * nv);
+            std::vector<float> cw(conv_d * W), cb(conv_d), alog(nv), dtb(nv), nw(gbn ? nv * hv : hv);
+            for (auto& x : qkv) x = dist(rng);
+            for (auto& x : z) x = dist(rng);
+            for (auto& x : beta_v) x = dist(rng);
+            for (auto& x : alpha_v) x = dist(rng);
+            for (auto& x : cw) x = dist(rng) * 0.5f;
+            for (auto& x : cb) x = dist(rng) * 0.25f;
+            for (auto& x : alog) x = -0.3f;
+            for (auto& x : dtb) x = 0.1f;
+            for (auto& x : nw) x = 0.8f + 0.2f * dist(rng);
+            // Inject extreme values to exercise fast_exp clamping & zero-NaN behavior.
+            qkv[0] = 120.0f; qkv[1] = -120.0f;
+            z[0] = 120.0f; z[1] = -120.0f; z[hv - 1u] = -120.0f;
+
+            si::GdnStepInputs gin{};
+            gin.seq_len = T;
+            gin.qkv = qkv.data();
+            gin.z_gate = z.data();
+            gin.beta_in = beta_v.data();
+            gin.alpha = alpha_v.data();
+            gin.conv_weight = cw.data();
+            gin.conv_bias = use_bias ? cb.data() : nullptr;
+            gin.a_log = alog.data();
+            gin.dt_bias = dtb.data();
+            gin.norm_weight = nw.data();
+            gin.norm_eps = 1e-6f;
+            gin.a_is_neg_exp = true;
+            gin.sigmoid_gate = sig_gate;
+            gin.gate_before_norm = gbn;
+
+            si::GdnLayerState st_simd;
+            st_simd.init(conv_d, W, nk, nv, hk, hv);
+            std::vector<float> out_simd(T * nv * hv);
+            si::gdn_step_sequential_f32(st_simd, gin, out_simd.data());
+
+            std::vector<float> ref_cs(st_simd.conv_state.size(), 0.0f);
+            std::vector<float> ref_ss(st_simd.ssm_state.size(), 0.0f);
+            std::vector<float> out_ref;
+            ref_gdn(ref_cs, ref_ss, nk, nv, hk, hv, W, gin, out_ref);
+
+            float max_od = 0.0f, max_sd = 0.0f;
+            bool all_finite = true;
+            for (std::size_t i = 0; i < out_ref.size(); ++i) {
+                if (!std::isfinite(out_simd[i])) all_finite = false;
+                max_od = std::max(max_od, std::fabs(out_ref[i] - out_simd[i]));
+            }
+            for (std::size_t i = 0; i < ref_ss.size(); ++i) {
+                max_sd = std::max(max_sd, std::fabs(ref_ss[i] - st_simd.ssm_state[i]));
+            }
+            std::printf("  [GDN SIMD conv/gate cfg=%d W=%u sig=%d gbn=%d] out_diff=%.2e state_diff=%.2e\n",
+                        cfg_i, W, sig_gate ? 1 : 0, gbn ? 1 : 0, max_od, max_sd);
+            check(all_finite && max_od < 1e-4f && max_sd < 1e-4f, "GDN SIMD conv1d+gate scalar-ref parity");
+        }
+    }
+
     if (g_fail == 0) {
         std::printf("[PASS] test_gdn_batch_disagg (Chunked WY GDN + Continuous Batching + Disagg Prefill/Decode)\n");
         return 0;
