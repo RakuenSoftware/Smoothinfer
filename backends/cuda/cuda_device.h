@@ -637,6 +637,8 @@ private:
     }
 
     bool ensure_nvfp4_lt_scratch(uint32_t M_pad, uint32_t K, std::size_t c_pad_b);
+    bool ensure_nvfp4_ab_scratch(uint32_t M_pad, uint32_t N_pad, uint32_t K,
+                                 bool need_pad, std::size_t ws_bytes);
 
     static uint32_t nvfp4_m_bucket(uint32_t M_pad) noexcept {
         if (M_pad <= 16u)  return 0u;
@@ -662,6 +664,22 @@ private:
                             bool need_pad, std::size_t ws_bytes);
 #endif
     void init_gemm_moe_runtime();
+    void zero_out_if_needed(Buffer& out, uint32_t M, uint32_t H, bool accumulate_out);
+    Status run_moe_grouped(const Buffer& x, const Buffer& gate_exps, const Buffer& up_exps,
+                           const Buffer& down_exps, Buffer& out, const MoeFusedParams& p,
+                           const int32_t* top_ids, const float* top_w, float* act_ptr,
+                           RadGgmlQ8_1* x_q8_ptr, bool nvfp4_grouped, std::size_t act_bytes);
+    Status run_moe_ungrouped(const Buffer& x, const Buffer& gate_exps, const Buffer& up_exps,
+                             const Buffer& down_exps, Buffer& out, const MoeFusedParams& p,
+                             const Buffer* shexp_gate, const Buffer* shexp_up,
+                             const Buffer* shexp_down, const Buffer* shexp_gate_inp,
+                             const int32_t* top_ids, const float* top_w, float* act_ptr,
+                             RadGgmlQ8_1* x_q8_ptr, int d_rad, bool want_shexp,
+                             uint32_t small_dedup_min_m, std::size_t act_bytes, bool& shexp_handled);
+    Status run_moe_shexp_tail(const Buffer& x, Buffer& out, const MoeFusedParams& p,
+                              const Buffer* shexp_gate, const Buffer* shexp_up,
+                              const Buffer* shexp_down, const Buffer* shexp_gate_inp,
+                              RadGgmlQ8_1* x_q8_ptr);
     Status launch_f32_gemm(const Buffer& a, const Buffer& b, Buffer& c, const GemmParams& p);
     Status launch_mxfp8_gemm(const Buffer& a, const Buffer& b, Buffer& c, const GemmParams& p);
     Status launch_argmax_stage2(uint32_t k_cands);
