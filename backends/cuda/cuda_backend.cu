@@ -1170,15 +1170,6 @@ public:
                 dispatch_const_range<2u, 12u>(p.M, launch_f32_mb);
                 return check_launch();
             }
-            if (p.trans_b && p.M < 8u && (p.K & 3u) == 0u) {
-                dim3 grd((p.N + 3u) / 4u, p.M);
-                k_gemv_f32_tb<<<grd, 128u, 0, stream_->handle()>>>(
-                    static_cast<const float*>(a.native_handle()),
-                    static_cast<const float*>(b.native_handle()),
-                    static_cast<float*>(c.native_handle()),
-                    p.M, p.N, p.K, p.alpha, p.beta);
-                return check_launch();
-            }
             if (p.trans_b && p.M >= 8u && (p.K & 31u) == 0u) {
                 const uint32_t gx = (p.N + 31u) / 32u;
                 const uint32_t gy = (p.M + 31u) / 32u;

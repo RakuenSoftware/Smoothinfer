@@ -1477,6 +1477,14 @@ __device__ __forceinline__ uint32_t si_nvfp4_planar_sf_word(
     return sf32[(static_cast<std::size_t>(r_tile) * nb64 + blk) * 128u + row_grp * 4u + row_quad];
 }
 
+__device__ __forceinline__ float si_nvfp4_planar_dot_x(
+    float4 x0, float4 x1, float4 x2, float4 x3,
+    uint32_t sb, uint32_t grp0, uint2 w, uint32_t s_raw, float acc) {
+    const uint32_t sp = si_shfl32_u32(s_raw, static_cast<int>(grp0));
+    const float sc = si_nvfp4_e4m3_pos_f32((sp >> (sb * 8u)) & 0xFFu);
+    return fmaf(si_nvfp4_dot8_f4_hw(x0, x1, w.x) + si_nvfp4_dot8_f4_hw(x2, x3, w.y), sc, acc);
+}
+
 __global__ void __launch_bounds__(128)
 k_gemv_nvfp4_planar_m1_2r(const float* __restrict__ A,
                           const uint2* __restrict__ Qs,
@@ -1498,8 +1506,8 @@ k_gemv_nvfp4_planar_m1_2r(const float* __restrict__ A,
     const std::size_t base1  = has1 ? (base0 + row_v2) : base0;
     const auto* A4 = reinterpret_cast<const float4*>(A);
 
-    const uint32_t sb   = lane & 3u;
-    const uint32_t grp0 = lane & ~3u;
+    const uint32_t sb     = lane & 3u;
+    const uint32_t grp0   = lane & ~3u;
     const uint32_t nb64_8 = nb64 & ~7u;
     float acc0 = 0.0f, acc1 = 0.0f;
     si_pdl_wait();
@@ -1512,16 +1520,8 @@ k_gemv_nvfp4_planar_m1_2r(const float* __restrict__ A,
 
         const uint32_t ab = (blk << 4u) + (sb << 2u);
         const float4 x0 = A4[ab + 0u], x1 = A4[ab + 1u], x2 = A4[ab + 2u], x3 = A4[ab + 3u];
-
-        const uint32_t sp0 = si_shfl32_u32(s0_raw, static_cast<int>(grp0));
-        const float sc0 = si_nvfp4_e4m3_pos_f32((sp0 >> (sb * 8u)) & 0xFFu);
-        acc0 = fmaf(si_nvfp4_dot8_f4_hw(x0, x1, w0.x) + si_nvfp4_dot8_f4_hw(x2, x3, w0.y), sc0, acc0);
-
-        if (has1) {
-            const uint32_t sp1 = si_shfl32_u32(s1_raw, static_cast<int>(grp0));
-            const float sc1 = si_nvfp4_e4m3_pos_f32((sp1 >> (sb * 8u)) & 0xFFu);
-            acc1 = fmaf(si_nvfp4_dot8_f4_hw(x0, x1, w1.x) + si_nvfp4_dot8_f4_hw(x2, x3, w1.y), sc1, acc1);
-        }
+        acc0 = si_nvfp4_planar_dot_x(x0, x1, x2, x3, sb, grp0, w0, s0_raw, acc0);
+        if (has1) acc1 = si_nvfp4_planar_dot_x(x0, x1, x2, x3, sb, grp0, w1, s1_raw, acc1);
     }
     if (nb64_8 < nb64) {
         const uint32_t blk = nb64_8 + (lane >> 2u);
@@ -1581,10 +1581,8 @@ k_gemv_nvfp4_planar_m1_1r(const float* __restrict__ A,
         const uint2 w = Qs[base + (blk << 2u) + sb];
         const uint32_t s_raw = (sb == 0u) ? si_nvfp4_planar_sf_word(Sf, col, blk, nb64) : 0u;
         const uint32_t ab = (blk << 4u) + (sb << 2u);
-        const float4 x0 = A4[ab + 0u], x1 = A4[ab + 1u], x2 = A4[ab + 2u], x3 = A4[ab + 3u];
-        const uint32_t sp = si_shfl32_u32(s_raw, static_cast<int>(grp0));
-        const float sc = si_nvfp4_e4m3_pos_f32((sp >> (sb * 8u)) & 0xFFu);
-        acc = fmaf(si_nvfp4_dot8_f4_hw(x0, x1, w.x) + si_nvfp4_dot8_f4_hw(x2, x3, w.y), sc, acc);
+        acc = si_nvfp4_planar_dot_x(A4[ab + 0u], A4[ab + 1u], A4[ab + 2u], A4[ab + 3u],
+                                    sb, grp0, w, s_raw, acc);
     }
     const float ws = subwarp32_sum(acc);
     __shared__ float s_w[4];
@@ -2477,13 +2475,14 @@ __device__ __forceinline__ void q8_0_sdot4_accum_m(
     }
 }
 
-// Unified NT-load hardware sdot4 Q6_K superblock dot helper (shared by Q6_K GEMV & fused Q4_K/Q6_K QKV).
-__device__ __forceinline__ float q6k_sdot4_blk_row(
-    const uint8_t* __restrict__ b,
-    uint32_t n, uint32_t is_hi, uint32_t half, uint32_t t0, uint32_t t1, uint32_t sh0, uint32_t sh1,
-    int32_t x0q0, int32_t x0q1, int32_t x0q2, int32_t x0q3,
-    int32_t x1q0, int32_t x1q1, int32_t x1q2, int32_t x1q3,
-    float x0d, float x1d, float x0s, float x1s) {
+// Unified NT-load hardware sdot4 Q6_K superblock helpers (split load/eval for sm_90+ early PDL weight prefetch).
+struct Q6kBlkRow {
+    uint4 ql4, qh4;
+    float ds0, ds1;
+};
+
+__device__ __forceinline__ Q6kBlkRow q6k_load_blk_row(
+    const uint8_t* __restrict__ b, uint32_t n, uint32_t is_hi, uint32_t half, uint32_t t0, uint32_t t1) {
 #if defined(__HIP_DEVICE_COMPILE__)
     const uint4 ql4 = q8_ld_u32x4_nt(b + (n << 6u) + (is_hi << 5u) + (half << 4u));
     const uint4 qh4 = q8_ld_u32x4_nt(b + 128u + (n << 5u) + (half << 4u));
@@ -2494,20 +2493,37 @@ __device__ __forceinline__ float q6k_sdot4_blk_row(
     const float d   = rad_ggml_f16_to_f32(rad_ggml_ld_u16(b + 208u));
 #endif
     const int8_t* sc = reinterpret_cast<const int8_t*>(b + 192u);
-    const float ds0  = d * static_cast<float>(sc[8u * n + 2u * t0 + half]);
-    const float ds1  = d * static_cast<float>(sc[8u * n + 2u * t1 + half]);
-    int32_t dp0 = rad_ggml_sdot4(static_cast<int32_t>((ql4.x & 0x0F0F0F0Fu) | (((qh4.x >> sh0) & 0x03030303u) << 4u)), x0q0, 0);
-    dp0 = rad_ggml_sdot4(static_cast<int32_t>((ql4.y & 0x0F0F0F0Fu) | (((qh4.y >> sh0) & 0x03030303u) << 4u)), x0q1, dp0);
-    dp0 = rad_ggml_sdot4(static_cast<int32_t>((ql4.z & 0x0F0F0F0Fu) | (((qh4.z >> sh0) & 0x03030303u) << 4u)), x0q2, dp0);
-    dp0 = rad_ggml_sdot4(static_cast<int32_t>((ql4.w & 0x0F0F0F0Fu) | (((qh4.w >> sh0) & 0x03030303u) << 4u)), x0q3, dp0);
-    int32_t dp1 = rad_ggml_sdot4(static_cast<int32_t>(((ql4.x >> 4u) & 0x0F0F0F0Fu) | (((qh4.x >> sh1) & 0x03030303u) << 4u)), x1q0, 0);
-    dp1 = rad_ggml_sdot4(static_cast<int32_t>(((ql4.y >> 4u) & 0x0F0F0F0Fu) | (((qh4.y >> sh1) & 0x03030303u) << 4u)), x1q1, dp1);
-    dp1 = rad_ggml_sdot4(static_cast<int32_t>(((ql4.z >> 4u) & 0x0F0F0F0Fu) | (((qh4.z >> sh1) & 0x03030303u) << 4u)), x1q2, dp1);
-    dp1 = rad_ggml_sdot4(static_cast<int32_t>(((ql4.w >> 4u) & 0x0F0F0F0Fu) | (((qh4.w >> sh1) & 0x03030303u) << 4u)), x1q3, dp1);
-    float acc = fmaf(ds0 * x0d, static_cast<float>(dp0), (ds1 * x1d) * static_cast<float>(dp1));
-    acc = fmaf(-32.0f * ds0, x0s, acc);
-    acc = fmaf(-32.0f * ds1, x1s, acc);
+    return {ql4, qh4, d * static_cast<float>(sc[8u * n + 2u * t0 + half]),
+            d * static_cast<float>(sc[8u * n + 2u * t1 + half])};
+}
+
+__device__ __forceinline__ float q6k_sdot4_eval_row(
+    const Q6kBlkRow& w, uint32_t sh0, uint32_t sh1,
+    int32_t x0q0, int32_t x0q1, int32_t x0q2, int32_t x0q3,
+    int32_t x1q0, int32_t x1q1, int32_t x1q2, int32_t x1q3,
+    float x0d, float x1d, float x0s, float x1s) {
+    int32_t dp0 = rad_ggml_sdot4(static_cast<int32_t>((w.ql4.x & 0x0F0F0F0Fu) | (((w.qh4.x >> sh0) & 0x03030303u) << 4u)), x0q0, 0);
+    dp0 = rad_ggml_sdot4(static_cast<int32_t>((w.ql4.y & 0x0F0F0F0Fu) | (((w.qh4.y >> sh0) & 0x03030303u) << 4u)), x0q1, dp0);
+    dp0 = rad_ggml_sdot4(static_cast<int32_t>((w.ql4.z & 0x0F0F0F0Fu) | (((w.qh4.z >> sh0) & 0x03030303u) << 4u)), x0q2, dp0);
+    dp0 = rad_ggml_sdot4(static_cast<int32_t>((w.ql4.w & 0x0F0F0F0Fu) | (((w.qh4.w >> sh0) & 0x03030303u) << 4u)), x0q3, dp0);
+    int32_t dp1 = rad_ggml_sdot4(static_cast<int32_t>(((w.ql4.x >> 4u) & 0x0F0F0F0Fu) | (((w.qh4.x >> sh1) & 0x03030303u) << 4u)), x1q0, 0);
+    dp1 = rad_ggml_sdot4(static_cast<int32_t>(((w.ql4.y >> 4u) & 0x0F0F0F0Fu) | (((w.qh4.y >> sh1) & 0x03030303u) << 4u)), x1q1, dp1);
+    dp1 = rad_ggml_sdot4(static_cast<int32_t>(((w.ql4.z >> 4u) & 0x0F0F0F0Fu) | (((w.qh4.z >> sh1) & 0x03030303u) << 4u)), x1q2, dp1);
+    dp1 = rad_ggml_sdot4(static_cast<int32_t>(((w.ql4.w >> 4u) & 0x0F0F0F0Fu) | (((w.qh4.w >> sh1) & 0x03030303u) << 4u)), x1q3, dp1);
+    float acc = fmaf(w.ds0 * x0d, static_cast<float>(dp0), (w.ds1 * x1d) * static_cast<float>(dp1));
+    acc = fmaf(-32.0f * w.ds0, x0s, acc);
+    acc = fmaf(-32.0f * w.ds1, x1s, acc);
     return acc;
+}
+
+__device__ __forceinline__ float q6k_sdot4_blk_row(
+    const uint8_t* __restrict__ b,
+    uint32_t n, uint32_t is_hi, uint32_t half, uint32_t t0, uint32_t t1, uint32_t sh0, uint32_t sh1,
+    int32_t x0q0, int32_t x0q1, int32_t x0q2, int32_t x0q3,
+    int32_t x1q0, int32_t x1q1, int32_t x1q2, int32_t x1q3,
+    float x0d, float x1d, float x0s, float x1s) {
+    return q6k_sdot4_eval_row(q6k_load_blk_row(b, n, is_hi, half, t0, t1), sh0, sh1,
+                              x0q0, x0q1, x0q2, x0q3, x1q0, x1q1, x1q2, x1q3, x0d, x1d, x0s, x1s);
 }
 
 __global__ void __launch_bounds__(128)
@@ -2534,10 +2550,24 @@ k_gemv_q6_k_m1(const RadGgmlQ8_1* __restrict__ q8_a, const uint8_t* __restrict__
     const uint32_t n_blks = K >> 8u;
     const uint8_t* w_row  = B + static_cast<std::size_t>(n_col) * row_bytes;
 
+    // Early-trigger PDL: prefetch first immutable Q6_K superblock (50% of K=2048!) while upstream completes.
+    Q6kBlkRow pre{};
+    if (blk_id < n_blks) {
+        pre = q6k_load_blk_row(w_row + static_cast<std::size_t>(blk_id) * 210u, n, is_hi, half, t0, t1);
+    }
     si_pdl_launch_dependents();
     si_pdl_wait();
     float acc = 0.0f;
-    for (uint32_t blk = blk_id; blk < n_blks; blk += 4u) {
+    if (blk_id < n_blks) {
+        const RadGgmlQ8_1& x0 = q8_a[blk_id * 8u + 4u * n + t0];
+        const RadGgmlQ8_1& x1 = q8_a[blk_id * 8u + 4u * n + t1];
+        acc += q6k_sdot4_eval_row(
+            pre, sh0, sh1,
+            x0.q[g0 + 0u], x0.q[g0 + 1u], x0.q[g0 + 2u], x0.q[g0 + 3u],
+            x1.q[g0 + 0u], x1.q[g0 + 1u], x1.q[g0 + 2u], x1.q[g0 + 3u],
+            x0.d, x1.d, half ? x0.s1 : x0.s0, half ? x1.s1 : x1.s0);
+    }
+    for (uint32_t blk = blk_id + 4u; blk < n_blks; blk += 4u) {
         const RadGgmlQ8_1& x0 = q8_a[blk * 8u + 4u * n + t0];
         const RadGgmlQ8_1& x1 = q8_a[blk * 8u + 4u * n + t1];
         acc += q6k_sdot4_blk_row(
@@ -3415,13 +3445,14 @@ __device__ __forceinline__ void q5k_unpack_scales_pair(const uint4& hdr, uint32_
     }
 }
 
-// Unified 128-bit LDG hardware sdot4 Q5_K superblock dot helper (shared by 1-row & 2-row Q5_K GEMVs).
-__device__ __forceinline__ float q5k_sdot4_blk_row(
-    const uint8_t* __restrict__ b,
-    uint32_t pair, uint32_t half, uint32_t u0, uint32_t u1,
-    int32_t x0q0, int32_t x0q1, int32_t x0q2, int32_t x0q3,
-    int32_t x1q0, int32_t x1q1, int32_t x1q2, int32_t x1q3,
-    float x0d, float x1d, float x0s, float x1s) {
+// Unified 128-bit LDG hardware sdot4 Q5_K superblock helpers (split load/eval for sm_90+ early PDL weight prefetch).
+struct Q5kBlkRow {
+    uint4 ql4, qh4;
+    float ds0, ds1, dm0, dm1;
+};
+
+__device__ __forceinline__ Q5kBlkRow q5k_load_blk_row(
+    const uint8_t* __restrict__ b, uint32_t pair, uint32_t half) {
     const uint4 hdr  = __ldg(reinterpret_cast<const uint4*>(b));
     const uint4 qh4  = __ldg(reinterpret_cast<const uint4*>(b + 16u + (half << 4u)));
     const uint4 ql4  = __ldg(reinterpret_cast<const uint4*>(b + 48u + (pair << 5u) + (half << 4u)));
@@ -3429,23 +3460,41 @@ __device__ __forceinline__ float q5k_sdot4_blk_row(
     const float dmin = rad_ggml_f16_to_f32(static_cast<uint16_t>(hdr.x >> 16u));
     uint32_t sc0, mn0, sc1, mn1;
     q5k_unpack_scales_pair(hdr, pair, sc0, mn0, sc1, mn1);
+    return {ql4, qh4, d * static_cast<float>(sc0), d * static_cast<float>(sc1),
+            -dmin * static_cast<float>(mn0), -dmin * static_cast<float>(mn1)};
+}
+
+__device__ __forceinline__ float q5k_sdot4_eval_row(
+    const Q5kBlkRow& w, uint32_t u0, uint32_t u1,
+    int32_t x0q0, int32_t x0q1, int32_t x0q2, int32_t x0q3,
+    int32_t x1q0, int32_t x1q1, int32_t x1q2, int32_t x1q3,
+    float x0d, float x1d, float x0s, float x1s) {
     // Single shift directly to bit 4 of each byte (LOP3-friendly: saves 8 shift instructions/superblock).
     auto q5k_hbit = [](uint32_t v, uint32_t u) -> uint32_t {
         return (u <= 4u) ? ((v << (4u - u)) & 0x10101010u) : ((v >> (u - 4u)) & 0x10101010u);
     };
-    int32_t dp0 = rad_ggml_sdot4(static_cast<int32_t>((ql4.x & 0x0F0F0F0Fu) | q5k_hbit(qh4.x, u0)), x0q0, 0);
-    dp0 = rad_ggml_sdot4(static_cast<int32_t>((ql4.y & 0x0F0F0F0Fu) | q5k_hbit(qh4.y, u0)), x0q1, dp0);
-    dp0 = rad_ggml_sdot4(static_cast<int32_t>((ql4.z & 0x0F0F0F0Fu) | q5k_hbit(qh4.z, u0)), x0q2, dp0);
-    dp0 = rad_ggml_sdot4(static_cast<int32_t>((ql4.w & 0x0F0F0F0Fu) | q5k_hbit(qh4.w, u0)), x0q3, dp0);
-    int32_t dp1 = rad_ggml_sdot4(static_cast<int32_t>(((ql4.x >> 4u) & 0x0F0F0F0Fu) | q5k_hbit(qh4.x, u1)), x1q0, 0);
-    dp1 = rad_ggml_sdot4(static_cast<int32_t>(((ql4.y >> 4u) & 0x0F0F0F0Fu) | q5k_hbit(qh4.y, u1)), x1q1, dp1);
-    dp1 = rad_ggml_sdot4(static_cast<int32_t>(((ql4.z >> 4u) & 0x0F0F0F0Fu) | q5k_hbit(qh4.z, u1)), x1q2, dp1);
-    dp1 = rad_ggml_sdot4(static_cast<int32_t>(((ql4.w >> 4u) & 0x0F0F0F0Fu) | q5k_hbit(qh4.w, u1)), x1q3, dp1);
-    float acc = fmaf((d * static_cast<float>(sc0)) * x0d, static_cast<float>(dp0),
-                     ((d * static_cast<float>(sc1)) * x1d) * static_cast<float>(dp1));
-    acc = fmaf(-dmin * static_cast<float>(mn0), x0s, acc);
-    acc = fmaf(-dmin * static_cast<float>(mn1), x1s, acc);
+    int32_t dp0 = rad_ggml_sdot4(static_cast<int32_t>((w.ql4.x & 0x0F0F0F0Fu) | q5k_hbit(w.qh4.x, u0)), x0q0, 0);
+    dp0 = rad_ggml_sdot4(static_cast<int32_t>((w.ql4.y & 0x0F0F0F0Fu) | q5k_hbit(w.qh4.y, u0)), x0q1, dp0);
+    dp0 = rad_ggml_sdot4(static_cast<int32_t>((w.ql4.z & 0x0F0F0F0Fu) | q5k_hbit(w.qh4.z, u0)), x0q2, dp0);
+    dp0 = rad_ggml_sdot4(static_cast<int32_t>((w.ql4.w & 0x0F0F0F0Fu) | q5k_hbit(w.qh4.w, u0)), x0q3, dp0);
+    int32_t dp1 = rad_ggml_sdot4(static_cast<int32_t>(((w.ql4.x >> 4u) & 0x0F0F0F0Fu) | q5k_hbit(w.qh4.x, u1)), x1q0, 0);
+    dp1 = rad_ggml_sdot4(static_cast<int32_t>(((w.ql4.y >> 4u) & 0x0F0F0F0Fu) | q5k_hbit(w.qh4.y, u1)), x1q1, dp1);
+    dp1 = rad_ggml_sdot4(static_cast<int32_t>(((w.ql4.z >> 4u) & 0x0F0F0F0Fu) | q5k_hbit(w.qh4.z, u1)), x1q2, dp1);
+    dp1 = rad_ggml_sdot4(static_cast<int32_t>(((w.ql4.w >> 4u) & 0x0F0F0F0Fu) | q5k_hbit(w.qh4.w, u1)), x1q3, dp1);
+    float acc = fmaf(w.ds0 * x0d, static_cast<float>(dp0), (w.ds1 * x1d) * static_cast<float>(dp1));
+    acc = fmaf(w.dm0, x0s, acc);
+    acc = fmaf(w.dm1, x1s, acc);
     return acc;
+}
+
+__device__ __forceinline__ float q5k_sdot4_blk_row(
+    const uint8_t* __restrict__ b,
+    uint32_t pair, uint32_t half, uint32_t u0, uint32_t u1,
+    int32_t x0q0, int32_t x0q1, int32_t x0q2, int32_t x0q3,
+    int32_t x1q0, int32_t x1q1, int32_t x1q2, int32_t x1q3,
+    float x0d, float x1d, float x0s, float x1s) {
+    return q5k_sdot4_eval_row(q5k_load_blk_row(b, pair, half), u0, u1,
+                              x0q0, x0q1, x0q2, x0q3, x1q0, x1q1, x1q2, x1q3, x0d, x1d, x0s, x1s);
 }
 
 __global__ void __launch_bounds__(128)
@@ -3467,10 +3516,24 @@ k_gemv_q5_k_m1(const RadGgmlQ8_1* __restrict__ q8_a, const uint8_t* __restrict__
     const uint32_t n_blks = K >> 8u;
     const uint8_t* w_row  = B + static_cast<std::size_t>(n_col) * row_bytes;
 
+    // Early-trigger PDL: prefetch first immutable Q5_K superblock (50% of K=2048!) while upstream completes.
+    Q5kBlkRow pre{};
+    if (blk_id < n_blks) {
+        pre = q5k_load_blk_row(w_row + static_cast<std::size_t>(blk_id) * 176u, pair, half);
+    }
     si_pdl_launch_dependents();
     si_pdl_wait();
     float acc = 0.0f;
-    for (uint32_t blk = blk_id; blk < n_blks; blk += 4u) {
+    if (blk_id < n_blks) {
+        const RadGgmlQ8_1& x0 = q8_a[blk_id * 8u + u0];
+        const RadGgmlQ8_1& x1 = q8_a[blk_id * 8u + u1];
+        acc += q5k_sdot4_eval_row(
+            pre, u0, u1,
+            x0.q[g0 + 0u], x0.q[g0 + 1u], x0.q[g0 + 2u], x0.q[g0 + 3u],
+            x1.q[g0 + 0u], x1.q[g0 + 1u], x1.q[g0 + 2u], x1.q[g0 + 3u],
+            x0.d, x1.d, half ? x0.s1 : x0.s0, half ? x1.s1 : x1.s0);
+    }
+    for (uint32_t blk = blk_id + 4u; blk < n_blks; blk += 4u) {
         const RadGgmlQ8_1& x0 = q8_a[blk * 8u + u0];
         const RadGgmlQ8_1& x1 = q8_a[blk * 8u + u1];
         acc += q5k_sdot4_blk_row(

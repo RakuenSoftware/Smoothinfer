@@ -1,11 +1,12 @@
 #version 450
 #extension GL_GOOGLE_include_directive : enable
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
 #extension GL_EXT_integer_dot_product : require
 
 // Hardware DP4A Stacked-Expert Quantized Fused Gate + Up + SiLU/GeLU (IQ3_XXS / IQ4_XS / Q8_0):
-// - Reads planar int8x4 Q8_1 activations (4x smaller activation traffic than FP32) + hardware dp4a!
-// - 2 output rows per subgroup (2 * local_size_y rows/WG), SIMD8/16/32/64 via local_size_x_id=1.
+// - IQ3_XXS / IQ4_XS: 8 SIMD8 lanes share the same 98B/136B superblock and reuse Xq4 across gate0/up0/gate1/up1.
+// - Q8_0 (shared experts / Q8_0 MoE): single-loop coalesced 8-lane-per-pair SI_VK_Q8_0_LOAD_PAIR_COALESCED (reuses Aq across all 4 dots).
 layout(local_size_x = 32, local_size_x_id = 1, local_size_y = 4, local_size_y_id = 4, local_size_z = 1) in;
 layout(constant_id = 2) const uint SPEC_GATE_DT = 0u;
 layout(constant_id = 3) const uint SPEC_UP_DT   = 0u;
@@ -64,27 +65,64 @@ void main() {
         return;
     }
 
-    uint g_rb = quant_row_bytes(gate_dt, pc.H);
-    uint u_rb = quant_row_bytes(up_dt, pc.H);
-    uint g_base0 = (uint(eid) * pc.FF + n0) * g_rb;
-    uint g_base1 = has1 ? (g_base0 + g_rb) : g_base0;
-    uint u_base0 = (uint(eid) * pc.FF + n0) * u_rb;
-    uint u_base1 = has1 ? (u_base0 + u_rb) : u_base0;
-
     uint n_units = pc.H >> 5u;
     uint xd_row  = m * n_units;
     uint xq_row  = xd_row << 1u;
 
     float ag0 = 0.0, au0 = 0.0, ag1 = 0.0, au1 = 0.0;
-    for (uint unit = lane; unit < n_units; unit += gl_WorkGroupSize.x) {
-        uint qb   = xq_row + (unit << 1u);
-        uvec4 av0 = Xq4[qb + 0u];
-        uvec4 av1 = Xq4[qb + 1u];
-        float da  = Xd[xd_row + unit];
-        ag0 += dot_gate_dp4a(gate_dt, g_base0, unit, av0, av1, da);
-        au0 += dot_up_dp4a(up_dt, u_base0, unit, av0, av1, da);
-        ag1 += dot_gate_dp4a(gate_dt, g_base1, unit, av0, av1, da);
-        au1 += dot_up_dp4a(up_dt, u_base1, unit, av0, av1, da);
+    if (gate_dt == 3u && up_dt == 3u && (pc.H & 63u) == 0u) {
+        uint nb_pairs  = pc.H >> 6u;
+        uint row_words = nb_pairs * 17u;
+        uint gb0       = (uint(eid) * pc.FF + n0) * row_words;
+        uint gb1       = has1 ? (gb0 + row_words) : gb0;
+        uint lane8     = lane & 7u;
+        uint sub_id    = lane >> 3u;
+        uint sub_base  = lane & ~7u;
+        uint sg_pairs  = gl_WorkGroupSize.x >> 3u;
+        uint q4_half   = lane8 >> 2u;
+        uint q4_comp   = lane8 & 3u;
+        for (uint p = sub_id; p < nb_pairs; p += sg_pairs) {
+            uint wp0 = gb0 + p * 17u;
+            uint wp1 = gb1 + p * 17u;
+            float g0a, g0b, u0a, u0b, g1a, g1b, u1a, u1b;
+            uint wg0a, wg0b, wu0a, wu0b, wg1a, wg1b, wu1a, wu1b;
+            SI_VK_Q8_0_LOAD_PAIR_COALESCED(Gate, wp0, lane8, sub_base, g0a, g0b, wg0a, wg0b);
+            SI_VK_Q8_0_LOAD_PAIR_COALESCED(Up,   wp0, lane8, sub_base, u0a, u0b, wu0a, wu0b);
+            SI_VK_Q8_0_LOAD_PAIR_COALESCED(Gate, wp1, lane8, sub_base, g1a, g1b, wg1a, wg1b);
+            SI_VK_Q8_0_LOAD_PAIR_COALESCED(Up,   wp1, lane8, sub_base, u1a, u1b, wu1a, wu1b);
+            uint qb0 = xq_row + (p << 2u) + q4_half;
+            uvec4 va = Xq4[qb0];
+            uvec4 vb = Xq4[qb0 + 2u];
+            uint aa  = (q4_comp == 0u) ? va.x : ((q4_comp == 1u) ? va.y : ((q4_comp == 2u) ? va.z : va.w));
+            uint ab  = (q4_comp == 0u) ? vb.x : ((q4_comp == 1u) ? vb.y : ((q4_comp == 2u) ? vb.z : vb.w));
+            float da = Xd[xd_row + (p << 1u)];
+            float db = Xd[xd_row + (p << 1u) + 1u];
+            ag0 = fma(float(dotPacked4x8EXT(int(wg0a), int(aa))), g0a * da, ag0);
+            au0 = fma(float(dotPacked4x8EXT(int(wu0a), int(aa))), u0a * da, au0);
+            ag1 = fma(float(dotPacked4x8EXT(int(wg1a), int(aa))), g1a * da, ag1);
+            au1 = fma(float(dotPacked4x8EXT(int(wu1a), int(aa))), u1a * da, au1);
+            ag0 = fma(float(dotPacked4x8EXT(int(wg0b), int(ab))), g0b * db, ag0);
+            au0 = fma(float(dotPacked4x8EXT(int(wu0b), int(ab))), u0b * db, au0);
+            ag1 = fma(float(dotPacked4x8EXT(int(wg1b), int(ab))), g1b * db, ag1);
+            au1 = fma(float(dotPacked4x8EXT(int(wu1b), int(ab))), u1b * db, au1);
+        }
+    } else {
+        uint g_rb = quant_row_bytes(gate_dt, pc.H);
+        uint u_rb = quant_row_bytes(up_dt, pc.H);
+        uint g_base0 = (uint(eid) * pc.FF + n0) * g_rb;
+        uint g_base1 = has1 ? (g_base0 + g_rb) : g_base0;
+        uint u_base0 = (uint(eid) * pc.FF + n0) * u_rb;
+        uint u_base1 = has1 ? (u_base0 + u_rb) : u_base0;
+        for (uint unit = lane; unit < n_units; unit += gl_WorkGroupSize.x) {
+            uint qb   = xq_row + (unit << 1u);
+            uvec4 av0 = Xq4[qb + 0u];
+            uvec4 av1 = Xq4[qb + 1u];
+            float da  = Xd[xd_row + unit];
+            ag0 += dot_gate_dp4a(gate_dt, g_base0, unit, av0, av1, da);
+            au0 += dot_up_dp4a(up_dt, u_base0, unit, av0, av1, da);
+            ag1 += dot_gate_dp4a(gate_dt, g_base1, unit, av0, av1, da);
+            au1 += dot_up_dp4a(up_dt, u_base1, unit, av0, av1, da);
+        }
     }
 
     float g0 = subgroupAdd(ag0);
