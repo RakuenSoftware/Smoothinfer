@@ -86,14 +86,8 @@ Status CudaDevice::op_attention(Stream&, const Buffer& q, const Buffer& k, const
     if (p.seq_q >= 1u && p.seq_q <= 16u) {
         // Split-K Multi-Q INT8 Tensor Core FlashDecoding for seq_q=8..16 (e.g., DFlash2 M=16 verify):
         // reads K/V ONCE per q_per_blk (8x less KV bandwidth than k_attention_splitk_gqa) + 450 TFLOPS INT8 TC!
-        static const bool disable_nvfp4_fa2_sk = []() {
-            const char* v = std::getenv("SI_DISABLE_NVFP4_FA2_I8");
-            return v && v[0] == '1';
-        }();
-        static const bool disable_splitk_fa2_i8 = []() {
-            const char* v = std::getenv("SI_DISABLE_SPLITK_FA2_I8");
-            return v && v[0] == '1';
-        }();
+        static const bool disable_nvfp4_fa2_sk = env_flag_enabled("SI_DISABLE_NVFP4_FA2_I8");
+        static const bool disable_splitk_fa2_i8 = env_flag_enabled("SI_DISABLE_SPLITK_FA2_I8");
         const std::size_t fa2_i8_smem = (128u + 32u) * (p.head_dim + 16u) + p.head_dim * 9u * sizeof(uint32_t);
         if (!disable_splitk_fa2_i8 &&
             has_tensor_cores_ && has_int8_mma_ && fa2_i8_smem <= max_optin_smem_ &&
@@ -322,10 +316,7 @@ Status CudaDevice::op_attention(Stream&, const Buffer& q, const Buffer& k, const
         (p.head_dim == 64u || p.head_dim == 128u || p.head_dim == 256u)) {
         const uint32_t gqa = (p.n_kv_heads > 0u) ? (p.n_heads / p.n_kv_heads) : 0u;
         // Native INT8 Tensor Core FA2 for I8 and NVFP4 KV caches (sm_80+ s8/u8 MMA):
-        static const bool disable_nvfp4_fa2_i8 = []() {
-            const char* v = std::getenv("SI_DISABLE_NVFP4_FA2_I8");
-            return v && v[0] == '1';
-        }();
+        static const bool disable_nvfp4_fa2_i8 = env_flag_enabled("SI_DISABLE_NVFP4_FA2_I8");
         const std::size_t i8_smem_req = (128u + 32u) * (p.head_dim + 16u) + p.head_dim * 9u * sizeof(uint32_t);
         if (i8_smem_req <= max_optin_smem_ && (kv_dt == 2u || (kv_dt == 5u && !disable_nvfp4_fa2_i8)) &&
             p.seq_q >= 32u && (p.n_heads % p.n_kv_heads == 0u)) {
@@ -578,10 +569,7 @@ Status CudaDevice::op_dflash_attn(Stream&, const Buffer& q_f32,
         return Status::unimplemented("cuda op_dflash_attn supports head_dim 64/128/256");
     }
     cudaSetDevice(dev_id_);
-    static const bool disable_df_attn_tc = []() {
-        const char* v = std::getenv("SI_DISABLE_DFLASH_ATTN_TC");
-        return v && v[0] == '1';
-    }();
+    static const bool disable_df_attn_tc = env_flag_enabled("SI_DISABLE_DFLASH_ATTN_TC");
     const uint32_t gqa = (n_kv_heads > 0u) ? (n_heads / n_kv_heads) : 0u;
     if (!disable_df_attn_tc && has_int8_mma_ && head_dim == 128u && rows <= 16u &&
         (n_heads % n_kv_heads == 0u) && gqa >= 1u && gqa <= 4u) {

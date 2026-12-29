@@ -25,6 +25,11 @@
 
 namespace si::cuda {
 
+inline bool env_flag_enabled(const char* name) noexcept {
+    const char* v = std::getenv(name);
+    return v && v[0] == '1';
+}
+
 template <uint32_t Lo, uint32_t Hi, typename Fn>
 inline auto dispatch_const_range(uint32_t v, Fn&& fn) {
     if constexpr (Lo == Hi) {
@@ -629,10 +634,7 @@ private:
     }
 
     static bool nvfp4_lt_disabled() noexcept {
-        static const bool dis = []() {
-            const char* v = std::getenv("SI_DISABLE_NVFP4_GEMM");
-            return v && v[0] == '1';
-        }();
+        static const bool dis = env_flag_enabled("SI_DISABLE_NVFP4_GEMM");
         return dis;
     }
 
@@ -664,6 +666,51 @@ private:
                             bool need_pad, std::size_t ws_bytes);
 #endif
     void init_gemm_moe_runtime();
+    bool launch_cublas_gemm_ex(const void* b_ptr, cudaDataType_t b_type,
+                               const void* a_ptr, cudaDataType_t a_type,
+                               void* c_ptr, const GemmParams& p, cublasGemmAlgo_t algo) const;
+    bool try_gemm_nvfp4_planar(const Buffer& a, const Buffer& b, Buffer& c,
+                               const GemmParams& p, Status& out_st);
+    bool try_gemm_cublas_dt16(const Buffer& a, const Buffer& b, Buffer& c,
+                              const GemmParams& p, Status& out_st);
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12080
+    bool try_gemm_nvfp4_dequant(const Buffer& a, const Buffer& b, Buffer& c,
+                                const GemmParams& p, Status& out_st);
+    bool try_hc_read_fused_nvfp4_prefill(Stream& s, Buffer& h,
+                                         const Buffer* prev_y, const Buffer* prev_inj,
+                                         const Buffer& w_norm, const Buffer& w_down_inj,
+                                         const Buffer& w_up, Buffer& x_out, Buffer& inj_out,
+                                         const HcParams& p, uint32_t hn, uint32_t out_cols,
+                                         Status& out_st);
+#endif
+    bool try_gemm_cublas_dequant(const Buffer& a, const Buffer& b, Buffer& c,
+                                 const GemmParams& p, Status& out_st);
+    Status hc_read_fused_q8_mb(Buffer& h, const Buffer* prev_y, const Buffer* prev_inj,
+                               const Buffer& w_norm, const Buffer& w_down_inj,
+                               const Buffer& w_up, Buffer& x_out, Buffer& inj_out,
+                               const HcParams& p, uint32_t hn, uint32_t out_cols);
+    Status hc_read_fused_batched_fallback(Stream& s, Buffer& h,
+                                          const Buffer* prev_y, const Buffer* prev_inj,
+                                          const Buffer& w_norm, const Buffer& w_down_inj,
+                                          const Buffer& w_up, Buffer& x_out, Buffer& inj_out,
+                                          const HcParams& p, uint32_t hn, uint32_t out_cols);
+    Status hc_read_fused_m1(Buffer& h, const Buffer* prev_y, const Buffer* prev_inj,
+                            const Buffer& w_norm, const Buffer& w_down_inj,
+                            const Buffer& w_up, Buffer& x_out, Buffer& inj_out,
+                            const HcParams& p);
+    static std::size_t gdn_c16_ws_bytes(uint32_t slice_len, uint32_t R,
+                                        uint32_t n_v_heads, uint32_t head_v_dim) noexcept;
+    Status launch_gdn_conv1d(const float* qkvz_ptr, const Buffer& conv_w, Buffer& conv_state,
+                             float* co_ptr, uint32_t seq_len, const GdnGpuParams& p);
+    bool try_gdn_coop(const Buffer& qkvz, const Buffer* z_sep, const Buffer& ba,
+                      const Buffer* alpha_sep, const Buffer& conv_w, const Buffer* a_log,
+                      const Buffer* dt_bias, const Buffer* norm_w, Buffer& conv_state,
+                      Buffer& ssm_state, Buffer& out, float* co_ptr, const GdnGpuParams& p);
+    bool try_gdn_chunk16(const Buffer& qkvz, const Buffer* z_sep, const Buffer& ba,
+                         const Buffer* alpha_sep, const Buffer& conv_w, const Buffer* a_log,
+                         const Buffer* dt_bias, const Buffer* norm_w, Buffer& conv_state,
+                         Buffer& ssm_state, Buffer& out, float* co_ptr, uint8_t* c16_ws_base,
+                         uint32_t gdn_slice_len, uint32_t R, const GdnGpuParams& p, Status& out_st);
     void zero_out_if_needed(Buffer& out, uint32_t M, uint32_t H, bool accumulate_out);
     Status run_moe_grouped(const Buffer& x, const Buffer& gate_exps, const Buffer& up_exps,
                            const Buffer& down_exps, Buffer& out, const MoeFusedParams& p,
@@ -707,10 +754,7 @@ private:
     LogitFilterRow* d_lf_rows_ = nullptr;
     LogitFilterRow* h_lf_rows_pinned_ = nullptr;
     static constexpr uint32_t kMaxProfRecs = 1024u;
-    bool prof_ops_ = []() {
-        const char* v = std::getenv("SI_PROFILE_CUDA_OPS");
-        return v && v[0] == '1';
-    }();
+    bool prof_ops_ = env_flag_enabled("SI_PROFILE_CUDA_OPS");
     uint32_t prof_m_ = []() {
         const char* v = std::getenv("SI_PROFILE_CUDA_OPS_M");
         int m = v ? std::atoi(v) : 1;
