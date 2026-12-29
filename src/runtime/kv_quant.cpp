@@ -571,6 +571,9 @@ void kv_encode_nvfp4_heads_x05(const float* src, uint8_t* dst,
             uint8_t best_sc = sc6;
             uint8_t best_nibs[16] = {};
             float best_loss = 3.402823466e+38f;
+            const uint32_t blen = d1 - d0;
+            float bx[16];
+            for (uint32_t i = 0; i < blen; ++i) bx[i] = sp[d0 + i];
             const float inv_hs = 1.0f / head_scale;
             for (int ci = 0; ci < 4; ++ci) {
                 const uint8_t c = cands[ci];
@@ -581,10 +584,10 @@ void kv_encode_nvfp4_heads_x05(const float* src, uint8_t* dst,
                 const float ic = (ec > 0.0f) ? (1.0f / ec) : 0.0f;
                 uint8_t cur_nibs[16];
                 float loss = 0.0f, num = 0.0f, den = 0.0f;
-                for (uint32_t d = d0; d < d1; ++d) {
-                    const float x = sp[d];
+                for (uint32_t i = 0; i < blen; ++i) {
+                    const float x = bx[i];
                     const uint8_t nb = static_cast<uint8_t>(f32_to_fp4_e2m1(x * ic));
-                    cur_nibs[d - d0] = nb;
+                    cur_nibs[i] = nb;
                     const float cv = kFp4Lut[nb];
                     const float r = cv * ec - x;
                     loss += r * r;
@@ -594,22 +597,19 @@ void kv_encode_nvfp4_heads_x05(const float* src, uint8_t* dst,
                 if (loss < best_loss * 0.9999f || (loss <= best_loss * 1.0001f && c < best_sc)) {
                     best_loss = loss;
                     best_sc = c;
-                    std::memcpy(best_nibs, cur_nibs, d1 - d0);
+                    std::memcpy(best_nibs, cur_nibs, blen);
                 }
-                // SOAR decoupled least-squares stored scale snapped to E4M3FN (zero extra bytes!)
+                // SOAR decoupled least-squares stored scale snapped to E4M3FN (exact zero-second-loop algebraic loss!)
                 if (den > 0.0f && num > 0.0f) {
                     const uint8_t ls_c = f32_to_fp8_e4m3_pos((num / den) * inv_hs);
                     if (ls_c > 0u && ls_c != c) {
                         const float els = head_scale * fp8_e4m3_pos_to_f32(ls_c);
-                        float loss_ls = 0.0f;
-                        for (uint32_t d = d0; d < d1; ++d) {
-                            const float r = kFp4Lut[cur_nibs[d - d0]] * els - sp[d];
-                            loss_ls += r * r;
-                        }
+                        const float de = els - ec;
+                        const float loss_ls = loss + de * (de * den + 2.0f * (ec * den - num));
                         if (loss_ls < best_loss * 0.9999f || (loss_ls <= best_loss * 1.0001f && ls_c < best_sc)) {
                             best_loss = loss_ls;
                             best_sc = ls_c;
-                            std::memcpy(best_nibs, cur_nibs, d1 - d0);
+                            std::memcpy(best_nibs, cur_nibs, blen);
                         }
                     }
                 }
@@ -822,6 +822,10 @@ void kv_encode_q8_nvfp4_v_calibrated(const float* src, uint8_t* dst, uint32_t n_
     const std::size_t stride = kv_v_head_stride_bytes(KVDType::Q8_NVFP4, hd);
     const bool has_mean = (prof.v_mean.size() == hd);
     const bool has_sens = (prof.v_sens.size() == hd);
+    if (!has_mean && !has_sens && std::fabs(prof.v_headroom - 1.0f) < 1e-6f && prof.use_soar) {
+        kv_encode_nvfp4_heads_x05(src, dst, n_heads, hd);
+        return;
+    }
     std::vector<float> tmp(hd);
     std::vector<uint8_t> best_sc(nb), best_nibs(hd), cur_sc(nb), cur_nibs(hd);
 
@@ -880,42 +884,38 @@ void kv_encode_q8_nvfp4_v_calibrated(const float* src, uint8_t* dst, uint32_t n_
                 double best_bloss = 1e300;
                 uint8_t b_sc = sc6;
                 uint8_t b_nibs[16] = {};
-                const float inv_bam = 1.0f / bam;
                 for (int ci = 0; ci < nc; ++ci) {
                     const uint8_t ec = cands[ci];
                     const float e_eff = hs * fp8_e4m3_pos_to_f32(ec);
                     const float inv_e = 1.0f / e_eff;
                     uint8_t nibs[16];
-                    double wnum = 0.0, wden = 0.0;
+                    double loss0 = 0.0, wnum = 0.0, wden = 0.0;
                     for (uint32_t d = d0; d < d1; ++d) {
                         const uint8_t nb_c = static_cast<uint8_t>(f32_to_fp4_e2m1(tmp[d] * inv_e));
                         nibs[d - d0] = nb_c;
-                        const double w = has_sens ? static_cast<double>(prof.v_sens[d])
-                                                  : (1.0 + 2.0 * std::pow(static_cast<double>(std::fabs(tmp[d]) * inv_bam), 2.0));
+                        const double w = has_sens ? static_cast<double>(prof.v_sens[d]) : 1.0;
                         const double cv = static_cast<double>(kFp4Lut[nb_c]);
+                        const double diff = cv * e_eff - tmp[d];
+                        loss0 += w * diff * diff;
                         wnum += w * static_cast<double>(tmp[d]) * cv;
                         wden += w * cv * cv;
                     }
-                    uint8_t st_cands[2] = {ec, ec};
-                    int n_st = 1;
-                    if (prof.use_soar && wden > 0.0) {
-                        const uint8_t lsc = f32_to_fp8_e4m3_pos(static_cast<float>(wnum / wden) / hs);
-                        if (lsc > 0u && lsc != ec) { st_cands[1] = lsc; n_st = 2; }
+                    if (loss0 < best_bloss - 1e-12 || (std::fabs(loss0 - best_bloss) <= 1e-12 && ec < b_sc)) {
+                        best_bloss = loss0;
+                        b_sc = ec;
+                        std::memcpy(b_nibs, nibs, d1 - d0);
                     }
-                    for (int si = 0; si < n_st; ++si) {
-                        const uint8_t stc = st_cands[si];
-                        const float st_eff = hs * fp8_e4m3_pos_to_f32(stc);
-                        double loss = 0.0;
-                        for (uint32_t d = d0; d < d1; ++d) {
-                            const double w = has_sens ? static_cast<double>(prof.v_sens[d])
-                                                      : (1.0 + 2.0 * std::pow(static_cast<double>(std::fabs(tmp[d]) * inv_bam), 2.0));
-                            const double diff = static_cast<double>(kFp4Lut[nibs[d - d0]]) * st_eff - tmp[d];
-                            loss += w * diff * diff;
-                        }
-                        if (loss < best_bloss - 1e-12 || (std::fabs(loss - best_bloss) <= 1e-12 && stc < b_sc)) {
-                            best_bloss = loss;
-                            b_sc = stc;
-                            std::memcpy(b_nibs, nibs, d1 - d0);
+                    if (prof.use_soar && wden > 0.0 && wnum > 0.0) {
+                        const uint8_t lsc = f32_to_fp8_e4m3_pos(static_cast<float>(wnum / wden) / hs);
+                        if (lsc > 0u && lsc != ec) {
+                            const double st_eff = static_cast<double>(hs * fp8_e4m3_pos_to_f32(lsc));
+                            const double de = st_eff - static_cast<double>(e_eff);
+                            const double loss_ls = loss0 + de * (de * wden + 2.0 * (static_cast<double>(e_eff) * wden - wnum));
+                            if (loss_ls < best_bloss - 1e-12 || (std::fabs(loss_ls - best_bloss) <= 1e-12 && lsc < b_sc)) {
+                                best_bloss = loss_ls;
+                                b_sc = lsc;
+                                std::memcpy(b_nibs, nibs, d1 - d0);
+                            }
                         }
                     }
                 }

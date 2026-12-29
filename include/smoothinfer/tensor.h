@@ -273,6 +273,66 @@ inline constexpr std::size_t kv_k_head_stride_bytes(KVDType dt, uint32_t head_di
     return kv_head_stride_bytes(kv_k_dtype(dt), head_dim);
 }
 
+inline constexpr std::size_t kv_v_head_stride_bytes(KVDType dt, uint32_t head_dim) noexcept;
+
+// Versioned KV cache binary layout contract (Item #8):
+// Q8_NVFP4 transitioned from v1 (208 B/head/tok @ d=128: FP32/HD keys + NVFP4 values) to
+// v2 (212 B/head/tok @ d=128: planar FP16/32 Q8_0 keys + NVFP4 values) while keeping enum ID 9.
+// All persisted caches and distributed/disaggregated transfers MUST verify layout_version and
+// explicit K/V byte strides and fail closed on mismatch.
+inline constexpr uint32_t kKVBinaryMagic = 0x564B4953u; // "SIKV"
+inline constexpr uint16_t kKVBinaryFormatVersion = 2u;
+inline constexpr uint32_t kKVLayoutVersionLegacy = 1u;
+inline constexpr uint32_t kKVLayoutVersionQ8Nvfp4PlanarF16 = 2u;
+
+inline constexpr uint32_t kv_dtype_layout_version(KVDType dt) noexcept {
+    return (dt == KVDType::Q8_NVFP4) ? kKVLayoutVersionQ8Nvfp4PlanarF16 : kKVLayoutVersionLegacy;
+}
+
+struct KVBinaryLayoutDescriptor {
+    uint32_t magic = kKVBinaryMagic;
+    uint16_t format_version = kKVBinaryFormatVersion;
+    uint16_t kv_dtype = 0u;
+    uint32_t kv_layout_version = kKVLayoutVersionLegacy;
+    uint32_t head_dim = 0u;
+    uint32_t k_head_stride_bytes = 0u;
+    uint32_t v_head_stride_bytes = 0u;
+    uint32_t num_layers = 0u;
+    uint32_t num_kv_heads = 0u;
+    uint32_t seq_len = 0u;
+    uint32_t reserved = 0u;
+};
+
+inline constexpr KVBinaryLayoutDescriptor kv_make_layout_descriptor(
+    KVDType dt, uint32_t head_dim, uint32_t num_layers, uint32_t num_kv_heads, uint32_t seq_len) noexcept {
+    KVBinaryLayoutDescriptor d{};
+    d.magic = kKVBinaryMagic;
+    d.format_version = kKVBinaryFormatVersion;
+    d.kv_dtype = static_cast<uint16_t>(dt);
+    d.kv_layout_version = kv_dtype_layout_version(dt);
+    d.head_dim = head_dim;
+    d.k_head_stride_bytes = static_cast<uint32_t>(kv_k_head_stride_bytes(dt, head_dim));
+    d.v_head_stride_bytes = static_cast<uint32_t>(kv_head_stride_bytes(kv_v_dtype(dt), head_dim));
+    d.num_layers = num_layers;
+    d.num_kv_heads = num_kv_heads;
+    d.seq_len = seq_len;
+    d.reserved = 0u;
+    return d;
+}
+
+inline constexpr bool kv_layout_descriptor_matches(
+    const KVBinaryLayoutDescriptor& a, const KVBinaryLayoutDescriptor& expected) noexcept {
+    return a.magic == kKVBinaryMagic &&
+           a.format_version == kKVBinaryFormatVersion &&
+           a.kv_dtype == expected.kv_dtype &&
+           a.kv_layout_version == expected.kv_layout_version &&
+           a.head_dim == expected.head_dim &&
+           a.k_head_stride_bytes == expected.k_head_stride_bytes &&
+           a.v_head_stride_bytes == expected.v_head_stride_bytes &&
+           a.num_layers == expected.num_layers &&
+           a.num_kv_heads == expected.num_kv_heads;
+}
+
 inline constexpr std::size_t kv_v_head_stride_bytes(KVDType dt, uint32_t head_dim) noexcept {
     return kv_head_stride_bytes(kv_v_dtype(dt), head_dim);
 }

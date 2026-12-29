@@ -242,3 +242,85 @@ Measured via `tools/bench_kv_longctx.cpp` (`H=32, KVH=8`, `q8-nvfp4` vs `f16`, 1
 - **Decode max abs diff vs CPU across ALL `HD ∈ {64, 128, 256, 512}`:** `cuda:0` (`2e-6–3e-6`), `hip:0` (`2e-6–4e-6`), `vulkan:0` RADV (`2e-6–4e-6`), `vulkan:0` Intel ANV (`2e-6–3e-6`), `xpu:0` Level-Zero (`2e-6`), `xpu:1` OpenCL (`2e-6`).
 - **Bit-preserving `PagedKVCache::copy_from`:** `13,568 bytes` (`212 B/head/tok`) verified bit-identical `cpu:0 → {cuda:0, hip:0, vulkan:0, xpu:0}`.
 - **Suites passing 100%:** `test_kv_q8_nvfp4`, `test_kv_quant_splitk_qknorm`, `test_smoothquant_w8a8`, `test_nvfp4_gemma4_moe`, `test_vulkan_parity`, `test_model_formats`, `test_tier23_awq_gdn_lora_kld`, `tests/test_smoothquant_fold.py`, plus offline `hipcc` compiles for `gfx906`, `gfx1100`, `gfx1201`, `gfx942`, and `gfx950`.
+
+---
+
+## 8. Blackwell `sm_120a` Native FP4 Audit, SM120 Hybrid FP4 Attention Kernel, Cross-Backend Optimization & Versioned `SIKV` v2
+
+### 8.1 Blackwell `sm_120a` SASS Disassembly Audit (`cuobjdump -sass` on `libsi_cuda.so`)
+
+Every CUDA NVFP4 execution path in `libsi_cuda.so` (CUDA 13.5, `sm_120a`, RTX 5080) was audited directly via `cuobjdump -sass` (verified by actual SASS opcodes rather than dispatch labels):
+
+| Execution Path | Kernel / Library | Observed `sm_120a` SASS Opcodes | Native FP4 TC (`OMMA`)? | Finding / Action |
+|---|---|---|---|---|
+| **Dense `NVFP4` GEMM (`M >= 16` planar / `M >= 32` dequant)** | `cuBLASLt` (`CUDA_R_4F_E2M1 + VEC16_UE4M3`) | `cuBLASLt` FP4 TC cubins + `F2FP.SATFINITE.E2M1.F32` | **Yes** | Optimal zero-weight-copy native FP4 TC for planar weights; `M=1..15` uses hardware `F2FP.F16.E2M1.UNPACK_B` coalesced GEMV (bandwidth-bound). |
+| **GGML Mixed-Precision MoE (`Q4_K`/`IQ3_XXS`/etc.)** | `k_moe_grouped_nvfp4_mma_{gate_up_mixed,down_ff512}` | `OMMA.SF.16864.F32.E2M1.E2M1.UE4M3.4X` | **Yes** | Already native Blackwell FP4 MMA (`126–512` `OMMA` per kernel). |
+| **MXFP4 Non-Gated MoE** | `k_moe_grouped_mxfp4_mma_{up_relu_sqr,down}` | `OMMA.SF.16864.F32.E2M1.E2M1.E8` | **Yes** | Already native Blackwell MXFP4 MMA. |
+| **Pure `DType::NVFP4` Grouped MoE (`cuda_moe_hc_gdn.cu:1025`)** | `k_moe_grouped_nvfp4_f16_tc_{gate_up,down}` | `F2FP.F16.E2M1.UNPACK_B:16`, `HMMA.16816.F32:32` | **No (FP16 `HMMA`)** | **Unnecessary FP16 conversion on Blackwell**: `BlockNVFP4` (`float d` + 4×`UE4M3` + 8×`u32` nibbles per 64 elems) is unpacked to `__half` and run on FP16 `HMMA` instead of native `OMMA.SF.16864` with per-K-block FP32 `d` scaling. Flagged as a concrete Blackwell follow-up. |
+| **`Q8_NVFP4` (`KV_DT=9`) Attention (Before)** | `k_attention_prefill_fa2_i8_tc` / `k_attention_splitk_gqa` | `IMMA.16832.S8.S8`, `IMMA.16832.U8.S8` / `dp4a` | **No (INT8 `IMMA`)** | Unpacked canonical NVFP4 `V` to `int8` via `unpack_nv4_rep`. |
+| **Symmetric `NVFP4/NVFP4` (`KV_DT=5`) Attention (Before)** | `k_attention_prefill_fa2_i8_tc` / `k_attention_prefill_fa2_fp8_fp4_tc` | `IMMA.16832.S8.S8` + `IMMA.16832.U8.S8` (and unused `QMMA.16832.F32.E4M3.E4M3`) | **No (INT8 `IMMA` / FP8 `QMMA`)** | Even `fa2_fp8_fp4_tc` emitted FP8 `QMMA` (not FP4 `OMMA`) and was not routed for `KV_DT=5/9`. |
+| **`Q8_NVFP4` & `NVFP4` Attention (After — SM120 Hybrid)** | `k_attention_prefill_fa2_sm120_fp4` (`backends/cuda/cuda_attn_sm120_fp4.cu`) | `KV_DT=9`: `IMMA.16832.S8.S8` (QK) + **`OMMA.SF.16864.F32.E2M1.E2M1.UE4M3.4X`** (PV); `KV_DT=5`: **100% `OMMA.SF.16864.F32.E2M1.E2M1.UE4M3.4X`** (QK + PV, zero `IMMA`) | **Yes (Verified via `cuobjdump -sass`)** | Emits `8–32` `OMMA` per tile (`X09`) and `16–64` `OMMA` (`Dual-FP4`), plus `F2FP.SATFINITE.{E2M1,E4M3}` and `F2FP.F16.{E2M1,E4M3}`. |
+
+### 8.2 SM120 Native FP4 Hybrid Attention Kernel & Canonical Scale-Orientation Analysis
+
+Canonical packed KV (`212 B/head/tok` @ `HD=128`: `136 B` planar FP16/32 Q8_0 K + `76 B` SOAR-LS NVFP4 V) stores `V[t, d] = g_t * s_{t, d>>4} * q_{t, d}` with per-token FP32 outer scale `g_t` and per-16-channel `UE4M3` inner scales `s_{t, b}` along `D`. Because `PV = P @ V` contracts along the **token axis (`K = 64`)** rather than `D`, native `OMMA.SF.16864` `sfb` only supplies one `UE4M3` scale per 16 tokens per channel—so absorbing arbitrary per-token `s_{t, b}` into `B` would require a lossy online second quantization of historical `V` (prohibited).
+
+**Zero-Re-Quantization Exact Scale Folding (`k_attention_prefill_fa2_sm120_fp4`):**
+- Raw canonical `V` nibbles `q_{t, d}` are transposed 8×8 in registers via `__byte_perm` (`0.44` ops/elem) and fed **bit-for-bit untouched** as `B` with unit `sfb = 0x38383838u` (`4 × UE4M3(1.0)`).
+- Each 16-channel block `b = d >> 4` shares the exact per-token scale `w_{t, b} = g_t * s_{t, b}` across two `N=8` tiles (`nt = 2b, 2b+1`). We fold `w_{t, b}` into the FP32 softmax probabilities `P_tilde_b[q, t] = P[q, t] * g_t * s_{t, b}` and quantize along the `K=64` token axis in `4 × 16`-token micro-blocks using hardware `F2FP.SATFINITE.{E4M3,E2M1}` with peak-`4.0` scaling (reduces worst-case E2M1 step from `1/6 = 16.7%` to `1/8 = 12.5%`):
+  - **Mode 1 (`X09`, `DUAL_P=false`):** FP32 outer scale + `4 × UE4M3` hardware inner scales (`1 OMMA` per `N`-tile).
+  - **Mode 2 (`Dual-FP4`, `DUAL_P=true`):** Two-pass residual `P = P_hi + P_lo` (`2 OMMA` per `N`-tile), cutting worst-case probability error to `(1/8)^2 = 1.56%` (`~7.5`-bit effective floating-point mantissa) with FP32 accumulation and tight `r0`/`r1` register recycling.
+- **Architectural Tradeoff Quantified:** Preserving untouched canonical `V` with exact per-16-channel scales requires quantizing `P_tilde_b` `HD/16` times per 64-token tile (`4×` at `HD=64`, `8×` at `HD=128`, `16×` at `HD=256`, `8×`/warp at `HD=512` `kSplitD4`), whereas `fa2_i8_tc` quantizes `P` once per 32-token tile at the cost of collapsing `V`'s `UE4M3` scales into a per-token/quarter `int8` scale.
+
+### 8.3 Blackwell RTX 5080 (`sm_120a`) A/B Comparison: Native SM120 FP4 vs Optimized INT8 TC vs FP16
+
+#### Throughput, Occupancy, Register Pressure & Isolated Error (`H=32, KVH=8`, `SI_CUDA_FA2_SM120_FP4_MODE={0,1,2}`)
+
+| Workload | `HD` | KV Mode | `INT8 TC` (`MODE=0`) | `SM120 FP4 X09` (`MODE=1`) | `SM120 FP4 Dual-P` (`MODE=2`) | `F16` Ref | `sm120_fp4` Regs / CTAs/SM (`X09` / `Dual`) |
+|---|---:|---|---:|---:|---:|---:|---|
+| **Prefill (`sq=512, ctx=4096`)** | `64` | `q8-nvfp4` | `0.611 ms` (`0.58×`) | **`0.423 ms` (`1.44×` vs I8)** | **`0.571 ms` (`1.07×` vs I8)** | `0.355 ms` | `128 / 128` (`2` CTAs/SM) |
+| **Prefill (`sq=512, ctx=4096`)** | `64` | `nvfp4` | `0.635 ms` (`0.56×`) | **`0.420 ms` (`1.51×` vs I8)** | **`0.554 ms` (`1.15×` vs I8)** | `0.355 ms` | `128 / 128` (`2` CTAs/SM) |
+| **Prefill (`sq=512, ctx=4096`)** | `128` | `q8-nvfp4` | **`0.694 ms` (`1.14×` vs F16)** | `0.733 ms` (`1.08×` vs F16) | `1.062 ms` (`0.74×` vs F16) | `0.791 ms` | `128 / 128` (`2` CTAs/SM, spills) |
+| **Prefill (`sq=512, ctx=4096`)** | `128` | `nvfp4` | `0.716 ms` (`1.11×` vs F16) | **`0.662 ms` (`1.19×` vs F16)** | `0.946 ms` (`0.84×` vs F16) | `0.791 ms` | `128 / 128` (`2` CTAs/SM, spills) |
+| **Prefill (`sq=512, ctx=4096`)** | `256` | `q8-nvfp4` | **`1.031 ms` (`1.21×` vs F16, `66.6 TF`)** | `1.290 ms` (`0.97×` vs F16) | `2.622 ms` (`0.48×` vs F16) | `1.247 ms` | `255 / 255` (`1` CTA/SM) |
+| **Prefill (`sq=512, ctx=4096`)** | `256` | `nvfp4` | `1.278 ms` (`0.98×` vs F16) | **`1.270 ms` (`0.98×` vs F16)** | `2.675 ms` (`0.47×` vs F16) | `1.247 ms` | `255 / 255` (`1` CTA/SM) |
+| **Prefill (`sq=512, ctx=4096`)** | `512` | `q8-nvfp4` | `5.518 ms` (`0.63×` vs F16) | **`4.536 ms` (`1.22×` vs I8)** | `5.678 ms` (`0.61×` vs F16) | `3.475 ms` | `250 / 250` (`1` CTA/SM, `0 B` spills) |
+| **Prefill (`sq=512, ctx=4096`)** | `512` | `nvfp4` | `7.417 ms` (`0.47×` vs F16) | **`4.226 ms` (`1.76×` vs I8)** | **`5.395 ms` (`1.37×` vs I8)** | `3.475 ms` | `226 / 242` (`1` CTA/SM, `0 B` spills) |
+| **Batched Decode (`sq=16, ctx=32K`)** | `64` | `q8-nvfp4` | `0.436 ms` (`3.34×` vs F16) | **`0.356 ms` (`4.09×` vs F16)** | `0.485 ms` (`3.00×` vs F16) | `1.455 ms` | `128 / 128` (`2` CTAs/SM) |
+| **Batched Decode (`sq=16, ctx=32K`)** | `128` | `q8-nvfp4` | **`0.488 ms` (`3.77×` vs F16)** | `0.608 ms` (`3.04×` vs F16) | `0.858 ms` (`2.15×` vs F16) | `1.841 ms` | `128 / 128` (`2` CTAs/SM) |
+| **Batched Decode (`sq=16, ctx=32K`)** | `256` | `q8-nvfp4` | **`0.755 ms` (`5.21×` vs F16)** | `1.399 ms` (`2.81×` vs F16) | `2.100 ms` (`1.87×` vs F16) | `3.931 ms` | `255 / 255` (`1` CTA/SM) |
+| **Single-Token Decode (`sq=1, ctx=131K`)** | `64 / 128 / 256 / 512*` | `q8-nvfp4` | **`0.316 / 0.375 / 0.840 / 0.587 ms`** | *(uses half-warp `dp4a`)* | *(uses half-warp `dp4a`)* | `0.405 / 0.812 / 1.419 / 1.496 ms` | **`359 / 592 / 524 / 747 GB/s`** (`1.28× / 2.17× / 1.69× / 2.55×` vs F16; `*65K` @ `HD=512`) |
+
+#### Isolated Execution Error (`sq=64, ctx=256`, vs FP32 CPU on Quantized KV) & Real-Model Isolated KV KLD (`ref = f16`)
+
+| Metric / Model | `INT8 TC` (`MODE=0`) | `SM120 FP4 X09` (`MODE=1`) | `SM120 FP4 Dual-P` (`MODE=2`) |
+|---|---:|---:|---:|
+| **Isolated Error (`q8-nvfp4`, `HD=64/128/256/512` RMSE)** | `0.00036 / 0.00033 / 0.00034 / 0.00039` | `0.00619 / 0.00661 / 0.00711 / 0.00804` | `0.00054 / 0.00055 / 0.00058 / 0.00058` |
+| **Isolated `test_kv_q8_nvfp4` `pre65` `max_diff` (`64..512`)** | `0.0070–0.0111` (**PASS**) | `0.1305–0.1539` (1/8 E2M1 step) | **`0.0089–0.0128`** (**PASS**, 11× tighter than X09) |
+| **`Muse-Glimmer-1.5-30B-NVFP4` (100% `cuda:0`, 52L, `HD=128`, 109 pos)** | `mean=0.0717`, `Top-1=82.57%`, `PPL=1.083` | `mean=0.0729`, **`Top-1=88.07%`**, **`PPL=1.044`** | `mean=0.0736`, **`Top-1=88.07%`**, **`PPL=1.045`** |
+| **`Qwen4-35B-A3B` (40L GDN+Attn, `HD=256`, 351 pos)** | `mean=0.0738`, `p99=0.625`, `max=0.806`, `Top-1=90.03%` | `mean=0.0995` *(+35%)*, `p99=1.322` *(2.1×)*, `max=2.303` *(2.9×)* | **`mean=0.0660`** *(−11% vs I8)*, `med=0.00126` *(2.6× lower)*, **`Top-1=91.45%`** |
+| **`Gemma-4-12B-FP8` (48L, `HD=256+512`, `scale=1.0`, 23 pos)** | **`mean=0.5073`**, `max=1.226` *(15-bit `HI_PREC_Q` fits!)* | `mean=0.7228`, `max=2.296` *(8-bit Q at HD=256)* | `mean=1.0596`, `max=3.290` *(8-bit Q at HD=256)* |
+
+**Empirically Calibrated Auto Dispatch Policy (`SI_CUDA_FA2_SM120_FP4_MODE` unset):**
+- **Blackwell `sm_120a`/`sm_121a` (`has_fp4_mma_`):** Routes `HD == 64` (`KV_DT=9` or `KV_DT=5` scaled) and `HD == 512, KV_DT == 5` (`nvfp4`, `1.37×` faster than INT8) to **`k_attention_prefill_fa2_sm120_fp4` (`DUAL_P=true`)**; retains optimized **INT8 TC (`k_attention_prefill_fa2_i8_tc`)** for `HD == 128`, `HD == 256` (preserving 15-bit `HI_PREC_Q` for `scale=1.0` Gemma-4 and `1.5×–2.5×` throughput advantage over `Dual-P`), and `HD == 512, KV_DT == 9`; retains half-warp dual-token 15-bit-Q `dp4a` (`k_attention_splitk_gqa`) for `seq_q == 1` single-token decode.
+- **Pre-Blackwell GPUs (`!has_fp4_mma_`):** Retain optimized INT8 TC (`fa2_i8_tc`) and half-warp `dp4a` decode unconditionally.
+- `SI_CUDA_FA2_SM120_FP4_MODE={0,1,2}` remains exposed for deterministic A/B verification (`0`=INT8, `1`=SM120 FP4 X09, `2`=SM120 FP4 Dual-P).
+
+### 8.4 Cross-Backend Optimizations, Algebraic `SOAR-LS`, Intel XPU Multi-HD & Versioned `SIKV` v2
+
+1. **18-Variant `gemma-4-12B-it` BF16 NVFP4 V Ablation (48L, `T=638`, `V=262,144`, RTX 5080):**
+   - Confirmed unweighted algebraic `SOAR-LS` (`{sc6, sc6c, sc4, sc4c} + LS`) achieves **`mean_KL=0.5155`**, `max=9.153`, `Top-1=69.75%` — **beating legacy `I8/I8`** (`mean_KL=0.5652`, `max=20.842`), and fixed a **`2.17×` regression** caused by CPU `kv_quant.cpp`'s prior weighted heuristic (`mean_KL=1.121–1.205`). All 14 speculative extra variants (`soarLS2`, `soarGLS`, `soarWide`, `head_l2`, `head_half`, `sc3c`, `phase4`, etc.) were empirically dominated and rejected.
+2. **Zero-Second-Loop Algebraic `SOAR-LS` Across All 5 Backends:**
+   - Implemented register-cached `bx[16]` + algebraic `sum_xx - 2*s*sum_xq + s^2*sum_qq` scoring in CPU, CUDA/HIP, Vulkan GLSL, and Intel XPU SYCL (golden FNV-1a `V_x05=0x98f881a9` preserved).
+   - RTX 5080 `op_kv_store` (`seq=4096, KVH=8`): `HD=64: 0.081 ms (252 GB/s)`, `HD=128: 0.085 ms (475 GB/s)`, `HD=256: 0.095 ms (851 GB/s)`, **`HD=512: 0.164 ms (986 GB/s)`**.
+3. **CUDA Half-Warp Dual-Token 15-bit-Q Decode (`HD=64/128`, `KV_DT=5/9`) & `HD=512` 4-Way K-Split FA2 INT8 Prefill:**
+   - RTX 5080 `HD=64` decode improved from `0.869 ms (0.47×)` to **`0.316 ms (1.28× vs F16, 359 GB/s)`** (`max_diff=3e-6`); `HD=128` improved from `0.515 ms (1.58×)` to **`0.375 ms (2.17× vs F16, 592 GB/s)`** (`max_diff=3e-6`).
+   - RTX 5080 `HD=512` `q8-nvfp4` prefill (`sq=512, ctx=4096`) improved `5.1×` from `27.91 ms` to **`5.518 ms`** (full-range `[-120, 120]` exact-multiple `unpack_nv4_rep` + per-quarter `s_vsc[32][4]`).
+4. **Intel XPU Multi-HD (`HD=64/128/256/512`) Split-K SIMD16 Decode + Multi-Q Tiled Prefill (`xpu:0`, UHD 770 Level-Zero, CT 129):**
+   - **Decode (`seq_q=1, ctx=8192/4096, H=32, KVH=8`):** `HD=64: 2.695 ms (14.50× vs F16)`, `HD=128: 4.633 ms (15.47× vs F16)`, `HD=256: 8.597 ms (16.25× vs F16)`, `HD=512: 15.529 ms (8.80× vs F16)`.
+   - **Prefill (`seq_q=128, ctx=512, H=32, KVH=8`):** `HD=64: 7.854 ms (15.45× vs F16)`, `HD=128: 47.104 ms (4.83× vs F16)`, `HD=256: 101.504 ms (4.47× vs F16)`, `HD=512: 777.086 ms (1.15× vs F16)`.
+5. **Versioned Fail-Closed `SIKV` v2 KV Binary Layout Metadata (`include/smoothinfer/tensor.h`, `src/runtime/kv_cache.{h,cpp}`, `tests/test_kv_q8_nvfp4.cpp` M6):**
+   - Persists explicit `KVBinaryLayoutDescriptor` (`format_version=2`, `layout_version=2` for `Q8_NVFP4` planar FP16/32, `k_head_stride`, `v_head_stride`) on disk and validates exact layout identity on `load_from_file` and heterogeneous `copy_from`, fail-closed rejecting legacy v1 (`208 B`) and mismatched-stride blobs (`M6` PASS across `cpu:0`, `cuda:0`, `hip:0`, `vulkan:0`, `xpu:0`, `xpu:1` with `hetero_diff = 0.000000–0.000002`).
+6. **Hardware Verification Scope Note:**
+   - **Live hardware verified (100% PASS across 31/31 CTest, `test_kv_q8_nvfp4`, `test_kv_quant_splitk_qknorm`, `test_smoothquant_fold.py`):** AMD Ryzen 7 7840HS (AVX-512), Intel i7-14700K (AVX2), NVIDIA RTX 5080 (`sm_120a`), AMD Radeon 780M (`gfx1103` ROCm HIP + RADV Vulkan), and Intel UHD 770 (ANV Vulkan + oneAPI 2026.3 XPU Level-Zero/OpenCL).
+   - **Physical AMD MI50 (`gfx906`) and RX 7900 XTX (`gfx1100`) hardware were not physically attached in this test environment**; all 5 target AMD GPU ISAs (`gfx906`, `gfx1100`, `gfx1201`, `gfx942`, `gfx950`) were verified via offline `hipcc --offload-arch=<isa>` compilation (`5/5 PASS`) alongside live `gfx1103` execution.

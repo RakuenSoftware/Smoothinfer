@@ -16,6 +16,7 @@ endif()
 add_library(si_cuda MODULE
   cuda_backend.cu
   cuda_attn_dflash.cu
+  cuda_attn_sm120_fp4.cu
   cuda_gemm.cu
   cuda_moe_hc_gdn.cu
 )

@@ -2,6 +2,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <fstream>
 #include <cstring>
 #include <limits>
 #include <random>
@@ -559,6 +560,120 @@ int main() {
         check(std::memcmp(v_got.data(), kv_src.v_buffer(0).host_ptr(), vb) == 0, "V bytes bit-identical after copy_from");
         std::printf("  [M5] PagedKVCache::copy_from cpu:0 -> %s: %llu bytes bit-identical (212 B/head/tok)\n",
                     dst_dev->info().id.c_str(), static_cast<unsigned long long>(xfer));
+    }
+
+    // M6: Versioned SIKV binary persistence (v2 planar FP16/32) + fail-closed rejection of legacy v1 (208 B) / stride mismatch
+    {
+        si::ModelConfig cfg;
+        cfg.num_layers = 2u;
+        cfg.num_heads = 8u;
+        cfg.num_kv_heads = 2u;
+        cfg.head_dim = 128u;
+        cfg.hidden_size = 1024u;
+        cfg.intermediate_size = 2048u;
+        cfg.vocab_size = 256u;
+
+        si::PlacementPlan plan_hetero;
+        plan_hetero.layers.resize(2u);
+        si::Device* dev0 = gpus.empty() ? cpu : gpus[0];
+        si::Device* dev1 = (gpus.size() > 1u) ? gpus[1] : cpu;
+        plan_hetero.layers[0].attn_device = dev0;
+        plan_hetero.layers[0].ffn_device  = dev0;
+        plan_hetero.layers[1].attn_device = dev1;
+        plan_hetero.layers[1].ffn_device  = dev1;
+
+        si::PagedKVCache kv_a, kv_b;
+        check(kv_a.init(cfg, plan_hetero, 64u, si::KVDType::Q8_NVFP4).is_ok(), "M6 kv_a init hetero");
+        check(kv_b.init(cfg, plan_hetero, 64u, si::KVDType::Q8_NVFP4).is_ok(), "M6 kv_b init hetero");
+        check(kv_a.kv_layout_version() == si::kKVLayoutVersionQ8Nvfp4PlanarF16, "M6 layout version == 2");
+        const auto desc = kv_a.layout_descriptor();
+        check(desc.k_head_stride_bytes == 136u && desc.v_head_stride_bytes == 76u, "M6 descriptor strides 136/76");
+
+        std::vector<float> k_in(24u * 2u * 128u), v_in(24u * 2u * 128u);
+        for (std::size_t i = 0; i < k_in.size(); ++i) {
+            k_in[i] = std::sin(static_cast<float>(i) * 0.11f) * 1.4f;
+            v_in[i] = std::cos(static_cast<float>(i) * 0.19f) * 1.1f;
+        }
+        for (uint32_t l = 0; l < 2u; ++l) {
+            si::Device* ld = kv_a.shard_device(l);
+            auto bk = ld->allocate(k_in.size() * 4u, si::MemDomain::DeviceLocal);
+            auto bv = ld->allocate(v_in.size() * 4u, si::MemDomain::DeviceLocal);
+            check(bk && bv, "M6 layer alloc");
+            check(ld->copy_to_device(**bk, 0, k_in.data(), k_in.size() * 4u).is_ok(), "M6 h2d k");
+            check(ld->copy_to_device(**bv, 0, v_in.data(), v_in.size() * 4u).is_ok(), "M6 h2d v");
+            check(kv_a.append(l, 0u, 24u, **bk, **bv).is_ok(), "M6 append hetero");
+        }
+        kv_a.advance(24u);
+
+        const std::string snap_path = "/tmp/si_test_q8_nvfp4_v2.sikv";
+        check(kv_a.save_to_file(snap_path).is_ok(), "M6 save_to_file v2");
+        check(kv_b.load_from_file(snap_path).is_ok(), "M6 load_from_file v2");
+        check(kv_b.seq_len() == 24u, "M6 loaded seq_len == 24");
+
+        // Verify bit-identical reload across heterogeneous layer devices + cache-local attention parity!
+        const std::size_t kb = 24u * 2u * 136u;
+        const std::size_t vb = 24u * 2u * 76u;
+        for (uint32_t l = 0; l < 2u; ++l) {
+            si::Device* ld = kv_a.shard_device(l);
+            std::vector<uint8_t> ka(kb), kb_v(kb), va(vb), vb_v(vb);
+            check(ld->copy_from_device(ka.data(), kv_a.k_buffer(l), 0, kb).is_ok(), "M6 read ka");
+            check(ld->copy_from_device(kb_v.data(), kv_b.k_buffer(l), 0, kb).is_ok(), "M6 read kb");
+            check(ld->copy_from_device(va.data(), kv_a.v_buffer(l), 0, vb).is_ok(), "M6 read va");
+            check(ld->copy_from_device(vb_v.data(), kv_b.v_buffer(l), 0, vb).is_ok(), "M6 read vb");
+            check(ka == kb_v, "M6 reloaded K bit-identical");
+            check(va == vb_v, "M6 reloaded V bit-identical");
+        }
+
+        // Cache-local attention on loaded heterogeneous KV cache vs reference!
+        std::vector<float> q_in(8u * 128u);
+        for (std::size_t i = 0; i < q_in.size(); ++i) q_in[i] = std::sin(static_cast<float>(i) * 0.23f);
+        si::AttentionParams ap{};
+        ap.seq_q = 1u; ap.seq_kv = 24u; ap.n_heads = 8u; ap.n_kv_heads = 2u;
+        ap.head_dim = 128u; ap.pos_offset = 23u; ap.scale = 1.0f / std::sqrt(128.0f);
+        ap.causal = true; ap.kv_dtype = si::KVDType::Q8_NVFP4;
+
+        std::vector<float> o_l0(q_in.size()), o_l1(q_in.size());
+        for (uint32_t l = 0; l < 2u; ++l) {
+            si::Device* ld = kv_b.shard_device(l);
+            auto bq = ld->allocate(q_in.size() * 4u, si::MemDomain::DeviceLocal);
+            auto bo = ld->allocate(q_in.size() * 4u, si::MemDomain::DeviceLocal);
+            check(bq && bo, "M6 attn alloc");
+            check(ld->copy_to_device(**bq, 0, q_in.data(), q_in.size() * 4u).is_ok(), "M6 h2d q");
+            check(ld->op_attention(ld->default_stream(), **bq, kv_b.k_buffer(l), kv_b.v_buffer(l), **bo, ap).is_ok(),
+                  "M6 cache-local attn");
+            check(ld->synchronize().is_ok(), "M6 sync");
+            auto& dst_o = (l == 0u) ? o_l0 : o_l1;
+            check(ld->copy_from_device(dst_o.data(), **bo, 0, dst_o.size() * 4u).is_ok(), "M6 d2h o");
+        }
+        const float hetero_diff = max_abs_diff(o_l0, o_l1);
+        check(hetero_diff < 1e-2f, "M6 hetero device cache-local attention parity");
+
+        // Fail-closed test: craft a legacy v1 (208 B: K=132 B, V=76 B, layout_version=1) SIKV header and verify rejection!
+        const std::string legacy_path = "/tmp/si_test_q8_nvfp4_v1_legacy.sikv";
+        {
+            si::KVBinaryLayoutDescriptor legacy = kv_a.layout_descriptor();
+            legacy.kv_layout_version = si::kKVLayoutVersionLegacy;
+            legacy.k_head_stride_bytes = 132u;
+            std::ofstream ofs(legacy_path, std::ios::binary | std::ios::trunc);
+            ofs.write(reinterpret_cast<const char*>(&legacy), sizeof(legacy));
+        }
+        si::Status legacy_st = kv_b.load_from_file(legacy_path);
+        check(!legacy_st.is_ok(), "M6 legacy v1 (208B) Q8_NVFP4 SIKV rejected fail-closed");
+
+        // Fail-closed test: wrong K stride with v2 header rejected!
+        const std::string badstride_path = "/tmp/si_test_q8_nvfp4_badstride.sikv";
+        {
+            si::KVBinaryLayoutDescriptor bad = kv_a.layout_descriptor();
+            bad.k_head_stride_bytes = 132u;
+            std::ofstream ofs(badstride_path, std::ios::binary | std::ios::trunc);
+            ofs.write(reinterpret_cast<const char*>(&bad), sizeof(bad));
+        }
+        check(!kv_b.load_from_file(badstride_path).is_ok(), "M6 mismatched K stride rejected fail-closed");
+        std::remove(snap_path.c_str());
+        std::remove(legacy_path.c_str());
+        std::remove(badstride_path.c_str());
+        std::printf("  [M6] Versioned SIKV v2 persist/reload (%s + %s, hetero_diff=%.6f) + v1(208B) fail-closed PASS\n",
+                    dev0->info().id.c_str(), dev1->info().id.c_str(), hetero_diff);
     }
 
     if (g_fail == 0) {

@@ -520,6 +520,9 @@ void kv_nvfp4_soar_ls_block(uint d0, uint d1, float head_scale, float bam,
     uint sc6c = (sc6 < 0x7Eu && head_scale * fp8_e4m3_pos_to_f32(sc6) * 6.0 < bam) ? (sc6 + 1u) : sc6;
     uint sc4c = (sc4 < 0x7Eu && head_scale * fp8_e4m3_pos_to_f32(sc4) * 4.0 < bam) ? (sc4 + 1u) : sc4;
     uint cands[4] = uint[4](sc6, sc6c, sc4, sc4c);
+    uint blen = d1 - d0;
+    float bx[16];
+    for (uint i = 0u; i < blen; ++i) bx[i] = s_vec[d0 + i];
     float inv_hs = 1.0 / head_scale;
     uint best_sc = sc6, best_w0 = 0u, best_w1 = 0u;
     float best_loss = 3.402823466e+38;
@@ -532,9 +535,8 @@ void kv_nvfp4_soar_ls_block(uint d0, uint d1, float head_scale, float bam,
         float ic = (ec > 0.0) ? (1.0 / ec) : 0.0;
         uint cur_w0 = 0u, cur_w1 = 0u;
         float loss = 0.0, num = 0.0, den = 0.0;
-        for (uint d = d0; d < d1; ++d) {
-            uint i = d - d0;
-            float x = s_vec[d];
+        for (uint i = 0u; i < blen; ++i) {
+            float x = bx[i];
             uint nb = f32_to_fp4_e2m1(x * ic);
             if (i < 8u) cur_w0 |= (nb & 0xFu) << (i * 4u);
             else        cur_w1 |= (nb & 0xFu) << ((i - 8u) * 4u);
@@ -551,13 +553,8 @@ void kv_nvfp4_soar_ls_block(uint d0, uint d1, float head_scale, float bam,
             uint ls_c = f32_to_fp8_e4m3_pos((num / den) * inv_hs);
             if (ls_c > 0u && ls_c != c) {
                 float els = head_scale * fp8_e4m3_pos_to_f32(ls_c);
-                float loss_ls = 0.0;
-                for (uint d = d0; d < d1; ++d) {
-                    uint i = d - d0;
-                    uint nb = (((i < 8u) ? cur_w0 : cur_w1) >> ((i & 7u) * 4u)) & 0xFu;
-                    float r = fp4_e2m1_to_f32(nb) * els - s_vec[d];
-                    loss_ls = fma(r, r, loss_ls);
-                }
+                float de = els - ec;
+                float loss_ls = fma(de, fma(de, den, 2.0 * fma(ec, den, -num)), loss);
                 if (loss_ls < best_loss * 0.9999 || (loss_ls <= best_loss * 1.0001 && ls_c < best_sc)) {
                     best_loss = loss_ls; best_sc = ls_c; best_w0 = cur_w0; best_w1 = cur_w1;
                 }

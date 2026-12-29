@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <fstream>
 
 #include "comm/transfer.h"
 #include "runtime/kv_quant.h"
@@ -12,6 +13,7 @@ Status PagedKVCache::init(const ModelConfig& cfg, const PlacementPlan& plan, uin
                           KVDType kv_dtype) {
     if (!block_mu_) block_mu_ = std::make_unique<std::mutex>();
     kv_dtype_ = kv_dtype;
+    kv_layout_version_ = kv_dtype_layout_version(kv_dtype);
     n_kv_heads_ = cfg.num_kv_heads;
     head_dim_ = cfg.head_dim;
     max_seq_len_ = std::max<uint32_t>(kBlockSize, max_seq_len);
@@ -254,6 +256,13 @@ Status PagedKVCache::copy_from(const PagedKVCache& src, uint32_t num_tokens,
         const std::size_t src_v_stride = kv_v_head_stride_bytes(src.kv_dtype_, lhd);
         const std::size_t dst_k_stride = kv_k_head_stride_bytes(kv_dtype_, lhd);
         const std::size_t dst_v_stride = kv_v_head_stride_bytes(kv_dtype_, lhd);
+        if (kv_dtype_ == src.kv_dtype_ &&
+            (kv_layout_version_ != src.kv_layout_version_ ||
+             src_k_stride != dst_k_stride || src_v_stride != dst_v_stride)) {
+            return Status::invalid_argument(
+                "PagedKVCache::copy_from incompatible KV binary layout version/stride (src_ver=" +
+                std::to_string(src.kv_layout_version_) + " dst_ver=" + std::to_string(kv_layout_version_) + ")");
+        }
         if (sl.shards.size() == dl.shards.size() && kv_dtype_ == src.kv_dtype_) {
             // Fast path: bit-preserving compressed wire transfer via TransferEngine (UMA / peer P2P / host-staged)
             for (std::size_t s = 0; s < dl.shards.size(); ++s) {
@@ -331,6 +340,148 @@ Status PagedKVCache::copy_from(const PagedKVCache& src, uint32_t num_tokens,
 
     current_len_ = num_tokens;
     if (out_transferred_bytes) *out_transferred_bytes = total_bytes;
+    return Status::ok();
+}
+
+namespace {
+struct KVLayerFileHeader {
+    uint32_t layer_idx = 0u;
+    uint32_t head_dim = 0u;
+    uint32_t n_kv_heads = 0u;
+    uint32_t k_head_stride_bytes = 0u;
+    uint32_t v_head_stride_bytes = 0u;
+    uint32_t active = 0u;
+};
+} // namespace
+
+Status PagedKVCache::save_to_file(const std::string& path) const {
+    std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+    if (!ofs) return Status::io_error("PagedKVCache::save_to_file failed to open " + path);
+    const KVBinaryLayoutDescriptor hdr = layout_descriptor();
+    ofs.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
+    for (uint32_t l = 0; l < layers_.size(); ++l) {
+        const auto& dl = layers_[l];
+        const bool active = !dl.shards.empty();
+        const uint32_t lhd = (dl.head_dim > 0u) ? dl.head_dim : head_dim_;
+        uint32_t total_kvh = 0u;
+        for (const auto& sh : dl.shards) total_kvh += sh.n_kv_heads;
+        const std::size_t k_stride = kv_k_head_stride_bytes(kv_dtype_, lhd);
+        const std::size_t v_stride = kv_v_head_stride_bytes(kv_dtype_, lhd);
+        KVLayerFileHeader lh{
+            .layer_idx = l,
+            .head_dim = lhd,
+            .n_kv_heads = total_kvh,
+            .k_head_stride_bytes = static_cast<uint32_t>(k_stride),
+            .v_head_stride_bytes = static_cast<uint32_t>(v_stride),
+            .active = active ? 1u : 0u,
+        };
+        ofs.write(reinterpret_cast<const char*>(&lh), sizeof(lh));
+        if (!active || current_len_ == 0u) continue;
+        // Gather across shards in contiguous [token][head][stride] order (portable across TP topologies!)
+        const std::size_t layer_k_bytes = static_cast<std::size_t>(current_len_) * total_kvh * k_stride;
+        const std::size_t layer_v_bytes = static_cast<std::size_t>(current_len_) * total_kvh * v_stride;
+        std::vector<uint8_t> k_all(layer_k_bytes), v_all(layer_v_bytes);
+        uint32_t h_off = 0u;
+        for (const auto& sh : dl.shards) {
+            const std::size_t sk_bytes = static_cast<std::size_t>(current_len_) * sh.n_kv_heads * k_stride;
+            const std::size_t sv_bytes = static_cast<std::size_t>(current_len_) * sh.n_kv_heads * v_stride;
+            std::vector<uint8_t> sk(sk_bytes), sv(sv_bytes);
+            Status st = sh.device->copy_from_device(sk.data(), *sh.k_pool, 0, sk_bytes);
+            if (!st) return st;
+            st = sh.device->copy_from_device(sv.data(), *sh.v_pool, 0, sv_bytes);
+            if (!st) return st;
+            for (uint32_t t = 0; t < current_len_; ++t) {
+                std::memcpy(k_all.data() + (static_cast<std::size_t>(t) * total_kvh + h_off) * k_stride,
+                            sk.data() + static_cast<std::size_t>(t) * sh.n_kv_heads * k_stride,
+                            static_cast<std::size_t>(sh.n_kv_heads) * k_stride);
+                std::memcpy(v_all.data() + (static_cast<std::size_t>(t) * total_kvh + h_off) * v_stride,
+                            sv.data() + static_cast<std::size_t>(t) * sh.n_kv_heads * v_stride,
+                            static_cast<std::size_t>(sh.n_kv_heads) * v_stride);
+            }
+            h_off += sh.n_kv_heads;
+        }
+        ofs.write(reinterpret_cast<const char*>(k_all.data()), static_cast<std::streamsize>(k_all.size()));
+        ofs.write(reinterpret_cast<const char*>(v_all.data()), static_cast<std::streamsize>(v_all.size()));
+    }
+    if (!ofs.good()) return Status::io_error("PagedKVCache::save_to_file write failed for " + path);
+    return Status::ok();
+}
+
+Status PagedKVCache::load_from_file(const std::string& path) {
+    std::ifstream ifs(path, std::ios::binary);
+    if (!ifs) return Status::io_error("PagedKVCache::load_from_file failed to open " + path);
+    KVBinaryLayoutDescriptor hdr{};
+    ifs.read(reinterpret_cast<char*>(&hdr), sizeof(hdr));
+    if (!ifs.good()) return Status::invalid_argument("PagedKVCache::load_from_file truncated SIKV header");
+    if (hdr.magic != kKVBinaryMagic) {
+        return Status::invalid_argument("PagedKVCache::load_from_file invalid magic (expected SIKV)");
+    }
+    const KVBinaryLayoutDescriptor expected = layout_descriptor();
+    if (!kv_layout_descriptor_matches(hdr, expected)) {
+        return Status::invalid_argument(
+            "PagedKVCache::load_from_file incompatible KV binary layout: file(fmt=" +
+            std::to_string(hdr.format_version) + ", dt=" + std::to_string(hdr.kv_dtype) +
+            ", layout_ver=" + std::to_string(hdr.kv_layout_version) +
+            ", k_stride=" + std::to_string(hdr.k_head_stride_bytes) +
+            ", v_stride=" + std::to_string(hdr.v_head_stride_bytes) +
+            ") != runtime(fmt=" + std::to_string(expected.format_version) +
+            ", dt=" + std::to_string(expected.kv_dtype) +
+            ", layout_ver=" + std::to_string(expected.kv_layout_version) +
+            ", k_stride=" + std::to_string(expected.k_head_stride_bytes) +
+            ", v_stride=" + std::to_string(expected.v_head_stride_bytes) + ")");
+    }
+    if (hdr.seq_len > max_seq_len_) {
+        return Status::out_of_memory("PagedKVCache::load_from_file seq_len exceeds max_seq_len");
+    }
+    reset();
+    if (hdr.seq_len > 0u) {
+        Status st = ensure_blocks_for(hdr.seq_len);
+        if (!st) return st;
+    }
+    for (uint32_t l = 0; l < layers_.size(); ++l) {
+        KVLayerFileHeader lh{};
+        ifs.read(reinterpret_cast<char*>(&lh), sizeof(lh));
+        if (!ifs.good()) return Status::invalid_argument("PagedKVCache::load_from_file truncated layer header");
+        auto& dl = layers_[l];
+        const bool active = !dl.shards.empty();
+        const uint32_t lhd = (dl.head_dim > 0u) ? dl.head_dim : head_dim_;
+        uint32_t total_kvh = 0u;
+        for (const auto& sh : dl.shards) total_kvh += sh.n_kv_heads;
+        const std::size_t k_stride = kv_k_head_stride_bytes(kv_dtype_, lhd);
+        const std::size_t v_stride = kv_v_head_stride_bytes(kv_dtype_, lhd);
+        if (lh.layer_idx != l || lh.active != (active ? 1u : 0u) || lh.head_dim != lhd ||
+            lh.n_kv_heads != total_kvh || lh.k_head_stride_bytes != k_stride || lh.v_head_stride_bytes != v_stride) {
+            return Status::invalid_argument("PagedKVCache::load_from_file layer " + std::to_string(l) +
+                                            " binary layout/stride mismatch");
+        }
+        if (!active || hdr.seq_len == 0u) continue;
+        const std::size_t layer_k_bytes = static_cast<std::size_t>(hdr.seq_len) * total_kvh * k_stride;
+        const std::size_t layer_v_bytes = static_cast<std::size_t>(hdr.seq_len) * total_kvh * v_stride;
+        std::vector<uint8_t> k_all(layer_k_bytes), v_all(layer_v_bytes);
+        ifs.read(reinterpret_cast<char*>(k_all.data()), static_cast<std::streamsize>(k_all.size()));
+        ifs.read(reinterpret_cast<char*>(v_all.data()), static_cast<std::streamsize>(v_all.size()));
+        if (!ifs.good()) return Status::invalid_argument("PagedKVCache::load_from_file truncated KV payload");
+        uint32_t h_off = 0u;
+        for (auto& sh : dl.shards) {
+            const std::size_t sk_bytes = static_cast<std::size_t>(hdr.seq_len) * sh.n_kv_heads * k_stride;
+            const std::size_t sv_bytes = static_cast<std::size_t>(hdr.seq_len) * sh.n_kv_heads * v_stride;
+            std::vector<uint8_t> sk(sk_bytes), sv(sv_bytes);
+            for (uint32_t t = 0; t < hdr.seq_len; ++t) {
+                std::memcpy(sk.data() + static_cast<std::size_t>(t) * sh.n_kv_heads * k_stride,
+                            k_all.data() + (static_cast<std::size_t>(t) * total_kvh + h_off) * k_stride,
+                            static_cast<std::size_t>(sh.n_kv_heads) * k_stride);
+                std::memcpy(sv.data() + static_cast<std::size_t>(t) * sh.n_kv_heads * v_stride,
+                            v_all.data() + (static_cast<std::size_t>(t) * total_kvh + h_off) * v_stride,
+                            static_cast<std::size_t>(sh.n_kv_heads) * v_stride);
+            }
+            Status st = sh.device->copy_to_device(*sh.k_pool, 0, sk.data(), sk_bytes);
+            if (!st) return st;
+            st = sh.device->copy_to_device(*sh.v_pool, 0, sv.data(), sv_bytes);
+            if (!st) return st;
+            h_off += sh.n_kv_heads;
+        }
+    }
+    current_len_ = hdr.seq_len;
     return Status::ok();
 }
 

@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <vector>
 
 #include "model/model_config.h"
@@ -32,6 +33,10 @@ public:
     void truncate(uint32_t new_len) noexcept;
 
     KVDType kv_dtype() const noexcept { return kv_dtype_; }
+    uint32_t kv_layout_version() const noexcept { return kv_layout_version_; }
+    KVBinaryLayoutDescriptor layout_descriptor() const noexcept {
+        return kv_make_layout_descriptor(kv_dtype_, head_dim_, num_layers(), n_kv_heads_, current_len_);
+    }
     uint32_t seq_len() const noexcept { return current_len_; }
     uint32_t max_seq_len() const noexcept { return max_seq_len_; }
     uint32_t num_layers() const noexcept { return static_cast<uint32_t>(layers_.size()); }
@@ -68,6 +73,12 @@ public:
     Status copy_from(const PagedKVCache& src, uint32_t num_tokens,
                      uint64_t* out_transferred_bytes = nullptr);
 
+    // Persists / restores populated KV cache [0..seq_len) using versioned SIKV binary headers.
+    // Fails closed if kv_dtype, kv_layout_version (e.g. legacy v1 208B vs v2 212B Q8_NVFP4),
+    // or per-layer K/V byte strides do not match!
+    Status save_to_file(const std::string& path) const;
+    Status load_from_file(const std::string& path);
+
     // Returns device-resident contiguous K and V buffers covering [0..total_len) on layer's device.
     const Buffer& k_buffer(uint32_t layer, uint32_t shard_idx = 0) const noexcept {
         return *layers_[phys_layer(layer)].shards[shard_idx].k_pool;
@@ -97,6 +108,7 @@ private:
     };
 
     KVDType kv_dtype_ = KVDType::F32;
+    uint32_t kv_layout_version_ = kKVLayoutVersionLegacy;
     uint32_t n_kv_heads_ = 0;
     uint32_t head_dim_ = 0;
     uint32_t max_seq_len_ = 0;
