@@ -5,6 +5,10 @@
 
 namespace si::cuda {
 
+void CudaDevice::init_attn_runtime() {
+    prewarm_cuda_kernel(reinterpret_cast<const void*>(si::gpu::k_qk_norm_rope));
+}
+
 Status CudaDevice::op_qk_norm_rope(Stream&, Buffer& q, Buffer& k,
                        const Buffer* q_norm_w, const Buffer* k_norm_w,
                        const QkNormRopeParams& p) {

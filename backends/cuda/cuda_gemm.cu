@@ -16,6 +16,12 @@ inline constexpr uint64_t nvfp4_plan_key(uint32_t m_key, uint32_t n_pad, uint32_
 } // namespace
 
 void CudaDevice::init_gemm_runtime() {
+    prewarm_cuda_kernel(reinterpret_cast<const void*>(si::gpu::k_dequant_q8_0_to_f16));
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12080
+    if (has_fp4_tc_) {
+        prewarm_cuda_kernel(reinterpret_cast<const void*>(si::gpu::k_f32_to_nvfp4_swizzled_2d));
+    }
+#endif
 #if defined(CUDART_VERSION) && CUDART_VERSION >= 12080
     // Pre-warm cuBLASLt Blackwell NVFP4 cubin/JIT ONCE at init so Chunk 1 of prefill has ZERO 80ms cold spike!
     if (cublaslt_ && has_fp4_tc_) {

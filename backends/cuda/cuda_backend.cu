@@ -118,6 +118,9 @@ Status CudaDevice::init() {
                 (void)cublasGemmEx(cublas_, CUBLAS_OP_T, CUBLAS_OP_N, 1024, 32, 1024, &a1,
                                    wb, CUDA_R_16F, 1024, wa, CUDA_R_16F, 1024, &b0, wc, CUDA_R_32F, 1024,
                                    CUBLAS_COMPUTE_32F, tc_algo);
+                (void)cublasGemmEx(cublas_, CUBLAS_OP_T, CUBLAS_OP_N, 64, 64, 1024, &a1,
+                                   wb, CUDA_R_16F, 1024, wa, CUDA_R_16F, 1024, &b0, wc, CUDA_R_32F, 64,
+                                   CUBLAS_COMPUTE_32F, tc_algo);
             }
             (void)cudaStreamSynchronize(stream_->handle());
             (void)cudaFree(dw);
@@ -165,8 +168,10 @@ Status CudaDevice::init() {
     char extra[320];
     has_coop_launch_ = (prop.cooperativeLaunch != 0) && !env_flag_enabled("SI_DISABLE_COOP");
     has_pdl_ = (cc_major_ >= 9) && !env_flag_enabled("SI_CUDA_DISABLE_PDL");
+    prewarm_cuda_kernel(reinterpret_cast<const void*>(si::gpu::k_rmsnorm));
     init_gemm_runtime();
     init_moe_gdn_runtime();
+    init_attn_runtime();
     std::snprintf(extra, sizeof(extra),
                   "cc=%d.%d sms=%u mem_bus=%dbit smem=%zuKB fp16=%d tc=%d mma80=%d fp4_tc=%d fp4_mma=%d pdl=%d",
                   cc_major_, cc_minor_, num_sms_, prop.memoryBusWidth, max_optin_smem_ / 1024u,

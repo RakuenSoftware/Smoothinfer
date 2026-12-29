@@ -706,8 +706,13 @@ private:
                             void* c_ptr, float alpha_v, float beta_v,
                             bool need_pad, std::size_t ws_bytes);
 #endif
+    static inline void prewarm_cuda_kernel(const void* fn) noexcept {
+        cudaFuncAttributes attr{};
+        (void)cudaFuncGetAttributes(&attr, fn);
+    }
     void init_gemm_runtime();
     void init_moe_gdn_runtime();
+    void init_attn_runtime();
     void launch_quantize_q8_1(const float* src, RadGgmlQ8_1* dst, uint32_t slabs, bool use_pdl = false);
     void launch_q8_0_int8_mma_preq_raw(const RadGgmlQ8_1* a_q8, const uint8_t* b_q8, float* c,
                                        uint32_t M, uint32_t N, uint32_t K, std::size_t rb,

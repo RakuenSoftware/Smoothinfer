@@ -28,6 +28,7 @@ inline bool moe_uses_q8_1(DType dt, int rad_ty) noexcept {
 } // namespace
 
 void CudaDevice::init_moe_gdn_runtime() {
+    prewarm_cuda_kernel(reinterpret_cast<const void*>(si::gpu::k_hc_norm));
     if (has_fp4_tc_) {
         // Warp-level mma.sync.aligned.kind::mxf4nvf4 is sm_120a/sm_121a only (sm_100a/103a use tcgen05/cuBLASLt).
         if (cc_major_ >= 12) {
