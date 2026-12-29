@@ -592,517 +592,285 @@ Status TransformerModel::mtp_rollback_gdn(uint32_t accepted_tokens) {
     return run_rb_gpu();
 }
 
-Status TransformerModel::mtp_kv_prefill(const Buffer& h_wide, std::span<const int32_t> next_tokens,
-                                        uint32_t mtp_pos_offset) {
-    if (!qwen4_mtp_.active || !qwen4_mtp_.dev || next_tokens.empty()) return Status::ok();
-    Device& dev = *qwen4_mtp_.dev;
-    Stream& s = dev.default_stream();
-    auto& sc = scratch_for(dev);
-    const uint32_t H = cfg_.hidden_size;
-    const uint32_t HC = cfg_.hc_count;
-    const uint32_t stream_dim = HC * H;
-    const uint32_t n_kvh = cfg_.num_kv_heads;
-    const uint32_t hd = cfg_.head_dim;
-    const uint32_t kv_dim = n_kvh * hd;
-    const uint32_t total_n = static_cast<uint32_t>(next_tokens.size());
-    constexpr uint32_t kMaxChunk = 256u;
+namespace {
 
-    Status st = Status::ok();
-    for (uint32_t off = 0u; off < total_n; off += kMaxChunk) {
-        const uint32_t n = std::min<uint32_t>(kMaxChunk, total_n - off);
-        const std::size_t h_bytes = static_cast<std::size_t>(n) * H * sizeof(float);
-        const std::size_t st_bytes = static_cast<std::size_t>(n) * stream_dim * sizeof(float);
-
-        auto hn_or = ensure_scratch(dev, qwen4_mtp_.h_norm_b, st_bytes);
-        auto er_or = ensure_scratch(dev, qwen4_mtp_.e_raw_b, h_bytes);
-        auto en_or = ensure_scratch(dev, qwen4_mtp_.e_norm_b, h_bytes);
-        auto ep_or = ensure_scratch(dev, qwen4_mtp_.e_proj_b, h_bytes);
-        auto ew_or = ensure_scratch(dev, qwen4_mtp_.e_wide_b, st_bytes);
-        auto rh_or = ensure_scratch(dev, qwen4_mtp_.res_hc_b, st_bytes);
-        if (!hn_or || !er_or || !en_or || !ep_or || !ew_or || !rh_or) {
-            return Status::out_of_memory("MTP kv_prefill scratch failed");
-        }
-
-        // Pre-ensure attn scratch before any CUDA graph capture
-        auto x_or = ensure_scratch(dev, sc.norm, h_bytes);
-        auto inj_or = ensure_scratch(dev, sc.hc_inj, static_cast<std::size_t>(n) * HC * sizeof(float));
-        auto kb_or = ensure_scratch(dev, sc.k, static_cast<std::size_t>(n) * kv_dim * sizeof(float));
-        auto vb_or = ensure_scratch(dev, sc.v, static_cast<std::size_t>(n) * kv_dim * sizeof(float));
-        if (!x_or || !inj_or || !kb_or || !vb_or) return Status::out_of_memory("MTP kv_prefill attn scratch failed");
-
-        // 1. Upload embeddings for next_tokens[off..off+n-1] -> e_raw_b (zero-alloc pinned async when fits!)
-        const bool can_graph_kvref =
-            (off == 0u) && (n == 1u || n == 2u) && (&h_wide == qwen4_mtp_.last_trunk_h.get()) &&
-            single_gpu_graph_eligible_ && dev.supports_decode_graph() && (stats_.mtp_verify_steps >= 2u);
-        if (host_tok_embd_.valid()) {
-            const bool use_pin = (qwen4_mtp_.verify_emb_pin && qwen4_mtp_.verify_emb_pin->host_ptr() &&
-                                  qwen4_mtp_.verify_emb_pin->size_bytes() >= h_bytes);
-            std::vector<float> emb_fb;
-            float* ep = use_pin ? static_cast<float*>(qwen4_mtp_.verify_emb_pin->host_ptr())
-                                : (emb_fb.assign(static_cast<std::size_t>(n) * H, 0.0f), emb_fb.data());
-            const auto* tb = static_cast<const uint8_t*>(host_tok_embd_.data);
-            for (uint32_t t = 0u; t < n; ++t) {
-                const int32_t tid = next_tokens[off + t];
-                if (tid >= 0 && static_cast<uint64_t>(tid) < host_tok_embd_.num_rows) {
-                    dequantize_row(host_tok_embd_.dtype, tb + static_cast<uint64_t>(tid) * host_tok_embd_.row_bytes,
-                                   ep + static_cast<std::size_t>(t) * H, H);
-                    const float escale = host_tok_embd_scale_ * cfg_.embedding_scale;
-                    if (escale != 1.0f) {
-                        for (uint32_t d = 0u; d < H; ++d) ep[static_cast<std::size_t>(t) * H + d] *= escale;
-                    }
-                } else if (use_pin) {
-                    std::memset(ep + static_cast<std::size_t>(t) * H, 0, static_cast<std::size_t>(H) * sizeof(float));
-                }
-            }
-            if (use_pin) {
-                if (!(st = dev.copy_to_device_async(s, **er_or, 0, ep, h_bytes))) return st;
-            } else {
-                if (!(st = dev.copy_to_device(**er_or, 0, ep, h_bytes))) return st;
-            }
-        } else {
-            auto ids_or = ensure_scratch(dev, sc.ids, static_cast<std::size_t>(n) * sizeof(int32_t));
-            if (!ids_or) return ids_or.status();
-            if (!(st = dev.copy_to_device(**ids_or, 0, next_tokens.data() + off, static_cast<std::size_t>(n) * sizeof(int32_t)))) return st;
-            if (!(st = dev.op_embedding(s, *token_embd_.buf, **ids_or, **er_or,
-                                        {.tokens = n, .hidden_dim = H, .vocab_size = cfg_.vocab_size,
-                                         .weight_dtype = token_embd_.dtype, .scale = token_embd_.tensor_scale * cfg_.embedding_scale}))) return st;
-        }
-
-        const Buffer* h_src = &h_wide;
-        if (off > 0u) {
-            if (!(st = dev.copy_buffer(s, h_wide, static_cast<std::size_t>(off) * stream_dim * sizeof(float),
-                                       **rh_or, 0, st_bytes))) return st;
-            h_src = rh_or->get();
-        }
-        static const bool grouped_hnorm = []() {
-            const char* v = std::getenv("SI_MTP_HNORM_GROUPED");
-            return v && v[0] == '1';
-        }();
-
-        auto run_kvref_gpu = [&]() -> Status {
-            Status kst = Status::ok();
-            if (grouped_hnorm) {
-                if (!(kst = dev.op_hc_norm(s, *h_src, *qwen4_mtp_.hnorm.buf, **hn_or,
-                                           {.tokens = n, .hidden_dim = H, .hc_count = HC,
-                                            .eps = cfg_.rms_norm_eps, .add_one = cfg_.rms_norm_add_one}))) return kst;
-            } else {
-                if (!(kst = dev.op_rmsnorm(s, *h_src, *qwen4_mtp_.hnorm.buf, **hn_or,
-                                           {.rows = n, .cols = stream_dim, .eps = cfg_.rms_norm_eps,
-                                            .add_one = cfg_.rms_norm_add_one}))) return kst;
-            }
-            if (!(kst = dev.op_rmsnorm(s, **er_or, *qwen4_mtp_.enorm.buf, **en_or,
-                                       {.rows = n, .cols = H, .eps = cfg_.rms_norm_eps,
-                                        .add_one = cfg_.rms_norm_add_one}))) return kst;
-            if (!(kst = dev.op_gemm(s, **en_or, *qwen4_mtp_.eh_proj_e.buf, **ep_or,
-                                    {.M = n, .N = H, .K = H, .trans_b = true, .b_dtype = qwen4_mtp_.eh_proj_e.dtype}))) return kst;
-            if (!(kst = dev.op_hc_enter(s, **ep_or, **ew_or, {.tokens = n, .hidden_dim = H, .hc_count = HC}))) return kst;
-            if (!(kst = dev.op_gemm(s, **hn_or, *qwen4_mtp_.eh_proj_h.buf, **rh_or,
-                                    {.M = n * HC, .N = H, .K = H, .trans_b = true, .b_dtype = qwen4_mtp_.eh_proj_h.dtype}))) return kst;
-            if (!(kst = dev.op_add(s, **rh_or, **ew_or, **rh_or, {.count = n * stream_dim}))) return kst;
-            if (!(kst = run_hc_read(dev, **rh_or, qwen4_mtp_.hc_attn, **x_or, inj_or->get(), n))) return kst;
-            if (!(kst = dev.op_gemm(s, **x_or, *qwen4_mtp_.wk.buf, **kb_or,
-                                    {.M = n, .N = kv_dim, .K = H, .trans_b = true, .b_dtype = qwen4_mtp_.wk.dtype}))) return kst;
-            if (!(kst = dev.op_gemm(s, **x_or, *qwen4_mtp_.wv.buf, **vb_or,
-                                    {.M = n, .N = kv_dim, .K = H, .trans_b = true, .b_dtype = qwen4_mtp_.wv.dtype}))) return kst;
-            const QkNormRopeParams rp{
-                .tokens = n, .n_q_heads = 0u, .n_kv_heads = n_kvh, .head_dim = hd,
-                .pos_offset = mtp_pos_offset + off, .theta = cfg_.rope_theta, .eps = cfg_.rms_norm_eps,
-                .neox_style = cfg_.rope_neox, .add_one = cfg_.rms_norm_add_one, .rope_dim = cfg_.rope_dim,
-            };
-            if (!(kst = dev.op_qk_norm_rope(s, **kb_or, **kb_or, nullptr, qwen4_mtp_.k_norm.buf.get(), rp))) return kst;
-            const KvStoreParams ksp{
-                .seq_q = n, .n_kv_heads = n_kvh, .head_dim = hd,
-                .dst_pos_offset = mtp_pos_offset + off, .kv_dtype = qwen4_mtp_.kv_dtype,
-            };
-            return dev.op_kv_store(s, **kb_or, **vb_or, *qwen4_mtp_.kv_k, *qwen4_mtp_.kv_v, ksp);
-        };
-
-        if (can_graph_kvref) {
-            const uint32_t kidx = n - 1u;
-            const uint32_t kv_slot = 8u + kidx;
-            int& kgs = qwen4_mtp_.kvref_graph_state[kidx];
-            if (kgs == 2) {
-                if (!(st = dev.launch_decode_graph(mtp_pos_offset + off, kv_slot))) return st;
-                continue;
-            }
-            if (kgs == 1) {
-                if (dev.begin_decode_graph_capture(mtp_pos_offset + off, kv_slot).is_ok()) {
-                    Status cg = run_kvref_gpu();
-                    Status eg = dev.end_decode_graph_capture(kv_slot);
-                    if (cg.is_ok() && eg.is_ok()) {
-                        kgs = 2;
-                        if (!(st = dev.launch_decode_graph(mtp_pos_offset + off, kv_slot))) return st;
-                        continue;
-                    }
-                    kgs = 3;
-                } else {
-                    kgs = 3;
-                }
-            }
-            if (!(st = run_kvref_gpu())) return st;
-            if (kgs == 0) kgs = 1;
-            continue;
-        }
-        if (!(st = run_kvref_gpu())) return st;
+inline float mtp_act_gate_mul(float g, float u, bool use_gelu) noexcept {
+    if (use_gelu) {
+        constexpr float kSqrt2OverPi = 0.7978845608028654f;
+        return 0.5f * g * (1.0f + std::tanh(kSqrt2OverPi * (g + 0.044715f * g * g * g))) * u;
     }
-    return Status::ok();
+    return (g / (1.0f + std::exp(-g))) * u;
 }
 
-StatusOr<int32_t> TransformerModel::mtp_draft_step(const Buffer& h_in, int32_t tok_id,
-                                                   uint32_t mtp_pos, Buffer& h_out) {
-    Device& dev = *qwen4_mtp_.dev;
-    Stream& s = dev.default_stream();
-    auto& sc = scratch_for(dev);
-    const uint32_t H = cfg_.hidden_size;
-    const uint32_t HC = cfg_.hc_count;
-    const uint32_t stream_dim = HC * H;
-    const uint32_t Q_dim = cfg_.num_heads * cfg_.head_dim;
-    const uint32_t n_kvh = cfg_.num_kv_heads;
-    const uint32_t hd = cfg_.head_dim;
-    const uint32_t kv_dim = n_kvh * hd;
-    const uint32_t E = cfg_.num_experts;
-    const uint32_t K_top = cfg_.num_experts_per_tok;
-    const uint32_t FF = cfg_.moe_intermediate_size > 0 ? cfg_.moe_intermediate_size : cfg_.intermediate_size;
-    const uint32_t sff = cfg_.shared_expert_intermediate_size > 0 ? cfg_.shared_expert_intermediate_size : FF;
-    const std::size_t h_bytes = static_cast<std::size_t>(H) * sizeof(float);
-    const std::size_t st_bytes = static_cast<std::size_t>(stream_dim) * sizeof(float);
+struct SuffixMatch {
+    uint32_t match_len = 0u;
+    std::size_t pos = 0u;
+    std::size_t avail = 0u;
+};
 
-    auto hn_or = ensure_scratch(dev, qwen4_mtp_.h_norm_b, st_bytes);
-    auto er_or = ensure_scratch(dev, qwen4_mtp_.e_raw_b, h_bytes);
-    auto en_or = ensure_scratch(dev, qwen4_mtp_.e_norm_b, h_bytes);
-    auto ep_or = ensure_scratch(dev, qwen4_mtp_.e_proj_b, h_bytes);
-    auto ew_or = ensure_scratch(dev, qwen4_mtp_.e_wide_b, st_bytes);
-    auto rh_or = ensure_scratch(dev, qwen4_mtp_.res_hc_b, st_bytes);
-    auto x_or = ensure_scratch(dev, sc.norm, h_bytes);
-    auto inj_or = ensure_scratch(dev, sc.hc_inj, static_cast<std::size_t>(HC) * sizeof(float));
-    auto qg_or = ensure_scratch(dev, sc.gdn_qkvz, static_cast<std::size_t>(2u * Q_dim) * sizeof(float));
-    auto qb_or = ensure_scratch(dev, sc.q, static_cast<std::size_t>(Q_dim) * sizeof(float));
-    auto qgb_or = ensure_scratch(dev, sc.q_gate, static_cast<std::size_t>(Q_dim) * sizeof(float));
-    auto kb_or = ensure_scratch(dev, sc.k, static_cast<std::size_t>(kv_dim) * sizeof(float));
-    auto vb_or = ensure_scratch(dev, sc.v, static_cast<std::size_t>(kv_dim) * sizeof(float));
-    auto ao_or = ensure_scratch(dev, sc.gdn_out, static_cast<std::size_t>(Q_dim) * sizeof(float));
-    auto po_or = ensure_scratch(dev, sc.proj_out, h_bytes);
-    auto rl_or = ensure_scratch(dev, sc.moe_logits, static_cast<std::size_t>(E) * sizeof(float));
-    auto mo_or = ensure_scratch(dev, sc.moe_out, h_bytes);
-    auto vn_or = ensure_scratch(dev, qwen4_mtp_.verify_norm, h_bytes);
-    if (!hn_or || !er_or || !en_or || !ep_or || !ew_or || !rh_or ||
-        !x_or || !inj_or || !qg_or || !qb_or || !qgb_or || !kb_or || !vb_or ||
-        !ao_or || !po_or || !rl_or || !mo_or || !vn_or) {
-        return Status::out_of_memory("MTP draft_step scratch failed");
-    }
-
-    const bool has_shexp = (qwen4_mtp_.shexp_gate.buf && qwen4_mtp_.shexp_up.buf && qwen4_mtp_.shexp_down.buf);
-    if (has_shexp) {
-        const std::size_t sff_b = static_cast<std::size_t>(sff) * sizeof(float);
-        if (!ensure_scratch(dev, sc.shexp_gate, sff_b) ||
-            !ensure_scratch(dev, sc.shexp_up, sff_b) ||
-            !ensure_scratch(dev, sc.shexp_act, sff_b) ||
-            !ensure_scratch(dev, qwen4_mtp_.shexp_out_b, h_bytes) ||
-            (qwen4_mtp_.shexp_gate_inp.buf && !ensure_scratch(dev, sc.shexp_sg, sizeof(float)))) {
-            return Status::out_of_memory("MTP draft_step shexp scratch failed");
-        }
-    }
-
-    Status st = Status::ok();
-    // Always stage input into h_carry when caller passes a different buffer so CUDA Graph Slot 2 has a fixed pointer!
-    if (&h_in != qwen4_mtp_.h_carry.get()) {
-        if (!(st = dev.copy_buffer(s, h_in, 0, *qwen4_mtp_.h_carry, 0, st_bytes))) return st;
-    }
-
-    // Upload token embedding into e_raw_b via zero-alloc pinned host staging!
-    if (host_tok_embd_.valid()) {
-        std::vector<float> emb_fb;
-        float* ep = (qwen4_mtp_.emb_pin && qwen4_mtp_.emb_pin->host_ptr())
-                        ? static_cast<float*>(qwen4_mtp_.emb_pin->host_ptr())
-                        : (emb_fb.resize(H), emb_fb.data());
-        if (tok_id >= 0 && static_cast<uint64_t>(tok_id) < host_tok_embd_.num_rows) {
-            const auto* tb = static_cast<const uint8_t*>(host_tok_embd_.data);
-            dequantize_row(host_tok_embd_.dtype, tb + static_cast<uint64_t>(tok_id) * host_tok_embd_.row_bytes, ep, H);
-            const float escale = host_tok_embd_scale_ * cfg_.embedding_scale;
-            if (escale != 1.0f) {
-                for (uint32_t d = 0u; d < H; ++d) ep[d] *= escale;
+SuffixMatch find_best_suffix_match(const std::vector<int32_t>& hist,
+                                   uint32_t cap_k,
+                                   uint32_t min_hist,
+                                   uint32_t early_stop_ml) noexcept {
+    SuffixMatch best{};
+    if (cap_k < 2u || hist.size() < min_hist) return best;
+    const std::size_t n = hist.size();
+    const int32_t last0 = hist[n - 1u];
+    const int32_t last1 = hist[n - 2u];
+    const std::size_t scan_beg = (n > 8192u) ? (n - 8192u) : 1u;
+    for (std::size_t i = n - 2u; i > scan_beg; --i) {
+        if (hist[i] == last0 && hist[i - 1u] == last1) {
+            uint32_t ml = 2u;
+            while (ml < 8u && i >= ml && hist[i - ml] == hist[n - 1u - ml]) ++ml;
+            const std::size_t avail = (n - 1u) - i;
+            if (avail >= 2u && ml > best.match_len) {
+                best.match_len = ml;
+                best.pos = i;
+                best.avail = avail;
+                if (ml >= early_stop_ml && avail >= cap_k) break;
             }
-        } else {
-            std::memset(ep, 0, h_bytes);
         }
-        if (!(st = dev.copy_to_device(**er_or, 0, ep, h_bytes))) return st;
-    } else {
-        auto ids_or = ensure_scratch(dev, sc.ids, sizeof(int32_t));
-        if (!ids_or) return ids_or.status();
-        if (!(st = dev.copy_to_device(**ids_or, 0, &tok_id, sizeof(int32_t)))) return st;
-        if (!(st = dev.op_embedding(s, *token_embd_.buf, **ids_or, **er_or,
-                                    {.tokens = 1u, .hidden_dim = H, .vocab_size = cfg_.vocab_size,
-                                     .weight_dtype = token_embd_.dtype, .scale = token_embd_.tensor_scale * cfg_.embedding_scale}))) return st;
     }
+    return best;
+}
 
-    std::vector<float> rl_fb, x_fb, out_fb;
-    const bool have_pins = (qwen4_mtp_.rtr_pin && qwen4_mtp_.rtr_pin->host_ptr() &&
-                            qwen4_mtp_.x_pin && qwen4_mtp_.x_pin->host_ptr() &&
-                            qwen4_mtp_.out_pin && qwen4_mtp_.out_pin->host_ptr());
-    float* rl_p  = have_pins ? static_cast<float*>(qwen4_mtp_.rtr_pin->host_ptr()) : (rl_fb.resize(E), rl_fb.data());
-    float* x_p   = have_pins ? static_cast<float*>(qwen4_mtp_.x_pin->host_ptr())   : (x_fb.resize(H), x_fb.data());
-    float* out_p = have_pins ? static_cast<float*>(qwen4_mtp_.out_pin->host_ptr()) : (out_fb.resize(H), out_fb.data());
-
-    const bool grouped_hnorm = []() {
+bool mtp_grouped_hnorm_enabled() noexcept {
+    static const bool grouped = []() {
         const char* v = std::getenv("SI_MTP_HNORM_GROUPED");
         return v && v[0] == '1';
     }();
+    return grouped;
+}
 
-    auto run_part1 = [&]() -> Status {
-        Status s1 = Status::ok();
-        if (grouped_hnorm) {
-            if (!(s1 = dev.op_hc_norm(s, *qwen4_mtp_.h_carry, *qwen4_mtp_.hnorm.buf, **hn_or,
-                                      {.tokens = 1u, .hidden_dim = H, .hc_count = HC,
-                                       .eps = cfg_.rms_norm_eps, .add_one = cfg_.rms_norm_add_one}))) return s1;
-        } else {
-            if (!(s1 = dev.op_rmsnorm(s, *qwen4_mtp_.h_carry, *qwen4_mtp_.hnorm.buf, **hn_or,
-                                      {.rows = 1u, .cols = stream_dim, .eps = cfg_.rms_norm_eps,
-                                       .add_one = cfg_.rms_norm_add_one}))) return s1;
+ThreadPool& mtp_cpu_pool() {
+    static ThreadPool pool([]() -> std::size_t {
+        if (const char* env_t = std::getenv("SI_MTP_THREADS")) {
+            const long v = std::strtol(env_t, nullptr, 10);
+            if (v > 0) return static_cast<std::size_t>(v);
         }
-        if (!(s1 = dev.op_rmsnorm(s, **er_or, *qwen4_mtp_.enorm.buf, **en_or,
-                                  {.rows = 1u, .cols = H, .eps = cfg_.rms_norm_eps,
-                                   .add_one = cfg_.rms_norm_add_one}))) return s1;
-        if (!(s1 = dev.op_gemm(s, **en_or, *qwen4_mtp_.eh_proj_e.buf, **ep_or,
-                               {.M = 1u, .N = H, .K = H, .trans_b = true, .b_dtype = qwen4_mtp_.eh_proj_e.dtype}))) return s1;
-        if (!(s1 = dev.op_hc_enter(s, **ep_or, **ew_or, {.tokens = 1u, .hidden_dim = H, .hc_count = HC}))) return s1;
-        if (!(s1 = dev.op_gemm(s, **hn_or, *qwen4_mtp_.eh_proj_h.buf, **rh_or,
-                               {.M = HC, .N = H, .K = H, .trans_b = true, .b_dtype = qwen4_mtp_.eh_proj_h.dtype}))) return s1;
-        if (!(s1 = dev.op_add(s, **rh_or, **ew_or, **rh_or, {.count = stream_dim}))) return s1;
+        std::size_t hw = std::thread::hardware_concurrency();
+#if defined(__linux__)
+        cpu_set_t cpuset;
+        CPU_ZERO(&cpuset);
+        if (sched_getaffinity(0, sizeof(cpuset), &cpuset) == 0) {
+            const int cnt = CPU_COUNT(&cpuset);
+            if (cnt > 0 && static_cast<std::size_t>(cnt) > hw) hw = static_cast<std::size_t>(cnt);
+        }
+#endif
+        if (hw >= 24u) return 20u;
+        return std::max<std::size_t>(4u, std::min<std::size_t>(hw > 0 ? hw : 16u, 20u));
+    }());
+    return pool;
+}
 
-        if (!(s1 = run_hc_read(dev, **rh_or, qwen4_mtp_.hc_attn, **x_or, inj_or->get(), 1u))) return s1;
-        if (!(s1 = dev.op_gemm(s, **x_or, *qwen4_mtp_.wq.buf, **qg_or,
-                               {.M = 1u, .N = 2u * Q_dim, .K = H, .trans_b = true, .b_dtype = qwen4_mtp_.wq.dtype}))) return s1;
-        if (!(s1 = dev.op_q_gate_split(s, **qg_or, **qb_or, **qgb_or,
-                                       {.tokens = 1u, .n_heads = cfg_.num_heads, .head_dim = hd}))) return s1;
-        if (!(s1 = dev.op_gemm(s, **x_or, *qwen4_mtp_.wk.buf, **kb_or,
-                               {.M = 1u, .N = kv_dim, .K = H, .trans_b = true, .b_dtype = qwen4_mtp_.wk.dtype}))) return s1;
-        if (!(s1 = dev.op_gemm(s, **x_or, *qwen4_mtp_.wv.buf, **vb_or,
-                               {.M = 1u, .N = kv_dim, .K = H, .trans_b = true, .b_dtype = qwen4_mtp_.wv.dtype}))) return s1;
-        if (!(s1 = dev.op_qk_norm_rope(s, **qb_or, **kb_or, qwen4_mtp_.q_norm.buf.get(), qwen4_mtp_.k_norm.buf.get(),
-                                       {.tokens = 1u, .n_q_heads = cfg_.num_heads, .n_kv_heads = n_kvh,
-                                        .head_dim = hd, .pos_offset = mtp_pos, .theta = cfg_.rope_theta,
-                                        .eps = cfg_.rms_norm_eps, .neox_style = cfg_.rope_neox,
-                                        .add_one = cfg_.rms_norm_add_one, .rope_dim = cfg_.rope_dim}))) return s1;
-        if (!(s1 = dev.op_kv_store(s, **kb_or, **vb_or, *qwen4_mtp_.kv_k, *qwen4_mtp_.kv_v,
+// Replay or capture a single-slot CUDA decode graph with standard state transitions (0=cold, 1=capture, 2=ready, 3=disabled).
+template <typename BodyFn>
+Status run_or_capture_single_graph(Device& dev, uint32_t pos, uint32_t slot,
+                                   bool can_graph, int& graph_state,
+                                   const char* capture_log_msg,
+                                   BodyFn&& body) {
+    if (can_graph && graph_state == 2) {
+        return dev.launch_decode_graph(pos, slot);
+    }
+    if (can_graph && graph_state == 1) {
+        if (dev.begin_decode_graph_capture(pos, slot).is_ok()) {
+            Status cg = body();
+            Status eg = dev.end_decode_graph_capture(slot);
+            if (cg.is_ok() && eg.is_ok()) {
+                graph_state = 2;
+                if (capture_log_msg) SI_LOG_INFO("%s", capture_log_msg);
+                return dev.launch_decode_graph(pos, slot);
+            }
+            graph_state = 3;
+        } else {
+            graph_state = 3;
+        }
+    }
+    Status st = body();
+    if (!st) return st;
+    if (can_graph && graph_state == 0) graph_state = 1;
+    return Status::ok();
+}
+
+} // namespace
+
+struct Qwen4MtpRunner {
+    using DeviceScratch = TransformerModel::DeviceScratch;
+    TransformerModel& m;
+
+    // Dequantize + scale host-resident embeddings (or upload token IDs + op_embedding) into dst_buf.
+    Status stage_token_embeddings(Device& dev, Stream& s, DeviceScratch& sc,
+                                  std::span<const int32_t> tokens,
+                                  Buffer* dst_buf, const BufferPtr& pin_buf,
+                                  bool allow_async, bool run_device_embedding) const {
+        const uint32_t n = static_cast<uint32_t>(tokens.size());
+        const uint32_t H = m.cfg_.hidden_size;
+        const std::size_t h_bytes = static_cast<std::size_t>(n) * H * sizeof(float);
+        Status st = Status::ok();
+        if (m.host_tok_embd_.valid()) {
+            const bool use_pin = (pin_buf && pin_buf->host_ptr() && pin_buf->size_bytes() >= h_bytes);
+            std::vector<float> emb_fb;
+            float* ep = use_pin ? static_cast<float*>(pin_buf->host_ptr())
+                                : (emb_fb.assign(static_cast<std::size_t>(n) * H, 0.0f), emb_fb.data());
+            const auto* tb = static_cast<const uint8_t*>(m.host_tok_embd_.data);
+            const float escale = m.host_tok_embd_scale_ * m.cfg_.embedding_scale;
+            for (uint32_t t = 0u; t < n; ++t) {
+                const int32_t tid = tokens[t];
+                float* row_out = ep + static_cast<std::size_t>(t) * H;
+                if (tid >= 0 && static_cast<uint64_t>(tid) < m.host_tok_embd_.num_rows) {
+                    dequantize_row(m.host_tok_embd_.dtype,
+                                   tb + static_cast<uint64_t>(tid) * m.host_tok_embd_.row_bytes,
+                                   row_out, H);
+                    if (escale != 1.0f) {
+                        for (uint32_t d = 0u; d < H; ++d) row_out[d] *= escale;
+                    }
+                } else if (use_pin) {
+                    std::memset(row_out, 0, static_cast<std::size_t>(H) * sizeof(float));
+                }
+            }
+            if (use_pin && allow_async) {
+                return dev.copy_to_device_async(s, *dst_buf, 0, ep, h_bytes);
+            }
+            return dev.copy_to_device(*dst_buf, 0, ep, h_bytes);
+        }
+        auto ids_or = m.ensure_scratch(dev, sc.ids, static_cast<std::size_t>(n) * sizeof(int32_t));
+        if (!ids_or) return ids_or.status();
+        if (!(st = dev.copy_to_device(**ids_or, 0, tokens.data(), static_cast<std::size_t>(n) * sizeof(int32_t)))) return st;
+        if (!run_device_embedding) return Status::ok();
+        return dev.op_embedding(s, *m.token_embd_.buf, **ids_or, *dst_buf,
+                                {.tokens = n, .hidden_dim = H, .vocab_size = m.cfg_.vocab_size,
+                                 .weight_dtype = m.token_embd_.dtype,
+                                 .scale = m.token_embd_.tensor_scale * m.cfg_.embedding_scale});
+    }
+
+    // Shared MTP block entry projection: hnorm(h_src), enorm(e_raw), eh_proj_e + eh_proj_h -> res_hc -> hc_attn read.
+    Status run_mtp_entry_proj(Device& dev, Stream& s, const Buffer& h_src, const Buffer& e_raw,
+                              Buffer& hn_buf, Buffer& en_buf, Buffer& ep_buf, Buffer& ew_buf,
+                              Buffer& rh_buf, Buffer& x_buf, Buffer* inj_buf, uint32_t n) const {
+        const uint32_t H = m.cfg_.hidden_size;
+        const uint32_t HC = m.cfg_.hc_count;
+        const uint32_t stream_dim = HC * H;
+        auto& mtp = m.qwen4_mtp_;
+        Status st = Status::ok();
+        if (mtp_grouped_hnorm_enabled()) {
+            if (!(st = dev.op_hc_norm(s, h_src, *mtp.hnorm.buf, hn_buf,
+                                      {.tokens = n, .hidden_dim = H, .hc_count = HC,
+                                       .eps = m.cfg_.rms_norm_eps, .add_one = m.cfg_.rms_norm_add_one}))) return st;
+        } else {
+            if (!(st = dev.op_rmsnorm(s, h_src, *mtp.hnorm.buf, hn_buf,
+                                      {.rows = n, .cols = stream_dim, .eps = m.cfg_.rms_norm_eps,
+                                       .add_one = m.cfg_.rms_norm_add_one}))) return st;
+        }
+        if (!(st = dev.op_rmsnorm(s, e_raw, *mtp.enorm.buf, en_buf,
+                                  {.rows = n, .cols = H, .eps = m.cfg_.rms_norm_eps,
+                                   .add_one = m.cfg_.rms_norm_add_one}))) return st;
+        if (!(st = dev.op_gemm(s, en_buf, *mtp.eh_proj_e.buf, ep_buf,
+                               {.M = n, .N = H, .K = H, .trans_b = true, .b_dtype = mtp.eh_proj_e.dtype}))) return st;
+        if (!(st = dev.op_hc_enter(s, ep_buf, ew_buf, {.tokens = n, .hidden_dim = H, .hc_count = HC}))) return st;
+        if (!(st = dev.op_gemm(s, hn_buf, *mtp.eh_proj_h.buf, rh_buf,
+                               {.M = n * HC, .N = H, .K = H, .trans_b = true, .b_dtype = mtp.eh_proj_h.dtype}))) return st;
+        if (!(st = dev.op_add(s, rh_buf, ew_buf, rh_buf, {.count = n * stream_dim}))) return st;
+        return m.run_hc_read(dev, rh_buf, mtp.hc_attn, x_buf, inj_buf, n);
+    }
+
+    // Shared M=1 draft attention + HC residual + FFN HC read + MoE router logits.
+    Status run_draft_attn_and_router(Device& dev, Stream& s, DeviceScratch& sc, uint32_t mtp_pos) const {
+        const uint32_t H = m.cfg_.hidden_size;
+        const uint32_t Q_dim = m.cfg_.num_heads * m.cfg_.head_dim;
+        const uint32_t n_kvh = m.cfg_.num_kv_heads;
+        const uint32_t hd = m.cfg_.head_dim;
+        const uint32_t kv_dim = n_kvh * hd;
+        const uint32_t E = m.cfg_.num_experts;
+        auto& mtp = m.qwen4_mtp_;
+        Status st = Status::ok();
+
+        if (!(st = run_mtp_entry_proj(dev, s, *mtp.h_carry, *mtp.e_raw_b,
+                                      *mtp.h_norm_b, *mtp.e_norm_b, *mtp.e_proj_b,
+                                      *mtp.e_wide_b, *mtp.res_hc_b, *sc.norm, sc.hc_inj.get(), 1u))) return st;
+        if (!(st = dev.op_gemm(s, *sc.norm, *mtp.wq.buf, *sc.gdn_qkvz,
+                               {.M = 1u, .N = 2u * Q_dim, .K = H, .trans_b = true, .b_dtype = mtp.wq.dtype}))) return st;
+        if (!(st = dev.op_q_gate_split(s, *sc.gdn_qkvz, *sc.q, *sc.q_gate,
+                                       {.tokens = 1u, .n_heads = m.cfg_.num_heads, .head_dim = hd}))) return st;
+        if (!(st = dev.op_gemm(s, *sc.norm, *mtp.wk.buf, *sc.k,
+                               {.M = 1u, .N = kv_dim, .K = H, .trans_b = true, .b_dtype = mtp.wk.dtype}))) return st;
+        if (!(st = dev.op_gemm(s, *sc.norm, *mtp.wv.buf, *sc.v,
+                               {.M = 1u, .N = kv_dim, .K = H, .trans_b = true, .b_dtype = mtp.wv.dtype}))) return st;
+        if (!(st = dev.op_qk_norm_rope(s, *sc.q, *sc.k, mtp.q_norm.buf.get(), mtp.k_norm.buf.get(),
+                                       {.tokens = 1u, .n_q_heads = m.cfg_.num_heads, .n_kv_heads = n_kvh,
+                                        .head_dim = hd, .pos_offset = mtp_pos, .theta = m.cfg_.rope_theta,
+                                        .eps = m.cfg_.rms_norm_eps, .neox_style = m.cfg_.rope_neox,
+                                        .add_one = m.cfg_.rms_norm_add_one, .rope_dim = m.cfg_.rope_dim}))) return st;
+        if (!(st = dev.op_kv_store(s, *sc.k, *sc.v, *mtp.kv_k, *mtp.kv_v,
                                    {.seq_q = 1u, .n_kv_heads = n_kvh, .head_dim = hd,
-                                    .dst_pos_offset = mtp_pos, .kv_dtype = qwen4_mtp_.kv_dtype}))) return s1;
-        if (!(s1 = dev.op_attention(s, **qb_or, *qwen4_mtp_.kv_k, *qwen4_mtp_.kv_v, **ao_or,
+                                    .dst_pos_offset = mtp_pos, .kv_dtype = mtp.kv_dtype}))) return st;
+        if (!(st = dev.op_attention(s, *sc.q, *mtp.kv_k, *mtp.kv_v, *sc.gdn_out,
                                     {.seq_q = 1u, .seq_kv = mtp_pos + 1u,
-                                     .n_heads = cfg_.num_heads, .n_kv_heads = n_kvh, .head_dim = hd,
+                                     .n_heads = m.cfg_.num_heads, .n_kv_heads = n_kvh, .head_dim = hd,
                                      .pos_offset = mtp_pos, .scale = 0.0f, .causal = true,
-                                     .sliding_window = 0u, .logit_softcap = cfg_.attn_logit_softcapping,
-                                     .kv_dtype = qwen4_mtp_.kv_dtype}))) return s1;
-        if (!(s1 = dev.op_sigmoid_mul(s, **qgb_or, **ao_or, {.rows = 1u, .cols = Q_dim, .scalar_gate = false}))) return s1;
-        if (!(s1 = dev.op_gemm(s, **ao_or, *qwen4_mtp_.wo.buf, **po_or,
-                               {.M = 1u, .N = H, .K = Q_dim, .trans_b = true, .b_dtype = qwen4_mtp_.wo.dtype}))) return s1;
-        if (!(s1 = run_hc_write(dev, **po_or, **inj_or, **rh_or, 1u))) return s1;
+                                     .sliding_window = 0u, .logit_softcap = m.cfg_.attn_logit_softcapping,
+                                     .kv_dtype = mtp.kv_dtype}))) return st;
+        if (!(st = dev.op_sigmoid_mul(s, *sc.q_gate, *sc.gdn_out, {.rows = 1u, .cols = Q_dim, .scalar_gate = false}))) return st;
+        if (!(st = dev.op_gemm(s, *sc.gdn_out, *mtp.wo.buf, *sc.proj_out,
+                               {.M = 1u, .N = H, .K = Q_dim, .trans_b = true, .b_dtype = mtp.wo.dtype}))) return st;
+        if (!(st = m.run_hc_write(dev, *sc.proj_out, *sc.hc_inj, *mtp.res_hc_b, 1u))) return st;
+        if (!(st = m.run_hc_read(dev, *mtp.res_hc_b, mtp.hc_ffn, *sc.norm, sc.hc_inj.get(), 1u))) return st;
+        return dev.op_gemm(s, *sc.norm, *mtp.moe_router.buf, *sc.moe_logits,
+                           {.M = 1u, .N = E, .K = H, .trans_b = true, .b_dtype = mtp.moe_router.dtype});
+    }
 
-        if (!(s1 = run_hc_read(dev, **rh_or, qwen4_mtp_.hc_ffn, **x_or, inj_or->get(), 1u))) return s1;
-        if (!(s1 = dev.op_gemm(s, **x_or, *qwen4_mtp_.moe_router.buf, **rl_or,
-                               {.M = 1u, .N = E, .K = H, .trans_b = true, .b_dtype = qwen4_mtp_.moe_router.dtype}))) return s1;
-        if (have_pins) {
-            if (!(s1 = dev.copy_from_device_async(s, rl_p, **rl_or, 0, static_cast<std::size_t>(E) * sizeof(float)))) return s1;
-            if (!(s1 = dev.copy_from_device_async(s, x_p, **x_or, 0, h_bytes))) return s1;
-        }
-        return Status::ok();
-    };
-
-    auto run_shexp_async = [&]() -> Status {
+    Status run_draft_shexp(Device& dev, Stream& s, DeviceScratch& sc, bool has_shexp, uint32_t sff) const {
         if (!has_shexp) return Status::ok();
-        Status s1 = Status::ok();
-        if (!(s1 = dev.op_gemm(s, **x_or, *qwen4_mtp_.shexp_gate.buf, *sc.shexp_gate,
-                               {.M = 1u, .N = sff, .K = H, .trans_b = true, .b_dtype = qwen4_mtp_.shexp_gate.dtype}))) return s1;
-        if (!(s1 = dev.op_gemm(s, **x_or, *qwen4_mtp_.shexp_up.buf, *sc.shexp_up,
-                               {.M = 1u, .N = sff, .K = H, .trans_b = true, .b_dtype = qwen4_mtp_.shexp_up.dtype}))) return s1;
-        if (!(s1 = dev.op_silu_mul(s, *sc.shexp_gate, *sc.shexp_up, *sc.shexp_act,
-                                   {.count = sff, .gelu = cfg_.use_gelu}))) return s1;
-        if (!(s1 = dev.op_gemm(s, *sc.shexp_act, *qwen4_mtp_.shexp_down.buf, *qwen4_mtp_.shexp_out_b,
-                               {.M = 1u, .N = H, .K = sff, .trans_b = true, .b_dtype = qwen4_mtp_.shexp_down.dtype}))) return s1;
-        if (qwen4_mtp_.shexp_gate_inp.buf) {
-            if (!(s1 = dev.op_gemm(s, **x_or, *qwen4_mtp_.shexp_gate_inp.buf, *sc.shexp_sg,
-                                   {.M = 1u, .N = 1u, .K = H, .trans_b = true, .b_dtype = qwen4_mtp_.shexp_gate_inp.dtype}))) return s1;
-            if (!(s1 = dev.op_sigmoid_mul(s, *sc.shexp_sg, *qwen4_mtp_.shexp_out_b,
-                                          {.rows = 1u, .cols = H, .scalar_gate = true}))) return s1;
+        const uint32_t H = m.cfg_.hidden_size;
+        auto& mtp = m.qwen4_mtp_;
+        Status st = Status::ok();
+        if (!(st = dev.op_gemm(s, *sc.norm, *mtp.shexp_gate.buf, *sc.shexp_gate,
+                               {.M = 1u, .N = sff, .K = H, .trans_b = true, .b_dtype = mtp.shexp_gate.dtype}))) return st;
+        if (!(st = dev.op_gemm(s, *sc.norm, *mtp.shexp_up.buf, *sc.shexp_up,
+                               {.M = 1u, .N = sff, .K = H, .trans_b = true, .b_dtype = mtp.shexp_up.dtype}))) return st;
+        if (!(st = dev.op_silu_mul(s, *sc.shexp_gate, *sc.shexp_up, *sc.shexp_act,
+                                   {.count = sff, .gelu = m.cfg_.use_gelu}))) return st;
+        if (!(st = dev.op_gemm(s, *sc.shexp_act, *mtp.shexp_down.buf, *mtp.shexp_out_b,
+                               {.M = 1u, .N = H, .K = sff, .trans_b = true, .b_dtype = mtp.shexp_down.dtype}))) return st;
+        if (mtp.shexp_gate_inp.buf) {
+            if (!(st = dev.op_gemm(s, *sc.norm, *mtp.shexp_gate_inp.buf, *sc.shexp_sg,
+                                   {.M = 1u, .N = 1u, .K = H, .trans_b = true, .b_dtype = mtp.shexp_gate_inp.dtype}))) return st;
+            if (!(st = dev.op_sigmoid_mul(s, *sc.shexp_sg, *mtp.shexp_out_b,
+                                          {.rows = 1u, .cols = H, .scalar_gate = true}))) return st;
         }
         return Status::ok();
-    };
+    }
 
-    auto run_part2 = [&]() -> Status {
-        Status s1 = Status::ok();
+    Status run_draft_epilogue(Device& dev, Stream& s, DeviceScratch& sc, bool has_shexp, std::size_t st_bytes) const {
+        const uint32_t H = m.cfg_.hidden_size;
+        auto& mtp = m.qwen4_mtp_;
+        Status st = Status::ok();
         if (has_shexp) {
-            if (!(s1 = dev.op_add(s, **mo_or, *qwen4_mtp_.shexp_out_b, **mo_or, {.count = H}))) return s1;
+            if (!(st = dev.op_add(s, *sc.moe_out, *mtp.shexp_out_b, *sc.moe_out, {.count = H}))) return st;
         }
-        if (!(s1 = run_hc_write(dev, **mo_or, **inj_or, **rh_or, 1u))) return s1;
-        if (!(s1 = dev.copy_buffer(s, **rh_or, 0, *qwen4_mtp_.h_carry, 0, st_bytes))) return s1;
-        if (!(s1 = run_hc_read(dev, **rh_or, qwen4_mtp_.hc_head, **vn_or, nullptr, 1u))) return s1;
-        if (qwen4_mtp_.dhead_1bit_ready) {
-            return dev.op_draft_head_1bit_argmax_launch(s, **vn_or, *qwen4_mtp_.dhead_signs, *qwen4_mtp_.dhead_scales,
-                                                        *lm_head_.buf, lm_head_.dtype, qwen4_mtp_.dhead_vocab, H);
+        if (!(st = m.run_hc_write(dev, *sc.moe_out, *sc.hc_inj, *mtp.res_hc_b, 1u))) return st;
+        if (!(st = dev.copy_buffer(s, *mtp.res_hc_b, 0, *mtp.h_carry, 0, st_bytes))) return st;
+        if (!(st = m.run_hc_read(dev, *mtp.res_hc_b, mtp.hc_head, *mtp.verify_norm, nullptr, 1u))) return st;
+        if (mtp.dhead_1bit_ready) {
+            return dev.op_draft_head_1bit_argmax_launch(s, *mtp.verify_norm, *mtp.dhead_signs, *mtp.dhead_scales,
+                                                        *m.lm_head_.buf, m.lm_head_.dtype, mtp.dhead_vocab, H);
         }
-        auto vl_or = ensure_scratch(dev, qwen4_mtp_.verify_logits, static_cast<std::size_t>(cfg_.vocab_size) * sizeof(float));
+        auto vl_or = m.ensure_scratch(dev, mtp.verify_logits, static_cast<std::size_t>(m.cfg_.vocab_size) * sizeof(float));
         if (!vl_or) return Status::out_of_memory("MTP draft_step logits scratch failed");
-        if (!(s1 = dev.op_gemm(s, **vn_or, *lm_head_.buf, **vl_or,
-                               {.M = 1u, .N = cfg_.vocab_size, .K = H, .trans_b = true,
-                                .alpha = lm_head_.tensor_scale * cfg_.output_multiplier, .b_dtype = lm_head_.dtype}))) return s1;
-        return dev.op_argmax_batch_launch(s, **vl_or, 1u, cfg_.vocab_size);
-    };
-
-    // Ultra-fast 100%-GPU Single-CUDA-Graph Draft Path (ZERO D2H sync, ZERO CPU MoE, ~0.16ms/draft!)
-    if (qwen4_mtp_.gpu_gate_exps.buf && qwen4_mtp_.gpu_up_exps.buf && qwen4_mtp_.gpu_down_exps.buf) {
-        auto run_full_gpu_draft = [&]() -> Status {
-            Status s1 = Status::ok();
-            if (grouped_hnorm) {
-                if (!(s1 = dev.op_hc_norm(s, *qwen4_mtp_.h_carry, *qwen4_mtp_.hnorm.buf, **hn_or,
-                                          {.tokens = 1u, .hidden_dim = H, .hc_count = HC,
-                                           .eps = cfg_.rms_norm_eps, .add_one = cfg_.rms_norm_add_one}))) return s1;
-            } else {
-                if (!(s1 = dev.op_rmsnorm(s, *qwen4_mtp_.h_carry, *qwen4_mtp_.hnorm.buf, **hn_or,
-                                          {.rows = 1u, .cols = stream_dim, .eps = cfg_.rms_norm_eps,
-                                           .add_one = cfg_.rms_norm_add_one}))) return s1;
-            }
-            if (!(s1 = dev.op_rmsnorm(s, **er_or, *qwen4_mtp_.enorm.buf, **en_or,
-                                      {.rows = 1u, .cols = H, .eps = cfg_.rms_norm_eps,
-                                       .add_one = cfg_.rms_norm_add_one}))) return s1;
-            if (!(s1 = dev.op_gemm(s, **en_or, *qwen4_mtp_.eh_proj_e.buf, **ep_or,
-                                   {.M = 1u, .N = H, .K = H, .trans_b = true, .b_dtype = qwen4_mtp_.eh_proj_e.dtype}))) return s1;
-            if (!(s1 = dev.op_hc_enter(s, **ep_or, **ew_or, {.tokens = 1u, .hidden_dim = H, .hc_count = HC}))) return s1;
-            if (!(s1 = dev.op_gemm(s, **hn_or, *qwen4_mtp_.eh_proj_h.buf, **rh_or,
-                                   {.M = HC, .N = H, .K = H, .trans_b = true, .b_dtype = qwen4_mtp_.eh_proj_h.dtype}))) return s1;
-            if (!(s1 = dev.op_add(s, **rh_or, **ew_or, **rh_or, {.count = stream_dim}))) return s1;
-
-            if (!(s1 = run_hc_read(dev, **rh_or, qwen4_mtp_.hc_attn, **x_or, inj_or->get(), 1u))) return s1;
-            if (!(s1 = dev.op_gemm(s, **x_or, *qwen4_mtp_.wq.buf, **qg_or,
-                                   {.M = 1u, .N = 2u * Q_dim, .K = H, .trans_b = true, .b_dtype = qwen4_mtp_.wq.dtype}))) return s1;
-            if (!(s1 = dev.op_q_gate_split(s, **qg_or, **qb_or, **qgb_or,
-                                           {.tokens = 1u, .n_heads = cfg_.num_heads, .head_dim = hd}))) return s1;
-            if (!(s1 = dev.op_gemm(s, **x_or, *qwen4_mtp_.wk.buf, **kb_or,
-                                   {.M = 1u, .N = kv_dim, .K = H, .trans_b = true, .b_dtype = qwen4_mtp_.wk.dtype}))) return s1;
-            if (!(s1 = dev.op_gemm(s, **x_or, *qwen4_mtp_.wv.buf, **vb_or,
-                                   {.M = 1u, .N = kv_dim, .K = H, .trans_b = true, .b_dtype = qwen4_mtp_.wv.dtype}))) return s1;
-            if (!(s1 = dev.op_qk_norm_rope(s, **qb_or, **kb_or, qwen4_mtp_.q_norm.buf.get(), qwen4_mtp_.k_norm.buf.get(),
-                                           {.tokens = 1u, .n_q_heads = cfg_.num_heads, .n_kv_heads = n_kvh,
-                                            .head_dim = hd, .pos_offset = mtp_pos, .theta = cfg_.rope_theta,
-                                            .eps = cfg_.rms_norm_eps, .neox_style = cfg_.rope_neox,
-                                            .add_one = cfg_.rms_norm_add_one, .rope_dim = cfg_.rope_dim}))) return s1;
-            if (!(s1 = dev.op_kv_store(s, **kb_or, **vb_or, *qwen4_mtp_.kv_k, *qwen4_mtp_.kv_v,
-                                       {.seq_q = 1u, .n_kv_heads = n_kvh, .head_dim = hd,
-                                        .dst_pos_offset = mtp_pos, .kv_dtype = qwen4_mtp_.kv_dtype}))) return s1;
-            if (!(s1 = dev.op_attention(s, **qb_or, *qwen4_mtp_.kv_k, *qwen4_mtp_.kv_v, **ao_or,
-                                        {.seq_q = 1u, .seq_kv = mtp_pos + 1u,
-                                         .n_heads = cfg_.num_heads, .n_kv_heads = n_kvh, .head_dim = hd,
-                                         .pos_offset = mtp_pos, .scale = 0.0f, .causal = true,
-                                         .sliding_window = 0u, .logit_softcap = cfg_.attn_logit_softcapping,
-                                         .kv_dtype = qwen4_mtp_.kv_dtype}))) return s1;
-            if (!(s1 = dev.op_sigmoid_mul(s, **qgb_or, **ao_or, {.rows = 1u, .cols = Q_dim, .scalar_gate = false}))) return s1;
-            if (!(s1 = dev.op_gemm(s, **ao_or, *qwen4_mtp_.wo.buf, **po_or,
-                                   {.M = 1u, .N = H, .K = Q_dim, .trans_b = true, .b_dtype = qwen4_mtp_.wo.dtype}))) return s1;
-            if (!(s1 = run_hc_write(dev, **po_or, **inj_or, **rh_or, 1u))) return s1;
-
-            if (!(s1 = run_hc_read(dev, **rh_or, qwen4_mtp_.hc_ffn, **x_or, inj_or->get(), 1u))) return s1;
-            if (!(s1 = dev.op_gemm(s, **x_or, *qwen4_mtp_.moe_router.buf, **rl_or,
-                                   {.M = 1u, .N = E, .K = H, .trans_b = true, .b_dtype = qwen4_mtp_.moe_router.dtype}))) return s1;
-            const MoeFusedParams mp_d{
-                .M = 1u, .H = H, .FF = FF, .num_experts = E, .top_k = K_top,
-                .norm_topk_prob = cfg_.norm_topk_prob, .gelu = cfg_.use_gelu,
-                .gate_dtype = qwen4_mtp_.gpu_gate_exps.dtype,
-                .up_dtype   = qwen4_mtp_.gpu_up_exps.dtype,
-                .down_dtype = qwen4_mtp_.gpu_down_exps.dtype,
-            };
-            if (!(s1 = dev.op_moe_fused_ffn(s, **x_or, **rl_or,
-                                            *qwen4_mtp_.gpu_gate_exps.buf, *qwen4_mtp_.gpu_up_exps.buf,
-                                            *qwen4_mtp_.gpu_down_exps.buf, **mo_or, mp_d))) return s1;
-            if (!(s1 = run_shexp_async())) return s1;
-            return run_part2();
-        };
-
-        const bool can_g = dev.supports_decode_graph() && (stats_.mtp_verify_steps >= 2u);
-        bool ran_g = false;
-        if (can_g && qwen4_mtp_.draft_graph_state == 2) {
-            if (!(st = dev.launch_decode_graph(mtp_pos, 2u))) return st;
-            ran_g = true;
-        } else if (can_g && qwen4_mtp_.draft_graph_state == 1) {
-            if (dev.begin_decode_graph_capture(mtp_pos, 2u).is_ok()) {
-                Status cg = run_full_gpu_draft();
-                Status eg = dev.end_decode_graph_capture(2u);
-                if (cg.is_ok() && eg.is_ok()) {
-                    qwen4_mtp_.draft_graph_state = 2;
-                    SI_LOG_INFO("MTP Full-GPU Draft CUDA graph captured (single slot 2, 0 CPU sync!)");
-                    if (!(st = dev.launch_decode_graph(mtp_pos, 2u))) return st;
-                    ran_g = true;
-                } else {
-                    qwen4_mtp_.draft_graph_state = 3;
-                }
-            } else {
-                qwen4_mtp_.draft_graph_state = 3;
-            }
-        }
-        if (!ran_g) {
-            if (!(st = run_full_gpu_draft())) return st;
-            if (can_g && qwen4_mtp_.draft_graph_state == 0) qwen4_mtp_.draft_graph_state = 1;
-        }
-        int32_t best_tok = 0;
-        if (!(st = dev.read_argmax_results(s, &best_tok, 1u))) return st;
-        if (&h_out != qwen4_mtp_.h_carry.get()) {
-            if (!(st = dev.copy_buffer(s, *qwen4_mtp_.h_carry, 0, h_out, 0, st_bytes))) return st;
-        }
-        return best_tok;
+        if (!(st = dev.op_gemm(s, *mtp.verify_norm, *m.lm_head_.buf, **vl_or,
+                               {.M = 1u, .N = m.cfg_.vocab_size, .K = H, .trans_b = true,
+                                .alpha = m.lm_head_.tensor_scale * m.cfg_.output_multiplier,
+                                .b_dtype = m.lm_head_.dtype}))) return st;
+        return dev.op_argmax_batch_launch(s, **vl_or, 1u, m.cfg_.vocab_size);
     }
 
-    const bool can_graph_draft = have_pins && dev.supports_decode_graph() && qwen4_mtp_.dhead_1bit_ready && (stats_.mtp_verify_steps >= 2u);
-    bool ran_p1_graph = false;
-    if (can_graph_draft && qwen4_mtp_.draft_graph_state == 2) {
-        if (!(st = dev.launch_decode_graph(mtp_pos, 2u))) return st;
-        ran_p1_graph = true;
-    } else if (can_graph_draft && qwen4_mtp_.draft_graph_state == 1) {
-        if (dev.begin_decode_graph_capture(mtp_pos, 2u).is_ok()) {
-            Status c1 = run_part1();
-            Status e1 = dev.end_decode_graph_capture(2u);
-            if (c1.is_ok() && e1.is_ok()) {
-                if (!(st = dev.launch_decode_graph(mtp_pos, 2u))) return st;
-                ran_p1_graph = true;
-            } else {
-                qwen4_mtp_.draft_graph_state = 3;
-            }
-        } else {
-            qwen4_mtp_.draft_graph_state = 3;
-        }
-    }
-    if (!ran_p1_graph) {
-        if (!(st = run_part1())) return st;
-        if (!have_pins) {
-            if (!(st = dev.copy_from_device(rl_p, **rl_or, 0, static_cast<std::size_t>(E) * sizeof(float)))) return st;
-            if (!(st = dev.copy_from_device(x_p, **x_or, 0, h_bytes))) return st;
-        }
-    }
-    if (have_pins) {
-        if (!(st = s.synchronize())) return st;
-    }
+    // Softmax top-K routing + parallel CPU AVX-VNNI Q4_0 (or generic quant) top-K MoE for hybrid MTP draft.
+    void run_draft_cpu_moe(const float* rl_p, const float* x_p, float* out_p, uint32_t FF) const {
+        const uint32_t H = m.cfg_.hidden_size;
+        const uint32_t E = m.cfg_.num_experts;
+        const uint32_t K_top = m.cfg_.num_experts_per_tok;
+        const bool use_gelu = m.cfg_.use_gelu;
+        const auto& mtp = m.qwen4_mtp_;
 
-    // Launch GPU shared expert (slot 4 graph when captured!) asynchronously while 14700K crunches top-8 Q4_0 experts!
-    if (has_shexp) {
-        if (can_graph_draft && qwen4_mtp_.draft_graph_state == 2) {
-            if (!(st = dev.launch_decode_graph(mtp_pos, 4u))) return st;
-        } else if (can_graph_draft && qwen4_mtp_.draft_graph_state == 1 && ran_p1_graph) {
-            if (dev.begin_decode_graph_capture(mtp_pos, 4u).is_ok()) {
-                Status c4 = run_shexp_async();
-                Status e4 = dev.end_decode_graph_capture(4u);
-                if (c4.is_ok() && e4.is_ok()) {
-                    if (!(st = dev.launch_decode_graph(mtp_pos, 4u))) return st;
-                } else {
-                    qwen4_mtp_.draft_graph_state = 3;
-                    if (!(st = run_shexp_async())) return st;
-                }
-            } else {
-                qwen4_mtp_.draft_graph_state = 3;
-                if (!(st = run_shexp_async())) return st;
-            }
-        } else {
-            if (!(st = run_shexp_async())) return st;
-        }
-    }
-
-    // Softmax top-K routing + parallel 20-thread 14700K AVX-VNNI top-8 Q4_0 MoE (~14.1 MB -> ~0.16ms!)
-    {
         float max_l = rl_p[0];
         for (uint32_t e = 1u; e < E; ++e) max_l = std::max(max_l, rl_p[e]);
         double exp_sum = 0.0;
@@ -1126,40 +894,23 @@ StatusOr<int32_t> TransformerModel::mtp_draft_step(const Buffer& h_in, int32_t t
             tws[k] = scored[k].first / static_cast<float>(std::max(exp_sum, 1e-12));
             w_sum += tws[k];
         }
-        if (cfg_.norm_topk_prob && w_sum > 1e-6f) {
+        if (m.cfg_.norm_topk_prob && w_sum > 1e-6f) {
             for (uint32_t k = 0u; k < K_top; ++k) tws[k] /= w_sum;
         }
 
-        static ThreadPool mtp_pool([]() -> std::size_t {
-            if (const char* env_t = std::getenv("SI_MTP_THREADS")) {
-                const long v = std::strtol(env_t, nullptr, 10);
-                if (v > 0) return static_cast<std::size_t>(v);
-            }
-            std::size_t hw = std::thread::hardware_concurrency();
-#if defined(__linux__)
-            cpu_set_t cpuset;
-            CPU_ZERO(&cpuset);
-            if (sched_getaffinity(0, sizeof(cpuset), &cpuset) == 0) {
-                const int cnt = CPU_COUNT(&cpuset);
-                if (cnt > 0 && static_cast<std::size_t>(cnt) > hw) hw = static_cast<std::size_t>(cnt);
-            }
-#endif
-            if (hw >= 24u) return 20u;
-            return std::max<std::size_t>(4u, std::min<std::size_t>(hw > 0 ? hw : 16u, 20u));
-        }());
-        const DType gt_dt = qwen4_mtp_.host_gate_exps.dtype;
-        const DType up_dt = qwen4_mtp_.host_up_exps.dtype;
-        const DType dn_dt = qwen4_mtp_.host_down_exps.dtype;
-        const std::size_t gt_rb = qwen4_mtp_.host_gate_exps.row_bytes;
-        const std::size_t up_rb = qwen4_mtp_.host_up_exps.row_bytes;
-        const std::size_t dn_rb = qwen4_mtp_.host_down_exps.row_bytes;
-        const std::size_t gt_eb = qwen4_mtp_.host_gate_exps.exp_bytes;
-        const std::size_t up_eb = qwen4_mtp_.host_up_exps.exp_bytes;
-        const std::size_t dn_eb = qwen4_mtp_.host_down_exps.exp_bytes;
-        const uint8_t* gt_base = qwen4_mtp_.host_gate_exps.data;
-        const uint8_t* up_base = qwen4_mtp_.host_up_exps.data;
-        const uint8_t* dn_base = qwen4_mtp_.host_down_exps.data;
-        const bool use_gelu = cfg_.use_gelu;
+        ThreadPool& pool = mtp_cpu_pool();
+        const DType gt_dt = mtp.host_gate_exps.dtype;
+        const DType up_dt = mtp.host_up_exps.dtype;
+        const DType dn_dt = mtp.host_down_exps.dtype;
+        const std::size_t gt_rb = mtp.host_gate_exps.row_bytes;
+        const std::size_t up_rb = mtp.host_up_exps.row_bytes;
+        const std::size_t dn_rb = mtp.host_down_exps.row_bytes;
+        const std::size_t gt_eb = mtp.host_gate_exps.exp_bytes;
+        const std::size_t up_eb = mtp.host_up_exps.exp_bytes;
+        const std::size_t dn_eb = mtp.host_down_exps.exp_bytes;
+        const uint8_t* gt_base = mtp.host_gate_exps.data;
+        const uint8_t* up_base = mtp.host_up_exps.data;
+        const uint8_t* dn_base = mtp.host_down_exps.data;
 
         if (gt_dt == DType::Q4_0 && up_dt == DType::Q4_0 && dn_dt == DType::Q4_0 &&
             (H & 31u) == 0u && (FF & 31u) == 0u) {
@@ -1173,7 +924,7 @@ StatusOr<int32_t> TransformerModel::mtp_draft_step(const Buffer& h_in, int32_t t
             const BlockQ8_1* xq_ptr = x_q8.data();
             BlockQ8_1* aq_ptr = act_q8.data();
 
-            mtp_pool.parallel_for(static_cast<std::size_t>(K_top) * nb_ff, [&](std::size_t b, std::size_t e) {
+            pool.parallel_for(static_cast<std::size_t>(K_top) * nb_ff, [&](std::size_t b, std::size_t e) {
                 float tmp32[32];
                 for (std::size_t bi = b; bi < e; ++bi) {
                     const uint32_t k   = static_cast<uint32_t>(bi / nb_ff);
@@ -1192,20 +943,14 @@ StatusOr<int32_t> TransformerModel::mtp_draft_step(const Buffer& h_in, int32_t t
                         vec_dot_q4_0_q8_1_x4(xq_ptr, gr0, gr0 + gt_rb, gr0 + 2u * gt_rb, gr0 + 3u * gt_rb, H, g4);
                         vec_dot_q4_0_q8_1_x4(xq_ptr, ur0, ur0 + up_rb, ur0 + 2u * up_rb, ur0 + 3u * up_rb, H, u4);
                         for (uint32_t q = 0u; q < 4u; ++q) {
-                            const float g = g4[q];
-                            if (use_gelu) {
-                                constexpr float kSqrt2OverPi = 0.7978845608028654f;
-                                tmp32[j + q] = 0.5f * g * (1.0f + std::tanh(kSqrt2OverPi * (g + 0.044715f * g * g * g))) * u4[q];
-                            } else {
-                                tmp32[j + q] = (g / (1.0f + std::exp(-g))) * u4[q];
-                            }
+                            tmp32[j + q] = mtp_act_gate_mul(g4[q], u4[q], use_gelu);
                         }
                     }
                     quantize_row_q8_1(tmp32, &aq_ptr[bi], 32u);
                 }
             });
 
-            mtp_pool.parallel_for(H >> 2u, [&](std::size_t bg, std::size_t eg) {
+            pool.parallel_for(H >> 2u, [&](std::size_t bg, std::size_t eg) {
                 for (std::size_t g = bg; g < eg; ++g) {
                     const std::size_t r = g << 2u;
                     float acc4[4] = {0.0f, 0.0f, 0.0f, 0.0f};
@@ -1228,175 +973,315 @@ StatusOr<int32_t> TransformerModel::mtp_draft_step(const Buffer& h_in, int32_t t
                     out_p[r + 2u] = acc4[2]; out_p[r + 3u] = acc4[3];
                 }
             });
-        } else {
-            static thread_local std::vector<float> act_f32;
-            act_f32.resize(static_cast<std::size_t>(K_top) * FF);
-            float* act_ptr = act_f32.data();
-            mtp_pool.parallel_for(static_cast<std::size_t>(K_top) * FF, [&](std::size_t b, std::size_t e) {
-                for (std::size_t idx = b; idx < e; ++idx) {
-                    const uint32_t k = static_cast<uint32_t>(idx / FF);
-                    const uint32_t r = static_cast<uint32_t>(idx % FF);
-                    const uint32_t eid = tids[k];
-                    const float g = vec_dot_quant_f32(gt_dt, x_p, gt_base + static_cast<std::size_t>(eid) * gt_eb + static_cast<std::size_t>(r) * gt_rb, H);
-                    const float u = vec_dot_quant_f32(up_dt, x_p, up_base + static_cast<std::size_t>(eid) * up_eb + static_cast<std::size_t>(r) * up_rb, H);
-                    if (use_gelu) {
-                        constexpr float kSqrt2OverPi = 0.7978845608028654f;
-                        act_ptr[idx] = 0.5f * g * (1.0f + std::tanh(kSqrt2OverPi * (g + 0.044715f * g * g * g))) * u;
-                    } else {
-                        act_ptr[idx] = (g / (1.0f + std::exp(-g))) * u;
-                    }
-                }
-            });
-            mtp_pool.parallel_for(H, [&](std::size_t br, std::size_t er) {
-                for (std::size_t r = br; r < er; ++r) {
-                    float acc = 0.0f;
-                    for (uint32_t k = 0u; k < K_top; ++k) {
-                        const uint32_t eid = tids[k];
-                        acc += tws[k] * vec_dot_quant_f32(dn_dt, act_ptr + static_cast<std::size_t>(k) * FF,
-                                                          dn_base + static_cast<std::size_t>(eid) * dn_eb + r * dn_rb, FF);
-                    }
-                    out_p[r] = acc;
-                }
-            });
+            return;
         }
+
+        static thread_local std::vector<float> act_f32;
+        act_f32.resize(static_cast<std::size_t>(K_top) * FF);
+        float* act_ptr = act_f32.data();
+        pool.parallel_for(static_cast<std::size_t>(K_top) * FF, [&](std::size_t b, std::size_t e) {
+            for (std::size_t idx = b; idx < e; ++idx) {
+                const uint32_t k = static_cast<uint32_t>(idx / FF);
+                const uint32_t r = static_cast<uint32_t>(idx % FF);
+                const uint32_t eid = tids[k];
+                const float g = vec_dot_quant_f32(gt_dt, x_p, gt_base + static_cast<std::size_t>(eid) * gt_eb + static_cast<std::size_t>(r) * gt_rb, H);
+                const float u = vec_dot_quant_f32(up_dt, x_p, up_base + static_cast<std::size_t>(eid) * up_eb + static_cast<std::size_t>(r) * up_rb, H);
+                act_ptr[idx] = mtp_act_gate_mul(g, u, use_gelu);
+            }
+        });
+        pool.parallel_for(H, [&](std::size_t br, std::size_t er) {
+            for (std::size_t r = br; r < er; ++r) {
+                float acc = 0.0f;
+                for (uint32_t k = 0u; k < K_top; ++k) {
+                    const uint32_t eid = tids[k];
+                    acc += tws[k] * vec_dot_quant_f32(dn_dt, act_ptr + static_cast<std::size_t>(k) * FF,
+                                                      dn_base + static_cast<std::size_t>(eid) * dn_eb + r * dn_rb, FF);
+                }
+                out_p[r] = acc;
+            }
+        });
     }
 
-    if (!(st = dev.copy_to_device(**mo_or, 0, out_p, h_bytes))) return st;
+    Status kv_prefill(const Buffer& h_wide, std::span<const int32_t> next_tokens, uint32_t mtp_pos_offset) const {
+        auto& mtp = m.qwen4_mtp_;
+        if (!mtp.active || !mtp.dev || next_tokens.empty()) return Status::ok();
+        Device& dev = *mtp.dev;
+        Stream& s = dev.default_stream();
+        auto& sc = m.scratch_for(dev);
+        const uint32_t H = m.cfg_.hidden_size;
+        const uint32_t HC = m.cfg_.hc_count;
+        const uint32_t stream_dim = HC * H;
+        const uint32_t n_kvh = m.cfg_.num_kv_heads;
+        const uint32_t hd = m.cfg_.head_dim;
+        const uint32_t kv_dim = n_kvh * hd;
+        const uint32_t total_n = static_cast<uint32_t>(next_tokens.size());
+        constexpr uint32_t kMaxChunk = 256u;
 
-    bool ran_p2_graph = false;
-    if (can_graph_draft && qwen4_mtp_.draft_graph_state == 2) {
-        if (!(st = dev.launch_decode_graph(mtp_pos, 3u))) return st;
-        ran_p2_graph = true;
-    } else if (can_graph_draft && qwen4_mtp_.draft_graph_state == 1 && ran_p1_graph) {
-        if (dev.begin_decode_graph_capture(mtp_pos, 3u).is_ok()) {
-            Status c2 = run_part2();
-            Status e2 = dev.end_decode_graph_capture(3u);
-            if (c2.is_ok() && e2.is_ok()) {
-                qwen4_mtp_.draft_graph_state = 2;
-                SI_LOG_INFO("MTP Draft CUDA graphs captured (slots 2/3/4)");
+        Status st = Status::ok();
+        for (uint32_t off = 0u; off < total_n; off += kMaxChunk) {
+            const uint32_t n = std::min<uint32_t>(kMaxChunk, total_n - off);
+            const std::size_t h_bytes = static_cast<std::size_t>(n) * H * sizeof(float);
+            const std::size_t st_bytes = static_cast<std::size_t>(n) * stream_dim * sizeof(float);
+
+            auto hn_or = m.ensure_scratch(dev, mtp.h_norm_b, st_bytes);
+            auto er_or = m.ensure_scratch(dev, mtp.e_raw_b, h_bytes);
+            auto en_or = m.ensure_scratch(dev, mtp.e_norm_b, h_bytes);
+            auto ep_or = m.ensure_scratch(dev, mtp.e_proj_b, h_bytes);
+            auto ew_or = m.ensure_scratch(dev, mtp.e_wide_b, st_bytes);
+            auto rh_or = m.ensure_scratch(dev, mtp.res_hc_b, st_bytes);
+            auto x_or = m.ensure_scratch(dev, sc.norm, h_bytes);
+            auto inj_or = m.ensure_scratch(dev, sc.hc_inj, static_cast<std::size_t>(n) * HC * sizeof(float));
+            auto kb_or = m.ensure_scratch(dev, sc.k, static_cast<std::size_t>(n) * kv_dim * sizeof(float));
+            auto vb_or = m.ensure_scratch(dev, sc.v, static_cast<std::size_t>(n) * kv_dim * sizeof(float));
+            if (!hn_or || !er_or || !en_or || !ep_or || !ew_or || !rh_or ||
+                !x_or || !inj_or || !kb_or || !vb_or) {
+                return Status::out_of_memory("MTP kv_prefill scratch failed");
+            }
+
+            if (!(st = stage_token_embeddings(dev, s, sc, next_tokens.subspan(off, n), er_or->get(),
+                                              mtp.verify_emb_pin, /*allow_async=*/true,
+                                              /*run_device_embedding=*/true))) return st;
+
+            const Buffer* h_src = &h_wide;
+            if (off > 0u) {
+                if (!(st = dev.copy_buffer(s, h_wide, static_cast<std::size_t>(off) * stream_dim * sizeof(float),
+                                           **rh_or, 0, st_bytes))) return st;
+                h_src = rh_or->get();
+            }
+
+            auto run_kvref_gpu = [&]() -> Status {
+                Status kst = run_mtp_entry_proj(dev, s, *h_src, **er_or, **hn_or, **en_or, **ep_or,
+                                                **ew_or, **rh_or, **x_or, inj_or->get(), n);
+                if (!kst) return kst;
+                if (!(kst = dev.op_gemm(s, **x_or, *mtp.wk.buf, **kb_or,
+                                        {.M = n, .N = kv_dim, .K = H, .trans_b = true, .b_dtype = mtp.wk.dtype}))) return kst;
+                if (!(kst = dev.op_gemm(s, **x_or, *mtp.wv.buf, **vb_or,
+                                        {.M = n, .N = kv_dim, .K = H, .trans_b = true, .b_dtype = mtp.wv.dtype}))) return kst;
+                const QkNormRopeParams rp{
+                    .tokens = n, .n_q_heads = 0u, .n_kv_heads = n_kvh, .head_dim = hd,
+                    .pos_offset = mtp_pos_offset + off, .theta = m.cfg_.rope_theta, .eps = m.cfg_.rms_norm_eps,
+                    .neox_style = m.cfg_.rope_neox, .add_one = m.cfg_.rms_norm_add_one, .rope_dim = m.cfg_.rope_dim,
+                };
+                if (!(kst = dev.op_qk_norm_rope(s, **kb_or, **kb_or, nullptr, mtp.k_norm.buf.get(), rp))) return kst;
+                const KvStoreParams ksp{
+                    .seq_q = n, .n_kv_heads = n_kvh, .head_dim = hd,
+                    .dst_pos_offset = mtp_pos_offset + off, .kv_dtype = mtp.kv_dtype,
+                };
+                return dev.op_kv_store(s, **kb_or, **vb_or, *mtp.kv_k, *mtp.kv_v, ksp);
+            };
+
+            const bool can_graph_kvref =
+                (off == 0u) && (n == 1u || n == 2u) && (&h_wide == mtp.last_trunk_h.get()) &&
+                m.single_gpu_graph_eligible_ && dev.supports_decode_graph() && (m.stats_.mtp_verify_steps >= 2u);
+            if (can_graph_kvref) {
+                const uint32_t kidx = n - 1u;
+                if (!(st = run_or_capture_single_graph(dev, mtp_pos_offset + off, 8u + kidx,
+                                                       true, mtp.kvref_graph_state[kidx], nullptr,
+                                                       run_kvref_gpu))) return st;
+            } else {
+                if (!(st = run_kvref_gpu())) return st;
+            }
+        }
+        return Status::ok();
+    }
+
+    StatusOr<int32_t> draft_step(const Buffer& h_in, int32_t tok_id, uint32_t mtp_pos, Buffer& h_out) const {
+        auto& mtp = m.qwen4_mtp_;
+        Device& dev = *mtp.dev;
+        Stream& s = dev.default_stream();
+        auto& sc = m.scratch_for(dev);
+        const uint32_t H = m.cfg_.hidden_size;
+        const uint32_t HC = m.cfg_.hc_count;
+        const uint32_t stream_dim = HC * H;
+        const uint32_t Q_dim = m.cfg_.num_heads * m.cfg_.head_dim;
+        const uint32_t kv_dim = m.cfg_.num_kv_heads * m.cfg_.head_dim;
+        const uint32_t E = m.cfg_.num_experts;
+        const uint32_t K_top = m.cfg_.num_experts_per_tok;
+        const uint32_t FF = m.cfg_.moe_intermediate_size > 0 ? m.cfg_.moe_intermediate_size : m.cfg_.intermediate_size;
+        const uint32_t sff = m.cfg_.shared_expert_intermediate_size > 0 ? m.cfg_.shared_expert_intermediate_size : FF;
+        const std::size_t h_bytes = static_cast<std::size_t>(H) * sizeof(float);
+        const std::size_t st_bytes = static_cast<std::size_t>(stream_dim) * sizeof(float);
+
+        if (!m.ensure_scratch(dev, mtp.h_norm_b, st_bytes) ||
+            !m.ensure_scratch(dev, mtp.e_raw_b, h_bytes) ||
+            !m.ensure_scratch(dev, mtp.e_norm_b, h_bytes) ||
+            !m.ensure_scratch(dev, mtp.e_proj_b, h_bytes) ||
+            !m.ensure_scratch(dev, mtp.e_wide_b, st_bytes) ||
+            !m.ensure_scratch(dev, mtp.res_hc_b, st_bytes) ||
+            !m.ensure_scratch(dev, sc.norm, h_bytes) ||
+            !m.ensure_scratch(dev, sc.hc_inj, static_cast<std::size_t>(HC) * sizeof(float)) ||
+            !m.ensure_scratch(dev, sc.gdn_qkvz, static_cast<std::size_t>(2u * Q_dim) * sizeof(float)) ||
+            !m.ensure_scratch(dev, sc.q, static_cast<std::size_t>(Q_dim) * sizeof(float)) ||
+            !m.ensure_scratch(dev, sc.q_gate, static_cast<std::size_t>(Q_dim) * sizeof(float)) ||
+            !m.ensure_scratch(dev, sc.k, static_cast<std::size_t>(kv_dim) * sizeof(float)) ||
+            !m.ensure_scratch(dev, sc.v, static_cast<std::size_t>(kv_dim) * sizeof(float)) ||
+            !m.ensure_scratch(dev, sc.gdn_out, static_cast<std::size_t>(Q_dim) * sizeof(float)) ||
+            !m.ensure_scratch(dev, sc.proj_out, h_bytes) ||
+            !m.ensure_scratch(dev, sc.moe_logits, static_cast<std::size_t>(E) * sizeof(float)) ||
+            !m.ensure_scratch(dev, sc.moe_out, h_bytes) ||
+            !m.ensure_scratch(dev, mtp.verify_norm, h_bytes)) {
+            return Status::out_of_memory("MTP draft_step scratch failed");
+        }
+
+        const bool has_shexp = (mtp.shexp_gate.buf && mtp.shexp_up.buf && mtp.shexp_down.buf);
+        if (has_shexp) {
+            const std::size_t sff_b = static_cast<std::size_t>(sff) * sizeof(float);
+            if (!m.ensure_scratch(dev, sc.shexp_gate, sff_b) ||
+                !m.ensure_scratch(dev, sc.shexp_up, sff_b) ||
+                !m.ensure_scratch(dev, sc.shexp_act, sff_b) ||
+                !m.ensure_scratch(dev, mtp.shexp_out_b, h_bytes) ||
+                (mtp.shexp_gate_inp.buf && !m.ensure_scratch(dev, sc.shexp_sg, sizeof(float)))) {
+                return Status::out_of_memory("MTP draft_step shexp scratch failed");
+            }
+        }
+
+        Status st = Status::ok();
+        if (&h_in != mtp.h_carry.get()) {
+            if (!(st = dev.copy_buffer(s, h_in, 0, *mtp.h_carry, 0, st_bytes))) return st;
+        }
+        const int32_t one_tok[1] = {tok_id};
+        if (!(st = stage_token_embeddings(dev, s, sc, std::span<const int32_t>(one_tok, 1u),
+                                          mtp.e_raw_b.get(), mtp.emb_pin, /*allow_async=*/false,
+                                          /*run_device_embedding=*/true))) return st;
+
+        // 100%-GPU Single-CUDA-Graph Draft Path (ZERO D2H sync, ZERO CPU MoE, ~0.16ms/draft!)
+        if (mtp.gpu_gate_exps.buf && mtp.gpu_up_exps.buf && mtp.gpu_down_exps.buf) {
+            auto run_full_gpu_draft = [&]() -> Status {
+                Status s1 = run_draft_attn_and_router(dev, s, sc, mtp_pos);
+                if (!s1) return s1;
+                const MoeFusedParams mp_d{
+                    .M = 1u, .H = H, .FF = FF, .num_experts = E, .top_k = K_top,
+                    .norm_topk_prob = m.cfg_.norm_topk_prob, .gelu = m.cfg_.use_gelu,
+                    .gate_dtype = mtp.gpu_gate_exps.dtype,
+                    .up_dtype   = mtp.gpu_up_exps.dtype,
+                    .down_dtype = mtp.gpu_down_exps.dtype,
+                };
+                if (!(s1 = dev.op_moe_fused_ffn(s, *sc.norm, *sc.moe_logits,
+                                                *mtp.gpu_gate_exps.buf, *mtp.gpu_up_exps.buf,
+                                                *mtp.gpu_down_exps.buf, *sc.moe_out, mp_d))) return s1;
+                if (!(s1 = run_draft_shexp(dev, s, sc, has_shexp, sff))) return s1;
+                return run_draft_epilogue(dev, s, sc, has_shexp, st_bytes);
+            };
+            const bool can_g = dev.supports_decode_graph() && (m.stats_.mtp_verify_steps >= 2u);
+            if (!(st = run_or_capture_single_graph(
+                    dev, mtp_pos, 2u, can_g, mtp.draft_graph_state,
+                    "MTP Full-GPU Draft CUDA graph captured (single slot 2, 0 CPU sync!)",
+                    run_full_gpu_draft))) return st;
+        } else {
+            // Hybrid GPU attn/shexp + CPU AVX-VNNI MoE draft path (slots 2, 4, 3).
+            std::vector<float> rl_fb, x_fb, out_fb;
+            const bool have_pins = (mtp.rtr_pin && mtp.rtr_pin->host_ptr() &&
+                                    mtp.x_pin && mtp.x_pin->host_ptr() &&
+                                    mtp.out_pin && mtp.out_pin->host_ptr());
+            float* rl_p  = have_pins ? static_cast<float*>(mtp.rtr_pin->host_ptr()) : (rl_fb.resize(E), rl_fb.data());
+            float* x_p   = have_pins ? static_cast<float*>(mtp.x_pin->host_ptr())   : (x_fb.resize(H), x_fb.data());
+            float* out_p = have_pins ? static_cast<float*>(mtp.out_pin->host_ptr()) : (out_fb.resize(H), out_fb.data());
+
+            auto run_part1 = [&]() -> Status {
+                Status s1 = run_draft_attn_and_router(dev, s, sc, mtp_pos);
+                if (!s1) return s1;
+                if (have_pins) {
+                    if (!(s1 = dev.copy_from_device_async(s, rl_p, *sc.moe_logits, 0, static_cast<std::size_t>(E) * sizeof(float)))) return s1;
+                    if (!(s1 = dev.copy_from_device_async(s, x_p, *sc.norm, 0, h_bytes))) return s1;
+                }
+                return Status::ok();
+            };
+
+            const bool can_graph_draft = have_pins && dev.supports_decode_graph() && mtp.dhead_1bit_ready &&
+                                         (m.stats_.mtp_verify_steps >= 2u);
+            bool ran_p1_graph = false;
+            if (can_graph_draft && mtp.draft_graph_state == 2) {
+                if (!(st = dev.launch_decode_graph(mtp_pos, 2u))) return st;
+                ran_p1_graph = true;
+            } else if (can_graph_draft && mtp.draft_graph_state == 1) {
+                if (dev.begin_decode_graph_capture(mtp_pos, 2u).is_ok()) {
+                    Status c1 = run_part1();
+                    Status e1 = dev.end_decode_graph_capture(2u);
+                    if (c1.is_ok() && e1.is_ok()) {
+                        if (!(st = dev.launch_decode_graph(mtp_pos, 2u))) return st;
+                        ran_p1_graph = true;
+                    } else {
+                        mtp.draft_graph_state = 3;
+                    }
+                } else {
+                    mtp.draft_graph_state = 3;
+                }
+            }
+            if (!ran_p1_graph) {
+                if (!(st = run_part1())) return st;
+                if (!have_pins) {
+                    if (!(st = dev.copy_from_device(rl_p, *sc.moe_logits, 0, static_cast<std::size_t>(E) * sizeof(float)))) return st;
+                    if (!(st = dev.copy_from_device(x_p, *sc.norm, 0, h_bytes))) return st;
+                }
+            }
+            if (have_pins) {
+                if (!(st = s.synchronize())) return st;
+            }
+
+            if (has_shexp) {
+                auto run_sh = [&]() { return run_draft_shexp(dev, s, sc, true, sff); };
+                if (can_graph_draft && mtp.draft_graph_state == 2) {
+                    if (!(st = dev.launch_decode_graph(mtp_pos, 4u))) return st;
+                } else if (can_graph_draft && mtp.draft_graph_state == 1 && ran_p1_graph) {
+                    if (dev.begin_decode_graph_capture(mtp_pos, 4u).is_ok()) {
+                        Status c4 = run_sh();
+                        Status e4 = dev.end_decode_graph_capture(4u);
+                        if (c4.is_ok() && e4.is_ok()) {
+                            if (!(st = dev.launch_decode_graph(mtp_pos, 4u))) return st;
+                        } else {
+                            mtp.draft_graph_state = 3;
+                            if (!(st = run_sh())) return st;
+                        }
+                    } else {
+                        mtp.draft_graph_state = 3;
+                        if (!(st = run_sh())) return st;
+                    }
+                } else {
+                    if (!(st = run_sh())) return st;
+                }
+            }
+
+            run_draft_cpu_moe(rl_p, x_p, out_p, FF);
+            if (!(st = dev.copy_to_device(*sc.moe_out, 0, out_p, h_bytes))) return st;
+
+            auto run_p2 = [&]() { return run_draft_epilogue(dev, s, sc, has_shexp, st_bytes); };
+            bool ran_p2_graph = false;
+            if (can_graph_draft && mtp.draft_graph_state == 2) {
                 if (!(st = dev.launch_decode_graph(mtp_pos, 3u))) return st;
                 ran_p2_graph = true;
-            } else {
-                qwen4_mtp_.draft_graph_state = 3;
+            } else if (can_graph_draft && mtp.draft_graph_state == 1 && ran_p1_graph) {
+                if (dev.begin_decode_graph_capture(mtp_pos, 3u).is_ok()) {
+                    Status c2 = run_p2();
+                    Status e2 = dev.end_decode_graph_capture(3u);
+                    if (c2.is_ok() && e2.is_ok()) {
+                        mtp.draft_graph_state = 2;
+                        SI_LOG_INFO("MTP Draft CUDA graphs captured (slots 2/3/4)");
+                        if (!(st = dev.launch_decode_graph(mtp_pos, 3u))) return st;
+                        ran_p2_graph = true;
+                    } else {
+                        mtp.draft_graph_state = 3;
+                    }
+                } else {
+                    mtp.draft_graph_state = 3;
+                }
             }
-        } else {
-            qwen4_mtp_.draft_graph_state = 3;
+            if (!ran_p2_graph) {
+                if (!(st = run_p2())) return st;
+                if (can_graph_draft && mtp.draft_graph_state == 0) mtp.draft_graph_state = 1;
+            }
         }
-    }
-    if (!ran_p2_graph) {
-        if (!(st = run_part2())) return st;
-        if (can_graph_draft && qwen4_mtp_.draft_graph_state == 0) {
-            qwen4_mtp_.draft_graph_state = 1;
+
+        int32_t best_tok = 0;
+        if (!(st = dev.read_argmax_results(s, &best_tok, 1u))) return st;
+        if (&h_out != mtp.h_carry.get()) {
+            if (!(st = dev.copy_buffer(s, *mtp.h_carry, 0, h_out, 0, st_bytes))) return st;
         }
+        return best_tok;
     }
 
-    int32_t best_tok = 0;
-    if (!(st = dev.read_argmax_results(s, &best_tok, 1u))) return st;
-    if (&h_out != qwen4_mtp_.h_carry.get()) {
-        if (!(st = dev.copy_buffer(s, *qwen4_mtp_.h_carry, 0, h_out, 0, st_bytes))) return st;
-    }
-    return best_tok;
-}
-
-StatusOr<std::vector<int32_t>> TransformerModel::generate_qwen4_mtp(
-    std::span<const int32_t> prompt_tokens,
-    uint32_t max_new_tokens,
-    const SamplerConfig& sampler_cfg,
-    const std::function<void(int32_t)>& on_token) {
-    Device& dev = *qwen4_mtp_.dev;
-    Stream& s = dev.default_stream();
-    const uint32_t H = cfg_.hidden_size;
-    const uint32_t HC = cfg_.hc_count;
-    const uint32_t stream_dim = HC * H;
-    const std::size_t row_bytes = static_cast<std::size_t>(stream_dim) * sizeof(float);
-    const uint32_t max_k = std::min<uint32_t>(mtp_draft_k_, 5u);
-    const bool enable_suffix = []() {
-        const char* v = std::getenv("SI_DISABLE_SUFFIX_DRAFT");
-        return !(v && v[0] == '1');
-    }();
-    // Cap suffix depth cleanly to available VRAM headroom so Q2_K GPU experts + GDN snaps + verify graphs never OOM!
-    uint32_t max_suf_k = 0u;
-    if (enable_suffix) {
-        const uint64_t fv_gen = (dev.info().kind != DeviceKind::Cpu) ? dev.query_free_mem_bytes() : (1ULL << 30);
-        if (fv_gen >= 280ULL * 1024ULL * 1024ULL)      max_suf_k = 11u;
-        else if (fv_gen >= 140ULL * 1024ULL * 1024ULL) max_suf_k = 5u;
-        else                                           max_suf_k = max_k;
-    }
-    if (const char* ev = std::getenv("SI_SUFFIX_MAX_K")) {
-        const int v = std::atoi(ev);
-        if (v >= 0 && v <= 15) max_suf_k = static_cast<uint32_t>(v);
-    }
-    const uint32_t max_m = std::max<uint32_t>(max_k + 1u, max_suf_k + 1u);
-
-    reset_kv();
-    Sampler sampler(sampler_cfg);
-    stats_.prompt_tokens = static_cast<uint32_t>(prompt_tokens.size());
-
-    // 1. Prefill trunk chunk-by-chunk, updating MTP KV cache on positions 0..L-2 and keeping h_trunk[L-1]!
-    Timer t_prefill;
-    uint32_t max_prefill_chunk = 512u;
-    if (dev.info().kind != DeviceKind::Cpu) {
-        const uint64_t fv = dev.query_free_mem_bytes();
-        if (fv >= 420ULL * 1024ULL * 1024ULL) max_prefill_chunk = 1024u;
-        else if (fv >= 260ULL * 1024ULL * 1024ULL) max_prefill_chunk = 512u;
-        else if (fv >= 140ULL * 1024ULL * 1024ULL) max_prefill_chunk = 256u;
-        else max_prefill_chunk = 128u;
-    }
-    if (const char* env_chunk = std::getenv("SI_PREFILL_CHUNK")) {
-        const int v = std::atoi(env_chunk);
-        if (v >= 64 && v <= 8192) max_prefill_chunk = static_cast<uint32_t>(v);
-    }
-    auto last_h_or = ensure_scratch(dev, qwen4_mtp_.last_trunk_h, static_cast<std::size_t>(max_m) * row_bytes);
-    auto carry_or  = ensure_scratch(dev, qwen4_mtp_.h_carry, row_bytes);
-    if (!last_h_or || !carry_or) return Status::out_of_memory("MTP carry scratch failed");
-
-    const std::size_t L = prompt_tokens.size();
-    Device* last_dev = nullptr;
-    BufferPtr last_chunk_h;
-    uint32_t last_chunk_len = 0u;
-    Status st = Status::ok();
-    for (std::size_t off = 0u; off < L; ) {
-        const uint32_t chunk = static_cast<uint32_t>(std::min<std::size_t>(max_prefill_chunk, L - off));
-        auto tr_or = forward_trunk(prompt_tokens.subspan(off, chunk), static_cast<uint32_t>(off));
-        if (!tr_or) return tr_or.status();
-        last_dev = tr_or->first;
-        last_chunk_h = tr_or->second;
-        last_chunk_len = chunk;
-        // Feed MTP KV for all rows whose next token (off + i + 1 < L) is already known!
-        const uint32_t kv_n = (off + chunk < L) ? chunk : (chunk > 0u ? (chunk - 1u) : 0u);
-        if (kv_n > 0u) {
-            if (!(st = mtp_kv_prefill(*last_chunk_h, prompt_tokens.subspan(off + 1u, kv_n),
-                                      static_cast<uint32_t>(off)))) return st;
-        }
-        off += chunk;
-    }
-    // Save final prompt trunk hidden state h_trunk[L-1] into qwen4_mtp_.last_trunk_h[0]!
-    if (!(st = dev.copy_buffer(s, *last_chunk_h, static_cast<std::size_t>(last_chunk_len - 1u) * row_bytes,
-                               *qwen4_mtp_.last_trunk_h, 0, row_bytes))) return st;
-    auto logits_or = run_lm_head_last(last_dev, *last_chunk_h, last_chunk_len);
-    if (!logits_or) return logits_or.status();
-    stats_.prefill_ms = t_prefill.elapsed_ms();
-
-    std::vector<int32_t> generated;
-    generated.reserve(max_new_tokens);
-    uint32_t pos = static_cast<uint32_t>(L);
-    int32_t anchor = sampler.sample(*logits_or);
-
-    Timer t_decode;
-    generated.push_back(anchor);
-    ++stats_.generated_tokens;
-    if (on_token) on_token(anchor);
-    if (cfg_.is_eos_token(anchor) || generated.size() >= max_new_tokens ||
-        (gen_cancel_ && gen_cancel_->load(std::memory_order_relaxed))) {
-        stats_.decode_ms = t_decode.elapsed_ms();
-        return generated;
-    }
-
-    // Release prefill-sized DeviceScratch & MTP scratch (can be 60-250 MiB on 256-4K prompts!)
-    // BEFORE trim_prefill_scratch() calls cudaMemPoolTrimTo(pool, 0) so VRAM is returned before GDN snaps & graphs!
-    last_chunk_h.reset();
-    {
-        auto& esc = scratch_for(dev);
+    void reset_prefill_scratch(Device& dev) const {
+        auto& esc = m.scratch_for(dev);
+        auto& mtp = m.qwen4_mtp_;
         esc.h_a.reset(); esc.h_b.reset(); esc.norm.reset(); esc.post_norm.reset();
         esc.qg.reset(); esc.q.reset(); esc.q_gate.reset(); esc.k.reset(); esc.v.reset(); esc.attn_out.reset();
         esc.gdn_qkvz.reset(); esc.gdn_ba.reset(); esc.gdn_out.reset(); esc.proj_out.reset();
@@ -1404,49 +1289,51 @@ StatusOr<std::vector<int32_t>> TransformerModel::generate_qwen4_mtp(
         esc.hc_n.reset(); esc.hc_lo_inj.reset(); esc.hc_lo.reset(); esc.hc_gate.reset(); esc.hc_x.reset();
         esc.hc_inj.reset(); esc.hc_inj_b.reset(); esc.gate.reset(); esc.up.reset(); esc.act.reset();
         esc.shexp_gate.reset(); esc.shexp_up.reset(); esc.shexp_act.reset(); esc.shexp_out.reset();
-        qwen4_mtp_.h_norm_b.reset(); qwen4_mtp_.e_raw_b.reset(); qwen4_mtp_.e_norm_b.reset();
-        qwen4_mtp_.e_proj_b.reset(); qwen4_mtp_.e_wide_b.reset(); qwen4_mtp_.res_hc_b.reset();
+        mtp.h_norm_b.reset(); mtp.e_raw_b.reset(); mtp.e_norm_b.reset();
+        mtp.e_proj_b.reset(); mtp.e_wide_b.reset(); mtp.res_hc_b.reset();
     }
-    dev.trim_prefill_scratch();
-    if (!(st = mtp_ensure_gdn_snaps(max_m))) return st;
-    auto vn_or = ensure_scratch(dev, qwen4_mtp_.verify_norm, static_cast<std::size_t>(max_m) * H * sizeof(float));
-    auto vl_or = ensure_scratch(dev, qwen4_mtp_.verify_logits, static_cast<std::size_t>(max_m) * cfg_.vocab_size * sizeof(float));
-    if (!vn_or || !vl_or) return Status::out_of_memory("MTP verify logits scratch failed");
-    // Pre-size decode/verify/kvref scratch to max_m once so multi-slot CUDA graphs (slots 1, 5, 6, 8, 9, 10, 11) never reallocate!
-    {
-        auto& esc = scratch_for(dev);
+
+    Status presize_decode_scratch(Device& dev, uint32_t max_m, std::size_t row_bytes) const {
+        auto& esc = m.scratch_for(dev);
+        auto& mtp = m.qwen4_mtp_;
+        const uint32_t H = m.cfg_.hidden_size;
+        const uint32_t HC = m.cfg_.hc_count;
+        const uint32_t stream_dim = HC * H;
         const std::size_t max_h_b  = static_cast<std::size_t>(max_m) * H * sizeof(float);
         const std::size_t max_st_b = static_cast<std::size_t>(max_m) * row_bytes;
-        const std::size_t max_kv_b = static_cast<std::size_t>(max_m) * cfg_.num_kv_heads * cfg_.head_dim * sizeof(float);
-        if (host_tok_embd_.valid()) {
-            (void)ensure_scratch(dev, esc.h_a, max_st_b);
-            if (!qwen4_mtp_.verify_emb_pin || qwen4_mtp_.verify_emb_pin->size_bytes() < max_h_b) {
+        const std::size_t max_kv_b = static_cast<std::size_t>(max_m) * m.cfg_.num_kv_heads * m.cfg_.head_dim * sizeof(float);
+
+        if (m.host_tok_embd_.valid()) {
+            (void)m.ensure_scratch(dev, esc.h_a, max_st_b);
+            if (!mtp.verify_emb_pin || mtp.verify_emb_pin->size_bytes() < max_h_b) {
                 if (auto p = dev.allocate(max_h_b, MemDomain::HostPinned); p && (*p)->host_ptr()) {
-                    qwen4_mtp_.verify_emb_pin = std::move(*p);
+                    mtp.verify_emb_pin = std::move(*p);
                 }
             }
         } else {
-            (void)ensure_scratch(dev, esc.ids, static_cast<std::size_t>(max_m) * sizeof(int32_t));
+            (void)m.ensure_scratch(dev, esc.ids, static_cast<std::size_t>(max_m) * sizeof(int32_t));
         }
-        if (ple_layer_count_ == 1u && ple_table_.valid()) {
-            const std::size_t max_ple_b = static_cast<std::size_t>(max_m) * ple_state_.embed_dim() * sizeof(float);
-            (void)ensure_scratch(dev, esc.ple_emb, max_ple_b);
-            if (!qwen4_mtp_.verify_ple_pin || qwen4_mtp_.verify_ple_pin->size_bytes() < max_ple_b) {
+        if (m.ple_layer_count_ == 1u && m.ple_table_.valid()) {
+            const std::size_t max_ple_b = static_cast<std::size_t>(max_m) * m.ple_state_.embed_dim() * sizeof(float);
+            (void)m.ensure_scratch(dev, esc.ple_emb, max_ple_b);
+            if (!mtp.verify_ple_pin || mtp.verify_ple_pin->size_bytes() < max_ple_b) {
                 if (auto p = dev.allocate(max_ple_b, MemDomain::HostPinned); p && (*p)->host_ptr()) {
-                    qwen4_mtp_.verify_ple_pin = std::move(*p);
+                    mtp.verify_ple_pin = std::move(*p);
                 }
             }
         }
-        std::size_t max_q_dim = static_cast<std::size_t>(cfg_.num_heads) * cfg_.head_dim;
+
+        std::size_t max_q_dim = static_cast<std::size_t>(m.cfg_.num_heads) * m.cfg_.head_dim;
         std::size_t max_qkvz_cols = static_cast<std::size_t>(stream_dim);
         std::size_t max_v_dim = max_q_dim;
         std::size_t max_ba_cols = 64u;
-        for (const auto& lw : layers_) {
+        for (const auto& lw : m.layers_) {
             if (lw.is_gdn) {
                 const std::size_t vd = static_cast<std::size_t>(lw.gdn_state.n_v_heads) * lw.gdn_state.head_v_dim;
                 const std::size_t qcols = lw.gdn_in_qkvz.buf ? (lw.gdn_state.conv_dim + vd) : lw.gdn_state.conv_dim;
-                const std::size_t bacols = std::max<std::size_t>(2u * lw.gdn_state.n_v_heads,
-                    static_cast<std::size_t>(std::max<uint32_t>(1u, cfg_.gdn_householder_count)) * lw.gdn_state.n_v_heads);
+                const std::size_t bacols = std::max<std::size_t>(
+                    2u * lw.gdn_state.n_v_heads,
+                    static_cast<std::size_t>(std::max<uint32_t>(1u, m.cfg_.gdn_householder_count)) * lw.gdn_state.n_v_heads);
                 max_qkvz_cols = std::max(max_qkvz_cols, qcols);
                 max_v_dim = std::max(max_v_dim, vd);
                 max_ba_cols = std::max(max_ba_cols, bacols);
@@ -1456,609 +1343,661 @@ StatusOr<std::vector<int32_t>> TransformerModel::generate_qwen4_mtp(
         const std::size_t max_qkvz_b = static_cast<std::size_t>(max_m) * max_qkvz_cols * sizeof(float);
         const std::size_t max_ba_b = static_cast<std::size_t>(max_m) * max_ba_cols * sizeof(float);
         const std::size_t max_v_b = static_cast<std::size_t>(std::max<uint32_t>(max_m, 12u)) * std::max<std::size_t>(max_v_dim, H) * sizeof(float);
-        const std::size_t max_mlog_b = static_cast<std::size_t>(max_m) * std::max<uint32_t>(1u, cfg_.num_experts) * sizeof(float);
-        if (!ensure_scratch(dev, esc.h_b, max_st_b) ||
-            !ensure_scratch(dev, esc.norm, max_h_b) ||
-            !ensure_scratch(dev, esc.post_norm, max_h_b) ||
-            !ensure_scratch(dev, esc.hc_n, max_st_b) ||
-            !ensure_scratch(dev, esc.hc_gate, max_st_b) ||
-            !ensure_scratch(dev, esc.hc_lo, static_cast<std::size_t>(max_m) * std::max<uint32_t>(1u, cfg_.hc_low_rank) * sizeof(float)) ||
-            !ensure_scratch(dev, esc.hc_lo_inj, static_cast<std::size_t>(max_m) * (cfg_.hc_low_rank + HC) * sizeof(float)) ||
-            !ensure_scratch(dev, esc.hc_inj, static_cast<std::size_t>(max_m) * HC * sizeof(float)) ||
-            !ensure_scratch(dev, esc.hc_inj_b, static_cast<std::size_t>(max_m) * HC * sizeof(float)) ||
-            !ensure_scratch(dev, esc.qg, 2u * max_q_b) ||
-            !ensure_scratch(dev, esc.q, max_q_b) ||
-            !ensure_scratch(dev, esc.q_gate, std::max(max_q_b, max_v_b)) ||
-            !ensure_scratch(dev, esc.k, max_kv_b) ||
-            !ensure_scratch(dev, esc.v, max_kv_b) ||
-            !ensure_scratch(dev, esc.attn_out, max_q_b) ||
-            !ensure_scratch(dev, esc.gdn_qkvz, max_qkvz_b) ||
-            !ensure_scratch(dev, esc.gdn_ba, max_ba_b) ||
-            !ensure_scratch(dev, esc.gdn_out, max_v_b) ||
-            !ensure_scratch(dev, esc.proj_out, max_h_b) ||
-            !ensure_scratch(dev, esc.moe_logits, max_mlog_b) ||
-            !ensure_scratch(dev, esc.moe_out, max_h_b) ||
-            !ensure_scratch(dev, esc.moe_shortcut, max_h_b) ||
-            !ensure_scratch(dev, esc.h_a, max_st_b) ||
-            !ensure_scratch(dev, esc.ids, static_cast<std::size_t>(max_m) * sizeof(int32_t)) ||
-            !ensure_scratch(dev, esc.lm_norm, max_h_b) ||
-            !ensure_scratch(dev, esc.logits, static_cast<std::size_t>(max_m) * cfg_.vocab_size * sizeof(float)) ||
-            (ple_table_.valid() && !ensure_scratch(dev, esc.ple_emb, static_cast<std::size_t>(max_m) * ple_state_.embed_dim() * sizeof(float))) ||
-            !ensure_scratch(dev, qwen4_mtp_.h_norm_b, max_st_b) ||
-            !ensure_scratch(dev, qwen4_mtp_.e_raw_b, max_h_b) ||
-            !ensure_scratch(dev, qwen4_mtp_.e_norm_b, max_h_b) ||
-            !ensure_scratch(dev, qwen4_mtp_.e_proj_b, max_h_b) ||
-            !ensure_scratch(dev, qwen4_mtp_.e_wide_b, max_st_b) ||
-            !ensure_scratch(dev, qwen4_mtp_.res_hc_b, max_st_b)) {
+        const std::size_t max_mlog_b = static_cast<std::size_t>(max_m) * std::max<uint32_t>(1u, m.cfg_.num_experts) * sizeof(float);
+
+        if (!m.ensure_scratch(dev, esc.h_b, max_st_b) ||
+            !m.ensure_scratch(dev, esc.norm, max_h_b) ||
+            !m.ensure_scratch(dev, esc.post_norm, max_h_b) ||
+            !m.ensure_scratch(dev, esc.hc_n, max_st_b) ||
+            !m.ensure_scratch(dev, esc.hc_gate, max_st_b) ||
+            !m.ensure_scratch(dev, esc.hc_lo, static_cast<std::size_t>(max_m) * std::max<uint32_t>(1u, m.cfg_.hc_low_rank) * sizeof(float)) ||
+            !m.ensure_scratch(dev, esc.hc_lo_inj, static_cast<std::size_t>(max_m) * (m.cfg_.hc_low_rank + HC) * sizeof(float)) ||
+            !m.ensure_scratch(dev, esc.hc_inj, static_cast<std::size_t>(max_m) * HC * sizeof(float)) ||
+            !m.ensure_scratch(dev, esc.hc_inj_b, static_cast<std::size_t>(max_m) * HC * sizeof(float)) ||
+            !m.ensure_scratch(dev, esc.qg, 2u * max_q_b) ||
+            !m.ensure_scratch(dev, esc.q, max_q_b) ||
+            !m.ensure_scratch(dev, esc.q_gate, std::max(max_q_b, max_v_b)) ||
+            !m.ensure_scratch(dev, esc.k, max_kv_b) ||
+            !m.ensure_scratch(dev, esc.v, max_kv_b) ||
+            !m.ensure_scratch(dev, esc.attn_out, max_q_b) ||
+            !m.ensure_scratch(dev, esc.gdn_qkvz, max_qkvz_b) ||
+            !m.ensure_scratch(dev, esc.gdn_ba, max_ba_b) ||
+            !m.ensure_scratch(dev, esc.gdn_out, max_v_b) ||
+            !m.ensure_scratch(dev, esc.proj_out, max_h_b) ||
+            !m.ensure_scratch(dev, esc.moe_logits, max_mlog_b) ||
+            !m.ensure_scratch(dev, esc.moe_out, max_h_b) ||
+            !m.ensure_scratch(dev, esc.moe_shortcut, max_h_b) ||
+            !m.ensure_scratch(dev, esc.h_a, max_st_b) ||
+            !m.ensure_scratch(dev, esc.ids, static_cast<std::size_t>(max_m) * sizeof(int32_t)) ||
+            !m.ensure_scratch(dev, esc.lm_norm, max_h_b) ||
+            !m.ensure_scratch(dev, esc.logits, static_cast<std::size_t>(max_m) * m.cfg_.vocab_size * sizeof(float)) ||
+            (m.ple_table_.valid() && !m.ensure_scratch(dev, esc.ple_emb, static_cast<std::size_t>(max_m) * m.ple_state_.embed_dim() * sizeof(float))) ||
+            !m.ensure_scratch(dev, mtp.h_norm_b, max_st_b) ||
+            !m.ensure_scratch(dev, mtp.e_raw_b, max_h_b) ||
+            !m.ensure_scratch(dev, mtp.e_norm_b, max_h_b) ||
+            !m.ensure_scratch(dev, mtp.e_proj_b, max_h_b) ||
+            !m.ensure_scratch(dev, mtp.e_wide_b, max_st_b) ||
+            !m.ensure_scratch(dev, mtp.res_hc_b, max_st_b)) {
             return Status::out_of_memory("MTP decode scratch pre-sizing failed");
         }
-        const uint32_t sff = (cfg_.shared_expert_intermediate_size > 0u) ? cfg_.shared_expert_intermediate_size : cfg_.moe_intermediate_size;
-        if (sff > 0u && qwen4_mtp_.shexp_gate.buf) {
+        const uint32_t sff = (m.cfg_.shared_expert_intermediate_size > 0u) ? m.cfg_.shared_expert_intermediate_size : m.cfg_.moe_intermediate_size;
+        if (sff > 0u && mtp.shexp_gate.buf) {
             const std::size_t max_sff_b = static_cast<std::size_t>(max_m) * sff * sizeof(float);
-            if (!ensure_scratch(dev, esc.shexp_gate, max_sff_b) ||
-                !ensure_scratch(dev, esc.shexp_up, max_sff_b) ||
-                !ensure_scratch(dev, esc.shexp_act, max_sff_b) ||
-                !ensure_scratch(dev, esc.shexp_out, max_h_b) ||
-                !ensure_scratch(dev, qwen4_mtp_.shexp_out_b, max_h_b) ||
-                !ensure_scratch(dev, esc.shexp_sg, static_cast<std::size_t>(max_m) * sizeof(float))) {
+            if (!m.ensure_scratch(dev, esc.shexp_gate, max_sff_b) ||
+                !m.ensure_scratch(dev, esc.shexp_up, max_sff_b) ||
+                !m.ensure_scratch(dev, esc.shexp_act, max_sff_b) ||
+                !m.ensure_scratch(dev, esc.shexp_out, max_h_b) ||
+                !m.ensure_scratch(dev, mtp.shexp_out_b, max_h_b) ||
+                !m.ensure_scratch(dev, esc.shexp_sg, static_cast<std::size_t>(max_m) * sizeof(float))) {
                 return Status::out_of_memory("MTP decode shexp scratch pre-sizing failed");
             }
         }
+        return Status::ok();
     }
 
-    std::vector<int32_t> batch_toks;
-    batch_toks.reserve(max_m);
-    std::vector<int32_t> target_toks(max_m, 0);
+    Status pre_upload_verify_inputs(Device& dev, Stream& s, std::span<const int32_t> batch_toks) const {
+        auto& esc = m.scratch_for(dev);
+        auto& mtp = m.qwen4_mtp_;
+        const uint32_t M = static_cast<uint32_t>(batch_toks.size());
+        const uint32_t H = m.cfg_.hidden_size;
+        const std::size_t in_h_bytes = static_cast<std::size_t>(M) * H * sizeof(float);
+        Status st = Status::ok();
 
-    // Zero-VRAM Hybrid Suffix/N-gram Index (0.002ms lookup, 0 MiB VRAM, 100% lossless greedy!)
-    std::vector<int32_t> hist;
-    hist.reserve(prompt_tokens.size() + max_new_tokens);
-    hist.insert(hist.end(), prompt_tokens.begin(), prompt_tokens.end());
-    hist.push_back(anchor);
-    float suf_acc_ema = 0.50f;
-    auto find_suffix_draft = [&](uint32_t cap_k, std::vector<int32_t>& out_draft) -> bool {
-        if (cap_k < 2u || hist.size() < 4u) return false;
-        const std::size_t n = hist.size();
-        const int32_t last0 = hist[n - 1u];
-        const int32_t last1 = hist[n - 2u];
-        const std::size_t scan_beg = (n > 8192u) ? (n - 8192u) : 1u;
-        uint32_t best_match_len = 0u;
-        std::size_t best_pos = 0u;
-        for (std::size_t i = n - 2u; i > scan_beg; --i) {
-            if (hist[i] == last0 && hist[i - 1u] == last1) {
-                uint32_t ml = 2u;
-                while (ml < 8u && i >= ml && hist[i - ml] == hist[n - 1u - ml]) ++ml;
-                const std::size_t avail = (n - 1u) - i;
-                if (avail >= 2u && ml > best_match_len) {
-                    best_match_len = ml;
-                    best_pos = i;
-                    if (ml >= 6u && avail >= cap_k) break;
-                }
-            }
+        Buffer* emb_dst = nullptr;
+        if (m.host_tok_embd_.valid()) {
+            auto ha_or = m.ensure_scratch(dev, esc.h_a, in_h_bytes);
+            if (!ha_or) return ha_or.status();
+            emb_dst = ha_or->get();
         }
-        const std::size_t best_avail = (best_match_len > 0u) ? ((n - 1u) - best_pos) : 0u;
-        uint32_t eff_cap = 0u;
-        if (best_match_len >= 5u && best_avail >= 4u) {
-            eff_cap = cap_k; // Full M=12 Slot 5 CUDA Graph on strong structural / verbatim match!
-        } else if (best_match_len >= 4u || (best_match_len == 3u && suf_acc_ema >= 0.40f)) {
-            eff_cap = std::min<uint32_t>(cap_k, max_k); // Zero-cost 0.002ms draft hitting M=3 Slot 1 CUDA Graph!
-        }
-        if (eff_cap >= 2u) {
-            const uint32_t take = static_cast<uint32_t>(std::min<std::size_t>(eff_cap, best_avail));
-            if (take >= 2u) {
-                for (uint32_t j = 1u; j <= take; ++j) out_draft.push_back(hist[best_pos + j]);
-                return true;
-            }
-        }
-        return false;
-    };
+        if (!(st = stage_token_embeddings(dev, s, esc, batch_toks, emb_dst,
+                                          mtp.verify_emb_pin, /*allow_async=*/true,
+                                          /*run_device_embedding=*/false))) return st;
 
-    const bool prof_mtp = []() {
-        const char* v = std::getenv("SI_PROFILE_MTP");
-        return v && v[0] == '1';
-    }();
-    double t_draft = 0.0, t_snap = 0.0, t_vtrunk = 0.0, t_vlm = 0.0, t_rb = 0.0, t_kvref = 0.0;
-    uint64_t suf_steps = 0u, suf_acc = 0u, suf_drafted = 0u;
-    // Adaptive K=1/2 MTP selector (when --mtp 2): uses Slot 6 (M=2, ~6.4ms) when r1 acceptance is low
-    // (Prose) and Slot 1 (M=3, ~8.1ms) when r1 acceptance is high (Code/JSON), with periodic probing!
-    const bool enable_adaptive_k = (max_k == 2u) && []() {
-        const char* v = std::getenv("SI_DISABLE_ADAPTIVE_MTP");
-        return !(v && v[0] == '1');
-    }();
-    float p0_ema = 0.70f;
-    float p01_ema = 0.45f;
-    uint32_t mtp_k_cur = max_k;
-    uint32_t mtp_non_suf_steps = 0u;
-    uint32_t mtp_k1_streak = 0u;
-
-    while (generated.size() < max_new_tokens) {
-        const uint32_t rem = max_new_tokens - static_cast<uint32_t>(generated.size());
-        const uint32_t cap_rem = rem > 0u ? (rem - 1u) : 0u;
-        const uint32_t cap_kv  = (pos + 2u < qwen4_mtp_.kv_max_seq) ? (qwen4_mtp_.kv_max_seq - pos - 2u) : 0u;
-        const uint32_t max_allowed_k = std::min<uint32_t>(cap_rem, cap_kv);
-        if (max_allowed_k == 0u) {
-            int32_t one[1] = {anchor};
-            auto l_or = forward(one, pos);
-            if (!l_or) return l_or.status();
-            int32_t nxt = sampler.sample(*l_or);
-            generated.push_back(nxt);
-            ++stats_.generated_tokens;
-            if (on_token) on_token(nxt);
-            break;
-        }
-
-        // 2. Hybrid Draft: Try 0.002ms Suffix/N-gram Match first (up to max_suf_k=11), else GPU blk.40 MTP!
-        Timer tm;
-        batch_toks.clear();
-        batch_toks.push_back(anchor);
-        bool used_suffix = false;
-        const uint32_t suf_cap = std::min<uint32_t>(max_suf_k, max_allowed_k);
-        if (suf_cap >= 2u && find_suffix_draft(suf_cap, batch_toks)) {
-            used_suffix = true;
-            // Save h_trunk[pos-1] into h_carry before verify overwrites last_trunk_h so MTP KV stays 100% synced!
-            if (!(st = dev.copy_buffer(s, *qwen4_mtp_.last_trunk_h, 0, *qwen4_mtp_.h_carry, 0, row_bytes))) return st;
-            ++suf_steps;
-        } else {
-            uint32_t desired_k = max_k;
-            if (enable_adaptive_k && mtp_non_suf_steps >= 4u) {
-                if (mtp_k_cur == 1u && mtp_k1_streak >= 16u) {
-                    desired_k = 2u; // Periodic probe in case generation shifts from prose -> code/JSON
-                    mtp_k1_streak = 0u;
-                } else {
-                    desired_k = mtp_k_cur;
-                }
-            }
-            const uint32_t k_mtp = std::min<uint32_t>(desired_k, max_allowed_k);
-            for (uint32_t r = 0u; r < k_mtp; ++r) {
-                const Buffer& h_src = (r == 0u) ? *qwen4_mtp_.last_trunk_h : *qwen4_mtp_.h_carry;
-                auto d_or = mtp_draft_step(h_src, batch_toks[r], pos - 1u + r, *qwen4_mtp_.h_carry);
-                if (!d_or) return d_or.status();
-                batch_toks.push_back(*d_or);
-            }
-        }
-        const uint32_t k_draft = static_cast<uint32_t>(batch_toks.size()) - 1u;
-        if (prof_mtp) { (void)dev.synchronize(); t_draft += tm.elapsed_ms(); tm.reset(); }
-        stats_.mtp_drafted_tokens += k_draft;
-        if (used_suffix) suf_drafted += k_draft;
-        ++stats_.mtp_verify_steps;
-
-        // 3. Snapshot GDN + PLE state, run ONE batched trunk verify pass on [anchor, d_1..d_K]!
-        //    Uses Multi-Slot CUDA Graph: slot 1 for M == max_k+1 (MTP), slot 6 for M == 2 (Adaptive K=1), slot 5 for Suffix!
-        const uint32_t M = k_draft + 1u;
-        const uint32_t mtp_graph_target_m = max_k + 1u;
-        const uint32_t suf_graph_target_m = (max_suf_k >= 2u) ? (max_suf_k + 1u) : 0u;
-        const bool is_slot1 = (M == mtp_graph_target_m);
-        const bool is_slot6 = (!is_slot1 && max_k >= 2u && M == 2u);
-        const bool is_slot5 = (!is_slot1 && !is_slot6 && suf_graph_target_m > 0u && M == suf_graph_target_m);
-        const uint32_t v_slot = is_slot5 ? 5u : (is_slot6 ? 6u : 1u);
-        int& vg_state = is_slot5 ? qwen4_mtp_.suf_graph_state : (is_slot6 ? qwen4_mtp_.verify1_graph_state : qwen4_mtp_.verify_graph_state);
-        uint32_t& vg_m = is_slot5 ? qwen4_mtp_.suf_graph_m : (is_slot6 ? qwen4_mtp_.verify1_graph_m : qwen4_mtp_.verify_graph_m);
-        const uint64_t s5_min_vram = (M <= 6u) ? (64ULL * 1024ULL * 1024ULL) : (160ULL * 1024ULL * 1024ULL);
-        const bool slot5_ok = is_slot5 && (vg_state == 2 || dev.query_free_mem_bytes() >= s5_min_vram);
-        const bool can_graph_verify =
-            single_gpu_graph_eligible_ && dev.supports_decode_graph() &&
-            (is_slot1 || is_slot6 || slot5_ok) && (ple_layer_count_ <= 1u);
-
-        auto pre_upload_verify_inputs = [&]() -> Status {
-            auto& esc = scratch_for(dev);
-            const std::size_t in_h_bytes = static_cast<std::size_t>(M) * H * sizeof(float);
-            if (host_tok_embd_.valid()) {
-                auto ha_or = ensure_scratch(dev, esc.h_a, in_h_bytes);
-                if (!ha_or) return ha_or.status();
-                const bool use_ep = (qwen4_mtp_.verify_emb_pin && qwen4_mtp_.verify_emb_pin->host_ptr() &&
-                                     qwen4_mtp_.verify_emb_pin->size_bytes() >= in_h_bytes);
-                std::vector<float> emb_fb;
-                float* ep = use_ep ? static_cast<float*>(qwen4_mtp_.verify_emb_pin->host_ptr())
-                                   : (emb_fb.assign(static_cast<std::size_t>(M) * H, 0.0f), emb_fb.data());
-                const auto* tb = static_cast<const uint8_t*>(host_tok_embd_.data);
-                for (uint32_t m = 0u; m < M; ++m) {
-                    const int32_t tid = batch_toks[m];
-                    if (tid >= 0 && static_cast<uint64_t>(tid) < host_tok_embd_.num_rows) {
-                        dequantize_row(host_tok_embd_.dtype, tb + static_cast<uint64_t>(tid) * host_tok_embd_.row_bytes,
-                                       ep + static_cast<std::size_t>(m) * H, H);
-                        const float escale = host_tok_embd_scale_ * cfg_.embedding_scale;
-                        if (escale != 1.0f) {
-                            for (uint32_t d = 0u; d < H; ++d) ep[static_cast<std::size_t>(m) * H + d] *= escale;
-                        }
-                    } else if (use_ep) {
-                        std::memset(ep + static_cast<std::size_t>(m) * H, 0, static_cast<std::size_t>(H) * sizeof(float));
-                    }
-                }
-                if (use_ep) {
-                    if (!(st = dev.copy_to_device_async(s, **ha_or, 0, ep, in_h_bytes))) return st;
-                } else {
-                    if (!(st = dev.copy_to_device(**ha_or, 0, ep, in_h_bytes))) return st;
-                }
+        if (m.ple_layer_count_ == 1u && m.ple_table_.valid()) {
+            const uint32_t ple_ed = m.ple_state_.embed_dim();
+            const std::size_t ple_bytes = static_cast<std::size_t>(M) * ple_ed * sizeof(float);
+            auto pe_or = m.ensure_scratch(dev, esc.ple_emb, ple_bytes);
+            if (!pe_or) return pe_or.status();
+            const bool use_pp = (mtp.verify_ple_pin && mtp.verify_ple_pin->host_ptr() &&
+                                 mtp.verify_ple_pin->size_bytes() >= ple_bytes);
+            std::vector<float> ple_fb;
+            float* pp = use_pp ? static_cast<float*>(mtp.verify_ple_pin->host_ptr())
+                               : (ple_fb.assign(static_cast<std::size_t>(M) * ple_ed, 0.0f), ple_fb.data());
+            ple_hash_and_gather_f32(m.ple_state_, m.ple_table_, batch_toks,
+                                    m.cfg_.ple_layer_multipliers, m.cfg_.ple_head_vocab_sizes,
+                                    m.cfg_.ple_head_offsets, pp);
+            if (use_pp) {
+                if (!(st = dev.copy_to_device_async(s, **pe_or, 0, pp, ple_bytes))) return st;
             } else {
-                auto ids_or = ensure_scratch(dev, esc.ids, static_cast<std::size_t>(M) * sizeof(int32_t));
-                if (!ids_or) return ids_or.status();
-                if (!(st = dev.copy_to_device(**ids_or, 0, batch_toks.data(), static_cast<std::size_t>(M) * sizeof(int32_t)))) return st;
-            }
-            if (ple_layer_count_ == 1u && ple_table_.valid()) {
-                const uint32_t ple_ed = ple_state_.embed_dim();
-                const std::size_t ple_bytes = static_cast<std::size_t>(M) * ple_ed * sizeof(float);
-                auto pe_or = ensure_scratch(dev, esc.ple_emb, ple_bytes);
-                if (!pe_or) return pe_or.status();
-                const bool use_pp = (qwen4_mtp_.verify_ple_pin && qwen4_mtp_.verify_ple_pin->host_ptr() &&
-                                     qwen4_mtp_.verify_ple_pin->size_bytes() >= ple_bytes);
-                std::vector<float> ple_fb;
-                float* pp = use_pp ? static_cast<float*>(qwen4_mtp_.verify_ple_pin->host_ptr())
-                                   : (ple_fb.assign(static_cast<std::size_t>(M) * ple_ed, 0.0f), ple_fb.data());
-                ple_hash_and_gather_f32(ple_state_, ple_table_, std::span<const int32_t>(batch_toks.data(), M),
-                                        cfg_.ple_layer_multipliers, cfg_.ple_head_vocab_sizes,
-                                        cfg_.ple_head_offsets, pp);
-                if (use_pp) {
-                    if (!(st = dev.copy_to_device_async(s, **pe_or, 0, pp, ple_bytes))) return st;
-                } else {
-                    if (!(st = dev.copy_to_device(**pe_or, 0, pp, ple_bytes))) return st;
-                }
-            }
-            return Status::ok();
-        };
-
-        bool is_capturing_verify = false;
-        auto run_verify_body = [&]() -> Status {
-            if (!(st = mtp_snapshot_gdn())) return st;
-            if (prof_mtp && !is_capturing_verify) { (void)dev.synchronize(); t_snap += tm.elapsed_ms(); tm.reset(); }
-            mtp_saving_gdn_inputs_ = true;
-            mtp_saved_gdn_seq_ = M;
-            auto vtr_or = forward_trunk(std::span<const int32_t>(batch_toks.data(), M), pos);
-            mtp_saving_gdn_inputs_ = false;
-            if (!vtr_or) return vtr_or.status();
-            if (!(st = dev.copy_buffer(s, *vtr_or->second, 0, *qwen4_mtp_.last_trunk_h, 0,
-                                       static_cast<std::size_t>(M) * row_bytes))) return st;
-            if (prof_mtp && !is_capturing_verify) { (void)dev.synchronize(); t_vtrunk += tm.elapsed_ms(); tm.reset(); }
-            if (!(st = run_hc_read(dev, *vtr_or->second, output_hc_, *qwen4_mtp_.verify_norm, nullptr, M))) return st;
-            if (!(st = dev.op_gemm(s, *qwen4_mtp_.verify_norm, *lm_head_.buf, *qwen4_mtp_.verify_logits,
-                                   {.M = M, .N = cfg_.vocab_size, .K = H, .trans_b = true,
-                                    .alpha = lm_head_.tensor_scale * cfg_.output_multiplier, .b_dtype = lm_head_.dtype}))) return st;
-            if (dev.op_argmax_batch_launch(s, *qwen4_mtp_.verify_logits, M, cfg_.vocab_size).is_ok()) {
-                qwen4_mtp_.verify_has_batched_argmax = true;
-            } else {
-                qwen4_mtp_.verify_has_batched_argmax = false;
-            }
-            return Status::ok();
-        };
-
-        bool ran_verify_graph = false;
-        if (can_graph_verify && vg_state == 2 && vg_m == M) {
-            qwen4_mtp_.ple_snap_state = ple_state_;
-            if (!(st = kv_cache_.ensure_blocks_for(pos + M))) return st;
-            if (!(st = pre_upload_verify_inputs())) return st;
-            if (!(st = dev.launch_decode_graph(pos, v_slot))) return st;
-            kv_cache_.advance(M);
-            if (prof_mtp) { (void)dev.synchronize(); t_vtrunk += tm.elapsed_ms(); tm.reset(); }
-            ran_verify_graph = true;
-        } else if (can_graph_verify && vg_state == 1) {
-            qwen4_mtp_.ple_snap_state = ple_state_;
-            if (!(st = kv_cache_.ensure_blocks_for(pos + M))) return st;
-            if (!(st = pre_upload_verify_inputs())) return st;
-            if (dev.begin_decode_graph_capture(pos, v_slot).is_ok()) {
-                pre_uploaded_decode_ = true;
-                is_capturing_verify = true;
-                Status cap_st = run_verify_body();
-                is_capturing_verify = false;
-                pre_uploaded_decode_ = false;
-                Status end_st = dev.end_decode_graph_capture(v_slot);
-                if (cap_st.is_ok() && end_st.is_ok()) {
-                    vg_state = 2;
-                    vg_m = M;
-                    SI_LOG_INFO("MTP Verify CUDA graph captured (slot=%u, M=%u, pos=%u)", v_slot, M, pos);
-                    if (!(st = dev.launch_decode_graph(pos, v_slot))) return st;
-                    ran_verify_graph = true;
-                } else {
-                    vg_state = 3;
-                    SI_LOG_WARN("MTP Verify CUDA graph capture failed (slot=%u, M=%u): %s",
-                                v_slot, M, (!cap_st ? cap_st.message() : end_st.message()).c_str());
-                }
-            } else {
-                vg_state = 3;
+                if (!(st = dev.copy_to_device(**pe_or, 0, pp, ple_bytes))) return st;
             }
         }
-        if (!ran_verify_graph) {
-            if (can_graph_verify && vg_state == 0) {
-                qwen4_mtp_.ple_snap_state = ple_state_;
-                if (!(st = pre_upload_verify_inputs())) return st;
-                pre_uploaded_decode_ = true;
-                st = run_verify_body();
-                pre_uploaded_decode_ = false;
-                if (!st) return st;
-                vg_state = 1;
-            } else {
-                if (!(st = run_verify_body())) return st;
+        return Status::ok();
+    }
+
+    Status read_verify_argmax(Device& dev, Stream& s, const Buffer& logits_buf,
+                              uint32_t M, bool batched_launched, int32_t* out_toks) const {
+        if (batched_launched) {
+            return dev.read_argmax_results(s, out_toks, M);
+        }
+        for (uint32_t mi = 0u; mi < M; ++mi) {
+            auto a_or = dev.op_argmax_offset(s, logits_buf,
+                                             static_cast<std::size_t>(mi) * m.cfg_.vocab_size, m.cfg_.vocab_size);
+            if (!a_or) return a_or.status();
+            out_toks[mi] = *a_or;
+        }
+        return Status::ok();
+    }
+
+    StatusOr<std::vector<int32_t>> generate(std::span<const int32_t> prompt_tokens,
+                                            uint32_t max_new_tokens,
+                                            const SamplerConfig& sampler_cfg,
+                                            const std::function<void(int32_t)>& on_token) const {
+        auto& mtp = m.qwen4_mtp_;
+        Device& dev = *mtp.dev;
+        Stream& s = dev.default_stream();
+        const uint32_t H = m.cfg_.hidden_size;
+        const uint32_t HC = m.cfg_.hc_count;
+        const uint32_t stream_dim = HC * H;
+        const std::size_t row_bytes = static_cast<std::size_t>(stream_dim) * sizeof(float);
+        const uint32_t max_k = std::min<uint32_t>(m.mtp_draft_k_, 5u);
+        const bool enable_suffix = []() {
+            const char* v = std::getenv("SI_DISABLE_SUFFIX_DRAFT");
+            return !(v && v[0] == '1');
+        }();
+        uint32_t max_suf_k = 0u;
+        if (enable_suffix) {
+            const uint64_t fv_gen = (dev.info().kind != DeviceKind::Cpu) ? dev.query_free_mem_bytes() : (1ULL << 30);
+            if (fv_gen >= 280ULL * 1024ULL * 1024ULL)      max_suf_k = 11u;
+            else if (fv_gen >= 140ULL * 1024ULL * 1024ULL) max_suf_k = 5u;
+            else                                           max_suf_k = max_k;
+        }
+        if (const char* ev = std::getenv("SI_SUFFIX_MAX_K")) {
+            const int v = std::atoi(ev);
+            if (v >= 0 && v <= 15) max_suf_k = static_cast<uint32_t>(v);
+        }
+        const uint32_t max_m = std::max<uint32_t>(max_k + 1u, max_suf_k + 1u);
+
+        m.reset_kv();
+        Sampler sampler(sampler_cfg);
+        m.stats_.prompt_tokens = static_cast<uint32_t>(prompt_tokens.size());
+
+        // 1. Prefill trunk chunk-by-chunk, updating MTP KV cache on positions 0..L-2 and keeping h_trunk[L-1].
+        Timer t_prefill;
+        uint32_t max_prefill_chunk = 512u;
+        if (dev.info().kind != DeviceKind::Cpu) {
+            const uint64_t fv = dev.query_free_mem_bytes();
+            if (fv >= 420ULL * 1024ULL * 1024ULL)      max_prefill_chunk = 1024u;
+            else if (fv >= 260ULL * 1024ULL * 1024ULL) max_prefill_chunk = 512u;
+            else if (fv >= 140ULL * 1024ULL * 1024ULL) max_prefill_chunk = 256u;
+            else                                       max_prefill_chunk = 128u;
+        }
+        if (const char* env_chunk = std::getenv("SI_PREFILL_CHUNK")) {
+            const int v = std::atoi(env_chunk);
+            if (v >= 64 && v <= 8192) max_prefill_chunk = static_cast<uint32_t>(v);
+        }
+        auto last_h_or = m.ensure_scratch(dev, mtp.last_trunk_h, static_cast<std::size_t>(max_m) * row_bytes);
+        auto carry_or  = m.ensure_scratch(dev, mtp.h_carry, row_bytes);
+        if (!last_h_or || !carry_or) return Status::out_of_memory("MTP carry scratch failed");
+
+        const std::size_t L = prompt_tokens.size();
+        Device* last_dev = nullptr;
+        BufferPtr last_chunk_h;
+        uint32_t last_chunk_len = 0u;
+        Status st = Status::ok();
+        for (std::size_t off = 0u; off < L; ) {
+            const uint32_t chunk = static_cast<uint32_t>(std::min<std::size_t>(max_prefill_chunk, L - off));
+            auto tr_or = m.forward_trunk(prompt_tokens.subspan(off, chunk), static_cast<uint32_t>(off));
+            if (!tr_or) return tr_or.status();
+            last_dev = tr_or->first;
+            last_chunk_h = tr_or->second;
+            last_chunk_len = chunk;
+            const uint32_t kv_n = (off + chunk < L) ? chunk : (chunk > 0u ? (chunk - 1u) : 0u);
+            if (kv_n > 0u) {
+                if (!(st = kv_prefill(*last_chunk_h, prompt_tokens.subspan(off + 1u, kv_n),
+                                      static_cast<uint32_t>(off)))) return st;
             }
+            off += chunk;
+        }
+        if (!(st = dev.copy_buffer(s, *last_chunk_h, static_cast<std::size_t>(last_chunk_len - 1u) * row_bytes,
+                                   *mtp.last_trunk_h, 0, row_bytes))) return st;
+        auto logits_or = m.run_lm_head_last(last_dev, *last_chunk_h, last_chunk_len);
+        if (!logits_or) return logits_or.status();
+        m.stats_.prefill_ms = t_prefill.elapsed_ms();
+
+        std::vector<int32_t> generated;
+        generated.reserve(max_new_tokens);
+        uint32_t pos = static_cast<uint32_t>(L);
+        int32_t anchor = sampler.sample(*logits_or);
+
+        Timer t_decode;
+        generated.push_back(anchor);
+        ++m.stats_.generated_tokens;
+        if (on_token) on_token(anchor);
+        if (m.cfg_.is_eos_token(anchor) || generated.size() >= max_new_tokens ||
+            (m.gen_cancel_ && m.gen_cancel_->load(std::memory_order_relaxed))) {
+            m.stats_.decode_ms = t_decode.elapsed_ms();
+            return generated;
         }
 
-        if (qwen4_mtp_.verify_has_batched_argmax) {
-            if (!(st = dev.read_argmax_results(s, target_toks.data(), M))) return st;
-        } else {
-            for (uint32_t m = 0u; m < M; ++m) {
-                auto a_or = dev.op_argmax_offset(s, *qwen4_mtp_.verify_logits,
-                                                 static_cast<std::size_t>(m) * cfg_.vocab_size, cfg_.vocab_size);
-                if (!a_or) return a_or.status();
-                target_toks[m] = *a_or;
-            }
+        last_chunk_h.reset();
+        reset_prefill_scratch(dev);
+        dev.trim_prefill_scratch();
+        if (!(st = m.mtp_ensure_gdn_snaps(max_m))) return st;
+        if (!m.ensure_scratch(dev, mtp.verify_norm, static_cast<std::size_t>(max_m) * H * sizeof(float)) ||
+            !m.ensure_scratch(dev, mtp.verify_logits, static_cast<std::size_t>(max_m) * m.cfg_.vocab_size * sizeof(float))) {
+            return Status::out_of_memory("MTP verify logits scratch failed");
         }
-        if (prof_mtp) { t_vlm += tm.elapsed_ms(); tm.reset(); }
+        if (!(st = presize_decode_scratch(dev, max_m, row_bytes))) return st;
 
-        // 4. Exact greedy lossless acceptance check!
-        uint32_t n_accept = 0u;
-        while (n_accept < k_draft && target_toks[n_accept] == batch_toks[n_accept + 1u]) {
-            ++n_accept;
-        }
-        stats_.mtp_accepted_tokens += n_accept;
-        if (used_suffix) {
-            suf_acc += n_accept;
-            const float r = k_draft > 0u ? (static_cast<float>(n_accept) / static_cast<float>(k_draft)) : 0.0f;
-            suf_acc_ema = 0.75f * suf_acc_ema + 0.25f * r;
-        } else if (enable_adaptive_k) {
-            ++mtp_non_suf_steps;
-            p0_ema = 0.80f * p0_ema + 0.20f * ((n_accept >= 1u) ? 1.0f : 0.0f);
-            if (k_draft >= 2u) {
-                p01_ema = 0.80f * p01_ema + 0.20f * ((n_accept >= 2u) ? 1.0f : 0.0f);
-            } else {
-                ++mtp_k1_streak;
-            }
-            if (mtp_non_suf_steps >= 4u) {
-                const float gain_ratio = p01_ema / (1.0f + p0_ema);
-                if (mtp_k_cur == 2u && gain_ratio < 0.24f) {
-                    mtp_k_cur = 1u;
-                    mtp_k1_streak = 0u;
-                } else if (mtp_k_cur == 1u && gain_ratio > 0.28f) {
-                    mtp_k_cur = 2u;
-                    mtp_k1_streak = 0u;
-                }
-            }
-        }
+        std::vector<int32_t> batch_toks;
+        batch_toks.reserve(max_m);
+        std::vector<int32_t> target_toks(max_m, 0);
 
-        // 5. Emit all accepted tokens + 1 bonus/corrected token!
-        bool hit_eos = false;
-        const uint32_t emit_cnt = std::min<uint32_t>(n_accept + 1u, rem);
-        for (uint32_t i = 0u; i < emit_cnt; ++i) {
-            const int32_t tok = target_toks[i];
-            generated.push_back(tok);
-            hist.push_back(tok);
-            ++stats_.generated_tokens;
-            if (on_token) on_token(tok);
-            if (cfg_.is_eos_token(tok)) {
-                hit_eos = true;
+        std::vector<int32_t> hist;
+        hist.reserve(prompt_tokens.size() + max_new_tokens);
+        hist.insert(hist.end(), prompt_tokens.begin(), prompt_tokens.end());
+        hist.push_back(anchor);
+        float suf_acc_ema = 0.50f;
+
+        const bool prof_mtp = []() {
+            const char* v = std::getenv("SI_PROFILE_MTP");
+            return v && v[0] == '1';
+        }();
+        double t_draft = 0.0, t_snap = 0.0, t_vtrunk = 0.0, t_vlm = 0.0, t_rb = 0.0, t_kvref = 0.0;
+        uint64_t suf_steps = 0u, suf_acc = 0u, suf_drafted = 0u;
+        const bool enable_adaptive_k = (max_k == 2u) && []() {
+            const char* v = std::getenv("SI_DISABLE_ADAPTIVE_MTP");
+            return !(v && v[0] == '1');
+        }();
+        float p0_ema = 0.70f;
+        float p01_ema = 0.45f;
+        uint32_t mtp_k_cur = max_k;
+        uint32_t mtp_non_suf_steps = 0u;
+        uint32_t mtp_k1_streak = 0u;
+
+        while (generated.size() < max_new_tokens) {
+            const uint32_t rem = max_new_tokens - static_cast<uint32_t>(generated.size());
+            const uint32_t cap_rem = rem > 0u ? (rem - 1u) : 0u;
+            const uint32_t cap_kv  = (pos + 2u < mtp.kv_max_seq) ? (mtp.kv_max_seq - pos - 2u) : 0u;
+            const uint32_t max_allowed_k = std::min<uint32_t>(cap_rem, cap_kv);
+            if (max_allowed_k == 0u) {
+                int32_t one[1] = {anchor};
+                auto l_or = m.forward(one, pos);
+                if (!l_or) return l_or.status();
+                int32_t nxt = sampler.sample(*l_or);
+                generated.push_back(nxt);
+                ++m.stats_.generated_tokens;
+                if (on_token) on_token(nxt);
                 break;
             }
-        }
-        if (hit_eos || generated.size() >= max_new_tokens) break;
 
-        // 6. Exact KV + GDN + PLE rollback when n_accept < k_draft!
-        kv_cache_.set_seq_len(pos + n_accept + 1u);
-        if (n_accept < k_draft) {
-            if (!(st = mtp_rollback_gdn(n_accept + 1u))) return st;
-            // Also restore ple_state_.tok_hist accurately for accepted tokens!
-            if (ple_layer_count_ > 0u && ple_table_.valid()) {
-                for (uint32_t i = 0u; i <= n_accept; ++i) {
-                    const int32_t t_acc = batch_toks[i];
-                    if (ple_state_.tok_hist.size() >= 1u) {
-                        for (std::size_t j = 0u; j + 1u < ple_state_.tok_hist.size(); ++j) {
-                            ple_state_.tok_hist[j] = ple_state_.tok_hist[j + 1u];
-                        }
-                        ple_state_.tok_hist.back() = t_acc;
+            // 2. Hybrid Draft: 0.002ms Suffix/N-gram match first, else GPU blk.40 MTP.
+            Timer tm;
+            batch_toks.clear();
+            batch_toks.push_back(anchor);
+            bool used_suffix = false;
+            const uint32_t suf_cap = std::min<uint32_t>(max_suf_k, max_allowed_k);
+            if (suf_cap >= 2u) {
+                const SuffixMatch sm = find_best_suffix_match(hist, suf_cap, /*min_hist=*/4u, /*early_stop_ml=*/6u);
+                uint32_t eff_cap = 0u;
+                if (sm.match_len >= 5u && sm.avail >= 4u) {
+                    eff_cap = suf_cap;
+                } else if (sm.match_len >= 4u || (sm.match_len == 3u && suf_acc_ema >= 0.40f)) {
+                    eff_cap = std::min<uint32_t>(suf_cap, max_k);
+                }
+                const uint32_t take = (eff_cap >= 2u) ? static_cast<uint32_t>(std::min<std::size_t>(eff_cap, sm.avail)) : 0u;
+                if (take >= 2u) {
+                    for (uint32_t j = 1u; j <= take; ++j) batch_toks.push_back(hist[sm.pos + j]);
+                    used_suffix = true;
+                    if (!(st = dev.copy_buffer(s, *mtp.last_trunk_h, 0, *mtp.h_carry, 0, row_bytes))) return st;
+                    ++suf_steps;
+                }
+            }
+            if (!used_suffix) {
+                uint32_t desired_k = max_k;
+                if (enable_adaptive_k && mtp_non_suf_steps >= 4u) {
+                    if (mtp_k_cur == 1u && mtp_k1_streak >= 16u) {
+                        desired_k = 2u;
+                        mtp_k1_streak = 0u;
+                    } else {
+                        desired_k = mtp_k_cur;
+                    }
+                }
+                const uint32_t k_mtp = std::min<uint32_t>(desired_k, max_allowed_k);
+                for (uint32_t r = 0u; r < k_mtp; ++r) {
+                    const Buffer& h_src = (r == 0u) ? *mtp.last_trunk_h : *mtp.h_carry;
+                    auto d_or = draft_step(h_src, batch_toks[r], pos - 1u + r, *mtp.h_carry);
+                    if (!d_or) return d_or.status();
+                    batch_toks.push_back(*d_or);
+                }
+            }
+            const uint32_t k_draft = static_cast<uint32_t>(batch_toks.size()) - 1u;
+            if (prof_mtp) { (void)dev.synchronize(); t_draft += tm.elapsed_ms(); tm.reset(); }
+            m.stats_.mtp_drafted_tokens += k_draft;
+            if (used_suffix) suf_drafted += k_draft;
+            ++m.stats_.mtp_verify_steps;
+
+            // 3. Multi-slot CUDA Graph batched trunk verify on [anchor, d_1..d_K].
+            const uint32_t M = k_draft + 1u;
+            const uint32_t mtp_graph_target_m = max_k + 1u;
+            const uint32_t suf_graph_target_m = (max_suf_k >= 2u) ? (max_suf_k + 1u) : 0u;
+            const bool is_slot1 = (M == mtp_graph_target_m);
+            const bool is_slot6 = (!is_slot1 && max_k >= 2u && M == 2u);
+            const bool is_slot5 = (!is_slot1 && !is_slot6 && suf_graph_target_m > 0u && M == suf_graph_target_m);
+            const uint32_t v_slot = is_slot5 ? 5u : (is_slot6 ? 6u : 1u);
+            int& vg_state = is_slot5 ? mtp.suf_graph_state : (is_slot6 ? mtp.verify1_graph_state : mtp.verify_graph_state);
+            uint32_t& vg_m = is_slot5 ? mtp.suf_graph_m : (is_slot6 ? mtp.verify1_graph_m : mtp.verify_graph_m);
+            const uint64_t s5_min_vram = (M <= 6u) ? (64ULL * 1024ULL * 1024ULL) : (160ULL * 1024ULL * 1024ULL);
+            const bool slot5_ok = is_slot5 && (vg_state == 2 || dev.query_free_mem_bytes() >= s5_min_vram);
+            const bool can_graph_verify =
+                m.single_gpu_graph_eligible_ && dev.supports_decode_graph() &&
+                (is_slot1 || is_slot6 || slot5_ok) && (m.ple_layer_count_ <= 1u);
+
+            const std::span<const int32_t> batch_span(batch_toks.data(), M);
+            bool is_capturing_verify = false;
+            auto run_verify_body = [&]() -> Status {
+                if (!(st = m.mtp_snapshot_gdn())) return st;
+                if (prof_mtp && !is_capturing_verify) { (void)dev.synchronize(); t_snap += tm.elapsed_ms(); tm.reset(); }
+                m.mtp_saving_gdn_inputs_ = true;
+                m.mtp_saved_gdn_seq_ = M;
+                auto vtr_or = m.forward_trunk(batch_span, pos);
+                m.mtp_saving_gdn_inputs_ = false;
+                if (!vtr_or) return vtr_or.status();
+                if (!(st = dev.copy_buffer(s, *vtr_or->second, 0, *mtp.last_trunk_h, 0,
+                                           static_cast<std::size_t>(M) * row_bytes))) return st;
+                if (prof_mtp && !is_capturing_verify) { (void)dev.synchronize(); t_vtrunk += tm.elapsed_ms(); tm.reset(); }
+                if (!(st = m.run_hc_read(dev, *vtr_or->second, m.output_hc_, *mtp.verify_norm, nullptr, M))) return st;
+                if (!(st = dev.op_gemm(s, *mtp.verify_norm, *m.lm_head_.buf, *mtp.verify_logits,
+                                       {.M = M, .N = m.cfg_.vocab_size, .K = H, .trans_b = true,
+                                        .alpha = m.lm_head_.tensor_scale * m.cfg_.output_multiplier,
+                                        .b_dtype = m.lm_head_.dtype}))) return st;
+                mtp.verify_has_batched_argmax =
+                    dev.op_argmax_batch_launch(s, *mtp.verify_logits, M, m.cfg_.vocab_size).is_ok();
+                return Status::ok();
+            };
+
+            bool ran_verify_graph = false;
+            if (can_graph_verify && vg_state == 2 && vg_m == M) {
+                mtp.ple_snap_state = m.ple_state_;
+                if (!(st = m.kv_cache_.ensure_blocks_for(pos + M))) return st;
+                if (!(st = pre_upload_verify_inputs(dev, s, batch_span))) return st;
+                if (!(st = dev.launch_decode_graph(pos, v_slot))) return st;
+                m.kv_cache_.advance(M);
+                if (prof_mtp) { (void)dev.synchronize(); t_vtrunk += tm.elapsed_ms(); tm.reset(); }
+                ran_verify_graph = true;
+            } else if (can_graph_verify && vg_state == 1) {
+                mtp.ple_snap_state = m.ple_state_;
+                if (!(st = m.kv_cache_.ensure_blocks_for(pos + M))) return st;
+                if (!(st = pre_upload_verify_inputs(dev, s, batch_span))) return st;
+                if (dev.begin_decode_graph_capture(pos, v_slot).is_ok()) {
+                    m.pre_uploaded_decode_ = true;
+                    is_capturing_verify = true;
+                    Status cap_st = run_verify_body();
+                    is_capturing_verify = false;
+                    m.pre_uploaded_decode_ = false;
+                    Status end_st = dev.end_decode_graph_capture(v_slot);
+                    if (cap_st.is_ok() && end_st.is_ok()) {
+                        vg_state = 2;
+                        vg_m = M;
+                        SI_LOG_INFO("MTP Verify CUDA graph captured (slot=%u, M=%u, pos=%u)", v_slot, M, pos);
+                        if (!(st = dev.launch_decode_graph(pos, v_slot))) return st;
+                        ran_verify_graph = true;
+                    } else {
+                        vg_state = 3;
+                        SI_LOG_WARN("MTP Verify CUDA graph capture failed (slot=%u, M=%u): %s",
+                                    v_slot, M, (!cap_st ? cap_st.message() : end_st.message()).c_str());
+                    }
+                } else {
+                    vg_state = 3;
+                }
+            }
+            if (!ran_verify_graph) {
+                if (can_graph_verify && vg_state == 0) {
+                    mtp.ple_snap_state = m.ple_state_;
+                    if (!(st = pre_upload_verify_inputs(dev, s, batch_span))) return st;
+                    m.pre_uploaded_decode_ = true;
+                    st = run_verify_body();
+                    m.pre_uploaded_decode_ = false;
+                    if (!st) return st;
+                    vg_state = 1;
+                } else {
+                    if (!(st = run_verify_body())) return st;
+                }
+            }
+
+            if (!(st = read_verify_argmax(dev, s, *mtp.verify_logits, M,
+                                          mtp.verify_has_batched_argmax, target_toks.data()))) return st;
+            if (prof_mtp) { t_vlm += tm.elapsed_ms(); tm.reset(); }
+
+            // 4. Exact greedy lossless acceptance + adaptive K=1/2 tracker.
+            uint32_t n_accept = 0u;
+            while (n_accept < k_draft && target_toks[n_accept] == batch_toks[n_accept + 1u]) {
+                ++n_accept;
+            }
+            m.stats_.mtp_accepted_tokens += n_accept;
+            if (used_suffix) {
+                suf_acc += n_accept;
+                const float r = k_draft > 0u ? (static_cast<float>(n_accept) / static_cast<float>(k_draft)) : 0.0f;
+                suf_acc_ema = 0.75f * suf_acc_ema + 0.25f * r;
+            } else if (enable_adaptive_k) {
+                ++mtp_non_suf_steps;
+                p0_ema = 0.80f * p0_ema + 0.20f * ((n_accept >= 1u) ? 1.0f : 0.0f);
+                if (k_draft >= 2u) {
+                    p01_ema = 0.80f * p01_ema + 0.20f * ((n_accept >= 2u) ? 1.0f : 0.0f);
+                } else {
+                    ++mtp_k1_streak;
+                }
+                if (mtp_non_suf_steps >= 4u) {
+                    const float gain_ratio = p01_ema / (1.0f + p0_ema);
+                    if (mtp_k_cur == 2u && gain_ratio < 0.24f) {
+                        mtp_k_cur = 1u;
+                        mtp_k1_streak = 0u;
+                    } else if (mtp_k_cur == 1u && gain_ratio > 0.28f) {
+                        mtp_k_cur = 2u;
+                        mtp_k1_streak = 0u;
                     }
                 }
             }
-        }
-        if (prof_mtp) { (void)dev.synchronize(); t_rb += tm.elapsed_ms(); tm.reset(); }
 
-        // 7. Refresh MTP KV for accepted trunk positions (including pos-1 when suffix draft skipped blk.40!)
-        if (used_suffix) {
-            int32_t anc_arr[1] = {anchor};
-            if (!(st = mtp_kv_prefill(*qwen4_mtp_.h_carry, std::span<const int32_t>(anc_arr, 1u), pos - 1u))) return st;
+            // 5. Emit all accepted tokens + 1 bonus/corrected token.
+            bool hit_eos = false;
+            const uint32_t emit_cnt = std::min<uint32_t>(n_accept + 1u, rem);
+            for (uint32_t i = 0u; i < emit_cnt; ++i) {
+                const int32_t tok = target_toks[i];
+                generated.push_back(tok);
+                hist.push_back(tok);
+                ++m.stats_.generated_tokens;
+                if (on_token) on_token(tok);
+                if (m.cfg_.is_eos_token(tok)) {
+                    hit_eos = true;
+                    break;
+                }
+            }
+            if (hit_eos || generated.size() >= max_new_tokens) break;
+
+            // 6. Exact KV + GDN + PLE rollback when n_accept < k_draft.
+            m.kv_cache_.set_seq_len(pos + n_accept + 1u);
+            if (n_accept < k_draft) {
+                if (!(st = m.mtp_rollback_gdn(n_accept + 1u))) return st;
+                if (m.ple_layer_count_ > 0u && m.ple_table_.valid() && !m.ple_state_.tok_hist.empty()) {
+                    for (uint32_t i = 0u; i <= n_accept; ++i) {
+                        for (std::size_t j = 0u; j + 1u < m.ple_state_.tok_hist.size(); ++j) {
+                            m.ple_state_.tok_hist[j] = m.ple_state_.tok_hist[j + 1u];
+                        }
+                        m.ple_state_.tok_hist.back() = batch_toks[i];
+                    }
+                }
+            }
+            if (prof_mtp) { (void)dev.synchronize(); t_rb += tm.elapsed_ms(); tm.reset(); }
+
+            // 7. Refresh MTP KV for accepted trunk positions & shift row n_accept -> row 0.
+            if (used_suffix) {
+                int32_t anc_arr[1] = {anchor};
+                if (!(st = kv_prefill(*mtp.h_carry, std::span<const int32_t>(anc_arr, 1u), pos - 1u))) return st;
+            }
+            if (n_accept > 0u) {
+                if (!(st = kv_prefill(*mtp.last_trunk_h, std::span<const int32_t>(target_toks.data(), n_accept), pos))) return st;
+                if (!(st = dev.copy_buffer(s, *mtp.last_trunk_h, static_cast<std::size_t>(n_accept) * row_bytes,
+                                           *mtp.last_trunk_h, 0, row_bytes))) return st;
+            }
+            if (prof_mtp) { (void)dev.synchronize(); t_kvref += tm.elapsed_ms(); }
+            anchor = target_toks[n_accept];
+            pos += n_accept + 1u;
         }
-        if (n_accept > 0u) {
-            if (!(st = mtp_kv_prefill(*qwen4_mtp_.last_trunk_h,
-                                      std::span<const int32_t>(target_toks.data(), n_accept), pos))) return st;
+
+        if (prof_mtp && m.stats_.mtp_verify_steps > 0) {
+            const double ns = static_cast<double>(m.stats_.mtp_verify_steps);
+            SI_LOG_INFO("MTPProfile (%llu steps, suf=%llu acc=%llu/%llu): draft=%.2fms snap=%.2fms vtrunk=%.2fms vlm=%.2fms rb=%.2fms kvref=%.2fms | total=%.2fms/step",
+                        static_cast<unsigned long long>(m.stats_.mtp_verify_steps),
+                        static_cast<unsigned long long>(suf_steps),
+                        static_cast<unsigned long long>(suf_acc),
+                        static_cast<unsigned long long>(suf_drafted),
+                        t_draft / ns, t_snap / ns, t_vtrunk / ns, t_vlm / ns, t_rb / ns, t_kvref / ns,
+                        (t_draft + t_snap + t_vtrunk + t_vlm + t_rb + t_kvref) / ns);
         }
-        // Move h_trunk[pos + n_accept] (row n_accept) to row 0 of qwen4_mtp_.last_trunk_h for next step's draft round 0!
-        if (n_accept > 0u) {
-            if (!(st = dev.copy_buffer(s, *qwen4_mtp_.last_trunk_h, static_cast<std::size_t>(n_accept) * row_bytes,
-                                       *qwen4_mtp_.last_trunk_h, 0, row_bytes))) return st;
-        }
-        if (prof_mtp) { (void)dev.synchronize(); t_kvref += tm.elapsed_ms(); }
-        anchor = target_toks[n_accept];
-        pos += n_accept + 1u;
+
+        m.stats_.decode_ms = t_decode.elapsed_ms();
+        return generated;
     }
 
-    if (prof_mtp && stats_.mtp_verify_steps > 0) {
-        const double ns = static_cast<double>(stats_.mtp_verify_steps);
-        SI_LOG_INFO("MTPProfile (%llu steps, suf=%llu acc=%llu/%llu): draft=%.2fms snap=%.2fms vtrunk=%.2fms vlm=%.2fms rb=%.2fms kvref=%.2fms | total=%.2fms/step",
-                    static_cast<unsigned long long>(stats_.mtp_verify_steps),
-                    static_cast<unsigned long long>(suf_steps),
-                    static_cast<unsigned long long>(suf_acc),
-                    static_cast<unsigned long long>(suf_drafted),
-                    t_draft / ns, t_snap / ns, t_vtrunk / ns, t_vlm / ns, t_rb / ns, t_kvref / ns,
-                    (t_draft + t_snap + t_vtrunk + t_vlm + t_rb + t_kvref) / ns);
-    }
+    StatusOr<std::vector<int32_t>> generate_suffix_spec(std::span<const int32_t> prompt_tokens,
+                                                        uint32_t max_new_tokens,
+                                                        const SamplerConfig& sampler_cfg,
+                                                        const std::function<void(int32_t)>& on_token) const {
+        Device& dev = *m.plan_.embed_device;
+        Stream& s = dev.default_stream();
+        auto& mtp = m.qwen4_mtp_;
+        const uint32_t H = m.cfg_.hidden_size;
+        uint32_t max_suf_k = 4u;
+        if (const char* ev = std::getenv("SI_NEMO_SUFFIX_K")) {
+            const int v = std::atoi(ev);
+            if (v >= 2 && v <= 6) max_suf_k = static_cast<uint32_t>(v);
+        }
+        const uint32_t max_m = max_suf_k + 1u;
 
-    stats_.decode_ms = t_decode.elapsed_ms();
-    return generated;
+        m.reset_kv();
+        Sampler sampler(sampler_cfg);
+        m.stats_.prompt_tokens = static_cast<uint32_t>(prompt_tokens.size());
+
+        Timer t_prefill;
+        auto logits_or = m.forward(prompt_tokens, 0);
+        if (!logits_or) return logits_or.status();
+        m.stats_.prefill_ms = t_prefill.elapsed_ms();
+
+        dev.trim_prefill_scratch();
+        mtp.dev = &dev;
+        Status st = Status::ok();
+        bool snaps_inited = false;
+
+        std::vector<int32_t> generated;
+        generated.reserve(max_new_tokens);
+        std::vector<int32_t> hist;
+        hist.reserve(prompt_tokens.size() + max_new_tokens);
+        hist.insert(hist.end(), prompt_tokens.begin(), prompt_tokens.end());
+
+        uint32_t pos = static_cast<uint32_t>(prompt_tokens.size());
+        int32_t anchor = sampler.sample(*logits_or);
+
+        Timer t_decode;
+        generated.push_back(anchor);
+        hist.push_back(anchor);
+        ++m.stats_.generated_tokens;
+        if (on_token) on_token(anchor);
+        if (m.cfg_.is_eos_token(anchor) || generated.size() >= max_new_tokens) {
+            m.stats_.decode_ms = t_decode.elapsed_ms();
+            return generated;
+        }
+
+        std::vector<int32_t> batch_toks;
+        batch_toks.reserve(max_m);
+        std::vector<int32_t> target_toks(max_m, 0);
+
+        while (generated.size() < max_new_tokens) {
+            const uint32_t rem = max_new_tokens - static_cast<uint32_t>(generated.size());
+            const uint32_t cap_k = std::min<uint32_t>(max_suf_k, rem > 0u ? (rem - 1u) : 0u);
+            batch_toks.clear();
+            batch_toks.push_back(anchor);
+            bool do_spec = false;
+            if (cap_k >= 2u && pos + cap_k + 1u < m.kv_cache_.max_seq_len()) {
+                // On host-offloaded MoE (NemoChonk), rejected drafts cost extra DDR5 reads: require >=5-token match.
+                const SuffixMatch sm = find_best_suffix_match(hist, cap_k, /*min_hist=*/6u, /*early_stop_ml=*/5u);
+                const uint32_t take = (sm.match_len >= 5u)
+                    ? static_cast<uint32_t>(std::min<std::size_t>(cap_k, sm.avail)) : 0u;
+                if (take >= 2u) {
+                    for (uint32_t j = 1u; j <= take; ++j) batch_toks.push_back(hist[sm.pos + j]);
+                    do_spec = true;
+                }
+            }
+            if (!do_spec) {
+                int32_t one[1] = {anchor};
+                auto l_or = m.forward(one, pos);
+                if (!l_or) return l_or.status();
+                int32_t nxt = sampler.sample(*l_or);
+                generated.push_back(nxt);
+                hist.push_back(nxt);
+                ++m.stats_.generated_tokens;
+                if (on_token) on_token(nxt);
+                if (m.cfg_.is_eos_token(nxt)) break;
+                anchor = nxt;
+                ++pos;
+                continue;
+            }
+
+            if (!snaps_inited) {
+                if (!(st = m.mtp_ensure_gdn_snaps(max_m))) return st;
+                if (!m.ensure_scratch(dev, mtp.verify_norm, static_cast<std::size_t>(max_m) * H * sizeof(float)) ||
+                    !m.ensure_scratch(dev, mtp.verify_logits, static_cast<std::size_t>(max_m) * m.cfg_.vocab_size * sizeof(float))) {
+                    return Status::out_of_memory("Suffix spec verify scratch failed");
+                }
+                snaps_inited = true;
+            }
+            const uint32_t k_draft = static_cast<uint32_t>(batch_toks.size()) - 1u;
+            const uint32_t M = k_draft + 1u;
+            m.stats_.mtp_drafted_tokens += k_draft;
+            ++m.stats_.mtp_verify_steps;
+
+            if (!(st = m.mtp_snapshot_gdn())) return st;
+            m.mtp_saving_gdn_inputs_ = true;
+            m.mtp_saved_gdn_seq_ = M;
+            auto vtr_or = m.forward_trunk(std::span<const int32_t>(batch_toks.data(), M), pos);
+            m.mtp_saving_gdn_inputs_ = false;
+            if (!vtr_or) return vtr_or.status();
+
+            if (m.cfg_.is_hc() && m.cfg_.hc_static) {
+                if (!(st = m.run_static_hc_read(dev, *vtr_or->second, *m.hc_head_read_.buf, *m.output_norm_.buf, *mtp.verify_norm, M))) return st;
+            } else if (m.cfg_.is_hc()) {
+                if (!(st = m.run_hc_read(dev, *vtr_or->second, m.output_hc_, *mtp.verify_norm, nullptr, M))) return st;
+            } else {
+                if (!(st = dev.op_rmsnorm(s, *vtr_or->second, *m.output_norm_.buf, *mtp.verify_norm,
+                                          {.rows = M, .cols = H, .eps = m.cfg_.rms_norm_eps,
+                                           .add_one = m.cfg_.final_norm_add_one}))) return st;
+            }
+            if (!(st = dev.op_gemm(s, *mtp.verify_norm, *m.lm_head_.buf, *mtp.verify_logits,
+                                   {.M = M, .N = m.cfg_.vocab_size, .K = H, .trans_b = true,
+                                    .alpha = m.lm_head_.tensor_scale * m.cfg_.output_multiplier,
+                                    .b_dtype = m.lm_head_.dtype}))) return st;
+            const bool batched_am = dev.op_argmax_batch_launch(s, *mtp.verify_logits, M, m.cfg_.vocab_size).is_ok();
+            if (!(st = read_verify_argmax(dev, s, *mtp.verify_logits, M, batched_am, target_toks.data()))) return st;
+
+            uint32_t n_accept = 0u;
+            while (n_accept < k_draft && target_toks[n_accept] == batch_toks[n_accept + 1u]) {
+                ++n_accept;
+            }
+            m.stats_.mtp_accepted_tokens += n_accept;
+
+            bool hit_eos = false;
+            const uint32_t emit_cnt = std::min<uint32_t>(n_accept + 1u, rem);
+            for (uint32_t i = 0u; i < emit_cnt; ++i) {
+                const int32_t tok = target_toks[i];
+                generated.push_back(tok);
+                hist.push_back(tok);
+                ++m.stats_.generated_tokens;
+                if (on_token) on_token(tok);
+                if (m.cfg_.is_eos_token(tok)) {
+                    hit_eos = true;
+                    break;
+                }
+            }
+            if (hit_eos || generated.size() >= max_new_tokens) break;
+
+            m.kv_cache_.set_seq_len(pos + n_accept + 1u);
+            if (n_accept < k_draft) {
+                if (!(st = m.mtp_rollback_gdn(n_accept + 1u))) return st;
+            }
+            anchor = target_toks[n_accept];
+            pos += n_accept + 1u;
+        }
+
+        m.stats_.decode_ms = t_decode.elapsed_ms();
+        return generated;
+    }
+};
+
+Status TransformerModel::mtp_kv_prefill(const Buffer& h_wide, std::span<const int32_t> next_tokens,
+                                        uint32_t mtp_pos_offset) {
+    return Qwen4MtpRunner{*this}.kv_prefill(h_wide, next_tokens, mtp_pos_offset);
 }
 
+StatusOr<int32_t> TransformerModel::mtp_draft_step(const Buffer& h_in, int32_t tok_id,
+                                                   uint32_t mtp_pos, Buffer& h_out) {
+    return Qwen4MtpRunner{*this}.draft_step(h_in, tok_id, mtp_pos, h_out);
+}
+
+StatusOr<std::vector<int32_t>> TransformerModel::generate_qwen4_mtp(
+    std::span<const int32_t> prompt_tokens,
+    uint32_t max_new_tokens,
+    const SamplerConfig& sampler_cfg,
+    const std::function<void(int32_t)>& on_token) {
+    return Qwen4MtpRunner{*this}.generate(prompt_tokens, max_new_tokens, sampler_cfg, on_token);
+}
 
 StatusOr<std::vector<int32_t>> TransformerModel::generate_suffix_spec(
     std::span<const int32_t> prompt_tokens,
     uint32_t max_new_tokens,
     const SamplerConfig& sampler_cfg,
     const std::function<void(int32_t)>& on_token) {
-    Device& dev = *plan_.embed_device;
-    Stream& s = dev.default_stream();
-    const uint32_t H = cfg_.hidden_size;
-    uint32_t max_suf_k = 4u;
-    if (const char* ev = std::getenv("SI_NEMO_SUFFIX_K")) {
-        const int v = std::atoi(ev);
-        if (v >= 2 && v <= 6) max_suf_k = static_cast<uint32_t>(v);
-    }
-    const uint32_t max_m = max_suf_k + 1u;
-
-    reset_kv();
-    Sampler sampler(sampler_cfg);
-    stats_.prompt_tokens = static_cast<uint32_t>(prompt_tokens.size());
-
-    Timer t_prefill;
-    auto logits_or = forward(prompt_tokens, 0);
-    if (!logits_or) return logits_or.status();
-    stats_.prefill_ms = t_prefill.elapsed_ms();
-
-    dev.trim_prefill_scratch();
-    qwen4_mtp_.dev = &dev;
-    Status st = Status::ok();
-    bool snaps_inited = false;
-
-    std::vector<int32_t> generated;
-    generated.reserve(max_new_tokens);
-    std::vector<int32_t> hist;
-    hist.reserve(prompt_tokens.size() + max_new_tokens);
-    hist.insert(hist.end(), prompt_tokens.begin(), prompt_tokens.end());
-
-    uint32_t pos = static_cast<uint32_t>(prompt_tokens.size());
-    int32_t anchor = sampler.sample(*logits_or);
-
-    Timer t_decode;
-    generated.push_back(anchor);
-    hist.push_back(anchor);
-    ++stats_.generated_tokens;
-    if (on_token) on_token(anchor);
-    if (cfg_.is_eos_token(anchor) || generated.size() >= max_new_tokens) {
-        stats_.decode_ms = t_decode.elapsed_ms();
-        return generated;
-    }
-
-    std::vector<int32_t> batch_toks;
-    batch_toks.reserve(max_m);
-    std::vector<int32_t> target_toks(max_m, 0);
-
-    auto find_suffix = [&](uint32_t cap_k, std::vector<int32_t>& out) -> bool {
-        if (cap_k < 2u || hist.size() < 6u) return false;
-        const std::size_t n = hist.size();
-        const int32_t last0 = hist[n - 1u];
-        const int32_t last1 = hist[n - 2u];
-        const std::size_t scan_beg = (n > 8192u) ? (n - 8192u) : 1u;
-        uint32_t best_ml = 0u;
-        std::size_t best_pos = 0u;
-        for (std::size_t i = n - 2u; i > scan_beg; --i) {
-            if (hist[i] == last0 && hist[i - 1u] == last1) {
-                uint32_t ml = 2u;
-                while (ml < 8u && i >= ml && hist[i - ml] == hist[n - 1u - ml]) ++ml;
-                const std::size_t avail = (n - 1u) - i;
-                if (avail >= 2u && ml > best_ml) {
-                    best_ml = ml;
-                    best_pos = i;
-                    if (ml >= 5u && avail >= cap_k) break;
-                }
-            }
-        }
-        // On host-offloaded MoE (NemoChonk), rejected drafts cost extra DDR5 reads: require >=5-token match (~75-95% acc)!
-        if (best_ml >= 5u) {
-            const uint32_t take = static_cast<uint32_t>(std::min<std::size_t>(cap_k, (n - 1u) - best_pos));
-            if (take >= 2u) {
-                for (uint32_t j = 1u; j <= take; ++j) out.push_back(hist[best_pos + j]);
-                return true;
-            }
-        }
-        return false;
-    };
-
-    while (generated.size() < max_new_tokens) {
-        const uint32_t rem = max_new_tokens - static_cast<uint32_t>(generated.size());
-        const uint32_t cap_k = std::min<uint32_t>(max_suf_k, rem > 0u ? (rem - 1u) : 0u);
-        batch_toks.clear();
-        batch_toks.push_back(anchor);
-        const bool do_spec = (cap_k >= 2u && pos + cap_k + 1u < kv_cache_.max_seq_len() &&
-                              find_suffix(cap_k, batch_toks));
-        if (!do_spec) {
-            int32_t one[1] = {anchor};
-            auto l_or = forward(one, pos);
-            if (!l_or) return l_or.status();
-            int32_t nxt = sampler.sample(*l_or);
-            generated.push_back(nxt);
-            hist.push_back(nxt);
-            ++stats_.generated_tokens;
-            if (on_token) on_token(nxt);
-            if (cfg_.is_eos_token(nxt)) break;
-            anchor = nxt;
-            ++pos;
-            continue;
-        }
-
-        if (!snaps_inited) {
-            if (!(st = mtp_ensure_gdn_snaps(max_m))) return st;
-            auto vn_or = ensure_scratch(dev, qwen4_mtp_.verify_norm, static_cast<std::size_t>(max_m) * H * sizeof(float));
-            auto vl_or = ensure_scratch(dev, qwen4_mtp_.verify_logits, static_cast<std::size_t>(max_m) * cfg_.vocab_size * sizeof(float));
-            if (!vn_or || !vl_or) return Status::out_of_memory("Suffix spec verify scratch failed");
-            snaps_inited = true;
-        }
-        const uint32_t k_draft = static_cast<uint32_t>(batch_toks.size()) - 1u;
-        const uint32_t M = k_draft + 1u;
-        stats_.mtp_drafted_tokens += k_draft;
-        ++stats_.mtp_verify_steps;
-
-        if (!(st = mtp_snapshot_gdn())) return st;
-        mtp_saving_gdn_inputs_ = true;
-        mtp_saved_gdn_seq_ = M;
-        auto vtr_or = forward_trunk(std::span<const int32_t>(batch_toks.data(), M), pos);
-        mtp_saving_gdn_inputs_ = false;
-        if (!vtr_or) return vtr_or.status();
-
-        if (cfg_.is_hc() && cfg_.hc_static) {
-            if (!(st = run_static_hc_read(dev, *vtr_or->second, *hc_head_read_.buf, *output_norm_.buf, *qwen4_mtp_.verify_norm, M))) return st;
-        } else if (cfg_.is_hc()) {
-            if (!(st = run_hc_read(dev, *vtr_or->second, output_hc_, *qwen4_mtp_.verify_norm, nullptr, M))) return st;
-        } else {
-            if (!(st = dev.op_rmsnorm(s, *vtr_or->second, *output_norm_.buf, *qwen4_mtp_.verify_norm,
-                                      {.rows = M, .cols = H, .eps = cfg_.rms_norm_eps,
-                                       .add_one = cfg_.final_norm_add_one}))) return st;
-        }
-        if (!(st = dev.op_gemm(s, *qwen4_mtp_.verify_norm, *lm_head_.buf, *qwen4_mtp_.verify_logits,
-                               {.M = M, .N = cfg_.vocab_size, .K = H, .trans_b = true,
-                                .alpha = lm_head_.tensor_scale * cfg_.output_multiplier, .b_dtype = lm_head_.dtype}))) return st;
-        if (dev.op_argmax_batch_launch(s, *qwen4_mtp_.verify_logits, M, cfg_.vocab_size).is_ok()) {
-            if (!(st = dev.read_argmax_results(s, target_toks.data(), M))) return st;
-        } else {
-            for (uint32_t mi = 0u; mi < M; ++mi) {
-                auto a_or = dev.op_argmax_offset(s, *qwen4_mtp_.verify_logits,
-                                                 static_cast<std::size_t>(mi) * cfg_.vocab_size, cfg_.vocab_size);
-                if (!a_or) return a_or.status();
-                target_toks[mi] = *a_or;
-            }
-        }
-
-        uint32_t n_accept = 0u;
-        while (n_accept < k_draft && target_toks[n_accept] == batch_toks[n_accept + 1u]) {
-            ++n_accept;
-        }
-        stats_.mtp_accepted_tokens += n_accept;
-
-        bool hit_eos = false;
-        const uint32_t emit_cnt = std::min<uint32_t>(n_accept + 1u, rem);
-        for (uint32_t i = 0u; i < emit_cnt; ++i) {
-            const int32_t tok = target_toks[i];
-            generated.push_back(tok);
-            hist.push_back(tok);
-            ++stats_.generated_tokens;
-            if (on_token) on_token(tok);
-            if (cfg_.is_eos_token(tok)) {
-                hit_eos = true;
-                break;
-            }
-        }
-        if (hit_eos || generated.size() >= max_new_tokens) break;
-
-        kv_cache_.set_seq_len(pos + n_accept + 1u);
-        if (n_accept < k_draft) {
-            if (!(st = mtp_rollback_gdn(n_accept + 1u))) return st;
-        }
-        anchor = target_toks[n_accept];
-        pos += n_accept + 1u;
-    }
-
-    stats_.decode_ms = t_decode.elapsed_ms();
-    return generated;
+    return Qwen4MtpRunner{*this}.generate_suffix_spec(prompt_tokens, max_new_tokens, sampler_cfg, on_token);
 }
 
 } // namespace si
