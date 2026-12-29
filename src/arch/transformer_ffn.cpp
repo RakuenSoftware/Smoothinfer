@@ -419,7 +419,7 @@ Status TransformerModel::run_layer_dense_ffn(LayerWeights& lw, Device& fdev, Dev
                 if (!(st = (!gst ? gst : (!nst ? nst : cst)))) return st;
             } else {
                 bool multi_gu = false;
-                if (!use_npu_ffn && !active_lora_ && seq_q >= 16u &&
+                if (!use_npu_ffn && !active_lora_ && seq_q >= 3u &&
                     lw.ffn_gate.dtype == DType::NVFP4 && lw.ffn_up.dtype == DType::NVFP4) {
                     const Device::GemmMultiOut mouts[2] = {
                         {lw.ffn_gate.buf.get(), gate_buf_or->get(), FF, 0u, FF, lw.ffn_gate.dtype, 1.0f, 0.0f},
@@ -435,7 +435,7 @@ Status TransformerModel::run_layer_dense_ffn(LayerWeights& lw, Device& fdev, Dev
                 if (lw.b_ffn_up.buf   && !(st = fdev.op_bias_add(fs, *lw.b_ffn_up.buf,   **up_buf_or,   {.rows = seq_q, .cols = FF}))) return st;
             }
             if (!use_npu_ffn && !active_lora_ && active_task_id_ < 0 && !cfg_.ffn_gelu_exact && !lw.b_ffn_down.buf &&
-                lw.ffn_down.dtype == DType::NVFP4 && seq_q >= 13u) {
+                lw.ffn_down.dtype == DType::NVFP4 && seq_q >= 3u) {
                 Status fd = fdev.op_silu_mul_gemm(fs, **gate_buf_or, **up_buf_or, *lw.ffn_down.buf, *down_buf,
                                                   seq_q, H, FF, lw.ffn_down.dtype,
                                                   lw.ffn_down.tensor_scale, cfg_.use_gelu);
