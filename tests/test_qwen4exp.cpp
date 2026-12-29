@@ -569,9 +569,10 @@ void test_cuda_prefill_hc_gdn_moe_parity() {
         return std::move(*b);
     };
 
-    // (a) op_hc_read_fused M=144 (>= 128, non-multiple of 64) exercises k_q8_to_nvfp4_rowmajor + k_hc_up_mix_nvfp4_tc!
-    {
-        const uint32_t M = 144u, H = 256u, HC = 4u, LR = 256u, HN = HC * H, OUTC = LR + HC;
+    // (a) op_hc_read_fused M=40 (32<=M<64, N_down=260 misaligned-N INT8 MMA + warm FP16 cuBLAS)
+    //     and M=144 (>= 128, non-multiple of 64, k_q8_to_nvfp4_rowmajor + k_hc_up_mix_nvfp4_tc)!
+    for (uint32_t M : {40u, 144u}) {
+        const uint32_t H = 256u, HC = 4u, LR = 256u, HN = HC * H, OUTC = LR + HC;
         std::vector<float> h(static_cast<std::size_t>(M) * HN);
         std::vector<float> prev_y(static_cast<std::size_t>(M) * H);
         std::vector<float> prev_inj(static_cast<std::size_t>(M) * HC);
@@ -628,7 +629,8 @@ void test_cuda_prefill_hc_gdn_moe_parity() {
             for (uint32_t c = 0u; c < HC; ++c) {
                 float s = 0.0f;
                 for (uint32_t k = 0u; k < HN; ++k) s += n_ref[t * HN + k] * w_dn_deq[static_cast<std::size_t>(LR + c) * HN + k];
-                inj_ref[t * HC + c] = 1.0f / (1.0f + std::exp(-s));
+                const float v = s / static_cast<float>(HC);
+                inj_ref[t * HC + c] = 2.0f / (1.0f + std::exp(-v));
             }
         }
         std::vector<float> x_ref(static_cast<std::size_t>(M) * H, 0.0f);
@@ -667,8 +669,15 @@ void test_cuda_prefill_hc_gdn_moe_parity() {
             num += df * df; den += static_cast<double>(x_ref[i]) * x_ref[i];
         }
         const double rel_x = std::sqrt(num / (den + 1e-12));
-        std::printf("Qwen4Exp cuda:0 op_hc_read_fused M=144 (preconv WUp + coalesced N_f16) rel=%.5f\n", rel_x);
-        CHECK(rel_x < 0.03, "op_hc_read_fused M=144 parity");
+        double inum = 0.0, iden = 0.0;
+        for (std::size_t i = 0; i < inj_ref.size(); ++i) {
+            const double df = inj_gpu[i] - inj_ref[i];
+            inum += df * df; iden += static_cast<double>(inj_ref[i]) * inj_ref[i];
+        }
+        const double rel_inj = std::sqrt(inum / (iden + 1e-12));
+        std::printf("Qwen4Exp cuda:0 op_hc_read_fused M=%u rel_x=%.5f rel_inj=%.5f\n", M, rel_x, rel_inj);
+        CHECK(rel_x < (M < 64u ? 0.015 : 0.03), "op_hc_read_fused x parity");
+        CHECK(rel_inj < (M < 64u ? 0.015 : 0.03), "op_hc_read_fused inj parity");
     }
 
     // (b) op_gdn_step seq_len=48 (head_v_dim=128) exercises ldmatrix k_gdn_chunk16_prep + k_gdn_chunk16_recurrence_v32!
@@ -935,6 +944,104 @@ void test_cuda_prefill_hc_gdn_moe_parity() {
             const double rel3 = std::sqrt(n3 / (d3 + 1e-12));
             std::printf("Qwen4Exp cuda:0 op_moe_fused_ffn M=3 (PRMT IQ4_XS + preq Q8_0 shexp) rel=%.5f\n", rel3);
             CHECK(rel3 < 0.015, "op_moe_fused_ffn M=3 PRMT IQ4_XS + preq shexp parity");
+        }
+
+        // 3c. Verify M=40 (32 <= M < 64) grouped NVFP4 / INT8 MMA MoE parity (reusing M=80 weights/inputs)
+        {
+            const uint32_t M40 = 40u;
+            auto bo40 = upload(nullptr, static_cast<std::size_t>(M40) * H * sizeof(float));
+            si::MoeFusedParams mp40 = mp;
+            mp40.M = M40;
+            CHECK(cuda_dev->op_moe_fused_ffn(st, *bx, *bl, *bg, *bu, *bd, *bo40, mp40).is_ok(),
+                  "cuda op_moe_fused_ffn M=40 IQ3_XXS/IQ4_XS ok");
+            CHECK(st.synchronize().is_ok(), "sync moe m40 ok");
+            std::vector<float> got40(static_cast<std::size_t>(M40) * H);
+            CHECK(cuda_dev->copy_from_device(got40.data(), *bo40, 0u, got40.size() * sizeof(float)).is_ok(),
+                  "d2h moe m40 ok");
+            double dot40 = 0.0, nr40 = 0.0, ng40 = 0.0;
+            for (std::size_t i = 0; i < got40.size(); ++i) {
+                dot40 += static_cast<double>(got40[i]) * out_ref[i];
+                nr40  += static_cast<double>(out_ref[i]) * out_ref[i];
+                ng40  += static_cast<double>(got40[i]) * got40[i];
+            }
+            const double cos40 = dot40 / (std::sqrt(nr40 * ng40) + 1e-12);
+            std::printf("Qwen4Exp cuda:0 op_moe_fused_ffn M=40 (grouped M>=32 MMA) cos=%.5f\n", cos40);
+            CHECK(cos40 > 0.95, "op_moe_fused_ffn M=40 grouped MMA parity");
+        }
+    }
+
+    // (d) op_ple_gate_conv_add rolling ConvHist parity across seq_len < hlen (1, 2) and seq_len >= hlen (8)
+    {
+        const uint32_t H = 128u, HC = 4u, HN = HC * H, wid = 4u, dil = 2u;
+        const uint32_t hlen = (wid - 1u) * dil; // 6
+        uint32_t sp = 0x243f6a88u;
+        auto rfp = [&]() {
+            sp = sp * 1664525u + 1013904223u;
+            return (static_cast<float>(sp >> 8u) / 16777216.0f) * 2.0f - 1.0f;
+        };
+        std::vector<float> wk(HN), wq(HN), wc(HN), wconv(HN * wid);
+        for (float& v : wk) v = 0.8f + 0.2f * rfp();
+        for (float& v : wq) v = 0.8f + 0.2f * rfp();
+        for (float& v : wc) v = 0.8f + 0.2f * rfp();
+        for (float& v : wconv) v = 0.25f * rfp();
+
+        si::PleState cpu_st{};
+        cpu_st.ngram = dil;
+        cpu_st.heads = 1u;
+        cpu_st.head_dim = 16u;
+        cpu_st.hidden_size = H;
+        cpu_st.hc_count = HC;
+        cpu_st.conv_width = wid;
+        cpu_st.dilation = dil;
+        cpu_st.eos_token_id = 0;
+        cpu_st.reset();
+        for (float& v : cpu_st.conv_hist) v = 0.3f * rfp();
+
+        auto bwk   = upload(wk.data(), wk.size() * sizeof(float));
+        auto bwq   = upload(wq.data(), wq.size() * sizeof(float));
+        auto bwc   = upload(wc.data(), wc.size() * sizeof(float));
+        auto bwcv  = upload(wconv.data(), wconv.size() * sizeof(float));
+        auto bhist = upload(cpu_st.conv_hist.data(), cpu_st.conv_hist.size() * sizeof(float));
+
+        for (uint32_t seq : {1u, 2u, 8u}) {
+            std::vector<float> kp(seq * HN), vp(seq * H), h_cpu(seq * HN);
+            for (float& v : kp) v = 0.5f * rfp();
+            for (float& v : vp) v = 0.5f * rfp();
+            for (float& v : h_cpu) v = 0.5f * rfp();
+            std::vector<float> h_gpu_in = h_cpu;
+
+            si::ple_gate_conv_add_f32(cpu_st, seq, kp.data(), vp.data(),
+                                      wk.data(), wq.data(), wc.data(), wconv.data(),
+                                      1e-6f, /*norm_add_one=*/true, h_cpu.data());
+
+            auto bkp = upload(kp.data(), kp.size() * sizeof(float));
+            auto bvp = upload(vp.data(), vp.size() * sizeof(float));
+            auto bh  = upload(h_gpu_in.data(), h_gpu_in.size() * sizeof(float));
+            const si::PleGpuParams pp{
+                .seq_len = seq, .hidden_dim = H, .hc_count = HC,
+                .conv_width = wid, .dilation = dil, .rms_eps = 1e-6f, .add_one = true,
+            };
+            CHECK(cuda_dev->op_ple_gate_conv_add(st, *bkp, *bvp, *bwk, *bwq, *bwc, *bwcv, *bhist, *bh, pp).is_ok(),
+                  "cuda op_ple_gate_conv_add ok");
+            CHECK(st.synchronize().is_ok(), "sync ple ok");
+            std::vector<float> h_gpu(seq * HN), hist_gpu(HN * hlen);
+            CHECK(cuda_dev->copy_from_device(h_gpu.data(), *bh, 0u, h_gpu.size() * sizeof(float)).is_ok(), "d2h ple h");
+            CHECK(cuda_dev->copy_from_device(hist_gpu.data(), *bhist, 0u, hist_gpu.size() * sizeof(float)).is_ok(),
+                  "d2h ple hist");
+            double hn_err = 0.0, hn_ref = 0.0, ch_err = 0.0, ch_ref = 0.0;
+            for (std::size_t i = 0; i < h_cpu.size(); ++i) {
+                const double d = h_gpu[i] - h_cpu[i];
+                hn_err += d * d; hn_ref += static_cast<double>(h_cpu[i]) * h_cpu[i];
+            }
+            for (std::size_t i = 0; i < cpu_st.conv_hist.size(); ++i) {
+                const double d = hist_gpu[i] - cpu_st.conv_hist[i];
+                ch_err += d * d; ch_ref += static_cast<double>(cpu_st.conv_hist[i]) * cpu_st.conv_hist[i];
+            }
+            const double rel_h = std::sqrt(hn_err / (hn_ref + 1e-12));
+            const double rel_c = std::sqrt(ch_err / (ch_ref + 1e-12));
+            std::printf("Qwen4Exp cuda:0 op_ple_gate_conv_add seq=%u (hlen=%u) rel_h=%.6f rel_hist=%.6f\n",
+                        seq, hlen, rel_h, rel_c);
+            CHECK(rel_h < 1e-4 && rel_c < 1e-4, "op_ple_gate_conv_add rolling ConvHist parity");
         }
     }
 }
