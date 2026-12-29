@@ -263,80 +263,8 @@ public:
                 destroy_pooled_buffers_locked();
             }
             vkDeviceWaitIdle(device_);
-            destroy_pipeline(pipe_add_);
-            destroy_pipeline(pipe_add_rmsnorm_);
-            destroy_pipeline(pipe_argmax_);
-            destroy_pipeline(pipe_f32_to_f16_);
-            destroy_pipeline(pipe_f32_to_q8_1_);
-            destroy_pipeline(pipe_silu_mul_);
-            destroy_pipeline(pipe_silu_mul_f16_);
-            destroy_pipeline(pipe_rmsnorm_);
-            destroy_pipeline(pipe_softmax_);
-            destroy_pipeline(pipe_rope_);
-            for (auto& gp : pipe_gemm_) destroy_pipeline(gp);
-            for (auto& gfam : pipe_gemm_dense_gemv_) for (auto& gp : gfam) destroy_pipeline(gp);
-            destroy_pipeline(pipe_gemm_quant_);
-            destroy_pipeline(pipe_gemm_quant_q8_0_);
-            destroy_pipeline(pipe_gemm_quant_q8_0_shortk_);
-            destroy_pipeline(pipe_gemm_quant_q4_k_);
-            destroy_pipeline(pipe_gemm_quant_q5_k_);
-            destroy_pipeline(pipe_gemm_quant_q6_k_);
-            destroy_pipeline(pipe_gemm_quant_nvfp4_);
-            destroy_pipeline(pipe_gemm_quant_iq3_xxs_);
-            destroy_pipeline(pipe_gemm_quant_iq4_xs_);
-            for (auto& mp : pipe_gemm_quant_q8_0_mrow_) destroy_pipeline(mp);
-            for (auto& dp : pipe_gemm_quant_q8_0_dp4a_) destroy_pipeline(dp);
-            for (auto& dp : pipe_gemm_quant_q4_k_dp4a_) destroy_pipeline(dp);
-            for (auto& dp : pipe_gemm_quant_q5_k_dp4a_) destroy_pipeline(dp);
-            for (auto& dp : pipe_gemm_quant_q6_k_dp4a_) destroy_pipeline(dp);
-            for (auto& mp : pipe_gemm_quant_q4_k_mrow_) destroy_pipeline(mp);
-            for (auto& mp : pipe_gemm_quant_q5_k_mrow_) destroy_pipeline(mp);
-            for (auto& mp : pipe_gemm_quant_q6_k_mrow_) destroy_pipeline(mp);
-            for (auto& mp : pipe_gemm_quant_nvfp4_mrow_) destroy_pipeline(mp);
-            for (auto& qp : pipe_qkv_q4_k_) destroy_pipeline(qp);
-            destroy_pipeline(pipe_qkv_q8_0_);
-            destroy_pipeline(pipe_qkv_nvfp4_);
-            destroy_pipeline(pipe_gate_up_silu_q4_k_);
-            destroy_pipeline(pipe_gate_up_silu_q8_0_);
-            destroy_pipeline(pipe_gate_up_silu_nvfp4_);
-            for (auto& wp : pipe_gemm_quant_wmma_) destroy_pipeline(wp);
-            for (auto& wp : pipe_gemm_quant_wmma_m16_) destroy_pipeline(wp);
-            destroy_pipeline(pipe_attention_);
-            destroy_pipeline(pipe_attention_512_);
-            destroy_pipeline(pipe_attention_prefill_);
-            destroy_pipeline(pipe_attention_prefill_f32_);
-            for (auto& ap : pipe_attention_prefill_wmma_) destroy_pipeline(ap);
-            destroy_pipeline(pipe_attention_prefill_wmma_512_);
-            destroy_pipeline(pipe_attention_splitk_);
-            destroy_pipeline(pipe_attention_splitk_512_);
-            for (auto& gp : pipe_attention_splitk_gqa_) destroy_pipeline(gp);
-            destroy_pipeline(pipe_attention_splitk_gqa_256_g2_);
-            destroy_pipeline(pipe_attention_splitk_gqa_512_g2_);
-            destroy_pipeline(pipe_attention_splitk_gqa_512_g4_);
-            destroy_pipeline(pipe_attention_reduce_);
-            destroy_pipeline(pipe_kv_store_);
-            destroy_pipeline(pipe_qk_norm_rope_);
-            destroy_pipeline(pipe_qk_norm_rope_kv_store_);
-            destroy_pipeline(pipe_embedding_);
-            destroy_pipeline(pipe_scale_bias_add_);
-            destroy_pipeline(pipe_hc_ops_);
-            destroy_pipeline(pipe_hc_norm_q8_);
-            for (auto& gp : pipe_gdn_step_) destroy_pipeline(gp);
-            destroy_pipeline(pipe_hc_down_inj_split_q8_0_);
-            destroy_pipeline(pipe_hc_up_mix_q8_0_);
-            destroy_pipeline(pipe_hc_down_inj_split_q8_0_dp4a_);
-            for (auto& p : pipe_hc_up_mix_q8_0_dp4a_) destroy_pipeline(p);
-            destroy_pipeline(pipe_moe_topk_softmax_);
-            destroy_pipeline(pipe_moe_group_experts_);
-            destroy_pipeline(pipe_moe_reduce_slots_);
-            destroy_pipeline(pipe_moe_gate_up_act_nvfp4_);
-            destroy_pipeline(pipe_moe_down_reduce_nvfp4_);
-            for (auto& [_, p] : moe_gu_quant_pipes_) destroy_pipeline(p);
-            for (auto& [_, p] : moe_dn_quant_pipes_) destroy_pipeline(p);
-            for (auto& [_, p] : moe_gu_dp4a_pipes_) destroy_pipeline(p);
-            for (auto& [_, p] : moe_dn_dp4a_pipes_) destroy_pipeline(p);
-            for (auto& [_, p] : moe_gu_grp_dp4a_pipes_) destroy_pipeline(p);
-            for (auto& [_, p] : moe_dn_grp_dp4a_pipes_) destroy_pipeline(p);
+            for (PipelineBundle* pb : created_pipelines_) destroy_pipeline(*pb);
+            created_pipelines_.clear();
             moe_gu_quant_pipes_.clear();
             moe_dn_quant_pipes_.clear();
             moe_gu_dp4a_pipes_.clear();
@@ -657,210 +585,10 @@ public:
         if (!(st = create_pipeline(spirv::rmsnorm_spv, spirv::rmsnorm_spv_words, 3, 16, pipe_rmsnorm_, w32))) return st;
         if (!(st = create_pipeline(spirv::softmax_spv, spirv::softmax_spv_words, 2, 8, pipe_softmax_))) return st;
         if (!(st = create_pipeline(spirv::rope_spv, spirv::rope_spv_words, 2, 28, pipe_rope_))) return st;
-        for (uint32_t gd = 0u; gd < 4u; ++gd) {
-            if (!(st = create_pipeline(spirv::gemm_spv, spirv::gemm_spv_words, 3, 24, pipe_gemm_[gd], 0u, {{0u, gd}}))) return st;
-        }
-        if (!(st = create_pipeline(spirv::gemm_quant_spv, spirv::gemm_quant_spv_words, 4, 32, pipe_gemm_quant_, is_intel_gpu ? 0u : w32))) return st;
-        if (has_fast_sg_gemv_) {
-            static constexpr uint32_t kDenseGemvM[3] = {1u, 4u, 8u};
-            const uint32_t dense_wg_y = moe_quant_wg_y();
-            for (uint32_t gd = 0u; gd < 4u; ++gd) {
-                for (uint32_t mi = 0u; mi < 3u; ++mi) {
-                    if (!(st = create_pipeline(spirv::gemm_dense_gemv_spv, spirv::gemm_dense_gemv_spv_words,
-                                               3, 24, pipe_gemm_dense_gemv_[gd][mi], gemv_sg_,
-                                               {{0u, gd}, {1u, gemv_sg_}, {2u, kDenseGemvM[mi]}, {4u, dense_wg_y}}))) return st;
-                }
-            }
-            if (!(st = create_pipeline(spirv::gemm_quant_q8_0_spv, spirv::gemm_quant_q8_0_spv_words, 3, 24, pipe_gemm_quant_q8_0_, gemv_sg_, {{1u, gemv_sg_}, {2u, 0u}}))) return st;
-            if (!(st = create_pipeline(spirv::gemm_quant_q8_0_spv, spirv::gemm_quant_q8_0_spv_words, 3, 24, pipe_gemm_quant_q8_0_shortk_, gemv_sg_, {{1u, gemv_sg_}, {2u, 1u}}))) return st;
-            if (!(st = create_pipeline(spirv::gemm_quant_q4_k_spv, spirv::gemm_quant_q4_k_spv_words, 3, 24, pipe_gemm_quant_q4_k_, gemv_sg_, {{1u, gemv_sg_}}))) return st;
-            if (!(st = create_pipeline(spirv::gemm_quant_q5_k_spv, spirv::gemm_quant_q5_k_spv_words, 3, 24, pipe_gemm_quant_q5_k_, gemv_sg_, {{1u, gemv_sg_}}))) return st;
-            if (!(st = create_pipeline(spirv::gemm_quant_q6_k_spv, spirv::gemm_quant_q6_k_spv_words, 3, 24, pipe_gemm_quant_q6_k_, gemv_sg_, {{1u, gemv_sg_}}))) return st;
-            if (!(st = create_pipeline(spirv::gemm_quant_nvfp4_spv, spirv::gemm_quant_nvfp4_spv_words, 3, 24, pipe_gemm_quant_nvfp4_, gemv_sg_, {{1u, gemv_sg_}}))) return st;
-            if (!(st = create_pipeline(spirv::gemm_quant_iq3_xxs_spv, spirv::gemm_quant_iq3_xxs_spv_words, 4, 24, pipe_gemm_quant_iq3_xxs_, gemv_sg_, {{1u, gemv_sg_}}))) return st;
-            if (!(st = create_pipeline(spirv::gemm_quant_iq4_xs_spv, spirv::gemm_quant_iq4_xs_spv_words, 3, 24, pipe_gemm_quant_iq4_xs_, gemv_sg_, {{1u, gemv_sg_}}))) return st;
-            if (has_dp4a_q8_) {
-                if (!create_pipeline(spirv::f32_to_q8_1_spv, spirv::f32_to_q8_1_spv_words, 3, 4, pipe_f32_to_q8_1_)) {
-                    has_dp4a_q8_ = false;
-                } else {
-                    static constexpr uint32_t kDp4aM[8] = {1u, 4u, 5u, 6u, 7u, 8u, 12u, 16u};
-                    const uint32_t wg_y = moe_quant_wg_y();
-                    auto init_dp4a_family = [&](const uint32_t* spv, std::size_t words,
-                                                PipelineBundle* arr, uint32_t spec_dt, uint32_t cnt = 7u) {
-                        for (uint32_t di = 0u; di < cnt && has_dp4a_q8_; ++di) {
-                            const Status pst = (spec_dt == 0u)
-                                ? create_pipeline(spv, words, 4, 24, arr[di], mrow_sg_,
-                                                  {{0u, kDp4aM[di]}, {1u, mrow_sg_}, {4u, wg_y}})
-                                : create_pipeline(spv, words, 4, 24, arr[di], mrow_sg_,
-                                                  {{0u, kDp4aM[di]}, {1u, mrow_sg_}, {2u, spec_dt}, {4u, wg_y}});
-                            if (!pst) has_dp4a_q8_ = false;
-                        }
-                    };
-                    init_dp4a_family(spirv::gemm_quant_q8_0_dp4a_spv, spirv::gemm_quant_q8_0_dp4a_spv_words, pipe_gemm_quant_q8_0_dp4a_, 0u, 8u);
-                    init_dp4a_family(spirv::gemm_quant_k_dp4a_spv, spirv::gemm_quant_k_dp4a_spv_words, pipe_gemm_quant_q4_k_dp4a_, 5u);
-                    init_dp4a_family(spirv::gemm_quant_k_dp4a_spv, spirv::gemm_quant_k_dp4a_spv_words, pipe_gemm_quant_q5_k_dp4a_, 9u);
-                    init_dp4a_family(spirv::gemm_quant_k_dp4a_spv, spirv::gemm_quant_k_dp4a_spv_words, pipe_gemm_quant_q6_k_dp4a_, 6u);
-                }
-            }
-            if (has_fp16_mrow_) {
-                auto init_mrow_family = [&](const uint32_t* spv, std::size_t words, PipelineBundle* arr) {
-                    for (uint32_t m_spec = 4u; m_spec <= 8u && has_fp16_mrow_; ++m_spec) {
-                        if (!create_pipeline(spv, words, 3, 24, arr[m_spec - 4u], mrow_sg_,
-                                             {{0u, m_spec}, {1u, mrow_sg_}})) {
-                            has_fp16_mrow_ = false;
-                        }
-                    }
-                };
-                init_mrow_family(spirv::gemm_quant_q8_0_mrow_spv, spirv::gemm_quant_q8_0_mrow_spv_words, pipe_gemm_quant_q8_0_mrow_);
-                init_mrow_family(spirv::gemm_quant_q4_k_mrow_spv, spirv::gemm_quant_q4_k_mrow_spv_words, pipe_gemm_quant_q4_k_mrow_);
-                init_mrow_family(spirv::gemm_quant_q5_k_mrow_spv, spirv::gemm_quant_q5_k_mrow_spv_words, pipe_gemm_quant_q5_k_mrow_);
-                init_mrow_family(spirv::gemm_quant_q6_k_mrow_spv, spirv::gemm_quant_q6_k_mrow_spv_words, pipe_gemm_quant_q6_k_mrow_);
-                init_mrow_family(spirv::gemm_quant_nvfp4_mrow_spv, spirv::gemm_quant_nvfp4_mrow_spv_words, pipe_gemm_quant_nvfp4_mrow_);
-            }
-            if (!(st = create_pipeline(spirv::gemm_quant_qkv_q4_k_spv, spirv::gemm_quant_qkv_q4_k_spv_words, 7, 12, pipe_qkv_q4_k_[0], mrow_sg_, {{0u, 0u}, {1u, mrow_sg_}}))) return st;
-            if (!(st = create_pipeline(spirv::gemm_quant_qkv_q4_k_spv, spirv::gemm_quant_qkv_q4_k_spv_words, 7, 12, pipe_qkv_q4_k_[1], mrow_sg_, {{0u, 1u}, {1u, mrow_sg_}}))) return st;
-            if (!(st = create_pipeline(spirv::gemm_quant_qkv_q8_0_spv, spirv::gemm_quant_qkv_q8_0_spv_words, 7, 12, pipe_qkv_q8_0_, gemv_sg_, {{1u, gemv_sg_}}))) return st;
-            if (!(st = create_pipeline(spirv::gemm_quant_gate_up_silu_q4_k_spv, spirv::gemm_quant_gate_up_silu_q4_k_spv_words, 4, 12, pipe_gate_up_silu_q4_k_, gemv_sg_, {{1u, gemv_sg_}}))) return st;
-            if (!(st = create_pipeline(spirv::gemm_quant_gate_up_silu_q8_0_spv, spirv::gemm_quant_gate_up_silu_q8_0_spv_words, 4, 12, pipe_gate_up_silu_q8_0_, gemv_sg_, {{1u, gemv_sg_}}))) return st;
-            if (!(st = create_pipeline(spirv::gemm_quant_gate_up_silu_nvfp4_spv, spirv::gemm_quant_gate_up_silu_nvfp4_spv_words, 4, 12, pipe_gate_up_silu_nvfp4_, gemv_sg_, {{1u, gemv_sg_}}))) return st;
-            if (!(st = create_pipeline(spirv::gemm_quant_qkv_nvfp4_spv, spirv::gemm_quant_qkv_nvfp4_spv_words, 7, 12, pipe_qkv_nvfp4_, gemv_sg_, {{1u, gemv_sg_}}))) return st;
-        }
-        if (has_wmma_f16_) {
-            for (uint32_t dt = 0u; dt < 12u; ++dt) {
-                if (!create_pipeline(spirv::gemm_quant_wmma_spv, spirv::gemm_quant_wmma_spv_words,
-                                     3, 28, pipe_gemm_quant_wmma_[dt], 32u, {{0u, dt}}) ||
-                    !create_pipeline(spirv::gemm_quant_wmma_m16_spv, spirv::gemm_quant_wmma_m16_spv_words,
-                                     3, 28, pipe_gemm_quant_wmma_m16_[dt], 32u, {{0u, dt}})) {
-                    has_wmma_f16_ = false;
-                    break;
-                }
-            }
-        }
-        if (has_wmma_f16_) {
-            has_attn_wmma_ = create_pipeline(spirv::attention_prefill_wmma_spv, spirv::attention_prefill_wmma_spv_words,
-                                             4, 44, pipe_attention_prefill_wmma_[0], 32u, {{0u, 64u}}).is_ok() &&
-                             create_pipeline(spirv::attention_prefill_wmma_spv, spirv::attention_prefill_wmma_spv_words,
-                                             4, 44, pipe_attention_prefill_wmma_[1], 32u, {{0u, 128u}}).is_ok();
-            has_attn_wmma_256_ = has_attn_wmma_ && max_smem_bytes >= 49152u &&
-                             create_pipeline(spirv::attention_prefill_wmma_spv, spirv::attention_prefill_wmma_spv_words,
-                                             4, 44, pipe_attention_prefill_wmma_[2], 32u, {{0u, 256u}}).is_ok();
-            has_attn_wmma_512_ = has_attn_wmma_ && max_smem_bytes >= 65536u &&
-                             create_pipeline(spirv::attention_prefill_wmma_hd512_spv, spirv::attention_prefill_wmma_hd512_spv_words,
-                                             4, 44, pipe_attention_prefill_wmma_512_, 32u).is_ok();
-        }
-        const uint32_t attn_steps_256 = (attn_sg > 0u) ? (256u / attn_sg) : 8u;
-        const uint32_t attn_steps_512 = (attn_sg > 0u) ? (512u / attn_sg) : 16u;
-        const uint32_t attn_sg_val    = (attn_sg > 0u) ? attn_sg : 32u;
-        if (!(st = create_pipeline(spirv::attention_spv, spirv::attention_spv_words, 4, 44, pipe_attention_, attn_sg, {{0u, attn_steps_256}, {1u, attn_sg_val}}))) return st;
-        if (!(st = create_pipeline(spirv::attention_spv, spirv::attention_spv_words, 4, 44, pipe_attention_512_, attn_sg, {{0u, attn_steps_512}, {1u, attn_sg_val}}))) return st;
-        if (has_attn_prefill_) {
-            const uint32_t exact_sg = (attn_sg > 0u) ? 1u : 0u;
-            const uint32_t f32_br   = (attn_sg_val <= 32u) ? 8u : 4u;
-            attn_prefill_f32_br_ = f32_br;
-            if (!create_pipeline(spirv::attention_prefill_spv, spirv::attention_prefill_spv_words, 4, 44, pipe_attention_prefill_, attn_sg,
-                                 {{0u, attn_steps_256}, {1u, attn_sg_val}, {2u, exact_sg}, {3u, 0u}, {4u, 4u}})) {
-                has_attn_prefill_ = false;
-            } else {
-                (void)create_pipeline(spirv::attention_prefill_spv, spirv::attention_prefill_spv_words, 4, 44, pipe_attention_prefill_f32_, attn_sg,
-                                      {{0u, attn_steps_256}, {1u, attn_sg_val}, {2u, exact_sg}, {3u, 1u}, {4u, f32_br}});
-            }
-        }
-        if (!(st = create_pipeline(spirv::attention_splitk_spv, spirv::attention_splitk_spv_words, 5, 36, pipe_attention_splitk_, attn_sg, {{0u, attn_steps_256}, {1u, attn_sg_val}}))) return st;
-        if (!(st = create_pipeline(spirv::attention_splitk_spv, spirv::attention_splitk_spv_words, 5, 36, pipe_attention_splitk_512_, attn_sg, {{0u, attn_steps_512}, {1u, attn_sg_val}}))) return st;
-        // Skip GQA-unrolled SIMD32 splitk on 128-GRF Intel Xe-LP (spills 150-1700 regs vs 0 spills on SIMD16 splitk).
-        if (has_subgroup_size_32_ && !is_intel_gpu) {
-            static constexpr uint32_t kGqaVals[3] = {2u, 4u, 8u};
-            has_splitk_gqa_ = true;
-            for (uint32_t gi = 0u; gi < 3u; ++gi) {
-                if (!create_pipeline(spirv::attention_splitk_gqa_spv, spirv::attention_splitk_gqa_spv_words,
-                                     5, 36, pipe_attention_splitk_gqa_[gi], 32u, {{0u, kGqaVals[gi]}, {1u, 4u}})) {
-                    has_splitk_gqa_ = false;
-                    break;
-                }
-            }
-            has_splitk_gqa_256_ = has_splitk_gqa_ &&
-                create_pipeline(spirv::attention_splitk_gqa_spv, spirv::attention_splitk_gqa_spv_words,
-                                5, 36, pipe_attention_splitk_gqa_256_g2_, 32u, {{0u, 2u}, {1u, 8u}}).is_ok();
-            has_splitk_gqa_512_ = has_splitk_gqa_ &&
-                create_pipeline(spirv::attention_splitk_gqa_spv, spirv::attention_splitk_gqa_spv_words,
-                                5, 36, pipe_attention_splitk_gqa_512_g2_, 32u, {{0u, 2u}, {1u, 16u}}).is_ok() &&
-                create_pipeline(spirv::attention_splitk_gqa_spv, spirv::attention_splitk_gqa_spv_words,
-                                5, 36, pipe_attention_splitk_gqa_512_g4_, 32u, {{0u, 4u}, {1u, 16u}}).is_ok();
-        }
-        if (!(st = create_pipeline(spirv::attention_reduce_spv, spirv::attention_reduce_spv_words, 3, 16, pipe_attention_reduce_))) return st;
-        if (!(st = create_pipeline(spirv::kv_store_spv, spirv::kv_store_spv_words, 4, 20, pipe_kv_store_, w32))) return st;
-        if (!(st = create_pipeline(spirv::qk_norm_rope_spv, spirv::qk_norm_rope_spv_words, 4, 36, pipe_qk_norm_rope_, w32))) return st;
-        if (!(st = create_pipeline(spirv::qk_norm_rope_kv_store_spv, spirv::qk_norm_rope_kv_store_spv_words, 7, 40, pipe_qk_norm_rope_kv_store_, w32))) return st;
-        if (!(st = create_pipeline(spirv::embedding_spv, spirv::embedding_spv_words, 4, 20, pipe_embedding_))) return st;
-        if (!(st = create_pipeline(spirv::scale_bias_add_spv, spirv::scale_bias_add_spv_words, 2, 16, pipe_scale_bias_add_))) return st;
-        if (!(st = create_pipeline(spirv::hc_ops_spv, spirv::hc_ops_spv_words, 5, 28, pipe_hc_ops_))) return st;
-        const bool disable_gdn = []() {
-            const char* v = std::getenv("SI_VK_DISABLE_GDN");
-            return v && v[0] == '1';
-        }();
-        has_gdn_ = !disable_gdn;
-        if (has_gdn_) {
-            has_gdn_shuf16_ = (attn_sg >= 16u) &&
-                              ((sg_props.supportedOperations & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) != 0u);
-            static constexpr uint32_t kGdnLx[4] = {64u, 64u, 128u, 64u};
-            for (uint32_t pass = 0u; pass < 4u && has_gdn_; ++pass) {
-                const uint32_t req_sg = ((pass >= 1u) && has_gdn_shuf16_) ? attn_sg : 0u;
-                const uint32_t shuf_c = ((pass >= 1u) && has_gdn_shuf16_) ? 1u : 0u;
-                if (!create_pipeline(spirv::gdn_step_spv, spirv::gdn_step_spv_words, 8, 64,
-                                     pipe_gdn_step_[pass], req_sg, {{0u, pass}, {1u, kGdnLx[pass]}, {2u, shuf_c}})) {
-                    has_gdn_ = false;
-                }
-            }
-            if (has_gdn_ && has_gdn_shuf16_) {
-                if (!create_pipeline(spirv::gdn_step_spv, spirv::gdn_step_spv_words, 8, 64,
-                                     pipe_gdn_step_[4], attn_sg, {{0u, 2u}, {1u, 128u}, {2u, 2u}})) {
-                    has_gdn_shuf16_ = false;
-                }
-            }
-        }
-        if (has_fast_sg_gemv_) {
-            if (!(st = create_pipeline(spirv::hc_fused_q8_0_spv, spirv::hc_fused_q8_0_spv_words, 4, 16, pipe_hc_down_inj_split_q8_0_, gemv_sg_, {{1u, gemv_sg_}, {2u, 0u}}))) return st;
-            if (!(st = create_pipeline(spirv::hc_fused_q8_0_spv, spirv::hc_fused_q8_0_spv_words, 4, 16, pipe_hc_up_mix_q8_0_, gemv_sg_, {{1u, gemv_sg_}, {2u, 1u}}))) return st;
-            if (has_dp4a_q8_) {
-                static constexpr uint32_t kHcUpM[3] = {1u, 4u, 8u};
-                const uint32_t hc_wg_y = moe_quant_wg_y();
-                bool hc_ok = create_pipeline(spirv::hc_fused_q8_0_dp4a_spv, spirv::hc_fused_q8_0_dp4a_spv_words,
-                                             5, 16, pipe_hc_down_inj_split_q8_0_dp4a_, gemv_sg_,
-                                             {{1u, gemv_sg_}, {2u, 0u}, {3u, 1u}, {4u, hc_wg_y}}).is_ok();
-                for (uint32_t mi = 0u; mi < 3u && hc_ok; ++mi) {
-                    hc_ok = create_pipeline(spirv::hc_fused_q8_0_dp4a_spv, spirv::hc_fused_q8_0_dp4a_spv_words,
-                                            5, 16, pipe_hc_up_mix_q8_0_dp4a_[mi], gemv_sg_,
-                                            {{1u, gemv_sg_}, {2u, 1u}, {3u, kHcUpM[mi]}, {4u, hc_wg_y}}).is_ok();
-                }
-                if (hc_ok) {
-                    if (!create_pipeline(spirv::hc_norm_q8_spv, spirv::hc_norm_q8_spv_words,
-                                         7, 24, pipe_hc_norm_q8_).is_ok()) {
-                        destroy_pipeline(pipe_hc_norm_q8_);
-                    }
-                } else {
-                    destroy_pipeline(pipe_hc_down_inj_split_q8_0_dp4a_);
-                    for (auto& p : pipe_hc_up_mix_q8_0_dp4a_) destroy_pipeline(p);
-                }
-            }
-        }
-        const bool has_moe_topk =
-            create_pipeline(spirv::moe_topk_softmax_spv, spirv::moe_topk_softmax_spv_words,
-                            4, 28, pipe_moe_topk_softmax_, w32).is_ok();
-        if (has_moe_topk && has_fp16_storage_) {
-            const uint32_t moe_req_sg = has_fast_sg_gemv_ ? gemv_sg_ : 0u;
-            const uint32_t moe_wg_x = gemv_sg_;
-            has_moe_nvfp4_ =
-                create_pipeline(spirv::moe_gate_up_act_nvfp4_spv, spirv::moe_gate_up_act_nvfp4_spv_words,
-                                5, 20, pipe_moe_gate_up_act_nvfp4_, moe_req_sg, {{1u, moe_wg_x}}).is_ok() &&
-                create_pipeline(spirv::moe_down_reduce_nvfp4_spv, spirv::moe_down_reduce_nvfp4_spv_words,
-                                5, 16, pipe_moe_down_reduce_nvfp4_, moe_req_sg, {{1u, moe_wg_x}}).is_ok();
-        }
-        has_moe_quant_ = has_moe_topk && has_fast_sg_gemv_;
-        has_moe_grouped_ = has_moe_quant_ && has_dp4a_q8_ &&
-            create_pipeline(spirv::moe_group_experts_spv, spirv::moe_group_experts_spv_words,
-                            4, 20, pipe_moe_group_experts_).is_ok() &&
-            create_pipeline(spirv::moe_reduce_slots_spv, spirv::moe_reduce_slots_spv_words,
-                            3, 16, pipe_moe_reduce_slots_).is_ok();
+        if (!(st = init_gemm_pipelines(w32, is_intel_gpu))) return st;
+        if (!(st = init_attention_pipelines(w32, attn_sg, max_smem_bytes, is_intel_gpu))) return st;
+        const bool has_sg_shuffle = ((sg_props.supportedOperations & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) != 0u);
+        if (!(st = init_hc_gdn_moe_pipelines(w32, attn_sg, has_sg_shuffle))) return st;
 
         // Populate DeviceInfo.
         info_.id = "vulkan:" + std::to_string(index_);
@@ -936,7 +664,7 @@ public:
                       has_fp16_mrow_ ? "yes" : "no",
                       has_fast_sg_gemv_ ? "yes" : "no",
                       has_subgroup_size_32_ ? "yes" : "no",
-                      gemv_sg_, attn_sg_val, max_smem_bytes / 1024u);
+                      gemv_sg_, (attn_sg > 0u) ? attn_sg : 32u, max_smem_bytes / 1024u);
         info_.extra_info = extra;
 
         return Status::ok();
@@ -1533,32 +1261,7 @@ public:
                                        ? ((p.K & 255u) == 0u)
                                        : ((dt_code == 17u) ? ((p.K & 63u) == 0u) : true);
             if (k_aligned) {
-                const std::size_t elems = static_cast<std::size_t>(p.M) * p.K;
-                const std::size_t f16_bytes = elems * sizeof(uint16_t);
-                if (!a_f16_buf_ || a_f16_buf_->size_bytes() < f16_bytes) {
-                    if (Status st = ensure_buf(a_f16_buf_, f16_bytes); !st) return st;
-                    cached_a_f16_src_ = VK_NULL_HANDLE;
-                    cached_a_f16_elems_ = 0;
-                }
-                const auto* av = dynamic_cast<const VulkanBuffer*>(&a);
-                const VkBuffer vk_a = av ? av->vk_buffer() : VK_NULL_HANDLE;
-                bool need_conv = true;
-                {
-                    std::lock_guard<std::mutex> lock(queue_mutex_);
-                    if (vk_a != VK_NULL_HANDLE && cached_a_f16_src_ == vk_a && cached_a_f16_elems_ == elems) {
-                        need_conv = false;
-                    }
-                }
-                if (need_conv) {
-                    struct ConvPush { uint32_t count4; } cpc{static_cast<uint32_t>(elems >> 2u)};
-                    const uint32_t cgx = (cpc.count4 + 255u) / 256u;
-                    Status cst = dispatch_compute(pipe_f32_to_f16_, {&a, a_f16_buf_.get()},
-                                                  &cpc, sizeof(cpc), cgx, 1, 1, 1u << 1);
-                    if (!cst) return cst;
-                    std::lock_guard<std::mutex> lock(queue_mutex_);
-                    cached_a_f16_src_ = vk_a;
-                    cached_a_f16_elems_ = elems;
-                }
+                if (Status cst = ensure_a_f16(a, static_cast<std::size_t>(p.M) * p.K); !cst) return cst;
                 struct Push {
                     uint32_t M, N, K, b_dtype;
                     float alpha, beta;
@@ -1607,9 +1310,7 @@ public:
                 uint32_t M, N, K, b_dtype;
                 float alpha, beta;
             } pc{p.M, p.N, p.K, dt_code, p.alpha, p.beta};
-            const uint32_t gd = (p.b_dtype == DType::F32) ? 0u :
-                                (p.b_dtype == DType::F16) ? 1u :
-                                (p.b_dtype == DType::BF16) ? 2u : 3u;
+            const uint32_t gd = dense_dtype_index(p.b_dtype);
             const uint32_t wg_y = moe_quant_wg_y();
             const bool small_n_mpar = (p.N <= 2u && p.M > 1u);
             const uint32_t rows_wg = wg_y * 2u;
@@ -1632,9 +1333,7 @@ public:
                 float alpha;
                 float beta;
             } pc{p.M, p.N, p.K, p.trans_b ? 1u : 0u, p.alpha, p.beta};
-            const uint32_t gd = (p.b_dtype == DType::F32) ? 0u :
-                                (p.b_dtype == DType::F16) ? 1u :
-                                (p.b_dtype == DType::BF16) ? 2u : 3u;
+            const uint32_t gd = dense_dtype_index(p.b_dtype);
             const uint32_t gx = (p.N + 63u) / 64u;
             const uint32_t gy = (p.M + 63u) / 64u;
             return dispatch_compute(pipe_gemm_[gd], {&a, &b, &c}, &pc, sizeof(pc), gx, gy, 1, 1u << 2, work);
@@ -2467,6 +2166,7 @@ private:
         plci.pPushConstantRanges = push_size > 0 ? &pcr : nullptr;
         r = vkCreatePipelineLayout(device_, &plci, nullptr, &out.layout);
         if (r != VK_SUCCESS) {
+            destroy_pipeline(out);
             return Status::device_error("vkCreatePipelineLayout failed: " + vk_result_str(r));
         }
 
@@ -2477,6 +2177,7 @@ private:
         VkShaderModule mod = VK_NULL_HANDLE;
         r = vkCreateShaderModule(device_, &smci, nullptr, &mod);
         if (r != VK_SUCCESS) {
+            destroy_pipeline(out);
             return Status::device_error("vkCreateShaderModule failed: " + vk_result_str(r));
         }
 
@@ -2517,8 +2218,10 @@ private:
         r = vkCreateComputePipelines(device_, pipe_cache_, 1, &cpci, nullptr, &out.pipeline);
         vkDestroyShaderModule(device_, mod, nullptr);
         if (r != VK_SUCCESS) {
+            destroy_pipeline(out);
             return Status::device_error("vkCreateComputePipelines failed: " + vk_result_str(r));
         }
+        created_pipelines_.push_back(&out);
         return Status::ok();
     }
 
@@ -2893,6 +2596,7 @@ private:
     VkBuffer cached_a_q8_src_ = VK_NULL_HANDLE;
     std::size_t cached_a_q8_elems_ = 0;
 
+    std::vector<PipelineBundle*> created_pipelines_;
     PipelineBundle pipe_add_{};
     PipelineBundle pipe_add_rmsnorm_{};
     PipelineBundle pipe_argmax_{};
@@ -3035,6 +2739,257 @@ private:
                                 &pc, sizeof(pc), gy, gx, 1, 1u << 3, work);
     }
 
+    static uint32_t dense_dtype_index(DType dt) noexcept {
+        return (dt == DType::F32) ? 0u : (dt == DType::F16) ? 1u : (dt == DType::BF16) ? 2u : 3u;
+    }
+
+    Status init_gemm_pipelines(uint32_t w32, bool is_intel_gpu) {
+        Status st;
+        for (uint32_t gd = 0u; gd < 4u; ++gd) {
+            if (!(st = create_pipeline(spirv::gemm_spv, spirv::gemm_spv_words, 3, 24, pipe_gemm_[gd], 0u, {{0u, gd}}))) return st;
+        }
+        if (!(st = create_pipeline(spirv::gemm_quant_spv, spirv::gemm_quant_spv_words, 4, 32, pipe_gemm_quant_, is_intel_gpu ? 0u : w32))) return st;
+        if (has_fast_sg_gemv_) {
+            static constexpr uint32_t kDenseGemvM[3] = {1u, 4u, 8u};
+            const uint32_t dense_wg_y = moe_quant_wg_y();
+            for (uint32_t gd = 0u; gd < 4u; ++gd) {
+                for (uint32_t mi = 0u; mi < 3u; ++mi) {
+                    if (!(st = create_pipeline(spirv::gemm_dense_gemv_spv, spirv::gemm_dense_gemv_spv_words,
+                                               3, 24, pipe_gemm_dense_gemv_[gd][mi], gemv_sg_,
+                                               {{0u, gd}, {1u, gemv_sg_}, {2u, kDenseGemvM[mi]}, {4u, dense_wg_y}}))) return st;
+                }
+            }
+            if (!(st = create_pipeline(spirv::gemm_quant_q8_0_spv, spirv::gemm_quant_q8_0_spv_words, 3, 24, pipe_gemm_quant_q8_0_, gemv_sg_, {{1u, gemv_sg_}, {2u, 0u}}))) return st;
+            if (!(st = create_pipeline(spirv::gemm_quant_q8_0_spv, spirv::gemm_quant_q8_0_spv_words, 3, 24, pipe_gemm_quant_q8_0_shortk_, gemv_sg_, {{1u, gemv_sg_}, {2u, 1u}}))) return st;
+            if (!(st = create_pipeline(spirv::gemm_quant_q4_k_spv, spirv::gemm_quant_q4_k_spv_words, 3, 24, pipe_gemm_quant_q4_k_, gemv_sg_, {{1u, gemv_sg_}}))) return st;
+            if (!(st = create_pipeline(spirv::gemm_quant_q5_k_spv, spirv::gemm_quant_q5_k_spv_words, 3, 24, pipe_gemm_quant_q5_k_, gemv_sg_, {{1u, gemv_sg_}}))) return st;
+            if (!(st = create_pipeline(spirv::gemm_quant_q6_k_spv, spirv::gemm_quant_q6_k_spv_words, 3, 24, pipe_gemm_quant_q6_k_, gemv_sg_, {{1u, gemv_sg_}}))) return st;
+            if (!(st = create_pipeline(spirv::gemm_quant_nvfp4_spv, spirv::gemm_quant_nvfp4_spv_words, 3, 24, pipe_gemm_quant_nvfp4_, gemv_sg_, {{1u, gemv_sg_}}))) return st;
+            if (!(st = create_pipeline(spirv::gemm_quant_iq3_xxs_spv, spirv::gemm_quant_iq3_xxs_spv_words, 4, 24, pipe_gemm_quant_iq3_xxs_, gemv_sg_, {{1u, gemv_sg_}}))) return st;
+            if (!(st = create_pipeline(spirv::gemm_quant_iq4_xs_spv, spirv::gemm_quant_iq4_xs_spv_words, 3, 24, pipe_gemm_quant_iq4_xs_, gemv_sg_, {{1u, gemv_sg_}}))) return st;
+            if (has_dp4a_q8_) {
+                if (!create_pipeline(spirv::f32_to_q8_1_spv, spirv::f32_to_q8_1_spv_words, 3, 4, pipe_f32_to_q8_1_)) {
+                    has_dp4a_q8_ = false;
+                } else {
+                    static constexpr uint32_t kDp4aM[8] = {1u, 4u, 5u, 6u, 7u, 8u, 12u, 16u};
+                    const uint32_t wg_y = moe_quant_wg_y();
+                    auto init_dp4a_family = [&](const uint32_t* spv, std::size_t words,
+                                                PipelineBundle* arr, uint32_t spec_dt, uint32_t cnt = 7u) {
+                        for (uint32_t di = 0u; di < cnt && has_dp4a_q8_; ++di) {
+                            const Status pst = (spec_dt == 0u)
+                                ? create_pipeline(spv, words, 4, 24, arr[di], mrow_sg_,
+                                                  {{0u, kDp4aM[di]}, {1u, mrow_sg_}, {4u, wg_y}})
+                                : create_pipeline(spv, words, 4, 24, arr[di], mrow_sg_,
+                                                  {{0u, kDp4aM[di]}, {1u, mrow_sg_}, {2u, spec_dt}, {4u, wg_y}});
+                            if (!pst) has_dp4a_q8_ = false;
+                        }
+                    };
+                    init_dp4a_family(spirv::gemm_quant_q8_0_dp4a_spv, spirv::gemm_quant_q8_0_dp4a_spv_words, pipe_gemm_quant_q8_0_dp4a_, 0u, 8u);
+                    init_dp4a_family(spirv::gemm_quant_k_dp4a_spv, spirv::gemm_quant_k_dp4a_spv_words, pipe_gemm_quant_q4_k_dp4a_, 5u);
+                    init_dp4a_family(spirv::gemm_quant_k_dp4a_spv, spirv::gemm_quant_k_dp4a_spv_words, pipe_gemm_quant_q5_k_dp4a_, 9u);
+                    init_dp4a_family(spirv::gemm_quant_k_dp4a_spv, spirv::gemm_quant_k_dp4a_spv_words, pipe_gemm_quant_q6_k_dp4a_, 6u);
+                }
+            }
+            if (has_fp16_mrow_) {
+                auto init_mrow_family = [&](const uint32_t* spv, std::size_t words, PipelineBundle* arr) {
+                    for (uint32_t m_spec = 4u; m_spec <= 8u && has_fp16_mrow_; ++m_spec) {
+                        if (!create_pipeline(spv, words, 3, 24, arr[m_spec - 4u], mrow_sg_,
+                                             {{0u, m_spec}, {1u, mrow_sg_}})) {
+                            has_fp16_mrow_ = false;
+                        }
+                    }
+                };
+                init_mrow_family(spirv::gemm_quant_q8_0_mrow_spv, spirv::gemm_quant_q8_0_mrow_spv_words, pipe_gemm_quant_q8_0_mrow_);
+                init_mrow_family(spirv::gemm_quant_q4_k_mrow_spv, spirv::gemm_quant_q4_k_mrow_spv_words, pipe_gemm_quant_q4_k_mrow_);
+                init_mrow_family(spirv::gemm_quant_q5_k_mrow_spv, spirv::gemm_quant_q5_k_mrow_spv_words, pipe_gemm_quant_q5_k_mrow_);
+                init_mrow_family(spirv::gemm_quant_q6_k_mrow_spv, spirv::gemm_quant_q6_k_mrow_spv_words, pipe_gemm_quant_q6_k_mrow_);
+                init_mrow_family(spirv::gemm_quant_nvfp4_mrow_spv, spirv::gemm_quant_nvfp4_mrow_spv_words, pipe_gemm_quant_nvfp4_mrow_);
+            }
+            if (!(st = create_pipeline(spirv::gemm_quant_qkv_q4_k_spv, spirv::gemm_quant_qkv_q4_k_spv_words, 7, 12, pipe_qkv_q4_k_[0], mrow_sg_, {{0u, 0u}, {1u, mrow_sg_}}))) return st;
+            if (!(st = create_pipeline(spirv::gemm_quant_qkv_q4_k_spv, spirv::gemm_quant_qkv_q4_k_spv_words, 7, 12, pipe_qkv_q4_k_[1], mrow_sg_, {{0u, 1u}, {1u, mrow_sg_}}))) return st;
+            if (!(st = create_pipeline(spirv::gemm_quant_qkv_q8_0_spv, spirv::gemm_quant_qkv_q8_0_spv_words, 7, 12, pipe_qkv_q8_0_, gemv_sg_, {{1u, gemv_sg_}}))) return st;
+            if (!(st = create_pipeline(spirv::gemm_quant_gate_up_silu_q4_k_spv, spirv::gemm_quant_gate_up_silu_q4_k_spv_words, 4, 12, pipe_gate_up_silu_q4_k_, gemv_sg_, {{1u, gemv_sg_}}))) return st;
+            if (!(st = create_pipeline(spirv::gemm_quant_gate_up_silu_q8_0_spv, spirv::gemm_quant_gate_up_silu_q8_0_spv_words, 4, 12, pipe_gate_up_silu_q8_0_, gemv_sg_, {{1u, gemv_sg_}}))) return st;
+            if (!(st = create_pipeline(spirv::gemm_quant_gate_up_silu_nvfp4_spv, spirv::gemm_quant_gate_up_silu_nvfp4_spv_words, 4, 12, pipe_gate_up_silu_nvfp4_, gemv_sg_, {{1u, gemv_sg_}}))) return st;
+            if (!(st = create_pipeline(spirv::gemm_quant_qkv_nvfp4_spv, spirv::gemm_quant_qkv_nvfp4_spv_words, 7, 12, pipe_qkv_nvfp4_, gemv_sg_, {{1u, gemv_sg_}}))) return st;
+        }
+        if (has_wmma_f16_) {
+            for (uint32_t dt = 0u; dt < 12u; ++dt) {
+                if (!create_pipeline(spirv::gemm_quant_wmma_spv, spirv::gemm_quant_wmma_spv_words,
+                                     3, 28, pipe_gemm_quant_wmma_[dt], 32u, {{0u, dt}}) ||
+                    !create_pipeline(spirv::gemm_quant_wmma_m16_spv, spirv::gemm_quant_wmma_m16_spv_words,
+                                     3, 28, pipe_gemm_quant_wmma_m16_[dt], 32u, {{0u, dt}})) {
+                    has_wmma_f16_ = false;
+                    break;
+                }
+            }
+        }
+        return Status::ok();
+    }
+
+    Status init_attention_pipelines(uint32_t w32, uint32_t attn_sg, uint32_t max_smem_bytes, bool is_intel_gpu) {
+        (void)is_intel_gpu;
+        Status st;
+        if (has_wmma_f16_) {
+            has_attn_wmma_ = create_pipeline(spirv::attention_prefill_wmma_spv, spirv::attention_prefill_wmma_spv_words,
+                                             4, 44, pipe_attention_prefill_wmma_[0], 32u, {{0u, 64u}}).is_ok() &&
+                             create_pipeline(spirv::attention_prefill_wmma_spv, spirv::attention_prefill_wmma_spv_words,
+                                             4, 44, pipe_attention_prefill_wmma_[1], 32u, {{0u, 128u}}).is_ok();
+            has_attn_wmma_256_ = has_attn_wmma_ && max_smem_bytes >= 49152u &&
+                             create_pipeline(spirv::attention_prefill_wmma_spv, spirv::attention_prefill_wmma_spv_words,
+                                             4, 44, pipe_attention_prefill_wmma_[2], 32u, {{0u, 256u}}).is_ok();
+            has_attn_wmma_512_ = has_attn_wmma_ && max_smem_bytes >= 65536u &&
+                             create_pipeline(spirv::attention_prefill_wmma_hd512_spv, spirv::attention_prefill_wmma_hd512_spv_words,
+                                             4, 44, pipe_attention_prefill_wmma_512_, 32u).is_ok();
+        }
+        const uint32_t attn_steps_256 = (attn_sg > 0u) ? (256u / attn_sg) : 8u;
+        const uint32_t attn_steps_512 = (attn_sg > 0u) ? (512u / attn_sg) : 16u;
+        const uint32_t attn_sg_val    = (attn_sg > 0u) ? attn_sg : 32u;
+        if (!(st = create_pipeline(spirv::attention_spv, spirv::attention_spv_words, 4, 44, pipe_attention_, attn_sg, {{0u, attn_steps_256}, {1u, attn_sg_val}}))) return st;
+        if (!(st = create_pipeline(spirv::attention_spv, spirv::attention_spv_words, 4, 44, pipe_attention_512_, attn_sg, {{0u, attn_steps_512}, {1u, attn_sg_val}}))) return st;
+        if (has_attn_prefill_) {
+            const uint32_t exact_sg = (attn_sg > 0u) ? 1u : 0u;
+            const uint32_t f32_br   = (attn_sg_val <= 32u) ? 8u : 4u;
+            attn_prefill_f32_br_ = f32_br;
+            if (!create_pipeline(spirv::attention_prefill_spv, spirv::attention_prefill_spv_words, 4, 44, pipe_attention_prefill_, attn_sg,
+                                 {{0u, attn_steps_256}, {1u, attn_sg_val}, {2u, exact_sg}, {3u, 0u}, {4u, 4u}})) {
+                has_attn_prefill_ = false;
+            } else {
+                (void)create_pipeline(spirv::attention_prefill_spv, spirv::attention_prefill_spv_words, 4, 44, pipe_attention_prefill_f32_, attn_sg,
+                                      {{0u, attn_steps_256}, {1u, attn_sg_val}, {2u, exact_sg}, {3u, 1u}, {4u, f32_br}});
+            }
+        }
+        if (!(st = create_pipeline(spirv::attention_splitk_spv, spirv::attention_splitk_spv_words, 5, 36, pipe_attention_splitk_, attn_sg, {{0u, attn_steps_256}, {1u, attn_sg_val}}))) return st;
+        if (!(st = create_pipeline(spirv::attention_splitk_spv, spirv::attention_splitk_spv_words, 5, 36, pipe_attention_splitk_512_, attn_sg, {{0u, attn_steps_512}, {1u, attn_sg_val}}))) return st;
+        // Skip GQA-unrolled SIMD32 splitk on 128-GRF Intel Xe-LP (spills 150-1700 regs vs 0 spills on SIMD16 splitk).
+        if (has_subgroup_size_32_ && !is_intel_gpu) {
+            static constexpr uint32_t kGqaVals[3] = {2u, 4u, 8u};
+            has_splitk_gqa_ = true;
+            for (uint32_t gi = 0u; gi < 3u; ++gi) {
+                if (!create_pipeline(spirv::attention_splitk_gqa_spv, spirv::attention_splitk_gqa_spv_words,
+                                     5, 36, pipe_attention_splitk_gqa_[gi], 32u, {{0u, kGqaVals[gi]}, {1u, 4u}})) {
+                    has_splitk_gqa_ = false;
+                    break;
+                }
+            }
+            has_splitk_gqa_256_ = has_splitk_gqa_ &&
+                create_pipeline(spirv::attention_splitk_gqa_spv, spirv::attention_splitk_gqa_spv_words,
+                                5, 36, pipe_attention_splitk_gqa_256_g2_, 32u, {{0u, 2u}, {1u, 8u}}).is_ok();
+            has_splitk_gqa_512_ = has_splitk_gqa_ &&
+                create_pipeline(spirv::attention_splitk_gqa_spv, spirv::attention_splitk_gqa_spv_words,
+                                5, 36, pipe_attention_splitk_gqa_512_g2_, 32u, {{0u, 2u}, {1u, 16u}}).is_ok() &&
+                create_pipeline(spirv::attention_splitk_gqa_spv, spirv::attention_splitk_gqa_spv_words,
+                                5, 36, pipe_attention_splitk_gqa_512_g4_, 32u, {{0u, 4u}, {1u, 16u}}).is_ok();
+        }
+        if (!(st = create_pipeline(spirv::attention_reduce_spv, spirv::attention_reduce_spv_words, 3, 16, pipe_attention_reduce_))) return st;
+        if (!(st = create_pipeline(spirv::kv_store_spv, spirv::kv_store_spv_words, 4, 20, pipe_kv_store_, w32))) return st;
+        if (!(st = create_pipeline(spirv::qk_norm_rope_spv, spirv::qk_norm_rope_spv_words, 4, 36, pipe_qk_norm_rope_, w32))) return st;
+        if (!(st = create_pipeline(spirv::qk_norm_rope_kv_store_spv, spirv::qk_norm_rope_kv_store_spv_words, 7, 40, pipe_qk_norm_rope_kv_store_, w32))) return st;
+        return Status::ok();
+    }
+
+    Status init_hc_gdn_moe_pipelines(uint32_t w32, uint32_t attn_sg, bool has_sg_shuffle) {
+        Status st;
+        if (!(st = create_pipeline(spirv::embedding_spv, spirv::embedding_spv_words, 4, 20, pipe_embedding_))) return st;
+        if (!(st = create_pipeline(spirv::scale_bias_add_spv, spirv::scale_bias_add_spv_words, 2, 16, pipe_scale_bias_add_))) return st;
+        if (!(st = create_pipeline(spirv::hc_ops_spv, spirv::hc_ops_spv_words, 5, 28, pipe_hc_ops_))) return st;
+        const bool disable_gdn = []() {
+            const char* v = std::getenv("SI_VK_DISABLE_GDN");
+            return v && v[0] == '1';
+        }();
+        has_gdn_ = !disable_gdn;
+        if (has_gdn_) {
+            has_gdn_shuf16_ = (attn_sg >= 16u) && has_sg_shuffle;
+            static constexpr uint32_t kGdnLx[4] = {64u, 64u, 128u, 64u};
+            for (uint32_t pass = 0u; pass < 4u && has_gdn_; ++pass) {
+                const uint32_t req_sg = ((pass >= 1u) && has_gdn_shuf16_) ? attn_sg : 0u;
+                const uint32_t shuf_c = ((pass >= 1u) && has_gdn_shuf16_) ? 1u : 0u;
+                if (!create_pipeline(spirv::gdn_step_spv, spirv::gdn_step_spv_words, 8, 64,
+                                     pipe_gdn_step_[pass], req_sg, {{0u, pass}, {1u, kGdnLx[pass]}, {2u, shuf_c}})) {
+                    has_gdn_ = false;
+                }
+            }
+            if (has_gdn_ && has_gdn_shuf16_) {
+                if (!create_pipeline(spirv::gdn_step_spv, spirv::gdn_step_spv_words, 8, 64,
+                                     pipe_gdn_step_[4], attn_sg, {{0u, 2u}, {1u, 128u}, {2u, 2u}})) {
+                    has_gdn_shuf16_ = false;
+                }
+            }
+        }
+        if (has_fast_sg_gemv_) {
+            if (!(st = create_pipeline(spirv::hc_fused_q8_0_spv, spirv::hc_fused_q8_0_spv_words, 4, 16, pipe_hc_down_inj_split_q8_0_, gemv_sg_, {{1u, gemv_sg_}, {2u, 0u}}))) return st;
+            if (!(st = create_pipeline(spirv::hc_fused_q8_0_spv, spirv::hc_fused_q8_0_spv_words, 4, 16, pipe_hc_up_mix_q8_0_, gemv_sg_, {{1u, gemv_sg_}, {2u, 1u}}))) return st;
+            if (has_dp4a_q8_) {
+                static constexpr uint32_t kHcUpM[3] = {1u, 4u, 8u};
+                const uint32_t hc_wg_y = moe_quant_wg_y();
+                bool hc_ok = create_pipeline(spirv::hc_fused_q8_0_dp4a_spv, spirv::hc_fused_q8_0_dp4a_spv_words,
+                                             5, 16, pipe_hc_down_inj_split_q8_0_dp4a_, gemv_sg_,
+                                             {{1u, gemv_sg_}, {2u, 0u}, {3u, 1u}, {4u, hc_wg_y}}).is_ok();
+                for (uint32_t mi = 0u; mi < 3u && hc_ok; ++mi) {
+                    hc_ok = create_pipeline(spirv::hc_fused_q8_0_dp4a_spv, spirv::hc_fused_q8_0_dp4a_spv_words,
+                                            5, 16, pipe_hc_up_mix_q8_0_dp4a_[mi], gemv_sg_,
+                                            {{1u, gemv_sg_}, {2u, 1u}, {3u, kHcUpM[mi]}, {4u, hc_wg_y}}).is_ok();
+                }
+                if (hc_ok) {
+                    if (!create_pipeline(spirv::hc_norm_q8_spv, spirv::hc_norm_q8_spv_words,
+                                         7, 24, pipe_hc_norm_q8_).is_ok()) {
+                        destroy_pipeline(pipe_hc_norm_q8_);
+                    }
+                } else {
+                    destroy_pipeline(pipe_hc_down_inj_split_q8_0_dp4a_);
+                    for (auto& p : pipe_hc_up_mix_q8_0_dp4a_) destroy_pipeline(p);
+                }
+            }
+        }
+        const bool has_moe_topk =
+            create_pipeline(spirv::moe_topk_softmax_spv, spirv::moe_topk_softmax_spv_words,
+                            4, 28, pipe_moe_topk_softmax_, w32).is_ok();
+        if (has_moe_topk && has_fp16_storage_) {
+            const uint32_t moe_req_sg = has_fast_sg_gemv_ ? gemv_sg_ : 0u;
+            const uint32_t moe_wg_x = gemv_sg_;
+            has_moe_nvfp4_ =
+                create_pipeline(spirv::moe_gate_up_act_nvfp4_spv, spirv::moe_gate_up_act_nvfp4_spv_words,
+                                5, 20, pipe_moe_gate_up_act_nvfp4_, moe_req_sg, {{1u, moe_wg_x}}).is_ok() &&
+                create_pipeline(spirv::moe_down_reduce_nvfp4_spv, spirv::moe_down_reduce_nvfp4_spv_words,
+                                5, 16, pipe_moe_down_reduce_nvfp4_, moe_req_sg, {{1u, moe_wg_x}}).is_ok();
+        }
+        has_moe_quant_ = has_moe_topk && has_fast_sg_gemv_;
+        has_moe_grouped_ = has_moe_quant_ && has_dp4a_q8_ &&
+            create_pipeline(spirv::moe_group_experts_spv, spirv::moe_group_experts_spv_words,
+                            4, 20, pipe_moe_group_experts_).is_ok() &&
+            create_pipeline(spirv::moe_reduce_slots_spv, spirv::moe_reduce_slots_spv_words,
+                            3, 16, pipe_moe_reduce_slots_).is_ok();
+
+        return Status::ok();
+    }
+
+    Status ensure_a_f16(const Buffer& a, std::size_t elems) {
+        const std::size_t f16_bytes = elems * sizeof(uint16_t);
+        if (!a_f16_buf_ || a_f16_buf_->size_bytes() < f16_bytes) {
+            if (Status st = ensure_buf(a_f16_buf_, f16_bytes); !st) return st;
+            std::lock_guard<std::mutex> lock(queue_mutex_);
+            cached_a_f16_src_ = VK_NULL_HANDLE;
+            cached_a_f16_elems_ = 0;
+        }
+        const auto* av = dynamic_cast<const VulkanBuffer*>(&a);
+        const VkBuffer vk_a = av ? av->vk_buffer() : VK_NULL_HANDLE;
+        {
+            std::lock_guard<std::mutex> lock(queue_mutex_);
+            if (vk_a != VK_NULL_HANDLE && cached_a_f16_src_ == vk_a && cached_a_f16_elems_ == elems) {
+                return Status::ok();
+            }
+        }
+        struct ConvPush { uint32_t count4; } cpc{static_cast<uint32_t>(elems >> 2u)};
+        const uint32_t cgx = (cpc.count4 + 255u) / 256u;
+        if (Status cst = dispatch_compute(pipe_f32_to_f16_, {&a, a_f16_buf_.get()}, &cpc, sizeof(cpc), cgx, 1, 1, 1u << 1); !cst) {
+            return cst;
+        }
+        std::lock_guard<std::mutex> lock(queue_mutex_);
+        cached_a_f16_src_ = vk_a;
+        cached_a_f16_elems_ = elems;
+        return Status::ok();
+    }
+
     Status ensure_a_q8_1(const Buffer& a, std::size_t elems) {
         const std::size_t slabs = elems >> 5u;
         const std::size_t d_bytes = slabs * 2u * sizeof(float);
@@ -3068,10 +3023,12 @@ private:
         std::initializer_list<std::pair<uint32_t, uint32_t>> spec_consts) {
         std::lock_guard<std::mutex> lock(queue_mutex_);
         if (auto it = cache.find(key); it != cache.end()) return &it->second;
-        PipelineBundle pb{};
-        Status st = create_pipeline(spv, spv_words, num_bindings, push_size, pb, gemv_sg_, spec_consts);
-        if (!st) return st;
-        auto [it, _] = cache.emplace(key, pb);
+        auto [it, _] = cache.emplace(key, PipelineBundle{});
+        Status st = create_pipeline(spv, spv_words, num_bindings, push_size, it->second, gemv_sg_, spec_consts);
+        if (!st) {
+            cache.erase(it);
+            return st;
+        }
         return &it->second;
     }
 
