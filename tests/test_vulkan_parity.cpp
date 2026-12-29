@@ -1367,9 +1367,9 @@ int main() {
                 }
             }
 
-            // 20b. op_hc_read_fused(HC=4, M=19, H=128, LR=256) exercising SPEC_M=16 up_mix + (gy,gx)
-            {
-                const uint32_t M = 19u, H = 128u, HC = 4u, LR = 256u, HN = HC * H, N_dn = LR + HC;
+            // 20b. op_hc_read_fused(HC in {4, 3}, M=19, H=128, LR=256) exercising paired-c & odd-HC SPEC_M=8 up_mix + coalesced f32_to_q8_1
+            for (const uint32_t HC : {4u, 3u}) {
+                const uint32_t M = 19u, H = 128u, LR = 256u, HN = HC * H, N_dn = LR + HC;
                 std::vector<float> hh(static_cast<std::size_t>(M) * HN), hwn(HN), hdn_f(static_cast<std::size_t>(N_dn) * HN), hup_f(static_cast<std::size_t>(HN) * LR);
                 for (auto& v : hh) v = d20(rng20);
                 for (auto& v : hwn) v = 0.8f + 0.2f * d20(rng20);
@@ -1412,7 +1412,7 @@ int main() {
                     SI_CHECK(cpu->copy_from_device(ic.data(), *binj_c, 0, ic.size() * 4).is_ok());
                     SI_CHECK(vk->copy_from_device(iv.data(), *binj_v, 0, iv.size() * 4).is_ok());
                     const double ex = rel_l2(xc, xv), ei = rel_l2(ic, iv);
-                    std::cout << "  [parity OK] op_hc_read_fused(M=19,SPEC_M=16) x_rel=" << ex << " inj_rel=" << ei << "\n";
+                    std::cout << "  [parity OK] op_hc_read_fused(HC=" << HC << ",M=19) x_rel=" << ex << " inj_rel=" << ei << "\n";
                     SI_CHECK(ex < 3e-2 && ei < 2e-2);
                 }
             }
