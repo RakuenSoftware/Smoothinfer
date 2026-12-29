@@ -952,18 +952,61 @@ float FN_NAME(uint dt, uint row_base, uint unit, uvec4 av0, uvec4 av1, float da,
 
 // Shared 2-column SPEC_M subgroup reduction and alpha/beta output store epilogue.
 // Safe across SIMD8/16/32/64: m_base and m are subgroup-uniform, so early break preserves subgroupAdd convergence.
-#define SI_VK_MROW_STORE_2COL(ACC0, ACC1, M_BASE, COL0, HAS1, LANE) do { \
+// Lane-distributed subgroup reduction scatter (SPEC_M <= 16, subgroup size >= 8):
+// Lanes 0..7 receive tokens [0..min(8,SPEC_M)-1] in LO_OUT and [8..SPEC_M-1] in HI_OUT,
+// enabling full 8-lane SIMD global stores and activation/mix ops instead of 1-lane scalar sends.
+#define SI_VK_SG_REDUCE_M_1(ACC, LO_OUT, HI_OUT, LANE) do { \
+    (LO_OUT) = 0.0; (HI_OUT) = 0.0; \
     for (uint _m = 0u; _m < SPEC_M; ++_m) { \
-        uint _row_m = (M_BASE) + _m; \
-        if (_row_m >= pc.M) break; \
-        float _r0 = subgroupAdd((ACC0)[_m]) * pc.alpha; \
-        float _r1 = subgroupAdd((ACC1)[_m]) * pc.alpha; \
-        if ((LANE) == 0u) { \
-            uint _idx0 = _row_m * pc.N + (COL0); \
+        float _rv = subgroupAdd((ACC)[_m]); \
+        if (_m < 8u) { if ((LANE) == _m) (LO_OUT) = _rv; } \
+        else         { if ((LANE) == (_m - 8u)) (HI_OUT) = _rv; } \
+    } \
+} while (false)
+
+#define SI_VK_SG_REDUCE_M_2(ACC0, ACC1, LO0, LO1, HI0, HI1, LANE) do { \
+    (LO0) = 0.0; (LO1) = 0.0; (HI0) = 0.0; (HI1) = 0.0; \
+    for (uint _m = 0u; _m < SPEC_M; ++_m) { \
+        float _rv0 = subgroupAdd((ACC0)[_m]); \
+        float _rv1 = subgroupAdd((ACC1)[_m]); \
+        if (_m < 8u) { if ((LANE) == _m) { (LO0) = _rv0; (LO1) = _rv1; } } \
+        else         { if ((LANE) == (_m - 8u)) { (HI0) = _rv0; (HI1) = _rv1; } } \
+    } \
+} while (false)
+
+#define SI_VK_MROW_STORE_2COL(ACC0, ACC1, M_BASE, COL0, HAS1, LANE) do { \
+    if (SPEC_M == 1u) { \
+        float _r0 = subgroupAdd((ACC0)[0]) * pc.alpha; \
+        float _r1 = subgroupAdd((ACC1)[0]) * pc.alpha; \
+        if ((LANE) == 0u && (M_BASE) < pc.M) { \
+            uint _idx0 = (M_BASE) * pc.N + (COL0); \
             C[_idx0] = (pc.beta == 0.0) ? _r0 : fma(pc.beta, C[_idx0], _r0); \
             if (HAS1) { \
                 uint _idx1 = _idx0 + 1u; \
                 C[_idx1] = (pc.beta == 0.0) ? _r1 : fma(pc.beta, C[_idx1], _r1); \
+            } \
+        } \
+    } else { \
+        float _r0_lo, _r1_lo, _r0_hi, _r1_hi; \
+        SI_VK_SG_REDUCE_M_2(ACC0, ACC1, _r0_lo, _r1_lo, _r0_hi, _r1_hi, LANE); \
+        if ((LANE) < min(8u, SPEC_M) && ((M_BASE) + (LANE)) < pc.M) { \
+            uint _idx0 = ((M_BASE) + (LANE)) * pc.N + (COL0); \
+            float _v0 = _r0_lo * pc.alpha; \
+            C[_idx0] = (pc.beta == 0.0) ? _v0 : fma(pc.beta, C[_idx0], _v0); \
+            if (HAS1) { \
+                uint _idx1 = _idx0 + 1u; \
+                float _v1 = _r1_lo * pc.alpha; \
+                C[_idx1] = (pc.beta == 0.0) ? _v1 : fma(pc.beta, C[_idx1], _v1); \
+            } \
+        } \
+        if (SPEC_M > 8u && (LANE) < (SPEC_M - 8u) && ((M_BASE) + 8u + (LANE)) < pc.M) { \
+            uint _idx0 = ((M_BASE) + 8u + (LANE)) * pc.N + (COL0); \
+            float _v0 = _r0_hi * pc.alpha; \
+            C[_idx0] = (pc.beta == 0.0) ? _v0 : fma(pc.beta, C[_idx0], _v0); \
+            if (HAS1) { \
+                uint _idx1 = _idx0 + 1u; \
+                float _v1 = _r1_hi * pc.alpha; \
+                C[_idx1] = (pc.beta == 0.0) ? _v1 : fma(pc.beta, C[_idx1], _v1); \
             } \
         } \
     } \
