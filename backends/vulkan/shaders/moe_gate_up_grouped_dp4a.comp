@@ -4,8 +4,9 @@
 #extension GL_EXT_integer_dot_product : require
 
 // Grouped-by-Expert Hardware DP4A Gate + Up + SiLU/GeLU (IQ3_XXS / IQ4_XS / Q8_0):
-// - Unpacks each Gate/Up weight unit ONCE and reuses it across up to 4 tokens sharing the same expert!
-// - 2 output rows per subgroup (halves WGs & SLM LUT reloads), loading Xq4/Xd once per token for Gate+Up.
+// - Unpacks each Gate/Up weight unit ONCE and reuses it across up to 8 tokens sharing the same expert!
+// - 2 output rows per subgroup (halves WGs, SLM LUT & activation loads, and barriers) with
+//   bank-conflict-free [tk][h][lane] SLM activation layout (1 superblock = 8 units/pass).
 layout(local_size_x = 32, local_size_x_id = 1, local_size_y = 4, local_size_y_id = 4, local_size_z = 1) in;
 layout(constant_id = 2) const uint SPEC_GATE_DT = 0u;
 layout(constant_id = 3) const uint SPEC_UP_DT   = 0u;
@@ -32,6 +33,10 @@ shared uint  sKsign[32];
 shared uint  sIq4Pair[256];
 shared uvec4 sXq[128];
 shared float sXd[64];
+shared uint  sSlot[8];
+shared uint  sBase[8];
+shared uint  sRowG[16];
+shared uint  sRowU[16];
 
 #define SI_VK_MOE_QUANT_UNIT
 #define SI_VK_MOE_DP4A_UNIT
@@ -45,120 +50,118 @@ void main() {
     const uint up_dt   = (SPEC_UP_DT   != 0u) ? SPEC_UP_DT   : pc.up_dt;
     uint lane = gl_LocalInvocationID.x;
     uint ly   = gl_LocalInvocationID.y;
-    const bool need_iq3 = (gate_dt == 22u || up_dt == 22u);
-    const bool need_iq4 = (gate_dt == 16u || up_dt == 16u);
-    SI_LOAD_DP4A_MOE_LUTS(need_iq3, need_iq4, lane, ly);
+    uint tid  = ly * gl_WorkGroupSize.x + lane;
+
+    uint tb      = gl_WorkGroupID.y * 10u;
+    uint eid     = TaskBuf[tb + 0u];
+    uint cnt     = TaskBuf[tb + 1u];
+    uint n_units = pc.H >> 5u;
+
+    if (tid < 8u) {
+        uint sl = (tid < cnt) ? TaskBuf[tb + 2u + tid] : 0u;
+        sSlot[tid] = sl;
+        sBase[tid] = (sl / pc.top_k) * n_units;
+    }
 
     uint n0 = (gl_WorkGroupID.x * gl_WorkGroupSize.y + ly) * 2u;
     bool row_ok = (n0 < pc.FF);
     bool has1   = (n0 + 1u < pc.FF);
+    uint n0_s   = row_ok ? n0 : (pc.FF - 1u);
+    uint g_rb   = quant_row_bytes(gate_dt, pc.H);
+    uint u_rb   = quant_row_bytes(up_dt, pc.H);
+    if (lane == 0u) {
+        sRowG[ly] = (eid * pc.FF + n0_s) * g_rb;
+        sRowU[ly] = (eid * pc.FF + n0_s) * u_rb;
+    }
+
+    const bool need_iq3 = (gate_dt == 22u || up_dt == 22u);
+    const bool need_iq4 = (gate_dt == 16u || up_dt == 16u);
+    SI_LOAD_DP4A_MOE_LUTS_NOBARRIER(need_iq3, need_iq4, lane, ly);
+    barrier();
+
     const bool use_slm = (gl_WorkGroupSize.x == 8u);
     if (!use_slm && !row_ok) return;
-    uint n0_s = row_ok ? n0 : (pc.FF - 1u);
-
-    uint tb  = gl_WorkGroupID.y * 6u;
-    uint eid = TaskBuf[tb + 0u];
-    uint cnt = TaskBuf[tb + 1u];
-    uint s0  = TaskBuf[tb + 2u];
-    uint s1  = TaskBuf[tb + 3u];
-    uint s2  = TaskBuf[tb + 4u];
-    uint s3  = TaskBuf[tb + 5u];
-
-    uint n_units = pc.H >> 5u;
-    uint xd0 = (s0 / pc.top_k) * n_units;
-    uint xd1 = (s1 / pc.top_k) * n_units;
-    uint xd2 = (s2 / pc.top_k) * n_units;
-    uint xd3 = (s3 / pc.top_k) * n_units;
-
-    uint g_rb    = quant_row_bytes(gate_dt, pc.H);
-    uint u_rb    = quant_row_bytes(up_dt, pc.H);
-    uint g_base0 = (eid * pc.FF + n0_s) * g_rb;
-    uint g_base1 = has1 ? (g_base0 + g_rb) : g_base0;
-    uint u_base0 = (eid * pc.FF + n0_s) * u_rb;
-    uint u_base1 = has1 ? (u_base0 + u_rb) : u_base0;
 
     float ag0_0 = 0.0, ag0_1 = 0.0, ag0_2 = 0.0, ag0_3 = 0.0;
+    float ag0_4 = 0.0, ag0_5 = 0.0, ag0_6 = 0.0, ag0_7 = 0.0;
     float au0_0 = 0.0, au0_1 = 0.0, au0_2 = 0.0, au0_3 = 0.0;
+    float au0_4 = 0.0, au0_5 = 0.0, au0_6 = 0.0, au0_7 = 0.0;
     float ag1_0 = 0.0, ag1_1 = 0.0, ag1_2 = 0.0, ag1_3 = 0.0;
+    float ag1_4 = 0.0, ag1_5 = 0.0, ag1_6 = 0.0, ag1_7 = 0.0;
     float au1_0 = 0.0, au1_1 = 0.0, au1_2 = 0.0, au1_3 = 0.0;
+    float au1_4 = 0.0, au1_5 = 0.0, au1_6 = 0.0, au1_7 = 0.0;
 
     if (use_slm) {
-        for (uint ubase = 0u; ubase < n_units; ubase += 16u) {
-            SI_VK_DP4A_LOAD_SLM4(Xq4, Xd, sXq, sXd, lane, ly, cnt, ubase, n_units, xd0, xd1, xd2, xd3);
+        for (uint ubase = 0u; ubase < n_units; ubase += 8u) {
+            SI_VK_DP4A_LOAD_SLM8(Xq4, Xd, sXq, sXd, sBase, lane, ly, cnt, ubase, n_units);
             if (row_ok) {
-                for (uint sub = 0u; sub < 16u; sub += 8u) {
-                    uint ul = sub + lane;
-                    uint unit = ubase + ul;
-                    if (unit < n_units) {
-                        uvec4 wg0, wg1, wu0, wu1;
-                        float dg, du;
-                        unpack_gate_dp4a(gate_dt, g_base0, unit, wg0, wg1, dg);
-                        unpack_up_dp4a(up_dt, u_base0, unit, wu0, wu1, du);
-                        SI_VK_DP4A_ACCUM4_PAIR_SLM(sXq, sXd, wg0, wg1, dg, wu0, wu1, du, ul, cnt,
-                                                   ag0_0, ag0_1, ag0_2, ag0_3, au0_0, au0_1, au0_2, au0_3);
-                        if (has1) {
-                            unpack_gate_dp4a(gate_dt, g_base1, unit, wg0, wg1, dg);
-                            unpack_up_dp4a(up_dt, u_base1, unit, wu0, wu1, du);
-                            SI_VK_DP4A_ACCUM4_PAIR_SLM(sXq, sXd, wg0, wg1, dg, wu0, wu1, du, ul, cnt,
-                                                       ag1_0, ag1_1, ag1_2, ag1_3, au1_0, au1_1, au1_2, au1_3);
-                        }
+                uint unit = ubase + lane;
+                if (unit < n_units) {
+                    uvec4 wu0, wu1, wg0, wg1;
+                    float du, dg;
+                    unpack_up_dp4a(up_dt, sRowU[ly], unit, wu0, wu1, du);
+                    unpack_gate_dp4a(gate_dt, sRowG[ly], unit, wg0, wg1, dg);
+                    SI_VK_DP4A_ACCUM8_PAIR_SLM(sXq, sXd, wg0, wg1, dg, wu0, wu1, du, lane, cnt,
+                                               ag0_0, ag0_1, ag0_2, ag0_3, ag0_4, ag0_5, ag0_6, ag0_7,
+                                               au0_0, au0_1, au0_2, au0_3, au0_4, au0_5, au0_6, au0_7);
+                    if (has1) {
+                        unpack_up_dp4a(up_dt, sRowU[ly] + u_rb, unit, wu0, wu1, du);
+                        unpack_gate_dp4a(gate_dt, sRowG[ly] + g_rb, unit, wg0, wg1, dg);
+                        SI_VK_DP4A_ACCUM8_PAIR_SLM(sXq, sXd, wg0, wg1, dg, wu0, wu1, du, lane, cnt,
+                                                   ag1_0, ag1_1, ag1_2, ag1_3, ag1_4, ag1_5, ag1_6, ag1_7,
+                                                   au1_0, au1_1, au1_2, au1_3, au1_4, au1_5, au1_6, au1_7);
                     }
                 }
             }
-            if (ubase + 16u < n_units) barrier();
+            if (ubase + 8u < n_units) barrier();
         }
     } else {
         for (uint unit = lane; unit < n_units; unit += gl_WorkGroupSize.x) {
             uvec4 wg0, wg1, wu0, wu1;
             float dg, du;
-            unpack_gate_dp4a(gate_dt, g_base0, unit, wg0, wg1, dg);
-            unpack_up_dp4a(up_dt, u_base0, unit, wu0, wu1, du);
-            SI_VK_DP4A_ACCUM4_PAIR(Xq4, Xd, wg0, wg1, dg, wu0, wu1, du, unit, cnt,
-                                   xd0, xd1, xd2, xd3, ag0_0, ag0_1, ag0_2, ag0_3, au0_0, au0_1, au0_2, au0_3);
+            unpack_gate_dp4a(gate_dt, sRowG[ly], unit, wg0, wg1, dg);
+            unpack_up_dp4a(up_dt, sRowU[ly], unit, wu0, wu1, du);
+            SI_VK_DP4A_ACCUM8_PAIR(Xq4, Xd, sBase, wg0, wg1, dg, wu0, wu1, du, unit, cnt,
+                                   ag0_0, ag0_1, ag0_2, ag0_3, ag0_4, ag0_5, ag0_6, ag0_7,
+                                   au0_0, au0_1, au0_2, au0_3, au0_4, au0_5, au0_6, au0_7);
             if (has1) {
-                unpack_gate_dp4a(gate_dt, g_base1, unit, wg0, wg1, dg);
-                unpack_up_dp4a(up_dt, u_base1, unit, wu0, wu1, du);
-                SI_VK_DP4A_ACCUM4_PAIR(Xq4, Xd, wg0, wg1, dg, wu0, wu1, du, unit, cnt,
-                                       xd0, xd1, xd2, xd3, ag1_0, ag1_1, ag1_2, ag1_3, au1_0, au1_1, au1_2, au1_3);
+                unpack_gate_dp4a(gate_dt, sRowG[ly] + g_rb, unit, wg0, wg1, dg);
+                unpack_up_dp4a(up_dt, sRowU[ly] + u_rb, unit, wu0, wu1, du);
+                SI_VK_DP4A_ACCUM8_PAIR(Xq4, Xd, sBase, wg0, wg1, dg, wu0, wu1, du, unit, cnt,
+                                       ag1_0, ag1_1, ag1_2, ag1_3, ag1_4, ag1_5, ag1_6, ag1_7,
+                                       au1_0, au1_1, au1_2, au1_3, au1_4, au1_5, au1_6, au1_7);
             }
         }
     }
     if (!row_ok) return;
 
-    {
-        float g0 = subgroupAdd(ag0_0), u0 = subgroupAdd(au0_0);
-        float g1 = subgroupAdd(ag1_0), u1 = subgroupAdd(au1_0);
-        if (lane == 0u) {
-            uint o = s0 * pc.FF + n0;
-            Act[o] = act_gate_mul(g0, u0, pc.use_gelu);
-            if (has1) Act[o + 1u] = act_gate_mul(g1, u1, pc.use_gelu);
-        }
-    }
+#define EMIT_GU2(K_IDX, AG0, AU0, AG1, AU1) do { \
+    float _g0 = subgroupAdd((AG0)), _u0 = subgroupAdd((AU0)); \
+    float _g1 = subgroupAdd((AG1)), _u1 = subgroupAdd((AU1)); \
+    if (lane == 0u) { \
+        uint _o = sSlot[(K_IDX)] * pc.FF + n0; \
+        Act[_o] = act_gate_mul(_g0, _u0, pc.use_gelu); \
+        if (has1) Act[_o + 1u] = act_gate_mul(_g1, _u1, pc.use_gelu); \
+    } \
+} while (false)
+
+    EMIT_GU2(0u, ag0_0, au0_0, ag1_0, au1_0);
     if (cnt > 1u) {
-        float g0 = subgroupAdd(ag0_1), u0 = subgroupAdd(au0_1);
-        float g1 = subgroupAdd(ag1_1), u1 = subgroupAdd(au1_1);
-        if (lane == 0u) {
-            uint o = s1 * pc.FF + n0;
-            Act[o] = act_gate_mul(g0, u0, pc.use_gelu);
-            if (has1) Act[o + 1u] = act_gate_mul(g1, u1, pc.use_gelu);
+        EMIT_GU2(1u, ag0_1, au0_1, ag1_1, au1_1);
+        if (cnt > 2u) {
+            EMIT_GU2(2u, ag0_2, au0_2, ag1_2, au1_2);
+            if (cnt > 3u) EMIT_GU2(3u, ag0_3, au0_3, ag1_3, au1_3);
         }
     }
-    if (cnt > 2u) {
-        float g0 = subgroupAdd(ag0_2), u0 = subgroupAdd(au0_2);
-        float g1 = subgroupAdd(ag1_2), u1 = subgroupAdd(au1_2);
-        if (lane == 0u) {
-            uint o = s2 * pc.FF + n0;
-            Act[o] = act_gate_mul(g0, u0, pc.use_gelu);
-            if (has1) Act[o + 1u] = act_gate_mul(g1, u1, pc.use_gelu);
+    if (cnt > 4u) {
+        EMIT_GU2(4u, ag0_4, au0_4, ag1_4, au1_4);
+        if (cnt > 5u) {
+            EMIT_GU2(5u, ag0_5, au0_5, ag1_5, au1_5);
+            if (cnt > 6u) {
+                EMIT_GU2(6u, ag0_6, au0_6, ag1_6, au1_6);
+                if (cnt > 7u) EMIT_GU2(7u, ag0_7, au0_7, ag1_7, au1_7);
+            }
         }
     }
-    if (cnt > 3u) {
-        float g0 = subgroupAdd(ag0_3), u0 = subgroupAdd(au0_3);
-        float g1 = subgroupAdd(ag1_3), u1 = subgroupAdd(au1_3);
-        if (lane == 0u) {
-            uint o = s3 * pc.FF + n0;
-            Act[o] = act_gate_mul(g0, u0, pc.use_gelu);
-            if (has1) Act[o + 1u] = act_gate_mul(g1, u1, pc.use_gelu);
-        }
-    }
+#undef EMIT_GU2
 }

@@ -483,8 +483,8 @@ private:
     std::unordered_map<uint32_t, PipelineBundle> moe_dn_grp_dp4a_pipes_;
 
     uint32_t moe_quant_wg_y() const noexcept {
-        // 8 subgroups/WG on SIMD8/16 Intel Xe hits 100% subslice thread occupancy (56/8=7 WGs) and halves SLM LUT reloads.
-        return (gemv_sg_ <= 16u) ? 8u : 4u;
+        // Target 128 threads/WG on Intel Xe (16xSIMD8 or 8xSIMD16) to halve SLM activation/LUT reloads & barriers.
+        return (gemv_sg_ == 8u) ? 16u : ((gemv_sg_ <= 16u) ? 8u : 4u);
     }
 
     Status create_vk_buffer(std::size_t size, bool want_dmabuf, VkBuffer& out_buf, const char* err_ctx) const;

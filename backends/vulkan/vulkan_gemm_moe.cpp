@@ -539,7 +539,7 @@ Status VulkanDevice::op_moe_fused_ffn(Stream&,
     if (use_grouped_dp4a) {
         const std::size_t total_slots = static_cast<std::size_t>(p.M) * p.top_k;
         if (Status est = ensure_buf(moe_slot_list_, total_slots * sizeof(uint32_t)); !est) return est;
-        if (Status est = ensure_buf(moe_task_buf_, total_slots * 6u * sizeof(uint32_t)); !est) return est;
+        if (Status est = ensure_buf(moe_task_buf_, total_slots * 10u * sizeof(uint32_t)); !est) return est;
         if (Status est = ensure_buf(moe_indirect_buf_, 6u * sizeof(uint32_t)); !est) return est;
         const uint32_t gx_gu = (p.FF + moe_rows_wg - 1u) / moe_rows_wg;
         const uint32_t gx_dn = (p.H + moe_rows_wg - 1u) / moe_rows_wg;
