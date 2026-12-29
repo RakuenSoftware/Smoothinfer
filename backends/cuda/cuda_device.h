@@ -706,7 +706,12 @@ private:
                             void* c_ptr, float alpha_v, float beta_v,
                             bool need_pad, std::size_t ws_bytes);
 #endif
-    void init_gemm_moe_runtime();
+    void init_gemm_runtime();
+    void init_moe_gdn_runtime();
+    void launch_quantize_q8_1(const float* src, RadGgmlQ8_1* dst, uint32_t slabs, bool use_pdl = false);
+    void launch_q8_0_int8_mma_preq_raw(const RadGgmlQ8_1* a_q8, const uint8_t* b_q8, float* c,
+                                       uint32_t M, uint32_t N, uint32_t K, std::size_t rb,
+                                       float alpha = 1.0f, float beta = 0.0f);
     bool launch_cublas_gemm_ex(const void* b_ptr, cudaDataType_t b_type,
                                const void* a_ptr, cudaDataType_t a_type,
                                void* c_ptr, const GemmParams& p, cublasGemmAlgo_t algo) const;
