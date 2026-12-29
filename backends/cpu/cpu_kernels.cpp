@@ -3551,20 +3551,20 @@ bool hc_read_fused_f32(ThreadPool& pool, const CpuFeatures& features,
                 if (M == 1u) {
                     float g4[4];
                     (void)vec_dot_q8_1_quant_x4_simd(DType::Q8_0, lo_q8_ptr, r0, r1, r2, r3, LR, g4);
-                    const float mix = (1.0f / (1.0f + std::exp(-g4[0]))) * n_ptr[d]
-                                    + (1.0f / (1.0f + std::exp(-g4[1]))) * n_ptr[H + d]
-                                    + (1.0f / (1.0f + std::exp(-g4[2]))) * n_ptr[2u * H + d]
-                                    + (1.0f / (1.0f + std::exp(-g4[3]))) * n_ptr[3u * H + d];
+                    float s4[4];
+                    fast_sigmoid_x4(g4, s4);
+                    const float mix = s4[0] * n_ptr[d] + s4[1] * n_ptr[H + d]
+                                    + s4[2] * n_ptr[2u * H + d] + s4[3] * n_ptr[3u * H + d];
                     x_out[d] = mix * 0.25f;
                 } else {
                     float g44[4][4];
                     vec_dot_q8_0_q8_1_4x4(lo_ptrs, M, r0, r1, r2, r3, LR, g44);
                     for (uint32_t t = 0u; t < M; ++t) {
                         const float* nt = n_ptr + static_cast<std::size_t>(t) * HN;
-                        const float mix = (1.0f / (1.0f + std::exp(-g44[t][0]))) * nt[d]
-                                        + (1.0f / (1.0f + std::exp(-g44[t][1]))) * nt[H + d]
-                                        + (1.0f / (1.0f + std::exp(-g44[t][2]))) * nt[2u * H + d]
-                                        + (1.0f / (1.0f + std::exp(-g44[t][3]))) * nt[3u * H + d];
+                        float s4[4];
+                        fast_sigmoid_x4(g44[t], s4);
+                        const float mix = s4[0] * nt[d] + s4[1] * nt[H + d]
+                                        + s4[2] * nt[2u * H + d] + s4[3] * nt[3u * H + d];
                         x_out[static_cast<std::size_t>(t) * H + d] = mix * 0.25f;
                     }
                 }

@@ -27,9 +27,11 @@ layout(push_constant) uniform Push {
     uint use_gelu;
 } pc;
 
-shared uint sGrid[256];
-shared uint sKsign[32];
-shared uint sIq4Pair[256];
+shared uint  sGrid[256];
+shared uint  sKsign[32];
+shared uint  sIq4Pair[256];
+shared uvec4 sXq[128];
+shared float sXd[64];
 
 #define SI_VK_MOE_QUANT_UNIT
 #define SI_VK_MOE_DP4A_UNIT
@@ -48,8 +50,11 @@ void main() {
     SI_LOAD_DP4A_MOE_LUTS(need_iq3, need_iq4, lane, ly);
 
     uint n0 = (gl_WorkGroupID.x * gl_WorkGroupSize.y + ly) * 2u;
-    if (n0 >= pc.FF) return;
-    bool has1 = (n0 + 1u < pc.FF);
+    bool row_ok = (n0 < pc.FF);
+    bool has1   = (n0 + 1u < pc.FF);
+    const bool use_slm = (gl_WorkGroupSize.x == 8u);
+    if (!use_slm && !row_ok) return;
+    uint n0_s = row_ok ? n0 : (pc.FF - 1u);
 
     uint tb  = gl_WorkGroupID.y * 6u;
     uint eid = TaskBuf[tb + 0u];
@@ -67,9 +72,9 @@ void main() {
 
     uint g_rb    = quant_row_bytes(gate_dt, pc.H);
     uint u_rb    = quant_row_bytes(up_dt, pc.H);
-    uint g_base0 = (eid * pc.FF + n0) * g_rb;
+    uint g_base0 = (eid * pc.FF + n0_s) * g_rb;
     uint g_base1 = has1 ? (g_base0 + g_rb) : g_base0;
-    uint u_base0 = (eid * pc.FF + n0) * u_rb;
+    uint u_base0 = (eid * pc.FF + n0_s) * u_rb;
     uint u_base1 = has1 ? (u_base0 + u_rb) : u_base0;
 
     float ag0_0 = 0.0, ag0_1 = 0.0, ag0_2 = 0.0, ag0_3 = 0.0;
@@ -77,20 +82,48 @@ void main() {
     float ag1_0 = 0.0, ag1_1 = 0.0, ag1_2 = 0.0, ag1_3 = 0.0;
     float au1_0 = 0.0, au1_1 = 0.0, au1_2 = 0.0, au1_3 = 0.0;
 
-    for (uint unit = lane; unit < n_units; unit += gl_WorkGroupSize.x) {
-        uvec4 wg0, wg1, wu0, wu1;
-        float dg, du;
-
-        unpack_gate_dp4a(gate_dt, g_base0, unit, wg0, wg1, dg);
-        unpack_up_dp4a(up_dt, u_base0, unit, wu0, wu1, du);
-        SI_VK_DP4A_ACCUM4_PAIR(Xq4, Xd, wg0, wg1, dg, wu0, wu1, du, unit, cnt,
-                               xd0, xd1, xd2, xd3, ag0_0, ag0_1, ag0_2, ag0_3, au0_0, au0_1, au0_2, au0_3);
-
-        unpack_gate_dp4a(gate_dt, g_base1, unit, wg0, wg1, dg);
-        unpack_up_dp4a(up_dt, u_base1, unit, wu0, wu1, du);
-        SI_VK_DP4A_ACCUM4_PAIR(Xq4, Xd, wg0, wg1, dg, wu0, wu1, du, unit, cnt,
-                               xd0, xd1, xd2, xd3, ag1_0, ag1_1, ag1_2, ag1_3, au1_0, au1_1, au1_2, au1_3);
+    if (use_slm) {
+        for (uint ubase = 0u; ubase < n_units; ubase += 16u) {
+            SI_VK_DP4A_LOAD_SLM4(Xq4, Xd, sXq, sXd, lane, ly, cnt, ubase, n_units, xd0, xd1, xd2, xd3);
+            if (row_ok) {
+                for (uint sub = 0u; sub < 16u; sub += 8u) {
+                    uint ul = sub + lane;
+                    uint unit = ubase + ul;
+                    if (unit < n_units) {
+                        uvec4 wg0, wg1, wu0, wu1;
+                        float dg, du;
+                        unpack_gate_dp4a(gate_dt, g_base0, unit, wg0, wg1, dg);
+                        unpack_up_dp4a(up_dt, u_base0, unit, wu0, wu1, du);
+                        SI_VK_DP4A_ACCUM4_PAIR_SLM(sXq, sXd, wg0, wg1, dg, wu0, wu1, du, ul, cnt,
+                                                   ag0_0, ag0_1, ag0_2, ag0_3, au0_0, au0_1, au0_2, au0_3);
+                        if (has1) {
+                            unpack_gate_dp4a(gate_dt, g_base1, unit, wg0, wg1, dg);
+                            unpack_up_dp4a(up_dt, u_base1, unit, wu0, wu1, du);
+                            SI_VK_DP4A_ACCUM4_PAIR_SLM(sXq, sXd, wg0, wg1, dg, wu0, wu1, du, ul, cnt,
+                                                       ag1_0, ag1_1, ag1_2, ag1_3, au1_0, au1_1, au1_2, au1_3);
+                        }
+                    }
+                }
+            }
+            if (ubase + 16u < n_units) barrier();
+        }
+    } else {
+        for (uint unit = lane; unit < n_units; unit += gl_WorkGroupSize.x) {
+            uvec4 wg0, wg1, wu0, wu1;
+            float dg, du;
+            unpack_gate_dp4a(gate_dt, g_base0, unit, wg0, wg1, dg);
+            unpack_up_dp4a(up_dt, u_base0, unit, wu0, wu1, du);
+            SI_VK_DP4A_ACCUM4_PAIR(Xq4, Xd, wg0, wg1, dg, wu0, wu1, du, unit, cnt,
+                                   xd0, xd1, xd2, xd3, ag0_0, ag0_1, ag0_2, ag0_3, au0_0, au0_1, au0_2, au0_3);
+            if (has1) {
+                unpack_gate_dp4a(gate_dt, g_base1, unit, wg0, wg1, dg);
+                unpack_up_dp4a(up_dt, u_base1, unit, wu0, wu1, du);
+                SI_VK_DP4A_ACCUM4_PAIR(Xq4, Xd, wg0, wg1, dg, wu0, wu1, du, unit, cnt,
+                                       xd0, xd1, xd2, xd3, ag1_0, ag1_1, ag1_2, ag1_3, au1_0, au1_1, au1_2, au1_3);
+            }
+        }
     }
+    if (!row_ok) return;
 
     {
         float g0 = subgroupAdd(ag0_0), u0 = subgroupAdd(au0_0);

@@ -1,7 +1,13 @@
 #pragma once
 
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <string>
+#if defined(__x86_64__) || defined(_M_X64)
+#include <emmintrin.h>
+#endif
 
 #include "core/thread_pool.h"
 #include "smoothinfer/hal.h"
@@ -98,5 +104,79 @@ bool hc_read_fused_f32(ThreadPool& pool, const CpuFeatures& features,
 
 void sigmoid_mul_f32(ThreadPool& pool, SimdLevel simd,
                      const float* gate, float* y, const SigmoidMulParams& p);
+
+// Fast polynomial exp/SiLU/sigmoid (<1e-6 rel err, zero subnormals, zero libm calls) for hot 4-wide MoE/HC loops.
+inline float fast_exp_f32(float x) noexcept {
+    x = std::max(-87.33654475f, std::min(x, 88.37626266f));
+    const int32_t k = static_cast<int32_t>(std::nearbyint(x * 1.44269504088896341f));
+    const float kf = static_cast<float>(k);
+    float r = x - kf * 0.693359375f;
+    r -= kf * -2.12194440e-4f;
+    float p = 1.9875691500e-4f * r + 1.3981999507e-3f;
+    p = p * r + 8.3334519073e-3f;
+    p = p * r + 4.1665795894e-2f;
+    p = p * r + 1.6666665459e-1f;
+    p = p * r + 5.0000001201e-1f;
+    p = p * (r * r) + (r + 1.0f);
+    const uint32_t bits = static_cast<uint32_t>(k + 127) << 23u;
+    float pow2k;
+    std::memcpy(&pow2k, &bits, sizeof(float));
+    return p * pow2k;
+}
+
+#if defined(__x86_64__) || defined(_M_X64)
+inline __m128 fast_exp_sse2(__m128 x) noexcept {
+    x = _mm_max_ps(_mm_set1_ps(-87.33654475f), _mm_min_ps(x, _mm_set1_ps(88.37626266f)));
+    const __m128i ki = _mm_cvtps_epi32(_mm_mul_ps(x, _mm_set1_ps(1.44269504088896341f)));
+    const __m128 kf  = _mm_cvtepi32_ps(ki);
+    __m128 r = _mm_sub_ps(x, _mm_mul_ps(kf, _mm_set1_ps(0.693359375f)));
+    r = _mm_sub_ps(r, _mm_mul_ps(kf, _mm_set1_ps(-2.12194440e-4f)));
+    __m128 p = _mm_add_ps(_mm_mul_ps(r, _mm_set1_ps(1.9875691500e-4f)), _mm_set1_ps(1.3981999507e-3f));
+    p = _mm_add_ps(_mm_mul_ps(p, r), _mm_set1_ps(8.3334519073e-3f));
+    p = _mm_add_ps(_mm_mul_ps(p, r), _mm_set1_ps(4.1665795894e-2f));
+    p = _mm_add_ps(_mm_mul_ps(p, r), _mm_set1_ps(1.6666665459e-1f));
+    p = _mm_add_ps(_mm_mul_ps(p, r), _mm_set1_ps(5.0000001201e-1f));
+    p = _mm_add_ps(_mm_mul_ps(p, _mm_mul_ps(r, r)), _mm_add_ps(r, _mm_set1_ps(1.0f)));
+    const __m128i pow2k = _mm_slli_epi32(_mm_add_epi32(ki, _mm_set1_epi32(127)), 23);
+    return _mm_mul_ps(p, _mm_castsi128_ps(pow2k));
+}
+
+inline void fast_silu_mul_x4(const float* g, const float* u, float* dst, bool gelu) noexcept {
+    const __m128 gv  = _mm_loadu_ps(g);
+    const __m128 uv  = _mm_loadu_ps(u);
+    const __m128 one = _mm_set1_ps(1.0f);
+    __m128 z;
+    if (gelu) {
+        const __m128 gc = _mm_max_ps(_mm_set1_ps(-20.0f), _mm_min_ps(gv, _mm_set1_ps(20.0f)));
+        z = _mm_mul_ps(_mm_mul_ps(_mm_set1_ps(-1.5957691216057308f), gc),
+                       _mm_add_ps(_mm_mul_ps(_mm_set1_ps(0.044715f), _mm_mul_ps(gc, gc)), one));
+    } else {
+        z = _mm_sub_ps(_mm_setzero_ps(), gv);
+    }
+    const __m128 sig = _mm_div_ps(gv, _mm_add_ps(one, fast_exp_sse2(z)));
+    _mm_storeu_ps(dst, _mm_mul_ps(sig, uv));
+}
+
+inline void fast_sigmoid_x4(const float* g, float* dst) noexcept {
+    const __m128 one = _mm_set1_ps(1.0f);
+    const __m128 gv  = _mm_loadu_ps(g);
+    _mm_storeu_ps(dst, _mm_div_ps(one, _mm_add_ps(one, fast_exp_sse2(_mm_sub_ps(_mm_setzero_ps(), gv)))));
+}
+#else
+inline void fast_silu_mul_x4(const float* g, const float* u, float* dst, bool gelu) noexcept {
+    for (int i = 0; i < 4; ++i) {
+        const float gv = g[i];
+        const float z = gelu
+            ? (-1.5957691216057308f * std::max(-20.0f, std::min(gv, 20.0f)) *
+               (1.0f + 0.044715f * std::max(-20.0f, std::min(gv, 20.0f)) * std::max(-20.0f, std::min(gv, 20.0f))))
+            : -gv;
+        dst[i] = (gv / (1.0f + fast_exp_f32(z))) * u[i];
+    }
+}
+
+inline void fast_sigmoid_x4(const float* g, float* dst) noexcept {
+    for (int i = 0; i < 4; ++i) dst[i] = 1.0f / (1.0f + fast_exp_f32(-g[i]));
+}
+#endif
 
 } // namespace si::cpu

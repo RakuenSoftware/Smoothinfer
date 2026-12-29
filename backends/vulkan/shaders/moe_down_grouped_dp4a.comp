@@ -23,9 +23,11 @@ layout(push_constant) uniform Push {
     uint down_dt;
 } pc;
 
-shared uint sGrid[256];
-shared uint sKsign[32];
-shared uint sIq4Pair[256];
+shared uint  sGrid[256];
+shared uint  sKsign[32];
+shared uint  sIq4Pair[256];
+shared uvec4 sActQ[128];
+shared float sActD[64];
 
 #define SI_VK_MOE_QUANT_UNIT
 #define SI_VK_MOE_DP4A_UNIT
@@ -42,8 +44,11 @@ void main() {
     SI_LOAD_DP4A_MOE_LUTS(need_iq3, need_iq4, lane, ly);
 
     uint n0 = (gl_WorkGroupID.x * gl_WorkGroupSize.y + ly) * 2u;
-    if (n0 >= pc.H) return;
-    bool has1 = (n0 + 1u < pc.H);
+    bool row_ok = (n0 < pc.H);
+    bool has1   = (n0 + 1u < pc.H);
+    const bool use_slm = (gl_WorkGroupSize.x == 8u);
+    if (!use_slm && !row_ok) return;
+    uint n0_s = row_ok ? n0 : (pc.H - 1u);
 
     uint tb  = gl_WorkGroupID.y * 6u;
     uint eid = TaskBuf[tb + 0u];
@@ -60,21 +65,42 @@ void main() {
     uint ad3 = s3 * n_units;
 
     uint d_rb  = quant_row_bytes(down_dt, pc.FF);
-    uint base0 = (eid * pc.H + n0) * d_rb;
+    uint base0 = (eid * pc.H + n0_s) * d_rb;
     uint base1 = has1 ? (base0 + d_rb) : base0;
 
     float a0_0 = 0.0, a0_1 = 0.0, a0_2 = 0.0, a0_3 = 0.0;
     float a1_0 = 0.0, a1_1 = 0.0, a1_2 = 0.0, a1_3 = 0.0;
 
-    for (uint unit = lane; unit < n_units; unit += gl_WorkGroupSize.x) {
-        uvec4 wa0, wa1, wb0, wb1;
-        float dwa, dwb;
-
-        unpack_down_dp4a(down_dt, base0, unit, wa0, wa1, dwa);
-        unpack_down_dp4a(down_dt, base1, unit, wb0, wb1, dwb);
-        SI_VK_DP4A_ACCUM4_PAIR(ActQ4, ActD, wa0, wa1, dwa, wb0, wb1, dwb, unit, cnt,
-                               ad0, ad1, ad2, ad3, a0_0, a0_1, a0_2, a0_3, a1_0, a1_1, a1_2, a1_3);
+    if (use_slm) {
+        for (uint ubase = 0u; ubase < n_units; ubase += 16u) {
+            SI_VK_DP4A_LOAD_SLM4(ActQ4, ActD, sActQ, sActD, lane, ly, cnt, ubase, n_units, ad0, ad1, ad2, ad3);
+            if (row_ok) {
+                for (uint sub = 0u; sub < 16u; sub += 8u) {
+                    uint ul = sub + lane;
+                    uint unit = ubase + ul;
+                    if (unit < n_units) {
+                        uvec4 wa0, wa1, wb0, wb1;
+                        float dwa, dwb;
+                        unpack_down_dp4a(down_dt, base0, unit, wa0, wa1, dwa);
+                        unpack_down_dp4a(down_dt, base1, unit, wb0, wb1, dwb);
+                        SI_VK_DP4A_ACCUM4_PAIR_SLM(sActQ, sActD, wa0, wa1, dwa, wb0, wb1, dwb, ul, cnt,
+                                                   a0_0, a0_1, a0_2, a0_3, a1_0, a1_1, a1_2, a1_3);
+                    }
+                }
+            }
+            if (ubase + 16u < n_units) barrier();
+        }
+    } else {
+        for (uint unit = lane; unit < n_units; unit += gl_WorkGroupSize.x) {
+            uvec4 wa0, wa1, wb0, wb1;
+            float dwa, dwb;
+            unpack_down_dp4a(down_dt, base0, unit, wa0, wa1, dwa);
+            unpack_down_dp4a(down_dt, base1, unit, wb0, wb1, dwb);
+            SI_VK_DP4A_ACCUM4_PAIR(ActQ4, ActD, wa0, wa1, dwa, wb0, wb1, dwb, unit, cnt,
+                                   ad0, ad1, ad2, ad3, a0_0, a0_1, a0_2, a0_3, a1_0, a1_1, a1_2, a1_3);
+        }
     }
+    if (!row_ok) return;
 
     {
         float r0 = subgroupAdd(a0_0) * TopW[s0];
