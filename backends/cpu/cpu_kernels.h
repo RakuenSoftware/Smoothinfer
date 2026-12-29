@@ -75,6 +75,8 @@ Status moe_fused_ffn_cpu(ThreadPool& pool,
                          const Buffer* shexp_gate_inp,
                          const Buffer* router_bias);
 
+void invalidate_gemm_a_preq_cache() noexcept;
+
 void gemm_quant_f32(ThreadPool& pool, const CpuFeatures& features,
                     const float* a, const void* b, float* c, const GemmParams& p);
 

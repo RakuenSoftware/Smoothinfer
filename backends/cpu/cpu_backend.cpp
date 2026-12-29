@@ -207,6 +207,7 @@ public:
             return Status::invalid_argument("cpu:0 op_gemm null buffer");
         }
         if (p.b_dtype == DType::F32) {
+            if (!p.reuse_a_preq) cpu::invalidate_gemm_a_preq_cache();
             cpu::gemm_f32(pool_, features_.simd,
                           static_cast<const float*>(a.host_ptr()),
                           static_cast<const float*>(b.host_ptr()),
