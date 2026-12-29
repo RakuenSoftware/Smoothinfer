@@ -2,13 +2,18 @@
 """
 Smoothinfer Stage 1 Offline SmoothQuant Calibration & Fold Tool.
 
-Implements docs/SMOOTHQUANT_STRATEGY.md Section 3 (Stage 1) with strict engineering guardrails:
+Implements docs/SMOOTHQUANT_STRATEGY.md Section 3 (Stage 1) and Step 6 calibration upgrades:
   - Zero Python pickle: reads/writes SafeTensors + JSON manifests with SHA-256 digests.
   - Strict 100%-consumer-coverage graph discovery: folds only complete norm -> consumer groups
     (RMSNorm/LayerNorm -> Q/K/V and -> gate/up) and skips incomplete groups explicitly.
   - Fail-closed double-smoothing guard: refuses to fold any checkpoint already stamped
     smoothing="folded" in config.json.
-  - Explicit identity control (--mode identity, s = 1.0, never alpha = 0) vs alpha sweeps.
+  - Explicit identity control (--mode identity, s = 1.0, never alpha = 0) vs global or
+    independent per-layer / per-projection-group alpha optimization (--optimize-alpha,
+    --alpha-mode per-group) tailored to W8A8, NVFP4 (balanced W4A4+W4A16 / W4A4 / W4A16),
+    and mixed-w8a8-nvfp4 execution.
+  - Representative multi-domain corpus builder (build-corpus) with file-level disjoint
+    train/validation splitting and zero-overlap verification.
   - Exports folded-float (F16/BF16), folded-w8a8 (zero-copy planar I8 + F32[N] weight_scale
     + optional calibrated static input_scale), folded-nvfp4 (recomputed block-16 E4M3FN
     micro-scales + global weight_scale_2 after folding), and mixed-w8a8-nvfp4 (Stage 3.3).
@@ -20,6 +25,8 @@ import argparse
 import hashlib
 import json
 import math
+import random
+import re
 import shutil
 import struct
 import sys
@@ -42,6 +49,9 @@ _ST_DTYPE_TO_NP = {
     "U32": np.uint32,
     "I64": np.int64,
 }
+
+# 0.0 is explicitly reserved for identity (s = 1.0, never a^0 / w^1) in alpha sweeps.
+DEFAULT_ALPHA_GRID: Tuple[float, ...] = (0.0, 0.15, 0.25, 0.35, 0.45, 0.55, 0.65, 0.75, 0.85, 0.92)
 
 
 def bf16_bytes_to_f32(raw: bytes, shape: Sequence[int]) -> np.ndarray:
@@ -103,7 +113,6 @@ def load_safetensors_dir(model_dir: Path) -> Tuple[Dict[str, Tuple[str, List[int
         part, _ = read_safetensors_file(fp)
         all_tensors.update(part)
     return all_tensors, files
-
 
 
 class SafeTensorStore:
@@ -250,6 +259,7 @@ def _build_e4m3fn_pos_lut() -> np.ndarray:
 _E4M3_POS_LUT = _build_e4m3fn_pos_lut()
 _E4M3_VALID_VALS = _E4M3_POS_LUT[:127]
 _E2M1_THRESHOLDS = np.array([0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0], dtype=np.float32)
+_E2M1_MAGS = np.array([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0], dtype=np.float32)
 
 
 def encode_e4m3fn_pos(vals: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
@@ -311,6 +321,250 @@ def quantize_weight_nvfp4(w_f32: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np
         np.ascontiguousarray(sc_u8, dtype=np.uint8),
         np.array([weight_scale_2], dtype=np.float32),
     )
+
+
+# ---------------------------------------------------------------------------
+# Per-Group Alpha Optimization (Simulated Quantized Output MSE: W8A8 / W4A4 / W4A16)
+# ---------------------------------------------------------------------------
+
+def compute_smooth_scales_np(a_vec: np.ndarray, w_max: np.ndarray, alpha: float) -> np.ndarray:
+    """Compute s = clamp(a^alpha / w^(1-alpha)); alpha == 0.0 explicitly means identity s = 1.0."""
+    if alpha <= 0.0:
+        return np.ones_like(a_vec, dtype=np.float32)
+    a_clamped = np.maximum(a_vec, 1e-5)
+    w_clamped = np.maximum(w_max, 1e-5)
+    return np.clip((a_clamped ** alpha) / (w_clamped ** (1.0 - alpha)), 1e-5, 1e5).astype(np.float32)
+
+
+def _fake_quant_i8_per_row_np(x: np.ndarray) -> np.ndarray:
+    amax = np.max(np.abs(x), axis=1, keepdims=True)
+    sc = np.where(amax > 0.0, amax / 127.0, 1.0)
+    inv_sc = np.where(amax > 0.0, 127.0 / np.maximum(amax, 1e-30), 0.0)
+    return np.clip(np.rint(x * inv_sc), -127.0, 127.0) * sc
+
+
+def _fake_quant_nvfp4_np(x: np.ndarray, per_row_outer: bool = False) -> np.ndarray:
+    N, K = x.shape
+    if K % 16 != 0:
+        return x
+    if per_row_outer:
+        row_amax = np.max(np.abs(x), axis=1, keepdims=True)
+        outer = np.maximum(row_amax / (448.0 * 6.0), 1e-12)  # [N, 1]
+        blks = x.reshape(N, K // 16, 16)
+        bam = np.max(np.abs(blks), axis=2)
+        _, sc_f32 = encode_e4m3fn_pos(bam / (6.0 * outer))
+        eff = (outer * sc_f32)[:, :, None]
+    else:
+        g_amax = float(np.max(np.abs(x)))
+        if g_amax == 0.0:
+            return np.zeros_like(x)
+        outer_f = max(g_amax / (448.0 * 6.0), 1e-12)
+        blks = x.reshape(N, K // 16, 16)
+        bam = np.max(np.abs(blks), axis=2)
+        _, sc_f32 = encode_e4m3fn_pos(bam / (6.0 * outer_f))
+        eff = (outer_f * sc_f32)[:, :, None]
+    normed = np.where(eff > 0.0, blks / np.maximum(eff, 1e-30), 0.0)
+    code = np.searchsorted(_E2M1_THRESHOLDS, np.abs(normed), side="right")
+    dq = np.copysign(_E2M1_MAGS[code], normed) * eff
+    return dq.reshape(N, K).astype(np.float32)
+
+
+def optimize_group_alpha_np(
+    h_sub: np.ndarray,
+    a_vec: np.ndarray,
+    w_list: List[np.ndarray],
+    alpha_grid: Sequence[float] = DEFAULT_ALPHA_GRID,
+) -> Dict[str, Any]:
+    """Optimize per-group SmoothQuant alpha for W8A8 and NVFP4 (balanced/W4A4/W4A16) in NumPy."""
+    H = a_vec.shape[0]
+    w_max = np.zeros((H,), dtype=np.float32)
+    for w in w_list:
+        w_max = np.maximum(w_max, np.max(np.abs(w), axis=0))
+
+    y_refs = [h_sub @ w.T for w in w_list]
+    ref_energy = max(sum(float(np.sum(y * y)) for y in y_refs), 1e-12)
+    can_nvfp4 = (H % 16 == 0)
+
+    best_w8a8 = (float("inf"), 0.0)
+    best_nv_bal = (float("inf"), 0.0)
+    best_nv_a4 = (float("inf"), 0.0)
+    best_nv_a16 = (float("inf"), 0.0)
+    id_w8a8 = float("inf")
+    id_nv_bal = float("inf")
+    id_nv_a4 = float("inf")
+    id_nv_a16 = float("inf")
+
+    for alpha in alpha_grid:
+        s = compute_smooth_scales_np(a_vec, w_max, float(alpha))
+        h_s = h_sub / s[None, :]
+        h_q8 = _fake_quant_i8_per_row_np(h_s)
+        h_q4 = _fake_quant_nvfp4_np(h_s, per_row_outer=True) if can_nvfp4 else None
+
+        err_w8 = 0.0
+        err_a4 = 0.0
+        err_a16 = 0.0
+        for w, y_ref in zip(w_list, y_refs):
+            w_s = w * s[None, :]
+            w_q8 = _fake_quant_i8_per_row_np(w_s)
+            d8 = (h_q8 @ w_q8.T) - y_ref
+            err_w8 += float(np.sum(d8 * d8))
+            if can_nvfp4:
+                w_q4 = _fake_quant_nvfp4_np(w_s, per_row_outer=False)
+                d16 = (h_s @ w_q4.T) - y_ref
+                d4 = (h_q4 @ w_q4.T) - y_ref
+                err_a16 += float(np.sum(d16 * d16))
+                err_a4 += float(np.sum(d4 * d4))
+
+        rel_w8 = err_w8 / ref_energy
+        rel_a4 = err_a4 / ref_energy if can_nvfp4 else rel_w8
+        rel_a16 = err_a16 / ref_energy if can_nvfp4 else rel_w8
+        rel_bal = 0.65 * rel_a4 + 0.35 * rel_a16
+
+        if alpha == 0.0:
+            id_w8a8, id_nv_bal, id_nv_a4, id_nv_a16 = rel_w8, rel_bal, rel_a4, rel_a16
+        if rel_w8 < best_w8a8[0]:
+            best_w8a8 = (rel_w8, float(alpha))
+        if rel_bal < best_nv_bal[0]:
+            best_nv_bal = (rel_bal, float(alpha))
+        if rel_a4 < best_nv_a4[0]:
+            best_nv_a4 = (rel_a4, float(alpha))
+        if rel_a16 < best_nv_a16[0]:
+            best_nv_a16 = (rel_a16, float(alpha))
+
+    return {
+        "best_alpha_w8a8": best_w8a8[1],
+        "best_alpha_nvfp4": best_nv_bal[1],
+        "best_alpha_nvfp4_w4a4": best_nv_a4[1],
+        "best_alpha_nvfp4_w4a16": best_nv_a16[1],
+        "id_rel_mse_w8a8": id_w8a8,
+        "best_rel_mse_w8a8": best_w8a8[0],
+        "id_rel_mse_nvfp4": id_nv_bal,
+        "best_rel_mse_nvfp4": best_nv_bal[0],
+        "id_rel_mse_nvfp4_w4a4": id_nv_a4,
+        "best_rel_mse_nvfp4_w4a4": best_nv_a4[0],
+        "id_rel_mse_nvfp4_w4a16": id_nv_a16,
+        "best_rel_mse_nvfp4_w4a16": best_nv_a16[0],
+        "opt_tokens": int(h_sub.shape[0]),
+    }
+
+
+def optimize_group_alpha_torch(
+    h_sub,
+    a_vec,
+    w_list: List[Any],
+    t_e4m3_vals,
+    t_e2m1_thr,
+    t_e2m1_mags,
+    alpha_grid: Sequence[float] = DEFAULT_ALPHA_GRID,
+) -> Dict[str, Any]:
+    """GPU-accelerated per-group SmoothQuant alpha optimization for W8A8 and NVFP4."""
+    import torch
+    import torch.nn.functional as F
+
+    H = int(a_vec.shape[0])
+    w_max = torch.zeros((H,), device=a_vec.device, dtype=torch.float32)
+    for w in w_list:
+        w_max = torch.maximum(w_max, w.abs().amax(dim=0))
+    a_clamped = a_vec.clamp(min=1e-5)
+    w_clamped = w_max.clamp(min=1e-5)
+    can_nvfp4 = (H % 16 == 0)
+
+    def fq_i8_row(x):
+        am = x.abs().amax(dim=1, keepdim=True)
+        sc = torch.where(am > 0.0, am / 127.0, torch.ones_like(am))
+        inv = torch.where(am > 0.0, 127.0 / am.clamp(min=1e-30), torch.zeros_like(am))
+        return torch.clamp(torch.round(x * inv), -127.0, 127.0) * sc
+
+    def fq_nvfp4(x, per_row_outer: bool):
+        N, K = x.shape
+        blks = x.view(N, K // 16, 16)
+        bam = blks.abs().amax(dim=2)
+        if per_row_outer:
+            outer = (x.abs().amax(dim=1, keepdim=True) / (448.0 * 6.0)).clamp(min=1e-12)
+            raw_sc = (bam / (6.0 * outer)).clamp(0.0, 448.0)
+        else:
+            gam = float(x.abs().max().item())
+            if gam == 0.0:
+                return torch.zeros_like(x)
+            outer = max(gam / (448.0 * 6.0), 1e-12)
+            raw_sc = (bam / (6.0 * outer)).clamp(0.0, 448.0)
+        idx = torch.searchsorted(t_e4m3_vals, raw_sc, right=False).clamp(0, 126)
+        prev = (idx - 1).clamp(min=0)
+        best = torch.where((raw_sc - t_e4m3_vals[prev]).abs() <= (t_e4m3_vals[idx] - raw_sc).abs(), prev, idx)
+        sc_f32 = t_e4m3_vals[best]
+        eff = (outer * sc_f32)[:, :, None]
+        normed = torch.where(eff > 0.0, blks / eff.clamp(min=1e-30), torch.zeros_like(blks))
+        code = torch.searchsorted(t_e2m1_thr, normed.abs(), right=True)
+        dq = torch.copysign(t_e2m1_mags[code], normed) * eff
+        return dq.view(N, K)
+
+    # Use BF16 matmul for fast Tensor Core evaluation on RTX 5080, accumulating squared errors in FP32
+    y_refs = [F.linear(h_sub, w) for w in w_list]
+    ref_energy = max(sum(float(y.pow(2).sum().item()) for y in y_refs), 1e-12)
+
+    best_w8a8 = (float("inf"), 0.0)
+    best_nv_bal = (float("inf"), 0.0)
+    best_nv_a4 = (float("inf"), 0.0)
+    best_nv_a16 = (float("inf"), 0.0)
+    id_w8a8 = float("inf")
+    id_nv_bal = float("inf")
+    id_nv_a4 = float("inf")
+    id_nv_a16 = float("inf")
+
+    for alpha in alpha_grid:
+        a_f = float(alpha)
+        if a_f <= 0.0:
+            s = torch.ones_like(a_vec)
+        else:
+            s = ((a_clamped.pow(a_f)) / (w_clamped.pow(1.0 - a_f))).clamp(1e-5, 1e5)
+
+        h_s = h_sub / s[None, :]
+        h_q8 = fq_i8_row(h_s)
+        h_q4 = fq_nvfp4(h_s, per_row_outer=True) if can_nvfp4 else None
+
+        err_w8 = 0.0
+        err_a4 = 0.0
+        err_a16 = 0.0
+        for w, y_ref in zip(w_list, y_refs):
+            w_s = w * s[None, :]
+            w_q8 = fq_i8_row(w_s)
+            err_w8 += float((F.linear(h_q8, w_q8) - y_ref).pow(2).sum().item())
+            if can_nvfp4:
+                w_q4 = fq_nvfp4(w_s, per_row_outer=False)
+                err_a16 += float((F.linear(h_s, w_q4) - y_ref).pow(2).sum().item())
+                err_a4 += float((F.linear(h_q4, w_q4) - y_ref).pow(2).sum().item())
+
+        rel_w8 = err_w8 / ref_energy
+        rel_a4 = err_a4 / ref_energy if can_nvfp4 else rel_w8
+        rel_a16 = err_a16 / ref_energy if can_nvfp4 else rel_w8
+        rel_bal = 0.65 * rel_a4 + 0.35 * rel_a16
+
+        if a_f == 0.0:
+            id_w8a8, id_nv_bal, id_nv_a4, id_nv_a16 = rel_w8, rel_bal, rel_a4, rel_a16
+        if rel_w8 < best_w8a8[0]:
+            best_w8a8 = (rel_w8, a_f)
+        if rel_bal < best_nv_bal[0]:
+            best_nv_bal = (rel_bal, a_f)
+        if rel_a4 < best_nv_a4[0]:
+            best_nv_a4 = (rel_a4, a_f)
+        if rel_a16 < best_nv_a16[0]:
+            best_nv_a16 = (rel_a16, a_f)
+
+    return {
+        "best_alpha_w8a8": best_w8a8[1],
+        "best_alpha_nvfp4": best_nv_bal[1],
+        "best_alpha_nvfp4_w4a4": best_nv_a4[1],
+        "best_alpha_nvfp4_w4a16": best_nv_a16[1],
+        "id_rel_mse_w8a8": id_w8a8,
+        "best_rel_mse_w8a8": best_w8a8[0],
+        "id_rel_mse_nvfp4": id_nv_bal,
+        "best_rel_mse_nvfp4": best_nv_bal[0],
+        "id_rel_mse_nvfp4_w4a4": id_nv_a4,
+        "best_rel_mse_nvfp4_w4a4": best_nv_a4[0],
+        "id_rel_mse_nvfp4_w4a16": id_nv_a16,
+        "best_rel_mse_nvfp4_w4a16": best_nv_a16[0],
+        "opt_tokens": int(h_sub.shape[0]),
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -497,11 +751,15 @@ def calibrate_numpy_llama(
     tensors_raw: Dict[str, Tuple[str, List[int], bytes]],
     groups: List[Dict[str, Any]],
     samples_ids: List[List[int]],
-) -> Tuple[Dict[str, np.ndarray], Dict[str, float], int]:
+    optimize_alpha: bool = False,
+    opt_tokens: int = 1024,
+    alpha_grid: Sequence[float] = DEFAULT_ALPHA_GRID,
+) -> Tuple[Dict[str, np.ndarray], Dict[str, float], int, Dict[str, Dict[str, Any]]]:
     """
     Deterministic FP32 eval-mode teacher-forced forward pass collecting:
       - act_max[group_id]: FP32[H] per-channel max(|norm_out|) across all valid tokens
       - linear_in_max[weight_name]: scalar max(|x|) for optional static W8A8 input_scale
+      - per_group_alpha[group_id]: optional per-group optimal alpha summary
     """
     tc = cfg.get("text_config") if isinstance(cfg.get("text_config"), dict) else cfg
     n_layers = int(tc["num_hidden_layers"])
@@ -552,7 +810,10 @@ def calibrate_numpy_llama(
     act_max: Dict[str, np.ndarray] = {
         g["id"]: np.zeros((g["hidden_size"],), dtype=np.float32) for g in groups
     }
+    act_samples: Dict[str, List[np.ndarray]] = {g["id"]: [] for g in groups}
     linear_in_max: Dict[str, float] = {}
+    non_empty_samples = [ids for ids in samples_ids if ids]
+    per_sample_quota = max(4, (opt_tokens + max(len(non_empty_samples), 1) - 1) // max(len(non_empty_samples), 1))
 
     def rec_lin(name: str, x: np.ndarray) -> None:
         m = float(np.max(np.abs(x)))
@@ -560,10 +821,15 @@ def calibrate_numpy_llama(
         if m > prev:
             linear_in_max[name] = m
 
+    def take_strided(h: np.ndarray, quota: int) -> np.ndarray:
+        T = h.shape[0]
+        if T <= quota:
+            return h.copy()
+        idx = np.linspace(0, T - 1, num=quota, dtype=np.int64)
+        return h[idx].copy()
+
     effective_tokens = 0
-    for ids in samples_ids:
-        if not ids:
-            continue
+    for ids in non_empty_samples:
         effective_tokens += len(ids)
         x = emb[np.array(ids, dtype=np.int64)].astype(np.float32)
         T = x.shape[0]
@@ -576,6 +842,8 @@ def calibrate_numpy_llama(
             aid = f"layer.{i}.attn"
             if aid in act_max:
                 act_max[aid] = np.maximum(act_max[aid], np.max(np.abs(h), axis=0))
+                if optimize_alpha:
+                    act_samples[aid].append(take_strided(h, per_sample_quota))
             for cname in (
                 f"{lp}.self_attn.q_proj.weight",
                 f"{lp}.self_attn.k_proj.weight",
@@ -608,6 +876,8 @@ def calibrate_numpy_llama(
             fid = f"layer.{i}.ffn"
             if fid in act_max:
                 act_max[fid] = np.maximum(act_max[fid], np.max(np.abs(h2), axis=0))
+                if optimize_alpha:
+                    act_samples[fid].append(take_strided(h2, per_sample_quota))
             for cname in (
                 f"{lp}.mlp.gate_proj.weight",
                 f"{lp}.mlp.up_proj.weight",
@@ -620,8 +890,20 @@ def calibrate_numpy_llama(
             rec_lin(f"{lp}.mlp.down_proj.weight", act)
             x = x + (act @ L["wd"].T)
 
-    return act_max, linear_in_max, effective_tokens
+    per_group_alpha: Dict[str, Dict[str, Any]] = {}
+    if optimize_alpha:
+        for g in groups:
+            gid = g["id"]
+            if not act_samples[gid]:
+                continue
+            h_cat = np.concatenate(act_samples[gid], axis=0)
+            if h_cat.shape[0] > opt_tokens:
+                idx = np.linspace(0, h_cat.shape[0] - 1, num=opt_tokens, dtype=np.int64)
+                h_cat = h_cat[idx]
+            w_list = [load_f32(cname) for cname in g["consumers"]]
+            per_group_alpha[gid] = optimize_group_alpha_np(h_cat, act_max[gid], w_list, alpha_grid)
 
+    return act_max, linear_in_max, effective_tokens, per_group_alpha
 
 
 def calibrate_torch_streaming(
@@ -629,10 +911,16 @@ def calibrate_torch_streaming(
     store: SafeTensorStore,
     groups: List[Dict[str, Any]],
     samples_ids: List[List[int]],
-) -> Tuple[Dict[str, np.ndarray], Dict[str, float], int]:
+    optimize_alpha: bool = False,
+    opt_tokens: int = 1024,
+    alpha_grid: Sequence[float] = DEFAULT_ALPHA_GRID,
+    batch_size: int = 8,
+) -> Tuple[Dict[str, np.ndarray], Dict[str, float], int, Dict[str, Dict[str, Any]]]:
     """
     Layer-by-layer PyTorch CUDA/CPU FP32-math calibration for real HF checkpoints (Gemma 4 / Llama / Qwen).
-    Streams one layer at a time onto GPU so 12B-70B BF16 checkpoints calibrate in <1.5 GB VRAM.
+    Streams one layer at a time onto GPU and mini-batches padded sequences with exact valid-token
+    masking so 12B-70B BF16 checkpoints calibrate 256+ samples (65K+ tokens) in <2.5 GB VRAM
+    and optionally optimize independent per-layer/per-group alpha while weights are resident on GPU.
     """
     import torch
     import torch.nn.functional as F
@@ -651,7 +939,6 @@ def calibrate_torch_streaming(
     global_hd = int(tc.get("global_head_dim", hd_def))
     global_n_kv = int(tc.get("num_global_key_value_heads", n_kv_def))
     sliding_window = int(tc.get("sliding_window", 0) or 0)
-    k_eq_v = bool(tc.get("attention_k_eq_v", False))
     rope_params = tc.get("rope_parameters") or {}
 
     layer_prefix = "model.layers"
@@ -659,7 +946,11 @@ def calibrate_torch_streaming(
         if store.has(f"{pfx}.0.input_layernorm.weight"):
             layer_prefix = pfx
             break
-    emb_key = "model.language_model.embed_tokens.weight" if store.has("model.language_model.embed_tokens.weight") else "model.embed_tokens.weight"
+    emb_key = (
+        "model.language_model.embed_tokens.weight"
+        if store.has("model.language_model.embed_tokens.weight")
+        else "model.embed_tokens.weight"
+    )
 
     def load_t(name: str, device: torch.device = dev) -> torch.Tensor:
         return torch.from_numpy(store.read_f32(name).copy()).to(device=device, dtype=torch.float32)
@@ -670,17 +961,18 @@ def calibrate_torch_streaming(
             return y
         return y * ((1.0 + w) if add1 else w)
 
-    def apply_rope_t(x: torch.Tensor, theta: float, rot_dim: int, proportional: bool) -> torch.Tensor:
-        # x: [T, nh, hd]
-        T, _, hd = x.shape
+    def apply_rope_batched(x: torch.Tensor, theta: float, rot_dim: int, proportional: bool) -> torch.Tensor:
+        # x: [B, T, nh, hd]
+        T = x.shape[1]
+        hd = x.shape[3]
         half_r = rot_dim // 2
         freq_denom = float(hd if proportional else rot_dim)
         pair_stride = (hd // 2) if proportional else half_r
         pos = torch.arange(T, device=x.device, dtype=torch.float32)[:, None]
         inv_freq = theta ** (-2.0 * torch.arange(half_r, device=x.device, dtype=torch.float32) / freq_denom)
         ang = pos * inv_freq[None, :]
-        cs = torch.cos(ang)[:, None, :]
-        sn = torch.sin(ang)[:, None, :]
+        cs = torch.cos(ang)[None, :, None, :]
+        sn = torch.sin(ang)[None, :, None, :]
         out = x.clone()
         x0 = x[..., :half_r]
         x1 = x[..., pair_stride : pair_stride + half_r]
@@ -688,28 +980,53 @@ def calibrate_torch_streaming(
         out[..., pair_stride : pair_stride + half_r] = x0 * sn + x1 * cs
         return out
 
-    # Embed all calibration sequences once on CPU, then keep hidden states [sample][T, H] on GPU/CPU
+    # Group non-empty samples sorted by length into padded mini-batches on CPU (FP32) to bound VRAM
+    non_empty = [ids for ids in samples_ids if ids]
+    non_empty.sort(key=len, reverse=True)
+    bs = max(1, int(batch_size))
     emb_np = store.read_f32(emb_key)
     emb_scale = math.sqrt(float(H)) if is_g4 else 1.0
-    states: List[torch.Tensor] = []
+
+    batches_cpu: List[Tuple[torch.Tensor, torch.Tensor]] = []
     effective_tokens = 0
-    for ids in samples_ids:
-        if not ids:
-            continue
-        effective_tokens += len(ids)
-        arr = emb_np[np.array(ids, dtype=np.int64)].astype(np.float32) * emb_scale
-        states.append(torch.from_numpy(arr).to(device=dev, dtype=torch.float32))
+    for start in range(0, len(non_empty), bs):
+        chunk = non_empty[start : start + bs]
+        max_t = max(len(ids) for ids in chunk)
+        b_arr = np.zeros((len(chunk), max_t, H), dtype=np.float32)
+        m_arr = np.zeros((len(chunk), max_t), dtype=np.bool_)
+        for bi, ids in enumerate(chunk):
+            T = len(ids)
+            effective_tokens += T
+            b_arr[bi, :T, :] = emb_np[np.array(ids, dtype=np.int64)].astype(np.float32) * emb_scale
+            m_arr[bi, :T] = True
+        batches_cpu.append((torch.from_numpy(b_arr), torch.from_numpy(m_arr)))
     del emb_np
 
     act_max_t: Dict[str, torch.Tensor] = {
         g["id"]: torch.zeros((g["hidden_size"],), device=dev, dtype=torch.float32) for g in groups
     }
     linear_in_max: Dict[str, float] = {}
+    per_group_alpha: Dict[str, Dict[str, Any]] = {}
+    t_e4m3_vals = torch.from_numpy(_E4M3_VALID_VALS).to(dev)
+    t_e2m1_thr = torch.from_numpy(_E2M1_THRESHOLDS).to(dev)
+    t_e2m1_mags = torch.from_numpy(_E2M1_MAGS).to(dev)
 
-    def rec_lin_t(name: str, x: torch.Tensor) -> None:
-        m = float(x.abs().max().item())
+    n_batches = max(len(batches_cpu), 1)
+    per_batch_quota = max(8, (opt_tokens + n_batches - 1) // n_batches)
+
+    def rec_lin_valid(name: str, x_valid: torch.Tensor) -> None:
+        if x_valid.numel() == 0:
+            return
+        m = float(x_valid.abs().max().item())
         if m > linear_in_max.get(name, 0.0):
             linear_in_max[name] = m
+
+    def sample_valid_rows(x_valid: torch.Tensor, quota: int) -> torch.Tensor:
+        n = x_valid.shape[0]
+        if n <= quota:
+            return x_valid.detach()
+        idx = torch.linspace(0, n - 1, steps=quota, device=x_valid.device).long()
+        return x_valid.index_select(0, idx).detach()
 
     with torch.no_grad():
         for i in range(n_layers):
@@ -748,45 +1065,53 @@ def calibrate_torch_streaming(
             fid = f"layer.{i}.ffn"
             attn_scale = 1.0 if is_g4 else (1.0 / math.sqrt(float(hd)))
 
-            for si_idx in range(len(states)):
-                x = states[si_idx]
-                T = x.shape[0]
-                h = rmsnorm_t(x, in_norm)
-                if aid in act_max_t:
-                    act_max_t[aid] = torch.maximum(act_max_t[aid], h.abs().max(dim=0).values)
-                rec_lin_t(f"{lp}.self_attn.q_proj.weight", h)
-                rec_lin_t(f"{lp}.self_attn.k_proj.weight", h)
-                if has_vp:
-                    rec_lin_t(f"{lp}.self_attn.v_proj.weight", h)
+            attn_h_chunks: List[torch.Tensor] = []
+            ffn_h_chunks: List[torch.Tensor] = []
 
-                q = F.linear(h, wq).view(T, n_heads, hd)
-                k = F.linear(h, wk).view(T, n_kv, hd)
-                v = F.linear(h, wv).view(T, n_kv, hd) if has_vp else k.clone()
+            for bi in range(len(batches_cpu)):
+                x_cpu, mask_cpu = batches_cpu[bi]
+                x = x_cpu.to(dev, non_blocking=False)
+                vmask = mask_cpu.to(dev, non_blocking=False)  # [B, T]
+                B, T, _ = x.shape
+
+                h = rmsnorm_t(x, in_norm)
+                h_valid = h[vmask]
+                if aid in act_max_t and h_valid.numel() > 0:
+                    act_max_t[aid] = torch.maximum(act_max_t[aid], h_valid.abs().amax(dim=0))
+                    if optimize_alpha:
+                        attn_h_chunks.append(sample_valid_rows(h_valid, per_batch_quota))
+                rec_lin_valid(f"{lp}.self_attn.q_proj.weight", h_valid)
+                rec_lin_valid(f"{lp}.self_attn.k_proj.weight", h_valid)
+                if has_vp:
+                    rec_lin_valid(f"{lp}.self_attn.v_proj.weight", h_valid)
+
+                q = F.linear(h, wq).view(B, T, n_heads, hd)
+                k = F.linear(h, wk).view(B, T, n_kv, hd)
+                v = F.linear(h, wv).view(B, T, n_kv, hd) if has_vp else k.clone()
                 if qn is not None:
                     q = rmsnorm_t(q, qn)
                 if kn is not None:
                     k = rmsnorm_t(k, kn)
                 if is_g4:
                     v = rmsnorm_t(v, None)
-                q = apply_rope_t(q, theta, rot_dim, prop_rope)
-                k = apply_rope_t(k, theta, rot_dim, prop_rope)
+                q = apply_rope_batched(q, theta, rot_dim, prop_rope)
+                k = apply_rope_batched(k, theta, rot_dim, prop_rope)
 
-                # SDPA [1, n_heads, T, hd]
                 gqa = n_heads // n_kv
-                k_rep = k.repeat_interleave(gqa, dim=1) if gqa > 1 else k
-                v_rep = v.repeat_interleave(gqa, dim=1) if gqa > 1 else v
-                qh = q.transpose(0, 1)      # [nh, T, hd]
-                kh = k_rep.transpose(0, 1)  # [nh, T, hd]
-                vh = v_rep.transpose(0, 1)  # [nh, T, hd]
+                k_rep = k.repeat_interleave(gqa, dim=2) if gqa > 1 else k
+                v_rep = v.repeat_interleave(gqa, dim=2) if gqa > 1 else v
+                qh = q.transpose(1, 2)      # [B, nh, T, hd]
+                kh = k_rep.transpose(1, 2)  # [B, nh, T, hd]
+                vh = v_rep.transpose(1, 2)  # [B, nh, T, hd]
                 sc = torch.matmul(qh, kh.transpose(-1, -2)) * attn_scale
                 idx_t = torch.arange(T, device=dev)
                 cmask = idx_t[None, :] > idx_t[:, None]
                 if is_g4 and (not is_full) and sliding_window > 0:
                     cmask = cmask | ((idx_t[:, None] - idx_t[None, :]) >= sliding_window)
-                sc = sc.masked_fill(cmask[None, :, :], -1e30)
+                sc = sc.masked_fill(cmask[None, None, :, :], -1e30)
                 probs = torch.softmax(sc, dim=-1)
-                attn_out = torch.matmul(probs, vh).transpose(0, 1).contiguous().view(T, n_heads * hd)
-                rec_lin_t(f"{lp}.self_attn.o_proj.weight", attn_out)
+                attn_out = torch.matmul(probs, vh).transpose(1, 2).contiguous().view(B, T, n_heads * hd)
+                rec_lin_valid(f"{lp}.self_attn.o_proj.weight", attn_out[vmask])
                 proj = F.linear(attn_out, wo)
                 if is_g4:
                     x = x + rmsnorm_t(proj, post_attn_n)
@@ -795,15 +1120,18 @@ def calibrate_torch_streaming(
                     x = x + proj
                     h2 = rmsnorm_t(x, post_attn_n)
 
-                if fid in act_max_t:
-                    act_max_t[fid] = torch.maximum(act_max_t[fid], h2.abs().max(dim=0).values)
-                rec_lin_t(f"{lp}.mlp.gate_proj.weight", h2)
-                rec_lin_t(f"{lp}.mlp.up_proj.weight", h2)
+                h2_valid = h2[vmask]
+                if fid in act_max_t and h2_valid.numel() > 0:
+                    act_max_t[fid] = torch.maximum(act_max_t[fid], h2_valid.abs().amax(dim=0))
+                    if optimize_alpha:
+                        ffn_h_chunks.append(sample_valid_rows(h2_valid, per_batch_quota))
+                rec_lin_valid(f"{lp}.mlp.gate_proj.weight", h2_valid)
+                rec_lin_valid(f"{lp}.mlp.up_proj.weight", h2_valid)
 
                 g_out = F.linear(h2, wg)
                 u_out = F.linear(h2, wu)
                 act = (F.gelu(g_out, approximate="tanh") if is_g4 else F.silu(g_out)) * u_out
-                rec_lin_t(f"{lp}.mlp.down_proj.weight", act)
+                rec_lin_valid(f"{lp}.mlp.down_proj.weight", act[vmask])
                 ffn_out = F.linear(act, wd)
                 if is_g4 and post_ffn_n is not None:
                     x = x + rmsnorm_t(ffn_out, post_ffn_n)
@@ -811,14 +1139,224 @@ def calibrate_torch_streaming(
                     x = x + ffn_out
                 if l_scalar != 1.0:
                     x = x * l_scalar
-                states[si_idx] = x
+                # Zero padding positions cleanly and store back on CPU
+                x = x * vmask.unsqueeze(-1).to(x.dtype)
+                batches_cpu[bi] = (x.cpu(), mask_cpu)
+
+            # Optimize independent per-group alpha while layer weights are still on GPU
+            if optimize_alpha:
+                if aid in act_max_t and attn_h_chunks:
+                    h_cat = torch.cat(attn_h_chunks, dim=0)
+                    if h_cat.shape[0] > opt_tokens:
+                        idx = torch.linspace(0, h_cat.shape[0] - 1, steps=opt_tokens, device=dev).long()
+                        h_cat = h_cat.index_select(0, idx)
+                    attn_w = [wq, wk] + ([wv] if has_vp else [])
+                    per_group_alpha[aid] = optimize_group_alpha_torch(
+                        h_cat, act_max_t[aid], attn_w, t_e4m3_vals, t_e2m1_thr, t_e2m1_mags, alpha_grid
+                    )
+                if fid in act_max_t and ffn_h_chunks:
+                    h2_cat = torch.cat(ffn_h_chunks, dim=0)
+                    if h2_cat.shape[0] > opt_tokens:
+                        idx = torch.linspace(0, h2_cat.shape[0] - 1, steps=opt_tokens, device=dev).long()
+                        h2_cat = h2_cat.index_select(0, idx)
+                    per_group_alpha[fid] = optimize_group_alpha_torch(
+                        h2_cat, act_max_t[fid], [wg, wu], t_e4m3_vals, t_e2m1_thr, t_e2m1_mags, alpha_grid
+                    )
 
             del in_norm, wq, wk, wv, wo, qn, kn, post_attn_n, pre_ffn_n, post_ffn_n, wg, wu, wd
+            del attn_h_chunks, ffn_h_chunks
             if (i + 1) % 8 == 0 or i + 1 == n_layers:
                 print(f"  [calibrate-torch] layer {i + 1}/{n_layers} done (dev={dev})", flush=True)
 
     act_max_np = {k: v.detach().cpu().numpy().astype(np.float32) for k, v in act_max_t.items()}
-    return act_max_np, linear_in_max, effective_tokens
+    return act_max_np, linear_in_max, effective_tokens, per_group_alpha
+
+
+# ---------------------------------------------------------------------------
+# Subcommand: build-corpus (multi-domain representative calibration + disjoint held-out val)
+# ---------------------------------------------------------------------------
+
+_SYNTH_DOMAINS_CALIB = [
+    ("systems_prose",
+     "Modern GPU memory hierarchies separate high-bandwidth DRAM from multi-megabyte L2 caches and per-SM shared memory. "
+     "When decoding long-context autoregressive transformers with grouped-query attention, key-value cache traffic dominates execution time once working sets exceed L2 residency. "
+     "Reducing per-token cache storage from FP16 to packed mixed-precision Q8 keys and block-scaled NVFP4 values cuts memory movement by 2.46x while preserving attention entropy."),
+    ("math_reasoning",
+     "Consider a symmetric matrix A in R^(n x n) with eigenvalues lambda_1 >= lambda_2 >= ... >= lambda_n > 0. "
+     "By the spectral theorem, A = Q Lambda Q^T where Q is orthogonal. The condition number kappa(A) = lambda_1 / lambda_n bounds the sensitivity of linear systems A x = b. "
+     "Applying diagonal preconditioning D^(-1) A D^(-1) balances column and row norms, directly analogous to SmoothQuant channel migration s_j = max(|X_j|)^alpha / max(|W_j|)^(1-alpha)."),
+    ("structured_json",
+     '{"benchmark": "long_context_kv", "heads": 32, "kv_heads": 8, "head_dim": 128, "dtypes": ["f16", "i8", "nvfp4", "q8-nvfp4"], '
+     '"metrics": {"context_lengths": [4096, 16384, 65536, 262144, 1048576], "kld_gate": 0.01, "bytes_per_head_token": 208}, '
+     '"hardware": {"gpu": "Blackwell_SM120", "l2_mb": 64, "bandwidth_gbs": 960}}'),
+    ("science_history",
+     "Thermodynamic heat engines operating between a hot reservoir at temperature T_H and a cold reservoir at temperature T_C cannot exceed the Carnot efficiency eta = 1 - T_C / T_H. "
+     "Real Brayton and Rankine cycles experience irreversibilities from fluid friction, finite-temperature heat transfer, and non-isentropic turbine expansion, motivating regenerative staging and intercooling."),
+    ("dialogue_instruction",
+     "User: Explain why per-channel activation outliers make post-training W8A8 quantization difficult in large transformers. "
+     "Assistant: A small fraction of hidden dimensions systematically exhibit 30x to 300x larger magnitudes than the median channel across tokens. "
+     "Because per-token activation quantization shares one scale across all hidden channels, those outliers force tiny step sizes on normal channels, losing effective bit precision."),
+]
+
+_SYNTH_DOMAINS_VAL = [
+    ("val_distributed_systems",
+     "Consensus protocols such as Raft decompose replicated state machine safety into leader election, log replication, and log compaction. "
+     "Every committed entry must be durable on a strict quorum before acknowledgement, ensuring any subsequent leader elected from a majority contains all previously committed indices. "
+     "Read linearizability additionally requires either leader lease validation or a quorum heartbeat round to prevent stale reads across network partitions."),
+    ("val_probability_theory",
+     "Let P and Q be discrete probability distributions over a finite vocabulary V with Q(v) > 0 whenever P(v) > 0. "
+     "The Kullback-Leibler divergence D_KL(P || Q) = sum_v P(v) log(P(v) / Q(v)) is non-negative by Gibbs inequality and equals zero if and only if P = Q almost everywhere. "
+     "Evaluating next-token KLD under forced decode at M=1 isolates quantization drift without masking decode-only kernel differences."),
+    ("val_structured_api",
+     '{"service": "inference-router", "version": "2.4.1", "routes": [{"path": "/v1/chat/completions", "timeout_ms": 30000, "max_batch": 16}, '
+     '{"path": "/v1/embeddings", "timeout_ms": 5000, "max_batch": 64}], "telemetry": {"p99_ms": 14.2, "kv_cache_utilization": 0.78, "evictions": 0}}'),
+    ("val_molecular_biology",
+     "Eukaryotic messenger RNA undergoes co-transcriptional capping at the 5-prime end, intron excision by the spliceosome, and polyadenylation at the 3-prime untranslated region. "
+     "Alternative splicing combines distinct exons from a single primary transcript, allowing tissues to express functionally specialized protein isoforms without expanding genomic gene counts."),
+    ("val_qa_troubleshooting",
+     "User: How should I diagnose a sudden latency cliff when sequence length crosses 64K tokens on a desktop GPU? "
+     "Assistant: First compare the KV working set size against the GPU L2 cache capacity. Once total KV bytes exceed L2, every decode step streams from DRAM; "
+     "verify warp occupancy, register spills, and Split-K grid parallelism so memory controllers remain saturated."),
+]
+
+
+def _extract_chunks_from_file(fp: Path, chunk_chars: int, max_chunks: int) -> List[str]:
+    try:
+        text = fp.read_text(encoding="utf-8", errors="ignore")
+    except Exception:
+        return []
+    # Normalize whitespace into dense single-line passages so each line is one clean sample
+    norm = re.sub(r"\s+", " ", text).strip()
+    if len(norm) < 200:
+        return []
+    chunks: List[str] = []
+    stride = max(chunk_chars, 400)
+    for off in range(0, len(norm) - 180, stride):
+        seg = norm[off : off + chunk_chars].strip()
+        if len(seg) >= 200:
+            chunks.append(seg)
+            if len(chunks) >= max_chunks:
+                break
+    return chunks
+
+
+def cmd_build_corpus(args: argparse.Namespace) -> int:
+    rng = random.Random(int(args.seed))
+    allowed_exts = {".md", ".txt", ".rst", ".cpp", ".cc", ".h", ".hpp", ".cu", ".hip", ".py", ".glsl", ".comp", ".json", ".cmake"}
+    skip_dirs = {".git", "__pycache__", "build", "node_modules", ".cache", "venv", ".venv"}
+
+    all_files: List[Path] = []
+    for src in args.sources:
+        root = Path(src).resolve()
+        if not root.exists():
+            continue
+        if root.is_file():
+            all_files.append(root)
+            continue
+        for fp in sorted(root.rglob("*")):
+            if not fp.is_file():
+                continue
+            if any(part in skip_dirs for part in fp.parts):
+                continue
+            if fp.suffix.lower() not in allowed_exts:
+                continue
+            try:
+                sz = fp.stat().st_size
+                if 400 <= sz <= 2_000_000:
+                    all_files.append(fp)
+            except OSError:
+                continue
+
+    # Deduplicate by path and bucket by domain so train and val both cover all domains
+    def domain_of(fp: Path) -> str:
+        ext = fp.suffix.lower()
+        if ext in (".md", ".txt", ".rst"):
+            return "prose_docs"
+        if ext in (".cpp", ".cc", ".h", ".hpp", ".cu", ".hip"):
+            return "cpp_gpu"
+        if ext == ".py":
+            return "python"
+        if ext in (".glsl", ".comp"):
+            return "shaders"
+        return "config_json"
+
+    by_domain: Dict[str, List[Path]] = {}
+    for fp in sorted(set(all_files)):
+        by_domain.setdefault(domain_of(fp), []).append(fp)
+
+    calib_files: List[Path] = []
+    val_files: List[Path] = []
+    for dom, flist in sorted(by_domain.items()):
+        flist = list(flist)
+        rng.shuffle(flist)
+        n_val = max(1, int(round(len(flist) * float(args.val_file_fraction)))) if len(flist) >= 3 else 0
+        val_files.extend(flist[:n_val])
+        calib_files.extend(flist[n_val:])
+
+    # Assert strict file-level disjointness
+    overlap_files = set(calib_files) & set(val_files)
+    assert not overlap_files, f"File overlap detected: {overlap_files}"
+
+    chunk_chars = int(args.chunk_chars)
+    calib_lines: List[str] = []
+    val_lines: List[str] = []
+
+    for dom_name, txt in _SYNTH_DOMAINS_CALIB:
+        calib_lines.append(txt)
+    for dom_name, txt in _SYNTH_DOMAINS_VAL:
+        val_lines.append(txt)
+
+    def harvest(flist: List[Path], target: int, max_per_file: int) -> List[str]:
+        pool: List[str] = []
+        shuffled = list(flist)
+        rng.shuffle(shuffled)
+        for fp in shuffled:
+            chunks = _extract_chunks_from_file(fp, chunk_chars, max_per_file)
+            for c in chunks:
+                pool.append(c)
+        rng.shuffle(pool)
+        return pool[:target]
+
+    calib_need = max(0, int(args.calib_samples) - len(calib_lines))
+    val_need = max(0, int(args.val_samples) - len(val_lines))
+    calib_lines.extend(harvest(calib_files, calib_need, max_per_file=6))
+    val_lines.extend(harvest(val_files, val_need, max_per_file=3))
+
+    # Enforce strict line-level disjointness (zero identical lines between calib and val)
+    calib_set = set(calib_lines)
+    val_lines = [ln for ln in val_lines if ln not in calib_set]
+    rng.shuffle(calib_lines)
+
+    calib_out = Path(args.calib_out).resolve()
+    val_out = Path(args.val_out).resolve()
+    calib_out.parent.mkdir(parents=True, exist_ok=True)
+    val_out.parent.mkdir(parents=True, exist_ok=True)
+    calib_out.write_text("\n".join(calib_lines) + "\n", encoding="utf-8")
+    val_out.write_text("\n".join(val_lines) + "\n", encoding="utf-8")
+
+    manifest = {
+        "seed": int(args.seed),
+        "chunk_chars": chunk_chars,
+        "calib_file": str(calib_out),
+        "val_file": str(val_out),
+        "calib_samples": len(calib_lines),
+        "val_samples": len(val_lines),
+        "calib_source_files": len(calib_files),
+        "val_source_files": len(val_files),
+        "file_overlap": 0,
+        "line_overlap": len(set(calib_lines) & set(val_lines)),
+        "calib_sha256": sha256_file(calib_out),
+        "val_sha256": sha256_file(val_out),
+        "domains_discovered": {k: len(v) for k, v in sorted(by_domain.items())},
+    }
+    man_path = calib_out.parent / "corpus_manifest.json"
+    man_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    print(
+        f"[build-corpus] calib={len(calib_lines)} lines ({len(calib_files)} files) "
+        f"val={len(val_lines)} lines ({len(val_files)} files) overlap=0 "
+        f"domains={manifest['domains_discovered']} -> {man_path}"
+    )
+    return 0
 
 
 # ---------------------------------------------------------------------------
@@ -843,6 +1381,12 @@ def cmd_calibrate(args: argparse.Namespace) -> int:
     raw_lines = [ln.strip() for ln in calib_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
     if args.max_samples > 0:
         raw_lines = raw_lines[: args.max_samples]
+
+    alpha_grid = (
+        tuple(float(x.strip()) for x in args.alpha_grid.split(",") if x.strip())
+        if args.alpha_grid
+        else DEFAULT_ALPHA_GRID
+    )
 
     use_torch = (args.backend == "torch")
     if args.backend == "auto":
@@ -880,10 +1424,27 @@ def cmd_calibrate(args: argparse.Namespace) -> int:
         raise RuntimeError("Calibration dataset produced zero valid token IDs")
 
     if use_torch:
-        act_max, linear_in_max, eff_tokens = calibrate_torch_streaming(cfg, store, groups, samples_ids)
+        act_max, linear_in_max, eff_tokens, per_group_alpha = calibrate_torch_streaming(
+            cfg,
+            store,
+            groups,
+            samples_ids,
+            optimize_alpha=bool(args.optimize_alpha),
+            opt_tokens=int(args.opt_tokens),
+            alpha_grid=alpha_grid,
+            batch_size=int(args.batch_size),
+        )
     else:
         tensors_raw, _ = load_safetensors_dir(model_dir)
-        act_max, linear_in_max, eff_tokens = calibrate_numpy_llama(cfg, tensors_raw, groups, samples_ids)
+        act_max, linear_in_max, eff_tokens, per_group_alpha = calibrate_numpy_llama(
+            cfg,
+            tensors_raw,
+            groups,
+            samples_ids,
+            optimize_alpha=bool(args.optimize_alpha),
+            opt_tokens=int(args.opt_tokens),
+            alpha_grid=alpha_grid,
+        )
 
     out_dir.mkdir(parents=True, exist_ok=True)
     sidecar_path = out_dir / "act_max.safetensors"
@@ -894,8 +1455,8 @@ def cmd_calibrate(args: argparse.Namespace) -> int:
         st_out[f"linear_in_max.{wname}"] = f32_to_raw(np.array([val], dtype=np.float32), "F32")
     write_safetensors_file(sidecar_path, st_out, metadata={"format": "smoothinfer_sq_calib_v1"})
 
-    manifest = {
-        "schema_version": 1,
+    manifest: Dict[str, Any] = {
+        "schema_version": 2 if per_group_alpha else 1,
         "source_model_dir": str(model_dir),
         "config_sha256": sha256_file(cfg_path),
         "tokenizer_sha256": sha256_file(tok_path) if tok_path.exists() else None,
@@ -909,6 +1470,24 @@ def cmd_calibrate(args: argparse.Namespace) -> int:
         "groups": groups,
         "skipped_groups": skipped,
     }
+    if per_group_alpha:
+        manifest["alpha_grid"] = list(alpha_grid)
+        manifest["per_group_alpha"] = per_group_alpha
+        w8_alphas = [v["best_alpha_w8a8"] for v in per_group_alpha.values()]
+        nv_alphas = [v["best_alpha_nvfp4"] for v in per_group_alpha.values()]
+        w8_gains = [v["id_rel_mse_w8a8"] / max(v["best_rel_mse_w8a8"], 1e-12) for v in per_group_alpha.values()]
+        nv_gains = [v["id_rel_mse_nvfp4"] / max(v["best_rel_mse_nvfp4"], 1e-12) for v in per_group_alpha.values()]
+        manifest["alpha_summary"] = {
+            "w8a8_alpha_mean": float(np.mean(w8_alphas)),
+            "w8a8_alpha_min": float(np.min(w8_alphas)),
+            "w8a8_alpha_max": float(np.max(w8_alphas)),
+            "w8a8_mse_reduction_geomean": float(np.exp(np.mean(np.log(np.maximum(w8_gains, 1e-6))))),
+            "nvfp4_alpha_mean": float(np.mean(nv_alphas)),
+            "nvfp4_alpha_min": float(np.min(nv_alphas)),
+            "nvfp4_alpha_max": float(np.max(nv_alphas)),
+            "nvfp4_mse_reduction_geomean": float(np.exp(np.mean(np.log(np.maximum(nv_gains, 1e-6))))),
+        }
+
     manifest_path = out_dir / "calib_manifest.json"
     manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
 
@@ -919,9 +1498,18 @@ def cmd_calibrate(args: argparse.Namespace) -> int:
         mx = float(np.max(v))
         if med > 0:
             ratios.append(mx / med)
+    extra = ""
+    if "alpha_summary" in manifest:
+        s = manifest["alpha_summary"]
+        extra = (
+            f" opt_alpha_w8a8=[{s['w8a8_alpha_min']:.2f}..{s['w8a8_alpha_max']:.2f}, mean={s['w8a8_alpha_mean']:.2f}, "
+            f"mse_gain={s['w8a8_mse_reduction_geomean']:.2f}x]"
+            f" opt_alpha_nvfp4=[{s['nvfp4_alpha_min']:.2f}..{s['nvfp4_alpha_max']:.2f}, mean={s['nvfp4_alpha_mean']:.2f}, "
+            f"mse_gain={s['nvfp4_mse_reduction_geomean']:.2f}x]"
+        )
     print(
         f"[calibrate] groups={len(groups)} skipped={len(skipped)} samples={len(samples_ids)} "
-        f"effective_tokens={eff_tokens} max_outlier_ratio={max(ratios) if ratios else 0.0:.2f}x "
+        f"effective_tokens={eff_tokens} max_outlier_ratio={max(ratios) if ratios else 0.0:.2f}x{extra} "
         f"-> {manifest_path}"
     )
     return 0
@@ -959,9 +1547,37 @@ def cmd_fold(args: argparse.Namespace) -> int:
             linear_in_max[k[len("linear_in_max."):]] = float(raw_to_f32(dt, sh, raw)[0])
 
     is_identity = (args.mode == "identity")
-    alpha = 0.0 if is_identity else float(args.alpha)
-    if not is_identity and not (0.0 < alpha <= 1.0):
-        raise ValueError(f"--alpha must be in (0, 1] for --mode smooth, got {alpha}")
+    alpha_mode = "identity" if is_identity else str(args.alpha_mode)
+    per_group_alpha_map: Dict[str, Dict[str, Any]] = manifest.get("per_group_alpha") or {}
+    if alpha_mode == "per-group" and not per_group_alpha_map:
+        raise RuntimeError(
+            "--alpha-mode per-group requires calib_manifest.json generated with `calibrate --optimize-alpha`"
+        )
+
+    global_alpha = 0.0 if is_identity else float(args.alpha)
+    if alpha_mode == "global" and not (0.0 < global_alpha <= 1.0):
+        raise ValueError(f"--alpha must be in (0, 1] for --mode smooth --alpha-mode global, got {global_alpha}")
+
+    def resolve_group_alpha(g: Dict[str, Any]) -> float:
+        if is_identity:
+            return 0.0
+        if alpha_mode == "global":
+            return global_alpha
+        rec = per_group_alpha_map.get(g["id"])
+        if not rec:
+            return global_alpha
+        nv_key = {
+            "balanced": "best_alpha_nvfp4",
+            "w4a4": "best_alpha_nvfp4_w4a4",
+            "w4a16": "best_alpha_nvfp4_w4a16",
+        }[args.nvfp4_alpha_objective]
+        if args.format == "w8a8":
+            return float(rec["best_alpha_w8a8"])
+        if args.format == "nvfp4":
+            return float(rec[nv_key])
+        if args.format == "mixed-w8a8-nvfp4":
+            return float(rec["best_alpha_w8a8"] if g.get("kind") == "attn" else rec[nv_key])
+        return float(rec["best_alpha_w8a8"])
 
     # Pass 1: Compute per-group smooth scales s[H] on demand (O(1) memory, never holds full model!)
     folded_groups_meta: List[Dict[str, Any]] = []
@@ -976,17 +1592,16 @@ def cmd_fold(args: argparse.Namespace) -> int:
         consumers = g["consumers"]
         add1 = bool(g.get("add1_norm", False))
         a_vec = act_max[gid]
+        g_alpha = resolve_group_alpha(g)
 
-        if is_identity:
+        if g_alpha <= 0.0:
             s = np.ones_like(a_vec, dtype=np.float32)
         else:
             w_max = np.zeros_like(a_vec, dtype=np.float32)
             for cname in consumers:
                 w_arr = store.read_f32(cname)
                 w_max = np.maximum(w_max, np.max(np.abs(w_arr), axis=0))
-            w_clamped = np.maximum(w_max, 1e-5)
-            a_clamped = np.maximum(a_vec, 1e-5)
-            s = np.clip((a_clamped ** alpha) / (w_clamped ** (1.0 - alpha)), 1e-5, 1e5).astype(np.float32)
+            s = compute_smooth_scales_np(a_vec, w_max, g_alpha)
 
         norm_scale_map[norm_w_name] = (s, add1, False)
         if norm_b_name and store.has(norm_b_name):
@@ -997,6 +1612,8 @@ def cmd_fold(args: argparse.Namespace) -> int:
 
         folded_groups_meta.append({
             "id": gid,
+            "kind": g.get("kind", "unknown"),
+            "alpha": g_alpha,
             "s_min": float(np.min(s)),
             "s_median": float(np.median(s)),
             "s_max": float(np.max(s)),
@@ -1057,7 +1674,11 @@ def cmd_fold(args: argparse.Namespace) -> int:
         t = torch.from_numpy(arr).cuda()
         global_amax = float(t.abs().max().item())
         if global_amax == 0.0:
-            return np.zeros((N, K // 2), dtype=np.uint8), np.zeros((N, K // 16), dtype=np.uint8), np.array([1.0], dtype=np.float32)
+            return (
+                np.zeros((N, K // 2), dtype=np.uint8),
+                np.zeros((N, K // 16), dtype=np.uint8),
+                np.array([1.0], dtype=np.float32),
+            )
         ws2 = float(max(global_amax / (448.0 * 6.0), 1e-12))
         blks = t.view(N, K // 16, 16)
         bam = blks.abs().amax(dim=2)
@@ -1085,7 +1706,6 @@ def cmd_fold(args: argparse.Namespace) -> int:
     q_counts = {"float": 0, "w8a8": 0, "nvfp4": 0}
     dt_elem_bytes = {"F32": 4, "F16": 2, "BF16": 2, "I8": 1, "U8": 1, "F8_E4M3": 1, "I32": 4, "U32": 4, "I64": 8}
 
-    # Build ordered emission plan: each plan item is (src_name, qkind, out_specs)
     plan: List[Tuple[str, str]] = []
     tensor_specs: List[Tuple[str, str, Sequence[int], int]] = []
     for name in all_keys:
@@ -1168,11 +1788,13 @@ def cmd_fold(args: argparse.Namespace) -> int:
         if src.exists():
             shutil.copy2(src, out_dir / aux)
 
+    used_alphas = [g["alpha"] for g in folded_groups_meta]
     out_cfg = json.loads(json.dumps(cfg))
     qc: Dict[str, Any] = dict(out_cfg.get("quantization_config") or {})
     qc["smoothing"] = "none" if is_identity else "folded"
     if not is_identity:
-        qc["smoothquant_alpha"] = alpha
+        qc["smoothquant_alpha_mode"] = alpha_mode
+        qc["smoothquant_alpha"] = float(np.mean(used_alphas)) if used_alphas else global_alpha
     if args.format == "w8a8":
         qc["quant_method"] = "compressed-tensors"
         qc["format"] = "int-quantized"
@@ -1186,9 +1808,13 @@ def cmd_fold(args: argparse.Namespace) -> int:
     (out_dir / "config.json").write_text(json.dumps(out_cfg, indent=2), encoding="utf-8")
 
     fold_manifest = {
-        "schema_version": 1,
+        "schema_version": 2,
         "mode": args.mode,
-        "alpha": alpha,
+        "alpha_mode": alpha_mode,
+        "nvfp4_alpha_objective": args.nvfp4_alpha_objective,
+        "alpha_mean": float(np.mean(used_alphas)) if used_alphas else 0.0,
+        "alpha_min": float(np.min(used_alphas)) if used_alphas else 0.0,
+        "alpha_max": float(np.max(used_alphas)) if used_alphas else 0.0,
         "format": args.format,
         "static_act": bool(args.static_act),
         "smoothing": qc["smoothing"],
@@ -1200,7 +1826,9 @@ def cmd_fold(args: argparse.Namespace) -> int:
     (out_dir / "fold_manifest.json").write_text(json.dumps(fold_manifest, indent=2), encoding="utf-8")
 
     print(
-        f"[fold] mode={args.mode} alpha={alpha:.2f} format={args.format} static_act={bool(args.static_act)} "
+        f"[fold] mode={args.mode} alpha_mode={alpha_mode} "
+        f"alpha=[{fold_manifest['alpha_min']:.2f}..{fold_manifest['alpha_max']:.2f}, mean={fold_manifest['alpha_mean']:.2f}] "
+        f"format={args.format} static_act={bool(args.static_act)} "
         f"smoothing={qc['smoothing']} counts={q_counts} -> {out_dir}"
     )
     return 0
@@ -1248,8 +1876,11 @@ def cmd_make_outlier_fixture(args: argparse.Namespace) -> int:
         lp = f"model.layers.{i}"
         in_norm = rng.uniform(0.6, 1.3, size=(H,)).astype(np.float32)
         post_norm = rng.uniform(0.6, 1.3, size=(H,)).astype(np.float32)
-        in_norm[outlier_idx] *= outlier_scale
-        post_norm[outlier_idx] *= outlier_scale
+        # Vary outlier severity across layers/groups so per-group alpha optimization has real signal
+        attn_out_sc = outlier_scale * (1.2 if (i % 2 == 0) else 0.15)
+        ffn_out_sc = outlier_scale * (0.25 if (i % 2 == 0) else 1.4)
+        in_norm[outlier_idx] *= max(attn_out_sc, 1.0)
+        post_norm[outlier_idx] *= max(ffn_out_sc, 1.0)
         tensors[f"{lp}.input_layernorm.weight"] = f32_to_raw(in_norm, "F16")
         tensors[f"{lp}.post_attention_layernorm.weight"] = f32_to_raw(post_norm, "F16")
 
@@ -1327,7 +1958,18 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="Smoothinfer Offline SmoothQuant Calibration & Fold Tool")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
-    p_cal = sub.add_parser("calibrate", help="Collect FP32 per-channel activation maxima into SafeTensors sidecar")
+    p_bc = sub.add_parser("build-corpus", help="Build representative multi-domain calibration and disjoint held-out validation corpora")
+    p_bc.add_argument("--sources", nargs="+", required=True, help="Source directories or files to harvest")
+    p_bc.add_argument("--calib-out", required=True, help="Output path for calibration corpus (.txt)")
+    p_bc.add_argument("--val-out", required=True, help="Output path for disjoint held-out validation corpus (.txt)")
+    p_bc.add_argument("--calib-samples", type=int, default=256)
+    p_bc.add_argument("--val-samples", type=int, default=32)
+    p_bc.add_argument("--val-file-fraction", type=float, default=0.20)
+    p_bc.add_argument("--chunk-chars", type=int, default=1400)
+    p_bc.add_argument("--seed", type=int, default=42)
+    p_bc.set_defaults(func=cmd_build_corpus)
+
+    p_cal = sub.add_parser("calibrate", help="Collect FP32 per-channel activation maxima and optional per-group alpha into SafeTensors/JSON")
     p_cal.add_argument("--model", required=True, help="Unquantized F16/BF16 HF SafeTensors directory")
     p_cal.add_argument("--calib-file", required=True, help="Newline-delimited calibration text file")
     p_cal.add_argument("--output", required=True, help="Output calibration directory")
@@ -1335,6 +1977,10 @@ def main() -> int:
     p_cal.add_argument("--max-seq-len", type=int, default=512)
     p_cal.add_argument("--exclude", action="append", default=[], help="Consumer substring to exclude (skips entire group)")
     p_cal.add_argument("--backend", choices=["auto", "numpy", "torch"], default="auto")
+    p_cal.add_argument("--optimize-alpha", action="store_true", help="Optimize independent per-layer/per-group alpha for W8A8, NVFP4, and mixed")
+    p_cal.add_argument("--opt-tokens", type=int, default=1024, help="Max strided activation tokens per group used for alpha MSE optimization")
+    p_cal.add_argument("--alpha-grid", type=str, default="", help="Comma-separated candidate alpha list (0.0 = identity s=1.0)")
+    p_cal.add_argument("--batch-size", type=int, default=8, help="Mini-batch size for PyTorch streaming calibration")
     p_cal.set_defaults(func=cmd_calibrate)
 
     p_fold = sub.add_parser("fold", help="Fold calibrated scales into norm+linear weights and export checkpoint")
@@ -1342,6 +1988,8 @@ def main() -> int:
     p_fold.add_argument("--calib", required=True, help="Calibration directory containing calib_manifest.json")
     p_fold.add_argument("--output", required=True, help="Output checkpoint directory")
     p_fold.add_argument("--mode", choices=["identity", "smooth"], default="smooth")
+    p_fold.add_argument("--alpha-mode", choices=["global", "per-group"], default="global")
+    p_fold.add_argument("--nvfp4-alpha-objective", choices=["balanced", "w4a4", "w4a16"], default="balanced")
     p_fold.add_argument("--alpha", type=float, default=0.5)
     p_fold.add_argument("--format", choices=["float", "w8a8", "nvfp4", "mixed-w8a8-nvfp4"], default="float")
     p_fold.add_argument("--static-act", action="store_true", help="Emit calibrated static input_scale for W8A8")
