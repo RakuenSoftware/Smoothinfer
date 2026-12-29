@@ -2719,26 +2719,29 @@ CudaDevice::Nvfp4Plan* CudaDevice::get_or_create_nvfp4_plan(uint32_t M_pad, uint
                 if (cublasLtMatmulPreferenceCreate(&pref) == CUBLAS_STATUS_SUCCESS) {
                     (void)cublasLtMatmulPreferenceSetAttribute(
                         pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_bytes, sizeof(ws_bytes));
+                    static const bool enable_tune = []() {
+                        const char* v = std::getenv("SI_ENABLE_NVFP4_AUTOTUNE");
+                        return v && v[0] == '1';
+                    }();
+                    static const bool log_tune = []() {
+                        const char* v = std::getenv("SI_PROFILE_NVFP4_TUNE");
+                        return v && v[0] == '1';
+                    }();
+                    // On CUDA 12.8+/13.x Blackwell, cublasLt heurs[0] is already optimal on almost all
+                    // shapes, while probing 4-8 candidates forces 10-22ms of cold SASS JIT/module loads
+                    // and host syncs. Default to single-heuristic lookup; keep opt-in via SI_ENABLE_NVFP4_AUTOTUNE=1.
+                    const bool should_tune = enable_tune && can_autotune &&
+                                             (M_pad >= 128u && N_pad >= 1024u && K > N_pad);
                     constexpr int kMaxHeur = 8;
+                    const int req_heur = should_tune ? kMaxHeur : 1;
                     cublasLtMatmulHeuristicResult_t heurs[kMaxHeur]{};
                     int found = 0;
                     if (cublasLtMatmulAlgoGetHeuristic(cublaslt_, plan.desc, plan.layA, plan.layB,
-                                                       plan.layC, plan.layC, pref, kMaxHeur,
+                                                       plan.layC, plan.layC, pref, req_heur,
                                                        heurs, &found) == CUBLAS_STATUS_SUCCESS &&
                         found > 0) {
                         int best_idx = 0;
-                        static const bool disable_tune = []() {
-                            const char* v = std::getenv("SI_DISABLE_NVFP4_AUTOTUNE");
-                            return v && v[0] == '1';
-                        }();
-                        static const bool log_tune = []() {
-                            const char* v = std::getenv("SI_PROFILE_NVFP4_TUNE");
-                            return v && v[0] == '1';
-                        }();
-                        // Autotune compute-bound large-M prefill (K > N); DRAM-bound M<=32 uses heurs[0]
-                        // to avoid L2-warm single-matrix autotune bias on cold multi-layer DRAM traffic.
-                        const bool should_tune = (M_pad >= 128u && N_pad >= 1024u && K > N_pad);
-                        if (!disable_tune && can_autotune && found > 1 && should_tune &&
+                        if (should_tune && found > 1 &&
                             a_mat && b_mat && c_mat && cublaslt_ws_) {
                             cudaEvent_t ev0 = nullptr, ev1 = nullptr;
                             if (cudaEventCreate(&ev0) == cudaSuccess && cudaEventCreate(&ev1) == cudaSuccess) {
