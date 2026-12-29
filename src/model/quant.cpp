@@ -468,16 +468,6 @@ void dequantize_nvfp4_avx2(const BlockNVFP4* blks, float* dst, uint32_t nb) noex
 
 
 __attribute__((target("avx2,fma,f16c")))
-inline float hsum256_ps_top(__m256 v) noexcept {
-    const __m128 lo = _mm256_castps256_ps128(v);
-    const __m128 hi = _mm256_extractf128_ps(v, 1);
-    __m128 s = _mm_add_ps(lo, hi);
-    s = _mm_add_ps(s, _mm_movehl_ps(s, s));
-    s = _mm_add_ss(s, _mm_shuffle_ps(s, s, 1));
-    return _mm_cvtss_f32(s);
-}
-
-__attribute__((target("avx2,fma,f16c")))
 float vec_dot_mxfp8_1r_avx2(const float* a, const void* b_row, uint32_t k) noexcept {
     const uint32_t nb = k >> 5;
     const auto* w = static_cast<const uint8_t*>(b_row);
@@ -493,7 +483,7 @@ float vec_dot_mxfp8_1r_avx2(const float* a, const void* b_row, uint32_t k) noexc
         acc = _mm256_fmadd_ps(_mm256_loadu_ps(ab + 24), fp8_e4m3_to_f32_avx2(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(wb + 24))), acc);
         total = _mm256_fmadd_ps(acc, vd, total);
     }
-    return hsum256_ps_top(total);
+    return hsum256_ps_avx2(total);
 }
 
 __attribute__((target("avx2,fma")))
@@ -1602,17 +1592,6 @@ float vec_dot_q5_k_avx512(const float* a, const void* b_row, uint32_t k) noexcep
 }
 
 __attribute__((target("avx2,fma,f16c")))
-inline float hsum256_q(__m256 v) noexcept {
-    __m128 hi = _mm256_extractf128_ps(v, 1);
-    __m128 lo = _mm256_castps256_ps128(v);
-    __m128 s = _mm_add_ps(lo, hi);
-    __m128 sh = _mm_movehdup_ps(s);
-    s = _mm_add_ps(s, sh);
-    sh = _mm_movehl_ps(sh, s);
-    return _mm_cvtss_f32(_mm_add_ss(s, sh));
-}
-
-__attribute__((target("avx2,fma,f16c")))
 float vec_dot_q8_0_avx2(const float* a, const void* b_row, uint32_t k) noexcept {
     const uint32_t nb = k >> 5;
     const auto* blks = static_cast<const BlockQ8_0*>(b_row);
@@ -1628,7 +1607,7 @@ float vec_dot_q8_0_avx2(const float* a, const void* b_row, uint32_t k) noexcept 
         }
         total = _mm256_fmadd_ps(s, _mm256_set1_ps(d), total);
     }
-    return hsum256_q(total);
+    return hsum256_ps_avx2(total);
 }
 
 __attribute__((target("avx2,fma,f16c")))
@@ -1666,7 +1645,7 @@ float vec_dot_q4_k_avx2(const float* a, const void* b_row, uint32_t k) noexcept 
             is += 2;
         }
     }
-    return hsum256_q(total);
+    return hsum256_ps_avx2(total);
 }
 
 __attribute__((target("avx2,fma,f16c")))
@@ -1717,7 +1696,7 @@ float vec_dot_q5_k_avx2(const float* a, const void* b_row, uint32_t k) noexcept 
             is += 2;
         }
     }
-    return hsum256_q(total);
+    return hsum256_ps_avx2(total);
 }
 
 __attribute__((target("avx2,fma,f16c")))
@@ -1740,7 +1719,7 @@ float vec_dot_q4_0_avx2(const float* a, const void* b_row, uint32_t k) noexcept 
         }
         total = _mm256_fmadd_ps(s, _mm256_set1_ps(d), total);
     }
-    return hsum256_q(total);
+    return hsum256_ps_avx2(total);
 }
 
 __attribute__((target("avx2,fma,f16c")))
@@ -1796,7 +1775,7 @@ float vec_dot_q6_k_avx2(const float* a, const void* b_row, uint32_t k) noexcept 
             sc += 8;
         }
     }
-    return hsum256_q(total);
+    return hsum256_ps_avx2(total);
 }
 
 __attribute__((target("avx2,fma,f16c")))
@@ -1812,7 +1791,7 @@ float vec_dot_f16_avx2(const float* a, const void* b_row, uint32_t k) noexcept {
     for (; i + 8 <= k; i += 8) {
         acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i), _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(bp + i))), acc0);
     }
-    float res = hsum256_q(acc0);
+    float res = hsum256_ps_avx2(acc0);
     for (; i < k; ++i) res += a[i] * f16_to_f32(bp[i]);
     return res;
 }
@@ -1833,7 +1812,7 @@ float vec_dot_bf16_avx2(const float* a, const void* b_row, uint32_t k) noexcept 
         const __m256 bv = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(bp + i))), 16));
         acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i), bv, acc0);
     }
-    float res = hsum256_q(acc0);
+    float res = hsum256_ps_avx2(acc0);
     for (; i < k; ++i) res += a[i] * bf16_to_f32(bp[i]);
     return res;
 }
@@ -1879,7 +1858,7 @@ static void vec_dot_16bit_f32_x4_avx2(const float* a,
         acc2a = _mm256_fmadd_ps(av, SI_LOAD_W8(b2 + i), acc2a);
         acc3a = _mm256_fmadd_ps(av, SI_LOAD_W8(b3 + i), acc3a);
     }
-    float s0 = hsum256_q(acc0a), s1 = hsum256_q(acc1a), s2 = hsum256_q(acc2a), s3 = hsum256_q(acc3a);
+    float s0 = hsum256_ps_avx2(acc0a), s1 = hsum256_ps_avx2(acc1a), s2 = hsum256_ps_avx2(acc2a), s3 = hsum256_ps_avx2(acc3a);
     for (; i < k; ++i) {
         const float av = a[i];
         s0 += av * (IsBF16 ? bf16_to_f32(b0[i]) : f16_to_f32(b0[i]));
@@ -1922,8 +1901,8 @@ static void vec_dot_16bit_f32_2xM_avx2(const float* const* a_rows,
         }
     }
     for (uint32_t m = 0u; m < MR; ++m) {
-        out0[m] = hsum256_q(c0[m]);
-        out1[m] = hsum256_q(c1[m]);
+        out0[m] = hsum256_ps_avx2(c0[m]);
+        out1[m] = hsum256_ps_avx2(c1[m]);
     }
     for (; i < k; ++i) {
         const float w0 = IsBF16 ? bf16_to_f32(b0[i]) : f16_to_f32(b0[i]);
@@ -2050,7 +2029,7 @@ float vec_dot_nvfp4_avx2(const float* a, const void* b_row, uint32_t k) noexcept
             acc = _mm256_fmadd_ps(vsc, p1, acc);
         }
     }
-    return hsum256_q(acc);
+    return hsum256_ps_avx2(acc);
 }
 
 __attribute__((target("avx2,fma")))
@@ -2080,7 +2059,7 @@ float vec_dot_nvfp4_split_avx2(const float* a, const void* b_row, uint32_t k) no
         acc = _mm256_fmadd_ps(_mm256_set1_ps(fp8_half[sc[b] & 0x7Fu]), s0, acc);
         acc = _mm256_fmadd_ps(_mm256_set1_ps(fp8_half[sc[b + 1u] & 0x7Fu]), s1, acc);
     }
-    float total = hsum256_q(acc);
+    float total = hsum256_ps_avx2(acc);
     if (b < nb) {
         const float d = fp8_e4m3_to_f32(sc[b]);
         const uint8_t* wb = nibs + static_cast<std::size_t>(b) * 8u;
@@ -2119,7 +2098,7 @@ float vec_dot_mxfp4_avx2(const float* a, const void* b_row, uint32_t k) noexcept
         s = _mm256_fmadd_ps(_mm256_loadu_ps(ab + 24), q3, s);
         total = _mm256_fmadd_ps(s, _mm256_set1_ps(d), total);
     }
-    return hsum256_q(total);
+    return hsum256_ps_avx2(total);
 }
 
 #endif

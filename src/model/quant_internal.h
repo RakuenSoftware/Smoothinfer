@@ -88,14 +88,26 @@ inline const std::array<float, 128>& fp8_e4m3_pos_half_lut() noexcept {
 }
 
 #if SI_QUANT_X86_64 && (defined(__GNUC__) || defined(__clang__))
-__attribute__((target("avx2,fma")))
+__attribute__((target("avx2")))
+inline int32_t hsum4_i32_avx2(__m128i v) noexcept {
+    __m128i s = _mm_add_epi32(v, _mm_shuffle_epi32(v, _MM_SHUFFLE(1, 0, 3, 2)));
+    s = _mm_add_epi32(s, _mm_shuffle_epi32(s, _MM_SHUFFLE(2, 3, 0, 1)));
+    return _mm_cvtsi128_si32(s);
+}
+
+__attribute__((target("avx2")))
 inline int32_t hsum8_i32_avx2(__m256i v) noexcept {
     const __m128i lo = _mm256_castsi256_si128(v);
     const __m128i hi = _mm256_extracti128_si256(v, 1);
-    __m128i s = _mm_add_epi32(lo, hi);
-    s = _mm_add_epi32(s, _mm_shuffle_epi32(s, _MM_SHUFFLE(1, 0, 3, 2)));
-    s = _mm_add_epi32(s, _mm_shuffle_epi32(s, _MM_SHUFFLE(2, 3, 0, 1)));
-    return _mm_cvtsi128_si32(s);
+    return hsum4_i32_avx2(_mm_add_epi32(lo, hi));
+}
+
+__attribute__((target("avx2,f16c")))
+inline __m128 cvt_f16x4_f16c(uint16_t h0, uint16_t h1, uint16_t h2, uint16_t h3) noexcept {
+    const __m128i hv = _mm_setr_epi16(
+        static_cast<int16_t>(h0), static_cast<int16_t>(h1),
+        static_cast<int16_t>(h2), static_cast<int16_t>(h3), 0, 0, 0, 0);
+    return _mm_cvtph_ps(hv);
 }
 
 __attribute__((target("avx2,fma,f16c")))
