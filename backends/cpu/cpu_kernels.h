@@ -64,6 +64,17 @@ void qk_norm_rope_f32(ThreadPool& pool, SimdLevel simd,
 void add_f32(ThreadPool& pool, SimdLevel simd,
              const float* a, const float* b, float* y, const AddParams& p);
 
+Status moe_fused_ffn_cpu(ThreadPool& pool,
+                         const Buffer& x, const Buffer& router_logits,
+                         const Buffer& gate_exps, const Buffer& up_exps,
+                         const Buffer& down_exps, Buffer& out,
+                         const MoeFusedParams& p,
+                         const Buffer* shexp_gate,
+                         const Buffer* shexp_up,
+                         const Buffer* shexp_down,
+                         const Buffer* shexp_gate_inp,
+                         const Buffer* router_bias);
+
 void gemm_quant_f32(ThreadPool& pool, const CpuFeatures& features,
                     const float* a, const void* b, float* c, const GemmParams& p);
 
