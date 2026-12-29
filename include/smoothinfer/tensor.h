@@ -165,35 +165,68 @@ inline constexpr std::size_t dtype_nbytes(DType dt, std::size_t numel) noexcept 
 //   FP8:   FP8 E4M3FN with per-head FP32 scale (4 + aligned(hd) bytes, ~3.9x savings, direct FP8/INT8 TC!)
 //   MXFP8: OCP MXFP8 E4M3FN with per-32-elem UE8M0 scales (aligned(hd/32) + aligned(hd), ~3.9x savings)
 //   MXFP4: OCP MXFP4 E2M1 with per-32-elem UE8M0 scales (aligned(hd/32) + aligned(hd/2), ~7.5x savings)
+//   Q8_NVFP4: Mixed KV (PR #147 Candidate A): signed INT8 K (132 B @ d=128) + NVFP4 X05 V (76 B @ d=128) = 208 B/head/tok
 enum class KVDType : uint32_t {
-    F32   = 0,
-    F16   = 1,
-    I8    = 2,
-    I4R   = 3,
-    I6R   = 4,
-    NVFP4 = 5,
-    FP8   = 6,
-    MXFP8 = 7,
-    MXFP4 = 8,
+    F32      = 0,
+    F16      = 1,
+    I8       = 2,
+    I4R      = 3,
+    I6R      = 4,
+    NVFP4    = 5,
+    FP8      = 6,
+    MXFP8    = 7,
+    MXFP4    = 8,
+    Q8_NVFP4 = 9,
 };
 
 inline constexpr const char* kv_dtype_name(KVDType dt) noexcept {
     switch (dt) {
-        case KVDType::F32:   return "f32";
-        case KVDType::F16:   return "f16";
-        case KVDType::I8:    return "i8";
-        case KVDType::I4R:   return "i4r";
-        case KVDType::I6R:   return "i6r";
-        case KVDType::NVFP4: return "nvfp4";
-        case KVDType::FP8:   return "fp8";
-        case KVDType::MXFP8: return "mxfp8";
-        case KVDType::MXFP4: return "mxfp4";
+        case KVDType::F32:      return "f32";
+        case KVDType::F16:      return "f16";
+        case KVDType::I8:       return "i8";
+        case KVDType::I4R:      return "i4r";
+        case KVDType::I6R:      return "i6r";
+        case KVDType::NVFP4:    return "nvfp4";
+        case KVDType::FP8:      return "fp8";
+        case KVDType::MXFP8:    return "mxfp8";
+        case KVDType::MXFP4:    return "mxfp4";
+        case KVDType::Q8_NVFP4: return "q8-nvfp4";
     }
     return "unknown";
 }
 
+// Activation quantization policy for native W8A8 SmoothQuant linear GEMM (HAL ABI v7).
+enum class W8A8ActMode : uint8_t {
+    None = 0,            // Not a native W8A8 tensor (legacy raw I8 / float fallback)
+    DynamicPerToken = 1, // Quantize each row of A[M, K] by max(|A[m,:]|) / 127.0f
+    StaticPerTensor = 2, // Quantize A[M, K] using fixed a_static_scale (> 0)
+};
+
+inline uint32_t w8a8_scale_policy_id(W8A8ActMode mode, float static_scale) noexcept {
+    if (mode == W8A8ActMode::None) return 0u;
+    if (mode == W8A8ActMode::DynamicPerToken) return 1u;
+    uint32_t bits = 0u;
+    static_assert(sizeof(bits) == sizeof(static_scale));
+    __builtin_memcpy(&bits, &static_scale, sizeof(bits));
+    const uint32_t h = bits ^ 0x9e3779b9u;
+    return (h <= 1u) ? (h + 2u) : h;
+}
+
 inline constexpr bool kv_dtype_is_fp_micro(KVDType dt) noexcept {
-    return dt == KVDType::NVFP4 || dt == KVDType::FP8 || dt == KVDType::MXFP8 || dt == KVDType::MXFP4;
+    return dt == KVDType::NVFP4 || dt == KVDType::FP8 || dt == KVDType::MXFP8 ||
+           dt == KVDType::MXFP4 || dt == KVDType::Q8_NVFP4;
+}
+
+inline constexpr KVDType kv_k_dtype(KVDType dt) noexcept {
+    return (dt == KVDType::Q8_NVFP4) ? KVDType::I8 : dt;
+}
+
+inline constexpr KVDType kv_v_dtype(KVDType dt) noexcept {
+    return (dt == KVDType::Q8_NVFP4) ? KVDType::NVFP4 : dt;
+}
+
+inline constexpr bool kv_dtype_is_mixed(KVDType dt) noexcept {
+    return dt == KVDType::Q8_NVFP4;
 }
 
 inline constexpr std::size_t kv_head_stride_bytes(KVDType dt, uint32_t head_dim) noexcept {
@@ -201,7 +234,8 @@ inline constexpr std::size_t kv_head_stride_bytes(KVDType dt, uint32_t head_dim)
         case KVDType::F32: return static_cast<std::size_t>(head_dim) * 4u;
         case KVDType::F16: return static_cast<std::size_t>(head_dim) * 2u;
         case KVDType::I8:
-        case KVDType::FP8: return 4u + ((static_cast<std::size_t>(head_dim) + 3u) & ~std::size_t(3u));
+        case KVDType::FP8:
+        case KVDType::Q8_NVFP4: return 4u + ((static_cast<std::size_t>(head_dim) + 3u) & ~std::size_t(3u));
         case KVDType::I4R: return 4u + ((((static_cast<std::size_t>(head_dim) + 1u) / 2u) + 3u) & ~std::size_t(3u));
         case KVDType::I6R: {
             const std::size_t lo = ((((static_cast<std::size_t>(head_dim) + 1u) / 2u) + 3u) & ~std::size_t(3u));
@@ -228,6 +262,14 @@ inline constexpr std::size_t kv_head_stride_bytes(KVDType dt, uint32_t head_dim)
         }
     }
     return static_cast<std::size_t>(head_dim) * 4u;
+}
+
+inline constexpr std::size_t kv_k_head_stride_bytes(KVDType dt, uint32_t head_dim) noexcept {
+    return kv_head_stride_bytes(kv_k_dtype(dt), head_dim);
+}
+
+inline constexpr std::size_t kv_v_head_stride_bytes(KVDType dt, uint32_t head_dim) noexcept {
+    return kv_head_stride_bytes(kv_v_dtype(dt), head_dim);
 }
 
 // Capability bitmasks advertised per device.
@@ -277,6 +319,7 @@ inline constexpr uint64_t IQ1_M    = 1ull << 24;
 inline constexpr uint64_t NVFP4       = 1ull << 25;
 inline constexpr uint64_t MXFP8       = 1ull << 26;
 inline constexpr uint64_t NVFP4_SPLIT = 1ull << 27;
+inline constexpr uint64_t W8A8_NATIVE = 1ull << 28;
 
 inline constexpr uint64_t AllGgml =
     Q4_0 | Q4_1 | Q5_0 | Q5_1 | Q8_0 | Q2_K | Q3_K | Q4_K | Q5_K | Q6_K |

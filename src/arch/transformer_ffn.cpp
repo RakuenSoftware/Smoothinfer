@@ -264,7 +264,9 @@ Status TransformerModel::run_layer_dense_ffn(LayerWeights& lw, Device& fdev, Dev
         const bool is_std_act = (cfg_.effective_ffn_act() == ModelConfig::FfnActKind::SwiGLU ||
                                  cfg_.effective_ffn_act() == ModelConfig::FfnActKind::GeGLU);
         if (is_std_act && !cfg_.ffn_gelu_exact && !lw.b_ffn_gate.buf && !lw.b_ffn_up.buf && active_task_id_ < 0 &&
-            !use_npu_ffn && seq_q <= 8u && lw.ffn_gate.tensor_scale == 1.0f && lw.ffn_up.tensor_scale == 1.0f) {
+            !use_npu_ffn && seq_q <= 8u &&
+            lw.ffn_gate.w8a8_act_mode == W8A8ActMode::None && lw.ffn_up.w8a8_act_mode == W8A8ActMode::None &&
+            lw.ffn_gate.tensor_scale == 1.0f && lw.ffn_up.tensor_scale == 1.0f) {
             auto act_buf_or = ensure_scratch(fdev, fsc.act, ff_bytes);
             if (!act_buf_or) {
                 return Status::out_of_memory("FFN scratch allocation failed");
@@ -284,6 +286,10 @@ Status TransformerModel::run_layer_dense_ffn(LayerWeights& lw, Device& fdev, Dev
                                                        *act_buf_ptr, seq_q, FF, H,
                                                        lw.ffn_gate.dtype, lw.ffn_up.dtype, cfg_.use_gelu);
                 if (fg.is_ok()) fused_ffn_done = true;
+            }
+            if (fused_ffn_done) {
+                record_gemm_telemetry(fdev, lw.ffn_gate, seq_q);
+                record_gemm_telemetry(fdev, lw.ffn_up, seq_q);
             }
         }
         if (!fused_ffn_done) {
@@ -435,7 +441,7 @@ Status TransformerModel::run_layer_dense_ffn(LayerWeights& lw, Device& fdev, Dev
                 if (lw.b_ffn_up.buf   && !(st = fdev.op_bias_add(fs, *lw.b_ffn_up.buf,   **up_buf_or,   {.rows = seq_q, .cols = FF}))) return st;
             }
             if (!use_npu_ffn && !active_lora_ && active_task_id_ < 0 && !cfg_.ffn_gelu_exact && !lw.b_ffn_down.buf &&
-                seq_q >= 3u) {
+                lw.ffn_down.w8a8_act_mode == W8A8ActMode::None && seq_q >= 3u) {
                 Status fd = fdev.op_silu_mul_gemm(fs, **gate_buf_or, **up_buf_or, *lw.ffn_down.buf, *down_buf,
                                                   seq_q, H, FF, lw.ffn_down.dtype,
                                                   lw.ffn_down.tensor_scale, cfg_.use_gelu);

@@ -507,8 +507,30 @@ float wg_max_f32(float v) {
 #endif
 
 #ifdef SI_VK_KV_STORE_I8_NVFP4
+uint kv_nvfp4_x05_block_scale(uint d0, uint d1, float head_scale, float bam) {
+    if (head_scale <= 0.0 || bam <= 0.0) return 0u;
+    uint sc6 = f32_to_fp8_e4m3_pos(bam / (6.0 * head_scale));
+    uint sc4 = f32_to_fp8_e4m3_pos(bam / (4.0 * head_scale));
+    if (sc4 == sc6) return sc6;
+    float e6 = head_scale * fp8_e4m3_pos_to_f32(sc6);
+    float e4 = head_scale * fp8_e4m3_pos_to_f32(sc4);
+    float i6 = (e6 > 0.0) ? (1.0 / e6) : 0.0;
+    float i4 = (e4 > 0.0) ? (1.0 / e4) : 0.0;
+    float mse6 = 0.0, mse4 = 0.0;
+    for (uint d = d0; d < d1; ++d) {
+        float x = s_vec[d];
+        float r6 = fp4_e2m1_to_f32(f32_to_fp4_e2m1(x * i6)) * e6 - x;
+        float r4 = fp4_e2m1_to_f32(f32_to_fp4_e2m1(x * i4)) * e4 - x;
+        mse6 = fma(r6, r6, mse6);
+        mse4 = fma(r4, r4, mse4);
+    }
+    return (mse4 < mse6 * 0.9999) ? sc4 : sc6;
+}
+
 bool kv_store_i8_or_nvfp4(bool is_v, uint dst_base, uint tid, float amax) {
-    if (pc.kv_dtype == 2u) {
+    bool use_x05 = (pc.kv_dtype == 9u && is_v);
+    uint eff_dt = (pc.kv_dtype == 9u) ? (is_v ? 5u : 2u) : pc.kv_dtype;
+    if (eff_dt == 2u) {
         float scale = amax / 127.0;
         float inv = (scale > 0.0) ? (1.0 / scale) : 0.0;
         if (tid == 0u) write_dst(is_v, dst_base, floatBitsToUint(scale));
@@ -524,7 +546,7 @@ bool kv_store_i8_or_nvfp4(bool is_v, uint dst_base, uint tid, float amax) {
         }
         return true;
     }
-    if (pc.kv_dtype == 5u) {
+    if (eff_dt == 5u) {
         float head_scale = (amax > 0.0) ? (amax / (6.0 * 448.0)) : 0.0;
         if (tid == 0u) write_dst(is_v, dst_base, floatBitsToUint(head_scale));
         uint n_blks = (pc.head_dim + 15u) >> 4u;
@@ -536,7 +558,9 @@ bool kv_store_i8_or_nvfp4(bool is_v, uint dst_base, uint tid, float amax) {
             uint d1 = min(d0 + 16u, pc.head_dim);
             float bam = 0.0;
             for (uint d = d0; d < d1; ++d) bam = max(bam, abs(s_vec[d]));
-            s_fp8[tid] = (head_scale > 0.0) ? f32_to_fp8_e4m3_pos(bam * inv_head_6) : 0u;
+            s_fp8[tid] = use_x05
+                ? kv_nvfp4_x05_block_scale(d0, d1, head_scale, bam)
+                : ((head_scale > 0.0) ? f32_to_fp8_e4m3_pos(bam * inv_head_6) : 0u);
         }
         barrier();
         for (uint w = tid; w < sc_w; w += 32u) {
@@ -562,7 +586,7 @@ bool kv_store_i8_or_nvfp4(bool is_v, uint dst_base, uint tid, float amax) {
         }
         return true;
     }
-    if (pc.kv_dtype == 6u) {
+    if (eff_dt == 6u) {
         float scale = (amax > 0.0) ? (amax / 448.0) : 0.0;
         float inv = (scale > 0.0) ? (1.0 / scale) : 0.0;
         if (tid == 0u) write_dst(is_v, dst_base, floatBitsToUint(scale));
@@ -577,10 +601,10 @@ bool kv_store_i8_or_nvfp4(bool is_v, uint dst_base, uint tid, float amax) {
         }
         return true;
     }
-    if (pc.kv_dtype == 7u || pc.kv_dtype == 8u) {
+    if (eff_dt == 7u || eff_dt == 8u) {
         uint n_blks = (pc.head_dim + 31u) >> 5u;
         uint sc_w   = (n_blks + 3u) >> 2u;
-        float fmt_max = (pc.kv_dtype == 7u) ? 448.0 : 6.0;
+        float fmt_max = (eff_dt == 7u) ? 448.0 : 6.0;
         if (tid < n_blks) {
             uint d0 = tid << 5u;
             uint d1 = min(d0 + 32u, pc.head_dim);
@@ -597,7 +621,7 @@ bool kv_store_i8_or_nvfp4(bool is_v, uint dst_base, uint tid, float amax) {
             }
             write_dst(is_v, dst_base + w, pk);
         }
-        if (pc.kv_dtype == 7u) {
+        if (eff_dt == 7u) {
             uint n_words = (pc.head_dim + 3u) >> 2u;
             for (uint w = tid; w < n_words; w += 32u) {
                 uint d_base = w << 2u;

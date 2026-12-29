@@ -88,6 +88,7 @@ Status TransformerModel::run_linear(Device& gpu_dev, Device* npu_dev, uint32_t n
     // Pinned-RAM PCIe -> discrete GPU Tensor Core prefill streaming for CPU-offloaded dense layers (e.g. Gemma 4 31B!):
     // Decode (M < 32) stays on CPU DDR5 AVX-VNNI (50.9 GB/s > 24 GB/s PCIe); prefill (M >= 32) streams to GPU Tensor Cores!
     if (gpu_dev.info().kind == DeviceKind::Cpu && dense_prefill_gpu_ != nullptr &&
+        w.w8a8_act_mode == W8A8ActMode::None &&
         M >= dense_gpu_stream_min_m() && N >= 256u && (K & 63u) == 0u &&
         dtype_supports_dense_gpu_stream(w.dtype) &&
         w.buf && w.buf->host_ptr() && a.host_ptr() && c.host_ptr()) {
@@ -153,7 +154,7 @@ Status TransformerModel::run_linear(Device& gpu_dev, Device* npu_dev, uint32_t n
             }
         }
     }
-    const bool has_npu_w = (npu_dev != nullptr && w.npu_buf != nullptr);
+    const bool has_npu_w = (npu_dev != nullptr && w.npu_buf != nullptr && w.w8a8_act_mode == W8A8ActMode::None);
     const bool has_co_cpu = (co_prefill_dev_ != nullptr && &gpu_dev != co_prefill_dev_);
     if (has_npu_w && !has_co_cpu && M >= npu_thresh && M < 128u) {
         // Small-M NPU-hybrid offload path (zero-copy via WB-cached activation buffer or DMA-BUF).
@@ -189,10 +190,12 @@ Status TransformerModel::run_linear(Device& gpu_dev, Device* npu_dev, uint32_t n
                 st = transfer_buffer(*npu_dev, *nsc.npu_c, 0, gpu_dev, c, 0, c_bytes);
             } else {
                 st = gpu_dev.op_gemm(gpu_dev.default_stream(), a, *w.buf, c,
-                                     {.M = M, .N = N, .K = K, .trans_b = true, .b_dtype = w.dtype});
+                                     make_gemm_params(w, M, N, K, reuse_a_preq));
+                if (st) record_gemm_telemetry(gpu_dev, w, M);
             }
         }
     } else if (gpu_dev.info().kind == DeviceKind::Cpu && M >= 16u && !active_lora_ &&
+               w.w8a8_act_mode == W8A8ActMode::None &&
                ffn_stream_dev_ && ffn_stream_stage_[0] &&
                w.buf && w.buf->host_ptr() && a.host_ptr() && c.host_ptr() &&
                w.buf->size_bytes() <= ffn_stream_stage_[0]->size_bytes() &&
@@ -216,11 +219,13 @@ Status TransformerModel::run_linear(Device& gpu_dev, Device* npu_dev, uint32_t n
             if (st) st = gdev.copy_from_device(c.host_ptr(), **gc_or, 0u, c_bytes);
         } else {
             st = gpu_dev.op_gemm(gpu_dev.default_stream(), a, *w.buf, c,
-                                 {.M = M, .N = N, .K = K, .trans_b = true, .alpha = w.tensor_scale, .b_dtype = w.dtype, .reuse_a_preq = reuse_a_preq});
+                                 make_gemm_params(w, M, N, K, reuse_a_preq));
+            if (st) record_gemm_telemetry(gpu_dev, w, M);
         }
     } else {
         st = gpu_dev.op_gemm(gpu_dev.default_stream(), a, *w.buf, c,
-                             {.M = M, .N = N, .K = K, .trans_b = true, .alpha = w.tensor_scale, .b_dtype = w.dtype, .reuse_a_preq = reuse_a_preq});
+                             make_gemm_params(w, M, N, K, reuse_a_preq));
+        if (st) record_gemm_telemetry(gpu_dev, w, M);
     }
     if (!st) return st;
 

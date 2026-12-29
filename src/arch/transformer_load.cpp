@@ -205,6 +205,85 @@ StatusOr<WeightBuf> upload_raw_slice(Device& dev, DType src_dt, const void* src_
     }
 }
 
+StatusOr<WeightBuf> upload_w8a8_slice(Device& dev, const void* src_data,
+                                      const float* row_scales, uint64_t rows, uint64_t cols,
+                                      float tensor_scale, float act_scale,
+                                      W8A8ActMode act_mode, uint32_t policy_id,
+                                      bool force_f32,
+                                      MemDomain pref_domain = MemDomain::DeviceLocal) {
+    const auto* src_i8 = static_cast<const int8_t*>(src_data);
+    const std::size_t numel = static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols);
+
+    if (!force_f32 && (dev.info().supported_quants & QuantBit::W8A8_NATIVE) != 0u) {
+        auto wbuf_or = dev.allocate(numel, pref_domain);
+        if (!wbuf_or) return wbuf_or.status();
+        Status st = dev.copy_to_device(**wbuf_or, 0, src_data, numel);
+        if (!st) return st;
+
+        const std::size_t sc_bytes = static_cast<std::size_t>(rows) * sizeof(float);
+        auto sc_or = dev.allocate(sc_bytes, pref_domain);
+        if (!sc_or) return sc_or.status();
+        st = dev.copy_to_device(**sc_or, 0, row_scales, sc_bytes);
+        if (!st) return st;
+
+        WeightBuf wb{};
+        wb.device = &dev;
+        wb.buf = std::move(*wbuf_or);
+        wb.dtype = DType::I8;
+        wb.tensor_scale = tensor_scale;
+        wb.w8_row_scales = std::move(*sc_or);
+        wb.a_static_scale = act_scale;
+        wb.w8a8_act_mode = act_mode;
+        wb.a_scale_policy_id = policy_id;
+        wb.f16_compat_fallback = false;
+        return wb;
+    }
+
+    // Explicit F16 (or F32) compatibility fallback when force_f32 is requested or backend lacks W8A8_NATIVE.
+    const bool use_f16 = !force_f32 && ((dev.info().supported_quants & QuantBit::F16) != 0u);
+    if (use_f16) {
+        std::vector<uint16_t> out_f16(numel);
+        for (uint64_t r = 0; r < rows; ++r) {
+            const float rs = row_scales[r];
+            for (uint64_t c = 0; c < cols; ++c) {
+                const std::size_t idx = static_cast<std::size_t>(r) * cols + c;
+                out_f16[idx] = f32_to_f16(static_cast<float>(src_i8[idx]) * rs);
+            }
+        }
+        auto buf_or = dev.allocate(out_f16.size() * sizeof(uint16_t), MemDomain::DeviceLocal);
+        if (!buf_or) return buf_or.status();
+        Status st = dev.copy_to_device(**buf_or, 0, out_f16.data(), out_f16.size() * sizeof(uint16_t));
+        if (!st) return st;
+        WeightBuf wb{};
+        wb.device = &dev;
+        wb.buf = std::move(*buf_or);
+        wb.dtype = DType::F16;
+        wb.tensor_scale = tensor_scale;
+        wb.f16_compat_fallback = true;
+        return wb;
+    }
+
+    std::vector<float> out_f32(numel);
+    for (uint64_t r = 0; r < rows; ++r) {
+        const float rs = row_scales[r];
+        for (uint64_t c = 0; c < cols; ++c) {
+            const std::size_t idx = static_cast<std::size_t>(r) * cols + c;
+            out_f32[idx] = static_cast<float>(src_i8[idx]) * rs;
+        }
+    }
+    auto buf_or = dev.allocate(out_f32.size() * sizeof(float), MemDomain::DeviceLocal);
+    if (!buf_or) return buf_or.status();
+    Status st = dev.copy_to_device(**buf_or, 0, out_f32.data(), out_f32.size() * sizeof(float));
+    if (!st) return st;
+    WeightBuf wb{};
+    wb.device = &dev;
+    wb.buf = std::move(*buf_or);
+    wb.dtype = DType::F32;
+    wb.tensor_scale = tensor_scale;
+    wb.f16_compat_fallback = !force_f32;
+    return wb;
+}
+
 StatusOr<WeightBuf> upload_tensor(Device& dev, const WeightTensor& wt, bool force_f32,
                                   MemDomain pref_domain = MemDomain::DeviceLocal,
                                   bool quant_bf16_to_q8 = false) {
@@ -220,6 +299,12 @@ StatusOr<WeightBuf> upload_tensor(Device& dev, const WeightTensor& wt, bool forc
             rows *= static_cast<uint64_t>(wt.shape[i]);
         }
     }
+    if (wt.dtype == DType::I8 && wt.w8a8_act_mode != W8A8ActMode::None &&
+        wt.row_scales != nullptr && wt.row_scale_count >= rows) {
+        return upload_w8a8_slice(dev, wt.data, wt.row_scales, rows, cols,
+                                 wt.tensor_scale, wt.act_scale, wt.w8a8_act_mode,
+                                 wt.a_scale_policy_id, force_f32, pref_domain);
+    }
     auto up = upload_raw_slice(dev, wt.dtype, wt.data, rows, cols, force_f32, pref_domain, quant_bf16_to_q8);
     if (up) up->tensor_scale *= wt.tensor_scale;
     return up;
@@ -231,6 +316,12 @@ StatusOr<WeightBuf> upload_row_slice(Device& dev, const WeightTensor& wt,
     const uint64_t cols = (wt.shape.size() >= 2) ? static_cast<uint64_t>(wt.shape.back()) : 1;
     const std::size_t row_bytes = dtype_nbytes(wt.dtype, static_cast<std::size_t>(cols));
     const auto* base = static_cast<const uint8_t*>(wt.data) + row_start * row_bytes;
+    if (wt.dtype == DType::I8 && wt.w8a8_act_mode != W8A8ActMode::None &&
+        wt.row_scales != nullptr && row_start + row_count <= wt.row_scale_count) {
+        return upload_w8a8_slice(dev, base, wt.row_scales + row_start, row_count, cols,
+                                 wt.tensor_scale, wt.act_scale, wt.w8a8_act_mode,
+                                 wt.a_scale_policy_id, force_f32);
+    }
     auto up = upload_raw_slice(dev, wt.dtype, base, row_count, cols, force_f32);
     if (up) up->tensor_scale = wt.tensor_scale;
     return up;
@@ -271,6 +362,13 @@ StatusOr<WeightBuf> upload_col_slice(Device& dev, const WeightTensor& wt,
                             src_bytes + r * src_row_bytes + col_byte_off, dst_row_bytes);
             }
         }
+        if (wt.dtype == DType::I8 && wt.w8a8_act_mode != W8A8ActMode::None &&
+            wt.row_scales != nullptr && wt.row_scale_count >= rows) {
+            // Column-sharded TP weights (o_proj, down_proj) retain the FULL row_scales[0..N) on every rank!
+            return upload_w8a8_slice(dev, packed.data(), wt.row_scales, rows, col_count,
+                                     wt.tensor_scale, wt.act_scale, wt.w8a8_act_mode,
+                                     wt.a_scale_policy_id, false);
+        }
         auto up = upload_raw_slice(dev, wt.dtype, packed.data(), rows, col_count, false);
         if (up) up->tensor_scale = wt.tensor_scale;
         return up;
@@ -298,7 +396,7 @@ StatusOr<WeightBuf> upload_tensor_with_npu_dmabuf(Device& gpu_dev, Device* npu_d
                                                   const WeightTensor& wt,
                                                   uint64_t& shared_counter,
                                                   bool prefer_cached_shared = false) {
-    if (!npu_dev || npu_dev == &gpu_dev) {
+    if (!npu_dev || npu_dev == &gpu_dev || wt.w8a8_act_mode != W8A8ActMode::None) {
         return upload_tensor(gpu_dev, wt, false,
                              prefer_cached_shared ? MemDomain::UnifiedShared : MemDomain::DeviceLocal);
     }

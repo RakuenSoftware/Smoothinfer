@@ -684,21 +684,25 @@ struct Tp2TrunkRunner {
                 }
                 if (!fused_qkvg_done) {
                     if (!(st = devs[r]->op_gemm(*streams[r], *norm_b[r], *lw.wq.buf, **qb,
-                                                {.M = seq_q, .N = sq_dim, .K = H, .trans_b = true, .alpha = lw.wq.tensor_scale, .b_dtype = lw.wq.dtype, .reuse_a_preq = true}))) return st;
+                                                make_gemm_params(lw.wq, seq_q, sq_dim, H, true)))) return st;
+                    m.record_gemm_telemetry(*devs[r], lw.wq, seq_q);
                     if (lw.attn_gate.buf) {
                         auto qgate = m.ensure_scratch(*devs[r], scs[r]->q_gate, static_cast<std::size_t>(seq_q) * sq_dim * sizeof(float));
                         if (!qgate) return qgate.status();
                         if (!(st = devs[r]->op_gemm(*streams[r], *norm_b[r], *lw.attn_gate.buf, **qgate,
-                                                    {.M = seq_q, .N = sq_dim, .K = H, .trans_b = true, .alpha = lw.attn_gate.tensor_scale, .b_dtype = lw.attn_gate.dtype, .reuse_a_preq = true}))) return st;
+                                                    make_gemm_params(lw.attn_gate, seq_q, sq_dim, H, true)))) return st;
+                        m.record_gemm_telemetry(*devs[r], lw.attn_gate, seq_q);
                     }
                 }
             }
             if (!fused_qkvg_done && kv_src_l < 0) {
                 if (!(st = devs[r]->op_gemm(*streams[r], *norm_b[r], *lw.wk.buf, *k_ptr,
-                                            {.M = seq_q, .N = skv_dim, .K = H, .trans_b = true, .alpha = lw.wk.tensor_scale, .b_dtype = lw.wk.dtype, .reuse_a_preq = true}))) return st;
+                                            make_gemm_params(lw.wk, seq_q, skv_dim, H, true)))) return st;
+                m.record_gemm_telemetry(*devs[r], lw.wk, seq_q);
                 if (!lw.attn_k_eq_v) {
                     if (!(st = devs[r]->op_gemm(*streams[r], *norm_b[r], *lw.wv.buf, *v_ptr,
-                                                {.M = seq_q, .N = skv_dim, .K = H, .trans_b = true, .alpha = lw.wv.tensor_scale, .b_dtype = lw.wv.dtype, .reuse_a_preq = true}))) return st;
+                                                make_gemm_params(lw.wv, seq_q, skv_dim, H, true)))) return st;
+                    m.record_gemm_telemetry(*devs[r], lw.wv, seq_q);
                 }
             }
             if (lw.bq.buf && !(st = devs[r]->op_bias_add(*streams[r], *lw.bq.buf, **qb, {.rows = seq_q, .cols = sq_dim}))) return st;
@@ -790,7 +794,8 @@ struct Tp2TrunkRunner {
                                               .emit_f16_preq = wo_f16_preq,
                                               .emit_q8_preq = wo_q8_preq}))) return st;
             if (!(st = devs[r]->op_gemm(*streams[r], **ao, *lw.wo.buf, *proj_out[r],
-                                        {.M = seq_q, .N = H, .K = sq_dim, .trans_b = true, .alpha = lw.wo.tensor_scale, .b_dtype = lw.wo.dtype, .reuse_a_preq = (wo_f16_preq || wo_q8_preq)}))) return st;
+                                        make_gemm_params(lw.wo, seq_q, H, sq_dim, (wo_f16_preq || wo_q8_preq))))) return st;
+            m.record_gemm_telemetry(*devs[r], lw.wo, seq_q);
         }
         const bool fuse_attn_shc = (m.cfg_.is_hc() && m.cfg_.hc_static && !lws[0]->post_attn_norm.buf);
         const bool fuse_attn_dhc = (m.cfg_.is_hc() && !m.cfg_.hc_static && !lws[0]->post_attn_norm.buf &&
@@ -1139,9 +1144,11 @@ struct Tp2TrunkRunner {
                     }
                     if (!multi_gu) {
                         if (!(st = devs[r]->op_gemm(*streams[r], *ffn_norm_b[r], *lw.ffn_gate.buf, **gb,
-                                                    {.M = seq_q, .N = ff, .K = H, .trans_b = true, .alpha = lw.ffn_gate.tensor_scale, .b_dtype = lw.ffn_gate.dtype, .reuse_a_preq = ffn_prenorm_done}))) return st;
+                                                    make_gemm_params(lw.ffn_gate, seq_q, ff, H, ffn_prenorm_done)))) return st;
+                        m.record_gemm_telemetry(*devs[r], lw.ffn_gate, seq_q);
                         if (!(st = devs[r]->op_gemm(*streams[r], *ffn_norm_b[r], *lw.ffn_up.buf, **ub,
-                                                    {.M = seq_q, .N = ff, .K = H, .trans_b = true, .alpha = lw.ffn_up.tensor_scale, .b_dtype = lw.ffn_up.dtype, .reuse_a_preq = true}))) return st;
+                                                    make_gemm_params(lw.ffn_up, seq_q, ff, H, true)))) return st;
+                        m.record_gemm_telemetry(*devs[r], lw.ffn_up, seq_q);
                     }
                     const bool silu_q8 = (seq_q <= 6u && is_q8_act_dt(lw.ffn_down.dtype) && (ff & 31u) == 0u);
                     if (!(st = devs[r]->op_silu_mul(*streams[r], **gb, **ub, **ab,
@@ -1154,7 +1161,8 @@ struct Tp2TrunkRunner {
                 if (!(st = m.run_relu_clamp_sqr(*devs[r], **ub, **ab, seq_q * ff))) return st;
             }
             if (!(st = devs[r]->op_gemm(*streams[r], **ab, *lw.ffn_down.buf, *down_b[r],
-                                        {.M = seq_q, .N = H, .K = ff, .trans_b = true, .alpha = lw.ffn_down.tensor_scale, .b_dtype = lw.ffn_down.dtype, .reuse_a_preq = true}))) return st;
+                                        make_gemm_params(lw.ffn_down, seq_q, H, ff, true)))) return st;
+            m.record_gemm_telemetry(*devs[r], lw.ffn_down, seq_q);
         }
         const bool fuse_ffn_shc = (m.cfg_.is_hc() && m.cfg_.hc_static && !lws[0]->post_ffn_norm.buf);
         const bool has_g4_ple_here = (g4_ple_all[0] && lws[0]->g4_ple_inp_gate.buf &&

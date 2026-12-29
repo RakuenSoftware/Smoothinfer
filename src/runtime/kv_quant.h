@@ -25,6 +25,7 @@ inline bool parse_kv_dtype(std::string_view s, KVDType& out) noexcept {
     if (s == "fp8"   || s == "FP8"   || s == "e4m3") { out = KVDType::FP8; return true; }
     if (s == "mxfp8" || s == "MXFP8" || s == "mx8")  { out = KVDType::MXFP8; return true; }
     if (s == "mxfp4" || s == "MXFP4" || s == "mx4")  { out = KVDType::MXFP4; return true; }
+    if (s == "q8-nvfp4" || s == "q8_nvfp4" || s == "Q8_NVFP4" || s == "Q8-NVFP4") { out = KVDType::Q8_NVFP4; return true; }
     return false;
 }
 
@@ -47,5 +48,31 @@ void kv_encode_heads(KVDType dt, const float* src, uint8_t* dst,
 // Note: for I4R, decodes into the rotated basis (if unrotate == false) or model basis (if true).
 void kv_decode_head(KVDType dt, const uint8_t* src, float* dst,
                     uint32_t head_dim, bool unrotate_i4r = false) noexcept;
+
+// X05 Four-Over-Six NVFP4 encoder: evaluates both amax/6 and amax/4 E4M3FN micro-scales per
+// 16-element block and selects the lower block MSE at zero extra storage bits.
+void kv_encode_nvfp4_heads_x05(const float* src, uint8_t* dst,
+                               uint32_t n_heads, uint32_t head_dim) noexcept;
+
+// Independent K/V encoders & decoders (support mixed KVDType::Q8_NVFP4 where K=I8, V=NVFP4+X05).
+void kv_encode_k_heads(KVDType dt, const float* src, uint8_t* dst,
+                       uint32_t n_heads, uint32_t head_dim) noexcept;
+void kv_encode_v_heads(KVDType dt, const float* src, uint8_t* dst,
+                       uint32_t n_heads, uint32_t head_dim) noexcept;
+void kv_decode_k_head(KVDType dt, const uint8_t* src, float* dst,
+                      uint32_t head_dim, bool unrotate_i4r = false) noexcept;
+void kv_decode_v_head(KVDType dt, const uint8_t* src, float* dst,
+                      uint32_t head_dim, bool unrotate_i4r = false) noexcept;
+
+// T03/X03 bounded post-RoPE diagonal K/Q equalization:
+// Computes t_k[d] in [1/cap, cap] and inv_t_k[d] = 1/t_k[d] so that K' = K * t_k and Q' = Q * inv_t_k
+// preserve Q'.K' == Q.K identically in float while suppressing K channel outliers before quantization.
+void kv_compute_kq_equalizer(const float* k_calib, const float* q_calib,
+                             uint32_t n_k_vecs, uint32_t n_q_vecs,
+                             uint32_t head_dim, float alpha, float cap,
+                             float* out_tk, float* out_inv_tk) noexcept;
+
+void kv_apply_diag_scale(const float* src, float* dst, const float* diag,
+                         uint32_t n_vecs, uint32_t head_dim) noexcept;
 
 } // namespace si

@@ -33,17 +33,20 @@ Status PagedKVCache::init(const ModelConfig& cfg, const PlacementPlan& plan, uin
         if (cfg.is_hy4_flash() || cfg.is_gdn_layer(phys) || cfg.layer_num_kv_heads(phys) == 0u || kv_source_[l] != l) continue;
         const uint32_t layer_hd = cfg.layer_hd(phys);
         layers_[l].head_dim = layer_hd;
-        const std::size_t head_stride = kv_head_stride_bytes(kv_dtype_, layer_hd);
+        const std::size_t k_head_stride = kv_k_head_stride_bytes(kv_dtype_, layer_hd);
+        const std::size_t v_head_stride = kv_v_head_stride_bytes(kv_dtype_, layer_hd);
         const uint32_t layer_kvh = cfg.layer_num_kv_heads(phys);
         const auto& lp = plan.layers[phys];
         if (!lp.tp_shards.empty()) {
             layers_[l].shards.reserve(lp.tp_shards.size());
             for (const auto& sh : lp.tp_shards) {
-                const std::size_t bytes =
-                    static_cast<std::size_t>(max_blocks_) * kBlockSize * sh.kv_head_count * head_stride;
-                auto k_or = sh.device->allocate(bytes, MemDomain::DeviceLocal);
+                const std::size_t k_bytes =
+                    static_cast<std::size_t>(max_blocks_) * kBlockSize * sh.kv_head_count * k_head_stride;
+                const std::size_t v_bytes =
+                    static_cast<std::size_t>(max_blocks_) * kBlockSize * sh.kv_head_count * v_head_stride;
+                auto k_or = sh.device->allocate(k_bytes, MemDomain::DeviceLocal);
                 if (!k_or) return k_or.status();
-                auto v_or = sh.device->allocate(bytes, MemDomain::DeviceLocal);
+                auto v_or = sh.device->allocate(v_bytes, MemDomain::DeviceLocal);
                 if (!v_or) return v_or.status();
                 layers_[l].shards.push_back(ShardKV{
                     .device = sh.device,
@@ -57,11 +60,13 @@ Status PagedKVCache::init(const ModelConfig& cfg, const PlacementPlan& plan, uin
             if (!dev) {
                 return Status::invalid_argument("Null attn_device in PlacementPlan at layer " + std::to_string(l));
             }
-            const std::size_t bytes =
-                static_cast<std::size_t>(max_blocks_) * kBlockSize * layer_kvh * head_stride;
-            auto k_or = dev->allocate(bytes, MemDomain::DeviceLocal);
+            const std::size_t k_bytes =
+                static_cast<std::size_t>(max_blocks_) * kBlockSize * layer_kvh * k_head_stride;
+            const std::size_t v_bytes =
+                static_cast<std::size_t>(max_blocks_) * kBlockSize * layer_kvh * v_head_stride;
+            auto k_or = dev->allocate(k_bytes, MemDomain::DeviceLocal);
             if (!k_or) return k_or.status();
-            auto v_or = dev->allocate(bytes, MemDomain::DeviceLocal);
+            auto v_or = dev->allocate(v_bytes, MemDomain::DeviceLocal);
             if (!v_or) return v_or.status();
             layers_[l].shards.push_back(ShardKV{
                 .device = dev,
@@ -124,8 +129,10 @@ Status PagedKVCache::append(uint32_t layer, uint32_t pos_offset, uint32_t seq_q,
 
     auto& lk = layers_[pl].shards[shard_idx];
     const uint32_t lhd = (layers_[pl].head_dim > 0u) ? layers_[pl].head_dim : head_dim_;
-    const std::size_t head_stride = kv_head_stride_bytes(kv_dtype_, lhd);
-    const std::size_t dst_token_bytes = static_cast<std::size_t>(lk.n_kv_heads) * head_stride;
+    const std::size_t k_head_stride = kv_k_head_stride_bytes(kv_dtype_, lhd);
+    const std::size_t v_head_stride = kv_v_head_stride_bytes(kv_dtype_, lhd);
+    const std::size_t dst_k_token_bytes = static_cast<std::size_t>(lk.n_kv_heads) * k_head_stride;
+    const std::size_t dst_v_token_bytes = static_cast<std::size_t>(lk.n_kv_heads) * v_head_stride;
 
     // Fast path: 100% on-device GPU/CPU KV quantize/rotate/store (zero host round-trip!)
     // Also accelerates single-token F32 appends by replacing 2 D2D memcpys with 1 kernel launch!
@@ -153,10 +160,10 @@ Status PagedKVCache::append(uint32_t layer, uint32_t pos_offset, uint32_t seq_q,
         st = v_new.device().copy_from_device(v_f32.data(), v_new, 0, src_bytes);
         if (!st) return st;
 
-        std::vector<uint8_t> k_enc(total_heads * head_stride);
-        std::vector<uint8_t> v_enc(total_heads * head_stride);
-        kv_encode_heads(kv_dtype_, k_f32.data(), k_enc.data(), static_cast<uint32_t>(total_heads), lhd);
-        kv_encode_heads(kv_dtype_, v_f32.data(), v_enc.data(), static_cast<uint32_t>(total_heads), lhd);
+        std::vector<uint8_t> k_enc(total_heads * k_head_stride);
+        std::vector<uint8_t> v_enc(total_heads * v_head_stride);
+        kv_encode_k_heads(kv_dtype_, k_f32.data(), k_enc.data(), static_cast<uint32_t>(total_heads), lhd);
+        kv_encode_v_heads(kv_dtype_, v_f32.data(), v_enc.data(), static_cast<uint32_t>(total_heads), lhd);
 
         uint32_t t = 0;
         while (t < seq_q) {
@@ -169,13 +176,14 @@ Status PagedKVCache::append(uint32_t layer, uint32_t pos_offset, uint32_t seq_q,
                 phys_blk = block_table_[log_blk];
             }
             const uint32_t run = std::min(seq_q - t, kBlockSize - blk_off);
-            const std::size_t dst_byte =
-                (static_cast<std::size_t>(phys_blk) * kBlockSize + blk_off) * dst_token_bytes;
-            const std::size_t src_byte = static_cast<std::size_t>(t) * dst_token_bytes;
-            const std::size_t chunk_bytes = static_cast<std::size_t>(run) * dst_token_bytes;
-            st = lk.device->copy_to_device(*lk.k_pool, dst_byte, k_enc.data() + src_byte, chunk_bytes);
+            const std::size_t tok_idx = static_cast<std::size_t>(phys_blk) * kBlockSize + blk_off;
+            st = lk.device->copy_to_device(*lk.k_pool, tok_idx * dst_k_token_bytes,
+                                           k_enc.data() + static_cast<std::size_t>(t) * dst_k_token_bytes,
+                                           static_cast<std::size_t>(run) * dst_k_token_bytes);
             if (!st) return st;
-            st = lk.device->copy_to_device(*lk.v_pool, dst_byte, v_enc.data() + src_byte, chunk_bytes);
+            st = lk.device->copy_to_device(*lk.v_pool, tok_idx * dst_v_token_bytes,
+                                           v_enc.data() + static_cast<std::size_t>(t) * dst_v_token_bytes,
+                                           static_cast<std::size_t>(run) * dst_v_token_bytes);
             if (!st) return st;
             t += run;
         }
@@ -242,49 +250,56 @@ Status PagedKVCache::copy_from(const PagedKVCache& src, uint32_t num_tokens,
         const auto& sl = src.layers_[l];
         auto& dl = layers_[l];
         const uint32_t lhd = (dl.head_dim > 0u) ? dl.head_dim : head_dim_;
-        const std::size_t src_stride = kv_head_stride_bytes(src.kv_dtype_, lhd);
-        const std::size_t dst_stride = kv_head_stride_bytes(kv_dtype_, lhd);
+        const std::size_t src_k_stride = kv_k_head_stride_bytes(src.kv_dtype_, lhd);
+        const std::size_t src_v_stride = kv_v_head_stride_bytes(src.kv_dtype_, lhd);
+        const std::size_t dst_k_stride = kv_k_head_stride_bytes(kv_dtype_, lhd);
+        const std::size_t dst_v_stride = kv_v_head_stride_bytes(kv_dtype_, lhd);
         if (sl.shards.size() == dl.shards.size() && kv_dtype_ == src.kv_dtype_) {
-            // Fast path: direct compressed wire transfer via TransferEngine (UMA / peer P2P / host-staged)
+            // Fast path: bit-preserving compressed wire transfer via TransferEngine (UMA / peer P2P / host-staged)
             for (std::size_t s = 0; s < dl.shards.size(); ++s) {
                 const auto& ss = sl.shards[s];
                 auto& ds = dl.shards[s];
                 if (ss.n_kv_heads != ds.n_kv_heads) {
                     return Status::invalid_argument("PagedKVCache::copy_from shard head count mismatch");
                 }
-                const std::size_t bytes =
-                    static_cast<std::size_t>(num_tokens) * ds.n_kv_heads * dst_stride;
+                const std::size_t k_bytes =
+                    static_cast<std::size_t>(num_tokens) * ds.n_kv_heads * dst_k_stride;
+                const std::size_t v_bytes =
+                    static_cast<std::size_t>(num_tokens) * ds.n_kv_heads * dst_v_stride;
                 st = ss.device->synchronize();
                 if (!st) return st;
-                st = TransferEngine::copy(*ss.device, *ss.k_pool, 0, *ds.device, *ds.k_pool, 0, bytes);
+                st = TransferEngine::copy(*ss.device, *ss.k_pool, 0, *ds.device, *ds.k_pool, 0, k_bytes);
                 if (!st) return st;
-                st = TransferEngine::copy(*ss.device, *ss.v_pool, 0, *ds.device, *ds.v_pool, 0, bytes);
+                st = TransferEngine::copy(*ss.device, *ss.v_pool, 0, *ds.device, *ds.v_pool, 0, v_bytes);
                 if (!st) return st;
-                total_bytes += 2u * bytes;
+                total_bytes += k_bytes + v_bytes;
             }
         } else {
             // Cross-dtype or cross-TP-shard conversion path: gather source heads -> F32 -> re-encode to dst
             const std::size_t total_heads = static_cast<std::size_t>(num_tokens) * n_kv_heads_;
-            std::vector<float> k_f32(total_heads * head_dim_);
-            std::vector<float> v_f32(total_heads * head_dim_);
+            std::vector<float> k_f32(total_heads * lhd);
+            std::vector<float> v_f32(total_heads * lhd);
 
             uint32_t head_off = 0;
             for (const auto& ss : sl.shards) {
-                const std::size_t shard_bytes =
-                    static_cast<std::size_t>(num_tokens) * ss.n_kv_heads * src_stride;
-                std::vector<uint8_t> k_raw(shard_bytes), v_raw(shard_bytes);
-                st = ss.device->copy_from_device(k_raw.data(), *ss.k_pool, 0, shard_bytes);
+                const std::size_t shard_k_bytes =
+                    static_cast<std::size_t>(num_tokens) * ss.n_kv_heads * src_k_stride;
+                const std::size_t shard_v_bytes =
+                    static_cast<std::size_t>(num_tokens) * ss.n_kv_heads * src_v_stride;
+                std::vector<uint8_t> k_raw(shard_k_bytes), v_raw(shard_v_bytes);
+                st = ss.device->copy_from_device(k_raw.data(), *ss.k_pool, 0, shard_k_bytes);
                 if (!st) return st;
-                st = ss.device->copy_from_device(v_raw.data(), *ss.v_pool, 0, shard_bytes);
+                st = ss.device->copy_from_device(v_raw.data(), *ss.v_pool, 0, shard_v_bytes);
                 if (!st) return st;
-                total_bytes += 2u * shard_bytes;
+                total_bytes += shard_k_bytes + shard_v_bytes;
 
                 for (uint32_t t = 0; t < num_tokens; ++t) {
                     for (uint32_t h = 0; h < ss.n_kv_heads; ++h) {
-                        const std::size_t src_idx = (static_cast<std::size_t>(t) * ss.n_kv_heads + h) * src_stride;
-                        const std::size_t dst_idx = (static_cast<std::size_t>(t) * n_kv_heads_ + (head_off + h)) * head_dim_;
-                        kv_decode_head(src.kv_dtype_, k_raw.data() + src_idx, k_f32.data() + dst_idx, head_dim_, true);
-                        kv_decode_head(src.kv_dtype_, v_raw.data() + src_idx, v_f32.data() + dst_idx, head_dim_, true);
+                        const std::size_t src_k_idx = (static_cast<std::size_t>(t) * ss.n_kv_heads + h) * src_k_stride;
+                        const std::size_t src_v_idx = (static_cast<std::size_t>(t) * ss.n_kv_heads + h) * src_v_stride;
+                        const std::size_t dst_idx = (static_cast<std::size_t>(t) * n_kv_heads_ + (head_off + h)) * lhd;
+                        kv_decode_k_head(src.kv_dtype_, k_raw.data() + src_k_idx, k_f32.data() + dst_idx, lhd, true);
+                        kv_decode_v_head(src.kv_dtype_, v_raw.data() + src_v_idx, v_f32.data() + dst_idx, lhd, true);
                     }
                 }
                 head_off += ss.n_kv_heads;
@@ -293,18 +308,18 @@ Status PagedKVCache::copy_from(const PagedKVCache& src, uint32_t num_tokens,
             head_off = 0;
             for (auto& ds : dl.shards) {
                 const std::size_t shard_heads = static_cast<std::size_t>(num_tokens) * ds.n_kv_heads;
-                std::vector<float> sk(shard_heads * head_dim_), sv(shard_heads * head_dim_);
+                std::vector<float> sk(shard_heads * lhd), sv(shard_heads * lhd);
                 for (uint32_t t = 0; t < num_tokens; ++t) {
                     for (uint32_t h = 0; h < ds.n_kv_heads; ++h) {
-                        const std::size_t g_idx = (static_cast<std::size_t>(t) * n_kv_heads_ + (head_off + h)) * head_dim_;
-                        const std::size_t l_idx = (static_cast<std::size_t>(t) * ds.n_kv_heads + h) * head_dim_;
-                        std::memcpy(sk.data() + l_idx, k_f32.data() + g_idx, head_dim_ * sizeof(float));
-                        std::memcpy(sv.data() + l_idx, v_f32.data() + g_idx, head_dim_ * sizeof(float));
+                        const std::size_t g_idx = (static_cast<std::size_t>(t) * n_kv_heads_ + (head_off + h)) * lhd;
+                        const std::size_t l_idx = (static_cast<std::size_t>(t) * ds.n_kv_heads + h) * lhd;
+                        std::memcpy(sk.data() + l_idx, k_f32.data() + g_idx, lhd * sizeof(float));
+                        std::memcpy(sv.data() + l_idx, v_f32.data() + g_idx, lhd * sizeof(float));
                     }
                 }
-                std::vector<uint8_t> k_enc(shard_heads * dst_stride), v_enc(shard_heads * dst_stride);
-                kv_encode_heads(kv_dtype_, sk.data(), k_enc.data(), static_cast<uint32_t>(shard_heads), head_dim_);
-                kv_encode_heads(kv_dtype_, sv.data(), v_enc.data(), static_cast<uint32_t>(shard_heads), head_dim_);
+                std::vector<uint8_t> k_enc(shard_heads * dst_k_stride), v_enc(shard_heads * dst_v_stride);
+                kv_encode_k_heads(kv_dtype_, sk.data(), k_enc.data(), static_cast<uint32_t>(shard_heads), lhd);
+                kv_encode_v_heads(kv_dtype_, sv.data(), v_enc.data(), static_cast<uint32_t>(shard_heads), lhd);
                 st = ds.device->copy_to_device(*ds.k_pool, 0, k_enc.data(), k_enc.size());
                 if (!st) return st;
                 st = ds.device->copy_to_device(*ds.v_pool, 0, v_enc.data(), v_enc.size());

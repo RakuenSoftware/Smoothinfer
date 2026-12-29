@@ -109,6 +109,43 @@ Status VulkanDevice::op_gemm(Stream&, const Buffer& a, const Buffer& b, Buffer& 
     }
     if (p.M == 0 || p.N == 0 || p.K == 0) return Status::ok();
     const uint64_t work = static_cast<uint64_t>(p.M) * p.N * p.K;
+
+    // 0. Stage 3 Native SmoothQuant W8A8 DP4A path (planar S8[N,K] + F32[N] row scales).
+    if (p.b_dtype == DType::I8 && p.w8a8_act_mode != W8A8ActMode::None) {
+        if (!p.b_row_scales || !p.trans_b) {
+            return Status::invalid_argument("vulkan W8A8 op_gemm requires trans_b=true and b_row_scales");
+        }
+        if (!has_dp4a_q8_ || pipe_gemm_w8a8_dp4a_[0].pipeline == VK_NULL_HANDLE ||
+            (p.K & 3u) != 0u || p.K > 131072u) {
+            return Status::unimplemented("vulkan W8A8 op_gemm requires DP4A and K%4==0 (K<=131072)");
+        }
+        if (Status qst = ensure_a_w8a8(a, p.M, p.K, p.w8a8_act_mode, p.a_static_scale, p.a_scale_policy_id); !qst) {
+            return qst;
+        }
+        struct W8A8Push {
+            uint32_t M, N, K, ldc, c_col_offset;
+            float alpha, beta;
+        } wpc{p.M, p.N, p.K, p.ldc, p.c_col_offset, p.alpha, p.beta};
+        if (has_wmma_i8_ && pipe_gemm_w8a8_wmma_[0].pipeline != VK_NULL_HANDLE &&
+            p.M >= 16u && (p.K & 63u) == 0u) {
+            const bool use128 = (p.M >= 96u) && (pipe_gemm_w8a8_wmma_[1].pipeline != VK_NULL_HANDLE);
+            const uint32_t bm = use128 ? 128u : 64u;
+            const uint32_t gx = (p.N + 127u) / 128u;
+            const uint32_t gy = (p.M + bm - 1u) / bm;
+            return dispatch_compute(pipe_gemm_w8a8_wmma_[use128 ? 1u : 0u],
+                                    {a_w8a8_buf_.get(), a_w8a8_s_buf_.get(), &b, p.b_row_scales, &c},
+                                    &wpc, sizeof(wpc), gx, gy, 1, 1u << 4, work);
+        }
+        const bool use_m16 = (p.M > 12u);
+        const uint32_t di = (p.M < 4u) ? 0u : ((p.M <= 8u) ? (p.M - 3u) : (use_m16 ? 7u : 6u));
+        const uint32_t cols_sg = (di == 0u) ? 2u : 4u;
+        const uint32_t rows_wg = moe_quant_wg_y() * cols_sg;
+        const uint32_t gx = (p.N + rows_wg - 1u) / rows_wg;
+        const uint32_t gy = (p.M < 4u) ? p.M : (use_m16 ? ((p.M + 15u) / 16u) : ((p.M <= 12u) ? 1u : ((p.M + 11u) / 12u)));
+        return dispatch_compute(pipe_gemm_w8a8_dp4a_[di],
+                                {a_w8a8_buf_.get(), a_w8a8_s_buf_.get(), &b, p.b_row_scales, &c},
+                                &wpc, sizeof(wpc), gy, gx, 1, 1u << 4, work);
+    }
     const uint32_t dt_code = shader_dtype_code(p.b_dtype);
     if (dt_code == 0xFFFFFFFFu) {
         return Status::unimplemented(std::string("vulkan op_gemm unsupported b_dtype: ") + dtype_name(p.b_dtype));
@@ -886,6 +923,49 @@ Status VulkanDevice::ensure_a_q8_1(const Buffer& a, std::size_t elems) {
     std::lock_guard<std::mutex> lock(queue_mutex_);
     cached_a_q8_src_ = vk_a;
     cached_a_q8_elems_ = elems;
+    return Status::ok();
+}
+
+Status VulkanDevice::ensure_a_w8a8(const Buffer& a, uint32_t M, uint32_t K,
+                                   W8A8ActMode mode, float static_scale, uint32_t policy_id) {
+    const std::size_t q_bytes = static_cast<std::size_t>(M) * K;
+    const std::size_t s_bytes = static_cast<std::size_t>(M) * sizeof(float);
+    uint32_t sbits = 0u;
+    std::memcpy(&sbits, &static_scale, sizeof(sbits));
+
+    if (!a_w8a8_buf_ || a_w8a8_buf_->size_bytes() < q_bytes ||
+        !a_w8a8_s_buf_ || a_w8a8_s_buf_->size_bytes() < s_bytes) {
+        if (Status st = ensure_buf(a_w8a8_buf_, q_bytes); !st) return st;
+        if (Status st = ensure_buf(a_w8a8_s_buf_, s_bytes); !st) return st;
+        std::lock_guard<std::mutex> lock(queue_mutex_);
+        cached_a_w8a8_src_ = VK_NULL_HANDLE;
+    }
+    const auto* av = dynamic_cast<const VulkanBuffer*>(&a);
+    const VkBuffer vk_a = av ? av->vk_buffer() : VK_NULL_HANDLE;
+    {
+        std::lock_guard<std::mutex> lock(queue_mutex_);
+        if (vk_a != VK_NULL_HANDLE && cached_a_w8a8_src_ == vk_a &&
+            cached_a_w8a8_m_ == M && cached_a_w8a8_k_ == K &&
+            cached_a_w8a8_mode_ == mode && cached_a_w8a8_policy_ == policy_id &&
+            cached_a_w8a8_sbits_ == sbits) {
+            return Status::ok();
+        }
+    }
+    struct QPush { uint32_t M, K, mode; float static_scale; } qpc{
+        M, K, static_cast<uint32_t>(mode), static_scale
+    };
+    if (Status qst = dispatch_compute(pipe_f32_to_w8a8_i8_,
+                                      {&a, a_w8a8_buf_.get(), a_w8a8_s_buf_.get()},
+                                      &qpc, sizeof(qpc), M, 1, 1, (1u << 1) | (1u << 2)); !qst) {
+        return qst;
+    }
+    std::lock_guard<std::mutex> lock(queue_mutex_);
+    cached_a_w8a8_src_ = vk_a;
+    cached_a_w8a8_m_ = M;
+    cached_a_w8a8_k_ = K;
+    cached_a_w8a8_mode_ = mode;
+    cached_a_w8a8_policy_ = policy_id;
+    cached_a_w8a8_sbits_ = sbits;
     return Status::ok();
 }
 

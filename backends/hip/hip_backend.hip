@@ -143,7 +143,8 @@ public:
         info_.supported_ops = OpBit::CoreM0 | OpBit::MoeRoute;
         info_.supported_quants = QuantBit::F32 | QuantBit::F16 | QuantBit::BF16 |
                                  QuantBit::FP8_E4M3 | QuantBit::I8 | QuantBit::MXFP4 | QuantBit::MXFP8 |
-                                 QuantBit::NVFP4 | QuantBit::NVFP4_SPLIT | QuantBit::AllGgml;
+                                 QuantBit::NVFP4 | QuantBit::NVFP4_SPLIT | QuantBit::W8A8_NATIVE |
+                                 QuantBit::AllGgml;
         if (info_.arch.rfind("gfx12", 0) == 0) {
             mma_kind_ = si::gpu::GpuMmaKind::Rdna4Wmma;
         } else if (info_.arch.rfind("gfx11", 0) == 0) {
@@ -1725,6 +1726,60 @@ public:
     Status op_gemm(Stream& s_arg, const Buffer& a, const Buffer& b, Buffer& c, const GemmParams& p) override {
         if (p.M == 0 || p.N == 0 || p.K == 0) return Status::ok();
         (void)hipSetDevice(dev_id_);
+        if (p.b_dtype == DType::I8 && p.w8a8_act_mode != W8A8ActMode::None) {
+            if (!p.b_row_scales || !p.trans_b) {
+                return Status::invalid_argument("hip W8A8 op_gemm requires trans_b=true and b_row_scales");
+            }
+            hipStream_t hs_run = static_cast<HipStream&>(s_arg).handle();
+            const std::size_t q_bytes = static_cast<std::size_t>(p.M) * p.K;
+            const std::size_t s_bytes = static_cast<std::size_t>(p.M) * sizeof(float);
+            if (!w8a8_a_i8_ || w8a8_a_i8_->size_bytes() < q_bytes) {
+                auto qb = allocate(q_bytes, MemDomain::DeviceLocal);
+                if (!qb) return qb.status();
+                w8a8_a_i8_ = std::move(*qb);
+                w8a8_a_src_ = nullptr;
+            }
+            if (!w8a8_a_sc_ || w8a8_a_sc_->size_bytes() < s_bytes) {
+                auto sb = allocate(s_bytes, MemDomain::DeviceLocal);
+                if (!sb) return sb.status();
+                w8a8_a_sc_ = std::move(*sb);
+                w8a8_a_src_ = nullptr;
+            }
+            uint32_t sbits = 0u;
+            std::memcpy(&sbits, &p.a_static_scale, sizeof(sbits));
+            const void* a_ptr = a.native_handle();
+            const bool cache_hit = p.reuse_a_preq && w8a8_a_src_ == a_ptr &&
+                                   w8a8_a_m_ == p.M && w8a8_a_k_ == p.K &&
+                                   w8a8_a_mode_ == p.w8a8_act_mode &&
+                                   w8a8_a_policy_ == p.a_scale_policy_id &&
+                                   w8a8_a_sbits_ == sbits;
+            auto* aq_ptr = static_cast<int8_t*>(w8a8_a_i8_->native_handle());
+            auto* as_ptr = static_cast<float*>(w8a8_a_sc_->native_handle());
+            if (!cache_hit) {
+                si::gpu::launch_w8a8_quantize_a(hs_run, static_cast<const float*>(a_ptr),
+                                                aq_ptr, as_ptr, p.M, p.K,
+                                                p.w8a8_act_mode, p.a_static_scale);
+                if (c.native_handle() != a_ptr) {
+                    w8a8_a_src_ = a_ptr;
+                    w8a8_a_m_ = p.M;
+                    w8a8_a_k_ = p.K;
+                    w8a8_a_mode_ = p.w8a8_act_mode;
+                    w8a8_a_policy_ = p.a_scale_policy_id;
+                    w8a8_a_sbits_ = sbits;
+                }
+            }
+            const bool use_rdna3_wmma = (mma_kind_ == si::gpu::GpuMmaKind::Rdna3Wmma);
+            if (!si::gpu::launch_w8a8_gemm(hs_run, aq_ptr, as_ptr,
+                                           static_cast<const int8_t*>(b.native_handle()),
+                                           static_cast<const float*>(p.b_row_scales->native_handle()),
+                                           static_cast<float*>(c.native_handle()),
+                                           p.M, p.N, p.K, p.ldc, p.c_col_offset,
+                                           p.alpha, p.beta, use_rdna3_wmma)) {
+                return Status::unimplemented("hip W8A8 op_gemm unsupported K (>131072)");
+            }
+            preq_invalidate(c.native_handle());
+            return check_launch();
+        }
         if (p.b_dtype == DType::F32) {
             if (p.ldc != 0u && p.ldc != p.N) {
                 return Status::unimplemented("hip op_gemm ldc unsupported for F32");
@@ -2005,7 +2060,7 @@ public:
             if (capturing_graph_ || span >= 1u) {
                 const uint32_t gqa = (p.n_kv_heads > 0u && (p.n_heads % p.n_kv_heads) == 0u) ? (p.n_heads / p.n_kv_heads) : 1u;
                 const bool can_gqa = (gqa >= 1u && gqa <= 16u && (p.seq_q == 1u || p.causal) &&
-                                      (kv_dt == 0u || kv_dt == 1u || kv_dt == 2u || (kv_dt >= 5u && kv_dt <= 8u)) &&
+                                      (kv_dt == 0u || kv_dt == 1u || kv_dt == 2u || (kv_dt >= 5u && kv_dt <= 9u)) &&
                                       (p.head_dim == 64u || p.head_dim == 128u || p.head_dim == 256u || p.head_dim == 512u));
                 const uint32_t max_sp = (can_gqa && p.n_kv_heads > 4u) ? 8u
                                       : ((can_gqa && p.seq_q == 1u && p.n_kv_heads <= 4u && kv_dt >= 5u && !capturing_graph_) ? 24u : 16u);
@@ -2076,7 +2131,8 @@ public:
                         else if (kv_dt == 5u) launch_gqa.template operator()<HD_V, 5u>();
                         else if (kv_dt == 6u) launch_gqa.template operator()<HD_V, 6u>();
                         else if (kv_dt == 7u) launch_gqa.template operator()<HD_V, 7u>();
-                        else                  launch_gqa.template operator()<HD_V, 8u>();
+                        else if (kv_dt == 8u) launch_gqa.template operator()<HD_V, 8u>();
+                        else                  launch_gqa.template operator()<HD_V, 9u>();
                     };
                     if (p.head_dim == 64u) disp_dt.template operator()<64u>();
                     else if (p.head_dim == 128u) disp_dt.template operator()<128u>();
@@ -2150,7 +2206,7 @@ public:
         //   - CDNA3/4 (gfx942/gfx950): native FP8/FP4 MFMA
         const bool is_cdna_fp8 = (mma_kind_ == si::gpu::GpuMmaKind::CdnaMfma &&
                                   (info_.arch == "gfx942" || info_.arch == "gfx950"));
-        if (p.seq_q >= 1u && (kv_dt >= 5u && kv_dt <= 8u) &&
+        if (p.seq_q >= 1u && ((kv_dt >= 5u && kv_dt <= 8u) || (kv_dt == 9u && mma_kind_ == si::gpu::GpuMmaKind::Rdna3Wmma)) &&
             (p.head_dim == 64u || p.head_dim == 128u || p.head_dim == 256u || p.head_dim == 512u) &&
             (mma_kind_ == si::gpu::GpuMmaKind::Rdna3Wmma ||
              mma_kind_ == si::gpu::GpuMmaKind::Rdna4Wmma || is_cdna_fp8)) {
@@ -2196,7 +2252,26 @@ public:
                 if      (kv_dt == 5u) launch_fp_pre.template operator()<HD_V, 5u>();
                 else if (kv_dt == 6u) launch_fp_pre.template operator()<HD_V, 6u>();
                 else if (kv_dt == 7u) launch_fp_pre.template operator()<HD_V, 7u>();
-                else                  launch_fp_pre.template operator()<HD_V, 8u>();
+                else if (kv_dt == 8u) launch_fp_pre.template operator()<HD_V, 8u>();
+                else if (mma_kind_ == si::gpu::GpuMmaKind::Rdna3Wmma) {
+                    if (scale > 0.25f) {
+                        si::gpu::k_attention_prefill_wmma_i8_rdna<HD_V, 9u, true><<<grd, blk_sz, 0, stream_->handle()>>>(
+                            static_cast<const float*>(q.native_handle()),
+                            static_cast<const uint32_t*>(k.native_handle()),
+                            static_cast<const uint32_t*>(v.native_handle()),
+                            static_cast<float*>(out.native_handle()),
+                            p.seq_q, p.seq_kv, p.n_heads, p.n_kv_heads,
+                            p.pos_offset, scale, p.causal ? 1u : 0u, p.sliding_window, p.logit_softcap);
+                    } else {
+                        si::gpu::k_attention_prefill_wmma_i8_rdna<HD_V, 9u, false><<<grd, blk_sz, 0, stream_->handle()>>>(
+                            static_cast<const float*>(q.native_handle()),
+                            static_cast<const uint32_t*>(k.native_handle()),
+                            static_cast<const uint32_t*>(v.native_handle()),
+                            static_cast<float*>(out.native_handle()),
+                            p.seq_q, p.seq_kv, p.n_heads, p.n_kv_heads,
+                            p.pos_offset, scale, p.causal ? 1u : 0u, p.sliding_window, p.logit_softcap);
+                    }
+                }
             };
             if      (p.head_dim == 64u)  disp_fp_dt.template operator()<64u>();
             else if (p.head_dim == 128u) disp_fp_dt.template operator()<128u>();
@@ -5309,15 +5384,25 @@ private:
     BufferPtr bf16_act_;
     BufferPtr moe_x_f16_;
     BufferPtr hc_q8_act_;
+    BufferPtr w8a8_a_i8_;
+    BufferPtr w8a8_a_sc_;
+    const void* w8a8_a_src_ = nullptr;
+    uint32_t w8a8_a_m_ = 0u;
+    uint32_t w8a8_a_k_ = 0u;
+    W8A8ActMode w8a8_a_mode_ = W8A8ActMode::None;
+    uint32_t w8a8_a_policy_ = 0u;
+    uint32_t w8a8_a_sbits_ = 0u;
 
     void preq_invalidate(const void* p) noexcept {
         if (!p) return;
         for (auto& s : preq_) {
             if (s.a == p) s.kind = 0u;
         }
+        if (w8a8_a_src_ == p) w8a8_a_src_ = nullptr;
     }
     void preq_invalidate_all() noexcept {
         for (auto& s : preq_) s.kind = 0u;
+        w8a8_a_src_ = nullptr;
     }
     PreqSlot* preq_find(const void* a, uint32_t m, uint32_t k, uint8_t kind) noexcept {
         if (!a || kind == 0u) return nullptr;

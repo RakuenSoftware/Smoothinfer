@@ -1181,7 +1181,9 @@ struct StandardAttnRunner {
             if (!(st = self.run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, norm_buf, lw.wq, *q_buf, seq_q, Q_dim, H))) return st;
         } else {
             const bool stream_qkv_gpu =
-                (adev.info().kind == DeviceKind::Cpu && self.dense_prefill_gpu_ != nullptr &&
+                (lw.wq.w8a8_act_mode == W8A8ActMode::None && lw.wk.w8a8_act_mode == W8A8ActMode::None &&
+                 lw.wv.w8a8_act_mode == W8A8ActMode::None &&
+                 adev.info().kind == DeviceKind::Cpu && self.dense_prefill_gpu_ != nullptr &&
                  seq_q >= dense_gpu_stream_min_m() && !self.active_lora_ &&
                  (H & 63u) == 0u && Q_dim >= 256u &&
                  dtype_supports_dense_gpu_stream(lw.wq.dtype) &&
@@ -1207,6 +1209,21 @@ struct StandardAttnRunner {
                         fused_qkv_done = true;
                     }
                 }
+                if (!fused_qkv_done && !disable_multi && seq_q >= 1u && lw.has_own_kv && !lw.attn_k_eq_v &&
+                    lw.wq.dtype == DType::I8 && lw.wk.dtype == DType::I8 && lw.wv.dtype == DType::I8 &&
+                    lw.wq.w8a8_act_mode != W8A8ActMode::None && lw.wk.w8a8_act_mode != W8A8ActMode::None &&
+                    lw.wv.w8a8_act_mode != W8A8ActMode::None &&
+                    lw.wq.w8_row_scales && lw.wk.w8_row_scales && lw.wv.w8_row_scales) {
+                    const Device::GemmMultiOut mouts[3] = {
+                        {lw.wq.buf.get(), q_buf.get(), Q_dim, 0u, Q_dim, DType::I8, lw.wq.tensor_scale, 0.0f,
+                         lw.wq.w8_row_scales.get(), lw.wq.a_static_scale, lw.wq.w8a8_act_mode, lw.wq.a_scale_policy_id},
+                        {lw.wk.buf.get(), k_buf.get(), layer_kv_dim, 0u, layer_kv_dim, DType::I8, lw.wk.tensor_scale, 0.0f,
+                         lw.wk.w8_row_scales.get(), lw.wk.a_static_scale, lw.wk.w8a8_act_mode, lw.wk.a_scale_policy_id},
+                        {lw.wv.buf.get(), v_buf.get(), layer_kv_dim, 0u, layer_kv_dim, DType::I8, lw.wv.tensor_scale, 0.0f,
+                         lw.wv.w8_row_scales.get(), lw.wv.a_static_scale, lw.wv.w8a8_act_mode, lw.wv.a_scale_policy_id},
+                    };
+                    fused_qkv_done = adev.op_gemm_multi(as, norm_buf, mouts, 3u, seq_q, H).is_ok();
+                }
                 if (!fused_qkv_done && !disable_multi && seq_q >= 1u && seq_q <= 12u && lw.has_own_kv && !lw.attn_k_eq_v &&
                     lw.wq.dtype == DType::Q8_0 && lw.wk.dtype == DType::Q8_0 && lw.wv.dtype == DType::Q8_0) {
                     const Device::GemmMultiOut mouts[3] = {
@@ -1216,10 +1233,19 @@ struct StandardAttnRunner {
                     };
                     fused_qkv_done = adev.op_gemm_multi(as, norm_buf, mouts, 3u, seq_q, H).is_ok();
                 }
-                if (!fused_qkv_done && lw.wq.tensor_scale == 1.0f && lw.wk.tensor_scale == 1.0f && lw.wv.tensor_scale == 1.0f) {
+                if (!fused_qkv_done && lw.wq.w8a8_act_mode == W8A8ActMode::None &&
+                    lw.wk.w8a8_act_mode == W8A8ActMode::None && lw.wv.w8a8_act_mode == W8A8ActMode::None &&
+                    lw.wq.tensor_scale == 1.0f && lw.wk.tensor_scale == 1.0f && lw.wv.tensor_scale == 1.0f) {
                     fused_qkv_done = adev.op_fused_qkv(as, norm_buf, *lw.wq.buf, *lw.wk.buf, *lw.wv.buf,
                                                        *q_buf, *k_buf, *v_buf, seq_q, Q_dim, layer_kv_dim, H,
                                                        lw.wq.dtype, lw.wk.dtype, lw.wv.dtype).is_ok();
+                }
+                if (fused_qkv_done) {
+                    self.record_gemm_telemetry(adev, lw.wq, seq_q);
+                    if (lw.has_own_kv) {
+                        self.record_gemm_telemetry(adev, lw.wk, seq_q);
+                        if (!lw.attn_k_eq_v) self.record_gemm_telemetry(adev, lw.wv, seq_q);
+                    }
                 }
             }
             if (!fused_qkv_done) {
@@ -1378,8 +1404,10 @@ struct StandardAttnRunner {
         Stream& gs = gdev.default_stream();
         auto& gsc = self.scratch_for(gdev);
         const std::size_t q_bytes = static_cast<std::size_t>(seq_q) * Q_dim * sizeof(float);
-        const std::size_t kv_bytes = static_cast<std::size_t>(seq_kv) * layer_kvh *
-                                     kv_head_stride_bytes(self.kv_cache_.kv_dtype(), layer_hd);
+        const std::size_t k_bytes = static_cast<std::size_t>(seq_kv) * layer_kvh *
+                                    kv_k_head_stride_bytes(self.kv_cache_.kv_dtype(), layer_hd);
+        const std::size_t v_bytes = static_cast<std::size_t>(seq_kv) * layer_kvh *
+                                    kv_v_head_stride_bytes(self.kv_cache_.kv_dtype(), layer_hd);
         const bool can_fuse_wo = !q_gate_buf && !self.active_lora_ &&
                                  H >= 256u && (Q_dim & 63u) == 0u &&
                                  dtype_supports_dense_gpu_stream(lw.wo.dtype) &&
@@ -1389,8 +1417,8 @@ struct StandardAttnRunner {
         std::size_t need_new = 0u;
         if (!gsc.q        || gsc.q->size_bytes()        < q_bytes)  need_new += q_bytes;
         if (!gsc.attn_out || gsc.attn_out->size_bytes() < q_bytes)  need_new += q_bytes;
-        if (!self.dense_attn_k_ || self.dense_attn_k_->size_bytes() < kv_bytes) need_new += kv_bytes;
-        if (!self.dense_attn_v_ || self.dense_attn_v_->size_bytes() < kv_bytes) need_new += kv_bytes;
+        if (!self.dense_attn_k_ || self.dense_attn_k_->size_bytes() < k_bytes) need_new += k_bytes;
+        if (!self.dense_attn_v_ || self.dense_attn_v_->size_bytes() < v_bytes) need_new += v_bytes;
         if (can_fuse_wo) {
             if (!self.dense_stream_stage_[0] || self.dense_stream_stage_[0]->size_bytes() < wo_bytes) need_new += wo_bytes;
             if (!gsc.proj_out || gsc.proj_out->size_bytes() < p_bytes) need_new += p_bytes;
@@ -1400,8 +1428,8 @@ struct StandardAttnRunner {
         if (free_vram < need_new + kHeadroom) return Status::ok();
         if (!ensure_gpu_buf(gdev, gsc.q, q_bytes) ||
             !ensure_gpu_buf(gdev, gsc.attn_out, q_bytes) ||
-            !ensure_gpu_buf(gdev, self.dense_attn_k_, kv_bytes) ||
-            !ensure_gpu_buf(gdev, self.dense_attn_v_, kv_bytes)) {
+            !ensure_gpu_buf(gdev, self.dense_attn_k_, k_bytes) ||
+            !ensure_gpu_buf(gdev, self.dense_attn_v_, v_bytes)) {
             return Status::ok();
         }
         if (can_fuse_wo &&
@@ -1411,8 +1439,8 @@ struct StandardAttnRunner {
         }
 
         Status gst = gdev.copy_to_device_async(gs, *gsc.q, 0u, q_buf->host_ptr(), q_bytes);
-        if (gst) gst = gdev.copy_to_device_async(gs, *self.dense_attn_k_, 0u, self.kv_cache_.k_buffer(kv_slot).host_ptr(), kv_bytes);
-        if (gst) gst = gdev.copy_to_device_async(gs, *self.dense_attn_v_, 0u, self.kv_cache_.v_buffer(kv_slot).host_ptr(), kv_bytes);
+        if (gst) gst = gdev.copy_to_device_async(gs, *self.dense_attn_k_, 0u, self.kv_cache_.k_buffer(kv_slot).host_ptr(), k_bytes);
+        if (gst) gst = gdev.copy_to_device_async(gs, *self.dense_attn_v_, 0u, self.kv_cache_.v_buffer(kv_slot).host_ptr(), v_bytes);
         if (gst && can_fuse_wo) {
             const bool p_wo = self.pin_dense_host_once(gdev, lw.wo.buf->host_ptr(), wo_bytes);
             gst = gdev.copy_to_device_bg_async(*self.dense_stream_stage_[0], 0u, lw.wo.buf->host_ptr(), wo_bytes, 0u, p_wo);

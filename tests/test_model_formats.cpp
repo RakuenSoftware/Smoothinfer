@@ -6164,7 +6164,16 @@ int main() {
                 if (!si::dequantize_row(si::DType::F16, t->data, out.data(), static_cast<uint32_t>(n))) return false;
                 return std::fabs(out[0] - exp0) < 1e-2f && std::fabs(out[n - 1] - exp_last) < 1e-2f;
             };
-            SI_CHECK(check_f16("w8.weight", 4u, 5.0f, -20.0f));
+            // Stage 2 native W8A8: 2D symmetric I8 + 0-D scalar weight_scale stays zero-copy I8 + F32[N] row_scales
+            {
+                const auto* wt8 = (*ar)->find_tensor("w8.weight");
+                SI_CHECK(wt8 != nullptr && wt8->dtype == si::DType::I8 &&
+                         wt8->w8a8_act_mode == si::W8A8ActMode::DynamicPerToken &&
+                         wt8->row_scales != nullptr && wt8->row_scale_count == 2u);
+                const auto* i8d = static_cast<const int8_t*>(wt8->data);
+                SI_CHECK(std::fabs(static_cast<float>(i8d[0]) * wt8->row_scales[0] - 5.0f) < 1e-4f);
+                SI_CHECK(std::fabs(static_cast<float>(i8d[3]) * wt8->row_scales[1] - (-20.0f)) < 1e-4f);
+            }
             SI_CHECK(check_f16("fp8.weight", 8u, 3.0f, 3.0f));
             SI_CHECK(check_f16("qnt.weight", 4u, 4.0f, -21.0f)); // 10*0.5 - 1 = 4, -40*0.5 - 1 = -21
             SI_CHECK(check_f16("bn.weight", 16u, 2.0f, 2.0f));

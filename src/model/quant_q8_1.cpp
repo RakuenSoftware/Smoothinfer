@@ -1124,8 +1124,8 @@ float vec_dot_nvfp4_split_q8_1(const BlockQ8_1* a_q8, const void* b_row, uint32_
 
 #if SI_QUANT_X86_64 && (defined(__GNUC__) || defined(__clang__))
 #define SI_DEF_NVFP4_4X4(FN_BLK, FN_SPLIT, TARGET_ATTR, DP_EXPR) \
-__attribute__((target(TARGET_ATTR))) \
-[[maybe_unused]] static void FN_BLK(const BlockQ8_1* const a_rows[4], uint32_t m_cnt, uint32_t nb64, \
+[[maybe_unused]] __attribute__((target(TARGET_ATTR))) \
+static void FN_BLK(const BlockQ8_1* const a_rows[4], uint32_t m_cnt, uint32_t nb64, \
                    const void* r0, const void* r1, const void* r2, const void* r3, float out[4][4]) noexcept { \
     const auto* b0 = static_cast<const BlockNVFP4*>(r0); \
     const auto* b1 = static_cast<const BlockNVFP4*>(r1); \

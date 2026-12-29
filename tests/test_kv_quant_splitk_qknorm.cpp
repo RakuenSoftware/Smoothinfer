@@ -722,8 +722,14 @@ int main() {
                     check(dec_diff < 5e-3f, "s6 decode direct-int parity");
                     check(pre_diff < 0.025f, "s6 prefill direct-wmma parity");
 
-                    // 6d. Draft-verify M=6 with sliding window + softcap (at hd=128)
+                    // 6d. Draft-verify M=6 with sliding window + softcap AND non-multiple-of-32 causal M=65 (at hd=128)
                     if (hd6 == 128u) {
+                        std::vector<float> q_65(65u * nh6 * hd6);
+                        std::memcpy(q_65.data(), q_pre.data(), 64u * nh6 * hd6 * 4);
+                        std::memcpy(q_65.data() + 64u * nh6 * hd6, q_dec.data(), nh6 * hd6 * 4);
+                        auto cpu_65 = run_attn_dev(cpu, dt, 65u, q_65, ke, ve, 0u, 0.0f);
+                        auto gpu_65 = run_attn_dev(gdev, dt, 65u, q_65, ke, ve, 0u, 0.0f);
+                        check(max_abs_diff(cpu_65, gpu_65) < 0.025f, "s6 non-mult32 M=65 causal prefill parity");
                         std::vector<float> q_v6(6u * nh6 * hd6);
                         std::memcpy(q_v6.data(), q_pre.data(), q_v6.size() * 4);
                         auto cpu_v6 = run_attn_dev(cpu, dt, 6u, q_v6, ke, ve, 64u, 30.0f);

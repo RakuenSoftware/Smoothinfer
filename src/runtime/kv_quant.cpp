@@ -486,4 +486,138 @@ void kv_decode_head(KVDType dt, const uint8_t* src, float* dst,
     }
 }
 
+
+void kv_encode_nvfp4_heads_x05(const float* src, uint8_t* dst,
+                               uint32_t n_heads, uint32_t head_dim) noexcept {
+    static constexpr float kFp4Lut[16] = {
+        0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
+       -0.0f,-0.5f,-1.0f,-1.5f,-2.0f,-3.0f,-4.0f,-6.0f
+    };
+    const std::size_t stride = kv_head_stride_bytes(KVDType::NVFP4, head_dim);
+    const uint32_t n_blks = (head_dim + 15u) >> 4u;
+    const std::size_t sc_bytes = (static_cast<std::size_t>(n_blks) + 3u) & ~std::size_t(3u);
+    for (uint32_t h = 0; h < n_heads; ++h) {
+        const float* sp = src + static_cast<std::size_t>(h) * head_dim;
+        uint8_t* dp = dst + static_cast<std::size_t>(h) * stride;
+        std::memset(dp, 0, stride);
+
+        float head_amax = 0.0f;
+        for (uint32_t d = 0; d < head_dim; ++d) head_amax = std::max(head_amax, std::fabs(sp[d]));
+        const float head_scale = (head_amax > 0.0f) ? (head_amax / (6.0f * 448.0f)) : 0.0f;
+        std::memcpy(dp, &head_scale, sizeof(float));
+        if (head_scale == 0.0f) continue;
+
+        uint8_t* sc_p  = dp + 4;
+        uint8_t* dat_p = dp + 4 + sc_bytes;
+        const float inv_head_6 = 1.0f / (6.0f * head_scale);
+        const float inv_head_4 = 1.0f / (4.0f * head_scale);
+        for (uint32_t b = 0; b < n_blks; ++b) {
+            const uint32_t d0 = b << 4u;
+            const uint32_t d1 = std::min(d0 + 16u, head_dim);
+            float blk_amax = 0.0f;
+            for (uint32_t d = d0; d < d1; ++d) blk_amax = std::max(blk_amax, std::fabs(sp[d]));
+            const uint8_t sc6 = f32_to_fp8_e4m3_pos(blk_amax * inv_head_6);
+            const uint8_t sc4 = f32_to_fp8_e4m3_pos(blk_amax * inv_head_4);
+            uint8_t best_sc = sc6;
+            if (sc4 != sc6 && blk_amax > 0.0f) {
+                const float e6 = head_scale * fp8_e4m3_pos_to_f32(sc6);
+                const float e4 = head_scale * fp8_e4m3_pos_to_f32(sc4);
+                const float i6 = (e6 > 0.0f) ? (1.0f / e6) : 0.0f;
+                const float i4 = (e4 > 0.0f) ? (1.0f / e4) : 0.0f;
+                float mse6 = 0.0f, mse4 = 0.0f;
+                for (uint32_t d = d0; d < d1; ++d) {
+                    const float x = sp[d];
+                    const float r6 = kFp4Lut[f32_to_fp4_e2m1(x * i6)] * e6 - x;
+                    const float r4 = kFp4Lut[f32_to_fp4_e2m1(x * i4)] * e4 - x;
+                    mse6 += r6 * r6;
+                    mse4 += r4 * r4;
+                }
+                if (mse4 < mse6 * 0.9999f) best_sc = sc4;
+            }
+            sc_p[b] = best_sc;
+            const float eff_s = head_scale * fp8_e4m3_pos_to_f32(best_sc);
+            const float inv_s = (eff_s > 0.0f) ? (1.0f / eff_s) : 0.0f;
+            for (uint32_t d = d0; d < d1; ++d) {
+                const uint32_t nib = f32_to_fp4_e2m1(sp[d] * inv_s);
+                dat_p[d >> 1u] |= static_cast<uint8_t>((nib & 0x0Fu) << ((d & 1u) * 4u));
+            }
+        }
+    }
+}
+
+void kv_encode_k_heads(KVDType dt, const float* src, uint8_t* dst,
+                       uint32_t n_heads, uint32_t head_dim) noexcept {
+    kv_encode_heads(kv_k_dtype(dt), src, dst, n_heads, head_dim);
+}
+
+void kv_encode_v_heads(KVDType dt, const float* src, uint8_t* dst,
+                       uint32_t n_heads, uint32_t head_dim) noexcept {
+    if (dt == KVDType::Q8_NVFP4) {
+        kv_encode_nvfp4_heads_x05(src, dst, n_heads, head_dim);
+        return;
+    }
+    kv_encode_heads(kv_v_dtype(dt), src, dst, n_heads, head_dim);
+}
+
+void kv_decode_k_head(KVDType dt, const uint8_t* src, float* dst,
+                      uint32_t head_dim, bool unrotate_i4r) noexcept {
+    kv_decode_head(kv_k_dtype(dt), src, dst, head_dim, unrotate_i4r);
+}
+
+void kv_decode_v_head(KVDType dt, const uint8_t* src, float* dst,
+                      uint32_t head_dim, bool unrotate_i4r) noexcept {
+    kv_decode_head(kv_v_dtype(dt), src, dst, head_dim, unrotate_i4r);
+}
+
+void kv_compute_kq_equalizer(const float* k_calib, const float* q_calib,
+                             uint32_t n_k_vecs, uint32_t n_q_vecs,
+                             uint32_t head_dim, float alpha, float cap,
+                             float* out_tk, float* out_inv_tk) noexcept {
+    const float lo = (cap > 1.0f) ? (1.0f / cap) : 1.0f;
+    const float hi = (cap > 1.0f) ? cap : 1.0f;
+    std::vector<float> k_max(head_dim, 1e-6f);
+    for (uint32_t i = 0; i < n_k_vecs; ++i) {
+        const float* kv = k_calib + static_cast<std::size_t>(i) * head_dim;
+        for (uint32_t d = 0; d < head_dim; ++d) {
+            const float a = std::fabs(kv[d]);
+            if (a > k_max[d]) k_max[d] = a;
+        }
+    }
+    if (q_calib && n_q_vecs > 0u) {
+        std::vector<float> q_max(head_dim, 1e-6f);
+        for (uint32_t i = 0; i < n_q_vecs; ++i) {
+            const float* qv = q_calib + static_cast<std::size_t>(i) * head_dim;
+            for (uint32_t d = 0; d < head_dim; ++d) {
+                const float a = std::fabs(qv[d]);
+                if (a > q_max[d]) q_max[d] = a;
+            }
+        }
+        for (uint32_t d = 0; d < head_dim; ++d) {
+            const float r = std::pow(q_max[d] / k_max[d], alpha);
+            const float tk = std::clamp(r, lo, hi);
+            out_tk[d] = tk;
+            out_inv_tk[d] = 1.0f / tk;
+        }
+    } else {
+        double log_sum = 0.0;
+        for (uint32_t d = 0; d < head_dim; ++d) log_sum += std::log(static_cast<double>(k_max[d]));
+        const float gmean = static_cast<float>(std::exp(log_sum / std::max<uint32_t>(1u, head_dim)));
+        for (uint32_t d = 0; d < head_dim; ++d) {
+            const float r = std::pow(gmean / k_max[d], alpha);
+            const float tk = std::clamp(r, lo, hi);
+            out_tk[d] = tk;
+            out_inv_tk[d] = 1.0f / tk;
+        }
+    }
+}
+
+void kv_apply_diag_scale(const float* src, float* dst, const float* diag,
+                         uint32_t n_vecs, uint32_t head_dim) noexcept {
+    for (uint32_t i = 0; i < n_vecs; ++i) {
+        const float* s = src + static_cast<std::size_t>(i) * head_dim;
+        float* o = dst + static_cast<std::size_t>(i) * head_dim;
+        for (uint32_t d = 0; d < head_dim; ++d) o[d] = s[d] * diag[d];
+    }
+}
+
 } // namespace si

@@ -1,0 +1,75 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// SmoothQuant W8A8 Activation Quantizer: F32[M, K] -> packed S8[M, K/4] + F32[M] scales.
+// Uses coalesced vec4 (128-bit) loads for maximum memory bandwidth on Intel Xe / AMD RADV.
+// mode == 1: DynamicPerToken (scale = max(|row|) / 127.0)
+// mode == 2: StaticPerTensor (scale = pc.static_scale)
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer BufA  { vec4 A4[]; };
+layout(set = 0, binding = 1) writeonly buffer BufAq { uint Aq[]; };
+layout(set = 0, binding = 2) writeonly buffer BufAs { float As[]; };
+
+layout(push_constant) uniform Push {
+    uint M;
+    uint K;
+    uint mode;
+    float static_scale;
+} pc;
+
+shared float s_max[32];
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    if (row >= pc.M) return;
+    uint tid = gl_LocalInvocationID.x;
+    uint k_u32 = pc.K >> 2u;
+    uint base = row * k_u32;
+
+    float sc = 0.0;
+    float inv_s = 0.0;
+    if (pc.mode == 2u) {
+        sc = pc.static_scale;
+        inv_s = (sc > 0.0) ? (1.0 / sc) : 0.0;
+    } else {
+        float lmax = 0.0;
+        for (uint k4 = tid; k4 < k_u32; k4 += 256u) {
+            vec4 v = abs(A4[base + k4]);
+            lmax = max(lmax, max(max(v.x, v.y), max(v.z, v.w)));
+        }
+        float sg_max = subgroupMax(lmax);
+        if (gl_SubgroupInvocationID == 0u) {
+            s_max[gl_SubgroupID] = sg_max;
+        }
+        barrier();
+        if (tid == 0u) {
+            float amax = 0.0;
+            for (uint s = 0u; s < gl_NumSubgroups; ++s) {
+                amax = max(amax, s_max[s]);
+            }
+            s_max[0] = amax;
+        }
+        barrier();
+        float amax = s_max[0];
+        if (amax > 0.0) {
+            sc = amax / 127.0;
+            inv_s = 127.0 / amax;
+        }
+    }
+
+    if (tid == 0u) {
+        As[row] = sc;
+    }
+
+    for (uint k4 = tid; k4 < k_u32; k4 += 256u) {
+        if (inv_s == 0.0) {
+            Aq[base + k4] = 0u;
+        } else {
+            vec4 v = A4[base + k4] * inv_s;
+            ivec4 q = clamp(ivec4(roundEven(v)), ivec4(-127), ivec4(127));
+            uvec4 uq = uvec4(q) & 0xFFu;
+            Aq[base + k4] = uq.x | (uq.y << 8u) | (uq.z << 16u) | (uq.w << 24u);
+        }
+    }
+}

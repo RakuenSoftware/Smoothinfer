@@ -36,6 +36,7 @@
 #include "embedding_spv.hpp"
 #include "f32_to_f16_spv.hpp"
 #include "f32_to_q8_1_spv.hpp"
+#include "f32_to_w8a8_i8_spv.hpp"
 #include "gemm_quant_wmma_m16_spv.hpp"
 #include "gemm_quant_q4_k_spv.hpp"
 #include "gemm_quant_q5_k_spv.hpp"
@@ -53,6 +54,8 @@
 #include "gemm_quant_q5_k_mrow_spv.hpp"
 #include "gemm_quant_q8_0_mrow_spv.hpp"
 #include "gemm_quant_q8_0_dp4a_spv.hpp"
+#include "gemm_w8a8_dp4a_spv.hpp"
+#include "gemm_w8a8_wmma_spv.hpp"
 #include "gemm_quant_k_dp4a_spv.hpp"
 #include "gemm_quant_q8_0_spv.hpp"
 #include "gemm_quant_qkv_q4_k_spv.hpp"
@@ -598,6 +601,9 @@ void VulkanDevice::populate_device_info(const VkPhysicalDeviceProperties& props,
     info_.supported_quants = QuantBit::F32 | QuantBit::F16 | QuantBit::BF16 |
                              QuantBit::FP8_E4M3 | QuantBit::I8 | QuantBit::MXFP4 | QuantBit::MXFP8 |
                              QuantBit::NVFP4 | QuantBit::NVFP4_SPLIT | QuantBit::AllGgml;
+    if (has_dp4a_q8_ && pipe_gemm_w8a8_dp4a_[0].pipeline != VK_NULL_HANDLE) {
+        info_.supported_quants |= QuantBit::W8A8_NATIVE;
+    }
 
     char extra[640];
     std::snprintf(extra, sizeof(extra), "vk=%u.%u.%u driver=%s (%s) dmabuf=%s wmma=%s fp16_mrow=%s fast_sg=%s wave32=%s sg=%u/%u smem=%uKB",
@@ -1556,6 +1562,33 @@ Status VulkanDevice::init_gemm_pipelines(uint32_t w32, bool is_intel_gpu) {
                 init_dp4a_family(spirv::gemm_quant_k_dp4a_spv, spirv::gemm_quant_k_dp4a_spv_words, pipe_gemm_quant_q4_k_dp4a_, 5u);
                 init_dp4a_family(spirv::gemm_quant_k_dp4a_spv, spirv::gemm_quant_k_dp4a_spv_words, pipe_gemm_quant_q5_k_dp4a_, 9u);
                 init_dp4a_family(spirv::gemm_quant_k_dp4a_spv, spirv::gemm_quant_k_dp4a_spv_words, pipe_gemm_quant_q6_k_dp4a_, 6u);
+
+                // Stage 3: Native SmoothQuant W8A8 DP4A pipelines (pure int32 K-loop + F32[N] row scales).
+                bool w8a8_ok = create_pipeline(spirv::f32_to_w8a8_i8_spv, spirv::f32_to_w8a8_i8_spv_words,
+                                               3, 16, pipe_f32_to_w8a8_i8_).is_ok();
+                for (uint32_t di = 0u; di < 8u && w8a8_ok; ++di) {
+                    const uint32_t cols_sg = (di == 0u) ? 2u : 4u;
+                    w8a8_ok = create_pipeline(spirv::gemm_w8a8_dp4a_spv, spirv::gemm_w8a8_dp4a_spv_words,
+                                              5, 28, pipe_gemm_w8a8_dp4a_[di], mrow_sg_,
+                                              {{0u, kDp4aM[di]}, {1u, mrow_sg_}, {2u, cols_sg}, {4u, wg_y}}).is_ok();
+                }
+                if (w8a8_ok && has_wmma_i8_) {
+                    const bool ok64 = create_pipeline(spirv::gemm_w8a8_wmma_spv, spirv::gemm_w8a8_wmma_spv_words,
+                                                      5, 28, pipe_gemm_w8a8_wmma_[0], 32u, {{0u, 64u}}).is_ok();
+                    const bool ok128 = create_pipeline(spirv::gemm_w8a8_wmma_spv, spirv::gemm_w8a8_wmma_spv_words,
+                                                       5, 28, pipe_gemm_w8a8_wmma_[1], 32u, {{0u, 128u}}).is_ok();
+                    if (!ok64 || !ok128) {
+                        destroy_pipeline(pipe_gemm_w8a8_wmma_[0]);
+                        destroy_pipeline(pipe_gemm_w8a8_wmma_[1]);
+                    }
+                }
+                if (w8a8_ok) {
+                    info_.supported_quants |= QuantBit::W8A8_NATIVE;
+                } else {
+                    destroy_pipeline(pipe_f32_to_w8a8_i8_);
+                    for (auto& pb : pipe_gemm_w8a8_dp4a_) destroy_pipeline(pb);
+    for (auto& pb : pipe_gemm_w8a8_wmma_) destroy_pipeline(pb);
+                }
             }
         }
         if (has_fp16_mrow_) {
@@ -1681,7 +1714,7 @@ Status VulkanDevice::init_attention_pipelines(uint32_t w32, uint32_t attn_sg, ui
             create_pipeline(spirv::attention_splitk_gqa_spv, spirv::attention_splitk_gqa_spv_words,
                             5, 36, pipe_attention_splitk_gqa_512_g4_, 32u, {{0u, 4u}, {1u, 16u}}).is_ok();
     }
-    if (has_dp4a_q8_ && has_subgroup_size_32_ && !is_intel_gpu) {
+    if (has_dp4a_q8_ && has_subgroup_size_32_) {
         has_splitk_gqa_dp4a_ = true;
     }
     if (!(st = create_pipeline(spirv::attention_reduce_spv, spirv::attention_reduce_spv_words, 3, 16, pipe_attention_reduce_))) return st;

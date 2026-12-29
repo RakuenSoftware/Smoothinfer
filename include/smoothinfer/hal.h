@@ -10,7 +10,7 @@
 #include "smoothinfer/status.h"
 #include "smoothinfer/tensor.h"
 
-#define SI_HAL_ABI_VERSION 6u
+#define SI_HAL_ABI_VERSION 7u
 
 namespace si {
 
@@ -136,6 +136,10 @@ struct GemmParams {
     uint32_t c_col_offset = 0;    // Output C column offset in floats for N-split slice
     uint32_t max_threads = 0;     // Optional CPU thread cap (0 => default) for APU wattage-aware co-execution
     float nvfp4_uniform_d = 0.0f; // >0 => BlockNVFP4 uniform b.d lossless repack (applied inside cuBLASLt branch only)
+    const Buffer* b_row_scales = nullptr;  // Optional F32[N] per-output-channel weight scales (W8A8)
+    float a_static_scale = 0.0f;           // > 0 => StaticPerTensor activation scale (W8A8)
+    W8A8ActMode w8a8_act_mode = W8A8ActMode::None;
+    uint32_t a_scale_policy_id = 0u;       // Distinct ID for (w8a8_act_mode, a_static_scale)
 };
 
 // Out[t, d] = Table[token_ids[t], d] * scale
@@ -646,6 +650,10 @@ public:
         DType b_dtype{DType::F32};
         float alpha{1.0f};
         float beta{0.0f};
+        const Buffer* b_row_scales{nullptr};
+        float a_static_scale{0.0f};
+        W8A8ActMode w8a8_act_mode{W8A8ActMode::None};
+        uint32_t a_scale_policy_id{0u};
     };
 
     // Core compute primitives (F32 in Milestone 0; quantized/mixed dtypes expand in Milestone 1+).

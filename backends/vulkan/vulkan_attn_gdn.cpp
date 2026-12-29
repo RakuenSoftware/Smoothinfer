@@ -95,7 +95,7 @@ Status VulkanDevice::op_attention(Stream&, const Buffer& q, const Buffer& k, con
 
     // Direct Zero-FP16/FP32 DP4A Split-K GQA (8-wave cooperative LDS) for NVFP4/FP8/MXFP8/MXFP4
     // Handles seq_q <= 15 (decode & draft verify) AND seq_q >= 16 fallback when INT8 WMMA isn't available!
-    const bool is_fp_micro = (kv_dt >= 5u && kv_dt <= 8u);
+    const bool is_fp_micro = (kv_dt >= 5u && kv_dt <= 9u);
     const uint32_t hi_fp = (p.head_dim == 64u) ? 0u : ((p.head_dim == 128u) ? 1u : ((p.head_dim == 256u) ? 2u : 3u));
     const uint32_t hp_fp = (scale > 0.25f) ? 1u : 0u;
     const bool can_wmma_i8 = (p.seq_q >= 16u) && is_fp_micro &&
@@ -111,7 +111,7 @@ Status VulkanDevice::op_attention(Stream&, const Buffer& q, const Buffer& k, con
         if (span >= 1u) {
             const uint32_t gqa_ratio = (p.n_kv_heads > 0u && (p.n_heads % p.n_kv_heads) == 0u)
                                            ? (p.n_heads / p.n_kv_heads) : 1u;
-            const bool gt8 = (gqa_ratio > 8u && p.head_dim <= 256u);
+            const bool gt8 = (info_.vendor != "Intel" && gqa_ratio > 8u && p.head_dim <= 256u);
             const uint32_t heads_per_wg = gt8 ? 16u : 8u;
             const uint32_t wgs_per_kvh  = (gqa_ratio + heads_per_wg - 1u) / heads_per_wg;
             const uint32_t gx = p.n_kv_heads * wgs_per_kvh;

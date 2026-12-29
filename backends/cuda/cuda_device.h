@@ -556,6 +556,11 @@ private:
             const auto s_end = s_beg + static_cast<std::size_t>(cublas_a_last_m_) * cublas_a_last_k_ * sizeof(float);
             if (d_beg < s_end && s_beg < d_end) cublas_a_invalidate();
         }
+        if (w8a8_a_src_) {
+            const auto s_beg = reinterpret_cast<uintptr_t>(w8a8_a_src_);
+            const auto s_end = s_beg + static_cast<std::size_t>(w8a8_a_m_) * w8a8_a_k_ * sizeof(float);
+            if (d_beg < s_end && s_beg < d_end) w8a8_a_src_ = nullptr;
+        }
     }
     void q8_preq_invalidate(const Buffer& buf) noexcept {
         q8_preq_invalidate_ptr(buf.native_handle(), buf.size_bytes());
@@ -623,6 +628,14 @@ private:
     BufferPtr fa2_splitk_ml_;
     BufferPtr gdn_conv_out_;
     BufferPtr gdn_c16_ws_;
+    BufferPtr w8a8_a_i8_;
+    BufferPtr w8a8_a_sc_;
+    const void* w8a8_a_src_ = nullptr;
+    uint32_t w8a8_a_m_ = 0u;
+    uint32_t w8a8_a_k_ = 0u;
+    W8A8ActMode w8a8_a_mode_ = W8A8ActMode::None;
+    uint32_t w8a8_a_policy_ = 0u;
+    uint32_t w8a8_a_sbits_ = 0u;
     BufferPtr moe_top_ids_;
     BufferPtr moe_top_w_;
     BufferPtr moe_gate_tmp_;
@@ -720,6 +733,8 @@ private:
     bool launch_cublas_gemm_ex(const void* b_ptr, cudaDataType_t b_type,
                                const void* a_ptr, cudaDataType_t a_type,
                                void* c_ptr, const GemmParams& p, cublasGemmAlgo_t algo) const;
+    bool try_gemm_w8a8(const Buffer& a, const Buffer& b, Buffer& c,
+                       const GemmParams& p, Status& out_st);
     bool try_gemm_nvfp4_planar(const Buffer& a, const Buffer& b, Buffer& c,
                                const GemmParams& p, Status& out_st);
     bool ensure_cublas_a_dt16(const Buffer& a, const Buffer& c, uint32_t M, uint32_t K,

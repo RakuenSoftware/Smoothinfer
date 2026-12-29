@@ -1,0 +1,573 @@
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <limits>
+#include <random>
+#include <string>
+#include <vector>
+
+#include "hal/registry.h"
+#include "model/model_config.h"
+#include "plan/planner.h"
+#include "runtime/kld.h"
+#include "runtime/kv_cache.h"
+#include "runtime/kv_quant.h"
+#include "smoothinfer/hal.h"
+
+namespace {
+
+int g_fail = 0;
+
+void check(bool cond, const char* msg) {
+    if (!cond) {
+        std::fprintf(stderr, "[FAIL] %s\n", msg);
+        ++g_fail;
+    }
+}
+
+float max_abs_diff(const std::vector<float>& a, const std::vector<float>& b) {
+    float md = 0.0f;
+    for (std::size_t i = 0; i < std::min(a.size(), b.size()); ++i) {
+        md = std::max(md, std::fabs(a[i] - b[i]));
+    }
+    return md;
+}
+
+uint32_t fnv1a_bytes(const uint8_t* p, std::size_t n) {
+    uint32_t h = 2166136261u;
+    for (std::size_t i = 0; i < n; ++i) {
+        h ^= p[i];
+        h *= 16777619u;
+    }
+    return h;
+}
+
+// Candidate B (block-scaled 208 B/head/token at d=128):
+//   K: 4 x FP32? No: 4 x FP16 per-32 block scales (8 B) + 128 x INT8 = 136 B
+//   V: 8 x E4M3FN per-16 scales (8 B, outer=1.0) + 64 B FP4 = 72 B
+//   Total: 136 + 72 = 208 B/head/token at d=128!
+static inline uint16_t f32_to_f16_simple(float f) {
+    uint32_t u = 0;
+    std::memcpy(&u, &f, 4);
+    const uint32_t sign = (u >> 16) & 0x8000u;
+    const int exp = static_cast<int>((u >> 23) & 0xFFu) - 127 + 15;
+    const uint32_t man = (u >> 13) & 0x3FFu;
+    if (exp <= 0) return static_cast<uint16_t>(sign);
+    if (exp >= 31) return static_cast<uint16_t>(sign | 0x7BFFu);
+    return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10) | man);
+}
+static inline float f16_to_f32_simple(uint16_t h) {
+    const uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16;
+    const uint32_t exp  = (h >> 10) & 0x1Fu;
+    const uint32_t man  = h & 0x3FFu;
+    if (exp == 0u) return 0.0f;
+    const uint32_t u = sign | ((exp + 112u) << 23) | (man << 13);
+    float f = 0.0f;
+    std::memcpy(&f, &u, 4);
+    return f;
+}
+
+void encode_cand_b_k(const float* src, uint8_t* dst, uint32_t n_heads, uint32_t hd) {
+    const uint32_t nb32 = hd >> 5u;
+    const std::size_t stride = nb32 * 2u + hd; // 8 + 128 = 136 B @ d=128
+    for (uint32_t h = 0; h < n_heads; ++h) {
+        const float* sp = src + static_cast<std::size_t>(h) * hd;
+        uint8_t* dp = dst + static_cast<std::size_t>(h) * stride;
+        auto* sc_p = reinterpret_cast<uint16_t*>(dp);
+        auto* q_p  = reinterpret_cast<int8_t*>(dp + nb32 * 2u);
+        for (uint32_t b = 0; b < nb32; ++b) {
+            float am = 0.0f;
+            for (uint32_t i = 0; i < 32u; ++i) am = std::max(am, std::fabs(sp[b * 32u + i]));
+            const uint16_t sh = f32_to_f16_simple(am / 127.0f);
+            sc_p[b] = sh;
+            const float sc = f16_to_f32_simple(sh);
+            const float inv = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
+            for (uint32_t i = 0; i < 32u; ++i) {
+                const int q = std::clamp(static_cast<int>(std::lrintf(sp[b * 32u + i] * inv)), -127, 127);
+                q_p[b * 32u + i] = static_cast<int8_t>(q);
+            }
+        }
+    }
+}
+
+void encode_cand_b_v(const float* src, uint8_t* dst, uint32_t n_heads, uint32_t hd) {
+    // 72 B @ d=128: reuse NVFP4 head_scale-free per-16 E4M3FN scales (8 B) + 64 B FP4 (72 B total)
+    const uint32_t nb16 = hd >> 4u;
+    const std::size_t stride = nb16 + (hd >> 1u); // 8 + 64 = 72 B @ d=128
+    std::vector<uint8_t> tmp(si::kv_head_stride_bytes(si::KVDType::NVFP4, hd));
+    for (uint32_t h = 0; h < n_heads; ++h) {
+        const float* sp = src + static_cast<std::size_t>(h) * hd;
+        uint8_t* dp = dst + static_cast<std::size_t>(h) * stride;
+        std::memset(dp, 0, stride);
+        // Unit outer scale (head_scale = 1/64 -> E4M3 covers [2^-12, 7.0] per 16-elem block)
+        constexpr float kOuter = 1.0f / 64.0f;
+        for (uint32_t b = 0; b < nb16; ++b) {
+            float am = 0.0f;
+            for (uint32_t i = 0; i < 16u; ++i) am = std::max(am, std::fabs(sp[b * 16u + i]));
+            // Encode block with unit outer scale via standard kv_encode_heads helper on scaled block
+            float blk[16];
+            for (uint32_t i = 0; i < 16u; ++i) blk[i] = sp[b * 16u + i];
+            // Find E4M3FN scale directly matching NVFP4 layout
+            // Scale by 1 / (6 * kOuter)
+            std::vector<float> single_hd(hd, 0.0f);
+            for (uint32_t i = 0; i < 16u; ++i) single_hd[i] = blk[i];
+            single_hd[16] = 6.0f * 448.0f * kOuter; // force exact outer scale = kOuter
+            si::kv_encode_heads(si::KVDType::NVFP4, single_hd.data(), tmp.data(), 1u, hd);
+            dp[b] = tmp[4u];
+            const std::size_t sc_b = (nb16 + 3u) & ~std::size_t(3u);
+            std::memcpy(dp + nb16 + b * 8u, tmp.data() + 4u + sc_b, 8u);
+        }
+    }
+}
+
+void attention_cand_b_direct_oracle(const float* q, const uint8_t* kb, const uint8_t* vb,
+                                    float* out, uint32_t seq_q, uint32_t seq_kv,
+                                    uint32_t nh, uint32_t nkv, uint32_t hd, float scale) {
+    static constexpr int16_t kE2m1[16] = {0,1,2,3,4,6,8,12, 0,-1,-2,-3,-4,-6,-8,-12};
+    const uint32_t gqa = nh / nkv;
+    const uint32_t nb32 = hd >> 5u;
+    const uint32_t nb16 = hd >> 4u;
+    const std::size_t k_str = nb32 * 2u + hd;
+    const std::size_t v_str = nb16 + (hd >> 1u);
+    constexpr float kOuter = 1.0f / 64.0f;
+    // Direct integer dot + V accum (zero expanded float K/V tensors!)
+    std::vector<float> scores(seq_kv);
+    for (uint32_t tq = 0; tq < seq_q; ++tq) {
+        for (uint32_t h = 0; h < nh; ++h) {
+            const uint32_t kvh = h / gqa;
+            const float* qv = q + (static_cast<std::size_t>(tq) * nh + h) * hd;
+            float* ov = out + (static_cast<std::size_t>(tq) * nh + h) * hd;
+            std::fill_n(ov, hd, 0.0f);
+            // Quantize Q per-32 to int16
+            std::vector<int16_t> qs(hd);
+            std::vector<float> qd(nb32);
+            for (uint32_t b = 0; b < nb32; ++b) {
+                float am = 0.0f;
+                for (uint32_t i = 0; i < 32u; ++i) am = std::max(am, std::fabs(qv[b * 32u + i]));
+                qd[b] = am / 32767.0f;
+                const float inv = (am > 0.0f) ? (32767.0f / am) : 0.0f;
+                for (uint32_t i = 0; i < 32u; ++i) {
+                    qs[b * 32u + i] = static_cast<int16_t>(std::clamp(static_cast<int>(std::lrintf(qv[b * 32u + i] * inv)), -32767, 32767));
+                }
+            }
+            const uint32_t max_kv = std::min(seq_kv, tq + 1u);
+            float max_s = -1e30f;
+            for (uint32_t tk = 0; tk < max_kv; ++tk) {
+                const uint8_t* kp = kb + (static_cast<std::size_t>(tk) * nkv + kvh) * k_str;
+                const auto* sc_p = reinterpret_cast<const uint16_t*>(kp);
+                const auto* q_p  = reinterpret_cast<const int8_t*>(kp + nb32 * 2u);
+                float dot = 0.0f;
+                for (uint32_t b = 0; b < nb32; ++b) {
+                    int32_t acc = 0;
+                    for (uint32_t i = 0; i < 32u; ++i) acc += static_cast<int32_t>(qs[b * 32u + i]) * static_cast<int32_t>(q_p[b * 32u + i]);
+                    dot += static_cast<float>(acc) * qd[b] * f16_to_f32_simple(sc_p[b]);
+                }
+                scores[tk] = dot * scale;
+                max_s = std::max(max_s, scores[tk]);
+            }
+            float sum_e = 0.0f;
+            for (uint32_t tk = 0; tk < max_kv; ++tk) {
+                scores[tk] = std::exp(scores[tk] - max_s);
+                sum_e += scores[tk];
+            }
+            const float inv_e = 1.0f / sum_e;
+            for (uint32_t tk = 0; tk < max_kv; ++tk) {
+                const float w = scores[tk] * inv_e * (0.5f * kOuter);
+                const uint8_t* vp = vb + (static_cast<std::size_t>(tk) * nkv + kvh) * v_str;
+                for (uint32_t b = 0; b < nb16; ++b) {
+                    const uint32_t u = vp[b] & 0x7Fu;
+                    const uint32_t e = (u >> 3u) & 0xFu;
+                    const uint32_t m = u & 7u;
+                    const float f8 = (e == 0u) ? (static_cast<float>(m) * (1.0f / 512.0f))
+                                               : std::ldexp(1.0f + static_cast<float>(m) * 0.125f, static_cast<int>(e) - 7);
+                    const float eff = w * f8;
+                    const uint8_t* p8 = vp + nb16 + b * 8u;
+                    for (uint32_t i = 0; i < 8u; ++i) {
+                        ov[b * 16u + 2u * i + 0u] += eff * static_cast<float>(kE2m1[p8[i] & 0x0Fu]);
+                        ov[b * 16u + 2u * i + 1u] += eff * static_cast<float>(kE2m1[(p8[i] >> 4u) & 0x0Fu]);
+                    }
+                }
+            }
+        }
+    }
+}
+
+void project_logits(const std::vector<float>& attn_out, const std::vector<float>& w_lm,
+                    uint32_t seq_q, uint32_t dim, uint32_t vocab,
+                    std::vector<std::vector<float>>& logits) {
+    logits.assign(seq_q, std::vector<float>(vocab, 0.0f));
+    for (uint32_t t = 0; t < seq_q; ++t) {
+        for (uint32_t v = 0; v < vocab; ++v) {
+            float acc = 0.0f;
+            const float* a = attn_out.data() + static_cast<std::size_t>(t) * dim;
+            const float* w = w_lm.data() + static_cast<std::size_t>(v) * dim;
+            for (uint32_t d = 0; d < dim; ++d) acc += a[d] * w[d];
+            logits[t][v] = acc;
+        }
+    }
+}
+
+} // namespace
+
+int main() {
+    std::printf("=== Stage 4 (PR #147) q8-nvfp4 Mixed KV Cache M0-M5 Suite ===\n");
+
+    // -------------------------------------------------------------------------
+    // M0 / M1: Exact layout verification (208 B/head/token @ d=128) & golden hex
+    // -------------------------------------------------------------------------
+    {
+        si::KVDType parsed = si::KVDType::F32;
+        check(si::parse_kv_dtype("q8-nvfp4", parsed) && parsed == si::KVDType::Q8_NVFP4, "parse q8-nvfp4");
+        check(si::parse_kv_dtype("q8_nvfp4", parsed) && parsed == si::KVDType::Q8_NVFP4, "parse q8_nvfp4");
+        check(std::string(si::kv_dtype_name(si::KVDType::Q8_NVFP4)) == "q8-nvfp4", "name q8-nvfp4");
+        check(si::kv_dtype_is_fp_micro(si::KVDType::Q8_NVFP4), "q8-nvfp4 is direct fp_micro");
+        check(si::kv_dtype_is_mixed(si::KVDType::Q8_NVFP4), "q8-nvfp4 is mixed");
+
+        const std::size_t k128 = si::kv_k_head_stride_bytes(si::KVDType::Q8_NVFP4, 128u);
+        const std::size_t v128 = si::kv_v_head_stride_bytes(si::KVDType::Q8_NVFP4, 128u);
+        const std::size_t f16_128 = 2u * si::kv_head_stride_bytes(si::KVDType::F16, 128u);
+        std::printf("  [M0/M1] d=128 Candidate A: K=%zu B + V=%zu B = %zu B/head/tok (%.2fx vs FP16 %zu B)\n",
+                    k128, v128, k128 + v128, static_cast<double>(f16_128) / static_cast<double>(k128 + v128), f16_128);
+        check(k128 == 132u && v128 == 76u && (k128 + v128) == 208u, "Candidate A exact 208 B/head/token at d=128");
+
+        // Golden deterministic vector & X05 MSE improvement check
+        std::vector<float> vec(128u);
+        for (uint32_t d = 0; d < 128u; ++d) {
+            // Realistic outlier channel + dense low-magnitude V blocks where X05 4-over-6 wins
+            const float base = std::sin(static_cast<float>(d) * 0.41f) * ((d < 16u) ? 4.5f : 0.65f);
+            vec[d] = base;
+        }
+        std::vector<uint8_t> k_enc(k128), v_std(v128), v_x05(v128);
+        si::kv_encode_k_heads(si::KVDType::Q8_NVFP4, vec.data(), k_enc.data(), 1u, 128u);
+        si::kv_encode_heads(si::KVDType::NVFP4, vec.data(), v_std.data(), 1u, 128u);
+        si::kv_encode_v_heads(si::KVDType::Q8_NVFP4, vec.data(), v_x05.data(), 1u, 128u);
+        std::vector<float> dec_std(128u), dec_x05(128u);
+        si::kv_decode_v_head(si::KVDType::Q8_NVFP4, v_std.data(), dec_std.data(), 128u, false);
+        si::kv_decode_v_head(si::KVDType::Q8_NVFP4, v_x05.data(), dec_x05.data(), 128u, false);
+        double mse_std = 0.0, mse_x05 = 0.0;
+        for (uint32_t d = 0; d < 128u; ++d) {
+            mse_std += (dec_std[d] - vec[d]) * (dec_std[d] - vec[d]);
+            mse_x05 += (dec_x05[d] - vec[d]) * (dec_x05[d] - vec[d]);
+        }
+        std::printf("  [M1] Golden FNV-1a: K=0x%08x V_x05=0x%08x | V_MSE std=%.6f -> x05=%.6f (%.1f%% lower)\n",
+                    fnv1a_bytes(k_enc.data(), k128), fnv1a_bytes(v_x05.data(), v128),
+                    mse_std / 128.0, mse_x05 / 128.0, 100.0 * (1.0 - mse_x05 / std::max(1e-12, mse_std)));
+        check(mse_x05 <= mse_std, "X05 Four-Over-Six must never increase V quantization MSE");
+    }
+
+    si::DeviceRegistry reg;
+    check(reg.discover().is_ok(), "DeviceRegistry::discover");
+    si::Device* cpu = nullptr; for (auto* d : reg.devices()) { if (d->info().kind == si::DeviceKind::Cpu) { cpu = d; break; } }
+    check(cpu != nullptr, "cpu:0 available");
+    if (!cpu) return 1;
+
+    // -------------------------------------------------------------------------
+    // M2: Discriminating Controlled Ablation Matrix (F16 weights & NVFP4 weights)
+    // -------------------------------------------------------------------------
+    {
+        const uint32_t seq_q = 64u, seq_kv = 128u, nh = 8u, nkv = 2u, hd = 128u, vocab = 256u;
+        const float scale = 1.0f / std::sqrt(static_cast<float>(hd));
+        std::mt19937 rng(20260417u);
+        std::normal_distribution<float> nd(0.0f, 0.55f);
+
+        std::vector<float> q(seq_q * nh * hd), k(seq_kv * nkv * hd), v(seq_kv * nkv * hd);
+        for (float& x : q) x = nd(rng);
+        for (float& x : k) x = nd(rng);
+        for (float& x : v) x = nd(rng);
+
+        // Inject realistic post-RoPE K channel outliers (channels 0..3 are 16x larger!)
+        // and moderate V block spread to discriminate I8 vs NVFP4 vs q8-nvfp4 + X05 + T03.
+        for (uint32_t t = 0; t < seq_kv * nkv; ++t) {
+            for (uint32_t c = 0; c < 4u; ++c) k[t * hd + c] *= 16.0f;
+            for (uint32_t c = 0; c < 16u; ++c) v[t * hd + c] *= 4.0f;
+        }
+        // Keep Q moderately inverse-scaled on outlier channels (typical RoPE attention dot balance)
+        for (uint32_t t = 0; t < seq_q * nh; ++t) {
+            for (uint32_t c = 0; c < 4u; ++c) q[t * hd + c] *= 0.25f;
+        }
+
+        // Fixed output projection weights: (a) F16-rounded weights, (b) NVFP4-quantized weights
+        std::vector<float> w_f16(vocab * nh * hd), w_nvfp4(vocab * nh * hd);
+        for (std::size_t i = 0; i < w_f16.size(); ++i) {
+            const float r = nd(rng) * (1.0f / std::sqrt(static_cast<float>(nh * hd)));
+            w_f16[i] = f16_to_f32_simple(f32_to_f16_simple(r));
+        }
+        // Quantize w_nvfp4 using NVFP4 codec head-by-head so M2 tests fixed NVFP4 weights separately!
+        {
+            const std::size_t str = si::kv_head_stride_bytes(si::KVDType::NVFP4, hd);
+            std::vector<uint8_t> wenc(vocab * nh * str);
+            si::kv_encode_heads(si::KVDType::NVFP4, w_f16.data(), wenc.data(), vocab * nh, hd);
+            for (uint32_t r = 0; r < vocab * nh; ++r) {
+                si::kv_decode_head(si::KVDType::NVFP4, wenc.data() + r * str, w_nvfp4.data() + r * hd, hd, false);
+            }
+        }
+
+        auto run_cpu_attn = [&](si::KVDType dt, const std::vector<float>& q_in,
+                                const std::vector<uint8_t>& k_raw, const std::vector<uint8_t>& v_raw) {
+            auto bq = cpu->allocate(q_in.size() * sizeof(float), si::MemDomain::HostPinned);
+            auto bk = cpu->allocate(k_raw.size(), si::MemDomain::HostPinned);
+            auto bv = cpu->allocate(v_raw.size(), si::MemDomain::HostPinned);
+            auto bo = cpu->allocate(q_in.size() * sizeof(float), si::MemDomain::HostPinned);
+            check(bq && bk && bv && bo, "M2 alloc");
+            std::memcpy((*bq)->host_ptr(), q_in.data(), q_in.size() * sizeof(float));
+            std::memcpy((*bk)->host_ptr(), k_raw.data(), k_raw.size());
+            std::memcpy((*bv)->host_ptr(), v_raw.data(), v_raw.size());
+            si::AttentionParams ap{
+                .seq_q = seq_q, .seq_kv = seq_kv, .n_heads = nh, .n_kv_heads = nkv,
+                .head_dim = hd, .pos_offset = 0u, .scale = scale, .causal = true, .kv_dtype = dt,
+            };
+            check(cpu->op_attention(cpu->default_stream(), **bq, **bk, **bv, **bo, ap).is_ok(), "M2 attn");
+            std::vector<float> out(q_in.size());
+            std::memcpy(out.data(), (*bo)->host_ptr(), out.size() * sizeof(float));
+            return out;
+        };
+
+        // F32 reference attention output
+        std::vector<uint8_t> k_f32(k.size() * 4u), v_f32(v.size() * 4u);
+        std::memcpy(k_f32.data(), k.data(), k_f32.size());
+        std::memcpy(v_f32.data(), v.data(), v_f32.size());
+        const auto out_ref = run_cpu_attn(si::KVDType::F32, q, k_f32, v_f32);
+
+        // Compute T03/X03 bounded post-RoPE diagonal K/Q equalizer from calibration prefix (first 64 tokens)
+        std::vector<float> tk(hd), inv_tk(hd);
+        si::kv_compute_kq_equalizer(k.data(), q.data(), 64u * nkv, 32u * nh, hd, 0.5f, 4.0f, tk.data(), inv_tk.data());
+        std::vector<float> k_eq(k.size()), q_eq(q.size());
+        si::kv_apply_diag_scale(k.data(), k_eq.data(), tk.data(), seq_kv * nkv, hd);
+        si::kv_apply_diag_scale(q.data(), q_eq.data(), inv_tk.data(), seq_q * nh, hd);
+
+        struct CandResult {
+            std::string name;
+            std::size_t bytes_per_head;
+            std::vector<float> out;
+        };
+        std::vector<CandResult> cands;
+        auto add_std = [&](const char* name, si::KVDType dt) {
+            const std::size_t ks = si::kv_k_head_stride_bytes(dt, hd);
+            const std::size_t vs = si::kv_v_head_stride_bytes(dt, hd);
+            std::vector<uint8_t> ke(seq_kv * nkv * ks), ve(seq_kv * nkv * vs);
+            si::kv_encode_k_heads(dt, k.data(), ke.data(), seq_kv * nkv, hd);
+            si::kv_encode_v_heads(dt, v.data(), ve.data(), seq_kv * nkv, hd);
+            cands.push_back({name, ks + vs, run_cpu_attn(dt, q, ke, ve)});
+        };
+
+        add_std("FP16/FP16", si::KVDType::F16);
+        add_std("I8/I8", si::KVDType::I8);
+        add_std("NVFP4/NVFP4", si::KVDType::NVFP4);
+        // Q8_NVFP4 Candidate A without X05 (standard amax/6 V)
+        {
+            const std::size_t ks = si::kv_k_head_stride_bytes(si::KVDType::Q8_NVFP4, hd);
+            const std::size_t vs = si::kv_v_head_stride_bytes(si::KVDType::Q8_NVFP4, hd);
+            std::vector<uint8_t> ke(seq_kv * nkv * ks), ve(seq_kv * nkv * vs);
+            si::kv_encode_heads(si::KVDType::I8, k.data(), ke.data(), seq_kv * nkv, hd);
+            si::kv_encode_heads(si::KVDType::NVFP4, v.data(), ve.data(), seq_kv * nkv, hd);
+            cands.push_back({"Q8_NVFP4 CandA (std)", ks + vs, run_cpu_attn(si::KVDType::Q8_NVFP4, q, ke, ve)});
+        }
+        // Q8_NVFP4 Candidate B (block-scaled 208 B)
+        {
+            std::vector<uint8_t> ke(seq_kv * nkv * 136u), ve(seq_kv * nkv * 72u);
+            encode_cand_b_k(k.data(), ke.data(), seq_kv * nkv, hd);
+            encode_cand_b_v(v.data(), ve.data(), seq_kv * nkv, hd);
+            std::vector<float> ob(q.size());
+            attention_cand_b_direct_oracle(q.data(), ke.data(), ve.data(), ob.data(), seq_q, seq_kv, nh, nkv, hd, scale);
+            cands.push_back({"Q8_NVFP4 CandB (blk)", 208u, std::move(ob)});
+        }
+        // Q8_NVFP4 CandA + X05 (default Q8_NVFP4 V encoder)
+        add_std("Q8_NVFP4 + X05", si::KVDType::Q8_NVFP4);
+        // Q8_NVFP4 CandA + X05 + T03/X03 K/Q equalization
+        {
+            const std::size_t ks = si::kv_k_head_stride_bytes(si::KVDType::Q8_NVFP4, hd);
+            const std::size_t vs = si::kv_v_head_stride_bytes(si::KVDType::Q8_NVFP4, hd);
+            std::vector<uint8_t> ke(seq_kv * nkv * ks), ve(seq_kv * nkv * vs);
+            si::kv_encode_k_heads(si::KVDType::Q8_NVFP4, k_eq.data(), ke.data(), seq_kv * nkv, hd);
+            si::kv_encode_v_heads(si::KVDType::Q8_NVFP4, v.data(), ve.data(), seq_kv * nkv, hd);
+            cands.push_back({"Q8_NVFP4 + X05 + T03", ks + vs, run_cpu_attn(si::KVDType::Q8_NVFP4, q_eq, ke, ve)});
+        }
+
+        for (int wmode = 0; wmode < 2; ++wmode) {
+            const auto& W = (wmode == 0) ? w_f16 : w_nvfp4;
+            std::vector<std::vector<float>> ref_logits, cand_logits;
+            project_logits(out_ref, W, seq_q, nh * hd, vocab, ref_logits);
+            std::printf("  [M2 Ablation — %s weights] (d=%u, seq_q=%u, seq_kv=%u)\n",
+                        wmode == 0 ? "Fixed F16" : "Fixed NVFP4", hd, seq_q, seq_kv);
+            std::printf("    %-22s | %5s | %9s | %9s | %9s | %9s | %6s\n",
+                        "KV Profile", "B/hd", "mean_kl", "p99_kl", "p999_kl", "max_kl", "Top-1");
+            double kl_nvfp4 = 0.0, kl_q8_x05 = 0.0, kl_q8_t03 = 0.0;
+            for (const auto& c : cands) {
+                project_logits(c.out, W, seq_q, nh * hd, vocab, cand_logits);
+                auto sum_or = si::compute_kld_summary_checked(ref_logits, cand_logits, {}, si::KldEvalOptions{});
+                check(sum_or.is_ok(), "M2 KLD checked");
+                const auto& sm = *sum_or;
+                std::printf("    %-22s | %5zu | %9.6f | %9.6f | %9.6f | %9.6f | %5.1f%%\n",
+                            c.name.c_str(), c.bytes_per_head, sm.mean_kl, sm.p99_kl, sm.p999_kl, sm.max_kl,
+                            100.0 * sm.top1_agreement);
+                if (c.name == "NVFP4/NVFP4") kl_nvfp4 = sm.mean_kl;
+                if (c.name == "Q8_NVFP4 + X05") kl_q8_x05 = sm.mean_kl;
+                if (c.name == "Q8_NVFP4 + X05 + T03") kl_q8_t03 = sm.mean_kl;
+            }
+            check(kl_q8_x05 < kl_nvfp4, "M2: Q8_NVFP4 + X05 beats symmetric NVFP4/NVFP4");
+            check(kl_q8_t03 < kl_q8_x05, "M2: T03 K/Q equalization further lowers KLD on outlier keys");
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // M3 - M5: Cross-backend direct-int GPU parity + bit-preserving KV copy_from
+    // -------------------------------------------------------------------------
+    std::vector<si::Device*> gpus;
+    for (auto* d : reg.devices()) {
+        if (d->info().kind != si::DeviceKind::Cpu && d->info().kind != si::DeviceKind::Npu) {
+            gpus.push_back(d);
+        }
+    }
+
+    std::mt19937 rng2(7777u);
+    std::normal_distribution<float> nd2(0.0f, 0.7f);
+    for (uint32_t hd : {64u, 128u, 256u, 512u}) {
+        const uint32_t nh = 8u, nkv = 2u;
+        const uint32_t seq_kv = 96u;
+        const std::size_t k_str = si::kv_k_head_stride_bytes(si::KVDType::Q8_NVFP4, hd);
+        const std::size_t v_str = si::kv_v_head_stride_bytes(si::KVDType::Q8_NVFP4, hd);
+
+        std::vector<float> k_src(seq_kv * nkv * hd), v_src(seq_kv * nkv * hd);
+        for (float& x : k_src) x = nd2(rng2);
+        for (float& x : v_src) x = nd2(rng2);
+
+        // Encode on CPU via op_kv_store
+        auto ck_src = cpu->allocate(k_src.size() * 4u, si::MemDomain::HostPinned);
+        auto cv_src = cpu->allocate(v_src.size() * 4u, si::MemDomain::HostPinned);
+        auto ck_dst = cpu->allocate(seq_kv * nkv * k_str, si::MemDomain::HostPinned);
+        auto cv_dst = cpu->allocate(seq_kv * nkv * v_str, si::MemDomain::HostPinned);
+        std::memcpy((*ck_src)->host_ptr(), k_src.data(), k_src.size() * 4u);
+        std::memcpy((*cv_src)->host_ptr(), v_src.data(), v_src.size() * 4u);
+        check(cpu->op_kv_store(cpu->default_stream(), **ck_src, **cv_src, **ck_dst, **cv_dst,
+                               {.seq_q = seq_kv, .n_kv_heads = nkv, .head_dim = hd,
+                                .dst_pos_offset = 0u, .kv_dtype = si::KVDType::Q8_NVFP4}).is_ok(),
+              "cpu op_kv_store q8-nvfp4");
+        std::vector<uint8_t> k_cpu_enc(seq_kv * nkv * k_str), v_cpu_enc(seq_kv * nkv * v_str);
+        std::memcpy(k_cpu_enc.data(), (*ck_dst)->host_ptr(), k_cpu_enc.size());
+        std::memcpy(v_cpu_enc.data(), (*cv_dst)->host_ptr(), v_cpu_enc.size());
+
+        // Test decode (sq=1), multi-Q (sq=12), prefill (sq=65), and unscaled Gemma4 (scale=1.0)
+        struct Case { uint32_t sq; float scale; const char* tag; };
+        const Case cases[] = {
+            {1u,  1.0f / std::sqrt(static_cast<float>(hd)), "dec"},
+            {12u, 1.0f / std::sqrt(static_cast<float>(hd)), "mq12"},
+            {65u, 1.0f / std::sqrt(static_cast<float>(hd)), "pre65"},
+            {16u, 1.0f, "unscaled"},
+        };
+
+        for (const auto& cs : cases) {
+            std::vector<float> q_in(cs.sq * nh * hd);
+            for (float& x : q_in) x = nd2(rng2) * 0.5f;
+            auto cq = cpu->allocate(q_in.size() * 4u, si::MemDomain::HostPinned);
+            auto co = cpu->allocate(q_in.size() * 4u, si::MemDomain::HostPinned);
+            std::memcpy((*cq)->host_ptr(), q_in.data(), q_in.size() * 4u);
+            si::AttentionParams ap{
+                .seq_q = cs.sq, .seq_kv = seq_kv, .n_heads = nh, .n_kv_heads = nkv,
+                .head_dim = hd, .pos_offset = (cs.sq == 1u) ? (seq_kv - 1u) : 0u,
+                .scale = cs.scale, .causal = true, .kv_dtype = si::KVDType::Q8_NVFP4,
+            };
+            check(cpu->op_attention(cpu->default_stream(), **cq, **ck_dst, **cv_dst, **co, ap).is_ok(), "cpu attn q8-nvfp4");
+            std::vector<float> ref_o(q_in.size());
+            std::memcpy(ref_o.data(), (*co)->host_ptr(), ref_o.size() * 4u);
+
+            for (auto* gpu : gpus) {
+                // Skip XPU for non-standard unscaled? XPU handles all HD <= 512 directly!
+                auto gks = gpu->allocate(k_src.size() * 4u, si::MemDomain::DeviceLocal);
+                auto gvs = gpu->allocate(v_src.size() * 4u, si::MemDomain::DeviceLocal);
+                auto gk  = gpu->allocate(k_cpu_enc.size(), si::MemDomain::DeviceLocal);
+                auto gv  = gpu->allocate(v_cpu_enc.size(), si::MemDomain::DeviceLocal);
+                auto gq  = gpu->allocate(q_in.size() * 4u, si::MemDomain::DeviceLocal);
+                auto go  = gpu->allocate(q_in.size() * 4u, si::MemDomain::DeviceLocal);
+                check(gks && gvs && gk && gv && gq && go, "gpu alloc");
+                check(gpu->copy_to_device(**gks, 0, k_src.data(), k_src.size() * 4u).is_ok(), "h2d k_src");
+                check(gpu->copy_to_device(**gvs, 0, v_src.data(), v_src.size() * 4u).is_ok(), "h2d v_src");
+                check(gpu->op_kv_store(gpu->default_stream(), **gks, **gvs, **gk, **gv,
+                                       {.seq_q = seq_kv, .n_kv_heads = nkv, .head_dim = hd,
+                                        .dst_pos_offset = 0u, .kv_dtype = si::KVDType::Q8_NVFP4}).is_ok(),
+                      "gpu op_kv_store q8-nvfp4");
+                check(gpu->copy_to_device(**gq, 0, q_in.data(), q_in.size() * 4u).is_ok(), "h2d q");
+                check(gpu->op_attention(gpu->default_stream(), **gq, **gk, **gv, **go, ap).is_ok(), "gpu attn q8-nvfp4");
+                check(gpu->synchronize().is_ok(), "gpu sync");
+
+                std::vector<float> got_o(q_in.size());
+                check(gpu->copy_from_device(got_o.data(), **go, 0, got_o.size() * 4u).is_ok(), "d2h o");
+                const float diff = max_abs_diff(ref_o, got_o);
+                if (cs.sq == 1u || cs.sq == 65u || cs.scale > 0.5f) {
+                    std::printf("  [M3/M4] %-9s HD=%-3u %-8s max_diff=%.6f\n",
+                                gpu->info().id.c_str(), hd, cs.tag, diff);
+                }
+                const float tol = (cs.scale > 0.5f) ? 0.025f : 0.015f;
+                if (diff > tol) {
+                    std::fprintf(stderr, "  [MISMATCH] %s HD=%u %s diff=%.6f > %.6f\n",
+                                 gpu->info().id.c_str(), hd, cs.tag, diff, tol);
+                    ++g_fail;
+                }
+            }
+        }
+    }
+
+    // M5: Bit-preserving PagedKVCache::copy_from with independent K/V strides
+    {
+        si::ModelConfig cfg;
+        cfg.num_layers = 2u;
+        cfg.num_heads = 8u;
+        cfg.num_kv_heads = 2u;
+        cfg.head_dim = 128u;
+        cfg.hidden_size = 1024u;
+        cfg.intermediate_size = 2048u;
+        cfg.vocab_size = 256u;
+
+        si::PlacementPlan plan_src, plan_dst;
+        plan_src.layers.resize(2u);
+        plan_dst.layers.resize(2u);
+        si::Device* dst_dev = gpus.empty() ? cpu : gpus[0];
+        for (uint32_t l = 0; l < 2u; ++l) {
+            plan_src.layers[l].attn_device = cpu;
+            plan_src.layers[l].ffn_device  = cpu;
+            plan_dst.layers[l].attn_device = dst_dev;
+            plan_dst.layers[l].ffn_device  = dst_dev;
+        }
+        si::PagedKVCache kv_src, kv_dst;
+        check(kv_src.init(cfg, plan_src, 64u, si::KVDType::Q8_NVFP4).is_ok(), "kv_src init q8-nvfp4");
+        check(kv_dst.init(cfg, plan_dst, 64u, si::KVDType::Q8_NVFP4).is_ok(), "kv_dst init q8-nvfp4");
+        const uint64_t expected_bytes = 2ull * 64ull * 2ull * 208ull; // 2 layers * 64 tok * 2 kvh * 208 B
+        check(kv_src.total_kv_bytes() == expected_bytes, "PagedKVCache total_kv_bytes exact 208 B/hd/tok");
+
+        std::vector<float> k_in(16u * 2u * 128u), v_in(16u * 2u * 128u);
+        for (std::size_t i = 0; i < k_in.size(); ++i) {
+            k_in[i] = std::sin(static_cast<float>(i) * 0.13f);
+            v_in[i] = std::cos(static_cast<float>(i) * 0.17f);
+        }
+        auto bk = cpu->allocate(k_in.size() * 4u, si::MemDomain::HostPinned);
+        auto bv = cpu->allocate(v_in.size() * 4u, si::MemDomain::HostPinned);
+        std::memcpy((*bk)->host_ptr(), k_in.data(), k_in.size() * 4u);
+        std::memcpy((*bv)->host_ptr(), v_in.data(), v_in.size() * 4u);
+        for (uint32_t l = 0; l < 2u; ++l) {
+            check(kv_src.append(l, 0u, 16u, **bk, **bv).is_ok(), "kv_src append");
+        }
+        kv_src.advance(16u);
+        uint64_t xfer = 0u;
+        check(kv_dst.copy_from(kv_src, 16u, &xfer).is_ok(), "kv_dst copy_from bit-preserving");
+        check(xfer == 2ull * 16ull * 2ull * 208ull, "copy_from transferred exact 208 B/hd/tok");
+
+        // Verify exact bit equality of K and V bytes after migration!
+        const std::size_t kb = 16u * 2u * 132u;
+        const std::size_t vb = 16u * 2u * 76u;
+        std::vector<uint8_t> k_got(kb), v_got(vb);
+        check(dst_dev->copy_from_device(k_got.data(), kv_dst.k_buffer(0), 0, kb).is_ok(), "readback k_dst");
+        check(dst_dev->copy_from_device(v_got.data(), kv_dst.v_buffer(0), 0, vb).is_ok(), "readback v_dst");
+        check(std::memcmp(k_got.data(), kv_src.k_buffer(0).host_ptr(), kb) == 0, "K bytes bit-identical after copy_from");
+        check(std::memcmp(v_got.data(), kv_src.v_buffer(0).host_ptr(), vb) == 0, "V bytes bit-identical after copy_from");
+        std::printf("  [M5] PagedKVCache::copy_from cpu:0 -> %s: %llu bytes bit-identical (208 B/head/tok)\n",
+                    dst_dev->info().id.c_str(), static_cast<unsigned long long>(xfer));
+    }
+
+    if (g_fail == 0) {
+        std::printf("[PASS] test_kv_q8_nvfp4\n");
+        return 0;
+    }
+    std::fprintf(stderr, "[FAIL] test_kv_q8_nvfp4 (%d failures)\n", g_fail);
+    return 1;
+}

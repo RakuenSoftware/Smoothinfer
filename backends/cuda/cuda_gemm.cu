@@ -432,6 +432,56 @@ bool CudaDevice::try_gemm_cublas_dequant(const Buffer& a, const Buffer& b, Buffe
     return false;
 }
 
+bool CudaDevice::try_gemm_w8a8(const Buffer& a, const Buffer& b, Buffer& c,
+                               const GemmParams& p, Status& out_st) {
+    if (p.b_dtype != DType::I8 || p.w8a8_act_mode == W8A8ActMode::None) return false;
+    if (!p.b_row_scales || !p.trans_b) {
+        out_st = Status::invalid_argument("cuda W8A8 op_gemm requires trans_b=true and b_row_scales");
+        return true;
+    }
+    const std::size_t q_bytes = static_cast<std::size_t>(p.M) * p.K;
+    const std::size_t s_bytes = static_cast<std::size_t>(p.M) * sizeof(float);
+    if (!ensure_dev_buf_opt(w8a8_a_i8_, q_bytes, q_bytes) ||
+        !ensure_dev_buf_opt(w8a8_a_sc_, s_bytes, std::max<std::size_t>(s_bytes, 1024u))) {
+        out_st = Status::out_of_memory("cuda W8A8 activation scratch allocation failed");
+        return true;
+    }
+    uint32_t sbits = 0u;
+    std::memcpy(&sbits, &p.a_static_scale, sizeof(sbits));
+    const void* a_ptr = a.native_handle();
+    const bool cache_hit = p.reuse_a_preq && w8a8_a_src_ == a_ptr &&
+                           w8a8_a_m_ == p.M && w8a8_a_k_ == p.K &&
+                           w8a8_a_mode_ == p.w8a8_act_mode &&
+                           w8a8_a_policy_ == p.a_scale_policy_id &&
+                           w8a8_a_sbits_ == sbits;
+    auto* aq_ptr = static_cast<int8_t*>(w8a8_a_i8_->native_handle());
+    auto* as_ptr = static_cast<float*>(w8a8_a_sc_->native_handle());
+    if (!cache_hit) {
+        si::gpu::launch_w8a8_quantize_a(stream_->handle(), static_cast<const float*>(a_ptr),
+                                        aq_ptr, as_ptr, p.M, p.K,
+                                        p.w8a8_act_mode, p.a_static_scale);
+        if (c.native_handle() != a_ptr) {
+            w8a8_a_src_ = a_ptr;
+            w8a8_a_m_ = p.M;
+            w8a8_a_k_ = p.K;
+            w8a8_a_mode_ = p.w8a8_act_mode;
+            w8a8_a_policy_ = p.a_scale_policy_id;
+            w8a8_a_sbits_ = sbits;
+        }
+    }
+    if (!si::gpu::launch_w8a8_gemm(stream_->handle(), aq_ptr, as_ptr,
+                                   static_cast<const int8_t*>(b.native_handle()),
+                                   static_cast<const float*>(p.b_row_scales->native_handle()),
+                                   static_cast<float*>(c.native_handle()),
+                                   p.M, p.N, p.K, p.ldc, p.c_col_offset,
+                                   p.alpha, p.beta, has_int8_mma_)) {
+        out_st = Status::unimplemented("cuda W8A8 op_gemm unsupported K (>131072)");
+        return true;
+    }
+    out_st = check_launch();
+    return true;
+}
+
 Status CudaDevice::op_gemm(Stream&, const Buffer& a, const Buffer& b, Buffer& c, const GemmParams& p) {
     if (p.M == 0 || p.N == 0 || p.K == 0) return Status::ok();
     ScopedQ8Invalidate inv_c_guard{this, &c};
@@ -450,6 +500,7 @@ Status CudaDevice::op_gemm(Stream&, const Buffer& a, const Buffer& b, Buffer& c,
         return launch_f32_gemm(a, b, c, p);
     }
     Status fast_st = Status::ok();
+    if (try_gemm_w8a8(a, b, c, p, fast_st)) return fast_st;
     if (try_gemm_nvfp4_planar(a, b, c, p, fast_st)) return fast_st;
     // Native CUDA MXFP8 GEMM: Blackwell/SM80+ FP16 Tensor Core BM=64,BN=64 (M >= 16) + fast vectorized GEMV (M < 16)
     if (p.trans_b && p.b_dtype == DType::MXFP8 && (p.K & 31u) == 0u && p.ldc == 0u && p.c_col_offset == 0u) {
@@ -519,6 +570,43 @@ Status CudaDevice::op_gemm_multi(Stream&, const Buffer& a,
             }
         }
     } inv_multi_guard{this, outs, count};
+    // Stage 3.3: Native SmoothQuant W8A8 multi-output GEMM (fused QKV / Gate+Up with per-output b_row_scales & policy-safe A reuse).
+    if (outs[0].b_dtype == DType::I8 && outs[0].w8a8_act_mode != W8A8ActMode::None) {
+        bool all_w8 = true;
+        for (uint32_t i = 0u; i < count; ++i) {
+            if (!outs[i].b || !outs[i].c || !outs[i].b_row_scales ||
+                outs[i].b_dtype != DType::I8 || outs[i].w8a8_act_mode == W8A8ActMode::None) {
+                all_w8 = false; break;
+            }
+        }
+        if (all_w8) {
+            cudaSetDevice(dev_id_);
+            for (uint32_t i = 0u; i < count; ++i) {
+                GemmParams gp{};
+                gp.M = M;
+                gp.N = outs[i].N;
+                gp.K = K;
+                gp.trans_b = true;
+                gp.alpha = outs[i].alpha;
+                gp.beta = outs[i].beta;
+                gp.dtype = DType::F32;
+                gp.b_dtype = DType::I8;
+                gp.reuse_a_preq = (i > 0u);
+                gp.ldc = outs[i].c_row_stride;
+                gp.c_col_offset = outs[i].c_col_offset;
+                gp.b_row_scales = outs[i].b_row_scales;
+                gp.a_static_scale = outs[i].a_static_scale;
+                gp.w8a8_act_mode = outs[i].w8a8_act_mode;
+                gp.a_scale_policy_id = outs[i].a_scale_policy_id;
+                Status fast_st = Status::ok();
+                if (!try_gemm_w8a8(a, *outs[i].b, *outs[i].c, gp, fast_st)) {
+                    return Status::unimplemented("cuda W8A8 op_gemm_multi failed");
+                }
+                if (!fast_st) return fast_st;
+            }
+            return Status::ok();
+        }
+    }
 #if defined(CUDART_VERSION) && CUDART_VERSION >= 12080
     // Prefill / batch (M >= kNvfp4LtMinM) planar NVFP4 multi-output GEMM: quantizes A ONCE -> cuBLASLt FP4 TC for all outputs!
     ScopedEv ev_multi_guard(*this, 1, M == prof_m_);

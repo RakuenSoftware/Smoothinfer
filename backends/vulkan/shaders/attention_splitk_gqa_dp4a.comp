@@ -41,7 +41,9 @@ const uint EPL      = HD >> 5u;             // 2, 4, 8, 16
 const uint QWORDS   = (EPL + 3u) >> 2u;     // 1, 1, 2, 4
 const uint SC_W16   = (((HD + 15u) >> 4u) + 3u) >> 2u;
 const uint SC_W32   = (((HD + 31u) >> 5u) + 3u) >> 2u;
-const uint BLKS     = (KV_DT == 5u) ? (HD >> 4u) : ((KV_DT == 8u) ? (HD >> 5u) : 1u);
+const uint K_DT     = (KV_DT == 9u) ? 2u : KV_DT;
+const uint V_DT     = (KV_DT == 9u) ? 5u : KV_DT;
+const uint BLKS     = (KV_DT == 5u || KV_DT == 9u) ? (HD >> 4u) : ((KV_DT == 8u) ? (HD >> 5u) : 1u);
 const uint EFF_COLS = (KV_DT == 6u || KV_DT == 7u) ? 32u : BLKS;
 const uint WORDS_S  = 32u * QWORDS;
 
@@ -53,7 +55,17 @@ shared float s_veff[8u * EFF_COLS];
 void unpack_k_to_lds(uint kv_base_w, uint warp, uint lane, uint d0) {
     uint dst_off = warp * WORDS_S;
     uint eff_off = warp * EFF_COLS;
-    if (KV_DT == 5u) {
+    if (K_DT == 2u) {
+        if (lane == 0u) s_keff[eff_off + 0u] = uintBitsToFloat(K[kv_base_w]);
+        uint dat = kv_base_w + 1u;
+        if (EPL >= 4u) {
+            for (uint q = 0u; q < QWORDS; ++q) {
+                s_K[dst_off + lane * QWORDS + q] = K[dat + lane * QWORDS + q];
+            }
+        } else {
+            s_K[dst_off + lane] = (K[dat + (lane >> 1u)] >> ((lane & 1u) * 16u)) & 0x0000FFFFu;
+        }
+    } else if (K_DT == 5u) {
         uint hdr = (lane <= SC_W16) ? K[kv_base_w + lane] : 0u;
         float hsc = uintBitsToFloat(subgroupShuffle(hdr, 0u)) * 0.5;
         if (lane < BLKS) {
@@ -87,7 +99,7 @@ void unpack_k_to_lds(uint kv_base_w, uint warp, uint lane, uint d0) {
                 s_K[dst_off + lane * 4u + 3u] = (b >> 16u) & 0x0000FFFFu;
             }
         }
-    } else if (KV_DT == 8u) {
+    } else if (K_DT == 8u) {
         uint hdr = (lane < SC_W32) ? K[kv_base_w + lane] : 0u;
         if (lane < BLKS) {
             uint ue = (subgroupShuffle(hdr, lane >> 2u) >> ((lane & 3u) * 8u)) & 0xFFu;
@@ -123,7 +135,7 @@ void unpack_k_to_lds(uint kv_base_w, uint warp, uint lane, uint d0) {
     } else {
         float base_sc;
         uint dat;
-        if (KV_DT == 6u) {
+        if (K_DT == 6u) {
             uint h0 = (lane == 0u) ? K[kv_base_w] : 0u;
             base_sc = uintBitsToFloat(subgroupShuffle(h0, 0u));
             dat = kv_base_w + 1u;
@@ -156,7 +168,7 @@ void unpack_k_to_lds(uint kv_base_w, uint warp, uint lane, uint d0) {
 void unpack_v_to_lds(uint kv_base_w, uint warp, uint lane, uint d0) {
     uint dst_off = warp * WORDS_S;
     uint eff_off = warp * EFF_COLS;
-    if (KV_DT == 5u) {
+    if (V_DT == 5u) {
         uint hdr = (lane <= SC_W16) ? V[kv_base_w + lane] : 0u;
         float hsc = uintBitsToFloat(subgroupShuffle(hdr, 0u)) * 0.5;
         if (lane < BLKS) {
@@ -190,7 +202,7 @@ void unpack_v_to_lds(uint kv_base_w, uint warp, uint lane, uint d0) {
                 s_V[dst_off + lane * 4u + 3u] = (b >> 16u) & 0x0000FFFFu;
             }
         }
-    } else if (KV_DT == 8u) {
+    } else if (V_DT == 8u) {
         uint hdr = (lane < SC_W32) ? V[kv_base_w + lane] : 0u;
         if (lane < BLKS) {
             uint ue = (subgroupShuffle(hdr, lane >> 2u) >> ((lane & 3u) * 8u)) & 0xFFu;
@@ -226,7 +238,7 @@ void unpack_v_to_lds(uint kv_base_w, uint warp, uint lane, uint d0) {
     } else {
         float base_sc;
         uint dat;
-        if (KV_DT == 6u) {
+        if (V_DT == 6u) {
             uint h0 = (lane == 0u) ? V[kv_base_w] : 0u;
             base_sc = uintBitsToFloat(subgroupShuffle(h0, 0u));
             dat = kv_base_w + 1u;
@@ -349,20 +361,22 @@ void main() {
     if (has_h0) quant_q_lane(q_off + h0 * HD + d0, hi_prec_q, q0_hi, q0_lo, q0_sc);
     if (GQA_GT8 != 0u && has_h1) quant_q_lane(q_off + h1 * HD + d0, hi_prec_q, q1_hi, q1_lo, q1_sc);
 
-    uint h_words = kv_head_words(KV_DT, HD);
+    uint h_words_k = kv_head_words(K_DT, HD);
+    uint h_words_v = kv_head_words(V_DT, HD);
     bool use_softcap = (pc.logit_softcap > 0.0);
     const float kLog2E = 1.4426950408889634;
     const float kLn2   = 0.6931471805599453;
     float scale_l2 = use_softcap ? pc.scale : (pc.scale * kLog2E);
-    uint eff_col = (KV_DT == 5u) ? (d0 >> 4u) : ((KV_DT == 8u) ? (d0 >> 5u) : lane);
+    uint eff_col_k = (K_DT == 2u) ? 0u : ((K_DT == 5u) ? (d0 >> 4u) : ((K_DT == 8u) ? (d0 >> 5u) : lane));
+    uint eff_col   = (V_DT == 5u) ? (d0 >> 4u) : ((V_DT == 8u) ? (d0 >> 5u) : lane);
 
     // 8-token tiled cooperative LDS direct-integer DP4A loop (ZERO FP16/FP32 dequant!)
     for (uint t0 = k_start; t0 < k_end; t0 += 8u) {
         uint tile_n = min(8u, k_end - t0);
         if (warp < tile_n) {
-            uint kv_base_w = ((t0 + warp) * pc.n_kv_heads + kv_h) * h_words;
-            unpack_k_to_lds(kv_base_w, warp, lane, d0);
-            unpack_v_to_lds(kv_base_w, warp, lane, d0);
+            uint tok_h = (t0 + warp) * pc.n_kv_heads + kv_h;
+            unpack_k_to_lds(tok_h * h_words_k, warp, lane, d0);
+            unpack_v_to_lds(tok_h * h_words_v, warp, lane, d0);
         }
         barrier();
 
@@ -371,7 +385,7 @@ void main() {
             float rmax0 = -3.402823466e+38, rmax1 = -3.402823466e+38;
             for (uint kt = 0u; kt < tile_n; ++kt) {
                 uint k_off = kt * WORDS_S + lane * QWORDS;
-                float k_sc = s_keff[kt * EFF_COLS + eff_col];
+                float k_sc = s_keff[kt * EFF_COLS + eff_col_k];
                 int dh0 = 0, dl0 = 0, dh1 = 0, dl1 = 0;
                 for (uint q = 0u; q < QWORDS; ++q) {
                     int kv = int(s_K[k_off + q]);

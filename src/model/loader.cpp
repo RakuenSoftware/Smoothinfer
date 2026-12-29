@@ -394,6 +394,10 @@ void normalize_archive_tensors(ModelArchive& archive) {
                 wt.shape[0] = static_cast<int64_t>(nrows);
                 wt.data = base + row_off * row_bytes;
                 wt.nbytes = static_cast<std::size_t>(nrows) * row_bytes;
+                if (t.row_scales && t.row_scale_count == total_rows) {
+                    wt.row_scales = t.row_scales + row_off;
+                    wt.row_scale_count = nrows;
+                }
                 archive.tensors[out_name] = std::move(wt);
             };
             emit(q_name, 0, q_rows);
@@ -410,6 +414,12 @@ void normalize_archive_tensors(ModelArchive& archive) {
             const auto* base = static_cast<const uint8_t*>(t.data);
             WeightTensor wg = t; wg.name = g_name; wg.shape[0] = half_rows; wg.data = base; wg.nbytes = half_bytes;
             WeightTensor wu = t; wu.name = u_name; wu.shape[0] = half_rows; wu.data = base + half_bytes; wu.nbytes = half_bytes;
+            if (t.row_scales && t.row_scale_count == static_cast<uint64_t>(t.shape[0])) {
+                wg.row_scales = t.row_scales;
+                wg.row_scale_count = static_cast<uint64_t>(half_rows);
+                wu.row_scales = t.row_scales + static_cast<uint64_t>(half_rows);
+                wu.row_scale_count = static_cast<uint64_t>(half_rows);
+            }
             archive.tensors[wg.name] = std::move(wg);
             archive.tensors[wu.name] = std::move(wu);
             archive.tensors.erase(name);

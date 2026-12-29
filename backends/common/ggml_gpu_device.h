@@ -817,6 +817,24 @@ __device__ __forceinline__ uint2 rdna3_ld_u2_nt(const uint2* p) {
 
 #endif
 
+#ifndef SI_HIP_HAS_RDNA3_WMMA
+#if defined(__HIP_DEVICE_COMPILE__) && \
+    (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+     defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || defined(__gfx1153__))
+#define SI_HIP_HAS_RDNA3_WMMA 1
+#else
+#define SI_HIP_HAS_RDNA3_WMMA 0
+#endif
+#endif
+
+#ifndef SI_HIP_HAS_RDNA4_WMMA
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1200__) || defined(__gfx1201__))
+#define SI_HIP_HAS_RDNA4_WMMA 1
+#else
+#define SI_HIP_HAS_RDNA4_WMMA 0
+#endif
+#endif
+
 #if SI_HIP_HAS_RDNA3_WMMA
 __device__ __forceinline__ uint32_t rdna3_pk_f16(float a, float b) {
     using v2hf = __fp16 __attribute__((ext_vector_type(2)));

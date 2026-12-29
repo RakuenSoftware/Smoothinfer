@@ -87,6 +87,9 @@ Status CudaDevice::init() {
     has_cublas_fp16_tc_ = (cc_major_ >= 7);  // Volta sm_70+ cuBLAS FP16 Tensor Cores
     has_tensor_cores_   = (cc_major_ > 7) || (cc_major_ == 7 && cc_minor_ >= 5);  // Turing sm_75+ WMMA
     has_int8_mma_       = (cc_major_ >= 8);  // Ampere sm_80+ mma.sync / cp.async / BF16 TC
+    if (has_tensor_cores_) {
+        info_.supported_quants |= QuantBit::W8A8_NATIVE;
+    }
     has_fp4_tc_         = (cc_major_ >= 10); // All Blackwell: sm_100/103 (B200/B300) + sm_120/121 (RTX 50xx/GB10)
     // Scale dequant scratch cap with GPU VRAM (16 MiB on 4 GB cards .. 96 MiB on 16+ GB cards).
     max_deq_scratch_bytes_ = std::clamp<std::size_t>(

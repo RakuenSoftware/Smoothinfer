@@ -1599,7 +1599,7 @@ Status CudaDevice::op_moe_fused_ffn(Stream&,
     const bool prefer_small_dedup = small_dedup_moe_enabled() && !p.non_gated &&
                                     p.M >= small_dedup_min_m && p.M <= 7u && (p.M * p.top_k) <= 96u;
     const bool can_grouped =
-        (p.M >= 8u) && !prefer_small_dedup && (p.num_experts <= max_grouped_e) &&
+        ((p.M >= 8u) || p.accumulate_out) && !(prefer_small_dedup && x_q8_ptr != nullptr) && (p.num_experts <= max_grouped_e) &&
         ((p.H & 31u) == 0u) && ((p.FF & 31u) == 0u) &&
         (nvfp4_grouped || likely_fp4_moe || x_q8_ptr != nullptr) &&
         (p.non_gated ? (p.up_dtype == DType::MXFP4)

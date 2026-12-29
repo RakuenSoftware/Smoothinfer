@@ -4,6 +4,7 @@ set(SI_VK_SHADERS
   argmax
   f32_to_f16
   f32_to_q8_1
+  f32_to_w8a8_i8
   silu_mul
   silu_mul_f16
   rmsnorm
@@ -21,6 +22,8 @@ set(SI_VK_SHADERS
   gemm_quant_iq4_xs
   gemm_quant_q8_0_mrow
   gemm_quant_q8_0_dp4a
+  gemm_w8a8_dp4a
+  gemm_w8a8_wmma
   gemm_quant_k_dp4a
   gemm_quant_q4_k_mrow
   gemm_quant_q5_k_mrow

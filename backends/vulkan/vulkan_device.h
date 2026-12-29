@@ -427,14 +427,30 @@ private:
             cached_a_q8_src_ = VK_NULL_HANDLE;
             cached_a_q8_elems_ = 0;
         }
+        if (buf == VK_NULL_HANDLE || buf == cached_a_w8a8_src_) {
+            cached_a_w8a8_src_ = VK_NULL_HANDLE;
+            cached_a_w8a8_m_ = 0u;
+            cached_a_w8a8_k_ = 0u;
+            cached_a_w8a8_mode_ = W8A8ActMode::None;
+            cached_a_w8a8_policy_ = 0u;
+            cached_a_w8a8_sbits_ = 0u;
+        }
     }
 
     BufferPtr a_q8_buf_;
     BufferPtr a_q8_d_buf_;
+    BufferPtr a_w8a8_buf_;
+    BufferPtr a_w8a8_s_buf_;
     VkBuffer cached_a_f16_src_ = VK_NULL_HANDLE;
     std::size_t cached_a_f16_elems_ = 0;
     VkBuffer cached_a_q8_src_ = VK_NULL_HANDLE;
     std::size_t cached_a_q8_elems_ = 0;
+    VkBuffer cached_a_w8a8_src_ = VK_NULL_HANDLE;
+    uint32_t cached_a_w8a8_m_ = 0u;
+    uint32_t cached_a_w8a8_k_ = 0u;
+    W8A8ActMode cached_a_w8a8_mode_ = W8A8ActMode::None;
+    uint32_t cached_a_w8a8_policy_ = 0u;
+    uint32_t cached_a_w8a8_sbits_ = 0u;
 
     std::vector<PipelineBundle*> created_pipelines_;
     PipelineBundle pipe_add_{};
@@ -442,6 +458,7 @@ private:
     PipelineBundle pipe_argmax_{};
     PipelineBundle pipe_f32_to_f16_{};
     PipelineBundle pipe_f32_to_q8_1_{};
+    PipelineBundle pipe_f32_to_w8a8_i8_{};
     PipelineBundle pipe_silu_mul_{};
     PipelineBundle pipe_silu_mul_f16_{};
     PipelineBundle pipe_rmsnorm_{};
@@ -461,6 +478,8 @@ private:
     PipelineBundle pipe_gemm_quant_iq4_xs_{};
     PipelineBundle pipe_gemm_quant_q8_0_mrow_[5]{};
     PipelineBundle pipe_gemm_quant_q8_0_dp4a_[8]{};
+    PipelineBundle pipe_gemm_w8a8_dp4a_[8]{};
+    PipelineBundle pipe_gemm_w8a8_wmma_[2]{};
     PipelineBundle pipe_gemm_quant_q4_k_dp4a_[7]{};
     PipelineBundle pipe_gemm_quant_q5_k_dp4a_[7]{};
     PipelineBundle pipe_gemm_quant_q6_k_dp4a_[7]{};
@@ -575,6 +594,8 @@ private:
     Status ensure_a_f16(const Buffer& a, std::size_t elems);
 
     Status ensure_a_q8_1(const Buffer& a, std::size_t elems);
+    Status ensure_a_w8a8(const Buffer& a, uint32_t M, uint32_t K,
+                         W8A8ActMode mode, float static_scale, uint32_t policy_id);
 
     template <typename Map, typename Key>
     StatusOr<const PipelineBundle*> get_or_create_cached_pipe(

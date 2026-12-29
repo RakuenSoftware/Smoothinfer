@@ -45,6 +45,8 @@ layout(push_constant) uniform Push {
 const uint WG_Y    = gl_WorkGroupSize.y;                       // 4 (HD64/128/512) or 8 (HD256 BR64)
 const uint THREADS = 32u * WG_Y;
 const bool SPLIT_N = (HD >= 256u);
+const uint K_DT    = (KV_DT == 9u) ? 2u : KV_DT;
+const uint V_DT    = (KV_DT == 9u) ? 5u : KV_DT;
 const bool BLK32   = (KV_DT == 6u || KV_DT == 7u || KV_DT == 8u);
 const uint HD_U32  = HD >> 2u;                                 // 16, 32, 64, 128
 const uint QTILES  = HD >> 4u;                                 // 4, 8, 16, 32
@@ -76,7 +78,7 @@ shared float s_psc[WG_Y * 16u];
 
 void unpack_blk_k(uint tok_idx, uint kv_h, uint h_words, uint blk, uint kt) {
     uint base_w = (tok_idx * pc.n_kv_heads + kv_h) * h_words;
-    if (KV_DT == 5u) {
+    if (K_DT == 5u) {
         float hsc = uintBitsToFloat(K[base_w]) * 0.5;
         uint fp8  = (K[base_w + 1u + (blk >> 2u)] >> ((blk & 3u) * 8u)) & 0xFFu;
         s_kvblk[blk * 32u + kt] = hsc * fp8_e4m3_pos_to_f32(fp8);
@@ -86,7 +88,7 @@ void unpack_blk_k(uint tok_idx, uint kv_h, uint h_words, uint blk, uint kt) {
         kv_e2m1x8_to_i8x8(K[dat + 1u], w2, w3);
         uint dst = kt * HD_U32 + (blk << 2u);
         s_KV[dst + 0u] = w0; s_KV[dst + 1u] = w1; s_KV[dst + 2u] = w2; s_KV[dst + 3u] = w3;
-    } else if (KV_DT == 8u) {
+    } else if (K_DT == 8u) {
         uint ue  = (K[base_w + (blk >> 2u)] >> ((blk & 3u) * 8u)) & 0xFFu;
         s_kvblk[blk * 32u + kt] = 0.5 * kv_ue8m0_to_f32(ue);
         uint dat = base_w + SC_W32 + (blk << 2u);
@@ -98,10 +100,10 @@ void unpack_blk_k(uint tok_idx, uint kv_h, uint h_words, uint blk, uint kt) {
         uint dst = kt * HD_U32 + (blk << 3u);
         s_KV[dst + 0u] = w0; s_KV[dst + 1u] = w1; s_KV[dst + 2u] = w2; s_KV[dst + 3u] = w3;
         s_KV[dst + 4u] = w4; s_KV[dst + 5u] = w5; s_KV[dst + 6u] = w6; s_KV[dst + 7u] = w7;
-    } else if (KV_DT == 6u || KV_DT == 7u) {
+    } else if (K_DT == 6u || K_DT == 7u) {
         float base_sc;
         uint dat;
-        if (KV_DT == 6u) {
+        if (K_DT == 6u) {
             base_sc = uintBitsToFloat(K[base_w]);
             dat = base_w + 1u + (blk << 3u);
         } else {
@@ -153,14 +155,14 @@ void unpack_blk_v_vt(uint tok_idx, bool valid, uint kv_h, uint h_words, uint blk
     float sc = 0.0;
     if (valid) {
         uint base_w = (tok_idx * pc.n_kv_heads + kv_h) * h_words;
-        if (KV_DT == 5u) {
+        if (V_DT == 5u) {
             float hsc = uintBitsToFloat(V[base_w]) * 0.5;
             uint fp8  = (V[base_w + 1u + (blk >> 2u)] >> ((blk & 3u) * 8u)) & 0xFFu;
             sc = hsc * fp8_e4m3_pos_to_f32(fp8);
             uint dat = base_w + 1u + SC_W16 + (blk << 1u);
             kv_e2m1x8_to_i8x8(V[dat + 0u], w0, w1);
             kv_e2m1x8_to_i8x8(V[dat + 1u], w2, w3);
-        } else if (KV_DT == 8u) {
+        } else if (V_DT == 8u) {
             uint ue  = (V[base_w + (blk >> 2u)] >> ((blk & 3u) * 8u)) & 0xFFu;
             sc = 0.5 * kv_ue8m0_to_f32(ue);
             uint dat = base_w + SC_W32 + (blk << 2u);
@@ -168,10 +170,10 @@ void unpack_blk_v_vt(uint tok_idx, bool valid, uint kv_h, uint h_words, uint blk
             kv_e2m1x8_to_i8x8(V[dat + 1u], w2, w3);
             kv_e2m1x8_to_i8x8(V[dat + 2u], w4, w5);
             kv_e2m1x8_to_i8x8(V[dat + 3u], w6, w7);
-        } else if (KV_DT == 6u || KV_DT == 7u) {
+        } else if (V_DT == 6u || V_DT == 7u) {
             float base_sc;
             uint dat;
-            if (KV_DT == 6u) {
+            if (V_DT == 6u) {
                 base_sc = uintBitsToFloat(V[base_w]);
                 dat = base_w + 1u + (blk << 3u);
             } else {
@@ -216,8 +218,9 @@ void main() {
     uint h  = gl_WorkGroupID.y;
     if (q0 >= pc.seq_q || h >= pc.n_heads) return;
 
-    uint kv_h    = h / (pc.n_heads / pc.n_kv_heads);
-    uint h_words = kv_head_words(KV_DT, HD);
+    uint kv_h      = h / (pc.n_heads / pc.n_kv_heads);
+    uint h_words_k = kv_head_words(K_DT, HD);
+    uint h_words_v = kv_head_words(V_DT, HD);
 
     // 1. Quantize Q[BR][HD] -> packed word-aligned s_Q[BR * HD_U32] (+ s_Q_lo when HI_PREC_Q)
     for (uint r = warp; r < BR; r += WG_Y) {
@@ -329,7 +332,7 @@ void main() {
         for (uint idx = tid; idx < total_b; idx += THREADS) {
             uint kt = idx / SC_BLKS, blk = idx % SC_BLKS;
             if (kt < tile_n) {
-                unpack_blk_k(t0 + kt, kv_h, h_words, blk, kt);
+                unpack_blk_k(t0 + kt, kv_h, h_words_k, blk, kt);
             } else {
                 s_kvblk[blk * 32u + kt] = 0.0;
                 if (BLK32) {
@@ -546,7 +549,7 @@ void main() {
             uint blk    = rem % SC_BLKS;
             uint kt_grp = rem / SC_BLKS;
             uint kt     = (kt_grp << 2u) | kt_sub;
-            unpack_blk_v_vt(t0 + kt, kt < tile_n, kv_h, h_words, blk, kt, kt_grp, kt_sub, lane_base4);
+            unpack_blk_v_vt(t0 + kt, kt < tile_n, kv_h, h_words_v, blk, kt, kt_grp, kt_sub, lane_base4);
         }
         barrier();
 
