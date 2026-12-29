@@ -1199,6 +1199,57 @@ void test_ple_parallel_gather_parity() {
     CHECK(st_batch.tok_hist == st_seq.tok_hist, "parallel PLE rolling tok_hist parity");
 }
 
+static void test_f32_n1_batched_gemm_parity() {
+    si::DeviceRegistry reg;
+    CHECK(reg.discover().is_ok(), "f32_n1 discover ok");
+    si::Device* cuda = nullptr;
+    for (si::Device* d : reg.devices()) {
+        if (d->info().id.rfind("cuda:", 0) == 0) { cuda = d; break; }
+    }
+    if (!cuda) return;
+    constexpr uint32_t K = 2048u;
+    std::vector<float> b(K);
+    for (uint32_t k = 0u; k < K; ++k) {
+        b[k] = std::sin(static_cast<float>(k) * 0.017f) * 0.25f;
+    }
+    auto db = cuda->allocate(K * sizeof(float), si::MemDomain::DeviceLocal);
+    CHECK(db.is_ok(), "f32_n1 alloc B");
+    if (!db) return;
+    CHECK(cuda->copy_to_device(**db, 0, b.data(), K * sizeof(float)).is_ok(), "f32_n1 upload B");
+    for (uint32_t M : {1u, 3u, 17u, 91u}) {
+        std::vector<float> a(static_cast<std::size_t>(M) * K);
+        for (std::size_t i = 0; i < a.size(); ++i) {
+            a[i] = std::cos(static_cast<float>(i) * 0.013f) * 0.5f;
+        }
+        auto da = cuda->allocate(a.size() * sizeof(float), si::MemDomain::DeviceLocal);
+        auto dc = cuda->allocate(M * sizeof(float), si::MemDomain::DeviceLocal);
+        CHECK(da.is_ok() && dc.is_ok(), "f32_n1 alloc A/C");
+        if (!da || !dc) return;
+        CHECK(cuda->copy_to_device(**da, 0, a.data(), a.size() * sizeof(float)).is_ok(), "f32_n1 upload A");
+        for (float beta : {0.0f, 0.35f}) {
+            constexpr float alpha = 1.25f;
+            std::vector<float> c_init(M);
+            for (uint32_t m = 0u; m < M; ++m) c_init[m] = -0.3f + 0.07f * static_cast<float>(m);
+            CHECK(cuda->copy_to_device(**dc, 0, c_init.data(), M * sizeof(float)).is_ok(), "f32_n1 upload C");
+            CHECK(cuda->op_gemm(cuda->default_stream(), **da, **db, **dc,
+                                {.M = M, .N = 1u, .K = K, .trans_b = true,
+                                 .alpha = alpha, .beta = beta, .b_dtype = si::DType::F32}).is_ok(),
+                  "f32_n1 cuda op_gemm");
+            std::vector<float> got(M, 0.0f);
+            CHECK(cuda->copy_from_device(got.data(), **dc, 0, M * sizeof(float)).is_ok(), "f32_n1 read C");
+            float max_diff = 0.0f;
+            for (uint32_t m = 0u; m < M; ++m) {
+                double dot = 0.0;
+                for (uint32_t k = 0u; k < K; ++k) dot += static_cast<double>(a[static_cast<std::size_t>(m) * K + k]) * b[k];
+                const float ref = alpha * static_cast<float>(dot) + (beta != 0.0f ? beta * c_init[m] : 0.0f);
+                max_diff = std::max(max_diff, std::fabs(got[m] - ref));
+            }
+            CHECK(max_diff < 1e-4f, "f32_n1 batched GEMM parity vs FP64 ref");
+        }
+    }
+    std::printf("Qwen4Exp cuda:0 F32 N=1 batched GEMM parity (M=1/3/17/91, beta=0/0.35) OK\n");
+}
+
 int main() {
     test_ple_hash_and_conv();
     test_uma_ple_ram_headroom();
@@ -1207,6 +1258,7 @@ int main() {
     test_iq4_xs_lop3_e2m1_mapping();
     test_synthetic_qwen4exp_end_to_end();
     test_cuda_prefill_hc_gdn_moe_parity();
+    test_f32_n1_batched_gemm_parity();
     if (g_fails == 0) {
         std::printf("test_qwen4exp: ALL PASSED\n");
         return 0;

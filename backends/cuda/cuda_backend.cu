@@ -1022,6 +1022,14 @@ StatusOr<int32_t> CudaDevice::op_argmax_offset(Stream&, const Buffer& x,
 }
 
 Status CudaDevice::launch_f32_gemm(const Buffer& a, const Buffer& b, Buffer& c, const GemmParams& p) {
+    if (p.trans_b && p.N == 1u && p.M >= 2u && (p.K & 3u) == 0u && p.ldc == 0u && p.c_col_offset == 0u) {
+        si::gpu::k_gemv_f32_n1_batched<8u><<<p.M, 256u, 0, stream_->handle()>>>(
+            static_cast<const float*>(a.native_handle()),
+            static_cast<const float*>(b.native_handle()),
+            static_cast<float*>(c.native_handle()),
+            p.M, p.K, p.alpha, p.beta);
+        return check_launch();
+    }
     if (cublas_ && p.trans_b && p.M >= 16u && !capturing_graph_) {
         const float alpha_v = p.alpha;
         const float beta_v  = p.beta;

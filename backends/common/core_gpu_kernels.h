@@ -807,6 +807,50 @@ k_gemv_f32_tb_1row(const float* __restrict__ A, const float* __restrict__ B, flo
     }
 }
 
+// M-parallel 1-block-per-token F32 dot-product kernel for N == 1 (e.g. shared-expert scalar gate):
+// Keeps the single weight row B[K] L2-resident across all M blocks and avoids cuBLAS N=1 overhead.
+template <uint32_t NW = 8u>
+__global__ void __launch_bounds__(NW * 32u)
+k_gemv_f32_n1_batched(const float* __restrict__ A, const float* __restrict__ B, float* __restrict__ C,
+                      uint32_t M, uint32_t K, float alpha, float beta) {
+    constexpr uint32_t NT = NW * 32u;
+    const uint32_t m = blockIdx.x;
+    if (m >= M) return;
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t warp = tid >> 5u;
+    const uint32_t lane = tid & 31u;
+    const float4* a4 = reinterpret_cast<const float4*>(A + static_cast<std::size_t>(m) * K);
+    const float4* b4 = reinterpret_cast<const float4*>(B);
+    const uint32_t k4 = K >> 2u;
+    float acc0 = 0.0f, acc1 = 0.0f;
+    uint32_t i = tid;
+    for (; i + NT < k4; i += NT * 2u) {
+        const float4 va0 = a4[i];
+        const float4 va1 = a4[i + NT];
+        const float4 vb0 = core_ldg_f4(b4 + i);
+        const float4 vb1 = core_ldg_f4(b4 + i + NT);
+        acc0 = fmaf(va0.x, vb0.x, fmaf(va0.y, vb0.y, fmaf(va0.z, vb0.z, fmaf(va0.w, vb0.w, acc0))));
+        acc1 = fmaf(va1.x, vb1.x, fmaf(va1.y, vb1.y, fmaf(va1.z, vb1.z, fmaf(va1.w, vb1.w, acc1))));
+    }
+    if (i < k4) {
+        const float4 va0 = a4[i];
+        const float4 vb0 = core_ldg_f4(b4 + i);
+        acc0 = fmaf(va0.x, vb0.x, fmaf(va0.y, vb0.y, fmaf(va0.z, vb0.z, fmaf(va0.w, vb0.w, acc0))));
+    }
+    const float wsum = subwarp32_allreduce_sum(acc0 + acc1);
+    __shared__ float s_w[NW];
+    if (lane == 0u) s_w[warp] = wsum;
+    __syncthreads();
+    if (tid == 0u) {
+        float sum = s_w[0];
+        #pragma unroll
+        for (uint32_t w = 1u; w < NW; ++w) sum += s_w[w];
+        float val = alpha * sum;
+        if (beta != 0.0f) val += beta * C[m];
+        C[m] = val;
+    }
+}
+
 // Multi-token (2 <= MB <= 12) weight-reusing 1-block-per-row F32 GEMV (reads B ONCE across MB tokens).
 template <uint32_t MB, uint32_t NW = 4u>
 __global__ void __launch_bounds__(NW * 32u)
