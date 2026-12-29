@@ -506,7 +506,7 @@ private:
 
     Status init_attention_pipelines(uint32_t w32, uint32_t attn_sg, uint32_t max_smem_bytes, bool is_intel_gpu);
 
-    Status init_hc_gdn_moe_pipelines(uint32_t w32, uint32_t attn_sg, bool has_sg_shuffle);
+    Status init_hc_gdn_moe_pipelines(uint32_t w32, uint32_t attn_sg, bool has_sg_shuffle, bool is_intel_gpu);
 
     Status ensure_a_f16(const Buffer& a, std::size_t elems);
 

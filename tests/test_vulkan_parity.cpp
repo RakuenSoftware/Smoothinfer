@@ -443,6 +443,7 @@ int main() {
         };
         const MoeCase cases[] = {
             {"iq3_xxs+iq4_xs(M=1)", 1u, 256u, 256u, 8u, 3u, si::DType::IQ3_XXS, si::DType::IQ4_XS, si::DType::IQ4_XS, false, false},
+            {"iq3_xxs+iq4_xs(E=256,M=9)", 9u, 256u, 256u, 256u, 8u, si::DType::IQ3_XXS, si::DType::IQ4_XS, si::DType::IQ4_XS, false, false},
             {"iq3_xxs+iq4_xs(M=5)", 5u, 256u, 256u, 8u, 3u, si::DType::IQ3_XXS, si::DType::IQ4_XS, si::DType::IQ4_XS, false, false},
             {"q4k+q5k+q6k(gelu,acc)", 3u, 256u, 256u, 6u, 2u, si::DType::Q4_K, si::DType::Q5_K, si::DType::Q6_K, true, true},
             {"q8_0(M=2)", 2u, 128u, 64u, 6u, 2u, si::DType::Q8_0, si::DType::Q8_0, si::DType::Q8_0, false, false},
@@ -545,6 +546,7 @@ int main() {
                 {1u, 128u, 4u, 256u, true,  true},
                 {3u,  96u, 2u, 128u, true,  false},
                 {11u, 128u, 4u, 256u, true, true},
+                {19u, 128u, 4u, 256u, true, true},
                 {5u,  128u, 2u, 512u, true, false}}) {
             const uint32_t HN = hc.HC * hc.H;
             auto hh = make_random(hc.M * HN, 501u + hc.M);
@@ -608,9 +610,10 @@ int main() {
                                                          hc.with_prev ? vpi.get() : nullptr,
                                                          *vw, *vwdi, *vwup, *vx, *vinj, hp);
             if (!hfst.is_ok()) {
-                // When SI_VK_DISABLE_DP4A=1, M > 3 falls back cleanly to unfused HC in TransformerModel.
+                // When SI_VK_DISABLE_DP4A=1 (M > 3) or on WMMA GPUs (M > 12), HC falls back cleanly to unfused WMMA/FP16.
                 const char* no_dp4a = std::getenv("SI_VK_DISABLE_DP4A");
-                SI_CHECK(hc.M > 3u && no_dp4a && no_dp4a[0] == '1');
+                const bool wmma_gpu = vk->info().extra_info.find("wmma=f16") != std::string::npos;
+                SI_CHECK(hc.M > 3u && ((no_dp4a && no_dp4a[0] == '1') || (hc.M > 12u && wmma_gpu)));
                 continue;
             }
             std::vector<float> xc(hc.M * hc.H), xu(hc.M * hc.H), xv(hc.M * hc.H);
