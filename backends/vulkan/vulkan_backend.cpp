@@ -501,7 +501,7 @@ Status VulkanDevice::init() {
     if (!(st = init_gemm_pipelines(w32, is_intel_gpu))) return st;
     if (!(st = init_attention_pipelines(w32, attn_sg, max_smem_bytes, is_intel_gpu))) return st;
     const bool has_sg_shuffle = ((sg_props.supportedOperations & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) != 0u);
-    if (!(st = init_hc_gdn_moe_pipelines(w32, attn_sg, has_sg_shuffle))) return st;
+    if (!(st = init_hc_gdn_moe_pipelines(w32, attn_sg, has_sg_shuffle, is_intel_gpu))) return st;
 
     // Populate DeviceInfo.
     info_.id = "vulkan:" + std::to_string(index_);
@@ -1593,7 +1593,7 @@ Status VulkanDevice::init_attention_pipelines(uint32_t w32, uint32_t attn_sg, ui
     return Status::ok();
 }
 
-Status VulkanDevice::init_hc_gdn_moe_pipelines(uint32_t w32, uint32_t attn_sg, bool has_sg_shuffle) {
+Status VulkanDevice::init_hc_gdn_moe_pipelines(uint32_t w32, uint32_t attn_sg, bool has_sg_shuffle, bool is_intel_gpu) {
     Status st;
     if (!(st = create_pipeline(spirv::embedding_spv, spirv::embedding_spv_words, 4, 20, pipe_embedding_))) return st;
     if (!(st = create_pipeline(spirv::scale_bias_add_spv, spirv::scale_bias_add_spv_words, 2, 16, pipe_scale_bias_add_))) return st;
@@ -1648,7 +1648,7 @@ Status VulkanDevice::init_hc_gdn_moe_pipelines(uint32_t w32, uint32_t attn_sg, b
     }
     const bool has_moe_topk =
         create_pipeline(spirv::moe_topk_softmax_spv, spirv::moe_topk_softmax_spv_words,
-                        4, 28, pipe_moe_topk_softmax_, w32).is_ok();
+                        4, 28, pipe_moe_topk_softmax_, is_intel_gpu ? 0u : w32).is_ok();
     if (has_moe_topk && has_fp16_storage_) {
         const uint32_t moe_req_sg = has_fast_sg_gemv_ ? gemv_sg_ : 0u;
         const uint32_t moe_wg_x = gemv_sg_;

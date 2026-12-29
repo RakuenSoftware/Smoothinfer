@@ -3,7 +3,9 @@
 #extension GL_KHR_shader_subgroup_arithmetic : require
 
 // Subgroup-Size-Agnostic Softmax + Top-K + Optional Renorm + Optional Per-Expert Scale (E <= 512):
-// Works identically on SIMD8 (Intel Xe-LP), SIMD16 (Intel Alchemist/Battlemage), Wave32, and Wave64 (AMD Vega-20).
+// Stores per-expert logits/probs and selected top-K in SLM (2.4 KB total) rather than per-lane
+// register arrays so Gen12 Xe-LP compiles to ~200 instructions with 0:0 spills (was 4,103 insts / 127:342 spills).
+// Works identically on SIMD8, SIMD16, Wave32, and Wave64 (AMD Vega-20).
 // Grid = (M, 1, 1), local_size = (32, 1, 1).
 layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
 
@@ -25,8 +27,11 @@ layout(push_constant) uniform Push {
 #define SI_VK_WG_REDUCE_HELPERS
 #include "quant_common.glsl"
 
+shared float s_p[512];
 shared float s_bv[32];
 shared int   s_bi[32];
+shared float s_sel_w[16];
+shared int   s_sel_id[16];
 
 void main() {
     uint m = gl_WorkGroupID.x;
@@ -34,43 +39,36 @@ void main() {
     uint lane = gl_LocalInvocationID.x;
     uint row_base = m * pc.E;
 
-    float v[16];
     float lmax = -3.402823466e+38;
-    for (uint i = 0u; i < 16u; ++i) {
-        uint idx = lane + (i << 5u);
-        v[i] = (idx < pc.E) ? Logits[row_base + idx] : -3.402823466e+38;
-        lmax = max(lmax, v[i]);
+    for (uint idx = lane; idx < pc.E; idx += 32u) {
+        float val = Logits[row_base + idx];
+        s_p[idx] = val;
+        lmax = max(lmax, val);
     }
     lmax = wg_max_f32(lmax);
 
-    float p[16];
     float lsum = 0.0;
-    for (uint i = 0u; i < 16u; ++i) {
-        uint idx = lane + (i << 5u);
-        if (idx < pc.E) {
-            p[i] = exp(v[i] - lmax);
-            lsum += p[i];
-        } else {
-            p[i] = -2.0;
-        }
+    for (uint idx = lane; idx < pc.E; idx += 32u) {
+        float ex = exp(s_p[idx] - lmax);
+        s_p[idx] = ex;
+        lsum += ex;
     }
     lsum = wg_sum_f32(lsum);
     float inv_sum = (lsum > 0.0) ? (1.0 / lsum) : 0.0;
-    for (uint i = 0u; i < 16u; ++i) {
-        if (lane + (i << 5u) < pc.E) p[i] *= inv_sum;
+    for (uint idx = lane; idx < pc.E; idx += 32u) {
+        s_p[idx] *= inv_sum;
     }
+    barrier();
 
-    uint out_base = m * pc.top_k;
-    float sel_w[16];
-    int   sel_id[16];
     float w_sum = 0.0;
     for (uint k = 0u; k < pc.top_k; ++k) {
-        float bv = p[0];
-        int bi = int(lane);
-        for (uint i = 1u; i < 16u; ++i) {
-            if (p[i] > bv) {
-                bv = p[i];
-                bi = int(lane + (i << 5u));
+        float bv = -2.0;
+        int bi = 0;
+        for (uint idx = lane; idx < pc.E; idx += 32u) {
+            float pv = s_p[idx];
+            if (pv > bv) {
+                bv = pv;
+                bi = int(idx);
             }
         }
         s_bv[lane] = bv;
@@ -89,26 +87,23 @@ void main() {
             }
             barrier();
         }
-        int win_id = s_bi[0];
-        float win_v = s_bv[0];
         if (lane == 0u) {
-            sel_id[k] = win_id;
-            sel_w[k]  = win_v;
+            int win_id = s_bi[0];
+            float win_v = s_bv[0];
+            s_sel_id[k] = win_id;
+            s_sel_w[k]  = win_v;
             w_sum += win_v;
+            s_p[uint(win_id)] = -2.0;
         }
-        if ((uint(win_id) & 31u) == lane) {
-            uint wi = uint(win_id) >> 5u;
-            for (uint i = 0u; i < 16u; ++i) {
-                if (i == wi) p[i] = -2.0;
-            }
-        }
+        barrier();
     }
 
     if (lane == 0u) {
+        uint out_base = m * pc.top_k;
         float inv_w = (pc.norm_topk != 0u && w_sum > 0.0) ? (1.0 / w_sum) : 1.0;
         for (uint k = 0u; k < pc.top_k; ++k) {
-            int eid = sel_id[k];
-            float w = sel_w[k] * inv_w;
+            int eid = s_sel_id[k];
+            float w = s_sel_w[k] * inv_w;
             if (pc.post_scale != 0u) w *= PostScale[uint(eid)];
             int out_id = eid;
             if (pc.ep_count > 0u) {
