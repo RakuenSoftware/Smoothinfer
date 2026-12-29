@@ -1000,6 +1000,7 @@ Status TransformerModel::run_layer_moe_ffn(uint32_t l, LayerWeights& lw, Device&
             auto so_or = ensure_scratch(fdev, fsc.gdn_qkvz, h_bytes);
             if (!su_or || !sa_or || !so_or) return Status::out_of_memory("shared expert scratch failed");
             bool fused_sh_gu = false;
+            bool fused_sh_down = false;
             if (shexp_gated) {
                 if (seq_q == 1u && lw.shexp_gate.tensor_scale == 1.0f && lw.shexp_up.tensor_scale == 1.0f) {
                     fused_sh_gu = fdev.op_fused_gate_up_silu(fs, ffn_norm_out,
@@ -1015,15 +1016,24 @@ Status TransformerModel::run_layer_moe_ffn(uint32_t l, LayerWeights& lw, Device&
                                             {.M = seq_q, .N = sff, .K = H, .trans_b = true, .alpha = lw.shexp_gate.tensor_scale, .b_dtype = lw.shexp_gate.dtype}))) return st;
                     if (!(st = fdev.op_gemm(fs, ffn_norm_out, *lw.shexp_up.buf, **su_or,
                                             {.M = seq_q, .N = sff, .K = H, .trans_b = true, .alpha = lw.shexp_up.tensor_scale, .b_dtype = lw.shexp_up.dtype, .reuse_a_preq = true}))) return st;
-                    if (!(st = run_gated_act(fdev, fs, **sg_or, **su_or, **sa_or, seq_q * sff))) return st;
+                    if (!cfg_.ffn_gelu_exact && seq_q >= 3u) {
+                        fused_sh_down = fdev.op_silu_mul_gemm(fs, **sg_or, **su_or, *lw.shexp_down.buf, **so_or,
+                                                              seq_q, H, sff, lw.shexp_down.dtype,
+                                                              lw.shexp_down.tensor_scale, cfg_.use_gelu).is_ok();
+                    }
+                    if (!fused_sh_down) {
+                        if (!(st = run_gated_act(fdev, fs, **sg_or, **su_or, **sa_or, seq_q * sff))) return st;
+                    }
                 }
             } else {
                 if (!(st = fdev.op_gemm(fs, ffn_norm_out, *lw.shexp_up.buf, **su_or,
                                         {.M = seq_q, .N = sff, .K = H, .trans_b = true, .alpha = lw.shexp_up.tensor_scale, .b_dtype = lw.shexp_up.dtype}))) return st;
                 if (!(st = run_relu_clamp_sqr(fdev, **su_or, **sa_or, seq_q * sff))) return st;
             }
-            if (!(st = fdev.op_gemm(fs, **sa_or, *lw.shexp_down.buf, **so_or,
-                                    {.M = seq_q, .N = H, .K = sff, .trans_b = true, .alpha = lw.shexp_down.tensor_scale, .b_dtype = lw.shexp_down.dtype, .reuse_a_preq = fused_sh_gu}))) return st;
+            if (!fused_sh_down) {
+                if (!(st = fdev.op_gemm(fs, **sa_or, *lw.shexp_down.buf, **so_or,
+                                        {.M = seq_q, .N = H, .K = sff, .trans_b = true, .alpha = lw.shexp_down.tensor_scale, .b_dtype = lw.shexp_down.dtype, .reuse_a_preq = fused_sh_gu}))) return st;
+            }
             if (lw.shexp_gate_inp.buf) {
                 auto sc_or = ensure_scratch(fdev, fsc.shexp_sg, static_cast<std::size_t>(seq_q) * sizeof(float));
                 if (!sc_or) return sc_or.status();

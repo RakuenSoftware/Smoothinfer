@@ -20,6 +20,7 @@ void CudaDevice::init_gemm_runtime() {
 #if defined(CUDART_VERSION) && CUDART_VERSION >= 12080
     if (has_fp4_tc_) {
         prewarm_cuda_kernel(reinterpret_cast<const void*>(si::gpu::k_f32_to_nvfp4_swizzled_2d));
+        prewarm_cuda_kernel(reinterpret_cast<const void*>(si::gpu::k_silu_mul_to_nvfp4_swizzled_2d));
     }
 #endif
 #if defined(CUDART_VERSION) && CUDART_VERSION >= 12080
@@ -59,6 +60,7 @@ void CudaDevice::init_gemm_runtime() {
                     static constexpr WarmShape kShapes[] = {
                         {16u, 1024u, 1024u}, {48u, 1024u, 1024u}, {112u, 1024u, 1024u},
                         {16u, 256u, 4096u}, {112u, 256u, 4096u}, {112u, 4096u, 1024u},
+                        {112u, 512u, 2048u}, {112u, 2048u, 512u},
                         {128u, 2048u, 2048u}, {256u, 2048u, 2048u},
                         {144u, 4096u, 4096u}, {384u, 4096u, 4096u},
                     };
