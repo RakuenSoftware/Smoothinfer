@@ -1,0 +1,102 @@
+#version 450
+#extension GL_GOOGLE_include_directive : enable
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+// Fused Hyper-Connection prev_write + RMSNorm + Planar Q8_1 Quantizer (128-bit vec4, SIMD8/16/32/64 safe):
+// - Eliminates the standalone f32_to_q8_1 dispatch + GPU barrier + 162 MB hc_n DRAM re-read before W_down_inj.
+// - Each 8-lane group (lane8 = tid & 7) owns 8 contiguous vec4s = 1 exact 32-element Q8_1 slab (requires H % 32 == 0).
+// - Grid = (tokens * hc, 1, 1), local_size_x = 256 (32 slabs/pass; H <= 2048 fits in 2 register-resident vec4s).
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly  buffer BufA   { vec4  A4[]; };
+layout(set = 0, binding = 1) readonly  buffer BufW   { vec4  W4[]; };
+layout(set = 0, binding = 2)           buffer BufH   { vec4  H4[]; };
+layout(set = 0, binding = 3) writeonly buffer BufN   { vec4  N4[]; };
+layout(set = 0, binding = 4) readonly  buffer BufInj { float Inj[]; };
+layout(set = 0, binding = 5) writeonly buffer BufAq  { uint  Aq[]; };
+layout(set = 0, binding = 6) writeonly buffer BufAd  { float Ad[]; };
+
+layout(push_constant) uniform Push {
+    uint  tokens;
+    uint  H;
+    uint  hc;
+    uint  add_one;
+    uint  has_prev;
+    float eps;
+} pc;
+
+#define SI_VK_WG_REDUCE_HELPERS
+#include "quant_common.glsl"
+
+void emit_q8_slab(uint idx4, vec4 out_v, uint lane8) {
+    N4[idx4] = out_v;
+    vec4 av = abs(out_v);
+    float am = max(max(av.x, av.y), max(av.z, av.w));
+    am = max(am, subgroupShuffleXor(am, 1u));
+    am = max(am, subgroupShuffleXor(am, 2u));
+    am = max(am, subgroupShuffleXor(am, 4u));
+    float inv_am = (am > 0.0) ? (1.0 / am) : 0.0;
+    Aq[idx4] = packSnorm4x8(out_v * inv_am);
+    if (lane8 == 0u) Ad[idx4 >> 3u] = am * (1.0 / 127.0);
+}
+
+void main() {
+    uint tc = gl_WorkGroupID.x;
+    if (tc >= pc.tokens * pc.hc) return;
+
+    uint t = tc / pc.hc;
+    uint c = tc % pc.hc;
+    uint n_v4 = pc.H >> 2u;
+    uint w4_off = c * n_v4;
+    uint h4_off = tc * n_v4;
+    uint y4_off = t * n_v4;
+    uint tid = gl_LocalInvocationID.x;
+    uint lane8 = tid & 7u;
+    bool has_prev = (pc.has_prev != 0u);
+    vec4 inj = vec4(has_prev ? Inj[tc] : 0.0);
+    vec4 bias = vec4((pc.add_one != 0u) ? 1.0 : 0.0);
+
+    float local = 0.0;
+    if (n_v4 <= 512u) {
+        vec4 v0 = vec4(0.0);
+        vec4 v1 = vec4(0.0);
+        if (tid < n_v4) {
+            v0 = H4[h4_off + tid];
+            if (has_prev) {
+                v0 = fma(inj, A4[y4_off + tid], v0);
+                H4[h4_off + tid] = v0;
+            }
+            local += dot(v0, v0);
+        }
+        if (tid + 256u < n_v4) {
+            v1 = H4[h4_off + tid + 256u];
+            if (has_prev) {
+                v1 = fma(inj, A4[y4_off + tid + 256u], v1);
+                H4[h4_off + tid + 256u] = v1;
+            }
+            local += dot(v1, v1);
+        }
+        float inv_rms = inversesqrt(wg_sum_f32(local) / float(pc.H) + pc.eps);
+        if (tid < n_v4) {
+            emit_q8_slab(h4_off + tid, v0 * inv_rms * (W4[w4_off + tid] + bias), lane8);
+        }
+        if (tid + 256u < n_v4) {
+            emit_q8_slab(h4_off + tid + 256u, v1 * inv_rms * (W4[w4_off + tid + 256u] + bias), lane8);
+        }
+    } else {
+        for (uint d4 = tid; d4 < n_v4; d4 += 256u) {
+            vec4 v = H4[h4_off + d4];
+            if (has_prev) {
+                v = fma(inj, A4[y4_off + d4], v);
+                H4[h4_off + d4] = v;
+            }
+            local += dot(v, v);
+        }
+        float inv_rms = inversesqrt(wg_sum_f32(local) / float(pc.H) + pc.eps);
+        for (uint d4 = tid; d4 < n_v4; d4 += 256u) {
+            vec4 out_v = H4[h4_off + d4] * inv_rms * (W4[w4_off + d4] + bias);
+            emit_q8_slab(h4_off + d4, out_v, lane8);
+        }
+    }
+}

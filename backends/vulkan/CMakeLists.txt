@@ -47,6 +47,7 @@ set(SI_VK_SHADERS
   embedding
   scale_bias_add
   hc_ops
+  hc_norm_q8
   gdn_step
   hc_fused_q8_0
   hc_fused_q8_0_dp4a
