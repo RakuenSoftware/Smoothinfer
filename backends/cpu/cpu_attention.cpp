@@ -921,6 +921,7 @@ static inline void attention_fp_batch_range_avx512(uint32_t nb,
     const uint32_t n16    = hd >> 4u;
     const uint32_t sc_b16 = (((hd + 15u) >> 4u) + 3u) & ~3u;
     const uint32_t sc_b32 = (((hd + 31u) >> 5u) + 3u) & ~3u;
+    const uint32_t sc_b32_f16 = ((((hd + 31u) >> 5u) * 2u) + 3u) & ~3u;
     const uint32_t span   = (kv_end > kv_beg) ? (kv_end - kv_beg) : 0u;
     if (span == 0u || nb == 0u) {
         for (uint32_t j = 0u; j < nb; ++j) {
@@ -949,7 +950,7 @@ static inline void attention_fp_batch_range_avx512(uint32_t nb,
     for (uint32_t si = 0u; si < span; ++si, kp += k_tok_step) {
         const uint32_t tk = kv_beg + si;
         float h_sc = 1.0f;
-        if constexpr (DT == KVDType::NVFP4 || DT == KVDType::FP8 || DT == KVDType::Q8_NVFP4) {
+        if constexpr (DT == KVDType::NVFP4 || DT == KVDType::FP8) {
             std::memcpy(&h_sc, kp, sizeof(float));
             if constexpr (DT == KVDType::NVFP4) h_sc *= 0.5f;
         } else if constexpr (DT == KVDType::MXFP4) {
@@ -998,7 +999,10 @@ static inline void attention_fp_batch_range_avx512(uint32_t nb,
                 float sc32 = 1.0f;
                 __m512i k512;
                 if constexpr (DT == KVDType::Q8_NVFP4) {
-                    k512 = _mm512_cvtepi8_epi16(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(kp + 4u + b32 * 32u)));
+                    uint16_t sc_h = 0u;
+                    std::memcpy(&sc_h, kp + b32 * 2u, sizeof(uint16_t));
+                    sc32 = f16_to_f32(sc_h);
+                    k512 = _mm512_cvtepi8_epi16(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(kp + sc_b32_f16 + b32 * 32u)));
                 } else if constexpr (DT == KVDType::MXFP4) {
                     sc32 = cpu_kv_ue8m0_to_f32(kp[b32]);
                     k512 = fp4_32_to_s16_avx512(kp + sc_b32 + b32 * 16u, lut_s8, m_lo);
@@ -1249,6 +1253,7 @@ static inline float attention_scores_fp_vnni_avx512(const float* __restrict q,
     const uint32_t n32    = hd >> 5u;
     const uint32_t sc_b16 = (((hd + 15u) >> 4u) + 3u) & ~3u;
     const uint32_t sc_b32 = (((hd + 31u) >> 5u) + 3u) & ~3u;
+    const uint32_t sc_b32_f16 = ((((hd + 31u) >> 5u) * 2u) + 3u) & ~3u;
     alignas(64) __m512i q_zmm[16];
     alignas(64) float   q_d[32];
     quantize_q_32_s16_avx512(q, hd, q_zmm, q_d, kPer16);
@@ -1261,7 +1266,7 @@ static inline float attention_scores_fp_vnni_avx512(const float* __restrict q,
 
     for (uint32_t tk = min_kv; tk < max_kv; ++tk, kp += tok_step) {
         float h_sc = 1.0f;
-        if constexpr (DT == KVDType::NVFP4 || DT == KVDType::FP8 || DT == KVDType::Q8_NVFP4) {
+        if constexpr (DT == KVDType::NVFP4 || DT == KVDType::FP8) {
             std::memcpy(&h_sc, kp, sizeof(float));
             if constexpr (DT == KVDType::NVFP4) h_sc *= 0.5f;
         } else if constexpr (DT == KVDType::MXFP4) {
@@ -1281,7 +1286,10 @@ static inline float attention_scores_fp_vnni_avx512(const float* __restrict q,
                 float sc32 = 1.0f;
                 __m512i k512;
                 if constexpr (DT == KVDType::Q8_NVFP4) {
-                    k512 = _mm512_cvtepi8_epi16(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(kp + 4u + b32 * 32u)));
+                    uint16_t sc_h = 0u;
+                    std::memcpy(&sc_h, kp + b32 * 2u, sizeof(uint16_t));
+                    sc32 = f16_to_f32(sc_h);
+                    k512 = _mm512_cvtepi8_epi16(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(kp + sc_b32_f16 + b32 * 32u)));
                 } else if constexpr (DT == KVDType::MXFP4) {
                     sc32 = cpu_kv_ue8m0_to_f32(kp[b32]);
                     k512 = fp4_32_to_s16_avx512(kp + sc_b32 + b32 * 16u, lut_s8, m_lo);
@@ -1466,12 +1474,13 @@ static inline float attention_scores_fp_direct_int(const float* __restrict q,
     }
     const uint32_t sc_b16 = (((hd + 15u) >> 4u) + 3u) & ~3u;
     const uint32_t sc_b32 = (((hd + 31u) >> 5u) + 3u) & ~3u;
+    const uint32_t sc_b32_f16 = ((((hd + 31u) >> 5u) * 2u) + 3u) & ~3u;
     float max_s = -std::numeric_limits<float>::infinity();
     const std::size_t tok_step = static_cast<std::size_t>(n_kv_heads) * kv_stride;
     const uint8_t* kp = k_bytes + (static_cast<std::size_t>(min_kv) * n_kv_heads + kv_h) * kv_stride;
     for (uint32_t tk = min_kv; tk < max_kv; ++tk, kp += tok_step) {
         float h_sc = 1.0f;
-        if constexpr (DT == KVDType::NVFP4 || DT == KVDType::FP8 || DT == KVDType::Q8_NVFP4) {
+        if constexpr (DT == KVDType::NVFP4 || DT == KVDType::FP8) {
             std::memcpy(&h_sc, kp, sizeof(float));
             if constexpr (DT == KVDType::NVFP4) h_sc *= 0.5f;
         } else if constexpr (DT == KVDType::MXFP4) {
@@ -1482,7 +1491,10 @@ static inline float attention_scores_fp_direct_int(const float* __restrict q,
             int16_t ks[16];
             float b_sc = 1.0f;
             if constexpr (DT == KVDType::Q8_NVFP4) {
-                const auto* p16 = reinterpret_cast<const int8_t*>(kp + 4u + b * 16u);
+                uint16_t sc_h = 0u;
+                std::memcpy(&sc_h, kp + (b >> 1u) * 2u, sizeof(uint16_t));
+                b_sc = f16_to_f32(sc_h);
+                const auto* p16 = reinterpret_cast<const int8_t*>(kp + sc_b32_f16 + b * 16u);
                 for (int i = 0; i < 16; ++i) ks[i] = static_cast<int16_t>(p16[i]);
             } else if constexpr (DT == KVDType::NVFP4) {
                 b_sc = cpu_kv_fp8_e4m3_pos_to_f32(kp[4u + b]);
@@ -1603,6 +1615,7 @@ static void attention_fp_batch_range_avx2(uint32_t nb, const float* const* q_ptr
     const uint32_t n32 = hd >> 5u;
     const std::size_t sc_b16 = (static_cast<std::size_t>(n16) + 3u) & ~std::size_t(3u);
     const std::size_t sc_b32 = (static_cast<std::size_t>(n32) + 3u) & ~std::size_t(3u);
+    const std::size_t sc_b32_f16 = ((static_cast<std::size_t>(n32) * 2u) + 3u) & ~std::size_t(3u);
 
     alignas(32) __m256i q_ymm[MAX_NB][32];
     alignas(32) __m256i q_ymm_lo[HI_PREC_Q ? MAX_NB : 1u][HI_PREC_Q ? 32u : 1u];
@@ -1649,7 +1662,7 @@ static void attention_fp_batch_range_avx2(uint32_t nb, const float* const* q_ptr
     for (uint32_t si = 0u; si < span; ++si, kp += k_tok_step) {
         const uint32_t tk = kv_beg + si;
         float h_sc = 1.0f;
-        if constexpr (DT == KVDType::NVFP4 || DT == KVDType::FP8 || DT == KVDType::Q8_NVFP4) {
+        if constexpr (DT == KVDType::NVFP4 || DT == KVDType::FP8) {
             std::memcpy(&h_sc, kp, sizeof(float));
             if constexpr (DT == KVDType::NVFP4) h_sc *= 0.5f;
         } else if constexpr (DT == KVDType::MXFP4) {
@@ -1663,7 +1676,10 @@ static void attention_fp_batch_range_avx2(uint32_t nb, const float* const* q_ptr
             float bsc = 1.0f;
             __m256i k256;
             if constexpr (DT == KVDType::Q8_NVFP4) {
-                k256 = _mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(kp + 4u + b * 16u)));
+                uint16_t sc_h = 0u;
+                std::memcpy(&sc_h, kp + (b >> 1u) * 2u, sizeof(uint16_t));
+                bsc = f16_to_f32(sc_h);
+                k256 = _mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(kp + sc_b32_f16 + b * 16u)));
             } else if constexpr (DT == KVDType::NVFP4) {
                 bsc = cpu_kv_fp8_e4m3_pos_to_f32(kp[4u + b]);
                 k256 = fp4_16_to_s16_avx2(kp + 4u + sc_b16 + b * 8u, lut_s8, m_lo);

@@ -161,3 +161,84 @@ Tooling: `tools/smoothquant_fold.py` (`build-corpus`, `calibrate --optimize-alph
   - `OFFLINE_HIP_OK: gfx942` (AMD Instinct MI300X / CDNA3)
   - `OFFLINE_HIP_OK: gfx950` (AMD Instinct MI350 / CDNA4)
 - **Hardware Limitations:** No physical AMD Instinct MI50 (`gfx906`), Radeon RX 7900 XTX (`gfx1100`), RDNA4 (`gfx1201`), CDNA3/4 (`gfx942`/`gfx950`), or Apple Metal devices are attached to the available test hosts; HIP execution was verified live on Radeon 780M (`gfx1103`) and offline-compiled for all 5 additional AMD ISAs above.
+
+---
+
+## 7. Planar `FP16/32` (`Q8_0`) Key Layout + `NV4_soarLS` Value Upgrade Across All 5 Backends
+
+### 7.1 Physical Layout & Bit-Exact Encoding Contract
+
+- **Primary `KVDType::Q8_NVFP4` Key Layout (Planar `FP16` per 32 elements):** `[n_blk32 × uint16_t IEEE-754 FP16 scales, 4B-aligned][head_dim × int8_t contiguous payload]`:
+  - `HD=64`: `4 + 64 = 68 B` K + `40 B` V = **`108 B/head/tok`** (`2.37×` vs `256 B` FP16)
+  - `HD=128`: `8 + 128 = 136 B` K + `76 B` V = **`212 B/head/tok`** (`2.42×` vs `512 B` FP16)
+  - `HD=256`: `16 + 256 = 272 B` K + `148 B` V = **`420 B/head/tok`** (`2.44×` vs `1024 B` FP16)
+  - `HD=512`: `32 + 512 = 544 B` K + `292 B` V = **`836 B/head/tok`** (`2.45×` vs `2048 B` FP16)
+  - `KVDType::I8` (`--kv-dtype i8`) remains **unchanged** (`4 B FP32 + head_dim B int8 = 132 B` @ `d=128`).
+  - Hardware alignment: `k=32` matches `mma.m16n8k32.s8` 1:1 in CUDA prefill (no K re-quantization), maps to a single 5-shuffle warp butterfly (`XOR 1,2,4` → multiply `FP16/32` scale → `XOR 8,16`) in CUDA/HIP Split-K decode (`0` stack/local spills), and aligns 1:1 with AVX-512 32-byte int8 loads.
+- **Online Value Upgrade (`NV4_soarLS`, zero extra KV bytes, zero attention-loop overhead):** On every 16-element NVFP4 value block, each candidate encoding scale `{sc6, sc6_ceil, sc4, sc4_ceil}` also evaluates the decoupled least-squares E4M3FN stored scale `ls_c = f32_to_fp8_e4m3_pos((num / den) / head_scale)` over the same winning nibbles, selecting the lowest-MSE `(stored_scale, nibbles)` pair identically across CPU, CUDA, HIP, Vulkan, and Intel XPU.
+- **Vulkan Split-K DP4A Exact Phase 2 + `X08` 15-bit `Q`:** Replaced 7-bit `wh0` P-quantization + 4×4 transpose in `attention_splitk_gqa_dp4a.comp` with exact integer `int8` × `fma(pw * s_veff, float(v_i8), o)` plus `X08` 15-bit `Q`, cutting Vulkan decode parity error across `HD=64–512` by `200×` (`0.000881 → 0.000002–0.000004`) and matching CUDA/HIP Split-K precision.
+
+### 7.2 Resolution of `FP32/64` vs `FP16/32` Anomaly & Online V Ablation (1,416 Real Tokens, 48-Layer `gemma-4-12B-it` BF16)
+
+Evaluated across `1,416` real held-out assistant tokens spanning `16` domains on 48-layer `gemma-4-12B-it` BF16 (`ref_nll = 5.218`, `ref_ppl = 184.66`, RTX 5080):
+
+| Configuration (16-Domain Held-Out, 1,416 Tokens) | K-Only Mean KL | K-Only Max KL | Combined Mean KL | Combined p99 KL | Combined Max KL | Top-1 | Verdict |
+|---|---:|---:|---:|---:|---:|---:|---|
+| `K:FP32/HD + V:NV4_x05` (Legacy, `208 B`) | 0.011906 | 7.167 | 0.1169 | 1.241 | 14.31 | 89.2% | Superseded |
+| `K:FP32/64 + V:NV4_x05` (Control, `212 B`) | 0.008820 | 6.997 | 0.1072 | 1.333 | 14.12 | 89.1% | Control (285-tok anomaly was 1-tok V noise) |
+| `K:FP16/32 + V:NV4_x05` (`212 B`) | **0.002084** (`5.71×` vs HD, `4.23×` vs 64) | **0.4815** (`14.5×` lower) | 0.1116 (med **0.01145**) | 1.153 | 14.08 | **90.0%** | Strong K winner |
+| **`K:FP16/32 + V:NV4_soarLS` (Shipped Primary, `212 B`)** | **0.002084** | **0.4815** | **0.088488** (`1.26×` vs `x05`) | **0.946722** (`1.22×`) | **7.257974** (`1.94×`) | **90.0%** | **Production Primary** |
+| `K:FP16/32 + V:RHT+soarLS` (Full Hadamard V) | 0.002084 | 0.4815 | 0.2310 *(2.6× worse)* | — | — | 83.9% | **Rejected** (destroys `v_norm` block sparsity) |
+
+### 7.3 Real-Model Isolated KV KLD on 52-Layer `Muse-Glimmer-1.5-30B-NVFP4` (RTX 5080, `ref = f16`)
+
+`--model /opt/models/Muse-Glimmer-1.5-30B-NVFP4 --devices-use cuda:0 --ref-devices cuda:0 --kld --kld-mode both --ref-kv-dtype f16` (`115` prefill + `58` forced-decode `M=1` positions, `0` nonfinite, `f16_compat = 0`):
+
+| KV Dtype | Bytes/hd (`d=128`) | Prefill Mean KL | Prefill p99 KL | Prefill Max KL | Prefill Top-1 | Decode `M=1` Mean KL | Decode `M=1` p99 KL | Decode `M=1` Max KL | Decode `M=1` Top-1 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `nvfp4` | 152 B (`3.37×`) | 0.081225 | 0.300887 | 1.121439 | 85.22% | 0.027765 | 0.166131 | 0.219160 | 91.38% |
+| `i8` | 264 B (`1.94×`) | 0.053728 | 0.296298 | 0.359651 | 86.09% | 0.005564 | 0.045968 | 0.063026 | 98.28% |
+| **`q8-nvfp4` (`FP16/32 + SOAR-LS`)** | **212 B (`2.42×`)** | **0.053211** | **0.208660** | **0.233765** | **87.83%** | **0.008782** | **0.041891** | **0.045610** | **98.28%** |
+
+*(On real 52-layer `Muse-Glimmer-1.5-30B-NVFP4`, `q8-nvfp4` uses `20%` less KV memory than `i8` while **outperforming `i8`** on prefill mean/p99/max KL and Top-1, matching `i8` at `98.28%` Top-1 in forced decode `M=1`, and beating `i8` on decode p99/max KL! On 48-layer `gemma4-12b-fp8.rad` hybrid `HD=256/512` unscaled `scale=1.0` prefill, `q8-nvfp4` achieved `70.59%` Top-1 vs `67.65%` for `i8` and `41.18%` for `nvfp4`.)*
+
+### 7.4 Controlled Ablation Matrix Retaining `FP32/64` and `FP16/16` Controls (`tools/ablate_q8_nvfp4_fidelity.cpp`)
+
+| Variant | Regime A Mean KL (vs Base) | Regime B Shift Mean KL (vs Base) | Regime C Unscaled Softcap Mean KL (vs Base) |
+|---|---:|---:|---:|
+| `0. Legacy FP32/HD + NV4_std (208 B)` | 0.004066 (`1.00×`) | 0.009290 (`1.00×`) | 0.152235 (`1.00×`) |
+| `C1. Ctrl FP32/64 + NV4_x05 (212 B)` | 0.003407 (`1.19×`) | 0.009978 (`0.93×`) | 0.137930 (`1.10×`) |
+| `K0. Primary FP16/32 + NV4_x05 (212 B)` | 0.003492 (`1.16×`) | 0.009912 (`0.94×`) | 0.123909 (`1.23×`) |
+| **`K1. Primary FP16/32 + SOAR-LS (212 B)`** | **0.003414 (`1.19×`)** | **0.008655 (`1.07×`)** | **0.123284 (`1.23×`)** |
+| `C2. Ctrl FP16/16 + SOAR-LS (220 B)` | 0.003378 (`1.20×`) | 0.008444 (`1.10×`) | 0.125119 (`1.22×`) |
+| `K2. Primary FP16/32 + SOAR-LS + T03` | **0.002866 (`1.42×`)** | **0.008502 (`1.09×`)** | **0.077402 (`1.97×`)** |
+| `K3. Primary + SOAR+Sens46+T03+Cen` | 0.004053 (`1.00×`) | **0.001981 (`4.69×`)** | **0.038836 (`3.92×`)** |
+| `P0. Primary Prefill Q_i8 + P_u8` | 0.004031 (`1.01×`) | 0.009470 (`0.98×`) | 0.276501 (`0.55×`) |
+| **`P1. Primary Prefill Q_i15(X08) + P_u8`** | **0.003364 (`1.21×`)** | **0.008714 (`1.07×`)** | **0.122649 (`1.24×`)** |
+
+### 7.5 Multi-Head-Dimension (`HD = 64, 128, 256, 512`) Decode & Prefill Benchmarks Across All 5 Backends
+
+Measured via `tools/bench_kv_longctx.cpp` (`H=32, KVH=8`, `q8-nvfp4` vs `f16`, 100% `OK` finite outputs):
+
+| Backend / Device | Workload | `HD=64` (`q8-nvfp4` / `vs_F16`) | `HD=128` (`q8-nvfp4` / `vs_F16`) | `HD=256` (`q8-nvfp4` / `vs_F16`) | `HD=512` (`q8-nvfp4` / `vs_F16`) |
+|---|---|---:|---:|---:|---:|
+| **CUDA `cuda:0` (RTX 5080 `sm_120a`)** | Decode `128K` (`seq_q=1`) | `0.869 ms` (`0.47×`) | **`0.515 ms` (`1.58×`)** | **`0.846 ms` (`1.65×`)** | **`1.128 ms` (`2.58×`)** |
+| **CUDA `cuda:0` (RTX 5080 `sm_120a`)** | Decode `1M` (`seq_q=1`) | — | **`3.875 ms` (`1.60×`, `459 GB/s`)** | — | — |
+| **CUDA `cuda:0` (RTX 5080 `sm_120a`)** | Prefill `4K` (`seq_q=512`) | `0.621 ms` (`0.57×`) | **`0.737 ms` (`1.07×`)** | **`1.175 ms` (`1.06×`)** | `27.91 ms` (`0.12×`) |
+| **HIP `hip:0` (Radeon 780M `gfx1103`)** | Decode `16K` / `32K` (`seq_q=1`) | `1.22 ms` (`1.07×`) / `1.65 ms` | **`0.835 ms` (`2.16×`)** / `1.73 ms` | `2.41 ms` / **`2.17 ms` (`2.13×`)** | **`2.11 ms` (`2.81×`)** / **`3.77 ms` (`3.08×`)** |
+| **HIP `hip:0` (Radeon 780M `gfx1103`)** | Prefill `2K` (`seq_q=512`) | **`6.33 ms` (`1.25×`)** | `10.88 ms` (`0.93×`) | `19.58 ms` (`0.76×`) | `96.21 ms` (`0.42×`) |
+| **Vulkan `vulkan:0` (Radeon 780M RADV)** | Decode `16K` / `32K` (`seq_q=1`) | **`0.994 ms` (`2.57×`)** / `1.71 ms` | **`0.959 ms` (`4.34×`)** / **`1.89 ms` (`3.35×`)** | **`1.20 ms` (`5.25×`)** / **`2.55 ms` (`4.07×`)** | **`2.30 ms` (`6.97×`)** / **`3.94 ms` (`8.02×`)** |
+| **Vulkan `vulkan:0` (Radeon 780M RADV)** | Prefill `2K` (`seq_q=512`) | **`6.44 ms` (`1.11×`)** | `16.75 ms` (`0.65×`) | `33.63 ms` (`0.53×`) | **`63.81 ms` (`1.51×`)** |
+| **Vulkan `vulkan:0` (Intel UHD 770 ANV)** | Decode `16K` (`seq_q=1`) | **`6.26 ms` (`113.7×`)** | **`7.27 ms` (`8.75×`)** | **`12.95 ms` (`9.45×`)** | **`116.1 ms` (`1.28×`)** |
+| **Vulkan `vulkan:0` (Intel UHD 770 ANV)** | Prefill `1K` (`seq_q=256`) | **`75.2 ms` (`6.33×`)** | **`84.6 ms` (`7.86×`)** | **`151.8 ms` (`7.90×`)** | **`1626 ms` (`1.16×`)** |
+| **Intel XPU `xpu:0` (UHD 770 Level-Zero)** | Decode `16K` (`seq_q=1`) | `107.3 ms` (`0.73×`) | **`9.32 ms` (`15.61×`)** | `414.1 ms` (`0.68×`) | `831.2 ms` (`0.66×`) |
+| **Intel XPU `xpu:0` (UHD 770 Level-Zero)** | Prefill `1K` (`seq_q=128`) | **`255.0 ms` (`1.04×`)** | **`497.0 ms` (`1.03×`)** | `981.3 ms` (`0.99×`) | **`1950 ms` (`1.02×`)** |
+| **CPU `cpu:0` (Ryzen 7 7840HS AVX-512)** | Decode `16K` (`seq_q=1`) | **`0.885 ms` (`3.61×`)** | **`2.57 ms` (`1.84×`)** | **`4.50 ms` (`2.56×`)** | **`6.79 ms` (`2.90×`)** |
+| **CPU `cpu:0` (Ryzen 7 7840HS AVX-512)** | Prefill `2K` (`seq_q=512`) | **`32.3 ms` (`1.44×`)** | **`54.0 ms` (`1.59×`)** | **`103.0 ms` (`2.05×`)** | **`192.2 ms` (`5.44×`)** |
+| **CPU `cpu:0` (i7-14700K AVX2)** | Decode `16K` (`seq_q=1`) | **`1.79 ms` (`1.06×`)** | **`3.23 ms` (`1.74×`)** | **`7.17 ms` (`2.28×`)** | **`14.24 ms` (`1.64×`)** |
+
+### 7.6 5-Backend + 5-Offline-ISA Parity Revalidation Summary
+
+- **Decode max abs diff vs CPU across ALL `HD ∈ {64, 128, 256, 512}`:** `cuda:0` (`2e-6–3e-6`), `hip:0` (`2e-6–4e-6`), `vulkan:0` RADV (`2e-6–4e-6`), `vulkan:0` Intel ANV (`2e-6–3e-6`), `xpu:0` Level-Zero (`2e-6`), `xpu:1` OpenCL (`2e-6`).
+- **Bit-preserving `PagedKVCache::copy_from`:** `13,568 bytes` (`212 B/head/tok`) verified bit-identical `cpu:0 → {cuda:0, hip:0, vulkan:0, xpu:0}`.
+- **Suites passing 100%:** `test_kv_q8_nvfp4`, `test_kv_quant_splitk_qknorm`, `test_smoothquant_w8a8`, `test_nvfp4_gemma4_moe`, `test_vulkan_parity`, `test_model_formats`, `test_tier23_awq_gdn_lora_kld`, `tests/test_smoothquant_fold.py`, plus offline `hipcc` compiles for `gfx906`, `gfx1100`, `gfx1201`, `gfx942`, and `gfx950`.

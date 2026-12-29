@@ -69,121 +69,85 @@ static inline float f16_to_f32_simple(uint16_t h) {
     return f;
 }
 
-void encode_cand_b_k(const float* src, uint8_t* dst, uint32_t n_heads, uint32_t hd) {
-    const uint32_t nb32 = hd >> 5u;
-    const std::size_t stride = nb32 * 2u + hd; // 8 + 128 = 136 B @ d=128
-    for (uint32_t h = 0; h < n_heads; ++h) {
-        const float* sp = src + static_cast<std::size_t>(h) * hd;
-        uint8_t* dp = dst + static_cast<std::size_t>(h) * stride;
-        auto* sc_p = reinterpret_cast<uint16_t*>(dp);
-        auto* q_p  = reinterpret_cast<int8_t*>(dp + nb32 * 2u);
-        for (uint32_t b = 0; b < nb32; ++b) {
+// Experimental control helper for Q8 key block scaling (FP32/HD, FP32/64, FP16/16) paired with NVFP4 V
+void attn_q8_ctrl_direct_oracle(const float* q, const float* k, const uint8_t* vb,
+                                float* out, uint32_t seq_q, uint32_t seq_kv,
+                                uint32_t nh, uint32_t nkv, uint32_t hd, float scale,
+                                uint32_t k_blk_sz, bool k_f16_scale) {
+    static constexpr int16_t kE2m1[16] = {0,1,2,3,4,6,8,12, 0,-1,-2,-3,-4,-6,-8,-12};
+    const uint32_t gqa = nh / nkv;
+    const uint32_t nbk = hd / k_blk_sz;
+    const uint32_t nb16 = hd >> 4u;
+    const std::size_t sc_b16 = (static_cast<std::size_t>(nb16) + 3u) & ~std::size_t(3u);
+    const std::size_t v_str = 4u + sc_b16 + (hd >> 1u);
+    // Quantize K directly to int8 + per-block scale (zero expanded float K tensor!)
+    std::vector<int8_t> kq(static_cast<std::size_t>(seq_kv) * nkv * hd);
+    std::vector<float>  ksc(static_cast<std::size_t>(seq_kv) * nkv * nbk);
+    for (uint32_t t = 0; t < seq_kv * nkv; ++t) {
+        const float* sp = k + static_cast<std::size_t>(t) * hd;
+        int8_t* qp = kq.data() + static_cast<std::size_t>(t) * hd;
+        float* scp = ksc.data() + static_cast<std::size_t>(t) * nbk;
+        for (uint32_t b = 0; b < nbk; ++b) {
             float am = 0.0f;
-            for (uint32_t i = 0; i < 32u; ++i) am = std::max(am, std::fabs(sp[b * 32u + i]));
-            const uint16_t sh = f32_to_f16_simple(am / 127.0f);
-            sc_p[b] = sh;
-            const float sc = f16_to_f32_simple(sh);
+            for (uint32_t i = 0; i < k_blk_sz; ++i) am = std::max(am, std::fabs(sp[b * k_blk_sz + i]));
+            float sc = am / 127.0f;
+            if (k_f16_scale) sc = f16_to_f32_simple(f32_to_f16_simple(sc));
+            scp[b] = sc;
             const float inv = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
-            for (uint32_t i = 0; i < 32u; ++i) {
-                const int q = std::clamp(static_cast<int>(std::lrintf(sp[b * 32u + i] * inv)), -127, 127);
-                q_p[b * 32u + i] = static_cast<int8_t>(q);
+            for (uint32_t i = 0; i < k_blk_sz; ++i) {
+                qp[b * k_blk_sz + i] = static_cast<int8_t>(std::clamp(static_cast<int>(std::lrintf(sp[b * k_blk_sz + i] * inv)), -127, 127));
             }
         }
     }
-}
-
-void encode_cand_b_v(const float* src, uint8_t* dst, uint32_t n_heads, uint32_t hd) {
-    // 72 B @ d=128: reuse NVFP4 head_scale-free per-16 E4M3FN scales (8 B) + 64 B FP4 (72 B total)
-    const uint32_t nb16 = hd >> 4u;
-    const std::size_t stride = nb16 + (hd >> 1u); // 8 + 64 = 72 B @ d=128
-    std::vector<uint8_t> tmp(si::kv_head_stride_bytes(si::KVDType::NVFP4, hd));
-    for (uint32_t h = 0; h < n_heads; ++h) {
-        const float* sp = src + static_cast<std::size_t>(h) * hd;
-        uint8_t* dp = dst + static_cast<std::size_t>(h) * stride;
-        std::memset(dp, 0, stride);
-        // Unit outer scale (head_scale = 1/64 -> E4M3 covers [2^-12, 7.0] per 16-elem block)
-        constexpr float kOuter = 1.0f / 64.0f;
-        for (uint32_t b = 0; b < nb16; ++b) {
-            float am = 0.0f;
-            for (uint32_t i = 0; i < 16u; ++i) am = std::max(am, std::fabs(sp[b * 16u + i]));
-            // Encode block with unit outer scale via standard kv_encode_heads helper on scaled block
-            float blk[16];
-            for (uint32_t i = 0; i < 16u; ++i) blk[i] = sp[b * 16u + i];
-            // Find E4M3FN scale directly matching NVFP4 layout
-            // Scale by 1 / (6 * kOuter)
-            std::vector<float> single_hd(hd, 0.0f);
-            for (uint32_t i = 0; i < 16u; ++i) single_hd[i] = blk[i];
-            single_hd[16] = 6.0f * 448.0f * kOuter; // force exact outer scale = kOuter
-            si::kv_encode_heads(si::KVDType::NVFP4, single_hd.data(), tmp.data(), 1u, hd);
-            dp[b] = tmp[4u];
-            const std::size_t sc_b = (nb16 + 3u) & ~std::size_t(3u);
-            std::memcpy(dp + nb16 + b * 8u, tmp.data() + 4u + sc_b, 8u);
-        }
-    }
-}
-
-void attention_cand_b_direct_oracle(const float* q, const uint8_t* kb, const uint8_t* vb,
-                                    float* out, uint32_t seq_q, uint32_t seq_kv,
-                                    uint32_t nh, uint32_t nkv, uint32_t hd, float scale) {
-    static constexpr int16_t kE2m1[16] = {0,1,2,3,4,6,8,12, 0,-1,-2,-3,-4,-6,-8,-12};
-    const uint32_t gqa = nh / nkv;
-    const uint32_t nb32 = hd >> 5u;
-    const uint32_t nb16 = hd >> 4u;
-    const std::size_t k_str = nb32 * 2u + hd;
-    const std::size_t v_str = nb16 + (hd >> 1u);
-    constexpr float kOuter = 1.0f / 64.0f;
-    // Direct integer dot + V accum (zero expanded float K/V tensors!)
     std::vector<float> scores(seq_kv);
+    std::vector<int16_t> qs(hd);
+    std::vector<float> qd(nbk);
     for (uint32_t tq = 0; tq < seq_q; ++tq) {
         for (uint32_t h = 0; h < nh; ++h) {
             const uint32_t kvh = h / gqa;
             const float* qv = q + (static_cast<std::size_t>(tq) * nh + h) * hd;
             float* ov = out + (static_cast<std::size_t>(tq) * nh + h) * hd;
             std::fill_n(ov, hd, 0.0f);
-            // Quantize Q per-32 to int16
-            std::vector<int16_t> qs(hd);
-            std::vector<float> qd(nb32);
-            for (uint32_t b = 0; b < nb32; ++b) {
+            for (uint32_t b = 0; b < nbk; ++b) {
                 float am = 0.0f;
-                for (uint32_t i = 0; i < 32u; ++i) am = std::max(am, std::fabs(qv[b * 32u + i]));
+                for (uint32_t i = 0; i < k_blk_sz; ++i) am = std::max(am, std::fabs(qv[b * k_blk_sz + i]));
                 qd[b] = am / 32767.0f;
                 const float inv = (am > 0.0f) ? (32767.0f / am) : 0.0f;
-                for (uint32_t i = 0; i < 32u; ++i) {
-                    qs[b * 32u + i] = static_cast<int16_t>(std::clamp(static_cast<int>(std::lrintf(qv[b * 32u + i] * inv)), -32767, 32767));
+                for (uint32_t i = 0; i < k_blk_sz; ++i) {
+                    qs[b * k_blk_sz + i] = static_cast<int16_t>(std::clamp(static_cast<int>(std::lrintf(qv[b * k_blk_sz + i] * inv)), -32767, 32767));
                 }
             }
             const uint32_t max_kv = std::min(seq_kv, tq + 1u);
             float max_s = -1e30f;
             for (uint32_t tk = 0; tk < max_kv; ++tk) {
-                const uint8_t* kp = kb + (static_cast<std::size_t>(tk) * nkv + kvh) * k_str;
-                const auto* sc_p = reinterpret_cast<const uint16_t*>(kp);
-                const auto* q_p  = reinterpret_cast<const int8_t*>(kp + nb32 * 2u);
+                const std::size_t idx = static_cast<std::size_t>(tk) * nkv + kvh;
+                const int8_t* qp = kq.data() + idx * hd;
+                const float* scp = ksc.data() + idx * nbk;
                 float dot = 0.0f;
-                for (uint32_t b = 0; b < nb32; ++b) {
+                for (uint32_t b = 0; b < nbk; ++b) {
                     int32_t acc = 0;
-                    for (uint32_t i = 0; i < 32u; ++i) acc += static_cast<int32_t>(qs[b * 32u + i]) * static_cast<int32_t>(q_p[b * 32u + i]);
-                    dot += static_cast<float>(acc) * qd[b] * f16_to_f32_simple(sc_p[b]);
+                    for (uint32_t i = 0; i < k_blk_sz; ++i) acc += static_cast<int32_t>(qs[b * k_blk_sz + i]) * static_cast<int32_t>(qp[b * k_blk_sz + i]);
+                    dot += static_cast<float>(acc) * qd[b] * scp[b];
                 }
                 scores[tk] = dot * scale;
                 max_s = std::max(max_s, scores[tk]);
             }
             float sum_e = 0.0f;
-            for (uint32_t tk = 0; tk < max_kv; ++tk) {
-                scores[tk] = std::exp(scores[tk] - max_s);
-                sum_e += scores[tk];
-            }
+            for (uint32_t tk = 0; tk < max_kv; ++tk) { scores[tk] = std::exp(scores[tk] - max_s); sum_e += scores[tk]; }
             const float inv_e = 1.0f / sum_e;
             for (uint32_t tk = 0; tk < max_kv; ++tk) {
-                const float w = scores[tk] * inv_e * (0.5f * kOuter);
                 const uint8_t* vp = vb + (static_cast<std::size_t>(tk) * nkv + kvh) * v_str;
+                float v_hs = 0.0f;
+                std::memcpy(&v_hs, vp, 4);
+                const float w = scores[tk] * inv_e * (0.5f * v_hs);
                 for (uint32_t b = 0; b < nb16; ++b) {
-                    const uint32_t u = vp[b] & 0x7Fu;
+                    const uint32_t u = vp[4u + b] & 0x7Fu;
                     const uint32_t e = (u >> 3u) & 0xFu;
                     const uint32_t m = u & 7u;
                     const float f8 = (e == 0u) ? (static_cast<float>(m) * (1.0f / 512.0f))
                                                : std::ldexp(1.0f + static_cast<float>(m) * 0.125f, static_cast<int>(e) - 7);
                     const float eff = w * f8;
-                    const uint8_t* p8 = vp + nb16 + b * 8u;
+                    const uint8_t* p8 = vp + 4u + sc_b16 + b * 8u;
                     for (uint32_t i = 0; i < 8u; ++i) {
                         ov[b * 16u + 2u * i + 0u] += eff * static_cast<float>(kE2m1[p8[i] & 0x0Fu]);
                         ov[b * 16u + 2u * i + 1u] += eff * static_cast<float>(kE2m1[(p8[i] >> 4u) & 0x0Fu]);
@@ -225,12 +189,18 @@ int main() {
         check(si::kv_dtype_is_fp_micro(si::KVDType::Q8_NVFP4), "q8-nvfp4 is direct fp_micro");
         check(si::kv_dtype_is_mixed(si::KVDType::Q8_NVFP4), "q8-nvfp4 is mixed");
 
+        const std::size_t k64  = si::kv_k_head_stride_bytes(si::KVDType::Q8_NVFP4, 64u);
         const std::size_t k128 = si::kv_k_head_stride_bytes(si::KVDType::Q8_NVFP4, 128u);
+        const std::size_t k256 = si::kv_k_head_stride_bytes(si::KVDType::Q8_NVFP4, 256u);
+        const std::size_t k512 = si::kv_k_head_stride_bytes(si::KVDType::Q8_NVFP4, 512u);
         const std::size_t v128 = si::kv_v_head_stride_bytes(si::KVDType::Q8_NVFP4, 128u);
+        const std::size_t i8_128 = si::kv_head_stride_bytes(si::KVDType::I8, 128u);
         const std::size_t f16_128 = 2u * si::kv_head_stride_bytes(si::KVDType::F16, 128u);
-        std::printf("  [M0/M1] d=128 Candidate A: K=%zu B + V=%zu B = %zu B/head/tok (%.2fx vs FP16 %zu B)\n",
-                    k128, v128, k128 + v128, static_cast<double>(f16_128) / static_cast<double>(k128 + v128), f16_128);
-        check(k128 == 132u && v128 == 76u && (k128 + v128) == 208u, "Candidate A exact 208 B/head/token at d=128");
+        std::printf("  [M0/M1] d=128 Planar FP16/32 Q8_0 K + SOAR-LS NVFP4 V: K=%zu B + V=%zu B = %zu B/head/tok (%.2fx vs FP16 %zu B; I8=%zu B unchanged)\n",
+                    k128, v128, k128 + v128, static_cast<double>(f16_128) / static_cast<double>(k128 + v128), f16_128, i8_128);
+        check(k64 == 68u && k128 == 136u && k256 == 272u && k512 == 544u, "Planar FP16/32 K exact strides 68/136/272/544 B");
+        check(v128 == 76u && (k128 + v128) == 212u, "Q8_NVFP4 exact 212 B/head/token at d=128");
+        check(i8_128 == 132u, "KVDType::I8 remains unchanged at 132 B @ d=128");
 
         // Golden deterministic vector & X05 MSE improvement check
         std::vector<float> vec(128u);
@@ -357,34 +327,29 @@ int main() {
         add_std("FP16/FP16", si::KVDType::F16);
         add_std("I8/I8", si::KVDType::I8);
         add_std("NVFP4/NVFP4", si::KVDType::NVFP4);
-        // Q8_NVFP4 Candidate A without X05 (standard amax/6 V)
+        // Shared SOAR-LS NVFP4 V buffer for Q8 key scaling controls
+        const std::size_t vs_nv4 = si::kv_v_head_stride_bytes(si::KVDType::Q8_NVFP4, hd);
+        std::vector<uint8_t> ve_soar(seq_kv * nkv * vs_nv4);
+        si::kv_encode_v_heads(si::KVDType::Q8_NVFP4, v.data(), ve_soar.data(), seq_kv * nkv, hd);
+
+        // Experimental controls: legacy FP32/HD, FP32/64, and FP16/16 paired with SOAR-LS NVFP4 V
         {
-            const std::size_t ks = si::kv_k_head_stride_bytes(si::KVDType::Q8_NVFP4, hd);
-            const std::size_t vs = si::kv_v_head_stride_bytes(si::KVDType::Q8_NVFP4, hd);
-            std::vector<uint8_t> ke(seq_kv * nkv * ks), ve(seq_kv * nkv * vs);
-            si::kv_encode_heads(si::KVDType::I8, k.data(), ke.data(), seq_kv * nkv, hd);
-            si::kv_encode_heads(si::KVDType::NVFP4, v.data(), ve.data(), seq_kv * nkv, hd);
-            cands.push_back({"Q8_NVFP4 CandA (std)", ks + vs, run_cpu_attn(si::KVDType::Q8_NVFP4, q, ke, ve)});
+            std::vector<float> o_hd(q.size()), o_64(q.size()), o_16(q.size());
+            attn_q8_ctrl_direct_oracle(q.data(), k.data(), ve_soar.data(), o_hd.data(), seq_q, seq_kv, nh, nkv, hd, scale, 128u, false);
+            attn_q8_ctrl_direct_oracle(q.data(), k.data(), ve_soar.data(), o_64.data(), seq_q, seq_kv, nh, nkv, hd, scale, 64u,  false);
+            attn_q8_ctrl_direct_oracle(q.data(), k.data(), ve_soar.data(), o_16.data(), seq_q, seq_kv, nh, nkv, hd, scale, 16u,  true);
+            cands.push_back({"Q8_FP32/HD (ctrl)",    208u, std::move(o_hd)});
+            cands.push_back({"Q8_FP32/64 (ctrl)",    212u, std::move(o_64)});
+            cands.push_back({"Q8_FP16/16 (ctrl)",    220u, std::move(o_16)});
         }
-        // Q8_NVFP4 Candidate B (block-scaled 208 B)
-        {
-            std::vector<uint8_t> ke(seq_kv * nkv * 136u), ve(seq_kv * nkv * 72u);
-            encode_cand_b_k(k.data(), ke.data(), seq_kv * nkv, hd);
-            encode_cand_b_v(v.data(), ve.data(), seq_kv * nkv, hd);
-            std::vector<float> ob(q.size());
-            attention_cand_b_direct_oracle(q.data(), ke.data(), ve.data(), ob.data(), seq_q, seq_kv, nh, nkv, hd, scale);
-            cands.push_back({"Q8_NVFP4 CandB (blk)", 208u, std::move(ob)});
-        }
-        // Q8_NVFP4 CandA + X05 (default Q8_NVFP4 V encoder)
+        // Primary Q8_NVFP4 (Planar FP16/32 Q8_0 K + SOAR-LS NVFP4 V, 212 B/hd)
         add_std("Q8_NVFP4 + X05", si::KVDType::Q8_NVFP4);
-        // Q8_NVFP4 CandA + X05 + T03/X03 K/Q equalization
+        // Primary Q8_NVFP4 + T03/X03 K/Q equalization
         {
             const std::size_t ks = si::kv_k_head_stride_bytes(si::KVDType::Q8_NVFP4, hd);
-            const std::size_t vs = si::kv_v_head_stride_bytes(si::KVDType::Q8_NVFP4, hd);
-            std::vector<uint8_t> ke(seq_kv * nkv * ks), ve(seq_kv * nkv * vs);
+            std::vector<uint8_t> ke(seq_kv * nkv * ks);
             si::kv_encode_k_heads(si::KVDType::Q8_NVFP4, k_eq.data(), ke.data(), seq_kv * nkv, hd);
-            si::kv_encode_v_heads(si::KVDType::Q8_NVFP4, v.data(), ve.data(), seq_kv * nkv, hd);
-            cands.push_back({"Q8_NVFP4 + X05 + T03", ks + vs, run_cpu_attn(si::KVDType::Q8_NVFP4, q_eq, ke, ve)});
+            cands.push_back({"Q8_NVFP4 + X05 + T03", ks + vs_nv4, run_cpu_attn(si::KVDType::Q8_NVFP4, q_eq, ke, ve_soar)});
         }
         // Q8_NVFP4 Calibrated SOAR + Sens46 + T03/X03 + X04 Centering (exact 208 B/hd)
         {
@@ -564,8 +529,8 @@ int main() {
         si::PagedKVCache kv_src, kv_dst;
         check(kv_src.init(cfg, plan_src, 64u, si::KVDType::Q8_NVFP4).is_ok(), "kv_src init q8-nvfp4");
         check(kv_dst.init(cfg, plan_dst, 64u, si::KVDType::Q8_NVFP4).is_ok(), "kv_dst init q8-nvfp4");
-        const uint64_t expected_bytes = 2ull * 64ull * 2ull * 208ull; // 2 layers * 64 tok * 2 kvh * 208 B
-        check(kv_src.total_kv_bytes() == expected_bytes, "PagedKVCache total_kv_bytes exact 208 B/hd/tok");
+        const uint64_t expected_bytes = 2ull * 64ull * 2ull * 212ull; // 2 layers * 64 tok * 2 kvh * 212 B (136 K + 76 V)
+        check(kv_src.total_kv_bytes() == expected_bytes, "PagedKVCache total_kv_bytes exact 212 B/hd/tok");
 
         std::vector<float> k_in(16u * 2u * 128u), v_in(16u * 2u * 128u);
         for (std::size_t i = 0; i < k_in.size(); ++i) {
@@ -582,17 +547,17 @@ int main() {
         kv_src.advance(16u);
         uint64_t xfer = 0u;
         check(kv_dst.copy_from(kv_src, 16u, &xfer).is_ok(), "kv_dst copy_from bit-preserving");
-        check(xfer == 2ull * 16ull * 2ull * 208ull, "copy_from transferred exact 208 B/hd/tok");
+        check(xfer == 2ull * 16ull * 2ull * 212ull, "copy_from transferred exact 212 B/hd/tok");
 
         // Verify exact bit equality of K and V bytes after migration!
-        const std::size_t kb = 16u * 2u * 132u;
+        const std::size_t kb = 16u * 2u * 136u;
         const std::size_t vb = 16u * 2u * 76u;
         std::vector<uint8_t> k_got(kb), v_got(vb);
         check(dst_dev->copy_from_device(k_got.data(), kv_dst.k_buffer(0), 0, kb).is_ok(), "readback k_dst");
         check(dst_dev->copy_from_device(v_got.data(), kv_dst.v_buffer(0), 0, vb).is_ok(), "readback v_dst");
         check(std::memcmp(k_got.data(), kv_src.k_buffer(0).host_ptr(), kb) == 0, "K bytes bit-identical after copy_from");
         check(std::memcmp(v_got.data(), kv_src.v_buffer(0).host_ptr(), vb) == 0, "V bytes bit-identical after copy_from");
-        std::printf("  [M5] PagedKVCache::copy_from cpu:0 -> %s: %llu bytes bit-identical (208 B/head/tok)\n",
+        std::printf("  [M5] PagedKVCache::copy_from cpu:0 -> %s: %llu bytes bit-identical (212 B/head/tok)\n",
                     dst_dev->info().id.c_str(), static_cast<unsigned long long>(xfer));
     }
 

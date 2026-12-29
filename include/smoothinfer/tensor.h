@@ -165,7 +165,7 @@ inline constexpr std::size_t dtype_nbytes(DType dt, std::size_t numel) noexcept 
 //   FP8:   FP8 E4M3FN with per-head FP32 scale (4 + aligned(hd) bytes, ~3.9x savings, direct FP8/INT8 TC!)
 //   MXFP8: OCP MXFP8 E4M3FN with per-32-elem UE8M0 scales (aligned(hd/32) + aligned(hd), ~3.9x savings)
 //   MXFP4: OCP MXFP4 E2M1 with per-32-elem UE8M0 scales (aligned(hd/32) + aligned(hd/2), ~7.5x savings)
-//   Q8_NVFP4: Mixed KV (PR #147 Candidate A): signed INT8 K (132 B @ d=128) + NVFP4 X05 V (76 B @ d=128) = 208 B/head/tok
+//   Q8_NVFP4: Mixed KV (PR #147): planar FP16-per-32 Q8_0 K (136 B @ d=128) + NVFP4 X05/SOAR-LS V (76 B @ d=128) = 212 B/head/tok
 enum class KVDType : uint32_t {
     F32      = 0,
     F16      = 1,
@@ -218,7 +218,7 @@ inline constexpr bool kv_dtype_is_fp_micro(KVDType dt) noexcept {
 }
 
 inline constexpr KVDType kv_k_dtype(KVDType dt) noexcept {
-    return (dt == KVDType::Q8_NVFP4) ? KVDType::I8 : dt;
+    return dt; // Q8_NVFP4 uses its own planar FP16-per-32 Q8_0 key layout (136 B @ d=128)
 }
 
 inline constexpr KVDType kv_v_dtype(KVDType dt) noexcept {
@@ -234,8 +234,13 @@ inline constexpr std::size_t kv_head_stride_bytes(KVDType dt, uint32_t head_dim)
         case KVDType::F32: return static_cast<std::size_t>(head_dim) * 4u;
         case KVDType::F16: return static_cast<std::size_t>(head_dim) * 2u;
         case KVDType::I8:
-        case KVDType::FP8:
-        case KVDType::Q8_NVFP4: return 4u + ((static_cast<std::size_t>(head_dim) + 3u) & ~std::size_t(3u));
+        case KVDType::FP8: return 4u + ((static_cast<std::size_t>(head_dim) + 3u) & ~std::size_t(3u));
+        case KVDType::Q8_NVFP4: {
+            const std::size_t n_blks = (static_cast<std::size_t>(head_dim) + 31u) / 32u;
+            const std::size_t sc_b   = ((n_blks * 2u) + 3u) & ~std::size_t(3u);
+            const std::size_t dat_b  = (static_cast<std::size_t>(head_dim) + 3u) & ~std::size_t(3u);
+            return sc_b + dat_b;
+        }
         case KVDType::I4R: return 4u + ((((static_cast<std::size_t>(head_dim) + 1u) / 2u) + 3u) & ~std::size_t(3u));
         case KVDType::I6R: {
             const std::size_t lo = ((((static_cast<std::size_t>(head_dim) + 1u) / 2u) + 3u) & ~std::size_t(3u));

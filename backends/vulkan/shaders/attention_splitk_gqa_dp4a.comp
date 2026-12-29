@@ -41,7 +41,9 @@ const uint EPL      = HD >> 5u;             // 2, 4, 8, 16
 const uint QWORDS   = (EPL + 3u) >> 2u;     // 1, 1, 2, 4
 const uint SC_W16   = (((HD + 15u) >> 4u) + 3u) >> 2u;
 const uint SC_W32   = (((HD + 31u) >> 5u) + 3u) >> 2u;
-const uint K_DT     = (KV_DT == 9u) ? 2u : KV_DT;
+const uint K_DT     = KV_DT;
+const uint NBLK32   = (HD + 31u) >> 5u;
+const uint K_SC_W9  = ((NBLK32 * 2u) + 3u) >> 2u;
 const uint V_DT     = (KV_DT == 9u) ? 5u : KV_DT;
 const uint BLKS     = (KV_DT == 5u || KV_DT == 9u) ? (HD >> 4u) : ((KV_DT == 8u) ? (HD >> 5u) : 1u);
 const uint EFF_COLS = (KV_DT == 6u || KV_DT == 7u) ? 32u : BLKS;
@@ -55,7 +57,22 @@ shared float s_veff[8u * EFF_COLS];
 void unpack_k_to_lds(uint kv_base_w, uint warp, uint lane, uint d0) {
     uint dst_off = warp * WORDS_S;
     uint eff_off = warp * EFF_COLS;
-    if (K_DT == 2u) {
+    if (K_DT == 9u) {
+        if (lane < K_SC_W9) {
+            vec2 sc2 = unpackHalf2x16(K[kv_base_w + lane]);
+            uint b0 = lane << 1u;
+            if (b0 < NBLK32) s_keff[eff_off + b0] = sc2.x;
+            if (b0 + 1u < NBLK32) s_keff[eff_off + b0 + 1u] = sc2.y;
+        }
+        uint dat = kv_base_w + K_SC_W9;
+        if (EPL >= 4u) {
+            for (uint q = 0u; q < QWORDS; ++q) {
+                s_K[dst_off + lane * QWORDS + q] = K[dat + lane * QWORDS + q];
+            }
+        } else {
+            s_K[dst_off + lane] = (K[dat + (lane >> 1u)] >> ((lane & 1u) * 16u)) & 0x0000FFFFu;
+        }
+    } else if (K_DT == 2u) {
         if (lane == 0u) s_keff[eff_off + 0u] = uintBitsToFloat(K[kv_base_w]);
         uint dat = kv_base_w + 1u;
         if (EPL >= 4u) {
@@ -346,7 +363,7 @@ void main() {
         return;
     }
 
-    bool hi_prec_q = (pc.scale > 0.25);
+    bool hi_prec_q = true; // PR #147 X08: 15-bit Q reusing loaded K from LDS (matches CUDA/HIP Split-K)
     uint  q0_hi[QWORDS], q0_lo[QWORDS];
     uint  q1_hi[QWORDS], q1_lo[QWORDS];
     float q0_sc = 0.0, q1_sc = 0.0;
@@ -367,7 +384,7 @@ void main() {
     const float kLog2E = 1.4426950408889634;
     const float kLn2   = 0.6931471805599453;
     float scale_l2 = use_softcap ? pc.scale : (pc.scale * kLog2E);
-    uint eff_col_k = (K_DT == 2u) ? 0u : ((K_DT == 5u) ? (d0 >> 4u) : ((K_DT == 8u) ? (d0 >> 5u) : lane));
+    uint eff_col_k = (K_DT == 2u) ? 0u : ((K_DT == 5u) ? (d0 >> 4u) : ((K_DT == 8u || K_DT == 9u) ? (d0 >> 5u) : lane));
     uint eff_col   = (V_DT == 5u) ? (d0 >> 4u) : ((V_DT == 8u) ? (d0 >> 5u) : lane);
 
     // 8-token tiled cooperative LDS direct-integer DP4A loop (ZERO FP16/FP32 dequant!)
@@ -440,63 +457,30 @@ void main() {
                 for (uint e = 0u; e < EPL; ++e) o1[e] *= a1;
             }
 
-            // Phase 2: 4-token tiled P @ V via single-pass dotPacked4x8EXT (computed ONCE outside QWORDS loop!)
-            uint cols = (EPL == 2u) ? 2u : 4u;
-            for (uint g0 = 0u; g0 < tile_n; g0 += 4u) {
-                float ve0 = (g0 + 0u < tile_n) ? s_veff[(g0 + 0u) * EFF_COLS + eff_col] : 0.0;
-                float ve1 = (g0 + 1u < tile_n) ? s_veff[(g0 + 1u) * EFF_COLS + eff_col] : 0.0;
-                float ve2 = (g0 + 2u < tile_n) ? s_veff[(g0 + 2u) * EFF_COLS + eff_col] : 0.0;
-                float ve3 = (g0 + 3u < tile_n) ? s_veff[(g0 + 3u) * EFF_COLS + eff_col] : 0.0;
-
-                float w0_0 = (g0 + 0u < tile_n) ? (p0_arr[g0 + 0u] * ve0) : 0.0;
-                float w0_1 = (g0 + 1u < tile_n) ? (p0_arr[g0 + 1u] * ve1) : 0.0;
-                float w0_2 = (g0 + 2u < tile_n) ? (p0_arr[g0 + 2u] * ve2) : 0.0;
-                float w0_3 = (g0 + 3u < tile_n) ? (p0_arr[g0 + 3u] * ve3) : 0.0;
-                float wm0  = max(max(w0_0, w0_1), max(w0_2, w0_3));
-                float ws0  = wm0 * (1.0 / 127.0);
-                float winv0 = (wm0 > 0.0) ? (127.0 / wm0) : 0.0;
-                int wh0 = int((uint(clamp(int(round(w0_0 * winv0)), 0, 127)) & 0xFFu)
-                           | ((uint(clamp(int(round(w0_1 * winv0)), 0, 127)) & 0xFFu) << 8u)
-                           | ((uint(clamp(int(round(w0_2 * winv0)), 0, 127)) & 0xFFu) << 16u)
-                           | ((uint(clamp(int(round(w0_3 * winv0)), 0, 127)) & 0xFFu) << 24u));
-
-                float ws1 = 0.0;
-                int wh1 = 0;
-                if (GQA_GT8 != 0u && has_h1) {
-                    float w1_0 = (g0 + 0u < tile_n) ? (p1_arr[g0 + 0u] * ve0) : 0.0;
-                    float w1_1 = (g0 + 1u < tile_n) ? (p1_arr[g0 + 1u] * ve1) : 0.0;
-                    float w1_2 = (g0 + 2u < tile_n) ? (p1_arr[g0 + 2u] * ve2) : 0.0;
-                    float w1_3 = (g0 + 3u < tile_n) ? (p1_arr[g0 + 3u] * ve3) : 0.0;
-                    float wm1  = max(max(w1_0, w1_1), max(w1_2, w1_3));
-                    ws1 = wm1 * (1.0 / 127.0);
-                    float winv1 = (wm1 > 0.0) ? (127.0 / wm1) : 0.0;
-                    wh1 = int((uint(clamp(int(round(w1_0 * winv1)), 0, 127)) & 0xFFu)
-                           | ((uint(clamp(int(round(w1_1 * winv1)), 0, 127)) & 0xFFu) << 8u)
-                           | ((uint(clamp(int(round(w1_2 * winv1)), 0, 127)) & 0xFFu) << 16u)
-                           | ((uint(clamp(int(round(w1_3 * winv1)), 0, 127)) & 0xFFu) << 24u));
-                }
-
+            // Phase 2: Exact integer n=2*E2M1 (or signed int8) x scaled prob (matches CUDA/HIP Split-K, zero prob quant error!)
+            for (uint kt = 0u; kt < tile_n; ++kt) {
+                float ve = s_veff[kt * EFF_COLS + eff_col];
+                float c0 = p0_arr[kt] * ve;
+                float c1 = (GQA_GT8 != 0u && has_h1) ? (p1_arr[kt] * ve) : 0.0;
+                uint v_off = kt * WORDS_S + lane * QWORDS;
                 for (uint q = 0u; q < QWORDS; ++q) {
-                    uint v0 = (g0 + 0u < tile_n) ? s_V[(g0 + 0u) * WORDS_S + lane * QWORDS + q] : 0u;
-                    uint v1 = (g0 + 1u < tile_n) ? s_V[(g0 + 1u) * WORDS_S + lane * QWORDS + q] : 0u;
-                    uint v2 = (g0 + 2u < tile_n) ? s_V[(g0 + 2u) * WORDS_S + lane * QWORDS + q] : 0u;
-                    uint v3 = (g0 + 3u < tile_n) ? s_V[(g0 + 3u) * WORDS_S + lane * QWORDS + q] : 0u;
-                    uint vc0, vc1, vc2, vc3;
-                    kv_transpose_4x4_u8(v0, v1, v2, v3, vc0, vc1, vc2, vc3);
-                    if (ws0 > 0.0) {
-                        o0[q * 4u + 0u] = fma(float(dotPacked4x8EXT(wh0, int(vc0))), ws0, o0[q * 4u + 0u]);
-                        o0[q * 4u + 1u] = fma(float(dotPacked4x8EXT(wh0, int(vc1))), ws0, o0[q * 4u + 1u]);
-                        if (cols > 2u) {
-                            o0[q * 4u + 2u] = fma(float(dotPacked4x8EXT(wh0, int(vc2))), ws0, o0[q * 4u + 2u]);
-                            o0[q * 4u + 3u] = fma(float(dotPacked4x8EXT(wh0, int(vc3))), ws0, o0[q * 4u + 3u]);
-                        }
+                    int vw = int(s_V[v_off + q]);
+                    float v0 = float(bitfieldExtract(vw,  0, 8));
+                    float v1 = float(bitfieldExtract(vw,  8, 8));
+                    o0[q * 4u + 0u] = fma(c0, v0, o0[q * 4u + 0u]);
+                    o0[q * 4u + 1u] = fma(c0, v1, o0[q * 4u + 1u]);
+                    if (GQA_GT8 != 0u && has_h1) {
+                        o1[q * 4u + 0u] = fma(c1, v0, o1[q * 4u + 0u]);
+                        o1[q * 4u + 1u] = fma(c1, v1, o1[q * 4u + 1u]);
                     }
-                    if (GQA_GT8 != 0u && has_h1 && ws1 > 0.0) {
-                        o1[q * 4u + 0u] = fma(float(dotPacked4x8EXT(wh1, int(vc0))), ws1, o1[q * 4u + 0u]);
-                        o1[q * 4u + 1u] = fma(float(dotPacked4x8EXT(wh1, int(vc1))), ws1, o1[q * 4u + 1u]);
-                        if (cols > 2u) {
-                            o1[q * 4u + 2u] = fma(float(dotPacked4x8EXT(wh1, int(vc2))), ws1, o1[q * 4u + 2u]);
-                            o1[q * 4u + 3u] = fma(float(dotPacked4x8EXT(wh1, int(vc3))), ws1, o1[q * 4u + 3u]);
+                    if (EPL != 2u) {
+                        float v2 = float(bitfieldExtract(vw, 16, 8));
+                        float v3 = float(bitfieldExtract(vw, 24, 8));
+                        o0[q * 4u + 2u] = fma(c0, v2, o0[q * 4u + 2u]);
+                        o0[q * 4u + 3u] = fma(c0, v3, o0[q * 4u + 3u]);
+                        if (GQA_GT8 != 0u && has_h1) {
+                            o1[q * 4u + 2u] = fma(c1, v2, o1[q * 4u + 2u]);
+                            o1[q * 4u + 3u] = fma(c1, v3, o1[q * 4u + 3u]);
                         }
                     }
                 }

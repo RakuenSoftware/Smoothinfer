@@ -45,7 +45,7 @@ layout(push_constant) uniform Push {
 const uint WG_Y    = gl_WorkGroupSize.y;                       // 4 (HD64/128/512) or 8 (HD256 BR64)
 const uint THREADS = 32u * WG_Y;
 const bool SPLIT_N = (HD >= 256u);
-const uint K_DT    = (KV_DT == 9u) ? 2u : KV_DT;
+const uint K_DT    = KV_DT;
 const uint V_DT    = (KV_DT == 9u) ? 5u : KV_DT;
 const bool BLK32   = (KV_DT == 6u || KV_DT == 7u || KV_DT == 8u);
 const uint HD_U32  = HD >> 2u;                                 // 16, 32, 64, 128
@@ -122,6 +122,16 @@ void unpack_blk_k(uint tok_idx, uint kv_h, uint h_words, uint blk, uint kt) {
         s_KV[dst + 2u] = kv_fp8x4_to_i8x4(r2, e_eff); s_KV[dst + 3u] = kv_fp8x4_to_i8x4(r3, e_eff);
         s_KV[dst + 4u] = kv_fp8x4_to_i8x4(r4, e_eff); s_KV[dst + 5u] = kv_fp8x4_to_i8x4(r5, e_eff);
         s_KV[dst + 6u] = kv_fp8x4_to_i8x4(r6, e_eff); s_KV[dst + 7u] = kv_fp8x4_to_i8x4(r7, e_eff);
+    } else if (K_DT == 9u) {
+        const uint n_blk32 = (HD + 31u) >> 5u;
+        const uint k_sc_w9 = ((n_blk32 * 2u) + 3u) >> 2u;
+        uint b32 = blk >> 1u;
+        vec2 sc2 = unpackHalf2x16(K[base_w + (b32 >> 1u)]);
+        s_kvblk[blk * 32u + kt] = ((b32 & 1u) == 0u) ? sc2.x : sc2.y;
+        uint dat = base_w + k_sc_w9 + (blk << 2u);
+        uint dst = kt * HD_U32 + (blk << 2u);
+        s_KV[dst + 0u] = K[dat + 0u]; s_KV[dst + 1u] = K[dat + 1u];
+        s_KV[dst + 2u] = K[dat + 2u]; s_KV[dst + 3u] = K[dat + 3u];
     } else {
         s_kvblk[blk * 32u + kt] = uintBitsToFloat(K[base_w]);
         uint dat = base_w + 1u + (blk << 2u);

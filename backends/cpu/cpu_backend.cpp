@@ -1166,6 +1166,15 @@ public:
                         for (int i = 0; i < 16; ++i) out16[i] = static_cast<int16_t>(p16[i]);
                         return;
                     }
+                    if (eff_dt == KVDType::Q8_NVFP4) {
+                        const uint32_t sc_b32_f16 = ((((hd + 31u) >> 5u) * 2u) + 3u) & ~3u;
+                        uint16_t sc_h = 0u;
+                        std::memcpy(&sc_h, ptr + (b >> 1u) * 2u, sizeof(uint16_t));
+                        b_sc = f16_to_f32(sc_h);
+                        const auto* p16 = reinterpret_cast<const int8_t*>(ptr + sc_b32_f16 + b * 16u);
+                        for (int i = 0; i < 16; ++i) out16[i] = static_cast<int16_t>(p16[i]);
+                        return;
+                    }
                     if (eff_dt == KVDType::NVFP4 || eff_dt == KVDType::FP8) {
                         std::memcpy(&h_sc, ptr, sizeof(float));
                         if (eff_dt == KVDType::NVFP4) h_sc *= 0.5f;

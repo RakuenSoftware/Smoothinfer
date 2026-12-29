@@ -91,9 +91,24 @@ void apply_rht_inv(float* x, uint32_t hd, uint32_t blk, const float* signs) noex
     for (uint32_t i = 0u; i < hd; ++i) x[i] *= signs[i];
 }
 
+inline uint16_t ablate_f32_to_f16(float f) noexcept {
+    uint8_t b[2];
+    si::kv_encode_heads(si::KVDType::F16, &f, b, 1u, 1u);
+    uint16_t h = 0u;
+    std::memcpy(&h, b, 2);
+    return h;
+}
+inline float ablate_f16_to_f32(uint16_t h) noexcept {
+    float f = 0.0f;
+    si::kv_decode_head(si::KVDType::F16, reinterpret_cast<const uint8_t*>(&h), &f, 1u, false);
+    return f;
+}
+
 struct EncoderOpts {
     const char* name = "";
-    // K options (fixed 132 B @ d=128: FP32 scale + 128 x INT8)
+    // K options: block size (128=FP32/HD, 64=FP32/64 ctrl, 32=FP16/32 primary, 16=FP16/16 ctrl)
+    uint32_t k_blk_sz = 32u;
+    bool k_f16_scale  = true;
     bool k_soar_scale = false;
     bool k_static_eq  = false;
     bool k_center     = false;
@@ -102,6 +117,7 @@ struct EncoderOpts {
 
     // V options (fixed 76 B @ d=128: FP32 outer + 8 x E4M3 + 64 B FP4)
     bool v_x05_4over6   = false;
+    bool v_soar_ls      = false;
     bool v_sens_weight  = false;
     bool v_soar_joint   = false;
     bool v_center       = false;
@@ -118,7 +134,9 @@ struct EncoderOpts {
 
 void encode_k_custom(const float* src, uint8_t* dst, uint32_t n_heads, uint32_t hd,
                      const EncoderOpts& opt, const float* k_mean, const float* tk, const float* k_signs) {
-    const std::size_t stride = 4u + hd;
+    const uint32_t blk = (opt.k_blk_sz > 0u && opt.k_blk_sz <= hd) ? opt.k_blk_sz : hd;
+    const uint32_t nbk = hd / blk;
+    const std::size_t stride = 64u + hd;
     std::vector<float> tmp(hd);
     for (uint32_t h = 0; h < n_heads; ++h) {
         const float* sp = src + static_cast<std::size_t>(h) * hd;
@@ -130,49 +148,46 @@ void encode_k_custom(const float* src, uint8_t* dst, uint32_t n_heads, uint32_t 
         }
         if (opt.k_rht_blk > 0u) apply_rht_fwd(tmp.data(), hd, opt.k_rht_blk, k_signs);
 
-        float amax = 0.0f;
-        for (uint32_t d = 0; d < hd; ++d) amax = std::max(amax, std::fabs(tmp[d]));
         uint8_t* dp = dst + static_cast<std::size_t>(h) * stride;
-        auto* qp = reinterpret_cast<int8_t*>(dp + 4u);
-        if (!(amax > 0.0f)) {
-            float z = 0.0f;
-            std::memcpy(dp, &z, 4);
-            std::memset(qp, 0, hd);
-            continue;
-        }
-
-        float best_store_s = (amax * opt.k_headroom) / 127.0f;
-        float best_enc_s = best_store_s;
-        if (opt.k_soar_scale) {
-            static constexpr float kGammas[] = {1.00f, 0.98f, 0.95f, 1.02f};
-            double best_err = 1e300;
-            for (float g : kGammas) {
-                const float enc_s = (amax * opt.k_headroom * g) / 127.0f;
-                const float inv = 1.0f / enc_s;
-                double num = 0.0, den = 0.0;
-                for (uint32_t d = 0; d < hd; ++d) {
-                    const int q = std::clamp(static_cast<int>(std::lrintf(tmp[d] * inv)), -127, 127);
-                    num += static_cast<double>(tmp[d]) * static_cast<double>(q);
-                    den += static_cast<double>(q) * static_cast<double>(q);
-                }
-                const float st_s = (den > 0.0) ? static_cast<float>(num / den) : enc_s;
-                double err = 0.0;
-                for (uint32_t d = 0; d < hd; ++d) {
-                    const int q = std::clamp(static_cast<int>(std::lrintf(tmp[d] * inv)), -127, 127);
-                    const double diff = static_cast<double>(q) * st_s - tmp[d];
-                    err += diff * diff;
-                }
-                if (err < best_err) {
-                    best_err = err;
-                    best_enc_s = enc_s;
-                    best_store_s = st_s;
+        std::memset(dp, 0, stride);
+        auto* scp = reinterpret_cast<float*>(dp);
+        auto* qp  = reinterpret_cast<int8_t*>(dp + 64u);
+        for (uint32_t b = 0; b < nbk; ++b) {
+            const uint32_t d0 = b * blk, d1 = d0 + blk;
+            float amax = 0.0f;
+            for (uint32_t d = d0; d < d1; ++d) amax = std::max(amax, std::fabs(tmp[d]));
+            if (!(amax > 0.0f)) continue;
+            float best_store_s = (amax * opt.k_headroom) / 127.0f;
+            if (opt.k_f16_scale) best_store_s = ablate_f16_to_f32(ablate_f32_to_f16(best_store_s));
+            float best_enc_s = best_store_s;
+            if (opt.k_soar_scale) {
+                static constexpr float kGammas[] = {1.00f, 0.98f, 0.95f, 1.02f};
+                double best_err = 1e300;
+                for (float g : kGammas) {
+                    const float enc_s = (amax * opt.k_headroom * g) / 127.0f;
+                    const float inv = (enc_s > 0.0f) ? (1.0f / enc_s) : 0.0f;
+                    double num = 0.0, den = 0.0;
+                    for (uint32_t d = d0; d < d1; ++d) {
+                        const int q = std::clamp(static_cast<int>(std::lrintf(tmp[d] * inv)), -127, 127);
+                        num += static_cast<double>(tmp[d]) * static_cast<double>(q);
+                        den += static_cast<double>(q) * static_cast<double>(q);
+                    }
+                    float st_s = (den > 0.0) ? static_cast<float>(num / den) : enc_s;
+                    if (opt.k_f16_scale) st_s = ablate_f16_to_f32(ablate_f32_to_f16(st_s));
+                    double err = 0.0;
+                    for (uint32_t d = d0; d < d1; ++d) {
+                        const int q = std::clamp(static_cast<int>(std::lrintf(tmp[d] * inv)), -127, 127);
+                        const double diff = static_cast<double>(q) * st_s - tmp[d];
+                        err += diff * diff;
+                    }
+                    if (err < best_err) { best_err = err; best_enc_s = enc_s; best_store_s = st_s; }
                 }
             }
-        }
-        std::memcpy(dp, &best_store_s, 4);
-        const float inv = (best_enc_s > 0.0f) ? (1.0f / best_enc_s) : 0.0f;
-        for (uint32_t d = 0; d < hd; ++d) {
-            qp[d] = static_cast<int8_t>(std::clamp(static_cast<int>(std::lrintf(tmp[d] * inv)), -127, 127));
+            scp[b] = best_store_s;
+            const float inv = (best_enc_s > 0.0f) ? (1.0f / best_enc_s) : 0.0f;
+            for (uint32_t d = d0; d < d1; ++d) {
+                qp[d] = static_cast<int8_t>(std::clamp(static_cast<int>(std::lrintf(tmp[d] * inv)), -127, 127));
+            }
         }
     }
 }
@@ -246,11 +261,13 @@ void encode_v_custom(const float* src, uint8_t* dst, uint32_t n_heads, uint32_t 
                     cands[nc++] = c;
                 };
                 push_unique(sc6);
-                if (opt.v_x05_4over6 || opt.v_soar_joint) {
+                if (opt.v_x05_4over6 || opt.v_soar_ls || opt.v_soar_joint) {
                     if (sc6 < 0x7Eu && hs * e4m3_pos_to_f32(sc6) * 6.0f < bam)
                         push_unique(static_cast<uint8_t>(sc6 + 1u));
                     const uint8_t sc4 = f32_to_e4m3_pos(bam * inv4);
                     push_unique(sc4);
+                    if (sc4 < 0x7Eu && hs * e4m3_pos_to_f32(sc4) * 4.0f < bam)
+                        push_unique(static_cast<uint8_t>(sc4 + 1u));
                     if (opt.v_soar_joint) {
                         if (sc6 > 1u && bam <= 6.25f * hs * e4m3_pos_to_f32(static_cast<uint8_t>(sc6 - 1u)))
                             push_unique(static_cast<uint8_t>(sc6 - 1u));
@@ -279,7 +296,7 @@ void encode_v_custom(const float* src, uint8_t* dst, uint32_t n_heads, uint32_t 
                     }
                     uint8_t st_list[2] = {enc_c, enc_c};
                     int n_st = 1;
-                    if (opt.v_soar_joint && w_den > 0.0) {
+                    if ((opt.v_soar_ls || opt.v_soar_joint) && w_den > 0.0 && w_num > 0.0) {
                         const float opt_eff = static_cast<float>(w_num / w_den);
                         const uint8_t ls_c = f32_to_e4m3_pos(opt_eff / hs);
                         if (ls_c > 0u && ls_c != enc_c) {
@@ -333,7 +350,9 @@ void attn_direct_q8_nvfp4(const float* q, const uint8_t* kb, const uint8_t* vb,
     const uint32_t gqa = nh / nkv;
     const uint32_t nb = (hd + 15u) >> 4u;
     const std::size_t sc_b = (static_cast<std::size_t>(nb) + 3u) & ~std::size_t(3u);
-    const std::size_t k_str = 4u + hd;
+    const uint32_t k_blk = (opt.k_blk_sz > 0u && opt.k_blk_sz <= hd) ? opt.k_blk_sz : hd;
+    const uint32_t k_nbk = hd / k_blk;
+    const std::size_t k_str = 64u + hd;
     const std::size_t v_str = 4u + sc_b + ((hd + 1u) >> 1u);
 
     std::vector<float> q_eff(hd), o_tmp(hd), scores(seq_kv);
@@ -375,25 +394,28 @@ void attn_direct_q8_nvfp4(const float* q, const uint8_t* kb, const uint8_t* vb,
             float max_s = -1e30f;
             for (uint32_t tk = 0; tk < max_kv; ++tk) {
                 const uint8_t* kp = kb + (static_cast<std::size_t>(tk) * nkv + kvh) * k_str;
-                float k_sc = 0.0f;
-                std::memcpy(&k_sc, kp, 4);
-                const auto* qp = reinterpret_cast<const int8_t*>(kp + 4u);
+                const auto* kscp = reinterpret_cast<const float*>(kp);
+                const auto* qp   = reinterpret_cast<const int8_t*>(kp + 64u);
                 float s = 0.0f;
-                if (opt.q_bits == 8u) {
-                    int32_t dot_hi = 0;
-                    for (uint32_t d = 0; d < hd; ++d) dot_hi += static_cast<int32_t>(q_hi[d]) * qp[d];
-                    s = static_cast<float>(dot_hi) * (q_sc * k_sc);
-                } else if (opt.q_bits == 15u) {
-                    int32_t dot_hi = 0, dot_lo = 0;
-                    for (uint32_t d = 0; d < hd; ++d) {
-                        dot_hi += static_cast<int32_t>(q_hi[d]) * qp[d];
-                        dot_lo += static_cast<int32_t>(q_lo[d]) * qp[d];
+                for (uint32_t b = 0; b < k_nbk; ++b) {
+                    const uint32_t d0 = b * k_blk, d1 = d0 + k_blk;
+                    const float k_sc = kscp[b];
+                    if (opt.q_bits == 8u) {
+                        int32_t dot_hi = 0;
+                        for (uint32_t d = d0; d < d1; ++d) dot_hi += static_cast<int32_t>(q_hi[d]) * qp[d];
+                        s += static_cast<float>(dot_hi) * (q_sc * k_sc);
+                    } else if (opt.q_bits == 15u) {
+                        int32_t dot_hi = 0, dot_lo = 0;
+                        for (uint32_t d = d0; d < d1; ++d) {
+                            dot_hi += static_cast<int32_t>(q_hi[d]) * qp[d];
+                            dot_lo += static_cast<int32_t>(q_lo[d]) * qp[d];
+                        }
+                        s += (static_cast<float>(dot_hi) + static_cast<float>(dot_lo) * (1.0f / 128.0f)) * (q_sc * k_sc);
+                    } else {
+                        double dot = 0.0;
+                        for (uint32_t d = d0; d < d1; ++d) dot += static_cast<double>(q_eff[d]) * static_cast<double>(qp[d]);
+                        s += static_cast<float>(dot) * k_sc;
                     }
-                    s = (static_cast<float>(dot_hi) + static_cast<float>(dot_lo) * (1.0f / 128.0f)) * (q_sc * k_sc);
-                } else {
-                    double dot = 0.0;
-                    for (uint32_t d = 0; d < hd; ++d) dot += static_cast<double>(q_eff[d]) * static_cast<double>(qp[d]);
-                    s = static_cast<float>(dot) * k_sc;
                 }
                 if (softcap > 0.0f && opt.k_center && k_mean) s += q_dot_kmean;
                 s *= scale;
@@ -617,20 +639,17 @@ void run_regime(const char* title, uint32_t seed, float scale, float softcap, bo
         targets[t] = static_cast<int32_t>(std::max_element(ref_logits[t].begin(), ref_logits[t].end()) - ref_logits[t].begin());
 
     const std::vector<EncoderOpts> configs = {
-        {"0. Baseline Q8/NVFP4 (F32 Q,P)",       false, false, false, 1.00f, 0u,   false, false, false, false, 1.00f, 0u,   false, 0u,  0u},
-        {"1. +T01_V_H128 (V-only Hadamard)",     false, false, false, 1.00f, 0u,   true,  false, false, false, 1.00f, 128u, false, 0u,  0u},
-        {"2. +T01_K_H128 (K-only Hadamard)",     false, false, false, 1.00f, 128u, true,  false, false, false, 1.00f, 0u,   false, 0u,  0u},
-        {"3. +T01_KV_H128 (K+V Hadamard)",       false, false, false, 1.00f, 128u, true,  false, false, false, 1.00f, 128u, false, 0u,  0u},
-        {"4. +T02_V_H16 (V block-16 FWHT)",      false, false, false, 1.00f, 0u,   true,  false, false, false, 1.00f, 16u,  false, 0u,  0u},
-        {"5. +X10_V_PERM (static V sort, 0op)",  false, false, false, 1.00f, 0u,   true,  false, false, false, 1.00f, 0u,   true,  0u,  0u},
-        {"6. SOAR+Sens46+T03+Cen (Step 4)",      true,  true,  true,  1.00f, 0u,   true,  true,  true,  true,  1.00f, 0u,   false, 0u,  0u},
-        {"7. Step4 + X10_V_PERM (0 runtime op)", true,  true,  true,  1.00f, 0u,   true,  true,  true,  true,  1.00f, 0u,   true,  0u,  0u},
-        {"8. Step4 + T01_V_H128",                true,  true,  true,  1.00f, 0u,   true,  false, true,  true,  1.00f, 128u, false, 0u,  0u},
-        // Prefill transient quantization ablation (E02/E03/X08/X09) on top of baseline Q8/NVFP4:
-        {"P0. Prefill Q_i8 + P_u8 (current)",    false, false, false, 1.00f, 0u,   true,  false, false, false, 1.00f, 0u,   false, 8u,  8u},
-        {"P1. Prefill Q_i15(X08) + P_u8",        false, false, false, 1.00f, 0u,   true,  false, false, false, 1.00f, 0u,   false, 15u, 8u},
-        {"P2. Prefill Q_i8 + P_u16(X09)",        false, false, false, 1.00f, 0u,   true,  false, false, false, 1.00f, 0u,   false, 8u,  16u},
-        {"P3. Prefill Q_i15(X08) + P_u16(X09)",  false, false, false, 1.00f, 0u,   true,  false, false, false, 1.00f, 0u,   false, 15u, 16u},
+        {"0. Legacy FP32/HD + NV4_std (208 B)",  128u, false, false, false, false, 1.00f, 0u,   false, false, false, false, false, 1.00f, 0u,   false, 0u,  0u},
+        {"C1. Ctrl FP32/64 + NV4_x05 (212 B)",    64u, false, false, false, false, 1.00f, 0u,   true,  false, false, false, false, 1.00f, 0u,   false, 0u,  0u},
+        {"K0. Primary FP16/32 + NV4_x05 (212)",   32u, true,  false, false, false, 1.00f, 0u,   true,  false, false, false, false, 1.00f, 0u,   false, 0u,  0u},
+        {"K1. Primary FP16/32 + SOAR-LS (212)",   32u, true,  false, false, false, 1.00f, 0u,   true,  true,  false, false, false, 1.00f, 0u,   false, 0u,  0u},
+        {"C2. Ctrl FP16/16 + SOAR-LS (220 B)",    16u, true,  false, false, false, 1.00f, 0u,   true,  true,  false, false, false, 1.00f, 0u,   false, 0u,  0u},
+        {"K2. Primary FP16/32 + SOAR-LS + T03",   32u, true,  false, true,  false, 1.00f, 0u,   true,  true,  false, false, false, 1.00f, 0u,   false, 0u,  0u},
+        {"K3. Primary + SOAR+Sens46+T03+Cen",     32u, true,  true,  true,  true,  1.00f, 0u,   true,  true,  true,  true,  true,  1.00f, 0u,   false, 0u,  0u},
+        {"K4. Primary + T01_V_H128 (rejected)",   32u, true,  false, false, false, 1.00f, 0u,   true,  true,  false, false, false, 1.00f, 128u, false, 0u,  0u},
+        {"P0. Primary Prefill Q_i8 + P_u8",       32u, true,  false, false, false, 1.00f, 0u,   true,  true,  false, false, false, 1.00f, 0u,   false, 8u,  8u},
+        {"P1. Primary Prefill Q_i15(X08)+P_u8",   32u, true,  false, false, false, 1.00f, 0u,   true,  true,  false, false, false, 1.00f, 0u,   false, 15u, 8u},
+        {"P2. Primary Prefill Q_i15+P_u16(X09)",  32u, true,  false, false, false, 1.00f, 0u,   true,  true,  false, false, false, 1.00f, 0u,   false, 15u, 16u},
     };
 
     std::printf("\n=== %s (scale=%.4f, softcap=%.1f, shift=%d, 208 B/hd fixed) ===\n", title, scale, softcap, dist_shift ? 1 : 0);
@@ -639,7 +658,7 @@ void run_regime(const char* title, uint32_t seed, float scale, float softcap, bo
     std::printf("-------------------------------------+-----------+-----------+-----------+-----------+---------+--------+--------\n");
 
     double base_kl = 0.0;
-    const std::size_t k_str = 4u + hd;
+    const std::size_t k_str = 64u + hd;
     const std::size_t v_str = 4u + (((hd + 15u) >> 4u) + 3u & ~3u) + (hd >> 1u);
     std::vector<uint8_t> ke(seq_kv * nkv * k_str), ve(seq_kv * nkv * v_str);
     std::vector<float> oc(q_ev.size());

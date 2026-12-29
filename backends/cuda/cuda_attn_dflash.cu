@@ -134,7 +134,7 @@ Status CudaDevice::op_attention(Stream&, const Buffer& q, const Buffer& k, const
             static const bool env_hi_q = env_flag_enabled("SI_CUDA_FA2_HI_PREC_Q");
             static const bool env_lo_q = env_flag_enabled("SI_CUDA_FA2_NO_HI_PREC_Q");
             const std::size_t hi_smem_req = (256u + 32u) * (p.head_dim + 16u) + p.head_dim * 9u * sizeof(uint32_t);
-            const bool use_hi_q = !env_lo_q && (hi_smem_req <= max_optin_smem_) &&
+            const bool use_hi_q = !env_lo_q && (hi_smem_req + 2048u <= max_optin_smem_) &&
                                   (env_hi_q || (scale > 0.25f) || (kv_dt == 9u));
             auto launch_sk = [&]<uint32_t HD_V, uint32_t GP, uint32_t DT_V, bool SK, bool HQ>() {
                 constexpr std::size_t kDynSmem = ((HQ ? 256u : 128u) + 32u) * (HD_V + 16u) + HD_V * 9u * sizeof(uint32_t);
@@ -475,7 +475,7 @@ Status CudaDevice::op_attention(Stream&, const Buffer& q, const Buffer& k, const
             static const bool env_hi_q2 = env_flag_enabled("SI_CUDA_FA2_HI_PREC_Q");
             static const bool env_lo_q2 = env_flag_enabled("SI_CUDA_FA2_NO_HI_PREC_Q");
             const std::size_t hi_smem_req2 = (256u + 32u) * (p.head_dim + 16u) + p.head_dim * 9u * sizeof(uint32_t);
-            const bool use_hi_q2 = !env_lo_q2 && (hi_smem_req2 <= max_optin_smem_) &&
+            const bool use_hi_q2 = !env_lo_q2 && (hi_smem_req2 + 2048u <= max_optin_smem_) &&
                                    (env_hi_q2 || (scale > 0.25f) || (kv_dt == 9u));
             auto launch_i8_hq = [&]<uint32_t HD_V, uint32_t GP, uint32_t DT_V, bool HQ>() {
                 constexpr std::size_t kDynSmem = ((HQ ? 256u : 128u) + 32u) * (HD_V + 16u) + HD_V * 9u * sizeof(uint32_t);
