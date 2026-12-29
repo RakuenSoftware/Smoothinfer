@@ -8,6 +8,7 @@
 #include <cstring>
 
 #include "smoothinfer/tensor.h"
+#include "gpu_primitives.h"
 
 namespace si::gpu {
 

@@ -15,6 +15,8 @@ endif()
 
 add_library(si_cuda MODULE
   cuda_backend.cu
+  cuda_attn_dflash.cu
+  cuda_gemm_moe.cu
 )
 
 set_target_properties(si_cuda PROPERTIES
