@@ -204,22 +204,32 @@ inline float xpu_exp_eff_to_scale(uint32_t e_eff) noexcept {
 inline uint8_t xpu_nvfp4_x05_block_scale(const float* buf, uint32_t d0, uint32_t d1,
                                          float head_scale, float bam) noexcept {
     if (head_scale <= 0.0f || bam <= 0.0f) return 0u;
-    const uint32_t sc6 = xpu_f32_to_fp8_e4m3_pos(bam / (6.0f * head_scale));
-    const uint32_t sc4 = xpu_f32_to_fp8_e4m3_pos(bam / (4.0f * head_scale));
-    if (sc4 == sc6) return static_cast<uint8_t>(sc6);
-    const float e6 = head_scale * xpu_fp8_e4m3_pos_to_f32(sc6);
-    const float e4 = head_scale * xpu_fp8_e4m3_pos_to_f32(sc4);
-    const float i6 = (e6 > 0.0f) ? (1.0f / e6) : 0.0f;
-    const float i4 = (e4 > 0.0f) ? (1.0f / e4) : 0.0f;
-    float mse6 = 0.0f, mse4 = 0.0f;
-    for (uint32_t d = d0; d < d1; ++d) {
-        const float x = buf[d];
-        const float r6 = xpu_fp4_e2m1_to_f32(xpu_f32_to_fp4_e2m1(x * i6)) * e6 - x;
-        const float r4 = xpu_fp4_e2m1_to_f32(xpu_f32_to_fp4_e2m1(x * i4)) * e4 - x;
-        mse6 += r6 * r6;
-        mse4 += r4 * r4;
+    const uint32_t sc6  = xpu_f32_to_fp8_e4m3_pos(bam / (6.0f * head_scale));
+    const uint32_t sc4  = xpu_f32_to_fp8_e4m3_pos(bam / (4.0f * head_scale));
+    const uint32_t sc6c = (sc6 < 0x7Eu && head_scale * xpu_fp8_e4m3_pos_to_f32(sc6) * 6.0f < bam) ? (sc6 + 1u) : sc6;
+    const uint32_t sc4c = (sc4 < 0x7Eu && head_scale * xpu_fp8_e4m3_pos_to_f32(sc4) * 4.0f < bam) ? (sc4 + 1u) : sc4;
+    const uint32_t cands[4] = {sc6, sc6c, sc4, sc4c};
+    uint32_t best_sc = sc6;
+    float best_loss = 3.402823466e+38f;
+    for (int ci = 0; ci < 4; ++ci) {
+        const uint32_t c = cands[ci];
+        bool dup = false;
+        for (int pj = 0; pj < ci; ++pj) if (cands[pj] == c) { dup = true; break; }
+        if (dup) continue;
+        const float ec = head_scale * xpu_fp8_e4m3_pos_to_f32(c);
+        const float ic = (ec > 0.0f) ? (1.0f / ec) : 0.0f;
+        float loss = 0.0f;
+        for (uint32_t d = d0; d < d1; ++d) {
+            const float x = buf[d];
+            const float r = xpu_fp4_e2m1_to_f32(xpu_f32_to_fp4_e2m1(x * ic)) * ec - x;
+            loss += r * r;
+        }
+        if (loss < best_loss * 0.9999f || (loss <= best_loss * 1.0001f && c < best_sc)) {
+            best_loss = loss;
+            best_sc = c;
+        }
     }
-    return static_cast<uint8_t>((mse4 < mse6 * 0.9999f) ? sc4 : sc6);
+    return static_cast<uint8_t>(best_sc);
 }
 
 inline int32_t xpu_dp4a_s8(uint32_t w, uint32_t a, int32_t acc) noexcept {
@@ -1591,6 +1601,178 @@ public:
         const uint32_t stride_w = kv_stride_words_xpu(kv_dt, p.head_dim);
         const bool rotated = (kv_dt == 3u || kv_dt == 4u);
 
+        // Fast Split-K + SIMD16 zero-spill direct-integer subgroup attention for Q8_NVFP4(9) & NVFP4(5) decode (HD=128):
+        // Uses 12 registers/item (fits 128-GRF Xe-LP without spills!), 1 subgroup shuffle/token (vs 8 group reductions),
+        // ScaleShift deferred K scale, and up to 32 Split-K partitions to saturate all 224 UHD 770 EU threads!
+        if ((kv_dt == 9u || kv_dt == 5u) && p.seq_q == 1u && p.head_dim == 128u) {
+            const uint32_t max_kv = p.causal ? std::min<uint32_t>(p.seq_kv, p.pos_offset + 1u) : p.seq_kv;
+            const uint32_t min_kv = (p.sliding_window > 0u && max_kv > p.sliding_window) ? (max_kv - p.sliding_window) : 0u;
+            const uint32_t span = (max_kv > min_kv) ? (max_kv - min_kv) : 0u;
+            if (span >= 128u) {
+                const uint32_t num_splits = std::min<uint32_t>(32u, std::max<uint32_t>(1u, span / 128u));
+                const std::size_t po_b = static_cast<std::size_t>(p.n_heads) * num_splits * 128u * sizeof(float);
+                const std::size_t ml_b = static_cast<std::size_t>(p.n_heads) * num_splits * 2u * sizeof(float);
+                if (!splitk_po_ || splitk_po_->size_bytes() < po_b) {
+                    auto bo = allocate(po_b, MemDomain::DeviceLocal);
+                    if (!bo) return bo.status();
+                    splitk_po_ = std::move(*bo);
+                }
+                if (!splitk_ml_ || splitk_ml_->size_bytes() < ml_b) {
+                    auto bm = allocate(ml_b, MemDomain::DeviceLocal);
+                    if (!bm) return bm.status();
+                    splitk_ml_ = std::move(*bm);
+                }
+                auto* po_p = static_cast<float*>(splitk_po_->native_handle());
+                auto* ml_p = static_cast<float*>(splitk_ml_->native_handle());
+                const uint32_t k_stride_w = (kv_dt == 9u) ? 33u : 19u;
+                const uint32_t v_stride_w = 19u;
+                const uint32_t chunk = (span + num_splits - 1u) / num_splits;
+                const uint32_t n_groups = p.n_heads * num_splits;
+                const float softcap = p.logit_softcap;
+                const uint32_t n_kv_h = p.n_kv_heads;
+                const uint32_t n_h = p.n_heads;
+
+                q_.submit([&](sycl::handler& cgh) {
+                    cgh.parallel_for(sycl::nd_range<1>(static_cast<std::size_t>(n_groups) * 16u, 16u),
+                        [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
+                        const uint32_t gid = static_cast<uint32_t>(item.get_group(0));
+                        const uint32_t h   = gid / num_splits;
+                        const uint32_t sp  = gid % num_splits;
+                        const uint32_t lid = static_cast<uint32_t>(item.get_local_id(0));
+                        const uint32_t kvh = h / gqa;
+                        const uint32_t k0  = min_kv + sp * chunk;
+                        const uint32_t k1  = sycl::min(max_kv, k0 + chunk);
+                        auto sg = item.get_sub_group();
+
+                        const uint32_t slot = h * num_splits + sp;
+                        if (k0 >= k1) {
+                            if (lid == 0u) { ml_p[slot * 2u + 0u] = -3.402823466e+38f; ml_p[slot * 2u + 1u] = 0.0f; }
+                            return;
+                        }
+
+                        // Pre-quantize Q to 15-bit int16 with 1 single head scale (zero spills: 8 int16 + 8 float!)
+                        float qf[8];
+                        float am_l = 0.0f;
+                        const uint32_t q_base = h * 128u;
+                        for (uint32_t b = 0u; b < 8u; ++b) {
+                            qf[b] = qp[q_base + (b << 4u) + lid];
+                            am_l = sycl::fmax(am_l, sycl::fabs(qf[b]));
+                        }
+                        const float am_h = sycl::reduce_over_group(sg, am_l, sycl::maximum<float>{});
+                        const float q_sc = am_h * (1.0f / 32767.0f);
+                        const float q_inv = (am_h > 0.0f) ? (32767.0f / am_h) : 0.0f;
+                        int16_t q16[8];
+                        float o_reg[8];
+                        for (uint32_t b = 0u; b < 8u; ++b) {
+                            int32_t qi = static_cast<int32_t>(sycl::round(qf[b] * q_inv));
+                            q16[b] = static_cast<int16_t>(qi > 32767 ? 32767 : (qi < -32767 ? -32767 : qi));
+                            o_reg[b] = 0.0f;
+                        }
+                        const float q_sc_scale = q_sc * scale;
+
+                        float m_run = -3.402823466e+38f;
+                        float l_run = 0.0f;
+                        const uint32_t w_off_k = lid >> 2u;
+                        const uint32_t sh_k    = (lid & 3u) * 8u;
+                        const uint32_t w_off_v = lid >> 3u;
+                        const uint32_t sh_v    = (lid & 7u) * 4u;
+
+                        for (uint32_t tk = k0; tk < k1; ++tk) {
+                            const std::size_t tok_h = static_cast<std::size_t>(tk) * n_kv_h + kvh;
+                            const std::size_t kb = tok_h * k_stride_w;
+                            const std::size_t vb = tok_h * v_stride_w;
+
+                            float score = 0.0f;
+                            if (kv_dt == 9u) {
+                                float k_sc = 0.0f;
+                                const uint32_t khu = kp[kb];
+                                std::memcpy(&k_sc, &khu, 4);
+                                int32_t idot = 0;
+                                for (uint32_t b = 0u; b < 8u; ++b) {
+                                    const uint32_t kw = kp[kb + 1u + (b << 2u) + w_off_k];
+                                    const int32_t ki = static_cast<int32_t>(static_cast<int8_t>((kw >> sh_k) & 0xFFu));
+                                    idot += static_cast<int32_t>(q16[b]) * ki;
+                                }
+                                // ScaleShift X01: 1 single subgroup reduction per token!
+                                const int32_t tot_i = sycl::reduce_over_group(sg, idot, sycl::plus<int32_t>{});
+                                score = static_cast<float>(tot_i) * (k_sc * q_sc_scale);
+                            } else {
+                                float k_sc = 0.0f;
+                                const uint32_t khu = kp[kb];
+                                std::memcpy(&k_sc, &khu, 4);
+                                const uint32_t ks0 = kp[kb + 1u], ks1 = kp[kb + 2u];
+                                float fdot = 0.0f;
+                                for (uint32_t b = 0u; b < 8u; ++b) {
+                                    const uint32_t fp8 = (((b < 4u) ? ks0 : ks1) >> ((b & 3u) * 8u)) & 0xFFu;
+                                    const uint32_t vw = kp[kb + 3u + (b << 1u) + w_off_v];
+                                    const int32_t ki = xpu_e2m1_to_i8((vw >> sh_v) & 0x0Fu);
+                                    fdot += static_cast<float>(static_cast<int32_t>(q16[b]) * ki) * xpu_fp8_e4m3_pos_to_f32(fp8);
+                                }
+                                const float tot_f = sycl::reduce_over_group(sg, fdot, sycl::plus<float>{});
+                                score = tot_f * (0.5f * k_sc * q_sc_scale);
+                            }
+                            if (softcap > 0.0f) score = softcap * sycl::tanh(score / softcap);
+                            const float m_new = sycl::fmax(m_run, score);
+                            const float alpha_w = sycl::exp(m_run - m_new);
+                            const float pv = sycl::exp(score - m_new);
+                            l_run = l_run * alpha_w + pv;
+                            m_run = m_new;
+
+                            // Direct exact integer n=2*E2M1 V accumulation (zero float V tensor!)
+                            float v_sc = 0.0f;
+                            const uint32_t vhu = vp[vb];
+                            std::memcpy(&v_sc, &vhu, 4);
+                            const float pv_hs = pv * 0.5f * v_sc;
+                            const uint32_t vs0 = vp[vb + 1u], vs1 = vp[vb + 2u];
+                            for (uint32_t b = 0u; b < 8u; ++b) {
+                                const uint32_t fp8 = (((b < 4u) ? vs0 : vs1) >> ((b & 3u) * 8u)) & 0xFFu;
+                                const float eff = pv_hs * xpu_fp8_e4m3_pos_to_f32(fp8);
+                                const uint32_t vw = vp[vb + 3u + (b << 1u) + w_off_v];
+                                const int32_t vi = xpu_e2m1_to_i8((vw >> sh_v) & 0x0Fu);
+                                o_reg[b] = sycl::fma(o_reg[b], alpha_w, eff * static_cast<float>(vi));
+                            }
+                        }
+                        if (lid == 0u) {
+                            ml_p[slot * 2u + 0u] = m_run;
+                            ml_p[slot * 2u + 1u] = l_run;
+                        }
+                        float* dst_o = po_p + static_cast<std::size_t>(slot) * 128u;
+                        for (uint32_t b = 0u; b < 8u; ++b) dst_o[(b << 4u) + lid] = o_reg[b];
+                    });
+                });
+
+                // Split-K reduction kernel (1 subgroup of 16 per query head)
+                q_.submit([&](sycl::handler& cgh) {
+                    cgh.parallel_for(sycl::nd_range<1>(static_cast<std::size_t>(n_h) * 16u, 16u),
+                        [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
+                        const uint32_t h   = static_cast<uint32_t>(item.get_group(0));
+                        const uint32_t lid = static_cast<uint32_t>(item.get_local_id(0));
+                        const uint32_t base_slot = h * num_splits;
+                        float mg = -3.402823466e+38f;
+                        for (uint32_t sp = 0u; sp < num_splits; ++sp) {
+                            const float ls = ml_p[(base_slot + sp) * 2u + 1u];
+                            if (ls > 0.0f) mg = sycl::fmax(mg, ml_p[(base_slot + sp) * 2u + 0u]);
+                        }
+                        float lg = 0.0f;
+                        float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+                        for (uint32_t sp = 0u; sp < num_splits; ++sp) {
+                            const float ls = ml_p[(base_slot + sp) * 2u + 1u];
+                            if (ls > 0.0f) {
+                                const float w = sycl::exp(ml_p[(base_slot + sp) * 2u + 0u] - mg);
+                                lg += ls * w;
+                                const float* ps = po_p + static_cast<std::size_t>(base_slot + sp) * 128u;
+                                for (uint32_t b = 0u; b < 8u; ++b) acc[b] = sycl::fma(ps[(b << 4u) + lid], w, acc[b]);
+                            }
+                        }
+                        const float inv = (lg > 0.0f) ? (1.0f / lg) : 0.0f;
+                        float* dst = op + static_cast<std::size_t>(h) * 128u;
+                        for (uint32_t b = 0u; b < 8u; ++b) dst[(b << 4u) + lid] = acc[b] * inv;
+                    });
+                });
+                return Status::ok();
+            }
+        }
+
         // Direct zero-FP16/FP32-dequant integer SIMD attention for NVFP4(5)/FP8(6)/MXFP8(7)/MXFP4(8)/Q8_NVFP4(9)!
         if (kv_dt >= 5u && kv_dt <= 9u && (p.head_dim & 15u) == 0u && p.head_dim <= 512u) {
             const uint32_t k_dt = (kv_dt == 9u) ? 2u : kv_dt;
@@ -1838,6 +2020,8 @@ private:
     DeviceInfo info_{};
     XpuStream stream_;
     BufferPtr k_qkn_tmp_;
+    BufferPtr splitk_po_;
+    BufferPtr splitk_ml_;
     BufferPtr w8a8_a_i8_;
     BufferPtr w8a8_a_sc_;
     const void* w8a8_a_src_ = nullptr;

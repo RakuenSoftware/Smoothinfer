@@ -170,6 +170,8 @@ public:
     StatusOr<int32_t> forward_decode_greedy_fast(int32_t token, uint32_t pos_offset);
 
     void reset_kv() noexcept;
+    // Re-initialize only the KV cache to a different KVDType without reloading model weights.
+    Status reinit_kv_cache(KVDType new_kv_dtype);
     void reset_recurrent_state() noexcept;
     void truncate_kv(uint32_t new_len) noexcept;
 

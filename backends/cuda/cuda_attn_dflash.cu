@@ -193,7 +193,7 @@ Status CudaDevice::op_attention(Stream&, const Buffer& q, const Buffer& k, const
         }
 
         // Pre-warm split-K scratch for seq_q=1..16 (12*16 = 16*12 = 192 splits) so multi-slot graphs never reallocate!
-        const uint32_t kMaxSplits = (p.seq_q == 1u) ? 64u : ((p.seq_q <= 12u) ? 16u : 12u);
+        const uint32_t kMaxSplits = (p.seq_q == 1u) ? 128u : ((p.seq_q <= 12u) ? 16u : 12u);
         const uint32_t split_q = (p.seq_q == 1u) ? 1u : p.seq_q;
         const std::size_t max_po_bytes = static_cast<std::size_t>(split_q) * p.n_heads * kMaxSplits * p.head_dim * sizeof(float);
         const std::size_t max_ml_bytes = static_cast<std::size_t>(split_q) * p.n_heads * kMaxSplits * 2u * sizeof(float);
@@ -217,27 +217,34 @@ Status CudaDevice::op_attention(Stream&, const Buffer& q, const Buffer& k, const
             const uint32_t eff_heads = p.n_kv_heads * p.seq_q;
             const uint32_t cap_splits = (p.seq_q == 1u && p.sliding_window > 0u && p.sliding_window <= 2048u)
                 ? 32u : kMaxSplits;
+            const uint32_t desired_ctas = (p.seq_q == 1u && !capturing_graph_ && span >= 4096u)
+                ? std::max<uint32_t>(96u, num_sms_ * 6u)
+                : 96u;
             const uint32_t target_splits = std::min<uint32_t>(
-                cap_splits, std::max<uint32_t>(p.seq_q == 1u ? 16u : 8u, (96u + eff_heads - 1u) / eff_heads));
+                cap_splits, std::max<uint32_t>(p.seq_q == 1u ? 16u : 8u, (desired_ctas + eff_heads - 1u) / eff_heads));
             const uint32_t eff_span = span + (p.seq_q > 1u ? (p.seq_q - 1u) : 0u);
             const uint32_t num_splits = capturing_graph_
                 ? target_splits
                 : std::min<uint32_t>(target_splits, std::max<uint32_t>(1u, (eff_span + 31u) / 32u));
             dim3 grd(p.n_kv_heads, num_splits, p.seq_q);
             auto launch_gqa = [&]<uint32_t HD_V, uint32_t DT_V>() {
-                si::gpu::si_launch_pdl(has_pdl_ && p.seq_q == 1u, grd, dim3(256u), stream_->handle(),
-                    si::gpu::k_attention_splitk_gqa<HD_V, DT_V>,
-                    static_cast<const float*>(q.native_handle()),
-                    static_cast<const uint32_t*>(k.native_handle()),
-                    static_cast<const uint32_t*>(v.native_handle()),
-                    static_cast<float*>(splitk_po_->native_handle()),
-                    static_cast<float*>(splitk_ml_->native_handle()),
-                    min_kv, max_kv, p.n_heads, p.n_kv_heads, num_splits,
-                    scale, p.logit_softcap, p.sliding_window,
-                    capturing_graph_ ? d_pos_ : nullptr,
-                    static_cast<float*>(nullptr), static_cast<uint32_t*>(nullptr),
-                    static_cast<const float*>(nullptr), static_cast<uint16_t*>(nullptr),
-                    static_cast<RadGgmlQ8_1*>(nullptr));
+                auto go = [&]<bool GT8>() {
+                    si::gpu::si_launch_pdl(has_pdl_ && p.seq_q == 1u, grd, dim3(256u), stream_->handle(),
+                        si::gpu::k_attention_splitk_gqa<HD_V, DT_V, false, GT8>,
+                        static_cast<const float*>(q.native_handle()),
+                        static_cast<const uint32_t*>(k.native_handle()),
+                        static_cast<const uint32_t*>(v.native_handle()),
+                        static_cast<float*>(splitk_po_->native_handle()),
+                        static_cast<float*>(splitk_ml_->native_handle()),
+                        min_kv, max_kv, p.n_heads, p.n_kv_heads, num_splits,
+                        scale, p.logit_softcap, p.sliding_window,
+                        capturing_graph_ ? d_pos_ : nullptr,
+                        static_cast<float*>(nullptr), static_cast<uint32_t*>(nullptr),
+                        static_cast<const float*>(nullptr), static_cast<uint16_t*>(nullptr),
+                        static_cast<RadGgmlQ8_1*>(nullptr));
+                };
+                if (gqa > 8u) go.template operator()<true>();
+                else          go.template operator()<false>();
             };
             auto dispatch_dt = [&]<uint32_t HD_V>() {
                 if      (kv_dt == 2u) launch_gqa.template operator()<HD_V, 2u>();

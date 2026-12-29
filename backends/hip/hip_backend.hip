@@ -2039,8 +2039,8 @@ public:
         (void)hipSetDevice(dev_id_);
 
         if (p.seq_q <= 16u) {
-            const std::size_t max_po_bytes = static_cast<std::size_t>(p.seq_q) * p.n_heads * 24u * p.head_dim * sizeof(float);
-            const std::size_t max_ml_bytes = static_cast<std::size_t>(p.seq_q) * p.n_heads * 24u * 2u * sizeof(float);
+            const std::size_t max_po_bytes = static_cast<std::size_t>(p.seq_q) * p.n_heads * 32u * p.head_dim * sizeof(float);
+            const std::size_t max_ml_bytes = static_cast<std::size_t>(p.seq_q) * p.n_heads * 32u * 2u * sizeof(float);
             if (!splitk_po_ || splitk_po_->size_bytes() < max_po_bytes) {
                 auto bo = allocate(max_po_bytes, MemDomain::DeviceLocal);
                 if (!bo) return bo.status();
@@ -2062,8 +2062,10 @@ public:
                 const bool can_gqa = (gqa >= 1u && gqa <= 16u && (p.seq_q == 1u || p.causal) &&
                                       (kv_dt == 0u || kv_dt == 1u || kv_dt == 2u || (kv_dt >= 5u && kv_dt <= 9u)) &&
                                       (p.head_dim == 64u || p.head_dim == 128u || p.head_dim == 256u || p.head_dim == 512u));
-                const uint32_t max_sp = (can_gqa && p.n_kv_heads > 4u) ? 8u
-                                      : ((can_gqa && p.seq_q == 1u && p.n_kv_heads <= 4u && kv_dt >= 5u && !capturing_graph_) ? 24u : 16u);
+                const uint32_t max_sp = (can_gqa && p.seq_q == 1u && !capturing_graph_ && span >= 4096u)
+                                      ? ((p.n_kv_heads > 4u) ? 16u : 32u)
+                                      : ((can_gqa && p.n_kv_heads > 4u) ? 8u
+                                         : ((can_gqa && p.seq_q == 1u && p.n_kv_heads <= 4u && kv_dt >= 5u && !capturing_graph_) ? 24u : 16u));
                 const uint32_t num_splits = capturing_graph_
                     ? max_sp
                     : std::max<uint32_t>(1u, std::min<uint32_t>(max_sp, (span + 31u) / 32u));

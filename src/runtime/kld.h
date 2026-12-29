@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "smoothinfer/status.h"
+#include "smoothinfer/tensor.h"
 
 namespace si {
 
@@ -85,5 +86,13 @@ StatusOr<KldEvalReport> evaluate_model_kld(TransformerModel& ref_model,
                                            TransformerModel& cand_model,
                                            std::span<const int32_t> tokens,
                                            const KldEvalOptions& opts);
+
+// Single-model isolated KV-cache KLD: runs ref_kv_dtype then re-initializes ONLY the KV cache
+// to cand_kv_dtype on the identical loaded weights and device(s), avoiding 2x VRAM and cross-device drift.
+StatusOr<KldEvalReport> evaluate_model_kv_kld(TransformerModel& model,
+                                              KVDType ref_kv_dtype,
+                                              KVDType cand_kv_dtype,
+                                              std::span<const int32_t> tokens,
+                                              const KldEvalOptions& opts);
 
 } // namespace si

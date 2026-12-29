@@ -254,6 +254,16 @@ void TransformerModel::swap_kv_cache(PagedKVCache& other) noexcept {
     cached_prefix_tokens_.clear();
 }
 
+Status TransformerModel::reinit_kv_cache(KVDType new_kv_dtype) {
+    invalidate_decode_graph();
+    cached_prefix_tokens_.clear();
+    const uint32_t cap = kv_cache_.max_seq_len();
+    Status st = kv_cache_.init(cfg_, plan_, cap, new_kv_dtype);
+    if (!st) return st;
+    reset_kv();
+    return Status::ok();
+}
+
 void TransformerModel::attach_lora(const std::string& name, std::shared_ptr<LoraAdapter> adapter) {
     invalidate_decode_graph();
     loras_[name] = std::move(adapter);

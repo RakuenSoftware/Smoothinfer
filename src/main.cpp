@@ -1132,6 +1132,25 @@ int main(int argc, char** argv) {
     }
 
     if (run_kld) {
+        if (ref_model_path.empty() && !devices_use_csv.empty() && ref_devices_csv == devices_use_csv) {
+            auto kld_or = si::evaluate_model_kv_kld(model, ref_kv_dtype, kv_dtype, prompt_ids, kld_opts);
+            if (!kld_or) {
+                std::cerr << "Isolated KV KLD evaluation failed: " << kld_or.status().to_string() << "\n";
+                return 1;
+            }
+            std::cout << "[Isolated Single-Model KV KLD] devices=" << devices_use_csv
+                      << " ref_kv=" << si::kv_dtype_name(ref_kv_dtype)
+                      << " cand_kv=" << si::kv_dtype_name(kv_dtype) << "\n";
+            std::cout << kld_or->format_table();
+            const auto& cs = model.stats();
+            std::cout << "Execution Telemetry (GEMM dispatches):\n"
+                      << "  cand: nvfp4_w4a4=" << cs.gemm_native_nvfp4_w4a4
+                      << " nvfp4_w4a8=" << cs.gemm_native_nvfp4_w4a8
+                      << " nvfp4_w4a16=" << cs.gemm_native_nvfp4_w4a16
+                      << " native_w8a8=" << cs.gemm_native_w8a8
+                      << " f16_compat=" << cs.gemm_f16_compat_fallback << "\n";
+            return 0;
+        }
         std::vector<si::Device*> ref_cands;
         si::PlacementOptions ref_popts{};
         if (!resolve_candidates_and_opts(ref_devices_csv, "", ref_cands, ref_popts)) return 1;

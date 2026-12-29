@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <string_view>
 
+#include <vector>
 #include "smoothinfer/tensor.h"
 
 namespace si {
@@ -74,5 +75,34 @@ void kv_compute_kq_equalizer(const float* k_calib, const float* q_calib,
 
 void kv_apply_diag_scale(const float* src, float* dst, const float* diag,
                          uint32_t n_vecs, uint32_t head_dim) noexcept;
+
+// Calibrated per-head Q8/NVFP4 fidelity profile (PR #147 X02/X03/X04/X05/X07/X17).
+// Preserves fixed 208 B/head/token layout at d=128 with zero per-token residual metadata.
+struct Q8NVFP4CalibProfile {
+    uint32_t head_dim = 0u;
+    std::vector<float> k_mean;     // Optional X04 calibrated post-RoPE K channel mean
+    std::vector<float> v_mean;     // Optional X04 calibrated V channel mean (added once to normalized O)
+    std::vector<float> tk;         // Optional T03/X03 diagonal K equalizer
+    std::vector<float> inv_tk;     // Exact inverse 1/tk absorbed into Q once
+    std::vector<float> v_sens;     // Optional X07 per-channel V sensitivity weights
+    float k_headroom = 1.00f;      // X17 scale headroom multiplier for K
+    float v_headroom = 1.03f;      // X17 scale headroom multiplier for V (prevents E4M3 round-down clip)
+    bool use_soar = true;          // X02 joint outer+micro scale & decoupled least-squares stored scale
+};
+
+// Fits a calibrated Q8NVFP4CalibProfile from held-out calibration K/Q/V samples (and optional W sensitivity).
+Q8NVFP4CalibProfile kv_fit_q8_nvfp4_profile(const float* k_calib, const float* q_calib,
+                                            const float* v_calib, uint32_t n_kv_vecs,
+                                            uint32_t n_q_vecs, uint32_t head_dim,
+                                            const float* v_sens_opt = nullptr,
+                                            bool enable_centering = true,
+                                            bool enable_kq_eq = true,
+                                            float eq_alpha = 0.5f, float eq_cap = 8.0f) noexcept;
+
+// Encodes K (132B@128) and V (76B@128) using a calibrated Q8NVFP4CalibProfile (SOAR + Sens46 + Centering + T03).
+void kv_encode_q8_nvfp4_k_calibrated(const float* src, uint8_t* dst, uint32_t n_heads,
+                                     const Q8NVFP4CalibProfile& prof) noexcept;
+void kv_encode_q8_nvfp4_v_calibrated(const float* src, uint8_t* dst, uint32_t n_heads,
+                                     const Q8NVFP4CalibProfile& prof) noexcept;
 
 } // namespace si

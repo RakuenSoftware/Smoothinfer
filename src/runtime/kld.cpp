@@ -322,4 +322,87 @@ StatusOr<KldEvalReport> evaluate_model_kld(TransformerModel& ref_model,
     return report;
 }
 
+StatusOr<KldEvalReport> evaluate_model_kv_kld(TransformerModel& model,
+                                              KVDType ref_kv_dtype,
+                                              KVDType cand_kv_dtype,
+                                              std::span<const int32_t> tokens,
+                                              const KldEvalOptions& opts) {
+    if (tokens.size() < 2) {
+        return Status::invalid_argument("KLD evaluation requires at least 2 tokens");
+    }
+
+    KldEvalReport report{};
+    std::vector<std::vector<float>> ref_prefill;
+    std::vector<std::vector<float>> ref_dec;
+    std::vector<int32_t> dec_targets;
+
+    std::size_t prefix_len = 0;
+    if (opts.decode_prefix_len > 0) {
+        prefix_len = std::min<std::size_t>(opts.decode_prefix_len, tokens.size() - 2);
+    } else if (tokens.size() >= 3) {
+        prefix_len = std::max<std::size_t>(1, (tokens.size() - 1) / 2);
+        if (prefix_len > tokens.size() - 2) prefix_len = tokens.size() - 2;
+    }
+
+    // Pass 1: Reference KV dtype on the exact loaded model weights
+    if (Status st = model.reinit_kv_cache(ref_kv_dtype); !st) return st;
+    if (opts.mode == KldEvalOptions::Mode::PrefillBatch ||
+        opts.mode == KldEvalOptions::Mode::Both) {
+        model.reset_kv();
+        auto r_or = model.forward_logits_batch(tokens.subspan(0, tokens.size() - 1), 0);
+        if (!r_or) return r_or.status();
+        ref_prefill = std::move(*r_or);
+    }
+    if (opts.mode == KldEvalOptions::Mode::ForcedDecode ||
+        opts.mode == KldEvalOptions::Mode::Both) {
+        model.reset_kv();
+        if (prefix_len > 0) {
+            auto r_pre = model.forward(tokens.subspan(0, prefix_len), 0);
+            if (!r_pre) return r_pre.status();
+        }
+        ref_dec.reserve((tokens.size() - 1) - prefix_len);
+        dec_targets.reserve((tokens.size() - 1) - prefix_len);
+        for (std::size_t t = prefix_len; t + 1 < tokens.size(); ++t) {
+            auto rl = model.forward(tokens.subspan(t, 1), static_cast<uint32_t>(t));
+            if (!rl) return rl.status();
+            ref_dec.push_back(std::move(*rl));
+            dec_targets.push_back(tokens[t + 1]);
+        }
+    }
+
+    // Pass 2: Candidate KV dtype on the exact same loaded model weights
+    if (Status st = model.reinit_kv_cache(cand_kv_dtype); !st) return st;
+    if (opts.mode == KldEvalOptions::Mode::PrefillBatch ||
+        opts.mode == KldEvalOptions::Mode::Both) {
+        model.reset_kv();
+        auto c_or = model.forward_logits_batch(tokens.subspan(0, tokens.size() - 1), 0);
+        if (!c_or) return c_or.status();
+        auto sum_or = compute_kld_summary_checked(ref_prefill, *c_or, tokens.subspan(1), opts);
+        if (!sum_or) return sum_or.status();
+        report.has_prefill = true;
+        report.prefill = *sum_or;
+    }
+    if (opts.mode == KldEvalOptions::Mode::ForcedDecode ||
+        opts.mode == KldEvalOptions::Mode::Both) {
+        model.reset_kv();
+        if (prefix_len > 0) {
+            auto c_pre = model.forward(tokens.subspan(0, prefix_len), 0);
+            if (!c_pre) return c_pre.status();
+        }
+        std::vector<std::vector<float>> cand_dec;
+        cand_dec.reserve(ref_dec.size());
+        for (std::size_t t = prefix_len; t + 1 < tokens.size(); ++t) {
+            auto cl = model.forward(tokens.subspan(t, 1), static_cast<uint32_t>(t));
+            if (!cl) return cl.status();
+            cand_dec.push_back(std::move(*cl));
+        }
+        auto sum_or = compute_kld_summary_checked(ref_dec, cand_dec, dec_targets, opts);
+        if (!sum_or) return sum_or.status();
+        report.has_forced_decode = true;
+        report.forced_decode = *sum_or;
+    }
+
+    return report;
+}
+
 } // namespace si

@@ -288,10 +288,12 @@ int main() {
             for (uint32_t c = 0; c < 4u; ++c) q[t * hd + c] *= 0.25f;
         }
 
-        // Fixed output projection weights: (a) F16-rounded weights, (b) NVFP4-quantized weights
+        // Fixed output projection weights: (a) F16-rounded weights, (b) NVFP4-quantized weights.
+        // Scale W so logits have realistic LLM peak sharpness (std ~ 3.0) rather than near-uniform
+        // ~0.08 ties that cause spurious 1e-5 argmax flips in M2 Top-1 agreement.
         std::vector<float> w_f16(vocab * nh * hd), w_nvfp4(vocab * nh * hd);
         for (std::size_t i = 0; i < w_f16.size(); ++i) {
-            const float r = nd(rng) * (1.0f / std::sqrt(static_cast<float>(nh * hd)));
+            const float r = nd(rng) * (8.0f / std::sqrt(static_cast<float>(nh * hd)));
             w_f16[i] = f16_to_f32_simple(f32_to_f16_simple(r));
         }
         // Quantize w_nvfp4 using NVFP4 codec head-by-head so M2 tests fixed NVFP4 weights separately!
@@ -384,24 +386,54 @@ int main() {
             si::kv_encode_v_heads(si::KVDType::Q8_NVFP4, v.data(), ve.data(), seq_kv * nkv, hd);
             cands.push_back({"Q8_NVFP4 + X05 + T03", ks + vs, run_cpu_attn(si::KVDType::Q8_NVFP4, q_eq, ke, ve)});
         }
+        // Q8_NVFP4 Calibrated SOAR + Sens46 + T03/X03 + X04 Centering (exact 208 B/hd)
+        {
+            const std::size_t ks = si::kv_k_head_stride_bytes(si::KVDType::Q8_NVFP4, hd);
+            const std::size_t vs = si::kv_v_head_stride_bytes(si::KVDType::Q8_NVFP4, hd);
+            auto prof = si::kv_fit_q8_nvfp4_profile(k.data(), q.data(), v.data(),
+                                                    64u * nkv, 32u * nh, hd, nullptr, true, true, 0.5f, 8.0f);
+            std::vector<uint8_t> ke(seq_kv * nkv * ks), ve(seq_kv * nkv * vs);
+            si::kv_encode_q8_nvfp4_k_calibrated(k.data(), ke.data(), seq_kv * nkv, prof);
+            si::kv_encode_q8_nvfp4_v_calibrated(v.data(), ve.data(), seq_kv * nkv, prof);
+            std::vector<float> q_cal(q.size());
+            si::kv_apply_diag_scale(q.data(), q_cal.data(), prof.inv_tk.data(), seq_q * nh, hd);
+            auto o_cal = run_cpu_attn(si::KVDType::Q8_NVFP4, q_cal, ke, ve);
+            // X04 V centering: add calibrated v_mean once after normalized attention!
+            for (uint32_t t = 0; t < seq_q * nh; ++t)
+                for (uint32_t d = 0; d < hd; ++d)
+                    o_cal[t * hd + d] += prof.v_mean[d];
+            cands.push_back({"Q8_NVFP4 + SOAR+T03+C", ks + vs, std::move(o_cal)});
+        }
 
         for (int wmode = 0; wmode < 2; ++wmode) {
             const auto& W = (wmode == 0) ? w_f16 : w_nvfp4;
-            std::vector<std::vector<float>> ref_logits, cand_logits;
-            project_logits(out_ref, W, seq_q, nh * hd, vocab, ref_logits);
-            std::printf("  [M2 Ablation — %s weights] (d=%u, seq_q=%u, seq_kv=%u)\n",
-                        wmode == 0 ? "Fixed F16" : "Fixed NVFP4", hd, seq_q, seq_kv);
-            std::printf("    %-22s | %5s | %9s | %9s | %9s | %9s | %6s\n",
-                        "KV Profile", "B/hd", "mean_kl", "p99_kl", "p999_kl", "max_kl", "Top-1");
+            std::vector<std::vector<float>> f32_logits, ref_logits, cand_logits;
+            project_logits(out_ref, W, seq_q, nh * hd, vocab, f32_logits);
+            // B00 Reference = FP16/FP16 on identical weights (PR #147 Section 3).
+            project_logits(cands[0].out, W, seq_q, nh * hd, vocab, ref_logits);
+            auto f32_floor = si::compute_kld_summary_checked(f32_logits, ref_logits, {}, si::KldEvalOptions{});
+            check(f32_floor.is_ok(), "M2 F32->FP16 floor checked");
+            // Synthetic ground-truth targets = argmax of reference logits (tracks NLL/PPL fidelity).
+            std::vector<int32_t> targets(seq_q, 0);
+            for (uint32_t t = 0; t < seq_q; ++t) {
+                targets[t] = static_cast<int32_t>(std::max_element(ref_logits[t].begin(), ref_logits[t].end()) - ref_logits[t].begin());
+            }
+            std::printf("  [M2 Ablation — %s weights vs B00 FP16/FP16] (d=%u, seq_q=%u, seq_kv=%u | F32->FP16 floor=%.2e)\n",
+                        wmode == 0 ? "Fixed F16" : "Fixed NVFP4", hd, seq_q, seq_kv, f32_floor->mean_kl);
+            std::printf("    %-22s | %5s | %9s | %9s | %9s | %9s | %7s | %6s\n",
+                        "KV Profile", "B/hd", "mean_kl", "p99_kl", "p999_kl", "max_kl", "PPL_rat", "Top-1");
             double kl_nvfp4 = 0.0, kl_q8_x05 = 0.0, kl_q8_t03 = 0.0;
             for (const auto& c : cands) {
                 project_logits(c.out, W, seq_q, nh * hd, vocab, cand_logits);
-                auto sum_or = si::compute_kld_summary_checked(ref_logits, cand_logits, {}, si::KldEvalOptions{});
+                auto sum_or = si::compute_kld_summary_checked(ref_logits, cand_logits, targets, si::KldEvalOptions{});
                 check(sum_or.is_ok(), "M2 KLD checked");
                 const auto& sm = *sum_or;
-                std::printf("    %-22s | %5zu | %9.6f | %9.6f | %9.6f | %9.6f | %5.1f%%\n",
+                std::printf("    %-22s | %5zu | %9.6f | %9.6f | %9.6f | %9.6f | %7.4f | %5.1f%%\n",
                             c.name.c_str(), c.bytes_per_head, sm.mean_kl, sm.p99_kl, sm.p999_kl, sm.max_kl,
-                            100.0 * sm.top1_agreement);
+                            sm.ppl_ratio, 100.0 * sm.top1_agreement);
+                if (c.name == "FP16/FP16") {
+                    check(sm.mean_kl == 0.0 && sm.top1_agreement == 1.0, "M2 B00 FP16/FP16 reference self-check must be exact 0.0 KL and 100% Top-1");
+                }
                 if (c.name == "NVFP4/NVFP4") kl_nvfp4 = sm.mean_kl;
                 if (c.name == "Q8_NVFP4 + X05") kl_q8_x05 = sm.mean_kl;
                 if (c.name == "Q8_NVFP4 + X05 + T03") kl_q8_t03 = sm.mean_kl;

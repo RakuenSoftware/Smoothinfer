@@ -509,22 +509,32 @@ float wg_max_f32(float v) {
 #ifdef SI_VK_KV_STORE_I8_NVFP4
 uint kv_nvfp4_x05_block_scale(uint d0, uint d1, float head_scale, float bam) {
     if (head_scale <= 0.0 || bam <= 0.0) return 0u;
-    uint sc6 = f32_to_fp8_e4m3_pos(bam / (6.0 * head_scale));
-    uint sc4 = f32_to_fp8_e4m3_pos(bam / (4.0 * head_scale));
-    if (sc4 == sc6) return sc6;
-    float e6 = head_scale * fp8_e4m3_pos_to_f32(sc6);
-    float e4 = head_scale * fp8_e4m3_pos_to_f32(sc4);
-    float i6 = (e6 > 0.0) ? (1.0 / e6) : 0.0;
-    float i4 = (e4 > 0.0) ? (1.0 / e4) : 0.0;
-    float mse6 = 0.0, mse4 = 0.0;
-    for (uint d = d0; d < d1; ++d) {
-        float x = s_vec[d];
-        float r6 = fp4_e2m1_to_f32(f32_to_fp4_e2m1(x * i6)) * e6 - x;
-        float r4 = fp4_e2m1_to_f32(f32_to_fp4_e2m1(x * i4)) * e4 - x;
-        mse6 = fma(r6, r6, mse6);
-        mse4 = fma(r4, r4, mse4);
+    uint sc6  = f32_to_fp8_e4m3_pos(bam / (6.0 * head_scale));
+    uint sc4  = f32_to_fp8_e4m3_pos(bam / (4.0 * head_scale));
+    uint sc6c = (sc6 < 0x7Eu && head_scale * fp8_e4m3_pos_to_f32(sc6) * 6.0 < bam) ? (sc6 + 1u) : sc6;
+    uint sc4c = (sc4 < 0x7Eu && head_scale * fp8_e4m3_pos_to_f32(sc4) * 4.0 < bam) ? (sc4 + 1u) : sc4;
+    uint cands[4] = uint[4](sc6, sc6c, sc4, sc4c);
+    uint best_sc = sc6;
+    float best_loss = 3.402823466e+38;
+    for (int ci = 0; ci < 4; ++ci) {
+        uint c = cands[ci];
+        bool dup = false;
+        for (int pj = 0; pj < ci; ++pj) if (cands[pj] == c) { dup = true; break; }
+        if (dup) continue;
+        float ec = head_scale * fp8_e4m3_pos_to_f32(c);
+        float ic = (ec > 0.0) ? (1.0 / ec) : 0.0;
+        float loss = 0.0;
+        for (uint d = d0; d < d1; ++d) {
+            float x = s_vec[d];
+            float r = fp4_e2m1_to_f32(f32_to_fp4_e2m1(x * ic)) * ec - x;
+            loss = fma(r, r, loss);
+        }
+        if (loss < best_loss * 0.9999 || (loss <= best_loss * 1.0001 && c < best_sc)) {
+            best_loss = loss;
+            best_sc = c;
+        }
     }
-    return (mse4 < mse6 * 0.9999) ? sc4 : sc6;
+    return best_sc;
 }
 
 bool kv_store_i8_or_nvfp4(bool is_v, uint dst_base, uint tid, float amax) {

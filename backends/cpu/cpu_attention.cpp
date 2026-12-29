@@ -1556,6 +1556,253 @@ static inline void attention_accum_v_fp_direct_int(float* __restrict o_vec,
     }
 }
 
+#if SI_X86_64
+__attribute__((target("avx2,fma")))
+static inline __m256i fp4_16_to_s16_avx2(const uint8_t* p8, const __m128i lut_s8, const __m128i m_lo) noexcept {
+    const __m128i raw = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(p8));
+    const __m128i lo  = _mm_and_si128(raw, m_lo);
+    const __m128i hi  = _mm_and_si128(_mm_srli_epi16(raw, 4), m_lo);
+    const __m128i nb  = _mm_unpacklo_epi8(lo, hi);
+    return _mm256_cvtepi8_epi16(_mm_shuffle_epi8(lut_s8, nb));
+}
+
+__attribute__((target("avx2,fma")))
+static inline int32_t hsum8_i32_avx2(__m256i v) noexcept {
+    const __m128i lo = _mm256_castsi256_si128(v);
+    const __m128i hi = _mm256_extracti128_si256(v, 1);
+    __m128i s = _mm_add_epi32(lo, hi);
+    s = _mm_add_epi32(s, _mm_srli_si128(s, 8));
+    s = _mm_add_epi32(s, _mm_srli_si128(s, 4));
+    return _mm_cvtsi128_si32(s);
+}
+
+// Direct zero-FP16/FP32-dequant AVX2/FMA GQA-batched attention for FP8/MXFP8/MXFP4/NVFP4/Q8_NVFP4!
+// Unpacks each K and V token ONCE into YMM int16 registers across up to 8 Q heads (fixes scalar fallback on Intel 14700K!).
+template <KVDType DT, bool HI_PREC_Q>
+__attribute__((target("avx2,fma")))
+static void attention_fp_batch_range_avx2(uint32_t nb, const float* const* q_ptrs,
+                                          const uint32_t* q_min_kv, const uint32_t* q_max_kv,
+                                          const uint8_t* k_bytes, const uint8_t* v_bytes,
+                                          std::size_t k_stride, std::size_t v_stride,
+                                          uint32_t n_kv_heads, uint32_t kv_h,
+                                          uint32_t kv_beg, uint32_t kv_end,
+                                          uint32_t hd, float scale, float logit_softcap,
+                                          float* sc_buf, float* out_m, float* out_l,
+                                          float* const* out_o) noexcept {
+    constexpr uint32_t MAX_NB = 8u;
+    const uint32_t span = (kv_end > kv_beg) ? (kv_end - kv_beg) : 0u;
+    if (span == 0u || nb == 0u) {
+        for (uint32_t j = 0u; j < nb; ++j) {
+            out_m[j] = -std::numeric_limits<float>::infinity();
+            out_l[j] = 0.0f;
+            std::fill_n(out_o[j], hd, 0.0f);
+        }
+        return;
+    }
+    const uint32_t n16 = hd >> 4u;
+    const uint32_t n32 = hd >> 5u;
+    const std::size_t sc_b16 = (static_cast<std::size_t>(n16) + 3u) & ~std::size_t(3u);
+    const std::size_t sc_b32 = (static_cast<std::size_t>(n32) + 3u) & ~std::size_t(3u);
+
+    alignas(32) __m256i q_ymm[MAX_NB][32];
+    alignas(32) __m256i q_ymm_lo[HI_PREC_Q ? MAX_NB : 1u][HI_PREC_Q ? 32u : 1u];
+    alignas(32) float   q_d[MAX_NB][32];
+    const __m256 sign_mask = _mm256_set1_ps(-0.0f);
+    for (uint32_t j = 0u; j < nb; ++j) {
+        out_m[j] = -std::numeric_limits<float>::infinity();
+        for (uint32_t b = 0u; b < n16; ++b) {
+            const float* qp = q_ptrs[j] + b * 16u;
+            const __m256 a0 = _mm256_loadu_ps(qp);
+            const __m256 a1 = _mm256_loadu_ps(qp + 8u);
+            __m256 am = _mm256_max_ps(_mm256_andnot_ps(sign_mask, a0), _mm256_andnot_ps(sign_mask, a1));
+            __m128 m4 = _mm_max_ps(_mm256_castps256_ps128(am), _mm256_extractf128_ps(am, 1));
+            m4 = _mm_max_ps(m4, _mm_movehl_ps(m4, m4));
+            m4 = _mm_max_ss(m4, _mm_shuffle_ps(m4, m4, 1));
+            const float amax = _mm_cvtss_f32(m4);
+            const float d = amax * (1.0f / 32767.0f);
+            const float inv = (amax > 0.0f) ? (32767.0f / amax) : 0.0f;
+            q_d[j][b] = d;
+            const __m256 vinv = _mm256_set1_ps(inv);
+            const __m256i i0 = _mm256_cvtps_epi32(_mm256_mul_ps(a0, vinv));
+            const __m256i i1 = _mm256_cvtps_epi32(_mm256_mul_ps(a1, vinv));
+            const __m256i pk = _mm256_permute4x64_epi64(_mm256_packs_epi32(i0, i1), 0xD8);
+            q_ymm[j][b] = pk;
+            if constexpr (HI_PREC_Q) {
+                const __m256 vd = _mm256_set1_ps(d);
+                const __m256 r0 = _mm256_fnmadd_ps(_mm256_cvtepi32_ps(i0), vd, a0);
+                const __m256 r1 = _mm256_fnmadd_ps(_mm256_cvtepi32_ps(i1), vd, a1);
+                const __m256 inv_lo = _mm256_set1_ps(inv * 32768.0f);
+                const __m256i l0 = _mm256_cvtps_epi32(_mm256_mul_ps(r0, inv_lo));
+                const __m256i l1 = _mm256_cvtps_epi32(_mm256_mul_ps(r1, inv_lo));
+                q_ymm_lo[j][b] = _mm256_permute4x64_epi64(_mm256_packs_epi32(l0, l1), 0xD8);
+            }
+        }
+    }
+
+    const __m128i lut_s8 = _mm_setr_epi8(0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12);
+    const __m128i m_lo   = _mm_set1_epi8(0x0F);
+    const std::size_t k_tok_step = static_cast<std::size_t>(n_kv_heads) * k_stride;
+    const std::size_t v_tok_step = static_cast<std::size_t>(n_kv_heads) * v_stride;
+    const uint8_t* kp = k_bytes + (static_cast<std::size_t>(kv_beg) * n_kv_heads + kv_h) * k_stride;
+
+    // Phase 1: Stream K ONCE per token, dot against all NB Q heads in YMM registers!
+    for (uint32_t si = 0u; si < span; ++si, kp += k_tok_step) {
+        const uint32_t tk = kv_beg + si;
+        float h_sc = 1.0f;
+        if constexpr (DT == KVDType::NVFP4 || DT == KVDType::FP8 || DT == KVDType::Q8_NVFP4) {
+            std::memcpy(&h_sc, kp, sizeof(float));
+            if constexpr (DT == KVDType::NVFP4) h_sc *= 0.5f;
+        } else if constexpr (DT == KVDType::MXFP4) {
+            h_sc = 0.5f;
+        }
+        const float h_sc_s = h_sc * scale;
+        float dots[MAX_NB];
+        for (uint32_t j = 0u; j < nb; ++j) dots[j] = 0.0f;
+
+        for (uint32_t b = 0u; b < n16; ++b) {
+            float bsc = 1.0f;
+            __m256i k256;
+            if constexpr (DT == KVDType::Q8_NVFP4) {
+                k256 = _mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(kp + 4u + b * 16u)));
+            } else if constexpr (DT == KVDType::NVFP4) {
+                bsc = cpu_kv_fp8_e4m3_pos_to_f32(kp[4u + b]);
+                k256 = fp4_16_to_s16_avx2(kp + 4u + sc_b16 + b * 8u, lut_s8, m_lo);
+            } else if constexpr (DT == KVDType::MXFP4) {
+                bsc = cpu_kv_ue8m0_to_f32(kp[b >> 1u]);
+                k256 = fp4_16_to_s16_avx2(kp + sc_b32 + b * 8u, lut_s8, m_lo);
+            } else {
+                const uint8_t* fp = (DT == KVDType::FP8) ? (kp + 4u + b * 16u) : (kp + sc_b32 + b * 16u);
+                alignas(32) int16_t tmp16[16];
+                bsc = cpu_fp8_16_to_s16_scalar(fp, tmp16);
+                k256 = _mm256_load_si256(reinterpret_cast<const __m256i*>(tmp16));
+                if constexpr (DT == KVDType::MXFP8) bsc *= cpu_kv_ue8m0_to_f32(kp[b >> 1u]);
+            }
+            for (uint32_t j = 0u; j < nb; ++j) {
+                const int32_t dh = hsum8_i32_avx2(_mm256_madd_epi16(k256, q_ymm[j][b]));
+                float dtot = static_cast<float>(dh);
+                if constexpr (HI_PREC_Q) {
+                    dtot += static_cast<float>(hsum8_i32_avx2(_mm256_madd_epi16(k256, q_ymm_lo[j][b]))) * (1.0f / 32768.0f);
+                }
+                dots[j] += dtot * (q_d[j][b] * bsc);
+            }
+        }
+        for (uint32_t j = 0u; j < nb; ++j) {
+            if (tk >= q_min_kv[j] && tk < q_max_kv[j]) {
+                float s = dots[j] * h_sc_s;
+                if (logit_softcap > 0.0f) s = logit_softcap * std::tanh(s / logit_softcap);
+                sc_buf[j * span + si] = s;
+                if (s > out_m[j]) out_m[j] = s;
+            } else {
+                sc_buf[j * span + si] = -std::numeric_limits<float>::infinity();
+            }
+        }
+    }
+
+    // Softmax weights per Q head (tile <= 2048 -> 100% L1/L2 resident!)
+    for (uint32_t j = 0u; j < nb; ++j) {
+        float sum_e = 0.0f;
+        float* row = sc_buf + j * span;
+        const float mj = out_m[j];
+        if (std::isfinite(mj)) {
+            for (uint32_t si = 0u; si < span; ++si) {
+                const float v = (row[si] > -1e30f) ? std::exp(row[si] - mj) : 0.0f;
+                row[si] = v;
+                sum_e += v;
+            }
+        } else {
+            std::fill_n(row, span, 0.0f);
+        }
+        out_l[j] = sum_e;
+        std::fill_n(out_o[j], hd, 0.0f);
+    }
+
+    // Phase 2: Stream V ONCE per token pair, pure integer _mm256_madd_epi16 P@V across all NB Q heads!
+    const uint8_t* vp = v_bytes + (static_cast<std::size_t>(kv_beg) * n_kv_heads + kv_h) * v_stride;
+    for (uint32_t si = 0u; si < span; si += 2u) {
+        const bool has2 = (si + 1u < span);
+        const uint8_t* vp0 = vp + static_cast<std::size_t>(si) * v_tok_step;
+        const uint8_t* vp1 = has2 ? (vp0 + v_tok_step) : vp0;
+        float h0 = 1.0f, h1 = 1.0f;
+        if constexpr (DT == KVDType::NVFP4 || DT == KVDType::Q8_NVFP4 || DT == KVDType::FP8) {
+            std::memcpy(&h0, vp0, sizeof(float));
+            if (has2) std::memcpy(&h1, vp1, sizeof(float));
+            if constexpr (DT == KVDType::NVFP4 || DT == KVDType::Q8_NVFP4) { h0 *= 0.5f; h1 *= 0.5f; }
+        } else if constexpr (DT == KVDType::MXFP4) {
+            h0 = 0.5f; h1 = 0.5f;
+        }
+        float w0_arr[MAX_NB], w1_arr[MAX_NB];
+        bool any_nz = false;
+        for (uint32_t j = 0u; j < nb; ++j) {
+            w0_arr[j] = sc_buf[j * span + si] * h0;
+            w1_arr[j] = has2 ? (sc_buf[j * span + si + 1u] * h1) : 0.0f;
+            if (w0_arr[j] > 0.0f || w1_arr[j] > 0.0f) any_nz = true;
+        }
+        if (!any_nz) continue;
+
+        for (uint32_t b = 0u; b < n16; ++b) {
+            float b0 = 1.0f, b1 = 1.0f;
+            __m256i v0_s16, v1_s16;
+            if constexpr (DT == KVDType::NVFP4 || DT == KVDType::Q8_NVFP4) {
+                b0 = cpu_kv_fp8_e4m3_pos_to_f32(vp0[4u + b]);
+                v0_s16 = fp4_16_to_s16_avx2(vp0 + 4u + sc_b16 + b * 8u, lut_s8, m_lo);
+                if (has2) {
+                    b1 = cpu_kv_fp8_e4m3_pos_to_f32(vp1[4u + b]);
+                    v1_s16 = fp4_16_to_s16_avx2(vp1 + 4u + sc_b16 + b * 8u, lut_s8, m_lo);
+                } else {
+                    v1_s16 = _mm256_setzero_si256();
+                }
+            } else if constexpr (DT == KVDType::MXFP4) {
+                b0 = cpu_kv_ue8m0_to_f32(vp0[b >> 1u]);
+                v0_s16 = fp4_16_to_s16_avx2(vp0 + sc_b32 + b * 8u, lut_s8, m_lo);
+                if (has2) {
+                    b1 = cpu_kv_ue8m0_to_f32(vp1[b >> 1u]);
+                    v1_s16 = fp4_16_to_s16_avx2(vp1 + sc_b32 + b * 8u, lut_s8, m_lo);
+                } else {
+                    v1_s16 = _mm256_setzero_si256();
+                }
+            } else {
+                alignas(32) int16_t tmp0[16], tmp1[16];
+                const uint8_t* fp0 = (DT == KVDType::FP8) ? (vp0 + 4u + b * 16u) : (vp0 + sc_b32 + b * 16u);
+                b0 = cpu_fp8_16_to_s16_scalar(fp0, tmp0);
+                if constexpr (DT == KVDType::MXFP8) b0 *= cpu_kv_ue8m0_to_f32(vp0[b >> 1u]);
+                v0_s16 = _mm256_load_si256(reinterpret_cast<const __m256i*>(tmp0));
+                if (has2) {
+                    const uint8_t* fp1 = (DT == KVDType::FP8) ? (vp1 + 4u + b * 16u) : (vp1 + sc_b32 + b * 16u);
+                    b1 = cpu_fp8_16_to_s16_scalar(fp1, tmp1);
+                    if constexpr (DT == KVDType::MXFP8) b1 *= cpu_kv_ue8m0_to_f32(vp1[b >> 1u]);
+                    v1_s16 = _mm256_load_si256(reinterpret_cast<const __m256i*>(tmp1));
+                } else {
+                    v1_s16 = _mm256_setzero_si256();
+                }
+            }
+            const __m256i vlo = _mm256_unpacklo_epi16(v0_s16, v1_s16);
+            const __m256i vhi = _mm256_unpackhi_epi16(v0_s16, v1_s16);
+            const __m256i pair0 = _mm256_permute2x128_si256(vlo, vhi, 0x20);
+            const __m256i pair1 = _mm256_permute2x128_si256(vlo, vhi, 0x31);
+            for (uint32_t j = 0u; j < nb; ++j) {
+                const float e0 = w0_arr[j] * b0;
+                const float e1 = w1_arr[j] * b1;
+                const float em = std::max(e0, e1);
+                if (!(em > 0.0f)) continue;
+                const float ws = em * (1.0f / 16383.0f);
+                const float inv_ws = 16383.0f / em;
+                const int16_t iw0 = static_cast<int16_t>(std::clamp(static_cast<int>(std::lrintf(e0 * inv_ws)), 0, 16383));
+                const int16_t iw1 = static_cast<int16_t>(std::clamp(static_cast<int>(std::lrintf(e1 * inv_ws)), 0, 16383));
+                const uint32_t wpk = (static_cast<uint32_t>(static_cast<uint16_t>(iw0))) |
+                                     (static_cast<uint32_t>(static_cast<uint16_t>(iw1)) << 16u);
+                const __m256i vw = _mm256_set1_epi32(static_cast<int32_t>(wpk));
+                const __m256 vws = _mm256_set1_ps(ws);
+                float* dst = out_o[j] + b * 16u;
+                const __m256 p0 = _mm256_cvtepi32_ps(_mm256_madd_epi16(pair0, vw));
+                const __m256 p1 = _mm256_cvtepi32_ps(_mm256_madd_epi16(pair1, vw));
+                _mm256_storeu_ps(dst + 0u, _mm256_fmadd_ps(p0, vws, _mm256_loadu_ps(dst + 0u)));
+                _mm256_storeu_ps(dst + 8u, _mm256_fmadd_ps(p1, vws, _mm256_loadu_ps(dst + 8u)));
+            }
+        }
+    }
+}
+#endif
+
 void attention_f32(ThreadPool& pool, SimdLevel simd,
                    const float* q, const void* k, const void* v, float* out,
                    const AttentionParams& p) {
@@ -1603,22 +1850,74 @@ void attention_f32(ThreadPool& pool, SimdLevel simd,
              __builtin_cpu_supports("avx512f") != 0 &&
              __builtin_cpu_supports("avx512bw") != 0 &&
              __builtin_cpu_supports("avx512vl") != 0);
-        if (has_avx512_fp_kv) {
-            auto run_batch = [&](uint32_t nb, const float* const* q_ptrs,
-                                 const uint32_t* q_mins, const uint32_t* q_maxs,
-                                 uint32_t kv_h, uint32_t kv_beg, uint32_t kv_end,
-                                 float* sc_buf, float* om, float* ol, float* const* oo) {
+        static const bool has_avx2_fp_kv =
+            (__builtin_cpu_init(),
+             __builtin_cpu_supports("avx2") != 0 &&
+             __builtin_cpu_supports("fma") != 0);
+        if (has_avx512_fp_kv || has_avx2_fp_kv) {
+            constexpr uint32_t kCpuTileKv = 2048u;
+            auto run_tile_raw = [&](uint32_t nb, const float* const* q_ptrs,
+                                    const uint32_t* q_mins, const uint32_t* q_maxs,
+                                    uint32_t kv_h, uint32_t tb, uint32_t te,
+                                    float* sc_buf, float* om, float* ol, float* const* oo) {
                 auto disp_hp = [&]<bool HP>() {
-                    switch (p.kv_dtype) {
-                        case KVDType::NVFP4:    attention_fp_batch_range_avx512<KVDType::NVFP4,    HP>(nb, q_ptrs, q_mins, q_maxs, k_bytes, v_bytes, k_stride, v_stride, p.n_kv_heads, kv_h, kv_beg, kv_end, p.head_dim, scale, p.logit_softcap, sc_buf, om, ol, oo); break;
-                        case KVDType::Q8_NVFP4: attention_fp_batch_range_avx512<KVDType::Q8_NVFP4, HP>(nb, q_ptrs, q_mins, q_maxs, k_bytes, v_bytes, k_stride, v_stride, p.n_kv_heads, kv_h, kv_beg, kv_end, p.head_dim, scale, p.logit_softcap, sc_buf, om, ol, oo); break;
-                        case KVDType::MXFP4:    attention_fp_batch_range_avx512<KVDType::MXFP4,    HP>(nb, q_ptrs, q_mins, q_maxs, k_bytes, v_bytes, k_stride, v_stride, p.n_kv_heads, kv_h, kv_beg, kv_end, p.head_dim, scale, p.logit_softcap, sc_buf, om, ol, oo); break;
-                        case KVDType::FP8:      attention_fp_batch_range_avx512<KVDType::FP8,      HP>(nb, q_ptrs, q_mins, q_maxs, k_bytes, v_bytes, k_stride, v_stride, p.n_kv_heads, kv_h, kv_beg, kv_end, p.head_dim, scale, p.logit_softcap, sc_buf, om, ol, oo); break;
-                        default:                attention_fp_batch_range_avx512<KVDType::MXFP8,    HP>(nb, q_ptrs, q_mins, q_maxs, k_bytes, v_bytes, k_stride, v_stride, p.n_kv_heads, kv_h, kv_beg, kv_end, p.head_dim, scale, p.logit_softcap, sc_buf, om, ol, oo); break;
+                    if (has_avx512_fp_kv) {
+                        switch (p.kv_dtype) {
+                            case KVDType::NVFP4:    attention_fp_batch_range_avx512<KVDType::NVFP4,    HP>(nb, q_ptrs, q_mins, q_maxs, k_bytes, v_bytes, k_stride, v_stride, p.n_kv_heads, kv_h, tb, te, p.head_dim, scale, p.logit_softcap, sc_buf, om, ol, oo); break;
+                            case KVDType::Q8_NVFP4: attention_fp_batch_range_avx512<KVDType::Q8_NVFP4, HP>(nb, q_ptrs, q_mins, q_maxs, k_bytes, v_bytes, k_stride, v_stride, p.n_kv_heads, kv_h, tb, te, p.head_dim, scale, p.logit_softcap, sc_buf, om, ol, oo); break;
+                            case KVDType::MXFP4:    attention_fp_batch_range_avx512<KVDType::MXFP4,    HP>(nb, q_ptrs, q_mins, q_maxs, k_bytes, v_bytes, k_stride, v_stride, p.n_kv_heads, kv_h, tb, te, p.head_dim, scale, p.logit_softcap, sc_buf, om, ol, oo); break;
+                            case KVDType::FP8:      attention_fp_batch_range_avx512<KVDType::FP8,      HP>(nb, q_ptrs, q_mins, q_maxs, k_bytes, v_bytes, k_stride, v_stride, p.n_kv_heads, kv_h, tb, te, p.head_dim, scale, p.logit_softcap, sc_buf, om, ol, oo); break;
+                            default:                attention_fp_batch_range_avx512<KVDType::MXFP8,    HP>(nb, q_ptrs, q_mins, q_maxs, k_bytes, v_bytes, k_stride, v_stride, p.n_kv_heads, kv_h, tb, te, p.head_dim, scale, p.logit_softcap, sc_buf, om, ol, oo); break;
+                        }
+                    } else {
+                        switch (p.kv_dtype) {
+                            case KVDType::NVFP4:    attention_fp_batch_range_avx2<KVDType::NVFP4,    HP>(nb, q_ptrs, q_mins, q_maxs, k_bytes, v_bytes, k_stride, v_stride, p.n_kv_heads, kv_h, tb, te, p.head_dim, scale, p.logit_softcap, sc_buf, om, ol, oo); break;
+                            case KVDType::Q8_NVFP4: attention_fp_batch_range_avx2<KVDType::Q8_NVFP4, HP>(nb, q_ptrs, q_mins, q_maxs, k_bytes, v_bytes, k_stride, v_stride, p.n_kv_heads, kv_h, tb, te, p.head_dim, scale, p.logit_softcap, sc_buf, om, ol, oo); break;
+                            case KVDType::MXFP4:    attention_fp_batch_range_avx2<KVDType::MXFP4,    HP>(nb, q_ptrs, q_mins, q_maxs, k_bytes, v_bytes, k_stride, v_stride, p.n_kv_heads, kv_h, tb, te, p.head_dim, scale, p.logit_softcap, sc_buf, om, ol, oo); break;
+                            case KVDType::FP8:      attention_fp_batch_range_avx2<KVDType::FP8,      HP>(nb, q_ptrs, q_mins, q_maxs, k_bytes, v_bytes, k_stride, v_stride, p.n_kv_heads, kv_h, tb, te, p.head_dim, scale, p.logit_softcap, sc_buf, om, ol, oo); break;
+                            default:                attention_fp_batch_range_avx2<KVDType::MXFP8,    HP>(nb, q_ptrs, q_mins, q_maxs, k_bytes, v_bytes, k_stride, v_stride, p.n_kv_heads, kv_h, tb, te, p.head_dim, scale, p.logit_softcap, sc_buf, om, ol, oo); break;
+                        }
                     }
                 };
                 if (scale > 0.25f) disp_hp.template operator()<true>();
                 else               disp_hp.template operator()<false>();
+            };
+            auto run_batch = [&](uint32_t nb, const float* const* q_ptrs,
+                                 const uint32_t* q_mins, const uint32_t* q_maxs,
+                                 uint32_t kv_h, uint32_t kv_beg, uint32_t kv_end,
+                                 float* sc_buf, float* om, float* ol, float* const* oo) {
+                if (kv_end <= kv_beg || (kv_end - kv_beg) <= kCpuTileKv) {
+                    run_tile_raw(nb, q_ptrs, q_mins, q_maxs, kv_h, kv_beg, kv_end, sc_buf, om, ol, oo);
+                    return;
+                }
+                alignas(64) float tmp_o[8][512];
+                float* tmp_ptrs[8];
+                for (uint32_t j = 0u; j < nb; ++j) {
+                    om[j] = -std::numeric_limits<float>::infinity();
+                    ol[j] = 0.0f;
+                    std::fill_n(oo[j], p.head_dim, 0.0f);
+                    tmp_ptrs[j] = tmp_o[j];
+                }
+                for (uint32_t tb = kv_beg; tb < kv_end; tb += kCpuTileKv) {
+                    const uint32_t te = std::min<uint32_t>(kv_end, tb + kCpuTileKv);
+                    float tm[8], tl[8];
+                    run_tile_raw(nb, q_ptrs, q_mins, q_maxs, kv_h, tb, te, sc_buf, tm, tl, tmp_ptrs);
+                    for (uint32_t j = 0u; j < nb; ++j) {
+                        if (!(tl[j] > 0.0f)) continue;
+                        if (ol[j] > 0.0f) {
+                            const float mn = std::max(om[j], tm[j]);
+                            const float a0 = std::exp(om[j] - mn);
+                            const float a1 = std::exp(tm[j] - mn);
+                            ol[j] = ol[j] * a0 + tl[j] * a1;
+                            om[j] = mn;
+                            for (uint32_t d = 0u; d < p.head_dim; ++d) oo[j][d] = oo[j][d] * a0 + tmp_o[j][d] * a1;
+                        } else {
+                            om[j] = tm[j];
+                            ol[j] = tl[j];
+                            std::memcpy(oo[j], tmp_o[j], static_cast<std::size_t>(p.head_dim) * sizeof(float));
+                        }
+                    }
+                }
             };
             if (p.seq_q == 1u) {
                 // Split-K across threads + GQA head batching (up to 8 Q heads share every K/V unpack!)
@@ -1635,7 +1934,7 @@ void attention_f32(ThreadPool& pool, SimdLevel simd,
                 if (n_splits == 1u) {
                     pool.parallel_for(base_jobs, [&](std::size_t jb, std::size_t je) {
                         thread_local std::vector<float> sc_buf;
-                        if (sc_buf.size() < g_sz * span_all) sc_buf.resize(g_sz * span_all);
+                        if (sc_buf.size() < g_sz * std::min<uint32_t>(span_all, kCpuTileKv)) sc_buf.resize(g_sz * std::min<uint32_t>(span_all, kCpuTileKv));
                         for (std::size_t job = jb; job < je; ++job) {
                             const uint32_t kv_h = static_cast<uint32_t>(job / g_chunks);
                             const uint32_t gc   = static_cast<uint32_t>(job % g_chunks);
@@ -1670,7 +1969,7 @@ void attention_f32(ThreadPool& pool, SimdLevel simd,
                     float* const pl_ptr = pl.data();
                     pool.parallel_for(n_jobs, [&](std::size_t jb, std::size_t je) {
                         thread_local std::vector<float> sc_buf;
-                        if (sc_buf.size() < 8u * chunk) sc_buf.resize(8u * chunk);
+                        if (sc_buf.size() < 8u * std::min<uint32_t>(chunk, kCpuTileKv)) sc_buf.resize(8u * std::min<uint32_t>(chunk, kCpuTileKv));
                         for (std::size_t job = jb; job < je; ++job) {
                             const uint32_t sp   = static_cast<uint32_t>(job % n_splits);
                             const uint32_t bg   = static_cast<uint32_t>(job / n_splits);
