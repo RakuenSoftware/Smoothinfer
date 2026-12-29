@@ -15,7 +15,7 @@
 #include <cooperative_groups.h>
 #endif
 
-#include "ggml_gpu_kernels.h"
+#include "ggml_gpu_device.h"
 #include "smoothinfer/tensor.h"
 
 namespace si::gpu {
@@ -657,47 +657,6 @@ k_hc_write_norm_f16_batched(float* __restrict__ H,
     for (uint32_t i = tid + 512u; i < h4; i += 256u) {
         emit_chunk4(i, H4[i], W4[i]);
     }
-}
-
-// Fast FP16 -> NVFP4 swizzled activation quantizer (2x less DRAM read than F32!)
-__global__ void __launch_bounds__(256)
-k_f16_to_nvfp4_swizzled(const __half* __restrict__ src,
-                        uint8_t* __restrict__ dst_fp4,
-                        uint8_t* __restrict__ dst_sf,
-                        uint32_t M, uint32_t M_pad, uint32_t K) {
-#if defined(__CUDACC__)
-    const uint32_t k_sf     = K >> 4u;
-    const uint32_t k_sf_pad = (k_sf + 3u) & ~3u;
-    const uint32_t r_pad    = (M_pad + 127u) & ~127u;
-    const std::size_t bid   = static_cast<std::size_t>(blockIdx.x) * 256u + threadIdx.x;
-    const std::size_t total = static_cast<std::size_t>(r_pad) * k_sf_pad;
-    if (bid >= total) return;
-    const uint32_t row = static_cast<uint32_t>(bid / k_sf_pad);
-    const uint32_t blk = static_cast<uint32_t>(bid % k_sf_pad);
-    if (row >= M || blk >= k_sf) {
-        dst_sf[nvfp4_sf_swizzle_idx(row, blk, k_sf_pad)] = 0u;
-        if (row < M_pad && blk < k_sf) {
-            const std::size_t fp4_off = (static_cast<std::size_t>(row) * k_sf + blk) * 8u;
-            *reinterpret_cast<uint64_t*>(dst_fp4 + fp4_off) = 0ull;
-        }
-        return;
-    }
-    const uint4* sp = reinterpret_cast<const uint4*>(src + (static_cast<std::size_t>(row) * K) + (blk << 4u));
-    const uint4 u0 = sp[0];
-    const uint4 u1 = sp[1];
-    const uint32_t hwords[8] = {u0.x, u0.y, u0.z, u0.w, u1.x, u1.y, u1.z, u1.w};
-    float v[16];
-    #pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        const float2 f2 = __half22float2(*reinterpret_cast<const half2*>(&hwords[i]));
-        v[2 * i + 0] = f2.x;
-        v[2 * i + 1] = f2.y;
-    }
-    const std::size_t fp4_off = (static_cast<std::size_t>(row) * k_sf + blk) * 8u;
-    nvfp4_quantize_16(v, dst_fp4 + fp4_off, dst_sf, row, blk, k_sf_pad);
-#else
-    (void)src; (void)dst_fp4; (void)dst_sf; (void)M; (void)M_pad; (void)K;
-#endif
 }
 
 // Grid = (tokens * hc_count), block = 256. General batched fused prev hc_write + grouped RMSNorm +
