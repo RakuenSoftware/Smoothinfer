@@ -1393,350 +1393,398 @@ struct Tp2TrunkRunner {
         return Status::ok();
     }
 
-    Status run_ep_moe_ffn(uint32_t l, BufferPtr ffn_norm_b[2], BufferPtr shortcut_b[2], BufferPtr down_b[2]) {
+    struct EpMoeState {
+        uint32_t l = 0;
+        uint32_t E = 0;
+        uint32_t K_top = 0;
+        uint32_t exp_dim = 0;
+        std::size_t exp_bytes_tok = 0;
+        bool is_latent_moe = false;
+        bool has_shexp = false;
+        bool shexp_gated = false;
+        TransformerModel::LayerWeights* lws[2] = {nullptr, nullptr};
+        BufferPtr r_logits[2];
+        BufferPtr moe_out[2];
+        BufferPtr lat_in[2];
+        BufferPtr lat_out[2];
+        BufferPtr shexp_out[2];
+        bool shexp_fused = false;
+        bool shexp_async = false;
+        bool shexp_aux_active[2] = {false, false};
+    };
+
+    Status ensure_shexp_scratch(int r, uint32_t sff,
+                                BufferPtr& out_su, BufferPtr& out_sa, BufferPtr& out_so) {
+        const std::size_t sff_b = static_cast<std::size_t>(seq_q) * sff * sizeof(float);
+        auto su = m.ensure_scratch(*devs[r], scs[r]->shexp_up, sff_b);
+        auto sa = m.ensure_scratch(*devs[r], scs[r]->shexp_act, sff_b);
+        auto so = m.ensure_scratch(*devs[r], scs[r]->shexp_out, h_bytes);
+        if (!su || !sa || !so) return Status::out_of_memory("TP=2 shexp scratch failed");
+        out_su = *su;
+        out_sa = *sa;
+        out_so = *so;
+        return Status::ok();
+    }
+
+    Status run_relu_clamp_sqr_on_stream(int r, Stream& strm, const Buffer& x, Buffer& y, uint32_t count) {
+        if (&strm == streams[r]) {
+            return m.run_relu_clamp_sqr(*devs[r], x, y, count);
+        }
+        return devs[r]->op_relu_clamp_sqr(strm, x, y, count, m.cfg_.relu_clamp);
+    }
+
+    // Regime 2 (NemoChonk): D2H router+latent from GPU0, overlap half-shexp on BOTH GPUs,
+    // then run synchronized 2-GPU + CPU hybrid MoE.
+    Status run_ep_moe_regime2_host(EpMoeState& s, BufferPtr ffn_norm_b[2], BufferPtr shortcut_b[2]) {
         Device& dev0 = *devs[0];
-        Device& dev1 = *devs[1];
         Stream& s0 = *streams[0];
         auto& sc0 = *scs[0];
-        auto& sc1 = *scs[1];
-        TransformerModel::LayerWeights* lws[2] = {&m.layers_[l], &m.tp_peer_layers_[l]};
         Status st = Status::ok();
-        const uint32_t E = m.cfg_.num_experts;
-        const uint32_t K_top = m.cfg_.num_experts_per_tok;
-        const bool is_latent_moe = (m.cfg_.moe_latent_size > 0 && lws[0]->moe_latent_down.buf && lws[0]->moe_latent_up.buf);
-        const uint32_t exp_dim = is_latent_moe ? m.cfg_.moe_latent_size : H;
-        const std::size_t exp_bytes_tok = static_cast<std::size_t>(seq_q) * exp_dim * sizeof(float);
-        const bool has_shexp = (lws[0]->shexp_up.buf && lws[0]->shexp_down.buf);
-        const bool shexp_gated = (lws[0]->shexp_gate.buf != nullptr);
 
-        BufferPtr r_logits[2], moe_out[2], lat_in[2], lat_out[2];
+        const std::size_t rl_bytes = static_cast<std::size_t>(seq_q) * s.E * sizeof(float);
+        auto ensure_pin = [&](BufferPtr& slot, std::size_t bytes) -> float* {
+            if (!slot || slot->size_bytes() < bytes) {
+                auto p = dev0.allocate(bytes, MemDomain::HostPinned);
+                if (p && (*p)->host_ptr()) slot = std::move(*p);
+            }
+            return (slot && slot->host_ptr()) ? static_cast<float*>(slot->host_ptr()) : nullptr;
+        };
+        float* rl_ptr  = ensure_pin(sc0.moe_rl_pin[0], rl_bytes);
+        float* lat_ptr = ensure_pin(sc0.moe_lat_pin[0], s.exp_bytes_tok);
+        float* out_ptr = ensure_pin(sc0.moe_out_pin[0], s.exp_bytes_tok);
+        std::vector<float> rl_fb, lat_fb, out_fb;
+        if (!rl_ptr)  { rl_fb.resize(static_cast<std::size_t>(seq_q) * s.E); rl_ptr = rl_fb.data(); }
+        if (!lat_ptr) { lat_fb.resize(static_cast<std::size_t>(seq_q) * s.exp_dim); lat_ptr = lat_fb.data(); }
+        if (!out_ptr) { out_fb.resize(static_cast<std::size_t>(seq_q) * s.exp_dim, 0.0f); out_ptr = out_fb.data(); }
+
+        Buffer* ein0 = s.is_latent_moe ? s.lat_in[0].get()  : (shortcut_b[0] ? shortcut_b[0].get() : ffn_norm_b[0].get());
+        Buffer* ein1 = s.is_latent_moe ? s.lat_in[1].get()  : (shortcut_b[1] ? shortcut_b[1].get() : ffn_norm_b[1].get());
+        Buffer* eout0 = s.is_latent_moe ? s.lat_out[0].get() : s.moe_out[0].get();
+        Buffer* eout1 = s.is_latent_moe ? s.lat_out[1].get() : s.moe_out[1].get();
+
+        // Enqueue GPU1 shared expert FIRST so GPU1 runs concurrently while GPU0 completes D2H!
+        auto launch_shexp_rank = [&](int r) -> Status {
+            const uint32_t sff = s.lws[r]->tp_shexp_ffn_dim;
+            BufferPtr su, sa;
+            if (Status es = ensure_shexp_scratch(r, sff, su, sa, s.shexp_out[r]); !es) return es;
+            if (Status gs = devs[r]->op_gemm(*streams[r], *ffn_norm_b[r], *s.lws[r]->shexp_up.buf, *su,
+                                             {.M = seq_q, .N = sff, .K = H, .trans_b = true, .alpha = s.lws[r]->shexp_up.tensor_scale, .b_dtype = s.lws[r]->shexp_up.dtype, .reuse_a_preq = true}); !gs) return gs;
+            if (Status as = m.run_relu_clamp_sqr(*devs[r], *su, *sa, seq_q * sff); !as) return as;
+            return devs[r]->op_gemm(*streams[r], *sa, *s.lws[r]->shexp_down.buf, *s.shexp_out[r],
+                                    {.M = seq_q, .N = H, .K = sff, .trans_b = true, .alpha = s.lws[r]->shexp_down.tensor_scale, .b_dtype = s.lws[r]->shexp_down.dtype});
+        };
+        if (s.has_shexp && !s.shexp_gated) {
+            s.shexp_async = true;
+            if (!(st = launch_shexp_rank(1))) return st;
+        }
+
+        Timer d2h_t;
+        if (!(st = dev0.copy_from_device_async(s0, rl_ptr, *s.r_logits[0], 0, rl_bytes))) return st;
+        if (!(st = dev0.copy_from_device_async(s0, lat_ptr, *ein0, 0, s.exp_bytes_tok))) return st;
+        if (!(st = s0.synchronize())) return st;
+        if (m.profile_moe_) m.prof_d2h_ms_ += d2h_t.elapsed_ms();
+
+        if (s.shexp_async) {
+            if (!(st = launch_shexp_rank(0))) return st;
+        }
+
+        const uint32_t total_ff = s.lws[0]->layer_moe_ffn_dim + s.lws[1]->layer_moe_ffn_dim;
+        return m.run_hybrid_moe_tp2(s.l, *ein0, *ein1, *eout0, *eout1,
+                                    lat_ptr, rl_ptr, out_ptr, seq_q, s.exp_dim, total_ff);
+    }
+
+    // Regime 1 (All-in-VRAM — Qwen4) OR Zero-Copy / Zero-Sync CPU-Tail Regime 2 (NemoChonk): 100% on-GPU MoE.
+    Status run_ep_moe_on_gpu(EpMoeState& s, BufferPtr ffn_norm_b[2], BufferPtr shortcut_b[2], bool use_cputail_gpu) {
+        Status st = Status::ok();
+        const bool zc_layer = (m.tp_zc_moe_active_ && s.lws[0]->zc_moe_slot_map != nullptr);
+        const bool ct_layer = use_cputail_gpu;
+        const bool pooled_layer = zc_layer || ct_layer;
+        const bool is_non_gated = pooled_layer || (!s.lws[0]->moe_gate_exps.buf && s.lws[0]->moe_up_exps.buf && s.lws[0]->moe_down_exps.buf);
+        void* ct_slot0 = nullptr;
+        uint32_t* ct_dseq0 = nullptr;
+        if (ct_layer) {
+            const uint32_t ord = s.lws[0]->moe_layer_ordinal;
+            ct_slot0 = static_cast<CpuTailLayerSlot*>(m.cputail_ring_buf_->native_handle()) + ord;
+            ct_dseq0 = static_cast<uint32_t*>(m.cputail_dseq_buf_->native_handle()) + static_cast<std::size_t>(ord) * 2u;
+        }
         for (int r = 0; r < 2; ++r) {
-            auto& lw = *lws[r];
+            auto& lw = *s.lws[r];
+            const uint32_t ff = lw.layer_moe_ffn_dim;
+            const uint32_t sff = lw.tp_shexp_ffn_dim;
+            Buffer* ein = s.is_latent_moe ? s.lat_in[r].get() : (shortcut_b[r] ? shortcut_b[r].get() : ffn_norm_b[r].get());
+            Buffer* eout = s.is_latent_moe ? s.lat_out[r].get() : s.moe_out[r].get();
+
+            if (is_non_gated) {
+                GpuExpertCache* gc = pooled_layer ? m.gpu_cache_for(devs[r]) : nullptr;
+                const DType up_dt = pooled_layer ? gc->up_dtype : lw.moe_up_exps.dtype;
+                const DType dn_dt = pooled_layer ? gc->down_dtype : lw.moe_down_exps.dtype;
+                const Buffer& up_buf = pooled_layer ? *gc->up_buf : *lw.moe_up_exps.buf;
+                const Buffer& dn_buf = pooled_layer ? *gc->down_buf : *lw.moe_down_exps.buf;
+                const MoeFusedParams mp{
+                    .M = seq_q, .H = s.exp_dim, .FF = ff, .num_experts = s.E, .top_k = s.K_top,
+                    .norm_topk_prob = m.cfg_.norm_topk_prob, .gelu = false,
+                    .gate_dtype = up_dt, .up_dtype = up_dt, .down_dtype = dn_dt,
+                    .non_gated = true, .relu_clamp = m.cfg_.relu_clamp,
+                    .sigmoid_gating = m.cfg_.expert_gating_sigmoid,
+                    .router_bias_on_logits = m.cfg_.router_bias_on_logits,
+                    .weights_scale = m.cfg_.expert_weights_scale,
+                    .skip_neg_slots = ct_layer,
+                    .split_mxfp4 = (pooled_layer && gc && gc->split_mxfp4),
+                };
+                uint32_t* ct_hits0 = (ct_layer && r == 0 && m.cputail_hits_buf_)
+                    ? (static_cast<uint32_t*>(m.cputail_hits_buf_->native_handle()) + static_cast<std::size_t>(s.l) * s.E)
+                    : nullptr;
+                // 2-stream overlap for NemoChonk latent MoE: fork aux_stream right before MoE (ffn_norm_b is ready!),
+                // enqueue longer MoE arm FIRST on streams[r] (q=1), then enqueue shexp_up->relu_clamp_sqr->shexp_down
+                // on aux_stream (q=2) so 100% of shexp (~53us/layer) overlaps with MoE + cputail + P2P AR+RMSNorm!
+                Stream* sh_stream = streams[r];
+                const bool want_lat_shexp = (s.is_latent_moe && s.has_shexp && !s.shexp_gated);
+                BufferPtr sh_su, sh_sa;
+                if (want_lat_shexp) {
+                    if (!(st = ensure_shexp_scratch(r, sff, sh_su, sh_sa, s.shexp_out[r]))) return st;
+                    if (seq_q <= 8u && devs[r]->aux_stream() && devs[r]->fork_aux_stream().is_ok()) {
+                        sh_stream = devs[r]->aux_stream();
+                        s.shexp_aux_active[r] = true;
+                    }
+                }
+                if (!(st = devs[r]->op_moe_fused_ffn(*streams[r], *ein, *s.r_logits[r],
+                                                     up_buf, up_buf, dn_buf, *eout, mp,
+                                                     nullptr, nullptr, nullptr, nullptr,
+                                                     lw.moe_exp_probs_b.buf.get(),
+                                                     pooled_layer ? lw.zc_moe_slot_map.get() : nullptr,
+                                                     zc_layer ? m.zc_host_up_buf_[r].get() : nullptr,
+                                                     zc_layer ? m.zc_host_down_buf_[r].get() : nullptr,
+                                                     (ct_layer && r == 0) ? ct_slot0 : nullptr,
+                                                     (ct_layer && r == 0) ? ct_dseq0 : nullptr,
+                                                     ct_hits0))) return st;
+                if (want_lat_shexp) {
+                    if (!(st = devs[r]->op_gemm(*sh_stream, *ffn_norm_b[r], *lw.shexp_up.buf, *sh_su,
+                                                {.M = seq_q, .N = sff, .K = H, .trans_b = true, .alpha = lw.shexp_up.tensor_scale, .b_dtype = lw.shexp_up.dtype, .reuse_a_preq = true}))) return st;
+                    if (!(st = run_relu_clamp_sqr_on_stream(r, *sh_stream, *sh_su, *sh_sa, seq_q * sff))) return st;
+                    if (!(st = devs[r]->op_gemm(*sh_stream, *sh_sa, *lw.shexp_down.buf, *s.shexp_out[r],
+                                                {.M = seq_q, .N = H, .K = sff, .trans_b = true, .alpha = lw.shexp_down.tensor_scale, .b_dtype = lw.shexp_down.dtype, .reuse_a_preq = true}))) return st;
+                    if (r == 1) s.shexp_async = true;
+                }
+            } else {
+                const bool can_fuse_sh =
+                    (seq_q <= 8u) && !s.is_latent_moe && !shortcut_b[r] &&
+                    s.has_shexp && s.shexp_gated &&
+                    lw.shexp_gate.dtype == DType::Q8_0 && lw.shexp_up.dtype == DType::Q8_0 && lw.shexp_down.dtype == DType::Q8_0 &&
+                    sff > 0u && sff <= 1024u && (sff & 31u) == 0u && (H & 31u) == 0u &&
+                    (!lw.shexp_gate_inp.buf || lw.shexp_gate_inp.dtype == DType::F32);
+                if (can_fuse_sh) {
+                    const MoeFusedParams mp{
+                        .M = seq_q, .H = H, .FF = ff, .num_experts = s.E, .top_k = s.K_top,
+                        .norm_topk_prob = m.cfg_.norm_topk_prob, .gelu = m.cfg_.use_gelu,
+                        .gate_dtype = lw.moe_gate_exps.dtype, .up_dtype = lw.moe_up_exps.dtype, .down_dtype = lw.moe_down_exps.dtype,
+                        .shexp_ff = sff, .shexp_dtype = lw.shexp_gate.dtype,
+                    };
+                    if (!(st = devs[r]->op_moe_fused_ffn(*streams[r], *ein, *s.r_logits[r],
+                                                         *lw.moe_gate_exps.buf, *lw.moe_up_exps.buf,
+                                                         *lw.moe_down_exps.buf, *eout, mp,
+                                                         lw.shexp_gate.buf.get(), lw.shexp_up.buf.get(),
+                                                         lw.shexp_down.buf.get(), lw.shexp_gate_inp.buf.get()))) return st;
+                    if (r == 1) s.shexp_fused = true;
+                } else {
+                    const MoeFusedParams mp{
+                        .M = seq_q, .H = s.exp_dim, .FF = ff, .num_experts = s.E, .top_k = s.K_top,
+                        .norm_topk_prob = m.cfg_.norm_topk_prob, .gelu = m.cfg_.use_gelu,
+                        .gate_dtype = lw.moe_gate_exps.dtype, .up_dtype = lw.moe_up_exps.dtype, .down_dtype = lw.moe_down_exps.dtype,
+                    };
+                    if (!(st = devs[r]->op_moe_fused_ffn(*streams[r], *ein, *s.r_logits[r],
+                                                         *lw.moe_gate_exps.buf, *lw.moe_up_exps.buf,
+                                                         *lw.moe_down_exps.buf, *eout, mp))) return st;
+                }
+            }
+        }
+        if (ct_layer) {
+            Buffer* eout0 = s.is_latent_moe ? s.lat_out[0].get() : s.moe_out[0].get();
+            if (!(st = devs[0]->op_cputail_merge_add(*streams[0], ct_slot0, ct_dseq0, *eout0, seq_q * s.exp_dim))) return st;
+        }
+        m.stats_.moe_expert_dispatches += static_cast<uint64_t>(seq_q) * s.K_top;
+        return Status::ok();
+    }
+
+    // Latent MoE: Fused P2P AllReduce+RMSNorm+Q8_1 -> HALF row-split latent_up -> 1 P2P AllReduce H.
+    Status run_ep_moe_latent_up(EpMoeState& s, BufferPtr down_b[2]) {
+        Device& dev0 = *devs[0];
+        Device& dev1 = *devs[1];
+        auto& sc0 = *scs[0];
+        auto& sc1 = *scs[1];
+        Status st = Status::ok();
+
+        BufferPtr lat_norm[2];
+        bool fused_lat_norm = false;
+        if (s.lws[0]->moe_routed_norm.buf && seq_q <= 8u && s.exp_dim <= 2048u && (s.exp_dim & 31u) == 0u) {
+            auto ln0 = m.ensure_scratch(dev0, sc0.moe_latent_norm, s.exp_bytes_tok);
+            auto ln1 = m.ensure_scratch(dev1, sc1.moe_latent_norm, s.exp_bytes_tok);
+            if (ln0 && ln1) {
+                Status fst = dev0.op_allreduce_rmsnorm_q8_peer_pair(
+                    dev1, *s.lat_out[0], *s.lat_out[1],
+                    *s.lws[0]->moe_routed_norm.buf, *s.lws[1]->moe_routed_norm.buf,
+                    **ln0, **ln1, seq_q, s.exp_dim,
+                    m.cfg_.rms_norm_eps, m.cfg_.rms_norm_add_one, true);
+                if (fst) {
+                    lat_norm[0] = *ln0;
+                    lat_norm[1] = *ln1;
+                    fused_lat_norm = true;
+                    ++m.stats_.all_reduce_collectives;
+                    m.stats_.cross_device_bytes += s.exp_bytes_tok * 2u;
+                }
+            }
+        }
+        if (!fused_lat_norm) {
+            if (!(st = all_reduce_sum(*s.lat_out[0], *s.lat_out[1], seq_q * s.exp_dim, s.exp_bytes_tok))) return st;
+        }
+
+        const uint32_t h0 = H / 2u;
+        const uint32_t h_cnts[2] = {h0, H - h0};
+        const uint32_t h_offs[2] = {0u, h0};
+        for (int r = 0; r < 2; ++r) {
+            auto& lw = *s.lws[r];
+            Buffer* lu_in = s.lat_out[r].get();
+            if (fused_lat_norm) {
+                lu_in = lat_norm[r].get();
+            } else if (lw.moe_routed_norm.buf) {
+                auto ln = m.ensure_scratch(*devs[r], scs[r]->moe_latent_norm, s.exp_bytes_tok);
+                if (!ln) return ln.status();
+                if (!(st = devs[r]->op_rmsnorm(*streams[r], *s.lat_out[r], *lw.moe_routed_norm.buf, **ln,
+                                               {.rows = seq_q, .cols = s.exp_dim, .eps = m.cfg_.rms_norm_eps, .add_one = m.cfg_.rms_norm_add_one}))) return st;
+                lu_in = ln->get();
+            }
+            if (s.shexp_aux_active[r]) {
+                if (!(st = devs[r]->join_aux_stream())) return st;
+                s.shexp_aux_active[r] = false;
+            }
+            if (s.has_shexp && s.shexp_async) {
+                const Device::GemmMultiOut lu_out{
+                    lw.moe_latent_up.buf.get(), s.shexp_out[r].get(),
+                    h_cnts[r], h_offs[r], H, lw.moe_latent_up.dtype, lw.moe_latent_up.tensor_scale, 1.0f};
+                if (!(seq_q <= 6u && lw.moe_latent_up.dtype == DType::Q8_0 &&
+                      devs[r]->op_gemm_multi(*streams[r], *lu_in, &lu_out, 1u, seq_q, s.exp_dim).is_ok())) {
+                    if (!(st = devs[r]->op_gemm(*streams[r], *lu_in, *lw.moe_latent_up.buf, *s.moe_out[r],
+                                                {.M = seq_q, .N = h_cnts[r], .K = s.exp_dim, .trans_b = true, .alpha = lw.moe_latent_up.tensor_scale, .b_dtype = lw.moe_latent_up.dtype, .reuse_a_preq = (lw.moe_routed_norm.buf != nullptr)}))) return st;
+                    if (!(st = devs[r]->op_add(*streams[r], *s.shexp_out[r], *s.moe_out[r], *s.shexp_out[r],
+                                               {.count = seq_q * h_cnts[r], .dst_stride = H, .src_stride = h_cnts[r], .dst_col_off = h_offs[r]}))) return st;
+                }
+                s.moe_out[r] = s.shexp_out[r];
+            } else {
+                auto tmp_half = m.ensure_scratch(*devs[r], scs[r]->down, static_cast<std::size_t>(seq_q) * h_cnts[r] * sizeof(float));
+                if (!tmp_half) return tmp_half.status();
+                if (!(st = devs[r]->fill_zero(*streams[r], *s.moe_out[r], 0, h_bytes))) return st;
+                if (!(st = devs[r]->op_gemm(*streams[r], *lu_in, *lw.moe_latent_up.buf, **tmp_half,
+                                            {.M = seq_q, .N = h_cnts[r], .K = s.exp_dim, .trans_b = true, .alpha = lw.moe_latent_up.tensor_scale, .b_dtype = lw.moe_latent_up.dtype}))) return st;
+                if (!(st = devs[r]->op_add(*streams[r], *s.moe_out[r], **tmp_half, *s.moe_out[r],
+                                           {.count = seq_q * h_cnts[r], .dst_stride = H, .src_stride = h_cnts[r], .dst_col_off = h_offs[r]}))) return st;
+            }
+        }
+        const bool fuse_ffn_shc = (m.cfg_.is_hc() && m.cfg_.hc_static && !s.lws[0]->post_ffn_norm.buf);
+        if (!fuse_ffn_shc) {
+            if (!(st = all_reduce_sum(*s.moe_out[0], *s.moe_out[1], seq_q * H, h_bytes))) return st;
+        }
+        down_b[0] = s.moe_out[0];
+        down_b[1] = s.moe_out[1];
+        return Status::ok();
+    }
+
+    // Non-latent MoE (Qwen4): run unfused FF-split shexp (M > 1) on both GPUs, then 1 SINGLE P2P AllReduce.
+    Status run_ep_moe_unfused_shexp(EpMoeState& s, BufferPtr ffn_norm_b[2], BufferPtr down_b[2]) {
+        Status st = Status::ok();
+        if (s.has_shexp && !s.shexp_fused) {
+            for (int r = 0; r < 2; ++r) {
+                auto& lw = *s.lws[r];
+                const uint32_t sff = lw.tp_shexp_ffn_dim;
+                BufferPtr su, sa, so;
+                if (!(st = ensure_shexp_scratch(r, sff, su, sa, so))) return st;
+                if (s.shexp_gated) {
+                    const std::size_t sff_b = static_cast<std::size_t>(seq_q) * sff * sizeof(float);
+                    auto sg = m.ensure_scratch(*devs[r], scs[r]->shexp_gate, sff_b);
+                    if (!sg) return sg.status();
+                    if (!(st = devs[r]->op_gemm(*streams[r], *ffn_norm_b[r], *lw.shexp_gate.buf, **sg,
+                                                {.M = seq_q, .N = sff, .K = H, .trans_b = true, .alpha = lw.shexp_gate.tensor_scale, .b_dtype = lw.shexp_gate.dtype}))) return st;
+                    if (!(st = devs[r]->op_gemm(*streams[r], *ffn_norm_b[r], *lw.shexp_up.buf, *su,
+                                                {.M = seq_q, .N = sff, .K = H, .trans_b = true, .alpha = lw.shexp_up.tensor_scale, .b_dtype = lw.shexp_up.dtype, .reuse_a_preq = true}))) return st;
+                    if (!(st = devs[r]->op_silu_mul(*streams[r], **sg, *su, *sa, {.count = seq_q * sff, .gelu = m.cfg_.use_gelu}))) return st;
+                } else {
+                    if (!(st = devs[r]->op_gemm(*streams[r], *ffn_norm_b[r], *lw.shexp_up.buf, *su,
+                                                {.M = seq_q, .N = sff, .K = H, .trans_b = true, .alpha = lw.shexp_up.tensor_scale, .b_dtype = lw.shexp_up.dtype, .reuse_a_preq = true}))) return st;
+                    if (!(st = m.run_relu_clamp_sqr(*devs[r], *su, *sa, seq_q * sff))) return st;
+                }
+                if (!(st = devs[r]->op_gemm(*streams[r], *sa, *lw.shexp_down.buf, *so,
+                                            {.M = seq_q, .N = H, .K = sff, .trans_b = true, .alpha = lw.shexp_down.tensor_scale, .b_dtype = lw.shexp_down.dtype}))) return st;
+                if (lw.shexp_gate_inp.buf) {
+                    auto sc = m.ensure_scratch(*devs[r], scs[r]->shexp_sg, static_cast<std::size_t>(seq_q) * sizeof(float));
+                    if (!sc) return sc.status();
+                    if (!(st = devs[r]->op_gemm(*streams[r], *ffn_norm_b[r], *lw.shexp_gate_inp.buf, **sc,
+                                                {.M = seq_q, .N = 1u, .K = H, .trans_b = true, .alpha = lw.shexp_gate_inp.tensor_scale, .b_dtype = lw.shexp_gate_inp.dtype}))) return st;
+                    if (!(st = devs[r]->op_sigmoid_mul(*streams[r], **sc, *so, {.rows = seq_q, .cols = H, .scalar_gate = true}))) return st;
+                }
+                if (!(st = devs[r]->op_add(*streams[r], *s.moe_out[r], *so, *s.moe_out[r], {.count = seq_q * H}))) return st;
+            }
+        }
+        const bool fuse_ffn_dhc = (m.cfg_.is_hc() && !m.cfg_.hc_static && !s.lws[0]->post_ffn_norm.buf &&
+                                   seq_q <= 8u && s.l + 1u < m.cfg_.num_layers &&
+                                   !m.layers_[s.l + 1u].ple.active && m.layers_[s.l + 1u].hc_attn.norm.buf != nullptr);
+        if (!fuse_ffn_dhc) {
+            if (!(st = all_reduce_sum(*s.moe_out[0], *s.moe_out[1], seq_q * H, h_bytes))) return st;
+        }
+        down_b[0] = s.moe_out[0];
+        down_b[1] = s.moe_out[1];
+        return Status::ok();
+    }
+
+    Status run_ep_moe_ffn(uint32_t l, BufferPtr ffn_norm_b[2], BufferPtr shortcut_b[2], BufferPtr down_b[2]) {
+        EpMoeState s{};
+        s.l = l;
+        s.lws[0] = &m.layers_[l];
+        s.lws[1] = &m.tp_peer_layers_[l];
+        s.E = m.cfg_.num_experts;
+        s.K_top = m.cfg_.num_experts_per_tok;
+        s.is_latent_moe = (m.cfg_.moe_latent_size > 0 && s.lws[0]->moe_latent_down.buf && s.lws[0]->moe_latent_up.buf);
+        s.exp_dim = s.is_latent_moe ? m.cfg_.moe_latent_size : H;
+        s.exp_bytes_tok = static_cast<std::size_t>(seq_q) * s.exp_dim * sizeof(float);
+        s.has_shexp = (s.lws[0]->shexp_up.buf && s.lws[0]->shexp_down.buf);
+        s.shexp_gated = (s.lws[0]->shexp_gate.buf != nullptr);
+
+        const bool use_cputail_gpu = m.tp_cputail_active_ && m.cputail_armed_ && seq_q <= 8u && s.lws[0]->zc_moe_slot_map != nullptr;
+        const bool use_host_moe = !m.tp_zc_moe_active_ && !use_cputail_gpu && s.lws[0]->host_moe_up_exps.valid() && s.lws[0]->host_moe_down_exps.valid();
+
+        Status st = Status::ok();
+        for (int r = 0; r < 2; ++r) {
+            auto& lw = *s.lws[r];
             Buffer& routed_in = shortcut_b[r] ? *shortcut_b[r] : *ffn_norm_b[r];
-            auto rl = m.ensure_scratch(*devs[r], scs[r]->moe_logits, static_cast<std::size_t>(seq_q) * E * sizeof(float));
+            auto rl = m.ensure_scratch(*devs[r], scs[r]->moe_logits, static_cast<std::size_t>(seq_q) * s.E * sizeof(float));
             auto mo = m.ensure_scratch(*devs[r], scs[r]->moe_out, h_bytes);
             if (!rl || !mo) return Status::out_of_memory("TP=2 MoE scratch failed");
-            r_logits[r] = *rl;
-            moe_out[r]  = *mo;
-            const bool use_cputail_gpu = m.tp_cputail_active_ && m.cputail_armed_ && seq_q <= 8u && lws[0]->zc_moe_slot_map != nullptr;
-            const bool use_host_moe = !m.tp_zc_moe_active_ && !use_cputail_gpu && lws[0]->host_moe_up_exps.valid() && lws[0]->host_moe_down_exps.valid();
+            s.r_logits[r] = *rl;
+            s.moe_out[r]  = *mo;
             if (r == 0 || !use_host_moe) {
-                if (!(st = devs[r]->op_gemm(*streams[r], routed_in, *lw.moe_router.buf, *r_logits[r],
-                                            {.M = seq_q, .N = E, .K = H, .trans_b = true, .alpha = lw.moe_router.tensor_scale, .b_dtype = lw.moe_router.dtype}))) return st;
+                if (!(st = devs[r]->op_gemm(*streams[r], routed_in, *lw.moe_router.buf, *s.r_logits[r],
+                                            {.M = seq_q, .N = s.E, .K = H, .trans_b = true, .alpha = lw.moe_router.tensor_scale, .b_dtype = lw.moe_router.dtype}))) return st;
             }
-            if (is_latent_moe) {
-                auto li = m.ensure_scratch(*devs[r], scs[r]->moe_latent, exp_bytes_tok);
-                auto lo = m.ensure_scratch(*devs[r], scs[r]->moe_latent_out, exp_bytes_tok);
+            if (s.is_latent_moe) {
+                auto li = m.ensure_scratch(*devs[r], scs[r]->moe_latent, s.exp_bytes_tok);
+                auto lo = m.ensure_scratch(*devs[r], scs[r]->moe_latent_out, s.exp_bytes_tok);
                 if (!li || !lo) return Status::out_of_memory("TP=2 latent MoE scratch failed");
-                lat_in[r] = *li;
-                lat_out[r] = *lo;
-                if (!(st = devs[r]->op_gemm(*streams[r], routed_in, *lw.moe_latent_down.buf, *lat_in[r],
-                                            {.M = seq_q, .N = exp_dim, .K = H, .trans_b = true, .alpha = lw.moe_latent_down.tensor_scale, .b_dtype = lw.moe_latent_down.dtype, .reuse_a_preq = true}))) return st;
+                s.lat_in[r] = *li;
+                s.lat_out[r] = *lo;
+                if (!(st = devs[r]->op_gemm(*streams[r], routed_in, *lw.moe_latent_down.buf, *s.lat_in[r],
+                                            {.M = seq_q, .N = s.exp_dim, .K = H, .trans_b = true, .alpha = lw.moe_latent_down.tensor_scale, .b_dtype = lw.moe_latent_down.dtype, .reuse_a_preq = true}))) return st;
             }
         }
         tp_mark(tp_moe_rtr_ms);
 
-        bool shexp_fused = false;
-        bool shexp_async = false;
-        bool shexp_aux_active[2] = {false, false};
-        BufferPtr shexp_out[2];
-
-        const bool use_cputail_gpu = m.tp_cputail_active_ && m.cputail_armed_ && seq_q <= 8u && lws[0]->zc_moe_slot_map != nullptr;
-        if (!m.tp_zc_moe_active_ && !use_cputail_gpu && lws[0]->host_moe_up_exps.valid() && lws[0]->host_moe_down_exps.valid()) {
-            // Regime 2 (NemoChonk): D2H router+latent from GPU0, overlap half-shexp on BOTH GPUs, run synchronized 2-GPU + 32-core CPU MoE!
-            const std::size_t rl_bytes = static_cast<std::size_t>(seq_q) * E * sizeof(float);
-            auto ensure_pin = [&](BufferPtr& slot, std::size_t bytes) -> float* {
-                if (!slot || slot->size_bytes() < bytes) {
-                    auto p = dev0.allocate(bytes, MemDomain::HostPinned);
-                    if (p && (*p)->host_ptr()) slot = std::move(*p);
-                }
-                return (slot && slot->host_ptr()) ? static_cast<float*>(slot->host_ptr()) : nullptr;
-            };
-            float* rl_ptr  = ensure_pin(sc0.moe_rl_pin[0], rl_bytes);
-            float* lat_ptr = ensure_pin(sc0.moe_lat_pin[0], exp_bytes_tok);
-            float* out_ptr = ensure_pin(sc0.moe_out_pin[0], exp_bytes_tok);
-            std::vector<float> rl_fb, lat_fb, out_fb;
-            if (!rl_ptr)  { rl_fb.resize(static_cast<std::size_t>(seq_q) * E); rl_ptr = rl_fb.data(); }
-            if (!lat_ptr) { lat_fb.resize(static_cast<std::size_t>(seq_q) * exp_dim); lat_ptr = lat_fb.data(); }
-            if (!out_ptr) { out_fb.resize(static_cast<std::size_t>(seq_q) * exp_dim, 0.0f); out_ptr = out_fb.data(); }
-
-            Buffer* ein0 = is_latent_moe ? lat_in[0].get()  : (shortcut_b[0] ? shortcut_b[0].get() : ffn_norm_b[0].get());
-            Buffer* ein1 = is_latent_moe ? lat_in[1].get()  : (shortcut_b[1] ? shortcut_b[1].get() : ffn_norm_b[1].get());
-            Buffer* eout0 = is_latent_moe ? lat_out[0].get() : moe_out[0].get();
-            Buffer* eout1 = is_latent_moe ? lat_out[1].get() : moe_out[1].get();
-
-            // Enqueue GPU1 shared expert FIRST so GPU1 runs concurrently while GPU0 completes D2H!
-            auto launch_shexp_rank = [&](int r) -> Status {
-                const uint32_t sff = lws[r]->tp_shexp_ffn_dim;
-                const std::size_t sff_b = static_cast<std::size_t>(seq_q) * sff * sizeof(float);
-                auto su = m.ensure_scratch(*devs[r], scs[r]->shexp_up, sff_b);
-                auto sa = m.ensure_scratch(*devs[r], scs[r]->shexp_act, sff_b);
-                auto so = m.ensure_scratch(*devs[r], scs[r]->shexp_out, h_bytes);
-                if (!su || !sa || !so) return Status::out_of_memory("TP=2 shexp scratch failed");
-                shexp_out[r] = *so;
-                if (Status s = devs[r]->op_gemm(*streams[r], *ffn_norm_b[r], *lws[r]->shexp_up.buf, **su,
-                                                {.M = seq_q, .N = sff, .K = H, .trans_b = true, .alpha = lws[r]->shexp_up.tensor_scale, .b_dtype = lws[r]->shexp_up.dtype, .reuse_a_preq = true}); !s) return s;
-                if (Status s = m.run_relu_clamp_sqr(*devs[r], **su, **sa, seq_q * sff); !s) return s;
-                return devs[r]->op_gemm(*streams[r], **sa, *lws[r]->shexp_down.buf, *shexp_out[r],
-                                        {.M = seq_q, .N = H, .K = sff, .trans_b = true, .alpha = lws[r]->shexp_down.tensor_scale, .b_dtype = lws[r]->shexp_down.dtype});
-            };
-            if (has_shexp && !shexp_gated) {
-                shexp_async = true;
-                if (!(st = launch_shexp_rank(1))) return st;
-            }
-
-            Timer d2h_t;
-            if (!(st = dev0.copy_from_device_async(s0, rl_ptr, *r_logits[0], 0, rl_bytes))) return st;
-            if (!(st = dev0.copy_from_device_async(s0, lat_ptr, *ein0, 0, exp_bytes_tok))) return st;
-            if (!(st = s0.synchronize())) return st;
-            if (m.profile_moe_) m.prof_d2h_ms_ += d2h_t.elapsed_ms();
-
-            if (shexp_async) {
-                if (!(st = launch_shexp_rank(0))) return st;
-            }
-
-            const uint32_t total_ff = lws[0]->layer_moe_ffn_dim + lws[1]->layer_moe_ffn_dim;
-            if (!(st = m.run_hybrid_moe_tp2(l, *ein0, *ein1, *eout0, *eout1,
-                                          lat_ptr, rl_ptr, out_ptr, seq_q, exp_dim, total_ff))) return st;
+        if (use_host_moe) {
+            if (!(st = run_ep_moe_regime2_host(s, ffn_norm_b, shortcut_b))) return st;
         } else {
-            // Regime 1 (All-in-VRAM — Qwen4) OR Zero-Copy / Zero-Sync CPU-Tail Regime 2 (NemoChonk): 100% on-GPU MoE!
-            const bool zc_layer = (m.tp_zc_moe_active_ && lws[0]->zc_moe_slot_map != nullptr);
-            const bool ct_layer = use_cputail_gpu;
-            const bool pooled_layer = zc_layer || ct_layer;
-            const bool is_non_gated = pooled_layer || (!lws[0]->moe_gate_exps.buf && lws[0]->moe_up_exps.buf && lws[0]->moe_down_exps.buf);
-            void* ct_slot0 = nullptr;
-            uint32_t* ct_dseq0 = nullptr;
-            if (ct_layer) {
-                const uint32_t ord = lws[0]->moe_layer_ordinal;
-                ct_slot0 = static_cast<CpuTailLayerSlot*>(m.cputail_ring_buf_->native_handle()) + ord;
-                ct_dseq0 = static_cast<uint32_t*>(m.cputail_dseq_buf_->native_handle()) + static_cast<std::size_t>(ord) * 2u;
-            }
-            for (int r = 0; r < 2; ++r) {
-                auto& lw = *lws[r];
-                const uint32_t ff = lw.layer_moe_ffn_dim;
-                const uint32_t sff = lw.tp_shexp_ffn_dim;
-                Buffer* ein = is_latent_moe ? lat_in[r].get() : (shortcut_b[r] ? shortcut_b[r].get() : ffn_norm_b[r].get());
-                Buffer* eout = is_latent_moe ? lat_out[r].get() : moe_out[r].get();
-
-                if (is_non_gated) {
-                    GpuExpertCache* gc = pooled_layer ? m.gpu_cache_for(devs[r]) : nullptr;
-                    const DType up_dt = pooled_layer ? gc->up_dtype : lw.moe_up_exps.dtype;
-                    const DType dn_dt = pooled_layer ? gc->down_dtype : lw.moe_down_exps.dtype;
-                    const Buffer& up_buf = pooled_layer ? *gc->up_buf : *lw.moe_up_exps.buf;
-                    const Buffer& dn_buf = pooled_layer ? *gc->down_buf : *lw.moe_down_exps.buf;
-                    const MoeFusedParams mp{
-                        .M = seq_q, .H = exp_dim, .FF = ff, .num_experts = E, .top_k = K_top,
-                        .norm_topk_prob = m.cfg_.norm_topk_prob, .gelu = false,
-                        .gate_dtype = up_dt, .up_dtype = up_dt, .down_dtype = dn_dt,
-                        .non_gated = true, .relu_clamp = m.cfg_.relu_clamp,
-                        .sigmoid_gating = m.cfg_.expert_gating_sigmoid,
-                        .router_bias_on_logits = m.cfg_.router_bias_on_logits,
-                        .weights_scale = m.cfg_.expert_weights_scale,
-                        .skip_neg_slots = ct_layer,
-                        .split_mxfp4 = (pooled_layer && gc && gc->split_mxfp4),
-                    };
-                    uint32_t* ct_hits0 = (ct_layer && r == 0 && m.cputail_hits_buf_)
-                        ? (static_cast<uint32_t*>(m.cputail_hits_buf_->native_handle()) + static_cast<std::size_t>(l) * E)
-                        : nullptr;
-                    // 2-stream overlap for NemoChonk latent MoE: fork aux_stream right before MoE (ffn_norm_b is ready!),
-                    // enqueue longer MoE arm FIRST on streams[r] (q=1), then enqueue shexp_up->relu_clamp_sqr->shexp_down
-                    // on aux_stream (q=2) so 100% of shexp (~53us/layer) overlaps with MoE + cputail + P2P AR+RMSNorm!
-                    Stream* sh_stream = streams[r];
-                    const bool want_lat_shexp = (is_latent_moe && has_shexp && !shexp_gated);
-                    BufferPtr sh_su, sh_sa;
-                    if (want_lat_shexp) {
-                        const std::size_t sff_b = static_cast<std::size_t>(seq_q) * sff * sizeof(float);
-                        auto su = m.ensure_scratch(*devs[r], scs[r]->shexp_up, sff_b);
-                        auto sa = m.ensure_scratch(*devs[r], scs[r]->shexp_act, sff_b);
-                        auto so = m.ensure_scratch(*devs[r], scs[r]->shexp_out, h_bytes);
-                        if (!su || !sa || !so) return Status::out_of_memory("TP=2 zc shexp scratch failed");
-                        sh_su = *su;
-                        sh_sa = *sa;
-                        shexp_out[r] = *so;
-                        if (seq_q <= 8u && devs[r]->aux_stream() && devs[r]->fork_aux_stream().is_ok()) {
-                            sh_stream = devs[r]->aux_stream();
-                            shexp_aux_active[r] = true;
-                        }
-                    }
-                    if (!(st = devs[r]->op_moe_fused_ffn(*streams[r], *ein, *r_logits[r],
-                                                         up_buf, up_buf, dn_buf, *eout, mp,
-                                                         nullptr, nullptr, nullptr, nullptr,
-                                                         lw.moe_exp_probs_b.buf.get(),
-                                                         pooled_layer ? lw.zc_moe_slot_map.get() : nullptr,
-                                                         zc_layer ? m.zc_host_up_buf_[r].get() : nullptr,
-                                                         zc_layer ? m.zc_host_down_buf_[r].get() : nullptr,
-                                                         (ct_layer && r == 0) ? ct_slot0 : nullptr,
-                                                         (ct_layer && r == 0) ? ct_dseq0 : nullptr,
-                                                         ct_hits0))) return st;
-                    if (want_lat_shexp) {
-                        if (!(st = devs[r]->op_gemm(*sh_stream, *ffn_norm_b[r], *lw.shexp_up.buf, *sh_su,
-                                                    {.M = seq_q, .N = sff, .K = H, .trans_b = true, .alpha = lw.shexp_up.tensor_scale, .b_dtype = lw.shexp_up.dtype, .reuse_a_preq = true}))) return st;
-                        if (shexp_aux_active[r]) {
-                            if (!(st = devs[r]->op_relu_clamp_sqr(*sh_stream, *sh_su, *sh_sa, seq_q * sff, m.cfg_.relu_clamp))) return st;
-                        } else {
-                            if (!(st = m.run_relu_clamp_sqr(*devs[r], *sh_su, *sh_sa, seq_q * sff))) return st;
-                        }
-                        if (!(st = devs[r]->op_gemm(*sh_stream, *sh_sa, *lw.shexp_down.buf, *shexp_out[r],
-                                                    {.M = seq_q, .N = H, .K = sff, .trans_b = true, .alpha = lw.shexp_down.tensor_scale, .b_dtype = lw.shexp_down.dtype, .reuse_a_preq = true}))) return st;
-                        if (r == 1) shexp_async = true;
-                    }
-                } else {
-                    const bool can_fuse_sh =
-                        (seq_q <= 8u) && !is_latent_moe && !shortcut_b[r] &&
-                        has_shexp && shexp_gated &&
-                        lw.shexp_gate.dtype == DType::Q8_0 && lw.shexp_up.dtype == DType::Q8_0 && lw.shexp_down.dtype == DType::Q8_0 &&
-                        sff > 0u && sff <= 1024u && (sff & 31u) == 0u && (H & 31u) == 0u &&
-                        (!lw.shexp_gate_inp.buf || lw.shexp_gate_inp.dtype == DType::F32);
-                    if (can_fuse_sh) {
-                        const MoeFusedParams mp{
-                            .M = seq_q, .H = H, .FF = ff, .num_experts = E, .top_k = K_top,
-                            .norm_topk_prob = m.cfg_.norm_topk_prob, .gelu = m.cfg_.use_gelu,
-                            .gate_dtype = lw.moe_gate_exps.dtype, .up_dtype = lw.moe_up_exps.dtype, .down_dtype = lw.moe_down_exps.dtype,
-                            .shexp_ff = sff, .shexp_dtype = lw.shexp_gate.dtype,
-                        };
-                        if (!(st = devs[r]->op_moe_fused_ffn(*streams[r], *ein, *r_logits[r],
-                                                             *lw.moe_gate_exps.buf, *lw.moe_up_exps.buf,
-                                                             *lw.moe_down_exps.buf, *eout, mp,
-                                                             lw.shexp_gate.buf.get(), lw.shexp_up.buf.get(),
-                                                             lw.shexp_down.buf.get(), lw.shexp_gate_inp.buf.get()))) return st;
-                        if (r == 1) shexp_fused = true;
-                    } else {
-                        const MoeFusedParams mp{
-                            .M = seq_q, .H = exp_dim, .FF = ff, .num_experts = E, .top_k = K_top,
-                            .norm_topk_prob = m.cfg_.norm_topk_prob, .gelu = m.cfg_.use_gelu,
-                            .gate_dtype = lw.moe_gate_exps.dtype, .up_dtype = lw.moe_up_exps.dtype, .down_dtype = lw.moe_down_exps.dtype,
-                        };
-                        if (!(st = devs[r]->op_moe_fused_ffn(*streams[r], *ein, *r_logits[r],
-                                                             *lw.moe_gate_exps.buf, *lw.moe_up_exps.buf,
-                                                             *lw.moe_down_exps.buf, *eout, mp))) return st;
-                    }
-                }
-            }
-            if (ct_layer) {
-                Buffer* eout0 = is_latent_moe ? lat_out[0].get() : moe_out[0].get();
-                if (!(st = dev0.op_cputail_merge_add(s0, ct_slot0, ct_dseq0, *eout0, seq_q * exp_dim))) return st;
-            }
-            m.stats_.moe_expert_dispatches += static_cast<uint64_t>(seq_q) * K_top;
+            if (!(st = run_ep_moe_on_gpu(s, ffn_norm_b, shortcut_b, use_cputail_gpu))) return st;
         }
         tp_mark(tp_moe_ffn_ms);
 
-        // Latent MoE: Fused P2P AllReduce+RMSNorm+Q8_1 -> HALF row-split latent_up -> 1 P2P AllReduce H!
-        if (is_latent_moe) {
-            BufferPtr lat_norm[2];
-            bool fused_lat_norm = false;
-            if (lws[0]->moe_routed_norm.buf && seq_q <= 8u && exp_dim <= 2048u && (exp_dim & 31u) == 0u) {
-                auto ln0 = m.ensure_scratch(dev0, sc0.moe_latent_norm, exp_bytes_tok);
-                auto ln1 = m.ensure_scratch(dev1, sc1.moe_latent_norm, exp_bytes_tok);
-                if (ln0 && ln1) {
-                    Status fst = dev0.op_allreduce_rmsnorm_q8_peer_pair(
-                        dev1, *lat_out[0], *lat_out[1],
-                        *lws[0]->moe_routed_norm.buf, *lws[1]->moe_routed_norm.buf,
-                        **ln0, **ln1, seq_q, exp_dim,
-                        m.cfg_.rms_norm_eps, m.cfg_.rms_norm_add_one, true);
-                    if (fst) {
-                        lat_norm[0] = *ln0;
-                        lat_norm[1] = *ln1;
-                        fused_lat_norm = true;
-                        ++m.stats_.all_reduce_collectives;
-                        m.stats_.cross_device_bytes += exp_bytes_tok * 2u;
-                    }
-                }
-            }
-            if (!fused_lat_norm) {
-                if (!(st = all_reduce_sum(*lat_out[0], *lat_out[1], seq_q * exp_dim, exp_bytes_tok))) return st;
-            }
-
-            const uint32_t h0 = H / 2u;
-            const uint32_t h_cnts[2] = {h0, H - h0};
-            const uint32_t h_offs[2] = {0u, h0};
-            for (int r = 0; r < 2; ++r) {
-                auto& lw = *lws[r];
-                Buffer* lu_in = lat_out[r].get();
-                if (fused_lat_norm) {
-                    lu_in = lat_norm[r].get();
-                } else if (lw.moe_routed_norm.buf) {
-                    auto ln = m.ensure_scratch(*devs[r], scs[r]->moe_latent_norm, exp_bytes_tok);
-                    if (!ln) return ln.status();
-                    if (!(st = devs[r]->op_rmsnorm(*streams[r], *lat_out[r], *lw.moe_routed_norm.buf, **ln,
-                                                   {.rows = seq_q, .cols = exp_dim, .eps = m.cfg_.rms_norm_eps, .add_one = m.cfg_.rms_norm_add_one}))) return st;
-                    lu_in = ln->get();
-                }
-                if (shexp_aux_active[r]) {
-                    if (!(st = devs[r]->join_aux_stream())) return st;
-                    shexp_aux_active[r] = false;
-                }
-                if (has_shexp && shexp_async) {
-                    const Device::GemmMultiOut lu_out{
-                        lw.moe_latent_up.buf.get(), shexp_out[r].get(),
-                        h_cnts[r], h_offs[r], H, lw.moe_latent_up.dtype, lw.moe_latent_up.tensor_scale, 1.0f};
-                    if (!(seq_q <= 6u && lw.moe_latent_up.dtype == DType::Q8_0 &&
-                          devs[r]->op_gemm_multi(*streams[r], *lu_in, &lu_out, 1u, seq_q, exp_dim).is_ok())) {
-                        if (!(st = devs[r]->op_gemm(*streams[r], *lu_in, *lw.moe_latent_up.buf, *moe_out[r],
-                                                    {.M = seq_q, .N = h_cnts[r], .K = exp_dim, .trans_b = true, .alpha = lw.moe_latent_up.tensor_scale, .b_dtype = lw.moe_latent_up.dtype, .reuse_a_preq = (lw.moe_routed_norm.buf != nullptr)}))) return st;
-                        if (!(st = devs[r]->op_add(*streams[r], *shexp_out[r], *moe_out[r], *shexp_out[r],
-                                                   {.count = seq_q * h_cnts[r], .dst_stride = H, .src_stride = h_cnts[r], .dst_col_off = h_offs[r]}))) return st;
-                    }
-                    moe_out[r] = shexp_out[r];
-                } else {
-                    auto tmp_half = m.ensure_scratch(*devs[r], scs[r]->down, static_cast<std::size_t>(seq_q) * h_cnts[r] * sizeof(float));
-                    if (!tmp_half) return tmp_half.status();
-                    if (!(st = devs[r]->fill_zero(*streams[r], *moe_out[r], 0, h_bytes))) return st;
-                    if (!(st = devs[r]->op_gemm(*streams[r], *lu_in, *lw.moe_latent_up.buf, **tmp_half,
-                                                {.M = seq_q, .N = h_cnts[r], .K = exp_dim, .trans_b = true, .alpha = lw.moe_latent_up.tensor_scale, .b_dtype = lw.moe_latent_up.dtype}))) return st;
-                    if (!(st = devs[r]->op_add(*streams[r], *moe_out[r], **tmp_half, *moe_out[r],
-                                               {.count = seq_q * h_cnts[r], .dst_stride = H, .src_stride = h_cnts[r], .dst_col_off = h_offs[r]}))) return st;
-                }
-            }
-            const bool fuse_ffn_shc = (m.cfg_.is_hc() && m.cfg_.hc_static && !lws[0]->post_ffn_norm.buf);
-            if (!fuse_ffn_shc) {
-                if (!(st = all_reduce_sum(*moe_out[0], *moe_out[1], seq_q * H, h_bytes))) return st;
-            }
-            down_b[0] = moe_out[0];
-            down_b[1] = moe_out[1];
+        if (s.is_latent_moe) {
+            if (!(st = run_ep_moe_latent_up(s, down_b))) return st;
         } else {
-            // Non-latent MoE (Qwen4): run unfused FF-split shexp (M > 1) on both GPUs, then 1 SINGLE P2P AllReduce!
-            if (has_shexp && !shexp_fused) {
-                for (int r = 0; r < 2; ++r) {
-                    auto& lw = *lws[r];
-                    const uint32_t sff = lw.tp_shexp_ffn_dim;
-                    const std::size_t sff_b = static_cast<std::size_t>(seq_q) * sff * sizeof(float);
-                    auto su = m.ensure_scratch(*devs[r], scs[r]->shexp_up, sff_b);
-                    auto sa = m.ensure_scratch(*devs[r], scs[r]->shexp_act, sff_b);
-                    auto so = m.ensure_scratch(*devs[r], scs[r]->shexp_out, h_bytes);
-                    if (!su || !sa || !so) return Status::out_of_memory("TP=2 shexp scratch failed");
-                    if (shexp_gated) {
-                        auto sg = m.ensure_scratch(*devs[r], scs[r]->shexp_gate, sff_b);
-                        if (!sg) return sg.status();
-                        if (!(st = devs[r]->op_gemm(*streams[r], *ffn_norm_b[r], *lw.shexp_gate.buf, **sg,
-                                                    {.M = seq_q, .N = sff, .K = H, .trans_b = true, .alpha = lw.shexp_gate.tensor_scale, .b_dtype = lw.shexp_gate.dtype}))) return st;
-                        if (!(st = devs[r]->op_gemm(*streams[r], *ffn_norm_b[r], *lw.shexp_up.buf, **su,
-                                                    {.M = seq_q, .N = sff, .K = H, .trans_b = true, .alpha = lw.shexp_up.tensor_scale, .b_dtype = lw.shexp_up.dtype, .reuse_a_preq = true}))) return st;
-                        if (!(st = devs[r]->op_silu_mul(*streams[r], **sg, **su, **sa, {.count = seq_q * sff, .gelu = m.cfg_.use_gelu}))) return st;
-                    } else {
-                        if (!(st = devs[r]->op_gemm(*streams[r], *ffn_norm_b[r], *lw.shexp_up.buf, **su,
-                                                    {.M = seq_q, .N = sff, .K = H, .trans_b = true, .alpha = lw.shexp_up.tensor_scale, .b_dtype = lw.shexp_up.dtype, .reuse_a_preq = true}))) return st;
-                        if (!(st = m.run_relu_clamp_sqr(*devs[r], **su, **sa, seq_q * sff))) return st;
-                    }
-                    if (!(st = devs[r]->op_gemm(*streams[r], **sa, *lw.shexp_down.buf, **so,
-                                                {.M = seq_q, .N = H, .K = sff, .trans_b = true, .alpha = lw.shexp_down.tensor_scale, .b_dtype = lw.shexp_down.dtype}))) return st;
-                    if (lw.shexp_gate_inp.buf) {
-                        auto sc = m.ensure_scratch(*devs[r], scs[r]->shexp_sg, static_cast<std::size_t>(seq_q) * sizeof(float));
-                        if (!sc) return sc.status();
-                        if (!(st = devs[r]->op_gemm(*streams[r], *ffn_norm_b[r], *lw.shexp_gate_inp.buf, **sc,
-                                                    {.M = seq_q, .N = 1u, .K = H, .trans_b = true, .alpha = lw.shexp_gate_inp.tensor_scale, .b_dtype = lw.shexp_gate_inp.dtype}))) return st;
-                        if (!(st = devs[r]->op_sigmoid_mul(*streams[r], **sc, **so, {.rows = seq_q, .cols = H, .scalar_gate = true}))) return st;
-                    }
-                    if (!(st = devs[r]->op_add(*streams[r], *moe_out[r], **so, *moe_out[r], {.count = seq_q * H}))) return st;
-                }
-            }
-            const bool fuse_ffn_dhc = (m.cfg_.is_hc() && !m.cfg_.hc_static && !lws[0]->post_ffn_norm.buf &&
-                                       seq_q <= 8u && l + 1u < m.cfg_.num_layers &&
-                                       !m.layers_[l + 1u].ple.active && m.layers_[l + 1u].hc_attn.norm.buf != nullptr);
-            if (!fuse_ffn_dhc) {
-                if (!(st = all_reduce_sum(*moe_out[0], *moe_out[1], seq_q * H, h_bytes))) return st;
-            }
-            down_b[0] = moe_out[0];
-            down_b[1] = moe_out[1];
+            if (!(st = run_ep_moe_unfused_shexp(s, ffn_norm_b, down_b))) return st;
         }
         tp_mark(tp_shexp_ms);
 
