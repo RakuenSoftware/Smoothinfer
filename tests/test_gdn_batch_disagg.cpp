@@ -443,6 +443,102 @@ int main() {
         }
     }
 
+    // 4b. Verify Vulkan op_gdn_step parity (2-V-row/thread SPEC_SHUF16==2 fast128 + snap_ssm + odd hv=35 tail + R=3 aliased SLM)
+    if (si::Device* vk = reg.find_device("vulkan:0")) {
+        struct VkCfg { uint32_t nk, nv, hk, hv, R, T; bool snap; };
+        for (const VkCfg cfg : {VkCfg{2u, 4u, 128u, 128u, 1u, 37u, true},
+                                VkCfg{2u, 4u, 128u, 35u,  1u, 11u, true},
+                                VkCfg{2u, 4u, 64u,  35u,  3u, 13u, false}}) {
+            const uint32_t W = 4u;
+            const uint32_t q_dim = cfg.nk * cfg.hk;
+            const uint32_t v_dim = cfg.nv * cfg.hv;
+            const uint32_t conv_d = (1u + cfg.R) * q_dim + cfg.R * v_dim;
+            const uint32_t qkvz_stride = conv_d + v_dim;
+            const uint32_t ba_stride = cfg.R * cfg.nv + (cfg.R == 1u ? cfg.nv : 0u);
+            si::GdnLayerState st_ref{};
+            st_ref.init(conv_d, W, cfg.nk, cfg.nv, cfg.hk, cfg.hv);
+            std::vector<float> qkvz(static_cast<std::size_t>(cfg.T) * qkvz_stride);
+            std::vector<float> ba(static_cast<std::size_t>(cfg.T) * ba_stride);
+            std::vector<float> alpha_sep(static_cast<std::size_t>(cfg.T) * cfg.nv);
+            std::vector<float> qkv_c(static_cast<std::size_t>(cfg.T) * conv_d), z_c(static_cast<std::size_t>(cfg.T) * v_dim);
+            std::vector<float> b_c(static_cast<std::size_t>(cfg.T) * cfg.R * cfg.nv), a_c(static_cast<std::size_t>(cfg.T) * cfg.nv);
+            for (std::size_t i = 0; i < qkvz.size(); ++i) qkvz[i] = std::sin(static_cast<float>(i + cfg.T * 13u + cfg.hv) * 0.029f) * 0.35f;
+            for (std::size_t i = 0; i < ba.size(); ++i) ba[i] = std::cos(static_cast<float>(i + cfg.T * 5u + cfg.R) * 0.067f) * 0.45f;
+            for (std::size_t i = 0; i < alpha_sep.size(); ++i) alpha_sep[i] = std::sin(static_cast<float>(i + 7u) * 0.053f) * 0.3f;
+            for (uint32_t t = 0; t < cfg.T; ++t) {
+                std::memcpy(qkv_c.data() + t * conv_d, qkvz.data() + t * qkvz_stride, conv_d * sizeof(float));
+                std::memcpy(z_c.data() + t * v_dim, qkvz.data() + t * qkvz_stride + conv_d, v_dim * sizeof(float));
+                std::memcpy(b_c.data() + t * cfg.R * cfg.nv, ba.data() + t * ba_stride, cfg.R * cfg.nv * sizeof(float));
+                if (cfg.R == 1u) std::memcpy(a_c.data() + t * cfg.nv, ba.data() + t * ba_stride + cfg.nv, cfg.nv * sizeof(float));
+                else std::memcpy(a_c.data() + t * cfg.nv, alpha_sep.data() + t * cfg.nv, cfg.nv * sizeof(float));
+            }
+            std::vector<float> cw(static_cast<std::size_t>(conv_d) * W, 0.25f);
+            std::vector<float> alog(cfg.nv, -0.5f), dtb(cfg.nv, 0.1f), nw(cfg.hv, 1.0f);
+            std::vector<float> out_ref(static_cast<std::size_t>(cfg.T) * v_dim, 0.0f);
+            std::vector<float> snap_ssm_ref(cfg.snap ? (static_cast<std::size_t>(cfg.T - 1u) * st_ref.ssm_state.size()) : 0u);
+            for (uint32_t t = 0; t < cfg.T; ++t) {
+                si::GdnStepInputs gin{};
+                gin.seq_len = 1u; gin.qkv = qkv_c.data() + static_cast<std::size_t>(t) * conv_d;
+                gin.conv_weight = cw.data(); gin.alpha = a_c.data() + static_cast<std::size_t>(t) * cfg.nv;
+                gin.a_log = alog.data(); gin.dt_bias = dtb.data(); gin.a_is_neg_exp = true;
+                gin.beta_in = b_c.data() + static_cast<std::size_t>(t) * cfg.R * cfg.nv;
+                gin.z_gate = z_c.data() + static_cast<std::size_t>(t) * v_dim;
+                gin.norm_weight = nw.data(); gin.norm_eps = 1e-6f;
+                gin.sigmoid_gate = (cfg.R == 1u); gin.householder_count = cfg.R;
+                si::gdn_step_sequential_f32(st_ref, gin, out_ref.data() + static_cast<std::size_t>(t) * v_dim);
+                if (cfg.snap && (t + 1u < cfg.T)) {
+                    std::memcpy(snap_ssm_ref.data() + static_cast<std::size_t>(t) * st_ref.ssm_state.size(),
+                                st_ref.ssm_state.data(), st_ref.ssm_state.size() * sizeof(float));
+                }
+            }
+            auto b_qkvz = *vk->allocate(qkvz.size() * 4), b_ba = *vk->allocate(ba.size() * 4);
+            auto b_asep = *vk->allocate(alpha_sep.size() * 4);
+            auto b_cw = *vk->allocate(cw.size() * 4), b_al = *vk->allocate(alog.size() * 4);
+            auto b_dt = *vk->allocate(dtb.size() * 4), b_nw = *vk->allocate(nw.size() * 4);
+            auto b_cs = *vk->allocate(st_ref.conv_state.size() * 4), b_ss = *vk->allocate(st_ref.ssm_state.size() * 4);
+            auto b_out = *vk->allocate(out_ref.size() * 4);
+            si::BufferPtr b_snap = cfg.snap ? *vk->allocate(snap_ssm_ref.size() * 4) : si::BufferPtr{};
+            (void)vk->copy_to_device(*b_qkvz, 0, qkvz.data(), qkvz.size() * 4);
+            (void)vk->copy_to_device(*b_ba, 0, ba.data(), ba.size() * 4);
+            (void)vk->copy_to_device(*b_asep, 0, alpha_sep.data(), alpha_sep.size() * 4);
+            (void)vk->copy_to_device(*b_cw, 0, cw.data(), cw.size() * 4);
+            (void)vk->copy_to_device(*b_al, 0, alog.data(), alog.size() * 4);
+            (void)vk->copy_to_device(*b_dt, 0, dtb.data(), dtb.size() * 4);
+            (void)vk->copy_to_device(*b_nw, 0, nw.data(), nw.size() * 4);
+            (void)vk->fill_zero(vk->default_stream(), *b_cs, 0, st_ref.conv_state.size() * 4);
+            (void)vk->fill_zero(vk->default_stream(), *b_ss, 0, st_ref.ssm_state.size() * 4);
+            const si::GdnGpuParams gp{
+                .seq_len = cfg.T, .conv_dim = conv_d, .conv_kernel = W,
+                .n_k_heads = cfg.nk, .n_v_heads = cfg.nv, .head_k_dim = cfg.hk, .head_v_dim = cfg.hv,
+                .qkvz_stride = qkvz_stride, .ba_stride = ba_stride,
+                .norm_eps = 1e-6f, .a_is_neg_exp = true, .sigmoid_gate = (cfg.R == 1u),
+                .householder_count = cfg.R,
+            };
+            si::Status vk_st = vk->op_gdn_step(vk->default_stream(), *b_qkvz, nullptr, *b_ba,
+                                               (cfg.R > 1u) ? b_asep.get() : nullptr,
+                                               *b_cw, b_al.get(), b_dt.get(), b_nw.get(),
+                                               *b_cs, *b_ss, *b_out, gp, nullptr, b_snap.get());
+            if (vk_st.code() == si::StatusCode::Unimplemented) continue;
+            check(vk_st.is_ok(), "vulkan op_gdn_step ok");
+            std::vector<float> out_got(out_ref.size()), ss_got(st_ref.ssm_state.size());
+            (void)vk->copy_from_device(out_got.data(), *b_out, 0, out_got.size() * 4);
+            (void)vk->copy_from_device(ss_got.data(), *b_ss, 0, ss_got.size() * 4);
+            float max_od = 0.0f, max_sd = 0.0f, max_snap = 0.0f;
+            for (std::size_t i = 0; i < out_ref.size(); ++i) max_od = std::max(max_od, std::fabs(out_ref[i] - out_got[i]));
+            for (std::size_t i = 0; i < ss_got.size(); ++i) max_sd = std::max(max_sd, std::fabs(st_ref.ssm_state[i] - ss_got[i]));
+            if (cfg.snap && b_snap) {
+                std::vector<float> snap_got(snap_ssm_ref.size());
+                (void)vk->copy_from_device(snap_got.data(), *b_snap, 0, snap_got.size() * 4);
+                for (std::size_t i = 0; i < snap_got.size(); ++i) {
+                    max_snap = std::max(max_snap, std::fabs(snap_ssm_ref[i] - snap_got[i]));
+                }
+            }
+            std::printf("  [Vulkan op_gdn_step R=%u hk=%u hv=%u T=%u] out=%.2e state=%.2e snap=%.2e\n",
+                        cfg.R, cfg.hk, cfg.hv, cfg.T, max_od, max_sd, max_snap);
+            check(max_od < 1e-4f && max_sd < 1e-4f && max_snap < 1e-4f, "vulkan op_gdn_step parity");
+        }
+    }
+
     // 5. Independent scalar-reference parity for SIMD conv1d SiLU + output norm/gate
     //    (covers non-SIMD-multiple hk=19/hv=35 tails, W=4 fast path & W=3+bias, SiLU & sigmoid,
     //    gate_before_norm=false/true, and extreme +/-120 inputs for clamp/NaN safety).
