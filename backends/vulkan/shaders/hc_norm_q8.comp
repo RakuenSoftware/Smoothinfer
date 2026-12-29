@@ -3,19 +3,24 @@
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_KHR_shader_subgroup_shuffle : require
 
-// Fused Hyper-Connection prev_write + RMSNorm + Planar Q8_1 Quantizer (128-bit vec4, SIMD8/16/32/64 safe):
-// - Eliminates the standalone f32_to_q8_1 dispatch + GPU barrier + 162 MB hc_n DRAM re-read before W_down_inj.
-// - Each 8-lane group (lane8 = tid & 7) owns 8 contiguous vec4s = 1 exact 32-element Q8_1 slab (requires H % 32 == 0).
-// - Grid = (tokens * hc, 1, 1), local_size_x = 256 (32 slabs/pass; H <= 2048 fits in 2 register-resident vec4s).
+// Fused Hyper-Connection Q8_1 Normalization & Split-Gate Shaders (SIMD8/16/32/64 safe):
+// - SPEC_MODE == 0 (hc_norm_q8): fused prev_write + RMSNorm + Planar Q8_1 Quantizer (128-bit vec4).
+//     Grid = (tokens * hc, 1, 1), local_size_x = 256 (H % 32 == 0).
+// - SPEC_MODE == 1 (hc_split_gate_q8): fused /HC + SiLU + Planar Q8_1 Quantizer (Lo -> Aq/Ad) +
+//     2*sigmoid (Inj -> N4/Inj), eliminating standalone hc_split_gate + f32_to_q8_1 + hc_lo DRAM round-trip.
+//     Grid = (tokens, 1, 1), local_size_x = 256 (LR % 32 == 0; bindings: 0=LoInj(f32), 4=Inj(out), 5=Aq, 6=Ad).
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(constant_id = 0) const uint SPEC_MODE = 0u;
 
 layout(set = 0, binding = 0) readonly  buffer BufA   { vec4  A4[]; };
 layout(set = 0, binding = 1) readonly  buffer BufW   { vec4  W4[]; };
 layout(set = 0, binding = 2)           buffer BufH   { vec4  H4[]; };
 layout(set = 0, binding = 3) writeonly buffer BufN   { vec4  N4[]; };
-layout(set = 0, binding = 4) readonly  buffer BufInj { float Inj[]; };
+layout(set = 0, binding = 4)           buffer BufInj { float Inj[]; };
 layout(set = 0, binding = 5) writeonly buffer BufAq  { uint  Aq[]; };
 layout(set = 0, binding = 6) writeonly buffer BufAd  { float Ad[]; };
+// Alias for scalar reads of LoInj in SPEC_MODE == 1 (handles odd HC where LR + HC is not 4-aligned).
+layout(set = 0, binding = 0) readonly  buffer BufAf  { float Af[]; };
 
 layout(push_constant) uniform Push {
     uint  tokens;
@@ -29,8 +34,7 @@ layout(push_constant) uniform Push {
 #define SI_VK_WG_REDUCE_HELPERS
 #include "quant_common.glsl"
 
-void emit_q8_slab(uint idx4, vec4 out_v, uint lane8) {
-    N4[idx4] = out_v;
+void emit_q8_slab_only(uint idx4, vec4 out_v, uint lane8) {
     vec4 av = abs(out_v);
     float am = max(max(av.x, av.y), max(av.z, av.w));
     am = max(am, subgroupShuffleXor(am, 1u));
@@ -41,7 +45,39 @@ void emit_q8_slab(uint idx4, vec4 out_v, uint lane8) {
     if (lane8 == 0u) Ad[idx4 >> 3u] = am * (1.0 / 127.0);
 }
 
+void emit_q8_slab(uint idx4, vec4 out_v, uint lane8) {
+    N4[idx4] = out_v;
+    emit_q8_slab_only(idx4, out_v, lane8);
+}
+
 void main() {
+    uint tid   = gl_LocalInvocationID.x;
+    uint lane8 = tid & 7u;
+
+    if (SPEC_MODE == 1u) {
+        // pc.H = low_rank (multiple of 32), pc.hc = hc_count.
+        uint t = gl_WorkGroupID.x;
+        if (t >= pc.tokens) return;
+        uint lr        = pc.H;
+        uint hc        = pc.hc;
+        uint in_stride = lr + hc;
+        uint row_in    = t * in_stride;
+        uint n_v4      = lr >> 2u;
+        uint row_q4    = t * n_v4;
+        float inv_hc   = 1.0 / float(hc);
+        for (uint c4 = tid; c4 < n_v4; c4 += 256u) {
+            uint base = row_in + (c4 << 2u);
+            vec4 v = vec4(Af[base + 0u], Af[base + 1u], Af[base + 2u], Af[base + 3u]) * inv_hc;
+            vec4 out_v = v / (vec4(1.0) + exp(-v));
+            emit_q8_slab_only(row_q4 + c4, out_v, lane8);
+        }
+        for (uint c = tid; c < hc; c += 256u) {
+            float v = Af[row_in + lr + c] * inv_hc;
+            Inj[t * hc + c] = 2.0 / (1.0 + exp(-v));
+        }
+        return;
+    }
+
     uint tc = gl_WorkGroupID.x;
     if (tc >= pc.tokens * pc.hc) return;
 
@@ -51,8 +87,6 @@ void main() {
     uint w4_off = c * n_v4;
     uint h4_off = tc * n_v4;
     uint y4_off = t * n_v4;
-    uint tid = gl_LocalInvocationID.x;
-    uint lane8 = tid & 7u;
     bool has_prev = (pc.has_prev != 0u);
     vec4 inj = vec4(has_prev ? Inj[tc] : 0.0);
     vec4 bias = vec4((pc.add_one != 0u) ? 1.0 : 0.0);

@@ -8,11 +8,14 @@
 // - SPEC_MODE == 0 (down_inj_split, SPEC_M == 1): Q8_1(N_in)[M, HC*H] @ W_down_inj[LR+HC, HC*H]^T
 //     -> fused /HC + SiLU -> Lo[M, LR] (C) and 2*sigmoid -> Inj[M, HC] (D).
 //     2 output cols/subgroup (2*local_size_y cols/WG), Grid = (ceil((LR+HC)/(2*wg_y)), M, 1).
-// - SPEC_MODE == 1 (up_mix, SPEC_M in {1, 4, 8}): cooperatively quantizes SPEC_M rows of Lo[row, 0..LR-1]
-//     (SPEC_M * (LR/32) <= 64 slabs -> LR<=2048 @ M=1, LR<=512 @ M=4, LR<=256 @ M=8) into SLM Q8_1
-//     (zero extra dispatch!), computes Lo @ W_up[HC*H, LR]^T via coalesced 8-lane DP4A + sigmoid +
-//     weighted HC mix with N_in (C) -> X_out[M, H] (D). Eliminates Gate[M, HC*H] DRAM round-trip.
-//     1 hidden dim d/subgroup (local_size_y dims/WG), Grid = (ceil(M/SPEC_M), ceil(H/wg_y), 1).
+// - SPEC_MODE == 1 (up_mix decode, SPEC_M == 1): cooperatively quantizes 1 row of Lo[row, 0..LR-1]
+//     (LR <= 2048 -> <= 64 slabs) into SLM Q8_1 (zero extra dispatch!), computes Lo @ W_up[HC*H, LR]^T
+//     via coalesced 8-lane DP4A + sigmoid + weighted HC mix with N_in (C) -> X_out[M, H] (D).
+//     1 hidden dim d/subgroup (local_size_y dims/WG), Grid = (M, ceil(H/wg_y), 1).
+// - SPEC_MODE == 2 (up_mix prefill LR <= 256, SPEC_M in {4, 8, 12, 16}): reads pre-quantized Q8_1 Lo
+//     from Aq/Ad2 once into SLM (1 barrier across all hc streams, <= 4.5 KiB @ SPEC_M=16), computes
+//     Lo @ W_up^T + sigmoid + HC mix -> X_out[M, H] (D). Grid = (ceil(M/SPEC_M), ceil(H/wg_y), 1).
+// - SPEC_MODE == 3 (up_mix prefill LR > 256, SPEC_M == 8): 4-pair tiled SLM general path for large LR.
 layout(local_size_x = 32, local_size_x_id = 1, local_size_y = 4, local_size_y_id = 4, local_size_z = 1) in;
 layout(constant_id = 2) const uint SPEC_MODE = 0u;
 layout(constant_id = 3) const uint SPEC_M    = 1u;
@@ -33,8 +36,10 @@ layout(push_constant) uniform Push {
 #define SI_VK_DP4A_BLK
 #include "quant_common.glsl"
 
-shared uint  s_lo_q[512];
-shared float s_lo_d[64];
+const uint SLM_Q_WORDS = (SPEC_MODE == 0u) ? 1u : ((SPEC_MODE == 1u) ? 512u : (SPEC_M * 64u));
+const uint SLM_D_PAIRS = (SPEC_MODE == 0u) ? 1u : ((SPEC_MODE == 1u) ? 32u  : (SPEC_M * 4u));
+shared uint s_lo_q[SLM_Q_WORDS];
+shared vec2 s_lo_d2[SLM_D_PAIRS];
 
 void main() {
     uint lane     = gl_LocalInvocationID.x;
@@ -107,116 +112,255 @@ void main() {
         return;
     }
 
-    // SPEC_MODE == 1u: cooperatively quantize SPEC_M rows of Lo[m_base.., 0..lr-1] into SLM Q8_1.
     uint m_base = gl_WorkGroupID.x * SPEC_M;
     if (m_base >= pc.M) return;
 
-    uint nb_blocks   = pc.lr >> 5u;
-    uint nb_pairs    = pc.lr >> 6u;
-    uint total_slabs = SPEC_M * nb_blocks;
-    uint tid         = ly * gl_WorkGroupSize.x + lane;
-    uint wg_size     = gl_WorkGroupSize.x * gl_WorkGroupSize.y;
-    for (uint idx = tid; idx < total_slabs; idx += wg_size) {
-        uint m    = idx / nb_blocks;
-        uint blk  = idx % nb_blocks;
-        uint mr   = min(m_base + m, pc.M - 1u);
-        uint base = mr * pc.lr + (blk << 5u);
-        float amax = 0.0;
-        vec4 v[8];
-        for (uint g = 0u; g < 8u; ++g) {
-            uint o = base + (g << 2u);
-            v[g] = vec4(uintBitsToFloat(Aq[o + 0u]), uintBitsToFloat(Aq[o + 1u]),
-                        uintBitsToFloat(Aq[o + 2u]), uintBitsToFloat(Aq[o + 3u]));
-            vec4 av = abs(v[g]);
-            amax = max(amax, max(max(av.x, av.y), max(av.z, av.w)));
-        }
-        float inv_amax = (amax > 0.0) ? (1.0 / amax) : 0.0;
-        s_lo_d[idx] = amax * (1.0 / 127.0);
-        uint qb = idx << 3u;
-        for (uint g = 0u; g < 8u; ++g) {
-            s_lo_q[qb + g] = packSnorm4x8(v[g] * inv_amax);
-        }
-    }
-    barrier();
-
-    uint d = gl_WorkGroupID.y * gl_WorkGroupSize.y + ly;
-    if (d >= pc.H) return;
-
+    uint nb_pairs  = pc.lr >> 6u;
     uint row_words = nb_pairs * 17u;
     uint hn        = pc.hc * pc.H;
+    uint tid       = ly * gl_WorkGroupSize.x + lane;
+    uint wg_n      = gl_WorkGroupSize.x * gl_WorkGroupSize.y;
+    uint d         = gl_WorkGroupID.y * gl_WorkGroupSize.y + ly;
+    bool d_ok      = (d < pc.H);
 
+    if (SPEC_MODE == 1u) {
+        // Decode (SPEC_M == 1): cooperatively quantize 1 row of Lo[m_base, 0..lr-1] into SLM Q8_1.
+        uint nb_blocks = pc.lr >> 5u;
+        uint row_base  = m_base * pc.lr;
+        for (uint idx = tid; idx < nb_blocks; idx += wg_n) {
+            uint base = row_base + (idx << 5u);
+            float amax = 0.0;
+            vec4 v[8];
+            for (uint g = 0u; g < 8u; ++g) {
+                uint o = base + (g << 2u);
+                v[g] = vec4(uintBitsToFloat(Aq[o + 0u]), uintBitsToFloat(Aq[o + 1u]),
+                            uintBitsToFloat(Aq[o + 2u]), uintBitsToFloat(Aq[o + 3u]));
+                vec4 av = abs(v[g]);
+                amax = max(amax, max(max(av.x, av.y), max(av.z, av.w)));
+            }
+            float inv_amax = (amax > 0.0) ? (1.0 / amax) : 0.0;
+            float sc = amax * (1.0 / 127.0);
+            if ((idx & 1u) == 0u) s_lo_d2[idx >> 1u].x = sc;
+            else                  s_lo_d2[idx >> 1u].y = sc;
+            uint qb = idx << 3u;
+            for (uint g = 0u; g < 8u; ++g) {
+                s_lo_q[qb + g] = packSnorm4x8(v[g] * inv_amax);
+            }
+        }
+        barrier();
+        if (!d_ok) return;
+
+        float mix_v = 0.0;
+        if ((pc.hc & 1u) == 0u) {
+            for (uint c = 0u; c < pc.hc; c += 2u) {
+                uint base0 = (c * pc.H + d) * row_words;
+                uint base1 = ((c + 1u) * pc.H + d) * row_words;
+                float acc0 = 0.0;
+                float acc1 = 0.0;
+                for (uint p = sub_id; p < nb_pairs; p += sg_pairs) {
+                    uint wp0 = base0 + p * 17u;
+                    uint wp1 = base1 + p * 17u;
+                    float d0a, d0b, d1a, d1b;
+                    uint w0a, w0b, w1a, w1b;
+                    SI_VK_Q8_0_LOAD_PAIR_COALESCED(B, wp0, lane8, sub_base, d0a, d0b, w0a, w0b);
+                    SI_VK_Q8_0_LOAD_PAIR_COALESCED(B, wp1, lane8, sub_base, d1a, d1b, w1a, w1b);
+                    uint qb0 = (p << 4u) + lane8;
+                    uint qa  = s_lo_q[qb0];
+                    uint qb  = s_lo_q[qb0 + 8u];
+                    vec2 ad  = s_lo_d2[p];
+                    acc0 = fma(float(dotPacked4x8EXT(int(w0a), int(qa))), d0a * ad.x, acc0);
+                    acc1 = fma(float(dotPacked4x8EXT(int(w1a), int(qa))), d1a * ad.x, acc1);
+                    acc0 = fma(float(dotPacked4x8EXT(int(w0b), int(qb))), d0b * ad.y, acc0);
+                    acc1 = fma(float(dotPacked4x8EXT(int(w1b), int(qb))), d1b * ad.y, acc1);
+                }
+                float g0 = subgroupAdd(acc0);
+                float g1 = subgroupAdd(acc1);
+                if (lane == 0u) {
+                    uint co = m_base * hn + c * pc.H + d;
+                    mix_v = fma(1.0 / (1.0 + exp(-g0)), C[co], mix_v);
+                    mix_v = fma(1.0 / (1.0 + exp(-g1)), C[co + pc.H], mix_v);
+                }
+            }
+        } else {
+            for (uint c = 0u; c < pc.hc; ++c) {
+                uint base = (c * pc.H + d) * row_words;
+                float acc = 0.0;
+                for (uint p = sub_id; p < nb_pairs; p += sg_pairs) {
+                    uint wp = base + p * 17u;
+                    float da, db;
+                    uint wa, wb;
+                    SI_VK_Q8_0_LOAD_PAIR_COALESCED(B, wp, lane8, sub_base, da, db, wa, wb);
+                    uint qb0 = (p << 4u) + lane8;
+                    vec2 ad  = s_lo_d2[p];
+                    acc = fma(float(dotPacked4x8EXT(int(wa), int(s_lo_q[qb0]))),      da * ad.x, acc);
+                    acc = fma(float(dotPacked4x8EXT(int(wb), int(s_lo_q[qb0 + 8u]))), db * ad.y, acc);
+                }
+                float gc = subgroupAdd(acc);
+                if (lane == 0u) {
+                    mix_v = fma(1.0 / (1.0 + exp(-gc)), C[m_base * hn + c * pc.H + d], mix_v);
+                }
+            }
+        }
+        if (lane == 0u) {
+            D[m_base * pc.H + d] = mix_v * (1.0 / float(pc.hc));
+        }
+        return;
+    }
+
+    uint k_u32 = pc.lr >> 2u;
     float mix_v[SPEC_M];
     for (uint m = 0u; m < SPEC_M; ++m) mix_v[m] = 0.0;
 
-    if (SPEC_M <= 8u && (pc.hc & 1u) == 0u) {
-        for (uint c = 0u; c < pc.hc; c += 2u) {
-            uint base0 = (c * pc.H + d) * row_words;
-            uint base1 = ((c + 1u) * pc.H + d) * row_words;
-            float acc0[SPEC_M];
-            float acc1[SPEC_M];
-            for (uint m = 0u; m < SPEC_M; ++m) { acc0[m] = 0.0; acc1[m] = 0.0; }
+    if (SPEC_MODE == 2u) {
+        // Fast path (LR <= 256): load entire pre-quantized Lo tile into SLM once and reuse across all hc streams (1 barrier).
+        uint npw = nb_pairs << 4u;
+        for (uint idx = tid; idx < SPEC_M * 64u; idx += wg_n) {
+            uint mm = idx >> 6u;
+            uint lo = idx & 63u;
+            if (lo < npw) {
+                uint mr = min(m_base + mm, pc.M - 1u);
+                s_lo_q[idx] = Aq[mr * k_u32 + lo];
+            }
+        }
+        for (uint idx = tid; idx < SPEC_M * 4u; idx += wg_n) {
+            uint mm = idx >> 2u;
+            uint pk = idx & 3u;
+            if (pk < nb_pairs) {
+                uint mr = min(m_base + mm, pc.M - 1u);
+                s_lo_d2[idx] = Ad2[mr * nb_pairs + pk];
+            }
+        }
+        barrier();
+        if (!d_ok) return;
 
-            for (uint p = sub_id; p < nb_pairs; p += sg_pairs) {
-                uint wp0 = base0 + p * 17u;
-                uint wp1 = base1 + p * 17u;
-                float d0a, d0b, d1a, d1b;
-                uint w0a, w0b, w1a, w1b;
-                SI_VK_Q8_0_LOAD_PAIR_COALESCED(B, wp0, lane8, sub_base, d0a, d0b, w0a, w0b);
-                SI_VK_Q8_0_LOAD_PAIR_COALESCED(B, wp1, lane8, sub_base, d1a, d1b, w1a, w1b);
+        if ((pc.hc & 1u) == 0u) {
+            for (uint c = 0u; c < pc.hc; c += 2u) {
+                uint base0 = (c * pc.H + d) * row_words;
+                uint base1 = ((c + 1u) * pc.H + d) * row_words;
+                float acc0[SPEC_M];
+                float acc1[SPEC_M];
+                for (uint m = 0u; m < SPEC_M; ++m) { acc0[m] = 0.0; acc1[m] = 0.0; }
+
+                for (uint kp = sub_id; kp < nb_pairs; kp += sg_pairs) {
+                    uint wp0 = base0 + kp * 17u;
+                    uint wp1 = base1 + kp * 17u;
+                    float d0a, d0b, d1a, d1b;
+                    uint w0a, w0b, w1a, w1b;
+                    SI_VK_Q8_0_LOAD_PAIR_COALESCED(B, wp0, lane8, sub_base, d0a, d0b, w0a, w0b);
+                    SI_VK_Q8_0_LOAD_PAIR_COALESCED(B, wp1, lane8, sub_base, d1a, d1b, w1a, w1b);
+                    uint kp16 = (kp << 4u) + lane8;
+                    for (uint m = 0u; m < SPEC_M; ++m) {
+                        vec2 ad = s_lo_d2[(m << 2u) + kp];
+                        uint sb = (m << 6u) + kp16;
+                        uint qa = s_lo_q[sb];
+                        uint qb = s_lo_q[sb + 8u];
+                        acc0[m] = fma(float(dotPacked4x8EXT(int(w0a), int(qa))), d0a * ad.x, acc0[m]);
+                        acc1[m] = fma(float(dotPacked4x8EXT(int(w1a), int(qa))), d1a * ad.x, acc1[m]);
+                        acc0[m] = fma(float(dotPacked4x8EXT(int(w0b), int(qb))), d0b * ad.y, acc0[m]);
+                        acc1[m] = fma(float(dotPacked4x8EXT(int(w1b), int(qb))), d1b * ad.y, acc1[m]);
+                    }
+                }
+
                 for (uint m = 0u; m < SPEC_M; ++m) {
-                    uint idx0 = m * nb_blocks + (p << 1u);
-                    uint qb0  = (idx0 << 3u) + lane8;
-                    uint qa   = s_lo_q[qb0];
-                    uint qb   = s_lo_q[qb0 + 8u];
-                    float sa  = s_lo_d[idx0];
-                    float sb  = s_lo_d[idx0 + 1u];
-                    acc0[m] = fma(float(dotPacked4x8EXT(int(w0a), int(qa))), d0a * sa, acc0[m]);
-                    acc1[m] = fma(float(dotPacked4x8EXT(int(w1a), int(qa))), d1a * sa, acc1[m]);
-                    acc0[m] = fma(float(dotPacked4x8EXT(int(w0b), int(qb))), d0b * sb, acc0[m]);
-                    acc1[m] = fma(float(dotPacked4x8EXT(int(w1b), int(qb))), d1b * sb, acc1[m]);
+                    uint mr = m_base + m;
+                    if (mr >= pc.M) break;
+                    float g0 = subgroupAdd(acc0[m]);
+                    float g1 = subgroupAdd(acc1[m]);
+                    if (lane == 0u) {
+                        uint co = mr * hn + c * pc.H + d;
+                        mix_v[m] = fma(1.0 / (1.0 + exp(-g0)), C[co], mix_v[m]);
+                        mix_v[m] = fma(1.0 / (1.0 + exp(-g1)), C[co + pc.H], mix_v[m]);
+                    }
                 }
             }
+        } else {
+            for (uint c = 0u; c < pc.hc; ++c) {
+                uint base = (c * pc.H + d) * row_words;
+                float acc[SPEC_M];
+                for (uint m = 0u; m < SPEC_M; ++m) acc[m] = 0.0;
 
-            for (uint m = 0u; m < SPEC_M; ++m) {
-                uint mr = m_base + m;
-                if (mr >= pc.M) break;
-                float g0 = subgroupAdd(acc0[m]);
-                float g1 = subgroupAdd(acc1[m]);
-                if (lane == 0u) {
-                    uint co = mr * hn + c * pc.H + d;
-                    mix_v[m] = fma(1.0 / (1.0 + exp(-g0)), C[co], mix_v[m]);
-                    mix_v[m] = fma(1.0 / (1.0 + exp(-g1)), C[co + pc.H], mix_v[m]);
+                for (uint kp = sub_id; kp < nb_pairs; kp += sg_pairs) {
+                    uint wp = base + kp * 17u;
+                    float da, db;
+                    uint wa, wb;
+                    SI_VK_Q8_0_LOAD_PAIR_COALESCED(B, wp, lane8, sub_base, da, db, wa, wb);
+                    uint kp16 = (kp << 4u) + lane8;
+                    for (uint m = 0u; m < SPEC_M; ++m) {
+                        vec2 ad = s_lo_d2[(m << 2u) + kp];
+                        uint sb = (m << 6u) + kp16;
+                        acc[m] = fma(float(dotPacked4x8EXT(int(wa), int(s_lo_q[sb]))),      da * ad.x, acc[m]);
+                        acc[m] = fma(float(dotPacked4x8EXT(int(wb), int(s_lo_q[sb + 8u]))), db * ad.y, acc[m]);
+                    }
+                }
+
+                for (uint m = 0u; m < SPEC_M; ++m) {
+                    uint mr = m_base + m;
+                    if (mr >= pc.M) break;
+                    float gc = subgroupAdd(acc[m]);
+                    if (lane == 0u) {
+                        mix_v[m] = fma(1.0 / (1.0 + exp(-gc)), C[mr * hn + c * pc.H + d], mix_v[m]);
+                    }
                 }
             }
         }
     } else {
+        // SPEC_MODE == 3u: General tiled path (LR > 256), 4-pair SLM tile per K-chunk, uniform WG barriers.
+        uint d_s = d_ok ? d : (pc.H - 1u);
         for (uint c = 0u; c < pc.hc; ++c) {
-            uint base = (c * pc.H + d) * row_words;
+            uint base = (c * pc.H + d_s) * row_words;
             float acc[SPEC_M];
             for (uint m = 0u; m < SPEC_M; ++m) acc[m] = 0.0;
 
-            for (uint p = sub_id; p < nb_pairs; p += sg_pairs) {
-                uint wp = base + p * 17u;
-                float da, db;
-                uint wa, wb;
-                SI_VK_Q8_0_LOAD_PAIR_COALESCED(B, wp, lane8, sub_base, da, db, wa, wb);
-                for (uint m = 0u; m < SPEC_M; ++m) {
-                    uint idx0 = m * nb_blocks + (p << 1u);
-                    uint qb0  = (idx0 << 3u) + lane8;
-                    acc[m] = fma(float(dotPacked4x8EXT(int(wa), int(s_lo_q[qb0]))),      da * s_lo_d[idx0],      acc[m]);
-                    acc[m] = fma(float(dotPacked4x8EXT(int(wb), int(s_lo_q[qb0 + 8u]))), db * s_lo_d[idx0 + 1u], acc[m]);
+            for (uint p = 0u; p < nb_pairs; p += 4u) {
+                uint np  = min(4u, nb_pairs - p);
+                uint npw = np << 4u;
+                uint p16 = p << 4u;
+                for (uint idx = tid; idx < SPEC_M * 64u; idx += wg_n) {
+                    uint mm = idx >> 6u;
+                    uint lo = idx & 63u;
+                    if (lo < npw) {
+                        uint mr = min(m_base + mm, pc.M - 1u);
+                        s_lo_q[idx] = Aq[mr * k_u32 + p16 + lo];
+                    }
                 }
+                for (uint idx = tid; idx < SPEC_M * 4u; idx += wg_n) {
+                    uint mm = idx >> 2u;
+                    uint pk = idx & 3u;
+                    if (pk < np) {
+                        uint mr = min(m_base + mm, pc.M - 1u);
+                        s_lo_d2[idx] = Ad2[mr * nb_pairs + p + pk];
+                    }
+                }
+                barrier();
+
+                for (uint kp = sub_id; kp < np; kp += sg_pairs) {
+                    uint wp = base + (p + kp) * 17u;
+                    float da, db;
+                    uint wa, wb;
+                    SI_VK_Q8_0_LOAD_PAIR_COALESCED(B, wp, lane8, sub_base, da, db, wa, wb);
+                    uint kp16 = (kp << 4u) + lane8;
+                    for (uint m = 0u; m < SPEC_M; ++m) {
+                        vec2 ad = s_lo_d2[(m << 2u) + kp];
+                        uint sb = (m << 6u) + kp16;
+                        acc[m] = fma(float(dotPacked4x8EXT(int(wa), int(s_lo_q[sb]))),      da * ad.x, acc[m]);
+                        acc[m] = fma(float(dotPacked4x8EXT(int(wb), int(s_lo_q[sb + 8u]))), db * ad.y, acc[m]);
+                    }
+                }
+                barrier();
             }
 
-            for (uint m = 0u; m < SPEC_M; ++m) {
-                uint mr = m_base + m;
-                if (mr >= pc.M) break;
-                float gc = subgroupAdd(acc[m]);
-                if (lane == 0u) {
-                    mix_v[m] = fma(1.0 / (1.0 + exp(-gc)), C[mr * hn + c * pc.H + d], mix_v[m]);
+            if (d_ok) {
+                for (uint m = 0u; m < SPEC_M; ++m) {
+                    uint mr = m_base + m;
+                    if (mr >= pc.M) break;
+                    float gc = subgroupAdd(acc[m]);
+                    if (lane == 0u) {
+                        mix_v[m] = fma(1.0 / (1.0 + exp(-gc)), C[mr * hn + c * pc.H + d], mix_v[m]);
+                    }
                 }
             }
         }
+        if (!d_ok) return;
     }
 
     if (lane == 0u) {

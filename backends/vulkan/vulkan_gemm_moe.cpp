@@ -320,7 +320,7 @@ Status VulkanDevice::op_hc_read_fused(Stream& s, Buffer& h,
     if (p.tokens == 0u || p.hidden_dim == 0u || p.hc_count == 0u) return Status::ok();
     const uint32_t HN = p.hc_count * p.hidden_dim;
     const bool dp4a_hc_ready = has_dp4a_q8_ && pipe_hc_down_inj_split_q8_0_dp4a_.pipeline != VK_NULL_HANDLE;
-    const bool dp4a_prefill_ok = dp4a_hc_ready && p.tokens >= 4u && p.low_rank <= 512u &&
+    const bool dp4a_prefill_ok = dp4a_hc_ready && p.tokens >= 4u &&
                                  HN >= 256u && (!has_wmma_f16_ || p.tokens <= 12u);
     const uint32_t max_fused_m = has_fp16_mrow_ ? 3u : 8u;
     if (!has_fast_sg_gemv_ || (!dp4a_prefill_ok && p.tokens > max_fused_m) ||
@@ -373,7 +373,7 @@ Status VulkanDevice::op_hc_read_fused(Stream& s, Buffer& h,
     const uint32_t n_down = p.low_rank + p.hc_count;
     if (dp4a_prefill_ok) {
         // Prefill (M >= 4): reuse SPEC_M=16 DP4A Q8_0 GEMM for W_down_inj (skipping f32_to_q8_1 when fused_norm_q8),
-        // then fused paired-c multi-row DP4A up_mix (SPEC_M=4/8) with SLM Lo quant.
+        // quantize Lo once to Q8_1, then dispatch coalesced SLM DP4A up_mix (SPEC_M=4/8/12/16).
         const std::size_t li_b = static_cast<std::size_t>(p.tokens) * n_down * sizeof(float);
         if (!(st = ensure_buf(hc_lo_inj_, li_b))) return st;
         const GemmParams gp{.M = p.tokens, .N = n_down, .K = HN, .trans_b = true, .b_dtype = DType::Q8_0};
@@ -383,13 +383,49 @@ Status VulkanDevice::op_hc_read_fused(Stream& s, Buffer& h,
         } else {
             if (!(st = op_gemm(s, *hc_n_, w_down_inj, *hc_lo_inj_, gp))) return st;
         }
-        if (!(st = op_hc_split_gate(s, *hc_lo_inj_, *hc_lo_, &inj_out, p))) return st;
+        if (pipe_hc_split_gate_q8_.pipeline != VK_NULL_HANDLE) {
+            const std::size_t lo_elems = static_cast<std::size_t>(p.tokens) * p.low_rank;
+            const std::size_t lo_slabs = lo_elems >> 5u;
+            if (!(st = ensure_buf(a_q8_buf_, lo_elems))) return st;
+            if (!(st = ensure_buf(a_q8_d_buf_, lo_slabs * 2u * sizeof(float)))) return st;
+            {
+                std::lock_guard<std::mutex> lock(queue_mutex_);
+                cached_a_q8_src_ = VK_NULL_HANDLE;
+                cached_a_q8_elems_ = 0;
+            }
+            struct HcSplitQ8Push { uint32_t tokens, lr, hc, pad0, pad1; float pad2; } spc{
+                p.tokens, p.low_rank, p.hc_count, 0u, 0u, 0.0f
+            };
+            const uint32_t wmask_sg = (1u << 4) | (1u << 5) | (1u << 6);
+            st = dispatch_compute(pipe_hc_split_gate_q8_,
+                                  {hc_lo_inj_.get(), hc_lo_inj_.get(), hc_lo_inj_.get(), hc_lo_inj_.get(),
+                                   &inj_out, a_q8_buf_.get(), a_q8_d_buf_.get()},
+                                  &spc, sizeof(spc), p.tokens, 1u, 1u, wmask_sg);
+            if (!st) return st;
+        } else {
+            if (!(st = op_hc_split_gate(s, *hc_lo_inj_, *hc_lo_, &inj_out, p))) return st;
+            if (!(st = ensure_a_q8_1(*hc_lo_, static_cast<std::size_t>(p.tokens) * p.low_rank))) return st;
+        }
         const uint32_t wg_y = moe_quant_wg_y();
-        const uint32_t mi = (p.tokens > 4u && p.low_rank <= 256u) ? 2u : 1u;
-        const uint32_t spec_m = (mi == 2u) ? 8u : 4u;
-        return dispatch_compute(pipe_hc_up_mix_q8_0_dp4a_[mi],
-                                {hc_lo_.get(), hc_lo_.get(), &w_up, hc_n_.get(), &x_out},
-                                &fpc, sizeof(fpc), (p.tokens + spec_m - 1u) / spec_m,
+        if (p.low_rank > 256u) {
+            return dispatch_compute(pipe_hc_up_mix_q8_0_dp4a_tiled_,
+                                    {a_q8_buf_.get(), a_q8_d_buf_.get(), &w_up, hc_n_.get(), &x_out},
+                                    &fpc, sizeof(fpc), (p.tokens + 7u) / 8u,
+                                    (p.hidden_dim + wg_y - 1u) / wg_y, 1u, 1u << 4);
+        }
+        static constexpr uint32_t kHcUpPreqM[4] = {4u, 8u, 12u, 16u};
+        uint32_t best_i = 0u;
+        uint32_t best_tiles = (p.tokens + kHcUpPreqM[0] - 1u) / kHcUpPreqM[0];
+        for (uint32_t i = 1u; i < 4u; ++i) {
+            const uint32_t tiles = (p.tokens + kHcUpPreqM[i] - 1u) / kHcUpPreqM[i];
+            if (tiles < best_tiles) {
+                best_tiles = tiles;
+                best_i = i;
+            }
+        }
+        return dispatch_compute(pipe_hc_up_mix_q8_0_dp4a_preq_[best_i],
+                                {a_q8_buf_.get(), a_q8_d_buf_.get(), &w_up, hc_n_.get(), &x_out},
+                                &fpc, sizeof(fpc), best_tiles,
                                 (p.hidden_dim + wg_y - 1u) / wg_y, 1u, 1u << 4);
     }
     if (dp4a_decode_ok) {
@@ -402,7 +438,7 @@ Status VulkanDevice::op_hc_read_fused(Stream& s, Buffer& h,
                               {a_q8_buf_.get(), a_q8_d_buf_.get(), &w_down_inj, hc_lo_.get(), &inj_out},
                               &fpc, sizeof(fpc), (n_down + rows_wg - 1u) / rows_wg, p.tokens, 1u, (1u << 3) | (1u << 4));
         if (!st) return st;
-        return dispatch_compute(pipe_hc_up_mix_q8_0_dp4a_[0],
+        return dispatch_compute(pipe_hc_up_mix_q8_0_dp4a_m1_,
                                 {hc_lo_.get(), hc_lo_.get(), &w_up, hc_n_.get(), &x_out},
                                 &fpc, sizeof(fpc), p.tokens, (p.hidden_dim + wg_y - 1u) / wg_y, 1u, 1u << 4);
     }

@@ -1400,9 +1400,13 @@ int main() {
                 }
             }
 
-            // 20b. op_hc_read_fused exercising paired-c, odd-HC, and fused hc_norm_q8 (H<=1024, H=1280 v0+v1, H=2560 streaming, prev_write)
+            // 20b. op_hc_read_fused exercising pre-quantized SPEC_M=4/8/12/16, multi-tile M=37, tiled LR=384 (>256),
+            // paired-c, odd-HC, and fused hc_norm_q8 (H<=1024, H=1280 v0+v1, H=2560 streaming, prev_write)
             struct HcCase { uint32_t HC, H, LR, M; bool has_prev; };
-            for (const HcCase& tc : {HcCase{4u, 128u, 256u, 19u, false}, HcCase{3u, 128u, 256u, 19u, false},
+            for (const HcCase& tc : {HcCase{4u, 128u, 256u, 4u, false},  HcCase{4u, 128u, 256u, 19u, false},
+                                     HcCase{4u, 128u, 256u, 37u, true},  HcCase{3u, 128u, 256u, 19u, false},
+                                     HcCase{4u, 160u, 384u, 19u, true},  HcCase{8u, 72u, 384u, 19u, false},
+                                     HcCase{3u, 192u, 384u, 37u, false},
                                      HcCase{2u, 1280u, 64u, 5u, true},   HcCase{2u, 2560u, 64u, 5u, true}}) {
                 const uint32_t M = tc.M, H = tc.H, HC = tc.HC, LR = tc.LR, HN = HC * H, N_dn = LR + HC;
                 std::vector<float> hh(static_cast<std::size_t>(M) * HN), hwn(HN), hdn_f(static_cast<std::size_t>(N_dn) * HN), hup_f(static_cast<std::size_t>(HN) * LR);

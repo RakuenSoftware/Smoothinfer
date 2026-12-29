@@ -1661,24 +1661,38 @@ Status VulkanDevice::init_hc_gdn_moe_pipelines(uint32_t w32, uint32_t attn_sg, b
         if (!(st = create_pipeline(spirv::hc_fused_q8_0_spv, spirv::hc_fused_q8_0_spv_words, 4, 16, pipe_hc_down_inj_split_q8_0_, gemv_sg_, {{1u, gemv_sg_}, {2u, 0u}}))) return st;
         if (!(st = create_pipeline(spirv::hc_fused_q8_0_spv, spirv::hc_fused_q8_0_spv_words, 4, 16, pipe_hc_up_mix_q8_0_, gemv_sg_, {{1u, gemv_sg_}, {2u, 1u}}))) return st;
         if (has_dp4a_q8_) {
-            static constexpr uint32_t kHcUpM[3] = {1u, 4u, 8u};
+            static constexpr uint32_t kHcUpPreqM[4] = {4u, 8u, 12u, 16u};
             const uint32_t hc_wg_y = moe_quant_wg_y();
             bool hc_ok = create_pipeline(spirv::hc_fused_q8_0_dp4a_spv, spirv::hc_fused_q8_0_dp4a_spv_words,
                                          5, 16, pipe_hc_down_inj_split_q8_0_dp4a_, gemv_sg_,
-                                         {{1u, gemv_sg_}, {2u, 0u}, {3u, 1u}, {4u, hc_wg_y}}).is_ok();
-            for (uint32_t mi = 0u; mi < 3u && hc_ok; ++mi) {
+                                         {{1u, gemv_sg_}, {2u, 0u}, {3u, 1u}, {4u, hc_wg_y}}).is_ok() &&
+                         create_pipeline(spirv::hc_fused_q8_0_dp4a_spv, spirv::hc_fused_q8_0_dp4a_spv_words,
+                                         5, 16, pipe_hc_up_mix_q8_0_dp4a_m1_, gemv_sg_,
+                                         {{1u, gemv_sg_}, {2u, 1u}, {3u, 1u}, {4u, hc_wg_y}}).is_ok();
+            for (uint32_t mi = 0u; mi < 4u && hc_ok; ++mi) {
                 hc_ok = create_pipeline(spirv::hc_fused_q8_0_dp4a_spv, spirv::hc_fused_q8_0_dp4a_spv_words,
-                                        5, 16, pipe_hc_up_mix_q8_0_dp4a_[mi], gemv_sg_,
-                                        {{1u, gemv_sg_}, {2u, 1u}, {3u, kHcUpM[mi]}, {4u, hc_wg_y}}).is_ok();
+                                        5, 16, pipe_hc_up_mix_q8_0_dp4a_preq_[mi], gemv_sg_,
+                                        {{1u, gemv_sg_}, {2u, 2u}, {3u, kHcUpPreqM[mi]}, {4u, hc_wg_y}}).is_ok();
+            }
+            if (hc_ok) {
+                hc_ok = create_pipeline(spirv::hc_fused_q8_0_dp4a_spv, spirv::hc_fused_q8_0_dp4a_spv_words,
+                                        5, 16, pipe_hc_up_mix_q8_0_dp4a_tiled_, gemv_sg_,
+                                        {{1u, gemv_sg_}, {2u, 3u}, {3u, 8u}, {4u, hc_wg_y}}).is_ok();
             }
             if (hc_ok) {
                 if (!create_pipeline(spirv::hc_norm_q8_spv, spirv::hc_norm_q8_spv_words,
-                                     7, 24, pipe_hc_norm_q8_).is_ok()) {
+                                     7, 24, pipe_hc_norm_q8_, 0u, {{0u, 0u}}).is_ok()) {
                     destroy_pipeline(pipe_hc_norm_q8_);
+                }
+                if (!create_pipeline(spirv::hc_norm_q8_spv, spirv::hc_norm_q8_spv_words,
+                                     7, 24, pipe_hc_split_gate_q8_, 0u, {{0u, 1u}}).is_ok()) {
+                    destroy_pipeline(pipe_hc_split_gate_q8_);
                 }
             } else {
                 destroy_pipeline(pipe_hc_down_inj_split_q8_0_dp4a_);
-                for (auto& p : pipe_hc_up_mix_q8_0_dp4a_) destroy_pipeline(p);
+                destroy_pipeline(pipe_hc_up_mix_q8_0_dp4a_m1_);
+                for (auto& p : pipe_hc_up_mix_q8_0_dp4a_preq_) destroy_pipeline(p);
+                destroy_pipeline(pipe_hc_up_mix_q8_0_dp4a_tiled_);
             }
         }
     }
