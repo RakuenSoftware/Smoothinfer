@@ -6412,16 +6412,35 @@ k_moe_gate_up_f32_shexp_m1(const float* __restrict__ X_f32,
     si_pdl_launch_dependents();
 
     if (is_sh) {
+        const uint32_t half_w = lane >> 4u;
+        const uint32_t sub    = (((lane & 15u) >> 1u) << 1u) | half_w;
+        const uint32_t half   = lane & 1u;
+        const uint32_t g0     = half << 2u;
+        const uint8_t* rg = (col < FF) ? (ShGate + static_cast<std::size_t>(col) * sh_rb) : nullptr;
+        const uint8_t* ru = (col < FF) ? (ShUp   + static_cast<std::size_t>(col) * sh_rb) : nullptr;
+        // Early-trigger PDL: prefetch first immutable ShGate/ShUp Q8_0 block while upstream router finishes.
+        uint16_t pg_d = 0u, pu_d = 0u;
+        uint4 pg_q = make_uint4(0u, 0u, 0u, 0u), pu_q = make_uint4(0u, 0u, 0u, 0u);
+        if (col < FF && sub < n_u) {
+            const std::size_t uoff = static_cast<std::size_t>(sub) * 34u;
+            const uint8_t* bg = rg + uoff;
+            const uint8_t* bu = ru + uoff;
+            pg_d = rad_ggml_ld_u16(bg);
+            pg_q = q8_ld_u32x4(bg + 2u + (half << 4u));
+            pu_d = rad_ggml_ld_u16(bu);
+            pu_q = q8_ld_u32x4(bu + 2u + (half << 4u));
+        }
         si_pdl_wait();
         if (col < FF) {
-            const uint32_t half_w = lane >> 4u;
-            const uint32_t sub    = (((lane & 15u) >> 1u) << 1u) | half_w;
-            const uint32_t half   = lane & 1u;
-            const uint32_t g0     = half << 2u;
-            const uint8_t* rg = ShGate + static_cast<std::size_t>(col) * sh_rb;
-            const uint8_t* ru = ShUp   + static_cast<std::size_t>(col) * sh_rb;
             float ag = 0.0f, au = 0.0f;
-            for (uint32_t u = sub; u < n_u; u += 16u) {
+            if (sub < n_u) {
+                const RadGgmlQ8_1& x = XQ8[sub];
+                const int32_t x0 = x.q[g0 + 0u], x1 = x.q[g0 + 1u], x2 = x.q[g0 + 2u], x3 = x.q[g0 + 3u];
+                const float xd = x.d;
+                ag = q8_0_sdot4_half(rad_ggml_f16_to_f32(pg_d), pg_q, x0, x1, x2, x3, xd, ag);
+                au = q8_0_sdot4_half(rad_ggml_f16_to_f32(pu_d), pu_q, x0, x1, x2, x3, xd, au);
+            }
+            for (uint32_t u = sub + 16u; u < n_u; u += 16u) {
                 const RadGgmlQ8_1& x = XQ8[u];
                 const int32_t x0 = x.q[g0 + 0u], x1 = x.q[g0 + 1u], x2 = x.q[g0 + 2u], x3 = x.q[g0 + 3u];
                 const float xd = x.d;
@@ -6510,7 +6529,38 @@ k_moe_down_reduce_shexp_m1(const RadGgmlQ8_1* __restrict__ ActQ8,
     const uint32_t n0   = blockIdx.x * 4u + warp;
     if (n0 >= H) return;
     const uint32_t n_units = FF >> 5u;
+    // Early-trigger PDL: prefetch immutable ShDown Q8_0 block (100% of FF<=512) while k_quantize_q8_1 finishes.
+    const uint32_t sh_sub  = (((lane & 15u) >> 1u) << 1u) | (lane >> 4u);
+    const uint32_t sh_half = lane & 1u;
+    const uint8_t* sr0     = ShDown ? (ShDown + static_cast<std::size_t>(n0) * sh_rb) : nullptr;
+    uint16_t sh_d0 = 0u;
+    uint4 sh_q0 = make_uint4(0u, 0u, 0u, 0u);
+    if (sr0 && sh_sub < n_units) {
+        const uint8_t* b = sr0 + static_cast<std::size_t>(sh_sub) * 34u;
+        sh_d0 = rad_ggml_ld_u16(b);
+        sh_q0 = q8_ld_u32x4(b + 2u + (sh_half << 4u));
+    }
     si_pdl_wait();
+
+    // Consume prefetched ShDown immediately into 1 scalar (zero extra live regs in routed-expert loop, bit-exact).
+    float sh_sum = 0.0f;
+    if (sr0) {
+        const RadGgmlQ8_1* sh_act = ActQ8 + static_cast<std::size_t>(top_k) * n_units;
+        const uint32_t g0 = sh_half << 2u;
+        float sh = 0.0f;
+        if (sh_sub < n_units) {
+            const RadGgmlQ8_1& x = sh_act[sh_sub];
+            sh = q8_0_sdot4_half(rad_ggml_f16_to_f32(sh_d0), sh_q0,
+                                 x.q[g0 + 0u], x.q[g0 + 1u], x.q[g0 + 2u], x.q[g0 + 3u], x.d, sh);
+        }
+        for (uint32_t u = sh_sub + 16u; u < n_units; u += 16u) {
+            const RadGgmlQ8_1& x = sh_act[u];
+            const uint8_t* b = sr0 + static_cast<std::size_t>(u) * 34u;
+            sh = q8_0_sdot4_half(rad_ggml_f16_to_f32(rad_ggml_ld_u16(b)), q8_ld_u32x4(b + 2u + (sh_half << 4u)),
+                                 x.q[g0 + 0u], x.q[g0 + 1u], x.q[g0 + 2u], x.q[g0 + 3u], x.d, sh);
+        }
+        sh_sum = subwarp32_sum(sh);
+    }
 
     float lw = 0.0f;
     if (n_units <= 8u) {
@@ -6555,22 +6605,9 @@ k_moe_down_reduce_shexp_m1(const RadGgmlQ8_1* __restrict__ ActQ8,
     }
     float tot = subwarp32_sum(lw);
 
-    if (ShDown) {
-        const RadGgmlQ8_1* sh_act = ActQ8 + static_cast<std::size_t>(top_k) * n_units;
-        const uint8_t* sr0 = ShDown + static_cast<std::size_t>(n0) * sh_rb;
-        const uint32_t half_w = lane >> 4u;
-        const uint32_t sub    = (((lane & 15u) >> 1u) << 1u) | half_w;
-        const uint32_t half   = lane & 1u;
-        const uint32_t g0     = half << 2u;
-        float sh = 0.0f;
-        for (uint32_t u = sub; u < n_units; u += 16u) {
-            const RadGgmlQ8_1& x = sh_act[u];
-            const uint8_t* b = sr0 + static_cast<std::size_t>(u) * 34u;
-            sh = q8_0_sdot4_half(rad_ggml_f16_to_f32(rad_ggml_ld_u16(b)), q8_ld_u32x4(b + 2u + (half << 4u)),
-                                 x.q[g0 + 0u], x.q[g0 + 1u], x.q[g0 + 2u], x.q[g0 + 3u], x.d, sh);
-        }
+    if (sr0) {
         const float sc = ShScale ? ShScale[0] : 1.0f;
-        tot = fmaf(sc, subwarp32_sum(sh), tot);
+        tot = fmaf(sc, sh_sum, tot);
     }
 
     if (lane == 0u) {
