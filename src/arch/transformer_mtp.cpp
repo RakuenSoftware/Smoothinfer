@@ -18,13 +18,6 @@ namespace si {
 
 namespace {
 
-[[maybe_unused]] [[maybe_unused]] const WeightTensor* mtp_find_any(const ModelArchive& ar, std::initializer_list<const char*> names) {
-    for (const char* n : names) {
-        if (const auto* t = ar.find_tensor(n)) return t;
-    }
-    return nullptr;
-}
-
 StatusOr<WeightBuf> mtp_upload_raw(Device& dev, DType dt, const void* data,
                                    uint64_t rows, uint64_t cols, bool force_f32,
                                    bool quantize_bf16_q8_0 = false) {
@@ -741,686 +734,701 @@ Status TransformerModel::restore_mtp_snap_tp2(uint32_t snap_idx) {
 }
 
 // ============================================================================
-// 4. Batched Dual-GPU Vocab-Split LM Head + GPU Argmax (Zero Full-Vocab D2H!)
+// 4. Shared TP=2 MTP Execution & Speculative Decoding Runner
 // ============================================================================
-StatusOr<std::vector<int32_t>> TransformerModel::run_lm_head_argmax_batch_tp2(
-    Buffer& h0, Buffer& h1, uint32_t seq_q,
-    BufferPtr* out_normed0, BufferPtr* out_normed1) {
-    Device* devs[2] = {plan_.layers[0].tp_shards[0].device, tp_peer_dev_};
-    Buffer* hs[2] = {&h0, &h1};
-    const uint32_t H = cfg_.hidden_size;
-    const std::size_t h_all_bytes = static_cast<std::size_t>(seq_q) * H * sizeof(float);
-    Status st = Status::ok();
+struct MtpTp2Runner {
+    using HcWeights = TransformerModel::HcWeights;
+    using MtpKind       = TransformerModel::MtpKind;
+    using DeviceScratch = TransformerModel::DeviceScratch;
 
-    BufferPtr normed[2];
-    for (int r = 0; r < 2; ++r) {
-        Device& d = *devs[r];
-        Stream& ds = d.default_stream();
-        auto& sc = scratch_for(d);
-        auto fn = ensure_scratch(d, sc.lm_norm, h_all_bytes);
-        if (!fn) return fn.status();
-        const WeightBuf& onorm = (r == 0) ? output_norm_ : tp_peer_output_norm_;
-        const WeightBuf& hrd   = (r == 0) ? hc_head_read_ : tp_peer_hc_head_read_;
-        const HcWeights& ohc   = (r == 0) ? output_hc_ : tp_peer_output_hc_;
-        const WeightBuf& lmh   = (r == 0) ? lm_head_ : tp_peer_lm_head_;
-        if (cfg_.is_hc() && cfg_.hc_static) {
-            if (!(st = run_static_hc_read(d, *hs[r], *hrd.buf, *onorm.buf, **fn, seq_q))) return st;
-        } else if (cfg_.is_hc()) {
-            if (!(st = run_hc_read(d, *hs[r], ohc, **fn, nullptr, seq_q))) return st;
-        } else {
-            if (!(st = d.op_rmsnorm(ds, *hs[r], *onorm.buf, **fn,
-                                    {.rows = seq_q, .cols = H, .eps = cfg_.rms_norm_eps, .add_one = cfg_.rms_norm_add_one}))) return st;
-        }
-        normed[r] = *fn;
-        const uint32_t vc = tp_vocab_counts_[r];
-        auto lb = ensure_scratch(d, sc.logits, static_cast<std::size_t>(seq_q) * vc * sizeof(float));
-        if (!lb) return lb.status();
-        if (!(st = d.op_gemm(ds, **fn, *lmh.buf, **lb,
-                             {.M = seq_q, .N = vc, .K = H, .trans_b = true, .b_dtype = lmh.dtype}))) return st;
-    }
+    TransformerModel& m;
+    Device* devs[2]{};
+    Stream* streams[2]{};
+    DeviceScratch* scs[2]{};
+    uint32_t H = 0u;
 
-    if (out_normed0) *out_normed0 = normed[0];
-    if (out_normed1) *out_normed1 = normed[1];
-
-    // Batched on-device argmax on both GPUs in parallel (0 copy_buffer, 1 tiny pinned D2H per GPU!)
-    std::vector<int32_t> preds(seq_q, 0);
-    if (seq_q <= 16u) {
-        Status b0 = devs[0]->op_argmax_batch_launch(devs[0]->default_stream(), *scratch_for(*devs[0]).logits, seq_q, tp_vocab_counts_[0]);
-        Status b1 = b0 ? devs[1]->op_argmax_batch_launch(devs[1]->default_stream(), *scratch_for(*devs[1]).logits, seq_q, tp_vocab_counts_[1]) : b0;
-        if (b0 && b1) {
-            int32_t ids0[16], ids1[16];
-            float vals0[16], vals1[16];
-            if (!(st = devs[0]->op_argmax_batch_read(devs[0]->default_stream(), seq_q, ids0, vals0))) return st;
-            if (!(st = devs[1]->op_argmax_batch_read(devs[1]->default_stream(), seq_q, ids1, vals1))) return st;
-            for (uint32_t t = 0u; t < seq_q; ++t) {
-                preds[t] = (vals1[t] > vals0[t]) ? (static_cast<int32_t>(tp_vocab_starts_[1]) + ids1[t])
-                                                 : (static_cast<int32_t>(tp_vocab_starts_[0]) + ids0[t]);
-            }
-            return preds;
-        }
-    }
-    for (uint32_t t = 0u; t < seq_q; ++t) {
-        int32_t idx[2] = {0, 0};
-        float val[2] = {-std::numeric_limits<float>::infinity(), -std::numeric_limits<float>::infinity()};
+    explicit MtpTp2Runner(TransformerModel& model) : m(model), H(model.cfg_.hidden_size) {
+        devs[0] = m.plan_.layers[0].tp_shards[0].device;
+        devs[1] = m.tp_peer_dev_;
         for (int r = 0; r < 2; ++r) {
-            Device& d = *devs[r];
-            auto& sc = scratch_for(d);
-            const uint32_t vc = tp_vocab_counts_[r];
-            if (seq_q == 1u) {
-                auto id_or = d.op_argmax(d.default_stream(), *sc.logits, vc);
-                if (!id_or) return id_or.status();
-                idx[r] = *id_or;
-                if (!(st = d.copy_from_device(&val[r], *sc.logits,
-                                              static_cast<std::size_t>(idx[r]) * sizeof(float), sizeof(float)))) return st;
-            } else {
-                const std::size_t row_b = static_cast<std::size_t>(vc) * sizeof(float);
-                auto row_buf = ensure_scratch(d, mtp_.scratch_e[r], row_b);
-                if (!row_buf) return row_buf.status();
-                if (!(st = d.copy_buffer(d.default_stream(), *sc.logits, static_cast<std::size_t>(t) * row_b,
-                                         **row_buf, 0, row_b))) return st;
-                auto id_or = d.op_argmax(d.default_stream(), **row_buf, vc);
-                if (!id_or) return id_or.status();
-                idx[r] = *id_or;
-                if (!(st = d.copy_from_device(&val[r], **row_buf,
-                                              static_cast<std::size_t>(idx[r]) * sizeof(float), sizeof(float)))) return st;
-            }
+            streams[r] = &devs[r]->default_stream();
+            scs[r]     = &m.scratch_for(*devs[r]);
         }
-        preds[t] = (val[1] > val[0]) ? (static_cast<int32_t>(tp_vocab_starts_[1]) + idx[1])
-                                     : (static_cast<int32_t>(tp_vocab_starts_[0]) + idx[0]);
-    }
-    return preds;
-}
-
-// ============================================================================
-// 5. Execute 1 TP=2 MTP Block (Prefill / History / Draft Round)
-// ============================================================================
-Status TransformerModel::mtp_run_block_tp2(std::span<const int32_t> next_tokens,
-                                           const Buffer& h0_in, const Buffer& h1_in,
-                                           uint32_t kv_pos, bool compute_last_logits,
-                                           BufferPtr& out_h0, BufferPtr& out_h1,
-                                           int32_t* out_argmax_tok,
-                                           bool pre_uploaded_emb,
-                                           bool skip_argmax_read) {
-    const uint32_t seq_q = static_cast<uint32_t>(next_tokens.size());
-    if (seq_q == 0u || mtp_.kind == MtpKind::None) return Status::ok();
-    if (kv_pos + seq_q > mtp_.max_seq_len) {
-        return Status::invalid_argument("MTP KV cache length exceeded");
     }
 
-    Device* devs[2] = {plan_.layers[0].tp_shards[0].device, tp_peer_dev_};
-    Stream* streams[2] = {&devs[0]->default_stream(), &devs[1]->default_stream()};
-    DeviceScratch* scs[2] = {&scratch_for(*devs[0]), &scratch_for(*devs[1])};
-    const Buffer* h_ins[2] = {&h0_in, &h1_in};
+    int32_t merge_vocab_argmax(int32_t i0, float v0, int32_t i1, float v1) const noexcept {
+        return (v1 > v0) ? (static_cast<int32_t>(m.tp_vocab_starts_[1]) + i1)
+                         : (static_cast<int32_t>(m.tp_vocab_starts_[0]) + i0);
+    }
 
-    const uint32_t H = cfg_.hidden_size;
-    const uint32_t HC = (mtp_.kind == MtpKind::Qwen4Hc) ? cfg_.hc_count : 1u;
-    const uint32_t stream_dim = HC * H;
-    const std::size_t h_bytes = static_cast<std::size_t>(seq_q) * H * sizeof(float);
-    const std::size_t stream_bytes = static_cast<std::size_t>(seq_q) * stream_dim * sizeof(float);
-    const uint32_t seq_kv = kv_pos + seq_q;
-    Status st = Status::ok();
-
-    // ---- 5a. Embed next_tokens onto GPU0 (& GPU1 if needed) ----
-    BufferPtr emb_b[2];
-    const int n_emb_ranks = (mtp_.kind == MtpKind::NemoChonkMl5) ? 1 : 2;
-    if (host_tok_embd_.valid()) {
-        if (pre_uploaded_emb) {
-            for (int r = 0; r < n_emb_ranks; ++r) {
-                auto eb = ensure_scratch(*devs[r], mtp_.scratch_a[r], h_bytes);
-                if (!eb) return eb.status();
-                emb_b[r] = *eb;
-            }
-        } else {
-            std::vector<float> emb_host(static_cast<std::size_t>(seq_q) * H, 0.0f);
-            const auto* tb = static_cast<const uint8_t*>(host_tok_embd_.data);
-            for (uint32_t t = 0; t < seq_q; ++t) {
-                const int32_t tid = next_tokens[t];
-                float* dst = emb_host.data() + static_cast<std::size_t>(t) * H;
-                if (tid >= 0 && static_cast<uint64_t>(tid) < host_tok_embd_.num_rows) {
-                    dequantize_row(host_tok_embd_.dtype, tb + static_cast<uint64_t>(tid) * host_tok_embd_.row_bytes, dst, H);
-                    const float escale = host_tok_embd_scale_ * cfg_.embedding_scale;
-                    if (escale != 1.0f) {
-                        for (uint32_t d = 0; d < H; ++d) dst[d] *= escale;
-                    }
+    std::vector<float> dequant_host_embeddings(std::span<const int32_t> tokens) const {
+        const uint32_t n = static_cast<uint32_t>(tokens.size());
+        std::vector<float> emb_host(static_cast<std::size_t>(n) * H, 0.0f);
+        const auto* tb = static_cast<const uint8_t*>(m.host_tok_embd_.data);
+        const float escale = m.host_tok_embd_scale_ * m.cfg_.embedding_scale;
+        for (uint32_t t = 0u; t < n; ++t) {
+            const int32_t tid = tokens[t];
+            float* dst = emb_host.data() + static_cast<std::size_t>(t) * H;
+            if (tid >= 0 && static_cast<uint64_t>(tid) < m.host_tok_embd_.num_rows) {
+                dequantize_row(m.host_tok_embd_.dtype,
+                               tb + static_cast<uint64_t>(tid) * m.host_tok_embd_.row_bytes, dst, H);
+                if (escale != 1.0f) {
+                    for (uint32_t d = 0u; d < H; ++d) dst[d] *= escale;
                 }
             }
-            for (int r = 0; r < n_emb_ranks; ++r) {
-                auto eb = ensure_scratch(*devs[r], mtp_.scratch_a[r], h_bytes);
-                if (!eb) return eb.status();
-                if (!(st = devs[r]->copy_to_device(**eb, 0, emb_host.data(), h_bytes))) return st;
-                emb_b[r] = *eb;
+        }
+        return emb_host;
+    }
+
+    Status project_lm_head_pair(Buffer& h0, Buffer& h1, uint32_t seq_q,
+                                bool reuse_a_preq, bool launch_batch_argmax,
+                                BufferPtr* out_normed0 = nullptr, BufferPtr* out_normed1 = nullptr) {
+        Buffer* hs[2] = {&h0, &h1};
+        const std::size_t h_all_bytes = static_cast<std::size_t>(seq_q) * H * sizeof(float);
+        BufferPtr normed[2];
+        Status st = Status::ok();
+        for (int r = 0; r < 2; ++r) {
+            Device& d = *devs[r];
+            Stream& ds = *streams[r];
+            auto& sc = *scs[r];
+            auto fn = m.ensure_scratch(d, sc.lm_norm, h_all_bytes);
+            if (!fn) return fn.status();
+            const WeightBuf& onorm = (r == 0) ? m.output_norm_ : m.tp_peer_output_norm_;
+            const WeightBuf& hrd   = (r == 0) ? m.hc_head_read_ : m.tp_peer_hc_head_read_;
+            const HcWeights& ohc   = (r == 0) ? m.output_hc_ : m.tp_peer_output_hc_;
+            const WeightBuf& lmh   = (r == 0) ? m.lm_head_ : m.tp_peer_lm_head_;
+            if (m.cfg_.is_hc() && m.cfg_.hc_static) {
+                if (!(st = m.run_static_hc_read(d, *hs[r], *hrd.buf, *onorm.buf, **fn, seq_q))) return st;
+            } else if (m.cfg_.is_hc()) {
+                if (!(st = m.run_hc_read(d, *hs[r], ohc, **fn, nullptr, seq_q))) return st;
+            } else {
+                if (!(st = d.op_rmsnorm(ds, *hs[r], *onorm.buf, **fn,
+                                        {.rows = seq_q, .cols = H, .eps = m.cfg_.rms_norm_eps,
+                                         .add_one = m.cfg_.rms_norm_add_one}))) return st;
+            }
+            normed[r] = *fn;
+            const uint32_t vc = m.tp_vocab_counts_[r];
+            auto lb = m.ensure_scratch(d, sc.logits, static_cast<std::size_t>(seq_q) * vc * sizeof(float));
+            if (!lb) return lb.status();
+            if (!(st = d.op_gemm(ds, **fn, *lmh.buf, **lb,
+                                 {.M = seq_q, .N = vc, .K = H, .trans_b = true,
+                                  .b_dtype = lmh.dtype, .reuse_a_preq = reuse_a_preq}))) return st;
+            if (launch_batch_argmax) (void)d.op_argmax_batch_launch(ds, **lb, seq_q, vc);
+        }
+        if (out_normed0) *out_normed0 = normed[0];
+        if (out_normed1) *out_normed1 = normed[1];
+        return Status::ok();
+    }
+
+    StatusOr<std::vector<int32_t>> read_argmax_rows_fallback(uint32_t seq_q) {
+        std::vector<int32_t> preds(seq_q, 0);
+        Status st = Status::ok();
+        for (uint32_t t = 0u; t < seq_q; ++t) {
+            int32_t idx[2] = {0, 0};
+            float val[2] = {-std::numeric_limits<float>::infinity(), -std::numeric_limits<float>::infinity()};
+            for (int r = 0; r < 2; ++r) {
+                Device& d = *devs[r];
+                Stream& ds = *streams[r];
+                auto& sc = *scs[r];
+                const uint32_t vc = m.tp_vocab_counts_[r];
+                const std::size_t row_b = static_cast<std::size_t>(vc) * sizeof(float);
+                const std::size_t row_off = static_cast<std::size_t>(t) * row_b;
+                if (t == 0u) {
+                    auto id_or = d.op_argmax(ds, *sc.logits, vc);
+                    if (!id_or) return id_or.status();
+                    idx[r] = *id_or;
+                } else {
+                    auto row_buf = m.ensure_scratch(d, m.mtp_.scratch_e[r], row_b);
+                    if (!row_buf) return row_buf.status();
+                    if (!(st = d.copy_buffer(ds, *sc.logits, row_off, **row_buf, 0, row_b))) return st;
+                    auto id_or = d.op_argmax(ds, **row_buf, vc);
+                    if (!id_or) return id_or.status();
+                    idx[r] = *id_or;
+                }
+                if (!(st = d.copy_from_device(&val[r], *sc.logits,
+                                              row_off + static_cast<std::size_t>(idx[r]) * sizeof(float),
+                                              sizeof(float)))) return st;
+            }
+            preds[t] = merge_vocab_argmax(idx[0], val[0], idx[1], val[1]);
+        }
+        return preds;
+    }
+
+    StatusOr<std::vector<int32_t>> read_argmax_batch(uint32_t seq_q, bool launch_first) {
+        if (seq_q <= 16u) {
+            Status b0 = launch_first
+                ? devs[0]->op_argmax_batch_launch(*streams[0], *scs[0]->logits, seq_q, m.tp_vocab_counts_[0])
+                : Status::ok();
+            Status b1 = (launch_first && b0)
+                ? devs[1]->op_argmax_batch_launch(*streams[1], *scs[1]->logits, seq_q, m.tp_vocab_counts_[1])
+                : b0;
+            if (b0 && b1) {
+                int32_t ids0[16], ids1[16];
+                float vals0[16], vals1[16];
+                Status r0 = devs[0]->op_argmax_batch_read(*streams[0], seq_q, ids0, vals0);
+                Status r1 = r0 ? devs[1]->op_argmax_batch_read(*streams[1], seq_q, ids1, vals1) : r0;
+                if (r0 && r1) {
+                    std::vector<int32_t> preds(seq_q, 0);
+                    for (uint32_t t = 0u; t < seq_q; ++t) {
+                        preds[t] = merge_vocab_argmax(ids0[t], vals0[t], ids1[t], vals1[t]);
+                    }
+                    return preds;
+                }
+                if (launch_first) return r0 ? r1 : r0;
             }
         }
-    } else {
+        return read_argmax_rows_fallback(seq_q);
+    }
+
+    // ---- Block Runner phases (5a..5f) ----
+    Status embed_block_tokens(std::span<const int32_t> next_tokens, bool pre_uploaded_emb, BufferPtr emb_b[2]) {
+        const uint32_t seq_q = static_cast<uint32_t>(next_tokens.size());
+        const std::size_t h_bytes = static_cast<std::size_t>(seq_q) * H * sizeof(float);
+        const int n_emb_ranks = (m.mtp_.kind == MtpKind::NemoChonkMl5) ? 1 : 2;
+        Status st = Status::ok();
+        if (m.host_tok_embd_.valid()) {
+            std::vector<float> emb_host;
+            if (!pre_uploaded_emb) emb_host = dequant_host_embeddings(next_tokens);
+            for (int r = 0; r < n_emb_ranks; ++r) {
+                auto eb = m.ensure_scratch(*devs[r], m.mtp_.scratch_a[r], h_bytes);
+                if (!eb) return eb.status();
+                if (!pre_uploaded_emb) {
+                    if (!(st = devs[r]->copy_to_device(**eb, 0, emb_host.data(), h_bytes))) return st;
+                }
+                emb_b[r] = *eb;
+            }
+            return Status::ok();
+        }
         for (int r = 0; r < n_emb_ranks; ++r) {
-            const WeightBuf& te = (r == 0) ? token_embd_ : (tp_peer_token_embd_.buf ? tp_peer_token_embd_ : token_embd_);
-            auto id_b = ensure_scratch(*devs[r], scs[r]->ids, static_cast<std::size_t>(seq_q) * sizeof(int32_t));
-            auto eb   = ensure_scratch(*devs[r], mtp_.scratch_a[r], h_bytes);
+            const WeightBuf& te = (r == 0) ? m.token_embd_
+                                           : (m.tp_peer_token_embd_.buf ? m.tp_peer_token_embd_ : m.token_embd_);
+            auto id_b = m.ensure_scratch(*devs[r], scs[r]->ids, static_cast<std::size_t>(seq_q) * sizeof(int32_t));
+            auto eb   = m.ensure_scratch(*devs[r], m.mtp_.scratch_a[r], h_bytes);
             if (!id_b || !eb) return Status::out_of_memory("MTP embed scratch failed");
             if (!pre_uploaded_emb) {
                 if (!(st = devs[r]->copy_to_device(**id_b, 0, next_tokens.data(),
                                                    static_cast<std::size_t>(seq_q) * sizeof(int32_t)))) return st;
             }
             if (!(st = devs[r]->op_embedding(*streams[r], *te.buf, **id_b, **eb,
-                                             {.tokens = seq_q, .hidden_dim = H, .vocab_size = cfg_.vocab_size,
-                                              .weight_dtype = te.dtype, .scale = te.tensor_scale * cfg_.embedding_scale}))) return st;
+                                             {.tokens = seq_q, .hidden_dim = H, .vocab_size = m.cfg_.vocab_size,
+                                              .weight_dtype = te.dtype,
+                                              .scale = te.tensor_scale * m.cfg_.embedding_scale}))) return st;
             emb_b[r] = *eb;
         }
+        return Status::ok();
     }
 
-    // ---- 5b. MTP Entry Projection ----
-    BufferPtr hw[2];
-    if (mtp_.kind == MtpKind::Qwen4Hc) {
-        // Qwen4 HC MTP entry:
-        //   ne = RMSNorm(e; enorm)                [seq_q, H]
-        //   nh = flat RMSNorm(h_wide; hnorm)      [seq_q, HC*H]
-        //   fe = fc_e @ ne                        [seq_q, H]
-        //   hw[t, c, :] = fc_h @ nh[t, c, :] + fe[t, :]   (replicated on GPU0 & GPU1!)
-        for (int r = 0; r < 2; ++r) {
-            auto ne_b = ensure_scratch(*devs[r], mtp_.scratch_b[r], h_bytes);
-            auto fe_b = ensure_scratch(*devs[r], scs[r]->post_norm, h_bytes);
-            auto nh_b = ensure_scratch(*devs[r], mtp_.scratch_c[r], stream_bytes);
-            auto hw_b = ensure_scratch(*devs[r], mtp_.scratch_d[r], stream_bytes);
-            if (!ne_b || !fe_b || !nh_b || !hw_b) return Status::out_of_memory("Qwen4 MTP entry scratch failed");
+    Status run_block_entry_proj(uint32_t seq_q, uint32_t HC, uint32_t stream_dim,
+                                const BufferPtr emb_b[2], const Buffer* const h_ins[2], BufferPtr hw[2]) {
+        const std::size_t h_bytes = static_cast<std::size_t>(seq_q) * H * sizeof(float);
+        const std::size_t stream_bytes = static_cast<std::size_t>(seq_q) * stream_dim * sizeof(float);
+        Status st = Status::ok();
+        if (m.mtp_.kind == MtpKind::Qwen4Hc) {
+            for (int r = 0; r < 2; ++r) {
+                auto ne_b = m.ensure_scratch(*devs[r], m.mtp_.scratch_b[r], h_bytes);
+                auto fe_b = m.ensure_scratch(*devs[r], scs[r]->post_norm, h_bytes);
+                auto nh_b = m.ensure_scratch(*devs[r], m.mtp_.scratch_c[r], stream_bytes);
+                auto hw_b = m.ensure_scratch(*devs[r], m.mtp_.scratch_d[r], stream_bytes);
+                if (!ne_b || !fe_b || !nh_b || !hw_b) return Status::out_of_memory("Qwen4 MTP entry scratch failed");
 
-            if (!(st = devs[r]->op_rmsnorm(*streams[r], *emb_b[r], *mtp_.enorm[r].buf, **ne_b,
-                                           {.rows = seq_q, .cols = H, .eps = cfg_.rms_norm_eps, .add_one = cfg_.rms_norm_add_one}))) return st;
-            if (!(st = devs[r]->op_rmsnorm(*streams[r], *h_ins[r], *mtp_.hnorm[r].buf, **nh_b,
-                                           {.rows = seq_q, .cols = stream_dim, .eps = cfg_.rms_norm_eps, .add_one = cfg_.rms_norm_add_one}))) return st;
-            if (!(st = devs[r]->op_gemm(*streams[r], **ne_b, *mtp_.fc_e[r].buf, **fe_b,
-                                        {.M = seq_q, .N = H, .K = H, .trans_b = true, .b_dtype = mtp_.fc_e[r].dtype}))) return st;
-            // All seq_q * HC sub-streams in ONE batched GEMM!
-            if (!(st = devs[r]->op_gemm(*streams[r], **nh_b, *mtp_.fc_h[r].buf, **hw_b,
-                                        {.M = seq_q * HC, .N = H, .K = H, .trans_b = true, .b_dtype = mtp_.fc_h[r].dtype}))) return st;
-            // Broadcast-add fe[t, :] into hw[t, c, :] for c = 0..HC-1
-            if (seq_q == 1u) {
-                if (!(st = devs[r]->op_bias_add(*streams[r], **fe_b, **hw_b, {.rows = HC, .cols = H}))) return st;
-            } else {
-                // Tile fe [seq_q, H] -> [seq_q, HC, H] in nh_b (dead now!) and op_add!
-                const std::size_t row_b = static_cast<std::size_t>(H) * sizeof(float);
-                for (uint32_t t = 0u; t < seq_q; ++t) {
-                    for (uint32_t c = 0u; c < HC; ++c) {
-                        if (!(st = devs[r]->copy_buffer(*streams[r], **fe_b, t * row_b,
-                                                        **nh_b, (static_cast<std::size_t>(t) * HC + c) * row_b, row_b))) return st;
+                if (!(st = devs[r]->op_rmsnorm(*streams[r], *emb_b[r], *m.mtp_.enorm[r].buf, **ne_b,
+                                               {.rows = seq_q, .cols = H, .eps = m.cfg_.rms_norm_eps,
+                                                .add_one = m.cfg_.rms_norm_add_one}))) return st;
+                if (!(st = devs[r]->op_rmsnorm(*streams[r], *h_ins[r], *m.mtp_.hnorm[r].buf, **nh_b,
+                                               {.rows = seq_q, .cols = stream_dim, .eps = m.cfg_.rms_norm_eps,
+                                                .add_one = m.cfg_.rms_norm_add_one}))) return st;
+                if (!(st = devs[r]->op_gemm(*streams[r], **ne_b, *m.mtp_.fc_e[r].buf, **fe_b,
+                                            {.M = seq_q, .N = H, .K = H, .trans_b = true,
+                                             .b_dtype = m.mtp_.fc_e[r].dtype}))) return st;
+                if (!(st = devs[r]->op_gemm(*streams[r], **nh_b, *m.mtp_.fc_h[r].buf, **hw_b,
+                                            {.M = seq_q * HC, .N = H, .K = H, .trans_b = true,
+                                             .b_dtype = m.mtp_.fc_h[r].dtype}))) return st;
+                if (seq_q == 1u) {
+                    if (!(st = devs[r]->op_bias_add(*streams[r], **fe_b, **hw_b, {.rows = HC, .cols = H}))) return st;
+                } else {
+                    const std::size_t row_b = static_cast<std::size_t>(H) * sizeof(float);
+                    for (uint32_t t = 0u; t < seq_q; ++t) {
+                        for (uint32_t c = 0u; c < HC; ++c) {
+                            if (!(st = devs[r]->copy_buffer(*streams[r], **fe_b, t * row_b,
+                                                            **nh_b, (static_cast<std::size_t>(t) * HC + c) * row_b,
+                                                            row_b))) return st;
+                        }
                     }
+                    if (!(st = devs[r]->op_add(*streams[r], **hw_b, **nh_b, **hw_b, {.count = seq_q * stream_dim}))) return st;
                 }
-                if (!(st = devs[r]->op_add(*streams[r], **hw_b, **nh_b, **hw_b, {.count = seq_q * stream_dim}))) return st;
+                hw[r] = *hw_b;
             }
-            hw[r] = *hw_b;
+            return Status::ok();
         }
-    } else {
-        // NemoChonk ML5 MTP entry:
-        //   GPU0: x0_part0 = fc_e @ RMSNorm(e; enorm)
-        //   GPU1: x0_part1 = fc_h @ RMSNorm(h; hnorm)
-        //   P2P AllReduce -> x0 on BOTH GPUs!
-        auto ne0 = ensure_scratch(*devs[0], mtp_.scratch_b[0], h_bytes);
-        auto nh1 = ensure_scratch(*devs[1], mtp_.scratch_b[1], h_bytes);
-        auto x0_0 = ensure_scratch(*devs[0], mtp_.scratch_d[0], h_bytes);
-        auto x0_1 = ensure_scratch(*devs[1], mtp_.scratch_d[1], h_bytes);
+        // NemoChonk ML5 MTP entry: GPU0 fc_e + GPU1 fc_h -> P2P AllReduce
+        auto ne0  = m.ensure_scratch(*devs[0], m.mtp_.scratch_b[0], h_bytes);
+        auto nh1  = m.ensure_scratch(*devs[1], m.mtp_.scratch_b[1], h_bytes);
+        auto x0_0 = m.ensure_scratch(*devs[0], m.mtp_.scratch_d[0], h_bytes);
+        auto x0_1 = m.ensure_scratch(*devs[1], m.mtp_.scratch_d[1], h_bytes);
         if (!ne0 || !nh1 || !x0_0 || !x0_1) return Status::out_of_memory("NemoChonk MTP entry scratch failed");
 
-        if (!(st = devs[0]->op_rmsnorm(*streams[0], *emb_b[0], *mtp_.enorm[0].buf, **ne0,
-                                       {.rows = seq_q, .cols = H, .eps = cfg_.rms_norm_eps, .add_one = false}))) return st;
-        if (!(st = devs[1]->op_rmsnorm(*streams[1], *h_ins[1], *mtp_.hnorm[1].buf, **nh1,
-                                       {.rows = seq_q, .cols = H, .eps = cfg_.rms_norm_eps, .add_one = false}))) return st;
-        if (!(st = devs[0]->op_gemm(*streams[0], **ne0, *mtp_.fc_e[0].buf, **x0_0,
-                                    {.M = seq_q, .N = H, .K = H, .trans_b = true, .b_dtype = mtp_.fc_e[0].dtype}))) return st;
-        if (!(st = devs[1]->op_gemm(*streams[1], **nh1, *mtp_.fc_h[1].buf, **x0_1,
-                                    {.M = seq_q, .N = H, .K = H, .trans_b = true, .b_dtype = mtp_.fc_h[1].dtype}))) return st;
+        if (!(st = devs[0]->op_rmsnorm(*streams[0], *emb_b[0], *m.mtp_.enorm[0].buf, **ne0,
+                                       {.rows = seq_q, .cols = H, .eps = m.cfg_.rms_norm_eps, .add_one = false}))) return st;
+        if (!(st = devs[1]->op_rmsnorm(*streams[1], *h_ins[1], *m.mtp_.hnorm[1].buf, **nh1,
+                                       {.rows = seq_q, .cols = H, .eps = m.cfg_.rms_norm_eps, .add_one = false}))) return st;
+        if (!(st = devs[0]->op_gemm(*streams[0], **ne0, *m.mtp_.fc_e[0].buf, **x0_0,
+                                    {.M = seq_q, .N = H, .K = H, .trans_b = true,
+                                     .b_dtype = m.mtp_.fc_e[0].dtype}))) return st;
+        if (!(st = devs[1]->op_gemm(*streams[1], **nh1, *m.mtp_.fc_h[1].buf, **x0_1,
+                                    {.M = seq_q, .N = H, .K = H, .trans_b = true,
+                                     .b_dtype = m.mtp_.fc_h[1].dtype}))) return st;
         std::vector<Buffer*> ar_x0 = {x0_0->get(), x0_1->get()};
-        if (!(st = tp_full_comm_->all_reduce_sum(ar_x0, seq_q * H))) return st;
+        if (!(st = m.tp_full_comm_->all_reduce_sum(ar_x0, seq_q * H))) return st;
         hw[0] = *x0_0;
         hw[1] = *x0_1;
+        return Status::ok();
     }
 
-    // ---- 5c. Pre-Attention Norm / HC Read + Head-Split Attention ----
-    BufferPtr norm_b[2], attn_hc_inj[2], proj_out[2];
-    for (int r = 0; r < 2; ++r) {
-        auto& lw = mtp_.layer[r];
-        auto nb = ensure_scratch(*devs[r], scs[r]->norm, h_bytes);
-        auto po = ensure_scratch(*devs[r], scs[r]->proj_out, h_bytes);
-        if (!nb || !po) return Status::out_of_memory("MTP attn scratch failed");
-        norm_b[r] = *nb;
-        proj_out[r] = *po;
-        if (mtp_.kind == MtpKind::Qwen4Hc) {
-            auto inj = ensure_scratch(*devs[r], scs[r]->hc_inj, static_cast<std::size_t>(seq_q) * HC * sizeof(float));
-            if (!inj) return inj.status();
-            attn_hc_inj[r] = *inj;
-            if (!(st = run_hc_read(*devs[r], *hw[r], lw.hc_attn, *norm_b[r], attn_hc_inj[r].get(), seq_q))) return st;
-        } else {
-            if (!(st = devs[r]->op_rmsnorm(*streams[r], *hw[r], *lw.attn_norm.buf, *norm_b[r],
-                                           {.rows = seq_q, .cols = H, .eps = cfg_.rms_norm_eps, .add_one = false}))) return st;
-        }
-    }
+    Status run_block_attention(uint32_t seq_q, uint32_t kv_pos, uint32_t HC, uint32_t stream_dim,
+                               bool compute_last_logits, BufferPtr hw[2],
+                               BufferPtr attn_hc_inj[2], BufferPtr proj_out[2], bool& fused_attn_hc_done) {
+        const std::size_t h_bytes = static_cast<std::size_t>(seq_q) * H * sizeof(float);
+        const uint32_t seq_kv = kv_pos + seq_q;
+        BufferPtr norm_b[2];
+        Status st = Status::ok();
 
-    for (int r = 0; r < 2; ++r) {
-        auto& lw = mtp_.layer[r];
-        const uint32_t sq_h = lw.tp_num_q_heads;
-        const uint32_t skv_h = lw.tp_num_kv_heads;
-        const uint32_t sq_dim = sq_h * cfg_.head_dim;
-        const uint32_t skv_dim = skv_h * cfg_.head_dim;
-        auto qb = ensure_scratch(*devs[r], scs[r]->q, static_cast<std::size_t>(seq_q) * sq_dim * sizeof(float));
-        auto kb = ensure_scratch(*devs[r], scs[r]->k, static_cast<std::size_t>(seq_q) * skv_dim * sizeof(float));
-        auto vb = ensure_scratch(*devs[r], scs[r]->v, static_cast<std::size_t>(seq_q) * skv_dim * sizeof(float));
-        if (!qb || !kb || !vb) return Status::out_of_memory("MTP QKV scratch failed");
-
-        bool qkv_multi_done = false;
-        if (lw.attn_has_output_gate) {
-            auto qgb = ensure_scratch(*devs[r], scs[r]->qg, static_cast<std::size_t>(seq_q) * 2u * sq_dim * sizeof(float));
-            auto qgate = ensure_scratch(*devs[r], scs[r]->q_gate, static_cast<std::size_t>(seq_q) * sq_dim * sizeof(float));
-            if (!qgb || !qgate) return Status::out_of_memory("MTP Q-gate scratch failed");
-            if (seq_q <= 6u && lw.wq.dtype == DType::Q8_0 && lw.wk.dtype == DType::Q8_0 && lw.wv.dtype == DType::Q8_0) {
-                const Device::GemmMultiOut mouts[3] = {
-                    {lw.wq.buf.get(), qgb->get(), 2u * sq_dim, 0u, 2u * sq_dim, DType::Q8_0, 1.0f, 0.0f},
-                    {lw.wk.buf.get(), kb->get(),  skv_dim,     0u, skv_dim,     DType::Q8_0, 1.0f, 0.0f},
-                    {lw.wv.buf.get(), vb->get(),  skv_dim,     0u, skv_dim,     DType::Q8_0, 1.0f, 0.0f},
-                };
-                if (devs[r]->op_gemm_multi(*streams[r], *norm_b[r], mouts, 3u, seq_q, H).is_ok()) {
-                    qkv_multi_done = true;
-                }
-            }
-            if (!qkv_multi_done) {
-                if (!(st = devs[r]->op_gemm(*streams[r], *norm_b[r], *lw.wq.buf, **qgb,
-                                            {.M = seq_q, .N = 2u * sq_dim, .K = H, .trans_b = true, .b_dtype = lw.wq.dtype}))) return st;
-            }
-            if (!(st = devs[r]->op_q_gate_split(*streams[r], **qgb, **qb, **qgate,
-                                                {.tokens = seq_q, .n_heads = sq_h, .head_dim = cfg_.head_dim}))) return st;
-        } else {
-            if (seq_q <= 6u && lw.wq.dtype == DType::Q8_0 && lw.wk.dtype == DType::Q8_0 && lw.wv.dtype == DType::Q8_0) {
-                const Device::GemmMultiOut mouts[3] = {
-                    {lw.wq.buf.get(), qb->get(), sq_dim,  0u, sq_dim,  DType::Q8_0, 1.0f, 0.0f},
-                    {lw.wk.buf.get(), kb->get(), skv_dim, 0u, skv_dim, DType::Q8_0, 1.0f, 0.0f},
-                    {lw.wv.buf.get(), vb->get(), skv_dim, 0u, skv_dim, DType::Q8_0, 1.0f, 0.0f},
-                };
-                if (devs[r]->op_gemm_multi(*streams[r], *norm_b[r], mouts, 3u, seq_q, H).is_ok()) {
-                    qkv_multi_done = true;
-                }
-            }
-            if (!qkv_multi_done) {
-                if (!(st = devs[r]->op_gemm(*streams[r], *norm_b[r], *lw.wq.buf, **qb,
-                                            {.M = seq_q, .N = sq_dim, .K = H, .trans_b = true, .b_dtype = lw.wq.dtype}))) return st;
-            }
-        }
-        if (!qkv_multi_done) {
-            if (!(st = devs[r]->op_gemm(*streams[r], *norm_b[r], *lw.wk.buf, **kb,
-                                        {.M = seq_q, .N = skv_dim, .K = H, .trans_b = true, .b_dtype = lw.wk.dtype, .reuse_a_preq = true}))) return st;
-            if (!(st = devs[r]->op_gemm(*streams[r], *norm_b[r], *lw.wv.buf, **vb,
-                                        {.M = seq_q, .N = skv_dim, .K = H, .trans_b = true, .b_dtype = lw.wv.dtype, .reuse_a_preq = true}))) return st;
-        }
-
-        bool fused_qk_kv = false;
-        if (mtp_.kind == MtpKind::Qwen4Hc) {
-            const QkNormRopeParams qkrp{
-                .tokens = seq_q, .n_q_heads = sq_h, .n_kv_heads = skv_h,
-                .head_dim = cfg_.head_dim, .pos_offset = kv_pos,
-                .theta = cfg_.rope_theta, .eps = cfg_.rms_norm_eps,
-                .neox_style = cfg_.rope_neox, .add_one = cfg_.rms_norm_add_one,
-                .rope_dim = cfg_.rope_dim};
-            Status fk = devs[r]->op_qk_norm_rope_kv_store(
-                *streams[r], **qb, **kb, **vb,
-                lw.q_norm.buf.get(), lw.k_norm.buf.get(),
-                *mtp_.kv_k[r], *mtp_.kv_v[r], qkrp, kv_cache_.kv_dtype());
-            if (fk.is_ok()) {
-                fused_qk_kv = true;
+        for (int r = 0; r < 2; ++r) {
+            auto& lw = m.mtp_.layer[r];
+            auto nb = m.ensure_scratch(*devs[r], scs[r]->norm, h_bytes);
+            auto po = m.ensure_scratch(*devs[r], scs[r]->proj_out, h_bytes);
+            if (!nb || !po) return Status::out_of_memory("MTP attn scratch failed");
+            norm_b[r]   = *nb;
+            proj_out[r] = *po;
+            if (m.mtp_.kind == MtpKind::Qwen4Hc) {
+                auto inj = m.ensure_scratch(*devs[r], scs[r]->hc_inj, static_cast<std::size_t>(seq_q) * HC * sizeof(float));
+                if (!inj) return inj.status();
+                attn_hc_inj[r] = *inj;
+                if (!(st = m.run_hc_read(*devs[r], *hw[r], lw.hc_attn, *norm_b[r], attn_hc_inj[r].get(), seq_q))) return st;
             } else {
-                if (!(st = devs[r]->op_qk_norm_rope(*streams[r], **qb, **kb, lw.q_norm.buf.get(), lw.k_norm.buf.get(), qkrp))) return st;
+                if (!(st = devs[r]->op_rmsnorm(*streams[r], *hw[r], *lw.attn_norm.buf, *norm_b[r],
+                                               {.rows = seq_q, .cols = H, .eps = m.cfg_.rms_norm_eps, .add_one = false}))) return st;
             }
         }
-        if (!fused_qk_kv) {
-            if (!(st = devs[r]->op_kv_store(*streams[r], **kb, **vb, *mtp_.kv_k[r], *mtp_.kv_v[r],
-                                            {.seq_q = seq_q, .n_kv_heads = skv_h, .head_dim = cfg_.head_dim,
-                                             .dst_pos_offset = kv_pos, .kv_dtype = kv_cache_.kv_dtype()}))) return st;
-        }
 
-        auto ao = ensure_scratch(*devs[r], scs[r]->attn_out, static_cast<std::size_t>(seq_q) * sq_dim * sizeof(float));
-        if (!ao) return ao.status();
-        const bool gqa_inline_gate = (lw.attn_has_output_gate && seq_q <= 8u &&
-                                      skv_h > 0u && (sq_h % skv_h) == 0u &&
-                                      (sq_h / skv_h) >= 2u && (sq_h / skv_h) <= 16u &&
-                                      (cfg_.head_dim == 64u || cfg_.head_dim == 128u || cfg_.head_dim == 256u));
-        const bool emit_ao_q8 = (!(compute_last_logits && seq_q > 1u) && seq_q <= 6u &&
-                                 lw.wo.dtype == DType::Q8_0 && (cfg_.head_dim & 31u) == 0u);
-        if (!(st = devs[r]->op_attention(*streams[r], **qb, *mtp_.kv_k[r], *mtp_.kv_v[r], **ao,
-                                         {.seq_q = seq_q, .seq_kv = seq_kv,
-                                          .n_heads = sq_h, .n_kv_heads = skv_h,
-                                          .head_dim = cfg_.head_dim, .pos_offset = kv_pos,
-                                          .scale = 0.0f, .causal = true,
-                                          .sliding_window = 0u,
-                                          .logit_softcap = cfg_.attn_logit_softcapping,
-                                          .kv_dtype = kv_cache_.kv_dtype(),
-                                          .out_gate = gqa_inline_gate ? scs[r]->q_gate.get() : nullptr,
-                                          .emit_q8_preq = emit_ao_q8}))) return st;
-        if (lw.attn_has_output_gate && !gqa_inline_gate) {
-            if (!(st = devs[r]->op_sigmoid_mul(*streams[r], *scs[r]->q_gate, **ao,
-                                               {.rows = seq_q, .cols = sq_dim, .scalar_gate = false}))) return st;
-        }
-        // When compute_last_logits && seq_q > 1, KV cache already stored all seq_q rows;
-        // slice ONLY the final proposal row so wo + AR + HC + MoE + shexp + AR run at M=1 (4x faster Round 0!).
-        if (compute_last_logits && seq_q > 1u) {
-            const std::size_t ao_row_b = static_cast<std::size_t>(sq_dim) * sizeof(float);
-            const std::size_t hw_row_b = static_cast<std::size_t>(stream_dim) * sizeof(float);
-            auto ao1 = ensure_scratch(*devs[r], mtp_.scratch_e[r], std::max(ao_row_b, hw_row_b));
-            if (!ao1) return ao1.status();
-            if (!(st = devs[r]->copy_buffer(*streams[r], **ao, static_cast<std::size_t>(seq_q - 1u) * ao_row_b, **ao1, 0, ao_row_b))) return st;
-            if (!(st = devs[r]->op_gemm(*streams[r], **ao1, *lw.wo.buf, *proj_out[r],
-                                        {.M = 1u, .N = H, .K = sq_dim, .trans_b = true, .b_dtype = lw.wo.dtype}))) return st;
-            // Shift final row of hw[r] (and attn_hc_inj[r] if Qwen4) to index 0!
-            if (!(st = devs[r]->copy_buffer(*streams[r], *hw[r], static_cast<std::size_t>(seq_q - 1u) * hw_row_b, **ao1, 0, hw_row_b))) return st;
-            if (!(st = devs[r]->copy_buffer(*streams[r], **ao1, 0, *hw[r], 0, hw_row_b))) return st;
-            if (mtp_.kind == MtpKind::Qwen4Hc && attn_hc_inj[r]) {
-                const std::size_t inj_row_b = static_cast<std::size_t>(HC) * sizeof(float);
-                if (!(st = devs[r]->copy_buffer(*streams[r], *attn_hc_inj[r], static_cast<std::size_t>(seq_q - 1u) * inj_row_b, **ao1, 0, inj_row_b))) return st;
-                if (!(st = devs[r]->copy_buffer(*streams[r], **ao1, 0, *attn_hc_inj[r], 0, inj_row_b))) return st;
+        for (int r = 0; r < 2; ++r) {
+            auto& lw = m.mtp_.layer[r];
+            const uint32_t sq_h = lw.tp_num_q_heads;
+            const uint32_t skv_h = lw.tp_num_kv_heads;
+            const uint32_t sq_dim = sq_h * m.cfg_.head_dim;
+            const uint32_t skv_dim = skv_h * m.cfg_.head_dim;
+            auto qb = m.ensure_scratch(*devs[r], scs[r]->q, static_cast<std::size_t>(seq_q) * sq_dim * sizeof(float));
+            auto kb = m.ensure_scratch(*devs[r], scs[r]->k, static_cast<std::size_t>(seq_q) * skv_dim * sizeof(float));
+            auto vb = m.ensure_scratch(*devs[r], scs[r]->v, static_cast<std::size_t>(seq_q) * skv_dim * sizeof(float));
+            if (!qb || !kb || !vb) return Status::out_of_memory("MTP QKV scratch failed");
+
+            Buffer* q_proj_dst = qb->get();
+            uint32_t q_proj_n = sq_dim;
+            if (lw.attn_has_output_gate) {
+                auto qgb   = m.ensure_scratch(*devs[r], scs[r]->qg, static_cast<std::size_t>(seq_q) * 2u * sq_dim * sizeof(float));
+                auto qgate = m.ensure_scratch(*devs[r], scs[r]->q_gate, static_cast<std::size_t>(seq_q) * sq_dim * sizeof(float));
+                if (!qgb || !qgate) return Status::out_of_memory("MTP Q-gate scratch failed");
+                q_proj_dst = qgb->get();
+                q_proj_n = 2u * sq_dim;
             }
-        } else {
-            if (!(st = devs[r]->op_gemm(*streams[r], **ao, *lw.wo.buf, *proj_out[r],
-                                        {.M = seq_q, .N = H, .K = sq_dim, .trans_b = true, .b_dtype = lw.wo.dtype, .reuse_a_preq = emit_ao_q8}))) return st;
-        }
-    }
 
-    const uint32_t post_m = (compute_last_logits && seq_q > 1u) ? 1u : seq_q;
-    const std::size_t post_h_bytes = static_cast<std::size_t>(post_m) * H * sizeof(float);
-    bool fused_attn_hc_done = false;
-    if (mtp_.kind == MtpKind::Qwen4Hc && post_m <= 8u && mtp_.layer[0].hc_ffn.norm.buf != nullptr) {
-        if (devs[0]->op_allreduce_hc_write_norm_q8_peer_pair(
-                *devs[1], *proj_out[0], *proj_out[1], *hw[0], *hw[1],
-                *attn_hc_inj[0], *attn_hc_inj[1],
-                *mtp_.layer[0].hc_ffn.norm.buf, *mtp_.layer[1].hc_ffn.norm.buf,
-                post_m, H, HC, cfg_.rms_norm_eps, cfg_.rms_norm_add_one).is_ok()) {
-            fused_attn_hc_done = true;
-        }
-    }
-    if (!fused_attn_hc_done) {
-        std::vector<Buffer*> ar_att = {proj_out[0].get(), proj_out[1].get()};
-        if (!(st = tp_full_comm_->all_reduce_sum(ar_att, post_m * H))) return st;
-    }
-
-    // ---- 5d. Post-Attention Residual / HC Write + Pre-FFN Norm ----
-    BufferPtr r1[2], ffn_norm_b[2], shortcut_b[2], ffn_hc_inj[2];
-    for (int r = 0; r < 2; ++r) {
-        auto& lw = mtp_.layer[r];
-        auto fnb = ensure_scratch(*devs[r], scs[r]->norm, post_h_bytes);
-        if (!fnb) return fnb.status();
-        ffn_norm_b[r] = *fnb;
-
-        if (mtp_.kind == MtpKind::Qwen4Hc) {
-            if (!fused_attn_hc_done) {
-                if (!(st = run_hc_write(*devs[r], *proj_out[r], *attn_hc_inj[r], *hw[r], post_m))) return st;
+            bool qkv_multi_done = false;
+            if (seq_q <= 6u && lw.wq.dtype == DType::Q8_0 && lw.wk.dtype == DType::Q8_0 && lw.wv.dtype == DType::Q8_0) {
+                const Device::GemmMultiOut mouts[3] = {
+                    {lw.wq.buf.get(), q_proj_dst, q_proj_n, 0u, q_proj_n, DType::Q8_0, 1.0f, 0.0f},
+                    {lw.wk.buf.get(), kb->get(),  skv_dim,  0u, skv_dim,  DType::Q8_0, 1.0f, 0.0f},
+                    {lw.wv.buf.get(), vb->get(),  skv_dim,  0u, skv_dim,  DType::Q8_0, 1.0f, 0.0f},
+                };
+                if (devs[r]->op_gemm_multi(*streams[r], *norm_b[r], mouts, 3u, seq_q, H).is_ok()) {
+                    qkv_multi_done = true;
+                }
             }
-            auto finj = ensure_scratch(*devs[r], scs[r]->hc_inj, static_cast<std::size_t>(post_m) * HC * sizeof(float));
-            if (!finj) return finj.status();
-            ffn_hc_inj[r] = *finj;
-            if (!(st = run_hc_read(*devs[r], *hw[r], lw.hc_ffn, *ffn_norm_b[r], ffn_hc_inj[r].get(), post_m))) return st;
-        } else {
-            // NemoChonk ML5 MTP:
-            //   r1 = x0 + a; ffn_norm = RMSNorm(r1; ffn_norm) [fused op_add_rmsnorm!]
-            //   shortcut = RMSNorm(x0; shortcut_moe_pre_norm)
-            auto r1b = ensure_scratch(*devs[r], mtp_.scratch_c[r], post_h_bytes);
-            auto scb = ensure_scratch(*devs[r], scs[r]->post_norm, post_h_bytes);
-            if (!r1b || !scb) return Status::out_of_memory("NemoChonk MTP join scratch failed");
-            if (!(st = devs[r]->op_add_rmsnorm(*streams[r], *hw[r], *proj_out[r], *lw.ffn_norm.buf, **r1b, *ffn_norm_b[r],
-                                               {.rows = post_m, .cols = H, .eps = cfg_.rms_norm_eps, .add_one = false}))) return st;
-            if (!(st = devs[r]->op_rmsnorm(*streams[r], *hw[r], *lw.ffn_pre_exp_norm.buf, **scb,
-                                           {.rows = post_m, .cols = H, .eps = cfg_.rms_norm_eps, .add_one = false}))) return st;
-            r1[r] = *r1b;
-            shortcut_b[r] = *scb;
+            if (!qkv_multi_done) {
+                if (!(st = devs[r]->op_gemm(*streams[r], *norm_b[r], *lw.wq.buf, *q_proj_dst,
+                                            {.M = seq_q, .N = q_proj_n, .K = H, .trans_b = true, .b_dtype = lw.wq.dtype}))) return st;
+                if (!(st = devs[r]->op_gemm(*streams[r], *norm_b[r], *lw.wk.buf, **kb,
+                                            {.M = seq_q, .N = skv_dim, .K = H, .trans_b = true,
+                                             .b_dtype = lw.wk.dtype, .reuse_a_preq = true}))) return st;
+                if (!(st = devs[r]->op_gemm(*streams[r], *norm_b[r], *lw.wv.buf, **vb,
+                                            {.M = seq_q, .N = skv_dim, .K = H, .trans_b = true,
+                                             .b_dtype = lw.wv.dtype, .reuse_a_preq = true}))) return st;
+            }
+            if (lw.attn_has_output_gate) {
+                if (!(st = devs[r]->op_q_gate_split(*streams[r], *q_proj_dst, **qb, *scs[r]->q_gate,
+                                                    {.tokens = seq_q, .n_heads = sq_h, .head_dim = m.cfg_.head_dim}))) return st;
+            }
+
+            bool fused_qk_kv = false;
+            if (m.mtp_.kind == MtpKind::Qwen4Hc) {
+                const QkNormRopeParams qkrp{
+                    .tokens = seq_q, .n_q_heads = sq_h, .n_kv_heads = skv_h,
+                    .head_dim = m.cfg_.head_dim, .pos_offset = kv_pos,
+                    .theta = m.cfg_.rope_theta, .eps = m.cfg_.rms_norm_eps,
+                    .neox_style = m.cfg_.rope_neox, .add_one = m.cfg_.rms_norm_add_one,
+                    .rope_dim = m.cfg_.rope_dim};
+                if (devs[r]->op_qk_norm_rope_kv_store(
+                        *streams[r], **qb, **kb, **vb,
+                        lw.q_norm.buf.get(), lw.k_norm.buf.get(),
+                        *m.mtp_.kv_k[r], *m.mtp_.kv_v[r], qkrp, m.kv_cache_.kv_dtype()).is_ok()) {
+                    fused_qk_kv = true;
+                } else {
+                    if (!(st = devs[r]->op_qk_norm_rope(*streams[r], **qb, **kb,
+                                                        lw.q_norm.buf.get(), lw.k_norm.buf.get(), qkrp))) return st;
+                }
+            }
+            if (!fused_qk_kv) {
+                if (!(st = devs[r]->op_kv_store(*streams[r], **kb, **vb, *m.mtp_.kv_k[r], *m.mtp_.kv_v[r],
+                                                {.seq_q = seq_q, .n_kv_heads = skv_h, .head_dim = m.cfg_.head_dim,
+                                                 .dst_pos_offset = kv_pos, .kv_dtype = m.kv_cache_.kv_dtype()}))) return st;
+            }
+
+            auto ao = m.ensure_scratch(*devs[r], scs[r]->attn_out, static_cast<std::size_t>(seq_q) * sq_dim * sizeof(float));
+            if (!ao) return ao.status();
+            const bool gqa_inline_gate = (lw.attn_has_output_gate && seq_q <= 8u &&
+                                          skv_h > 0u && (sq_h % skv_h) == 0u &&
+                                          (sq_h / skv_h) >= 2u && (sq_h / skv_h) <= 16u &&
+                                          (m.cfg_.head_dim == 64u || m.cfg_.head_dim == 128u || m.cfg_.head_dim == 256u));
+            const bool emit_ao_q8 = (!(compute_last_logits && seq_q > 1u) && seq_q <= 6u &&
+                                     lw.wo.dtype == DType::Q8_0 && (m.cfg_.head_dim & 31u) == 0u);
+            if (!(st = devs[r]->op_attention(*streams[r], **qb, *m.mtp_.kv_k[r], *m.mtp_.kv_v[r], **ao,
+                                             {.seq_q = seq_q, .seq_kv = seq_kv,
+                                              .n_heads = sq_h, .n_kv_heads = skv_h,
+                                              .head_dim = m.cfg_.head_dim, .pos_offset = kv_pos,
+                                              .scale = 0.0f, .causal = true,
+                                              .sliding_window = 0u,
+                                              .logit_softcap = m.cfg_.attn_logit_softcapping,
+                                              .kv_dtype = m.kv_cache_.kv_dtype(),
+                                              .out_gate = gqa_inline_gate ? scs[r]->q_gate.get() : nullptr,
+                                              .emit_q8_preq = emit_ao_q8}))) return st;
+            if (lw.attn_has_output_gate && !gqa_inline_gate) {
+                if (!(st = devs[r]->op_sigmoid_mul(*streams[r], *scs[r]->q_gate, **ao,
+                                                   {.rows = seq_q, .cols = sq_dim, .scalar_gate = false}))) return st;
+            }
+            if (compute_last_logits && seq_q > 1u) {
+                // KV cache already stored all seq_q rows; slice ONLY the final proposal row for M=1 tail!
+                const std::size_t ao_row_b = static_cast<std::size_t>(sq_dim) * sizeof(float);
+                const std::size_t hw_row_b = static_cast<std::size_t>(stream_dim) * sizeof(float);
+                auto ao1 = m.ensure_scratch(*devs[r], m.mtp_.scratch_e[r], std::max(ao_row_b, hw_row_b));
+                if (!ao1) return ao1.status();
+                if (!(st = devs[r]->copy_buffer(*streams[r], **ao, static_cast<std::size_t>(seq_q - 1u) * ao_row_b, **ao1, 0, ao_row_b))) return st;
+                if (!(st = devs[r]->op_gemm(*streams[r], **ao1, *lw.wo.buf, *proj_out[r],
+                                            {.M = 1u, .N = H, .K = sq_dim, .trans_b = true, .b_dtype = lw.wo.dtype}))) return st;
+                if (!(st = devs[r]->copy_buffer(*streams[r], *hw[r], static_cast<std::size_t>(seq_q - 1u) * hw_row_b, **ao1, 0, hw_row_b))) return st;
+                if (!(st = devs[r]->copy_buffer(*streams[r], **ao1, 0, *hw[r], 0, hw_row_b))) return st;
+                if (m.mtp_.kind == MtpKind::Qwen4Hc && attn_hc_inj[r]) {
+                    const std::size_t inj_row_b = static_cast<std::size_t>(HC) * sizeof(float);
+                    if (!(st = devs[r]->copy_buffer(*streams[r], *attn_hc_inj[r], static_cast<std::size_t>(seq_q - 1u) * inj_row_b, **ao1, 0, inj_row_b))) return st;
+                    if (!(st = devs[r]->copy_buffer(*streams[r], **ao1, 0, *attn_hc_inj[r], 0, inj_row_b))) return st;
+                }
+            } else {
+                if (!(st = devs[r]->op_gemm(*streams[r], **ao, *lw.wo.buf, *proj_out[r],
+                                            {.M = seq_q, .N = H, .K = sq_dim, .trans_b = true,
+                                             .b_dtype = lw.wo.dtype, .reuse_a_preq = emit_ao_q8}))) return st;
+            }
         }
+
+        const uint32_t post_m = (compute_last_logits && seq_q > 1u) ? 1u : seq_q;
+        fused_attn_hc_done = false;
+        if (m.mtp_.kind == MtpKind::Qwen4Hc && post_m <= 8u && m.mtp_.layer[0].hc_ffn.norm.buf != nullptr) {
+            if (devs[0]->op_allreduce_hc_write_norm_q8_peer_pair(
+                    *devs[1], *proj_out[0], *proj_out[1], *hw[0], *hw[1],
+                    *attn_hc_inj[0], *attn_hc_inj[1],
+                    *m.mtp_.layer[0].hc_ffn.norm.buf, *m.mtp_.layer[1].hc_ffn.norm.buf,
+                    post_m, H, HC, m.cfg_.rms_norm_eps, m.cfg_.rms_norm_add_one).is_ok()) {
+                fused_attn_hc_done = true;
+            }
+        }
+        if (!fused_attn_hc_done) {
+            std::vector<Buffer*> ar_att = {proj_out[0].get(), proj_out[1].get()};
+            if (!(st = m.tp_full_comm_->all_reduce_sum(ar_att, post_m * H))) return st;
+        }
+        return Status::ok();
     }
 
-    // ---- 5e. 100%-VRAM TP=2 MoE + Shared Expert ----
-    const uint32_t E = cfg_.num_experts;
-    const uint32_t K_top = cfg_.num_experts_per_tok;
-    const bool is_latent = (mtp_.kind == MtpKind::NemoChonkMl5 && cfg_.moe_latent_size > 0u);
-    const uint32_t exp_dim = is_latent ? cfg_.moe_latent_size : H;
-    const std::size_t exp_bytes_tok = static_cast<std::size_t>(post_m) * exp_dim * sizeof(float);
+    Status run_block_ffn_and_moe(uint32_t post_m, uint32_t HC, bool fused_attn_hc_done,
+                                 BufferPtr hw[2], const BufferPtr proj_out[2], const BufferPtr attn_hc_inj[2],
+                                 BufferPtr r1[2], BufferPtr ffn_hc_inj[2], BufferPtr moe_out[2]) {
+        const std::size_t post_h_bytes = static_cast<std::size_t>(post_m) * H * sizeof(float);
+        BufferPtr ffn_norm_b[2], shortcut_b[2];
+        Status st = Status::ok();
 
-    BufferPtr moe_out[2], lat_out[2], shexp_out[2];
-    bool mtp_shexp_aux[2] = {false, false};
-    for (int r = 0; r < 2; ++r) {
-        auto& lw = mtp_.layer[r];
-        auto rl = ensure_scratch(*devs[r], scs[r]->moe_logits, static_cast<std::size_t>(post_m) * E * sizeof(float));
-        auto mo = ensure_scratch(*devs[r], scs[r]->moe_out, post_h_bytes);
-        if (!rl || !mo) return Status::out_of_memory("MTP MoE scratch failed");
-        moe_out[r] = *mo;
-        const Buffer& routed_in = shortcut_b[r] ? *shortcut_b[r] : *ffn_norm_b[r];
-        if (!(st = devs[r]->op_gemm(*streams[r], routed_in, *lw.moe_router.buf, **rl,
-                                    {.M = post_m, .N = E, .K = H, .trans_b = true, .b_dtype = lw.moe_router.dtype}))) return st;
+        for (int r = 0; r < 2; ++r) {
+            auto& lw = m.mtp_.layer[r];
+            auto fnb = m.ensure_scratch(*devs[r], scs[r]->norm, post_h_bytes);
+            if (!fnb) return fnb.status();
+            ffn_norm_b[r] = *fnb;
+
+            if (m.mtp_.kind == MtpKind::Qwen4Hc) {
+                if (!fused_attn_hc_done) {
+                    if (!(st = m.run_hc_write(*devs[r], *proj_out[r], *attn_hc_inj[r], *hw[r], post_m))) return st;
+                }
+                auto finj = m.ensure_scratch(*devs[r], scs[r]->hc_inj, static_cast<std::size_t>(post_m) * HC * sizeof(float));
+                if (!finj) return finj.status();
+                ffn_hc_inj[r] = *finj;
+                if (!(st = m.run_hc_read(*devs[r], *hw[r], lw.hc_ffn, *ffn_norm_b[r], ffn_hc_inj[r].get(), post_m))) return st;
+            } else {
+                auto r1b = m.ensure_scratch(*devs[r], m.mtp_.scratch_c[r], post_h_bytes);
+                auto scb = m.ensure_scratch(*devs[r], scs[r]->post_norm, post_h_bytes);
+                if (!r1b || !scb) return Status::out_of_memory("NemoChonk MTP join scratch failed");
+                if (!(st = devs[r]->op_add_rmsnorm(*streams[r], *hw[r], *proj_out[r], *lw.ffn_norm.buf, **r1b, *ffn_norm_b[r],
+                                                   {.rows = post_m, .cols = H, .eps = m.cfg_.rms_norm_eps, .add_one = false}))) return st;
+                if (!(st = devs[r]->op_rmsnorm(*streams[r], *hw[r], *lw.ffn_pre_exp_norm.buf, **scb,
+                                               {.rows = post_m, .cols = H, .eps = m.cfg_.rms_norm_eps, .add_one = false}))) return st;
+                r1[r] = *r1b;
+                shortcut_b[r] = *scb;
+            }
+        }
+
+        const uint32_t E = m.cfg_.num_experts;
+        const uint32_t K_top = m.cfg_.num_experts_per_tok;
+        const bool is_latent = (m.mtp_.kind == MtpKind::NemoChonkMl5 && m.cfg_.moe_latent_size > 0u);
+        const uint32_t exp_dim = is_latent ? m.cfg_.moe_latent_size : H;
+        const std::size_t exp_bytes_tok = static_cast<std::size_t>(post_m) * exp_dim * sizeof(float);
+
+        BufferPtr lat_out[2], shexp_out[2];
+        bool mtp_shexp_aux[2] = {false, false};
+        for (int r = 0; r < 2; ++r) {
+            auto& lw = m.mtp_.layer[r];
+            auto rl = m.ensure_scratch(*devs[r], scs[r]->moe_logits, static_cast<std::size_t>(post_m) * E * sizeof(float));
+            auto mo = m.ensure_scratch(*devs[r], scs[r]->moe_out, post_h_bytes);
+            if (!rl || !mo) return Status::out_of_memory("MTP MoE scratch failed");
+            moe_out[r] = *mo;
+            const Buffer& routed_in = shortcut_b[r] ? *shortcut_b[r] : *ffn_norm_b[r];
+            if (!(st = devs[r]->op_gemm(*streams[r], routed_in, *lw.moe_router.buf, **rl,
+                                        {.M = post_m, .N = E, .K = H, .trans_b = true, .b_dtype = lw.moe_router.dtype}))) return st;
+
+            if (is_latent) {
+                auto li = m.ensure_scratch(*devs[r], scs[r]->moe_latent, exp_bytes_tok);
+                auto lo = m.ensure_scratch(*devs[r], scs[r]->moe_latent_out, exp_bytes_tok);
+                if (!li || !lo) return Status::out_of_memory("MTP latent scratch failed");
+                lat_out[r] = *lo;
+                if (!(st = devs[r]->op_gemm(*streams[r], routed_in, *lw.moe_latent_down.buf, **li,
+                                            {.M = post_m, .N = exp_dim, .K = H, .trans_b = true,
+                                             .b_dtype = lw.moe_latent_down.dtype,
+                                             .reuse_a_preq = (lw.moe_router.dtype == lw.moe_latent_down.dtype)}))) return st;
+
+                const MoeFusedParams mp{
+                    .M = post_m, .H = exp_dim, .FF = lw.layer_moe_ffn_dim, .num_experts = E, .top_k = K_top,
+                    .norm_topk_prob = m.cfg_.norm_topk_prob, .gelu = false,
+                    .gate_dtype = lw.moe_up_exps.dtype, .up_dtype = lw.moe_up_exps.dtype, .down_dtype = lw.moe_down_exps.dtype,
+                    .non_gated = true, .relu_clamp = m.cfg_.relu_clamp,
+                    .sigmoid_gating = m.cfg_.expert_gating_sigmoid,
+                    .router_bias_on_logits = m.cfg_.router_bias_on_logits,
+                    .weights_scale = m.cfg_.expert_weights_scale,
+                    .split_mxfp4 = lw.moe_split_mxfp4,
+                };
+                const uint32_t sff = lw.tp_shexp_ffn_dim;
+                const std::size_t sff_b = static_cast<std::size_t>(post_m) * sff * sizeof(float);
+                auto su = m.ensure_scratch(*devs[r], scs[r]->shexp_up, sff_b);
+                auto sa = m.ensure_scratch(*devs[r], scs[r]->shexp_act, sff_b);
+                auto so = m.ensure_scratch(*devs[r], scs[r]->shexp_out, post_h_bytes);
+                if (!su || !sa || !so) return Status::out_of_memory("MTP shexp scratch failed");
+                shexp_out[r] = *so;
+                Stream* sh_stream = streams[r];
+                if (post_m <= 8u && devs[r]->aux_stream() && devs[r]->fork_aux_stream().is_ok()) {
+                    sh_stream = devs[r]->aux_stream();
+                    mtp_shexp_aux[r] = true;
+                }
+                if (!(st = devs[r]->op_moe_fused_ffn(*streams[r], **li, **rl,
+                                                     *lw.moe_up_exps.buf, *lw.moe_up_exps.buf,
+                                                     *lw.moe_down_exps.buf, *lat_out[r], mp,
+                                                     nullptr, nullptr, nullptr, nullptr,
+                                                     lw.moe_exp_probs_b.buf.get()))) return st;
+
+                if (!(st = devs[r]->op_gemm(*sh_stream, *ffn_norm_b[r], *lw.shexp_up.buf, **su,
+                                            {.M = post_m, .N = sff, .K = H, .trans_b = true, .b_dtype = lw.shexp_up.dtype}))) return st;
+                if (mtp_shexp_aux[r]) {
+                    if (!(st = devs[r]->op_relu_clamp_sqr(*sh_stream, **su, **sa, post_m * sff, m.cfg_.relu_clamp))) return st;
+                } else {
+                    if (!(st = m.run_relu_clamp_sqr(*devs[r], **su, **sa, post_m * sff))) return st;
+                }
+                if (!(st = devs[r]->op_gemm(*sh_stream, **sa, *lw.shexp_down.buf, *shexp_out[r],
+                                            {.M = post_m, .N = H, .K = sff, .trans_b = true, .b_dtype = lw.shexp_down.dtype}))) return st;
+            } else {
+                const uint32_t sff = lw.tp_shexp_ffn_dim;
+                const bool can_fuse_sh = (post_m == 1u) && lw.shexp_gate.buf && lw.shexp_up.buf && lw.shexp_down.buf &&
+                                         lw.shexp_gate.dtype == DType::Q8_0 && lw.shexp_up.dtype == DType::Q8_0 &&
+                                         lw.shexp_down.dtype == DType::Q8_0 && sff > 0u && sff <= 1024u && (sff & 31u) == 0u;
+                MoeFusedParams mp{
+                    .M = post_m, .H = H, .FF = lw.layer_moe_ffn_dim, .num_experts = E, .top_k = K_top,
+                    .norm_topk_prob = m.cfg_.norm_topk_prob, .gelu = m.cfg_.use_gelu,
+                    .gate_dtype = lw.moe_gate_exps.dtype, .up_dtype = lw.moe_up_exps.dtype, .down_dtype = lw.moe_down_exps.dtype,
+                };
+                if (can_fuse_sh) {
+                    mp.shexp_ff = sff;
+                    mp.shexp_dtype = lw.shexp_gate.dtype;
+                    if (!(st = devs[r]->op_moe_fused_ffn(*streams[r], *ffn_norm_b[r], **rl,
+                                                         *lw.moe_gate_exps.buf, *lw.moe_up_exps.buf,
+                                                         *lw.moe_down_exps.buf, *moe_out[r], mp,
+                                                         lw.shexp_gate.buf.get(), lw.shexp_up.buf.get(),
+                                                         lw.shexp_down.buf.get(), lw.shexp_gate_inp.buf.get()))) return st;
+                } else {
+                    if (!(st = devs[r]->op_moe_fused_ffn(*streams[r], *ffn_norm_b[r], **rl,
+                                                         *lw.moe_gate_exps.buf, *lw.moe_up_exps.buf,
+                                                         *lw.moe_down_exps.buf, *moe_out[r], mp))) return st;
+                    if (lw.shexp_gate.buf && lw.shexp_up.buf && lw.shexp_down.buf && sff > 0u) {
+                        const std::size_t sff_b = static_cast<std::size_t>(post_m) * sff * sizeof(float);
+                        auto sg = m.ensure_scratch(*devs[r], scs[r]->shexp_gate, sff_b);
+                        auto su = m.ensure_scratch(*devs[r], scs[r]->shexp_up, sff_b);
+                        auto sa = m.ensure_scratch(*devs[r], scs[r]->shexp_act, sff_b);
+                        auto so = m.ensure_scratch(*devs[r], scs[r]->shexp_out, post_h_bytes);
+                        if (!sg || !su || !sa || !so) return Status::out_of_memory("MTP Qwen4 shexp scratch failed");
+                        if (!(st = devs[r]->op_gemm(*streams[r], *ffn_norm_b[r], *lw.shexp_gate.buf, **sg,
+                                                    {.M = post_m, .N = sff, .K = H, .trans_b = true, .b_dtype = lw.shexp_gate.dtype}))) return st;
+                        if (!(st = devs[r]->op_gemm(*streams[r], *ffn_norm_b[r], *lw.shexp_up.buf, **su,
+                                                    {.M = post_m, .N = sff, .K = H, .trans_b = true, .b_dtype = lw.shexp_up.dtype}))) return st;
+                        if (!(st = devs[r]->op_silu_mul(*streams[r], **sg, **su, **sa, {.count = post_m * sff, .gelu = m.cfg_.use_gelu}))) return st;
+                        if (!(st = devs[r]->op_gemm(*streams[r], **sa, *lw.shexp_down.buf, **so,
+                                                    {.M = post_m, .N = H, .K = sff, .trans_b = true, .b_dtype = lw.shexp_down.dtype}))) return st;
+                        if (lw.shexp_gate_inp.buf) {
+                            auto scg = m.ensure_scratch(*devs[r], scs[r]->shexp_sg, static_cast<std::size_t>(post_m) * sizeof(float));
+                            if (!scg) return scg.status();
+                            if (!(st = devs[r]->op_gemm(*streams[r], *ffn_norm_b[r], *lw.shexp_gate_inp.buf, **scg,
+                                                        {.M = post_m, .N = 1u, .K = H, .trans_b = true, .b_dtype = lw.shexp_gate_inp.dtype}))) return st;
+                            if (!(st = devs[r]->op_sigmoid_mul(*streams[r], **scg, **so, {.rows = post_m, .cols = H, .scalar_gate = true}))) return st;
+                        }
+                        if (!(st = devs[r]->op_add(*streams[r], *moe_out[r], **so, *moe_out[r], {.count = post_m * H}))) return st;
+                    }
+                }
+            }
+        }
 
         if (is_latent) {
-            auto li = ensure_scratch(*devs[r], scs[r]->moe_latent, exp_bytes_tok);
-            auto lo = ensure_scratch(*devs[r], scs[r]->moe_latent_out, exp_bytes_tok);
-            if (!li || !lo) return Status::out_of_memory("MTP latent scratch failed");
-            lat_out[r] = *lo;
-            if (!(st = devs[r]->op_gemm(*streams[r], routed_in, *lw.moe_latent_down.buf, **li,
-                                        {.M = post_m, .N = exp_dim, .K = H, .trans_b = true, .b_dtype = lw.moe_latent_down.dtype,
-                                         .reuse_a_preq = (lw.moe_router.dtype == lw.moe_latent_down.dtype)}))) return st;
-
-            const MoeFusedParams mp{
-                .M = post_m, .H = exp_dim, .FF = lw.layer_moe_ffn_dim, .num_experts = E, .top_k = K_top,
-                .norm_topk_prob = cfg_.norm_topk_prob, .gelu = false,
-                .gate_dtype = lw.moe_up_exps.dtype, .up_dtype = lw.moe_up_exps.dtype, .down_dtype = lw.moe_down_exps.dtype,
-                .non_gated = true, .relu_clamp = cfg_.relu_clamp,
-                .sigmoid_gating = cfg_.expert_gating_sigmoid,
-                .router_bias_on_logits = cfg_.router_bias_on_logits,
-                .weights_scale = cfg_.expert_weights_scale,
-                .split_mxfp4 = lw.moe_split_mxfp4,
-            };
-            // 2-stream overlap for NemoChonk MTP: fork aux_stream before MoE, run MoE on streams[r] first,
-            // run shexp_up->relu_clamp_sqr->shexp_down on aux_stream concurrently with MoE + P2P AR+RMSNorm!
-            const uint32_t sff = lw.tp_shexp_ffn_dim;
-            const std::size_t sff_b = static_cast<std::size_t>(post_m) * sff * sizeof(float);
-            auto su = ensure_scratch(*devs[r], scs[r]->shexp_up, sff_b);
-            auto sa = ensure_scratch(*devs[r], scs[r]->shexp_act, sff_b);
-            auto so = ensure_scratch(*devs[r], scs[r]->shexp_out, post_h_bytes);
-            if (!su || !sa || !so) return Status::out_of_memory("MTP shexp scratch failed");
-            shexp_out[r] = *so;
-            Stream* sh_stream = streams[r];
-            if (post_m <= 8u && devs[r]->aux_stream() && devs[r]->fork_aux_stream().is_ok()) {
-                sh_stream = devs[r]->aux_stream();
-                mtp_shexp_aux[r] = true;
+            bool lat_fused = false;
+            BufferPtr ln_b[2];
+            if (m.mtp_.layer[0].moe_routed_norm.buf && m.mtp_.layer[1].moe_routed_norm.buf && post_m <= 8u) {
+                auto ln0 = m.ensure_scratch(*devs[0], scs[0]->moe_latent_norm, exp_bytes_tok);
+                auto ln1 = m.ensure_scratch(*devs[1], scs[1]->moe_latent_norm, exp_bytes_tok);
+                if (ln0 && ln1 && devs[0]->op_allreduce_rmsnorm_q8_peer_pair(
+                        *devs[1], *lat_out[0], *lat_out[1],
+                        *m.mtp_.layer[0].moe_routed_norm.buf, *m.mtp_.layer[1].moe_routed_norm.buf,
+                        **ln0, **ln1, post_m, exp_dim, m.cfg_.rms_norm_eps, false, true).is_ok()) {
+                    lat_fused = true;
+                    ln_b[0] = *ln0;
+                    ln_b[1] = *ln1;
+                }
             }
-            if (!(st = devs[r]->op_moe_fused_ffn(*streams[r], **li, **rl,
-                                                 *lw.moe_up_exps.buf, *lw.moe_up_exps.buf,
-                                                 *lw.moe_down_exps.buf, *lat_out[r], mp,
-                                                 nullptr, nullptr, nullptr, nullptr,
-                                                 lw.moe_exp_probs_b.buf.get()))) return st;
-
-            if (!(st = devs[r]->op_gemm(*sh_stream, *ffn_norm_b[r], *lw.shexp_up.buf, **su,
-                                        {.M = post_m, .N = sff, .K = H, .trans_b = true, .b_dtype = lw.shexp_up.dtype}))) return st;
-            if (mtp_shexp_aux[r]) {
-                if (!(st = devs[r]->op_relu_clamp_sqr(*sh_stream, **su, **sa, post_m * sff, cfg_.relu_clamp))) return st;
-            } else {
-                if (!(st = run_relu_clamp_sqr(*devs[r], **su, **sa, post_m * sff))) return st;
-            }
-            if (!(st = devs[r]->op_gemm(*sh_stream, **sa, *lw.shexp_down.buf, *shexp_out[r],
-                                        {.M = post_m, .N = H, .K = sff, .trans_b = true, .b_dtype = lw.shexp_down.dtype}))) return st;
-        } else {
-            // Qwen4 gated MoE + gated shexp
-            const uint32_t sff = lw.tp_shexp_ffn_dim;
-            const bool can_fuse_sh = (post_m == 1u) && lw.shexp_gate.buf && lw.shexp_up.buf && lw.shexp_down.buf &&
-                                     lw.shexp_gate.dtype == DType::Q8_0 && lw.shexp_up.dtype == DType::Q8_0 && lw.shexp_down.dtype == DType::Q8_0 &&
-                                     sff > 0u && sff <= 1024u && (sff & 31u) == 0u;
-            if (can_fuse_sh) {
-                const MoeFusedParams mp{
-                    .M = post_m, .H = H, .FF = lw.layer_moe_ffn_dim, .num_experts = E, .top_k = K_top,
-                    .norm_topk_prob = cfg_.norm_topk_prob, .gelu = cfg_.use_gelu,
-                    .gate_dtype = lw.moe_gate_exps.dtype, .up_dtype = lw.moe_up_exps.dtype, .down_dtype = lw.moe_down_exps.dtype,
-                    .shexp_ff = sff, .shexp_dtype = lw.shexp_gate.dtype,
-                };
-                if (!(st = devs[r]->op_moe_fused_ffn(*streams[r], *ffn_norm_b[r], **rl,
-                                                     *lw.moe_gate_exps.buf, *lw.moe_up_exps.buf,
-                                                     *lw.moe_down_exps.buf, *moe_out[r], mp,
-                                                     lw.shexp_gate.buf.get(), lw.shexp_up.buf.get(),
-                                                     lw.shexp_down.buf.get(), lw.shexp_gate_inp.buf.get()))) return st;
-            } else {
-                const MoeFusedParams mp{
-                    .M = post_m, .H = H, .FF = lw.layer_moe_ffn_dim, .num_experts = E, .top_k = K_top,
-                    .norm_topk_prob = cfg_.norm_topk_prob, .gelu = cfg_.use_gelu,
-                    .gate_dtype = lw.moe_gate_exps.dtype, .up_dtype = lw.moe_up_exps.dtype, .down_dtype = lw.moe_down_exps.dtype,
-                };
-                if (!(st = devs[r]->op_moe_fused_ffn(*streams[r], *ffn_norm_b[r], **rl,
-                                                     *lw.moe_gate_exps.buf, *lw.moe_up_exps.buf,
-                                                     *lw.moe_down_exps.buf, *moe_out[r], mp))) return st;
-                if (lw.shexp_gate.buf && lw.shexp_up.buf && lw.shexp_down.buf && sff > 0u) {
-                    const std::size_t sff_b = static_cast<std::size_t>(post_m) * sff * sizeof(float);
-                    auto sg = ensure_scratch(*devs[r], scs[r]->shexp_gate, sff_b);
-                    auto su = ensure_scratch(*devs[r], scs[r]->shexp_up, sff_b);
-                    auto sa = ensure_scratch(*devs[r], scs[r]->shexp_act, sff_b);
-                    auto so = ensure_scratch(*devs[r], scs[r]->shexp_out, post_h_bytes);
-                    if (!sg || !su || !sa || !so) return Status::out_of_memory("MTP Qwen4 shexp scratch failed");
-                    if (!(st = devs[r]->op_gemm(*streams[r], *ffn_norm_b[r], *lw.shexp_gate.buf, **sg,
-                                                {.M = post_m, .N = sff, .K = H, .trans_b = true, .b_dtype = lw.shexp_gate.dtype}))) return st;
-                    if (!(st = devs[r]->op_gemm(*streams[r], *ffn_norm_b[r], *lw.shexp_up.buf, **su,
-                                                {.M = post_m, .N = sff, .K = H, .trans_b = true, .b_dtype = lw.shexp_up.dtype}))) return st;
-                    if (!(st = devs[r]->op_silu_mul(*streams[r], **sg, **su, **sa, {.count = post_m * sff, .gelu = cfg_.use_gelu}))) return st;
-                    if (!(st = devs[r]->op_gemm(*streams[r], **sa, *lw.shexp_down.buf, **so,
-                                                {.M = post_m, .N = H, .K = sff, .trans_b = true, .b_dtype = lw.shexp_down.dtype}))) return st;
-                    if (lw.shexp_gate_inp.buf) {
-                        auto scg = ensure_scratch(*devs[r], scs[r]->shexp_sg, static_cast<std::size_t>(post_m) * sizeof(float));
-                        if (!scg) return scg.status();
-                        if (!(st = devs[r]->op_gemm(*streams[r], *ffn_norm_b[r], *lw.shexp_gate_inp.buf, **scg,
-                                                    {.M = post_m, .N = 1u, .K = H, .trans_b = true, .b_dtype = lw.shexp_gate_inp.dtype}))) return st;
-                        if (!(st = devs[r]->op_sigmoid_mul(*streams[r], **scg, **so, {.rows = post_m, .cols = H, .scalar_gate = true}))) return st;
+            if (!lat_fused) {
+                std::vector<Buffer*> lat_ar = {lat_out[0].get(), lat_out[1].get()};
+                if (!(st = m.tp_full_comm_->all_reduce_sum(lat_ar, post_m * exp_dim))) return st;
+                for (int r = 0; r < 2; ++r) {
+                    if (m.mtp_.layer[r].moe_routed_norm.buf) {
+                        auto lnr = m.ensure_scratch(*devs[r], scs[r]->moe_latent_norm, exp_bytes_tok);
+                        if (!lnr) return lnr.status();
+                        if (!(st = devs[r]->op_rmsnorm(*streams[r], *lat_out[r], *m.mtp_.layer[r].moe_routed_norm.buf, **lnr,
+                                                       {.rows = post_m, .cols = exp_dim, .eps = m.cfg_.rms_norm_eps, .add_one = false}))) return st;
+                        ln_b[r] = *lnr;
                     }
-                    if (!(st = devs[r]->op_add(*streams[r], *moe_out[r], **so, *moe_out[r], {.count = post_m * H}))) return st;
                 }
             }
+            const uint32_t h_half = H / 2u;
+            const uint32_t h_offs[2] = {0u, h_half};
+            const uint32_t h_cnts[2] = {h_half, H - h_half};
+            for (int r = 0; r < 2; ++r) {
+                if (mtp_shexp_aux[r]) {
+                    if (!(st = devs[r]->join_aux_stream())) return st;
+                    mtp_shexp_aux[r] = false;
+                }
+                auto& lw = m.mtp_.layer[r];
+                const Buffer& lu_in = ln_b[r] ? *ln_b[r] : *lat_out[r];
+                const Device::GemmMultiOut lu_out{lw.moe_latent_up.buf.get(), shexp_out[r].get(),
+                                                  h_cnts[r], h_offs[r], H, lw.moe_latent_up.dtype, 1.0f, 1.0f};
+                if (!(post_m <= 6u && lw.moe_latent_up.dtype == DType::Q8_0 &&
+                      devs[r]->op_gemm_multi(*streams[r], lu_in, &lu_out, 1u, post_m, exp_dim).is_ok())) {
+                    if (!(st = devs[r]->op_gemm(*streams[r], lu_in, *lw.moe_latent_up.buf, *moe_out[r],
+                                                {.M = post_m, .N = h_cnts[r], .K = exp_dim, .trans_b = true,
+                                                 .b_dtype = lw.moe_latent_up.dtype, .reuse_a_preq = lat_fused}))) return st;
+                    if (!(st = devs[r]->op_add(*streams[r], *shexp_out[r], *moe_out[r], *shexp_out[r],
+                                               {.count = post_m * h_cnts[r], .dst_stride = H,
+                                                .src_stride = h_cnts[r], .dst_col_off = h_offs[r]}))) return st;
+                }
+                moe_out[r] = shexp_out[r];
+            }
         }
+        return Status::ok();
     }
 
-    if (is_latent) {
-        bool lat_fused = false;
-        BufferPtr ln_b[2];
-        if (mtp_.layer[0].moe_routed_norm.buf && mtp_.layer[1].moe_routed_norm.buf && post_m <= 8u) {
-            auto ln0 = ensure_scratch(*devs[0], scs[0]->moe_latent_norm, exp_bytes_tok);
-            auto ln1 = ensure_scratch(*devs[1], scs[1]->moe_latent_norm, exp_bytes_tok);
-            if (ln0 && ln1 && devs[0]->op_allreduce_rmsnorm_q8_peer_pair(
-                    *devs[1], *lat_out[0], *lat_out[1],
-                    *mtp_.layer[0].moe_routed_norm.buf, *mtp_.layer[1].moe_routed_norm.buf,
-                    **ln0, **ln1, post_m, exp_dim, cfg_.rms_norm_eps, false, true).is_ok()) {
-                lat_fused = true;
-                ln_b[0] = *ln0;
-                ln_b[1] = *ln1;
-            }
-        }
-        if (!lat_fused) {
-            std::vector<Buffer*> lat_ar = {lat_out[0].get(), lat_out[1].get()};
-            if (!(st = tp_full_comm_->all_reduce_sum(lat_ar, post_m * exp_dim))) return st;
-            for (int r = 0; r < 2; ++r) {
-                if (mtp_.layer[r].moe_routed_norm.buf) {
-                    auto lnr = ensure_scratch(*devs[r], scs[r]->moe_latent_norm, exp_bytes_tok);
-                    if (!lnr) return lnr.status();
-                    if (!(st = devs[r]->op_rmsnorm(*streams[r], *lat_out[r], *mtp_.layer[r].moe_routed_norm.buf, **lnr,
-                                                   {.rows = post_m, .cols = exp_dim, .eps = cfg_.rms_norm_eps, .add_one = false}))) return st;
-                    ln_b[r] = *lnr;
-                }
-            }
-        }
-        const uint32_t h_half = H / 2u;
-        const uint32_t h_offs[2] = {0u, h_half};
-        const uint32_t h_cnts[2] = {h_half, H - h_half};
+    Status finish_block_carry_and_logits(uint32_t post_m, uint32_t seq_kv, uint32_t HC, uint32_t stream_dim,
+                                         bool compute_last_logits, bool skip_argmax_read,
+                                         BufferPtr hw[2], const BufferPtr r1[2],
+                                         const BufferPtr ffn_hc_inj[2], const BufferPtr moe_out[2],
+                                         BufferPtr& out_h0, BufferPtr& out_h1, int32_t* out_argmax_tok) {
+        const std::size_t one_state_bytes = static_cast<std::size_t>(stream_dim) * sizeof(float);
+        Status st = Status::ok();
         for (int r = 0; r < 2; ++r) {
-            if (mtp_shexp_aux[r]) {
-                if (!(st = devs[r]->join_aux_stream())) return st;
-                mtp_shexp_aux[r] = false;
-            }
-            auto& lw = mtp_.layer[r];
-            const Buffer& lu_in = ln_b[r] ? *ln_b[r] : *lat_out[r];
-            const Device::GemmMultiOut lu_out{lw.moe_latent_up.buf.get(), shexp_out[r].get(),
-                                              h_cnts[r], h_offs[r], H, lw.moe_latent_up.dtype, 1.0f, 1.0f};
-            if (!(post_m <= 6u && lw.moe_latent_up.dtype == DType::Q8_0 &&
-                  devs[r]->op_gemm_multi(*streams[r], lu_in, &lu_out, 1u, post_m, exp_dim).is_ok())) {
-                if (!(st = devs[r]->op_gemm(*streams[r], lu_in, *lw.moe_latent_up.buf, *moe_out[r],
-                                            {.M = post_m, .N = h_cnts[r], .K = exp_dim, .trans_b = true, .b_dtype = lw.moe_latent_up.dtype, .reuse_a_preq = lat_fused}))) return st;
-                if (!(st = devs[r]->op_add(*streams[r], *shexp_out[r], *moe_out[r], *shexp_out[r],
-                                           {.count = post_m * h_cnts[r], .dst_stride = H, .src_stride = h_cnts[r], .dst_col_off = h_offs[r]}))) return st;
-            }
-            moe_out[r] = shexp_out[r];
+            auto cb = m.ensure_scratch(*devs[r], m.mtp_.carry_h[r], one_state_bytes);
+            if (!cb) return cb.status();
         }
-    }
 
-    const std::size_t one_state_bytes = static_cast<std::size_t>(stream_dim) * sizeof(float);
-    for (int r = 0; r < 2; ++r) {
-        auto cb = ensure_scratch(*devs[r], mtp_.carry_h[r], one_state_bytes);
-        if (!cb) return cb.status();
-    }
-
-    bool fused_ffn_hc_done = false;
-    if (mtp_.kind == MtpKind::Qwen4Hc && post_m == 1u && compute_last_logits &&
-        (out_argmax_tok || skip_argmax_read) && mtp_.head_hc[0].norm.buf != nullptr) {
-        if (devs[0]->op_allreduce_hc_write_norm_q8_peer_pair(
-                *devs[1], *moe_out[0], *moe_out[1], *hw[0], *hw[1],
-                *ffn_hc_inj[0], *ffn_hc_inj[1],
-                *mtp_.head_hc[0].norm.buf, *mtp_.head_hc[1].norm.buf,
-                1u, H, HC, cfg_.rms_norm_eps, cfg_.rms_norm_add_one).is_ok()) {
-            fused_ffn_hc_done = true;
-        }
-    }
-    if (!fused_ffn_hc_done) {
-        std::vector<Buffer*> ar_ffn = {moe_out[0].get(), moe_out[1].get()};
-        if (!(st = tp_full_comm_->all_reduce_sum(ar_ffn, post_m * H))) return st;
-    }
-
-    // ---- 5f. Final MTP Residual / Output Carry & Optional Draft Token Argmax ----
-    bool carry_ready = false;
-    for (int r = 0; r < 2; ++r) {
-        if (mtp_.kind == MtpKind::Qwen4Hc) {
-            if (!fused_ffn_hc_done) {
-                if (!(st = run_hc_write(*devs[r], *moe_out[r], *ffn_hc_inj[r], *hw[r], post_m))) return st;
+        bool fused_ffn_hc_done = false;
+        if (m.mtp_.kind == MtpKind::Qwen4Hc && post_m == 1u && compute_last_logits &&
+            (out_argmax_tok || skip_argmax_read) && m.mtp_.head_hc[0].norm.buf != nullptr) {
+            if (devs[0]->op_allreduce_hc_write_norm_q8_peer_pair(
+                    *devs[1], *moe_out[0], *moe_out[1], *hw[0], *hw[1],
+                    *ffn_hc_inj[0], *ffn_hc_inj[1],
+                    *m.mtp_.head_hc[0].norm.buf, *m.mtp_.head_hc[1].norm.buf,
+                    1u, H, HC, m.cfg_.rms_norm_eps, m.cfg_.rms_norm_add_one).is_ok()) {
+                fused_ffn_hc_done = true;
             }
-        } else {
-            // y = RMSNorm(U + r1; mtp_norm) — write directly into carry_h when post_m == 1 (zero copyBuffer!)
-            Buffer& norm_dst = (post_m == 1u) ? *mtp_.carry_h[r] : *hw[r];
-            if (!(st = devs[r]->op_add_rmsnorm(*streams[r], *r1[r], *moe_out[r], *mtp_.out_norm[r].buf, *r1[r], norm_dst,
-                                               {.rows = post_m, .cols = H, .eps = cfg_.rms_norm_eps, .add_one = false}))) return st;
-            if (post_m == 1u) carry_ready = true;
         }
-    }
-
-    if (!carry_ready) {
-        // Copy last row of hw into persistent carry_h (so next round never aliases scratch_d!)
-        // When fused_ffn_hc_done, run_hc_read below consumes *hw[r] to hit hc_norm_ready_, then carry_h gets copy!
         if (!fused_ffn_hc_done) {
-            for (int r = 0; r < 2; ++r) {
-                if (!(st = devs[r]->copy_buffer(*streams[r], *hw[r], static_cast<std::size_t>(post_m - 1u) * one_state_bytes,
-                                                *mtp_.carry_h[r], 0, one_state_bytes))) return st;
+            std::vector<Buffer*> ar_ffn = {moe_out[0].get(), moe_out[1].get()};
+            if (!(st = m.tp_full_comm_->all_reduce_sum(ar_ffn, post_m * H))) return st;
+        }
+
+        bool carry_ready = false;
+        for (int r = 0; r < 2; ++r) {
+            if (m.mtp_.kind == MtpKind::Qwen4Hc) {
+                if (!fused_ffn_hc_done) {
+                    if (!(st = m.run_hc_write(*devs[r], *moe_out[r], *ffn_hc_inj[r], *hw[r], post_m))) return st;
+                }
+            } else {
+                Buffer& norm_dst = (post_m == 1u) ? *m.mtp_.carry_h[r] : *hw[r];
+                if (!(st = devs[r]->op_add_rmsnorm(*streams[r], *r1[r], *moe_out[r], *m.mtp_.out_norm[r].buf, *r1[r], norm_dst,
+                                                   {.rows = post_m, .cols = H, .eps = m.cfg_.rms_norm_eps, .add_one = false}))) return st;
+                if (post_m == 1u) carry_ready = true;
             }
         }
-    }
-    out_h0 = mtp_.carry_h[0];
-    out_h1 = mtp_.carry_h[1];
-    mtp_.kv_len = seq_kv;
 
-    if (compute_last_logits && (out_argmax_tok || skip_argmax_read)) {
+        if (!carry_ready && !fused_ffn_hc_done) {
+            for (int r = 0; r < 2; ++r) {
+                if (!(st = devs[r]->copy_buffer(*streams[r], *hw[r],
+                                                static_cast<std::size_t>(post_m - 1u) * one_state_bytes,
+                                                *m.mtp_.carry_h[r], 0, one_state_bytes))) return st;
+            }
+        }
+        out_h0 = m.mtp_.carry_h[0];
+        out_h1 = m.mtp_.carry_h[1];
+        m.mtp_.kv_len = seq_kv;
+
+        if (!compute_last_logits || (!out_argmax_tok && !skip_argmax_read)) return Status::ok();
+
         const std::size_t last_h_b = static_cast<std::size_t>(H) * sizeof(float);
-        int32_t idx[2] = {0, 0};
-        float val[2] = {-std::numeric_limits<float>::infinity(), -std::numeric_limits<float>::infinity()};
-        bool used_rerank = (mtp_.draft_lm_head[0] && mtp_.draft_lm_head[1]);
+        bool used_rerank = (m.mtp_.draft_lm_head[0] && m.mtp_.draft_lm_head[1]);
         for (int r = 0; r < 2; ++r) {
             Device& d = *devs[r];
             Stream& ds = *streams[r];
             auto& sc = *scs[r];
-            const WeightBuf& lmh = (r == 0) ? lm_head_ : tp_peer_lm_head_;
+            const WeightBuf& lmh = (r == 0) ? m.lm_head_ : m.tp_peer_lm_head_;
             const Buffer* lm_in = out_h0.get();
-            if (mtp_.kind == MtpKind::Qwen4Hc) {
-                auto fn = ensure_scratch(d, sc.lm_norm, last_h_b);
+            if (m.mtp_.kind == MtpKind::Qwen4Hc) {
+                auto fn = m.ensure_scratch(d, sc.lm_norm, last_h_b);
                 if (!fn) return fn.status();
-                Buffer& hc_src = fused_ffn_hc_done ? *hw[r] : *mtp_.carry_h[r];
-                if (!(st = run_hc_read(d, hc_src, mtp_.head_hc[r], **fn, nullptr, 1u))) return st;
+                Buffer& hc_src = fused_ffn_hc_done ? *hw[r] : *m.mtp_.carry_h[r];
+                if (!(st = m.run_hc_read(d, hc_src, m.mtp_.head_hc[r], **fn, nullptr, 1u))) return st;
                 if (fused_ffn_hc_done) {
-                    if (!(st = d.copy_buffer(ds, *hw[r], 0, *mtp_.carry_h[r], 0, one_state_bytes))) return st;
+                    if (!(st = d.copy_buffer(ds, *hw[r], 0, *m.mtp_.carry_h[r], 0, one_state_bytes))) return st;
                 }
                 lm_in = fn->get();
             } else {
-                lm_in = mtp_.carry_h[r].get();
+                lm_in = m.mtp_.carry_h[r].get();
             }
-            const uint32_t vc = tp_vocab_counts_[r];
-            auto lb = ensure_scratch(d, sc.logits, static_cast<std::size_t>(vc) * sizeof(float));
+            const uint32_t vc = m.tp_vocab_counts_[r];
+            auto lb = m.ensure_scratch(d, sc.logits, static_cast<std::size_t>(vc) * sizeof(float));
             if (!lb) return lb.status();
             if (used_rerank) {
-                st = mtp_.draft_lm_head_is_u4
-                    ? d.op_gemv_u4g64_rerank_argmax_launch(ds, *lm_in, *mtp_.draft_lm_head[r], *lmh.buf, lmh.dtype, **lb, vc, H)
-                    : d.op_gemv_u2g64_rerank_argmax_launch(ds, *lm_in, *mtp_.draft_lm_head[r], *lmh.buf, lmh.dtype, **lb, vc, H);
+                st = m.mtp_.draft_lm_head_is_u4
+                    ? d.op_gemv_u4g64_rerank_argmax_launch(ds, *lm_in, *m.mtp_.draft_lm_head[r], *lmh.buf, lmh.dtype, **lb, vc, H)
+                    : d.op_gemv_u2g64_rerank_argmax_launch(ds, *lm_in, *m.mtp_.draft_lm_head[r], *lmh.buf, lmh.dtype, **lb, vc, H);
                 if (!st) {
                     used_rerank = false;
                     if (!(st = d.op_gemm(ds, *lm_in, *lmh.buf, **lb,
@@ -1431,805 +1439,718 @@ Status TransformerModel::mtp_run_block_tp2(std::span<const int32_t> next_tokens,
                                      {.M = 1u, .N = vc, .K = H, .trans_b = true, .b_dtype = lmh.dtype}))) return st;
             }
         }
-        Status b0 = used_rerank ? Status::ok() : devs[0]->op_argmax_batch_launch(*streams[0], *scs[0]->logits, 1u, tp_vocab_counts_[0]);
-        Status b1 = used_rerank ? Status::ok() : (b0 ? devs[1]->op_argmax_batch_launch(*streams[1], *scs[1]->logits, 1u, tp_vocab_counts_[1]) : b0);
+        Status b0 = used_rerank ? Status::ok() : devs[0]->op_argmax_batch_launch(*streams[0], *scs[0]->logits, 1u, m.tp_vocab_counts_[0]);
+        Status b1 = used_rerank ? Status::ok() : (b0 ? devs[1]->op_argmax_batch_launch(*streams[1], *scs[1]->logits, 1u, m.tp_vocab_counts_[1]) : b0);
         if (skip_argmax_read) {
             if (!b0) return b0;
             if (!b1) return b1;
             return Status::ok();
         }
         if (b0 && b1) {
+            int32_t idx[2] = {0, 0};
+            float val[2] = {-std::numeric_limits<float>::infinity(), -std::numeric_limits<float>::infinity()};
             if (!(st = devs[0]->op_argmax_batch_read(*streams[0], 1u, &idx[0], &val[0]))) return st;
             if (!(st = devs[1]->op_argmax_batch_read(*streams[1], 1u, &idx[1], &val[1]))) return st;
-        } else {
-            for (int r = 0; r < 2; ++r) {
-                Device& d = *devs[r];
-                auto& sc = *scs[r];
-                auto id_or = d.op_argmax(d.default_stream(), *sc.logits, tp_vocab_counts_[r]);
-                if (!id_or) return id_or.status();
-                idx[r] = *id_or;
-                if (!(st = d.copy_from_device(&val[r], *sc.logits,
-                                              static_cast<std::size_t>(idx[r]) * sizeof(float), sizeof(float)))) return st;
-            }
+            *out_argmax_tok = merge_vocab_argmax(idx[0], val[0], idx[1], val[1]);
+            return Status::ok();
         }
-        *out_argmax_tok = (val[1] > val[0]) ? (static_cast<int32_t>(tp_vocab_starts_[1]) + idx[1])
-                                            : (static_cast<int32_t>(tp_vocab_starts_[0]) + idx[0]);
-    }
-    return Status::ok();
-}
-
-// ============================================================================
-// 6. Full Native MTP Speculative Decoding Loop (100% Exact Greedy Equivalence!)
-// ============================================================================
-StatusOr<std::vector<int32_t>> TransformerModel::generate_mtp_tp2(
-    std::span<const int32_t> prompt_tokens,
-    uint32_t max_new_tokens,
-    const SamplerConfig& sampler_cfg,
-    const std::function<void(int32_t)>& on_token) {
-    const bool is_greedy = (sampler_cfg.temperature <= 1e-6f);
-    Sampler sampler(sampler_cfg);
-    std::vector<float> sample_row_logits;
-    if (!is_greedy) sample_row_logits.resize(cfg_.vocab_size);
-    if (prompt_tokens.empty()) return Status::invalid_argument("generate_mtp_tp2 requires >= 1 prompt token");
-    if (mtp_.kind == MtpKind::None || mtp_.depth == 0u) {
-        return Status::invalid_argument("MTP not enabled");
+        auto fb_or = read_argmax_rows_fallback(1u);
+        if (!fb_or) return fb_or.status();
+        *out_argmax_tok = (*fb_or)[0];
+        return Status::ok();
     }
 
-    reset_kv();
-    mtp_.kv_len = 0u;
-    mtp_.stats = {};
-    stats_.prompt_tokens = static_cast<uint32_t>(prompt_tokens.size());
-
-    Device* devs[2] = {plan_.layers[0].tp_shards[0].device, tp_peer_dev_};
-    Stream* streams[2] = {&devs[0]->default_stream(), &devs[1]->default_stream()};
-    const uint32_t H = cfg_.hidden_size;
-    const uint32_t state_dim = (mtp_.kind == MtpKind::Qwen4Hc) ? (cfg_.hc_count * H) : H;
-    const std::size_t row_bytes = static_cast<std::size_t>(state_dim) * sizeof(float);
-
-    Status st = ensure_mtp_snaps_tp2(mtp_.depth);
-    if (!st) return st;
-
-    // Persistent history buffers holding trunk hidden states for MTP history+round-1 fused pass
-    BufferPtr hist_h[2];
-    const uint32_t max_hist_rows = mtp_.depth + 1u;
-    for (int r = 0; r < 2; ++r) {
-        auto b = devs[r]->allocate(static_cast<std::size_t>(max_hist_rows) * row_bytes, MemDomain::DeviceLocal);
-        if (!b) return b.status();
-        hist_h[r] = std::move(*b);
-    }
-
-    // ---- Phase 1: Chunked Prefill (also populates MTP's 1-layer KV cache for pos 0..P-2!) ----
-    Timer t_prefill;
-    const uint32_t P = static_cast<uint32_t>(prompt_tokens.size());
-    const uint32_t kChunk = tp_cputail_active_ ? 128u : 512u;
-    int32_t cur_tok = 0;
-
-    for (uint32_t off = 0u; off < P; ) {
-        const uint32_t chunk = std::min<uint32_t>(kChunk, P - off);
-        const bool is_last_chunk = (off + chunk == P);
-        auto trunk_or = forward_trunk(prompt_tokens.subspan(off, chunk), off);
-        if (!trunk_or) return trunk_or.status();
-
-        // For NemoChonk, MTP reads final normed hidden (post static HC read); for Qwen4, raw wide stream!
-        const Buffer* src_h0 = tp_last_h0_.get();
-        const Buffer* src_h1 = tp_last_h1_.get();
-        BufferPtr pf_norm0, pf_norm1;
-        if (mtp_.kind == MtpKind::NemoChonkMl5) {
-            const std::size_t nb = static_cast<std::size_t>(chunk) * H * sizeof(float);
-            auto n0 = ensure_scratch(*devs[0], scratch_for(*devs[0]).lm_norm, nb);
-            auto n1 = ensure_scratch(*devs[1], scratch_for(*devs[1]).lm_norm, nb);
-            if (!n0 || !n1) return Status::out_of_memory("MTP prefill norm scratch failed");
-            if (!(st = run_static_hc_read(*devs[0], *tp_last_h0_, *hc_head_read_.buf, *output_norm_.buf, **n0, chunk))) return st;
-            if (!(st = run_static_hc_read(*devs[1], *tp_last_h1_, *tp_peer_hc_head_read_.buf, *tp_peer_output_norm_.buf, **n1, chunk))) return st;
-            pf_norm0 = *n0; pf_norm1 = *n1;
-            src_h0 = pf_norm0.get(); src_h1 = pf_norm1.get();
+    Status run_block(std::span<const int32_t> next_tokens,
+                     const Buffer& h0_in, const Buffer& h1_in,
+                     uint32_t kv_pos, bool compute_last_logits,
+                     BufferPtr& out_h0, BufferPtr& out_h1,
+                     int32_t* out_argmax_tok, bool pre_uploaded_emb, bool skip_argmax_read) {
+        const uint32_t seq_q = static_cast<uint32_t>(next_tokens.size());
+        if (seq_q == 0u || m.mtp_.kind == MtpKind::None) return Status::ok();
+        if (kv_pos + seq_q > m.mtp_.max_seq_len) {
+            return Status::invalid_argument("MTP KV cache length exceeded");
         }
-
-        // Populate MTP KV cache for positions [off .. off + n_hist - 1] paired with prompt_tokens[off+1 .. off+n_hist]!
-        const uint32_t n_hist = is_last_chunk ? (chunk > 0u ? chunk - 1u : 0u) : chunk;
-        if (n_hist > 0u) {
-            BufferPtr dummy0, dummy1;
-            if (!(st = mtp_run_block_tp2(prompt_tokens.subspan(off + 1u, n_hist),
-                                         *src_h0, *src_h1, off, false, dummy0, dummy1, nullptr))) return st;
-        }
-
-        if (is_last_chunk) {
-            // Save the very last prompt row's hidden state into hist_h[r][0] for the first MTP draft step!
-            const std::size_t last_off = static_cast<std::size_t>(chunk - 1u) * row_bytes;
-            if (!(st = devs[0]->copy_buffer(*streams[0], *src_h0, last_off, *hist_h[0], 0, row_bytes))) return st;
-            if (!(st = devs[1]->copy_buffer(*streams[1], *src_h1, last_off, *hist_h[1], 0, row_bytes))) return st;
-
-            // Compute first generated token via vocab-split lm_head + GPU argmax on last row
-            BufferPtr last0, last1;
-            const std::size_t full_row_b = static_cast<std::size_t>(cfg_.is_hc() ? cfg_.hc_count * H : H) * sizeof(float);
-            auto l0 = ensure_scratch(*devs[0], mtp_.scratch_a[0], full_row_b);
-            auto l1 = ensure_scratch(*devs[1], mtp_.scratch_a[1], full_row_b);
-            if (!l0 || !l1) return Status::out_of_memory("MTP last row scratch failed");
-            if (!(st = devs[0]->copy_buffer(*streams[0], *tp_last_h0_, static_cast<std::size_t>(chunk - 1u) * full_row_b,
-                                            **l0, 0, full_row_b))) return st;
-            if (!(st = devs[1]->copy_buffer(*streams[1], *tp_last_h1_, static_cast<std::size_t>(chunk - 1u) * full_row_b,
-                                            **l1, 0, full_row_b))) return st;
-            if (is_greedy) {
-                auto preds_or = run_lm_head_argmax_batch_tp2(**l0, **l1, 1u);
-                if (!preds_or) return preds_or.status();
-                cur_tok = (*preds_or)[0];
-            } else {
-                auto logits_or = run_lm_head_last_tp2(**l0, **l1, 1u);
-                if (!logits_or) return logits_or.status();
-                cur_tok = sampler.sample(*logits_or);
-            }
-        }
-        off += chunk;
-    }
-    stats_.prefill_ms = t_prefill.elapsed_ms();
-
-    // ---- Phase 2: Native MTP Speculative Decode Loop ----
-    std::vector<int32_t> generated;
-    generated.reserve(max_new_tokens);
-    uint32_t pos = P;
-
-    Timer t_decode;
-    // Emit first token sampled from prefill
-    generated.push_back(cur_tok);
-    ++stats_.generated_tokens;
-    if (on_token) on_token(cur_tok);
-    if (cfg_.is_eos_token(cur_tok) || generated.size() >= max_new_tokens) {
-        stats_.decode_ms = t_decode.elapsed_ms();
-        return generated;
+        const uint32_t HC = (m.mtp_.kind == MtpKind::Qwen4Hc) ? m.cfg_.hc_count : 1u;
+        const uint32_t stream_dim = HC * H;
+        const Buffer* h_ins[2] = {&h0_in, &h1_in};
+        BufferPtr emb_b[2], hw[2], attn_hc_inj[2], proj_out[2], r1[2], ffn_hc_inj[2], moe_out[2];
+        bool fused_attn_hc_done = false;
+        Status st = embed_block_tokens(next_tokens, pre_uploaded_emb, emb_b);
+        if (!st) return st;
+        if (!(st = run_block_entry_proj(seq_q, HC, stream_dim, emb_b, h_ins, hw))) return st;
+        if (!(st = run_block_attention(seq_q, kv_pos, HC, stream_dim, compute_last_logits,
+                                       hw, attn_hc_inj, proj_out, fused_attn_hc_done))) return st;
+        const uint32_t post_m = (compute_last_logits && seq_q > 1u) ? 1u : seq_q;
+        if (!(st = run_block_ffn_and_moe(post_m, HC, fused_attn_hc_done, hw, proj_out, attn_hc_inj,
+                                         r1, ffn_hc_inj, moe_out))) return st;
+        return finish_block_carry_and_logits(post_m, kv_pos + seq_q, HC, stream_dim,
+                                             compute_last_logits, skip_argmax_read,
+                                             hw, r1, ffn_hc_inj, moe_out, out_h0, out_h1, out_argmax_tok);
     }
 
-    // Pending MTP history to feed on next draft step:
-    // Initially: 1 row at KV pos (P - 1) = (hist_h[0], cur_tok)!
-    std::vector<int32_t> hist_next_toks = {cur_tok};
-    uint32_t hist_kv_pos = P - 1u;
-
-    std::vector<int32_t> drafts;
-    std::vector<int32_t> verify_toks;
-    const bool prof_mtp = (std::getenv("SI_PROFILE_MTP") != nullptr);
-    double prof_draft_ms = 0.0, prof_trunk_ms = 0.0, prof_lm_ms = 0.0, prof_rb_ms = 0.0;
-    uint64_t prof_r_hit[8] = {}, prof_r_tot[8] = {};
-
-    // Invalidate MTP draft graph slots (1..3) since hist_h[0..1] are per-request buffers
-    devs[0]->invalidate_decode_graph(1u); devs[1]->invalidate_decode_graph(1u);
-    devs[0]->invalidate_decode_graph(2u); devs[1]->invalidate_decode_graph(2u);
-    devs[0]->invalidate_decode_graph(3u); devs[1]->invalidate_decode_graph(3u);
-
-    // Dual-GPU TP=2 HIP Graph for fixed-shape M = K + 1 verification (Regime 1, ZC, OR Zero-Sync CPU Tail!)
-    const bool can_verify_graph =
-        (!gpu_cache_for(devs[0]) || tp_zc_moe_active_ || tp_cputail_active_) &&
-        devs[0]->supports_decode_graph() && devs[1]->supports_decode_graph() &&
-        (host_tok_embd_.valid() || tp_peer_token_embd_.buf != nullptr) &&
-        !std::getenv("SI_NO_GRAPH");
-    const bool can_mtp_graph =
-        devs[0]->supports_decode_graph() && devs[1]->supports_decode_graph() &&
-        (host_tok_embd_.valid() || tp_peer_token_embd_.buf != nullptr) &&
-        !std::getenv("SI_NO_GRAPH") && !std::getenv("SI_NO_MTP_GRAPH");
-    uint32_t verify_graph_M = 0u;
-    bool verify_graph_warmed = false;
-    bool verify_graph_failed = false;
-    // Slot 1: M=1 chained draft (carry_h -> carry_h); Slot 2: M=depth+1 round-0 (hist_h -> carry_h); Slot 3: M=1 round-0 (hist_h -> carry_h)
-    bool mtp_g_warmed[4] = {false, false, false, false};
-    bool mtp_g_captured[4] = {false, false, false, false};
-    bool mtp_g_failed[4] = {false, false, false, false};
-
-    auto prep_mtp_tokens = [&](std::span<const int32_t> toks) -> Status {
+    // ---- Speculative Generation Loop helpers ----
+    Status prep_mtp_tokens(std::span<const int32_t> toks) {
         const uint32_t tm = static_cast<uint32_t>(toks.size());
-        const int n_emb_ranks = (mtp_.kind == MtpKind::NemoChonkMl5) ? 1 : 2;
+        const int n_emb_ranks = (m.mtp_.kind == MtpKind::NemoChonkMl5) ? 1 : 2;
         Status pst = Status::ok();
-        if (host_tok_embd_.valid()) {
+        if (m.host_tok_embd_.valid()) {
             const std::size_t tb_bytes = static_cast<std::size_t>(tm) * H * sizeof(float);
-            std::vector<float> emb_host(static_cast<std::size_t>(tm) * H, 0.0f);
-            const auto* tb = static_cast<const uint8_t*>(host_tok_embd_.data);
-            for (uint32_t t = 0u; t < tm; ++t) {
-                const int32_t tid = toks[t];
-                float* dst = emb_host.data() + static_cast<std::size_t>(t) * H;
-                if (tid >= 0 && static_cast<uint64_t>(tid) < host_tok_embd_.num_rows) {
-                    dequantize_row(host_tok_embd_.dtype, tb + static_cast<uint64_t>(tid) * host_tok_embd_.row_bytes, dst, H);
-                    const float escale = host_tok_embd_scale_ * cfg_.embedding_scale;
-                    if (escale != 1.0f) {
-                        for (uint32_t d = 0u; d < H; ++d) dst[d] *= escale;
-                    }
-                }
-            }
+            std::vector<float> emb_host = dequant_host_embeddings(toks);
             for (int r = 0; r < n_emb_ranks; ++r) {
-                auto eb = ensure_scratch(*devs[r], mtp_.scratch_a[r], tb_bytes);
+                auto eb = m.ensure_scratch(*devs[r], m.mtp_.scratch_a[r], tb_bytes);
                 if (!eb) return eb.status();
                 if (!(pst = devs[r]->copy_to_device_async(*streams[r], **eb, 0, emb_host.data(), tb_bytes))) return pst;
             }
         } else {
             for (int r = 0; r < n_emb_ranks; ++r) {
-                auto idb = ensure_scratch(*devs[r], scratch_for(*devs[r]).ids, toks.size() * sizeof(int32_t));
+                auto idb = m.ensure_scratch(*devs[r], scs[r]->ids, toks.size() * sizeof(int32_t));
                 if (!idb) return idb.status();
                 if (!(pst = devs[r]->copy_to_device_async(*streams[r], **idb, 0, toks.data(), toks.size() * sizeof(int32_t)))) return pst;
             }
         }
         return Status::ok();
-    };
+    }
 
-    auto read_mtp_argmax1 = [&](int32_t& out_tok) -> Status {
+    Status prep_verify_inputs(std::span<const int32_t> vtoks) {
+        const uint32_t vm = static_cast<uint32_t>(vtoks.size());
+        const std::size_t vh_bytes = static_cast<std::size_t>(vm) * H * sizeof(float);
+        Status pst = Status::ok();
+        if (m.host_tok_embd_.valid()) {
+            std::vector<float> emb_host = dequant_host_embeddings(vtoks);
+            for (int r = 0; r < 2; ++r) {
+                auto hb = m.ensure_scratch(*devs[r], scs[r]->h_a, vh_bytes);
+                if (!hb) return hb.status();
+                if (!(pst = devs[r]->copy_to_device_async(*streams[r], **hb, 0, emb_host.data(), vh_bytes))) return pst;
+            }
+        } else {
+            for (int r = 0; r < 2; ++r) {
+                auto idb = m.ensure_scratch(*devs[r], scs[r]->ids, vtoks.size() * sizeof(int32_t));
+                if (!idb) return idb.status();
+                if (!(pst = devs[r]->copy_to_device_async(*streams[r], **idb, 0, vtoks.data(), vtoks.size() * sizeof(int32_t)))) return pst;
+            }
+        }
+        if (m.ple_layer_count_ == 1u && m.ple_table_.valid()) {
+            const uint32_t ple_ed = m.ple_state_.embed_dim();
+            const std::size_t ple_bytes = static_cast<std::size_t>(vm) * ple_ed * sizeof(float);
+            std::vector<float> ple_emb_h(static_cast<std::size_t>(vm) * ple_ed, 0.0f);
+            ple_hash_and_gather_f32(m.ple_state_, m.ple_table_, vtoks,
+                                    m.cfg_.ple_layer_multipliers, m.cfg_.ple_head_vocab_sizes,
+                                    m.cfg_.ple_head_offsets, ple_emb_h.data());
+            for (int r = 0; r < 2; ++r) {
+                auto pe = m.ensure_scratch(*devs[r], scs[r]->ple_emb, ple_bytes);
+                if (!pe) return pe.status();
+                if (!(pst = devs[r]->copy_to_device_async(*streams[r], **pe, 0, ple_emb_h.data(), ple_bytes))) return pst;
+            }
+        }
+        return Status::ok();
+    }
+
+    Status read_mtp_argmax1(int32_t& out_tok) {
         int32_t i0 = 0, i1 = 0;
         float v0 = -std::numeric_limits<float>::infinity(), v1 = -std::numeric_limits<float>::infinity();
         Status r0 = devs[0]->op_argmax_batch_read(*streams[0], 1u, &i0, &v0);
         if (!r0) return r0;
         Status r1 = devs[1]->op_argmax_batch_read(*streams[1], 1u, &i1, &v1);
         if (!r1) return r1;
-        out_tok = (v1 > v0) ? (static_cast<int32_t>(tp_vocab_starts_[1]) + i1)
-                            : (static_cast<int32_t>(tp_vocab_starts_[0]) + i0);
+        out_tok = merge_vocab_argmax(i0, v0, i1, v1);
         return Status::ok();
-    };
+    }
 
-    auto run_mtp_draft_step = [&](uint32_t gslot, std::span<const int32_t> toks,
-                                  const Buffer& h0_in, const Buffer& h1_in,
-                                  uint32_t kv_pos, BufferPtr& out_h0, BufferPtr& out_h1,
-                                  int32_t& out_tok) -> Status {
-        if (can_mtp_graph && gslot >= 1u && gslot <= 3u && !mtp_g_failed[gslot]) {
-            if (mtp_g_captured[gslot]) {
-                Status st0 = prep_mtp_tokens(toks);
-                if (!st0) return st0;
-                if (!(st0 = launch_tp2_graph_pair(*devs[0], *devs[1], kv_pos, gslot))) return st0;
-                out_h0 = mtp_.carry_h[0];
-                out_h1 = mtp_.carry_h[1];
-                mtp_.kv_len = kv_pos + static_cast<uint32_t>(toks.size());
-                return read_mtp_argmax1(out_tok);
-            }
-            if (mtp_g_warmed[gslot]) {
-                Status st0 = prep_mtp_tokens(toks);
-                if (!st0) return st0;
-                (void)streams[0]->synchronize();
-                (void)streams[1]->synchronize();
-                Status c0 = devs[0]->begin_decode_graph_capture(kv_pos, gslot);
-                Status c1 = c0 ? devs[1]->begin_decode_graph_capture(kv_pos, gslot) : c0;
-                if (c0 && c1) {
-                    Status mst = mtp_run_block_tp2(toks, h0_in, h1_in, kv_pos, true, out_h0, out_h1, nullptr, true, true);
-                    Status e0 = devs[0]->end_decode_graph_capture(gslot);
-                    Status e1 = devs[1]->end_decode_graph_capture(gslot);
-                    if (mst && e0 && e1) {
-                        mtp_g_captured[gslot] = true;
-                        SI_LOG_INFO("Captured Dual-GPU TP=2 MTP draft HIP Graph slot=%u (M=%zu)", gslot, toks.size());
-                        if (!(st0 = launch_tp2_graph_pair(*devs[0], *devs[1], kv_pos, gslot))) return st0;
-                        out_h0 = mtp_.carry_h[0];
-                        out_h1 = mtp_.carry_h[1];
-                        mtp_.kv_len = kv_pos + static_cast<uint32_t>(toks.size());
-                        return read_mtp_argmax1(out_tok);
-                    }
-                    SI_LOG_WARN("MTP draft HIP Graph slot=%u capture failed (mst=%s e0=%s e1=%s)",
-                                gslot, mst.to_string().c_str(), e0.to_string().c_str(), e1.to_string().c_str());
-                    devs[0]->invalidate_decode_graph(gslot);
-                    devs[1]->invalidate_decode_graph(gslot);
-                }
-                mtp_g_failed[gslot] = true;
-            }
-        }
-        Status st0 = mtp_run_block_tp2(toks, h0_in, h1_in, kv_pos, true, out_h0, out_h1, &out_tok);
-        if (st0 && gslot >= 1u && gslot <= 3u) mtp_g_warmed[gslot] = true;
-        return st0;
-    };
+    Status run_prefill(std::span<const int32_t> prompt_tokens, std::size_t row_bytes,
+                       bool is_greedy, Sampler& sampler, BufferPtr hist_h[2], int32_t& cur_tok) {
+        const uint32_t P = static_cast<uint32_t>(prompt_tokens.size());
+        const uint32_t kChunk = m.tp_cputail_active_ ? 128u : 512u;
+        Status st = Status::ok();
+        for (uint32_t off = 0u; off < P; ) {
+            const uint32_t chunk = std::min<uint32_t>(kChunk, P - off);
+            const bool is_last_chunk = (off + chunk == P);
+            auto trunk_or = m.forward_trunk(prompt_tokens.subspan(off, chunk), off);
+            if (!trunk_or) return trunk_or.status();
 
-    auto prep_verify_inputs = [&](std::span<const int32_t> vtoks) -> Status {
-        const uint32_t vm = static_cast<uint32_t>(vtoks.size());
-        const std::size_t vh_bytes = static_cast<std::size_t>(vm) * H * sizeof(float);
-        Status pst = Status::ok();
-        if (host_tok_embd_.valid()) {
-            std::vector<float> emb_host(static_cast<std::size_t>(vm) * H, 0.0f);
-            const auto* tb = static_cast<const uint8_t*>(host_tok_embd_.data);
-            for (uint32_t t = 0u; t < vm; ++t) {
-                const int32_t tid = vtoks[t];
-                float* dst = emb_host.data() + static_cast<std::size_t>(t) * H;
-                if (tid >= 0 && static_cast<uint64_t>(tid) < host_tok_embd_.num_rows) {
-                    dequantize_row(host_tok_embd_.dtype, tb + static_cast<uint64_t>(tid) * host_tok_embd_.row_bytes, dst, H);
-                    const float escale = host_tok_embd_scale_ * cfg_.embedding_scale;
-                    if (escale != 1.0f) {
-                        for (uint32_t d = 0u; d < H; ++d) dst[d] *= escale;
-                    }
+            const Buffer* src_h0 = m.tp_last_h0_.get();
+            const Buffer* src_h1 = m.tp_last_h1_.get();
+            BufferPtr pf_norm0, pf_norm1;
+            if (m.mtp_.kind == MtpKind::NemoChonkMl5) {
+                const std::size_t nb = static_cast<std::size_t>(chunk) * H * sizeof(float);
+                auto n0 = m.ensure_scratch(*devs[0], scs[0]->lm_norm, nb);
+                auto n1 = m.ensure_scratch(*devs[1], scs[1]->lm_norm, nb);
+                if (!n0 || !n1) return Status::out_of_memory("MTP prefill norm scratch failed");
+                if (!(st = m.run_static_hc_read(*devs[0], *m.tp_last_h0_, *m.hc_head_read_.buf, *m.output_norm_.buf, **n0, chunk))) return st;
+                if (!(st = m.run_static_hc_read(*devs[1], *m.tp_last_h1_, *m.tp_peer_hc_head_read_.buf, *m.tp_peer_output_norm_.buf, **n1, chunk))) return st;
+                pf_norm0 = *n0; pf_norm1 = *n1;
+                src_h0 = pf_norm0.get(); src_h1 = pf_norm1.get();
+            }
+
+            const uint32_t n_hist = is_last_chunk ? (chunk > 0u ? chunk - 1u : 0u) : chunk;
+            if (n_hist > 0u) {
+                BufferPtr dummy0, dummy1;
+                if (!(st = run_block(prompt_tokens.subspan(off + 1u, n_hist),
+                                     *src_h0, *src_h1, off, false, dummy0, dummy1, nullptr, false, false))) return st;
+            }
+
+            if (is_last_chunk) {
+                const std::size_t last_off = static_cast<std::size_t>(chunk - 1u) * row_bytes;
+                if (!(st = devs[0]->copy_buffer(*streams[0], *src_h0, last_off, *hist_h[0], 0, row_bytes))) return st;
+                if (!(st = devs[1]->copy_buffer(*streams[1], *src_h1, last_off, *hist_h[1], 0, row_bytes))) return st;
+
+                const std::size_t full_row_b = static_cast<std::size_t>(m.cfg_.is_hc() ? m.cfg_.hc_count * H : H) * sizeof(float);
+                auto l0 = m.ensure_scratch(*devs[0], m.mtp_.scratch_a[0], full_row_b);
+                auto l1 = m.ensure_scratch(*devs[1], m.mtp_.scratch_a[1], full_row_b);
+                if (!l0 || !l1) return Status::out_of_memory("MTP last row scratch failed");
+                if (!(st = devs[0]->copy_buffer(*streams[0], *m.tp_last_h0_, static_cast<std::size_t>(chunk - 1u) * full_row_b,
+                                                **l0, 0, full_row_b))) return st;
+                if (!(st = devs[1]->copy_buffer(*streams[1], *m.tp_last_h1_, static_cast<std::size_t>(chunk - 1u) * full_row_b,
+                                                **l1, 0, full_row_b))) return st;
+                if (is_greedy) {
+                    auto preds_or = m.run_lm_head_argmax_batch_tp2(**l0, **l1, 1u);
+                    if (!preds_or) return preds_or.status();
+                    cur_tok = (*preds_or)[0];
+                } else {
+                    auto logits_or = m.run_lm_head_last_tp2(**l0, **l1, 1u);
+                    if (!logits_or) return logits_or.status();
+                    cur_tok = sampler.sample(*logits_or);
                 }
             }
-            for (int r = 0; r < 2; ++r) {
-                auto hb = ensure_scratch(*devs[r], scratch_for(*devs[r]).h_a, vh_bytes);
-                if (!hb) return hb.status();
-                if (!(pst = devs[r]->copy_to_device_async(*streams[r], **hb, 0, emb_host.data(), vh_bytes))) return pst;
-            }
-        } else {
-            for (int r = 0; r < 2; ++r) {
-                auto idb = ensure_scratch(*devs[r], scratch_for(*devs[r]).ids, vtoks.size() * sizeof(int32_t));
-                if (!idb) return idb.status();
-                if (!(pst = devs[r]->copy_to_device_async(*streams[r], **idb, 0, vtoks.data(), vtoks.size() * sizeof(int32_t)))) return pst;
-            }
-        }
-        if (ple_layer_count_ == 1u && ple_table_.valid()) {
-            const uint32_t ple_ed = ple_state_.embed_dim();
-            const std::size_t ple_bytes = static_cast<std::size_t>(vm) * ple_ed * sizeof(float);
-            std::vector<float> ple_emb_h(static_cast<std::size_t>(vm) * ple_ed, 0.0f);
-            ple_hash_and_gather_f32(ple_state_, ple_table_, vtoks,
-                                    cfg_.ple_layer_multipliers, cfg_.ple_head_vocab_sizes,
-                                    cfg_.ple_head_offsets, ple_emb_h.data());
-            for (int r = 0; r < 2; ++r) {
-                auto pe = ensure_scratch(*devs[r], scratch_for(*devs[r]).ple_emb, ple_bytes);
-                if (!pe) return pe.status();
-                if (!(pst = devs[r]->copy_to_device_async(*streams[r], **pe, 0, ple_emb_h.data(), ple_bytes))) return pst;
-            }
+            off += chunk;
         }
         return Status::ok();
-    };
+    }
 
-    auto run_lm_gemm_only_tp2 = [&](uint32_t vm) -> Status {
-        const std::size_t h_all_bytes = static_cast<std::size_t>(vm) * H * sizeof(float);
-        Buffer* hs[2] = {tp_last_h0_.get(), tp_last_h1_.get()};
-        Status lst = Status::ok();
-        for (int r = 0; r < 2; ++r) {
-            Device& d = *devs[r];
-            Stream& ds = *streams[r];
-            auto& sc = scratch_for(d);
-            auto fn = ensure_scratch(d, sc.lm_norm, h_all_bytes);
-            if (!fn) return fn.status();
-            const WeightBuf& onorm = (r == 0) ? output_norm_ : tp_peer_output_norm_;
-            const WeightBuf& hrd   = (r == 0) ? hc_head_read_ : tp_peer_hc_head_read_;
-            const HcWeights& ohc   = (r == 0) ? output_hc_ : tp_peer_output_hc_;
-            const WeightBuf& lmh   = (r == 0) ? lm_head_ : tp_peer_lm_head_;
-            if (cfg_.is_hc() && cfg_.hc_static) {
-                if (!(lst = run_static_hc_read(d, *hs[r], *hrd.buf, *onorm.buf, **fn, vm))) return lst;
-            } else if (cfg_.is_hc()) {
-                if (!(lst = run_hc_read(d, *hs[r], ohc, **fn, nullptr, vm))) return lst;
-            } else {
-                if (!(lst = d.op_rmsnorm(ds, *hs[r], *onorm.buf, **fn,
-                                         {.rows = vm, .cols = H, .eps = cfg_.rms_norm_eps, .add_one = cfg_.rms_norm_add_one}))) return lst;
-            }
-            const uint32_t vc = tp_vocab_counts_[r];
-            auto lb = ensure_scratch(d, sc.logits, static_cast<std::size_t>(vm) * vc * sizeof(float));
-            if (!lb) return lb.status();
-            if (!(lst = d.op_gemm(ds, **fn, *lmh.buf, **lb,
-                                  {.M = vm, .N = vc, .K = H, .trans_b = true, .b_dtype = lmh.dtype, .reuse_a_preq = true}))) return lst;
-            (void)d.op_argmax_batch_launch(ds, **lb, vm, vc);
+    StatusOr<std::vector<int32_t>> verify_logits_non_greedy(uint32_t vm, std::span<const int32_t> cur_drafts,
+                                                            Sampler& sampler, std::vector<float>& sample_row_logits) {
+        std::vector<int32_t> out(vm, 0);
+        const uint32_t k_cnt = static_cast<uint32_t>(cur_drafts.size());
+        const float softcap = m.cfg_.final_logit_softcapping;
+        const auto& scfg = sampler.config();
+        const float temp = scfg.temperature;
+        const float inv_t = (temp > 1e-6f) ? (1.0f / temp) : 1.0f;
+        const float tail_delta = 16.5f * temp;
+        float keep_delta = tail_delta;
+        if (scfg.min_p > 0.0f) {
+            keep_delta = std::min(tail_delta, -temp * std::log(scfg.min_p) + 1e-3f);
+        } else if (scfg.top_k > 0u) {
+            keep_delta = std::min(tail_delta, 8.0f * temp);
         }
-        return Status::ok();
-    };
 
-    auto verify_logits_batch_tp2 = [&](uint32_t vm, std::span<const int32_t> cur_drafts) -> StatusOr<std::vector<int32_t>> {
-        if (!is_greedy) {
-            // Exact lossless delta-draft speculative rejection sampling:
-            // Fast path extracts exact full-vocab (max, Z) + compact <=256 survivors on BOTH GPUs in parallel
-            // (~10 KB D2H vs ~5 MB D2H -> ~10x faster), falling back seamlessly to full-row D2H on overflow!
-            std::vector<int32_t> out(vm, 0);
-            const uint32_t k_cnt = static_cast<uint32_t>(cur_drafts.size());
-            const float softcap = cfg_.final_logit_softcapping;
-            const auto& scfg = sampler.config();
-            const float temp = scfg.temperature;
-            const float inv_t = (temp > 1e-6f) ? (1.0f / temp) : 1.0f;
-            const float tail_delta = 16.5f * temp;
-            float keep_delta = tail_delta;
-            if (scfg.min_p > 0.0f) {
-                keep_delta = std::min(tail_delta, -temp * std::log(scfg.min_p) + 1e-3f);
-            } else if (scfg.top_k > 0u) {
-                keep_delta = std::min(tail_delta, 8.0f * temp);
+        bool gpu_filtered = false;
+        static thread_local std::vector<Device::LogitFilterRow> lf_rows0(16), lf_rows1(16);
+        static thread_local std::vector<std::pair<int32_t, float>> merged_cands;
+        if (vm <= 16u && temp > 1e-6f) {
+            Status l0 = devs[0]->op_logit_filter_batch_launch(
+                *streams[0], *scs[0]->logits, vm, m.tp_vocab_counts_[0], inv_t, keep_delta, tail_delta, softcap);
+            Status l1 = l0 ? devs[1]->op_logit_filter_batch_launch(
+                *streams[1], *scs[1]->logits, vm, m.tp_vocab_counts_[1], inv_t, keep_delta, tail_delta, softcap) : l0;
+            if (l0 && l1) {
+                Status r0 = devs[0]->op_logit_filter_batch_read(*streams[0], vm, lf_rows0.data());
+                Status r1 = r0 ? devs[1]->op_logit_filter_batch_read(*streams[1], vm, lf_rows1.data()) : r0;
+                if (r0 && r1) gpu_filtered = true;
             }
+        }
 
-            bool gpu_filtered = false;
-            static thread_local std::vector<Device::LogitFilterRow> lf_rows0(16), lf_rows1(16);
-            static thread_local std::vector<std::pair<int32_t, float>> merged_cands;
-            if (vm <= 16u && temp > 1e-6f) {
-                auto& sc0 = scratch_for(*devs[0]);
-                auto& sc1 = scratch_for(*devs[1]);
-                Status l0 = devs[0]->op_logit_filter_batch_launch(
-                    *streams[0], *sc0.logits, vm, tp_vocab_counts_[0], inv_t, keep_delta, tail_delta, softcap);
-                Status l1 = l0 ? devs[1]->op_logit_filter_batch_launch(
-                    *streams[1], *sc1.logits, vm, tp_vocab_counts_[1], inv_t, keep_delta, tail_delta, softcap) : l0;
-                if (l0 && l1) {
-                    Status r0 = devs[0]->op_logit_filter_batch_read(*streams[0], vm, lf_rows0.data());
-                    Status r1 = r0 ? devs[1]->op_logit_filter_batch_read(*streams[1], vm, lf_rows1.data()) : r0;
-                    if (r0 && r1) gpu_filtered = true;
-                }
-            }
-
-            for (uint32_t j = 0u; j < vm; ++j) {
-                bool row_ok = false;
-                if (gpu_filtered) {
-                    const auto& f0 = lf_rows0[j];
-                    const auto& f1 = lf_rows1[j];
-                    if (f0.count <= Device::LogitFilterRow::kCap && f1.count <= Device::LogitFilterRow::kCap) {
-                        const float gmax = std::max(f0.max_val, f1.max_val);
-                        if (std::isfinite(gmax) && gmax > -3.0e+38f) {
-                            const float z0 = (f0.sum_exp > 0.0f && std::isfinite(f0.max_val))
-                                                 ? (f0.sum_exp * std::exp((f0.max_val - gmax) * inv_t)) : 0.0f;
-                            const float z1 = (f1.sum_exp > 0.0f && std::isfinite(f1.max_val))
-                                                 ? (f1.sum_exp * std::exp((f1.max_val - gmax) * inv_t)) : 0.0f;
-                            const float z_sum = z0 + z1;
-                            const float gcut = gmax - keep_delta;
-                            merged_cands.clear();
-                            uint32_t within_cut = 0u;
-                            const int32_t base0 = static_cast<int32_t>(tp_vocab_starts_[0]);
-                            const int32_t base1 = static_cast<int32_t>(tp_vocab_starts_[1]);
-                            for (uint32_t i = 0u; i < f0.count; ++i) {
-                                merged_cands.emplace_back(base0 + f0.ids[i], f0.vals[i]);
-                                if (f0.vals[i] >= gcut) ++within_cut;
-                            }
-                            for (uint32_t i = 0u; i < f1.count; ++i) {
-                                merged_cands.emplace_back(base1 + f1.ids[i], f1.vals[i]);
-                                if (f1.vals[i] >= gcut) ++within_cut;
-                            }
-                            const bool enough = (scfg.min_p > 0.0f) || (scfg.top_k == 0u) || (within_cut >= scfg.top_k);
-                            if (enough && z_sum > 0.0f && !merged_cands.empty()) {
-                                row_ok = true;
-                                if (j < k_cnt) {
-                                    auto [accepted, tok] = sampler.verify_speculative_from_candidates(
-                                        merged_cands, gmax, z_sum, cur_drafts[j]);
-                                    out[j] = tok;
-                                    if (!accepted) break;
-                                } else {
-                                    out[j] = sampler.sample_from_candidates(merged_cands, gmax, z_sum);
-                                }
+        for (uint32_t j = 0u; j < vm; ++j) {
+            bool row_ok = false;
+            if (gpu_filtered) {
+                const auto& f0 = lf_rows0[j];
+                const auto& f1 = lf_rows1[j];
+                if (f0.count <= Device::LogitFilterRow::kCap && f1.count <= Device::LogitFilterRow::kCap) {
+                    const float gmax = std::max(f0.max_val, f1.max_val);
+                    if (std::isfinite(gmax) && gmax > -3.0e+38f) {
+                        const float z0 = (f0.sum_exp > 0.0f && std::isfinite(f0.max_val))
+                                             ? (f0.sum_exp * std::exp((f0.max_val - gmax) * inv_t)) : 0.0f;
+                        const float z1 = (f1.sum_exp > 0.0f && std::isfinite(f1.max_val))
+                                             ? (f1.sum_exp * std::exp((f1.max_val - gmax) * inv_t)) : 0.0f;
+                        const float z_sum = z0 + z1;
+                        const float gcut = gmax - keep_delta;
+                        merged_cands.clear();
+                        uint32_t within_cut = 0u;
+                        const int32_t base0 = static_cast<int32_t>(m.tp_vocab_starts_[0]);
+                        const int32_t base1 = static_cast<int32_t>(m.tp_vocab_starts_[1]);
+                        for (uint32_t i = 0u; i < f0.count; ++i) {
+                            merged_cands.emplace_back(base0 + f0.ids[i], f0.vals[i]);
+                            if (f0.vals[i] >= gcut) ++within_cut;
+                        }
+                        for (uint32_t i = 0u; i < f1.count; ++i) {
+                            merged_cands.emplace_back(base1 + f1.ids[i], f1.vals[i]);
+                            if (f1.vals[i] >= gcut) ++within_cut;
+                        }
+                        const bool enough = (scfg.min_p > 0.0f) || (scfg.top_k == 0u) || (within_cut >= scfg.top_k);
+                        if (enough && z_sum > 0.0f && !merged_cands.empty()) {
+                            row_ok = true;
+                            if (j < k_cnt) {
+                                auto [accepted, tok] = sampler.verify_speculative_from_candidates(
+                                    merged_cands, gmax, z_sum, cur_drafts[j]);
+                                out[j] = tok;
+                                if (!accepted) break;
+                            } else {
+                                out[j] = sampler.sample_from_candidates(merged_cands, gmax, z_sum);
                             }
                         }
                     }
                 }
-                if (!row_ok) {
-                    for (int r = 0; r < 2; ++r) {
-                        Device& d = *devs[r];
-                        auto& sc = scratch_for(d);
-                        const uint32_t vc = tp_vocab_counts_[r];
-                        const std::size_t row_off = static_cast<std::size_t>(j) * vc * sizeof(float);
-                        Status cst = d.copy_from_device(sample_row_logits.data() + tp_vocab_starts_[r],
-                                                        *sc.logits, row_off, static_cast<std::size_t>(vc) * sizeof(float));
-                        if (!cst) return cst;
-                    }
-                    if (softcap > 0.0f) {
-                        for (float& v : sample_row_logits) v = softcap * std::tanh(v / softcap);
-                    }
-                    if (j < k_cnt) {
-                        auto [accepted, tok] = sampler.verify_speculative_token(sample_row_logits, cur_drafts[j]);
-                        out[j] = tok;
-                        if (!accepted) break;
-                    } else {
-                        out[j] = sampler.sample(sample_row_logits);
-                    }
-                }
             }
-            return out;
-        }
-        std::vector<int32_t> out(vm, 0);
-        if (vm <= 16u) {
-            int32_t ids0[16], ids1[16];
-            float vals0[16], vals1[16];
-            Status r0 = devs[0]->op_argmax_batch_read(*streams[0], vm, ids0, vals0);
-            Status r1 = r0 ? devs[1]->op_argmax_batch_read(*streams[1], vm, ids1, vals1) : r0;
-            if (r0 && r1) {
-                for (uint32_t t = 0u; t < vm; ++t) {
-                    out[t] = (vals1[t] > vals0[t]) ? (static_cast<int32_t>(tp_vocab_starts_[1]) + ids1[t])
-                                                   : (static_cast<int32_t>(tp_vocab_starts_[0]) + ids0[t]);
-                }
-                return out;
-            }
-        }
-        for (uint32_t t = 0u; t < vm; ++t) {
-            int32_t idx[2] = {0, 0};
-            float val[2] = {-std::numeric_limits<float>::infinity(), -std::numeric_limits<float>::infinity()};
-            for (int r = 0; r < 2; ++r) {
-                Device& d = *devs[r];
-                auto& sc = scratch_for(d);
-                const uint32_t vc = tp_vocab_counts_[r];
-                const std::size_t row_off = static_cast<std::size_t>(t) * vc * sizeof(float);
-                if (t == 0u) {
-                    auto id_or = d.op_argmax(d.default_stream(), *sc.logits, vc);
-                    if (!id_or) return id_or.status();
-                    idx[r] = *id_or;
-                } else {
-                    auto tmp_row = ensure_scratch(d, mtp_.scratch_a[r], static_cast<std::size_t>(vc) * sizeof(float));
-                    if (!tmp_row) return tmp_row.status();
-                    Status cst = d.copy_buffer(d.default_stream(), *sc.logits, row_off, **tmp_row, 0,
-                                               static_cast<std::size_t>(vc) * sizeof(float));
+            if (!row_ok) {
+                for (int r = 0; r < 2; ++r) {
+                    const uint32_t vc = m.tp_vocab_counts_[r];
+                    const std::size_t row_off = static_cast<std::size_t>(j) * vc * sizeof(float);
+                    Status cst = devs[r]->copy_from_device(sample_row_logits.data() + m.tp_vocab_starts_[r],
+                                                           *scs[r]->logits, row_off,
+                                                           static_cast<std::size_t>(vc) * sizeof(float));
                     if (!cst) return cst;
-                    auto id_or = d.op_argmax(d.default_stream(), **tmp_row, vc);
-                    if (!id_or) return id_or.status();
-                    idx[r] = *id_or;
                 }
-                Status fst = d.copy_from_device(&val[r], *sc.logits,
-                                                row_off + static_cast<std::size_t>(idx[r]) * sizeof(float), sizeof(float));
-                if (!fst) return fst;
+                if (softcap > 0.0f) {
+                    for (float& v : sample_row_logits) v = softcap * std::tanh(v / softcap);
+                }
+                if (j < k_cnt) {
+                    auto [accepted, tok] = sampler.verify_speculative_token(sample_row_logits, cur_drafts[j]);
+                    out[j] = tok;
+                    if (!accepted) break;
+                } else {
+                    out[j] = sampler.sample(sample_row_logits);
+                }
             }
-            out[t] = (val[1] > val[0]) ? (static_cast<int32_t>(tp_vocab_starts_[1]) + idx[1])
-                                       : (static_cast<int32_t>(tp_vocab_starts_[0]) + idx[0]);
         }
         return out;
-    };
+    }
 
-    while (generated.size() < max_new_tokens) {
-        const uint32_t rem = max_new_tokens - static_cast<uint32_t>(generated.size());
-        const uint32_t max_pos_left = (mtp_.max_seq_len > pos + 1u) ? (mtp_.max_seq_len - pos - 1u) : 0u;
-        const uint32_t K = std::min<uint32_t>({mtp_.depth, rem > 1u ? (rem - 1u) : 0u, max_pos_left});
+    void sync_devices() {
+        (void)streams[0]->synchronize();
+        (void)streams[1]->synchronize();
+    }
 
-        if (K == 0u) {
-            // Final single token — no drafting needed (invalidate M=K+1 verify graph first!)
-            if (verify_graph_M > 0u) { devs[0]->invalidate_decode_graph(); devs[1]->invalidate_decode_graph(); verify_graph_M = 0u; }
-            if (is_greedy) {
-                auto tok_or = forward_decode_greedy_tp2(cur_tok, pos);
-                if (!tok_or) return tok_or.status();
-                cur_tok = *tok_or;
-            } else {
-                int32_t one_tok[1] = {cur_tok};
-                auto logits_or = forward(one_tok, pos);
-                if (!logits_or) return logits_or.status();
-                cur_tok = sampler.sample(*logits_or);
-            }
-            ++pos;
-            generated.push_back(cur_tok);
-            ++stats_.generated_tokens;
-            if (on_token) on_token(cur_tok);
-            break;
+    void capture_nemochonk_normed(BufferPtr& normed0, BufferPtr& normed1) const {
+        if (m.mtp_.kind == MtpKind::NemoChonkMl5) {
+            normed0 = scs[0]->lm_norm;
+            normed1 = scs[1]->lm_norm;
+        }
+    }
+
+    void promote_cputail_sync() {
+        m.cputail_promote_hot_experts_tp2(
+            m.cputail_step_seq_ <= 25u ? 6u : (m.cputail_step_seq_ <= 60u ? 2u : 1u));
+    }
+
+    Status run_verify_eager_fallback(std::span<const int32_t> verify_toks, uint32_t pos, uint32_t vm,
+                                     const std::vector<int32_t>& pre_ple_tok_hist, bool reset_kv,
+                                     bool prof_mtp, const Timer& t_p1, double& prof_trunk_ms, double& prof_lm_ms,
+                                     BufferPtr& normed0, BufferPtr& normed1, std::vector<int32_t>& preds) {
+        if (reset_kv) m.kv_cache_.set_seq_len(pos);
+        m.ple_state_.tok_hist = pre_ple_tok_hist;
+        m.mtp_.snap_active = true;
+        auto fb_or = m.forward_trunk(verify_toks, pos);
+        m.mtp_.snap_active = false;
+        if (!fb_or) return fb_or.status();
+        if (prof_mtp) { sync_devices(); prof_trunk_ms += t_p1.elapsed_ms(); }
+        Timer t_p2;
+        auto preds_or = m.run_lm_head_argmax_batch_tp2(
+            *m.tp_last_h0_, *m.tp_last_h1_, vm,
+            (m.mtp_.kind == MtpKind::NemoChonkMl5) ? &normed0 : nullptr,
+            (m.mtp_.kind == MtpKind::NemoChonkMl5) ? &normed1 : nullptr);
+        if (!preds_or) return preds_or.status();
+        preds = std::move(*preds_or);
+        if (prof_mtp) prof_lm_ms += t_p2.elapsed_ms();
+        return Status::ok();
+    }
+
+    StatusOr<std::vector<int32_t>> generate(std::span<const int32_t> prompt_tokens,
+                                            uint32_t max_new_tokens,
+                                            const SamplerConfig& sampler_cfg,
+                                            const std::function<void(int32_t)>& on_token) {
+        const bool is_greedy = (sampler_cfg.temperature <= 1e-6f);
+        Sampler sampler(sampler_cfg);
+        std::vector<float> sample_row_logits;
+        if (!is_greedy) sample_row_logits.resize(m.cfg_.vocab_size);
+        if (prompt_tokens.empty()) return Status::invalid_argument("generate_mtp_tp2 requires >= 1 prompt token");
+        if (m.mtp_.kind == MtpKind::None || m.mtp_.depth == 0u) {
+            return Status::invalid_argument("MTP not enabled");
         }
 
-        // 1. Draft K tokens using 1-layer TP=2 MTP head
-        Timer t_p0;
-        drafts.resize(K);
-        BufferPtr carry0, carry1;
-        // Round 0 (fused with true-trunk history pass; slot 2 for M=depth+1, slot 3 for M=1!)
-        const uint32_t r0_slot = (hist_next_toks.size() == mtp_.depth + 1u) ? 2u
-                               : (hist_next_toks.size() == 1u ? 3u : 0u);
-        if (!(st = run_mtp_draft_step(r0_slot, hist_next_toks, *hist_h[0], *hist_h[1], hist_kv_pos,
-                                      carry0, carry1, drafts[0]))) return st;
-        // Rounds 1 .. K-1 (chaining head's own carry_h -> carry_h, captured in HIP Graph Slot 1!)
-        for (uint32_t d = 1u; d < K; ++d) {
-            int32_t prev_d[1] = {drafts[d - 1u]};
-            if (!(st = run_mtp_draft_step(1u, prev_d, *carry0, *carry1,
-                                          hist_kv_pos + static_cast<uint32_t>(hist_next_toks.size()) - 1u + d,
-                                          carry0, carry1, drafts[d]))) return st;
+        m.reset_kv();
+        m.mtp_.kv_len = 0u;
+        m.mtp_.stats = {};
+        m.stats_.prompt_tokens = static_cast<uint32_t>(prompt_tokens.size());
+
+        const uint32_t state_dim = (m.mtp_.kind == MtpKind::Qwen4Hc) ? (m.cfg_.hc_count * H) : H;
+        const std::size_t row_bytes = static_cast<std::size_t>(state_dim) * sizeof(float);
+
+        Status st = m.ensure_mtp_snaps_tp2(m.mtp_.depth);
+        if (!st) return st;
+
+        BufferPtr hist_h[2];
+        const uint32_t max_hist_rows = m.mtp_.depth + 1u;
+        for (int r = 0; r < 2; ++r) {
+            auto b = devs[r]->allocate(static_cast<std::size_t>(max_hist_rows) * row_bytes, MemDomain::DeviceLocal);
+            if (!b) return b.status();
+            hist_h[r] = std::move(*b);
         }
 
-        if (prof_mtp) { (void)streams[0]->synchronize(); (void)streams[1]->synchronize(); prof_draft_ms += t_p0.elapsed_ms(); }
-        Timer t_p1;
-        // 2. Batched Trunk Verification of M = K + 1 tokens: [cur_tok, drafts[0..K-1]] at pos .. pos+K!
-        verify_toks.resize(K + 1u);
-        verify_toks[0] = cur_tok;
-        for (uint32_t d = 0u; d < K; ++d) verify_toks[d + 1u] = drafts[d];
+        // Phase 1: Chunked prefill + MTP KV populate
+        Timer t_prefill;
+        int32_t cur_tok = 0;
+        if (!(st = run_prefill(prompt_tokens, row_bytes, is_greedy, sampler, hist_h, cur_tok))) return st;
+        m.stats_.prefill_ms = t_prefill.elapsed_ms();
 
-        const std::vector<int32_t> pre_ple_tok_hist = ple_state_.tok_hist;
-        const uint32_t vm = K + 1u;
-        BufferPtr normed0, normed1;
-        std::vector<int32_t> preds;
+        // Phase 2: Native MTP speculative decode loop
+        const uint32_t P = static_cast<uint32_t>(prompt_tokens.size());
+        std::vector<int32_t> generated;
+        generated.reserve(max_new_tokens);
+        uint32_t pos = P;
 
-        cputail_finish_async_promote_tp2();
-        if (can_verify_graph && !verify_graph_failed && verify_graph_M == vm) {
-            // Fast path: Replay captured Dual-GPU TP=2 M=K+1 Verify + LM-Head HIP Graph!
-            if (!(st = prep_verify_inputs(verify_toks))) return st;
-            if (!(st = kv_cache_.ensure_blocks_for(pos + vm))) return st;
-            cputail_begin_step(vm);
-            if (!(st = launch_tp2_graph_pair(*devs[0], *devs[1], pos, 0u))) { cputail_end_step(true); return st; }
-            kv_cache_.advance(vm);
-            if (cfg_.is_moe()) stats_.moe_expert_dispatches += static_cast<uint64_t>(vm) * cfg_.num_layers * cfg_.num_experts_per_tok;
-            if (prof_mtp) { (void)streams[0]->synchronize(); (void)streams[1]->synchronize(); prof_trunk_ms += t_p1.elapsed_ms(); }
-            Timer t_p2;
-            auto preds_or = verify_logits_batch_tp2(vm, drafts);
-            const uint32_t promo_budget = cputail_step_seq_ <= 30u ? 6u : (cputail_step_seq_ <= 100u ? 2u : 1u);
-            cputail_end_step(!preds_or.is_ok(), promo_budget > 0u);
-            if (!preds_or) return preds_or.status();
-            // Overlap CPU MXFP4 split-pack + independent SDMA H2D promotion with the ~2ms MTP draft window!
-            cputail_start_async_promote_tp2(promo_budget);
-            preds = std::move(*preds_or);
-            if (mtp_.kind == MtpKind::NemoChonkMl5) {
-                normed0 = scratch_for(*devs[0]).lm_norm;
-                normed1 = scratch_for(*devs[1]).lm_norm;
-            }
-            if (prof_mtp) prof_lm_ms += t_p2.elapsed_ms();
-        } else if (can_verify_graph && !verify_graph_failed && verify_graph_warmed && verify_graph_M == 0u && vm == mtp_.depth + 1u) {
-            // Capture Dual-GPU TP=2 M=K+1 Verify + LM-Head HIP Graph on step 2 (all scratch already allocated!)
-            if (!(st = prep_verify_inputs(verify_toks))) return st;
-            if (!(st = kv_cache_.ensure_blocks_for(kv_cache_.max_seq_len()))) return st;
-            (void)streams[0]->synchronize();
-            (void)streams[1]->synchronize();
-            Status c0 = devs[0]->begin_decode_graph_capture(pos, 0u);
-            Status c1 = c0 ? devs[1]->begin_decode_graph_capture(pos, 0u) : c0;
-            if (c0 && c1) {
-                pre_uploaded_decode_ = true;
-                cputail_armed_ = tp_cputail_active_;
-                mtp_.snap_active = true;
-                auto trunk_or = forward_trunk(verify_toks, pos);
-                Status lm_st = trunk_or ? run_lm_gemm_only_tp2(vm) : trunk_or.status();
-                mtp_.snap_active = false;
-                cputail_armed_ = false;
-                pre_uploaded_decode_ = false;
-                Status e0 = devs[0]->end_decode_graph_capture(0u);
-                Status e1 = devs[1]->end_decode_graph_capture(0u);
-                if (trunk_or && lm_st && e0 && e1) {
-                    // Note: forward_trunk during capture called kv_cache_.advance(vm), so replay does NOT re-advance!
-                    cputail_begin_step(vm);
-                    if (!(st = launch_tp2_graph_pair(*devs[0], *devs[1], pos, 0u))) { cputail_end_step(true); return st; }
-                    verify_graph_M = vm;
-                    SI_LOG_INFO("Captured Dual-GPU TP=2 MTP M=%u verify+lm_head HIP Graph across hip:0 + hip:1", vm);
-                    if (prof_mtp) { (void)streams[0]->synchronize(); (void)streams[1]->synchronize(); prof_trunk_ms += t_p1.elapsed_ms(); }
-                    Timer t_p2;
-                    auto preds_or = verify_logits_batch_tp2(vm, drafts);
-                    cputail_end_step(!preds_or.is_ok());
-                    if (!preds_or) return preds_or.status();
-                    cputail_promote_hot_experts_tp2(cputail_step_seq_ <= 25u ? 6u : (cputail_step_seq_ <= 60u ? 2u : 1u));
-                    preds = std::move(*preds_or);
-                    if (mtp_.kind == MtpKind::NemoChonkMl5) {
-                        normed0 = scratch_for(*devs[0]).lm_norm;
-                        normed1 = scratch_for(*devs[1]).lm_norm;
+        Timer t_decode;
+        generated.push_back(cur_tok);
+        ++m.stats_.generated_tokens;
+        if (on_token) on_token(cur_tok);
+        if (m.cfg_.is_eos_token(cur_tok) || generated.size() >= max_new_tokens) {
+            m.stats_.decode_ms = t_decode.elapsed_ms();
+            return generated;
+        }
+
+        std::vector<int32_t> hist_next_toks = {cur_tok};
+        uint32_t hist_kv_pos = P - 1u;
+        std::vector<int32_t> drafts, verify_toks;
+
+        const bool prof_mtp = (std::getenv("SI_PROFILE_MTP") != nullptr);
+        double prof_draft_ms = 0.0, prof_trunk_ms = 0.0, prof_lm_ms = 0.0, prof_rb_ms = 0.0;
+        uint64_t prof_r_hit[8] = {}, prof_r_tot[8] = {};
+
+        for (uint32_t slot = 1u; slot <= 3u; ++slot) {
+            devs[0]->invalidate_decode_graph(slot);
+            devs[1]->invalidate_decode_graph(slot);
+        }
+
+        const bool can_verify_graph =
+            (!m.gpu_cache_for(devs[0]) || m.tp_zc_moe_active_ || m.tp_cputail_active_) &&
+            devs[0]->supports_decode_graph() && devs[1]->supports_decode_graph() &&
+            (m.host_tok_embd_.valid() || m.tp_peer_token_embd_.buf != nullptr) &&
+            !std::getenv("SI_NO_GRAPH");
+        const bool can_mtp_graph =
+            devs[0]->supports_decode_graph() && devs[1]->supports_decode_graph() &&
+            (m.host_tok_embd_.valid() || m.tp_peer_token_embd_.buf != nullptr) &&
+            !std::getenv("SI_NO_GRAPH") && !std::getenv("SI_NO_MTP_GRAPH");
+
+        uint32_t verify_graph_M = 0u;
+        bool verify_graph_warmed = false;
+        bool verify_graph_failed = false;
+        bool mtp_g_warmed[4] = {false, false, false, false};
+        bool mtp_g_captured[4] = {false, false, false, false};
+        bool mtp_g_failed[4] = {false, false, false, false};
+
+        auto run_mtp_draft_step = [&](uint32_t gslot, std::span<const int32_t> toks,
+                                      const Buffer& h0_in, const Buffer& h1_in,
+                                      uint32_t kv_pos, BufferPtr& out_h0, BufferPtr& out_h1,
+                                      int32_t& out_tok) -> Status {
+            if (can_mtp_graph && gslot >= 1u && gslot <= 3u && !mtp_g_failed[gslot]) {
+                if (mtp_g_captured[gslot]) {
+                    Status st0 = prep_mtp_tokens(toks);
+                    if (!st0) return st0;
+                    if (!(st0 = m.launch_tp2_graph_pair(*devs[0], *devs[1], kv_pos, gslot))) return st0;
+                    out_h0 = m.mtp_.carry_h[0];
+                    out_h1 = m.mtp_.carry_h[1];
+                    m.mtp_.kv_len = kv_pos + static_cast<uint32_t>(toks.size());
+                    return read_mtp_argmax1(out_tok);
+                }
+                if (mtp_g_warmed[gslot]) {
+                    Status st0 = prep_mtp_tokens(toks);
+                    if (!st0) return st0;
+                    sync_devices();
+                    Status c0 = devs[0]->begin_decode_graph_capture(kv_pos, gslot);
+                    Status c1 = c0 ? devs[1]->begin_decode_graph_capture(kv_pos, gslot) : c0;
+                    if (c0 && c1) {
+                        Status mst = run_block(toks, h0_in, h1_in, kv_pos, true, out_h0, out_h1, nullptr, true, true);
+                        Status e0 = devs[0]->end_decode_graph_capture(gslot);
+                        Status e1 = devs[1]->end_decode_graph_capture(gslot);
+                        if (mst && e0 && e1) {
+                            mtp_g_captured[gslot] = true;
+                            SI_LOG_INFO("Captured Dual-GPU TP=2 MTP draft HIP Graph slot=%u (M=%zu)", gslot, toks.size());
+                            if (!(st0 = m.launch_tp2_graph_pair(*devs[0], *devs[1], kv_pos, gslot))) return st0;
+                            out_h0 = m.mtp_.carry_h[0];
+                            out_h1 = m.mtp_.carry_h[1];
+                            m.mtp_.kv_len = kv_pos + static_cast<uint32_t>(toks.size());
+                            return read_mtp_argmax1(out_tok);
+                        }
+                        SI_LOG_WARN("MTP draft HIP Graph slot=%u capture failed (mst=%s e0=%s e1=%s)",
+                                    gslot, mst.to_string().c_str(), e0.to_string().c_str(), e1.to_string().c_str());
+                        devs[0]->invalidate_decode_graph(gslot);
+                        devs[1]->invalidate_decode_graph(gslot);
                     }
-                    if (prof_mtp) prof_lm_ms += t_p2.elapsed_ms();
+                    mtp_g_failed[gslot] = true;
+                }
+            }
+            Status st0 = run_block(toks, h0_in, h1_in, kv_pos, true, out_h0, out_h1, &out_tok, false, false);
+            if (st0 && gslot >= 1u && gslot <= 3u) mtp_g_warmed[gslot] = true;
+            return st0;
+        };
+
+        auto verify_logits_batch = [&](uint32_t vm, std::span<const int32_t> cur_drafts) -> StatusOr<std::vector<int32_t>> {
+            if (!is_greedy) return verify_logits_non_greedy(vm, cur_drafts, sampler, sample_row_logits);
+            return read_argmax_batch(vm, /*launch_first=*/false);
+        };
+
+        while (generated.size() < max_new_tokens) {
+            const uint32_t rem = max_new_tokens - static_cast<uint32_t>(generated.size());
+            const uint32_t max_pos_left = (m.mtp_.max_seq_len > pos + 1u) ? (m.mtp_.max_seq_len - pos - 1u) : 0u;
+            const uint32_t K = std::min<uint32_t>({m.mtp_.depth, rem > 1u ? (rem - 1u) : 0u, max_pos_left});
+
+            if (K == 0u) {
+                if (verify_graph_M > 0u) { devs[0]->invalidate_decode_graph(); devs[1]->invalidate_decode_graph(); verify_graph_M = 0u; }
+                if (is_greedy) {
+                    auto tok_or = m.forward_decode_greedy_tp2(cur_tok, pos);
+                    if (!tok_or) return tok_or.status();
+                    cur_tok = *tok_or;
                 } else {
-                    SI_LOG_WARN("Dual-GPU TP=2 MTP M=%u graph capture failed (trunk=%s lm=%s e0=%s e1=%s) — falling back",
-                                vm, trunk_or ? "ok" : trunk_or.status().to_string().c_str(),
-                                lm_st.to_string().c_str(), e0.to_string().c_str(), e1.to_string().c_str());
-                    devs[0]->invalidate_decode_graph();
-                    devs[1]->invalidate_decode_graph();
-                    verify_graph_failed = true;
-                    // Fallback: run eager since capture didn't execute on GPU (reset kv_len back to pos first!)
-                    kv_cache_.set_seq_len(pos);
-                    ple_state_.tok_hist = pre_ple_tok_hist;
-                    mtp_.snap_active = true;
-                    auto fb_or = forward_trunk(verify_toks, pos);
-                    mtp_.snap_active = false;
-                    if (!fb_or) return fb_or.status();
-                    if (prof_mtp) { (void)streams[0]->synchronize(); (void)streams[1]->synchronize(); prof_trunk_ms += t_p1.elapsed_ms(); }
-                    Timer t_p2;
-                    auto preds_or = run_lm_head_argmax_batch_tp2(
-                        *tp_last_h0_, *tp_last_h1_, vm,
-                        (mtp_.kind == MtpKind::NemoChonkMl5) ? &normed0 : nullptr,
-                        (mtp_.kind == MtpKind::NemoChonkMl5) ? &normed1 : nullptr);
-                    if (!preds_or) return preds_or.status();
-                    preds = std::move(*preds_or);
-                    if (prof_mtp) prof_lm_ms += t_p2.elapsed_ms();
+                    int32_t one_tok[1] = {cur_tok};
+                    auto logits_or = m.forward(one_tok, pos);
+                    if (!logits_or) return logits_or.status();
+                    cur_tok = sampler.sample(*logits_or);
                 }
-            } else {
-                verify_graph_failed = true;
-                devs[0]->invalidate_decode_graph();
-                devs[1]->invalidate_decode_graph();
-                ple_state_.tok_hist = pre_ple_tok_hist;
-                mtp_.snap_active = true;
-                auto fb_or = forward_trunk(verify_toks, pos);
-                mtp_.snap_active = false;
-                if (!fb_or) return fb_or.status();
-                if (prof_mtp) { (void)streams[0]->synchronize(); (void)streams[1]->synchronize(); prof_trunk_ms += t_p1.elapsed_ms(); }
-                Timer t_p2;
-                auto preds_or = run_lm_head_argmax_batch_tp2(
-                    *tp_last_h0_, *tp_last_h1_, vm,
-                    (mtp_.kind == MtpKind::NemoChonkMl5) ? &normed0 : nullptr,
-                    (mtp_.kind == MtpKind::NemoChonkMl5) ? &normed1 : nullptr);
-                if (!preds_or) return preds_or.status();
-                preds = std::move(*preds_or);
-                if (prof_mtp) prof_lm_ms += t_p2.elapsed_ms();
-            }
-        } else {
-            // Warmup step (or Regime 2 / final short K)
-            const bool warm_for_graph = (can_verify_graph && !verify_graph_failed && !verify_graph_warmed && vm == mtp_.depth + 1u);
-            if (warm_for_graph) {
-                if (!(st = prep_verify_inputs(verify_toks))) return st;
-                pre_uploaded_decode_ = true;
-            }
-            if (vm <= 8u) cputail_begin_step(vm);
-            mtp_.snap_active = true;
-            auto trunk_or = forward_trunk(verify_toks, pos);
-            Status lm_warm_st = Status::ok();
-            if (warm_for_graph && trunk_or) {
-                lm_warm_st = run_lm_gemm_only_tp2(vm);
-            }
-            mtp_.snap_active = false;
-            pre_uploaded_decode_ = false;
-            if (!trunk_or) { if (vm <= 8u) cputail_end_step(true); return trunk_or.status(); }
-            if (!lm_warm_st) { if (vm <= 8u) cputail_end_step(true); return lm_warm_st; }
-            if (prof_mtp) { (void)streams[0]->synchronize(); (void)streams[1]->synchronize(); prof_trunk_ms += t_p1.elapsed_ms(); }
-            Timer t_p2;
-            if (warm_for_graph) {
-                auto preds_or = verify_logits_batch_tp2(vm, drafts);
-                if (vm <= 8u) cputail_end_step(!preds_or.is_ok());
-                if (!preds_or) return preds_or.status();
-                cputail_promote_hot_experts_tp2(cputail_step_seq_ <= 25u ? 6u : (cputail_step_seq_ <= 60u ? 2u : 1u));
-                preds = std::move(*preds_or);
-                if (mtp_.kind == MtpKind::NemoChonkMl5) {
-                    normed0 = scratch_for(*devs[0]).lm_norm;
-                    normed1 = scratch_for(*devs[1]).lm_norm;
-                }
-                verify_graph_warmed = true;
-            } else if (!is_greedy) {
-                Status lst = run_lm_gemm_only_tp2(vm);
-                auto preds_or = lst ? verify_logits_batch_tp2(vm, drafts) : StatusOr<std::vector<int32_t>>(lst);
-                if (vm <= 8u) cputail_end_step(!preds_or.is_ok());
-                if (!preds_or) return preds_or.status();
-                cputail_promote_hot_experts_tp2(cputail_step_seq_ <= 25u ? 6u : (cputail_step_seq_ <= 60u ? 2u : 1u));
-                preds = std::move(*preds_or);
-                if (mtp_.kind == MtpKind::NemoChonkMl5) {
-                    normed0 = scratch_for(*devs[0]).lm_norm;
-                    normed1 = scratch_for(*devs[1]).lm_norm;
-                }
-            } else {
-                auto preds_or = run_lm_head_argmax_batch_tp2(
-                    *tp_last_h0_, *tp_last_h1_, vm,
-                    (mtp_.kind == MtpKind::NemoChonkMl5) ? &normed0 : nullptr,
-                    (mtp_.kind == MtpKind::NemoChonkMl5) ? &normed1 : nullptr);
-                if (vm <= 8u) cputail_end_step(!preds_or.is_ok());
-                if (!preds_or) return preds_or.status();
-                cputail_promote_hot_experts_tp2(cputail_step_seq_ <= 25u ? 6u : (cputail_step_seq_ <= 60u ? 2u : 1u));
-                preds = std::move(*preds_or);
-            }
-            if (prof_mtp) prof_lm_ms += t_p2.elapsed_ms();
-        }
-
-        Timer t_p3;
-        // 3. Exact Greedy Accept/Reject Verification
-        uint32_t acc = 0u;
-        while (acc < K && preds[acc] == drafts[acc]) {
-            ++acc;
-        }
-        if (prof_mtp) {
-            for (uint32_t j = 0u; j < K && j < 8u; ++j) {
-                ++prof_r_tot[j];
-                if (j < acc) ++prof_r_hit[j];
-            }
-        }
-        const int32_t bonus = preds[acc];
-
-        ++mtp_.stats.verify_steps;
-        mtp_.stats.tokens_drafted += K;
-        mtp_.stats.tokens_accepted += acc;
-        ++mtp_.stats.bonus_tokens;
-
-        // 4. Zero-Recompute On-GPU Rollback if partial rejection (acc < K)
-        if (acc < K) {
-            if (!(st = restore_mtp_snap_tp2(acc))) return st;
-            if (!pre_ple_tok_hist.empty()) {
-                ple_state_.tok_hist = pre_ple_tok_hist;
-                for (uint32_t j = 0u; j <= acc; ++j) {
-                    for (std::size_t k = 0; k + 1 < ple_state_.tok_hist.size(); ++k) {
-                        ple_state_.tok_hist[k] = ple_state_.tok_hist[k + 1];
-                    }
-                    ple_state_.tok_hist.back() = verify_toks[j];
-                }
-            }
-            kv_cache_.set_seq_len(pos + acc + 1u);
-        }
-
-        if (prof_mtp) { (void)streams[0]->synchronize(); (void)streams[1]->synchronize(); prof_rb_ms += t_p3.elapsed_ms(); }
-        // 5. Emit all accepted drafts + bonus verified token (stopping cleanly on EOS or max_new_tokens)
-        bool done = false;
-        for (uint32_t j = 0u; j < acc; ++j) {
-            generated.push_back(drafts[j]);
-            ++stats_.generated_tokens;
-            if (on_token) on_token(drafts[j]);
-            if (cfg_.is_eos_token(drafts[j]) || generated.size() >= max_new_tokens) {
-                done = true;
+                ++pos;
+                generated.push_back(cur_tok);
+                ++m.stats_.generated_tokens;
+                if (on_token) on_token(cur_tok);
                 break;
             }
-        }
-        if (!done) {
-            generated.push_back(bonus);
-            ++stats_.generated_tokens;
-            if (on_token) on_token(bonus);
-            if (cfg_.is_eos_token(bonus) || generated.size() >= max_new_tokens) {
-                done = true;
+
+            // 1. Draft K tokens using 1-layer TP=2 MTP head
+            Timer t_p0;
+            drafts.resize(K);
+            BufferPtr carry0, carry1;
+            const uint32_t r0_slot = (hist_next_toks.size() == m.mtp_.depth + 1u) ? 2u
+                                   : (hist_next_toks.size() == 1u ? 3u : 0u);
+            if (!(st = run_mtp_draft_step(r0_slot, hist_next_toks, *hist_h[0], *hist_h[1], hist_kv_pos,
+                                          carry0, carry1, drafts[0]))) return st;
+            for (uint32_t d = 1u; d < K; ++d) {
+                int32_t prev_d[1] = {drafts[d - 1u]};
+                if (!(st = run_mtp_draft_step(1u, prev_d, *carry0, *carry1,
+                                              hist_kv_pos + static_cast<uint32_t>(hist_next_toks.size()) - 1u + d,
+                                              carry0, carry1, drafts[d]))) return st;
             }
+            if (prof_mtp) { sync_devices(); prof_draft_ms += t_p0.elapsed_ms(); }
+
+            // 2. Batched trunk verification of M = K + 1 tokens
+            Timer t_p1;
+            verify_toks.resize(K + 1u);
+            verify_toks[0] = cur_tok;
+            for (uint32_t d = 0u; d < K; ++d) verify_toks[d + 1u] = drafts[d];
+
+            const std::vector<int32_t> pre_ple_tok_hist = m.ple_state_.tok_hist;
+            const uint32_t vm = K + 1u;
+            BufferPtr normed0, normed1;
+            std::vector<int32_t> preds;
+
+            m.cputail_finish_async_promote_tp2();
+            if (can_verify_graph && !verify_graph_failed && verify_graph_M == vm) {
+                if (!(st = prep_verify_inputs(verify_toks))) return st;
+                if (!(st = m.kv_cache_.ensure_blocks_for(pos + vm))) return st;
+                m.cputail_begin_step(vm);
+                if (!(st = m.launch_tp2_graph_pair(*devs[0], *devs[1], pos, 0u))) { m.cputail_end_step(true); return st; }
+                m.kv_cache_.advance(vm);
+                if (m.cfg_.is_moe()) m.stats_.moe_expert_dispatches += static_cast<uint64_t>(vm) * m.cfg_.num_layers * m.cfg_.num_experts_per_tok;
+                if (prof_mtp) { sync_devices(); prof_trunk_ms += t_p1.elapsed_ms(); }
+                Timer t_p2;
+                auto preds_or = verify_logits_batch(vm, drafts);
+                const uint32_t promo_budget = m.cputail_step_seq_ <= 30u ? 6u : (m.cputail_step_seq_ <= 100u ? 2u : 1u);
+                m.cputail_end_step(!preds_or.is_ok(), promo_budget > 0u);
+                if (!preds_or) return preds_or.status();
+                m.cputail_start_async_promote_tp2(promo_budget);
+                preds = std::move(*preds_or);
+                capture_nemochonk_normed(normed0, normed1);
+                if (prof_mtp) prof_lm_ms += t_p2.elapsed_ms();
+            } else if (can_verify_graph && !verify_graph_failed && verify_graph_warmed && verify_graph_M == 0u && vm == m.mtp_.depth + 1u) {
+                if (!(st = prep_verify_inputs(verify_toks))) return st;
+                if (!(st = m.kv_cache_.ensure_blocks_for(m.kv_cache_.max_seq_len()))) return st;
+                sync_devices();
+                Status c0 = devs[0]->begin_decode_graph_capture(pos, 0u);
+                Status c1 = c0 ? devs[1]->begin_decode_graph_capture(pos, 0u) : c0;
+                if (c0 && c1) {
+                    m.pre_uploaded_decode_ = true;
+                    m.cputail_armed_ = m.tp_cputail_active_;
+                    m.mtp_.snap_active = true;
+                    auto trunk_or = m.forward_trunk(verify_toks, pos);
+                    Status lm_st = trunk_or ? project_lm_head_pair(*m.tp_last_h0_, *m.tp_last_h1_, vm, true, true) : trunk_or.status();
+                    m.mtp_.snap_active = false;
+                    m.cputail_armed_ = false;
+                    m.pre_uploaded_decode_ = false;
+                    Status e0 = devs[0]->end_decode_graph_capture(0u);
+                    Status e1 = devs[1]->end_decode_graph_capture(0u);
+                    if (trunk_or && lm_st && e0 && e1) {
+                        m.cputail_begin_step(vm);
+                        if (!(st = m.launch_tp2_graph_pair(*devs[0], *devs[1], pos, 0u))) { m.cputail_end_step(true); return st; }
+                        verify_graph_M = vm;
+                        SI_LOG_INFO("Captured Dual-GPU TP=2 MTP M=%u verify+lm_head HIP Graph across hip:0 + hip:1", vm);
+                        if (prof_mtp) { sync_devices(); prof_trunk_ms += t_p1.elapsed_ms(); }
+                        Timer t_p2;
+                        auto preds_or = verify_logits_batch(vm, drafts);
+                        m.cputail_end_step(!preds_or.is_ok());
+                        if (!preds_or) return preds_or.status();
+                        promote_cputail_sync();
+                        preds = std::move(*preds_or);
+                        capture_nemochonk_normed(normed0, normed1);
+                        if (prof_mtp) prof_lm_ms += t_p2.elapsed_ms();
+                    } else {
+                        SI_LOG_WARN("Dual-GPU TP=2 MTP M=%u graph capture failed (trunk=%s lm=%s e0=%s e1=%s) — falling back",
+                                    vm, trunk_or ? "ok" : trunk_or.status().to_string().c_str(),
+                                    lm_st.to_string().c_str(), e0.to_string().c_str(), e1.to_string().c_str());
+                        devs[0]->invalidate_decode_graph();
+                        devs[1]->invalidate_decode_graph();
+                        verify_graph_failed = true;
+                        if (!(st = run_verify_eager_fallback(verify_toks, pos, vm, pre_ple_tok_hist, true,
+                                                             prof_mtp, t_p1, prof_trunk_ms, prof_lm_ms,
+                                                             normed0, normed1, preds))) return st;
+                    }
+                } else {
+                    verify_graph_failed = true;
+                    devs[0]->invalidate_decode_graph();
+                    devs[1]->invalidate_decode_graph();
+                    if (!(st = run_verify_eager_fallback(verify_toks, pos, vm, pre_ple_tok_hist, false,
+                                                         prof_mtp, t_p1, prof_trunk_ms, prof_lm_ms,
+                                                         normed0, normed1, preds))) return st;
+                }
+            } else {
+                const bool warm_for_graph = (can_verify_graph && !verify_graph_failed && !verify_graph_warmed && vm == m.mtp_.depth + 1u);
+                if (warm_for_graph) {
+                    if (!(st = prep_verify_inputs(verify_toks))) return st;
+                    m.pre_uploaded_decode_ = true;
+                }
+                if (vm <= 8u) m.cputail_begin_step(vm);
+                m.mtp_.snap_active = true;
+                auto trunk_or = m.forward_trunk(verify_toks, pos);
+                Status lm_warm_st = Status::ok();
+                if (warm_for_graph && trunk_or) {
+                    lm_warm_st = project_lm_head_pair(*m.tp_last_h0_, *m.tp_last_h1_, vm, true, true);
+                }
+                m.mtp_.snap_active = false;
+                m.pre_uploaded_decode_ = false;
+                if (!trunk_or) { if (vm <= 8u) m.cputail_end_step(true); return trunk_or.status(); }
+                if (!lm_warm_st) { if (vm <= 8u) m.cputail_end_step(true); return lm_warm_st; }
+                if (prof_mtp) { sync_devices(); prof_trunk_ms += t_p1.elapsed_ms(); }
+                Timer t_p2;
+                StatusOr<std::vector<int32_t>> preds_or = Status::ok();
+                if (warm_for_graph) {
+                    preds_or = verify_logits_batch(vm, drafts);
+                } else if (!is_greedy) {
+                    Status lst = project_lm_head_pair(*m.tp_last_h0_, *m.tp_last_h1_, vm, true, true);
+                    preds_or = lst ? verify_logits_batch(vm, drafts) : StatusOr<std::vector<int32_t>>(lst);
+                } else {
+                    preds_or = m.run_lm_head_argmax_batch_tp2(
+                        *m.tp_last_h0_, *m.tp_last_h1_, vm,
+                        (m.mtp_.kind == MtpKind::NemoChonkMl5) ? &normed0 : nullptr,
+                        (m.mtp_.kind == MtpKind::NemoChonkMl5) ? &normed1 : nullptr);
+                }
+                if (vm <= 8u) m.cputail_end_step(!preds_or.is_ok());
+                if (!preds_or) return preds_or.status();
+                promote_cputail_sync();
+                preds = std::move(*preds_or);
+                if (warm_for_graph || !is_greedy) capture_nemochonk_normed(normed0, normed1);
+                if (warm_for_graph) verify_graph_warmed = true;
+                if (prof_mtp) prof_lm_ms += t_p2.elapsed_ms();
+            }
+
+            // 3. Exact accept/reject verification & 4. Zero-recompute on-GPU rollback
+            Timer t_p3;
+            uint32_t acc = 0u;
+            while (acc < K && preds[acc] == drafts[acc]) ++acc;
+            if (prof_mtp) {
+                for (uint32_t j = 0u; j < K && j < 8u; ++j) {
+                    ++prof_r_tot[j];
+                    if (j < acc) ++prof_r_hit[j];
+                }
+            }
+            const int32_t bonus = preds[acc];
+
+            ++m.mtp_.stats.verify_steps;
+            m.mtp_.stats.tokens_drafted += K;
+            m.mtp_.stats.tokens_accepted += acc;
+            ++m.mtp_.stats.bonus_tokens;
+
+            if (acc < K) {
+                if (!(st = m.restore_mtp_snap_tp2(acc))) return st;
+                if (!pre_ple_tok_hist.empty()) {
+                    m.ple_state_.tok_hist = pre_ple_tok_hist;
+                    for (uint32_t j = 0u; j <= acc; ++j) {
+                        for (std::size_t k = 0; k + 1 < m.ple_state_.tok_hist.size(); ++k) {
+                            m.ple_state_.tok_hist[k] = m.ple_state_.tok_hist[k + 1];
+                        }
+                        m.ple_state_.tok_hist.back() = verify_toks[j];
+                    }
+                }
+                m.kv_cache_.set_seq_len(pos + acc + 1u);
+            }
+            if (prof_mtp) { sync_devices(); prof_rb_ms += t_p3.elapsed_ms(); }
+
+            // 5. Emit accepted drafts + bonus verified token
+            bool done = false;
+            auto emit_tok = [&](int32_t tok) {
+                generated.push_back(tok);
+                ++m.stats_.generated_tokens;
+                if (on_token) on_token(tok);
+                if (m.cfg_.is_eos_token(tok) || generated.size() >= max_new_tokens) done = true;
+            };
+            for (uint32_t j = 0u; j < acc && !done; ++j) emit_tok(drafts[j]);
+            if (!done) emit_tok(bonus);
+            if (done) break;
+
+            // 6. Save true trunk hidden states [0 .. acc] for next step's fused MTP history+round-1 pass
+            const Buffer* src_h0 = (m.mtp_.kind == MtpKind::NemoChonkMl5) ? normed0.get() : m.tp_last_h0_.get();
+            const Buffer* src_h1 = (m.mtp_.kind == MtpKind::NemoChonkMl5) ? normed1.get() : m.tp_last_h1_.get();
+            const std::size_t save_bytes = static_cast<std::size_t>(acc + 1u) * row_bytes;
+            if (!(st = devs[0]->copy_buffer(*streams[0], *src_h0, 0, *hist_h[0], 0, save_bytes))) return st;
+            if (!(st = devs[1]->copy_buffer(*streams[1], *src_h1, 0, *hist_h[1], 0, save_bytes))) return st;
+
+            hist_next_toks.resize(acc + 1u);
+            for (uint32_t j = 0u; j < acc; ++j) hist_next_toks[j] = drafts[j];
+            hist_next_toks[acc] = bonus;
+            hist_kv_pos = pos;
+            cur_tok = bonus;
+            pos += acc + 1u;
         }
-        if (done) break;
 
-        // 6. Save true trunk hidden states [0 .. acc] for next step's fused MTP history+round-1 pass!
-        const Buffer* src_h0 = (mtp_.kind == MtpKind::NemoChonkMl5) ? normed0.get() : tp_last_h0_.get();
-        const Buffer* src_h1 = (mtp_.kind == MtpKind::NemoChonkMl5) ? normed1.get() : tp_last_h1_.get();
-        const std::size_t save_bytes = static_cast<std::size_t>(acc + 1u) * row_bytes;
-        if (!(st = devs[0]->copy_buffer(*streams[0], *src_h0, 0, *hist_h[0], 0, save_bytes))) return st;
-        if (!(st = devs[1]->copy_buffer(*streams[1], *src_h1, 0, *hist_h[1], 0, save_bytes))) return st;
-
-        hist_next_toks.resize(acc + 1u);
-        for (uint32_t j = 0u; j < acc; ++j) hist_next_toks[j] = drafts[j];
-        hist_next_toks[acc] = bonus;
-        hist_kv_pos = pos;
-
-        cur_tok = bonus;
-        pos += acc + 1u;
+        m.cputail_finish_async_promote_tp2();
+        m.cputail_release_spin();
+        if (verify_graph_M > 0u) { devs[0]->invalidate_decode_graph(); devs[1]->invalidate_decode_graph(); }
+        m.stats_.decode_ms = t_decode.elapsed_ms();
+        if (prof_mtp && m.mtp_.stats.verify_steps > 0) {
+            const double inv = 1.0 / static_cast<double>(m.mtp_.stats.verify_steps);
+            std::fprintf(stderr, "[MTP-PROF] steps=%llu total=%.2fms/step (draft=%.2fms trunk=%.2fms lm=%.2fms rb=%.2fms) tok/step=%.2f | r0=%llu/%llu r1=%llu/%llu r2=%llu/%llu\n",
+                         static_cast<unsigned long long>(m.mtp_.stats.verify_steps),
+                         m.stats_.decode_ms * inv, prof_draft_ms * inv, prof_trunk_ms * inv,
+                         prof_lm_ms * inv, prof_rb_ms * inv,
+                         static_cast<double>(m.mtp_.stats.tokens_accepted + m.mtp_.stats.bonus_tokens) * inv,
+                         static_cast<unsigned long long>(prof_r_hit[0]), static_cast<unsigned long long>(prof_r_tot[0]),
+                         static_cast<unsigned long long>(prof_r_hit[1]), static_cast<unsigned long long>(prof_r_tot[1]),
+                         static_cast<unsigned long long>(prof_r_hit[2]), static_cast<unsigned long long>(prof_r_tot[2]));
+        }
+        return generated;
     }
+};
 
-    cputail_finish_async_promote_tp2();
-    cputail_release_spin();
-    if (verify_graph_M > 0u) { devs[0]->invalidate_decode_graph(); devs[1]->invalidate_decode_graph(); }
-    stats_.decode_ms = t_decode.elapsed_ms();
-    if (prof_mtp && mtp_.stats.verify_steps > 0) {
-        const double inv = 1.0 / static_cast<double>(mtp_.stats.verify_steps);
-        std::fprintf(stderr, "[MTP-PROF] steps=%llu total=%.2fms/step (draft=%.2fms trunk=%.2fms lm=%.2fms rb=%.2fms) tok/step=%.2f | r0=%llu/%llu r1=%llu/%llu r2=%llu/%llu\n",
-                     static_cast<unsigned long long>(mtp_.stats.verify_steps),
-                     stats_.decode_ms * inv, prof_draft_ms * inv, prof_trunk_ms * inv,
-                     prof_lm_ms * inv, prof_rb_ms * inv,
-                     static_cast<double>(mtp_.stats.tokens_accepted + mtp_.stats.bonus_tokens) * inv,
-                     static_cast<unsigned long long>(prof_r_hit[0]), static_cast<unsigned long long>(prof_r_tot[0]),
-                     static_cast<unsigned long long>(prof_r_hit[1]), static_cast<unsigned long long>(prof_r_tot[1]),
-                     static_cast<unsigned long long>(prof_r_hit[2]), static_cast<unsigned long long>(prof_r_tot[2]));
+StatusOr<std::vector<int32_t>> TransformerModel::run_lm_head_argmax_batch_tp2(
+    Buffer& h0, Buffer& h1, uint32_t seq_q,
+    BufferPtr* out_normed0, BufferPtr* out_normed1) {
+    MtpTp2Runner runner(*this);
+    if (Status st = runner.project_lm_head_pair(h0, h1, seq_q, false, false, out_normed0, out_normed1); !st) {
+        return st;
     }
-    return generated;
+    return runner.read_argmax_batch(seq_q, /*launch_first=*/true);
+}
+
+Status TransformerModel::mtp_run_block_tp2(std::span<const int32_t> next_tokens,
+                                           const Buffer& h0_in, const Buffer& h1_in,
+                                           uint32_t kv_pos, bool compute_last_logits,
+                                           BufferPtr& out_h0, BufferPtr& out_h1,
+                                           int32_t* out_argmax_tok,
+                                           bool pre_uploaded_emb,
+                                           bool skip_argmax_read) {
+    MtpTp2Runner runner(*this);
+    return runner.run_block(next_tokens, h0_in, h1_in, kv_pos, compute_last_logits,
+                            out_h0, out_h1, out_argmax_tok, pre_uploaded_emb, skip_argmax_read);
+}
+
+StatusOr<std::vector<int32_t>> TransformerModel::generate_mtp_tp2(
+    std::span<const int32_t> prompt_tokens,
+    uint32_t max_new_tokens,
+    const SamplerConfig& sampler_cfg,
+    const std::function<void(int32_t)>& on_token) {
+    MtpTp2Runner runner(*this);
+    return runner.generate(prompt_tokens, max_new_tokens, sampler_cfg, on_token);
 }
 
 } // namespace si

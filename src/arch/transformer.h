@@ -587,6 +587,7 @@ private:
     friend struct TrunkRunner;
     friend struct Tp2TrunkRunner;
     friend struct ModelLoader;
+    friend struct MtpTp2Runner;
     Status load_tp2_model(const ModelArchive& archive);
     StatusOr<std::pair<Device*, BufferPtr>> forward_trunk_tp2(
         BufferPtr h_buf0, uint32_t seq_q, uint32_t pos_offset, std::span<const int32_t> tokens,
