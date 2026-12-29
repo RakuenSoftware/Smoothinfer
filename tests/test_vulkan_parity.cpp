@@ -1147,6 +1147,7 @@ int main() {
             for (const auto& gc : std::vector<VkGdnCase>{
                     {"gdn_m1_hk128",  1u,  2u, 4u, 128u, 128u, 1u, false, false, false, false, 0.0f},
                     {"gdn_m13_snap", 13u,  2u, 4u, 128u, 128u, 1u, false, false, true,  true,  0.0f},
+                    {"gdn_m5_oddh",   5u,  3u, 6u, 128u, 128u, 1u, false, false, false, false, 0.0f},
                     {"gdp_r3_m7_64",  7u,  2u, 4u,  64u,  64u, 3u, true,  true,  false, true, -2.0f}}) {
                 const uint32_t ck = 4u;
                 const uint32_t qdim = gc.nk * gc.hk;
@@ -1367,33 +1368,43 @@ int main() {
                 }
             }
 
-            // 20b. op_hc_read_fused(HC in {4, 3}, M=19, H=128, LR=256) exercising paired-c & odd-HC SPEC_M=8 up_mix + coalesced f32_to_q8_1
-            for (const uint32_t HC : {4u, 3u}) {
-                const uint32_t M = 19u, H = 128u, LR = 256u, HN = HC * H, N_dn = LR + HC;
+            // 20b. op_hc_read_fused exercising paired-c, odd-HC, and fused hc_norm_q8 (H<=1024, H=1280 v0+v1, H=2560 streaming, prev_write)
+            struct HcCase { uint32_t HC, H, LR, M; bool has_prev; };
+            for (const HcCase& tc : {HcCase{4u, 128u, 256u, 19u, false}, HcCase{3u, 128u, 256u, 19u, false},
+                                     HcCase{2u, 1280u, 64u, 5u, true},   HcCase{2u, 2560u, 64u, 5u, true}}) {
+                const uint32_t M = tc.M, H = tc.H, HC = tc.HC, LR = tc.LR, HN = HC * H, N_dn = LR + HC;
                 std::vector<float> hh(static_cast<std::size_t>(M) * HN), hwn(HN), hdn_f(static_cast<std::size_t>(N_dn) * HN), hup_f(static_cast<std::size_t>(HN) * LR);
+                std::vector<float> hpy(static_cast<std::size_t>(M) * H), hpi(static_cast<std::size_t>(M) * HC);
                 for (auto& v : hh) v = d20(rng20);
                 for (auto& v : hwn) v = 0.8f + 0.2f * d20(rng20);
                 for (auto& v : hdn_f) v = d20(rng20) * 0.25f;
                 for (auto& v : hup_f) v = d20(rng20) * 0.25f;
+                for (auto& v : hpy) v = d20(rng20) * 0.5f;
+                for (auto& v : hpi) v = 0.5f + 0.25f * d20(rng20);
                 const std::size_t rb_dn = si::dtype_nbytes(si::DType::Q8_0, HN);
                 const std::size_t rb_up = si::dtype_nbytes(si::DType::Q8_0, LR);
                 std::vector<uint8_t> hdn_q(static_cast<std::size_t>(N_dn) * rb_dn), hup_q(static_cast<std::size_t>(HN) * rb_up);
                 for (uint32_t n = 0; n < N_dn; ++n) si::quantize_row_q8_0(hdn_f.data() + static_cast<std::size_t>(n) * HN, hdn_q.data() + static_cast<std::size_t>(n) * rb_dn, HN);
                 for (uint32_t n = 0; n < HN; ++n)   si::quantize_row_q8_0(hup_f.data() + static_cast<std::size_t>(n) * LR, hup_q.data() + static_cast<std::size_t>(n) * rb_up, LR);
-                si::HcParams hp{.tokens = M, .hidden_dim = H, .hc_count = HC, .low_rank = LR, .eps = 1e-6f, .add_one = false,
+                si::HcParams hp{.tokens = M, .hidden_dim = H, .hc_count = HC, .low_rank = LR, .eps = 1e-6f, .add_one = tc.has_prev,
                                 .down_inj_dtype = si::DType::Q8_0, .up_dtype = si::DType::Q8_0};
                 auto bh_v = *vk->allocate(hh.size() * 4), bwn_v = *vk->allocate(hwn.size() * 4);
                 auto bdn_v = *vk->allocate(hdn_q.size()), bup_v = *vk->allocate(hup_q.size());
+                auto bpy_v = *vk->allocate(hpy.size() * 4), bpi_v = *vk->allocate(hpi.size() * 4);
                 auto bx_v = *vk->allocate(static_cast<std::size_t>(M) * H * 4), binj_v = *vk->allocate(static_cast<std::size_t>(M) * HC * 4);
                 SI_CHECK(vk->copy_to_device(*bh_v, 0, hh.data(), hh.size() * 4).is_ok());
                 SI_CHECK(vk->copy_to_device(*bwn_v, 0, hwn.data(), hwn.size() * 4).is_ok());
                 SI_CHECK(vk->copy_to_device(*bdn_v, 0, hdn_q.data(), hdn_q.size()).is_ok());
                 SI_CHECK(vk->copy_to_device(*bup_v, 0, hup_q.data(), hup_q.size()).is_ok());
-                auto st_hc = vk->op_hc_read_fused(vs, *bh_v, nullptr, nullptr, *bwn_v, *bdn_v, *bup_v, *bx_v, *binj_v, hp);
+                SI_CHECK(vk->copy_to_device(*bpy_v, 0, hpy.data(), hpy.size() * 4).is_ok());
+                SI_CHECK(vk->copy_to_device(*bpi_v, 0, hpi.data(), hpi.size() * 4).is_ok());
+                auto st_hc = vk->op_hc_read_fused(vs, *bh_v, tc.has_prev ? bpy_v.get() : nullptr,
+                                                  tc.has_prev ? bpi_v.get() : nullptr, *bwn_v, *bdn_v, *bup_v, *bx_v, *binj_v, hp);
                 if (st_hc.is_ok()) {
                     SI_CHECK(vk->synchronize().is_ok());
                     auto bh_c = *cpu->allocate(hh.size() * 4), bwn_c = *cpu->allocate(hwn.size() * 4);
                     auto bdn_c = *cpu->allocate(hdn_q.size()), bup_c = *cpu->allocate(hup_q.size());
+                    auto bpy_c = *cpu->allocate(hpy.size() * 4), bpi_c = *cpu->allocate(hpi.size() * 4);
                     auto bn_c = *cpu->allocate(hh.size() * 4), bli_c = *cpu->allocate(static_cast<std::size_t>(M) * N_dn * 4);
                     auto blo_c = *cpu->allocate(static_cast<std::size_t>(M) * LR * 4), bg_c = *cpu->allocate(hh.size() * 4);
                     auto bx_c = *cpu->allocate(static_cast<std::size_t>(M) * H * 4), binj_c = *cpu->allocate(static_cast<std::size_t>(M) * HC * 4);
@@ -1401,19 +1412,26 @@ int main() {
                     SI_CHECK(cpu->copy_to_device(*bwn_c, 0, hwn.data(), hwn.size() * 4).is_ok());
                     SI_CHECK(cpu->copy_to_device(*bdn_c, 0, hdn_q.data(), hdn_q.size()).is_ok());
                     SI_CHECK(cpu->copy_to_device(*bup_c, 0, hup_q.data(), hup_q.size()).is_ok());
+                    SI_CHECK(cpu->copy_to_device(*bpy_c, 0, hpy.data(), hpy.size() * 4).is_ok());
+                    SI_CHECK(cpu->copy_to_device(*bpi_c, 0, hpi.data(), hpi.size() * 4).is_ok());
+                    if (tc.has_prev) SI_CHECK(cpu->op_hc_write(cs, *bpy_c, *bpi_c, *bh_c, hp).is_ok());
                     SI_CHECK(cpu->op_hc_norm(cs, *bh_c, *bwn_c, *bn_c, hp).is_ok());
                     SI_CHECK(cpu->op_gemm(cs, *bn_c, *bdn_c, *bli_c, {.M = M, .N = N_dn, .K = HN, .trans_b = true, .b_dtype = si::DType::Q8_0}).is_ok());
                     SI_CHECK(cpu->op_hc_split_gate(cs, *bli_c, *blo_c, binj_c.get(), hp).is_ok());
                     SI_CHECK(cpu->op_gemm(cs, *blo_c, *bup_c, *bg_c, {.M = M, .N = HN, .K = LR, .trans_b = true, .b_dtype = si::DType::Q8_0}).is_ok());
                     SI_CHECK(cpu->op_hc_mix(cs, *bn_c, *bg_c, *bx_c, hp).is_ok());
                     std::vector<float> xc(static_cast<std::size_t>(M) * H), xv(xc.size()), ic(static_cast<std::size_t>(M) * HC), iv(ic.size());
+                    std::vector<float> hc_out(hh.size()), hv_out(hh.size());
                     SI_CHECK(cpu->copy_from_device(xc.data(), *bx_c, 0, xc.size() * 4).is_ok());
                     SI_CHECK(vk->copy_from_device(xv.data(), *bx_v, 0, xv.size() * 4).is_ok());
                     SI_CHECK(cpu->copy_from_device(ic.data(), *binj_c, 0, ic.size() * 4).is_ok());
                     SI_CHECK(vk->copy_from_device(iv.data(), *binj_v, 0, iv.size() * 4).is_ok());
-                    const double ex = rel_l2(xc, xv), ei = rel_l2(ic, iv);
-                    std::cout << "  [parity OK] op_hc_read_fused(HC=" << HC << ",M=19) x_rel=" << ex << " inj_rel=" << ei << "\n";
-                    SI_CHECK(ex < 3e-2 && ei < 2e-2);
+                    SI_CHECK(cpu->copy_from_device(hc_out.data(), *bh_c, 0, hc_out.size() * 4).is_ok());
+                    SI_CHECK(vk->copy_from_device(hv_out.data(), *bh_v, 0, hv_out.size() * 4).is_ok());
+                    const double ex = rel_l2(xc, xv), ei = rel_l2(ic, iv), eh = rel_l2(hc_out, hv_out);
+                    std::cout << "  [parity OK] op_hc_read_fused(HC=" << HC << ",H=" << H << ",M=" << M << ",prev=" << tc.has_prev
+                              << ") x_rel=" << ex << " inj_rel=" << ei << " h_rel=" << eh << "\n";
+                    SI_CHECK(ex < 3e-2 && ei < 2e-2 && eh < 1e-5);
                 }
             }
 

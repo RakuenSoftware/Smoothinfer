@@ -67,6 +67,7 @@
 #include "rope_spv.hpp"
 #include "scale_bias_add_spv.hpp"
 #include "hc_ops_spv.hpp"
+#include "hc_norm_q8_spv.hpp"
 #include "gdn_step_spv.hpp"
 #include "hc_fused_q8_0_spv.hpp"
 #include "hc_fused_q8_0_dp4a_spv.hpp"
@@ -319,6 +320,7 @@ public:
             destroy_pipeline(pipe_embedding_);
             destroy_pipeline(pipe_scale_bias_add_);
             destroy_pipeline(pipe_hc_ops_);
+            destroy_pipeline(pipe_hc_norm_q8_);
             for (auto& gp : pipe_gdn_step_) destroy_pipeline(gp);
             destroy_pipeline(pipe_hc_down_inj_split_q8_0_);
             destroy_pipeline(pipe_hc_up_mix_q8_0_);
@@ -802,8 +804,8 @@ public:
                               ((sg_props.supportedOperations & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) != 0u);
             static constexpr uint32_t kGdnLx[4] = {64u, 64u, 128u, 64u};
             for (uint32_t pass = 0u; pass < 4u && has_gdn_; ++pass) {
-                const uint32_t req_sg = (pass == 2u && has_gdn_shuf16_) ? attn_sg : 0u;
-                const uint32_t shuf_c = (pass == 2u && has_gdn_shuf16_) ? 1u : 0u;
+                const uint32_t req_sg = ((pass >= 1u) && has_gdn_shuf16_) ? attn_sg : 0u;
+                const uint32_t shuf_c = ((pass >= 1u) && has_gdn_shuf16_) ? 1u : 0u;
                 if (!create_pipeline(spirv::gdn_step_spv, spirv::gdn_step_spv_words, 8, 64,
                                      pipe_gdn_step_[pass], req_sg, {{0u, pass}, {1u, kGdnLx[pass]}, {2u, shuf_c}})) {
                     has_gdn_ = false;
@@ -830,7 +832,12 @@ public:
                                             5, 16, pipe_hc_up_mix_q8_0_dp4a_[mi], gemv_sg_,
                                             {{1u, gemv_sg_}, {2u, 1u}, {3u, kHcUpM[mi]}, {4u, hc_wg_y}}).is_ok();
                 }
-                if (!hc_ok) {
+                if (hc_ok) {
+                    if (!create_pipeline(spirv::hc_norm_q8_spv, spirv::hc_norm_q8_spv_words,
+                                         7, 24, pipe_hc_norm_q8_).is_ok()) {
+                        destroy_pipeline(pipe_hc_norm_q8_);
+                    }
+                } else {
                     destroy_pipeline(pipe_hc_down_inj_split_q8_0_dp4a_);
                     for (auto& p : pipe_hc_up_mix_q8_0_dp4a_) destroy_pipeline(p);
                 }
@@ -1507,22 +1514,7 @@ public:
                                  (p.b_dtype == DType::Q4_K && p.M >= 4u));
         if (dp4a_q8_ok || dp4a_k_ok) {
             if (Status qst = ensure_a_q8_1(a, static_cast<std::size_t>(p.M) * p.K); !qst) return qst;
-            struct Push {
-                uint32_t M, N, K, b_dtype;
-                float alpha, beta;
-            } pc{p.M, p.N, p.K, dt_code, p.alpha, p.beta};
-            const uint32_t rows_wg = moe_quant_wg_y() * 2u;
-            const uint32_t gx = (p.N + rows_wg - 1u) / rows_wg;
-            // Index into kDp4aM[8] = {1, 4, 5, 6, 7, 8, 12, 16}; Q8_0 coalesced uses 0-spill SPEC_M=16 for M > 12:
-            const bool use_m16 = (p.b_dtype == DType::Q8_0 && p.M > 12u);
-            const uint32_t di = (p.M < 4u) ? 0u : ((p.M <= 8u) ? (p.M - 3u) : (use_m16 ? 7u : 6u));
-            const uint32_t gy = (p.M < 4u) ? p.M : (use_m16 ? ((p.M + 15u) / 16u) : ((p.M <= 12u) ? 1u : ((p.M + 11u) / 12u)));
-            const PipelineBundle* family =
-                (p.b_dtype == DType::Q8_0) ? pipe_gemm_quant_q8_0_dp4a_ :
-                (p.b_dtype == DType::Q4_K) ? pipe_gemm_quant_q4_k_dp4a_ :
-                (p.b_dtype == DType::Q5_K) ? pipe_gemm_quant_q5_k_dp4a_ : pipe_gemm_quant_q6_k_dp4a_;
-            return dispatch_compute(family[di], {a_q8_buf_.get(), a_q8_d_buf_.get(), &b, &c},
-                                    &pc, sizeof(pc), gy, gx, 1, 1u << 3, work);
+            return dispatch_gemm_dp4a_prequant(b, c, p, dt_code, work);
         }
 
         const bool mrow_ok = has_fp16_mrow_ && p.trans_b && p.ldc == 0u &&
@@ -1971,24 +1963,55 @@ public:
         if (Status st = ensure_buf(hc_lo_, lo_b); !st) return st;
 
         const bool has_prev = (prev_y != nullptr && prev_inj != nullptr);
-        struct HcOpsPush { uint32_t mode, p0, p1, p2, p3, flags; float eps; } opc{
-            7u, p.tokens, p.hidden_dim, p.hc_count, p.add_one ? 1u : 0u, has_prev ? 1u : 0u, p.eps
-        };
-        const uint32_t wmask0 = has_prev ? ((1u << 2) | (1u << 3)) : (1u << 3);
-        Status st = dispatch_compute(pipe_hc_ops_,
-                                     {has_prev ? prev_y : &w_norm, &w_norm, &h, hc_n_.get(), has_prev ? prev_inj : &w_norm},
-                                     &opc, sizeof(opc), p.tokens * p.hc_count, 1u, 1u, wmask0);
-        if (!st) return st;
+        const bool dp4a_decode_ok = !dp4a_prefill_ok && dp4a_hc_ready && p.low_rank <= 2048u;
+        const bool fused_norm_q8 = (dp4a_prefill_ok || dp4a_decode_ok) &&
+                                   pipe_hc_norm_q8_.pipeline != VK_NULL_HANDLE &&
+                                   (p.hidden_dim & 31u) == 0u;
+        Status st = Status::ok();
+        if (fused_norm_q8) {
+            const std::size_t elems = static_cast<std::size_t>(p.tokens) * HN;
+            const std::size_t slabs = elems >> 5u;
+            if (!(st = ensure_buf(a_q8_buf_, elems))) return st;
+            if (!(st = ensure_buf(a_q8_d_buf_, slabs * 2u * sizeof(float)))) return st;
+            {
+                std::lock_guard<std::mutex> lock(queue_mutex_);
+                cached_a_q8_src_ = VK_NULL_HANDLE;
+                cached_a_q8_elems_ = 0;
+            }
+            struct HcNormQ8Push { uint32_t tokens, H, hc, add_one, has_prev; float eps; } npc{
+                p.tokens, p.hidden_dim, p.hc_count, p.add_one ? 1u : 0u, has_prev ? 1u : 0u, p.eps
+            };
+            const uint32_t wmask0 = (has_prev ? (1u << 2) : 0u) | (1u << 3) | (1u << 5) | (1u << 6);
+            st = dispatch_compute(pipe_hc_norm_q8_,
+                                  {has_prev ? prev_y : &w_norm, &w_norm, &h, hc_n_.get(),
+                                   has_prev ? prev_inj : &w_norm, a_q8_buf_.get(), a_q8_d_buf_.get()},
+                                  &npc, sizeof(npc), p.tokens * p.hc_count, 1u, 1u, wmask0);
+            if (!st) return st;
+        } else {
+            struct HcOpsPush { uint32_t mode, p0, p1, p2, p3, flags; float eps; } opc{
+                7u, p.tokens, p.hidden_dim, p.hc_count, p.add_one ? 1u : 0u, has_prev ? 1u : 0u, p.eps
+            };
+            const uint32_t wmask0 = has_prev ? ((1u << 2) | (1u << 3)) : (1u << 3);
+            st = dispatch_compute(pipe_hc_ops_,
+                                  {has_prev ? prev_y : &w_norm, &w_norm, &h, hc_n_.get(), has_prev ? prev_inj : &w_norm},
+                                  &opc, sizeof(opc), p.tokens * p.hc_count, 1u, 1u, wmask0);
+            if (!st) return st;
+        }
 
         struct HcFusedPush { uint32_t M, H, hc, lr; } fpc{ p.tokens, p.hidden_dim, p.hc_count, p.low_rank };
         const uint32_t n_down = p.low_rank + p.hc_count;
         if (dp4a_prefill_ok) {
-            // Prefill (M >= 4): reuse SPEC_M=12 DP4A Q8_0 GEMM for W_down_inj, then fused multi-row
-            // DP4A up_mix (SPEC_M=4/8) with SLM Lo quant -> 100% SIMD8 occupancy at K=LR=256 & zero Gate buffer!
+            // Prefill (M >= 4): reuse SPEC_M=16 DP4A Q8_0 GEMM for W_down_inj (skipping f32_to_q8_1 when fused_norm_q8),
+            // then fused paired-c multi-row DP4A up_mix (SPEC_M=4/8) with SLM Lo quant.
             const std::size_t li_b = static_cast<std::size_t>(p.tokens) * n_down * sizeof(float);
             if (!(st = ensure_buf(hc_lo_inj_, li_b))) return st;
-            if (!(st = op_gemm(s, *hc_n_, w_down_inj, *hc_lo_inj_,
-                               {.M = p.tokens, .N = n_down, .K = HN, .trans_b = true, .b_dtype = DType::Q8_0}))) return st;
+            const GemmParams gp{.M = p.tokens, .N = n_down, .K = HN, .trans_b = true, .b_dtype = DType::Q8_0};
+            if (fused_norm_q8) {
+                const uint64_t work = static_cast<uint64_t>(gp.M) * gp.N * gp.K;
+                if (!(st = dispatch_gemm_dp4a_prequant(w_down_inj, *hc_lo_inj_, gp, 3u, work))) return st;
+            } else {
+                if (!(st = op_gemm(s, *hc_n_, w_down_inj, *hc_lo_inj_, gp))) return st;
+            }
             if (!(st = op_hc_split_gate(s, *hc_lo_inj_, *hc_lo_, &inj_out, p))) return st;
             const uint32_t wg_y = moe_quant_wg_y();
             const uint32_t mi = (p.tokens > 4u && p.low_rank <= 256u) ? 2u : 1u;
@@ -1998,8 +2021,10 @@ public:
                                     &fpc, sizeof(fpc), (p.tokens + spec_m - 1u) / spec_m,
                                     (p.hidden_dim + wg_y - 1u) / wg_y, 1u, 1u << 4);
         }
-        if (dp4a_hc_ready && p.low_rank <= 2048u) {
-            if (Status qst = ensure_a_q8_1(*hc_n_, static_cast<std::size_t>(p.tokens) * HN); !qst) return qst;
+        if (dp4a_decode_ok) {
+            if (!fused_norm_q8) {
+                if (Status qst = ensure_a_q8_1(*hc_n_, static_cast<std::size_t>(p.tokens) * HN); !qst) return qst;
+            }
             const uint32_t wg_y = moe_quant_wg_y();
             const uint32_t rows_wg = wg_y * 2u;
             st = dispatch_compute(pipe_hc_down_inj_split_q8_0_dp4a_,
@@ -2074,11 +2099,13 @@ public:
             &pc, sizeof(pc), (p.conv_dim + 63u) / 64u, 1u, 1u, wmask0);
         if (!st) return st;
 
-        // Pass 1: In-place L2-norm of Q and K[0..R-1] in ConvOut.
+        // Pass 1: In-place L2-norm of Q and K[0..R-1] in ConvOut (4 heads/WG when has_gdn_shuf16_).
+        const uint32_t n_qk_heads = (1u + R) * p.n_k_heads;
+        const uint32_t p1_gy = has_gdn_shuf16_ ? ((n_qk_heads + 3u) / 4u) : n_qk_heads;
         st = dispatch_compute(
             pipe_gdn_step_[1],
             {&out, &out, &out, gdn_conv_out_.get(), &out, &out, &out, &out},
-            &pc, sizeof(pc), p.seq_len, (1u + R) * p.n_k_heads, 1u, 1u << 3u);
+            &pc, sizeof(pc), p.seq_len, p1_gy, 1u, 1u << 3u);
         if (!st) return st;
 
         // Pass 2: V-tiled register-resident GDN/GDP recurrence + optional SnapSsm.
@@ -2091,11 +2118,12 @@ public:
             &pc, sizeof(pc), p.n_v_heads, (p.head_v_dim + 7u) / 8u, 1u, wmask2);
         if (!st) return st;
 
-        // Pass 3: Per-head RMSNorm + SiLU/Sigmoid gate in-place on Out.
+        // Pass 3: Per-head RMSNorm + SiLU/Sigmoid gate in-place on Out (4 heads/WG when has_gdn_shuf16_).
+        const uint32_t p3_gy = has_gdn_shuf16_ ? ((p.n_v_heads + 3u) / 4u) : p.n_v_heads;
         return dispatch_compute(
             pipe_gdn_step_[3],
             {&qkvz, z_sep ? z_sep : &out, norm_w ? norm_w : &out, &out, &out, &out, &out, &out},
-            &pc, sizeof(pc), p.seq_len, p.n_v_heads, 1u, 1u << 6u);
+            &pc, sizeof(pc), p.seq_len, p3_gy, 1u, 1u << 6u);
     }
 
     Status op_q_gate_split(Stream&, const Buffer& qg, Buffer& q, Buffer& gate, const QGateSplitParams& p) override {
@@ -2915,6 +2943,7 @@ private:
     PipelineBundle pipe_embedding_{};
     PipelineBundle pipe_scale_bias_add_{};
     PipelineBundle pipe_hc_ops_{};
+    PipelineBundle pipe_hc_norm_q8_{};
     PipelineBundle pipe_gdn_step_[5]{};
     bool has_gdn_ = false;
     bool has_gdn_shuf16_ = false;
@@ -2976,6 +3005,26 @@ private:
         const uint32_t qgx = (qpc.num_slabs + 7u) / 8u;
         return dispatch_compute(pipe_f32_to_q8_1_, {&src, q8_buf.get(), d_buf.get()},
                                 &qpc, sizeof(qpc), qgx, 1, 1, (1u << 1) | (1u << 2));
+    }
+
+    Status dispatch_gemm_dp4a_prequant(const Buffer& b, Buffer& c, const GemmParams& p,
+                                       uint32_t dt_code, uint64_t work) {
+        struct Push {
+            uint32_t M, N, K, b_dtype;
+            float alpha, beta;
+        } pc{p.M, p.N, p.K, dt_code, p.alpha, p.beta};
+        const uint32_t rows_wg = moe_quant_wg_y() * 2u;
+        const uint32_t gx = (p.N + rows_wg - 1u) / rows_wg;
+        // Index into kDp4aM[8] = {1, 4, 5, 6, 7, 8, 12, 16}; Q8_0 coalesced uses 0-spill SPEC_M=16 for M > 12:
+        const bool use_m16 = (p.b_dtype == DType::Q8_0 && p.M > 12u);
+        const uint32_t di = (p.M < 4u) ? 0u : ((p.M <= 8u) ? (p.M - 3u) : (use_m16 ? 7u : 6u));
+        const uint32_t gy = (p.M < 4u) ? p.M : (use_m16 ? ((p.M + 15u) / 16u) : ((p.M <= 12u) ? 1u : ((p.M + 11u) / 12u)));
+        const PipelineBundle* family =
+            (p.b_dtype == DType::Q8_0) ? pipe_gemm_quant_q8_0_dp4a_ :
+            (p.b_dtype == DType::Q4_K) ? pipe_gemm_quant_q4_k_dp4a_ :
+            (p.b_dtype == DType::Q5_K) ? pipe_gemm_quant_q5_k_dp4a_ : pipe_gemm_quant_q6_k_dp4a_;
+        return dispatch_compute(family[di], {a_q8_buf_.get(), a_q8_d_buf_.get(), &b, &c},
+                                &pc, sizeof(pc), gy, gx, 1, 1u << 3, work);
     }
 
     Status ensure_a_q8_1(const Buffer& a, std::size_t elems) {
