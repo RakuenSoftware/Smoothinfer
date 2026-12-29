@@ -903,10 +903,16 @@ public:
                             uint32_t* cputail_dseq = nullptr,
                             uint32_t* cputail_hits = nullptr,
                             const Buffer* host_gate_exps = nullptr) override {
-        if (shexp_gate || shexp_up || shexp_down || shexp_gate_inp ||
-            expert_slot_map || host_up_exps || host_down_exps || host_gate_exps ||
+        if (expert_slot_map || host_up_exps || host_down_exps || host_gate_exps ||
             cputail_slot_dev || cputail_dseq || cputail_hits) {
             return Status::unimplemented("cpu:0 op_moe_fused_ffn unsupported auxiliary args");
+        }
+        const bool any_shexp = (shexp_gate || shexp_up || shexp_down || shexp_gate_inp);
+        const bool has_shexp = (shexp_gate && shexp_up && shexp_down && p.shexp_ff > 0u);
+        // Fuse shared expert across all cores for M <= 4 (decode & tiny-batch verify); for M > 4
+        // fall back to multi-core packed mx4 GEMM to avoid single-worker straggler tails on hybrid P+E CPUs.
+        if (any_shexp && (!has_shexp || p.M > 4u || p.shexp_dtype == DType::NVFP4_SPLIT)) {
+            return Status::unimplemented("cpu:0 op_moe_fused_ffn fused shared expert supports M<=4");
         }
         if (p.M == 0u || p.H == 0u || p.FF == 0u || p.num_experts == 0u || p.top_k == 0u) {
             return Status::ok();
@@ -923,7 +929,14 @@ public:
         const auto* up_raw = static_cast<const uint8_t*>(up_exps.host_ptr());
         const auto* dn_raw = static_cast<const uint8_t*>(down_exps.host_ptr());
         const auto* gt_raw = p.non_gated ? nullptr : static_cast<const uint8_t*>(gate_exps.host_ptr());
-        if (!x_f32 || !out_f32 || !up_raw || !dn_raw || (!p.non_gated && !gt_raw)) {
+        const auto* sh_gt_raw = has_shexp ? static_cast<const uint8_t*>(shexp_gate->host_ptr()) : nullptr;
+        const auto* sh_up_raw = has_shexp ? static_cast<const uint8_t*>(shexp_up->host_ptr()) : nullptr;
+        const auto* sh_dn_raw = has_shexp ? static_cast<const uint8_t*>(shexp_down->host_ptr()) : nullptr;
+        const auto* sh_gi_f32 = (has_shexp && shexp_gate_inp)
+            ? static_cast<const float*>(shexp_gate_inp->host_ptr()) : nullptr;
+        if (!x_f32 || !out_f32 || !up_raw || !dn_raw || (!p.non_gated && !gt_raw) ||
+            (has_shexp && (!sh_gt_raw || !sh_up_raw || !sh_dn_raw)) ||
+            (has_shexp && shexp_gate_inp && !sh_gi_f32)) {
             return Status::invalid_argument("cpu:0 op_moe_fused_ffn null buffer");
         }
 
@@ -1057,7 +1070,25 @@ public:
             return a * a;
         };
 
-        const bool s1_need_q8 = uses_q8_act(p.up_dtype, H) || (!p.non_gated && uses_q8_act(p.gate_dtype, H));
+        const uint32_t SFF = has_shexp ? p.shexp_ff : 0u;
+        const DType sh_dt = p.shexp_dtype;
+        const std::size_t sh_rb_h  = has_shexp ? dtype_nbytes(sh_dt, H) : 0u;
+        const std::size_t sh_rb_ff = has_shexp ? dtype_nbytes(sh_dt, SFF) : 0u;
+        const bool sh_s2_need_q8 = has_shexp && uses_q8_act(sh_dt, SFF);
+        const uint32_t nb_sff = SFF >> 5u;
+        float sh_scale[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+        if (has_shexp && sh_gi_f32) {
+            for (uint32_t m = 0u; m < M; ++m) {
+                const float* xm = x_f32 + static_cast<std::size_t>(m) * H;
+                float dot = 0.0f;
+                for (uint32_t d = 0u; d < H; ++d) dot += xm[d] * sh_gi_f32[d];
+                sh_scale[m] = 1.0f / (1.0f + std::exp(-dot));
+            }
+        }
+
+        const bool s1_need_q8 = uses_q8_act(p.up_dtype, H) ||
+                                (!p.non_gated && uses_q8_act(p.gate_dtype, H)) ||
+                                (has_shexp && uses_q8_act(sh_dt, H));
         const bool s2_need_q8 = uses_q8_act(p.down_dtype, FF);
         const uint32_t nb_h  = H >> 5u;
         const uint32_t nb_ff = FF >> 5u;
@@ -1090,44 +1121,76 @@ public:
         const float*   w_ptr   = tl_w.data();
 
         if (M <= 4u) {
-            // Decode / tiny-batch path: parallelize (pair x 4-row tiles) across all CPU cores with zero locks!
+            // Decode / tiny-batch path: parallelize routed + shared expert 4-row tiles in 2 barriers with zero locks!
             static thread_local std::vector<float> tl_act;
             static thread_local std::vector<BlockQ8_1> tl_act_q8;
+            static thread_local std::vector<float> tl_sh_act;
+            static thread_local std::vector<BlockQ8_1> tl_sh_act_q8;
             tl_act.resize(n_pairs * FF);
             if (s2_need_q8) tl_act_q8.resize(n_pairs * nb_ff);
-            float*     act_ptr    = tl_act.data();
-            BlockQ8_1* act_q8_ptr = s2_need_q8 ? tl_act_q8.data() : nullptr;
+            if (has_shexp) {
+                tl_sh_act.resize(static_cast<std::size_t>(M) * SFF);
+                if (sh_s2_need_q8) tl_sh_act_q8.resize(static_cast<std::size_t>(M) * nb_sff);
+            }
+            float*     act_ptr       = tl_act.data();
+            BlockQ8_1* act_q8_ptr    = s2_need_q8 ? tl_act_q8.data() : nullptr;
+            float*     sh_act_ptr    = has_shexp ? tl_sh_act.data() : nullptr;
+            BlockQ8_1* sh_act_q8_ptr = sh_s2_need_q8 ? tl_sh_act_q8.data() : nullptr;
 
             const std::size_t ff4 = (FF + 3u) >> 2u;
-            pool_.parallel_for(n_pairs * ff4, [&](std::size_t b, std::size_t e) {
+            const std::size_t sff4 = has_shexp ? ((SFF + 3u) >> 2u) : 0u;
+            const std::size_t routed_tasks = n_pairs * ff4;
+            const std::size_t total_s1_tasks = routed_tasks + static_cast<std::size_t>(M) * sff4;
+            pool_.parallel_for(total_s1_tasks, [&](std::size_t b, std::size_t e) {
                 for (std::size_t task = b; task < e; ++task) {
-                    const std::size_t pi = task / ff4;
-                    const uint32_t r0 = static_cast<uint32_t>((task % ff4) << 2u);
-                    const int32_t eid = ids_ptr[pi];
-                    if (eid < 0) continue;
-                    const uint32_t m = static_cast<uint32_t>(pi / K_top);
-                    const float* af = x_f32 + static_cast<std::size_t>(m) * H;
-                    const BlockQ8_1* aq = x_q8_all ? (x_q8_all + static_cast<std::size_t>(m) * nb_h) : nullptr;
-                    const uint8_t* u_e = up_raw + static_cast<std::size_t>(eid) * up_eb;
-                    const uint8_t* g_e = p.non_gated ? nullptr : (gt_raw + static_cast<std::size_t>(eid) * gt_eb);
-                    float* dst = act_ptr + pi * FF + r0;
-                    if (r0 + 4u <= FF) {
-                        float u4[4];
-                        dot_x4(p.up_dtype, af, aq, u_e, up_rb, r0, H, u4);
-                        if (p.non_gated) {
-                            for (int j = 0; j < 4; ++j) dst[j] = apply_nongated(u4[j]);
+                    if (task < routed_tasks) {
+                        const std::size_t pi = task / ff4;
+                        const uint32_t r0 = static_cast<uint32_t>((task % ff4) << 2u);
+                        const int32_t eid = ids_ptr[pi];
+                        if (eid < 0) continue;
+                        const uint32_t m = static_cast<uint32_t>(pi / K_top);
+                        const float* af = x_f32 + static_cast<std::size_t>(m) * H;
+                        const BlockQ8_1* aq = x_q8_all ? (x_q8_all + static_cast<std::size_t>(m) * nb_h) : nullptr;
+                        const uint8_t* u_e = up_raw + static_cast<std::size_t>(eid) * up_eb;
+                        const uint8_t* g_e = p.non_gated ? nullptr : (gt_raw + static_cast<std::size_t>(eid) * gt_eb);
+                        float* dst = act_ptr + pi * FF + r0;
+                        if (r0 + 4u <= FF) {
+                            float u4[4];
+                            dot_x4(p.up_dtype, af, aq, u_e, up_rb, r0, H, u4);
+                            if (p.non_gated) {
+                                for (int j = 0; j < 4; ++j) dst[j] = apply_nongated(u4[j]);
+                            } else {
+                                float g4[4];
+                                dot_x4(p.gate_dtype, af, aq, g_e, gt_rb, r0, H, g4);
+                                cpu::fast_silu_mul_x4(g4, u4, dst, p.gelu);
+                            }
                         } else {
-                            float g4[4];
-                            dot_x4(p.gate_dtype, af, aq, g_e, gt_rb, r0, H, g4);
-                            cpu::fast_silu_mul_x4(g4, u4, dst, p.gelu);
+                            for (uint32_t r = r0; r < FF; ++r) {
+                                const float uv = vec_dot_quant_f32(p.up_dtype, af, u_e + static_cast<std::size_t>(r) * up_rb, H);
+                                if (p.non_gated) {
+                                    dst[r - r0] = apply_nongated(uv);
+                                } else {
+                                    const float gv = vec_dot_quant_f32(p.gate_dtype, af, g_e + static_cast<std::size_t>(r) * gt_rb, H);
+                                    dst[r - r0] = apply_gated(gv, uv);
+                                }
+                            }
                         }
                     } else {
-                        for (uint32_t r = r0; r < FF; ++r) {
-                            const float uv = vec_dot_quant_f32(p.up_dtype, af, u_e + static_cast<std::size_t>(r) * up_rb, H);
-                            if (p.non_gated) {
-                                dst[r - r0] = apply_nongated(uv);
-                            } else {
-                                const float gv = vec_dot_quant_f32(p.gate_dtype, af, g_e + static_cast<std::size_t>(r) * gt_rb, H);
+                        const std::size_t stask = task - routed_tasks;
+                        const uint32_t m = static_cast<uint32_t>(stask / sff4);
+                        const uint32_t r0 = static_cast<uint32_t>((stask % sff4) << 2u);
+                        const float* af = x_f32 + static_cast<std::size_t>(m) * H;
+                        const BlockQ8_1* aq = x_q8_all ? (x_q8_all + static_cast<std::size_t>(m) * nb_h) : nullptr;
+                        float* dst = sh_act_ptr + static_cast<std::size_t>(m) * SFF + r0;
+                        if (r0 + 4u <= SFF) {
+                            float u4[4], g4[4];
+                            dot_x4(sh_dt, af, aq, sh_up_raw, sh_rb_h, r0, H, u4);
+                            dot_x4(sh_dt, af, aq, sh_gt_raw, sh_rb_h, r0, H, g4);
+                            cpu::fast_silu_mul_x4(g4, u4, dst, p.gelu);
+                        } else {
+                            for (uint32_t r = r0; r < SFF; ++r) {
+                                const float uv = vec_dot_quant_f32(sh_dt, af, sh_up_raw + static_cast<std::size_t>(r) * sh_rb_h, H);
+                                const float gv = vec_dot_quant_f32(sh_dt, af, sh_gt_raw + static_cast<std::size_t>(r) * sh_rb_h, H);
                                 dst[r - r0] = apply_gated(gv, uv);
                             }
                         }
@@ -1135,19 +1198,26 @@ public:
                 }
             });
 
-            if (s2_need_q8) {
-                if (n_pairs * FF >= 16384u) {
-                    pool_.parallel_for(n_pairs, [&](std::size_t b, std::size_t e) {
-                        for (std::size_t pi = b; pi < e; ++pi) {
-                            if (ids_ptr[pi] < 0) continue;
-                            quantize_row_q8_1(act_ptr + pi * FF, act_q8_ptr + pi * nb_ff, FF);
-                        }
+            if (s2_need_q8 || sh_s2_need_q8) {
+                const std::size_t q_routed = s2_need_q8 ? n_pairs : 0u;
+                const std::size_t q_total = q_routed + (sh_s2_need_q8 ? M : 0u);
+                const std::size_t q_elems = (s2_need_q8 ? n_pairs * FF : 0u) +
+                                            (sh_s2_need_q8 ? static_cast<std::size_t>(M) * SFF : 0u);
+                auto quant_one = [&](std::size_t qi) {
+                    if (qi < q_routed) {
+                        if (ids_ptr[qi] < 0) return;
+                        quantize_row_q8_1(act_ptr + qi * FF, act_q8_ptr + qi * nb_ff, FF);
+                    } else {
+                        const std::size_t m = qi - q_routed;
+                        quantize_row_q8_1(sh_act_ptr + m * SFF, sh_act_q8_ptr + m * nb_sff, SFF);
+                    }
+                };
+                if (q_elems >= 16384u) {
+                    pool_.parallel_for(q_total, [&](std::size_t b, std::size_t e) {
+                        for (std::size_t qi = b; qi < e; ++qi) quant_one(qi);
                     });
                 } else {
-                    for (std::size_t pi = 0u; pi < n_pairs; ++pi) {
-                        if (ids_ptr[pi] < 0) continue;
-                        quantize_row_q8_1(act_ptr + pi * FF, act_q8_ptr + pi * nb_ff, FF);
-                    }
+                    for (std::size_t qi = 0u; qi < q_total; ++qi) quant_one(qi);
                 }
             }
 
@@ -1174,6 +1244,21 @@ public:
                         } else {
                             for (uint32_t d = d0; d < H; ++d) {
                                 acc[d - d0] += w * vec_dot_quant_f32(p.down_dtype, af, d_e + static_cast<std::size_t>(d) * dn_rb, FF);
+                            }
+                        }
+                    }
+                    if (has_shexp) {
+                        const float sw = sh_scale[m];
+                        const float* sh_af = sh_act_ptr + static_cast<std::size_t>(m) * SFF;
+                        const BlockQ8_1* sh_aq = sh_act_q8_ptr ? (sh_act_q8_ptr + static_cast<std::size_t>(m) * nb_sff) : nullptr;
+                        if (full4) {
+                            float o4[4];
+                            dot_x4(sh_dt, sh_af, sh_aq, sh_dn_raw, sh_rb_ff, d0, SFF, o4);
+                            acc[0] += sw * o4[0]; acc[1] += sw * o4[1];
+                            acc[2] += sw * o4[2]; acc[3] += sw * o4[3];
+                        } else {
+                            for (uint32_t d = d0; d < H; ++d) {
+                                acc[d - d0] += sw * vec_dot_quant_f32(sh_dt, sh_af, sh_dn_raw + static_cast<std::size_t>(d) * sh_rb_ff, SFF);
                             }
                         }
                     }
