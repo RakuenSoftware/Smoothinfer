@@ -207,9 +207,16 @@ void main() {
         return;
     }
 
+    // Lane-distributed accumulators: lane 0..7 holds token m_base+lane (and m_base+8+lane if SPEC_M>8).
+    // Cuts live GRFs by up to 14 vs float mix_v[SPEC_M] and executes exp()/C[]/D[] across all 8 SIMD lanes!
     uint k_u32 = pc.lr >> 2u;
-    float mix_v[SPEC_M];
-    for (uint m = 0u; m < SPEC_M; ++m) mix_v[m] = 0.0;
+    float my_mix0 = 0.0;
+    float my_mix1 = 0.0;
+    const uint m_lo_lim = min(8u, SPEC_M);
+    const bool act_lo = (lane < m_lo_lim) && (m_base + lane < pc.M);
+    const bool act_hi = (SPEC_M > 8u) && (lane < (SPEC_M - 8u)) && (m_base + 8u + lane < pc.M);
+    const uint mr_lo  = m_base + lane;
+    const uint mr_hi  = m_base + 8u + lane;
 
     if (SPEC_MODE == 2u) {
         // Fast path (LR <= 256): load entire pre-quantized Lo tile into SLM once and reuse across all hc streams (1 barrier).
@@ -261,16 +268,17 @@ void main() {
                     }
                 }
 
-                for (uint m = 0u; m < SPEC_M; ++m) {
-                    uint mr = m_base + m;
-                    if (mr >= pc.M) break;
-                    float g0 = subgroupAdd(acc0[m]);
-                    float g1 = subgroupAdd(acc1[m]);
-                    if (lane == 0u) {
-                        uint co = mr * hn + c * pc.H + d;
-                        mix_v[m] = fma(1.0 / (1.0 + exp(-g0)), C[co], mix_v[m]);
-                        mix_v[m] = fma(1.0 / (1.0 + exp(-g1)), C[co + pc.H], mix_v[m]);
-                    }
+                float g0_lo, g1_lo, g0_hi, g1_hi;
+                SI_VK_SG_REDUCE_M_2(acc0, acc1, g0_lo, g1_lo, g0_hi, g1_hi, lane);
+                if (act_lo) {
+                    uint co = mr_lo * hn + c * pc.H + d;
+                    my_mix0 = fma(1.0 / (1.0 + exp(-g0_lo)), C[co], my_mix0);
+                    my_mix0 = fma(1.0 / (1.0 + exp(-g1_lo)), C[co + pc.H], my_mix0);
+                }
+                if (act_hi) {
+                    uint co = mr_hi * hn + c * pc.H + d;
+                    my_mix1 = fma(1.0 / (1.0 + exp(-g0_hi)), C[co], my_mix1);
+                    my_mix1 = fma(1.0 / (1.0 + exp(-g1_hi)), C[co + pc.H], my_mix1);
                 }
             }
         } else {
@@ -293,14 +301,10 @@ void main() {
                     }
                 }
 
-                for (uint m = 0u; m < SPEC_M; ++m) {
-                    uint mr = m_base + m;
-                    if (mr >= pc.M) break;
-                    float gc = subgroupAdd(acc[m]);
-                    if (lane == 0u) {
-                        mix_v[m] = fma(1.0 / (1.0 + exp(-gc)), C[mr * hn + c * pc.H + d], mix_v[m]);
-                    }
-                }
+                float g_lo, g_hi;
+                SI_VK_SG_REDUCE_M_1(acc, g_lo, g_hi, lane);
+                if (act_lo) my_mix0 = fma(1.0 / (1.0 + exp(-g_lo)), C[mr_lo * hn + c * pc.H + d], my_mix0);
+                if (act_hi) my_mix1 = fma(1.0 / (1.0 + exp(-g_hi)), C[mr_hi * hn + c * pc.H + d], my_mix1);
             }
         }
     } else {
@@ -350,25 +354,16 @@ void main() {
             }
 
             if (d_ok) {
-                for (uint m = 0u; m < SPEC_M; ++m) {
-                    uint mr = m_base + m;
-                    if (mr >= pc.M) break;
-                    float gc = subgroupAdd(acc[m]);
-                    if (lane == 0u) {
-                        mix_v[m] = fma(1.0 / (1.0 + exp(-gc)), C[mr * hn + c * pc.H + d], mix_v[m]);
-                    }
-                }
+                float g_lo, g_hi;
+                SI_VK_SG_REDUCE_M_1(acc, g_lo, g_hi, lane);
+                if (act_lo) my_mix0 = fma(1.0 / (1.0 + exp(-g_lo)), C[mr_lo * hn + c * pc.H + d], my_mix0);
+                if (act_hi) my_mix1 = fma(1.0 / (1.0 + exp(-g_hi)), C[mr_hi * hn + c * pc.H + d], my_mix1);
             }
         }
         if (!d_ok) return;
     }
 
-    if (lane == 0u) {
-        float inv_hc = 1.0 / float(pc.hc);
-        for (uint m = 0u; m < SPEC_M; ++m) {
-            uint mr = m_base + m;
-            if (mr >= pc.M) break;
-            D[mr * pc.H + d] = mix_v[m] * inv_hc;
-        }
-    }
+    float inv_hc = 1.0 / float(pc.hc);
+    if (act_lo) D[mr_lo * pc.H + d] = my_mix0 * inv_hc;
+    if (act_hi) D[mr_hi * pc.H + d] = my_mix1 * inv_hc;
 }
