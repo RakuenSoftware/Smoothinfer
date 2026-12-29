@@ -2589,7 +2589,127 @@ static bool test_cpu_moe_fused_ffn_parity(si::Device* cpu) {
             return false;
         }
     }
-    std::cout << "  [OK] CPU op_moe_fused_ffn (M=1 decode & M=8 grouped prefill, Q8_0+GeLU+post_scale) parity verified\n";
+    // Fused shared expert parity for M<=4 (M=1 decode, M=3/4 tiny-batch; SFF != FF; gated & ungated shexp_gate_inp)
+    // and clean Unimplemented fallback for M>4 (so prefill routes shared expert through multi-core packed mx4 GEMM).
+    {
+        const uint32_t SFF = 96u;
+        const std::size_t rb_sff = si::dtype_nbytes(si::DType::Q8_0, SFF);
+        std::vector<uint8_t> sh_gt_q(SFF * rb_h), sh_up_q(SFF * rb_h), sh_dn_q(H * rb_sff);
+        std::vector<float> sh_gt_f(SFF * H), sh_up_f(SFF * H), sh_dn_f(H * SFF), sh_gi_h(H);
+        for (uint32_t r = 0; r < SFF; ++r) {
+            std::vector<float> g(H), u(H);
+            for (uint32_t c = 0; c < H; ++c) { g[c] = dist(rng); u[c] = dist(rng); }
+            pack_q8_0_row(g.data(), sh_gt_q.data() + r * rb_h, H);
+            pack_q8_0_row(u.data(), sh_up_q.data() + r * rb_h, H);
+            si::dequantize_row(si::DType::Q8_0, sh_gt_q.data() + r * rb_h, sh_gt_f.data() + r * H, H);
+            si::dequantize_row(si::DType::Q8_0, sh_up_q.data() + r * rb_h, sh_up_f.data() + r * H, H);
+        }
+        for (uint32_t r = 0; r < H; ++r) {
+            std::vector<float> d(SFF);
+            for (uint32_t c = 0; c < SFF; ++c) d[c] = dist(rng);
+            pack_q8_0_row(d.data(), sh_dn_q.data() + r * rb_sff, SFF);
+            si::dequantize_row(si::DType::Q8_0, sh_dn_q.data() + r * rb_sff, sh_dn_f.data() + r * SFF, SFF);
+        }
+        for (float& v : sh_gi_h) v = dist(rng) * 0.25f;
+        auto sh_gt_b = cpu->allocate(sh_gt_q.size()), sh_up_b = cpu->allocate(sh_up_q.size());
+        auto sh_dn_b = cpu->allocate(sh_dn_q.size()), sh_gi_b = cpu->allocate(sh_gi_h.size() * sizeof(float));
+        std::memcpy((*sh_gt_b)->host_ptr(), sh_gt_q.data(), sh_gt_q.size());
+        std::memcpy((*sh_up_b)->host_ptr(), sh_up_q.data(), sh_up_q.size());
+        std::memcpy((*sh_dn_b)->host_ptr(), sh_dn_q.data(), sh_dn_q.size());
+        std::memcpy((*sh_gi_b)->host_ptr(), sh_gi_h.data(), sh_gi_h.size() * sizeof(float));
+
+        for (uint32_t M : {1u, 3u, 4u}) {
+            for (bool with_gate_inp : {false, true}) {
+                std::vector<float> x_h(M * H), rl_h(M * E);
+                for (float& v : x_h) v = dist(rng);
+                for (uint32_t m = 0; m < M; ++m) {
+                    for (uint32_t e = 0; e < E; ++e) rl_h[m * E + e] = -0.8f + 0.35f * static_cast<float>((e + m) % E);
+                }
+                auto x_b = cpu->allocate(x_h.size() * sizeof(float));
+                auto rl_b = cpu->allocate(rl_h.size() * sizeof(float));
+                auto o_fused = cpu->allocate(M * H * sizeof(float));
+                auto o_routed = cpu->allocate(M * H * sizeof(float));
+                std::memcpy((*x_b)->host_ptr(), x_h.data(), x_h.size() * sizeof(float));
+                std::memcpy((*rl_b)->host_ptr(), rl_h.data(), rl_h.size() * sizeof(float));
+
+                si::MoeFusedParams mp_r{
+                    .M = M, .H = H, .FF = FF, .num_experts = E, .top_k = K_top,
+                    .norm_topk_prob = true, .gelu = !with_gate_inp,
+                    .gate_dtype = si::DType::Q8_0, .up_dtype = si::DType::Q8_0, .down_dtype = si::DType::Q8_0,
+                };
+                si::MoeFusedParams mp_f = mp_r;
+                mp_f.shexp_ff = SFF;
+                mp_f.shexp_dtype = si::DType::Q8_0;
+                auto st_r = cpu->op_moe_fused_ffn(cpu->default_stream(), **x_b, **rl_b, **gt_b, **up_b, **dn_b, **o_routed, mp_r);
+                auto st_f = cpu->op_moe_fused_ffn(cpu->default_stream(), **x_b, **rl_b, **gt_b, **up_b, **dn_b, **o_fused, mp_f,
+                                                  sh_gt_b->get(), sh_up_b->get(), sh_dn_b->get(),
+                                                  with_gate_inp ? sh_gi_b->get() : nullptr);
+                if (!st_r || !st_f) {
+                    std::cerr << "cpu op_moe_fused_ffn+shexp failed M=" << M << " gi=" << with_gate_inp
+                              << ": " << (st_f ? st_r.message() : st_f.message()) << "\n";
+                    return false;
+                }
+                const auto* got = static_cast<const float*>((*o_fused)->host_ptr());
+                std::vector<float> ref(static_cast<const float*>((*o_routed)->host_ptr()),
+                                       static_cast<const float*>((*o_routed)->host_ptr()) + M * H);
+                for (uint32_t m = 0; m < M; ++m) {
+                    float sh_sc = 1.0f;
+                    if (with_gate_inp) {
+                        double gd = 0.0;
+                        for (uint32_t c = 0; c < H; ++c) gd += static_cast<double>(x_h[m * H + c]) * sh_gi_h[c];
+                        sh_sc = 1.0f / (1.0f + std::exp(-static_cast<float>(gd)));
+                    }
+                    std::vector<float> sact(SFF);
+                    for (uint32_t r = 0; r < SFF; ++r) {
+                        double g = 0.0, u = 0.0;
+                        for (uint32_t c = 0; c < H; ++c) {
+                            g += static_cast<double>(x_h[m * H + c]) * sh_gt_f[r * H + c];
+                            u += static_cast<double>(x_h[m * H + c]) * sh_up_f[r * H + c];
+                        }
+                        const float gf = static_cast<float>(g), uf = static_cast<float>(u);
+                        if (mp_f.gelu) {
+                            constexpr float kSqrt2OverPi = 0.7978845608028654f;
+                            sact[r] = 0.5f * gf * (1.0f + std::tanh(kSqrt2OverPi * (gf + 0.044715f * gf * gf * gf))) * uf;
+                        } else {
+                            sact[r] = (gf / (1.0f + std::exp(-gf))) * uf;
+                        }
+                    }
+                    for (uint32_t d = 0; d < H; ++d) {
+                        double a = 0.0;
+                        for (uint32_t c = 0; c < SFF; ++c) a += static_cast<double>(sact[c]) * sh_dn_f[d * SFF + c];
+                        ref[m * H + d] += sh_sc * static_cast<float>(a);
+                    }
+                }
+                double d2 = 0.0, r2 = 0.0;
+                for (std::size_t i = 0; i < ref.size(); ++i) {
+                    const double df = static_cast<double>(got[i]) - static_cast<double>(ref[i]);
+                    d2 += df * df;
+                    r2 += static_cast<double>(ref[i]) * ref[i];
+                }
+                const double rel = std::sqrt(d2 / (r2 + 1e-12));
+                if (rel > 1.5e-2) {
+                    std::cerr << "cpu op_moe_fused_ffn+shexp parity mismatch M=" << M
+                              << " gi=" << with_gate_inp << " rel=" << rel << "\n";
+                    return false;
+                }
+            }
+        }
+        // M > 4 with shexp must return Unimplemented so caller uses multi-core packed mx4 GEMM
+        auto x8 = cpu->allocate(8u * H * sizeof(float)), rl8 = cpu->allocate(8u * E * sizeof(float)), o8 = cpu->allocate(8u * H * sizeof(float));
+        si::MoeFusedParams mp8{
+            .M = 8u, .H = H, .FF = FF, .num_experts = E, .top_k = K_top,
+            .norm_topk_prob = true, .gelu = false,
+            .gate_dtype = si::DType::Q8_0, .up_dtype = si::DType::Q8_0, .down_dtype = si::DType::Q8_0,
+            .shexp_ff = SFF, .shexp_dtype = si::DType::Q8_0,
+        };
+        auto st8 = cpu->op_moe_fused_ffn(cpu->default_stream(), **x8, **rl8, **gt_b, **up_b, **dn_b, **o8, mp8,
+                                         sh_gt_b->get(), sh_up_b->get(), sh_dn_b->get(), sh_gi_b->get());
+        if (st8.code() != si::StatusCode::Unimplemented) {
+            std::cerr << "cpu op_moe_fused_ffn+shexp M=8 expected Unimplemented\n";
+            return false;
+        }
+    }
+    std::cout << "  [OK] CPU op_moe_fused_ffn (M=1/3/4 fused shexp & M=8 CSR prefill, Q8_0+GeLU/SiLU+post_scale) parity verified\n";
     return true;
 }
 
