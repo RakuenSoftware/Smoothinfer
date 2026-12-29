@@ -254,11 +254,12 @@ Status VulkanDevice::op_gdn_step(Stream&,
     // Pass 2: V-tiled register-resident GDN/GDP recurrence + optional SnapSsm.
     const uint32_t wmask2 = (1u << 5u) | (1u << 6u) | (snap_ssm ? (1u << 7u) : 0u);
     const bool use_fast128 = has_gdn_shuf16_ && (R == 1u) && (p.head_k_dim == 128u);
+    const uint32_t p2_gy = use_fast128 ? ((p.head_v_dim + 15u) / 16u) : ((p.head_v_dim + 7u) / 8u);
     st = dispatch_compute(
         pipe_gdn_step_[use_fast128 ? 4 : 2],
         {&ba, alpha_sep ? alpha_sep : &out, a_log ? a_log : &out, gdn_conv_out_.get(),
          dt_bias ? dt_bias : &out, &ssm_state, &out, snap_ssm ? snap_ssm : &out},
-        &pc, sizeof(pc), p.n_v_heads, (p.head_v_dim + 7u) / 8u, 1u, wmask2);
+        &pc, sizeof(pc), p.n_v_heads, p2_gy, 1u, wmask2);
     if (!st) return st;
 
     // Pass 3: Per-head RMSNorm + SiLU/Sigmoid gate in-place on Out (4 heads/WG when has_gdn_shuf16_).
