@@ -4,6 +4,52 @@
 
 namespace si::cuda {
 
+namespace {
+inline bool nvfp4_gemm_disabled() noexcept {
+    static const bool dis = []() {
+        const char* v = std::getenv("SI_DISABLE_NVFP4_GEMM");
+        return v && v[0] == '1';
+    }();
+    return dis;
+}
+inline bool nvfp4_moe_disabled() noexcept {
+    static const bool dis = []() {
+        const char* e = std::getenv("SI_DISABLE_NVFP4_MOE");
+        return e && e[0] == '1';
+    }();
+    return dis;
+}
+inline bool small_dedup_moe_enabled() noexcept {
+    static const bool en = []() {
+        const char* e = std::getenv("SI_DISABLE_SMALL_DEDUP_MOE");
+        return !(e && e[0] == '1');
+    }();
+    return en;
+}
+inline uint32_t small_dedup_moe_min_m() noexcept {
+    static const uint32_t min_m = []() {
+        const char* e = std::getenv("SI_SMALL_DEDUP_MIN_M");
+        int v = e ? std::atoi(e) : 4;
+        return (v >= 2 && v <= 7) ? static_cast<uint32_t>(v) : 4u;
+    }();
+    return min_m;
+}
+inline bool moe_uses_q8_1(DType dt, int rad_ty) noexcept {
+    return dt == DType::MXFP4 ||
+           (rad_ty >= RAD_GG_Q4_0 && rad_ty <= RAD_GG_IQ4_XS) ||
+           (rad_ty == RAD_GG_IQ3_XXS);
+}
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12080
+inline constexpr uint64_t nvfp4_plan_key(uint32_t m_key, uint32_t n_pad, uint32_t k,
+                                         bool c_is_f16 = false) noexcept {
+    return (c_is_f16 ? (1ULL << 63) : 0ULL) |
+           (static_cast<uint64_t>(m_key) << 40) |
+           (static_cast<uint64_t>(n_pad) << 20) |
+           static_cast<uint64_t>(k);
+}
+#endif
+} // namespace
+
 void CudaDevice::init_gemm_moe_runtime() {
     if (has_fp4_tc_) {
         // Warp-level mma.sync.aligned.kind::mxf4nvf4 is sm_120a/sm_121a only (sm_100a/103a use tcgen05/cuBLASLt).
@@ -209,9 +255,7 @@ Status CudaDevice::op_gemm(Stream&, const Buffer& a, const Buffer& b, Buffer& c,
                                               (c.size_bytes() >= static_cast<std::size_t>(M_pad) * p.N * sizeof(float));
                 const bool need_pad = !can_write_direct && (M_pad != p.M || N_pad != p.N);
                 const std::size_t c_pad_b = need_pad ? (static_cast<std::size_t>(M_pad) * N_pad * sizeof(float)) : 0u;
-                const uint64_t key = (static_cast<uint64_t>(M_pad) << 40) |
-                                     (static_cast<uint64_t>(N_pad) << 20) |
-                                     static_cast<uint64_t>(p.K);
+                const uint64_t key = nvfp4_plan_key(M_pad, N_pad, p.K);
                 const bool lt_ready = ensure_nvfp4_lt_scratch(M_pad, p.K, c_pad_b) &&
                                       (!capturing_graph_ || nvfp4_plan_cache_.find(key) != nvfp4_plan_cache_.end());
                 if (lt_ready) {
@@ -326,11 +370,7 @@ Status CudaDevice::op_gemm(Stream&, const Buffer& a, const Buffer& b, Buffer& c,
     // pads M & N to multiples of 16 so ALL M>=64 & N>=256 (including hc_down_inject N=260!)
     // fly on Blackwell FP4 Tensor Cores, and caches cublasLtMatmulAlgo_t per shape!
 #if defined(CUDART_VERSION) && CUDART_VERSION >= 12080
-    static const bool disable_nvfp4_gemm = []() {
-        const char* v = std::getenv("SI_DISABLE_NVFP4_GEMM");
-        return v && v[0] == '1';
-    }();
-    if (!disable_nvfp4_gemm && cublaslt_ && has_fp4_tc_ && p.trans_b && !capturing_graph_ &&
+    if (!nvfp4_gemm_disabled() && cublaslt_ && has_fp4_tc_ && p.trans_b && !capturing_graph_ &&
         si::gpu::can_dequant_to_nvfp4(p.b_dtype) &&
         (p.M >= 64u || (p.M >= 32u && (p.b_dtype == DType::NVFP4 || p.b_dtype == DType::NVFP4_SPLIT))) &&
         p.N >= 256u && (p.K & 63u) == 0u) {
@@ -339,21 +379,8 @@ Status CudaDevice::op_gemm(Stream&, const Buffer& a, const Buffer& b, Buffer& c,
         const bool can_write_direct = (N_pad == p.N) && (p.beta == 0.0f) &&
                                       (c.size_bytes() >= static_cast<std::size_t>(M_pad) * p.N * sizeof(float));
         const bool need_pad  = !can_write_direct && (M_pad != p.M || N_pad != p.N);
-        const std::size_t a_fp4_b = (static_cast<std::size_t>(M_pad) * p.K) >> 1u;
-        const std::size_t b_fp4_b = (static_cast<std::size_t>(N_pad) * p.K) >> 1u;
-        const std::size_t a_sf_b  = si::gpu::nvfp4_sf_bytes(M_pad, p.K);
-        const std::size_t b_sf_b  = si::gpu::nvfp4_sf_bytes(N_pad, p.K);
         constexpr std::size_t kWsBytes = 8ull * 1024ull * 1024ull;
-        ensure_dev_buf_opt(nvfp4_a_, a_fp4_b);
-        ensure_dev_buf_opt(nvfp4_a_sf_, a_sf_b);
-        ensure_dev_buf_opt(nvfp4_b_, b_fp4_b);
-        ensure_dev_buf_opt(nvfp4_b_sf_, b_sf_b);
-        ensure_dev_buf_opt(cublaslt_ws_, kWsBytes);
-        if (need_pad) {
-            ensure_dev_buf_opt(nvfp4_c_pad_, static_cast<std::size_t>(M_pad) * N_pad * sizeof(float));
-        }
-        if (nvfp4_a_ && nvfp4_a_sf_ && nvfp4_b_ && nvfp4_b_sf_ && cublaslt_ws_ &&
-            (!need_pad || nvfp4_c_pad_) &&
+        if (ensure_nvfp4_ab_scratch(M_pad, N_pad, p.K, need_pad, kWsBytes) &&
             si::gpu::launch_dequant_to_nvfp4(
                 p.b_dtype, stream_->handle(),
                 static_cast<const uint8_t*>(b.native_handle()),
@@ -523,9 +550,7 @@ Status CudaDevice::op_gemm_multi(Stream&, const Buffer& a,
             const auto& pm = cb.nvfp4_meta();
             if (!pm.active || pm.N != outs[i].N || pm.K != K) { all_ok = false; break; }
             if (capturing_graph_) {
-                const uint64_t key = (static_cast<uint64_t>(M_pad) << 40) |
-                                     (static_cast<uint64_t>(pm.N_pad) << 20) |
-                                     static_cast<uint64_t>(K);
+                const uint64_t key = nvfp4_plan_key(M_pad, pm.N_pad, K);
                 if (nvfp4_plan_cache_.find(key) == nvfp4_plan_cache_.end()) { all_ok = false; break; }
             }
             max_n_pad = std::max(max_n_pad, pm.N_pad);
@@ -1055,11 +1080,7 @@ bool CudaDevice::try_nvfp4_gemm_raw(const void* a_ptr, bool a_is_f16,
                         uint32_t M, uint32_t N, uint32_t K,
                         float alpha_v, float beta_v,
                         bool a_already_nvfp4) {
-    static const bool disable_nvfp4_gemm = []() {
-        const char* v = std::getenv("SI_DISABLE_NVFP4_GEMM");
-        return v && v[0] == '1';
-    }();
-    if (disable_nvfp4_gemm || !cublaslt_ || !has_fp4_tc_ || capturing_graph_ ||
+    if (nvfp4_gemm_disabled() || !cublaslt_ || !has_fp4_tc_ || capturing_graph_ ||
         M < 64u || N < 256u || (K & 63u) != 0u) {
         return false;
     }
@@ -1068,21 +1089,8 @@ bool CudaDevice::try_nvfp4_gemm_raw(const void* a_ptr, bool a_is_f16,
     const bool direct_f16_m = c_is_f16 && (N_pad == N) && (beta_v == 0.0f);
     const bool need_pad  = !direct_f16_m && (M_pad != M || N_pad != N);
     if (c_is_f16 && need_pad) return false;
-    const std::size_t a_fp4_b = (static_cast<std::size_t>(M_pad) * K) >> 1u;
-    const std::size_t b_fp4_b = (static_cast<std::size_t>(N_pad) * K) >> 1u;
-    const std::size_t a_sf_b  = si::gpu::nvfp4_sf_bytes(M_pad, K);
-    const std::size_t b_sf_b  = si::gpu::nvfp4_sf_bytes(N_pad, K);
     constexpr std::size_t kWsBytes = 8ull * 1024ull * 1024ull;
-    ensure_dev_buf_opt(nvfp4_a_, a_fp4_b);
-    ensure_dev_buf_opt(nvfp4_a_sf_, a_sf_b);
-    ensure_dev_buf_opt(nvfp4_b_, b_fp4_b);
-    ensure_dev_buf_opt(nvfp4_b_sf_, b_sf_b);
-    ensure_dev_buf_opt(cublaslt_ws_, kWsBytes);
-    if (need_pad) {
-        ensure_dev_buf_opt(nvfp4_c_pad_, static_cast<std::size_t>(M_pad) * N_pad * sizeof(float));
-    }
-    if (!nvfp4_a_ || !nvfp4_a_sf_ || !nvfp4_b_ || !nvfp4_b_sf_ || !cublaslt_ws_ ||
-        (need_pad && !nvfp4_c_pad_)) {
+    if (!ensure_nvfp4_ab_scratch(M_pad, N_pad, K, need_pad, kWsBytes)) {
         return false;
     }
     if (!si::gpu::launch_dequant_to_nvfp4(
@@ -1873,6 +1881,492 @@ Status CudaDevice::op_moe_router_topk(Stream&, const Buffer& x, const Buffer& ro
     return check_launch();
 }
 
+void CudaDevice::zero_out_if_needed(Buffer& out, uint32_t M, uint32_t H, bool accumulate_out) {
+    if (!accumulate_out) {
+        cudaMemsetAsync(out.native_handle(), 0,
+                        static_cast<std::size_t>(M) * H * sizeof(float),
+                        stream_->handle());
+    }
+}
+
+Status CudaDevice::run_moe_grouped(const Buffer& x, const Buffer& gate_exps, const Buffer& up_exps,
+                                   const Buffer& down_exps, Buffer& out, const MoeFusedParams& p,
+                                   const int32_t* top_ids, const float* top_w, float* act_ptr,
+                                   RadGgmlQ8_1* x_q8_ptr, bool nvfp4_grouped, std::size_t act_bytes) {
+    const uint32_t eff_E = (p.ep_count > 0u) ? p.ep_count : p.num_experts;
+    const uint32_t n_pairs = p.M * p.top_k;
+    const std::size_t off_bytes = std::max<std::size_t>(
+        static_cast<std::size_t>(eff_E + 1u) * sizeof(uint32_t), 512u * sizeof(uint32_t));
+    const std::size_t sp_bytes  = static_cast<std::size_t>(n_pairs) * sizeof(int32_t);
+    const std::size_t alloc_sp  = (p.M <= 12u)
+        ? std::max<std::size_t>(sp_bytes, static_cast<std::size_t>(12u) * p.top_k * sizeof(int32_t))
+        : sp_bytes;
+    if (Status st = ensure_dev_buf(moe_exp_off_, off_bytes); !st) return st;
+    if (Status st = ensure_dev_buf(moe_sorted_pair_, sp_bytes, alloc_sp); !st) return st;
+    auto* exp_off_ptr = static_cast<uint32_t*>(moe_exp_off_->native_handle());
+    auto* sp_ptr      = static_cast<int32_t*>(moe_sorted_pair_->native_handle());
+
+    if (eff_E > 512u) {
+        si::gpu::k_moe_group_by_expert_large<<<1u, 256u, 0, stream_->handle()>>>(
+            top_ids, exp_off_ptr, sp_ptr, n_pairs, eff_E);
+    } else {
+        si::gpu::k_moe_group_by_expert<<<1u, 256u, 0, stream_->handle()>>>(
+            top_ids, exp_off_ptr, sp_ptr, n_pairs, eff_E);
+    }
+    if (Status st = check_launch(); !st) return st;
+
+    if (nvfp4_grouped) {
+        const std::size_t gu_rb = dtype_nbytes(DType::NVFP4, p.H);
+        const std::size_t gu_eb = static_cast<std::size_t>(p.FF) * gu_rb;
+        const std::size_t dn_rb = dtype_nbytes(DType::NVFP4, p.FF);
+        const std::size_t dn_eb = static_cast<std::size_t>(p.H) * dn_rb;
+        const uint64_t eff_e = p.preselected_topk ? std::min<uint64_t>(eff_E, 128u) : static_cast<uint64_t>(eff_E);
+        if (has_tensor_cores_ && has_int8_mma_ && p.M >= 16u &&
+            static_cast<uint64_t>(p.M) * p.top_k >= eff_e * 3u) {
+            dim3 grd_gu((p.FF + 63u) / 64u, eff_E, 1u);
+            si::gpu::k_moe_grouped_nvfp4_f16_tc_gate_up<<<grd_gu, 256u, 0, stream_->handle()>>>(
+                static_cast<const float*>(x.native_handle()), exp_off_ptr, sp_ptr,
+                static_cast<const uint8_t*>(gate_exps.native_handle()),
+                static_cast<const uint8_t*>(up_exps.native_handle()),
+                act_ptr, p.H, p.FF, p.top_k, gu_rb, gu_eb, p.gelu ? 1u : 0u);
+            if (Status st = check_launch(); !st) return st;
+            zero_out_if_needed(out, p.M, p.H, p.accumulate_out);
+            dim3 grd_dn((p.H + 63u) / 64u, eff_E, 1u);
+            si::gpu::k_moe_grouped_nvfp4_f16_tc_down<<<grd_dn, 256u, 0, stream_->handle()>>>(
+                act_ptr, exp_off_ptr, sp_ptr, top_w,
+                static_cast<const uint8_t*>(down_exps.native_handle()),
+                static_cast<float*>(out.native_handle()),
+                p.H, p.FF, p.top_k, dn_rb, dn_eb);
+            return check_launch();
+        }
+        dim3 grd_gu((p.FF + 3u) / 4u, eff_E, 1u);
+        si::gpu::k_moe_grouped_gate_up_act_nvfp4<<<grd_gu, 128u, 0, stream_->handle()>>>(
+            static_cast<const float*>(x.native_handle()), exp_off_ptr, sp_ptr,
+            static_cast<const uint8_t*>(gate_exps.native_handle()),
+            static_cast<const uint8_t*>(up_exps.native_handle()),
+            act_ptr, p.H, p.FF, p.top_k, gu_rb, gu_eb, p.gelu ? 1u : 0u);
+        if (Status st = check_launch(); !st) return st;
+        zero_out_if_needed(out, p.M, p.H, p.accumulate_out);
+        dim3 grd_dn((p.H + 3u) / 4u, eff_E, 1u);
+        si::gpu::k_moe_grouped_down_scatter_nvfp4<<<grd_dn, 128u, 0, stream_->handle()>>>(
+            act_ptr, exp_off_ptr, sp_ptr, top_w,
+            static_cast<const uint8_t*>(down_exps.native_handle()),
+            static_cast<float*>(out.native_handle()),
+            p.H, p.FF, p.top_k, dn_rb, dn_eb);
+        return check_launch();
+    }
+
+    const bool use_fp4_moe = has_fp4_mma_ && !nvfp4_moe_disabled() && (p.M >= 64u) &&
+                             ((p.H & 255u) == 0u) && ((p.FF & 63u) == 0u);
+
+    bool fused_act_fp4 = false;
+    uint32_t* fused_a_fp4_ptr = nullptr;
+    uint32_t* fused_a_sf_ptr  = nullptr;
+    if (p.non_gated) {
+        const std::size_t rb = dtype_nbytes(DType::MXFP4, p.H);
+        const std::size_t eb = static_cast<std::size_t>(p.FF) * rb;
+        if (use_fp4_moe && (p.FF & 127u) == 0u) {
+            const std::size_t x_fp4_b = static_cast<std::size_t>(p.M) * (p.H >> 1u);
+            const std::size_t x_sf_b  = static_cast<std::size_t>(p.M) * (p.H >> 6u) * sizeof(uint32_t);
+            if (Status st = ensure_dev_buf(nvfp4_a_, x_fp4_b); !st) return st;
+            if (Status st = ensure_dev_buf(nvfp4_a_sf_, x_sf_b); !st) return st;
+            auto* x_fp4_ptr = static_cast<uint32_t*>(nvfp4_a_->native_handle());
+            auto* x_sf_ptr  = static_cast<uint32_t*>(nvfp4_a_sf_->native_handle());
+            const uint32_t x_blks = p.M * (p.H >> 5u);
+            si::gpu::k_f32_to_mxfp4_rowmajor<<<(x_blks + 255u) / 256u, 256u, 0, stream_->handle()>>>(
+                static_cast<const float*>(x.native_handle()), x_fp4_ptr, x_sf_ptr, p.M, p.H);
+            dim3 grd((p.FF + 63u) / 64u, eff_E, 1u);
+            const uint32_t a_rows = p.M * p.top_k;
+            const std::size_t a_fp4_b = (static_cast<std::size_t>(a_rows) * (p.FF >> 1u) + 255u) & ~std::size_t{255u};
+            const std::size_t a_sf_b  = (static_cast<std::size_t>(a_rows) * (p.FF >> 6u) * sizeof(uint32_t) + 255u) & ~std::size_t{255u};
+            if (Status st = ensure_dev_buf(phase_arena_, a_fp4_b + a_sf_b, 0u, nullptr, true); !st) return st;
+            auto* arena_b   = static_cast<uint8_t*>(phase_arena_->native_handle());
+            auto* a_fp4_ptr = reinterpret_cast<uint32_t*>(arena_b);
+            auto* a_sf_ptr  = reinterpret_cast<uint32_t*>(arena_b + a_fp4_b);
+            si::gpu::k_moe_grouped_mxfp4_mma_up_relu_sqr<<<grd, 256u, 0, stream_->handle()>>>(
+                x_fp4_ptr, x_sf_ptr, exp_off_ptr, sp_ptr,
+                static_cast<const uint8_t*>(up_exps.native_handle()),
+                nullptr, a_fp4_ptr, a_sf_ptr, p.H, p.FF, p.top_k, rb, eb, p.relu_clamp);
+            if (Status st = check_launch(); !st) return st;
+            zero_out_if_needed(out, p.M, p.H, p.accumulate_out);
+            const std::size_t drb = dtype_nbytes(DType::MXFP4, p.FF);
+            const std::size_t deb = static_cast<std::size_t>(p.H) * drb;
+            dim3 dgrd((p.H + 63u) / 64u, eff_E, 1u);
+            si::gpu::k_moe_grouped_mxfp4_mma_down<<<dgrd, 256u, 0, stream_->handle()>>>(
+                a_fp4_ptr, a_sf_ptr, exp_off_ptr, sp_ptr, top_w,
+                static_cast<const uint8_t*>(down_exps.native_handle()),
+                static_cast<float*>(out.native_handle()),
+                p.H, p.FF, p.top_k, drb, deb);
+            return check_launch();
+        }
+        dim3 grd((p.FF + 3u) / 4u, eff_E, 1u);
+        si::gpu::k_moe_grouped_up_relu_sqr_mxfp4<<<grd, 128u, 0, stream_->handle()>>>(
+            x_q8_ptr, exp_off_ptr, sp_ptr,
+            static_cast<const uint8_t*>(up_exps.native_handle()),
+            act_ptr, p.H, p.FF, p.top_k, rb, eb, p.relu_clamp);
+    } else {
+        bool did_gu = false;
+        if (use_fp4_moe) {
+            const std::size_t x_fp4_b = static_cast<std::size_t>(p.M) * (p.H >> 1u);
+            const std::size_t x_sf_b  = static_cast<std::size_t>(p.M) * (p.H >> 6u) * sizeof(uint32_t);
+            if (Status st = ensure_dev_buf(nvfp4_a_, x_fp4_b); !st) return st;
+            if (Status st = ensure_dev_buf(nvfp4_a_sf_, x_sf_b); !st) return st;
+            auto* x_fp4_ptr = static_cast<uint32_t*>(nvfp4_a_->native_handle());
+            auto* x_sf_ptr  = static_cast<uint32_t*>(nvfp4_a_sf_->native_handle());
+            const uint32_t x_blks = p.M * (p.H >> 4u);
+            si::gpu::k_f32_to_nvfp4_rowmajor<<<(x_blks + 255u) / 256u, 256u, 0, stream_->handle()>>>(
+                static_cast<const float*>(x.native_handle()), x_fp4_ptr, x_sf_ptr, p.M, p.H);
+            if (p.FF <= 512u && p.down_dtype != DType::MXFP4 && (p.FF & 63u) == 0u) {
+                const uint32_t a_rows = p.M * p.top_k;
+                const std::size_t a_fp4_b = static_cast<std::size_t>(a_rows) * (p.FF >> 1u);
+                const std::size_t a_sf_b  = static_cast<std::size_t>(a_rows) * (p.FF >> 6u) * sizeof(uint32_t);
+                if (ensure_dev_buf_opt(nvfp4_b_, a_fp4_b) && ensure_dev_buf_opt(nvfp4_b_sf_, a_sf_b)) {
+                    fused_a_fp4_ptr = static_cast<uint32_t*>(nvfp4_b_->native_handle());
+                    fused_a_sf_ptr  = static_cast<uint32_t*>(nvfp4_b_sf_->native_handle());
+                }
+            }
+            did_gu = si::gpu::launch_moe_grouped_nvfp4_mma_gate_up(
+                p.gate_dtype, p.up_dtype, stream_->handle(),
+                x_fp4_ptr, x_sf_ptr, exp_off_ptr, sp_ptr,
+                static_cast<const uint8_t*>(gate_exps.native_handle()),
+                static_cast<const uint8_t*>(up_exps.native_handle()),
+                act_ptr, eff_E, p.H, p.FF, p.top_k, p.gelu,
+                fused_a_fp4_ptr, fused_a_sf_ptr);
+            if (did_gu && fused_a_fp4_ptr && fused_a_sf_ptr) fused_act_fp4 = true;
+        }
+        if (!did_gu && has_int8_mma_ && p.M >= 64u) {
+            did_gu = si::gpu::launch_moe_grouped_int8_mma_gate_up(
+                p.gate_dtype, p.up_dtype, stream_->handle(),
+                x_q8_ptr, exp_off_ptr, sp_ptr,
+                static_cast<const uint8_t*>(gate_exps.native_handle()),
+                static_cast<const uint8_t*>(up_exps.native_handle()),
+                act_ptr, eff_E, p.H, p.FF, p.top_k, p.gelu);
+        }
+        if (!did_gu && p.gate_dtype == p.up_dtype) {
+            did_gu = si::gpu::launch_moe_grouped_gate_up_act(
+                p.gate_dtype, stream_->handle(), x_q8_ptr, exp_off_ptr, sp_ptr,
+                static_cast<const uint8_t*>(gate_exps.native_handle()),
+                static_cast<const uint8_t*>(up_exps.native_handle()),
+                act_ptr, eff_E, p.H, p.FF, p.top_k, p.gelu);
+        }
+        if (!did_gu && p.H == 2048u && p.gate_dtype == DType::IQ3_XXS && p.up_dtype == DType::IQ4_XS) {
+            const std::size_t g_rb = dtype_nbytes(DType::IQ3_XXS, 2048u);
+            const std::size_t g_eb = static_cast<std::size_t>(p.FF) * g_rb;
+            const std::size_t u_rb = dtype_nbytes(DType::IQ4_XS, 2048u);
+            const std::size_t u_eb = static_cast<std::size_t>(p.FF) * u_rb;
+            dim3 grd((p.FF + 7u) / 8u, eff_E, 1u);
+            si::gpu::k_moe_grouped_gate_up_mixed_h2048<RAD_GG_IQ3_XXS, RAD_GG_IQ4_XS>
+                <<<grd, 256u, 0, stream_->handle()>>>(
+                    x_q8_ptr, exp_off_ptr, sp_ptr,
+                    static_cast<const uint8_t*>(gate_exps.native_handle()),
+                    static_cast<const uint8_t*>(up_exps.native_handle()),
+                    act_ptr, p.FF, p.top_k, g_rb, g_eb, u_rb, u_eb, p.gelu ? 1u : 0u);
+            did_gu = true;
+        }
+        if (!did_gu) {
+            if (Status st = ensure_dev_buf(moe_gate_tmp_, act_bytes); !st) return st;
+            auto* g_ptr = static_cast<float*>(moe_gate_tmp_->native_handle());
+            if (!si::gpu::launch_moe_grouped_single_proj(
+                    p.gate_dtype, stream_->handle(), x_q8_ptr, exp_off_ptr, sp_ptr,
+                    static_cast<const uint8_t*>(gate_exps.native_handle()),
+                    g_ptr, nullptr, eff_E, p.H, p.FF, p.top_k, false, false)) {
+                return Status::unimplemented("cuda grouped MoE unsupported gate dtype");
+            }
+            if (Status st = check_launch(); !st) return st;
+            if (!si::gpu::launch_moe_grouped_single_proj(
+                    p.up_dtype, stream_->handle(), x_q8_ptr, exp_off_ptr, sp_ptr,
+                    static_cast<const uint8_t*>(up_exps.native_handle()),
+                    act_ptr, g_ptr, eff_E, p.H, p.FF, p.top_k, true, p.gelu)) {
+                return Status::unimplemented("cuda grouped MoE unsupported up dtype");
+            }
+        }
+    }
+    if (Status st = check_launch(); !st) return st;
+
+    if (use_fp4_moe && p.FF <= 512u && p.down_dtype != DType::MXFP4) {
+        uint32_t* a_fp4_ptr = nullptr;
+        uint32_t* a_sf_ptr  = nullptr;
+        if (!p.non_gated && fused_act_fp4 && fused_a_fp4_ptr && fused_a_sf_ptr) {
+            a_fp4_ptr = fused_a_fp4_ptr;
+            a_sf_ptr  = fused_a_sf_ptr;
+        } else {
+            const uint32_t a_rows = p.M * p.top_k;
+            const std::size_t a_fp4_b = static_cast<std::size_t>(a_rows) * (p.FF >> 1u);
+            const std::size_t a_sf_b  = static_cast<std::size_t>(a_rows) * (p.FF >> 6u) * sizeof(uint32_t);
+            if (Status st = ensure_dev_buf(nvfp4_a_, a_fp4_b); !st) return st;
+            if (Status st = ensure_dev_buf(nvfp4_a_sf_, a_sf_b); !st) return st;
+            a_fp4_ptr = static_cast<uint32_t*>(nvfp4_a_->native_handle());
+            a_sf_ptr  = static_cast<uint32_t*>(nvfp4_a_sf_->native_handle());
+            const uint32_t a_blks = a_rows * (p.FF >> 4u);
+            si::gpu::k_f32_to_nvfp4_rowmajor<<<(a_blks + 255u) / 256u, 256u, 0, stream_->handle()>>>(
+                act_ptr, a_fp4_ptr, a_sf_ptr, a_rows, p.FF);
+        }
+        zero_out_if_needed(out, p.M, p.H, p.accumulate_out);
+        if (si::gpu::launch_moe_grouped_nvfp4_mma_down(
+                p.down_dtype, stream_->handle(), a_fp4_ptr, a_sf_ptr, exp_off_ptr, sp_ptr, top_w,
+                static_cast<const uint8_t*>(down_exps.native_handle()),
+                static_cast<float*>(out.native_handle()),
+                eff_E, p.H, p.FF, p.top_k)) {
+            return check_launch();
+        }
+    }
+
+    const uint32_t slabs = p.M * p.top_k * (p.FF >> 5u);
+    const std::size_t q8_b = static_cast<std::size_t>(slabs) * sizeof(RadGgmlQ8_1);
+    if (Status st = ensure_dev_buf(moe_q8_act_, q8_b); !st) return st;
+    auto* act_q8_ptr = static_cast<RadGgmlQ8_1*>(moe_q8_act_->native_handle());
+    si::gpu::k_quantize_q8_1<<<(slabs + 3u) / 4u, 128u, 0, stream_->handle()>>>(
+        act_ptr, act_q8_ptr, slabs);
+    if (Status st = check_launch(); !st) return st;
+
+    zero_out_if_needed(out, p.M, p.H, p.accumulate_out);
+    const bool did_imma_dn = (has_int8_mma_ && p.M >= 64u) &&
+        si::gpu::launch_moe_grouped_int8_mma_down(
+            p.down_dtype, stream_->handle(), act_q8_ptr, exp_off_ptr, sp_ptr, top_w,
+            static_cast<const uint8_t*>(down_exps.native_handle()),
+            static_cast<float*>(out.native_handle()),
+            eff_E, p.H, p.FF, p.top_k);
+    if (!did_imma_dn && !si::gpu::launch_moe_grouped_down_scatter(
+            p.down_dtype, stream_->handle(), act_q8_ptr, exp_off_ptr, sp_ptr, top_w,
+            static_cast<const uint8_t*>(down_exps.native_handle()),
+            static_cast<float*>(out.native_handle()),
+            eff_E, p.H, p.FF, p.top_k)) {
+        return Status::unimplemented("cuda grouped MoE unsupported down dtype");
+    }
+    return check_launch();
+}
+
+Status CudaDevice::run_moe_ungrouped(const Buffer& x, const Buffer& gate_exps, const Buffer& up_exps,
+                                     const Buffer& down_exps, Buffer& out, const MoeFusedParams& p,
+                                     const Buffer* shexp_gate, const Buffer* shexp_up,
+                                     const Buffer* shexp_down, const Buffer* shexp_gate_inp,
+                                     const int32_t* top_ids, const float* top_w, float* act_ptr,
+                                     RadGgmlQ8_1* x_q8_ptr, int d_rad, bool want_shexp,
+                                     uint32_t small_dedup_min_m, std::size_t act_bytes,
+                                     bool& shexp_handled) {
+    shexp_handled = false;
+    RadGgmlQ8_1* act_q8_ptr = nullptr;
+    if (moe_uses_q8_1(p.down_dtype, d_rad) && (p.FF & 31u) == 0u) {
+        const uint32_t extra_sh = (p.M == 1u && want_shexp && p.shexp_ff == p.FF) ? 1u : 0u;
+        const uint32_t slabs = (p.M * p.top_k + extra_sh) * (p.FF >> 5u);
+        const std::size_t q8_b = static_cast<std::size_t>(slabs) * sizeof(RadGgmlQ8_1);
+        const std::size_t q8_alloc = (p.M <= 12u)
+            ? std::max<std::size_t>(q8_b, static_cast<std::size_t>(12u * p.top_k + 1u) * (p.FF >> 5u) * sizeof(RadGgmlQ8_1))
+            : q8_b;
+        if (ensure_dev_buf_opt(moe_q8_act_, q8_b, q8_alloc)) {
+            act_q8_ptr = static_cast<RadGgmlQ8_1*>(moe_q8_act_->native_handle());
+        }
+    }
+
+    // High-occupancy 1-row/warp M==1 fused MoE (+ optional Q8_0 shared expert) with Hopper/Blackwell PDL:
+    //   Launch 1: Routed Gate+Up+Act (+ ShExp Gate+Up+Act + ShScale) -> ActF32 (L2-resident)
+    //   Launch 2: k_quantize_q8_1 (ActF32 -> ActQ8 in L2)
+    //   Launch 3: Routed Down+Reduce (+ ShExp Down+Scale+Add)
+    if (p.M == 1u && !p.non_gated && x_q8_ptr && act_q8_ptr &&
+        (p.H & 31u) == 0u && (p.FF & 31u) == 0u &&
+        si::gpu::moe_supports_q8_down_m1(p.down_dtype)) {
+        const bool fuse_sh = want_shexp && (p.shexp_ff == p.FF);
+        float* sc_ptr = nullptr;
+        if (fuse_sh && ensure_dev_buf_opt(shexp_scale_, 64u)) {
+            sc_ptr = static_cast<float*>(shexp_scale_->native_handle());
+        }
+        const bool use_sh = fuse_sh && (sc_ptr != nullptr);
+        const uint32_t total_exps = p.top_k + (use_sh ? 1u : 0u);
+        const std::size_t f32_act_b = static_cast<std::size_t>(total_exps) * p.FF * sizeof(float);
+        float* m1_act_ptr = ensure_dev_buf_opt(moe_act_, f32_act_b,
+                static_cast<std::size_t>(12u * p.top_k + 1u) * p.FF * sizeof(float))
+            ? static_cast<float*>(moe_act_->native_handle()) : nullptr;
+        if (m1_act_ptr && (!want_shexp || use_sh) &&
+            si::gpu::launch_moe_gate_up_f32_shexp_m1(
+                p.gate_dtype, p.up_dtype, stream_->handle(),
+                static_cast<const float*>(x.native_handle()), x_q8_ptr, top_ids,
+                static_cast<const uint8_t*>(gate_exps.native_handle()),
+                static_cast<const uint8_t*>(up_exps.native_handle()),
+                use_sh ? static_cast<const uint8_t*>(shexp_gate->native_handle()) : nullptr,
+                use_sh ? static_cast<const uint8_t*>(shexp_up->native_handle()) : nullptr,
+                (use_sh && shexp_gate_inp) ? static_cast<const float*>(shexp_gate_inp->native_handle()) : nullptr,
+                m1_act_ptr, sc_ptr, p.H, p.FF, p.top_k, p.gelu, has_pdl_)) {
+            const uint32_t q_slabs = total_exps * (p.FF >> 5u);
+            si::gpu::si_launch_pdl(has_pdl_, dim3((q_slabs + 3u) >> 2u), dim3(128u), stream_->handle(),
+                si::gpu::k_quantize_q8_1, m1_act_ptr, act_q8_ptr, q_slabs);
+            if (Status st = check_launch(); !st) return st;
+            if (si::gpu::launch_moe_down_reduce_shexp_m1(
+                    p.down_dtype, stream_->handle(),
+                    act_q8_ptr, top_ids, top_w,
+                    static_cast<const uint8_t*>(down_exps.native_handle()),
+                    use_sh ? static_cast<const uint8_t*>(shexp_down->native_handle()) : nullptr,
+                    sc_ptr, static_cast<float*>(out.native_handle()),
+                    p.H, p.FF, p.top_k, p.accumulate_out, has_pdl_)) {
+                shexp_handled = true;
+                return check_launch();
+            }
+        }
+    }
+
+    // Small-batch (2 <= M <= 6) deduplicated-expert path ON by default (opt-out via SI_DISABLE_SMALL_DEDUP_MOE=1).
+    if (small_dedup_moe_enabled() && !p.non_gated && p.M >= small_dedup_min_m && p.M <= 6u &&
+        (p.M * p.top_k) <= 96u && x_q8_ptr != nullptr && act_q8_ptr != nullptr &&
+        (p.H & 31u) == 0u && (p.FF & 31u) == 0u) {
+        const uint32_t np = p.M * p.top_k;
+        const std::size_t sm_bytes = 512u * sizeof(uint32_t); // UniqEid[96]+UniqOff[97]+UniqPairs[96]+UniqCnt[1]
+        if (ensure_dev_buf_opt(moe_exp_off_, sm_bytes)) {
+            auto* base = static_cast<uint32_t*>(moe_exp_off_->native_handle());
+            int32_t*  u_eid   = reinterpret_cast<int32_t*>(base);
+            uint32_t* u_off   = base + 128u;
+            int32_t*  u_pairs = reinterpret_cast<int32_t*>(base + 256u);
+            uint32_t* u_cnt   = base + 384u;
+            si::gpu::k_moe_small_group_uniq<<<1u, 32u, 0, stream_->handle()>>>(
+                top_ids, u_eid, u_off, u_pairs, u_cnt, np);
+            if (si::gpu::launch_moe_small_gate_up_mixed(
+                    p.gate_dtype, p.up_dtype, stream_->handle(),
+                    x_q8_ptr, u_eid, u_off, u_pairs, u_cnt,
+                    static_cast<const uint8_t*>(gate_exps.native_handle()),
+                    static_cast<const uint8_t*>(up_exps.native_handle()),
+                    act_ptr, p.M, p.H, p.FF, p.top_k, p.gelu)) {
+                if (Status st = check_launch(); !st) return st;
+                const uint32_t slabs = p.M * p.top_k * (p.FF >> 5u);
+                si::gpu::k_quantize_q8_1<<<(slabs + 3u) / 4u, 128u, 0, stream_->handle()>>>(
+                    act_ptr, act_q8_ptr, slabs);
+                zero_out_if_needed(out, p.M, p.H, p.accumulate_out);
+                if (si::gpu::launch_moe_small_down(
+                        p.down_dtype, stream_->handle(), act_q8_ptr,
+                        u_eid, u_off, u_pairs, u_cnt, top_w,
+                        static_cast<const uint8_t*>(down_exps.native_handle()),
+                        static_cast<float*>(out.native_handle()),
+                        p.M, p.H, p.FF, p.top_k)) {
+                    return check_launch();
+                }
+            }
+        }
+    }
+
+    bool did_fused_mxfp4_up_q8 = false;
+    if (p.non_gated) {
+        if (p.up_dtype == DType::MXFP4 && act_q8_ptr &&
+            si::gpu::launch_moe_up_relu_sqr_q8_mxfp4(
+                stream_->handle(), x_q8_ptr, top_ids,
+                static_cast<const uint8_t*>(up_exps.native_handle()),
+                act_q8_ptr, p.M, p.H, p.FF, p.top_k, p.relu_clamp)) {
+            did_fused_mxfp4_up_q8 = true;
+        } else if (!si::gpu::launch_moe_up_relu_sqr(p.up_dtype, stream_->handle(),
+                                                    static_cast<const float*>(x.native_handle()), x_q8_ptr,
+                                                    top_ids, static_cast<const uint8_t*>(up_exps.native_handle()),
+                                                    act_ptr, p.M, p.H, p.FF, p.top_k, p.relu_clamp)) {
+            return Status::unimplemented("cuda op_moe_fused_ffn unsupported non-gated up dtype");
+        }
+    } else if (p.gate_dtype == p.up_dtype) {
+        if (!si::gpu::launch_moe_gate_up_act(p.gate_dtype, stream_->handle(),
+                                             static_cast<const float*>(x.native_handle()), x_q8_ptr,
+                                             top_ids,
+                                             static_cast<const uint8_t*>(gate_exps.native_handle()),
+                                             static_cast<const uint8_t*>(up_exps.native_handle()),
+                                             act_ptr, p.M, p.H, p.FF, p.top_k, p.gelu)) {
+            return Status::unimplemented("cuda op_moe_fused_ffn unsupported gate/up dtype");
+        }
+    } else if (si::gpu::launch_moe_gate_up_act_mixed(p.gate_dtype, p.up_dtype, stream_->handle(),
+                                                     static_cast<const float*>(x.native_handle()), x_q8_ptr,
+                                                     top_ids,
+                                                     static_cast<const uint8_t*>(gate_exps.native_handle()),
+                                                     static_cast<const uint8_t*>(up_exps.native_handle()),
+                                                     act_ptr, p.M, p.H, p.FF, p.top_k, p.gelu)) {
+        // Fused zero-smem mixed-dtype Gate+Up+Activation!
+    } else {
+        const std::size_t alloc_gt = (p.M <= 12u)
+            ? std::max<std::size_t>(act_bytes, static_cast<std::size_t>(12u) * p.top_k * p.FF * sizeof(float))
+            : act_bytes;
+        if (Status st = ensure_dev_buf(moe_gate_tmp_, act_bytes, alloc_gt); !st) return st;
+        auto* g_ptr = static_cast<float*>(moe_gate_tmp_->native_handle());
+        if (!si::gpu::launch_moe_single_proj(p.gate_dtype, stream_->handle(),
+                                             static_cast<const float*>(x.native_handle()), x_q8_ptr,
+                                             top_ids,
+                                             static_cast<const uint8_t*>(gate_exps.native_handle()),
+                                             g_ptr, nullptr, p.M, p.H, p.FF, p.top_k, false, false)) {
+            return Status::unimplemented("cuda op_moe_fused_ffn unsupported gate dtype");
+        }
+        if (Status st = check_launch(); !st) return st;
+        if (!si::gpu::launch_moe_single_proj(p.up_dtype, stream_->handle(),
+                                             static_cast<const float*>(x.native_handle()), x_q8_ptr,
+                                             top_ids,
+                                             static_cast<const uint8_t*>(up_exps.native_handle()),
+                                             act_ptr, g_ptr, p.M, p.H, p.FF, p.top_k, true, p.gelu)) {
+            return Status::unimplemented("cuda op_moe_fused_ffn unsupported up dtype");
+        }
+    }
+    if (Status st = check_launch(); !st) return st;
+
+    if (act_q8_ptr && !did_fused_mxfp4_up_q8) {
+        const uint32_t slabs = p.M * p.top_k * (p.FF >> 5u);
+        si::gpu::k_quantize_q8_1<<<(slabs + 3u) / 4u, 128u, 0, stream_->handle()>>>(
+            act_ptr, act_q8_ptr, slabs);
+    }
+    if (!si::gpu::launch_moe_down_reduce(p.down_dtype, stream_->handle(),
+                                         act_ptr, act_q8_ptr, top_ids, top_w,
+                                         static_cast<const uint8_t*>(down_exps.native_handle()),
+                                         static_cast<float*>(out.native_handle()),
+                                         p.M, p.H, p.FF, p.top_k)) {
+        return Status::unimplemented("cuda op_moe_fused_ffn unsupported down dtype");
+    }
+    return check_launch();
+}
+
+Status CudaDevice::run_moe_shexp_tail(const Buffer& x, Buffer& out, const MoeFusedParams& p,
+                                      const Buffer* shexp_gate, const Buffer* shexp_up,
+                                      const Buffer* shexp_down, const Buffer* shexp_gate_inp,
+                                      RadGgmlQ8_1* x_q8_ptr) {
+    const std::size_t sa_bytes = static_cast<std::size_t>(p.M) * p.shexp_ff * sizeof(float);
+    const std::size_t alloc_sa = (p.M <= 12u)
+        ? std::max<std::size_t>(sa_bytes, static_cast<std::size_t>(12u) * p.shexp_ff * sizeof(float))
+        : sa_bytes;
+    if (Status st = ensure_dev_buf(shexp_act_, sa_bytes, alloc_sa); !st) return st;
+    if (Status st = ensure_dev_buf(shexp_scale_, 64u); !st) return st;
+    auto* sa_ptr = static_cast<float*>(shexp_act_->native_handle());
+    auto* sc_ptr = static_cast<float*>(shexp_scale_->native_handle());
+    const std::size_t gu_rb = dtype_nbytes(DType::Q8_0, p.H);
+    const std::size_t dn_rb = dtype_nbytes(DType::Q8_0, p.shexp_ff);
+    if (p.M == 1u) {
+        si::gpu::k_shexp_gu_silu_sg_q8_0_m1<<<((p.shexp_ff + 1u) / 2u) + 1u, 64u, 0, stream_->handle()>>>(
+            x_q8_ptr, static_cast<const float*>(x.native_handle()),
+            static_cast<const uint8_t*>(shexp_gate->native_handle()),
+            static_cast<const uint8_t*>(shexp_up->native_handle()),
+            shexp_gate_inp ? static_cast<const float*>(shexp_gate_inp->native_handle()) : nullptr,
+            sa_ptr, sc_ptr, p.H, p.shexp_ff, gu_rb, p.gelu ? 1u : 0u);
+        if (Status st = check_launch(); !st) return st;
+        si::gpu::k_shexp_down_add_q8_0_m1<<<(p.H + 7u) / 8u, 256u, 0, stream_->handle()>>>(
+            sa_ptr, sc_ptr, static_cast<const uint8_t*>(shexp_down->native_handle()),
+            static_cast<float*>(out.native_handle()), p.H, p.shexp_ff, dn_rb);
+        return check_launch();
+    }
+    auto launch_sh_mb = [&]<uint32_t MB>() -> Status {
+        si::gpu::k_shexp_gu_silu_sg_q8_0_mb<MB><<<((p.shexp_ff + 1u) / 2u) + 1u, 64u, 0, stream_->handle()>>>(
+            x_q8_ptr, static_cast<const float*>(x.native_handle()),
+            static_cast<const uint8_t*>(shexp_gate->native_handle()),
+            static_cast<const uint8_t*>(shexp_up->native_handle()),
+            shexp_gate_inp ? static_cast<const float*>(shexp_gate_inp->native_handle()) : nullptr,
+            sa_ptr, sc_ptr, p.H, p.shexp_ff, gu_rb, p.gelu ? 1u : 0u);
+        if (Status s1 = check_launch(); !s1) return s1;
+        if (p.shexp_ff <= p.H && (p.shexp_ff & 31u) == 0u) {
+            const uint32_t sa_slabs = MB * (p.shexp_ff >> 5u);
+            const std::size_t sa_q8_b = static_cast<std::size_t>(sa_slabs) * sizeof(RadGgmlQ8_1);
+            RadGgmlQ8_1* sa_q8_ptr = (q8_act_ && q8_act_->size_bytes() >= sa_q8_b)
+                ? static_cast<RadGgmlQ8_1*>(q8_act_->native_handle()) : x_q8_ptr;
+            if (sa_q8_ptr == static_cast<RadGgmlQ8_1*>(q8_preq_buf_ ? q8_preq_buf_->native_handle() : nullptr)) {
+                q8_preq_invalidate_all();
+            }
+            si::gpu::k_quantize_q8_1<<<(sa_slabs + 3u) / 4u, 128u, 0, stream_->handle()>>>(
+                sa_ptr, sa_q8_ptr, sa_slabs);
+            si::gpu::k_shexp_down_add_q8_0_preq_mb<MB><<<(p.H + 3u) / 4u, 128u, 0, stream_->handle()>>>(
+                sa_q8_ptr, sc_ptr, static_cast<const uint8_t*>(shexp_down->native_handle()),
+                static_cast<float*>(out.native_handle()), p.H, p.shexp_ff, dn_rb);
+        } else {
+            si::gpu::k_shexp_down_add_q8_0_mb<MB><<<(p.H + 7u) / 8u, 256u, 0, stream_->handle()>>>(
+                sa_ptr, sc_ptr, static_cast<const uint8_t*>(shexp_down->native_handle()),
+                static_cast<float*>(out.native_handle()), p.H, p.shexp_ff, dn_rb);
+        }
+        return check_launch();
+    };
+    return dispatch_const_range<2u, 12u>(p.M, launch_sh_mb);
+}
+
 Status CudaDevice::op_moe_fused_ffn(Stream&,
                         const Buffer& x, const Buffer& router_logits,
                         const Buffer& gate_exps, const Buffer& up_exps,
@@ -1911,20 +2405,17 @@ Status CudaDevice::op_moe_fused_ffn(Stream&,
     }
     cudaSetDevice(dev_id_);
 
-    static const bool disable_fp4_moe_alloc = []() {
-        const char* e = std::getenv("SI_DISABLE_NVFP4_MOE");
-        return e && e[0] == '1';
-    }();
-    const uint32_t max_grouped_e_alloc = p.preselected_topk ? 4096u : 512u;
-    const bool skip_f32_act_alloc =
-        has_fp4_mma_ && !disable_fp4_moe_alloc && !want_shexp && (p.M >= 64u) && !capturing_graph_ &&
-        (p.num_experts <= max_grouped_e_alloc) && ((p.H & 255u) == 0u) && ((p.FF & 63u) == 0u) &&
+    const uint32_t max_grouped_e = p.preselected_topk ? 4096u : 512u;
+    const bool likely_fp4_moe =
+        has_fp4_mma_ && !nvfp4_moe_disabled() && !want_shexp && (p.M >= 64u) &&
+        (p.num_experts <= max_grouped_e) && ((p.H & 255u) == 0u) && ((p.FF & 63u) == 0u) &&
         (p.non_gated ? (p.up_dtype == DType::MXFP4 && (p.FF & 127u) == 0u)
                      : (p.FF <= 512u && si::gpu::moe_dtype_supports_grouped(p.gate_dtype) &&
                         p.gate_dtype != DType::MXFP4 && p.gate_dtype != DType::NVFP4 &&
                         si::gpu::moe_dtype_supports_grouped(p.up_dtype) &&
                         p.up_dtype != DType::MXFP4 && p.up_dtype != DType::NVFP4 &&
                         si::gpu::moe_dtype_supports_grouped(p.down_dtype) && p.down_dtype != DType::NVFP4));
+    const bool skip_f32_act_alloc = likely_fp4_moe && !capturing_graph_;
 
     const std::size_t act_bytes = static_cast<std::size_t>(p.M) * p.top_k * p.FF * sizeof(float);
     float* act_ptr = nullptr;
@@ -1942,7 +2433,6 @@ Status CudaDevice::op_moe_fused_ffn(Stream&,
 
     const int32_t* top_ids = nullptr;
     const float* top_w = nullptr;
-    Status st = Status::ok();
     if (p.preselected_topk) {
         top_ids = static_cast<const int32_t*>(router_logits.native_handle());
         top_w   = static_cast<const float*>(router_bias->native_handle());
@@ -1978,45 +2468,26 @@ Status CudaDevice::op_moe_fused_ffn(Stream&,
                     p.ep_start, p.ep_count);
             }
         }
-        st = check_launch();
-        if (!st) return st;
+        if (Status st = check_launch(); !st) return st;
         top_ids = tids_mut;
         top_w   = tw_mut;
     }
 
-    auto uses_q8_1 = [](DType dt, int rad_ty) {
-        return dt == DType::MXFP4 || (rad_ty >= RAD_GG_Q4_0 && rad_ty <= RAD_GG_IQ4_XS) || (rad_ty == RAD_GG_IQ3_XXS);
-    };
     const int g_rad = si::gpu::dtype_to_rad_ggml(p.gate_dtype);
     const int u_rad = si::gpu::dtype_to_rad_ggml(p.up_dtype);
     const int d_rad = si::gpu::dtype_to_rad_ggml(p.down_dtype);
-
-    static const bool disable_fp4_moe_pre = []() {
-        const char* e = std::getenv("SI_DISABLE_NVFP4_MOE");
-        return e && e[0] == '1';
-    }();
-    const uint32_t max_grouped_e = p.preselected_topk ? 4096u : 512u;
     const bool nvfp4_grouped = !p.non_gated && p.gate_dtype == DType::NVFP4 &&
                                p.up_dtype == DType::NVFP4 && p.down_dtype == DType::NVFP4 &&
                                ((p.H & 63u) == 0u) && ((p.FF & 63u) == 0u);
-    const bool likely_fp4_moe =
-        has_fp4_mma_ && !disable_fp4_moe_pre && !want_shexp && (p.M >= 64u) &&
-        (p.num_experts <= max_grouped_e) && ((p.H & 255u) == 0u) && ((p.FF & 63u) == 0u) &&
-        (p.non_gated ? (p.up_dtype == DType::MXFP4 && (p.FF & 127u) == 0u)
-                     : (p.FF <= 512u && si::gpu::moe_dtype_supports_grouped(p.gate_dtype) &&
-                        p.gate_dtype != DType::MXFP4 && p.gate_dtype != DType::NVFP4 &&
-                        si::gpu::moe_dtype_supports_grouped(p.up_dtype) &&
-                        p.up_dtype != DType::MXFP4 && p.up_dtype != DType::NVFP4 &&
-                        si::gpu::moe_dtype_supports_grouped(p.down_dtype) && p.down_dtype != DType::NVFP4));
 
     ScopedQ8Invalidate inv_moe_out{this, &out};
     RadGgmlQ8_1* x_q8_ptr = nullptr;
-    const bool moe_hit_preq = (!likely_fp4_moe &&
-        (uses_q8_1(p.gate_dtype, g_rad) || uses_q8_1(p.up_dtype, u_rad) || want_shexp) &&
-        (p.H & 31u) == 0u && q8_preq_match(x, p.M * p.H));
-    if (moe_hit_preq) {
+    const bool need_x_q8 = !likely_fp4_moe &&
+        (moe_uses_q8_1(p.gate_dtype, g_rad) || moe_uses_q8_1(p.up_dtype, u_rad) || want_shexp) &&
+        ((p.H & 31u) == 0u);
+    if (need_x_q8 && q8_preq_match(x, p.M * p.H)) {
         x_q8_ptr = static_cast<RadGgmlQ8_1*>(q8_preq_buf_->native_handle());
-    } else if (!likely_fp4_moe && (uses_q8_1(p.gate_dtype, g_rad) || uses_q8_1(p.up_dtype, u_rad) || want_shexp) && (p.H & 31u) == 0u) {
+    } else if (need_x_q8) {
         const uint32_t slabs = p.M * (p.H >> 5u);
         const std::size_t q8_b = static_cast<std::size_t>(slabs) * sizeof(RadGgmlQ8_1);
         const std::size_t q8_alloc = (p.M <= 12u)
@@ -2029,16 +2500,8 @@ Status CudaDevice::op_moe_fused_ffn(Stream&,
         }
     }
 
-    static const bool enable_small_dedup_early = []() {
-        const char* e = std::getenv("SI_DISABLE_SMALL_DEDUP_MOE");
-        return !(e && e[0] == '1');
-    }();
-    static const uint32_t small_dedup_min_m = []() {
-        const char* e = std::getenv("SI_SMALL_DEDUP_MIN_M");
-        int v = e ? std::atoi(e) : 4;
-        return (v >= 2 && v <= 7) ? static_cast<uint32_t>(v) : 4u;
-    }();
-    const bool prefer_small_dedup = enable_small_dedup_early && !p.non_gated &&
+    const uint32_t small_dedup_min_m = small_dedup_moe_min_m();
+    const bool prefer_small_dedup = small_dedup_moe_enabled() && !p.non_gated &&
                                     p.M >= small_dedup_min_m && p.M <= 7u && (p.M * p.top_k) <= 96u;
     const bool can_grouped =
         (p.M >= 8u) && !prefer_small_dedup && (p.num_experts <= max_grouped_e) &&
@@ -2051,523 +2514,22 @@ Status CudaDevice::op_moe_fused_ffn(Stream&,
                         p.up_dtype != DType::MXFP4)) &&
         si::gpu::moe_dtype_supports_grouped(p.down_dtype);
 
+    bool shexp_handled = false;
     if (can_grouped) {
-        const uint32_t eff_E = (p.ep_count > 0u) ? p.ep_count : p.num_experts;
-        const uint32_t n_pairs = p.M * p.top_k;
-        const std::size_t off_bytes = std::max<std::size_t>(
-            static_cast<std::size_t>(eff_E + 1u) * sizeof(uint32_t), 512u * sizeof(uint32_t));
-        const std::size_t sp_bytes  = static_cast<std::size_t>(n_pairs) * sizeof(int32_t);
-        const std::size_t alloc_sp  = (p.M <= 12u)
-            ? std::max<std::size_t>(sp_bytes, static_cast<std::size_t>(12u) * p.top_k * sizeof(int32_t))
-            : sp_bytes;
-        if (Status st = ensure_dev_buf(moe_exp_off_, off_bytes); !st) return st;
-        if (Status st = ensure_dev_buf(moe_sorted_pair_, sp_bytes, alloc_sp); !st) return st;
-        auto* exp_off_ptr = static_cast<uint32_t*>(moe_exp_off_->native_handle());
-        auto* sp_ptr      = static_cast<int32_t*>(moe_sorted_pair_->native_handle());
-
-        if (eff_E > 512u) {
-            si::gpu::k_moe_group_by_expert_large<<<1u, 256u, 0, stream_->handle()>>>(
-                top_ids, exp_off_ptr, sp_ptr, n_pairs, eff_E);
-        } else {
-            si::gpu::k_moe_group_by_expert<<<1u, 256u, 0, stream_->handle()>>>(
-                top_ids, exp_off_ptr, sp_ptr, n_pairs, eff_E);
+        if (Status st = run_moe_grouped(x, gate_exps, up_exps, down_exps, out, p,
+                                        top_ids, top_w, act_ptr, x_q8_ptr, nvfp4_grouped, act_bytes); !st) {
+            return st;
         }
-        st = check_launch();
-        if (!st) return st;
-
-        static const bool disable_fp4_moe = []() {
-            const char* e = std::getenv("SI_DISABLE_NVFP4_MOE");
-            return e && e[0] == '1';
-        }();
-        if (nvfp4_grouped) {
-            const std::size_t gu_rb = dtype_nbytes(DType::NVFP4, p.H);
-            const std::size_t gu_eb = static_cast<std::size_t>(p.FF) * gu_rb;
-            const std::size_t dn_rb = dtype_nbytes(DType::NVFP4, p.FF);
-            const std::size_t dn_eb = static_cast<std::size_t>(p.H) * dn_rb;
-            const uint64_t eff_e = p.preselected_topk ? std::min<uint64_t>(eff_E, 128u) : static_cast<uint64_t>(eff_E);
-            if (has_tensor_cores_ && has_int8_mma_ && p.M >= 16u &&
-                static_cast<uint64_t>(p.M) * p.top_k >= eff_e * 3u) {
-                dim3 grd_gu((p.FF + 63u) / 64u, eff_E, 1u);
-                si::gpu::k_moe_grouped_nvfp4_f16_tc_gate_up<<<grd_gu, 256u, 0, stream_->handle()>>>(
-                    static_cast<const float*>(x.native_handle()), exp_off_ptr, sp_ptr,
-                    static_cast<const uint8_t*>(gate_exps.native_handle()),
-                    static_cast<const uint8_t*>(up_exps.native_handle()),
-                    act_ptr, p.H, p.FF, p.top_k, gu_rb, gu_eb, p.gelu ? 1u : 0u);
-                st = check_launch();
-                if (!st) return st;
-                if (!p.accumulate_out) {
-                    cudaMemsetAsync(out.native_handle(), 0,
-                                    static_cast<std::size_t>(p.M) * p.H * sizeof(float),
-                                    stream_->handle());
-                }
-                dim3 grd_dn((p.H + 63u) / 64u, eff_E, 1u);
-                si::gpu::k_moe_grouped_nvfp4_f16_tc_down<<<grd_dn, 256u, 0, stream_->handle()>>>(
-                    act_ptr, exp_off_ptr, sp_ptr, top_w,
-                    static_cast<const uint8_t*>(down_exps.native_handle()),
-                    static_cast<float*>(out.native_handle()),
-                    p.H, p.FF, p.top_k, dn_rb, dn_eb);
-                return check_launch();
-            }
-            dim3 grd_gu((p.FF + 3u) / 4u, eff_E, 1u);
-            si::gpu::k_moe_grouped_gate_up_act_nvfp4<<<grd_gu, 128u, 0, stream_->handle()>>>(
-                static_cast<const float*>(x.native_handle()), exp_off_ptr, sp_ptr,
-                static_cast<const uint8_t*>(gate_exps.native_handle()),
-                static_cast<const uint8_t*>(up_exps.native_handle()),
-                act_ptr, p.H, p.FF, p.top_k, gu_rb, gu_eb, p.gelu ? 1u : 0u);
-            st = check_launch();
-            if (!st) return st;
-            if (!p.accumulate_out) {
-                cudaMemsetAsync(out.native_handle(), 0,
-                                static_cast<std::size_t>(p.M) * p.H * sizeof(float),
-                                stream_->handle());
-            }
-            dim3 grd_dn((p.H + 3u) / 4u, eff_E, 1u);
-            si::gpu::k_moe_grouped_down_scatter_nvfp4<<<grd_dn, 128u, 0, stream_->handle()>>>(
-                act_ptr, exp_off_ptr, sp_ptr, top_w,
-                static_cast<const uint8_t*>(down_exps.native_handle()),
-                static_cast<float*>(out.native_handle()),
-                p.H, p.FF, p.top_k, dn_rb, dn_eb);
-            return check_launch();
-        }
-
-        const bool use_fp4_moe = has_fp4_mma_ && !disable_fp4_moe && (p.M >= 64u) &&
-                                 ((p.H & 255u) == 0u) && ((p.FF & 63u) == 0u);
-
-        bool fused_act_fp4 = false;
-        uint32_t* fused_a_fp4_ptr = nullptr;
-        uint32_t* fused_a_sf_ptr  = nullptr;
-        if (p.non_gated) {
-            const std::size_t rb = dtype_nbytes(DType::MXFP4, p.H);
-            const std::size_t eb = static_cast<std::size_t>(p.FF) * rb;
-            if (use_fp4_moe && (p.FF & 127u) == 0u) {
-                const std::size_t x_fp4_b = static_cast<std::size_t>(p.M) * (p.H >> 1u);
-                const std::size_t x_sf_b  = static_cast<std::size_t>(p.M) * (p.H >> 6u) * sizeof(uint32_t);
-                if (Status st = ensure_dev_buf(nvfp4_a_, x_fp4_b); !st) return st;
-                if (Status st = ensure_dev_buf(nvfp4_a_sf_, x_sf_b); !st) return st;
-                auto* x_fp4_ptr = static_cast<uint32_t*>(nvfp4_a_->native_handle());
-                auto* x_sf_ptr  = static_cast<uint32_t*>(nvfp4_a_sf_->native_handle());
-                const uint32_t x_blks = p.M * (p.H >> 5u);
-                si::gpu::k_f32_to_mxfp4_rowmajor<<<(x_blks + 255u) / 256u, 256u, 0, stream_->handle()>>>(
-                    static_cast<const float*>(x.native_handle()), x_fp4_ptr, x_sf_ptr, p.M, p.H);
-                dim3 grd((p.FF + 63u) / 64u, eff_E, 1u);
-                const uint32_t a_rows = p.M * p.top_k;
-                const std::size_t a_fp4_b = (static_cast<std::size_t>(a_rows) * (p.FF >> 1u) + 255u) & ~std::size_t{255u};
-                const std::size_t a_sf_b  = (static_cast<std::size_t>(a_rows) * (p.FF >> 6u) * sizeof(uint32_t) + 255u) & ~std::size_t{255u};
-                const std::size_t need_act_arena = a_fp4_b + a_sf_b;
-                if (Status st = ensure_dev_buf(phase_arena_, need_act_arena, 0u, nullptr, true); !st) return st;
-                auto* arena_b   = static_cast<uint8_t*>(phase_arena_->native_handle());
-                auto* a_fp4_ptr = reinterpret_cast<uint32_t*>(arena_b);
-                auto* a_sf_ptr  = reinterpret_cast<uint32_t*>(arena_b + a_fp4_b);
-                si::gpu::k_moe_grouped_mxfp4_mma_up_relu_sqr<<<grd, 256u, 0, stream_->handle()>>>(
-                    x_fp4_ptr, x_sf_ptr, exp_off_ptr, sp_ptr,
-                    static_cast<const uint8_t*>(up_exps.native_handle()),
-                    nullptr, a_fp4_ptr, a_sf_ptr, p.H, p.FF, p.top_k, rb, eb, p.relu_clamp);
-                st = check_launch();
-                if (!st) return st;
-                if (!p.accumulate_out) {
-                    cudaMemsetAsync(out.native_handle(), 0,
-                                    static_cast<std::size_t>(p.M) * p.H * sizeof(float),
-                                    stream_->handle());
-                }
-                const std::size_t drb = dtype_nbytes(DType::MXFP4, p.FF);
-                const std::size_t deb = static_cast<std::size_t>(p.H) * drb;
-                dim3 dgrd((p.H + 63u) / 64u, eff_E, 1u);
-                si::gpu::k_moe_grouped_mxfp4_mma_down<<<dgrd, 256u, 0, stream_->handle()>>>(
-                    a_fp4_ptr, a_sf_ptr, exp_off_ptr, sp_ptr, top_w,
-                    static_cast<const uint8_t*>(down_exps.native_handle()),
-                    static_cast<float*>(out.native_handle()),
-                    p.H, p.FF, p.top_k, drb, deb);
-                return check_launch();
-            }
-            dim3 grd((p.FF + 3u) / 4u, eff_E, 1u);
-            si::gpu::k_moe_grouped_up_relu_sqr_mxfp4<<<grd, 128u, 0, stream_->handle()>>>(
-                x_q8_ptr, exp_off_ptr, sp_ptr,
-                static_cast<const uint8_t*>(up_exps.native_handle()),
-                act_ptr, p.H, p.FF, p.top_k, rb, eb, p.relu_clamp);
-        } else {
-            bool did_gu = false;
-            if (use_fp4_moe) {
-                const std::size_t x_fp4_b = static_cast<std::size_t>(p.M) * (p.H >> 1u);
-                const std::size_t x_sf_b  = static_cast<std::size_t>(p.M) * (p.H >> 6u) * sizeof(uint32_t);
-                if (Status st = ensure_dev_buf(nvfp4_a_, x_fp4_b); !st) return st;
-                if (Status st = ensure_dev_buf(nvfp4_a_sf_, x_sf_b); !st) return st;
-                auto* x_fp4_ptr = static_cast<uint32_t*>(nvfp4_a_->native_handle());
-                auto* x_sf_ptr  = static_cast<uint32_t*>(nvfp4_a_sf_->native_handle());
-                const uint32_t x_blks = p.M * (p.H >> 4u);
-                si::gpu::k_f32_to_nvfp4_rowmajor<<<(x_blks + 255u) / 256u, 256u, 0, stream_->handle()>>>(
-                    static_cast<const float*>(x.native_handle()), x_fp4_ptr, x_sf_ptr, p.M, p.H);
-                if (p.FF <= 512u && p.down_dtype != DType::MXFP4 && (p.FF & 63u) == 0u) {
-                    const uint32_t a_rows = p.M * p.top_k;
-                    const std::size_t a_fp4_b = static_cast<std::size_t>(a_rows) * (p.FF >> 1u);
-                    const std::size_t a_sf_b  = static_cast<std::size_t>(a_rows) * (p.FF >> 6u) * sizeof(uint32_t);
-                    if (ensure_dev_buf_opt(nvfp4_b_, a_fp4_b) && ensure_dev_buf_opt(nvfp4_b_sf_, a_sf_b)) {
-                        fused_a_fp4_ptr = static_cast<uint32_t*>(nvfp4_b_->native_handle());
-                        fused_a_sf_ptr  = static_cast<uint32_t*>(nvfp4_b_sf_->native_handle());
-                    }
-                }
-                did_gu = si::gpu::launch_moe_grouped_nvfp4_mma_gate_up(
-                    p.gate_dtype, p.up_dtype, stream_->handle(),
-                    x_fp4_ptr, x_sf_ptr, exp_off_ptr, sp_ptr,
-                    static_cast<const uint8_t*>(gate_exps.native_handle()),
-                    static_cast<const uint8_t*>(up_exps.native_handle()),
-                    act_ptr, eff_E, p.H, p.FF, p.top_k, p.gelu,
-                    fused_a_fp4_ptr, fused_a_sf_ptr);
-                if (did_gu && fused_a_fp4_ptr && fused_a_sf_ptr) fused_act_fp4 = true;
-            }
-            if (!did_gu && has_int8_mma_ && p.M >= 64u) {
-                did_gu = si::gpu::launch_moe_grouped_int8_mma_gate_up(
-                    p.gate_dtype, p.up_dtype, stream_->handle(),
-                    x_q8_ptr, exp_off_ptr, sp_ptr,
-                    static_cast<const uint8_t*>(gate_exps.native_handle()),
-                    static_cast<const uint8_t*>(up_exps.native_handle()),
-                    act_ptr, eff_E, p.H, p.FF, p.top_k, p.gelu);
-            }
-            if (!did_gu && p.gate_dtype == p.up_dtype) {
-                did_gu = si::gpu::launch_moe_grouped_gate_up_act(
-                    p.gate_dtype, stream_->handle(), x_q8_ptr, exp_off_ptr, sp_ptr,
-                    static_cast<const uint8_t*>(gate_exps.native_handle()),
-                    static_cast<const uint8_t*>(up_exps.native_handle()),
-                    act_ptr, eff_E, p.H, p.FF, p.top_k, p.gelu);
-            }
-            if (!did_gu && p.H == 2048u && p.gate_dtype == DType::IQ3_XXS && p.up_dtype == DType::IQ4_XS) {
-                const std::size_t g_rb = dtype_nbytes(DType::IQ3_XXS, 2048u);
-                const std::size_t g_eb = static_cast<std::size_t>(p.FF) * g_rb;
-                const std::size_t u_rb = dtype_nbytes(DType::IQ4_XS, 2048u);
-                const std::size_t u_eb = static_cast<std::size_t>(p.FF) * u_rb;
-                dim3 grd((p.FF + 7u) / 8u, eff_E, 1u);
-                si::gpu::k_moe_grouped_gate_up_mixed_h2048<RAD_GG_IQ3_XXS, RAD_GG_IQ4_XS>
-                    <<<grd, 256u, 0, stream_->handle()>>>(
-                        x_q8_ptr, exp_off_ptr, sp_ptr,
-                        static_cast<const uint8_t*>(gate_exps.native_handle()),
-                        static_cast<const uint8_t*>(up_exps.native_handle()),
-                        act_ptr, p.FF, p.top_k, g_rb, g_eb, u_rb, u_eb, p.gelu ? 1u : 0u);
-                did_gu = true;
-            }
-            if (!did_gu) {
-                if (Status st = ensure_dev_buf(moe_gate_tmp_, act_bytes); !st) return st;
-                auto* g_ptr = static_cast<float*>(moe_gate_tmp_->native_handle());
-                if (!si::gpu::launch_moe_grouped_single_proj(
-                        p.gate_dtype, stream_->handle(), x_q8_ptr, exp_off_ptr, sp_ptr,
-                        static_cast<const uint8_t*>(gate_exps.native_handle()),
-                        g_ptr, nullptr, eff_E, p.H, p.FF, p.top_k, false, false)) {
-                    return Status::unimplemented("cuda grouped MoE unsupported gate dtype");
-                }
-                st = check_launch();
-                if (!st) return st;
-                if (!si::gpu::launch_moe_grouped_single_proj(
-                        p.up_dtype, stream_->handle(), x_q8_ptr, exp_off_ptr, sp_ptr,
-                        static_cast<const uint8_t*>(up_exps.native_handle()),
-                        act_ptr, g_ptr, eff_E, p.H, p.FF, p.top_k, true, p.gelu)) {
-                    return Status::unimplemented("cuda grouped MoE unsupported up dtype");
-                }
-            }
-        }
-        st = check_launch();
-        if (!st) return st;
-
-        if (use_fp4_moe && p.FF <= 512u && p.down_dtype != DType::MXFP4) {
-            uint32_t* a_fp4_ptr = nullptr;
-            uint32_t* a_sf_ptr  = nullptr;
-            if (!p.non_gated && fused_act_fp4 && fused_a_fp4_ptr && fused_a_sf_ptr) {
-                a_fp4_ptr = fused_a_fp4_ptr;
-                a_sf_ptr  = fused_a_sf_ptr;
-            } else {
-                const uint32_t a_rows = p.M * p.top_k;
-                const std::size_t a_fp4_b = static_cast<std::size_t>(a_rows) * (p.FF >> 1u);
-                const std::size_t a_sf_b  = static_cast<std::size_t>(a_rows) * (p.FF >> 6u) * sizeof(uint32_t);
-                if (Status st = ensure_dev_buf(nvfp4_a_, a_fp4_b); !st) return st;
-                if (Status st = ensure_dev_buf(nvfp4_a_sf_, a_sf_b); !st) return st;
-                a_fp4_ptr = static_cast<uint32_t*>(nvfp4_a_->native_handle());
-                a_sf_ptr  = static_cast<uint32_t*>(nvfp4_a_sf_->native_handle());
-                const uint32_t a_blks = a_rows * (p.FF >> 4u);
-                si::gpu::k_f32_to_nvfp4_rowmajor<<<(a_blks + 255u) / 256u, 256u, 0, stream_->handle()>>>(
-                    act_ptr, a_fp4_ptr, a_sf_ptr, a_rows, p.FF);
-            }
-            if (!p.accumulate_out) {
-                cudaMemsetAsync(out.native_handle(), 0,
-                                static_cast<std::size_t>(p.M) * p.H * sizeof(float),
-                                stream_->handle());
-            }
-            if (si::gpu::launch_moe_grouped_nvfp4_mma_down(
-                    p.down_dtype, stream_->handle(), a_fp4_ptr, a_sf_ptr, exp_off_ptr, sp_ptr, top_w,
-                    static_cast<const uint8_t*>(down_exps.native_handle()),
-                    static_cast<float*>(out.native_handle()),
-                    eff_E, p.H, p.FF, p.top_k)) {
-                return check_launch();
-            }
-        }
-
-        const uint32_t slabs = p.M * p.top_k * (p.FF >> 5u);
-        const std::size_t q8_b = static_cast<std::size_t>(slabs) * sizeof(RadGgmlQ8_1);
-        if (Status st = ensure_dev_buf(moe_q8_act_, q8_b); !st) return st;
-        auto* act_q8_ptr = static_cast<RadGgmlQ8_1*>(moe_q8_act_->native_handle());
-        si::gpu::k_quantize_q8_1<<<(slabs + 3u) / 4u, 128u, 0, stream_->handle()>>>(
-            act_ptr, act_q8_ptr, slabs);
-        st = check_launch();
-        if (!st) return st;
-
-        if (!p.accumulate_out) {
-            cudaMemsetAsync(out.native_handle(), 0,
-                            static_cast<std::size_t>(p.M) * p.H * sizeof(float),
-                            stream_->handle());
-        }
-        const bool did_imma_dn = (has_int8_mma_ && p.M >= 64u) &&
-            si::gpu::launch_moe_grouped_int8_mma_down(
-                p.down_dtype, stream_->handle(), act_q8_ptr, exp_off_ptr, sp_ptr, top_w,
-                static_cast<const uint8_t*>(down_exps.native_handle()),
-                static_cast<float*>(out.native_handle()),
-                eff_E, p.H, p.FF, p.top_k);
-        if (!did_imma_dn && !si::gpu::launch_moe_grouped_down_scatter(
-                p.down_dtype, stream_->handle(), act_q8_ptr, exp_off_ptr, sp_ptr, top_w,
-                static_cast<const uint8_t*>(down_exps.native_handle()),
-                static_cast<float*>(out.native_handle()),
-                eff_E, p.H, p.FF, p.top_k)) {
-            return Status::unimplemented("cuda grouped MoE unsupported down dtype");
-        }
-        st = check_launch();
-        if (!st) return st;
-        if (!want_shexp) return Status::ok();
     } else {
-
-    RadGgmlQ8_1* act_q8_ptr = nullptr;
-    if (uses_q8_1(p.down_dtype, d_rad) && (p.FF & 31u) == 0u) {
-        const uint32_t extra_sh = (p.M == 1u && want_shexp && p.shexp_ff == p.FF) ? 1u : 0u;
-        const uint32_t slabs = (p.M * p.top_k + extra_sh) * (p.FF >> 5u);
-        const std::size_t q8_b = static_cast<std::size_t>(slabs) * sizeof(RadGgmlQ8_1);
-        const std::size_t q8_alloc = (p.M <= 12u)
-            ? std::max<std::size_t>(q8_b, static_cast<std::size_t>(12u * p.top_k + 1u) * (p.FF >> 5u) * sizeof(RadGgmlQ8_1))
-            : q8_b;
-        if (ensure_dev_buf_opt(moe_q8_act_, q8_b, q8_alloc)) {
-            act_q8_ptr = static_cast<RadGgmlQ8_1*>(moe_q8_act_->native_handle());
+        if (Status st = run_moe_ungrouped(x, gate_exps, up_exps, down_exps, out, p,
+                                          shexp_gate, shexp_up, shexp_down, shexp_gate_inp,
+                                          top_ids, top_w, act_ptr, x_q8_ptr, d_rad, want_shexp,
+                                          small_dedup_min_m, act_bytes, shexp_handled); !st) {
+            return st;
         }
     }
-
-    // High-occupancy 1-row/warp M==1 fused MoE (+ optional Q8_0 shared expert):
-    // Launch 1: 1-row/warp Routed Gate+Up+Act (+ ShExp Gate+Up+Act + ShScale) -> ActF32 (L2-resident)
-    // Launch 2: k_quantize_q8_1 (ActF32 -> ActQ8 in L2)
-    // Launch 3: 1-row/warp Routed Down+Reduce (+ ShExp Down+Scale+Add)
-    if (p.M == 1u && !p.non_gated && x_q8_ptr && act_q8_ptr &&
-        (p.H & 31u) == 0u && (p.FF & 31u) == 0u &&
-        si::gpu::moe_supports_q8_down_m1(p.down_dtype)) {
-        const bool fuse_sh = want_shexp && (p.shexp_ff == p.FF);
-        float* sc_ptr = nullptr;
-        if (fuse_sh && ensure_dev_buf_opt(shexp_scale_, 64u)) {
-            sc_ptr = static_cast<float*>(shexp_scale_->native_handle());
-        }
-        const bool use_sh = fuse_sh && (sc_ptr != nullptr);
-        const uint32_t total_exps = p.top_k + (use_sh ? 1u : 0u);
-        const std::size_t f32_act_b = static_cast<std::size_t>(total_exps) * p.FF * sizeof(float);
-        float* m1_act_ptr = ensure_dev_buf_opt(moe_act_, f32_act_b,
-                static_cast<std::size_t>(12u * p.top_k + 1u) * p.FF * sizeof(float))
-            ? static_cast<float*>(moe_act_->native_handle()) : nullptr;
-        if (m1_act_ptr && (!want_shexp || use_sh) &&
-            si::gpu::launch_moe_gate_up_f32_shexp_m1(
-                p.gate_dtype, p.up_dtype, stream_->handle(),
-                static_cast<const float*>(x.native_handle()), x_q8_ptr, top_ids,
-                static_cast<const uint8_t*>(gate_exps.native_handle()),
-                static_cast<const uint8_t*>(up_exps.native_handle()),
-                use_sh ? static_cast<const uint8_t*>(shexp_gate->native_handle()) : nullptr,
-                use_sh ? static_cast<const uint8_t*>(shexp_up->native_handle()) : nullptr,
-                (use_sh && shexp_gate_inp) ? static_cast<const float*>(shexp_gate_inp->native_handle()) : nullptr,
-                m1_act_ptr, sc_ptr, p.H, p.FF, p.top_k, p.gelu, has_pdl_)) {
-            const uint32_t q_slabs = total_exps * (p.FF >> 5u);
-            si::gpu::si_launch_pdl(has_pdl_, dim3((q_slabs + 3u) >> 2u), dim3(128u), stream_->handle(),
-                si::gpu::k_quantize_q8_1, m1_act_ptr, act_q8_ptr, q_slabs);
-            st = check_launch();
-            if (!st) return st;
-            if (si::gpu::launch_moe_down_reduce_shexp_m1(
-                    p.down_dtype, stream_->handle(),
-                    act_q8_ptr, top_ids, top_w,
-                    static_cast<const uint8_t*>(down_exps.native_handle()),
-                    use_sh ? static_cast<const uint8_t*>(shexp_down->native_handle()) : nullptr,
-                    sc_ptr, static_cast<float*>(out.native_handle()),
-                    p.H, p.FF, p.top_k, p.accumulate_out, has_pdl_)) {
-                return check_launch();
-            }
-        }
-    }
-
-    // Small-batch (2 <= M <= 6) deduplicated-expert path ON by default (opt-out via SI_DISABLE_SMALL_DEDUP_MOE=1)
-    static const bool enable_small_dedup = []() {
-        const char* e = std::getenv("SI_DISABLE_SMALL_DEDUP_MOE");
-        return !(e && e[0] == '1');
-    }();
-    bool did_small_dedup = false;
-    if (enable_small_dedup && !p.non_gated && p.M >= small_dedup_min_m && p.M <= 6u && (p.M * p.top_k) <= 96u &&
-        x_q8_ptr != nullptr && act_q8_ptr != nullptr &&
-        (p.H & 31u) == 0u && (p.FF & 31u) == 0u) {
-        const uint32_t np = p.M * p.top_k;
-        const std::size_t sm_bytes = 512u * sizeof(uint32_t); // UniqEid[96]+UniqOff[97]+UniqPairs[96]+UniqCnt[1]
-        if (ensure_dev_buf_opt(moe_exp_off_, sm_bytes)) {
-            auto* base = static_cast<uint32_t*>(moe_exp_off_->native_handle());
-            int32_t*  u_eid   = reinterpret_cast<int32_t*>(base);
-            uint32_t* u_off   = base + 128u;
-            int32_t*  u_pairs = reinterpret_cast<int32_t*>(base + 256u);
-            uint32_t* u_cnt   = base + 384u;
-            si::gpu::k_moe_small_group_uniq<<<1u, 32u, 0, stream_->handle()>>>(
-                top_ids, u_eid, u_off, u_pairs, u_cnt, np);
-            if (si::gpu::launch_moe_small_gate_up_mixed(
-                    p.gate_dtype, p.up_dtype, stream_->handle(),
-                    x_q8_ptr, u_eid, u_off, u_pairs, u_cnt,
-                    static_cast<const uint8_t*>(gate_exps.native_handle()),
-                    static_cast<const uint8_t*>(up_exps.native_handle()),
-                    act_ptr, p.M, p.H, p.FF, p.top_k, p.gelu)) {
-                st = check_launch();
-                if (!st) return st;
-                const uint32_t slabs = p.M * p.top_k * (p.FF >> 5u);
-                si::gpu::k_quantize_q8_1<<<(slabs + 3u) / 4u, 128u, 0, stream_->handle()>>>(
-                    act_ptr, act_q8_ptr, slabs);
-                if (!p.accumulate_out) {
-                    cudaMemsetAsync(out.native_handle(), 0,
-                                    static_cast<std::size_t>(p.M) * p.H * sizeof(float),
-                                    stream_->handle());
-                }
-                if (si::gpu::launch_moe_small_down(
-                        p.down_dtype, stream_->handle(), act_q8_ptr,
-                        u_eid, u_off, u_pairs, u_cnt, top_w,
-                        static_cast<const uint8_t*>(down_exps.native_handle()),
-                        static_cast<float*>(out.native_handle()),
-                        p.M, p.H, p.FF, p.top_k)) {
-                    st = check_launch();
-                    if (!st) return st;
-                    did_small_dedup = true;
-                }
-            }
-        }
-    }
-    bool did_fused_mxfp4_up_q8 = false;
-    if (did_small_dedup) {
-        // Skip duplicate non-grouped fallback!
-    } else if (p.non_gated) {
-        if (p.up_dtype == DType::MXFP4 && act_q8_ptr &&
-            si::gpu::launch_moe_up_relu_sqr_q8_mxfp4(
-                stream_->handle(), x_q8_ptr, top_ids,
-                static_cast<const uint8_t*>(up_exps.native_handle()),
-                act_q8_ptr, p.M, p.H, p.FF, p.top_k, p.relu_clamp)) {
-            did_fused_mxfp4_up_q8 = true;
-        } else if (!si::gpu::launch_moe_up_relu_sqr(p.up_dtype, stream_->handle(),
-                                                    static_cast<const float*>(x.native_handle()), x_q8_ptr,
-                                                    top_ids, static_cast<const uint8_t*>(up_exps.native_handle()),
-                                                    act_ptr, p.M, p.H, p.FF, p.top_k, p.relu_clamp)) {
-            return Status::unimplemented("cuda op_moe_fused_ffn unsupported non-gated up dtype");
-        }
-    } else if (p.gate_dtype == p.up_dtype) {
-        if (!si::gpu::launch_moe_gate_up_act(p.gate_dtype, stream_->handle(),
-                                             static_cast<const float*>(x.native_handle()), x_q8_ptr,
-                                             top_ids,
-                                             static_cast<const uint8_t*>(gate_exps.native_handle()),
-                                             static_cast<const uint8_t*>(up_exps.native_handle()),
-                                             act_ptr, p.M, p.H, p.FF, p.top_k, p.gelu)) {
-            return Status::unimplemented("cuda op_moe_fused_ffn unsupported gate/up dtype");
-        }
-    } else if (si::gpu::launch_moe_gate_up_act_mixed(p.gate_dtype, p.up_dtype, stream_->handle(),
-                                                     static_cast<const float*>(x.native_handle()), x_q8_ptr,
-                                                     top_ids,
-                                                     static_cast<const uint8_t*>(gate_exps.native_handle()),
-                                                     static_cast<const uint8_t*>(up_exps.native_handle()),
-                                                     act_ptr, p.M, p.H, p.FF, p.top_k, p.gelu)) {
-        // Fused zero-smem mixed-dtype Gate+Up+Activation!
-    } else {
-        // Mixed-quant MoE layer (e.g. gate=IQ3_XXS, up=IQ4_XS/Q4_K): stays 100% on GPU!
-        const std::size_t alloc_gt = (p.M <= 12u)
-            ? std::max<std::size_t>(act_bytes, static_cast<std::size_t>(12u) * p.top_k * p.FF * sizeof(float))
-            : act_bytes;
-        if (Status st = ensure_dev_buf(moe_gate_tmp_, act_bytes, alloc_gt); !st) return st;
-        auto* g_ptr = static_cast<float*>(moe_gate_tmp_->native_handle());
-        if (!si::gpu::launch_moe_single_proj(p.gate_dtype, stream_->handle(),
-                                             static_cast<const float*>(x.native_handle()), x_q8_ptr,
-                                             top_ids,
-                                             static_cast<const uint8_t*>(gate_exps.native_handle()),
-                                             g_ptr, nullptr, p.M, p.H, p.FF, p.top_k, false, false)) {
-            return Status::unimplemented("cuda op_moe_fused_ffn unsupported gate dtype");
-        }
-        st = check_launch();
-        if (!st) return st;
-        if (!si::gpu::launch_moe_single_proj(p.up_dtype, stream_->handle(),
-                                             static_cast<const float*>(x.native_handle()), x_q8_ptr,
-                                             top_ids,
-                                             static_cast<const uint8_t*>(up_exps.native_handle()),
-                                             act_ptr, g_ptr, p.M, p.H, p.FF, p.top_k, true, p.gelu)) {
-            return Status::unimplemented("cuda op_moe_fused_ffn unsupported up dtype");
-        }
-    }
-    st = check_launch();
-    if (!st) return st;
-
-    if (!did_small_dedup) {
-        if (act_q8_ptr && !did_fused_mxfp4_up_q8) {
-            const uint32_t slabs = p.M * p.top_k * (p.FF >> 5u);
-            si::gpu::k_quantize_q8_1<<<(slabs + 3u) / 4u, 128u, 0, stream_->handle()>>>(
-                act_ptr, act_q8_ptr, slabs);
-        }
-
-        if (!si::gpu::launch_moe_down_reduce(p.down_dtype, stream_->handle(),
-                                             act_ptr, act_q8_ptr, top_ids, top_w,
-                                             static_cast<const uint8_t*>(down_exps.native_handle()),
-                                             static_cast<float*>(out.native_handle()),
-                                             p.M, p.H, p.FF, p.top_k)) {
-            return Status::unimplemented("cuda op_moe_fused_ffn unsupported down dtype");
-        }
-        st = check_launch();
-        if (!st) return st;
-    }
-    } // end else (!can_grouped)
-
-    if (want_shexp && x_q8_ptr) {
-        const std::size_t sa_bytes = static_cast<std::size_t>(p.M) * p.shexp_ff * sizeof(float);
-        const std::size_t alloc_sa = (p.M <= 12u)
-            ? std::max<std::size_t>(sa_bytes, static_cast<std::size_t>(12u) * p.shexp_ff * sizeof(float))
-            : sa_bytes;
-        if (Status st = ensure_dev_buf(shexp_act_, sa_bytes, alloc_sa); !st) return st;
-        if (Status st = ensure_dev_buf(shexp_scale_, 64u); !st) return st;
-        auto* sa_ptr = static_cast<float*>(shexp_act_->native_handle());
-        auto* sc_ptr = static_cast<float*>(shexp_scale_->native_handle());
-        const std::size_t gu_rb = dtype_nbytes(DType::Q8_0, p.H);
-        const std::size_t dn_rb = dtype_nbytes(DType::Q8_0, p.shexp_ff);
-        if (p.M == 1u) {
-            si::gpu::k_shexp_gu_silu_sg_q8_0_m1<<<((p.shexp_ff + 1u) / 2u) + 1u, 64u, 0, stream_->handle()>>>(
-                x_q8_ptr, static_cast<const float*>(x.native_handle()),
-                static_cast<const uint8_t*>(shexp_gate->native_handle()),
-                static_cast<const uint8_t*>(shexp_up->native_handle()),
-                shexp_gate_inp ? static_cast<const float*>(shexp_gate_inp->native_handle()) : nullptr,
-                sa_ptr, sc_ptr, p.H, p.shexp_ff, gu_rb, p.gelu ? 1u : 0u);
-            st = check_launch();
-            if (!st) return st;
-            si::gpu::k_shexp_down_add_q8_0_m1<<<(p.H + 7u) / 8u, 256u, 0, stream_->handle()>>>(
-                sa_ptr, sc_ptr, static_cast<const uint8_t*>(shexp_down->native_handle()),
-                static_cast<float*>(out.native_handle()), p.H, p.shexp_ff, dn_rb);
-            return check_launch();
-        }
-        auto launch_sh_mb = [&]<uint32_t MB>() -> Status {
-            si::gpu::k_shexp_gu_silu_sg_q8_0_mb<MB><<<((p.shexp_ff + 1u) / 2u) + 1u, 64u, 0, stream_->handle()>>>(
-                x_q8_ptr, static_cast<const float*>(x.native_handle()),
-                static_cast<const uint8_t*>(shexp_gate->native_handle()),
-                static_cast<const uint8_t*>(shexp_up->native_handle()),
-                shexp_gate_inp ? static_cast<const float*>(shexp_gate_inp->native_handle()) : nullptr,
-                sa_ptr, sc_ptr, p.H, p.shexp_ff, gu_rb, p.gelu ? 1u : 0u);
-            Status s1 = check_launch();
-            if (!s1) return s1;
-            if (p.shexp_ff <= p.H && (p.shexp_ff & 31u) == 0u) {
-                const uint32_t sa_slabs = MB * (p.shexp_ff >> 5u);
-                const std::size_t sa_q8_b = static_cast<std::size_t>(sa_slabs) * sizeof(RadGgmlQ8_1);
-                RadGgmlQ8_1* sa_q8_ptr = (q8_act_ && q8_act_->size_bytes() >= sa_q8_b)
-                    ? static_cast<RadGgmlQ8_1*>(q8_act_->native_handle()) : x_q8_ptr;
-                if (sa_q8_ptr == static_cast<RadGgmlQ8_1*>(q8_preq_buf_ ? q8_preq_buf_->native_handle() : nullptr)) {
-                    q8_preq_invalidate_all();
-                }
-                si::gpu::k_quantize_q8_1<<<(sa_slabs + 3u) / 4u, 128u, 0, stream_->handle()>>>(
-                    sa_ptr, sa_q8_ptr, sa_slabs);
-                si::gpu::k_shexp_down_add_q8_0_preq_mb<MB><<<(p.H + 3u) / 4u, 128u, 0, stream_->handle()>>>(
-                    sa_q8_ptr, sc_ptr, static_cast<const uint8_t*>(shexp_down->native_handle()),
-                    static_cast<float*>(out.native_handle()), p.H, p.shexp_ff, dn_rb);
-            } else {
-                si::gpu::k_shexp_down_add_q8_0_mb<MB><<<(p.H + 7u) / 8u, 256u, 0, stream_->handle()>>>(
-                    sa_ptr, sc_ptr, static_cast<const uint8_t*>(shexp_down->native_handle()),
-                    static_cast<float*>(out.native_handle()), p.H, p.shexp_ff, dn_rb);
-            }
-            return check_launch();
-        };
-        return dispatch_const_range<2u, 12u>(p.M, launch_sh_mb);
+    if (want_shexp && !shexp_handled && x_q8_ptr) {
+        return run_moe_shexp_tail(x, out, p, shexp_gate, shexp_up, shexp_down, shexp_gate_inp, x_q8_ptr);
     }
     return Status::ok();
 }
@@ -2676,16 +2638,31 @@ bool CudaDevice::ensure_nvfp4_lt_scratch(uint32_t M_pad, uint32_t K, std::size_t
            (c_pad_b == 0u || (nvfp4_c_pad_ && nvfp4_c_pad_->size_bytes() >= c_pad_b));
 }
 
+bool CudaDevice::ensure_nvfp4_ab_scratch(uint32_t M_pad, uint32_t N_pad, uint32_t K,
+                                         bool need_pad, std::size_t ws_bytes) {
+    const std::size_t a_fp4_b = (static_cast<std::size_t>(M_pad) * K) >> 1u;
+    const std::size_t b_fp4_b = (static_cast<std::size_t>(N_pad) * K) >> 1u;
+    const std::size_t a_sf_b  = si::gpu::nvfp4_sf_bytes(M_pad, K);
+    const std::size_t b_sf_b  = si::gpu::nvfp4_sf_bytes(N_pad, K);
+    ensure_dev_buf_opt(nvfp4_a_, a_fp4_b);
+    ensure_dev_buf_opt(nvfp4_a_sf_, a_sf_b);
+    ensure_dev_buf_opt(nvfp4_b_, b_fp4_b);
+    ensure_dev_buf_opt(nvfp4_b_sf_, b_sf_b);
+    ensure_dev_buf_opt(cublaslt_ws_, ws_bytes);
+    if (need_pad) {
+        ensure_dev_buf_opt(nvfp4_c_pad_, static_cast<std::size_t>(M_pad) * N_pad * sizeof(float));
+    }
+    return nvfp4_a_ && nvfp4_a_sf_ && nvfp4_b_ && nvfp4_b_sf_ && cublaslt_ws_ &&
+           (!need_pad || nvfp4_c_pad_);
+}
+
 CudaDevice::Nvfp4Plan* CudaDevice::get_or_create_nvfp4_plan(uint32_t M_pad, uint32_t N_pad, uint32_t K,
                                     bool c_is_f16,
                                     const void* a_mat, const void* a_sc_ptr,
                                     const void* b_mat, const void* b_sc_ptr,
                                     void* c_mat, std::size_t ws_bytes,
                                     bool can_autotune) {
-    const uint64_t key = (c_is_f16 ? (1ULL << 63) : 0ULL) |
-                         (static_cast<uint64_t>(M_pad) << 40) |
-                         (static_cast<uint64_t>(N_pad) << 20) |
-                         static_cast<uint64_t>(K);
+    const uint64_t key = nvfp4_plan_key(M_pad, N_pad, K, c_is_f16);
     if (auto it = nvfp4_plan_cache_.find(key); it != nvfp4_plan_cache_.end()) {
         return &it->second;
     }
@@ -2707,10 +2684,7 @@ CudaDevice::Nvfp4Plan* CudaDevice::get_or_create_nvfp4_plan(uint32_t M_pad, uint
         if (cublasLtMatrixLayoutCreate(&plan.layA, CUDA_R_4F_E2M1, K, N_pad, K) == CUBLAS_STATUS_SUCCESS &&
             cublasLtMatrixLayoutCreate(&plan.layB, CUDA_R_4F_E2M1, K, M_pad, K) == CUBLAS_STATUS_SUCCESS &&
             cublasLtMatrixLayoutCreate(&plan.layC, c_type, N_pad, M_pad, N_pad) == CUBLAS_STATUS_SUCCESS) {
-            const uint64_t akey = (c_is_f16 ? (1ULL << 63) : 0ULL) |
-                                  (static_cast<uint64_t>(nvfp4_m_bucket(M_pad)) << 40) |
-                                  (static_cast<uint64_t>(N_pad) << 20) |
-                                  static_cast<uint64_t>(K);
+            const uint64_t akey = nvfp4_plan_key(nvfp4_m_bucket(M_pad), N_pad, K, c_is_f16);
             if (auto ait = nvfp4_algo_cache_.find(akey); ait != nvfp4_algo_cache_.end()) {
                 plan.algo = ait->second;
                 plan.valid = true;
