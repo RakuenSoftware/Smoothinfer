@@ -4,8 +4,9 @@
 #extension GL_EXT_integer_dot_product : require
 
 // Grouped-by-Expert Hardware DP4A Down-Proj (IQ3_XXS / IQ4_XS / Q8_0):
-// - Unpacks each Down weight row unit ONCE and reuses it across up to 4 slots sharing the same expert!
-// - 2 output rows per subgroup (8 float accumulators -> 0 spills on Gen12), writes weighted TmpOut[slot * H + n].
+// - Unpacks each Down weight row unit ONCE and reuses it across up to 8 slots sharing the same expert!
+// - 2 output rows per subgroup (16 float accumulators -> top-down scheduled, 0 spills on Gen12),
+//   writing weighted TmpOut[slot * H + n].
 layout(local_size_x = 32, local_size_x_id = 1, local_size_y = 4, local_size_y_id = 4, local_size_z = 1) in;
 layout(constant_id = 2) const uint SPEC_DOWN_DT = 0u;
 
@@ -28,6 +29,9 @@ shared uint  sKsign[32];
 shared uint  sIq4Pair[256];
 shared uvec4 sActQ[128];
 shared float sActD[64];
+shared uint  sSlot[8];
+shared uint  sBase[8];
+shared float sTopW[8];
 
 #define SI_VK_MOE_QUANT_UNIT
 #define SI_VK_MOE_DP4A_UNIT
@@ -39,9 +43,24 @@ void main() {
     const uint down_dt = (SPEC_DOWN_DT != 0u) ? SPEC_DOWN_DT : pc.down_dt;
     uint lane = gl_LocalInvocationID.x;
     uint ly   = gl_LocalInvocationID.y;
+    uint tid  = ly * gl_WorkGroupSize.x + lane;
+
+    uint tb      = gl_WorkGroupID.y * 10u;
+    uint eid     = TaskBuf[tb + 0u];
+    uint cnt     = TaskBuf[tb + 1u];
+    uint n_units = pc.FF >> 5u;
+
+    if (tid < 8u) {
+        uint sl = (tid < cnt) ? TaskBuf[tb + 2u + tid] : 0u;
+        sSlot[tid] = sl;
+        sBase[tid] = sl * n_units;
+        sTopW[tid] = (tid < cnt) ? TopW[sl] : 0.0;
+    }
+
     const bool need_iq3 = (down_dt == 22u);
     const bool need_iq4 = (down_dt == 16u);
-    SI_LOAD_DP4A_MOE_LUTS(need_iq3, need_iq4, lane, ly);
+    SI_LOAD_DP4A_MOE_LUTS_NOBARRIER(need_iq3, need_iq4, lane, ly);
+    barrier();
 
     uint n0 = (gl_WorkGroupID.x * gl_WorkGroupSize.y + ly) * 2u;
     bool row_ok = (n0 < pc.H);
@@ -50,45 +69,31 @@ void main() {
     if (!use_slm && !row_ok) return;
     uint n0_s = row_ok ? n0 : (pc.H - 1u);
 
-    uint tb  = gl_WorkGroupID.y * 6u;
-    uint eid = TaskBuf[tb + 0u];
-    uint cnt = TaskBuf[tb + 1u];
-    uint s0  = TaskBuf[tb + 2u];
-    uint s1  = TaskBuf[tb + 3u];
-    uint s2  = TaskBuf[tb + 4u];
-    uint s3  = TaskBuf[tb + 5u];
-
-    uint n_units = pc.FF >> 5u;
-    uint ad0 = s0 * n_units;
-    uint ad1 = s1 * n_units;
-    uint ad2 = s2 * n_units;
-    uint ad3 = s3 * n_units;
-
     uint d_rb  = quant_row_bytes(down_dt, pc.FF);
     uint base0 = (eid * pc.H + n0_s) * d_rb;
     uint base1 = has1 ? (base0 + d_rb) : base0;
 
     float a0_0 = 0.0, a0_1 = 0.0, a0_2 = 0.0, a0_3 = 0.0;
+    float a0_4 = 0.0, a0_5 = 0.0, a0_6 = 0.0, a0_7 = 0.0;
     float a1_0 = 0.0, a1_1 = 0.0, a1_2 = 0.0, a1_3 = 0.0;
+    float a1_4 = 0.0, a1_5 = 0.0, a1_6 = 0.0, a1_7 = 0.0;
 
     if (use_slm) {
-        for (uint ubase = 0u; ubase < n_units; ubase += 16u) {
-            SI_VK_DP4A_LOAD_SLM4(ActQ4, ActD, sActQ, sActD, lane, ly, cnt, ubase, n_units, ad0, ad1, ad2, ad3);
+        for (uint ubase = 0u; ubase < n_units; ubase += 8u) {
+            SI_VK_DP4A_LOAD_SLM8(ActQ4, ActD, sActQ, sActD, sBase, lane, ly, cnt, ubase, n_units);
             if (row_ok) {
-                for (uint sub = 0u; sub < 16u; sub += 8u) {
-                    uint ul = sub + lane;
-                    uint unit = ubase + ul;
-                    if (unit < n_units) {
-                        uvec4 wa0, wa1, wb0, wb1;
-                        float dwa, dwb;
-                        unpack_down_dp4a(down_dt, base0, unit, wa0, wa1, dwa);
-                        unpack_down_dp4a(down_dt, base1, unit, wb0, wb1, dwb);
-                        SI_VK_DP4A_ACCUM4_PAIR_SLM(sActQ, sActD, wa0, wa1, dwa, wb0, wb1, dwb, ul, cnt,
-                                                   a0_0, a0_1, a0_2, a0_3, a1_0, a1_1, a1_2, a1_3);
-                    }
+                uint unit = ubase + lane;
+                if (unit < n_units) {
+                    uvec4 wa0, wa1, wb0, wb1;
+                    float dwa, dwb;
+                    unpack_down_dp4a(down_dt, base0, unit, wa0, wa1, dwa);
+                    unpack_down_dp4a(down_dt, base1, unit, wb0, wb1, dwb);
+                    SI_VK_DP4A_ACCUM8_PAIR_SLM(sActQ, sActD, wa0, wa1, dwa, wb0, wb1, dwb, lane, cnt,
+                                               a0_0, a0_1, a0_2, a0_3, a0_4, a0_5, a0_6, a0_7,
+                                               a1_0, a1_1, a1_2, a1_3, a1_4, a1_5, a1_6, a1_7);
                 }
             }
-            if (ubase + 16u < n_units) barrier();
+            if (ubase + 8u < n_units) barrier();
         }
     } else {
         for (uint unit = lane; unit < n_units; unit += gl_WorkGroupSize.x) {
@@ -96,46 +101,41 @@ void main() {
             float dwa, dwb;
             unpack_down_dp4a(down_dt, base0, unit, wa0, wa1, dwa);
             unpack_down_dp4a(down_dt, base1, unit, wb0, wb1, dwb);
-            SI_VK_DP4A_ACCUM4_PAIR(ActQ4, ActD, wa0, wa1, dwa, wb0, wb1, dwb, unit, cnt,
-                                   ad0, ad1, ad2, ad3, a0_0, a0_1, a0_2, a0_3, a1_0, a1_1, a1_2, a1_3);
+            SI_VK_DP4A_ACCUM8_PAIR(ActQ4, ActD, sBase, wa0, wa1, dwa, wb0, wb1, dwb, unit, cnt,
+                                   a0_0, a0_1, a0_2, a0_3, a0_4, a0_5, a0_6, a0_7,
+                                   a1_0, a1_1, a1_2, a1_3, a1_4, a1_5, a1_6, a1_7);
         }
     }
     if (!row_ok) return;
 
-    {
-        float r0 = subgroupAdd(a0_0) * TopW[s0];
-        float r1 = subgroupAdd(a1_0) * TopW[s0];
-        if (lane == 0u) {
-            uint o = s0 * pc.H + n0;
-            TmpOut[o] = r0;
-            if (has1) TmpOut[o + 1u] = r1;
-        }
-    }
+#define EMIT_DN(K_IDX, A0, A1) do { \
+    float _tw = sTopW[(K_IDX)]; \
+    float _r0 = subgroupAdd((A0)) * _tw; \
+    float _r1 = subgroupAdd((A1)) * _tw; \
+    if (lane == 0u) { \
+        uint _o = sSlot[(K_IDX)] * pc.H + n0; \
+        TmpOut[_o] = _r0; \
+        if (has1) TmpOut[_o + 1u] = _r1; \
+    } \
+} while (false)
+
+    EMIT_DN(0u, a0_0, a1_0);
     if (cnt > 1u) {
-        float r0 = subgroupAdd(a0_1) * TopW[s1];
-        float r1 = subgroupAdd(a1_1) * TopW[s1];
-        if (lane == 0u) {
-            uint o = s1 * pc.H + n0;
-            TmpOut[o] = r0;
-            if (has1) TmpOut[o + 1u] = r1;
+        EMIT_DN(1u, a0_1, a1_1);
+        if (cnt > 2u) {
+            EMIT_DN(2u, a0_2, a1_2);
+            if (cnt > 3u) EMIT_DN(3u, a0_3, a1_3);
         }
     }
-    if (cnt > 2u) {
-        float r0 = subgroupAdd(a0_2) * TopW[s2];
-        float r1 = subgroupAdd(a1_2) * TopW[s2];
-        if (lane == 0u) {
-            uint o = s2 * pc.H + n0;
-            TmpOut[o] = r0;
-            if (has1) TmpOut[o + 1u] = r1;
+    if (cnt > 4u) {
+        EMIT_DN(4u, a0_4, a1_4);
+        if (cnt > 5u) {
+            EMIT_DN(5u, a0_5, a1_5);
+            if (cnt > 6u) {
+                EMIT_DN(6u, a0_6, a1_6);
+                if (cnt > 7u) EMIT_DN(7u, a0_7, a1_7);
+            }
         }
     }
-    if (cnt > 3u) {
-        float r0 = subgroupAdd(a0_3) * TopW[s3];
-        float r1 = subgroupAdd(a1_3) * TopW[s3];
-        if (lane == 0u) {
-            uint o = s3 * pc.H + n0;
-            TmpOut[o] = r0;
-            if (has1) TmpOut[o + 1u] = r1;
-        }
-    }
+#undef EMIT_DN
 }

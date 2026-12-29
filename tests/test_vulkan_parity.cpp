@@ -969,22 +969,26 @@ int main() {
         }
     }
 
-        // Grouped-by-expert DP4A MoE prefill parity (M=17, E=6, K=3 -> experts with cnt=1..4 & >4 multi-task splits,
-        // plus preselected_topk with masked eid=-1, testing both IQ3_XXS+IQ4_XS and Q8_0, gelu=0/1, acc=0/1).
-        for (int tc = 0; tc < 3; ++tc) {
-            const uint32_t Mg = (tc == 0) ? 17u : ((tc == 1) ? 13u : 9u);
-            const uint32_t Hg = 256u, FFg = 256u, Eg = 6u, Kg = 3u;
-            const bool is_q8 = (tc == 1);
-            const bool is_masked = (tc == 2);
-            const bool use_gelu = (tc == 1);
-            const bool acc_out = (tc != 0);
+        // Grouped-by-expert DP4A MoE prefill parity (batch-8 tasks: cnt=1..8 & >8 multi-task splits,
+        // preselected_topk with masked eid=-1, mixed IQ3_XXS gate + IQ4_XS up/down, and non-mult-32 Q8_0 rows).
+        for (int tc = 0; tc < 5; ++tc) {
+            const uint32_t Mg  = (tc == 0) ? 17u : ((tc == 1 || tc == 3) ? 13u : ((tc == 4) ? 11u : 9u));
+            const uint32_t Hg  = (tc == 4) ? 352u : 256u;
+            const uint32_t FFg = (tc == 4) ? 288u : 256u;
+            const uint32_t Eg = 6u, Kg = 3u;
+            const bool is_q8 = (tc == 1 || tc == 4);
+            const bool is_masked = (tc == 2 || tc == 3);
+            const bool use_gelu = (tc == 1 || tc == 3);
+            const bool acc_out = (tc != 0 && tc != 4);
             const si::DType gdt = is_q8 ? si::DType::Q8_0 : si::DType::IQ3_XXS;
+            const si::DType udt = is_q8 ? si::DType::Q8_0 : ((tc == 3) ? si::DType::IQ4_XS : si::DType::IQ3_XXS);
             const si::DType ddt = is_q8 ? si::DType::Q8_0 : si::DType::IQ4_XS;
             auto hx = make_random(Mg * Hg, 1101u + static_cast<uint32_t>(tc));
             auto ho0 = make_random(Mg * Hg, 1102u + static_cast<uint32_t>(tc));
             const std::size_t g_eb = static_cast<std::size_t>(FFg) * si::dtype_nbytes(gdt, Hg);
+            const std::size_t u_eb = static_cast<std::size_t>(FFg) * si::dtype_nbytes(udt, Hg);
             const std::size_t d_eb = static_cast<std::size_t>(Hg) * si::dtype_nbytes(ddt, FFg);
-            std::vector<uint8_t> hg(Eg * g_eb), hu(Eg * g_eb), hd(Eg * d_eb);
+            std::vector<uint8_t> hg(Eg * g_eb), hu(Eg * u_eb), hd(Eg * d_eb);
             for (uint32_t e = 0u; e < Eg; ++e) {
                 auto fg = make_random(FFg * Hg, 1200u + e * 3u + static_cast<uint32_t>(tc));
                 auto fu = make_random(FFg * Hg, 1201u + e * 3u + static_cast<uint32_t>(tc));
@@ -992,7 +996,7 @@ int main() {
                 if (is_q8) {
                     for (uint32_t r = 0u; r < FFg; ++r) {
                         si::quantize_row_q8_0(fg.data() + r * Hg, hg.data() + e * g_eb + r * si::dtype_nbytes(gdt, Hg), Hg);
-                        si::quantize_row_q8_0(fu.data() + r * Hg, hu.data() + e * g_eb + r * si::dtype_nbytes(gdt, Hg), Hg);
+                        si::quantize_row_q8_0(fu.data() + r * Hg, hu.data() + e * u_eb + r * si::dtype_nbytes(udt, Hg), Hg);
                     }
                     for (uint32_t r = 0u; r < Hg; ++r) {
                         si::quantize_row_q8_0(fd.data() + r * FFg, hd.data() + e * d_eb + r * si::dtype_nbytes(ddt, FFg), FFg);
@@ -1000,12 +1004,14 @@ int main() {
                 } else {
                     for (std::size_t i = 0; i < g_eb; ++i) {
                         hg[e * g_eb + i] = static_cast<uint8_t>((e * 53u + i * 17u + 11u) & 0xFFu);
-                        hu[e * g_eb + i] = static_cast<uint8_t>((e * 41u + i * 29u + 7u) & 0xFFu);
+                    }
+                    for (std::size_t i = 0; i < u_eb; ++i) {
+                        hu[e * u_eb + i] = static_cast<uint8_t>((e * 41u + i * 29u + 7u) & 0xFFu);
                     }
                     const uint16_t d16 = si::f32_to_f16(0.015f);
                     for (uint32_t r = 0u; r < FFg; ++r) {
                         std::memcpy(hg.data() + e * g_eb + r * si::dtype_nbytes(gdt, Hg), &d16, 2);
-                        std::memcpy(hu.data() + e * g_eb + r * si::dtype_nbytes(gdt, Hg), &d16, 2);
+                        std::memcpy(hu.data() + e * u_eb + r * si::dtype_nbytes(udt, Hg), &d16, 2);
                     }
                     for (std::size_t i = 0; i < d_eb; ++i) {
                         hd[e * d_eb + i] = static_cast<uint8_t>((e * 67u + i * 23u + 13u) & 0xFFu);
@@ -1031,7 +1037,7 @@ int main() {
             si::MoeFusedParams mp{
                 .M = Mg, .H = Hg, .FF = FFg, .num_experts = Eg, .top_k = Kg,
                 .norm_topk_prob = !is_masked, .gelu = use_gelu,
-                .gate_dtype = gdt, .up_dtype = gdt, .down_dtype = ddt,
+                .gate_dtype = gdt, .up_dtype = udt, .down_dtype = ddt,
                 .preselected_topk = is_masked, .accumulate_out = acc_out
             };
             if (is_masked) {
@@ -1039,9 +1045,16 @@ int main() {
                 std::vector<int32_t> tids(Mg * Kg);
                 std::vector<float> tw(Mg * Kg);
                 for (uint32_t m = 0u; m < Mg; ++m) {
-                    tids[m * Kg + 0u] = (m == 4u) ? -1 : 0;                  // expert 0 gets 8 tokens (2 tasks of 4)
-                    tids[m * Kg + 1u] = (m % 3u == 0u) ? -1 : int32_t((m % 4u) + 1u);
-                    tids[m * Kg + 2u] = (m == 0u) ? 5 : -1;                  // expert 5 gets 1 token
+                    if (tc == 3) {
+                        // Batch-8 boundary stress: exp 0 = 11 tokens (8+3), exp 1 = 7 tokens, exp 2 = 5 tokens, exp 5 = 1 token.
+                        tids[m * Kg + 0u] = (m == 4u || m == 9u) ? -1 : 0;
+                        tids[m * Kg + 1u] = (m < 7u) ? 1 : ((m < 12u) ? 2 : -1);
+                        tids[m * Kg + 2u] = (m == 0u) ? 5 : ((m == 3u || m == 8u) ? 3 : -1);
+                    } else {
+                        tids[m * Kg + 0u] = (m == 4u) ? -1 : 0;              // expert 0 gets 8 tokens (exact batch-8)
+                        tids[m * Kg + 1u] = (m % 3u == 0u) ? -1 : int32_t((m % 4u) + 1u);
+                        tids[m * Kg + 2u] = (m == 0u) ? 5 : -1;              // expert 5 gets 1 token
+                    }
                     tw[m * Kg + 0u] = 0.5f; tw[m * Kg + 1u] = 0.35f; tw[m * Kg + 2u] = 0.15f;
                 }
                 auto ci = *cpu->allocate(tids.size() * 4), cw = *cpu->allocate(tw.size() * 4);

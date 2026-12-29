@@ -664,17 +664,20 @@ void unpack_iq4_pair_dp4a(uint q, out uint wlo, out uint whi) {
     whi = (lo01_hi01 >> 16u) | (lo23_hi23 & 0xFFFF0000u);
 }
 
+#define SI_LOAD_DP4A_MOE_LUTS_NOBARRIER(NEED_IQ3, NEED_IQ4, LANE, LY) \
+    if ((NEED_IQ3) || (NEED_IQ4)) { \
+        uint _ltid = (LY) * gl_WorkGroupSize.x + (LANE); \
+        uint _lwgn = gl_WorkGroupSize.x * gl_WorkGroupSize.y; \
+        for (uint _li = _ltid; _li < 256u; _li += _lwgn) { \
+            if (NEED_IQ3) sGrid[_li] = LUT[3616u + _li]; \
+            if (NEED_IQ4) sIq4Pair[_li] = LUT[8480u + _li]; \
+        } \
+        if ((NEED_IQ3) && _ltid < 32u) sKsign[_ltid] = LUT[_ltid]; \
+    }
+
 #define SI_LOAD_DP4A_MOE_LUTS(NEED_IQ3, NEED_IQ4, LANE, LY) \
     if ((NEED_IQ3) || (NEED_IQ4)) { \
-        uint tid = (LY) * gl_WorkGroupSize.x + (LANE); \
-        uint wg_n = gl_WorkGroupSize.x * gl_WorkGroupSize.y; \
-        if (NEED_IQ3) { \
-            for (uint i = tid; i < 256u; i += wg_n) sGrid[i] = LUT[3616u + i]; \
-            if (tid < 32u) sKsign[tid] = LUT[tid]; \
-        } \
-        if (NEED_IQ4) { \
-            for (uint i = tid; i < 256u; i += wg_n) sIq4Pair[i] = LUT[8480u + i]; \
-        } \
+        SI_LOAD_DP4A_MOE_LUTS_NOBARRIER(NEED_IQ3, NEED_IQ4, LANE, LY); \
         barrier(); \
     }
 
@@ -746,78 +749,85 @@ float FN_NAME(uint dt, uint row_base, uint unit, uvec4 av0, uvec4 av1, float da)
     return float(dp4a_blk(_w0, _w1, av0, av1)) * (_dw * da); \
 }
 
-// 2-superblock (16-unit) cooperative SIMD8 SLM loader for grouped DP4A MoE (128 uvec4 + 64 floats = 2.25 KB):
-// Cuts global Xq4/ActQ4 loads 8x-16x and halves workgroup barriers (FF=512 down needs only 1 barrier total!).
-#define SI_VK_DP4A_LOAD_SLM4(AQ4, AD, SXQ, SXD, LANE, LY, CNT, UBASE, N_UNITS, B0, B1, B2, B3) do { \
+// 1-superblock (8-unit) x 8-token cooperative SIMD8 SLM loader for grouped DP4A MoE (128 uvec4 + 64 floats = 2.25 KB):
+// With 128 threads/WG (16xSIMD8), loads all up-to-8 tokens in <= 1 uvec4 load per thread!
+#define SI_VK_DP4A_LOAD_SLM8(AQ4, AD, SXQ, SXD, SBASE, LANE, LY, CNT, UBASE, N_UNITS) do { \
     uint _tid  = (LY) * 8u + (LANE); \
     uint _wgn  = gl_WorkGroupSize.y * 8u; \
-    uint _ulen = min(16u, (N_UNITS) - (UBASE)); \
-    uint _nvec = (CNT) * 32u; \
+    uint _ulen = min(8u, (N_UNITS) - (UBASE)); \
+    uint _nvec = (CNT) * 16u; \
     for (uint _idx = _tid; _idx < _nvec; _idx += _wgn) { \
-        uint _tk = _idx >> 5u; \
-        uint _u  = (_idx >> 1u) & 15u; \
-        uint _h  = _idx & 1u; \
+        uint _tk = _idx >> 4u; \
+        uint _h  = (_idx >> 3u) & 1u; \
+        uint _u  = _idx & 7u; \
         if (_u < _ulen) { \
-            uint _tb = (_tk == 0u) ? (B0) : ((_tk == 1u) ? (B1) : ((_tk == 2u) ? (B2) : (B3))); \
-            uint _gu = (UBASE) + _u; \
-            (SXQ)[_idx] = (AQ4)[((_tb + _gu) << 1u) + _h]; \
-            if (_h == 0u) (SXD)[(_tk << 4u) + _u] = (AD)[_tb + _gu]; \
+            uint _gu = (SBASE)[_tk] + (UBASE) + _u; \
+            (SXQ)[_idx] = (AQ4)[(_gu << 1u) + _h]; \
+            if (_h == 0u) (SXD)[(_tk << 3u) + _u] = (AD)[_gu]; \
         } \
     } \
     barrier(); \
 } while (false)
 
-#define SI_VK_DP4A_ACCUM4_PAIR_SLM(SXQ, SXD, WA0, WA1, DWA, WB0, WB1, DWB, UL, CNT, AA0, AA1, AA2, AA3, AB0, AB1, AB2, AB3) do { \
-    { \
-        uint _q0 = (UL) << 1u; \
-        uvec4 _x0 = (SXQ)[_q0], _x1 = (SXQ)[_q0 + 1u]; float _da = (SXD)[(UL)]; \
-        (AA0) = fma(float(dp4a_blk((WA0), (WA1), _x0, _x1)), (DWA) * _da, (AA0)); \
-        (AB0) = fma(float(dp4a_blk((WB0), (WB1), _x0, _x1)), (DWB) * _da, (AB0)); \
-    } \
+#define SI_VK_DP4A_ACCUM1_SLM(SXQ, SXD, WA0, WA1, DWA, WB0, WB1, DWB, UL, TK, AA, AB) do { \
+    uint _qk = ((TK) << 4u) + (UL); \
+    uvec4 _x0 = (SXQ)[_qk]; \
+    int _sa = dp4a_half((WA0), _x0); \
+    int _sb = dp4a_half((WB0), _x0); \
+    uvec4 _x1 = (SXQ)[_qk + 8u]; \
+    _sa += dp4a_half((WA1), _x1); \
+    _sb += dp4a_half((WB1), _x1); \
+    float _da = (SXD)[((TK) << 3u) + (UL)]; \
+    (AA) = fma(float(_sa), (DWA) * _da, (AA)); \
+    (AB) = fma(float(_sb), (DWB) * _da, (AB)); \
+} while (false)
+
+#define SI_VK_DP4A_ACCUM8_PAIR_SLM(SXQ, SXD, WA0, WA1, DWA, WB0, WB1, DWB, UL, CNT, AA0, AA1, AA2, AA3, AA4, AA5, AA6, AA7, AB0, AB1, AB2, AB3, AB4, AB5, AB6, AB7) do { \
+    SI_VK_DP4A_ACCUM1_SLM(SXQ, SXD, WA0, WA1, DWA, WB0, WB1, DWB, UL, 0u, AA0, AB0); \
     if ((CNT) > 1u) { \
-        uint _q1 = 32u + ((UL) << 1u); \
-        uvec4 _x0 = (SXQ)[_q1], _x1 = (SXQ)[_q1 + 1u]; float _da = (SXD)[16u + (UL)]; \
-        (AA1) = fma(float(dp4a_blk((WA0), (WA1), _x0, _x1)), (DWA) * _da, (AA1)); \
-        (AB1) = fma(float(dp4a_blk((WB0), (WB1), _x0, _x1)), (DWB) * _da, (AB1)); \
+        SI_VK_DP4A_ACCUM1_SLM(SXQ, SXD, WA0, WA1, DWA, WB0, WB1, DWB, UL, 1u, AA1, AB1); \
+        if ((CNT) > 2u) { \
+            SI_VK_DP4A_ACCUM1_SLM(SXQ, SXD, WA0, WA1, DWA, WB0, WB1, DWB, UL, 2u, AA2, AB2); \
+            if ((CNT) > 3u) SI_VK_DP4A_ACCUM1_SLM(SXQ, SXD, WA0, WA1, DWA, WB0, WB1, DWB, UL, 3u, AA3, AB3); \
+        } \
     } \
-    if ((CNT) > 2u) { \
-        uint _q2 = 64u + ((UL) << 1u); \
-        uvec4 _x0 = (SXQ)[_q2], _x1 = (SXQ)[_q2 + 1u]; float _da = (SXD)[32u + (UL)]; \
-        (AA2) = fma(float(dp4a_blk((WA0), (WA1), _x0, _x1)), (DWA) * _da, (AA2)); \
-        (AB2) = fma(float(dp4a_blk((WB0), (WB1), _x0, _x1)), (DWB) * _da, (AB2)); \
-    } \
-    if ((CNT) > 3u) { \
-        uint _q3 = 96u + ((UL) << 1u); \
-        uvec4 _x0 = (SXQ)[_q3], _x1 = (SXQ)[_q3 + 1u]; float _da = (SXD)[48u + (UL)]; \
-        (AA3) = fma(float(dp4a_blk((WA0), (WA1), _x0, _x1)), (DWA) * _da, (AA3)); \
-        (AB3) = fma(float(dp4a_blk((WB0), (WB1), _x0, _x1)), (DWB) * _da, (AB3)); \
+    if ((CNT) > 4u) { \
+        SI_VK_DP4A_ACCUM1_SLM(SXQ, SXD, WA0, WA1, DWA, WB0, WB1, DWB, UL, 4u, AA4, AB4); \
+        if ((CNT) > 5u) { \
+            SI_VK_DP4A_ACCUM1_SLM(SXQ, SXD, WA0, WA1, DWA, WB0, WB1, DWB, UL, 5u, AA5, AB5); \
+            if ((CNT) > 6u) { \
+                SI_VK_DP4A_ACCUM1_SLM(SXQ, SXD, WA0, WA1, DWA, WB0, WB1, DWB, UL, 6u, AA6, AB6); \
+                if ((CNT) > 7u) SI_VK_DP4A_ACCUM1_SLM(SXQ, SXD, WA0, WA1, DWA, WB0, WB1, DWB, UL, 7u, AA7, AB7); \
+            } \
+        } \
     } \
 } while (false)
 
-#define SI_VK_DP4A_ACCUM4_PAIR(AQ4, AD, WA0, WA1, DWA, WB0, WB1, DWB, UNIT, CNT, B0, B1, B2, B3, AA0, AA1, AA2, AA3, AB0, AB1, AB2, AB3) do { \
-    { \
-        uint _i0 = (B0) + (UNIT); uint _q0 = _i0 << 1u; \
-        uvec4 _x0 = (AQ4)[_q0], _x1 = (AQ4)[_q0 + 1u]; float _da = (AD)[_i0]; \
-        (AA0) = fma(float(dp4a_blk((WA0), (WA1), _x0, _x1)), (DWA) * _da, (AA0)); \
-        (AB0) = fma(float(dp4a_blk((WB0), (WB1), _x0, _x1)), (DWB) * _da, (AB0)); \
-    } \
+#define SI_VK_DP4A_ACCUM1_GLB(AQ4, AD, SBASE, WA0, WA1, DWA, WB0, WB1, DWB, UNIT, TK, AA, AB) do { \
+    uint _ik = (SBASE)[(TK)] + (UNIT); uint _qk = _ik << 1u; \
+    uvec4 _x0 = (AQ4)[_qk], _x1 = (AQ4)[_qk + 1u]; float _da = (AD)[_ik]; \
+    (AA) = fma(float(dp4a_blk((WA0), (WA1), _x0, _x1)), (DWA) * _da, (AA)); \
+    (AB) = fma(float(dp4a_blk((WB0), (WB1), _x0, _x1)), (DWB) * _da, (AB)); \
+} while (false)
+
+#define SI_VK_DP4A_ACCUM8_PAIR(AQ4, AD, SBASE, WA0, WA1, DWA, WB0, WB1, DWB, UNIT, CNT, AA0, AA1, AA2, AA3, AA4, AA5, AA6, AA7, AB0, AB1, AB2, AB3, AB4, AB5, AB6, AB7) do { \
+    SI_VK_DP4A_ACCUM1_GLB(AQ4, AD, SBASE, WA0, WA1, DWA, WB0, WB1, DWB, UNIT, 0u, AA0, AB0); \
     if ((CNT) > 1u) { \
-        uint _i1 = (B1) + (UNIT); uint _q1 = _i1 << 1u; \
-        uvec4 _x0 = (AQ4)[_q1], _x1 = (AQ4)[_q1 + 1u]; float _da = (AD)[_i1]; \
-        (AA1) = fma(float(dp4a_blk((WA0), (WA1), _x0, _x1)), (DWA) * _da, (AA1)); \
-        (AB1) = fma(float(dp4a_blk((WB0), (WB1), _x0, _x1)), (DWB) * _da, (AB1)); \
+        SI_VK_DP4A_ACCUM1_GLB(AQ4, AD, SBASE, WA0, WA1, DWA, WB0, WB1, DWB, UNIT, 1u, AA1, AB1); \
+        if ((CNT) > 2u) { \
+            SI_VK_DP4A_ACCUM1_GLB(AQ4, AD, SBASE, WA0, WA1, DWA, WB0, WB1, DWB, UNIT, 2u, AA2, AB2); \
+            if ((CNT) > 3u) SI_VK_DP4A_ACCUM1_GLB(AQ4, AD, SBASE, WA0, WA1, DWA, WB0, WB1, DWB, UNIT, 3u, AA3, AB3); \
+        } \
     } \
-    if ((CNT) > 2u) { \
-        uint _i2 = (B2) + (UNIT); uint _q2 = _i2 << 1u; \
-        uvec4 _x0 = (AQ4)[_q2], _x1 = (AQ4)[_q2 + 1u]; float _da = (AD)[_i2]; \
-        (AA2) = fma(float(dp4a_blk((WA0), (WA1), _x0, _x1)), (DWA) * _da, (AA2)); \
-        (AB2) = fma(float(dp4a_blk((WB0), (WB1), _x0, _x1)), (DWB) * _da, (AB2)); \
-    } \
-    if ((CNT) > 3u) { \
-        uint _i3 = (B3) + (UNIT); uint _q3 = _i3 << 1u; \
-        uvec4 _x0 = (AQ4)[_q3], _x1 = (AQ4)[_q3 + 1u]; float _da = (AD)[_i3]; \
-        (AA3) = fma(float(dp4a_blk((WA0), (WA1), _x0, _x1)), (DWA) * _da, (AA3)); \
-        (AB3) = fma(float(dp4a_blk((WB0), (WB1), _x0, _x1)), (DWB) * _da, (AB3)); \
+    if ((CNT) > 4u) { \
+        SI_VK_DP4A_ACCUM1_GLB(AQ4, AD, SBASE, WA0, WA1, DWA, WB0, WB1, DWB, UNIT, 4u, AA4, AB4); \
+        if ((CNT) > 5u) { \
+            SI_VK_DP4A_ACCUM1_GLB(AQ4, AD, SBASE, WA0, WA1, DWA, WB0, WB1, DWB, UNIT, 5u, AA5, AB5); \
+            if ((CNT) > 6u) { \
+                SI_VK_DP4A_ACCUM1_GLB(AQ4, AD, SBASE, WA0, WA1, DWA, WB0, WB1, DWB, UNIT, 6u, AA6, AB6); \
+                if ((CNT) > 7u) SI_VK_DP4A_ACCUM1_GLB(AQ4, AD, SBASE, WA0, WA1, DWA, WB0, WB1, DWB, UNIT, 7u, AA7, AB7); \
+            } \
+        } \
     } \
 } while (false)
 #endif
