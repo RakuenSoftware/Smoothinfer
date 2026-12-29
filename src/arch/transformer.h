@@ -584,6 +584,7 @@ private:
     void invalidate_decode_graph() noexcept;
 
     // Dual-GPU P2P Tensor Parallelism (TP=2) for MoE / Qwen4 / NemoChonk (implemented in transformer_tp2.cpp)
+    friend struct Tp2TrunkRunner;
     Status load_tp2_model(const ModelArchive& archive);
     StatusOr<std::pair<Device*, BufferPtr>> forward_trunk_tp2(
         BufferPtr h_buf0, uint32_t seq_q, uint32_t pos_offset, std::span<const int32_t> tokens,
