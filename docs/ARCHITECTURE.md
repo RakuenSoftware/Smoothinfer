@@ -109,6 +109,12 @@ Cross-device communication automatically chooses the fastest path for every `(sr
 
 ---
 
+## Proposed Post-NVFP4 SmoothQuant & PR #147 Strategy
+
+The [post-NVFP4 SmoothQuant strategy plan](SMOOTHQUANT_STRATEGY.md) and [research evidence ledger](SMOOTHQUANT_RESEARCH.md) separate three post-NVFP4 workstreams: offline SmoothQuant folding for NVFP4 (`W4A4`/`W4A8`), native `S8 × S8 → S32` W8A8 execution on NVIDIA CUDA and Intel CPU/Vulkan/XPU (replacing current SafeTensors F16 inflation), and the independent PR #147 `q8-nvfp4` mixed KV-cache research track. This roadmap is documentation-only and does not change current runtime defaults, HAL ABI, or backend support claims.
+
+---
+
 ## 4. Phased Implementation Milestones
 
 ### Milestone 0 — Repo Scaffold, Pluggable HAL & Live Local Hardware Discovery
