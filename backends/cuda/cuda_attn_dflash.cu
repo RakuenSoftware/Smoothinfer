@@ -131,18 +131,23 @@ Status CudaDevice::op_attention(Stream&, const Buffer& q, const Buffer& k, const
             }
             if (fa2_scratch_ok) {
             dim3 grd(q_blks, h_blks, num_splits);
-            auto launch_sk = [&]<uint32_t HD_V, uint32_t GP, uint32_t DT_V, bool SK>() {
-                constexpr std::size_t kDynSmem = (128u + 32u) * (HD_V + 16u) + HD_V * 9u * sizeof(uint32_t);
+            static const bool env_hi_q = env_flag_enabled("SI_CUDA_FA2_HI_PREC_Q");
+            static const bool env_lo_q = env_flag_enabled("SI_CUDA_FA2_NO_HI_PREC_Q");
+            const std::size_t hi_smem_req = (256u + 32u) * (p.head_dim + 16u) + p.head_dim * 9u * sizeof(uint32_t);
+            const bool use_hi_q = !env_lo_q && (hi_smem_req <= max_optin_smem_) &&
+                                  (env_hi_q || (scale > 0.25f) || (kv_dt == 9u));
+            auto launch_sk = [&]<uint32_t HD_V, uint32_t GP, uint32_t DT_V, bool SK, bool HQ>() {
+                constexpr std::size_t kDynSmem = ((HQ ? 256u : 128u) + 32u) * (HD_V + 16u) + HD_V * 9u * sizeof(uint32_t);
                 static bool s_attr_set = false;
                 if constexpr (kDynSmem > 49152u) {
                     if (!s_attr_set) {
-                        cudaFuncSetAttribute(si::gpu::k_attention_prefill_fa2_i8_tc<HD_V, GP, DT_V, SK>,
+                        cudaFuncSetAttribute(si::gpu::k_attention_prefill_fa2_i8_tc<HD_V, GP, DT_V, SK, HQ>,
                                              cudaFuncAttributeMaxDynamicSharedMemorySize,
                                              static_cast<int>(kDynSmem));
                         s_attr_set = true;
                     }
                 }
-                si::gpu::k_attention_prefill_fa2_i8_tc<HD_V, GP, DT_V, SK><<<grd, 256u, kDynSmem, stream_->handle()>>>(
+                si::gpu::k_attention_prefill_fa2_i8_tc<HD_V, GP, DT_V, SK, HQ><<<grd, 256u, kDynSmem, stream_->handle()>>>(
                     static_cast<const float*>(q.native_handle()),
                     static_cast<const uint32_t*>(k.native_handle()),
                     static_cast<const uint32_t*>(v.native_handle()),
@@ -155,8 +160,13 @@ Status CudaDevice::op_attention(Stream&, const Buffer& q, const Buffer& k, const
                     capturing_graph_ ? d_pos_ : nullptr);
             };
             auto dispatch_sk = [&]<uint32_t HD_V, uint32_t GP, uint32_t DT_V>() {
-                if (num_splits > 1u) launch_sk.template operator()<HD_V, GP, DT_V, true>();
-                else                 launch_sk.template operator()<HD_V, GP, DT_V, false>();
+                if (num_splits > 1u) {
+                    if (use_hi_q) launch_sk.template operator()<HD_V, GP, DT_V, true, true>();
+                    else          launch_sk.template operator()<HD_V, GP, DT_V, true, false>();
+                } else {
+                    if (use_hi_q) launch_sk.template operator()<HD_V, GP, DT_V, false, true>();
+                    else          launch_sk.template operator()<HD_V, GP, DT_V, false, false>();
+                }
             };
             auto dispatch_dt = [&]<uint32_t HD_V, uint32_t GP>() {
                 if      (kv_dt == 5u) dispatch_sk.template operator()<HD_V, GP, 5u>();
@@ -462,24 +472,33 @@ Status CudaDevice::op_attention(Stream&, const Buffer& q, const Buffer& k, const
             const uint32_t q_per_blk = 128u / g_pack;
             const uint32_t g_grps = (g_pack == 1u) ? gqa : (gqa / g_pack);
             dim3 grd((p.seq_q + q_per_blk - 1u) / q_per_blk, p.n_kv_heads * g_grps);
-            auto launch_i8 = [&]<uint32_t HD_V, uint32_t GP, uint32_t DT_V>() {
-                constexpr std::size_t kDynSmem = (128u + 32u) * (HD_V + 16u) + HD_V * 9u * sizeof(uint32_t);
+            static const bool env_hi_q2 = env_flag_enabled("SI_CUDA_FA2_HI_PREC_Q");
+            static const bool env_lo_q2 = env_flag_enabled("SI_CUDA_FA2_NO_HI_PREC_Q");
+            const std::size_t hi_smem_req2 = (256u + 32u) * (p.head_dim + 16u) + p.head_dim * 9u * sizeof(uint32_t);
+            const bool use_hi_q2 = !env_lo_q2 && (hi_smem_req2 <= max_optin_smem_) &&
+                                   (env_hi_q2 || (scale > 0.25f) || (kv_dt == 9u));
+            auto launch_i8_hq = [&]<uint32_t HD_V, uint32_t GP, uint32_t DT_V, bool HQ>() {
+                constexpr std::size_t kDynSmem = ((HQ ? 256u : 128u) + 32u) * (HD_V + 16u) + HD_V * 9u * sizeof(uint32_t);
                 static bool s_attr_set = false;
                 if constexpr (kDynSmem > 49152u) {
                     if (!s_attr_set) {
-                        cudaFuncSetAttribute(si::gpu::k_attention_prefill_fa2_i8_tc<HD_V, GP, DT_V>,
+                        cudaFuncSetAttribute(si::gpu::k_attention_prefill_fa2_i8_tc<HD_V, GP, DT_V, false, HQ>,
                                              cudaFuncAttributeMaxDynamicSharedMemorySize,
                                              static_cast<int>(kDynSmem));
                         s_attr_set = true;
                     }
                 }
-                si::gpu::k_attention_prefill_fa2_i8_tc<HD_V, GP, DT_V><<<grd, 256u, kDynSmem, stream_->handle()>>>(
+                si::gpu::k_attention_prefill_fa2_i8_tc<HD_V, GP, DT_V, false, HQ><<<grd, 256u, kDynSmem, stream_->handle()>>>(
                     static_cast<const float*>(q.native_handle()),
                     static_cast<const uint32_t*>(k.native_handle()),
                     static_cast<const uint32_t*>(v.native_handle()),
                     static_cast<float*>(out.native_handle()),
                     p.seq_q, p.seq_kv, p.n_heads, p.n_kv_heads,
                     p.pos_offset, scale, p.causal ? 1u : 0u, p.sliding_window, p.logit_softcap);
+            };
+            auto launch_i8 = [&]<uint32_t HD_V, uint32_t GP, uint32_t DT_V>() {
+                if (use_hi_q2) launch_i8_hq.template operator()<HD_V, GP, DT_V, true>();
+                else           launch_i8_hq.template operator()<HD_V, GP, DT_V, false>();
             };
             auto dispatch_dt = [&]<uint32_t HD_V, uint32_t GP>() {
                 if      (kv_dt == 5u) launch_i8.template operator()<HD_V, GP, 5u>();
