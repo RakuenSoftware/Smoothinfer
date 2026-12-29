@@ -1535,6 +1535,62 @@ int main() {
             SI_CHECK(parity_ok(ov, oc, 2e-3f, "op_attention(prefill_f16_br4,seq_q=13,hd=256)"));
         }
 
+        // 22. M-parallel dense GEMV for N=1 and N=2 across M=19 (e.g. shexp_gate_inp prefill):
+        // Covers F32, F16, BF16, FP8_E4M3 with both beta=0 and beta=0.35 across non-multiple-of-8 M.
+        {
+            const uint32_t M = 19u, K = 256u;
+            auto ha = make_random(M * K, 2201);
+            auto ca = *cpu->allocate(ha.size() * 4), va = *vk->allocate(ha.size() * 4);
+            SI_CHECK(cpu->copy_to_device(*ca, 0, ha.data(), ha.size() * 4).is_ok());
+            SI_CHECK(vk->copy_to_device(*va, 0, ha.data(), ha.size() * 4).is_ok());
+            const si::DType dts[4] = {si::DType::F32, si::DType::F16, si::DType::BF16, si::DType::FP8_E4M3};
+            for (uint32_t N : {1u, 2u}) {
+                auto hb_f32 = make_random(N * K, 2210u + N);
+                auto hc_init = make_random(M * N, 2220u + N);
+                for (si::DType dt : dts) {
+                    std::vector<uint8_t> hb_raw;
+                    if (dt == si::DType::F32) {
+                        hb_raw.resize(hb_f32.size() * 4);
+                        std::memcpy(hb_raw.data(), hb_f32.data(), hb_raw.size());
+                    } else if (dt == si::DType::F16) {
+                        hb_raw.resize(hb_f32.size() * 2);
+                        auto* p16 = reinterpret_cast<uint16_t*>(hb_raw.data());
+                        for (std::size_t i = 0; i < hb_f32.size(); ++i) p16[i] = si::f32_to_f16(hb_f32[i]);
+                    } else if (dt == si::DType::BF16) {
+                        hb_raw.resize(hb_f32.size() * 2);
+                        auto* p16 = reinterpret_cast<uint16_t*>(hb_raw.data());
+                        for (std::size_t i = 0; i < hb_f32.size(); ++i) p16[i] = si::f32_to_bf16(hb_f32[i]);
+                    } else {
+                        hb_raw.resize(hb_f32.size());
+                        for (std::size_t i = 0; i < hb_f32.size(); ++i) hb_raw[i] = si::f32_to_fp8_e4m3(hb_f32[i]);
+                    }
+                    auto vb = *vk->allocate(hb_raw.size());
+                    auto vc = *vk->allocate(hc_init.size() * 4);
+                    SI_CHECK(vk->copy_to_device(*vb, 0, hb_raw.data(), hb_raw.size()).is_ok());
+                    const std::size_t rb_s = si::dtype_nbytes(dt, K);
+                    std::vector<float> b_deq(static_cast<std::size_t>(N) * K);
+                    for (uint32_t n = 0; n < N; ++n) {
+                        si::dequantize_row(dt, hb_raw.data() + static_cast<std::size_t>(n) * rb_s, b_deq.data() + static_cast<std::size_t>(n) * K, K);
+                    }
+                    for (float beta : {0.0f, 0.35f}) {
+                        SI_CHECK(vk->copy_to_device(*vc, 0, hc_init.data(), hc_init.size() * 4).is_ok());
+                        si::GemmParams gp{.M = M, .N = N, .K = K, .trans_b = true, .alpha = 1.0f, .beta = beta, .b_dtype = dt};
+                        SI_CHECK(vk->op_gemm(vs, *va, *vb, *vc, gp).is_ok());
+                        std::vector<float> rc(M * N), rv(M * N);
+                        SI_CHECK(vk->copy_from_device(rv.data(), *vc, 0, rv.size() * 4).is_ok());
+                        for (uint32_t m = 0; m < M; ++m) {
+                            for (uint32_t n = 0; n < N; ++n) {
+                                double acc = 0.0;
+                                for (uint32_t k = 0; k < K; ++k) acc += static_cast<double>(ha[m * K + k]) * b_deq[n * K + k];
+                                rc[m * N + n] = static_cast<float>(acc) + beta * hc_init[m * N + n];
+                            }
+                        }
+                        SI_CHECK(parity_ok(rv, rc, 1e-4f, "op_gemm(small_n_mpar)"));
+                    }
+                }
+            }
+        }
+
     std::cout << "PASS test_vulkan_parity\n";
     return 0;
 }

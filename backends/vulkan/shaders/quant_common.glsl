@@ -454,18 +454,36 @@ uint PREFIX##_u32(uint byte_off) { \
     return (BUF[wi] >> sh) | (BUF[wi + 1u] << (32u - sh)); \
 }
 
+// Even-aligned (2B) IQ3_XXS raw loader: 98B/superblock guarantees (boff & 1u)==0, so parity a2 is
+// subgroup-uniform across 8 lanes and halves loads (4 vs 8) on odd blocks while eliminating per-word branches.
+#define SI_IQ3XXS_LOAD_RAW(BUF, ROW_BASE, UNIT, D_OUT, AUX_OUT, Q0_OUT, Q1_OUT) do { \
+    uint _bo = (ROW_BASE) + ((UNIT) >> 3u) * 98u; \
+    uint _u  = (UNIT) & 7u; \
+    bool _a2 = ((_bo & 2u) != 0u); \
+    uint _dw = (BUF)[_bo >> 2u]; \
+    (D_OUT)  = _a2 ? unpackHalf2x16(_dw).y : unpackHalf2x16(_dw).x; \
+    uint _qi = (_bo + 2u + (_u << 3u)) >> 2u; \
+    uint _ai = (_bo + 66u + (_u << 2u)) >> 2u; \
+    if (_a2) { \
+        (Q0_OUT)  = (BUF)[_qi]; \
+        (Q1_OUT)  = (BUF)[_qi + 1u]; \
+        (AUX_OUT) = (BUF)[_ai]; \
+    } else { \
+        uint _w0 = (BUF)[_qi], _w1 = (BUF)[_qi + 1u], _w2 = (BUF)[_qi + 2u]; \
+        (Q0_OUT)  = (_w0 >> 16u) | (_w1 << 16u); \
+        (Q1_OUT)  = (_w1 >> 16u) | (_w2 << 16u); \
+        (AUX_OUT) = ((BUF)[_ai] >> 16u) | ((BUF)[_ai + 1u] << 16u); \
+    } \
+} while (false)
+
 #define SI_DEFINE_IQ3XXS_UNIT_DOT(FN_NAME, BUF) \
 SI_DEFINE_UNALIGNED_READERS(FN_NAME, BUF) \
 float FN_NAME(uint row_base, uint unit, \
               vec4 x0, vec4 x1, vec4 x2, vec4 x3, \
               vec4 x4, vec4 x5, vec4 x6, vec4 x7) { \
-    uint boff = row_base + (unit >> 3u) * 98u; \
-    uint u = unit & 7u; \
-    float d = unpackHalf2x16(FN_NAME##_u16(boff)).x; \
-    uint aux = FN_NAME##_u32(boff + 66u + (u << 2u)); \
+    float d; uint aux, q0, q1; \
+    SI_IQ3XXS_LOAD_RAW(BUF, row_base, unit, d, aux, q0, q1); \
     float db = d * (0.5 + float(aux >> 28u)) * 0.5; \
-    uint q0 = FN_NAME##_u32(boff + 2u + (u << 3u)); \
-    uint q1 = FN_NAME##_u32(boff + 6u + (u << 3u)); \
     uint k0 = aux & 127u; \
     uint s0 = (sKsign[k0 >> 2u] >> ((k0 & 3u) * 8u)) & 0xFFu; \
     uint k1 = (aux >> 7u) & 127u; \
@@ -655,11 +673,7 @@ void unpack_iq4_pair_dp4a(uint q, out uint wlo, out uint whi) {
             if (tid < 32u) sKsign[tid] = LUT[tid]; \
         } \
         if (NEED_IQ4) { \
-            for (uint i = tid; i < 256u; i += wg_n) { \
-                uint lo = uint(int(kIq4Nl[i & 15u])) & 0xFFu; \
-                uint hi = uint(int(kIq4Nl[i >> 4u])) & 0xFFu; \
-                sIq4Pair[i] = lo | (hi << 16u); \
-            } \
+            for (uint i = tid; i < 256u; i += wg_n) sIq4Pair[i] = LUT[8480u + i]; \
         } \
         barrier(); \
     }
@@ -667,14 +681,10 @@ void unpack_iq4_pair_dp4a(uint q, out uint wlo, out uint whi) {
 #define SI_DEFINE_DP4A_MOE_UNIT_UNPACK(FN_NAME, BUF) \
 SI_DEFINE_UNALIGNED_READERS(FN_NAME, BUF) \
 void FN_NAME(uint dt, uint row_base, uint unit, out uvec4 w0, out uvec4 w1, out float dw) { \
-    if (dt == 22u) { /* IQ3_XXS: 98B / 256 */ \
-        uint boff = row_base + (unit >> 3u) * 98u; \
-        uint u = unit & 7u; \
-        float d = unpackHalf2x16(FN_NAME##_u16(boff)).x; \
-        uint aux = FN_NAME##_u32(boff + 66u + (u << 2u)); \
+    if (dt == 22u) { /* IQ3_XXS: 98B / 256 (always 2-byte aligned, subgroup-uniform parity) */ \
+        float d; uint aux, q0, q1; \
+        SI_IQ3XXS_LOAD_RAW(BUF, row_base, unit, d, aux, q0, q1); \
         dw = d * (0.5 + float(aux >> 28u)) * 0.5; \
-        uint q0 = FN_NAME##_u32(boff + 2u + (u << 3u)); \
-        uint q1 = FN_NAME##_u32(boff + 6u + (u << 3u)); \
         uint k0 = aux & 127u; \
         uint s0 = (sKsign[k0 >> 2u] >> ((k0 & 3u) * 8u)) & 0xFFu; \
         uint k1 = (aux >> 7u) & 127u; \
@@ -708,13 +718,23 @@ void FN_NAME(uint dt, uint row_base, uint unit, out uvec4 w0, out uvec4 w1, out 
         unpack_iq4_pair_dp4a(BUF[qw + 3u], w0.w, w1.w); \
         return; \
     } \
-    /* Q8_0 (3u): 34B / 32 */ \
+    /* Q8_0 (3u): 34B / 32 (always 2-byte aligned -> exactly 9 word loads instead of 18) */ \
     uint bo = row_base + unit * 34u; \
-    dw = unpackHalf2x16(FN_NAME##_u16(bo)).x; \
-    w0 = uvec4(FN_NAME##_u32(bo +  2u), FN_NAME##_u32(bo +  6u), \
-               FN_NAME##_u32(bo + 10u), FN_NAME##_u32(bo + 14u)); \
-    w1 = uvec4(FN_NAME##_u32(bo + 18u), FN_NAME##_u32(bo + 22u), \
-               FN_NAME##_u32(bo + 26u), FN_NAME##_u32(bo + 30u)); \
+    uint wi = bo >> 2u; \
+    uint w00 = BUF[wi]; \
+    if ((bo & 2u) != 0u) { \
+        dw = unpackHalf2x16(w00).y; \
+        w0 = uvec4(BUF[wi + 1u], BUF[wi + 2u], BUF[wi + 3u], BUF[wi + 4u]); \
+        w1 = uvec4(BUF[wi + 5u], BUF[wi + 6u], BUF[wi + 7u], BUF[wi + 8u]); \
+    } else { \
+        dw = unpackHalf2x16(w00).x; \
+        uint t1 = BUF[wi + 1u], t2 = BUF[wi + 2u], t3 = BUF[wi + 3u], t4 = BUF[wi + 4u]; \
+        uint t5 = BUF[wi + 5u], t6 = BUF[wi + 6u], t7 = BUF[wi + 7u], t8 = BUF[wi + 8u]; \
+        w0 = uvec4((w00 >> 16u) | (t1 << 16u), (t1 >> 16u) | (t2 << 16u), \
+                   (t2 >> 16u) | (t3 << 16u), (t3 >> 16u) | (t4 << 16u)); \
+        w1 = uvec4((t4 >> 16u) | (t5 << 16u), (t5 >> 16u) | (t6 << 16u), \
+                   (t6 >> 16u) | (t7 << 16u), (t7 >> 16u) | (t8 << 16u)); \
+    } \
 }
 
 #define SI_DEFINE_DP4A_MOE_UNIT_DOT(FN_NAME, BUF) \

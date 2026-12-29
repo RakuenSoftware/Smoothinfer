@@ -900,7 +900,7 @@ public:
         info_.supported_ops = OpBit::CoreM0 | OpBit::MoeRoute;
         // Upload read-only 33.9 KiB GGML IQ1/IQ2/IQ3 grid LUT buffer once for native GPU decoding.
         {
-            std::vector<uint32_t> lut(8480u, 0u);
+            std::vector<uint32_t> lut(8736u, 0u);
             using namespace rad_ggml_tbl;
             std::memcpy(lut.data() + 0u,    rad_ggml_ksigns_iq2xs, sizeof(rad_ggml_ksigns_iq2xs));
             std::memcpy(lut.data() + 32u,   rad_ggml_iq2xxs_grid,  sizeof(rad_ggml_iq2xxs_grid));
@@ -909,6 +909,11 @@ public:
             std::memcpy(lut.data() + 3616u, rad_ggml_iq3xxs_grid,  sizeof(rad_ggml_iq3xxs_grid));
             std::memcpy(lut.data() + 3872u, rad_ggml_iq3s_grid,    sizeof(rad_ggml_iq3s_grid));
             std::memcpy(lut.data() + 4384u, rad_ggml_iq1s_grid,    sizeof(rad_ggml_iq1s_grid));
+            for (uint32_t i = 0u; i < 256u; ++i) {
+                const uint32_t lo = static_cast<uint32_t>(static_cast<uint8_t>(rad_ggml_kvalues_iq4nl[i & 15u]));
+                const uint32_t hi = static_cast<uint32_t>(static_cast<uint8_t>(rad_ggml_kvalues_iq4nl[i >> 4u]));
+                lut[8480u + i] = lo | (hi << 16u);
+            }
             auto lb = allocate(lut.size() * sizeof(uint32_t), MemDomain::DeviceLocal);
             if (!lb) return lb.status();
             if (Status ust = copy_to_device(**lb, 0, lut.data(), lut.size() * sizeof(uint32_t)); !ust) return ust;
@@ -1382,7 +1387,7 @@ public:
     Status op_silu_mul(Stream&, const Buffer& gate, const Buffer& up, Buffer& y,
                        const SiluMulParams& p) override {
         if (p.count == 0) return Status::ok();
-        if ((has_wmma_f16_ || has_fp16_mrow_) && pipe_silu_mul_f16_.pipeline != VK_NULL_HANDLE &&
+        if ((has_wmma_f16_ || (has_fp16_mrow_ && !has_dp4a_q8_)) && pipe_silu_mul_f16_.pipeline != VK_NULL_HANDLE &&
             p.count >= 8192u && (p.count & 3u) == 0u) {
             const std::size_t f16_bytes = static_cast<std::size_t>(p.count) * sizeof(uint16_t);
             if ((!a_f16_buf_ || a_f16_buf_->size_bytes() < f16_bytes) &&
@@ -1522,7 +1527,7 @@ public:
                              (p.M <= 8u || !has_wmma_f16_);
         const uint32_t wmma_dt = (dt_code <= 9u) ? dt_code : ((dt_code == 17u) ? 10u : ((dt_code == 18u) ? 11u : 0xFFFFFFFFu));
         if (p.c_col_offset == 0u &&
-            (mrow_ok || (has_wmma_f16_ && p.trans_b && p.M >= 4u && p.K >= 256u && !(has_fast_sg_gemv_ && p.M <= 8u && p.N <= 8u && dt_code <= 3u))) &&
+            (mrow_ok || (has_wmma_f16_ && p.trans_b && p.M >= 4u && p.K >= 256u && !(has_fast_sg_gemv_ && (p.N <= 2u || (p.M <= 8u && p.N <= 8u)) && (dt_code <= 2u || dt_code == 7u)))) &&
             (p.K & 31u) == 0u && wmma_dt <= 11u) {
             const bool k_aligned = (dt_code == 5u || dt_code == 6u || dt_code == 9u)
                                        ? ((p.K & 255u) == 0u)
@@ -1596,7 +1601,7 @@ public:
         const uint32_t tiled_wgs = ((p.N + 63u) / 64u) * ((p.M + 63u) / 64u);
         const bool dense_sg_prefill_ok = has_fast_sg_gemv_ && p.trans_b && !has_strided_c &&
             is_dense_dt && (p.K & 3u) == 0u &&
-            (p.M <= 8u || (p.M <= 128u && tiled_wgs < 16u && (p.b_dtype == DType::F32 || !has_wmma_f16_)));
+            (p.M <= 8u || p.N <= 2u || (p.M <= 128u && tiled_wgs < 16u && (p.b_dtype == DType::F32 || !has_wmma_f16_)));
         if (dense_sg_prefill_ok) {
             struct Push {
                 uint32_t M, N, K, b_dtype;
@@ -1605,10 +1610,13 @@ public:
             const uint32_t gd = (p.b_dtype == DType::F32) ? 0u :
                                 (p.b_dtype == DType::F16) ? 1u :
                                 (p.b_dtype == DType::BF16) ? 2u : 3u;
-            const uint32_t rows_wg = moe_quant_wg_y() * 2u;
-            const uint32_t gx = (p.N + rows_wg - 1u) / rows_wg;
-            const uint32_t mi = (p.M < 4u) ? 0u : ((p.M == 4u) ? 1u : 2u);
-            const uint32_t gy = (mi == 0u) ? p.M : ((mi == 1u) ? 1u : ((p.M + 7u) / 8u));
+            const uint32_t wg_y = moe_quant_wg_y();
+            const bool small_n_mpar = (p.N <= 2u && p.M > 1u);
+            const uint32_t rows_wg = wg_y * 2u;
+            const uint32_t gx = small_n_mpar ? 1u : (p.N + rows_wg - 1u) / rows_wg;
+            const uint32_t mi = (small_n_mpar || p.M < 4u) ? 0u : ((p.M == 4u) ? 1u : 2u);
+            const uint32_t gy = small_n_mpar ? ((p.M + wg_y - 1u) / wg_y)
+                              : ((mi == 0u) ? p.M : ((mi == 1u) ? 1u : ((p.M + 7u) / 8u)));
             return dispatch_compute(pipe_gemm_dense_gemv_[gd][mi], {&a, &b, &c},
                                     &pc, sizeof(pc), gx, gy, 1, 1u << 2, work);
         }

@@ -7,6 +7,8 @@
 // - constant_id=1 selects subgroup width (SIMD8/16/32/64).
 // - constant_id=2 selects SPEC_M tile height (1, 4, 8) -> reuses B loads across SPEC_M tokens.
 // - local_size_y_id=4 selects subgroups per workgroup (8 on Intel Xe, 4 on AMD/NVIDIA).
+// - When SPEC_M == 1 and N <= 2, distributes tokens across local_size_y subgroups (100% EU utilization
+//   for scalar/pair projections like shexp_gate_inp N=1 across prefill tokens).
 // - 2 output rows per subgroup, 128-bit vec4 A4[] loads, shared SI_VK_MROW_STORE_2COL epilogue.
 // Requires trans_b == true, K % 4 == 0, contiguous C (ldc == 0 || ldc == N).
 layout(local_size_x = 32, local_size_x_id = 1, local_size_y = 4, local_size_y_id = 4, local_size_z = 1) in;
@@ -54,10 +56,16 @@ vec4 load_b4(uint row_base_u32, uint k4) {
 }
 
 void main() {
-    uint lane   = gl_LocalInvocationID.x;
-    uint ly     = gl_LocalInvocationID.y;
-    uint col0   = (gl_WorkGroupID.x * gl_WorkGroupSize.y + ly) * 2u;
-    uint m_base = gl_WorkGroupID.y * SPEC_M;
+    uint lane = gl_LocalInvocationID.x;
+    uint ly   = gl_LocalInvocationID.y;
+    uint col0, m_base;
+    if (SPEC_M == 1u && pc.N <= 2u) {
+        col0   = 0u;
+        m_base = gl_WorkGroupID.y * gl_WorkGroupSize.y + ly;
+    } else {
+        col0   = (gl_WorkGroupID.x * gl_WorkGroupSize.y + ly) * 2u;
+        m_base = gl_WorkGroupID.y * SPEC_M;
+    }
     if (col0 >= pc.N || m_base >= pc.M) return;
     bool has1 = (col0 + 1u < pc.N);
 
