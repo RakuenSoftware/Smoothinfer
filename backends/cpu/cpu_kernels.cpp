@@ -2642,6 +2642,44 @@ void gemm_quant_f32(ThreadPool& pool, const CpuFeatures& features,
                                 p.b_dtype == DType::Q4_K || p.b_dtype == DType::Q5_K || p.b_dtype == DType::Q6_K ||
                                 p.b_dtype == DType::IQ3_XXS || p.b_dtype == DType::IQ4_XS);
     const bool can_q8_simd = (features.has_avx512_vnni || features.simd == SimdLevel::Avx2Fma || features.simd == SimdLevel::Avx512F);
+    auto run_blocked_x4 = [&](auto&& eval_x4, auto&& eval_1) {
+        const std::size_t n_groups = (p.N + 3u) >> 2;
+        pool.parallel_for_capped(n_groups, p.max_threads, [&](std::size_t g_begin, std::size_t g_end) {
+            const std::size_t n_begin = g_begin << 2;
+            const std::size_t n_end = std::min<std::size_t>(p.N, g_end << 2);
+            std::size_t j = n_begin;
+            for (; j + 4 <= n_end; j += 4) {
+                if (j + 8 < n_end) {
+                    __builtin_prefetch(b_bytes + (j + 4) * row_bytes, 0, 1);
+                    __builtin_prefetch(b_bytes + (j + 5) * row_bytes, 0, 1);
+                    __builtin_prefetch(b_bytes + (j + 6) * row_bytes, 0, 1);
+                    __builtin_prefetch(b_bytes + (j + 7) * row_bytes, 0, 1);
+                }
+                const uint8_t* r0 = b_bytes + (j + 0) * row_bytes;
+                const uint8_t* r1 = b_bytes + (j + 1) * row_bytes;
+                const uint8_t* r2 = b_bytes + (j + 2) * row_bytes;
+                const uint8_t* r3 = b_bytes + (j + 3) * row_bytes;
+                for (uint32_t i = 0; i < p.M; ++i) {
+                    float dots[4];
+                    eval_x4(i, r0, r1, r2, r3, dots);
+                    float* dst = c + static_cast<std::size_t>(i) * out_ldc + p.c_col_offset + j;
+                    if (p.beta == 0.0f) {
+                        for (int u = 0; u < 4; ++u) dst[u] = p.alpha * dots[u];
+                    } else {
+                        for (int u = 0; u < 4; ++u) dst[u] = p.alpha * dots[u] + p.beta * dst[u];
+                    }
+                }
+            }
+            for (; j < n_end; ++j) {
+                const uint8_t* brow = b_bytes + j * row_bytes;
+                for (uint32_t i = 0; i < p.M; ++i) {
+                    const float prod = p.alpha * eval_1(i, brow);
+                    float& dst = c[static_cast<std::size_t>(i) * out_ldc + p.c_col_offset + j];
+                    dst = (p.beta == 0.0f) ? prod : (prod + p.beta * dst);
+                }
+            }
+        });
+    };
     if (can_q8_simd && q8_simd_dtype && (p.K % dtype_block_elements(p.b_dtype) == 0) &&
         p.K >= 256u && p.N >= 32u) {
         const uint32_t nb_q8 = p.K >> 5;
@@ -2653,59 +2691,21 @@ void gemm_quant_f32(ThreadPool& pool, const CpuFeatures& features,
                               a_q8.data() + static_cast<std::size_t>(i) * nb_q8, p.K);
         }
         const BlockQ8_1* const a_q8_ptr = a_q8.data();
-        const std::size_t n_groups = (p.N + 3u) >> 2;
-        pool.parallel_for_capped(n_groups, p.max_threads, [&](std::size_t g_begin, std::size_t g_end) {
-            const std::size_t n_begin = g_begin << 2;
-            const std::size_t n_end = std::min<std::size_t>(p.N, g_end << 2);
-            std::size_t j = n_begin;
-            for (; j + 4 <= n_end; j += 4) {
-                if (j + 8 < n_end) {
-                    __builtin_prefetch(b_bytes + (j + 4) * row_bytes, 0, 1);
-                    __builtin_prefetch(b_bytes + (j + 5) * row_bytes, 0, 1);
-                    __builtin_prefetch(b_bytes + (j + 6) * row_bytes, 0, 1);
-                    __builtin_prefetch(b_bytes + (j + 7) * row_bytes, 0, 1);
+        run_blocked_x4(
+            [&](uint32_t i, const uint8_t* r0, const uint8_t* r1, const uint8_t* r2, const uint8_t* r3, float dots[4]) {
+                const BlockQ8_1* aq = a_q8_ptr + static_cast<std::size_t>(i) * nb_q8;
+                if (!vec_dot_q8_1_quant_x4_simd(p.b_dtype, aq, r0, r1, r2, r3, p.K, dots)) {
+                    (void)vec_dot_q8_1_quant_simd(p.b_dtype, aq, r0, p.K, dots[0]);
+                    (void)vec_dot_q8_1_quant_simd(p.b_dtype, aq, r1, p.K, dots[1]);
+                    (void)vec_dot_q8_1_quant_simd(p.b_dtype, aq, r2, p.K, dots[2]);
+                    (void)vec_dot_q8_1_quant_simd(p.b_dtype, aq, r3, p.K, dots[3]);
                 }
-                const uint8_t* r0 = b_bytes + (j + 0) * row_bytes;
-                const uint8_t* r1 = b_bytes + (j + 1) * row_bytes;
-                const uint8_t* r2 = b_bytes + (j + 2) * row_bytes;
-                const uint8_t* r3 = b_bytes + (j + 3) * row_bytes;
-                for (uint32_t i = 0; i < p.M; ++i) {
-                    float dots[4];
-                    if (!vec_dot_q8_1_quant_x4_simd(
-                            p.b_dtype, a_q8_ptr + static_cast<std::size_t>(i) * nb_q8,
-                            r0, r1, r2, r3, p.K, dots)) {
-                        (void)vec_dot_q8_1_quant_simd(p.b_dtype, a_q8_ptr + static_cast<std::size_t>(i) * nb_q8, r0, p.K, dots[0]);
-                        (void)vec_dot_q8_1_quant_simd(p.b_dtype, a_q8_ptr + static_cast<std::size_t>(i) * nb_q8, r1, p.K, dots[1]);
-                        (void)vec_dot_q8_1_quant_simd(p.b_dtype, a_q8_ptr + static_cast<std::size_t>(i) * nb_q8, r2, p.K, dots[2]);
-                        (void)vec_dot_q8_1_quant_simd(p.b_dtype, a_q8_ptr + static_cast<std::size_t>(i) * nb_q8, r3, p.K, dots[3]);
-                    }
-                    float* dst = c + static_cast<std::size_t>(i) * out_ldc + p.c_col_offset + j;
-                    if (p.beta == 0.0f) {
-                        dst[0] = p.alpha * dots[0];
-                        dst[1] = p.alpha * dots[1];
-                        dst[2] = p.alpha * dots[2];
-                        dst[3] = p.alpha * dots[3];
-                    } else {
-                        dst[0] = p.alpha * dots[0] + p.beta * dst[0];
-                        dst[1] = p.alpha * dots[1] + p.beta * dst[1];
-                        dst[2] = p.alpha * dots[2] + p.beta * dst[2];
-                        dst[3] = p.alpha * dots[3] + p.beta * dst[3];
-                    }
-                }
-            }
-            for (; j < n_end; ++j) {
-                const uint8_t* brow = b_bytes + j * row_bytes;
-                for (uint32_t i = 0; i < p.M; ++i) {
-                    float dot_val = 0.0f;
-                    (void)vec_dot_q8_1_quant_simd(p.b_dtype,
-                                                  a_q8_ptr + static_cast<std::size_t>(i) * nb_q8,
-                                                  brow, p.K, dot_val);
-                    const float prod = p.alpha * dot_val;
-                    float& dst = c[static_cast<std::size_t>(i) * out_ldc + p.c_col_offset + j];
-                    dst = (p.beta == 0.0f) ? prod : (prod + p.beta * dst);
-                }
-            }
-        });
+            },
+            [&](uint32_t i, const uint8_t* brow) {
+                float dot_val = 0.0f;
+                (void)vec_dot_q8_1_quant_simd(p.b_dtype, a_q8_ptr + static_cast<std::size_t>(i) * nb_q8, brow, p.K, dot_val);
+                return dot_val;
+            });
         return;
     }
 
@@ -2713,53 +2713,19 @@ void gemm_quant_f32(ThreadPool& pool, const CpuFeatures& features,
     const bool f32_x4_dtype = (p.b_dtype == DType::MXFP8 || p.b_dtype == DType::NVFP4_SPLIT ||
                                p.b_dtype == DType::NVFP4 || p.b_dtype == DType::BF16 || p.b_dtype == DType::F16);
     if (can_q8_simd && f32_x4_dtype && (p.K % dtype_block_elements(p.b_dtype) == 0) && p.N >= 16u) {
-        const std::size_t n_groups = (p.N + 3u) >> 2;
-        pool.parallel_for_capped(n_groups, p.max_threads, [&](std::size_t g_begin, std::size_t g_end) {
-            const std::size_t n_begin = g_begin << 2;
-            const std::size_t n_end = std::min<std::size_t>(p.N, g_end << 2);
-            std::size_t j = n_begin;
-            for (; j + 4 <= n_end; j += 4) {
-                if (j + 8 < n_end) {
-                    __builtin_prefetch(b_bytes + (j + 4) * row_bytes, 0, 1);
-                    __builtin_prefetch(b_bytes + (j + 5) * row_bytes, 0, 1);
-                    __builtin_prefetch(b_bytes + (j + 6) * row_bytes, 0, 1);
-                    __builtin_prefetch(b_bytes + (j + 7) * row_bytes, 0, 1);
+        run_blocked_x4(
+            [&](uint32_t i, const uint8_t* r0, const uint8_t* r1, const uint8_t* r2, const uint8_t* r3, float dots[4]) {
+                const float* ar = a + static_cast<std::size_t>(i) * p.K;
+                if (!vec_dot_quant_f32_x4(p.b_dtype, ar, r0, r1, r2, r3, p.K, dots)) {
+                    dots[0] = vec_dot_quant_f32(p.b_dtype, ar, r0, p.K);
+                    dots[1] = vec_dot_quant_f32(p.b_dtype, ar, r1, p.K);
+                    dots[2] = vec_dot_quant_f32(p.b_dtype, ar, r2, p.K);
+                    dots[3] = vec_dot_quant_f32(p.b_dtype, ar, r3, p.K);
                 }
-                const uint8_t* r0 = b_bytes + (j + 0) * row_bytes;
-                const uint8_t* r1 = b_bytes + (j + 1) * row_bytes;
-                const uint8_t* r2 = b_bytes + (j + 2) * row_bytes;
-                const uint8_t* r3 = b_bytes + (j + 3) * row_bytes;
-                for (uint32_t i = 0; i < p.M; ++i) {
-                    float dots[4];
-                    if (!vec_dot_quant_f32_x4(p.b_dtype, a + static_cast<std::size_t>(i) * p.K, r0, r1, r2, r3, p.K, dots)) {
-                        dots[0] = vec_dot_quant_f32(p.b_dtype, a + static_cast<std::size_t>(i) * p.K, r0, p.K);
-                        dots[1] = vec_dot_quant_f32(p.b_dtype, a + static_cast<std::size_t>(i) * p.K, r1, p.K);
-                        dots[2] = vec_dot_quant_f32(p.b_dtype, a + static_cast<std::size_t>(i) * p.K, r2, p.K);
-                        dots[3] = vec_dot_quant_f32(p.b_dtype, a + static_cast<std::size_t>(i) * p.K, r3, p.K);
-                    }
-                    float* dst = c + static_cast<std::size_t>(i) * out_ldc + p.c_col_offset + j;
-                    if (p.beta == 0.0f) {
-                        dst[0] = p.alpha * dots[0];
-                        dst[1] = p.alpha * dots[1];
-                        dst[2] = p.alpha * dots[2];
-                        dst[3] = p.alpha * dots[3];
-                    } else {
-                        dst[0] = p.alpha * dots[0] + p.beta * dst[0];
-                        dst[1] = p.alpha * dots[1] + p.beta * dst[1];
-                        dst[2] = p.alpha * dots[2] + p.beta * dst[2];
-                        dst[3] = p.alpha * dots[3] + p.beta * dst[3];
-                    }
-                }
-            }
-            for (; j < n_end; ++j) {
-                const uint8_t* brow = b_bytes + j * row_bytes;
-                for (uint32_t i = 0; i < p.M; ++i) {
-                    const float prod = p.alpha * vec_dot_quant_f32(p.b_dtype, a + static_cast<std::size_t>(i) * p.K, brow, p.K);
-                    float& dst = c[static_cast<std::size_t>(i) * out_ldc + p.c_col_offset + j];
-                    dst = (p.beta == 0.0f) ? prod : (prod + p.beta * dst);
-                }
-            }
-        });
+            },
+            [&](uint32_t i, const uint8_t* brow) {
+                return vec_dot_quant_f32(p.b_dtype, a + static_cast<std::size_t>(i) * p.K, brow, p.K);
+            });
         return;
     }
 #endif

@@ -303,6 +303,7 @@ public:
             destroy_pipeline(pipe_attention_);
             destroy_pipeline(pipe_attention_512_);
             destroy_pipeline(pipe_attention_prefill_);
+            destroy_pipeline(pipe_attention_prefill_f32_);
             for (auto& ap : pipe_attention_prefill_wmma_) destroy_pipeline(ap);
             destroy_pipeline(pipe_attention_prefill_wmma_512_);
             destroy_pipeline(pipe_attention_splitk_);
@@ -751,8 +752,15 @@ public:
         if (!(st = create_pipeline(spirv::attention_spv, spirv::attention_spv_words, 4, 44, pipe_attention_, attn_sg, {{0u, attn_steps_256}, {1u, attn_sg_val}}))) return st;
         if (!(st = create_pipeline(spirv::attention_spv, spirv::attention_spv_words, 4, 44, pipe_attention_512_, attn_sg, {{0u, attn_steps_512}, {1u, attn_sg_val}}))) return st;
         if (has_attn_prefill_) {
-            if (!create_pipeline(spirv::attention_prefill_spv, spirv::attention_prefill_spv_words, 4, 44, pipe_attention_prefill_, attn_sg, {{0u, attn_steps_256}, {1u, attn_sg_val}})) {
+            const uint32_t exact_sg = (attn_sg > 0u) ? 1u : 0u;
+            const uint32_t f32_br   = (attn_sg_val <= 32u) ? 8u : 4u;
+            attn_prefill_f32_br_ = f32_br;
+            if (!create_pipeline(spirv::attention_prefill_spv, spirv::attention_prefill_spv_words, 4, 44, pipe_attention_prefill_, attn_sg,
+                                 {{0u, attn_steps_256}, {1u, attn_sg_val}, {2u, exact_sg}, {3u, 0u}, {4u, 4u}})) {
                 has_attn_prefill_ = false;
+            } else {
+                (void)create_pipeline(spirv::attention_prefill_spv, spirv::attention_prefill_spv_words, 4, 44, pipe_attention_prefill_f32_, attn_sg,
+                                      {{0u, attn_steps_256}, {1u, attn_sg_val}, {2u, exact_sg}, {3u, 1u}, {4u, f32_br}});
             }
         }
         if (!(st = create_pipeline(spirv::attention_splitk_spv, spirv::attention_splitk_spv_words, 5, 36, pipe_attention_splitk_, attn_sg, {{0u, attn_steps_256}, {1u, attn_sg_val}}))) return st;
@@ -1892,8 +1900,12 @@ public:
             return dispatch_compute(pipe_attention_prefill_wmma_[pi], {&q, &k, &v, &out},
                                     &pc, sizeof(pc), gx, p.n_heads, 1, 1u << 3);
         }
-        // FlashAttention-2 tiled prefill (Br=4 x Bc=8 shared KV tiles) for multi-token prefill.
+        // FlashAttention-2 tiled prefill (Br=8xBc=4 F32 fast path / Br=4xBc=4 general) for multi-token prefill.
         if (has_attn_prefill_ && p.seq_q >= 8u && p.head_dim <= 256u) {
+            if (kv_dt == 0u && pipe_attention_prefill_f32_.pipeline != VK_NULL_HANDLE) {
+                const uint32_t gx = (p.seq_q + attn_prefill_f32_br_ - 1u) / attn_prefill_f32_br_;
+                return dispatch_compute(pipe_attention_prefill_f32_, {&q, &k, &v, &out}, &pc, sizeof(pc), gx, p.n_heads, 1, 1u << 3);
+            }
             const uint32_t gx = (p.seq_q + 3u) / 4u;
             return dispatch_compute(pipe_attention_prefill_, {&q, &k, &v, &out}, &pc, sizeof(pc), gx, p.n_heads, 1, 1u << 3);
         }
@@ -2437,11 +2449,11 @@ private:
         sg_info.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO;
         sg_info.requiredSubgroupSize = req_subgroup_size;
 
-        uint32_t spec_vals[4]{};
-        VkSpecializationMapEntry spec_entries[4]{};
+        uint32_t spec_vals[8]{};
+        VkSpecializationMapEntry spec_entries[8]{};
         uint32_t spec_cnt = 0u;
         for (const auto& [cid, cval] : spec_consts) {
-            if (spec_cnt >= 4u) break;
+            if (spec_cnt >= 8u) break;
             spec_vals[spec_cnt] = cval;
             spec_entries[spec_cnt] = {cid, spec_cnt * static_cast<uint32_t>(sizeof(uint32_t)), sizeof(uint32_t)};
             ++spec_cnt;
@@ -2887,6 +2899,8 @@ private:
     PipelineBundle pipe_attention_512_{};
     PipelineBundle pipe_attention_{};
     PipelineBundle pipe_attention_prefill_{};
+    PipelineBundle pipe_attention_prefill_f32_{};
+    uint32_t attn_prefill_f32_br_ = 4u;
     PipelineBundle pipe_attention_prefill_wmma_[3]{};
     PipelineBundle pipe_attention_prefill_wmma_512_{};
     PipelineBundle pipe_attention_splitk_{};

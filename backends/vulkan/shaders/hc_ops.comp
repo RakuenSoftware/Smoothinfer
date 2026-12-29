@@ -161,19 +161,40 @@ void main() {
         uint y_off = t * H;
 
         float local = 0.0;
-        for (uint d = tid; d < H; d += 256u) {
-            float v = C[h_off + d];
-            if (has_prev) {
-                v = fma(inj, A[y_off + d], v);
-                C[h_off + d] = v;
+        float vals[8];
+        if (H <= 2048u) {
+            uint k = 0u;
+            for (uint d = tid; d < H; d += 256u) {
+                float v = C[h_off + d];
+                if (has_prev) {
+                    v = fma(inj, A[y_off + d], v);
+                    C[h_off + d] = v;
+                }
+                vals[k++] = v;
+                local = fma(v, v, local);
             }
-            local = fma(v, v, local);
-        }
-        float tot = wg_sum_f32(local);
-        float inv_rms = inversesqrt(tot / float(H) + pc.eps);
-        float bias = (pc.p3 != 0u) ? 1.0 : 0.0;
-        for (uint d = tid; d < H; d += 256u) {
-            D[h_off + d] = C[h_off + d] * inv_rms * (B[w_off + d] + bias);
+            float tot = wg_sum_f32(local);
+            float inv_rms = inversesqrt(tot / float(H) + pc.eps);
+            float bias = (pc.p3 != 0u) ? 1.0 : 0.0;
+            k = 0u;
+            for (uint d = tid; d < H; d += 256u) {
+                D[h_off + d] = vals[k++] * inv_rms * (B[w_off + d] + bias);
+            }
+        } else {
+            for (uint d = tid; d < H; d += 256u) {
+                float v = C[h_off + d];
+                if (has_prev) {
+                    v = fma(inj, A[y_off + d], v);
+                    C[h_off + d] = v;
+                }
+                local = fma(v, v, local);
+            }
+            float tot = wg_sum_f32(local);
+            float inv_rms = inversesqrt(tot / float(H) + pc.eps);
+            float bias = (pc.p3 != 0u) ? 1.0 : 0.0;
+            for (uint d = tid; d < H; d += 256u) {
+                D[h_off + d] = C[h_off + d] * inv_rms * (B[w_off + d] + bias);
+            }
         }
         return;
     }
