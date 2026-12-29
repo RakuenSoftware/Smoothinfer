@@ -21,6 +21,7 @@
 #include "core/thread_pool.h"
 #include "core/timer.h"
 #include "smoothinfer/quant.h"
+#include "smoothinfer/simd_math.h"
 
 namespace si {
 
@@ -40,15 +41,6 @@ void advise_willneed_pages(const void* ptr, std::size_t nbytes) noexcept {
 #else
     (void)ptr; (void)nbytes;
 #endif
-}
-
-// Fast Padé [3/4] rational tanh(x) for x >= 0, accurate to < 2e-7 across [0, 5] and ~8x faster than libm std::tanh.
-inline float fast_tanh_pos(float x) noexcept {
-    if (x >= 4.97f) return 1.0f;
-    const float x2 = x * x;
-    const float num = x * (135135.0f + x2 * (17325.0f + x2 * (378.0f + x2)));
-    const float den = 135135.0f + x2 * (62370.0f + x2 * (3150.0f + x2 * 28.0f));
-    return num / den;
 }
 
 struct MoeSpinGuard {
@@ -471,9 +463,7 @@ Status TransformerModel::run_hybrid_moe(Device& fdev, Stream& fs, DeviceScratch&
     };
 
     auto apply_act = [cap](float v) noexcept -> float {
-        if (v <= 0.0f) return 0.0f;
-        const float a = (cap > 0.0f) ? (cap * fast_tanh_pos(v / cap)) : v;
-        return a * a;
+        return si::simd::relu_clamp_sqr_f32(v, cap);
     };
 
     // 1. Exact top-K routing selection on CPU (supports softmax, sigmoid, bias & DeepSeek Noaux-TC groups)
@@ -877,8 +867,28 @@ Status TransformerModel::run_hybrid_moe(Device& fdev, Stream& fs, DeviceScratch&
             // Streams densest missed experts over PCIe to RTX 5080 MXFP4/NVFP4 Tensor Cores while the host CPU (AVX-VNNI)
             // computes the sparsest ~35% of missed experts concurrently using the unused DDR5 bandwidth!
             struct TokW { uint32_t tok; float w; };
-            std::vector<std::vector<TokW>> by_exp(E);
-            std::vector<uint32_t> active_eids;
+            struct HybridStreamTls {
+                std::vector<std::vector<TokW>> by_exp;
+                std::vector<uint32_t> active_eids;
+                std::vector<uint32_t> cpu_eids;
+                std::vector<uint32_t> gpu_eids;
+                std::vector<float> cpu_out_h;
+                std::vector<BlockQ8_1> x_q8_all;
+                std::vector<uint32_t> tile_k;
+                std::vector<uint32_t> tok_cnt;
+            };
+            static thread_local HybridStreamTls s_tls;
+            auto& by_exp      = s_tls.by_exp;
+            auto& active_eids = s_tls.active_eids;
+            auto& cpu_eids    = s_tls.cpu_eids;
+            auto& gpu_eids    = s_tls.gpu_eids;
+            auto& cpu_out_h   = s_tls.cpu_out_h;
+            auto& x_q8_all    = s_tls.x_q8_all;
+            auto& tile_k      = s_tls.tile_k;
+            auto& tok_cnt     = s_tls.tok_cnt;
+            if (by_exp.size() < E) by_exp.resize(E);
+            for (uint32_t e = 0u; e < E; ++e) by_exp[e].clear();
+            active_eids.clear();
             active_eids.reserve(std::min<uint32_t>(E, n_host));
             for (const auto& hi : host_items) {
                 if (by_exp[hi.eid].empty()) active_eids.push_back(hi.eid);
@@ -893,10 +903,10 @@ Status TransformerModel::run_hybrid_moe(Device& fdev, Stream& fs, DeviceScratch&
                 }
                 return (std::thread::hardware_concurrency() >= 10u) ? 35 : 25;
             }();
-            std::vector<uint32_t> cpu_eids;
-            std::vector<uint32_t> gpu_eids;
+            cpu_eids.clear();
+            gpu_eids.clear();
             const uint32_t min_hybrid_exps = stream_nvfp4 ? 16u : 32u;
-            const uint32_t min_hybrid_seq  = stream_nvfp4 ? 128u : 512u;
+            const uint32_t min_hybrid_seq  = stream_nvfp4 ? 128u : 64u;
             const bool explicit_pct = (std::getenv("SI_CPU_PREFILL_PCT") != nullptr);
             if (cpu_prefill_pct > 0 && seq_q >= min_hybrid_seq && active_eids.size() >= min_hybrid_exps && moe_pool.num_threads() >= 4u) {
                 std::sort(active_eids.begin(), active_eids.end(), [&](uint32_t a, uint32_t b) {
@@ -929,19 +939,18 @@ Status TransformerModel::run_hybrid_moe(Device& fdev, Stream& fs, DeviceScratch&
                 gpu_eids.assign(active_eids.begin() + static_cast<std::ptrdiff_t>(n_cpu), active_eids.end());
                 std::sort(gpu_eids.begin(), gpu_eids.end()); // Coalesce contiguous PCIe DMA runs!
             } else {
-                gpu_eids = std::move(active_eids);
+                gpu_eids.swap(active_eids);
                 std::sort(gpu_eids.begin(), gpu_eids.end());
             }
 
             // Launch CPU sparse-expert Q8_1 quantization + AVX-VNNI execution concurrently BEFORE GPU tile prep/submission
             // so host P-cores overlap tile metadata prep, PCIe DMA, AND Blackwell Tensor Core MMA from t=0!
-            std::vector<float> cpu_out_h;
             std::thread cpu_thr;
             if (!cpu_eids.empty()) {
                 cpu_out_h.assign(static_cast<std::size_t>(seq_q) * lat_dim, 0.0f);
+                x_q8_all.resize(static_cast<std::size_t>(seq_q) * nb_lat);
                 cpu_thr = std::thread([&]() {
                     const std::size_t x_q8_blocks = static_cast<std::size_t>(nb_lat);
-                    std::vector<BlockQ8_1> x_q8_all(static_cast<std::size_t>(seq_q) * x_q8_blocks);
                     moe_pool.parallel_for(seq_q, [&](std::size_t b, std::size_t e) {
                         for (std::size_t t_i = b; t_i < e; ++t_i) {
                             const float* xrow = latent_host + t_i * lat_dim;
@@ -956,9 +965,9 @@ Status TransformerModel::run_hybrid_moe(Device& fdev, Stream& fs, DeviceScratch&
                     const bool use_gelu = cfg_.use_gelu;
                     std::mutex out_merge_mu;
                     moe_pool.parallel_for(cpu_eids.size(), [&](std::size_t eb, std::size_t ee) {
-                        std::vector<float> act_f32;
-                        std::vector<BlockQ8_1> act_q8;
-                        std::vector<float> local_o;
+                        thread_local std::vector<float> act_f32;
+                        thread_local std::vector<BlockQ8_1> act_q8;
+                        thread_local std::vector<float> local_o;
                         for (std::size_t ci = eb; ci < ee; ++ci) {
                             const uint32_t eid = cpu_eids[ci];
                             const auto& toks = by_exp[eid];
@@ -1092,8 +1101,8 @@ Status TransformerModel::run_hybrid_moe(Device& fdev, Stream& fs, DeviceScratch&
 
             // Precompute tile_max_k per tile & stage ALL tile_ids/tile_w in ONE HostPinned buffer!
             const std::size_t n_tiles = (gpu_eids.size() + kTileExps - 1u) / kTileExps;
-            std::vector<uint32_t> tile_k(n_tiles, 0u);
-            std::vector<uint32_t> tok_cnt(seq_q, 0u);
+            tile_k.assign(n_tiles, 0u);
+            tok_cnt.assign(seq_q, 0u);
             std::size_t total_meta_bytes = 0u;
             for (std::size_t ti = 0u; ti < n_tiles; ++ti) {
                 const std::size_t e_beg = ti * kTileExps;

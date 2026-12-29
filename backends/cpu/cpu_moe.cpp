@@ -1,5 +1,6 @@
 #include "cpu/cpu_kernels.h"
 #include "smoothinfer/quant.h"
+#include "smoothinfer/simd_math.h"
 
 #include <algorithm>
 #include <atomic>
@@ -111,9 +112,7 @@ inline void moe_dot_x4(DType dt, const float* af, const BlockQ8_1* aq,
 }
 
 inline float moe_apply_nongated(float v, float cap) noexcept {
-    if (v <= 0.0f) return 0.0f;
-    const float a = (cap > 0.0f) ? std::min(v, cap) : v;
-    return a * a;
+    return si::simd::relu_clamp_sqr_f32(v, cap);
 }
 
 Status moe_route_topk(const MoeFusedParams& p, uint32_t M, uint32_t E, uint32_t K_top,
