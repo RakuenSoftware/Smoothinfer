@@ -163,6 +163,12 @@ void vec_dot_q8_0_q8_1_mx4(const BlockQ8_1* a_blk_major, uint32_t m_stride, uint
                            const void* row0, const void* row1,
                            const void* row2, const void* row3,
                            uint32_t k, float out[][4]) noexcept;
+// Split compact block-major Q8_0 micro-kernel: a_qs is [nb][m_stride][32] int8 (32B-aligned, 0 cacheline splits)
+// and a_ds is [nb][m_stride][2] float ({d, -128.0f * s} pre-multiplied once during pack).
+void vec_dot_q8_0_q8_1_mx4_packed(const int8_t* a_qs, const float* a_ds, uint32_t m_stride, uint32_t m_cnt,
+                                  const void* row0, const void* row1,
+                                  const void* row2, const void* row3,
+                                  uint32_t k, float out[][4]) noexcept;
 void vec_dot_q4_k_q8_1_4x4(const BlockQ8_1* const a_rows[4], uint32_t m_cnt,
                            const void* row0, const void* row1,
                            const void* row2, const void* row3,

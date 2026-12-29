@@ -3630,6 +3630,39 @@ int main() {
                 }
                 std::printf("  [cpu mx4 q8_0 mc=1,2,7,16,25,32] parity OK\n");
 
+                // Direct vec_dot_q8_0_q8_1_mx4_packed vs vec_dot_q8_0_q8_1_mx4 (incl. zero row & nb=1 edge case)
+                std::vector<int8_t> abm_qs(static_cast<std::size_t>(Mq) * nbq * 32u);
+                std::vector<float>  abm_ds(static_cast<std::size_t>(Mq) * nbq * 2u);
+                for (uint32_t b = 0u; b < nbq; ++b) {
+                    for (uint32_t m = 0u; m < Mq; ++m) {
+                        const auto& src = aq[m * nbq + b];
+                        const std::size_t idx = static_cast<std::size_t>(b) * Mq + m;
+                        std::memcpy(abm_qs.data() + idx * 32u, src.qs, 32u);
+                        abm_ds[idx * 2u + 0u] = src.d;
+                        abm_ds[idx * 2u + 1u] = -128.0f * src.s;
+                    }
+                }
+                for (uint32_t k_sub : {32u, Kq}) {
+                    for (uint32_t mc : {1u, 2u, 4u, 7u, 16u, 25u, 32u}) {
+                        float got_pk[32][4]{}, ref_mx[32][4]{};
+                        si::vec_dot_q8_0_q8_1_mx4_packed(abm_qs.data(), abm_ds.data(), Mq, mc,
+                                                         wb.data(), wb.data() + rb, wb.data() + 2u * rb, wb.data() + 3u * rb,
+                                                         k_sub, got_pk);
+                        si::vec_dot_q8_0_q8_1_mx4(abm.data(), Mq, mc,
+                                                  wb.data(), wb.data() + rb, wb.data() + 2u * rb, wb.data() + 3u * rb,
+                                                  k_sub, ref_mx);
+                        float max_pd = 0.0f;
+                        for (uint32_t m = 0u; m < mc; ++m) {
+                            for (int j = 0; j < 4; ++j) {
+                                max_pd = std::max(max_pd, std::fabs(got_pk[m][j] - ref_mx[m][j]));
+                                if (m == 3u) check(got_pk[m][j] == 0.0f, "vec_dot_q8_0_q8_1_mx4_packed zero row exact");
+                            }
+                        }
+                        check(max_pd < 1e-5f, "vec_dot_q8_0_q8_1_mx4_packed parity");
+                    }
+                }
+                std::printf("  [cpu mx4_packed q8_0 k=32/512 mc=1..32] parity OK\n");
+
                 // End-to-end CpuDevice::op_gemm(Q8_0, M=19, N=37, beta=0/0.35) vs M=1 reference
                 auto ba = *cpu->allocate(ha.size() * 4), bb = *cpu->allocate(wb.size()), bc = *cpu->allocate(hc_init.size() * 4);
                 auto ba1 = *cpu->allocate(Kq * 4), bc1 = *cpu->allocate(Nq * 4);

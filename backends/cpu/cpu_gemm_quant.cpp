@@ -377,18 +377,31 @@ void gemm_quant_f32(ThreadPool& pool, const CpuFeatures& features,
             }
         }
         const bool use_q8_mx4 = (p.b_dtype == DType::Q8_0 && p.M >= 8u);
-        thread_local std::vector<BlockQ8_1> a_bm;
-        const BlockQ8_1* a_bm_ptr = nullptr;
+        struct alignas(32) BlockQ8_0Qs { int8_t qs[32]; };
+        struct BlockQ8_0Ds { float d; float neg128_s; };
+        thread_local std::vector<BlockQ8_0Qs> a_bm_qs;
+        thread_local std::vector<BlockQ8_0Ds> a_bm_ds;
+        const int8_t* a_qs_ptr = nullptr;
+        const float*  a_ds_ptr = nullptr;
         if (use_q8_mx4) {
-            if (a_bm.size() < need_q8) a_bm.resize(need_q8);
-            BlockQ8_1* bm_mut = a_bm.data();
-            for (uint32_t i = 0u; i < p.M; ++i) {
-                const BlockQ8_1* src_row = a_q8_ptr + static_cast<std::size_t>(i) * nb_q8;
-                for (uint32_t b = 0u; b < nb_q8; ++b) {
-                    bm_mut[static_cast<std::size_t>(b) * p.M + i] = src_row[b];
+            if (a_bm_qs.size() < need_q8) a_bm_qs.resize(need_q8);
+            if (a_bm_ds.size() < need_q8) a_bm_ds.resize(need_q8);
+            BlockQ8_0Qs* qs_mut = a_bm_qs.data();
+            BlockQ8_0Ds* ds_mut = a_bm_ds.data();
+            auto pack_blk_range = [&](std::size_t b_beg, std::size_t b_end) {
+                for (std::size_t b = b_beg; b < b_end; ++b) {
+                    const std::size_t dst_base = b * p.M;
+                    for (uint32_t i = 0u; i < p.M; ++i) {
+                        const BlockQ8_1& src = a_q8_ptr[static_cast<std::size_t>(i) * nb_q8 + b];
+                        std::memcpy(qs_mut[dst_base + i].qs, src.qs, 32u);
+                        ds_mut[dst_base + i] = {src.d, -128.0f * src.s};
+                    }
                 }
-            }
-            a_bm_ptr = bm_mut;
+            };
+            if (need_q8 >= 1024u) pool.parallel_for_capped(nb_q8, p.max_threads, pack_blk_range);
+            else pack_blk_range(0u, nb_q8);
+            a_qs_ptr = reinterpret_cast<const int8_t*>(qs_mut);
+            a_ds_ptr = reinterpret_cast<const float*>(ds_mut);
         }
         const std::size_t n_groups = (p.N + 3u) >> 2;
         pool.parallel_for_capped(n_groups, p.max_threads, [&](std::size_t g_begin, std::size_t g_end) {
@@ -408,7 +421,9 @@ void gemm_quant_f32(ThreadPool& pool, const CpuFeatures& features,
                     for (uint32_t i0 = 0u; i0 < p.M; i0 += 32u) {
                         const uint32_t mc = std::min<uint32_t>(32u, p.M - i0);
                         float dmx4[32][4];
-                        vec_dot_q8_0_q8_1_mx4(a_bm_ptr + i0, p.M, mc, r0, r1, r2, r3, p.K, dmx4);
+                        vec_dot_q8_0_q8_1_mx4_packed(a_qs_ptr + static_cast<std::size_t>(i0) * 32u,
+                                                     a_ds_ptr + static_cast<std::size_t>(i0) * 2u,
+                                                     p.M, mc, r0, r1, r2, r3, p.K, dmx4);
                         for (uint32_t m = 0u; m < mc; ++m) {
                             float* dst = c + static_cast<std::size_t>(i0 + m) * out_ldc + p.c_col_offset + j;
                             if (p.beta == 0.0f) {
