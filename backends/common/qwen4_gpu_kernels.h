@@ -7011,8 +7011,7 @@ k_moe_up_relu_sqr_nvfp4(const float* __restrict__ X,
     const uint8_t* row = base + static_cast<std::size_t>(slot) * exp_bytes + static_cast<std::size_t>(n) * row_bytes;
     const float v = moe_nvfp4_dot_row_f4(row, X + static_cast<std::size_t>(m) * H, H, lane);
     if (lane == 0u) {
-        const float r = (v > 0.0f) ? ((cap > 0.0f) ? (cap * tanhf(v / cap)) : v) : 0.0f;
-        Act[out_idx] = r * r;
+        Act[out_idx] = relu_clamp_sqr_f32(v, cap);
     }
 }
 
@@ -15176,19 +15175,14 @@ k_moe_grouped_mxfp4_mma_up_relu_sqr(const uint32_t* __restrict__ XFp4,
             __syncthreads();
         }
 
-        auto relu2 = [&](float v) -> float {
-            if (v <= 0.0f) return 0.0f;
-            float r = v * v;
-            return (relu_clamp > 0.0f && r > relu_clamp) ? relu_clamp : r;
-        };
         const uint32_t c0 = nbase + tig * 2u;
         for (uint32_t mt = 0u; mt < m_lim; ++mt) {
             const uint32_t r0 = mt * 16u + grp;
             const uint32_t r1 = r0 + 8u;
-            smem.sOut[r0][c0 + 0u] = relu2(acc[mt][0]);
-            smem.sOut[r0][c0 + 1u] = relu2(acc[mt][1]);
-            smem.sOut[r1][c0 + 0u] = relu2(acc[mt][2]);
-            smem.sOut[r1][c0 + 1u] = relu2(acc[mt][3]);
+            smem.sOut[r0][c0 + 0u] = relu_clamp_sqr_f32(acc[mt][0], relu_clamp);
+            smem.sOut[r0][c0 + 1u] = relu_clamp_sqr_f32(acc[mt][1], relu_clamp);
+            smem.sOut[r1][c0 + 0u] = relu_clamp_sqr_f32(acc[mt][2], relu_clamp);
+            smem.sOut[r1][c0 + 1u] = relu_clamp_sqr_f32(acc[mt][3], relu_clamp);
         }
         __syncthreads();
 

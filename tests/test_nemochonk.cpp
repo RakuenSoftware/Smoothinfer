@@ -1339,6 +1339,249 @@ void test_mxfp4_gpu_gemm_and_fused_gu_parity() {
     std::printf("[PASS] hip:0 MXFP4 GEMV (M=1,2,4,6,16; N=512,2048; ldc/beta) parity\n");
 }
 
+
+static void test_nemochonk_hybrid_m64_coexec() {
+    // Regression test for Regime 2 MXFP4 CPU+GPU hybrid co-execution at medium prefill (M=72 >= 64, E=40 >= 32)
+    // and thread_local container reuse across consecutive forward() calls.
+    si::DeviceRegistry reg;
+    (void)reg.discover();
+    si::Device* gpu_dev = reg.find_device("cuda:0");
+    if (!gpu_dev) gpu_dev = reg.find_device("hip:0");
+    if (!gpu_dev) {
+        std::printf("[SKIP] NemoChonk M=72 hybrid co-exec parity (no cuda:0/hip:0)\n");
+        return;
+    }
+
+    const uint32_t H = 256;
+    const uint32_t V = 128;
+    const uint32_t n_head = 4;
+    const uint32_t head_dim = 64;
+    const uint32_t hc_mult = 3;
+    const uint32_t moe_lat = 256;
+    const uint32_t moe_ff = 128;
+    const uint32_t n_exp = 40;
+    const uint32_t n_exp_used = 6;
+
+    std::mt19937 rng(4242);
+    std::uniform_real_distribution<float> dist(-0.12f, 0.12f);
+    auto rand_f32 = [&](std::size_t n) {
+        std::vector<float> v(n);
+        for (float& x : v) x = dist(rng);
+        return v;
+    };
+    auto rand_mxfp4 = [&](uint32_t rows, uint32_t cols) {
+        auto f = rand_f32(static_cast<std::size_t>(rows) * cols);
+        const std::size_t rb = si::dtype_nbytes(si::DType::MXFP4, cols);
+        std::vector<uint8_t> out(static_cast<std::size_t>(rows) * rb);
+        for (uint32_t r = 0; r < rows; ++r) {
+            si::quantize_row_mxfp4(f.data() + static_cast<std::size_t>(r) * cols,
+                                   out.data() + static_cast<std::size_t>(r) * rb, cols);
+        }
+        return out;
+    };
+
+    MiniGgufWriter w;
+    w.add_str("general.architecture", "nemochonk");
+    w.add_str("general.name", "NemoChonk-Hybrid-M64-Synthetic");
+    w.add_u32("nemochonk.block_count", 1);
+    w.add_u32("nemochonk.embedding_length", H);
+    w.add_u32("nemochonk.context_length", 256);
+    w.add_u32("nemochonk.attention.head_count", n_head);
+    w.add_i32_arr("nemochonk.attention.head_count_kv", {1});
+    w.add_i32_arr("nemochonk.feed_forward_length", {0});
+    w.add_i32_arr("nemochonk.expert_feed_forward_length", {static_cast<int32_t>(moe_ff)});
+    w.add_u32("nemochonk.attention.key_length", head_dim);
+    w.add_u32("nemochonk.attention.value_length", head_dim);
+    w.add_f32("nemochonk.attention.layer_norm_rms_epsilon", 1e-5f);
+    w.add_f32("nemochonk.attention.layer_norm_epsilon", 1e-6f);
+    w.add_u32("nemochonk.hyper_connection.count", hc_mult);
+    w.add_u32("nemochonk.expert_count", n_exp);
+    w.add_u32("nemochonk.expert_used_count", n_exp_used);
+    w.add_u32("nemochonk.expert_shared_count", 1);
+    w.add_u32("nemochonk.moe_latent_size", moe_lat);
+    w.add_f32("nemochonk.expert_weights_scale", 3.16f);
+    w.add_bool("nemochonk.expert_weights_norm", true);
+    w.add_u32("nemochonk.expert_gating_func", 2);
+    w.add_str("nemochonk.router_bias_space", "score");
+
+    std::vector<std::string> vocab(V);
+    for (uint32_t i = 0; i < V; ++i) vocab[i] = "tok" + std::to_string(i);
+    w.add_str("tokenizer.ggml.model", "gpt2");
+    w.add_str_arr("tokenizer.ggml.tokens", vocab);
+    w.add_u32("tokenizer.ggml.bos_token_id", 1);
+    w.add_u32("tokenizer.ggml.eos_token_id", 2);
+
+    auto add_f32_t = [&](const std::string& name, const std::vector<uint64_t>& dims, const std::vector<float>& v) {
+        w.add_tensor(name, dims, 0, v.data(), v.size() * sizeof(float));
+    };
+
+    add_f32_t("token_embd.weight", {H, V}, rand_f32(H * V));
+    add_f32_t("output.weight", {H, V}, rand_f32(H * V));
+    add_f32_t("output_norm.weight", {H}, std::vector<float>(H, 1.0f));
+    add_f32_t("hc_head_read.weight", {hc_mult}, {0.35f, 0.35f, 0.30f});
+
+    std::vector<float> id_mix = {0.9f, 0.05f, 0.05f, 0.05f, 0.9f, 0.05f, 0.05f, 0.05f, 0.9f};
+    std::vector<float> hc_rw = {0.4f, 0.35f, 0.25f};
+    const std::string p = "blk.0.";
+    add_f32_t(p + "attn_norm.weight", {H}, std::vector<float>(H, 1.0f));
+    add_f32_t(p + "hc_attn_read.weight", {hc_mult}, hc_rw);
+    add_f32_t(p + "hc_attn_write.weight", {hc_mult}, hc_rw);
+    add_f32_t(p + "hc_attn_mix.weight", {hc_mult, hc_mult}, id_mix);
+    add_f32_t(p + "attn_q.weight", {H, n_head * head_dim}, rand_f32(H * n_head * head_dim));
+    add_f32_t(p + "attn_k.weight", {H, head_dim}, rand_f32(H * head_dim));
+    add_f32_t(p + "attn_v.weight", {H, head_dim}, rand_f32(H * head_dim));
+    add_f32_t(p + "attn_output.weight", {n_head * head_dim, H}, rand_f32(n_head * head_dim * H));
+    add_f32_t(p + "ffn_norm.weight", {H}, std::vector<float>(H, 1.0f));
+    add_f32_t(p + "hc_ffn_read.weight", {hc_mult}, hc_rw);
+    add_f32_t(p + "hc_ffn_write.weight", {hc_mult}, hc_rw);
+    add_f32_t(p + "hc_ffn_mix.weight", {hc_mult, hc_mult}, id_mix);
+    add_f32_t(p + "hc_moe_read.weight", {hc_mult}, {0.3f, 0.4f, 0.3f});
+    add_f32_t(p + "ffn_pre_exp_norm.weight", {H}, std::vector<float>(H, 1.0f));
+    add_f32_t(p + "ffn_gate_inp.weight", {H, n_exp}, rand_f32(H * n_exp));
+    add_f32_t(p + "exp_probs_b.bias", {n_exp}, rand_f32(n_exp));
+    add_f32_t(p + "ffn_latent_down.weight", {H, moe_lat}, rand_f32(H * moe_lat));
+    add_f32_t(p + "ffn_latent_up.weight", {moe_lat, H}, rand_f32(moe_lat * H));
+    add_f32_t(p + "ffn_routed_norm.weight", {moe_lat}, std::vector<float>(moe_lat, 1.0f));
+    add_f32_t(p + "ffn_up_shexp.weight", {H, moe_ff}, rand_f32(H * moe_ff));
+    add_f32_t(p + "ffn_down_shexp.weight", {moe_ff, H}, rand_f32(moe_ff * H));
+    auto up_mx = rand_mxfp4(n_exp * moe_ff, moe_lat);
+    auto dn_mx = rand_mxfp4(n_exp * moe_lat, moe_ff);
+    w.add_tensor(p + "ffn_up_exps.weight", {moe_lat, moe_ff, n_exp}, 39, up_mx.data(), up_mx.size());
+    w.add_tensor(p + "ffn_down_exps.weight", {moe_ff, moe_lat, n_exp}, 39, dn_mx.data(), dn_mx.size());
+
+    const std::string gguf_path = "/tmp/test_nemochonk_hybrid_m64.gguf";
+    CHECK(w.write(gguf_path), "wrote synthetic NemoChonk M64 hybrid GGUF");
+    auto ar_or = si::load_model_archive(gguf_path);
+    CHECK(ar_or.is_ok(), "load_model_archive hybrid M64 succeeded");
+    if (!ar_or) { std::filesystem::remove(gguf_path); return; }
+
+    auto plan_gpu = si::PlacementPlanner::plan((*ar_or)->config, {gpu_dev});
+    CHECK(plan_gpu.is_ok(), "hybrid M64 GPU PlacementPlan succeeded");
+    if (!plan_gpu) { std::filesystem::remove(gguf_path); return; }
+
+    auto model_ref = si::TransformerModel::load(**ar_or, *plan_gpu, 160, si::KVDType::F32);
+    ::setenv("SI_GPU_EXP_CACHE_SLOTS", "4", 1);
+    auto model_r2 = si::TransformerModel::load(**ar_or, *plan_gpu, 160, si::KVDType::F32);
+    ::unsetenv("SI_GPU_EXP_CACHE_SLOTS");
+    CHECK(model_ref.is_ok() && model_r2.is_ok(), "hybrid M64 all-VRAM and Regime 2 loads succeeded");
+    if (model_ref && model_r2) {
+        std::vector<int32_t> prompt_a(72), prompt_b(72);
+        for (uint32_t i = 0; i < 72u; ++i) {
+            prompt_a[i] = static_cast<int32_t>((i * 7u + 3u) % V);
+            prompt_b[i] = static_cast<int32_t>((i * 11u + 19u) % V);
+        }
+        float worst_diff = 0.0f;
+        float worst_rel_l2 = 0.0f;
+        float max_ref_abs = 0.0f;
+        for (int pass = 0; pass < 2; ++pass) {
+            const auto& pr = (pass == 0) ? prompt_a : prompt_b;
+            const uint32_t pos = static_cast<uint32_t>(pass) * 72u;
+            auto ref_out = (*model_ref)->forward(pr, pos);
+            auto r2_out  = (*model_r2)->forward(pr, pos);
+            CHECK(ref_out.is_ok() && r2_out.is_ok(), "hybrid M64 forward succeeded");
+            if (ref_out && r2_out) {
+                double num = 0.0, den = 0.0;
+                for (uint32_t i = 0; i < V; ++i) {
+                    const float rv = (*ref_out)[i];
+                    const float dv = (*r2_out)[i] - rv;
+                    worst_diff = std::max(worst_diff, std::fabs(dv));
+                    max_ref_abs = std::max(max_ref_abs, std::fabs(rv));
+                    num += static_cast<double>(dv) * dv;
+                    den += static_cast<double>(rv) * rv;
+                }
+                worst_rel_l2 = std::max(worst_rel_l2, static_cast<float>(std::sqrt(num / std::max(den, 1e-12))));
+            }
+        }
+        const auto& st = (*model_r2)->stats();
+        CHECK(worst_rel_l2 < 1.2e-1f, "NemoChonk M=72 E=40 Regime 2 hybrid co-exec parity vs all-VRAM");
+        CHECK(st.moe_nvme_cache_hits == 0, "NemoChonk M=72 hybrid co-exec has ZERO NVMe hits");
+        CHECK(st.moe_ram_cache_hits > 0 && st.moe_gpu_cache_hits > 0, "NemoChonk M=72 hybrid co-exec uses VRAM and RAM");
+        std::printf("[PASS] NemoChonk M=72 E=40 Regime 2 CPU+GPU hybrid co-exec parity (2 passes) "
+                    "max_diff=%.4e rel_l2=%.4e max_ref=%.3f (VRAM=%llu, RAM=%llu)\n",
+                    worst_diff, worst_rel_l2, max_ref_abs,
+                    static_cast<unsigned long long>(st.moe_gpu_cache_hits),
+                    static_cast<unsigned long long>(st.moe_ram_cache_hits));
+    }
+
+    std::filesystem::remove(gguf_path);
+}
+
+
+static void test_mxfp4_moe_soft_tanh_relu_clamp() {
+    // Regression test distinguishing soft-tanh ReLU^2: (cap * tanh(v / cap))^2 (saturates at cap^2=256)
+    // from hard-clamping v*v at cap (16) or hard-clamping v at cap (std::min(v, cap)^2).
+    // Uses exact-E2M1 inputs & weights (0 FP4 quantization noise) with up_proj dot = 8.0 (cap=16.0):
+    //   soft-tanh: (16 * tanh(0.5))^2 = 54.614...
+    //   hard v*v:  min(64, 16)        = 16.0 (old Blackwell MMA bug)
+    //   hard v:    min(8, 16)^2       = 64.0 (old cpu_moe.cpp bug)
+    si::DeviceRegistry reg;
+    (void)reg.discover();
+    si::Device* cpu_dev = reg.find_device("cpu:0");
+    CHECK(cpu_dev != nullptr, "soft-tanh test found cpu:0");
+    if (!cpu_dev) return;
+
+    const uint32_t M = 64u, H = 256u, FF = 128u, E = 2u, K_top = 1u;
+    const float cap = 16.0f;
+    // Exact E2M1: x = 1.5, wu = 0.03125 -> up dot = 256 * 1.5 * 0.03125 = 12.0f
+    // After soft-tanh ReLU^2: y = (16 * tanh(12/16))^2 = 103.274... (nearest MXFP4 E2M1 = 3.0*32 = 96.0 -> 7.0% rel)
+    //   Old broken Blackwell MMA hard-clamp v*v<=16 gave 16.0 (84.5% rel error!)
+    //   Old broken cpu_moe.cpp hard-clamp min(v,16)^2 gave 144.0 (39.4% rel error!)
+    // Exact E2M1 down: wd = 0.0625 -> down dot = 128 * y * 0.0625 = 8 * y
+    // With router logits = [2.0, -2.0], sigmoid(2.0) = 0.880797, weights_scale = 1.0f
+    std::vector<float> x(static_cast<std::size_t>(M) * H, 1.5f);
+    std::vector<float> rl(static_cast<std::size_t>(M) * E, -2.0f);
+    for (uint32_t m = 0u; m < M; ++m) rl[m * E + (m & 1u)] = 2.0f;
+    std::vector<float> wu_f(static_cast<std::size_t>(E) * FF * H, 0.03125f);
+    std::vector<float> wd_f(static_cast<std::size_t>(E) * H * FF, 0.0625f);
+    const std::size_t urb = si::dtype_nbytes(si::DType::MXFP4, H);
+    const std::size_t drb = si::dtype_nbytes(si::DType::MXFP4, FF);
+    std::vector<uint8_t> wu(static_cast<std::size_t>(E) * FF * urb);
+    std::vector<uint8_t> wd(static_cast<std::size_t>(E) * H * drb);
+    for (uint32_t r = 0u; r < E * FF; ++r) si::quantize_row_mxfp4(wu_f.data() + static_cast<std::size_t>(r) * H, wu.data() + static_cast<std::size_t>(r) * urb, H);
+    for (uint32_t r = 0u; r < E * H; ++r) si::quantize_row_mxfp4(wd_f.data() + static_cast<std::size_t>(r) * FF, wd.data() + static_cast<std::size_t>(r) * drb, FF);
+
+    const float up_exact = 256.0f * 1.5f * 0.03125f;  // 12.0f
+    const float act_ref = std::pow(cap * std::tanh(up_exact / cap), 2.0f);  // 103.274...
+    const float sig2 = 1.0f / (1.0f + std::exp(-2.0f));
+    const float out_ref = sig2 * (128.0f * act_ref * 0.0625f);
+
+    si::MoeFusedParams mp{};
+    mp.M = M; mp.H = H; mp.FF = FF; mp.num_experts = E; mp.top_k = K_top;
+    mp.norm_topk_prob = false; mp.gelu = false;
+    mp.gate_dtype = si::DType::MXFP4; mp.up_dtype = si::DType::MXFP4; mp.down_dtype = si::DType::MXFP4;
+    mp.non_gated = true; mp.relu_clamp = cap; mp.sigmoid_gating = true; mp.weights_scale = 1.0f;
+
+    auto run_dev = [&](si::Device* dev, const char* label, float tol) {
+        auto bx = dev->allocate(x.size() * sizeof(float), si::MemDomain::DeviceLocal);
+        auto brl = dev->allocate(rl.size() * sizeof(float), si::MemDomain::DeviceLocal);
+        auto bwu = dev->allocate(wu.size(), si::MemDomain::DeviceLocal);
+        auto bwd = dev->allocate(wd.size(), si::MemDomain::DeviceLocal);
+        auto bo = dev->allocate(x.size() * sizeof(float), si::MemDomain::DeviceLocal);
+        CHECK(bx && brl && bwu && bwd && bo, "soft-tanh allocs succeeded");
+        CHECK(dev->copy_to_device(**bx, 0, x.data(), x.size() * sizeof(float)).is_ok(), "H2D x");
+        CHECK(dev->copy_to_device(**brl, 0, rl.data(), rl.size() * sizeof(float)).is_ok(), "H2D rl");
+        CHECK(dev->copy_to_device(**bwu, 0, wu.data(), wu.size()).is_ok(), "H2D wu");
+        CHECK(dev->copy_to_device(**bwd, 0, wd.data(), wd.size()).is_ok(), "H2D wd");
+        auto& st = dev->default_stream();
+        CHECK(dev->op_moe_fused_ffn(st, **bx, **brl, **bwu, **bwu, **bwd, **bo, mp).is_ok(), "op_moe_fused_ffn soft-tanh");
+        CHECK(st.synchronize().is_ok(), "sync soft-tanh");
+        std::vector<float> out(x.size());
+        CHECK(dev->copy_from_device(out.data(), **bo, 0, out.size() * sizeof(float)).is_ok(), "D2H out");
+        float max_rel = 0.0f;
+        for (float v : out) max_rel = std::max(max_rel, std::fabs(v - out_ref) / out_ref);
+        CHECK(max_rel < tol, label);
+        std::printf("[PASS] %s soft-tanh ReLU^2 (v=12, cap=16): got=%.3f ref=%.3f max_rel=%.4e\n",
+                    label, out[0], out_ref, max_rel);
+    };
+
+    run_dev(cpu_dev, "cpu:0 MXFP4 MoE", 1e-2f);
+    if (si::Device* cu = reg.find_device("cuda:0")) {
+        // Blackwell FP4 TC quantizes act=54.614 to nearest E2M1 (56.0 -> ~2.5% rel), whereas
+        // broken hard-clamp v*v<=16 gave 16.0 (~71% rel error!) and hard-clamp v<=16 gave 64.0 (~17% rel error!).
+        run_dev(cu, "cuda:0 MXFP4 MoE", 1e-1f);
+    }
+}
+
 int main() {
     test_ggml_mxfp4_layout_and_simd();
     test_thread_pool_active_spin_dekker();
@@ -1351,6 +1594,8 @@ int main() {
     test_gdp_r3_gpu_vtile_parity();
     test_mxfp4_gpu_gemm_and_fused_gu_parity();
     test_nemochonk_e2e_and_parity();
+    test_nemochonk_hybrid_m64_coexec();
+    test_mxfp4_moe_soft_tanh_relu_clamp();
     if (g_failures > 0) {
         std::fprintf(stderr, "FAILED: %d failure(s)\n", g_failures);
         return 1;

@@ -17,18 +17,9 @@
 #include "core/thread_pool.h"
 #include "core/timer.h"
 #include "smoothinfer/quant.h"
+#include "smoothinfer/simd_math.h"
 
 namespace si {
-
-namespace {
-
-inline float tp2_fast_tanh_pos(float x) noexcept {
-    if (x >= 10.0f) return 1.0f;
-    const float e = std::exp(-2.0f * x);
-    return (1.0f - e) / (1.0f + e);
-}
-
-} // namespace
 
 static ThreadPool& tp2_moe_ram_pool();
 ThreadPool& tp2_moe_ram_pool_ref() { return tp2_moe_ram_pool(); }
@@ -188,9 +179,7 @@ void TransformerModel::cputail_begin_step(uint32_t /*seq_q*/) {
                 dst.s = d * static_cast<float>(s0_v + s1_v);
             };
             auto apply_act = [cap](float v) noexcept -> float {
-                if (v <= 0.0f) return 0.0f;
-                const float a = (cap > 0.0f) ? (cap * tp2_fast_tanh_pos(v / cap)) : v;
-                return a * a;
+                return si::simd::relu_clamp_sqr_f32(v, cap);
             };
 
             std::vector<BlockQ8_1> lat_q8(8u * nb_lat);
@@ -587,9 +576,7 @@ Status TransformerModel::run_hybrid_moe_tp2(
     };
 
     auto apply_act = [cap](float v) noexcept -> float {
-        if (v <= 0.0f) return 0.0f;
-        const float a = (cap > 0.0f) ? (cap * tp2_fast_tanh_pos(v / cap)) : v;
-        return a * a;
+        return si::simd::relu_clamp_sqr_f32(v, cap);
     };
 
     // 1. Exact Top-K routing on CPU (supports softmax, sigmoid, bias & DeepSeek Noaux-TC groups)
