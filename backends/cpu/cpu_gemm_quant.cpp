@@ -2,6 +2,7 @@
 #include "smoothinfer/quant.h"
 
 #include <algorithm>
+#include <cstdint>
 #include <cmath>
 #include <cstring>
 #include <vector>
@@ -329,16 +330,98 @@ static inline void vec_dot_q8_1_4x4_dispatch(DType dt, const BlockQ8_1* const a_
 }
 #endif
 
+namespace {
+
+struct CpuGemmAPreqCache {
+    struct alignas(32) BlockQ8_0Qs { int8_t qs[32]; };
+    struct BlockQ8_0Ds { float d; float neg128_s; };
+
+    const float* a_ptr = nullptr;
+    uint32_t M = 0u;
+    uint32_t K = 0u;
+    bool q8_valid = false;
+    bool bm_valid = false;
+    bool bf16_valid = false;
+
+    std::vector<BlockQ8_1> a_q8;
+    std::vector<BlockQ8_0Qs> a_bm_qs;
+    std::vector<BlockQ8_0Ds> a_bm_ds;
+    std::vector<uint32_t> a_bf16;
+
+    void invalidate() noexcept {
+        q8_valid = false;
+        bm_valid = false;
+        bf16_valid = false;
+    }
+
+    bool matches(const float* a, uint32_t m, uint32_t k) const noexcept {
+        return a_ptr == a && M == m && K == k;
+    }
+
+    BlockQ8_1* ensure_q8(ThreadPool& pool, const float* a, uint32_t m, uint32_t k,
+                         uint32_t max_threads, bool allow_parallel) {
+        const uint32_t nb_q8 = k >> 5u;
+        const std::size_t need_q8 = static_cast<std::size_t>(m) * nb_q8;
+        if (a_q8.size() < need_q8) a_q8.resize(need_q8);
+        BlockQ8_1* const ptr = a_q8.data();
+        if (!q8_valid) {
+            if (allow_parallel && m >= 4u) {
+                pool.parallel_for_capped(m, max_threads, [&](std::size_t m_b, std::size_t m_e) {
+                    for (std::size_t i = m_b; i < m_e; ++i) {
+                        quantize_row_q8_1(a + i * k, ptr + i * nb_q8, k);
+                    }
+                });
+            } else {
+                for (uint32_t i = 0u; i < m; ++i) {
+                    quantize_row_q8_1(a + static_cast<std::size_t>(i) * k,
+                                      ptr + static_cast<std::size_t>(i) * nb_q8, k);
+                }
+            }
+            q8_valid = true;
+            bm_valid = false;
+        }
+        return ptr;
+    }
+};
+
+CpuGemmAPreqCache& cpu_gemm_a_cache() noexcept {
+    static thread_local CpuGemmAPreqCache cache;
+    return cache;
+}
+
+} // namespace
+
+void invalidate_gemm_a_preq_cache() noexcept {
+    cpu_gemm_a_cache().invalidate();
+}
+
 void gemm_quant_f32(ThreadPool& pool, const CpuFeatures& features,
                     const float* a, const void* b, float* c, const GemmParams& p) {
     if (p.M == 0 || p.N == 0 || p.K == 0) return;
+    auto& a_cache = cpu_gemm_a_cache();
+    if (!p.reuse_a_preq || !a_cache.matches(a, p.M, p.K)) {
+        a_cache.invalidate();
+        a_cache.a_ptr = a;
+        a_cache.M = p.M;
+        a_cache.K = p.K;
+    }
+    const std::size_t out_ldc = (p.ldc > 0u) ? p.ldc : p.N;
+    const auto a_lo = reinterpret_cast<std::uintptr_t>(a);
+    const auto a_hi = a_lo + static_cast<std::size_t>(p.M) * p.K * sizeof(float);
+    const auto c_lo = reinterpret_cast<std::uintptr_t>(c);
+    const auto c_hi = c_lo + static_cast<std::size_t>(p.M) * out_ldc * sizeof(float);
+    struct AliasGuard {
+        CpuGemmAPreqCache& cache;
+        bool aliases;
+        ~AliasGuard() { if (aliases) cache.invalidate(); }
+    } alias_guard{a_cache, (c_lo < a_hi) && (a_lo < c_hi)};
+
     if (p.b_dtype == DType::F32) {
         gemm_f32(pool, features.simd, a, static_cast<const float*>(b), c, p);
         return;
     }
     const std::size_t row_bytes = dtype_nbytes(p.b_dtype, p.K);
     const auto* b_bytes = static_cast<const uint8_t*>(b);
-    const std::size_t out_ldc = (p.ldc > 0u) ? p.ldc : p.N;
 
 #if SI_X86_64
     // Unified zero-alloc 4x4 Q8_1 x (NVFP4 / NVFP4_SPLIT / MXFP4 / Q8_0 / Q4_K) VNNI / AVX2 tiled GEMM:
@@ -360,46 +443,31 @@ void gemm_quant_f32(ThreadPool& pool, const CpuFeatures& features,
         p.K >= 256u && p.N >= 32u;
     if (use_4x4_q8) {
         const uint32_t nb_q8 = p.K >> 5;
-        thread_local std::vector<BlockQ8_1> a_q8;
         const std::size_t need_q8 = static_cast<std::size_t>(p.M) * nb_q8;
-        if (a_q8.size() < need_q8) a_q8.resize(need_q8);
-        BlockQ8_1* const a_q8_ptr = a_q8.data();
-        if (p.M >= 4u) {
-            pool.parallel_for_capped(p.M, p.max_threads, [&](std::size_t m_b, std::size_t m_e) {
-                for (std::size_t i = m_b; i < m_e; ++i) {
-                    quantize_row_q8_1(a + i * p.K, a_q8_ptr + i * nb_q8, p.K);
-                }
-            });
-        } else {
-            for (uint32_t i = 0; i < p.M; ++i) {
-                quantize_row_q8_1(a + static_cast<std::size_t>(i) * p.K,
-                                  a_q8_ptr + static_cast<std::size_t>(i) * nb_q8, p.K);
-            }
-        }
+        BlockQ8_1* const a_q8_ptr = a_cache.ensure_q8(pool, a, p.M, p.K, p.max_threads, true);
         const bool use_q8_mx4 = (p.b_dtype == DType::Q8_0 && p.M >= 8u);
-        struct alignas(32) BlockQ8_0Qs { int8_t qs[32]; };
-        struct BlockQ8_0Ds { float d; float neg128_s; };
-        thread_local std::vector<BlockQ8_0Qs> a_bm_qs;
-        thread_local std::vector<BlockQ8_0Ds> a_bm_ds;
         const int8_t* a_qs_ptr = nullptr;
         const float*  a_ds_ptr = nullptr;
         if (use_q8_mx4) {
-            if (a_bm_qs.size() < need_q8) a_bm_qs.resize(need_q8);
-            if (a_bm_ds.size() < need_q8) a_bm_ds.resize(need_q8);
-            BlockQ8_0Qs* qs_mut = a_bm_qs.data();
-            BlockQ8_0Ds* ds_mut = a_bm_ds.data();
-            auto pack_blk_range = [&](std::size_t b_beg, std::size_t b_end) {
-                for (std::size_t b = b_beg; b < b_end; ++b) {
-                    const std::size_t dst_base = b * p.M;
-                    for (uint32_t i = 0u; i < p.M; ++i) {
-                        const BlockQ8_1& src = a_q8_ptr[static_cast<std::size_t>(i) * nb_q8 + b];
-                        std::memcpy(qs_mut[dst_base + i].qs, src.qs, 32u);
-                        ds_mut[dst_base + i] = {src.d, -128.0f * src.s};
+            if (a_cache.a_bm_qs.size() < need_q8) a_cache.a_bm_qs.resize(need_q8);
+            if (a_cache.a_bm_ds.size() < need_q8) a_cache.a_bm_ds.resize(need_q8);
+            auto* qs_mut = a_cache.a_bm_qs.data();
+            auto* ds_mut = a_cache.a_bm_ds.data();
+            if (!a_cache.bm_valid) {
+                auto pack_blk_range = [&](std::size_t b_beg, std::size_t b_end) {
+                    for (std::size_t b = b_beg; b < b_end; ++b) {
+                        const std::size_t dst_base = b * p.M;
+                        for (uint32_t i = 0u; i < p.M; ++i) {
+                            const BlockQ8_1& src = a_q8_ptr[static_cast<std::size_t>(i) * nb_q8 + b];
+                            std::memcpy(qs_mut[dst_base + i].qs, src.qs, 32u);
+                            ds_mut[dst_base + i] = {src.d, -128.0f * src.s};
+                        }
                     }
-                }
-            };
-            if (need_q8 >= 1024u) pool.parallel_for_capped(nb_q8, p.max_threads, pack_blk_range);
-            else pack_blk_range(0u, nb_q8);
+                };
+                if (need_q8 >= 1024u) pool.parallel_for_capped(nb_q8, p.max_threads, pack_blk_range);
+                else pack_blk_range(0u, nb_q8);
+                a_cache.bm_valid = true;
+            }
             a_qs_ptr = reinterpret_cast<const int8_t*>(qs_mut);
             a_ds_ptr = reinterpret_cast<const float*>(ds_mut);
         }
@@ -554,27 +622,29 @@ void gemm_quant_f32(ThreadPool& pool, const CpuFeatures& features,
         const bool use_bf16 = features.has_avx512_bf16 && (p.K % 32u == 0u) && (kc_base % 32u == 0u) &&
                               (p.M >= 16u || lowp_weight);
 
-        thread_local std::vector<uint32_t> a_bf16;
         const uint32_t k_pairs = p.K >> 1;
         if (use_bf16) {
             const std::size_t need_a = static_cast<std::size_t>(p.M) * k_pairs;
-            if (a_bf16.size() < need_a) a_bf16.resize(need_a);
-            uint32_t* const dst_bf16 = a_bf16.data();
-            if (static_cast<std::size_t>(p.M) * p.K >= 262144u) {
-                pool.parallel_for_capped(p.M, p.max_threads, [&](std::size_t m_b, std::size_t m_e) {
-                    for (std::size_t m = m_b; m < m_e; ++m) {
-                        f32_to_bf16_pairs_avx512(a + m * p.K, dst_bf16 + m * k_pairs, p.K);
+            if (a_cache.a_bf16.size() < need_a) a_cache.a_bf16.resize(need_a);
+            if (!a_cache.bf16_valid) {
+                uint32_t* const dst_bf16 = a_cache.a_bf16.data();
+                if (static_cast<std::size_t>(p.M) * p.K >= 262144u) {
+                    pool.parallel_for_capped(p.M, p.max_threads, [&](std::size_t m_b, std::size_t m_e) {
+                        for (std::size_t m = m_b; m < m_e; ++m) {
+                            f32_to_bf16_pairs_avx512(a + m * p.K, dst_bf16 + m * k_pairs, p.K);
+                        }
+                    });
+                } else {
+                    for (uint32_t m = 0; m < p.M; ++m) {
+                        f32_to_bf16_pairs_avx512(a + static_cast<std::size_t>(m) * p.K,
+                                                 dst_bf16 + static_cast<std::size_t>(m) * k_pairs, p.K);
                     }
-                });
-            } else {
-                for (uint32_t m = 0; m < p.M; ++m) {
-                    f32_to_bf16_pairs_avx512(a + static_cast<std::size_t>(m) * p.K,
-                                             dst_bf16 + static_cast<std::size_t>(m) * k_pairs, p.K);
                 }
+                a_cache.bf16_valid = true;
             }
         }
 
-        const uint32_t* const a_bf16_ptr = use_bf16 ? a_bf16.data() : nullptr;
+        const uint32_t* const a_bf16_ptr = use_bf16 ? a_cache.a_bf16.data() : nullptr;
         pool.parallel_for_capped(n_panels, p.max_threads, [&](std::size_t p_begin, std::size_t p_end) {
             thread_local std::vector<float> tmp_rows;
             thread_local std::vector<float> packed_f32;
@@ -803,14 +873,7 @@ void gemm_quant_f32(ThreadPool& pool, const CpuFeatures& features,
     if (can_q8_simd && q8_simd_dtype && (p.K % dtype_block_elements(p.b_dtype) == 0) &&
         p.K >= 256u && p.N >= 32u) {
         const uint32_t nb_q8 = p.K >> 5;
-        thread_local std::vector<BlockQ8_1> a_q8;
-        const std::size_t need_q8 = static_cast<std::size_t>(p.M) * nb_q8;
-        if (a_q8.size() < need_q8) a_q8.resize(need_q8);
-        for (uint32_t i = 0; i < p.M; ++i) {
-            quantize_row_q8_1(a + static_cast<std::size_t>(i) * p.K,
-                              a_q8.data() + static_cast<std::size_t>(i) * nb_q8, p.K);
-        }
-        const BlockQ8_1* const a_q8_ptr = a_q8.data();
+        const BlockQ8_1* const a_q8_ptr = a_cache.ensure_q8(pool, a, p.M, p.K, p.max_threads, false);
         run_blocked_x4(
             [&](uint32_t i, const uint8_t* r0, const uint8_t* r1, const uint8_t* r2, const uint8_t* r3, float dots[4]) {
                 const BlockQ8_1* aq = a_q8_ptr + static_cast<std::size_t>(i) * nb_q8;
@@ -871,6 +934,7 @@ bool gemm_fused_gate_up_silu_f32(ThreadPool& pool, const CpuFeatures& features,
                                  const float* x, const void* w_gate, const void* w_up, float* act,
                                  uint32_t M, uint32_t FF, uint32_t H,
                                  DType gate_dt, DType up_dt, bool gelu) {
+    invalidate_gemm_a_preq_cache();
 #if SI_X86_64
     // Fused M=2..6 BF16/F16 Gate+Up+GeGLU/SiLU with 64-row sequential gate/up bursts (100% DDR5 open-page bursts, 1 barrier, 1.5 KB L1D staging!).
     if (M >= 2u && M <= 6u && H >= 128u && FF >= 32u &&
@@ -1082,6 +1146,7 @@ bool gemm_fused_qkv_f32(ThreadPool& pool, const CpuFeatures& features,
                         float* q, float* k, float* v,
                         uint32_t M, uint32_t Q_dim, uint32_t KV_dim, uint32_t H,
                         DType q_dt, DType k_dt, DType v_dt) {
+    invalidate_gemm_a_preq_cache();
 #if SI_X86_64
     // Fused M=2..6 BF16/F16 QKV using linear full-K 2xM streaming (1 barrier instead of 3!).
     if (M >= 2u && M <= 6u && H >= 128u && (Q_dim & 1u) == 0u && (KV_dim & 1u) == 0u &&

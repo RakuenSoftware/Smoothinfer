@@ -259,7 +259,7 @@ Status TransformerModel::run_layer_qwen4_ple(LayerWeights& lw, Device& adev, Dev
     if (!(st = adev.op_gemm(as, **pe_dev, *lw.ple.key_proj.buf, **pk_dev,
                             {.M = seq_q, .N = stream_dim, .K = ple_ed, .trans_b = true, .b_dtype = lw.ple.key_proj.dtype}))) return st;
     if (!(st = adev.op_gemm(as, **pe_dev, *lw.ple.value_proj.buf, **pv_dev,
-                            {.M = seq_q, .N = H, .K = ple_ed, .trans_b = true, .b_dtype = lw.ple.value_proj.dtype}))) return st;
+                            {.M = seq_q, .N = H, .K = ple_ed, .trans_b = true, .b_dtype = lw.ple.value_proj.dtype, .reuse_a_preq = true}))) return st;
 
     // Try 100% on-device GPU PLE gate + dilated causal conv1d + add (ZERO D2H syncs!).
     bool ple_on_dev = false;
@@ -440,8 +440,8 @@ Status TransformerModel::run_layer_gdn(uint32_t l, LayerWeights& lw, Device& ade
             auto vb = ensure_scratch(adev, asc.v, static_cast<std::size_t>(seq_q) * d_v * sizeof(float));
             if (!qb || !kb || !vb) return Status::out_of_memory("GDP QKV scratch failed");
             if (!(st = run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, norm_buf, lw.wq, **qb, seq_q, d_q, H))) return st;
-            if (!(st = run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, norm_buf, lw.wk, **kb, seq_q, d_k, H))) return st;
-            if (!(st = run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, norm_buf, lw.wv, **vb, seq_q, d_v, H))) return st;
+            if (!(st = run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, norm_buf, lw.wk, **kb, seq_q, d_k, H, /*reuse_a_preq=*/true))) return st;
+            if (!(st = run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, norm_buf, lw.wv, **vb, seq_q, d_v, H, /*reuse_a_preq=*/true))) return st;
 
             bool packed_on_dev = true;
             for (uint32_t t = 0; t < seq_q; ++t) {
@@ -474,33 +474,33 @@ Status TransformerModel::run_layer_gdn(uint32_t l, LayerWeights& lw, Device& ade
         if (!has_merged_qkvz && lw.gdn_in_z.buf) {
             auto zb = ensure_scratch(adev, asc.q_gate, static_cast<std::size_t>(seq_q) * v_dim * sizeof(float));
             if (!zb) return zb.status();
-            if (!(st = run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, norm_buf, lw.gdn_in_z, **zb, seq_q, v_dim, H))) return st;
+            if (!(st = run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, norm_buf, lw.gdn_in_z, **zb, seq_q, v_dim, H, /*reuse_a_preq=*/true))) return st;
             z_sep_buf = *zb;
         }
         if (has_merged_ba) {
             auto bab = ensure_scratch(adev, asc.gdn_ba, static_cast<std::size_t>(seq_q) * ba_cols * sizeof(float));
             if (!bab) return bab.status();
-            if (!(st = run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, norm_buf, lw.gdn_in_ba, **bab, seq_q, ba_cols, H))) return st;
+            if (!(st = run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, norm_buf, lw.gdn_in_ba, **bab, seq_q, ba_cols, H, /*reuse_a_preq=*/true))) return st;
             ba_buf = *bab;
         } else {
             if (lw.gdn_in_b.buf) {
                 auto bb = ensure_scratch(adev, asc.gdn_ba, static_cast<std::size_t>(seq_q) * (R * nv) * sizeof(float));
                 if (!bb) return bb.status();
-                if (!(st = run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, norm_buf, lw.gdn_in_b, **bb, seq_q, R * nv, H))) return st;
+                if (!(st = run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, norm_buf, lw.gdn_in_b, **bb, seq_q, R * nv, H, /*reuse_a_preq=*/true))) return st;
                 ba_buf = *bb;
             }
             if (lw.gdn_f_a.buf && lw.gdn_f_b.buf && lw.gdn_f_rank > 0u) {
                 auto fa_b = ensure_scratch(adev, asc.gate, static_cast<std::size_t>(seq_q) * lw.gdn_f_rank * sizeof(float));
                 auto fb_b = ensure_scratch(adev, asc.attn_out, static_cast<std::size_t>(seq_q) * nv * hk * sizeof(float));
                 if (!fa_b || !fb_b) return Status::out_of_memory("KDA f_proj scratch failed");
-                if (!(st = run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, norm_buf, lw.gdn_f_a, **fa_b, seq_q, lw.gdn_f_rank, H))) return st;
+                if (!(st = run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, norm_buf, lw.gdn_f_a, **fa_b, seq_q, lw.gdn_f_rank, H, /*reuse_a_preq=*/true))) return st;
                 if (!(st = run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, **fa_b, lw.gdn_f_b, **fb_b, seq_q, nv * hk, lw.gdn_f_rank))) return st;
                 a_sep_buf = *fb_b;
             } else if (lw.gdn_in_a.buf) {
                 const uint32_t a_cols = lw.gdn_is_kda ? (nv * hk) : nv;
                 auto ab = ensure_scratch(adev, asc.attn_out, static_cast<std::size_t>(seq_q) * a_cols * sizeof(float));
                 if (!ab) return ab.status();
-                if (!(st = run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, norm_buf, lw.gdn_in_a, **ab, seq_q, a_cols, H))) return st;
+                if (!(st = run_linear(adev, lw.prefill_npu_dev, lw.npu_prefill_thresh, norm_buf, lw.gdn_in_a, **ab, seq_q, a_cols, H, /*reuse_a_preq=*/true))) return st;
                 a_sep_buf = *ab;
             }
             if (!z_sep_buf && lw.gdn_g_a.buf && lw.gdn_g_b.buf && lw.gdn_g_rank > 0u) {

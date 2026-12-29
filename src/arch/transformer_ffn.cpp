@@ -662,7 +662,7 @@ Status TransformerModel::run_layer_moe_ffn(uint32_t l, LayerWeights& lw, Device&
                             act_ok = fdev.op_gemm(fs, ffn_norm_out, *lw.shexp_gate.buf, **sg_or,
                                                   {.M = seq_q, .N = sff, .K = H, .trans_b = true, .alpha = lw.shexp_gate.tensor_scale, .b_dtype = lw.shexp_gate.dtype}).is_ok() &&
                                      fdev.op_gemm(fs, ffn_norm_out, *lw.shexp_up.buf, **su_or,
-                                                  {.M = seq_q, .N = sff, .K = H, .trans_b = true, .alpha = lw.shexp_up.tensor_scale, .b_dtype = lw.shexp_up.dtype}).is_ok() &&
+                                                  {.M = seq_q, .N = sff, .K = H, .trans_b = true, .alpha = lw.shexp_up.tensor_scale, .b_dtype = lw.shexp_up.dtype, .reuse_a_preq = true}).is_ok() &&
                                      fdev.op_silu_mul(fs, **sg_or, **su_or, **sa_or, {.count = seq_q * sff, .gelu = cfg_.use_gelu}).is_ok();
                         }
                     }
@@ -1014,7 +1014,7 @@ Status TransformerModel::run_layer_moe_ffn(uint32_t l, LayerWeights& lw, Device&
                     if (!(st = fdev.op_gemm(fs, ffn_norm_out, *lw.shexp_gate.buf, **sg_or,
                                             {.M = seq_q, .N = sff, .K = H, .trans_b = true, .alpha = lw.shexp_gate.tensor_scale, .b_dtype = lw.shexp_gate.dtype}))) return st;
                     if (!(st = fdev.op_gemm(fs, ffn_norm_out, *lw.shexp_up.buf, **su_or,
-                                            {.M = seq_q, .N = sff, .K = H, .trans_b = true, .alpha = lw.shexp_up.tensor_scale, .b_dtype = lw.shexp_up.dtype}))) return st;
+                                            {.M = seq_q, .N = sff, .K = H, .trans_b = true, .alpha = lw.shexp_up.tensor_scale, .b_dtype = lw.shexp_up.dtype, .reuse_a_preq = true}))) return st;
                     if (!(st = run_gated_act(fdev, fs, **sg_or, **su_or, **sa_or, seq_q * sff))) return st;
                 }
             } else {

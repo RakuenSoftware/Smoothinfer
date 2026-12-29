@@ -1,3 +1,4 @@
+#include "smoothinfer/quant.h"
 #include <cmath>
 #include <iostream>
 #include <limits>
@@ -387,6 +388,79 @@ int main() {
                     SI_CHECK(approx_equal(got, ref, 1e-4f, "cpu_gemm_f32_trans_b_x4"));
                 }
             }
+        }
+    }
+
+
+    // CPU quantized op_gemm reuse_a_preq parity & invalidation (M=1 Q8_1 decode, M=24 Q8_0 packed mx4 / Q4_K / AVX-512 BF16)
+    {
+        const uint32_t K = 256u;
+        const uint32_t N1 = 64u, N2 = 48u;
+        auto make_q8_0 = [&](uint32_t rows, float phase) {
+            std::vector<uint8_t> raw(static_cast<std::size_t>(rows) * si::dtype_nbytes(si::DType::Q8_0, K));
+            std::vector<float> tmp(K);
+            for (uint32_t r = 0u; r < rows; ++r) {
+                for (uint32_t k = 0u; k < K; ++k) tmp[k] = 0.25f * std::sin(static_cast<float>(r * K + k) * 0.017f + phase);
+                si::quantize_row_q8_0(tmp.data(), raw.data() + static_cast<std::size_t>(r) * si::dtype_nbytes(si::DType::Q8_0, K), K);
+            }
+            return raw;
+        };
+        auto make_q4_k = [&](uint32_t rows, float phase) {
+            std::vector<uint8_t> raw(static_cast<std::size_t>(rows) * si::dtype_nbytes(si::DType::Q4_K, K));
+            std::vector<float> tmp(K);
+            for (uint32_t r = 0u; r < rows; ++r) {
+                for (uint32_t k = 0u; k < K; ++k) tmp[k] = 0.25f * std::cos(static_cast<float>(r * K + k) * 0.019f + phase);
+                si::quantize_row_q4_k(tmp.data(), raw.data() + static_cast<std::size_t>(r) * si::dtype_nbytes(si::DType::Q4_K, K), K);
+            }
+            return raw;
+        };
+        auto w1_raw = make_q8_0(N1, 0.1f);
+        auto w2_raw = make_q8_0(N2, 1.3f);
+        auto w3_raw = make_q4_k(N2, 2.7f);
+        auto bw1 = *cpu->allocate(w1_raw.size());
+        auto bw2 = *cpu->allocate(w2_raw.size());
+        auto bw3 = *cpu->allocate(w3_raw.size());
+        SI_CHECK(cpu->copy_to_device(*bw1, 0, w1_raw.data(), w1_raw.size()).is_ok());
+        SI_CHECK(cpu->copy_to_device(*bw2, 0, w2_raw.data(), w2_raw.size()).is_ok());
+        SI_CHECK(cpu->copy_to_device(*bw3, 0, w3_raw.data(), w3_raw.size()).is_ok());
+
+        for (uint32_t M : {1u, 3u, 24u}) {
+            std::vector<float> ha(static_cast<std::size_t>(M) * K);
+            for (std::size_t i = 0; i < ha.size(); ++i) ha[i] = 0.35f * std::sin(static_cast<float>(i) * 0.031f - 0.4f);
+            auto ba  = *cpu->allocate(ha.size() * 4u);
+            auto bc1 = *cpu->allocate(static_cast<std::size_t>(M) * N1 * 4u);
+            auto bc2_ref = *cpu->allocate(static_cast<std::size_t>(M) * N2 * 4u);
+            auto bc2_reu = *cpu->allocate(static_cast<std::size_t>(M) * N2 * 4u);
+            auto bc3_ref = *cpu->allocate(static_cast<std::size_t>(M) * N2 * 4u);
+            auto bc3_reu = *cpu->allocate(static_cast<std::size_t>(M) * N2 * 4u);
+            SI_CHECK(cpu->copy_to_device(*ba, 0, ha.data(), ha.size() * 4u).is_ok());
+
+            // Reference calls (reuse_a_preq=false)
+            SI_CHECK(cpu->op_gemm(stream, *ba, *bw2, *bc2_ref, {.M = M, .N = N2, .K = K, .trans_b = true, .b_dtype = si::DType::Q8_0}).is_ok());
+            SI_CHECK(cpu->op_gemm(stream, *ba, *bw3, *bc3_ref, {.M = M, .N = N2, .K = K, .trans_b = true, .b_dtype = si::DType::Q4_K}).is_ok());
+
+            // Shared-input chain: W1(Q8_0, reuse=false) -> W2(Q8_0, reuse=true) -> W3(Q4_K, reuse=true)
+            SI_CHECK(cpu->op_gemm(stream, *ba, *bw1, *bc1,     {.M = M, .N = N1, .K = K, .trans_b = true, .b_dtype = si::DType::Q8_0, .reuse_a_preq = false}).is_ok());
+            SI_CHECK(cpu->op_gemm(stream, *ba, *bw2, *bc2_reu, {.M = M, .N = N2, .K = K, .trans_b = true, .b_dtype = si::DType::Q8_0, .reuse_a_preq = true}).is_ok());
+            SI_CHECK(cpu->op_gemm(stream, *ba, *bw3, *bc3_reu, {.M = M, .N = N2, .K = K, .trans_b = true, .b_dtype = si::DType::Q4_K, .reuse_a_preq = true}).is_ok());
+
+            std::vector<float> o2_ref(M * N2), o2_reu(M * N2), o3_ref(M * N2), o3_reu(M * N2);
+            SI_CHECK(cpu->copy_from_device(o2_ref.data(), *bc2_ref, 0, o2_ref.size() * 4u).is_ok());
+            SI_CHECK(cpu->copy_from_device(o2_reu.data(), *bc2_reu, 0, o2_reu.size() * 4u).is_ok());
+            SI_CHECK(cpu->copy_from_device(o3_ref.data(), *bc3_ref, 0, o3_ref.size() * 4u).is_ok());
+            SI_CHECK(cpu->copy_from_device(o3_reu.data(), *bc3_reu, 0, o3_reu.size() * 4u).is_ok());
+            SI_CHECK(approx_equal(o2_reu, o2_ref, 0.0f, "cpu_reuse_a_preq_q8_0_exact"));
+            SI_CHECK(approx_equal(o3_reu, o3_ref, 0.0f, "cpu_reuse_a_preq_q4_k_exact"));
+
+            // Invalidation check: mutate A in-place, run reuse=false -> must NOT return stale cached result!
+            for (float& v : ha) v = -2.0f * v + 0.1f;
+            SI_CHECK(cpu->copy_to_device(*ba, 0, ha.data(), ha.size() * 4u).is_ok());
+            SI_CHECK(cpu->op_gemm(stream, *ba, *bw2, *bc2_reu, {.M = M, .N = N2, .K = K, .trans_b = true, .b_dtype = si::DType::Q8_0, .reuse_a_preq = false}).is_ok());
+            std::vector<float> o2_mut(M * N2);
+            SI_CHECK(cpu->copy_from_device(o2_mut.data(), *bc2_reu, 0, o2_mut.size() * 4u).is_ok());
+            float diff_mut = 0.0f;
+            for (std::size_t i = 0; i < o2_mut.size(); ++i) diff_mut = std::max(diff_mut, std::fabs(o2_mut[i] - o2_ref[i]));
+            SI_CHECK(diff_mut > 1e-1f);
         }
     }
 
