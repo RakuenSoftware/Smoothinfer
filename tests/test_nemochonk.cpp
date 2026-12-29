@@ -774,8 +774,37 @@ static void test_thread_pool_active_spin_dekker() {
         CHECK(sum.load(std::memory_order_relaxed) == (kN * (kN - 1)) / 2,
               "ThreadPool Dekker spin/sleep transition must compute exact sum without lost wakeups");
     }
+    // Verify guided work-stealing exact-once coverage across boundary sizes & thread caps,
+    // and confirm tail chunks shrink down to 1 item (preventing hybrid P+E straggler stalls).
+    for (const std::size_t n : {std::size_t(0), std::size_t(1), std::size_t(2), std::size_t(7),
+                                std::size_t(13), std::size_t(64), std::size_t(513), std::size_t(3072)}) {
+        for (const uint32_t cap : {0u, 1u, 3u, 8u}) {
+            std::vector<std::atomic<uint32_t>> hits(n);
+            for (auto& h : hits) h.store(0u, std::memory_order_relaxed);
+            std::atomic<std::size_t> min_chunk{n + 1u};
+            std::atomic<std::size_t> max_chunk{0u};
+            pool.parallel_for_capped(n, cap, [&](std::size_t b, std::size_t e) {
+                CHECK(b < e && e <= n, "ThreadPool guided chunk bounds valid");
+                const std::size_t len = e - b;
+                std::size_t prev_min = min_chunk.load(std::memory_order_relaxed);
+                while (len < prev_min && !min_chunk.compare_exchange_weak(prev_min, len, std::memory_order_relaxed)) {}
+                std::size_t prev_max = max_chunk.load(std::memory_order_relaxed);
+                while (len > prev_max && !max_chunk.compare_exchange_weak(prev_max, len, std::memory_order_relaxed)) {}
+                for (std::size_t i = b; i < e; ++i) hits[i].fetch_add(1u, std::memory_order_relaxed);
+            });
+            for (std::size_t i = 0; i < n; ++i) {
+                CHECK(hits[i].load(std::memory_order_relaxed) == 1u,
+                      "ThreadPool guided work-stealing visits every item exactly once");
+            }
+            if (n == 3072u && cap == 0u) {
+                CHECK(min_chunk.load(std::memory_order_relaxed) == 1u &&
+                      max_chunk.load(std::memory_order_relaxed) > 16u,
+                      "ThreadPool guided chunks start large for locality and taper to 1 at the tail");
+            }
+        }
+    }
     pool.set_active_spin(false);
-    std::printf("[PASS] ThreadPool Dekker active-spin & zero-lost-wakeup stress test\n");
+    std::printf("[PASS] ThreadPool Dekker active-spin, guided stealing & zero-lost-wakeup stress test\n");
 }
 
 

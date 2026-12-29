@@ -36,6 +36,9 @@ public:
 
 private:
     void worker_loop(std::size_t worker_idx);
+    void drain_guided(const std::function<void(std::size_t, std::size_t)>& fn,
+                      std::size_t count, std::size_t guided_div);
+    void wait_for_workers();
 
     std::size_t num_threads_ = 1;
     std::vector<std::thread> workers_;
@@ -52,7 +55,7 @@ private:
     alignas(64) std::atomic<bool> caller_waiting_{false};
 
     std::size_t current_count_ = 0;
-    std::size_t current_tile_ = 1;
+    std::size_t current_guided_div_ = 4;
     bool current_static_ = false;
     std::size_t active_worker_cap_ = 0;
     const std::function<void(std::size_t, std::size_t)>* current_fn_ = nullptr;
