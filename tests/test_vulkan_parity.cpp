@@ -1470,6 +1470,53 @@ int main() {
             }
         }
 
+        // 21. FlashAttention-2 prefill Br=8xBc=4 (F32 KV) + Br=4xBc=4 (F16 KV) parity at seq_q=13, hd=256:
+        // Exercises non-multiple-of-8 q_valid tail lanes in pipe_attention_prefill_f32_ and SPEC_KV_F32=0 general path.
+        {
+            const uint32_t seq_q = 13u, seq_kv = 21u, nh = 4u, nkvh = 2u, hd = 256u;
+            auto hq = make_random(seq_q * nh * hd, 211);
+            auto hk = make_random(seq_kv * nkvh * hd, 212);
+            auto hv = make_random(seq_kv * nkvh * hd, 213);
+            std::vector<float> oc(hq.size()), ov(hq.size());
+            auto cq = *cpu->allocate(hq.size() * 4), ck = *cpu->allocate(hk.size() * 4),
+                 cv = *cpu->allocate(hv.size() * 4), co = *cpu->allocate(oc.size() * 4);
+            auto vq = *vk->allocate(hq.size() * 4), vk_b = *vk->allocate(hk.size() * 4),
+                 vv = *vk->allocate(hv.size() * 4), vo = *vk->allocate(ov.size() * 4);
+            SI_CHECK(cpu->copy_to_device(*cq, 0, hq.data(), hq.size() * 4).is_ok());
+            SI_CHECK(cpu->copy_to_device(*ck, 0, hk.data(), hk.size() * 4).is_ok());
+            SI_CHECK(cpu->copy_to_device(*cv, 0, hv.data(), hv.size() * 4).is_ok());
+            SI_CHECK(vk->copy_to_device(*vq, 0, hq.data(), hq.size() * 4).is_ok());
+            SI_CHECK(vk->copy_to_device(*vk_b, 0, hk.data(), hk.size() * 4).is_ok());
+            SI_CHECK(vk->copy_to_device(*vv, 0, hv.data(), hv.size() * 4).is_ok());
+            si::AttentionParams ap{.seq_q = seq_q, .seq_kv = seq_kv, .n_heads = nh, .n_kv_heads = nkvh,
+                                   .head_dim = hd, .pos_offset = 8u, .scale = 0.0f, .causal = true,
+                                   .kv_dtype = si::KVDType::F32};
+            SI_CHECK(cpu->op_attention(cs, *cq, *ck, *cv, *co, ap).is_ok());
+            SI_CHECK(vk->op_attention(vs, *vq, *vk_b, *vv, *vo, ap).is_ok());
+            SI_CHECK(cpu->copy_from_device(oc.data(), *co, 0, oc.size() * 4).is_ok());
+            SI_CHECK(vk->copy_from_device(ov.data(), *vo, 0, ov.size() * 4).is_ok());
+            SI_CHECK(parity_ok(ov, oc, 1e-4f, "op_attention(prefill_f32_br8,seq_q=13,hd=256)"));
+
+            // Also verify F16 KV general Br=4xBc=4 path at seq_q=13, hd=256
+            std::vector<uint16_t> hk16(hk.size()), hv16(hv.size());
+            for (std::size_t i = 0; i < hk.size(); ++i) {
+                hk16[i] = si::f32_to_f16(hk[i]);
+                hv16[i] = si::f32_to_f16(hv[i]);
+            }
+            auto ck16 = *cpu->allocate(hk16.size() * 2), cv16 = *cpu->allocate(hv16.size() * 2);
+            auto vk16 = *vk->allocate(hk16.size() * 2),  vv16 = *vk->allocate(hv16.size() * 2);
+            SI_CHECK(cpu->copy_to_device(*ck16, 0, hk16.data(), hk16.size() * 2).is_ok());
+            SI_CHECK(cpu->copy_to_device(*cv16, 0, hv16.data(), hv16.size() * 2).is_ok());
+            SI_CHECK(vk->copy_to_device(*vk16, 0, hk16.data(), hk16.size() * 2).is_ok());
+            SI_CHECK(vk->copy_to_device(*vv16, 0, hv16.data(), hv16.size() * 2).is_ok());
+            ap.kv_dtype = si::KVDType::F16;
+            SI_CHECK(cpu->op_attention(cs, *cq, *ck16, *cv16, *co, ap).is_ok());
+            SI_CHECK(vk->op_attention(vs, *vq, *vk16, *vv16, *vo, ap).is_ok());
+            SI_CHECK(cpu->copy_from_device(oc.data(), *co, 0, oc.size() * 4).is_ok());
+            SI_CHECK(vk->copy_from_device(ov.data(), *vo, 0, ov.size() * 4).is_ok());
+            SI_CHECK(parity_ok(ov, oc, 2e-3f, "op_attention(prefill_f16_br4,seq_q=13,hd=256)"));
+        }
+
     std::cout << "PASS test_vulkan_parity\n";
     return 0;
 }
