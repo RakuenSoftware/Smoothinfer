@@ -100,3 +100,50 @@ Acceptance checklist:
 - [ ] 2–3x acceleration explored using optimized controls; actual measurements and bottleneck attribution, no claim beyond measured envelope.
 - [ ] Compatible packed pages move bit-preservingly across every advertised topology; correct concurrent paging and session lifecycle.
 - [ ] User-visible effective format, capability, bytes and fallback/refusal reason; explicit opt-in until qualified.
+
+## 5. Speed-first research expansion (2026-12-29)
+
+This section extends the registry and prioritizes joint codec/kernel design. All candidates retain signed Q8 K and NVFP4 E2M1 V with E4M3FN scales per 16. No residual historical payload, floating-point historical operand reconstruction (including register vectors), precision exceptions, or implicit fallback. Identity remains a valid transform. FP16-equivalent fidelity and 2–3x attention speed remain objectives, not measured claims. Optimize a Pareto frontier, not fidelity in isolation.
+
+### Additional evidence and transfer limits
+
+- [ScaleShift](https://arxiv.org/abs/2612.20134): B200 symmetric NVFP4 decode preprint, reports up to 1.50x kernel acceleration over existing NVFP4, 93% peak bandwidth and 1.15x end-to-end throughput. Adapt deferred scales and range management; do not assume SM120 or AMD parity.
+- [SOAR](https://arxiv.org/abs/2605.12245): joint outer/micro-scale optimization and decoupled encoding versus stored scale search, weight PTQ evidence. Dynamic KV encoder cost remains unknown.
+- [KVQuant](https://arxiv.org/abs/2401.18079) and KIVI above: channel-sensitive keys, token-sensitive values. Do not import sparse residuals, alternate codebooks or pre-RoPE decoding requiring historical floating operands.
+- [QuaRot](https://arxiv.org/abs/2404.00456), [RotateKV](https://ijcai.org/proceedings/2025/690): compensated rotations and outlier-aware grouping; do not import protected high-precision tokens. Test identity and partial butterflies first; no assumed benefit.
+- [SageAttention3](https://arxiv.org/abs/2505.11594): two-level transient probability scaling and native FP4 attention on consumer Blackwell; not evidence of mixed KV decode KLD equivalence.
+- [Cascade Inference](https://flashinfer.ai/2024/02/02/cascade-inference.html): shared-prefix tile reuse and recursive attention; apply to GQA, speculative verification, batches and remote pages.
+- [Four Over Six](https://arxiv.org/abs/2512.02010) and [cuDNN QDQ reference](https://docs.nvidia.com/cudnn/operations/BlockScaling/nvfp4_qdq): evaluate two representable block scales targeting maxima 4 and 6; select by MAE/MSE. Training/weight evidence, but bounded encoder work and identical stored bytes make this a particularly promising KV experiment. [vLLM KV docs](https://docs.vllm.ai/en/latest/features/quantization/quantized_kvcache/) also document a 4over6 hybrid KV recipe; its FP8 exceptions are not adopted.
+- [SoScale](https://arxiv.org/abs/2611.16426): second-order weight scale search motivates sensitivity-weighted KV scale selection; do not assume GPTQ weight error recovery transfers to streaming cache.
+- [ModelOpt recipes](https://github.com/NVIDIA/Model-Optimizer/blob/main/modelopt_recipes/ptq.md): activation scale headroom calibration motivates stress-testing unseen outliers; not proof for fixed KV scales.
+- [TensorRT-LLM native NVFP4 MLA](https://nvidia.github.io/TensorRT-LLM/blogs/tech_blog/blog33_NVFP4_MLA_Unified_4bit_KV_Cache_Storage_and_Attention_Compute_in_TensorRT-LLM.html): native two-BMM execution and two-dimensional scale layout are useful kernel inspiration; MLA residual component and distinct latent format are outside this standard mixed-cache contract.
+
+### Additional experiments (extend, not replace B/T/S/A/E/P/C registry)
+
+| ID | Candidate | Qualification |
+|---|---|---|
+| X01 | Deferred K block scales after dot products; V outer and micro-scale folded into probability coefficient; exact signed integer n=2*E2M1 | Compare packed oracle; no historical float operand vectors; measure scale instructions |
+| X02 | SOAR-inspired joint and decoupled encode/stored scale search | Evaluate actual rounded stored scale, fixed code width; bounded encoder work vs oracle |
+| X03 | Static post-RoPE per-channel Q8 scales, absorb into Q once; optional fixed per-head outer V scale | Saturation, drift, profile immutability; 128-d equal K/V example 200 bytes vs 512 FP16, 2.56x nominal ratio excluding amortized metadata; candidate only |
+| X04 | Fixed post-RoPE K centering and V centering | K shift cancels under ordinary softmax only; restore before nonlinear logit transforms or reject. V mean added once after normalized nonempty attention, before inverse transform as appropriate. Test masks, shared KV and all-masked rows |
+| X05 | Four-over-six encoder: round both amax/4 and amax/6 to legal E4M3 scales under outer scale, score reconstructed codes, deterministic ties | No extra selector bit; compare weighted MAE/MSE, max, exhaustive scale oracle; fuse candidate evaluation, profile prefill |
+| X06 | Lookup-assisted candidate scales and branchless nibble packing | Compare ALU vs LUT/cache/register cost, bit parity |
+| X07 | Attention-sensitive scale/rounding objective, diagonal and small-block Hessian/covariance approximations | Offline fit; no read-time sensitivity metadata; held-out KLD and task gains |
+| X08 | Single and dual-component transient INT8 Q, residual only on current Q, not cached K | Reuse K tile; integer overflow bounds, score error, compare extra compute vs bandwidth |
+| X09 | Two-level transient probability scaling, optional dual components | Mass/underflow and long-context tails; stable direct FP coefficient reference remains available |
+| X10 | Fixed permutations, bounded equalization, partial normalized butterfly, H16/H32, identity per head | Independent K/V choices, no separate kernels, optional projection absorption only if weight requantization and adapters pass |
+| X11 | GQA/shared-prefix/speculative multi-query tile reuse; recursive partial-state merge | Masks and positions correct per query; no reuse of query-dependent outputs across different queries |
+| X12 | Register recycling, asynchronous loads, double buffering, backend-specific tiling and autotuned split-KV | Measure occupancy, spills, actual traffic, synchronization, short-context crossover |
+| X13 | ScaleShift-style fixed maximum/power-of-two range management vs stable online softmax | Prove overflow/underflow bounds and safe handling of unexpected logits; FP32 normalizer; deterministic reduction oracle |
+| X14 | Cache-local attention across GPU/CPU tiers; query broadcast and (m,l,o) merge | Empty shards, mask/position semantics, topology-aware crossover; NVMe is storage not compute, stage packed pages |
+| X15 | Exact integer nibble unpack, bit-plane arithmetic and native mixed MMA where supported | ISA microbenchmarks per gfx906/gfx1100/sm120/CPU/XPU/Vulkan; no assumed instruction availability |
+| X16 | Optional bounded value-read skipping, separate approximate mode | If omitted mass epsilon and all value norms <= M, renormalized output error <= 2*M*epsilon in same basis; account for inverse transform norm, certified mass bound and metadata/second-pass costs. Disabled in full-attention qualification |
+| X17 | Static scale headroom, robust percentiles and distribution-shift stress | Track clipping, underflow, per-position drift; no mutable scale reinterpreting prior pages |
+| X18 | Separate K/V physical streams, scale swizzle and lossless packed operand layout conversion | Canonical serialized bytes stable; backend scratch bounded; no extra persistent replica; measure coalescing and page fragmentation |
+| X19 | Hierarchical/pairwise FP32 reductions and compensated accumulation | Compare numerical floor at extreme context, cost and deterministic merge order; no blanket claim compensation improves speed |
+
+### Integration order and budgets
+
+M0/M1: establish fastest unrotated direct baseline and exact oracle; prototype X01/X05/X15 early. M2: prioritize static scales, 4/6, SOAR, centering and sensitivity-aware encoding before costly transforms; freeze layout only after representative kernel prototypes and held-out fidelity. M3/M4: fuse append/encoding, optimize transient operands, softmax, reuse and pipeline. M5: recursive cache-local execution, prefix reuse and tier migration. M6: sealed qualification, combined and leave-one-out ablations; X16 is separate opt-in research, never silently enabled. M7: release only qualified model/backend envelopes.
+
+Provisional combined fidelity-optimization budgets against optimized unrotated mixed baseline: <1% long-context decode penalty, <3% short-context decode and prefill penalty, zero extra historical read traffic or per-token storage for fidelity transformations, zero standalone rotation launches. These are engineering targets, not measured thresholds or permission to relax FP16 fidelity. Report absolute and relative times with confidence intervals; reject dominated candidates, document exceptions for review. Measure encode cost independently and do not hide prefill regressions behind long decode. Maintain exact full-attention path and compare optimized FP16 at identical placement and masks. No changes to legacy defaults.
