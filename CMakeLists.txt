@@ -63,6 +63,7 @@ add_library(smoothinfer_core STATIC
   src/comm/transfer.cpp
   src/comm/comm_group.cpp
   src/model/quant.cpp
+  src/model/quant_q8_1.cpp
   src/model/mmap_file.cpp
   src/model/gguf.cpp
   src/model/safetensors.cpp
