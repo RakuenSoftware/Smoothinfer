@@ -1784,17 +1784,28 @@ static void attention_fp_batch_range_avx2(uint32_t nb, const float* const* q_ptr
                 const float e1 = w1_arr[j] * b1;
                 const float em = std::max(e0, e1);
                 if (!(em > 0.0f)) continue;
-                const float ws = em * (1.0f / 16383.0f);
-                const float inv_ws = 16383.0f / em;
-                const int16_t iw0 = static_cast<int16_t>(std::clamp(static_cast<int>(std::lrintf(e0 * inv_ws)), 0, 16383));
-                const int16_t iw1 = static_cast<int16_t>(std::clamp(static_cast<int>(std::lrintf(e1 * inv_ws)), 0, 16383));
-                const uint32_t wpk = (static_cast<uint32_t>(static_cast<uint16_t>(iw0))) |
-                                     (static_cast<uint32_t>(static_cast<uint16_t>(iw1)) << 16u);
+                const float ws = em * (1.0f / 32767.0f);
+                const float inv_ws = 32767.0f / em;
+                const int32_t iw0 = std::clamp(static_cast<int32_t>(std::lrintf(e0 * inv_ws)), 0, 32767);
+                const int32_t iw1 = std::clamp(static_cast<int32_t>(std::lrintf(e1 * inv_ws)), 0, 32767);
+                const uint32_t wpk = (static_cast<uint32_t>(iw0) & 0xFFFFu) |
+                                     ((static_cast<uint32_t>(iw1) & 0xFFFFu) << 16u);
                 const __m256i vw = _mm256_set1_epi32(static_cast<int32_t>(wpk));
                 const __m256 vws = _mm256_set1_ps(ws);
                 float* dst = out_o[j] + b * 16u;
-                const __m256 p0 = _mm256_cvtepi32_ps(_mm256_madd_epi16(pair0, vw));
-                const __m256 p1 = _mm256_cvtepi32_ps(_mm256_madd_epi16(pair1, vw));
+                __m256 p0 = _mm256_cvtepi32_ps(_mm256_madd_epi16(pair0, vw));
+                __m256 p1 = _mm256_cvtepi32_ps(_mm256_madd_epi16(pair1, vw));
+                if constexpr (HI_PREC_Q) {
+                    // Match AVX-512 30-bit split weight precision for unscaled Gemma 4 attention
+                    const int32_t lw0 = std::clamp(static_cast<int32_t>(std::lrintf((e0 - static_cast<float>(iw0) * ws) * (inv_ws * 32768.0f))), -32767, 32767);
+                    const int32_t lw1 = std::clamp(static_cast<int32_t>(std::lrintf((e1 - static_cast<float>(iw1) * ws) * (inv_ws * 32768.0f))), -32767, 32767);
+                    const uint32_t lpk = (static_cast<uint32_t>(static_cast<uint16_t>(static_cast<int16_t>(lw0)))) |
+                                         (static_cast<uint32_t>(static_cast<uint16_t>(static_cast<int16_t>(lw1))) << 16u);
+                    const __m256i vwl = _mm256_set1_epi32(static_cast<int32_t>(lpk));
+                    const __m256 vinv32k = _mm256_set1_ps(1.0f / 32768.0f);
+                    p0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_madd_epi16(pair0, vwl)), vinv32k, p0);
+                    p1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_madd_epi16(pair1, vwl)), vinv32k, p1);
+                }
                 _mm256_storeu_ps(dst + 0u, _mm256_fmadd_ps(p0, vws, _mm256_loadu_ps(dst + 0u)));
                 _mm256_storeu_ps(dst + 8u, _mm256_fmadd_ps(p1, vws, _mm256_loadu_ps(dst + 8u)));
             }
