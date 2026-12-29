@@ -115,6 +115,8 @@ add_library(smoothinfer_core STATIC
   src/server/api.cpp
   backends/cpu/cpu_backend.cpp
   backends/cpu/cpu_kernels.cpp
+  backends/cpu/cpu_attention.cpp
+  backends/cpu/cpu_gemm_quant.cpp
 )
 
 target_include_directories(smoothinfer_core

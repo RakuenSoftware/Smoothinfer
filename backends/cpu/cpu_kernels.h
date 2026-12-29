@@ -6,7 +6,7 @@
 #include <cstring>
 #include <string>
 #if defined(__x86_64__) || defined(_M_X64)
-#include <emmintrin.h>
+#include <immintrin.h>
 #endif
 
 #include "core/thread_pool.h"
@@ -177,6 +177,46 @@ inline void fast_silu_mul_x4(const float* g, const float* u, float* dst, bool ge
 inline void fast_sigmoid_x4(const float* g, float* dst) noexcept {
     for (int i = 0; i < 4; ++i) dst[i] = 1.0f / (1.0f + fast_exp_f32(-g[i]));
 }
+#endif
+
+float dot_f32(SimdLevel simd, const float* a, const float* b, uint32_t n) noexcept;
+float exp_sum_sub_inplace(SimdLevel simd, float* s, uint32_t n, float max_s) noexcept;
+
+inline float activate_gate_mul(float g, float u, bool gelu) noexcept {
+    const float a = gelu
+        ? (0.5f * g * (1.0f + std::tanh(0.7978845608028654f * (g + 0.044715f * g * g * g))))
+        : (g / (1.0f + std::exp(-g)));
+    return a * u;
+}
+
+
+#if defined(__x86_64__) || defined(_M_X64)
+__attribute__((target("avx512f,fma")))
+inline void axpy_f32_avx512(float* __restrict dst, const float* __restrict src,
+                                   float w, uint32_t n) noexcept {
+    const __m512 vw = _mm512_set1_ps(w);
+    uint32_t d = 0;
+    for (; d + 32 <= n; d += 32) {
+        _mm512_storeu_ps(dst + d,      _mm512_fmadd_ps(vw, _mm512_loadu_ps(src + d),      _mm512_loadu_ps(dst + d)));
+        _mm512_storeu_ps(dst + d + 16, _mm512_fmadd_ps(vw, _mm512_loadu_ps(src + d + 16), _mm512_loadu_ps(dst + d + 16)));
+    }
+    for (; d + 16 <= n; d += 16) {
+        _mm512_storeu_ps(dst + d, _mm512_fmadd_ps(vw, _mm512_loadu_ps(src + d), _mm512_loadu_ps(dst + d)));
+    }
+    for (; d < n; ++d) dst[d] += w * src[d];
+}
+
+
+__attribute__((target("avx2,fma")))
+inline void axpy_f32_avx2(float* __restrict y, const float* __restrict x, float a, uint32_t n) noexcept {
+    const __m256 va = _mm256_set1_ps(a);
+    uint32_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        _mm256_storeu_ps(y + i, _mm256_fmadd_ps(va, _mm256_loadu_ps(x + i), _mm256_loadu_ps(y + i)));
+    }
+    for (; i < n; ++i) y[i] += a * x[i];
+}
+
 #endif
 
 } // namespace si::cpu
