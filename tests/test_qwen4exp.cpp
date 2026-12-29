@@ -571,7 +571,7 @@ void test_cuda_prefill_hc_gdn_moe_parity() {
 
     // (a) op_hc_read_fused M=40 (32<=M<64, N_down=260 misaligned-N INT8 MMA + warm FP16 cuBLAS)
     //     and M=144 (>= 128, non-multiple of 64, k_q8_to_nvfp4_rowmajor + k_hc_up_mix_nvfp4_tc)!
-    for (uint32_t M : {40u, 144u}) {
+    for (uint32_t M : {40u, 77u, 144u}) {
         const uint32_t H = 256u, HC = 4u, LR = 256u, HN = HC * H, OUTC = LR + HC;
         std::vector<float> h(static_cast<std::size_t>(M) * HN);
         std::vector<float> prev_y(static_cast<std::size_t>(M) * H);
@@ -678,6 +678,72 @@ void test_cuda_prefill_hc_gdn_moe_parity() {
         std::printf("Qwen4Exp cuda:0 op_hc_read_fused M=%u rel_x=%.5f rel_inj=%.5f\n", M, rel_x, rel_inj);
         CHECK(rel_x < (M < 64u ? 0.015 : 0.03), "op_hc_read_fused x parity");
         CHECK(rel_inj < (M < 64u ? 0.015 : 0.03), "op_hc_read_fused inj parity");
+    }
+
+    // (a2) Q8_0 M=77 (non-multiple of 16) op_gemm NVFP4-A reuse_a_preq + invalidation parity
+    {
+        const uint32_t M = 77u, N = 320u, K = 512u;
+        std::vector<float> ha(static_cast<std::size_t>(M) * K);
+        std::vector<float> h_add(static_cast<std::size_t>(M) * K, 0.35f);
+        std::vector<float> hw1(static_cast<std::size_t>(N) * K);
+        std::vector<float> hw2(static_cast<std::size_t>(N) * K);
+        for (std::size_t i = 0; i < ha.size(); ++i) ha[i] = 0.8f * std::sin(static_cast<float>(i) * 0.11f) + 0.25f;
+        for (std::size_t i = 0; i < hw1.size(); ++i) {
+            hw1[i] = 0.4f * std::cos(static_cast<float>(i) * 0.19f) + 0.1f;
+            hw2[i] = 0.4f * std::sin(static_cast<float>(i) * 0.23f + 0.5f) + 0.1f;
+        }
+        auto q1 = quant_q8_0(hw1, N, K);
+        auto q2 = quant_q8_0(hw2, N, K);
+        auto ba = upload(ha.data(), ha.size() * sizeof(float));
+        auto badd = upload(h_add.data(), h_add.size() * sizeof(float));
+        auto bw1 = upload(q1.data(), q1.size());
+        auto bw2 = upload(q2.data(), q2.size());
+        auto bc1 = upload(nullptr, static_cast<std::size_t>(M) * N * sizeof(float));
+        auto bc2_reuse = upload(nullptr, static_cast<std::size_t>(M) * N * sizeof(float));
+        auto bc2_fresh = upload(nullptr, static_cast<std::size_t>(M) * N * sizeof(float));
+        auto bc3_inval = upload(nullptr, static_cast<std::size_t>(M) * N * sizeof(float));
+        auto bc3_fresh = upload(nullptr, static_cast<std::size_t>(M) * N * sizeof(float));
+        CHECK(cuda_dev->op_gemm(st, *ba, *bw1, *bc1, {.M = M, .N = N, .K = K, .trans_b = true, .b_dtype = si::DType::Q8_0, .reuse_a_preq = false}).is_ok(), "cuda q8 gemm1 ok");
+        CHECK(cuda_dev->op_gemm(st, *ba, *bw2, *bc2_reuse, {.M = M, .N = N, .K = K, .trans_b = true, .b_dtype = si::DType::Q8_0, .reuse_a_preq = true}).is_ok(), "cuda q8 gemm2 reuse_a ok");
+        CHECK(cuda_dev->op_gemm(st, *ba, *bw2, *bc2_fresh, {.M = M, .N = N, .K = K, .trans_b = true, .b_dtype = si::DType::Q8_0, .reuse_a_preq = false}).is_ok(), "cuda q8 gemm2 fresh ok");
+        CHECK(cuda_dev->op_add(st, *ba, *badd, *ba, {.count = M * K}).is_ok(), "cuda mutate a ok");
+        CHECK(cuda_dev->op_gemm(st, *ba, *bw2, *bc3_inval, {.M = M, .N = N, .K = K, .trans_b = true, .b_dtype = si::DType::Q8_0, .reuse_a_preq = true}).is_ok(), "cuda q8 gemm3 invalidated ok");
+        CHECK(cuda_dev->op_gemm(st, *ba, *bw2, *bc3_fresh, {.M = M, .N = N, .K = K, .trans_b = true, .b_dtype = si::DType::Q8_0, .reuse_a_preq = false}).is_ok(), "cuda q8 gemm3 fresh ok");
+        CHECK(st.synchronize().is_ok(), "cuda sync q8 reuse ok");
+        std::vector<float> c2r(static_cast<std::size_t>(M) * N), c2f(static_cast<std::size_t>(M) * N);
+        std::vector<float> c3i(static_cast<std::size_t>(M) * N), c3f(static_cast<std::size_t>(M) * N);
+        CHECK(cuda_dev->copy_from_device(c2r.data(), *bc2_reuse, 0u, c2r.size() * sizeof(float)).is_ok(), "d2h c2r ok");
+        CHECK(cuda_dev->copy_from_device(c2f.data(), *bc2_fresh, 0u, c2f.size() * sizeof(float)).is_ok(), "d2h c2f ok");
+        CHECK(cuda_dev->copy_from_device(c3i.data(), *bc3_inval, 0u, c3i.size() * sizeof(float)).is_ok(), "d2h c3i ok");
+        CHECK(cuda_dev->copy_from_device(c3f.data(), *bc3_fresh, 0u, c3f.size() * sizeof(float)).is_ok(), "d2h c3f ok");
+        float max_diff_reuse = 0.0f, max_diff_inval = 0.0f, max_delta_mut = 0.0f;
+        for (std::size_t i = 0; i < c2r.size(); ++i) {
+            max_diff_reuse = std::max(max_diff_reuse, std::fabs(c2r[i] - c2f[i]));
+            max_diff_inval = std::max(max_diff_inval, std::fabs(c3i[i] - c3f[i]));
+            max_delta_mut  = std::max(max_delta_mut, std::fabs(c3i[i] - c2r[i]));
+        }
+        auto check_mat = [&](const std::vector<float>& got, const std::vector<float>& a_ref, const std::vector<float>& w_ref) {
+            double num = 0.0, den = 0.0;
+            for (uint32_t m = 0; m < M; ++m) {
+                for (uint32_t n = 0; n < N; ++n) {
+                    float acc = 0.0f;
+                    for (uint32_t k = 0; k < K; ++k) acc += a_ref[m * K + k] * w_ref[n * K + k];
+                    const double df = got[m * N + n] - acc;
+                    num += df * df; den += static_cast<double>(acc) * acc;
+                }
+            }
+            return std::sqrt(num / (den + 1e-12));
+        };
+        const double rel2 = check_mat(c2r, ha, hw2);
+        std::vector<float> ha_mut(ha.size());
+        for (std::size_t i = 0; i < ha.size(); ++i) ha_mut[i] = ha[i] + h_add[i];
+        const double rel3 = check_mat(c3i, ha_mut, hw2);
+        std::printf("Qwen4Exp cuda:0 Q8_0 M=%u reuse_diff=%.6f inval_diff=%.6f mut_delta=%.3f rel=(%.5f,%.5f)\n",
+                    M, max_diff_reuse, max_diff_inval, max_delta_mut, rel2, rel3);
+        CHECK(max_diff_reuse == 0.0f, "cuda Q8_0 nvfp4_a reuse_a_preq bit-exact vs fresh");
+        CHECK(max_diff_inval == 0.0f, "cuda Q8_0 nvfp4_a invalidation bit-exact vs fresh");
+        CHECK(max_delta_mut > 1.0f, "cuda Q8_0 nvfp4_a actually recomputed after op_add");
+        CHECK(rel2 < 0.09 && rel3 < 0.09, "cuda Q8_0 nvfp4_a parity vs F32 ref");
     }
 
     // (b) op_gdn_step seq_len=48 (head_v_dim=128) exercises ldmatrix k_gdn_chunk16_prep + k_gdn_chunk16_recurrence_v32!

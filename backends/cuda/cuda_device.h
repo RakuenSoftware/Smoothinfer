@@ -243,7 +243,8 @@ public:
                             void* c_ptr, bool c_is_f16,
                             uint32_t M, uint32_t N, uint32_t K,
                             float alpha_v, float beta_v,
-                            bool a_already_nvfp4 = false);
+                            bool a_already_nvfp4 = false,
+                            uint32_t c_row_stride = 0u);
     Status op_hc_read_fused(Stream& s, Buffer& h,
                             const Buffer* prev_y, const Buffer* prev_inj,
                             const Buffer& w_norm, const Buffer& w_down_inj, const Buffer& w_up,
@@ -506,18 +507,43 @@ private:
     const void* q8_preq_src_ = nullptr;
     uint32_t q8_preq_elems_ = 0u;
 
+    void nvfp4_a_invalidate() noexcept {
+        nvfp4_a_src_ = nullptr;
+        nvfp4_a_m_ = 0u;
+        nvfp4_a_k_ = 0u;
+    }
+    void nvfp4_a_commit(const Buffer& a, uint32_t M, uint32_t K) noexcept {
+        nvfp4_a_src_ = a.native_handle();
+        nvfp4_a_m_ = M;
+        nvfp4_a_k_ = K;
+    }
+    bool nvfp4_a_match(const Buffer& a, uint32_t M, uint32_t K) const noexcept {
+        return nvfp4_a_ && nvfp4_a_sf_ && nvfp4_a_src_ &&
+               nvfp4_a_src_ == a.native_handle() &&
+               nvfp4_a_m_ == M && nvfp4_a_k_ == K;
+    }
     void q8_preq_invalidate_all() noexcept {
         q8_preq_src_ = nullptr;
         q8_preq_elems_ = 0u;
+        nvfp4_a_invalidate();
     }
     void q8_preq_invalidate_ptr(const void* ptr, std::size_t bytes = 1u) noexcept {
-        if (!q8_preq_src_) return;
         if (!ptr) { q8_preq_invalidate_all(); return; }
-        const auto s_beg = reinterpret_cast<uintptr_t>(q8_preq_src_);
-        const auto s_end = s_beg + static_cast<std::size_t>(q8_preq_elems_) * sizeof(float);
         const auto d_beg = reinterpret_cast<uintptr_t>(ptr);
         const auto d_end = d_beg + (bytes > 0u ? bytes : 1u);
-        if (d_beg < s_end && s_beg < d_end) q8_preq_invalidate_all();
+        if (q8_preq_src_) {
+            const auto s_beg = reinterpret_cast<uintptr_t>(q8_preq_src_);
+            const auto s_end = s_beg + static_cast<std::size_t>(q8_preq_elems_) * sizeof(float);
+            if (d_beg < s_end && s_beg < d_end) {
+                q8_preq_src_ = nullptr;
+                q8_preq_elems_ = 0u;
+            }
+        }
+        if (nvfp4_a_src_) {
+            const auto s_beg = reinterpret_cast<uintptr_t>(nvfp4_a_src_);
+            const auto s_end = s_beg + static_cast<std::size_t>(nvfp4_a_m_) * nvfp4_a_k_ * sizeof(float);
+            if (d_beg < s_end && s_beg < d_end) nvfp4_a_invalidate();
+        }
     }
     void q8_preq_invalidate(const Buffer& buf) noexcept {
         q8_preq_invalidate_ptr(buf.native_handle(), buf.size_bytes());
@@ -606,6 +632,9 @@ private:
     BufferPtr nf2_up_scratch_;
     BufferPtr nvfp4_a_;
     BufferPtr nvfp4_a_sf_;
+    const void* nvfp4_a_src_ = nullptr;
+    uint32_t nvfp4_a_m_ = 0u;
+    uint32_t nvfp4_a_k_ = 0u;
     BufferPtr nvfp4_b_;
     BufferPtr nvfp4_b_sf_;
     BufferPtr nvfp4_c_pad_;

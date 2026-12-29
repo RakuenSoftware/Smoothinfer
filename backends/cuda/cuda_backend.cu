@@ -210,6 +210,7 @@ CudaDevice::~CudaDevice() {
     nf2_up_scratch_.reset();
     nvfp4_a_.reset();
     nvfp4_a_sf_.reset();
+    nvfp4_a_invalidate();
     nvfp4_b_.reset();
     nvfp4_b_sf_.reset();
     nvfp4_c_pad_.reset();
@@ -867,6 +868,7 @@ void CudaDevice::trim_prefill_scratch() noexcept {
     nf2_up_scratch_.reset();
     nvfp4_a_.reset();
     nvfp4_a_sf_.reset();
+    nvfp4_a_invalidate();
     nvfp4_b_.reset();
     nvfp4_b_sf_.reset();
     nvfp4_c_pad_.reset();
